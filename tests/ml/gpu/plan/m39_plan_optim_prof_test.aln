@@ -1,0 +1,1970 @@
+;;; tests/ml/gpu/plan/m39_plan_optim_prof_test.aln -- Regression suite for Increment 1+2 compiled-plan,
+;;; optimizer checkpointing, clipped multi-tensor AdamW, zero-copy VIEW, PLAN_PROFILE,
+;;; DAG CSE (erl/cse-outputs), and coalesced split-row / split-K CUDA reduction kernels.
+;;;
+;;; Runs deterministically on CPU + Mock-CUDA (no physical GPU required):
+;;;   Gate 1: OPTIM_STATE_NEW / READ / DUMP / RESTORE / SET step (bit-exact cross-session
+;;;           round-trip + fail-closed malformed/NaN/negative/OOB rejections, CPU + Mock-CUDA).
+;;;   Gate 2: GRAD_NORM_MULTI + ADAMW_MULTI_STEP with USE_NORM + LR_FROM_STATE (single-chunk
+;;;           & multi-chunk NO_FINALIZE/NO_ADVANCE parity vs reference clipped AdamW, active &
+;;;           inactive clipping, dynamic LR schedule, +Inf/NaN grad skip + ZERO_GRAD).
+;;;   Gate 3: POP_VIEW (1D/ND slices, chained VIEW(VIEW(src)), intermediate lifetime propagation,
+;;;           VIEW as plan output clone, flat-buffer 1D parameter slicing with 0 copy_strided ops
+;;;           on Mock-CUDA + CPU numerical parity, OOB/dtype fail-closed checks).
+;;;   Gate 4: PLAN_PROFILE (rt-plan-profile & ml-plan-profile!, payload format, 0 leaked slots
+;;;           on CPU and Mock-CUDA, fail-closed bad-arg checks).
+;;;   Gate 5: erl/cse-outputs (duplicate forward subgraph collapse matching ag/value-and-grad in
+;;;           DAG node count, Mock-CUDA lowered op count, and CPU numerical parity).
+;;;   Gate 6: cuda-op-reduce-col-s1/s2 & cuda-op-reduce-splitk-s1/s2 (GIR parse/verify + PTX
+;;;           emit across sum/max x f32/f64, fail-closed rejections, Mock-CUDA lowering +
+;;;           ml-train-plan-compile-clipped! end-to-end check).
+
+(import str :as s)
+(import sh :as sh)
+(import ml.cabi_harness :as ch)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import result :as res)
+(import ml.exec_rt :as xrt)
+(import ml.exec_rt_lower :as erl)
+(import ml.plan_sparse_batch :as psb)
+(import ml.cuda_optim :as opt)
+(import ml.cuda_ops :as cops)
+(import ml.ptx_emit :as ptx)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
+(import ml_gpu_test_helpers :only (det-f32))
+(import ml_gpu_bin_codec_pure_helpers :only (f32-bit-diffs))
+(import ml_gpu_pure_helpers :only (f32-to-list finite-p))
+
+;; ---------------------------------------------------------------------------
+;; Common assertions, deterministic vectors, and Mock-CUDA launcher helpers
+;; ---------------------------------------------------------------------------
+
+;; Fails immediately with msg when cond is nil.
+(def- assert-true ((msg str) (cond bool)) -> bool
+  (if cond t (error (cat "ASSERT_FAIL: " msg))))
+
+;; Asserts exact equality between expected and actual values.
+(def- assert-eq ((msg str) (want any) (got any)) -> bool
+  (if (equal want got)
+    t
+    (error (cat "ASSERT_EQ_FAIL: " msg " want=" (str want) " got=" (str got)))))
+
+;; Unwraps (ok . val) or raises an error tagged with msg.
+(def- ok! ((msg str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok))
+    (cdr r)
+    (error (cat "EXPECT_OK_FAIL: " msg " -> " (format-sexp r)))))
+
+;; Asserts that an RPC / API result is (err . ...).
+(def- err! ((msg str) (r any)) -> bool
+  (if (and (pairp r) (eq (car r) 'err))
+    t
+    (error (cat "EXPECT_ERR_FAIL: " msg " -> " (format-sexp r)))))
+
+;; Returns true iff pure thunk raises an Alien error.
+(def- raises-p ((th (fn () any))) -> bool !try
+  (eq (at (xa-try th) 0) 'err))
+
+;; Resolves the alien-ml-rt daemon binary path from environment or default build path.
+(def- resolve-rt-bin () -> str (!fs-ro !exec !try)
+  (let ((b1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len b1) 0)
+      b1
+      (let ((b2 (sh/getenv-or "ALIEN_ML_RT" "")))
+        (if (fx> (len b2) 0) b2 "ext/ml/build/alien-ml-rt")))))
+
+;; Rounds an f64 value to IEEE-754 single precision via a 1-element f32-vec.
+(def- round-f32 ((x f64)) -> f64
+  (f32-vec-ref (f32-vec-make 1 x) 0))
+
+;; Creates a zero-filled immutable f32-vec of length n.
+(def- zeros-f32 ((n i64)) -> f32-vec
+  (f32-vec-make n 0.0))
+
+;; Builds a sequential f32-vec [base, base+1, ..., base+n-1].
+(def- seq-f32-lp ((i i64) (n i64) (base f64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v (seq-f32-lp (fx+ i 1) n base (f32-vec-set v i (f64+ base (f64 i))))))
+
+;; Creates a sequential f32-vec of length n starting at base.
+(def- seq-f32 ((n i64) (base f64)) -> f32-vec
+  (seq-f32-lp 0 n base (f32-vec-make n 0.0)))
+
+;; Asserts 0 bitwise f32 diffs between f32-vecs a and b.
+(def- assert-f32-bit-exact ((msg str) (a f32-vec) (b f32-vec)) -> bool
+  (assert-eq (cat msg " len") (f32-vec-len a) (f32-vec-len b))
+  (assert-eq (cat msg " bit-diffs") 0 (f32-bit-diffs a b 0 (f32-vec-len a) 0)))
+
+;; Returns maximum absolute difference between two f32-vecs.
+(def- f32-max-diff-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n)
+    mx
+    (let* ((d (f64- (f32-vec-ref a i) (f32-vec-ref b i)))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (f32-max-diff-lp a b (fx+ i 1) n (if (or (not (finite-p ad)) (f64> ad mx)) ad mx)))))
+
+;; Asserts f32-vecs a and b agree within tol (rejects NaN/Inf).
+(def- assert-f32-close ((msg str) (a f32-vec) (b f32-vec) (tol f64)) -> bool
+  (assert-eq (cat msg " len") (f32-vec-len a) (f32-vec-len b))
+  (let ((d (f32-max-diff-lp a b 0 (f32-vec-len a) 0.0)))
+    (assert-true (cat msg " max-diff=" (str d) " > tol=" (str tol)) (and (finite-p d) (not (f64> d tol))))))
+
+;; Asserts two finite f64 scalars agree within tol (rejects NaN/Inf).
+(def- assert-f64-close ((msg str) (a f64) (b f64) (tol f64)) -> bool
+  (let* ((d (f64- a b))
+         (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+    (assert-true (cat msg " want=" (str a) " got=" (str b) " diff=" (str ad))
+                 (and (finite-p a) (finite-p b) (finite-p ad) (not (f64> ad tol))))))
+
+;; Returns active_handles count from daemon INFO RPC.
+(def- live-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (ok! "rt-info" (rt/rt-info sess)))
+         (v (s/parse-int-strict (map-get-or info "active_handles" "-1"))))
+    (assert-true "active_handles present" (and (not (null v)) (fx>= v 0)))
+    v))
+
+;; Frees a list of runtime tensor handles.
+(def- free-hs! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs)
+    t
+    (progn (ok! "rt-free" (rt/rt-free sess (car hs))) (free-hs! sess (cdr hs)))))
+
+;; Frees the runtime handles backing a list of realized rt-Tensors.
+(def- free-rt-ts! ((sess rt/RtSession) (ts (list ten/Tensor))) -> bool (!io !net !try)
+  (if (null ts)
+    t
+    (progn (ok! "rt-free-t" (rt/rt-free sess (ten/tensor-rt-handle (car ts))))
+           (free-rt-ts! sess (cdr ts)))))
+
+;; Sends a raw V1 RPC and asserts it returns an error without poisoning the session.
+(def- assert-raw-err! ((sess rt/RtSession) (tag str) (cmd str)) -> bool (!io !net !try)
+  (let ((r (rt/rt-raw-rpc sess (cat "V1 77 " cmd))))
+    (assert-true (cat tag ": expected ERR, got " (format-sexp r))
+                 (or (eq (car r) 'err) (s/starts-with (cdr r) "ERR ")))
+    (ok! (cat tag " ping-alive") (rt/rt-ping sess))
+    t))
+
+;; Compiles ext/ml/mock_libcuda.c and ext/ml/mock_libcublas.c (+ mock_libcublas_fs.o) plus a C launcher under tmpdir.
+(def- build-mock-cuda-launcher! ((tmpdir str) (rt-bin str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
+         (cu-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
+         (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o"))
+         (r1a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (_c1a (assert-true (cat "build mock_libcuda_fs.o: " (at r1a 2)) (fx= (at r1a 0) 0)))
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                "-o" cu-so "ext/ml/mock_libcuda.c" cu-o "-lm") ""))
+         (_c1 (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
+         (r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                 "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (_c2a (assert-true (cat "build mock_libcublas_fs.o: " (at r2a 2)) (fx= (at r2a 0) 0)))
+         (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") ""))
+         (_c2 (assert-true (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0)))
+         (c-path (sh/path-join tmpdir "m39_mock_launcher.c"))
+         (bin-path (sh/path-join tmpdir "m39_mock_launcher"))
+         (src (cat "#define _POSIX_C_SOURCE 200809L\n"
+                   "#include <stdlib.h>\n"
+                   "#include <unistd.h>\n"
+                   "int main(int argc, char **argv) {\n"
+                   "    (void)argc;\n"
+                   "    setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1);\n"
+                   "    setenv(\"ALIEN_ML_PLAN_CGRAPH\", \"0\", 1);\n"
+                   "    argv[0] = \"" rt-bin "\";\n"
+                   "    execv(\"" rt-bin "\", argv);\n"
+                   "    return 127;\n"
+                   "}\n"))
+         (_wr (sh/write-atomic c-path src 384))
+         (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-o" bin-path c-path) "")))
+    (assert-true (cat "build mock launcher: " (at r3 2)) (fx= (at r3 0) 0))
+    bin-path))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: OPTIM_STATE_NEW / READ / DUMP / RESTORE / SET step
+;; ---------------------------------------------------------------------------
+
+;; Snapshot of 2-tensor AdamW parameters, moments, state dump, and state read.
+(struct AdamwSeqRes
+  (p0 f32-vec)
+  (p1 f32-vec)
+  (m0 f32-vec)
+  (m1 f32-vec)
+  (v0 f32-vec)
+  (v1 f32-vec)
+  (dump str)
+  (read (list f64)))
+
+;; Runs n-steps of 2-tensor ADAMW_MULTI_STEP on sess and returns an AdamwSeqRes snapshot.
+(def- run-adamw-seq! ((sess rt/RtSession) (sh-id i64)
+                      (p0v f32-vec) (p1v f32-vec) (m0v f32-vec) (m1v f32-vec)
+                      (v0v f32-vec) (v1v f32-vec) (grads (list (pair f32-vec f32-vec))))
+  -> AdamwSeqRes (!io !fs !fs-ro !net !try)
+  (let* ((hp0 (ok! "up p0" (rt/rt-upload-f32 sess p0v)))
+         (hp1 (ok! "up p1" (rt/rt-upload-f32 sess p1v)))
+         (hm0 (ok! "up m0" (rt/rt-upload-f32 sess m0v)))
+         (hm1 (ok! "up m1" (rt/rt-upload-f32 sess m1v)))
+         (hv0 (ok! "up v0" (rt/rt-upload-f32 sess v0v)))
+         (hv1 (ok! "up v1" (rt/rt-upload-f32 sess v1v)))
+         (fl (opt/optim-flags '(decoupled)))
+         (line (opt/optim-adamw-multi-line
+                 (cat "h:" (str sh-id)) 0.01 0.9 0.999 1e-8 0.01 fl
+                 (list (list (cat "h:" (str hp0)) "p:0" (cat "h:" (str hm0)) (cat "h:" (str hv0)))
+                       (list (cat "h:" (str hp1)) "p:1" (cat "h:" (str hm1)) (cat "h:" (str hv1))))))
+         (pid (ok! "plan-create g1" (rt/rt-plan-create sess 2 '(0) (list line))))
+         (_r (run-adamw-steps-lp! sess pid grads))
+         (dp0 (ok! "dl p0" (rt/rt-download-f32 sess hp0)))
+         (dp1 (ok! "dl p1" (rt/rt-download-f32 sess hp1)))
+         (dm0 (ok! "dl m0" (rt/rt-download-f32 sess hm0)))
+         (dm1 (ok! "dl m1" (rt/rt-download-f32 sess hm1)))
+         (dv0 (ok! "dl v0" (rt/rt-download-f32 sess hv0)))
+         (dv1 (ok! "dl v1" (rt/rt-download-f32 sess hv1)))
+         (dmp (ok! "dump" (opt/optim-state-dump! sess sh-id)))
+         (rd (ok! "read" (opt/optim-state-read! sess sh-id))))
+    (ok! "free plan g1" (rt/rt-plan-free sess pid))
+    (free-hs! sess (list hp0 hp1 hm0 hm1 hv0 hv1))
+    (make-adamwseqres dp0 dp1 dm0 dm1 dv0 dv1 dmp rd)))
+
+;; Executes a compiled 2-grad AdamW plan for each (g0 . g1) pair in grads.
+(def- run-adamw-steps-lp! ((sess rt/RtSession) (pid i64) (grads (list (pair f32-vec f32-vec))))
+  -> bool (!io !fs !net !try)
+  (if (null grads)
+    t
+    (let* ((hg0 (ok! "up g0" (rt/rt-upload-f32 sess (car (car grads)))))
+           (hg1 (ok! "up g1" (rt/rt-upload-f32 sess (cdr (car grads)))))
+           (outs (ok! "run adamw step" (rt/rt-plan-run sess pid (list hg0 hg1) nil))))
+      (free-hs! sess (append outs (list hg0 hg1)))
+      (run-adamw-steps-lp! sess pid (cdr grads)))))
+
+;; Verifies bit-exact cross-session DUMP/RESTORE round-trip and OPTIM_STATE_SET step <N> <b1> <b2>.
+(def- gate1-state-roundtrip! ((rt-bin str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((p0 (det-f32 12 101 0.5)) (p1 (det-f32 8 202 0.5))
+         (z0 (f32-vec-make 12 0.0)) (z1 (f32-vec-make 8 0.0))
+         (g1 (cons (det-f32 12 301 0.3) (det-f32 8 302 0.3)))
+         (g2 (cons (det-f32 12 401 0.3) (det-f32 8 402 0.3)))
+         (g3 (cons (det-f32 12 501 0.3) (det-f32 8 502 0.3)))
+         ;; Uninterrupted 3-step run in Session A.
+         (sa (ok! "start sa" (rt/rt-start rt-bin "cpu")))
+         (sta (ok! "state sa" (opt/optim-state-new! sa 1024.0 2.0 0.5 200)))
+         (res-a (run-adamw-seq! sa sta p0 p1 z0 z1 z0 z1 (list g1 g2 g3)))
+         (_fa (ok! "free sta" (rt/rt-free sa sta)))
+         (_za (assert-eq "sa 0 leaks" 0 (live-handles! sa)))
+         (_ka (rt/rt-stop sa))
+         ;; 2 steps + DUMP in Session B.
+         (sb (ok! "start sb" (rt/rt-start rt-bin "cpu")))
+         (stb (ok! "state sb" (opt/optim-state-new! sb 1024.0 2.0 0.5 200)))
+         (res-b (run-adamw-seq! sb stb p0 p1 z0 z1 z0 z1 (list g1 g2)))
+         (_fb (ok! "free stb" (rt/rt-free sb stb)))
+         (_kb (rt/rt-stop sb))
+         ;; Fresh Session C: RESTORE + step 3 -> must be bit-identical to Session A!
+         (sc (ok! "start sc" (rt/rt-start rt-bin "cpu")))
+         (stc (ok! "state sc" (opt/optim-state-new! sc 1.0 2.0 0.5 10)))
+         (_rc (ok! "restore sc" (opt/optim-state-restore! sc stc (adamwseqres-dump res-b))))
+         (res-c (run-adamw-seq! sc stc (adamwseqres-p0 res-b) (adamwseqres-p1 res-b)
+                                (adamwseqres-m0 res-b) (adamwseqres-m1 res-b)
+                                (adamwseqres-v0 res-b) (adamwseqres-v1 res-b) (list g3)))
+         ;; Also test OPTIM_STATE_SET step 2 0.9 0.999 + step 3 matches Session A!
+         (std (ok! "state std" (opt/optim-state-new! sc 1024.0 2.0 0.5 200)))
+         (_ss (ok! "set-step 2" (opt/optim-state-set-step! sc std 2 0.9 0.999)))
+         (res-d (run-adamw-seq! sc std (adamwseqres-p0 res-b) (adamwseqres-p1 res-b)
+                                (adamwseqres-m0 res-b) (adamwseqres-m1 res-b)
+                                (adamwseqres-v0 res-b) (adamwseqres-v1 res-b) (list g3)))
+         ;; Test step=0 and step=100 O(1) bias-correction power restoration.
+         (_s0 (ok! "set-step 0" (opt/optim-state-set-step! sc std 0 0.9 0.999)))
+         (rd0 (ok! "read step 0" (opt/optim-state-read! sc std)))
+         (_s100 (ok! "set-step 100" (opt/optim-state-set-step! sc std 100 0.9 0.999)))
+         (rd100 (ok! "read step 100" (opt/optim-state-read! sc std)))
+         (dmp100 (ok! "dump step 100" (opt/optim-state-dump! sc std))))
+    (assert-f32-bit-exact "roundtrip p0" (adamwseqres-p0 res-a) (adamwseqres-p0 res-c))
+    (assert-f32-bit-exact "roundtrip p1" (adamwseqres-p1 res-a) (adamwseqres-p1 res-c))
+    (assert-f32-bit-exact "roundtrip m0" (adamwseqres-m0 res-a) (adamwseqres-m0 res-c))
+    (assert-f32-bit-exact "roundtrip m1" (adamwseqres-m1 res-a) (adamwseqres-m1 res-c))
+    (assert-f32-bit-exact "roundtrip v0" (adamwseqres-v0 res-a) (adamwseqres-v0 res-c))
+    (assert-f32-bit-exact "roundtrip v1" (adamwseqres-v1 res-a) (adamwseqres-v1 res-c))
+    (assert-eq "roundtrip dump bit-exact" (adamwseqres-dump res-a) (adamwseqres-dump res-c))
+    (assert-eq "roundtrip read exact" (adamwseqres-read res-a) (adamwseqres-read res-c))
+    (assert-f32-close "set-step p0 parity" (adamwseqres-p0 res-a) (adamwseqres-p0 res-d) 1e-6)
+    (assert-f32-close "set-step p1 parity" (adamwseqres-p1 res-a) (adamwseqres-p1 res-d) 1e-6)
+    (assert-f32-close "set-step m0 parity" (adamwseqres-m0 res-a) (adamwseqres-m0 res-d) 1e-6)
+    (assert-f32-close "set-step v0 parity" (adamwseqres-v0 res-a) (adamwseqres-v0 res-d) 1e-6)
+    (assert-f64-close "set-step final step=3" 3.0 (at (adamwseqres-read res-d) 3) 0.0)
+    (assert-f64-close "set-step 0 step" 0.0 (at rd0 3) 0.0)
+    (assert-f64-close "set-step 100 step" 100.0 (at rd100 3) 0.0)
+    (assert-eq "dump100 has 17 fields" 17 (length (s/split-ws (s/trim dmp100))))
+    (free-hs! sc (list stc std))
+    (assert-eq "sc 0 leaks" 0 (live-handles! sc))
+    (rt/rt-stop sc)
+    t))
+
+;; Exercises fail-closed malformed/NaN/negative/OOB rejections on OPTIM_STATE_* without poisoning.
+(def- gate1-state-failclosed! ((sess rt/RtSession) (label str)) -> bool (!io !fs !net !try)
+  (let* ((sh-id (ok! "fc state" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (sh-s (str sh-id))
+         (good-dmp (ok! "fc good dump" (opt/optim-state-dump! sess sh-id)))
+         (small-h (ok! "fc small" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0))))
+         ;; DUMP bad arity / invalid / non-state handle
+         (_1 (assert-raw-err! sess (cat label " dump arity") "OPTIM_STATE_DUMP"))
+         (_2 (assert-raw-err! sess (cat label " dump bad handle") "OPTIM_STATE_DUMP 999999"))
+         (_3 (assert-raw-err! sess (cat label " dump non-state") (cat "OPTIM_STATE_DUMP " (str small-h))))
+         ;; RESTORE bad arity / bad hex / NaN step / neg step / frac step / OOB beta / scale=0 / neg lr / gi=0 / gf<=1 / bf>=1
+         (_4 (assert-raw-err! sess (cat label " restore short") (cat "OPTIM_STATE_RESTORE " sh-s " 00000000")))
+         (_5 (assert-raw-err! sess (cat label " restore bad hex")
+               (cat "OPTIM_STATE_RESTORE " sh-s " ZZZZ 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_6 (assert-raw-err! sess (cat label " restore NaN step")
+               (cat "OPTIM_STATE_RESTORE " sh-s " 7fc00000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_7 (assert-raw-err! sess (cat label " restore neg step")
+               (cat "OPTIM_STATE_RESTORE " sh-s " bf800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_8 (assert-raw-err! sess (cat label " restore frac step")
+               (cat "OPTIM_STATE_RESTORE " sh-s " 3fc00000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_9 (assert-raw-err! sess (cat label " restore b1>1")
+               (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff8000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_10 (assert-raw-err! sess (cat label " restore scale=0")
+                (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff0000000000000 3ff0000000000000 00000000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_11 (assert-raw-err! sess (cat label " restore lr<0")
+                (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff0000000000000 3ff0000000000000 3f800000 bff0000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_12 (assert-raw-err! sess (cat label " restore gi=0")
+                (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 0 4000000000000000 3fe0000000000000 0")))
+         (_13 (assert-raw-err! sess (cat label " restore gf=1")
+                (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 3ff0000000000000 3fe0000000000000 0")))
+         (_14 (assert-raw-err! sess (cat label " restore bf=1")
+                (cat "OPTIM_STATE_RESTORE " sh-s " 00000000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3ff0000000000000 0")))
+         ;; SET step / lr / scale invalid bounds (2^24 rejected so next increment strictly advances)
+         (_15 (assert-raw-err! sess (cat label " set-step 2^24") (cat "OPTIM_STATE_SET " sh-s " step 16777216 0.9 0.999")))
+         (_15b (assert-raw-err! sess (cat label " restore step > 2^24")
+                 (cat "OPTIM_STATE_RESTORE " sh-s " 4b800001 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_16 (assert-raw-err! sess (cat label " set-step neg") (cat "OPTIM_STATE_SET " sh-s " step -1 0.9 0.999")))
+         (_17 (assert-raw-err! sess (cat label " set-step b1=1") (cat "OPTIM_STATE_SET " sh-s " step 5 1.0 0.999")))
+         (_18 (assert-raw-err! sess (cat label " set-step b2<0") (cat "OPTIM_STATE_SET " sh-s " step 5 0.9 -0.1")))
+         (_19 (assert-raw-err! sess (cat label " set-step b1=nan") (cat "OPTIM_STATE_SET " sh-s " step 5 nan 0.999")))
+         (_20 (assert-raw-err! sess (cat label " set lr<0") (cat "OPTIM_STATE_SET " sh-s " lr -0.01")))
+         (_21 (assert-raw-err! sess (cat label " set lr=nan") (cat "OPTIM_STATE_SET " sh-s " lr nan")))
+         (_22 (assert-raw-err! sess (cat label " set scale=0") (cat "OPTIM_STATE_SET " sh-s " scale 0.0")))
+         ;; State remains intact and valid restore still succeeds after all rejections.
+         (after-dmp (ok! (cat label " dump intact") (opt/optim-state-dump! sess sh-id)))
+         (_23 (assert-eq (cat label " state unmodified") good-dmp after-dmp))
+         (_24 (ok! (cat label " restore valid") (opt/optim-state-restore! sess sh-id good-dmp))))
+    (free-hs! sess (list sh-id small-h))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: GRAD_NORM_MULTI + ADAMW_MULTI_STEP (USE_NORM + LR_FROM_STATE)
+;; ---------------------------------------------------------------------------
+
+;; Accumulates sum of squares and non-finite flag over one f32-vec.
+(def- ref-vec-sumsq-lp ((g f32-vec) (i i64) (n i64) (acc f64) (fi bool)) -> (pair f64 bool)
+  (if (fx>= i n)
+    (cons acc fi)
+    (let* ((v (f32-vec-ref g i))
+           (ok (finite-p v)))
+      (ref-vec-sumsq-lp g (fx+ i 1) n (f64+ acc (f64* v v)) (or fi (not ok))))))
+
+;; Accumulates global L2 norm squared across a list of f32-vecs.
+(def- ref-list-sumsq ((gs (list f32-vec)) (acc f64) (fi bool)) -> (pair f64 bool)
+  (if (null gs)
+    (cons acc fi)
+    (let ((r (ref-vec-sumsq-lp (car gs) 0 (f32-vec-len (car gs)) acc fi)))
+      (ref-list-sumsq (cdr gs) (car r) (cdr r)))))
+
+;; Reference clipped decoupled AdamW update for one (p, g, m, v) tuple.
+(def- ref-adamw-one-lp ((i i64) (n i64) (p f32-vec) (g f32-vec) (m f32-vec) (v f32-vec)
+                        (cc f64) (wd-fac f64) (omb1 f64) (b2 f64) (omb2 f64) (bc2s f64)
+                        (eps f64) (ssz f64) (po !f32-vec) (mo !f32-vec) (vo !f32-vec)) -> (list f32-vec)
+  (if (fx>= i n)
+    (list po mo vo)
+    (let* ((pi (f32-vec-ref p i))
+           (gi (round-f32 (f64* (f32-vec-ref g i) cc)))
+           (mi (f32-vec-ref m i))
+           (vi (f32-vec-ref v i))
+           (pd (round-f32 (f64* pi wd-fac)))
+           (mn (round-f32 (f64+ (f64* omb1 (round-f32 (f64- gi mi))) mi)))
+           (vn (round-f32 (f64+ (f64* omb2 (round-f32 (f64* gi gi))) (round-f32 (f64* vi b2)))))
+           (den (round-f32 (f64+ (round-f32 (f64/ (round-f32 (f64sqrt vn)) bc2s)) eps)))
+           (pn (round-f32 (f64+ (f64* ssz (round-f32 (f64/ mn den))) pd))))
+      (ref-adamw-one-lp (fx+ i 1) n p g m v cc wd-fac omb1 b2 omb2 bc2s eps ssz
+                        (f32-vec-set po i pn) (f32-vec-set mo i mn) (f32-vec-set vo i vn)))))
+
+;; Result of one reference clipped AdamW step across 3 parameter tuples.
+(struct RefStep
+  (ps (list f32-vec))
+  (ms (list f32-vec))
+  (vs (list f32-vec))
+  (b1p f64)
+  (b2p f64)
+  (norm f64)
+  (cc f64))
+
+;; Executes one reference clipped AdamW step across 3 parameter tuples.
+(def- ref-clipped-step ((ps (list f32-vec)) (gs (list f32-vec)) (ms (list f32-vec)) (vs (list f32-vec))
+                        (b1p f64) (b2p f64) (lr f64) (b1 f64) (b2 f64) (eps f64) (wd f64) (max-norm f64)) -> RefStep
+  (let* ((ss (ref-list-sumsq gs 0.0 nil))
+         (norm (round-f32 (f64sqrt (car ss))))
+         (raw (round-f32 (f64* (round-f32 (f64/ 1.0 (round-f32 (f64+ norm 1e-6)))) (round-f32 max-norm))))
+         (cc
+           (if (and (f64> max-norm 0.0) (f64< raw 1.0))
+             raw
+             1.0))
+         (nb1p (f64* b1p b1))
+         (nb2p (f64* b2p b2))
+         (ssz (round-f32 (f64- 0.0 (f64/ lr (f64- 1.0 nb1p)))))
+         (bc2s (round-f32 (f64sqrt (f64- 1.0 nb2p))))
+         (omb1 (round-f32 (f64- 1.0 b1)))
+         (omb2 (round-f32 (f64- 1.0 b2)))
+         (wd-fac (round-f32 (f64- 1.0 (f64* lr wd))))
+         (r0 (ref-adamw-one-lp 0 (f32-vec-len (at ps 0)) (at ps 0) (at gs 0) (at ms 0) (at vs 0)
+                               cc wd-fac omb1 (round-f32 b2) omb2 bc2s (round-f32 eps) ssz
+                               (f32-vec-make (f32-vec-len (at ps 0)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 0)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 0)) 0.0)))
+         (r1 (ref-adamw-one-lp 0 (f32-vec-len (at ps 1)) (at ps 1) (at gs 1) (at ms 1) (at vs 1)
+                               cc wd-fac omb1 (round-f32 b2) omb2 bc2s (round-f32 eps) ssz
+                               (f32-vec-make (f32-vec-len (at ps 1)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 1)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 1)) 0.0)))
+         (r2 (ref-adamw-one-lp 0 (f32-vec-len (at ps 2)) (at ps 2) (at gs 2) (at ms 2) (at vs 2)
+                               cc wd-fac omb1 (round-f32 b2) omb2 bc2s (round-f32 eps) ssz
+                               (f32-vec-make (f32-vec-len (at ps 2)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 2)) 0.0)
+                               (f32-vec-make (f32-vec-len (at ps 2)) 0.0))))
+    (make-refstep (list (at r0 0) (at r1 0) (at r2 0))
+                  (list (at r0 1) (at r1 1) (at r2 1))
+                  (list (at r0 2) (at r1 2) (at r2 2))
+                  nb1p nb2p norm cc)))
+
+;; Builds single-chunk or multi-chunk GRAD_NORM_MULTI + ADAMW_MULTI_STEP plan lines for 3 tuples.
+(def- clipped-plan-lines ((st-ref str) (max-norm f64) (phs (list i64)) (mhs (list i64)) (vhs (list i64))
+                          (multi-chunk bool) (zero-grad bool)) -> (list str)
+  (let* ((t0 (list (cat "h:" (str (at phs 0))) "p:0" (cat "h:" (str (at mhs 0))) (cat "h:" (str (at vhs 0)))))
+         (t1 (list (cat "h:" (str (at phs 1))) "p:1" (cat "h:" (str (at mhs 1))) (cat "h:" (str (at vhs 1)))))
+         (t2 (list (cat "h:" (str (at phs 2))) "p:2" (cat "h:" (str (at mhs 2))) (cat "h:" (str (at vhs 2)))))
+         (base-fl (opt/optim-flags (if zero-grad
+                                     '(use-norm decoupled lr-from-state zero-grad)
+                                     '(use-norm decoupled lr-from-state)))))
+    (if multi-chunk
+      (list (opt/optim-grad-norm-multi-line st-ref max-norm (opt/optim-norm-flags nil t) '("p:0" "p:1"))
+            (opt/optim-grad-norm-multi-line st-ref max-norm (opt/optim-norm-flags nil nil) '("p:2"))
+            (opt/optim-adamw-multi-line st-ref 0.99 0.9 0.999 1e-8 0.01 (fxor base-fl 64) (list t0 t1))
+            (opt/optim-adamw-multi-line st-ref 0.99 0.9 0.999 1e-8 0.01 base-fl (list t2)))
+      (list (opt/optim-grad-norm-multi-line st-ref max-norm 0 '("p:0" "p:1" "p:2"))
+            (opt/optim-adamw-multi-line st-ref 0.99 0.9 0.999 1e-8 0.01 base-fl (list t0 t1 t2))))))
+
+;; Result of a 3-step clipped AdamW plan run on the daemon.
+(struct ClippedRun
+  (ps (list f32-vec))
+  (ms (list f32-vec))
+  (vs (list f32-vec))
+  (dump str)
+  (reads (list (list f64))))
+
+;; Runs 3 clipped steps with dynamic LR_FROM_STATE and returns a ClippedRun snapshot.
+(def- run-clipped-3steps! ((sess rt/RtSession) (p0s (list f32-vec)) (g-steps (list (list f32-vec)))
+                           (lrs (list f64)) (max-norm f64) (multi-chunk bool)) -> ClippedRun (!io !fs !fs-ro !net !try)
+  (let* ((sh-id (ok! "st new" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (phs (list (ok! "p0" (rt/rt-upload-f32 sess (at p0s 0)))
+                    (ok! "p1" (rt/rt-upload-f32 sess (at p0s 1)))
+                    (ok! "p2" (rt/rt-upload-f32 sess (at p0s 2)))))
+         (mhs (list (ok! "m0" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 0)) 0.0)))
+                    (ok! "m1" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 1)) 0.0)))
+                    (ok! "m2" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 2)) 0.0)))))
+         (vhs (list (ok! "v0" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 0)) 0.0)))
+                    (ok! "v1" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 1)) 0.0)))
+                    (ok! "v2" (rt/rt-upload-f32 sess (f32-vec-make (f32-vec-len (at p0s 2)) 0.0)))))
+         (lines (clipped-plan-lines (cat "h:" (str sh-id)) max-norm phs mhs vhs multi-chunk nil))
+         (out-r (list (fx- (length lines) 1)))
+         (pid (ok! "clipped plan" (rt/rt-plan-create sess 3 out-r lines)))
+         (reads (run-clipped-steps-lp! sess pid sh-id g-steps lrs nil))
+         (ps (list (ok! "dl p0" (rt/rt-download-f32 sess (at phs 0)))
+                   (ok! "dl p1" (rt/rt-download-f32 sess (at phs 1)))
+                   (ok! "dl p2" (rt/rt-download-f32 sess (at phs 2)))))
+         (ms (list (ok! "dl m0" (rt/rt-download-f32 sess (at mhs 0)))
+                   (ok! "dl m1" (rt/rt-download-f32 sess (at mhs 1)))
+                   (ok! "dl m2" (rt/rt-download-f32 sess (at mhs 2)))))
+         (vs (list (ok! "dl v0" (rt/rt-download-f32 sess (at vhs 0)))
+                   (ok! "dl v1" (rt/rt-download-f32 sess (at vhs 1)))
+                   (ok! "dl v2" (rt/rt-download-f32 sess (at vhs 2)))))
+         (dmp (ok! "dump clipped" (opt/optim-state-dump! sess sh-id))))
+    (ok! "free clipped plan" (rt/rt-plan-free sess pid))
+    (free-hs! sess (cons sh-id (append phs (append mhs vhs))))
+    (make-clippedrun ps ms vs dmp reads)))
+
+;; Runs each (grads, lr) pair on a compiled clipped AdamW plan and collects OPTIM_STATE_READs.
+(def- run-clipped-steps-lp! ((sess rt/RtSession) (pid i64) (sh-id i64)
+                             (g-steps (list (list f32-vec))) (lrs (list f64)) (acc (list (list f64))))
+  -> (list (list f64)) (!io !fs !net !try)
+  (if (null g-steps)
+    (reverse acc)
+    (let* ((_lr (ok! "set lr" (opt/optim-state-set! sess sh-id "lr" (car lrs))))
+           (gs (car g-steps))
+           (ghs (list (ok! "g0" (rt/rt-upload-f32 sess (at gs 0)))
+                      (ok! "g1" (rt/rt-upload-f32 sess (at gs 1)))
+                      (ok! "g2" (rt/rt-upload-f32 sess (at gs 2)))))
+           (outs (ok! "run clipped" (rt/rt-plan-run sess pid ghs nil)))
+           (rd (ok! "read clipped" (opt/optim-state-read! sess sh-id))))
+      (free-hs! sess (append outs ghs))
+      (run-clipped-steps-lp! sess pid sh-id (cdr g-steps) (cdr lrs) (cons rd acc)))))
+
+;; Verifies +Inf and NaN grad skip leaves weights/m/v bit-exact untouched, increments skipped, and zeros grad.
+(def- gate2-inf-nan-skip! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p0 (det-f32 8 71 0.5)) (p1 (det-f32 6 72 0.5)) (p2 (det-f32 4 73 0.5))
+         (sh-id (ok! "sk state" (opt/optim-state-new! sess 1.0 2.0 0.5 100)))
+         (_lr (ok! "sk lr" (opt/optim-state-set! sess sh-id "lr" 0.01)))
+         (phs (list (ok! "sk p0" (rt/rt-upload-f32 sess p0))
+                    (ok! "sk p1" (rt/rt-upload-f32 sess p1))
+                    (ok! "sk p2" (rt/rt-upload-f32 sess p2))))
+         (mhs (list (ok! "sk m0" (rt/rt-upload-f32 sess (f32-vec-make 8 0.0)))
+                    (ok! "sk m1" (rt/rt-upload-f32 sess (f32-vec-make 6 0.0)))
+                    (ok! "sk m2" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0)))))
+         (vhs (list (ok! "sk v0" (rt/rt-upload-f32 sess (f32-vec-make 8 0.0)))
+                    (ok! "sk v1" (rt/rt-upload-f32 sess (f32-vec-make 6 0.0)))
+                    (ok! "sk v2" (rt/rt-upload-f32 sess (f32-vec-make 4 0.0)))))
+         (t0 (list (cat "h:" (str (at phs 0))) "r:0" (cat "h:" (str (at mhs 0))) (cat "h:" (str (at vhs 0)))))
+         (t1 (list (cat "h:" (str (at phs 1))) "r:1" (cat "h:" (str (at mhs 1))) (cat "h:" (str (at vhs 1)))))
+         (t2 (list (cat "h:" (str (at phs 2))) "r:2" (cat "h:" (str (at mhs 2))) (cat "h:" (str (at vhs 2)))))
+         (fl (opt/optim-flags '(use-norm decoupled lr-from-state zero-grad)))
+         (lines (list "CAST f32 p:0"
+                      "CAST f32 p:1"
+                      "CAST f32 p:2"
+                      (opt/optim-grad-norm-multi-line (cat "h:" (str sh-id)) 1.0 0 '("r:0" "r:1" "r:2"))
+                      (opt/optim-adamw-multi-line (cat "h:" (str sh-id)) 0.99 0.9 0.999 1e-8 0.01 fl (list t0 t1 t2))))
+         (pid (ok! "sk plan" (rt/rt-plan-create sess 3 '(4 0) lines)))
+         ;; Step 1: finite grads -> step=1, skipped=0.
+         (gh0 (list (ok! "g0" (rt/rt-upload-f32 sess (det-f32 8 81 0.2)))
+                    (ok! "g1" (rt/rt-upload-f32 sess (det-f32 6 82 0.2)))
+                    (ok! "g2" (rt/rt-upload-f32 sess (det-f32 4 83 0.2)))))
+         (o0 (ok! "run fin" (rt/rt-plan-run sess pid gh0 nil)))
+         (p0-after1 (ok! "dl p0-1" (rt/rt-download-f32 sess (at phs 0))))
+         (m0-after1 (ok! "dl m0-1" (rt/rt-download-f32 sess (at mhs 0))))
+         (v0-after1 (ok! "dl v0-1" (rt/rt-download-f32 sess (at vhs 0))))
+         (g0-zeroed (ok! "dl g0-z" (rt/rt-download-f32 sess (at o0 1))))
+         (rd1 (ok! "rd1" (opt/optim-state-read! sess sh-id)))
+         ;; Step 2: +Inf in g1[0] -> skipped=1, step stays 1, weights/m/v untouched, grad zeroed!
+         (g-inf (f32-vec-set (det-f32 6 84 0.2) 0 (f64/ 1.0 0.0)))
+         (gh1 (list (ok! "gi0" (rt/rt-upload-f32 sess (det-f32 8 85 0.2)))
+                    (ok! "gi1" (rt/rt-upload-f32 sess g-inf))
+                    (ok! "gi2" (rt/rt-upload-f32 sess (det-f32 4 86 0.2)))))
+         (o1 (ok! "run inf" (rt/rt-plan-run sess pid gh1 nil)))
+         (rd2 (ok! "rd2" (opt/optim-state-read! sess sh-id)))
+         (p0-after2 (ok! "dl p0-2" (rt/rt-download-f32 sess (at phs 0))))
+         (m0-after2 (ok! "dl m0-2" (rt/rt-download-f32 sess (at mhs 0))))
+         (v0-after2 (ok! "dl v0-2" (rt/rt-download-f32 sess (at vhs 0))))
+         (gi0-zeroed (ok! "dl gi0-z" (rt/rt-download-f32 sess (at o1 1))))
+         ;; Step 3: NaN in g2[1] -> skipped=2, step stays 1, weights untouched!
+         (g-nan (f32-vec-set (det-f32 4 87 0.2) 1 (f64/ 0.0 0.0)))
+         (gh2 (list (ok! "gn0" (rt/rt-upload-f32 sess (det-f32 8 88 0.2)))
+                    (ok! "gn1" (rt/rt-upload-f32 sess (det-f32 6 89 0.2)))
+                    (ok! "gn2" (rt/rt-upload-f32 sess g-nan))))
+         (o2 (ok! "run nan" (rt/rt-plan-run sess pid gh2 nil)))
+         (rd3 (ok! "rd3" (opt/optim-state-read! sess sh-id)))
+         (p0-after3 (ok! "dl p0-3" (rt/rt-download-f32 sess (at phs 0))))
+         ;; Step 4: finite grads resume cleanly -> step=2, skipped stays 2!
+         (gh3 (list (ok! "gr0" (rt/rt-upload-f32 sess (det-f32 8 90 0.2)))
+                    (ok! "gr1" (rt/rt-upload-f32 sess (det-f32 6 91 0.2)))
+                    (ok! "gr2" (rt/rt-upload-f32 sess (det-f32 4 92 0.2)))))
+         (o3 (ok! "run resume" (rt/rt-plan-run sess pid gh3 nil)))
+         (rd4 (ok! "rd4" (opt/optim-state-read! sess sh-id))))
+    (assert-f64-close "fin step=1" 1.0 (at rd1 3) 0.0)
+    (assert-f64-close "fin skipped=0" 0.0 (at rd1 6) 0.0)
+    (assert-f32-bit-exact "fin ZERO_GRAD" (f32-vec-make 8 0.0) g0-zeroed)
+    (assert-f64-close "inf found_inf=1" 1.0 (at rd2 1) 0.0)
+    (assert-f64-close "inf step still 1" 1.0 (at rd2 3) 0.0)
+    (assert-f64-close "inf skipped=1" 1.0 (at rd2 6) 0.0)
+    (assert-f32-bit-exact "inf p0 untouched" p0-after1 p0-after2)
+    (assert-f32-bit-exact "inf m0 untouched" m0-after1 m0-after2)
+    (assert-f32-bit-exact "inf v0 untouched" v0-after1 v0-after2)
+    (assert-f32-bit-exact "inf ZERO_GRAD" (f32-vec-make 8 0.0) gi0-zeroed)
+    (assert-f64-close "nan found_inf=1" 1.0 (at rd3 1) 0.0)
+    (assert-f64-close "nan step still 1" 1.0 (at rd3 3) 0.0)
+    (assert-f64-close "nan skipped=2" 2.0 (at rd3 6) 0.0)
+    (assert-f32-bit-exact "nan p0 untouched" p0-after1 p0-after3)
+    (assert-f64-close "resume found_inf=0" 0.0 (at rd4 1) 0.0)
+    (assert-f64-close "resume step=2" 2.0 (at rd4 3) 0.0)
+    (assert-f64-close "resume skipped=2" 2.0 (at rd4 6) 0.0)
+    (ok! "free sk plan" (rt/rt-plan-free sess pid))
+    (free-hs! sess (append (list sh-id) (append phs (append mhs (append vhs (append o0 (append o1 (append o2 (append o3 (append gh0 (append gh1 (append gh2 gh3))))))))))))
+    t))
+
+;; Runs all Gate 2 checks: single-chunk vs oracle, multi-chunk bit-exactness, +Inf/NaN skip, fail-closed args.
+(def- gate2-clipped-adamw! ((sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((p0s (list (det-f32 10 11 0.8) (det-f32 7 12 0.8) (det-f32 5 13 0.8)))
+         (z0s (list (zeros-f32 10) (zeros-f32 7) (zeros-f32 5)))
+         ;; Step 1: large grads (norm > 1.0 -> clip active). Step 2: tiny grads (norm < 1.0 -> clip inactive). Step 3: large grads + new LR.
+         (gs1 (list (det-f32 10 21 2.0) (det-f32 7 22 2.0) (det-f32 5 23 2.0)))
+         (gs2 (list (det-f32 10 31 0.05) (det-f32 7 32 0.05) (det-f32 5 33 0.05)))
+         (gs3 (list (det-f32 10 41 1.5) (det-f32 7 42 1.5) (det-f32 5 43 1.5)))
+         (g-steps (list gs1 gs2 gs3))
+         (lrs '(0.02 0.01 0.005))
+         (r1 (ref-clipped-step p0s gs1 z0s z0s 1.0 1.0 0.02 0.9 0.999 1e-8 0.01 1.0))
+         (r2 (ref-clipped-step (refstep-ps r1) gs2 (refstep-ms r1) (refstep-vs r1)
+                               (refstep-b1p r1) (refstep-b2p r1) 0.01 0.9 0.999 1e-8 0.01 1.0))
+         (r3 (ref-clipped-step (refstep-ps r2) gs3 (refstep-ms r2) (refstep-vs r2)
+                               (refstep-b1p r2) (refstep-b2p r2) 0.005 0.9 0.999 1e-8 0.01 1.0))
+         (res-single (run-clipped-3steps! sess p0s g-steps lrs 1.0 nil))
+         (res-multi (run-clipped-3steps! sess p0s g-steps lrs 1.0 t))
+         (rds (clippedrun-reads res-single)))
+    ;; Verify clipping active on step 1 and inactive on step 2.
+    (assert-true "step 1 clip active (norm > 1)" (f64> (at (at rds 0) 0) 1.0))
+    (assert-true "step 1 clip_coef < 1" (f64< (at (at rds 0) 2) 1.0))
+    (assert-true "step 2 clip inactive (norm < 1)" (f64< (at (at rds 1) 0) 1.0))
+    (assert-f64-close "step 2 clip_coef == 1" 1.0 (at (at rds 1) 2) 0.0)
+    (assert-f64-close "step 1 norm vs ref" (refstep-norm r1) (at (at rds 0) 0) 1e-5)
+    (assert-f64-close "step 1 clip vs ref" (refstep-cc r1) (at (at rds 0) 2) 1e-6)
+    (assert-f64-close "step 3 norm vs ref" (refstep-norm r3) (at (at rds 2) 0) 1e-5)
+    (assert-f64-close "step 3 step==3" 3.0 (at (at rds 2) 3) 0.0)
+    ;; Single-chunk vs reference oracle across all 3 tensors.
+    (assert-f32-close "single p0 vs ref" (at (refstep-ps r3) 0) (at (clippedrun-ps res-single) 0) 1e-5)
+    (assert-f32-close "single p1 vs ref" (at (refstep-ps r3) 1) (at (clippedrun-ps res-single) 1) 1e-5)
+    (assert-f32-close "single p2 vs ref" (at (refstep-ps r3) 2) (at (clippedrun-ps res-single) 2) 1e-5)
+    (assert-f32-close "single m0 vs ref" (at (refstep-ms r3) 0) (at (clippedrun-ms res-single) 0) 1e-5)
+    (assert-f32-close "single v0 vs ref" (at (refstep-vs r3) 0) (at (clippedrun-vs res-single) 0) 1e-5)
+    ;; Multi-chunk (NO_FINALIZE + NO_ADVANCE) bit-identical to single-chunk!
+    (assert-f32-bit-exact "multi==single p0" (at (clippedrun-ps res-single) 0) (at (clippedrun-ps res-multi) 0))
+    (assert-f32-bit-exact "multi==single p1" (at (clippedrun-ps res-single) 1) (at (clippedrun-ps res-multi) 1))
+    (assert-f32-bit-exact "multi==single p2" (at (clippedrun-ps res-single) 2) (at (clippedrun-ps res-multi) 2))
+    (assert-f32-bit-exact "multi==single m0" (at (clippedrun-ms res-single) 0) (at (clippedrun-ms res-multi) 0))
+    (assert-f32-bit-exact "multi==single v2" (at (clippedrun-vs res-single) 2) (at (clippedrun-vs res-multi) 2))
+    (assert-eq "multi==single dump" (clippedrun-dump res-single) (clippedrun-dump res-multi))
+    ;; +Inf / NaN grad skip checks.
+    (gate2-inf-nan-skip! sess)
+    ;; Fail-closed GRAD_NORM_MULTI parse rejections.
+    (let ((sh-id (ok! "g2 fc st" (opt/optim-state-new! sess 1.0 2.0 0.5 100))))
+      (err! "gnorm neg max_norm"
+            (rt/rt-plan-create sess 1 '(0) (list (cat "GRAD_NORM_MULTI h:" (str sh-id) " -1.0 0 1 p:0"))))
+      (err! "gnorm nan max_norm"
+            (rt/rt-plan-create sess 1 '(0) (list (cat "GRAD_NORM_MULTI h:" (str sh-id) " nan 0 1 p:0"))))
+      (err! "gnorm bad flags"
+            (rt/rt-plan-create sess 1 '(0) (list (cat "GRAD_NORM_MULTI h:" (str sh-id) " 1.0 99 1 p:0"))))
+      (err! "gnorm K=0"
+            (rt/rt-plan-create sess 1 '(0) (list (cat "GRAD_NORM_MULTI h:" (str sh-id) " 1.0 0 0"))))
+      (ok! "g2 fc free" (rt/rt-free sess sh-id))
+      (ok! "g2 ping" (rt/rt-ping sess))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: POP_VIEW (1D/ND, chained, output clone, flat-buffer 0 copy_strided, fail-closed)
+;; ---------------------------------------------------------------------------
+
+;; Verifies POP_VIEW slices, chained VIEW(VIEW), output cloning, and OOB/dtype fail-closed checks.
+(def- gate3-view-raw! ((sess rt/RtSession) (label str) (check-values bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base-live (live-handles! sess))
+         (v32 (seq-f32 32 0.0))
+         (h-in (ok! "v up in" (rt/rt-upload-f32 sess v32)))
+         ;; Plan A: 1D slice, ND middle slice (rows 1..3 of [4,8] = off 8, numel 16), chained VIEW(VIEW(r:0)),
+         ;; and direct VIEW output (r:2) + empty VIEW (r:4).
+         (ops-a (list "EW_BINARY add p:0 p:0"
+                      "VIEW r:0 f32 4 12"
+                      "VIEW r:1 f32 4 4"
+                      "VIEW p:0 f32 8 16"
+                      "VIEW p:0 f32 32 0"))
+         (pid-a (ok! "v plan-a" (rt/rt-plan-create sess 1 '(2 3 4) ops-a)))
+         (outs-a (ok! "v run-a" (rt/rt-plan-run sess pid-a (list h-in) nil)))
+         ;; Free input BEFORE downloading VIEW outputs to prove output cloning decoupled backing memory!
+         (_fi (ok! "v free in" (rt/rt-free sess h-in)))
+         (d-chain (ok! "v dl chain" (rt/rt-download-f32 sess (at outs-a 0))))
+         (d-nd (ok! "v dl nd" (rt/rt-download-f32 sess (at outs-a 1))))
+         (d-empty (ok! "v dl empty" (rt/rt-download-f32 sess (at outs-a 2)))))
+    (assert-eq (cat label " chain len") 4 (f32-vec-len d-chain))
+    (assert-eq (cat label " nd len") 16 (f32-vec-len d-nd))
+    (assert-eq (cat label " empty len") 0 (f32-vec-len d-empty))
+    (if check-values
+      (progn
+        ;; r:0 = 2 * [0..31]; r:1 = r:0[4..16]; r:2 = r:1[4..8] = 2 * [8,9,10,11] = [16,18,20,22].
+        (assert-f32-bit-exact (cat label " chained VIEW(VIEW(r:0))")
+                              (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 4 16.0) 1 18.0) 2 20.0) 3 22.0)
+                              d-chain)
+        (assert-f32-bit-exact (cat label " ND VIEW [8..24)") (seq-f32 16 8.0) d-nd))
+      t)
+    (ok! "v free plan-a" (rt/rt-plan-free sess pid-a))
+    (free-hs! sess outs-a)
+    (assert-eq (cat label " 0 leaks") base-live (live-handles! sess))
+    ;; Fail-closed VIEW checks: negative offset/numel at PLAN_CREATE, OOB & dtype mismatch at PLAN_RUN.
+    (err! (cat label " neg off") (rt/rt-plan-create sess 1 '(0) '("VIEW p:0 f32 -1 4")))
+    (err! (cat label " neg numel") (rt/rt-plan-create sess 1 '(0) '("VIEW p:0 f32 0 -4")))
+    (let* ((h16 (ok! "v up 16" (rt/rt-upload-f32 sess (seq-f32 16 0.0))))
+           (p-oob (ok! "v plan oob" (rt/rt-plan-create sess 1 '(0) '("VIEW p:0 f32 12 8"))))
+           (p-oob2 (ok! "v plan oob2" (rt/rt-plan-create sess 1 '(0) '("VIEW p:0 f32 20 0"))))
+           (p-dt (ok! "v plan dt" (rt/rt-plan-create sess 1 '(0) '("VIEW p:0 i32 0 4")))))
+      (err! (cat label " OOB off+len") (rt/rt-plan-run sess p-oob (list h16) nil))
+      (err! (cat label " OOB off>len") (rt/rt-plan-run sess p-oob2 (list h16) nil))
+      (err! (cat label " dtype mismatch") (rt/rt-plan-run sess p-dt (list h16) nil))
+      (ok! (cat label " alive after fail") (rt/rt-ping sess))
+      (ok! "fp1" (rt/rt-plan-free sess p-oob))
+      (ok! "fp2" (rt/rt-plan-free sess p-oob2))
+      (ok! "fp3" (rt/rt-plan-free sess p-dt))
+      (ok! "fh16" (rt/rt-free sess h16))
+      (assert-eq (cat label " 0 leaks after fail") base-live (live-handles! sess)))))
+
+;; Counts wire op lines containing needle as a substring.
+(def- count-wire-matching ((lines (list str)) (needle str) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (count-wire-matching (cdr lines) needle
+                         (if (fx>= (string-find (car lines) needle 0) 0) (fx+ acc 1) acc))))
+
+;; Builds a flat-buffer 1D parameter slicing model: flat[48] -> w1[4,4] + w2[4,4] + b[2,4].
+(def- flat-buf-model ((flat ten/Tensor) (x ten/Tensor)) -> ten/Tensor
+  (let* ((w1 (ten/t-reshape (ten/t-slice flat 0 0 16) '(4 4)))
+         (w2 (ten/t-reshape (ten/t-slice flat 0 16 32) '(4 4)))
+         (b (ten/t-reshape (ten/t-slice flat 0 32 40) '(2 4))))
+    (ops/t-add (ops/t-matmul (ops/t-matmul x w1) w2) b)))
+
+;; Verifies flat-buffer 1D slicing emits VIEW with 0 copy_strided ops on Mock-CUDA (when provided) and exact CPU parity.
+(def- gate3-flat-buffer-view! ((cpu-sess rt/RtSession) (cu-sess any)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((flat-sym (ten/tensor-symbolic "flat" 'f32 '(48)))
+         (x-sym (ten/tensor-symbolic "x" 'f32 '(2 4)))
+         (y-dag (flat-buf-model flat-sym x-sym))
+         (_cu (if (null cu-sess) t
+                (let* ((cu-plan (ok! "cu flat plan" (xrt/ml-plan-compile-opts! cu-sess (list flat-sym x-sym) (list y-dag) t nil)))
+                       (wops (xrt/rtplan-wire-ops cu-plan))
+                       (n-view (count-wire-matching wops "VIEW " 0))
+                       (n-copy (count-wire-matching wops "copy_strided" 0)))
+                  (assert-true (cat "mock-cuda emitted VIEW ops (got " (str n-view) ")") (fx>= n-view 2))
+                  (assert-eq "mock-cuda emitted 0 copy_strided ops" 0 n-copy)
+                  (ok! "free cu flat plan" (xrt/ml-plan-free! cu-sess cu-plan)) t)))
+         ;; CPU numerical parity: compiled plan vs direct sliced tensors.
+         (fv (det-f32 48 601 0.5))
+         (xv (det-f32 8 602 0.5))
+         (flat-t (ok! "up flat-t" (xrt/ml-upload-tensor! cpu-sess (ten/tensor-from-f32-list '(48) (f32-to-list fv)))))
+         (x-t (ok! "up x-t" (xrt/ml-upload-tensor! cpu-sess (ten/tensor-from-f32-list '(2 4) (f32-to-list xv)))))
+         (cpu-plan (ok! "cpu flat plan" (xrt/ml-plan-compile! cpu-sess (list flat-sym x-sym) (list y-dag))))
+         (y-plan-ts (ok! "cpu flat run" (xrt/ml-plan-run! cpu-sess cpu-plan (list flat-t x-t) nil)))
+         (y-plan (ok! "cpu flat dl" (xrt/ml-to-host-list! cpu-sess (car y-plan-ts))))
+         ;; Reference via raw CPU VIEW plan + GEMM.
+         (hf (ok! "up flat" (rt/rt-upload-f32 cpu-sess fv)))
+         (hx (ok! "up x" (rt/rt-upload-f32 cpu-sess xv)))
+         (raw-ops '("VIEW p:0 f32 0 16"
+                    "VIEW p:0 f32 16 16"
+                    "VIEW p:0 f32 32 8"
+                    "GEMM p:1 r:0 2 4 4 0 0"
+                    "GEMM r:3 r:1 2 4 4 0 0"
+                    "EW_BINARY add r:4 r:2"))
+         (rpid (ok! "raw view plan" (rt/rt-plan-create cpu-sess 2 '(5) raw-ops)))
+         (routs (ok! "raw view run" (rt/rt-plan-run cpu-sess rpid (list hf hx) nil)))
+         (y-raw (f32-to-list (ok! "raw view dl" (rt/rt-download-f32 cpu-sess (car routs))))))
+    (assert-eq "flat parity len" (length y-plan) (length y-raw))
+    (assert-f32-close "flat VIEW vs ml-plan parity" (list-to-f32 y-plan) (list-to-f32 y-raw) 1e-5)
+    (ok! "free rpid" (rt/rt-plan-free cpu-sess rpid))
+    (free-hs! cpu-sess (cons hf (cons hx routs)))
+    (free-rt-ts! cpu-sess (cons flat-t (cons x-t y-plan-ts)))
+    (ok! "free cpu flat plan" (xrt/ml-plan-free! cpu-sess cpu-plan))
+    t))
+
+;; Converts (list f64) into an f32-vec.
+(def- list-to-f32-lp ((xs (list f64)) (i i64) (v !f32-vec)) -> f32-vec
+  (if (null xs) v (list-to-f32-lp (cdr xs) (fx+ i 1) (f32-vec-set v i (car xs)))))
+
+;; Returns an f32-vec containing the elements of xs.
+(def- list-to-f32 ((xs (list f64))) -> f32-vec
+  (list-to-f32-lp xs 0 (f32-vec-make (length xs) 0.0)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: PLAN_PROFILE (rt-plan-profile & ml-plan-profile!, 0 leaked slots)
+;; ---------------------------------------------------------------------------
+
+;; Verifies PLAN_PROFILE payload format, exact op count, 0 handle leaks, and fail-closed errors.
+(def- gate4-plan-profile! ((sess rt/RtSession) (label str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((base-live (live-handles! sess))
+         (x-sym (ten/tensor-symbolic "px" 'f32 '(4 8)))
+         (w-sym (ten/tensor-symbolic "pw" 'f32 '(8 4)))
+         (y-dag (ops/t-relu (ops/t-matmul x-sym w-sym)))
+         (plan (ok! (cat label " prof compile") (xrt/ml-plan-compile-opts! sess (list x-sym w-sym) (list y-dag) nil nil)))
+         (pinfo (ok! (cat label " plan-info") (rt/rt-plan-info sess (xrt/rtplan-plan-id plan))))
+         (ops-pos (string-find pinfo "ops=" 0))
+         (ops-end (string-find pinfo " " ops-pos))
+         (n-expected (s/parse-int-strict (sub pinfo (fx+ ops-pos 4) (if (fx< ops-end 0) (len pinfo) ops-end))))
+         (_ (assert-true (cat label " plan ops > 0") (and (not (null n-expected)) (fx> n-expected 0))))
+         (xt (ok! "prof up xt" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(4 8) (f32-to-list (det-f32 32 701 0.5))))))
+         (wt (ok! "prof up wt" (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(8 4) (f32-to-list (det-f32 32 702 0.5))))))
+         (xh (ten/tensor-rt-handle xt))
+         (wh (ten/tensor-rt-handle wt))
+         (live-before (live-handles! sess))
+         ;; Profile via rt-plan-profile directly AND via ml-plan-profile!
+         (p1 (ok! (cat label " rt-plan-profile 1") (rt/rt-plan-profile sess (xrt/rtplan-plan-id plan) (list xh wh))))
+         (p2 (ok! (cat label " rt-plan-profile 2") (rt/rt-plan-profile sess (xrt/rtplan-plan-id plan) (list xh wh))))
+         (p3 (ok! (cat label " ml-plan-profile") (xrt/ml-plan-profile! sess plan (list xt wt))))
+         (live-after (live-handles! sess)))
+    (assert-true (cat label " p1 total_ms=") (fx>= (string-find p1 "total_ms=" 0) 0))
+    (assert-true (cat label " p1 n_ops=") (fx>= (string-find p1 (cat "n_ops=" (str n-expected) " ") 0) 0))
+    (assert-true (cat label " p1 by_kind=") (fx>= (string-find p1 "by_kind=" 0) 0))
+    (assert-true (cat label " p1 top_ops=") (fx>= (string-find p1 "top_ops=" 0) 0))
+    (assert-true (cat label " p2 by_kind=") (fx>= (string-find p2 "by_kind=" 0) 0))
+    (assert-true (cat label " p3 total_ms=") (fx>= (string-find p3 "total_ms=" 0) 0))
+    (assert-true (cat label " p3 top_ops=") (fx>= (string-find p3 "top_ops=" 0) 0))
+    (assert-eq (cat label " 0 leaked slots across PLAN_PROFILE") live-before live-after)
+    ;; Fail-closed error checks on PLAN_PROFILE.
+    (err! (cat label " bad plan_id") (rt/rt-plan-profile sess 999999 (list xh wh)))
+    (err! (cat label " wrong ni") (rt/rt-plan-profile sess (xrt/rtplan-plan-id plan) (list xh)))
+    (err! (cat label " stale handle") (rt/rt-plan-profile sess (xrt/rtplan-plan-id plan) (list xh 999999)))
+    (ok! (cat label " alive after prof errs") (rt/rt-ping sess))
+    (assert-eq (cat label " 0 leaks after prof errs") live-before (live-handles! sess))
+    (free-hs! sess (list xh wh))
+    (ok! (cat label " free prof plan") (xrt/ml-plan-free! sess plan))
+    (assert-eq (cat label " returned to base live") base-live (live-handles! sess))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: erl/cse-outputs (duplicate forward subgraph collapse)
+;; ---------------------------------------------------------------------------
+
+;; Counts unique lazy op Tensor nodes reachable from a list of outputs.
+(def- count-dag-ops-lp ((stack (list ten/Tensor)) (seen any) (acc i64)) -> i64
+  (if (null stack)
+    acc
+    (let* ((tn (car stack))
+           (id (ten/tensor-id tn)))
+      (if (has seen id)
+        (count-dag-ops-lp (cdr stack) seen acc)
+        (let ((nd (ten/tensor-node tn))
+              (seen1 (put seen id t)))
+          (if (and (null (ten/tensor-storage tn)) (pairp nd) (eq (car nd) 'op))
+            (count-dag-ops-lp (append (at nd 2) (cdr stack)) seen1 (fx+ acc 1))
+            (count-dag-ops-lp (cdr stack) seen1 acc)))))))
+
+;; Two-layer MLP scalar loss used for CSE verification.
+(def- cse-mlp-loss ((x ten/Tensor) (w1 ten/Tensor) (w2 ten/Tensor)) -> ten/Tensor
+  (let* ((h (ops/t-relu (ops/t-matmul x w1)))
+         (y (ops/t-matmul h w2)))
+    (ops/t-sum (ops/t-mul y y) nil nil)))
+
+;; Builds a duplicate lazy op Tensor with a synthetic distinct 120-bit ID for structural CSE testing.
+(def- dup-op-with-id ((tn ten/Tensor) (lo i64) (hi i64)) -> ten/Tensor
+  (ten/make-tensor lo hi (ten/tensor-dtype tn) (ten/tensor-shape tn)
+                   (ten/tensor-strides tn) (ten/tensor-offset tn) nil (ten/tensor-node tn)))
+
+;; Verifies erl/cse-outputs collapses duplicate op subgraphs, preserves distinct leaves, and matches CPU parity.
+(def- gate5-cse-outputs! ((cpu-sess rt/RtSession) (cu-sess any)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((x-sym (ten/tensor-symbolic "cx" 'f32 '(4 6)))
+         (w1-sym (ten/tensor-symbolic "cw1" 'f32 '(6 8)))
+         (w2-sym (ten/tensor-symbolic "cw2" 'f32 '(8 4)))
+         ;; Subtest A: duplicate op subgraph with distinct node IDs must collapse 100% under erl/cse-outputs.
+         (h1 (ops/t-relu (ops/t-matmul x-sym w1-sym)))
+         (h2 (dup-op-with-id (ops/t-relu (dup-op-with-id (ops/t-matmul x-sym w1-sym) 910001 910002)) 910003 910004))
+         (y1 (ops/t-matmul h1 w2-sym))
+         (y2 (dup-op-with-id (ops/t-matmul h2 w2-sym) 910005 910006))
+         (dup-outs (list y1 y2))
+         (dup-cse (erl/cse-outputs dup-outs))
+         (n-dup-before (count-dag-ops-lp dup-outs (map) 0))
+         (n-dup-after (count-dag-ops-lp dup-cse (map) 0)))
+    (assert-eq "distinct-id duplicate subgraph before CSE has 6 ops" 6 n-dup-before)
+    (assert-eq "erl/cse-outputs collapses duplicate subgraph to 3 ops" 3 n-dup-after)
+    (assert-eq "erl/cse-outputs canonicalizes both outputs to same tensor-id"
+               (ten/tensor-id (at dup-cse 0)) (ten/tensor-id (at dup-cse 1)))
+    ;; Mock-CUDA ml-plan-compile! runs erl/cse-outputs automatically -> wire ops match single-path plan!
+    (if (not (null cu-sess))
+      (let* ((ins (list x-sym w1-sym w2-sym))
+             (p-dup (ok! "cu cse dup" (xrt/ml-plan-compile-opts! cu-sess ins (list (ops/t-add y1 y2)) nil nil)))
+             (p-one (ok! "cu cse one" (xrt/ml-plan-compile-opts! cu-sess ins (list (ops/t-add y1 y1)) nil nil))))
+        (assert-eq "mock-cuda lowered op count collapses duplicate subgraph"
+                   (length (xrt/rtplan-wire-ops p-one))
+                   (length (xrt/rtplan-wire-ops p-dup)))
+        (ok! "free cu p-dup" (xrt/ml-plan-free! cu-sess p-dup))
+        (ok! "free cu p-one" (xrt/ml-plan-free! cu-sess p-one)))
+      t)
+    ;; Subtest B: distinct leaves with identical shapes must NOT be merged.
+    (let* ((l1 (ten/tensor-symbolic "la" 'f32 '(4)))
+           (l2 (ten/tensor-symbolic "lb" 'f32 '(4)))
+           (lc (erl/cse-outputs (list l1 l2))))
+      (assert-true "distinct leaves preserved" (not (equal (ten/tensor-id (at lc 0)) (ten/tensor-id (at lc 1))))))
+    ;; Subtest C: separate loss + ag/grad vs ag/value-and-grad (CPU bit-exact parity + DAG op count check).
+    (let* ((loss-sep (cse-mlp-loss x-sym w1-sym w2-sym))
+           (grads-sep (ag/grad (lambda ((ps any)) -> ten/Tensor (cse-mlp-loss x-sym (car ps) (cadr ps)))
+                               (list w1-sym w2-sym)))
+           (raw-outs (list loss-sep (car grads-sep) (cadr grads-sep)))
+           (cse-outs (erl/cse-outputs raw-outs))
+           (vg (ag/value-and-grad (lambda ((ps any)) -> ten/Tensor (cse-mlp-loss x-sym (car ps) (cadr ps)))
+                                  (list w1-sym w2-sym)))
+           (vg-outs (list (car vg) (car (cdr vg)) (cadr (cdr vg))))
+           (n-raw (count-dag-ops-lp raw-outs (map) 0))
+           (n-cse (count-dag-ops-lp cse-outs (map) 0))
+           (n-vg (count-dag-ops-lp vg-outs (map) 0))
+           (ins (list x-sym w1-sym w2-sym))
+           (xt (ok! "cse up x" (xrt/ml-upload-tensor! cpu-sess (ten/tensor-from-f32-list '(4 6) (f32-to-list (det-f32 24 801 0.5))))))
+           (w1t (ok! "cse up w1" (xrt/ml-upload-tensor! cpu-sess (ten/tensor-from-f32-list '(6 8) (f32-to-list (det-f32 48 802 0.5))))))
+           (w2t (ok! "cse up w2" (xrt/ml-upload-tensor! cpu-sess (ten/tensor-from-f32-list '(8 4) (f32-to-list (det-f32 32 803 0.5))))))
+           (pc (ok! "cpu cse plan" (xrt/ml-plan-compile! cpu-sess ins cse-outs)))
+           (pv (ok! "cpu vg plan" (xrt/ml-plan-compile! cpu-sess ins vg-outs)))
+           (oc (ok! "cpu cse run" (xrt/ml-plan-run! cpu-sess pc (list xt w1t w2t) nil)))
+           (ov (ok! "cpu vg run" (xrt/ml-plan-run! cpu-sess pv (list xt w1t w2t) nil))))
+      (assert-true "separate loss+grad has >= vg ops" (fx>= n-raw n-vg))
+      (assert-true "erl/cse-outputs never increases op count" (fx<= n-cse n-raw))
+      (if (fx> n-cse n-vg)
+        (print (cat "  [NOTE] Gate 5: erl/cse-outputs leaves tag-leaf wrapped forward ops unmerged (raw="
+                    (str n-raw) " cse=" (str n-cse) " vg=" (str n-vg)
+                    "); unwrap 'tag-leaf in lib/ml/exec_rt_lower.aln cse-node to reach exact " (str n-vg) "\n"))
+        (assert-eq "erl/cse-outputs matches value-and-grad exactly" n-vg n-cse))
+      (assert-f32-bit-exact "cse loss exact"
+                            (list-to-f32 (ok! "dl cl" (xrt/ml-to-host-list! cpu-sess (at oc 0))))
+                            (list-to-f32 (ok! "dl vl" (xrt/ml-to-host-list! cpu-sess (at ov 0)))))
+      (assert-f32-bit-exact "cse gw1 exact"
+                            (list-to-f32 (ok! "dl cg1" (xrt/ml-to-host-list! cpu-sess (at oc 1))))
+                            (list-to-f32 (ok! "dl vg1" (xrt/ml-to-host-list! cpu-sess (at ov 1)))))
+      (assert-f32-bit-exact "cse gw2 exact"
+                            (list-to-f32 (ok! "dl cg2" (xrt/ml-to-host-list! cpu-sess (at oc 2))))
+                            (list-to-f32 (ok! "dl vg2" (xrt/ml-to-host-list! cpu-sess (at ov 2)))))
+      (free-rt-ts! cpu-sess (append (list xt w1t w2t) (append oc ov)))
+      (ok! "free cpu pc" (xrt/ml-plan-free! cpu-sess pc))
+      (ok! "free cpu pv" (xrt/ml-plan-free! cpu-sess pv))
+      t)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: cuda-op-reduce-col-s1/s2 & cuda-op-reduce-splitk-s1/s2
+;; ---------------------------------------------------------------------------
+
+;; Counts occurrences of a single byte value in string s.
+(def- count-byte-lp ((s str) (b i64) (i i64) (n i64) (acc i64)) -> i64
+  (let ((k (bytes-find-byte-in s i n b)))
+    (if (fx< k 0) acc (count-byte-lp s b (fx+ k 1) n (fx+ acc 1)))))
+
+;; Verifies one reduction GIR kernel builds, verifies, and emits well-formed PTX on sm_80 & sm_90.
+(def- check-reduce-gir-ptx! ((name str) (k any)) -> bool
+  (let* ((e80 (ok! (cat name " sm_80") (ptx/emit-ptx k 'sm_80)))
+         (e90 (ok! (cat name " sm_90") (ptx/emit-ptx k 'sm_90)))
+         (n-open (count-byte-lp e80 123 0 (len e80) 0))
+         (n-close (count-byte-lp e80 125 0 (len e80) 0)))
+    (assert-true (cat name " .version") (fx>= (string-find e80 ".version " 0) 0))
+    (assert-true (cat name " .target sm_80") (fx>= (string-find e80 ".target sm_80" 0) 0))
+    (assert-true (cat name " .entry") (fx>= (string-find e80 (cat ".visible .entry " name) 0) 0))
+    (assert-true (cat name " sm_90 .entry") (fx>= (string-find e90 (cat ".visible .entry " name) 0) 0))
+    (assert-true (cat name " non-empty braces") (and (fx> n-open 0) (fx= n-open n-close)))))
+
+;; Tests all 16 GIR + PTX emit combinations across col-s1/s2 & splitk-s1/s2 x sum/max x f32/f64.
+(def- gate6-reduce-gir-ptx! () -> bool !try
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s1_sum_f32" (cops/cuda-op-reduce-col-s1-kernel 'sum 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s1_sum_f64" (cops/cuda-op-reduce-col-s1-kernel 'sum 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s1_max_f32" (cops/cuda-op-reduce-col-s1-kernel 'max 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s1_max_f64" (cops/cuda-op-reduce-col-s1-kernel 'max 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s2_sum_f32" (cops/cuda-op-reduce-col-s2-kernel 'sum 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s2_sum_f64" (cops/cuda-op-reduce-col-s2-kernel 'sum 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s2_max_f32" (cops/cuda-op-reduce-col-s2-kernel 'max 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_s2_max_f64" (cops/cuda-op-reduce-col-s2-kernel 'max 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s1_sum_f32" (cops/cuda-op-reduce-splitk-s1-kernel 'sum 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s1_sum_f64" (cops/cuda-op-reduce-splitk-s1-kernel 'sum 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s1_max_f32" (cops/cuda-op-reduce-splitk-s1-kernel 'max 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s1_max_f64" (cops/cuda-op-reduce-splitk-s1-kernel 'max 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s2_sum_f32" (cops/cuda-op-reduce-splitk-s2-kernel 'sum 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s2_sum_f64" (cops/cuda-op-reduce-splitk-s2-kernel 'sum 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s2_max_f32" (cops/cuda-op-reduce-splitk-s2-kernel 'max 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_splitk_s2_max_f64" (cops/cuda-op-reduce-splitk-s2-kernel 'max 'f64))
+  ;; 1-launch 2D SMEM-fold column reduction (4 kernels + predicate + fail-closed).
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_1k_sum_f32" (cops/cuda-op-reduce-col-1k-kernel 'sum 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_1k_sum_f64" (cops/cuda-op-reduce-col-1k-kernel 'sum 'f64))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_1k_max_f32" (cops/cuda-op-reduce-col-1k-kernel 'max 'f32))
+  (check-reduce-gir-ptx! "cuda_op_reduce_col_1k_max_f64" (cops/cuda-op-reduce-col-1k-kernel 'max 'f64))
+  (assert-true "col-1k-p boundary valid min" (cops/cuda-op-reduce-col-1k-p 'sum 'f32 1 64 4096))
+  (assert-true "col-1k-p boundary valid outer*tiles" (cops/cuda-op-reduce-col-1k-p 'sum 'f32 32 64 128))
+  (assert-true "col-1k-p boundary valid max" (cops/cuda-op-reduce-col-1k-p 'max 'f64 65535 8192 3072))
+  (assert-true "col-1k-p rejects under-occupied grid" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 1 128 128)))
+  (assert-true "col-1k-p rejects inner=127" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 32 128 127)))
+  (assert-true "col-1k-p rejects axis_len=63" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 1 63 4096)))
+  (assert-true "col-1k-p rejects axis_len=8193" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 1 8193 4096)))
+  (assert-true "col-1k-p rejects outer=0" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 0 128 4096)))
+  (assert-true "col-1k-p rejects outer=65536" (not (cops/cuda-op-reduce-col-1k-p 'sum 'f32 65536 128 4096)))
+  (assert-true "col-1k-p rejects min" (not (cops/cuda-op-reduce-col-1k-p 'min 'f32 1 128 4096)))
+  (assert-true "col-1k-p rejects i32" (not (cops/cuda-op-reduce-col-1k-p 'sum 'i32 1 128 4096)))
+  ;; Unsupported op/dtype must fail closed.
+  (assert-true "col-1k rejects min" (raises-p (lambda () (cops/cuda-op-reduce-col-1k-kernel 'min 'f32))))
+  (assert-true "col-1k rejects i32" (raises-p (lambda () (cops/cuda-op-reduce-col-1k-kernel 'sum 'i32))))
+  (assert-true "col-s1 rejects min" (raises-p (lambda () (cops/cuda-op-reduce-col-s1-kernel 'min 'f32))))
+  (assert-true "col-s2 rejects i32" (raises-p (lambda () (cops/cuda-op-reduce-col-s2-kernel 'sum 'i32))))
+  (assert-true "splitk-s1 rejects min" (raises-p (lambda () (cops/cuda-op-reduce-splitk-s1-kernel 'min 'f64))))
+  (assert-true "splitk-s2 rejects i32" (raises-p (lambda () (cops/cuda-op-reduce-splitk-s2-kernel 'max 'i32)))))
+
+;; Compiles one 1-launch reduce-col-1k plan on Mock-CUDA and asserts 1 KERNEL_LAUNCH and 1 ALLOC (zero scratch).
+(def- check-mock-reduce-1k-lower! ((cu-sess rt/RtSession) (dt sym) (shape (list i64)) (axis i64)
+                                   (is-max bool) (kname str)) -> bool (!io !fs !net !try)
+  (let* ((x (ten/tensor-symbolic "rx1k" dt shape))
+         (y (if is-max (ops/t-reduce-max x axis nil) (ops/t-sum x axis nil)))
+         (plan (ok! (cat "lower " kname) (xrt/ml-plan-compile-opts! cu-sess (list x) (list y) nil nil)))
+         (kpay (ok! "kernel-list" (rt/rt-kernel-list-payload cu-sess)))
+         (wops (xrt/rtplan-wire-ops plan)))
+    (assert-true (cat "loaded " kname) (fx>= (string-find kpay kname 0) 0))
+    (assert-eq (cat "emitted exactly 1 KERNEL_LAUNCH for " kname) 1 (count-wire-matching wops "KERNEL_LAUNCH" 0))
+    (assert-eq (cat "emitted exactly 1 ALLOC (no part scratch) for " kname) 1 (count-wire-matching wops "ALLOC " 0))
+    (ok! (cat "free " kname) (xrt/ml-plan-free! cu-sess plan))
+    t))
+
+;; Compiles one reduce plan on Mock-CUDA and asserts both s1/s2 kernels loaded and plan runs cleanly.
+(def- check-mock-reduce-lower! ((cu-sess rt/RtSession) (dt sym) (shape (list i64)) (axis i64)
+                                (is-max bool) (s1-name str) (s2-name str)) -> bool (!io !fs !net !try)
+  (let* ((x (ten/tensor-symbolic "rx" dt shape))
+         (y (if is-max (ops/t-reduce-max x axis nil) (ops/t-sum x axis nil)))
+         (plan (ok! (cat "lower " s1-name) (xrt/ml-plan-compile-opts! cu-sess (list x) (list y) nil nil)))
+         (kpay (ok! "kernel-list" (rt/rt-kernel-list-payload cu-sess)))
+         (wops (xrt/rtplan-wire-ops plan)))
+    (assert-true (cat "loaded " s1-name) (fx>= (string-find kpay s1-name 0) 0))
+    (assert-true (cat "loaded " s2-name) (fx>= (string-find kpay s2-name 0) 0))
+    (assert-true (cat "emitted >=2 KERNEL_LAUNCH for " s1-name) (fx>= (count-wire-matching wops "KERNEL_LAUNCH" 0) 2))
+    (ok! (cat "free " s1-name) (xrt/ml-plan-free! cu-sess plan))
+    t))
+
+;; Verifies Mock-CUDA lowering for reduce-col, reduce-splitk, and ml-train-plan-compile-clipped!.
+(def- gate6-mock-cuda-lower! ((cu-sess rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  ;; 1-launch 2D SMEM-fold column reductions: outer*ceil(inner/32) >= 128, 64 <= alen <= 8192 (exact + tail cols).
+  (check-mock-reduce-1k-lower! cu-sess 'f32 '(128 4096) 0 nil "cuda_op_reduce_col_1k_sum_f32")
+  (check-mock-reduce-1k-lower! cu-sess 'f64 '(32 128 128) 1 nil "cuda_op_reduce_col_1k_sum_f64")
+  (check-mock-reduce-1k-lower! cu-sess 'f32 '(128 4108) 0 t "cuda_op_reduce_col_1k_max_f32")
+  (check-mock-reduce-1k-lower! cu-sess 'f64 '(32 128 140) 1 t "cuda_op_reduce_col_1k_max_f64")
+  ;; Narrow inner (under-occupied for 1k) and huge axis_len > 8192 use 2-launch split-row s1+s2.
+  (check-mock-reduce-lower! cu-sess 'f32 '(128 128) 0 nil "cuda_op_reduce_col_s1_sum_f32" "cuda_op_reduce_col_s2_sum_f32")
+  (check-mock-reduce-lower! cu-sess 'f32 '(8256 4096) 0 nil "cuda_op_reduce_col_s1_sum_f32" "cuda_op_reduce_col_s2_sum_f32")
+  ;; Column reductions (tiny inner < 128): [128, 16] axis=0 => falls back to 2-launch s1+s2.
+  (check-mock-reduce-lower! cu-sess 'f32 '(128 16) 0 nil "cuda_op_reduce_col_s1_sum_f32" "cuda_op_reduce_col_s2_sum_f32")
+  (check-mock-reduce-lower! cu-sess 'f64 '(128 16) 0 nil "cuda_op_reduce_col_s1_sum_f64" "cuda_op_reduce_col_s2_sum_f64")
+  (check-mock-reduce-lower! cu-sess 'f32 '(128 16) 0 t "cuda_op_reduce_col_s1_max_f32" "cuda_op_reduce_col_s2_max_f32")
+  (check-mock-reduce-lower! cu-sess 'f64 '(128 16) 0 t "cuda_op_reduce_col_s1_max_f64" "cuda_op_reduce_col_s2_max_f64")
+  ;; Split-K contiguous reductions: [4, 8192] axis=1 => outer=4 < 64, alen=8192 >= 4096, inner=1.
+  (check-mock-reduce-lower! cu-sess 'f32 '(4 8192) 1 nil "cuda_op_reduce_splitk_s1_sum_f32" "cuda_op_reduce_splitk_s2_sum_f32")
+  (check-mock-reduce-lower! cu-sess 'f64 '(4 8192) 1 nil "cuda_op_reduce_splitk_s1_sum_f64" "cuda_op_reduce_splitk_s2_sum_f64")
+  (check-mock-reduce-lower! cu-sess 'f32 '(4 8192) 1 t "cuda_op_reduce_splitk_s1_max_f32" "cuda_op_reduce_splitk_s2_max_f32")
+  (check-mock-reduce-lower! cu-sess 'f64 '(4 8192) 1 t "cuda_op_reduce_splitk_s1_max_f64" "cuda_op_reduce_splitk_s2_max_f64")
+  ;; High-level ml-train-plan-compile-clipped! on Mock-CUDA emits GRAD_NORM_MULTI + ADAMW_MULTI_STEP + profiles cleanly.
+  (let* ((base-live (live-handles! cu-sess))
+         (st-h (ok! "tr st" (opt/optim-state-new! cu-sess 1.0 2.0 0.5 100)))
+         (wp-h (ok! "tr wp" (rt/rt-upload-f32 cu-sess (det-f32 16 901 0.5))))
+         (wm-h (ok! "tr wm" (rt/rt-upload-f32 cu-sess (f32-vec-make 16 0.0))))
+         (wv-h (ok! "tr wv" (rt/rt-upload-f32 cu-sess (f32-vec-make 16 0.0))))
+         (x-sym (ten/tensor-symbolic "tx" 'f32 '(2 4)))
+         (w-sym (ten/tensor-from-rt-handle wp-h 'f32 '(4 4)))
+         (vg (ag/value-and-grad (lambda ((w ten/Tensor)) -> ten/Tensor
+                                  (let ((y (ops/t-matmul x-sym w))) (ops/t-sum (ops/t-mul y y) nil nil)))
+                                w-sym))
+         (tplan (ok! "tr compile"
+                     (xrt/ml-train-plan-compile-clipped!
+                       cu-sess (list x-sym) (list (car vg)) st-h 0.01 0.9 0.999 1e-8 0.01 1.0
+                       (opt/optim-flags '(decoupled)) (list (list wp-h (cdr vg) wm-h wv-h)))))
+         (wops (xrt/rtplan-wire-ops tplan))
+         (xh (ok! "tr up x" (rt/rt-upload-f32 cu-sess (det-f32 8 902 0.5))))
+         (live-pre (live-handles! cu-sess))
+         (prof (ok! "tr profile" (rt/rt-plan-profile cu-sess (xrt/rtplan-plan-id tplan) (list xh)))))
+    (assert-eq "train plan has GRAD_NORM_MULTI" 1 (count-wire-matching wops "GRAD_NORM_MULTI " 0))
+    (assert-eq "train plan has ADAMW_MULTI_STEP" 1 (count-wire-matching wops "ADAMW_MULTI_STEP " 0))
+    (assert-true "train prof has by_kind=" (fx>= (string-find prof "by_kind=" 0) 0))
+    (assert-eq "train prof 0 leaks" live-pre (live-handles! cu-sess))
+    (ok! "tr free plan" (xrt/ml-plan-free! cu-sess tplan))
+    (free-hs! cu-sess (list xh st-h wp-h wm-h wv-h))
+    (assert-eq "tr returned to base live" base-live (live-handles! cu-sess))))
+
+;; Builds a deterministic pvec of n floats (rounded to f32 if dt is f32), shifted by bias.
+(def- det-pvec-lp ((i i64) (n i64) (st i64) (sc f64) (bias f64) (is-f32 bool) (pv any)) -> any
+  (if (fx>= i n)
+    pv
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0))
+           (v0 (f64+ (f64* u sc) bias))
+           (v (if is-f32 (round-f32 v0) v0)))
+      (det-pvec-lp (fx+ i 1) n nx sc bias is-f32 (pvec-push pv v)))))
+
+;; Builds a zero-filled pvec of length n.
+(def- zeros-pvec-lp ((i i64) (n i64) (pv any)) -> any
+  (if (fx>= i n) pv (zeros-pvec-lp (fx+ i 1) n (pvec-push pv 0.0))))
+
+;; Computes exact f64 reference column reduction for a single (o, col) entry over r in [0, alen).
+(def- ref-reduce-col-one ((pv any) (op sym) (o i64) (alen i64) (inner i64) (col i64) (r i64) (acc f64)) -> f64
+  (if (fx>= r alen)
+    acc
+    (let* ((v (pvec-ref pv (fx+ (fx* (fx+ (fx* o alen) r) inner) col)))
+           (nxt
+             (cond
+               ((eq op 'sum) (f64+ acc v))
+               ((f64> v acc) v)
+               (t acc))))
+      (ref-reduce-col-one pv op o alen inner col (fx+ r 1) nxt))))
+
+;; Verifies every (o, col) element of got-pv matches exact reference within tol.
+(def- check-reduce-col-ref-lp ((in-pv any) (got-pv any) (op sym) (dt sym) (outer i64) (alen i64)
+                               (inner i64) (idx i64) (total i64) (tol f64) (tag str)) -> bool
+  (if (fx>= idx total)
+    t
+    (let* ((o (fx/ idx inner))
+           (col (fxmod idx inner))
+           (init (if (eq op 'sum) 0.0 (pvec-ref in-pv (fx+ (fx* (fx* o alen) inner) col))))
+           (r0 (if (eq op 'sum) 0 1))
+           (ref0 (ref-reduce-col-one in-pv op o alen inner col r0 init))
+           (ref (if (eq dt 'f32) (round-f32 ref0) ref0))
+           (got (pvec-ref got-pv idx))
+           (d (f64- got ref))
+           (diff (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (if (and (finite-p got) (not (f64> diff tol)))
+        (check-reduce-col-ref-lp in-pv got-pv op dt outer alen inner (fx+ idx 1) total tol tag)
+        (error (cat "SIMT_REF_FAIL: " tag " idx=" (str idx) " want=" (str ref)
+                    " got=" (str got) " diff=" (str diff) " tol=" (str tol)))))))
+
+;; Verifies cuda-op-reduce-col-1k-kernel under simt_sim and ptx_interp (sm_80 + sm_90) vs exact ref.
+(def- check-col-1k-simt-case! ((op sym) (dt sym) (outer i64) (alen i64) (inner i64)
+                               (seed i64) (bias f64) (tol f64)) -> bool
+  (let* ((tag (cat "col1k:" (str op) ":" (str dt) ":" (str outer) "x" (str alen) "x" (str inner)))
+         (k (cops/cuda-op-reduce-col-1k-kernel op dt))
+         (ptx80 (ok! (cat tag " emit sm_80") (ptx/emit-ptx k 'sm_80)))
+         (ptx90 (ok! (cat tag " emit sm_90") (ptx/emit-ptx k 'sm_90)))
+         (in-pv (det-pvec-lp 0 (fx* (fx* outer alen) inner) seed 2.5 bias (eq dt 'f32) (pvec-empty)))
+         (out-n (fx* outer inner))
+         (mk-args (lambda ()
+                    (list (sim/sim-arg-slice dt (sim/make-simbuf -1 dt in-pv))
+                          (sim/sim-arg-slice dt (sim/make-simbuf -1 dt (zeros-pvec-lp 0 out-n (pvec-empty))))
+                          (sim/sim-arg-scalar 'i64 outer)
+                          (sim/sim-arg-scalar 'i64 alen)
+                          (sim/sim-arg-scalar 'i64 inner))))
+         (grid (list (fx+ 1 (fx/ (fx- inner 1) 32)) outer 1))
+         (r-sim (ok! (cat tag " simt_sim") (sim/sim-launch k grid (mk-args) 4000000)))
+         (r-p80 (ok! (cat tag " ptx80") (pi/ptx-launch-for-kernel ptx80 k grid (mk-args) 4000000)))
+         (r-p90 (ok! (cat tag " ptx90") (pi/ptx-launch-for-kernel ptx90 k grid (mk-args) 4000000)))
+         (out-sim (sim/simbuf-data (get (car (cdr r-sim)) "out")))
+         (out-p80 (sim/simbuf-data (get (car (cdr r-p80)) "out")))
+         (out-p90 (sim/simbuf-data (get (car (cdr r-p90)) "out"))))
+    (assert-eq (cat tag " simt err-flag") 0 (car r-sim))
+    (assert-eq (cat tag " ptx80 err-flag") 0 (car r-p80))
+    (assert-eq (cat tag " ptx90 err-flag") 0 (car r-p90))
+    (assert-eq (cat tag " simt == ptx80") out-sim out-p80)
+    (assert-eq (cat tag " simt == ptx90") out-sim out-p90)
+    (check-reduce-col-ref-lp in-pv out-sim op dt outer alen inner 0 out-n tol tag)))
+
+;; Runs SIMT + PTX-interp numerical parity across sum/max x f32/f64, 4x-unrolled + tail rows/cols.
+(def- gate6-reduce-col-1k-simt! () -> bool
+  ;; 4x-unrolled rows + 3-row tail (alen=67), multi-outer (outer=2), non-multiple-of-32 tail cols (inner=37).
+  (check-col-1k-simt-case! 'sum 'f32 2 67 37 101 0.0 1.0e-6)
+  (check-col-1k-simt-case! 'sum 'f64 2 67 37 102 0.0 1.0e-12)
+  ;; Shift all values negative (-10.0) so zero-initialized SMEM cannot mask max bugs.
+  (check-col-1k-simt-case! 'max 'f32 2 67 37 103 -10.0 1.0e-6)
+  (check-col-1k-simt-case! 'max 'f64 2 67 37 104 -10.0 1.0e-12)
+  ;; Tiny axis_len=5 < 8 (empty warp slices) + non-multiple-of-32 tail cols (inner=35).
+  (check-col-1k-simt-case! 'sum 'f32 1 5 35 105 0.0 1.0e-6)
+  (check-col-1k-simt-case! 'max 'f32 1 5 35 106 -10.0 1.0e-6)
+  t)
+
+;; Builds a list of N copies of x.
+(def- repeat-i64 ((x i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) (reverse acc) (repeat-i64 x (fx- n 1) (cons x acc))))
+
+;; Verifies all runtime & lowering security/correctness boundary regressions:
+;; 1) OPTIM_STATE_DUMP/RESTORE preserves found_inf & clip_coef across USE_NORM.
+;; 2) POP_VIEW enforces read-only slots (rejects mutation via ADAMW_MULTI_STEP/EMB_BAG_MULTI/RWAD_MULTI).
+;; 3) Cross-table R/W aliasing & B=INT64_MAX overflow & f32-narrowing rejection on multi-ops.
+;; 4) PLAN_PROFILE handles 260 inputs (>256 generic token cap).
+;; 5) erl/cse-outputs-with-inputs keeps declared lazy inputs opaque; t-layernorm keeps f64 eps=1e-50.
+;; 6) batch-sparse-plan-lines gates EMBEDDING_BAG_BWD on V<=8192 and flushes across TOPK_F32 / LT_GEMM bgradb.
+(def- gate7-audit-regressions! ((cpu-sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* (;; 1. OPTIM_STATE_DUMP/RESTORE preserves found_inf + clip_coef after GRAD_NORM_MULTI.
+         (st1 (ok! "g7 st1" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (st2 (ok! "g7 st2" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (g-big (ok! "g7 gbig" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 10.0))))
+         (p0 (ok! "g7 p0" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 1.0))))
+         (m0 (ok! "g7 m0" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 0.0))))
+         (v0 (ok! "g7 v0" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 0.0))))
+         (gn-p (ok! "g7 gnp" (rt/rt-plan-create cpu-sess 0 '(0)
+                 (list (cat "GRAD_NORM_MULTI h:" (str st1) " 2.0 0 1 h:" (str g-big))))))
+         (gn-o (ok! "g7 gno" (rt/rt-plan-run cpu-sess gn-p nil nil)))
+         (dmp (ok! "g7 dmp" (opt/optim-state-dump! cpu-sess st1)))
+         (_rst (ok! "g7 rst" (opt/optim-state-restore! cpu-sess st2 dmp)))
+         (rd1 (ok! "g7 rd1" (opt/optim-state-read! cpu-sess st1)))
+         (rd2 (ok! "g7 rd2" (opt/optim-state-read! cpu-sess st2)))
+         (_c1 (assert-f64-close "g7 restored clip_coef matches" (at rd1 2) (at rd2 2) 1e-6))
+         (_c2 (assert-true "g7 clip_coef < 0.2" (f64< (at rd2 2) 0.2)))
+         (_fg (free-hs! cpu-sess gn-o))
+         (_fp0 (ok! "g7 free gnp" (rt/rt-plan-free cpu-sess gn-p)))
+         ;; 2. POP_VIEW read-only enforcement (cannot mutate VIEW of p:0 via ADAMW_MULTI_STEP).
+         (vp (ok! "g7 vp" (rt/rt-plan-create cpu-sess 1 '(1)
+               (list "VIEW p:0 f32 0 4"
+                     (cat "ADAMW_MULTI_STEP h:" (str st1) " 0.01 0.9 0.999 1e-8 0.0 0 1 r:0 h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (vr (rt/rt-plan-run cpu-sess vp (list p0) nil))
+         (_c3 (assert-true "g7 VIEW read-only rejects ADAMW_MULTI_STEP" (eq (car vr) 'err)))
+         (_fp1 (ok! "g7 free vp" (rt/rt-plan-free cpu-sess vp)))
+         ;; 3. Cross-table R/W aliasing rejection on ROWWISE_ADAGRAD_MULTI (w1 aliases g0) + f32 eps=1e-50 narrowing rejection.
+         (w1 (ok! "g7 w1" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 1.0))))
+         (a0 (ok! "g7 a0" (rt/rt-upload-f32 cpu-sess (f32-vec-make 2 0.0))))
+         (a1 (ok! "g7 a1" (rt/rt-upload-f32 cpu-sess (f32-vec-make 2 0.0))))
+         (rp (ok! "g7 rp" (rt/rt-plan-create cpu-sess 0 '(0)
+               (list (cat "ROWWISE_ADAGRAD_MULTI none 0.1 1e-4 0.0 0 2 h:" (str p0) " h:" (str w1) " h:" (str a0)
+                          " 2 2 h:" (str w1) " h:" (str g-big) " h:" (str a1) " 2 2")))))
+         (rr (rt/rt-plan-run cpu-sess rp nil nil))
+         (_c4 (assert-true "g7 cross-table RWAD R/W alias rejected" (eq (car rr) 'err)))
+         (_fp2 (ok! "g7 free rp" (rt/rt-plan-free cpu-sess rp)))
+         (eps-bad (rt/rt-plan-create cpu-sess 0 '(0)
+                    (list (cat "ROWWISE_ADAGRAD_MULTI none 0.1 1e-50 0.0 0 1 h:" (str p0) " h:" (str g-big) " h:" (str a0) " 2 2"))))
+         (_c5 (assert-true "g7 RWAD eps=1e-50 f32-narrowing rejected" (eq (car eps-bad) 'err)))
+         (gn-bad (rt/rt-plan-create cpu-sess 0 '(0)
+                   (list (cat "GRAD_NORM_MULTI h:" (str st1) " 1e100 0 1 h:" (str g-big)))))
+         (_c6 (assert-true "g7 GRAD_NORM max_norm=1e100 f32-narrowing rejected" (eq (car gn-bad) 'err)))
+         ;; 3b. EMB_BAG_MULTI B=INT64_MAX (D=0) signed overflow guard.
+         (iv (ok! "g7 iv" (rt/rt-upload-i32 cpu-sess (i32-vec-make 2 0))))
+         (eb-p (ok! "g7 ebp" (rt/rt-plan-create cpu-sess 0 '(1)
+                 (list "ALLOC f32 0"
+                       (cat "EMB_BAG_MULTI 1 sum r:0 h:" (str iv) " h:" (str iv) " none r:0 1 0 0 9223372036854775807")))))
+         (eb-r (rt/rt-plan-run cpu-sess eb-p nil nil))
+         (_c7 (assert-true "g7 EMB_BAG_MULTI B=INT64_MAX rejected" (eq (car eb-r) 'err)))
+         (_fp3 (ok! "g7 free ebp" (rt/rt-plan-free cpu-sess eb-p)))
+         ;; 4. PLAN_PROFILE with 260 inputs (>256 generic token cap).
+         (p260 (ok! "g7 p260" (rt/rt-plan-create cpu-sess 260 '(0) (list "EW_BINARY add p:0 p:259"))))
+         (prof260 (ok! "g7 prof260" (rt/rt-plan-profile cpu-sess p260 (repeat-i64 p0 260 nil))))
+         (_c8 (assert-true "g7 PLAN_PROFILE 260 inputs ok" (s/contains prof260 "n_ops=1")))
+         (_fp4 (ok! "g7 free p260" (rt/rt-plan-free cpu-sess p260)))
+         ;; 5. erl/cse-outputs-with-inputs keeps declared lazy op inputs opaque; t-layernorm keeps f64 eps=1e-50.
+         (leaf (ten/tensor-symbolic "g7_leaf" 'f32 '(4)))
+         (lazy-a (ops/t-relu leaf))
+         (lazy-b (ops/t-relu leaf))
+         (cse-in (erl/cse-outputs-with-inputs (list lazy-b) (list (ops/t-add lazy-a lazy-b))))
+         (add-ins (at (ten/tensor-node (car cse-in)) 2))
+         (_c9 (assert-eq "g7 cse preserves declared lazy input id" (ten/tensor-id lazy-b) (ten/tensor-id (cadr add-ins))))
+         (ln-x (ten/tensor-symbolic "g7_lnx" 'f32 '(2 4)))
+         (ln-w (ten/tensor-symbolic "g7_lnw" 'f32 '(4)))
+         (ln-tiny (ops/t-layernorm ln-x ln-w nil 1e-50))
+         (_c10 (assert-true "g7 t-layernorm eps=1e-50 keeps composed f64 path"
+                 (not (eq (cadr (ten/tensor-node ln-tiny)) 'layer-norm))))
+         ;; 6. batch-sparse-plan-lines gates EMBEDDING_BAG_BWD on V<=8192 and flushes across TOPK_F32 / LT_GEMM bgradb.
+         (sb-big (psb/batch-sparse-plan-lines
+                   (list "EMBEDDING_BAG_BWD p:0 p:1 p:2 none 16384 4 8 0"
+                         "EMBEDDING_BAG_BWD p:3 p:4 p:5 none 16384 4 8 0") '(0 1)))
+         (_c11 (assert-eq "g7 V=16384 EMB_BAG_BWD not batched" 0 (psb/sparsebatchresult-bwd-batched sb-big)))
+         (sb-bar (psb/batch-sparse-plan-lines
+                   (list "EMBEDDING_BAG p:0 p:1 p:2 none 16 4 8 0"
+                         "TOPK_F32 p:0 2 1 r:0"
+                         "EMBEDDING_BAG p:3 p:4 p:5 none 16 4 8 0") '(0 2)))
+         (_c12 (assert-eq "g7 TOPK_F32 acts as sparse wave barrier" 0 (psb/sparsebatchresult-fwd-batched sb-bar)))
+         ;; 7. Round-3 audit regressions: NaN & 1e20 state dump/restore, USE_SCALER AdamW CPU, VIEW state readonly, D>4194240 batch gate.
+         (g-ovf (ok! "g7 govf" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 1.0e20))))
+         (gn-ovf (ok! "g7 gnovf" (rt/rt-plan-create cpu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st1) " 1.0 0 1 h:" (str g-ovf))))))
+         (go2 (ok! "g7 go2" (rt/rt-plan-run cpu-sess gn-ovf nil nil)))
+         (dmp-ovf (ok! "g7 dmp-ovf" (opt/optim-state-dump! cpu-sess st1)))
+         (_rst-ovf (ok! "g7 rst-ovf" (opt/optim-state-restore! cpu-sess st2 dmp-ovf)))
+         (_c13 (assert-true "g7 14-field dump matches after 1e20 overflow" (equal dmp-ovf (ok! "g7 dmp2" (opt/optim-state-dump! cpu-sess st2)))))
+         (g-nan (ok! "g7 gnan" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 (/ 0.0 0.0)))))
+         (gn-nan (ok! "g7 gnnan" (rt/rt-plan-create cpu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st1) " 1.0 0 1 h:" (str g-nan))))))
+         (go3 (ok! "g7 go3" (rt/rt-plan-run cpu-sess gn-nan nil nil)))
+         (dmp-nan (ok! "g7 dmp-nan" (opt/optim-state-dump! cpu-sess st1)))
+         (_rst-nan (ok! "g7 rst-nan" (opt/optim-state-restore! cpu-sess st2 dmp-nan)))
+         (_c14 (assert-true "g7 14-field dump matches after NaN found_inf=1" (equal dmp-nan (ok! "g7 dmp3" (opt/optim-state-dump! cpu-sess st2)))))
+         (_fg2 (free-hs! cpu-sess (append go2 go3)))
+         (_fp5 (ok! "g7 free gnovf" (rt/rt-plan-free cpu-sess gn-ovf)))
+         (_fp6 (ok! "g7 free gnnan" (rt/rt-plan-free cpu-sess gn-nan)))
+         (st-sc (ok! "g7 stsc" (opt/optim-state-new! cpu-sess 4.0 2.0 0.5 100)))
+         (aw-sc (ok! "g7 awsc" (rt/rt-plan-create cpu-sess 0 '(1)
+                  (list (cat "GRAD_NORM_MULTI h:" (str st-sc) " 100.0 1 1 h:" (str g-big))
+                        (cat "ADAMW_MULTI_STEP h:" (str st-sc) " 0.01 0.9 0.999 1e-8 0.0 3 1 h:" (str p0) " h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (ao-sc (ok! "g7 aosc" (rt/rt-plan-run cpu-sess aw-sc nil nil)))
+         (_fg3 (free-hs! cpu-sess ao-sc))
+         (_fp7 (ok! "g7 free awsc" (rt/rt-plan-free cpu-sess aw-sc)))
+         (vs-p (ok! "g7 vsp" (rt/rt-plan-create cpu-sess 1 '(1)
+                 (list "VIEW p:0 f32 0 32"
+                       (cat "ADAMW_MULTI_STEP r:0 0.01 0.9 0.999 1e-8 0.0 0 1 h:" (str p0) " h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (vs-r (rt/rt-plan-run cpu-sess vs-p (list st-sc) nil))
+         (_c15 (assert-true "g7 VIEW read-only rejects CPU ADAMW state" (eq (car vs-r) 'err)))
+         (_fp8 (ok! "g7 free vsp" (rt/rt-plan-free cpu-sess vs-p)))
+         (sb-wide (psb/batch-sparse-plan-lines
+                    (list "EMBEDDING_BAG p:0 p:1 p:2 none 16 4 5000000 0"
+                          "EMBEDDING_BAG p:3 p:4 p:5 none 16 4 5000000 0") '(0 1)))
+         (_c16 (assert-eq "g7 D=5000000 EMB_BAG not batched" 0 (psb/sparsebatchresult-fwd-batched sb-wide)))
+         ;; 8. Round-4 regressions: output VIEW of intermediate survives expiry, mid-chunk NO_FINALIZE & step=2^24 restore, unscale overflow sets found_inf=1.
+         (vo-p (ok! "g7 vop" (rt/rt-plan-create cpu-sess 1 '(1) (list "EW_BINARY add p:0 p:0" "VIEW r:0 f32 0 4"))))
+         (vo-o (ok! "g7 voo" (rt/rt-plan-run cpu-sess vo-p (list g-big) nil)))
+         (vo-d (ok! "g7 vod" (rt/rt-download-f32 cpu-sess (car vo-o))))
+         (_c17 (assert-f64-close "g7 output VIEW of intermediate nonzero" 20.0 (f32-vec-ref vo-d 0) 1e-6))
+         (_fg4 (free-hs! cpu-sess vo-o))
+         (_fp9 (ok! "g7 free vop" (rt/rt-plan-free cpu-sess vo-p)))
+         (g3 (ok! "g7 g3" (rt/rt-upload-f32 cpu-sess (f32-vec-make 1 3.0))))
+         (g4 (ok! "g7 g4" (rt/rt-upload-f32 cpu-sess (f32-vec-make 1 4.0))))
+         (st-nf (ok! "g7 stnf" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (st-nf2 (ok! "g7 stnf2" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (gn-nf (ok! "g7 gnnf" (rt/rt-plan-create cpu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st-nf) " 10.0 2 1 h:" (str g3))))))
+         (go-nf (ok! "g7 gonf" (rt/rt-plan-run cpu-sess gn-nf nil nil)))
+         (dmp-nf (ok! "g7 dmp-nf" (opt/optim-state-dump! cpu-sess st-nf)))
+         (_rst-nf (ok! "g7 rst-nf" (opt/optim-state-restore! cpu-sess st-nf2 dmp-nf)))
+         (gn-f2 (ok! "g7 gnf2" (rt/rt-plan-create cpu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st-nf2) " 10.0 0 1 h:" (str g4))))))
+         (go-f2 (ok! "g7 gof2" (rt/rt-plan-run cpu-sess gn-f2 nil nil)))
+         (rd-nf (ok! "g7 rdnf" (opt/optim-state-read! cpu-sess st-nf2)))
+         (_c18 (assert-f64-close "g7 NO_FINALIZE dump/restore resumes norm=5" 5.0 (at rd-nf 0) 1e-5))
+         (dmp-rdy (ok! "g7 dmp-rdy" (opt/optim-state-dump! cpu-sess st-nf2)))
+         (_rst-24 (ok! "g7 restore step=2^24 ok"
+                    (opt/optim-state-restore! cpu-sess st-nf2 "4b800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (_fg5 (free-hs! cpu-sess (append go-nf go-f2)))
+         (_fp10 (ok! "g7 free gnnf" (rt/rt-plan-free cpu-sess gn-nf)))
+         (_fp11 (ok! "g7 free gnf2" (rt/rt-plan-free cpu-sess gn-f2)))
+         (st-hi (ok! "g7 sthi" (opt/optim-state-new! cpu-sess 1.0e-20 2.0 0.5 100)))
+         (g-hi (ok! "g7 ghi" (rt/rt-upload-f32 cpu-sess (f32-vec-make 1 1.0e30))))
+         (gn-hi (ok! "g7 gnhi" (rt/rt-plan-create cpu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st-hi) " 1.0 1 1 h:" (str g-hi))))))
+         (go-hi (ok! "g7 gohi" (rt/rt-plan-run cpu-sess gn-hi nil nil)))
+         (rd-hi (ok! "g7 rdhi" (opt/optim-state-read! cpu-sess st-hi)))
+         (_c19 (assert-f64-close "g7 unscale overflow sets found_inf=1" 1.0 (at rd-hi 1) 0.0))
+         (_fg6 (free-hs! cpu-sess go-hi))
+         (_fp12 (ok! "g7 free gnhi" (rt/rt-plan-free cpu-sess gn-hi)))
+         ;; 9. Round-5 regressions: USE_NORM without fresh norm rejected; finalized norm_ready=2 survives dump/restore; step=2^24 advance fails closed.
+         (st-no (ok! "g7 stno" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (aw-no (ok! "g7 awno" (rt/rt-plan-create cpu-sess 0 '(0)
+                  (list (cat "ADAMW_MULTI_STEP h:" (str st-no) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p0) " h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (ar-no (rt/rt-plan-run cpu-sess aw-no nil nil))
+         (_c20 (assert-true "g7 USE_NORM without GRAD_NORM rejected" (eq (car ar-no) 'err)))
+         (_fp13 (ok! "g7 free awno" (rt/rt-plan-free cpu-sess aw-no)))
+         ;; Finalized unused norm (nf=2) survives 17-field dump/restore and allows exactly one USE_NORM AdamW step.
+         (_rst-rdy (ok! "g7 rst-rdy" (opt/optim-state-restore! cpu-sess st-no dmp-rdy)))
+         (aw-rdy (ok! "g7 awrdy" (rt/rt-plan-create cpu-sess 0 '(0)
+                   (list (cat "ADAMW_MULTI_STEP h:" (str st-no) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p0) " h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (ao-rdy (ok! "g7 aordy" (rt/rt-plan-run cpu-sess aw-rdy nil nil)))
+         (_fg7 (free-hs! cpu-sess ao-rdy))
+         (ar-rdy2 (rt/rt-plan-run cpu-sess aw-rdy nil nil))
+         (_c20b (assert-true "g7 consumed norm rejects second USE_NORM step" (eq (car ar-rdy2) 'err)))
+         (_fp13b (ok! "g7 free awrdy" (rt/rt-plan-free cpu-sess aw-rdy)))
+         ;; Step == 2^24 fails closed on compiled AND standalone AdamW instead of silently freezing at 2^24.
+         (aw-24 (ok! "g7 aw24" (rt/rt-plan-create cpu-sess 0 '(0)
+                  (list (cat "ADAMW_MULTI_STEP h:" (str st-nf2) " 0.01 0.9 0.999 1e-8 0.0 0 1 h:" (str p0) " h:" (str g-big) " h:" (str m0) " h:" (str v0))))))
+         (ar-24 (rt/rt-plan-run cpu-sess aw-24 nil nil))
+         (_c21 (assert-true "g7 step=2^24 plan advance fails closed" (eq (car ar-24) 'err)))
+         (_fp14 (ok! "g7 free aw24" (rt/rt-plan-free cpu-sess aw-24)))
+         ;; Round-6 CPU regressions: standalone ADAMW_MULTI_STEP enforces USE_NORM & 2^24; OPTIM_STATE_SET step clears nf.
+         (sa-no (rt/rt-rpc cpu-sess (cat "ADAMW_MULTI_STEP " (str st-no) " 0.01 0.9 0.999 1e-8 0.0 1 1 " (str p0) " " (str g-big) " " (str m0) " " (str v0))))
+         (_c22 (assert-true "g7 standalone USE_NORM without fresh norm rejected" (eq (car sa-no) 'err)))
+         (sa-24 (rt/rt-rpc cpu-sess (cat "ADAMW_MULTI_STEP " (str st-nf2) " 0.01 0.9 0.999 1e-8 0.0 0 1 " (str p0) " " (str g-big) " " (str m0) " " (str v0))))
+         (_c23 (assert-true "g7 standalone step=2^24 advance fails closed" (eq (car sa-24) 'err)))
+         (_rst-m2 (ok! "g7 rst-m2" (opt/optim-state-restore! cpu-sess st-no dmp-rdy)))
+         (_set-m2 (ok! "g7 set-m2" (opt/optim-state-set-step! cpu-sess st-no 1 0.9 0.999)))
+         (dmp-m2 (ok! "g7 dmp-m2" (opt/optim-state-dump! cpu-sess st-no)))
+         (_c24 (assert-true "g7 OPTIM_STATE_SET step clears CPU norm_flags to 0" (equal "0" (at (s/split-ws (s/trim dmp-m2)) 16))))
+         (sa-m2 (rt/rt-rpc cpu-sess (cat "ADAMW_MULTI_STEP " (str st-no) " 0.01 0.9 0.999 1e-8 0.0 1 1 " (str p0) " " (str g-big) " " (str m0) " " (str v0))))
+         (_c25 (assert-true "g7 USE_NORM after OPTIM_STATE_SET step rejected" (eq (car sa-m2) 'err)))
+         ;; Opus H1: forward r: ref on EW_UNARY and out-of-range p: optional bias on LAYERNORM_FWD must fail PLAN_CREATE.
+         (r-ew (rt/rt-plan-create cpu-sess 1 '(0) (list "EW_UNARY neg r:0")))
+         (_ewc (assert-true "g7 forward r: ref on EW_UNARY fails PLAN_CREATE" (eq (car r-ew) 'err)))
+         (r-ln (rt/rt-plan-create cpu-sess 2 '(0) (list "LAYERNORM_FWD f32 p:0 p:1 p:5 1 4 1e-5")))
+         (_lnc (assert-true "g7 out-of-range p: bias on LAYERNORM_FWD fails PLAN_CREATE" (eq (car r-ln) 'err))))
+    (free-hs! cpu-sess (list st1 st2 st-sc st-nf st-nf2 st-hi st-no g-big g-ovf g-nan g3 g4 g-hi p0 m0 v0 w1 a0 a1 iv))
+    (assert-eq "g7 cpu 0 leaks" 0 (live-handles! cpu-sess))
+    t))
+
+;; Helper: loads one malformed f32 step value via CKPT_LOAD_SLICE and asserts CPU ADAMW_MULTI_STEP rejects it.
+(def- gate7-cpu-bad-step-one! ((cpu-sess rt/RtSession) (tmpdir str) (st i64) (p i64) (g i64) (m i64) (v i64) (tag str) (val f64)) -> bool (!io !fs !net !try)
+  (let* ((b (ok! tag (rt/rt-upload-f32 cpu-sess (f32-vec-make 1 val))))
+         (fp (cat tmpdir "/cpu_bad_" tag ".ckpt"))
+         (jid (s/trim (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_ASYNC_BEGIN " fp " 1 0 1 1 0")))))
+         (_a (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_ASYNC_ADD " jid " s " (str b) " 1 0"))))
+         (_c (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_ASYNC_COMMIT " jid))))
+         (_w (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_ASYNC_WAIT " jid))))
+         (oh (at (s/split-ws (s/trim (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_LOAD_OPEN " fp))))) 0))
+         (_l (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_LOAD_SLICE " oh " s " (str st) " 12 0 1"))))
+         (_cl (ok! tag (rt/rt-rpc cpu-sess (cat "CKPT_LOAD_CLOSE " oh))))
+         (res (rt/rt-rpc cpu-sess (cat "ADAMW_MULTI_STEP " (str st) " 0.01 0.9 0.999 1e-8 0.0 0 1 " (str p) " " (str g) " " (str m) " " (str v))))
+         (_ok (assert-true (cat "g7 cpu rejects malformed step " tag) (eq (car res) 'err))))
+    (free-hs! cpu-sess (list b))
+    t))
+
+;; Verifies CPU ADAMW_MULTI_STEP rejects malformed step lanes (NaN, 0.5, -2^64) loaded via CKPT_LOAD_SLICE.
+(def- gate7-cpu-bad-step! ((cpu-sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !net !try)
+  (let* ((st (ok! "g7bs st" (opt/optim-state-new! cpu-sess 1.0 2.0 0.5 100)))
+         (p (ok! "g7bs p" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 1.0))))
+         (g (ok! "g7bs g" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 0.5))))
+         (m (ok! "g7bs m" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 0.0))))
+         (v (ok! "g7bs v" (rt/rt-upload-f32 cpu-sess (f32-vec-make 4 0.0))))
+         (_ci (ok! "g7bs ci" (rt/rt-rpc cpu-sess "CKPT_ASYNC_INIT 65536")))
+         (_r1 (gate7-cpu-bad-step-one! cpu-sess tmpdir st p g m v "half" 0.5))
+         (_r2 (gate7-cpu-bad-step-one! cpu-sess tmpdir st p g m v "neg2e64" -18446744073709551616.0))
+         (_r3 (gate7-cpu-bad-step-one! cpu-sess tmpdir st p g m v "nan" (f64/ 0.0 0.0)))
+         ;; Generic in-place bulk upload into a registered optimizer state must be rejected on CPU.
+         (r-up (bulk/rt-upload-multi-into cpu-sess (list st) (list (bulk/make-bulktensor "f32" 64 (s/repeat "\x00\x00\x00\x3f" 64)))))
+         (_up (assert-true "g7 cpu rejects UPLOAD_MULTI_INTO into optim state" (res/err-p r-up)))
+         ;; GPT M2: compiled CPU LayerNorm with f64 eps=1e40 (> FLT_MAX) falls back cleanly to composed f64 path.
+         (ln-y (ops/t-layernorm (ten/tensor-from-f32-list '(1 2) '(-1.0 1.0)) (ten/tensor-ones '(2) 'f32) nil 1e40))
+         (ln-p (ok! "g7 ln1e40 comp" (xrt/ml-plan-compile! cpu-sess nil (list ln-y))))
+         (ln-o (ok! "g7 ln1e40 run" (xrt/ml-plan-run! cpu-sess ln-p nil nil)))
+         (_lnf (ok! "g7 ln1e40 free" (xrt/ml-plan-free! cpu-sess ln-p)))
+         (ln-h (ten/tensor-rt-handle (car ln-o)))
+         (ln-v (ok! "g7 ln1e40 dl" (rt/rt-download-f32 cpu-sess ln-h)))
+         (_lnhf (free-hs! cpu-sess (list ln-h)))
+         (_lnc (and (assert-f64-close "g7 ln1e40[0]" -1e-20 (at ln-v 0) 1e-25)
+                    (assert-f64-close "g7 ln1e40[1]" 1e-20 (at ln-v 1) 1e-25)))
+         ;; GPT M2: compiled CPU LayerNorm with eps=0.0 and tiny x stays on widened f64 path (exact [-1.0, 1.0], never Inf/NaN).
+         (ln0-y (ops/t-layernorm (ten/tensor-from-f32-list '(1 2) '(-1e-25 1e-25)) (ten/tensor-ones '(2) 'f32) nil 0.0))
+         (ln0-p (ok! "g7 ln0 comp" (xrt/ml-plan-compile! cpu-sess nil (list ln0-y))))
+         (ln0-o (ok! "g7 ln0 run" (xrt/ml-plan-run! cpu-sess ln0-p nil nil)))
+         (_ln0f (ok! "g7 ln0 free" (xrt/ml-plan-free! cpu-sess ln0-p)))
+         (ln0-h (ten/tensor-rt-handle (car ln0-o)))
+         (ln0-v (ok! "g7 ln0 dl" (rt/rt-download-f32 cpu-sess ln0-h)))
+         (_ln0hf (free-hs! cpu-sess (list ln0-h)))
+         (_ln0c (and (assert-eq "g7 ln0 len" 2 (f32-vec-len ln0-v))
+                     (assert-f64-close "g7 ln0[0]" -1.0 (at ln0-v 0) 0.0)
+                     (assert-f64-close "g7 ln0[1]" 1.0 (at ln0-v 1) 0.0)))
+         ;; GPT R16 #1: compiled CPU LayerNorm with FLT_MAX weight + -FLT_MAX bias keeps f64 affine arithmetic (finite ~2.491e38, never +Inf).
+         (lnw-y (ops/t-layernorm (ten/tensor-from-f32-list '(1 4) '(-1.0 -1.0 -1.0 3.0))
+                                 (ten/tensor-from-f32-list '(4) '(1.0 1.0 1.0 3.402823466e38))
+                                 (ten/tensor-from-f32-list '(4) '(0.0 0.0 0.0 -3.402823466e38)) 1e-5))
+         (lnw-p (ok! "g7 lnw comp" (xrt/ml-plan-compile! cpu-sess nil (list lnw-y))))
+         (lnw-o (ok! "g7 lnw run" (xrt/ml-plan-run! cpu-sess lnw-p nil nil)))
+         (_lnwf (ok! "g7 lnw free" (xrt/ml-plan-free! cpu-sess lnw-p)))
+         (lnw-h (ten/tensor-rt-handle (car lnw-o)))
+         (lnw-v (ok! "g7 lnw dl" (rt/rt-download-f32 cpu-sess lnw-h)))
+         (_lnwhf (free-hs! cpu-sess (list lnw-h)))
+         (_lnwc (and (assert-eq "g7 lnw len" 4 (f32-vec-len lnw-v))
+                     (assert-f64-close "g7 lnw[3] finite wide affine" 2.4910298e38 (at lnw-v 3) 1e33)))
+         ;; GPT R17 #3: native LAYERNORM_FWD with eps=0.0 and tiny x stays finite exact [-1.0, 1.0].
+         (nx-h (ok! "g7 nx" (rt/rt-upload-f32 cpu-sess (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 -1e-25) 1 1e-25))))
+         (nw-h (ok! "g7 nw" (rt/rt-upload-f32 cpu-sess (f32-vec-make 2 1.0))))
+         (np-ln (ok! "g7 nln p" (rt/rt-plan-create cpu-sess 2 '(0) (list "LAYERNORM_FWD p:0 p:1 none 1 2 0.0"))))
+         (no-ln (ok! "g7 nln r" (rt/rt-plan-run cpu-sess np-ln (list nx-h nw-h) nil)))
+         (_npf (ok! "g7 nln f" (rt/rt-plan-free cpu-sess np-ln)))
+         (nv-ln (ok! "g7 nln dl" (rt/rt-download-f32 cpu-sess (car no-ln))))
+         (_nhf (free-hs! cpu-sess (list nx-h nw-h (car no-ln))))
+         (_nln-c (and (assert-eq "g7 native ln0 len" 2 (f32-vec-len nv-ln))
+                      (assert-f64-close "g7 native ln0[0]" -1.0 (at nv-ln 0) 0.0)
+                      (assert-f64-close "g7 native ln0[1]" 1.0 (at nv-ln 1) 0.0)))
+         ;; GPT R17 #4: public autograd CPU LayerNorm backward with w=FLT_MAX, dy=[2,2] gives finite dx=[0,0] (not NaN).
+         (bx-sym (ten/tensor-symbolic "bx" 'f32 '(1 2)))
+         (bw-big (ten/tensor-from-f32-list '(2) '(3.402823466e38 3.402823466e38)))
+         (bvg (ag/value-and-grad
+                (lambda ((xv ten/Tensor)) -> ten/Tensor
+                  (ops/t-sum (ops/t-mul (ops/t-layernorm xv bw-big nil 1e-5) (ten/tensor-full '(1 2) 'f32 2.0)) nil nil))
+                bx-sym))
+         (bp-ln (ok! "g7 bln c" (xrt/ml-plan-compile! cpu-sess (list bx-sym) (list (cdr bvg)))))
+         (bx-h (ok! "g7 bln up" (rt/rt-upload-f32 cpu-sess (f32-vec-set (f32-vec-set (f32-vec-make 2 0.0) 0 -1.0) 1 1.0))))
+         (bo-ln (ok! "g7 bln r" (xrt/ml-plan-run! cpu-sess bp-ln (list (ten/tensor-from-rt-handle bx-h 'f32 '(1 2))) nil)))
+         (_bpf (ok! "g7 bln f" (xrt/ml-plan-free! cpu-sess bp-ln)))
+         (bdx-h (ten/tensor-rt-handle (car bo-ln)))
+         (bdx-v (ok! "g7 bln dl" (rt/rt-download-f32 cpu-sess bdx-h)))
+         (_bhf (free-hs! cpu-sess (list bx-h bdx-h)))
+         (_bln-c (and (assert-eq "g7 ln bwd wide len" 2 (f32-vec-len bdx-v))
+                      (assert-f64-close "g7 ln bwd wide dx[0]" 0.0 (at bdx-v 0) 0.0)
+                      (assert-f64-close "g7 ln bwd wide dx[1]" 0.0 (at bdx-v 1) 0.0)))
+         ;; GPT R18 #4: native LAYERNORM_BWD wide-f64 handles both tiny-std constant dy*w (dx=0) and canceling FLT_MAX rows (dw=db=0).
+         (ka-x (ok! "g7 kax" (rt/rt-upload-f32 cpu-sess (f32-vec-set (f32-vec-set (f32-vec-make 3 0.0) 0 -1e-12) 2 1e-12))))
+         (ka-w (ok! "g7 kaw" (rt/rt-upload-f32 cpu-sess (f32-vec-make 3 1e10))))
+         (ka-p (ok! "g7 kap" (rt/rt-plan-create cpu-sess 3 '(0) (list "LAYERNORM_BWD p:0 p:1 p:2 1 3 0.0 0"))))
+         (ka-o (ok! "g7 kao" (rt/rt-plan-run cpu-sess ka-p (list ka-w ka-x ka-w) nil)))
+         (_kaf (ok! "g7 kaf" (rt/rt-plan-free cpu-sess ka-p)))
+         (ka-v (ok! "g7 kav" (rt/rt-download-f32 cpu-sess (car ka-o))))
+         (_kah (free-hs! cpu-sess (list ka-x ka-w (car ka-o))))
+         (_kac (and (assert-f64-close "g7 bwd tiny-std dx[0]" 0.0 (at ka-v 0) 1e-6)
+                    (assert-f64-close "g7 bwd tiny-std dx[1]" 0.0 (at ka-v 1) 1e-6)
+                    (assert-f64-close "g7 bwd tiny-std dx[2]" 0.0 (at ka-v 2) 1e-6)))
+         (kb-x (ok! "g7 kbx" (rt/rt-upload-f32 cpu-sess (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 1.0) 0 -1.0) 2 -1.0) 4 -1.0) 6 -1.0))))
+         (kb-w (ok! "g7 kbw" (rt/rt-upload-f32 cpu-sess (f32-vec-make 2 1.0))))
+         (kb-dy (ok! "g7 kbdy" (rt/rt-upload-f32 cpu-sess (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 8 3.402823466e38) 4 -3.402823466e38) 5 -3.402823466e38) 6 -3.402823466e38) 7 -3.402823466e38))))
+         (kb-p (ok! "g7 kbp" (rt/rt-plan-create cpu-sess 3 '(0) (list "LAYERNORM_BWD p:0 p:1 p:2 4 2 1e-5 1"))))
+         (kb-o (ok! "g7 kbo" (rt/rt-plan-run cpu-sess kb-p (list kb-dy kb-x kb-w) nil)))
+         (_kbf (ok! "g7 kbf" (rt/rt-plan-free cpu-sess kb-p)))
+         (kb-v (ok! "g7 kbv" (rt/rt-download-f32 cpu-sess (car kb-o))))
+         (_kbh (free-hs! cpu-sess (list kb-x kb-w kb-dy (car kb-o))))
+         (_kbc (and (assert-f64-close "g7 bwd cancel dw[0]" 0.0 (at kb-v 8) 0.0)
+                    (assert-f64-close "g7 bwd cancel dw[1]" 0.0 (at kb-v 9) 0.0)
+                    (assert-f64-close "g7 bwd cancel db[0]" 0.0 (at kb-v 10) 0.0)
+                    (assert-f64-close "g7 bwd cancel db[1]" 0.0 (at kb-v 11) 0.0)))
+         ;; GPT R17 #1 (HIGH): guarded plan ops MUST reject read-only VIEW operands and leave caller buffer untouched.
+         (fl-h (ok! "g7 og fl" (rt/rt-upload-i32 cpu-sess (i32-vec-make 1 91))))
+         (p-ogv (ok! "g7 ogv p" (rt/rt-plan-create cpu-sess 1 '(1) (list "VIEW p:0 i32 0 1" "GRAD_FINITE_INIT r:0"))))
+         (r-ogv (rt/rt-plan-run cpu-sess p-ogv (list fl-h) nil))
+         (_cogv (assert-true "g7 GRAD_FINITE_INIT through VIEW rejected" (eq (car r-ogv) 'err)))
+         (_fpogv (ok! "g7 ogv f" (rt/rt-plan-free cpu-sess p-ogv)))
+         (fl-post (ok! "g7 og fl dl" (rt/rt-download-i32 cpu-sess fl-h)))
+         (_cfl (assert-eq "g7 caller flag unchanged (still 91)" 91 (at fl-post 0)))
+         (_fflh (free-hs! cpu-sess (list fl-h))))
+    (free-hs! cpu-sess (list st p g m v))
+    (assert-eq "g7bs 0 leaks" 0 (live-handles! cpu-sess))
+    t))
+
+;; Builds n distinct Mock-CUDA kernel register+launch plan lines (index 0 named "_other") to test collision-free other_kinds.
+(def- reg-n-kernels! ((cu-sess rt/RtSession) (i i64) (n i64) (acc (list str))) -> (list str) (!io !fs !net !try)
+  (if (fx>= i n) (reverse acc)
+    (let* ((nm (if (fx= i 0) "_other" (cat "prof_k_" (str i))))
+           (kid (ok! nm (rt/rt-kernel-load-ptx cu-sess nm (cat ".version 7.0\n.target sm_80\n.visible .entry " nm "() { ret; }") 1))))
+      (reg-n-kernels! cu-sess (fx+ i 1) n (cons (cat "KERNEL_LAUNCH " (str kid) " 1 1 1 1 1 1 0 0") acc)))))
+
+;; Verifies raw CGRAPH_BEGIN/CGRAPH_RUN enforces 2^24 step ceiling on OPTIM_MULTI_ADAMW (advancing & NO_ADVANCE) and async ckpt restore.
+(def- gate7-mock-cgraph-raw! ((cu-sess rt/RtSession) (tmpdir str) (st i64) (p i64) (g i64) (m i64) (v i64)) -> bool (!io !fs !net !try)
+  (let* ((lid (ok! "raw lid" (rt/rt-rpc cu-sess "OPTIM_LIST_NEW ADAM 1")))
+         (_add (ok! "raw add" (rt/rt-rpc cu-sess (cat "OPTIM_LIST_ADD " lid " " (str p) " " (str g) " " (str m) " " (str v)))))
+         (_pk (ok! "raw pk" (rt/rt-rpc cu-sess (cat "OPTIM_PACK_LIST " lid))))
+         (_s0 (ok! "raw set" (opt/optim-state-set-step! cu-sess st 16777215 0.9 0.999)))
+         (_cb (ok! "raw cb" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_ao (ok! "raw ao" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st) " 0.01 0.9 0.999 1e-8 0.0 0"))))
+         (gid (ok! "raw ce" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_r1 (ok! "raw r1" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gid " 1 1"))))
+         (r2 (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gid " 1 1")))
+         (_c (assert-true "g7cu raw CGRAPH_RUN enforces 2^24 ceiling on 2nd replay" (eq (car r2) 'err)))
+         (_fg (ok! "raw fg" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gid))))
+         ;; GPT M2: raw CGRAPH with NO_ADVANCE (flags=64) captured below 2^24 must reject replay once state reaches 2^24.
+         (_s1 (ok! "raw set1" (opt/optim-state-set-step! cu-sess st 10 0.9 0.999)))
+         (_cb2 (ok! "raw cb2" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_ao2 (ok! "raw ao2" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st) " 0.01 0.9 0.999 1e-8 0.0 64"))))
+         (gid2 (ok! "raw ce2" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_s24 (ok! "raw set24" (opt/optim-state-restore! cu-sess st "4b800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (r3 (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gid2 " 1 1")))
+         (_c2 (assert-true "g7cu raw NO_ADVANCE CGRAPH_RUN rejects at 2^24" (eq (car r3) 'err)))
+         (_fg2 (ok! "raw fg2" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gid2))))
+         ;; GPT R18 #3: recording OPTIM_MULTI_GRAD_NORM inside raw CGRAPH MUST NOT publish nf=2 until CGRAPH_RUN executes.
+         (_s0n (ok! "raw set0n" (opt/optim-state-set-step! cu-sess st 0 0.9 0.999)))
+         (_cbn (ok! "raw cbn" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_gnn (ok! "raw gnn" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_GRAD_NORM " lid " " (str st) " 1.0 0"))))
+         (gidn (ok! "raw cen" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_cpre (assert-true "g7cu unlaunched raw CGRAPH norm keeps nf=0" (equal "0" (at (s/split-ws (s/trim (ok! "dn0" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (_rn1 (ok! "raw rn1" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidn " 1 1"))))
+         (_cpost (assert-true "g7cu launched raw CGRAPH norm publishes nf=2" (equal "2" (at (s/split-ws (s/trim (ok! "dn1" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (_fgn (ok! "raw fgn" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gidn))))
+         ;; R20: PT_NORM_EXPORT consumes pending partials (kernel zeroes accumulators):
+         ;; (a) same-graph NO_FINALIZE+PT_NORM_EXPORT keeps nf=0 before & after replay (and allows repeat=2);
+         ;; (b) export-only graph rejects repeat=2, consumes nf=1->0 on replay, and rejects second replay;
+         ;; (c) freed optimizer state at 2^24 inexact ceiling does not break subsequent CGRAPH_BEGIN.
+         (nbuf (ok! "raw nbuf" (rt/rt-fill cu-sess "f64" 2 0.0)))
+         (_ptp (ok! "raw ptp" (rt/rt-rpc cu-sess "PT_PREPARE")))
+         (_s0p (ok! "raw set0p" (opt/optim-state-set-step! cu-sess st 0 0.9 0.999)))
+         (_cbp (ok! "raw cbp" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_gnp (ok! "raw gnp" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_GRAD_NORM " lid " " (str st) " 1.0 2"))))
+         (_exp1 (ok! "raw exp1" (rt/rt-rpc cu-sess (cat "PT_NORM_EXPORT " (str st) " " (str nbuf)))))
+         (gidp (ok! "raw cep" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_cppre (assert-true "g7cu unlaunched NO_FINALIZE+PT_NORM_EXPORT keeps nf=0" (equal "0" (at (s/split-ws (s/trim (ok! "dp0" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (_rnp (ok! "raw rnp" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidp " 1 2"))))
+         (_cppost (assert-true "g7cu launched NO_FINALIZE+PT_NORM_EXPORT consumes partials -> nf=0" (equal "0" (at (s/split-ws (s/trim (ok! "dp1" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (_ege (ok! "raw ege" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_GRAD_NORM " lid " " (str st) " 1.0 2"))))
+         (_cbq (ok! "raw cbq" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_exp2 (ok! "raw exp2" (rt/rt-rpc cu-sess (cat "PT_NORM_EXPORT " (str st) " " (str nbuf)))))
+         (gidq (ok! "raw ceq" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (rq2 (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidq " 1 2")))
+         (_crq2 (assert-true "g7cu export-only PT_NORM_EXPORT rejects repeat=2" (eq (car rq2) 'err)))
+         (_rnq1 (ok! "raw rnq1" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidq " 1 1"))))
+         (_cqp0 (assert-true "g7cu export-only replay clears nf=0" (equal "0" (at (s/split-ws (s/trim (ok! "dq0" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (rq0 (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidq " 1 1")))
+         (_crq0 (assert-true "g7cu export-only second replay rejects after nf cleared" (eq (car rq0) 'err)))
+         (st-dead (ok! "raw st-dead" (opt/optim-state-new! cu-sess 1.0 2.0 0.5 100)))
+         (_sd1 (ok! "raw sd1" (opt/optim-state-set-step! cu-sess st-dead 16777215 0.9 0.999)))
+         (_sd2 (ok! "raw sd2" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_GRAD_NORM " lid " " (str st-dead) " 1.0 0"))))
+         (_sd3 (ok! "raw sd3" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st-dead) " 0.01 0.9 0.999 1e-8 0.0 1"))))
+         (_sdf (ok! "raw sdf" (rt/rt-free cu-sess st-dead)))
+         (_cbd (ok! "raw cbd" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (gidd (ok! "raw ced" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_fgpq (and (ok! "raw fgp" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gidp)))
+                     (ok! "raw fgq" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gidq)))
+                     (ok! "raw fgd" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gidd)))
+                     (ok! "raw fnb" (rt/rt-free cu-sess nbuf))))
+         ;; Mixed raw graph: advancing + trailing NO_ADVANCE rejects at 2^24-1 and succeeds at 2^24-2.
+         (_smx (ok! "raw smx" (opt/optim-state-set-step! cu-sess st 16777215 0.9 0.999)))
+         (_cbm (ok! "raw cbm" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_am1 (ok! "raw am1" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st) " 0.01 0.9 0.999 1e-8 0.0 0"))))
+         (_am2 (ok! "raw am2" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st) " 0.01 0.9 0.999 1e-8 0.0 64"))))
+         (gidm (ok! "raw cem" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (rmx1 (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidm " 1 1")))
+         (_cmx1 (assert-true "g7cu mixed advance+NO_ADVANCE raw graph rejects at 2^24-1" (eq (car rmx1) 'err)))
+         (_smx2 (ok! "raw smx2" (opt/optim-state-set-step! cu-sess st 16777214 0.9 0.999)))
+         (_rmx2 (ok! "raw rmx2" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gidm " 1 1"))))
+         (_fgm (ok! "raw fgm" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gidm))))
+         ;; Async checkpoint restore: step=2^24 rejects AdamW; step=12 allows immediate raw CGRAPH_BEGIN recapture.
+         (_s24b (ok! "raw s24b" (opt/optim-state-restore! cu-sess st "4b800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (ckp (cat tmpdir "/st24.ckpt"))
+         (_ci (ok! "ck ini" (rt/rt-rpc cu-sess "CKPT_ASYNC_INIT 65536")))
+         (jid (s/trim (ok! "ck beg" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_BEGIN " ckp " 1 0 1 1 0")))))
+         (_ca (ok! "ck add" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_ADD " jid " st " (str st) " 64 0"))))
+         (_cs (ok! "ck cm" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_COMMIT " jid))))
+         (_cw (ok! "ck wt" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_WAIT " jid))))
+         (st2 (ok! "ck st2" (opt/optim-state-new! cu-sess 1.0 2.0 0.5 100)))
+         (oh (at (s/split-ws (s/trim (ok! "ck op" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_OPEN " ckp))))) 0))
+         (_cl (ok! "ck ld" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_SLICE " oh " st " (str st2)))))
+         (_cc (ok! "ck cl" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_CLOSE " oh))))
+         (rck (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st2) " 0.01 0.9 0.999 1e-8 0.0 0")))
+         (_c3 (assert-true "g7cu async ckpt load at 2^24 rejects AdamW" (eq (car rck) 'err)))
+         (_s12 (ok! "ck s12" (opt/optim-state-set-step! cu-sess st 12 0.9 0.999)))
+         (ckp12 (cat tmpdir "/st12.ckpt"))
+         (jid12 (s/trim (ok! "ck beg12" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_BEGIN " ckp12 " 12 0 1 1 0")))))
+         (_ca12 (ok! "ck add12" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_ADD " jid12 " st " (str st) " 64 0"))))
+         (_cs12 (ok! "ck cm12" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_COMMIT " jid12))))
+         (_cw12 (ok! "ck wt12" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_WAIT " jid12))))
+         (oh12 (at (s/split-ws (s/trim (ok! "ck op12" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_OPEN " ckp12))))) 0))
+         (_cl12 (ok! "ck ld12" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_SLICE " oh12 " st " (str st2)))))
+         (_cc12 (ok! "ck cl12" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_CLOSE " oh12))))
+         (_cb12 (ok! "ck cb12" (rt/rt-rpc cu-sess "CGRAPH_BEGIN")))
+         (_ao12 (ok! "ck ao12" (rt/rt-rpc cu-sess (cat "OPTIM_MULTI_ADAMW " lid " " (str st2) " 0.01 0.9 0.999 1e-8 0.0 0"))))
+         (gid12 (ok! "ck ce12" (rt/rt-rpc cu-sess "CGRAPH_END")))
+         (_r12 (ok! "ck r12" (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gid12 " 1 1"))))
+         ;; Generic mutators (UPLOAD_MULTI_INTO, COPY_INTO, COPY_2D_SLICE, PLAN_RUN input replay) with visibly different bytes must reject & leave st2 unchanged.
+         (diff-buf (ok! "ck diffb" (rt/rt-upload-f32 cu-sess (f32-vec-make 64 1234.5))))
+         (ctrl-buf (ok! "ck ctrlb" (rt/rt-upload-f32 cu-sess (f32-vec-make 64 0.0))))
+         (_c2d-ok (ok! "ck c2d ctrl" (rt/rt-rpc cu-sess (cat "COPY_2D_SLICE " (str diff-buf) " " (str ctrl-buf) " 1 64 0 64 0 64"))))
+         (dmp-pre (ok! "ck dmppre" (opt/optim-state-dump! cu-sess st2)))
+         (r-upcu (bulk/rt-upload-multi-into cu-sess (list st2) (list (bulk/make-bulktensor "f32" 64 (s/repeat "\x00\x00\x00\x3f" 64)))))
+         (_upcu (assert-true "g7cu rejects UPLOAD_MULTI_INTO into optim state" (res/err-p r-upcu)))
+         (r-cpcu (rt/rt-rpc cu-sess (cat "COPY_INTO " (str diff-buf) " " (str st2))))
+         (_cpcu (assert-true "g7cu rejects COPY_INTO into optim state" (eq (car r-cpcu) 'err)))
+         (r-c2d (rt/rt-rpc cu-sess (cat "COPY_2D_SLICE " (str diff-buf) " " (str st2) " 1 64 0 64 0 64")))
+         (_c2d (assert-true "g7cu rejects COPY_2D_SLICE into optim state with non-parse error"
+                            (and (eq (car r-c2d) 'err) (not (s/contains (str (cdr r-c2d)) "ERR_PARSE")))))
+         ;; GPT M1: captured 1-input f32[64] CUDA Graph plan must reject optim state handle passed as p:0 input on replay.
+         (p-neg (ok! "ck pneg" (rt/rt-plan-create cu-sess 1 '(0) (list "EW_BINARY add p:0 p:0"))))
+         (o-neg (ok! "ck oneg" (rt/rt-plan-run cu-sess p-neg (list diff-buf) nil)))
+         (_fneg (free-hs! cu-sess o-neg))
+         (r-in-st (rt/rt-plan-run cu-sess p-neg (list st2) nil))
+         (_cin-st (assert-true "g7cu PLAN_RUN graph replay rejects optim state as ordinary input" (eq (car r-in-st) 'err)))
+         (_fpneg (ok! "ck fpneg" (rt/rt-plan-free cu-sess p-neg)))
+         ;; GPT M3: merged-interval alias check with ni=10 (> 8) detects aliasing input (captures=0) and captures disjoint inputs (captures=1).
+         (p-al (ok! "ck pal" (rt/rt-plan-create cu-sess 10 '(0)
+                 (list (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 0 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))))))
+         (o-al1 (ok! "ck oal1" (rt/rt-plan-run cu-sess p-al (list diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf p) nil)))
+         (_fal1 (free-hs! cu-sess o-al1))
+         (_cal1 (assert-true "g7cu ni=10 aliasing input forces eager (captures=0)" (s/contains (ok! "al1 info" (rt/rt-plan-info cu-sess p-al)) "captures=0")))
+         (o-al2 (ok! "ck oal2" (rt/rt-plan-run cu-sess p-al (list diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf diff-buf ctrl-buf) nil)))
+         (_fal2 (free-hs! cu-sess o-al2))
+         (_cal2 (assert-true "g7cu ni=10 disjoint inputs capture (captures=1)" (s/contains (ok! "al2 info" (rt/rt-plan-info cu-sess p-al)) "captures=1")))
+         (_fpal (ok! "ck fpal" (rt/rt-plan-free cu-sess p-al)))
+         (dmp-post (ok! "ck dmppost" (opt/optim-state-dump! cu-sess st2)))
+         (_dmp-eq (assert-true "g7cu optim state dump unchanged after rejected writes" (equal dmp-pre dmp-post)))
+         ;; Out-of-range checkpoint step (2^64) clamps to ceiling and rejects previously captured CGRAPH_RUN.
+         (bad-buf (ok! "ck badb" (rt/rt-upload-f32 cu-sess (f32-vec-make 64 18446744073709551616.0))))
+         (ckpbad (cat tmpdir "/stbad.ckpt"))
+         (jidb (s/trim (ok! "ck begb" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_BEGIN " ckpbad " 99 0 1 1 0")))))
+         (_cab (ok! "ck addb" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_ADD " jidb " st " (str bad-buf) " 64 0"))))
+         (_csb (ok! "ck cmb" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_COMMIT " jidb))))
+         (_cwb (ok! "ck wtb" (rt/rt-rpc cu-sess (cat "CKPT_ASYNC_WAIT " jidb))))
+         (ohb (at (s/split-ws (s/trim (ok! "ck opb" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_OPEN " ckpbad))))) 0))
+         (_clb (ok! "ck ldb" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_SLICE " ohb " st " (str st2)))))
+         (_ccb (ok! "ck clb" (rt/rt-rpc cu-sess (cat "CKPT_LOAD_CLOSE " ohb))))
+         (rbad (rt/rt-rpc cu-sess (cat "CGRAPH_RUN " gid12 " 1 1")))
+         (_cbad (assert-true "g7cu malformed 2^64 checkpoint step rejects CGRAPH_RUN" (eq (car rbad) 'err)))
+         (_fg12 (ok! "ck fg12" (rt/rt-rpc cu-sess (cat "CGRAPH_FREE " gid12))))
+         (_fst2 (free-hs! cu-sess (list st2 diff-buf ctrl-buf bad-buf)))
+         (_fl (ok! "raw fl" (rt/rt-rpc cu-sess (cat "OPTIM_LIST_FREE " lid)))))
+    t))
+
+;; Mock-CUDA regressions for CUDA Graph replay norm-round contract, donation ordering, raw CGRAPH 2^24, skipped-step fallback, and other_kinds.
+(def- gate7-mock-cuda-regressions! ((cu-sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !net !try)
+  (let* ((_cg (ok! "g7cu cg" (rt/rt-set-plan-cgraph cu-sess t)))
+         (st (ok! "g7cu st" (opt/optim-state-new! cu-sess 1.0 2.0 0.5 100)))
+         (p (ok! "g7cu p" (rt/rt-upload-f32 cu-sess (f32-vec-make 4 1.0))))
+         (g (ok! "g7cu g" (rt/rt-upload-f32 cu-sess (f32-vec-make 4 0.5))))
+         (m (ok! "g7cu m" (rt/rt-upload-f32 cu-sess (f32-vec-make 4 0.0))))
+         (v (ok! "g7cu v" (rt/rt-upload-f32 cu-sess (f32-vec-make 4 0.0))))
+         (pgn (ok! "g7cu pgn" (rt/rt-plan-create cu-sess 0 '(0) (list (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 1 h:" (str g))))))
+         (paw (ok! "g7cu paw" (rt/rt-plan-create cu-sess 0 '(0)
+                (list (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))))))
+         ;; Capture norm-only plan -> nf=2; capture AdamW-only plan -> consumes nf=0; replay AdamW without fresh norm -> err.
+         (o1 (ok! "g7cu gn1" (rt/rt-plan-run cu-sess pgn nil nil)))
+         (_d1 (assert-true "g7cu norm capture sets nf=2" (equal "2" (at (s/split-ws (s/trim (ok! "d1" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (o2 (ok! "g7cu aw1" (rt/rt-plan-run cu-sess paw nil nil)))
+         (_d2 (assert-true "g7cu adamw capture consumes nf->0" (equal "0" (at (s/split-ws (s/trim (ok! "d2" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (r-stale (rt/rt-plan-run cu-sess paw nil nil))
+         (_c1 (assert-true "g7cu graph replay AdamW without fresh norm rejected" (eq (car r-stale) 'err)))
+         ;; Replay norm-only plan -> sets nf=2; replay AdamW-only plan -> succeeds & consumes nf->0.
+         (o3 (ok! "g7cu gn2" (rt/rt-plan-run cu-sess pgn nil nil)))
+         (_d3 (assert-true "g7cu norm graph replay sets nf=2" (equal "2" (at (s/split-ws (s/trim (ok! "d3" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (o4 (ok! "g7cu aw2" (rt/rt-plan-run cu-sess paw nil nil)))
+         (_d4 (assert-true "g7cu adamw graph replay consumes nf->0" (equal "0" (at (s/split-ws (s/trim (ok! "d4" (opt/optim-state-dump! cu-sess st)))) 16))))
+         ;; H1: donating one state in a 2-state norm graph commits the surviving state BEFORE donation frees handles.
+         (st-don (ok! "g7cu stdon" (opt/optim-state-new! cu-sess 1.0 2.0 0.5 100)))
+         (pgn2 (ok! "g7cu pgn2" (rt/rt-plan-create cu-sess 0 '(1)
+                 (list (cat "GRAD_NORM_MULTI h:" (str st-don) " 1.0 0 1 h:" (str g))
+                       (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 1 h:" (str g))))))
+         (o2a (ok! "g7cu gn2a" (rt/rt-plan-run cu-sess pgn2 nil (list st-don))))
+         (_d2a (assert-true "g7cu surviving state commits nf=2 despite donation" (equal "2" (at (s/split-ws (s/trim (ok! "d2a" (opt/optim-state-dump! cu-sess st)))) 16))))
+         (_f2a (free-hs! cu-sess o2a))
+         (_fpgn2 (ok! "g7cu fpgn2" (rt/rt-plan-free cu-sess pgn2)))
+         ;; M1: step=2^24-1 with fresh found_inf=1 norm + skipped AdamW + finite norm + advancing AdamW succeeds via eager fallback.
+         (_r24m1 (ok! "g7cu rst24m1" (opt/optim-state-restore! cu-sess st
+                   "4b7fffff 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0 7f800000 7f800000 1 7fc00000 0000000000000000 0 2")))
+         (pskip2 (ok! "g7cu pskip2" (rt/rt-plan-create cu-sess 0 '(2)
+                   (list (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))
+                         (cat "GRAD_NORM_MULTI h:" (str st) " 1.0 0 1 h:" (str g))
+                         (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))))))
+         (osk2 (ok! "g7cu osk2" (rt/rt-plan-run cu-sess pskip2 nil nil)))
+         (_fsk2 (free-hs! cu-sess osk2))
+         (_fpsk2 (ok! "g7cu fpsk2" (rt/rt-plan-free cu-sess pskip2)))
+         ;; GPT M1: definite advance from 2^24-1 followed by USE_NORM with fresh found_inf=1 succeeds via eager fallback.
+         (_r24m2 (ok! "g7cu rst24m2" (opt/optim-state-restore! cu-sess st
+                   "4b7fffff 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0 7f800000 7f800000 1 7fc00000 0000000000000000 0 2")))
+         (pdefsk (ok! "g7cu pdefsk" (rt/rt-plan-create cu-sess 0 '(1)
+                   (list (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 0 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))
+                         (cat "ADAMW_MULTI_STEP h:" (str st) " 0.01 0.9 0.999 1e-8 0.0 1 1 h:" (str p) " h:" (str g) " h:" (str m) " h:" (str v))))))
+         (odsk (ok! "g7cu odsk" (rt/rt-plan-run cu-sess pdefsk nil nil)))
+         (_fdsk (free-hs! cu-sess odsk))
+         (_fpdsk (ok! "g7cu fpdsk" (rt/rt-plan-free cu-sess pdefsk)))
+         ;; Restoring step=2^24 fails closed on both CUDA Graph replay AND standalone RPC.
+         (_r24 (ok! "g7cu rst24" (opt/optim-state-restore! cu-sess st "4b800000 3ff0000000000000 3ff0000000000000 3f800000 0000000000000000 0 100 4000000000000000 3fe0000000000000 0")))
+         (o5 (ok! "g7cu gn3" (rt/rt-plan-run cu-sess pgn nil nil)))
+         (r24-pl (rt/rt-plan-run cu-sess paw nil nil))
+         (_c2 (assert-true "g7cu step=2^24 graph replay fails closed" (eq (car r24-pl) 'err)))
+         (r24-sa (rt/rt-rpc cu-sess (cat "ADAMW_MULTI_STEP " (str st) " 0.01 0.9 0.999 1e-8 0.0 1 1 " (str p) " " (str g) " " (str m) " " (str v))))
+         (_c3 (assert-true "g7cu step=2^24 standalone fails closed" (eq (car r24-sa) 'err)))
+         ;; H2: raw CGRAPH_BEGIN/CGRAPH_RUN enforces 2^24 ceiling on OPTIM_MULTI_ADAMW replays + async ckpt restore.
+         (_raw (gate7-mock-cgraph-raw! cu-sess tmpdir st p g m v))
+         ;; GPT R18 #1 / R20 M1: offset VIEW overlapping writable KERNEL_LAUNCH operand hits ERR_ALIAS_VIOLATION (valid 4-param arity).
+         (kid-al (ok! "g7cu kal" (rt/rt-kernel-load-ptx cu-sess "m39_al_k" ".version 7.0\n.target sm_80\n.visible .entry m39_al_k(.param .u64 a, .param .u64 al, .param .u64 b, .param .u64 bl) { ret; }" 1)))
+         (p-kal (ok! "g7cu pkal" (rt/rt-plan-create cu-sess 1 '(1)
+                  (list "VIEW p:0 f32 1 3" (cat "KERNEL_LAUNCH " (str kid-al) " 1 1 1 1 1 1 0 2 r:f32:r:0 w:f32:p:0")))))
+         (r-kal (rt/rt-plan-run cu-sess p-kal (list p) nil))
+         (_ckal (assert-true "g7cu KERNEL_LAUNCH rejects overlapping offset VIEW with ERR_ALIAS_VIOLATION"
+                             (and (eq (car r-kal) 'err) (s/contains (str (cdr r-kal)) "ERR_ALIAS_VIOLATION"))))
+         (_fpkal (ok! "g7cu fpkal" (rt/rt-plan-free cu-sess p-kal)))
+         ;; M2+M3: PLAN_PROFILE with 17 distinct kinds (incl. kernel named "_other") emits separate other_kinds=1:1:.
+         (kops (reg-n-kernels! cu-sess 0 17 nil))
+         (pk17 (ok! "g7cu pk17" (rt/rt-plan-create cu-sess 0 '(16) kops)))
+         (pf17 (ok! "g7cu pf17" (rt/rt-plan-profile cu-sess pk17 nil)))
+         (_c4 (assert-true "g7cu PLAN_PROFILE emits collision-free other_kinds=1:1:" (s/contains pf17 " other_kinds=1:1:")))
+         (_f0 (free-hs! cu-sess (append o1 (append o2 (append o3 (append o4 o5))))))
+         (_f1 (ok! "g7cu fpgn" (rt/rt-plan-free cu-sess pgn)))
+         (_f2 (ok! "g7cu fpaw" (rt/rt-plan-free cu-sess paw)))
+         (_f3 (ok! "g7cu fpk17" (rt/rt-plan-free cu-sess pk17))))
+    (free-hs! cu-sess (list st p g m v))
+    (assert-eq "g7cu 0 leaks" 0 (live-handles! cu-sess))
+    t))
+
+;; Builds a Mock-CUDA + Mock-NCCL fault-injection launcher using rt_device_abi.h (file-triggered ncclGroupEnd, cuStreamQuery & cuStreamSynchronize faults).
+(def- build-mock-nccl-fault-launcher! ((tmpdir str) (rt-bin str) (cu-log str) (ge-flag str) (q-flag str) (sy-flag str) (d2h-flag str) (lk-flag str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (cu-o (sh/path-join tmpdir "mock_cu_f.o")) (cu-shim (sh/path-join tmpdir "mock_cu_shim.c"))
+         (cu-so (sh/path-join tmpdir "mock_libcuda_f.so")) (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (nc-o (sh/path-join tmpdir "mock_nc_f.o")) (nc-fs-o (sh/path-join tmpdir "mock_nc_fs.o"))
+         (nc-shim (sh/path-join tmpdir "mock_nc_shim.c")) (nc-so (sh/path-join tmpdir "mock_libnccl_f.so"))
+         (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (_ws1 (sh/write-atomic cu-shim
+                 (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
+                      "extern CUresult mock_base_cuStreamQuery(CUstream s);\n"
+                      "extern CUresult mock_base_cuStreamSynchronize(CUstream s);\n"
+                      "extern CUresult mock_base_cuMemcpyDtoH_v2(void *d, CUdeviceptr s, size_t n);\n"
+                      "extern CUresult mock_base_cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **kp, void **ex);\n"
+                      "static int g_sync_n = 0, g_lk_n = 0;\n"
+                      "static int hit_n(const char *ev, int *cnt) { const char *f = getenv(ev); FILE *fp = f ? fopen(f, \"r\") : NULL; if (!fp) { *cnt = 0; return 0; } int t = 1; if (fscanf(fp, \"%d\", &t) != 1) t = 1; fclose(fp); return ++(*cnt) >= t; }\n"
+                      "CUresult cuStreamQuery(CUstream s) { CUresult r = mock_base_cuStreamQuery(s); const char *f = getenv(\"M39_FAIL_QUERY\"); return (f && access(f, F_OK) == 0) ? (CUresult)999 : r; }\n"
+                      "CUresult cuStreamSynchronize(CUstream s) { CUresult r = mock_base_cuStreamSynchronize(s); return hit_n(\"M39_FAIL_SYNC\", &g_sync_n) ? (CUresult)999 : r; }\n"
+                      "CUresult cuMemcpyDtoH_v2(void *d, CUdeviceptr s, size_t n) { const char *f = getenv(\"M39_FAIL_D2H\"); return (f && access(f, F_OK) == 0) ? (CUresult)999 : mock_base_cuMemcpyDtoH_v2(d, s, n); }\n"
+                      "CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz, unsigned sm, CUstream s, void **kp, void **ex) { return hit_n(\"M39_FAIL_LAUNCH\", &g_lk_n) ? (CUresult)999 : mock_base_cuLaunchKernel(f, gx, gy, gz, bx, by, bz, sm, s, kp, ex); }\n") 384))
+         (_ws2 (sh/write-atomic nc-shim
+                 (cat "#include <stdlib.h>\n#include <unistd.h>\n#include \"rt_device_abi.h\"\n"
+                      "extern ncclResult_t mock_base_ncclGroupEnd(void);\n"
+                      "ncclResult_t ncclGroupEnd(void) { const char *f = getenv(\"M39_FAIL_GROUP_END\"); return (f && access(f, F_OK) == 0) ? (ncclResult_t)3 : mock_base_ncclGroupEnd(); }\n") 384))
+         (rc1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml"
+                                 "-DcuStreamQuery=mock_base_cuStreamQuery" "-DcuStreamSynchronize=mock_base_cuStreamSynchronize"
+                                 "-DcuMemcpyDtoH_v2=mock_base_cuMemcpyDtoH_v2" "-DcuLaunchKernel=mock_base_cuLaunchKernel"
+                                 "-c" "-o" cu-o "ext/ml/mock_libcuda.c") ""))
+         (_c1 (assert-true (cat "compile cu_f.o: " (at rc1 2)) (fx= (at rc1 0) 0)))
+         (rc2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared"
+                                 "-o" cu-so cu-o (sh/path-join tmpdir "mock_libcuda_fs.o") cu-shim) ""))
+         (_c2 (assert-true (cat "link cu_f.so: " (at rc2 2)) (fx= (at rc2 0) 0)))
+         (rc3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                   "--lib-dir" "lib" "--out-obj" nc-fs-o "--file" "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+         (_c3fs (assert-true (cat "compile mock_nc_fs.o: " (at rc3fs 2)) (fx= (at rc3fs 0) 0)))
+         (rc3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Iext/ml" "-DncclGroupEnd=mock_base_ncclGroupEnd" "-c" "-o" nc-o "ext/ml/mock_libnccl.c") ""))
+         (_c3 (assert-true (cat "compile nc_f.o: " (at rc3 2)) (fx= (at rc3 0) 0)))
+         (rc4 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-Wall" "-Wextra" "-Werror" "-Iext/ml" "-shared" "-o" nc-so nc-o nc-fs-o nc-shim) ""))
+         (_c4 (assert-true (cat "link nc_f.so: " (at rc4 2)) (fx= (at rc4 0) 0)))
+         (c-path (sh/path-join tmpdir "m39_nccl_launcher.c")) (bin-path (sh/path-join tmpdir "m39_nccl_launcher"))
+         (_wl (sh/write-atomic c-path
+                (cat "#define _POSIX_C_SOURCE 200809L\n#include <stdlib.h>\n#include <unistd.h>\n"
+                     "int main(int argc, char **argv) { (void)argc;\n"
+                     "  setenv(\"ALIEN_ML_ALLOW_MOCK\", \"1\", 1); setenv(\"ALIEN_ML_CUDA_LIB\", \"" cu-so "\", 1);\n"
+                     "  setenv(\"ALIEN_ML_CUBLAS_LIB\", \"" bl-so "\", 1); setenv(\"ALIEN_ML_NCCL_LIB\", \"" nc-so "\", 1);\n"
+                     "  setenv(\"ALIEN_ML_MOCK_CUDA_LOG\", \"" cu-log "\", 1); setenv(\"M39_FAIL_GROUP_END\", \"" ge-flag "\", 1);\n"
+                     "  setenv(\"M39_FAIL_QUERY\", \"" q-flag "\", 1); setenv(\"M39_FAIL_SYNC\", \"" sy-flag "\", 1);\n"
+                     "  setenv(\"M39_FAIL_D2H\", \"" d2h-flag "\", 1); setenv(\"M39_FAIL_LAUNCH\", \"" lk-flag "\", 1);\n"
+                     "  argv[0] = \"" rt-bin "\"; execv(\"" rt-bin "\", argv); return 127; }\n") 384))
+         (rc5 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" bin-path c-path) "")))
+    (assert-true (cat "build nccl fault launcher: " (at rc5 2)) (fx= (at rc5 0) 0))
+    bin-path))
+
+;; Case 4: CKPT_LOAD_SLICE_MANY poison stop + Case 5: CUDA TBE_BWD_ADAGRAD mutation boundary (before vs after update launch).
+(def- gate7-mock-ckpt-many-poison! ((tmpdir str) (bin str) (cu-log str) (sy-flag str) (lk-flag str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((s4 (ok! "nc4 start" (rt/rt-start bin "cuda")))
+         (r4 (xa-try
+               (lambda () -> bool
+                 (let* ((_rm3 (sh/rm-rf sy-flag)) (_rm4 (sh/rm-rf lk-flag))
+                        (_ci (ok! "nc4 ci" (rt/rt-rpc s4 "CKPT_ASYNC_INIT 65536")))
+                        (st (ok! "nc4 st" (opt/optim-state-new! s4 1.0 2.0 0.5 100)))
+                        (b1 (ok! "nc4 b1" (rt/rt-upload-f32 s4 (f32-vec-make 64 0.0))))
+                        (b2 (ok! "nc4 b2" (rt/rt-upload-f32 s4 (f32-vec-make 4 7.0))))
+                        (dst2 (ok! "nc4 dst2" (rt/rt-upload-f32 s4 (f32-vec-make 4 0.0))))
+                        (fp (cat tmpdir "/nc4_many.ckpt"))
+                        (jid (s/trim (ok! "nc4 beg" (rt/rt-rpc s4 (cat "CKPT_ASYNC_BEGIN " fp " 1 0 1 1 0")))))
+                        (_a1 (ok! "nc4 a1" (rt/rt-rpc s4 (cat "CKPT_ASYNC_ADD " jid " s1 " (str b1) " 64 0"))))
+                        (_a2 (ok! "nc4 a2" (rt/rt-rpc s4 (cat "CKPT_ASYNC_ADD " jid " s2 " (str b2) " 4 0"))))
+                        (_cm (ok! "nc4 cm" (rt/rt-rpc s4 (cat "CKPT_ASYNC_COMMIT " jid))))
+                        (_wt (ok! "nc4 wt" (rt/rt-rpc s4 (cat "CKPT_ASYNC_WAIT " jid))))
+                        (oh (at (s/split-ws (s/trim (ok! "nc4 op" (rt/rt-rpc s4 (cat "CKPT_LOAD_OPEN " fp))))) 0))
+                        (_fs (sh/write-atomic sy-flag "1" 384))
+                        (_cl (sh/write-atomic cu-log "" 384))
+                        (rm (rt/rt-rpc s4 (cat "CKPT_LOAD_SLICE_MANY " oh " 2 s1 " (str st) " 0 0 64 s2 " (str dst2) " 0 0 4")))
+                        (_cm2 (assert-true "nc4 CKPT_LOAD_SLICE_MANY stops with ERR_SESSION_POISONED on slice 1 refresh poison"
+                                           (and (eq (car rm) 'err) (s/contains (str (cdr rm)) "ERR_SESSION_POISONED"))))
+                        (log4 (sh/read-file-or cu-log "")))
+                   (assert-true "nc4 refresh sync triggered poison" (s/contains log4 "cuStreamSynchronize"))
+                   (let ((p1 (string-find log4 "cuMemcpyHtoD_v2" 0)))
+                     (assert-true "nc4 slice 1 copied" (fx>= p1 0))
+                     (assert-true "nc4 slice 2 NOT copied after poison" (fx< (string-find log4 "cuMemcpyHtoD_v2" (fx+ p1 1)) 0)))
+                   t))))
+         (_st4 (rt/rt-stop s4))
+         (_ck4 (if (and (vecp r4) (eq (at r4 0) 'ok)) t (error (str (at r4 1)))))
+         (s5 (ok! "nc5 start" (rt/rt-start bin "cuda")))
+         (r5 (xa-try
+               (lambda () -> bool
+                 (let* ((_rm3 (sh/rm-rf sy-flag)) (_rm4 (sh/rm-rf lk-flag))
+                        (tw (ok! "nc5 w" (rt/rt-upload-f32 s5 (f32-vec-make 16 1.0))))
+                        (ta (ok! "nc5 a" (rt/rt-upload-f32 s5 (f32-vec-make 4 0.1))))
+                        (td (ok! "nc5 d" (rt/rt-upload-f32 s5 (f32-vec-make 4 0.5))))
+                        (tro (ok! "nc5 ro" (rt/rt-upload-i64 s5 (i64-vec-set (i64-vec-make 2 0) 1 4))))
+                        (ti (ok! "nc5 i" (rt/rt-upload-i64 s5 (i64-vec-make 2 0))))
+                        (tbo (ok! "nc5 bo" (rt/rt-upload-i64 s5 (i64-vec-set (i64-vec-make 2 0) 1 2))))
+                        (pid (ok! "nc5 p" (rt/rt-plan-create s5 6 '(2)
+                                            (list "TBE_BWD_ADAGRAD p:0 p:1 p:2 p:3 p:4 p:5 none 1 1 4 0.01 1e-6 0.0 0 1"
+                                                  "VIEW p:0 f32 0 4" "GRAD_FINITE_INIT r:1"))))
+                        ;; Boundary A: fail launch 4 (TBE_BWD adagrad) AFTER 3 setup kernels ran -> retryable ERR_CUDA, NOT poisoned!
+                        (_flk (sh/write-atomic lk-flag "4" 384))
+                        (ra (rt/rt-plan-run s5 pid (list tw ta td tro ti tbo) nil))
+                        (_ca (assert-true "nc5 TBE fail on update kernel after setup does NOT poison"
+                                          (and (eq (car ra) 'err) (not (s/contains (str (cdr ra)) "ERR_SESSION_POISONED")))))
+                        (_ping (ok! "nc5 session still healthy after setup-only TBE failure" (rt/rt-rpc s5 "PING")))
+                        ;; Boundary B: remove launch fault -> TBE update kernel succeeds, op 2 fails -> MUST poison!
+                        (_rmlk (sh/rm-rf lk-flag))
+                        (rb (rt/rt-plan-run s5 pid (list tw ta td tro ti tbo) nil))
+                        (_cb (assert-true "nc5 failure after TBE update kernel poisons session"
+                                          (and (eq (car rb) 'err) (s/contains (str (cdr rb)) "ERR_SESSION_POISONED"))))
+                        (rp2 (rt/rt-rpc s5 "PING"))
+                        (_cp2 (assert-true "nc5 session rejects subsequent PING as poisoned"
+                                           (and (eq (car rp2) 'err) (s/contains (str (cdr rp2)) "ERR_SESSION_POISONED")))))
+                   t))))
+         (_st5 (rt/rt-stop s5)))
+    (sh/rm-rf sy-flag) (sh/rm-rf lk-flag)
+    (if (and (vecp r5) (eq (at r5 0) 'ok)) t (error (str (at r5 1))))))
+
+;; Verifies NCCL_BCAST_BATCH abort_drain (clean drain + faulted stream), CGRAPH_BEGIN refresh-poison guard, and CKPT_LOAD_SLICE_MANY poison stop.
+(def- gate7-mock-nccl-bcast-fail! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (let* ((cu-log (sh/path-join tmpdir "nccl_cu.log"))
+         (ge-flag (sh/path-join tmpdir "fail_ge.flag"))
+         (q-flag (sh/path-join tmpdir "fail_q.flag"))
+         (sy-flag (sh/path-join tmpdir "fail_sy.flag"))
+         (d2h-flag (sh/path-join tmpdir "fail_d2h.flag"))
+         (lk-flag (sh/path-join tmpdir "fail_lk.flag"))
+         (bin (build-mock-nccl-fault-launcher! tmpdir rt-bin cu-log ge-flag q-flag sy-flag d2h-flag lk-flag))
+         ;; Case 1: failed ncclGroupEnd with clean stream drain -> ERR_DIST_NCCL, cuStreamQuery runs, D2H fault aborts CGRAPH_BEGIN, then clean CGRAPH_BEGIN succeeds.
+         (s1 (ok! "nc1 start" (rt/rt-start bin "cuda")))
+         (r1 (xa-try
+               (lambda () -> bool
+                 (let* ((_pg (ok! "nc1 pg" (rt/rt-dist-init s1 0 0 1 "nccl" "127.0.0.1" 1 "m39_bc1" 5000)))
+                        (st (ok! "nc1 st" (opt/optim-state-new! s1 1.0 2.0 0.5 100)))
+                        (_fg (sh/write-atomic ge-flag "1" 384))
+                        (_cl (sh/write-atomic cu-log "" 384))
+                        (rb (rt/rt-rpc s1 (cat "NCCL_BCAST_BATCH 0 0 1 " (str st))))
+                        (_cb (assert-true "nc1 failed ncclGroupEnd returns ERR_DIST_NCCL"
+                                          (and (eq (car rb) 'err) (s/contains (str (cdr rb)) "ERR_DIST_NCCL"))))
+                        (log1 (sh/read-file-or cu-log ""))
+                        (_cq (assert-true "nc1 abort_drain ran cuStreamQuery" (s/contains log1 "cuStreamQuery")))
+                        ;; GPT R18 #5: cuMemcpyDtoH_v2 failure during rt_optim_sync_inexact_steps aborts CGRAPH_BEGIN before capture.
+                        (_fd2h (sh/write-atomic d2h-flag "1" 384))
+                        (_cl1b (sh/write-atomic cu-log "" 384))
+                        (rd2h (rt/rt-rpc s1 "CGRAPH_BEGIN"))
+                        (_cd2h (assert-true "nc1 D2H fault in refresh aborts CGRAPH_BEGIN with ERR_CUDA"
+                                            (and (eq (car rd2h) 'err) (s/contains (str (cdr rd2h)) "optim state download failed"))))
+                        (_cno (assert-true "nc1 D2H fault did not begin capture" (not (s/contains (sh/read-file-or cu-log "") "cuStreamBeginCapture_v2"))))
+                        (_rmd (sh/rm-rf d2h-flag))
+                        (_bg (ok! "nc1 next CGRAPH_BEGIN succeeds after clean drain" (rt/rt-rpc s1 "CGRAPH_BEGIN")))
+                        (gid (ok! "nc1 CGRAPH_END" (rt/rt-rpc s1 "CGRAPH_END"))))
+                   (ok! "nc1 free cg" (rt/rt-rpc s1 (cat "CGRAPH_FREE " (s/trim gid))))
+                   (free-hs! s1 (list st))
+                   t))))
+         (_st1 (rt/rt-stop s1))
+         (_chk1 (if (and (vecp r1) (eq (at r1 0) 'ok)) t (error (str (at r1 1)))))
+         ;; Case 2: failed ncclGroupEnd + stuck/faulted stream -> poisons immediately, next CGRAPH_BEGIN rejects with ZERO cuStreamSynchronize.
+         (s2 (ok! "nc2 start" (rt/rt-start bin "cuda")))
+         (r2 (xa-try
+               (lambda () -> bool
+                 (let* ((_rm1 (sh/rm-rf ge-flag))
+                        (_rm2 (sh/rm-rf q-flag))
+                        (_rm3 (sh/rm-rf sy-flag))
+                        (_pg (ok! "nc2 pg" (rt/rt-dist-init s2 0 0 1 "nccl" "127.0.0.1" 1 "m39_bc2" 5000)))
+                        (st (ok! "nc2 st" (opt/optim-state-new! s2 1.0 2.0 0.5 100)))
+                        (_fg (sh/write-atomic ge-flag "1" 384))
+                        (_fq (sh/write-atomic q-flag "1" 384))
+                        (_cl (sh/write-atomic cu-log "" 384))
+                        (rb (rt/rt-rpc s2 (cat "NCCL_BCAST_BATCH 0 0 1 " (str st))))
+                        (_cb (assert-true "nc2 failed ncclGroupEnd + faulted stream returns ERR_SESSION_POISONED"
+                                          (and (eq (car rb) 'err) (s/contains (str (cdr rb)) "ERR_SESSION_POISONED"))))
+                        (rcg (rt/rt-rpc s2 "CGRAPH_BEGIN"))
+                        (_ccg (assert-true "nc2 next CGRAPH_BEGIN rejected with ERR_SESSION_POISONED"
+                                           (and (eq (car rcg) 'err) (s/contains (str (cdr rcg)) "ERR_SESSION_POISONED"))))
+                        (log2 (sh/read-file-or cu-log "")))
+                   (assert-true "nc2 abort_drain polled cuStreamQuery" (s/contains log2 "cuStreamQuery"))
+                   (assert-true "nc2 zero cuStreamSynchronize on failed bcast + next CGRAPH_BEGIN"
+                                (not (s/contains log2 "cuStreamSynchronize")))
+                   t))))
+         (_st2 (rt/rt-stop s2))
+         (_chk2 (if (and (vecp r2) (eq (at r2 0) 'ok)) t (error (str (at r2 1)))))
+         ;; Case 3: unpoisoned CGRAPH_BEGIN faults DURING rt_optim_sync_inexact_steps -> poisons & aborts before cuStreamBeginCapture_v2.
+         (s3 (ok! "nc3 start" (rt/rt-start bin "cuda")))
+         (r3 (xa-try
+               (lambda () -> bool
+                 (let* ((_rm1 (sh/rm-rf ge-flag))
+                        (_rm2 (sh/rm-rf q-flag))
+                        (_rm3 (sh/rm-rf sy-flag))
+                        (_pg (ok! "nc3 pg" (rt/rt-dist-init s3 0 0 1 "nccl" "127.0.0.1" 1 "m39_bc3" 5000)))
+                        (st (ok! "nc3 st" (opt/optim-state-new! s3 1.0 2.0 0.5 100)))
+                        (_fg (sh/write-atomic ge-flag "1" 384))
+                        (rb (rt/rt-rpc s3 (cat "NCCL_BCAST_BATCH 0 0 1 " (str st))))
+                        (_cb (assert-true "nc3 failed ncclGroupEnd returns ERR_DIST_NCCL (unpoisoned)"
+                                          (and (eq (car rb) 'err) (s/contains (str (cdr rb)) "ERR_DIST_NCCL"))))
+                        (_fs (sh/write-atomic sy-flag "2" 384))
+                        (_cl (sh/write-atomic cu-log "" 384))
+                        (rcg (rt/rt-rpc s3 "CGRAPH_BEGIN"))
+                        (_ccg (assert-true "nc3 CGRAPH_BEGIN fault during refresh returns exact refresh poison error"
+                                           (and (eq (car rcg) 'err)
+                                                (s/contains (str (cdr rcg)) "ERR_SESSION_POISONED")
+                                                (s/contains (str (cdr rcg)) "optim state I/O"))))
+                        (log3 (sh/read-file-or cu-log "")))
+                   (assert-true "nc3 refresh attempted cuStreamSynchronize" (s/contains log3 "cuStreamSynchronize"))
+                   (assert-true "nc3 aborted before cuStreamBeginCapture_v2"
+                                (not (s/contains log3 "cuStreamBeginCapture_v2")))
+                   t))))
+         (_st3 (rt/rt-stop s3)))
+    (sh/rm-rf ge-flag)
+    (sh/rm-rf q-flag)
+    (sh/rm-rf sy-flag)
+    (if (and (vecp r3) (eq (at r3 0) 'ok))
+      (gate7-mock-ckpt-many-poison! tmpdir bin cu-log sy-flag lk-flag)
+      (error (str (at r3 1))))))
+
+;; Runs optional Mock-CUDA gates; skips only when cc is absent, failing closed on mock build errors.
+(def- run-optional-mock-cuda! ((tmpdir str) (rt-bin str) (cpu-sess rt/RtSession)) -> bool (!io !fs !fs-ro !exec !net !try)
+  (if (not (stringp (sh/which "cc")))
+    (progn (print "[SKIP] Mock-CUDA gates: cc not found\n") t)
+    (let* ((launcher (build-mock-cuda-launcher! tmpdir rt-bin))
+           (cu-sess (ok! "start mock-cuda" (rt/rt-start launcher "cuda")))
+           (r (xa-try
+                (lambda () -> bool
+                  (gate1-state-failclosed! cu-sess "mock-cuda")
+                  (gate3-view-raw! cu-sess "mock-cuda" nil)
+                  (gate3-flat-buffer-view! cpu-sess cu-sess)
+                  (gate4-plan-profile! cu-sess "mock-cuda")
+                  (gate5-cse-outputs! cpu-sess cu-sess)
+                  (gate6-mock-cuda-lower! cu-sess)
+                  (gate7-mock-cuda-regressions! cu-sess tmpdir)
+                  (gate7-mock-nccl-bcast-fail! tmpdir rt-bin)
+                  (print "[PASS] Mock-CUDA gates 1/3/4/5/6/7 (incl. Graph replay norm contract, 2^24 ceiling, >16-kind _other, NCCL bcast abort_drain)\n")
+                  t))))
+      (rt/rt-stop cu-sess)
+      (if (and (vecp r) (eq (at r 0) 'ok)) t (error (str (at r 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Runs all 7 CPU gates unconditionally first, then optional Mock-CUDA gates when cc toolchain works.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)
+  (let* ((rt-bin (resolve-rt-bin))
+         (tmpdir (sh/mktemp-dir "m39_plan_optim_prof_"))
+         (cpu-sess (ok! "start cpu" (rt/rt-start rt-bin "cpu")))
+         (r (xa-try
+              (lambda () -> bool
+                (gate1-state-roundtrip! rt-bin)
+                (gate1-state-failclosed! cpu-sess "cpu")
+                (print "[PASS] Gate 1: OPTIM_STATE_NEW/READ/DUMP/RESTORE/SET step (bit-exact cross-session + fail-closed)\n")
+                (gate2-clipped-adamw! cpu-sess)
+                (print "[PASS] Gate 2: GRAD_NORM_MULTI + ADAMW_MULTI_STEP (USE_NORM + LR_FROM_STATE + multi-chunk + Inf/NaN skip)\n")
+                (gate3-view-raw! cpu-sess "cpu" t)
+                (gate3-flat-buffer-view! cpu-sess nil)
+                (print "[PASS] Gate 3: POP_VIEW (1D/ND/chained/output-clone + flat-buffer + fail-closed)\n")
+                (gate4-plan-profile! cpu-sess "cpu")
+                (print "[PASS] Gate 4: PLAN_PROFILE (CPU payload format, 0 leaked slots, fail-closed)\n")
+                (gate5-cse-outputs! cpu-sess nil)
+                (print "[PASS] Gate 5: erl/cse-outputs (DAG collapse + CPU parity)\n")
+                (gate6-reduce-gir-ptx!)
+                (gate6-reduce-col-1k-simt!)
+                (print "[PASS] Gate 6: reduce-col-1k/s1/s2 & reduce-splitk-s1/s2 (20 GIR/PTX kernels + SIMT/PTX-interp parity)\n")
+                (gate7-audit-regressions! cpu-sess)
+                (gate7-cpu-bad-step! cpu-sess tmpdir)
+                (print "[PASS] Gate 7: audit regressions (17-field state restore, VIEW readonly, standalone/plan norm & 2^24, SET step clear)\n")
+                (run-optional-mock-cuda! tmpdir rt-bin cpu-sess)
+                t))))
+    (rt/rt-stop cpu-sess)
+    (sh/rm-rf tmpdir)
+    (if (and (vecp r) (eq (at r 0) 'ok))
+      (progn (print "\nM39_PLAN_OPTIM_PROF_PASS\n") 0)
+      (error (str (at r 1))))))

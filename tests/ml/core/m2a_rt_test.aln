@@ -1350,7 +1350,7 @@
          (run-res
           (xa-try
             (lambda ()
-              (let* ((txt (read-file "tests/ml/fixtures/m1_golden.json"))
+              (let* ((txt (read-file "tests/ml/fixtures/golden/m1_golden.json"))
                      (dec (sjson/decode txt))
                      (golden (assert-ok "decode m1_golden.json" dec)))
                 (print "M2a-1: Build gate (alien-ml-rt, alien-ml-rt-asan, mock_libcuda.so)...")

@@ -20,10 +20,10 @@ Pure-Alien (`.aln -> PTX`, zero non-`.aln` LOC growth under [`ext/ml/`](../../..
 ## 2. Certification and Verification Contracts
 
 - **Unit Tests:** These existing tests all pass cleanly:
-  - [`tests/ml/recsys/m24_cuda_recsys_cross_test.aln`](../../../tests/ml/recsys/m24_cuda_recsys_cross_test.aln) (`M24_CUDA_RECSYS_CROSS_PASS`).
-  - [`tests/ml/recsys/m25_cuda_listwise_attn_test.aln`](../../../tests/ml/recsys/m25_cuda_listwise_attn_test.aln) (`M25_CUDA_LISTWISE_ATTN_PASS`, verified under both `ptxas 12.8` and `ptxas 13.0`: `972/972` zero-spill compiles across `sm_80..sm_120`, live GPU FP64 parity, NaN-poison masking, A/B/A CUDA Graph replay, and 719 traps).
-  - [`tests/ml/recsys/m27_cuda_recsys_loss_test.aln`](../../../tests/ml/recsys/m27_cuda_recsys_loss_test.aln) (`M27_CUDA_RECSYS_LOSS_PASS`, `28/28` `ptxas`).
-  - [`tests/ml/recsys/m29_cuda_recsys_mmoe_test.aln`](../../../tests/ml/recsys/m29_cuda_recsys_mmoe_test.aln) (`M29_CUDA_RECSYS_MMOE_PASS`, `48/48` `ptxas`).
+  - [`tests/ml/recsys/cuda_layers/m24_cuda_recsys_cross_test.aln`](../../../tests/ml/recsys/cuda_layers/m24_cuda_recsys_cross_test.aln) (`M24_CUDA_RECSYS_CROSS_PASS`).
+  - [`tests/ml/recsys/cuda_layers/m25_cuda_listwise_attn_test.aln`](../../../tests/ml/recsys/cuda_layers/m25_cuda_listwise_attn_test.aln) (`M25_CUDA_LISTWISE_ATTN_PASS`, verified under both `ptxas 12.8` and `ptxas 13.0`: `972/972` zero-spill compiles across `sm_80..sm_120`, live GPU FP64 parity, NaN-poison masking, A/B/A CUDA Graph replay, and 719 traps).
+  - [`tests/ml/recsys/cuda_layers/m27_cuda_recsys_loss_test.aln`](../../../tests/ml/recsys/cuda_layers/m27_cuda_recsys_loss_test.aln) (`M27_CUDA_RECSYS_LOSS_PASS`, `28/28` `ptxas`).
+  - [`tests/ml/recsys/cuda_layers/m29_cuda_recsys_mmoe_test.aln`](../../../tests/ml/recsys/cuda_layers/m29_cuda_recsys_mmoe_test.aln) (`M29_CUDA_RECSYS_MMOE_PASS`, `48/48` `ptxas`).
 - **PTXAS Zero-Spill Gate (`ptxas 12.8 -O3` and `ptxas 13.0 -O3`):** All `972/972` `m25` listwise attention compiles across `sm_80`, `sm_86`, `sm_90`, `sm_100`, and `sm_120`, plus `48/48` `recsys_mmoe` and `28/28` `recsys_loss` compiles for their target architectures, assemble with `0` bytes stack frame, `0` bytes spill stores, and `0` bytes spill loads.
 - **4-Tool `compute-sanitizer` and Finite-Checked Sampled CPU FP64 Oracle Gate:** `bench/ml/test_p1b_b2a_pure_aln_cert.aln` launches and CPU-FP64-oracle-verifies all four families: TensorCore BFM BF16 train plus directly launched DCN-v2 `rc-cross-fwd`/`rc-cross-bwd`/`rc-colsum-s2` kernels, MMoE BF16 fwd+bwd, BCE F32 + Focal BF16 loss, and Listwise Self D=64 + variable-length masked PMA D=128 TensorCore train.
   It asserts `active_handles=0` and passes `memcheck`, `racecheck`, `initcheck`, and `synccheck` (`--error-exitcode 1`) with `0/0/0/0` errors and hazards on both A100 and H100.

@@ -1,0 +1,1435 @@
+;;; tests/ml/ffi/inproc/m11_inproc_gpu_ffi_cabi_test.aln -- Pure-Alien C-ABI certification harness for
+;;; M11 in-process zero-IPC GPU FFI: 16 hostile probes + Audit-1 context-token/exhaustion/DYN_EMB
+;;; teardown isolation + VOCAB FP_VOCAB_MAGIC guard, 4-context x 8-thread TSan stress + Audit-1
+;;; hammer (traffic + churn + destroy race), mock-CUDA CUstream ABA guard regression, bit-exact
+;;; Daemon (active POSIX SHM SPSC via ml.runtime) vs In-Process FFI parity (with *_multi* APIs
+;;; and exact byte-count checks), and all 5 alternating-order interleaved GPU benchmark rows.
+
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml_ffi_effect_helpers :only (fails))
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-posix-memalign "posix_memalign" ((memptr c-ptr) (align u64) (sz u64)) -> i32)
+(extern-c c-setenv "setenv" ((name c-str) (val c-str) (ow i32)) -> i32)
+(extern-c m11-run-tsan "m11_run_tsan_workers"
+  ((ctxs c-ptr) (a-buf c-ptr) (a-mut c-ptr) (b-buf c-ptr) (exp1 c-ptr) (exp2 c-ptr) (iters i32)) -> i32)
+(extern-c m11-run-hammer "m11_run_hammer_threads"
+  ((ctxs c-ptr) (be c-str) (is-cuda i32) (a-buf c-ptr) (b-buf c-ptr) (ref-buf c-ptr) (iters i32) (churn-rounds i32)) -> i32)
+
+(extern-c ffi-gpu-create "alien_ml_ffi_gpu_create" ((be c-str) (dev i32) (thr i32)) -> c-ptr)
+(extern-c ffi-gpu-is-cuda "alien_ml_ffi_gpu_is_cuda" ((st c-ptr)) -> i32)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-exec-cmd "alien_ml_ffi_exec_cmd"
+  ((st c-ptr) (cmd c-ptr) (clen u64) (resp c-ptr) (rcap u64)) -> i64)
+(extern-c ffi-cuda-sync "alien_ml_ffi_cuda_sync" ((st c-ptr)) -> i32)
+(extern-c ffi-cg-begin "alien_ml_ffi_cgraph_begin" ((st c-ptr)) -> i32)
+(extern-c ffi-cg-end "alien_ml_ffi_cgraph_end" ((st c-ptr) (og c-ptr)) -> i32)
+(extern-c ffi-cg-launch-fast "alien_ml_ffi_cgraph_launch_fast" ((st c-ptr) (gid i32)) -> i32)
+(extern-c ffi-cg-launch-ex "alien_ml_ffi_cgraph_launch_ex" ((st c-ptr) (gid i32) (sync i32) (rep i32)) -> i32)
+(extern-c ffi-cg-free "alien_ml_ffi_cgraph_free" ((st c-ptr) (gid i32)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-upload-direct "alien_ml_ffi_upload_direct" ((st c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+(extern-c ffi-up-multi "alien_ml_ffi_upload_multi"
+  ((st c-ptr) (cnt i32) (dts c-ptr) (ps c-ptr) (ns c-ptr) (oh c-ptr)) -> i32)
+(extern-c ffi-up-multi-into "alien_ml_ffi_upload_multi_into"
+  ((st c-ptr) (cnt i32) (hs c-ptr) (ps c-ptr) (nb c-ptr)) -> i32)
+(extern-c ffi-dn-multi "alien_ml_ffi_download_multi"
+  ((st c-ptr) (cnt i32) (hs c-ptr) (ds c-ptr) (cs c-ptr) (onb c-ptr)) -> i32)
+(extern-c ffi-ext-multi "alien_ml_ffi_ext_multi" ((st c-ptr) (cmds c-ptr) (clen u64) (oc c-ptr)) -> i32)
+(extern-c ffi-plan-run "alien_ml_ffi_plan_run"
+  ((st c-ptr) (pid i64) (ins c-ptr) (nin i32) (don c-ptr) (ndon i32) (outs c-ptr) (ocap i32) (nout c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c dlp-get-stream "alien_ml_dlpack_get_stream" ((st c-ptr) (os c-ptr)) -> i32)
+(extern-c dlp-set-stream "alien_ml_dlpack_set_stream" ((st c-ptr) (s u64)) -> i32)
+(extern-c dlp-plan-ptrs "alien_ml_dlpack_plan_run_ptrs"
+  ((st c-ptr) (pid i64) (stream u64) (nin i32) (ins c-ptr) (nout i32) (outs c-ptr) (fl u32)) -> i32)
+
+;; Named ABI constants matching ext/ml/rt_ffi_api.h and ext/ml/rt_featprep.h.
+(def- k-fp-vocab-magic () -> int 5066644479222563377) ;; 0x4650564f43414231 ("FPVOCAB1")
+(def- k-max-contexts () -> i64 64)
+(def- k-multi-max () -> i64 4096)
+(def- k-uintptr-max () -> int 18446744073709551615)
+
+;; Checked foreign-memory slice descriptor enforcing allocation bounds on C buffers.
+(struct MSlice (ptr int) (bytes i64))
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64)) -> int !ffi
+  (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
+    (if (= p 0) (error "m11_inproc_gpu_ffi_cabi: calloc failed") p)))
+
+;; Allocates a bounds-tracked foreign-memory slice of n * sz bytes.
+(def- mslice-alloc! ((n i64) (sz i64)) -> MSlice !ffi
+  (let ((nb (fx* (if (fx> n 0) n 0) sz)))
+    (make-mslice (alloc! (if (fx> nb 0) nb 1) 1) nb)))
+
+;; Releases a bounds-tracked foreign-memory slice.
+(def- mslice-free! ((s MSlice)) -> bool !ffi (c-free (mslice-ptr s)) t)
+
+;; Writes f32 element at index i into bounds-checked foreign slice s.
+(def- mslice-w-f32! ((s MSlice) (i i64) (v f64)) -> bool !ffi
+  (let ((off (fx* i 4)))
+    (if (or (fx< off 0) (fx> (fx+ off 4) (mslice-bytes s)))
+      (error "mslice-w-f32! out of bounds")
+      (progn (ffi-write-i32 (mslice-ptr s) off (f64->f32-bits v)) t))))
+
+;; Reads f32 element at index i from bounds-checked foreign slice s as f64.
+(def- mslice-r-f32 ((s MSlice) (i i64)) -> f64 !ffi
+  (let ((off (fx* i 4)))
+    (if (or (fx< off 0) (fx> (fx+ off 4) (mslice-bytes s)))
+      (error "mslice-r-f32 out of bounds")
+      (f32-bits->f64 (ffi-read-i32 (mslice-ptr s) off)))))
+
+;; Records assertion verdict into failure counter fp (C i64*).
+(def- chk! ((fp int) (cond-v bool) (what str)) -> bool (!io !ffi)
+  (if cond-v
+    t
+    (progn
+      (print-err (cat "[FAIL] " what " (last_error=" (last-err) ")"))
+      (ffi-write-i64 fp 0 (fx+ (ffi-read-i64-fx fp 0) 1))
+      nil)))
+
+;; Executes alien_ml_ffi_exec_cmd on Alien string cmd (supporting embedded NUL/CR/LF); returns (rc . resp).
+(def- exec-str! ((st int) (cmd str) (rcap i64)) -> (pair i64 str) !ffi
+  (let* ((cn (len cmd))
+         (cb (alloc! (fx+ cn 1) 1))
+         (rb (alloc! (if (fx> rcap 0) rcap 1) 1)))
+    (if (fx> cn 0) (ffi-write-bytes cb cn cmd) nil)
+    (let* ((rc (ffi-exec-cmd st cb cn rb rcap))
+           (n (cond ((fx<= rc 0) 0) ((fx< rc rcap) rc) (t rcap)))
+           (resp (if (fx> n 0) (ffi-read-str rb n) "")))
+      (c-free cb) (c-free rb)
+      (cons rc resp))))
+
+;; Runs alien_ml_ffi_ext_multi on Alien string cmds; returns (rc . executed-count).
+(def- ext-multi-str! ((st int) (cmds str)) -> (pair i64 i64) !ffi
+  (let* ((cn (len cmds))
+         (cb (alloc! (fx+ cn 1) 1))
+         (cp (alloc! 1 4)))
+    (if (fx> cn 0) (ffi-write-bytes cb cn cmds) nil)
+    (let ((rc (ffi-ext-multi st cb cn cp)) (cnt (ffi-read-i32 cp 0)))
+      (c-free cb) (c-free cp)
+      (cons rc cnt))))
+
+;; Parses u64 after "OK 1 " in resp; returns 0 on mismatch.
+(def- parse-ok1-u64 ((resp str)) -> i64
+  (if (not (s/starts-with resp "OK 1 "))
+    0
+    (let* ((tail (s/trim (sub resp 5 (len resp))))
+           (sp (string-find tail " " 0))
+           (tok (if (fx>= sp 0) (sub tail 0 sp) tail))
+           (v (s/parse-int-strict tok)))
+      (if (null v) 0 v))))
+
+;; Runs cmd expecting "OK 1 <u64>"; records failure on error and returns parsed handle.
+(def- ffi-cmd-u64! ((st int) (fp int) (cmd str)) -> i64 (!io !ffi)
+  (let* ((r (exec-str! st cmd 512))
+         (h (if (fx> (car r) 0) (parse-ok1-u64 (cdr r)) 0)))
+    (chk! fp (not (fx= h 0)) (cat "ffi_cmd_u64: " cmd " -> " (cdr r)))
+    h))
+
+;; Runs cmd expecting "OK 1..."; records failure on error.
+(def- ffi-cmd-ok! ((st int) (fp int) (cmd str)) -> bool (!io !ffi)
+  (let ((r (exec-str! st cmd 512)))
+    (chk! fp (and (fx> (car r) 0) (s/starts-with (cdr r) "OK 1"))
+          (cat "ffi_cmd_ok: " cmd " -> " (cdr r)))))
+
+;; Reads active handle count for ctx (or -1 on error).
+(def- active-handles! ((ctx int)) -> i64 !ffi
+  (let ((ap (alloc! 1 8)))
+    (ffi-write-i64 ap 0 -1)
+    (let ((rc (ffi-stats ctx ap 0 0)) (v (ffi-read-i64-fx ap 0)))
+      (c-free ap)
+      (if (fx= rc 0) v -1))))
+
+;; Deterministic xorshift32 f32 buffer fill matching fill_f32_det.
+(def- fill-f32-det! ((dst int) (i i64) (n i64) (seed i64) (scale f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((x0 (if (fx= seed 0) 1 seed))
+           (x1 (fxand (fxxor x0 (fxshl (fxand x0 524287) 13)) 4294967295))
+           (x2 (fxand (fxxor x1 (fxshr x1 17)) 4294967295))
+           (x3 (fxand (fxxor x2 (fxshl (fxand x2 134217727) 5)) 4294967295))
+           (u (f64- (f64/ (f64 (fxand x3 65535)) 65536.0) 0.5)))
+      (ffi-write-i32 dst (fx* i 4) (f64->f32-bits (f64* u scale)))
+      (fill-f32-det! dst (fx+ i 1) n x3 scale))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 1: 16 Hostile FFI Probes + Audit-1 Token/Exhaustion/DYN_EMB + VOCAB
+;; ---------------------------------------------------------------------------
+
+;; Probe 1 + Audit-1 forged context-token validation (NULL, 1, UINTPTR_MAX, flipped live token).
+(def- probe-null-and-forged-ctx! ((fp int) (f4 int) (live-ctx int)) -> bool (!io !ffi)
+  (let ((rb (alloc! 512 1)) (gp (alloc! 1 4)) (cp (alloc! 1 4)) (pb (alloc! 8 1)))
+    (ffi-write-bytes pb 4 "PING")
+    (chk! fp (fx= (ffi-gpu-is-cuda 0) -3) "P1: is_cuda(NULL)")
+    (chk! fp (fx= (ffi-exec-cmd 0 pb 4 rb 512) -3) "P1: exec_cmd(NULL)")
+    (chk! fp (fx= (ffi-cuda-sync 0) -3) "P1: cuda_sync(NULL)")
+    (chk! fp (fx= (ffi-cg-begin 0) -3) "P1: cgraph_begin(NULL)")
+    (chk! fp (fx= (ffi-cg-end 0 gp) -3) "P1: cgraph_end(NULL)")
+    (chk! fp (fx= (ffi-cg-launch-fast 0 1) -3) "P1: cgraph_launch_fast(NULL)")
+    (chk! fp (fx= (ffi-cg-launch-ex 0 1 0 1) -3) "P1: cgraph_launch_ex(NULL)")
+    (chk! fp (fx= (ffi-cg-free 0 1) -3) "P1: cgraph_free(NULL)")
+    (chk! fp (fx= (ffi-upload-direct 0 1 f4 16) -3) "P1: upload_direct(NULL)")
+    (chk! fp (fx= (ffi-up-multi 0 0 0 0 0 0) -3) "P1: upload_multi(NULL)")
+    (chk! fp (fx= (ffi-up-multi-into 0 0 0 0 0) -3) "P1: upload_multi_into(NULL)")
+    (chk! fp (fx= (ffi-dn-multi 0 0 0 0 0 0) -3) "P1: download_multi(NULL)")
+    (chk! fp (fx= (ffi-ext-multi 0 pb 0 cp) -3) "P1: ext_multi(NULL)")
+    (chk! fp (fx= (ffi-destroy 0) -3) "P1: destroy(NULL)")
+    (if (not (= live-ctx 0))
+      (let ((flipped (u64-xor (u64 live-ctx) 2)))
+        (chk! fp (and (fx= (ffi-cuda-sync 1) -3) (fx= (ffi-destroy 1) -3)) "Audit1: forged token 1 refused")
+        (chk! fp (and (fx= (ffi-cuda-sync (k-uintptr-max)) -3) (fx= (ffi-destroy (k-uintptr-max)) -3))
+              "Audit1: forged token UINTPTR_MAX refused")
+        (chk! fp (and (fx= (ffi-cuda-sync flipped) -3) (fx= (ffi-destroy flipped) -3))
+              "Audit1: flipped live context token refused"))
+      t)
+    (c-free rb) (c-free gp) (c-free cp) (c-free pb)
+    t))
+
+;; Probes 9-11: Bad graph ids, bad repeat/sync, end without begin, and mid-capture CUDA safety.
+(def- probes-9-to-11! ((fp int) (ctx1 int) (use-cuda bool)) -> bool (!io !ffi)
+  (let ((gp (alloc! 1 4)))
+    (chk! fp (fx= (ffi-cg-launch-fast ctx1 0) -1) "P9: launch_fast(0)")
+    (chk! fp (fx= (ffi-cg-launch-fast ctx1 -7) -1) "P9: launch_fast(-7)")
+    (chk! fp (fx< (ffi-cg-launch-fast ctx1 999999) 0) "P9: launch_fast(nonexistent)")
+    (chk! fp (fx< (ffi-cg-launch-fast ctx1 2147483647) 0) "P9: launch_fast(INT32_MAX)")
+    (chk! fp (fx= (ffi-cg-free ctx1 0) -1) "P9: cgraph_free(0)")
+    (chk! fp (fx< (ffi-cg-free ctx1 999999) 0) "P9: cgraph_free(nonexistent)")
+    (chk! fp (fx= (ffi-cg-launch-ex ctx1 1 0 0) -1) "P10: launch_ex(repeat=0)")
+    (chk! fp (fx= (ffi-cg-launch-ex ctx1 1 2 1) -1) "P10: launch_ex(do_sync=2)")
+    (chk! fp (fx= (ffi-cg-end ctx1 0) -1) "P10: cgraph_end(NULL out)")
+    (chk! fp (and (fx< (ffi-cg-end ctx1 gp) 0) (fx= (ffi-read-i32 gp 0) 0)) "P10: cgraph_end without begin")
+    (c-free gp))
+  (if use-cuda
+    (let ((big (alloc! 512 4)) (hp (alloc! 1 8)) (dp (alloc! 1 8)) (cp (alloc! 1 8)))
+      (chk! fp (fx= (ffi-upload-f32 ctx1 big 512 hp) 0) "P11: alloc 2KB tensor")
+      (let ((hb (ffi-read-u64 hp 0)))
+        (ffi-write-u64 dp 0 big) (ffi-write-u64 cp 0 2048)
+        (chk! fp (fx= (ffi-cg-begin ctx1) 0) "P11: cgraph_begin")
+        (chk! fp (fx= (ffi-upload-direct ctx1 hb big 2048) -9) "P11: >1KB upload_direct mid-capture refused")
+        (chk! fp (fx= (ffi-cg-begin ctx1) 0) "P11: cgraph_begin after abort")
+        (chk! fp (fx= (ffi-dn-multi ctx1 1 hp dp cp 0) -9) "P11: download_multi mid-capture refused")
+        (chk! fp (fx= (ffi-free ctx1 hb) 0) "P11: free h_big"))
+      (c-free big) (c-free hp) (c-free dp) (c-free cp) t)
+    t))
+
+;; Fills buf with n repetitions of "SAFETENSORS_STAT;" (17 B each) for EXT_MULTI op-count boundary probe.
+(def- fill-ext-ops! ((buf int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-bytes (+ buf (fx* i 17)) 17 "SAFETENSORS_STAT;")
+      (fill-ext-ops! buf (fx+ i 1) n))))
+
+;; Probes 12-15 + Audit-1 bounds/overflow rollback + EXT_MULTI 4097-op boundary and empty no-op.
+(def- probes-12-to-15! ((fp int) (ctx1 int) (h-ctx1 int) (f4 int)) -> bool (!io !ffi)
+  (let ((hp (alloc! 1 8)) (dp (alloc! 1 8)) (sc (alloc! 1 8)) (rq (alloc! 1 8)))
+    (ffi-write-u64 hp 0 h-ctx1) (ffi-write-u64 dp 0 f4) (ffi-write-u64 sc 0 4)
+    (chk! fp (fx= (ffi-upload-direct ctx1 h-ctx1 f4 8) -1) "P12: upload_direct wrong nbytes")
+    (chk! fp (fx= (ffi-upload-direct ctx1 h-ctx1 0 16) -1) "P12: upload_direct NULL src")
+    (chk! fp (fx= (ffi-up-multi ctx1 -1 0 0 0 0) -1) "P12: upload_multi count=-1")
+    (chk! fp (fx= (ffi-up-multi ctx1 (fx+ (k-multi-max) 1) 0 0 0 0) -1) "P12: upload_multi count > max")
+    (chk! fp (fx= (ffi-up-multi ctx1 1 0 0 0 0) -1) "P12: upload_multi NULL arrays")
+    (chk! fp (fx= (ffi-up-multi-into ctx1 -1 0 0 0) -1) "P12: upload_multi_into count=-1")
+    (chk! fp (fx= (ffi-dn-multi ctx1 -1 0 0 0 0) -1) "P12: download_multi count=-1")
+    (chk! fp (fx= (ffi-upload ctx1 0 f4 -1 hp) -1) "Audit1: negative numel refused")
+    (chk! fp (not (fx= (ffi-upload ctx1 0 f4 9223372036854775807 hp) 0)) "Audit1: INT64_MAX numel refused")
+    (chk! fp (fx= (ffi-upload ctx1 99 f4 4 hp) -8) "Audit1: unknown dtype 99 refused")
+    (chk! fp (fx= (ffi-upload ctx1 1 f4 4611686018427387903 hp) -1) "P12: numel*es overflow")
+    (ffi-write-u64 hp 0 h-ctx1)
+    (chk! fp (and (fx= (ffi-dn-multi ctx1 1 hp dp sc rq) -4) (fx= (ffi-read-i64-fx rq 0) 16))
+          "P12: download_multi cap too small -> OVERFLOW with required size")
+    (c-free hp) (c-free dp) (c-free sc) (c-free rq))
+  ;; Probe 13 + Audit-1 overflow-triggered batch rollback
+  (let ((ah0 (active-handles! ctx1))
+        (dts (alloc! 2 4)) (ps (alloc! 2 8)) (ns (alloc! 2 8)) (oh (alloc! 2 8)))
+    (ffi-write-i32 dts 0 0) (ffi-write-i32 dts 4 999)
+    (ffi-write-u64 ps 0 f4) (ffi-write-u64 ps 8 f4)
+    (ffi-write-i64 ns 0 4) (ffi-write-i64 ns 8 4)
+    (ffi-write-u64 oh 0 123) (ffi-write-u64 oh 8 456)
+    (chk! fp (fx= (ffi-up-multi ctx1 2 dts ps ns oh) -8) "P13: upload_multi mid-batch bad dtype fails")
+    (chk! fp (and (= (ffi-read-u64 oh 0) 0) (= (ffi-read-u64 oh 8) 0)) "P13: upload_multi zeroes rolled-back handles")
+    (chk! fp (fx= (active-handles! ctx1) ah0) "P13: upload_multi rollback leaks 0 handles")
+    (ffi-write-i32 dts 4 0) (ffi-write-i64 ns 0 4) (ffi-write-i64 ns 8 9223372036854775807)
+    (ffi-write-u64 oh 0 77) (ffi-write-u64 oh 8 88)
+    (chk! fp (and (not (fx= (ffi-up-multi ctx1 2 dts ps ns oh) 0))
+                  (= (ffi-read-u64 oh 0) 0) (= (ffi-read-u64 oh 8) 0))
+          "Audit1: upload_multi rolls back on overflowing second element")
+    (chk! fp (fx= (active-handles! ctx1) ah0) "Audit1: overflow rollback leaked 0 slots")
+    (c-free dts) (c-free ps) (c-free ns) (c-free oh))
+  ;; Probe 14: SHM_* refused
+  (let ((r1 (exec-str! ctx1 "SHM_INIT 4096" 512)) (r2 (exec-str! ctx1 "V1 7 SHM_ENTER" 512)))
+    (chk! fp (and (fx> (car r1) 0) (s/contains (cdr r1) "ERR_UNSUPPORTED")) "P14: bare SHM_INIT refused")
+    (chk! fp (and (fx> (car r2) 0) (s/contains (cdr r2) "ERR_UNSUPPORTED")) "P14: V1 SHM_ENTER refused"))
+  ;; Probe 15 + Audit-1 EXT_MULTI op-count boundary (4096 ok, 4097 refused with batch-limit error), disallowed verbs, empty no-op
+  (let ((cp (alloc! 1 4)) (big (alloc! (fx+ (fx* 4097 17) 2) 1)))
+    (chk! fp (fx= (ffi-ext-multi ctx1 0 5 cp) -1) "P15: ext_multi NULL cmds")
+    (fill-ext-ops! big 0 4097)
+    (ffi-write-i32 cp 0 -1)
+    (chk! fp (and (fx= (ffi-ext-multi ctx1 big (fx* 4096 17) cp) 0) (fx= (ffi-read-i32 cp 0) 4096))
+          "Audit1: EXT_MULTI 4096 valid ops succeeds with out_count==4096")
+    (let ((rc4097 (ffi-ext-multi ctx1 big (fx* 4097 17) cp))
+          (err4097 (last-err)))
+      (chk! fp (and (not (fx= rc4097 0)) (s/contains err4097 "batch limit exceeded (max 4096)"))
+            (cat "Audit1: EXT_MULTI 4097 valid ops refused with batch limit error, got: " err4097)))
+    (c-free cp) (c-free big))
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "EXT_MULTI PING")) 0) "P15: nested EXT_MULTI refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "EXT_MULTI CGRAPH_BEGIN")) 0) "Audit1: EXT_MULTI CGRAPH_BEGIN refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "SHUTDOWN")) 0) "P15: SHUTDOWN inside EXT_MULTI refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "PLAN_RUN 1")) 0) "Audit1: PLAN_RUN inside EXT_MULTI refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "SHM_INIT 4096")) 0) "P15: SHM_INIT inside EXT_MULTI refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "SHM_ATTACH x")) 0) "Audit1: SHM_ATTACH inside EXT_MULTI refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "BOGUS_VERB 1 2 3")) 0) "P15: unknown verb inside EXT_MULTI refused")
+  (chk! fp (fx= (car (ext-multi-str! ctx1 "BIAS_RELU_FWD 1\n2")) -1) "P15: embedded LF in ext_multi refused")
+  (chk! fp (fx< (car (ext-multi-str! ctx1 "X\r")) 0) "Audit1: embedded CR in ext_multi refused")
+  (let ((em0 (ext-multi-str! ctx1 "")))
+    (chk! fp (and (fx= (car em0) 0) (fx= (cdr em0) 0)) "Audit1: empty EXT_MULTI is a no-op"))
+  t)
+
+;; Audit-1 DYN_EMB teardown isolation: destroy owner WITH live table, assert foreign/recreated
+;; contexts cannot see it, and surviving context keeps its own tables usable.
+(def- probe-dyn-emb-teardown! ((fp int)) -> bool (!io !ffi)
+  (let ((a (ffi-gpu-create "cpu" -1 1)) (b (ffi-gpu-create "cpu" -1 1)))
+    (chk! fp (and (not (= a 0)) (not (= b 0))) "Audit1 isolation: two cpu contexts")
+    (if (or (= a 0) (= b 0))
+      (progn (if (not (= a 0)) (ffi-destroy a) nil) (if (not (= b 0)) (ffi-destroy b) nil) nil)
+      (let* ((ha (parse-ok1-u64 (cdr (exec-str! a "DYN_EMB_CREATE 64 8 f32 lru 0.01 7" 256))))
+             (st-cmd (cat "DYN_EMB_STATS " (str ha)))
+             (fr-cmd (cat "DYN_EMB_FREE " (str ha))))
+        (chk! fp (not (= ha 0)) "Audit1 isolation: ctx A creates dynamic embedding table")
+        (chk! fp (s/starts-with (cdr (exec-str! a st-cmd 256)) "OK ") "Audit1 isolation: owner reads table")
+        (chk! fp (s/starts-with (cdr (exec-str! b st-cmd 256)) "ERR ") "Audit1 isolation: foreign ctx cannot read table")
+        (chk! fp (s/starts-with (cdr (exec-str! b fr-cmd 256)) "ERR ") "Audit1 isolation: foreign ctx cannot free table")
+        (chk! fp (s/starts-with (cdr (exec-str! a st-cmd 256)) "OK ") "Audit1 isolation: table survives foreign free attempt")
+        ;; Destroy owner A WITH ha still live while B remains alive!
+        (chk! fp (fx= (ffi-destroy a) 0) "Audit1 isolation: destroy owner A with live table while B is live")
+        (let ((a2 (ffi-gpu-create "cpu" -1 1)))
+          (chk! fp (not (= a2 0)) "Audit1 isolation: recreate context A2")
+          (if (not (= a2 0))
+            (chk! fp (s/starts-with (cdr (exec-str! a2 st-cmd 256)) "ERR ")
+                  "Audit1 isolation: destroyed ctx table unreachable from recreated ctx")
+            nil)
+          (chk! fp (s/starts-with (cdr (exec-str! b st-cmd 256)) "ERR ")
+                "Audit1 isolation: destroyed ctx table unreachable from surviving ctx B")
+          (let ((hb (parse-ok1-u64 (cdr (exec-str! b "DYN_EMB_CREATE 32 4 f32 lfu 0.01 9" 256)))))
+            (chk! fp (and (not (= hb 0))
+                          (s/starts-with (cdr (exec-str! b (cat "DYN_EMB_STATS " (str hb)) 256)) "OK "))
+                  "Audit1 isolation: surviving ctx B keeps its own tables usable"))
+          (if (not (= a2 0)) (chk! fp (fx= (ffi-destroy a2) 0) "Audit1 isolation: destroy A2") nil)
+          (chk! fp (fx= (ffi-destroy b) 0) "Audit1 isolation: destroy B"))))))
+
+;; Probe 15b: Multi-session VOCAB_BUILD/REMAP isolation + exact FP_VOCAB_MAGIC forgery guard.
+(def- probe-cpu-vocab! ((fp int) (ctx1 int)) -> bool (!io !ffi)
+  (let ((ctx-v (ffi-gpu-create "cpu" -1 1)))
+    (chk! fp (not (= ctx-v 0)) "P15b: create second cpu context")
+    (if (= ctx-v 0)
+      nil
+      (let ((vids (alloc! 3 8)) (hp (alloc! 2 8)) (got (alloc! 3 8)) (nbp (alloc! 1 8)) (fk (alloc! 4 8)))
+        (ffi-write-i64 vids 0 10) (ffi-write-i64 vids 8 20) (ffi-write-i64 vids 16 30)
+        (chk! fp (fx= (ffi-upload ctx1 4 vids 3 hp) 0) "P15b: upload vids ctx1")
+        (chk! fp (fx= (ffi-upload ctx-v 4 vids 3 (+ hp 8)) 0) "P15b: upload vids ctx_v")
+        (let* ((h1 (ffi-read-u64 hp 0)) (h2 (ffi-read-u64 hp 8))
+               (v1 (parse-ok1-u64 (cdr (exec-str! ctx1 (cat "VOCAB_BUILD " (str h1) " none 1") 128))))
+               (_pad (ffi-upload ctx-v 4 vids 3 (+ hp 8)))
+               (v2 (parse-ok1-u64 (cdr (exec-str! ctx-v (cat "VOCAB_BUILD " (str h2) " none 1") 128))))
+               (rem (parse-ok1-u64 (cdr (exec-str! ctx1 (cat "VOCAB_REMAP " (str h1) " " (str v1) " 4 0") 128)))))
+          (chk! fp (not (= v1 0)) "P15b: VOCAB_BUILD ctx1")
+          (chk! fp (not (= v2 0)) "P15b: VOCAB_BUILD ctx_v")
+          (chk! fp (not (= rem 0)) "P15b: ctx1 VOCAB_REMAP succeeds after ctx_v VOCAB_BUILD")
+          (if (not (= rem 0))
+            (progn
+              (chk! fp (and (fx= (ffi-download ctx1 rem got 24 nbp) 0)
+                            (fx= (ffi-read-i64-fx nbp 0) 24)
+                            (fx= (ffi-read-i64-fx got 0) 0) (fx= (ffi-read-i64-fx got 8) 1) (fx= (ffi-read-i64-fx got 16) 2))
+                    "P15b: ctx1 VOCAB_REMAP values exact")
+              (chk! fp (fx= (ffi-free ctx1 rem) 0) "P15b: free remapped"))
+            nil)
+          ;; Exact FP_VOCAB_MAGIC (0x4650564f43414231) tests the per-slot is_vocab guard.
+          (ffi-write-u64 fk 0 (k-fp-vocab-magic))
+          (chk! fp (fx= (ffi-upload ctx-v 5 fk 4 (+ hp 8)) 0) "P15b: upload fake vocab with exact FP_VOCAB_MAGIC")
+          (let* ((hfk (ffi-read-u64 hp 8))
+                 (rfk (exec-str! ctx-v (cat "VOCAB_REMAP " (str h2) " " (str hfk) " 4 0") 128)))
+            (chk! fp (and (fx> (car rfk) 0) (s/contains (cdr rfk) "ERR_INVALID_ARG"))
+                  "P15b: forged u64 with FP_VOCAB_MAGIC rejected by is_vocab guard"))
+          (if (not (= v1 0)) (ffi-free ctx1 v1) nil)
+          (if (not (= h1 0)) (ffi-free ctx1 h1) nil))
+        (c-free vids) (c-free hp) (c-free got) (c-free nbp) (c-free fk)
+        (chk! fp (fx= (ffi-destroy ctx-v) 0) "P15b: destroy ctx_v")))))
+
+;; Allocates up to n CPU contexts into C pointer array arr; returns count created.
+(def- exhaust-alloc-loop! ((arr int) (i i64) (n i64) (made i64)) -> i64 !ffi
+  (if (fx>= i n)
+    made
+    (let ((c (ffi-gpu-create "cpu" -1 1)))
+      (ffi-write-u64 arr (fx* i 8) c)
+      (exhaust-alloc-loop! arr (fx+ i 1) n (if (not (= c 0)) (fx+ made 1) made)))))
+
+;; Destroys all non-NULL contexts in arr[0..n); returns count closed cleanly.
+(def- exhaust-close-loop! ((arr int) (i i64) (n i64) (closed i64)) -> i64 !ffi
+  (if (fx>= i n)
+    closed
+    (let ((c (ffi-read-u64 arr (fx* i 8))))
+      (exhaust-close-loop! arr (fx+ i 1) n
+        (if (and (not (= c 0)) (fx= (ffi-destroy c) 0)) (fx+ closed 1) closed)))))
+
+;; Audit-1 context-slot exhaustion: exactly RT_FFI_MAX_CONTEXTS (64) contexts allowed, 65th refused, all close cleanly.
+(def- probe-ctx-slot-exhaustion! ((fp int)) -> bool (!io !ffi)
+  (let* ((mx (k-max-contexts))
+         (arr (alloc! (fx+ mx 1) 8))
+         (made (exhaust-alloc-loop! arr 0 (fx+ mx 1) 0))
+         (extra (ffi-read-u64 arr (fx* mx 8)))
+         (closed (exhaust-close-loop! arr 0 (fx+ mx 1) 0)))
+    (c-free arr)
+    (chk! fp (and (fx= made mx) (= extra 0)) "Audit1: context slots cap at RT_FFI_MAX_CONTEXTS (64)")
+    (chk! fp (fx= closed made) "Audit1: all exhausted contexts close cleanly")))
+
+;; Mode 1 driver: 16 hostile probes + Audit-1 token/exhaustion/DYN_EMB isolation + leak check.
+(def- run-hostile-probes! ((fp int) (use-cuda bool)) -> i64 (!io !ffi)
+  (let ((be (if use-cuda "cuda" "cpu"))
+        (f4 (alloc! 4 4)))
+    (print (cat "[HOSTILE] Starting 16 hostile + Audit-1 FFI probes (backend=" be ")..."))
+    (ffi-write-i32 f4 0 (f64->f32-bits 1.0)) (ffi-write-i32 f4 4 (f64->f32-bits 2.0))
+    (ffi-write-i32 f4 8 (f64->f32-bits 3.0)) (ffi-write-i32 f4 12 (f64->f32-bits 4.0))
+    (let ((ctx1 (ffi-gpu-create be (if use-cuda 0 -1) 2))
+          (ctx2 (ffi-gpu-create be (if use-cuda 0 -1) 2)))
+      (probe-null-and-forged-ctx! fp f4 ctx1)
+      (chk! fp (and (not (= ctx1 0)) (not (= ctx2 0)) (not (= ctx1 ctx2))) "P2: multi-context gpu_create")
+      (if (or (= ctx1 0) (= ctx2 0))
+        (progn (if (not (= ctx1 0)) (ffi-destroy ctx1) nil) (if (not (= ctx2 0)) (ffi-destroy ctx2) nil) (c-free f4) 1)
+        (let ((hp (alloc! 2 8)) (dp (alloc! 1 8)) (cp (alloc! 1 8)) (pb (alloc! 8 1)) (rb (alloc! 512 1)))
+          (chk! fp (fx= (ffi-gpu-is-cuda ctx1) (if use-cuda 1 0)) "P2: gpu_is_cuda matches")
+          (chk! fp (fx= (ffi-upload-direct ctx1 0 f4 16) -7) "P2: upload_direct(handle=0)")
+          (chk! fp (fx= (ffi-upload-direct ctx1 16045690984833335022 f4 16) -7) "P2: upload_direct(fabricated)")
+          (chk! fp (fx= (ffi-upload-f32 ctx1 f4 4 hp) 0) "P3: upload h0")
+          (let ((h0 (ffi-read-u64 hp 0)))
+            (chk! fp (fx= (ffi-free ctx1 h0) 0) "P3: free h0")
+            (chk! fp (fx= (ffi-upload-direct ctx1 h0 f4 16) -7) "P3: upload_direct(stale h0)"))
+          (chk! fp (fx= (ffi-upload-f32 ctx1 f4 4 hp) 0) "P4: upload in ctx1")
+          (let ((h1 (ffi-read-u64 hp 0)))
+            (ffi-write-u64 dp 0 f4) (ffi-write-u64 cp 0 16)
+            (chk! fp (fx= (ffi-upload-direct ctx2 h1 f4 16) -7) "P4: ctx1 handle rejected in ctx2")
+            (chk! fp (fx= (ffi-dn-multi ctx2 1 hp dp cp 0) -7) "P4: download_multi rejects foreign ctx handle")
+            (chk! fp (fx= (ffi-free ctx2 h1) -7) "Audit1: ctx2 cannot free ctx1 handle")
+            ;; Probes 5-7: exec_cmd overflow, NULL/zero args, embedded NUL/CR/LF
+            (ffi-write-bytes pb 4 "PING")
+            (chk! fp (fx= (car (exec-str! ctx1 "INFO" 4)) -4) "P5: exec_cmd INFO into 4B -> OVERFLOW")
+            (chk! fp (fx= (ffi-exec-cmd ctx1 pb 4 0 64) -1) "P6: exec_cmd NULL resp_buf")
+            (chk! fp (fx= (ffi-exec-cmd ctx1 pb 4 rb 0) -1) "P6: exec_cmd zero resp_cap")
+            (chk! fp (fx= (ffi-exec-cmd ctx1 0 4 rb 512) -1) "P6: exec_cmd NULL cmd nonzero len")
+            (let ((r-nul (exec-str! ctx1 (cat "PI" (bytes-byte 0) "NG") 512))
+                  (r-cr (exec-str! ctx1 "PING\r\n" 512))
+                  (r-lf (exec-str! ctx1 "PING\nPING" 512)))
+              (chk! fp (and (fx> (car r-nul) 0) (s/contains (cdr r-nul) "ERR_PARSE")) "P7: embedded NUL rejected")
+              (chk! fp (and (fx> (car r-cr) 0) (s/contains (cdr r-cr) "ERR_PARSE")) "P7: CR rejected")
+              (chk! fp (and (fx> (car r-lf) 0) (s/contains (cdr r-lf) "ERR_PARSE")) "P7: embedded LF rejected"))
+            ;; Probe 8: Use-after-destroy on ctx2
+            (chk! fp (fx= (ffi-destroy ctx2) 0) "P8: destroy ctx2")
+            (chk! fp (fx= (ffi-destroy ctx2) -3) "P8: double destroy ctx2")
+            (chk! fp (fx= (car (exec-str! ctx2 "PING" 512)) -3) "P8: exec_cmd after destroy")
+            (chk! fp (fx= (ffi-cg-launch-fast ctx2 1) -3) "P8: launch_fast after destroy")
+            (chk! fp (fx= (ffi-upload-direct ctx2 h1 f4 16) -3) "P8: upload_direct after destroy")
+            (let ((r-ok (exec-str! ctx1 "PING" 512)))
+              (chk! fp (and (fx> (car r-ok) 0) (s/starts-with (cdr r-ok) "OK 1 PONG")) "P8: ctx1 unaffected"))
+            (probes-9-to-11! fp ctx1 use-cuda)
+            (probes-12-to-15! fp ctx1 h1 f4)
+            (if (not use-cuda) (probe-cpu-vocab! fp ctx1) nil)
+            (chk! fp (fx= (ffi-free ctx1 h1) 0) "P16: free h_ctx1")
+            (chk! fp (fx= (active-handles! ctx1) 0) "P16: active_handles == 0")
+            (chk! fp (fx= (ffi-destroy ctx1) 0) "P16: clean destroy ctx1"))
+          (c-free hp) (c-free dp) (c-free cp) (c-free pb) (c-free rb) (c-free f4)
+          (if (not use-cuda) (probe-dyn-emb-teardown! fp) nil)
+          (probe-ctx-slot-exhaustion! fp)
+          (print (cat "[HOSTILE] Completed hostile + Audit-1 probes: fails=" (str (fails fp))))
+          (if (fx= (fails fp) 0) 0 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 2: TSan 4-Context x 8-Thread Stress + Audit-1 Hammer (CPU & CUDA)
+;; ---------------------------------------------------------------------------
+
+;; Populates Alien-computed inputs + expected oracles for one (tid, it) TSan worker slot (32 f32 each).
+(def- fill-tsan-slot! ((a MSlice) (am MSlice) (b MSlice) (e1 MSlice) (e2 MSlice)
+                       (base i64) (tid i64) (it i64) (i i64)) -> bool !ffi
+  (if (fx>= i 32)
+    t
+    (let* ((av (f64* (f64 (fx+ (fx+ (fx* tid 100) it) i)) 0.25))
+           (bv (f64* (f64 (fx+ i 1)) 0.5))
+           (amv (if (fx= i 0) (f64+ av 1.0) av))
+           (idx (fx+ base i)))
+      (mslice-w-f32! a idx av)
+      (mslice-w-f32! am idx amv)
+      (mslice-w-f32! b idx bv)
+      (mslice-w-f32! e1 idx (f64+ amv bv))
+      (mslice-w-f32! e2 idx amv)
+      (fill-tsan-slot! a am b e1 e2 base tid it (fx+ i 1)))))
+
+;; Populates all 8 x iters TSan worker input & oracle buffers in Pure Alien.
+(def- fill-tsan-all! ((a MSlice) (am MSlice) (b MSlice) (e1 MSlice) (e2 MSlice)
+                      (tid i64) (it i64) (iters i64)) -> bool !ffi
+  (cond
+    ((fx>= tid 8) t)
+    ((fx>= it iters) (fill-tsan-all! a am b e1 e2 (fx+ tid 1) 0 iters))
+    (t
+     (fill-tsan-slot! a am b e1 e2 (fx* (fx+ (fx* tid iters) it) 32) tid it 0)
+     (fill-tsan-all! a am b e1 e2 tid (fx+ it 1) iters))))
+
+;; Computes 8x8 dot product for CUDA hammer oracle in Pure Alien.
+(def- hammer-gemm-dot ((a MSlice) (b MSlice) (base i64) (r i64) (c i64) (k i64) (acc f64)) -> f64 !ffi
+  (if (fx>= k 8)
+    acc
+    (let ((av (mslice-r-f32 a (fx+ base (fx+ (fx* r 8) k))))
+          (bv (mslice-r-f32 b (fx+ base (fx+ (fx* k 8) c)))))
+      (hammer-gemm-dot a b base r c (fx+ k 1) (f64+ acc (f64* av bv))))))
+
+;; Populates one 64-element hammer slot (inputs a, b and exact oracle ref for CPU add or CUDA 8x8 GEMM).
+(def- fill-hammer-slot! ((a MSlice) (b MSlice) (rf MSlice) (base i64) (tid i64) (it i64) (is-cuda bool) (i i64)) -> bool !ffi
+  (cond
+    ((fx< i 64)
+     (let* ((av (if is-cuda (f64 (fxmod (fx+ (fx+ tid it) i) 7)) (f64 (fx+ (fx+ tid it) i))))
+            (bv (if is-cuda (f64 (fxmod i 5)) (f64* 0.5 (f64 i)))))
+       (mslice-w-f32! a (fx+ base i) av)
+       (mslice-w-f32! b (fx+ base i) bv)
+       (if (not is-cuda) (mslice-w-f32! rf (fx+ base i) (f64+ av bv)) t)
+       (fill-hammer-slot! a b rf base tid it is-cuda (fx+ i 1))))
+    (is-cuda (fill-hammer-gemm-ref! a b rf base 0))
+    (t t)))
+
+;; Populates 8x8 GEMM oracle ref[base..base+64) for CUDA hammer in Pure Alien.
+(def- fill-hammer-gemm-ref! ((a MSlice) (b MSlice) (rf MSlice) (base i64) (p i64)) -> bool !ffi
+  (if (fx>= p 64)
+    t
+    (let ((r (fx/ p 8)) (c (fxmod p 8)))
+      (mslice-w-f32! rf (fx+ base p) (hammer-gemm-dot a b base r c 0 0.0))
+      (fill-hammer-gemm-ref! a b rf base (fx+ p 1)))))
+
+;; Populates all 8 x iters Audit-1 hammer input & oracle buffers in Pure Alien.
+(def- fill-hammer-all! ((a MSlice) (b MSlice) (rf MSlice) (tid i64) (it i64) (iters i64) (is-cuda bool)) -> bool !ffi
+  (cond
+    ((fx>= tid 8) t)
+    ((fx>= it iters) (fill-hammer-all! a b rf (fx+ tid 1) 0 iters is-cuda))
+    (t
+     (fill-hammer-slot! a b rf (fx* (fx+ (fx* tid iters) it) 64) tid it is-cuda 0)
+     (fill-hammer-all! a b rf tid (fx+ it 1) iters is-cuda))))
+
+;; Destroys any non-NULL contexts in c0..c3 (partial-init safe cleanup).
+(def- destroy-4-if! ((c0 int) (c1 int) (c2 int) (c3 int)) -> bool !ffi
+  (if (not (= c0 0)) (ffi-destroy c0) nil)
+  (if (not (= c1 0)) (ffi-destroy c1) nil)
+  (if (not (= c2 0)) (ffi-destroy c2) nil)
+  (if (not (= c3 0)) (ffi-destroy c3) nil)
+  t)
+
+;; Mode 2 driver: 4-context x 8-thread TSan stress + Audit-1 hammer (with churn & destroy race).
+(def- run-tsan-stress! ((fp int) (use-cuda bool)) -> i64 (!io !ffi)
+  (let ((be (if use-cuda "cuda" "cpu"))
+        (dev (if use-cuda 0 -1)))
+    (print (cat "[TSAN] Launching 4-ctx x 8-thread stress + Audit-1 hammer (backend=" be ")..."))
+    (let ((ctxs (alloc! 4 8))
+          (c0 (ffi-gpu-create be dev 2)) (c1 (ffi-gpu-create be dev 2))
+          (c2 (ffi-gpu-create be dev 2)) (c3 (ffi-gpu-create be dev 2)))
+      (ffi-write-u64 ctxs 0 c0) (ffi-write-u64 ctxs 8 c1)
+      (ffi-write-u64 ctxs 16 c2) (ffi-write-u64 ctxs 24 c3)
+      (chk! fp (and (not (= c0 0)) (not (= c1 0)) (not (= c2 0)) (not (= c3 0))) "tsan gpu_create 4 ctxs")
+      (if (or (= c0 0) (= c1 0) (= c2 0) (= c3 0))
+        (progn (destroy-4-if! c0 c1 c2 c3) (c-free ctxs) 1)
+        (let* ((iters 40)
+               (tot32 (fx* (fx* 8 iters) 32))
+               (sa (mslice-alloc! tot32 4)) (sam (mslice-alloc! tot32 4)) (sb (mslice-alloc! tot32 4))
+               (se1 (mslice-alloc! tot32 4)) (se2 (mslice-alloc! tot32 4))
+               (_ft (if (not use-cuda) (fill-tsan-all! sa sam sb se1 se2 0 0 iters) t))
+               (e-ew (if (not use-cuda)
+                       (m11-run-tsan ctxs (mslice-ptr sa) (mslice-ptr sam) (mslice-ptr sb)
+                                     (mslice-ptr se1) (mslice-ptr se2) iters)
+                       0))
+               (hiters 60)
+               (tot64 (fx* (fx* 8 hiters) 64))
+               (ha (mslice-alloc! tot64 4)) (hb (mslice-alloc! tot64 4)) (hrf (mslice-alloc! tot64 4))
+               (_fh (fill-hammer-all! ha hb hrf 0 0 hiters use-cuda))
+               (e-hm (m11-run-hammer ctxs be (if use-cuda 1 0)
+                                     (mslice-ptr ha) (mslice-ptr hb) (mslice-ptr hrf) hiters 24)))
+          (mslice-free! sa) (mslice-free! sam) (mslice-free! sb) (mslice-free! se1) (mslice-free! se2)
+          (mslice-free! ha) (mslice-free! hb) (mslice-free! hrf)
+          (chk! fp (fx= e-ew 0) "tsan 4-ctx x 8-thread upload_multi/EW_BINARY workers 0 errors")
+          (chk! fp (fx= e-hm 0) "Audit1 hammer: 8-thread traffic + 24-round churn + destroy race 0 errors")
+          (chk! fp (and (fx= (active-handles! c0) 0) (fx= (active-handles! c1) 0)
+                        (fx= (active-handles! c2) 0) (fx= (active-handles! c3) 0)) "tsan/hammer active_handles == 0")
+          (chk! fp (and (fx= (ffi-destroy c0) 0) (fx= (ffi-destroy c1) 0)
+                        (fx= (ffi-destroy c2) 0) (fx= (ffi-destroy c3) 0)) "tsan/hammer destroy 4 ctxs")
+          (c-free ctxs)
+          (print (cat "[TSAN] Complete: ew_errs=" (str e-ew) " hammer_errs=" (str e-hm) " fails=" (str (fails fp))))
+          (if (and (fx= e-ew 0) (fx= e-hm 0) (fx= (fails fp) 0)) 0 1))))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 5: Mock-CUDA CUstream ABA Guard Regression (direct posix_memalign + safe cleanup)
+;; ---------------------------------------------------------------------------
+
+;; Counts lines in path equal to needle.
+(def- count-log-exact ((path str) (needle str)) -> i64 (!fs-ro !try)
+  (let ((r (xa-try (lambda () (read-file path)))))
+    (if (not (eq (at r 0) 'ok))
+      0
+      (count-eq-lines (s/split-lines (at r 1)) needle 0))))
+
+;; Tail helper counting exact line matches.
+(def- count-eq-lines ((xs (list str)) (needle str) (acc i64)) -> i64
+  (cond
+    ((null xs) acc)
+    ((equal (s/trim-right (car xs)) needle) (count-eq-lines (cdr xs) needle (fx+ acc 1)))
+    (t (count-eq-lines (cdr xs) needle acc))))
+
+;; Allocates an aligned zeroed buffer via libc posix_memalign; returns 0 on failure.
+(def- aligned-alloc-or-0! ((align i64) (sz i64)) -> int !ffi
+  (let ((pp (alloc! 1 8)))
+    (let ((rc (c-posix-memalign pp align sz))
+          (p (ffi-read-u64 pp 0)))
+      (c-free pp)
+      (if (and (fx= rc 0) (not (= p 0)))
+        (progn (zero-bytes! p 0 sz) p)
+        0))))
+
+;; Zeroes n bytes at p.
+(def- zero-bytes! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n) t (progn (ffi-write-u8 p i 0) (zero-bytes! p (fx+ i 1) n))))
+
+;; Writes one 24-byte RtDlPtrArg.
+(def- write-ptr-arg! ((p int) (dev int) (numel i64) (dt i64) (fl i64)) -> bool !ffi
+  (ffi-write-u64 p 0 dev) (ffi-write-i64 p 8 numel) (ffi-write-i32 p 16 dt) (ffi-write-i32 p 20 fl) t)
+
+;; Fills 64 f32 values 1.0..64.0.
+(def- fill-1-64! ((p int) (i i64)) -> bool !ffi
+  (if (fx>= i 64) t (progn (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64 (fx+ i 1)))) (fill-1-64! p (fx+ i 1)))))
+
+;; Mode 5 driver: CUstream ABA cuStreamWaitEvent / cuEventSynchronize guards via mock libcuda.
+(def- run-aba-mock! ((fp int) (log-path str)) -> i64 (!io !fs-ro !ffi !try)
+  (print "[ABA-MOCK] Verifying CUstream ABA cuStreamWaitEvent/cuEventSynchronize guards...")
+  (c-setenv "ALIEN_ML_PLAN_CGRAPH" "1" 1)
+  (let ((ctx (ffi-gpu-create "cuda" 0 0)))
+    (chk! fp (and (not (= ctx 0)) (fx= (ffi-gpu-is-cuda ctx) 1)) "aba mock cuda ctx")
+    (if (or (= ctx 0) (fx> (fails fp) 0))
+      (progn (if (not (= ctx 0)) (ffi-destroy ctx) nil) 1)
+      (let ((in-mem (aligned-alloc-or-0! 256 256))
+            (out-mem (aligned-alloc-or-0! 256 256)))
+        (chk! fp (and (not (= in-mem 0)) (not (= out-mem 0))) "aba aligned buffers")
+        (if (or (= in-mem 0) (= out-mem 0))
+          (progn
+            (if (not (= in-mem 0)) (c-free in-mem) nil)
+            (if (not (= out-mem 0)) (c-free out-mem) nil)
+            (ffi-destroy ctx)
+            1)
+          (let ((sp (alloc! 1 8)) (ina (alloc! 1 24)) (outa (alloc! 1 24)))
+            (fill-1-64! in-mem 0)
+            (chk! fp (and (fx= (dlp-get-stream ctx sp) 0) (not (= (ffi-read-u64 sp 0) 0))) "aba get_stream")
+            (let* ((cs (ffi-read-u64 sp 0))
+                   (_wa (write-ptr-arg! ina in-mem 64 0 0))
+                   (_wb (write-ptr-arg! outa out-mem 64 0 0))
+                   (pe (ffi-cmd-u64! ctx fp "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 p:0")))
+              (chk! fp (fx> pe 0) "aba eager plan created")
+              (chk! fp (fx= (dlp-plan-ptrs ctx pe cs 1 ina 1 outa 3) 0) "aba eager run 1")
+              (let ((w0 (count-log-exact log-path "cuStreamWaitEvent")))
+                (chk! fp (fx= (dlp-plan-ptrs ctx pe cs 1 ina 1 outa 3) 0) "aba eager run 2")
+                (let ((w1 (count-log-exact log-path "cuStreamWaitEvent")))
+                  (chk! fp (fx> w1 w0) "dlp_exec_eager same-stream ABA guard calls cuStreamWaitEvent")
+                  (chk! fp (fx= (dlp-set-stream ctx cs) 0) "aba set_stream cur_stream")
+                  (let* ((w2 (count-log-exact log-path "cuStreamWaitEvent"))
+                         (ha (ffi-cmd-u64! ctx fp "ALLOC f32 64"))
+                         (w3 (count-log-exact log-path "cuStreamWaitEvent")))
+                    (chk! fp (fx> w3 w2) "rt_cuda_alloc_dev same-stream ABA guard calls cuStreamWaitEvent")
+                    (if (fx> ha 0) (chk! fp (fx= (ffi-free ctx ha) 0) "aba free alloc") nil)
+                    (chk! fp (fx= (dlp-set-stream ctx (k-uintptr-max)) 0) "aba restore stream")
+                    (let ((pcg (ffi-cmd-u64! ctx fp "PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:0")))
+                      (chk! fp (fx= (dlp-plan-ptrs ctx pcg cs 1 ina 1 outa 1) 0) "aba cg capture run")
+                      (chk! fp (fx= (dlp-plan-ptrs ctx pcg cs 1 ina 1 outa 1) 0) "aba cg async replay 1")
+                      (let ((w4 (count-log-exact log-path "cuStreamWaitEvent")))
+                        (chk! fp (fx= (dlp-plan-ptrs ctx pcg cs 1 ina 1 outa 1) 0) "aba cg async replay 2")
+                        (let ((w5 (count-log-exact log-path "cuStreamWaitEvent")))
+                          (chk! fp (fx> w5 w4) "dlp_cg_replay same-stream ABA guard calls cuStreamWaitEvent")
+                          (let ((w6 (count-log-exact log-path "cuStreamWaitEvent")))
+                            (chk! fp (fx= (dlp-plan-ptrs ctx pcg cs 1 ina 1 outa 3) 0) "aba eager after cg async")
+                            (let ((w7 (count-log-exact log-path "cuStreamWaitEvent"))
+                                  (ev0 (count-log-exact log-path "cuEventSynchronize")))
+                              (chk! fp (fx> w7 w6) "dlp_exec_eager after async CG replay ABA guard")
+                              (ffi-cmd-ok! ctx fp (cat "PLAN_FREE " (str pcg)))
+                              (let ((ev1 (count-log-exact log-path "cuEventSynchronize")))
+                                (chk! fp (fx> ev1 ev0) "rt_plan_async_join calls cuEventSynchronize")
+                                (ffi-cmd-ok! ctx fp (cat "PLAN_FREE " (str pe)))
+                                (chk! fp (fx= (ffi-destroy ctx) 0) "aba destroy ctx")
+                                (print (cat "[ABA-MOCK] Complete: waits=(" (str w0) "->" (str w1) ", " (str w2) "->" (str w3)
+                                            ", " (str w4) "->" (str w5) ", " (str w6) "->" (str w7)
+                                            ") evsync=(" (str ev0) "->" (str ev1) ") fails=" (str (fails fp))))))))))))))
+            (c-free in-mem) (c-free out-mem) (c-free sp) (c-free ina) (c-free outa)
+            (if (fx= (fails fp) 0) 0 1)))))))
+
+;; ---------------------------------------------------------------------------
+;; Shared Daemon (POSIX SHM SPSC) + FFI Helpers for Parity & Benchmarks
+;; ---------------------------------------------------------------------------
+
+;; Unwraps (ok . v) from ml.runtime or records failure and returns fallback.
+(def- rt-ok! ((fp int) (what str) (r (pair sym any)) (fallback any)) -> any (!io !ffi)
+  (if (eq (car r) 'ok) (cdr r) (progn (chk! fp nil (cat what ": " (str (cdr r)))) fallback)))
+
+;; Requires an active POSIX SHM SPSC ring on daemon session d (fails closed; no silent socket fallback).
+(def- require-daemon-shm! ((d rt/RtSession) (fp int)) -> bool (!io !fs !net !try !ffi)
+  (rt-ok! fp "enable fast ipc" (rt/rt-enable-fast-ipc! d) nil)
+  (chk! fp (and (fx> (rt/rtsession-shm-handle d) 0) (fx> (rt/rtsession-shm-cap d) 0))
+        "daemon POSIX SHM SPSC ring must be active (no silent socket fallback)"))
+
+;; Uploads raw C buffer bytes into daemon via SHM binary upload.
+(def- d-up! ((d rt/RtSession) (fp int) (dt sym) (numel i64) (src int) (nb i64)) -> i64 (!io !fs !net !try !ffi)
+  (rt-ok! fp "daemon upload" (rt/rt-upload-bytes d dt numel (ffi-read-str src nb)) 0))
+
+;; Overwrites daemon tensor dst-h in place via upload + COPY_INTO + FREE (fail-closed).
+(def- d-up-into! ((d rt/RtSession) (fp int) (dst-h i64) (dt sym) (numel i64) (raw str)) -> bool (!io !fs !net !try !ffi)
+  (let ((ur (rt/rt-upload-bytes d dt numel raw)))
+    (if (not (eq (car ur) 'ok))
+      (chk! fp nil (cat "daemon upload_into: " (str (cdr ur))))
+      (let* ((tmp (cdr ur))
+             (cr (rt/rt-rpc d (cat "COPY_INTO " (str tmp) " " (str dst-h))))
+             (fr (rt/rt-free d tmp)))
+        (and (chk! fp (eq (car cr) 'ok) (cat "daemon copy_into: " (str (cdr cr))))
+             (chk! fp (eq (car fr) 'ok) "daemon free tmp"))))))
+
+;; Downloads daemon tensor h verifying exact expected byte count nb before returning bytes.
+(def- d-dl-exact! ((d rt/RtSession) (fp int) (h i64) (nb i64)) -> str (!io !fs-ro !net !try !ffi)
+  (let ((raw (rt-ok! fp "daemon download" (rt/rt-download-bytes d h) "")))
+    (chk! fp (fx= (len raw) nb) (cat "daemon download exact nbytes: got=" (str (len raw)) " want=" (str nb)))
+    raw))
+
+;; Downloads FFI tensor h verifying rc == 0 and exact out_nbytes == nb before returning bytes.
+(def- f-dl-exact! ((f int) (fp int) (h int) (nb i64)) -> str (!io !ffi)
+  (let ((buf (alloc! nb 1)) (onb (alloc! 1 8)))
+    (ffi-write-i64 onb 0 -1)
+    (let* ((rc (ffi-download f h buf nb onb))
+           (got (ffi-read-i64-fx onb 0)))
+      (chk! fp (and (fx= rc 0) (fx= got nb))
+            (cat "ffi download exact nbytes: rc=" (str rc) " got=" (str got) " want=" (str nb)))
+      (let ((s-out (if (and (fx= rc 0) (fx= got nb)) (ffi-read-str buf nb) "")))
+        (c-free buf) (c-free onb) s-out))))
+
+;; Downloads 1 FFI tensor via alien_ml_ffi_download_multi verifying exact out_nbytes == nb.
+(def- f-dl-multi1-exact! ((f int) (fp int) (h int) (nb i64)) -> str (!io !ffi)
+  (let ((buf (alloc! nb 1)) (hp (alloc! 1 8)) (dp (alloc! 1 8)) (cp (alloc! 1 8)) (onb (alloc! 1 8)))
+    (ffi-write-u64 hp 0 h) (ffi-write-u64 dp 0 buf) (ffi-write-u64 cp 0 nb) (ffi-write-i64 onb 0 -1)
+    (let* ((rc (ffi-dn-multi f 1 hp dp cp onb))
+           (got (ffi-read-i64-fx onb 0)))
+      (chk! fp (and (fx= rc 0) (fx= got nb))
+            (cat "ffi download_multi exact nbytes: rc=" (str rc) " got=" (str got) " want=" (str nb)))
+      (let ((s-out (if (and (fx= rc 0) (fx= got nb)) (ffi-read-str buf nb) "")))
+        (c-free buf) (c-free hp) (c-free dp) (c-free cp) (c-free onb) s-out))))
+
+;; Batched upload helper calling alien_ml_ffi_upload_multi for a list of (dtype ptr numel) triples.
+(def- fill-up-multi-args! ((dts int) (ps int) (ns int) (specs (list (list any))) (i i64)) -> i64 !ffi
+  (if (null specs)
+    i
+    (let ((sp (car specs)))
+      (ffi-write-i32 dts (fx* i 4) (nth 0 sp))
+      (ffi-write-u64 ps (fx* i 8) (nth 1 sp))
+      (ffi-write-i64 ns (fx* i 8) (nth 2 sp))
+      (fill-up-multi-args! dts ps ns (cdr specs) (fx+ i 1)))))
+
+;; Extracts count u64 handles from C array oh into an Alien list.
+(def- read-u64-list ((oh int) (i i64) (cnt i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i cnt) (reverse acc) (read-u64-list oh (fx+ i 1) cnt (cons (ffi-read-u64 oh (fx* i 8)) acc))))
+
+;; Uploads multiple tensors atomically via alien_ml_ffi_upload_multi; returns list of handles.
+(def- f-up-multi! ((f int) (fp int) (specs (list (list any))) (lbl str)) -> (list int) (!io !ffi)
+  (let* ((cnt (length specs))
+         (dts (alloc! cnt 4)) (ps (alloc! cnt 8)) (ns (alloc! cnt 8)) (oh (alloc! cnt 8)))
+    (fill-up-multi-args! dts ps ns specs 0)
+    (chk! fp (fx= (ffi-up-multi f cnt dts ps ns oh) 0) lbl)
+    (let ((res (read-u64-list oh 0 cnt nil)))
+      (c-free dts) (c-free ps) (c-free ns) (c-free oh)
+      res)))
+
+;; Frees a list of daemon handles.
+(def- d-free-all! ((d rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (progn (rt/rt-free d (car hs)) (d-free-all! d (cdr hs)))))
+
+;; Frees a list of FFI handles.
+(def- f-free-all! ((f int) (fp int) (hs (list int))) -> bool (!io !ffi)
+  (if (null hs) t (progn (chk! fp (fx= (ffi-free f (car hs)) 0) "f free") (f-free-all! f fp (cdr hs)))))
+
+;; ---------------------------------------------------------------------------
+;; Mode 3: Bit-Exact GPU Parity (Active SHM Daemon vs In-Process FFI + *_multi*)
+;; ---------------------------------------------------------------------------
+
+;; Mode 3 driver: GEMM, TBE_FWD, FA2, PLAN_RUN, EXT_MULTI + UPLOAD_MULTI_INTO + CUDA Graph.
+(def- run-parity! ((fp int) (daemon-bin str)) -> i64 (!io !fs !fs-ro !net !exec !try !ffi)
+  (print "[PARITY] Comparing Subprocess Daemon (POSIX SHM SPSC) vs In-Process FFI on GPU 0...")
+  (c-setenv "ALIEN_ML_PLAN_CGRAPH" "1" 1)
+  (let* ((dr (rt/rt-start daemon-bin "cuda"))
+         (f (ffi-gpu-create "cuda" 0 0)))
+    (chk! fp (and (eq (car dr) 'ok) (not (= f 0)) (fx= (ffi-gpu-is-cuda f) 1)) "start CUDA daemon + FFI ctx")
+    (if (fx> (fails fp) 0)
+      (progn (if (eq (car dr) 'ok) (rt/rt-stop (cdr dr)) nil) (if (not (= f 0)) (ffi-destroy f) nil) 1)
+      (let ((d (cdr dr)))
+        (if (not (require-daemon-shm! d fp))
+          (progn (ffi-destroy f) (rt/rt-stop d) 1)
+          (progn
+            (parity-gemm-and-tbe! d f fp)
+            (parity-fa2-and-plan! d f fp)
+            (chk! fp (fx= (active-handles! f) 0) "parity final FFI active_handles == 0")
+            (chk! fp (fx= (ffi-destroy f) 0) "parity destroy FFI")
+            (rt/rt-stop d)
+            (print (cat "[PARITY] Complete: fails=" (str (fails fp))))
+            (if (fx= (fails fp) 0) 0 1)))))))
+
+;; Helper populating TBE parity CSR arrays (T=4, R=64, B=16, L=4).
+(def- fill-tbe-csr! ((ro int) (offs int) (idxs int) (t-i i64) (bag i64)) -> bool !ffi
+  (cond
+    ((fx<= t-i 4) (ffi-write-i64 ro (fx* t-i 8) (fx* t-i 64)) (fill-tbe-csr! ro offs idxs (fx+ t-i 1) bag))
+    ((fx< bag 64)
+     (ffi-write-i32 offs (fx* bag 4) (fx* bag 4))
+     (ffi-write-i32 idxs (fx* (fx* bag 4) 4) (fxmod (fx* bag 7) 64))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 1) 4) (fxmod (fx+ (fx* bag 7) 13) 64))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 2) 4) (fxmod (fx+ (fx* bag 7) 26) 64))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 3) 4) (fxmod (fx+ (fx* bag 7) 39) 64))
+     (fill-tbe-csr! ro offs idxs t-i (fx+ bag 1)))
+    (t (ffi-write-i32 offs 256 256) t)))
+
+;; Parity sections 1 & 2: GEMM (using upload_multi + download_multi) and TBE_FWD (using upload_multi).
+(def- parity-gemm-and-tbe! ((d rt/RtSession) (f int) (fp int)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  ;; 1. GEMM + UPLOAD_MULTI + DOWNLOAD_MULTI
+  (let ((a (alloc! 8192 4)) (b (alloc! 8192 4)))
+    (fill-f32-det! a 0 8192 101 1.0) (fill-f32-det! b 0 8192 202 1.0)
+    (let* ((da (d-up! d fp 'f32 8192 a 32768)) (db (d-up! d fp 'f32 8192 b 32768))
+           (fhs (f-up-multi! f fp (list (list 0 a 8192) (list 0 b 8192)) "f upload_multi GEMM"))
+           (fa (nth 0 fhs)) (fb (nth 1 fhs))
+           (dc (rt-ok! fp "d GEMM" (rt/rt-rpc-i64 d (cat "GEMM " (str da) " " (str db) " 64 64 128 0 0") "gemm") 0))
+           (fc (ffi-cmd-u64! f fp (cat "GEMM " (str fa) " " (str fb) " 64 64 128 0 0")))
+           (exact (equal (d-dl-exact! d fp dc 16384) (f-dl-multi1-exact! f fp fc 16384))))
+      (print (cat "  [PARITY] GEMM (64x128x64) + UPLOAD_MULTI/DOWNLOAD_MULTI: bit_exact=" (if exact "1" "0")))
+      (chk! fp exact "GEMM bit-exact parity")
+      (d-free-all! d (list da db dc)) (f-free-all! f fp (list fa fb fc)))
+    (c-free a) (c-free b))
+  ;; 2. TBE_FWD + UPLOAD_MULTI
+  (let ((tab (alloc! 8192 4)) (ro (alloc! 5 8)) (offs (alloc! 65 4)) (idxs (alloc! 256 4)))
+    (fill-f32-det! tab 0 8192 303 1.0)
+    (fill-tbe-csr! ro offs idxs 0 0)
+    (let* ((d-tab (d-up! d fp 'f32 8192 tab 32768)) (d-ro (d-up! d fp 'i64 5 ro 40))
+           (d-idx (d-up! d fp 'i32 256 idxs 1024)) (d-off (d-up! d fp 'i32 65 offs 260))
+           (d-out (rt-ok! fp "d alloc" (rt/rt-rpc-i64 d "ALLOC f32 2048" "alloc") 0))
+           (fhs (f-up-multi! f fp (list (list 0 tab 8192) (list 4 ro 5) (list 2 idxs 256) (list 2 offs 65))
+                             "f tbe upload_multi"))
+           (ft (nth 0 fhs)) (fr (nth 1 fhs)) (fi (nth 2 fhs)) (fo (nth 3 fhs))
+           (f-out (ffi-cmd-u64! f fp "ALLOC f32 2048")))
+      (rt-ok! fp "d TBE_FWD" (rt/rt-rpc d (cat "TBE_FWD " (str d-tab) " " (str d-ro) " " (str d-idx) " " (str d-off) " " (str d-out) " 16 4 32 4 0 0")) "")
+      (ffi-cmd-ok! f fp (cat "TBE_FWD " (str ft) " " (str fr) " " (str fi) " " (str fo) " " (str f-out) " 16 4 32 4 0 0"))
+      (let ((exact (equal (d-dl-exact! d fp d-out 8192) (f-dl-exact! f fp f-out 8192))))
+        (print (cat "  [PARITY] TBE_FWD (B=16, T=4, D=32): bit_exact=" (if exact "1" "0")))
+        (chk! fp exact "TBE_FWD bit-exact parity"))
+      (d-free-all! d (list d-tab d-ro d-idx d-off d-out)) (f-free-all! f fp (list ft fr fi fo f-out)))
+    (c-free tab) (c-free ro) (c-free offs) (c-free idxs) t))
+
+;; Parity sections 3 & 4: FA2 (upload_multi) and PLAN_RUN + EXT_MULTI + UPLOAD_MULTI_INTO + CUDA Graph.
+(def- parity-fa2-and-plan! ((d rt/RtSession) (f int) (fp int)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  ;; 3. FA2 + UPLOAD_MULTI
+  (let ((q (alloc! 16384 4)) (k (alloc! 16384 4)) (v (alloc! 16384 4)))
+    (fill-f32-det! q 0 16384 404 0.5) (fill-f32-det! k 0 16384 505 0.5) (fill-f32-det! v 0 16384 606 0.5)
+    (rt-ok! fp "d FA2 prep" (rt/rt-rpc d "FLASH_ATTN_PREPARE") "") (ffi-cmd-ok! f fp "FLASH_ATTN_PREPARE")
+    (let* ((dq (d-up! d fp 'f32 16384 q 65536)) (dk (d-up! d fp 'f32 16384 k 65536)) (dv (d-up! d fp 'f32 16384 v 65536))
+           (do-h (rt-ok! fp "d alloc o" (rt/rt-rpc-i64 d "ALLOC f32 16384" "alloc") 0))
+           (dlse (rt-ok! fp "d alloc lse" (rt/rt-rpc-i64 d "ALLOC f32 256" "alloc") 0))
+           (fhs (f-up-multi! f fp (list (list 0 q 16384) (list 0 k 16384) (list 0 v 16384)) "f QKV upload_multi"))
+           (fq (nth 0 fhs)) (fk (nth 1 fhs)) (fv (nth 2 fhs))
+           (fo-h (ffi-cmd-u64! f fp "ALLOC f32 16384")) (flse (ffi-cmd-u64! f fp "ALLOC f32 256")))
+      (rt-ok! fp "d FA2" (rt/rt-rpc d (cat "FLASH_ATTN_FWD " (str dq) " " (str dk) " " (str dv) " " (str do-h) " " (str dlse) " 0 2 4 4 32 32 64 0.125 1")) "")
+      (ffi-cmd-ok! f fp (cat "FLASH_ATTN_FWD " (str fq) " " (str fk) " " (str fv) " " (str fo-h) " " (str flse) " 0 2 4 4 32 32 64 0.125 1"))
+      (let ((exact (equal (d-dl-exact! d fp do-h 65536) (f-dl-exact! f fp fo-h 65536))))
+        (print (cat "  [PARITY] FA2 FLASH_ATTN_FWD: bit_exact=" (if exact "1" "0")))
+        (chk! fp exact "FA2 bit-exact parity"))
+      (d-free-all! d (list dq dk dv do-h dlse)) (f-free-all! f fp (list fq fk fv fo-h flse)))
+    (c-free q) (c-free k) (c-free v))
+  ;; 4. PLAN_RUN + EXT_MULTI + UPLOAD_MULTI_INTO + CUDA Graph
+  (let ((x (alloc! 2048 4)) (w (alloc! 2048 4)) (bias (alloc! 32 4))
+        (hp (alloc! 6 8)) (gp (alloc! 1 4)) (uhs (alloc! 2 8)) (ups (alloc! 2 8)) (unb (alloc! 2 8)))
+    (fill-f32-det! x 0 2048 707 1.0) (fill-f32-det! w 0 2048 808 0.5) (fill-f32-det! bias 0 32 909 0.25)
+    (let* ((dx (d-up! d fp 'f32 2048 x 8192)) (dw (d-up! d fp 'f32 2048 w 8192)) (db (d-up! d fp 'f32 32 bias 128))
+           (fhs (f-up-multi! f fp (list (list 0 x 2048) (list 0 w 2048) (list 0 bias 32)) "f plan upload_multi"))
+           (fx-h (nth 0 fhs)) (fw-h (nth 1 fhs)) (fb-h (nth 2 fhs))
+           (_wi (progn (ffi-write-u64 hp 0 fx-h) (ffi-write-u64 hp 8 fw-h) t))
+           (pcmd "PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 1;NOPS 2;GEMM p:0 p:1 32 32 64 0 0;EW_UNARY silu r:0")
+           (dpid (rt-ok! fp "d plan" (rt/rt-rpc-i64 d pcmd "plan") 0))
+           (fpid (ffi-cmd-u64! f fp pcmd))
+           (dp-out (rt-ok! fp "d plan run" (rt/rt-rpc-i64 d (cat "PLAN_RUN " (str dpid) " 2 " (str dx) " " (str dw) " 0") "pr") 0)))
+      (chk! fp (and (fx= (ffi-plan-run f fpid hp 2 0 0 (+ hp 24) 2 gp) 0) (fx= (ffi-read-i32 gp 0) 1)) "f plan_run")
+      (let* ((fp-out (ffi-read-u64 hp 24))
+             (exact-p (equal (d-dl-exact! d fp dp-out 4096) (f-dl-exact! f fp fp-out 4096)))
+             (dmid (rt-ok! fp "d mid" (rt/rt-rpc-i64 d "ALLOC f32 1024" "a") 0))
+             (dout (rt-ok! fp "d out" (rt/rt-rpc-i64 d "ALLOC f32 1024" "a") 0))
+             (fmid (ffi-cmd-u64! f fp "ALLOC f32 1024")) (fout (ffi-cmd-u64! f fp "ALLOC f32 1024")))
+        (print (cat "  [PARITY] PLAN_RUN (GEMM + SiLU): bit_exact=" (if exact-p "1" "0")))
+        (chk! fp exact-p "PLAN_RUN bit-exact parity")
+        (rt-ok! fp "d cgb" (rt/rt-rpc d "CGRAPH_BEGIN") "")
+        (rt-ok! fp "d em" (rt/rt-rpc d (cat "EXT_MULTI GEMM_INTO " (str dx) " " (str dw) " " (str dmid) " 32 32 64 0 0 ; BIAS_RELU_FWD " (str dmid) " " (str db) " " (str dout) " 32 32 1")) "")
+        (let ((dgid (rt-ok! fp "d cge" (rt/rt-rpc-i64 d "CGRAPH_END" "cge") 0)))
+          (chk! fp (fx= (ffi-cg-begin f) 0) "f cgb")
+          (let ((em (ext-multi-str! f (cat "GEMM_INTO " (str fx-h) " " (str fw-h) " " (str fmid) " 32 32 64 0 0 ; BIAS_RELU_FWD " (str fmid) " " (str fb-h) " " (str fout) " 32 32 1"))))
+            (chk! fp (and (fx= (car em) 0) (fx= (cdr em) 2)) "f em"))
+          (chk! fp (and (fx= (ffi-cg-end f gp) 0) (fx> (ffi-read-i32 gp 0) 0)) "f cge")
+          (let ((fgid (ffi-read-i32 gp 0)))
+            (fill-f32-det! x 0 2048 1111 1.25) (fill-f32-det! bias 0 32 2222 0.3)
+            (d-up-into! d fp dx 'f32 2048 (ffi-read-str x 8192))
+            (d-up-into! d fp db 'f32 32 (ffi-read-str bias 128))
+            (ffi-write-u64 uhs 0 fx-h) (ffi-write-u64 uhs 8 fb-h)
+            (ffi-write-u64 ups 0 x) (ffi-write-u64 ups 8 bias)
+            (ffi-write-u64 unb 0 8192) (ffi-write-u64 unb 8 128)
+            (chk! fp (fx= (ffi-up-multi-into f 2 uhs ups unb) 0) "f upload_multi_into")
+            (rt-ok! fp "d cgr" (rt/rt-rpc d (cat "CGRAPH_RUN " (str dgid) " 1 1")) "")
+            (chk! fp (and (fx= (ffi-cg-launch-fast f fgid) 0) (fx= (ffi-cuda-sync f) 0)) "f launch")
+            (let ((exact-c (equal (d-dl-exact! d fp dout 4096) (f-dl-exact! f fp fout 4096))))
+              (print (cat "  [PARITY] EXT_MULTI + UPLOAD_MULTI_INTO + CGRAPH_LAUNCH_FAST: bit_exact=" (if exact-c "1" "0")))
+              (chk! fp exact-c "EXT_MULTI + UPLOAD_MULTI_INTO + CGRAPH bit-exact parity"))
+            (chk! fp (fx= (ffi-cg-free f fgid) 0) "f cgf"))
+          (rt/rt-rpc d (cat "CGRAPH_FREE " (str dgid))))
+        (rt/rt-rpc d (cat "PLAN_FREE " (str dpid))) (ffi-cmd-ok! f fp (cat "PLAN_FREE " (str fpid)))
+        (d-free-all! d (list dx dw db dp-out dmid dout))
+        (f-free-all! f fp (list fx-h fw-h fb-h fp-out fmid fout))))
+    (c-free x) (c-free w) (c-free bias) (c-free hp) (c-free gp) (c-free uhs) (c-free ups) (c-free unb) t))
+
+;; ---------------------------------------------------------------------------
+;; Mode 4: Interleaved Alternating-Order GPU Benchmarks (ALL 5 Rows + Oracles)
+;; ---------------------------------------------------------------------------
+
+;; Reverses xs onto tail (tail-recursive helper for O(N log N) f64 merge sort).
+(def- rev-f64 ((xs (list f64)) (tail (list f64))) -> (list f64)
+  (if (null xs) tail (rev-f64 (cdr xs) (cons (car xs) tail))))
+
+;; Merges two ascending f64 lists in O(n + m).
+(def- merge-f64 ((a (list f64)) (b (list f64)) (acc (list f64))) -> (list f64)
+  (cond
+    ((null a) (rev-f64 acc b))
+    ((null b) (rev-f64 acc a))
+    ((or (f64< (car a) (car b)) (f64= (car a) (car b))) (merge-f64 (cdr a) b (cons (car a) acc)))
+    (t (merge-f64 a (cdr b) (cons (car b) acc)))))
+
+;; Splits xs into two halves in O(n).
+(def- split-f64 ((xs (list f64)) (a (list f64)) (b (list f64))) -> (pair (list f64) (list f64))
+  (if (null xs) (cons a b) (split-f64 (cdr xs) b (cons (car xs) a))))
+
+;; Sorts a list of f64 timings in O(N log N).
+(def- sort-f64 ((xs (list f64))) -> (list f64)
+  (if (or (null xs) (null (cdr xs)))
+    xs
+    (let ((sp (split-f64 xs nil nil)))
+      (merge-f64 (sort-f64 (car sp)) (sort-f64 (cdr sp)) nil))))
+
+;; Returns median of non-empty list of f64 samples.
+(def- median-f64 ((xs (list f64))) -> f64
+  (let* ((s (sort-f64 xs)) (n (length s)))
+    (nth (fx/ n 2) s)))
+
+;; Encodes non-negative 64-bit integer as 8 little-endian bytes for pre-built SHM binary frames.
+(def- shm-u64-le ((v i64)) -> str
+  (cat (bytes-u32 (fxand v 4294967295)) (bytes-u32 (fxand (fxshr v 32) 4294967295))))
+
+;; Encodes one 32-byte MLB1 bulk descriptor matching ext/ml/rt_bulk_io.h (rt_bulk_parse).
+(def- shm-bulk-desc ((dt-code i64) (numel i64) (off i64) (nbytes i64) (h i64)) -> str
+  (cat (bytes-u32 dt-code) (bytes-u32 0) (shm-u64-le numel) (bytes-u32 off) (bytes-u32 nbytes) (shm-u64-le h)))
+
+;; Pre-builds a 1-tensor 0x03 (RT_SHM_BIN_BULK_INTO) + chained ASCII command frame outside timed loops.
+(def- shm-bulk1-run-frame ((dt0 i64) (n0 i64) (h0 i64) (raw0 str) (run-cmd str)) -> str
+  (let ((mlb (cat "MLB1" (bytes-u32 1) (shm-bulk-desc dt0 n0 40 (len raw0) h0) raw0)))
+    (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-u32 (len mlb)) (bytes-u32 0) mlb run-cmd)))
+
+;; Pre-builds a 2-tensor 0x03 (RT_SHM_BIN_BULK_INTO) + chained ASCII command frame outside timed loops.
+(def- shm-bulk2-run-frame ((dt0 i64) (n0 i64) (h0 i64) (raw0 str)
+                           (dt1 i64) (n1 i64) (h1 i64) (raw1 str) (run-cmd str)) -> str
+  (let* ((s0 (len raw0))
+         (pad0 (fxand (fx- 8 (fxand s0 7)) 7))
+         (off1 (fx+ 72 (fx+ s0 pad0)))
+         (mlb (cat "MLB1" (bytes-u32 2)
+                   (shm-bulk-desc dt0 n0 72 s0 h0)
+                   (shm-bulk-desc dt1 n1 off1 (len raw1) h1)
+                   raw0 (sub (shm-u64-le 0) 0 pad0) raw1)))
+    (cat (bytes-byte 3) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-u32 (len mlb)) (bytes-u32 0) mlb run-cmd)))
+
+;; Pre-builds a daemon SHM binary download request frame (opcode=2) outside timed benchmark loops.
+(def- shm-download-frame ((h i64)) -> str
+  (cat (bytes-byte 2) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (shm-u64-le h)))
+
+;; True iff SHM reply r equals want exactly (allowing only a single optional trailing LF), zero allocations.
+(def- shm-exact-reply? ((r any) (want str)) -> bool
+  (and (stringp r)
+       (let ((rl (len r)) (wl (len want)))
+         (and (or (fx= rl wl) (and (fx= rl (fx+ wl 1)) (fx= (byte r wl) 10)))
+              (string-eq-at r 0 want)))))
+
+;; Exchanges one pre-built SHM frame directly over the active SHM ring and validates exact reply match.
+(def- shm-exact-ok! ((shm-h i64) (fp int) (frame str) (want str) (lbl str)) -> bool (!io !net !try !ffi)
+  (chk! fp (shm-exact-reply? (shm-ring-call shm-h frame 30000) want) lbl))
+
+;; Runs k iterations of pre-built daemon SHM frame failing closed on any error or non-exact reply.
+(def- loop-d-shm! ((shm-h i64) (fp int) (frame str) (want str) (lbl str) (k i64)) -> bool (!io !net !try !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((shm-exact-ok! shm-h fp frame want lbl)
+     (loop-d-shm! shm-h fp frame want lbl (fx- k 1)))
+    (t nil)))
+
+;; Downloads tensor via pre-built 12-byte SHM binary frame verifying status==0 and exact payload length.
+(def- shm-dl-prebuilt! ((shm-h i64) (fp int) (dl-frame str) (want-nb i64)) -> bool (!io !net !try !ffi)
+  (let ((r (shm-ring-call shm-h dl-frame 30000)))
+    (chk! fp (and (stringp r) (fx= (len r) (fx+ 12 want-nb)) (fx= (byte r 0) 0)) "bench d shm download")))
+
+;; True when pre-allocated C response buffer rb[0..n) contains exact "OK 1 PONG" (optional trailing LF).
+(def- pong-bytes-ok? ((rb int) (n i64)) -> bool !ffi
+  (and (or (fx= n 9) (and (fx= n 10) (fx= (ffi-read-u8 rb 9) 10)))
+       (fx= (ffi-read-u8 rb 0) 79) (fx= (ffi-read-u8 rb 1) 75) (fx= (ffi-read-u8 rb 2) 32)
+       (fx= (ffi-read-u8 rb 3) 49) (fx= (ffi-read-u8 rb 4) 32) (fx= (ffi-read-u8 rb 5) 80)
+       (fx= (ffi-read-u8 rb 6) 79) (fx= (ffi-read-u8 rb 7) 78) (fx= (ffi-read-u8 rb 8) 71)))
+
+;; Runs k iterations of FFI PING using pre-allocated cmd/resp buffers, validating exact "OK 1 PONG" bytes.
+(def- loop-f-exec! ((f int) (fp int) (cb int) (cn i64) (rb int) (k i64)) -> bool (!io !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((let ((n (ffi-exec-cmd f cb cn rb 256)))
+       (chk! fp (pong-bytes-ok? rb n) "bench f PING exact PONG"))
+     (loop-f-exec! f fp cb cn rb (fx- k 1)))
+    (t nil)))
+
+;; Runs k iterations of FFI cuda_sync failing closed.
+(def- loop-f-sync! ((f int) (fp int) (k i64)) -> bool (!io !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((chk! fp (fx= (ffi-cuda-sync f) 0) "bench f SYNC")
+     (loop-f-sync! f fp (fx- k 1)))
+    (t nil)))
+
+;; Runs k iterations of FFI cgraph_launch_fast failing closed.
+(def- loop-f-cg! ((f int) (fp int) (gid i64) (k i64)) -> bool (!io !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((chk! fp (fx= (ffi-cg-launch-fast f gid) 0) "bench f cg launch")
+     (loop-f-cg! f fp gid (fx- k 1)))
+    (t nil)))
+
+;; Alternating 7-round timing loop for PING dispatch (pre-built daemon SHM frame + exact PONG check on both sides).
+(def- rounds-ping! ((shm-h i64) (f int) (fp int) (d-frame str) (cb int) (rb int) (r i64) (ds (list f64)) (fs (list f64))) -> (pair f64 f64) (!io !net !try !ffi)
+  (cond
+    ((fx>= r 7) (cons (median-f64 ds) (median-f64 fs)))
+    ((fx= (fxand r 1) 0)
+     (let* ((t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-frame "OK 1 PONG" "bench d PING" 2000)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 2000000.0))
+            (t1 (sys-time-ns)) (_2 (loop-f-exec! f fp cb 4 rb 2000)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 2000000.0)))
+       (rounds-ping! shm-h f fp d-frame cb rb (fx+ r 1) (cons du ds) (cons fu fs))))
+    (t
+     (let* ((t1 (sys-time-ns)) (_2 (loop-f-exec! f fp cb 4 rb 2000)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 2000000.0))
+            (t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-frame "OK 1 PONG" "bench d PING" 2000)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 2000000.0)))
+       (rounds-ping! shm-h f fp d-frame cb rb (fx+ r 1) (cons du ds) (cons fu fs))))))
+
+;; Alternating 7-round timing loop for CUDA SYNC dispatch (pre-built daemon SHM frame).
+(def- rounds-sync! ((shm-h i64) (f int) (fp int) (d-frame str) (r i64) (ds (list f64)) (fs (list f64))) -> (pair f64 f64) (!io !net !try !ffi)
+  (cond
+    ((fx>= r 7) (cons (median-f64 ds) (median-f64 fs)))
+    ((fx= (fxand r 1) 0)
+     (let* ((t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-frame "OK 1" "bench d SYNC" 1000)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0))
+            (t1 (sys-time-ns)) (_2 (loop-f-sync! f fp 1000)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0)))
+       (rounds-sync! shm-h f fp d-frame (fx+ r 1) (cons du ds) (cons fu fs))))
+    (t
+     (let* ((t1 (sys-time-ns)) (_2 (loop-f-sync! f fp 1000)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 1000000.0))
+            (t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-frame "OK 1" "bench d SYNC" 1000)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 1000000.0)))
+       (rounds-sync! shm-h f fp d-frame (fx+ r 1) (cons du ds) (cons fu fs))))))
+
+;; Benchmark row 1 & 2: PING and CUDA SYNC dispatch latency (pre-built daemon frames + pre-allocated FFI buffers).
+(def- bench-ping-and-sync! ((d rt/RtSession) (f int) (fp int)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  (let ((shm-h (rt/rtsession-shm-handle d)) (cb (alloc! 16 1)) (rb (alloc! 256 1)))
+    (ffi-write-bytes cb 4 "PING")
+    (let ((f0 (fails fp)) (d-ping "V1 1 PING"))
+      (loop-d-shm! shm-h fp d-ping "OK 1 PONG" "bench d PING warm" 100) (loop-f-exec! f fp cb 4 rb 100)
+      (let ((mp (rounds-ping! shm-h f fp d-ping cb rb 0 nil nil)))
+        (if (fx= (fails fp) f0)
+          (let ((dm (car mp)) (fm (cdr mp)))
+            (print (cat "[BENCH-ROW] ping_dispatch daemon_us=" (s/fmt-f64-2 dm) " ffi_us=" (s/fmt-f64-2 fm)
+                        " speedup=" (s/fmt-f64-2 (f64/ dm (if (f64> fm 1.0e-6) fm 1.0e-6)))
+                        "x (note: daemon frames pre-built; shm-ring-call allocates reply str)")))
+          nil)))
+    (let ((f0 (fails fp)) (d-sync "V1 1 SYNC"))
+      (loop-d-shm! shm-h fp d-sync "OK 1" "bench d SYNC warm" 50) (loop-f-sync! f fp 50)
+      (let ((ms (rounds-sync! shm-h f fp d-sync 0 nil nil)))
+        (if (fx= (fails fp) f0)
+          (let ((dm (car ms)) (fm (cdr ms)))
+            (print (cat "[BENCH-ROW] cuda_sync_dispatch daemon_us=" (s/fmt-f64-2 dm) " ffi_us=" (s/fmt-f64-2 fm)
+                        " speedup=" (s/fmt-f64-2 (f64/ dm (if (f64> fm 1.0e-6) fm 1.0e-6)))
+                        "x (note: daemon frames pre-built; shm-ring-call allocates reply str)")))
+          nil)))
+    (c-free cb) (c-free rb) t))
+
+;; Computes expected Bias+ReLU f32 output buffer ref[i] = max(0, x[i] + b[i]) for i in 0..n-1.
+(def- fill-bias-relu-ref! ((x int) (b int) (ref int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((vx (f32-bits->f64 (ffi-read-i32 x (fx* i 4))))
+           (vb (f32-bits->f64 (ffi-read-i32 b (fx* i 4))))
+           (s (f64+ vx vb))
+           (r (if (f64> s 0.0) s 0.0)))
+      (ffi-write-i32 ref (fx* i 4) (f64->f32-bits r))
+      (fill-bias-relu-ref! x b ref (fx+ i 1) n))))
+
+;; Alternating 7-round timing loop for raw CUDA Graph async launch (pre-built daemon SHM frames).
+(def- rounds-cg! ((shm-h i64) (f int) (fp int) (d-launch-f str) (d-sync-f str) (fgid i64) (r i64) (ds (list f64)) (fs (list f64))) -> (pair f64 f64) (!io !net !try !ffi)
+  (cond
+    ((fx>= r 7) (cons (median-f64 ds) (median-f64 fs)))
+    ((fx= (fxand r 1) 0)
+     (let* ((t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-launch-f "OK 1" "bench d cg" 500))
+            (_s0 (shm-exact-ok! shm-h fp d-sync-f "OK 1" "bench d cg sync"))
+            (du (f64/ (f64 (fx- (sys-time-ns) t0)) 500000.0))
+            (t1 (sys-time-ns)) (_2 (loop-f-cg! f fp fgid 500))
+            (_s1 (chk! fp (fx= (ffi-cuda-sync f) 0) "bench f cg sync"))
+            (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 500000.0)))
+       (rounds-cg! shm-h f fp d-launch-f d-sync-f fgid (fx+ r 1) (cons du ds) (cons fu fs))))
+    (t
+     (let* ((t1 (sys-time-ns)) (_2 (loop-f-cg! f fp fgid 500))
+            (_s1 (chk! fp (fx= (ffi-cuda-sync f) 0) "bench f cg sync"))
+            (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 500000.0))
+            (t0 (sys-time-ns)) (_1 (loop-d-shm! shm-h fp d-launch-f "OK 1" "bench d cg" 500))
+            (_s0 (shm-exact-ok! shm-h fp d-sync-f "OK 1" "bench d cg sync"))
+            (du (f64/ (f64 (fx- (sys-time-ns) t0)) 500000.0)))
+       (rounds-cg! shm-h f fp d-launch-f d-sync-f fgid (fx+ r 1) (cons du ds) (cons fu fs))))))
+
+;; Benchmark row 3: Raw CUDA Graph async launch latency (1 Bias+ReLU node, validates BOTH outputs + alternating medians).
+(def- bench-cgraph-async! ((d rt/RtSession) (f int) (fp int)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  (let ((shm-h (rt/rtsession-shm-handle d)) (x (alloc! 64 4)) (b (alloc! 64 4)) (ref (alloc! 64 4)) (gp (alloc! 1 4)))
+    (fill-f32-det! x 0 64 1 1.0) (fill-f32-det! b 0 64 2 0.5) (fill-bias-relu-ref! x b ref 0 64)
+    (let* ((f0 (fails fp))
+           (ref-s (ffi-read-str ref 256))
+           (dx (d-up! d fp 'f32 64 x 256)) (db (d-up! d fp 'f32 64 b 256))
+           (dy (rt-ok! fp "d alloc" (rt/rt-rpc-i64 d "ALLOC f32 64" "a") 0))
+           (_dc1 (rt-ok! fp "d cgb" (rt/rt-rpc d "CGRAPH_BEGIN") ""))
+           (_dc2 (rt-ok! fp "d br" (rt/rt-rpc d (cat "BIAS_RELU_FWD " (str dx) " " (str db) " " (str dy) " 1 64 1")) ""))
+           (dgid (rt-ok! fp "d cge" (rt/rt-rpc-i64 d "CGRAPH_END" "cge") 0))
+           (fhs (f-up-multi! f fp (list (list 0 x 64) (list 0 b 64)) "bench cg up"))
+           (fx-h (nth 0 fhs)) (fb-h (nth 1 fhs))
+           (fy-h (ffi-cmd-u64! f fp "ALLOC f32 64"))
+           (_fc1 (chk! fp (fx= (ffi-cg-begin f) 0) "bench f cgb"))
+           (_fc2 (ffi-cmd-ok! f fp (cat "BIAS_RELU_FWD " (str fx-h) " " (str fb-h) " " (str fy-h) " 1 64 1")))
+           (_fc3 (chk! fp (and (fx= (ffi-cg-end f gp) 0) (fx> (ffi-read-i32 gp 0) 0)) "bench f cge"))
+           (fgid (ffi-read-i32 gp 0))
+           (d-launch-f (cat "V1 1 CGRAPH_RUN " (str dgid) " 0 1"))
+           (d-sync-f "V1 1 SYNC"))
+      (loop-d-shm! shm-h fp d-launch-f "OK 1" "bench d cg warm" 20) (loop-f-cg! f fp fgid 20)
+      (shm-exact-ok! shm-h fp d-sync-f "OK 1" "d cg warm sync") (chk! fp (fx= (ffi-cuda-sync f) 0) "f cg warm sync")
+      (let ((od0 (d-dl-exact! d fp dy 256)) (of0 (f-dl-exact! f fp fy-h 256)))
+        (chk! fp (and (equal od0 of0) (equal od0 ref-s)) "bench cgraph_launch_async pre-timing bit-exact outputs"))
+      (let ((mc (rounds-cg! shm-h f fp d-launch-f d-sync-f fgid 0 nil nil)))
+        (let ((od1 (d-dl-exact! d fp dy 256)) (of1 (f-dl-exact! f fp fy-h 256)))
+          (chk! fp (and (equal od1 of1) (equal od1 ref-s)) "bench cgraph_launch_async post-timing bit-exact outputs"))
+        (if (fx= (fails fp) f0)
+          (let ((dm (car mc)) (fm (cdr mc)))
+            (print (cat "[BENCH-ROW] cgraph_launch_async daemon_us=" (s/fmt-f64-2 dm) " ffi_us=" (s/fmt-f64-2 fm)
+                        " speedup=" (s/fmt-f64-2 (f64/ dm (if (f64> fm 1.0e-6) fm 1.0e-6)))
+                        "x bit_exact=1 (note: daemon frames pre-built; shm-ring-call allocates reply str)")))
+          nil))
+      (rt/rt-rpc d (cat "CGRAPH_FREE " (str dgid))) (d-free-all! d (list dx db dy))
+      (chk! fp (fx= (ffi-cg-free f fgid) 0) "bench f cgf") (f-free-all! f fp (list fx-h fb-h fy-h)))
+    (c-free x) (c-free b) (c-free ref) (c-free gp) t))
+
+;; Populates RecSys benchmark CSR arrays (T=4, R=128, L=4, n_bags=4*B).
+(def- fill-recsys-csr! ((ro int) (offs int) (idxs int) (t-i i64) (bag i64) (n-bags i64)) -> bool !ffi
+  (cond
+    ((fx<= t-i 4) (ffi-write-i64 ro (fx* t-i 8) (fx* t-i 128)) (fill-recsys-csr! ro offs idxs (fx+ t-i 1) bag n-bags))
+    ((fx< bag n-bags)
+     (ffi-write-i32 offs (fx* bag 4) (fx* bag 4))
+     (ffi-write-i32 idxs (fx* (fx* bag 4) 4) (fxmod (fx* bag 11) 128))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 1) 4) (fxmod (fx+ (fx* bag 11) 5) 128))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 2) 4) (fxmod (fx+ (fx* bag 11) 10) 128))
+     (ffi-write-i32 idxs (fx* (fx+ (fx* bag 4) 3) 4) (fxmod (fx+ (fx* bag 11) 15) 128))
+     (fill-recsys-csr! ro offs idxs t-i (fx+ bag 1) n-bags))
+    (t (ffi-write-i32 offs (fx* n-bags 4) (fx* n-bags 4)) t)))
+
+;; Builds the 8-op RecSys serving EXT_MULTI body string for handle tuple.
+(def- recsys-ops-str ((b i64) (den int) (wb int) (bb int) (tab int) (ro int) (ix int) (of int)
+                      (wt1 int) (bt1 int) (wt2 int) (bt2 int)
+                      (b1 int) (b2 int) (ct int) (h1 int) (h2 int) (l1 int) (ou int)) -> str
+  (let ((bs (str b)))
+    (cat "GEMM_INTO " (str den) " " (str wb) " " (str b1) " " bs " 32 16 0 0 ; "
+         "BIAS_RELU_FWD " (str b1) " " (str bb) " " (str b2) " " bs " 32 1 ; "
+         "COPY_2D_TO_3D " (str b2) " " (str ct) " " bs " 5 32 0 ; "
+         "TBE_FWD " (str tab) " " (str ro) " " (str ix) " " (str of) " " (str ct) " " bs " 4 32 5 1 0 ; "
+         "GEMM_INTO " (str ct) " " (str wt1) " " (str h1) " " bs " 64 160 0 0 ; "
+         "BIAS_RELU_FWD " (str h1) " " (str bt1) " " (str h2) " " bs " 64 1 ; "
+         "GEMM_INTO " (str h2) " " (str wt2) " " (str l1) " " bs " 1 64 0 0 ; "
+         "BIAS_RELU_FWD " (str l1) " " (str bt2) " " (str ou) " " bs " 1 0")))
+
+;; Runs k iterations of daemon RecSys serving step using pre-built 0x03 bulk+run & 0x02 download SHM frames.
+(def- loop-d-recsys! ((shm-h i64) (fp int) (d-step-f str) (dl-f str) (out-nb i64) (k i64)) -> bool (!io !net !try !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((and (shm-exact-ok! shm-h fp d-step-f "OK 1" "d rec bulk+run")
+          (shm-dl-prebuilt! shm-h fp dl-f out-nb))
+     (loop-d-recsys! shm-h fp d-step-f dl-f out-nb (fx- k 1)))
+    (t nil)))
+
+;; Runs k iterations of FFI RecSys serving step using pre-allocated buffers failing closed.
+(def- loop-f-recsys! ((f int) (fp int) (uhs int) (ups int) (unb int) (fgid i64) (f-ou int)
+                      (out-f int) (out-nb i64) (onb int) (k i64)) -> bool (!io !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((and (chk! fp (fx= (ffi-up-multi-into f 2 uhs ups unb) 0) "f rec up")
+          (chk! fp (fx= (ffi-cg-launch-fast f fgid) 0) "f rec launch")
+          (chk! fp (and (fx= (ffi-download f f-ou out-f out-nb onb) 0)
+                        (fx= (ffi-read-i64-fx onb 0) out-nb)) "f rec dl"))
+     (loop-f-recsys! f fp uhs ups unb fgid f-ou out-f out-nb onb (fx- k 1)))
+    (t nil)))
+
+;; Alternating 7-round timing loop for RecSys serving micro-batch (pre-built 0x03 daemon SHM frames + pre-allocated FFI buffers).
+(def- rounds-recsys! ((shm-h i64) (f int) (fp int) (d-step-f str) (dl-f str)
+                      (uhs int) (ups int) (unb int) (fgid i64) (f-ou int) (out-f int) (out-nb i64) (onb int)
+                      (r i64) (ds (list f64)) (fs (list f64))) -> (pair f64 f64) (!io !net !try !ffi)
+  (cond
+    ((fx>= r 7) (cons (median-f64 ds) (median-f64 fs)))
+    ((fx= (fxand r 1) 0)
+     (let* ((t0 (sys-time-ns)) (_1 (loop-d-recsys! shm-h fp d-step-f dl-f out-nb 300))
+            (du (f64/ (f64 (fx- (sys-time-ns) t0)) 300000.0))
+            (t1 (sys-time-ns)) (_2 (loop-f-recsys! f fp uhs ups unb fgid f-ou out-f out-nb onb 300))
+            (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 300000.0)))
+       (rounds-recsys! shm-h f fp d-step-f dl-f uhs ups unb fgid f-ou out-f out-nb onb (fx+ r 1) (cons du ds) (cons fu fs))))
+    (t
+     (let* ((t1 (sys-time-ns)) (_2 (loop-f-recsys! f fp uhs ups unb fgid f-ou out-f out-nb onb 300))
+            (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 300000.0))
+            (t0 (sys-time-ns)) (_1 (loop-d-recsys! shm-h fp d-step-f dl-f out-nb 300))
+            (du (f64/ (f64 (fx- (sys-time-ns) t0)) 300000.0)))
+       (rounds-recsys! shm-h f fp d-step-f dl-f uhs ups unb fgid f-ou out-f out-nb onb (fx+ r 1) (cons du ds) (cons fu fs))))))
+
+;; Benchmark row 4: RecSys serving micro-batch for batch size b (bit-exact oracle + alternating medians).
+(def- bench-recsys-one! ((d rt/RtSession) (f int) (fp int) (b i64)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  (let* ((f0 (fails fp)) (nb (fx* 4 b)) (n-idx (fx* nb 4)) (n-den (fx* b 16))
+         (den (alloc! n-den 4)) (wb (alloc! 512 4)) (bb (alloc! 32 4)) (tab (alloc! 16384 4))
+         (ro (alloc! 5 8)) (offs (alloc! (fx+ nb 1) 4)) (idxs (alloc! n-idx 4))
+         (wt1 (alloc! 10240 4)) (bt1 (alloc! 64 4)) (wt2 (alloc! 64 4)) (bt2 (alloc! 1 4))
+         (out-f (alloc! b 4)) (onb (alloc! 1 8)) (gp (alloc! 1 4))
+         (uhs (alloc! 2 8)) (ups (alloc! 2 8)) (unb (alloc! 2 8)))
+    (fill-recsys-csr! ro offs idxs 0 0 nb)
+    (fill-f32-det! den 0 n-den 11 1.0) (fill-f32-det! wb 0 512 12 0.25) (fill-f32-det! bb 0 32 13 0.1)
+    (fill-f32-det! tab 0 16384 14 0.5) (fill-f32-det! wt1 0 10240 15 0.2) (fill-f32-det! bt1 0 64 16 0.05)
+    (fill-f32-det! wt2 0 64 17 0.2) (ffi-write-i32 bt2 0 (f64->f32-bits 0.01))
+    (let* ((den-s (ffi-read-str den (fx* n-den 4))) (idx-s (ffi-read-str idxs (fx* n-idx 4)))
+           (d-den (d-up! d fp 'f32 n-den den (fx* n-den 4))) (d-wb (d-up! d fp 'f32 512 wb 2048))
+           (d-bb (d-up! d fp 'f32 32 bb 128)) (d-tab (d-up! d fp 'f32 16384 tab 65536))
+           (d-ro (d-up! d fp 'i64 5 ro 40)) (d-idx (d-up! d fp 'i32 n-idx idxs (fx* n-idx 4)))
+           (d-off (d-up! d fp 'i32 (fx+ nb 1) offs (fx* (fx+ nb 1) 4)))
+           (d-wt1 (d-up! d fp 'f32 10240 wt1 40960)) (d-bt1 (d-up! d fp 'f32 64 bt1 256))
+           (d-wt2 (d-up! d fp 'f32 64 wt2 256)) (d-bt2 (d-up! d fp 'f32 1 bt2 4))
+           (d-b1 (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str (fx* b 32))) "a") 0))
+           (d-b2 (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str (fx* b 32))) "a") 0))
+           (d-ct (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str (fx* b 160))) "a") 0))
+           (d-h1 (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str (fx* b 64))) "a") 0))
+           (d-h2 (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str (fx* b 64))) "a") 0))
+           (d-l1 (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str b)) "a") 0))
+           (d-ou (rt-ok! fp "da" (rt/rt-rpc-i64 d (cat "ALLOC f32 " (str b)) "a") 0))
+           (_d1 (rt-ok! fp "d cgb" (rt/rt-rpc d "CGRAPH_BEGIN") ""))
+           (_d2 (rt-ok! fp "d rec em" (rt/rt-rpc d (cat "EXT_MULTI " (recsys-ops-str b d-den d-wb d-bb d-tab d-ro d-idx d-off d-wt1 d-bt1 d-wt2 d-bt2 d-b1 d-b2 d-ct d-h1 d-h2 d-l1 d-ou))) ""))
+           (dgid (rt-ok! fp "d cge" (rt/rt-rpc-i64 d "CGRAPH_END" "cge") 0))
+           (fhs (f-up-multi! f fp (list (list 0 den n-den) (list 0 wb 512) (list 0 bb 32) (list 0 tab 16384)
+                                        (list 4 ro 5) (list 2 idxs n-idx) (list 2 offs (fx+ nb 1))
+                                        (list 0 wt1 10240) (list 0 bt1 64) (list 0 wt2 64) (list 0 bt2 1)) "f rec up"))
+           (f-den (nth 0 fhs)) (f-idx (nth 5 fhs))
+           (f-b1 (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str (fx* b 32)))))
+           (f-b2 (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str (fx* b 32)))))
+           (f-ct (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str (fx* b 160)))))
+           (f-h1 (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str (fx* b 64)))))
+           (f-h2 (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str (fx* b 64)))))
+           (f-l1 (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str b))))
+           (f-ou (ffi-cmd-u64! f fp (cat "ALLOC f32 " (str b))))
+           (_f1 (chk! fp (fx= (ffi-cg-begin f) 0) "f rec cgb"))
+           (fem (ext-multi-str! f (recsys-ops-str b f-den (nth 1 fhs) (nth 2 fhs) (nth 3 fhs) (nth 4 fhs) f-idx (nth 6 fhs) (nth 7 fhs) (nth 8 fhs) (nth 9 fhs) (nth 10 fhs) f-b1 f-b2 f-ct f-h1 f-h2 f-l1 f-ou)))
+           (_f2 (chk! fp (and (fx= (car fem) 0) (fx= (cdr fem) 8)) "f rec ext_multi == 8"))
+           (_f3 (chk! fp (and (fx= (ffi-cg-end f gp) 0) (fx> (ffi-read-i32 gp 0) 0)) "f rec cge"))
+           (fgid (ffi-read-i32 gp 0))
+           (d-step-f (shm-bulk2-run-frame 0 n-den d-den den-s 2 n-idx d-idx idx-s (cat "V1 1 CGRAPH_RUN " (str dgid) " 0 1")))
+           (dl-f (shm-download-frame d-ou))
+           (shm-h (rt/rtsession-shm-handle d))
+           (out-nb (fx* b 4)))
+      (ffi-write-u64 uhs 0 f-den) (ffi-write-u64 uhs 8 f-idx)
+      (ffi-write-u64 ups 0 den) (ffi-write-u64 ups 8 idxs)
+      (ffi-write-u64 unb 0 (fx* n-den 4)) (ffi-write-u64 unb 8 (fx* n-idx 4))
+      (shm-exact-ok! shm-h fp d-step-f "OK 1" "d rec oracle bulk+run")
+      (let* ((od (d-dl-exact! d fp d-ou out-nb))
+             (_fu (chk! fp (fx= (ffi-up-multi-into f 2 uhs ups unb) 0) "f rec oracle up"))
+             (_fl (chk! fp (fx= (ffi-cg-launch-fast f fgid) 0) "f rec oracle launch"))
+             (of (f-dl-exact! f fp f-ou out-nb)))
+        (chk! fp (equal od of) (cat "bench recsys B=" (str b) " bit-exact oracle"))
+        (if (fx= (fails fp) f0)
+          (progn
+            (loop-d-recsys! shm-h fp d-step-f dl-f out-nb 20)
+            (loop-f-recsys! f fp uhs ups unb fgid f-ou out-f out-nb onb 20)
+            (let ((mr (rounds-recsys! shm-h f fp d-step-f dl-f uhs ups unb fgid f-ou out-f out-nb onb 0 nil nil)))
+              (if (fx= (fails fp) f0)
+                (let ((dm (car mr)) (fm (cdr mr)))
+                  (print (cat "[BENCH-ROW] recsys_serve_B" (str b) " daemon_us=" (s/fmt-f64-2 dm)
+                              " ffi_us=" (s/fmt-f64-2 fm)
+                              " speedup=" (s/fmt-f64-2 (f64/ dm (if (f64> fm 1.0e-6) fm 1.0e-6)))
+                              "x bit_exact=1 (note: daemon 0x03 bulk+run frame pre-built; shm-ring-call allocates reply str)")))
+                nil)))
+          nil))
+      (rt/rt-rpc d (cat "CGRAPH_FREE " (str dgid)))
+      (d-free-all! d (list d-den d-wb d-bb d-tab d-ro d-idx d-off d-wt1 d-bt1 d-wt2 d-bt2 d-b1 d-b2 d-ct d-h1 d-h2 d-l1 d-ou))
+      (chk! fp (fx= (ffi-cg-free f fgid) 0) "f rec cgf")
+      (f-free-all! f fp fhs) (f-free-all! f fp (list f-b1 f-b2 f-ct f-h1 f-h2 f-l1 f-ou)))
+    (c-free den) (c-free wb) (c-free bb) (c-free tab) (c-free ro) (c-free offs) (c-free idxs)
+    (c-free wt1) (c-free bt1) (c-free wt2) (c-free bt2) (c-free out-f) (c-free onb) (c-free gp)
+    (c-free uhs) (c-free ups) (c-free unb) t))
+
+;; Builds the 6-op B=1 Transformer Decode EXT_MULTI body string.
+(def- decode-ops-str ((x int) (wq int) (kc int) (vc int) (wo int) (w1 int) (b1 int) (w2 int)
+                      (q int) (ao int) (lse int) (pr int) (f1 int) (f2 int) (ou int)) -> str
+  (cat "GEMM_INTO " (str x) " " (str wq) " " (str q) " 1 512 512 0 0 ; "
+       "FLASH_ATTN_FWD " (str q) " " (str kc) " " (str vc) " " (str ao) " " (str lse) " 0 1 8 8 1 64 64 0.125 0 ; "
+       "GEMM_INTO " (str ao) " " (str wo) " " (str pr) " 1 512 512 0 0 ; "
+       "GEMM_INTO " (str pr) " " (str w1) " " (str f1) " 1 1024 512 0 0 ; "
+       "BIAS_RELU_FWD " (str f1) " " (str b1) " " (str f2) " 1 1024 1 ; "
+       "GEMM_INTO " (str f2) " " (str w2) " " (str ou) " 1 512 1024 0 0"))
+
+;; Runs k iterations of daemon Transformer Decode B=1 step using pre-built 0x03 bulk+run & 0x02 download SHM frames.
+(def- loop-d-decode! ((shm-h i64) (fp int) (d-step-f str) (dl-f str) (k i64)) -> bool (!io !net !try !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((and (shm-exact-ok! shm-h fp d-step-f "OK 1" "d dec bulk+run")
+          (shm-dl-prebuilt! shm-h fp dl-f 2048))
+     (loop-d-decode! shm-h fp d-step-f dl-f (fx- k 1)))
+    (t nil)))
+
+;; Runs k iterations of FFI Transformer Decode B=1 step using pre-allocated buffers failing closed.
+(def- loop-f-decode! ((f int) (fp int) (fx-h int) (x int) (fgid i64) (fou int) (out-f int) (onb int) (k i64)) -> bool (!io !ffi)
+  (cond
+    ((fx<= k 0) t)
+    ((and (chk! fp (fx= (ffi-upload-direct f fx-h x 2048) 0) "f dec up")
+          (chk! fp (fx= (ffi-cg-launch-fast f fgid) 0) "f dec launch")
+          (chk! fp (and (fx= (ffi-download f fou out-f 2048 onb) 0)
+                        (fx= (ffi-read-i64-fx onb 0) 2048)) "f dec dl"))
+     (loop-f-decode! f fp fx-h x fgid fou out-f onb (fx- k 1)))
+    (t nil)))
+
+;; Alternating 7-round timing loop for Transformer Decode B=1 (pre-built 0x03 daemon SHM frames + pre-allocated FFI buffers).
+(def- rounds-decode! ((shm-h i64) (f int) (fp int) (d-step-f str) (dl-f str)
+                      (fx-h int) (x int) (fgid i64) (fou int) (out-f int) (onb int)
+                      (r i64) (ds (list f64)) (fs (list f64))) -> (pair f64 f64) (!io !net !try !ffi)
+  (cond
+    ((fx>= r 7) (cons (median-f64 ds) (median-f64 fs)))
+    ((fx= (fxand r 1) 0)
+     (let* ((t0 (sys-time-ns)) (_1 (loop-d-decode! shm-h fp d-step-f dl-f 300)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 300000.0))
+            (t1 (sys-time-ns)) (_2 (loop-f-decode! f fp fx-h x fgid fou out-f onb 300)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 300000.0)))
+       (rounds-decode! shm-h f fp d-step-f dl-f fx-h x fgid fou out-f onb (fx+ r 1) (cons du ds) (cons fu fs))))
+    (t
+     (let* ((t1 (sys-time-ns)) (_2 (loop-f-decode! f fp fx-h x fgid fou out-f onb 300)) (fu (f64/ (f64 (fx- (sys-time-ns) t1)) 300000.0))
+            (t0 (sys-time-ns)) (_1 (loop-d-decode! shm-h fp d-step-f dl-f 300)) (du (f64/ (f64 (fx- (sys-time-ns) t0)) 300000.0)))
+       (rounds-decode! shm-h f fp d-step-f dl-f fx-h x fgid fou out-f onb (fx+ r 1) (cons du ds) (cons fu fs))))))
+
+;; Benchmark row 5: B=1 Transformer Decode Step (H=512, Hq=8, D=64, Sk=64, FFN=1024, bit-exact oracle + medians).
+(def- bench-transformer-decode! ((d rt/RtSession) (f int) (fp int)) -> bool (!io !fs !fs-ro !net !try !ffi)
+  (let* ((f0 (fails fp))
+         (x (alloc! 512 4)) (wq (alloc! 262144 4)) (kc (alloc! 32768 4)) (vc (alloc! 32768 4))
+         (wo (alloc! 262144 4)) (w1 (alloc! 524288 4)) (b1 (alloc! 1024 4)) (w2 (alloc! 524288 4))
+         (out-f (alloc! 512 4)) (onb (alloc! 1 8)) (gp (alloc! 1 4)))
+    (fill-f32-det! x 0 512 41 0.5) (fill-f32-det! wq 0 262144 42 0.1)
+    (fill-f32-det! kc 0 32768 43 0.2) (fill-f32-det! vc 0 32768 44 0.2)
+    (fill-f32-det! wo 0 262144 45 0.1) (fill-f32-det! w1 0 524288 46 0.1)
+    (fill-f32-det! b1 0 1024 47 0.05) (fill-f32-det! w2 0 524288 48 0.1)
+    (rt-ok! fp "d FA2 prep" (rt/rt-rpc d "FLASH_ATTN_PREPARE") "")
+    (ffi-cmd-ok! f fp "FLASH_ATTN_PREPARE")
+    (let* ((x-s (ffi-read-str x 2048))
+           (dx (d-up! d fp 'f32 512 x 2048)) (dwq (d-up! d fp 'f32 262144 wq 1048576))
+           (dkc (d-up! d fp 'f32 32768 kc 131072)) (dvc (d-up! d fp 'f32 32768 vc 131072))
+           (dwo (d-up! d fp 'f32 262144 wo 1048576)) (dw1 (d-up! d fp 'f32 524288 w1 2097152))
+           (db1 (d-up! d fp 'f32 1024 b1 4096)) (dw2 (d-up! d fp 'f32 524288 w2 2097152))
+           (dq (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 512" "a") 0))
+           (dao (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 512" "a") 0))
+           (dlse (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 8" "a") 0))
+           (dpr (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 512" "a") 0))
+           (df1 (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 1024" "a") 0))
+           (df2 (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 1024" "a") 0))
+           (dou (rt-ok! fp "da" (rt/rt-rpc-i64 d "ALLOC f32 512" "a") 0))
+           (_d1 (rt-ok! fp "d dec cgb" (rt/rt-rpc d "CGRAPH_BEGIN") ""))
+           (_d2 (rt-ok! fp "d dec em" (rt/rt-rpc d (cat "EXT_MULTI " (decode-ops-str dx dwq dkc dvc dwo dw1 db1 dw2 dq dao dlse dpr df1 df2 dou))) ""))
+           (dgid (rt-ok! fp "d dec cge" (rt/rt-rpc-i64 d "CGRAPH_END" "cge") 0))
+           (fhs (f-up-multi! f fp (list (list 0 x 512) (list 0 wq 262144) (list 0 kc 32768) (list 0 vc 32768)
+                                        (list 0 wo 262144) (list 0 w1 524288) (list 0 b1 1024) (list 0 w2 524288)) "f dec up"))
+           (fx-h (nth 0 fhs))
+           (fq (ffi-cmd-u64! f fp "ALLOC f32 512")) (fao (ffi-cmd-u64! f fp "ALLOC f32 512"))
+           (flse (ffi-cmd-u64! f fp "ALLOC f32 8")) (fpr (ffi-cmd-u64! f fp "ALLOC f32 512"))
+           (ff1 (ffi-cmd-u64! f fp "ALLOC f32 1024")) (ff2 (ffi-cmd-u64! f fp "ALLOC f32 1024"))
+           (fou (ffi-cmd-u64! f fp "ALLOC f32 512"))
+           (_f1 (chk! fp (fx= (ffi-cg-begin f) 0) "f dec cgb"))
+           (fem (ext-multi-str! f (decode-ops-str fx-h (nth 1 fhs) (nth 2 fhs) (nth 3 fhs) (nth 4 fhs) (nth 5 fhs) (nth 6 fhs) (nth 7 fhs) fq fao flse fpr ff1 ff2 fou)))
+           (_f2 (chk! fp (and (fx= (car fem) 0) (fx= (cdr fem) 6)) "f dec ext_multi == 6"))
+           (_f3 (chk! fp (and (fx= (ffi-cg-end f gp) 0) (fx> (ffi-read-i32 gp 0) 0)) "f dec cge"))
+           (fgid (ffi-read-i32 gp 0))
+           (d-step-f (shm-bulk1-run-frame 0 512 dx x-s (cat "V1 1 CGRAPH_RUN " (str dgid) " 0 1")))
+           (dl-f (shm-download-frame dou))
+           (shm-h (rt/rtsession-shm-handle d)))
+      (shm-exact-ok! shm-h fp d-step-f "OK 1" "d dec oracle bulk+run")
+      (let* ((od (d-dl-exact! d fp dou 2048))
+             (_fu (chk! fp (fx= (ffi-upload-direct f fx-h x 2048) 0) "f dec oracle up"))
+             (_fl (chk! fp (fx= (ffi-cg-launch-fast f fgid) 0) "f dec oracle launch"))
+             (of (f-dl-exact! f fp fou 2048)))
+        (chk! fp (equal od of) "bench decode B=1 bit-exact oracle")
+        (if (fx= (fails fp) f0)
+          (progn
+            (loop-d-decode! shm-h fp d-step-f dl-f 20)
+            (loop-f-decode! f fp fx-h x fgid fou out-f onb 20)
+            (let ((md (rounds-decode! shm-h f fp d-step-f dl-f fx-h x fgid fou out-f onb 0 nil nil)))
+              (if (fx= (fails fp) f0)
+                (let ((dm (car md)) (fm (cdr md)))
+                  (print (cat "[BENCH-ROW] transformer_decode_B1 daemon_us=" (s/fmt-f64-2 dm)
+                              " ffi_us=" (s/fmt-f64-2 fm)
+                              " speedup=" (s/fmt-f64-2 (f64/ dm (if (f64> fm 1.0e-6) fm 1.0e-6)))
+                              "x bit_exact=1 (note: daemon 0x03 bulk+run frame pre-built; shm-ring-call allocates reply str)")))
+                nil)))
+          nil))
+      (rt/rt-rpc d (cat "CGRAPH_FREE " (str dgid)))
+      (d-free-all! d (list dx dwq dkc dvc dwo dw1 db1 dw2 dq dao dlse dpr df1 df2 dou))
+      (chk! fp (fx= (ffi-cg-free f fgid) 0) "f dec cgf")
+      (f-free-all! f fp fhs) (f-free-all! f fp (list fq fao flse fpr ff1 ff2 fou)))
+    (c-free x) (c-free wq) (c-free kc) (c-free vc) (c-free wo) (c-free w1) (c-free b1) (c-free w2)
+    (c-free out-f) (c-free onb) (c-free gp) t))
+
+;; Mode 4 driver: All 5 interleaved Daemon (active SHM SPSC) vs In-Process FFI GPU benchmarks.
+(def- run-bench! ((fp int) (daemon-bin str)) -> i64 (!io !fs !fs-ro !net !exec !try !ffi)
+  (print "[BENCH] Running Interleaved Daemon (POSIX SHM SPSC) vs In-Process Zero-IPC FFI on GPU 0...")
+  (c-setenv "ALIEN_ML_PLAN_CGRAPH" "1" 1)
+  (let* ((dr (rt/rt-start daemon-bin "cuda"))
+         (f (ffi-gpu-create "cuda" 0 0)))
+    (chk! fp (and (eq (car dr) 'ok) (not (= f 0)) (fx= (ffi-gpu-is-cuda f) 1)) "bench start CUDA")
+    (if (fx> (fails fp) 0)
+      (progn (if (eq (car dr) 'ok) (rt/rt-stop (cdr dr)) nil) (if (not (= f 0)) (ffi-destroy f) nil) 1)
+      (let ((d (cdr dr)))
+        (if (not (require-daemon-shm! d fp))
+          (progn (ffi-destroy f) (rt/rt-stop d) 1)
+          (progn
+            (bench-ping-and-sync! d f fp)
+            (bench-cgraph-async! d f fp)
+            (bench-recsys-one! d f fp 1)
+            (bench-recsys-one! d f fp 8)
+            (bench-recsys-one! d f fp 32)
+            (bench-recsys-one! d f fp 64)
+            (bench-transformer-decode! d f fp)
+            (chk! fp (fx= (active-handles! f) 0) "bench final active_handles == 0")
+            (chk! fp (fx= (ffi-destroy f) 0) "bench destroy FFI")
+            (rt/rt-stop d)
+            (print (cat "[BENCH] Complete: fails=" (str (fails fp))))
+            (if (fx= (fails fp) 0) 0 1)))))))
+
+;; CLI dispatch: --hostile [--cpu] | --tsan [--cuda] | --aba-mock <log> | --parity <daemon> | --bench <daemon>.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try !ffi)
+  (let* ((av (sys-argv))
+         (a1 (if (and (pairp av) (pairp (cdr av))) (car (cdr av)) ""))
+         (a2 (if (and (pairp av) (pairp (cdr av)) (pairp (cdr (cdr av)))) (car (cdr (cdr av))) ""))
+         (fp (alloc! 1 8))
+         (rc (cond
+               ((equal a1 "--hostile") (run-hostile-probes! fp (not (equal a2 "--cpu"))))
+               ((equal a1 "--tsan") (run-tsan-stress! fp (equal a2 "--cuda")))
+               ((and (equal a1 "--aba-mock") (fx> (len a2) 0)) (run-aba-mock! fp a2))
+               ((and (equal a1 "--parity") (fx> (len a2) 0)) (run-parity! fp a2))
+               ((and (equal a1 "--bench") (fx> (len a2) 0)) (run-bench! fp a2))
+               (t (print-err (cat "Unknown or incomplete mode: " a1)) 2))))
+    (c-free fp)
+    rc))

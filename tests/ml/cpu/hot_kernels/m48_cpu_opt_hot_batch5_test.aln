@@ -1,0 +1,563 @@
+;;; tests/ml/cpu/hot_kernels/m48_cpu_opt_hot_batch5_test.aln -- Wave 10C / Batch 5 CPU @opt-hot & Big-O verification suite.
+;;; Locks in exact active target-function sets and 0 target fallbacks across 78 ;; @opt-hot kernels in 10 lib/ml/ modules,
+;;; plus bit-exact parity, edge-case, error-precedence, scaling, and isolated TMPDIR 0-leak checks.
+;;;
+;;; Run:
+;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m48_cpu_opt_hot_batch5_test.aln --run main
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import ml.bpe :as bpe)
+(import ml.data :as dt)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.eval_recsys :as ev)
+(import ml.gguf :as gg)
+(import ml.parquet :as pq)
+(import ml.quant :as q)
+(import ml.safetensors :as st)
+(import ml.ensemble_recsys :as ens)
+(import ml.ptx_parse :as pp)
+(import ml.gpu_ir :as ir)
+(import ml.ptx_opt :as opt)
+
+;; Fails with a clear diagnostic when cond-val is false.
+(def- chk ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M48_BATCH5_FAIL: " label))))
+
+;; True when needle appears inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Absolute f64 difference.
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when xa-try result r is an error whose message contains needle.
+(def- try-err-p ((r any) (needle str)) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
+
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 78 ;; @opt-hot Batch 5 kernels.
+(def- opt-hot-specs () -> (list any)
+  (list (vec "lib/ml/bpe.aln"
+             (list "ml.bpe/fill-nexts" "ml.bpe/fill-prevs" "ml.bpe/hp1-sift-down" "ml.bpe/hp1-sift-up"
+                   "ml.bpe/hp2-sift-down" "ml.bpe/hp2-sift-up" "ml.bpe/tr-fill-toks")
+             t)
+        (vec "lib/ml/data.aln"
+             (list "ml.data/decode-f32-loop" "ml.data/decode-f64-loop" "ml.data/decode-i32-loop"
+                   "ml.data/decode-i64-loop" "ml.data/encode-f32-loop" "ml.data/encode-f64-loop"
+                   "ml.data/encode-i32-loop" "ml.data/encode-i64-loop" "ml.data/read-csr-offsets")
+             t)
+        (vec "lib/ml/eval_recsys.aln"
+             (list "ml.eval_recsys/any-nan-loop" "ml.eval_recsys/apply-platt-loop" "ml.eval_recsys/bce-stats-loop"
+                   "ml.eval_recsys/bias-grad-hess-loop" "ml.eval_recsys/boot-one-rep" "ml.eval_recsys/copy-i64-run"
+                   "ml.eval_recsys/ece-fill-loop" "ml.eval_recsys/ece-sum-loop" "ml.eval_recsys/ins-sort-f64-idx"
+                   "ml.eval_recsys/iota-loop" "ml.eval_recsys/json-first-special" "ml.eval_recsys/merge-run"
+                   "ml.eval_recsys/platt-loss-only" "ml.eval_recsys/prev-loop" "ml.eval_recsys/qsel-part"
+                   "ml.eval_recsys/scores-check-sorted" "ml.eval_recsys/stream-count-loop"
+                   "ml.eval_recsys/stream-gather-loop" "ml.eval_recsys/stream-prefix-loop"
+                   "ml.eval_recsys/stream-scatter-loop")
+             t)
+        (vec "lib/ml/gguf.aln"
+             (list "ml.gguf/check-spans-disjoint" "ml.gguf/dims-numel" "ml.gguf/enc-dims!"
+                   "ml.gguf/path-bytes-safe-p" "ml.gguf/perm-rows-fill" "ml.gguf/push-zeros!")
+             nil)
+        (vec "lib/ml/parquet.aln" (list "ml.parquet/len-le-p" "ml.parquet/prep-args!") t)
+        (vec "lib/ml/quant.aln"
+             (list "ml.quant/mode-compatible-p" "ml.quant/quant-packed-extents" "ml.quant/quant-run-mode")
+             t)
+        (vec "lib/ml/safetensors.aln"
+             (list "ml.safetensors/dec-len" "ml.safetensors/esc-chunks" "ml.safetensors/esc-first-special"
+                   "ml.safetensors/esc-len" "ml.safetensors/pct-decode-chunks" "ml.safetensors/pct-first-special")
+             t)
+        (vec "lib/ml/ensemble_recsys.aln"
+             (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
+                   "ml.ensemble_recsys/blend-add-model")
+             t)
+        (vec "lib/ml/ptx_parse.aln"
+             (list "ml.ptx_parse/find-comment-end" "ml.ptx_parse/parse-u64-bin-loop"
+                   "ml.ptx_parse/parse-u64-dec-loop" "ml.ptx_parse/parse-u64-hex-loop"
+                   "ml.ptx_parse/parse-u64-oct-loop" "ml.ptx_parse/parse-uint-loop"
+                   "ml.ptx_parse/rev-list-to-vec-loop" "ml.ptx_parse/scan-non-ws" "ml.ptx_parse/skip-ws-fwd"
+                   "ml.ptx_parse/skip-ws-rev" "ml.ptx_parse/split-args-strict-loop"
+                   "ml.ptx_parse/split-lines-loop" "ml.ptx_parse/valid-label-cont-loop")
+             t)
+        (vec "lib/ml/ptx_opt.aln"
+             (list "ml.ptx_opt/dsu-compress-path" "ml.ptx_opt/dsu-find-root" "ml.ptx_opt/dsu-merge-loop"
+                   "ml.ptx_opt/fill-deltas" "ml.ptx_opt/init-dsu" "ml.ptx_opt/push-rev"
+                   "ml.ptx_opt/skip-digits-rev" "ml.ptx_opt/split-last" "ml.ptx_opt/sweep-max-live")
+             t)))
+
+;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
+(def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)
+  (if (null specs) (reverse acc)
+    (let* ((m (at (car specs) 0))
+           (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
+                       "--fail-on-opt-fallback" "--json")))
+      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 120) acc)))))
+
+;; True when string s appears in JSON-decoded string vector v[i..n).
+(def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((equal (at v i) s) t) (t (vec-has-str-p s v (fx+ i 1) n))))
+
+;; True when every expected name in exp appears in JSON-decoded vector tgts.
+(def- exp-in-vec-p ((exp (list str)) (tgts any) (n i64)) -> bool
+  (cond ((null exp) t) ((vec-has-str-p (car exp) tgts 0 n) (exp-in-vec-p (cdr exp) tgts n)) (t nil)))
+
+;; True when every element of JSON-decoded vector tgts[i..n) appears in expected list exp.
+(def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
+  (cond ((fx>= i n) t) ((member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp)) (t nil)))
+
+;; True when every entry of JSON target_status[i..n) reports status == "active".
+(def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) t) ((equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n)) (t nil)))
+
+;; Verifies subprocess rc==0, valid JSON, exact active target set & count, and target_bailout_count==0.
+(def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io
+  (if (or (null specs) (null res)) tot
+    (let* ((sp (car specs)) (m (at sp 0)) (exp-t (at sp 1)) (zero-all (at sp 2))
+           (r (car res)) (rc (at r 1)) (out (at r 2)) (err (at r 3)) (dec (j/decode out)))
+      (chk (cat m " --fail-on-opt-fallback rc=" (str rc) " err=" err) (fx= rc 0))
+      (chk (cat m " valid json") (and (pairp dec) (eq (car dec) 'ok)))
+      (let* ((on (get (cdr dec) "opt_notes")) (tb (get on "target_bailout_count"))
+             (bcnt (get on "bailout_count")) (tgts (get on "targets")) (nt (len tgts))
+             (ts (get on "target_status")) (nts (len ts)))
+        (chk (cat m " target_bailout_count=0") (fx= tb 0))
+        (chk (cat m " exact target count") (fx= nt (len exp-t)))
+        (chk (cat m " exact target_status count") (fx= nts nt))
+        (chk (cat m " all target_status active") (all-active-status-p ts 0 nts))
+        (chk (cat m " exact target names (exp<=got)") (exp-in-vec-p exp-t tgts nt))
+        (chk (cat m " exact target names (got<=exp)") (vec-in-exp-p tgts 0 nt exp-t))
+        (if zero-all (chk (cat m " standalone bailout_count=0") (fx= bcnt 0)) t)
+        (print (cat "  [PASS] @opt-hot gate: " m " -> " (str nt) " active targets, 0 fallbacks"))
+        (check-opt-results (cdr specs) (cdr res) (fx+ tot nt))))))
+
+;; Tests ml.bpe train/encode/decode roundtrip on empty, singleton, special tokens, and large corpus.
+(def- test-bpe () -> bool !io
+  (let* ((corp (s/repeat "abracadabra banana bandanna <|endoftext|> 0123456789 " 120))
+         (tok (bpe/bpe-train corp 40))
+         (e0 (bpe/bpe-encode tok ""))
+         (e1 (bpe/bpe-encode tok "x"))
+         (e2 (bpe/bpe-encode tok corp)))
+    (chk "bpe empty encode" (null e0))
+    (chk "bpe empty decode" (equal (bpe/bpe-decode tok e0) ""))
+    (chk "bpe singleton roundtrip" (equal (bpe/bpe-decode tok e1) "x"))
+    (chk "bpe large corpus roundtrip" (equal (bpe/bpe-decode tok e2) corp))
+    (chk "bpe compresses corpus" (fx< (length e2) (len corp)))
+    (print "  [PASS] ml.bpe parity & scaling")
+    t))
+
+;; Builds deterministic f64 list of length n for tensor/shard tests.
+(def- mk-f64-list ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (mk-f64-list (fx+ i 1) n (cons (f64* 0.25 (f64 (fx- (fxmod (fx* i 13) 41) 20))) acc))))
+
+;; Builds deterministic i64 list of length n for tensor/shard tests.
+(def- mk-i64-list ((i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (mk-i64-list (fx+ i 1) n (cons (fx- (fxmod (fx* i 29) 500) 250) acc))))
+
+;; Builds CSR offsets [0, 2, 4, ..., 2*nr].
+(def- mk-csr-offs ((i i64) (nr i64) (acc (list i64))) -> (list i64)
+  (if (fx> i nr) (reverse acc) (mk-csr-offs (fx+ i 1) nr (cons (fx* i 2) acc))))
+
+;; Tests ml.data ALNDATA1 write/open/read roundtrip, edge floats, error checks, and 0-leak temp dir.
+(def- test-data () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((tmp-ref (vec ""))
+         (ok-p
+           (sh/with-temp-dir "m48_data"
+             (lambda (td)
+               (vec-set tmp-ref 0 td)
+               (let* ((p (sh/path-join td "shard.alndata"))
+                      (badp (sh/path-join td "bad.alndata"))
+                      (nr 64)
+                      (edge-f (list -0.0 0.0 (f64/ 1.0 0.0) (f64/ -1.0 0.0) (f64/ 0.0 0.0) 1.5 -2.25 42.0))
+                      (tf32 (ten/tensor-from-f32-list (list nr 2) (mk-f64-list 0 (fx* nr 2) nil)))
+                      (tf64 (ten/tensor-from-f64-list (list nr 2) (append edge-f (mk-f64-list 0 (fx- (fx* nr 2) 8) nil))))
+                      (ti32 (ten/tensor-from-i32-list (list nr) (mk-i64-list 0 nr nil)))
+                      (ti64 (ten/tensor-from-i64-list (list nr) (mk-i64-list 0 nr nil)))
+                      (bag (rec/make-csrbag nr (ten/tensor-from-i64-list (list (fx* nr 2)) (mk-i64-list 0 (fx* nr 2) nil))
+                                            (ten/tensor-from-i64-list (list (fx+ nr 1)) (mk-csr-offs 0 nr nil))
+                                            (ten/tensor-from-f32-list (list (fx* nr 2)) (mk-f64-list 0 (fx* nr 2) nil))))
+                      (dm (put (put (put (put (make-map) "f32" tf32) "f64" tf64) "i32" ti32) "i64" ti64))
+                      (wr (dt/alndata-write-shard p nr dm (put (make-map) "jag" bag)))
+                      (_ (chk "data write ok" (eq (car wr) 'ok)))
+                      (op (dt/alndata-open p))
+                      (_ (chk "data open ok" (eq (car op) 'ok)))
+                      (sh (cdr op))
+                      (rf32 (dt/alndata-read-dense-batch sh "f32" 8 16))
+                      (rf64 (dt/alndata-read-dense-batch sh "f64" 0 4))
+                      (ri32 (dt/alndata-read-dense-batch sh "i32" 0 nr))
+                      (ri64 (dt/alndata-read-dense-batch sh "i64" 0 nr))
+                      (rjag (dt/alndata-read-jagged-batch sh "jag" 4 12))
+                      (oob (dt/alndata-read-dense-batch sh "f32" 60 70))
+                      (_bw (write-file badp "BADMAGIC00000000"))
+                      (bad-op (dt/alndata-open badp))
+                      (f64-vals (ten/tensor-to-list (cdr rf64))))
+                 (chk "data f32 read ok" (and (eq (car rf32) 'ok) (fx= (ten/tensor-numel (cdr rf32)) 16)))
+                 (chk "data f64 -0.0 bits" (u64= (f64->bits (nth 0 f64-vals)) (f64->bits -0.0)))
+                 (chk "data f64 +Inf" (f64= (nth 2 f64-vals) (f64/ 1.0 0.0)))
+                 (chk "data f64 -Inf" (f64= (nth 3 f64-vals) (f64/ -1.0 0.0)))
+                 (chk "data f64 NaN" (not (f64= (nth 4 f64-vals) (nth 4 f64-vals))))
+                 (chk "data i32 parity" (equal (ten/tensor-to-list (cdr ri32)) (mk-i64-list 0 nr nil)))
+                 (chk "data i64 parity" (equal (ten/tensor-to-list (cdr ri64)) (mk-i64-list 0 nr nil)))
+                 (chk "data jagged numel" (and (eq (car rjag) 'ok) (fx= (ten/tensor-numel (rec/csrbag-values (cdr rjag))) 16)))
+                 (chk "data oob reject" (eq (car oob) 'err))
+                 (chk "data bad magic reject" (and (eq (car bad-op) 'err) (has-sub (str (cdr bad-op)) "invalid magic")))
+                 t)))))
+    (chk "data temp-dir ok" ok-p)
+    (chk "data temp-dir cleaned (0 leak)" (not (sh/exists-p (at tmp-ref 0))))
+    (print "  [PASS] ml.data roundtrip, edge floats & 0-leak TMPDIR")
+    t))
+
+;; Exact O(N^2) brute-force Mann-Whitney ROC-AUC reference oracle for small-N differential checks.
+(def- brute-auc-inner ((s f64-vec) (y f64-vec) (w f64-vec) (i i64) (j i64) (n i64) (c f64) (d f64)) -> (pair f64 f64)
+  (cond
+    ((fx>= j n) (cons c d))
+    ((f64> (f64-vec-ref y j) 0.5) (brute-auc-inner s y w i (fx+ j 1) n c d))
+    (t
+     (let* ((si (f64-vec-ref s i)) (sj (f64-vec-ref s j))
+            (ww (f64* (f64-vec-ref w i) (f64-vec-ref w j)))
+            (add (cond ((f64> si sj) ww) ((f64= si sj) (f64* 0.5 ww)) (t 0.0))))
+       (brute-auc-inner s y w i (fx+ j 1) n (f64+ c add) (f64+ d ww))))))
+
+;; Outer loop of O(N^2) brute-force Mann-Whitney ROC-AUC reference oracle.
+(def- brute-auc ((s f64-vec) (y f64-vec) (w f64-vec) (i i64) (n i64) (c f64) (d f64)) -> f64
+  (cond
+    ((fx>= i n) (f64/ c d))
+    ((f64> (f64-vec-ref y i) 0.5)
+     (let ((r (brute-auc-inner s y w i 0 n c d))) (brute-auc s y w (fx+ i 1) n (car r) (cdr r))))
+    (t (brute-auc s y w (fx+ i 1) n c d))))
+
+;; Fills deterministic f64-vec scores for eval/ensemble scaling checks.
+(def- fill-scores ((v !f64-vec) (i i64) (n i64) (k i64)) -> f64-vec
+  (if (fx>= i n) v
+    (fill-scores (f64-vec-set v i (f64* 0.05 (f64 (fx- (fxmod (fx+ (fx* i (fx+ 11 (fx* k 7))) (fx* k 19)) 81) 40))))
+      (fx+ i 1) n k)))
+
+;; Fills deterministic binary f64-vec labels.
+(def- fill-labels ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-labels (f64-vec-set v i (if (fx= (fxmod (fx* i 13) 4) 0) 1.0 0.0)) (fx+ i 1) n)))
+
+;; Fills deterministic positive f64-vec weights.
+(def- fill-weights ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-weights (f64-vec-set v i (f64+ 0.5 (f64* 0.1 (f64 (fxmod i 9))))) (fx+ i 1) n)))
+
+;; Fills deterministic i64-vec group/window ids including negative signed 64-bit keys when neg-p is true.
+(def- fill-ids ((v !i64-vec) (i i64) (n i64) (m i64) (neg-p bool)) -> i64-vec
+  (if (fx>= i n) v
+    (let* ((raw (fxmod (fx* i 37) m))
+           (val (if (and neg-p (fx= (fxmod raw 2) 1)) (fx- -1000000000000 raw) raw)))
+      (fill-ids (i64-vec-set v i val) (fx+ i 1) n m neg-p))))
+
+;; Fills ascending f64-vec scores for zero-alloc sorted fast-path checks.
+(def- fill-sorted ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v (fill-sorted (f64-vec-set v i (f64* 0.01 (f64 i))) (fx+ i 1) n)))
+
+;; Fills tightly clustered scores (1.0 + tiny eps) differing only in low mantissa bits to test precision ordering.
+(def- fill-same-hi32 ((v !f64-vec) (i i64) (n i64)) -> f64-vec
+  (if (fx>= i n) v
+    (let ((eps (f64* 1e-13 (f64 (fxmod (fx* (fx+ i 3) 29) 97)))))
+      (fill-same-hi32 (f64-vec-set v i (f64+ 1.0 eps)) (fx+ i 1) n))))
+
+;; Tests ml.eval_recsys ping-pong threaded mergesort AUC parity vs O(N^2) oracle, sorted fast path, tight mantissas, edge floats, streaming NE & JSON.
+(def- test-eval-recsys () -> bool (!io !try)
+  (let* ((es (f64-vec-from-list (list (f64/ -1.0 0.0) -2.0 -0.0 0.0 0.0 1.5 (f64/ 1.0 0.0) -2.0)))
+         (ey (f64-vec-from-list (list 0.0 0.0 1.0 0.0 1.0 1.0 1.0 1.0)))
+         (ew (f64-vec-from-list (list 1.0 2.0 1.5 0.5 2.5 1.0 3.0 0.5)))
+         (auc-edge (ev/weighted-roc-auc es ey ew))
+         (auc-ref (brute-auc es ey ew 0 8 0.0 0.0))
+         (nan-s (f64-vec-from-list (list 0.1 (f64/ 0.0 0.0) 0.5)))
+         (nan-y (f64-vec-from-list (list 0.0 1.0 1.0)))
+         (nan-w (f64-vec-from-list (list 1.0 1.0 1.0)))
+         (n 2048)
+         (ls (fill-scores (f64-vec-make n 0.0) 0 n 0)) (ly (fill-labels (f64-vec-make n 0.0) 0 n))
+         (lw (fill-weights (f64-vec-make n 0.0) 0 n)) (wids (fill-ids (i64-vec-make n 0) 0 n 8 nil))
+         (ss (fill-sorted (f64-vec-make n 0.0) 0 n))
+         (hs (fill-same-hi32 (f64-vec-make 128 0.0) 0 128))
+         (hy (fill-labels (f64-vec-make 128 0.0) 0 128)) (hw (fill-weights (f64-vec-make 128 0.0) 0 128))
+         (auc-hi (ev/weighted-roc-auc hs hy hw))
+         (auc-hi-ref (brute-auc hs hy hw 0 128 0.0 0.0))
+         (st (ev/eval-streaming-windowed-ne ls ly lw wids 8 0.25 1e-3))
+         (js (ev/streaming-cal-summary-json "k\"a\\b\nc\td" st))
+         (dec (j/decode js))
+         (neg-w (xa-try (lambda () (ev/weighted-roc-auc es ey (f64-vec-from-list (list 1.0 -1.0 1.0 1.0 1.0 1.0 1.0 1.0)))))))
+    (chk "eval edge AUC matches brute oracle" (f64< (abs-f64 (f64- auc-edge auc-ref)) 1e-12))
+    (chk "eval tight-mantissa AUC matches brute oracle" (f64< (abs-f64 (f64- auc-hi auc-hi-ref)) 1e-12))
+    (chk "eval sorted fast path AUC in [0,1]"
+         (let ((a (ev/weighted-roc-auc ss ly lw))) (and (f64= a a) (not (f64< a 0.0)) (not (f64> a 1.0)))))
+    (chk "eval NaN score -> NaN AUC" (not (f64= (ev/weighted-roc-auc nan-s nan-y nan-w) (ev/weighted-roc-auc nan-s nan-y nan-w))))
+    (chk "eval neg weight error" (try-err-p neg-w "weight"))
+    (chk "eval large-N AUC in [0,1]"
+         (let ((a (ev/weighted-roc-auc ls ly lw))) (and (f64= a a) (not (f64< a 0.0)) (not (f64> a 1.0)))))
+    (chk "eval streaming JSON valid" (and (pairp dec) (eq (car dec) 'ok)))
+    (chk "eval streaming JSON escaped" (and (has-sub js "\\\"") (has-sub js "\\\\") (has-sub js "\\n") (has-sub js "\\t")))
+    (print "  [PASS] ml.eval_recsys ping-pong mergesort AUC oracle parity, sorted path & JSON")
+    t))
+
+;; Tests ml.gguf encode/parse roundtrip, large bulk alignment, >64 MiB error precedence, and diagnostics.
+(def- test-gguf () -> bool (!io !try)
+  (let* ((kvs (list (cons "general.architecture" "llama") (cons "general.alignment" 64)
+                    (cons "meta.i64" -42) (cons "meta.f64" 1.25) (cons "meta.u32" 12345)))
+         (p0 (s/repeat "ABCD" 16))
+         (p1 (s/repeat "WXYZ" 5))
+         (ts (list (list "t0" 0 (list 16) p0) (list "t1" 0 (list 5) p1)))
+         (img (gg/gguf-encode kvs ts))
+         (g (gg/gguf-parse "m48.gguf" img (len img)))
+         (img1m (gg/gguf-encode (list (cons "general.alignment" 1048576)) (list (list "t0" 0 (list 16) p0))))
+         (g1m (gg/gguf-parse "m48_1m.gguf" img1m (len img1m)))
+         (big36 (s/repeat (s/repeat "A" 1024) 36864))
+         (ovf-dup (xa-try (lambda () (gg/gguf-encode (list (cons "k1" big36) (cons "k2" big36) (cons "k1" 1)) nil))))
+         (ovf-kv-nl (xa-try (lambda () (gg/gguf-encode (list (cons "k1" big36) (cons "k2" big36)) nil))))
+         (big64m (s/repeat (s/repeat "B" 1024) 65535))
+         (ovf-align (xa-try (lambda () (gg/gguf-encode (list (cons "k1" big64m) (cons "general.alignment" 3)) nil))))
+         (nm-ovf (cat (s/repeat (s/repeat "T" 1024) 65535) (s/repeat "U" 1000)))
+         (p4 (s/repeat "A" 16))
+         (ovf-trec (xa-try (lambda () (gg/gguf-encode nil (list (list nm-ovf 0 (list 4) p4)
+                                                                (list "x" 0 (list 4) p4)
+                                                                (list "x" 0 (list 4) p4))))))
+         (ovf-tagg (xa-try (lambda () (gg/gguf-encode nil (list (list big36 0 (list 4) p4)
+                                                                (list (cat "Z" big36) 0 (list 4) p4)
+                                                                (list "x" 0 (list 4) p4)
+                                                                (list "x" 0 (list 4) p4))))))
+         (dup-k (xa-try (lambda () (gg/gguf-encode (list (cons "a" 1) (cons "a" 2)) nil))))
+         (bad-v (xa-try (lambda () (gg/gguf-encode (list (cons "meta.bool" t)) nil))))
+         (dup-t (xa-try (lambda () (gg/gguf-encode nil (list (list "x" 0 (list 4) p4) (list "x" 0 (list 4) p4))))))
+         (bad-m (xa-try (lambda () (gg/gguf-parse "bad.gguf" "NOPE00000000000000000000" 24))))
+         (exp-big "String length limit exceeded (limit 67108864 bytes)\n"))
+    (chk "gguf version 3" (fx= (gg/gguffile-version g) 3))
+    (chk "gguf t0 aligned 64" (fx= (fxmod (gg/gguftensor-offset (get (gg/gguffile-tensors g) "t0")) 64) 0))
+    (chk "gguf t1 aligned 64" (fx= (fxmod (gg/gguftensor-offset (get (gg/gguffile-tensors g) "t1")) 64) 0))
+    (chk "gguf 1MiB bulk pad aligned" (fx= (gg/gguftensor-offset (get (gg/gguffile-tensors g1m) "t0")) 1048576))
+    (chk "gguf >64MiB dup-key precedes str limit" (try-err-p ovf-dup "duplicate metadata key k1"))
+    (chk "gguf >64MiB kv exact msg+newline" (and (vecp ovf-kv-nl) (eq (at ovf-kv-nl 0) 'err) (equal (str (at ovf-kv-nl 1)) exp-big)))
+    (chk "gguf meta<=64MiB bad-align precedes str limit" (try-err-p ovf-align "bad general.alignment"))
+    (chk "gguf >64MiB single tensor rec precedes dup tensor + exact newline"
+         (and (vecp ovf-trec) (eq (at ovf-trec 0) 'err) (equal (str (at ovf-trec 1)) exp-big)))
+    (chk "gguf >64MiB agg infos dup tensor precedes str limit" (try-err-p ovf-tagg "duplicate tensor name x"))
+    (chk "gguf tensor order" (equal (gg/gguffile-order g) (list "t0" "t1")))
+    (chk "gguf kv int" (fx= (gg/gguf-kv-int g "meta.i64" 0) -42))
+    (chk "gguf kv u32" (fx= (gg/gguf-kv-int g "meta.u32" 0) 12345))
+    (chk "gguf kv f64" (f64= (gg/gguf-kv-f64 g "meta.f64" 0.0) 1.25))
+    (chk "gguf dup kv err" (try-err-p dup-k "duplicate"))
+    (chk "gguf bad kv err" (try-err-p bad-v "unsupported metadata value"))
+    (chk "gguf dup tensor err" (try-err-p dup-t "duplicate"))
+    (chk "gguf bad magic err" (try-err-p bad-m "magic"))
+    (print "  [PASS] ml.gguf encode/parse roundtrip, 1MiB bulk pad & >64MiB error precedence")
+    t))
+
+;; Tests ml.parquet envelope, schema validation, and O(C+P) columnar-plan wire generation (incl. negative f64 u64 bits).
+(def- test-parquet () -> bool !io
+  (let* ((cols (list (pq/make-columnschema "f0" 'f32 nil) (pq/make-columnschema "id0" 'i64 nil)
+                     (pq/make-columnschema "b0" 'bytes nil)))
+         (dp (f64-vec-from-list (list 0.0 -10.0 10.0 1.0 1.0 0.0 1.0 1e-6)))
+         (ps (list (pq/project-raw "f0" "f0_raw")
+                   (pq/make-columnprojection "f0" "f0" 'prep dp (cons 0 0) 0)
+                   (pq/project-mod "id0" "id0_m" 1024)
+                   (pq/project-hash "b0" "b0_h" 'xxh64 (cons 7 11) 4096)))
+         (pl (pq/columnar-plan cols ps))
+         (bad-dup (pq/columnar-plan cols (list (pq/project-raw "f0" "dup") (pq/project-raw "id0" "dup"))))
+         (bad-col (pq/columnar-plan cols (list (pq/project-raw "missing" "x")))))
+    (chk "parquet format valid" (and (pq/columnar-format-valid-p 'parquet) (pq/columnar-format-valid-p 'arrow)
+                                     (not (pq/columnar-format-valid-p 'csv))))
+    (chk "parquet schema valid" (pq/columnar-schema-valid-p cols))
+    (chk "parquet schema NUL reject" (not (pq/columnar-schema-valid-p (list (pq/make-columnschema (cat "a" (bytes-byte 0) "b") 'f32 nil)))))
+    (chk "parquet plan ok" (eq (car pl) 'ok))
+    (chk "parquet dense width 1" (fx= (pq/columnarplan-dense-width (cdr pl)) 1))
+    (chk "parquet prep args wire incl -10.0 u64 bits"
+         (has-sub (pq/columnarplan-args (cdr pl)) "0,prep,0,13845191154443747328,"))
+    (chk "parquet dup alias err" (eq (car bad-dup) 'err))
+    (chk "parquet missing col err" (eq (car bad-col) 'err))
+    (print "  [PASS] ml.parquet schema, plan & exact u64 wire args")
+    t))
+
+;; Tests ml.quant packed extents (fast + big-int paths), mode dispatch, and ggml alignment.
+(def- test-quant () -> bool !io
+  (let* ((q8 (q/make-quantweight 'q8_0 128 256 0 1 2 33280))
+         (q4g (q/make-quantweight 'ggml_q4_0 128 256 32 3 4 18432))
+         (q4g-pad (q/make-quantweight 'ggml_q4_0 33 256 32 3 4 9216))
+         (q4w (q/make-quantweight 'q4_g32 128 256 32 5 6 20480))
+         (qbig (q/make-quantweight 'q8_0 33554432 64 0 7 8 0)))
+    (chk "quant q8 extents" (equal (q/quant-packed-extents q8) (list "u8" 32768 "f32" 128)))
+    (chk "quant ggml_q4_0 extents" (equal (q/quant-packed-extents q4g) (list "u8" 16384 "f16" 1024)))
+    (chk "quant ggml_q4_0 panel pad" (equal (q/quant-packed-extents q4g-pad) (list "u8" 8192 "f16" 512)))
+    (chk "quant q4_g32 extents" (equal (q/quant-packed-extents q4w) (list "u8" 16384 "f32" 1024)))
+    (chk "quant big-int slow path" (equal (q/quant-packed-extents qbig) (list "u8" (* 33554432 64) "f32" 33554432)))
+    (chk "quant run-mode q8_vnni" (eq (q/quant-run-mode 'q8_vnni q8) 'q8_vnni))
+    (chk "quant run-mode fallback" (eq (q/quant-run-mode 'q4_g32 q8) 'q8_0))
+    (print "  [PASS] ml.quant extents & mode dispatch")
+    t))
+
+;; Tests ml.safetensors percent encoder, shape spec, raw image encode/size parity, escapes, errors, and 0-leak write.
+(def- test-safetensors () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((plain "model.layers.0.self_attn.q_proj.weight")
+         (spec "a/b c%d\te\nf")
+         (pe (st/st-pct-encode spec))
+         (pay (s/repeat "ABCD" 8))
+         (ents (list (list "w.\"a\"\tb" "F32" (list 2 4) pay) (list "b0" "I64" (list 4) pay)))
+         (sz (st/st-encoded-size ents))
+         (enc (st/st-encode-raw ents))
+         (bad-meta (st/st-encode-raw (list (list "__metadata__" "F32" (list 8) pay))))
+         (bad-len (st/st-encode-raw (list (list "x" "F32" (list 9) pay))))
+         (tmp-ref (vec ""))
+         (wr-ok (sh/with-temp-dir "m48_st"
+                  (lambda (td)
+                    (vec-set tmp-ref 0 td)
+                    (let* ((p (sh/path-join td "t.safetensors")) (wr (st/st-write-raw! p ents)))
+                      (chk "st write ok" (and (eq (car wr) 'ok) (fx= (cdr wr) (cdr sz))))
+                      t)))))
+    (chk "st pct plain fast path" (equal (st/st-pct-encode plain) plain))
+    (chk "st pct special bytes" (equal pe "a/b%20c%25d%09e%0Af"))
+    (chk "st shape spec" (and (equal (st/st-shape-spec (list 2 4 8)) "2x4x8") (equal (st/st-shape-spec nil) "s")))
+    (chk "st header-json non-int dim parity"
+         (has-sub (st/st-header-json (list (list "bad" "F32" (list 1.5) pay))) "\"shape\":[1.5]"))
+    (chk "st header-json >64MiB exact runtime limit"
+         (let* ((big36 (s/repeat (s/repeat "a" 1024) 36864))
+                (ovf (xa-try (lambda () (st/st-header-json (list (list big36 "U8" (list 1) "x")
+                                                                 (list big36 "U8" (list 1) "x")))))))
+           (and (vecp ovf) (eq (at ovf 0) 'err)
+                (equal (str (at ovf 1)) "String length limit exceeded (limit 67108864 bytes)\n"))))
+    (chk "st size == encode len" (and (eq (car sz) 'ok) (eq (car enc) 'ok) (fx= (len (cdr enc)) (cdr sz))))
+    (chk "st header 8B aligned" (fx= (fxmod (fx+ 8 (bytes-u64-at (cdr enc) 0)) 8) 0))
+    (chk "st __metadata__ reject" (eq (car bad-meta) 'err))
+    (chk "st payload mismatch reject" (eq (car bad-len) 'err))
+    (chk "st write ok & 0-leak" (and wr-ok (not (sh/exists-p (at tmp-ref 0)))))
+    (print "  [PASS] ml.safetensors pct codec, raw encode & 0-leak TMPDIR")
+    t))
+
+;; Tests ml.ensemble_recsys blend, simplex, greedy, group-Platt, signed-key GRC, sibling cal, and CV.
+(def- test-ensemble-recsys () -> bool (!io !try)
+  (let* ((n 1024)
+         (m0 (fill-scores (f64-vec-make n 0.0) 0 n 0))
+         (m1 (fill-scores (f64-vec-make n 0.0) 0 n 1))
+         (m2 (fill-scores (f64-vec-make n 0.0) 0 n 2))
+         (ms (vec m0 m1 m2))
+         (y (fill-labels (f64-vec-make n 0.0) 0 n))
+         (w (fill-weights (f64-vec-make n 0.0) 0 n))
+         (rids (fill-ids (i64-vec-make n 0) 0 n 128 t))
+         (gids (fill-ids (i64-vec-make n 0) 0 n 4 nil))
+         (bf (ens/fit-nonneg-logit-blend ms y w 1e-3 25))
+         (sf (ens/fit-simplex-logit-blend ms y w 1e-3 t 30))
+         (gf (ens/fit-greedy-logit-ensemble ms y w 12))
+         (gf-hi (ens/fit-greedy-logit-ensemble ms y w 600))
+         (gp (ens/fit-group-platt-calibration m0 y w gids 4 1.0 20))
+         (grc (ens/group-residual-correlation m0 y w rids))
+         (sc (ens/fit-group-sibling-calibrator m0 y w rids 1e-2 15))
+         (oof (ens/cv-oof-nonneg-blend ms y w rids 5 1e-3 7))
+         (bad-cv (xa-try (lambda () (ens/cv-oof-nonneg-blend ms y w (i64-vec-make n 1) 5 1e-3 7))))
+         (ps (ens/project-simplex (f64-vec-from-list (list 1000.0 999.5 1000.25 -500.0))))
+         (bad-nan (xa-try (lambda () (ens/project-simplex (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0))))))))
+    (chk "ens nonneg finite NE" (f64= (f64- (ens/blendfit-post-ne bf) (ens/blendfit-post-ne bf)) 0.0))
+    (chk "ens simplex sum==1" (f64< (abs-f64 (f64- (f64+ (f64+ (f64-vec-ref ps 0) (f64-vec-ref ps 1))
+                                                         (f64+ (f64-vec-ref ps 2) (f64-vec-ref ps 3))) 1.0)) 1e-12))
+    (chk "ens simplex fit finite" (f64= (f64- (ens/blendfit-post-ne sf) (ens/blendfit-post-ne sf)) 0.0))
+    (chk "ens greedy fit finite" (f64= (f64- (ens/blendfit-post-ne gf) (ens/blendfit-post-ne gf)) 0.0))
+    (chk "ens greedy multi-flush (600 steps) finite"
+         (and (fx= (ens/blendfit-iters gf-hi) 600)
+              (f64= (f64- (ens/blendfit-post-ne gf-hi) (ens/blendfit-post-ne gf-hi)) 0.0)))
+    (chk "ens group-platt len" (fx= (f64-vec-len (ens/groupplatt-scales gp)) 4))
+    (chk "ens GRC multi-row count" (fx= (ens/residualdiag-n-used grc) n))
+    (chk "ens sibling cal finite" (f64= (f64- (ens/siblingcal-post-ne sc) (ens/siblingcal-post-ne sc)) 0.0))
+    (chk "ens OOF CV len" (fx= (f64-vec-len oof) n))
+    (chk "ens 1-fold CV reject" (try-err-p bad-cv "at least 2 populated folds"))
+    (chk "ens simplex NaN reject" (try-err-p bad-nan "finite"))
+    (print "  [PASS] ml.ensemble_recsys blend, simplex, GRC, sibling & CV")
+    t))
+
+;; Tests ml.ptx_parse comments, sregs, hex floats, radix literals, verbatim int diagnostics, and 16k-line O(L) scaling.
+(def- test-ptx-parse () -> bool !io
+  (let* ((src (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                   "// header comment\n"
+                   ".visible .entry k_m48(\n  .param .u64 p0,\n  .param .u32 p1\n)\n.maxntid 128, 1, 1\n{\n"
+                   "  .reg .pred %p<2>;\n  .reg .u32 %r<8>;\n  .reg .u64 %rd<4>;\n  .reg .f32 %f<4>;\n"
+                   "  mov.u32 %r0, %tid.x; // line comment\n"
+                   "  ld.param.u64 %rd0, [p0];\n"
+                   "  mov.u64 %rd1, 0xFF;\n"
+                   "  mov.u64 %rd2, 0b101010;\n"
+                   "  mov.u64 %rd3, 077;\n"
+                   "  mov.f32 %f0, 0f3F800000;\n"
+                   "  mov.f32 %f1, 0f7FC00000;\n"
+                   "L0:\n"
+                   "  add.u32 %r1, %r0, 1;\n"
+                   "  setp.lt.u32 %p0, %r1, 64;\n"
+                   "  @%p0 bra L0;\n"
+                   "  ret;\n}\n"))
+         (ok-r (pp/ptx-parse src))
+         (bad-r (pp/ptx-parse ".version 7.8\n.entry bad() { add.u32 %r0, %r1 }\n"))
+         (pfx ".version 7.8\n.target sm_80\n.address_size 64\n.visible .entry d(\n  .param .u64 p0\n)\n{\n  .reg .u32 %r<2>;\n  .reg .u64 %rd<2>;\n")
+         (e-hexu (pp/ptx-parse (cat pfx "  mov.u32 %r0, 0x1GU;\n  ret;\n}\n")))
+         (e-neg (pp/ptx-parse (cat pfx "  mov.u32 %r0, -12a;\n  ret;\n}\n")))
+         (e-mem (pp/ptx-parse (cat pfx "  ld.param.u64 %rd0, [p0+0x8GU];\n  ret;\n}\n")))
+         (big-src (cat pfx (s/repeat "  add.u32 %r0, %r0, 1;\n" 16384) "  ret;\n}\n"))
+         (big-r (pp/ptx-parse big-src)))
+    (chk (cat "ptx_parse ok: " (str ok-r)) (eq (car ok-r) 'ok))
+    (let ((pr (cdr ok-r)))
+      (chk "ptx_parse entry name" (equal (pp/ptxprog-name pr) "k_m48"))
+      (chk "ptx_parse inst count" (fx= (vec-len (pp/ptxprog-insts pr)) 11))
+      (chk "ptx_parse bx 128" (fx= (pp/ptxprog-bx pr) 128))
+      (chk "ptx_parse nregs 18" (fx= (pp/ptxprog-nregs pr) 18))
+      (chk "ptx_parse bad syntax err" (eq (car bad-r) 'err))
+      (chk "ptx_parse verbatim 0x1GU err" (and (eq (car e-hexu) 'err) (equal (cdr e-hexu) "invalid hex literal: 0x1G")))
+      (chk "ptx_parse verbatim -12a err" (and (eq (car e-neg) 'err) (equal (cdr e-neg) "invalid integer literal: 12a")))
+      (chk "ptx_parse verbatim [p0+0x8GU] err" (and (eq (car e-mem) 'err) (equal (cdr e-mem) "invalid hex literal: 0x8G")))
+      (chk "ptx_parse 16k comment-free O(L) ok"
+           (and (eq (car big-r) 'ok) (fx= (vec-len (pp/ptxprog-insts (cdr big-r))) 16385))))
+    (print "  [PASS] ml.ptx_parse syntax, verbatim int diagnostics & 16k-line O(L) parse")
+    t))
+
+;; Tests ml.ptx_opt loop unrolling, reg-array scalarization, fresh LICM naming parity, CSE/LICM, DSU liveness & cap.
+(def- test-ptx-opt () -> bool !io
+  (let* ((ps (list (ir/make-girparam "x0" 'scalar 'f32) (ir/make-girparam "lim" 'scalar 'i32)))
+         (wb (list (ir/s-let "inv" 'f32 (ir/e-binop 'f32 'mul (ir/e-var 'f32 "x0") (ir/e-lit 'f32 3.0)))
+                   (ir/s-set "acc" 'f32 (ir/e-binop 'f32 'add (ir/e-var 'f32 "acc") (ir/e-var 'f32 "inv")))
+                   (ir/s-set "iv" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "iv") (ir/e-lit 'i32 1)))))
+         (body (list (ir/s-reg-array "ra" 'f32 4)
+                     (ir/s-reg-array-set "ra" 'f32 (ir/e-lit 'i32 2) (ir/e-var 'f32 "x0"))
+                     (ir/s-let "a" 'f32 (ir/e-binop 'f32 'add (ir/e-var 'f32 "x0") (ir/e-lit 'f32 1.0)))
+                     (ir/s-let "b" 'f32 (ir/e-binop 'f32 'add (ir/e-lit 'f32 1.0) (ir/e-var 'f32 "x0")))
+                     (ir/s-let "acc" 'f32 (ir/e-reg-array-get 'f32 "ra" (ir/e-lit 'i32 2)))
+                     (ir/s-let "iv" 'i32 (ir/e-lit 'i32 0))
+                     (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "iv") (ir/e-lit 'i32 3)) wb nil)))
+         (k (ir/make-girkernel "k_opt_m48" ps 64 1 1 nil nil nil body))
+         (res (opt/optimize-kernel k (opt/make-optconfig 256 4 t t)))
+         (cap-err (opt/optimize-kernel k (opt/make-optconfig 2 64 t t)))
+         (licm-wb (list (ir/s-set "acc" 'f32
+                          (ir/e-binop 'f32 'add (ir/e-var 'f32 "acc")
+                            (ir/e-binop 'f32 'mul (ir/e-var 'f32 "x0") (ir/e-lit 'f32 5.0))))
+                        (ir/s-set "iv" 'i32 (ir/e-binop 'i32 'add (ir/e-var 'i32 "iv") (ir/e-lit 'i32 1)))))
+         (k-licm (ir/make-girkernel "k_licm_name" ps 64 1 1 nil nil nil
+                   (list (ir/s-reg-array "__licm_0_" 'f32 1)
+                         (ir/s-let "acc" 'f32 (ir/e-lit 'f32 0.0))
+                         (ir/s-let "iv" 'i32 (ir/e-lit 'i32 0))
+                         (ir/s-while (ir/e-binop 'bool 'lt (ir/e-var 'i32 "iv") (ir/e-var 'i32 "lim")) licm-wb nil))))
+         (r-licm (opt/optimize-kernel k-licm (opt/make-optconfig 256 64 t t))))
+    (chk "ptx_opt ok" (eq (car res) 'ok))
+    (let ((rep (nth 1 (cdr res))))
+      (chk "ptx_opt positive insns" (fx> (opt/livenessreport-insn-count rep) 0))
+      (chk "ptx_opt pinned reg-array slot" (has (opt/livenessreport-pinned-vars rep) "ra__2"))
+      (chk "ptx_opt watermark triggered" (opt/livenessreport-watermark-triggered rep))
+      (chk "ptx_opt cap enforced" (eq (car cap-err) 'err))
+      (chk "ptx_opt fresh used-names picks __licm_0_"
+           (and (eq (car r-licm) 'ok) (has (opt/livenessreport-def-pos (nth 1 (cdr r-licm))) "__licm_0_"))))
+    (print "  [PASS] ml.ptx_opt unroll, scalarize, fresh LICM name parity, DSU liveness & cap")
+    t))
+
+;; Runs all 10 parallel @opt-hot gates (78 targets, 0 fallbacks) and all 10 Batch 5 parity/edge suites.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (print "=== M48 Wave 10C Batch 5 CPU @opt-hot & Big-O Gate ===")
+  (let* ((specs (opt-hot-specs))
+         (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
+         (tot (check-opt-results specs res 0)))
+    (chk "exact 78 active @opt-hot targets across 10 Batch 5 modules" (fx= tot 78))
+    (test-bpe)
+    (test-data)
+    (test-eval-recsys)
+    (test-gguf)
+    (test-parquet)
+    (test-quant)
+    (test-safetensors)
+    (test-ensemble-recsys)
+    (test-ptx-parse)
+    (test-ptx-opt)
+    (print "M48_CPU_OPT_HOT_BATCH5_OK")
+    0))

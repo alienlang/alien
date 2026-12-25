@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m21_rt_cuda_selftest_ffi_test.aln
 ;;; Standalone Pure-Alien FFI runner for the Wave C6B mock-CUDA rt_lib selftest retirement suites:
-;;;   tests/ml/m21_rt_cuda_mock_cabi_test.aln  (session-id limit, TBE fast-path mutation boundary, st_cuda_mock M5 / H1 / CR12 /
+;;;   tests/ml/rt_cuda/m21_rt_cuda_mock_cabi_test.aln  (session-id limit, TBE fast-path mutation boundary, st_cuda_mock M5 / H1 / CR12 /
 ;;;                                             R167 / Sol / W31C / ZERO_ONCE pins, poisoned-session guards, CUDA ext ownership)
-;;;   tests/ml/m21_rt_cuda_w31d_cabi_test.aln  (st_w31d_cuda_ws_invariants Parts A .. P: capture scratch, stuck-capture teardown)
+;;;   tests/ml/rt_cuda/m21_rt_cuda_w31d_cabi_test.aln  (st_w31d_cuda_ws_invariants Parts A .. P: capture scratch, stuck-capture teardown)
 ;;; Builds the freestanding Alien-S rt_lib leaves and PTX overlays (every -D / -I flag the leaf builder reports is forwarded to
 ;;; the shim compile, every object to the link), the context-tracking CUDA mock (tests/ml/cuda_ctx_mock_fixture.aln), and
 ;;; generates ONE C whitebox shim over ext/ml/alien_ml_rt_lib.c static internals (ALIEN_ML_RT_FFI_SELFTEST +
@@ -819,8 +819,8 @@
 ;; The two Pure-Alien C-ABI suites linked against the one whitebox shim object: #(label source actors), where actors is
 ;; "actors" for the suite that spawns Alien !actors (the M5 worker threads) and "" for a suite that never does.
 (def- suites () -> (list (vec str))
-  (list (vec "mock" "tests/ml/m21_rt_cuda_mock_cabi_test.aln" "actors")
-        (vec "w31d" "tests/ml/m21_rt_cuda_w31d_cabi_test.aln" "")))
+  (list (vec "mock" "tests/ml/rt_cuda/m21_rt_cuda_mock_cabi_test.aln" "actors")
+        (vec "w31d" "tests/ml/rt_cuda/m21_rt_cuda_w31d_cabi_test.aln" "")))
 
 ;; Alien's runtime spawns every `spawn`ed actor with rt_pal_spawn_thread and never joins it, so a finished actor thread keeps
 ;; its glibc DTV block, and the dynamic-TLS entry it allocated for the dlopen'ed CUDA mock, "possibly lost" (Valgrind), and

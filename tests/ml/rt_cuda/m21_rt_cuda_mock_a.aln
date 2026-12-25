@@ -1,0 +1,233 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_mock_a.aln
+;;; Part A of the Pure-Alien port of st_cuda_mock (ext/ml/alien_ml_rt_lib.c): M5 context binding from 4 non-creating
+;;; actor threads, H1 device-memory DLPack exports, and the CR12-W4 / R167 capture-mode REUSE_OUTS, pinned_free and
+;;; async plan_sync_io pins. Every assertion keeps the C selftest's message; the reply parsers are exact per verb.
+
+(module m21_rt_cuda_mock_a
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (export MockCx make-mockcx mockcx-st mockcx-rt mockcx-rb mockcx-ha mockcx-hb mockcx-ho mockcx-pid mockcx-va mockcx-src
+          mockcx-drv mockcx-ctx-set mockcx-ctx-get mockcx-unbound
+          mock-open! mock-m5-workers! mock-h1-export! mock-cr12-capture! mock-cr12-async!)
+
+  ;; Shared state of the st_cuda_mock session: handle, RtState (g_ffi_ctxs[0].st), RPC buffers, the CR12-W4 inputs /
+  ;; output / plan, the 4-element f32 input va, the 4096-float H1 source buffer, and the mock driver symbols.
+  (struct MockCx (st int) (rt int) (rb int) (ha int) (hb int) (ho int) (pid i64) (va int) (src int)
+          (drv int) (ctx-set int) (ctx-get int) (unbound int))
+
+  ;; Number of H1 source floats.
+  (def- h1-n () -> i64 4096)
+
+  ;; Creates the cuda session (2 threads) on the context-tracking mock and resolves its per-thread context symbols.
+  (def mock-open! () -> MockCx (!io !ffi)
+    (let* ((lib (or (getenv-str "ALIEN_ML_CUDA_LIB") ""))
+           (st (ffi-create "cuda" 2)))
+      (check! (not (= st 0)) "M5 create(cuda) on the context-tracking mock")
+      (check! (fx> (len lib) 0) "ALIEN_ML_CUDA_LIB names the context-tracking mock")
+      (let* ((drv (drv-open lib))
+             (cs (drv-sym drv "cuCtxSetCurrent"))
+             (cg (drv-sym drv "cuCtxGetCurrent"))
+             (ub (drv-sym drv "alien_mock_unbound_calls")))
+        (check! (and (not (= cs 0)) (not (= cg 0)) (not (= ub 0))) "M5 the mock tracks the current context per thread")
+        (make-mockcx st 0 (rb-new) 0 0 0 0 0 (f32-buf-new! (h1-n) 1.0 0.0 "H1 src") drv cs cg ub))))
+
+  ;; One M5 iteration: upload 32 floats, download them back, compare, free; returns 1 on any failure.
+  (def- m5-iter-err ((st int) (tid i64) (it i64) (a int) (b int)) -> i64 (!io !ffi)
+    (f32-buf-fill! a 0 32 (f64 (+ (* tid 100) it)) 1.0)
+    (zero! b 128)
+    (let ((u (ffi-upload-f32 st a 32)))
+      (if (not (= (car u) 0))
+        1
+        (let ((d (ffi-download-f32 st (cdr u) b 32)))
+          (if (and (= (car d) 0) (= (cdr d) 32) (= (cmp-bytes a b 128) 0) (= (ffi-free st (cdr u)) 0)) 0 1)))))
+
+  ;; Runs iterations it..63 of one M5 worker and returns #(errors ctx-leaks).
+  (def- m5-loop ((st int) (tid i64) (it i64) (a int) (b int) (cg int) (foreign int) (errs i64) (leaks i64)) -> (vec i64) (!io !ffi)
+    (if (>= it 64)
+      (vec errs leaks)
+      (let* ((e (m5-iter-err st tid it a b))
+             (now (call-ctx-get cg)))
+        (m5-loop st tid (+ it 1) a b cg foreign (+ errs e) (+ leaks (if (= now foreign) 0 1))))))
+
+  ;; Actor body: binds a foreign context on this OS thread, runs 64 upload / download / free rounds, reports #(errors leaks).
+  (def- m5-worker ((parent any) (st int) (tid i64) (cs int) (cg int)) -> any (!io !ffi !actors)
+    (let* ((foreign (+ 20480 (* tid 16)))
+           (_b (call-ctx-set cs foreign))
+           (a (alloc! 32 4 "m5 a"))
+           (b (alloc! 32 4 "m5 b"))
+           (r (m5-loop st tid 0 a b cg foreign 0 0)))
+      (free! a)
+      (free! b)
+      (send parent r)))
+
+  ;; Collects n worker reports and returns the summed #(errors leaks).
+  (def- m5-collect ((n i64) (errs i64) (leaks i64)) -> (vec i64) (!io !actors)
+    (if (<= n 0) (vec errs leaks) (let ((r (recv))) (m5-collect (- n 1) (+ errs (at r 0)) (+ leaks (at r 1))))))
+
+  ;; Exact port of the M5 worker block: 4 non-creating threads with a foreign context bound call the session.
+  (def mock-m5-workers! ((cx MockCx)) -> bool (!io !ffi !actors)
+    (let ((base (call0-i64 (mockcx-unbound cx))))
+      (spawn m5-worker (list (self) (mockcx-st cx) 1 (mockcx-ctx-set cx) (mockcx-ctx-get cx)))
+      (spawn m5-worker (list (self) (mockcx-st cx) 2 (mockcx-ctx-set cx) (mockcx-ctx-get cx)))
+      (spawn m5-worker (list (self) (mockcx-st cx) 3 (mockcx-ctx-set cx) (mockcx-ctx-get cx)))
+      (spawn m5-worker (list (self) (mockcx-st cx) 4 (mockcx-ctx-set cx) (mockcx-ctx-get cx)))
+      (let ((r (m5-collect 4 0 0)))
+        (check! (= (at r 0) 0) "M5 CUDA calls from 4 non-creating threads succeed (the session context is bound)")
+        (check! (= (at r 1) 0) "M5 each calling thread gets its own context back after every call")
+        (check! (= (call0-i64 (mockcx-unbound cx)) base) "M5 no driver call ran without the session context bound")
+        t)))
+
+  ;; Sums n f32 values at p (as f64).
+  (def- f32-sum ((p int) (i i64) (n i64) (acc f64)) -> f64 !ffi
+    (if (>= i n) acc (f32-sum p (+ i 1) n (f64+ acc (f32-at p i)))))
+
+  ;; Exact port of the H1 device-memory block: an exported block waits on dl_zombies and is never pooled while exported.
+  (def mock-h1-export! ((cx MockCx)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (src (mockcx-src cx)) (n (h1-n))
+           (u (ffi-upload-f32 st src n))
+           (e (if (= (car u) 0) (ffi-dlpack-export st (cdr u) n) (cons -1 0)))
+           (mt (cdr e)))
+      (check! (and (= (car u) 0) (= (car e) 0) (not (= mt 0))
+                   (= (fgeti mt "RtDLManagedTensor.dl_tensor.device.device_type") (kc "RT_FFI_DEVICE_CUDA")))
+              "H1 CUDA export")
+      (let ((dev (fptr mt "RtDLManagedTensor.dl_tensor.data")))
+        (check! (and (= (ffi-free st (cdr u)) 0) (= (dl-detached) 1)) "H1 CUDA FREE detaches the block")
+        (f32-buf-fill! src 0 n 7.0 0.0)
+        (let* ((u2 (ffi-upload-f32 st src n))
+               (view (alloc! 1 (szof "RtFfiTensorView") "tensor view")))
+          (check! (and (= (car u2) 0) (= (ffi-tensor-view st (cdr u2) view) 0) (not (= (fptr view "RtFfiTensorView.dev_ptr") dev)))
+                  "H1 a new CUDA tensor never reuses an exported block")
+          (free! view)
+          (check! (f64= (f32-sum dev 0 n 0.0) (f64 n)) "H1 the exported block keeps its data after FREE")
+          (call-deleter mt)
+          (rpc! st "V1 1 PING" (mockcx-rb cx))
+          (check! (and (= (dl-detached) 0) (= (dl-live) 0)) "H1 CUDA block returns to the pool after its deleter")
+          (ffi-free st (cdr u2))
+          t))))
+
+  ;; Uploads the 4 floats at b; returns (rc . handle).
+  (def- up4 ((st int) (b int)) -> (pair i64 int) (!io !ffi) (ffi-upload-f32 st b 4))
+
+  ;; Reads (pl->cg_async_pending, st->plan_async_maybe) under the FFI lock.
+  (def- async-flags ((rt int) (pl int)) -> (vec bool) (!io !ffi)
+    (wb-lock)
+    (let ((v (vec (and (not (= pl 0)) (not (= (fget pl "RtCompiledPlan.cg_async_pending") 0)))
+                  (and (not (= rt 0)) (stb rt "plan_async_maybe")))))
+      (wb-unlock)
+      v))
+
+  ;; CR12-W4 part 1: mock uploads, plan create / warm-up, pinned_alloc, REUSE_OUTS inside capture, refused pinned_free.
+  (def mock-cr12-capture! ((cx MockCx)) -> MockCx (!io !ffi)
+    (let* ((st (mockcx-st cx)) (rb (mockcx-rb cx))
+           (va (f32-buf-new! 4 1.0 1.0 "va")) (vb (f32-buf-new! 4 5.0 1.0 "vb")) (vo (f32-buf-new! 4 0.0 0.0 "vo"))
+           (ua (up4 st va)) (ub (up4 st vb)) (uo (up4 st vo)))
+      (check! (and (= (car ua) 0) (= (car ub) 0) (= (car uo) 0)) "CR12-W4 mock upload")
+      (free! vb)
+      (free! vo)
+      (let* ((pid (op! st "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1" rb))
+             (ins (i64-arr-new! (list (cdr ua) (cdr ub))))
+             (outs (i64-arr-new! (list (cdr uo))))
+             (reuse (kc "RT_FFI_PLAN_REUSE_OUTS")))
+        (check! (> pid 0) "CR12-W4 mock plan create")
+        (let ((w (ffi-plan-run-handles st pid ins 2 outs 1 reuse)))
+          (check! (and (= (car w) 0) (= (cdr w) 1)) "CR12-W4 mock plan warmup"))
+        (let ((pa (ffi-pinned-alloc st 64)))
+          (check! (and (= (car pa) 0) (not (= (cdr pa) 0))) "CR12-W4 mock pinned_alloc succeeds with cuMemHostAlloc")
+          (check! (= (ffi-cgraph-begin st) 0) "CR12-W4 mock cgraph begin")
+          (let ((r (ffi-plan-run-handles st pid ins 2 outs 1 reuse)))
+            (check! (and (= (car r) 0) (= (cdr r) 1)) "CR12-W4 REUSE_OUTS inside CGRAPH capture does not sync/poison"))
+          (let ((g (ffi-cgraph-end st)))
+            (check! (and (= (car g) 0) (> (cdr g) 0)) "CR12-W4 mock cgraph end")
+            (check! (= (ffi-cgraph-free st (cdr g)) 0) "CR12-W4 mock cgraph free"))
+          (check! (= (ffi-cgraph-begin st) 0) "CR12-W4 mock cgraph begin 2")
+          (check! (and (= (ffi-pinned-free st (cdr pa)) -9) (s/contains (last-err) "ERR_CAPTURE"))
+                  "CR12-W4 pinned_free during CGRAPH capture returns RT_FFI_E_UNSUPPORTED ERR_CAPTURE")
+          (cr12-pinned-tail! st (cdr pa))
+          (free! ins)
+          (free! outs)
+          (wb-lock)
+          (let ((rt (ffi-slot0-rt)))
+            (wb-unlock)
+            (make-mockcx st rt rb (cdr ua) (cdr ub) (cdr uo) pid va (mockcx-src cx) (mockcx-drv cx) (mockcx-ctx-set cx)
+                         (mockcx-ctx-get cx) (mockcx-unbound cx)))))))
+
+  ;; CR12-W4: the refused pinned_free aborted capture but kept the pin; it frees after capture and empties the table.
+  (def- cr12-pinned-tail! ((st int) (pin int)) -> bool (!io !ffi)
+    (wb-lock)
+    (let* ((rt (ffi-slot0-rt))
+           (still-cap (and (not (= rt 0)) (stb rt "cu.is_capturing")))
+           (pin-len (gu64 "g_ffi_pinned_len")))
+      (wb-unlock)
+      (check! (and (not still-cap) (= pin-len 1)) "CR12-W4 refused pinned_free aborts capture without dropping pinned entry")
+      (check! (not (= (car (ffi-cgraph-end st)) 0)) "CR12-W4 cgraph_end fails after capture was aborted by refused pinned_free")
+      (check! (= (ffi-pinned-free st pin) 0) "CR12-W4 pinned_free after capture")
+      (wb-lock)
+      (let ((freed (and (= (gu64 "g_ffi_pinned_len") 0) (= (gptr "g_ffi_pinned") 0))))
+        (wb-unlock)
+        (check! freed "CR12-W4 pinned table freed when last pinned buffer is released"))))
+
+  ;; CR12-W4 part 2: async plan_sync_io marks / joins cg_async_pending and plan_async_maybe; R167 H2D join and CG_PATCH RELEASE=0.
+  (def mock-cr12-async! ((cx MockCx)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (rt (mockcx-rt cx)) (pid (mockcx-pid cx)) (rb (mockcx-rb cx))
+           (ins (i64-arr-new! (list (mockcx-ha cx) (mockcx-hb cx))))
+           (outs (i64-arr-new! (list (mockcx-ho cx))))
+           (host (alloc! 4 4 "out_host"))
+           (optrs (i64-arr-new! (list host))) (ocaps (i64-arr-new! (list 16))) (onbs (i64-arr-new! (list 0)))
+           (aout (i64-arr-new! (list 0)))
+           (async (kc "RT_FFI_PLAN_ASYNC")) (reuse (kc "RT_FFI_PLAN_REUSE_OUTS")))
+      (wb-lock)
+      (let ((pl (plan-lookup rt pid)))
+        (wb-unlock)
+        (check! (and (not (= pl 0)) (not (at (async-flags rt pl) 0))) "CR12-W4 plan starts with cg_async_pending == false")
+        (let ((r (ffi-plan-sync-io st pid ins 0 0 2 aout optrs ocaps onbs 1 async)))
+          (check! (and (= (car r) 0) (= (cdr r) 1) (f64= (f32-at host 0) 6.0) (f64= (f32-at host 3) 12.0))
+                  "CR12-W4 cold plan_sync_io ASYNC succeeds with exact output"))
+        (let ((f (async-flags rt pl)))
+          (check! (and (at f 0) (at f 1)) "CR12-W4 cold plan_sync_io ASYNC marks cg_async_pending and plan_async_maybe"))
+        (check! (= (ffi-free st (ffi-read-u64 aout 0)) 0) "CR12-W4 mock free joins async D2H")
+        (let ((f (async-flags rt pl)))
+          (check! (and (not (at f 0)) (not (at f 1))) "CR12-W4 ffi_free clears cg_async_pending and plan_async_maybe"))
+        (let ((r (ffi-plan-sync-io st pid ins 0 0 2 outs optrs ocaps onbs 1 (fx+ reuse async))))
+          (check! (and (= (car r) 0) (= (cdr r) 1)) "CR12-W4 reuse plan_sync_io ASYNC succeeds"))
+        (let ((f (async-flags rt pl)))
+          (check! (and (at f 0) (at f 1)) "CR12-W4 reuse plan_sync_io ASYNC marks cg_async_pending and plan_async_maybe"))
+        (check! (= (car (rpc! st "V1 1 PING" rb)) 0) "CR12-W4 PING joins async D2H")
+        (let ((f (async-flags rt pl)))
+          (check! (and (not (at f 0)) (not (at f 1))) "CR12-W4 rpc joins pending async plan and clears plan_async_maybe"))
+        (r167-h2d-join! cx ins outs optrs ocaps onbs pl)
+        (r167-cg-patch! cx ins outs pl)
+        (free! ins)
+        (free! outs)
+        (free! host)
+        (free! optrs)
+        (free! ocaps)
+        (free! onbs)
+        (free! aout)
+        t)))
+
+  ;; R167: plan_sync_io with CUDA H2D joins a pending async replay before overwriting inputs.
+  (def- r167-h2d-join! ((cx MockCx) (ins int) (outs int) (optrs int) (ocaps int) (onbs int) (pl int)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (pid (mockcx-pid cx)) (fl (fx+ (kc "RT_FFI_PLAN_REUSE_OUTS") (kc "RT_FFI_PLAN_ASYNC"))))
+      (let ((r (ffi-plan-sync-io st pid ins 0 0 2 outs optrs ocaps onbs 1 fl)))
+        (check! (and (= (car r) 0) (= (cdr r) 1)) "R167 seed async plan replay before sync_io H2D"))
+      (let* ((inp (i64-arr-new! (list (mockcx-va cx) 0)))
+             (innb (i64-arr-new! (list 16 0)))
+             (r (ffi-plan-sync-io st pid ins inp innb 2 outs 0 0 0 1 fl)))
+        (check! (and (= (car r) 0) (= (cdr r) 1)) "R167 plan_sync_io H2D joins prior async replay before overwrite")
+        (free! inp)
+        (free! innb))
+      (let ((f (async-flags (mockcx-rt cx) pl)))
+        (check! (and (not (at f 0)) (not (at f 1))) "R167 plan_sync_io H2D cleared prior async pending state"))))
+
+  ;; R167: ALIEN_ML_PLAN_CG_PATCH_RELEASE=0 is honored by ffi_plan_run_resolved_locked.
+  (def- r167-cg-patch! ((cx MockCx) (ins int) (outs int) (pl int)) -> bool (!io !ffi)
+    (setenv! "ALIEN_ML_PLAN_CG_PATCH_RELEASE" "0")
+    (let ((r (ffi-plan-run-handles (mockcx-st cx) (mockcx-pid cx) ins 2 outs 1
+                                   (fx+ (kc "RT_FFI_PLAN_CG_PATCH") (kc "RT_FFI_PLAN_REUSE_OUTS")))))
+      (check! (= (car r) 0) "R167 plan_run_handles CG_PATCH with RELEASE=0"))
+    (wb-lock)
+    (let ((rel-off (and (not (= pl 0)) (not (= (fget pl "RtCompiledPlan.cg_patch_enable") 0))
+                        (= (fget pl "RtCompiledPlan.cg_patch_release") 0))))
+      (wb-unlock)
+      (unsetenv! "ALIEN_ML_PLAN_CG_PATCH_RELEASE")
+      (check! rel-off "R167 CG_PATCH honors ALIEN_ML_PLAN_CG_PATCH_RELEASE=0"))))

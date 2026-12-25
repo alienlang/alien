@@ -1,0 +1,196 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_h.aln
+;;; Part N of the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c), the W31D R10 seals: stuck-capture
+;;; NCCL teardown (abort instead of blocking destroy, quarantine when abort is absent), O(N) mixed PTX / CPU kernel cleanup
+;;; without rehashing, the growable deferred stuck-handle owner, and tombstone-reuse ht_pos_plus1 recording.
+
+(module m21_rt_cuda_w31d_h
+  (import m21_rt_cuda_kit)
+  (import m21_rt_cuda_w31d_kit)
+  (export w31d-part-n!)
+
+  ;; Saves (g_dist_groups[0], g_dist_close_gen[0], g_nccl, g_nccl_p2p).
+  (def- n1-save () -> (vec int) (!io !ffi)
+    (vec (save-bytes (gaddr "g_dist_groups") (szof "g_dist_groups[0]")) (ffi-read-u64 (gaddr "g_dist_close_gen") 0)
+         (save-bytes (gaddr "g_nccl") (szof "g_nccl")) (save-bytes (gaddr "g_nccl_p2p") (szof "g_nccl_p2p"))))
+
+  ;; Restores what n1-save captured.
+  (def- n1-restore! ((v (vec int))) -> any (!io !ffi)
+    (restore-bytes! (gaddr "g_nccl_p2p") (at v 3) (szof "g_nccl_p2p"))
+    (restore-bytes! (gaddr "g_nccl") (at v 2) (szof "g_nccl"))
+    (ffi-write-u64 (gaddr "g_dist_close_gen") 0 (at v 1))
+    (restore-bytes! (gaddr "g_dist_groups") (at v 0) (szof "g_dist_groups[0]")))
+
+  ;; Makes group 0 a live NCCL group owned by rt with communicator comm, routes destroy / abort (abort NULL when no-abort) to the
+  ;; counting mimics, and marks rt stuck mid-capture and poisoned.
+  (def- n1-arm! ((rt int) (comm int) (no-abort bool)) -> any (!io !ffi)
+    (let ((pg (gaddr "g_dist_groups")) (n (gaddr "g_nccl")) (p (gaddr "g_nccl_p2p")) (ab (if no-abort 0 (hk "w31d_mock_nccl_abort"))))
+      (zero! pg (szof "g_dist_groups[0]"))
+      (fset! pg "RtDistGroup.active" 1)
+      (fptr! pg "RtDistGroup.owner" rt)
+      (fset! pg "RtDistGroup.pg_id" 0)
+      (fset! pg "RtDistGroup.is_nccl" 1)
+      (fset! pg "RtDistGroup.aborted" 0)
+      (fset! pg "RtDistGroup.send_fd" -1)
+      (fset! pg "RtDistGroup.recv_fd" -1)
+      (fptr! pg "RtDistGroup.nccl_comm" comm)
+      (fset! n "g_nccl.loaded" 1)
+      (fptr! n "g_nccl.ncclCommDestroy" (hk "w31d_mock_nccl_destroy"))
+      (fptr! n "g_nccl.ncclCommAbort" ab)
+      (fset! p "g_nccl_p2p.tried" 1)
+      (fptr! p "g_nccl_p2p.ncclCommAbort" ab)
+      (gi! "g_c6b_w31d_nccl_destroy_calls" 0)
+      (gi! "g_c6b_w31d_nccl_abort_calls" 0)
+      (stf! rt "cu.is_capturing" 1)
+      (stf! rt "cu.capture_stuck" 1)
+      (stf! rt "poisoned" 1)))
+
+  ;; Arms session st under the lock + binding; returns true when armed.
+  (def- n1-arm-session! ((st int) (comm int) (no-abort bool)) -> bool (!io !ffi)
+    (wb-lock)
+    (let* ((rt (wb-find-rt st)) (armed (and (not (= rt 0)) (not (= comm 0)) (wb-bind rt) (progn (n1-arm! rt comm no-abort) (wb-unbind rt) t))))
+      (wb-unlock)
+      armed))
+
+  ;; True iff group 0 is inactive with its communicator cleared.
+  (def- group0-closed? () -> bool (!io !ffi)
+    (and (= (fget (gaddr "g_dist_groups") "RtDistGroup.active") 0) (= (fptr (gaddr "g_dist_groups") "RtDistGroup.nccl_comm") 0)))
+
+  ;; N1a: an unrelated live NCCL group during a stuck-capture destroy (is_last -> rt_dist_cleanup_all) is aborted, never destroyed.
+  (def- part-n1a! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)))
+      (check! (not (= st 0)) "W31D R10-N1a create session")
+      (let* ((saved (n1-save)) (armed (n1-arm-session! st 1460461825 nil)) (drc (ffi-destroy st))
+             (ok (and armed (= drc 0) (= (gi "g_c6b_w31d_nccl_destroy_calls") 0) (= (gi "g_c6b_w31d_nccl_abort_calls") 1) (group0-closed?))))
+        (n1-restore! saved)
+        (check! ok "W31D R10-N1a stuck-capture alien_ml_ffi_destroy aborts unrelated live NCCL group (0 ncclCommDestroy, 1 ncclCommAbort)"))))
+
+  ;; rt_cublas_stuck_handle_at(i).
+  (def- stuck-at ((i int)) -> int (!io !ffi) (call-c-fn (c-fn (u64) -> c-ptr) (cfn "rt_cublas_stuck_handle_at") i))
+
+  ;; N1b: with ncclCommAbort == NULL a stuck-capture destroy beside a live sibling (rt_dist_cleanup_owner) skips the blocking destroy
+  ;; and quarantines the communicator in the process-lifetime deferred owner.
+  (def- part-n1b! () -> bool (!io !ffi)
+    (let ((sib (ffi-gpu-create "cpu" 0 0)) (st (ffi-gpu-create "cuda" 0 0)))
+      (check! (and (not (= sib 0)) (not (= st 0))) "W31D R10-N1b create sibling + cuda sessions")
+      (let* ((saved (n1-save)) (comm (alloc! 1 32 "mock comm")) (before (stuck-count)) (armed (n1-arm-session! st comm t))
+             (drc (ffi-destroy st)) (after (stuck-count)))
+        (if armed nil (free! comm))
+        (let ((ok (and armed (= drc 0) (= (gi "g_c6b_w31d_nccl_destroy_calls") 0) (= (gi "g_c6b_w31d_nccl_abort_calls") 0) (group0-closed?)
+                       (>= after (+ before 1)) (stuck-all? (list comm) before after))))
+          (n1-restore! saved)
+          (check! ok "W31D R10-N1b stuck-capture alien_ml_ffi_destroy with ncclCommAbort==NULL skips ncclCommDestroy and quarantines comm")
+          (check! (= (ffi-destroy sib) 0) "W31D R10-N1b sibling destroy clean")))))
+
+  ;; Fills kernels [i, 260] (1..4 CPU with dlopen(NULL) handles, 5..260 PTX) colliding into bucket 23; records each ht_pos_plus1
+  ;; in p1 (u16 array); false at the first failure.
+  (def- n2-fill? ((rt int) (i i64) (p1 int)) -> bool (!io !ffi)
+    (if (> i 260)
+      t
+      (let ((ptx (>= i 5)) (k (kern rt i)) (pos (fxand (+ 23 (- i 1)) (kc "RT_KERNEL_HASH_MASK"))))
+        (and (kernel-collide! rt i "n2" ptx "1" 23)
+             (or ptx (let ((h (drv-self))) (fptr! k "RtKernel.dl_handle" h) (not (= h 0))))
+             (progn (ht-insert! rt i)
+                    (ffi-write-u16 p1 (* i 2) (fget k "RtKernel.ht_pos_plus1"))
+                    (and (= (fget k "RtKernel.ht_pos_plus1") (+ pos 1)) (= (ht-at rt pos) i)))
+             (n2-fill? rt (+ i 1) p1)))))
+
+  ;; The 4 CPU slots are cleared to tombstones in place (no rehash).
+  (def- n2-tombs? ((rt int) (i i64)) -> bool (!io !ffi)
+    (if (> i 4)
+      t
+      (let ((k (kern rt i)) (pos (fxand (+ 23 (- i 1)) (kc "RT_KERNEL_HASH_MASK"))))
+        (and (= (fget k "RtKernel.in_use") 0) (= (fptr k "RtKernel.dl_handle") 0) (= (fget k "RtKernel.ht_pos_plus1") 0) (= (ht-at rt pos) -1)
+             (n2-tombs? rt (+ i 1))))))
+
+  ;; rt_kernel_ht_find(rt, hash, true, k->name, bx, by, bz, 0, 0, NULL, k->code_sha).
+  (def- ht-find ((rt int) (k int)) -> i64 (!io !ffi)
+    (call-c-fn (c-fn (c-ptr u64 bool c-ptr u32 u32 u32 u32 i32 c-ptr c-ptr) -> i32) (cfn "rt_kernel_ht_find") rt (identity-hash k t) t
+               (faddr k "RtKernel.name") (fgeti k "RtKernel.bx") (fgeti k "RtKernel.by") (fgeti k "RtKernel.bz") 0 0 0 (faddr k "RtKernel.code_sha")))
+
+  ;; The 256 PTX survivors keep their exact ht_pos_plus1 and remain findable.
+  (def- n2-ptx? ((rt int) (i i64) (p1 int)) -> bool (!io !ffi)
+    (if (> i 260)
+      t
+      (let ((k (kern rt i)) (o (ffi-read-u16 p1 (* i 2))))
+        (and (not (= (fget k "RtKernel.in_use") 0)) (= (fget k "RtKernel.ht_pos_plus1") o) (> o 0) (= (ht-at rt (- o 1)) i) (= (ht-find rt k) i)
+             (n2-ptx? rt (+ i 1) p1)))))
+
+  ;; Releases the CPU dlopen handles, zeroes kernels 1..260, and rebuilds the table and free stack.
+  (def- n2-clear! ((rt int) (i i64)) -> any (!io !ffi)
+    (if (> i 260)
+      (progn (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernel_ht_rehash") rt)
+             (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernel_free_rebuild") rt))
+      (let ((k (kern rt i)))
+        (if (and (= (fget k "RtKernel.is_ptx") 0) (not (= (fptr k "RtKernel.dl_handle") 0))) (drv-close (fptr k "RtKernel.dl_handle")) nil)
+        (zero! k (szof "RtKernel"))
+        (n2-clear! rt (+ i 1)))))
+
+  ;; N2: mixed 256 colliding PTX survivors + 4 CPU slots in rt_kernels_cleanup: 0 rehashes, exact ht_pos_plus1 preserved.
+  (def- part-n2! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cpu" 0)))
+      (check! (not (= st 0)) "W31D R10-N2 mixed PTX+CPU cleanup create session")
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (p1 (alloc! 261 2 "orig_p1"))
+             (setup (and (not (= rt 0)) (n2-fill? rt 1 p1)))
+             (_c (if setup (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernels_cleanup") rt) nil))
+             (tomb (or (not setup) (n2-tombs? rt 1)))
+             (ptx (or (not setup) (and (n2-ptx? rt 5 p1) (= (stf rt "kernel_count") 256)))))
+        (if (= rt 0) nil (n2-clear! rt 1))
+        (free! p1)
+        (wb-unlock)
+        (check! (and setup tomb ptx)
+                "W31D R10-N2 mixed 256 colliding PTX survivors + 4 CPU slots in rt_kernels_cleanup: 0 rehashes, exact ht_pos_plus1 preserved")
+        (check! (= (ffi-destroy st) 0) "W31D R10-N2 destroy clean"))))
+
+  ;; Defers sentinels 0x10000 + i * 8 for i in [i, n); false when any deferral fails.
+  (def- defer-all? ((i i64) (n i64) (ok bool)) -> bool (!io !ffi)
+    (if (>= i n) ok
+        (defer-all? (+ i 1) n (and (not (= (call-c-fn (c-fn (u64) -> u8) (cfn "rt_cublas_defer_stuck_handle") (+ 65536 (* i 8))) 0)) ok))))
+
+  ;; N3: the growable deferred stuck-handle owner retains 260+ handles with 0 silent drops.
+  (def- part-n3! () -> bool (!io !ffi)
+    (let* ((before (stuck-count)) (drop0 (call-c-fn (c-fn () -> u64) (cfn "rt_cublas_stuck_handle_dropped")))
+           (all (defer-all? 0 260 t)) (after (stuck-count)))
+      (check! (and all (= after (+ before 260)) (= (call-c-fn (c-fn () -> u64) (cfn "rt_cublas_stuck_handle_dropped")) drop0)
+                   (= (stuck-at before) 65536) (= (stuck-at (+ before 255)) (+ 65536 (* 255 8))) (= (stuck-at (+ before 259)) (+ 65536 (* 259 8)))
+                   (= (stuck-at (+ before 260)) 0))
+              "W31D R10-N3 growable deferred stuck-handle owner retains 260+ handles with 0 silent drops")))
+
+  ;; N4 steps: insert 1 at bucket 31, remove it (tombstone), insert 2 into the reused tombstone, remove it; returns the verdict.
+  (def- n4-steps? ((rt int)) -> bool (!io !ffi)
+    (ht-insert! rt 1)
+    (let ((s1 (and (= (fget (kern rt 1) "RtKernel.ht_pos_plus1") 32) (= (ht-at rt 31) 1))))
+      (ht-remove! rt 1)
+      (let ((s2 (and (= (ht-at rt 31) -1) (= (fget (kern rt 1) "RtKernel.ht_pos_plus1") 0))))
+        (fset! (kern rt 1) "RtKernel.in_use" 0)
+        (ht-insert! rt 2)
+        (let ((s3 (and (= (fget (kern rt 2) "RtKernel.ht_pos_plus1") 32) (= (ht-at rt 31) 2))))
+          (ht-remove! rt 2)
+          (let ((s4 (and (= (ht-at rt 31) -1) (= (fget (kern rt 2) "RtKernel.ht_pos_plus1") 0))))
+            (fset! (kern rt 2) "RtKernel.in_use" 0)
+            (and s1 s2 s3 s4))))))
+
+  ;; N4: tombstone-reuse records the exact ht_pos_plus1 in rt_kernel_ht_insert and supports a subsequent O(1) remove.
+  (def- part-n4! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cpu" 0)))
+      (check! (not (= st 0)) "W31D R10-N4 tombstone-reuse create session")
+      (wb-lock)
+      (let* ((rt (wb-find-rt st))
+             (ok (and (not (= rt 0)) (kernel-collide! rt 1 "n4" nil "2" 31) (kernel-collide! rt 2 "n4" nil "2" 31) (n4-steps? rt))))
+        (if (= rt 0)
+          nil
+          (progn (zero! (kern rt 1) (szof "RtKernel"))
+                 (zero! (kern rt 2) (szof "RtKernel"))
+                 (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernel_ht_rehash") rt)
+                 (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernel_free_rebuild") rt)))
+        (wb-unlock)
+        (check! ok "W31D R10-N4 tombstone-reuse records exact ht_pos_plus1 and supports subsequent O(1) remove")
+        (check! (= (ffi-destroy st) 0) "W31D R10-N4 destroy clean"))))
+
+  ;; Part N (W31D R10 seals).
+  (def w31d-part-n! () -> bool (!io !ffi)
+    (part-n1a!)
+    (part-n1b!)
+    (part-n2!)
+    (part-n3!)
+    (part-n4!)))

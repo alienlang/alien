@@ -1,0 +1,1100 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/runtime_leaves/m18_w7_cpu_fused_fs_test.aln
+;;; Comprehensive 4-gate certification suite for Wave 7-CPU-Fused freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_w7_cpufused_core_leaves.aln  (16 exports)
+;;;   - ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln (11 exports)
+;;;   - ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln (17 exports)
+;;;   - ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln (9 exports)
+;;;   Total: 53 exported global leaves (0 dead exports, 100% live C callers).
+;;;
+;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES -> #error on both target headers.
+;;;   Gate 2: Dual-target pure-Alien ELF64 (0 relocs, 0 UND, STV_HIDDEN, exact counts) + Mach-O 64
+;;;           (0xFEEDFACF, LC_SEGMENT_64 nreloc == 0, LC_SYMTAB 0 UND, N_PEXT, exact counts) +
+;;;           deterministic SHA-256 + 0 leaked dynamic symbols in ext/ml/build/libalien_ml_rt.{so,dylib}.
+;;;   Gate 3: Direct Pure-Alien C-ABI + seeded hostile fuzz across ALL 53 exports + Valgrind Memcheck
+;;;           + Clang trapping-UBSan (-fsanitize=undefined -fsanitize-trap=undefined) C11 boundary,
+;;;           64-bit fuzz, M2/M3 regressions, bad poss[1], production rt_ls_optimal_k, O(1) scans,
+;;;           and 4096-page R1 single-bucket colliding BT timing.
+;;;   Gate 4: Live daemon tests (q4_g32 negative activations, CPU_LLAMA_VERIFY_F32 bad poss[1]->BAD_ARGS,
+;;;           tiny CONCAT2 & rejected SDPA keep pool_threads==0, plus m14_spec_fast_kv_commit_test.aln).
+
+(import sh :as sh)
+(import str :as s)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (find-leaked-sym rd-u16 rd-u32))
+(import ml_root_str_pure_helpers :only (collect-nm-syms))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w7_cpu_fused_fs_test FAIL: " msg))))
+
+;; Returns lowercase SHA-256 hex digest of file path.
+(def- file-sha ((p str)) -> str (!fs-ro)
+  (s/bytes-to-hex (sha256 (read-file p))))
+
+;; Detects host OS and CPU arch via uname.
+(def- host-os-arch () -> (pair str str) (!exec)
+  (let* ((os-r (sh/exec-cmd (list "uname" "-s") ""))
+         (ar-r (sh/exec-cmd (list "uname" "-m") ""))
+         (os (if (fx= (at os-r 0) 0) (s/trim (at os-r 1)) "Linux"))
+         (ar (if (fx= (at ar-r 0) 0) (s/trim (at ar-r 1)) "x86_64")))
+    (cons os ar)))
+
+;; Returns true iff the little-endian u64 at off is non-zero (exact across all 64 bits).
+(def- rd-u64-nz ((b str) (off i64)) -> bool
+  (or (not (fx= (rd-u32 b off) 0)) (not (fx= (rd-u32 b (fx+ off 4)) 0))))
+
+;; Reads a little-endian u64 into a non-negative fixnum (< 2^59), or -1 if out of bounds.
+(def- rd-u64-bounded ((b str) (off i64)) -> i64
+  (let ((hi (rd-u32 b (fx+ off 4))))
+    (if (fx>= hi 134217728)
+      -1
+      (fxor (rd-u32 b off) (fxshl hi 32)))))
+
+;; Walks all section_64 headers inside LC_SEGMENT_64 (cmd=25) asserting nreloc == 0 on every section.
+(def- check-macho-sects-zero-reloc ((b str) (sec-off i64) (rem i64)) -> bool
+  (cond
+    ((fx<= rem 0) t)
+    ((fx> 80 (fx- (len b) sec-off)) nil)
+    ((fx= (rd-u32 b (fx+ sec-off 60)) 0)
+     (check-macho-sects-zero-reloc b (fx+ sec-off 80) (fx- rem 1)))
+    (t nil)))
+
+;; Walks Mach-O 64 load commands: verifies LC_SEGMENT_64 cmdsize == 72 + 80*nsects & nreloc == 0, and returns LC_SYMTAB triple.
+(def- walk-macho-lcmds ((b str) (off i64) (rem i64) (symtab (? (list i64)))) -> (pair bool (? (list i64)))
+  (cond
+    ((fx<= rem 0) (cons t symtab))
+    ((fx> 8 (fx- (len b) off)) (cons nil nil))
+    (t
+     (let ((cmd (rd-u32 b off)) (cmdsz (rd-u32 b (fx+ off 4))))
+       (cond
+         ((or (fx< cmdsz 8) (fx> cmdsz (fx- (len b) off))) (cons nil nil))
+         ((fx= cmd 25)
+          (if (or (fx< cmdsz 72)
+                  (let ((nsects (rd-u32 b (fx+ off 64))))
+                    (or (not (fx= cmdsz (fx+ 72 (fx* 80 nsects))))
+                        (not (check-macho-sects-zero-reloc b (fx+ off 72) nsects)))))
+            (cons nil nil)
+            (walk-macho-lcmds b (fx+ off cmdsz) (fx- rem 1) symtab)))
+         ((and (fx= cmd 2) (fx>= cmdsz 24))
+          (walk-macho-lcmds b (fx+ off cmdsz) (fx- rem 1)
+                            (list (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12)) (rd-u32 b (fx+ off 16)))))
+         (t (walk-macho-lcmds b (fx+ off cmdsz) (fx- rem 1) symtab)))))))
+
+;; Walks nlist_64 entries checking 0 N_UNDF and (N_SECT + N_PEXT, non-STAB) on all N_EXT; returns (ok . ext_count).
+(def- walk-macho-syms ((b str) (symoff i64) (i i64) (n i64) (ext-cnt i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t ext-cnt)
+    (let ((e (fx+ symoff (fx* i 16))))
+      (if (or (fx< e 0) (fx> 16 (fx- (len b) e)))
+        (cons nil 0)
+        (let* ((ntype (byte b (fx+ e 4)))
+               (nstab (fxand ntype 224))
+               (nbase (fxand ntype 14))
+               (is-ext (not (fx= (fxand ntype 1) 0)))
+               (is-pext (not (fx= (fxand ntype 16) 0))))
+          (cond
+            ((fx= nbase 0) (cons nil 0))
+            ((and is-ext (or (not (fx= nstab 0)) (not (fx= nbase 14)) (not is-pext))) (cons nil 0))
+            (t (walk-macho-syms b symoff (fx+ i 1) n (if is-ext (fx+ ext-cnt 1) ext-cnt)))))))))
+
+;; Audits a Mach-O 64 object for magic==0xFEEDFACF, exact LC_SEGMENT_64 size, 0 relocs, 0 UND, N_SECT+N_PEXT, and exact export count.
+(def- audit-macho64! ((path str) (stem str) (want-n i64)) -> bool (!fs-ro)
+  (let ((b (read-file path)))
+    (chk! (cat stem " Mach-O 64 magic != 0xFEEDFACF")
+          (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103)))
+    (let* ((ncmds (rd-u32 b 16))
+           (lc (walk-macho-lcmds b 32 ncmds nil))
+           (_r (chk! (cat stem " Mach-O 64 LC_SEGMENT_64 cmdsize/nreloc or corrupt lcmds") (car lc)))
+           (st (cdr lc))
+           (_s (chk! (cat stem " Mach-O 64 missing LC_SYMTAB") (not (null st))))
+           (symoff (nth 0 st))
+           (nsyms (nth 1 st))
+           (_sb (chk! (cat stem " Mach-O 64 LC_SYMTAB out of bounds")
+                      (and (fx<= symoff (len b)) (fx<= (fx* nsyms 16) (fx- (len b) symoff)))))
+           (sr (walk-macho-syms b symoff 0 nsyms 0)))
+      (chk! (cat stem " Mach-O 64 UND, non-N_SECT export, or missing N_PEXT") (car sr))
+      (chk! (cat stem " Mach-O 64 export count got=" (str (cdr sr)) " want=" (str want-n))
+            (fx= (cdr sr) want-n))
+      t)))
+
+;; Walks ELF64 section headers checking unsigned-nonzero 0 relocs, overflow-free section bounds, and locating SHT_SYMTAB.
+(def- walk-elf64-shdrs ((b str) (shoff i64) (i i64) (shnum i64) (symtab (? (list i64)))) -> (pair bool (? (list i64)))
+  (if (fx>= i shnum)
+    (cons t symtab)
+    (let ((off (fx+ shoff (fx* i 64))))
+      (if (fx> 64 (fx- (len b) off))
+        (cons nil nil)
+        (let ((shtype (rd-u32 b (fx+ off 4)))
+              (f-off (rd-u64-bounded b (fx+ off 24)))
+              (f-sz (rd-u64-bounded b (fx+ off 32)))
+              (entsz (rd-u64-bounded b (fx+ off 56))))
+          (cond
+            ((and (or (fx= shtype 4) (fx= shtype 9)) (rd-u64-nz b (fx+ off 32))) (cons nil nil))
+            ((and (not (fx= shtype 0)) (not (fx= shtype 8))
+                  (or (fx< f-off 0) (fx< f-sz 0) (fx> f-off (len b)) (fx> f-sz (fx- (len b) f-off))))
+             (cons nil nil))
+            ((fx= shtype 2)
+             (if (or (not (fx= entsz 24)) (fx< f-sz 24) (not (fx= (fxmod f-sz 24) 0)))
+               (cons nil nil)
+               (walk-elf64-shdrs b shoff (fx+ i 1) shnum (list f-off (fx/ f-sz 24)))))
+            (t (walk-elf64-shdrs b shoff (fx+ i 1) shnum symtab))))))))
+
+;; Walks Elf64_Sym entries (1..nsyms-1) checking 0 SHN_UNDEF, 0 STB_WEAK/unknown bind, and 100% STV_HIDDEN on globals.
+(def- walk-elf64-syms ((b str) (symoff i64) (i i64) (n i64) (glob-cnt i64)) -> (pair bool i64)
+  (if (fx>= i n)
+    (cons t glob-cnt)
+    (let ((e (fx+ symoff (fx* i 24))))
+      (if (or (fx< e 0) (fx> 24 (fx- (len b) e)))
+        (cons nil 0)
+        (let* ((st-info (byte b (fx+ e 4)))
+               (st-other (byte b (fx+ e 5)))
+               (st-shndx (rd-u16 b (fx+ e 6)))
+               (bind (fxshr st-info 4))
+               (vis (fxand st-other 3)))
+          (cond
+            ((fx= st-shndx 0) (cons nil 0))
+            ((and (not (fx= bind 0)) (not (fx= bind 1))) (cons nil 0))
+            ((and (fx= bind 1) (not (fx= vis 2))) (cons nil 0))
+            (t (walk-elf64-syms b symoff (fx+ i 1) n (if (fx= bind 1) (fx+ glob-cnt 1) glob-cnt)))))))))
+
+;; Audits an ELF64 ET_REL object in pure Alien: 0 relocs, valid section bounds, 0 UND, 0 WEAK, 100% STV_HIDDEN, exact global count.
+(def- audit-elf64! ((path str) (stem str) (want-n i64)) -> bool (!fs-ro)
+  (let ((b (read-file path)))
+    (chk! (cat stem " ELF64 header magic/class/endian/ET_REL invalid")
+          (and (fx>= (len b) 64)
+               (fx= (rd-u32 b 0) 1179403647)
+               (fx= (byte b 4) 2)
+               (fx= (byte b 5) 1)
+               (fx= (rd-u16 b 16) 1)
+               (fx= (rd-u16 b 58) 64)))
+    (let* ((shoff (rd-u64-bounded b 40))
+           (shnum (rd-u16 b 60))
+           (_sh (chk! (cat stem " ELF64 missing/corrupt section header table")
+                      (and (fx> shnum 0) (fx>= shoff 64) (fx<= shoff (len b))
+                           (fx<= (fx* shnum 64) (fx- (len b) shoff)))))
+           (sh (walk-elf64-shdrs b shoff 0 shnum nil))
+           (_sr (chk! (cat stem " ELF64 has non-zero relocations or out-of-bounds section headers") (car sh)))
+           (st (cdr sh))
+           (_st (chk! (cat stem " ELF64 missing SHT_SYMTAB") (not (null st))))
+           (sr (walk-elf64-syms b (nth 0 st) 1 (nth 1 st) 0)))
+      (chk! (cat stem " ELF64 has UND, STB_WEAK, or non-HIDDEN GLOBAL") (car sr))
+      (chk! (cat stem " ELF64 export count got=" (str (cdr sr)) " want=" (str want-n))
+            (fx= (cdr sr) want-n))
+      t)))
+
+;; Replaces byte at off in byte string b with v.
+(def- patch-u8 ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off) (bc/u8-vec-to-bytes (u8-vec-make 1 (fxand v 255))) (sub b (fx+ off 1) (len b))))
+
+;; Negative fail-closed self-test on ELF64 and Mach-O 64 parsers (R4 Astra M5).
+(def- audit-parsers-fail-closed! ((elf-path str) (macho-path str)) -> bool (!fs-ro)
+  (let* ((eb (read-file elf-path))
+         (shoff (rd-u64-bounded eb 40))
+         (shnum (rd-u16 eb 60))
+         (s1 (fx+ shoff 64))
+         ;; Mutate section 1 into SHT_RELA (4) with sh_size = 0x8000000000000000 (high bit set).
+         (eb-rel (patch-u8 (patch-u8 (patch-u8 (patch-u8 eb (fx+ s1 4) 4) (fx+ s1 32) 0) (fx+ s1 33) 0) (fx+ s1 39) 128))
+         ;; Mutate section 1 sh_size high byte to 0x80 (overflowing sh_offset + sh_size > file_len).
+         (eb-oob (patch-u8 eb (fx+ s1 39) 128))
+         (sh-ok (walk-elf64-shdrs eb shoff 0 shnum nil))
+         (st (cdr sh-ok))
+         (sym1 (fx+ (nth 0 st) 24))
+         ;; Mutate symbol 1 binding to STB_WEAK (2) with STV_HIDDEN (2).
+         (eb-wk (patch-u8 (patch-u8 eb (fx+ sym1 4) (fxor 32 (fxand (byte eb (fx+ sym1 4)) 15))) (fx+ sym1 5) 2))
+         (mb (read-file macho-path))
+         (ncmds (rd-u32 mb 16))
+         ;; Mutate LC_SEGMENT_64 (at offset 32) cmdsize by +8 so cmdsize != 72 + 80*nsects.
+         (mb-csz (patch-u8 mb 36 (fx+ (byte mb 36) 8)))
+         (mlc (walk-macho-lcmds mb 32 ncmds nil))
+         (mst (cdr mlc))
+         (ms0 (nth 0 mst))
+         ;; Mutate first Mach-O symbol to external N_PBUD (0x1d = N_PEXT|N_PBUD|N_EXT) and N_ABS (0x13).
+         (mb-pbud (patch-u8 mb (fx+ ms0 4) 29))
+         (mb-abs (patch-u8 mb (fx+ ms0 4) 19)))
+    (chk! "ELF64 parser must reject SHT_RELA sh_size=0x8000000000000000" (not (car (walk-elf64-shdrs eb-rel shoff 0 shnum nil))))
+    (chk! "ELF64 parser must reject out-of-bounds/overflow section" (not (car (walk-elf64-shdrs eb-oob shoff 0 shnum nil))))
+    (chk! "ELF64 parser must reject STB_WEAK symbol" (not (car (walk-elf64-syms eb-wk (nth 0 st) 1 (nth 1 st) 0))))
+    (chk! "Mach-O parser must reject LC_SEGMENT_64 cmdsize != 72 + 80*nsects" (not (car (walk-macho-lcmds mb-csz 32 ncmds nil))))
+    (chk! "Mach-O parser must reject N_PBUD export" (not (car (walk-macho-syms mb-pbud ms0 0 (nth 1 mst) 0))))
+    (chk! "Mach-O parser must reject N_ABS export" (not (car (walk-macho-syms mb-abs ms0 0 (nth 1 mst) 0))))
+    t))
+
+;; Builds one leaf object via build_fs_leaf_obj.aln, checks determinism, and runs ELF64/Mach-O64 audit.
+(def- build-and-audit-leaf! ((tmp str) (src str) (stem str) (target str) (fmt str) (want-n i64))
+  -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (o1 (sh/path-join tmp (cat stem "_1.o")))
+         (o2 (sh/path-join tmp (cat stem "_2.o")))
+         (extra (if (equal fmt "macho64")
+                  (list "--target" target "--format" fmt "--platform" "macos" "--minos" "14.0")
+                  (list "--target" target "--format" fmt)))
+         (base1 (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                              "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                              "--out" o1 "--alien" al "--verifier" vf)
+                        extra))
+         (base2 (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                              "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                              "--out" o2 "--alien" al "--verifier" vf)
+                        extra))
+         (r1 (sh/exec-cmd base1 ""))
+         (_c1 (chk! (cat "build " stem " (" target "/" fmt "): " (at r1 1) (at r1 2)) (fx= (at r1 0) 0)))
+         (r2 (sh/exec-cmd base2 ""))
+         (_c2 (chk! (cat "det rebuild " stem " (" target "/" fmt "): " (at r2 1) (at r2 2)) (fx= (at r2 0) 0)))
+         (_cd (chk! (cat "non-deterministic output for " stem " (" target "/" fmt ")")
+                    (equal (file-sha o1) (file-sha o2)))))
+    (if (equal fmt "elf64")
+      (audit-elf64! o1 stem want-n)
+      (audit-macho64! o1 stem want-n))
+    o1))
+
+;; Gate 2b: verifies libalien_ml_rt.{so,dylib} leaks 0 of all 53 defined W7 CPU-fused leaf globals.
+(def- audit-so-no-leaks! ((os str) (objs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((is-mac (equal os "Darwin"))
+         (so "ext/ml/build/libalien_ml_rt.so")
+         (dy "ext/ml/build/libalien_ml_rt.dylib")
+         (lib (cond ((and is-mac (sh/file-p dy)) dy) ((sh/file-p so) so) (t so)))
+         (nm (sh/which "nm")))
+    (chk! (cat "required runtime shared library missing (run make ml-runtime): " lib) (sh/file-p lib))
+    (chk! "nm required for portable symbol leak audit" (stringp nm))
+    (let* ((obj-cmd (if is-mac
+                      (append (list (str nm) "-gU" "--format=posix") objs)
+                      (append (list (str nm) "--defined-only" "-g" "--format=posix") objs)))
+           (lr (sh/exec-cmd obj-cmd ""))
+           (_ok1 (chk! (cat "nm leaf objs failed: " (at lr 2)) (fx= (at lr 0) 0)))
+           (leaf-syms (collect-nm-syms (s/split-lines (at lr 1)) t (map)))
+           (dyn-cmd (if is-mac
+                      (list (str nm) "-gU" "--format=posix" lib)
+                      (list (str nm) "-D" "--defined-only" "--format=posix" lib)))
+           (dr (sh/exec-cmd dyn-cmd ""))
+           (_ok2 (chk! (cat "nm shared lib failed: " (at dr 2)) (fx= (at dr 0) 0)))
+           (exp-syms (collect-nm-syms (s/split-lines (at dr 1)) nil (map)))
+           (ks (map-keys leaf-syms))
+           (n-leaf (len ks))
+           (leaked (find-leaked-sym ks exp-syms)))
+      (chk! (cat "expected 53 defined globals in W7 CPU-fused leaves, got " (str n-leaf)) (fx= n-leaf 53))
+      (chk! (cat lib " leaks W7 CPU-fused leaf symbol: " leaked) (fx= (len leaked) 0))
+      (print (cat "[PASS] Gate 2: pure-Alien ELF64+Mach-O64 0 relocs/0 UND/HIDDEN+N_PEXT + " lib " leaks 0 of " (str n-leaf) " globals"))
+      t)))
+
+;; Gate 1: verifies both target headers fail closed with #error when ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES is omitted.
+(def- gate1-fail-closed! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((p1 (sh/path-join tmp "neg_ops.c"))
+         (p2 (sh/path-join tmp "neg_verbs.c"))
+         (o1 (sh/path-join tmp "neg_ops.o"))
+         (o2 (sh/path-join tmp "neg_verbs.o"))
+         (_w1 (write-file p1 "#include \"rt_cpu_fused_ops.h\"\nint x;\n"))
+         (_w2 (write-file p2 "#include \"rt_cpu_fused_verbs.h\"\nint x;\n"))
+         (r1 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                "-c" p1 "-o" o1) ""))
+         (r2 (sh/exec-cmd (list cc "-std=c11" "-Iext/ml" "-c" p2 "-o" o2) "")))
+    (chk! "rt_cpu_fused_ops.h must fail closed (#error) without ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+          (and (not (fx= (at r1 0) 0)) (s/contains (at r1 2) "ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES")))
+    (chk! "rt_cpu_fused_verbs.h must fail closed (#error) without ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+          (and (not (fx= (at r2 0) 0)) (s/contains (at r2 2) "ALIEN_ML_HAVE_W7_CPUFUSED_LEAVES")))
+    (print "[PASS] Gate 1: fail-closed #error verified for rt_cpu_fused_ops.h and rt_cpu_fused_verbs.h")
+    t))
+
+;; Direct C-ABI extern declarations for all 53 exported w7cf_* leaves.
+(def- driver-externs () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c w-mul \"w7cf_mul_i64_nonneg\" ((a i64) (b i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-part \"w7cf_partition_units\" ((n i64) (u i64) (t i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-allfin \"w7cf_f32_all_finite\" ((b c-ptr) (bl i64) (n i64)) -> i64)"
+      "(extern-c w-act \"w7cf_parse_gemm_epi_act\" ((s c-ptr) (sl i64)) -> i64)"
+      "(extern-c w-mb \"w7cf_gemm_epi_mb_step\" ((nc i64)) -> i64)"
+      "(extern-c w-gpb \"w7cf_gemm_epi_pool_bounds\" ((m i64) (n i64) (nu i64) (t i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-gepi \"w7cf_plan_gemm_epi\" ((a c-ptr) (al i64) (r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lnf \"w7cf_plan_ln_fwd\" ((f i64) (xd i64) (wd i64) (bd i64) (xn i64) (wn i64) (bn i64) (m i64) (d i64) (e i64) (pm i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lnb \"w7cf_plan_ln_bwd\" ((f i64) (dd i64) (xd i64) (wd i64) (dn i64) (xn i64) (wn i64) (m i64) (d i64) (e i64) (pm i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-ewcp \"w7cf_ew_chain_parse_step\" ((s c-ptr) (sl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-ewc \"w7cf_plan_ew_chain\" ((f i64) (dt i64) (n i64) (ns i64) (pm i64)) -> i64)"
+      "(extern-c w-ewp \"w7cf_ewp_plan_op\" ((k i64) (s c-ptr) (sl i64) (f i64) (ad i64) (bd i64) (dd i64) (an i64) (bn i64) (pt i64)) -> i64)"
+      "(extern-c w-cat2 \"w7cf_cpy_concat2_plan\" ((f i64) (ad i64) (bd i64) (an i64) (bn i64) (ez i64) (r i64) (ac i64) (bc i64) (pt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-strp \"w7cf_cpy_strided_plan\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-pinp \"w7cf_pin_parse_proc_stat\" ((b c-ptr) (bl i64) (o c-ptr) (ol i64) (c i64)) -> i64)"
+      "(extern-c w-pins \"w7cf_pin_select_idle\" ((a c-ptr) (al i64) (b c-ptr) (bl i64) (m c-ptr) (ml i64) (c i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-wpf \"w7cf_wpack_parse_fmt\" ((s c-ptr) (sl i64)) -> i64)"
+      "(extern-c w-q8b \"w7cf_wpack_q8_bytes\" ((n i64) (k i64)) -> i64)"
+      "(extern-c w-q4b \"w7cf_wpack_q4_bytes\" ((n i64) (k i64)) -> i64)"
+      "(extern-c w-q0b \"w7cf_wpack_q80_bytes\" ((n i64) (k i64)) -> i64)"
+      "(extern-c w-prng \"w7cf_wpq_panel_range\" ((ng i64) (t i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-pq8 \"w7cf_wpq_pack_q8_range\" ((q c-ptr) (ql i64) (d c-ptr) (dl i64) (n i64) (k i64) (g0 i64) (g1 i64)) -> i64)"
+      "(extern-c w-pq4 \"w7cf_wpq_pack_q4_range\" ((q c-ptr) (ql i64) (s c-ptr) (sl i64) (d c-ptr) (dl i64) (n i64) (k i64) (g0 i64) (g1 i64)) -> i64)"
+      "(extern-c w-pq0 \"w7cf_wpq0_pack_range\" ((q c-ptr) (ql i64) (d c-ptr) (dl i64) (n i64) (k i64) (p0 i64) (p1 i64)) -> i64)"
+      "(extern-c w-pwg \"w7cf_plan_wpq_gemm\" ((m i64) (n i64) (k i64) (q4 i64) (pt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-pw0 \"w7cf_plan_wpq0_gemm\" ((m i64) (n i64) (k i64) (pt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-pwq \"w7cf_plan_wpack_qgemm\" ((ms c-ptr) (ml i64) (f i64) (ad i64) (qd i64) (sd i64) (an i64) (qn i64) (sn i64) (m i64) (n i64) (k i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-btcap \"w7cf_lv_bt_ht_cap\" ((bs i64) (sp i64) (ep i64)) -> i64)"
+      "(extern-c w-btchk \"w7cf_lv_check_writable_bt\" ((bt c-ptr) (bl i64) (bs i64) (sp i64) (ep i64) (nb i64) (ht c-ptr) (hl i64)) -> i64)"
+      "(extern-c w-kvchk \"w7cf_lv_check_kv_handles\" ((tk c-ptr) (tl i64) (nl i64) (dk c-ptr) (dl i64) (hd i64) (ht c-ptr) (hl i64)) -> i64)"
+      "(extern-c w-lvg \"w7cf_lv_validate_geom\" ((db c-ptr) (dl i64) (dn i64) (mn i64) (kn i64) (m i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lvm \"w7cf_lv_validate_meta\" ((mb c-ptr) (ml i64) (m i64) (v i64) (np i64) (w i64) (bs i64)) -> i64)"
+      "(extern-c w-lvws \"w7cf_lv_plan_workspace\" ((m i64) (d i64) (kw i64) (ff i64) (v i64) (hd i64) (pt i64) (ms i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lvqkv \"w7cf_lv_qkv_subranges\" ((uq i64) (uk i64) (d i64) (kw i64) (u0 i64) (u1 i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lvsc \"w7cf_lv_worker_sched\" ((d i64) (kw i64) (ff i64) (v i64) (nt i64) (dr i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-argm \"w7cf_f32_argmax_probe\" ((lg c-ptr) (ll i64) (v i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lsqs \"w7cf_ls_qslot_sizes\" ((md i64) (n i64) (k i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lsg \"w7cf_ls_validate_geom\" ((pb c-ptr) (pl i64) (pn i64) (mb c-ptr) (ml i64) (mn i64) (kd i64) (mx i64) (av i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lsws \"w7cf_ls_plan_workspace\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-lsin \"w7cf_ls_init_state\" ((st c-ptr) (sl i64) (e c-ptr) (el i64) (ne i64) (em c-ptr) (eml i64) (df c-ptr) (dfl i64)) -> i64)"
+      "(extern-c w-lsnx \"w7cf_ls_next_step\" ((st c-ptr) (sl i64) (bt c-ptr) (bl i64) (tk c-ptr) (tkl i64) (ps c-ptr) (psl i64) (so c-ptr) (sol i64)) -> i64)"
+      "(extern-c w-lsft \"w7cf_ls_fill_target_slots\" ((st c-ptr) (sl i64) (bt c-ptr) (bl i64) (sr c-ptr) (srl i64) (md i64) (m i64) (tk c-ptr) (tkl i64) (ps c-ptr) (psl i64) (so c-ptr) (sol i64)) -> i64)"
+      "(extern-c w-lscp \"w7cf_ls_commit_plain\" ((st c-ptr) (sl i64) (tk i64) (e c-ptr) (el i64) (ne i64) (em c-ptr) (eml i64) (df c-ptr) (dfl i64)) -> i64)"
+      "(extern-c w-lscv \"w7cf_ls_commit_verify\" ((st c-ptr) (sl i64) (tt c-ptr) (ttl i64) (pr c-ptr) (prl i64) (e c-ptr) (el i64) (ne i64) (ko i64) (em c-ptr) (eml i64) (df c-ptr) (dfl i64)) -> i64)"
+      "(extern-c w-pnt \"w7cf_cfo_par_nt\" ((n i64) (al i64) (p i64) (pm i64)) -> i64)"
+      "(extern-c w-vidx \"w7cf_verb_index\" ((s c-ptr) (sl i64)) -> i64)"
+      "(extern-c w-vpln \"w7cf_verb_is_plan\" ((i i64)) -> i64)"
+      "(extern-c w-optn \"w7cf_is_opt_none\" ((s c-ptr) (sl i64)) -> i64)"
+      "(extern-c w-idle \"w7cf_is_str_idle\" ((s c-ptr) (sl i64)) -> i64)"
+      "(extern-c w-vsig \"w7cf_verb_sig\" ((i i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-vpl \"w7cf_cfo_plan_verb\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c w-cet \"w7cf_ce_validate_targets\" ((t c-ptr) (tl i64) (dt i64) (n i64) (v i64) (ig i64)) -> i64)"
+      "(extern-c w-hseg \"w7cf_sdpa_head_seg\" ((r i64) (r1 i64) (sq i64) (sk i64) (ca i64) (o c-ptr) (ol i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- write-str! ((p c-ptr) (s str) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i (len s)) (len s) (progn (ffi-write-u8 p i (byte s i)) (write-str! p s (fx+ i 1)))))")
+    "\n"))
+
+;; Direct C-ABI parity checks for core (16) + wpack (11) leaves.
+(def- driver-part1 () -> str
+  (string-join
+    (list
+      "(def- test-core-wpack! () -> bool (!io !ffi)"
+      "  (let ((buf (c-calloc 1 4096)) (out (c-calloc 1 4096)) (dst (c-calloc 1 4096)) (sc (c-calloc 1 1024)))"
+      "    (chk! \"mul ok\" (and (fx= (w-mul 7 9 out 8) 1) (fx= (ffi-read-i64-fx out 0) 63)))"
+      "    (chk! \"mul ovf\" (fx= (w-mul 1099511627776 1099511627776 out 8) 0))"
+      "    (chk! \"part_units\" (and (fx= (w-part 100 16 0 2 out 16) 1) (fx= (ffi-read-i64-fx out 0) 0) (fx= (ffi-read-i64-fx out 8) 64)))"
+      "    (let ((n (write-str! buf \"gelu_tanh\" 0))) (chk! \"act gelu_tanh\" (fx= (w-act buf n) 4)))"
+      "    (let ((n (write-str! buf \"relu_bwd\" 0))) (chk! \"act relu_bwd\" (fx= (w-act buf n) 6)))"
+      "    (let ((n (write-str! buf \"bogus\" 0))) (chk! \"act bogus\" (fx= (w-act buf n) -1)))"
+      "    (chk! \"mb_step 512\" (fx= (w-mb 512) 256))"
+      "    (chk! \"mb_step 1024\" (fx= (w-mb 1024) 128))"
+      "    (chk! \"gemm_epi_bounds\" (and (fx= (w-gpb 64 128 0 1 4 out 32) 1) (fx= (ffi-read-i64-fx out 0) 16) (fx= (ffi-read-i64-fx out 8) 32)))"
+      "    (ffi-write-i32 buf 0 1065353216) (ffi-write-i32 buf 4 2143289344)"
+      "    (chk! \"all_finite catches NaN\" (fx= (w-allfin buf 8 2) 0))"
+      "    (chk! \"ln_fwd -0.0 eps ok\" (fx= (w-lnf 6 0 0 -1 32 8 0 4 8 2147483648 16 out 24) 0))"
+      "    (chk! \"ln_fwd NaN eps err\" (fx= (w-lnf 6 0 0 -1 32 8 0 4 8 2143289344 16 out 24) 6))"
+      "    (chk! \"ln_bwd ok\" (and (fx= (w-lnb 30 0 0 0 512 512 8 64 8 0 16 out 56) 0) (fx= (ffi-read-i64-fx out 16) 528)))"
+      "    (let ((n (write-str! buf \"rsubs:2.5\" 0)))"
+      "      (chk! \"ewc rsubs\" (and (fx= (w-ewcp buf n out 16) 1) (fx= (ffi-read-i64-fx out 0) 16) (fx= (ffi-read-i64-fx out 8) 5))))"
+      "    (chk! \"ewc_plan\" (fx= (w-ewc 6 0 65536 3 16) 16))"
+      "    (let ((n (write-str! buf \"silu\" 0))) (chk! \"ewp silu\" (fx= (w-ewp 0 buf n 2 0 -1 0 65536 0 8) (fxor (fxshl 3 16) 8))))"
+      "    (chk! \"concat2_plan\" (and (fx= (w-cat2 6 0 0 20000 20000 4 100 200 200 8 out 16) 1) (fx= (ffi-read-i64-fx out 0) 40000)))"
+      "    (let ((ps \"cpu  1 2 3 4 5\\ncpu0 1 2 3 100 5\\ncpu1 1 2 3 250 10\\ncpu0x bad\\n\"))"
+      "      (let ((n (write-str! buf ps 0)))"
+      "        (chk! \"pin parse preserves valid cpu0\" (and (fx= (w-pinp buf n out 64 4) 2) (fx= (ffi-read-i64-fx out 0) 105) (fx= (ffi-read-i64-fx out 8) 260)))))"
+      "    (ffi-write-i64 buf 0 100) (ffi-write-i64 buf 8 100) (ffi-write-i64 dst 0 150) (ffi-write-i64 dst 8 300) (ffi-write-i64 sc 0 3)"
+      "    (chk! \"pin select top idle cpu1 first\" (and (fx= (w-pins buf 16 dst 16 sc 8 2 2 out 8) 1) (fx= (ffi-read-u32 out 0) 1) (fx= (ffi-read-u32 out 4) 0)))"
+      "    (let ((n (write-str! buf \"q4_g32\" 0))) (chk! \"wpack fmt q4\" (fx= (w-wpf buf n) 4)))"
+      "    (chk! \"q8_bytes(17,5)==256\" (fx= (w-q8b 17 5) 256))"
+      "    (chk! \"q4_bytes(16,32)==320\" (fx= (w-q4b 16 32) 320))"
+      "    (chk! \"q80_bytes(33,4)==256\" (fx= (w-q0b 33 4) 256))"
+      "    (chk! \"panel_range\" (and (fx= (w-prng 10 1 3 out 16) 1) (fx= (ffi-read-i64-fx out 0) 3) (fx= (ffi-read-i64-fx out 8) 6)))"
+      "    (ffi-write-u8 buf 0 1) (ffi-write-u8 buf 1 2) (ffi-write-u8 buf 2 3) (ffi-write-u8 buf 3 4)"
+      "    (chk! \"pack_q8\" (and (fx= (w-pq8 buf 4 dst 64 1 4 0 1) 0) (fx= (ffi-read-u8 dst 0) 129) (fx= (ffi-read-u8 dst 4) 128)))"
+      "    (chk! \"pack_q0\" (and (fx= (w-pq0 buf 4 dst 128 1 4 0 1) 0) (fx= (ffi-read-u8 dst 0) 1) (fx= (ffi-read-u8 dst 32) 2)))"
+      "    (ffi-write-u8 buf 0 33) (ffi-write-i32 sc 0 1065353216)"
+      "    (chk! \"pack_q4\" (and (fx= (w-pq4 buf 16 sc 4 dst 320 1 32 0 1) 0) (fx= (ffi-read-u32 dst 256) 1065353216)))"
+      "    (chk! \"plan_wpq\" (fx= (w-pwg 4 64 128 1 8 out 88) 1))"
+      "    (chk! \"plan_wp0\" (fx= (w-pw0 4 64 128 8 out 24) 1))"
+      "    (let ((n (write-str! buf \"q8_vnni\" 0))) (chk! \"plan_wpack_qgemm\" (fx= (w-pwq buf n 6 0 9 0 128 512 16 4 16 32 out 24) 1)))"
+      "    (c-free buf) (c-free out) (c-free dst) (c-free sc) t))")
+    "\n"))
+
+;; Direct C-ABI parity checks for llama (17) + verbs (9) leaves including C2 bad poss[1].
+(def- driver-part2 () -> str
+  (string-join
+    (list
+      "(def- check-verbs-loop ((buf c-ptr) (vs (list str)) (i i64)) -> bool (!io !ffi)"
+      "  (if (null vs) t"
+      "    (let ((n (write-str! buf (car vs) 0)))"
+      "      (chk! (cat \"verb idx \" (car vs)) (fx= (w-vidx buf n) i))"
+      "      (chk! (cat \"verb is_plan \" (car vs))"
+      "            (fx= (w-vpln i) (if (and (fx>= i 23) (fx<= i 27)) 0 1)))"
+      "      (check-verbs-loop buf (cdr vs) (fx+ i 1)))))"
+      "(def- test-llama-verbs! () -> bool (!io !ffi)"
+      "  (let ((buf (c-calloc 1 4096)) (out (c-calloc 1 4096)) (ht (c-calloc 1 65536)) (aux (c-calloc 1 4096)))"
+      "    (chk! \"bt_ht_cap\" (fx= (w-btcap 16 0 32) 2))"
+      "    (ffi-write-i32 buf 0 2) (ffi-write-i32 buf 4 5)"
+      "    (chk! \"bt valid\" (fx= (w-btchk buf 8 16 0 32 8 ht 256) 1))"
+      "    (ffi-write-i32 buf 4 2)"
+      "    (chk! \"bt alias rejected\" (fx= (w-btchk buf 8 16 0 32 8 ht 256) 0))"
+      "    (ffi-write-i64 buf 0 10) (ffi-write-i64 buf 8 11) (ffi-write-i64 aux 0 12) (ffi-write-i64 aux 8 13)"
+      "    (chk! \"kv unique ok\" (fx= (w-kvchk buf 16 1 aux 16 1 ht 65536) 0))"
+      "    (ffi-write-i64 aux 8 10)"
+      "    (chk! \"kv shared rejected\" (fx= (w-kvchk buf 16 1 aux 16 1 ht 65536) 3))"
+      "    (ffi-write-i32 buf 0 1) (ffi-write-i32 buf 4 2) (ffi-write-i32 buf 8 0) (ffi-write-i32 buf 12 17)"
+      "    (ffi-write-i32 buf 16 0) (ffi-write-i32 buf 20 0) (ffi-write-i32 buf 24 0) (ffi-write-i32 buf 28 1)"
+      "    (ffi-write-i32 buf 32 0) (ffi-write-i32 buf 36 1)"
+      "    (chk! \"lv_validate_meta C2 poss[1]=17\" (fx= (w-lvm buf 40 2 8 16 2 4) 2))"
+      "    (ffi-write-i32 buf 12 2000000000)"
+      "    (chk! \"lv_validate_meta C2 poss[1]=2e9\" (fx= (w-lvm buf 40 2 8 16 2 4) 2))"
+      "    (ffi-write-i32 buf 12 -1)"
+      "    (chk! \"lv_validate_meta C2 poss[1]=-1\" (fx= (w-lvm buf 40 2 8 16 2 4) 2))"
+      "    (ffi-write-i32 buf 0 -2147483648) (ffi-write-i32 buf 4 0) (ffi-write-i32 buf 8 1065353216)"
+      "    (chk! \"argmax_probe\" (and (fx= (w-argm buf 12 3 out 24) 1) (fx= (ffi-read-i64-fx out 8) 2) (fx= (ffi-read-i64-fx out 16) 0)))"
+      "    (chk! \"ls_qslot_sizes q4\" (and (fx= (w-lsqs 3 32 64 out 24) 1) (fx= (ffi-read-i64-fx out 0) 1024) (fx= (ffi-read-i64-fx out 8) 64)))"
+      "    (chk! \"lv_qkv_subranges\" (fx= (w-lvqkv 4 2 64 32 0 8 out 48) 1))"
+      "    (chk! \"lv_worker_sched\" (fx= (w-lvsc 64 32 128 1024 8 0 out 80) 1))"
+      "    (chk! \"lv_plan_ws\" (fx= (w-lvws 4 64 32 128 1024 32 8 1073741824 out 64) 1))"
+      "    (let ((verbs (list \"CPU_RMSNORM_FWD\" \"CPU_RMSNORM_BWD_DX\" \"CPU_RMSNORM_BWD_DW\""
+      "                       \"CPU_LAYERNORM_FWD\" \"CPU_LAYERNORM_BWD_DX\""
+      "                       \"CPU_SOFTMAX_FWD\" \"CPU_SOFTMAX_BWD\""
+      "                       \"CPU_GELU_TANH_FWD\" \"CPU_SWIGLU_FWD\" \"CPU_SWIGLU_BWD_GATE\" \"CPU_SWIGLU_BWD_UP\""
+      "                       \"CPU_ROPE_NEOX_FWD\" \"CPU_ROPE_NEOX_BWD\""
+      "                       \"CPU_SDPA_FWD\" \"CPU_SDPA_BWD_Q\" \"CPU_SDPA_BWD_KV\""
+      "                       \"CPU_CE_FWD\" \"CPU_CE_BWD\""
+      "                       \"CPU_LINEAR_BIAS\" \"CPU_SUM_SQ_F64\""
+      "                       \"CPU_ADAMW_M\" \"CPU_ADAMW_V\" \"CPU_ADAMW_PARAM\""
+      "                       \"CPU_WPACK\" \"CPU_POOL_PIN\" \"CPU_QD_PACK_FILE\" \"CPU_LLAMA_VERIFY_F32\" \"CPU_LLAMA_SPEC_RUN\""
+      "                       \"CPU_PAD_1D\" \"CPU_PAD_2D\" \"CPU_ROPE_INTERLEAVED\" \"CPU_SDPA_BIAS_FWD\""
+      "                       \"CPU_CONV1D_FWD\" \"CPU_CONV2D_FWD\" \"CPU_CONV_TRANSPOSE2D_FWD\" \"CPU_ISTFT_F64\")))"
+      "      (check-verbs-loop buf verbs 0))"
+      "    (let ((n (write-str! buf \"none\" 0))) (chk! \"opt_none\" (fx= (w-optn buf n) 1)))"
+      "    (let ((n (write-str! buf \"idle\" 0))) (chk! \"str_idle\" (fx= (w-idle buf n) 1)))"
+      "    (chk! \"par_nt\" (fx= (w-pnt 1000 64 1 16) 16))"
+      "    (chk! \"verb_sig 0..27\" (and (fx= (w-vsig 0 out 16) 1) (fx= (w-vsig 27 out 16) 1) (fx= (w-vsig 28 out 16) 0)))"
+      "    (ffi-write-i32 buf 0 2) (ffi-write-i32 buf 4 -100) (ffi-write-i32 buf 8 0)"
+      "    (chk! \"ce_validate ok\" (fx= (w-cet buf 12 2 3 5 -100) 2))"
+      "    (ffi-write-i32 buf 8 5)"
+      "    (chk! \"ce_validate oob\" (fx= (w-cet buf 12 2 3 5 -100) -1))"
+      "    (chk! \"sdpa_head_seg\" (and (fx= (w-hseg 5 10 4 4 1 out 32) 1) (fx= (ffi-read-i64-fx out 0) 1) (fx= (ffi-read-i64-fx out 8) 1)))"
+      "    (c-free buf) (c-free out) (c-free ht) (c-free aux) t))")
+    "\n"))
+
+;; Seeded hostile fuzz pass exercising ALL 53 exported w7cf_* symbols with adversarial args/lengths.
+(def- driver-fuzz () -> str
+  (string-join
+    (list
+      "(def- xorsh ((x i64)) -> i64"
+      "  (let* ((a (fxand (fxxor x (fxshl (fxand x 33554431) 13)) 1152921504606846975))"
+      "         (b (fxxor a (fxshr a 7)))"
+      "         (c (fxand (fxxor b (fxshl (fxand b 16777215) 17)) 1152921504606846975))) c))"
+      "(def- pick-adv ((st i64)) -> i64"
+      "  (let ((k (fxand st 15)))"
+      "    (cond ((fx= k 0) -1) ((fx= k 1) 0) ((fx= k 2) 1) ((fx= k 3) -1152921504606846976)"
+      "          ((fx= k 4) 1152921504606846975) ((fx= k 5) 2147483647) ((fx= k 6) 2147483648)"
+      "          ((fx= k 7) -1000000) ((fx= k 8) 32) ((fx= k 9) 16) ((fx= k 10) 4)"
+      "          ((fx= k 11) 7) ((fx= k 12) 64) ((fx= k 13) 256) ((fx= k 14) 512) (t 3))))"
+      "(def- pick-len ((st i64)) -> i64"
+      "  (let ((k (fxand st 7)))"
+      "    (cond ((fx= k 0) -1) ((fx= k 1) 0) ((fx= k 2) 1) ((fx= k 3) 7)"
+      "          ((fx= k 4) 15) ((fx= k 5) 64) ((fx= k 6) -1152921504606846976) (t 512))))"
+      "(def- fuzz-loop ((i i64) (seed i64) (b1 c-ptr) (b2 c-ptr) (b3 c-ptr) (b4 c-ptr)) -> i64 !ffi"
+      "  (if (fx>= i 128) seed"
+      "    (let* ((s1 (xorsh seed)) (a (pick-adv s1)) (s2 (xorsh s1)) (b (pick-adv s2))"
+      "           (s3 (xorsh s2)) (c (pick-adv s3)) (s4 (xorsh s3)) (d (pick-adv s4))"
+      "           (l1 (pick-len (fxshr s1 4))) (l2 (pick-len (fxshr s2 4))))"
+      "      (ffi-write-i64 b1 0 a) (ffi-write-i64 b1 8 b) (ffi-write-i64 b1 16 c) (ffi-write-i64 b1 24 d)"
+      "      (w-mul a b b2 l2) (w-part a b c d b2 l2) (w-allfin b1 l1 c)"
+      "      (w-act b1 l1) (w-mb a) (w-gpb a b c d (pick-adv s4) b2 l2) (w-gepi b1 l1 b1 l1 b2 l2)"
+      "      (w-lnf a b c d a b c d a b c b2 l2) (w-lnb a b c d a b c d a b c b2 l2)"
+      "      (w-ewcp b1 l1 b2 l2) (w-ewc a b c d a) (w-ewp a b1 l1 b c d a b c d)"
+      "      (w-cat2 a b c d a b c d a b b2 l2) (w-strp b1 l1 b2 l2)"
+      "      (w-pinp b1 l1 b2 l2 c) (w-pins b1 l1 b2 l2 b3 l1 a b b4 l2)"
+      "      (w-wpf b1 l1) (w-q8b a b) (w-q4b a b) (w-q0b a b) (w-prng a b c b2 l2)"
+      "      (w-pq8 b1 l1 b2 l2 a b c d) (w-pq4 b1 l1 b3 l1 b2 l2 a b c d) (w-pq0 b1 l1 b2 l2 a b c d)"
+      "      (w-pwg a b c d a b2 l2) (w-pw0 a b c d b2 l2)"
+      "      (w-pwq b1 l1 a b c d a b c d a b b2 l2)"
+      "      (w-btcap a b c) (w-btchk b1 l1 a b c d b2 l2) (w-kvchk b1 l1 a b3 l1 b b2 l2)"
+      "      (w-lvg b1 l1 a b c d b2 l2) (w-lvm b1 l1 a b c d a)"
+      "      (w-lvws a b c d a b c d b2 l2) (w-lvqkv a b c d a b b2 l2) (w-lvsc a b c d a b b2 l2)"
+      "      (w-argm b1 l1 c b2 l2) (w-lsqs a b c b2 l2)"
+      "      (w-lsg b1 l1 a b3 l1 b c d a b2 l2) (w-lsws b1 l1 b2 l2)"
+      "      (w-lsin b1 l1 b3 l1 c b2 l2 b4 l2) (w-lsnx b1 l1 b3 l1 b2 l2 b4 l2 b2 l2)"
+      "      (w-lsft b1 l1 b3 l1 b3 l1 a b b2 l2 b4 l2 b2 l2)"
+      "      (w-lscp b1 l1 a b3 l1 c b2 l2 b4 l2)"
+      "      (w-lscv b1 l1 b3 l1 b3 l1 b3 l1 a b b2 l2 b4 l2)"
+      "      (w-pnt a b c d) (w-vidx b1 l1) (w-vpln a) (w-optn b1 l1) (w-idle b1 l1)"
+      "      (w-vsig a b2 l2) (w-vpl b1 l1 b2 l2) (w-cet b1 l1 a b c d) (w-hseg a b c d a b2 l2)"
+      "      (fuzz-loop (fx+ i 1) s4 b1 b2 b3 b4))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-core-wpack!)"
+      "  (test-llama-verbs!)"
+      "  (let ((b1 (c-calloc 1 4096)) (b2 (c-calloc 1 4096)) (b3 (c-calloc 1 4096)) (b4 (c-calloc 1 4096)))"
+      "    (fuzz-loop 0 98765432101234567 b1 b2 b3 b4)"
+      "    (c-free b1) (c-free b2) (c-free b3) (c-free b4))"
+      "  (print \"W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK\")"
+      "  0)")
+    "\n"))
+
+;; C11 Clang trapping-UBSan header & extern declarations for Gate 3c.
+(def- ubsan-c-head () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include <limits.h>"
+      "#define CHK(cond, msg) do { if (!(cond)) { fprintf(stderr, \"UBSAN FAIL: %s\\n\", (msg)); return 1; } } while (0)"
+      "extern int64_t w7cf_mul_i64_nonneg(int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_partition_units(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_f32_all_finite(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7cf_parse_gemm_epi_act(const uint8_t *, int64_t);"
+      "extern int64_t w7cf_gemm_epi_mb_step(int64_t);"
+      "extern int64_t w7cf_gemm_epi_pool_bounds(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_plan_gemm_epi(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_plan_ln_fwd(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_plan_ln_bwd(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_ew_chain_parse_step(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_plan_ew_chain(int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_ewp_plan_op(int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_cpy_concat2_plan(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_cpy_strided_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_pin_parse_proc_stat(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7cf_pin_select_idle(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_wpack_parse_fmt(const uint8_t *, int64_t);"
+      "extern int64_t w7cf_wpack_q8_bytes(int64_t, int64_t);"
+      "extern int64_t w7cf_wpack_q4_bytes(int64_t, int64_t);"
+      "extern int64_t w7cf_wpack_q80_bytes(int64_t, int64_t);"
+      "extern int64_t w7cf_wpq_panel_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_wpq_pack_q8_range(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_wpq_pack_q4_range(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_wpq0_pack_range(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_plan_wpq_gemm(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_plan_wpq0_gemm(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_plan_wpack_qgemm(const uint8_t *,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_lv_bt_ht_cap(int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_lv_check_writable_bt(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_lv_check_kv_handles(const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_lv_validate_geom(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_lv_validate_meta(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_lv_plan_workspace(int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_lv_qkv_subranges(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_lv_worker_sched(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_f32_argmax_probe(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_ls_qslot_sizes(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_ls_validate_geom(const uint8_t *,int64_t,int64_t,const uint8_t *,int64_t,int64_t,int64_t,int64_t,int64_t,uint8_t*,int64_t);"
+      "extern int64_t w7cf_ls_plan_workspace(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_ls_init_state(uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
+      "extern int64_t w7cf_ls_next_step(uint8_t *,int64_t,const uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
+      "extern int64_t w7cf_ls_fill_target_slots(const uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
+      "extern int64_t w7cf_ls_commit_plain(uint8_t *,int64_t,int64_t,const uint8_t *,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
+      "extern int64_t w7cf_ls_commit_verify(uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,const uint8_t *,int64_t,int64_t,int64_t,uint8_t *,int64_t,uint8_t *,int64_t);"
+      "extern int64_t w7cf_cfo_par_nt(int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_verb_index(const uint8_t *, int64_t);"
+      "extern int64_t w7cf_verb_is_plan(int64_t);"
+      "extern int64_t w7cf_is_opt_none(const uint8_t *, int64_t);"
+      "extern int64_t w7cf_is_str_idle(const uint8_t *, int64_t);"
+      "extern int64_t w7cf_verb_sig(int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_cfo_plan_verb(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_ce_validate_targets(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7cf_sdpa_head_seg(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7cf_call_prod_optimal_k(int64_t, int64_t, int64_t, double, double);"
+      "static uint64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);"
+      "  return (uint64_t)t.tv_sec * 1000000000ULL + (uint64_t)t.tv_nsec; }")
+    "\n"))
+
+;; Companion C11 shim compiling production rt_ls_optimal_k directly from ext/ml/rt_cpu_fused_ops.h.
+(def- prod-optk-c () -> str
+  (string-join
+    (list
+      "#include \"rt_common.h\""
+      "#include \"rt_path_guard.h\""
+      "#include \"rt_cublas.h\""
+      "#include \"rt_cublaslt.h\""
+      "#include \"rt_cuda_kernels.h\""
+      "#include \"rt_cpu_bf16.h\""
+      "#include \"rt_neon_ops.h\""
+      "#include \"rt_metal_ops.h\""
+      "#include \"rt_vulkan_dispatch.h\""
+      "#include \"rt_metal_dispatch.h\""
+      "#include \"rt_qdecode.h\""
+      "#include \"rt_ops.h\""
+      "#include \"rt_gemm.h\""
+      "#include \"rt_cpu_fused_ops.h\""
+      "int64_t w7cf_call_prod_optimal_k(int64_t acc, int64_t dr, int64_t km, double td, double tv) {"
+      "  return rt_ls_optimal_k(acc, dr, km, td, tv); }")
+    "\n"))
+
+;; C11 trapping-UBSan boundary tests for metadata, scheduling and workspace limits.
+(def- ubsan-c-boundaries () -> str
+  (string-join
+    (list
+      "static int test_c2_h1_h2_m2_m3(void) {"
+      "  /* C2: untrusted poss[1] in w7cf_lv_validate_meta */"
+      "  int32_t meta[10] = {1, 2, 0, 1, 0, 0, 0, 1, 0, 1};"
+      "  CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, 2, 4) == 0, \"C2 valid\");"
+      "  int32_t badp[5] = {17, 2000000000, -1, INT32_MIN, INT32_MAX};"
+      "  for (int i = 0; i < 5; ++i) { meta[3] = badp[i];"
+      "    CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, 2, 4) == 2, \"C2 reject bad poss[1]\"); }"
+      "  CHK(w7cf_lv_validate_meta((const uint8_t *)meta, 40, 2, 8, 16, INT64_MAX, 4) == 1, \"C2 huge width\");"
+      "  /* H1: w7cf_lv_worker_sched & w7cf_wpq_panel_range 64-bit overflows */"
+      "  int64_t sc[10]; int64_t bad_nt[6] = {0, -1, INT64_MIN, (1LL << 61), 1152921504606846976LL, INT64_MAX};"
+      "  for (int i = 0; i < 6; ++i) CHK(w7cf_lv_worker_sched(64, 32, 128, 1024, bad_nt[i], 0, (uint8_t *)sc, 80) == 0, \"H1 sched reject\");"
+      "  CHK(w7cf_lv_worker_sched(64, 32, 128, 1024, 1152921504606846975LL, 0, (uint8_t *)sc, 80) == 1, \"H1 sched max ok\");"
+      "  /* R3 M2: w7cf_lv_worker_sched(INT64_MAX, 16, 1, 1, 1, 0) -> w7cf_lv_qkv_subranges exact tail, 0 wrap */"
+      "  CHK(w7cf_lv_worker_sched(INT64_MAX, 16, 1, 1, 1, 0, (uint8_t *)sc, 80) == 1, \"M2 sched INT64_MAX\");"
+      "  int64_t uq = sc[0], uk = sc[1], sub[6];"
+      "  CHK(uq == ((INT64_MAX >> 4) + 1) && uk == 1, \"M2 sched uq/uk exact\");"
+      "  CHK(w7cf_lv_qkv_subranges(uq, uk, INT64_MAX, 16, uq - 1, uq, (uint8_t *)sub, 48) == 1, \"M2 qkv tail ok\");"
+      "  CHK(sub[0] == 9223372036854775792LL && sub[1] == 9223372036854775807LL && sub[2] == 0 && sub[3] == 0 && sub[4] == 0 && sub[5] == 0, \"M2 exact tail [9223372036854775792, 9223372036854775807)\");"
+      "  CHK(w7cf_lv_qkv_subranges(uq, uk, INT64_MAX, 16, uq - 1, INT64_MAX, (uint8_t *)sub, 48) == 1, \"M2 qkv wide u1 ok\");"
+      "  CHK(sub[0] == 9223372036854775792LL && sub[1] == 9223372036854775807LL && sub[2] == 0 && sub[3] == 16 && sub[4] == 0 && sub[5] == 16, \"M2 wide u1 clamped non-negative\");"
+      "  CHK(w7cf_lv_qkv_subranges(uq + 1, 1, INT64_MAX, 16, 0, 1, (uint8_t *)sub, 48) == 0, \"M2 reject uq > ceil(INT64_MAX/16)\");"
+      "  CHK(w7cf_lv_qkv_subranges(1, uq + 1, 16, INT64_MAX, 0, 1, (uint8_t *)sub, 48) == 0, \"M2 reject uk > ceil(INT64_MAX/16)\");"
+      "  /* R3 M3: w7cf_ls_plan_workspace kd + 1 overflow & kd > 15 fail-closed */"
+      "  int64_t lreq[14] = {32, 32, 32, 32, 32, INT64_MAX, 0, 0, 1, 32, 1, 64, 64, 16777216};"
+      "  int64_t lpln[19];"
+      "  CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=INT64_MAX rejected\");"
+      "  lreq[5] = 16; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=16 rejected\");"
+      "  lreq[5] = -1; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 0, \"M3 kd=-1 rejected\");"
+      "  lreq[5] = 15; CHK(w7cf_ls_plan_workspace((const uint8_t *)lreq, sizeof(lreq), (uint8_t *)lpln, sizeof(lpln)) == 1 && lpln[0] == 16, \"M3 kd=15 valid\");"
+      "  int64_t rng[2]; uint64_t seed = 0x9e3779b97f4a7c15ULL;"
+      "  int64_t cases[4][3] = {{INT64_MAX, 1LL<<61, 1LL<<62}, {INT64_MAX, (1LL<<62)-1, 1LL<<62},"
+      "                         {(1LL<<62)-1, (1LL<<61)-1, 1LL<<62}, {INT64_MAX, INT64_MAX-1, INT64_MAX}};"
+      "  for (int i = 0; i < 4; ++i) {"
+      "    int64_t ng = cases[i][0], tid = cases[i][1], nt = cases[i][2];"
+      "    int64_t rc = w7cf_wpq_panel_range(ng, tid, nt, (uint8_t *)rng, 16);"
+      "    int64_t eg0 = (int64_t)(((__int128)ng * tid) / nt), eg1 = (int64_t)(((__int128)ng * (tid + 1)) / nt);"
+      "    CHK(rng[0] == eg0 && rng[1] == eg1 && rng[0] <= rng[1] && rc == (eg0 < eg1), \"H1 panel_range exact\"); }"
+      "  for (int i = 0; i < 512; ++i) {"
+      "    seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;"
+      "    int64_t nt = (int64_t)((seed & 0x7fffffffffffffffULL) | 1ULL);"
+      "    int64_t ng = (int64_t)(((seed * 2654435761ULL) & 0x7fffffffffffffffULL) | 1ULL);"
+      "    int64_t tid = (int64_t)((seed >> 1) % (uint64_t)nt);"
+      "    int64_t rc = w7cf_wpq_panel_range(ng, tid, nt, (uint8_t *)rng, 16);"
+      "    int64_t eg0 = (int64_t)(((__int128)ng * tid) / nt), eg1 = (int64_t)(((__int128)ng * (tid + 1)) / nt);"
+      "    CHK(rng[0] == eg0 && rng[1] == eg1 && rng[0] <= rng[1] && rc == (eg0 < eg1), \"H1 panel_range fuzz\"); }"
+      "  /* H2: put-u32! traps guarded in w7cf_ls_next_step & w7cf_ls_fill_target_slots */"
+      "  int64_t st[26]; memset(st, 0, sizeof(st)); st[4] = 4; st[5] = 10; st[6] = 4;"
+      "  int32_t bt[4] = {0, 1, 2, 3}, tk[16], ps[16], sl[32]; int64_t pr[16] = {1, 2, 3};"
+      "  st[16] = (1LL << 33); st[19] = 1; st[20] = 0;"
+      "  CHK(w7cf_ls_next_step((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0 && st[11] == 2, \"H2 next_step big pos\");"
+      "  st[11] = 0; st[16] = 0; st[19] = -5;"
+      "  CHK(w7cf_ls_next_step((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0 && st[11] == 2, \"H2 next_step neg pend\");"
+      "  st[11] = 0; st[16] = INT32_MAX; st[19] = 1;"
+      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill big pos\");"
+      "  st[16] = 0; st[19] = (1LL << 33);"
+      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill big pend\");"
+      "  st[19] = 1; pr[0] = -1;"
+      "  CHK(w7cf_ls_fill_target_slots((uint8_t *)st, 208, (uint8_t *)bt, 16, (uint8_t *)pr, 128, 0, 2, (uint8_t *)tk, 64, (uint8_t *)ps, 64, (uint8_t *)sl, 128) == 0, \"H2 fill neg prop\");"
+      "  return 0; }")
+    "\n"))
+
+;; Poison reused KV scratch and exercise both sets across every power-of-two transition.
+(def- kv-scratch-tests () -> str
+  (string-join
+    (list
+      "static int test_kv_scratch(void) {"
+      "  int64_t a[1024], b[1024]; uint8_t ht[65536]; memset(ht, 0xa5, sizeof(ht));"
+      "  for (int i = 0; i < 1024; ++i) { a[i] = i + 1; b[i] = i + 1025; }"
+      "  const uint8_t *t = (const uint8_t *)a, *d = (const uint8_t *)b;"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 0 && ht[128] == 0xa5, \"KV active prefix only\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, ht, 65535) == 1, \"KV short scratch\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 32, 1, ht, 65536) == 1, \"KV missing draft\");"
+      "  CHK(w7cf_lv_check_kv_handles(t, 32, 2, d, 32, 1, NULL, 65536) == 1, \"KV null scratch\");"
+      "  for (int n = 1; n <= 512; ++n) {"
+      "    int j = 2*n - 1; int64_t saved = b[j];"
+      "    CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 0, \"KV distinct\");"
+      "    b[j] = b[0]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 2, \"KV duplicate draft\");"
+      "    b[j] = a[j]; CHK(w7cf_lv_check_kv_handles(t, n*16, n, d, n*16, 1, ht, 65536) == 3, \"KV shared\");"
+      "    b[j] = saved;"
+      "  }"
+      "  a[3] = a[0]; CHK(w7cf_lv_check_kv_handles(t, 32, 2, NULL, 0, 0, ht, 32768) == 2, \"KV duplicate target\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Append M4-M7 and the remaining parity checks in the same translation unit.
+(def- ubsan-c-tests () -> str
+  (string-join
+    (list
+      (ubsan-c-boundaries)
+      (kv-scratch-tests)
+      "static int test_m4_m5_m6_m7(void) {"
+      "  CHK(test_kv_scratch() == 0, \"KV scratch\");"
+      "  /* M4: call production rt_ls_optimal_k from ext/ml/rt_cpu_fused_ops.h (2, 3, 15, 216, 1000) -> 3 */"
+      "  int64_t ko = w7cf_call_prod_optimal_k(2, 3, 15, 216.0, 1000.0);"
+      "  CHK(ko == 3, \"M4 prod rt_ls_optimal_k(2,3,15,216,1000) == 3\");"
+      "  int64_t st[26]; memset(st, 0, sizeof(st));"
+      "  st[4] = 15; st[5] = 32; st[6] = 4; st[7] = 1; st[24] = 3;"
+      "  int64_t tt[4] = {10, 20, 99, 40}, props[3] = {10, 20, 30}, em[32], df[64]; int32_t eos[1] = {0};"
+      "  CHK(w7cf_ls_commit_verify((uint8_t *)st, 208, (uint8_t *)tt, 32, (uint8_t *)props, 24, (uint8_t *)eos, 4, 1, ko, (uint8_t *)em, 256, (uint8_t *)df, 512) == 1, \"M4 commit\");"
+      "  CHK(st[8] == 2 && st[9] == 3 && st[20] == 3, \"M4 commit kcur==3\");"
+      "  /* M5: O(1) 16 MiB unknown prefix scan */"
+      "  size_t big_n = 16u * 1024u * 1024u; uint8_t *big = (uint8_t *)malloc(big_n);"
+      "  CHK(big != NULL, \"M5 alloc\"); memset(big, 'a', big_n); int64_t ewo[2];"
+      "  uint64_t t0 = now_ns();"
+      "  CHK(w7cf_ew_chain_parse_step(big, (int64_t)big_n, (uint8_t *)ewo, 16) == 0, \"M5 ewc reject\");"
+      "  CHK(w7cf_verb_index(big, (int64_t)big_n) == -1, \"M5 verb reject\");"
+      "  uint64_t t1 = now_ns(); free(big); CHK((t1 - t0) < 5000000ULL, \"M5 O(1) bound\");"
+      "  /* M6: 4096 genuine R1 single-bucket colliding pages < 0.5 ms + read-only prefix alias contract */"
+      "  int32_t pbt[5] = {7, 7, 7, 8, 9}; uint32_t pwork[8];"
+      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)pbt, 20, 4, 12, 20, 16, (uint8_t *)pwork, 32) == 1, \"M6 ro prefix dup ok\");"
+      "  pbt[4] = 7;"
+      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)pbt, 20, 4, 12, 20, 16, (uint8_t *)pwork, 32) == 0, \"M6 writable aliases ro prefix\");"
+      "  int32_t *bt4k = (int32_t *)malloc(4096u * 4u); uint32_t *w4k = (uint32_t *)malloc(4096u * 4u);"
+      "  CHK(bt4k && w4k, \"M6 alloc\");"
+      "  for (int i = 0; i < 4096; ++i) {"
+      "    uint32_t hi = (uint32_t)(i + 1);"
+      "    uint32_t key = (hi << 16) | (hi & 8191u);"
+      "    CHK((((key ^ (key >> 16)) * 73244475u) & 8191u) == 0u, \"M6 genuine R1 bucket-0 collision\");"
+      "    bt4k[i] = (int32_t)(key - 1u); }"
+      "  uint64_t best_ns = UINT64_MAX;"
+      "  for (int rep = 0; rep < 5; ++rep) {"
+      "    uint64_t s0 = now_ns();"
+      "    int64_t ok = w7cf_lv_check_writable_bt((uint8_t *)bt4k, 4096 * 4, 4, 0, 4096 * 4, 1 << 29, (uint8_t *)w4k, 4096 * 4);"
+      "    uint64_t dt = now_ns() - s0; CHK(ok == 1, \"M6 4096 unique ok\");"
+      "    if (dt < best_ns) best_ns = dt; }"
+      "  printf(\"M6_BT_4096_BEST_NS=%llu\\n\", (unsigned long long)best_ns);"
+      "  CHK(best_ns < 500000ULL, \"M6 4096 same-bucket < 0.5 ms\");"
+      "  bt4k[4095] = bt4k[0];"
+      "  CHK(w7cf_lv_check_writable_bt((uint8_t *)bt4k, 4096 * 4, 4, 0, 4096 * 4, 1 << 29, (uint8_t *)w4k, 4096 * 4) == 0, \"M6 4096 dup detected\");"
+      "  free(bt4k); free(w4k);"
+      "  /* M7: RoPE negative pos & SDPA qt*spt overflow */"
+      "  int64_t vreq[23], vpl[24]; memset(vreq, 0, sizeof(vreq));"
+      "  vreq[0] = 11; vreq[1] = 2; vreq[5] = 0; vreq[10] = 16;"
+      "  vreq[15] = 1; vreq[16] = 1; vreq[17] = 4; vreq[18] = 4; vreq[19] = -1;"
+      "  double base = 10000.0; memcpy(&vreq[21], &base, 8);"
+      "  CHK(w7cf_cfo_plan_verb((uint8_t *)vreq, sizeof(vreq), (uint8_t *)vpl, sizeof(vpl)) == 7, \"M7 rope neg pos\");"
+      "  memset(vreq, 0, sizeof(vreq));"
+      "  vreq[0] = 13; vreq[1] = 1 | 2 | 4 | 8; vreq[2] = 50000000000000LL; vreq[3] = 16;"
+      "  vreq[5] = 0; vreq[6] = 0; vreq[7] = 0;"
+      "  vreq[10] = 50000000000000LL * 128LL; vreq[11] = 4096LL * 128LL; vreq[12] = 4096LL * 128LL;"
+      "  vreq[15] = 1; vreq[16] = 50000000000000LL; vreq[17] = 4096; vreq[18] = 128; vreq[19] = 0;"
+      "  CHK(w7cf_cfo_plan_verb((uint8_t *)vreq, sizeof(vreq), (uint8_t *)vpl, sizeof(vpl)) == 9, \"M7 sdpa qt*spt ovf\");"
+      "  return 0; }"
+      "static int test_wpack_fastpath_parity(void) {"
+      "  /* Opus L-1: bit-exact parity for q8 SWAR, q4 SWAR, and q8_0 4x8 full+partial transpose across edge shapes */"
+      "  const int64_t ns[] = {1, 3, 15, 16, 17, 31, 32, 33, 63, 64, 65};"
+      "  const int64_t ks[] = {32, 64, 128};"
+      "  const int64_t ks_tail[] = {5, 31, 65};"
+      "  uint8_t *qw = (uint8_t *)malloc(65u * 128u), *sc = (uint8_t *)malloc(65u * 16u);"
+      "  uint8_t *ref = (uint8_t *)malloc(96u * 128u + 4096u), *got = (uint8_t *)malloc(96u * 128u + 4096u);"
+      "  CHK(qw && sc && ref && got, \"wpack parity alloc\");"
+      "  for (size_t i = 0; i < 65u * 128u; ++i) qw[i] = (uint8_t)((i * 131u + 19u) & 255u);"
+      "  for (size_t i = 0; i < 65u * 16u; ++i) sc[i] = (uint8_t)((i * 53u + 7u) & 255u);"
+      "  for (size_t ni = 0; ni < sizeof(ns) / sizeof(ns[0]); ++ni) {"
+      "    int64_t n = ns[ni], ng16 = (n + 15) / 16, np32 = (n + 31) / 32;"
+      "    for (size_t ki = 0; ki < sizeof(ks) / sizeof(ks[0]); ++ki) {"
+      "      int64_t k = ks[ki], kq = (k + 3) / 4, db8 = w7cf_wpack_q8_bytes(n, k);"
+      "      memset(ref, 0xA5, (size_t)db8); memset(got, 0x5A, (size_t)db8);"
+      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
+      "        int64_t col = cg * 16 + l;"
+      "        for (int64_t s = 0; s < kq; ++s) for (int64_t b = 0; b < 4; ++b) {"
+      "          int64_t kk = s * 4 + b;"
+      "          ref[(cg * kq + s) * 64 + l * 4 + b] = (col < n && kk < k) ? (uint8_t)(qw[col * k + kk] ^ 0x80u) : 0x80u; } }"
+      "      int64_t mid16 = ng16 / 2;"
+      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, 0, mid16) == 0, \"q8 pack part0\");"
+      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, mid16, ng16) == 0, \"q8 pack part1\");"
+      "      CHK(memcmp(ref, got, (size_t)db8) == 0, \"q8 SWAR parity mismatch\");"
+      "      int64_t db4 = w7cf_wpack_q4_bytes(n, k), k8 = k / 8, ngrp = k / 32, hk = k / 2, scoff = ng16 * k8 * 64;"
+      "      memset(ref, 0xA5, (size_t)db4); memset(got, 0x5A, (size_t)db4);"
+      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
+      "        int64_t col = cg * 16 + l;"
+      "        for (int64_t s = 0; s < k8; ++s) {"
+      "          uint8_t *d = ref + (cg * k8 + s) * 64 + l * 4;"
+      "          if (col < n) {"
+      "            const uint8_t *src = qw + col * hk + s * 4;"
+      "            d[0] = (uint8_t)((src[0] & 0x0Fu) | ((src[2] & 0x0Fu) << 4));"
+      "            d[1] = (uint8_t)((src[0] >> 4) | ((src[2] & 0xF0u)));"
+      "            d[2] = (uint8_t)((src[1] & 0x0Fu) | ((src[3] & 0x0Fu) << 4));"
+      "            d[3] = (uint8_t)((src[1] >> 4) | ((src[3] & 0xF0u)));"
+      "          } else { d[0] = d[1] = d[2] = d[3] = 0x88u; } }"
+      "        for (int64_t g = 0; g < ngrp; ++g) {"
+      "          uint8_t *ds = ref + scoff + (cg * ngrp + g) * 64 + l * 4;"
+      "          if (col < n) memcpy(ds, sc + (col * ngrp + g) * 4, 4); else memset(ds, 0, 4); } }"
+      "      CHK(w7cf_wpq_pack_q4_range(qw, n * hk, sc, n * ngrp * 4, got, db4, n, k, 0, mid16) == 0, \"q4 pack part0\");"
+      "      CHK(w7cf_wpq_pack_q4_range(qw, n * hk, sc, n * ngrp * 4, got, db4, n, k, mid16, ng16) == 0, \"q4 pack part1\");"
+      "      CHK(memcmp(ref, got, (size_t)db4) == 0, \"q4 SWAR parity mismatch\");"
+      "      int64_t db0 = w7cf_wpack_q80_bytes(n, k), mid32 = np32 / 2;"
+      "      memset(ref, 0xA5, (size_t)db0); memset(got, 0x5A, (size_t)db0);"
+      "      for (int64_t p = 0; p < np32; ++p) for (int64_t r = 0; r < 32; ++r) {"
+      "        int64_t col = p * 32 + r;"
+      "        for (int64_t c = 0; c < k; ++c) ref[(p * k + c) * 32 + r] = col < n ? qw[col * k + c] : 0; }"
+      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, 0, mid32) == 0, \"q80 pack part0\");"
+      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, mid32, np32) == 0, \"q80 pack part1\");"
+      "      CHK(memcmp(ref, got, (size_t)db0) == 0, \"q80 4x8 transpose parity mismatch\"); }"
+      "    for (size_t ki = 0; ki < sizeof(ks_tail) / sizeof(ks_tail[0]); ++ki) {"
+      "      int64_t k = ks_tail[ki], kq = (k + 3) / 4, db8 = w7cf_wpack_q8_bytes(n, k), db0 = w7cf_wpack_q80_bytes(n, k);"
+      "      memset(ref, 0xA5, (size_t)db8); memset(got, 0x5A, (size_t)db8);"
+      "      for (int64_t cg = 0; cg < ng16; ++cg) for (int64_t l = 0; l < 16; ++l) {"
+      "        int64_t col = cg * 16 + l;"
+      "        for (int64_t s = 0; s < kq; ++s) for (int64_t b = 0; b < 4; ++b) {"
+      "          int64_t kk = s * 4 + b;"
+      "          ref[(cg * kq + s) * 64 + l * 4 + b] = (col < n && kk < k) ? (uint8_t)(qw[col * k + kk] ^ 0x80u) : 0x80u; } }"
+      "      CHK(w7cf_wpq_pack_q8_range(qw, n * k, got, db8, n, k, 0, ng16) == 0, \"q8 tail pack\");"
+      "      CHK(memcmp(ref, got, (size_t)db8) == 0, \"q8 tail parity mismatch\");"
+      "      memset(ref, 0xA5, (size_t)db0); memset(got, 0x5A, (size_t)db0);"
+      "      for (int64_t p = 0; p < np32; ++p) for (int64_t r = 0; r < 32; ++r) {"
+      "        int64_t col = p * 32 + r;"
+      "        for (int64_t c = 0; c < k; ++c) ref[(p * k + c) * 32 + r] = col < n ? qw[col * k + c] : 0; }"
+      "      CHK(w7cf_wpq0_pack_range(qw, n * k, got, db0, n, k, 0, np32) == 0, \"q80 tail pack\");"
+      "      CHK(memcmp(ref, got, (size_t)db0) == 0, \"q80 tail parity mismatch\"); } }"
+      "  free(qw); free(sc); free(ref); free(got); return 0; }")
+    "\n"))
+
+;; C11 Clang trapping-UBSan 64-bit boundary + seeded fuzz main for Gate 3c.
+(def- ubsan-c-main () -> str
+  (string-join
+    (list
+      "int main(void) {"
+      "  if (test_c2_h1_h2_m2_m3() != 0 || test_m4_m5_m6_m7() != 0 || test_wpack_fastpath_parity() != 0) return 1;"
+      "  uint8_t *b1 = (uint8_t *)calloc(1, 4096), *b2 = (uint8_t *)calloc(1, 4096);"
+      "  uint8_t *b3 = (uint8_t *)calloc(1, 4096), *b4 = (uint8_t *)calloc(1, 4096);"
+      "  const int64_t vals[12] = {INT64_MIN, INT64_MAX, (1LL << 61), -(1LL << 61), INT32_MIN, INT32_MAX, -1, 0, 1, 16, 32, 64};"
+      "  const int64_t lens[6] = {-1, 0, 1, 16, 208, 512};"
+      "  uint64_t st = 0x123456789abcdef0ULL;"
+      "  for (int i = 0; i < 128; ++i) {"
+      "    st ^= st << 13; st ^= st >> 7; st ^= st << 17;"
+      "    int64_t a = vals[st % 12], b = vals[(st >> 5) % 12], c = vals[(st >> 10) % 12], d = vals[(st >> 15) % 12];"
+      "    int64_t l1 = lens[(st >> 20) % 6], l2 = lens[(st >> 24) % 6];"
+      "    memcpy(b1, &a, 8); memcpy(b1 + 8, &b, 8); memcpy(b1 + 16, &c, 8); memcpy(b1 + 24, &d, 8);"
+      "    (void)w7cf_mul_i64_nonneg(a, b, b2, l2); (void)w7cf_partition_units(a, b, c, d, b2, l2);"
+      "    (void)w7cf_f32_all_finite(b1, l1, c); (void)w7cf_parse_gemm_epi_act(b1, l1); (void)w7cf_gemm_epi_mb_step(a);"
+      "    (void)w7cf_gemm_epi_pool_bounds(a, b, c, d, vals[(st >> 28) % 12], b2, l2);"
+      "    (void)w7cf_plan_gemm_epi(b1, l1, b1, l1, b2, l2);"
+      "    (void)w7cf_plan_ln_fwd(a,b,c,d,a,b,c,d,a,b,c,b2,l2); (void)w7cf_plan_ln_bwd(a,b,c,d,a,b,c,d,a,b,c,b2,l2);"
+      "    (void)w7cf_ew_chain_parse_step(b1, l1, b2, l2); (void)w7cf_plan_ew_chain(a, b, c, d, a);"
+      "    (void)w7cf_ewp_plan_op(a, b1, l1, b, c, d, a, b, c, d); (void)w7cf_cpy_concat2_plan(a,b,c,d,a,b,c,d,a,b,b2,l2);"
+      "    (void)w7cf_cpy_strided_plan(b1, l1, b2, l2); (void)w7cf_pin_parse_proc_stat(b1, l1, b2, l2, c);"
+      "    (void)w7cf_pin_select_idle(b1, l1, b2, l2, b3, l1, a, b, b4, l2); (void)w7cf_wpack_parse_fmt(b1, l1);"
+      "    (void)w7cf_wpack_q8_bytes(a, b); (void)w7cf_wpack_q4_bytes(a, b); (void)w7cf_wpack_q80_bytes(a, b);"
+      "    (void)w7cf_wpq_panel_range(a, b, c, b2, l2); (void)w7cf_wpq_pack_q8_range(b1, l1, b2, l2, a, b, c, d);"
+      "    (void)w7cf_wpq_pack_q4_range(b1, l1, b3, l1, b2, l2, a, b, c, d); (void)w7cf_wpq0_pack_range(b1, l1, b2, l2, a, b, c, d);"
+      "    (void)w7cf_plan_wpq_gemm(a, b, c, d, a, b2, l2); (void)w7cf_plan_wpq0_gemm(a, b, c, d, b2, l2);"
+      "    (void)w7cf_plan_wpack_qgemm(b1,l1,a,b,c,d,a,b,c,d,a,b,b2,l2);"
+      "    (void)w7cf_lv_bt_ht_cap(a, b, c); (void)w7cf_lv_check_writable_bt(b1, l1, a, b, c, d, b2, l2);"
+      "    (void)w7cf_lv_check_kv_handles(b1, l1, a, b3, l1, b, b2, l2); (void)w7cf_lv_validate_geom(b1, l1, a, b, c, d, b2, l2);"
+      "    (void)w7cf_lv_validate_meta(b1, l1, a, b, c, d, a); (void)w7cf_lv_plan_workspace(a,b,c,d,a,b,c,d,b2,l2);"
+      "    (void)w7cf_lv_qkv_subranges(a, b, c, d, a, b, b2, l2); (void)w7cf_lv_worker_sched(a, b, c, d, a, b, b2, l2);"
+      "    (void)w7cf_f32_argmax_probe(b1, l1, c, b2, l2); (void)w7cf_ls_qslot_sizes(a, b, c, b2, l2);"
+      "    (void)w7cf_ls_validate_geom(b1,l1,a,b3,l1,b,c,d,a,b2,l2); (void)w7cf_ls_plan_workspace(b1, l1, b2, l2);"
+      "    (void)w7cf_ls_init_state(b1,l1,b3,l1,c,b2,l2,b4,l2); (void)w7cf_ls_next_step(b1,l1,b3,l1,b2,l2,b4,l2,b2,l2);"
+      "    (void)w7cf_ls_fill_target_slots(b1,l1,b3,l1,b3,l1,a,b,b2,l2,b4,l2,b2,l2);"
+      "    (void)w7cf_ls_commit_plain(b1,l1,a,b3,l1,c,b2,l2,b4,l2); (void)w7cf_ls_commit_verify(b1,l1,b3,l1,b3,l1,b3,l1,a,b,b2,l2,b4,l2);"
+      "    (void)w7cf_cfo_par_nt(a, b, c, d); (void)w7cf_verb_index(b1, l1); (void)w7cf_verb_is_plan(a);"
+      "    (void)w7cf_is_opt_none(b1, l1); (void)w7cf_is_str_idle(b1, l1); (void)w7cf_verb_sig(a, b2, l2);"
+      "    (void)w7cf_cfo_plan_verb(b1, l1, b2, l2); (void)w7cf_ce_validate_targets(b1, l1, a, b, c, d);"
+      "    (void)w7cf_sdpa_head_seg(a, b, c, d, a, b2, l2); }"
+      "  free(b1); free(b2); free(b3); free(b4);"
+      "  printf(\"W7_CPUFUSED_CLANG_UBSAN_OK\\n\"); return 0; }")
+    "\n"))
+
+;; Gate 3: Pure-Alien C-ABI + Valgrind + Clang trapping-UBSan C11 boundary & 64-bit fuzz harness.
+(def- gate3-cabi-fuzz-ubsan! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (find-tool "alien"))
+         (src (sh/path-join tmp "w7cf_drv.aln"))
+         (obj (sh/path-join tmp "w7cf_drv.o"))
+         (exe (sh/path-join tmp "w7cf_drv"))
+         (_w (write-file src (cat (driver-externs) "\n" (driver-part1) "\n" (driver-part2) "\n" (driver-fuzz) "\n")))
+         (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj) ""))
+         (_c1 (chk! (cat "compile W7 direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+         (lr (sh/exec-cmd (append (list cc obj) (append objs (list "-o" exe "-lm" "-lpthread"))) ""))
+         (_c2 (chk! (cat "link W7 direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0)))
+         (rr (sh/exec-cmd (list exe) "")))
+    (chk! (cat "direct C-ABI + hostile fuzz failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+          (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK")))
+    (print "[PASS] Gate 3a: direct C-ABI parity + 128-iter seeded hostile fuzz across all 53 w7cf_* exports")
+    (let ((vg (sh/which "valgrind")))
+      (if (stringp vg)
+        (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                     "--errors-for-leak-kinds=definite,indirect" exe) "")))
+          (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
+                (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CPUFUSED_DIRECT_CABI_AND_FUZZ_OK")))
+          (print "[PASS] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 53 w7cf_* exports"))
+        (print "[SKIP] Gate 3b: valgrind not installed")))
+    (let* ((cl (or (sh/which "clang") cc))
+           (osrc (sh/path-join tmp "w7cf_optk.c"))
+           (oobj (sh/path-join tmp "w7cf_optk.o"))
+           (_ow (write-file osrc (cat (prod-optk-c) "\n")))
+           (or1 (sh/exec-cmd
+                  (list (str cl) "-std=c11" "-O1" "-Wno-unused-function" "-Wno-undefined-internal"
+                        "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                        "-Iext/ml" "-Iext/ml/build" "-DALIEN_ML_WITH_VULKAN"
+                        "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                        "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                        "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                        "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
+                        "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
+                        "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                        "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
+                        "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
+                        "-DALIEN_ML_HAVE_W4C_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
+                        "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" osrc "-o" oobj)
+                  ""))
+           (_oc (chk! (cat "compile prod rt_ls_optimal_k shim: " (at or1 1) (at or1 2)) (fx= (at or1 0) 0)))
+           (csrc (sh/path-join tmp "w7cf_ubsan.c"))
+           (cexe (sh/path-join tmp "w7cf_ubsan"))
+           (_cw (write-file csrc (cat (ubsan-c-head) "\n" (ubsan-c-tests) "\n" (ubsan-c-main) "\n")))
+           (br (sh/exec-cmd (append (list (str cl) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                          "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc oobj)
+                                    (append objs (list "-o" cexe "-lm"))) ""))
+           (_bc (chk! (cat "compile Clang trapping-UBSan harness: " (at br 1) (at br 2)) (fx= (at br 0) 0)))
+           (ur (sh/exec-cmd (list cexe) "")))
+      (chk! (cat "Clang trapping-UBSan harness failed (rc=" (str (at ur 0)) "): " (at ur 1) (at ur 2))
+            (and (fx= (at ur 0) 0) (s/contains (at ur 1) "W7_CPUFUSED_CLANG_UBSAN_OK")))
+      (print (cat "[PASS] Gate 3c: Clang trapping-UBSan C11 boundary + 64-bit fuzz (" (s/trim (at ur 1)) ")"))
+      t)))
+
+;; Unwraps (ok . val) or raises a diagnostic error.
+(def- ok! ((msg str) (res any)) -> any
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat "m18_w7 FAIL " msg ": " (format-sexp res)))))
+
+;; Builds a deterministic list of n f64 values offset + step * (i % 7).
+(def- make-f32l-loop ((i i64) (n i64) (off f64) (step f64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n)
+    (reverse acc)
+    (make-f32l-loop (fx+ i 1) n off step (cons (f64+ off (f64* step (f64 (fxmod i 7)))) acc))))
+
+;; Builds a deterministic f32-vec of length n with values offset + step * (i % 7).
+(def- make-f32v ((n i64) (off f64) (step f64)) -> f32-vec
+  (f32-vec-from-list (make-f32l-loop 0 n off step nil)))
+
+;; Checks max abs/rel difference between two f32-vecs is <= tol * max(1, |ref|).
+(def- f32v-close-p ((a f32-vec) (b f32-vec) (tol f64) (i i64)) -> bool
+  (if (fx>= i (len a))
+    t
+    (let* ((va (f32-vec-ref a i)) (vb (f32-vec-ref b i))
+           (d (let ((x (f64- va vb))) (if (f64< x 0.0) (f64- 0.0 x) x)))
+           (ab (if (f64< vb 0.0) (f64- 0.0 vb) vb))
+           (sc (if (f64> ab 1.0) ab 1.0))
+           (lim (f64* tol sc)))
+      (if (or (f64< d lim) (f64= d lim)) (f32v-close-p a b tol (fx+ i 1)) nil))))
+
+;; Gate 4a: live daemon check for M2 (tiny CONCAT2 & rejected large SDPA keep pool_threads == 0).
+(def- gate4-pool-lazy! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "start lazy session" (rt/rt-start rt-bin "cpu")))
+         (i0 (ok! "info0" (rt/rt-info sess)))
+         (_c0 (chk! (cat "fresh session pool_threads!=0: " (get-or i0 "pool_threads" ""))
+                    (equal (get-or i0 "pool_threads" "") "0")))
+         (ha (ok! "up ha" (rt/rt-upload-f32 sess (make-f32v 8 1.0 0.25))))
+         (hb (ok! "up hb" (rt/rt-upload-f32 sess (make-f32v 8 -1.0 0.25))))
+         (hc (car (ok! "tiny CONCAT2" (rt/rt-batch-run sess nil '(0)
+                                        (list (cat "CONCAT2 h:" (str ha) " h:" (str hb) " 2 4 4"))))))
+         (i1 (ok! "info1" (rt/rt-info sess)))
+         (_c1 (chk! (cat "tiny CONCAT2 initialized pool: " (get-or i1 "pool_threads" ""))
+                    (equal (get-or i1 "pool_threads" "") "0")))
+         (sd-r (rt/rt-batch-run sess nil '(0)
+                 (list (cat "CPU_SDPA_FWD h:" (str ha) " h:" (str ha) " h:" (str ha) " 64 64 64 64 0 0.125"))))
+         (_c2 (chk! (cat "bad SDPA must reject: " (format-sexp sd-r))
+                    (and (pairp sd-r) (eq (car sd-r) 'err) (s/contains (format-sexp sd-r) "ERR_INVALID_ARG"))))
+         (i2 (ok! "info2" (rt/rt-info sess)))
+         (_c3 (chk! (cat "rejected SDPA initialized pool: " (get-or i2 "pool_threads" ""))
+                    (equal (get-or i2 "pool_threads" "") "0"))))
+    (rt/rt-free sess hc) (rt/rt-free sess ha) (rt/rt-free sess hb) (rt/rt-stop sess)
+    (print "[PASS] Gate 4a: live daemon M2 verified (tiny CONCAT2 & rejected SDPA keep pool_threads==0)")
+    t))
+
+;; Runs one CPU_LLAMA_VERIFY_F32 call with poss[1] = p1 and checks ok vs BAD_ARGS.
+(def- verify-meta-case! ((sess rt/RtSession) (dh i64) (kh i64) (p1 i64) (want-ok bool)) -> bool (!io !fs !net !try)
+  (let* ((mh (ok! "up meta" (rt/rt-upload-i32 sess (i32-vec-from-list (list 1 2 0 p1 0 0 0 1 0 1)))))
+         (rr (rt/rt-batch-run sess nil '(0)
+               (list (cat "CPU_LLAMA_VERIFY_F32 h:" (str dh) " h:" (str mh) " h:" (str kh) " 2")))))
+    (rt/rt-free sess mh)
+    (if want-ok
+      (let ((ho (car (ok! "valid verify after bad meta" rr)))) (rt/rt-free sess ho) t)
+      (chk! (cat "C2 poss[1]=" (str p1) " expected BAD_ARGS, got: " (format-sexp rr))
+            (and (pairp rr) (eq (car rr) 'err) (s/contains (format-sexp rr) "BAD_ARGS"))))))
+
+;; Gate 4b: live daemon check for C1 (q4_g32 negative activations) & C2 (CPU_LLAMA_VERIFY_F32 bad poss[1]).
+(def- gate4-c1-c2-live! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "start live session" (rt/rt-start rt-bin "cpu")))
+         ;; C1: q4_g32 with strictly negative activations (M=4, N=16, K=32 -> s < 0 in q4 group sum).
+         (hw (ok! "up q4 w" (rt/rt-upload-f32 sess (make-f32v 512 -0.3 0.11))))
+         (ha (ok! "up q4 neg a" (rt/rt-upload-f32 sess (make-f32v 128 -2.5 -0.25))))
+         (q4 (ok! "q4 quant" (rt/rt-batch-run sess nil '(0 1)
+                               (list (cat "QUANT_PACK_W q4_g32 h:" (str hw) " 16 32 32")
+                                     (cat "QUANT_PACK_S q4_g32 h:" (str hw) " 16 32 32")))))
+         (qop (cat "QGEMM q4_g32 h:" (str ha) " h:" (str (car q4)) " h:" (str (cadr q4)) " 4 16 32"))
+         (hr0 (car (ok! "q4 unpacked" (rt/rt-batch-run sess nil '(0) (list qop)))))
+         (ref (ok! "dl q4 ref" (rt/rt-download-f32 sess hr0)))
+         (pkr (rt/rt-batch-run sess nil '(0) (list (cat "CPU_WPACK q4_g32 h:" (str (car q4)) " h:" (str (cadr q4)) " 16 32"))))
+         (c1-ran (if (and (pairp pkr) (eq (car pkr) 'ok))
+                   (let* ((hp (car (cdr pkr)))
+                          (hr1 (car (ok! "q4 packed neg-act" (rt/rt-batch-run sess nil '(0) (list qop)))))
+                          (got (ok! "dl q4 packed" (rt/rt-download-f32 sess hr1))))
+                     (chk! "q4_g32 negative-activation packed vs unpacked mismatch" (f32v-close-p got ref 0.1 0))
+                     (rt/rt-free sess hr1) (rt/rt-free sess hp) t)
+                   (progn
+                     (chk! (cat "q4_g32 pack unexpected error: " (format-sexp pkr))
+                           (s/contains (format-sexp pkr) "ERR_UNSUPPORTED"))
+                     nil)))
+         ;; C2: CPU_LLAMA_VERIFY_F32 with untrusted poss[1] = 17, 2000000000, -1 -> clean BAD_ARGS.
+         (hvd (ok! "lv vd" (rt/rt-upload-f32 sess (make-f32v 32 0.1 0.05))))
+         (hd (ok! "lv d" (rt/rt-upload-f32 sess (make-f32v 4 1.0 0.0))))
+         (hdd (ok! "lv dd" (rt/rt-upload-f32 sess (make-f32v 16 0.1 0.02))))
+         (hkwd (ok! "lv kwd" (rt/rt-upload-f32 sess (make-f32v 8 0.1 0.02))))
+         (hcs (ok! "lv cs" (rt/rt-upload-f64 sess (f64-vec-make 32 1.0))))
+         (kp (ok! "lv kp" (rt/rt-kv-pool-alloc! sess 'f32 4 1 4 2)))
+         (vp (ok! "lv vp" (rt/rt-kv-pool-alloc! sess 'f32 4 1 4 2)))
+         (desc (list 1 4 4 2 1 2 8 16 2 4 (bc/f32-to-bits 1.0e-5) (bc/f32-to-bits 0.70710678)
+                     hvd hd hvd hcs hcs hd hdd hkwd hkwd hdd hd hdd hdd hdd))
+         (dh (ok! "up desc" (rt/rt-upload-i64 sess (i64-vec-from-list desc))))
+         (kh (ok! "up kv" (rt/rt-upload-i64 sess (i64-vec-from-list (list kp vp))))))
+    (verify-meta-case! sess dh kh 17 nil)
+    (verify-meta-case! sess dh kh 2000000000 nil)
+    (verify-meta-case! sess dh kh -1 nil)
+    (verify-meta-case! sess dh kh 1 t)
+    (rt/rt-stop sess)
+    (if c1-ran
+      (print "[PASS] Gate 4b: live daemon C1 (q4_g32 neg activations) & C2 (verify bad poss[1]->BAD_ARGS) verified")
+      (progn
+        (print "[SKIP] Gate 4b C1: CPU_WPACK q4_g32 returned ERR_UNSUPPORTED on this CPU")
+        (print "[PASS] Gate 4b C2: live daemon verify bad poss[1]->BAD_ARGS verified")))
+    t))
+
+;; Gate 4: runs live daemon regression tests + existing spec-run/verify-f32 runtime test.
+(def- gate4-live-daemon! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((al (find-tool "alien"))
+         (rt-bin "ext/ml/build/alien-ml-rt")
+         (_chk (chk! (cat "missing daemon binary (run make ml-runtime): " rt-bin) (sh/exec-p rt-bin)))
+         (_g4a (gate4-pool-lazy! rt-bin))
+         (_g4b (gate4-c1-c2-live! rt-bin))
+         (r1 (sh/exec-env (list (cons "ALIEN_ML_RT_BIN" rt-bin))
+                          (list al "--lib-dir" "lib" "--file" "tests/ml/llm/m14_spec_fast_kv_commit_test.aln" "--run" "main") ""))
+         (_c1 (chk! (cat "m14_spec_fast_kv_commit_test failed: " (at r1 1) (at r1 2))
+                    (and (fx= (at r1 0) 0) (s/contains (at r1 1) "M14_SPEC_FAST_KV_COMMIT_PASSED")))))
+    (print "[PASS] Gate 4c: existing CPU fused spec-run + verify-f32 runtime test passed")
+    t))
+
+;; Main entrypoint: executes Gates 1-4 and prints M18_W7_CPU_FUSED_FS_OK.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w7cf_fs_"))
+         (_chk (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try
+               (lambda () -> i64
+                 (let* ((oa (host-os-arch))
+                        (os (car oa))
+                        (ar (cdr oa))
+                        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                        (_cc (chk! "C11 compiler required" (stringp cc)))
+                        (_g1 (gate1-fail-closed! tmp (str cc)))
+                        (x1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_x64" "x86-64-none" "elf64" 16))
+                        (x2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_x64" "x86-64-none" "elf64" 11))
+                        (x3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_x64" "x86-64-none" "elf64" 17))
+                        (x4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_x64" "x86-64-none" "elf64" 9))
+                        (a1 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_a64" "aarch64-none" "macho64" 16))
+                        (a2 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_a64" "aarch64-none" "macho64" 11))
+                        (a3 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_a64" "aarch64-none" "macho64" 17))
+                        (a4 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_a64" "aarch64-none" "macho64" 9))
+                        (_g2n (audit-parsers-fail-closed! x1 a1))
+                        (is-arm (or (equal ar "arm64") (equal ar "aarch64")))
+                        (host-objs (cond
+                                     ((and (equal os "Darwin") is-arm) (list a1 a2 a3 a4))
+                                     ((and (not (equal os "Darwin")) (not is-arm)) (list x1 x2 x3 x4))
+                                     (t (let ((ht (if is-arm "aarch64-none" "x86-64-none"))
+                                              (hf (if (equal os "Darwin") "macho64" "elf64")))
+                                          (list (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_core_leaves.aln" "core_host" ht hf 16)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_wpack_leaves.aln" "wpack_host" ht hf 11)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_llama_leaves.aln" "llama_host" ht hf 17)
+                                                (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_cpufused_verbs_leaves.aln" "verbs_host" ht hf 9))))))
+                        (_g2 (audit-so-no-leaks! os host-objs))
+                        (_g3 (gate3-cabi-fuzz-ubsan! tmp (str cc) host-objs))
+                        (_g4 (gate4-live-daemon!)))
+                   (print "M18_W7_CPU_FUSED_FS_OK")
+                   0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

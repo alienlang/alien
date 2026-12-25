@@ -273,11 +273,11 @@
 (def test-gate1-pytorch-parity! (sess) (!io !fs !fs-ro !net !try !dyn)
   (print "[Gate 1] Testing 5-step PyTorch f32 MiniGPT parity...")
   (let* ((loaded (assert-ok "load m4_init.safetensors"
-                            (ckpt/safetensors-load "tests/ml/fixtures/m4_init.safetensors")))
+                            (ckpt/safetensors-load "tests/ml/fixtures/golden/m4_init.safetensors")))
          (init-params (car loaded))
          (init-meta (cdr loaded))
          (_mchk (assert-true "m4_init __metadata__ is map" (mapp init-meta)))
-         (golden-raw (read-file "tests/ml/fixtures/m4_golden.json"))
+         (golden-raw (read-file "tests/ml/fixtures/golden/m4_golden.json"))
          (golden (assert-ok "decode m4_golden.json" (sjson/decode golden-raw)))
          (cfg-j (get golden "cfg"))
          (opt-j (get golden "optim"))

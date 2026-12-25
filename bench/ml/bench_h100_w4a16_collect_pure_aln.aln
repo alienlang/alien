@@ -427,7 +427,7 @@
                      "bench/ml/bench_h100_w4a16_pure_aln.aln"
                      "bench/ml/bench_h100_w4a16_pt_ref.py"
                      "bench/ml/bench_h100_w4a16_collect_pure_aln.aln"
-                     "tests/ml/test_h100_w4a16_pure_aln_cert.aln"))
+                     "tests/ml/gpu/hopper/test_h100_w4a16_pure_aln_cert.aln"))
          (allowed (core-source-map core (map))))
     (safe-basename! drv-f "bound_artifacts.driver_elf_file")
     (safe-basename! rt-f "bound_artifacts.rt_elf_file")

@@ -10,7 +10,7 @@
 ;;; abandoned runtime released theirs, so in-process session churn at fresh RtState addresses filled the
 ;;; table (session 82 of 90 sessions x 100 packs) and every later CPU_WPACK failed with "ERR_OOM ... weight
 ;;; pack registry is full", and a fork child inherited the parent's live entries for good. The test logic
-;;; lives in Pure-Alien tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln linked against a minimal compiled-in
+;;; lives in Pure-Alien tests/ml/ffi/shared_callers/m14_r62_wpack_release_cabi_test.aln linked against a minimal compiled-in
 ;;; runtime shim, built with the host C compiler and, when a sanitizer-capable compiler is found, again
 ;;; under ASan+UBSan.
 ;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are probed).
@@ -102,7 +102,7 @@
       "}")
     "\n"))
 
-;; Builds tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln + minimal C shim + freestanding leaves into out; returns t on success.
+;; Builds tests/ml/ffi/shared_callers/m14_r62_wpack_release_cabi_test.aln + minimal C shim + freestanding leaves into out; returns t on success.
 (def- build-ok ((label str) (cc str) (extra (list str)) (leaves (list str)) (out str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((alien (if (sh/exec-p "build/alien") "build/alien" (or (sh/which "alien") "build/alien")))
          (w2f (let ((lr (rb/emit-ptx-overlays-into "." (sh/dirname out) "w2+w4")))
@@ -119,7 +119,7 @@
          (ra (if (fx= (at rs 0) 0)
                (sh/exec-timeout 1800 nil
                                 (list alien "-O2" "--lib-dir" "lib" "--file"
-                                      "tests/ml/ffi/m14_r62_wpack_release_cabi_test.aln" "--out-obj" cabi-o) "")
+                                      "tests/ml/ffi/shared_callers/m14_r62_wpack_release_cabi_test.aln" "--out-obj" cabi-o) "")
                rs))
          (rl (if (and (fx= (at rs 0) 0) (fx= (at ra 0) 0))
                (sh/exec-timeout 1800 nil

@@ -1,0 +1,486 @@
+;;; tests/ml/ffi/cuda_leaves/m18_c9d_reference.aln -- Test-only freestanding Typed Alien-S reference for the DW arena planner.
+;;; Independent translation of the uint64_t C planner that ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln replaced.
+;;; It shares no code with those leaves, so a differential test can treat the results here as the expected ones.
+;;;
+;;;   test_c9d_validate(cfg)   -> 0 DW_OK, 1 DW_ERR_INVALID_ARG or 2 DW_ERR_PLAN_INVALID.
+;;;   test_c9d_plan(cfg, out)  -> the same codes or 3 DW_ERR_VRAM_BUDGET. Writes out only when it returns 0.
+;;;
+;;; cfg holds a 176-byte DwConfig and out a 216-byte DwArenaPlan (ext/ml/dw_gpu/dw_abi_types.h). Null or short slices
+;;; are invalid arguments, and a config error wins over a bad out. The two slices may overlap.
+;;;
+;;; Overflow: sizes are exact non-negative i64 values, and -1 marks an overflow that every later step propagates.
+;;; The C code rejected sums past 2^64 instead of 2^63. No accepted config can tell the two apart: each size grows with
+;;; each capacity, and the plan with every capacity at its limit is below 2^47 bytes.
+
+;; DwConfig: 28 u32 fields, then 8 u64 fields.
+(struct-layout RefConfig
+  (abi_version u32) (struct_size u32) (device_id u32) (max_col_slots u32)
+  (max_rows_per_slot u32) (max_col_elem_bytes u32) (max_hash_tables u32)
+  (max_hash_partitions u32) (max_hash_key_bytes u32) (max_groups u32)
+  (max_vec_n u32) (max_vec_d u32) (vec_dtype u32) (max_queries u32) (max_k u32) (max_r u32)
+  (max_nlist u32) (max_m_sub u32) (max_graph_deg u32) (max_upper_levels u32)
+  (max_upper_nodes u32) (max_upper_edges u32) (max_graph_visited_cap u32)
+  (max_itopk u32) (max_search_width u32) (rerank_fp32_enabled u32)
+  (ivfpq_build_enabled u32) (flags u32)
+  (build_rows_0 u64) (build_rows_1 u64) (build_rows_2 u64)
+  (build_rows_3 u64) (build_rows_4 u64) (build_rows_5 u64)
+  (staging_bytes u64) (vram_budget_bytes u64))
+
+;; DwArenaPlan: 4 u32 fields, two of them zero padding, then 25 u64 fields.
+(struct-layout RefPlan
+  (abi_version u32) (struct_size u32) (pad_0 u32) (pad_1 u32)
+  (off_r0 u64) (sz_r0 u64) (off_r1 u64) (sz_r1 u64) (off_r2 u64) (sz_r2 u64)
+  (off_r3 u64) (sz_r3 u64) (off_r4 u64) (sz_r4 u64)
+  (slot_data_bytes u64) (slot_valid_bytes u64)
+  (bucket_slots_0 u64) (bucket_slots_1 u64) (bucket_slots_2 u64)
+  (bucket_slots_3 u64) (bucket_slots_4 u64) (bucket_slots_5 u64)
+  (sz_filter_work u64) (sz_sort_work u64) (sz_join_work u64)
+  (sz_agg_work u64) (sz_tpch_work u64) (sz_vec_work u64) (total_slab_bytes u64))
+
+;; ---------------------------------------------------------------------------
+;; Checked sizes
+;; ---------------------------------------------------------------------------
+
+;; Sum of two sizes.
+(def- ref_add ((a i64) (b i64)) -> i64
+  (let ((sum i64 (+ a b)))
+    (return (if (or (< a 0) (< b 0) (< sum 0)) -1 sum))))
+
+;; Product of two sizes. The high word catches products past 2^64.
+(def- ref_mul ((a i64) (b i64)) -> i64
+  (if (or (< a 0) (< b 0) (!= (umulh a b) 0)) (return -1))
+  (let ((product i64 (* a b)))
+    (return (if (< product 0) -1 product))))
+
+;; Larger of two sizes. An overflow on either side wins.
+(def- ref_max ((a i64) (b i64)) -> i64
+  (if (or (< a 0) (< b 0)) (return -1))
+  (return (if (> a b) a b)))
+
+;; Rounds size x up to a multiple of align, which must be a power of two.
+(def- ref_round_up ((x i64) (align i64)) -> i64
+  (if (or (<= align 0) (!= (bit-and align (- align 1)) 0)) (return -1))
+  (let ((padded i64 (call-leaf ref_add x (- align 1))))
+    (return (if (< padded 0) -1 (bit-and padded (neg align))))))
+
+;; Appends an array of n elements of the given width, padded to 256 bytes, to a region of acc bytes.
+(def- ref_array ((acc i64) (n i64) (width i64)) -> i64
+  (let* ((raw i64 (call-leaf ref_mul n width))
+         (padded i64 (call-leaf ref_round_up raw 256)))
+    (return (call-leaf ref_add acc padded))))
+
+;; ---------------------------------------------------------------------------
+;; Config validation
+;; ---------------------------------------------------------------------------
+
+;; Bytes per element of a vector dtype, or 0 when vectors cannot use it.
+(def- ref_elem_bytes ((dtype i64)) -> i64
+  (cond
+    ((or (= dtype 9) (= dtype 11)) (return 1)) ;; I8, FP8_E4M3
+    ((or (= dtype 7) (= dtype 8)) (return 2))  ;; F16, BF16
+    ((= dtype 5) (return 4))                   ;; F32
+    (else (return 0))))
+
+;; Checks column slots, groups and staging: 0 or 2.
+(def- ref_check_columns ((cfg (slice u8))) -> i64
+  (let ((slots i64 (field-get RefConfig max_col_slots cfg 0))
+        (elem i64 (field-get RefConfig max_col_elem_bytes cfg 0))
+        (staging i64 (field-get RefConfig staging_bytes cfg 0)))
+    (if (or (< slots 1) (> slots 256)) (return 2))
+    (if (> (field-get RefConfig max_rows_per_slot cfg 0) 2147483646) (return 2))
+    (if (and (!= elem 1) (!= elem 2) (!= elem 4) (!= elem 8)) (return 2))
+    (if (> (field-get RefConfig max_groups cfg 0) 536870912) (return 2))
+    ;; Staging is off, or 4 KiB to 256 MiB in 16-byte steps.
+    (if (and (!= staging 0)
+             (or (u< staging 4096) (u> staging 268435456) (!= (bit-and staging 15) 0)))
+      (return 2))
+    (return 0)))
+
+;; Checks the hash-join capacities: 0 or 2. Row counts of unused tables are ignored.
+(def- ref_check_hash ((cfg (slice u8))) -> i64
+  (let ((tables i64 (field-get RefConfig max_hash_tables cfg 0))
+        (key i64 (field-get RefConfig max_hash_key_bytes cfg 0))
+        (parts i64 (field-get RefConfig max_hash_partitions cfg 0))
+        (i i64 0))
+    (if (> tables 6) (return 2))
+    (if (and (!= key 4) (!= key 8)) (return 2))
+    (if (or (< parts 1) (> parts 512) (!= (bit-and parts (- parts 1)) 0)) (return 2))
+    (while (< i tables)
+      (if (u> (load-u64 cfg (+ (offsetof RefConfig build_rows_0) (* 8 i))) 536870911) (return 2))
+      (set! i (+ i 1)))
+    (return 0)))
+
+;; Without a vector dtype every vector capacity and switch must be zero: 0 or 2.
+(def- ref_check_no_vectors ((cfg (slice u8))) -> i64
+  (if (or (!= (field-get RefConfig max_vec_n cfg 0) 0)
+          (!= (field-get RefConfig max_queries cfg 0) 0)
+          (!= (field-get RefConfig max_vec_d cfg 0) 0)
+          (!= (field-get RefConfig max_k cfg 0) 0)
+          (!= (field-get RefConfig max_r cfg 0) 0)
+          (!= (field-get RefConfig max_nlist cfg 0) 0)
+          (!= (field-get RefConfig max_m_sub cfg 0) 0)
+          (!= (field-get RefConfig max_graph_deg cfg 0) 0)
+          (!= (field-get RefConfig max_upper_levels cfg 0) 0)
+          (!= (field-get RefConfig max_upper_nodes cfg 0) 0)
+          (!= (field-get RefConfig max_upper_edges cfg 0) 0)
+          (!= (field-get RefConfig rerank_fp32_enabled cfg 0) 0)
+          (!= (field-get RefConfig ivfpq_build_enabled cfg 0) 0))
+    (return 2))
+  (return 0))
+
+;; Checks graph degree and, when a graph is configured, its search limits: 0 or 2.
+(def- ref_check_graph ((cfg (slice u8))) -> i64
+  (let ((degree i64 (field-get RefConfig max_graph_deg cfg 0))
+        (visited i64 (field-get RefConfig max_graph_visited_cap cfg 0))
+        (itopk i64 (field-get RefConfig max_itopk cfg 0))
+        (width i64 (field-get RefConfig max_search_width cfg 0)))
+    (if (> (field-get RefConfig max_upper_levels cfg 0) 32) (return 2))
+    (if (= degree 0) (return 0))
+    (if (and (!= degree 32) (!= degree 64)) (return 2))
+    (if (or (< visited 64) (> visited 1048576)) (return 2))
+    (if (or (< itopk 1) (> itopk 256)) (return 2))
+    (if (or (< width 1) (> width 16)) (return 2))
+    (return 0)))
+
+;; Checks the vector capacities of a config with a vector dtype: 0 or 2.
+(def- ref_check_vectors ((cfg (slice u8))) -> i64
+  (let ((dim i64 (field-get RefConfig max_vec_d cfg 0))
+        (queries i64 (field-get RefConfig max_queries cfg 0))
+        (k i64 (field-get RefConfig max_k cfg 0))
+        (rerank i64 (field-get RefConfig max_r cfg 0)))
+    (if (= (call-leaf ref_elem_bytes (field-get RefConfig vec_dtype cfg 0)) 0) (return 2))
+    (if (> (field-get RefConfig max_vec_n cfg 0) 2147483646) (return 2))
+    (if (or (< dim 1) (> dim 4096)) (return 2))
+    ;; Queries and k are both zero or both in range.
+    (if (!= queries 0)
+      (if (or (> queries 65536) (< k 1) (> k 256)) (return 2))
+      (if (!= k 0) (return 2)))
+    (if (or (< rerank k) (> rerank 256)) (return 2))
+    (if (> (field-get RefConfig max_nlist cfg 0) 65536) (return 2))
+    (if (> (field-get RefConfig max_m_sub cfg 0) 256) (return 2))
+    (return (call-leaf ref_check_graph cfg))))
+
+;; Validates a DwConfig. The header is checked before any other field is read.
+(def test_c9d_validate ((cfg (slice u8))) -> i64
+  (if (or (slice-null? cfg) (< (len cfg) (sizeof RefConfig))) (return 1))
+  (if (!= (field-get RefConfig abi_version cfg 0) 1) (return 1))
+  (if (!= (field-get RefConfig struct_size cfg 0) (sizeof RefConfig)) (return 1))
+  (if (> (field-get RefConfig rerank_fp32_enabled cfg 0) 1) (return 1))
+  (if (> (field-get RefConfig ivfpq_build_enabled cfg 0) 1) (return 1))
+  (if (!= (call-leaf ref_check_columns cfg) 0) (return 2))
+  (if (!= (call-leaf ref_check_hash cfg) 0) (return 2))
+  (if (= (field-get RefConfig vec_dtype cfg 0) 0)
+    (return (call-leaf ref_check_no_vectors cfg)))
+  (return (call-leaf ref_check_vectors cfg)))
+
+;; ---------------------------------------------------------------------------
+;; Storage regions R0 to R2
+;; ---------------------------------------------------------------------------
+
+;; Bytes of a validity bitmap of n rows: 32-bit words plus 64 bytes of slack.
+(def- ref_bitmap_bytes ((n i64)) -> i64
+  (return (+ (* 4 (shr (+ n 31) 5)) 64)))
+
+;; Data array of one column slot, with 64 bytes of slack.
+(def- ref_slot_data ((cfg (slice u8)) (rows i64)) -> i64
+  (let ((values i64 (call-leaf ref_mul rows (field-get RefConfig max_col_elem_bytes cfg 0))))
+    (return (call-leaf ref_round_up (call-leaf ref_add values 64) 256))))
+
+;; Build rows of hash table i, or 0 when the table is not in use.
+(def- ref_build_rows ((cfg (slice u8)) (i i64)) -> i64
+  (if (>= i (field-get RefConfig max_hash_tables cfg 0)) (return 0))
+  (return (load-u64 cfg (+ (offsetof RefConfig build_rows_0) (* 8 i)))))
+
+;; Bucket slots of hash table i: four per build row and 17 per partition, or none for an empty table.
+(def- ref_bucket_slots ((cfg (slice u8)) (i i64)) -> i64
+  (let ((rows i64 (call-leaf ref_build_rows cfg i)))
+    (if (= rows 0) (return 0))
+    (return (+ (* 4 rows) (* 17 (field-get RefConfig max_hash_partitions cfg 0))))))
+
+;; Hash table i: keys, two u32 arrays per bucket slot, one u32 per build row and two partition offset arrays.
+(def- ref_hash_table_bytes ((cfg (slice u8)) (i i64)) -> i64
+  (let ((slots i64 (call-leaf ref_bucket_slots cfg i))
+        (rows i64 (call-leaf ref_build_rows cfg i))
+        (offsets i64 (+ (field-get RefConfig max_hash_partitions cfg 0) 1))
+        (size i64 0))
+    (if (= slots 0) (return 0))
+    (if (> slots 4294967295) (return -1)) ;; Slot indexes are u32.
+    (set! size (call-leaf ref_array size slots (field-get RefConfig max_hash_key_bytes cfg 0)))
+    (set! size (call-leaf ref_array size slots 4))
+    (set! size (call-leaf ref_array size slots 4))
+    (set! size (call-leaf ref_array size rows 4))
+    (set! size (call-leaf ref_array size offsets 4))
+    (return (call-leaf ref_array size offsets 4))))
+
+;; R1: all six hash tables.
+(def- ref_hash_region ((cfg (slice u8))) -> i64
+  (let ((size i64 0) (i i64 0))
+    (while (< i 6)
+      (set! size (call-leaf ref_add size (call-leaf ref_hash_table_bytes cfg i)))
+      (set! i (+ i 1)))
+    (return size)))
+
+;; Vectors in their own dtype, 16-byte aligned rows, plus an f32 copy when reranking.
+(def- ref_vector_arrays ((cfg (slice u8)) (n i64)) -> i64
+  (let* ((dim i64 (field-get RefConfig max_vec_d cfg 0))
+         (elem i64 (call-leaf ref_elem_bytes (field-get RefConfig vec_dtype cfg 0)))
+         (row i64 (call-leaf ref_round_up dim (shr 16 (ctz elem))))
+         (size i64 (call-leaf ref_array 0 (call-leaf ref_mul n row) elem)))
+    (if (!= (field-get RefConfig rerank_fp32_enabled cfg 0) 0)
+      (set! size (call-leaf ref_array size (call-leaf ref_mul n (call-leaf ref_round_up dim 4)) 4)))
+    ;; Two u32 and one u64 per vector.
+    (set! size (call-leaf ref_array size n 4))
+    (set! size (call-leaf ref_array size n 4))
+    (return (call-leaf ref_array size n 8))))
+
+;; IVF-PQ index: centroids, codebooks, list offsets and lengths, then codes and ids of lists padded by 31 entries.
+(def- ref_ivf_bytes ((cfg (slice u8))) -> i64
+  (let* ((lists i64 (field-get RefConfig max_nlist cfg 0))
+         (dim i64 (field-get RefConfig max_vec_d cfg 0))
+         (entries i64 (+ (field-get RefConfig max_vec_n cfg 0) (* 31 lists)))
+         (size i64 0))
+    (if (= lists 0) (return 0))
+    (set! size (call-leaf ref_array size (call-leaf ref_mul lists (call-leaf ref_round_up dim 4)) 4))
+    (set! size (call-leaf ref_array size (* 256 dim) 4))
+    (set! size (call-leaf ref_array size (+ lists 1) 4))
+    (set! size (call-leaf ref_array size lists 4))
+    (set! size (call-leaf ref_array size
+                 (call-leaf ref_mul entries (field-get RefConfig max_m_sub cfg 0)) 1))
+    (return (call-leaf ref_array size entries 4))))
+
+;; Graph index: the base adjacency, then the upper levels when they have nodes.
+(def- ref_graph_bytes ((cfg (slice u8))) -> i64
+  (let ((vectors i64 (field-get RefConfig max_vec_n cfg 0))
+        (degree i64 (field-get RefConfig max_graph_deg cfg 0))
+        (nodes i64 (field-get RefConfig max_upper_nodes cfg 0))
+        (size i64 0))
+    (if (or (= degree 0) (= vectors 0)) (return 0))
+    (set! size (call-leaf ref_array size (call-leaf ref_mul vectors degree) 4))
+    (if (= nodes 0) (return size))
+    (set! size (call-leaf ref_array size (+ (field-get RefConfig max_upper_levels cfg 0) 1) 4))
+    (set! size (call-leaf ref_array size (+ nodes 1) 4))
+    (set! size (call-leaf ref_array size (field-get RefConfig max_upper_edges cfg 0) 4))
+    (set! size (call-leaf ref_array size nodes 4))
+    (return (call-leaf ref_array size nodes 4))))
+
+;; R2: queries with their k results, resident vectors and both indexes. Empty without a vector dtype.
+(def- ref_vector_region ((cfg (slice u8))) -> i64
+  (let ((queries i64 (field-get RefConfig max_queries cfg 0))
+        (vectors i64 (field-get RefConfig max_vec_n cfg 0))
+        (size i64 0))
+    (if (= (field-get RefConfig vec_dtype cfg 0) 0) (return 0))
+    (if (!= queries 0)
+      (let ((results i64 (call-leaf ref_mul queries (field-get RefConfig max_k cfg 0))))
+        (set! size (call-leaf ref_vector_arrays cfg queries))
+        (set! size (call-leaf ref_array size results 4))
+        (set! size (call-leaf ref_array size results 4))))
+    (if (!= vectors 0)
+      (set! size (call-leaf ref_add size (call-leaf ref_vector_arrays cfg vectors))))
+    (set! size (call-leaf ref_add size (call-leaf ref_ivf_bytes cfg)))
+    (return (call-leaf ref_add size (call-leaf ref_graph_bytes cfg)))))
+
+;; ---------------------------------------------------------------------------
+;; Vector scratch, part of R4
+;; ---------------------------------------------------------------------------
+
+;; Exact search: 64 partial lists and one final list of 8-byte candidates per query.
+(def- ref_exact_work ((cfg (slice u8))) -> i64
+  (let* ((keep i64 (if (!= (field-get RefConfig rerank_fp32_enabled cfg 0) 0)
+                     (field-get RefConfig max_r cfg 0)
+                     (field-get RefConfig max_k cfg 0)))
+         (hits i64 (call-leaf ref_mul (field-get RefConfig max_queries cfg 0) keep))
+         (size i64 (call-leaf ref_array 0 (call-leaf ref_mul hits 64) 8)))
+    (return (call-leaf ref_array size hits 8))))
+
+;; IVF-PQ search: a filter bitmap, or 256 probes per query plus the larger of the coarse and the probe phase.
+(def- ref_ivf_work ((cfg (slice u8))) -> i64
+  (let* ((lists i64 (field-get RefConfig max_nlist cfg 0))
+         (queries i64 (field-get RefConfig max_queries cfg 0))
+         (rerank i64 (field-get RefConfig max_r cfg 0))
+         (probes i64 (* 256 queries))
+         (bitmap i64 (call-leaf ref_bitmap_bytes (field-get RefConfig max_vec_n cfg 0)))
+         (filter i64 (call-leaf ref_array 0 bitmap 1))
+         (coarse i64 (call-leaf ref_array 0 (* 8 probes) 8))
+         (probe i64 (call-leaf ref_array 0 probes 12)))
+    (if (= lists 0) (return 0))
+    (if (= queries 0) (return filter))
+    (set! probe (call-leaf ref_array probe (+ lists 1) 4))
+    (set! probe (call-leaf ref_array probe (call-leaf ref_mul probes rerank) 8))
+    (set! probe (call-leaf ref_array probe (call-leaf ref_mul queries rerank) 8))
+    ;; One 256-entry f32 lookup table per subquantizer in each of 512 thread blocks.
+    (set! probe (call-leaf ref_array probe (* 131072 (field-get RefConfig max_m_sub cfg 0)) 4))
+    (set! probe (call-leaf ref_array probe bitmap 1))
+    (let ((search i64 (call-leaf ref_array 0 probes 8)))
+      (set! search (call-leaf ref_add search (call-leaf ref_max coarse probe)))
+      (return (call-leaf ref_max filter search)))))
+
+;; IVF-PQ build: the larger of k-means training on 262144 samples and of the list assignment.
+(def- ref_build_work ((cfg (slice u8))) -> i64
+  (let* ((lists i64 (field-get RefConfig max_nlist cfg 0))
+         (row i64 (call-leaf ref_round_up (field-get RefConfig max_vec_d cfg 0) 4))
+         (clusters i64 (call-leaf ref_max lists 256))
+         (train i64 (call-leaf ref_array 0 (call-leaf ref_mul 262144 row) 4))
+         (assign i64 (call-leaf ref_array 0 (field-get RefConfig max_vec_n cfg 0) 4)))
+    (if (or (= lists 0) (= (field-get RefConfig ivfpq_build_enabled cfg 0) 0)) (return 0))
+    (set! train (call-leaf ref_array train 262144 4))
+    (set! train (call-leaf ref_array train (call-leaf ref_mul clusters row) 4))
+    (set! train (call-leaf ref_array train clusters 4))
+    (set! assign (call-leaf ref_array assign (+ lists 1) 4))
+    (return (call-leaf ref_max train assign))))
+
+;; Graph search: visited set, candidates and top list of 8-byte entries in each of 512 thread blocks.
+(def- ref_graph_work ((cfg (slice u8))) -> i64
+  (let* ((degree i64 (field-get RefConfig max_graph_deg cfg 0))
+         (itopk i64 (field-get RefConfig max_itopk cfg 0))
+         (visited i64 (field-get RefConfig max_graph_visited_cap cfg 0))
+         (fanout i64 (call-leaf ref_mul (field-get RefConfig max_search_width cfg 0) degree))
+         (candidates i64 (call-leaf ref_add itopk fanout))
+         (size i64 0))
+    (if (= degree 0) (return 0))
+    (set! size (call-leaf ref_array size (* 512 visited) 8))
+    (set! size (call-leaf ref_array size (call-leaf ref_mul 512 candidates) 8))
+    (return (call-leaf ref_array size (* 512 itopk) 8))))
+
+;; Largest vector operator scratch. Zero without a vector dtype.
+(def- ref_vector_work ((cfg (slice u8))) -> i64
+  (if (= (field-get RefConfig vec_dtype cfg 0) 0) (return 0))
+  (let* ((search i64 (call-leaf ref_max (call-leaf ref_exact_work cfg) (call-leaf ref_ivf_work cfg)))
+         (index i64 (call-leaf ref_max (call-leaf ref_build_work cfg) (call-leaf ref_graph_work cfg))))
+    (return (call-leaf ref_max search index))))
+
+;; ---------------------------------------------------------------------------
+;; Relational scratch, part of R4
+;; ---------------------------------------------------------------------------
+
+;; Filter: one u32 and two u64 arrays with an entry per 4096-row tile and one more.
+(def- ref_filter_work ((tiles i64)) -> i64
+  (let ((size i64 (call-leaf ref_array 0 (+ tiles 1) 4)))
+    (set! size (call-leaf ref_array size (+ tiles 1) 8))
+    (return (call-leaf ref_array size (+ tiles 1) 8))))
+
+;; Radix sort: five u64 row arrays, 8 x 2048 global counters and the larger of the 8-bit and the 11-bit tile state.
+(def- ref_sort_work ((rows i64) (tiles i64)) -> i64
+  (let ((size i64 (call-leaf ref_array 0 16384 8))
+        (state_8 i64 (call-leaf ref_array 0 (* 256 tiles) 4))
+        (state_11 i64 (call-leaf ref_array 0 (* 2048 tiles) 4))
+        (i i64 0))
+    (while (< i 5)
+      (set! size (call-leaf ref_array size rows 8))
+      (set! i (+ i 1)))
+    (set! state_8 (call-leaf ref_array state_8 (* 256 tiles) 8))
+    (set! state_8 (call-leaf ref_array state_8 (* 256 tiles) 8))
+    (return (call-leaf ref_add size (call-leaf ref_max state_8 state_11)))))
+
+;; Most build rows of any hash table in use.
+(def- ref_max_build_rows ((cfg (slice u8))) -> i64
+  (let ((most i64 0) (i i64 0))
+    (while (< i 6)
+      (set! most (call-leaf ref_max most (call-leaf ref_build_rows cfg i)))
+      (set! i (+ i 1)))
+    (return most)))
+
+;; Hash join: build and probe pairs, a u32 per probe row, filter scratch and the larger of a sort and a u64 per row.
+(def- ref_join_work ((build i64) (rows i64) (filter i64) (sort i64)) -> i64
+  (let ((size i64 (call-leaf ref_array 0 build 16)))
+    (set! size (call-leaf ref_array size rows 16))
+    (set! size (call-leaf ref_array size rows 4))
+    (set! size (call-leaf ref_add size filter))
+    (return (call-leaf ref_add size (call-leaf ref_max sort (call-leaf ref_array 0 rows 8))))))
+
+;; Aggregation: the larger of 512 dense shared-memory images and of a hash table followed by a sort.
+(def- ref_agg_work ((cfg (slice u8)) (rows i64) (sort i64)) -> i64
+  (let ((groups i64 (field-get RefConfig max_groups cfg 0))
+        (parts i64 (field-get RefConfig max_hash_partitions cfg 0))
+        (dense i64 (call-leaf ref_array 0 512 212992))
+        (capacity i64 16)
+        (hashed i64 0))
+    ;; The table has the least power of two of at least 16 and twice the groups, plus one 224-byte entry.
+    (while (< capacity (* 2 groups))
+      (set! capacity (shl capacity 1)))
+    (set! hashed (call-leaf ref_array hashed (+ capacity 1) 224))
+    (set! hashed (call-leaf ref_array hashed rows 16))
+    (set! hashed (call-leaf ref_array hashed (+ parts 1) 4))
+    (return (call-leaf ref_max dense (call-leaf ref_add hashed sort)))))
+
+;; Fused queries: 512 thread blocks of Q1 (384 B) or Q9 (2800 B) state, a sorted u32 and u64 per row,
+;; or 1024 16-byte entries and an aggregation.
+(def- ref_query_work ((rows i64) (sort i64) (agg i64)) -> i64
+  (let ((q1 i64 (call-leaf ref_array 0 512 384))
+        (q9 i64 (call-leaf ref_array 0 512 2800))
+        (sorted i64 (call-leaf ref_array 0 rows 4))
+        (grouped i64 (call-leaf ref_array 0 1024 16)))
+    (set! sorted (call-leaf ref_array sorted rows 8))
+    (set! sorted (call-leaf ref_add sorted sort))
+    (set! grouped (call-leaf ref_add grouped agg))
+    (return (call-leaf ref_max (call-leaf ref_max q1 q9) (call-leaf ref_max sorted grouped)))))
+
+;; ---------------------------------------------------------------------------
+;; Composed plan
+;; ---------------------------------------------------------------------------
+
+;; Plans the arena of a DwConfig: R0 to R4 back to back, with R4 as large as the largest operator scratch.
+;; Every config read and every failure comes before the first write, so out may overlap cfg and survives an error.
+(def test_c9d_plan ((cfg (slice u8)) (out (slice u8 mut))) -> i64
+  (let ((status i64 (call-leaf test_c9d_validate cfg)))
+    (if (!= status 0) (return status)))
+  (if (or (slice-null? out) (< (len out) (sizeof RefPlan))) (return 1))
+  (let* ((rows i64 (field-get RefConfig max_rows_per_slot cfg 0))
+         (tiles i64 (shr (+ rows 4095) 12))
+         (data i64 (call-leaf ref_slot_data cfg rows))
+         (valid i64 (call-leaf ref_round_up (call-leaf ref_bitmap_bytes rows) 256))
+         (slots_0 i64 (call-leaf ref_bucket_slots cfg 0))
+         (slots_1 i64 (call-leaf ref_bucket_slots cfg 1))
+         (slots_2 i64 (call-leaf ref_bucket_slots cfg 2))
+         (slots_3 i64 (call-leaf ref_bucket_slots cfg 3))
+         (slots_4 i64 (call-leaf ref_bucket_slots cfg 4))
+         (slots_5 i64 (call-leaf ref_bucket_slots cfg 5))
+         (filter i64 (call-leaf ref_filter_work tiles))
+         (sort i64 (call-leaf ref_sort_work rows tiles))
+         (join i64 (call-leaf ref_join_work (call-leaf ref_max_build_rows cfg) rows filter sort))
+         (agg i64 (call-leaf ref_agg_work cfg rows sort))
+         (query i64 (call-leaf ref_query_work rows sort agg))
+         (vector i64 (call-leaf ref_vector_work cfg))
+         (r0 i64 (call-leaf ref_mul (call-leaf ref_add data valid) (field-get RefConfig max_col_slots cfg 0)))
+         (r1 i64 (call-leaf ref_hash_region cfg))
+         (r2 i64 (call-leaf ref_vector_region cfg))
+         (r3 i64 2048) ;; Control block.
+         (r4 i64 (call-leaf ref_max (call-leaf ref_max (call-leaf ref_max filter sort) (call-leaf ref_max join agg))
+                                    (call-leaf ref_max query vector)))
+         (off_r2 i64 (call-leaf ref_add r0 r1))
+         (off_r3 i64 (call-leaf ref_add off_r2 r2))
+         (off_r4 i64 (call-leaf ref_add off_r3 r3))
+         (total i64 (call-leaf ref_add off_r4 r4))
+         (budget i64 (field-get RefConfig vram_budget_bytes cfg 0)))
+    (if (< total 0) (return 2))
+    ;; The budget is unsigned and inclusive. Zero means unlimited.
+    (if (and (!= budget 0) (u> total budget)) (return 3))
+    (field-put! RefPlan abi_version out 0 1)
+    (field-put! RefPlan struct_size out 0 (sizeof RefPlan))
+    (field-put! RefPlan pad_0 out 0 0)
+    (field-put! RefPlan pad_1 out 0 0)
+    (field-put! RefPlan off_r0 out 0 0)
+    (field-put! RefPlan sz_r0 out 0 r0)
+    (field-put! RefPlan off_r1 out 0 r0)
+    (field-put! RefPlan sz_r1 out 0 r1)
+    (field-put! RefPlan off_r2 out 0 off_r2)
+    (field-put! RefPlan sz_r2 out 0 r2)
+    (field-put! RefPlan off_r3 out 0 off_r3)
+    (field-put! RefPlan sz_r3 out 0 r3)
+    (field-put! RefPlan off_r4 out 0 off_r4)
+    (field-put! RefPlan sz_r4 out 0 r4)
+    (field-put! RefPlan slot_data_bytes out 0 data)
+    (field-put! RefPlan slot_valid_bytes out 0 valid)
+    (field-put! RefPlan bucket_slots_0 out 0 slots_0)
+    (field-put! RefPlan bucket_slots_1 out 0 slots_1)
+    (field-put! RefPlan bucket_slots_2 out 0 slots_2)
+    (field-put! RefPlan bucket_slots_3 out 0 slots_3)
+    (field-put! RefPlan bucket_slots_4 out 0 slots_4)
+    (field-put! RefPlan bucket_slots_5 out 0 slots_5)
+    (field-put! RefPlan sz_filter_work out 0 filter)
+    (field-put! RefPlan sz_sort_work out 0 sort)
+    (field-put! RefPlan sz_join_work out 0 join)
+    (field-put! RefPlan sz_agg_work out 0 agg)
+    (field-put! RefPlan sz_tpch_work out 0 query)
+    (field-put! RefPlan sz_vec_work out 0 vector)
+    (field-put! RefPlan total_slab_bytes out 0 total)
+    (return 0)))

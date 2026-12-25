@@ -1,0 +1,194 @@
+;;; tests/ml/runtime_leaves/m18_w8d_slice_policy_s.aln -- Freestanding zero-GC Typed Alien-S scenario table and verdict policy
+;;; for a failed DIST_ALLREDUCE_SLICE ncclAllReduce launch.
+;;;
+;;; Compiled via `alien --alien-s --hidden -O2 --verify-ir --out-obj` (0 UND, STV_HIDDEN) and linked into
+;;; m18_w8d_teardown_probes_test.aln. The C bridge in m18_w8d_slice_helpers.aln only issues wire commands and
+;;; records observations: every scenario, expected code, drain time and invariant lives here.
+;;;
+;;; Encodings (all i64):
+;;;   fail:   0=ncclAllReduce succeeds, 1=it returns an error
+;;;   queued: 0=nothing reached the stream, 1=work was enqueued before the call returned
+;;;   mode:   0=runs 25 ms, 1=runs until 2 ms after the abort, 2=never finishes, 3=no cuStreamQuery,
+;;;           4=cuStreamQuery reports a fault, 5=never finishes and no cuStreamQuery
+;;;   code:   0=OK, 1=ERR_DIST_NCCL, 3=ERR_SESSION_POISONED, 4=ERR_DIST_GROUP_ABORTED, 5=other
+;;;
+;;; spec words: 0 fail, 1 queued, 2 mode, 3 in_place, 4 stream_id, 5 sibling, 6 elem_off, 7 numel, 8 red_op,
+;;;             9 want_poison, 10 want_op_code, 11 want_drain_ms
+;;; obs words:  0 op_code, 1 slice_message, 2 drain_ms, 3 busy, 4 poisoned, 5 aborted, 6 abort_mask, 7 calls,
+;;;             8 retry_code, 9 retry_calls, 10 upload_code, 11 reused, 12 hot_writes, 13 destroy_code,
+;;;             14 lifetime_faults, 15 peer_intact, 16 peer_pending, 17 recover_code,
+;;;             18 src, 19 dst, 20 numel, 21 nccl_op, 22 stream, 23 deadline_leak
+
+;; Returns 1 when completion cannot be proven, so the session must be poisoned.
+(def- slice-want-poison ((fail i64) (queued i64) (mode i64)) -> i64
+  (if (or (= fail 0) (< mode 2))
+    (return 0))
+  (if (and (= mode 2) (= queued 0))
+    (return 0))
+  (return 1))
+
+;; Returns the exact virtual time between the launch and the reply.
+(def- slice-want-drain ((queued i64) (mode i64)) -> i64
+  (if (= queued 0)
+    (return 0))
+  (if (= mode 0)
+    (return 25))
+  (if (= mode 1)
+    (return 2))
+  (if (= mode 2)
+    (return 10000))
+  (return 0))
+
+;; Writes one buffer, stream, range and reduction choice (spec words 3..8).
+(def- put-slice-shape ((out (slice u8 mut)) (in_place i64) (stream i64) (sibling i64)
+                       (off i64) (numel i64) (op i64)) -> i64
+  (if (< (len out) 96)
+    (return -1))
+  (put-u64! out 24 in_place)
+  (put-u64! out 32 stream)
+  (put-u64! out 40 sibling)
+  (put-u64! out 48 off)
+  (put-u64! out 56 numel)
+  (put-u64! out 64 op)
+  (return 0))
+
+;; Writes the shape of one variant: 0 whole in place, 1 disjoint offset max, 2 user stream mean,
+;; 3 disjoint with pending peer work, 4 empty slice.
+(def- put-slice-variant ((out (slice u8 mut)) (variant i64)) -> i64
+  (if (= variant 0)
+    (return (call-leaf put-slice-shape out 1 0 0 0 16 0)))
+  (if (= variant 1)
+    (return (call-leaf put-slice-shape out 0 0 0 4 8 2)))
+  (if (= variant 2)
+    (return (call-leaf put-slice-shape out 1 1 0 2 5 1)))
+  (if (= variant 3)
+    (return (call-leaf put-slice-shape out 0 0 1 0 16 0)))
+  (return (call-leaf put-slice-shape out 1 0 0 16 0 0)))
+
+;; Writes one complete 12-word scenario, including its expected outcome.
+(def- put-slice-spec ((out (slice u8 mut)) (fail i64) (queued i64) (mode i64) (variant i64)) -> i64
+  (if (!= (call-leaf put-slice-variant out variant) 0)
+    (return -1))
+  (let ((poison i64 (call-leaf slice-want-poison fail queued mode)))
+    (put-u64! out 0 fail)
+    (put-u64! out 8 queued)
+    (put-u64! out 16 mode)
+    (put-u64! out 72 poison)
+    (put-u64! out 80 (if (!= poison 0) 3 fail))
+    (put-u64! out 88 (if (and (= fail 0) (!= queued 0)) 25 (call-leaf slice-want-drain queued mode)))
+    (return 0)))
+
+;; Returns the number of slice failure scenarios and controls.
+(def w8d_slice_case_count () -> i64
+  (return 30))
+
+;; Decodes scenario idx into out[0..96); returns 0, or -1 for a bad index or buffer.
+(def w8d_slice_case_spec ((idx i64) (out (slice u8 mut))) -> i64
+  (if (or (< idx 0) (>= idx 30) (< (len out) 96))
+    (return -1))
+  ;; 0..23: partial launch, four buffer and stream variants by six completion modes.
+  (if (< idx 24)
+    (let ((variant i64 0)
+          (mode i64 idx))
+      (while (>= mode 6)
+        (set! mode (- mode 6))
+        (set! variant (+ variant 1)))
+      (return (call-leaf put-slice-spec out 1 1 mode variant))))
+  ;; 24..26: the call fails before it enqueues anything (idle stream, no query, query fault).
+  (if (= idx 24)
+    (return (call-leaf put-slice-spec out 1 0 0 0)))
+  (if (< idx 27)
+    (return (call-leaf put-slice-spec out 1 0 (- idx 22) 0)))
+  ;; 27..29: successful launch, successful launch without a query API, and an empty slice.
+  (if (= idx 27)
+    (return (call-leaf put-slice-spec out 0 1 0 1)))
+  (if (= idx 28)
+    (return (call-leaf put-slice-spec out 0 1 3 0)))
+  (return (call-leaf put-slice-spec out 0 0 0 4)))
+
+;; Maps the wire reduction (0 sum, 1 mean, 2 max) to its ncclRedOp_t value.
+(def- slice-nccl-op ((op i64)) -> i64
+  (if (= op 0)
+    (return 0))
+  (if (= op 1)
+    (return 4))
+  (return 2))
+
+;; Checks that the public command reached NCCL once with the requested range, reduction and stream.
+(def- check-slice-call ((spec (slice u8)) (obs (slice u8))) -> i64
+  (if (or (< (len spec) 96) (< (len obs) 192))
+    (return -1))
+  (let* ((off i64 (* (load-u64 spec 48) 4))
+         (numel i64 (load-u64 spec 56))
+         (src i64 (if (= (load-u64 spec 24) 0) 65536 131072)))
+    (if (= numel 0)
+      (return (if (= (load-u64 obs 56) 0) 0 1)))
+    (if (or (!= (load-u64 obs 56) 1)
+            (!= (load-u64 obs 144) (+ src off))
+            (!= (load-u64 obs 152) (+ 131072 off))
+            (!= (load-u64 obs 160) numel)
+            (!= (load-u64 obs 168) (call-leaf slice-nccl-op (load-u64 spec 64)))
+            (!= (load-u64 obs 176) (if (= (load-u64 spec 32) 0) 1 9)))
+      (return 1))
+    (return 0)))
+
+;; Returns the code of a second slice on the same group.
+(def- slice-want-retry ((fail i64) (poison i64)) -> i64
+  (if (!= poison 0)
+    (return 3))
+  (if (!= fail 0)
+    (return 4))
+  (return 0))
+
+;; Checks what a client can still do after the reply: retry, reuse the output, close the group, use the peer.
+(def- check-slice-after ((spec (slice u8)) (obs (slice u8))) -> i64
+  (if (or (< (len spec) 96) (< (len obs) 192))
+    (return -1))
+  (let* ((fail i64 (load-u64 spec 0))
+         (poison i64 (load-u64 spec 72))
+         (blocked i64 (if (!= poison 0) 3 0))
+         (mask i64 0))
+    (if (!= (load-u64 obs 64) (call-leaf slice-want-retry fail poison))
+      (set! mask (bit-or mask 256)))
+    (if (!= (load-u64 obs 72) (if (and (= fail 0) (!= (load-u64 spec 56) 0)) 1 0))
+      (set! mask (bit-or mask 512)))
+    (if (or (!= (load-u64 obs 80) blocked) (!= (load-u64 obs 88) (if (= poison 0) 1 0)))
+      (set! mask (bit-or mask 1024)))
+    (if (!= (load-u64 obs 96) 0)
+      (set! mask (bit-or mask 2048)))
+    (if (!= (load-u64 obs 104) blocked)
+      (set! mask (bit-or mask 4096)))
+    (if (or (!= (load-u64 obs 112) 0) (!= (load-u64 obs 184) 0))
+      (set! mask (bit-or mask 8192)))
+    (if (or (= (load-u64 obs 120) 0)
+            (and (!= (load-u64 spec 40) 0) (< (load-u64 spec 88) 60) (= (load-u64 obs 128) 0)))
+      (set! mask (bit-or mask 16384)))
+    (if (!= (load-u64 obs 136) blocked)
+      (set! mask (bit-or mask 32768)))
+    (return mask)))
+
+;; Evaluates one scenario; returns 0 on pass, a failure bitmask, or -1 for short buffers.
+(def w8d_slice_check_verdict ((spec (slice u8)) (obs (slice u8))) -> i64
+  (if (or (< (len spec) 96) (< (len obs) 192))
+    (return -1))
+  (let* ((fail i64 (load-u64 spec 0))
+         (poison i64 (load-u64 spec 72))
+         (mask i64 (call-leaf check-slice-after spec obs)))
+    (if (!= (load-u64 obs 0) (load-u64 spec 80))
+      (set! mask (bit-or mask 1)))
+    (if (!= (load-u64 obs 8) fail)
+      (set! mask (bit-or mask 2)))
+    (if (!= (load-u64 obs 16) (load-u64 spec 88))
+      (set! mask (bit-or mask 4)))
+    ;; A reply may leave work in flight only when it also poisons the session.
+    (if (and (!= (load-u64 obs 24) 0) (= (load-u64 obs 32) 0))
+      (set! mask (bit-or mask 8)))
+    (if (!= (load-u64 obs 32) poison)
+      (set! mask (bit-or mask 16)))
+    (if (!= (load-u64 obs 40) fail)
+      (set! mask (bit-or mask 32)))
+    (if (!= (load-u64 obs 48) fail)
+      (set! mask (bit-or mask 64)))
+    (if (!= (call-leaf check-slice-call spec obs) 0)
+      (set! mask (bit-or mask 128)))
+    (return mask)))

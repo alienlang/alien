@@ -287,8 +287,8 @@ Decoupled from `infer_engine.aln` through the pure step-callback interface `Mode
 - **Wave 1 (3 parallel agents, zero cross-dependencies)**:
   - **M9-A (`wt-m9-rt-quant`)**: `ext/ml/rt_common.h`, `ext/ml/rt_ops.h`, `ext/ml/alien_ml_rt.c`, `lib/ml/runtime.aln`, `lib/ml/quant.aln`, `lib/ml/triton.aln` (add `tile-q4-gemv`, `tile-q8-gemv`, `tile-paged-attn-decode`), `tests/ml/cpu/m9_quant_paged_test.aln`.
   - **M9-B (`wt-m9-pager-formal`)**: `lib/ml/kv_pager.aln`, `lib/ml/verify_paged_kv.aln` (18 Lean 4 `0 sorry` theorems), `lib/ml/verify_infer.aln` (16 Lean 4 `0 sorry` theorems), `tests/ml/core/m9_formal_infer_test.aln`.
-  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/m9_sampling_spec_test.aln`.
-- **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/m9_serve_e2e_test.aln`.
+  - **M9-C (`wt-m9-sampling-spec`)**: `lib/ml/sampling.aln`, `lib/ml/spec_decode.aln` (decoupled `ModelStepper` callback), `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
+- **Wave 2 (after Wave 1 merges to `origin/main`)**: **M9-D (`wt-m9-engine-serve`)**: `lib/ml/infer_engine.aln`, `lib/ml/infer_openai.aln`, `examples/ml/serve_llm.aln`, `tests/ml/llm/serving/m9_serve_e2e_test.aln`.
 - **Wave 3 (after M9-D merges to `origin/main`)**: **M9-E (`wt-m9-rlvr-bench`)**: `examples/ml/rlvr_loop_demo.aln`, `bench/ml/bench_infer.aln`, `tests/ml/llm/m9_rlvr_e2e_test.aln`, `tests/ml/run_ml_tests.aln` (wire `m9` + extend `verify` JSON cert to 7 formal modules, `>= 157` Lean 4 `0 sorry` theorems).
 
 ## 5. Verification Gates & Measurable Acceptance Criteria

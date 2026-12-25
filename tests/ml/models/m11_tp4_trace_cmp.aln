@@ -1,0 +1,104 @@
+;;; tests/ml/models/m11_tp4_trace_cmp.aln -- Pure-Alien TP4 step/token/logits trace comparator (identical tokens and
+;;; max |logit diff| < 5e-3) used by tests/ml/models/m11_llama3_70b_tp4_test.aln against the PyTorch oracle traces of
+;;; tests/ml/m11_llama3_ref_pt.py --reference. Logit fields use strict full-field float syntax (like Python float(),
+;;; minus whitespace inside the field) and must be finite. Regressions: tests/ml/models/m11_tp4_trace_cmp_test.aln.
+
+(module m11_tp4_trace_cmp
+  (import str :as s)
+  (export float-syntax-p oracle-compare)
+
+  ;; Stops the comparison at the first violated invariant.
+  (def- check ((label str) (passed bool)) -> bool
+    (if passed t (error label)))
+
+  ;; IEEE absolute value of x.
+  (def- fabs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Index after the run of ASCII digits of s starting at i.
+  (def- digits-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-end s (fx+ i 1) n) i))
+
+  ;; Index after an optional leading + or - at i.
+  (def- sign-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (or (fx= (byte s i) 43) (fx= (byte s i) 45))) (fx+ i 1) i))
+
+  ;; Full-field decimal float syntax [+-]? (digits [. digits?] | . digits) ([eE] [+-]? digits)?: no trailing
+  ;; garbage, no incomplete exponent, no inf / nan spellings.
+  (def float-syntax-p ((s str)) -> bool
+    (let* ((n (len s)) (i0 (sign-end s 0 n)) (i1 (digits-end s i0 n))
+           (dot (and (fx< i1 n) (fx= (byte s i1) 46)))
+           (i2 (if dot (digits-end s (fx+ i1 1) n) i1))
+           (mant (fx> (fx- i2 i0) (if dot 1 0))))
+      (cond
+        ((not mant) nil)
+        ((fx= i2 n) t)
+        ((not (or (fx= (byte s i2) 101) (fx= (byte s i2) 69))) nil)
+        (t (let* ((e0 (sign-end s (fx+ i2 1) n)) (e1 (digits-end s e0 n))) (and (fx> e1 e0) (fx= e1 n)))))))
+
+  ;; Parses one finite logit column with strict full-field syntax; malformed or non-finite text fails.
+  (def- trace-logit ((where str) (text str)) -> f64
+    (let ((t0 (s/trim text)))
+      (check (cat where ": malformed logit value '" text "'") (float-syntax-p t0))
+      (let ((v (f64 t0)))
+        (check (cat where ": non-finite logit value") (and (f64= v v) (f64< (fabs v) 1.7976931348623157e308)))
+        v)))
+
+  ;; Parses the logit columns of one row, in order.
+  (def- trace-logits ((where str) (cols (list str)) (acc (list f64))) -> (list f64)
+    (if (null cols) (reverse acc) (trace-logits where (cdr cols) (cons (trace-logit where (car cols)) acc))))
+
+  ;; Parses one non-blank `step<TAB>token<TAB>logits...` row into #(step token logit-vector).
+  (def- trace-row ((where str) (line str)) -> any
+    (let ((parts (s/split-char line "\t")))
+      (check (cat where ": expected step, token, and logits") (fx>= (len parts) 3))
+      (let ((step (s/parse-int-strict (car parts)))
+            (tok (s/parse-int-strict (car (cdr parts)))))
+        (check (cat where ": bad step or token") (and (not (null step)) (not (null tok))))
+        (vec step tok (f64-vec-from-list (trace-logits where (cdr (cdr parts)) nil))))))
+
+  ;; Parses a step/token/logits TSV trace, skipping whitespace-only lines, into rows in file order. Non-blank rows
+  ;; are NOT trimmed (split-lines already drops a CRLF's CR), so a stray leading / trailing tab yields an empty field
+  ;; that fails the strict field checks.
+  (def- parse-trace ((path str) (lines (list str)) (lineno i64) (acc (list any))) -> (list any)
+    (if (null lines)
+      (reverse acc)
+      (let ((line (car lines)))
+        (parse-trace path (cdr lines) (fx+ lineno 1)
+                     (if (s/blank-p line) acc (cons (trace-row (cat path ":" (str lineno)) line) acc))))))
+
+  ;; Folds max |ref - cand| over one row, returning #(worst step vocab) updated when strictly larger.
+  (def- row-worst ((rl any) (cl any) (i i64) (n i64) (step i64) (best any)) -> any
+    (if (fx>= i n)
+      best
+      (let ((d (fabs (f64- (f64-vec-ref rl i) (f64-vec-ref cl i)))))
+        (row-worst rl cl (fx+ i 1) n step (if (f64> d (at best 0)) (vec d step i) best)))))
+
+  ;; Checks schema and tokens row by row and returns the worst absolute logit difference #(diff step vocab).
+  (def- trace-worst ((ref (list any)) (cand (list any)) (best any)) -> any
+    (if (null ref)
+      best
+      (let* ((r (car ref)) (c (car cand)) (rs (at r 0)) (rt (at r 1)) (rl (at r 2)) (cl (at c 2)))
+        (check (cat "LLAMA3_TP4_PYTORCH_PARITY FAIL: schema mismatch step " (str rs) "/" (str (at c 0))
+                    " len " (str (f64-vec-len rl)) "/" (str (f64-vec-len cl)))
+               (and (fx= rs (at c 0)) (fx= (f64-vec-len rl) (f64-vec-len cl))))
+        (check (cat "LLAMA3_TP4_PYTORCH_PARITY FAIL: step " (str rs) " token mismatch ref=" (str rt) " cand=" (str (at c 1)))
+               (fx= rt (at c 1)))
+        (trace-worst (cdr ref) (cdr cand) (row-worst rl cl 0 (f64-vec-len rl) rs best)))))
+
+  ;; Full-logit comparison of two TP4 traces: identical tokens and max |logit diff| < tol (5e-3).
+  (def oracle-compare ((label str) (ref-path str) (cand-path str)) -> bool (!io !fs-ro)
+    (let* ((tol 5e-3)
+           (ref (parse-trace ref-path (s/split-lines (read-file ref-path)) 1 nil))
+           (cand (parse-trace cand-path (s/split-lines (read-file cand-path)) 1 nil)))
+      (print (cat "== " label))
+      (check (cat "LLAMA3_TP4_PYTORCH_PARITY FAIL: row count mismatch ref=" (str (len ref)) " cand=" (str (len cand))
+                  " (" label ")")
+             (and (fx> (len ref) 0) (fx= (len ref) (len cand))))
+      (let ((w (trace-worst ref cand (vec 0.0 0 0))))
+        (check (cat "LLAMA3_TP4_PYTORCH_PARITY FAIL: max_abs_diff=" (str (at w 0)) " >= tol=" (str tol)
+                    " at step=" (str (at w 1)) " vocab=" (str (at w 2)) " (" label ")")
+               (f64< (at w 0) tol))
+        (print (cat "LLAMA3_TP4_PYTORCH_PARITY PASS steps=" (str (len ref)) " max_abs_diff=" (str (at w 0))
+                    " tol=" (str tol) " worst_step=" (str (at w 1)) " worst_vocab=" (str (at w 2))))
+        t))))

@@ -1,0 +1,230 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_p1c_ptx_emit_test.aln -- Pure-Alien P2-W3E (P1C) PTX overlay verification suite.
+;;;
+;;; Verifies all 12 retired dist/LLM/MoE/TopK/Colred PTX overlays (38 .visible .entry kernels):
+;;; exact kernel names, exact .param type signatures, exact .version/.target/.address_size,
+;;; zero .local storage, key memory-ordering/ISA invariants, and full ptx_emit_cabi_verify +
+;;; ml.ptx_verify_o2 + ml.ptx_verify_isa + ml.ptx_parse soundness.
+
+(import sh :as sh)
+(import str :as s)
+(import ptx_emit_cabi_verify :as cv)
+(import ml.ptx_verify_o2 :as o2)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Extracts the concatenated C string literal value of a static const char array starting at pos.
+(def- extract-array-loop! ((s str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (byte s i)))
+      (cond
+        (in-q
+         (cond
+           ((fx= b 34) (extract-array-loop! s (fx+ i 1) n nil sb))
+           ((and (fx= b 92) (fx< (fx+ i 1) n))
+            (let ((c (byte s (fx+ i 1))))
+              (cond
+                ((fx= c 110) (extract-array-loop! s (fx+ i 2) n t (strbuf-push-byte! sb 10)))
+                ((fx= c 116) (extract-array-loop! s (fx+ i 2) n t (strbuf-push-byte! sb 9)))
+                (t (extract-array-loop! s (fx+ i 2) n t (strbuf-push-byte! sb c))))))
+           (t (extract-array-loop! s (fx+ i 1) n t (strbuf-push-byte! sb b)))))
+        ((fx= b 59) sb)
+        ((fx= b 34) (extract-array-loop! s (fx+ i 1) n t sb))
+        (t (extract-array-loop! s (fx+ i 1) n nil sb))))))
+
+;; Extracts the concatenated C string literal value of a #define macro ending at a non-escaped newline.
+(def- extract-macro-loop! ((s str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (byte s i)))
+      (cond
+        (in-q
+         (cond
+           ((fx= b 34) (extract-macro-loop! s (fx+ i 1) n nil sb))
+           ((and (fx= b 92) (fx< (fx+ i 1) n))
+            (let ((c (byte s (fx+ i 1))))
+              (cond
+                ((fx= c 110) (extract-macro-loop! s (fx+ i 2) n t (strbuf-push-byte! sb 10)))
+                ((fx= c 116) (extract-macro-loop! s (fx+ i 2) n t (strbuf-push-byte! sb 9)))
+                (t (extract-macro-loop! s (fx+ i 2) n t (strbuf-push-byte! sb c))))))
+           (t (extract-macro-loop! s (fx+ i 1) n t (strbuf-push-byte! sb b)))))
+        ((fx= b 10) sb)
+        ((and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
+         (extract-macro-loop! s (fx+ i 2) n nil sb))
+        ((fx= b 34) (extract-macro-loop! s (fx+ i 1) n t sb))
+        (t (extract-macro-loop! s (fx+ i 1) n nil sb))))))
+
+;; Extracts named C PTX array "static const char <sym>[] = ...;" from header text hdr.
+(def- extract-c-array ((hdr str) (sym str)) -> str
+  (let* ((needle (cat "static const char " sym "[] ="))
+         (pos (string-find hdr needle 0)))
+    (if (fx< pos 0)
+      (error (cat "missing C PTX array: " sym))
+      (let (((sb !strbuf) (strbuf-new (len hdr))))
+        (strbuf-to-str (extract-array-loop! hdr (fx+ pos (len needle)) (len hdr) nil sb))))))
+
+;; Extracts named C PTX macro "#define <sym> ..." from header text hdr.
+(def- extract-c-macro ((hdr str) (sym str)) -> str
+  (let* ((needle (cat "#define " sym " "))
+         (pos (string-find hdr needle 0)))
+    (if (fx< pos 0)
+      (error (cat "missing C PTX macro: " sym))
+      (let (((sb !strbuf) (strbuf-new (len hdr))))
+        (strbuf-to-str (extract-macro-loop! hdr (fx+ pos (len needle)) (len hdr) nil sb))))))
+
+;; Extracts the list of .param type tokens (e.g. '(".u64" ".u32")) for entry name from ptx.
+(def- parse-entry-params-loop ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((equal ln ")") (reverse acc))
+        ((s/starts-with ln ".param ")
+         (let* ((rest (s/trim (sub ln 7 (len ln))))
+                (sp (string-find rest " " 0))
+                (ty (if (fx< sp 0) rest (sub rest 0 sp))))
+           (parse-entry-params-loop (cdr lines) (cons ty acc))))
+        (t (parse-entry-params-loop (cdr lines) acc))))))
+
+;; Finds entry name in ptx lines and returns its ordered list of .param types, or nil if absent.
+(def- entry-param-types ((lines (list str)) (name str)) -> (? (list str))
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines)))
+          (want (cat ".visible .entry " name "(")))
+      (if (equal ln want)
+        (parse-entry-params-loop (cdr lines) nil)
+        (entry-param-types (cdr lines) name)))))
+
+;; Verifies every #(entry-name param-types) spec against parsed ptx lines.
+(def- check-entries ((tag str) (lines (list str)) (specs (list (pair str (list str))))) -> bool !io
+  (if (null specs)
+    t
+    (let* ((sp (car specs)) (ename (car sp)) (want (cdr sp))
+           (got (entry-param-types lines ename)))
+      (check! (cat tag ": entry present: " ename) (not (null got)))
+      (check! (cat tag ": exact param signature for " ename " (got " (str got) ", want " (str want) ")")
+              (equal got want))
+      (check-entries tag lines (cdr specs)))))
+
+;; Verifies every required substring in needles appears in ptx.
+(def- check-contains-all ((tag str) (ptx str) (needles (list str))) -> bool !io
+  (if (null needles)
+    t
+    (progn
+      (check! (cat tag ": missing required PTX pattern: " (car needles)) (s/contains ptx (car needles)))
+      (check-contains-all tag ptx (cdr needles)))))
+
+;; Emits one overlay via emit_ml_ptx.aln --only target and verifies full PTX + ABI parity.
+(def- verify-overlay ((dir str) (target str) (fname str) (sym str) (is-macro bool)
+                      (n-entries i64) (specs (list (pair str (list str)))) (must-have (list str))) -> bool
+                     (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" dir "--only" target) ""))
+         (_rc (check! (cat target ": emit_ml_ptx exit 0: " (at r 2)) (fx= (at r 0) 0)))
+         (hdr (sh/read-file-or (sh/path-join dir fname) ""))
+         (_ne (check! (cat target ": generated header non-empty") (fx> (len hdr) 0)))
+         (raw (if is-macro (extract-c-macro hdr sym) (extract-c-array hdr sym)))
+         (_hl (if is-macro
+                (check! (cat target ": macro body must be headerless (no .version)")
+                        (not (s/contains raw ".version ")))
+                (check! (cat target ": module header .version 7.0 / .target sm_80 / .address_size 64")
+                        (and (s/starts-with raw ".version 7.0\n.target sm_80\n.address_size 64\n") t))))
+         (ptx (if is-macro (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" raw) raw))
+         (_nl (check! (cat target ": zero .local memory") (not (s/contains ptx ".local"))))
+         (vr (cv/verify-cabi-ptx ptx))
+         (_v1 (check! (cat target ": verify-cabi-ptx ok: " (str vr)) (equal vr (cons 'ok n-entries))))
+         (o2r (o2/verify-lowered-ptx-cabi ptx))
+         (_v2 (check! (cat target ": verify-lowered-ptx-cabi ok: " (str o2r)) (eq (car o2r) 'ok)))
+         (isar (o2/verify-lowered-ptx-isa ptx))
+         (_v3 (check! (cat target ": verify-lowered-ptx-isa ok: " (str isar)) (eq (car isar) 'ok)))
+         (lines (s/split-lines ptx)))
+    (check-entries target lines specs)
+    (check-contains-all target ptx must-have)
+    (print (cat "[PASS] " target " (" fname "): " (str n-entries) " entries, " (str (len ptx)) " B verified"))
+    t))
+
+;; Repeats string s count times into a list for concise signature specs.
+(def- rep-s ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-s s (fx- n 1) (cons s acc))))
+
+;; Verifies overlays 1..6 (qwen3-tp8, qwen3-vl-tp8, llama3-argmax, llama3-pp, nccl-opt, q3-bf16-moe).
+(def- verify-batch-a ((td str)) -> bool (!io !fs-ro !exec !try)
+  (let ((u64 ".u64") (u32 ".u32"))
+    (verify-overlay td "qwen3-tp8" "rt_cuda_qwen3_tp8_ptx.h" "RT_Q3EP_PTX" nil 1
+      (list (cons "q3ep_localize" (list u64 u64 u64 u32 u32 u32 u32)))
+      '(".maxntid 256, 1, 1"))
+    (verify-overlay td "qwen3-vl-tp8" "rt_cuda_qwen3_vl_tp8_ptx.h" "RT_Q3VL_PTX" nil 1
+      (list (cons "q3vl_transpose_b16" (list u64 u64 u32 u32)))
+      '(".shared .align 2 .b8 tile[2112];" ".maxntid 256, 1, 1"))
+    (verify-overlay td "llama3-argmax" "rt_cuda_llama3_argmax_ptx.h" "RT_L3AM_PTX" nil 2
+      (list (cons "l3am_shard" (list u64 u64 u32 u32 u32 u32))
+            (cons "l3am_merge" (list u64 u64 u32 u32)))
+      '(".shared .align 8 .b8 warp_best[64];" "shfl.sync.bfly.b32"))
+    (verify-overlay td "llama3-pp" "rt_cuda_llama3_pp_ptx.h" "RT_L3PP_PTX" nil 1
+      (list (cons "l3pp_rank_sum" (list u64 u64 u32 u32)))
+      '("ld.global.nc.v4.u32" "cvt.rn.bf16x2.f32" "st.global.v4.u32"))
+    (verify-overlay td "nccl-opt" "rt_nccl_opt_ptx.h" "RT_NCCL_MULTI_COPY_PTX" nil 1
+      (list (cons "alien_multi_copy" (list u64)))
+      '("ld.global.nc.v2.u64" "ld.global.nc.v4.u32" "st.global.v4.u32"))
+    (verify-overlay td "q3-bf16-moe" "rt_q3_bf16_moe_ptx.h" "RT_Q3_BF16_PTX" nil 2
+      (list (cons "q3_moe_bf16_gate_up_silu" (list u64 u64 u64 u64 u32 u32 u32 u32 u32))
+            (cons "q3_moe_bf16_down_acc" (list u64 u64 u64 u64 u64 u32 u32 u32 u32 u32)))
+      '(".shared .align 4 .b8 s_acc[128];" "ex2.approx.f32" "fma.rn.f32"))))
+
+;; Verifies overlays 7..12 (grammar, llama3-tp4, colred, dist-fast, dist-oneshot-p2p, topk-fast).
+(def- verify-batch-b ((td str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((u64 ".u64") (u32 ".u32") (f32 ".f32") (f64 ".f64")
+         (cr-sig (rep-s u64 8 nil))
+         (fx-red-sig (list u64 u64 u64 u32 u64 u32 u32 f64 u64 u64 u32))
+         (os-sig (append (rep-s u64 17 nil) (rep-s u32 5 nil))))
+    (verify-overlay td "grammar" "rt_cuda_grammar_ptx.h" "RT_GRAMMAR_PTX" nil 4
+      (list (cons "grammar_apply_mask_f32" (list u64 u64 u64 u64 u32 u32 u32 u32 u32 u64))
+            (cons "grammar_apply_mask_bf16" (list u64 u64 u64 u64 u32 u32 u32 u32 u32 u64))
+            (cons "grammar_advance_state" (list u64 u64 u64 u64 u32 u32 u32 u32 u64))
+            (cons "grammar_decode_feed" (list u64 u64 u64 u64 u64 u32 u32)))
+      '("atom.global.or.b32" "st.global.v4.u32"))
+    (verify-overlay td "llama3-tp4" "rt_cuda_llama3_tp4_ptx.h" "rt_llama3_tp4_ptx" nil 9
+      (list (cons "alien_llama3_fill_words" (list u64 u32 u32 u32 u32))
+            (cons "alien_llama3_embed" (list u64 u64 u64 u64 u32 u32 u32 u32 u32))
+            (cons "alien_llama3_transpose_logits" (list u64 u64 u32))
+            (cons "alien_llama3_metadata" (list u64 u64 u64 u32 u32 u32))
+            (cons "alien_llama3_metadata_dev" (list u64 u64 u64 u64 u32 u32))
+            (cons "alien_llama3_spec_unpack" (list u64 u64 u64 u64 u64 u32 u32 u32))
+            (cons "alien_llama3_add_rmsnorm" (list u64 u64 u64 u64 u64 u32 u32 f32))
+            (cons "alien_llama3_qkv_split" (list u64 u64 u64 u64 u32 u32))
+            (cons "alien_llama3_fold_gain_bf16" (list u64 u64 u32)))
+      '(".shared .align 4 .b8 sh[128];" "rsqrt.approx.f32" "cvt.rn.bf16x2.f32"))
+    (verify-overlay td "colred" "rt_cuda_colred_ptx.h" "RT_CUDA_COLRED_PTX" nil 5
+      (list (cons "alien_colred_f32" cr-sig) (cons "alien_colred_f64" cr-sig)
+            (cons "alien_colred_w32" cr-sig) (cons "alien_colred_w32p" cr-sig)
+            (cons "alien_colred_w32f" cr-sig))
+      '("brev.b32" "testp.finite.f32" "testp.finite.f64" ".shared .align 8 .b8 smem[1024];" ".shared .align 8 .b8 smem[2048];"))
+    (let ((ch (sh/read-file-or (sh/path-join td "rt_cuda_colred_ptx.h") "")))
+      (check! "colred overlay defines sm_80 and sm_90 RT_COLRED_PTX_HEADERS"
+              (and (s/contains ch "RT_COLRED_PTX_HEADERS") (s/contains ch "sm_80") (s/contains ch "sm_90"))))
+    (verify-overlay td "dist-fast" "rt_dist_fast_ptx.h" "RT_FX_PTX" nil 8
+      (list (cons "alien_fx_reduce_f32" fx-red-sig) (cons "alien_fx_reduce_f64" fx-red-sig)
+            (cons "alien_fx_reduce_half" fx-red-sig) (cons "alien_fx_reduce_i32" fx-red-sig)
+            (cons "alien_fx_reduce_i64" fx-red-sig) (cons "alien_fx_stage" (rep-s u64 19 nil))
+            (cons "alien_fx_pick" (list u64 u64 u64 u32 u64 u64 u64 u32))
+            (cons "alien_fx_audit" (list u64 u32 u32 u64 u32 u32)))
+      '("ld.volatile.global.u64" "st.volatile.global.u64" "membar.sys;" "atom.shared.min.u32"))
+    (verify-overlay td "dist-oneshot-p2p" "rt_dist_oneshot_p2p_ptx.h" "RT_OS_PTX" nil 2
+      (list (cons "alien_os_f32" os-sig) (cons "alien_os_bf16" os-sig))
+      '("ld.acquire.sys.global.u64" "fence.sc.sys;" "ld.volatile.global.v4.u32"
+        "st.relaxed.sys.global.u64" "atom.relaxed.gpu.global.add.u32" "%globaltimer;"))
+    (verify-overlay td "topk-fast" "rt_cuda_topk_fast_ptx.h" "RT_CUDA_TOPK_FAST_PTX_SRC" t 2
+      (list (cons "alien_topk_f32_stage1" (list u64 u64 u32 u32 u32 u32 u32))
+            (cons "alien_topk_f32_merge" (list u64 u64 u64 u64 u32 u32 u32)))
+      '(".reqntid 512, 1, 1" ".minnctapersm 1" "match.any.sync.b32" "%lanemask_lt;"
+        "red.shared.add.u32" "atom.shared.add.u32" "vote.sync.ballot.b32"))))
+
+;; CLI entrypoint verifying all 12 P2-W3E (P1C) Pure-Alien PTX overlays (38 kernels).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((td (sh/mktemp-dir "alien_p1c_ptx_"))
+         (r (xa-try (lambda () (and (verify-batch-a td) (verify-batch-b td)))))
+         (_rm (sh/rm-rf td)))
+    (if (and (vecp r) (eq (at r 0) 'ok) (at r 1))
+      (progn (print "M18_P1C_PTX_EMIT_TEST_ALL_PASSED") 0)
+      (progn (print-err (cat "m18_p1c_ptx_emit_test failed: " (str r))) 1))))

@@ -24,7 +24,7 @@ Pure-Alien (`.aln -> PTX`, zero non-`.aln` LOC growth under `ext/ml/`, `src/`, `
 
 ## 2. Certification and Verification Contracts
 
-- **Dual-Toolchain PTXAS Zero-Spill Gate (`ptxas 12.8 -O3` and `ptxas 13.0 -O3`):** `tests/ml/recsys/m23_cuda_ple_test.aln` (`M23_CUDA_PLE_PASS`) and `tests/ml/gpu/m36_cuda_fused_swiglu_test.aln` (`M36_CUDA_FUSED_SWIGLU_PASS`) each pass `48/48` compiles across `sm_80/86/90/100` with `0` bytes stack frame, `0` bytes spill stores/loads, and `0` warnings under both toolchains.
+- **Dual-Toolchain PTXAS Zero-Spill Gate (`ptxas 12.8 -O3` and `ptxas 13.0 -O3`):** `tests/ml/recsys/cuda_layers/m23_cuda_ple_test.aln` (`M23_CUDA_PLE_PASS`) and `tests/ml/gpu/m36_cuda_fused_swiglu_test.aln` (`M36_CUDA_FUSED_SWIGLU_PASS`) each pass `48/48` compiles across `sm_80/86/90/100` with `0` bytes stack frame, `0` bytes spill stores/loads, and `0` warnings under both toolchains.
   They join the previously certified Batch 1 and Batch 2A zero-spill modules (`cuda_recsys_sparse_emb`, `cuda_recsys_cross`, `cuda_listwise_attn_tc`, `cuda_recsys_hstu`, `cuda_recsys_fused_ln`, `cuda_recsys_mmoe`, `cuda_recsys_loss`, `cuda_recsys_adamw_fused`).
 - **4-Tool `compute-sanitizer` Gate:** `bench/ml/test_p1b_b2b_pure_aln_cert.aln` passes `memcheck`, `racecheck`, `initcheck`, and `synccheck` (`--error-exitcode 1`) with `0/0/0/0` errors and hazards on both A100 and H100.
   It exercises all 10 composed Pure-Alien PTX modules plus `rc_add2`, with finite non-zero output assertions and `active_handles=0`:

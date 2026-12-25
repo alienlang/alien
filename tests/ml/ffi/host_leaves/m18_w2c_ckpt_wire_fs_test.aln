@@ -1,0 +1,624 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/host_leaves/m18_w2c_ckpt_wire_fs_test.aln
+;;; Direct Pure-Alien C-ABI, bit-exact parity, security & boundary checks,
+;;; nm -u / portable .so/.dylib symbol-leak audit, negative #error checks,
+;;; and Clang UBSan host-integration suite for Wave 2C freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_path_wire_leaves.aln (pg_as_*, fp8_as_*)
+;;;   - ext/ml/kernels/rt_ckpt_e2e_leaves.aln (ckpt_as_*, rse_as_*)
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (collect-nm-syms find-leaked-sym find-tool))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w2c_ckpt_wire_fs_test FAIL: " msg))))
+
+;; Builds a freestanding Typed Alien-S leaf object via --quoted-def auto and verifies nm -u is empty.
+(def- build-and-audit-leaf! ((tmp str) (src str) (name str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                               "--out" out-o "--alien" al "--verifier" vf) "")))
+    (chk! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((nm (sh/which "nm")))
+      (chk! (cat "nm required for " name) (stringp nm))
+      (let ((nr (sh/exec-cmd (list (str nm) "-u" out-o) "")))
+        (chk! (cat "nm -u rc for " name) (fx= (at nr 0) 0))
+        (chk! (cat "nm -u non-empty for " name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0))))
+    out-o))
+
+;; Portable fail-closed symbol-leak audit: EVERY defined global in leaf .o files vs REQUIRED libalien_ml_rt.{so,dylib}.
+(def- audit-so-no-leaks! ((objs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((os-r (sh/exec-cmd (list "uname" "-s") ""))
+         (is-mac (and (fx= (at os-r 0) 0) (equal (s/trim (at os-r 1)) "Darwin")))
+         (so "ext/ml/build/libalien_ml_rt.so")
+         (dy "ext/ml/build/libalien_ml_rt.dylib")
+         (lib
+           (cond
+             ((sh/file-p so) so)
+             ((and is-mac (sh/file-p dy)) dy)
+             (t so)))
+         (nm (sh/which "nm")))
+    (chk! (cat "required runtime shared library missing (run make ml-runtime): " lib) (sh/file-p lib))
+    (chk! "nm required for portable symbol leak audit" (stringp nm))
+    (let* ((lr (sh/exec-cmd (append (list (str nm) "--defined-only" "-g" "--format=posix") objs) ""))
+           (_ok1 (chk! (cat "nm leaf objs failed: " (at lr 2)) (fx= (at lr 0) 0)))
+           (leaf-syms (collect-nm-syms (s/split-lines (at lr 1)) t (map)))
+           (dyn-cmd (if is-mac
+                      (list (str nm) "-gU" "--format=posix" lib)
+                      (list (str nm) "-D" "--defined-only" "--format=posix" lib)))
+           (dr (sh/exec-cmd dyn-cmd ""))
+           (_ok2 (chk! (cat "nm shared lib failed: " (at dr 2)) (fx= (at dr 0) 0)))
+           (exp-syms (collect-nm-syms (s/split-lines (at dr 1)) nil (map)))
+           (ks (map-keys leaf-syms))
+           (n-leaf (len ks))
+           (leaked (find-leaked-sym ks exp-syms)))
+      (chk! "expected >0 defined globals in W2C leaf objects" (fx> n-leaf 0))
+      (chk! (cat lib " leaks W2C leaf symbol: " leaked) (fx= (len leaked) 0))
+      (print (cat "[OK] " lib " leaks 0 of " (str n-leaf) " defined W2C leaf global symbols"))
+      t)))
+
+;; Direct Pure-Alien C-ABI driver declarations and memory helpers.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c pg-norm \"pg_as_normalize\" ((in c-ptr) (inn i64) (out c-ptr) (outn i64)) -> i64)"
+      "(extern-c pg-pre \"pg_as_precheck\" ((p c-ptr) (pn i64) (o c-ptr) (on i64) (pm i64) (nm i64)) -> i64)"
+      "(extern-c pg-next \"pg_as_next_comp\" ((r c-ptr) (rn i64) (c c-ptr) (cn i64) (pos i64) (nm i64)) -> i64)"
+      "(extern-c pg-root \"pg_as_try_root\" ((np c-ptr) (npn i64) (ca c-ptr) (can i64) (w c-ptr) (wn i64)) -> i64)"
+      "(extern-c pg-extra \"pg_as_match_extra_roots\" ((np c-ptr) (npn i64) (re c-ptr) (ren i64) (w c-ptr) (wn i64)) -> i64)"
+      "(extern-c pg-comp \"pg_as_check_comp\" ((c c-ptr) (cn i64) (uid i64) (fl i64)) -> i64)"
+      "(extern-c pg-res \"pg_as_reserved_leaf\" ((l c-ptr) (ln i64) (is i64)) -> i64)"
+      "(extern-c pg-tmp \"pg_as_fmt_tmp_name\" ((l c-ptr) (ln i64) (o c-ptr) (on i64) (pid i64) (tag i64)) -> i64)"
+      "(extern-c pg-sbytes \"pg_as_sess_slab_bytes\" ((oc i64) (lc i64)) -> i64)"
+      "(extern-c pg-sinit \"pg_as_sess_init\" ((sl c-ptr) (sln i64) (oc i64) (lc i64)) -> i64)"
+      "(extern-c pg-sfind \"pg_as_sess_find_owner\" ((sl c-ptr) (sln i64) (oid i64)) -> i64)"
+      "(extern-c pg-srehash \"pg_as_sess_rehash\" ((o c-ptr) (on i64) (n c-ptr) (nn i64) (oc i64) (lc i64)) -> i64)"
+      "(extern-c pg-srem \"pg_as_sess_remove_owner\" ((sl c-ptr) (sln i64) (oid i64)) -> i64)"
+      "(extern-c pg-sop \"pg_as_sess_op\" ((sl c-ptr) (sln i64) (l c-ptr) (ln i64) (oid i64) (op i64)) -> i64)"
+      "(extern-c fp8-enc \"fp8_as_encode_f64_bits\" ((bits i64)) -> i64)"
+      "(extern-c fp8-pack \"fp8_as_pack_row\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (sc c-ptr) (scn i64)) -> i64)"
+      "(extern-c fp8-mode \"fp8_as_mode_is_fp8\" ((m c-ptr) (mn i64)) -> i64)"
+      "(extern-c fp8-nat \"fp8_as_native_allowed\" ((o c-ptr) (on i64) (arch i64) (mk i64)) -> i64)"
+      "(extern-c ck-fnv \"ckpt_as_fnv1a_str\" ((s c-ptr) (sn i64)) -> i64)"
+      "(extern-c ck-dtsz \"ckpt_as_dtype_size\" ((dt i64)) -> i64)"
+      "(extern-c ck-verb \"ckpt_as_verb_id\" ((v c-ptr) (vn i64)) -> i64)"
+      "(extern-c ck-ihdr \"ckpt_as_init_header\" ((h c-ptr) (hn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-vhdr \"ckpt_as_validate_header\" ((h c-ptr) (hn i64) (fsz i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-vdesc \"ckpt_as_validate_and_index_descs\" ((d c-ptr) (dn i64) (ht c-ptr) (htn i64) (nt i64) (td i64)) -> i64)"
+      "(extern-c ck-rfind \"ckpt_as_reader_find\" ((d c-ptr) (dn i64) (ht c-ptr) (htn i64) (n c-ptr) (nn i64)) -> i64)"
+      "(extern-c ck-sadd \"ckpt_as_stage_plan_add\" ((r c-ptr) (rn i64) (it c-ptr) (itn i64) (ix c-ptr) (ixn i64)) -> i64)"
+      "(extern-c ck-psl \"ckpt_as_plan_slice\" ((p c-ptr) (pn i64) (d c-ptr) (dn i64) (ix c-ptr) (ixn i64)) -> i64)"
+      "(extern-c ck-hfind \"ckpt_as_hist_find\" ((h c-ptr) (hn i64) (jid i64) (st i64) (so i64)) -> i64)"
+      "(extern-c rse-json \"rse_as_cfg_parse_json\" ((b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c rse-flag \"rse_as_cfg_parse_flag\" ((a c-ptr) (an i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c rse-enum \"rse_as_cfg_parse_enum\" ((id i64) (v c-ptr) (vn i64)) -> i64)"
+      "(extern-c rse-sh \"rse_as_shard_plan_counts\" ((p c-ptr) (pn i64) (o c-ptr) (on i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- put-str! ((p int) (off i64) (s str)) -> i64 !ffi"
+      "  (let ((n (len s))) (put-str-loop! p off s 0 n) n))"
+      "(def- put-str-loop! ((p int) (off i64) (s str) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) off (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str-loop! p off s (fx+ i 1) n))))"
+      "(def- put-bytes! ((p int) (off i64) (bs (list i64))) -> i64 !ffi"
+      "  (if (null bs) off (progn (ffi-write-u8 p off (car bs)) (put-bytes! p (fx+ off 1) (cdr bs)))))")
+    "\n"))
+
+;; Direct C-ABI security tests for path guard leaves (255B dir name, op=2/3/5, 64-file quota, shrink rehash).
+(def- driver-path-guard-src () -> str
+  (string-join
+    (list
+      "(def- corrupt-oht-loop ((sl c-ptr) (oid i64) (bad i64) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0 (progn (ffi-write-i64 sl (fx+ 104 (fx* i 16)) oid) (ffi-write-i64 sl (fx+ 112 (fx* i 16)) bad) (corrupt-oht-loop sl oid bad (fx+ i 1) n))))"
+      "(def- corrupt-lht-loop ((sl c-ptr) (olht i64) (bad i64) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0 (progn (ffi-write-i32 sl (fx+ olht (fx* i 4)) bad) (corrupt-lht-loop sl olht bad (fx+ i 1) n))))"
+      "(def- fill-quota-loop ((sl c-ptr) (sb i64) (buf c-ptr) (i i64)) -> bool (!io !ffi)"
+      "  (if (fx>= i 64) t"
+      "    (progn"
+      "      (ffi-write-u8 buf 0 102) (ffi-write-u8 buf 1 (fx+ 48 (fx/ i 10))) (ffi-write-u8 buf 2 (fx+ 48 (fxmod i 10)))"
+      "      (chk! \"quota reserve\" (fx= (pg-sop sl sb buf 3 202 2) 0))"
+      "      (chk! \"quota commit\" (fx= (pg-sop sl sb buf 3 202 5) 0))"
+      "      (fill-quota-loop sl sb buf (fx+ i 1)))))"
+      "(def- test-path-guard! () -> bool (!io !ffi)"
+      "  (let ((in (c-calloc 1 512)) (out (c-calloc 1 512)) (pre (c-calloc 1 32)) (rw (c-calloc 1 8240)))"
+      "    (let ((n1 (put-str! in 0 \"//tmp/./a//b/\"))) (chk! \"norm len==8\" (fx= (pg-norm in n1 out 512) 8)))"
+      "    (let ((n2 (put-str! in 0 \"/tmp/../etc/passwd\"))) (chk! \"norm rejects ..\" (fx< (pg-norm in n2 out 512) 0)))"
+      "    (put-bytes! in 0 (list 47 116 109 112 0 120))"
+      "    (chk! \"precheck rejects NUL\" (fx< (pg-pre in 6 pre 32 4096 255) 0))"
+      "    ;; 255-byte intermediate dir name must succeed; 256-byte must fail."
+      "    (ffi-memset in 97 255) (ffi-write-u8 in 255 47) (ffi-write-u8 in 256 120)"
+      "    (chk! \"next_comp allows 255B dir\" (fx= (pg-next in 257 out 260 0 255) 256))"
+      "    (ffi-memset in 97 256) (ffi-write-u8 in 256 47) (ffi-write-u8 in 257 120)"
+      "    (chk! \"next_comp rejects 256B dir\" (fx< (pg-next in 258 out 260 0 255) 0))"
+      "    (let* ((np (c-calloc 1 64)) (rt (c-calloc 1 64)) (er (c-calloc 1 128))"
+      "           (npn (put-str! np 0 \"/tmpfoo/x\")) (rtn (put-str! rt 0 \"/tmp\")))"
+      "      (ffi-write-i64 rw 0 0) (ffi-write-i64 rw 8 1)"
+      "      (chk! \"/tmp rejects /tmpfoo/x\" (fx= (pg-root np npn rt rtn rw 8240) 0))"
+      "      (let ((npn2 (put-str! np 0 \"/data/sub/f\")) (ern (put-str! er 0 \"rel:/:/data:/data/sub\")))"
+      "        (ffi-write-i64 rw 0 0) (ffi-write-i64 rw 8 0)"
+      "        (chk! \"extra roots /data/sub/\" (fx= (pg-extra np npn2 er ern rw 8240) 10)))"
+      "      (c-free np) (c-free rt) (c-free er))"
+      "    (let ((nc (put-str! in 0 \"alien-ml-99999-1-x\")) (nr1 (put-str! out 0 \"rpc.shm\")))"
+      "      (chk! \"foreign session denied\" (fx= (pg-comp in nc 99999 0) 1))"
+      "      (chk! \"rpc.shm reserved\" (fx= (pg-res out nr1 1) 1)))"
+      "    ;; Compact slab: op=2 reserve, op=3 release_res, op=5 commit_res, 64-file quota, grow & shrink rehash."
+      "    (let* ((sb4 (pg-sbytes 4 64)) (sb8 (pg-sbytes 8 128)) (sl4 (c-calloc 1 sb4)) (sl8 (c-calloc 1 sb8)))"
+      "      (chk! \"slab init 4/64\" (fx= (pg-sinit sl4 sb4 4 64) 0))"
+      "      (let ((nl (put-str! in 0 \"f0\")))"
+      "        (chk! \"op=2 reserve 101\" (fx= (pg-sop sl4 sb4 in nl 101 2) 0))"
+      "        (chk! \"op=3 release_res 101\" (fx= (pg-sop sl4 sb4 in nl 101 3) 0))"
+      "        (chk! \"op=2 re-reserve 101\" (fx= (pg-sop sl4 sb4 in nl 101 2) 0))"
+      "        (chk! \"op=5 commit_res 101\" (fx= (pg-sop sl4 sb4 in nl 101 5) 0))"
+      "        (chk! \"find 101\" (fx>= (pg-sfind sl4 sb4 101) 0))"
+      "        (chk! \"grow rehash 4->8\" (fx= (pg-srehash sl4 sb4 sl8 sb8 8 128) 0))"
+      "        (fill-quota-loop sl8 sb8 in 0)"
+      "        (let ((n65 (put-str! in 0 \"f64\"))) (chk! \"65th file exceeds 64-file quota -> -1\" (fx= (pg-sop sl8 sb8 in n65 202 2) -1)))"
+      "        (chk! \"remove 202 -> 1 owner remains\" (fx= (pg-srem sl8 sb8 202) 1))"
+      "        (chk! \"shrink rehash 8->4\" (fx= (pg-srehash sl8 sb8 sl4 sb4 4 64) 0))"
+      "        (chk! \"101 survives shrink\" (fx>= (pg-sfind sl4 sb4 101) 0))"
+      "        (chk! \"202 gone after remove\" (fx= (pg-sfind sl4 sb4 202) -1))"
+      "        ;; Hostile negative-length & truncated-slab bounds (0 SIGILL traps)."
+      "        (chk! \"fmt_tmp neg leaf -> -1\" (fx= (pg-tmp in -1 out 256 1 0) -1))"
+      "        (chk! \"fmt_tmp neg out -> -1\" (fx= (pg-tmp in 2 out -1 1 0) -1))"
+      "        (ffi-write-i64 rw 0 0) (chk! \"try_root neg norm -> 0\" (fx= (pg-root in -1 out 4 rw 8240) 0))"
+      "        (chk! \"sfind truncated slab -> -1\" (fx= (pg-sfind sl4 128 101) -1))"
+      "        (chk! \"sop neg leaf -> -1\" (fx= (pg-sop sl4 sb4 in -1 101 2) -1))"
+      "        (chk! \"srehash truncated old -> -1\" (fx= (pg-srehash sl4 128 sl8 sb8 8 128) -1))"
+      "        ;; Malformed slab owner-slot and leaf-link indices must fail closed with -1 (0 SIGILL traps)."
+      "        (let* ((slb (c-calloc 1 sb4)) (oo (ffi-read-i64-fx sl4 72)) (olht (ffi-read-i64-fx sl4 80)) (olf (ffi-read-i64-fx sl4 88)))"
+      "          (chk! \"init slb\" (fx= (pg-sinit slb sb4 4 64) 0))"
+      "          (chk! \"slb reserve 77\" (fx= (pg-sop slb sb4 in nl 77 2) 0))"
+      "          (let ((sav-head (ffi-read-i64-fx slb (fx+ oo 8))))"
+      "            (ffi-write-i64 slb (fx+ oo 8) 999999)"
+      "            (chk! \"corrupt leaf_head rehash -> -1\" (fx= (pg-srehash slb sb4 sl8 sb8 8 128) -1))"
+      "            (chk! \"corrupt leaf_head remove -> -1\" (fx= (pg-srem slb sb4 77) -1))"
+      "            (ffi-write-i64 slb (fx+ oo 8) sav-head))"
+      "          (ffi-write-i32 slb (fx+ olf 20) 1)"
+      "          (chk! \"cyclic own_next rehash -> -1\" (fx= (pg-srehash slb sb4 sl8 sb8 8 128) -1))"
+      "          (chk! \"cyclic own_next remove -> -1\" (fx= (pg-srem slb sb4 77) -1))"
+      "          (ffi-write-i32 slb (fx+ olf 20) 0)"
+      "          (corrupt-lht-loop slb olht 99999 0 128)"
+      "          (chk! \"corrupt leaf_ht has_leaf -> -1\" (fx= (pg-sop slb sb4 in nl 77 7) -1))"
+      "          (corrupt-oht-loop slb 77 9999 0 8)"
+      "          (chk! \"corrupt owner slot find -> -1\" (fx= (pg-sfind slb sb4 77) -1))"
+      "          (chk! \"corrupt owner slot op -> -1\" (fx= (pg-sop slb sb4 in nl 77 6) -1))"
+      "          (chk! \"corrupt owner slot remove -> -1\" (fx= (pg-srem slb sb4 77) -1))"
+      "          (c-free slb)))"
+      "      (c-free sl4) (c-free sl8))"
+      "    (c-free in) (c-free out) (c-free pre) (c-free rw)"
+      "    (print \"[OK] direct C-ABI path guard (255B dir, op=2/3/5, 64-file quota, grow+shrink rehash)\") t))")
+    "\n"))
+
+;; Direct C-ABI tests for FP8, async ckpt (u32 header bounds, hist % 32, desc mutations), RecSys E2E.
+(def- driver-wire-fp8-ckpt-src () -> str
+  (string-join
+    (list
+      "(def- test-wire-fp8-ckpt! () -> bool (!io !ffi)"
+      "  ;; 1. FP8 E4M3FN encode/pack bounds & policy."
+      "  (let ((hdr (c-calloc 1 128)) (src (c-calloc 1 64)) (dst (c-calloc 1 64)))"
+      "    (chk! \"fp8 pack_row neg src -> -1\" (fx= (fp8-pack src -1 dst 4 hdr 4) -1))"
+      "    (chk! \"fp8 pack_row neg dst -> -1\" (fx= (fp8-pack src 16 dst -1 hdr 4) -1))"
+      "    (c-free hdr) (c-free src) (c-free dst))"
+      "  (chk! \"fp8 encode 448.0->0x7E\" (fx= (fp8-enc 4646588915539509248) 126))"
+      "  ;; 3. Async ckpt u32 header bounds, desc overlap/dup rejection, O(1) hist_find (job_id % 32)."
+      "  (let ((v (c-calloc 1 64)) (hdr (c-calloc 1 64)) (par (c-calloc 1 64)) (oo (c-calloc 1 16))"
+      "        (descs (c-calloc 2 128)) (idx (c-calloc 1 196624)) (hist (c-calloc 32 64))"
+      "        (jc (c-calloc 1 256)) (cfg (c-calloc 1 256)) (sp (c-calloc 1 48)) (sc (c-calloc 1 64)))"
+      "    (ffi-write-i64 par 0 0) (ffi-write-i64 par 8 0) (ffi-write-i64 par 16 7)"
+      "    (ffi-write-i64 par 24 0) (ffi-write-i64 par 32 4294967296) (ffi-write-i64 par 40 0)"
+      "    (chk! \"ckpt init rejects world_size >= 2^32\" (fx= (ck-ihdr hdr 64 par 48) -1))"
+      "    (ffi-write-i64 par 32 2) (ffi-write-i64 par 24 4294967296)"
+      "    (chk! \"ckpt init rejects rank >= 2^32\" (fx= (ck-ihdr hdr 64 par 48) -1))"
+      "    (ffi-write-i64 par 24 0) (ffi-write-i64 par 40 4294967296)"
+      "    (chk! \"ckpt init rejects flags >= 2^32\" (fx= (ck-ihdr hdr 64 par 48) -1))"
+      "    (ffi-write-i64 par 40 0)"
+      "    (chk! \"ckpt init header ok\" (fx= (ck-ihdr hdr 64 par 48) 64))"
+      "    (chk! \"ckpt validate header ok\" (fx= (ck-vhdr hdr 64 64 oo 8) 0))"
+      "    ;; Two descriptors: valid -> 0, duplicate name -> <0, OOB data_offset -> <0."
+      "    (put-str! descs 0 \"t0\") (ffi-write-i32 descs 64 0) (ffi-write-i64 descs 72 4)"
+      "    (ffi-write-i64 descs 80 0) (ffi-write-i64 descs 88 4) (ffi-write-i64 descs 96 0) (ffi-write-i64 descs 104 16)"
+      "    (put-str! descs 128 \"t1\") (ffi-write-i32 descs 192 0) (ffi-write-i64 descs 200 4)"
+      "    (ffi-write-i64 descs 208 0) (ffi-write-i64 descs 216 4) (ffi-write-i64 descs 224 16) (ffi-write-i64 descs 232 16)"
+      "    (chk! \"vdesc valid 2 tensors\" (fx= (ck-vdesc descs 256 idx 196624 2 32) 0))"
+      "    (let ((nt1 (put-str! v 0 \"t1\"))) (chk! \"rfind t1==1\" (fx= (ck-rfind descs 256 idx 196624 v nt1) 1)))"
+      "    (put-str! descs 128 \"t0\")"
+      "    (chk! \"vdesc rejects dup name\" (fx< (ck-vdesc descs 256 idx 196624 2 32) 0))"
+      "    (put-str! descs 128 \"t1\") (ffi-write-i64 descs 224 20)"
+      "    (chk! \"vdesc rejects data OOB\" (fx< (ck-vdesc descs 256 idx 196624 2 32) 0))"
+      "    ;; O(1) direct job_id % 32 history lookup (job_id=37 -> slot 5)."
+      "    (ffi-write-i64 hist 320 37) (ffi-write-i32 hist 328 1)"
+      "    (chk! \"hist_find job 37 -> slot 5\" (fx= (ck-hfind hist 2048 37 64 8) 5))"
+      "    (chk! \"hist_find job 69 -> -1\" (fx= (ck-hfind hist 2048 69 64 8) -1))"
+      "    ;; Hostile negative-len, corrupt n_sorted, short items, and state_off overflow checks (0 SIGILL)."
+      "    (chk! \"vdesc neg descs -> <0\" (fx< (ck-vdesc descs -1 idx 196624 2 32) 0))"
+      "    (chk! \"hist_find neg hist -> -1\" (fx= (ck-hfind hist -1 37 64 8) -1))"
+      "    (chk! \"hist_find state_off ovf -> -1\" (fx= (ck-hfind hist 2048 37 64 9223372036854775807) -1))"
+      "    (ffi-write-i32 idx 8 1) (ffi-write-i32 idx 12 99999)"
+      "    (let ((nt0 (put-str! v 0 \"t0\"))) (chk! \"rfind corrupt hi>16384 -> -1\" (fx= (ck-rfind descs 256 idx 196624 v nt0) -1)))"
+      "    (chk! \"plan_slice neg descs -> -1\" (fx= (ck-psl cfg 152 descs -1 idx 196624) -1))"
+      "    (ffi-write-i64 cfg 0 1) (ffi-write-i64 cfg 80 2) (put-str! cfg 88 \"x0\")"
+      "    (chk! \"stage_plan_add neg items -> <0\" (fx< (ck-sadd cfg 152 descs -1 idx 196624) 0))"
+      "    (chk! \"stage_plan_add short items -> <0\" (fx< (ck-sadd cfg 152 descs 10 idx 196624) 0))"
+      "    (let ((nj (put-str! jc 0 \"{\\\"dense\\\": 16, \\\"tables\\\": 4, \\\"seed\\\": 0}\")))"
+      "      (chk! \"rse json ok\" (and (fx= (rse-json jc nj cfg 256) 1) (fx= (ffi-read-i64-fx cfg 8) 16))))"
+      "    (ffi-write-i64 sp 0 16) (ffi-write-i64 sp 8 4) (ffi-write-i64 sp 16 3)"
+      "    (ffi-write-i64 sp 24 2) (ffi-write-i64 sp 32 1) (ffi-write-i64 sp 40 1)"
+      "    (chk! \"rse shard plan ok\" (and (fx= (rse-sh sp 48 sc 32) 1) (fx= (ffi-read-i64-fx sc 0) 48)))"
+      "    (c-free v) (c-free hdr) (c-free par) (c-free oo) (c-free descs) (c-free idx) (c-free hist)"
+      "    (c-free jc) (c-free cfg) (c-free sp) (c-free sc))"
+      "  (print \"[OK] direct C-ABI FP8 + async ckpt (u32 bounds, desc mutants, hist%32) + RecSys E2E\") t)"
+      "(def main () -> i64 (!io !ffi) (test-path-guard!) (test-wire-fp8-ckpt!) (print \"W2C_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 UBSan host harness part 1: FP8 2000x512 parity + timing guard, forced-collision RtCkptIndex fallback, mock NCCL.
+(def- ubsan-harness-part1 () -> str
+  (string-join
+    (list
+      "#define _POSIX_C_SOURCE 200809L"
+      "#define main alien_ml_rt_disabled_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "#include <math.h>"
+      "#include <stdio.h>"
+      "#include <time.h>"
+      "extern int64_t ckpt_as_fnv1a_str(const uint8_t *s, int64_t slen);"
+      "extern int64_t ckpt_as_reader_find(const uint8_t *d, int64_t dlen, const uint8_t *idx, int64_t ilen, const uint8_t *nm, int64_t nlen);"
+      "static int g_mock_grp_start = 0, g_mock_grp_end = 0, g_mock_bcast = 0, g_mock_abort = 0;"
+      "static ncclResult_t mock_grp_start(void) { g_mock_grp_start++; return ncclSuccess; }"
+      "static ncclResult_t mock_grp_end(void) { g_mock_grp_end++; return ncclSuccess; }"
+      "static ncclResult_t mock_comm_abort(ncclComm_t c) { (void)c; g_mock_abort++; return ncclSuccess; }"
+      "static CUresult mock_stream_query(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static ncclResult_t mock_bcast_fail(const void *s, void *r, size_t c, ncclDataType_t d, int rt, ncclComm_t cm, CUstream st) {"
+      "  (void)s; (void)r; (void)c; (void)d; (void)rt; (void)cm; (void)st; g_mock_bcast++; return (ncclResult_t)2;"
+      "}"
+      "static void test_fp8_timing_and_parity(void) {"
+      "  /* Exhaustive 256-code OCP E4M3FN decode/encode roundtrip and NaN/zero/subnormal verification. */"
+      "  for (int code = 0; code < 256; ++code) {"
+      "    float v = rt_fp8_decode((uint8_t)code);"
+      "    uint32_t got = 0; memcpy(&got, &v, 4);"
+      "    int mag = code & 0x7F; uint32_t sgn = ((uint32_t)code & 0x80u) << 24;"
+      "    if (mag == 0x7F) { assert(got == (sgn | 0x7FC00000u)); assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
+      "    else if (mag == 0) { assert(got == sgn); assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
+      "    else { assert(rt_fp8_encode((double)v) == (uint8_t)code); }"
+      "  }"
+      "  const int ROWS = 2000, COLS = 512;"
+      "  float *xs = (float *)malloc((size_t)ROWS * COLS * sizeof(float)); assert(xs);"
+      "  uint8_t *qs = (uint8_t *)malloc((size_t)ROWS * COLS); assert(qs);"
+      "  uint32_t rng = 0x9e3779b9u;"
+      "  for (int i = 0; i < ROWS * COLS; ++i) {"
+      "    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;"
+      "    xs[i] = ((float)(int32_t)(rng & 0xFFFFu) - 32768.0f) * 0.0137f;"
+      "  }"
+      "  struct timespec t0, t1; clock_gettime(CLOCK_MONOTONIC, &t0);"
+      "  for (int r = 0; r < ROWS; ++r) {"
+      "    float sc = 0.0f; rt_fp8_pack_row(xs + (size_t)r * COLS, COLS, qs + (size_t)r * COLS, &sc);"
+      "    if (r < 64) {"
+      "      for (int c = 0; c < COLS; ++c) {"
+      "        uint8_t want = rt_fp8_encode((double)xs[(size_t)r * COLS + c] / (double)sc);"
+      "        assert(qs[(size_t)r * COLS + c] == want);"
+      "      }"
+      "    }"
+      "  }"
+      "  clock_gettime(CLOCK_MONOTONIC, &t1);"
+      "  double ms = (double)(t1.tv_sec - t0.tv_sec) * 1e3 + (double)(t1.tv_nsec - t0.tv_nsec) * 1e-6;"
+      "  printf(\"[OK] FP8 2000x512 bit-exact parity & timing: %.2f ms (limit < 150 ms)\\n\", ms);"
+      "  assert(ms < 150.0); free(xs); free(qs);"
+      "}"
+      "static void test_ckpt_collision_fallback(void) {"
+      "  /* Generate 36 distinct names colliding in the same salted hash bucket -> forces mode==1 O(log N) binary search. */"
+      "  const int N = 36;"
+      "  RtCkptTensorDesc *descs = (RtCkptTensorDesc *)calloc((size_t)N, sizeof(RtCkptTensorDesc)); assert(descs);"
+      "  RtCkptIndex *idx = (RtCkptIndex *)calloc(1, sizeof(RtCkptIndex)); assert(idx);"
+      "  uint64_t salt = UINT64_C(0x123456789ABCDEF1); idx->salt = salt;"
+      "  int found = 0;"
+      "  for (uint32_t k = 0; found < N && k < 4000000u; ++k) {"
+      "    char nm[32]; int len = snprintf(nm, sizeof(nm), \"k_%u\", k);"
+      "    uint64_t h = UINT64_C(14695981039346656037) ^ salt;"
+      "    for (int j = 0; j < len; ++j) h = (h ^ (uint8_t)nm[j]) * UINT64_C(1099511628211);"
+      "    uint64_t z = (h ^ (h >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);"
+      "    if (((z ^ (z >> 27)) & 32767u) == 42u) {"
+      "      memcpy(descs[found].name, nm, (size_t)len + 1);"
+      "      descs[found].dtype = 0; descs[found].global_numel = 4; descs[found].shard_numel = 4;"
+      "      descs[found].data_offset = (uint64_t)found * 16u; descs[found].nbytes = 16u; found++;"
+      "    }"
+      "  }"
+      "  assert(found == N);"
+      "  assert(ckpt_as_validate_and_index_descs((const uint8_t *)descs, (int64_t)(N * 128), (uint8_t *)idx, (int64_t)sizeof(*idx), N, (int64_t)(N * 16)) == 0);"
+      "  assert(idx->mode == 1u);"
+      "  for (int i = 0; i < N; ++i) {"
+      "    int64_t got = ckpt_as_reader_find((const uint8_t *)descs, (int64_t)(N * 128), (const uint8_t *)idx, (int64_t)sizeof(*idx), (const uint8_t *)descs[i].name, (int64_t)strlen(descs[i].name));"
+      "    assert(got == i);"
+      "  }"
+      "  assert(ckpt_as_reader_find((const uint8_t *)descs, (int64_t)(N * 128), (const uint8_t *)idx, (int64_t)sizeof(*idx), (const uint8_t *)\"missing\", 7) == -1);"
+      "  /* Force staging collision fallback into mode==1 (O(log N) AA-tree BST) and assert mode==1! */"
+      "  /* 33 keys colliding under salt1 (nit=65) + 33 keys colliding under salt0 -> resalt fails -> mode==1. */"
+      "  const int STG_TOTAL = 66 + 2000;"
+      "  RtCkptStageItem *items = (RtCkptStageItem *)calloc((size_t)STG_TOTAL, sizeof(RtCkptStageItem)); assert(items);"
+      "  memset(idx, 0, sizeof(*idx)); idx->salt = salt;"
+      "  uint64_t salt1 = ((salt ^ UINT64_C(66)) * UINT64_C(0xBF58476D1CE4E5B9)) + UINT64_C(1);"
+      "  char s1_names[33][32]; int s1_found = 0;"
+      "  for (uint32_t k = 0; s1_found < 33 && k < 8000000u; ++k) {"
+      "    char nm[32]; int len = snprintf(nm, sizeof(nm), \"s1_%u\", k);"
+      "    uint64_t h0 = UINT64_C(14695981039346656037) ^ salt, h1 = UINT64_C(14695981039346656037) ^ salt1;"
+      "    for (int j = 0; j < len; ++j) {"
+      "      h0 = (h0 ^ (uint8_t)nm[j]) * UINT64_C(1099511628211);"
+      "      h1 = (h1 ^ (uint8_t)nm[j]) * UINT64_C(1099511628211);"
+      "    }"
+      "    uint64_t z0 = (h0 ^ (h0 >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);"
+      "    uint64_t z1 = (h1 ^ (h1 >> 30)) * UINT64_C(0xBF58476D1CE4E5B9);"
+      "    uint32_t b0 = (uint32_t)((z0 ^ (z0 >> 27)) & 32767u), b1 = (uint32_t)((z1 ^ (z1 >> 27)) & 32767u);"
+      "    if (b1 == 7u && (b0 < 42u || b0 >= 74u)) { memcpy(s1_names[s1_found], nm, (size_t)len + 1); s1_found++; }"
+      "  }"
+      "  assert(s1_found == 33);"
+      "  int cur_n = 0;"
+      "  for (int i = 0; i < 33; ++i, ++cur_n) {"
+      "    RtCkptStageReq rq; memset(&rq, 0, sizeof(rq)); rq.n_items = cur_n; rq.total_data_bytes = (uint64_t)cur_n * 16u;"
+      "    rq.handle = (uint64_t)(cur_n + 1); rq.slot_dtype = 0; rq.slot_numel = 4; rq.slot_nbytes = 16; rq.global_numel = 4;"
+      "    rq.name_len = (int64_t)strlen(s1_names[i]); memcpy(rq.name, s1_names[i], (size_t)rq.name_len + 1u);"
+      "    assert(ckpt_as_stage_plan_add((uint8_t *)&rq, sizeof(rq), (const uint8_t *)items, (int64_t)(cur_n * 136), (uint8_t *)idx, sizeof(*idx)) == 0);"
+      "    assert(ckpt_as_stage_fill_item((const uint8_t *)&rq, sizeof(rq), (uint8_t *)&items[cur_n], 136, (uint8_t *)idx, sizeof(*idx)) == cur_n + 1);"
+      "  }"
+      "  for (int i = 0; i < 33; ++i, ++cur_n) {"
+      "    RtCkptStageReq rq; memset(&rq, 0, sizeof(rq)); rq.n_items = cur_n; rq.total_data_bytes = (uint64_t)cur_n * 16u;"
+      "    rq.handle = (uint64_t)(cur_n + 1); rq.slot_dtype = 0; rq.slot_numel = 4; rq.slot_nbytes = 16; rq.global_numel = 4;"
+      "    rq.name_len = (int64_t)strlen(descs[i].name); memcpy(rq.name, descs[i].name, (size_t)rq.name_len + 1u);"
+      "    assert(ckpt_as_stage_plan_add((uint8_t *)&rq, sizeof(rq), (const uint8_t *)items, (int64_t)(cur_n * 136), (uint8_t *)idx, sizeof(*idx)) == 0);"
+      "    assert(ckpt_as_stage_fill_item((const uint8_t *)&rq, sizeof(rq), (uint8_t *)&items[cur_n], 136, (uint8_t *)idx, sizeof(*idx)) == cur_n + 1);"
+      "  }"
+      "  assert(idx->mode == 1u);"
+      "  /* Insert 2000 adversarial ascending/descending keys into mode==1 AA-tree to prove O(log N) per insert. */"
+      "  struct timespec at0, at1; clock_gettime(CLOCK_MONOTONIC, &at0);"
+      "  for (int i = 0; i < 2000; ++i, ++cur_n) {"
+      "    RtCkptStageReq rq; memset(&rq, 0, sizeof(rq)); rq.n_items = cur_n; rq.total_data_bytes = (uint64_t)cur_n * 16u;"
+      "    rq.handle = (uint64_t)(cur_n + 1); rq.slot_dtype = 0; rq.slot_numel = 4; rq.slot_nbytes = 16; rq.global_numel = 4;"
+      "    int key_id = (i < 1000) ? i : (3000 - i);"
+      "    rq.name_len = snprintf(rq.name, sizeof(rq.name), \"aa_%05d\", key_id);"
+      "    assert(ckpt_as_stage_plan_add((uint8_t *)&rq, sizeof(rq), (const uint8_t *)items, (int64_t)(cur_n * 136), (uint8_t *)idx, sizeof(*idx)) == 0);"
+      "    assert(ckpt_as_stage_fill_item((const uint8_t *)&rq, sizeof(rq), (uint8_t *)&items[cur_n], 136, (uint8_t *)idx, sizeof(*idx)) == cur_n + 1);"
+      "  }"
+      "  clock_gettime(CLOCK_MONOTONIC, &at1);"
+      "  double aa_ms = (double)(at1.tv_sec - at0.tv_sec) * 1e3 + (double)(at1.tv_nsec - at0.tv_nsec) * 1e-6;"
+      "  printf(\"[OK] Staging mode==1 AA-tree 2000 adversarial inserts: %.2f ms\\n\", aa_ms);"
+      "  assert(idx->mode == 1u && aa_ms < 50.0);"
+      "  /* Verify every staged item (pre-transition and post-transition) is detected as duplicate (-6). */"
+      "  for (int i = 0; i < cur_n; i += 7) {"
+      "    RtCkptStageReq dup; memset(&dup, 0, sizeof(dup)); dup.n_items = cur_n; dup.total_data_bytes = (uint64_t)cur_n * 16u;"
+      "    dup.slot_dtype = 0; dup.slot_numel = 4; dup.slot_nbytes = 16; dup.global_numel = 4;"
+      "    dup.name_len = (int64_t)strlen(items[i].desc.name); memcpy(dup.name, items[i].desc.name, (size_t)dup.name_len + 1u);"
+      "    assert(ckpt_as_stage_plan_add((uint8_t *)&dup, sizeof(dup), (const uint8_t *)items, (int64_t)(cur_n * 136), (uint8_t *)idx, sizeof(*idx)) == -6);"
+      "  }"
+      "  /* Corrupt mode==1 root / mode==0 bucket -> fail closed (-1), zero SIGILL traps. */"
+      "  RtCkptStageReq bad; memset(&bad, 0, sizeof(bad)); bad.n_items = cur_n; bad.total_data_bytes = (uint64_t)cur_n * 16u;"
+      "  bad.slot_dtype = 0; bad.slot_numel = 4; bad.slot_nbytes = 16; bad.global_numel = 4; bad.name_len = 3; memcpy(bad.name, \"zzz\", 4);"
+      "  uint32_t sav_rt = idx->n_sorted; idx->n_sorted = 99999u;"
+      "  assert(ckpt_as_stage_plan_add((uint8_t *)&bad, sizeof(bad), (const uint8_t *)items, (int64_t)(cur_n * 136), (uint8_t *)idx, sizeof(*idx)) == -1);"
+      "  idx->n_sorted = sav_rt; bad.hash_slot = 65;"
+      "  assert(ckpt_as_stage_fill_item((const uint8_t *)&bad, sizeof(bad), (uint8_t *)&items[0], 136, (uint8_t *)idx, sizeof(*idx)) == -1);"
+      "  memset(idx, 0, sizeof(*idx)); bad.n_items = 1; bad.hash_slot = 0;"
+      "  for (int b = 0; b < 32768; ++b) idx->ht[b] = 99999u;"
+      "  assert(ckpt_as_stage_plan_add((uint8_t *)&bad, sizeof(bad), (const uint8_t *)items, 136, (uint8_t *)idx, sizeof(*idx)) == -1);"
+      "  /* Per-job re-salt cap: when 2 re-salts were already used (idx->n_sorted==2), a 32-probe flood switches directly to mode==1 AA-tree without re-salting! */"
+      "  memset(idx, 0, sizeof(*idx)); idx->salt = salt; idx->n_sorted = 2u;"
+      "  for (int i = 0; i < 33; ++i) {"
+      "    RtCkptStageReq rq; memset(&rq, 0, sizeof(rq)); rq.n_items = i; rq.total_data_bytes = (uint64_t)i * 16u;"
+      "    rq.handle = (uint64_t)(i + 1); rq.slot_dtype = 0; rq.slot_numel = 4; rq.slot_nbytes = 16; rq.global_numel = 4;"
+      "    rq.name_len = (int64_t)strlen(descs[i].name); memcpy(rq.name, descs[i].name, (size_t)rq.name_len + 1u);"
+      "    assert(ckpt_as_stage_plan_add((uint8_t *)&rq, sizeof(rq), (const uint8_t *)items, (int64_t)(i * 136), (uint8_t *)idx, sizeof(*idx)) == 0);"
+      "    assert(ckpt_as_stage_fill_item((const uint8_t *)&rq, sizeof(rq), (uint8_t *)&items[i], 136, (uint8_t *)idx, sizeof(*idx)) == i + 1);"
+      "  }"
+      "  assert(idx->mode == 1u && idx->salt == salt);"
+      "  free(items); free(descs); free(idx);"
+      "}")
+    "\n"))
+
+;; C11 UBSan host harness part 2: ACPT0002 verify-before-slice + header/desc/payload tamper + ACPT0001 compat + NCCL groupEnd.
+(def- ubsan-harness-part2 () -> str
+  (string-join
+    (list
+      "static void test_nccl_bcast_group_end(RtState *st, uint64_t h1) {"
+      "  g_nccl_p2p.tried = true; g_nccl_p2p.p2p_ok = true;"
+      "  g_nccl_p2p.ncclGroupStart = mock_grp_start; g_nccl_p2p.ncclGroupEnd = mock_grp_end;"
+      "  g_nccl_p2p.ncclCommAbort = mock_comm_abort; g_nccl_p2p.cuStreamQuery = mock_stream_query;"
+      "  g_nccl.ncclBroadcast = mock_bcast_fail;"
+      "  memset(&g_dist_groups[0], 0, sizeof(g_dist_groups[0]));"
+      "  g_dist_groups[0].active = true; g_dist_groups[0].owner = g_rt_reg_owner;"
+      "  g_dist_groups[0].is_nccl = true; g_dist_groups[0].world_size = 2;"
+      "  g_dist_groups[0].nccl_comm = (ncclComm_t)(uintptr_t)0x1;"
+      "  RtSlot *s = rt_lookup_handle(st, h1); assert(s); s->is_cuda = true; s->dev_ptr = 0x1000u;"
+      "  char hs1[32], pay[128], ec[64], eb[256]; snprintf(hs1, sizeof(hs1), \"%llu\", (unsigned long long)h1);"
+      "  char *toks[7] = {\"V1\", \"9\", \"NCCL_BCAST_BATCH\", \"0\", \"0\", \"1\", hs1};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"NCCL_BCAST_BATCH\", toks, 7, pay, sizeof(pay), ec, eb, sizeof(eb)) < 0);"
+      "  assert(strcmp(ec, \"ERR_DIST_NCCL\") == 0 && g_mock_grp_start == 1 && g_mock_bcast == 1 && g_mock_grp_end == 1 && g_mock_abort == 1);"
+      "  s->is_cuda = false; s->dev_ptr = 0; g_dist_groups[0].active = false;"
+      "}"
+      "static void test_async_ckpt_host(const char *dir) {"
+      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
+      "  snprintf(st->session_dir, sizeof(st->session_dir), \"%s\", dir);"
+      "  st->dir_fd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC); assert(st->dir_fd >= 0);"
+      "  uint64_t h1 = 0, h2 = 0; char eb[256] = {0}, pay[256], ec[64], jid[32], hs1[32], hs2[32], lid[32];"
+      "  int s1 = rt_alloc_slot_ex(st, DT_F32, 8, false, &h1, eb, sizeof(eb)); assert(s1 >= 0);"
+      "  int s2 = rt_alloc_slot_ex(st, DT_F32, 8, false, &h2, eb, sizeof(eb)); assert(s2 >= 0);"
+      "  float *p1 = (float *)st->slots[s1].host_ptr, *p2 = (float *)st->slots[s2].host_ptr;"
+      "  for (int i = 0; i < 8; ++i) { p1[i] = (float)(i * 3 - 5); p2[i] = 0.0f; }"
+      "  snprintf(hs1, sizeof(hs1), \"%llu\", (unsigned long long)h1); snprintf(hs2, sizeof(hs2), \"%llu\", (unsigned long long)h2);"
+      "  test_nccl_bcast_group_end(st, h1);"
+      "  char *t_beg[9] = {\"V1\",\"1\",\"CKPT_ASYNC_BEGIN\",\"w2c.ckpt\",\"1\",\"0\",\"1\",\"1\",\"0\"};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_BEGIN\", t_beg, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  snprintf(jid, sizeof(jid), \"%s\", pay);"
+      "  char *t_add[8] = {\"V1\",\"2\",\"CKPT_ASYNC_ADD\",jid,\"w\",hs1,\"8\",\"0\"};"
+      "  char *t_com[4] = {\"V1\",\"3\",\"CKPT_ASYNC_COMMIT\",jid}; char *t_wt[4] = {\"V1\",\"4\",\"CKPT_ASYNC_WAIT\",jid};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_ADD\", t_add, 8, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_COMMIT\", t_com, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_WAIT\", t_wt, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  /* Verify ACPT0002 auto-verifies BEFORE CKPT_LOAD_SLICE without explicit CKPT_LOAD_VERIFY. */"
+      "  char *t_op[4] = {\"V1\",\"5\",\"CKPT_LOAD_OPEN\",\"w2c.ckpt\"};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_OPEN\", t_op, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  snprintf(lid, sizeof(lid), \"%llu\", (unsigned long long)strtoull(pay, NULL, 10));"
+      "  char *t_sl[9] = {\"V1\",\"6\",\"CKPT_LOAD_SLICE\",lid,\"w\",hs2,\"0\",\"0\",\"8\"};"
+      "  char *t_vf[4] = {\"V1\",\"7\",\"CKPT_LOAD_VERIFY\",lid}; char *t_cl[4] = {\"V1\",\"8\",\"CKPT_LOAD_CLOSE\",lid};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_SLICE\", t_sl, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  for (int i = 0; i < 8; ++i) assert(p2[i] == p1[i]);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_CLOSE\", t_cl, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  /* Tamper detection on header (byte 24=step), descriptor (byte 64=name), and payload (byte 196). */"
+      "  char full[512]; snprintf(full, sizeof(full), \"%s/w2c.ckpt\", dir);"
+      "  const off_t offs[3] = {24, 64, 196};"
+      "  for (int k = 0; k < 3; ++k) {"
+      "    int fd = open(full, O_RDWR); assert(fd >= 0); uint8_t b = 0;"
+      "    assert(pread(fd, &b, 1, offs[k]) == 1); b ^= 0x55u; assert(pwrite(fd, &b, 1, offs[k]) == 1); close(fd);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_OPEN\", t_op, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    snprintf(lid, sizeof(lid), \"%llu\", (unsigned long long)strtoull(pay, NULL, 10));"
+      "    if (k == 2) assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_SLICE\", t_sl, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) < 0);"
+      "    else assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_VERIFY\", t_vf, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) < 0);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_CLOSE\", t_cl, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    fd = open(full, O_RDWR); assert(fd >= 0); b ^= 0x55u; assert(pwrite(fd, &b, 1, offs[k]) == 1); close(fd);"
+      "  }"
+      "  /* TOCTOU check: verify intact ACPT0002 shard, THEN mutate 1 payload byte on disk -> LOAD_SLICE must fail closed! */"
+      "  memset(p2, 0, 32);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_OPEN\", t_op, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  snprintf(lid, sizeof(lid), \"%llu\", (unsigned long long)strtoull(pay, NULL, 10));"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_VERIFY\", t_vf, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  { int fd = open(full, O_RDWR); assert(fd >= 0); uint8_t b = 0; assert(pread(fd, &b, 1, 196) == 1); b ^= 0x33u; assert(pwrite(fd, &b, 1, 196) == 1); close(fd);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_SLICE\", t_sl, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) < 0);"
+      "    for (int i = 0; i < 8; ++i) assert(p2[i] == 0.0f);"
+      "    fd = open(full, O_RDWR); assert(fd >= 0); b ^= 0x33u; assert(pwrite(fd, &b, 1, 196) == 1); close(fd); }"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_CLOSE\", t_cl, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  /* Multi-chunk (>64 KiB) TOCTOU: mutate chunk 1 after verify -> chunk 0 written, chunk 1 untouched, checksum error, AND RtWPackReg invalidated! */"
+      "  { uint64_t hbig1 = 0, hbig2 = 0, hpack = 0;"
+      "    int sb1 = rt_alloc_slot_ex(st, DT_F32, 32768, false, &hbig1, eb, sizeof(eb)); assert(sb1 >= 0);"
+      "    int sb2 = rt_alloc_slot_ex(st, DT_F32, 32768, false, &hbig2, eb, sizeof(eb)); assert(sb2 >= 0);"
+      "    int sbp = rt_alloc_slot_ex(st, DT_F32, 64, false, &hpack, eb, sizeof(eb)); assert(sbp >= 0);"
+      "    float *pb1 = (float *)st->slots[sb1].host_ptr, *pb2 = (float *)st->slots[sb2].host_ptr;"
+      "    for (int i = 0; i < 32768; ++i) { pb1[i] = (float)(i + 1); pb2[i] = 0.0f; }"
+      "    assert(rt_wpack_register(st, hbig2, st->slots[sb2].host_ptr, NULL, hpack, 1, 64, 512));"
+      "    assert(gemm_as_wpack_find((const uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg), (int64_t)(uintptr_t)st, (int64_t)st->handle_seed, (int64_t)hbig2) >= 0);"
+      "    char hb1s[32], hb2s[32], bjid[32], blid[32];"
+      "    snprintf(hb1s, sizeof(hb1s), \"%llu\", (unsigned long long)hbig1); snprintf(hb2s, sizeof(hb2s), \"%llu\", (unsigned long long)hbig2);"
+      "    char *tb_beg[9] = {\"V1\",\"10\",\"CKPT_ASYNC_BEGIN\",\"big2c.ckpt\",\"1\",\"0\",\"1\",\"1\",\"0\"};"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_BEGIN\", tb_beg, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    snprintf(bjid, sizeof(bjid), \"%s\", pay);"
+      "    char *tb_add[8] = {\"V1\",\"11\",\"CKPT_ASYNC_ADD\",bjid,\"bw\",hb1s,\"32768\",\"0\"};"
+      "    char *tb_com[4] = {\"V1\",\"12\",\"CKPT_ASYNC_COMMIT\",bjid}; char *tb_wt[4] = {\"V1\",\"13\",\"CKPT_ASYNC_WAIT\",bjid};"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_ADD\", tb_add, 8, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_COMMIT\", tb_com, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_ASYNC_WAIT\", tb_wt, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    char *tb_op[4] = {\"V1\",\"14\",\"CKPT_LOAD_OPEN\",\"big2c.ckpt\"};"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_OPEN\", tb_op, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    snprintf(blid, sizeof(blid), \"%llu\", (unsigned long long)strtoull(pay, NULL, 10));"
+      "    char *tb_vf[4] = {\"V1\",\"15\",\"CKPT_LOAD_VERIFY\",blid}; char *tb_cl[4] = {\"V1\",\"16\",\"CKPT_LOAD_CLOSE\",blid};"
+      "    char *tb_sl[9] = {\"V1\",\"17\",\"CKPT_LOAD_SLICE\",blid,\"bw\",hb2s,\"0\",\"0\",\"32768\"};"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_VERIFY\", tb_vf, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "    char bfull[512]; snprintf(bfull, sizeof(bfull), \"%s/big2c.ckpt\", dir);"
+      "    int bfd = open(bfull, O_RDWR); assert(bfd >= 0); uint8_t bb = 0;"
+      "    assert(pread(bfd, &bb, 1, 192 + 65536 + 4) == 1); bb ^= 0x77u; assert(pwrite(bfd, &bb, 1, 192 + 65536 + 4) == 1); close(bfd);"
+      "    ec[0] = '\\0'; eb[0] = '\\0';"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_SLICE\", tb_sl, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) < 0);"
+      "    assert(strcmp(ec, \"ERR_IO\") == 0 && strstr(eb, \"TOCTOU\") != NULL);"
+      "    for (int i = 0; i < 16384; ++i) assert(pb2[i] == pb1[i]);"
+      "    for (int i = 16384; i < 32768; ++i) assert(pb2[i] == 0.0f);"
+      "    assert(gemm_as_wpack_find((const uint8_t *)&rt_wpack_reg, (int64_t)sizeof(rt_wpack_reg), (int64_t)(uintptr_t)st, (int64_t)st->handle_seed, (int64_t)hbig2) < 0);"
+      "    assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_CLOSE\", tb_cl, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1); }"
+      "  /* Synthesize valid ACPT0001 v1 checkpoint (payload-only digest) and verify read-compat. */"
+      "  char v1p[512]; snprintf(v1p, sizeof(v1p), \"%s/v1.ckpt\", dir);"
+      "  int v1fd = open(v1p, O_CREAT | O_TRUNC | O_RDWR, 0600); assert(v1fd >= 0);"
+      "  RtCkptHeader h1v = {0}; memcpy(h1v.magic, \"ACPT0001\", 8); h1v.version = 1; h1v.n_tensors = 1;"
+      "  h1v.step = 1; h1v.rank = 0; h1v.world_size = 1; h1v.total_data_bytes = 32;"
+      "  h1v.payload_hash = (uint64_t)ckpt_as_hash_update((const uint8_t *)p1, 32, (int64_t)UINT64_C(14695981039346656037));"
+      "  RtCkptTensorDesc d1v = {0}; memcpy(d1v.name, \"w\", 2); d1v.dtype = 0; d1v.global_numel = 8; d1v.shard_numel = 8; d1v.nbytes = 32;"
+      "  assert(write(v1fd, &h1v, sizeof(h1v)) == (ssize_t)sizeof(h1v) && write(v1fd, &d1v, sizeof(d1v)) == (ssize_t)sizeof(d1v) && write(v1fd, p1, 32) == 32); close(v1fd);"
+      "  memset(p2, 0, 32); char *t_op1[4] = {\"V1\",\"9\",\"CKPT_LOAD_OPEN\",\"v1.ckpt\"};"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_OPEN\", t_op1, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  snprintf(lid, sizeof(lid), \"%llu\", (unsigned long long)strtoull(pay, NULL, 10));"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_VERIFY\", t_vf, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_SLICE\", t_sl, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  for (int i = 0; i < 8; ++i) assert(p2[i] == p1[i]);"
+      "  assert(rt_cuda_async_ckpt_try_dispatch(st, \"CKPT_LOAD_CLOSE\", t_cl, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  rt_async_ckpt_shutdown(st); rt_pg_cleanup_session(st); close(st->dir_fd); free(st);"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  assert(argc == 2);"
+      "  test_fp8_timing_and_parity();"
+      "  test_ckpt_collision_fallback();"
+      "  test_async_ckpt_host(argv[1]);"
+      "  printf(\"W2C_UBSAN_HOST_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Runs Clang UBSan host harness + negative #error checks for all 4 Wave 2C headers.
+(def- run-ubsan-and-neg! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang"))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null clang)
+      (print "[SKIP] Clang UBSan host-integration check: clang not found")
+      (let* ((csrc (sh/path-join tmp "w2c_ubsan.c"))
+             (exe (sh/path-join tmp "w2c_ubsan"))
+             (sdir (sh/path-join tmp "sess"))
+             (_m (sh/mkdir-p sdir))
+             (_w (write-file csrc (cat (ubsan-harness-part1) "\n" (ubsan-harness-part2) "\n")))
+             (fs-flags (rb/w2-leaf-flags "." tmp))
+             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                            "-I." "-Iext/ml" csrc)
+                                      (append fs-flags (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
+        (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
+        (let ((rr (sh/exec-cmd (list exe sdir) "")))
+          (print (s/rstrip-nl (at rr 1)))
+          (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+                (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2C_UBSAN_HOST_OK")))
+          (print "[OK] Clang UBSan: ACPT0002/0001, verify-before-slice, header/desc/payload tamper, mock NCCL groupEnd, FP8 timing"))))
+    (chk! "C compiler required for negative #error checks" (stringp cc))
+    (let* ((hdrs (list "ext/ml/rt_fp8.h" "ext/ml/rt_path_guard.h" "ext/ml/rt_cuda_async_ckpt.h"
+                       "ext/ml/rt_recsys_e2e_config.h" "ext/ml/rt_recsys_e2e_checkpoint.h" "ext/ml/rt_recsys_e2e_shard.h")))
+      (check-neg-hdrs! (str cc) tmp hdrs 0)
+      (print "[OK] Fail-closed #error verified for all 6 Wave 2C headers without -DALIEN_ML_HAVE_W2C_LEAVES"))
+    t))
+
+;; Verifies each W2C header fails compilation with #error when -DALIEN_ML_HAVE_W2C_LEAVES is omitted.
+(def- check-neg-hdrs! ((cc str) (tmp str) (hdrs (list str)) (idx i64)) -> bool (!fs !fs-ro !exec)
+  (if (null hdrs)
+    t
+    (let* ((h (car hdrs))
+           (ns (sh/path-join tmp (cat "neg_w2c_" (str idx) ".c")))
+           (no (sh/path-join tmp (cat "neg_w2c_" (str idx) ".o")))
+           (_w (write-file ns (cat "#include \"" h "\"\nint x(void){return 0;}\n")))
+           (r (sh/exec-cmd (list cc "-std=c11" "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-I." "-Iext/ml" "-c" ns "-o" no) "")))
+      (chk! (cat h " must fail-closed (#error) without -DALIEN_ML_HAVE_W2C_LEAVES")
+            (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W2C_LEAVES")))
+      (check-neg-hdrs! cc tmp (cdr hdrs) (fx+ idx 1)))))
+
+;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w2c_fs_"))
+         (_chk (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try (lambda () -> i64
+                       (let* ((pw-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_path_wire_leaves.aln"
+                                                           "rt_path_wire_leaves.o"))
+                              (ce-o (build-and-audit-leaf! tmp "ext/ml/kernels/rt_ckpt_e2e_leaves.aln"
+                                                           "rt_ckpt_e2e_leaves.o"))
+                              (_so (audit-so-no-leaks! (list pw-o ce-o)))
+                              (drv-src (sh/path-join tmp "w2c_drv.aln"))
+                              (drv-o (sh/path-join tmp "w2c_drv.o"))
+                              (drv-exe (sh/path-join tmp "w2c_drv"))
+                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-path-guard-src) "\n" (driver-wire-fp8-ckpt-src) "\n")))
+                              (al (find-tool "alien"))
+                              (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                              (_cc (chk! "C compiler required for link" (stringp cc)))
+                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+                              (lr (sh/exec-cmd (list (str cc) drv-o pw-o ce-o "-o" drv-exe "-lm" "-lpthread") "")))
+                         (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
+                         (let ((rr (sh/exec-cmd (list drv-exe) "")))
+                           (print (s/rstrip-nl (at rr 1)))
+                           (chk! (cat "direct C-ABI driver failed: " (at rr 2))
+                                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2C_DIRECT_CABI_OK"))))
+                         (run-ubsan-and-neg! tmp)
+                         (print "M18_W2C_CKPT_WIRE_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

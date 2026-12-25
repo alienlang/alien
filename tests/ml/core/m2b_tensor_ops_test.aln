@@ -795,7 +795,7 @@
 ;; Runs all M2b tensor op tests on cpu-pure and cpu-rt, checks zero leaked handles, and verifies shape.aln.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M2b Tensor Ops Test Suite ===")
-  (let* ((raw-json (read-file "tests/ml/fixtures/m2b_golden.json"))
+  (let* ((raw-json (read-file "tests/ml/fixtures/golden/m2b_golden.json"))
          (g (assert-ok "decode m2b_golden.json" (sjson/decode raw-json)))
          (rt-bin (resolve-m2b-rt-bin!))
          (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))

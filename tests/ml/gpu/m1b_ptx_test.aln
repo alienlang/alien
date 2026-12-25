@@ -1562,7 +1562,7 @@
 
 ;; Load m1_golden.json and execute all M1b bit-for-bit parity, edge-case, audit regression, and ptxas/nvdisasm gates.
 (def main () (!io !fs !fs-ro !exec !try)
-  (let* ((txt (read-file "tests/ml/fixtures/m1_golden.json"))
+  (let* ((txt (read-file "tests/ml/fixtures/golden/m1_golden.json"))
          (dec (sjson/decode txt)))
     (if (not (eq (car dec) 'ok))
       (error (cat "failed to decode m1_golden.json: " (str (cdr dec))))

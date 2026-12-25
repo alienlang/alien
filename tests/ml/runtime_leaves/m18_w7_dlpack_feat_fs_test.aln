@@ -1,0 +1,1381 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/runtime_leaves/m18_w7_dlpack_feat_fs_test.aln
+;;; Wave 7-DLPack-FeatPrep certification suite (Gates 1-4):
+;;;   Gate 1: Fail-closed #error guards on alien_ml_dlpack.c, rt_featprep_ops.h, rt_interact_ops.h
+;;;           when -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES is unset.
+;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) freestanding builds via
+;;;           build_fs_leaf_obj.aln --quoted-def auto --visibility hidden, fail-closed Pure-Alien
+;;;           ELF64 + Mach-O 64 binary parsers (zero readelf), exact 19+13+3=35 export manifest,
+;;;           14 automated negative mutated-object self-tests, determinism, 0 leaked dynsyms in
+;;;           libalien_ml_rt.{so,dylib}, and 35/35 W7 + 18/18 Wave 5 dlp_as_* production liveness
+;;;           in alien_ml_rt_lib.o at both -O2 and -O2 -march=native.
+;;;   Gate 3: Host-native direct Pure-Alien C-ABI parity across ALL 35 exported leaves, M2 metadata
+;;;           bounds regressions, L1 128-bit w7fp_split overflow tests, L3/Astra-L1 unsigned
+;;;           last_use_epoch parity, non-NULL hostile overflow regressions, C2 4-phase policy,
+;;;           k==1 + DAZ + O(N) radix quantiles, O(N)/O(N + k log N) heap pool eviction, 200x seeded
+;;;           hostile fuzz, and Valgrind Memcheck.
+;;;   Gate 4: Clang trapping UBSan (-fsanitize=undefined -fno-sanitize-recover=all -Werror) compile
+;;;           check of alien_ml_rt.c & alien_ml_rt_lib.c PLUS live UBSan runtime execution verifying
+;;;           H1 hardware-FP differential parity (FE_DOWNWARD 4096 zeros + 1.0f, FE_INEXACT SIGFPE,
+;;;           DAZ + DBL_TRUE_MIN eps rejection, DAZ QUANTILE_BOUNDARIES subnormal canonicalization,
+;;;           Mode-2 [-DBL_MAX, DBL_MAX] under FE_DOWNWARD), C2 CG_PATCH, M3 parity, L4 fp_list_slice
+;;;           no-pool, >2^28 bounds, and 20,480-pool.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (b1 find-leaked-sym patch-bytes rd-u16 rd-u32 superseded-w3a?))
+
+;; Asserts cond is true, raising a clear diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w7_dlpack_feat_fs_test FAIL: " msg))))
+
+;; Returns SHA-256 hex digest of a file.
+(def- file-sha256 ((p str)) -> str !fs-ro
+  (s/bytes-to-hex (sha256 (read-file p))))
+
+;; Returns true when running on macOS / Darwin.
+(def- darwin-host-p () -> bool (!exec)
+  (let ((r (sh/exec-cmd (list "uname" "-s") "")))
+    (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "Darwin"))))
+
+;; Returns true when running on x86_64 Linux.
+(def- x86-64-linux-p () -> bool (!exec)
+  (let ((r (sh/exec-cmd (list "uname" "-m") "")))
+    (and (not (darwin-host-p)) (fx= (at r 0) 0) (equal (s/trim (at r 1)) "x86_64"))))
+
+;; Exact 64-bit unsigned non-zero check on 8 little-endian bytes at b[off..off+7].
+(def- rd-u64-nz ((b str) (off i64)) -> bool
+  (or (not (fx= (rd-u32 b off) 0)) (not (fx= (rd-u32 b (fx+ off 4)) 0))))
+
+;; Overflow-safe u64 reader: requires high 32-bit limb < 2^27 so value < 2^59 fits cleanly in a fixnum.
+(def- rd-u64-bounded ((b str) (off i64)) -> (pair sym any)
+  (let ((lo (rd-u32 b off))
+        (hi (rd-u32 b (fx+ off 4))))
+    (if (fx>= hi 134217728)
+      (cons 'err "u64 value exceeds 2^59 bound")
+      (cons 'ok (fx+ lo (fxshl hi 32))))))
+
+;; Overflow-safe byte range check: 0 <= off <= blen and 0 <= sz <= blen - off.
+(def- range-ok-p ((off i64) (sz i64) (blen i64)) -> bool
+  (and (fx>= off 0) (fx>= sz 0) (fx<= off blen) (fx<= sz (fx- blen off))))
+
+;; Reads a strictly bounded NUL-terminated string at idx inside [stroff, stroff + strsz).
+(def- rd-cstr-bounded ((b str) (stroff i64) (strsz i64) (idx i64)) -> (pair sym any)
+  (if (or (fx< idx 0) (fx>= idx strsz))
+    (cons 'err "strtab index out of bounds")
+    (let* ((st (fx+ stroff idx))
+           (en (fx+ stroff strsz))
+           (z (bytes-find-byte b st 0)))
+      (if (or (fx< z st) (fx>= z en))
+        (cons 'err "unterminated strtab entry")
+        (cons 'ok (sub b st z))))))
+
+;; Returns a copy of byte string b with byte at off replaced by v & 0xFF.
+(def- patch-byte ((b str) (off i64) (v i64)) -> str
+  (cat (sub b 0 off) (b1 v) (sub b (fx+ off 1) (len b))))
+
+;; Returns a copy of byte string b with 16-bit little-endian integer v written at off.
+(def- patch-u16 ((b str) (off i64) (v i64)) -> str
+  (let* ((sb (strbuf-new 2))
+         (sb (strbuf-push-byte! sb (fxand v 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255))))
+    (cat (sub b 0 off) (strbuf-to-str sb) (sub b (fx+ off 2) (len b)))))
+
+;; Returns a copy of byte string b with 32-bit little-endian integer v written at off.
+(def- patch-u32 ((b str) (off i64) (v i64)) -> str
+  (let* ((sb (strbuf-new 4))
+         (sb (strbuf-push-byte! sb (fxand v 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 8) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 16) 255)))
+         (sb (strbuf-push-byte! sb (fxand (fxshr v 24) 255))))
+    (cat (sub b 0 off) (strbuf-to-str sb) (sub b (fx+ off 4) (len b)))))
+
+;; Exact sorted global symbol manifest for each of the 3 Wave 7 leaf objects (19 + 13 + 3 = 35).
+(def- want-dl-syms () -> (list str)
+  (list "w7dl_alloc_ext_slot" "w7dl_cg_check_outputs" "w7dl_cg_detach_all" "w7dl_cg_transfer_pool"
+        "w7dl_check_eager_out" "w7dl_fill_plan_stats" "w7dl_fill_run_slots" "w7dl_plan_run_policy"
+        "w7dl_pool_evict_to_cap" "w7dl_prearm_static" "w7dl_prep_cap_in" "w7dl_prep_eager"
+        "w7dl_prep_patch" "w7dl_rebind_ext_slot" "w7dl_ref_collect_arr" "w7dl_ref_collect_ops"
+        "w7dl_ref_probe_arr" "w7dl_ref_probe_ops" "w7dl_stream_switch_plan"))
+
+(def- want-fp-syms () -> (list str)
+  (list "w7fp_fastdiv_init" "w7fp_hash_plan" "w7fp_hex_decode" "w7fp_load_feature_check"
+        "w7fp_parse_hash_alg" "w7fp_quantiles_extract" "w7fp_slice_pack_range"
+        "w7fp_slice_plan" "w7fp_slice_up_offs" "w7fp_split" "w7fp_table_capacity"
+        "w7fp_verb_id" "w7fp_vocab_validate"))
+
+(def- want-in-syms () -> (list str)
+  (list "w7in_batch_range" "w7in_choose_threads" "w7in_compute_dims"))
+
+;; Exact sorted Wave 5 dlp_as_* C-callable leaves expected live in production alien_ml_rt_lib.o (18/18).
+(def- want-w5-dlp-syms () -> (list str)
+  (list "dlp_as_can_direct_output_op" "dlp_as_classify_plan_ops" "dlp_as_filter_refs"
+        "dlp_as_interval_last" "dlp_as_mark_overlapping_outputs" "dlp_as_merge_sorted_intervals"
+        "dlp_as_plan_candidates" "dlp_as_plan_static_inputs" "dlp_as_pool_trim_decision"
+        "dlp_as_ptr_aligned" "dlp_as_ranges_bsearch_overlap" "dlp_as_ranges_overlap"
+        "dlp_as_ref_compact_cap" "dlp_as_sort_intervals" "dlp_as_validate_buf"
+        "dlp_as_validate_dlpack_addr" "dlp_as_validate_dlpack_pre" "dlp_as_validate_ptr_args"))
+
+;; Gate 1: verifies each target C11 file fails closed with #error without -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES.
+(def- test-gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base-defs (list "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                          "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                          "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                          "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                          "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
+                          "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                          "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                          "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
+                          "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                          "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                          "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
+                          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                          "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+                          "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
+                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"))
+         (cases (list (list "dlpack" "#include \"ext/ml/alien_ml_dlpack.c\"\n")
+                      (list "featprep" "#include \"ext/ml/rt_featprep_ops.h\"\n")
+                      (list "interact" "#include \"ext/ml/rt_interact_ops.h\"\n"))))
+    (test-gate1-loop! cc tmp base-defs cases)
+    (print "[PASS] Gate 1: all 3 Wave 7 targets fail closed with #error without -DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES")
+    t))
+
+;; Iterates over fail-closed compile cases and checks nonzero exit + macro name in diagnostics.
+(def- test-gate1-loop! ((cc str) (tmp str) (defs (list str)) (rem (list (list str)))) -> bool (!io !fs !fs-ro !exec)
+  (if (null rem)
+    t
+    (let* ((c (car rem))
+           (tag (nth 0 c))
+           (p (sh/path-join tmp (cat "g1_" tag ".c")))
+           (o (sh/path-join tmp (cat "g1_" tag ".o")))
+           (_w (write-file p (nth 1 c)))
+           (r (sh/exec-cmd (append (list cc "-std=c11" "-I." "-Iext/ml")
+                                   (append defs (list "-c" p "-o" o))) ""))
+           (diag (cat (at r 1) (at r 2))))
+      (chk! (cat "Gate 1 " tag " must fail closed without W7 macro, rc=" (str (at r 0)) " diag=" diag)
+            (and (not (fx= (at r 0) 0)) (s/contains diag "ALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES")))
+      (test-gate1-loop! cc tmp defs (cdr rem)))))
+
+;; Scans ELF64 section headers: requires exact 64-bit sh_size==0 on SHT_REL/SHT_RELA and exactly one SHT_SYMTAB.
+(def- scan-elf64-shdrs ((b str) (shoff i64) (i i64) (shnum i64) (sym-meta (? (list i64)))) -> (pair sym any)
+  (if (fx>= i shnum)
+    (if (null sym-meta) (cons 'err "ELF64 missing SHT_SYMTAB") (cons 'ok sym-meta))
+    (let* ((sh (fx+ shoff (fx* i 64)))
+           (sht (rd-u32 b (fx+ sh 4))))
+      (cond
+        ((or (fx= sht 4) (fx= sht 9))
+         (if (rd-u64-nz b (fx+ sh 32))
+           (cons 'err "ELF64 non-zero SHT_REL/SHT_RELA sh_size")
+           (scan-elf64-shdrs b shoff (fx+ i 1) shnum sym-meta)))
+        ((fx= sht 2)
+         (if (not (null sym-meta))
+           (cons 'err "ELF64 duplicate SHT_SYMTAB")
+           (let ((ro (rd-u64-bounded b (fx+ sh 24)))
+                 (rs (rd-u64-bounded b (fx+ sh 32)))
+                 (re (rd-u64-bounded b (fx+ sh 56)))
+                 (lk (rd-u32 b (fx+ sh 40))))
+             (cond
+               ((or (not (eq (car ro) 'ok)) (not (eq (car rs) 'ok)) (not (eq (car re) 'ok)))
+                (cons 'err "ELF64 SHT_SYMTAB field exceeds 2^59"))
+               ((not (fx= (cdr re) 24)) (cons 'err "ELF64 SHT_SYMTAB sh_entsize != 24"))
+               ((or (fx< (cdr rs) 24) (not (fx= (fx* (fx/ (cdr rs) 24) 24) (cdr rs)))
+                    (not (range-ok-p (cdr ro) (cdr rs) (len b))))
+                (cons 'err "ELF64 SHT_SYMTAB range or alignment invalid"))
+               ((or (fx<= lk 0) (fx>= lk shnum))
+                (cons 'err "ELF64 SHT_SYMTAB sh_link out of range"))
+               (t (scan-elf64-shdrs b shoff (fx+ i 1) shnum (list (cdr ro) (cdr rs) lk)))))))
+        (t (scan-elf64-shdrs b shoff (fx+ i 1) shnum sym-meta))))))
+
+;; Walks ELF64 Elf64_Sym entries: rejects SHN_UNDEF, STB_WEAK/unknown bind, global st_shndx outside
+;; [1, e_shnum), global type != STT_FUNC, non-STV_HIDDEN global, and bad prefix.
+(def- walk-elf64-syms ((b str) (symoff i64) (stroff i64) (strsz i64) (shnum i64) (i i64) (n i64)
+                       (prefix str) (acc (list str))) -> (pair sym any)
+  (if (fx>= i n)
+    (cons 'ok (s/sort-strings acc))
+    (let* ((e (fx+ symoff (fx* i 24)))
+           (st-name (rd-u32 b e))
+           (st-info (byte b (fx+ e 4)))
+           (st-other (byte b (fx+ e 5)))
+           (st-shndx (rd-u16 b (fx+ e 6)))
+           (bind (fxshr st-info 4))
+           (stype (fxand st-info 15))
+           (vis (fxand st-other 3)))
+      (cond
+        ((fx= i 0)
+         (if (and (fx= st-name 0) (fx= st-info 0) (fx= st-other 0) (fx= st-shndx 0))
+           (walk-elf64-syms b symoff stroff strsz shnum 1 n prefix acc)
+           (cons 'err "ELF64 non-zero null symbol 0")))
+        ((fx= st-shndx 0) (cons 'err "ELF64 SHN_UNDEF symbol refused"))
+        ((and (not (fx= bind 0)) (not (fx= bind 1))) (cons 'err "ELF64 STB_WEAK or unknown binding refused"))
+        ((fx= bind 1)
+         (cond
+           ((or (fx< st-shndx 1) (fx>= st-shndx shnum))
+            (cons 'err "ELF64 global st_shndx out of [1, e_shnum)"))
+           ((not (fx= stype 2))
+            (cons 'err "ELF64 global symbol type != STT_FUNC"))
+           ((not (fx= vis 2))
+            (cons 'err "ELF64 global symbol visibility != STV_HIDDEN"))
+           (t
+            (let ((rn (rd-cstr-bounded b stroff strsz st-name)))
+              (cond
+                ((not (eq (car rn) 'ok)) rn)
+                ((not (s/starts-with (cdr rn) prefix)) (cons 'err (cat "ELF64 bad prefix: " (cdr rn))))
+                (t (walk-elf64-syms b symoff stroff strsz shnum (fx+ i 1) n prefix (cons (cdr rn) acc))))))))
+        ((not (fx= st-name 0))
+         (let ((rn (rd-cstr-bounded b stroff strsz st-name)))
+           (if (not (eq (car rn) 'ok))
+             rn
+             (walk-elf64-syms b symoff stroff strsz shnum (fx+ i 1) n prefix acc))))
+        (t (walk-elf64-syms b symoff stroff strsz shnum (fx+ i 1) n prefix acc))))))
+
+;; Fail-closed Pure-Alien ELF64 relocatable object parser (runs unconditionally on Linux and Darwin).
+(def- parse-elf64 ((b str) (want-machine i64) (prefix str) (want (list str))) -> (pair sym any)
+  (let ((blen (len b)))
+    (cond
+      ((fx< blen 64) (cons 'err "ELF64 header truncated"))
+      ((not (and (fx= (byte b 0) 127) (fx= (byte b 1) 69) (fx= (byte b 2) 76) (fx= (byte b 3) 70)
+                 (fx= (byte b 4) 2) (fx= (byte b 5) 1) (fx= (byte b 6) 1)))
+       (cons 'err "ELF64 bad magic/class/endian/version"))
+      ((not (fx= (rd-u16 b 16) 1)) (cons 'err "ELF64 e_type != ET_REL"))
+      ((or (fx= (rd-u16 b 18) 0) (not (fx= (rd-u16 b 18) want-machine)))
+       (cons 'err "ELF64 e_machine mismatch or zero"))
+      ((not (fx= (rd-u16 b 58) 64)) (cons 'err "ELF64 e_shentsize != 64"))
+      (t
+       (let ((shnum (rd-u16 b 60))
+             (rsh (rd-u64-bounded b 40)))
+         (cond
+           ((or (fx<= shnum 0) (fx>= shnum 65280)) (cons 'err "ELF64 invalid e_shnum"))
+           ((not (eq (car rsh) 'ok)) rsh)
+           ((not (range-ok-p (cdr rsh) (fx* shnum 64) blen)) (cons 'err "ELF64 shdr table out of bounds"))
+           (t
+            (let ((sc (scan-elf64-shdrs b (cdr rsh) 0 shnum nil)))
+              (if (not (eq (car sc) 'ok))
+                sc
+                (let* ((sm (cdr sc))
+                       (symoff (nth 0 sm))
+                       (symsz (nth 1 sm))
+                       (strsh (fx+ (cdr rsh) (fx* (nth 2 sm) 64)))
+                       (strt (rd-u32 b (fx+ strsh 4)))
+                       (rso (rd-u64-bounded b (fx+ strsh 24)))
+                       (rss (rd-u64-bounded b (fx+ strsh 32))))
+                  (cond
+                    ((not (fx= strt 3)) (cons 'err "ELF64 linked section != SHT_STRTAB"))
+                    ((or (not (eq (car rso) 'ok)) (not (eq (car rss) 'ok)))
+                     (cons 'err "ELF64 SHT_STRTAB offset/size exceeds 2^59"))
+                    ((or (fx<= (cdr rss) 0) (not (range-ok-p (cdr rso) (cdr rss) blen))
+                         (not (fx= (byte b (cdr rso)) 0)))
+                     (cons 'err "ELF64 SHT_STRTAB range or leading NUL invalid"))
+                    ((not (fx= (byte b (fx+ (cdr rso) (fx- (cdr rss) 1))) 0))
+                     (cons 'err "ELF64 SHT_STRTAB missing trailing NUL"))
+                    (t
+                     (let ((rsy (walk-elf64-syms b symoff (cdr rso) (cdr rss) shnum 0 (fx/ symsz 24) prefix nil)))
+                       (cond
+                         ((not (eq (car rsy) 'ok)) rsy)
+                         ((not (fx= (length (cdr rsy)) (length want)))
+                          (cons 'err (cat "ELF64 export count mismatch: got=" (str (length (cdr rsy))))))
+                         ((not (equal (cdr rsy) want))
+                          (cons 'err (cat "ELF64 manifest mismatch: got=" (format-sexp (cdr rsy)))))
+                         (t rsy)))))))))))))))
+
+;; Audits all section_64 entries (80 B each) inside an LC_SEGMENT_64 command for reloff==0 and nreloc==0.
+(def- check-macho-sects ((b str) (off i64) (rem i64)) -> (pair sym any)
+  (cond
+    ((fx<= rem 0) (cons 'ok t))
+    ((not (range-ok-p off 80 (len b))) (cons 'err "Mach-O 64 section_64 truncated"))
+    ((not (fx= (rd-u32 b (fx+ off 56)) 0)) (cons 'err "Mach-O 64 section_64 reloff != 0"))
+    ((not (fx= (rd-u32 b (fx+ off 60)) 0)) (cons 'err "Mach-O 64 section_64 nreloc != 0"))
+    (t (check-macho-sects b (fx+ off 80) (fx- rem 1)))))
+
+;; Walks Mach-O 64 load commands: exact sizeofcmds, exact LC_SEGMENT_64/LC_SYMTAB sizes, 0 relocs, no dup symtab.
+(def- scan-macho-cmds ((b str) (off i64) (cmd-end i64) (rem i64) (total-sects i64) (symtab (? (list i64)))) -> (pair sym any)
+  (cond
+    ((fx<= rem 0)
+     (cond
+       ((not (fx= off cmd-end)) (cons 'err "Mach-O 64 final load-command offset != 32 + sizeofcmds"))
+       ((fx<= total-sects 0) (cons 'err "Mach-O 64 missing LC_SEGMENT_64 sections"))
+       ((null symtab) (cons 'err "Mach-O 64 missing LC_SYMTAB"))
+       (t (cons 'ok (cons total-sects symtab)))))
+    ((fx> (fx+ off 8) cmd-end)
+     (cons 'err "Mach-O 64 load command header exceeds sizeofcmds"))
+    (t
+     (let ((cmd (rd-u32 b off))
+           (csz (rd-u32 b (fx+ off 4))))
+       (cond
+         ((or (fx< csz 8) (fx> csz (fx- cmd-end off)))
+          (cons 'err "Mach-O 64 invalid load command cmdsize"))
+         ((fx= cmd 25)
+          (if (fx< csz 72)
+            (cons 'err "Mach-O 64 LC_SEGMENT_64 truncated")
+            (let ((nsects (rd-u32 b (fx+ off 64))))
+              (cond
+                ((or (fx< nsects 1) (fx> nsects 65535)) (cons 'err "Mach-O 64 invalid LC_SEGMENT_64 nsects"))
+                ((not (fx= csz (fx+ 72 (fx* 80 nsects))))
+                 (cons 'err "Mach-O 64 LC_SEGMENT_64 cmdsize != 72 + 80 * nsects"))
+                (t
+                 (let ((rs (check-macho-sects b (fx+ off 72) nsects)))
+                   (if (not (eq (car rs) 'ok))
+                     rs
+                     (scan-macho-cmds b (fx+ off csz) cmd-end (fx- rem 1) (fx+ total-sects nsects) symtab))))))))
+         ((fx= cmd 11)
+          (cond
+            ((not (fx= csz 80)) (cons 'err "Mach-O 64 LC_DYSYMTAB cmdsize != 80"))
+            ((or (not (fx= (rd-u32 b (fx+ off 28)) 0))
+                 (not (fx= (rd-u32 b (fx+ off 56)) 0)) (not (fx= (rd-u32 b (fx+ off 60)) 0))
+                 (not (fx= (rd-u32 b (fx+ off 64)) 0)) (not (fx= (rd-u32 b (fx+ off 68)) 0))
+                 (not (fx= (rd-u32 b (fx+ off 72)) 0)) (not (fx= (rd-u32 b (fx+ off 76)) 0)))
+             (cons 'err "Mach-O 64 LC_DYSYMTAB non-zero undef/indirect/relocs"))
+            (t (scan-macho-cmds b (fx+ off csz) cmd-end (fx- rem 1) total-sects symtab))))
+         ((fx= cmd 2)
+          (cond
+            ((not (null symtab)) (cons 'err "Mach-O 64 duplicate LC_SYMTAB"))
+            ((not (fx= csz 24)) (cons 'err "Mach-O 64 LC_SYMTAB cmdsize != 24"))
+            (t
+             (let ((symoff (rd-u32 b (fx+ off 8)))
+                   (nsyms (rd-u32 b (fx+ off 12)))
+                   (stroff (rd-u32 b (fx+ off 16)))
+                   (strsz (rd-u32 b (fx+ off 20))))
+               (cond
+                 ((or (fx<= strsz 0) (not (range-ok-p stroff strsz (len b))))
+                  (cons 'err "Mach-O 64 LC_SYMTAB invalid stroff/strsize"))
+                 ((or (fx<= nsyms 0) (fx> nsyms 1048576)
+                      (not (range-ok-p symoff (fx* nsyms 16) (len b))))
+                  (cons 'err "Mach-O 64 LC_SYMTAB invalid symoff/nsyms"))
+                 (t (scan-macho-cmds b (fx+ off csz) cmd-end (fx- rem 1) total-sects
+                                     (list symoff nsyms stroff strsz))))))))
+         (t (scan-macho-cmds b (fx+ off csz) cmd-end (fx- rem 1) total-sects symtab)))))))
+
+;; Walks Mach-O 64 nlist_64 entries: N_STAB==0, N_SECT only, 1<=n_sect<=total_sects,
+;; N_PEXT on every N_EXT, and rejects N_WEAK_DEF (0x0080) and N_WEAK_REF (0x0040) on exported globals.
+(def- walk-macho-syms ((b str) (symoff i64) (stroff i64) (strsz i64) (total-sects i64)
+                       (i i64) (n i64) (prefix str) (acc (list str))) -> (pair sym any)
+  (if (fx>= i n)
+    (cons 'ok (s/sort-strings acc))
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (strx (rd-u32 b e))
+           (ntype (byte b (fx+ e 4)))
+           (nsect (byte b (fx+ e 5)))
+           (ndesc (rd-u16 b (fx+ e 6)))
+           (nbase (fxand ntype 14))
+           (is-ext (not (fx= (fxand ntype 1) 0)))
+           (is-pext (not (fx= (fxand ntype 16) 0))))
+      (cond
+        ((not (fx= (fxand ntype 224) 0)) (cons 'err "Mach-O 64 N_STAB symbol refused"))
+        ((not (fx= nbase 14)) (cons 'err "Mach-O 64 non-N_SECT symbol refused"))
+        ((or (fx< nsect 1) (fx> nsect total-sects)) (cons 'err "Mach-O 64 n_sect out of range"))
+        ((and is-ext (not is-pext)) (cons 'err "Mach-O 64 non-N_PEXT global refused"))
+        ((and is-ext (not (fx= (fxand ndesc 128) 0))) (cons 'err "Mach-O 64 N_WEAK_DEF global refused"))
+        ((and is-ext (not (fx= (fxand ndesc 64) 0))) (cons 'err "Mach-O 64 N_WEAK_REF global refused"))
+        (t
+         (let ((rn (rd-cstr-bounded b stroff strsz strx)))
+           (cond
+             ((not (eq (car rn) 'ok)) rn)
+             (is-ext
+              (let ((raw (cdr rn)))
+                (if (or (fx<= (len raw) 1) (not (fx= (byte raw 0) 95)))
+                  (cons 'err (cat "Mach-O 64 global missing leading '_': " raw))
+                  (let ((nm (sub raw 1 (len raw))))
+                    (if (not (s/starts-with nm prefix))
+                      (cons 'err (cat "Mach-O 64 bad prefix: " nm))
+                      (walk-macho-syms b symoff stroff strsz total-sects (fx+ i 1) n prefix (cons nm acc)))))))
+             (t
+              (walk-macho-syms b symoff stroff strsz total-sects (fx+ i 1) n prefix acc)))))))))
+
+;; Fail-closed Pure-Alien Mach-O 64 object parser (runs unconditionally on Linux and Darwin).
+(def- parse-macho64 ((b str) (want-cputype i64) (prefix str) (want (list str))) -> (pair sym any)
+  (let ((blen (len b)))
+    (cond
+      ((fx< blen 32) (cons 'err "Mach-O 64 header truncated"))
+      ((not (fx= (rd-u32 b 0) 4277009103)) (cons 'err "Mach-O 64 magic != 0xFEEDFACF"))
+      ((or (fx= (rd-u32 b 4) 0) (not (fx= (rd-u32 b 4) want-cputype)))
+       (cons 'err "Mach-O 64 cputype mismatch or zero"))
+      ((not (fx= (rd-u32 b 12) 1)) (cons 'err "Mach-O 64 filetype != MH_OBJECT"))
+      (t
+       (let ((ncmds (rd-u32 b 16))
+             (szcmds (rd-u32 b 20)))
+         (cond
+           ((or (fx<= ncmds 0) (fx<= szcmds 0) (not (range-ok-p 32 szcmds blen)))
+            (cons 'err "Mach-O 64 invalid ncmds or sizeofcmds"))
+           (t
+            (let ((sc (scan-macho-cmds b 32 (fx+ 32 szcmds) ncmds 0 nil)))
+              (if (not (eq (car sc) 'ok))
+                sc
+                (let* ((total-sects (car (cdr sc)))
+                       (st (cdr (cdr sc)))
+                       (rsy (walk-macho-syms b (nth 0 st) (nth 2 st) (nth 3 st) total-sects
+                                             0 (nth 1 st) prefix nil)))
+                  (cond
+                    ((not (eq (car rsy) 'ok)) rsy)
+                    ((not (fx= (length (cdr rsy)) (length want)))
+                     (cons 'err (cat "Mach-O 64 export count mismatch: got=" (str (length (cdr rsy))))))
+                    ((not (equal (cdr rsy) want))
+                     (cons 'err (cat "Mach-O 64 manifest mismatch: got=" (format-sexp (cdr rsy)))))
+                    (t rsy))))))))))))
+
+;; Finds first ELF64 section header index with sh_type == want-type, or -1.
+(def- find-elf-shdr ((b str) (shoff i64) (i i64) (shnum i64) (want-type i64)) -> i64
+  (cond
+    ((fx>= i shnum) -1)
+    ((fx= (rd-u32 b (fx+ (fx+ shoff (fx* i 64)) 4)) want-type) i)
+    (t (find-elf-shdr b shoff (fx+ i 1) shnum want-type))))
+
+;; Finds first ELF64 global symbol byte offset inside .symtab, or -1.
+(def- find-elf-global-sym ((b str) (symoff i64) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) -1)
+    ((fx= (fxshr (byte b (fx+ (fx+ symoff (fx* i 24)) 4)) 4) 1) (fx+ symoff (fx* i 24)))
+    (t (find-elf-global-sym b symoff (fx+ i 1) n))))
+
+;; Finds byte offset of Mach-O 64 load command matching want-cmd, or -1.
+(def- find-macho-cmd ((b str) (off i64) (rem i64) (want-cmd i64)) -> i64
+  (cond
+    ((fx<= rem 0) -1)
+    ((fx= (rd-u32 b off) want-cmd) off)
+    (t
+     (find-macho-cmd b (fx+ off (rd-u32 b (fx+ off 4))) (fx- rem 1) want-cmd))))
+
+;; Asserts a negative parser self-test returned ('err msg) containing want-sub.
+(def- chk-err-sub! ((label str) (res (pair sym any)) (want-sub str)) -> bool
+  (chk! (cat label " must reject with '" want-sub "', got " (format-sexp res))
+        (and (eq (car res) 'err) (s/contains (str (cdr res)) want-sub))))
+
+;; Runs all 14 automated negative mutated-object self-tests against parse-elf64 and parse-macho64.
+(def- test-negative-mutated-objects! ((elf-path str) (macho-path str) (prefix str) (want (list str)))
+    -> bool (!io !fs-ro)
+  (let* ((eb (read-file elf-path))
+         (mb (read-file macho-path))
+         (shoff (cdr (rd-u64-bounded eb 40)))
+         (shnum (rd-u16 eb 60))
+         (sym-sh (find-elf-shdr eb shoff 0 shnum 2))
+         (rela-sh (find-elf-shdr eb shoff 0 shnum 4))
+         (dup-sh (find-elf-shdr eb shoff 0 shnum 8))
+         (_e0 (chk! "locate ELF64 symtab/rela/nobits for mutation"
+                    (and (fx>= sym-sh 0) (fx>= rela-sh 0) (fx>= dup-sh 0))))
+         (sym-hdr-off (fx+ shoff (fx* sym-sh 64)))
+         (symoff (cdr (rd-u64-bounded eb (fx+ sym-hdr-off 24))))
+         (symsz (cdr (rd-u64-bounded eb (fx+ sym-hdr-off 32))))
+         (str-idx (rd-u32 eb (fx+ sym-hdr-off 40)))
+         (str-hdr-off (fx+ shoff (fx* str-idx 64)))
+         (stroff (cdr (rd-u64-bounded eb (fx+ str-hdr-off 24))))
+         (strsz (cdr (rd-u64-bounded eb (fx+ str-hdr-off 32))))
+         (gsym (find-elf-global-sym eb symoff 1 (fx/ symsz 24)))
+         (_e1 (chk! "locate ELF64 global sym for mutation" (fx>= gsym 0)))
+         ;; 1. ELF64 STV_PROTECTED (st_other = 3).
+         (r-prot (parse-elf64 (patch-byte eb (fx+ gsym 5) 3) 62 prefix want))
+         ;; 2. ELF64 STB_WEAK (st_info bind = 2, preserve type).
+         (r-weak (parse-elf64 (patch-byte eb (fx+ gsym 4) (fxor 32 (fxand (byte eb (fx+ gsym 4)) 15))) 62 prefix want))
+         ;; 3. ELF64 SHT_RELA sh_size = 2^63 (high byte at +39 = 0x80).
+         (r-sz63 (parse-elf64 (patch-byte eb (fx+ (fx+ shoff (fx* rela-sh 64)) 39) 128) 62 prefix want))
+         ;; 4. ELF64 genuine cloned duplicate SHT_SYMTAB (valid sh_entsize==24, sh_link, sh_offset, sh_size).
+         (sym-hdr-bytes (sub eb sym-hdr-off (fx+ sym-hdr-off 64)))
+         (r-dupsym (parse-elf64 (patch-bytes eb (fx+ shoff (fx* dup-sh 64)) sym-hdr-bytes) 62 prefix want))
+         ;; 5. ELF64 global st_shndx == e_shnum (out of [1, e_shnum)).
+         (r-shndx (parse-elf64 (patch-u16 eb (fx+ gsym 6) shnum) 62 prefix want))
+         ;; 6. ELF64 global STT_OBJECT (st_info type = 1, keeping STB_GLOBAL).
+         (r-obj (parse-elf64 (patch-byte eb (fx+ gsym 4) (fxor (fxand (byte eb (fx+ gsym 4)) 240) 1)) 62 prefix want))
+         ;; 7. ELF64 .strtab missing trailing NUL byte.
+         (r-strnul (parse-elf64 (patch-byte eb (fx+ stroff (fx- strsz 1)) 65) 62 prefix want))
+         ;; 8. ELF64 e_machine == 0.
+         (r-emach0 (parse-elf64 (patch-u16 eb 18 0) 62 prefix want))
+         ;; Mach-O 64 mutations.
+         (ncmds (rd-u32 mb 16))
+         (lcmd (find-macho-cmd mb 32 ncmds 2))
+         (dcmd (find-macho-cmd mb 32 ncmds 11))
+         (_m0 (chk! "locate Mach-O 64 LC_SYMTAB & LC_DYSYMTAB for mutation"
+                    (and (fx>= lcmd 0) (fx>= dcmd 0))))
+         (msymoff (rd-u32 mb (fx+ lcmd 8)))
+         ;; 9. Mach-O 64 sizeofcmds = 0.
+         (r-szcmd0 (parse-macho64 (patch-u32 mb 20 0) 16777228 prefix want))
+         ;; 10. Mach-O 64 strsize = 0.
+         (r-strsz0 (parse-macho64 (patch-u32 mb (fx+ lcmd 20) 0) 16777228 prefix want))
+         ;; 11. Mach-O 64 N_PBUD (N_TYPE = 0x0C, keeping N_PEXT | N_EXT).
+         (r-pbud (parse-macho64 (patch-byte mb (fx+ msymoff 4) (fxor 12 (fxand (byte mb (fx+ msymoff 4)) 241))) 16777228 prefix want))
+         ;; 12. Mach-O 64 LC_DYSYMTAB nlocrel != 0 (+76).
+         (r-nlocrel (parse-macho64 (patch-u32 mb (fx+ dcmd 76) 1) 16777228 prefix want))
+         ;; 13. Mach-O 64 cputype == 0 (+4).
+         (r-cpu0 (parse-macho64 (patch-u32 mb 4 0) 16777228 prefix want))
+         ;; 14. Mach-O 64 N_WEAK_DEF (n_desc bit 0x0080 at +6).
+         (r-wdef (parse-macho64 (patch-u16 mb (fx+ msymoff 6) (fxor (rd-u16 mb (fx+ msymoff 6)) 128)) 16777228 prefix want)))
+    (chk-err-sub! "ELF64 STV_PROTECTED" r-prot "STV_HIDDEN")
+    (chk-err-sub! "ELF64 STB_WEAK" r-weak "STB_WEAK")
+    (chk-err-sub! "ELF64 sh_size=2^63" r-sz63 "sh_size")
+    (chk-err-sub! "ELF64 genuine duplicate SHT_SYMTAB" r-dupsym "duplicate SHT_SYMTAB")
+    (chk-err-sub! "ELF64 st_shndx==e_shnum" r-shndx "st_shndx")
+    (chk-err-sub! "ELF64 STT_OBJECT" r-obj "STT_FUNC")
+    (chk-err-sub! "ELF64 .strtab missing trailing NUL" r-strnul "trailing NUL")
+    (chk-err-sub! "ELF64 e_machine==0" r-emach0 "e_machine")
+    (chk-err-sub! "Mach-O 64 sizeofcmds=0" r-szcmd0 "sizeofcmds")
+    (chk-err-sub! "Mach-O 64 strsize=0" r-strsz0 "strsize")
+    (chk-err-sub! "Mach-O 64 N_PBUD" r-pbud "non-N_SECT")
+    (chk-err-sub! "Mach-O 64 LC_DYSYMTAB nlocrel!=0" r-nlocrel "LC_DYSYMTAB")
+    (chk-err-sub! "Mach-O 64 cputype==0" r-cpu0 "cputype")
+    (chk-err-sub! "Mach-O 64 N_WEAK_DEF" r-wdef "N_WEAK_DEF")
+    (print "[PASS] Gate 2b: 14/14 negative mutated-object self-tests rejected with exact reasons (ELF64 STV_PROTECTED/STB_WEAK/2^63/dup-SYMTAB/st_shndx/STT_OBJECT/strtab-NUL/e_machine=0 + Mach-O sizeofcmds=0/strsize=0/N_PBUD/nlocrel/cputype=0/N_WEAK_DEF)")
+    t))
+
+;; Parses POSIX nm output lines into a map of defined or undefined symbol names.
+(def- collect-nm-syms ((lines (list str)) (want-undef bool) (acc (map str bool))) -> (map str bool)
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+      (if (and (pairp parts) (pairp (cdr parts)))
+        (let* ((nm (car parts))
+               (ty (car (cdr parts)))
+               (keep (if want-undef (equal ty "U") (not (equal ty "U")))))
+          (collect-nm-syms (cdr lines) want-undef (if keep (put acc nm t) acc)))
+        (collect-nm-syms (cdr lines) want-undef acc)))))
+
+;; Returns the first symbol from ks missing from live map (checking with or without leading '_'), or "".
+(def- find-missing-sym ((ks (list str)) (live (map str bool))) -> str
+  (if (null ks)
+    ""
+    (let ((k (car ks)))
+      (if (or (get-or live k nil) (get-or live (cat "_" k) nil))
+        (find-missing-sym (cdr ks) live)
+        k))))
+
+;; Checks nm -u output of compiled prod_lib obj for 35/35 W7 and 18/18 Wave 5 dlp_as_* live refs.
+(def- check-prod-liveness-obj! ((obj str) (tag str) (want-w7 (list str)) (want-w5 (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((nm (sh/which "nm"))
+         (_n0 (chk! "nm required for production liveness audit" (stringp nm)))
+         (nr (sh/exec-cmd (list (str nm) "-u" "--format=posix" obj) ""))
+         (_c2 (chk! (cat "nm -u prod_lib (" tag ") failed: " (at nr 2)) (fx= (at nr 0) 0)))
+         (live (collect-nm-syms (s/split-lines (at nr 1)) t (map)))
+         (dead-w7 (find-missing-sym want-w7 live))
+         (dead-w5 (find-missing-sym want-w5 live)))
+    (chk! (cat "dead W7 leaf export at " tag ": " dead-w7) (fx= (len dead-w7) 0))
+    (chk! (cat "dead Wave 5 dlp_as_* export at " tag ": " dead-w5) (fx= (len dead-w5) 0))
+    t))
+
+;; Builds one freestanding leaf for target/format and audits it via Pure-Alien ELF64 or Mach-O 64 parser.
+(def- build-and-audit-leaf! ((tmp str) (src str) (name str) (tgt str) (fmt str)
+                             (extra (list str)) (prefix str) (want (list str))) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (co (find-tool "alien-compiler"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (argv (append (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                             "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                             "--target" tgt "--format" fmt "--out" out-o
+                             "--alien" al "--compiler" co "--verifier" vf)
+                       extra))
+         (r (sh/exec-cmd argv "")))
+    (chk! (cat "build " name " (" tgt "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (let* ((bytes (read-file out-o))
+           (is-a64 (s/starts-with tgt "aarch64"))
+           (res (if (equal fmt "elf64")
+                  (parse-elf64 bytes (if is-a64 183 62) prefix want)
+                  (parse-macho64 bytes (if is-a64 16777228 16777223) prefix want))))
+      (chk! (cat fmt " Pure-Alien audit failed for " name ": " (str (cdr res))) (eq (car res) 'ok)))
+    out-o))
+
+;; Audits that libalien_ml_rt.so/.dylib exports 0 of the 35 W7 leaf symbols and 0 of the 18 Wave 5 dlp_as_* symbols.
+(def- audit-so-no-leaks! ((want-w7 (list str)) (want-w5 (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((is-mac (darwin-host-p))
+         (so "ext/ml/build/libalien_ml_rt.so")
+         (dy "ext/ml/build/libalien_ml_rt.dylib")
+         (lib (cond ((sh/file-p so) so) ((and is-mac (sh/file-p dy)) dy) (t so)))
+         (nm (sh/which "nm")))
+    (chk! (cat "required runtime shared library missing (run make ml-runtime): " lib) (sh/file-p lib))
+    (chk! "nm required for dynsym leak audit" (stringp nm))
+    (let* ((dyn-cmd (if is-mac (list (str nm) "-gU" "--format=posix" lib)
+                               (list (str nm) "-D" "--defined-only" "--format=posix" lib)))
+           (dr (sh/exec-cmd dyn-cmd ""))
+           (_ok2 (chk! (cat "nm shared lib failed: " (at dr 2)) (fx= (at dr 0) 0)))
+           (exp-syms (collect-nm-syms (s/split-lines (at dr 1)) nil (map)))
+           (n-w7 (length want-w7))
+           (leaked-w7 (find-leaked-sym want-w7 exp-syms))
+           (leaked-w5 (find-leaked-sym want-w5 exp-syms)))
+      (chk! (cat "expected exact 35 defined globals across W7 leaves, got " (str n-w7)) (fx= n-w7 35))
+      (chk! (cat lib " leaks W7 leaf symbol: " leaked-w7) (fx= (len leaked-w7) 0))
+      (chk! (cat lib " leaks Wave 5 dlp_as_* symbol: " leaked-w5) (fx= (len leaked-w5) 0))
+      t)))
+
+;; Returns path to reference object for determinism check: ext/ml/build/<prebuilt> on x86-64 Linux, else fresh rebuild.
+(def- det-ref-leaf! ((tmp str) (src str) (bname str) (prebuilt str) (prefix str) (want (list str)))
+    -> str (!io !fs !fs-ro !exec)
+  (let ((pb (sh/path-join "ext/ml/build" prebuilt)))
+    (if (and (x86-64-linux-p) (sh/file-p pb))
+      pb
+      (build-and-audit-leaf! tmp src bname "x86-64-none" "elf64" nil prefix want))))
+
+;; Gate 2: dual-target Pure-Alien ELF64 + Mach-O 64 audits, 14 negative mutation self-tests, determinism,
+;; and 0 leaked dynsyms (production -O2 / -O2 -march=native liveness runs concurrently with Gate 4).
+(def- test-gate2-dual-target! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((wdl (want-dl-syms))
+         (wfp (want-fp-syms))
+         (win (want-in-syms))
+         (w7-all (append wdl (append wfp win)))
+         (w5-all (want-w5-dlp-syms))
+         (dl-x64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_dlpack_leaves.aln" "w7_dl_x64.o" "x86-64-none" "elf64" nil "w7dl_" wdl))
+         (fp-x64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_featprep_leaves.aln" "w7_fp_x64.o" "x86-64-none" "elf64" nil "w7fp_" wfp))
+         (in-x64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_interact_leaves.aln" "w7_in_x64.o" "x86-64-none" "elf64" nil "w7in_" win))
+         (dl-x64-b (det-ref-leaf! tmp "ext/ml/kernels/rt_w7_dlpack_leaves.aln" "w7_dl_x64_b.o" "rt_w7_dlpack_leaves.o" "w7dl_" wdl))
+         (fp-x64-b (det-ref-leaf! tmp "ext/ml/kernels/rt_w7_featprep_leaves.aln" "w7_fp_x64_b.o" "rt_w7_featprep_leaves.o" "w7fp_" wfp))
+         (in-x64-b (det-ref-leaf! tmp "ext/ml/kernels/rt_w7_interact_leaves.aln" "w7_in_x64_b.o" "rt_w7_interact_leaves.o" "w7in_" win))
+         (mac-ex (list "--platform" "macos" "--minos" "14.0"))
+         (dl-a64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_dlpack_leaves.aln" "w7_dl_a64.o" "aarch64-none" "macho64" mac-ex "w7dl_" wdl))
+         (fp-a64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_featprep_leaves.aln" "w7_fp_a64.o" "aarch64-none" "macho64" mac-ex "w7fp_" wfp))
+         (in-a64 (build-and-audit-leaf! tmp "ext/ml/kernels/rt_w7_interact_leaves.aln" "w7_in_a64.o" "aarch64-none" "macho64" mac-ex "w7in_" win)))
+    (chk! "rt_w7_dlpack_leaves.o determinism" (equal (file-sha256 dl-x64) (file-sha256 dl-x64-b)))
+    (chk! "rt_w7_featprep_leaves.o determinism" (equal (file-sha256 fp-x64) (file-sha256 fp-x64-b)))
+    (chk! "rt_w7_interact_leaves.o determinism" (equal (file-sha256 in-x64) (file-sha256 in-x64-b)))
+    (test-negative-mutated-objects! in-x64 in-a64 "w7in_" win)
+    (audit-so-no-leaks! w7-all w5-all)
+    (print "[PASS] Gate 2: Pure-Alien ELF64 + Mach-O 64 parsers, exact 19+13+3=35 exports, 0 UND, 0 relocs, deterministic, 0 leaked dynsyms")
+    (if (darwin-host-p) (list dl-a64 fp-a64 in-a64) (list dl-x64 fp-x64 in-x64))))
+
+;; Direct Pure-Alien C-ABI driver extern declarations (all 19 w7dl_* leaves).
+(def- driver-externs-a () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c dl-alloc \"w7dl_alloc_ext_slot\" ((sl c-ptr) (sn i64) (sm c-ptr) (mn i64) (ep i64) (dt i64) (ne i64) (nb i64) (cu i64) (p i64) (fn i64) (cx i64) (ce i64)) -> i64)"
+      "(extern-c dl-rebind \"w7dl_rebind_ext_slot\" ((sb c-ptr) (sn i64) (ac c-ptr) (an i64) (dp i64) (ne i64) (nb i64)) -> i64)"
+      "(extern-c dl-fill \"w7dl_fill_run_slots\" ((in c-ptr) (in_n i64) (inb c-ptr) (inbn i64) (ni i64) (ds c-ptr) (dn i64) (cu i64) (db c-ptr)) -> i64)"
+      "(extern-c dl-patch \"w7dl_prep_patch\" ((pl c-ptr) (pn i64) (ds c-ptr) (dn i64) (ou c-ptr) (on i64) (nb c-ptr) (nbn i64) (pk c-ptr) (pkn i64) (no i64) (nbuf i64)) -> i64)"
+      "(extern-c dl-chk \"w7dl_cg_check_outputs\" ((pl c-ptr) (pn i64) (ou c-ptr) (on i64) (nb c-ptr) (nbn i64) (pk c-ptr) (pkn i64) (cd c-ptr) (cdn i64) (no i64) (nbuf i64)) -> i64)"
+      "(extern-c dl-prearm \"w7dl_prearm_static\" ((pl c-ptr) (pn i64) (ds c-ptr) (dn i64) (in c-ptr) (in_n i64) (is c-ptr) (isn i64) (ou c-ptr) (on i64) (onb c-ptr) (onbn i64) (nio i64) (md i64)) -> i64)"
+      "(extern-c dl-detach \"w7dl_cg_detach_all\" ((pl c-ptr) (pn i64) (ds c-ptr) (dn i64) (sl c-ptr) (sn i64) (or_ c-ptr) (orn i64) (rh c-ptr) (rhn i64) (fs c-ptr) (fsn i64) (ce i64) (tf i64) (sg i64)) -> i64)"
+      "(extern-c dl-tpool \"w7dl_cg_transfer_pool\" ((pl c-ptr) (pn i64) (cp c-ptr) (cpn i64) (plen i64)) -> i64)"
+      "(extern-c dl-capin \"w7dl_prep_cap_in\" ((pl c-ptr) (pn i64) (ds c-ptr) (dn i64) (is c-ptr) (isn i64) (ni i64) (db c-ptr)) -> i64)"
+      "(extern-c dl-evict \"w7dl_pool_evict_to_cap\" ((cp c-ptr) (cpn i64) (pl i64) (pb i64) (cb i64) (ih i64) (op c-ptr) (opn i64) (om c-ptr) (omn i64)) -> i64)"
+      "(extern-c dl-rpo \"w7dl_ref_probe_ops\" ((ops c-ptr) (on i64) (no i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (b i64) (nb i64)) -> i64)"
+      "(extern-c dl-rpa \"w7dl_ref_probe_arr\" ((ar c-ptr) (an i64) (n u64) (st i64) (ro u64) (ao i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (b i64) (nb i64)) -> i64)"
+      "(extern-c dl-rco \"w7dl_ref_collect_ops\" ((ops c-ptr) (on i64) (no i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (iv c-ptr) (ivn i64) (cn i64) (cap i64) (cu c-ptr) (csz i64)) -> i64)"
+      "(extern-c dl-rca \"w7dl_ref_collect_arr\" ((ar c-ptr) (an i64) (n u64) (st i64) (ro u64) (ao i64) (sl c-ptr) (sn i64) (sg i64) (ce i64) (iv c-ptr) (ivn i64) (cn i64) (cap i64) (cu c-ptr) (csz i64)) -> i64)"
+      "(extern-c dl-peag \"w7dl_prep_eager\" ((ds c-ptr) (dn i64) (or_ c-ptr) (orn i64) (ou c-ptr) (oun i64) (onb c-ptr) (onbn i64) (nops i64) (no i64) (ph i64)) -> i64)"
+      "(extern-c dl-ceag \"w7dl_check_eager_out\" ((rh c-ptr) (rhn i64) (sl c-ptr) (sn i64) (or_ c-ptr) (orn i64) (ou c-ptr) (oun i64) (oi i64) (onb i64) (nops i64) (cu i64) (ce u64) (os c-ptr) (osn i64)) -> i64)"
+      "(extern-c dl-sw \"w7dl_stream_switch_plan\" ((cs i64) (cur i64) (sv i64) (act i64) (op c-ptr) (opn i64)) -> i64)"
+      "(extern-c dl-pol \"w7dl_plan_run_policy\" ((pl c-ptr) (pn i64) (rf i64) (ph i64) (cm i64) (mp i64)) -> i64)"
+      "(extern-c dl-sts \"w7dl_fill_plan_stats\" ((pl c-ptr) (pn i64) (kd i64) (ns i64) (ob c-ptr) (obn i64)) -> i64)")
+    "\n"))
+
+;; Second half of C-ABI extern declarations (all 13 w7fp_* + 3 w7in_* leaves).
+(def- driver-externs-b () -> str
+  (string-join
+    (list
+      "(extern-c fp-fd \"w7fp_fastdiv_init\" ((d i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c fp-sp \"w7fp_split\" ((n u64) (tid u64) (nt u64)) -> u64)"
+      "(extern-c fp-tcap \"w7fp_table_capacity\" ((n u64) (es i64) (mb i64)) -> i64)"
+      "(extern-c fp-vval \"w7fp_vocab_validate\" ((b c-ptr) (bn i64) (nu i64) (oov i64)) -> i64)"
+      "(extern-c fp-qnt \"w7fp_quantiles_extract\" ((in c-ptr) (in_n i64) (tm c-ptr) (tmn i64) (sc c-ptr) (scn i64) (hs c-ptr) (hsn i64) (nu i64) (k i64) (dz i64)) -> i64)"
+      "(extern-c fp-spak \"w7fp_slice_pack_range\" ((rl c-ptr) (rln i64) (sv c-ptr) (svn i64) (pk c-ptr) (pkn i64) (rw i64) (bg i64) (en i64) (cd u64) (uo u64) (nv u64)) -> i64)"
+      "(extern-c fp-supo \"w7fp_slice_up_offs\" ((o c-ptr) (on i64) (rw i64) (lm i64) (nt i64) (uo c-ptr) (uon i64)) -> i64)"
+      "(extern-c fp-splan \"w7fp_slice_plan\" ((rw i64) (tot i64) (mx i64) (un i64) (pn i64) (mn i64) (ms i64) (op c-ptr) (opn i64)) -> i64)"
+      "(extern-c fp-hplan \"w7fp_hash_plan\" ((vi i64) (nt i64) (bk i64) (op c-ptr) (opn i64)) -> i64)"
+      "(extern-c fp-vid \"w7fp_verb_id\" ((v c-ptr) (vn i64)) -> i64)"
+      "(extern-c fp-halg \"w7fp_parse_hash_alg\" ((s c-ptr) (sn i64) (sd i64)) -> i64)"
+      "(extern-c fp-hex \"w7fp_hex_decode\" ((hx c-ptr) (hn i64) (ds c-ptr) (dn i64) (nb i64)) -> i64)"
+      "(extern-c fp-lfc \"w7fp_load_feature_check\" ((ba i64) (dt i64) (n i64) (nt i64) (hl i64)) -> i64)"
+      "(extern-c in-dims \"w7in_compute_dims\" ((nb u64) (nt i64) (nd i64) (bw i64) (od c-ptr) (odn i64)) -> i64)"
+      "(extern-c in-thr \"w7in_choose_threads\" ((nb i64) (od i64) (nd i64) (pn i64) (mn i64)) -> i64)"
+      "(extern-c in-br \"w7in_batch_range\" ((nb u64) (ti i64) (nt i64) (or_ c-ptr) (orn i64)) -> u64)")
+    "\n"))
+
+;; Direct C-ABI driver: DLPack parity + C2 policy + M1 heap eviction + M3/L3 slot & last_use_epoch checks.
+(def- driver-body-dl () -> str
+  (string-join
+    (list
+      "(def- must! ((m str) (ok bool)) -> bool (if ok t (error (cat \"FAIL: \" m))))"
+      "(def- i64-of ((v int)) -> i64 (if (fixnump v) v 0))"
+      "(def- xs64 ((s i64)) -> i64 (let* ((a (fxxor s (fxshl s 13))) (b (fxxor a (fxshr a 7)))) (fxxor b (fxshl b 17))))"
+      "(def- fill-pool! ((p int) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0 (let ((sz (fx* (fx+ 1 (fxand (fx* i 37) 1023)) 256)))"
+      "    (ffi-write-u64 p (fx* i 24) sz) (ffi-write-u64 p (fx+ (fx* i 24) 8) (fx+ 4096 (fx* i 256)))"
+      "    (fx+ sz (fill-pool! p (fx+ i 1) n)))))"
+      "(def- test-dlpack! () -> bool (!io !ffi)"
+      "  (let* ((sl (c-calloc 16 224)) (sm (c-calloc 7 8)) (pl (c-calloc 1 905736))"
+      "         (ds (c-calloc 1 3563520)) (om (c-calloc 8 8)) (pool (c-calloc 1024 24))"
+      "         (ev (c-calloc 1024 8)) (ops (c-calloc 4 552)) (or4 (c-calloc 4 4))"
+      "         (rh (c-calloc 4 8)) (fs (c-calloc 4 4)) (args (c-calloc 4 24))"
+      "         (nb (c-calloc 4 8)) (pk (c-calloc 8 1)) (iv (c-calloc 8 24)) (cu (c-calloc 4 8)))"
+      "    (ffi-write-u64 sm 16 100)"
+      "    (must! \"alloc ext ok\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 64 1 4096 0 0 7) 0))"
+      "    (let ((h1 (ffi-read-u64 sm 48)))"
+      "      (must! \"alloc handle slot=1\" (= (u64-and h1 32767) 1))"
+      "      (must! \"alloc null nonzero\" (fx= (dl-alloc sl 3584 sm 56 1 0 16 64 1 0 0 0 7) -3))"
+      "      (must! \"rebind ok\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 8192 32 128) 0))"
+      "      (must! \"rebind null nonzero\" (fx= (dl-rebind (+ sl 224) 224 (+ sm 32) 16 0 4 16) -3))"
+      "      ;; L3 + Astra-L1: w7dl_lookup_off updates last_use_epoch unconditionally (including u64 >= 2^63) before rejecting optim."
+      "      (ffi-write-u8 (+ sl 224) 56 1) (ffi-write-u64 (+ sl 224) 160 1)"
+      "      (ffi-write-i32 or4 0 0) (ffi-write-u64 rh 0 h1)"
+      "      (must! \"L3 optim rejected\" (fx= (dl-ceag rh 8 sl 3584 or4 4 args 24 0 16 1 1 42 om 8) -1))"
+      "      (must! \"L3 last_use_epoch==42\" (= (ffi-read-u64 (+ sl 224) 160) 42))"
+      "      (let ((hi-ep (u64- (u64 0) (u64 1))))"
+      "        (must! \"Astra-L1 optim rejected\" (fx= (dl-ceag rh 8 sl 3584 or4 4 args 24 0 16 1 1 hi-ep om 8) -1))"
+      "        (must! \"Astra-L1 last_use_epoch==UINT64_MAX\" (= (ffi-read-u64 (+ sl 224) 160) hi-ep)))"
+      "      (ffi-write-u8 (+ sl 224) 56 0)"
+      "      ;; Clamp max_slots <= 32768 even if len(slots) exceeds 32768*224."
+      "      (ffi-write-u64 sm 0 0) (ffi-write-u64 sm 8 32767)"
+      "      (must! \"alloc clamp <=32768\" (fx= (dl-alloc sl (fx* 40000 224) sm 56 1 0 4 16 1 4096 0 0 7) -6))"
+      "      ;; w7dl_cg_detach_all deduplicates aliased slots and matches outputs-then-scratch order."
+      "      (ffi-write-u64 sm 0 0) (ffi-write-u64 sm 8 1)"
+      "      (must! \"alloc slot2\" (fx= (dl-alloc sl 3584 sm 56 1 0 4 16 1 16384 0 0 7) 0))"
+      "      (let ((h2 (ffi-read-u64 sm 48)))"
+      "        (ffi-write-i32 pl 8 2) (ffi-write-i32 pl 12 3)"
+      "        (ffi-write-i32 or4 0 2) (ffi-write-i32 or4 4 0)"
+      "        (ffi-write-u64 rh 0 h1) (ffi-write-u64 rh 8 h1) (ffi-write-u64 rh 16 h2)"
+      "        (let ((dr (dl-detach pl 905736 ds 3563520 sl 3584 or4 8 rh 24 fs 16 7 0 99)))"
+      "          (must! \"detach aliased nf==2\" (fx= dr 2))"
+      "          (must! \"detach order out0=slot2\" (= (ffi-read-i32 fs 0) 2))"
+      "          (must! \"detach order out1=slot1\" (= (ffi-read-i32 fs 4) 1)))))"
+      "    ;; Exercise fill_run_slots, prep_patch, cg_check_outputs, prearm, cap_in, tpool, refs, eager, stream."
+      "    (ffi-write-u64 args 0 4096) (ffi-write-u64 args 8 4) (ffi-write-i32 args 16 0) (ffi-write-i32 args 20 1)"
+      "    (ffi-write-u64 nb 0 16)"
+      "    (must! \"fill run slots\" (fx= (dl-fill args 24 nb 8 1 ds 3563520 1 ds) 1))"
+      "    (ffi-write-u8 pk 0 1) (ffi-write-u8 pk 1 1)"
+      "    (must! \"prep patch\" (fx>= (dl-patch pl 905736 ds 3563520 args 24 nb 8 pk 2 1 2) 0))"
+      "    (must! \"cg check outputs\" (fx<= (dl-chk pl 905736 args 24 nb 8 pk 2 om 8 1 2) 1))"
+      "    (must! \"prearm static\" (fx>= (dl-prearm pl 905736 ds 3563520 args 24 (+ ds 2478080) 224 args 24 nb 8 (fxor (fxshl 1 32) 1) 2) 0))"
+      "    (must! \"prep cap in\" (fx= (dl-capin pl 905736 ds 3563520 (+ ds 2478080) 224 1 ds) 1))"
+      "    (must! \"cg transfer pool\" (fx= (dl-tpool pl 905736 pool 24 0) 0))"
+      "    (must! \"ref probe ops\" (fx= (dl-rpo ops 1104 2 sl 3584 5 7 4096 16) 0))"
+      "    (must! \"ref collect ops\" (fx= (dl-rco ops 1104 2 sl 3584 6 7 iv 192 0 8 cu 24) 0))"
+      "    (ffi-write-u8 (+ ds 491520) 0 1)"
+      "    (must! \"prep eager\" (fx= (dl-peag ds 3563520 or4 4 args 24 nb 8 2 1 0) 1))"
+      "    (must! \"stream switch set\" (fx= (dl-sw 999 100 0 0 om 24) 1))"
+      "    (must! \"stream switch target\" (= (ffi-read-u64 om 0) 999))"
+      "    (must! \"stream switch restore\" (fx= (dl-sw -1 999 100 1 om 24) 1))"
+      "    ;; O(N) cap==0 drain + O(N + k log N) heap partial eviction on 1024 entries."
+      "    (let ((tot (fill-pool! pool 0 1024)))"
+      "      (must! \"pool partial heap\" (fx> (dl-evict pool (fx* 1024 24) 1024 tot (fxshr tot 1) 0 ev (fx* 1024 8) om 16) 0))"
+      "      (let ((rn (i64-of (ffi-read-u64 om 0))) (rb (i64-of (ffi-read-u64 om 8))))"
+      "        (must! \"pool cap==0 O(N)\" (fx= (dl-evict pool (fx* 1024 24) rn rb 0 0 ev (fx* 1024 8) om 16) rn))"
+      "        (must! \"pool drained\" (= (ffi-read-u64 om 0) 0))))"
+      "    ;; C2: lazy 4-phase policy: captured plan returns 2 (destroy first, no mutation), fresh returns 1 -> commit."
+      "    (ffi-write-i32 pl 12 5) (ffi-write-u8 pl 88 0) (ffi-write-u8 pl 733448 0)"
+      "    (must! \"C2 captured phase2==2\" (fx= (dl-pol pl 905736 4 2 1 1024) 2))"
+      "    (must! \"C2 no premature mut\" (= (ffi-read-u8 pl 733448) 0))"
+      "    (ffi-write-u8 pl 89 0)"
+      "    (must! \"C2 phase0 query\" (fx= (dl-pol pl 905736 4 0 15 1024) 7))"
+      "    (must! \"C2 phase1 auto-enable\" (fx= (dl-pol pl 905736 4 1 1 1024) 1))"
+      "    (ffi-write-u8 pl 733448 0)"
+      "    (must! \"C2 fresh phase2==1\" (fx= (dl-pol pl 905736 4 2 1 1024) 1))"
+      "    (must! \"C2 phase3 commit patch\" (fx= (dl-pol pl 905736 4 3 0 1024) 1))"
+      "    (must! \"C2 cg_patch_enable==1\" (= (ffi-read-u8 pl 733448) 1))"
+      "    (must! \"fill stats 0\" (fx= (dl-sts pl 905736 0 0 om 56) 1))"
+      "    (must! \"stats n_ops=5\" (= (ffi-read-i32 om 0) 5))"
+      "    (must! \"fill stats 1\" (fx= (dl-sts pl 905736 1 9 om 56) 1))"
+      "    (c-free sl) (c-free sm) (c-free pl) (c-free ds) (c-free om) (c-free pool)"
+      "    (c-free ev) (c-free ops) (c-free or4) (c-free rh) (c-free fs) (c-free args)"
+      "    (c-free nb) (c-free pk) (c-free iv) (c-free cu) t))")
+    "\n"))
+
+;; Direct C-ABI driver: FeatPrep + Interact parity (calls ALL 13 w7fp_* and 3 w7in_* leaves).
+(def- driver-body-fp-in () -> str
+  (string-join
+    (list
+      "(def- test-featprep! () -> bool (!io !ffi)"
+      "  (let* ((fd (c-calloc 1 24)) (off (c-calloc 5 8)) (vals (c-calloc 16 8))"
+      "         (out (c-calloc 16 8)) (meta (c-calloc 8 8))"
+      "         (f32s (c-calloc 2048 4)) (tmp (c-calloc 2048 4))"
+      "         (scr (c-calloc 2048 4)) (hst (c-calloc 1024 8))"
+      "         (vb (c-calloc 32 8)) (hbuf (c-calloc 32 1))"
+      "         (pk (c-calloc 32 8)) (rl (c-calloc 8 8)))"
+      "    (must! \"fastdiv 997\" (fx= (fp-fd 997 fd 24) 1))"
+      "    (must! \"fastdiv 10007\" (fx= (fp-fd 10007 fd 24) 1))"
+      "    (must! \"fastdiv 2^32+1\" (fx= (fp-fd 4294967297 fd 24) 1))"
+      "    (must! \"fastdiv INT64_MAX\" (fx= (fp-fd 9223372036854775807 fd 24) 1))"
+      "    (must! \"split 300M\" (= (fp-sp 300000000 1 2) 150000000))"
+      "    ;; L1: overflow-safe 128-bit w7fp_split for 2^32, 2^33-1, 2^33 -> exact 4294967295."
+      "    (must! \"L1 split 2^32\" (= (fp-sp 4294967296 8589934591 8589934592) 4294967295))"
+      "    (must! \"L1 split INT64_MAX\" (= (fp-sp 9223372036854775807 9223372036854775806 9223372036854775807) 9223372036854775806))"
+      "    (ffi-write-u64 off 0 0) (ffi-write-u64 off 8 2) (ffi-write-u64 off 16 5) (ffi-write-u64 off 24 8)"
+      "    (ffi-write-u64 vals 0 11) (ffi-write-u64 vals 8 22) (ffi-write-u64 vals 16 33) (ffi-write-u64 vals 24 11)"
+      "    (must! \"table_cap 300M\" (fx> (fp-tcap 300000000 16 68719476736) 536870912))"
+      "    (must! \"table_cap overflow\" (fx= (fp-tcap 9223372036854775807 16 65536) 0))"
+      "    (ffi-write-u64 vb 0 5066644479222563377) (ffi-write-u64 vb 8 3)"
+      "    (must! \"vocab validate\" (fx= (fp-vval vb 256 18 10) 8))"
+      "    ;; M2 negative: reject 16-byte buffer claiming 18 elements."
+      "    (must! \"M2 vocab_validate 16B<18*8\" (fx= (fp-vval vb 16 18 10) 0))"
+      "    (ffi-write-i32 f32s 0 1065353216) (ffi-write-i32 f32s 4 1073741824)"
+      "    (ffi-write-i32 f32s 8 1077936128) (ffi-write-i32 f32s 12 2139095040)"
+      "    (must! \"quantiles k==1 O(1)\" (fx= (fp-qnt f32s 16 tmp 16 scr 16 hst 8192 4 1 0) 0))"
+      "    (must! \"quantiles k==2\" (fx= (fp-qnt f32s 16 tmp 16 scr 16 hst 8192 4 2 0) 1))"
+      "    (must! \"quantile median=2.0f\" (= (ffi-read-u32 tmp 0) 1073741824))"
+      "    ;; Astra H1 direct C-ABI DAZ check: [-FLT_TRUE_MIN(0x80000001), 0.0f(0), FLT_TRUE_MIN(1), 1.0f(0x3f800000)]."
+      "    (ffi-write-i32 f32s 0 -2147483647) (ffi-write-i32 f32s 4 0)"
+      "    (ffi-write-i32 f32s 8 1) (ffi-write-i32 f32s 12 1065353216)"
+      "    (must! \"quantiles daz=0 -> 4\" (fx= (fp-qnt f32s 16 tmp 16 scr 16 hst 8192 4 5 0) 4))"
+      "    (must! \"quantiles daz=1 -> 2\" (fx= (fp-qnt f32s 16 tmp 16 scr 16 hst 8192 4 5 1) 2))"
+      "    (must! \"quantiles daz=1 [0]==0.0f\" (= (ffi-read-u32 tmp 0) 0))"
+      "    (must! \"quantiles daz=1 [1]==1.0f\" (= (ffi-read-u32 tmp 4) 1065353216))"
+      "    ;; M2 positive fix: pack with row_lens=[2, 3, 1] sum=6 succeeds with nvals=6, rejects nvals=3."
+      "    (ffi-write-u64 rl 0 2) (ffi-write-u64 rl 8 3) (ffi-write-u64 rl 16 1)"
+      "    (must! \"M2 slice_pack nvals=6 ok\" (fx= (fp-spak rl 24 out 64 pk 96 3 0 3 0 0 6) 1))"
+      "    (must! \"M2 slice_pack used=6>nvals=3\" (fx= (fp-spak rl 24 out 64 pk 96 3 0 3 0 0 3) 0))"
+      "    (must! \"slice_up_offs\" (fx= (fp-supo off 32 3 8 2 meta 24) 1))"
+      "    (must! \"slice_plan\" (fx= (fp-splan 3 8 3 1 1 8 65536 meta 32) 1))"
+      "    (must! \"hash_plan cross\" (fx= (fp-hplan 4 5 100 meta 24) 1))"
+      "    (must! \"load_feature_check ok\" (fx= (fp-lfc 1 0 4 4 32) 16))"
+      "    (must! \"load_feature_check len err\" (fx= (fp-lfc 1 0 4 4 30) -2))"
+      "    (ffi-write-bytes hbuf 8 \"HASH_IDS\") (must! \"verb HASH_IDS=1\" (fx= (fp-vid hbuf 8) 1))"
+      "    (ffi-write-bytes hbuf 5 \"xxh64\") (must! \"alg xxh64=2\" (fx= (fp-halg hbuf 5 42) 2))"
+      "    (ffi-write-bytes hbuf 4 \"dead\") (must! \"hex decode\" (fx= (fp-hex hbuf 4 meta 2 2) 1))"
+      "    (must! \"hex byte0=0xde\" (= (ffi-read-u8 meta 0) 222))"
+      "    (c-free fd) (c-free off) (c-free vals) (c-free out) (c-free meta)"
+      "    (c-free f32s) (c-free tmp) (c-free scr) (c-free hst)"
+      "    (c-free vb) (c-free hbuf) (c-free pk) (c-free rl) t))"
+      "(def- test-interact! () -> bool (!io !ffi)"
+      "  (let* ((dm (c-calloc 6 8)) (br (c-calloc 2 8)))"
+      "    (must! \"in dims valid\" (fx= (in-dims 2 2 2 1 dm 48) 1))"
+      "    (must! \"in dims P=3\" (= (ffi-read-u64 dm 0) 3))"
+      "    (must! \"in dims packed=12\" (= (ffi-read-u64 dm 40) 12))"
+      "    (must! \"in dims overflow\" (fx= (in-dims 9223372036854775807 10 10 0 dm 48) 0))"
+      "    (must! \"in thr small\" (fx= (in-thr 2 10 16 8 16) 1))"
+      "    (must! \"in thr uninit\" (fx= (in-thr 64 128 64 0 16) 0))"
+      "    (must! \"in batch range\" (= (in-br 10 1 4 br 16) 3))"
+      "    (must! \"in batch range INT64_MAX\" (> (in-br 9223372036854775807 0 4 br 16) 0))"
+      "    (c-free dm) (c-free br) t))")
+    "\n"))
+
+;; Direct C-ABI driver: non-NULL C1/M2 hostile overflow regressions + 200x seeded hostile fuzz over all 35 leaves.
+(def- driver-body-hostile () -> str
+  (string-join
+    (list
+      "(def- test-c1-hostile-nonnull! () -> bool (!io !ffi)"
+      "  (let* ((vals (c-calloc 8 8)) (pk (c-calloc 8 8)) (rl (c-calloc 8 8))"
+      "         (arr (c-calloc 4 16)) (slots (c-calloc 4 224)) (iv (c-calloc 4 24)) (cu (c-calloc 4 8))"
+      "         (huge 9223372036854775805) (imax 9223372036854775807))"
+      "    ;; C1-3 + M2: w7fp_slice_pack_range huge up_off/chunk_dst/nvals, INT64_MAX row_len, negative row_len."
+      "    (must! \"C1-3a pack huge up_off\" (fx= (fp-spak rl 64 vals 64 pk 64 1 0 1 0 huge 4) 0))"
+      "    (must! \"C1-3b pack huge chunk_dst\" (fx= (fp-spak rl 64 vals 64 pk 64 1 0 1 huge 0 4) 0))"
+      "    (must! \"C1-3c pack huge nvals\" (fx= (fp-spak rl 64 vals 64 pk 64 1 0 1 0 0 huge) 0))"
+      "    (ffi-write-u64 rl 0 imax)"
+      "    (must! \"M2 pack row_len=INT64_MAX nvals=1\" (fx= (fp-spak rl 64 vals 64 pk 64 1 0 1 0 0 1) 0))"
+      "    (ffi-write-u64 rl 0 (u64- (u64 0) (u64 1)))"
+      "    (must! \"M2 pack row_len=-1 nvals=4\" (fx= (fp-spak rl 64 vals 64 pk 64 1 0 1 0 0 4) 0))"
+      "    ;; C1-8: w7dl_ref_probe_arr huge ref_off, negative ak_off/stride, huge n."
+      "    (must! \"C1-8a probe_arr ref_off wrap\" (fx= (dl-rpa arr 64 1 16 9223372036854775799 -1 slots 896 1 1 4096 16) 0))"
+      "    (must! \"C1-8b probe_arr ak_off=-2\" (fx= (dl-rpa arr 64 1 16 0 -2 slots 896 1 1 4096 16) 0))"
+      "    (must! \"C1-8c probe_arr neg stride\" (fx= (dl-rpa arr 64 1 -16 0 -1 slots 896 1 1 4096 16) 0))"
+      "    (must! \"C1-8d probe_arr huge n\" (fx= (dl-rpa arr 64 huge 16 0 -1 slots 896 1 1 4096 16) 0))"
+      "    ;; C1-9: w7dl_ref_collect_arr huge ref_off, negative ak_off, stride<16, huge count."
+      "    (must! \"C1-9a collect_arr ref_off wrap\" (fx= (dl-rca arr 64 1 16 9223372036854775799 -1 slots 896 1 1 iv 96 0 4 cu 8) -1))"
+      "    (must! \"C1-9b collect_arr ak_off=-2\" (fx= (dl-rca arr 64 1 16 0 -2 slots 896 1 1 iv 96 0 4 cu 8) -1))"
+      "    (must! \"C1-9c collect_arr stride=8\" (fx= (dl-rca arr 64 1 8 0 -1 slots 896 1 1 iv 96 0 4 cu 8) -1))"
+      "    (must! \"C1-9d collect_arr huge count\" (fx= (dl-rca arr 64 huge 16 0 -1 slots 896 1 1 iv 96 0 4 cu 8) -1))"
+      "    (c-free vals) (c-free pk) (c-free rl) (c-free arr) (c-free slots) (c-free iv) (c-free cu) t))"
+      "(def- fuzz-hostile! ((k i64) (seed i64)) -> bool (!io !ffi)"
+      "  (if (fx<= k 0) t"
+      "    (let* ((s1 (xs64 seed)) (s2 (xs64 s1)) (s3 (xs64 s2))"
+      "           (u1 (fxand s1 1152921504606846975))"
+      "           (nlen (fx- 0 (fx+ 1 (fxand s1 4095)))))"
+      "      (dl-alloc 0 nlen 0 nlen s1 s2 s3 s1 s2 s3 s1 s2 s3)"
+      "      (dl-rebind 0 nlen 0 nlen s1 s2 s3)"
+      "      (dl-fill 0 nlen 0 nlen s1 0 nlen s3 0)"
+      "      (dl-patch 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2)"
+      "      (dl-chk 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2)"
+      "      (dl-prearm 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2)"
+      "      (dl-detach 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3)"
+      "      (dl-tpool 0 nlen 0 nlen s1) (dl-capin 0 nlen 0 nlen 0 nlen s1 0)"
+      "      (dl-evict 0 nlen s1 s2 s3 s1 0 nlen 0 nlen)"
+      "      (dl-rpo 0 nlen s1 0 nlen s2 s3 s1 s2) (dl-rpa 0 nlen u1 s2 u1 s1 0 nlen s2 s3 s1 s2)"
+      "      (dl-rco 0 nlen s1 0 nlen s2 s3 0 nlen s1 s2 0 nlen) (dl-rca 0 nlen u1 s2 u1 s1 0 nlen s2 s3 0 nlen s1 s2 0 nlen)"
+      "      (dl-peag 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3) (dl-ceag 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3 s1 u1 0 nlen)"
+      "      (dl-sw s1 s2 s3 s1 0 nlen) (dl-pol 0 nlen s1 s2 s3 s1) (dl-sts 0 nlen s1 s2 0 nlen)"
+      "      (fp-fd s1 0 nlen) (fp-sp u1 u1 u1)"
+      "      (fp-tcap u1 s2 s3) (fp-vval 0 nlen s1 s2)"
+      "      (fp-qnt 0 nlen 0 nlen 0 nlen 0 nlen s1 s2 s3)"
+      "      (fp-spak 0 nlen 0 nlen 0 nlen s1 s2 s3 u1 u1 u1) (fp-supo 0 nlen s1 s2 s3 0 nlen)"
+      "      (fp-splan s1 s2 s3 s1 s2 s3 s1 0 nlen) (fp-hplan s1 s2 s3 0 nlen)"
+      "      (fp-vid 0 nlen) (fp-halg 0 nlen s1) (fp-hex 0 nlen 0 nlen s1) (fp-lfc s1 s2 s3 s1 s2)"
+      "      (in-dims u1 s2 s3 s1 0 nlen) (in-thr s1 s2 s3 s1 s2) (in-br u1 s2 s3 0 nlen)"
+      "      (fuzz-hostile! (fx- k 1) s3))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-dlpack!)"
+      "  (test-featprep!)"
+      "  (test-interact!)"
+      "  (test-c1-hostile-nonnull!)"
+      "  (fuzz-hostile! 200 13371337)"
+      "  (print \"W7_CABI_PARITY_AND_FUZZ_OK\")"
+      "  0)")
+    "\n"))
+
+;; Gate 3: compiles and executes the Pure-Alien C-ABI parity + M2/L1/L3/C1 hostile + fuzz driver (+ Valgrind).
+(def- test-gate3-cabi-and-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (find-tool "alien"))
+         (drv-src (sh/path-join tmp "w7_cabi_drv.aln"))
+         (drv-o (sh/path-join tmp "w7_cabi_drv.o"))
+         (drv-bin (sh/path-join tmp "w7_cabi_drv"))
+         (_w (write-file drv-src (cat (driver-externs-a) "\n" (driver-externs-b) "\n"
+                                      (driver-body-dl) "\n" (driver-body-fp-in) "\n"
+                                      (driver-body-hostile) "\n")))
+         (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+         (_c1 (chk! (cat "compile C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+         (lr (sh/exec-cmd (append (list cc "-O2" drv-o) (append objs (list "-o" drv-bin "-lm"))) ""))
+         (_c2 (chk! (cat "link C-ABI driver failed: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0)))
+         (rr (sh/exec-cmd (list drv-bin) ""))
+         (_c3 (chk! (cat "C-ABI driver failed rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))
+                    (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_CABI_PARITY_AND_FUZZ_OK"))))
+         (vg (sh/which "valgrind")))
+    (if (stringp vg)
+      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                   "--errors-for-leak-kinds=definite,indirect" drv-bin) "")))
+        (chk! (cat "Valgrind Memcheck failed rc=" (str (at vr 0)) ": " (at vr 2))
+              (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_CABI_PARITY_AND_FUZZ_OK")))
+        (print "[PASS] Gate 3: all 35 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz + Valgrind (0 errors, 0 leaks)"))
+      (print "[PASS] Gate 3: all 35 W7 leaves direct C-ABI parity + M2/L1/L3/Astra-L1/C1 hostile tests + 200x fuzz (valgrind not installed)"))
+    t))
+
+;; Gate 4 runtime includes, CUDA stubs and graph patch policy checks.
+(def- gate4-ubsan-c-policy () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <assert.h>"
+      "#include <fenv.h>"
+      "#include <float.h>"
+      "#include <math.h>"
+      "#include <signal.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/mman.h>"
+      "#include <sys/wait.h>"
+      "#include <unistd.h>"
+      "#if defined(__x86_64__)"
+      "#include <pmmintrin.h>"
+      "#include <xmmintrin.h>"
+      "#endif"
+      "#include \"ext/ml/alien_ml_rt_lib.c\""
+      "static CUresult stub_sync_ok(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static CUresult stub_sync_fail(CUstream s) { (void)s; return CUDA_ERROR_UNKNOWN; }"
+      "static CUresult stub_begin_cap(CUstream s, CUstreamCaptureMode m) { (void)s; (void)m; return CUDA_SUCCESS; }"
+      "static CUresult stub_end_cap(CUstream s, CUgraph *g) { (void)s; (void)g; return CUDA_SUCCESS; }"
+      "static CUresult stub_inst(CUgraphExec *e, CUgraph g, unsigned long long f) { (void)e; (void)g; (void)f; return CUDA_SUCCESS; }"
+      "static CUresult stub_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; return CUDA_SUCCESS; }"
+      "static CUresult stub_g_destroy(CUgraph g) { (void)g; return CUDA_SUCCESS; }"
+      "static CUresult stub_ge_destroy(CUgraphExec g) { (void)g; return CUDA_SUCCESS; }"
+      "static CUresult stub_d2d(CUdeviceptr d, CUdeviceptr s, size_t n, CUstream st) { (void)d; (void)s; (void)n; (void)st; return CUDA_SUCCESS; }"
+      "static CUresult stub_mem_free(CUdeviceptr p) { (void)p; return CUDA_SUCCESS; }"
+      "static void test_c2_cg_patch_policy(void) {"
+      "  unsetenv(\"ALIEN_ML_PLAN_CG_PATCH\"); unsetenv(\"ALIEN_ML_PLAN_CGRAPH\");"
+      "  unsetenv(\"ALIEN_ML_PLAN_CG_BIND\"); unsetenv(\"ALIEN_ML_PLAN_CG_BATCH_COPY\");"
+      "  unsetenv(\"ALIEN_ML_PLAN_CG_PATCH_RELEASE\");"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); assert(st != NULL);"
+      "  RtCompiledPlan *pl = (RtCompiledPlan *)calloc(1, sizeof(*pl)); assert(pl != NULL);"
+      "  RtDlpackScratch *ds = (RtDlpackScratch *)calloc(1, sizeof(*ds)); assert(ds != NULL);"
+      "  st->is_cuda = true; st->is_inproc = true; st->cu.loaded = true; st->cu.stream = (CUstream)(uintptr_t)0x100;"
+      "  st->cu.cuStreamSynchronize = stub_sync_ok; st->cu.cuStreamBeginCapture_v2 = stub_begin_cap;"
+      "  st->cu.cuStreamEndCapture = stub_end_cap; st->cu.cuGraphInstantiateWithFlags = stub_inst;"
+      "  st->cu.cuGraphLaunch = stub_launch; st->cu.cuGraphDestroy = stub_g_destroy;"
+      "  st->cu.cuGraphExecDestroy = stub_ge_destroy; st->cu.cuMemcpyDtoDAsync_v2 = stub_d2d;"
+      "  st->cu.cuMemFree_v2 = stub_mem_free;"
+      "  RtPlanOp op0; memset(&op0, 0, sizeof(op0)); op0.kind = POP_FILL;"
+      "  pl->n_ops = 1; pl->ops = &op0;"
+      "  bool use_cg = false;"
+      "  int32_t rc = dlp_apply_plan_policy(st, pl, ds, 0, RT_DLPACK_RUN_CG_PATCH, &use_cg);"
+      "  assert(rc == RT_FFI_OK && pl->cgraph_enable && pl->cg_patch_enable && pl->cg_patch_release && use_cg);"
+      "  memset(pl, 0, sizeof(*pl)); pl->n_ops = 1; pl->ops = &op0; pl->cgraph_enable = true;"
+      "  pl->cg_captured = true; pl->cg_exec = (CUgraphExec)(uintptr_t)0x200;"
+      "  pl->cg_async_pending = true; pl->cg_async_stream = (CUstream)(uintptr_t)0x100;"
+      "  st->cu.cuStreamSynchronize = stub_sync_fail;"
+      "  rc = dlp_apply_plan_policy(st, pl, ds, 0, RT_DLPACK_RUN_CG_PATCH, &use_cg);"
+      "  assert(rc == RT_FFI_E_POISONED && !pl->cg_patch_enable && !pl->cg_patch_release);"
+      "  free(ds); free(pl); free(st);"
+      "}")
+    "\n"))
+
+;; Append the hardware floating-point parity probes after the policy setup.
+(def- gate4-ubsan-c-src-a () -> str
+  (string-join
+    (list
+      (gate4-ubsan-c-policy)
+      "static void test_h1_hardware_fp_parity(void) {"
+      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 0); assert(fh != NULL);"
+      "  float *arr = (float *)calloc(4097, sizeof(float)); assert(arr != NULL);"
+      "  arr[4096] = 1.0f;"
+      "  uint64_t h_in = 0; assert(alien_ml_ffi_upload_f32(fh, arr, 4097, &h_in) == RT_FFI_OK);"
+      "  char t_in[32], ec[64] = {0}, eb[256] = {0}; snprintf(t_in, sizeof(t_in), \"%\" PRIu64, h_in);"
+      "  char *stoks[2] = {\"DENSE_STATS\", t_in};"
+      "  RtState *st = NULL; assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  /* H1-1: FE_DOWNWARD (4096 zeros + 1.0f) matches hardware FP and differs from FE_TONEAREST. */"
+      "  uint64_t out_rne = 0, out_dn = 0;"
+      "  FpRpc r1 = {st, false, NULL, 0, &out_rne, ec, eb, sizeof(eb)};"
+      "  assert(fesetround(FE_TONEAREST) == 0 && fp_exec(&r1, stoks, 2));"
+      "  double got_rne[5]; memcpy(got_rne, rt_lookup_handle(st, out_rne)->host_ptr, sizeof(got_rne));"
+      "  FpRpc r2 = {st, false, NULL, 0, &out_dn, ec, eb, sizeof(eb)};"
+      "  assert(fesetround(FE_DOWNWARD) == 0 && fp_exec(&r2, stoks, 2));"
+      "  volatile double v1 = 1.0, v4097 = 4097.0, v4096 = 4096.0;"
+      "  double exp_w = v1 / v4097, exp_m2 = v4096 * exp_w;"
+      "  assert(fesetround(FE_TONEAREST) == 0);"
+      "  double got_dn[5]; memcpy(got_dn, rt_lookup_handle(st, out_dn)->host_ptr, sizeof(got_dn));"
+      "  uint64_t b_got_dn = 0, b_exp_dn = 0, b_rne = 0;"
+      "  memcpy(&b_got_dn, &got_dn[1], 8); memcpy(&b_exp_dn, &exp_w, 8); memcpy(&b_rne, &got_rne[1], 8);"
+      "  assert(b_got_dn == b_exp_dn && b_got_dn != b_rne);"
+      "  uint64_t b_m2_got = 0, b_m2_exp = 0; memcpy(&b_m2_got, &got_dn[2], 8); memcpy(&b_m2_exp, &exp_m2, 8);"
+      "  assert(b_m2_got == b_m2_exp);"
+      "  /* H1-2: FE_INEXACT raising SIGFPE inside DENSE_STATS Chan merge on 4096 zeros + 1.0f. */"
+      "#if defined(__linux__) && defined(__GLIBC__)"
+      "  pid_t pid = fork(); assert(pid >= 0);"
+      "  if (pid == 0) {"
+      "    RtState *cst = (RtState *)calloc(1, sizeof(*cst));"
+      "    if (!cst) _exit(2);"
+      "    cst->pool.initialized = true; cst->pool.nthreads = 1;"
+      "    uint64_t ch_in = 0, ch_out = 0;"
+      "    char cec[64] = {0}, ceb[256] = {0}, ctin[32];"
+      "    int sl = rt_alloc_slot_ex(cst, DT_F32, 4097, false, &ch_in, ceb, sizeof(ceb));"
+      "    if (sl < 0) _exit(3);"
+      "    memcpy(cst->slots[sl].host_ptr, arr, 4097 * sizeof(float));"
+      "    snprintf(ctin, sizeof(ctin), \"%\" PRIu64, ch_in);"
+      "    char *ctoks[2] = {\"DENSE_STATS\", ctin};"
+      "    FpRpc cr = {cst, false, NULL, 0, &ch_out, cec, ceb, sizeof(ceb)};"
+      "    signal(SIGFPE, SIG_DFL);"
+      "    feclearexcept(FE_ALL_EXCEPT); feenableexcept(FE_INEXACT);"
+      "    (void)fp_exec(&cr, ctoks, 2);"
+      "    _exit(0);"
+      "  }"
+      "  int wst = 0; assert(waitpid(pid, &wst, 0) == pid && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGFPE);"
+      "#endif"
+      "  /* H1-3: DAZ + DBL_TRUE_MIN eps rejected under DAZ, accepted without DAZ. */"
+      "  float x1[1] = {0.5f}; uint64_t h_x1 = 0, h_dcfg = 0;"
+      "  double dcfg[8] = {0.0, -1.0, 1.0, 0.0, 1.0, 0.0, 1.0, DBL_TRUE_MIN};"
+      "  ffi_leave(RT_FFI_OK);"
+      "  assert(alien_ml_ffi_upload_f32(fh, x1, 1, &h_x1) == RT_FFI_OK);"
+      "  assert(alien_ml_ffi_upload(fh, RT_FFI_F64, dcfg, 8, &h_dcfg) == RT_FFI_OK);"
+      "  char t_x1[32], t_dcfg[32]; snprintf(t_x1, sizeof(t_x1), \"%\" PRIu64, h_x1);"
+      "  snprintf(t_dcfg, sizeof(t_dcfg), \"%\" PRIu64, h_dcfg);"
+      "  char *dtoks[3] = {\"DENSE_TRANSFORM\", t_dcfg, t_x1};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "#if defined(__x86_64__)"
+      "  unsigned int saved_csr = _mm_getcsr();"
+      "  _mm_setcsr(saved_csr | 0x0040u);"
+      "  uint64_t out_daz = 0; ec[0] = '\\0'; FpRpc r3 = {st, false, NULL, 0, &out_daz, ec, eb, sizeof(eb)};"
+      "  bool daz_ok = fp_exec(&r3, dtoks, 3);"
+      "  _mm_setcsr(saved_csr);"
+      "  assert(!daz_ok && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "#endif"
+      "  uint64_t out_nodaz = 0; FpRpc r4 = {st, false, NULL, 0, &out_nodaz, ec, eb, sizeof(eb)};"
+      "  assert(fp_exec(&r4, dtoks, 3) && out_nodaz != 0);"
+      "  /* H1-4: Mode-2 [-DBL_MAX, DBL_MAX] succeeds under FE_DOWNWARD and fails under FE_TONEAREST. */"
+      "  double m2cfg[8] = {0.0, -1.0, 1.0, 0.0, 2.0, -DBL_MAX, DBL_MAX, 1.0};"
+      "  ffi_leave(RT_FFI_OK);"
+      "  uint64_t h_m2 = 0; assert(alien_ml_ffi_upload(fh, RT_FFI_F64, m2cfg, 8, &h_m2) == RT_FFI_OK);"
+      "  char t_m2[32]; snprintf(t_m2, sizeof(t_m2), \"%\" PRIu64, h_m2);"
+      "  char *m2toks[3] = {\"DENSE_TRANSFORM\", t_m2, t_x1};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  uint64_t out_m2dn = 0, out_m2rne = 0;"
+      "  FpRpc r5 = {st, false, NULL, 0, &out_m2dn, ec, eb, sizeof(eb)};"
+      "  assert(fesetround(FE_DOWNWARD) == 0);"
+      "  bool m2_dn_ok = fp_exec(&r5, m2toks, 3);"
+      "  assert(fesetround(FE_TONEAREST) == 0 && m2_dn_ok && out_m2dn != 0);"
+      "  ec[0] = '\\0'; FpRpc r6 = {st, false, NULL, 0, &out_m2rne, ec, eb, sizeof(eb)};"
+      "  assert(!fp_exec(&r6, m2toks, 3) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  /* Astra H1: QUANTILE_BOUNDARIES under DAZ canonicalizes subnormals to +0.0f matching base 5d5c83cccf. */"
+      "  float qsub[4] = {-FLT_TRUE_MIN, 0.0f, FLT_TRUE_MIN, 1.0f};"
+      "  ffi_leave(RT_FFI_OK);"
+      "  uint64_t h_qsub = 0; assert(alien_ml_ffi_upload_f32(fh, qsub, 4, &h_qsub) == RT_FFI_OK);"
+      "  char t_qsub[32]; snprintf(t_qsub, sizeof(t_qsub), \"%\" PRIu64, h_qsub);"
+      "  char *qtoks[3] = {\"QUANTILE_BOUNDARIES\", t_qsub, \"5\"};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "#if defined(__x86_64__)"
+      "  unsigned int saved_daz = _MM_GET_DENORMALS_ZERO_MODE();"
+      "  _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_ON);"
+      "  uint64_t out_qdaz = 0; FpRpc r7 = {st, false, NULL, 0, &out_qdaz, ec, eb, sizeof(eb)};"
+      "  bool qdaz_ok = fp_exec(&r7, qtoks, 3);"
+      "  _MM_SET_DENORMALS_ZERO_MODE(_MM_DENORMALS_ZERO_OFF);"
+      "  uint64_t out_qnodaz = 0; FpRpc r8 = {st, false, NULL, 0, &out_qnodaz, ec, eb, sizeof(eb)};"
+      "  bool qnodaz_ok = fp_exec(&r8, qtoks, 3);"
+      "  _MM_SET_DENORMALS_ZERO_MODE(saved_daz);"
+      "  assert(qdaz_ok && out_qdaz != 0 && qnodaz_ok && out_qnodaz != 0);"
+      "  RtSlot *sqd = rt_lookup_handle(st, out_qdaz);"
+      "  assert(sqd && sqd->numel == 2);"
+      "  uint32_t qdb0 = 0, qdb1 = 0;"
+      "  memcpy(&qdb0, (const float *)sqd->host_ptr + 0, 4);"
+      "  memcpy(&qdb1, (const float *)sqd->host_ptr + 1, 4);"
+      "  assert(qdb0 == 0u && qdb1 == 0x3f800000u);"
+      "  RtSlot *sqn = rt_lookup_handle(st, out_qnodaz);"
+      "  assert(sqn && sqn->numel == 4);"
+      "  uint32_t qnb[4] = {0}; memcpy(qnb, sqn->host_ptr, 16);"
+      "  assert(qnb[0] == 0x80000001u && qnb[1] == 0u && qnb[2] == 1u && qnb[3] == 0x3f800000u);"
+      "  /* Astra H1 (R5): hardware DAZ probe sets 0 MXCSR exception flags and never raises SIGFPE with unmasked DE. */"
+      "  float qnorm[4] = {1.0f, 2.0f, 3.0f, 4.0f};"
+      "  ffi_leave(RT_FFI_OK);"
+      "  uint64_t h_qnorm = 0; assert(alien_ml_ffi_upload_f32(fh, qnorm, 4, &h_qnorm) == RT_FFI_OK);"
+      "  char t_qnorm[32]; snprintf(t_qnorm, sizeof(t_qnorm), \"%\" PRIu64, h_qnorm);"
+      "  char *qntoks[3] = {\"QUANTILE_BOUNDARIES\", t_qnorm, \"5\"};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  unsigned int saved_qcsr = _mm_getcsr();"
+      "  _mm_setcsr(saved_qcsr & ~0x3Fu);"
+      "  uint64_t out_qnorm1 = 0; FpRpc r9 = {st, false, NULL, 0, &out_qnorm1, ec, eb, sizeof(eb)};"
+      "  bool qn1_ok = fp_exec(&r9, qntoks, 3);"
+      "  unsigned int flags_after = _mm_getcsr() & 0x3Fu;"
+      "  _mm_setcsr((saved_qcsr & ~0x3Fu) & ~(1u << 8));"
+      "  uint64_t out_qnorm2 = 0; FpRpc r10 = {st, false, NULL, 0, &out_qnorm2, ec, eb, sizeof(eb)};"
+      "  bool qn2_ok = fp_exec(&r10, qntoks, 3);"
+      "  unsigned int flags_unmasked = _mm_getcsr() & 0x3Fu;"
+      "  _mm_setcsr(saved_qcsr);"
+      "  assert(qn1_ok && out_qnorm1 != 0 && flags_after == 0u);"
+      "  assert(qn2_ok && out_qnorm2 != 0 && flags_unmasked == 0u);"
+      "  RtSlot *sqnm = rt_lookup_handle(st, out_qnorm2);"
+      "  assert(sqnm && sqnm->numel == 4 && memcmp(sqnm->host_ptr, qnorm, sizeof(qnorm)) == 0);"
+      "#endif"
+      "  ffi_leave(RT_FFI_OK); free(arr); alien_ml_ffi_destroy(fh);"
+      "}")
+    "\n"))
+
+;; C11 runtime integration harness source for Gate 4 (Part 2: M3/L4 parity, >2^28 bounds, radix, 20480-pool).
+(def- gate4-ubsan-c-src-b () -> str
+  (string-join
+    (list
+      "static void test_m3_and_l4_parity(void) {"
+      "  RtFfiState *fh = alien_ml_ffi_create(\"cpu\", 0); assert(fh != NULL);"
+      "  RtDLManagedTensor mt; memset(&mt, 0, sizeof(mt)); mt.dl_tensor.ndim = -1;"
+      "  uint64_t h = UINT64_C(0xDEADBEEF);"
+      "  assert(alien_ml_dlpack_from_dlpack(NULL, &mt, 0, &h) == RT_FFI_E_INVAL && h == UINT64_C(0xDEADBEEF));"
+      "  int64_t sh0[1] = {0}; memset(&mt, 0, sizeof(mt));"
+      "  mt.dl_tensor.data = (void *)(uintptr_t)0x1000; mt.dl_tensor.device.device_type = RT_FFI_DEVICE_CPU;"
+      "  mt.dl_tensor.ndim = 1; mt.dl_tensor.dtype = (RtDLDataType){2, 32, 1}; mt.dl_tensor.shape = sh0;"
+      "  mt.dl_tensor.byte_offset = 0x40; h = 0;"
+      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_OK && h != 0);"
+      "  RtState *st = NULL; assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  RtSlot *s0 = rt_lookup_handle(st, h); assert(s0 && (uintptr_t)s0->host_ptr == 0x1040);"
+      "  ffi_leave(RT_FFI_OK);"
+      "  mt.dl_tensor.byte_offset = UINT64_MAX; h = 123;"
+      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_E_INVAL && h == 0);"
+      "  /* L4: fp_list_slice with unique=1, rows=4096, maxspan=1 (no row needs dedup) must NOT start thread pool. */"
+      "  int64_t *offs = (int64_t *)calloc(4097, sizeof(int64_t)); assert(offs != NULL);"
+      "  offs[4096] = 1;"
+      "  int64_t dummy_v[1] = {7}; uint64_t h_v = 0, h_o = 0;"
+      "  assert(alien_ml_ffi_upload(fh, RT_FFI_I64, dummy_v, 1, &h_v) == RT_FFI_OK);"
+      "  assert(alien_ml_ffi_upload(fh, RT_FFI_I64, offs, 4097, &h_o) == RT_FFI_OK);"
+      "  free(offs);"
+      "  char t_v[32], t_o[32], ec[64] = {0}, eb[256] = {0}; uint64_t out_h = 0;"
+      "  snprintf(t_v, sizeof(t_v), \"%\" PRIu64, h_v); snprintf(t_o, sizeof(t_o), \"%\" PRIu64, h_o);"
+      "  char *ltoks[6] = {\"LIST_SLICE\", t_v, t_o, \"1\", \"0\", \"1\"};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  assert(!st->pool.initialized);"
+      "  FpRpc lr = {st, false, NULL, 0, &out_h, ec, eb, sizeof(eb)};"
+      "  assert(fp_exec(&lr, ltoks, 6) && !st->pool.initialized);"
+      "  ffi_leave(RT_FFI_OK);"
+      "  double bad_cfg[16] = {0, 5.0, 1.0, 0, 0, 0, 1.0, 1e-6, 0, 0, 1.0, 0, 0, 0, 1.0, 1e-6};"
+      "  float col0[4] = {1.0f, 2.0f, 3.0f, 4.0f}; uint64_t h_cfg = 0, h_c0 = 0;"
+      "  assert(alien_ml_ffi_upload(fh, RT_FFI_F64, bad_cfg, 16, &h_cfg) == RT_FFI_OK);"
+      "  assert(alien_ml_ffi_upload_f32(fh, col0, 4, &h_c0) == RT_FFI_OK);"
+      "  char t_cfg[32], t_c0[32]; snprintf(t_cfg, sizeof(t_cfg), \"%\" PRIu64, h_cfg);"
+      "  snprintf(t_c0, sizeof(t_c0), \"%\" PRIu64, h_c0);"
+      "  char *toks[4] = {\"DENSE_TRANSFORM\", t_cfg, t_c0, \"99999999\"};"
+      "  assert(ffi_enter(fh, false, &st) == RT_FFI_OK);"
+      "  FpRpc rpc = {st, false, NULL, 0, &out_h, ec, eb, sizeof(eb)};"
+      "  assert(!fp_exec(&rpc, toks, 4) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  char *big = (char *)malloc(4u * 1024u * 1024u + 1u); assert(big != NULL);"
+      "  memset(big, 'A', 4u * 1024u * 1024u); big[4u * 1024u * 1024u] = '\\0';"
+      "  assert(!fp_verb(big)); free(big);"
+      "  st->poisoned = true; ffi_leave(RT_FFI_OK);"
+      "  h = 777; assert(alien_ml_dlpack_wrap_cuda(fh, DT_F32, 0x1000, 4, &h) == RT_FFI_E_POISONED && h == 0);"
+      "  mt.dl_tensor.byte_offset = 0; h = 777;"
+      "  assert(alien_ml_dlpack_from_dlpack(fh, &mt, 0, &h) == RT_FFI_E_POISONED && h == 0);"
+      "  int32_t kid = 99;"
+      "  assert(alien_ml_dlpack_load_ptx(fh, \"k\", 1, 1, 1, 0, \"p\", 1, &kid) == RT_FFI_E_POISONED && kid == 0);"
+      "  alien_ml_ffi_destroy(fh);"
+      "}"
+      "static void test_gt_2p28_radix_and_pool(void) {"
+      "  const int64_t big_n = (1LL << 28) + 8LL;"
+      "  size_t rsz = (size_t)big_n * sizeof(uint64_t), psz = (size_t)(big_n + 9) * sizeof(uint64_t);"
+      "  uint64_t *rl_m = (uint64_t *)mmap(NULL, rsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);"
+      "  uint64_t *pk_m = (uint64_t *)mmap(NULL, psz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);"
+      "  if (rl_m != MAP_FAILED && pk_m != MAP_FAILED) {"
+      "    int64_t bg = (1LL << 28), en = big_n;"
+      "    uint64_t vals[8] = {10, 20, 30, 40, 50, 60, 70, 80};"
+      "    for (int64_t i = bg; i < en; ++i) rl_m[i] = 1;"
+      "    assert(w7fp_slice_pack_range((const uint8_t *)rl_m, (int64_t)rsz, (const uint8_t *)vals, (int64_t)sizeof(vals),"
+      "                                 (uint8_t *)pk_m, (int64_t)psz, big_n, bg, en, 0, 0, 8) == 1);"
+      "    for (int64_t k = 0; k < 8; ++k) assert(pk_m[bg + 1 + k] == (uint64_t)(k + 1));"
+      "    munmap(rl_m, rsz); munmap(pk_m, psz);"
+      "  }"
+      "  float *in_f = (float *)malloc(4096 * sizeof(float)), *tmp = (float *)malloc(4096 * sizeof(float)), *scr = (float *)malloc(4096 * sizeof(float));"
+      "  uint64_t hist[4 * 256]; assert(in_f && tmp && scr);"
+      "  for (int i = 0; i < 4096; ++i) in_f[i] = (i % 97 == 0) ? NAN : ((i % 89 == 0) ? INFINITY : ((float)(i - 2048) * 0.25f));"
+      "  in_f[1] = -0.0f; in_f[2] = 1e-42f; in_f[3] = -1e-42f;"
+      "  assert(w7fp_quantiles_extract((const uint8_t *)in_f, 4096 * 4, (uint8_t *)tmp, 4096 * 4, (uint8_t *)scr, 4096 * 4, (uint8_t *)hist, sizeof(hist), 4096, 1, 0) == 0);"
+      "  int64_t mq = w7fp_quantiles_extract((const uint8_t *)in_f, 4096 * 4, (uint8_t *)tmp, 4096 * 4, (uint8_t *)scr, 4096 * 4, (uint8_t *)hist, sizeof(hist), 4096, 16, 0);"
+      "  assert(mq == 15); for (int64_t i = 1; i < mq; ++i) assert(tmp[i - 1] < tmp[i]);"
+      "  free(in_f); free(tmp); free(scr);"
+      "  CudaPoolEntry *pe = (CudaPoolEntry *)calloc(20480, sizeof(CudaPoolEntry));"
+      "  uint64_t *evp = (uint64_t *)calloc(20480, sizeof(uint64_t)), meta[2] = {0, 0}; assert(pe && evp);"
+      "  uint64_t tot_b = 0;"
+      "  for (int i = 0; i < 20480; ++i) { pe[i].alloc_bytes = (size_t)((i % 512) + 1) * 4096u; pe[i].dev_ptr = (CUdeviceptr)(0x10000 + (uint64_t)i * 256u); tot_b += pe[i].alloc_bytes; }"
+      "  int64_t ne = w7dl_pool_evict_to_cap(pe, (int64_t)(20480 * sizeof(CudaPoolEntry)), 20480, (int64_t)tot_b, (int64_t)(tot_b / 2u), 0, evp, (int64_t)(20480 * 8), meta, 16);"
+      "  assert(ne > 0 && meta[1] <= tot_b / 2u);"
+      "  int64_t ne2 = w7dl_pool_evict_to_cap(pe, (int64_t)(20480 * sizeof(CudaPoolEntry)), (int64_t)meta[0], (int64_t)meta[1], 0, 0, evp, (int64_t)(20480 * 8), meta, 16);"
+      "  assert(ne2 > 0 && meta[0] == 0 && meta[1] == 0);"
+      "  free(pe); free(evp);"
+      "}"
+      "int main(void) {"
+      "  test_c2_cg_patch_policy();"
+      "  test_h1_hardware_fp_parity();"
+      "  test_m3_and_l4_parity();"
+      "  test_gt_2p28_radix_and_pool();"
+      "  puts(\"W7_UBSAN_RUNTIME_OK\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Returns true iff path/name refers to one of the 3 Wave 7-DLPack-FeatPrep leaf objects.
+(def- w7-dlpack-feat-obj-p ((s str)) -> bool
+  (or (s/contains s "rt_w7_dlpack_leaves.o")
+      (s/contains s "rt_w7_featprep_leaves.o")
+      (s/contains s "rt_w7_interact_leaves.o")))
+
+;; Filters overlay flags down to non-W7-DLPack object paths so freshly-built Gate 2 W7 objects link with zero duplicates.
+(def- keep-non-w7-objs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (keep-non-w7-objs (cdr xs)
+                        (if (and (not (s/starts-with x "-D")) (not (w7-dlpack-feat-obj-p x)))
+                          (cons x acc) acc)))))
+
+;; Collects prebuilt non-W7-DLPack *_leaves.o paths under ext/ml/build when available.
+(def- collect-prebuilt-non-w7 ((names (list str)) (acc (list str))) -> (list str)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (collect-prebuilt-non-w7 (cdr names)
+                               (if (and (s/contains nm "_leaves") (s/ends-with nm ".o")
+                                        (not (superseded-w3a? nm)) (not (w7-dlpack-feat-obj-p nm)))
+                                 (cons (sh/path-join "ext/ml/build" nm) acc) acc)))))
+
+;; Resolves non-W7-DLPack leaf objects for Gate 4: reuses ext/ml/build/*_leaves.o when built, else builds into tmp.
+(def- resolve-gate4-deps! ((tmp str)) -> (list str) (!fs !fs-ro !exec)
+  (if (and (sh/file-p "ext/ml/build/rt_st_bulkio_leaves.o")
+           (sh/file-p "ext/ml/build/rt_dlpack_leaves.o")
+           (sh/file-p "ext/ml/build/rt_dw_stream_leaves.o")
+           (sh/file-p "ext/ml/build/rt_w4e_cuda_ops_leaves.o")
+           (sh/file-p "ext/ml/build/rt_w8e_io_ckpt_leaves_c.o")
+           (sh/file-p "ext/ml/build/rt_w10a_plan_p2_leaves_a.o")
+           (sh/file-p "ext/ml/build/rt_w10a_plan_p2_leaves_b.o")
+           (sh/file-p "ext/ml/build/rt_w10a_plan_p2_leaves_c.o")
+           (sh/file-p "ext/ml/build/rt_w10b_path_cluster_leaves_a.o")
+           (sh/file-p "ext/ml/build/rt_w10b_path_cluster_leaves_b.o")
+           (sh/file-p "ext/ml/build/rt_w10b_path_cluster_leaves_c.o")
+           (sh/file-p "ext/ml/build/rt_w10c_cuda_attn_opt_leaves_a.o")
+           (sh/file-p "ext/ml/build/rt_w10c_cuda_attn_opt_leaves_b.o")
+           (sh/file-p "ext/ml/build/rt_w10c_cuda_attn_opt_leaves_c.o")
+           (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_a.o")
+           (sh/file-p "ext/ml/build/rt_w10d_cuda_shampoo_cg_leaves_b.o")
+           (sh/file-p "ext/ml/build/rt_c9e_leaves.o")
+           (sh/file-p "ext/ml/build/rt_lib_ffi_leaves.o")
+           (sh/file-p "ext/ml/build/rt_c8b_conv1d_leaves.o")
+           (sh/file-p "ext/ml/build/rt_c8b_tts_leaves.o")
+           (sh/file-p "ext/ml/build/rt_c8b_audio_omni_leaves.o"))
+    (collect-prebuilt-non-w7 (s/sort-strings (sys-readdir "ext/ml/build")) nil)
+    (let* ((ar (find-tool "alien-run"))
+           (al (find-tool "alien"))
+           (r-rt (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                    "--repo" "." "--alien" al "--out-dir" tmp) ""))
+           (_c3 (chk! (cat "build rt_lib leaves for Gate 4: " (at r-rt 2)) (fx= (at r-rt 0) 0)))
+           (ov (rb/emit-ptx-overlays-into "." tmp "w2+w4"))
+           (_c4 (chk! (cat "build w2+w4 leaves for Gate 4: " (str (cdr ov))) (eq (car ov) 'ok))))
+      (append (list (sh/path-join tmp "rt_dlpack_leaves.o") (sh/path-join tmp "rt_dw_stream_leaves.o"))
+              (keep-non-w7-objs (cdr ov) nil)))))
+
+;; Verifies every ParallelResult vector returned by sh/run-parallel exited with status 0.
+(def- check-par-results! ((res (list (vec any)))) -> bool
+  (if (null res)
+    t
+    (let ((r (car res)))
+      (chk! (cat "parallel compile job " (str (at r 0)) " failed rc=" (str (at r 1)) ": " (str (at r 3)))
+            (fx= (at r 1) 0))
+      (check-par-results! (cdr res)))))
+
+;; Gate 4 + Gate 2c: runs production -O2 & -O2 -march=native liveness builds AND Clang trapping UBSan
+;; builds (alien_ml_rt.c + live w7_ubsan_rt including alien_ml_rt_lib.c) concurrently via sh/run-parallel.
+(def- test-gate4-liveness-and-ubsan! ((cc str) (tmp str) (w7-objs (list str))) -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((cl (sh/which "clang"))
+         (w7-all (append (want-dl-syms) (append (want-fp-syms) (want-in-syms))))
+         (w5-all (want-w5-dlp-syms))
+         (x64 (x86-64-linux-p))
+         (prod-defs (list "-std=c11" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
+                          "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                          "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                          "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                          "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                          "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
+                          "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                          "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                          "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
+                          "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                          "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                          "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
+                          "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                          "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+                          "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
+                          "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                          "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-DALIEN_ML_NO_GEN_MSL=1"
+                          "-I." "-Iext/ml" "-fPIC"))
+         (o2-obj (sh/path-join tmp "prod_lib_o2.o"))
+         (nat-obj (sh/path-join tmp "prod_lib_nat.o"))
+         (live-cc (if (stringp cl) (str cl) cc))
+         (j-o2 (vec "prod_o2" (append (list live-cc "-O2") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" o2-obj)) nil nil nil))
+         (j-nat (vec "prod_nat" (append (list live-cc "-O2" "-march=native") prod-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" nat-obj)) nil nil nil))
+         (base-jobs (if x64 (list j-o2 j-nat) (list j-o2)))
+         (dep-objs (if (stringp cl) (resolve-gate4-deps! tmp) nil))
+         (usrc (sh/path-join tmp "w7_ubsan_rt.c"))
+         (ubin (sh/path-join tmp "w7_ubsan_rt"))
+         (rt-o (sh/path-join tmp "ubsan_rt.o"))
+         (_w (if (stringp cl) (write-file usrc (cat (gate4-ubsan-c-src-a) "\n" (gate4-ubsan-c-src-b) "\n")) nil))
+         (ubsan-defs (list "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror"
+                           "-ffp-contract=off" "-fno-fast-math"
+                           "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                           "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                           "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2D_LEAVES"
+                           "-DALIEN_ML_HAVE_W2G_LEAVES" "-DALIEN_ML_HAVE_W2E_LEAVES"
+                           "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                           "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES"
+                           "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                           "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
+                           "-DALIEN_ML_HAVE_W4B_LEAVES" "-DALIEN_ML_HAVE_W4C_LEAVES"
+                           "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                           "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                           "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES"
+                           "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                           "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                           "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                           "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES"
+                           "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES"
+                           "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES"
+                           "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-I." "-Iext/ml"))
+         (all-jobs (if (stringp cl)
+                     (append base-jobs
+                             (list (vec "ubsan_rt" (append (cons (str cl) ubsan-defs) (list "-c" "ext/ml/alien_ml_rt.c" "-o" rt-o)) nil nil nil)
+                                   (vec "ubsan_bin" (append (cons (str cl) ubsan-defs)
+                                                            (list "-DALIEN_ML_NO_GEN_MSL=1" usrc)
+                                                            dep-objs w7-objs
+                                                            (list "-o" ubin "-pthread" "-ldl" "-lm")) nil nil nil)))
+                     base-jobs))
+         (pres (sh/run-parallel 2 all-jobs)))
+    (check-par-results! pres)
+    (check-prod-liveness-obj! o2-obj "o2" w7-all w5-all)
+    (if x64 (check-prod-liveness-obj! nat-obj "o2_native" w7-all w5-all) nil)
+    (print "[PASS] Gate 2c: 35/35 live W7 + 18/18 live Wave 5 dlp_as_* exports in production alien_ml_rt_lib.o (-O2 & -O2 -march=native)")
+    (if (not (stringp cl))
+      (progn (print "[SKIP] Gate 4: clang not found") t)
+      (let ((r4 (sh/exec-cmd (list ubin) "")))
+        (chk! (cat "Clang UBSan runtime harness failed rc=" (str (at r4 0)) ": " (at r4 1) (at r4 2))
+              (and (fx= (at r4 0) 0) (s/contains (at r4 1) "W7_UBSAN_RUNTIME_OK")))
+        (print "[PASS] Gate 4: Clang trapping UBSan (-Werror) compile + runtime (H1 FE_DOWNWARD/SIGFPE/DAZ/DAZ-Quantiles/MXCSR-zero-unmasked-DE/Mode-2, C2 CG_PATCH, M3/L4, >2^28, 20480-pool, radix)")
+        t))))
+
+;; Entrypoint executing Gates 1-4 inside an isolated temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (chk! "C compiler required" (stringp cc))
+    (sh/with-temp-dir "alien_w7_dlpack_feat_"
+      (lambda (tmp)
+        (test-gate1-fail-closed! (str cc) tmp)
+        (let ((objs (test-gate2-dual-target! tmp)))
+          (test-gate3-cabi-and-valgrind! (str cc) tmp objs)
+          (test-gate4-liveness-and-ubsan! (str cc) tmp objs)
+          (print "M18_W7_DLPACK_FEAT_FS_OK")
+          0)))))

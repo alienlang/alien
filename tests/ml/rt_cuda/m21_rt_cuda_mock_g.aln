@@ -1,0 +1,501 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_mock_g.aln
+;;; Part G of the Pure-Alien mock-CUDA rt_lib suite: exact port of st_multi_session_ext_ownership_cuda. Multi-session XFORM hot
+;;; kernels, SCALE8 / CKPT_ASYNC survival across unrelated teardown, and the whitebox per-session module / AWQ scratch /
+;;; SV_W4_MODE polarity / owner-guarded singleton (g_ep8t, g_nccl_pack, g_kvx) / poisoned-teardown quarantine pins.
+
+(module m21_rt_cuda_mock_g
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (export ext-ownership-cuda!)
+
+  ;; Whitebox scratch shared by the m1 / m2 checks: error code, error text and reply payload buffers.
+  (struct ExtWb (r1 int) (r2 int) (ec int) (eb int) (pay int))
+
+  ;; Builds the scratch for sessions r1 / r2.
+  (def- wb-new ((r1 int) (r2 int)) -> ExtWb (!io !ffi)
+    (make-extwb r1 r2 (alloc! 1 64 "ec") (alloc! 1 256 "eb") (alloc! 1 256 "pay")))
+
+  ;; Clears ec and pay.
+  (def- clr! ((w ExtWb)) -> any !ffi (progn (ffi-write-u8 (extwb-ec w) 0 0) (ffi-write-u8 (extwb-pay w) 0 0)))
+
+  ;; ec as a string.
+  (def- ec ((w ExtWb)) -> str !ffi (cs (extwb-ec w) 64))
+
+  ;; pay as a string.
+  (def- pay ((w ExtWb)) -> str !ffi (cs (extwb-pay w) 256))
+
+  ;; Calls a bool (*)(RtState *, char *, char *, size_t) internal by name.
+  (def- ens ((w ExtWb) (fname str) (rt int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> u8) (cfn fname) rt (extwb-ec w) (extwb-eb w) 256) 0)))
+
+  ;; Names of the 11 per-session model engine ensure functions, in the C selftest's order.
+  (def- engine-fns () -> (list str)
+    (list "rt_q3ep_ensure_module" "rt_q3vl_ensure_module" "rt_ds_ensure_module" "rt_km_ensure_module" "rt_l4_ensure_module"
+          "rt_mx_ensure_module" "rt_mw_ensure_module" "rt_wh_ensure_module" "rt_tts_ensure_module" "rt_omni_ensure_module"
+          "rt_ot_ensure_module"))
+
+  ;; Runs the ensure functions in order, stopping at the first failure (C && short-circuit).
+  (def- ens-all ((w ExtWb) (fns (list str)) (rt int)) -> bool (!io !ffi)
+    (cond ((null fns) t) ((ens w (car fns) rt) (ens-all w (cdr fns) rt)) (t nil)))
+
+  ;; rt_awq_ensure_buf(rt, &rt-><buf>, &rt-><alloc>, need) for the RtState fields buf / alloc.
+  (def- awq ((rt int) (buf str) (alloc str) (need i64)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64) -> u8) (cfn "rt_awq_ensure_buf") rt (faddr rt buf) (faddr rt alloc) need) 0)))
+
+  ;; Binds rt's own context on this thread through rt->cu.cuCtxSetCurrent (no-op when either is NULL).
+  (def- bind-own! ((rt int)) -> any (!io !ffi)
+    (let ((f (sth rt "cu.cuCtxSetCurrent")) (c (sth rt "cu.ctx"))) (if (or (= f 0) (= c 0)) nil (call-ctx-set f c))))
+
+  ;; XFORM_SWIGLU_FWD on session st for request id req over (g u y).
+  (def- swiglu? ((st int) (rb int) (req i64) (hs (list int))) -> bool (!io !ffi)
+    (rpc-ok? st (cat "V1 " (str req) " XFORM_SWIGLU_FWD " (str (nth 0 hs)) " " (str (nth 1 hs)) " " (str (nth 2 hs)) " 1 16 16") rb))
+
+  ;; Uploads 3 copies of buf (16 floats) into st; returns the handles or nil when any upload fails.
+  (def- up3 ((st int) (buf int)) -> (? (list int)) (!io !ffi)
+    (let ((a (ffi-upload-f32 st buf 16)) (b (ffi-upload-f32 st buf 16)) (c (ffi-upload-f32 st buf 16)))
+      (if (and (= (car a) 0) (= (car b) 0) (= (car c) 0)) (list (cdr a) (cdr b) (cdr c)) nil)))
+
+  ;; 1. Multi-session XFORM_SWIGLU_FWD (rt_xf_hot_cache -> per-session st->cu.xform_hot_fn) across concurrent sessions and destroy.
+  (def- ext-xform! ((rb int)) -> bool (!io !ffi)
+    (let ((x1 (ffi-gpu-create "cuda" 0 1)) (x2 (ffi-gpu-create "cuda" 0 1)))
+      (check! (and (not (= x1 0)) (not (= x2 0))) "ext-own cuda: create xform sessions x1 and x2")
+      (let* ((buf (f32-buf-new! 16 1.0 1.0 "xform buf")) (h1 (up3 x1 buf)) (h2 (up3 x2 buf))
+             (ok (and (not (null h1)) (not (null h2)) (swiglu? x1 rb 1 h1) (swiglu? x2 rb 2 h2) (swiglu? x1 rb 3 h1)
+                      (= (ffi-destroy x2) 0) (swiglu? x1 rb 4 h1))))
+        (free! buf)
+        (check! ok "ext-own cuda: XFORM_SWIGLU_FWD hot kernels isolated across concurrent sessions & destroy")
+        (ffi-destroy x1)
+        t)))
+
+  ;; True iff the RPC replied with a prefix "OK <req> <cap> " (the CKPT_ASYNC_INIT / STAT shape).
+  (def- ckpt-ok? ((st int) (line str) (rb int) (req str) (cap str)) -> bool (!io !ffi)
+    (let* ((r (rpc! st line rb)) (ts (reply-toks (cdr r))))
+      (and (= (car r) 0) (fx> (length ts) 3) (equal (nth 0 ts) "OK") (equal (nth 1 ts) req) (equal (nth 2 ts) cap))))
+
+  ;; 2. Multi-session SCALE8_PREPARE + CKPT_ASYNC_INIT surviving unrelated CPU and CUDA session teardown.
+  (def- ext-scale8-ackpt! ((rb int)) -> bool (!io !ffi)
+    (let ((s1 (ffi-gpu-create "cuda" 0 1)))
+      (check! (not (= s1 0)) "ext-own cuda: create scale8/ackpt session s1")
+      (let* ((ok0 (and (rpc-ok? s1 "V1 1 SCALE8_PREPARE" rb) (ckpt-ok? s1 "V1 2 CKPT_ASYNC_INIT 4096" rb "2" "4096")))
+             (scpu (ffi-gpu-create "cpu" -1 1))
+             (ok1 (and ok0 (not (= scpu 0)) (= (ffi-destroy scpu) 0)))
+             (s2 (ffi-gpu-create "cuda" 0 1))
+             (ok2 (and ok1 (not (= s2 0)) (rpc-ok? s2 "V1 1 SCALE8_PREPARE" rb) (ckpt-ok? s2 "V1 2 CKPT_ASYNC_INIT 8192" rb "2" "8192")
+                       (= (ffi-destroy s2) 0))))
+        (wb-lock)
+        (let* ((r1 (wb-find-rt s1)) (m1 (if (= r1 0) 0 (sth r1 "scale8_state"))) (a1 (if (= r1 0) 0 (sth r1 "ackpt_state")))
+               (ok3 (and ok2 (not (= m1 0)) (not (= (fptr m1 "RtScale8Mod.mod") 0)) (= (fptr m1 "RtScale8Mod.ctx") (sth r1 "cu.ctx"))
+                         (not (= a1 0)) (not (= (fget a1 "RtAsyncCkptState.cuda_ready") 0))
+                         (not (= (fptr a1 "RtAsyncCkptState.copy_stream") 0)) (= (fget a1 "RtAsyncCkptState.pinned_cap") 4096))))
+          (wb-unlock)
+          (check! (and ok3 (ckpt-ok? s1 "V1 3 CKPT_ASYNC_STAT" rb "3" "4096"))
+                  "ext-own cuda: SCALE8_PREPARE & CKPT_ASYNC_INIT survive unrelated CPU/CUDA destroy with 0 leaks")
+          (check! (= (ffi-destroy s1) 0) "ext-own cuda: destroy s1 cleanly")))))
+
+  ;; Loads sv + scale8 + AWQ (qw, xperm) + 11 engines on rt; returns #(sv sc awq eng).
+  (def- load-modules ((w ExtWb) (rt int)) -> (vec bool) (!io !ffi)
+    (bind-own! rt)
+    (let* ((sv (ens w "rt_sv_ensure_module" rt)) (sc (ens w "rt_scale8_ensure_mod" rt))
+           (aw (and (awq rt "RtState.cu.awq_qw_buf" "RtState.cu.awq_qw_alloc" 256) (awq rt "RtState.cu.awq_xperm_buf" "RtState.cu.awq_xperm_alloc" 256))) (eng (ens-all w (engine-fns) rt)))
+      (vec sv sc aw eng)))
+
+  ;; Second ensure on all 13 loaded modules hits the fast path with 0 extra module loads.
+  (def- fast-path? ((w ExtWb) (rt int)) -> bool (!io !ffi)
+    (gptr! "g_c6b_ext_orig_mod_load" (sth rt "cu.cuModuleLoadDataEx"))
+    (gi! "g_c6b_ext_mod_loads" 0)
+    (fptr! rt "RtState.cu.cuModuleLoadDataEx" (hk "ext_count_mod_load"))
+    (let ((ok (and (ens w "rt_sv_ensure_module" rt) (ens w "rt_scale8_ensure_mod" rt) (ens-all w (engine-fns) rt)
+                   (= (gi "g_c6b_ext_mod_loads") 0))))
+      (fptr! rt "RtState.cu.cuModuleLoadDataEx" (gptr "g_c6b_ext_orig_mod_load"))
+      ok))
+
+  ;; rt_sv_w4_use_tc(rt, M, 4096, 4).
+  (def- use-tc? ((rt int) (m i64)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr u32 u32 u32) -> u8) (cfn "rt_sv_w4_use_tc") rt m 4096 4) 0)))
+
+  ;; Generic `int (*)(RtState *, verb, toks, ntoks, pay, 256, ec, eb, 256)` try-dispatch by name with token list ts.
+  (def- disp ((w ExtWb) (fname str) (rt int) (verb str) (ts (list str))) -> i64 (!io !ffi)
+    (let* ((tk (toks-new ts))
+           (r (call-c-fn (c-fn (c-ptr c-str c-ptr i32 c-ptr u64 c-ptr c-ptr u64) -> i32) (cfn fname) rt verb tk (length ts)
+                         (extwb-pay w) 256 (extwb-ec w) (extwb-eb w) 256)))
+      (free! tk)
+      r))
+
+  ;; SV_W4_MODE dispatch of mode md (request id req) on r1.
+  (def- sv-mode ((w ExtWb) (req str) (md str)) -> bool (!io !ffi)
+    (= (disp w "rt_cuda_serve_try_dispatch" (extwb-r1 w) "SV_W4_MODE" (list "V1" req "SV_W4_MODE" md)) 1))
+
+  ;; Serve ext: per-session sv_mod plus real SV_W4_MODE polarity across all 5 modes.
+  (def- sv-polarity? ((w ExtWb) (mods (vec bool)) (mods2 (vec bool))) -> bool (!io !ffi)
+    (let ((r1 (extwb-r1 w)) (r2 (extwb-r2 w)))
+      (and (at mods 0) (at mods2 0) (at mods 1) (at mods2 1)
+           (not (= (sth r1 "cu.sv_mod") 0)) (not (= (sth r2 "cu.sv_mod") 0)) (not (= (sth r1 "cu.sv_mod") (sth r2 "cu.sv_mod")))
+           (not (stb r1 "cu.sv_gemv_off")) (not (stb r1 "cu.sv_tc_off")) (not (stb r1 "cu.sv_tc_all")) (use-tc? r1 256) (not (use-tc? r1 64))
+           (sv-mode w "1" "l3") (stb r1 "cu.sv_gemv_off") (not (stb r2 "cu.sv_gemv_off"))
+           (sv-mode w "2" "gemv") (not (stb r1 "cu.sv_gemv_off"))
+           (sv-mode w "3" "slice") (stb r1 "cu.sv_tc_off") (not (stb r1 "cu.sv_tc_all")) (not (use-tc? r1 256)) (use-tc? r2 256)
+           (sv-mode w "4" "tcall") (stb r1 "cu.sv_tc_all") (use-tc? r1 64) (not (use-tc? r2 64))
+           (sv-mode w "5" "tc") (not (stb r1 "cu.sv_tc_off")) (not (stb r1 "cu.sv_tc_all")) (use-tc? r1 256) (not (use-tc? r1 64)))))
+
+  ;; Per-session state slot names compared between r1 and r2 (scale8 + the 11 engines).
+  (def- state-slots () -> (list str)
+    (list "RtState.scale8_state" "RtState.q3ep_state" "RtState.q3vl_state" "RtState.ds_state" "RtState.km_state" "RtState.l4_state"
+          "RtState.mx_state" "RtState.mw_state" "RtState.wh_state" "RtState.tts_state" "RtState.omni_state" "RtState.ot_state"))
+
+  ;; True iff every named state slot differs between r1 and r2.
+  (def- slots-distinct? ((r1 int) (r2 int) (ns (list str))) -> bool (!io !ffi)
+    (cond ((null ns) t) ((= (fptr r1 (car ns)) (fptr r2 (car ns))) nil) (t (slots-distinct? r1 r2 (cdr ns)))))
+
+  ;; Installs the unload / free counting hooks on r1 and r2 (originals taken from r1) and zeroes the counters.
+  (def- count-hooks! ((r1 int) (r2 int)) -> any (!io !ffi)
+    (gptr! "g_c6b_ext_orig_mod_unload" (sth r1 "cu.cuModuleUnload"))
+    (gptr! "g_c6b_ext_orig_mem_free" (sth r1 "cu.cuMemFree_v2"))
+    (gi! "g_c6b_ext_mod_unloads" 0)
+    (gi! "g_c6b_ext_mem_frees" 0)
+    (fptr! r1 "RtState.cu.cuModuleUnload" (hk "ext_count_mod_unload"))
+    (fptr! r2 "RtState.cu.cuModuleUnload" (hk "ext_count_mod_unload"))
+    (fptr! r1 "RtState.cu.cuMemFree_v2" (hk "ext_count_mem_free"))
+    (fptr! r2 "RtState.cu.cuMemFree_v2" (hk "ext_count_mem_free")))
+
+  ;; Copies the n-byte global at addr into a fresh heap block and zeroes it; returns the saved copy.
+  (def- save-zero! ((addr int) (n i64)) -> int (!io !ffi)
+    (let ((c (alloc! 1 n "saved global")))
+      (copy! c addr n)
+      (zero! addr n)
+      c))
+
+  ;; Restores the n-byte global at addr from saved and frees the copy.
+  (def- restore! ((addr int) (n i64) (saved int)) -> any (!io !ffi)
+    (copy! addr saved n)
+    (free! saved))
+
+  ;; Unloads counter.
+  (def- unloads () -> i64 (!io !ffi) (gi "g_c6b_ext_mod_unloads"))
+
+  ;; A. Real g_ep8t production lifecycle and unowned / owner / foreign dispatch and teardown checks.
+  (def- ep8t-ok? ((w ExtWb)) -> bool (!io !ffi)
+    (let* ((r1 (extwb-r1 w)) (r2 (extwb-r2 w)) (cs0 (list "V1" "1" "EP8T_COMM_STATS" "0")))
+      (clr! w)
+      (and (= (disp w "rt_cuda_ep8t_try_dispatch" r2 "EP8T_COMM_STATS" cs0) 1) (equal (ec w) "") (equal (pay w) "0.000000 0 0")
+           (= (fptr (gaddr "g_ep8t") "g_ep8t.owner") 0)
+           (progn (bind-own! r1) t)
+           (ens w "rt_ep8t_ensure_module" r1) (= (fptr (gaddr "g_ep8t") "g_ep8t.owner") r1)
+           (not (= (fptr (gaddr "g_ep8t") "g_ep8t.mod") 0))
+           (ep8t-fast-path? w r1)
+           (let ((o (ep8t-owner-stats w r1))) (and (at o 0) (ep8t-foreign-blocked? w r1 r2 (at o 1) (at o 2)))))))
+
+  ;; A second rt_ep8t_ensure_module on the owner loads 0 modules.
+  (def- ep8t-fast-path? ((w ExtWb) (r1 int)) -> bool (!io !ffi)
+    (gi! "g_c6b_ext_mod_loads" 0)
+    (fptr! r1 "RtState.cu.cuModuleLoadDataEx" (hk "ext_count_mod_load"))
+    (let ((ok (and (ens w "rt_ep8t_ensure_module" r1) (= (gi "g_c6b_ext_mod_loads") 0))))
+      (fptr! r1 "RtState.cu.cuModuleLoadDataEx" (gptr "g_c6b_ext_orig_mod_load"))
+      ok))
+
+  ;; Owner plan 0 caches (c_local_x, c_recv) plus seeded comm stats are reported to the owner; returns #(ok p_lx p_rc).
+  (def- ep8t-owner-stats ((w ExtWb) (r1 int)) -> (vec any) (!io !ffi)
+    (let ((g (gaddr "g_ep8t"))
+          (out (alloc! 2 8 "ep8t bufs")))
+      (fset! g "g_ep8t.plans[0].valid" 1)
+      (fset! g "g_ep8t.plans[0].has_cache" 1)
+      (fset! g "g_ep8t.plans[0].has_comm_cache" 0)
+      (let ((ok (and (buf-ensure? r1 (faddr g "g_ep8t.plans[0].c_local_x") out)
+                     (buf-ensure? r1 (faddr g "g_ep8t.plans[0].c_recv") (+ out 8)))))
+        (ffi-write-f64 g (k "g_ep8t.a2a_ms") 5.5)
+        (fset! g "g_ep8t.a2a_bytes" 1234)
+        (fset! g "g_ep8t.a2a_calls" 7)
+        (clr! w)
+        (let* ((ok2 (and ok (= (disp w "rt_cuda_ep8t_try_dispatch" r1 "EP8T_COMM_STATS" (list "V1" "1" "EP8T_COMM_STATS" "0")) 1)
+                         (equal (ec w) "") (equal (pay w) "5.500000 1234 7")))
+               (v (vec ok2 (ffi-read-u64 out 0) (ffi-read-u64 out 8))))
+          (free! out)
+          v))))
+
+  ;; rt_ep8t_buf_ensure(r1, buf, 256, out).
+  (def- buf-ensure? ((rt int) (buf int) (out int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr) -> u8) (cfn "rt_ep8t_buf_ensure") rt buf 256 out) 0)))
+
+  ;; True iff a foreign-session dispatch returned -1 with ERR_BUSY (ec cleared first).
+  (def- busy? ((w ExtWb) (rt int) (verb str) (ts (list str))) -> bool (!io !ffi)
+    (clr! w)
+    (and (= (disp w "rt_cuda_ep8t_try_dispatch" rt verb ts) -1) (equal (ec w) "ERR_BUSY")))
+
+  ;; Foreign r2 dispatch / ensure / shutdown is blocked without touching the owner's state; the owner's shutdown unloads once.
+  (def- ep8t-foreign-blocked? ((w ExtWb) (r1 int) (r2 int) (lx int) (rc int)) -> bool (!io !ffi)
+    (bind-own! r2)
+    (let* ((g (gaddr "g_ep8t")) (pool (stf r2 "cu_pool_len"))
+           (ok (and (busy? w r2 "EP8T_COMM_STATS" (list "V1" "1" "EP8T_COMM_STATS" "1"))
+                    (= (fget g "g_ep8t.a2a_calls") 7) (= (fget g "g_ep8t.a2a_bytes") 1234)
+                    (busy? w r2 "EP8T_PREPARE" (list "V1" "2" "EP8T_PREPARE"))
+                    (= (fptr g "g_ep8t.plans[0].c_recv.ptr") rc) (= (stf r2 "cu_pool_len") pool)
+                    (busy? w r2 "EP8T_RELEASE_CACHES" (list "V1" "3" "EP8T_RELEASE_CACHES"))
+                    (= (fptr g "g_ep8t.plans[0].c_local_x.ptr") lx) (= (stf r2 "cu_pool_len") pool)
+                    (progn (clr! w) (not (ens w "rt_ep8t_ensure_module" r2))) (equal (ec w) "ERR_BUSY")))
+           (u0 (unloads)))
+      (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_ep8t_shutdown") r2)
+      (let ((ok2 (and ok (= (unloads) u0) (= (fptr g "g_ep8t.owner") r1) (not (= (fptr g "g_ep8t.mod") 0)))))
+        (bind-own! r1)
+        (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_ep8t_shutdown") r1)
+        (and ok2 (= (unloads) (+ u0 1)) (= (fptr g "g_ep8t.mod") 0) (= (fptr g "g_ep8t.owner") 0)))))
+
+  ;; Calls a void (*)(RtState *) / bool (*)(RtState *) nccl-pack internal by name.
+  (def- pk-void! ((fname str) (rt int)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr) -> void) (cfn fname) rt))
+  ;; Bool-returning nccl-pack internal by name.
+  (def- pk? ((fname str) (rt int)) -> bool (!io !ffi) (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn fname) rt) 0)))
+
+  ;; rt_nccl_pack_upload_cap(rt, g_nccl_pack.dev_desc, &word, 8).
+  (def- pk-upload ((rt int)) -> i64 (!io !ffi)
+    (let* ((word (cell-new! 305419896))
+           (r (call-c-fn (c-fn (c-ptr u64 c-ptr u64) -> i32) (cfn "rt_nccl_pack_upload_cap") rt
+                         (fptr (gaddr "g_nccl_pack") "g_nccl_pack.dev_desc") word 8)))
+      (free! word)
+      r))
+
+  ;; Reads g_nccl_pack field fld (a full "g_nccl_pack.<field>" bridge name).
+  (def- pkf ((fld str)) -> int (!io !ffi) (fget (gaddr "g_nccl_pack") fld))
+
+  ;; B. Real g_nccl_pack production lifecycle (success and event-create failure paths) plus the upload_cap owner check.
+  (def- nccl-pack-ok? ((w ExtWb)) -> bool (!io !ffi)
+    (let ((r1 (extwb-r1 w)) (r2 (extwb-r2 w)))
+      (bind-own! r1)
+      (pk-void! "rt_nccl_pack_init" r1)
+      (let ((ok (and (not (= (pkf "g_nccl_pack.tried") 0)) (not (= (pkf "g_nccl_pack.usable") 0)) (= (pkf "g_nccl_pack.owner") r1) (not (= (pkf "g_nccl_pack.mod") 0))
+                     (pk? "rt_nccl_pack_ensure" r1) (pk? "rt_nccl_pack_capture_ready" r1) (= (pk-upload r1) 1)
+                     (progn (bind-own! r2) t)
+                     (not (pk? "rt_nccl_pack_ensure" r2)) (not (pk? "rt_nccl_pack_capture_ready" r2)) (= (pk-upload r2) 0)))
+            (u0 (unloads)))
+        (pk-void! "rt_nccl_opt_shutdown" r2)
+        (let ((ok2 (and ok (= (unloads) u0) (= (pkf "g_nccl_pack.owner") r1) (not (= (pkf "g_nccl_pack.mod") 0)))))
+          (bind-own! r1)
+          (pk-void! "rt_nccl_opt_shutdown" r1)
+          (and ok2 (= (unloads) (+ u0 1)) (= (pkf "g_nccl_pack.mod") 0) (= (pkf "g_nccl_pack.owner") 0) (nccl-pack-fail-path? r1 r2))))))
+
+  ;; A failing cuEventCreate inside rt_nccl_pack_init still assigns the owner, so a foreign shutdown cannot reset tried.
+  (def- nccl-pack-fail-path? ((r1 int) (r2 int)) -> bool (!io !ffi)
+    (let ((orig (sth r1 "cu.cuEventCreate")))
+      (fptr! r1 "RtState.cu.cuEventCreate" (hk "ext_fail_event_create"))
+      (pk-void! "rt_nccl_pack_init" r1)
+      (fptr! r1 "RtState.cu.cuEventCreate" orig)
+      (let ((ok (and (not (= (pkf "g_nccl_pack.tried") 0)) (= (pkf "g_nccl_pack.usable") 0) (= (pkf "g_nccl_pack.owner") r1))))
+        (pk-void! "rt_nccl_opt_shutdown" r2)
+        (let ((ok2 (and ok (not (= (pkf "g_nccl_pack.tried") 0)) (= (pkf "g_nccl_pack.owner") r1))))
+          (pk-void! "rt_nccl_opt_shutdown" r1)
+          (and ok2 (= (pkf "g_nccl_pack.tried") 0) (= (pkf "g_nccl_pack.owner") 0))))))
+
+  ;; Reads g_kvx field fld (a full "g_kvx.<field>" bridge name).
+  (def- kvf ((fld str)) -> int (!io !ffi) (fget (gaddr "g_kvx") fld))
+
+  ;; LLAMA3_KV_INFO dispatch on rt (ec / pay cleared first).
+  (def- kv-info ((w ExtWb) (rt int)) -> i64 (!io !ffi)
+    (clr! w)
+    (disp w "rt_kvx_try_dispatch" rt "LLAMA3_KV_INFO" (list "V1" "4" "LLAMA3_KV_INFO")))
+
+  ;; Calls a bool (*)(RtState *, RtLlama3Model *, char **args, reply, 256, ec, eb, 256) commit internal with args {"0","0"}.
+  (def- kv-commit? ((w ExtWb) (fname str) (rt int)) -> bool (!io !ffi)
+    (let* ((args (toks-new (list "0" "0")))
+           (r (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr u64 c-ptr c-ptr u64) -> u8) (cfn fname) rt 0 args (extwb-pay w) 256
+                         (extwb-ec w) (extwb-eb w) 256)))
+      (free! args)
+      (not (= r 0))))
+
+  ;; C. g_kvx unowned and foreign-owner checks across cleanup, ensure_init, release_staging, recv_poll / recv_commit,
+  ;; mig_recv_commit and LLAMA3_KV_INFO dispatch.
+  (def- kvx-ok? ((w ExtWb)) -> bool (!io !ffi)
+    (let ((r1 (extwb-r1 w)) (r2 (extwb-r2 w)) (g (gaddr "g_kvx")))
+      (let ((ok0 (and (= (kv-info w r2) 1) (equal (ec w) "") (equal (pay w) "0 0 0 0"))))
+        (fset! g "g_kvx.ready" 1)
+        (fptr! g "g_kvx.owner" r1)
+        (fptr! g "g_kvx.ctx" (sth r1 "cu.ctx"))
+        (fptr! g "g_kvx.mod" 40961)
+        (fptr! g "g_kvx.stage_buf" 40965)
+        (fset! g "g_kvx.stage_cap" 256)
+        (fset! g "g_kvx.async_pending" 1)
+        (let ((u0 (unloads)) (f0 (gi "g_c6b_ext_mem_frees")))
+          (pk-void! "rt_kvx_cleanup" r2)
+          (pk-void! "rt_kvx_release_staging" r2)
+          (and ok0 (= (unloads) u0) (= (gi "g_c6b_ext_mem_frees") f0) (= (kvf "g_kvx.owner") r1) (not (= (kvf "g_kvx.mod") 0))
+               (= (kvf "g_kvx.stage_buf") 40965) (not (= (kvf "g_kvx.async_pending") 0))
+               (progn (clr! w) (not (ens w "rt_kvx_ensure_init" r2))) (equal (ec w) "ERR_BUSY")
+               (progn (clr! w) (not (kv-poll? w r2))) (equal (ec w) "ERR_BUSY") (not (= (kvf "g_kvx.async_pending") 0))
+               (progn (clr! w) (not (kv-commit? w "rt_kvx_recv_commit" r2))) (equal (ec w) "ERR_BUSY") (not (= (kvf "g_kvx.async_pending") 0))
+               (progn (clr! w) (not (kv-commit? w "rt_mig_recv_commit" r2))) (equal (ec w) "ERR_BUSY") (not (= (kvf "g_kvx.async_pending") 0))
+               (= (kv-info w r2) -1) (equal (ec w) "ERR_BUSY"))))))
+
+  ;; rt_kvx_recv_poll(rt, pay, 256, ec, eb, 256).
+  (def- kv-poll? ((w ExtWb) (rt int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr c-ptr u64 c-ptr c-ptr u64) -> u8) (cfn "rt_kvx_recv_poll") rt (extwb-pay w) 256 (extwb-ec w)
+                       (extwb-eb w) 256) 0)))
+
+  ;; Copies 16 bytes of the sm_arch string field.
+  (def- arch-save ((rt int)) -> int (!io !ffi)
+    (let ((c (alloc! 1 16 "sm_arch"))) (copy! c (faddr rt "RtState.sm_arch") 16) c))
+
+  ;; Writes "sm_80" into the sm_arch string field.
+  (def- arch-set80! ((rt int)) -> any (!io !ffi) (write-cstr! (faddr rt "RtState.sm_arch") "sm_80"))
+
+  ;; Restores sm_arch from a saved copy.
+  (def- arch-restore! ((rt int) (c int)) -> any (!io !ffi) (progn (copy! (faddr rt "RtState.sm_arch") c 16) (free! c)))
+
+  ;; Runs the whole m1 / m2 whitebox under the FFI lock (non-mock sm_80 personality); returns the 7 verdicts plus mig_state.
+  (def- wb-core ((w ExtWb)) -> (vec bool) (!io !ffi)
+    (let* ((r1 (extwb-r1 w)) (r2 (extwb-r2 w)) (m1-mock (stf r1 "cu.is_mock")) (m2-mock (stf r2 "cu.is_mock"))
+           (a1 (arch-save r1)) (a2 (arch-save r2)))
+      (stf! r1 "cu.is_mock" 0)
+      (stf! r2 "cu.is_mock" 0)
+      (arch-set80! r1)
+      (arch-set80! r2)
+      (let* ((mods1 (load-modules w r1)) (fast (fast-path? w r1)) (mods2 (load-modules w r2))
+             (sv (sv-polarity? w mods1 mods2))
+             (aw (and (at mods1 2) (at mods2 2) (not (= (sth r1 "cu.awq_qw_buf") (sth r2 "cu.awq_qw_buf")))
+                      (not (= (sth r1 "cu.awq_xperm_buf") (sth r2 "cu.awq_xperm_buf")))))
+             (eng0 (and (at mods1 3) (at mods2 3) (slots-distinct? r1 r2 (state-slots))))
+             (mg1 (call-c-fn (c-fn (c-ptr bool) -> c-ptr) (cfn "rt_mig_state") r1 t))
+             (_m (if (= mg1 0) nil (fset! mg1 "RtMigState.pages_reclaimed" 42)))
+             (eng (and eng0 (not (= mg1 0)) (= (sth r2 "mig_state") 0)))
+             (_h (count-hooks! r1 r2))
+             (s-kvx (save-zero! (gaddr "g_kvx") (szof "g_kvx"))) (s-ep8t (save-zero! (gaddr "g_ep8t") (szof "g_ep8t")))
+             (s-pk (save-zero! (gaddr "g_nccl_pack") (szof "g_nccl_pack")))
+             (ep (ep8t-ok? w)) (pk (nccl-pack-ok? w)) (kv (kvx-ok? w)))
+        (restore! (gaddr "g_kvx") (szof "g_kvx") s-kvx)
+        (restore! (gaddr "g_ep8t") (szof "g_ep8t") s-ep8t)
+        (restore! (gaddr "g_nccl_pack") (szof "g_nccl_pack") s-pk)
+        (let ((f (sth r1 "cu.cuCtxSetCurrent"))) (if (= f 0) nil (call-ctx-set f 0)))
+        (stf! r1 "cu.is_mock" m1-mock)
+        (stf! r2 "cu.is_mock" m2-mock)
+        (arch-restore! r1 a1)
+        (arch-restore! r2 a2)
+        (vec fast sv aw eng ep pk kv))))
+
+  ;; Per-type `mod` field of each loaded engine state (sv_mod comes from RtState.cu directly).
+  (def- engine-mod-fields () -> (list (pair str str))
+    (list (cons "RtState.scale8_state" "RtScale8Mod.mod") (cons "RtState.q3ep_state" "RtQ3EpState.mod")
+          (cons "RtState.q3vl_state" "RtQ3VlState.mod") (cons "RtState.ds_state" "RtDsState.mod")
+          (cons "RtState.km_state" "RtKimiState.mod") (cons "RtState.l4_state" "RtL4State.mod")
+          (cons "RtState.mx_state" "RtMlaState.mod") (cons "RtState.mw_state" "RtMwState.mod")
+          (cons "RtState.wh_state" "RtWhisperState.mod") (cons "RtState.tts_state" "RtTtsState.mod")
+          (cons "RtState.omni_state" "RtOmniState.mod") (cons "RtState.ot_state" "RtOtState.mod")))
+
+  ;; Appends the 12 engine module handles of rp to g_c6b_ext_poison_mods starting at index i.
+  (def- add-mods! ((rp int) (fs (list (pair str str))) (i i64)) -> i64 (!io !ffi)
+    (if (null fs)
+      i
+      (progn
+        (ffi-write-u64 (gaddr "g_c6b_ext_poison_mods") (* i 8) (fptr (fptr rp (car (car fs))) (cdr (car fs))))
+        (add-mods! rp (cdr fs) (+ i 1)))))
+
+  ;; Records the 13 module handles and 4 AWQ buffers of rp and installs the quarantine-tracking unload / free hooks.
+  (def- poison-record! ((rp int)) -> any (!io !ffi)
+    (ffi-write-u64 (gaddr "g_c6b_ext_poison_mods") 0 (sth rp "cu.sv_mod"))
+    (gi! "g_c6b_ext_poison_nmods" (add-mods! rp (engine-mod-fields) 1))
+    (ffi-write-u64 (gaddr "g_c6b_ext_poison_awq") 0 (sth rp "cu.awq_qw_buf"))
+    (ffi-write-u64 (gaddr "g_c6b_ext_poison_awq") 8 (sth rp "cu.awq_qz_buf"))
+    (ffi-write-u64 (gaddr "g_c6b_ext_poison_awq") 16 (sth rp "cu.awq_sc_buf"))
+    (ffi-write-u64 (gaddr "g_c6b_ext_poison_awq") 24 (sth rp "cu.awq_xperm_buf"))
+    (gi! "g_c6b_ext_poison_nawq" 4)
+    (fptr! rp "RtState.cu.cuModuleUnload" (hk "ext_track_poison_unload"))
+    (fptr! rp "RtState.cu.cuMemFree_v2" (hk "ext_track_poison_free"))
+    (stf! rp "poisoned" 1))
+
+  ;; Calls fp(handle) for every recorded quarantined handle in [i, n) of array global g.
+  (def- reclaim-each! ((fp int) (g str) (i i64) (n i64)) -> any (!io !ffi)
+    (if (or (>= i n) (= fp 0))
+      nil
+      (let ((h (ffi-read-u64 (gaddr g) (* i 8))))
+        (if (= h 0) nil (call-c-fn (c-fn (u64) -> i32) fp h))
+        (reclaim-each! fp g (+ i 1) n))))
+
+  ;; D. Poisoned-session teardown quarantine pin: a poisoned destroy unloads none of the 13 engine / sv modules and frees none
+  ;; of the 4 AWQ buffers; the handles are then reclaimed while m1 keeps the mock driver mapped.
+  (def- poison-quarantine? ((w ExtWb) (m1 int)) -> bool (!io !ffi)
+    (let ((mp (ffi-gpu-create "cuda" 0 1)))
+      (if (= mp 0)
+        nil
+        (progn
+          (wb-lock)
+          (let ((rp (wb-find-rt mp)))
+            (if (= rp 0)
+              (progn (wb-unlock) (ffi-destroy mp) nil)
+              (let ((saved (stf rp "cu.is_mock")))
+                (stf! rp "cu.is_mock" 0)
+                (bind-own! rp)
+                (let ((pl (load-poison-set? w rp)))
+                  (gi! "g_c6b_ext_poison_nmods" 0)
+                  (gi! "g_c6b_ext_poison_nawq" 0)
+                  (gi! "g_c6b_ext_poison_hits" 0)
+                  (if pl (poison-record! rp) nil)
+                  (let ((f (sth rp "cu.cuCtxSetCurrent"))) (if (= f 0) nil (call-ctx-set f 0)))
+                  (stf! rp "cu.is_mock" saved)
+                  (wb-unlock)
+                  (let ((ok (and pl (= (ffi-destroy mp) 0) (= (gi "g_c6b_ext_poison_nmods") 13) (= (gi "g_c6b_ext_poison_nawq") 4)
+                                 (= (gi "g_c6b_ext_poison_hits") 0))))
+                    (poison-reclaim! m1)
+                    ok)))))))))
+
+  ;; Loads sv + scale8 + 11 engines + 4 AWQ (64-byte) buffers on rp (C && short-circuit order).
+  (def- load-poison-set? ((w ExtWb) (rp int)) -> bool (!io !ffi)
+    (and (ens w "rt_sv_ensure_module" rp) (ens w "rt_scale8_ensure_mod" rp) (ens-all w (engine-fns) rp)
+         (awq rp "RtState.cu.awq_qw_buf" "RtState.cu.awq_qw_alloc" 64) (awq rp "RtState.cu.awq_qz_buf" "RtState.cu.awq_qz_alloc" 64) (awq rp "RtState.cu.awq_sc_buf" "RtState.cu.awq_sc_alloc" 64) (awq rp "RtState.cu.awq_xperm_buf" "RtState.cu.awq_xperm_alloc" 64)))
+
+  ;; Reclaims the quarantined module handles and AWQ buffers through the original driver entry points under m1's context.
+  (def- poison-reclaim! ((m1 int)) -> any (!io !ffi)
+    (wb-lock)
+    (let ((r1 (wb-find-rt m1)))
+      (if (= r1 0) nil (bind-own! r1))
+      (reclaim-each! (gptr "g_c6b_ext_orig_mod_unload") "g_c6b_ext_poison_mods" 0 (gi "g_c6b_ext_poison_nmods"))
+      (reclaim-each! (gptr "g_c6b_ext_orig_mem_free") "g_c6b_ext_poison_awq" 0 (gi "g_c6b_ext_poison_nawq"))
+      (if (= r1 0) nil (let ((f (sth r1 "cu.cuCtxSetCurrent"))) (if (= f 0) nil (call-ctx-set f 0))))
+      (wb-unlock)))
+
+  ;; m1 still owns all 13 modules, both AWQ buffers and its mig_state (pages_reclaimed 42) after m2's destroy.
+  (def- m1-intact? ((m1 int)) -> bool (!io !ffi)
+    (wb-lock)
+    (let* ((r (wb-find-rt m1)) (mg (if (= r 0) 0 (sth r "mig_state")))
+           (ok (and (not (= r 0)) (not (= (sth r "cu.sv_mod") 0)) (not (= (sth r "cu.awq_qw_buf") 0)) (not (= (sth r "cu.awq_xperm_buf") 0))
+                    (all-slots-live? r (state-slots)) (not (= mg 0)) (= (fget mg "RtMigState.pages_reclaimed") 42))))
+      (wb-unlock)
+      ok))
+
+  ;; True iff every named state slot of r is non-NULL.
+  (def- all-slots-live? ((r int) (ns (list str))) -> bool (!io !ffi)
+    (cond ((null ns) t) ((= (fptr r (car ns)) 0) nil) (t (all-slots-live? r (cdr ns)))))
+
+  ;; Destroys session h and returns #(ok unload-delta free-delta).
+  (def- destroy-delta ((h int)) -> (vec i64) (!io !ffi)
+    (let* ((u0 (unloads)) (f0 (gi "g_c6b_ext_mem_frees")) (ok (= (ffi-destroy h) 0)))
+      (vec (if ok 1 0) (- (unloads) u0) (- (gi "g_c6b_ext_mem_frees") f0))))
+
+  ;; 3. White-box per-session modules, fast paths, SV_W4_MODE polarity, AWQ scratch, owner-guarded singletons, poisoned teardown
+  ;; quarantine and exact per-session unload / free counts (13 extension modules + 1 rt_cuda_cast module = 14 per session).
+  (def- ext-whitebox! () -> bool (!io !ffi)
+    (let ((m1 (ffi-gpu-create "cuda" 0 1)) (m2 (ffi-gpu-create "cuda" 0 1)))
+      (check! (and (not (= m1 0)) (not (= m2 0))) "ext-own cuda wb: create m1 and m2")
+      (wb-lock)
+      (let ((r1 (wb-find-rt m1)) (r2 (wb-find-rt m2)))
+        (if (or (= r1 0) (= r2 0)) (progn (wb-unlock) (check! nil "ext-own cuda wb: failed to resolve r1/r2")) nil)
+        (let* ((w (wb-new r1 r2)) (v (wb-core w)))
+          (wb-unlock)
+          (let* ((pq (poison-quarantine? w m1))
+                 (u-cpu (unloads)) (scpu (ffi-gpu-create "cpu" -1 1))
+                 (cpu-ok (and (not (= scpu 0)) (= (ffi-destroy scpu) 0) (= (unloads) u-cpu)))
+                 (d2 (destroy-delta m2)) (intact (m1-intact? m1)) (d1 (destroy-delta m1)))
+            (check! (at v 0) "ext-own cuda wb: second ensure on all 13 modules hits fast path (0 reloads)")
+            (check! (at v 1) "ext-own cuda wb: rt_sv_ensure_module per-session sv_mod & SV_W4_MODE polarity")
+            (check! (at v 2) "ext-own cuda wb: AWQ scratch per-session device buffers")
+            (check! (at v 3) "ext-own cuda wb: all 11 model modules, scale8 & mig_state per-session")
+            (check! (at v 4) "ext-own cuda wb: real g_ep8t owner lifecycle & foreign dispatch/teardown blocked")
+            (check! (at v 5) "ext-own cuda wb: real g_nccl_pack owner lifecycle (ok/fail) & upload_cap blocked")
+            (check! (at v 6) "ext-own cuda wb: g_kvx foreign cleanup/staging/poll/commit/info blocked")
+            (check! pq "ext-own cuda wb: poisoned teardown quarantines all 13 engine modules & 4 AWQ bufs")
+            (check! (and cpu-ok (= (at d2 0) 1) intact (= (at d1 0) 1) (= (at d2 1) 14) (= (at d1 1) 14) (= (at d2 2) 2) (>= (at d1 2) 2))
+                    "ext-own cuda wb: exact per-session unload and AWQ free counts with 0 leaks")
+            (free! (extwb-ec w))
+            (free! (extwb-eb w))
+            (free! (extwb-pay w))
+            t)))))
+
+  ;; Exact port of st_multi_session_ext_ownership_cuda (sections 1..3).
+  (def ext-ownership-cuda! () -> bool (!io !ffi)
+    (let ((rb (rb-new)))
+      (ext-xform! rb)
+      (ext-scale8-ackpt! rb)
+      (ext-whitebox!))))

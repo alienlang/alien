@@ -1,0 +1,92 @@
+;;; tests/ml/ffi/shared_callers/m14_qdecode_ffi_leak_cabi_test.aln -- Pure-Alien C-ABI regression verifying that
+;;; GGUF QGEMM activation scratch is session-owned (freed by alien_ml_ffi_destroy, not leaked
+;;; when a short-lived pthread exits under LeakSanitizer).
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c qd-rpc-thread "qd_rpc_on_worker_thread" ((st c-ptr) (cmd c-str) (out c-ptr) (ocap u64)) -> i32)
+
+;; Fail-closed assertion helper.
+(def- check! ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "FAIL m14_qdecode_ffi_leak: " msg)) (error msg))))
+
+;; Checked calloc wrapper failing closed on OOM.
+(def- alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-calloc n sz)))
+    (check! (not (= p 0)) (cat "calloc " what))
+    p))
+
+;; Fills weight buffer w[0..1024) with deterministic f32 test values.
+(def- fill-w! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((v (f64* (f64 (fx- (fxmod (fx* i 37) 23) 11)) 0.03)))
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits v))
+      (fill-w! p (fx+ i 1) n))))
+
+;; Fills activation buffer x[0..64) with deterministic f32 test values.
+(def- fill-x! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let* ((v (f64* (f64 (fx- (fxmod (fx* i 11) 17) 8)) 0.1)))
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits v))
+      (fill-x! p (fx+ i 1) n))))
+
+;; Runs cmd on the calling thread and returns the handle from "OK <id> <h>", or 0 on error.
+(def- rpc-handle! ((st int) (cmd str) (ob int) (olen int)) -> int (!io !ffi)
+  (let* ((n (len cmd))
+         (cb (alloc! (fx+ n 1) 1 "cmd")))
+    (ffi-write-bytes cb n cmd)
+    (let ((rc (ffi-rpc st cb n ob 511 olen)))
+      (c-free cb)
+      (if (not (fx= rc 0))
+        0
+        (let* ((on (ffi-read-i64-fx olen 0))
+               (cap (if (fx< on 511) on 511))
+               (resp (if (fx> cap 0) (ffi-read-str ob cap) "")))
+          (if (not (s/starts-with resp "OK "))
+            0
+            (let ((sp (string-find resp " " 3)))
+              (if (fx< sp 0)
+                0
+                (let* ((tail (s/trim (sub resp (fx+ sp 1) (len resp))))
+                       (sp2 (string-find tail " " 0))
+                       (tok (if (fx>= sp2 0) (sub tail 0 sp2) tail))
+                       (v (s/parse-int-strict tok)))
+                  (if (null v) 0 v))))))))))
+
+;; Exercises one cross-thread QGEMM ggml_q8_0 RPC and destroys the session cleanly.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let ((st (ffi-create "cpu" 2)))
+    (check! (not (= st 0)) "alien_ml_ffi_create")
+    (let ((w (alloc! 1024 4 "w"))
+          (x (alloc! 64 4 "x"))
+          (hs (alloc! 2 8 "hs"))
+          (ob (alloc! 512 1 "ob"))
+          (olen (alloc! 1 8 "olen")))
+      (fill-w! w 0 1024)
+      (fill-x! x 0 64)
+      (check! (and (fx= (ffi-upload st 0 w 1024 hs) 0)
+                   (fx= (ffi-upload st 0 x 64 (+ hs 8)) 0))
+              "upload w and x")
+      (let* ((hw (ffi-read-u64 hs 0))
+             (hx (ffi-read-u64 hs 8))
+             (raw (rpc-handle! st (cat "V1 1 QD_QUANTIZE ggml_q8_0 " (str hw) " 16 64") ob olen))
+             (qw (rpc-handle! st (cat "V1 2 QD_PACK_W ggml_q8_0 " (str raw) " 16 64 0") ob olen))
+             (qs (rpc-handle! st (cat "V1 3 QD_PACK_S ggml_q8_0 " (str raw) " 16 64 0") ob olen)))
+        (check! (and (not (= raw 0)) (not (= qw 0)) (not (= qs 0))) "quantize and pack handles")
+        (let* ((qcmd (cat "V1 4 QGEMM ggml_q8_0 " (str hx) " " (str qw) " " (str qs) " 1 16 64"))
+               (rc (qd-rpc-thread st qcmd ob 512))
+               (resp (or (ffi-read-cstr ob 512) "")))
+          (check! (and (fx= rc 0) (s/starts-with resp "OK 4 "))
+                  (cat "QGEMM on worker thread failed: " resp))))
+      (check! (fx= (ffi-destroy st) 0) "alien_ml_ffi_destroy")
+      (c-free w) (c-free x) (c-free hs) (c-free ob) (c-free olen))
+    (print "M14_QD_FFI_LEAK_OK")
+    0))

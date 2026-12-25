@@ -1,0 +1,1013 @@
+;;; tests/ml/recsys/cuda_layers/m30_cuda_bfm_tc_test.aln -- Unit + live A100 certification for ml.cuda_bfm_tc.
+;;;
+;;; Always runs pure CPU Gates 1a/1b/1c:
+;;;   * Gate 1a: ml.cuda_bfm_tc compiles under --caps none with zero !dyn and zero bra.uni
+;;;   * Gate 1b: fail-closed eligibility/bounds/arch/dtype guards & grid geometry invariants
+;;;   * Gate 1c: 10-kernel catalog (sm_80 PTX x 6 arches + sm_90 PTX x 3 arches = 90 compiles) ptxas -v 0-stack/0-spill + sm_100 64-reg occ pin
+;;; When ALIEN_ML_CUDA_LIVE=1, runs live GPU Gates 2a/2b/2c:
+;;;   * Gate 2a: FP64 CPU reference parity across bf16 & f16, fwd-infer & full train (out/dx/dv),
+;;;     non-32-multiple batches (B=19, B=65), non-32-multiple D/R (D=16, D=48, R=16), and Sk>1
+;;;   * Gate 2b: A/B/A CUDA Graph replay (PLAN_INFO cgraph=1/captures>=1/replays>=2, CPU parity
+;;;     on A1 and B, B != A1, raw-bit A2 == A1 on all outputs, active_handles=0 leak check)
+;;;   * Gate 2c: 5 live CUDA 719 trap guards across fwd_infer, fwd_train, bwd_dx, bwd_dv_s1, s2.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.cuda_bfm_tc :as bfm)
+(import ml.cuda_recsys_cross :as rc)
+(import ml_recsys_test_helpers :only (assert-true det-f32-lp param-refs rel-l2-lp unwrap))
+(import ml_recsys_try_helpers :only (assert-raises))
+(import ml_recsys_numeric_helpers :only (bit-eq-lp))
+(import ml_recsys_pure_helpers :only (u32m))
+(import ml_recsys_str_pure_helpers :only (count-sub))
+
+(def- det-f32 ((n i64) (seed i64) (amp f64)) -> f32-vec
+  (let (((v !f32-vec) (f32-vec-make n 0.0))) (det-f32-lp 0 n seed amp v)))
+
+(def- bfm-fwd-k ((x f32-vec) (v f32-vec) (b i64) (r i64) (dd i64) (rr i64) (d i64) (s1 f64) (s2 f64)) -> (pair f64 f64)
+  (if (fx>= d dd) (cons s1 s2)
+    (let* ((xi (f64 (f32-vec-ref x (fx+ (fx* b dd) d))))
+           (vi (f64 (f32-vec-ref v (fx+ (fx* d rr) r)))))
+      (bfm-fwd-k x v b r dd rr (fx+ d 1) (f64+ s1 (f64* xi vi))
+                 (f64+ s2 (f64* (f64* xi xi) (f64* vi vi)))))))
+
+(def- bfm-fwd-xv-r ((x f32-vec) (v f32-vec) (b i64) (r i64) (dd i64) (rr i64) (xv !f64-vec)) -> !f64-vec
+  (if (fx>= r rr) xv
+    (let ((pr (bfm-fwd-k x v b r dd rr 0 0.0 0.0)))
+      (bfm-fwd-xv-r x v b (fx+ r 1) dd rr (f64-vec-set xv (fx+ (fx* b rr) r) (car pr))))))
+
+(def- bfm-fwd-xv-b ((x f32-vec) (v f32-vec) (b i64) (bb i64) (dd i64) (rr i64) (xv !f64-vec)) -> f64-vec
+  (if (fx>= b bb) xv
+    (bfm-fwd-xv-b x v (fx+ b 1) bb dd rr (bfm-fwd-xv-r x v b 0 dd rr xv))))
+
+(def- bfm-fwd-out-r ((x f32-vec) (v f32-vec) (b i64) (r i64) (dd i64) (rr i64) (o !f64-vec)) -> !f64-vec
+  (if (fx>= r rr) o
+    (let* ((pr (bfm-fwd-k x v b r dd rr 0 0.0 0.0)) (s1 (car pr)) (s2 (cdr pr)))
+      (bfm-fwd-out-r x v b (fx+ r 1) dd rr (f64-vec-set o (fx+ (fx* b rr) r) (f64* 0.5 (f64- (f64* s1 s1) s2)))))))
+
+(def- bfm-fwd-out-b ((x f32-vec) (v f32-vec) (b i64) (bb i64) (dd i64) (rr i64) (o !f64-vec)) -> f64-vec
+  (if (fx>= b bb) o
+    (bfm-fwd-out-b x v (fx+ b 1) bb dd rr (bfm-fwd-out-r x v b 0 dd rr o))))
+
+(def- bfm-dx-r ((v f32-vec) (dy f32-vec) (xv f64-vec) (b i64) (d i64) (rr i64) (r i64) (a1 f64) (a2 f64)) -> (pair f64 f64)
+  (if (fx>= r rr) (cons a1 a2)
+    (let* ((dyi (f64 (f32-vec-ref dy (fx+ (fx* b rr) r))))
+           (xvi (f64-vec-ref xv (fx+ (fx* b rr) r)))
+           (vi (f64 (f32-vec-ref v (fx+ (fx* d rr) r)))))
+      (bfm-dx-r v dy xv b d rr (fx+ r 1) (f64+ a1 (f64* (f64* dyi xvi) vi))
+                (f64+ a2 (f64* dyi (f64* vi vi)))))))
+
+(def- bfm-dx-d ((x f32-vec) (v f32-vec) (dy f32-vec) (xv f64-vec) (b i64) (d i64) (dd i64) (rr i64) (dx !f64-vec)) -> !f64-vec
+  (if (fx>= d dd) dx
+    (let* ((xi (f64 (f32-vec-ref x (fx+ (fx* b dd) d))))
+           (pr (bfm-dx-r v dy xv b d rr 0 0.0 0.0)))
+      (bfm-dx-d x v dy xv b (fx+ d 1) dd rr (f64-vec-set dx (fx+ (fx* b dd) d) (f64- (car pr) (f64* xi (cdr pr))))))))
+
+(def- bfm-dx-b ((x f32-vec) (v f32-vec) (dy f32-vec) (xv f64-vec) (b i64) (bb i64) (dd i64) (rr i64) (dx !f64-vec)) -> f64-vec
+  (if (fx>= b bb) dx
+    (bfm-dx-b x v dy xv (fx+ b 1) bb dd rr (bfm-dx-d x v dy xv b 0 dd rr dx))))
+
+(def- bfm-dv-b ((x f32-vec) (dy f32-vec) (xv f64-vec) (d i64) (r i64) (bb i64) (dd i64) (rr i64) (b i64) (a1 f64) (a2 f64)) -> (pair f64 f64)
+  (if (fx>= b bb) (cons a1 a2)
+    (let* ((xi (f64 (f32-vec-ref x (fx+ (fx* b dd) d))))
+           (dyi (f64 (f32-vec-ref dy (fx+ (fx* b rr) r))))
+           (xvi (f64-vec-ref xv (fx+ (fx* b rr) r))))
+      (bfm-dv-b x dy xv d r bb dd rr (fx+ b 1) (f64+ a1 (f64* xi (f64* dyi xvi)))
+                (f64+ a2 (f64* (f64* xi xi) dyi))))))
+
+(def- bfm-dv-r ((x f32-vec) (v f32-vec) (dy f32-vec) (xv f64-vec) (d i64) (r i64) (bb i64) (dd i64) (rr i64) (dv !f64-vec)) -> !f64-vec
+  (if (fx>= r rr) dv
+    (let* ((vi (f64 (f32-vec-ref v (fx+ (fx* d rr) r))))
+           (pr (bfm-dv-b x dy xv d r bb dd rr 0 0.0 0.0)))
+      (bfm-dv-r x v dy xv d (fx+ r 1) bb dd rr (f64-vec-set dv (fx+ (fx* d rr) r) (f64- (car pr) (f64* vi (cdr pr))))))))
+
+(def- bfm-dv-d ((x f32-vec) (v f32-vec) (dy f32-vec) (xv f64-vec) (d i64) (bb i64) (dd i64) (rr i64) (dv !f64-vec)) -> f64-vec
+  (if (fx>= d dd) dv
+    (bfm-dv-d x v dy xv (fx+ d 1) bb dd rr (bfm-dv-r x v dy xv d 0 bb dd rr dv))))
+
+;; Independent FP64 CPU oracle for Dense Bilinear-FM fwd + bwd (out, dx, dv).
+(def- cpu-bfm-ref ((x f32-vec) (v f32-vec) (dy f32-vec) (bb i64) (dd i64) (rr i64)) -> (list f64-vec)
+  (let* (((xv !f64-vec) (f64-vec-make (fx* bb rr) 0.0))
+         ((out !f64-vec) (f64-vec-make (fx* bb rr) 0.0))
+         (xv-f (bfm-fwd-xv-b x v 0 bb dd rr xv))
+         (out-f (bfm-fwd-out-b x v 0 bb dd rr out))
+         ((dx0 !f64-vec) (f64-vec-make (fx* bb dd) 0.0))
+         ((dv0 !f64-vec) (f64-vec-make (fx* dd rr) 0.0)))
+    (list out-f (bfm-dx-b x v dy xv-f 0 bb dd rr dx0) (bfm-dv-d x v dy xv-f 0 bb dd rr dv0))))
+
+(def- rel-l2 ((gpu f32-vec) (ref f64-vec)) -> f64
+  (rel-l2-lp gpu ref 0 (f32-vec-len gpu) 0.0 0.0))
+
+(def- f32-vec-bit-eq-p ((a f32-vec) (b f32-vec)) -> bool
+  (let ((n (f32-vec-len a)))
+    (if (not (fx= n (f32-vec-len b))) nil (bit-eq-lp a b 0 n))))
+
+;; Gate 1a: pure --caps none compilation, zero !dyn, zero bra.uni.
+(def- gate-1a! () -> bool (!io !fs !exec)
+  (let* ((src (read-file "lib/ml/cuda_bfm_tc.aln"))
+         (b-uni (cat "bra" ".uni"))
+         (dyn-tok (cat "!" "dyn")))
+    (assert-true "g1a-no-bra-uni" (fx= (count-sub src b-uni 0 0) 0))
+    (assert-true "g1a-no-dyn" (fx= (count-sub src dyn-tok 0 0) 0))
+    (assert-true "g1a-alien-bin" (sh/exec-p "build/alien"))
+    (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "lib/ml/cuda_bfm_tc.aln" "--caps" "none" "--check-only") "")))
+      (assert-true (cat "g1a-caps-none: " (at r 2)) (fx= (at r 0) 0)))))
+
+;; Gate 1b: fail-closed eligibility, arch/dtype validation, and grid geometry invariants.
+(def- gate-1b! () -> bool (!try)
+  (assert-true "g1b-dt-bf16" (bfm/bfm-tc-dt-ok-p 'bf16))
+  (assert-true "g1b-dt-f16" (bfm/bfm-tc-dt-ok-p 'f16))
+  (assert-true "g1b-dt-no-f32" (not (bfm/bfm-tc-dt-ok-p 'f32)))
+  (assert-true "g1b-arch-80" (bfm/bfm-tc-arch-ok-p "sm_80"))
+  (assert-true "g1b-arch-90" (bfm/bfm-tc-arch-ok-p "sm_90"))
+  (assert-true "g1b-arch-bad" (not (bfm/bfm-tc-arch-ok-p "sm_70")))
+  (assert-true "g1b-elig-ok" (bfm/bfm-tc-eligible-p 'bf16 19 48 16))
+  (assert-true "g1b-elig-4096" (bfm/bfm-tc-eligible-p 'f16 4096 1024 128))
+  (assert-true "g1b-elig-b0" (not (bfm/bfm-tc-eligible-p 'bf16 0 64 32)))
+  (assert-true "g1b-elig-odd-d" (not (bfm/bfm-tc-eligible-p 'bf16 32 13 16)))
+  (assert-true "g1b-elig-odd-r" (not (bfm/bfm-tc-eligible-p 'bf16 32 16 24)))
+  (assert-true "g1b-elig-f32" (not (bfm/bfm-tc-eligible-p 'f32 32 64 32)))
+  (assert-raises "g1b-bad-arch" (lambda () (bfm/bfm-tc-fwd-ptx-for "sm_75" 'bf16 nil)))
+  (assert-raises "g1b-bad-dt" (lambda () (bfm/bfm-tc-bwd-dx-ptx 'f32)))
+  (assert-true "g1b-grid-fwd" (equal (bfm/bfm-tc-fwd-grid 65 128) (list 2 3 1)))
+  (assert-true "g1b-grid-dx" (equal (bfm/bfm-tc-bwd-dx-grid 19 64) (list 1 1 1)))
+  (assert-true "g1b-sk-range"
+    (let ((sk (bfm/bfm-tc-dv-splits 4096 1024 128))) (and (fx>= sk 1) (fx<= sk 32))))
+  (assert-true "g1b-sm90-native-bf16"
+    (fx> (count-sub (bfm/bfm-tc-fwd-ptx-for "sm_90" 'bf16 nil) "mul.rn.bf16x2" 0 0) 0))
+  ;; Overflow & division-by-zero regression checks (61-bit fixnum wraparound)
+  (let ((maxfx (fx- (fxshl 1 60) 1)))
+    (assert-true "g1b-elig-div0-safe" (not (bfm/bfm-tc-eligible-p 'bf16 128 1073741824 2147483648)))
+    (assert-true "g1b-splits-huge-safe" (fx= (bfm/bfm-tc-dv-splits 128 1073741824 2147483648) 1))
+    (assert-true "g1b-elig-maxfx-b" (not (bfm/bfm-tc-eligible-p 'bf16 maxfx 16 16)))
+    (assert-true "g1b-elig-maxfx-d" (not (bfm/bfm-tc-eligible-p 'bf16 16 (fx- maxfx 15) 16)))
+    (assert-true "g1b-grid-maxfx-pos" (fx> (nth 1 (bfm/bfm-tc-fwd-grid maxfx 64)) 0))
+    ;; Guard pin: d == r == 2^31 would bypass an XOR-based bit-range guard and overflow d*r
+    (assert-true "g1b-splits-d-eq-r-huge" (fx= (bfm/bfm-tc-dv-splits 128 2147483648 2147483648) 1))
+    (assert-true "g1b-elig-d-eq-r-huge" (not (bfm/bfm-tc-eligible-p 'bf16 128 2147483648 2147483648)))
+    ;; Eligibility boundary pins: each bound is load-bearing at its own boundary (all other bounds pass)
+    (assert-true "g1b-elig-r-cap-ok" (bfm/bfm-tc-eligible-p 'bf16 1 16 4194240))
+    (assert-true "g1b-elig-r-cap-bad" (not (bfm/bfm-tc-eligible-p 'bf16 1 16 4194256)))
+    (assert-true "g1b-elig-bd-bad" (not (bfm/bfm-tc-eligible-p 'bf16 2097120 2096 16)))
+    (assert-true "g1b-elig-bd-ok" (bfm/bfm-tc-eligible-p 'bf16 2097120 2048 16))
+    (assert-true "g1b-elig-br-bad" (not (bfm/bfm-tc-eligible-p 'bf16 2097120 16 2064)))
+    (assert-true "g1b-elig-br-ok" (bfm/bfm-tc-eligible-p 'bf16 2097120 16 2048)))
+  t)
+
+;; Gate 1c: 10-kernel catalog (sm_80 PTX x 6 arches + sm_90 PTX x 3 arches = 90 compiles) ptxas -v
+;; 0-stack/0-spill/0-warn plus sm_100 64-reg occupancy pins on all bwd_dx and bwd_dv_s1 variants.
+(def- find-ptxas () -> str (!io !fs !exec)
+  (let* ((envp (sh/getenv-or "PTXAS_BIN" ""))
+         (p0 (sh/which "ptxas")))
+    (cond
+      ((and (fx> (len envp) 0) (sh/exec-p envp)) envp)
+      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+      ((and (not (null p0)) (sh/exec-p (str p0))) (str p0))
+      (t ""))))
+
+;; Parse register count from ptxas -v output ("Used N registers"); returns -1 if absent.
+(def- parse-ptxas-regs ((comb str)) -> i64
+  (let ((i (s/index-of comb "Used ")))
+    (if (fx< i 0) -1
+      (let* ((rest (sub comb (fx+ i 5) (len comb)))
+             (j (s/index-of rest " registers")))
+        (if (fx<= j 0) -1 (int (sub rest 0 j)))))))
+
+;; Compile one kernel with ptxas -v and assert 0 errors/warnings/spills plus sm_100 occupancy pin.
+(def- chk-one-ptx! ((ptxas str) (tmpd str) (variant str) (arch str) (k (list any))) -> i64 (!io !fs !exec)
+  (let* ((nm (at k 0)) (ptx (at k 1))
+         (pf (cat tmpd "/" variant "_" nm "_" arch ".ptx"))
+         (cf (cat tmpd "/" variant "_" nm "_" arch ".cubin"))
+         (_w (write-file pf ptx))
+         (r (sh/exec-cmd (list ptxas "-v" (cat "--gpu-name=" arch) pf "-o" cf) ""))
+         (comb (cat (at r 1) "\n" (at r 2)))
+         (regs (parse-ptxas-regs comb)))
+    (assert-true (cat "ptxas-rc " variant "/" arch "/" nm ": " comb) (fx= (at r 0) 0))
+    (assert-true (cat "ptxas-warn " variant "/" arch "/" nm ": " comb) (fx= (count-sub comb "warning" 0 0) 0))
+    (assert-true (cat "ptxas-spill " variant "/" arch "/" nm ": " comb)
+                 (fx= (count-sub comb "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads" 0 0) 1))
+    (assert-true (cat "ptxas-regs " variant "/" arch "/" nm ": " comb) (fx> regs 0))
+    (if (and (equal arch "sm_100")
+             (or (equal nm "bfm_tc_bwd_dx_f16")
+                 (equal nm "bfm_tc_bwd_dx_bf16")
+                 (equal nm "bfm_tc_bwd_dv_s1_f16")
+                 (equal nm "bfm_tc_bwd_dv_s1_bf16")))
+      (assert-true (cat "ptxas-occ-64reg " variant "/" arch "/" nm " used=" (str regs)) (fx<= regs 64))
+      t)
+    1))
+
+;; Compile a list of kernels for one (variant, arch) pair.
+(def- chk-ks-ptx! ((ptxas str) (tmpd str) (variant str) (arch str) (xs (list (list any))) (c i64)) -> i64 (!io !fs !exec)
+  (if (null xs) c (chk-ks-ptx! ptxas tmpd variant arch (cdr xs) (fx+ c (chk-one-ptx! ptxas tmpd variant arch (car xs))))))
+
+;; Compile all kernels of one variant across a list of target arches.
+(def- chk-variant-arches! ((ptxas str) (tmpd str) (variant str) (ks (list (list any)))
+                           (as (list str)) (cnt i64)) -> i64 (!io !fs !exec)
+  (if (null as) cnt
+    (chk-variant-arches! ptxas tmpd variant ks (cdr as) (chk-ks-ptx! ptxas tmpd variant (car as) ks cnt))))
+
+(def- gate-1c! () -> bool (!io !fs !exec)
+  (let* ((k80 (bfm/bfm-tc-all-kernels-for "sm_80"))
+         (k90 (bfm/bfm-tc-all-kernels-for "sm_90"))
+         (_n1 (assert-true "g1c-10-k80" (fx= (len k80) 10)))
+         (_n2 (assert-true "g1c-10-k90" (fx= (len k90) 10)))
+         (ptxas (find-ptxas))
+         (req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1")))
+    (if (fx= (len ptxas) 0)
+      (if req-cuda (error "g1c: ptxas not found under ALIEN_ML_REQUIRE_CUDA=1") nil)
+      (let* ((tmpd (cat "/tmp/m30_ptxas_" (str (sys-time-ns))))
+             (_md (sh/exec-cmd (list "mkdir" "-p" tmpd) ""))
+             (c1 (chk-variant-arches! ptxas tmpd "sm_80" k80
+                                      (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_100" "sm_120") 0))
+             (tot (chk-variant-arches! ptxas tmpd "sm_90" k90 (list "sm_90" "sm_100" "sm_120") c1))
+             (_rm (sh/exec-cmd (list "rm" "-rf" tmpd) "")))
+        (assert-true "g1c-90-compiles" (fx= tot 90))))))
+
+;; Strip punctuation from one PTX operand token.
+(def- clean-tok ((t0 str)) -> str
+  (let* ((t1 (s/trim t0))
+         (n (len t1))
+         (t2 (if (and (fx> n 0) (equal (sub t1 (fx- n 1) n) ",")) (sub t1 0 (fx- n 1)) t1))
+         (m (len t2)))
+    (if (and (fx>= m 2) (equal (sub t2 0 1) "[") (equal (sub t2 (fx- m 1) m) "]"))
+      (sub t2 1 (fx- m 1))
+      t2)))
+
+;; Split one PTX line on `;` into individual trimmed statements.
+(def- split-stmts ((ln str)) -> (list str)
+  (let ((i (s/index-of ln ";")))
+    (if (fx< i 0)
+      (let ((t0 (s/trim ln))) (if (fx= (len t0) 0) nil (list t0)))
+      (let ((hd (s/trim (sub ln 0 i))) (tl (split-stmts (sub ln (fx+ i 1) (len ln)))))
+        (if (fx= (len hd) 0) tl (cons hd tl))))))
+
+;; Flatten PTX lines into guard statements: everything through `@%p0 trap` plus the NULL traps after it
+;; (stops at the first post-guard statement: the 16B fast-path probe `mov.u64 %rd37` or `mov.u32 %r0`).
+(def- guard-stop-p ((s0 str)) -> bool
+  (or (s/starts-with s0 "mov.u64 %rd37,") (s/starts-with s0 "mov.u32 %r0,") (s/starts-with s0 "ld.global")))
+
+(def- collect-guard-stmts ((lns (list str)) (acc (list str))) -> (list str)
+  (if (null lns) (reverse acc)
+    (let* ((st (split-stmts (car lns)))
+           (r (collect-guard-st-lp st acc)))
+      (if (car r) (reverse (cdr r)) (collect-guard-stmts (cdr lns) (cdr r))))))
+
+(def- collect-guard-st-lp ((ss (list str)) (acc (list str))) -> (pair bool (list str))
+  (if (null ss) (cons nil acc)
+    (let ((s0 (car ss)))
+      (if (guard-stop-p s0) (cons t acc)
+        (collect-guard-st-lp (cdr ss) (cons s0 acc))))))
+
+;; Resolve PTX register, special register, or integer immediate.
+(def- eval-op ((tok str) (regs (map str i64)) (env (map str i64))) -> i64
+  (let ((k (clean-tok tok)))
+    (cond
+      ((has regs k) (get regs k))
+      ((has env k) (get env k))
+      (t (int k)))))
+
+;; Execute one PTX guard statement, returning (trapped . updated-regs).
+(def- exec-guard-stmt ((st str) (regs (map str i64)) (params (map str i64))
+                       (env (map str i64))) -> (pair bool (map str i64))
+  (let* ((ts (s/split-ws st)) (op (if (null ts) "" (car ts))))
+    (cond
+      ((equal st "@%p0 trap") (cons (not (fx= (get-or regs "%p0" 0) 0)) regs))
+      ((equal st "@%p1 trap") (cons (not (fx= (get-or regs "%p1" 0) 0)) regs))
+      ((or (equal op "ld.param.u64") (equal op "ld.param.u32"))
+       (let ((dst (clean-tok (nth 1 ts))) (src (clean-tok (nth 2 ts))))
+         (cons nil (put regs dst (get-or params src 0)))))
+      ((equal op "mov.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "sub.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fx- (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "add.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fx+ (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "shr.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fxshr (u32m (eval-op (nth 2 ts) regs env)) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "div.u32")
+       (let ((a (u32m (eval-op (nth 2 ts) regs env))) (b (u32m (eval-op (nth 3 ts) regs env))))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if (fx= b 0) 0 (fx/ a b))))))
+      ((equal op "and.b32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (fxand (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env))))))
+      ((equal op "and.b64")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (fxand (eval-op (nth 2 ts) regs env) (eval-op (nth 3 ts) regs env)))))
+      ((equal op "mul.wide.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (fx* (u32m (eval-op (nth 2 ts) regs env)) (u32m (eval-op (nth 3 ts) regs env))))))
+      ((equal op "cvt.u32.u64")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "cvt.u64.u32")
+       (cons nil (put regs (clean-tok (nth 1 ts)) (u32m (eval-op (nth 2 ts) regs env)))))
+      ((equal op "or.pred")
+       (let ((a (get-or regs (clean-tok (nth 2 ts)) 0)) (b (get-or regs (clean-tok (nth 3 ts)) 0)))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if (or (not (fx= a 0)) (not (fx= b 0))) 1 0)))))
+      ((s/starts-with op "setp.")
+       (let* ((a (eval-op (nth 2 ts) regs env)) (b (eval-op (nth 3 ts) regs env))
+              (is32 (s/ends-with op ".u32"))
+              (va (if is32 (u32m a) a)) (vb (if is32 (u32m b) b))
+              (res (cond
+                     ((s/starts-with op "setp.eq.") (fx= va vb))
+                     ((s/starts-with op "setp.ne.") (not (fx= va vb)))
+                     ((s/starts-with op "setp.lt.") (fx< va vb))
+                     ((s/starts-with op "setp.gt.") (fx> va vb))
+                     (t (error (cat "unsupported setp: " op))))))
+         (cons nil (put regs (clean-tok (nth 1 ts)) (if res 1 0)))))
+      (t (cons nil regs)))))
+
+(def- run-guard-lp ((ss (list str)) (regs (map str i64)) (params (map str i64)) (env (map str i64))) -> bool
+  (if (null ss) nil
+    (let ((r (exec-guard-stmt (car ss) regs params env)))
+      (if (car r) t (run-guard-lp (cdr ss) (cdr r) params env)))))
+
+(def- eval-guard-ptx ((ptx str) (params (map str i64)) (gx i64) (gy i64) (gz i64) (bx i64)) -> bool
+  (let* ((ss (collect-guard-stmts (s/split-lines ptx) nil))
+         (env (put (put (put (put (put (put (map) "%ntid.x" bx) "%ntid.y" 1) "%ntid.z" 1)
+                                  "%nctaid.x" gx) "%nctaid.y" gy) "%nctaid.z" gz)))
+    (run-guard-lp ss (map) params env)))
+
+;; Build default valid parameter map for a pointer-name list (base=4096, len=lenv).
+(def- mk-ptr-params ((ns (list str)) (lenv i64) (acc (map str i64))) -> (map str i64)
+  (if (null ns) acc
+    (let ((n (car ns)))
+      (mk-ptr-params (cdr ns) lenv (put (put acc (cat "p_" n) 4096) (cat "p_" n "_len") lenv)))))
+
+;; Assert every pointer param triggers a fail-closed trap when set to NULL (0).
+(def- chk-null-ptrs! ((lbl str) (ptx str) (base (map str i64)) (ns (list str))
+                      (gx i64) (gy i64) (gz i64) (bx i64)) -> bool
+  (if (null ns) t
+    (let* ((n (car ns))
+           (bad (put base (cat "p_" n) 0)))
+      (assert-true (cat lbl "-null-" n) (eval-guard-ptx ptx bad gx gy gz bx))
+      (chk-null-ptrs! lbl ptx base (cdr ns) gx gy gz bx))))
+
+;; Gate 1d: semantic PTX guard evaluator across all 10 kernels (NULL, align, 32-bit wrap, host parity).
+(def- gate-1d! () -> bool
+  ;; 1. fwd infer/train (bf16 & f16): valid, NULL every ptr, misaligned, short len
+  (let* ((pf (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
+         (p-fi (bfm/bfm-tc-fwd-ptx 'bf16 nil))
+         (p-ft (bfm/bfm-tc-fwd-ptx 'f16 t))
+         (p-dx (bfm/bfm-tc-bwd-dx-ptx 'bf16))
+         (p-s1 (bfm/bfm-tc-bwd-dv-s1-ptx 'f16))
+         (p-s2 (bfm/bfm-tc-bwd-dv-s2-ptx 'bf16))
+         (pdx (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16))
+         (ps1 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v") 4096 (map)) "p_B" 16) "p_D" 16) "p_R" 16) "p_Sk" 1))
+         (ps2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4096 (map)) "p_N" 256) "p_Sk" 1)))
+    (assert-true "g1d-fi-ok" (not (eval-guard-ptx p-fi pf 1 1 1 64)))
+    (chk-null-ptrs! "g1d-fi" p-fi pf (list "x" "v" "out") 1 1 1 64)
+    (assert-true "g1d-ft-ok" (not (eval-guard-ptx p-ft pf 1 1 1 64)))
+    (chk-null-ptrs! "g1d-ft" p-ft pf (list "x" "v" "out" "xv") 1 1 1 64)
+    (assert-true "g1d-dx-ok" (not (eval-guard-ptx p-dx pdx 1 1 1 128)))
+    (chk-null-ptrs! "g1d-dx" p-dx pdx (list "dy" "xv" "v" "x" "dx") 1 1 1 128)
+    (assert-true "g1d-s1-ok" (not (eval-guard-ptx p-s1 ps1 1 1 1 128)))
+    (chk-null-ptrs! "g1d-s1" p-s1 ps1 (list "x" "dy" "xv" "part_va" "part_vb" "v") 1 1 1 128)
+    (assert-true "g1d-s1-align-va" (eval-guard-ptx p-s1 (put ps1 "p_part_va" 4100) 1 1 1 128))
+    (assert-true "g1d-s2-ok" (not (eval-guard-ptx p-s2 ps2 1 1 1 256)))
+    (chk-null-ptrs! "g1d-s2" p-s2 ps2 (list "part_va" "part_vb" "v" "dv") 1 1 1 256)
+    ;; Regression: bwd_dv_s2 at N=0xFFFFFF01 and N=0xFFFFFFFF MUST NOT false-trap on 32-bit ceil-div wrap!
+    (let ((p-hi1 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4294967295 (map)) "p_N" 4294967041) "p_Sk" 1))
+          (p-hi2 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") 4294967295 (map)) "p_N" 4294967295) "p_Sk" 1)))
+      (assert-true "g1d-s2-no-wrap-0xffffff01" (not (eval-guard-ptx p-s2 p-hi1 16777216 1 1 256)))
+      (assert-true "g1d-s2-no-wrap-0xffffffff" (not (eval-guard-ptx p-s2 p-hi2 16777216 1 1 256)))
+      (assert-true "g1d-s2-bad-grid-traps" (eval-guard-ptx p-s2 p-hi2 16777215 1 1 256)))
+    ;; Host-vs-device boundary parity: max eligible shapes produce 0 false traps
+    (let* ((bb 2097120) (dd 16) (rr 16) (sk (bfm/bfm-tc-dv-splits bb dd rr))
+           (g-f (bfm/bfm-tc-fwd-grid bb rr)) (g-dx (bfm/bfm-tc-bwd-dx-grid bb dd))
+           (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
+           (pb1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pb2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pb3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v") (fx* bb dd) (map)) "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
+           (pb4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
+      (assert-true "g1d-host-elig-maxb" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
+      (assert-true "g1d-parity-fwd" (not (eval-guard-ptx p-fi pb1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 64)))
+      (assert-true "g1d-parity-dx" (not (eval-guard-ptx p-dx pb2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
+      (assert-true "g1d-parity-s1" (not (eval-guard-ptx p-s1 pb3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
+      (assert-true "g1d-parity-s2" (not (eval-guard-ptx p-s2 pb4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256))))
+    ;; Realistic shape with D, R > 64 so every tile-32/64/256 grid-ceil shift is exercised (no false trap)
+    (let* ((bb 4096) (dd 256) (rr 192) (sk (bfm/bfm-tc-dv-splits bb dd rr)) (ln (fx* bb dd))
+           (g-f (bfm/bfm-tc-fwd-grid bb rr)) (g-dx (bfm/bfm-tc-bwd-dx-grid bb dd))
+           (g-s1 (bfm/bfm-tc-bwd-dv-s1-grid bb dd rr)) (g-s2 (bfm/bfm-tc-bwd-dv-s2-grid dd rr))
+           (pr1 (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pr2 (put (put (put (mk-ptr-params (list "dy" "xv" "v" "x" "dx") ln (map)) "p_B" bb) "p_D" dd) "p_R" rr))
+           (pr3 (put (put (put (put (mk-ptr-params (list "x" "dy" "xv" "part_va" "part_vb" "v")
+                                                  (if (fx> (fx* sk (fx* dd rr)) ln) (fx* sk (fx* dd rr)) ln) (map))
+                                   "p_B" bb) "p_D" dd) "p_R" rr) "p_Sk" sk))
+           (pr4 (put (put (mk-ptr-params (list "part_va" "part_vb" "v" "dv") (fx* sk (fx* dd rr)) (map)) "p_N" (fx* dd rr)) "p_Sk" sk)))
+      (assert-true "g1d-real-elig" (bfm/bfm-tc-eligible-p 'bf16 bb dd rr))
+      (assert-true "g1d-real-fwd" (not (eval-guard-ptx p-fi pr1 (nth 0 g-f) (nth 1 g-f) (nth 2 g-f) 64)))
+      (assert-true "g1d-real-fwd-gx-1" (eval-guard-ptx p-fi pr1 (fx- (nth 0 g-f) 1) (nth 1 g-f) (nth 2 g-f) 64))
+      (assert-true "g1d-real-dx" (not (eval-guard-ptx p-dx pr2 (nth 0 g-dx) (nth 1 g-dx) (nth 2 g-dx) 128)))
+      (assert-true "g1d-real-s1" (not (eval-guard-ptx p-s1 pr3 (nth 0 g-s1) (nth 1 g-s1) (nth 2 g-s1) 128)))
+      (assert-true "g1d-real-s2" (not (eval-guard-ptx p-s2 pr4 (nth 0 g-s2) (nth 1 g-s2) (nth 2 g-s2) 256)))
+      (assert-true "g1d-real-s2-gx+1" (eval-guard-ptx p-s2 pr4 (fx+ (nth 0 g-s2) 1) (nth 1 g-s2) (nth 2 g-s2) 256)))
+    ;; Non-multiple-of-64 edge shapes for BM=64xBN=64xBK=64 fwd (minimal B=1,D=16,R=16 & tail-K B=129,D=112,R=192)
+    (let* ((g-min (bfm/bfm-tc-fwd-grid 1 16))
+           (pm (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") 256 (map)) "p_B" 1) "p_D" 16) "p_R" 16))
+           (g-tl (bfm/bfm-tc-fwd-grid 129 192))
+           (pt (put (put (put (mk-ptr-params (list "x" "v" "out" "xv") (fx* 129 192) (map)) "p_B" 129) "p_D" 112) "p_R" 192)))
+      (assert-true "g1d-min-fwd-ok" (not (eval-guard-ptx p-fi pm (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 64)))
+      (assert-true "g1d-min-fwd-short-x" (eval-guard-ptx p-fi (put pm "p_x_len" 15) (nth 0 g-min) (nth 1 g-min) (nth 2 g-min) 64))
+      (assert-true "g1d-tail-fwd-ok" (not (eval-guard-ptx p-ft pt (nth 0 g-tl) (nth 1 g-tl) (nth 2 g-tl) 64)))
+      (assert-true "g1d-tail-fwd-gy-1" (eval-guard-ptx p-ft pt (nth 0 g-tl) (fx- (nth 1 g-tl) 1) (nth 2 g-tl) 64)))
+    t))
+
+;; Upload f32-vec and cast to target half dtype (bf16/f16) on GPU.
+(def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (let* ((hf (unwrap "up" (rt/rt-upload-f32 sess v)))
+         (hc (unwrap "cast" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "cast")))
+         (_f (unwrap "f" (rt/rt-free sess hf))))
+    hc))
+
+;; Download half-dtype device handle as f32-vec via CAST f32.
+(def- dl-f32! ((sess rt/RtSession) (h i64)) -> f32-vec (!io !fs !net !try)
+  (let* ((hf (unwrap "c32" (rt/rt-rpc-i64 sess (cat "CAST f32 " (str h)) "c32")))
+         (v (unwrap "dl" (rt/rt-download-f32 sess hf)))
+         (_f (unwrap "f" (rt/rt-free sess hf))))
+    v))
+
+;; Parse active_handles=N from runtime INFO string (fail-closed if absent).
+(def- live-handles! ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let* ((info (str (unwrap "info" (rt/rt-rpc sess "INFO"))))
+         (key "active_handles=")
+         (p (s/index-of info key))
+         (_ok (assert-true (cat "info-has-active_handles: " info) (fx>= p 0)))
+         (rest (sub info (fx+ p (len key)) (len info)))
+         (sp (s/index-of rest " "))
+         (tok (if (fx< sp 0) rest (sub rest 0 sp))))
+    (int tok)))
+
+;; Parse key=int from PLAN_INFO string.
+(def- parse-kv! ((s0 str) (key str)) -> i64
+  (let* ((p (s/index-of s0 key))
+         (_ok (assert-true (cat "plan-info-missing " key " in " s0) (fx>= p 0)))
+         (rest (sub s0 (fx+ p (len key)) (len s0)))
+         (sp (s/index-of rest " "))
+         (tok (if (fx< sp 0) rest (sub rest 0 sp))))
+    (int tok)))
+
+;; Load PTX kernel (deduplicated by name within session).
+(def- load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
+  (let* ((kl (rt/rt-kernel-list sess))
+         (dhit (if (eq (car kl) 'ok) (map-get-or (cdr kl) nm 0) 0)))
+    (if (fx> dhit 0) (cons 'ok dhit)
+      (rt/rt-kernel-load-ptx sess nm ptx bx))))
+
+;; Gate 2a: live FP64 parity for fwd-infer and full train on (dt, B, D, R).
+(def- check-live-case! ((sess rt/RtSession) (lbl str) (dt sym) (bb i64) (dd i64) (rr i64)) -> bool (!io !fs !net !try)
+  (let* ((tol (if (eq dt 'bf16) 0.03 0.008))
+         (x (det-f32 (fx* bb dd) 17 0.6))
+         (v (det-f32 (fx* dd rr) 53 0.5))
+         (dy (det-f32 (fx* bb rr) 89 0.7))
+         (ref (cpu-bfm-ref x v dy bb dd rr))
+         (hx (upload-dt! sess dt x))
+         (hv (upload-dt! sess dt v))
+         (hdy (upload-dt! sess dt dy))
+         (_el (assert-true (cat lbl " tc-eligible") (bfm/bfm-tc-eligible-p dt bb dd rr)))
+         (cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (kfwd (rc/rc-bfm-fwd-kernels-for "sm_80" cfg))
+         (ktrn (rc/rc-bfm-train-kernels-for "sm_80" cfg))
+         (_kf (assert-true (cat lbl " tc-fwd-dispatch")
+                           (and (fx= (len kfwd) 1) (equal (rc/rckspec-name (car kfwd)) (bfm/bfm-tc-fwd-name dt nil)))))
+         (_kt (assert-true (cat lbl " tc-trn-dispatch")
+                           (and (fx= (len ktrn) 4)
+                                (equal (rc/rckspec-name (at ktrn 0)) (bfm/bfm-tc-fwd-name dt t))
+                                (equal (rc/rckspec-name (at ktrn 1)) (bfm/bfm-tc-bwd-dx-name dt))
+                                (equal (rc/rckspec-name (at ktrn 2)) (bfm/bfm-tc-bwd-dv-s1-name dt))
+                                (equal (rc/rckspec-name (at ktrn 3)) (bfm/bfm-tc-bwd-dv-s2-name dt)))))
+         ;; Fwd-only infer plan (single fused kernel)
+         (hfwd (unwrap "c-fwd" (rc/rc-bfm-fwd-plan-compile!
+                                 (lambda ((n str) (p str) (bx i64)) (load-ptx! sess n p bx))
+                                 (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                 cfg (param-refs (rc/rc-bfm-fwd-input-keys) 0 (map)) 2)))
+         (_ck1 (assert-true (cat lbl " tc-fwd-loaded")
+                            (fx> (map-get-or (rc/rchandle-kids hfwd) (bfm/bfm-tc-fwd-name dt nil) 0) 0)))
+         (ofwd (unwrap "r-fwd" (rt/rt-plan-run sess (rc/rchandle-pid hfwd) (list hx hv) nil)))
+         (gfwd (dl-f32! sess (car ofwd)))
+         (efwd (rel-l2 gfwd (at ref 0)))
+         (_cf (assert-true (cat lbl " fwd_infer rel_l2=" (str efwd)) (f64< efwd tol)))
+         ;; Full train plan (4 fused kernels: fwd_train + bwd_dx + bwd_dv_s1 + bwd_dv_s2)
+         (htrn (unwrap "c-trn" (rc/rc-bfm-train-plan-compile!
+                                 (lambda ((n str) (p str) (bx i64)) (load-ptx! sess n p bx))
+                                 (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                 cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (_ck2 (assert-true (cat lbl " tc-trn-loaded")
+                            (and (fx> (map-get-or (rc/rchandle-kids htrn) (bfm/bfm-tc-bwd-dx-name dt) 0) 0)
+                                 (fx> (map-get-or (rc/rchandle-kids htrn) (bfm/bfm-tc-bwd-dv-s1-name dt) 0) 0))))
+         (otrn (unwrap "r-trn" (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gout (dl-f32! sess (at otrn 0)))
+         (gdx  (dl-f32! sess (at otrn 1)))
+         (gdv  (dl-f32! sess (at otrn 2)))
+         (eo (rel-l2 gout (at ref 0)))
+         (ex (rel-l2 gdx  (at ref 1)))
+         (ev (rel-l2 gdv  (at ref 2)))
+         (_co (assert-true (cat lbl " out rel_l2=" (str eo)) (f64< eo tol)))
+         (_cx (assert-true (cat lbl " dx  rel_l2=" (str ex)) (f64< ex tol)))
+         (_cv (assert-true (cat lbl " dv  rel_l2=" (str ev)) (f64< ev tol)))
+         (_f1 (rt/rt-free sess (car ofwd)))
+         (_f2 (rt/rt-free sess (at otrn 0))) (_f3 (rt/rt-free sess (at otrn 1))) (_f4 (rt/rt-free sess (at otrn 2)))
+         (_f5 (rt/rt-free sess hx)) (_f6 (rt/rt-free sess hv)) (_f7 (rt/rt-free sess hdy))
+         (_fp1 (unwrap "pf1" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hfwd)))
+         (_fp2 (unwrap "pf2" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))))
+    (assert-true (cat lbl " 0-leaks") (fx= (live-handles! sess) 0))))
+
+;; Gate 2a helper: live forced L_FWD_SLOW parity check by flipping %p20 alignment predicate to false.
+(def- check-fwd-slow-path! ((sess rt/RtSession) (lbl str) (dt sym) (train-p bool)
+                           (bb i64) (dd i64) (rr i64)) -> bool (!io !fs !net !try)
+  (let* ((tol (if (eq dt 'bf16) 0.03 0.008))
+         (x (det-f32 (fx* bb dd) 31 0.6))
+         (v (det-f32 (fx* dd rr) 71 0.5))
+         ((xv0 !f64-vec) (f64-vec-make (fx* bb rr) 0.0))
+         ((out0 !f64-vec) (f64-vec-make (fx* bb rr) 0.0))
+         (ref-xv (bfm-fwd-xv-b x v 0 bb dd rr xv0))
+         (ref-out (bfm-fwd-out-b x v 0 bb dd rr out0))
+         (hx (upload-dt! sess dt x))
+         (hv (upload-dt! sess dt v))
+         (orig-nm (bfm/bfm-tc-fwd-name dt train-p))
+         (slow-nm (cat orig-nm "_slow_test"))
+         (ptx0 (bfm/bfm-tc-fwd-ptx dt train-p))
+         (old-pred "setp.eq.u64 %p20, %rd37, 0;")
+         (new-pred "setp.ne.u64 %p20, %rd37, %rd37;")
+         (_c0 (assert-true (cat lbl " has-p20-pred") (fx= (count-sub ptx0 old-pred 0 0) 1)))
+         (ptx1 (s/replace-all (s/replace-all ptx0 old-pred new-pred) orig-nm slow-nm))
+         (_c1 (assert-true (cat lbl " flipped-p20-pred") (fx= (count-sub ptx1 new-pred 0 0) 1)))
+         (kid (unwrap (cat lbl "-load") (load-ptx! sess slow-nm ptx1 64)))
+         (g (bfm/bfm-tc-fwd-grid bb rr))
+         (dts (str dt))
+         (out-n (str (fx* bb rr)))
+         (launch (cat "KERNEL_LAUNCH " (str kid) " " (str (nth 0 g)) " " (str (nth 1 g)) " 1 64 1 1 0 "
+                      (if train-p "7 " "6 ")
+                      "r:" dts ":p:0 r:" dts ":p:1 w:" dts ":r:0 "
+                      (if train-p (cat "w:" dts ":r:1 ") "")
+                      "s:u32:" (str bb) " s:u32:" (str dd) " s:u32:" (str rr)))
+         (ops (if train-p
+                (list (cat "ALLOC " dts " " out-n) (cat "ALLOC " dts " " out-n) launch)
+                (list (cat "ALLOC " dts " " out-n) launch)))
+         (outs (if train-p (list 0 1) (list 0)))
+         (pid (unwrap (cat lbl "-pc") (rt/rt-plan-create sess 2 outs ops)))
+         (res (unwrap (cat lbl "-pr") (rt/rt-plan-run sess pid (list hx hv) nil)))
+         (gout (dl-f32! sess (at res 0)))
+         (eo (rel-l2 gout ref-out))
+         (_co (assert-true (cat lbl " slow out rel_l2=" (str eo)) (f64< eo tol)))
+         (_cxv (if (not train-p) t
+                 (let* ((gxv (dl-f32! sess (at res 1)))
+                        (exv (rel-l2 gxv ref-xv)))
+                   (assert-true (cat lbl " slow xv rel_l2=" (str exv)) (f64< exv tol)))))
+         (_f0 (rt/rt-free sess (at res 0)))
+         (_f1 (if train-p (rt/rt-free sess (at res 1)) (cons 'ok nil)))
+         (_fx (rt/rt-free sess hx))
+         (_fv (rt/rt-free sess hv))
+         (_fp (unwrap (cat lbl "-pf") (rt/rt-plan-free sess pid))))
+    (assert-true (cat lbl " slow 0-leaks") (fx= (live-handles! sess) 0))))
+
+;; Gate 2b: A/B/A CUDA Graph replay determinism (PLAN_INFO, A1/B parity, B!=A1, raw-bit A2==A1).
+(def- gate-2b! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 160) (dd 64) (rr 32) (dt 'bf16)
+         (xa (det-f32 (fx* bb dd) 101 0.6)) (va (det-f32 (fx* dd rr) 103 0.5)) (dya (det-f32 (fx* bb rr) 107 0.7))
+         (xb (det-f32 (fx* bb dd) 211 0.6)) (vb (det-f32 (fx* dd rr) 223 0.5)) (dyb (det-f32 (fx* bb rr) 227 0.7))
+         (ref-a (cpu-bfm-ref xa va dya bb dd rr))
+         (ref-b (cpu-bfm-ref xb vb dyb bb dd rr))
+         (hxa (upload-dt! sess dt xa)) (hva (upload-dt! sess dt va)) (hdya (upload-dt! sess dt dya))
+         (hxb (upload-dt! sess dt xb)) (hvb (upload-dt! sess dt vb)) (hdyb (upload-dt! sess dt dyb))
+         (cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (htrn (unwrap "aba-c" (rc/rc-bfm-train-plan-compile!
+                                 (lambda ((n str) (p str) (bx i64)) (load-ptx! sess n p bx))
+                                 (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
+                                 cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (pid (rc/rchandle-pid htrn))
+         (oa1 (unwrap "a1" (rt/rt-plan-run sess pid (list hxa hva hdya) nil)))
+         (a1-o (dl-f32! sess (at oa1 0))) (a1-x (dl-f32! sess (at oa1 1))) (a1-v (dl-f32! sess (at oa1 2)))
+         (ob  (unwrap "b1" (rt/rt-plan-run sess pid (list hxb hvb hdyb) nil)))
+         (b-o  (dl-f32! sess (at ob  0))) (b-x  (dl-f32! sess (at ob  1))) (b-v  (dl-f32! sess (at ob  2)))
+         (oa2 (unwrap "a2" (rt/rt-plan-run sess pid (list hxa hva hdya) nil)))
+         (a2-o (dl-f32! sess (at oa2 0))) (a2-x (dl-f32! sess (at oa2 1))) (a2-v (dl-f32! sess (at oa2 2)))
+         (pinfo (str (unwrap "pi" (rt/rt-plan-info sess pid)))))
+    (assert-true (cat "g2b-cgraph: " pinfo) (fx= (parse-kv! pinfo "cgraph=") 1))
+    (assert-true (cat "g2b-captures: " pinfo) (fx>= (parse-kv! pinfo "captures=") 1))
+    (assert-true (cat "g2b-replays: " pinfo) (fx>= (parse-kv! pinfo "replays=") 2))
+    (assert-true "g2b-a1-out" (f64< (rel-l2 a1-o (at ref-a 0)) 0.03))
+    (assert-true "g2b-a1-dx"  (f64< (rel-l2 a1-x (at ref-a 1)) 0.03))
+    (assert-true "g2b-a1-dv"  (f64< (rel-l2 a1-v (at ref-a 2)) 0.03))
+    (assert-true "g2b-b-out"  (f64< (rel-l2 b-o  (at ref-b 0)) 0.03))
+    (assert-true "g2b-b-dx"   (f64< (rel-l2 b-x  (at ref-b 1)) 0.03))
+    (assert-true "g2b-b-dv"   (f64< (rel-l2 b-v  (at ref-b 2)) 0.03))
+    (assert-true "g2b-b-neq-out" (not (f32-vec-bit-eq-p a1-o b-o)))
+    (assert-true "g2b-b-neq-dx"  (not (f32-vec-bit-eq-p a1-x b-x)))
+    (assert-true "g2b-b-neq-dv"  (not (f32-vec-bit-eq-p a1-v b-v)))
+    (assert-true "g2b-a2-eq-out" (f32-vec-bit-eq-p a1-o a2-o))
+    (assert-true "g2b-a2-eq-dx"  (f32-vec-bit-eq-p a1-x a2-x))
+    (assert-true "g2b-a2-eq-dv"  (f32-vec-bit-eq-p a1-v a2-v))
+    (rt/rt-free sess (at oa1 0)) (rt/rt-free sess (at oa1 1)) (rt/rt-free sess (at oa1 2))
+    (rt/rt-free sess (at ob  0)) (rt/rt-free sess (at ob  1)) (rt/rt-free sess (at ob  2))
+    (rt/rt-free sess (at oa2 0)) (rt/rt-free sess (at oa2 1)) (rt/rt-free sess (at oa2 2))
+    (rt/rt-free sess hxa) (rt/rt-free sess hva) (rt/rt-free sess hdya)
+    (rt/rt-free sess hxb) (rt/rt-free sess hvb) (rt/rt-free sess hdyb)
+    (unwrap "aba-pf" (rc/rc-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) htrn))
+    (assert-true "g2b-0-leaks" (fx= (live-handles! sess) 0))))
+
+(def- mk-trap-ins! ((sess rt/RtSession) (xs (list (pair sym i64)))) -> (list i64) (!io !fs !net !try)
+  (if (null xs) nil
+    (let* ((sp (car xs)) (dt (car sp)) (n (cdr sp))
+           (hf (unwrap "up" (rt/rt-upload-f32 sess (f32-vec-make n 0.1))))
+           (h (if (eq dt 'f32) hf
+                (let* ((hc (unwrap "c" (rt/rt-rpc-i64 sess (cat "CAST " (str dt) " " (str hf)) "c")))
+                       (_f (rt/rt-free sess hf)))
+                  hc))))
+      (cons h (mk-trap-ins! sess (cdr xs))))))
+
+;; Gate 2c: live 719 trap check in a fresh session (good launch first, then bad launch -> 719).
+(def- check-trap-case! ((bin str) (lbl str) (kname str) (ptx str) (bx i64)
+                        (good-plan (list str)) (bad-plan (list str))
+                        (in-specs (list (pair sym i64)))) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (unwrap (cat lbl "-rt") (rt/rt-start bin "cuda")))
+         (_k (unwrap (cat lbl "-kl") (rt/rt-kernel-load-ptx sess kname ptx bx)))
+         (ins (mk-trap-ins! sess in-specs))
+         (pg (unwrap (cat lbl "-pg") (rt/rt-plan-create sess (len ins) (list 0) good-plan)))
+         (og (unwrap (cat lbl "-rg") (rt/rt-plan-run sess pg ins nil)))
+         (_sg (unwrap (cat lbl "-sg") (rt/rt-sync sess)))
+         (pb (unwrap (cat lbl "-pb") (rt/rt-plan-create sess (len ins) (list 0) bad-plan)))
+         (rb (rt/rt-plan-run sess pb ins nil))
+         (rs (if (eq (car rb) 'err) rb (rt/rt-sync sess)))
+         (msg (format-sexp rs)))
+    (rt/rt-stop sess)
+    (assert-true (cat lbl " expected CUDA 719 / ERR_SESSION_POISONED trap, got: " msg)
+                 (and (eq (car rs) 'err)
+                      (or (fx>= (s/index-of msg "ERR_SESSION_POISONED") 0)
+                          (fx>= (s/index-of msg "error 719") 0)
+                          (fx>= (s/index-of msg "CUDA 719") 0))))))
+
+(def- gate-2c! ((bin str)) -> bool (!io !fs !net !exec !try)
+  ;; 1. fwd_infer: D=15 (not multiple of 16) -> 719
+  (check-trap-case! bin "trap-fwd-odd-d" (bfm/bfm-tc-fwd-name 'bf16 nil) (bfm/bfm-tc-fwd-ptx 'bf16 nil) 64
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:16 s:u32:16")
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 6 r:bf16:p:0 r:bf16:p:1 w:bf16:r:0 s:u32:16 s:u32:15 s:u32:16")
+    (list (cons 'bf16 256) (cons 'bf16 256)))
+  ;; 2. fwd_train: undersized output slice (255 < 256) -> 719
+  (check-trap-case! bin "trap-fwd-short" (bfm/bfm-tc-fwd-name 'f16 t) (bfm/bfm-tc-fwd-ptx 'f16 t) 64
+    (list "ALLOC f16 256" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
+    (list "ALLOC f16 255" "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 64 1 1 0 7 r:f16:p:0 r:f16:p:1 w:f16:r:0 w:f16:r:1 s:u32:16 s:u32:16 s:u32:16")
+    (list (cons 'f16 256) (cons 'f16 256)))
+  ;; 3. bwd_dx: bad grid (gx=2 for D=16) -> 719
+  (check-trap-case! bin "trap-dx-grid" (bfm/bfm-tc-bwd-dx-name 'bf16) (bfm/bfm-tc-bwd-dx-ptx 'bf16) 128
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 8 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 r:bf16:p:3 w:bf16:r:0 s:u32:16 s:u32:16 s:u32:16")
+    (list "ALLOC bf16 256" "KERNEL_LAUNCH 1 2 1 1 128 1 1 0 8 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 r:bf16:p:3 w:bf16:r:0 s:u32:16 s:u32:16 s:u32:16")
+    (list (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256)))
+  ;; 4. bwd_dv_s1: Sk=0 -> 719
+  (check-trap-case! bin "trap-dv-s1-sk0" (bfm/bfm-tc-bwd-dv-s1-name 'bf16) (bfm/bfm-tc-bwd-dv-s1-ptx 'bf16) 128
+    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 10 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 r:bf16:p:3 s:u32:16 s:u32:16 s:u32:16 s:u32:1")
+    (list "ALLOC f32 256" "ALLOC f32 256" "KERNEL_LAUNCH 1 1 1 1 128 1 1 0 10 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:f32:r:0 w:f32:r:1 r:bf16:p:3 s:u32:16 s:u32:16 s:u32:16 s:u32:0")
+    (list (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256) (cons 'bf16 256)))
+  ;; 5. bwd_dv_s2: undersized dv slice (255 < 256) -> 719
+  (check-trap-case! bin "trap-dv-s2-short" (bfm/bfm-tc-bwd-dv-s2-name 'f16) (bfm/bfm-tc-bwd-dv-s2-ptx 'f16) 256
+    (list "ALLOC f16 256" "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f16:p:2 w:f16:r:0 s:u32:256 s:u32:1")
+    (list "ALLOC f16 255" "KERNEL_LAUNCH 1 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 r:f16:p:2 w:f16:r:0 s:u32:256 s:u32:1")
+    (list (cons 'f32 256) (cons 'f32 256) (cons 'f16 256)))
+  t)
+
+;; Computes exact FP64 BFM forward for one output element (row b, col r): 0.5 * ((x.v)^2 - (x^2.v^2)).
+(def- bfm-elem-f64 ((x f32-vec) (v f32-vec) (dd i64) (rr i64) (b i64) (r i64) (k i64) (xv f64) (s2 f64)) -> f64
+  (if (fx>= k dd) (f64* 0.5 (f64- (f64* xv xv) s2))
+    (let ((xk (f64 (f32-vec-ref x (fx+ (fx* b dd) k))))
+          (vk (f64 (f32-vec-ref v (fx+ (fx* k rr) r)))))
+      (bfm-elem-f64 x v dd rr b r (fx+ k 1)
+                    (f64+ xv (f64* xk vk))
+                    (f64+ s2 (f64* (f64* xk xk) (f64* vk vk)))))))
+
+;; Accumulates squared error and reference energy across all R columns of sampled rows.
+(def- bfm-rows-err ((go f32-vec) (x f32-vec) (v f32-vec) (dd i64) (rr i64)
+                    (rows (list i64)) (r i64) (se f64) (sr f64)) -> f64
+  (cond
+    ((null rows) (if (f64< sr 1e-12) 0.0 (f64sqrt (f64/ se sr))))
+    ((fx>= r rr) (bfm-rows-err go x v dd rr (cdr rows) 0 se sr))
+    (t (let* ((b (car rows))
+              (ref (bfm-elem-f64 x v dd rr b r 0 0.0 0.0))
+              (got (f64 (f32-vec-ref go (fx+ (fx* b rr) r))))
+              (d (f64- got ref)))
+         (bfm-rows-err go x v dd rr rows (fx+ r 1) (f64+ se (f64* d d)) (f64+ sr (f64* ref ref)))))))
+
+;; Asserts every element of v[i..n) equals want within tol.
+(def- assert-all-close! ((lbl str) (v f32-vec) (i i64) (n i64) (want f64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let* ((got (f64 (f32-vec-ref v i)))
+           (d (f64- got want))
+           (ad (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (assert-true (cat lbl " idx=" (str i) " got=" (str got) " want=" (str want))
+                   (and (f64= (f64- got got) 0.0) (not (f64> ad tol))))
+      (assert-all-close! lbl v (fx+ i 1) n want tol))))
+
+;; Runs f16 BFM forward plan with constant X=xv, V=vv and asserts every output equals want.
+(def- check-f16-const-case! ((sess rt/RtSession) (lbl str) (bb i64) (dd i64) (rr i64)
+                             (xv f64) (vv f64) (want f64)) -> bool (!io !fs !net !try)
+  (let* ((cfg (rc/make-rcbfmcfg 'f16 bb dd rr))
+         (hx (upload-dt! sess 'f16 (f32-vec-make (fx* bb dd) xv)))
+         (hv (upload-dt! sess 'f16 (f32-vec-make (fx* dd rr) vv)))
+         (hf (unwrap (cat "hf-" lbl)
+               (rc/rc-bfm-fwd-plan-compile!
+                 (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                 (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                 cfg (put (put (map) "x" "p:0") "v" "p:1") 2)))
+         (of (unwrap (cat "rf-" lbl)
+               (rc/rc-plan-run! (lambda ((pid i64) (i (list i64)) (o (list i64))) (rt/rt-plan-run sess pid i o))
+                                hf (list hx hv) nil)))
+         (go (dl-f32! sess (at of 0))))
+    (assert-all-close! lbl go 0 (fx* bb rr) want 0.0)
+    (rt/rt-free sess (at of 0)) (rt/rt-free sess hx) (rt/rt-free sess hv)
+    (unwrap (cat "pf-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hf))
+    t))
+
+;; Runs 16-bit BFM train plan (fwd_train + bwd_dx + bwd_dv_s1 + bwd_dv_s2) with constant inputs
+;; and asserts every element of Y, dX, and dV matches the exact finite FP64 reference.
+(def- check-train-const-case! ((sess rt/RtSession) (lbl str) (dt sym) (bb i64) (dd i64) (rr i64)
+                               (xv f64) (vv f64) (dyv f64)
+                               (want-y f64) (want-dx f64) (want-dv f64)) -> bool (!io !fs !net !try)
+  (let* ((cfg (rc/make-rcbfmcfg dt bb dd rr))
+         (hx (upload-dt! sess dt (f32-vec-make (fx* bb dd) xv)))
+         (hv (upload-dt! sess dt (f32-vec-make (fx* dd rr) vv)))
+         (hdy (upload-dt! sess dt (f32-vec-make (fx* bb rr) dyv)))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gy (dl-f32! sess (at otrn 0)))
+         (gdx (dl-f32! sess (at otrn 1)))
+         (gdv (dl-f32! sess (at otrn 2))))
+    (assert-all-close! (cat lbl "_Y") gy 0 (fx* bb rr) want-y 0.0)
+    (assert-all-close! (cat lbl "_dX") gdx 0 (fx* bb dd) want-dx 0.0)
+    (assert-all-close! (cat lbl "_dV") gdv 0 (fx* dd rr) want-dv 0.0)
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Fills column 0 of dY[b, 0] for b in [lo, hi) with val.
+(def- fill-dy-col0! ((v !f32-vec) (b i64) (hi i64) (rr i64) (val f64)) -> !f32-vec
+  (if (fx>= b hi) v
+    (let (((v1 !f32-vec) (put v (fx* b rr) val)))
+      (fill-dy-col0! v1 (fx+ b 1) hi rr val))))
+
+;; Fills column col of X[b, col] for b in [lo, hi) with val (row stride dd).
+(def- fill-x-col! ((v !f32-vec) (b i64) (hi i64) (dd i64) (col i64) (val f64)) -> !f32-vec
+  (if (fx>= b hi) v
+    (let (((v1 !f32-vec) (put v (fx+ (fx* b dd) col) val)))
+      (fill-x-col! v1 (fx+ b 1) hi dd col val))))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case where split 0 has cancelling
+;; (part_va, part_vb) = (2^67, 2^67) and split 1 has (0, 1) with V[0,0] = 1 -> dV[0,0] == -1.0.
+(def- check-dv-s2-split-cancel-small! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true "s2-small-sk2" (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (fill-x-col! x0 0 256 dd 0 1.0)))
+               (fill-x-col! x1 128 256 dd 1 1.0)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0)))
+               (put v1 rr -1.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (fill-dy-col0! y0 0 128 rr 1152921504606846976.0)))
+                (fill-dy-col0! y1 128 256 rr 0.0078125)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap "ht-s2-small"
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap "rt-s2-small" (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat "bf16_dv_s2_split_cancel_small dV[0,0]=" (str got0) " want=-1.0")
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 -1.0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap "pt-s2-small" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case where split 0 has (part_va, part_vb) = (2^55, 1)
+;; and split 1 has (-2^55, 0) with V[0,0] = 1 -> cross-split cancellation preserves -1.0 exactly.
+(def- check-dv-s2-cross-split-cancel! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true "s2-cross-sk2" (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (put x0 0 1.0))
+                    ((x2 !f32-vec) (put x1 1 1.0))
+                    ((x3 !f32-vec) (put x2 2048 1.0))
+                    ((x4 !f32-vec) (put x3 2049 1.0))
+                    ((x5 !f32-vec) (put x4 2064 1.0)))
+               (put x5 2065 -2.7755575615628914e-17)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0)))
+               (put v1 rr 36028797018963968.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (put y0 0 1.0))
+                     ((y2 !f32-vec) (put y1 2048 -1.0)))
+                (put y2 2064 1.0)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap "ht-s2-cross"
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap "rt-s2-cross" (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat "bf16_dv_s2_cross_split_cancel dV[0,0]=" (str got0) " want=-1.0")
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 -1.0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap "pt-s2-cross" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=384, D=16, R=16, Sk=3 train case where splits produce
+;; (2^110, -2^54), (-1, 2^54), and (-2^110, -1 + add-vb) with V[0,0] = 1 -> exact want0.
+(def- check-dv-s2-three-split-cancel! ((sess rt/RtSession) (lbl str) (add-vb f64)
+                                       (want0 f64)) -> bool (!io !fs !net !try)
+  (let* ((bb 384) (dd 16) (rr 16)
+         (p28 268435456.0) (m28 (f64/ 1.0 p28))
+         (p54 18014398509481984.0) (p56 72057594037927936.0)
+         (_sk (assert-true (cat lbl "-sk3") (fx= (bfm/bfm-tc-dv-splits bb dd rr) 3)))
+         (vx (let* (((x0 !f32-vec) (f32-vec-make (fx* bb dd) 0.0))
+                    ((x1 !f32-vec) (put x0 0 1.0))
+                    ((x2 !f32-vec) (put x1 1 -1.0))
+                    ((x3 !f32-vec) (put x2 (fx* 128 dd) 1.0))
+                    ((x4 !f32-vec) (put x3 (fx+ (fx* 128 dd) 2) -1.0))
+                    ((x5 !f32-vec) (put x4 (fx* 129 dd) m28))
+                    ((x6 !f32-vec) (put x5 (fx+ (fx* 129 dd) 3) (f64- 0.0 p28)))
+                    ((x7 !f32-vec) (put x6 (fx* 256 dd) 1.0))
+                    ((x8 !f32-vec) (put x7 (fx+ (fx* 256 dd) 1) p54))
+                    ((x9 !f32-vec) (put x8 (fx* 288 dd) 1.0)))
+               (put x9 (fx+ (fx* 288 dd) 2) -1.0)))
+         (vv (let* (((v0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((v1 !f32-vec) (put v0 0 1.0))
+                    ((v2 !f32-vec) (put v1 rr p56))
+                    ((v3 !f32-vec) (put v2 (fx* 2 rr) 1.0)))
+               (put v3 (fx* 3 rr) 1.0)))
+         (vdy (let* (((y0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((y1 !f32-vec) (put y0 0 (f64- 0.0 p54)))
+                     ((y2 !f32-vec) (put y1 (fx* 128 rr) p54))
+                     ((y3 !f32-vec) (put y2 (fx* 129 rr) 1.0))
+                     ((y4 !f32-vec) (put y3 (fx* 256 rr) -1.0)))
+                (put y4 (fx* 288 rr) add-vb)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0))))
+    (assert-true (cat lbl " dV[0,0]=" (str got0) " want=" (str want0))
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 want0)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Runs a BF16 B=256, D=16, R=16, Sk=2 train case with X=1, V[0,0]=v0, V[1,0]=-v0,
+;; dY[0..127,0]=dy0, dY[128..255,0]=dy1, and asserts exact dV[0,0] and dV[1,0].
+(def- check-dv-s2-case! ((sess rt/RtSession) (lbl str) (v0 f64) (dy0 f64) (dy1 f64)
+                         (want0 f64) (want1 f64)) -> bool (!io !fs !net !try)
+  (let* ((bb 256) (dd 16) (rr 16)
+         (_sk (assert-true (cat lbl "-sk2") (fx= (bfm/bfm-tc-dv-splits bb dd rr) 2)))
+         (vx (f32-vec-make (fx* bb dd) 1.0))
+         (vv (let* (((d0 !f32-vec) (f32-vec-make (fx* dd rr) 0.0))
+                    ((d1 !f32-vec) (put d0 0 v0)))
+               (put d1 rr (f64- 0.0 v0))))
+         (vdy (let* (((d0 !f32-vec) (f32-vec-make (fx* bb rr) 0.0))
+                     ((d1 !f32-vec) (fill-dy-col0! d0 0 128 rr dy0)))
+                (fill-dy-col0! d1 128 256 rr dy1)))
+         (hx (upload-dt! sess 'bf16 vx))
+         (hv (upload-dt! sess 'bf16 vv))
+         (hdy (upload-dt! sess 'bf16 vdy))
+         (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (htrn (unwrap (cat "ht-" lbl)
+                 (rc/rc-bfm-train-plan-compile!
+                   (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                   (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                   cfg (param-refs (rc/rc-bfm-train-input-keys) 0 (map)) 3)))
+         (otrn (unwrap (cat "rt-" lbl) (rt/rt-plan-run sess (rc/rchandle-pid htrn) (list hx hv hdy) nil)))
+         (gdv (dl-f32! sess (at otrn 2)))
+         (got0 (f64 (f32-vec-ref gdv 0)))
+         (got1 (f64 (f32-vec-ref gdv rr))))
+    (assert-true (cat lbl " dV[0,0]=" (str got0) " want=" (str want0))
+                 (and (f64= (f64- got0 got0) 0.0) (f64= got0 want0)))
+    (assert-true (cat lbl " dV[1,0]=" (str got1) " want=" (str want1))
+                 (and (f64= (f64- got1 got1) 0.0) (f64= got1 want1)))
+    (rt/rt-free sess (at otrn 0)) (rt/rt-free sess (at otrn 1)) (rt/rt-free sess (at otrn 2))
+    (rt/rt-free sess hx) (rt/rt-free sess hv) (rt/rt-free sess hdy)
+    (unwrap (cat "pt-" lbl) (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) htrn))
+    t))
+
+;; Regression (bfm-sq-overflow): FP16 and BF16 BFM forward + full train where X^2 or V^2
+;; overflows 16-bit (or FP32 for BF16 2^64) while X*V = 1.0 is exact -> finite exact Y, dX, dV,
+;; plus Split-K dV stage-2 FP64 reduction (exact cancellation and unscaled-sum overflow).
+(def- check-sq-overflow! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((p64 18446744073709551616.0)
+         (m64 (f64/ 1.0 p64))
+         (p118 (f64* p64 18014398509481984.0))
+         (p120 (f64* p118 4.0)))
+    (check-f16-const-case! sess "f16_sq_ovf_B1_D16_R16" 1 16 16 256.0 0.00390625 120.0)
+    (check-f16-const-case! sess "f16_sq_ovf_B48_D96_R80" 48 96 80 256.0 0.00390625 4560.0)
+    (check-f16-const-case! sess "f16_norm_B1_D16_R16" 1 16 16 2.0 0.5 120.0)
+    ;; FP16 X^2 overflow: X=256 (X^2 overflows f16 -> dV must be 240.0, NOT -Inf)
+    (check-train-const-case! sess "f16_trn_xovf_B1_D16_R16" 'f16 1 16 16
+                             256.0 0.00390625 0.0625 120.0 0.05859375 240.0)
+    ;; FP16 V^2 overflow: V=256 (V^2 overflows f16 -> dX must be 3840.0, NOT -Inf)
+    (check-train-const-case! sess "f16_trn_vovf_B1_D16_R16" 'f16 1 16 16
+                             0.00390625 256.0 0.0625 120.0 3840.0 0.003662109375)
+    ;; FP16 Split-K (Sk=2) X^2 overflow: exercises b_start/b_end slice in bwd_dv_s1
+    (check-train-const-case! sess "f16_trn_xovf_sk_B256_D16_R16" 'f16 256 16 16
+                             256.0 0.00390625 0.00048828125 120.0 0.000457763671875 480.0)
+    ;; BF16 extreme-exponent V^2 overflow (2^128 overflows FP32): X=2^-64, V=2^64, dY=1 -> dX = 240 * 2^64
+    (check-train-const-case! sess "bf16_trn_vovf_B1_D16_R16" 'bf16 1 16 16
+                             m64 p64 1.0 120.0 (f64* 240.0 p64) (f64* 15.0 m64))
+    ;; BF16 extreme-exponent X^2 overflow (2^128 overflows FP32): X=2^64, V=2^-64, dY=1 -> dV = 15 * 2^64
+    (check-train-const-case! sess "bf16_trn_xovf_B1_D16_R16" 'bf16 1 16 16
+                             p64 m64 1.0 120.0 (f64* 240.0 m64) (f64* 15.0 p64))
+    ;; BF16 Split-K (Sk=2) extreme-exponent X^2 overflow: B=256, dY=2^-7, X=2^64, V=2^-64 -> dV = 30 * 2^64
+    (check-train-const-case! sess "bf16_trn_xovf_sk_B256_D16_R16" 'bf16 256 16 16
+                             p64 m64 0.0078125 120.0 (f64* 1.875 m64) (f64* 30.0 p64))
+    ;; BF16 Split-K (Sk=2) dV s2 cancellation: part_vb = +-2^125, V = +-16 -> dV = 0.0 (NOT +-Inf)
+    (check-dv-s2-case! sess "bf16_dv_s2_cancel" 16.0 p118 (f64- 0.0 p118) 0.0 0.0)
+    ;; BF16 Split-K (Sk=2) dV s2 unscaled-sum overflow: part_vb = 2^127 + 2^127, V = +-2^-64 -> dV = -+2^64
+    (check-dv-s2-case! sess "bf16_dv_s2_sum_ovf" m64 p120 p120 (f64- 0.0 p64) p64)
+    ;; BF16 Split-K (Sk=2) dV s2 per-split cancellation preserving small residual (-1.0)
+    (check-dv-s2-split-cancel-small! sess)
+    ;; BF16 Split-K (Sk=2) dV s2 cross-split cancellation ((2^55,1) + (-2^55,0) -> -1.0)
+    (check-dv-s2-cross-split-cancel! sess)
+    ;; BF16 Split-K (Sk=3) exact 3-split cancellation ((2^110,-2^54) + (-1,2^54) + (-2^110,-1|0) -> 0.0|-1.0)
+    (check-dv-s2-three-split-cancel! sess "bf16_dv_s2_3split_cancel_zero" 0.0 0.0)
+    (check-dv-s2-three-split-cancel! sess "bf16_dv_s2_3split_cancel_neg1" 1.0 -1.0)
+    t))
+
+;; Exact benchmark shape 4096x1024x128 check with random det-f32 inputs and FP64 sampled-row oracle.
+(def- check-4096-sampled! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((bb 4096) (dd 1024) (rr 128) (cfg (rc/make-rcbfmcfg 'bf16 bb dd rr))
+         (x (det-f32 (fx* bb dd) 131 0.25))
+         (v (det-f32 (fx* dd rr) 257 0.25))
+         (hx (upload-dt! sess 'bf16 x))
+         (hv (upload-dt! sess 'bf16 v))
+         (hf (unwrap "hf4k" (rc/rc-bfm-fwd-plan-compile!
+                              (lambda ((nm str) (ptx str) (bx i64)) (load-ptx! sess nm ptx bx))
+                              (lambda ((ni i64) (o (list i64)) (ls (list str))) (rt/rt-plan-create sess ni o ls))
+                              cfg (put (put (map) "x" "p:0") "v" "p:1") 2)))
+         (of (unwrap "rf4k" (rc/rc-plan-run! (lambda ((pid i64) (i (list i64)) (o (list i64))) (rt/rt-plan-run sess pid i o)) hf (list hx hv) nil)))
+         (go (dl-f32! sess (at of 0)))
+         (rows '(0 1 15 31 32 511 2047 4095))
+         (err (bfm-rows-err go x v dd rr rows 0 0.0 0.0)))
+    (assert-true (cat "bf16_4096x1024x128_sampled_rel_l2=" (str err)) (f64< err 0.03))
+    (rt/rt-free sess (at of 0)) (rt/rt-free sess hx) (rt/rt-free sess hv)
+    (unwrap "pf4k" (rc/rc-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) hf))
+    t))
+
+(def xa-cli-main () -> i64 (!io !fs !net !exec !try)
+  (let* ((_g1a (gate-1a!))
+         (_p1a (print "[PASS] Gate 1a: ml.cuda_bfm_tc pure (--caps none, 0 !dyn, 0 bra.uni)\n"))
+         (_g1b (gate-1b!))
+         (_p1b (print "[PASS] Gate 1b: fail-closed eligibility, arch/dtype guards & grid invariants\n"))
+         (g1c-ran (gate-1c!))
+         (_p1c (print (if g1c-ran "[PASS] Gate 1c: 10 kernels (sm_80 x 6 + sm_90 x 3 = 90 compiles) ptxas -v 0-stack/0-spill/0-warn + sm_100 occ\n"
+                          "[SKIP] Gate 1c: ptxas not found (set ALIEN_ML_REQUIRE_CUDA=1 to fail)\n")))
+         (_g1d (gate-1d!))
+         (_p1d (print "[PASS] Gate 1d: semantic PTX guard evaluator (NULL/align/u32-wrap/host-parity)\n"))
+         (live (equal (sh/getenv-or "ALIEN_ML_CUDA_LIVE" "0") "1")))
+    (if (not live)
+      (progn (print "M30_CUDA_BFM_TC_CPU_PASS\n") 0)
+      (let* ((bin (sh/getenv-or "ALIEN_ML_RT" "ext/ml/build/alien-ml-rt"))
+             (sess (unwrap "rt" (rt/rt-start bin "cuda")))
+             (_fi (rt/rt-enable-fast-ipc! sess))
+             (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
+             (_sk (assert-true "g2a-sk-gt-1" (fx> (bfm/bfm-tc-dv-splits 256 128 64) 1)))
+             (_c1 (check-live-case! sess "bf16_B19_D48_R16"  'bf16 19  48 16))
+             (_c2 (check-live-case! sess "bf16_B65_D64_R32"  'bf16 65  64 32))
+             (_c3 (check-live-case! sess "bf16_B256_D128_R64" 'bf16 256 128 64))
+             (_c4 (check-live-case! sess "f16_B19_D16_R16"   'f16  19  16 16))
+             (_c5 (check-live-case! sess "f16_B65_D48_R32"   'f16  65  48 32))
+             (_c6 (check-live-case! sess "f16_B256_D128_R64" 'f16  256 128 64))
+             (_c7 (check-live-case! sess "bf16_B129_D112_R192" 'bf16 129 112 192))
+             (_c8 (check-live-case! sess "f16_B200_D176_R80"   'f16  200 176 80))
+             (_cs1 (check-fwd-slow-path! sess "slow_bf16_B129_D112_R192" 'bf16 nil 129 112 192))
+             (_cs2 (check-fwd-slow-path! sess "slow_f16_B200_D176_R80"   'f16  t   200 176 80))
+             (_cov (check-sq-overflow! sess))
+             ;; Exact benchmark shape 4096x1024x128 random det-f32 parity check across 8 sampled rows x 128 cols
+             (_c4k (check-4096-sampled! sess))
+             (_p2a (print "[PASS] Gate 2a: live GPU FP64 parity (bf16/f16, fwd_infer+train, interior M/N+D%64!=0, forced L_FWD_SLOW)\n"))
+             (_g2b (gate-2b! sess))
+             (_p2b (print "[PASS] Gate 2b: A/B/A CUDA Graph replay (cgraph=1, A1/B parity, B!=A1, raw-bit A2==A1, 0 leaks)\n"))
+             (_st (rt/rt-stop sess))
+             (skip-traps (equal (sh/getenv-or "ALIEN_ML_SKIP_TRAPS" "0") "1"))
+             (_g2c (if skip-traps t (gate-2c! bin)))
+             (_p2c (print (if skip-traps "[SKIP] Gate 2c: traps skipped for sanitizer run\n"
+                              "[PASS] Gate 2c: 5 live 719 trap guards across all 4 kernel families\n"))))
+        (print "M30_CUDA_BFM_TC_PASS\n")
+        0))))

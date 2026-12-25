@@ -1,0 +1,786 @@
+;;; tests/ml/models/m11_ref_math.aln -- Shared float64 MLA/MoE math, routing, FP8/W4, and trace utilities
+;;; Used by Pure-Alien references m11_{deepseek_r1,kimi_k2,frontier_2t_turbo,moe_w4_tc}_ref.aln.
+
+(module m11_ref_math
+  (import str :as s)
+  (import binfmt_wire :as wire)
+  (import sjson :as j)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import m11_ref_common :as rc)
+  (export e4m3-mag-table e4m3-full-table
+          fp8-f32 w4-values kv-fp8-rows
+          yarn-tables rmsnorm rope-rows rope-heads
+          matmul-nt matvec-t mlp-swiglu mla-attention
+          noaux-tc-route route-ids-equal?
+          read-trace read-routes trace-assemble! trace-compare! validate-logits!
+          cosine-sim max-abs-diff max-abs-prefix-diff max-abs-vec)
+
+  ;; Builds 127-entry non-negative E4M3 magnitude table.
+  (def- mag-loop ((v !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i 127) v (mag-loop (f64-vec-set v i (rc/e4m3-val i)) (fx+ i 1))))
+
+  ;; Returns 127-entry non-negative E4M3 magnitude table.
+  (def e4m3-mag-table () -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make 127 0.0))) (mag-loop b 0)))
+
+  ;; Builds 256-entry E4M3 lookup table (f32-rounded values; NaN for 0x7f/0xff).
+  (def- full-loop ((v !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i 256) v (full-loop (f64-vec-set v i (rc/f32-round (rc/e4m3-val i))) (fx+ i 1))))
+
+  ;; Returns 256-entry E4M3 lookup table.
+  (def e4m3-full-table () -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make 256 0.0))) (full-loop b 0)))
+
+  ;; Blockwise FP8-E4M3 x F32 scale_inv dequantization (f32 IEEE product -> f64-vec[r*c]).
+  (def- fp8-loop ((codes u8-vec) (sc f64-vec) (tab f64-vec) (out !f64-vec)
+                  (r i64) (c i64) (i i64) (j i64) (bc i64)) -> f64-vec
+    (cond
+      ((fx>= i r) out)
+      ((fx>= j c) (fp8-loop codes sc tab out r c (fx+ i 1) 0 bc))
+      (t
+       (let* ((idx (fx+ (fx* i c) j))
+              (sval (f64-vec-ref sc (fx+ (fx* (fxshr i 7) bc) (fxshr j 7))))
+              (v (rc/f32-round (f64* (f64-vec-ref tab (u8-vec-ref codes idx)) sval))))
+         (fp8-loop codes sc tab (f64-vec-set out idx v) r c i (fx+ j 1) bc)))))
+
+  ;; Dequantizes codes[r, c] (u8) with scale_inv[ceil(r/128), ceil(c/128)] (f32 in f64-vec) -> f64-vec[r*c].
+  (def fp8-f32 ((codes u8-vec) (sc f64-vec) (r i64) (c i64)) -> f64-vec
+    (let ((bc (fxshr (fx+ c 127) 7))
+          ((b !f64-vec) (f64-vec-make (fx* r c) 0.0)))
+      (fp8-loop codes sc (e4m3-full-table) b r c 0 0 bc)))
+
+  ;; Finds max |w[base..base+128)| as f32-rounded value.
+  (def- w4-amax ((w f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end)
+      mx
+      (let ((a (rc/f64-abs (rc/f32-round (f64-vec-ref w i)))))
+        (w4-amax w (fx+ i 1) end (if (f64> a mx) a mx)))))
+
+  ;; Quantizes and unpacks one 128-element group via st_quant_w4's exact f32 rule.
+  (def- w4-grp-loop ((w f64-vec) (out !f64-vec) (base i64) (j i64) (sc f64)) -> !f64-vec
+    (if (fx>= j 128)
+      out
+      (let* ((idx (fx+ base j))
+             (v
+               (if (not (f64> sc 0.0))
+                 0.0
+                 (let* ((q0 (rc/f64-rint (rc/f32-round (f64/ (rc/f32-round (f64-vec-ref w idx)) sc))))
+                        (qc (cond ((f64< q0 -8.0) -8.0) ((f64> q0 7.0) 7.0) (t q0))))
+                   (rc/f32-round (f64* qc sc))))))
+        (w4-grp-loop w (f64-vec-set out idx v) base (fx+ j 1) sc))))
+
+  ;; Applies st_quant_w4 rule to all groups of w[n, k].
+  (def- w4-loop ((w f64-vec) (out !f64-vec) (g i64) (ng i64)) -> f64-vec
+    (if (fx>= g ng)
+      out
+      (let* ((base (fxshl g 7))
+             (am (w4-amax w base (fx+ base 128) 0.0))
+             (sc (rc/f32-round (f64/ am 7.0)))
+             ((out1 !f64-vec) (w4-grp-loop w out base 0 sc)))
+        (w4-loop w out1 (fx+ g 1) ng))))
+
+  ;; Exact f32 values (q * scale) a W4T matrix of w[n, k] unpacks to (DS_W4_UNPACK_F32).
+  (def w4-values ((w f64-vec) (n i64) (k i64)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make (fx* n k) 0.0)))
+      (w4-loop w b 0 (fxshr (fx* n k) 7))))
+
+  ;; Quantizes one BF16-rounded 512-dim c_kv row to FP8 E4M3 with power-of-two scale.
+  (def- kv-fp8-col ((ckv f64-vec) (tab f64-vec) (out !f64-vec) (base i64) (j i64) (d i64) (sc f64) (inv f64))
+      -> !f64-vec
+    (if (fx>= j d)
+      out
+      (let* ((idx (fx+ base j))
+             (rv (rc/rbf (f64-vec-ref ckv idx)))
+             (dq (cdr (rc/e4m3-encode tab (f64* rv inv)))))
+        (kv-fp8-col ckv tab (f64-vec-set out idx (f64* dq sc)) base (fx+ j 1) d sc inv))))
+
+  ;; Finds row amax after BF16 rounding.
+  (def- kv-row-amax ((ckv f64-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
+    (if (fx>= j d)
+      mx
+      (let ((a (rc/f64-abs (rc/rbf (f64-vec-ref ckv (fx+ base j))))))
+        (kv-row-amax ckv base (fx+ j 1) d (if (f64> a mx) a mx)))))
+
+  ;; Quantizes all S rows of ckv[S, D] like the FP8 latent cache.
+  (def- kv-fp8-loop ((ckv f64-vec) (tab f64-vec) (out !f64-vec) (r i64) (s0 i64) (d i64)) -> f64-vec
+    (if (fx>= r s0)
+      out
+      (let* ((base (fx* r d))
+             (am (kv-row-amax ckv base 0 d 0.0))
+             (e (rc/scale-exp am))
+             (sc (mp/exp2 (f64 e)))
+             (inv (mp/exp2 (f64 (fx- 0 e))))
+             ((out1 !f64-vec) (kv-fp8-col ckv tab out base 0 d sc inv)))
+        (kv-fp8-loop ckv tab out1 (fx+ r 1) s0 d))))
+
+  ;; FP8 latent cache quantization of ckv[S, 512].
+  (def kv-fp8-rows ((ckv f64-vec) (s0 i64) (d i64)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make (fx* s0 d) 0.0)))
+      (kv-fp8-loop ckv (e4m3-mag-table) b 0 s0 d)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; YaRN RoPE tables, RMSNorm, MatMul, SwiGLU, MLA Attention
+  ;; ---------------------------------------------------------------------------
+
+  ;; Builds inv_freq[32] (f32-rounded) for YaRN RoPE.
+  (def- yarn-inv-loop ((inv !f64-vec) (j i64) (theta f64) (factor f64) (lo f64) (hi f64)) -> f64-vec
+    (if (fx>= j 32)
+      inv
+      (let* ((extra (mp/pow theta (f64/ (f64- 0.0 (f64 (fx* 2 j))) 64.0)))
+             (r0 (f64/ (f64- (f64 j) lo) (f64- hi lo)))
+             (ramp (cond ((f64< r0 0.0) 0.0) ((f64> r0 1.0) 1.0) (t r0)))
+             (v (rc/f32-round (f64+ (f64* (f64/ extra factor) ramp) (f64* extra (f64- 1.0 ramp))))))
+        (yarn-inv-loop (f64-vec-set inv j v) (fx+ j 1) theta factor lo hi))))
+
+  ;; Fills cos[P, 32] and sin[P, 32] tables.
+  (def- yarn-cs-loop ((inv f64-vec) (cv !f64-vec) (sv !f64-vec) (p i64) (j i64) (n i64) (cs f64)) -> (pair f64-vec f64-vec)
+    (cond
+      ((fx>= p n) (cons cv sv))
+      ((fx>= j 32) (yarn-cs-loop inv cv sv (fx+ p 1) 0 n cs))
+      (t
+       (let* ((idx (fx+ (fx* p 32) j))
+              (ang (rc/f32-round (f64* (rc/f32-round (f64 p)) (f64-vec-ref inv j))))
+              (c1 (rc/f32-round (f64* (mp/cos ang) cs)))
+              (s1 (rc/f32-round (f64* (mp/sin ang) cs))))
+         (yarn-cs-loop inv (f64-vec-set cv idx c1) (f64-vec-set sv idx s1) p (fx+ j 1) n cs)))))
+
+  ;; Mirror of rt_ds_yarn_table: returns #(cos[P*32] sin[P*32] attn-scale).
+  (def yarn-tables ((p i64) (cfg any)) -> any
+    (let* ((rs (j/jget-map cfg "rope_scaling" (make-map)))
+           (theta (j/jget-f64 cfg "rope_theta" 10000.0))
+           (factor (j/jget-f64 rs "factor" 1.0))
+           (orig (j/jget-f64 rs "original_max_position_embeddings" 4096.0))
+           (bfast (j/jget-f64 rs "beta_fast" 32.0))
+           (bslow (j/jget-f64 rs "beta_slow" 1.0))
+           (msc (j/jget-f64 rs "mscale" 1.0))
+           (msa (j/jget-f64 rs "mscale_all_dim" 0.0))
+           (twopi 6.283185307179586)
+           (lnt (f64* 2.0 (mp/log theta)))
+           (lo0 (num/f64-floor (f64/ (f64* 64.0 (mp/log (f64/ orig (f64* bfast twopi)))) lnt)))
+           (lo (if (f64> lo0 0.0) lo0 0.0))
+           (hi0 (num/f64-ceil (f64/ (f64* 64.0 (mp/log (f64/ orig (f64* bslow twopi)))) lnt)))
+           (hi1 (if (f64< hi0 63.0) hi0 63.0))
+           (hi (if (f64= hi1 lo) (f64+ hi1 0.001) hi1))
+           (gm-msc (if (not (f64> factor 1.0)) 1.0 (f64+ (f64* (f64* 0.1 msc) (mp/log factor)) 1.0)))
+           (gm-msa (if (not (f64> factor 1.0)) 1.0 (f64+ (f64* (f64* 0.1 msa) (mp/log factor)) 1.0)))
+           (cs (f64/ gm-msc gm-msa))
+           (inv (let (((ib !f64-vec) (f64-vec-make 32 0.0))) (yarn-inv-loop ib 0 theta factor lo hi)))
+           (pair (let (((cb !f64-vec) (f64-vec-make (fx* p 32) 0.0))
+                       ((sb !f64-vec) (f64-vec-make (fx* p 32) 0.0)))
+                   (yarn-cs-loop inv cb sb 0 0 p cs)))
+           (m-all (if (or (not (f64> factor 1.0)) (f64= msa 0.0)) 1.0 gm-msa))
+           (scale (f64* (f64* (f64/ 1.0 (rc/f64-sqrt 192.0)) m-all) m-all)))
+      (vec (car pair) (cdr pair) scale)))
+
+  ;; Sum of squares of row base..base+d.
+  (def- row-sq-sum ((x f64-vec) (base i64) (j i64) (d i64) (acc f64)) -> f64
+    (if (fx>= j d)
+      acc
+      (let ((v (f64-vec-ref x (fx+ base j))))
+        (row-sq-sum x base (fx+ j 1) d (f64+ acc (f64* v v))))))
+
+  ;; Scales one RMSNorm row.
+  (def- rms-row! ((x f64-vec) (w f64-vec) (out !f64-vec) (base i64) (j i64) (d i64) (inv f64)) -> !f64-vec
+    (if (fx>= j d)
+      out
+      (let ((v (f64* (f64-vec-ref w j) (f64* (f64-vec-ref x (fx+ base j)) inv))))
+        (rms-row! x w (f64-vec-set out (fx+ base j) v) base (fx+ j 1) d inv))))
+
+  ;; Applies RMSNorm across S rows of width D.
+  (def- rms-loop ((x f64-vec) (w f64-vec) (out !f64-vec) (r i64) (s0 i64) (d i64) (eps f64)) -> f64-vec
+    (if (fx>= r s0)
+      out
+      (let* ((base (fx* r d))
+             (msq (f64/ (row-sq-sum x base 0 d 0.0) (f64 d)))
+             (inv (mp/rsqrt (f64+ msq eps)))
+             ((out1 !f64-vec) (rms-row! x w out base 0 d inv)))
+        (rms-loop x w out1 (fx+ r 1) s0 d eps))))
+
+  ;; RMSNorm(x[S, D], w[D], eps) -> f64-vec[S*D].
+  (def rmsnorm ((x f64-vec) (w f64-vec) (s0 i64) (d i64) (eps f64)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make (fx* s0 d) 0.0)))
+      (rms-loop x w b 0 s0 d eps)))
+
+  ;; Interleaved RoPE on one 64-dim vector at x[xoff..xoff+64) with cos/sin at cs-off -> out[ooff..ooff+64).
+  (def- rope64! ((x f64-vec) (xoff i64) (cv f64-vec) (sv f64-vec) (csoff i64) (out !f64-vec) (ooff i64) (j i64))
+      -> !f64-vec
+    (if (fx>= j 32)
+      out
+      (let* ((x0 (f64-vec-ref x (fx+ xoff (fxshl j 1))))
+             (x1 (f64-vec-ref x (fx+ xoff (fx+ (fxshl j 1) 1))))
+             (c (f64-vec-ref cv (fx+ csoff j)))
+             (s0 (f64-vec-ref sv (fx+ csoff j)))
+             ((out1 !f64-vec) (f64-vec-set out (fx+ ooff j) (f64- (f64* x0 c) (f64* x1 s0)))))
+        (rope64! x xoff cv sv csoff (f64-vec-set out1 (fx+ ooff (fx+ 32 j)) (f64+ (f64* x1 c) (f64* x0 s0)))
+                 ooff (fx+ j 1)))))
+
+  ;; Applies RoPE to x[S, stride] at column offset col-off (width 64) -> f64-vec[S*64].
+  (def- rope-rows-loop ((x f64-vec) (stride i64) (col-off i64) (cv f64-vec) (sv f64-vec) (out !f64-vec) (r i64) (s0 i64))
+      -> f64-vec
+    (if (fx>= r s0)
+      out
+      (let (((out1 !f64-vec) (rope64! x (fx+ (fx* r stride) col-off) cv sv (fx* r 32) out (fx* r 64) 0)))
+        (rope-rows-loop x stride col-off cv sv out1 (fx+ r 1) s0))))
+
+  ;; Applies RoPE to k_pe slice [S, 64] inside kva[S, stride] at col-off.
+  (def rope-rows ((x f64-vec) (s0 i64) (stride i64) (col-off i64) (cv f64-vec) (sv f64-vec)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make (fx* s0 64) 0.0)))
+      (rope-rows-loop x stride col-off cv sv b 0 s0)))
+
+  ;; Applies RoPE to q[S, H, 192] at offset 128 -> qpe[S, H, 64].
+  (def- rope-heads-loop ((q f64-vec) (cv f64-vec) (sv f64-vec) (out !f64-vec) (r i64) (h i64) (s0 i64) (nh i64))
+      -> f64-vec
+    (cond
+      ((fx>= r s0) out)
+      ((fx>= h nh) (rope-heads-loop q cv sv out (fx+ r 1) 0 s0 nh))
+      (t
+       (let* ((qoff (fx+ (fx* (fx+ (fx* r nh) h) 192) 128))
+              (ooff (fx* (fx+ (fx* r nh) h) 64))
+              ((out1 !f64-vec) (rope64! q qoff cv sv (fx* r 32) out ooff 0)))
+         (rope-heads-loop q cv sv out1 r (fx+ h 1) s0 nh)))))
+
+  ;; Applies RoPE to q_pe slice of q[S, H, 192] -> f64-vec[S*H*64].
+  (def rope-heads ((q f64-vec) (s0 i64) (nh i64) (cv f64-vec) (sv f64-vec)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make (fx* (fx* s0 nh) 64) 0.0)))
+      (rope-heads-loop q cv sv b 0 0 s0 nh)))
+
+  ;; Dot product of A[aoff..aoff+k) and B[boff..boff+k).
+  (def- dot-k ((a f64-vec) (aoff i64) (b f64-vec) (boff i64) (j i64) (k i64) (acc f64)) -> f64
+    (if (fx>= j k)
+      acc
+      (dot-k a aoff b boff (fx+ j 1) k (f64+ acc (f64* (f64-vec-ref a (fx+ aoff j)) (f64-vec-ref b (fx+ boff j)))))))
+
+  ;; Inner column loop for A[M,K] @ B[N,K]^T.
+  (def- mm-nt-cols ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (j i64) (n i64) (k i64)) -> !f64-vec
+    (if (fx>= j n)
+      out
+      (let ((v (dot-k a (fx* i k) b (fx* j k) 0 k 0.0)))
+        (mm-nt-cols a b (f64-vec-set out (fx+ (fx* i n) j) v) i (fx+ j 1) n k))))
+
+  ;; Outer row loop for A[M,K] @ B[N,K]^T.
+  (def- mm-nt-rows ((a f64-vec) (b f64-vec) (out !f64-vec) (i i64) (m i64) (n i64) (k i64)) -> f64-vec
+    (if (fx>= i m) out
+      (let (((out1 !f64-vec) (mm-nt-cols a b out i 0 n k)))
+        (mm-nt-rows a b out1 (fx+ i 1) m n k))))
+
+  ;; Exact f64 matrix multiplication C[M, N] = A[M, K] @ B[N, K]^T.
+  (def matmul-nt ((a f64-vec) (b f64-vec) (m i64) (n i64) (k i64)) -> f64-vec
+    (let (((b0 !f64-vec) (f64-vec-make (fx* m n) 0.0)))
+      (mm-nt-rows a b b0 0 m n k)))
+
+  ;; Matrix-vector product W[N, K] @ x[K] -> y[N] (at offset xoff in x).
+  (def- mv-loop ((w f64-vec) (x f64-vec) (xoff i64) (out !f64-vec) (j i64) (n i64) (k i64)) -> f64-vec
+    (if (fx>= j n)
+      out
+      (mv-loop w x xoff (f64-vec-set out j (dot-k x xoff w (fx* j k) 0 k 0.0)) (fx+ j 1) n k)))
+
+  ;; Matrix-vector product W[N, K] @ x[xoff..xoff+K) -> f64-vec[N].
+  (def matvec-t ((w f64-vec) (x f64-vec) (xoff i64) (n i64) (k i64)) -> f64-vec
+    (let (((b !f64-vec) (f64-vec-make n 0.0)))
+      (mv-loop w x xoff b 0 n k)))
+
+  ;; Applies silu(g) * u into fresh out.
+  (def- swiglu-loop ((g f64-vec) (u f64-vec) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n)
+      out
+      (let* ((gv (f64-vec-ref g i))
+             (uv (f64-vec-ref u i))
+             (sv (f64* (mp/silu gv) uv)))
+        (swiglu-loop g u (f64-vec-set out i sv) (fx+ i 1) n))))
+
+  ;; SwiGLU MLP: (silu(x @ wg^T) * (x @ wu^T)) @ wd^T for x[S, D], wg/wu[F, D], wd[D, F].
+  (def mlp-swiglu ((x f64-vec) (wg f64-vec) (wu f64-vec) (wd f64-vec) (s0 i64) (d i64) (f i64)) -> f64-vec
+    (let* ((g (matmul-nt x wg s0 f d))
+           (u (matmul-nt x wu s0 f d))
+           (h (let (((hb !f64-vec) (f64-vec-make (fx* s0 f) 0.0)))
+                (swiglu-loop g u hb 0 (fx* s0 f)))))
+      (matmul-nt h wd s0 d f)))
+
+  ;; Computes attention scores for one (h, s) over t in [0..s] and returns max score.
+  (def- attn-scores! ((q f64-vec) (qpe f64-vec) (kv f64-vec) (kpe f64-vec) (sc !f64-vec)
+                      (h i64) (s i64) (nh i64) (scale f64) (t0 i64) (mx f64)) -> (pair f64-vec f64)
+    (if (fx> t0 s)
+      (cons sc mx)
+      (let* ((qoff (fx* (fx+ (fx* s nh) h) 192))
+             (qpoff (fx* (fx+ (fx* s nh) h) 64))
+             (koff (fx* (fx+ (fx* t0 nh) h) 256))
+             (d1 (dot-k q qoff kv koff 0 128 0.0))
+             (d2 (dot-k qpe qpoff kpe (fx* t0 64) 0 64 0.0))
+             (v (f64* (f64+ d1 d2) scale)))
+        (attn-scores! q qpe kv kpe (f64-vec-set sc t0 v) h s nh scale (fx+ t0 1) (if (f64> v mx) v mx)))))
+
+  ;; Exponentiates scores[0..s] shifted by mx into dst and returns (dst . sum).
+  (def- attn-exp! ((sc f64-vec) (dst !f64-vec) (t0 i64) (s i64) (mx f64) (sm f64)) -> (pair f64-vec f64)
+    (if (fx> t0 s)
+      (cons dst sm)
+      (let ((e (mp/exp (f64- (f64-vec-ref sc t0) mx))))
+        (attn-exp! sc (f64-vec-set dst t0 e) (fx+ t0 1) s mx (f64+ sm e)))))
+
+  ;; Accumulates weighted sum over V[t, h, 128..256) into out[s, h, 0..128).
+  (def- attn-v-dim ((sc f64-vec) (kv f64-vec) (out !f64-vec) (h i64) (s i64) (nh i64) (inv f64) (d i64)) -> !f64-vec
+    (if (fx>= d 128)
+      out
+      (let ((acc (attn-v-t sc kv h s nh d 0 0.0)))
+        (attn-v-dim sc kv (f64-vec-set out (fx+ (fx* (fx+ (fx* s nh) h) 128) d) (f64* acc inv))
+                    h s nh inv (fx+ d 1)))))
+
+  ;; Inner sum over t in [0..s] for one V dimension d.
+  (def- attn-v-t ((sc f64-vec) (kv f64-vec) (h i64) (s i64) (nh i64) (d i64) (t0 i64) (acc f64)) -> f64
+    (if (fx> t0 s)
+      acc
+      (let ((v (f64-vec-ref kv (fx+ (fx+ (fx* (fx+ (fx* t0 nh) h) 256) 128) d))))
+        (attn-v-t sc kv h s nh d (fx+ t0 1) (f64+ acc (f64* (f64-vec-ref sc t0) v))))))
+
+  ;; Naive materialized-K/V causal MLA attention loop over (s, h).
+  (def- mla-attn-loop ((q f64-vec) (qpe f64-vec) (kv f64-vec) (kpe f64-vec) (out !f64-vec)
+                       (s i64) (h i64) (s0 i64) (nh i64) (scale f64)) -> f64-vec
+    (cond
+      ((fx>= s s0) out)
+      ((fx>= h nh) (mla-attn-loop q qpe kv kpe out (fx+ s 1) 0 s0 nh scale))
+      (t
+       (let* ((sp (let (((scb !f64-vec) (f64-vec-make (fx+ s 1) 0.0)))
+                    (attn-scores! q qpe kv kpe scb h s nh scale 0 -1.0e308)))
+              (ep (let (((eb !f64-vec) (f64-vec-make (fx+ s 1) 0.0)))
+                    (attn-exp! (car sp) eb 0 s (cdr sp) 0.0)))
+              ((out1 !f64-vec) (attn-v-dim (car ep) kv out h s nh (f64/ 1.0 (cdr ep)) 0)))
+         (mla-attn-loop q qpe kv kpe out1 s (fx+ h 1) s0 nh scale)))))
+
+  ;; Causal MLA attention: returns o[S, H * 128].
+  (def mla-attention ((q f64-vec) (qpe f64-vec) (kv f64-vec) (kpe f64-vec) (s0 i64) (nh i64) (scale f64)) -> f64-vec
+    (let (((ob !f64-vec) (f64-vec-make (fx* (fx* s0 nh) 128) 0.0)))
+      (mla-attn-loop q qpe kv kpe ob 0 0 s0 nh scale)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Exact noaux_tc sigmoid-grouped routing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Keeps only the best k scores, breaking ties by lower index. Fixture k is at most eight.
+  (def- top-insert ((p (pair f64 i64)) (xs (list (pair f64 i64))) (k i64)) -> (list (pair f64 i64))
+    (cond
+      ((fx= k 0) nil)
+      ((null xs) (list p))
+      ((or (f64> (car p) (car (car xs)))
+           (and (f64= (car p) (car (car xs))) (fx< (cdr p) (cdr (car xs)))))
+       (cons p (take-k xs (fx- k 1) nil)))
+      (t (cons (car xs) (top-insert p (cdr xs) (fx- k 1))))))
+
+  ;; Takes first k elements of a list.
+  (def- take-k ((xs (list any)) (k i64) (acc (list any))) -> (list any)
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-k (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Top-2 sum of ch[start..end) for one expert group.
+  (def- grp-top2 ((ch f64-vec) (i i64) (end i64) (m1 f64) (m2 f64)) -> f64
+    (if (fx>= i end)
+      (f64+ m1 m2)
+      (let ((v (f64-vec-ref ch i)))
+        (cond
+          ((f64> v m1) (grp-top2 ch (fx+ i 1) end v m1))
+          ((f64> v m2) (grp-top2 ch (fx+ i 1) end m1 v))
+          (t (grp-top2 ch (fx+ i 1) end m1 m2))))))
+
+  ;; Computes every group score and retains the best tg groups for expert selection.
+  (def- grp-scores ((ch f64-vec) (g i64) (ng i64) (gsz i64) (tg i64) (v !f64-vec)
+                    (top (list (pair f64 i64)))) -> (pair f64-vec (list (pair f64 i64)))
+    (if (fx>= g ng)
+      (cons v top)
+      (let ((s2 (grp-top2 ch (fx* g gsz) (fx* (fx+ g 1) gsz) -1.0e308 -1.0e308)))
+        (grp-scores ch (fx+ g 1) ng gsz tg (f64-vec-set v g s2) (top-insert (cons s2 g) top tg)))))
+
+  ;; True iff integer x appears in list xs.
+  (def- mem-i64? ((x i64) (xs (list i64))) -> bool
+    (cond ((null xs) nil) ((fx= x (car xs)) t) (t (mem-i64? x (cdr xs)))))
+
+  ;; Retains the best k experts across the selected groups in one pass over the candidates.
+  (def- collect-grp-cands ((ch f64-vec) (gsel (list i64)) (gsz i64) (k i64)
+                           (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (null gsel)
+      acc
+      (let* ((g (car gsel))
+             (acc1 (collect-range-cands ch (fx* g gsz) (fx* (fx+ g 1) gsz) k acc)))
+        (collect-grp-cands ch (cdr gsel) gsz k acc1))))
+
+  ;; Scans one group's expert scores without sorting its full candidate list.
+  (def- collect-range-cands ((ch f64-vec) (i i64) (hi i64) (k i64)
+                             (acc (list (pair f64 i64)))) -> (list (pair f64 i64))
+    (if (fx>= i hi) acc
+      (collect-range-cands ch (fx+ i 1) hi k (top-insert (cons (f64-vec-ref ch i) i) acc k))))
+
+  ;; Computes worst near-tie gap for forced experts not in ref top-k.
+  (def- forced-gap ((fids (list i64)) (ref-ids (list i64)) (ch f64-vec) (gscore-v f64-vec)
+                    (gsz i64) (cut f64) (gcut f64) (worst f64)) -> f64
+    (if (null fids)
+      worst
+      (let ((e (car fids)))
+        (if (mem-i64? e ref-ids)
+          (forced-gap (cdr fids) ref-ids ch gscore-v gsz cut gcut worst)
+          (let* ((g1 (f64- cut (f64-vec-ref ch e)))
+                 (g2 (f64- gcut (f64-vec-ref gscore-v (fx/ e gsz))))
+                 (g (if (f64> g1 g2) g1 g2)))
+            (forced-gap (cdr fids) ref-ids ch gscore-v gsz cut gcut (if (f64> g worst) g worst)))))))
+
+  ;; Extracts index list from (val . idx) list.
+  (def- pair-idxs ((ps (list (pair f64 i64))) (acc (list i64))) -> (list i64)
+    (if (null ps) (reverse acc) (pair-idxs (cdr ps) (cons (cdr (car ps)) acc))))
+
+  ;; True iff two integer lists have identical sets (same length, every element of a in b).
+  (def- subset-ids? ((a (list i64)) (b (list i64))) -> bool
+    (or (null a) (and (mem-i64? (car a) b) (subset-ids? (cdr a) b))))
+
+  ;; Compares the selected expert sets, rejecting duplicate expert IDs on either side.
+  (def route-ids-equal? ((a (list i64)) (b (list i64))) -> bool
+    (and (fx= (len a) (len b))
+         (valid-route-ids? a 1152921504606846975) (valid-route-ids? b 1152921504606846975)
+         (subset-ids? a b)))
+
+  ;; Validates each routed expert before indexing, including duplicate IDs (at most eight per fixture).
+  (def- valid-route-ids? ((ids (list i64)) (ne i64)) -> bool
+    (or (null ids)
+        (and (fx>= (car ids) 0) (fx< (car ids) ne) (not (mem-i64? (car ids) (cdr ids)))
+             (valid-route-ids? (cdr ids) ne))))
+
+  ;; Computes weights for chosen expert ids on sigmoid row s[base..base+E).
+  (def- route-weights ((sv f64-vec) (base i64) (ids (list i64)) (norm bool) (rscale f64)) -> (list f64)
+    (let* ((raw (map-sig sv base ids nil))
+           (sm (sum-f64s raw 0.0))
+           (den (if norm (f64+ sm 1.0e-20) 1.0)))
+      (scale-f64s raw (f64/ rscale den) nil)))
+
+  ;; Reads sigmoid scores for selected ids.
+  (def- map-sig ((sv f64-vec) (base i64) (ids (list i64)) (acc (list f64))) -> (list f64)
+    (if (null ids) (reverse acc) (map-sig sv base (cdr ids) (cons (f64-vec-ref sv (fx+ base (car ids))) acc))))
+
+  ;; Sums a list of f64.
+  (def- sum-f64s ((xs (list f64)) (acc f64)) -> f64
+    (if (null xs) acc (sum-f64s (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Scales a list of f64.
+  (def- scale-f64s ((xs (list f64)) (k f64) (acc (list f64))) -> (list f64)
+    (if (null xs) (reverse acc) (scale-f64s (cdr xs) k (cons (f64* (car xs) k) acc))))
+
+  ;; Computes sigmoid(logits) and ch = s + bias for one row.
+  (def- route-row-prep ((lg f64-vec) (bias f64-vec) (sv !f64-vec) (ch !f64-vec) (base i64) (e i64) (ne i64))
+      -> (pair f64-vec f64-vec)
+    (if (fx>= e ne)
+      (cons sv ch)
+      (let* ((s0 (mp/sigmoid (f64-vec-ref lg (fx+ base e))))
+             (b0 (f64-vec-ref bias e)))
+        (route-row-prep lg bias (f64-vec-set sv e s0) (f64-vec-set ch e (f64+ s0 b0)) base (fx+ e 1) ne))))
+
+  ;; Routes all rows of logits[S, E] with noaux_tc; returns #(ids-list wts-list rows flips worst-gap).
+  (def- route-rows-loop ((lg f64-vec) (bias f64-vec) (s0 i64) (ne i64) (ng i64) (tg i64) (k i64)
+                         (norm bool) (rscale f64) (forced any) (r i64)
+                         (ids-acc (list (list i64))) (wts-acc (list (list f64)))
+                         (st-rows i64) (st-flips i64) (st-worst f64)) -> any
+    (if (fx>= r s0)
+      (vec (reverse ids-acc) (reverse wts-acc) st-rows st-flips st-worst)
+      (let* ((base (fx* r ne))
+             (gsz (fx/ ne ng))
+             (pr (let (((svb !f64-vec) (f64-vec-make ne 0.0)) ((chb !f64-vec) (f64-vec-make ne 0.0)))
+                   (route-row-prep lg bias svb chb base 0 ne)))
+             (sv (car pr))
+             (ch (cdr pr))
+             (groups (let (((gb !f64-vec) (f64-vec-make ng 0.0))) (grp-scores ch 0 ng gsz tg gb nil)))
+             (gtop (cdr groups))
+             (gsel (pair-idxs gtop nil))
+             (top-ps (collect-grp-cands ch gsel gsz k nil))
+             (ref-ids (pair-idxs top-ps nil))
+             (f-row (if (null forced) nil (car forced)))
+             (use-f (not (null f-row)))
+             (_valid (if (and use-f (not (and (fx= (len f-row) k) (valid-route-ids? f-row ne))))
+                       (error "forced route has invalid or duplicate expert IDs") t))
+             (same-set (if use-f (route-ids-equal? f-row ref-ids) t))
+             (gap
+               (if (and use-f (not same-set))
+                 (let* ((cut (car (nth (fx- k 1) top-ps)))
+                        (gcut (car (nth (fx- tg 1) gtop))))
+                   (forced-gap f-row ref-ids ch (car groups) gsz cut gcut 0.0))
+                 0.0))
+             (chosen (if use-f f-row ref-ids))
+             (wts (route-weights sv 0 chosen norm rscale)))
+        (route-rows-loop lg bias s0 ne ng tg k norm rscale (if (null forced) nil (cdr forced)) (fx+ r 1)
+                         (cons chosen ids-acc) (cons wts wts-acc)
+                         (if use-f (fx+ st-rows 1) st-rows)
+                         (if (and use-f (not same-set)) (fx+ st-flips 1) st-flips)
+                         (if (f64> gap st-worst) gap st-worst)))))
+
+  ;; Exact noaux_tc routing over logits[S, E] + bias[E]; returns #(ids-list wts-list rows flips worst).
+  (def noaux-tc-route ((lg f64-vec) (bias f64-vec) (s0 i64) (ne i64) (ng i64) (tg i64) (k i64)
+                       (norm bool) (rscale f64) (forced any)) -> any
+    (route-rows-loop lg bias s0 ne ng tg k norm rscale forced 0 nil nil 0 0 0.0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Trace I/O, assemble, compare, and vector metrics
+  ;; ---------------------------------------------------------------------------
+
+  ;; Parses space-separated floats into f64-vec.
+  (def- parse-f64s-loop ((xs (list str)) (v !f64-vec) (i i64)) -> f64-vec
+    (if (null xs)
+      v
+      (let ((x (rc/parse-f64-str (car xs) (f64/ 0.0 0.0))))
+        (if (num/f64-finite-p x)
+          (parse-f64s-loop (cdr xs) (f64-vec-set v i x) (fx+ i 1))
+          (error (cat "invalid trace logit: " (car xs)))))))
+
+  ;; Parses one decimal trace integer, never substituting zero for a parse error.
+  (def- trace-int ((raw str)) -> i64
+    (let ((v (s/parse-int-strict raw)))
+      (if (fixnump v) v (error (cat "invalid trace integer: " raw)))))
+
+  ;; Parses a route's expert IDs.
+  (def- parse-ints-loop ((xs (list str)) (acc (list i64))) -> (list i64)
+    (if (null xs)
+      (reverse acc)
+      (parse-ints-loop (cdr xs) (cons (trace-int (car xs)) acc))))
+
+  ;; Reads STEP lines from trace file -> list of #(step-idx tok-id logits-f64-vec).
+  (def- read-trace-lines ((ls (list str)) (acc (list any))) -> (list any)
+    (if (null ls)
+      (reverse acc)
+      (let ((fs (s/split-ws (car ls))))
+        (if (and (pairp fs) (equal (car fs) "STEP"))
+          (if (fx< (len fs) 4)
+            (error "trace STEP needs an index, token, and logits")
+            (let* ((k (trace-int (nth 1 fs)))
+                   (tok (trace-int (nth 2 fs)))
+                   (vs (cdr (cdr (cdr fs))))
+                   (fv (let (((b !f64-vec) (f64-vec-make (len vs) 0.0))) (parse-f64s-loop vs b 0))))
+              (read-trace-lines (cdr ls) (cons (vec k tok fv) acc))))
+          (read-trace-lines (cdr ls) acc)))))
+
+  ;; Reads a nonempty trace so missing data cannot count as a parity pass.
+  (def read-trace ((path str)) -> (list any) !fs-ro
+    (let ((steps (read-trace-lines (s/split-lines (read-file path)) nil)))
+      (if (null steps) (error (cat "trace has no STEP records: " path)) steps)))
+
+  ;; Validates token and logits sizes before forwarding teacher-forced token IDs into the model.
+  (def validate-logits! ((steps (list any)) (vocab i64)) -> bool
+    (if (null steps) t
+      (let* ((step (car steps)) (tok (at step 1)) (logits (at step 2)))
+        (if (and (fx>= tok 0) (fx< tok vocab) (fx= (f64-vec-len logits) vocab))
+          (validate-logits! (cdr steps) vocab)
+          (error "trace token or logits do not match the checkpoint vocabulary")))))
+
+  ;; Reads ROUTE lines into map of "pos:layer" -> (list i64).
+  (def- read-route-lines ((ls (list str)) (m (map str (list i64)))) -> (map str (list i64))
+    (if (null ls)
+      m
+      (let ((fs (s/split-ws (car ls))))
+        (if (and (pairp fs) (equal (car fs) "ROUTE"))
+          (if (fx< (len fs) 4)
+            (error "trace ROUTE needs a position, layer, and expert IDs")
+            (let* ((pos (trace-int (nth 1 fs)))
+                   (layer (trace-int (nth 2 fs)))
+                   (k (cat (str pos) ":" (str layer)))
+                   (ids (parse-ints-loop (cdr (cdr (cdr fs))) nil)))
+              (if (or (fx< pos 0) (fx< layer 0) (has m k))
+                (error (cat "invalid or duplicate trace ROUTE key: " k))
+                (read-route-lines (cdr ls) (put m k ids)))))
+          (read-route-lines (cdr ls) m)))))
+
+  ;; Reads ROUTE records from trace path into map "pos:layer" -> (list i64).
+  (def read-routes ((path str)) -> (map str (list i64)) !fs-ro
+    (read-route-lines (s/split-lines (read-file path)) (make-map)))
+
+  ;; True iff two route maps are identical.
+  (def- routes-eq? ((a (map str (list i64))) (b (map str (list i64)))) -> bool
+    (and (fx= (len a) (len b)) (routes-eq-keys? (map-keys a) a b)))
+
+  ;; Checks all keys of a match values in b.
+  (def- routes-eq-keys? ((ks (list str)) (a (map str (list i64))) (b (map str (list i64)))) -> bool
+    (cond
+      ((null ks) t)
+      ((and (has b (car ks)) (equal (get a (car ks)) (get b (car ks)))) (routes-eq-keys? (cdr ks) a b))
+      (t nil)))
+
+  ;; Verifies all route maps equal r0.
+  (def- all-routes-eq? ((r0 (map str (list i64))) (rs (list (map str (list i64))))) -> bool
+    (cond ((null rs) t) ((routes-eq? r0 (car rs)) (all-routes-eq? r0 (cdr rs))) (t nil)))
+
+  ;; Formats integer list with spaces.
+  (def- join-ints ((xs (list i64)) (sb !strbuf)) -> str
+    (if (null xs)
+      (strbuf-to-str sb)
+      (join-ints (cdr xs) (strbuf-push-str! (strbuf-push-byte! sb 32) (str (car xs))))))
+
+  ;; Formats f64-vec values with leading spaces.
+  (def- append-f64v ((v f64-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (append-f64v v (fx+ i 1) n (strbuf-push-str! (strbuf-push-byte! sb 32) (str (f64-vec-ref v i))))))
+
+  ;; Orders routes numerically by (position, layer), as in the original trace format.
+  (def- route-key-le? ((a str) (b str)) -> bool
+    (let* ((x (s/split-str a ":")) (y (s/split-str b ":"))
+           (xp (trace-int (car x))) (yp (trace-int (car y))))
+      (or (fx< xp yp) (and (fx= xp yp) (fx<= (trace-int (cadr x)) (trace-int (cadr y)))))))
+
+  ;; Appends ROUTE lines sorted by key into strbuf.
+  (def- write-route-lines ((ks (list str)) (r0 (map str (list i64))) (sb !strbuf)) -> !strbuf
+    (if (null ks)
+      sb
+      (let* ((k (car ks))
+             (ps (s/split-str k ":"))
+             (js (let (((jsb !strbuf) (strbuf-new 32))) (join-ints (get r0 k) jsb)))
+             (line (cat "ROUTE " (nth 0 ps) " " (nth 1 ps) js "\n")))
+        (write-route-lines (cdr ks) r0 (strbuf-push-str! sb line)))))
+
+  ;; Concatenates step k logits across all slices, failing if tokens disagree.
+  (def- append-step-slices ((parts (list (list any))) (k i64) (want-tok i64) (sb !strbuf)) -> !strbuf
+    (if (null parts)
+      (strbuf-push-byte! sb 10)
+      (let* ((st (car (car parts)))
+             (tok (at st 1))
+             (fv (at st 2)))
+        (if (not (fx= tok want-tok))
+          (error (cat "DS_REF ASSEMBLE FAIL step " (str k) ": ranks disagree on the token"))
+          (append-step-slices (cdr parts) k want-tok (append-f64v fv 0 (f64-vec-len fv) sb))))))
+
+  ;; Advances every slice cursor once, after equal step counts have been checked.
+  (def- next-steps ((parts (list (list any))) (acc (list (list any)))) -> (list (list any))
+    (if (null parts) (reverse acc) (next-steps (cdr parts) (cons (cdr (car parts)) acc))))
+
+  ;; Builds all STEP lines for trace-assemble!.
+  (def- build-step-lines ((parts (list (list any))) (k i64) (nsteps i64) (sb !strbuf)) -> str
+    (if (fx>= k nsteps)
+      (strbuf-to-str sb)
+      (let* ((tok (at (car (car parts)) 1))
+             (hdr (cat "STEP " (str k) " " (str tok)))
+             ((line !strbuf) (append-step-slices parts k tok (strbuf-push-str! sb hdr))))
+        (build-step-lines (next-steps parts nil) (fx+ k 1) nsteps line))))
+
+  ;; Rejects empty or mismatched slice traces before building an output file.
+  (def- slice-counts-ok? ((parts (list (list any))) (nsteps i64)) -> bool
+    (or (null parts) (and (fx= (len (car parts)) nsteps) (slice-counts-ok? (cdr parts) nsteps))))
+
+  ;; Reads all slice traces and routes.
+  (def- load-slices ((paths (list str)) (pa (list (list any))) (ra (list (map str (list i64)))))
+      -> (pair (list (list any)) (list (map str (list i64)))) !fs-ro
+    (if (null paths)
+      (cons (reverse pa) (reverse ra))
+      (load-slices (cdr paths) (cons (read-trace (car paths)) pa) (cons (read-routes (car paths)) ra))))
+
+  ;; Joins W vocab-parallel trace slices into one full trace; returns 0 on success, 1 on failure.
+  (def trace-assemble! ((out str) (slices (list str))) -> i64 (!io !fs !fs-ro)
+    (let* ((ld (load-slices slices nil nil))
+           (parts (car ld))
+           (routes (cdr ld)))
+      (cond
+        ((or (null parts) (null (car parts)) (not (slice-counts-ok? (cdr parts) (len (car parts)))))
+         (print "DS_REF ASSEMBLE FAIL: empty or mismatched slice traces") 1)
+        ((not (all-routes-eq? (car routes) (cdr routes)))
+         (print "DS_REF ASSEMBLE FAIL: ranks recorded different routing") 1)
+        (t
+         (let* ((r0 (car routes))
+                (nsteps (len (car parts)))
+                (res (let* (((rsb !strbuf) (strbuf-new 4096))
+                            ((rsb1 !strbuf) (write-route-lines (wire/sort-list (map-keys r0) route-key-le?) r0 rsb)))
+                       (build-step-lines parts 0 nsteps rsb1))))
+           (write-file out res)
+           (print (cat "DS_REF ASSEMBLED " (str (len slices)) " slices x " (str nsteps) " steps"))
+           0)))))
+
+  ;; Max abs difference between two equal-length f64-vecs.
+  (def- mad-loop ((a f64-vec) (b f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let ((d (rc/f64-abs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+        (if (num/f64-finite-p d)
+          (mad-loop a b (fx+ i 1) n (if (f64> d mx) d mx))
+          (f64/ 1.0 0.0)))))
+
+  ;; Compares the requested nonempty prefix, rejecting missing or non-finite values.
+  (def max-abs-prefix-diff ((a f64-vec) (b f64-vec) (n i64)) -> f64
+    (if (and (fx> n 0) (fx<= n (f64-vec-len a)) (fx<= n (f64-vec-len b)))
+      (mad-loop a b 0 n 0.0)
+      (f64/ 1.0 0.0)))
+
+  ;; Compares the complete vectors; rejects mismatched lengths as well as malformed data.
+  (def max-abs-diff ((a f64-vec) (b f64-vec)) -> f64
+    (if (fx= (f64-vec-len a) (f64-vec-len b))
+      (max-abs-prefix-diff a b (f64-vec-len a))
+      (f64/ 1.0 0.0)))
+
+  ;; Returns max |a[i]|.
+  (def- mabs-loop ((a f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n)
+      mx
+      (let ((v (rc/f64-abs (f64-vec-ref a i))))
+        (mabs-loop a (fx+ i 1) n (if (f64> v mx) v mx)))))
+
+  ;; Returns max |a[i]| over f64-vec.
+  (def max-abs-vec ((a f64-vec)) -> f64
+    (mabs-loop a 0 (f64-vec-len a) 0.0))
+
+  ;; Computes dot(a,b), dot(a,a), dot(b,b) for cosine similarity.
+  (def- cos-loop ((a f64-vec) (b f64-vec) (i i64) (n i64) (ab f64) (aa f64) (bb f64)) -> f64
+    (if (fx>= i n)
+      (let* ((den0 (rc/f64-sqrt (f64* aa bb)))
+             (den (if (f64> den0 1.0e-300) den0 1.0e-300))
+             (cs (f64/ ab den)))
+        (if (num/f64-finite-p cs) cs -1.0))
+      (let ((x (f64-vec-ref a i)) (y (f64-vec-ref b i)))
+        (cos-loop a b (fx+ i 1) n (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+  ;; Cosine similarity between two equal-length f64-vecs.
+  (def cosine-sim ((a f64-vec) (b f64-vec)) -> f64
+    (let ((n (f64-vec-len a)))
+      (if (and (fx> n 0) (fx= n (f64-vec-len b)))
+        (cos-loop a b 0 n 0.0 0.0 0.0)
+        -1.0)))
+
+  ;; Finds smallest position where routes ra and rb differ (or 1073741824 if identical).
+  (def- first-route-div ((ks (list str)) (ra (map str (list i64))) (rb (map str (list i64))) (best i64)) -> i64
+    (if (null ks)
+      best
+      (let* ((k (car ks))
+             (eqv (and (has ra k) (has rb k) (equal (get ra k) (get rb k))))
+             (pos (or (s/parse-int-strict (nth 0 (s/split-str k ":"))) 0)))
+        (first-route-div (cdr ks) ra rb (if (and (not eqv) (fx< pos best)) pos best)))))
+
+  ;; Finds max position recorded in route map keys (or -1 if empty).
+  (def- max-route-pos ((ks (list str)) (mx i64)) -> i64
+    (if (null ks)
+      mx
+      (let ((pos (or (s/parse-int-strict (nth 0 (s/split-str (car ks) ":"))) -1)))
+        (max-route-pos (cdr ks) (if (fx> pos mx) pos mx)))))
+
+  ;; Checks token equality across two traces.
+  (def- traces-same-tok? ((ta (list any)) (tb (list any))) -> bool
+    (cond
+      ((and (null ta) (null tb)) t)
+      ((or (null ta) (null tb)) nil)
+      ((fx= (at (car ta) 1) (at (car tb) 1)) (traces-same-tok? (cdr ta) (cdr tb)))
+      (t nil)))
+
+  ;; Compares logits across steps before first-div, returning (compared-count . mad).
+  (def- cmp-steps-loop ((ta (list any)) (tb (list any)) (k i64) (plen i64) (fdiv i64) (cnt i64) (mx f64)) -> (pair i64 f64)
+    (cond
+      ((null ta) (cons cnt mx))
+      ((fx< (fx- (fx+ plen k) 1) fdiv)
+       (let ((d (max-abs-diff (at (car ta) 2) (at (car tb) 2))))
+         (cmp-steps-loop (cdr ta) (cdr tb) (fx+ k 1) plen fdiv (fx+ cnt 1) (if (f64> d mx) d mx))))
+      (t (cmp-steps-loop (cdr ta) (cdr tb) (fx+ k 1) plen fdiv cnt mx))))
+
+  ;; Compares two traces (identical tokens & routing, logits within tol); returns 0 on PASS, 1 on FAIL.
+  (def trace-compare! ((a str) (b str) (tol f64)) -> i64 (!io !fs-ro)
+    (let* ((ta (read-trace a))
+           (tb (read-trace b))
+           (ra (read-routes a))
+           (rb (read-routes b))
+           (same (and (fx= (len ta) (len tb)) (traces-same-tok? ta tb)))
+           (all-ks (append (map-keys ra) (map-keys rb)))
+           (fdiv (first-route-div all-ks ra rb 1073741824))
+           (plen (fx+ (fx- (fx+ (max-route-pos (map-keys ra) -1) 1) (len ta)) 1))
+           (cm (if same (cmp-steps-loop ta tb 0 plen fdiv 0 0.0) (cons 0 (f64/ 1.0 0.0))))
+           (cnt (car cm))
+           (mad (cdr cm))
+           (ok (and same (not (f64> mad tol)) (fx= cnt (len ta)))))
+      (print (cat "DS_REF COMPARE " (if ok "PASS" "FAIL")
+                  " steps=" (str (len ta))
+                  " tokens_equal=" (if same "True" "False")
+                  " compared=" (str cnt)
+                  " routing_identical_until_pos=" (if (fx>= fdiv 1073741824) "all" (str fdiv))
+                  " mad=" (str mad)
+                  " tol=" (str tol)))
+      (if ok 0 1))))

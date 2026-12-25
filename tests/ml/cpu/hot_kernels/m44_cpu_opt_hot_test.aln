@@ -1,0 +1,951 @@
+;;; tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity for CPU ML hot kernels.
+;;; Locks in exact active target-function sets and 0 target fallbacks across 43 ;; @opt-hot kernels in 17 lib/ml/ modules,
+;;; plus bit-exact differential / golden checks covering all R1-R4 and Wave 8E core lib/ml/ invariants.
+;;;
+;;; Run:
+;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m44_cpu_opt_hot_test.aln --run main
+
+(import sh :as sh)
+(import sjson :as j)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.philox :as ph)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.gbdt :as gbdt)
+(import ml.quant_ptq :as qptq)
+(import ml.ensemble_recsys :as ens)
+(import ml.eval_recsys :as ev)
+(import ml.tensor_pr1_kernels :as p1k)
+(import ml.sampling :as samp)
+(import ml.tabular_layers :as tab)
+(import ml.infer_model :as im)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.structured_decode :as sd)
+(import ml.recsys_emb_cache :as ec)
+(import ml.recsys_serve_codec :as rscd)
+(import ml.recsys_serve_core :as rsc)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.llama3_scheduler :as l3s)
+(import ml_cpu_pure_helpers :only (abs-f64))
+
+;; Fails with a clear diagnostic when cond-val is false.
+(def- chk ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M44_CPU_OPT_HOT_FAIL: " label))))
+
+;; True when needle appears inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; True when xa-try result r is an error whose message contains needle.
+(def- try-err-p ((r any) (needle str)) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
+
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 43 ;; @opt-hot CPU ML kernels.
+(def- opt-hot-specs () -> (list any)
+  (list (vec "lib/ml/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
+        (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
+        (vec "lib/ml/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
+        (vec "lib/ml/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+        (vec "lib/ml/quant_ptq.aln" (list "ml.quant_ptq/matmul-w8a16-cols") t)
+        (vec "lib/ml/ensemble_recsys.aln"
+             (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
+                   "ml.ensemble_recsys/blend-add-model")
+             nil)
+        (vec "lib/ml/tensor_pr1_kernels.aln"
+             (list "ml.tensor_pr1_kernels/ct2d-kw-loop" "ml.tensor_pr1_kernels/istft-pad-raw-win"
+                   "ml.tensor_pr1_kernels/istft-unpack-frame")
+             nil)
+        (vec "lib/ml/runtime.aln" (list "ml.runtime/unpack-bf16-to-f32-loop") nil)
+        (vec "lib/ml/sampling.aln" (list "ml.sampling/scan-vocab" "ml.sampling/scatter-probs") nil)
+        (vec "lib/ml/tabular_layers.aln" (list "ml.tabular_layers/list->i32-vec-loop") t)
+        (vec "lib/ml/recsys_serve_codec.aln"
+             (list "ml.recsys_serve_codec/sb-push-f32-vec" "ml.recsys_serve_codec/sb-push-wire-offs")
+             nil)
+        (vec "lib/ml/recsys_emb_cache.aln"
+             (list "ml.recsys_emb_cache/add-grad-row!" "ml.recsys_emb_cache/dedup-grad-loop!"
+                   "ml.recsys_emb_cache/dedup-loop!" "ml.recsys_emb_cache/resolve-hits-loop!"
+                   "ml.recsys_emb_cache/uniq-slot-loop!")
+             t)
+        (vec "lib/ml/structured_decode.aln"
+             (list "ml.structured_decode/build-min-acc" "ml.structured_decode/copy-bm-row"
+                   "ml.structured_decode/fill-ascii-ns" "ml.structured_decode/group-reps-v"
+                   "ml.structured_decode/order-groups" "ml.structured_decode/pack-ns-word"
+                   "ml.structured_decode/pack-u32-sb" "ml.structured_decode/rev-bfs")
+             nil)
+        (vec "lib/ml/llama3_tokenizer.aln"
+             (list "ml.llama3_tokenizer/bpe-drain-pend" "ml.llama3_tokenizer/bpe-hp-sift-down"
+                   "ml.llama3_tokenizer/bpe-hp-sift-up")
+             nil)
+        (vec "lib/ml/infer_model.aln" (list "ml.infer_model/rope-pack-lanes") nil)
+        (vec "lib/ml/tensor.aln"
+             (list "ml.tensor/matmul-dot-loop" "ml.tensor/matmul-row-axpy1" "ml.tensor/matmul-row-axpy4")
+             nil)
+        (vec "lib/ml/llama3_scheduler.aln"
+             (list "ml.llama3_scheduler/rx-heap-fill" "ml.llama3_scheduler/rx-heap-sift-down")
+             nil)))
+
+;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
+(def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)
+  (if (null specs) (reverse acc)
+    (let* ((m (at (car specs) 0))
+           (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
+                       "--fail-on-opt-fallback" "--json")))
+      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 120) acc)))))
+
+;; True when string s appears in JSON-decoded string vector v[i..n).
+(def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (at v i) s) t)
+    (t (vec-has-str-p s v (fx+ i 1) n))))
+
+;; True when every expected name in exp appears in JSON-decoded vector tgts.
+(def- exp-in-vec-p ((exp (list str)) (tgts any) (n i64)) -> bool
+  (cond
+    ((null exp) t)
+    ((vec-has-str-p (car exp) tgts 0 n) (exp-in-vec-p (cdr exp) tgts n))
+    (t nil)))
+
+;; True when every element of JSON-decoded vector tgts[i..n) appears in expected list exp.
+(def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp))
+    (t nil)))
+
+;; True when every entry of JSON target_status[i..n) reports status == "active".
+(def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies subprocess rc==0, valid JSON, exact active target set & count, and target_bailout_count==0.
+(def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io
+  (if (or (null specs) (null res)) tot
+    (let* ((sp (car specs)) (m (at sp 0)) (exp-t (at sp 1)) (zero-all (at sp 2))
+           (r (car res)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (dec (j/decode out)))
+      (chk (cat m " --fail-on-opt-fallback rc=" (str rc) " err=" err) (fx= rc 0))
+      (chk (cat m " valid json") (and (pairp dec) (eq (car dec) 'ok)))
+      (let* ((root (cdr dec)) (on (get root "opt_notes"))
+             (tb (get on "target_bailout_count")) (bcnt (get on "bailout_count"))
+             (tgts (get on "targets")) (nt (len tgts))
+             (ts (get on "target_status")) (nts (len ts)))
+        (chk (cat m " target_bailout_count=0") (fx= tb 0))
+        (chk (cat m " exact target count") (fx= nt (len exp-t)))
+        (chk (cat m " exact target_status count") (fx= nts nt))
+        (chk (cat m " all target_status active") (all-active-status-p ts 0 nts))
+        (chk (cat m " exact target names (exp<=got)") (exp-in-vec-p exp-t tgts nt))
+        (chk (cat m " exact target names (got<=exp)") (vec-in-exp-p tgts 0 nt exp-t))
+        (if zero-all (chk (cat m " standalone bailout_count=0") (fx= bcnt 0)) t)
+        (print (cat "  [PASS] @opt-hot gate: " m " -> " (str nt) " active targets, 0 fallbacks"))
+        (check-opt-results (cdr specs) (cdr res) (fx+ tot nt))))))
+
+;; Verifies infer_model rope-pack-lanes emits zero boxed rt_b_f64_mul notes and explicit rc==0.
+(def- check-rope-no-boxed-mul! () -> bool (!io !exec)
+  (let* ((r (sys-exec (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/infer_model.aln"
+                            "-O2" "--check-only" "--opt-notes" "--json"
+                            "--opt-notes-fn" "ml.infer_model/rope-pack-lanes")
+                      ""))
+         (rc (car r)) (out (nth 1 r)) (dec (j/decode out)))
+    (chk (cat "infer_model opt-notes rc=" (str rc)) (fx= rc 0))
+    (chk "infer_model valid json" (and (pairp dec) (eq (car dec) 'ok)))
+    (chk "rope-pack-lanes zero rt_b_f64_mul" (not (has-sub out "rt_b_f64_mul")))
+    (print "  [PASS] opt-notes gate: ml.infer_model/rope-pack-lanes -> 0 rt_b_f64_mul")
+    t))
+
+;; Exact reference IEEE-754 half/bf16 decoder matching parent origin/main bit-for-bit across all 65,536 u16 inputs.
+(def- ref-decode-u16 ((u i64) (eb i64) (mb i64)) -> f64
+  (let* ((b (fxand u 65535)) (sign (fxand (fxshr b 15) 1)) (sign64 (u64-shl sign 63))
+         (emask (fx- (fxshl 1 eb) 1)) (bias (fxshr emask 1))
+         (ef (fxand (fxshr b mb) emask)) (mant (fxand b (fx- (fxshl 1 mb) 1))))
+    (cond
+      ((fx= ef emask) (if (fx= mant 0) (bits->f64 (u64-or sign64 9218868437227405312)) (f64/ 0.0 0.0)))
+      ((fx= ef 0)
+       (if (fx= mant 0) (bits->f64 sign64)
+         (let ((mag (f64* (f64 mant) (bits->f64 (u64-shl (fx+ 1023 (fx- 1 (fx+ bias mb))) 52)))))
+           (if (fx= sign 1) (f64- 0.0 mag) mag))))
+      (t (bits->f64 (u64-or sign64 (u64-or (u64-shl (fx+ (fx- ef bias) 1023) 52) (u64-shl mant (fx- 52 mb)))))))))
+
+;; Packs all 65,536 u16 values [i..65536) little-endian into affine !u8-vec buf.
+(def- pack-all-u16 ((i i64) (buf !u8-vec)) -> u8-vec
+  (if (fx>= i 65536) buf
+    (let* ((off (fxshl i 1))
+           ((b1 !u8-vec) (u8-vec-set buf off (fxand i 255)))
+           ((b2 !u8-vec) (u8-vec-set b1 (fx+ off 1) (fxand (fxshr i 8) 255))))
+      (pack-all-u16 (fx+ i 1) b2))))
+
+;; Exhaustively verifies all 65,536 f16 and 65,536 bf16 decodings in BOTH bin_codec and runtime unpack loops.
+(def- check-all-65536-half ((rt16 f32-vec) (rtbf f32-vec) (i i64)) -> bool
+  (if (fx>= i 65536) t
+    (let* ((r16 (ref-decode-u16 i 5 10)) (rbf (ref-decode-u16 i 8 7))
+           (b16 (f64->bits (bc/bits-to-f16 i))) (bbf (f64->bits (bc/bits-to-bf16 i)))
+           (rt16-b (f64->bits (f32-vec-ref rt16 i))) (rtbf-b (f64->bits (f32-vec-ref rtbf i)))
+           (ref16-f32 (f64->bits (if (f64= r16 r16) (num/f32-round r16) (f32-vec-ref (f32-vec-make 1 (f64/ 0.0 0.0)) 0))))
+           (refbf-f32 (f64->bits (if (f64= rbf rbf) (num/f32-round rbf) (f32-vec-ref (f32-vec-make 1 (f64/ 0.0 0.0)) 0)))))
+      (chk (cat "bc f16 bit-exact u=" (str i)) (u64= b16 (f64->bits r16)))
+      (chk (cat "bc bf16 bit-exact u=" (str i)) (u64= bbf (f64->bits rbf)))
+      (chk (cat "rt unpack-f16 bit-exact u=" (str i)) (u64= rt16-b ref16-f32))
+      (chk (cat "rt unpack-bf16 bit-exact u=" (str i)) (u64= rtbf-b refbf-f32))
+      (check-all-65536-half rt16 rtbf (fx+ i 1)))))
+
+;; Checks exhaustive 65,536 F16/BF16 parity (bin_codec + runtime), odd-byte rejection, neg-offset u32/u64, and f64 unpack.
+(def- check-bin-codec-and-runtime () -> bool !try
+  (let* ((raw-all (bc/u8-vec-to-bytes (pack-all-u16 0 (u8-vec-make 131072 0))))
+         (rt16 (rt/rt-unpack-half-bytes raw-all nil))
+         (rtbf (rt/rt-unpack-half-bytes raw-all t))
+         (odd1 (xa-try (lambda () (rt/rt-unpack-half-bytes "abc" nil))))
+         (odd2 (xa-try (lambda () (rt/rt-unpack-half-bytes "a" t))))
+         (edge (f64-vec-from-list (list 0.0 (f64* -1.0 0.0) 1.5 -3.25 1.0e-310 1.0e300 (f64/ 1.0 0.0) (f64/ -1.0 0.0))))
+         (rt (bc/unpack-f64-vec-le (bc/pack-f64-vec-le edge)))
+         (buf (u8-vec-from-list (list 16 32 48 64 1 2 3 4)))
+         (u-m4 (bc/unpack-u32-le buf -4)) (u-m2 (bc/unpack-u32-le buf -2))
+         (u64-m8 (bc/unpack-u64-le buf -8)))
+    (check-all-65536-half rt16 rtbf 0)
+    (chk "rt-unpack-half-bytes odd f16 rejects" (try-err-p odd1 "odd byte length"))
+    (chk "rt-unpack-half-bytes odd bf16 rejects" (try-err-p odd2 "odd byte length"))
+    (chk "unpack-f64 len" (fx= (f64-vec-len rt) 8))
+    (chk "unpack-f64 -0.0 signbit" (u64= (f64->bits (f64-vec-ref rt 1)) (f64->bits (f64* -1.0 0.0))))
+    (chk "unpack-f64 subnormal" (u64= (f64->bits (f64-vec-ref rt 4)) (f64->bits 1.0e-310)))
+    (chk "unpack-u32-le neg -4" (fx= u-m4 67305985))
+    (chk "unpack-u32-le neg -2 wrap" (fx= u-m2 (fxor 3 (fxor (fxshl 4 8) (fxor (fxshl 16 16) (fxshl 32 24))))))
+    (chk "unpack-u64-le neg -8" (and (fx= (car u64-m8) (bc/unpack-u32-le buf 0))
+                                     (fx= (cdr u64-m8) (bc/unpack-u32-le buf 4))))))
+
+;; Verifies v[0..n) matches ref[0..n) bit-for-bit across f32-vec prefix.
+(def- check-f32-prefix ((label str) (v f32-vec) (ref f32-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (progn (chk (cat label " idx=" (str i)) (u64= (f64->bits (f32-vec-ref v i)) (f64->bits (f32-vec-ref ref i))))
+           (check-f32-prefix label v ref (fx+ i 1) n))))
+
+;; Checks Philox golden output and exact prefix parity across tail lengths 0, 1, 2, 3, 4, 7, 8, 9.
+(def- check-philox-lens ((k any) (uref f32-vec) (nref f32-vec) (lens (list i64))) -> bool
+  (if (null lens) t
+    (let* ((n (car lens)) (u (ph/rng-uniform-f32-vec k n)) (nv (ph/rng-normal-f32-vec k n)))
+      (chk (cat "philox u len=" (str n)) (fx= (f32-vec-len u) n))
+      (chk (cat "philox n len=" (str n)) (fx= (f32-vec-len nv) n))
+      (check-f32-prefix (cat "philox u" (str n)) u uref 0 n)
+      (check-f32-prefix (cat "philox n" (str n)) nv nref 0 n)
+      (check-philox-lens k uref nref (cdr lens)))))
+
+;; Checks Philox-4x32-10 golden word and uniform/normal tail-length parity.
+(def- check-philox () -> bool
+  (let* ((k0 (ph/rng-key 0 0)) (w0 (ph/philox-4x32-10 (list 0 0 0 0) k0))
+         (k (ph/rng-key 7 13)) (uref (ph/rng-uniform-f32-vec k 12)) (nref (ph/rng-normal-f32-vec k 12)))
+    (chk "philox golden w0" (fx= (car w0) 1713891541))
+    (check-philox-lens k uref nref (list 0 1 2 3 4 7 8 9))))
+
+;; Fills a deterministic f32-vec of n elements for ANN parity checks.
+(def- det-f32 ((v !f32-vec) (i i64) (n i64) (salt i64)) -> f32-vec
+  (if (fx>= i n) v
+    (det-f32 (put v i (f64* 0.05 (f64 (fx- (fxmod (fx+ (fx* i 11) salt) 41) 20)))) (fx+ i 1) n salt)))
+
+;; Verifies every PQ code in codes[i..n) lies strictly in [0, 256).
+(def- check-codes-in-range ((codes i64-vec) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (i64-vec-ref codes i)))
+      (chk (cat "pq code in [0,256) idx=" (str i)) (and (fx>= c 0) (fx< c 256)))
+      (check-codes-in-range codes (fx+ i 1) n))))
+
+;; Verifies ANN exact/IVF/IVF-PQ ranks, k=0, nprobe=0, probe-order dup-ID ties, PQ codes, empty repair, and recall@k.
+(def- check-ann () -> bool
+  (let* ((ax (det-f32 (f32-vec-make (fx* 32 8) 0.0) 0 (fx* 32 8) 3))
+         (same (f32-vec-make (fx* 16 4) 1.0))
+         (rep (ann/ann-kmeans same 16 4 6 2 11 'l2))
+         (ac (ann/ann-kmeans ax 32 8 4 3 19 'l2))
+         (cb (det-f32 (f32-vec-make (fx* 2 (fx* 256 4)) 0.0) 0 (fx* 2 (fx* 256 4)) 9))
+         (enc (ann/ann-pq-encode ax 32 8 ac 4 cb 2 'l2))
+         (ex (ann/ann-exact-topk ax 32 8 nil ax 4 5 'l2 nil))
+         (iv (ann/ann-ivf-topk ax 32 8 nil ac 4 ax 4 5 4 'l2 nil))
+         (pq (ann/ann-ivfpq-topk ax 32 8 nil ac 4 cb 2 ax 4 5 4 8 'l2 nil))
+         ;; H1: k = 0 across exact, IVF, and IVF-PQ (with and without rerank).
+         (ex0 (ann/ann-exact-topk ax 32 8 nil ax 4 0 'l2 nil))
+         (iv0 (ann/ann-ivf-topk ax 32 8 nil ac 4 ax 4 0 4 'l2 nil))
+         (pq0a (ann/ann-ivfpq-topk ax 32 8 nil ac 4 cb 2 ax 4 0 4 0 'l2 nil))
+         (pq0b (ann/ann-ivfpq-topk ax 32 8 nil ac 4 cb 2 ax 4 0 4 4 'l2 nil))
+         ;; M1: nprobe = 0 returns exact +inf/-inf distances and -1 labels for both IVF and IVF-PQ.
+         (iv-np0-l2 (ann/ann-ivf-topk ax 32 8 nil ac 4 ax 2 3 0 'l2 nil))
+         (iv-np0-ip (ann/ann-ivf-topk ax 32 8 nil ac 4 ax 2 3 0 'ip nil))
+         (pq-np0-l2 (ann/ann-ivfpq-topk ax 32 8 nil ac 4 cb 2 ax 2 3 0 2 'l2 nil))
+         (pq-np0-ip (ann/ann-ivfpq-topk ax 32 8 nil ac 4 cb 2 ax 2 3 0 0 'ip nil))
+         ;; H2: exact duplicate-ID probe-order tie repro -> must return (4.0, 7), NOT (121.0, 7).
+         (t-rows (f32-vec-from-list (list 11.0 2.0)))
+         (t-cent (f32-vec-from-list (list 0.0 10.0)))
+         (t-q (f32-vec-from-list (list 0.0)))
+         (t-ids (i64-vec-from-list (list 7 7)))
+         (t-cb (f32-vec-make 256 -5.0))
+         (t-res1 (ann/ann-ivfpq-topk t-rows 2 1 t-ids t-cent 2 t-cb 1 t-q 1 1 2 1 'l2 nil))
+         (t-res2 (ann/ann-ivfpq-topk t-rows 2 1 t-ids t-cent 2 t-cb 1 t-q 1 2 2 2 'l2 nil))
+         ;; NaN codebook & input safety check for PQ codes in [0, 256).
+         (nan-cb (f32-vec-make 256 (f64/ 0.0 0.0)))
+         (nan-enc (ann/ann-pq-encode t-rows 2 1 t-cent 2 nan-cb 1 'l2))
+         (nan-pq (ann/ann-ivfpq-topk t-rows 2 1 t-ids t-cent 2 nan-cb 1 t-q 1 1 2 0 'l2 nil))
+         ;; R5: full-probe IVF-Flat on IP + duplicate IDs == exact, and nlist=33,554,433 sparse CSR fallback.
+         (ex-ip (ann/ann-exact-topk t-rows 2 1 t-ids t-q 1 2 'ip nil))
+         (iv-ip (ann/ann-ivf-topk t-rows 2 1 t-ids t-cent 2 t-q 1 2 2 'ip nil))
+         (big-cent (f32-vec-set (f32-vec-make 33554433 10.0) 33554432 1.0))
+         (big-x (f32-vec-from-list (list 1.0)))
+         (big-cb (f32-vec-make 256 0.0))
+         (big-ivf (ann/ann-ivf-topk big-x 1 1 nil big-cent 33554433 big-x 1 1 1 'l2 nil))
+         (big-pq (ann/ann-ivfpq-topk big-x 1 1 nil big-cent 33554433 big-cb 1 big-x 1 1 1 1 'l2 nil))
+         ;; R6 [M2-Sol]: n=0 & n=1 with nprobe = nlist = 33,554,433 (no >33,554,432 coarse heap allocation),
+         ;; plus oversized partial-probe ranking (nlist=33,554,435, nprobe=33,554,433) exercising rank-count-loop/rank-filter.
+         (big-ivf0 (ann/ann-ivf-topk (f32-vec-make 0 0.0) 0 1 nil big-cent 33554433 big-x 1 2 33554433 'l2 nil))
+         (big-pq0 (ann/ann-ivfpq-topk (f32-vec-make 0 0.0) 0 1 nil big-cent 33554433 big-cb 1 big-x 1 2 33554433 1 'l2 nil))
+         (big-pq-full (ann/ann-ivfpq-topk big-x 1 1 nil big-cent 33554433 big-cb 1 big-x 1 1 33554433 1 'l2 nil))
+         (part-cent (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-make 33554435 0.0) 33554432 2.0) 33554433 -1.0) 33554434 1.0))
+         (part-x (f32-vec-from-list (list 1.0 -1.0 2.0)))
+         (part-q (f32-vec-make 1 0.0))
+         (part-ivf (ann/ann-ivf-topk part-x 3 1 nil part-cent 33554435 part-q 1 2 33554433 'l2 nil))
+         (part-pq (ann/ann-ivfpq-topk part-x 3 1 nil part-cent 33554435 big-cb 1 part-q 1 2 33554433 2 'l2 nil))
+         ;; M4: recall@k duplicate + negative/-1 padding semantics in hash-set overlap.
+         (rec-v (ann/ann-recall-at-k (i64-vec-from-list (list 5 5 -1 9)) 4 (i64-vec-from-list (list 5 5 -1 8)) 4 1 4)))
+    (chk "ann empty-cluster repair len" (fx= (f32-vec-len rep) 24))
+    (chk "ann empty-cluster split perturb" (not (f64= (f32-vec-ref rep 0) (f32-vec-ref rep 4))))
+    (chk "ann pq-encode len" (fx= (i64-vec-len (cdr enc)) 64))
+    (check-codes-in-range (cdr enc) 0 64)
+    (check-codes-in-range (cdr nan-enc) 0 2)
+    (chk "ann nan codebook ivfpq returns valid id" (fx= (i64-vec-ref (cdr nan-pq) 0) 7))
+    (chk "ann ivf full-probe == exact id0" (fx= (i64-vec-ref (cdr iv) 0) (i64-vec-ref (cdr ex) 0)))
+    (chk "ann ivf full-probe == exact d0" (f64= (f64-vec-ref (car iv) 0) (f64-vec-ref (car ex) 0)))
+    (chk "ann ivf full-probe ip dup-ids bit-exact"
+         (and (u64= (f64->bits (f64-vec-ref (car iv-ip) 0)) (f64->bits (f64-vec-ref (car ex-ip) 0)))
+              (fx= (i64-vec-ref (cdr iv-ip) 0) (i64-vec-ref (cdr ex-ip) 0))))
+    (chk "ann nlist=33554433 sparse ivf ok"
+         (and (f64= (f64-vec-ref (car big-ivf) 0) 0.0) (fx= (i64-vec-ref (cdr big-ivf) 0) 0)))
+    (chk "ann nlist=33554433 sparse ivfpq ok"
+         (and (f64= (f64-vec-ref (car big-pq) 0) 0.0) (fx= (i64-vec-ref (cdr big-pq) 0) 0)))
+    (chk "ann n=0 nprobe=nlist=33554433 ivf padded +inf/-1"
+         (and (f64= (f64-vec-ref (car big-ivf0) 1) (num/f64-inf)) (fx= (i64-vec-ref (cdr big-ivf0) 1) -1)))
+    (chk "ann n=0 nprobe=nlist=33554433 ivfpq padded +inf/-1"
+         (and (f64= (f64-vec-ref (car big-pq0) 1) (num/f64-inf)) (fx= (i64-vec-ref (cdr big-pq0) 1) -1)))
+    (chk "ann n=1 nprobe=nlist=33554433 sparse ivfpq full-probe ok"
+         (and (f64= (f64-vec-ref (car big-pq-full) 0) 0.0) (fx= (i64-vec-ref (cdr big-pq-full) 0) 0)))
+    (chk "ann oversized partial-probe nprobe=33554433 nlist=33554435 ivf rank-filter ok"
+         (and (fx= (i64-vec-ref (cdr part-ivf) 0) 1) (fx= (i64-vec-ref (cdr part-ivf) 1) -1)))
+    (chk "ann oversized partial-probe nprobe=33554433 nlist=33554435 ivfpq rank-filter ok"
+         (and (fx= (i64-vec-ref (cdr part-pq) 0) 1) (fx= (i64-vec-ref (cdr part-pq) 1) -1)))
+    (chk "ann ivfpq top1 self-match" (fx= (i64-vec-ref (cdr pq) 0) 0))
+    (chk "ann k=0 exact empty" (and (fx= (f64-vec-len (car ex0)) 0) (fx= (i64-vec-len (cdr ex0)) 0)))
+    (chk "ann k=0 ivf empty" (and (fx= (f64-vec-len (car iv0)) 0) (fx= (i64-vec-len (cdr iv0)) 0)))
+    (chk "ann k=0 ivfpq rerank=0 empty" (and (fx= (f64-vec-len (car pq0a)) 0) (fx= (i64-vec-len (cdr pq0a)) 0)))
+    (chk "ann k=0 ivfpq rerank=4 empty" (and (fx= (f64-vec-len (car pq0b)) 0) (fx= (i64-vec-len (cdr pq0b)) 0)))
+    (chk "ann nprobe=0 ivf l2 padded +inf/-1"
+         (and (fx= (f64-vec-len (car iv-np0-l2)) 6) (f64= (f64-vec-ref (car iv-np0-l2) 5) (num/f64-inf))
+              (fx= (i64-vec-ref (cdr iv-np0-l2) 5) -1)))
+    (chk "ann nprobe=0 ivf ip padded -inf/-1"
+         (and (f64= (f64-vec-ref (car iv-np0-ip) 0) (num/f64-ninf)) (fx= (i64-vec-ref (cdr iv-np0-ip) 0) -1)))
+    (chk "ann nprobe=0 ivfpq l2 padded +inf/-1"
+         (and (fx= (f64-vec-len (car pq-np0-l2)) 6) (f64= (f64-vec-ref (car pq-np0-l2) 0) (num/f64-inf))
+              (fx= (i64-vec-ref (cdr pq-np0-l2) 5) -1)))
+    (chk "ann nprobe=0 ivfpq ip padded -inf/-1"
+         (and (f64= (f64-vec-ref (car pq-np0-ip) 5) (num/f64-ninf)) (fx= (i64-vec-ref (cdr pq-np0-ip) 0) -1)))
+    (chk "ann ivfpq dup-id probe-order tie d=4.0" (f64= (f64-vec-ref (car t-res1) 0) 4.0))
+    (chk "ann ivfpq dup-id probe-order tie id=7" (fx= (i64-vec-ref (cdr t-res1) 0) 7))
+    (chk "ann ivfpq dup-id k=2 order [4.0, 121.0]"
+         (and (f64= (f64-vec-ref (car t-res2) 0) 4.0) (f64= (f64-vec-ref (car t-res2) 1) 121.0)))
+    (chk "ann recall@4 dedup & -1 ignore == 0.25" (f64= rec-v 0.25))))
+
+;; Builds a length-n persistent vector with 3.5 at center idx and NaN everywhere else.
+(def- mk-sparse-w ((i i64) (n i64) (hot i64) (dst any)) -> any
+  (if (fx>= i n) dst (mk-sparse-w (fx+ i 1) n hot (pvec-push dst (if (fx= i hot) 3.5 (f64/ 0.0 0.0))))))
+
+;; Converts list of f64 into a persistent vector.
+(def- list->pvec ((xs (list f64)) (dst any)) -> any
+  (if (null xs) dst (list->pvec (cdr xs) (pvec-push dst (car xs)))))
+
+;; Verifies two persistent float vectors match bit-for-bit over [i..n).
+(def- chk-pvec-bits-eq ((label str) (a any) (b any) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (progn (chk (cat label " idx=" (str i))
+                (u64= (f64->bits (f64 (pvec-ref a i))) (f64->bits (f64 (pvec-ref b i)))))
+           (chk-pvec-bits-eq label a b (fx+ i 1) n))))
+
+;; Verifies persistent float vector pv matches exact parent u64 bit list bits over [i..n).
+(def- chk-pvec-golden-bits ((label str) (pv any) (bits (list int)) (i i64)) -> bool
+  (if (null bits) t
+    (progn (chk (cat label " idx=" (str i)) (u64= (f64->bits (f64 (pvec-ref pv i))) (car bits)))
+           (chk-pvec-golden-bits label pv (cdr bits) (fx+ i 1)))))
+
+;; Independent naive ConvTranspose2d single output pixel (co, oh, ow) reference for bit-exact multi-tap parity.
+(def- ref-ct2d-pix ((xpv any) (wpv any) (co i64) (oh i64) (ow i64) (cin i64) (hin i64) (win i64)
+                    (cout i64) (khs i64) (kws i64) (ph i64) (pw i64) (ci i64) (ih i64) (iw i64)
+                    (dt sym) (acc f64)) -> f64
+  (cond
+    ((fx>= ci cin) acc)
+    ((fx>= ih hin) (ref-ct2d-pix xpv wpv co oh ow cin hin win cout khs kws ph pw (fx+ ci 1) 0 0 dt acc))
+    ((fx>= iw win) (ref-ct2d-pix xpv wpv co oh ow cin hin win cout khs kws ph pw ci (fx+ ih 1) 0 dt acc))
+    (t
+     (let* ((kh (fx- (fx+ oh ph) ih)) (kw (fx- (fx+ ow pw) iw))
+            (in-b (and (fx>= kh 0) (fx< kh khs) (fx>= kw 0) (fx< kw kws)))
+            (nacc (if (not in-b) acc
+                    (let* ((xv (f64 (pvec-ref xpv (fx+ (fx* ci (fx* hin win)) (fx+ (fx* ih win) iw)))))
+                           (wv (f64 (pvec-ref wpv (fx+ (fx* (fx+ (fx* ci cout) co) (fx* khs kws)) (fx+ (fx* kh kws) kw)))))
+                           (pr (if (eq dt 'f32) (num/f32-round (f64* xv wv)) (f64* xv wv))))
+                      (if (eq dt 'f32) (num/f32-round (f64+ acc pr)) (f64+ acc pr))))))
+       (ref-ct2d-pix xpv wpv co oh ow cin hin win cout khs kws ph pw ci ih (fx+ iw 1) dt nacc)))))
+
+;; Compares all outputs of dense 3x3 ConvTranspose2d against independent naive reference bit-for-bit.
+(def- check-ct2d-dense ((got any) (xpv any) (wpv any) (bpv any) (co i64) (oh i64) (ow i64)
+                        (cin i64) (hin i64) (win i64) (cout i64) (khs i64) (kws i64)
+                        (ph i64) (pw i64) (hout i64) (wout i64) (dt sym)) -> bool
+  (cond
+    ((fx>= co cout) t)
+    ((fx>= oh hout) (check-ct2d-dense got xpv wpv bpv (fx+ co 1) 0 0 cin hin win cout khs kws ph pw hout wout dt))
+    ((fx>= ow wout) (check-ct2d-dense got xpv wpv bpv co (fx+ oh 1) 0 cin hin win cout khs kws ph pw hout wout dt))
+    (t
+     (let* ((idx (fx+ (fx* co (fx* hout wout)) (fx+ (fx* oh wout) ow)))
+            (s (ref-ct2d-pix xpv wpv co oh ow cin hin win cout khs kws ph pw 0 0 0 dt 0.0))
+            (b (f64 (pvec-ref bpv co)))
+            (exp (if (eq dt 'f32) (num/f32-round (f64+ s b)) (f64+ s b)))
+            (gv (f64 (pvec-ref got idx))))
+       (chk (cat "ct2d 3x3 bit-exact idx=" (str idx)) (u64= (f64->bits gv) (f64->bits exp)))
+       (check-ct2d-dense got xpv wpv bpv co oh (fx+ ow 1) cin hin win cout khs kws ph pw hout wout dt)))))
+
+;; Direct complex IDFT bin summation at sample j of frame f for independent multi-frame iSTFT reference.
+(def- ref-idft-bin ((rpv any) (ipv any) (off i64) (n-fft i64) (nb i64) (j i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k nb) (f64/ acc (f64 n-fft))
+    (let* ((ang (f64/ (f64* 6.283185307179586476925286766559 (f64 (fx* k j))) (f64 n-fft)))
+           (rk (f64 (pvec-ref rpv (fx+ off k)))) (ik (f64 (pvec-ref ipv (fx+ off k))))
+           (mult (if (or (fx= k 0) (fx= k (fx- nb 1))) 1.0 2.0))
+           (term (f64* mult (f64- (f64* rk (mp/cos ang)) (f64* ik (mp/sin ang))))))
+      (ref-idft-bin rpv ipv off n-fft nb j (fx+ k 1) (f64+ acc term)))))
+
+;; Direct multi-frame overlap-add iSTFT reference at raw sample pos across frames f..nf-1.
+(def- ref-istft-pos ((rpv any) (ipv any) (wpv any) (nf i64) (nb i64) (n-fft i64) (hop i64)
+                     (pos i64) (f i64) (num-a f64) (den-a f64)) -> f64
+  (if (fx>= f nf) (f64/ num-a den-a)
+    (let ((j (fx- pos (fx* f hop))))
+      (if (or (fx< j 0) (fx>= j n-fft))
+        (ref-istft-pos rpv ipv wpv nf nb n-fft hop pos (fx+ f 1) num-a den-a)
+        (let ((w (f64 (pvec-ref wpv j))) (x (ref-idft-bin rpv ipv (fx* f nb) n-fft nb j 0 0.0)))
+          (ref-istft-pos rpv ipv wpv nf nb n-fft hop pos (fx+ f 1) (f64+ num-a (f64* w x)) (f64+ den-a (f64* w w))))))))
+
+;; Checks all output samples of multi-frame eval-istft-f64-pv against direct IDFT OLA reference within 1e-12.
+(def- check-istft-all ((got any) (rpv any) (ipv any) (wpv any) (nf i64) (nb i64) (n-fft i64)
+                       (hop i64) (trim i64) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((gv (f64 (pvec-ref got i))) (rv (ref-istft-pos rpv ipv wpv nf nb n-fft hop (fx+ trim i) 0 0.0 0.0)))
+      (chk (cat "istft multi-frame idx=" (str i)) (f64< (abs-f64 (f64- gv rv)) 1.0e-12))
+      (check-istft-all got rpv ipv wpv nf nb n-fft hop trim (fx+ i 1) n))))
+
+;; Checks ConvTranspose2d sparse/dense/streaming-fallback/negative/overflow + multi-frame iSTFT bit-exact parent oracle.
+(def- check-pr1-kernels () -> bool !try
+  (let* ((sw (mk-sparse-w 0 (fx* 1023 1023) (fx+ (fx* 511 1023) 511) (pvec-empty)))
+         (sy (p1k/eval-conv-transpose2d-pv (pvec-push (pvec-empty) 2.0) sw (pvec-push (pvec-empty) 0.5) t
+                                           1 1 1 1 1 1023 1023 511 511 'f32))
+         ;; Multi-tap 3x3 dense ConvTranspose2d + direct pvec streaming fallback (pack-cap=0) across f32/f64/f16/bf16.
+         (dx (list->pvec (list 1.0 -0.5 2.0 0.25 -1.5 0.75 0.5 1.25) (pvec-empty)))
+         (dw (list->pvec (list 0.5 -0.25 1.0 0.75 -0.5 0.25 -1.0 0.5 0.125
+                               -0.5 0.25 0.5 -0.75 1.0 -0.25 0.5 -0.125 0.75
+                               0.25 0.5 -0.5 1.0 -0.25 0.75 -0.5 0.125 0.25
+                               -0.25 0.75 0.125 -0.5 0.5 -1.0 0.25 0.5 -0.25) (pvec-empty)))
+         (db (list->pvec (list 0.125 -0.375) (pvec-empty)))
+         (dy32 (p1k/eval-conv-transpose2d-pv dx dw db t 1 2 2 2 2 3 3 1 1 'f32))
+         (dy64 (p1k/eval-conv-transpose2d-pv dx dw db t 1 2 2 2 2 3 3 1 1 'f64))
+         (dy16 (p1k/eval-conv-transpose2d-pv dx dw db t 1 2 2 2 2 3 3 1 1 'f16))
+         (dybf (p1k/eval-conv-transpose2d-pv dx dw db t 1 2 2 2 2 3 3 1 1 'bf16))
+         (pv32 (p1k/eval-conv-transpose2d-pv-cap dx dw db t 1 2 2 2 2 3 3 1 1 'f32 0))
+         (pv64 (p1k/eval-conv-transpose2d-pv-cap dx dw db t 1 2 2 2 2 3 3 1 1 'f64 0))
+         (pv16 (p1k/eval-conv-transpose2d-pv-cap dx dw db t 1 2 2 2 2 3 3 1 1 'f16 0))
+         (pvbf (p1k/eval-conv-transpose2d-pv-cap dx dw db t 1 2 2 2 2 3 3 1 1 'bf16 0))
+         ;; H1: negative dim (hout=-1, bsz=-1) and wrapping-product shapes must fail closed before packing/alloc.
+         (neg-h (xa-try (lambda ()
+                          (p1k/eval-conv-transpose2d-pv (pvec-push (pvec-empty) 1.0) (pvec-push (pvec-empty) 1.0)
+                                                        (pvec-empty) nil 1 1 1 1 1 1 1 1 0 'f32))))
+         (neg-b (xa-try (lambda ()
+                          (p1k/eval-conv-transpose2d-pv (pvec-empty) (pvec-empty) (pvec-empty) nil
+                                                        -1 1 1 1 1 1 1 0 0 'f32))))
+         (ovf-w (xa-try (lambda ()
+                          (p1k/eval-conv-transpose2d-pv (pvec-empty) (pvec-empty) (pvec-empty) nil
+                                                        1 1 1073741824 1073741824 1 1 1 0 0 'f32))))
+         (ovf-c (xa-try (lambda ()
+                          (p1k/eval-conv-transpose2d-pv (pvec-empty) (pvec-empty) (pvec-empty) nil
+                                                        1 1 1 1 33554433 1 1 0 0 'f32))))
+         (ovf-ph (xa-try (lambda ()
+                           (p1k/eval-conv-transpose2d-pv (pvec-empty) (pvec-empty) (pvec-empty) nil
+                                                         0 1 1 1 1 1 1 1152921504606846975 0 'f32))))
+         (ovf-bsz (xa-try (lambda ()
+                            (p1k/eval-conv-transpose2d-pv (pvec-empty) (pvec-empty) (pvec-empty) nil
+                                                          1073741825 1 1 1 0 1 1 0 0 'f32))))
+         ;; Multi-frame iSTFT (n_fft=8, hop=4, n_frames=3) checked against BOTH direct IDFT and parent origin/main bits.
+         (win (list->pvec (list 0.25 0.5 0.75 1.0 1.0 0.75 0.5 0.25) (pvec-empty)))
+         (rpv (list->pvec (list 4.0 1.5 -0.75 0.5 1.0 2.0 -1.25 0.5 -0.25 0.5 -3.0 0.75 1.0 -0.5 -1.0) (pvec-empty)))
+         (ipv (list->pvec (list 0.0 0.5 -1.0 0.25 0.0 0.0 -0.75 0.5 1.25 0.0 0.0 1.0 -0.25 -0.5 0.0) (pvec-empty)))
+         (ist-nc (p1k/eval-istft-f64-pv rpv ipv win 8 4 nil 16))
+         (ist-c (p1k/eval-istft-f64-pv rpv ipv win 8 4 t 8))
+         (ist-nc-bits (list 4615626668101337088 4608706384436392893 4607182418800017408 13819182297944860840
+                            13809890880893916823 4601082950728053040 4607961887966293071 4602309683408852638
+                            4604665701361192719 4598511452316998057 13831593747876494100 13826344014326477048
+                            13822673156306894848 13824731782236315109 13828302655841107968 13801767811692222080))
+         (ist-c-bits (list 13809890880893916823 4601082950728053040 4607961887966293071 4602309683408852638
+                           4604665701361192719 4598511452316998057 13831593747876494100 13826344014326477048)))
+    (chk "ct2d sparse 1x1 1023x1023 exact" (f64= (f64 (pvec-ref sy 0)) 7.5))
+    (check-ct2d-dense dy32 dx dw db 0 0 0 2 2 2 2 3 3 1 1 2 2 'f32)
+    (check-ct2d-dense dy64 dx dw db 0 0 0 2 2 2 2 3 3 1 1 2 2 'f64)
+    (chk-pvec-bits-eq "ct2d streaming fallback == packed f32" dy32 pv32 0 8)
+    (chk-pvec-bits-eq "ct2d streaming fallback == packed f64" dy64 pv64 0 8)
+    (chk-pvec-bits-eq "ct2d streaming fallback == packed f16" dy16 pv16 0 8)
+    (chk-pvec-bits-eq "ct2d streaming fallback == packed bf16" dybf pvbf 0 8)
+    (chk "ct2d negative hout fails closed" (try-err-p neg-h "negative dimension"))
+    (chk "ct2d negative bsz fails closed" (try-err-p neg-b "negative dimension"))
+    (chk "ct2d wrapping hout*wout fails closed" (try-err-p ovf-w "exceeds 33554432"))
+    (chk "ct2d >33M cout fails closed" (try-err-p ovf-c "exceeds 33554432"))
+    (chk "ct2d ph=2^60-1 bsz=0 fails closed" (try-err-p ovf-ph "exceeds safe limit"))
+    (chk "ct2d bsz=2^30+1 cout=0 fails closed" (try-err-p ovf-bsz "exceeds safe limit"))
+    (check-istft-all ist-nc rpv ipv win 3 5 8 4 0 0 16)
+    (check-istft-all ist-c rpv ipv win 3 5 8 4 4 0 8)
+    (chk-pvec-golden-bits "istft non-centered bit-exact vs parent" ist-nc ist-nc-bits 0)
+    (chk-pvec-golden-bits "istft centered bit-exact vs parent" ist-c ist-c-bits 0)))
+
+;; Verifies every packed RoPE table entry [C | S] from ml.infer_model/rope-packed-for against direct mp/cos & mp/sin.
+(def- check-rope-packed-loop ((tbl f32-vec) (pos-ids (list i64)) (inv-v f64-vec)
+                              (ti i64) (di i64) (half i64) (n i64)) -> bool
+  (cond
+    ((null pos-ids) t)
+    ((fx>= di half) (check-rope-packed-loop tbl (cdr pos-ids) inv-v (fx+ ti 1) 0 half n))
+    (t
+     (let* ((ang (f64* (f64 (car pos-ids)) (f64-vec-ref inv-v di)))
+            (ec (num/f32-round (mp/cos ang))) (es (num/f32-round (mp/sin ang)))
+            (lo (fx+ (fx* ti (fx* 2 half)) di)) (hi (fx+ lo half)))
+       (chk (cat "rope C lo t=" (str ti) " d=" (str di)) (f64< (abs-f64 (f64- (f32-vec-ref tbl lo) ec)) 1.0e-6))
+       (chk (cat "rope C hi == lo t=" (str ti) " d=" (str di)) (u64= (f64->bits (f32-vec-ref tbl hi)) (f64->bits (f32-vec-ref tbl lo))))
+       (chk (cat "rope S hi t=" (str ti) " d=" (str di)) (f64< (abs-f64 (f64- (f32-vec-ref tbl (fx+ n hi)) es)) 1.0e-6))
+       (chk (cat "rope S lo == -hi t=" (str ti) " d=" (str di))
+            (u64= (f64->bits (f32-vec-ref tbl (fx+ n lo))) (f64->bits (f64* -1.0 (f32-vec-ref tbl (fx+ n hi))))))
+       (check-rope-packed-loop tbl pos-ids inv-v ti (fx+ di 1) half n)))))
+
+;; Builds a 256-element Musser median-of-3 killer that exhausts Introselect depth budget (2*8+4=20) into mergesort fallback.
+(def- mk-introselect-killer ((v !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i 256) v
+    (let* ((j (fx- 255 i))
+           (val (f64 (if (fx< j 128) (fxshl j 1) (fx+ (fxshl (fx- j 128) 1) 1)))))
+      (mk-introselect-killer (f64-vec-set v i val) (fx+ i 1)))))
+
+;; Builds a dynamically typed malformed vocab with non-string EOS entry to test scan-vocab fail-closed guard.
+(def- mk-bad-eos-vocab () -> any (list "{" "}" nil))
+
+;; Checks eval_recsys sNaN & O(B) Quickselect bootstrap, blend w=0.0*NaN & order, CSR Grouped Platt, PTQ, GBDT, sampling, PLE, RoPE.
+(def- check-recsys-and-misc () -> bool !try
+  (let* ((snan (bits->f64 9218868437227405313))
+         (nanv (f64/ 0.0 0.0)) (infv (f64/ 1.0 0.0))
+         (bl-nan (ens/apply-logit-blend (vec (f64-vec-from-list (list nanv infv)) (f64-vec-from-list (list 1.0 2.0)))
+                                        (f64-vec-from-list (list 0.0 1.0)) 0.0))
+         (bl-ord (ens/apply-logit-blend (vec (f64-vec-from-list (list 1.0)) (f64-vec-from-list (list 50.0))
+                                             (f64-vec-from-list (list -50.0)))
+                                        (f64-vec-from-list (list 1.0 1.0e16 1.0e16)) 0.0))
+         ;; Interleaved Grouped Platt bit-exact check vs parent origin/main golden bits.
+         (gp-int (ens/fit-group-platt-calibration
+                   (f64-vec-from-list (list -2.5 1.8 -0.8 0.9 1.6 -1.4))
+                   (f64-vec-from-list (list 0.0 1.0 0.0 1.0 1.0 0.0))
+                   (f64-vec-from-list (list 1.5 1.0 2.0 1.5 1.0 2.0))
+                   (i64-vec-from-list (list 2 0 2 0 2 0)) 3 1.0 25))
+         ;; M2: O(B) Quickselect paired bootstrap bit-exact check vs parent origin/main (odd/even B + duplicates).
+         (bla (f64-vec-from-list (list -1.2 0.8 -0.4 1.5 -0.9 0.2 1.1 -1.8 0.6 -0.3)))
+         (blb (f64-vec-from-list (list -1.6 1.2 -0.7 1.9 -1.1 0.5 1.4 -2.1 0.9 -0.5)))
+         (by (f64-vec-from-list (list 0.0 1.0 0.0 1.0 0.0 1.0 1.0 0.0 1.0 0.0)))
+         (bw (f64-vec-from-list (list 1.0 1.5 2.0 1.0 0.5 1.2 1.8 0.8 1.3 1.1)))
+         (bcid (i64-vec-from-list (list 0 0 1 1 2 2 3 3 4 4)))
+         (ci9 (ev/paired-bootstrap-ne-delta bla blb by bw bcid 5 9 42))
+         (ci101 (ev/paired-bootstrap-ne-delta bla blb by bw bcid 5 101 42))
+         (ci40 (ev/paired-bootstrap-ne-delta bla blb by bw bcid 5 40 42))
+         (ci-dup (ev/paired-bootstrap-ne-delta bla bla by bw bcid 5 40 42))
+         ;; R5: 64-element NaN bootstrap, 64-element NaN qsel-order-pair, and signed-zero stability (+0.0/-0.0).
+         (n64-a (f64-vec-set (f64-vec-make 64 0.5) 31 nanv))
+         (n64-y (f64-vec-set (f64-vec-make 64 1.0) 0 0.0))
+         (ci-n64 (ev/paired-bootstrap-ne-delta n64-a (f64-vec-make 64 -0.5) n64-y (f64-vec-make 64 1.0)
+                                               (i64-vec-make 64 0) 1 64 42))
+         (q64-v (f64-vec-set (f64-vec-make 64 0.0) 31 nanv))
+         (q64-p (ev/qsel-order-pair q64-v 64 1 62))
+         (q64-0 (ev/qsel-order-pair q64-v 64 0 62))
+         (nz (f64* -1.0 0.0))
+         (sz-v (f64-vec-from-list (list 0.0 nz -1.0 nz 0.0 2.0)))
+         (sz12 (ev/qsel-order-pair sz-v 6 1 2))
+         (sz34 (ev/qsel-order-pair sz-v 6 3 4))
+         (kill256 (mk-introselect-killer (f64-vec-make 256 0.0) 0))
+         (kp256 (ev/qsel-order-pair kill256 256 128 200))
+         (a (f64-vec-from-list (list 1.0e200 -1.0e200 0.25 0.5)))
+         (qw (cdr (qptq/quantize-weight-absmax (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) 1 4)))
+         (mm (cdr (qptq/matmul-w8a16-ref a qw nil 1)))
+         (gx (f64-vec-from-list (list -2.0 -1.0 -1.5 -0.5 1.0 2.0 1.5 0.5)))
+         (gm (gbdt/gbdt-fit gx (f64-vec-from-list (list 0.0 0.0 1.0 1.0))
+                            (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) 4 2
+                            (gbdt/make-gbdtcfg 3 2 4 0.2 1.0 0.5 1.0 0 7)))
+         (gpred (gbdt/gbdt-predict gm gx 4))
+         (gj (samp/grammar-json-init (list "{" "}" "\"a\"" ":" "1" "<eos>") 5 2 4 16 8))
+         (gj-bad (xa-try (lambda () (samp/grammar-json-init (mk-bad-eos-vocab) 2 2 4 16 8))))
+         (sp (samp/sample-probs (list 0.1 2.0 -0.5 1.5)
+                                (samp/make-samplingconfig 1.0 2 1.0 0.0 1.0 0.0 0.0 7 nil nil) (map) nil))
+         (ps (tab/ple-fit-quantiles (f64-vec-from-list (list 0.0 1.0 1.0 2.0 2.0 3.0 3.0 4.0)) 4 2 2 1.0e-6))
+         ;; M4: executable ml.infer_model/rope-packed-for -> rope-pack-lanes table parity.
+         (inv (im/rope-inv-freqs 10000.0 8 0 4 nil))
+         (pids (list 0 3 17))
+         (rtbl (im/rope-packed-for inv 8 pids 3)))
+    (chk "eval_recsys clamp-logit sNaN bit-exact" (u64= (f64->bits (ev/clamp-logit snan)) 9218868437227405313))
+    (chk "boot quickselect B=9 lo bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-lo ci9)) 13817685791268821378))
+    (chk "boot quickselect B=9 hi bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-hi ci9)) 13815943023466212941))
+    (chk "boot quickselect B=101 lo bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-lo ci101)) 13817945222825533135))
+    (chk "boot quickselect B=101 hi bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-hi ci101)) 13816008930776766612))
+    (chk "boot quickselect B=40 lo bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-lo ci40)) 13817685791268821378))
+    (chk "boot quickselect B=40 hi bit-exact" (u64= (f64->bits (ev/bootstrapci-ci-hi ci40)) 13815943023466212941))
+    (chk "boot quickselect all-dup zero" (and (u64= (f64->bits (ev/bootstrapci-ci-lo ci-dup)) 0)
+                                              (u64= (f64->bits (ev/bootstrapci-ci-hi ci-dup)) 0)))
+    (chk "boot parent-parity 64-elem NaN returns NaN CI"
+         (not (f64= (ev/bootstrapci-ci-lo ci-n64) (ev/bootstrapci-ci-lo ci-n64))))
+    (chk "qsel NaN-first contract 64-elem [1,62] == (0.0, 0.0)" (and (f64= (car q64-p) 0.0) (f64= (cdr q64-p) 0.0)))
+    (chk "qsel NaN-first contract 64-elem [0,62] == (NaN, 0.0)" (and (not (f64= (car q64-0) (car q64-0))) (f64= (cdr q64-0) 0.0)))
+    (chk "qsel signed-zero [1,2] bit-exact [+0.0, -0.0]"
+         (and (u64= (f64->bits (car sz12)) 0) (u64= (f64->bits (cdr sz12)) 9223372036854775808)))
+    (chk "qsel signed-zero [3,4] bit-exact [-0.0, +0.0]"
+         (and (u64= (f64->bits (car sz34)) 9223372036854775808) (u64= (f64->bits (cdr sz34)) 0)))
+    (chk "qsel Introselect 256-elem depth-cap fallback [128,200] == (128.0, 200.0)"
+         (and (f64= (car kp256) 128.0) (f64= (cdr kp256) 200.0)))
+    (chk "blend 0.0*NaN stays NaN" (not (f64= (f64-vec-ref bl-nan 0) (f64-vec-ref bl-nan 0))))
+    (chk "blend 0.0*clamped(+Inf)+2 == 2.0" (f64= (f64-vec-ref bl-nan 1) 2.0))
+    (chk "blend exact cancellation order" (f64= (f64-vec-ref bl-ord 0) 0.0))
+    (chk "csr grouped platt empty group keeps global prior"
+         (f64= (f64-vec-ref (ens/groupplatt-scales gp-int) 1) (ens/groupplatt-global-scale gp-int)))
+    (chk "csr grouped platt nonempty group 0 scale bit-exact vs parent"
+         (u64= (f64->bits (f64-vec-ref (ens/groupplatt-scales gp-int) 0)) 4625650901155901548))
+    (chk "csr grouped platt nonempty group 0 bias bit-exact vs parent"
+         (u64= (f64->bits (f64-vec-ref (ens/groupplatt-biases gp-int) 0)) 13830355983581663170))
+    (chk "csr grouped platt nonempty group 2 scale bit-exact vs parent"
+         (u64= (f64->bits (f64-vec-ref (ens/groupplatt-scales gp-int) 2)) 4625650901152678256))
+    (chk "csr grouped platt nonempty group 2 bias bit-exact vs parent"
+         (u64= (f64->bits (f64-vec-ref (ens/groupplatt-biases gp-int) 2)) 13830355993415295830))
+    (chk "w8a16 split cancellation" (f64< (abs-f64 (f64- (f64-vec-ref mm 0) 0.75)) 1.0e-12))
+    (chk "gbdt logistic ordering" (f64> (f64-vec-ref gpred 3) (f64-vec-ref gpred 0)))
+    (chk "sampling grammar-json-init ok" (eq (car gj) 'ok))
+    (chk "sampling non-string EOS fails closed" (try-err-p gj-bad "scan-vocab: expected string"))
+    (chk "sampling probs ok" (eq (car sp) 'ok))
+    (chk "ple col-idx positive" (fx> (i32-vec-len (tab/ple-spec-col-idx-i32 ps)) 0))
+    (chk "rope packed len == 48" (fx= (f32-vec-len rtbl) 48))
+    (check-rope-packed-loop rtbl pids (f64-vec-from-list inv) 0 0 4 24)))
+
+;; Verifies Wave 8E core lib/ml/ parity across recsys_serve_codec, recsys_emb_cache, structured_decode,
+;; infer_model cold Payne-Hanek RoPE fallback, tensor matmul (even/odd N), and llama3_scheduler rx-stats.
+(def- check-w8e-core-parity () -> bool
+  (let* (;; 1. recsys_serve_codec hardware f32 bitcasts + binary wire roundtrip.
+         (neg-z (f64/ -1.0 (num/f64-inf)))
+         (req (rsc/make-predictrequest
+                (list (rsc/make-predictitem (list 0.0 -1.5 3.25 1.0e-40) (list (list 1 3) (list 2)))
+                      (rsc/make-predictitem (list -0.0 2.5 -4.0 65504.0) (list (list 0) (list 4 5))))
+                "w8e"))
+         (wire (rsc/encode-predict-binary req 4 2))
+         (dec (rsc/decode-predict-binary wire 4 2 8 nil))
+         (pk (rsc/pack-tbe-request-batch (list wire) 4 2 4))
+         ;; 2. recsys_emb_cache resolve + dedup-grads + unique-slots parity.
+         (ec0 (ec/emb-cache-state-init 2 8))
+         (r1 (ec/emb-cache-resolve-batch ec0 (i64-vec-from-list (list 0 0 1 0)) (i64-vec-from-list (list 5 5 7 5)) t))
+         (r2 (ec/emb-cache-resolve-batch (ec/embbatchresult-state r1)
+                                         (i64-vec-from-list (list 0 1)) (i64-vec-from-list (list 5 7)) nil))
+         (dg (ec/emb-cache-dedup-grads (ec/embbatchresult-slot-indices r1)
+                                       (f32-vec-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0)) 8 2))
+         ;; 3. structured_decode schema compile + index parity.
+         (sch (map "type" "object"
+                   "properties" (map "ok" (map "type" "boolean") "n" (map "type" "integer"))
+                   "required" (vec "ok" "n")))
+         (dfa (cdr (sd/sd-compile-schema sch)))
+         (voc (sd/sd-make-vocab (list "{" "}" "\"" "ok" "n" ":" "," "true" "false" "0" "1" " " "<eos>") (list 12)))
+         (idx (sd/sd-index-dfa dfa voc))
+         (ns-tab (sd/sd-idx-get idx 'next))
+         (bm-tab (sd/sd-idx-get idx 'bitmask))
+         ;; 4. infer_model cold Payne-Hanek angle pos = 2000000 bit-exact parity.
+         (inv (im/rope-inv-freqs 10000.0 8 0 4 nil))
+         (pids-cold (list 0 2000000))
+         (rtbl-cold (im/rope-packed-for inv 8 pids-cold 2))
+         ;; 5. tensor matmul odd-N (3x5 x 5x3) exact value parity.
+         (ma (ten/tensor-from-f32-list (list 3 5) (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 -1.0 0.5 2.0 -0.5 1.0)))
+         (mb (ten/tensor-from-f32-list (list 5 3) (list 1.0 0.0 2.0 0.0 1.0 -1.0 2.0 0.0 1.0 -1.0 2.0 0.0 0.5 -0.5 1.0)))
+         (mc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul ma mb))))
+         ;; 6. llama3_scheduler rx-stats map-fold parity.
+         (rx0 (l3s/rx-new 8))
+         (rx-ins (l3s/rx-insert rx0 0 (list 1 2 3) 0 1 t))
+         (rx-st (l3s/rx-stats (nth 2 rx-ins))))
+    (chk "rscd f32-bits-fast canonical NaN" (fx= (rscd/f32-bits-fast (num/f64-nan)) 2143289344))
+    (chk "rscd f32-bits-fast -0.0" (fx= (rscd/f32-bits-fast neg-z) 2147483648))
+    (chk "rscd f32-from-bits-fast -0.0" (u64= (f64->bits (rscd/f32-from-bits-fast 2147483648)) 9223372036854775808))
+    (chk "rscd f32-from-bits-fast subnormal" (f64= (rscd/f32-from-bits-fast 1) (bc/bits-to-f32 1)))
+    (chk "rsc binary predict roundtrip ok" (and (eq (car dec) 'ok) (fx= (length (rsc/predictrequest-items (cdr dec))) 2)))
+    (chk "rsc pack-tbe-request-batch ok" (fx= (rsc/tbepackedbatch-batch-size pk) 2))
+    (chk "ec resolve hits/misses exact" (and (fx= (ec/embcachestats-misses (ec/embbatchresult-stats r1)) 2)
+                                             (fx= (ec/embcachestats-hits (ec/embbatchresult-stats r2)) 2)))
+    (chk "ec dedup-grads sum exact" (and (fx= (i32-vec-len (car dg)) 2)
+                                         (f64= (f32-vec-ref (cdr dg) 0) 11.0)
+                                         (f64= (f32-vec-ref (cdr dg) 1) 14.0)))
+    (chk "ec validate-unique-slots ok" (ec/emb-cache-validate-unique-slots! (car dg) 8))
+    (chk "sd match valid JSON" (sd/sd-dfa-match dfa "{\"ok\": true, \"n\": 1}"))
+    (chk "sd reject wrong order/type" (not (sd/sd-dfa-match dfa "{\"ok\": 1, \"n\": true}")))
+    (chk "sd bitmask/next-state agree on token 0"
+         (eq (fx>= (i32-vec-ref ns-tab 0) 0) (not (fx= (fxand (i64-vec-ref bm-tab 0) 1) 0))))
+    (chk "im rope cold Payne-Hanek bit-exact" (check-rope-packed-loop rtbl-cold pids-cold (f64-vec-from-list inv) 0 0 4 16))
+    (chk "tensor matmul odd-N exact [0]=5.5, [1]=7.5, [2]=8.0"
+         (and (f64= (nth 0 mc) 5.5) (f64= (nth 1 mc) 7.5) (f64= (nth 2 mc) 8.0)))
+    (chk "llama3_scheduler rx-stats map-fold exact" (and (fx= (nth 1 rx-st) 1) (fx= (nth 2 rx-st) 1) (fx= (nth 3 rx-st) 0)))
+    t))
+
+;; Repeats string s n times via strbuf for deterministic BPE and regex fixtures.
+(def- w8e-rep-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (w8e-rep-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Inserts merge (ia, ib) -> (rk, nid) into an open-addressed 2*1048576 mtab vector.
+(def- w8e-mtab-put! ((mt !i64-vec) (ia i64) (ib i64) (rk i64) (nid i64)) -> !i64-vec
+  (let ((idx (fxshl (fxand (fx+ (fx* ia 2654435761) (fx* ib 40503)) 1048575) 1)))
+    (put (put mt idx (fxor (fxshl ia 18) ib)) (fx+ idx 1) (fxor (fxshl rk 18) nid))))
+
+;; Populates identity byte-to-id mapping [0..255] -> 0..255.
+(def- w8e-mk-b2i ((i i64) (v !i64-vec)) -> i64-vec
+  (if (fx>= i 256) v (w8e-mk-b2i (fx+ i 1) (put v i i))))
+
+;; Builds a list of n copies of f64 value v.
+(def- w8e-fill-f64 ((n i64) (v f64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (w8e-fill-f64 (fx- n 1) v (cons v acc))))
+
+;; Builds a list of n empty sparse bags for bounded prefix regression checks.
+(def- w8e-nil-bags ((n i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx<= n 0) acc (w8e-nil-bags (fx- n 1) (cons nil acc))))
+
+;; Builds deterministic varying f64 values of length n so every 4D broadcast slice is distinct.
+(def- w8e-seq-f64 ((i i64) (n i64) (salt i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc)
+    (w8e-seq-f64 (fx+ i 1) n salt
+                 (cons (f64* 0.25 (f64 (fx- (fxmod (fx+ (fx* i 7) salt) 13) 6))) acc))))
+
+;; Verifies every element of 4D broadcast matmul (6,1,5,15) @ (1,4,15,7) against independent scalar reference.
+(def- w8e-chk-b4d ((av f64-vec) (bv f64-vec) (cv f64-vec) (idx i64)) -> bool
+  (if (fx>= idx 840) t
+    (let* ((bi (fx/ idx 140)) (rem0 (fxmod idx 140))
+           (bj (fx/ rem0 35)) (rem1 (fxmod rem0 35))
+           (r (fx/ rem1 7)) (c (fxmod rem1 7))
+           (ref (w8e-ref-dot av bv (fx+ (fx* bi 75) (fx* r 15)) (fx+ (fx* bj 105) c) 0 15 0.0)))
+      (and (f64= (f64-vec-ref cv idx) ref) (w8e-chk-b4d av bv cv (fx+ idx 1))))))
+
+;; Computes one scalar reference dot product for 4D broadcast verification (f32-exact small multiples of 0.0625).
+(def- w8e-ref-dot ((av f64-vec) (bv f64-vec) (ao i64) (bo i64) (k i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= k kk) acc
+    (w8e-ref-dot av bv (fx+ ao 1) (fx+ bo 7) (fx+ k 1) kk
+                 (f64+ acc (f64* (f64-vec-ref av ao) (f64-vec-ref bv bo))))))
+
+;; Verifies llama3_tokenizer (>32B cascading + equal-rank-tie + no-match fast path + synthetic 2^34/2^37 fallback),
+;; structured_decode (non-ASCII UTF-8 buckets, >128 MiB tok-blob fallback, 564-a/[ab]x564 budget), and sampling rev-bfs.
+(def- check-w8e-bpe-and-dfa () -> bool
+  (let* ((b2i (w8e-mk-b2i 0 (i64-vec-make 256 0)))
+         ;; Cascading + equal-rank-tie merges + zero-alloc no-match fast path on > 32B pieces.
+         ((m0 !i64-vec) (i64-vec-make 2097152 -1))
+         ((m1 !i64-vec) (w8e-mtab-put! m0 97 97 10 300))
+         ((m2 !i64-vec) (w8e-mtab-put! m1 300 300 10 301))
+         ((m3 !i64-vec) (w8e-mtab-put! m2 97 98 5 302))
+         ((m4 !i64-vec) (w8e-mtab-put! m3 302 302 2 303))
+         (tok-fast (map 'byte-to-id b2i 'mtab m4 'single-digit nil))
+         (enc-a128 (l3t/l3tok-encode tok-fast (w8e-rep-str "a" 128 (strbuf-new 128))))
+         (enc-ab128 (l3t/l3tok-encode tok-fast (w8e-rep-str "ab" 128 (strbuf-new 256))))
+         (enc-nom (l3t/l3tok-encode tok-fast (w8e-rep-str "z" 204 (strbuf-new 204))))
+         ;; Non-monotonic cascading BPE on > 32B piece ("ab"x64: rank 100 then rank 7 -> 32x 301).
+         ((nm0 !i64-vec) (i64-vec-make 2097152 -1))
+         ((nm1 !i64-vec) (w8e-mtab-put! nm0 97 98 100 300))
+         ((nm2 !i64-vec) (w8e-mtab-put! nm1 300 300 7 301))
+         (tok-nm (map 'byte-to-id b2i 'mtab nm2 'single-digit nil))
+         (enc-nm (l3t/l3tok-encode tok-nm (w8e-rep-str "ab" 64 (strbuf-new 128))))
+         ;; Single-match-at-start and single-match-at-end sparse BPE (>32B) parity.
+         (enc-s1 (l3t/l3tok-encode tok-fast (cat "ab" (w8e-rep-str "z" 64 (strbuf-new 64)))))
+         (enc-e1 (l3t/l3tok-encode tok-fast (cat (w8e-rep-str "z" 64 (strbuf-new 64)) "ab")))
+         ;; Synthetic huge ranks 2^34 (17179869184) and 2^37 (137438953472) exercising BpeHeap fallback.
+         ((h0 !i64-vec) (i64-vec-make 2097152 -1))
+         ((h1 !i64-vec) (w8e-mtab-put! h0 97 98 137438953472 300))
+         ((h2 !i64-vec) (w8e-mtab-put! h1 300 300 17179869184 301))
+         (tok-huge (map 'byte-to-id b2i 'mtab h2 'single-digit nil))
+         (enc-huge (l3t/l3tok-encode tok-huge (w8e-rep-str "ab" 64 (strbuf-new 128))))
+         ;; structured_decode non-ASCII UTF-8 buckets, >128 MiB per-token fallback, and 564-a/[ab]x564 budget parity.
+         (u-e (cat (bytes-byte 195) (bytes-byte 169)))
+         (u-jp (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)))
+         (d-u8 (cdr (sd/sd-compile-regex (cat "(\"caf" u-e "\"|\"" u-jp "\")"))))
+         (v-u8 (sd/sd-make-vocab (list "\"" "caf" u-e u-jp "x" "<eos>") (list 5)))
+         (i-u8 (sd/sd-index-dfa d-u8 v-u8))
+         (ns-u8 (sd/sd-idx-get i-u8 'next))
+         (s-q (i32-vec-ref ns-u8 0))
+         ;; 5 shared references to a 32 MiB control-prefixed token => 160 MiB > 128 MiB (forces per-token fallback).
+         (big-t (cat (bytes-byte 1) (w8e-rep-str "a" 33554431 (strbuf-new 33554431))))
+         (v-big (sd/sd-make-vocab (list "\"" "caf" u-e u-jp "x" "<eos>" big-t big-t big-t big-t big-t) (list 5)))
+         (i-big (sd/sd-index-dfa d-u8 v-big))
+         (ns-big (sd/sd-idx-get i-big 'next))
+         (r564a (sd/sd-compile-regex (w8e-rep-str "a" 564 (strbuf-new 564))))
+         (r564ab (sd/sd-compile-regex (w8e-rep-str "[ab]" 564 (strbuf-new 2256))))
+         ;; sampling rev-bfs-loop shortest-path distance check via grammar-json-init.
+         (gj (samp/grammar-json-init (list "{" "}" "\"a\"" ":" "1" "<eos>") 5 2 4 16 8)))
+    (chk "bpe >32B equal-rank tie 'a'x128 -> 32x 301" (and (fx= (length enc-a128) 32) (fx= (car enc-a128) 301)))
+    (chk "bpe >32B non-monotonic cascade 'ab'x128 -> 64x 303" (and (fx= (length enc-ab128) 64) (fx= (car enc-ab128) 303)))
+    (chk "bpe >32B no-match fast path 'z'x204 -> 204x 122" (and (fx= (length enc-nom) 204) (fx= (car enc-nom) 122)))
+    (chk "bpe >32B non-monotonic rank 100->7 'ab'x64 -> 32x 301" (and (fx= (length enc-nm) 32) (fx= (car enc-nm) 301)))
+    (chk "bpe >32B sparse single-match start & end exact"
+         (and (fx= (length enc-s1) 65) (fx= (car enc-s1) 302) (fx= (nth 64 enc-s1) 122)
+              (fx= (length enc-e1) 65) (fx= (car enc-e1) 122) (fx= (nth 64 enc-e1) 302)))
+    (chk "bpe >32B synthetic ranks 2^34 & 2^37 fallback -> 32x 301"
+         (and (fx= (length enc-huge) 32) (fx= (car enc-huge) 301)))
+    (chk "sd non-ASCII UTF-8 match & token bucket indexing"
+         (and (sd/sd-dfa-match d-u8 (cat "\"caf" u-e "\""))
+              (sd/sd-dfa-match d-u8 (cat "\"" u-jp "\""))
+              (not (sd/sd-dfa-match d-u8 "\"x\""))
+              (fx>= s-q 0)
+              (fx>= (i32-vec-ref ns-u8 (fx+ (fx* s-q 6) 3)) 0)))
+    (chk "sd >128 MiB vocab falls back cleanly to per-token lookup with exact transitions"
+         (and (null (get v-big 'tok-blob))
+              (fx= (i32-vec-ref ns-big 0) s-q)
+              (fx= (i32-vec-ref ns-big (fx+ (fx* s-q 11) 3)) (i32-vec-ref ns-u8 (fx+ (fx* s-q 6) 3)))))
+    (chk "sd exact DFA budget parity on 564-a and [ab]x564" (and (eq (car r564a) 'ok) (eq (car r564ab) 'ok)))
+    (chk "sampling rev-bfs-loop exact shortest-path distances (3 -> 2 -> 1)"
+         (and (eq (car gj) 'ok)
+              (fx= (samp/grammar-min-close (cdr gj)) 3)
+              (fx= (samp/grammar-min-close (cdr (samp/grammar-advance (cdr gj) 0))) 2)
+              (fx= (samp/grammar-min-close (cdr (samp/grammar-advance (cdr (samp/grammar-advance (cdr gj) 0)) 1))) 1)))
+    t))
+
+;; Computes one scalar reference dot product for transposed-view matmul (2,5) @ (5,9) over column-major inputs.
+(def- w8e-vt-ref-dot ((a0 (list f64)) (b0 (list f64)) (i i64) (j i64) (k i64) (acc f64)) -> f64
+  (if (fx>= k 5) acc
+    (w8e-vt-ref-dot a0 b0 i j (fx+ k 1)
+                    (f64+ acc (f64* (nth (fx+ (fx* k 2) i) a0) (nth (fx+ (fx* j 5) k) b0))))))
+
+;; Verifies every element of transposed-view matmul (2,5) @ (5,9) matches exact IEEE-754 f64->bits reference.
+(def- w8e-chk-vt-ref ((a0 (list f64)) (b0 (list f64)) (got (list any)) (idx i64)) -> bool
+  (if (fx>= idx 18) t
+    (let* ((i (fx/ idx 9)) (j (fxmod idx 9))
+           (ref (w8e-vt-ref-dot a0 b0 i j 0 0.0)))
+      (and (u64= (f64->bits (nth idx got)) (f64->bits ref))
+           (w8e-chk-vt-ref a0 b0 got (fx+ idx 1))))))
+
+;; Runs (1,2) @ (2,8) inside d nested caller with-arena scopes to verify eval-matmul consumes zero arena depth.
+(def- w8e-arena-depth-matmul ((d i64) (a ten/Tensor) (b ten/Tensor)) -> (list any)
+  (if (fx<= d 0) (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul a b)))
+    (with-arena (w8e-arena-depth-matmul (fx- d 1) a b))))
+
+;; Verifies tensor matmul edge shapes (empty M/N/K=0, skinny 1x64@64x1, M==1, N==1, batched broadcast B,
+;; arena depth 64, >8M elements) and encode-predict-binary short sparse list + bounded trailing-bags parity.
+(def- check-w8e-tensor-and-edges () -> bool !try
+  (let* ((ta0 (ten/tensor-from-f32-list (list 0 1000000000) nil))
+         (tb0 (ten/tensor-from-f32-list (list 1000000000 0) nil))
+         (tc0 (ten/ml-eval-pure (ops/t-matmul ta0 tb0)))
+         (tk0 (ten/tensor-to-list (ten/ml-eval-pure
+                (ops/t-matmul (ten/tensor-from-f32-list (list 2 0) nil)
+                              (ten/tensor-from-f32-list (list 0 3) nil)))))
+         (v64 (w8e-fill-f64 64 1.5 nil))
+         (skinny (ten/tensor-to-list (ten/ml-eval-pure
+                   (ops/t-matmul (ten/tensor-from-f32-list (list 1 64) v64)
+                                 (ten/tensor-from-f32-list (list 64 1) v64)))))
+         (m1 (ten/tensor-to-list (ten/ml-eval-pure
+               (ops/t-matmul (ten/tensor-from-f32-list (list 1 3) (list 1.0 2.0 3.0))
+                             (ten/tensor-from-f32-list (list 3 2) (list 2.0 1.0 0.0 3.0 -1.0 4.0))))))
+         (n1 (ten/tensor-to-list (ten/ml-eval-pure
+               (ops/t-matmul (ten/tensor-from-f32-list (list 2 3) (list 1.0 2.0 3.0 4.0 5.0 6.0))
+                             (ten/tensor-from-f32-list (list 3 1) (list 1.0 0.5 -1.0))))))
+         ;; Batched broadcast B: (2, 2, 3) @ (1, 3, 2) and non-consecutive repeating (6, 1, 5, 15) @ (1, 4, 15, 7).
+         (ba (ten/tensor-from-f32-list (list 2 2 3) (list 1.0 2.0 3.0 0.0 1.0 2.0 2.0 0.0 1.0 1.0 1.0 1.0)))
+         (bb (ten/tensor-from-f32-list (list 1 3 2) (list 1.0 0.0 0.0 1.0 1.0 1.0)))
+         (bc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul ba bb))))
+         (b4a-l (w8e-seq-f64 0 450 3 nil))
+         (b4b-l (w8e-seq-f64 0 420 11 nil))
+         (b4a (ten/tensor-from-f32-list (list 6 1 5 15) b4a-l))
+         (b4b (ten/tensor-from-f32-list (list 1 4 15 7) b4b-l))
+         (b4c (ten/ml-eval-pure (ops/t-matmul b4a b4b)))
+         (b4cv (f64-vec-from-list (ten/tensor-to-list b4c)))
+         ;; 4D broadcast (4,1,8,32)@(1,2,32,32) distinct B slices: exercises O(N) (i,k,j) init4+axpy4 path.
+         (bca (ten/tensor-from-f32-list (list 4 1 8 32) (w8e-fill-f64 1024 0.5 nil)))
+         (bcb (ten/tensor-from-f32-list (list 1 2 32 32) (append (w8e-fill-f64 1024 1.0 nil) (w8e-fill-f64 1024 2.0 nil))))
+         (bcc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul bca bcb))))
+         ;; 4D broadcast (2,1,2,16)@(1,4,16,32) skinny M=2 on O(N) (i,k,j) path.
+         (bsa (ten/tensor-from-f32-list (list 2 1 2 16) (w8e-fill-f64 64 0.5 nil)))
+         (bsb (ten/tensor-from-f32-list (list 1 4 16 32) (w8e-fill-f64 2048 1.5 nil)))
+         (bsc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul bsa bsb))))
+         ;; IEEE-754 bit-exact f64: -0.0, surviving subnormal (bits == 1), +Inf/-Inf/NaN exact bits, transposed view, bf16.
+         (ie3 (ten/tensor-to-list (ten/ml-eval-pure
+                (ops/t-matmul (ten/tensor-from-f64-list (list 1 3) (list -0.0 -0.0 -0.0))
+                              (ten/tensor-from-f64-list (list 3 9) (w8e-fill-f64 27 0.0 nil))))))
+         (sub-c (ten/tensor-to-list (ten/ml-eval-pure
+                  (ops/t-matmul (ten/tensor-from-f64-list (list 1 5) (list 5.0e-324 0.0 0.0 0.0 0.0))
+                                (ten/tensor-from-f64-list (list 5 9) (w8e-fill-f64 45 1.0 nil))))))
+         (nan-v (f64/ 0.0 0.0))
+         (nan-ref (f64+ (f64+ (f64+ (f64+ (f64+ 0.0 (f64* (f64/ 1.0 0.0) 2.0)) (f64* (f64/ -1.0 0.0) 2.0))
+                                    (f64* nan-v 2.0)) (f64* 0.0 2.0)) (f64* 1.0 2.0)))
+         (ie5 (ten/tensor-to-list (ten/ml-eval-pure
+                (ops/t-matmul (ten/tensor-from-f64-list (list 2 5)
+                                (list 0.0 1.0 -0.0 0.5 0.25 (f64/ 1.0 0.0) (f64/ -1.0 0.0) nan-v 0.0 1.0))
+                              (ten/tensor-from-f64-list (list 5 9) (w8e-fill-f64 45 2.0 nil))))))
+         (vta-l (w8e-seq-f64 0 10 2 nil))
+         (vtb-l (w8e-seq-f64 0 45 5 nil))
+         (vta (ten/t-transpose (ten/tensor-from-f64-list (list 5 2) vta-l) 0 1))
+         (vtb (ten/t-transpose (ten/tensor-from-f64-list (list 9 5) vtb-l) 0 1))
+         (vtc (ten/tensor-to-list (ten/ml-eval-pure (ops/t-matmul vta vtb))))
+         (bf16-c (ten/tensor-to-list (ten/ml-eval-pure
+                   (ops/t-matmul (ten/tensor-full (list 2 5) 'bf16 1.5)
+                                 (ten/tensor-full (list 5 8) 'bf16 0.5)))))
+         ;; Caller arena depth 64 + large >8M operand parity ((1, 8388609) @ (8388609, 1) == 8388609.0).
+         (ar64-c (w8e-arena-depth-matmul 64 (ten/tensor-full (list 1 2) 'f64 3.0) (ten/tensor-full (list 2 8) 'f64 2.0)))
+         (big8m (ten/tensor-to-list (ten/ml-eval-pure
+                  (ops/t-matmul (ten/tensor-full (list 1 8388609) 'f64 1.0)
+                                (ten/tensor-full (list 8388609 1) 'f64 1.0)))))
+         ;; Short sparse list + trailing unused sparse bags + num-sparse < 0 rejection in encode-predict-binary.
+         (req-s (rsc/make-predictrequest (list (rsc/make-predictitem (list 1.0 2.0) (list (list 7)))) "short"))
+         (dec-s (rsc/decode-predict-binary (rsc/encode-predict-binary req-s 2 3) 2 3 8 nil))
+         (req-1 (rsc/make-predictrequest (list (rsc/make-predictitem (list 1.0 2.0) (list (list 7 11)))) "one"))
+         (req-tr (rsc/make-predictrequest
+                   (list (rsc/make-predictitem (list 1.0 2.0) (cons (list 7 11) (w8e-nil-bags 20000 nil)))) "trail"))
+         (neg-sp (xa-try (lambda () (rsc/encode-predict-binary req-1 2 -1)))))
+    (chk "tensor empty (0,1e9)x(1e9,0) numel == 0" (fx= (ten/tensor-numel tc0) 0))
+    (chk "tensor K==0 (2,0)x(0,3) -> 6 zeros" (and (fx= (length tk0) 6) (f64= (nth 0 tk0) 0.0) (f64= (nth 5 tk0) 0.0)))
+    (chk "tensor skinny 1x64 @ 64x1 == 144.0" (and (fx= (length skinny) 1) (f64= (car skinny) 144.0)))
+    (chk "tensor M==1 1x3 @ 3x2 == (-1.0, 19.0)" (and (f64= (nth 0 m1) -1.0) (f64= (nth 1 m1) 19.0)))
+    (chk "tensor N==1 2x3 @ 3x1 == (-1.0, 0.5)" (and (f64= (nth 0 n1) -1.0) (f64= (nth 1 n1) 0.5)))
+    (chk "tensor batched broadcast B exact"
+         (and (fx= (length bc) 8) (f64= (nth 0 bc) 4.0) (f64= (nth 1 bc) 5.0)
+              (f64= (nth 4 bc) 3.0) (f64= (nth 7 bc) 2.0)))
+    (chk "tensor 4D non-consecutive broadcast (6,1,5,15)@(1,4,15,7) all 840 elements exact"
+         (and (equal (ten/tensor-shape b4c) (list 6 4 5 7))
+              (w8e-chk-b4d (f64-vec-from-list b4a-l) (f64-vec-from-list b4b-l) b4cv 0)))
+    (chk "tensor 4D broadcast (4,1,8,32)@(1,2,32,32) O(N) (i,k,j) distinct B slices exact (16.0 / 32.0)"
+         (and (fx= (length bcc) 2048) (f64= (nth 0 bcc) 16.0) (f64= (nth 256 bcc) 32.0)
+              (f64= (nth 512 bcc) 16.0) (f64= (nth 2047 bcc) 32.0)))
+    (chk "tensor 4D skinny (2,1,2,16)@(1,4,16,32) O(N) (i,k,j) exact (12.0)"
+         (and (fx= (length bsc) 512) (f64= (nth 0 bsc) 12.0) (f64= (nth 511 bsc) 12.0)))
+    (chk "tensor IEEE-754 f64 (i,k,j) bit-exact -0.0, surviving subnormal (bits==1), NaN payload, all-18 transposed view, bf16"
+         (and (u64= (f64->bits (nth 0 ie3)) 0)
+              (u64= (f64->bits (nth 0 sub-c)) 1)
+              (u64= (f64->bits (nth 8 sub-c)) 1)
+              (f64= (nth 0 ie5) 3.5)
+              (u64= (f64->bits (nth 9 ie5)) (f64->bits nan-ref))
+              (fx= (length vtc) 18)
+              (w8e-chk-vt-ref vta-l vtb-l vtc 0)
+              (fx= (length bf16-c) 16)
+              (f64= (nth 0 bf16-c) 3.75)))
+    (chk "tensor caller arena depth 64 (1,2)@(2,8) succeeds with exact output (12.0)"
+         (and (fx= (length ar64-c) 8) (f64= (nth 0 ar64-c) 12.0) (f64= (nth 7 ar64-c) 12.0)))
+    (chk "tensor large operand > 8M ((1, 8388609) @ (8388609, 1) == 8388609.0)"
+         (and (fx= (length big8m) 1) (f64= (car big8m) 8388609.0)))
+    (chk "rsc encode-predict-binary short sparse list preserves nil bags"
+         (and (eq (car dec-s) 'ok)
+              (equal (rsc/predictitem-sparse (car (rsc/predictrequest-items (cdr dec-s)))) (list (list 7) nil nil))))
+    (chk "rsc encode-predict-binary num-sparse=1 ignores trailing bags"
+         (equal (rsc/encode-predict-binary req-tr 2 1) (rsc/encode-predict-binary req-1 2 1)))
+    (chk "rsc encode-predict-binary rejects num-sparse < 0" (try-err-p neg-sp "num-sparse must be >= 0"))
+    t))
+
+;; Runs all 43 @opt-hot gates in parallel plus bit-exact differential & golden checks.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (opt-hot-specs))
+         (jobs (make-opt-jobs specs nil))
+         (res (sh/run-parallel 4 jobs))
+         (tot (check-opt-results specs res 0)))
+    (chk "exact 43 @opt-hot kernels verified" (fx= tot 43))
+    (check-rope-no-boxed-mul!)
+    (check-bin-codec-and-runtime)
+    (check-philox)
+    (check-ann)
+    (check-pr1-kernels)
+    (check-recsys-and-misc)
+    (check-w8e-core-parity)
+    (check-w8e-bpe-and-dfa)
+    (check-w8e-tensor-and-edges)
+    (print "M44_CPU_OPT_HOT_OK")
+    0))

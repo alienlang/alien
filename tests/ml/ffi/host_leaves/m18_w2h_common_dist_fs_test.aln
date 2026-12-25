@@ -1,0 +1,589 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/host_leaves/m18_w2h_common_dist_fs_test.aln
+;;; Direct Pure-Alien C-ABI, exhaustive 131,072 FP16/BF16 parity, table-driven CRC32/PNG/lowp codecs,
+;;; adversarial edge-case regressions, nm -u / .so full-global leak audit, fail-closed #error checks,
+;;; and Clang UBSan host-integration suite for Wave 2H freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_common_leaves.aln (cmn_as_*)
+;;;   - ext/ml/kernels/rt_dist_leaves.aln (dist_as_*)
+;;;   - ext/ml/kernels/rt_dist_shm_dma_leaves.aln (dma_as_*)
+;;;   - ext/ml/kernels/rt_dist_graph_leaves.aln (dg_as_*)
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import w2_leaf_audit :as wa)
+
+;; Direct Pure-Alien C-ABI driver declarations and memory helpers.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c cmn-dt-sz \"cmn_as_dtype_size\" ((dt i64)) -> i64)"
+      "(extern-c cmn-parse-dt \"cmn_as_parse_dtype\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c cmn-adv-gen \"cmn_as_advance_gen\" ((g i64)) -> u64)"
+      "(extern-c cmn-mk-h \"cmn_as_make_handle\" ((sl i64) (g i64)) -> u64)"
+      "(extern-c cmn-h-sl \"cmn_as_handle_slot\" ((h i64)) -> i64)"
+      "(extern-c cmn-h-gn \"cmn_as_handle_gen\" ((h i64)) -> i64)"
+      "(extern-c cmn-pu64 \"cmn_as_parse_u64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cmn-pi64 \"cmn_as_parse_i64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cmn-phex \"cmn_as_parse_hex_u64\" ((s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cmn-fu64 \"cmn_as_fmt_u64\" ((d c-ptr) (dn i64) (v i64)) -> i64)"
+      "(extern-c cmn-pscal \"cmn_as_parse_scalar_int\" ((dt i64) (s c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cmn-f16-f32 \"cmn_as_f16_to_f32_bits\" ((h i64)) -> i64)"
+      "(extern-c cmn-f32-f16 \"cmn_as_f32_to_f16_bits\" ((u i64)) -> i64)"
+      "(extern-c cmn-f32-bf16 \"cmn_as_f32_to_bf16_bits\" ((u i64)) -> i64)"
+      "(extern-c cmn-to-lowp \"cmn_as_f32_to_lowp_buf\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (n i64) (bf i64)) -> i64)"
+      "(extern-c cmn-fr-lowp \"cmn_as_lowp_to_f32_buf\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (n i64) (bf i64)) -> i64)"
+      "(extern-c cmn-crc-init \"cmn_as_crc32_init_tab\" ((t c-ptr) (tn i64)) -> i64)"
+      "(extern-c cmn-crc-tab \"cmn_as_crc32_tab\" ((c i64) (p c-ptr) (n i64) (t c-ptr) (tn i64)) -> i64)"
+      "(extern-c cmn-crc \"cmn_as_crc32\" ((c i64) (p c-ptr) (n i64)) -> i64)"
+      "(extern-c cmn-png-sz \"cmn_as_png_size\" ((w i64) (h i64) (m c-ptr) (mn i64)) -> i64)"
+      "(extern-c cmn-png-enc \"cmn_as_png_encode\" ((r c-ptr) (rn i64) (p c-ptr) (pn i64) (c c-ptr) (cn i64)) -> i64)"
+      "(extern-c cmn-sha-i \"cmn_as_sha256_init\" ((c c-ptr) (cn i64)) -> i64)"
+      "(extern-c cmn-sha-u \"cmn_as_sha256_update\" ((c c-ptr) (cn i64) (d c-ptr) (dn i64) (w c-ptr) (wn i64)) -> i64)"
+      "(extern-c cmn-sha-h \"cmn_as_sha256_hex\" ((c c-ptr) (cn i64) (o c-ptr) (on i64) (w c-ptr) (wn i64)) -> i64)"
+      "(extern-c cmn-cg-line \"cmn_as_cgroup_parse_line\" ((l c-ptr) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cmn-cg-lim \"cmn_as_cgroup_limit\" ((q i64) (p i64) (n i64)) -> i64)"
+      "(extern-c cmn-gemv-w \"cmn_as_pool_gemv_workers\" ((cap i64) (pp i64) (r i64)) -> i64)"
+      "(extern-c dist-pfall \"dist_as_preflight_check_all\" ((l c-ptr) (ln i64) (a c-ptr) (an i64) (wf i64)) -> i64)"
+      "(extern-c dist-ageven \"dist_as_ag_check_even\" ((nm c-ptr) (nn i64) (w i64) (ex i64)) -> i64)"
+      "(extern-c dist-hb \"dist_as_hello_build\" ((d c-ptr) (dn i64) (a c-ptr) (an i64) (p i64) (nc i64)) -> i64)"
+      "(extern-c dist-hv \"dist_as_hello_verify\" ((h c-ptr) (hn i64) (a c-ptr) (an i64) (m i64)) -> i64)"
+      "(extern-c dma-rt \"dma_as_cap_coll_route\" ((i c-ptr) (in_n i64)) -> i64)"
+      "(extern-c dma-p1 \"dma_as_cap_phase1_ok\" ((a c-ptr) (an i64) (w i64)) -> i64)"
+      "(extern-c dg-ws \"dg_as_wait_select_watch\" ((st c-ptr) (sn i64) (tm c-ptr) (tn i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- put-str-loop! ((p int) (s str) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) n (progn (ffi-write-u8 p i (byte s i)) (put-str-loop! p s (fx+ i 1) n))))"
+      "(def- put-str! ((p int) (s str)) -> i64 !ffi (put-str-loop! p s 0 (len s)))"
+      "(def- read-str-loop ((p int) (i i64) (n i64) (acc (list str))) -> str !ffi"
+      "  (if (fx>= i n) (bytes-concat (reverse acc))"
+      "    (read-str-loop p (fx+ i 1) n (cons (bytes-byte (ffi-read-u8 p i)) acc))))"
+      "(def- read-str ((p int) (n i64)) -> str !ffi (read-str-loop p 0 n nil))")
+    "\n"))
+
+;; Direct C-ABI tests for rt_common_leaves.aln (incl. SHA-256 pos=64, table CRC32, PNG, bulk lowp).
+(def- driver-common-src () -> str
+  (string-join
+    (list
+      "(def- test-common! () -> bool (!io !ffi)"
+      "  (let ((b (c-calloc 1 256)) (o (c-calloc 1 256)) (ctx (c-calloc 1 112)) (w (c-calloc 1 256))"
+      "        (tab (c-calloc 1 1024)) (cfg (c-calloc 1 1040)) (png (c-calloc 1 128)))"
+      "    (chk! \"dt bf16==2\" (fx= (cmn-dt-sz 8) 2))"
+      "    (put-str! b \"bf16\") (chk! \"parse bf16==8\" (fx= (cmn-parse-dt b 4) 8))"
+      "    (chk! \"adv_gen wrap\" (u64= (cmn-adv-gen 35184372088831) 1))"
+      "    (put-str! b \"123456789\")"
+      "    (chk! \"crc32 init tab\" (fx= (cmn-crc-init tab 1024) 0))"
+      "    (chk! \"crc32 table==bitwise\" (and (fx= (cmn-crc 0 b 9) 3421780262) (fx= (cmn-crc-tab 0 b 9 tab 1024) 3421780262)))"
+      "    ;; Canonical PNG sizing & encode + short buffer safety."
+      "    (chk! \"png 2x2 size==82\" (fx= (cmn-png-sz 2 2 o 24) 82))"
+      "    (ffi-write-i64 cfg 0 2) (ffi-write-i64 cfg 8 2)"
+      "    (ffi-memcpy (fx+ cfg 16) tab 1024)"
+      "    (chk! \"png 2x2 encode==82\" (fx= (cmn-png-enc b 12 png 128 cfg 1040) 82))"
+      "    (chk! \"png short out -> 0\" (fx= (cmn-png-enc b 12 png 24 cfg 1040) 0))"
+      "    ;; Bulk f32<->bf16/f16 with overflow-safe len/stride checks."
+      "    (ffi-write-i32 b 0 1065353216) (ffi-write-i32 b 4 1073741824)"
+      "    (chk! \"f32->bf16 bulk ok\" (and (fx= (cmn-to-lowp b 8 o 4 2 1) 0) (fx= (ffi-read-u16 o 0) 16256) (fx= (ffi-read-u16 o 2) 16384)))"
+      "    (chk! \"f32->bf16 n ovf\" (fx= (cmn-to-lowp b 8 o 4 (u64->i64 (u64-shl 1 62)) 1) -1))"
+      "    (chk! \"bf16->f32 bulk ok\" (and (fx= (cmn-fr-lowp o 4 b 8 2 1) 0) (fx= (ffi-read-u32 b 0) 1065353216)))"
+      "    ;; SHA-256 known-answer \"abc\" + Neon M5 / GPT M9 pos=64 guard."
+      "    (cmn-sha-i ctx 112) (put-str! b \"abc\") (cmn-sha-u ctx 112 b 3 w 256) (cmn-sha-h ctx 112 o 65 w 256)"
+      "    (chk! \"sha256(abc)\" (equal (read-str o 64) \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"))"
+      "    (ffi-write-i64 ctx 104 64)"
+      "    (chk! \"sha256_hex pos=64 returns -1 (no inf loop)\" (fx= (cmn-sha-h ctx 112 o 65 w 256) -1))"
+      "    (ffi-write-i64 ctx 104 -1)"
+      "    (chk! \"sha256_hex pos=-1 returns -1\" (fx= (cmn-sha-h ctx 112 o 65 w 256) -1))"
+      "    ;; Cgroup parsing with leaves linked."
+      "    (put-str! b \"0::/user.slice\\n\") (chk! \"cgroup v2\" (fx= (cmn-cg-line b 15 o 16) 1))"
+      "    (put-str! b \"3:cpu,cpuacct:/foo\\n\") (chk! \"cgroup v1 cpu\" (fx= (cmn-cg-line b 19 o 16) 2))"
+      "    (put-str! b \"0::/../escape\\n\") (chk! \"cgroup traversal reject\" (fx= (cmn-cg-line b 14 o 16) 0))"
+      "    (chk! \"cgroup limit 200k/100k\" (fx= (cmn-cg-lim 200000 100000 8) 2))"
+      "    (c-free b) (c-free o) (c-free ctx) (c-free w) (c-free tab) (c-free cfg) (c-free png)"
+      "    (print \"[OK] Direct C-ABI rt_common_leaves (table CRC32, PNG, bulk lowp, SHA-256 pos=64, cgroup)\") t))")
+    "\n"))
+
+;; Direct C-ABI tests for rt_dist, rt_dist_shm_dma, and rt_dist_graph regressions (Neon H4, GPT M7/M12/M14).
+(def- driver-dist-dma-dg-src () -> str
+  (string-join
+    (list
+      "(def- test-dist-dma-dg! () -> bool (!io !ffi)"
+      "  (let ((pf (c-calloc 1 64)) (nums (c-calloc 4 8)) (pin (c-calloc 1 72))"
+      "        (ws (c-calloc 1 192)) (tmo (c-calloc 16 8)))"
+      "    ;; GPT M7: dist_as_preflight_check_all with short local (< 32B) returns 0 without OOB."
+      "    (chk! \"preflight short local -> 0\" (fx= (dist-pfall pf 8 pf 64 2) 0))"
+      "    ;; GPT M12: dist_as_ag_check_even rejects expect > INT64_MAX / w."
+      "    (let ((big (u64->i64 (u64-shr (u64-not 0) 2))))"
+      "      (ffi-write-i64 nums 0 big) (ffi-write-i64 nums 8 big) (ffi-write-i64 nums 16 big) (ffi-write-i64 nums 24 big)"
+      "      (chk! \"ag_check_even overflow -> -1\" (fx= (dist-ageven nums 32 4 big) -1)))"
+      "    ;; Neon H4: dma_as_cap_coll_route wrap guard (w=3, out_b=(1ULL<<63)+16 -> route 4, never 3)."
+      "    (let ((wrap-b (u64->i64 (u64+ (u64-shl 1 63) 16))))"
+      "      (ffi-write-i64 pin 0 3) (ffi-write-i64 pin 8 3) (ffi-write-i64 pin 16 8) (ffi-write-i64 pin 24 0)"
+      "      (ffi-write-i64 pin 32 0) (ffi-write-i64 pin 40 wrap-b) (ffi-write-i64 pin 48 wrap-b)"
+      "      (chk! \"dma RS wrap guard -> 4 (emit_rs)\" (fx= (dma-rt pin 72) 4)))"
+      "    ;; GPT M14: O(1) dg_as_wait_select_watch using incremental span_mask."
+      "    (ffi-write-i64 tmo 8 500) (ffi-write-i64 tmo 16 100)"
+      "    (ffi-write-i64 ws 0 1) (ffi-write-i64 ws 8 4) (ffi-write-i64 ws 16 0) (ffi-write-i64 ws 24 0)"
+      "    (ffi-write-i64 ws 32 1) (ffi-write-i64 ws 88 -1) (ffi-write-i64 ws 96 1000) (ffi-write-i64 ws 104 850) (ffi-write-i64 ws 128 1)"
+      "    (chk! \"dg O(1) wait_select tightest sparse pg\" (and (fx= (dg-ws ws 192 tmo 128) 0) (fx= (ffi-read-i64-fx ws 160) 2) (fx= (ffi-read-i64-fx ws 168) 100) (fx= (ffi-read-i64-fx ws 176) 1)))"
+      "    (c-free pf) (c-free nums) (c-free pin) (c-free ws) (c-free tmo)"
+      "    (print \"[OK] Direct C-ABI rt_dist / rt_dist_shm_dma / rt_dist_graph regressions (M7, M12, H4, M14)\") t))"
+      "(def main () -> i64 (!io !ffi) (test-common!) (test-dist-dma-dg!) (plans!) (print \"W2H_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; Mandatory direct driver: widened ring arithmetic, error votes and split overflow.
+(def- ring-abi-cases () -> str
+  (string-join
+    (list
+      "(extern-c ring \"dist_as_ring_plan\" ((n i64) (r i64) (w i64) (es i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ag \"dist_as_allgather_plan\" ((a c-ptr) (an i64) (p c-ptr) (pn i64) (w i64) (es i64)) -> i64)"
+      "(extern-c vote \"dist_as_relay_vote\" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (d i64) (f i64)) -> i64)"
+      "(extern-c a2av \"dist_as_a2av_plan\" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c spans \"dma_as_worker_span\" ((f i64) (s i64) (n i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ranges \"dma_as_setup_ranges\" ((w i64) (r i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c lanes \"dma_as_lanes\" ((m i64) (w i64) (r i64) (n i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c chunks \"dma_as_pass_chunks\" ((m i64) (w i64) (cfg i64) (b i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c moves \"dma_as_cap_moves\" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c reduce-args \"dma_as_reduce_args\" ((a c-ptr) (an i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c direction \"dma_as_cp_direction\" ((op i64) (s i64) (n i64)) -> i64)"
+      "(extern-c passes \"dma_as_passes\" ((a c-ptr) (an i64) (r i64) (p c-ptr) (pn i64)) -> i64)"
+      ";; Access flat ABI records by word, with exact full-width writes for overflow inputs."
+      "(def- wr! ((p int) (i i64) (x int)) -> bool !ffi (ffi-write-i64 p (* i 8) x) t)"
+      "(def- rd ((p int) (i i64)) -> i64 !ffi (ffi-read-i64-fx p (* i 8)))"
+      "(def- fill! ((p int) (i i64) (xs (list int))) -> bool !ffi"
+      "  (if (null xs) t (progn (wr! p i (car xs)) (fill! p (+ i 1) (cdr xs)))))"
+      ";; BigInt products make this independent of the production carry recurrence."
+      "(def- ring-steps! ((p int) (w i64) (r i64) (n int) (j i64)) -> bool (!io !ffi)"
+      "  (if (> j w) t"
+      "    (let* ((q (mod (+ (- r j) w) w)) (lo (/ (* n q) w)) (hi (/ (* n (+ q 1)) w)))"
+      "      (chk! \"reverse ring floor bounds\" (and (= (ffi-read-i64 p (* j 16)) lo) (= (ffi-read-i64 p (+ 8 (* j 16))) (- hi lo))))"
+      "      (ring-steps! p w r n (+ j 1)))))"
+      "(def- ring-ranks! ((p int) (a int) (w i64) (r i64)) -> bool (!io !ffi)"
+      "  (if (= r w) t"
+      "    (let ((n (if (= (mod w 2) 0) (/ w 2) 1152921504606846975)))"
+      "      (chk! \"ring total\" (= (ring n r w 8 p 4112) n))"
+      "      (ring-steps! p w r n 0) (wr! a r r) (ring-ranks! p a w (+ r 1)))))"
+      "(def- gather-steps! ((p int) (w i64) (i i64)) -> bool (!io !ffi)"
+      "  (if (= i w) t"
+      "    (progn (chk! \"gather bytes\" (and (= (rd p i) (* (* 2 i) (- i 1))) (= (rd p (+ w i)) (* 4 i))))"
+      "           (gather-steps! p w (+ i 1)))))"
+      "(def- ring-worlds! ((p int) (a int) (w i64)) -> bool (!io !ffi)"
+      "  (if (> w 256) t"
+      "    (progn (ring-ranks! p a w 0)"
+      "           (chk! \"gather total\" (= (ag a 2048 p 4096 w 4) (/ (* w (- w 1)) 2)))"
+      "           (gather-steps! p w 0) (ring-worlds! p a (+ w 1)))))"
+      ";; Sender splits include self, peer bytes must not. Invalid schedules never look like error votes."
+      "(def- ring-faults! ((p int) (a int) (b int)) -> bool (!io !ffi)"
+      "  (let ((hi 9223372036854775807) (f 1099511627776))"
+      "    (chk! \"bad ring shape\" (and (= (ring 3 0 2 1 p 47) -1) (= (ring hi 1 2 2 p 4112) -1)"
+      "                                (= (ring 1 2 2 4 p 4112) -1) (= (ring 1 0 257 4 p 4112) -1)))"
+      "    (wr! a 0 hi) (chk! \"gather overflow\" (= (ag a 16 p 32 2 1) -1))"
+      "    (wr! a 0 -1) (chk! \"negative gather\" (= (ag a 8 p 16 1 4) -1))"
+      "    (fill! a 0 '(1 42 5 3)) (ffi-memcpy b a 32)"
+      "    (chk! \"wrap to last peer\" (= (vote a 32 b 32 0 f) 255))"
+      "    (wr! b 2 -5) (chk! \"peer data error\" (= (vote a 32 b 32 5 f) 511))"
+      "    (wr! b 2 -9223372036854775808) (chk! \"invalid dimension\" (= (vote a 32 b 32 5 f) -1))"
+      "    (wr! b 2 6) (chk! \"count mismatch\" (= (vote a 32 b 32 0 (+ f 281474976710656)) -1))"
+      "    (wr! b 1 43) (chk! \"stale sequence\" (= (vote a 32 b 32 0 f) -1))"
+      "    (fill! a 0 '(3 1 4 12 -1 0 0 0)) (fill! b 0 '(2 4 6 1 4 0))"
+      "    (chk! \"peer bytes\" (and (= (a2av a 64 b 48 p 96) 0) (= (rd a 7) 32)))"
+      "    (wr! b 0 hi) (chk! \"split overflow\" (= (a2av a 64 b 48 p 96) -3))"
+      "    (wr! b 0 (- hi 4)) (wr! b 2 0) (wr! a 3 hi)"
+      "    (chk! \"wire overflow\" (= (a2av a 64 b 48 p 96) -6))))")
+    "\n"))
+
+;; Mandatory direct driver: rank-local DMA spans, subslots, routes and overflow boundaries.
+(def- dma-abi-cases () -> str
+  (string-join
+    (list
+      ";; Rank-owned first-touch and worker intervals, including tiny empty slices and AR diagonal uploads."
+      "(def- source-rows! ((p int) (w i64) (r i64) (m i64) (base i64) (q i64)) -> bool (!io !ffi)"
+      "  (if (= q w) t"
+      "    (progn (chk! \"worker source\" (= (rd p q) (+ base (* 8388608 (+ (* w (if (= m 0) r q)) q)))))"
+      "           (source-rows! p w r m base (+ q 1)))))"
+      "(def- worker! ((p int) (w i64) (r i64) (s i64) (m i64) (bf i64) (n i64)) -> bool (!io !ffi)"
+      "  (let* ((rs (+ 8192 (* w 16777216))) (out (+ rs (* 8388608 (* w w))))"
+      "         (unit (if (>= n (* w 64)) 64 16)) (u (/ n unit)) (slot (* s 1048576))"
+      "         (lo (if (= m 0) 0 (* unit (/ (* u r) w))))"
+      "         (hi (if (or (= m 0) (= (+ r 1) w)) n (* unit (/ (* u (+ r 1)) w))))"
+      "         (fl (+ r (* w 256) (* m 65536) (* bf 16777216))))"
+      "    (chk! \"worker count\" (= (spans fl s n p 72) (/ (- hi lo) (if (= bf 1) 2 4))))"
+      "    (if (> hi lo) (progn (chk! \"worker output\" (= (rd p 8) (+ out slot lo (* 8388608 (if (= m 0) r w)))))"
+      "                         (source-rows! p w r m (+ rs slot lo) 0)) t)))"
+      "(def- slots! ((p int) (a int) (w i64) (r i64) (s i64)) -> bool (!io !ffi)"
+      "  (if (= s 8) t"
+      "    (let* ((share (* 4096 (/ 256 w))) (start (* share r)) (rs (+ 8192 (* w 16777216)))"
+      "           (ar (+ rs (* 8388608 (* w (+ w 1))))))"
+      "      (chk! \"AR first touch\" (and (= (rd a (+ 3 s)) (+ ar (* s 1048576) start))"
+      "                                   (= (rd a (+ 14 s)) (if (= (+ r 1) w) (- 1048576 start) share))))"
+      "      (worker! p w r s 0 0 1048576) (worker! p w r s 1 1 16) (worker! p w r s 2 0 1048560)"
+      "      (slots! p a w r (+ s 1)))))"
+      ";; AG visits self first; AR has a single upload. Check W8C subslot composition separately."
+      "(def- lane-loop! ((p int) (w i64) (r i64) (m i64) (i i64)) -> bool (!io !ffi)"
+      "  (if (= i (if (= m 2) 1 w)) t"
+      "    (let* ((q (cond ((= m 2) r) ((= m 1) i) ((= i 0) r) ((<= i r) (- i 1)) (t i))) (j (* 3 i))"
+      "           (shm (if (= m 0) (+ 8192 (* q 16777216)) (+ 8192 (* w 16777216) (* 8388608 (+ (* q w) r))))))"
+      "      (chk! \"DMA lane\" (and (= (rd p j) shm) (= (rd p (+ j 1)) (if (= m 2) 0 (* q 4096))) (= (rd p (+ j 2)) (* q 8))))"
+      "      (lane-loop! p w r m (+ i 1)))))"
+      "(def- move-loop! ((p int) (w i64) (r i64) (m i64) (sub i64) (i i64)) -> bool (!io !ffi)"
+      "  (if (= i (- w 1)) t"
+      "    (let* ((q (mod (+ r i 1) w)) (j (* i 3)) (base (+ 40960 2097152)) (peer (+ (* q 4194320) sub))"
+      "           (u (if (= m 1) (* sub (if (< q r) q (- q 1))) 0)) (d (if (= m 1) (* sub (if (< r q) r (- r 1))) 0)))"
+      "      (chk! \"download\" (and (= (rd p (+ j 24)) (+ base (* q 8388608) d)) (= (rd p (+ j 25)) peer) (= (rd p (+ j 26)) q)))"
+      "      (if (or (= m 1) (= i 0)) (chk! \"upload\" (and (= (rd p j) (+ base (* r 8388608) u))"
+      "                                                    (= (rd p (+ j 1)) (if (= m 1) peer sub)))) t)"
+      "      (move-loop! p w r m sub (+ i 1)))))"
+      "(def- subslots! ((b int) (w i64) (r i64) (m i64) (sub i64) (i i64)) -> bool !ffi"
+      "  (if (= i (- w 1)) t"
+      "    (let ((q (mod (+ i r 1) w)))"
+      "      (wr! b (+ 16 i) (if (= m 1) (* sub (if (< r q) (- q 1) q)) 0))"
+      "      (wr! b (+ 24 i) (if (= m 1) (* sub (if (< q r) (- r 1) r)) 0))"
+      "      (subslots! b w r m sub (+ i 1)))))"
+      "(def- mode! ((p int) (a int) (b int) (w i64) (r i64) (m i64)) -> bool (!io !ffi)"
+      "  (let* ((sub (if (= m 1) (* 4096 (/ 512 (- w 1))) 2097152)) (rs (+ 8192 (* w 16777216)))"
+      "         (out (+ rs (* 8388608 (* w w)))))"
+      "    (chk! \"upload count\" (= (lanes m w r 4096 p 200) (if (= m 2) 1 w)))"
+      "    (chk! \"lane result\" (= (rd p 24) (+ out (* 8388608 (if (= m 2) w r)))))"
+      "    (lane-loop! p w r m 0)"
+      "    (chk! \"chunk ceiling\" (and (= (chunks m w 2097152 4194320 p 16) (/ (+ 4194319 sub) sub))"
+      "                              (= (rd p 0) sub) (= (rd p 1) sub)))"
+      "    (fill! a 0 (list m r w 1 sub sub 4194320 1 2 3)) (fill! b 0 (list 1 sub sub (- w 1)))"
+      "    (subslots! b w r m sub 0)"
+      "    (chk! \"graph uploads\" (= (moves a 80 b 256 p 384) (if (= m 1) (- w 1) 1)))"
+      "    (move-loop! p w r m sub 0) (wr! b 24 9223372036854775807)"
+      "    (chk! \"corrupt subslot\" (= (moves a 80 b 256 p 384) -1))))"
+      "(def- dma-worlds! ((p int) (a int) (b int) (w i64) (r i64)) -> bool (!io !ffi)"
+      "  (cond ((> w 8) t) ((= r w) (dma-worlds! p a b (+ w 1) 0))"
+      "    (t (chk! \"setup\" (= (ranges w r a 176) 0))"
+      "       (chk! \"AG and RS first touch\" (and (= (rd a 0) (+ 8192 (* r 16777216)))"
+      "            (= (rd a 1) (+ 8192 (* w 16777216) (* r w 8388608))) (= (rd a 2) (+ 8192 (* w 16777216) (* w w 8388608) (* r 8388608)))))"
+      "       (slots! p a w r 0) (mode! p a b w r 0) (mode! p a b w r 1) (if (= w 2) (mode! p a b w r 2) t)"
+      "       (dma-worlds! p a b w (+ r 1)))))"
+      "(def- routes! ((p int) (a int) (i i64)) -> bool (!io !ffi)"
+      "  (if (= i 8) t"
+      "    (let* ((w (if (>= i 6) 4 2)) (kind (cond ((< i 2) 2) ((< i 4) 3) (t 1)))"
+      "           (n (cond ((= (mod i 2) 1) 4194304) ((= i 6) 1048576) (t 262144))) (sh (/ n w)))"
+      "      (fill! a 0 (list w kind 8 1 0 n (cond ((= kind 2) (* n w)) ((= kind 3) sh) (t n)) 1 0))"
+      "      (chk! \"pass count\" (= (passes a 72 1 p 40) (if (>= i 6) 2 1)))"
+      "      (chk! \"graph mode\" (and (= (rd p 0) (- 1 (mod i 2))) (= (rd p 1) (cond ((< i 2) 0) ((= i 5) 2) (t 1)))"
+      "             (= (rd p 2) (if (or (= kind 3) (>= i 6)) sh n)) (= (rd p 3) (if (>= i 6) sh 0))"
+      "             (= (rd p 4) (if (or (= kind 3) (>= i 6)) 1 0))))"
+      "      (wr! a 4 1) (chk! \"unaligned fallback\" (= (passes a 72 1 p 40) 0)) (routes! p a (+ i 1)))))"
+      "(def- plans! () -> bool (!io !ffi)"
+      "  (let ((p (c-calloc 257 16)) (a (c-calloc 256 8)) (b (c-calloc 32 8)) (hi 9223372036854775807))"
+      "    (ring-worlds! p a 1) (ring-faults! p a b) (dma-worlds! p a b 2 0) (routes! p a 0)"
+      "    (fill! a 0 '(16 15 1 1 1 100 90 5 11 0))"
+      "    (chk! \"wide NCCL fallback\" (and (= (reduce-args a 80 p 32) 0) (= (rd p 0) (+ 1 4096 251658240 2199023255552))"
+      "                                   (= (rd p 1) 5) (= (rd p 2) 11) (= (rd p 3) 131072)))"
+      "    (wr! a 7 hi) (chk! \"bad slice\" (= (reduce-args a 80 p 32) -2))"
+      "    (wr! a 4 0) (wr! a 5 hi) (wr! a 6 hi) (chk! \"byte overflow\" (= (reduce-args a 80 p 32) -3))"
+      "    (fill! a 0 '(16 15 1 0 0 32 2 0 0 1)) (chk! \"alias\" (= (reduce-args a 80 p 32) -2))"
+      "    (chk! \"KV direction\" (and (= (direction 0 2 1) 0) (= (direction 3 1 3) 0) (= (direction 2 0 1) 0)"
+      "      (= (direction 0 1 3) 5) (= (direction 1 0 1) 1) (= (direction 3 7 4) 7) (= (direction 4 0 2) 3)))"
+      "    (chk! \"bad lane\" (and (= (lanes 0 9 0 16 p 200) 0) (= (lanes 1 8 0 hi p 200) -1)))"
+      "    (chk! \"bad slot\" (and (= (spans 512 8 16 p 72) -1) (= (ranges 2 0 a 175) -1)))"
+      "    (chk! \"ceil overflow\" (= (chunks 0 2 16 hi p 16) 140737488355328))"
+      "    (c-free p) (c-free a) (c-free b) (print \"[OK] Direct ring, split, DMA and graph plans\") t))")
+    "\n"))
+
+;; Include the full runtime so the ABI tests exercise the exact production adapters.
+(def- ubsan-harness-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "static uint32_t ref_f16_to_f32_bits(uint16_t h) {"
+      "  uint32_t s = ((uint32_t)h & 0x8000u) << 16, e = ((uint32_t)h >> 10) & 0x1fu, m = (uint32_t)h & 0x03ffu;"
+      "  if (e == 0x1fu) return s | (m ? (0x7fc00000u | (m << 13)) : 0x7f800000u);"
+      "  if (e == 0u) { if (!m) return s; uint32_t fe = 113u; while (!(m & 0x0400u)) { m <<= 1; fe--; } return s | (fe << 23) | ((m & 0x03ffu) << 13); }"
+      "  return s | ((e + 112u) << 23) | (m << 13);"
+      "}"
+      "static uint16_t ref_f32_to_bf16(uint32_t u) {"
+      "  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);"
+      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
+      "}"
+      "int main(void) {"
+      "  /* Couple the W8C step writer to the W2H move reader using real C layouts. */"
+      "  W8cDmaCapStepIn si = {1, 1, 4, 1, 65536, 696320, 131088, 1, 2, 3};"
+      "  W8cDmaCapStepOut so; DmaMove mv[2][8]; DistShard ring[4]; DmaLanes lanes;"
+      "  assert(!w8c_dma_cap_emit_step(DIST_IN(si), DIST_OUT(so)));"
+      "  assert(dma_as_cap_moves(DIST_IN(si), DIST_IN(so), DIST_OUT(mv)) == 3);"
+      "  assert(mv[1][0].peer == 2 && mv[0][0].tensor == 2*131088 + 65536);"
+      "  assert(mv[1][0].shm == rt_dma_cap_slot_off(2,1) + 696320);"
+      "  so.d[0] = INT64_MAX; assert(dma_as_cap_moves(DIST_IN(si), DIST_IN(so), DIST_OUT(mv)) == -1);"
+      "  assert(dist_as_ring_plan(7,1,3,4,DIST_OUT(ring)) == 7 && ring[0].off == 2 && ring[3].n == 2);"
+      "  assert(dma_as_lanes(0,3,1,16,DIST_OUT(lanes)) == 3 && lanes.v[0].tensor == 16);"
+      "  for (uint32_t i = 0; i < 65536u; ++i) {"
+      "    float f = rt_f16_to_f32((uint16_t)i); uint32_t got = 0; memcpy(&got, &f, 4);"
+      "    assert(got == ref_f16_to_f32_bits((uint16_t)i));"
+      "    uint16_t rt16 = rt_f32_to_f16(f);"
+      "    if ((i & 0x7c00u) != 0x7c00u || (i & 0x03ffu) == 0u) assert(rt16 == (uint16_t)i);"
+      "    assert(rt_f64_to_f16((double)f) == rt16);"
+      "    float bf = rt_bf16_to_f32((uint16_t)i); uint32_t bu = 0; memcpy(&bu, &bf, 4);"
+      "    assert(rt_f32_to_bf16(bf) == ref_f32_to_bf16(bu)); assert(rt_f64_to_bf16((double)bf) == ref_f32_to_bf16(bu));"
+      "  }"
+      "  RtSha256 sh; char hex[65];"
+      "  rt_sha256_init(&sh); rt_sha256_update(&sh, \"abc\", 3); rt_sha256_hex(&sh, hex);"
+      "  assert(strcmp(hex, \"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\") == 0);"
+      "  assert(rt_ieee_crc32_update(rt_ieee_crc32_update(0u, (const uint8_t *)\"1234\", 4), (const uint8_t *)\"56789\", 5) == 0xcbf43926u);"
+      "  /* Neon M9: rt_pool_gemv_workers guards parked_macs_per_thread <= 0, NaN, and work < 2*pm under UBSan. */"
+      "  RtPool pool; memset(&pool, 0, sizeof(pool));"
+      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, 0.0) == 8);"
+      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, -1.0) == 8);"
+      "  assert(rt_pool_gemv_workers(&pool, 8, 100.0, NAN) == 8);"
+      "  assert(rt_pool_gemv_workers(&pool, 8, NAN, 100.0) == 8);"
+      "  assert(rt_pool_gemv_workers(&pool, 8, -1e30, 100.0) == 1);"
+      "  /* R3 hostile C-ABI guards: Neon H4+GPT M4 (dg_as_can_batch_os O(1) + 1ULL<<60), M1 (neg lens), L2 (cap>32, pg OOB). */"
+      "  { uint8_t b64[64] = {0}, w256[256] = {0}, cfg1040[1040] = {0}; int64_t tmo16[16] = {0};"
+      "    assert(cmn_as_f32_to_lowp_buf(b64, -4, b64, 64, 1, 1) == -1);"
+      "    assert(cmn_as_f32_to_lowp_buf(b64, 64, b64, -2, 1, 1) == -1);"
+      "    assert(cmn_as_lowp_to_f32_buf(b64, -2, b64, 64, 1, 1) == -1);"
+      "    assert(cmn_as_lowp_to_f32_buf(b64, 64, b64, -4, 1, 1) == -1);"
+      "    assert(cmn_as_png_encode(b64, -1, b64, 64, cfg1040, 1040) == 0);"
+      "    assert(cmn_as_sha256_update((uint8_t *)&sh, sizeof(sh), b64, -1, w256, 256) == -1);"
+      "    assert(cmn_as_pool_gemv_workers(64, 0, 4) == 64);"
+      "    assert(dist_as_normalize_host(b64, -1, b64, 64) == -1);"
+      "    assert(dist_as_reduce_int(b64, -4, b64, 64, 0, 0) == -1);"
+      "    assert(dg_as_can_batch_os((int64_t)(1ULL << 60), (int64_t)(1ULL << 60), 1 | 2 | 32, b64, 64) == 0);"
+      "    assert(dg_as_can_batch_os(4, 4, 1 | 2 | 32, b64, -1) == 0);"
+      "    assert(dg_as_can_batch_os(1000000, 1000000, 1 | 2 | 32 | 128, NULL, 0) == 1);"
+      "    assert(dg_as_can_batch_os(1000000, 1000000, 1 | 2 | 32 | 64, NULL, 0) == 0);"
+      "    RtDistGraph *dg = &g_dgraph[1]; memset(dg, 0, sizeof(*dg)); dg->n = 4; dg->used = 1u; dg->pg = 0;"
+      "    g_os_gcolls[1] = 4; g_dist_groups[0].pg_id = 0; g_os[0].state = RT_OS_READY; g_os[0].gen = g_dist_close_gen[0];"
+      "    dg->has_replay_marks = false; assert(rt_dg_can_batch_os(dg, 1, 2) == true);"
+      "    dg->has_replay_marks = true;  assert(rt_dg_can_batch_os(dg, 1, 2) == false);"
+      "    memset(dg, 0, sizeof(*dg)); g_os_gcolls[1] = 0; g_os[0].state = 0;"
+      "    DgWaitState dws; memset(&dws, 0, sizeof(dws)); dws.ci_pg = 99; dws.oe = 1; dws.oe_pg = 99; dws.sparse_tail_pg = -5; dws.tail_live = 1; dws.os_exp = -1;"
+      "    assert(dg_as_wait_select_watch((uint8_t *)&dws, sizeof(dws), (const uint8_t *)tmo16, sizeof(tmo16)) == 0);"
+      "    assert(dws.out_watch_mask == 0 && dws.out_err_mask == 0); }"
+      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
+      "  char ec[64] = {0}, eb[256] = {0};"
+      "  assert(rt_dist_init(st, 0, 0, 1, \"tcp\", \"127.0.0.1\", 0, \"w2h_tok\", 2000, ec, eb, sizeof(eb)));"
+      "  assert(rt_dist_destroy(st, 0, ec, eb, sizeof(eb)));"
+      "  free(st);"
+      "  printf(\"W2H_UBSAN_HOST_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Compiles and runs the Clang UBSan host-integration harness against fresh W2H + cached W2E/W2F leaves.
+(def- run-ubsan-host! ((tmp str) (w2h-objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
+      (let* ((w2e (rb/emit-ptx-overlays-into "." tmp "w2e"))
+             (w2f (rb/emit-ptx-overlays-into "." tmp "w2f"))
+             (w2b2 (rb/emit-ptx-overlays-into "." tmp "w2b2"))
+             (w5a (rb/emit-ptx-overlays-into "." tmp "w5a"))
+             (w3 (rb/emit-ptx-overlays-into "." tmp "w3"))
+             (w1b (rb/emit-ptx-overlays-into "." tmp "w1b"))
+             (w7a (rb/emit-ptx-overlays-into "." tmp "w7a"))
+             (w7b (rb/emit-ptx-overlays-into "." tmp "w7b"))
+             (w7c (rb/emit-ptx-overlays-into "." tmp "w7c"))
+             (w9b (rb/emit-ptx-overlays-into "." tmp "w9b"))
+             (w9a (rb/emit-ptx-overlays-into "." tmp "w9a"))
+             (w6p (rb/emit-ptx-overlays-into "." tmp "w6-plan"))
+             (w7cf (rb/emit-ptx-overlays-into "." tmp "w7-cpufused"))
+             (w7co (rb/emit-ptx-overlays-into "." tmp "w7-cuda-ops"))
+             (w7rt (rb/emit-ptx-overlays-into "." tmp "w7rt"))
+             (w7ta (rb/emit-ptx-overlays-into "." tmp "w7-tbe-ann"))
+             (w9c (rb/emit-ptx-overlays-into "." tmp "w9c"))
+             (w8b (rb/emit-ptx-overlays-into "." tmp "w8b-cuda-core"))
+             (w8a (rb/emit-ptx-overlays-into "." tmp "w8a-cublas"))
+             (w8c (rb/emit-ptx-overlays-into "." tmp "w8c-dist"))
+             (c9e (rb/emit-ptx-overlays-into "." tmp "c9e"))
+             (w9d (rb/emit-ptx-overlays-into "." tmp "dist-llm"))
+             (w8f (rb/emit-ptx-overlays-into "." tmp "w8f"))
+             (w8e (rb/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
+             (w7dl (rb/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
+             (w10 (rb/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
+             (c7b (rb/emit-ptx-overlays-into "." tmp "c7b-interact"))
+             (w8d (rb/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep"))
+             (w10a (rb/emit-ptx-overlays-into "." tmp "w10a-plan-p2"))
+             (w10b (rb/emit-ptx-overlays-into "." tmp "w10b-path-cluster"))
+             (w11 (rb/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
+             (w10c (rb/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt"))
+             (w10d (rb/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
+             (c7a (rb/emit-ptx-overlays-into "." tmp "c7a"))
+             (c8b (rb/emit-ptx-overlays-into "." tmp "c8b"))
+             (_ok (wa/chk! "emit w2e/w2f/w2b2/w5a/w3/w1b/w7a/w7b/w7c/w9b/w9a/w6-plan/w7-cpufused/w7-cuda-ops/w7rt/w7-tbe-ann/w9c/w8b/w8a/w8c/c9e/w9d/w8f/w8e/w7dl/w10/c7b/w8d/w11/w10a/w10b/w10c/w10d/c7a/c8b"
+                           (and (eq (car w2e) 'ok) (eq (car w2f) 'ok) (eq (car w2b2) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok))))
+             (extra (wa/dedup-strs (append w2h-objs (append (cdr w2e) (append (cdr w2f) (append (cdr w2b2) (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7b) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (cdr c9e) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (append (cdr w10) (append (cdr c7b) (append (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b)))))))))))))))))))))))))))))))
+             (csrc (sh/path-join tmp "w2h_ubsan.c"))
+             (exe (sh/path-join tmp "w2h_ubsan"))
+             (_w (write-file csrc (ubsan-harness-src)))
+             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                            "-DALIEN_ML_HAVE_W2H_LEAVES" "-I." "-Iext/ml" csrc)
+                                      (append extra (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
+        (wa/chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
+        (let ((rr (sh/exec-cmd (list exe) "")))
+          (wa/chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+                   (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2H_UBSAN_HOST_OK")))
+          (print "[OK] Clang trapping UBSan host-integration + exhaustive 131,072 FP16/BF16 + SHA-256 + pool NaN guard")
+          t)))))
+
+;; Verifies GPT M2 / Neon M2 cryptographic SHA-256 leaf cache: same-second .o tamper AND same-second source edit
+;; (preserving identical mtime via touch -r) both trigger deterministic rebuild without relying on mtime.
+(def- audit-sha256-cache! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((cdir (sh/path-join tmp "sha256 cache dir"))
+         (_mk (sh/mkdir-p cdir))
+         (src-copy (sh/path-join cdir "rt_dist_graph_leaves.aln"))
+         (out-o (sh/path-join cdir "rt_dist_graph_leaves.o"))
+         (sc-p (cat out-o ".sha256"))
+         (_cp (write-file src-copy (read-file "ext/ml/kernels/rt_dist_graph_leaves.aln")))
+         (qdef "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src")
+         (cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" src-copy "--quoted-def" qdef "--visibility" "hidden" "--cache"
+                    "--out" out-o "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
+         (r1 (sh/exec-cmd cmd ""))
+         (_c1 (wa/chk! (cat "sha256 cold build failed: " (at r1 2)) (and (fx= (at r1 0) 0) (sh/file-p out-o) (sh/file-p sc-p))))
+         (orig-bytes (read-file out-o))
+         (orig-sc (read-file sc-p))
+         (ref-f (sh/path-join cdir "ref.ts"))
+         (_tr0 (write-file ref-f "ts"))
+         (_t0 (sh/exec-cmd (list "touch" "-r" out-o ref-f) ""))
+         ;; 1. Tamper 1 byte of .o while restoring identical mtime: cache must reject and rebuild exact bytes.
+         (_tamper (write-file out-o (cat "X" (sub orig-bytes 1 (len orig-bytes)))))
+         (_t1 (sh/exec-cmd (list "touch" "-r" ref-f out-o) ""))
+         (r2 (sh/exec-cmd cmd ""))
+         (_c2 (wa/chk! (cat "sha256 tamper rebuild failed: " (at r2 2))
+                       (and (fx= (at r2 0) 0) (equal (read-file out-o) orig-bytes))))
+         ;; 2. Edit source file while restoring identical mtime: cache key must change and update sidecar.
+         (_t2 (sh/exec-cmd (list "touch" "-r" src-copy ref-f) ""))
+         (_edit (write-file src-copy (cat (read-file src-copy) "\n;; same-second edit marker\n")))
+         (_t3 (sh/exec-cmd (list "touch" "-r" ref-f src-copy) ""))
+         (r3 (sh/exec-cmd cmd ""))
+         (_c3 (wa/chk! "sha256 same-second source edit did not update sidecar"
+                       (and (fx= (at r3 0) 0) (not (equal (read-file sc-p) orig-sc))))))
+    (print "[OK] SHA-256 content-addressed leaf cache (space path, same-second .o tamper + source edit)")
+    t))
+
+;; Writes an executable POSIX wrapper script forwarding to real-bin with a distinct comment tag.
+(def- write-exec-wrap! ((path str) (real-bin str) (tag str)) -> bool (!fs !exec)
+  (let* ((_w (write-file path (cat "#!/bin/sh\n# " tag "\nexec '" real-bin "' \"$@\"\n")))
+         (r (sh/exec-cmd (list "chmod" "0755" path) "")))
+    (fx= (at r 0) 0)))
+
+;; Verifies fail-closed toolchain resolution and SHA-256 invalidation on sibling alien-compiler, xa_stage2, and verifier swaps.
+(def- audit-toolchain-cache! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tc (sh/path-join tmp "tc_swap"))
+         (od (sh/path-join tmp "tc_out"))
+         (_m1 (sh/mkdir-p tc))
+         (_m2 (sh/mkdir-p od))
+         (rp-alien (str (sh/realpath "build/alien")))
+         (rp-comp (str (sh/realpath "build/alien-compiler")))
+         (rp-verif (str (sh/realpath "build/alien-ir-verify")))
+         (tc-alien (sh/path-join tc "alien"))
+         (tc-comp (sh/path-join tc "alien-compiler"))
+         (tc-s2 (sh/path-join tc "xa_stage2"))
+         (tc-verif (sh/path-join tc "alien-ir-verify"))
+         (_ca (sh/exec-cmd (list "cp" "-p" rp-alien tc-alien) ""))
+         (_cc1 (write-exec-wrap! tc-comp rp-comp "comp-v1"))
+         (_cv1 (write-exec-wrap! tc-verif rp-verif "verif-v1"))
+         (out-o (sh/path-join od "rt_dist_graph_leaves.o"))
+         (sc-p (cat out-o ".sha256"))
+         (qdef "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src")
+         (cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                    "--src" "ext/ml/kernels/rt_dist_graph_leaves.aln" "--quoted-def" qdef
+                    "--visibility" "hidden" "--cache" "--out" out-o "--alien" tc-alien))
+         (r1 (sh/exec-cmd cmd ""))
+         (_c1 (wa/chk! (cat "tc cold build failed: " (at r1 2)) (fx= (at r1 0) 0)))
+         (sc1 (read-file sc-p))
+         (ref-f (sh/path-join od "ref.ts"))
+         (_t0 (sh/exec-cmd (list "touch" "-r" tc-comp ref-f) ""))
+         ;; 1. Swap sibling alien-compiler (same mtime) -> cache key must invalidate and update sidecar.
+         (_cc2 (write-exec-wrap! tc-comp rp-comp "comp-v2"))
+         (_t1 (sh/exec-cmd (list "touch" "-r" ref-f tc-comp) ""))
+         (r2 (sh/exec-cmd cmd ""))
+         (sc2 (read-file sc-p))
+         (_c2 (wa/chk! "swapping sibling alien-compiler did not invalidate SHA-256 cache"
+                       (and (fx= (at r2 0) 0) (not (equal sc2 sc1)))))
+         ;; 2. Remove alien-compiler, provide sibling xa_stage2, then swap xa_stage2 -> must invalidate.
+         (_rm (sys-unlink tc-comp))
+         (_cs1 (write-exec-wrap! tc-s2 rp-comp "stage2-v1"))
+         (r3 (sh/exec-cmd cmd ""))
+         (sc3 (read-file sc-p))
+         (_c3 (wa/chk! "switching to sibling xa_stage2 did not invalidate SHA-256 cache"
+                       (and (fx= (at r3 0) 0) (not (equal sc3 sc2)))))
+         (_t2 (sh/exec-cmd (list "touch" "-r" tc-s2 ref-f) ""))
+         (_cs2 (write-exec-wrap! tc-s2 rp-comp "stage2-v2"))
+         (_t3 (sh/exec-cmd (list "touch" "-r" ref-f tc-s2) ""))
+         (r4 (sh/exec-cmd cmd ""))
+         (sc4 (read-file sc-p))
+         (_c4 (wa/chk! "swapping sibling xa_stage2 did not invalidate SHA-256 cache"
+                       (and (fx= (at r4 0) 0) (not (equal sc4 sc3)))))
+         ;; 3. Swap sibling alien-ir-verify (same mtime) -> must invalidate.
+         (_t4 (sh/exec-cmd (list "touch" "-r" tc-verif ref-f) ""))
+         (_cv2 (write-exec-wrap! tc-verif rp-verif "verif-v2"))
+         (_t5 (sh/exec-cmd (list "touch" "-r" ref-f tc-verif) ""))
+         (r5 (sh/exec-cmd cmd ""))
+         (sc5 (read-file sc-p))
+         (_c5 (wa/chk! "swapping sibling alien-ir-verify did not invalidate SHA-256 cache"
+                       (and (fx= (at r5 0) 0) (not (equal sc5 sc4)))))
+         ;; 4. Fail-closed on missing --compiler / --verifier and on owned chmod 0641 (non-user-exec, non-root) or 0640 (root).
+         (rf1 (sh/exec-cmd (append cmd (list "--compiler" (sh/path-join tc "no_such_comp"))) ""))
+         (rf2 (sh/exec-cmd (append cmd (list "--verifier" (sh/path-join tc "no_such_verif"))) ""))
+         (uid-r (sh/exec-cmd (list "id" "-u") ""))
+         (is-root (and (fx= (at uid-r 0) 0) (equal (s/trim (at uid-r 1)) "0")))
+         (deny-mode (if is-root "0640" "0641"))
+         (_m-v1 (sh/exec-cmd (list "chmod" deny-mode tc-verif) ""))
+         (rf3 (sh/exec-cmd (append cmd (list "--verifier" tc-verif)) ""))
+         (_m-v2 (sh/exec-cmd (list "chmod" "0755" tc-verif) ""))
+         (_m-c1 (sh/exec-cmd (list "chmod" deny-mode tc-s2) ""))
+         (rf4 (sh/exec-cmd (append cmd (list "--compiler" tc-s2)) ""))
+         (rf5 (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                 "--src" "ext/ml/kernels/rt_dist_graph_leaves.aln" "--quoted-def" qdef
+                                 "--visibility" "hidden" "--cache" "--out" (sh/path-join od "cold_0641.o")
+                                 "--alien" tc-alien "--compiler" tc-s2) ""))
+         (_m-c2 (sh/exec-cmd (list "chmod" "0755" tc-s2) ""))
+         (_cf (wa/chk! (cat "missing or chmod " deny-mode " compiler/verifier must fail closed on warm and cold builds")
+                       (and (not (fx= (at rf1 0) 0)) (not (fx= (at rf2 0) 0))
+                            (not (fx= (at rf3 0) 0)) (not (fx= (at rf4 0) 0))
+                            (not (fx= (at rf5 0) 0))))))
+    (print (cat "[OK] Toolchain SHA-256 invalidation (alien-compiler, xa_stage2, alien-ir-verify) + fail-closed missing/" deny-mode " tools"
+                (if is-root " (root: CAP_DAC_OVERRIDE skips owner-vs-other 0641)" "")))
+    t))
+
+;; Main entrypoint: builds & audits all 4 W2H leaves, negative #error checks, direct C-ABI, and UBSan host test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w2h_fs_"))
+         (_chk (wa/chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try (lambda () -> i64
+                       (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                              (_cc (wa/chk! "C compiler required" (stringp cc)))
+                              (cmn-o (wa/build-leaf!
+                                       "ext/ml/kernels/rt_common_leaves.aln"
+                                       "xa-cmn-layout-src,xa-cmn-core-src,xa-cmn-parse-src,xa-cmn-fp16-src,xa-cmn-lowp-src,xa-cmn-crc-png-src,xa-cmn-sha-k-src,xa-cmn-sha-ops-src,xa-cmn-pool-src"
+                                       (sh/path-join tmp "rt_common_leaves.o")))
+                              (dist-o (wa/build-leaf!
+                                        "ext/ml/kernels/rt_dist_leaves.aln"
+                                        "xa-dist-layout-src,xa-dist-core-src,xa-dist-ring-src,xa-dist-fault-src,xa-dist-wire-src,xa-dist-plan-src,xa-dist-plan-b-src"
+                                        (sh/path-join tmp "rt_dist_leaves.o")))
+                              (dma-o (wa/build-leaf!
+                                       "ext/ml/kernels/rt_dist_shm_dma_leaves.aln"
+                                       "xa-dma-layout-src,xa-dma-geom-src,xa-dma-sched-src,xa-dma-verify-src"
+                                       (sh/path-join tmp "rt_dist_shm_dma_leaves.o")))
+                              (dg-o (wa/build-leaf!
+                                      "ext/ml/kernels/rt_dist_graph_leaves.aln"
+                                      "xa-dg-layout-src,xa-dg-hash-src,xa-dg-policy-a-src,xa-dg-policy-b-src"
+                                      (sh/path-join tmp "rt_dist_graph_leaves.o")))
+                              (objs (list cmn-o dist-o dma-o dg-o))
+                              (_so (wa/audit-so-leaks! "W2H leaves" objs))
+                              (_n1 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_common.h" "ALIEN_ML_HAVE_W2H_LEAVES" nil))
+                              (_n2 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_dist.h" "ALIEN_ML_HAVE_W2H_LEAVES" nil))
+                              (_n3 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_dist_shm_dma.h" "ALIEN_ML_HAVE_W2H_LEAVES" nil))
+                              (_n4 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_dist_graph.h" "ALIEN_ML_HAVE_W2H_LEAVES" nil))
+                              (_okn (print "[OK] Negative #error fail-closed verified on all 4 W2H headers"))
+                              (_dc (wa/run-direct-cabi! (str cc) tmp "w2h_drv"
+                                                        (cat (driver-preamble) "\n" (driver-common-src) "\n" (ring-abi-cases) "\n"
+                                                             (dma-abi-cases) "\n" (driver-dist-dma-dg-src) "\n")
+                                                        objs "W2H_DIRECT_CABI_OK"))
+                              (_ub (run-ubsan-host! tmp objs))
+                              (_sc (audit-sha256-cache! tmp))
+                              (_tc (audit-toolchain-cache! tmp)))
+                         (print "M18_W2H_COMMON_DIST_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

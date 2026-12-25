@@ -1,0 +1,785 @@
+;;; tests/ml/models/m11_ref_common.aln -- Shared streaming safetensors I/O, PRNG, and BF16/FP8/W4 codecs
+;;; Used by Pure-Alien references m11_{deepseek_r1,kimi_k2,frontier_2t_turbo,moe_w4_tc}_ref.aln.
+
+(module m11_ref_common
+  (import str :as s)
+  (import sh :as sh)
+  (import sjson :as j)
+  (import ml.num :as num)
+  (import ml.math_pure :as mp)
+  (import ml.bin_codec :as bc)
+  (export f64-abs f64-sqrt f64-rint f32-round parse-f64-str
+          bf16-bits bf16-to-f64 rbf
+          e4m3-val e4m3-encode scale-exp
+          w4t-pack-expert ct-quantize ct-dequant
+          rng-new rng-next-u32 rng-unit rng-normal-pair
+          rng-fill-normal rng-fill-uniform rng-fill-u8-range rng-fill-i32-range rng-perm rng-choice
+          f64-vec->bf16-bytes f64-vec->f32-bytes i32-vec->bytes i64-vec->bytes u8-vec->bytes
+          dtype-size shape-numel
+          st-open st-close st-has? st-shape st-dtype
+          st-read-raw st-read-f64 st-read-u16 st-read-u32 st-read-i32 st-read-u8
+          ckpt-open ckpt-close ckpt-shape ckpt-read-raw ckpt-read-f64 ckpt-read-u16 ckpt-read-u32 ckpt-read-i32 ckpt-read-u8
+          st-writer-open st-writer-put! st-writer-put-u8! st-writer-close! st-write-entries!)
+
+  ;; Absolute value of f64.
+  (def f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Square root of non-negative f64 via pure IEEE-754 rsqrt.
+  (def f64-sqrt ((x f64)) -> f64
+    (cond
+      ((f64= x 0.0) 0.0)
+      ((f64< x 0.0) (f64/ 0.0 0.0))
+      (t (f64* x (mp/rsqrt x)))))
+
+  ;; Round-to-nearest-even integer (matching np.rint / IEEE-754 roundTiesToEven).
+  (def f64-rint ((x f64)) -> f64
+    (let* ((ax (f64-abs x))
+           (fl (num/f64-floor ax))
+           (fr (f64- ax fl))
+           (up (or (f64> fr 0.5)
+                   (and (f64= fr 0.5) (fx= (fxand (int fl) 1) 1))))
+           (mag (if up (f64+ fl 1.0) fl)))
+      (if (f64< x 0.0) (f64- 0.0 mag) mag)))
+
+  ;; Rounds f64 to binary32 and widens back to f64.
+  (def f32-round ((x f64)) -> f64
+    (f32-bits->f64 (f64->f32-bits x)))
+
+  ;; Round-to-nearest-even float32 -> BF16 u16 bit pattern (matching NumPy bf16_bits).
+  (def bf16-bits ((x f64)) -> i64
+    (let* ((u (f64->f32-bits x))
+           (lsb (fxand (fxshr u 16) 1)))
+      (fxand (fxshr (fx+ (fx+ u 32767) lsb) 16) 65535)))
+
+  ;; Decodes BF16 u16 bit pattern to exact f64.
+  (def bf16-to-f64 ((bits i64)) -> f64
+    (f32-bits->f64 (fxshl (fxand bits 65535) 16)))
+
+  ;; Rounds f64 to BF16 and returns exact f64 value.
+  (def rbf ((x f64)) -> f64
+    (bf16-to-f64 (bf16-bits x)))
+
+  ;; Parses a decimal or scientific-notation float string to exact f64 (returns dflt on parse error).
+  (def parse-f64-str ((raw str) (dflt f64)) -> f64
+    (let ((r (j/decode (s/trim raw))))
+      (if (eq (car r) 'ok) (f64 (cdr r)) dflt)))
+
+  ;; Exact f64 value of FP8-E4M3 fn code c in [0, 255] (0x7f / 0xff -> NaN; 0x80 -> -0.0).
+  (def e4m3-val ((c i64)) -> f64
+    (let ((sg (fxshr c 7))
+          (e (fxand (fxshr c 3) 15))
+          (m (fxand c 7)))
+      (if (and (fx= e 15) (fx= m 7))
+        (f64/ 0.0 0.0)
+        (let* ((mag (if (fx= e 0)
+                      (f64* (f64/ (f64 m) 8.0) 0.015625)
+                      (f64* (f64+ 1.0 (f64/ (f64 m) 8.0)) (mp/exp2 (f64 (fx- e 7)))))))
+          (if (fx= sg 1) (f64* -1.0 mag) mag)))))
+
+  ;; Builds 127-entry non-negative E4M3 magnitude table.
+  (def- build-e4m3-mag ((v !f64-vec) (i i64)) -> f64-vec
+    (if (fx>= i 127) v (build-e4m3-mag (f64-vec-set v i (e4m3-val i)) (fx+ i 1))))
+
+  ;; Binary search first index in [lo, hi] where tab[idx] >= a.
+  (def- bsearch-e4m3 ((tab f64-vec) (a f64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (f64< (f64-vec-ref tab mid) a)
+          (bsearch-e4m3 tab a (fx+ mid 1) hi)
+          (bsearch-e4m3 tab a lo mid)))))
+
+  ;; Round-to-nearest-even E4M3 encoding of x (saturating at 448); returns (code . signed-deq-f64).
+  (def e4m3-encode ((tab f64-vec) (x f64)) -> (pair i64 f64)
+    (let* ((neg (fx= (num/f64-signbit x) 1))
+           (a (f64-abs x)))
+      (if (not (f64< a 448.0))
+        (cons 126 (if neg -448.0 448.0))
+        (let* ((idx0 (bsearch-e4m3 tab a 0 126))
+               (idx
+                 (cond
+                   ((fx< idx0 1) 1)
+                   ((fx> idx0 126) 126)
+                   (t idx0)))
+               (lo (f64-vec-ref tab (fx- idx 1)))
+               (hi (f64-vec-ref tab idx))
+               (dl (f64- a lo))
+               (dh (f64- hi a))
+               (pick-hi (or (f64> dl dh) (and (f64= dl dh) (fx= (fxand idx 1) 0))))
+               (code (if pick-hi idx (fx- idx 1)))
+               (mag (f64-vec-ref tab code)))
+          (cons code (if neg (f64* -1.0 mag) mag))))))
+
+  ;; Exact power-of-two scale exponent e in [-100, 7] for amax (matching scale_exp in turbo/deepseek refs).
+  (def scale-exp ((amax f64)) -> i64
+    (let ((af (f32-round amax)))
+      (if (f64< af 1.1754943508222875e-38)
+        -100
+        (let* ((u (f64->f32-bits af))
+               (e-raw (fx- (fxand (fxshr u 23) 255) 127))
+               (mant (fxand u 8388607))
+               ;; mant / 2^23 > 0.75 iff mant > 6291456 (since M = 1 + mant/2^23 > 1.75)
+               (e0 (fx+ (fx- e-raw 8) (if (fx> mant 6291456) 1 0))))
+          (cond
+            ((fx< e0 -100) -100)
+            ((fx> e0 7) 7)
+            (t e0))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Pure deterministic PRNG (xoshiro128+ with splitmix32 seeding)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splitmix32 step for seeding xoshiro128+ state.
+  (def- sm32 ((x i64)) -> i64
+    (let* ((z0 (fxand (fx+ x 2654435769) 4294967295))
+           (z1 (fxand (fx* (fxxor z0 (fxshr z0 16)) 2246822519) 4294967295))
+           (z2 (fxand (fx* (fxxor z1 (fxshr z1 13)) 3266489917) 4294967295)))
+      (fxand (fxxor z2 (fxshr z2 16)) 4294967295)))
+
+  ;; Creates an initial 4-word xoshiro128+ RNG state vector from integer seed.
+  (def rng-new ((seed i64)) -> i64-vec
+    (let* ((a (sm32 seed))
+           (b (sm32 a))
+           (c (sm32 b))
+           (d (sm32 c))
+           (v0 (i64-vec-make 4 0))
+           (v1 (i64-vec-set v0 0 a))
+           (v2 (i64-vec-set v1 1 b))
+           (v3 (i64-vec-set v2 2 c)))
+      (i64-vec-set v3 3 (if (and (fx= a 0) (fx= b 0) (fx= c 0) (fx= d 0)) 1 d))))
+
+  ;; Advances xoshiro128+ state and returns (u32 . next-rng).
+  (def rng-next-u32 ((rng i64-vec)) -> (pair i64 i64-vec)
+    (let* ((s0 (i64-vec-ref rng 0))
+           (s1 (i64-vec-ref rng 1))
+           (s2 (i64-vec-ref rng 2))
+           (s3 (i64-vec-ref rng 3))
+           (r (fxand (fx+ s0 s3) 4294967295))
+           (t0 (fxand (fxshl s1 9) 4294967295))
+           (s2a (fxxor s2 s0))
+           (s3a (fxxor s3 s1))
+           (ns1 (fxxor s1 s2a))
+           (ns0 (fxxor s0 s3a))
+           (ns2 (fxxor s2a t0))
+           (ns3 (fxand (fxor (fxshl s3a 11) (fxshr s3a 21)) 4294967295))
+           (v0 (i64-vec-make 4 0))
+           (v1 (i64-vec-set v0 0 ns0))
+           (v2 (i64-vec-set v1 1 ns1))
+           (v3 (i64-vec-set v2 2 ns2)))
+      (cons r (i64-vec-set v3 3 ns3))))
+
+  ;; Returns uniform f64 in (0, 1) and next RNG state.
+  (def rng-unit ((rng i64-vec)) -> (pair f64 i64-vec)
+    (let* ((r1 (rng-next-u32 rng))
+           (r2 (rng-next-u32 (cdr r1)))
+           (u53 (fx+ (fxshl (fxshr (car r1) 5) 26) (fxshr (car r2) 6))))
+      (cons (f64/ (f64+ (f64 u53) 0.5) 9007199254740992.0) (cdr r2))))
+
+  ;; Box-Muller pair of independent N(0, 1) variates: returns (vec z0 z1 next-rng).
+  (def rng-normal-pair ((rng i64-vec)) -> any
+    (let* ((u1p (rng-unit rng))
+           (u2p (rng-unit (cdr u1p)))
+           (rad (f64-sqrt (f64* -2.0 (mp/log (car u1p)))))
+           (ang (f64* 6.283185307179586 (car u2p))))
+      (vec (f64* rad (mp/cos ang)) (f64* rad (mp/sin ang)) (cdr u2p))))
+
+  ;; Fills f64-vec[0..n) with N(mean, scale^2) variates, returning (f64-vec . next-rng).
+  (def- fill-norm-loop ((v !f64-vec) (i i64) (n i64) (mean f64) (scale f64) (rng i64-vec)) -> (pair f64-vec i64-vec)
+    (if (fx>= i n)
+      (cons v rng)
+      (let* ((p (rng-normal-pair rng))
+             ((v1 !f64-vec) (f64-vec-set v i (f64+ mean (f64* scale (at p 0)))))
+             ((v2 !f64-vec) (if (fx< (fx+ i 1) n)
+                              (f64-vec-set v1 (fx+ i 1) (f64+ mean (f64* scale (at p 1))))
+                              v1)))
+        (fill-norm-loop v2 (fx+ i 2) n mean scale (at p 2)))))
+
+  ;; Generates an f64-vec of n N(mean, scale^2) samples, returning (f64-vec . next-rng).
+  (def rng-fill-normal ((rng i64-vec) (n i64) (mean f64) (scale f64)) -> (pair f64-vec i64-vec)
+    (let (((buf !f64-vec) (f64-vec-make n 0.0)))
+      (fill-norm-loop buf 0 n mean scale rng)))
+
+  ;; Fills f64-vec[0..n) with Uniform(lo, hi) variates.
+  (def- fill-unif-loop ((v !f64-vec) (i i64) (n i64) (lo f64) (span f64) (rng i64-vec)) -> (pair f64-vec i64-vec)
+    (if (fx>= i n)
+      (cons v rng)
+      (let ((up (rng-unit rng)))
+        (fill-unif-loop (f64-vec-set v i (f64+ lo (f64* span (car up)))) (fx+ i 1) n lo span (cdr up)))))
+
+  ;; Generates an f64-vec of n Uniform(lo, hi) samples, returning (f64-vec . next-rng).
+  (def rng-fill-uniform ((rng i64-vec) (n i64) (lo f64) (hi f64)) -> (pair f64-vec i64-vec)
+    (let (((buf !f64-vec) (f64-vec-make n 0.0)))
+      (fill-unif-loop buf 0 n lo (f64- hi lo) rng)))
+
+  ;; Fills u8-vec[0..n) with uniform integers in [lo, hi).
+  (def- fill-u8-loop ((v !u8-vec) (i i64) (n i64) (lo i64) (span i64) (s0 i64) (s1 i64) (s2 i64) (s3 i64))
+      -> (pair u8-vec i64-vec)
+    (if (fx>= i n)
+      (let* ((r0 (i64-vec-make 4 0))
+             (r1 (i64-vec-set r0 0 s0))
+             (r2 (i64-vec-set r1 1 s1))
+             (r3 (i64-vec-set r2 2 s2)))
+        (cons v (i64-vec-set r3 3 s3)))
+      (let* ((r (fxand (fx+ s0 s3) 4294967295))
+             (t0 (fxand (fxshl s1 9) 4294967295))
+             (s2a (fxxor s2 s0))
+             (s3a (fxxor s3 s1))
+             (ns1 (fxxor s1 s2a))
+             (ns0 (fxxor s0 s3a))
+             (ns2 (fxxor s2a t0))
+             (ns3 (fxand (fxor (fxshl s3a 11) (fxshr s3a 21)) 4294967295)))
+        (fill-u8-loop (u8-vec-set v i (fx+ lo (fxmod r span))) (fx+ i 1) n lo span ns0 ns1 ns2 ns3))))
+
+  ;; Generates u8-vec of n uniform integers in [lo, hi), returning (u8-vec . next-rng).
+  (def rng-fill-u8-range ((rng i64-vec) (n i64) (lo i64) (hi i64)) -> (pair u8-vec i64-vec)
+    (let (((buf !u8-vec) (u8-vec-make n 0)))
+      (fill-u8-loop buf 0 n lo (fx- hi lo)
+                    (i64-vec-ref rng 0) (i64-vec-ref rng 1) (i64-vec-ref rng 2) (i64-vec-ref rng 3))))
+
+  ;; Fills i32-vec[0..n) with uniform integers in [lo, hi).
+  (def- fill-i32-loop ((v !i32-vec) (i i64) (n i64) (lo i64) (span i64) (rng i64-vec)) -> (pair i32-vec i64-vec)
+    (if (fx>= i n)
+      (cons v rng)
+      (let ((rp (rng-next-u32 rng)))
+        (fill-i32-loop (i32-vec-set v i (fx+ lo (fxmod (car rp) span))) (fx+ i 1) n lo span (cdr rp)))))
+
+  ;; Generates i32-vec of n uniform integers in [lo, hi), returning (i32-vec . next-rng).
+  (def rng-fill-i32-range ((rng i64-vec) (n i64) (lo i64) (hi i64)) -> (pair i32-vec i64-vec)
+    (let (((buf !i32-vec) (i32-vec-make n 0)))
+      (fill-i32-loop buf 0 n lo (fx- hi lo) rng)))
+
+  ;; Initializes i32-vec[i] = i.
+  (def- iota-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) v (iota-i32 (i32-vec-set v i i) (fx+ i 1) n)))
+
+  ;; Fisher-Yates shuffle on i32-vec[0..n) for first k positions.
+  (def- shuffle-i32 ((v !i32-vec) (i i64) (k i64) (n i64) (rng i64-vec)) -> (pair i32-vec i64-vec)
+    (if (fx>= i k)
+      (cons v rng)
+      (let* ((rp (rng-next-u32 rng))
+             (j (fx+ i (fxmod (car rp) (fx- n i))))
+             (vi (i32-vec-ref v i))
+             (vj (i32-vec-ref v j))
+             ((v1 !i32-vec) (i32-vec-set v i vj))
+             ((v2 !i32-vec) (i32-vec-set v1 j vi)))
+        (shuffle-i32 v2 (fx+ i 1) k n (cdr rp)))))
+
+  ;; Random permutation of [0..n), returning (i32-vec . next-rng).
+  (def rng-perm ((rng i64-vec) (n i64)) -> (pair i32-vec i64-vec)
+    (let* (((buf !i32-vec) (i32-vec-make n 0))
+           ((io !i32-vec) (iota-i32 buf 0 n)))
+      (shuffle-i32 io 0 n n rng)))
+
+  ;; Random choice of k distinct integers from [0..n), returning ((list i64) . next-rng).
+  (def- take-i32 ((v i32-vec) (i i64) (k i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i k) (reverse acc) (take-i32 v (fx+ i 1) k (cons (i32-vec-ref v i) acc))))
+
+  ;; Samples k distinct integers from [0..n) without replacement.
+  (def rng-choice ((rng i64-vec) (n i64) (k i64)) -> (pair (list i64) i64-vec)
+    (let* (((buf !i32-vec) (i32-vec-make n 0))
+           ((io !i32-vec) (iota-i32 buf 0 n))
+           (sp (shuffle-i32 io 0 k n rng)))
+      (cons (take-i32 (car sp) 0 k nil) (cdr sp))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; W4T (L3) & compressed-tensors INT4 pack / unpack
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs one 32-bit W4T word for (nt, g, lane, w) from u8 codes [n, k].
+  (def- w4t-word ((codes u8-vec) (k i64) (row i64) (col0 i64)) -> i64
+    (let* ((base (fx+ (fx* row k) col0))
+           (c0 (u8-vec-ref codes base))
+           (c1 (u8-vec-ref codes (fx+ base 8)))
+           (c2 (u8-vec-ref codes (fx+ base 16)))
+           (c3 (u8-vec-ref codes (fx+ base 24)))
+           (c4 (u8-vec-ref codes (fx+ base 1)))
+           (c5 (u8-vec-ref codes (fx+ base 9)))
+           (c6 (u8-vec-ref codes (fx+ base 17)))
+           (c7 (u8-vec-ref codes (fx+ base 25))))
+      (fxor (fxor (fxor c0 (fxshl c1 4)) (fxor (fxshl c2 8) (fxshl c3 12)))
+            (fxor (fxor (fxshl c4 16) (fxshl c5 20)) (fxor (fxshl c6 24) (fxshl c7 28))))))
+
+  ;; Packs all words of one expert matrix codes[n, k] into L3 W4T byte buffer out[out-off..].
+  (def- w4t-pack-loop ((codes u8-vec) (out !u8-vec) (n i64) (k i64) (nt i64) (g i64) (lane i64) (w i64) (pos i64))
+      -> u8-vec
+    (let ((n8 (fxshr n 3)) (ng (fxshr k 7)))
+      (cond
+        ((fx>= nt n8) out)
+        ((fx>= g ng) (w4t-pack-loop codes out n k (fx+ nt 1) 0 0 0 pos))
+        ((fx>= lane 32) (w4t-pack-loop codes out n k nt (fx+ g 1) 0 0 pos))
+        ((fx>= w 4) (w4t-pack-loop codes out n k nt g (fx+ lane 1) 0 pos))
+        (t
+         (let* ((row (fx+ (fxshl nt 3) (fxshr lane 2)))
+                (c2 (fxshl (fxand lane 3) 1))
+                (col0 (fx+ (fx+ (fxshl g 7) (fxshl w 5)) c2))
+                (word (w4t-word codes k row col0)))
+           (w4t-pack-loop codes (u8-vec-set-u32 out pos word) n k nt g lane (fx+ w 1) (fx+ pos 4)))))))
+
+  ;; Packs expert codes[n, k] (u8 in 0..15) into L3 W4T little-endian U32 bytes.
+  (def w4t-pack-expert ((codes u8-vec) (n i64) (k i64)) -> str
+    (let (((buf !u8-vec) (u8-vec-make (fxshr (fx* n k) 1) 0)))
+      (bc/u8-vec-to-bytes (w4t-pack-loop codes buf n k 0 0 0 0 0))))
+
+  ;; Finds max |w[base..base+128)| for group-128 quantization.
+  (def- grp-amax ((w f64-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end)
+      mx
+      (let ((a (f64-abs (f64-vec-ref w i))))
+        (grp-amax w (fx+ i 1) end (if (f64> a mx) a mx)))))
+
+  ;; Packs 8 quantized nibbles into one little-endian u32 word.
+  (def- ct-pack8 ((w f64-vec) (base i64) (inv-sc f64) (j i64) (acc i64)) -> i64
+    (if (fx>= j 8)
+      acc
+      (let* ((qf (f64-rint (f64* (f64-vec-ref w (fx+ base j)) inv-sc)))
+             (qc (cond ((f64< qf -8.0) -8) ((f64> qf 7.0) 7) (t (int qf))))
+             (nib (fxand (fx+ qc 8) 15)))
+        (ct-pack8 w base inv-sc (fx+ j 1) (fxor acc (fxshl nib (fxshl j 2)))))))
+
+  ;; Packs one group of 128 elements (16 u32 words) into pk-out.
+  (def- ct-pack-grp ((w f64-vec) (base i64) (inv-sc f64) (pk !u8-vec) (ppos i64) (wi i64)) -> !u8-vec
+    (if (fx>= wi 16)
+      pk
+      (let ((wd (ct-pack8 w (fx+ base (fxshl wi 3)) inv-sc 0 0)))
+        (ct-pack-grp w base inv-sc (u8-vec-set-u32 pk (fx+ ppos (fxshl wi 2)) wd) ppos (fx+ wi 1)))))
+
+  ;; Quantizes all groups of w[n, k] into packed I32 bytes and BF16 scale bytes.
+  (def- ct-quant-loop ((w f64-vec) (n i64) (k i64) (r i64) (g i64) (pk !u8-vec) (sc !u8-vec)) -> (pair str str)
+    (let ((ng (fxshr k 7)))
+      (cond
+        ((fx>= r n) (cons (bc/u8-vec-to-bytes pk) (bc/u8-vec-to-bytes sc)))
+        ((fx>= g ng) (ct-quant-loop w n k (fx+ r 1) 0 pk sc))
+        (t
+         (let* ((base (fx+ (fx* r k) (fxshl g 7)))
+                (am (grp-amax w base (fx+ base 128) 0.0))
+                (sraw (f64/ am 7.5))
+                (sbits (bf16-bits (if (f64> sraw 1.0e-8) sraw 1.0e-8)))
+                (sval (bf16-to-f64 sbits))
+                (inv-sc (f64/ 1.0 sval))
+                (gidx (fx+ (fx* r ng) g))
+                ((pk1 !u8-vec) (ct-pack-grp w base inv-sc pk (fxshl gidx 6) 0))
+                ((sc1 !u8-vec) (u8-vec-set-u16 sc (fxshl gidx 1) sbits)))
+           (ct-quant-loop w n k r (fx+ g 1) pk1 sc1))))))
+
+  ;; Quantizes w[n, k] with compressed-tensors group-128 symmetric INT4: returns (packed-i32-bytes . scale-bf16-bytes).
+  (def ct-quantize ((w f64-vec) (n i64) (k i64)) -> (pair str str)
+    (let (((pk !u8-vec) (u8-vec-make (fxshr (fx* n k) 1) 0))
+          ((sc !u8-vec) (u8-vec-make (fxshl (fx* n (fxshr k 7)) 1) 0)))
+      (ct-quant-loop w n k 0 0 pk sc)))
+
+  ;; Unpacks 8 nibbles of word w scaled by sc into out[base..base+8).
+  (def- ct-unp8 ((out !f64-vec) (base i64) (wd i64) (sc f64) (j i64)) -> !f64-vec
+    (if (fx>= j 8)
+      out
+      (let ((q (f64 (fx- (fxand (fxshr wd (fxshl j 2)) 15) 8))))
+        (ct-unp8 (f64-vec-set out (fx+ base j) (f64* q sc)) base wd sc (fx+ j 1)))))
+
+  ;; Unpacks compressed-tensors packed[n, k/8] I32 and scale[n, k/128] BF16 raw bytes into f64-vec[n*k].
+  (def- ct-deq-loop ((pk str) (sc str) (n i64) (k i64) (r i64) (w i64) (out !f64-vec)) -> f64-vec
+    (let ((kw (fxshr k 3)) (ng (fxshr k 7)))
+      (cond
+        ((fx>= r n) out)
+        ((fx>= w kw) (ct-deq-loop pk sc n k (fx+ r 1) 0 out))
+        (t
+         (let* ((widx (fx+ (fx* r kw) w))
+                (wd (bytes-u32-at pk (fxshl widx 2)))
+                (g (fxshr w 4))
+                (sbits (bytes-u16-at sc (fxshl (fx+ (fx* r ng) g) 1)))
+                (sval (bf16-to-f64 sbits))
+                ((out1 !f64-vec) (ct-unp8 out (fxshl widx 3) wd sval 0)))
+           (ct-deq-loop pk sc n k r (fx+ w 1) out1))))))
+
+  ;; Reference unpack of compressed-tensors pack_to_int32 -> f64-vec[n*k].
+  (def ct-dequant ((pk-bytes str) (sc-bytes str) (n i64) (k i64)) -> f64-vec
+    (let (((buf !f64-vec) (f64-vec-make (fx* n k) 0.0)))
+      (ct-deq-loop pk-bytes sc-bytes n k 0 0 buf)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Vector -> raw little-endian byte string encoders
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs f64-vec into BF16 little-endian byte string.
+  (def- enc-bf16 ((v f64-vec) (out !u8-vec) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      (bc/u8-vec-to-bytes out)
+      (enc-bf16 v (u8-vec-set-u16 out (fxshl i 1) (bf16-bits (f64-vec-ref v i))) (fx+ i 1) n)))
+
+  ;; Encodes f64-vec as raw little-endian BF16 bytes.
+  (def f64-vec->bf16-bytes ((v f64-vec)) -> str
+    (let* ((n (f64-vec-len v)) ((buf !u8-vec) (u8-vec-make (fxshl n 1) 0)))
+      (enc-bf16 v buf 0 n)))
+
+  ;; Packs f64-vec into F32 little-endian byte string.
+  (def- enc-f32 ((v f64-vec) (out !u8-vec) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      (bc/u8-vec-to-bytes out)
+      (enc-f32 v (u8-vec-set-u32 out (fxshl i 2) (f64->f32-bits (f64-vec-ref v i))) (fx+ i 1) n)))
+
+  ;; Encodes f64-vec as raw little-endian F32 bytes.
+  (def f64-vec->f32-bytes ((v f64-vec)) -> str
+    (let* ((n (f64-vec-len v)) ((buf !u8-vec) (u8-vec-make (fxshl n 2) 0)))
+      (enc-f32 v buf 0 n)))
+
+  ;; Packs i32-vec into I32 little-endian byte string.
+  (def- enc-i32 ((v i32-vec) (out !u8-vec) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      (bc/u8-vec-to-bytes out)
+      (enc-i32 v (u8-vec-set-u32 out (fxshl i 2) (fxand (i32-vec-ref v i) 4294967295)) (fx+ i 1) n)))
+
+  ;; Encodes i32-vec as raw little-endian I32 bytes.
+  (def i32-vec->bytes ((v i32-vec)) -> str
+    (let* ((n (i32-vec-len v)) ((buf !u8-vec) (u8-vec-make (fxshl n 2) 0)))
+      (enc-i32 v buf 0 n)))
+
+  ;; Packs i64-vec into I64 little-endian byte string.
+  (def- enc-i64 ((v i64-vec) (out !u8-vec) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      (bc/u8-vec-to-bytes out)
+      (enc-i64 v (u8-vec-set-u64 out (fxshl i 3) (i64-vec-ref v i)) (fx+ i 1) n)))
+
+  ;; Encodes i64-vec as raw little-endian I64 bytes.
+  (def i64-vec->bytes ((v i64-vec)) -> str
+    (let* ((n (i64-vec-len v)) ((buf !u8-vec) (u8-vec-make (fxshl n 3) 0)))
+      (enc-i64 v buf 0 n)))
+
+  ;; Encodes u8-vec as raw byte string.
+  (def u8-vec->bytes ((v u8-vec)) -> str
+    (bc/u8-vec-to-bytes v))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Streaming Safetensors reader & writer (no 64 MiB cap; supports sharded ckpts)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Element byte size of supported safetensors dtypes.
+  (def dtype-size ((dt str)) -> i64
+    (cond
+      ((or (equal dt "U8") (equal dt "F8_E4M3") (equal dt "I8") (equal dt "BOOL")) 1)
+      ((or (equal dt "BF16") (equal dt "F16") (equal dt "U16") (equal dt "I16")) 2)
+      ((or (equal dt "F32") (equal dt "I32") (equal dt "U32")) 4)
+      ((or (equal dt "F64") (equal dt "I64") (equal dt "U64")) 8)
+      (t (error (cat "unknown safetensors dtype: " dt)))))
+
+  ;; Product of integer shape list.
+  (def shape-numel ((shp (list i64))) -> i64
+    (if (null shp) 1 (fx* (car shp) (shape-numel (cdr shp)))))
+
+  ;; Reads exact n bytes from fd at offset off in <= 16 MiB chunks.
+  (def- pread-exact-loop ((fd i64) (off i64) (rem i64) (acc (list str))) -> str !fs-ro
+    (if (fx<= rem 0)
+      (bytes-concat (reverse acc))
+      (let* ((want (if (fx> rem 16777216) 16777216 rem))
+             (chunk (fd-pread fd want off))
+             (got (len chunk)))
+        (if (fx<= got 0)
+          (error (cat "st pread short read at off=" (str off)))
+          (pread-exact-loop fd (fx+ off got) (fx- rem got) (cons chunk acc))))))
+
+  ;; Writes full byte string s to fd at offset off, checking every byte written.
+  (def- pwrite-exact ((fd i64) (s str) (off i64)) -> i64 !fs
+    (let ((n (len s)))
+      (if (fx= n 0)
+        off
+        (let ((w (fd-pwrite fd s off)))
+          (if (not (fx= w n))
+            (error (cat "st pwrite short write: wrote " (str w) " of " (str n)))
+            (fx+ off w))))))
+
+  ;; Opens a regular safetensors file for tensor reads, after bounding its header by the file size.
+  (def st-open ((path str)) -> any (!fs !fs-ro)
+    (let* ((fd (fd-open path 256 0))
+           (size (if (fx< fd 0) -1 (fd-size fd)))
+           (prefix (if (fx>= size 8) (fd-pread fd 8 0) ""))
+           (hlen (if (fx= (len prefix) 8) (bytes-u64-at prefix 0) 0)))
+      (cond
+        ((fx< fd 0) (error (cat "st-open failed: " path)))
+        ((or (not (fixnump hlen)) (fx< hlen 2) (fx> hlen 16777216) (fx> hlen (fx- size 8)))
+         (fd-close fd) (error (cat "st-open invalid header size: " path)))
+        (t
+         (let* ((hjson (pread-exact-loop fd 8 hlen nil))
+                (dec (j/decode hjson)))
+           (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+             (vec fd (fx+ 8 hlen) (cdr dec) size)
+             (progn (fd-close fd) (error (cat "st-open bad JSON header: " path)))))))))
+
+  ;; Closes an opened safetensors handle.
+  (def st-close ((st any)) -> i64 !fs
+    (fd-close (at st 0)))
+
+  ;; True iff tensor name exists in opened safetensors file.
+  (def st-has? ((st any) (name str)) -> bool
+    (has (at st 2) name))
+
+  ;; Converts JSON shape vector into list of i64.
+  (def- jvec->i64s ((v any) (i i64) (acc (list i64))) -> (list i64)
+    (if (fx< i 0) acc
+      (let ((d (at v i)))
+        (if (and (fixnump d) (fx>= d 0))
+          (jvec->i64s v (fx- i 1) (cons d acc))
+          (error "invalid safetensors dimension")))))
+
+  ;; Returns shape list of tensor name.
+  (def st-shape ((st any) (name str)) -> (list i64)
+    (let* ((m (get (at st 2) name))
+           (v (j/jget-vec m "shape" (vec))))
+      (jvec->i64s v (fx- (len v) 1) nil)))
+
+  ;; Returns dtype string of tensor name.
+  (def st-dtype ((st any) (name str)) -> str
+    (j/jget-str (get (at st 2) name) "dtype" ""))
+
+  ;; Computes the exact byte count before using untrusted metadata as a file offset or allocation size.
+  (def- tensor-numel ((dims (list i64)) (n int)) -> int
+    (cond
+      ((null dims) n)
+      ((fx< (car dims) 0) (error "negative safetensors dimension"))
+      (t (tensor-numel (cdr dims) (* n (car dims))))))
+
+  ;; Checks metadata/range for one tensor and returns (absolute byte offset . length).
+  (def- tensor-range ((st any) (name str)) -> (pair i64 i64)
+    (let* ((m (get (at st 2) name))
+           (offs (j/jget-vec m "data_offsets" (vec)))
+           (a (if (fx= (len offs) 2) (at offs 0) nil))
+           (b (if (fx= (len offs) 2) (at offs 1) nil))
+           (base (at st 1)))
+      (if (and (fixnump a) (fixnump b) (fx<= 0 a) (fx<= a b) (fx<= b (fx- (at st 3) base))
+               (= (fx- b a) (* (dtype-size (st-dtype st name)) (tensor-numel (st-shape st name) 1))))
+        (cons (fx+ base a) (fx- b a))
+        (error (cat "invalid safetensors data offsets: " name)))))
+
+  ;; Reads raw bytes of tensor name from opened safetensors file.
+  (def st-read-raw ((st any) (name str)) -> str !fs-ro
+    (let ((r (tensor-range st name)))
+      (pread-exact-loop (at st 0) (car r) (cdr r) nil)))
+
+  ;; Decodes raw BF16 bytes into f64-vec.
+  (def- dec-bf16-f64 ((raw str) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (dec-bf16-f64 raw (f64-vec-set out i (bf16-to-f64 (bytes-u16-at raw (fxshl i 1)))) (fx+ i 1) n)))
+
+  ;; Decodes raw F32 bytes into f64-vec.
+  (def- dec-f32-f64 ((raw str) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (dec-f32-f64 raw (f64-vec-set out i (f32-bits->f64 (bytes-u32-at raw (fxshl i 2)))) (fx+ i 1) n)))
+
+  ;; Decodes raw U8 bytes into f64-vec.
+  (def- dec-u8-f64 ((raw str) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (dec-u8-f64 raw (f64-vec-set out i (f64 (byte raw i))) (fx+ i 1) n)))
+
+  ;; Reads tensor name as f64-vec (decoding BF16, F32, or U8).
+  (def st-read-f64 ((st any) (name str)) -> f64-vec !fs-ro
+    (let ((dt (st-dtype st name))
+          (raw (st-read-raw st name)))
+      (cond
+        ((equal dt "BF16")
+         (let* ((n (fxshr (len raw) 1)) ((b !f64-vec) (f64-vec-make n 0.0))) (dec-bf16-f64 raw b 0 n)))
+        ((equal dt "F32")
+         (let* ((n (fxshr (len raw) 2)) ((b !f64-vec) (f64-vec-make n 0.0))) (dec-f32-f64 raw b 0 n)))
+        ((equal dt "U8")
+         (let* ((n (len raw)) ((b !f64-vec) (f64-vec-make n 0.0))) (dec-u8-f64 raw b 0 n)))
+        (t (error (cat "st-read-f64 unsupported dtype: " dt))))))
+
+  ;; Decodes raw u16 (BF16) bytes into i32-vec.
+  (def- dec-u16 ((raw str) (out !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n) out (dec-u16 raw (i32-vec-set out i (bytes-u16-at raw (fxshl i 1))) (fx+ i 1) n)))
+
+  ;; Reads raw u16 bits of a BF16 tensor.
+  (def st-read-u16 ((st any) (name str)) -> i32-vec !fs-ro
+    (let* ((raw (st-read-raw st name)) (n (fxshr (len raw) 1)) ((b !i32-vec) (i32-vec-make n 0)))
+      (dec-u16 raw b 0 n)))
+
+  ;; Decodes raw u32/F32 bytes into i64-vec of unsigned 32-bit patterns.
+  (def- dec-u32 ((raw str) (out !i64-vec) (i i64) (n i64)) -> i64-vec
+    (if (fx>= i n) out (dec-u32 raw (i64-vec-set out i (bytes-u32-at raw (fxshl i 2))) (fx+ i 1) n)))
+
+  ;; Reads raw u32 bit patterns of a U32/I32/F32 tensor.
+  (def st-read-u32 ((st any) (name str)) -> i64-vec !fs-ro
+    (let* ((raw (st-read-raw st name)) (n (fxshr (len raw) 2)) ((b !i64-vec) (i64-vec-make n 0)))
+      (dec-u32 raw b 0 n)))
+
+  ;; Decodes raw signed I32 bytes into i32-vec.
+  (def- dec-i32 ((raw str) (out !i32-vec) (i i64) (n i64)) -> i32-vec
+    (if (fx>= i n)
+      out
+      (let* ((u (bytes-u32-at raw (fxshl i 2)))
+             (sv (if (fx>= u 2147483648) (fx- u 4294967296) u)))
+        (dec-i32 raw (i32-vec-set out i sv) (fx+ i 1) n))))
+
+  ;; Reads an I32 tensor as i32-vec.
+  (def st-read-i32 ((st any) (name str)) -> i32-vec !fs-ro
+    (let* ((raw (st-read-raw st name)) (n (fxshr (len raw) 2)) ((b !i32-vec) (i32-vec-make n 0)))
+      (dec-i32 raw b 0 n)))
+
+  ;; Reads one tensor in bounded chunks into its affine byte vector, including >64 MiB W4 tensors.
+  (def- read-u8-chunks ((fd i64) (off i64) (pos i64) (n i64) (buf !u8-vec)) -> u8-vec !fs-ro
+    (if (fx= pos n) buf
+      (let* ((rem (fx- n pos))
+             (want (if (fx< rem 16777216) rem 16777216))
+             (chunk (fd-pread-u8 fd want (fx+ off pos)))
+             (got (u8-vec-len chunk)))
+        (if (fx<= got 0)
+          (error "short safetensors byte tensor read")
+          (read-u8-chunks fd off (fx+ pos got) n (u8-vec-copy buf pos chunk 0 got))))))
+
+  ;; Reads a byte tensor without allocating a second full-size buffer.
+  (def st-read-u8 ((st any) (name str)) -> u8-vec !fs-ro
+    (let* ((r (tensor-range st name))
+           (n (cdr r))
+           ((buf !u8-vec) (u8-vec-make n 0)))
+      (read-u8-chunks (at st 0) (car r) 0 n buf)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checkpoint loader (single model.safetensors OR sharded index.json)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Opens checkpoint directory d: returns #(dir weight-map opened-files-map).
+  (def ckpt-open ((d str)) -> any (!fs !fs-ro)
+    (let ((idx (sh/path-join d "model.safetensors.index.json")))
+      (if (sh/file-p idx)
+        (let ((dec (j/decode (read-file idx))))
+          (if (not (eq (car dec) 'ok))
+            (error (cat "ckpt-open bad index JSON: " idx))
+            (vec d (j/jget-map (cdr dec) "weight_map" (make-map)) (make-map))))
+        (let* ((st (st-open (sh/path-join d "model.safetensors")))
+               (ks (map-keys (at st 2)))
+               (wm (build-single-wm ks (make-map))))
+          (vec d wm (put (make-map) "model.safetensors" st))))))
+
+  ;; Populates weight_map pointing every tensor key to "model.safetensors".
+  (def- build-single-wm ((ks (list str)) (m (map str str))) -> (map str str)
+    (if (null ks)
+      m
+      (let ((k (car ks)))
+        (build-single-wm (cdr ks) (if (equal k "__metadata__") m (put m k "model.safetensors"))))))
+
+  ;; Closes all currently opened shard handles in ckpt.
+  (def- close-shards! ((ks (list str)) (fm (map str any))) -> i64 !fs
+    (if (null ks) 0 (progn (st-close (get fm (car ks))) (close-shards! (cdr ks) fm))))
+
+  ;; Closes a checkpoint loader.
+  (def ckpt-close ((ck any)) -> i64 !fs
+    (close-shards! (map-keys (at ck 2)) (at ck 2)))
+
+  ;; Resolves shard StFile for tensor name (opening on demand, returning (st . updated-ck)).
+  (def- ckpt-shard ((ck any) (name str)) -> (pair any any) (!fs !fs-ro)
+    (let* ((fn (get (at ck 1) name))
+           (fm (at ck 2)))
+      (if (has fm fn)
+        (cons (get fm fn) ck)
+        (let ((st (st-open (sh/path-join (at ck 0) fn))))
+          (cons st (vec (at ck 0) (at ck 1) (put fm fn st)))))))
+
+  ;; Reads raw bytes of tensor name from ckpt; returns (bytes . updated-ck).
+  (def ckpt-read-raw ((ck any) (name str)) -> (pair str any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-raw (car p) name) (cdr p))))
+
+  ;; Reads f64-vec of tensor name from ckpt; returns (f64-vec . updated-ck).
+  (def ckpt-read-f64 ((ck any) (name str)) -> (pair f64-vec any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-f64 (car p) name) (cdr p))))
+
+  ;; Reads u16 i32-vec of tensor name from ckpt.
+  (def ckpt-read-u16 ((ck any) (name str)) -> (pair i32-vec any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-u16 (car p) name) (cdr p))))
+
+  ;; Reads u32 i64-vec of tensor name from ckpt.
+  (def ckpt-read-u32 ((ck any) (name str)) -> (pair i64-vec any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-u32 (car p) name) (cdr p))))
+
+  ;; Reads checkpoint tensor geometry without loading its payload; returns updated shard cache.
+  (def ckpt-shape ((ck any) (name str)) -> (pair (list i64) any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-shape (car p) name) (cdr p))))
+
+  ;; Reads i32-vec of tensor name from ckpt.
+  (def ckpt-read-i32 ((ck any) (name str)) -> (pair i32-vec any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-i32 (car p) name) (cdr p))))
+
+  ;; Reads u8-vec of tensor name from ckpt.
+  (def ckpt-read-u8 ((ck any) (name str)) -> (pair u8-vec any) (!fs !fs-ro)
+    (let ((p (ckpt-shard ck name))) (cons (st-read-u8 (car p) name) (cdr p))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Streaming Safetensors writer
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats integer list as JSON array "[a,b,c]".
+  (def- fmt-int-arr ((xs (list i64)) (first bool) (sb !strbuf)) -> str
+    (let (((sb0 !strbuf) (if first (strbuf-push-byte! sb 91) sb)))
+      (if (null xs)
+        (strbuf-to-str (strbuf-push-byte! sb0 93))
+        (let* (((sb1 !strbuf) (if first sb0 (strbuf-push-byte! sb0 44)))
+               ((sb2 !strbuf) (strbuf-push-str! sb1 (str (car xs)))))
+          (fmt-int-arr (cdr xs) nil sb2)))))
+
+  ;; Builds safetensors JSON header from list of (name dtype shape) specs.
+  (def- build-hdr-loop ((specs (list any)) (off i64) (first bool) (sb !strbuf)) -> str
+    (let (((sb0 !strbuf) (if first (strbuf-push-byte! sb 123) sb)))
+      (if (null specs)
+        (strbuf-to-str (strbuf-push-byte! sb0 125))
+        (let* ((sp (car specs))
+               (nm (nth 0 sp))
+               (dt (nth 1 sp))
+               (shp (nth 2 sp))
+               (nb (fx* (dtype-size dt) (shape-numel shp)))
+               (arr-s (let (((asb !strbuf) (strbuf-new 32))) (fmt-int-arr shp t asb)))
+               ((sb1 !strbuf) (if first sb0 (strbuf-push-byte! sb0 44)))
+               ((sb2 !strbuf) (strbuf-push-str! sb1 (cat "\"" nm "\":{\"dtype\":\"" dt "\",\"shape\":"
+                                                         arr-s
+                                                         ",\"data_offsets\":[" (str off) "," (str (fx+ off nb)) "]}"))))
+          (build-hdr-loop (cdr specs) (fx+ off nb) nil sb2)))))
+
+  ;; Encodes 8-byte little-endian u64.
+  (def- u64-le-str ((v i64)) -> str
+    (bc/u8-vec-to-bytes (u8-vec-set-u64 (u8-vec-make 8 0) 0 v)))
+
+  ;; Opens path for streaming safetensors write given ordered (name dtype shape) specs; returns (fd . next-off).
+  (def st-writer-open ((path str) (specs (list any))) -> (pair i64 i64) !fs
+    (let* ((h0 (let (((hsb !strbuf) (strbuf-new 4096))) (build-hdr-loop specs 0 t hsb)))
+           (pad (fxmod (fx- 8 (fxmod (len h0) 8)) 8))
+           (h (cat h0 (s/repeat " " pad)))
+           (fd (fd-open path 21 420)))
+      (if (fx< fd 0)
+        (error (cat "st-writer-open failed: " path))
+        (let* ((o1 (pwrite-exact fd (u64-le-str (len h)) 0))
+               (o2 (pwrite-exact fd h o1)))
+          (cons fd o2)))))
+
+  ;; Streams one tensor's raw bytes into an opened safetensors writer; returns updated (fd . next-off).
+  (def st-writer-put! ((w (pair i64 i64)) (raw str)) -> (pair i64 i64) !fs
+    (cons (car w) (pwrite-exact (car w) raw (cdr w))))
+
+  ;; Streams a packed tensor in bounded chunks; advances only by bytes accepted by the kernel.
+  (def- put-u8-chunks! ((w (pair i64 i64)) (v u8-vec) (pos i64) (n i64)) -> (pair i64 i64) !fs
+    (if (fx>= pos n) w
+      (let* ((rem (fx- n pos))
+             (cnt (if (fx> rem 16777216) 16777216 rem))
+             (written (fd-pwrite-u8 (car w) v pos cnt (cdr w))))
+        (if (fx<= written 0)
+          (error "safetensors byte tensor write failed")
+          (put-u8-chunks! (cons (car w) (fx+ (cdr w) written)) v (fx+ pos written) n)))))
+
+  ;; Streams an arbitrarily large u8-vec into an opened safetensors writer; returns updated (fd . next-off).
+  (def st-writer-put-u8! ((w (pair i64 i64)) (v u8-vec)) -> (pair i64 i64) !fs
+    (put-u8-chunks! w v 0 (u8-vec-len v)))
+
+  ;; A close error must not be reported as a successfully generated fixture.
+  (def st-writer-close! ((w (pair i64 i64))) -> i64 !fs
+    (let ((rc (fd-close (car w))))
+      (if (fx= rc 0) 0 (error "safetensors writer close failed"))))
+
+  ;; Extracts (name dtype shape) specs from (name dtype shape bytes) entries.
+  (def- entry-specs ((es (list any)) (acc (list any))) -> (list any)
+    (if (null es)
+      (reverse acc)
+      (let ((e (car es)))
+        (entry-specs (cdr es) (cons (list (nth 0 e) (nth 1 e) (nth 2 e)) acc)))))
+
+  ;; Streams payloads of (name dtype shape bytes) entries into writer w.
+  (def- write-payloads! ((w (pair i64 i64)) (es (list any))) -> (pair i64 i64) !fs
+    (if (null es) w (write-payloads! (st-writer-put! w (nth 3 (car es))) (cdr es))))
+
+  ;; Writes list of (name dtype shape raw-bytes) entries to a streaming safetensors file.
+  (def st-write-entries! ((path str) (entries (list any))) -> i64 !fs
+    (let* ((w0 (st-writer-open path (entry-specs entries nil)))
+           (w1 (write-payloads! w0 entries)))
+      (st-writer-close! w1))))

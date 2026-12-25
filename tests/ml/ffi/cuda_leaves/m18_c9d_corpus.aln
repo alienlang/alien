@@ -1,0 +1,208 @@
+;;; tests/ml/ffi/cuda_leaves/m18_c9d_corpus.aln -- Freestanding test-only Typed Alien-S corpus generator for Wave C9D
+;;; (m18_c9d_dw_arena_guards_fs_test.aln). Translates the original C11 xorshift64 RNG, admissible DwConfig
+;;; generator, hostile config mutator, 4224-case field sweep, and 17.15M f32 scale bit sweep with exact
+;;; unsigned modulo, logical shift, and wrapping bit parity.
+;;;
+;;; 5 hidden C-ABI exports (all returning i64):
+;;;   test_c9d_next       - advances 8-byte little-endian xorshift64 seed in place and returns the next word.
+;;;   test_c9d_base       - fills a 176-byte admissible DwConfig (relational or full vector); returns 0 or -1.
+;;;   test_c9d_mutate     - applies 1 or 2 hostile field edits in exact original RNG order; returns 0 or -1.
+;;;   test_c9d_field      - applies the idx-th (0..4223) bit-boundary field-sweep edit; returns 0 or -1.
+;;;   test_c9d_scale_bits - returns the idx-th (0..17152382) uint32 bit pattern of the f32 scale sweep, or -1.
+;;;
+;;; Compiled via `build/alien --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target <tgt> --out-obj`.
+
+;; Mirror of DwConfig (ext/ml/dw_gpu/dw_abi_types.h): 28 u32 (112 B) + 8 u64 (64 B) = 176 bytes, zero padding.
+(struct-layout DwCfg
+  (abi_version u32) (struct_size u32) (device_id u32) (max_col_slots u32)
+  (max_rows_per_slot u32) (max_col_elem_bytes u32) (max_hash_tables u32)
+  (max_hash_partitions u32) (max_hash_key_bytes u32) (max_groups u32)
+  (max_vec_n u32) (max_vec_d u32) (vec_dtype u32) (max_queries u32) (max_k u32) (max_r u32)
+  (max_nlist u32) (max_m_sub u32) (max_graph_deg u32) (max_upper_levels u32)
+  (max_upper_nodes u32) (max_upper_edges u32) (max_graph_visited_cap u32)
+  (max_itopk u32) (max_search_width u32) (rerank_fp32_enabled u32)
+  (ivfpq_build_enabled u32) (flags u32)
+  (build0 u64) (build1 u64) (build2 u64) (build3 u64) (build4 u64) (build5 u64)
+  (staging_bytes u64)
+  (vram_budget_bytes u64))
+
+;; Supported vector dtypes: DW_TYPE_F32(5), F16(7), BF16(8), I8(9), FP8_E4M3(11).
+(const-table VecDtypes (array u32 5) (5 7 8 9 11))
+
+;; 54 hostile boundary values H[] used by test_c9d_mutate (exact order from original C11 oracle).
+(const-table HostileVals (array u64 54)
+  (0 1 2 3 5 6 7 9 12 15 16 17 31 32 33
+   63 64 65 96 255 256 257 511 512 513 1024 4080 4095 4096 4097 4104 65535
+   65536 65537 1048575 1048576 1048577 268435456 268435472 536870911
+   536870912 536870913 2147483646 2147483647 2147483648 0xffffffff 0x100000000
+   0x2000000000000000 0x4000000000000000 0x7fffffffffffffff 0x8000000000000000
+   0x8000000000001000 0xfffffffffffffff0 0xffffffffffffffff))
+
+;; 10 anchor f32 bit patterns E[] whose +-2048 neighborhoods open the scale sweep.
+(const-table ScaleAnchors (array u32 10)
+  (0 0x2b8cbccc 0x5368d4a5 0x7f800000 0x7fc00000 0x80000000
+   0xab8cbccc 0xd368d4a5 0xff800000 0xffffffff))
+
+;; ---------------------------------------------------------------------------
+;; 1. Xorshift64 RNG and range sampler
+;; ---------------------------------------------------------------------------
+
+;; Advances the 8-byte little-endian xorshift64 state in seed and returns the new 64-bit word.
+;; Returns 0 without touching memory when seed is NULL or shorter than 8 bytes.
+(def test_c9d_next ((seed (slice u8 mut))) -> i64
+  (if (or (slice-null? seed) (< (len seed) 8)) (return 0))
+  (let ((x i64 (load-u64 seed 0)))
+    (set! x (bit-xor x (shl x 13)))
+    (set! x (bit-xor x (shr x 7)))
+    (set! x (bit-xor x (shl x 17)))
+    (put-u64! seed 0 x)
+    (return x)))
+
+;; Samples a uint32 in [lo, hi] (0 <= lo <= hi <= 0xffffffff): endpoint, endpoint neighbor,
+;; log-uniform, or uniform, matching the C11 oracle in(lo, hi) bit for bit.
+(def- rng-in ((seed (slice u8 mut)) (lo i64) (hi i64)) -> i64
+  (let* ((span i64 (- hi lo))
+         (r i64 (call-leaf test_c9d_next seed))
+         (tag i64 (bit-and r 7)))
+    (if (= tag 0) (return lo))
+    (if (= tag 1) (return hi))
+    (if (= tag 2) (return (if (!= span 0) (+ lo 1) lo)))
+    (if (= tag 3) (return (if (!= span 0) (- hi 1) hi)))
+    (if (or (= tag 4) (= tag 5))
+      (let ((d i64 (+ (shr span (shr r 59)) 1)))
+        (return (bit-and (+ lo (urem (shr r 8) d)) 0xffffffff))))
+    (let ((d i64 (+ span 1)))
+      (return (bit-and (+ lo (urem (shr r 8) d)) 0xffffffff)))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Admissible DwConfig generator
+;; ---------------------------------------------------------------------------
+
+;; Zeroes all 176 bytes (22 u64 words) of a DwCfg slice.
+(def- zero-cfg ((out (slice u8 mut))) -> i64
+  (if (< (len out) (sizeof DwCfg)) (return -1))
+  (let ((off i64 0))
+    (while (<= off (- (sizeof DwCfg) 8))
+      (put-u64! out off 0)
+      (set! off (+ off 8))))
+  (return 0))
+
+;; Populates the vector fields of an already-initialized DwCfg in exact original RNG call order.
+(def- fill-vec-cfg ((seed (slice u8 mut)) (out (slice u8 mut))) -> i64
+  (if (< (len out) (sizeof DwCfg)) (return -1))
+  (let ((dti i64 (urem (call-leaf test_c9d_next seed) 5)))
+    (field-put! DwCfg vec_dtype out 0 (table-ref VecDtypes dti)))
+  (field-put! DwCfg max_vec_n out 0 (call-leaf rng-in seed 0 2147483646))
+  (field-put! DwCfg max_vec_d out 0 (call-leaf rng-in seed 1 4096))
+  (let ((mk i64 0))
+    (if (!= (bit-and (call-leaf test_c9d_next seed) 3) 0)
+      (progn
+        (field-put! DwCfg max_queries out 0 (call-leaf rng-in seed 1 65536))
+        (set! mk (call-leaf rng-in seed 1 256))
+        (field-put! DwCfg max_k out 0 mk)))
+    (field-put! DwCfg max_r out 0 (call-leaf rng-in seed mk 256)))
+  (field-put! DwCfg max_nlist out 0 (call-leaf rng-in seed 0 65536))
+  (field-put! DwCfg max_m_sub out 0 (call-leaf rng-in seed 0 256))
+  (field-put! DwCfg max_graph_deg out 0 (shl (urem (call-leaf test_c9d_next seed) 3) 5))
+  (field-put! DwCfg max_upper_levels out 0 (call-leaf rng-in seed 0 32))
+  (field-put! DwCfg max_upper_nodes out 0 (call-leaf rng-in seed 0 0xffffffff))
+  (field-put! DwCfg max_upper_edges out 0 (call-leaf rng-in seed 0 0xffffffff))
+  (field-put! DwCfg rerank_fp32_enabled out 0 (bit-and (call-leaf test_c9d_next seed) 1))
+  (field-put! DwCfg ivfpq_build_enabled out 0 (bit-and (call-leaf test_c9d_next seed) 1))
+  (return 0))
+
+;; Fills a 176-byte admissible DwConfig in out using seed (relational when vec == 0, full vector
+;; when vec != 0). Returns 0 on success, or -1 if seed (< 8 B) or out (< 176 B) is NULL or short.
+(def test_c9d_base ((seed (slice u8 mut)) (vec i64) (out (slice u8 mut))) -> i64
+  (if (or (slice-null? seed) (< (len seed) 8) (slice-null? out) (< (len out) (sizeof DwCfg)))
+    (return -1))
+  (call-leaf zero-cfg out)
+  (field-put! DwCfg abi_version out 0 1)
+  (field-put! DwCfg struct_size out 0 (sizeof DwCfg))
+  (field-put! DwCfg device_id out 0 (bit-and (call-leaf test_c9d_next seed) 0xffffffff))
+  (field-put! DwCfg flags out 0 (bit-and (call-leaf test_c9d_next seed) 0xffffffff))
+  (field-put! DwCfg max_col_slots out 0 (call-leaf rng-in seed 1 256))
+  (field-put! DwCfg max_rows_per_slot out 0 (call-leaf rng-in seed 0 2147483646))
+  (field-put! DwCfg max_col_elem_bytes out 0 (shl 1 (bit-and (call-leaf test_c9d_next seed) 3)))
+  (let ((tabs i64 (call-leaf rng-in seed 0 6)))
+    (field-put! DwCfg max_hash_tables out 0 tabs)
+    (field-put! DwCfg max_hash_partitions out 0 (shl 1 (call-leaf rng-in seed 0 9)))
+    (field-put! DwCfg max_hash_key_bytes out 0
+                (if (!= (bit-and (call-leaf test_c9d_next seed) 1) 0) 4 8))
+    (field-put! DwCfg max_groups out 0 (call-leaf rng-in seed 0 536870912))
+    (let ((i i64 0))
+      (while (< i 6)
+        (let ((v i64 (if (< i tabs)
+                       (call-leaf rng-in seed 0 536870911)
+                       (call-leaf test_c9d_next seed))))
+          (put-u64! out (+ (offsetof DwCfg build0) (shl i 3)) v))
+        (set! i (+ i 1)))))
+  (field-put! DwCfg staging_bytes out 0
+              (if (!= (bit-and (call-leaf test_c9d_next seed) 1) 0)
+                0
+                (shl (call-leaf rng-in seed 256 16777216) 4)))
+  (field-put! DwCfg max_graph_visited_cap out 0 (call-leaf rng-in seed 64 1048576))
+  (field-put! DwCfg max_itopk out 0 (call-leaf rng-in seed 1 256))
+  (field-put! DwCfg max_search_width out 0 (call-leaf rng-in seed 1 16))
+  (if (!= vec 0) (call-leaf fill-vec-cfg seed out))
+  (return 0))
+
+;; ---------------------------------------------------------------------------
+;; 3. Hostile mutator and exhaustive field sweep
+;; ---------------------------------------------------------------------------
+
+;; Applies 1 or 2 hostile edits from H[] to a 176-byte DwConfig in place, preserving the exact
+;; RNG draw order (edit count, then field index % 36, then value index % 54 per edit).
+;; Returns 0 on success, or -1 if seed (< 8 B) or cfg (< 176 B) is NULL or short.
+(def test_c9d_mutate ((seed (slice u8 mut)) (cfg (slice u8 mut))) -> i64
+  (if (or (slice-null? seed) (< (len seed) 8) (slice-null? cfg) (< (len cfg) (sizeof DwCfg)))
+    (return -1))
+  (let ((n i64 (+ 1 (bit-and (call-leaf test_c9d_next seed) 1))))
+    (while (> n 0)
+      (let* ((f i64 (urem (call-leaf test_c9d_next seed) 36))
+             (vi i64 (urem (call-leaf test_c9d_next seed) 54))
+             (v i64 (table-ref HostileVals vi)))
+        (if (< f 28)
+          (put-u32! cfg (shl f 2) (bit-and v 0xffffffff))
+          (put-u64! cfg (+ (offsetof DwCfg build0) (shl (- f 28) 3)) v)))
+      (set! n (- n 1))))
+  (return 0))
+
+;; Applies the idx-th field-sweep edit (0 <= idx < 4224 = 28*32*3 + 8*64*3) to cfg in place.
+;; Indices 0..2687 sweep the 28 u32 fields over (1u << bit) + d - 1; 2688..4223 sweep the 8 u64
+;; fields over (1ull << bit) + d - 1 with wrapping arithmetic. Returns 0, or -1 on invalid input.
+(def test_c9d_field ((cfg (slice u8 mut)) (idx i64)) -> i64
+  (if (or (slice-null? cfg) (< (len cfg) (sizeof DwCfg)) (< idx 0) (>= idx 4224))
+    (return -1))
+  (if (< idx 2688)
+    (let* ((d i64 (urem idx 3))
+           (q i64 (udiv idx 3))
+           (bit i64 (bit-and q 31))
+           (f i64 (shr q 5))
+           (w i64 (bit-and (- (+ (shl 1 bit) d) 1) 0xffffffff)))
+      (put-u32! cfg (shl f 2) w)
+      (return 0)))
+  (let* ((k i64 (- idx 2688))
+         (d i64 (urem k 3))
+         (q i64 (udiv k 3))
+         (bit i64 (bit-and q 63))
+         (f i64 (shr q 6))
+         (w i64 (- (+ (shl 1 bit) d) 1)))
+    (put-u64! cfg (+ (offsetof DwCfg build0) (shl f 3)) w)
+    (return 0)))
+
+;; ---------------------------------------------------------------------------
+;; 4. F32 scale sweep bit-pattern generator
+;; ---------------------------------------------------------------------------
+
+;; Returns the idx-th uint32 bit pattern (zero-extended to i64) of the f32 scale sweep:
+;; 0..40959 are the 4096 neighbors E[i/4096] + (i%4096) - 2048 around the 10 anchor patterns;
+;; 40960..17152382 are every 251st uint32 pattern ((idx - 40960) * 251). Returns -1 out of range.
+(def test_c9d_scale_bits ((idx i64)) -> i64
+  (if (or (< idx 0) (>= idx 17152383)) (return -1))
+  (if (< idx 40960)
+    (let* ((ei i64 (shr idx 12))
+           (off i64 (bit-and idx 4095))
+           (base i64 (table-ref ScaleAnchors ei)))
+      (return (bit-and (- (+ base off) 2048) 0xffffffff))))
+  (return (bit-and (* (- idx 40960) 251) 0xffffffff)))

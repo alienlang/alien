@@ -1,0 +1,677 @@
+;;; tests/ml/cpu/hot_kernels/m45_cpu_opt_hot_batch2_test.aln -- Fail-closed --fail-on-opt-fallback gates & bit-exact parity
+;;; for Wave 9E CPU ML hot kernels (Batch 2, disjoint from m44).
+;;; Locks in exact active target-function sets and 0 target fallbacks across 47 ;; @opt-hot kernels in 10 lib/ml/ modules,
+;;; plus bit-exact differential, edge-case (NaN/Inf/subnormal/-0.0/empty/singleton/large), and fail-closed parity checks.
+;;;
+;;; Run:
+;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m45_cpu_opt_hot_batch2_test.aln --run main
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.graph :as gr)
+(import ml.fuse :as fu)
+(import ml.kv_pager :as kp)
+(import ml.recsys :as rec)
+(import ml.infer_engine :as eng)
+(import ml.sampling :as samp)
+(import ml.data :as mdata)
+(import ml.trainer :as tr)
+(import ml.exec_rt :as xrt)
+
+;; Fails with a clear diagnostic when cond-val is false.
+(def- chk ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M45_CPU_OPT_HOT_B2_FAIL: " label))))
+
+;; True when needle appears inside hay.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Absolute f64 difference.
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when xa-try result r is an error whose message contains needle.
+(def- try-err-p ((r any) (needle str)) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (has-sub (str (at r 1)) needle)))
+
+;; Expected (file expected-targets require-zero-total-bailouts) specs covering all 47 ;; @opt-hot kernels across 10 modules.
+(def- opt-hot-specs () -> (list any)
+  (list (vec "lib/ml/autograd.aln"
+             (list "ml.autograd/find-index-i64" "ml.autograd/i64-member-p"
+                   "ml.autograd/node-bucket-find" "ml.autograd/zero-strides")
+             t)
+        (vec "lib/ml/ops.aln"
+             (list "ml.ops/concat-axis-dim" "ml.ops/concat-validate-loop" "ml.ops/drop-i64"
+                   "ml.ops/shape-broadcasts-into-eq" "ml.ops/shape-has-zero-p"
+                   "ml.ops/singleton-shape" "ml.ops/zero-strides")
+             t)
+        (vec "lib/ml/fuse.aln"
+             (list "ml.fuse/add-consumers-loop" "ml.fuse/cpu-hex-push"
+                   "ml.fuse/list-i64-eq" "ml.fuse/mem-i64" "ml.fuse/prod-i64-loop")
+             t)
+        (vec "lib/ml/fuse_rt.aln"
+             (list "ml.fuse_rt/i64-mem2-p" "ml.fuse_rt/tbe-hset-cap"
+                   "ml.fuse_rt/tbe-hset-has-loop" "ml.fuse_rt/tbe-hset-put-loop!"
+                   "ml.fuse_rt/tbe-mark-wh-loop" "ml.fuse_rt/tbe-omit-mask"
+                   "ml.fuse_rt/tbe-split-wire-hset" "ml.fuse_rt/tbe-split-wire-sorted"
+                   "ml.fuse_rt/tbe-wpos-mask" "ml.fuse_rt/tbe-wpos-scan")
+             nil)
+        (vec "lib/ml/infer_engine.aln"
+             (list "ml.infer_engine/rev" "ml.infer_engine/take-any-loop"
+                   "ml.infer_engine/take-split-loop")
+             nil)
+        (vec "lib/ml/exec_rt.aln"
+             (list "ml.exec_rt/cuda-hstu-toeplitz-idx" "ml.exec_rt/uniform-offsets-loop")
+             nil)
+        (vec "lib/ml/trainer.aln"
+             (list "ml.trainer/iota-i64-vec-loop" "ml.trainer/total-batches-loop")
+             nil)
+        (vec "lib/ml/alien_quant.aln"
+             (list "ml.alien_quant/agg-metrics" "ml.alien_quant/check-seq-lens-loop"
+                   "ml.alien_quant/sum-f32-vec")
+             t)
+        (vec "lib/ml/kv_pager.aln"
+             (list "ml.kv_pager/emit-slot-run" "ml.kv_pager/hash120-mix-ints-ab"
+                   "ml.kv_pager/lru-heap-build" "ml.kv_pager/lru-heap-sift-down"
+                   "ml.kv_pager/same-segment-p")
+             t)
+        (vec "lib/ml/recsys.aln"
+             (list "ml.recsys/expand-offsets-loop" "ml.recsys/hstu-offsets-max-len"
+                   "ml.recsys/hstu-toeplitz-idx" "ml.recsys/lengths-to-offsets-loop"
+                   "ml.recsys/repeat-bag-id" "ml.recsys/singleton-offsets-p")
+             nil)))
+
+;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
+(def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)
+  (if (null specs) (reverse acc)
+    (let* ((m (at (car specs) 0))
+           (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
+                       "--fail-on-opt-fallback" "--json")))
+      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 180) acc)))))
+
+;; True when string s appears in JSON-decoded string vector v[i..n).
+(def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) nil)
+    ((equal (at v i) s) t)
+    (t (vec-has-str-p s v (fx+ i 1) n))))
+
+;; True when every expected name in exp appears in JSON-decoded vector tgts.
+(def- exp-in-vec-p ((exp (list str)) (tgts any) (n i64)) -> bool
+  (cond
+    ((null exp) t)
+    ((vec-has-str-p (car exp) tgts 0 n) (exp-in-vec-p (cdr exp) tgts n))
+    (t nil)))
+
+;; True when every element of JSON-decoded vector tgts[i..n) appears in expected list exp.
+(def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp))
+    (t nil)))
+
+;; True when every entry of JSON target_status[i..n) reports status == "active".
+(def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies subprocess rc==0, valid JSON, exact active target set & count, and target_bailout_count==0.
+(def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io
+  (if (or (null specs) (null res)) tot
+    (let* ((sp (car specs)) (m (at sp 0)) (exp-t (at sp 1)) (zero-all (at sp 2))
+           (r (car res)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (dec (j/decode out)))
+      (chk (cat m " --fail-on-opt-fallback rc=" (str rc) " err=" err) (fx= rc 0))
+      (chk (cat m " valid json") (and (pairp dec) (eq (car dec) 'ok)))
+      (let* ((root (cdr dec)) (on (get root "opt_notes"))
+             (tb (get on "target_bailout_count")) (bcnt (get on "bailout_count"))
+             (tgts (get on "targets")) (nt (len tgts))
+             (ts (get on "target_status")) (nts (len ts)))
+        (chk (cat m " target_bailout_count=0") (fx= tb 0))
+        (chk (cat m " exact target count") (fx= nt (len exp-t)))
+        (chk (cat m " exact target_status count") (fx= nts nt))
+        (chk (cat m " all target_status active") (all-active-status-p ts 0 nts))
+        (chk (cat m " exact target names (exp<=got)") (exp-in-vec-p exp-t tgts nt))
+        (chk (cat m " exact target names (got<=exp)") (vec-in-exp-p tgts 0 nt exp-t))
+        (if zero-all (chk (cat m " standalone bailout_count=0") (fx= bcnt 0)) t)
+        (print (cat "  [PASS] @opt-hot gate: " m " -> " (str nt) " active targets, 0 fallbacks"))
+        (check-opt-results (cdr specs) (cdr res) (fx+ tot nt))))))
+
+;; Builds a deterministic i64 token list including negative, zero, and large 60-bit values.
+(def- mk-edge-toks ((i i64) (n i64) (base i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n) (reverse acc)
+    (let ((v (cond
+               ((fx= (fxmod i 5) 0) base)
+               ((fx= (fxmod i 5) 1) (fx- 0 (fx+ base (fx+ i 1))))
+               ((fx= (fxmod i 5) 2) (fx- 1152921504606846975 (fx+ base i)))
+               (t (fx+ base (fx* i 131))))))
+      (mk-edge-toks (fx+ i 1) n base (cons v acc)))))
+
+;; Reference hash120 mix over n tokens via ml.num/hash120-mix-int for direct parity check.
+(def- ref-hash120-mix-ints ((h (pair i64 i64)) (toks (list i64)) (n i64)) -> (pair i64 i64)
+  (if (fx<= n 0) h (ref-hash120-mix-ints (num/hash120-mix-int h (car toks)) (cdr toks) (fx- n 1))))
+
+;; Computes reference Radix bucket key string directly using ml.num/hash120-mix-int.
+(def- ref-radix-key ((ns kp/CacheNamespace) (pid i64) (toks (list i64)) (n i64)) -> str
+  (let* ((h0 (num/hash120-init))
+         (h1 (num/hash120-mix-int h0 (kp/cachenamespace-weight-ver ns)))
+         (h2 (num/hash120-mix-str h1 (kp/cachenamespace-adapter-id ns)))
+         (h3 (num/hash120-mix-int h2 (kp/cachenamespace-adapter-ver ns)))
+         (h4 (num/hash120-mix-str h3 (str (kp/cachenamespace-quant-mode ns))))
+         (h5 (num/hash120-mix-int (num/hash120-mix-int h4 pid) n))
+         (h6 (ref-hash120-mix-ints h5 toks n)))
+    (cat (str (car h6)) ":" (str (cdr h6)))))
+
+;; Verifies kv_pager unboxed hash120-mix-ints-ab bit-exact vs num/hash120-mix-int, LRU heap, CoW, and invariants.
+(def- check-kv-pager () -> bool !io
+  (let* ((ns (kp/make-cachenamespace 1 "lora-a" 2 'fp16))
+         (st0 (kp/pager-init 8 4 8))
+         (p1 (mk-edge-toks 0 12 0 nil))
+         (s1 (cdr (kp/pager-alloc-seq st0 1 ns p1)))
+         (pr1 (cdr (kp/pager-prepare-writes s1 (list (cons 1 10)))))
+         (s2 (cdr (kp/pager-commit-writes (car pr1) (list (cons 1 (mk-edge-toks 0 10 0 nil))))))
+         ;; Direct bit-exact hash120 key check: root block key in radix-nodes must match ref-radix-key exactly!
+         (ref-k0 (ref-radix-key ns -1 p1 4))
+         (rnodes (kp/kvpagerstate-radix-nodes s2))
+         (bkt0 (get rnodes ref-k0))
+         (eid0 (if (pairp bkt0) (car bkt0) -1))
+         (ref-k1 (ref-radix-key ns eid0 (cdr (cdr (cdr (cdr p1)))) 4))
+         (bkt1 (get rnodes ref-k1))
+         ;; Fork partial tail block -> triggers CoW replace-last-int on write.
+         (s3 (cdr (kp/pager-fork-seq s2 1 2)))
+         (pr2 (cdr (kp/pager-prepare-writes s3 (list (cons 2 2)))))
+         (s4 (cdr (kp/pager-commit-writes (car pr2) (list (cons 2 (list 999 -999))))))
+         (s5 (kp/pager-free-seq (kp/pager-free-seq s4 1) 2))
+         (mr (kp/pager-match-prefix s5 ns p1))
+         (s6 (car mr))
+         ;; Trigger multi-block LRU heap eviction (allocate 28 tokens = 7 blocks on 8-block pool).
+         (p3 (mk-edge-toks 0 28 500 nil))
+         (s7 (cdr (kp/pager-alloc-seq s6 3 ns p3)))
+         (pr3 (cdr (kp/pager-prepare-writes s7 (list (cons 3 28)))))
+         (s8 (cdr (kp/pager-commit-writes (car pr3) (list (cons 3 p3)))))
+         ;; Collision-override mode parity.
+         (sc (kp/pager-test-force-bucket-collision s8 "forced"))
+         (s9 (kp/pager-free-seq sc 3))
+         (mr-c (kp/pager-match-prefix s9 ns p3)))
+    (chk "kv_pager unboxed hash120 block-0 key bit-exact vs num/hash120-mix-int" (and (pairp bkt0) (fx> eid0 0)))
+    (chk "kv_pager unboxed hash120 block-1 key bit-exact vs num/hash120-mix-int" (pairp bkt1))
+    (chk "kv_pager prefix hit == 8 tokens" (fx= (at (cdr mr) 2) 8))
+    (chk "kv_pager inv after CoW+evict" (eq (car (kp/pager-check-invariants s8)) 'ok))
+    (chk "kv_pager inv under forced collision" (eq (car (kp/pager-check-invariants (car mr-c))) 'ok))
+    (chk "kv_pager collision prefix hit == 24 tokens" (fx= (at (cdr mr-c) 2) 24))
+    (print "  [PASS] kv_pager: unboxed hash120 bit-exact vs num/hash120-mix-int, CoW, LRU heap, invariants")
+    t))
+
+;; Builds a right-nested dotted-pair chain of n tensor leaves ending in sentinel atom "end".
+(def- mk-dotted-chain ((n i64) (leaf ten/Tensor) (acc any)) -> any
+  (if (fx<= n 0) acc (mk-dotted-chain (fx- n 1) leaf (cons leaf acc))))
+
+;; Walks a dotted-pair chain to return its terminal sentinel atom.
+(def- dotted-tail ((x any)) -> any
+  (if (pairp x) (dotted-tail (cdr x)) x))
+
+;; Verifies recsys single-pass 2-output adagrad/rwa, 1-output init/adam with NaN leaves, error precedence, and dotted chains.
+(def- check-recsys () -> bool (!io !try)
+  (let* ((w0 (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 -3.0 4.0)))
+         (w1 (ten/tensor-from-f64-list '(2) '(0.5 -1.5)))
+         (g0 (ten/tensor-from-f32-list '(2 2) '(0.2 -0.4 0.6 -0.8)))
+         (g1 (ten/tensor-from-f64-list '(2) '(0.1 0.2)))
+         (nan-v (num/f64-nan))
+         ;; Nested PyTree with non-tensor f64 NaN leaf for adagrad-init & rowwise-adagrad-init parity.
+         (nan-tree (put (put (map) "w" w0) "nan_meta" (list nan-v "tag")))
+         (init-a (rec/adagrad-init nan-tree 0.25))
+         (init-r (rec/rowwise-adagrad-init nan-tree 0.25))
+         (na-out (car (get (rec/adagradstate-sums init-a) "nan_meta")))
+         (nr-out (car (get (rec/adagradstate-sums init-r) "nan_meta")))
+         ;; Nested PyTree mixing map, vec, list, nil, and equal non-tensor leaf.
+         (p-tree (put (put (map) "a" (vec w0 nil)) "b" (list w1 "meta")))
+         (g-tree (put (put (map) "a" (vec g0 nil)) "b" (list g1 "meta")))
+         (as0 (rec/adagrad-init p-tree 0.25))
+         (ar1 (rec/adagrad-step p-tree g-tree as0 0.1 0.0 0.05 1e-8))
+         (p-out (car ar1))
+         (a-out (ops/tensor-to-list (ops/ml-eval-pure (at (get p-out "a") 0))))
+         (s-out (ops/tensor-to-list (ops/ml-eval-pure (at (get (rec/adagradstate-sums (cdr ar1)) "a") 0))))
+         (exp-s0 0.3125)
+         (exp-p0 (f64- 1.0 (f64* 0.1 (f64/ 0.25 (f64+ (f64sqrt 0.3125) 1e-8)))))
+         ;; Adam single-output step on nested PyTree.
+         (ms0 (opt/adamw-init p-tree))
+         (mr1 (rec/adam-step p-tree g-tree ms0 0.01 0.9 0.999 1e-8 0.05))
+         ;; RowWiseAdagrad on flat map and mixed top-level map (0 wasted leaf updates).
+         (pm2 (put (map) "e" w0))
+         (gm2 (put (map) "e" g0))
+         (rs0 (rec/rowwise-adagrad-init pm2 0.0))
+         (rr1 (rec/rowwise-adagrad-step pm2 gm2 rs0 0.1 0.0 0.0 1e-8))
+         (pm-mix (put (put (map) "w" w0) "ls" (list w0)))
+         (gm-mix (put (put (map) "w" g0) "ls" (list g0)))
+         (rmix1 (rec/rowwise-adagrad-step pm-mix gm-mix (rec/rowwise-adagrad-init pm-mix 0.0) 0.1 0.0 0.0 1e-8))
+         ;; Double-fault & canonical error precedence checks matching origin/main bit-for-bit:
+         ;; (1) missing grad key precedes leaf grad-shape mismatch on both adagrad-step & rowwise-adagrad-step,
+         ;;     and rowwise-adagrad-step reports canonical (reverse (map-keys p)) missing-key order ("b" before "a").
+         (pm-df (put (put (map) "a" w0) "b" w0))
+         (gm-df1 (put (put (map) "a" (ten/tensor-full '(3 3) 'f32 0.1)) "c" g0))
+         (df-key-a (xa-try (lambda () (rec/adagrad-step pm-df gm-df1 (rec/adagrad-init pm-df 0.0) 0.1 0.0 0.0 1e-8))))
+         (df-key-r (xa-try (lambda () (rec/rowwise-adagrad-step pm-df gm-df1 (rec/rowwise-adagrad-init pm-df 0.0) 0.1 0.0 0.0 1e-8))))
+         (rwa-rev-key (xa-try (lambda () (rec/rowwise-adagrad-step pm-df (map) (rec/rowwise-adagrad-init pm-df 0.0) 0.1 0.0 0.0 1e-8))))
+         ;; (2) bad grad shape on leaf 2 precedes bad accumulator shape on leaf 1 in adagrad-step.
+         (gm-df2 (put (put (map) "a" g0) "b" (ten/tensor-full '(3 3) 'f32 0.1)))
+         (sm-df2 (rec/make-adagradstate 0 (put (put (map) "a" (ten/tensor-full '(5 5) 'f32 0.0)) "b" (ten/tensor-full '(2 2) 'f32 0.0))))
+         (df-grad-vs-acc (xa-try (lambda () (rec/adagrad-step pm-df gm-df2 sm-df2 0.1 0.0 0.0 1e-8))))
+         ;; (3) O(N) dotted-pair chain of 64 tensor leaves ending in sentinel atom "end", plus non-string map keys.
+         (dp-p (mk-dotted-chain 64 w0 "end"))
+         (dp-g (mk-dotted-chain 64 g0 "end"))
+         (dp-r (rec/adagrad-step dp-p dp-g (rec/adagrad-init dp-p 0.1) 0.05 0.0 0.0 1e-8))
+         (imap-p (put (put (map) 2 w0) 1 w1))
+         (imap-g (put (put (map) 2 g0) 1 g1))
+         (imap-r (rec/adagrad-step imap-p imap-g (rec/adagrad-init imap-p 0.1) 0.05 0.0 0.0 1e-8))
+         ;; (4) Exact tree-map2 error strings & precedence on mismatched maps, vecs, lists, dotted pairs, and NaN leaves.
+         (bad-map (xa-try (lambda () (rec/adagrad-step p-tree (put g-tree "extra" g0) as0 0.1 0.0 0.0 1e-8))))
+         (bad-vec (xa-try (lambda () (rec/adagrad-step (vec w0) (vec g0 g0) (rec/adagrad-init (vec w0) 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-list-prec (xa-try (lambda ()
+                                  (rec/adagrad-step (list w0) (list w1 w1)
+                                                    (rec/adagrad-init (list w0) 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-list-pair (xa-try (lambda ()
+                                  (rec/adagrad-step (list w0) (cons g0 "end")
+                                                    (rec/adagrad-init (list w0) 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-dot-len (xa-try (lambda ()
+                                (rec/adagrad-step (cons w0 (cons w0 "end")) (cons g0 "end")
+                                                  (rec/adagrad-init (cons w0 (cons w0 "end")) 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-dot-prec (xa-try (lambda ()
+                                 (rec/adagrad-step (cons w0 (cons w0 "end")) (cons (ten/tensor-full '(3 3) 'f32 0.1) "end")
+                                                   (rec/adagrad-init (cons w0 (cons w0 "end")) 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-leaf-eq (xa-try (lambda ()
+                                (rec/adagrad-step (list w0 "x") (list g0 "y")
+                                                  (rec/adagrad-init (list w0 "x") 0.0) 0.1 0.0 0.0 1e-8))))
+         (bad-lr (xa-try (lambda () (rec/adagrad-step p-tree g-tree as0 nan-v 0.0 0.0 1e-8))))
+         ;; HSTU Toeplitz bias forward at S=4.
+         (hcfg (rec/make-hstucfg 4 1 4 4 1 4 t 1e-5))
+         (hpm (rec/init-hstu-layer hcfg (cons 1 9) "h" (map)))
+         (hx (ten/tensor-full '(1 4 4) 'f32 0.5))
+         (hrb (ten/tensor-from-f32-list '(1 7) '(0.1 0.2 0.3 0.4 0.5 0.6 0.7)))
+         (hmask (ten/tensor-ones '(4 4) 'f32))
+         (hy (ops/tensor-to-list (ops/ml-eval-pure (rec/hstu-layer-fwd hcfg hpm "h" hx hrb hmask))))
+         (jb-s (rec/jagged-bag-from-lengths '(1 1 1) '(3 1 2) nil))
+         (jb-m (rec/jagged-bag-from-offsets '(0 2 2 5) '(0 1 2 3 4) nil)))
+    (chk "adagrad-init preserves f64 NaN leaf verbatim" (not (f64= na-out na-out)))
+    (chk "rowwise-adagrad-init preserves f64 NaN leaf verbatim" (not (f64= nr-out nr-out)))
+    (chk "adagrad step==1" (fx= (rec/adagradstate-step (cdr ar1)) 1))
+    (chk "adagrad s0 exact" (f64< (abs-f64 (f64- (car s-out) exp-s0)) 1e-6))
+    (chk "adagrad p0 exact" (f64< (abs-f64 (f64- (car a-out) exp-p0)) 1e-6))
+    (chk "adagrad preserves meta leaf" (equal (cadr (get p-out "b")) "meta"))
+    (chk "adam step==1" (fx= (opt/adamstate-step (cdr mr1)) 1))
+    (chk "rwa step==1" (fx= (rec/adagradstate-step (cdr rr1)) 1))
+    (chk "rwa mixed top-level map step==1" (fx= (rec/adagradstate-step (cdr rmix1)) 1))
+    (chk "adagrad double-fault missing key precedes shape" (try-err-p df-key-a "tree-map2: map key mismatch"))
+    (chk "rwa double-fault missing key precedes shape" (try-err-p df-key-r "missing grad or state key"))
+    (chk "rwa canonical reverse map-keys order reports b first" (try-err-p rwa-rev-key "missing grad or state key: b"))
+    (chk "adagrad double-fault grad shape precedes accum shape" (try-err-p df-grad-vs-acc "shape"))
+    (chk "adagrad dotted-pair 64-chain preserves sentinel" (equal (dotted-tail (car dp-r)) "end"))
+    (chk "adagrad non-string integer map keys ok" (fx= (rec/adagradstate-step (cdr imap-r)) 1))
+    (chk "adagrad map size error matches tree-map2" (try-err-p bad-map "tree-map2: map size mismatch"))
+    (chk "adagrad vec len error matches tree-map2" (try-err-p bad-vec "tree-map2: vector length mismatch"))
+    (chk "adagrad list-length precedes shape and matches tree-map2" (try-err-p bad-list-prec "tree-map2: list length mismatch"))
+    (chk "adagrad list vs pair matches tree-map2" (try-err-p bad-list-pair "tree-map2: list vs pair mismatch"))
+    (chk "adagrad mismatched dotted chain length matches tree-map2" (try-err-p bad-dot-len "tree-map2: structural mismatch"))
+    (chk "adagrad dotted chain checks leaf 0 grad shape before tail mismatch" (try-err-p bad-dot-prec "shape"))
+    (chk "adagrad non-tensor leaf mismatch matches tree-map2" (try-err-p bad-leaf-eq "tree-map2: non-tensor leaf mismatch"))
+    (chk "adagrad rejects NaN lr" (try-err-p bad-lr "adagrad-step: lr must be finite"))
+    (chk "hstu toeplitz S=4 finite len=16" (and (fx= (length hy) 16) (num/f64-finite-p (car hy))))
+    (chk "jagged-bag singleton batch==3" (fx= (rec/jaggedbag-batch-size jb-s) 3))
+    (chk "jagged-bag multi batch==3" (fx= (rec/jaggedbag-batch-size jb-m) 3))
+    (print "  [PASS] recsys: NaN leaf init, canonical key order, tree-map2 error parity, O(N) dotted chain, Toeplitz")
+    t))
+
+;; Verifies fuse inline f64->f32-bits + single-alloc strbuf hex literals across IEEE-754 corners & clustering.
+(def- check-fuse () -> bool !io
+  (let* ((f-edge (lambda ((val f64)) -> str
+                   (let* ((rc (gr/ml-capture "lit_test" 1
+                                (lambda ((ins (list ten/Tensor))) -> (list ten/Tensor)
+                                  (list (ops/t-add (car ins) (ten/tensor-full '() 'f32 val))))
+                                (list (list "x" 'f32 '(32 32))) nil))
+                          (fp0 (fu/fuse-cpu-program (cdr rc))))
+                     (if (null fp0) "" (cdr fp0)))))
+         (s-p0 (f-edge 0.0))
+         (s-n0 (f-edge (num/f64-neg-zero)))
+         (s-1 (f-edge 1.0))
+         (s-m125 (f-edge -1.25))
+         (s-sub (f-edge 1.401298464324817e-45))
+         (s-pinf (f-edge (num/f64-inf)))
+         (s-ninf (f-edge (num/f64-ninf)))
+         (s-nan (f-edge (num/f64-nan)))
+         ;; f64 widened literal path inside fuse-cpu-program.
+         (rc64 (gr/ml-capture "lit64_test" 1
+                 (lambda ((ins (list ten/Tensor))) -> (list ten/Tensor)
+                   (let* ((x64 (ops/t-cast (car ins) 'f64))
+                          (y64 (ops/t-add x64 (ten/tensor-full '() 'f64 1.5))))
+                     (list (ops/t-cast y64 'f32))))
+                 (list (list "x" 'f32 '(32 32))) nil))
+         (fp64 (fu/fuse-cpu-program (cdr rc64)))
+         (s-f64 (if (null fp64) "" (cdr fp64)))
+         ;; Full fuse-graph pointwise cluster check.
+         (rc-g (gr/ml-capture "pw_cluster" 1
+                 (lambda ((ins (list ten/Tensor))) -> (list ten/Tensor)
+                   (list (ops/t-relu (ops/t-add (ops/t-mul (car ins) (cadr ins)) (ten/tensor-full '() 'f32 0.5)))))
+                 (list (list "a" 'f32 '(8 16)) (list "b" 'f32 '(8 16))) nil))
+         (fp (fu/fuse-graph (cdr rc-g))))
+    (chk "fuse f32 +0.0 == lit:0x00000000" (has-sub s-p0 "lit:0x00000000"))
+    (chk "fuse f32 -0.0 == lit:0x80000000" (has-sub s-n0 "lit:0x80000000"))
+    (chk "fuse f32 +1.0 == lit:0x3f800000" (has-sub s-1 "lit:0x3f800000"))
+    (chk "fuse f32 -1.25 == lit:0xbfa00000" (has-sub s-m125 "lit:0xbfa00000"))
+    (chk "fuse f32 min subnormal == lit:0x00000001" (has-sub s-sub "lit:0x00000001"))
+    (chk "fuse f32 +Inf == lit:0x7f800000" (has-sub s-pinf "lit:0x7f800000"))
+    (chk "fuse f32 -Inf == lit:0xff800000" (has-sub s-ninf "lit:0xff800000"))
+    (chk "fuse f32 NaN == lit:0x7fc00000" (has-sub s-nan "lit:0x7fc00000"))
+    (chk "fuse f64 +1.5 == lit64:0x3ff8000000000000" (has-sub s-f64 "lit64:0x3ff8000000000000"))
+    (chk "fuse-graph ok" (eq (car fp) 'ok))
+    (print "  [PASS] fuse: inline f64->f32-bits + strbuf hex corners (+0/-0/subnormal/Inf/NaN/f64) & clustering")
+    t))
+
+;; Polls inferrequest-gen-ids k times to verify exact O(1) identity and value preservation.
+(def- poll-gen-ids ((r eng/InferRequest) (exp (list i64)) (k i64)) -> bool
+  (if (fx<= k 0) t
+    (and (equal (eng/inferrequest-gen-ids r) exp) (poll-gen-ids r exp (fx- k 1)))))
+
+;; Exercises trainer queue across prefetch-depth 0, 1, 2, 4, 16 and public make-alndataloader plain-list contract.
+(def- check-trainer-in-dir ((tdir str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((tmp (sh/path-join tdir "shard.alndata"))
+         (cols (put (map) "x" (ten/tensor-from-f32-list '(16 2)
+                                '(0.0 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0
+                                  16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0 25.0 26.0 27.0 28.0 29.0 30.0 31.0))))
+         (wr (mdata/alndata-write-shard tmp 16 cols (map))))
+    (chk "trainer shard write ok" (eq (car wr) 'ok))
+    (let* ((l0 (cdr (tr/dataloader-open (list tmp) nil nil 2 11 nil nil 0)))
+           (l1 (cdr (tr/dataloader-open (list tmp) nil nil 2 11 nil nil 1)))
+           (l2 (cdr (tr/dataloader-open (list tmp) nil nil 2 11 nil nil 2)))
+           (l4 (cdr (tr/dataloader-open (list tmp) nil nil 2 11 nil nil 4)))
+           (l16 (cdr (tr/dataloader-open (list tmp) nil nil 2 11 nil nil 16)))
+           (b0b (cdr (tr/dataloader-next (cdr (cdr (tr/dataloader-next l0))))))
+           (b1b (cdr (tr/dataloader-next (cdr (cdr (tr/dataloader-next l1))))))
+           (b2b (cdr (tr/dataloader-next (cdr (cdr (tr/dataloader-next l2))))))
+           (b4b (cdr (tr/dataloader-next (cdr (cdr (tr/dataloader-next l4))))))
+           (b16b (cdr (tr/dataloader-next (cdr (cdr (tr/dataloader-next l16))))))
+           (v0 (ops/tensor-to-list (get (tr/databatch-dense (car b0b)) "x")))
+           (v1 (ops/tensor-to-list (get (tr/databatch-dense (car b1b)) "x")))
+           (v2 (ops/tensor-to-list (get (tr/databatch-dense (car b2b)) "x")))
+           (v4 (ops/tensor-to-list (get (tr/databatch-dense (car b4b)) "x")))
+           (v16 (ops/tensor-to-list (get (tr/databatch-dense (car b16b)) "x")))
+           ;; Public make-alndataloader plain-list queue contract: (list entry) and multi-entry FIFO.
+           (db1 (tr/make-databatch (map) (map) 1 0 0 0 0 0 1))
+           (db2 (tr/make-databatch (map) (map) 2 0 0 1 0 0 3))
+           (sh0 (cdr (mdata/alndata-open tmp)))
+           (ml1 (tr/make-alndataloader (vec sh0) '("x") nil 2 11 nil nil 0 0 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0)
+                                       (list (cons 'val (cons 'ok db1))) 0 0 0))
+           (mr1 (tr/dataloader-next ml1))
+           (ml2 (tr/make-alndataloader (vec sh0) '("x") nil 2 11 nil nil 0 0 0 0 (i64-vec-make 1 0) (i64-vec-make 1 0)
+                                       (list (cons 'val (cons 'ok db1)) (cons 'val (cons 'ok db2))) 0 0 0))
+           (mr2a (tr/dataloader-next ml2))
+           (mr2b (tr/dataloader-next (cdr (cdr mr2a)))))
+      (chk "trainer queue depth 0==1==2==4==16" (and (equal v0 v1) (equal v0 v2) (equal v0 v4) (equal v0 v16)))
+      (chk "trainer batch 1 exact values" (equal v4 '(4.0 5.0 6.0 7.0)))
+      (chk "make-alndataloader plain 1-entry list ok" (and (eq (car mr1) 'ok) (fx= (tr/databatch-batch-size (car (cdr mr1))) 1)))
+      (chk "make-alndataloader plain 2-entry FIFO ok"
+           (and (eq (car mr2a) 'ok) (fx= (tr/databatch-batch-size (car (cdr mr2a))) 1)
+                (eq (car mr2b) 'ok) (fx= (tr/databatch-batch-size (car (cdr mr2b))) 2)))
+      t)))
+
+;; Verifies ops, autograd, infer_engine O(1) gen-ids, exec_rt, and trainer queue inside isolated sh/with-temp-dir.
+(def- check-ops-ag-infer-trainer () -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((a (ten/tensor-from-f32-list '(2 2) '(1.0 2.0 3.0 4.0)))
+         (b (ten/tensor-from-f32-list '(2 3) '(5.0 6.0 7.0 8.0 9.0 10.0)))
+         (c (ten/tensor-from-f32-list '(2 0) '()))
+         (cat-ab (ops/t-concat (list a c b) -1))
+         (cat-1 (ops/t-concat (list a) 0))
+         (bad-cat-sh (xa-try (lambda () (ops/t-concat (list a (ten/tensor-full '(3 2) 'f32 0.0)) 1))))
+         (bad-cat-dt (xa-try (lambda () (ops/t-concat (list a (ten/tensor-full '(2 2) 'f64 0.0)) 1))))
+         (pm (put (put (map) "x" a) "s" (vec (ten/tensor-scalar-f32 2.0))))
+         (vg (ag/value-and-grad
+               (lambda ((p any)) -> ten/Tensor
+                 (let* ((x (get p "x")) (sc (at (get p "s") 0)))
+                   (ops/t-sum (ops/t-mul (ten/t-permute x '(1 0)) sc) nil nil)))
+               pm))
+         (gx (ops/tensor-to-list (ops/ml-eval-pure (get (cdr vg) "x"))))
+         (gs (ops/tensor-to-list (ops/ml-eval-pure (at (get (cdr vg) "s") 0))))
+         (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil nil))
+         (r0 (eng/make-inferrequest 1 '(10 20) "" scfg nil 8 1 0 'waiting nil (map) 0 0 nil 'none 1 0))
+         (r1 (eng/make-inferrequest 2 '(10 20) "" scfg nil 8 1 0 'decode '(42) (map) 1 1 nil 'none 2 0))
+         (r3 (eng/make-inferrequest 3 '(10 20) "" scfg nil 8 1 0 'decode '(7 8 9 10 11 12 13 14) (map) 8 8 nil 'none 3 0))
+         (q3 (ten/tensor-full '(4 1 4) 'f32 0.25))
+         (offs (ten/tensor-from-i64-list '(2) '(0 4)))
+         (rb2 (ten/tensor-from-f32-list '(1 7) '(0.1 0.2 0.3 0.4 0.5 0.6 0.7)))
+         (ht (ops/t-hstu-attn q3 q3 q3 offs rb2 1.0 0 t 4))
+         (hd (xrt/cuda-hstu-fwd-decompose ht)))
+    (chk "t-concat shape (2 5)" (equal (ten/tensor-shape cat-ab) '(2 5)))
+    (chk "t-concat singleton (2 2)" (equal (ten/tensor-shape cat-1) '(2 2)))
+    (chk "t-concat rejects incompatible shape" (try-err-p bad-cat-sh "incompatible input shapes"))
+    (chk "t-concat rejects dtype mismatch" (try-err-p bad-cat-dt "dtype mismatch"))
+    (chk "autograd gx == (2 2 2 2)" (equal gx '(2.0 2.0 2.0 2.0)))
+    (chk "autograd gs == (10.0)" (equal gs '(10.0)))
+    (chk "infer_engine empty gen-ids" (null (eng/inferrequest-gen-ids r0)))
+    (chk "infer_engine singleton gen-ids" (equal (eng/inferrequest-gen-ids r1) '(42)))
+    (chk "infer_engine repeated O(1) gen-ids poll" (poll-gen-ids r3 '(7 8 9 10 11 12 13 14) 50))
+    (chk "exec_rt cuda-hstu-fwd-decompose Toeplitz non-nil" (not (null hd)))
+    (chk "exec_rt decomposed shape == (4 1 4)" (and (not (null hd)) (equal (ten/tensor-shape hd) '(4 1 4))))
+    (sh/with-temp-dir "m45_w9e" (lambda ((d str)) -> bool (check-trainer-in-dir d)))
+    (print "  [PASS] ops + autograd + infer_engine + trainer (isolated temp-dir) + exec_rt parity checks")
+    t))
+
+;; Pure probe source exercising fuse_rt multi-TBE M=1,2,3,4,5,8,40 (including exact first-error precedence),
+;; infer_engine O(P) chunked prefill token slicing, O(1)-append decode gen-rev, O(1) decode-token, and batch-skips-logits-p.
+(def- internal-probe-src () -> str
+  (cat
+    "(import ml.runtime :as rt)\n"
+    "(import ml.infer_model :as mdl)\n"
+    "(import ml.tensor :as ten)\n"
+    "(import ml.graph :as gr)\n"
+    "(import ml.fuse :as fu)\n"
+    "(import ml.fuse_rt :as frt)\n"
+    "(import ml.cuda_fuse_recsys :as cr)\n"
+    "(import ml.kv_pager :as kp)\n"
+    "(import ml.sampling :as samp)\n"
+    "(import ml.infer_engine :as eng)\n"
+    "(def- mk-tbes ((i i64) (m i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx>= i m) (reverse acc)\n"
+    "    (let* ((wp (fx* i 4)) (u (cr/make-tbeupdate wp i (fx+ wp 1) (fx+ wp 2) (fx+ wp 3) nil 0.01 1e-8 0.0 'sum)))\n"
+    "      (mk-tbes (fx+ i 1) m (cons (list u (fx+ 1000 (fx* i 2)) (fx+ 1001 (fx* i 2))) acc)))))\n"
+    "(def- mk-ins ((i i64) (m i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i m) (reverse acc)\n"
+    "    (let ((b (fx+ 5000 (fx* i 3))))\n"
+    "      (mk-ins (fx+ i 1) m (cons (fx+ b 2) (cons (fx+ b 1) (cons b (cons (fx+ 1000 (fx* i 2)) acc))))))))\n"
+    "(def- mk-specs ((i i64) (n i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx>= i n) (reverse acc) (mk-specs (fx+ i 1) n (cons (list (cat \"x\" (str i)) 'f32 '(2)) acc))))\n"
+    "(def- mk-host-tens ((i i64) (n i64) (acc (list ten/Tensor))) -> (list ten/Tensor)\n"
+    "  (if (fx>= i n) acc (mk-host-tens (fx+ i 1) n (cons (ten/tensor-full '(2) 'f32 1.0) acc))))\n"
+    "(def- err-eq ((r (pair sym any)) (msg str)) -> bool (and (eq (car r) 'err) (equal (cdr r) msg)))\n"
+    "(def- validate-upds ((upds any) (ni i64)) -> (? str)\n"
+    "  (let* ((fe (frt/validate-all-tbe-entries-idx upds ni 0)) (lim (car fe)) (fmsg (cdr fe))\n"
+    "         (ur (if (fx<= lim 1) (if (null fmsg) (cons 'ok nil) (cons 'err fmsg))\n"
+    "               (let ((cap (frt/tbe-hset-cap (fxshl lim 2) 16)))\n"
+    "                 (frt/validate-tbe-uniq-idx upds lim 0 (i64-vec-make ni 0) (i64-vec-make cap 0) (fx- cap 1))))))\n"
+    "    (cond ((eq (car ur) 'err) (cdr ur)) ((not (null fmsg)) fmsg)\n"
+    "          (t (frt/check-multi-tbe-meta-aliasing upds (if (null (cdr ur)) (at (car (car upds)) 1) -1) (cdr ur))))))\n"
+    "(def- chk-tbe-m ((sess rt/RtSession) (m i64)) -> bool (!io !fs !net !try)\n"
+    "  (let* ((ni (fx* m 4)) (tbes (mk-tbes 0 m nil)) (ins (mk-ins 0 m nil))\n"
+    "         (emiss \"ml-exec-compiled!: TBE plan requires resident inputs including the original weight handle\")\n"
+    "         (ealias \"ml-exec-compiled!: TBE plan requires resident inputs and the original unaliased, undonated state handles\")\n"
+    "         (ve (validate-upds tbes ni))\n"
+    "         (wh-v (frt/tbe-mark-wh-loop tbes ni (i64-vec-make ni 0)))\n"
+    "         (wpos-v (if (null wh-v) (i64-vec-make ni 0) (frt/tbe-wpos-scan wh-v 0 ni 0 (i64-vec-make ni 0))))\n"
+    "         (ri (frt/tbe-run-inputs tbes ins nil))\n"
+    "         (ri-rev (frt/tbe-run-inputs (reverse tbes) ins nil))\n"
+    "         (ri-nil (frt/tbe-run-inputs tbes nil nil))\n"
+    "         (ri-short (if (fx= m 1)\n"
+    "                     (frt/tbe-run-inputs (list (list (cr/make-tbeupdate 2 0 0 1 3 nil 0.01 1e-8 0.0 'sum) 1000 1001)) (list 5000 5001) nil)\n"
+    "                     (frt/tbe-run-inputs tbes (list 1000) nil)))\n"
+    "         (u-neg (cr/make-tbeupdate -1 0 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (ri-neg (frt/tbe-run-inputs (cons (list u-neg 900 901) (cdr tbes)) ins nil))\n"
+    "         (ri-bad-don (frt/tbe-run-inputs tbes ins (list 1000)))\n"
+    "         (ri-bad-wh (frt/tbe-run-inputs tbes (cons 99999 (cdr ins)) nil))\n"
+    "         (ri-alias (frt/tbe-run-inputs tbes (cons 1000 (cons 1001 (cddr ins))) nil))\n"
+    "         ;; Exact first-error precedence: miss at idx 0 beats alias at idx 1, and alias at idx 0 beats miss at idx 1.\n"
+    "         (u-oob (cr/make-tbeupdate 999 0 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (prec-ok (if (fx= m 1)\n"
+    "                    (err-eq (frt/tbe-run-inputs (list (list u-oob 1000 1001)) (list 1000) nil) emiss)\n"
+    "                    (let* ((e0 (car tbes)) (e1 (cadr tbes)) (tail2 (cddr tbes))\n"
+    "                           (r-ma (frt/tbe-run-inputs (cons (list u-neg 900 901) (cons (list (car e1) 8888 8889) tail2)) ins nil))\n"
+    "                           (r-am (frt/tbe-run-inputs (cons (list (car e0) 8888 8889) (cons (list u-oob 900 901) tail2)) ins nil))\n"
+    "                           (dup-tbes (cons e0 (cons (list (car e0) 8888 8889) tail2)))\n"
+    "                           (r-dn (frt/tbe-run-inputs dup-tbes nil nil))\n"
+    "                           (r-dc (frt/tbe-run-inputs dup-tbes ins nil))\n"
+    "                           ;; Compile-time validation precedence: dup wp at idx 1 precedes bad/improper entry later.\n"
+    "                           (v-dup-imp (validate-upds (cons e0 (cons (list (car e0) 2000 2001) 42)) ni))\n"
+    "                           (v-dup-bad (validate-upds (cons e0 (cons (list (car e0) 2000 2001) (cons (list \"bad\" 1 2) tail2))) ni))\n"
+    "                           (v-bad-first (validate-upds (cons e0 (cons (list (car e0) 1.5 2) tail2)) ni)))\n"
+    "                      (and (err-eq r-ma emiss) (err-eq r-am ealias) (err-eq r-dn emiss) (err-eq r-dc ealias)\n"
+    "                           (equal v-dup-imp \"ml-compile-fast-multi-tbe!: duplicate TBE weights input position\")\n"
+    "                           (equal v-dup-bad \"ml-compile-fast-multi-tbe!: duplicate TBE weights input position\")\n"
+    "                           (equal v-bad-first \"ml-compile-fast-multi-tbe!: TBE weight and accumulator handles must be positive i64\")))))\n"
+    "         (rc (gr/ml-capture \"nr\" 1 (lambda ((xs (list ten/Tensor))) -> (list ten/Tensor) (list (car xs))) (mk-specs 0 ni nil) nil))\n"
+    "         (fp (cdr (fu/fuse-graph (cdr rc))))\n"
+    "         (sk (put (put (put (map) \"__runtime:session-dir\" \"/m45\") \"__plan:id\" 1) \"__tbe:update\" tbes))\n"
+    "         (cg (frt/make-compiledgraph fp sk nil))\n"
+    "         (r-nonres (frt/ml-exec-compiled! sess cg (mk-host-tens 0 ni nil) nil))\n"
+    "         ;; plan-wire-ops fails closed when tbes is non-empty and wpos-v is absent (e.g. conflicting duplicate weight pos).\n"
+    "         (r-pwo (frt/plan-wire-ops (cdr rc) tbes '(0) (map) (frt/make-execstate nil 0 (map) nil nil nil 'sm_80 (map)))))\n"
+    "    (and (null ve) (not (null wh-v)) (fx= (i64-vec-ref wpos-v 0) -1) (fx= (i64-vec-ref wpos-v 1) 0)\n"
+    "         (fx= (i64-vec-ref wpos-v (fx- ni 1)) (fx- (fx* m 3) 1))\n"
+    "         (eq (car ri) 'ok) (fx= (length (cdr ri)) (fx* m 3))\n"
+    "         (eq (car ri-rev) 'ok) (equal (cdr ri-rev) (cdr ri))\n"
+    "         (err-eq ri-nil emiss) (err-eq ri-short emiss) (err-eq ri-neg emiss)\n"
+    "         (err-eq ri-bad-don ealias) (err-eq ri-bad-wh ealias) (err-eq ri-alias ealias)\n"
+    "         prec-ok (err-eq r-nonres emiss) (eq (car r-pwo) 'err))))\n"
+    "(def- mk-sparse-ins ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i n) (reverse acc)\n"
+    "    (let ((h (cond ((fx= i 20) 1000) ((fx= i 48) 1002) ((fx= i 60) 1004) ((fx= i 68) 1006) ((fx= i 80) 1008) (t (fx+ 5000 i)))))\n"
+    "      (mk-sparse-ins (fx+ i 1) n (cons h acc)))))\n"
+    "(def- chk-tbe-sparse-unsorted () -> bool\n"
+    "  (let* ((u0 (cr/make-tbeupdate 20 0 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (u1 (cr/make-tbeupdate 48 1 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (u2 (cr/make-tbeupdate 60 2 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (u3 (cr/make-tbeupdate 68 3 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (u4 (cr/make-tbeupdate 80 4 1 2 3 nil 0.01 1e-8 0.0 'sum))\n"
+    "         (tbes-asc (list (list u0 1000 1001) (list u1 1002 1003) (list u2 1004 1005) (list u3 1006 1007) (list u4 1008 1009)))\n"
+    "         (tbes-rev (reverse tbes-asc))\n"
+    "         (tbes-mix (list (list u3 1006 1007) (list u0 1000 1001) (list u4 1008 1009) (list u1 1002 1003) (list u2 1004 1005)))\n"
+    "         (ins (mk-sparse-ins 0 96 nil))\n"
+    "         (r-asc (frt/tbe-run-inputs tbes-asc ins nil))\n"
+    "         (r-rev (frt/tbe-run-inputs tbes-rev ins nil))\n"
+    "         (r-mix (frt/tbe-run-inputs tbes-mix ins nil))\n"
+    "         (r-dup (frt/tbe-run-inputs (list (list u3 1006 1007) (list u3 1006 1007)) ins nil)))\n"
+    "    (and (eq (car r-asc) 'ok) (fx= (length (cdr r-asc)) 91)\n"
+    "         (eq (car r-rev) 'ok) (equal (cdr r-rev) (cdr r-asc))\n"
+    "         (eq (car r-mix) 'ok) (equal (cdr r-mix) (cdr r-asc))\n"
+    "         (eq (car r-dup) 'ok) (fx= (length (cdr r-dup)) 95))))\n"
+    "(def- mk-seq ((i i64) (n i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= i n) (reverse acc) (mk-seq (fx+ i 1) n (cons i acc))))\n"
+    "(def- rev-onto ((xs (list i64)) (acc (list i64))) -> (list i64)\n"
+    "  (if (null xs) acc (rev-onto (cdr xs) (cons (car xs) acc))))\n"
+    "(def- run-prefill-chunks ((e0 eng/InferEngine) (rid i64) (sid i64) (step i64) (nsteps i64) (rev-got (list i64))) -> (list i64)\n"
+    "  (if (fx>= step nsteps) (reverse rev-got)\n"
+    "    (let* ((bd (eng/build-batch-tokens e0 (list rid) '(prefill) 1))\n"
+    "           (toks (at bd 0)) (cmts (at bd 6)) (pcur2 (at bd 7))\n"
+    "           (pr (cdr (kp/pager-prepare-writes (eng/inferengine-pager e0) (list (cons sid (length toks))))))\n"
+    "           (pg2 (cdr (kp/pager-commit-writes (car pr) cmts)))\n"
+    "           (e1 (eng/eng-with-pcur (eng/inferenginerep-with-pager e0 pg2) pcur2)))\n"
+    "      (run-prefill-chunks e1 rid sid (fx+ step 1) nsteps (rev-onto toks rev-got)))))\n"
+    "(def- run-decode-steps! ((e0 eng/InferEngine) (rid i64) (step i64) (nsteps i64)) -> eng/InferEngine (!io !fs !net !try)\n"
+    "  (if (fx>= step nsteps) e0\n"
+    "    (let* ((req (get (eng/eng-reqs e0) rid))\n"
+    "           (tok (fx+ 10 (fxmod step 50)))\n"
+    "           (rs (eng/sample-batch-row! e0 req rid (list rid) '(decode) (list tok))))\n"
+    "      (if (not (eq (car rs) 'ok)) (error \"M45_DECODE_STEP_FAIL\")\n"
+    "        (let* ((e1 (cdr rs))\n"
+    "               (r1 (get (eng/eng-reqs e1) rid))\n"
+    "               (dt (eng/decode-token e1 rid r1)))\n"
+    "          (if (not (fx= dt tok)) (error \"M45_DECODE_TOK_FAIL\")\n"
+    "            (run-decode-steps! e1 rid (fx+ step 1) nsteps)))))))\n"
+    "(def- exp-decode-seq ((step i64) (nsteps i64) (acc (list i64))) -> (list i64)\n"
+    "  (if (fx>= step nsteps) (reverse acc) (exp-decode-seq (fx+ step 1) nsteps (cons (fx+ 10 (fxmod step 50)) acc))))\n"
+    "(def main () -> i64 (!io !fs !net !try)\n"
+    "  (let ((sess (rt/make-rtsession 0 -1 \"cpu\" \"/m45\" 'cpu nil nil nil 0 0)))\n"
+    "    (if (not (and (chk-tbe-m sess 1) (chk-tbe-m sess 2) (chk-tbe-m sess 3) (chk-tbe-m sess 4)\n"
+    "                  (chk-tbe-m sess 5) (chk-tbe-m sess 8) (chk-tbe-m sess 40) (chk-tbe-sparse-unsorted)))\n"
+    "      (error \"M45_TBE_MULTI_FAIL\")\n"
+    "      (let* ((p64 (mk-seq 0 64 nil))\n"
+    "             (ns (kp/make-cachenamespace 1 \"\" 0 'fp16))\n"
+    "             (pg0 (cdr (kp/pager-alloc-seq (kp/pager-init 32 8 32) 1 ns p64)))\n"
+    "             (scfg (samp/make-samplingconfig 0.0 0 1.0 0.0 1.0 0.0 0.0 1 nil nil))\n"
+    "             (req (eng/make-inferrequest 1 p64 \"\" scfg nil 128 1 0 'prefill nil (map) 0 0 nil 'none 1 0))\n"
+    "             (mcfg (mdl/make-infermodelconfig 'llama 1 1 1 16 16 32 64 256 1e-5 10000.0 1 '(2) nil))\n"
+    "             (e0 (eng/make-inferenginerep sess mcfg pg0 nil nil nil nil (put (map) 1 req) nil 2 2 8 32 8 nil (vec nil (map) (map))))\n"
+    "             (got (run-prefill-chunks e0 1 1 0 8 nil))\n"
+    "             (skip-dec (eng/batch-skips-logits-p e0 '(1) '(decode) (list (cons 1 1))))\n"
+    "             (skip-pre (eng/batch-skips-logits-p e0 '(1) '(prefill) (list (cons 1 8))))\n"
+    "             (ed-1 (run-decode-steps! e0 1 0 1))\n"
+    "             (p1 (car (cdr (eng/infer-poll-request ed-1 1))))\n"
+    "             (ed-mid (run-decode-steps! ed-1 1 1 64))\n"
+    "             (mid-poll (car (cdr (eng/infer-poll-request ed-mid 1))))\n"
+    "             (mid-req (eng/inferrequest-gen-ids (get (eng/inferengine-requests ed-mid) 1)))\n"
+    "             ;; Preemption materializes gen-rev -> req.gen-ids so waiting & readmitted prefill polls stay O(1).\n"
+    "             (req0 (eng/make-inferrequest 0 p64 \"\" scfg nil 128 1 0 'decode nil (map) 0 0 nil 'none 99 0))\n"
+    "             (e-pre0 (eng/eng-with-reqs ed-mid (put (eng/eng-reqs ed-mid) 0 req0)))\n"
+    "             (ep (cdr (eng/preempt-and-retry! e-pre0 '(1) '(decode))))\n"
+    "             (ep-ad (eng/admit-waiting-reqs ep))\n"
+    "             (pre-poll1 (car (cdr (eng/infer-poll-request ep-ad 1))))\n"
+    "             (pre-poll2 (car (cdr (eng/infer-poll-request ep-ad 1))))\n"
+    "             (pre-ok (and (not (has (eng/eng-grev ep) 1)) (not (has (eng/eng-grev ep-ad) 1))\n"
+    "                          (eq (eng/inferrequest-state (get (eng/eng-reqs ep-ad) 1)) 'prefill)\n"
+    "                          (equal pre-poll1 mid-poll) (equal pre-poll2 mid-poll)))\n"
+    "             (ed-end (run-decode-steps! ed-mid 1 64 128))\n"
+    "             (end-poll (car (cdr (eng/infer-poll-request ed-end 1))))\n"
+    "             (exp-mid (exp-decode-seq 0 64 nil))\n"
+    "             (exp-end (exp-decode-seq 0 128 nil)))\n"
+    "        (cond\n"
+    "          ((not (equal got p64)) (error \"M45_PREFILL_CHUNK_FAIL\"))\n"
+    "          ((or skip-dec (not skip-pre)) (error \"M45_SKIP_LOGITS_FAIL\"))\n"
+    "          ((not (equal p1 '(10))) (error \"M45_DECODE_1_FAIL\"))\n"
+    "          ((not (and (equal mid-poll exp-mid) (equal mid-req exp-mid))) (error \"M45_DECODE_MID_FAIL\"))\n"
+    "          ((not pre-ok) (error \"M45_PREEMPT_POLL_FAIL\"))\n"
+    "          ((not (equal end-poll exp-end)) (error \"M45_DECODE_END_FAIL\"))\n"
+    "          (t (print \"M45_INTERNAL_PROBE_OK\") 0))))))\n"))
+
+;; Runs fuse_rt M=1..40 TBE bounds/replay & infer_engine O(P) prefill + O(G) decode probe inside temp dir tdir.
+(def- run-probe-in-dir ((tdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ml-dir (sh/path-join tdir "ml"))
+         (_mk (chk "mkdir probe ml dir" (sh/mkdir-p ml-dir)))
+         (rt-src (read-file "lib/ml/runtime.aln"))
+         (rt-patched (s/replace-all rt-src "rt-hstu-attn-bwd)" "rt-hstu-attn-bwd make-rtsession)"))
+         (frt-src (read-file "lib/ml/fuse_rt.aln"))
+         (frt-patched (s/replace-all frt-src "ml-plan-info)"
+                        "ml-plan-info make-execstate plan-wire-ops tbe-hset-cap validate-all-tbe-entries-idx validate-tbe-uniq-idx check-multi-tbe-meta-aliasing tbe-mark-wh-loop tbe-wpos-scan tbe-run-inputs)"))
+         (eng-src (read-file "lib/ml/infer_engine.aln"))
+         (eng-patched (s/replace-all eng-src "infer-spec-generate!)"
+                        "infer-spec-generate! make-inferenginerep inferenginerep-with-pager eng-with-pcur eng-with-reqs eng-reqs eng-grev build-batch-tokens batch-skips-logits-p sample-batch-row! decode-token preempt-and-retry! admit-waiting-reqs)"))
+         (probe-path (sh/path-join tdir "probe.aln")))
+    (chk "write patched runtime" (sh/write-atomic (sh/path-join ml-dir "runtime.aln") rt-patched 384))
+    (chk "write patched fuse_rt" (sh/write-atomic (sh/path-join ml-dir "fuse_rt.aln") frt-patched 384))
+    (chk "write patched infer_engine" (sh/write-atomic (sh/path-join ml-dir "infer_engine.aln") eng-patched 384))
+    (chk "write probe" (sh/write-atomic probe-path (internal-probe-src) 384))
+    (let ((r (sys-exec (list "./build/alien" "-O1" "--lib-dir" tdir "--lib-dir" "lib"
+                             "--file" probe-path "--run" "main") "")))
+      (chk (cat "internal probe rc=0 err=" (at r 2)) (and (fx= (at r 0) 0) (has-sub (at r 1) "M45_INTERNAL_PROBE_OK")))
+      (print "  [PASS] fuse_rt M=1..40 TBE bounds/replay + infer_engine O(P) prefill & O(G) decode parity")
+      t)))
+
+;; Exercises fuse_rt M=1..40 TBE bounds/replay and infer_engine O(P) prefill + O(G) decode in an isolated temp dir.
+(def- check-tbe-and-prefill-probe! () -> bool (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "m45_probe" (lambda ((d str)) -> bool (run-probe-in-dir d))))
+
+;; Runs all 47 @opt-hot gates in parallel plus bit-exact differential & edge-case parity checks.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (opt-hot-specs))
+         (jobs (make-opt-jobs specs nil))
+         (res (sh/run-parallel 2 jobs))
+         (tot (check-opt-results specs res 0)))
+    (chk "exact 47 @opt-hot kernels verified" (fx= tot 47))
+    (check-kv-pager)
+    (check-recsys)
+    (check-fuse)
+    (check-ops-ag-infer-trainer)
+    (check-tbe-and-prefill-probe!)
+    (print "M45_CPU_OPT_HOT_B2_OK")
+    0))

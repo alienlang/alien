@@ -1,0 +1,500 @@
+;;; tests/ml/ffi/inproc/m11_etbe_adversarial_cabi_test.aln -- Pure-Alien C-ABI adversarial regression harness
+;;; for Elastic Giant-TBE (ETBE_*) over libalien_ml_rt.so (--hostile, --multictx, --tsan).
+
+(import str :as s)
+(import ml_ffi_effect_helpers :only (fails write-i32-list!))
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-fopen "fopen" ((p c-str) (mode c-str)) -> c-ptr)
+(extern-c c-fread "fread" ((ptr c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
+(extern-c c-fwrite "fwrite" ((ptr c-ptr) (sz u64) (nmemb u64) (fp c-ptr)) -> u64)
+(extern-c c-fseek "fseek" ((fp c-ptr) (off i64) (whence i32)) -> i32)
+(extern-c c-ftell "ftell" ((fp c-ptr)) -> i64)
+(extern-c c-fclose "fclose" ((fp c-ptr)) -> i32)
+(extern-c etbe-run-threads "etbe_run_cmd_threads"
+  ((c0 c-ptr) (cmds0 c-ptr) (c1 c-ptr) (cmds1 c-ptr) (iters i32)) -> i32)
+
+(extern-c ffi-gpu-create "alien_ml_ffi_gpu_create" ((be c-str) (dev i32) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-exec-cmd "alien_ml_ffi_exec_cmd"
+  ((st c-ptr) (cmd c-ptr) (clen u64) (resp c-ptr) (rcap u64)) -> i64)
+(extern-c ffi-write "alien_ml_ffi_write" ((st c-ptr) (h u64) (src c-ptr) (nb u64)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err))) (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Checked calloc wrapper.
+(def- alloc! ((n i64) (sz i64)) -> int !ffi
+  (let ((p (c-calloc (if (fx> n 0) n 1) sz)))
+    (if (= p 0) (error "m11_etbe_adversarial_cabi: calloc failed") p)))
+
+;; Records assertion verdict into failure counter fp.
+(def- chk! ((fp int) (cond-v bool) (what str)) -> bool (!io !ffi)
+  (if cond-v
+    t
+    (progn
+      (print-err (cat "[FAIL] " what " (last_error='" (last-err) "')"))
+      (ffi-write-i64 fp 0 (fx+ (ffi-read-i64-fx fp 0) 1))
+      nil)))
+
+;; Checked foreign-memory buffer slice enforcing capacity bounds on C pointer accesses.
+(struct ESlice (ptr int) (bytes i64))
+
+;; Allocates a zeroed foreign-memory slice of n * sz bytes.
+(def- eslice-alloc! ((n i64) (sz i64)) -> ESlice !ffi
+  (let ((nb (fx* (if (fx> n 0) n 0) sz)))
+    (make-eslice (alloc! (if (fx> nb 0) nb 1) 1) nb)))
+
+;; Releases an ESlice.
+(def- eslice-free! ((s ESlice)) -> bool !ffi (c-free (eslice-ptr s)) t)
+
+;; Bounds-checked ESlice i32 write (returns nil on OOB without touching foreign memory).
+(def- eslice-w-i32! ((s ESlice) (off i64) (v i64)) -> bool !ffi
+  (if (and (fx>= off 0) (fx<= (fx+ off 4) (eslice-bytes s)))
+    (progn (ffi-write-i32 (eslice-ptr s) off v) t)
+    nil))
+
+;; Bounds-checked ESlice u64 write (returns nil on OOB without touching foreign memory).
+(def- eslice-w-u64! ((s ESlice) (off i64) (v int)) -> bool !ffi
+  (if (and (fx>= off 0) (fx<= (fx+ off 8) (eslice-bytes s)))
+    (progn (ffi-write-u64 (eslice-ptr s) off v) t)
+    nil))
+
+;; Bounds-checked ESlice u64 read (returns (ok . val) or (nil . 0) on OOB).
+(def- eslice-r-u64 ((s ESlice) (off i64)) -> (pair bool int) !ffi
+  (if (and (fx>= off 0) (fx<= (fx+ off 8) (eslice-bytes s)))
+    (cons t (ffi-read-u64 (eslice-ptr s) off))
+    (cons nil 0)))
+
+;; Bounds-checked ESlice u8 read (returns (ok . val) or (nil . 0) on OOB).
+(def- eslice-r-u8 ((s ESlice) (off i64)) -> (pair bool i64) !ffi
+  (if (and (fx>= off 0) (fx< off (eslice-bytes s)))
+    (cons t (ffi-read-u8 (eslice-ptr s) off))
+    (cons nil 0)))
+
+;; Bounds-checked fread into ESlice[0..n).
+(def- eslice-fread! ((s ESlice) (n i64) (fp int)) -> bool !ffi
+  (and (fx>= n 0) (fx<= n (eslice-bytes s)) (fx= (c-fread (eslice-ptr s) 1 n fp) n)))
+
+;; Bounds-checked fwrite from ESlice[0..n).
+(def- eslice-fwrite! ((s ESlice) (n i64) (fp int)) -> bool !ffi
+  (and (fx>= n 0) (fx<= n (eslice-bytes s)) (or (fx= n 0) (fx= (c-fwrite (eslice-ptr s) 1 n fp) n))))
+
+;; Copies Alien string s into a freshly allocated NUL-terminated C string buffer.
+(def- cstr-dup! ((s str)) -> int !ffi
+  (let* ((n (len s)) (p (alloc! (fx+ n 1) 1)))
+    (if (fx> n 0) (ffi-write-bytes p n s) nil)
+    p))
+
+;; Portable 64-bit payload checksum matching ext/ml/rt_cuda_elastic_tbe.h (0x9e3779b185ebca87 word mix + FNV tail).
+(def- etbe-hash64-loop ((h int) (s ESlice) (i i64) (n i64)) -> (pair bool int) !ffi
+  (cond
+    ((fx<= (fx+ i 8) n)
+     (let ((r (eslice-r-u64 s i)))
+       (if (not (car r))
+         (cons nil 0)
+         (let* ((w (u64 (cdr r)))
+                (h1 (u64* (u64-xor h w) 11400714785074694791))
+                (h2 (u64-xor h1 (u64-shr h1 33))))
+           (etbe-hash64-loop h2 s (fx+ i 8) n)))))
+    ((fx< i n)
+     (let ((r (eslice-r-u8 s i)))
+       (if (not (car r))
+         (cons nil 0)
+         (let* ((b (u64 (cdr r)))
+                (h1 (u64* (u64-xor h b) 1099511628211)))
+           (etbe-hash64-loop h1 s (fx+ i 1) n)))))
+    (t (cons t h))))
+
+;; Writes a forged ETBE delta file (variant 1=huge n_dirty, 2=dense_total_bytes mismatch with valid hash, 3=truncated) in Pure Alien.
+(def- forge-delta! ((orig str) (out str) (variant i64)) -> bool !ffi
+  (let ((hdr (eslice-alloc! 80 1)) (body (eslice-alloc! 64 1)) (fi (c-fopen orig "rb")))
+    (if (= fi 0)
+      (progn (eslice-free! hdr) (eslice-free! body) nil)
+      (let* ((rd-ok (eslice-fread! hdr 80 fi))
+             (_ci (c-fclose fi)))
+        (if (not rd-ok)
+          (progn (eslice-free! hdr) (eslice-free! body) nil)
+          (let* ((w-ok (cond
+                         ((fx= variant 1)
+                          (and (eslice-w-i32! hdr 32 -16) (eslice-w-i32! hdr 48 0) (eslice-w-u64! hdr 56 0)))
+                         ((fx= variant 2)
+                          (and (eslice-w-i32! hdr 32 0) (eslice-w-i32! hdr 48 1) (eslice-w-u64! hdr 56 8)
+                               (eslice-w-u64! body 0 128)))
+                         (t
+                          (and (eslice-w-i32! hdr 32 0) (eslice-w-i32! hdr 48 1) (eslice-w-u64! hdr 56 128)
+                               (eslice-w-u64! body 0 128)))))
+                 (blen (if (fx= variant 1) 0 16))
+                 (hr (if w-ok (etbe-hash64-loop (u64 14695981039346656037) body 0 blen) (cons nil 0)))
+                 (wh-ok (and (car hr) (eslice-w-u64! hdr 64 (cdr hr))))
+                 (fo (if wh-ok (c-fopen out "wb") 0)))
+            (if (= fo 0)
+              (progn (eslice-free! hdr) (eslice-free! body) nil)
+              (let* ((w1 (eslice-fwrite! hdr 80 fo))
+                     (w2 (eslice-fwrite! body blen fo))
+                     (cl (c-fclose fo)))
+                (eslice-free! hdr) (eslice-free! body)
+                (and w1 w2 (fx= cl 0))))))))))
+
+;; Returns file byte size in Pure Alien (or -1 on open/seek failure).
+(def- file-size-bytes! ((path str)) -> i64 !ffi
+  (let ((fp (c-fopen path "rb")))
+    (if (= fp 0)
+      -1
+      (let* ((sk (c-fseek fp 0 2))
+             (sz (if (fx= sk 0) (c-ftell fp) -1))
+             (_c (c-fclose fp)))
+        sz))))
+
+;; Executes one bare command; returns (ok? . trimmed-payload-or-err-response).
+(def- cmd! ((ctx int) (line str)) -> (pair bool str) !ffi
+  (let* ((cn (len line))
+         (cb (alloc! (fx+ cn 1) 1))
+         (rb (alloc! 1024 1)))
+    (ffi-write-bytes cb cn line)
+    (let* ((n (ffi-exec-cmd ctx cb cn rb 1023))
+           (cap (cond ((fx<= n 0) 0) ((fx< n 1023) n) (t 1023)))
+           (resp (if (fx> cap 0) (ffi-read-str rb cap) ""))
+           (ok (and (fx> n 0) (s/starts-with resp "OK 1")))
+           (pay (cond
+                  ((and ok (fx> (len resp) 5)) (s/trim (sub resp 5 (len resp))))
+                  (ok "")
+                  (t (s/trim resp)))))
+      (c-free cb) (c-free rb)
+      (cons ok pay))))
+
+;; Allocates a CUDA tensor and fills from src (or zeroes when src == 0); returns handle or 0.
+(def- alloc-fill! ((ctx int) (fp int) (dt str) (n i64) (src int) (nb i64)) -> i64 (!io !ffi)
+  (let ((r (cmd! ctx (cat "ALLOC " dt " " (str n)))))
+    (if (not (car r))
+      (progn (chk! fp nil "ALLOC") 0)
+      (let* ((v (s/parse-int-strict (cdr r)))
+             (h (if (null v) 0 v)))
+        (if (not (= src 0))
+          (if (not (fx= (ffi-write ctx h src nb) 0)) (chk! fp nil "ffi_write") nil)
+          (let* ((elem (cond ((equal dt "f32") 4) ((equal dt "bf16") 2) (t 1)))
+                 (zn (fx* n elem))
+                 (zs (alloc! (if (fx> zn 0) zn 1) 1)))
+            (if (fx> zn 0) (ffi-write ctx h zs zn) nil)
+            (c-free zs)))
+        h))))
+
+;; Expects cmd to be rejected with an ERR response and verifies session still answers PING.
+(def- expect-err! ((ctx int) (fp int) (what str) (line str)) -> bool (!io !ffi)
+  (let ((r (cmd! ctx line)))
+    (if (car r)
+      (chk! fp nil (cat what ": accepted hostile request '" line "'"))
+      t)
+    (chk! fp (car (cmd! ctx "PING")) "session alive after hostile probe")))
+
+;; Expects cmd to be rejected with an ERR response containing needle and verifies session stays alive.
+(def- expect-err-contains! ((ctx int) (fp int) (what str) (line str) (needle str)) -> bool (!io !ffi)
+  (let ((r (cmd! ctx line)))
+    (chk! fp (and (not (car r)) (s/contains (cdr r) needle))
+          (cat what ": expected ERR containing '" needle "', got '" (cdr r) "'"))
+    (chk! fp (car (cmd! ctx "PING")) "session alive after hostile probe")))
+
+;; Small single-table TBE fixture handles (256 rows x D=64 F32, B=4, T=1).
+(struct Fix
+  (tw i64) (acc i64) (ro i64) (ix i64) (bo i64)
+  (out i64) (dout i64) (drows i64) (dcnt i64) (dense i64))
+
+;; Fills f32 table buffer for fixture.
+(def- fill-fix-tab! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64- (f64* (f64 (fxmod (fx* i 37) 101)) 0.01) 0.5)))
+      (fill-fix-tab! p (fx+ i 1) n))))
+
+;; Fills f32 buffer with base + step * i.
+(def- fill-f32-lin! ((p int) (i i64) (n i64) (base f64) (step f64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (progn
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits (f64+ base (f64* step (f64 i)))))
+      (fill-f32-lin! p (fx+ i 1) n base step))))
+
+;; Skewed/duplicate/OOB/empty/partial-warp bag indices (37 entries).
+(def- k-idx-list () -> (list i64)
+  (list 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5 5
+        255 0 -7 1000000 9 9 3 3 7 5))
+
+;; Bag offsets for k-idx-list (B=4, T=1).
+(def- k-offs-list () -> (list i64) '(0 27 27 33 37))
+
+;; Builds a Fix fixture on ctx.
+(def- make-fix! ((ctx int) (fp int)) -> Fix (!io !ffi)
+  (let ((tab (alloc! 16384 4)) (accz (alloc! 256 4)) (ro0 (alloc! 1 8))
+        (ixb (alloc! 37 4)) (bob (alloc! 5 4)) (gout (alloc! 256 4)) (den (alloc! 32 4)))
+    (fill-fix-tab! tab 0 16384)
+    (write-i32-list! ixb 0 (k-idx-list))
+    (write-i32-list! bob 0 (k-offs-list))
+    (fill-f32-lin! gout 0 256 0.25 0.001)
+    (fill-f32-lin! den 0 32 0.0 1.0)
+    (let ((f (make-fix
+               (alloc-fill! ctx fp "f32" 16384 tab 65536)
+               (alloc-fill! ctx fp "f32" 256 accz 1024)
+               (alloc-fill! ctx fp "i64" 1 ro0 8)
+               (alloc-fill! ctx fp "i32" 37 ixb 148)
+               (alloc-fill! ctx fp "i32" 5 bob 20)
+               (alloc-fill! ctx fp "f32" 256 0 0)
+               (alloc-fill! ctx fp "f32" 256 gout 1024)
+               (alloc-fill! ctx fp "i32" 37 0 0)
+               (alloc-fill! ctx fp "i32" 1 0 0)
+               (alloc-fill! ctx fp "f32" 32 den 128))))
+      (c-free tab) (c-free accz) (c-free ro0) (c-free ixb) (c-free bob) (c-free gout) (c-free den)
+      f)))
+
+;; Frees a list of handles asserting RT_FFI_OK.
+(def- free-hs! ((ctx int) (fp int) (hs (list i64)) (lbl str)) -> bool (!io !ffi)
+  (if (null hs) t (progn (chk! fp (fx= (ffi-free ctx (car hs)) 0) lbl) (free-hs! ctx fp (cdr hs) lbl))))
+
+;; Releases all 10 fixture handles.
+(def- free-fix! ((ctx int) (fp int) (f Fix)) -> bool (!io !ffi)
+  (free-hs! ctx fp (list (fix-tw f) (fix-acc f) (fix-ro f) (fix-ix f) (fix-bo f)
+                         (fix-out f) (fix-dout f) (fix-drows f) (fix-dcnt f) (fix-dense f)) "free fixture"))
+
+;; Runs ETBE_FWD + ETBE_BWD_UPDATE on fixture f.
+(def- run-fwd-bwd! ((ctx int) (f Fix)) -> bool !ffi
+  (and (car (cmd! ctx (cat "ETBE_FWD " (str (fix-tw f)) " " (str (fix-ro f)) " " (str (fix-ix f))
+                           " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0")))
+       (car (cmd! ctx (cat "ETBE_BWD_UPDATE " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-ro f))
+                           " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-dout f)) " "
+                           (str (fix-drows f)) " " (str (fix-dcnt f)) " 4 1 64 1 0 0 0 0.05 0.001 0.0001")))))
+
+;; Runs ETBE_DELTA_CKPT_SNAP on fixture f.
+(def- snap! ((ctx int) (f Fix) (path str) (max-dirty i64) (d i64)) -> bool !ffi
+  (car (cmd! ctx (cat "ETBE_DELTA_CKPT_SNAP " path " 1 0 1 0 " (str (fix-tw f)) " " (str (fix-acc f))
+                      " " (str (fix-drows f)) " " (str (fix-dcnt f)) " " (str max-dirty) " " (str d)
+                      " 1 " (str (fix-dense f))))))
+
+;; Runs residual LayerNorm fwd + bwd coverage for one (dtype, D) pair.
+(def- cov-ln-one! ((ctx int) (fp int) (dt str) (d i64)) -> bool (!io !ffi)
+  (let* ((rows 3) (n (fx* rows d))
+         (x (alloc-fill! ctx fp dt n 0 0)) (r (alloc-fill! ctx fp dt n 0 0))
+         (xs (alloc-fill! ctx fp dt n 0 0)) (y (alloc-fill! ctx fp dt n 0 0))
+         (dx (alloc-fill! ctx fp dt n 0 0)) (g (alloc-fill! ctx fp "f32" d 0 0))
+         (b (alloc-fill! ctx fp "f32" d 0 0)) (m (alloc-fill! ctx fp "f32" rows 0 0))
+         (rs (alloc-fill! ctx fp "f32" rows 0 0)) (dg (alloc-fill! ctx fp "f32" d 0 0))
+         (dbb (alloc-fill! ctx fp "f32" d 0 0)))
+    (chk! fp (and (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str x) " 0.0")))
+                  (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str r) " 0.0")))
+                  (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str g) " 0.0")))
+                  (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str b) " 0.0")))) "zero LN inputs")
+    (chk! fp (car (cmd! ctx (cat "ETBE_LN_RES_FWD " (str x) " " (str r) " " (str g) " " (str b) " "
+                                 (str xs) " " (str y) " " (str m) " " (str rs) " 3 " (str d) " 0.00001"))) "LN fwd")
+    (chk! fp (car (cmd! ctx (cat "ETBE_LN_RES_BWD " (str y) " " (str xs) " " (str g) " " (str m) " "
+                                 (str rs) " " (str dx) " " (str dg) " " (str dbb) " 3 " (str d)))) "LN bwd")
+    (free-hs! ctx fp (list x r xs y dx g b m rs dg dbb) "free LN")))
+
+;; Exercises all 25 etbe_* kernels on valid inputs (BF16/F32, odd tails, partial warps, empty bags).
+(def- run-kernel-coverage! ((ctx int) (fp int) (tmp str)) -> bool (!io !ffi)
+  (let* ((tb (alloc-fill! ctx fp "bf16" 16384 0 0)) (tf (alloc-fill! ctx fp "f32" 4800 0 0))
+         (accz (alloc! 300 4)) (rob (alloc! 2 8)) (ixb (alloc! 37 4)) (bob (alloc! 9 4)) (pswb (alloc! 37 4)))
+    (chk! fp (car (cmd! ctx (cat "ETBE_INIT_TABLES " (str tb) " 0 256 64 7 0.05"))) "INIT bf16")
+    (chk! fp (car (cmd! ctx (cat "ETBE_INIT_TABLES " (str tf) " 1000 300 16 9 0.1"))) "INIT f32")
+    (ffi-write-i64 rob 0 0) (ffi-write-i64 rob 8 128)
+    (write-i32-list! ixb 0 (k-idx-list))
+    (write-i32-list! bob 0 '(0 27 27 30 33 33 35 36 37))
+    (fill-f32-lin! pswb 0 37 0.5 0.01)
+    (let* ((acc (alloc-fill! ctx fp "f32" 300 accz 1200))
+           (roh (alloc-fill! ctx fp "i64" 2 rob 16))
+           (ix (alloc-fill! ctx fp "i32" 37 ixb 148))
+           (bo (alloc-fill! ctx fp "i32" 9 bob 36))
+           (psw (alloc-fill! ctx fp "f32" 37 pswb 148))
+           (ob (alloc-fill! ctx fp "bf16" 768 0 0)) (db (alloc-fill! ctx fp "bf16" 768 0 0))
+           (dr (alloc-fill! ctx fp "i32" 37 0 0)) (dc (alloc-fill! ctx fp "i32" 1 0 0))
+           (f1 (alloc-fill! ctx fp "f32" 40 0 0)) (f2 (alloc-fill! ctx fp "f32" 40 0 0))
+           (b1 (alloc-fill! ctx fp "bf16" 64 0 0)) (b2 (alloc-fill! ctx fp "bf16" 64 0 0))
+           (b3 (alloc-fill! ctx fp "bf16" 40 0 0)) (b4 (alloc-fill! ctx fp "bf16" 40 0 0))
+           (odd (alloc-fill! ctx fp "bf16" 37 0 0))
+           (path (cat tmp "/cov_bf16.etbd")))
+      (c-free accz) (c-free rob) (c-free ixb) (c-free bob) (c-free pswb)
+      (chk! fp (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str db) " 0.0"))) "SCALE bf16 zero")
+      (chk! fp (car (cmd! ctx (cat "ETBE_FWD " (str tb) " " (str roh) " " (str ix) " " (str bo) " " (str psw) " " (str ob) " 4 2 64 3 1 1"))) "FWD bf16")
+      (chk! fp (car (cmd! ctx (cat "ETBE_BWD_UPDATE " (str tb) " " (str acc) " " (str roh) " " (str ix) " " (str bo) " " (str psw) " " (str ob) " " (str dr) " " (str dc) " 4 2 64 3 1 1 0 0.05 0.001 0.001"))) "BWD bf16 AdaGrad")
+      (chk! fp (car (cmd! ctx (cat "ETBE_BWD_UPDATE " (str tb) " " (str acc) " " (str roh) " " (str ix) " " (str bo) " 0 " (str ob) " 0 0 4 2 64 3 1 0 1 0.05 0.0 0.0"))) "BWD bf16 SGD")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SHARD_PACK_VAR " (str f1) " " (str f2) " 2 5 4 0 2 2,2 0,2 0,20 0.5"))) "PACK f32")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SHARD_UNPACK_VAR " (str f2) " " (str f1) " 2 5 4 0 2 2,2 0,2 0,20"))) "UNPACK f32")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SHARD_PACK_VAR " (str b1) " " (str b2) " 2 8 4 0 2 1,3 0,1 0,16 2.0"))) "PACK bf16")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SHARD_PACK_VAR " (str b3) " " (str b4) " 2 5 4 0 1 4 0 0 1.0"))) "PACK bf16 scalar")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str f1) " 1.5"))) "SCALE f32")
+      (chk! fp (car (cmd! ctx (cat "ETBE_SCALE_INPLACE " (str odd) " 0.5"))) "SCALE bf16 odd tail")
+      (cov-ln-one! ctx fp "f32" 1024) (cov-ln-one! ctx fp "bf16" 37)
+      (chk! fp (and (car (cmd! ctx (cat "ETBE_DELTA_CKPT_SNAP " path " 3 0 1 0 " (str tb) " " (str acc) " " (str dr) " " (str dc) " 37 64 0")))
+                    (car (cmd! ctx "ETBE_DELTA_CKPT_WAIT"))) "SNAP bf16")
+      (chk! fp (car (cmd! ctx (cat "ETBE_DELTA_CKPT_APPLY " path " " (str tb) " " (str acc) " 0 256 0 64 0 0"))) "APPLY bf16")
+      (chk! fp (car (cmd! ctx "SYNC")) "coverage SYNC")
+      (free-hs! ctx fp (list tb tf acc roh ix bo psw ob db dr dc f1 f2 b1 b2 b3 b4 odd) "free coverage"))))
+
+;; Fills 37 hostile dirty row ids (alternating -5 and 2000000000).
+(def- fill-evil-rows! ((p int) (i i64)) -> bool !ffi
+  (if (fx>= i 37) t (progn (ffi-write-i32 p (fx* i 4) (if (fx= (fxand i 1) 1) 2000000000 -5)) (fill-evil-rows! p (fx+ i 1)))))
+
+;; Hostile probe groups H3..H5 (delta snapshots, forged delta files, stale handles, P2P migration).
+(def- hostile-h3-to-h5! ((ctx int) (fp int) (f Fix) (tmp str)) -> bool (!io !ffi)
+  (let* ((evil (alloc! 37 4)) (ecp (alloc! 1 4))
+         (p-evil (cat tmp "/adv_evil.etbd")) (p-good (cat tmp "/adv_good.etbd")) (p-forg (cat tmp "/adv_forged.etbd"))
+         (tw (str (fix-tw f))) (ac (str (fix-acc f))) (dr (str (fix-drows f))) (dc (str (fix-dcnt f))))
+    (fill-evil-rows! evil 0) (ffi-write-i32 ecp 0 37)
+    (chk! fp (fx= (ffi-write ctx (fix-drows f) evil 148) 0) "write hostile rows")
+    (chk! fp (fx= (ffi-write ctx (fix-dcnt f) ecp 4) 0) "write hostile count")
+    (c-free evil) (c-free ecp)
+    (chk! fp (snap! ctx f p-evil 37 64) "SNAP hostile row ids")
+    (chk! fp (snap! ctx f p-evil 37 8192) "SNAP D=8192 over 256x64")
+    (expect-err! ctx fp "SNAP D larger than table" (cat "ETBE_DELTA_CKPT_SNAP " p-evil " 1 0 1 0 " tw " " ac " " dr " " dc " 37 1048576 0"))
+    (chk! fp (car (cmd! ctx "ETBE_DELTA_CKPT_WAIT")) "WAIT after hostile snapshots")
+    (expect-err! ctx fp "SNAP max_dirty*D beyond pinned" (cat "ETBE_DELTA_CKPT_SNAP " p-evil " 1 0 1 0 " tw " " ac " " dr " " dc " 37 2147483647 0"))
+    (expect-err! ctx fp "SNAP rank >= world" (cat "ETBE_DELTA_CKPT_SNAP " p-evil " 1 3 2 0 " tw " " ac " " dr " " dc " 1 64 0"))
+    (expect-err! ctx fp "SNAP .. traversal" (cat "ETBE_DELTA_CKPT_SNAP " tmp "/../x.etbd 1 0 1 0 " tw " " ac " " dr " " dc " 1 64 0"))
+    (expect-err! ctx fp "SNAP /etc write" (cat "ETBE_DELTA_CKPT_SNAP /etc/x.etbd 1 0 1 0 " tw " " ac " " dr " " dc " 1 64 0"))
+    (chk! fp (run-fwd-bwd! ctx f) "FWD/BWD refreshes dirty rows")
+    (chk! fp (and (snap! ctx f p-good 37 64) (car (cmd! ctx "ETBE_DELTA_CKPT_WAIT"))) "genuine snapshot")
+    (chk! fp (car (cmd! ctx (cat "ETBE_DELTA_CKPT_APPLY " p-good " " tw " " ac " 0 256 0 64 1 1 " (str (fix-dense f))))) "APPLY genuine")
+    (expect-err! ctx fp "APPLY window past shard" (cat "ETBE_DELTA_CKPT_APPLY " p-good " " tw " " ac " 0 256 4096 64 0 0"))
+    (expect-err! ctx fp "APPLY window wrap" (cat "ETBE_DELTA_CKPT_APPLY " p-good " " tw " " ac " 18446744073709551615 2 0 64 0 0"))
+    (chk! fp (forge-delta! p-good p-forg 1) "forge delta 1")
+    (expect-err-contains! ctx fp "APPLY forged huge n_dirty" (cat "ETBE_DELTA_CKPT_APPLY " p-forg " " tw " " ac " 0 256 0 64 0 0") "header mismatch")
+    (chk! fp (forge-delta! p-good p-forg 2) "forge delta 2")
+    (expect-err-contains! ctx fp "APPLY forged dense-size sum" (cat "ETBE_DELTA_CKPT_APPLY " p-forg " " tw " " ac " 0 256 0 64 1 1 " (str (fix-dense f))) "checksum mismatch")
+    (chk! fp (forge-delta! p-good p-forg 3) "forge delta 3")
+    (expect-err-contains! ctx fp "APPLY truncated" (cat "ETBE_DELTA_CKPT_APPLY " p-forg " " tw " " ac " 0 256 0 64 1 1 " (str (fix-dense f))) "header mismatch")
+    (let ((gone (alloc-fill! ctx fp "f32" 16384 0 0)))
+      (chk! fp (fx= (ffi-free ctx gone) 0) "free tmp")
+      (expect-err! ctx fp "FWD stale table handle"
+                   (cat "ETBE_FWD " (str gone) " " (str (fix-ro f)) " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0")))
+    (expect-err! ctx fp "ALLTOALLV without pg" (cat "ETBE_ALLTOALLV 0 " (str (fix-out f)) " " (str (fix-dout f)) " 0 0 1 1 0 1 0"))
+    (expect-err! ctx fp "MIGRATE negative pg" (cat "ETBE_TABLE_MIGRATE_P2P -1 1 0 1 " tw " 0 1"))
+    (expect-err! ctx fp "unknown ETBE verb" "ETBE_NOPE 1")))
+
+;; Mode 1: --hostile <tmpdir>.
+(def- run-hostile! ((fp int) (tmp str)) -> i64 (!io !ffi)
+  (let ((ctx (ffi-gpu-create "cuda" 0 2)))
+    (if (= ctx 0)
+      (progn (print (cat "[SKIP] no CUDA context: " (last-err))) 0)
+      (let* ((f (make-fix! ctx fp))
+             (tw (str (fix-tw f))) (ac (str (fix-acc f))) (ro (str (fix-ro f)))
+             (ix (str (fix-ix f))) (bo (str (fix-bo f))) (ou (str (fix-out f))) (du (str (fix-dout f))))
+        (chk! fp (car (cmd! ctx "ETBE_PREPARE 1048576")) "ETBE_PREPARE")
+        (chk! fp (run-fwd-bwd! ctx f) "skewed/duplicate/empty/partial-warp FWD + sort-based BWD")
+        (expect-err! ctx fp "FWD B*outF*D wrap" (cat "ETBE_FWD " tw " " ro " " ix " " bo " 0 " ou " 2147483647 1 64 2147483647 0 0"))
+        (expect-err! ctx fp "FWD out_f_off+T overflow" (cat "ETBE_FWD " tw " " ro " " ix " " bo " 0 " ou " 4 1 64 2147483647 2147483647 0"))
+        (expect-err! ctx fp "BWD B*outF > 2^32" (cat "ETBE_BWD_UPDATE " tw " " ac " " ro " " ix " " bo " 0 " du " 0 0 65536 1 64 65537 0 0 0 0.1 0.0 0.0"))
+        (expect-err! ctx fp "PACK peer offset wrap" (cat "ETBE_SHARD_PACK_VAR " ou " " du " 1 64 4 0 1 4 0 18446744073709551600 1.0"))
+        (let ((b1 (alloc-fill! ctx fp "bf16" 4096 0 0)) (b2 (alloc-fill! ctx fp "bf16" 4096 0 0)))
+          (expect-err! ctx fp "UNPACK misaligned BF16" (cat "ETBE_SHARD_UNPACK_VAR " (str b1) " " (str b2) " 2 8 4 0 2 2,2 0,2 1,40"))
+          (chk! fp (car (cmd! ctx (cat "ETBE_SHARD_UNPACK_VAR " (str b1) " " (str b2) " 2 8 4 0 2 2,2 0,2 0,32"))) "UNPACK aligned BF16")
+          (expect-err! ctx fp "PACK feature window" (cat "ETBE_SHARD_PACK_VAR " (str b1) " " (str b2) " 2 8 4 3 1 2 0 0 1.0"))
+          (hostile-h3-to-h5! ctx fp f tmp)
+          (run-kernel-coverage! ctx fp tmp)
+          (chk! fp (run-fwd-bwd! ctx f) "session healthy after all probes")
+          (chk! fp (car (cmd! ctx "SYNC")) "final SYNC")
+          (free-hs! ctx fp (list b1 b2) "free bf16"))
+        (free-fix! ctx fp f)
+        (let ((ap (alloc! 2 8)))
+          (ffi-write-i64 ap 0 -1)
+          (chk! fp (and (fx= (ffi-stats ctx ap (+ ap 8) 0) 0) (fx= (ffi-read-i64-fx ap 0) 0)) "0 leaked handles")
+          (c-free ap))
+        (chk! fp (fx= (ffi-destroy ctx) 0) "destroy")
+        (let ((fc (fails fp)))
+          (print (cat "[ETBE-HOSTILE] " (if (fx> fc 0) "FAIL" "PASS") " (" (str fc) " failures)"))
+          (if (fx> fc 0) 1 0))))))
+
+;; Mode 2: --multictx <tmpdir>.
+(def- run-multictx! ((fp int) (tmp str)) -> i64 (!io !ffi)
+  (let ((a (ffi-gpu-create "cuda" 0 2)) (b (ffi-gpu-create "cuda" 0 2)))
+    (if (or (= a 0) (= b 0))
+      (progn
+        (if (not (= a 0)) (ffi-destroy a) nil)
+        (if (not (= b 0)) (ffi-destroy b) nil)
+        (print (cat "[SKIP] two CUDA contexts unavailable: " (last-err)))
+        0)
+      (let ((fa (make-fix! a fp)) (fb (make-fix! b fp))
+            (pa (cat tmp "/mc_a.etbd")) (pb (cat tmp "/mc_b.etbd")))
+        (chk! fp (and (run-fwd-bwd! a fa) (snap! a fa pa 37 64)) "ctx A FWD/BWD/SNAP")
+        (chk! fp (and (run-fwd-bwd! b fb) (snap! b fb pb 37 64)) "ctx B FWD/BWD/SNAP")
+        (expect-err! b fp "B uses A's handles"
+                     (cat "ETBE_DELTA_CKPT_SNAP " pb " 1 0 1 0 "
+                          (str (fx+ (fix-tw fa) 1000003)) " " (str (fx+ (fix-acc fa) 1000003)) " "
+                          (str (fx+ (fix-drows fa) 1000003)) " " (str (fx+ (fix-dcnt fa) 1000003)) " 37 64 0"))
+        (free-fix! b fp fb)
+        (chk! fp (fx= (ffi-destroy b) 0) "destroy non-last ctx B")
+        (chk! fp (car (cmd! a "ETBE_DELTA_CKPT_WAIT")) "A WAIT after B closed")
+        (chk! fp (and (run-fwd-bwd! a fa) (snap! a fa pa 37 64)) "A FWD/BWD/SNAP after B closed")
+        (chk! fp (car (cmd! a "ETBE_DELTA_CKPT_WAIT")) "A second WAIT")
+        (chk! fp (car (cmd! a (cat "ETBE_DELTA_CKPT_APPLY " pa " " (str (fix-tw fa)) " " (str (fix-acc fa))
+                                   " 0 256 0 64 1 1 " (str (fix-dense fa))))) "A APPLY own snapshot")
+        (chk! fp (fx> (file-size-bytes! pb) 80) "B's queued snapshot was drained to disk on close")
+        (free-fix! a fp fa)
+        (chk! fp (fx= (ffi-destroy a) 0) "destroy last ctx A")
+        (let ((fc (fails fp)))
+          (print (cat "[ETBE-MULTICTX] " (if (fx> fc 0) "FAIL" "PASS") " (" (str fc) " failures)"))
+          (if (fx> fc 0) 1 0))))))
+
+;; Builds the 4 C-string command array [fwd, bwd, snap, wait] for one TSan worker in Pure Alien.
+(def- build-tsan-cmds! ((f Fix) (path str)) -> int !ffi
+  (let* ((arr (alloc! 4 8))
+         (c0 (cstr-dup! (cat "ETBE_FWD " (str (fix-tw f)) " " (str (fix-ro f)) " " (str (fix-ix f))
+                             " " (str (fix-bo f)) " 0 " (str (fix-out f)) " 4 1 64 1 0 0")))
+         (c1 (cstr-dup! (cat "ETBE_BWD_UPDATE " (str (fix-tw f)) " " (str (fix-acc f)) " " (str (fix-ro f))
+                             " " (str (fix-ix f)) " " (str (fix-bo f)) " 0 " (str (fix-dout f)) " "
+                             (str (fix-drows f)) " " (str (fix-dcnt f)) " 4 1 64 1 0 0 0 0.05 0.001 0.0001")))
+         (c2 (cstr-dup! (cat "ETBE_DELTA_CKPT_SNAP " path " 1 0 1 0 " (str (fix-tw f)) " " (str (fix-acc f))
+                             " " (str (fix-drows f)) " " (str (fix-dcnt f)) " 37 64 1 " (str (fix-dense f)))))
+         (c3 (cstr-dup! "ETBE_DELTA_CKPT_WAIT")))
+    (ffi-write-u64 arr 0 c0) (ffi-write-u64 arr 8 c1)
+    (ffi-write-u64 arr 16 c2) (ffi-write-u64 arr 24 c3)
+    arr))
+
+;; Releases a 4-element C-string command array built by build-tsan-cmds!.
+(def- free-tsan-cmds! ((arr int)) -> bool !ffi
+  (c-free (ffi-read-u64 arr 0)) (c-free (ffi-read-u64 arr 8))
+  (c-free (ffi-read-u64 arr 16)) (c-free (ffi-read-u64 arr 24))
+  (c-free arr)
+  t)
+
+;; Mode 3: --tsan <tmpdir>.
+(def- run-tsan! ((fp int) (tmp str)) -> i64 (!io !ffi)
+  (let ((c0 (ffi-gpu-create "cuda" 0 2)) (c1 (ffi-gpu-create "cuda" 0 2)))
+    (if (or (= c0 0) (= c1 0))
+      (progn
+        (if (not (= c0 0)) (ffi-destroy c0) nil)
+        (if (not (= c1 0)) (ffi-destroy c1) nil)
+        (print (cat "[SKIP] CUDA contexts unavailable: " (last-err)))
+        0)
+      (let* ((f0 (make-fix! c0 fp)) (f1 (make-fix! c1 fp))
+             (p0 (cat tmp "/tsan_0.etbd")) (p1 (cat tmp "/tsan_1.etbd"))
+             (a0 (build-tsan-cmds! f0 p0)) (a1 (build-tsan-cmds! f1 p1))
+             (errs (etbe-run-threads c0 a0 c1 a1 12)))
+        (free-tsan-cmds! a0) (free-tsan-cmds! a1)
+        (chk! fp (fx= errs 0) "tsan workers had 0 errors")
+        (chk! fp (snap! c0 f0 p0 37 64) "final SNAP 0")
+        (chk! fp (snap! c1 f1 p1 37 64) "final SNAP 1")
+        (free-fix! c0 fp f0) (free-fix! c1 fp f1)
+        (chk! fp (fx= (ffi-destroy c0) 0) "destroy 0 with snapshot in flight")
+        (chk! fp (fx= (ffi-destroy c1) 0) "destroy 1 with snapshot in flight")
+        (let ((fc (fails fp)))
+          (print (cat "[ETBE-TSAN] " (if (fx> fc 0) "FAIL" "PASS") " (" (str fc) " failures)"))
+          (if (fx> fc 0) 1 0))))))
+
+;; CLI dispatch: --hostile|--multictx|--tsan <tmpdir>.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (a1 (if (and (pairp av) (pairp (cdr av))) (car (cdr av)) ""))
+         (a2 (if (and (pairp av) (pairp (cdr av)) (pairp (cdr (cdr av)))) (car (cdr (cdr av))) "")))
+    (if (fx= (len a2) 0)
+      (progn (print-err "Usage: harness --hostile|--multictx|--tsan <tmpdir>") 2)
+      (let* ((fp (alloc! 1 8))
+             (rc (cond
+                   ((equal a1 "--hostile") (run-hostile! fp a2))
+                   ((equal a1 "--multictx") (run-multictx! fp a2))
+                   ((equal a1 "--tsan") (run-tsan! fp a2))
+                   (t (print-err (cat "Unknown mode: " a1)) 2))))
+        (c-free fp)
+        rc))))

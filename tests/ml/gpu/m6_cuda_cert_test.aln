@@ -1743,10 +1743,10 @@
                    (verify-live-silicon-kernels! sess)
                    ;; 2. 5-step MiniGPT AdamW training 100% in VRAM vs PyTorch f32 golden
                    (let* ((loaded (assert-ok "load m4_init.safetensors"
-                                             (ckpt/safetensors-load "tests/ml/fixtures/m4_init.safetensors")))
+                                             (ckpt/safetensors-load "tests/ml/fixtures/golden/m4_init.safetensors")))
                           (init-params (car loaded))
                           (golden (assert-ok "decode m4_golden.json"
-                                             (sjson/decode (read-file "tests/ml/fixtures/m4_golden.json"))))
+                                             (sjson/decode (read-file "tests/ml/fixtures/golden/m4_golden.json"))))
                           (cfg-j (get golden "cfg"))
                           (opt-j (get golden "optim"))
                           (batches (get golden "batches"))

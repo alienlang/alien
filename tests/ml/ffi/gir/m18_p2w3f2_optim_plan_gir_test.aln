@@ -1,0 +1,858 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_p2w3f2_optim_plan_gir_test.aln -- Pure-Alien GIR verification suite for
+;;; Wave P2-W3F-2: ext/ml/kernels/emit_cuda_optim.aln (12 kernels across RT_TRAIN_OPT_MODULE
+;;; and RT_CUDA_OPTIM_PTX) + ext/ml/kernels/emit_plan_ops.aln (alien_topk_f32_radix and
+;;; alien_plan_batch_copy).
+;;;
+;;; Verifies:
+;;;   (1) Purity & caps: --caps none --check-only, <= 1,500 LOC/file, every fn <= 150 LOC,
+;;;       zero capabilities, zero raw PTX string literals, zero inline PTX in retired headers,
+;;;       and manifest retirement of ext/ml/rt_cuda_optim.h and ext/ml/rt_cuda_plan_ops.h.
+;;;   (2) Overlay emission via emit_ml_ptx.aln (--only cuda-optim / --only plan-ops),
+;;;       determinism, verify-cabi-ptx, Oracle 2 (ptx_verify_o2 structure & ISA),
+;;;       exact .shared declarations, 0 .local, 0 bra.uni, and composed 17-entry plan_recsys.
+;;;   (3) Exact 1:1 C-ABI entry names, param counts, ordered param names & types, launch
+;;;       bounds (.maxntid / .reqntid), and critical ISA / NaN-safe predicate parity across
+;;;       all 14 retired kernels.
+;;;   (4) Per-entry bound O(N) HAMT ptxas -v -O3 verifier (<prog> info : prefix + POSIX
+;;;       signal crash detection) with positive and negative self-tests, run live across
+;;;       sm_80, sm_89, and sm_90 on every configured ptxas toolkit (ALIEN_ML_PTXAS_LIST /
+;;;       ALIEN_ML_PTXAS / PTXAS / PATH; [SKIP] if absent).
+
+(import ptx_emit_cabi :as cg)
+(import ml.ptx_verify_o2 :as o2)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (index-entries-go))
+(import ml_ffi_effect_helpers :only (check check-params-order))
+(import ml_ffi_str_pure_helpers :only (contains-any trim-list))
+
+;; Counts non-overlapping occurrences of needle inside hay starting at pos.
+(def- count-sub-go ((hay str) (needle str) (pos i64) (nl i64) (acc i64)) -> i64
+  (let ((hit (string-find hay needle pos)))
+    (if (fx< hit 0) acc (count-sub-go hay needle (fx+ hit nl) nl (fx+ acc 1)))))
+
+;; Returns non-overlapping occurrence count of needle inside hay.
+(def- count-sub ((hay str) (needle str)) -> i64
+  (let ((nl (len needle)))
+    (if (fx<= nl 0) 0 (count-sub-go hay needle 0 nl 0))))
+
+;; Counts physical lines in txt.
+(def- line-count ((txt str)) -> i64
+  (let ((n (len txt)))
+    (if (fx= n 0)
+      0
+      (let ((nl (count-sub txt "\n")))
+        (if (fx= (byte txt (fx- n 1)) 10) nl (fx+ nl 1))))))
+
+;; String-literal-aware Lisp ; line-comment stripper in one O(N) byte pass (tracks quotes & backslash escapes).
+(def- strip-comments-go ((src str) (i i64) (n i64) (in-str bool) (esc bool) (in-cmt bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        (in-cmt
+         (if (fx= b 10)
+           (strip-comments-go src (fx+ i 1) n nil nil nil (strbuf-push-byte! sb 10))
+           (strip-comments-go src (fx+ i 1) n nil nil t sb)))
+        (in-str
+         (cond
+           (esc (strip-comments-go src (fx+ i 1) n t nil nil (strbuf-push-byte! sb b)))
+           ((fx= b 92) (strip-comments-go src (fx+ i 1) n t t nil (strbuf-push-byte! sb b)))
+           ((fx= b 34) (strip-comments-go src (fx+ i 1) n nil nil nil (strbuf-push-byte! sb b)))
+           (t (strip-comments-go src (fx+ i 1) n t nil nil (strbuf-push-byte! sb b)))))
+        ((fx= b 59)
+         (strip-comments-go src (fx+ i 1) n nil nil t sb))
+        ((fx= b 34)
+         (strip-comments-go src (fx+ i 1) n t nil nil (strbuf-push-byte! sb b)))
+        (t
+         (strip-comments-go src (fx+ i 1) n nil nil nil (strbuf-push-byte! sb b)))))))
+
+;; Returns source text with Lisp ; comments stripped outside string literals.
+(def- strip-comments ((src str)) -> str
+  (strip-comments-go src 0 (len src) nil nil nil (strbuf-new (len src))))
+
+;; Self-tests string-literal-aware strip-comments against smuggled PTX after ';' and escaped quotes.
+(def- test-strip-comments-selftest () -> i64 !io
+  (let* ((s1 (strip-comments "(def x \"; .visible .entry smuggled\") ; real comment ld.global\n"))
+         (s2 (strip-comments "(def y \"escaped \\\" ; st.global\")\n"))
+         (f0 (check (and (s/contains s1 ".visible .entry smuggled") (not (s/contains s1 "ld.global")))
+                    "strip-comments must preserve ';' inside strings and strip real comments"))
+         (f1 (check (s/contains s2 "st.global")
+                    "strip-comments must handle escaped quotes before ';' inside strings")))
+    (fx+ f0 f1)))
+
+;; Computes maximum top-level (def / (def- span in physical lines in O(N).
+(def- max-fn-loc-go ((ls (list str)) (line i64) (cur-start i64) (best i64)) -> i64
+  (if (null ls)
+    (if (fx> cur-start 0) (let ((sz (fx- line cur-start))) (if (fx> sz best) sz best)) best)
+    (let* ((tr (s/trim (car ls)))
+           (is-def (or (s/starts-with tr "(def ") (s/starts-with tr "(def- "))))
+      (if is-def
+        (let ((nb (if (fx> cur-start 0)
+                    (let ((sz (fx- line cur-start))) (if (fx> sz best) sz best))
+                    best)))
+          (max-fn-loc-go (cdr ls) (fx+ line 1) line nb))
+        (max-fn-loc-go (cdr ls) (fx+ line 1) cur-start best)))))
+
+;; Returns maximum function LOC in an Alien source file.
+(def- max-fn-loc ((src str)) -> i64
+  (max-fn-loc-go (s/split-lines src) 1 0 0))
+
+;; Audits one Pure-Alien GIR file for --caps none, <= 1500 LOC, fn <= 150 LOC, zero caps, zero raw PTX.
+(def- audit-gir-file ((f str)) -> i64 (!io !fs-ro !exec)
+  (let* ((src (read-file f))
+         (code (strip-comments src))
+         (loc (line-count src))
+         (mfn (max-fn-loc src))
+         (r (sh/exec-timeout 90 nil
+              (list "build/alien" "-O1" "--caps" "none" "--lib-dir" "lib" "--file" f "--check-only") ""))
+         (cap-bad (contains-any code
+                    (list "!io" "!fs" "!net" "!exec" "!ffi" "!try" "!actors" "!jit" "!dyn" "!trace" "extern-c")))
+         (ptx-bad (contains-any code
+                    (list ".visible .entry" "ld.param" "ld.global" "st.global" "setp."
+                          "atom." "red." "shfl." "vote." "bar.sync" ".reg " ".local" "bra.uni")))
+         (f0 (check (fx= (at r 0) 0) (cat "--caps none --check-only failed on " f ": " (at r 2))))
+         (f1 (check (fx<= loc 1500) (cat f " exceeds 1500 LOC: " (str loc))))
+         (f2 (check (fx<= mfn 150) (cat f " has function > 150 LOC: " (str mfn))))
+         (f3 (check (not cap-bad) (cat "capability token found in pure GIR file " f)))
+         (f4 (check (not ptx-bad) (cat "raw PTX literal found in pure GIR file " f))))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4))))))
+
+;; Gate 1: Pure-Alien source audits, retired header checks, and manifest retirement.
+(def- test-gate1-purity-and-manifest () -> i64 (!io !fs-ro !exec)
+  (let* ((f-sc (test-strip-comments-selftest))
+         (f0 (audit-gir-file "ext/ml/kernels/emit_cuda_optim.aln"))
+         (f1 (audit-gir-file "ext/ml/kernels/emit_plan_ops.aln"))
+         (man (read-file "tools/scripts/ptx_retirement_manifest.sexp"))
+         (h-opt (read-file "ext/ml/rt_cuda_optim.h"))
+         (h-pl (read-file "ext/ml/rt_cuda_plan_ops.h"))
+         (f2 (check (not (s/contains man "\"ext/ml/rt_cuda_optim.h\""))
+                    "ext/ml/rt_cuda_optim.h still listed in ptx_retirement_manifest.sexp"))
+         (f3 (check (not (s/contains man "\"ext/ml/rt_cuda_plan_ops.h\""))
+                    "ext/ml/rt_cuda_plan_ops.h still listed in ptx_retirement_manifest.sexp"))
+         (f4 (check (and (s/contains h-opt "#include \"rt_cuda_optim_ptx.h\"")
+                         (not (s/contains h-opt ".visible .entry"))
+                         (not (s/contains h-opt ".version 7.0")))
+                    "ext/ml/rt_cuda_optim.h must include rt_cuda_optim_ptx.h with 0 B inline PTX"))
+         (f5 (check (and (s/contains h-pl "#include \"rt_cuda_plan_ops_ptx.h\"")
+                         (not (s/contains h-pl ".visible .entry"))
+                         (not (s/contains h-pl "#define RT_TK_PTX_HEAD")))
+                    "ext/ml/rt_cuda_plan_ops.h must include rt_cuda_plan_ops_ptx.h with 0 B inline PTX")))
+    (fx+ f-sc (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+
+;; Decodes C string-literal bytes inside src[i..end) into a string in O(N).
+(def- decode-c-lit-loop ((src str) (i i64) (end i64) (in-q bool) (sb !strbuf)) -> str
+  (if (fx>= i end)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        ((not in-q) (decode-c-lit-loop src (fx+ i 1) end (fx= b 34) sb))
+        ((fx= b 34) (decode-c-lit-loop src (fx+ i 1) end nil sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) end))
+         (let ((nx (byte src (fx+ i 1))))
+           (decode-c-lit-loop src (fx+ i 2) end t
+             (strbuf-push-byte! sb (cond ((fx= nx 110) 10) ((fx= nx 116) 9) (t nx))))))
+        (t (decode-c-lit-loop src (fx+ i 1) end t (strbuf-push-byte! sb b)))))))
+
+;; Extracts a static const char <sym>[] = ... ; string literal from a generated overlay header.
+(def- extract-c-array ((hdr str) (sym str)) -> str
+  (let* ((pat (cat "static const char " sym "[] ="))
+         (k0 (string-find hdr pat 0)))
+    (if (fx< k0 0)
+      ""
+      (let* ((eq (string-find hdr "=" k0))
+             (semi (string-find hdr "\";\n" eq)))
+        (if (or (fx< eq 0) (fx< semi 0))
+          ""
+          (decode-c-lit-loop hdr (fx+ eq 1) (fx+ semi 1) nil (strbuf-new (fx- semi eq))))))))
+
+;; Extracts a #define <sym> \ ... macro string literal from a generated overlay header.
+(def- extract-c-macro ((hdr str) (sym str)) -> str
+  (let* ((pat (cat "#define " sym " \\\n"))
+         (k0 (string-find hdr pat 0)))
+    (if (fx< k0 0)
+      ""
+      (let* ((st (fx+ k0 (len pat)))
+             (en (string-find hdr "\\n\"\n" st)))
+        (if (fx< en 0)
+          ""
+          (decode-c-lit-loop hdr st (fx+ en 3) nil (strbuf-new (fx- en st))))))))
+
+;; Builds (ordered-names . entry-map) in O(N) over ptx.
+(def- index-entries ((ptx str)) -> (pair (list str) any)
+  (index-entries-go ptx 0 (len ptx) nil (map)))
+
+;; Checks that every required ISA/shared pattern appears in blk.
+(def- check-patterns ((name str) (blk str) (pats (list str)) (fails i64)) -> i64 !io
+  (if (null pats)
+    fails
+    (let ((f (check (s/contains blk (car pats)) (cat name " missing pattern: " (car pats)))))
+      (check-patterns name blk (cdr pats) (fx+ fails f)))))
+
+;; Checks one entry's exact parameter count, ordered param decls, launch directive, patterns, and 0 .local.
+(def- check-entry ((emap any) (name str) (params (list str)) (dir str) (pats (list str))) -> i64 !io
+  (let* ((raw (get emap name))
+         (blk (if (stringp raw) (str raw) ""))
+         (f0 (check (fx> (len blk) 0) (cat "missing .visible .entry " name)))
+         (brace (string-find blk "{" 0))
+         (hdr (if (fx< brace 0) "" (sub blk 0 brace)))
+         (n-param (count-sub hdr ".param "))
+         (f1 (check (fx= n-param (len params))
+                    (cat name " param count expected " (str (len params)) ", got " (str n-param))))
+         (f2 (check-params-order name hdr params 0))
+         (f3 (if (equal dir "")
+               0
+               (check (s/contains hdr dir) (cat name " missing directive: " dir))))
+         (f4 (check (and (not (s/contains blk ".local")) (not (s/contains blk "bra.uni")))
+                    (cat name " must have 0 .local and 0 bra.uni")))
+         (f5 (check-patterns name blk pats 0)))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+;; Verifies verify-cabi-ptx + Oracle 2 structure & ISA on a standalone PTX module.
+(def- check-module-o2 ((label str) (ptx str) (want-n i64)) -> i64 !io
+  (let* ((vr (cg/verify-cabi-ptx ptx))
+         (o2s (o2/verify-lowered-ptx-structure ptx))
+         (o2i (o2/verify-lowered-ptx-isa ptx))
+         (f0 (check (and (eq (car vr) 'ok) (fx= (cdr vr) want-n))
+                    (cat label " verify-cabi-ptx expected " (str want-n) ", got: " (str (cdr vr)))))
+         (f1 (check (eq (car o2s) 'ok) (cat label " O2 structure failed: " (str (cdr o2s)))))
+         (f2 (check (eq (car o2i) 'ok) (cat label " O2 ISA failed: " (str (cdr o2i)))))
+         (f3 (check (and (not (s/contains ptx ".local")) (not (s/contains ptx "bra.uni")))
+                    (cat label " has forbidden .local or bra.uni"))))
+    (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+
+;; Parses one trimmed PTX line into (op arg0 arg1 ...) or (line) when no operands exist.
+(def- parse-ptx-insn ((line str)) -> (list str)
+  (let* ((tr (s/trim line))
+         (body (if (s/ends-with tr ";") (s/trim (sub tr 0 (fx- (len tr) 1))) tr))
+         (sp (bytes-find-byte-in body 0 (len body) 32)))
+    (if (fx<= sp 0)
+      (list body)
+      (let* ((op (sub body 0 sp))
+             (rest (s/trim (sub body (fx+ sp 1) (len body)))))
+        (cons op (trim-list (s/split-str rest ",") nil))))))
+
+;; Converts non-empty PTX lines into parsed instruction token lists in ONE O(N) pass.
+(def- parse-ptx-insns-go ((ls (list str)) (acc (list (list str)))) -> (list (list str))
+  (if (null ls)
+    (reverse acc)
+    (let ((tr (s/trim (car ls))))
+      (if (fx= (len tr) 0)
+        (parse-ptx-insns-go (cdr ls) acc)
+        (parse-ptx-insns-go (cdr ls) (cons (parse-ptx-insn tr) acc))))))
+
+;; Extracts (decay-reg . step-reg) from alien_train_span_adamw parsed instructions in O(N).
+(def- find-adamw-regs-go ((xs (list (list str))) (decay str) (state str) (step str)) -> (pair str str)
+  (if (null xs)
+    (cons decay step)
+    (let* ((c0 (car xs))
+           (r1 (cdr xs))
+           (op0 (car c0)))
+      (cond
+        ((and (equal op0 "ld.param.f32") (fx= (length c0) 3) (equal (nth 2 c0) "[p_decay]"))
+         (find-adamw-regs-go r1 (nth 1 c0) state step))
+        ((and (equal op0 "ld.param.u64") (fx= (length c0) 3) (equal (nth 2 c0) "[p_state]"))
+         (find-adamw-regs-go r1 decay (nth 1 c0) step))
+        ((and (fx> (len state) 0) (equal op0 "add.u64") (fx= (length c0) 4)
+              (equal (nth 2 c0) state) (equal (nth 3 c0) "8") (not (null r1)))
+         (let* ((c1 (car r1))
+                (r2 (cdr r1))
+                (addr-tok (cat "[" (nth 1 c0) "]")))
+           (if (and (equal (car c1) "ld.global.f32") (fx= (length c1) 3) (equal (nth 2 c1) addr-tok))
+             (let* ((ld-dst (nth 1 c1))
+                    (sreg (if (and (not (null r2))
+                                   (equal (car (car r2)) "mov.f32")
+                                   (fx= (length (car r2)) 3)
+                                   (equal (nth 2 (car r2)) ld-dst))
+                            (nth 1 (car r2))
+                            ld-dst)))
+               (find-adamw-regs-go r1 decay state sreg))
+             (find-adamw-regs-go r1 decay state step))))
+        (t (find-adamw-regs-go r1 decay state step))))))
+
+;; Checks that a div.rn.f32 instruction has non-empty dst and distinct, non-empty numerator/denominator operands.
+(def- div-rn-ok? ((d (list str))) -> bool
+  (and (fx= (length d) 4)
+       (equal (car d) "div.rn.f32")
+       (fx> (len (nth 1 d)) 0)
+       (fx> (len (nth 2 d)) 0)
+       (fx> (len (nth 3 d)) 0)
+       (not (equal (nth 2 d) (nth 3 d)))))
+
+;; Checks that up-reg was computed right before neg.f32 by div.rn.f32(q, num, den) [num != den] -> mul.rn.f32(step-reg, q) [-> mov.f32].
+(def- up-producer-ok? ((p3 (list str)) (p2 (list str)) (p1 (list str)) (step-reg str) (up-reg str)) -> bool
+  (let ((ok-mov (and (div-rn-ok? p3)
+                     (fx= (length p2) 4) (equal (car p2) "mul.rn.f32")
+                     (equal (nth 2 p2) step-reg) (equal (nth 3 p2) (nth 1 p3))
+                     (fx= (length p1) 3) (equal (car p1) "mov.f32")
+                     (equal (nth 1 p1) up-reg) (equal (nth 2 p1) (nth 1 p2))))
+        (ok-dir (and (div-rn-ok? p2)
+                     (fx= (length p1) 4) (equal (car p1) "mul.rn.f32")
+                     (equal (nth 1 p1) up-reg) (equal (nth 2 p1) step-reg)
+                     (equal (nth 3 p1) (nth 1 p2)))))
+    (or ok-mov ok-dir)))
+
+;; Walks parsed instructions in O(N), pinning every neg.f32(up) -> fma.rn.f32(%ra_rp_N, decay, neg_dst) -> mov %ra_rp_N.
+(def- match-adamw-fma-go ((xs (list (list str))) (p3 (list str)) (p2 (list str)) (p1 (list str))
+                          (decay-reg str) (step-reg str) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let* ((cur (car xs))
+           (r1 (cdr xs)))
+      (if (and (equal (car cur) "neg.f32") (fx= (length cur) 3))
+        (let* ((neg-dst (nth 1 cur))
+               (neg-src (nth 2 cur))
+               (ok-up (up-producer-ok? p3 p2 p1 step-reg neg-src))
+               (rp (if (and ok-up (not (null r1)) (not (null (cdr r1))))
+                     (let ((n1 (car r1)) (n2 (car (cdr r1))))
+                       (if (and (equal (car n1) "fma.rn.f32") (fx= (length n1) 5)
+                                (equal (nth 3 n1) decay-reg) (equal (nth 4 n1) neg-dst)
+                                (equal (car n2) "mov.f32") (fx= (length n2) 3)
+                                (equal (nth 1 n2) (nth 2 n1)) (equal (nth 2 n2) (nth 1 n1)))
+                         (nth 2 n1)
+                         "BAD"))
+                     "BAD")))
+          (match-adamw-fma-go r1 p2 p1 cur decay-reg step-reg (cons rp acc)))
+        (match-adamw-fma-go r1 p2 p1 cur decay-reg step-reg acc)))))
+
+;; Verifies alien_train_span_adamw chains div.rn.f32(q, num, den) [num != den] -> mul.rn.f32(step_sz, q) [-> mov.f32] -> neg.f32(up) -> fma.rn.f32(rp_N, decay, -up) -> rp_N for N=0..3.
+(def- verify-adamw-fma-chain ((blk str)) -> bool
+  (let* ((insns (parse-ptx-insns-go (s/split-lines blk) nil))
+         (regs (find-adamw-regs-go insns "" "" ""))
+         (decay-reg (car regs))
+         (step-reg (cdr regs))
+         (lanes (match-adamw-fma-go insns nil nil nil decay-reg step-reg nil)))
+    (and (fx> (len decay-reg) 0)
+         (fx> (len step-reg) 0)
+         (fx= (count-sub blk "neg.f32 ") 4)
+         (fx= (count-sub blk "fma.rn.f32 ") 12)
+         (equal lanes '("%ra_rp_0" "%ra_rp_1" "%ra_rp_2" "%ra_rp_3")))))
+
+;; Mutates the first instruction matching prefix up to ';' with repl for non-vacuous negative mutant testing.
+(def- mutate-first-stmt ((blk str) (prefix str) (repl str)) -> str
+  (let ((k (string-find blk prefix 0)))
+    (if (fx< k 0)
+      ""
+      (let ((e (string-find blk ";" k)))
+        (if (fx< e 0) "" (cat (sub blk 0 k) repl (sub blk e (len blk))))))))
+
+;; Bitwise FMA regression witness for alien_train_span_adamw:
+;;   (1) Verifies all 4 lanes in emitted alien_train_span_adamw PTX chain div.rn.f32(q, num, den)
+;;       (distinct non-empty num != den) -> mul.rn.f32(step_sz, q) [-> mov.f32] -> neg.f32(up) ->
+;;       fma.rn.f32(%ra_rp_N, decay, -up) -> %ra_rp_N (matching baseline FFMA, rejecting -gs,
+;;       degenerate div, and wrong-addend mutants).
+;;   (2) Executes the exact fused GIR (c-fma p decay (c-unop neg up)) vs unfused (c-sub (c-mul p decay) up)
+;;       via ml.ptx_interp on p=0x3f800001, decay=0x3f7fffff, up=1.0f -> 0x337ffffe vs 0x00000000.
+(def- test-span-adamw-fma-bitwise ((adamw-blk str)) -> i64 !io
+  (let* ((mk-k (lambda ((nm str) (fused bool))
+                 (let ((p (cg/c-var 'f32 "p")) (dec (cg/c-var 'f32 "dec")) (up (cg/c-var 'f32 "up")))
+                   (cg/make-cabikernel nm
+                     (list (cg/cparam-ptr "out_ptr") (cg/cparam-scalar "out_len" 'u64)
+                           (cg/cparam-scalar "p" 'f32) (cg/cparam-scalar "dec" 'f32)
+                           (cg/cparam-scalar "up" 'f32))
+                     1 nil nil
+                     (list (cg/c-st 'global 'u32 (cg/c-var 'u64 "out_ptr")
+                             (cg/c-bitcast 'u32 'f32
+                               (if fused
+                                 (cg/c-fma 'f32 p dec (cg/c-unop 'f32 'neg up))
+                                 (cg/c-binop 'f32 'sub (cg/c-binop 'f32 'mul p dec) up)))))))))
+         (r-f (cg/emit-cabi-module 'sm_80 (list (funcall mk-k "fma_w" t))))
+         (r-u (cg/emit-cabi-module 'sm_80 (list (funcall mk-k "mulsub_w" nil))))
+         (p-val (f32-bits->f64 1065353217))
+         (d-val (f32-bits->f64 1065353215))
+         (u-val (f32-bits->f64 1065353216))
+         (run1 (lambda ((ptx str))
+                 (let* ((args (list (sim/sim-arg-slice 'i32 (sim/buf-i32-make 1 0))
+                                    (sim/sim-arg-scalar 'f32 p-val)
+                                    (sim/sim-arg-scalar 'f32 d-val)
+                                    (sim/sim-arg-scalar 'f32 u-val)))
+                        (res (pi/ptx-launch ptx '(1 1 1) '(1 1 1) args 1000)))
+                   (if (eq (car res) 'ok)
+                     (sim/buf-i32-ref (map-get (nth 1 (cdr res)) "out") 0)
+                     -1))))
+         (bf (if (eq (car r-f) 'ok) (funcall run1 (str (cdr r-f))) -1))
+         (bu (if (eq (car r-u) 'ok) (funcall run1 (str (cdr r-u))) -1))
+         (mut-gs (mutate-first-stmt adamw-blk "neg.f32 " "neg.f32 %tf0, %vf_mut_gs"))
+         (mut-fma (mutate-first-stmt adamw-blk "fma.rn.f32 %tf1, %ra_rp_0," "fma.rn.f32 %tf1, %ra_rp_0, %vf0, %vf_mut_gs"))
+         (f0 (check (fx= bf 864026622)
+                    (cat "fused fma.rn.f32(0x3f800001, 0x3f7fffff, -1.0f) expected 0x337ffffe (864026622), got " (str bf))))
+         (f1 (check (fx= bu 0)
+                    (cat "unfused mul.rn+sub.rn witness expected 0x00000000, got " (str bu))))
+         (f2 (check (verify-adamw-fma-chain adamw-blk)
+                    "alien_train_span_adamw must chain div.rn->mul.rn(step,q)[->mov]->neg(up)->fma(%ra_rp_N,decay,-up)->%ra_rp_N for N=0..3"))
+         (f3 (check (and (fx> (len mut-gs) 0) (not (equal mut-gs adamw-blk))
+                         (not (verify-adamw-fma-chain mut-gs)))
+                    "FMA structural pin must reject -gs mutant where neg.f32 reads a non-up register"))
+         (f4 (check (and (fx> (len mut-fma) 0) (not (equal mut-fma adamw-blk))
+                         (not (verify-adamw-fma-chain mut-fma)))
+                    "FMA structural pin must reject mutant where fma.rn.f32 addend is not neg.f32 dest"))
+         (f5 (check (and (not (div-rn-ok? '("div.rn.f32" "%tf0" "%vf13" "%vf13")))
+                         (not (div-rn-ok? '("div.rn.f32" "%tf0" "" "%vf16"))))
+                    "div.rn.f32 operand pin must reject equal or empty numerator/denominator")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5)))))))
+
+;; Gate 2a: Exact C-ABI & ISA parity on all 6 RT_TRAIN_OPT_MODULE kernels.
+(def- verify-train-opt-abi ((emap any)) -> i64 !io
+  (let* ((f0 (check-entry emap "alien_train_span_adamw"
+               (list ".param .u64 p_spans" ".param .u32 p_n" ".param .u64 p_state"
+                     ".param .f32 p_decay" ".param .f32 p_omb1" ".param .f32 p_b2"
+                     ".param .f32 p_omb2" ".param .f32 p_eps" ".param .f32 p_max_norm")
+               ".maxntid 256, 1, 1"
+               (list "min.NaN.f32" "0f358637BD" "ld.global.cs.v4.f32" "st.global.cs.v4.f32"
+                     "cvt.rn.bf16x2.f32" "div.u32" "neg.f32" "fma.rn.f32")))
+         (ab (let ((raw (get emap "alien_train_span_adamw"))) (if (stringp raw) (str raw) "")))
+         (f-fma (test-span-adamw-fma-bitwise ab))
+         (f1 (check-entry emap "alien_train_span_sumsq"
+               (list ".param .u64 p_spans" ".param .u32 p_n" ".param .u64 p_state")
+               ".maxntid 256, 1, 1"
+               (list ".shared .align 4 .b8 s_part[32];" "shfl.sync.down.b32"
+                     "bar.sync 0;" "atom.global.add.f32")))
+         (f2 (check-entry emap "alien_train_embed_clear"
+               (list ".param .u64 p_prev" ".param .u64 p_grad" ".param .u64 p_mask"
+                     ".param .u32 p_m" ".param .u32 p_d" ".param .u32 p_v")
+               ".maxntid 256, 1, 1"
+               (list "st.global.cs.v4.f32" "red.global.and.b32")))
+         (f3 (check-entry emap "alien_train_embed_scatter"
+               (list ".param .u64 p_dout" ".param .u64 p_ids" ".param .u64 p_prev"
+                     ".param .u64 p_grad" ".param .u64 p_mask"
+                     ".param .u32 p_m" ".param .u32 p_d" ".param .u32 p_v")
+               ".maxntid 256, 1, 1"
+               (list "atom.global.add.f32" "red.global.or.b32")))
+         (f4 (check-entry emap "alien_train_embed_sumsq"
+               (list ".param .u64 p_grad" ".param .u64 p_ids"
+                     ".param .u32 p_m" ".param .u32 p_d" ".param .u32 p_v" ".param .u64 p_state")
+               ".maxntid 256, 1, 1"
+               (list ".shared .align 4 .b8 s_part[32];" ".shared .align 4 .b8 s_dup[64];"
+                     "vote.sync.any.pred" "shfl.sync.down.b32" "atom.global.add.f32")))
+         (f5 (check-entry emap "alien_train_splitk_reduce"
+               (list ".param .u64 p_parts" ".param .u32 p_nsplit" ".param .u64 p_n"
+                     ".param .u64 p_out" ".param .u32 p_out_bf16")
+               ".maxntid 256, 1, 1"
+               (list "ld.global.cs.v4.f32" "st.global.cs.v4.f32" "cvt.rn.bf16x2.f32" "st.global.cs.v2.u32"))))
+    (fx+ f-fma (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+
+;; Gate 2b: Exact C-ABI & ISA parity on all 6 RT_CUDA_OPTIM_PTX kernels.
+(def- verify-cuda-optim-abi ((emap any)) -> i64 !io
+  (let* ((gn-params (list ".param .u64 p_blk" ".param .u64 p_tens" ".param .u64 p_chunk"
+                          ".param .u64 p_state" ".param .u32 p_nblocks" ".param .u32 p_gword"
+                          ".param .f32 p_max_norm" ".param .u32 p_flags" ".param .u64 p_part"))
+         (ad-params (list ".param .u64 p_blk" ".param .u64 p_tens" ".param .u64 p_chunk"
+                          ".param .u64 p_state" ".param .u32 p_nblocks" ".param .u32 p_flags"
+                          ".param .f64 p_lr" ".param .f64 p_beta1" ".param .f64 p_beta2"
+                          ".param .f64 p_eps" ".param .f64 p_wd"))
+         (f0 (check-entry emap "alien_optim_gnorm_f32" gn-params ".maxntid 256, 1, 1"
+               (list ".shared .align 8 .b8 s_red[64];" ".shared .align 4 .b8 s_inf[32];"
+                     ".shared .align 4 .b8 s_last[4];" "setp.geu.f32" "min.NaN.f32"
+                     "rcp.rn.f32" "rcp.rn.f64" "sqrt.rn.f64" "fma.rn.f64" "membar.gl;"
+                     "atom.global.exch.b32" "red.global.or.b32" "shfl.sync.down.b32")))
+         (f1 (check-entry emap "alien_optim_gnorm_bf16" gn-params ".maxntid 256, 1, 1"
+               (list ".shared .align 8 .b8 s_red[64];" "ld.global.nc.v2.u32" "ld.global.nc.u16"
+                     "setp.geu.f32" "min.NaN.f32" "atom.global.exch.b32" "membar.gl;")))
+         (f2 (check-entry emap "alien_optim_adamw_f32" ad-params ".maxntid 256, 1, 1"
+               (list "setp.ne.f32" "rcp.rn.f64" "sqrt.rn.f64" "fma.rn.f32" "div.rn.f32"
+                     "sqrt.rn.f32" "membar.gl;" "atom.global.add.u32" "ld.global.cg.")))
+         (f3 (check-entry emap "alien_optim_adamw_amp_bf16" ad-params ".maxntid 256, 1, 1"
+               (list "setp.ne.f32" "cvt.rn.bf16x2.f32" "cvt.rn.bf16.f32" "st.global.v2.u32"
+                     "st.global.u16" "membar.gl;" "atom.global.add.u32")))
+         (f4 (check-entry emap "alien_optim_sgd_f32"
+               (list ".param .u64 p_blk" ".param .u64 p_tens" ".param .u64 p_chunk"
+                     ".param .u64 p_state" ".param .u32 p_nblocks" ".param .u32 p_flags"
+                     ".param .f64 p_lr" ".param .f64 p_mom" ".param .f64 p_damp" ".param .f64 p_wd")
+               ".maxntid 256, 1, 1"
+               (list "setp.ne.f32" "fma.rn.f32" "membar.gl;" "atom.global.add.u32")))
+         (f-ord (check (and (not (s/contains (str (get emap "alien_optim_adamw_f32")) "setp.neu.f32"))
+                            (not (s/contains (str (get emap "alien_optim_adamw_amp_bf16")) "setp.neu.f32"))
+                            (not (s/contains (str (get emap "alien_optim_sgd_f32")) "setp.neu.f32")))
+                       "found_inf comparison must use ordered setp.ne.f32 (never unordered setp.neu.f32)"))
+         (f5 (check-entry emap "alien_optim_zero"
+               (list ".param .u64 p_blk" ".param .u64 p_tens" ".param .u64 p_chunk"
+                     ".param .u32 p_word" ".param .u32 p_esize")
+               ".maxntid 256, 1, 1"
+               (list "st.global.v4.u32" "st.global.v2.u32" "st.global.u16" "st.global.u32"))))
+    (fx+ f-ord (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 f5))))))))
+
+;; Gate 2c: Exact C-ABI & ISA parity on alien_topk_f32_radix and alien_plan_batch_copy.
+(def- verify-plan-ops-new-abi ((topk-map any) (bcopy-map any)) -> i64 !io
+  (let* ((f0 (check-entry topk-map "alien_topk_f32_radix"
+               (list ".param .u64 p_x" ".param .u64 p_vals" ".param .u64 p_idx"
+                     ".param .u32 p_N" ".param .u32 p_K" ".param .u32 p_S")
+               ".reqntid 1024, 1, 1"
+               (list ".shared .align 16 .b8 tk_cand[32768];"
+                     ".shared .align 16 .b8 tk_hist[1024];"
+                     ".shared .align 16 .b8 tk_wsum[256];"
+                     ".shared .align 16 .b8 tk_state[16];"
+                     "red.shared.add.u32" "atom.shared.add.u32" "vote.sync.ballot.b32"
+                     "shfl.sync.up.b32" "shfl.sync.idx.b32" "popc.b32" "clz.b32" "bar.sync 0;")))
+         (f1 (check-entry bcopy-map "alien_plan_batch_copy"
+               (list ".param .align 8 .b8 p_tab[3072]" ".param .u32 p_n")
+               ""
+               (list "mov.u64 " ", p_tab;" "ld.param.u64 " "ld.global.nc.v4.u32" "st.global.v4.u32"
+                     "ld.global.nc.u8" "st.global.u8"))))
+    (fx+ f0 f1)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: Per-entry bound O(N) HAMT ptxas -v -O3 parser + POSIX signal check
+;; ---------------------------------------------------------------------------
+
+;; Skips ASCII spaces/tabs starting at i in s.
+(def- skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+    (skip-ws s (fx+ i 1) n)
+    i))
+
+;; Parses "<prog> info    : <rest>" prefix strictly matching prog basename; returns rest or nil.
+(def- parse-prog-info-line ((prog str) (line str)) -> (? str)
+  (let* ((pl (len prog))
+         (n (len line)))
+    (if (or (fx<= pl 0) (not (s/starts-with line prog)) (fx>= pl n))
+      nil
+      (let ((b0 (byte line pl)))
+        (if (not (or (fx= b0 32) (fx= b0 9)))
+          nil
+          (let ((i1 (skip-ws line pl n)))
+            (if (not (s/starts-with (sub line i1 n) "info"))
+              nil
+              (let ((i2 (skip-ws line (fx+ i1 4) n)))
+                (if (or (fx>= i2 n) (not (fx= (byte line i2) 58)))
+                  nil
+                  (s/trim (sub line (fx+ i2 1) n)))))))))))
+
+;; Checks whether rc indicates a POSIX signal crash (< 0 or > 128), returning signal number or 0.
+(def- posix-crash-sig ((rc i64)) -> i64
+  (cond
+    ((fx< rc 0) (fx- 0 rc))
+    ((fx> rc 128) (fx- rc 128))
+    (t 0)))
+
+;; Single O(N) linear pass over ptxas -v output lines binding each entry into HAMT seen.
+;; Returns (cons ok-p msg-or-seen).
+(def- parse-ptxas-log-go ((prog str) (ls (list str)) (cur str) (seen any)) -> (pair bool any)
+  (if (null ls)
+    (if (fx> (len cur) 0)
+      (cons nil (cat "truncated ptxas output: missing stack/spill line for entry " cur))
+      (cons t seen))
+    (let* ((ln (car ls))
+           (tr (s/trim ln))
+           (lo (string-downcase tr)))
+      (cond
+        ((or (s/contains lo "warning") (s/contains lo "error"))
+         (cons nil (cat "ptxas emitted warning/error: " tr)))
+        (t
+         (let ((irest (parse-prog-info-line prog ln)))
+           (cond
+             ((and (stringp irest) (s/starts-with (str irest) "Function properties for "))
+              (if (fx> (len cur) 0)
+                (cons nil (cat "missing stack/spill line before next entry after " cur))
+                (let ((en (s/trim (sub (str irest) 24 (len (str irest))))))
+                  (if (or (fx= (len en) 0) (has seen en))
+                    (cons nil (cat "empty or duplicate ptxas entry: " en))
+                    (parse-ptxas-log-go prog (cdr ls) en seen)))))
+             ((s/contains tr "bytes stack frame,")
+              (cond
+                ((fx= (len cur) 0)
+                 (cons nil (cat "orphan stack/spill line without <prog> info header: " tr)))
+                ((equal tr "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+                 (parse-ptxas-log-go prog (cdr ls) "" (put seen cur t)))
+                (t (cons nil (cat "non-zero stack/spill on " cur ": " tr)))))
+             (t (parse-ptxas-log-go prog (cdr ls) cur seen)))))))))
+
+;; Verifies every name in want exists in HAMT seen with value t.
+(def- all-entries-seen? ((want (list str)) (seen any)) -> (pair bool str)
+  (cond
+    ((null want) (cons t ""))
+    ((not (eq (get seen (car want)) t))
+     (cons nil (cat "expected entry missing from ptxas HAMT: " (car want))))
+    (t (all-entries-seen? (cdr want) seen))))
+
+;; Computes expected ptxas diagnostic prog prefix: basename truncated at the first '.'.
+(def- ptxas-diag-prog ((path str)) -> str
+  (let* ((base (sh/basename path))
+         (dot (bytes-find-byte-in base 0 (len base) 46)))
+    (if (fx> dot 0) (sub base 0 dot) base)))
+
+;; Full per-entry bound O(N) HAMT ptxas -v -O3 verifier (rc + POSIX signal + prefix + exact entry set).
+(def- verify-ptxas-result ((prog str) (rc i64) (log str) (want (list str))) -> (pair bool str)
+  (let ((sig (posix-crash-sig rc)))
+    (cond
+      ((fx> sig 0) (cons nil (cat prog " crashed with POSIX signal " (str sig) " (rc=" (str rc) ")")))
+      ((not (fx= rc 0)) (cons nil (cat prog " exited non-zero rc=" (str rc))))
+      (t
+       (let ((pr (parse-ptxas-log-go prog (s/split-lines log) "" (map))))
+         (if (not (car pr))
+           (cons nil (str (cdr pr)))
+           (let* ((seen (cdr pr))
+                  (nw (length want))
+                  (ns (len seen)))
+             (if (not (fx= ns nw))
+               (cons nil (cat "entry count mismatch: saw " (str ns) ", expected " (str nw)))
+               (all-entries-seen? want seen)))))))))
+
+;; Positive and negative self-tests for the O(N) HAMT ptxas -v -O3 verifier and POSIX signal detector.
+(def- test-ptxas-verifier-selftest () -> i64 (!io !fs-ro !exec !try)
+  (let* ((ok-log (cat "ptxas info    : 0 bytes gmem\n"
+                      "ptxas info    : Function properties for alpha\n"
+                      "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                      "ptxas info    : Function properties for beta\n"
+                      "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+         (ok-custom (cat "ptxas-13 info    : Function properties for alpha\n"
+                         "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+         (bad-dot (cat "ptxas-13.5 info    : Function properties for alpha\n"
+                       "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+         (bad-stack (cat "ptxas info    : Function properties for alpha\n"
+                         "    80 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+         (bad-spill (cat "ptxas info    : Function properties for alpha\n"
+                         "    0 bytes stack frame, 4 bytes spill stores, 0 bytes spill loads\n"))
+         (bad-prog (cat "evil info    : Function properties for alpha\n"
+                        "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+         (bad-warn (cat ok-log "ptxas warning : test warning\n"))
+         (bad-orphan "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n")
+         (p13 (ptxas-diag-prog "/opt/cuda/bin/ptxas-13.5"))
+         (f0 (check (car (verify-ptxas-result "ptxas" 0 ok-log '("alpha" "beta"))) "selftest pos 2-entry"))
+         (f1 (check (and (equal p13 "ptxas-13")
+                         (car (verify-ptxas-result p13 0 ok-custom '("alpha")))
+                         (not (car (verify-ptxas-result p13 0 bad-dot '("alpha")))))
+                    "selftest dot-truncated ptxas-13.5 -> ptxas-13"))
+         (f2 (check (not (car (verify-ptxas-result "ptxas" 0 bad-stack '("alpha")))) "selftest neg stack"))
+         (f3 (check (not (car (verify-ptxas-result "ptxas" 0 bad-spill '("alpha")))) "selftest neg spill"))
+         (f4 (check (not (car (verify-ptxas-result "ptxas" 0 ok-log '("alpha" "beta" "gamma")))) "selftest neg missing"))
+         (f5 (check (not (car (verify-ptxas-result "ptxas" 0 ok-log '("alpha")))) "selftest neg extra"))
+         (f6 (check (not (car (verify-ptxas-result "ptxas" 0 bad-prog '("alpha")))) "selftest neg spoofed prog"))
+         (f7 (check (not (car (verify-ptxas-result "ptxas" 0 bad-warn '("alpha" "beta")))) "selftest neg warning"))
+         (f8 (check (not (car (verify-ptxas-result "ptxas" 0 bad-orphan '("alpha")))) "selftest neg orphan"))
+         (r-sig1 (verify-ptxas-result "ptxas" 139 ok-log '("alpha" "beta")))
+         (r-sig2 (verify-ptxas-result "ptxas" -11 ok-log '("alpha" "beta")))
+         (f9 (check (and (not (car r-sig1)) (s/contains (cdr r-sig1) "signal 11")) "selftest neg SIGSEGV 139"))
+         (f10 (check (and (not (car r-sig2)) (s/contains (cdr r-sig2) "signal 11")) "selftest neg SIGSEGV -11"))
+         (f11 (check (and (eq (car (parse-ptxas-list-strict "/nonexistent_ptxas_xyz")) 'err)
+                          (eq (car (parse-ptxas-list-strict "")) 'err)
+                          (eq (car (parse-ptxas-list-strict ":")) 'err)
+                          (eq (car (parse-ptxas-list-strict "/bin/sh:")) 'err))
+                     "selftest fail-closed ALIEN_ML_PTXAS_LIST parser"))
+         (f12 (check (and (eq (car (resolve-ptxas-bins "" nil nil nil "/bin/sh")) 'err)
+                          (eq (car (resolve-ptxas-bins "" "/bin/sh" nil nil nil)) 'err)
+                          (eq (car (resolve-ptxas-bins nil "" nil nil "/bin/sh")) 'err)
+                          (eq (car (resolve-ptxas-bins nil "" "/bin/sh" nil nil)) 'err)
+                          (eq (car (resolve-ptxas-bins nil nil "" nil "/bin/sh")) 'err)
+                          (eq (car (resolve-ptxas-bins nil nil "" "/bin/sh" nil)) 'err)
+                          (eq (car (resolve-ptxas-bins nil nil nil "" "/bin/sh")) 'err)
+                          (eq (car (resolve-ptxas-bins nil nil nil nil nil)) 'skip)
+                          (eq (car (resolve-ptxas-bins nil nil nil nil "/bin/sh")) 'ok))
+                     "selftest fail-closed empty vs unset ptxas env overrides"))
+         (r-prec (resolve-ptxas-bins "/bin/sh:/bin/sh" "/bin/sh" nil nil nil))
+         (f13 (check (and (eq (car (resolve-ptxas-bins "/bin/sh" nil nil "" nil)) 'err)
+                          (eq (car (resolve-ptxas-bins "/bin/sh" nil nil "/nonexistent_ptxas_xyz" nil)) 'err)
+                          (eq (car (resolve-ptxas-bins "/bin/sh" nil nil "/tmp" nil)) 'err)
+                          (eq (car (resolve-ptxas-bins "/bin/sh" "" nil nil nil)) 'err)
+                          (eq (car (resolve-ptxas-bins "/bin/sh" nil "/nonexistent_ptxas_xyz" nil nil)) 'err)
+                          (eq (car (resolve-ptxas-bins nil "/bin/sh" nil "" nil)) 'err)
+                          (eq (car (resolve-ptxas-bins nil nil "/bin/sh" "/nonexistent_ptxas_xyz" nil)) 'err)
+                          (eq (car r-prec) 'ok)
+                          (equal (cdr r-prec) '("/bin/sh" "/bin/sh")))
+                     "selftest valid higher-precedence override must not mask empty/broken lower override")))
+    (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 f13)))))))))))))))
+
+;; Checks that p is an existing regular file executable by the current effective user via
+;; faccessat2(AT_FDCWD, p, X_OK, AT_EACCESS), falling back to /bin/sh -c '[ -f "$1" ] && [ -x "$1" ]' on -1.
+(def- user-exec-p ((p str)) -> bool (!fs-ro !exec !try)
+  (let ((rf (xa-try (lambda () -> bool (sh/file-p p)))))
+    (if (not (and (eq (at rf 0) 'ok) (at rf 1)))
+      nil
+      (let ((ra (xa-try (lambda () -> i64 (sys-eaccess-x-status p)))))
+        (cond
+          ((not (eq (at ra 0) 'ok)) nil)
+          ((fx= (at ra 1) 1) t)
+          ((fx= (at ra 1) 0) nil)
+          (t (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "[ -f \"$1\" ] && [ -x \"$1\" ]" "_" p) "") 0) 0)))))))
+
+;; Strictly splits colon-separated ptxas paths, failing closed on any empty or non-executable entry.
+(def- parse-ptxas-list-go ((raw str) (i i64) (n i64) (acc (list str))) -> (pair sym any) (!fs-ro !exec !try)
+  (let* ((col (bytes-find-byte-in raw i n 58))
+         (end (if (fx< col 0) n col))
+         (seg (s/trim (sub raw i end))))
+    (cond
+      ((fx= (len seg) 0)
+       (cons 'err "ALIEN_ML_PTXAS_LIST contains an empty path segment"))
+      ((not (user-exec-p seg))
+       (cons 'err (cat "ALIEN_ML_PTXAS_LIST entry is missing or not executable: " seg)))
+      ((fx< col 0)
+       (cons 'ok (reverse (cons seg acc))))
+      (t
+       (parse-ptxas-list-go raw (fx+ col 1) n (cons seg acc))))))
+
+;; Parses ALIEN_ML_PTXAS_LIST strictly (returns (ok . bins) or (err . msg)).
+(def- parse-ptxas-list-strict ((raw str)) -> (pair sym any) (!fs-ro !exec !try)
+  (if (fx= (len (s/trim raw)) 0)
+    (cons 'err "ALIEN_ML_PTXAS_LIST is empty")
+    (parse-ptxas-list-go raw 0 (len raw) nil)))
+
+;; Validates one explicitly set single-binary ptxas env override, failing closed on "" or non-executable paths.
+(def- check-ptxas-env-bin ((name str) (v str)) -> (pair sym any) (!fs-ro !exec !try)
+  (cond
+    ((equal v "") (cons 'err (cat name " is explicitly set to empty string")))
+    ((user-exec-p v) (cons 'ok (list v)))
+    (t (cons 'err (cat name " is not executable: " v)))))
+
+;; Resolves ptxas binaries from explicit env overrides (nil = unset, string = explicitly set) or PATH.
+;; Validates every explicitly set override first (failing closed on empty or non-executable paths)
+;; before selecting the highest-precedence one; reserves (skip . nil) for unset env + absent PATH.
+(def- resolve-ptxas-bins ((lst (? str)) (e1 (? str)) (e2 (? str)) (e3 (? str)) (wp (? str))) -> (pair sym any) (!fs-ro !exec !try)
+  (let* ((r0 (if (null lst) (cons 'unset nil) (parse-ptxas-list-strict (str lst))))
+         (r1 (if (null e1) (cons 'unset nil) (check-ptxas-env-bin "ALIEN_ML_PTXAS" (str e1))))
+         (r2 (if (null e2) (cons 'unset nil) (check-ptxas-env-bin "PTXAS_BIN" (str e2))))
+         (r3 (if (null e3) (cons 'unset nil) (check-ptxas-env-bin "PTXAS" (str e3)))))
+    (cond
+      ((eq (car r0) 'err) r0)
+      ((eq (car r1) 'err) r1)
+      ((eq (car r2) 'err) r2)
+      ((eq (car r3) 'err) r3)
+      ((eq (car r0) 'ok) r0)
+      ((eq (car r1) 'ok) r1)
+      ((eq (car r2) 'ok) r2)
+      ((eq (car r3) 'ok) r3)
+      ((not (null wp)) (cons 'ok (list (str wp))))
+      (t (cons 'skip nil)))))
+
+;; Discovers live ptxas binaries via sh/getenv, distinguishing unset (nil) from explicit empty ("").
+(def- discover-ptxas-bins () -> (pair sym any) (!fs-ro !exec !try)
+  (resolve-ptxas-bins
+    (sh/getenv "ALIEN_ML_PTXAS_LIST")
+    (sh/getenv "ALIEN_ML_PTXAS")
+    (sh/getenv "PTXAS_BIN")
+    (sh/getenv "PTXAS")
+    (sh/which "ptxas")))
+
+;; Probes whether ptxas supports arch via a minimal probe PTX.
+(def- ptxas-supports-arch? ((ptxas str) (tmp str) (arch str)) -> bool (!io !fs !exec)
+  (let* ((pp (sh/path-join tmp "probe.ptx"))
+         (cp (sh/path-join tmp (cat "probe_" arch ".cubin")))
+         (_ (write-file pp ".version 7.0\n.target sm_80\n.address_size 64\n"))
+         (r (sh/exec-timeout 60 nil (list ptxas (cat "-arch=" arch) "-O3" pp "-o" cp) ""))
+         (msg (cat (at r 1) "\n" (at r 2))))
+    (cond
+      ((fx= (at r 0) 0) t)
+      ((or (s/contains msg "is not defined for option 'gpu-name'")
+           (s/contains msg "Unsupported .target"))
+       nil)
+      (t (error (cat "ptxas arch probe failed unexpectedly on " arch ": " msg))))))
+
+;; Runs ptxas -v -O3 on one PTX module for arch and checks the O(N) HAMT verifier.
+(def- run-ptxas-mod ((ptxas str) (tmp str) (tag str) (ptx str) (want (list str)) (arch str)) -> i64 (!io !fs !exec)
+  (let* ((prog (ptxas-diag-prog ptxas))
+         (pp (sh/path-join tmp (cat tag "_" arch ".ptx")))
+         (cp (sh/path-join tmp (cat tag "_" arch ".cubin")))
+         (_ (write-file pp ptx))
+         (r (sh/exec-timeout 180 nil (list ptxas (cat "-arch=" arch) "-O3" "-v" pp "-o" cp) ""))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (vr (verify-ptxas-result prog (at r 0) log want)))
+    (check (car vr) (cat ptxas " " tag " " arch ": " (cdr vr)))))
+
+;; Runs all 5 PTX verification targets on one ptxas binary for one arch.
+(def- run-ptxas-arch-all ((ptxas str) (tmp str) (mods (list (list any))) (arch str)) -> i64 (!io !fs !exec)
+  (if (null mods)
+    0
+    (let ((m (car mods)))
+      (fx+ (run-ptxas-mod ptxas tmp (str (nth 0 m)) (str (nth 1 m)) (nth 2 m) arch)
+           (run-ptxas-arch-all ptxas tmp (cdr mods) arch)))))
+
+;; Runs one ptxas binary across sm_80, sm_89, and sm_90 (skipping only unsupported arches).
+(def- run-ptxas-arches ((ptxas str) (tmp str) (mods (list (list any))) (arches (list str))) -> i64 (!io !fs !exec)
+  (if (null arches)
+    0
+    (let ((arch (car arches)))
+      (if (ptxas-supports-arch? ptxas tmp arch)
+        (fx+ (run-ptxas-arch-all ptxas tmp mods arch)
+             (run-ptxas-arches ptxas tmp mods (cdr arches)))
+        (progn
+          (print (cat "[SKIP] " ptxas " arch " arch ": unsupported by toolkit"))
+          (run-ptxas-arches ptxas tmp mods (cdr arches)))))))
+
+;; Runs all discovered ptxas binaries across sm_80 / sm_89 / sm_90.
+(def- run-ptxas-bins ((bins (list str)) (tmp str) (mods (list (list any))) (idx i64)) -> i64 (!io !fs !exec)
+  (if (null bins)
+    0
+    (let* ((b (car bins))
+           (sub-d (sh/path-join tmp (cat "ptxas_" (str idx))))
+           (_ (sh/mkdir-p sub-d))
+           (f (run-ptxas-arches b sub-d mods '("sm_80" "sm_89" "sm_90"))))
+      (fx+ f (run-ptxas-bins (cdr bins) tmp mods (fx+ idx 1))))))
+
+;; Runs Gate 2 (overlays, C-ABI, O2, determinism) and Gate 3 (live ptxas -v -O3 HAMT) inside tmp.
+(def- run-overlay-and-ptxas-gates ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((d1 (sh/path-join tmp "ov1"))
+         (d2 (sh/path-join tmp "ov2"))
+         (_ (sh/mkdir-p d1))
+         (_ (sh/mkdir-p d2))
+         (r1 (sh/exec-timeout 180 nil
+               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                     "--out-dir" d1 "--only" "cuda-optim") ""))
+         (r2 (sh/exec-timeout 180 nil
+               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                     "--out-dir" d2 "--only" "cuda-optim") ""))
+         (r3 (sh/exec-timeout 180 nil
+               (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                     "--out-dir" d1 "--only" "plan-ops") ""))
+         (f-em (fx+ (check (fx= (at r1 0) 0) (cat "emit cuda-optim #1 failed: " (at r1 2)))
+                    (fx+ (check (fx= (at r2 0) 0) (cat "emit cuda-optim #2 failed: " (at r2 2)))
+                         (check (fx= (at r3 0) 0) (cat "emit plan-ops failed: " (at r3 2))))))
+         (h-opt1 (read-file (sh/path-join d1 "rt_cuda_optim_ptx.h")))
+         (h-opt2 (read-file (sh/path-join d2 "rt_cuda_optim_ptx.h")))
+         (h-pl (read-file (sh/path-join d1 "rt_cuda_plan_ops_ptx.h")))
+         (f-det (check (equal h-opt1 h-opt2) "rt_cuda_optim_ptx.h emission must be byte-deterministic"))
+         (tr-ptx (extract-c-array h-opt1 "RT_TRAIN_OPT_MODULE"))
+         (op-ptx (extract-c-array h-opt1 "RT_CUDA_OPTIM_PTX"))
+         (core-ptx (extract-c-macro h-pl "RT_CUDA_PLAN_RECSYS_CORE_PTX"))
+         (tk-ent (extract-c-macro h-pl "RT_CUDA_TOPK_F32_PTX_SRC"))
+         (bc-ent (extract-c-macro h-pl "RT_CUDA_BCOPY_PTX_SRC"))
+         (hdr ".version 7.0\n.target sm_80\n.address_size 64\n\n")
+         (tk-ptx (cat hdr tk-ent))
+         (bc-ptx (cat hdr bc-ent))
+         (comp-ptx (cat core-ptx tk-ent bc-ent))
+         (tr-idx (index-entries tr-ptx))
+         (op-idx (index-entries op-ptx))
+         (tk-idx (index-entries tk-ptx))
+         (bc-idx (index-entries bc-ptx))
+         (comp-idx (index-entries comp-ptx))
+         (tr-names '("alien_train_span_adamw" "alien_train_span_sumsq" "alien_train_embed_clear"
+                     "alien_train_embed_scatter" "alien_train_embed_sumsq" "alien_train_splitk_reduce"))
+         (op-names '("alien_optim_gnorm_f32" "alien_optim_gnorm_bf16" "alien_optim_adamw_f32"
+                     "alien_optim_adamw_amp_bf16" "alien_optim_sgd_f32" "alien_optim_zero"))
+         (f-ord (fx+ (check (equal (car tr-idx) tr-names) "RT_TRAIN_OPT_MODULE entry order")
+                     (fx+ (check (equal (car op-idx) op-names) "RT_CUDA_OPTIM_PTX entry order")
+                          (fx+ (check (equal (car tk-idx) '("alien_topk_f32_radix")) "topk entry name")
+                               (fx+ (check (equal (car bc-idx) '("alien_plan_batch_copy")) "bcopy entry name")
+                                    (check (fx= (length (car comp-idx)) 17)
+                                           "composed recsys_core + topk + bcopy must have 17 entries"))))))
+         (f-o2 (fx+ (check-module-o2 "RT_TRAIN_OPT_MODULE" tr-ptx 6)
+                    (fx+ (check-module-o2 "RT_CUDA_OPTIM_PTX" op-ptx 6)
+                         (fx+ (check-module-o2 "alien_topk_f32_radix" tk-ptx 1)
+                              (check-module-o2 "alien_plan_batch_copy" bc-ptx 1)))))
+         (f-abi (fx+ (verify-train-opt-abi (cdr tr-idx))
+                     (fx+ (verify-cuda-optim-abi (cdr op-idx))
+                          (verify-plan-ops-new-abi (cdr tk-idx) (cdr bc-idx)))))
+         (f-st (test-ptxas-verifier-selftest))
+         (bins-r (discover-ptxas-bins))
+         (mods (list (list "train_opt" tr-ptx tr-names)
+                     (list "cuda_optim" op-ptx op-names)
+                     (list "topk_f32" tk-ptx '("alien_topk_f32_radix"))
+                     (list "batch_copy" bc-ptx '("alien_plan_batch_copy"))
+                     (list "plan_recsys_17" comp-ptx (car comp-idx))))
+         (f-ptxas (cond
+                    ((eq (car bins-r) 'err)
+                     (check nil (str (cdr bins-r))))
+                    ((eq (car bins-r) 'skip)
+                     (progn (print "[SKIP] m18_p2w3f2_optim_plan_gir ptxas check: ptxas not found") 0))
+                    (t (run-ptxas-bins (cdr bins-r) tmp mods 0)))))
+    (fx+ f-em (fx+ f-det (fx+ f-ord (fx+ f-o2 (fx+ f-abi (fx+ f-st f-ptxas))))))))
+
+;; CLI entrypoint executing all Wave P2-W3F-2 Pure-Alien GIR verification gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((f0 (test-gate1-purity-and-manifest))
+         (f1 (sh/with-temp-dir "m18_p2w3f2_"
+               (lambda ((tmp str)) (run-overlay-and-ptxas-gates tmp))))
+         (tot (fx+ f0 f1)))
+    (if (fx= tot 0)
+      (progn (print "M18_P2W3F2_OPTIM_PLAN_GIR_OK") 0)
+      1)))

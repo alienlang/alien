@@ -1,0 +1,160 @@
+;;; tests/ml/recsys/regressions/m13_bp_bug11_recsys_test.aln -- BP-Bug11 elementwise / reduce / GEMM-epilogue NaN FP-trap regressions.
+;;;
+;;; Run from the repo root:
+;;;   build/alien -O2 --lib-dir lib --file tests/ml/recsys/regressions/m13_bp_bug11_recsys_test.aln --run main
+;;;
+;;; Each check fails on the pre-fix tree and passes with the fix (a quiet NaN input must not raise FE_INVALID):
+;;;   1. REDUCE_AXIS max (f32, inner 1, rows >= 32): the AVX-512 scan ran MAXPS on the NaN block.
+;;;   2. EW_UNARY sigmoid / silu / gelu on f64, bf16 and f16 tested x >= 0 (signaling COMISD) before NaN; relu's
+;;;      scalar isnan select was vectorized by gcc into a signaling CMPLTPS, and clang lowered the AVX-512
+;;;      _CMP_NLE_UQ to VCMPNLEPS.
+;;;   3. EW_BINARY eq / ne / lt / le / gt / ge on f64, bf16 and f16 used the signaling C relational operators.
+;;;   4. EW_BINARY max / min (rt_max_f32 and friends): clang evaluated the float compares on NaN lanes.
+;;;   5. GEMM_EPI relu and relu_bwd: the same relu selects and a signaling <= / _CMP_LE_OQ on the pre-activation.
+;;; Every element the NaN cannot reach is pinned bit for bit against the clean call, and the signed-zero / Inf
+;;; semantics of max, min, relu and the compares are pinned on every float dtype.
+;;;
+;;; The probes live in tests/ml/fixtures/m13_bp_bug11_driver.aln (linked against a thin C shim that
+;;; includes alien_ml_rt.c) and arm FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO per case. It is built with gcc -march=native (AVX-512 when the host
+;;; has it), gcc scalar (-mno-avx512f -mno-avx2), clang -march=native when present, and with ASan+UBSan
+;;; (portable and -march=native) when a compiler can (ALIEN_ML_SAN_CC overrides the probe). Missing tools print
+;;; "[SKIP] <check>: <tool> not found".
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_recsys_test_helpers :only (check-builds job relay san-flags tool))
+
+;; Reports the failing invariant and aborts the run.
+(def- check ((label str) (condition bool)) -> bool
+  (if condition t (error (cat "m13_bp_bug11_recsys_test: " label))))
+
+;; Razor-thin C boundary shim exposing the static elementwise/reduce/gemm-epi ops and slot accessors.
+(def- bp11-shim-src () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#define main rt_daemon_main\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#undef main\n"
+       "#include <fenv.h>\n"
+       "int feenableexcept(int);\n"
+       "int32_t bp11_shim_arm_traps(void) { return feenableexcept(FE_INVALID | FE_OVERFLOW | FE_DIVBYZERO); }\n"
+       "RtState *bp11_shim_state_new(void) { return (RtState *)calloc(1, sizeof(RtState)); }\n"
+       "void bp11_shim_state_free(RtState *st) { free(st); }\n"
+       "void bp11_shim_reset(RtState *st) { for (int s = 1; s < RT_MAX_SLOTS; ++s) if (st->slots[s].in_use) rt_free_slot_idx(st, s); }\n"
+       "RtSlot *bp11_shim_slot(RtState *st, int32_t d, int64_t n) {\n"
+       "  static const RtDtype dts[] = {DT_F32, DT_F64, DT_BF16, DT_F16};\n"
+       "  uint64_t h = 0; char eb[128];\n"
+       "  int s = rt_alloc_slot_ex(st, dts[d & 3], n, true, &h, eb, sizeof(eb));\n"
+       "  if (s < 0) { printf(\"[FAIL] slot allocation: %s\\n\", eb); _exit(2); }\n"
+       "  return &st->slots[s];\n"
+       "}\n"
+       "RtSlot *bp11_shim_out(RtState *st, uint64_t h) { return rt_lookup_handle(st, h); }\n"
+       "int64_t bp11_shim_slot_numel(const RtSlot *s) { return s->numel; }\n"
+       "void bp11_shim_put_f32_bits(RtSlot *s, int64_t i, uint32_t u) {\n"
+       "  float f; memcpy(&f, &u, 4);\n"
+       "  if (s->dtype == DT_F64) ((double *)s->host_ptr)[i] = (double)f;\n"
+       "  else if (s->dtype == DT_BF16) ((uint16_t *)s->host_ptr)[i] = rt_f32_to_bf16(f);\n"
+       "  else if (s->dtype == DT_F16) ((uint16_t *)s->host_ptr)[i] = rt_f32_to_f16(f);\n"
+       "  else ((float *)s->host_ptr)[i] = f;\n"
+       "}\n"
+       "uint64_t bp11_shim_get_bits(const RtSlot *s, int64_t i) {\n"
+       "  if (s->dtype == DT_F64) { uint64_t u; memcpy(&u, (const double *)s->host_ptr + i, 8); return u; }\n"
+       "  if (s->dtype == DT_BF16 || s->dtype == DT_F16) return ((const uint16_t *)s->host_ptr)[i];\n"
+       "  if (s->dtype == DT_BOOL) return ((const uint8_t *)s->host_ptr)[i];\n"
+       "  uint32_t u; memcpy(&u, (const float *)s->host_ptr + i, 4); return u;\n"
+       "}\n"
+       "int32_t bp11_shim_is_nan(const RtSlot *s, int64_t i) {\n"
+       "  uint64_t u = bp11_shim_get_bits(s, i);\n"
+       "  if (s->dtype == DT_F64) return (u & ~(UINT64_C(1) << 63)) > UINT64_C(0x7ff0000000000000) ? 1 : 0;\n"
+       "  if (s->dtype == DT_BF16) return (u & 0x7fffu) > 0x7f80u ? 1 : 0;\n"
+       "  if (s->dtype == DT_F16) return (u & 0x7fffu) > 0x7c00u ? 1 : 0;\n"
+       "  return (u & 0x7fffffffu) > 0x7f800000u ? 1 : 0;\n"
+       "}\n"
+       "uint64_t bp11_shim_reduce_max(RtState *st, RtSlot *in, int64_t o, int64_t a, int64_t in2) {\n"
+       "  uint64_t h = 0; char ec[64], eb[256];\n"
+       "  return rt_op_reduce_axis(st, \"max\", in, o, a, in2, &h, ec, eb, sizeof(eb)) ? h : 0;\n"
+       "}\n"
+       "uint64_t bp11_shim_ew_unary(RtState *st, const char *op, RtSlot *in) {\n"
+       "  uint64_t h = 0; char ec[64], eb[256];\n"
+       "  return rt_op_ew_unary(st, op, in, &h, ec, eb, sizeof(eb)) ? h : 0;\n"
+       "}\n"
+       "uint64_t bp11_shim_ew_binary(RtState *st, const char *op, RtSlot *a, RtSlot *b) {\n"
+       "  uint64_t h = 0; char ec[64], eb[256];\n"
+       "  return rt_op_ew_binary(st, op, a, b, &h, ec, eb, sizeof(eb)) ? h : 0;\n"
+       "}\n"
+       "uint64_t bp11_shim_gemm_epi(RtState *st, const char *act, RtSlot *a, RtSlot *b, RtSlot *bi, RtSlot *r, int64_t m, int64_t n, int64_t k) {\n"
+       "  uint64_t h = 0; char ec[64], eb[256];\n"
+       "  return rt_op_gemm_epi(st, act, a, b, bi, r, m, n, k, false, false, &h, ec, eb, sizeof(eb)) ? h : 0;\n"
+       "}\n"))
+
+;; One driver build: its label, compiler (empty when skipped), flags and output binary.
+(struct Build (label str) (cc str) (opt (list str)) (exe str))
+
+;; Collects the compile jobs of the builds that have a compiler.
+(def- build-jobs ((bs (list Build)) (shim str) (aln-o str) (w2f (list str)) (acc (list any))) -> (list any)
+  (cond
+    ((null bs) (reverse acc))
+    ((fx= (len (build-cc (car bs))) 0) (build-jobs (cdr bs) shim aln-o w2f acc))
+    (t (let ((b (car bs)))
+         (build-jobs (cdr bs) shim aln-o w2f
+                     (cons (job (build-label b) (build-cc b) (build-opt b) shim aln-o (build-exe b) w2f) acc))))))
+
+;; Runs one driver build over every case; returns 1 if any case failed, 0 when it passed or was skipped.
+(def- run-build ((b Build)) -> i64 (!io !fs-ro !exec)
+  (if (fx= (len (build-cc b)) 0)
+    (progn (print (cat "[SKIP] driver " (build-label b) ": compiler not found")) 0)
+    (let* ((env (list (cons "ASAN_OPTIONS" "detect_leaks=1:abort_on_error=1")
+                      (cons "UBSAN_OPTIONS" "halt_on_error=1:print_stacktrace=1")))
+           (r (sh/exec-timeout 900 env (list (build-exe b)) ""))
+           (out (at r 1))
+           (good (and (fx= (at r 0) 0) (not (s/contains out "[FAIL]"))
+                      (s/contains out "M13_BP_BUG11_DRIVER_OK"))))
+      (relay "  " out)
+      (if good nil (relay "  [stderr] " (at r 2)))
+      (print (cat (if good "[PASS] driver " "[FAIL] driver ") (build-label b) " (rc " (str (at r 0)) ")"))
+      (if good 0 1))))
+
+;; Runs every build in order and returns the number that failed.
+(def- run-builds ((bs (list Build)) (bad i64)) -> i64 (!io !fs-ro !exec)
+  (if (null bs) bad (run-builds (cdr bs) (fx+ bad (run-build (car bs))))))
+
+;; Lists the native, scalar, clang and sanitizer (portable and native ISA) builds (a build without a compiler is reported as a skip).
+(def- builds ((gcc str) (clang str) (san str) (tmp str)) -> (list Build)
+  (list (make-build "gcc -O3 -march=native" gcc (list "-O3" "-march=native") (sh/path-join tmp "bp11_native"))
+        (make-build "gcc -O3 scalar" gcc (list "-O3" "-mno-avx512f" "-mno-avx2") (sh/path-join tmp "bp11_scalar"))
+        (make-build "clang -O3 -march=native" clang (list "-O3" "-march=native") (sh/path-join tmp "bp11_clang"))
+        (make-build "ASan+UBSan" san (san-flags) (sh/path-join tmp "bp11_san"))
+        (make-build "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native"))
+                    (sh/path-join tmp "bp11_san_native"))))
+
+;; Builds every driver variant in parallel, runs each one, and fails on any failed build or case.
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug11_driver.aln not found)"
+                       (sh/file-p "tests/ml/fixtures/m13_bp_bug11_driver.aln")))
+         (al (if (sh/exec-p "build/alien") "build/alien" (tool "alien")))
+         (_al (check "alien compiler not found" (fx> (len al) 0)))
+         (gcc (tool "gcc"))
+         (_g (if (equal gcc "") (print "[SKIP] gcc driver builds: gcc not found") nil))
+         (clang (tool "clang"))
+         (_c (if (equal clang "") (print "[SKIP] clang driver build: clang not found") nil))
+         (tmp (sh/mktemp-dir "alien-m13-bp11"))
+         (shim (sh/path-join tmp "bp11_shim.c"))
+         (aln-o (sh/path-join tmp "m13_bp_bug11_driver.o"))
+         (_ws (write-file shim (bp11-shim-src)))
+         (ab (sh/exec-cmd (list al "-O2" "--lib-dir" "lib"
+                                "--file" "tests/ml/fixtures/m13_bp_bug11_driver.aln"
+                                "--out-obj" aln-o) ""))
+         (_ab (check (cat "compile m13_bp_bug11_driver.aln: " (at ab 2)) (fx= (at ab 0) 0)))
+         (san (rb/san-cc-for (san-flags) tmp))
+         (_s (if (equal san "") (print "[SKIP] ASan+UBSan driver: sanitizer-capable compiler not found") nil))
+         (bs (builds gcc clang san tmp))
+         (jobs (build-jobs bs shim aln-o (rb/w2-leaf-flags "." tmp) nil))
+         (_j (check "a C11 compiler (gcc or clang) is required" (not (null jobs))))
+         (build-bad (check-builds (sh/run-parallel 5 jobs) 0))
+         (_b (check (cat (str build-bad) " driver build(s) failed; artifacts kept in " tmp) (fx= build-bad 0)))
+         (bad (run-builds bs 0)))
+    (print (cat "[SUMMARY] driver builds failed=" (str bad)))
+    (check (cat (str bad) " driver build(s) reported failures; artifacts kept in " tmp) (fx= bad 0))
+    (sh/rm-rf tmp)
+    (print "[PASS] m13_bp_bug11_recsys_test")
+    0))

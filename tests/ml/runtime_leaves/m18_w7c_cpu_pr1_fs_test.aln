@@ -1,0 +1,875 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/runtime_leaves/m18_w7c_cpu_pr1_fs_test.aln
+;;; Certification suite for Wave 7C freestanding Typed Alien-S CPU PR #1 leaves:
+;;;   - ext/ml/kernels/rt_cpu_pr1_leaves.aln (17 GLOBAL HIDDEN pr1_as_* symbols)
+;;;   - ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln (10 GLOBAL HIDDEN pr1_as_istft_* symbols)
+;;; Verifies x86-64-none (elf64) + aarch64-none (elf64 + macho64) --strict-unpriv, 0 UND, 0 relocs,
+;;; exact 17+10=27 symbol-name census across ELF64 and Mach-O64 (LC_SYMTAB), --batch-w2 w7c & w1b,
+;;; 5-source freshness + .o SHA-256 sidecars + 27/27 local presence + 0/27 leaked dynsyms on BOTH
+;;; alien-ml-rt and libalien_ml_rt.{so,dylib} (explicit [SKIP] when unbuilt on a clean checkout),
+;;; 27/27 direct Pure-Alien C-ABI tests, GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
+;;; Memcheck, live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping tests, R2/R3 regressions, and #error.
+
+(import sh :as sh)
+(import str :as s)
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (strip-lead-us))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w7c_cpu_pr1_fs_test FAIL: " msg))))
+
+;; Exact list of 17 live GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_leaves.aln.
+(def- w7c-pr1-syms () -> (list str)
+  (list "pr1_as_worker_range" "pr1_as_pad1d_plan" "pr1_as_pad2d_plan"
+        "pr1_as_rope_plan" "pr1_as_sdpa_plan" "pr1_as_sdpa_causal_nkeys" "pr1_as_has_any_nf_f32"
+        "pr1_as_scan_nf_1d" "pr1_as_scan_nf_2d" "pr1_as_conv1d_plan" "pr1_as_conv2d_plan"
+        "pr1_as_conv2d_co_bounds" "pr1_as_conv2d_job_coords" "pr1_as_conv_t2d_plan"
+        "pr1_as_pack" "pr1_as_gemm" "pr1_as_sparse"))
+
+;; Exact list of 10 GLOBAL HIDDEN exports in ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln.
+(def- w7c-istft-syms () -> (list str)
+  (list "pr1_as_istft_plan" "pr1_as_istft_fill_seam_slots" "pr1_as_istft_scan_win"
+        "pr1_as_istft_nola_sel" "pr1_as_istft_pass2_seg" "pr1_as_istft_ext_plan"
+        "pr1_as_istft_ext_build_max_tabs" "pr1_as_istft_ext_nola_band"
+        "pr1_as_istft_ext_scan_frame" "pr1_as_istft_ext_band_mask"))
+
+;; Reads little-endian u32 from byte string b at offset off.
+(def- rd-u32-le ((b str) (off i64)) -> i64
+  (fx+ (byte b off)
+       (fx+ (fx* (byte b (fx+ off 1)) 256)
+            (fx+ (fx* (byte b (fx+ off 2)) 65536)
+                 (fx* (byte b (fx+ off 3)) 16777216)))))
+
+;; Reads NUL-terminated ASCII string from byte string b starting at off (bounded by lim).
+(def- rd-cstr ((b str) (off i64) (lim i64) (cur i64)) -> str
+  (if (or (fx>= cur lim) (fx= (byte b cur) 0))
+    (sub b off cur)
+    (rd-cstr b off lim (fx+ cur 1))))
+
+;; Verifies every expected symbol name in xs is present in got.
+(def- chk-symset-loop ((tag str) (xs (list str)) (got (map str bool))) -> bool
+  (if (null xs) t
+    (progn
+      (chk! (cat tag ": missing symbol " (car xs)) (get-or got (car xs) nil))
+      (chk-symset-loop tag (cdr xs) got))))
+
+;; Checks every name in want is in got-map and got-map has exact size (len want).
+(def- assert-exact-symset! ((tag str) (want (list str)) (got (map str bool))) -> bool
+  (chk-symset-loop tag want got)
+  (chk! (cat tag ": symbol count got=" (str (len (map-keys got))) " want=" (str (len want)))
+        (fx= (len (map-keys got)) (len want)))
+  t)
+
+;; Finds Mach-O64 LC_SYMTAB (cmd == 2) and returns (list symoff nsyms stroff strsize).
+(def- macho-find-symtab ((obj str) (b str) (i i64) (ncmds i64) (off i64)) -> (list i64)
+  (if (fx>= i ncmds) (error (cat "Mach-O64 missing LC_SYMTAB: " obj))
+    (let ((cmd (rd-u32-le b off)) (csz (rd-u32-le b (fx+ off 4))))
+      (if (fx= cmd 2)
+        (list (rd-u32-le b (fx+ off 8)) (rd-u32-le b (fx+ off 12))
+              (rd-u32-le b (fx+ off 16)) (rd-u32-le b (fx+ off 20)))
+        (macho-find-symtab obj b (fx+ i 1) ncmds (fx+ off csz))))))
+
+;; Scans Mach-O64 nlist_64 entries, asserting 0 N_UNDF and every external has N_PEXT (private/hidden).
+(def- macho-scan-syms ((obj str) (b str) (i i64) (n i64) (symoff i64) (stroff i64) (strlim i64) (acc (map str bool))) -> (map str bool)
+  (if (fx>= i n) acc
+    (let* ((e (fx+ symoff (fx* i 16)))
+           (strx (rd-u32-le b e))
+           (nty (byte b (fx+ e 4)))
+           (is-stab (not (fx= (fxand nty 224) 0)))
+           (ty (fxand nty 14))
+           (is-ext (not (fx= (fxand nty 1) 0)))
+           (is-pext (not (fx= (fxand nty 16) 0)))
+           (nm (strip-lead-us (rd-cstr b (fx+ stroff strx) strlim (fx+ stroff strx)))))
+      (cond
+        (is-stab (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim acc))
+        ((fx= ty 0) (error (cat "Mach-O64 UND symbol in " obj ": " nm)))
+        (is-ext
+         (progn
+           (chk! (cat "Mach-O64 external symbol not N_PEXT (hidden) in " obj ": " nm) is-pext)
+           (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim (put acc nm t))))
+        (t (macho-scan-syms obj b (fx+ i 1) n symoff stroff strlim acc))))))
+
+;; Parses Mach-O64 LC_SYMTAB from obj bytes, asserting 0 N_UNDF, all externals N_PEXT (private/hidden), and exact symset.
+(def- audit-macho-symtab! ((obj str) (want (list str))) -> bool (!fs-ro)
+  (let* ((b (read-file obj))
+         (blen (len b)))
+    (chk! (cat "Mach-O64 header truncated: " obj) (fx>= blen 32))
+    (chk! (cat "Mach-O64 bad magic in " obj) (fx= (rd-u32-le b 0) 4277009103))
+    (let* ((ncmds (rd-u32-le b 16))
+           (st (macho-find-symtab obj b 0 ncmds 32))
+           (got (macho-scan-syms obj b 0 (at st 1) (at st 0) (at st 2) (fx+ (at st 2) (at st 3)) (map))))
+      (assert-exact-symset! (cat "Mach-O64 " obj) want got))))
+
+;; Compiles one W7C leaf with --prelude rt_w3_common_leaves.aln --strict-unpriv and audits 0 UND + 0 relocs.
+(def- build-audit-leaf! ((tmp str) (src str) (name str) (tgt str) (fmt str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (comp (find-tool "alien-compiler"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (argv (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                     "--src" src "--quoted-def" "auto" "--visibility" "hidden" "--no-cache"
+                     "--target" tgt "--format" fmt "--platform" "macos" "--minos" "14.0"
+                     "--out" out-o "--alien" al "--compiler" comp "--verifier" vf))
+         (cmd (if (s/ends-with src "rt_cpu_pr1_leaves.aln") (append argv (list "--allow-fp-simd")) argv))
+         (r (sh/exec-cmd cmd "")))
+    (chk! (cat "build " name " (" tgt "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (chk! (cat "missing output " name) (sh/file-p out-o))
+    (if (equal fmt "elf64")
+      (let ((nm (sh/which "nm")) (re (sh/which "readelf")))
+        (if (stringp nm)
+          (let ((nr (sh/exec-cmd (list (str nm) "-u" out-o) "")))
+            (chk! (cat "nm -u rc for " name) (fx= (at nr 0) 0))
+            (chk! (cat "nm -u non-empty for " name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0)))
+          (print (cat "[SKIP] nm -u audit on " name ": nm not found")))
+        (if (stringp re)
+          (let ((rr (sh/exec-cmd (list (str re) "-r" out-o) "")))
+            (chk! (cat "readelf -r rc for " name) (fx= (at rr 0) 0))
+            (chk! (cat "relocations present in " name ": " (at rr 1))
+                  (s/contains (at rr 1) "no relocations")))
+          (print (cat "[SKIP] readelf -r audit on " name ": readelf not found"))))
+      nil)
+    out-o))
+
+;; Collects ELF64 GLOBAL symbol names (hidden or non-hidden) from readelf -sW output.
+(def- collect-elf-globals ((lines (list str)) (want-hidden bool) (acc (map str bool))) -> (map str bool)
+  (if (null lines) acc
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
+           (ok (and (fx>= (len parts) 8)
+                    (equal (at parts 4) "GLOBAL")
+                    (not (equal (at parts 6) "UND"))
+                    (if want-hidden (equal (at parts 5) "HIDDEN") (not (equal (at parts 5) "HIDDEN"))))))
+      (collect-elf-globals (cdr lines) want-hidden (if ok (put acc (at parts 7) t) acc)))))
+
+;; Verifies one ELF64 object has 0 UND, 0 non-HIDDEN globals, and exact expected GLOBAL HIDDEN symset.
+(def- audit-elf-obj-census! ((obj str) (want (list str))) -> bool (!fs-ro !exec)
+  (let* ((nm (sh/which "nm"))
+         (re (sh/which "readelf"))
+         (_tn (chk! "nm required for ELF64 census" (stringp nm)))
+         (_tr (chk! "readelf required for ELF64 census" (stringp re)))
+         (ru (sh/exec-cmd (list (str nm) "-u" obj) ""))
+         (rs (sh/exec-cmd (list (str re) "-sW" obj) "")))
+    (chk! (cat "nm -u rc for " obj ": " (at ru 2)) (fx= (at ru 0) 0))
+    (chk! (cat "readelf -sW rc for " obj ": " (at rs 2)) (fx= (at rs 0) 0))
+    (chk! (cat "non-zero UND in " obj ": " (at ru 1)) (fx= (len (s/trim (at ru 1))) 0))
+    (let* ((lines (s/split-lines (at rs 1)))
+           (hid (collect-elf-globals lines t (map)))
+           (non-hid (collect-elf-globals lines nil (map))))
+      (chk! (cat "non-HIDDEN globals in " obj ": " (str (len (map-keys non-hid)))) (fx= (len (map-keys non-hid)) 0))
+      (assert-exact-symset! (cat "ELF64 " obj) want hid))))
+
+;; Collects defined symbol names from POSIX nm output (normalizing Mach-O leading '_').
+(def- collect-nm-syms ((lines (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null lines) acc
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+      (if (and (pairp parts) (pairp (cdr parts)))
+        (let ((nm (strip-lead-us (car parts))) (ty (car (cdr parts))))
+          (collect-nm-syms (cdr lines) (if (not (equal ty "U")) (put acc nm t) acc)))
+        (collect-nm-syms (cdr lines) acc)))))
+
+;; Returns mtime (integer seconds) of path via sys-stat (size mtime mode is-dir), or 0 if absent.
+(def- path-mtime ((p str)) -> i64 (!fs-ro)
+  (let ((st (sys-stat p)))
+    (if (and (pairp st) (pairp (cdr st))) (nth 1 st) 0)))
+
+;; Returns true if artifact bin is missing or older than any of the 5 Wave 7C source files.
+(def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
+  (let ((mt (path-mtime bin))
+        (s1 (path-mtime "ext/ml/rt_cpu_pr1_ops.h"))
+        (s2 (path-mtime "ext/ml/kernels/rt_cpu_pr1_leaves.aln"))
+        (s3 (path-mtime "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln"))
+        (s4 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln"))
+        (s5 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5))))
+
+;; Verifies a built leaf .o object matches its sibling .o.sha256 sidecar on disk.
+(def- verify-leaf-sidecar! ((obj str)) -> bool (!fs-ro !exec)
+  (let* ((sc (cat obj ".sha256"))
+         (_e1 (chk! (cat "missing built leaf object: " obj) (sh/file-p obj)))
+         (_e2 (chk! (cat "missing built leaf sidecar: " sc) (sh/file-p sc)))
+         (parts (s/split-str (s/trim (read-file sc)) ":"))
+         (_ep (chk! (cat "malformed leaf sidecar: " sc) (and (pairp parts) (pairp (cdr parts)))))
+         (want (car (cdr parts)))
+         (shasum-bin (sh/which "sha256sum"))
+         (cmd (if (stringp shasum-bin)
+                (list (str shasum-bin) "--" obj)
+                (list (or (sh/which "shasum") "shasum") "-a" "256" "--" obj)))
+         (rr (sh/exec-cmd cmd ""))
+         (_rc (chk! (cat "sha256 check failed on " obj ": " (at rr 2)) (fx= (at rr 0) 0)))
+         (toks (s/split-ws (s/trim (at rr 1))))
+         (got (if (pairp toks) (car toks) "")))
+    (chk! (cat "leaf .o SHA-256 mismatch for " obj ": got=" got " want=" want)
+          (and (fx> (len want) 0) (equal got want)))
+    t))
+
+;; Checks every name in syms is present in local-map and absent from dyn-map.
+(def- assert-present-no-leak! ((bin str) (syms (list str)) (local-m (map str bool)) (dyn-m (map str bool))) -> bool
+  (if (null syms) t
+    (let ((k (car syms)))
+      (chk! (cat bin " missing local W7C symbol: " k) (get-or local-m k nil))
+      (chk! (cat bin " leaks W7C dynsym: " k) (not (get-or dyn-m k nil)))
+      (assert-present-no-leak! bin (cdr syms) local-m dyn-m))))
+
+;; Parses readelf -sW into (symtab-matching-map . dynsym-map); want-local=t checks LOCAL (.so), nil checks GLOBAL HIDDEN (daemon).
+(def- collect-elf-rt-syms ((lines (list str)) (sec i64) (want-local bool) (loc-m (map str bool)) (dyn-m (map str bool)))
+    -> (pair (map str bool) (map str bool))
+  (if (null lines) (cons loc-m dyn-m)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/contains ln "Symbol table '.dynsym'")
+         (collect-elf-rt-syms (cdr lines) 1 want-local loc-m dyn-m))
+        ((s/contains ln "Symbol table '.symtab'")
+         (collect-elf-rt-syms (cdr lines) 2 want-local loc-m dyn-m))
+        (t
+         (let* ((parts (if (fx> (len ln) 0) (s/split-ws ln) nil))
+                (defd (and (fx>= (len parts) 8) (not (equal (at parts 6) "UND"))))
+                (raw-nm (if defd (at parts 7) ""))
+                (nm (if (and defd (s/contains raw-nm "@")) (car (s/split-str raw-nm "@")) raw-nm))
+                (new-dyn (if (and defd (fx= sec 1)) (put dyn-m nm t) dyn-m))
+                (bind-ok (and defd (fx= sec 2)
+                              (if want-local (equal (at parts 4) "LOCAL")
+                                (and (equal (at parts 4) "GLOBAL") (equal (at parts 5) "HIDDEN")))))
+                (new-loc (if bind-ok (put loc-m nm t) loc-m)))
+           (collect-elf-rt-syms (cdr lines) sec want-local new-loc new-dyn)))))))
+
+;; Audits one built runtime artifact (daemon or shared lib): [SKIP] if unbuilt or tools missing; fail-closed on stale/sidecar/binding/leaked.
+(def- audit-rt-artifact! ((bin str) (is-so bool) (is-mac bool) (all-syms (list str))) -> bool (!io !fs-ro !exec)
+  (if (not (sh/file-p bin))
+    (progn (print (cat "[SKIP] Runtime artifact audit: " bin " not built yet")) t)
+    (let ((nm (sh/which "nm"))
+          (re (sh/which "readelf")))
+      (chk! (cat "stale runtime artifact (older than W7C sources): " bin) (not (artifact-stale-p bin)))
+      (verify-leaf-sidecar! "ext/ml/build/rt_cpu_pr1_leaves.o")
+      (verify-leaf-sidecar! "ext/ml/build/rt_cpu_pr1_istft_leaves.o")
+      (cond
+        (is-mac
+         (if (not (stringp nm))
+           (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm not found")) t)
+           (let* ((ra (sh/exec-cmd (list (str nm) "-U" "--format=posix" bin) ""))
+                  (rd (sh/exec-cmd (list (str nm) "-gU" "--format=posix" bin) "")))
+             (chk! (cat "nm defined failed on " bin ": " (at ra 2)) (fx= (at ra 0) 0))
+             (chk! (cat "nm dynamic failed on " bin ": " (at rd 2)) (fx= (at rd 0) 0))
+             (assert-present-no-leak! bin all-syms
+               (collect-nm-syms (s/split-lines (at ra 1)) (map))
+               (collect-nm-syms (s/split-lines (at rd 1)) (map)))
+             (print (cat "[OK] Fresh " bin ": all 27/27 W7C symbols locally present, 0/27 leaked dynsyms, .o SHA-256 verified"))
+             t)))
+        ((not (and (stringp nm) (stringp re)))
+         (progn (print (cat "[SKIP] Runtime artifact symbol audit on " bin ": nm or readelf not found")) t))
+        (t
+         (let* ((rs (sh/exec-cmd (list (str re) "-sW" bin) ""))
+                (_rc (chk! (cat "readelf -sW failed on " bin ": " (at rs 2)) (fx= (at rs 0) 0)))
+                (maps (collect-elf-rt-syms (s/split-lines (at rs 1)) 0 is-so (map) (map))))
+           (assert-present-no-leak! bin all-syms (car maps) (cdr maps))
+           (print (cat "[OK] Fresh " bin ": 27/27 " (if is-so "LOCAL" "GLOBAL HIDDEN")
+                       " in .symtab, 0/27 in .dynsym, .o SHA-256 verified"))
+           t))))))
+
+;; Verifies cross-target symbol census (Mach-O64 LC_SYMTAB + ELF64 x86-64/AArch64) and runtime artifacts.
+(def- audit-symbols-and-rt! ((x1 str) (x2 str) (a1 str) (a2 str) (m1 str) (m2 str) (is-mac bool)) -> bool (!io !fs-ro !exec)
+  (let* ((p-syms (w7c-pr1-syms))
+         (i-syms (w7c-istft-syms))
+         (all-syms (append p-syms i-syms))
+         (so (cond ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+                   ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
+                   (t "ext/ml/build/libalien_ml_rt.so"))))
+    (audit-macho-symtab! m1 p-syms)
+    (audit-macho-symtab! m2 i-syms)
+    (print "[OK] Exact 17+10=27 Mach-O64 LC_SYMTAB symbol census passed (0 UND, all N_PEXT)")
+    (if (and (not is-mac) (stringp (sh/which "nm")) (stringp (sh/which "readelf")))
+      (progn
+        (audit-elf-obj-census! x1 p-syms)
+        (audit-elf-obj-census! x2 i-syms)
+        (audit-elf-obj-census! a1 p-syms)
+        (audit-elf-obj-census! a2 i-syms)
+        (print "[OK] Exact 17+10=27 ELF64 symbol census passed (x86-64 + AArch64, 0 UND, all HIDDEN)"))
+      (print "[SKIP] ELF64 symbol census: skipped (non-ELF host or nm/readelf not found)"))
+    (audit-rt-artifact! "ext/ml/build/alien-ml-rt" nil is-mac all-syms)
+    (audit-rt-artifact! so t is-mac all-syms)
+    t))
+
+;; Verifies --batch-w2 w7c emits -DALIEN_ML_HAVE_W7C_LEAVES + both .o files, and --batch-w2 w1b does NOT.
+(def- test-batch-w7c! ((tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((bdir (sh/path-join tmp "batch_w7c"))
+         (b1b (sh/path-join tmp "batch_w1b"))
+         (_mk1 (sh/mkdir-p bdir))
+         (_mk2 (sh/mkdir-p b1b))
+         (ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (comp (find-tool "alien-compiler"))
+         (vf (find-tool "alien-ir-verify"))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--batch-w2" "w7c" "--out-dir" bdir
+                               "--alien" al "--compiler" comp "--verifier" vf) ""))
+         (r1 (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--batch-w2" "w1b" "--out-dir" b1b
+                                "--alien" al "--compiler" comp "--verifier" vf) ""))
+         (out (at r 1))
+         (out1 (at r1 1)))
+    (chk! (cat "--batch-w2 w7c failed: " (at r 2)) (fx= (at r 0) 0))
+    (chk! "--batch-w2 w7c missing -DALIEN_ML_HAVE_W7C_LEAVES" (s/contains out "-DALIEN_ML_HAVE_W7C_LEAVES"))
+    (chk! "--batch-w2 w7c missing rt_cpu_pr1_leaves.o" (sh/file-p (sh/path-join bdir "rt_cpu_pr1_leaves.o")))
+    (chk! "--batch-w2 w7c missing rt_cpu_pr1_istft_leaves.o" (sh/file-p (sh/path-join bdir "rt_cpu_pr1_istft_leaves.o")))
+    (chk! (cat "--batch-w2 w1b failed: " (at r1 2)) (fx= (at r1 0) 0))
+    (chk! "--batch-w2 w1b must NOT emit -DALIEN_ML_HAVE_W7C_LEAVES" (not (s/contains out1 "-DALIEN_ML_HAVE_W7C_LEAVES")))
+    (print "[OK] build_fs_leaf_obj.aln: --batch-w2 w7c emits flag+2 .o; --batch-w2 w1b omits -DALIEN_ML_HAVE_W7C_LEAVES")
+    t))
+
+;; Direct C-ABI declarations for the planning and validation leaves.
+(def- cabi-decls () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c p-range \"pr1_as_worker_range\" ((tot i64) (tid i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-p1-pl \"pr1_as_pad1d_plan\" ((v c-ptr) (vl i64) (dt i64) (xn i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-p2-pl \"pr1_as_pad2d_plan\" ((v c-ptr) (vl i64) (dt i64) (xn i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-rope \"pr1_as_rope_plan\" ((v c-ptr) (vl i64) (xd i64) (cd i64) (sd i64) (xn i64) (cn i64) (sn i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-sdpa \"pr1_as_sdpa_plan\" ((v0 c-ptr) (l0 i64) (v1 c-ptr) (l1 i64) (dts i64) (qn i64) (kn i64) (vn i64) (bn i64) (sc i64) (an i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-cnk \"pr1_as_sdpa_causal_nkeys\" ((ca i64) (qe i64) (sq i64) (sk i64)) -> i64)"
+      "(extern-c p-hnf \"pr1_as_has_any_nf_f32\" ((w c-ptr) (wl i64) (n i64)) -> i64)"
+      "(extern-c p-nf1 \"pr1_as_scan_nf_1d\" ((w c-ptr) (wl i64) (o c-ptr) (ol i64) (co i64) (ci i64) (k i64)) -> i64)"
+      "(extern-c p-nf2 \"pr1_as_scan_nf_2d\" ((w c-ptr) (wl i64) (o c-ptr) (ol i64) (co i64) (ci i64) (kh i64) (kw i64)) -> i64)"
+      "(extern-c p-c1 \"pr1_as_conv1d_plan\" ((v c-ptr) (vl i64) (xd i64) (wd i64) (bd i64) (xn i64) (wn i64) (bn i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-c2 \"pr1_as_conv2d_plan\" ((v c-ptr) (vl i64) (cd i64) (xn i64) (wn i64) (bn i64) (px i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-co \"pr1_as_conv2d_co_bounds\" ((co i64) (ti i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-jc \"pr1_as_conv2d_job_coords\" ((jb i64) (i1 i64) (nc i64) (ns i64) (co i64) (ct i64) (so i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-ct \"pr1_as_conv_t2d_plan\" ((v c-ptr) (vl i64) (xd i64) (wd i64) (bd i64) (xn i64) (wn i64) (bn i64) (nt i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-ip \"pr1_as_istft_plan\" ((v c-ptr) (vl i64) (dt i64) (rn i64) (in_ i64) (wn i64) (nt i64) (o c-ptr) (ol i64) (tb c-ptr) (tl i64)) -> i64)"
+      "(extern-c p-ss \"pr1_as_istft_fill_seam_slots\" ((pl c-ptr) (pl_ i64) (tb c-ptr) (tl i64) (ss c-ptr) (sl i64)) -> i64)"
+      "(extern-c p-sw \"pr1_as_istft_scan_win\" ((w c-ptr) (wl i64) (ws i64) (mnz i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-ns \"pr1_as_istft_nola_sel\" ((nf i64) (nf_ i64) (hp i64) (ps i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-p2 \"pr1_as_istft_pass2_seg\" ((tb c-ptr) (tl i64) (ne i64) (ps i64) (pe i64) (il i64) (ih i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-ep \"pr1_as_istft_ext_plan\" ((nf i64) (ws i64) (nb i64) (el i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-mt \"pr1_as_istft_ext_build_max_tabs\" ((w c-ptr) (wl i64) (ws i64) (nf i64) (hp i64) (fr i64) (wp c-ptr) (wpl i64) (tb c-ptr) (tl i64)) -> i64)"
+      "(extern-c p-nb \"pr1_as_istft_ext_nola_band\" ((sp i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-sf \"pr1_as_istft_ext_scan_frame\" ((rf c-ptr) (rl i64) (im c-ptr) (il i64) (nb i64) (mnz i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c p-bm \"pr1_as_istft_ext_band_mask\" ((rf c-ptr) (rl i64) (im c-ptr) (il i64) (nb i64) (mb i64) (fm i64) (hc i64) (mnz i64) (rb c-ptr) (rbl i64) (ib c-ptr) (ibl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"W7C CABI FAIL: \" msg))))")
+    "\n"))
+
+;; Direct C-ABI tests for the planning and validation leaves.
+(def- cabi-tests-src () -> str
+  (string-join
+    (list
+      "(def- test-ops1-7! () -> bool (!io !ffi)"
+      "  (let ((rg (c-calloc 1 16)) (v (c-calloc 12 8)) (pl (c-calloc 24 8))"
+      "        (src (c-calloc 32 4)) (dst (c-calloc 64 4)) (nf (c-calloc 4 32)))"
+      "    (chk! \"worker_range ok\" (and (fx= (p-range 10 1 3 rg 16) 0) (fx= (ffi-read-i64-fx rg 0) 3) (fx= (ffi-read-i64-fx rg 8) 6)))"
+      "    (chk! \"worker_range bad tid -> -1\" (fx= (p-range 10 3 3 rg 16) -1))"
+      "    (ffi-write-i64 v 0 2) (ffi-write-i64 v 8 4) (ffi-write-i64 v 16 2) (ffi-write-i64 v 24 1) (ffi-write-i64 v 32 1)"
+      "    (chk! \"pad1d_plan ok\" (and (fx= (p-p1-pl v 40 0 8 4 pl 40) 0) (fx= (ffi-read-i64-fx pl 8) 7) (fx= (ffi-read-i64-fx pl 16) 14)))"
+      "    (ffi-write-i64 v 16 4) (chk! \"pad1d reflect pad>=n -> -3\" (fx= (p-p1-pl v 40 0 8 4 pl 40) -3))"
+      "    (ffi-write-i64 v 0 1) (ffi-write-i64 v 8 2) (ffi-write-i64 v 16 2) (ffi-write-i64 v 24 1) (ffi-write-i64 v 32 1) (ffi-write-i64 v 40 1)"
+      "    (chk! \"pad2d_plan ok\" (and (fx= (p-p2-pl v 48 0 4 4 pl 56) 0) (fx= (ffi-read-i64-fx pl 8) 4) (fx= (ffi-read-i64-fx pl 16) 4)))"
+      "    (ffi-write-i64 v 0 2) (ffi-write-i64 v 8 4) (ffi-write-i64 v 16 8) (ffi-write-i64 v 24 0)"
+      "    (chk! \"rope_plan ok\" (and (fx= (p-rope v 32 0 0 0 128 32 32 4 pl 32) 0) (fx= (ffi-read-i64-fx pl 8) 128)))"
+      "    (chk! \"rope_plan dtype mismatch -> -2\" (fx= (p-rope v 32 0 1 0 128 32 32 4 pl 32) -2))"
+      "    (ffi-write-i64 v 0 2) (ffi-write-i64 v 8 4) (ffi-write-i64 v 16 8) (ffi-write-i64 v 24 16) (ffi-write-i64 v 32 1)"
+      "    (ffi-write-i64 pl 0 0) (ffi-write-i64 pl 8 0) (ffi-write-i64 pl 16 1)"
+      "    (chk! \"sdpa_plan ok\" (fx= (p-sdpa v 40 pl 24 0 128 256 256 8 4607182418800017408 4 dst 48) 0))"
+      "    (chk! \"sdpa_plan scale=0 -> -3\" (fx= (p-sdpa v 40 pl 24 0 128 256 256 8 0 4 dst 48) -3))"
+      "    (chk! \"sdpa_causal_nkeys\" (and (fx= (p-cnk 1 1 4 8) 5) (fx= (p-cnk 1 1 8 4) 0) (fx= (p-cnk 0 1 8 4) 4)))"
+      "    (ffi-write-i32 src 0 2139095040) (ffi-write-i32 src 4 1065353216) (ffi-write-i32 src 8 2143289344) (ffi-write-i32 src 12 1065353216)"
+      "    (chk! \"has_any_nf 1\" (fx= (p-hnf src 16 4) 1))"
+      "    (chk! \"scan_nf_1d exact\" (and (fx= (p-nf1 src 16 nf 32 1 1 4) 0) (fx= (ffi-read-i64-fx nf 0) 0) (fx= (ffi-read-i64-fx nf 8) 2)))"
+      "    (chk! \"scan_nf_2d exact\" (and (fx= (p-nf2 src 16 nf 32 1 1 2 2) 0) (fx= (ffi-read-i64-fx nf 0) 0) (fx= (ffi-read-i64-fx nf 8) 1) (fx= (ffi-read-i64-fx nf 16) 0) (fx= (ffi-read-i64-fx nf 24) 0)))"
+      "    (ffi-write-i64 v 0 1) (ffi-write-i64 v 8 2) (ffi-write-i64 v 16 6) (ffi-write-i64 v 24 2) (ffi-write-i64 v 32 5) (ffi-write-i64 v 40 1) (ffi-write-i64 v 48 2) (ffi-write-i64 v 56 2)"
+      "    (chk! \"conv1d_plan dw\" (and (fx= (p-c1 v 64 0 0 -1 12 10 0 4 pl 96) 0) (fx= (ffi-read-i64-fx pl 0) 0) (fx= (ffi-read-i64-fx pl 32) 2) (fx= (ffi-read-i64-fx pl 40) 4)))"
+      "    (ffi-write-i64 v 0 1) (ffi-write-i64 v 8 3) (ffi-write-i64 v 16 16) (ffi-write-i64 v 24 16) (ffi-write-i64 v 32 64) (ffi-write-i64 v 40 3) (ffi-write-i64 v 48 3) (ffi-write-i64 v 56 1) (ffi-write-i64 v 64 1) (ffi-write-i64 v 72 1) (ffi-write-i64 v 80 1)"
+      "    (chk! \"conv2d_plan ok\" (and (fx= (p-c2 v 88 0 768 1728 0 0 4 pl 104) 0) (fx= (ffi-read-i64-fx pl 8) 16) (fx= (ffi-read-i64-fx pl 16) 16)))"
+      "    (chk! \"conv2d_co_bounds\" (and (fx= (p-co 64 0 4 rg 16) 0) (fx= (ffi-read-i64-fx rg 0) 0) (fx= (ffi-read-i64-fx rg 8) 12)))"
+      "    (chk! \"conv2d_job_coords\" (and (fx= (p-jc 3 0 2 4 64 32 256 64 nf 40) 0) (fx= (ffi-read-i64-fx nf 8) 32) (fx= (ffi-read-i64-fx nf 24) 64)))"
+      "    (ffi-write-i64 v 0 1) (ffi-write-i64 v 8 1) (ffi-write-i64 v 16 1) (ffi-write-i64 v 24 1) (ffi-write-i64 v 32 1) (ffi-write-i64 v 40 1023) (ffi-write-i64 v 48 1023) (ffi-write-i64 v 56 511) (ffi-write-i64 v 64 511)"
+      "    (chk! \"conv_t2d 1x1*1023x1023 col2im\" (and (fx= (p-ct v 72 0 0 -1 1 1046529 0 4 pl 112) 0) (fx= (ffi-read-i64-fx pl 72) 1)))"
+      "    (c-free rg) (c-free v) (c-free pl) (c-free src) (c-free dst) (c-free nf))"
+      "  (print \"[OK] Direct Pure-Alien C-ABI W7C Ops 1..7 leaves (14/14)\") t)"
+      "(def- test-istft! () -> bool (!io !ffi)"
+      "  (let ((v (c-calloc 4 8)) (pl (c-calloc 24 8)) (tb (c-calloc 1 2048)) (ss (c-calloc 64 4))"
+      "        (w (c-calloc 8 8)) (wp (c-calloc 8 8)) (mt (c-calloc 32 8)) (out (c-calloc 8 8))"
+      "        (rf (c-calloc 8 8)) (im (c-calloc 8 8)) (rb (c-calloc 8 8)) (ib (c-calloc 8 8)))"
+      "    (ffi-write-i64 v 0 64) (ffi-write-i64 v 8 16) (ffi-write-i64 v 16 1) (ffi-write-i64 v 24 0)"
+      "    (let ((dts 65793))"
+      "      (chk! \"istft_plan ok\" (and (fx= (p-ip v 32 dts 2112 2112 64 4 pl 176 tb 2048) 0) (fx= (ffi-read-i64-fx pl 0) 33) (fx= (ffi-read-i64-fx pl 8) 64)))"
+      "      (chk! \"istft_plan bad n_fft -> -3\" (progn (ffi-write-i64 v 0 63) (fx= (p-ip v 32 dts 2112 2112 64 4 pl 176 tb 2048) -3)))"
+      "      (ffi-write-i64 v 0 64)"
+      "      (chk! \"istft_plan dtype -> -2\" (fx= (p-ip v 32 0 2112 2112 64 4 pl 176 tb 2048) -2)))"
+      "    (chk! \"istft_fill_seam_slots >= 0\" (fx>= (p-ss pl 176 tb 2048 ss 256) 0))"
+      "    (ffi-write-i64 w 0 4607182418800017408) (ffi-write-i64 w 8 4607182418800017408)"
+      "    (chk! \"istft_scan_win normal\" (fx= (p-sw w 16 2 1 out 16) 0))"
+      "    (ffi-write-i64 w 0 9218868437227405312) (chk! \"istft_scan_win +Inf -> -1\" (fx= (p-sw w 16 2 1 out 16) -1))"
+      "    (ffi-write-i64 w 0 0) (ffi-write-i64 w 8 0) (chk! \"istft_scan_win zero -> -2\" (fx= (p-sw w 16 2 1 out 16) -2))"
+      "    (chk! \"istft_nola_sel\" (and (fx= (p-ns 64 64 16 100 out 40) 0) (fx= (ffi-read-i64-fx out 32) 0)))"
+      "    (chk! \"istft_pass2_seg\" (fx= (p-p2 tb 2048 1 0 100 48 1008 out 32) 0))"
+      "    (chk! \"istft_ext_plan\" (and (fx= (p-ep 8 8 5 16 out 32) 0) (fx> (ffi-read-i64-fx out 24) 0)))"
+      "    (ffi-write-i64 w 0 4607182418800017408) (ffi-write-i64 w 8 4611686018427387904) (ffi-write-i64 w 16 4607182418800017408) (ffi-write-i64 w 24 4607182418800017408)"
+      "    (chk! \"istft_ext_build_max_tabs\" (fx= (p-mt w 32 4 4 2 2 wp 32 mt 128) 0))"
+      "    (chk! \"istft_ext_nola_band DBL_TRUE_MIN\" (and (fx= (p-nb 1 out 24) 1) (fx= (ffi-read-i64-fx out 0) -1074)))"
+      "    (ffi-write-i64 rf 0 1) (ffi-write-i64 rf 8 9218868437227405311)"
+      "    (chk! \"istft_ext_scan_frame spread\" (and (fx= (p-sf rf 16 im 16 2 1 out 24) 1) (fx= (ffi-read-i64-fx out 16) 1)))"
+      "    (chk! \"istft_ext_band_mask DBL_MAX\" (and (fx= (p-bm rf 16 im 16 2 1 9218868437227405311 9218868437227405312 1 rb 16 ib 16 out 24) 1) (fx= (ffi-read-i64-fx out 0) 1023)))"
+      "    (c-free v) (c-free pl) (c-free tb) (c-free ss) (c-free w) (c-free wp) (c-free mt) (c-free out) (c-free rf) (c-free im) (c-free rb) (c-free ib))"
+      "  (print \"[OK] Direct Pure-Alien C-ABI W7C iSTFT leaves (10/10)\") t)"
+      "(def main () -> i64 (!io !ffi) (test-ops1-7!) (test-conv-panels!) (test-istft!) (print \"W7C_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; Runs 27/27 direct Pure-Alien C-ABI driver linked with native-format W7C leaf objects.
+(def- run-direct-cabi! ((tmp str) (o1 str) (o2 str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (find-tool "alien"))
+         (cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang")))
+         (drv (sh/path-join tmp "w7c_cabi_drv.aln"))
+         (drv-o (sh/path-join tmp "w7c_cabi_drv.o"))
+         (bin (sh/path-join tmp "w7c_cabi_drv")))
+    (chk! "C linker required for W7C C-ABI driver" (stringp cc))
+    (write-file drv (cat (cabi-decls) "\n" (read-file "tests/ml/ffi/m18_w7c_conv_panels.aln") "\n" (cabi-tests-src) "\n"))
+    (let ((cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv "--out-obj" drv-o) "")))
+      (chk! (cat "compile W7C C-ABI driver failed: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+    (let ((lr (sh/exec-cmd (list (str cc) "-O2" drv-o o1 o2 "-lm" "-o" bin) "")))
+      (chk! (cat "link W7C C-ABI driver failed: " (at lr 2)) (fx= (at lr 0) 0)))
+    (let ((rr (sh/exec-cmd (list bin) "")))
+      (chk! (cat "run W7C C-ABI driver failed: " (at rr 1) (at rr 2))
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_DIRECT_CABI_OK"))))
+    t))
+
+;; C11 parity harness part 1: externs, taps sweep, NF/iSTFT, and R2 H1-H3 + M1-M4 exact regressions.
+(def- c11-parity-part1 () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <assert.h>"
+      "#include <fenv.h>"
+      "#include <float.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef struct { int64_t r0, r1; } Pr1Range;"
+      "typedef struct { int64_t lo, hi; } RtPr1Nf1d;"
+      "typedef struct { int64_t kh_lo, kh_hi, kw_lo, kw_hi; } RtPr1Nf2d;"
+      "typedef struct { int64_t fl, fh, tap_lo, tap_hi, mode; } Pr1IstftNolaSel;"
+      "extern int64_t pr1_as_worker_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_pad1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_pad2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_rope_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_sdpa_plan(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_sdpa_causal_nkeys(int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pr1_as_has_any_nf_f32(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t pr1_as_scan_nf_1d(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pr1_as_scan_nf_2d(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pr1_as_conv1d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_conv2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_conv2d_co_bounds(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_conv2d_job_coords(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_conv_t2d_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_fill_seam_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_scan_win(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_nola_sel(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_pass2_seg(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_ext_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_ext_build_max_tabs(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_ext_nola_band(int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_ext_scan_frame(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pr1_as_istft_ext_band_mask(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "static void test_taps_and_r2_math(void) {"
+      "  /* Exact 128-bit active-tap sparse/dense threshold via live conv1d & conv2d planners. */"
+      "  int64_t c1s[8] = {1, 2, 1, 1, 64, 1, 63, 1}, c1d[8] = {1, 2, 16, 1, 3, 1, 1, 1}, p1[12];"
+      "  assert(pr1_as_conv1d_plan((const uint8_t *)c1s, 64, 0, 0, -1, 2, 128, 0, 4, (uint8_t *)p1, sizeof(p1)) == 0 && p1[0] == 1 && p1[1] == 64);"
+      "  assert(pr1_as_conv1d_plan((const uint8_t *)c1d, 64, 0, 0, -1, 32, 6, 0, 4, (uint8_t *)p1, sizeof(p1)) == 0 && p1[0] == 2);"
+      "  int64_t c2s[11] = {1, 1, 1, 1, 1, 32, 32, 1, 1, 31, 31}, c2d[11] = {1, 1, 16, 16, 4, 3, 3, 1, 1, 1, 1}, p2[13];"
+      "  assert(pr1_as_conv2d_plan((const uint8_t *)c2s, 88, 0, 1, 1024, 0, 0, 4, (uint8_t *)p2, sizeof(p2)) == 0 && p2[0] == 0);"
+      "  assert(pr1_as_conv2d_plan((const uint8_t *)c2d, 88, 0, 256, 36, 0, 0, 4, (uint8_t *)p2, sizeof(p2)) == 0 && p2[0] != 0);"
+      "  /* R3/R4 H1/M1-Sol: istft_scan_win DAZ threshold (min_nz_bits = 1 off vs DBL_MIN DAZ on) & ratio >= 2^333. */"
+      "  double wdaz[4] = {1.0, DBL_TRUE_MIN, 1.0, 1.0}, wall[4] = {DBL_TRUE_MIN, DBL_TRUE_MIN, DBL_TRUE_MIN, DBL_TRUE_MIN};"
+      "  double wrat[4] = {1e150, 1e-200, 1e150, 1e150}; uint8_t wsc[16];"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)wdaz, sizeof(wdaz), 4, 1, wsc, sizeof(wsc)) == 1);"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)wdaz, sizeof(wdaz), 4, INT64_C(0x0010000000000000), wsc, sizeof(wsc)) == 0);"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)wall, sizeof(wall), 4, INT64_C(0x0010000000000000), wsc, sizeof(wsc)) == -2);"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)wrat, sizeof(wrat), 4, 1, wsc, sizeof(wsc)) == 1);"
+      "  /* R5 M1-Sol: exact 0-ULP 1.0e100 routing parity at (wmax=1e-150, wmin=nextafter(1e-250, 0)). */"
+      "  double wcut[4] = {1e-150, nextafter(1e-250, 0.0), 1e-150, 1e-150};"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)wcut, sizeof(wcut), 4, 1, wsc, sizeof(wsc)) == 0);"
+      "  double wmax_c = 0.0, wmin_c = 0.0; memcpy(&wmax_c, wsc, 8); memcpy(&wmin_c, wsc + 8, 8);"
+      "  assert(wmax_c / wmin_c <= 1.0e100);"
+      "  /* R5 M2-Sol: DAZ min_nz_bits skips all-subnormal extreme spectrum frames (scan_frame & band_mask -> 0). */"
+      "  double srf[2] = {DBL_TRUE_MIN, DBL_TRUE_MIN}, sim[2] = {0.0, 0.0}, srb[2], sib[2]; uint8_t sfo[24], smo[24];"
+      "  assert(pr1_as_istft_ext_scan_frame((const uint8_t *)srf, 16, (const uint8_t *)sim, 16, 2, 1, sfo, 24) == 1);"
+      "  assert(pr1_as_istft_ext_scan_frame((const uint8_t *)srf, 16, (const uint8_t *)sim, 16, 2, INT64_C(0x0010000000000000), sfo, 24) == 0);"
+      "  assert(pr1_as_istft_ext_band_mask((const uint8_t *)srf, 16, (const uint8_t *)sim, 16, 2, 1, 1, 9218868437227405312LL, INT64_C(0x0010000000000000), (uint8_t *)srb, 16, (uint8_t *)sib, 16, smo, 24) == 0);"
+      "  assert(pr1_as_istft_ext_band_mask((const uint8_t *)srf, 16, (const uint8_t *)sim, 16, 2, 0, 1, 9218868437227405312LL, INT64_C(0x0010000000000000), (uint8_t *)srb, 16, (uint8_t *)sib, 16, smo, 24) == 0);"
+      "  /* R4 L1-Sol: SDPA subnormal scale rejected when DAZ bit (bit 33 of avx_nt) is set, accepted when clear. */"
+      "  int64_t sd0[5] = {1, 1, 1, 1, 0}, sd1[3] = {0, 0, 0}; uint8_t sdpl[48];"
+      "  assert(pr1_as_sdpa_plan((const uint8_t *)sd0, 40, (const uint8_t *)sd1, 24, 0, 1, 1, 1, 1, 1, 1, sdpl, 48) == 0);"
+      "  assert(pr1_as_sdpa_plan((const uint8_t *)sd0, 40, (const uint8_t *)sd1, 24, 0, 1, 1, 1, 1, 1, (INT64_C(2) << 32) | 1, sdpl, 48) == -3);"
+      "  /* R2 H2/M1: conv2d_co_bounds near INT64_MAX (no negative wrap). */"
+      "  Pr1Range rg = {0, 0};"
+      "  assert(pr1_as_conv2d_co_bounds(INT64_MAX, 0, 1, (uint8_t *)&rg, 16) == 0 && rg.r0 == 0 && rg.r1 == INT64_MAX);"
+      "  assert(pr1_as_conv2d_co_bounds(INT64_MAX, 1, 2, (uint8_t *)&rg, 16) == 0 && rg.r0 > 0 && rg.r1 == INT64_MAX && rg.r0 < rg.r1);"
+      "  /* R2 M3/M1: pr1_split_pt exact 128-by-64 division. */"
+      "  assert(pr1_as_worker_range(INT64_MAX - 1, INT64_MAX - 2, INT64_MAX, (uint8_t *)&rg, 16) == 0 && rg.r0 == INT64_MAX - 3 && rg.r1 == INT64_MAX - 2);"
+      "  assert(pr1_as_worker_range(INT64_MAX - 1, INT64_MAX - 1, INT64_MAX, (uint8_t *)&rg, 16) == 0 && rg.r1 == INT64_MAX - 1);"
+      "  assert(pr1_as_worker_range((1LL << 33) - 1, 1LL << 31, 1LL << 33, (uint8_t *)&rg, 16) == 0 && rg.r0 == (1LL << 31) - 1 && rg.r1 == (1LL << 31));"
+      "  /* R2 H3/M2: istft_nola_sel OOB pos rejection & overflow-free tap_hi + hop. */"
+      "  Pr1IstftNolaSel ns = {0};"
+      "  assert(pr1_as_istft_nola_sel(1, 8, 2, 8, (uint8_t *)&ns, sizeof(ns)) < 0);"
+      "  assert(pr1_as_istft_nola_sel(4, 4, 2, 10, (uint8_t *)&ns, sizeof(ns)) < 0);"
+      "  assert(pr1_as_istft_nola_sel(1, (1LL << 62) + 10, (1LL << 62) + 5, (1LL << 62) + 9, (uint8_t *)&ns, sizeof(ns)) == 0 && ns.mode == 1);"
+      "  /* R2 H1-Neon: istft_ext_plan rejects non-pow2 n_fft and n_bins != n_fft/2 + 1. */"
+      "  uint8_t ep[32];"
+      "  assert(pr1_as_istft_ext_plan(8, 8, INT64_MAX, 16, ep, 32) < 0);"
+      "  assert(pr1_as_istft_ext_plan(6, 6, 4, 16, ep, 32) < 0);"
+      "  assert(pr1_as_istft_ext_plan(8, 8, 5, 16, ep, 32) == 0);"
+      "  /* R2 M2-Neon: istft_fill_seam_slots with k_ov = INT64_MAX marks all frames incl. 2nd partition head. */"
+      "  int64_t fpl[22]; int64_t ftb[256]; int32_t fss[8];"
+      "  memset(fpl, 0, sizeof(fpl)); memset(ftb, 0, sizeof(ftb));"
+      "  fpl[1] = 8; fpl[6] = 2; fpl[8] = INT64_MAX;"
+      "  ftb[0] = 0; ftb[64] = 4; ftb[1] = 4; ftb[65] = 8;"
+      "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)fpl, sizeof(fpl), (const uint8_t *)ftb, sizeof(ftb), (uint8_t *)fss, sizeof(fss)) == 8);"
+      "  for (int i = 0; i < 8; ++i) assert(fss[i] >= 0);"
+      "  /* R2 M4-Neon: alo >= 2^63 with ahi == 0 must not drop ConvT2d/Conv1d nt_use to 1. */"
+      "  int64_t vct[9] = {2, 1, 1LL << 31, 2, 1, 1LL << 31, 1, 0, 0}; int64_t plct[14];"
+      "  assert(pr1_as_conv_t2d_plan((const uint8_t *)vct, 72, 0, 0, -1, 2LL * (1LL << 32), 1LL << 31, 0, 4, (uint8_t *)plct, sizeof(plct)) == 0 && plct[10] == 2);"
+      "  /* R2 M3-Sol: O(Cout) zero innermost-dim NF scan (inner_cin = 1e9, klen = 0 finishes instantly). */"
+      "  RtPr1Nf1d nf1[2]; RtPr1Nf2d nf2[2];"
+      "  assert(pr1_as_scan_nf_1d(NULL, 0, (uint8_t *)nf1, sizeof(nf1), 2, 1000000000LL, 0) == 0 && nf1[0].hi == -1 && nf1[1].hi == -1);"
+      "  assert(pr1_as_scan_nf_2d(NULL, 0, (uint8_t *)nf2, sizeof(nf2), 2, 1000000000LL, 3, 0) == 0 && nf2[0].kh_hi == -1 && nf2[1].kw_hi == -1);"
+      "}")
+    "\n"))
+
+;; C11 parity harness part 2: NF/iSTFT sweeps, single-invalid-field hostile neg-len/UINT64_MAX tests for all 24 leaves, + main.
+(def- c11-parity-part2 () -> str
+  (string-join
+    (list
+      "static void test_nf_istft_and_hostile(void) {"
+      "  float w[2 * 2 * 3 * 3]; for (int i = 0; i < 36; ++i) w[i] = (float)i;"
+      "  w[1 * 18 + 1 * 9 + 2 * 3 + 1] = INFINITY;"
+      "  RtPr1Nf2d b2[2]; memset(b2, 0, sizeof(b2));"
+      "  assert(pr1_as_scan_nf_2d((const uint8_t *)w, sizeof(w), (uint8_t *)b2, sizeof(b2), 2, 2, 3, 3) == 0);"
+      "  assert(b2[0].kh_hi == -1 && b2[1].kh_lo == 2 && b2[1].kh_hi == 2 && b2[1].kw_lo == 1 && b2[1].kw_hi == 1);"
+      "  int64_t vi[4] = {128, 32, 1, 0}; int64_t pl[22], tabs[256]; int32_t ss[256];"
+      "  assert(pr1_as_istft_plan((const uint8_t *)vi, 32, 1 | (1 << 8) | (1 << 16), 256 * 65, 256 * 65, 128, 8, (uint8_t *)pl, sizeof(pl), (uint8_t *)tabs, sizeof(tabs)) == 0);"
+      "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, sizeof(pl), (const uint8_t *)tabs, sizeof(tabs), (uint8_t *)ss, sizeof(ss)) == pl[15]);"
+      "  double win[4] = {1e200, 1.0, 2.0, 0.5}, wpad[4], mt[16];"
+      "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, sizeof(win), 4, 4, 2, 3, (uint8_t *)wpad, sizeof(wpad), (uint8_t *)mt, sizeof(mt)) == 0);"
+      "  assert(mt[0] == 1e200 && mt[1] == 1.0 && mt[2] == 1e200 && mt[3] == 1.0 && mt[6] == 2.0 && mt[7] == 0.5);"
+      "  /* Single-invalid-field hostile negative slice lengths & UINT64_MAX checks on all 24 live leaves (zero SIGILL). */"
+      "  uint8_t b[2048]; memset(b, 0, sizeof(b));"
+      "  int64_t n1 = -1, imin = INT64_MIN, imax = INT64_MAX, umax = (int64_t)UINT64_MAX;"
+      "  int64_t vp1[5] = {2, 4, 1, 1, 0}, vp2[6] = {1, 2, 2, 1, 1, 0}, vrp[4] = {2, 4, 8, 0};"
+      "  int64_t vs0[5] = {2, 4, 8, 16, 1}, vs1[3] = {0, 0, 1};"
+      "  int64_t vc1[8] = {1, 2, 6, 2, 3, 1, 1, 1}, vc2[11] = {1, 3, 8, 8, 4, 3, 3, 1, 1, 1, 1}, vct[9] = {1, 2, 4, 4, 2, 3, 3, 1, 1};"
+      "  assert(pr1_as_worker_range(10, 0, 1, b, n1) < 0 && pr1_as_worker_range(imax, 0, 1, b, imin) < 0);"
+      "  assert(pr1_as_pad1d_plan((const uint8_t *)vp1, n1, 0, 8, 4, b, 40) < 0 && pr1_as_pad1d_plan((const uint8_t *)vp1, 40, 0, 8, 4, b, n1) < 0);"
+      "  assert(pr1_as_pad2d_plan((const uint8_t *)vp2, n1, 0, 4, 4, b, 56) < 0 && pr1_as_pad2d_plan((const uint8_t *)vp2, 48, 0, 4, 4, b, n1) < 0);"
+      "  assert(pr1_as_rope_plan((const uint8_t *)vrp, n1, 0, 0, 0, 128, 32, 32, 1, b, 32) < 0 && pr1_as_rope_plan((const uint8_t *)vrp, 32, 0, 0, 0, 128, 32, 32, 1, b, n1) < 0);"
+      "  assert(pr1_as_sdpa_plan((const uint8_t *)vs0, n1, (const uint8_t *)vs1, 24, 0, 128, 256, 256, 8, 4607182418800017408LL, 1, b, 48) < 0);"
+      "  assert(pr1_as_sdpa_plan((const uint8_t *)vs0, 40, (const uint8_t *)vs1, n1, 0, 128, 256, 256, 8, 4607182418800017408LL, 1, b, 48) < 0);"
+      "  assert(pr1_as_sdpa_plan((const uint8_t *)vs0, 40, (const uint8_t *)vs1, 24, 0, 128, 256, 256, 8, 4607182418800017408LL, 1, b, n1) < 0);"
+      "  assert(pr1_as_sdpa_causal_nkeys(1, n1, imax, imax) == 0 && pr1_as_sdpa_causal_nkeys(1, umax, imax, 8) == 0);"
+      "  assert(pr1_as_has_any_nf_f32(b, n1, 0) < 0 && pr1_as_has_any_nf_f32(b, imin, 0) < 0);"
+      "  assert(pr1_as_scan_nf_1d(b, n1, b, 32, 0, 1, 3) < 0 && pr1_as_scan_nf_1d(b, 32, b, n1, 0, 1, 3) < 0);"
+      "  assert(pr1_as_scan_nf_2d(b, n1, b, 32, 0, 1, 3, 3) < 0 && pr1_as_scan_nf_2d(b, 32, b, n1, 0, 1, 3, 3) < 0);"
+      "  assert(pr1_as_conv1d_plan((const uint8_t *)vc1, n1, 0, 0, -1, 12, 12, 0, 1, b, 96) < 0 && pr1_as_conv1d_plan((const uint8_t *)vc1, 64, 0, 0, -1, 12, 12, 0, 1, b, n1) < 0);"
+      "  assert(pr1_as_conv2d_plan((const uint8_t *)vc2, n1, 0, 192, 108, 0, 0, 1, b, 104) < 0 && pr1_as_conv2d_plan((const uint8_t *)vc2, 88, 0, 192, 108, 0, 0, 1, b, n1) < 0);"
+      "  assert(pr1_as_conv2d_co_bounds(8, 0, 1, b, n1) < 0 && pr1_as_conv2d_job_coords(0, 0, 1, 1, 1, 1, 1, 1, b, n1) < 0);"
+      "  assert(pr1_as_conv2d_job_coords(99, 0, 100, 1, 1, 1, 1, 1, b, 40) < 0);"
+      "  assert(pr1_as_conv_t2d_plan((const uint8_t *)vct, n1, 0, 0, -1, 32, 36, 0, 1, b, 112) < 0 && pr1_as_conv_t2d_plan((const uint8_t *)vct, 72, 0, 0, -1, 32, 36, 0, 1, b, n1) < 0);"
+      "  assert(pr1_as_istft_plan((const uint8_t *)vi, n1, 65793, 256 * 65, 256 * 65, 128, 1, (uint8_t *)pl, 176, (uint8_t *)tabs, 2048) < 0);"
+      "  assert(pr1_as_istft_plan((const uint8_t *)vi, 32, 65793, 256 * 65, 256 * 65, 128, 1, (uint8_t *)pl, n1, (uint8_t *)tabs, 2048) < 0);"
+      "  assert(pr1_as_istft_plan((const uint8_t *)vi, 32, 65793, 256 * 65, 256 * 65, 128, 1, (uint8_t *)pl, 176, (uint8_t *)tabs, n1) < 0);"
+      "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, n1, (const uint8_t *)tabs, 2048, (uint8_t *)ss, sizeof(ss)) < 0);"
+      "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, sizeof(pl), (const uint8_t *)tabs, n1, (uint8_t *)ss, sizeof(ss)) < 0);"
+      "  assert(pr1_as_istft_fill_seam_slots((const uint8_t *)pl, sizeof(pl), (const uint8_t *)tabs, 2048, (uint8_t *)ss, n1) < 0);"
+      "  assert(pr1_as_istft_scan_win((const uint8_t *)win, n1, 4, 1, b, 16) < 0 && pr1_as_istft_scan_win((const uint8_t *)win, 32, 4, 1, b, n1) < 0 && pr1_as_istft_scan_win((const uint8_t *)win, 32, 4, 0, b, 16) < 0);"
+      "  assert(pr1_as_istft_nola_sel(4, 4, 2, 0, b, n1) < 0 && pr1_as_istft_nola_sel(4, 4, 8, 0, b, 40) < 0);"
+      "  assert(pr1_as_istft_nola_sel(4, 4, 2, imax, b, 40) < 0 && pr1_as_istft_nola_sel(4, 4, 2, -1, b, 40) < 0);"
+      "  assert(pr1_as_istft_pass2_seg((const uint8_t *)tabs, n1, 1, 0, 10, 0, 10, b, 32) < 0 && pr1_as_istft_pass2_seg((const uint8_t *)tabs, 2048, 1, 0, 10, 0, 10, b, n1) < 0);"
+      "  assert(pr1_as_istft_ext_plan(8, 8, 5, 16, b, n1) < 0);"
+      "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, n1, 4, 4, 2, 3, (uint8_t *)wpad, 32, (uint8_t *)mt, 128) < 0);"
+      "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, 32, 4, 4, 2, 3, (uint8_t *)wpad, n1, (uint8_t *)mt, 128) < 0);"
+      "  assert(pr1_as_istft_ext_build_max_tabs((const uint8_t *)win, 32, 4, 4, 2, 3, (uint8_t *)wpad, 32, (uint8_t *)mt, n1) < 0);"
+      "  assert(pr1_as_istft_ext_nola_band(1, b, n1) < 0 && pr1_as_istft_ext_nola_band(umax, b, 24) == 0 && pr1_as_istft_ext_nola_band(9218868437227405312LL, b, 24) == 0);"
+      "  assert(pr1_as_istft_ext_scan_frame(b, n1, b, 16, 2, 1, b, 24) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, n1, 2, 1, b, 24) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, 16, 2, 1, b, n1) < 0 && pr1_as_istft_ext_scan_frame(b, 16, b, 16, 2, 0, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 0, 4607182418800017408LL, 9218868437227405312LL, 1, b, n1, b, 16, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 0, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, n1, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, n1, b, 16, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, 16, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, 16, b, n1, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, 16, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 0, b, 16, b, 16, b, 24) < 0);"
+      "  assert(pr1_as_istft_ext_band_mask(b, 16, b, 16, 2, 1, 4607182418800017408LL, 9218868437227405312LL, 1, b, 16, b, 16, b, n1) < 0);"
+      "}"
+      "extern int64_t pr1_as_pack(const float*,float*,const uint8_t*,int64_t,int64_t,int64_t,int64_t,int64_t,int64_t);"
+      "extern int64_t pr1_as_sparse(const float*,const float*,float*,const uint8_t*,int64_t,const uint8_t*,int64_t,int64_t,int64_t,float);"
+      "extern int64_t pr1_as_gemm(const float*,int64_t,const float*,int64_t,float*,int64_t,const float*,int64_t,int64_t,int64_t,int64_t,int64_t);"
+      "static void test_panels(void) {"
+      "  int64_t geom[]={1,1,1,4,1,1,1,1,1,0,0}, box[]={0,-1,0,-1};"
+      "  uint8_t *g=(uint8_t*)geom, *nf=(uint8_t*)box; float x[]={1,2,3,4}, w=2, y[4], b[4];"
+      "  assert(!pr1_as_pack(x,b,g,88,4,0,4,0,1) && b[3]==4);"
+      "  assert(!pr1_as_gemm(&w,1,b,4,y,4,&w,1,1,4,1,1) && y[3]==10);"
+      "  assert(!pr1_as_sparse(x,&w,y,g,88,nf,32,1,4,0) && y[3]==8);"
+      "  assert(pr1_as_gemm(NULL,1,b,4,y,4,&w,1,1,4,1,1)<0 && pr1_as_gemm(&w,1,b,4,y,4,NULL,1,1,4,1,1)<0);"
+      "  assert(pr1_as_gemm(&w,1,b,4,y,4,&w,1,0,4,1,1)<0 && pr1_as_pack(NULL,b,g,88,4,0,4,0,1)<0);"
+      "  assert(pr1_as_pack(x,b,g,-1,4,0,4,0,1)<0 && pr1_as_sparse(x,&w,NULL,g,88,nf,32,1,4,0)<0);"
+      "  assert(pr1_as_sparse(x,&w,y,g,88,nf,-1,1,4,0)<0 && pr1_as_sparse(x,&w,y,g,88,nf,32,1,3,0)<0);"
+      "  geom[6]=0; assert(pr1_as_pack(x,b,g,88,4,0,4,0,1)<0 && pr1_as_sparse(x,&w,y,g,88,nf,32,1,4,0)<0);"
+      "}"
+      "int main(void) {"
+      "  test_taps_and_r2_math(); test_nf_istft_and_hostile(); test_panels();"
+      "  printf(\"W7C_C11_PARITY_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping test part 1: dlopen setup + Case 1 (w=[1e200,1,1,1]).
+(def- fe-ovf-part1 ((so-path str)) -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <assert.h>"
+      "#include <dlfcn.h>"
+      "#include <fenv.h>"
+      "#include <float.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <string.h>"
+      "typedef void *(*rt_open_fn)(const char *, int32_t);"
+      "typedef int32_t (*rt_close_fn)(void *);"
+      "typedef int32_t (*rt_up_fn)(void *, int32_t, const void *, int64_t, uint64_t *);"
+      "typedef int64_t (*rt_cmd_fn)(void *, const char *, uint64_t, char *, uint64_t);"
+      "typedef int32_t (*rt_dl_fn)(void *, uint64_t, void *, uint64_t, uint64_t *);"
+      "int main(void) {"
+      (cat "  void *h = dlopen(\"" so-path "\", RTLD_NOW);")
+      "  assert(h != NULL);"
+      "  rt_open_fn op = (rt_open_fn)dlsym(h, \"alien_ml_ffi_create\");"
+      "  rt_close_fn cl = (rt_close_fn)dlsym(h, \"alien_ml_ffi_destroy\");"
+      "  rt_up_fn up = (rt_up_fn)dlsym(h, \"alien_ml_ffi_upload\");"
+      "  rt_cmd_fn cmd = (rt_cmd_fn)dlsym(h, \"alien_ml_ffi_exec_cmd\");"
+      "  rt_dl_fn dl = (rt_dl_fn)dlsym(h, \"alien_ml_ffi_download\");"
+      "  assert(op && cl && up && cmd && dl);"
+      "  void *s = op(\"cpu\", 2); assert(s != NULL);"
+      "  /* Case 1 (R2 H1): extreme middle band b=2 (bc==0, hi_cut=2^280, w=[1e200,1,1,1]). */"
+      "  double re[9] = {1,0,0, 1,0,0, 1,0,0}, im[9] = {0}, win[4] = {1e200, 1.0, 1.0, 1.0};"
+      "  uint64_t hre = 0, him = 0, hw = 0;"
+      "  assert(up(s, 1, re, 9, &hre) == 0 && up(s, 1, im, 9, &him) == 0 && up(s, 1, win, 4, &hw) == 0);"
+      "  char req[256], resp[256];"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 2 0 8\", (unsigned long long)hre, (unsigned long long)him, (unsigned long long)hw);"
+      "  feclearexcept(FE_ALL_EXCEPT);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  feenableexcept(FE_OVERFLOW);"
+      "#endif"
+      "  int64_t rlen = cmd(s, req, (uint64_t)strlen(req), resp, sizeof(resp));"
+      "  int ex1 = fetestexcept(FE_OVERFLOW);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  fedisableexcept(FE_OVERFLOW);"
+      "#endif"
+      "  assert(rlen > 0 && ex1 == 0);"
+      "  unsigned long long rid = 0, out_id = 0; assert(sscanf(resp, \"OK %llu %llu\", &rid, &out_id) == 2 && out_id > 0);"
+      "  double out[8] = {0}; uint64_t nb = 0; assert(dl(s, (uint64_t)out_id, out, sizeof(out), &nb) == 0 && nb == sizeof(out));"
+      "  for (int i = 0; i < 8; ++i) {"
+      "    double exp = (i == 0 || i == 2 || i == 4) ? 2.5e-201 : 0.25;"
+      "    assert(isfinite(out[i]) && fabs(out[i] - exp) <= exp * 1e-11);"
+      "  }")
+    "\n"))
+
+;; Live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping test part 2: Cases 2a-2d (DAZ mixed/all-subnormal/SDPA + 1e150/1e-200).
+(def- fe-ovf-part2 () -> str
+  (string-join
+    (list
+      "  /* Case 2a (R3/R4): x86 DAZ + FE_DIVBYZERO|FE_OVERFLOW on mixed w=[1.0, DBL_TRUE_MIN, 1.0, 1.0] (fast path!). */"
+      "  double re2[15] = {1,0,0, 1,0,0, 1,0,0, 1,0,0, 1,0,0}, im2[15] = {0}, w2[4] = {1.0, DBL_TRUE_MIN, 1.0, 1.0};"
+      "  double w3[4] = {DBL_TRUE_MIN, DBL_TRUE_MIN, DBL_TRUE_MIN, DBL_TRUE_MIN}, w4[4] = {1e150, 1e-200, 1e150, 1e150};"
+      "  double q1[1] = {1.0}; uint64_t hre2 = 0, him2 = 0, hw2 = 0, hw3 = 0, hw4 = 0, hq1 = 0;"
+      "  assert(up(s, 1, re2, 15, &hre2) == 0 && up(s, 1, im2, 15, &him2) == 0 && up(s, 1, w2, 4, &hw2) == 0);"
+      "  assert(up(s, 1, w3, 4, &hw3) == 0 && up(s, 1, w4, 4, &hw4) == 0 && up(s, 1, q1, 1, &hq1) == 0);"
+      "#if defined(__x86_64__)"
+      "  unsigned int mxcsr0 = 0, mxcsr_daz = 0;"
+      "  __asm__ volatile(\"stmxcsr %0\" : \"=m\"(mxcsr0));"
+      "  mxcsr_daz = mxcsr0 | 0x0040u;"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr_daz));"
+      "#endif"
+      "  feclearexcept(FE_ALL_EXCEPT);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  feenableexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#endif"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 1 1 2\", (unsigned long long)hre2, (unsigned long long)him2, (unsigned long long)hw2);"
+      "  int64_t rlen2 = cmd(s, req, (uint64_t)strlen(req), resp, sizeof(resp));"
+      "  int ex2a = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "  char resp3[256];"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 4 0 1\", (unsigned long long)hre, (unsigned long long)him, (unsigned long long)hw3);"
+      "  int64_t rlen3 = cmd(s, req, (uint64_t)strlen(req), resp3, sizeof(resp3));"
+      "  int ex2b = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "  char resp_sd[256];"
+      "  snprintf(req, sizeof(req), \"CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 1 0 0x1p-1074 0 0 0\","
+      "           (unsigned long long)hq1, (unsigned long long)hq1, (unsigned long long)hq1, (unsigned long long)hq1);"
+      "  int64_t rlens = cmd(s, req, (uint64_t)strlen(req), resp_sd, sizeof(resp_sd));"
+      "  int ex2c = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  fedisableexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#endif"
+      "#if defined(__x86_64__)"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr0));"
+      "#endif"
+      "  assert(rlen2 > 0 && ex2a == 0 && ex2b == 0 && ex2c == 0);"
+      "  unsigned long long rid2 = 0, out_id2 = 0; assert(sscanf(resp, \"OK %llu %llu\", &rid2, &out_id2) == 2 && out_id2 > 0);"
+      "  double out2[2] = {0}; uint64_t nb2 = 0; assert(dl(s, (uint64_t)out_id2, out2, sizeof(out2), &nb2) == 0 && nb2 == sizeof(out2));"
+      "  for (int i = 0; i < 2; ++i) assert(isfinite(out2[i]) && fabs(out2[i] - 0.25) < 1e-12);"
+      "#if defined(__x86_64__)"
+      "  /* Under x86 DAZ: all-DBL_TRUE_MIN window rejects with zero window energy; SDPA subnormal scale rejects! */"
+      "  assert(rlen3 > 0 && strstr(resp3, \"ERR_INVALID_ARG\") != NULL && strstr(resp3, \"zero window energy\") != NULL);"
+      "  assert(rlens > 0 && strstr(resp_sd, \"ERR_INVALID_ARG\") != NULL);"
+      "#else"
+      "  (void)rlen3; (void)rlens;"
+      "#endif"
+      "  /* Case 2d (DAZ off): w=[1e150, 1e-200, 1e150, 1e150] ratio > DBL_MAX must not raise FE_OVERFLOW on wmax/wmin_pos. */"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 1 1 2\", (unsigned long long)hre2, (unsigned long long)him2, (unsigned long long)hw4);"
+      "  feclearexcept(FE_ALL_EXCEPT);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  feenableexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#endif"
+      "  int64_t rlen4 = cmd(s, req, (uint64_t)strlen(req), resp, sizeof(resp));"
+      "  int ex2d = fetestexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#if defined(__GLIBC__) && defined(__linux__)"
+      "  fedisableexcept(FE_DIVBYZERO | FE_OVERFLOW);"
+      "#endif"
+      "  assert(rlen4 > 0 && ex2d == 0 && strncmp(resp, \"OK \", 3) == 0);"
+      "  /* Case 2e (R5 H1-Sol): unmask x86 MXCSR Denormal-Operand trap (clear bit 8), verify SDPA & iSTFT keep DE bit 1 == 0! */"
+      "#if defined(__x86_64__)"
+      "  double wn[4] = {1.0, 1.0, 1.0, 1.0}; uint64_t hwn = 0; assert(up(s, 1, wn, 4, &hwn) == 0);"
+      "  unsigned int mx_de = (mxcsr0 & ~(0x0100u | 0x0040u | 0x0002u));"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mx_de));"
+      "  snprintf(req, sizeof(req), \"CPU_SDPA_BIAS_FWD %llu %llu %llu %llu 1 1 1 1 0 1.0 0 0 0\","
+      "           (unsigned long long)hq1, (unsigned long long)hq1, (unsigned long long)hq1, (unsigned long long)hq1);"
+      "  int64_t r_de1 = cmd(s, req, (uint64_t)strlen(req), resp, sizeof(resp));"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 2 0 8\", (unsigned long long)hre, (unsigned long long)him, (unsigned long long)hwn);"
+      "  int64_t r_de2 = cmd(s, req, (uint64_t)strlen(req), resp3, sizeof(resp3));"
+      "  unsigned int mx_after = 0; __asm__ volatile(\"stmxcsr %0\" : \"=m\"(mx_after));"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr0));"
+      "  assert(r_de1 > 0 && strncmp(resp, \"OK \", 3) == 0 && r_de2 > 0 && strncmp(resp3, \"OK \", 3) == 0 && (mx_after & 2u) == 0);"
+      "  /* Case 2f (R5 M2-Sol): DAZ on + extreme window + all-subnormal spectrum -> OK exact 0.0 (skips FFT). */"
+      "  double re_sub[9]; for (int i = 0; i < 9; ++i) re_sub[i] = DBL_TRUE_MIN;"
+      "  uint64_t hres = 0; assert(up(s, 1, re_sub, 9, &hres) == 0);"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr_daz));"
+      "  snprintf(req, sizeof(req), \"CPU_ISTFT_F64 %llu %llu %llu 4 2 0 8\", (unsigned long long)hres, (unsigned long long)him, (unsigned long long)hw);"
+      "  int64_t r_sub = cmd(s, req, (uint64_t)strlen(req), resp, sizeof(resp));"
+      "  __asm__ volatile(\"ldmxcsr %0\" : : \"m\"(mxcsr0));"
+      "  unsigned long long rids = 0, oids = 0; assert(r_sub > 0 && sscanf(resp, \"OK %llu %llu\", &rids, &oids) == 2 && oids > 0);"
+      "  double outs[8] = {1}; uint64_t nbs = 0; assert(dl(s, (uint64_t)oids, outs, sizeof(outs), &nbs) == 0 && nbs == sizeof(outs));"
+      "  for (int i = 0; i < 8; ++i) assert(outs[i] == 0.0);"
+      "#endif"
+      "  assert(cl(s) == 0); dlclose(h); printf(\"W7C_FE_OVERFLOW_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Runs live FE_OVERFLOW + x86 DAZ FE_DIVBYZERO trapping test against libalien_ml_rt.{so,dylib} (or explicit [SKIP] if unbuilt).
+(def- run-fe-overflow-test! ((tmp str) (cc str) (is-mac bool)) -> bool (!io !fs !fs-ro !exec)
+  (let ((so (cond ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+                  ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
+                  (t ""))))
+    (if (fx= (len so) 0)
+      (progn (print "[SKIP] Live FE_OVERFLOW/DAZ trapping test: libalien_ml_rt.{so,dylib} not built yet") t)
+      (let* ((fsrc (sh/path-join tmp "w7c_fe_ovf.c"))
+             (fbin (sh/path-join tmp "w7c_fe_ovf"))
+             (_w (write-file fsrc (cat (fe-ovf-part1 so) "\n" (fe-ovf-part2) "\n")))
+             (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" fsrc "-ldl" "-lm" "-o" fbin) ""))
+             (_c (chk! (cat "FE_OVERFLOW/DAZ test compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list fbin) "")))
+        (chk! (cat "FE_OVERFLOW/DAZ trapping test failed (SIGFPE or flag set): " (at rr 1) (at rr 2))
+              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_FE_OVERFLOW_OK")))
+        (print "[OK] Live FE_OVERFLOW + x86 DAZ (iSTFT/SDPA/all-subnormal) + unmasked MXCSR DE-trap tests passed")
+        t))))
+
+;; Compiles and runs C11 parity harness under GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind, FE_OVERFLOW, and #error check.
+(def- run-sanitizers-and-neg! ((tmp str) (o1 str) (o2 str) (is-mac bool)) -> bool (!io !fs !fs-ro !exec)
+  (let ((csrc (sh/path-join tmp "w7c_parity.c"))
+        (gcc (sh/which "gcc"))
+        (clang (sh/which "clang"))
+        (vg (sh/which "valgrind")))
+    (write-file csrc (cat (c11-parity-part1) "\n" (c11-parity-part2) "\n"))
+    (if (stringp gcc)
+      (let* ((bin (sh/path-join tmp "w7c_gcc_ssp"))
+             (cr (sh/exec-cmd (list (str gcc) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
+                                    "-fstack-protector-all" csrc o1 o2 "-lm" "-o" bin) ""))
+             (_c (chk! (cat "GCC -fstack-protector-all compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list bin) "")))
+        (chk! (cat "GCC -fstack-protector-all run failed: " (at rr 1) (at rr 2))
+              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_C11_PARITY_OK")))
+        (print "[OK] GCC -fstack-protector-all W7C parity + R2/R3 H1-H3/M1-M4 + 27-leaf hostile harness passed")
+        (if (stringp vg)
+          (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                       "--errors-for-leak-kinds=definite,indirect" bin) "")))
+            (chk! (cat "Valgrind Memcheck failed: " (at vr 1) (at vr 2))
+                  (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7C_C11_PARITY_OK")))
+            (print "[OK] Valgrind Memcheck W7C parity harness passed (0 errors, 0 leaks)"))
+          (print "[SKIP] Valgrind Memcheck W7C parity harness: valgrind not found")))
+      (print "[SKIP] GCC -fstack-protector-all W7C parity harness: gcc not found"))
+    (if (stringp clang)
+      (let* ((bin (sh/path-join tmp "w7c_clang_ubsan"))
+             (cr (sh/exec-cmd (list (str clang) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                    "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                    csrc o1 o2 "-lm" "-o" bin) ""))
+             (_c (chk! (cat "Clang trapping-UBSan compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+             (rr (sh/exec-cmd (list bin) "")))
+        (chk! (cat "Clang trapping-UBSan run failed: " (at rr 1) (at rr 2))
+              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7C_C11_PARITY_OK")))
+        (print "[OK] Clang trapping-UBSan W7C parity harness passed"))
+      (print "[SKIP] Clang trapping-UBSan W7C parity harness: clang not found"))
+    (let ((cc (or gcc clang (sh/which "cc"))))
+      (chk! "C compiler required for FE_OVERFLOW and fail-closed #error checks" (stringp cc))
+      (run-fe-overflow-test! tmp (str cc) is-mac)
+      (let* ((neg-c (sh/path-join tmp "w7c_neg_err.c"))
+             (neg-o (sh/path-join tmp "w7c_neg_err.o"))
+             (_w (write-file neg-c "#include <stdint.h>\n#include <stdbool.h>\ntypedef enum { DT_F32 = 0, DT_F64 = 1 } RtDtype;\n#include \"ext/ml/rt_cpu_pr1_ops.h\"\n"))
+             (nr (sh/exec-cmd (list (str cc) "-std=c11" "-I." "-Iext/ml" "-c" neg-c "-o" neg-o) "")))
+        (chk! "rt_cpu_pr1_ops.h must fail closed (#error) without -DALIEN_ML_HAVE_W7C_LEAVES"
+              (and (not (fx= (at nr 0) 0)) (s/contains (at nr 2) "ALIEN_ML_HAVE_W7C_LEAVES")))
+        (print "[OK] Fail-closed #error verified when -DALIEN_ML_HAVE_W7C_LEAVES is omitted")))
+    t))
+
+;; Rebuild the compute object without cache hits and require identical bytes.
+(def- check-repeat! ((tmp str) (obj str) (tgt str) (fmt str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((second (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "repeat.o" tgt fmt)))
+    (chk! (cat "non-deterministic PR1 object: " obj) (equal (read-file obj) (read-file second)))))
+
+;; Entrypoint for Wave 7C freestanding Typed Alien-S CPU PR #1 leaf certification suite.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w7c_fs"))
+         (tr (xa-try
+               (lambda () -> bool
+                 (let* ((os-name (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+                        (is-mac (equal os-name "Darwin"))
+                        (host-arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+                        (is-a64 (or (equal host-arch "aarch64") (equal host-arch "arm64")))
+                        (x64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_x64.o" "x86-64-none" "elf64"))
+                        (x64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_x64.o" "x86-64-none" "elf64"))
+                        (a64-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_a64.o" "aarch64-none" "elf64"))
+                        (a64-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_a64.o" "aarch64-none" "elf64"))
+                        (mac-1 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "pr1_m64.o" "aarch64-none" "macho64"))
+                        (mac-2 (build-audit-leaf! tmp "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "istft_m64.o" "aarch64-none" "macho64"))
+                        (h1 (cond (is-mac mac-1) (is-a64 a64-1) (t x64-1)))
+                        (h2 (cond (is-mac mac-2) (is-a64 a64-2) (t x64-2))))
+                   (check-repeat! tmp x64-1 "x86-64-none" "elf64")
+                   (check-repeat! tmp a64-1 "aarch64-none" "elf64")
+                   (check-repeat! tmp mac-1 "aarch64-none" "macho64")
+                   (print "[OK] W7C leaves verified (--strict-unpriv, 0 UND, 0 relocs) on x86-64 ELF64 + AArch64 ELF64 & Mach-O64")
+                   (let* ((ver-p (collect-elf-rt-syms
+                                   (list "Symbol table '.dynsym' contains 1 entries:"
+                                         "   1: 0000000000001000    64 FUNC    GLOBAL DEFAULT   14 pr1_as_worker_range@@W7C_V1")
+                                   0 nil (map) (map))))
+                     (chk! "versioned dynsym suffix must be stripped and caught"
+                           (get-or (cdr ver-p) "pr1_as_worker_range" nil)))
+                   (test-batch-w7c! tmp)
+                   (audit-symbols-and-rt! x64-1 x64-2 a64-1 a64-2 mac-1 mac-2 is-mac)
+                   (run-direct-cabi! tmp h1 h2)
+                   (run-sanitizers-and-neg! tmp h1 h2 is-mac)
+                   t))))
+         (_rm (sh/rm-rf tmp)))
+    (if (eq (at tr 0) 'ok)
+      (progn (print "M18_W7C_CPU_PR1_FS_OK") 0)
+      (progn (print-err (str (at tr 1))) 1))))

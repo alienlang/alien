@@ -1,0 +1,86 @@
+;;; tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln -- CPU-only test for Pure-Alien Whisper-large-v3 dual-arch PTX emitters.
+;;; Verifies all 7 pure (--caps none + zero-capability source audit) lib/audio_gpu_ptx_*.aln modules,
+;;; exact sm_80 (60 entries) and sm_90a (61 entries) PTX emission, zero .local / zero bra.uni, and ISA ops.
+
+(import str :as s)
+(import sh :as sh)
+(import audio_gpu_ptx_bundle :as pbdl)
+
+(def- check ((cond bool) (msg str)) -> i64 !io
+  (if cond 0 (progn (print-err (cat "[FAIL] " msg)) 1)))
+
+(def- count-sub-go ((txt str) (needle str) (pos i64) (nl i64) (acc i64)) -> i64
+  (let ((hit (string-find txt needle pos)))
+    (if (fx< hit 0) acc
+      (count-sub-go txt needle (fx+ hit nl) nl (fx+ acc 1)))))
+
+(def- count-sub ((txt str) (needle str)) -> i64
+  (let ((nl (len needle)))
+    (if (fx<= nl 0) 0 (count-sub-go txt needle 0 nl 0))))
+
+(def- check-pure-source ((f str)) -> i64 (!io !fs-ro)
+  (let* ((src (read-file f))
+         (bad
+           (or (s/contains src "!io")
+             (s/contains src "!fs")
+             (s/contains src "!net")
+             (s/contains src "!exec")
+             (s/contains src "!ffi")
+             (s/contains src "!try")
+             (s/contains src "!actors")
+             (s/contains src "!jit")
+             (s/contains src "!dyn")
+             (s/contains src "!trace")
+             (s/contains src "extern-c"))))
+    (check (not bad) (cat "purity source scan failed on " f))))
+
+(def- check-caps-none-list ((files (list str)) (fails i64)) -> i64 (!io !exec !fs-ro)
+  (if (null files) fails
+    (let* ((f (car files))
+           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--caps" "none" "--file" f "--check-only") ""))
+           (ok (fx= (at r 0) 0))
+           (f-chk (check ok (cat "--caps none --check-only failed on " f ": " (at r 2))))
+           (f-src (check-pure-source f)))
+      (check-caps-none-list (cdr files) (fx+ fails (fx+ f-chk f-src))))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs-ro)
+  (let* ((p80 (pbdl/emit-full-ptx-for-arch 80))
+         (p90 (pbdl/emit-full-ptx-for-arch 90))
+         (n80 (count-sub p80 ".visible .entry "))
+         (n90 (count-sub p90 ".visible .entry "))
+         (f0 (check (fx= n80 60) (cat "sm_80 entry count expected 60, got " (str n80))))
+         (f1 (check (fx= n90 61) (cat "sm_90a entry count expected 61, got " (str n90))))
+         (f2 (check (s/contains p80 ".target sm_80") "sm_80 header target"))
+         (f3 (check (s/contains p90 ".target sm_90a") "sm_90a header target"))
+         (f4 (check (not (s/contains p80 ".local")) "sm_80 zero .local"))
+         (f5 (check (not (s/contains p90 ".local")) "sm_90a zero .local"))
+         (f6 (check (not (s/contains p80 "bra.uni")) "sm_80 zero bra.uni"))
+         (f7 (check (not (s/contains p90 "bra.uni")) "sm_90a zero bra.uni"))
+         (f8 (check (and (s/contains p80 "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32")
+                         (s/contains p80 "cp.async.cg.shared.global"))
+                    "sm_80 FA2 TensorCore MMA + cp.async"))
+         (f9 (check (and (s/contains p90 "ag_fa3_sm90a_encoder_kernel")
+                         (s/contains p90 "cp.async.bulk.tensor.3d")
+                         (s/contains p90 "wgmma.mma_async")
+                         (s/contains p90 "setmaxnreg.dec.sync.aligned.u32 40;")
+                         (s/contains p90 "setmaxnreg.inc.sync.aligned.u32 232;")
+                         (not (s/contains p90 ".maxnreg"))
+                         (s/contains p90 "L_fa3_tail:")
+                         (s/contains p80 "L_fa2_tail:")
+                         (s/contains p80 "ld.global.cs.v4.u32")
+                         (s/contains p80 "st.global.v2.f32")
+                         (s/contains p80 "ld.global.v2.f32"))
+                    "sm_90a FA3 TMA + WGMMA + setmaxnreg 40/232 (no .maxnreg) + interior fast-paths + vectorized PTX"))
+         (f10 (check-caps-none-list
+                (list "lib/audio_gpu_ptx_bundle.aln"
+                      "lib/audio_gpu_ptx_mel_conv.aln"
+                      "lib/audio_gpu_ptx_decode_gemv.aln"
+                      "lib/audio_gpu_ptx_flash_decode.aln"
+                      "lib/audio_gpu_ptx_logits_beam.aln"
+                      "lib/audio_gpu_ptx_fa2_sm80.aln"
+                      "lib/audio_gpu_ptx_fa3_sm90a.aln")
+                0))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 f10))))))))))))
+    (if (fx= tot 0)
+      (progn (print "M34_AUDIO_GPU_PTX_OK") 0)
+      1)))

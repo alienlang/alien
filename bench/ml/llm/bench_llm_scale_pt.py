@@ -13,7 +13,7 @@ LM head) under torch.inference_mode() across:
   - compile_bf16      : torch.compile BF16 with static-shape masked KV cache
 
 Uses non-periodic full-rank deterministic weights W[r, c] = sin(a[r] * b[c]) * scale
-identical to bench/ml/llm/bench_llm_scale_cpu.aln and tests/ml/m13_llm_scale_bench_smoke_test.aln,
+identical to bench/ml/llm/bench_llm_scale_cpu.aln and tests/ml/framework_parity/m13_llm_scale_bench_smoke_test.aln,
 exporting full-vocabulary FP32 logits (binary f32) + Top-5 token IDs for exact parity checks.
 
 Also supports a separate apples-to-apples BF16 GEMM roofline microbenchmark

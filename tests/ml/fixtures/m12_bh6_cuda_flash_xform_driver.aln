@@ -1,6 +1,6 @@
 ;;; tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln -- Pure-Alien white-box CUDA FlashAttention / XForm launch
 ;;; regressions over ext/ml/mock_libcuda.c (no GPU), plus the SM80+ live numerical witnesses (--gpu). Every case, input,
-;;; tolerance and verdict lives here; the C side (tests/ml/m12_bh6_cuda_flash_xform_test.c) is a raw-accessor bridge.
+;;; tolerance and verdict lives here; the C side (tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c) is a raw-accessor bridge.
 ;;; Built and run by tests/ml/gpu/m12_bh6_cuda_flash_xform_test.aln (plain and under Valgrind Memcheck).
 
 (import str :as s)

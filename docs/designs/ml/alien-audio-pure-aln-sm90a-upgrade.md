@@ -4,7 +4,7 @@
 - Target Branch: `alien-audio-pure-aln` (local snapshot `b9c0c1f21b07591c4b493448f21b5f50c49ed2f6` of `origin/main` `287bd30d64b21ddf14b9679ab83186696dd1df55`)
 - Scope: 100% Pure-Alien (`.aln -> PTX`) upgrades limited to:
   - `lib/audio_gpu_ptx_*.aln` and `ext/ml/audio_gpu/{audio_drv.aln,audio_layout.aln,audio_lt_cache.aln,audio_pipeline.aln,audio_engine.aln,audio_ptx_mod.aln}`.
-  - Pure-Alien certification/differential tests in `bench/ml/audio_gpu/` and `tests/ml/llm/m34_audio_gpu_ptx_test.aln`.
+  - Pure-Alien certification/differential tests in `bench/ml/audio_gpu/` and `tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln`.
   - A minimal `<= 902` LOC and `<= 48,562` B update to `bench/ml/audio_gpu/bench_whisper_v3_e2e.py`.
   - Refreshed scorecards `bench/ml/audio_gpu/certified_{a100_sm80,h100_sm90a}.json` and `docs/ml-audio-gpu.md`.
 - Zero edits to `src/`, `tools/`, `lib/ml/`, `README.md`, `docs/README.md`, `bench/perf_guard/budgets.json`, or any `.c`/`.h`/`.cu`/`.cuh` files.
@@ -150,7 +150,7 @@ All 6 vectorized kernels preserve exact 16-byte alignment (Whisper hidden/projec
       3. On-disk SHA-256 digests of `.aln`/`.so`/PTX/harness plus pinned SHA-256 of `../ref_cu_spec/certified_h100_sm90a.json` (`ae4d439ad797d3ef1a0710d0a077819b1423dff4b21aea467a73ad80b6abf21b`), verified by checked-in Pure-Alien `bench/ml/audio_gpu/certify_audio_provenance.aln`.
       4. Checked native teardown (`active_handles: 0`), while keeping seeded 1.55B regression evidence clearly distinct from held-out official-weight speech-corpus certification.
 - **Mandatory Certification Gates (All Required Before Merge):**
-  1. **Gate C & Dual-Toolkit Gate P (`bench/ml/audio_gpu/run_gate_c.aln` + `tests/ml/llm/m34_audio_gpu_ptx_test.aln` + `bench/ml/audio_gpu/test_audio_gpu_contracts.aln`):** Explicit dual-toolkit `ptxas -O3 --verbose` under BOTH CUDA 12.8 AND CUDA 13.0 on `sm_80` (60/60) and `sm_90a` (61/61), rejecting any stderr warnings.
+  1. **Gate C & Dual-Toolkit Gate P (`bench/ml/audio_gpu/run_gate_c.aln` + `tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln` + `bench/ml/audio_gpu/test_audio_gpu_contracts.aln`):** Explicit dual-toolkit `ptxas -O3 --verbose` under BOTH CUDA 12.8 AND CUDA 13.0 on `sm_80` (60/60) and `sm_90a` (61/61), rejecting any stderr warnings.
      It verifies `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads`, `round_up_8(fa3_regs) == 168`, zero `bra.uni`, and exact SASS counts.
      Live GPU contract verification covers empty-graph rejection, real encoder-graph positive control, bucket-mismatch rejection, count-preserving duplicate-destination Cross-KV scatter mutation rejection, non-vacuous mixed-lane `-0.0h` Residual-Add bit-exactness, `max_batch=3,4`, full 1024-slot `AgPlanCache` hash-table integrity, and cleared `ENG-EV-START`/`ENG-EV-STOP`.
   2. **Shared Mechanically Enumerated READY-Path + `AgPlanCache`-Key Manifest (Used Identically by BOTH Gate Z Layers on BOTH A100-80GB and H100 `sm_90a`):** Mechanically enumerate the full 47-op READY-path manifest:

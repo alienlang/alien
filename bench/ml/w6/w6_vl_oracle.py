@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent Hugging Face oracle for tests/ml/m11_qwen3_vl_235b_test.aln (Qwen3-VL-MoE multimodal parity).
+"""Independent Hugging Face oracle for tests/ml/models/m11_qwen3_vl_235b_test.aln (Qwen3-VL-MoE multimodal parity).
 
   w6_vl_oracle.py --ckpt-dir DIR --rgb IMG.rgb --height H --width W --prompt "i,j,..." --tokens "a b ..."
                   --ref REF.safetensors [--tol 0.03]

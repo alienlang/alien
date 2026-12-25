@@ -3,7 +3,7 @@
 ;;; 1. Alien drivers with sanitizer-instrumented C runtime boundaries and FP traps:
 ;;;    tests/ml/ffi/m14_qdecode_hardening_cabi_test.aln (quantization, native helpers,
 ;;;    speculative decoding, mapped files, SIGBUS and plan matching) and
-;;;    tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the
+;;;    tests/ml/ffi/shared_callers/m14_qdecode_ffi_leak_cabi_test.aln (the QGEMM scratch belongs to the
 ;;;    session, not an exiting thread).
 ;;; 2. Reject lengths and offsets that wrap a 61-bit sum, oversized u64 fields, array
 ;;;    byte counts beyond fixnums and a 2^30 alignment. Each of 50,000 mutations must
@@ -183,7 +183,7 @@
              (cabi-o (sh/path-join dir "m14_qdecode_ffi_leak_cabi.o"))
              (_ws (write-file shim-c (ffi-leak-shim-src)))
              (ro (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                    "tests/ml/ffi/m14_qdecode_ffi_leak_cabi_test.aln"
+                                    "tests/ml/ffi/shared_callers/m14_qdecode_ffi_leak_cabi_test.aln"
                                     "--out-obj" cabi-o) ""))
              (_co (check (cat "build m14_qdecode_ffi_leak_cabi_test.aln: " (at ro 1)
                          (at ro 2)) (fx= (at ro 0) 0))))

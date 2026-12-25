@@ -1,0 +1,62 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_mock_cabi_test.aln
+;;; Pure-Alien C-ABI suite retiring the mock-CUDA selftest blocks of ext/ml/alien_ml_rt_lib.c with 1:1 assertion parity:
+;;;   1. st_session_id_limit                         (tests/ml/rt_cuda/m21_rt_cuda_mock_e.aln)
+;;;   2. st_tbe_fast_bwd_mutated_boundary            (tests/ml/rt_cuda/m21_rt_cuda_mock_e.aln)
+;;;   3. st_cuda_mock: M5 destroy-unbound fork probe, M5 worker threads, H1 DLPack exports, CR12 / R167 / Sol / W31C pins,
+;;;      plan side-effects, KERNEL_LOAD guards, alloc / memset rollback, ZERO_ONCE, teardown and M5 context lifecycle
+;;;      (tests/ml/rt_cuda/m21_rt_cuda_mock_a.aln .. m21_rt_cuda_mock_e.aln)
+;;;   4. st_cuda_mock_poison_and_guards              (tests/ml/rt_cuda/m21_rt_cuda_mock_f.aln)
+;;;   5. st_multi_session_ext_ownership_cuda         (tests/ml/rt_cuda/m21_rt_cuda_mock_g.aln)
+;;; Linked by tests/ml/m21_rt_cuda_selftest_ffi_test.aln against the m21 whitebox shim and the context-tracking CUDA mock
+;;; (ALIEN_ML_ALLOW_MOCK=1, ALIEN_ML_CUDA_LIB). Every fixture, loop and oracle lives in Alien; the shim only exposes a name
+;;; table, thin forwarders and driver-mimic hooks that record raw observations.
+
+(import m21_rt_cuda_kit)
+(import m21_rt_cuda_mock_a)
+(import m21_rt_cuda_mock_b)
+(import m21_rt_cuda_mock_c)
+(import m21_rt_cuda_mock_d)
+(import m21_rt_cuda_mock_e)
+(import m21_rt_cuda_mock_f)
+(import m21_rt_cuda_mock_g)
+
+;; Runs the st_cuda_mock body (after the M5 fork probe) on one context-tracking session, in the C selftest's order.
+(def- run-cuda-mock! () -> any (!io !ffi !fs !try !actors)
+  (let* ((cx0 (mock-open!)))
+    (mock-m5-workers! cx0)
+    (mock-h1-export! cx0)
+    (let ((cx (mock-cr12-capture! cx0)))
+      (mock-cr12-async! cx)
+      (mock-r167-smem! cx)
+      (mock-sol-m1! cx)
+      (mock-sol-m2! cx)
+      (mock-w31c-blob! cx)
+      (mock-w31c-dedup! cx)
+      (mock-w31c-stress! cx)
+      (mock-plan-side! cx)
+      (mock-kload-guards! cx)
+      (mock-direct-kload! cx)
+      (mock-alloc-memset! cx)
+      (mock-live-plan-counts! cx)
+      (mock-zero-once! cx)
+      (mock-cr12-teardown! cx)
+      (mock-h1-destroy! cx)
+      (ctx-lifecycle! cx)
+      (drv-close (mockcx-drv cx)))))
+
+;; Entrypoint: argv[1] is the private fixture dir (CWD). The only fork() (the M5 destroy-unbound probe) runs before the first
+;; actor thread exists.
+(def xa-cli-main () -> i64 (!io !ffi !fs !try !actors)
+  (enter-fix-dir!)
+  (test-reply-parsers!)
+  (session-id-limit!)
+  (tbe-fast-mutated!)
+  (let ((pre (drv-load (or (getenv-str "ALIEN_ML_CUDA_LIB") ""))))
+    (ctx-destroy-unbound! pre)
+    (run-cuda-mock!)
+    (poison-and-guards!)
+    (ext-ownership-cuda!)
+    (drv-close pre)
+    (release-scratch!)
+    (print "[PASS] m21_rt_cuda_mock: session-id-limit, tbe-fast-mutated, cuda-mock (M5, H1, CR12, R167, Sol, W31C, ZERO_ONCE), poison-and-guards, ext-ownership-cuda")
+    0))

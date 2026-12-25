@@ -1,0 +1,194 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_mock_c.aln
+;;; Part C of the Pure-Alien port of st_cuda_mock (ext/ml/alien_ml_rt_lib.c): PLAN_CREATE smem side effects, KERNEL_LOAD
+;;; dims / name / capture guards (wire and direct rt_kernel_load), the ALLOC zero-fill memset capture-failure marks, and the
+;;; live_plan_cgraph_count accounting across real PLAN_RUN and DLPack plan_run_ptrs captures. Messages match the C checks.
+
+(module m21_rt_cuda_mock_c
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (import m21_rt_cuda_mock_a)
+  (import m21_rt_cuda_mock_b)
+  (export mock-plan-side! mock-kload-guards! mock-direct-kload! mock-alloc-memset! mock-live-plan-counts!)
+
+  ;; Failed PLAN_CREATE (ALLOC ZERO_ONCE output) does not mutate earlier KERNEL_LAUNCH SMEM attributes.
+  (def mock-plan-side! ((cx MockCx)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (rt (mockcx-rt cx)) (rb (mockcx-rb cx))
+           (l (dlp-load-ptx st "pcreate_side_k" 32 1 1 0 (ptx-src "8.0" "pcreate_side_k"))) (kid (cdr l)))
+      (check! (and (= (car l) 0) (> kid 0)) "load PTX kernel for PLAN_CREATE side-effect guard")
+      (check! (rpc-err? st (cat "V1 1 PLAN_CREATE_INLINE INPUTS 1;OUTPUTS 1 1;NOPS 2;KERNEL_LAUNCH " (str kid)
+                                " 1 1 1 32 1 1 0 1 r:f32:p:0 smem=65536;ALLOC f32 4 ZERO_ONCE") rb "ERR_INVALID_ARG")
+              "PLAN_CREATE rejects ALLOC ZERO_ONCE output after KERNEL_LAUNCH smem")
+      (wb-lock)
+      (let ((cfg (fgeti (kern rt kid) "RtKernel.configured_max_dyn_smem")))
+        (wb-unlock)
+        (check! (= cfg 0) "failed PLAN_CREATE leaves earlier kernel configured_max_dyn_smem untouched (0)"))))
+
+  ;; One bad KERNEL_LOAD shape: dims / smem argument string args, expected error code, assertion message.
+  (def- kload-bad! ((cx MockCx) (bid i64) (args str) (code str) (msg str)) -> bool (!io !ffi)
+    (check! (rpc-err? (mockcx-st cx) (cat "V1 1 KERNEL_LOAD ptx " args " " (str bid)) (mockcx-rb cx) code) msg))
+
+  ;; Wire KERNEL_LOAD with bad dims / smem / name, or during CGRAPH_BEGIN, fails closed without unlinking the blob or loading a
+  ;; module mid-capture; C11 loads are not blocked by the PTX-only capture guard; the same blob then loads cleanly.
+  (def mock-kload-guards! ((cx MockCx)) -> bool (!io !ffi !fs !try)
+    (let* ((st (mockcx-st cx)) (rb (mockcx-rb cx))
+           (bid (blob-alloc! cx 512 (ptx-src "8.0" "cap_guard_k") "BLOB_ALLOC for KERNEL_LOAD capture/dims guard"
+                             "write PTX blob for KERNEL_LOAD capture/dims guard")))
+      (kload-bad! cx bid "cap_guard_k 0 1 1 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad bx=0 fails closed with ERR_INVALID_ARG without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 1 0 1 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad by=0 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 1 1 0 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad bz=0 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 4294967296 1 1 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad bx>u32 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 1 4294967296 1 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad by>u32 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 1 1 4294967296 0 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad bz>u32 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 32 1 1 -1 0" "ERR_INVALID_ARG" "KERNEL_LOAD bad smem=-1 fails closed without unlinking blob")
+      (kload-bad! cx bid "cap_guard_k 32 1 1 4294967296 0" "ERR_INVALID_ARG"
+                  "KERNEL_LOAD bad smem>u32 fails closed without unlinking blob")
+      (kload-bad! cx bid (cat (s/repeat "k" 128) " 32 1 1 0 0") "ERR_INVALID"
+                  "KERNEL_LOAD 128-byte name returns ERR_INVALID without unlinking blob")
+      (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "CGRAPH_BEGIN before KERNEL_LOAD capture guard")
+      (kload-bad! cx bid "cap_guard_k 32 1 1 0 0" "ERR_CAPTURE" "KERNEL_LOAD ptx during CGRAPH_BEGIN returns ERR_CAPTURE without unlinking blob")
+      (kload-c11-capture! cx)
+      (check! (> (rpc-ok-int st (cat "V1 1 KERNEL_LOAD ptx cap_guard_k 32 1 1 0 0 " (str bid)) rb) 0)
+              "same blob loads cleanly after capture abort (proves blob remained intact)")
+      t))
+
+  ;; Wire C11 KERNEL_LOAD during capture fails with ERR_COMPILE, never with the PTX-only ERR_CAPTURE guard.
+  (def- kload-c11-capture! ((cx MockCx)) -> bool (!io !ffi !fs !try)
+    (let* ((st (mockcx-st cx)) (rb (mockcx-rb cx))
+           (bid (blob-alloc! cx 64 "#include <stdio.h>\n" "BLOB_ALLOC for C11 capture non-regression check"
+                             "write C11 blob for capture non-regression check")))
+      (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "CGRAPH_BEGIN before wire C11 KERNEL_LOAD check")
+      (let ((r (rpc! st (cat "V1 1 KERNEL_LOAD c11 c11_cap_k 32 1 1 0 0 " (str bid)) rb)))
+        (check! (and (= (car r) 0) (equal (err-reply-code "1" (cdr r)) "ERR_COMPILE") (not (s/contains (cdr r) "ERR_CAPTURE")))
+                "wire KERNEL_LOAD c11 during CGRAPH_BEGIN is not rejected as ERR_CAPTURE"))))
+
+  ;; Direct rt_kernel_load(rt, is_ptx, name, 32, 1, 1, 0, 0, 0, NULL, code, len, ec, eb, 256) with fresh error buffers.
+  (def- kload-direct ((rt int) (ptx bool) (name str) (code str) (ec int) (eb int)) -> i64 (!io !ffi)
+    (let ((p (cstr-new! code)))
+      (zero! ec 64)
+      (zero! eb 256)
+      (let ((r (call-c-fn (c-fn (c-ptr bool c-str u32 u32 u32 u32 u32 i32 c-ptr c-ptr u64 c-ptr c-ptr u64) -> i32)
+                          (cfn "rt_kernel_load") rt ptx name 32 1 1 0 0 0 0 p (len code) ec eb 256)))
+        (free! p)
+        r)))
+
+  ;; Direct rt_kernel_load mid-capture: PTX returns ERR_CAPTURE with 0 module loads, C11 fails with ERR_COMPILE, CGRAPH_END is clean.
+  (def mock-direct-kload! ((cx MockCx)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (rt (mockcx-rt cx)) (rb (mockcx-rb cx))
+           (ec1 (alloc! 1 64 "dec1")) (eb1 (alloc! 1 256 "deb1")) (ec2 (alloc! 1 64 "dec2")) (eb2 (alloc! 1 256 "deb2")))
+      (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "CGRAPH_BEGIN before direct rt_kernel_load capture guard")
+      (wb-lock)
+      (let ((bound (wb-bind rt)))
+        (if bound (progn (gptr! "g_c6b_mod_load_orig" (sth rt "cu.cuModuleLoadDataEx"))
+                         (gi! "g_c6b_mod_load_calls" 0)
+                         (fptr! rt "RtState.cu.cuModuleLoadDataEx" (hk "count_mod_load")))
+            nil)
+        (let* ((kp (if bound (kload-direct rt t "cap_direct_ptx" (ptx-src "8.0" "cap_guard_k") ec1 eb1) 0))
+               (kc11 (if bound (kload-direct rt nil "cap_direct_c11" "#include <stdio.h>\n" ec2 eb2) 0))
+               (calls (if bound (gi "g_c6b_mod_load_calls") -1)))
+          (if bound (progn (fptr! rt "RtState.cu.cuModuleLoadDataEx" (gptr "g_c6b_mod_load_orig")) (wb-unbind rt)) nil)
+          (wb-unlock)
+          (check! (and (< kp 0) (equal (cs ec1 64) "ERR_CAPTURE") (= calls 0))
+                  "direct rt_kernel_load PTX mid-capture returns ERR_CAPTURE with 0 cuModuleLoadDataEx calls")
+          (check! (and (< kc11 0) (equal (cs ec2 64) "ERR_COMPILE")) "direct rt_kernel_load C11 mid-capture is not rejected as ERR_CAPTURE")))
+      (free! ec1)
+      (free! eb1)
+      (free! ec2)
+      (free! eb2)
+      (let ((gid (rpc-ok-int st "V1 1 CGRAPH_END" rb)))
+        (check! (> gid 0) "CGRAPH_END succeeds cleanly after direct rt_kernel_load capture guard")
+        (check! (rpc-ok? st (cat "V1 1 CGRAPH_FREE " (str gid)) rb) "CGRAPH_FREE after direct rt_kernel_load capture guard"))))
+
+  ;; cgraphs[gid].failed_capture read / reset helpers.
+  (def- cg-failed ((rt int) (gid i64)) -> bool (!io !ffi)
+    (not (= (fget (elem rt "RtState.cgraphs" "RtCudaGraph" gid) "RtCudaGraph.failed_capture") 0)))
+  ;; Clears cgraphs[gid].failed_capture.
+  (def- cg-failed-clear! ((rt int) (gid i64)) -> any (!io !ffi)
+    (fset! (elem rt "RtState.cgraphs" "RtCudaGraph" gid) "RtCudaGraph.failed_capture" 0))
+
+  ;; Runs rt_plan_exec_alloc on a zeroed POP_ALLOC f32[16] op; returns (ok . handle) with the handle cell preset to 999.
+  (def- plan-exec-alloc ((rt int)) -> (pair bool int) (!io !ffi)
+    (let* ((op (alloc! 1 (szof "RtPlanOp") "RtPlanOp")) (h (cell-new! 999)) (ec (alloc! 1 64 "aec")) (eb (alloc! 1 256 "aeb")))
+      (fset! op "RtPlanOp.kind" (kc "POP_ALLOC"))
+      (fset! op "RtPlanOp.dtype" (kc "DT_F32"))
+      (ffi-write-u64 op (k "RtPlanOp.dims") 16)
+      (ffi-write-u64 op (+ (k "RtPlanOp.dims") 8) 0)
+      (let* ((ok (not (= (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64) -> u8) (cfn "rt_plan_exec_alloc") rt op h ec eb 256) 0)))
+             (v (ffi-read-u64 h 0)))
+        (free! op)
+        (free! h)
+        (free! ec)
+        (free! eb)
+        (cons ok v))))
+
+  ;; Runs exec_compute_op(rt, {"ALLOC","f32","16"}, 3, false, NULL, 0, &h, ...); returns (ok . handle) with the cell preset to 999.
+  (def- compute-op-alloc ((rt int)) -> (pair bool int) (!io !ffi)
+    (let* ((toks (toks-new (list "ALLOC" "f32" "16"))) (h (cell-new! 999)) (ec (alloc! 1 64 "aec")) (eb (alloc! 1 256 "aeb"))
+           (ok (not (= (call-c-fn (c-fn (c-ptr c-ptr i32 bool c-ptr i32 c-ptr c-ptr c-ptr u64) -> u8) (cfn "exec_compute_op")
+                                  rt toks 3 nil 0 0 h ec eb 256) 0)))
+           (v (ffi-read-u64 h 0)))
+      (free! toks)
+      (free! h)
+      (free! ec)
+      (free! eb)
+      (cons ok v)))
+
+  ;; ALLOC zero-fill cuMemsetD8Async failure mid-capture calls rt_cgraph_mark_failed in rt_plan_exec_alloc and exec_compute_op.
+  (def mock-alloc-memset! ((cx MockCx)) -> bool (!io !ffi)
+    (let ((st (mockcx-st cx)) (rt (mockcx-rt cx)) (rb (mockcx-rb cx)))
+      (check! (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb) "CGRAPH_BEGIN before ALLOC memset capture-failure guard")
+      (wb-lock)
+      (let* ((gid (stf rt "cu.capturing_gid"))
+             (armed (and (stb rt "cu.is_capturing") (> gid 0) (wb-bind rt))))
+        (if armed
+          (progn
+            (gptr! "g_c6b_memset_orig" (sth rt "cu.cuMemsetD8Async"))
+            (gi! "g_c6b_memset_fail" 1)
+            (fptr! rt "RtState.cu.cuMemsetD8Async" (hk "fail_memset"))
+            (cg-failed-clear! rt gid))
+          nil)
+        (let* ((pa (if armed (plan-exec-alloc rt) (cons t 999)))
+               (pm (and armed (cg-failed rt gid)))
+               (_c (if armed (cg-failed-clear! rt gid) nil))
+               (oa (if armed (compute-op-alloc rt) (cons t 999)))
+               (om (and armed (cg-failed rt gid))))
+          (if armed
+            (progn (gi! "g_c6b_memset_fail" 0) (fptr! rt "RtState.cu.cuMemsetD8Async" (gptr "g_c6b_memset_orig")) (wb-unbind rt))
+            nil)
+          (wb-unlock)
+          (check! (and (not (car pa)) (= (cdr pa) 0) pm) "rt_plan_exec_alloc marks active capture failed on cuMemsetD8Async error")
+          (check! (and (not (car oa)) (= (cdr oa) 0) om) "exec_compute_op ALLOC marks active capture failed on cuMemsetD8Async error")
+          (check! (rpc-err-any? st "V1 1 CGRAPH_END" rb) "CGRAPH_END fails closed after ALLOC memset marked capture failed")))))
+
+  ;; True iff the RPC returned RT_FFI_OK with an "ERR <req> ..." reply (any code).
+  (def- rpc-err-any? ((st int) (line str) (rb int)) -> bool (!io !ffi)
+    (let ((r (rpc! st line rb))) (and (= (car r) 0) (not (equal (err-reply-code "1" (cdr r)) "")))))
+
+  ;; (live_plan_cgraph_count, rt_lt_graphs_live) under the FFI lock.
+  (def- live-counts ((rt int)) -> (pair i64 bool) (!io !ffi)
+    (wb-lock)
+    (let ((v (cons (stf rt "live_plan_cgraph_count") (lt-graphs-live? rt)))) (wb-unlock) v))
+
+  ;; Real PLAN_RUN + DLPack plan_run_ptrs capture / free maintain live_plan_cgraph_count without touching counters (1 -> 2 -> 1).
+  (def mock-live-plan-counts! ((cx MockCx)) -> bool (!io !ffi)
+    (let* ((st (mockcx-st cx)) (rt (mockcx-rt cx)) (rb (mockcx-rb cx)) (c1 (live-counts rt)))
+      (wb-lock)
+      (let* ((stream (sth rt "cu.stream")) (pa (slot-dev-ptr rt (mockcx-ha cx))) (pb (slot-dev-ptr rt (mockcx-hb cx)))
+             (po (slot-dev-ptr rt (mockcx-ho cx))))
+        (wb-unlock)
+        (check! (and (= (car c1) 1) (cdr c1) (not (= pa 0)) (not (= pb 0)) (not (= po 0)))
+                "PLAN_RUN capture sets live_plan_cgraph_count == 1 and rt_lt_graphs_live == true")
+        (let* ((pid (op! st "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1" rb))
+               (din (alloc! 2 24 "dlp in")) (dout (alloc! 1 24 "dlp out")) (f32 (kc "RT_FFI_F32")))
+          (ptr-arg! din 0 pa 4 f32 0)
+          (ptr-arg! din 1 pb 4 f32 0)
+          (ptr-arg! dout 0 po 4 f32 0)
+          (setenv! "ALIEN_ML_PLAN_CGRAPH" "1")
+          (let* ((r1 (dlp-plan-run-ptrs st pid stream 2 din 1 dout 0)) (r2 (dlp-plan-run-ptrs st pid stream 2 din 1 dout 0)))
+            (unsetenv! "ALIEN_ML_PLAN_CGRAPH")
+            (let ((c2 (live-counts rt)))
+              (check! (and (> pid 0) (= r1 0) (= r2 0) (= (car c2) 2) (cdr c2))
+                      "DLPack plan_run_ptrs capture routes through rt_plan_cg_set_exec (live_plan_cgraph_count == 2)")))
+          (free! din)
+          (free! dout)
+          (check! (= (car (rpc! st (cat "V1 1 PLAN_FREE " (str pid)) rb)) 0) "DLPack mock plan free")
+          (check! (= (car (live-counts rt)) 1) "DLPack PLAN_FREE decrements live_plan_cgraph_count (2 -> 1)"))))))

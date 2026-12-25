@@ -63,7 +63,7 @@ Parts 2 and 4 are designs for review; they require GPU hosts (A100 `sm_80`, H100
     This applies to all `B2` runs using the 128-thread path (both `ALIEN_ML_LN_WARP_ROW` opt-out and default `cols > 64`), bringing Wave 1's 128-thread `B2` path into bitwise parity with pure autograd and warp-row Stage 2.
 - Opt-out (the exact lowercase `ALIEN_ML_LN_WARP_ROW` values listed above): disables warp-per-row routing and falls back cleanly to the 128-thread (`ln_fast_*`, `swish_ln_*`) and `tiny32` (`cols < 64` plain `f32` LN) kernels.
 
-### 1.5 Automated verification (`tests/ml/gpu/m39_plan_ln_warp_row_test.aln` and `tests/ml/gpu/m1b_ptx_test.aln`)
+### 1.5 Automated verification (`tests/ml/gpu/plan/m39_plan_ln_warp_row_test.aln` and `tests/ml/gpu/m1b_ptx_test.aln`)
 
 - T1 (all 34 kernels): parse and verify, emit `sm_80` and `sm_90` via `ptx_emit_sm80`, `sm_90a` via `ptx_emit_sm90a`, plus legacy and C11 output (including all 8 Stage-2 kernels), parse all four PTX outputs with `ptx_parse`, verify `.reqntid 128, 1, 1`, 0 `bar.`, and 0 `st.global.u32`; bf16 kernels move tensor elements only via `ld/st.global.u16`.
 - T2/T3 (SIMT parity): 32 f32 forward/backward checks and 32 bitwise bf16 RNE parity checks across every claimed width (`64, 63, 48, 33, 32, 17, 1`) in both forward and backward, plus 3 cross-checks against the 128-thread kernels.
@@ -150,7 +150,7 @@ Parts 2 and 4 are designs for review; they require GPU hosts (A100 `sm_80`, H100
 - Verification:
   - R3 live A100 (`sm_80`) and H100 (`sm_90a`) hardware certification and `ptxas 12.8.93` spill sign-off (completed on commit `6a925c4dd7`): all 17/17 `RT_CUDA_PLAN_OPS_PTX` kernels compiled with 0 B stack and 0 B spill under `ptxas 12.8.93` on both `sm_80` and `sm_90a`, passed live CUDA driver JIT 17/17, passed Muon C1-C6 GPU-vs-CPU parity with cosine similarity >= 0.999998 vs CPU.
     Measured K=8 1.70M-param `ns=5` compiled-plan CUDA Graph step latency at 772 us pipelined on H100 and 1263 us pipelined on A100.
-  - R4/R5 host-path verification (no PTX kernel changes since `6a925c4dd7`, full host suite in `tests/ml/gpu/m39_plan_muon_multi_test.aln`): leaf objects and hostile C-ABI cases including the `2^30` dimension boundary, state slots, NULL-base probes, overflowing byte products, adversarial 1025-span and 2049-span permuted `O(K)` LSB radix overlap checks.
+  - R4/R5 host-path verification (no PTX kernel changes since `6a925c4dd7`, full host suite in `tests/ml/gpu/plan/m39_plan_muon_multi_test.aln`): leaf objects and hostile C-ABI cases including the `2^30` dimension boundary, state slots, NULL-base probes, overflowing byte products, adversarial 1025-span and 2049-span permuted `O(K)` LSB radix overlap checks.
     Also covers mode 4 CUDA size-only parity and cold-miss invalid-plan leak checks, and CPU consuming `USE_NORM` state-span writability vs `NO_ADVANCE` / `LR_FROM_STATE` / CUDA.
     Bit-exact parity of the ported helpers against the former C plus multi-operand NaN classification parity; the `O(K)` warm-hit compare (one call, launch list filled), its 12 input misses, and crafted-header probes (including `1 x 1` single-field mutations across all 16 header words in `blob[0..128)` leaving `io[80..]` untouched).
     `ptx_interp` execution of the leaf-built blob across all 18 launches with per-element <= 1 bf16 ULP `X0` checks, USE_NORM + ZERO_GRAD + LR_FROM_STATE + NESTEROV (`clip = 0.25`, `eps = 0.25`), and found_inf + ZERO_GRAD skip.
