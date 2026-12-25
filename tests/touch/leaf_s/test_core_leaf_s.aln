@@ -619,6 +619,18 @@
             (t (progn (print (s/trim (at e-o2 1))) (fx+ r-so (fx+ r-iso (fx+ r-san r-vg)))))))
         (progn (print "[SKIP] test_core_leaf_s (host C11 checks): no clang/gcc found") 1)))))
 
+;; GCC 13+ -O1 flags a `blk[64]` bound on am_sha256_transform when am_reload.c hashes its 32 B HMAC inner digest.
+(def- check-gcc-overread ((gcc (? str)) (root str) (wd str) (opts (list str))) -> i64 (!io !exec)
+  (cond
+    ((null gcc) (progn (print "[SKIP] test_core_leaf_s (GCC HMAC bounds): gcc not found") 1))
+    ((null opts) (progn (print "[OK] test_core_leaf_s (GCC HMAC bounds: -O1/-O2/-Os/-O3 -Werror)") 0))
+    (t (let ((r (sh/exec-cmd (list gcc "-std=c11" (car opts) "-Wall" "-Wextra" "-Werror" "-c"
+                                   (sh/path-join root "ext/touch/core/am_reload.c")
+                                   "-o" (sh/path-join wd "am_reload_gcc.o")) "")))
+         (if (fx= (at r 0) 0)
+           (check-gcc-overread gcc root wd (cdr opts))
+           (progn (print-err (cat "[FAIL] GCC HMAC bounds " (car opts) ":\n" (at r 2))) -1))))))
+
 ;; Entry point: verify 5 ELF64+Mach-O64 targets for core, AOT, & reload leaf modules, disasm, headers, isolation, sanitizers.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((root (find-root-up (or (sh/realpath ".") ".")))
@@ -646,11 +658,12 @@
               (progn
                 (print "[OK] test_core_leaf_s (5 ELF64+Mach-O64 targets: 9 core + 1 AOT + 1 reload hidden leaves, 0 UND)")
                 (let* ((r-dis (check-a64-disasm wd))
+                       (r-gcc (check-gcc-overread (find-tool "gcc") root wd (list "-O1" "-O2" "-Os" "-O3")))
                        (r-host (if (fx>= r-dis 0) (run-host-checks root wd hdr aot-hdr rl-hdr) -1)))
-                  (if (or (fx< r-dis 0) (fx< r-host 0))
+                  (if (or (fx< r-dis 0) (fx< r-gcc 0) (fx< r-host 0))
                     1
                     (progn
-                      (print (if (fx> (fx+ r-dis r-host) 0)
+                      (print (if (fx> (fx+ r-dis (fx+ r-gcc r-host)) 0)
                                "[PASSED-WITH-SKIPS] test_core_leaf_s"
                                "[PASS] test_core_leaf_s"))
                       0)))))))))))
