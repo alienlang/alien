@@ -3,7 +3,7 @@
 ;;; No float is parsed or printed; binary encoded row sizes use fixed 9-byte IEEE-754 f64 widths rather than text.
 (module db_mobile.validate
   (export MAX-ROW-BYTES MAX-WRITE-BATCH-ROWS MAX-TABLES
-    MAX-COLS MAX-LOCAL-STRUCTS MAX-TABLE-ROWS ROW-HEADER-BYTES SYNC-ROW-OVERHEAD SYNC-REG-OVERHEAD
+    MAX-COLS MAX-LOCAL-STRUCTS MAX-TABLE-ROWS row-base-bytes ROW-HEADER-BYTES SYNC-ROW-OVERHEAD SYNC-REG-OVERHEAD
     SyncGran SyncLocal SyncCell SyncRow
     ColKind ColInt ColReal ColBool ColStr ColBytes col-kind-of
     ColLimit make-collimit collimit-has-max-bytes collimit-max-bytes collimit-has-int-range collimit-min-int
@@ -425,7 +425,7 @@
     (if (fx>= i n) acc (vals-size-loop vs (fx+ i 1) n (fx+ acc (dbval-bin-size (vec-ref vs i))))))
 
   ;; Fixed per-row header + sync-granularity overhead bytes for ncols columns.
-  (def- row-base-bytes ((tbl MobileTable) (ncols i64)) -> i64
+  (def row-base-bytes ((tbl MobileTable) (ncols i64)) -> i64
     (fx+ (ROW-HEADER-BYTES)
          (match (mobiletable-sync-gran tbl)
            ((SyncLocal) 0)

@@ -24,6 +24,7 @@
     row-seg-materialize-table
     row-seg-materialize-overlay-vcache
     row-seg-range-overlay row-seg-range-overlay-budgeted-vcache row-seg-range-metered-vcache
+    delta-range-metered row-vals-enc-size
     mig-append-col mig-vec-append-i64 mig-vec-append-lim mig-null-col-per-row-bytes
     mig-rebuild-rows-null rows->put-ops)
 
@@ -199,7 +200,7 @@
     (if (fx>= i n) acc (vals-enc-size vs (fx+ i 1) n (fx+ acc (dbval-enc-size (vec-ref vs i))))))
 
   ;; Exact encoded byte size of one row's value payload (2-byte nc + DbVals).
-  (def- row-vals-enc-size ((r dbt/DbRow)) -> i64
+  (def row-vals-enc-size ((r dbt/DbRow)) -> i64
     (let ((vs (dbt/dbrow-vals r)))
       (vals-enc-size vs 0 (vec-len vs) 2)))
 
@@ -306,12 +307,7 @@
   (def row-seg-table-live-bytes ((mt val/MobileTable) (td RowSegTableDir) (row-fixed-charge i64)) -> i64
     (let* ((nrows (rowsegtabledir-nrows td))
            (n (vec-len (val/mobiletable-col-ids mt)))
-           (sync-ov (match (val/mobiletable-sync-gran mt)
-                      ((val/SyncLocal) 0)
-                      ((val/SyncRow) (val/SYNC-ROW-OVERHEAD))
-                      ((val/SyncCell) (fx+ (val/SYNC-ROW-OVERHEAD)
-                                           (fx* (if (fx> n 0) (fx- n 1) 0) (val/SYNC-REG-OVERHEAD))))))
-           (per-row (fx- (fx+ row-fixed-charge (fx+ (val/ROW-HEADER-BYTES) sync-ov)) 2))
+           (per-row (fx- (fx+ row-fixed-charge (val/row-base-bytes mt n)) 2))
            (data-bytes (fx- (rowsegtabledir-data-end td) (rowsegtabledir-data-start td)))
            (fixed-tot (cd/mul-u60 nrows per-row)))
       (if (or (fx< fixed-tot 0) (fx< data-bytes 0)) -1 (cd/add-u60 fixed-tot data-bytes))))
@@ -830,26 +826,39 @@
   (def- seek-delta ((ks (list i64)) (lo i64)) -> (list i64)
     (if (or (null ks) (fx>= (car ks) lo)) ks (seek-delta (cdr ks) lo)))
 
-  ;; Once the segment is exhausted, stop at the upper key or remaining row count.
-  (def- take-delta-rows ((ks (list i64)) (delta (map i64 dbt/DbRow)) (hi i64) (n i64)
-                         (acc (list dbt/DbRow))) -> (list dbt/DbRow)
-    (if (or (fx<= n 0) (null ks) (fx> (car ks) hi)) (reverse acc)
-      (take-delta-rows (cdr ks) delta hi (fx- n 1) (cons (get delta (car ks)) acc))))
-
-  ;; Negative skips signal either exhausted budget, never corruption. Preserve verified block progress.
-  (def- range-done ((vc vv/VerifiedCache) (dirty bool) (rows (list dbt/DbRow)) (skips i64) (left i64))
+  ;; Negative skips or payload bytes signal an exhausted budget, never corruption. Preserve verified block progress.
+  (def- range-done ((vc vv/VerifiedCache) (dirty bool) (out (pair (list dbt/DbRow) (pair i64 i64))))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
-    (vv/make-vblkresult vc dirty nil (res/Ok (cons rows (cons skips left)))))
+    (vv/make-vblkresult vc dirty nil (res/Ok out)))
 
-  ;; Two-pointer merge. Charge only spans we decode, before reading their payload, even for filtered rows.
+  ;; Take overlay rows for sorted keys up to hi, the row limit or an exhausted budget, charging each encoded size.
+  (def- take-rows ((ks (list i64)) (delta (map i64 dbt/DbRow)) (hi i64) (n i64) (skips i64) (left i64)
+                   (acc (list dbt/DbRow))) -> (pair (list dbt/DbRow) (pair i64 i64))
+    (if (or (fx<= n 0) (fx< left 0) (null ks) (fx> (car ks) hi)) (cons (reverse acc) (cons skips left))
+      (let ((r (get delta (car ks))))
+        (take-rows (cdr ks) delta hi (fx- n 1) skips (fx- left (row-vals-enc-size r)) (cons r acc)))))
+
+  ;; Probe span keys from lo without materializing or sorting the delta map. The last increment may wrap unused.
+  ;; An absent key counts as a skip, like a segment tombstone, unless the n reserved rows cover the rest of the span.
+  (def delta-range-metered ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow)))) (lo i64) (span i64)
+                            (n i64) (max-skips i64) (skips i64) (left i64) (acc (list dbt/DbRow)))
+      -> (pair (list dbt/DbRow) (pair i64 i64))
+    (if (or (fx<= span 0) (fx<= n 0) (fx< left 0) (fx> skips max-skips))
+      (cons (reverse acc) (cons (if (fx> skips max-skips) -1 skips) left))
+      (let ((r (cd/delta-lookup delta chunks lo)))
+        (delta-range-metered delta chunks (fx+ lo 1) (fx- span 1) (if r (fx- n 1) n) max-skips
+                             (if (or r (fx<= span n)) skips (fx+ skips 1))
+                             (if r (fx- left (row-vals-enc-size r)) left) (if r (cons r acc) acc)))))
+
+  ;; Two-pointer merge. Charge each visited row, even if filtered later, and segment spans before reading them.
   (def- merge-range-loop-vc ((vw vv/VerifiedView) (td RowSegTableDir) (idx i64) (dks (list i64))
                              (delta (map i64 dbt/DbRow)) (tombs (map i64 bool)) (hi-pk i64) (limit i64)
                              (max-skips i64) (skips i64) (prev-pk (? i64)) (acc (list dbt/DbRow))
                              (vc vv/VerifiedCache) (dirty bool) (left i64))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
     (cond
-      ((or (fx<= limit 0) (fx>= idx (rowsegtabledir-nrows td)))
-       (range-done vc dirty (take-delta-rows dks delta hi-pk limit acc) skips left))
+      ((or (fx<= limit 0) (fx< left 0) (fx>= idx (rowsegtabledir-nrows td)))
+       (range-done vc dirty (take-rows dks delta hi-pk limit skips left acc)))
       (t
        (let* ((rp (read-pk-vc vw td idx vc dirty))
               (vc1 (vv/vblkresult-vcache rp))
@@ -857,40 +866,40 @@
          (with-cached-block spk rp vc1 d1
            (cond
              ((and (not (null prev-pk)) (fx<= spk prev-pk)) (vblk-err vc1 d1 (vv/vv-id vw) (cd/CodecBadPayload)))
-             ((fx> spk hi-pk) (range-done vc1 d1 (take-delta-rows dks delta hi-pk limit acc) skips left))
+             ((fx> spk hi-pk) (range-done vc1 d1 (take-rows dks delta hi-pk limit skips left acc)))
              ((has tombs spk)
               (let ((ns (fx+ skips 1)))
                 (if (fx> ns max-skips)
-                  (range-done vc1 d1 nil -1 left)
+                  (range-done vc1 d1 (cons nil (cons -1 left)))
                   (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk limit
                                        max-skips ns spk acc vc1 d1 left))))
              ((and (not (null dks)) (fx<= (car dks) spk))
-              (let ((dk (car dks)) (eq? (fx= (car dks) spk)))
+              (let ((dr (get delta (car dks))) (eq? (fx= (car dks) spk)))
                 (merge-range-loop-vc vw td (if eq? (fx+ idx 1) idx) (cdr dks) delta tombs hi-pk (fx- limit 1)
                                      max-skips skips (if eq? spk prev-pk)
-                                     (cons (get delta dk) acc) vc1 d1 left)))
+                                     (cons dr acc) vc1 d1 (fx- left (row-vals-enc-size dr)))))
              (t
               (let ((rs (read-row-span-vc vw td idx vc1 d1)))
                 (with-block sp rs
                   (let ((rem (fx- left (fx- (cdr sp) (car sp))))
                         (vc2 (vv/vblkresult-vcache rs)) (d2 (vv/vblkresult-dirty rs)))
-                    (if (fx< rem 0) (range-done vc2 d2 nil -1 rem)
+                    (if (fx< rem 0) (range-done vc2 d2 (cons nil (cons skips rem)))
                       (let ((dr (decode-row-span-vc vw td spk (car sp) (cdr sp) vc2 d2)))
                         (with-block r dr
                           (merge-range-loop-vc vw td (fx+ idx 1) dks delta tombs hi-pk (fx- limit 1)
                             max-skips skips spk (cons r acc) (vv/vblkresult-vcache dr)
                             (vv/vblkresult-dirty dr) rem))))))))))))))
 
-  ;; Return (live rows . (skips . remaining decode bytes)). Only segment rows consume the decode budget.
+  ;; Return (live rows . (skips . remaining payload bytes)). Segment and overlay rows share one budget.
   (def row-seg-range-metered-vcache ((view (? RowSegView)) (tid i64) (delta (map i64 dbt/DbRow))
                                     (tombs (map i64 bool)) (lo-pk i64) (hi-pk i64) (limit i64)
                                     (max-skips i64) (left i64) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) cd/CodecErr))
-    (if (or (fx> lo-pk hi-pk) (fx<= limit 0)) (range-done vcache nil nil 0 left)
+    (if (or (fx> lo-pk hi-pk) (fx<= limit 0)) (range-done vcache nil (cons nil (cons 0 left)))
       (let ((dks (seek-delta (map-keys delta) lo-pk))
             (td (if (null view) nil (row-seg-find-table view tid))))
         (if (or (null view) (null td) (fx= (rowsegtabledir-nrows td) 0))
-          (range-done vcache nil (take-delta-rows dks delta hi-pk limit nil) 0 left)
+          (range-done vcache nil (take-rows dks delta hi-pk limit 0 left nil))
           (let ((vw (rowsegview-vv view)))
             (bind (start ok vc1 d1 cid)
                   (vv/vv-bsearch-lower-i61 vw vcache (rowsegtabledir-pk-off td) (rowsegtabledir-nrows td) lo-pk)

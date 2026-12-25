@@ -9,8 +9,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved [mobile scalar quantization and packed dot products](../ext/ml_mobile/ampk_scalar_s.aln) to
   freestanding Typed Alien-S, preserving the C API and the two-lane floating-point reduction order.
 
-- Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget after reopening small rows
-  with large column limits. Segment reads now charge stored row bytes before decoding.
+- Fixed [AlienDB Mobile](db-mobile.md) queries that exceeded the heap budget for small rows with large column limits.
+  Rows now charge their stored bytes in memory, after a checkpoint and after a reopen. A page reserves only its own
+  rows and one lookahead. Selecting a narrow column from wide in-memory rows now charges every full row the query
+  visits, as reads after a reopen already did, so such a query may need a larger `maxHeap`. In-memory ranges charge
+  work for absent keys. Scans charge 16 units of work for each stored row, and also for deleted rows that a checkpoint
+  has not yet removed.
 
 - Fixed [AlienDB Mobile](db-mobile.md) data loss in Chromium Incognito windows left idle for 10 minutes.
   The Web worker now keeps the active log alive while a database is open for writing.
