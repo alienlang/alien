@@ -2342,7 +2342,7 @@
 ;; Kill status of C adapter mutant i: 0 when its unique fragment applies, the slim driver builds against the mutated
 ;; adm_store_posix.c in wd/zm<i>, and the run on a fresh tree exits raw 1 with exactly the expected first [FAIL] line
 ;; and no [PASS]; else 1 with a report.
-(def- run-zmutant ((root str) (wd str) (cc str) (src str) (i i64) (m (vec any))) -> i64 (!io !fs !exec)
+(def- run-zmutant ((root str) (wd str) (cc str) (src str) (i i64) (m (vec any))) -> i64 (!io !fs !fs-ro !exec)
   (let* ((old (at m 1)) (hit (s/index-of src old)) (dir (sh/path-join wd (cat "zm" (str i))))
          (label (cat "[FAIL] posix_leaf_s C adapter mutant " (str i) " (" (at m 0) ")")))
     (if (or (fx< hit 0) (not (fx= hit (s/last-index-of src old))))
@@ -2354,7 +2354,9 @@
              (rb (z-build root wd cc dir exe)))
         (if (not (fx= (at rb 0) 0))
           (progn (print-err (cat label ": build failed: " (at rb 1) (at rb 2))) 1)
-          (let* ((ex (sys-exec (list exe (sh/path-join dir "tree")) ""))
+          (let* ((tree (sh/path-join dir "tree"))
+                 (ex (sys-exec (list exe tree) ""))
+                 (_rm (sh/rm-rf tree))
                  (got (first-zfail (cadr ex)))
                  (want (cat "[FAIL] posix_leaf_s w12z..w16x check "
                             (at m 3))))
@@ -2366,8 +2368,25 @@
 
 ;; Run every C adapter mutant in order; returns the number not killed.
 (def- run-zmutants ((root str) (wd str) (cc str) (src str) (xs (list (vec any))) (i i64) (bad i64)) -> i64
-      (!io !fs !exec)
+      (!io !fs !fs-ro !exec)
   (if (null xs) bad (run-zmutants root wd cc src (cdr xs) (fx+ i 1) (fx+ bad (run-zmutant root wd cc src i (car xs))))))
+
+;; Compiler for the C adapter mutants: Clang, whose -O0 build of the driver is about three times faster than GCC's,
+;; when it is present and the unmutated driver passes under it; otherwise cc.
+(def- zmutant-cc ((root str) (wd str) (cc str)) -> str (!io !fs !fs-ro !exec)
+  (let ((clang (sh/sys-which "clang")))
+    (if (null clang)
+      cc
+      (let* ((exe (sh/path-join wd "zwb_clang"))
+             (tree (sh/path-join wd "ztree_clang"))
+             (rb (z-build root wd clang (sh/path-join root "ext/db_mobile/core") exe))
+             (ex (if (fx= (at rb 0) 0) (sys-exec (list exe tree) "") (list -999 "" (at rb 2))))
+             (_rm (sh/rm-rf tree)))
+        (if (and (fx= (car ex) 0) (s/contains (cadr ex) "[PASS] posix_leaf_s w12z..w16x whitebox"))
+          clang
+          (progn (print (cat "posix_leaf_s: C adapter mutants use " cc "; the Clang baseline failed: "
+                             (cadr ex) (nth 2 ex)))
+                 cc))))))
 
 ;; Check (6): W12Z C adapter mutant-kill gate. wd/zcore.o (adm_core.c) and the whitebox leaf objects build once; the
 ;; slim driver over the unmodified adm_store_posix.c must exit raw 0 with its [PASS] line before any mutant counts.
@@ -2399,7 +2418,7 @@
                             (append (plf/q-c-mutants) (append (plb/h-c-mutants)
                                     (append (plb/n-c-mutants) (plb/f-c-mutants))))))
                 (all (append ms (append (pst/vec-stat-c-mutants) (pst/reg-c-mutants))))
-                (bad (run-zmutants root wd cc src all 0 0)))
+                (bad (run-zmutants root wd (zmutant-cc root wd cc) src all 0 0)))
            (if (fx= bad 0)
              (progn (print (cat "[PASS] posix_leaf_s W12Z to W16X C adapter mutants: slim whitebox baseline raw "
                                 "exit 0 + [PASS]; " (str (len all)) "/" (str (len all)) " killed (each mutated "

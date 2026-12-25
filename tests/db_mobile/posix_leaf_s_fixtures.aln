@@ -1111,6 +1111,8 @@
          "  int rc = (vfd >= 0 && touch_at(vfd, \"v1\") == 0 && touch_at(efd, \"f1\") == 0) ? 0 : 381;\n"
          "  if (vfd >= 0) close(vfd);\n"
          "  if (rc == 0 && touch_at(efd, \".keep\") != 0) rc = 381;\n"
+         "  /* Btrfs hides names created after the open until a rewind: list the same names everywhere. */\n"
+         "  if (rc == 0 && lseek(efd, 0, SEEK_SET) != 0) rc = 381;\n"
          "  if (rc == 0 && delete_edition_contents_except_depth(st, efd, \".keep\", true) != ADM_OK) rc = 382;\n"
          "  if (rc == 0 && (count_entries(efd) != 1 || faccessat(efd, \".keep\", F_OK, 0) != 0)) rc = 383;\n"
          "  return rc;\n}\n"

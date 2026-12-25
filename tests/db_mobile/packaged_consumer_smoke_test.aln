@@ -1830,7 +1830,8 @@
         nil))))
 
 ;; Linux-only flags enabling the mock-JNI driver's slot-op/pin counters and 4 MiB OOM fault injection (parts 9c and
-;; 9d), or nil plus a [SKIP] line on hosts whose linker lacks -Wl,--wrap.
+;; 9d), the driver's compile define first and then the link flags, or nil plus a [SKIP] line on hosts whose linker
+;; lacks -Wl,--wrap.
 (def- jni-wrap-flags ((os-name str)) -> (list str) !io
   (if (equal os-name "Linux")
     (list "-DADM_JNI_WRAP" "-Wl,--wrap=malloc,--wrap=free,--wrap=adm_jni_s_slot_op"
@@ -2113,12 +2114,17 @@
                   (progn (print-err (cat "[FAIL] adm_jni.c C11 compile: " (at c1 2))) 1)
                   (progn
                     (print "[OK] adm_jni: all 34 JNI definitions compile against the driver prototypes")
-                    (let ((c2 (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror")
-                                                   san
-                                                   (jni-wrap-flags os-name)
-                                                   (list (cat "-I" inc) (cat "-I" core-inc) drv-c jni-o jleaf-o
-                                                         shleaf-o "-pthread" "-o" drv-bin))
-                                           "")))
+                    (let* ((wrap (jni-wrap-flags os-name))
+                           ;; One driver object serves this run and every host mutant, which only relinks it.
+                           (drv-o (sh/path-join wd "jni_driver.o"))
+                           (lflags (append san (cdr wrap) (list drv-o jleaf-o shleaf-o)))
+                           (c2a (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror") san
+                                                     (if (null wrap) nil (list (car wrap)))
+                                                     (list (cat "-I" inc) (cat "-I" core-inc) "-c" drv-c "-o" drv-o))
+                                             ""))
+                           (c2 (if (fx= (at c2a 0) 0)
+                                 (sh/exec-cmd (append (cons cc lflags) (list jni-o "-pthread" "-o" drv-bin)) "")
+                                 c2a)))
                       (if (not (fx= (at c2 0) 0))
                         (progn (print-err (cat "[FAIL] adm_jni driver link: " (at c2 2))) 1)
                         (let ((rr (sh/exec-cmd (list drv-bin) "")))
@@ -2135,10 +2141,7 @@
                                      (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic") san
                                              (list (cat "-I" inc) (cat "-I" core-inc)
                                                    (cat "-I" (sh/path-join root "ext/db_mobile/android"))))
-                                     (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror") san
-                                             (jni-wrap-flags os-name)
-                                             (list (cat "-I" inc) (cat "-I" core-inc) drv-c jleaf-o shleaf-o))
-                                     wd os-name)))
+                                     lflags wd os-name)))
                             (progn (print-err (cat "[FAIL] adm_jni driver run rc=" (str (at rr 0)) " " (at rr 2))) 1)))))))))))))))
 
 ;; Verify object magic bytes (ELF64 or Mach-O 64-bit LE) of a compiled object file.

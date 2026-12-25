@@ -939,7 +939,75 @@
       ((equal (car lines) want) t)
       (t (has-line-p (cdr lines) want))))
 
-  ;; Compile each mutated adm_core_s.aln, link it with the driver, and fail (1) unless every mutant run exits with
+  ;; Second token of a top-level form text (its opening parenthesis already split off): the name it defines.
+  (def- form-name ((f str)) -> str
+    (let ((ws (s/split-str f " ")))
+      (if (pairp (cdr ws)) (car (cdr ws)) f)))
+
+  ;; True for a byte of a C identifier (a letter, a digit or _). Leaf names are C identifiers: C drivers link them.
+  (def- ident-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95) (and (fx>= c 65) (fx<= c 90))))
+
+  ;; Add the text of each form to defs under the name it defines.
+  (def- index-forms ((forms (list str)) (defs (map str str))) -> (map str str)
+    (if (null forms)
+      defs
+      (let ((name (form-name (car forms))))
+        (index-forms (cdr forms) (put defs name (cat (get-or defs name "") "\n" (car forms)))))))
+
+  ;; One pass over text from byte i, the current identifier starting at start: mark each form it names for the first
+  ;; time in used and queue that form's text on todo.
+  (def- scan-uses ((text str) (i i64) (start i64) (defs (map str str)) (used (map str bool)) (todo (list str)))
+      -> (vec any)
+    (if (and (fx< i (len text)) (ident-byte-p (char-code-at text i)))
+      (scan-uses text (fx+ i 1) start defs used todo)
+      (let* ((word (sub text start i))
+             (new (and (has defs word) (not (has used word))))
+             (used2 (if new (put used word t) used))
+             (todo2 (if new (cons (get-or defs word "") todo) todo)))
+        (if (fx< i (len text))
+          (scan-uses text (fx+ i 1) (fx+ i 1) defs used2 todo2)
+          (vec used2 todo2)))))
+
+  ;; The names of the forms that the queued texts use, directly or through other forms. Each form is queued once, so
+  ;; the walk is linear in the text of the driver and the leaves.
+  (def- reach-forms ((todo (list str)) (defs (map str str)) (used (map str bool))) -> (map str bool)
+    (if (null todo)
+      used
+      (let ((r (scan-uses (car todo) 0 0 defs used (cdr todo))))
+        (reach-forms (at r 1) defs (at r 0)))))
+
+  ;; The forms whose name is in used, in source order.
+  (def- used-forms ((forms (list str)) (used (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null forms) (reverse acc))
+      ((has used (form-name (car forms))) (used-forms (cdr forms) used (cons (car forms) acc)))
+      (t (used-forms (cdr forms) used acc))))
+
+  ;; Leaf source src cut down to the forms its driver text uses, directly or through other leaves, in source order: a
+  ;; mutant build then skips the leaves its driver never links. A leaf missed here fails the link and a lost mutant
+  ;; anchor fails its case.
+  (def- slice-leaves ((src str) (driver str)) -> str
+    (let* ((parts (s/split-str src "\n("))
+           (forms (cdr parts))
+           (used (reach-forms (list driver) (index-forms forms (map)) (map))))
+      (string-join (cons (car parts) (used-forms forms used nil)) "\n(")))
+
+  ;; Compile leaf source text src as wd/<tag>.o, link it with objs and run it. Returns #(t run-result) once the program
+  ;; ran, or #(nil failing-build-result).
+  (def- run-walk-src ((alien str) (tgt str) (wd str) (cc str) (objs (list str)) (src str) (tag str)) -> (vec any)
+        (!io !fs !exec)
+    (let* ((aln (sh/path-join wd (cat tag ".aln")))
+           (obj (sh/path-join wd (cat tag ".o")))
+           (exe (sh/path-join wd tag))
+           (_w (write-file aln src))
+           (rc (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" aln "--out-obj" obj) ""))
+           (rl (if (fx= (at rc 0) 0)
+                 (sh/exec-cmd (append (cons cc objs) (list obj "-pthread" "-lm" "-o" exe)) "")
+                 rc)))
+      (if (fx= (at rl 0) 0) (vec t (sh/exec-cmd (list exe) "")) (vec nil rl))))
+
+  ;; Compile each mutated leaf source, link it with the driver, and fail (1) unless every mutant run exits with
   ;; status exactly 1, prints no [PASS] line on either stream, and prints its exact expected [FAIL] diagnostic as a
   ;; complete stdout line (a signal, any other exit status, or a prefix match never counts as a kill).
   (def- run-core-s-walk-mutants ((alien str) (tgt str) (wd str) (cc str) (objs (list str)) (src str) (lbl str)
@@ -948,28 +1016,40 @@
     (if (null ms)
       0
       (let* ((m (car ms))
-             (tag (cat "core_s_" (s/replace-all lbl " " "_") "_mut" (str idx)))
-             (mut-aln (sh/path-join wd (cat tag ".aln")))
-             (mut-obj (sh/path-join wd (cat tag ".o")))
-             (mut-exe (sh/path-join wd tag)))
+             (tag (cat "core_s_" (s/replace-all lbl " " "_") "_mut" (str idx))))
         (if (not (s/contains src (at m 0)))
           (progn (print-err (cat "[FAIL] core_s " lbl " mutant " (str idx) ": pattern missing: " (at m 0))) 1)
-          (let* ((_w (write-file mut-aln (s/replace-all src (at m 0) (at m 1))))
-                 (rc (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" tgt "-O2" "--file" mut-aln
-                                        "--out-obj" mut-obj) ""))
-                 (rc2 (if (fx= (at rc 0) 0)
-                        (sh/exec-cmd (append (cons cc objs) (list mut-obj "-pthread" "-lm" "-o" mut-exe)) "")
-                        rc))
-                 (rr (if (fx= (at rc2 0) 0) (sh/exec-cmd (list mut-exe) "") rc2)))
+          (let* ((ran (run-walk-src alien tgt wd cc objs (s/replace-all src (at m 0) (at m 1)) tag))
+                 (rr (at ran 1)))
             (cond
-              ((not (fx= (at rc2 0) 0))
-               (progn (print-err (cat "[FAIL] core_s " lbl " mutant " (str idx) " build: " (at rc2 2))) 1))
+              ((not (at ran 0))
+               (progn (print-err (cat "[FAIL] core_s " lbl " mutant " (str idx) " build: " (at rr 2))) 1))
               ((not (and (fx= (at rr 0) 1) (not (s/contains (cat (at rr 1) (at rr 2)) "[PASS]"))
                          (has-line-p (s/split-str (at rr 1) "\n") (at m 2))))
                (progn (print-err (cat "[FAIL] core_s " lbl " mutant " (str idx) " not killed as expected (rc="
                                       (str (at rr 0)) ", want 1 + '" (at m 2) "'): " (at rr 1) (at rr 2)))
                       1))
               (t (run-core-s-walk-mutants alien tgt wd cc objs src lbl (cdr ms) (fx+ idx 1)))))))))
+
+  ;; Mutant gate of one driver spec: build the uninstrumented shim object once, require the unmutated sliced leaves to
+  ;; pass, then run every mutant against that same slice and shim object.
+  (def- run-core-s-mutant-gate ((root str) (wd str) (cc str) (tgt str) (spec (vec any)) (drv-obj str) (shim-c str)
+                                (src str)) -> i64
+        (!io !fs !fs-ro !exec)
+    (let* ((alien (sh/path-join root "build/alien"))
+           (shim-o (cat shim-c ".o"))
+           (objs (cons shim-o (cons drv-obj (at spec 4))))
+           (cut (slice-leaves src (cat (at spec 3) (read-file (sh/path-join root (at spec 2))))))
+           (rc (sh/exec-cmd (list cc "-std=c11" "-O1" (cat "-I" (sh/path-join root "ext/db_mobile/core")) "-c" shim-c
+                                  "-o" shim-o) "")))
+      (if (not (fx= (at rc 0) 0))
+        (progn (print-err (cat "[FAIL] " (at spec 1) " shim compile: " (at rc 2))) 1)
+        (let* ((ran (run-walk-src alien tgt wd cc objs cut (cat (at spec 1) "_slice"))) (rr (at ran 1)))
+          (if (and (at ran 0) (fx= (at rr 0) 0) (s/contains (at rr 1) (at spec 5)))
+            (run-core-s-walk-mutants alien tgt wd cc objs cut (at spec 0) (at spec 7) 1)
+            (progn (print-err (cat "[FAIL] " (at spec 1) " unmutated slice rc=" (str (at rr 0)) ": " (at rr 1)
+                                   (at rr 2)))
+                   1))))))
 
   ;; Compile one Pure-Alien walker driver spec {label, file stem, suite path, shim source, extra objs, pass tag,
   ;; section, mutants, optional object and source}, link with its shim, then run ASan/UBSan and exact-exit mutants.
@@ -995,8 +1075,7 @@
           (if (null out)
             1
             (let* ((ms (at spec 7))
-                   (objs (append (list "-std=c11" "-O1" (cat "-I" core-dir) shim-c drv-obj) extra))
-                   (rm (run-core-s-walk-mutants alien tgt wd cc objs (read-file src) (at spec 0) ms 1)))
+                   (rm (run-core-s-mutant-gate root wd cc tgt spec drv-obj shim-c (read-file src))))
               (if (fx= rm 0)
                 (progn (print (cat out " + " (str (len ms)) "/" (str (len ms)) " " (at spec 6) " mutants killed")) 0)
                 1)))))))
