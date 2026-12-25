@@ -1,11 +1,14 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/acr
 ;;; tools/scripts/check-test-hygiene.aln -- Fast (<1s) repo-wide test & formal-verification wiring audit (v2)
 ;;; Enforces: zero orphaned compiler/web/browser/touch (recursive, exact paths)/ml_mobile/mvc/audio_rt/multi_target tests,
-;;; ACR registry wiring (every tests/acr/net/ entry a regular .aln in a stage list, every registered stem
+;;; ACR registry wiring (every entry of the registry's fixture folders a regular, wired .aln, every registered stem
 ;;; resolvable), zero unwired Lean proofs recursively across all of bench/verify/** and lib/**, and complete
 ;;; non-duplicate Makefile verify: prerequisites.
 ;;; Also: tests/multicore suites and their make target, and identical multi-target CI copies.
+;;; Run from the repository root with --lib-dir lib --lib-dir tests/acr: the ACR folder rules come from
+;;; tests/acr/acr_fixture_registry.aln.
 
+(import acr_fixture_registry :only (layout-problems any-aln-p entry-why parent-dir))
 (import sh :as sh)
 (import str :as s)
 (import test_tree :as tt)
@@ -1220,29 +1223,35 @@
 
 ;; The registry list groups, each of which must be defined exactly once.
 (def- acr-groups () -> (list str)
-  (append (acr-stages) (list "x64-direct-fixtures")))
+  (append (acr-stages) (list "x64-direct-fixtures" "a64-only-fixtures" "win64-fixtures")))
 
-;; Items of a literal list body: #(t stems) when every item is a distinct string, else #(nil problem).
-(def- acr-list-items ((xs any) (seen (map str i64)) (acc (list str))) -> (vec any)
+;; The registry lists that name no fixture: the fixture folders, and the other .aln files of tests/acr/.
+(def- acr-dir-groups () -> (list str)
+  (list "fixture-dirs" "support-files"))
+
+;; Items of a literal list body: #(t items) when every item is a string and, unless dirs-p, a distinct safe stem, else
+;; #(nil problem). layout-problems checks the folders.
+(def- acr-list-items ((xs any) (dirs-p bool) (seen (map str i64)) (acc (list str))) -> (vec any)
   (cond
     ((null xs) (vec t (reverse acc)))
     ((or (not (pairp xs)) (not (stringp (car xs)))) (vec nil "an item is not a string literal"))
+    (dirs-p (acr-list-items (cdr xs) t seen (cons (car xs) acc)))
     ;; Mirror the registry's safe-stem-p without executing the registry being audited.
     ((let ((nm (car xs)))
        (or (equal nm "") (equal nm ".") (s/contains nm "..") (s/contains nm "/")
            (s/contains nm "\\") (fx>= (bytes-find-byte nm 0 0) 0)))
      (vec nil (cat "unsafe ACR fixture stem: " (car xs))))
     ((has seen (car xs)) (vec nil (cat "duplicate stem " (car xs))))
-    (t (acr-list-items (cdr xs) (put seen (car xs) 1) (cons (car xs) acc)))))
+    (t (acr-list-items (cdr xs) nil (put seen (car xs) 1) (cons (car xs) acc)))))
 
-;; Validate one group definition `(def[-] NAME () -> T (list "stem" ...))`: #(t stems) or #(nil problem).
-(def- acr-group-def ((f any)) -> (vec any)
+;; Validate one group definition `(def[-] NAME () -> T (list "stem" ...))`: #(t items) or #(nil problem).
+(def- acr-group-def ((f any) (dirs-p bool)) -> (vec any)
   (let ((body (if (fx= (length f) 6) (nth 5 f) nil)))
     (cond
       ((not (and (fx= (length f) 6) (null (nth 2 f)) (equal (acr-sym (nth 3 f)) "->")))
        (vec nil "not of the form (def NAME () -> T (list ...))"))
       ((not (and (pairp body) (equal (acr-sym (car body)) "list"))) (vec nil "body is not a literal (list ...)"))
-      (t (acr-list-items (cdr body) (make-map) nil)))))
+      (t (acr-list-items (cdr body) dirs-p (make-map) nil)))))
 
 ;; Walk the module body once, collecting #(group-map problems) where group-map maps each group name to its stems.
 ;; Only import, export, type, def and def- forms may appear. A def or def- names its symbol or, for a generic header
@@ -1259,12 +1268,12 @@
         ((not (member hd (list "import" "export" "type" "def" "def-")))
          (acr-scan-module (cdr forms) groups
            (cons (cat "unexpected module form " (if (equal hd "") "(not a symbol-headed list)" hd)) errs)))
-        ((not (member nm (acr-groups))) (acr-scan-module (cdr forms) groups errs))
+        ((not (or (member nm (acr-groups)) (member nm (acr-dir-groups)))) (acr-scan-module (cdr forms) groups errs))
         ((has groups nm) (acr-scan-module (cdr forms) groups (cons (cat nm ": defined more than once") errs)))
         ((pairp hdr)
          (acr-scan-module (cdr forms) (put groups nm nil) (cons (cat nm ": generic header not allowed") errs)))
         (t
-         (let ((g (acr-group-def f)))
+         (let ((g (acr-group-def f (equal nm "fixture-dirs"))))
            (if (at g 0)
              (acr-scan-module (cdr forms) (put groups nm (at g 1)) errs)
              (acr-scan-module (cdr forms) (put groups nm nil) (cons (cat nm ": " (at g 1)) errs)))))))))
@@ -1332,10 +1341,19 @@
     (t (acr-parity-problems (cdr parity) core
          (cons (cat "x64-parity-fixtures: " (car parity) " is not in x64-core-fixtures") acc)))))
 
-;; Parse and strictly validate the registry once: #(problems scheduled-map all-map all-stems). The file must hold
-;; exactly one top-level form, (module acr_fixture_registry ...), defining each group exactly once as a literal list
-;; of distinct strings, with every parity stem in the core list. Scheduled stems are the lists run-acr-tests.aln
-;; iterates; all stems add the parity and directly named sources.
+;; Problems for the stems of xs, which have no x86-64 run, that an x64 list (indexed in x64) holds as well.
+(def- acr-overlap-problems ((xs (list str)) (x64 (map str i64)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) acc)
+    ((has x64 (car xs))
+     (acr-overlap-problems (cdr xs) x64
+       (cons (cat (car xs) ": in both an x64 list and a64-only-fixtures or win64-fixtures") acc)))
+    (t (acr-overlap-problems (cdr xs) x64 acc))))
+
+;; Parse and strictly validate the registry once: #(problems scheduled-map all-map all-stems folders support-stems
+;; a64-only-stems win64-stems runner-map), runner-map leaving out the Windows-only stems. The file must hold exactly one top-level form, (module acr_fixture_registry ...), defining each group exactly once as a
+;; literal list of distinct strings, with every parity stem in the core list. Scheduled stems are the lists
+;; run-acr-tests.aln iterates; all stems add the parity and directly named sources.
 (def- acr-registry ((root str)) -> (vec any) (!fs-ro !try)
   (let* ((txt (sh/read-file-or (sh/path-join root "tests/acr/acr_fixture_registry.aln") ""))
          (pr (try-parse-lisp (mlm-strip-shebang txt)))
@@ -1345,16 +1363,23 @@
                       (equal (acr-sym (nth 1 mod)) "acr_fixture_registry")))
          (scan (if ok-mod (acr-scan-module (cdr (cdr mod)) (make-map) nil) (vec (make-map) nil)))
          (groups (at scan 0))
-         (missing (acr-missing (acr-groups) groups nil))
+         (missing (acr-missing (acr-dir-groups) groups (acr-missing (acr-groups) groups nil)))
          (core (acr-index groups (list "x64-core-fixtures") (make-map) nil))
          (sched (acr-index groups (list "x64-core-fixtures" "x64-neg-fixtures" "x64-lib-fixtures" "x64-strict-fixtures")
                   (make-map) nil))
          (all (acr-index groups (acr-groups) (make-map) nil))
+         (x64 (acr-index groups (append (acr-stages) (list "x64-direct-fixtures")) (make-map) nil))
+         (a64 (get-or groups "a64-only-fixtures" nil))
+         (win (get-or groups "win64-fixtures" nil))
          (probs (cond
                   ((not ok-mod) (list "not exactly one top-level form (module acr_fixture_registry ...)"))
                   ((not (null missing)) missing)
-                  (t (acr-parity-problems (get-or groups "x64-parity-fixtures" nil) (at core 0) (at scan 1))))))
-    (vec probs (at sched 0) (at all 0) (at all 1))))
+                  ((not (null (at scan 1))) (at scan 1))
+                  (t (acr-parity-problems (get-or groups "x64-parity-fixtures" nil) (at core 0)
+                       (acr-overlap-problems (append a64 win) (at x64 0)
+                         (layout-problems (get-or groups "fixture-dirs" nil) (get-or groups "support-files" nil))))))))
+    (vec probs (at sched 0) (at all 0) (at all 1) (get-or groups "fixture-dirs" nil) (get-or groups "support-files" nil)
+      a64 win (at (acr-index-strs a64 (at x64 0) nil) 0))))
 
 ;; Collect the stems of the (cons "stem" "needle") cases inside the hook-negative case defs, skipping quoted data and
 ;; quasiquoted data apart from its active unquote operands (direct and wrapper resolver calls belong to the lexical
@@ -1510,16 +1535,16 @@
 
 ;; Propagate sink positions backwards along the reverse call edges with a worklist that visits each key once, and
 ;; mark the literal stems reaching a sink that the registry does not hold. O(keys + edges + literal occurrences).
-;; Returns #(bad reached), reached counting the literal occurrences that reach a sink.
+;; Returns #(bad reached), reached holding every literal stem that reaches a sink.
 (def- acr-sink-flow ((work (list str)) (seen (map str i64)) (idx (map str any)) (all (map str i64))
-                     (bad (map str i64)) (n i64)) -> (vec any)
+                     (bad (map str i64)) (reached (map str i64))) -> (vec any)
   (cond
-    ((null work) (vec bad n))
-    ((has seen (car work)) (acr-sink-flow (cdr work) seen idx all bad n))
+    ((null work) (vec bad reached))
+    ((has seen (car work)) (acr-sink-flow (cdr work) seen idx all bad reached))
     (t
      (let ((e (get-or idx (car work) (vec nil nil))))
        (acr-sink-flow (acr-push (at e 1) (cdr work)) (put seen (car work) 1) idx all
-         (acr-mark-bad (at e 0) all bad) (fx+ n (length (at e 0))))))))
+         (acr-mark-bad (at e 0) all bad) (acr-mark (at e 0) "" "" reached))))))
 
 ;; Push form elements separately so a symbol in argument position is not mistaken for a quote head.
 (def- acr-push-form ((xs any) (stk (list any))) -> (list any)
@@ -1528,13 +1553,15 @@
     ((null xs) stk)
     (t (cons xs stk))))
 
-;; Also flag strings naming unregistered t*.aln files on disk outside quote and inert quasiquote data.
-(def- acr-bad-strs ((stk (list any)) (disk (map str i64)) (all (map str i64)) (bad (map str i64))) -> (map str i64)
+;; Also flag strings naming unregistered t*.aln files in disk (file name -> path) outside quote and inert quasiquote data.
+(def- acr-bad-strs ((stk (list any)) (disk (map str str)) (all (map str i64)) (bad (map str i64))) -> (map str i64)
   (cond
     ((null stk) bad)
     ((stringp (car stk))
      (acr-bad-strs (cdr stk) disk all
-       (if (and (has disk (car stk)) (not (has all (car stk)))) (put bad (car stk) 1) bad)))
+       (if (and (s/starts-with (car stk) "t") (not (has all (car stk))) (has disk (cat (car stk) ".aln")))
+         (put bad (car stk) 1)
+         bad)))
     ((pairp (car stk))
      (let* ((x (car stk)) (hd (acr-sym (car x)))
             (next (cond ((equal hd "quote") (cdr stk))
@@ -1543,116 +1570,211 @@
        (acr-bad-strs next disk all bad)))
     (t (acr-bad-strs (cdr stk) disk all bad))))
 
-;; Fixture stems (t*.aln files) of the validated tests/acr/ and tests/acr/net/ listings, indexed.
-(def- acr-disk-stems ((names (list str)) (m (map str i64))) -> (map str i64)
-  (cond
-    ((null names) m)
-    ((and (s/starts-with (car names) "t") (s/ends-with (car names) ".aln"))
-     (acr-disk-stems (cdr names) (put m (sub (car names) 0 (fx- (len (car names)) 4)) 1)))
-    (t (acr-disk-stems (cdr names) m))))
-
 ;; Argument positions that receive a fixture stem: the resolvers, and the AArch64 runner's step-table constructors
 ;; (lib-steps takes a literal list of stems).
 (def- acr-sinks () -> (list str)
   (list "fixture-src\t1" "reg/fixture-src-in\t1" "bin-step\t0" "lib-step\t0" "lib-steps\t3" "nobinfmt-step\t0"))
 
 ;; Audit literal and simple let-bound strings, (list ...) items and forwarded parameters at known argument positions,
-;; hook cases and disk-named strings. This does not evaluate computed stems, arbitrary tuples or control flow.
-(def- check-acr-runner ((root str) (rel str) (runner-p bool) (all (map str i64)) (disk (map str i64)) (fails i64))
-  -> i64 (!io !fs-ro !try)
+;; hook cases and disk-named strings. This does not evaluate computed stems, arbitrary tuples or control flow. Returns
+;; #(fails reached), reached holding the stems that the file passes to a fixture resolver or lists as hook cases.
+(def- check-acr-runner ((root str) (rel str) (runner-p bool) (all (map str i64)) (disk (map str str)) (fails i64))
+  -> (vec any) (!io !fs-ro !try)
   (let* ((pr (try-parse-lisp (mlm-strip-shebang (sh/read-file-or (sh/path-join root rel) ""))))
          (forms (if (eq (at pr 0) 'ok) (at pr 1) nil))
          (idx (acr-call-index (acr-defs forms nil) (make-map)))
          (missing (if (equal rel "tests/acr/run-acr-tests.aln") (acr-missing (acr-stages) idx nil) nil))
-         (flow (acr-sink-flow (acr-sinks) (make-map) idx all (make-map) 0))
+         (flow (acr-sink-flow (acr-sinks) (make-map) idx all (make-map) (make-map)))
          (hooks (acr-hook-stems forms nil nil))
-         (bad (acr-bad-strs forms disk all (acr-mark-bad hooks all (at flow 0)))))
-    (cond
-      ((not (eq (at pr 0) 'ok)) (print-err (cat "[FAIL] " rel ": cannot parse")) (fx+ fails 1))
-      ((and (not runner-p) (null hooks))
-       (print-err (cat "[FAIL] " rel ": missing or empty hook-negative cases")) (fx+ fails 1))
-      ((not (null missing))
-       (print-err (cat "[FAIL] " rel ": missing registry calls in run-suite: " (string-join missing "; "))) (fx+ fails 1))
-      ((and runner-p (fx= (at flow 1) 0))
-       (print-err (cat "[FAIL] " rel ": names no fixture through fixture-src")) (fx+ fails 1))
-      ((fx> (map-len bad) 0)
-       (print-err (cat "[FAIL] " rel ": names unregistered fixture(s): " (string-join (map-keys bad) " ")))
-       (fx+ fails 1))
-      (t fails))))
+         (bad (acr-bad-strs forms disk all (acr-mark-bad hooks all (at flow 0))))
+         (why (cond
+                ((not (eq (at pr 0) 'ok)) "cannot parse")
+                ((and (not runner-p) (null hooks)) "missing or empty hook-negative cases")
+                ((not (null missing)) (cat "missing registry calls in run-suite: " (string-join missing "; ")))
+                ((and runner-p (fx= (map-len (at flow 1)) 0)) "names no fixture through fixture-src")
+                ((fx> (map-len bad) 0) (cat "names unregistered or Windows-only fixture(s): " (string-join (map-keys bad) " ")))
+                (t "")))
+         (_w (if (equal why "") nil (print-err (cat "[FAIL] " rel ": " why)))))
+    (vec (if (equal why "") fails (fx+ fails 1)) (acr-mark hooks "" "" (at flow 1)))))
 
-;; Fail each .aln entry of tests/acr/ that is not a regular, non-symlink file (the runners' preflight policy).
-(def- check-acr-top-entries ((root str) (names (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+;; Add prefix + x + suffix to m for each x of xs.
+(def- acr-mark ((xs (list str)) (prefix str) (suffix str) (m (map str i64))) -> (map str i64)
+  (if (null xs) m (acr-mark (cdr xs) prefix suffix (put m (cat prefix (car xs) suffix) 1))))
+
+;; Check every entry of folder dir and record each non-directory by name in seen: #(seen fails). A file name already seen
+;; is a failure. ctx is #(root known all-map), with known holding the paths of the listed folders, testdata/ and the
+;; support files.
+(def- check-acr-entries ((ctx (vec any)) (dir str) (names (list str)) (seen (map str str)) (fails i64)) -> (vec any)
+  (!io !fs-ro !try)
   (cond
-    ((null names) fails)
-    ((and (s/ends-with (car names) ".aln") (not (fx= (acr-fmt root (cat "tests/acr/" (car names))) 32768)))
-     (print-err (cat "[FAIL] tests/acr: '" (car names) "' not a regular non-symlink file"))
-     (check-acr-top-entries root (cdr names) (fx+ fails 1)))
-    (t (check-acr-top-entries root (cdr names) fails))))
+    ((null names) (vec seen fails))
+    ((or (equal (car names) ".") (equal (car names) "..")) (check-acr-entries ctx dir (cdr names) seen fails))
+    (t
+     (let* ((nm (car names)) (path (cat dir "/" nm)) (k (acr-fmt (at ctx 0) path)) (file (not (fx= k 16384)))
+            (why (entry-why nm k (has (at ctx 1) path)
+                   (and (s/ends-with nm ".aln") (has (at ctx 2) (sub nm 0 (fx- (len nm) 4))))))
+            (dup (if (and file (has seen nm)) (cat "also present in " (get seen nm)) ""))
+            (_w (if (equal why "") nil (print-err (cat "[FAIL] " dir ": '" nm "' " why))))
+            (_d (if (equal dup "") nil (print-err (cat "[FAIL] " dir ": '" nm "' " dup)))))
+       (check-acr-entries ctx dir (cdr names) (if (and file (equal dup "")) (put seen nm path) seen)
+         (fx+ fails (fx+ (if (equal why "") 0 1) (if (equal dup "") 0 1))))))))
 
-;; Check each tests/acr/net/ entry: a regular, non-symlink .aln file, absent from tests/acr/, in a scheduled list.
-(def- check-acr-net-entries ((root str) (names (list str)) (sched (map str i64)) (fails i64)) -> i64 (!io !fs-ro !try)
-  (if (null names)
-    fails
-    (let* ((nm (car names))
-           (stem (if (s/ends-with nm ".aln") (sub nm 0 (fx- (len nm) 4)) nm))
+;; Check each fixture folder: a real, readable directory with at least one .aln file and valid entries. ok holds the
+;; folders that passed; one below a folder that failed is reported but not read. #(seen fails).
+(def- check-acr-dirs ((ctx (vec any)) (dirs (list str)) (ok (map str i64)) (seen (map str str)) (fails i64)) -> (vec any)
+  (!io !fs-ro !try)
+  (if (null dirs)
+    (vec seen fails)
+    (let* ((dir (car dirs))
+           (below (or (equal dir "tests/acr") (has ok (parent-dir dir (len dir)))))
+           (real (and below (fx= (acr-fmt (at ctx 0) dir) 16384)))
+           (r (if real (sys-readdir-result (sh/path-join (at ctx 0) dir)) nil))
            (why (cond
-                  ((or (equal nm ".") (equal nm "..")) "")
-                  ((not (s/ends-with nm ".aln")) "not an .aln fixture")
-                  ((not (fx= (acr-fmt root (cat "tests/acr/" nm)) -1)) "also present directly in tests/acr/")
-                  ((not (fx= (acr-fmt root (cat "tests/acr/net/" nm)) 32768)) "not a regular non-symlink file")
-                  ((not (has sched stem)) "unwired (in no scheduled list of tests/acr/acr_fixture_registry.aln)")
-                  (t ""))))
-      (if (equal why "")
-        (check-acr-net-entries root (cdr names) sched fails)
-        (progn
-          (print-err (cat "[FAIL] tests/acr/net: '" nm "' " why))
-          (check-acr-net-entries root (cdr names) sched (fx+ fails 1)))))))
+                  ((not below) "not checked, because its parent folder failed")
+                  ((not real) "missing or not a real (non-symlink) directory")
+                  ((numberp r) (cat "cannot list directory (errno " (str (- 0 r)) ")"))
+                  ((not (any-aln-p r)) "empty fixture folder (no .aln file)")
+                  (t "")))
+           (_w (if (equal why "") nil (print-err (cat "[FAIL] " dir ": " why))))
+           (st (check-acr-entries ctx dir (if (pairp r) r nil) seen (if (equal why "") fails (fx+ fails 1)))))
+      (check-acr-dirs ctx (cdr dirs) (if (equal why "") (put ok dir 1) ok) (at st 0) (at st 1)))))
 
-;; Check each registered stem resolves to exactly one regular, non-symlink file in tests/acr/ or tests/acr/net/.
-(def- check-acr-registered ((root str) (stems (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
-  (if (null stems)
+;; Check that a fixture folder holds each registered or support stem.
+(def- check-acr-registered ((stems (list str)) (seen (map str str)) (fails i64)) -> i64 !io
+  (cond
+    ((null stems) fails)
+    ((has seen (cat (car stems) ".aln")) (check-acr-registered (cdr stems) seen fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] tests/acr registry: '" (car stems) "' is in no fixture folder"))
+       (check-acr-registered (cdr stems) seen (fx+ fails 1))))))
+
+;; Check that each registered stem is wired: runs holds the maps of stems that some stage or runner call runs, and why
+;; says what is wrong otherwise. Merely mentioning a name is not enough.
+(def- check-acr-wired ((stems (list str)) (runs (list (map str i64))) (why str) (fails i64)) -> i64 !io
+  (cond
+    ((null stems) fails)
+    ((any-has-p runs (car stems)) (check-acr-wired (cdr stems) runs why fails))
+    (t
+     (progn
+       (print-err (cat "[FAIL] tests/acr registry: '" (car stems) "' " why))
+       (check-acr-wired (cdr stems) runs why (fx+ fails 1))))))
+
+;; True when one of the maps ms holds key k.
+(def- any-has-p ((ms (list (map str i64))) (k str)) -> bool
+  (and (not (null ms)) (or (has (car ms) k) (any-has-p (cdr ms) k))))
+
+;; The path P of every line of lines that is exactly prefix P suffix, ignoring indentation.
+(def- yml-args ((lines (list str)) (prefix str) (suffix str) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((ln (s/trim (car lines))) (n (fx- (len ln) (len suffix))))
+      (yml-args (cdr lines) prefix suffix
+        (if (and (fx> n (len prefix)) (s/starts-with ln prefix) (s/ends-with ln suffix)) (cons (sub ln (len prefix) n) acc) acc)))))
+
+;; The entries, one per line, of every `sources=(` list in lines, up to its ")". Any other line there is an entry too, so
+;; a comment or a built path fails the check of the entries.
+(def- yml-sources ((lines (list str)) (in-list bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((not in-list) (yml-sources (cdr lines) (equal ln "sources=(") acc))
+        ((equal ln ")") (yml-sources (cdr lines) nil acc))
+        (t (yml-sources (cdr lines) t (cons ln acc)))))))
+
+;; Report each input that is not the exact path of a fixture; #(named fails), named holding the stems of the rest.
+(def- check-acr-yml-inputs ((rel str) (paths (list str)) (disk (map str str)) (named (map str i64)) (fails i64)) -> (vec any) !io
+  (if (null paths)
+    (vec named fails)
+    (let* ((p (car paths)) (nm (sh/basename p)))
+      (if (equal (get-or disk nm "") p)
+        (check-acr-yml-inputs rel (cdr paths) disk (put named (sub nm 0 (fx- (len nm) 4)) 1) fails)
+        (progn
+          (print-err (cat "[FAIL] " rel ": input '" p "' is not the path of an ACR fixture"))
+          (check-acr-yml-inputs rel (cdr paths) disk named (fx+ fails 1)))))))
+
+;; Check that inputs, the files that workflow rel builds as what, are exactly the file of fixture stem.
+(def- check-acr-yml-role ((rel str) (what str) (inputs (list str)) (stem str) (disk (map str str)) (fails i64)) -> i64 !io
+  (if (equal inputs (list (get-or disk (cat stem ".aln") "")))
     fails
-    (let* ((kt (acr-fmt root (cat "tests/acr/" (car stems) ".aln")))
-           (kn (acr-fmt root (cat "tests/acr/net/" (car stems) ".aln")))
-           (ok (or (and (fx= kt 32768) (fx= kn -1)) (and (fx= kt -1) (fx= kn 32768)))))
-      (if ok
-        (check-acr-registered root (cdr stems) fails)
-        (progn
-          (print-err (cat "[FAIL] tests/acr registry: '" (car stems) "' does not resolve to exactly one regular file"
-                          " in tests/acr/ or tests/acr/net/"))
-          (check-acr-registered root (cdr stems) (fx+ fails 1)))))))
+    (progn (print-err (cat "[FAIL] " rel ": must build " stem " exactly once as the " what)) (fx+ fails 1))))
 
-;; Audit ACR fixture wiring both ways in O(R + F + A) on a clean run (plus O(B log B) to sort B reported violations
-;; on failure): real fixture root directories with readable listings, every tests/acr/net/ entry valid and scheduled
-;; (F entries), every tests/acr/ .aln entry regular, a strictly valid registry (R items, one parse and walk), every
-;; registered stem resolvable, and the static Linux runner and shared hook checks above. A is
-;; their parsed AST size: per file one parse, three linear walks and one worklist whose keys, reverse edges and literal
-;; occurrences are each bounded by A. Returns fails plus violations.
+;; Report each stem of stems that the sources list of workflow rel also names. The sources loop cannot build it.
+(def- check-acr-yml-own-step ((rel str) (stems (list str)) (named (map str i64)) (fails i64)) -> i64 !io
+  (cond
+    ((null stems) fails)
+    ((has named (car stems))
+     (progn
+       (print-err (cat "[FAIL] " rel ": sources must not list " (car stems) ", which has its own build step"))
+       (check-acr-yml-own-step rel (cdr stems) named (fx+ fails 1))))
+    (t (check-acr-yml-own-step rel (cdr stems) named fails))))
+
+;; Check the files that the Windows workflow builds: the object builder, the live runner, and the sources list, whose
+;; entries must be exact paths of fixtures and include every other stem of win64, but neither of those two. A path
+;; elsewhere in the file counts for nothing. This compares lines of text; it does not follow shell code or step conditions.
+(def- check-acr-win64 ((root str) (win64 (list str)) (disk (map str str)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let* ((rel ".github/workflows/windows-acr.yml")
+         (text (if (fx= (acr-fmt root rel) 32768) (sh/read-file-or (sh/path-join root rel) "") "")))
+    (if (equal text "")
+      (progn (print-err (cat "[FAIL] " rel ": missing, unreadable or not a regular file")) (fx+ fails 1))
+      (let* ((lines (s/split-lines text))
+             (builder (yml-args lines "cat build/xa_compiler_all.aln " " > build/win64_acr_build_all.aln" nil))
+             (live (yml-args lines "--file " " --out-obj stage/win64_acr_live.obj" nil))
+             (f1 (check-acr-yml-role rel "object builder" builder "win64_acr_build" disk fails))
+             (f2 (check-acr-yml-role rel "live runner" live "win64_acr_live" disk f1))
+             (r (check-acr-yml-inputs rel (yml-sources lines nil nil) disk (make-map) f2))
+             (own (list "win64_acr_build" "win64_acr_live"))
+             (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1))))
+        (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f3)))))
+
+;; Check that none of the runner files rels uses the registry's list of Windows-only files, outside comments.
+(def- check-acr-no-win64 ((root str) (rels (list str)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (cond
+    ((null rels) fails)
+    ((let ((raw (sh/read-file-or (sh/path-join root (car rels)) ""))) (s/contains (mlm-strip raw 0 (len raw) nil nil 0) "win64-fixtures"))
+     (progn
+       (print-err (cat "[FAIL] " (car rels) ": uses win64-fixtures, which only the Windows workflow may run"))
+       (check-acr-no-win64 root (cdr rels) (fx+ fails 1))))
+    (t (check-acr-no-win64 root (cdr rels) fails))))
+
+;; Audit ACR fixture wiring both ways in O(R + F + A) on a clean run, and O(B log B) to sort B reported violations on
+;; failure: a strictly valid registry (R items, one parse and walk), every folder of its fixture-dirs valid with only
+;; valid, registered entries of distinct names (F entries), every registered stem present and wired, and the static Linux
+;; runner and shared hook checks above. A is their parsed AST size: per file one parse, three linear walks and one
+;; worklist whose keys, reverse edges and literal occurrences are each bounded by A. Returns fails plus violations.
 (def- check-acr-fixtures ((root str) (fails i64)) -> i64 (!io !fs-ro !try)
-  (let ((top (sys-readdir-result (sh/path-join root "tests/acr")))
-        (net (sys-readdir-result (sh/path-join root "tests/acr/net")))
-        (reg (acr-registry root)))
-    (cond
-      ((not (fx= (acr-fmt root "tests/acr") 16384))
-       (print-err "[FAIL] tests/acr: missing or not a real (non-symlink) directory")
-       (fx+ fails 1))
-      ((not (fx= (acr-fmt root "tests/acr/net") 16384))
-       (print-err "[FAIL] tests/acr/net: missing or not a real (non-symlink) directory")
-       (fx+ fails 1))
-      ((or (numberp top) (numberp net))
-       (print-err (cat "[FAIL] tests/acr: cannot list " (if (numberp top) "tests/acr" "tests/acr/net") " (errno "
-                       (str (- 0 (if (numberp top) top net))) ")"))
-       (fx+ fails 1))
-      ((not (null (at reg 0)))
-       (print-err (cat "[FAIL] tests/acr/acr_fixture_registry.aln: " (string-join (at reg 0) "; ")))
-       (fx+ fails 1))
-      (t
-       (let ((disk (acr-disk-stems net (acr-disk-stems top (make-map)))))
-         (check-acr-runner root "tests/acr/acr_runner_helpers.aln" nil (at reg 2) disk
-           (check-acr-runner root "tests/acr/run-acr-a64-tests.aln" t (at reg 2) disk
-             (check-acr-runner root "tests/acr/run-acr-tests.aln" t (at reg 2) disk
-               (check-acr-registered root (at reg 3)
-                 (check-acr-top-entries root top (check-acr-net-entries root net (at reg 1) fails)))))))))))
+  (let ((link (cond ((not (fx= (acr-fmt root "tests") 16384)) "tests") ((not (fx= (acr-fmt root "tests/acr") 16384)) "tests/acr") (t ""))))
+    (if (equal link "")
+      (check-acr-tree root (acr-registry root) fails)
+      (progn (print-err (cat "[FAIL] " link ": missing or not a real (non-symlink) directory")) (fx+ fails 1)))))
+
+;; The checks of check-acr-fixtures below the top folders, given the parsed registry reg.
+(def- check-acr-tree ((root str) (reg (vec any)) (fails i64)) -> i64 (!io !fs-ro !try)
+  (if (not (null (at reg 0)))
+    (progn
+      (print-err (cat "[FAIL] tests/acr/acr_fixture_registry.aln: " (string-join (at reg 0) "; ")))
+      (fx+ fails 1))
+    (let* ((all (at reg 2))
+           (run (at reg 8))
+           (known (acr-mark (at reg 5) "tests/acr/" ".aln"
+                    (acr-mark (at reg 4) "" "" (put (make-map) "tests/acr/testdata" 1))))
+           (st (check-acr-dirs (vec root known all) (at reg 4) (make-map) (make-map) fails))
+           (disk (at st 0))
+           (f1 (check-acr-registered (append (at reg 5) (at reg 3)) disk (at st 1)))
+           (x64 (check-acr-runner root "tests/acr/run-acr-tests.aln" t run disk f1))
+           (a64 (check-acr-runner root "tests/acr/run-acr-a64-tests.aln" t run disk (at x64 0)))
+           (hk (check-acr-runner root "tests/acr/acr_runner_helpers.aln" nil run disk (at a64 0)))
+           (why "unwired (no scheduled list holds it, and its runner never resolves it)"))
+      ;; An AArch64 call does not wire a fixture outside a64-only-fixtures, so none loses its x86-64 runs unnoticed.
+      (check-acr-wired (at reg 6) (list (at a64 1)) why
+        (check-acr-wired (at reg 3)
+          (list (at reg 1) (at x64 1) (at hk 1) (acr-mark (append (at reg 6) (at reg 7)) "" "" (make-map))) why
+          (check-acr-win64 root (at reg 7) disk
+            (check-acr-no-win64 root
+              (list "tests/acr/run-acr-tests.aln" "tests/acr/run-acr-a64-tests.aln" "tests/acr/run-acr-darwin-tests.aln"
+                    "tests/acr/acr_runner_helpers.aln")
+              (at hk 0))))))))
 
 ;; Join backslash-continued Makefile prerequisite lines starting at `ln`, stripping comments and normalizing tabs.
 (def- join-mk-cont ((ln str) (rest (list str))) -> str

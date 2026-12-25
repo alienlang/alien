@@ -1,23 +1,71 @@
 ;;; tests/acr/acr_fixture_registry.aln -- Checked-in ACR fixture registry and strict source resolution (not a fixture)
 ;;; run-acr-tests.aln schedules the x64-* lists below; run-acr-a64-tests.aln and run-acr-darwin-tests.aln resolve only
 ;;; registered names; tools/scripts/check-test-hygiene.aln validates these list definitions (each defined exactly once
-;;; as a literal list of distinct strings) and checks literal Linux runner and hook stems. Every registered source
-;;; must be a regular, non-symlink file in exactly one of tests/acr/ and tests/acr/net/, and tests/acr/net/ may hold
-;;; nothing else. Helper modules (acr_*_helpers.aln) stay in tests/acr/; the runners pass --lib-dir lib --lib-dir
-;;; tests/acr so the fixtures in tests/acr/net/ can import them. Not fixtures (and out of scope): the runners, this
-;;; module, the helpers, the scheduler model, t_perf_acr_compile.aln (run directly by make test-acr) and
-;;; tests/acr/testdata/.
+;;; as a literal list of distinct strings) and checks literal Linux runner and hook stems.
+;;; fixture-dirs is the only list of fixture folders, and layout-problems is the only check of that list; the runners
+;;; and check-test-hygiene.aln both call it. Every registered source must be a regular, non-symlink file in
+;;; exactly one of them. Each folder must be a real, readable directory with at least one .aln file, and may hold only
+;;; registered fixtures, the folders listed below it and the compiler's .alien_xao_cache/. tests/acr/ also holds
+;;; support-files and testdata/, and nothing else. No two files may share a name, in any folder. To add a folder, list it
+;;; here after its parent.
+;;; Helper modules (acr_*_helpers.aln) stay in tests/acr/; the runners pass --lib-dir lib --lib-dir tests/acr so that
+;;; fixtures in the subfolders can import them.
 
 (module acr_fixture_registry
   (import str :as s)
   (export x64-core-fixtures x64-parity-fixtures x64-neg-fixtures x64-lib-fixtures x64-strict-fixtures
-          x64-direct-fixtures FixtureIndex preflight fixture-src-in)
+          x64-direct-fixtures a64-only-fixtures fixture-dirs support-files layout-problems any-aln-p entry-why
+          parent-dir win64-fixtures FixtureIndex preflight fixture-src-in)
 
   (type StrList (list str))
 
   ;; Built once per runner invocation by preflight: the set of registered stems that resolved (membership only;
-  ;; fixture-src-in re-derives the path from a fresh lstat of both candidates at each use).
+  ;; fixture-src-in re-derives the path from a fresh lstat of every candidate at each use).
   (type FixtureIndex (map str bool))
+
+  ;; Folder scan state: #(seen problems), with seen mapping each entry name found so far to its path.
+  (type Scan (tuple (map str str) StrList))
+
+  ;; Every folder that holds fixtures, parents first. Some fixtures stay in tests/acr/ because other checks name their
+  ;; paths: t72 and t_r16_acr_madvise_inward (a CI job whose text bench/verify/rv_provenance.aln pins by hash), t08_reject_*
+  ;; (the Win64 COFF test), t27_curve_square_vectors and t33 (the AlienFS modularity test), t40 (CrdtSec.lean),
+  ;; t63_acr_quic_rfc9001 (lib/acr_quic_cc.aln), and the two post-quantum suites (run_verify_crypto.aln).
+  (def fixture-dirs () -> StrList
+    (list "tests/acr"
+          "tests/acr/codegen"
+          "tests/acr/dirty_io"
+          "tests/acr/ets"
+          "tests/acr/io_uring"
+          "tests/acr/lifecycle"
+          "tests/acr/memory"
+          "tests/acr/net"
+          "tests/acr/net/distribution"
+          "tests/acr/net/http"
+          "tests/acr/net/http2"
+          "tests/acr/net/quic"
+          "tests/acr/net/tls"
+          "tests/acr/net/websocket"
+          "tests/acr/observer"
+          "tests/acr/scheduler"
+          "tests/acr/timers_mailboxes"
+          "tests/acr/win64"))
+
+  ;; The .aln files of tests/acr/ that are not registered fixtures: this module, the helpers, the runners, the scheduler
+  ;; model and t_perf_acr_compile (run directly by make test-acr).
+  (def support-files () -> StrList
+    (list "acr_actor_helpers"
+          "acr_fixture_registry"
+          "acr_https_helpers"
+          "acr_net_helpers"
+          "acr_pure_helpers"
+          "acr_runner_helpers"
+          "acr_test_helpers"
+          "run-acr-a64-tests"
+          "run-acr-darwin-tests"
+          "run-acr-tests"
+          "scheduler-model"
+          "scheduler-model-test"
+          "t_perf_acr_compile"))
 
   ;; Stage 3 x86-64 core matrix (packed compile entries), in schedule order.
   (def x64-core-fixtures () -> StrList
@@ -238,6 +286,21 @@
           "t64_acr_dwarf_caps"
           "t_w13b_tree_shake"))
 
+  ;; Fixtures that only run-acr-a64-tests.aln runs. Listing one here states that it has no x86-64 run; a fixture that
+  ;; merely drops out of the x64 lists fails the hygiene check, even when the AArch64 runner still runs it.
+  (def a64-only-fixtures () -> StrList
+    (list))
+
+  ;; Files that only .github/workflows/windows-acr.yml builds and runs: the live suite's object builder, its runner and
+  ;; the Windows tests. No Linux or Darwin runner schedules them.
+  (def win64-fixtures () -> StrList
+    (list "win64_acr_build"
+          "win64_acr_live"
+          "win64_dirty_cancel"
+          "win64_fiber_abi"
+          "win64_wait_races"
+          "win64_winsock_reactor"))
+
   ;; Add the stems of xs that m does not hold yet to m and to acc.
   (def- collect-stems ((xs StrList) (m FixtureIndex) (acc StrList)) -> (tuple FixtureIndex StrList)
     (cond
@@ -245,15 +308,17 @@
       ((has m (car xs)) (collect-stems (cdr xs) m acc))
       (t (collect-stems (cdr xs) (put m (car xs) t) (cons (car xs) acc)))))
 
-  ;; Deduplicate the six lists in O(R). Linux schedules come from stage lists and steps, not this set's order.
+  ;; Deduplicate the eight lists in O(R). Linux schedules come from stage lists and steps, not this set's order.
   (def- registered-stems () -> StrList
     (let* ((c1 (collect-stems (x64-core-fixtures) (make-map) nil))
            (c2 (collect-stems (x64-parity-fixtures) (at c1 0) (at c1 1)))
            (c3 (collect-stems (x64-neg-fixtures) (at c2 0) (at c2 1)))
            (c4 (collect-stems (x64-lib-fixtures) (at c3 0) (at c3 1)))
            (c5 (collect-stems (x64-strict-fixtures) (at c4 0) (at c4 1)))
-           (c6 (collect-stems (x64-direct-fixtures) (at c5 0) (at c5 1))))
-      (at c6 1)))
+           (c6 (collect-stems (x64-direct-fixtures) (at c5 0) (at c5 1)))
+           (c7 (collect-stems (a64-only-fixtures) (at c6 0) (at c6 1)))
+           (c8 (collect-stems (win64-fixtures) (at c7 0) (at c7 1))))
+      (at c8 1)))
 
   ;; Drop adjacent duplicates from sorted xs.
   (def- dedup-sorted ((xs StrList) (acc StrList)) -> StrList
@@ -273,37 +338,83 @@
     (let ((r (xa-try (lambda () -> i64 (lstat-fmt path)))))
       (if (eq (at r 0) 'ok) (at r 1) -2)))
 
-  ;; Explain why fixture name does not resolve, given the S_IFMT bits (or -1/-2) of its top and net candidates, or "".
-  ;; Any entry type counts toward a collision; only a regular, non-symlink file (S_IFREG) counts as a source.
-  (def- fixture-problem-of ((name str) (kt i64) (kn i64)) -> str
-    (let ((top (cat "tests/acr/" name ".aln"))
-          (net (cat "tests/acr/net/" name ".aln")))
-      (cond
-        ((or (fx= kt -2) (fx= kn -2)) (cat name ": cannot lstat " top " or " net))
-        ((and (fx>= kt 0) (fx>= kn 0)) (cat name ": present in both " top " and " net))
-        ((and (fx>= kt 0) (not (fx= kt 32768))) (cat top ": not a regular non-symlink file"))
-        ((and (fx>= kn 0) (not (fx= kn 32768))) (cat net ": not a regular non-symlink file"))
-        ((and (fx< kt 0) (fx< kn 0)) (cat name ": missing (neither " top " nor " net " exists)"))
-        (t ""))))
+  ;; Existing candidates of fixture name in dirs, last first, as (path . S_IFMT bits). Any entry type counts.
+  (def- candidates ((name str) (dirs StrList) (acc (list (pair str i64)))) -> (list (pair str i64)) !fs-ro
+    (if (null dirs)
+      acc
+      (let* ((path (cat (car dirs) "/" name ".aln"))
+             (k (lstat-fmt path)))
+        (candidates name (cdr dirs) (if (fx= k -1) acc (cons (cons path k) acc))))))
 
   ;; Stems become both input and scratch filenames. Reject paths before even probing the filesystem.
   (def- safe-stem-p ((name str)) -> bool
     (and (fx> (len name) 0) (not (equal name ".")) (not (s/contains name ".."))
          (not (s/contains name "/")) (not (s/contains name "\\")) (fx< (bytes-find-byte name 0 0) 0)))
 
-  ;; Return the one canonical source of fixture name, looked up in O(1) in the index preflight built. Fails closed with
-  ;; an error, never a guess, for a name the registry does not list, a name present in both directories, a symlink,
-  ;; directory or other non-regular entry, or a name in neither (rechecked with lstat at use).
+  ;; Return the one canonical source of fixture name, given the index preflight built. Fails closed with an error, never
+  ;; a guess, for a name the registry does not list, a name present in two folders, a symlink, directory or other
+  ;; non-regular entry, or a name in no folder. Each use checks every folder again with lstat, one call per folder.
   (def fixture-src-in ((idx FixtureIndex) (name str)) -> str !fs-ro
     (if (not (and (safe-stem-p name) (has idx name)))
       (error (cat "acr-fixture-src: " name " is not registered in tests/acr/acr_fixture_registry.aln"))
-      (let* ((kt (lstat-fmt (cat "tests/acr/" name ".aln")))
-             (kn (lstat-fmt (cat "tests/acr/net/" name ".aln")))
-             (p (fixture-problem-of name kt kn)))
+      (let ((found (candidates name (fixture-dirs) nil)))
         (cond
-          ((not (equal p "")) (error (cat "acr-fixture-src: " p)))
-          ((fx= kt 32768) (cat "tests/acr/" name ".aln"))
-          (t (cat "tests/acr/net/" name ".aln"))))))
+          ((null found) (error (cat "acr-fixture-src: " name ": missing (in no fixture folder)")))
+          ((not (null (cdr found)))
+           (error (cat "acr-fixture-src: " name ".aln: present in both " (car (car (cdr found))) " and " (car (car found)))))
+          ((not (fx= (cdr (car found)) 32768))
+           (error (cat "acr-fixture-src: " (car (car found)) ": not a regular non-symlink file")))
+          (t (car (car found)))))))
+
+  ;; True when each byte of d from i on is a lowercase letter, a digit, "_" or "/". This leaves no way to write "..", ".",
+  ;; a backslash or NUL.
+  (def- plain-path-p ((d str) (i i64)) -> bool
+    (or (fx>= i (len d))
+        (let ((b (byte d i)))
+          (and (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 47))
+               (plain-path-p d (fx+ i 1))))))
+
+  ;; The part of d[0..i) before its last "/", or "".
+  (def parent-dir ((d str) (i i64)) -> str
+    (cond
+      ((fx<= i 0) "")
+      ((fx= (byte d (fx- i 1)) 47) (sub d 0 (fx- i 1)))
+      (t (parent-dir d (fx- i 1)))))
+
+  ;; Why folder d may not follow the valid folders in seen, or "". Requiring the parent to be listed first means that
+  ;; the scan checks every directory on the way to a fixture, so no symlink can lead out of tests/acr.
+  (def- dir-problem ((d str) (seen (map str bool))) -> str
+    (cond
+      ((has seen d) (cat "duplicate ACR fixture folder: " d))
+      ((equal d "tests/acr") "")
+      ((or (not (s/starts-with d "tests/acr/")) (not (plain-path-p d 0)) (s/contains d "//") (s/ends-with d "/"))
+       (cat "unsafe ACR fixture folder: " d))
+      ((equal d "tests/acr/testdata") "testdata cannot be an ACR fixture folder")
+      ((not (has seen (parent-dir d (len d)))) (cat "ACR fixture folder listed without its parent before it: " d))
+      (t "")))
+
+  ;; Extend acc with the problem of each folder of dirs, given the valid folders seen so far.
+  (def- dir-list-problems ((dirs StrList) (seen (map str bool)) (acc StrList)) -> StrList
+    (if (null dirs)
+      (if (has seen "tests/acr") acc (cons "tests/acr is not listed as an ACR fixture folder" acc))
+      (let ((p (dir-problem (car dirs) seen)))
+        (if (equal p "")
+          (dir-list-problems (cdr dirs) (put seen (car dirs) t) acc)
+          (dir-list-problems (cdr dirs) seen (cons p acc))))))
+
+  ;; Extend acc with a problem for each support file named like a fixture (t...), which would then never run.
+  ;; t_perf_acr_compile is the one exception: make test-acr runs it directly.
+  (def- support-list-problems ((stems StrList) (acc StrList)) -> StrList
+    (cond
+      ((null stems) acc)
+      ((and (s/starts-with (car stems) "t") (not (equal (car stems) "t_perf_acr_compile")))
+       (support-list-problems (cdr stems) (cons (cat "ACR support file named like a fixture: " (car stems)) acc)))
+      (t (support-list-problems (cdr stems) acc))))
+
+  ;; Problems of a folder list and a support file list, or nil. Pure: it reads no file, so nothing outside tests/acr is
+  ;; touched before the lists are known to be valid. O(total length).
+  (def layout-problems ((dirs StrList) (support StrList)) -> StrList
+    (support-list-problems support (dir-list-problems dirs (make-map) nil)))
 
   ;; "" when dir is a real directory (S_IFDIR, not a symlink), else the problem.
   (def- root-problem ((dir str)) -> str (!fs-ro !try)
@@ -314,67 +425,99 @@
         ((fx= k -2) (cat dir ": cannot lstat"))
         (t (cat dir ": not a real directory (symlink or other entry type)")))))
 
-  ;; #(ok entries problem) for dir via sys-readdir-result, which reports a failed open or read (EACCES, ENOTDIR, EIO,
-  ;; ...) as a negative errno instead of an empty or partial listing.
-  (def- list-dir ((dir str)) -> (tuple bool StrList str) !fs-ro
-    (let ((r (sys-readdir-result dir)))
-      (if (numberp r)
-        (vec nil nil (cat dir ": cannot list directory (errno " (str (- 0 r)) ")"))
-        (vec t r ""))))
+  ;; Why an entry named nm with S_IFMT bits k may not be in a fixture folder, or "". known-p: its path is a listed folder,
+  ;; testdata/ or a support file. registered-p: its name is that of a registered fixture. check-test-hygiene.aln uses
+  ;; this too. .alien_xao_cache/ is what alien --auto-xao creates next to a source; no other hidden entry is allowed,
+  ;; even when it is registered.
+  (def entry-why ((nm str) (k i64) (known-p bool) (registered-p bool)) -> str
+    (cond
+      ((fx< k 0) "cannot lstat")
+      ((and (fx= k 16384) (equal nm ".alien_xao_cache")) "")
+      ((s/starts-with nm ".") "hidden entry")
+      ((and (fx= k 16384) known-p (not (s/ends-with nm ".aln"))) "")
+      ((fx= k 16384) "unexpected subfolder (not in fixture-dirs)")
+      ((not (fx= k 32768)) "not a regular non-symlink file")
+      ((not (s/ends-with nm ".aln")) "not an .aln fixture")
+      ((or known-p registered-p) "")
+      (t "not registered in tests/acr/acr_fixture_registry.aln")))
 
-  ;; Problems for entries of tests/acr/net/: each must be a regular .aln file whose name is absent from tests/acr/.
-  (def- net-entry-problems ((names StrList) (acc StrList)) -> StrList (!fs-ro !try)
-    (if (null names)
-      acc
-      (let* ((nm (car names))
-             (net (cat "tests/acr/net/" nm))
-             (p (cond
-                  ((or (equal nm ".") (equal nm "..")) "")
-                  ((not (s/ends-with nm ".aln")) (cat net ": not an .aln fixture"))
-                  ((not (fx= (try-lstat-fmt (cat "tests/acr/" nm)) -1))
-                   (cat nm ": present in both tests/acr/ and tests/acr/net/"))
-                  ((not (fx= (try-lstat-fmt net) 32768)) (cat net ": not a regular non-symlink file"))
-                  (t ""))))
-        (net-entry-problems (cdr names) (if (equal p "") acc (cons p acc))))))
+  ;; Check each entry of dir and record each non-directory by name, so that a file name in two folders is a problem.
+  (def- scan-entries ((dir str) (names StrList) (known (map str bool)) (idx FixtureIndex) (st Scan)) -> Scan (!fs-ro !try)
+    (cond
+      ((null names) st)
+      ((or (equal (car names) ".") (equal (car names) "..")) (scan-entries dir (cdr names) known idx st))
+      (t
+       (let* ((nm (car names))
+              (path (cat dir "/" nm))
+              (seen (at st 0))
+              (k (try-lstat-fmt path))
+              (why (entry-why nm k (has known path)
+                     (and (s/ends-with nm ".aln") (has idx (sub nm 0 (fx- (len nm) 4))))))
+              (bad (if (equal why "") (at st 1) (cons (cat path ": " why) (at st 1)))))
+         (scan-entries dir (cdr names) known idx
+           (cond
+             ((fx= k 16384) (vec seen bad))
+             ((has seen nm) (vec seen (cons (cat nm ": present in both " (get seen nm) " and " path) bad)))
+             (t (vec (put seen nm path) bad))))))))
 
-  ;; Problems for .aln entries of tests/acr/: each must be a regular, non-symlink file.
-  (def- top-entry-problems ((names StrList) (acc StrList)) -> StrList (!fs-ro !try)
-    (if (null names)
-      acc
-      (let* ((nm (car names))
-             (top (cat "tests/acr/" nm))
-             (bad (and (s/ends-with nm ".aln") (not (fx= (try-lstat-fmt top) 32768)))))
-        (top-entry-problems (cdr names) (if bad (cons (cat top ": not a regular non-symlink file") acc) acc)))))
+  ;; True when some name ends in .aln.
+  (def any-aln-p ((names StrList)) -> bool
+    (and (not (null names)) (or (s/ends-with (car names) ".aln") (any-aln-p (cdr names)))))
 
-  ;; Resolve every stem once: #(index problems), with index holding each stem that resolved.
-  (def- resolve-stems ((stems StrList) (idx FixtureIndex) (acc StrList)) -> (tuple FixtureIndex StrList) (!fs-ro !try)
-    (if (null stems)
-      (vec idx acc)
-      (let* ((nm (car stems))
-             (p (if (safe-stem-p nm)
-                  (fixture-problem-of nm (try-lstat-fmt (cat "tests/acr/" nm ".aln"))
-                                         (try-lstat-fmt (cat "tests/acr/net/" nm ".aln")))
-                  (cat "unsafe ACR fixture stem: " nm))))
-        (if (equal p "")
-          (resolve-stems (cdr stems) (put idx nm t) acc)
-          (resolve-stems (cdr stems) idx (cons p acc))))))
+  ;; Scan every folder of dirs, given the folders in ok that passed. A folder below one that failed is reported but not
+  ;; read, so a scan never follows a link to another tree. sys-readdir-result reports a failed open or read (EACCES, ENOTDIR, EIO, ...) as a
+  ;; negative errno instead of an empty or partial listing.
+  (def- scan-dirs ((dirs StrList) (known (map str bool)) (idx FixtureIndex) (ok (map str bool)) (st Scan)) -> Scan (!fs-ro !try)
+    (if (null dirs)
+      st
+      (let* ((dir (car dirs))
+             (p (if (or (equal dir "tests/acr") (has ok (parent-dir dir (len dir))))
+                  (root-problem dir)
+                  (cat dir ": not checked, because its parent folder failed")))
+             (r (if (equal p "") (sys-readdir-result dir) nil))
+             (why (cond
+                    ((not (equal p "")) p)
+                    ((numberp r) (cat dir ": cannot list directory (errno " (str (- 0 r)) ")"))
+                    ((not (any-aln-p r)) (cat dir ": empty fixture folder (no .aln file)"))
+                    (t "")))
+             (st2 (if (equal why "") st (vec (at st 0) (cons why (at st 1))))))
+        (scan-dirs (cdr dirs) known idx (if (equal why "") (put ok dir t) ok) (if (pairp r) (scan-entries dir r known idx st2) st2)))))
 
-  ;; Validate both fixture roots, both directory listings, every entry and every registered fixture once, before a
-  ;; runner does any work. Returns #(problems index stems top-entries net-entries): problems is nil when all is well
-  ;; (else sorted and deduplicated), index holds every registered stem that resolved, stems are unordered, and the
-  ;; listings are the validated directory entries. O(entries + registrations) on success; sort only diagnostics.
-  (def preflight () -> (tuple StrList FixtureIndex StrList StrList StrList) (!fs-ro !try)
-    (let* ((roots (append (let ((p (root-problem "tests/acr"))) (if (equal p "") nil (list p)))
-                          (let ((p (root-problem "tests/acr/net"))) (if (equal p "") nil (list p)))))
-           (top (if (null roots) (list-dir "tests/acr") (vec nil nil "")))
-           (net (if (null roots) (list-dir "tests/acr/net") (vec nil nil "")))
-           (stems (registered-stems))
-           (res (resolve-stems stems (make-map) nil))
-           (listing (append (if (or (not (null roots)) (at top 0)) nil (list (at top 2)))
-                            (if (or (not (null roots)) (at net 0)) nil (list (at net 2)))))
-           (problems (cond
-                       ((not (null roots)) roots)
-                       ((not (null listing)) listing)
-                       (t (let ((bad (net-entry-problems (at net 1) (top-entry-problems (at top 1) (at res 1)))))
-                            (if (null bad) nil (dedup-sorted (s/sort-strings bad) nil)))))))
-      (vec problems (at res 0) stems (at top 1) (at net 1)))))
+  ;; Add prefix + x + suffix -> true to m for each x of xs.
+  (def- mark-all ((xs StrList) (prefix str) (suffix str) (m (map str bool))) -> (map str bool)
+    (if (null xs) m (mark-all (cdr xs) prefix suffix (put m (cat prefix (car xs) suffix) t))))
+
+  ;; Extend acc with a problem for each stem that is unsafe or that no scanned folder holds.
+  (def- missing-stems ((stems StrList) (seen (map str str)) (acc StrList)) -> StrList
+    (cond
+      ((null stems) acc)
+      ((not (safe-stem-p (car stems)))
+       (missing-stems (cdr stems) seen (cons (cat "unsafe ACR fixture stem: " (car stems)) acc)))
+      ((has seen (cat (car stems) ".aln")) (missing-stems (cdr stems) seen acc))
+      (t (missing-stems (cdr stems) seen (cons (cat (car stems) ": missing (in no fixture folder)") acc)))))
+
+  ;; Problems of tests and tests/acr themselves. A link there would send every later read to another tree.
+  (def- top-problems () -> StrList (!fs-ro !try)
+    (let ((a (root-problem "tests")) (b (root-problem "tests/acr")))
+      (cond ((not (equal a "")) (list a)) ((not (equal b "")) (list b)) (t nil))))
+
+  ;; Validate both lists and the two top folders, then every fixture folder, every entry in it and every registered
+  ;; fixture once, before a runner does any work. Returns #(problems index stems): problems is nil when all is well (else
+  ;; sorted and deduplicated), index holds every registered stem, or nothing when there are problems, and stems are
+  ;; unordered. O(entries + registrations) on success; only diagnostics are sorted.
+  (def preflight () -> (tuple StrList FixtureIndex StrList) (!fs-ro !try)
+    (let* ((stems (registered-stems))
+           (idx (mark-all stems "" "" (make-map)))
+           (layout (layout-problems (fixture-dirs) (support-files)))
+           (top (if (null layout) (top-problems) layout))
+           (bad (if (null top) (tree-problems stems idx) top)))
+      (if (null bad)
+        (vec nil idx stems)
+        (vec (dedup-sorted (s/sort-strings bad) nil) (make-map) stems))))
+
+  ;; Problems of the folders on disk, given valid lists.
+  (def- tree-problems ((stems StrList) (idx FixtureIndex)) -> StrList (!fs-ro !try)
+    (let* ((known (mark-all (support-files) "tests/acr/" ".aln"
+                    (mark-all (fixture-dirs) "" "" (put (make-map) "tests/acr/testdata" t))))
+           (scan (scan-dirs (fixture-dirs) known idx (make-map) (vec (make-map) nil))))
+      (missing-stems (support-files) (at scan 0) (missing-stems stems (at scan 0) (at scan 1))))))

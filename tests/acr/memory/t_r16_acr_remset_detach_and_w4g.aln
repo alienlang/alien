@@ -9,7 +9,7 @@
 ;;;      xa-try recovery across repeated rounds under RLIMIT_AS).
 ;;;   3. Wave 4G (rt_acr_mv_adopt mremap failure): seccomp EPERM/ENOSYS on mremap falls back safely to copy-send
 ;;;      with full payload integrity, and ENOMEM raises catchable OOM without calling exit_group(1) or leaking.
-;;; Build: build/alien --acr --strict-types --lib-dir lib --file tests/acr/memory/t_r16_acr_remset_detach_and_w4g.aln --bin <out>
+;;; Build: build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/memory/t_r16_acr_remset_detach_and_w4g.aln --bin <out>
 
 (import acr_linear :as lin)
 (import acr_supervisor :as sup)

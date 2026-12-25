@@ -36,8 +36,8 @@
                (rel str) (entry str) (marker str) (secs i64)) -> quick-job
   (vec (vec label (list marker))
        (cons alien (append flags (list "--lib-dir" "lib")
-                           ;; The ACR net fixtures import their shared helpers from tests/acr/.
-                           (if (s/starts-with rel "tests/acr/net/") (list "--lib-dir" "tests/acr") nil)
+                           ;; The ACR fixtures in subfolders import their shared helpers from tests/acr/.
+                           (if (s/starts-with rel "tests/acr/") (list "--lib-dir" "tests/acr") nil)
                            (list "--file" rel "--run" entry)))
        env root secs))
 

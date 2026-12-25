@@ -4,6 +4,7 @@ ext/ml/build/
 ext/ml/train/.at_arena_leaves.tools
 ext/ml/vlm/.vlm_arena_leaves.tools
 .xao_cache/
+.alien_xao_cache/
 .build_cache/
 *.o
 *.s

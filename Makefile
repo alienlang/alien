@@ -5142,7 +5142,7 @@ test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS) build/alien-run
 
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-test-hygiene.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir tests/acr tools/scripts/check-test-hygiene.aln
 
 # Fail-closed CI coverage gate: verifies workflow mirror parity, every Makefile test-* target is wired in CI or
 # hardware/subset allowlisted, and every tests/<domain>/ directory with .aln files is exercised by a test-* target.

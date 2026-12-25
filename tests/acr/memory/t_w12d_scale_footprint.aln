@@ -13,7 +13,7 @@
 ;;;     so a sender of 65,535 more is rejected exactly at 65,536 unread messages (and main is never left asleep);
 ;;;   - footprint: under ALIEN_ACR_OLD_POOL_CAP=0, 20,000 parked actors cost well under the old sparse-image layout,
 ;;;     and a second spawn/park/wake/exit round adds no resident memory (no leaked blocks, nodes or templates).
-;;; Build: build/alien --acr --lib-dir lib --file tests/acr/memory/t_w12d_scale_footprint.aln --bin <out>
+;;; Build: build/alien --acr --lib-dir lib --lib-dir tests/acr --file tests/acr/memory/t_w12d_scale_footprint.aln --bin <out>
 
 (import acr_supervisor :as sup)
 (import acr_test_helpers :as th)

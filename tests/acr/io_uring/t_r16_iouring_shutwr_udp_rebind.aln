@@ -13,7 +13,7 @@
 ;;; The native runner runs O1/O2 with ALIEN_ACR_IO_URING=1, an O2 cooperative-ring tier (ALIEN_ACR_IO_URING_DEFER=0),
 ;;; and an O2 epoll tier with ALIEN_ACR_IO_URING=0; with io_uring requested on a kernel that supports inline
 ;;; multishot, the ring backend is required.
-;;; Build: build/alien --acr --lib-dir lib --file tests/acr/io_uring/t_r16_iouring_shutwr_udp_rebind.aln --bin <out>
+;;; Build: build/alien --acr --lib-dir lib --lib-dir tests/acr --file tests/acr/io_uring/t_r16_iouring_shutwr_udp_rebind.aln --bin <out>
 
 (import acr_net :as net)
 (import acr_test_helpers :only (env-get))

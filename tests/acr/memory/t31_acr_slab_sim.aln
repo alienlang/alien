@@ -9,7 +9,7 @@
 ;;; native-main spawn churn, singleton steal behind a blocked owner (W=2), steals past 1 and 70 timed runq entries
 ;;; and a runnext rescue with the peer asleep behind a blocked owner (W=2), kill before first slice (W=1), and
 ;;; seeded `(force (future 42))` plus a trapped exit signal under ALIEN_ACR_SIM_SEED=42.
-;;; Build: build/alien --acr --lib-dir lib --file tests/acr/memory/t31_acr_slab_sim.aln --bin <out>
+;;; Build: build/alien --acr --lib-dir lib --lib-dir tests/acr --file tests/acr/memory/t31_acr_slab_sim.aln --bin <out>
 
 (import acr_supervisor :as sup)
 (import acr_pure_helpers :only (sum-list))

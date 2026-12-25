@@ -245,8 +245,8 @@
     (let* ((tly (shard-next tly))
            (bin (sh/path-join work-dir "t73_acr_scale_500k_256w_o2_a64"))
            (cc (sh/exec-timeout 180 nil
-                 (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp
-                       "--lib-dir" "lib" "--file" (fixture-src tly "t73_acr_scale_500k_256w") "--bin" bin) "")))
+                 (append (list alien-cli "--acr" "-O2" "--target" "aarch64-linux" "--compiler" acr-comp) (fixture-lib-dirs)
+                         (list "--file" (fixture-src tly "t73_acr_scale_500k_256w") "--bin" bin)) "")))
       (if (not (fx= (at cc 0) 0))
         (record-fail tly "t73_acr_scale_500k_256w [aarch64 O2 W=96 compile]"
           (cat "rc=" (str (at cc 0)) " " (head-diag (at cc 1) (at cc 2))))
@@ -724,5 +724,5 @@
              2)
            (progn
              (print (cat "[INFO] Preflight: " (str (len (at pf 2)))
-                         " ACR fixture sources resolved in tests/acr/ or tests/acr/net/"))
+                         " ACR fixture sources resolved in " (str (len (reg/fixture-dirs))) " folders of tests/acr/"))
              (run-in-work-dir (cdr parsed) (at pf 1)))))))))

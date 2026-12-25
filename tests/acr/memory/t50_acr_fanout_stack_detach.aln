@@ -12,7 +12,7 @@
 ;;;   - ALIEN_ACR_SIM_SEED determinism and ALIEN_ACR_SIM_TC_OOM=1 (re-attach OOM kills detached receivers cleanly);
 ;;;   - bounded peak RSS for 20,000 simultaneously parked actors (well under one 4 KiB page per actor);
 ;;;   - FIFO order, selective receive and kill across the receiver's private mailbox batch (act+232).
-;;; Build: build/alien --acr --lib-dir lib --file tests/acr/memory/t50_acr_fanout_stack_detach.aln --bin <out>
+;;; Build: build/alien --acr --lib-dir lib --lib-dir tests/acr --file tests/acr/memory/t50_acr_fanout_stack_detach.aln --bin <out>
 
 (import acr_supervisor :as sup)
 (import acr_test_helpers :only (exec-file-p))

@@ -35,9 +35,7 @@
       (cons "bench/verify/os" "its split into topic folders is in progress")
       (cons "docs" "the documentation layout rule does not allow topic folders for guides yet")
       (cons "docs/assets/bench" "its split is planned, and new charts have nowhere else to go until then")
-      (cons "docs/assets/bench/ml" "its split is planned, and new charts have nowhere else to go until then")
-      (cons "tests/acr" "its split into topic folders is in progress")
-      (cons "tests/acr/net" "its split into topic folders is in progress")))
+      (cons "docs/assets/bench/ml" "its split is planned, and new charts have nowhere else to go until then")))
 
   ;; Reason why growth in `dir`, which had `base` files on the comparison commit, is only a warning, or "" when it fails.
   (def- reason-loop ((xs (list (pair str str))) (dir str)) -> str
