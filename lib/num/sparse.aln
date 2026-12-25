@@ -293,6 +293,16 @@
          (ad-ref4-tail ad k0 p1 p2 p3 p4 (fx+ i 1) cnt
            (f64+ acc (f64+ (f64+ (f64* d1 d1) (f64* d2 d2)) (f64+ (f64* d3 d3) (f64* d4 d4)))))))))
 
+  ;; Runs ad-ref4-loop on [0, n8) and, when n has a 1..7 tail, one overlapping AVX-512 pass on [n-8, n).
+  (def- ad-ref4-span ((ad &f64-vec) (base i64) (p1 i64) (n i64)) -> f64
+    (if (fx< n 8)
+      (ad-ref4-tail ad base p1 p1 p1 p1 0 n 0.0)
+      (let* ((n8 (fxand n -8))
+             (s0 (ad-ref4-loop ad base p1 p1 p1 p1 0 n8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
+        (if (fx< n8 n)
+          (f64+ s0 (ad-ref4-loop ad base p1 p1 p1 p1 (fx- n 8) n 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+          s0))))
+
   ;; Recursive 5-way L2-tiled zero-store block-induction f64 periodic verifier: returns 0.0 iff all gd steps match.
   ;; Picks a 5^k-1 tile (624 when stride < 700, else 24) and threads acc so tiling and remainder execute in O(1) stack.
   (def- ad-verify-rec ((ad &f64-vec) (base i64) (stride i64) (gd i64) (acc f64)) -> f64
@@ -550,18 +560,29 @@
       (f64+ (f64+ (f64+ (f64+ 0.0 (f64* a0 (f64-vec-ref x i0))) (f64* a1 (f64-vec-ref x i1)))
                   (f64* a2 (f64-vec-ref x i2))) (f64* a3 (f64-vec-ref x i3)))))
 
-  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad using recursive 5-way block induction:
-  ;; reuses one fresh 256-lane L1 tmp across ap and ai with a single i32-or-all reduction.
+  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad: uses single-pass contiguous checks when r-st==1
+  ;; (row1-ok?, edge-ok?) and 5-way block induction on interior slices, sharing one 256-lane L1 tmp (1 KiB).
   (def- grid2d-verify-slice ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
                              (r-st i64) (ap-st i64) (ai-st i64) (ad-st i64)
                              (r0 i64) (k0 i64) (gd i64) (tag str)) -> i64
-    (if (fx< (len tag) 0)
-      (grid2d-verify-slice ap ai ad r-st ap-st ai-st ad-st r0 k0 gd tag)
-      (let* (((t1 !i32-vec) (i32-verify-rec (i32-vec-make 256 0) ap r0 r-st ap-st gd 256))
-             ((t2 !i32-vec) (i32-verify-rec t1 ai k0 ad-st ai-st gd 256))
-             (o (i32-or-all t2 0 256 0))
-             (d (ad-verify-rec ad k0 ad-st gd 0.0)))
-        (if (and (fx= o 0) (f64= d 0.0)) 0 1))))
+    (cond
+      ((fx< (len tag) 0)
+       (grid2d-verify-slice ap ai ad r-st ap-st ai-st ad-st r0 k0 gd tag))
+      ((and (fx= r-st 1) (fx> gd 0) (fx> ad-st 0))
+       (let* ((na (fx* gd ad-st))
+              (max-n (if (fx> na gd) na gd))
+              (csz (if (fx> max-n 256) 256 max-n))
+              ((t1 !i32-vec) (i32-sub-chunks (i32-vec-make csz 0) ap r0 (fx+ r0 1) ap-st gd csz))
+              ((t2 !i32-vec) (i32-sub-chunks t1 ai k0 (fx+ k0 ad-st) ai-st na csz))
+              (o (i32-or-all t2 0 csz 0))
+              (d (ad-ref4-span ad k0 (fx+ k0 ad-st) na)))
+         (if (and (fx= o 0) (f64= d 0.0)) 0 1)))
+      (t
+       (let* (((t1 !i32-vec) (i32-verify-rec (i32-vec-make 256 0) ap r0 r-st ap-st gd 256))
+              ((t2 !i32-vec) (i32-verify-rec t1 ai k0 ad-st ai-st gd 256))
+              (o (i32-or-all t2 0 256 0))
+              (d (ad-verify-rec ad k0 ad-st gd 0.0)))
+         (if (and (fx= o 0) (f64= d 0.0)) 0 1)))))
 
   ;; Non-acyclic 4-entry row matcher verifying columns c0..c3 and values u0..u3 (1 Wasm32 copy across 3 calls).
   (def- row4-eq? ((ai &i32-vec) (ad &f64-vec) (k i64)
@@ -632,12 +653,16 @@
               (rr (dot4-x x v0 (fx- rr-i w) v1 (fx- rr-i 1) v2 rr-i v4 (fx+ rr-i w) "")))
          (grid2d-fix-lr (f64-vec-set (f64-vec-set y r rl) rr-i rr) x v0 v1 v2 v3 v4 w (fx+ r w) rend)))))
 
-  ;; Compact 4-term Dirichlet edge interior fill reusing dot4-x (single call; top: d0=-1,d1=0,d2=1,d3=w; bot: -w,-1,0,1).
+  ;; Compact 4-term Dirichlet edge interior fill (inlined for 7x lower Ir; top: d0=-1,d1=0,d2=1,d3=w; bot: -w,-1,0,1).
   (def- grid2d-edge-fill ((y !f64-vec) (x &f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
                           (d0 i64) (d1 i64) (d2 i64) (d3 i64) (i i64) (e i64)) -> !f64-vec
     (if (fx>= i e) y
       (grid2d-edge-fill
-        (f64-vec-set y i (dot4-x x a0 (fx+ i d0) a1 (fx+ i d1) a2 (fx+ i d2) a3 (fx+ i d3) ""))
+        (f64-vec-set y i
+          (f64+ (f64+ (f64+ (f64+ 0.0 (f64* a0 (f64-vec-ref x (fx+ i d0))))
+                            (f64* a1 (f64-vec-ref x (fx+ i d1))))
+                      (f64* a2 (f64-vec-ref x (fx+ i d2))))
+                (f64* a3 (f64-vec-ref x (fx+ i d3)))))
         x a0 a1 a2 a3 d0 d1 d2 d3 (fx+ i 1) e)))
 
   ;; Non-acyclic single-copy interior 5-pt stencil + left/right boundary fixup shared by 1c and 8c grid2d paths.
