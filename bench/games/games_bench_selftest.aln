@@ -62,7 +62,7 @@
                    (cons "median_ms" (num ms)) (cons "max_ms" (num (f64+ ms 50.0))) (cons "raw_bytes" (num 100000.0))
                    (cons "gzip9_bytes" (num 40000.0)))))
 
-  ;; bench_g4.mjs output with every edit applied.
+  ;; bench_g4.aln output with every edit applied.
   (def- g4 () -> js/Json
     (js/JObj
       (list (cons "schema" (text "alien_games_g4_v1"))
@@ -110,7 +110,7 @@
   (def- go-control ((label str) (path (list str)) (v js/Json) (want str)) -> Control
     (make-control label (error-of (ck/parse-go (edit (go-reply) path v))) want))
 
-  ;; Control on bench_g4.mjs output with several edits.
+  ;; Control on bench_g4.aln output with several edits.
   (def- g4-control ((label str) (es (list (pair (list str) js/Json))) (want str)) -> Control
     (make-control label (error-of (ck/parse-g4 (edits (g4) es))) want))
 
@@ -146,6 +146,11 @@
                       (ck/parity-error "G1 Go" (ck/make-kernel 1.0 nil nil 100.0) (ck/make-kernel 1.0 nil nil 100.0001))
                       "G1 Go checksum mismatch"))))
 
+  ;; Control on a sizes reply for one file.
+  (def- size-control ((label str) (raw f64) (gzip f64)) -> Control
+    (make-control label (error-of (ck/parse-sizes (list "a") (js/JArr (list (js/JArr (list (num raw) (num gzip)))))))
+                  "invalid size of a"))
+
   ;; Faults in the bridge replies.
   (def- bridge-controls () -> (list Control)
     (list
@@ -172,6 +177,9 @@
       (make-control "empty file"
                     (error-of (ck/parse-sizes (list "a") (js/JArr (list (js/JArr (list (num 0.0) (num 20.0)))))))
                     "invalid size of a")
+      (size-control "raw size over 2^53" 9007199254740992.0 20.0)
+      (size-control "gzip size over 2^53" 13.0 9007199254740992.0)
+      (size-control "gzip size 1e300" 13.0 1.0e300)
       (make-control "missing size" (error-of (ck/parse-sizes (list "a") (js/JArr nil))) "did not answer every size")))
 
   ;; Faults in the G4 header and compile times.
@@ -196,7 +204,12 @@
       (g4-control "G4A levels swapped" (list (cons (list "g4a_saucer_breaker_o2" "opt") (text "-O1")))
                   "G4A -O2 invalid opt")
       (g4-control "G4A half a byte" (list (cons (list "g4a_saucer_breaker_o2" "raw_bytes") (num 0.5)))
-                  "G4A -O2 invalid raw_bytes: 0.5")))
+                  "G4A -O2 invalid raw_bytes: 0.5")
+      (g4-control "G4A raw bytes over 2^53" (list (cons (list "g4a_saucer_breaker_o1" "raw_bytes") (num 1.0e300)))
+                  "G4A -O1 invalid raw_bytes: 1e+300")
+      (g4-control "G4A gzip bytes over 2^53"
+                  (list (cons (list "g4a_saucer_breaker_o2" "gzip9_bytes") (num 9007199254740992.0)))
+                  "G4A -O2 invalid gzip9_bytes: 9007199254740992")))
 
   ;; Faults in the live edit record.
   (def- g4b-controls () -> (list Control)
@@ -272,6 +285,9 @@
         (error-of (ck/parse-suite "Node" (edits (suite "Node v24.0.0" 8.0 10.0) (nested-status "g1_swarm_5k"))))
         (error-of (ck/parse-g4 (edits (g4) (list (live "status" (text "SKIP"))
                                                  (cons (list "g4a_saucer_breaker_o1" "status") (text "SKIP"))))))
+        ;; The largest count that is exact.
+        (error-of (ck/parse-g4 (edit (g4) (list "g4a_saucer_breaker_o1" "raw_bytes") (num (ck/max-count)))))
+        (error-of (ck/parse-sizes (list "a") (js/JArr (list (js/JArr (list (num (ck/max-count)) (num 1.0)))))))
         ;; No edit applied, nothing compiled.
         (error-of (ck/parse-g4 (edits (g4) (append (applied 0.0)
                                                    (append (unreached)

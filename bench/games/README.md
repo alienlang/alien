@@ -13,11 +13,21 @@ Measures the [AlienGames](../../docs/games.md) Wasm32 kernels, payloads, compile
 - Prints `results.json`, and writes it with `results_g4.json` into `bench/games`. `--out-dir DIR` writes elsewhere.
 - Writes nothing when a child fails, prints malformed output, or disagrees on a checksum.
 - Refuses a build output that is not a regular file before any program reads it.
-- Ctrl-C also ends the running child.
+- A watchdog ends every child when the run ends for any reason, including Ctrl-C and `SIGKILL`. It also ends processes that a child detached.
+- Children write their output to a private directory below `TMPDIR`, which the watchdog removes.
 - `--self-test` only runs the validator controls, which also run before every benchmark.
 - `NODE_BIN` and `BUN_BIN` name other executables. Without `BUN_BIN`, `~/bin/bun` is tried before `PATH`.
-- A wrapper script for any tool must `exec` it, because the time limit of a child only ends the process it started.
+- The time limit of a child sends `SIGTERM` to its whole process group, and `SIGKILL` a second later, so a wrapper script may start the tool as its own child.
 - No CPU is pinned. Prefix the command with `taskset -c LIST` to choose CPUs.
+
+G4 also runs alone, on the games that [`build-games-site.aln`](../../tools/scripts/build-games-site.aln) built:
+
+```bash
+./build/alien-run --lib-dir lib bench/games/bench_g4.aln --no-write
+```
+
+- Prints `results_g4.json`. Without `--no-write` it also replaces the file in `bench/games`.
+- Compiles into a private directory below `TMPDIR`, which is removed on success, on failure and when the run is killed.
 
 ## Workloads
 
@@ -32,9 +42,10 @@ G1 and G2A report the median of 7 runs. Every engine must agree on the checksum 
 
 - `run_all_benchmarks.aln`: builds, runs every comparator and publishes the reports.
 - `games_bench_checks.aln`, `games_bench_report.aln`, `games_bench_json.aln` and `games_bench_selftest.aln`: pure validation, statistics, report layout, JavaScript number text and planted-fault controls.
+- `games_bench_host.aln`: finds the checkout and programs, runs children and writes reports for both runners.
 - `games_v8_bridge.mjs`: runs Go Wasm and zlib on V8 and returns raw samples and byte counts.
 - `bench_kernels_wasm.aln`: Alien kernels. `g1_g2_go.go` is the Go comparator.
 - `bench_w4.mjs`: G1 and G2A in Alien Wasm and JavaScript on one engine.
-- `bench_g4.mjs`: G4.
+- `bench_g4.aln` and the pure `bench_g4_core.aln`: G4. `bench_g4.mjs` only runs the live edits and zlib on V8.
 
-[`tests/game/test_games_bench_runner.aln`](../../tests/game/test_games_bench_runner.aln) covers the runner and is part of `make test-game`.
+[`tests/game/test_games_bench_runner.aln`](../../tests/game/test_games_bench_runner.aln) covers the runner and [`tests/game/bench_g4_test.aln`](../../tests/game/bench_g4_test.aln) covers G4. Both are part of `make test-game`.

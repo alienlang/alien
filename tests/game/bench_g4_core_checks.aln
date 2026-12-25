@@ -1,0 +1,236 @@
+;;; tests/game/bench_g4_core_checks.aln -- Pure checks of bench/games/bench_g4_core.aln, run by bench_g4_test.aln with
+;;; --caps none: command line, compiler arguments, refused live-edit output, and records at the edges of the rules.
+;;; Usage: build/alien --lib-dir lib --lib-dir bench/games --strict-types -O2 --caps none \
+;;;          --file tests/game/bench_g4_core_checks.aln --run main
+
+(import bench_g4_core :as core)
+(import games_bench_checks :as ck)
+(import games_bench_json :as js)
+(import games_bench_report :as rp)
+(import result :as res)
+
+(type Times (list f64))
+
+;; Raise with the name of the first check that fails.
+(def- ok ((what str) (good bool)) -> bool (or good (error (cat "FAIL bench_g4_core_checks: " what))))
+
+;; Require one text and show both on failure.
+(def- same ((what str) (got str) (want str)) -> bool (ok (cat what ": got " got ", want " want) (equal got want)))
+
+;; ---- Command line ----
+
+;; Outcome of parse-args as text.
+(def- mode-text ((args (list str))) -> str
+  (match (core/parse-args args)
+    ((res/Err e) e)
+    ((res/Ok mode) (match mode ((core/Help) "help") ((core/Bench write) (if write "write" "print"))))))
+
+;; Accepted and refused command lines, TMPDIR values and the compiler command.
+(def- check-command-line () -> bool
+  (progn
+    (same "no argument" (mode-text nil) "write")
+    (same "--no-write" (mode-text (list "--no-write")) "print")
+    (same "--help" (mode-text (list "--help")) "help")
+    (same "unknown option" (mode-text (list "--bogus")) "unexpected argument: --bogus")
+    (same "option after --no-write" (mode-text (list "--no-write" "--bogus")) "unexpected argument: --bogus")
+    (same "--no-write twice" (mode-text (list "--no-write" "--no-write")) "unexpected argument: --no-write")
+    (same "--help after --no-write" (mode-text (list "--no-write" "--help")) "unexpected argument: --help")
+    (same "operand after --help" (mode-text (list "--help" "x")) "unexpected argument: x")
+    (same "value for --no-write" (mode-text (list "--no-write=1")) "unexpected argument: --no-write=1")
+    (same "operand" (mode-text (list "results.json")) "unexpected argument: results.json")
+    (same "empty argument" (mode-text (list "")) "unexpected argument: ")
+    (same "--" (mode-text (list "--")) "unexpected argument: --")
+    (ok "TMPDIR values" (and (null (core/tmpdir-error "")) (null (core/tmpdir-error "/a b/it's"))
+                             (not (null (core/tmpdir-error "/a\nb"))) (not (null (core/tmpdir-error "/a\n")))))
+    (same "compiler command" (string-join (core/compile-args "/r" "-O1" "/t/g4a.wasm") " ")
+          (cat "/r/build/alien --target wasm32-web -O1 --lib --strict-types --wasm-compact --wasm-strip --wasm-no-eh "
+               "--wasm-min-pages 16 --wasm-max-pages 512 --lib-dir lib --file "
+               "/r/examples/games/saucer_breaker/saucer_breaker_wasm.aln --out-obj /t/g4a.wasm"))))
+
+;; ---- Live-edit output ----
+
+;; Output of the bridge with the given member texts.
+(def- output ((all str) (applied str) (compiled str) (never str)) -> str
+  (cat "{\"runtime\":\"Node v24.0.0\",\"submitted\":" all ",\"applied_durations\":[" applied "],\"compile_only\":["
+       compiled "],\"never_applied\":" never ",\"livec_wasm_bytes\":800,\"livec_wasm_gzip9_bytes\":290}\n"))
+
+;; Three edits, of which two were applied.
+(def- sample () -> str (output "3" "1.5,2.5" "0.5,0.25,0.75" "1"))
+
+;; Copy of the sample with one text replaced, which it must hold.
+(def- edited ((old str) (new str)) -> str
+  (let* ((s (sample)) (hit (string-find s old 0)))
+    (if (fx< hit 0) (error (cat "sample lacks " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+;; n digits d.
+(def- digits ((d str) (n i64) (acc str)) -> str (if (fx= n 0) acc (digits d (fx- n 1) (cat acc d))))
+
+;; Require that the output of 3 edits is refused with an error that starts with want.
+(def- refused ((text str) (want str)) -> bool
+  (match (core/parse-observation 3 text)
+    ((res/Ok _) (ok (cat "accepted, want error " want " for " text) nil))
+    ((res/Err e) (ok (cat "got error " e ", want " want) (string-eq-at e 0 want)))))
+
+;; Durations out of range, of another type or not finite.
+(def- check-durations () -> bool
+  (let ((big (cat "1" (digits "0" 350 ""))))
+    (refused (edited "1.5" "-0.001") "G4B invalid applied_durations[0]: -0.001")
+    (refused (edited "2.5" "250.00000000000003") "G4B invalid applied_durations[1]: 250.00000000000003")
+    (refused (edited "2.5" "null") "G4B invalid applied_durations[1]: null")
+    (refused (edited "2.5" "\"2.5\"") "G4B invalid applied_durations[1]: \"2.5\"")
+    (refused (edited "2.5" "true") "G4B invalid applied_durations[1]: true")
+    (refused (edited "2.5" "[2.5]") "G4B invalid applied_durations[1]: [2.5]")
+    (refused (edited "2.5" big) "G4B malformed JSON: whole number overflows f64 range")
+    (refused (edited "2.5" (cat "-" big)) "G4B malformed JSON: whole number overflows f64 range")
+    (refused (edited "2.5" "1e400") "G4B malformed JSON: ")
+    (refused (edited "2.5" "NaN") "G4B malformed JSON: ")
+    (refused (edited "2.5" "Infinity") "G4B malformed JSON: ")
+    (refused (edited "0.25" "-1e-9") "G4B invalid compile_only[1]: -1e-9")
+    (refused (edited "0.25" big) "G4B malformed JSON: whole number overflows f64 range")
+    (refused (edited "0.25" "null") "G4B invalid compile_only[1]: null")
+    (refused (edited "[1.5,2.5]" "2") "G4B invalid applied_durations: 2")
+    (refused (edited "[0.5,0.25,0.75]" "{}") "G4B invalid compile_only: {}")))
+
+;; Counts that are not whole, out of range or do not add up.
+(def- check-counts () -> bool
+  (progn
+    (refused (edited "\"never_applied\":1" "\"never_applied\":2")
+             "G4B counts differ: 2 applied and 2 never applied of 3")
+    (refused (edited "\"never_applied\":1" "\"never_applied\":0")
+             "G4B counts differ: 2 applied and 0 never applied of 3")
+    (refused (edited "\"never_applied\":1" "\"never_applied\":-1") "G4B invalid never_applied: -1")
+    (refused (edited "\"never_applied\":1" "\"never_applied\":1.5") "G4B invalid never_applied: 1.5")
+    (refused (edited "\"never_applied\":1" "\"never_applied\":1e300") "G4B invalid never_applied: 1e+300")
+    (refused (edited "\"submitted\":3" "\"submitted\":4") "G4B invalid submitted: 4")
+    (refused (edited "\"submitted\":3" "\"submitted\":0") "G4B invalid submitted: 0")
+    (refused (edited "\"submitted\":3" "\"submitted\":3.5") "G4B invalid submitted: 3.5")
+    (refused (edited "\"submitted\":3" "\"submitted\":\"3\"") "G4B invalid submitted: \"3\"")
+    (refused (output "3" "1.5,2.5" "0.5" "1") "G4B counts differ: 1 compiled, 2 applied of 3")
+    (refused (output "3" "1.5,2.5" "1,1,1,1" "1") "G4B counts differ: 4 compiled, 2 applied of 3")
+    (refused (edited "_bytes\":800" "_bytes\":-800") "G4B invalid livec_wasm_bytes: -800")
+    (refused (edited "_bytes\":800" "_bytes\":0") "G4B invalid livec_wasm_bytes: 0")
+    (refused (edited "_bytes\":800" "_bytes\":800.5") "G4B invalid livec_wasm_bytes: 800.5")
+    (refused (edited "_bytes\":290" "_bytes\":0") "G4B invalid livec_wasm_gzip9_bytes: 0")
+    (refused (edited "_bytes\":290" "_bytes\":-1") "G4B invalid livec_wasm_gzip9_bytes: -1")))
+
+;; Documents with other members, another runtime or no object at all.
+(def- check-shape () -> bool
+  (progn
+    (refused "" "G4B malformed JSON: ")
+    (refused "{" "G4B malformed JSON: ")
+    (refused (cat (sample) "{}") "G4B malformed JSON: ")
+    (refused "[]" "G4B output is not an object")
+    (refused "null" "G4B output is not an object")
+    (refused "{}" "G4B invalid runtime: undefined")
+    (refused (edited "\"submitted\":3," "") "G4B invalid submitted: undefined")
+    (refused (edited "\"applied_durations\":[1.5,2.5]," "") "G4B invalid applied_durations: undefined")
+    (refused (edited ",\"livec_wasm_gzip9_bytes\":290" "") "G4B invalid livec_wasm_gzip9_bytes: undefined")
+    (refused (edited "\"submitted\"" "\"status\":\"FAIL\",\"submitted\"") "G4B unknown member: status")
+    (refused (edited "\"submitted\":3" "\"submitted\":3,\"submitted\":3") "G4B malformed JSON: ")
+    (refused (edited "Node v24" "Bun 1") "G4B invalid runtime: \"Bun 1.0.0\"")
+    (refused (edited "Node v24.0.0" "Node v") "G4B invalid runtime: \"Node v\"")
+    (refused (edited "\"Node v24.0.0\"" "24") "G4B invalid runtime: 24")))
+
+;; ---- Records ----
+
+;; Observation of an accepted output of all edits.
+(def- observed ((all i64) (applied str) (compiled str) (never str)) -> core/Observation
+  (match (core/parse-observation all (output (str all) applied compiled never))
+    ((res/Ok o) o)
+    ((res/Err e) (error (cat "refused: " e)))))
+
+;; Values of the members of an object from the third one on, joined with spaces.
+(def- record-text ((v js/Json) (skip i64)) -> str
+  (match v ((js/JObj ms) (string-join (value-texts ms skip nil) " ")) (_ (error "not an object"))))
+
+;; Text of each member value after the first skip members.
+(def- value-texts ((ms (list (pair str js/Json))) (skip i64) (acc (list str))) -> (list str)
+  (cond
+    ((null ms) (reverse acc))
+    ((fx> skip 0) (value-texts (cdr ms) (fx- skip 1) acc))
+    (t (value-texts (cdr ms) 0 (cons (js/show (cdr (car ms))) acc)))))
+
+;; The G4B record of an output, without its window, edit count and module sizes.
+(def- live ((all i64) (applied str) (compiled str) (never str)) -> str
+  (let ((s (record-text (core/live-json (observed all applied compiled never)) 2)))
+    (sub s 0 (fx- (len s) 8))))
+
+;; Text n times, separated by commas, before rest.
+(def- times ((n i64) (x str) (rest str)) -> str
+  (if (fx= n 0) rest (times (fx- n 1) x (if (equal rest "") x (cat x "," rest)))))
+
+;; Counts, fractions, percentiles, slowest edit and compile median in record order.
+(def- check-live () -> bool
+  (let ((no "\"not-reached (> 250 ms)\""))
+    (same "one edit" (live 1 "1.23449" "0.5" "0") "1 0 1 null 1 1 1.234 1.234 1.234 1.234 0.5")
+    (same "one edit, none applied" (live 1 "" "" "1") (cat "0 1 0 null 0 0 " no " " no " " no " " no " null"))
+    (same "nothing applied, all compiled" (live 3 "" "3,1,2" "3")
+          (cat "0 3 0 null 0 0 " no " " no " " no " " no " 2"))
+    (same "limits count as reached" (live 6 "250,25,16.67,16.670000000000005,25.000000000000004,0" "1,1,1,1,1,1" "0")
+          "6 0 0.3333 null 0.6667 1 16.67 250 250 250 1")
+    (same "fractions round to 4 digits" (live 7 "1,20,30" "1,1,1" "4")
+          (cat "3 4 0.1429 null 0.2857 0.4286 " no " " no " " no " 30 1"))
+    (same "median of an even count is the lower one" (live 4 "4,1,3,2" "8,6,7,5" "0") "4 0 1 null 1 1 2 4 4 4 6")
+    (same "half of the edits reach p50" (live 4 "9,8" "1,1" "2")
+          (cat "2 2 0.5 null 0.5 0.5 9 " no " " no " 9 1"))
+    (same "fewer than half do not" (live 5 "9,8" "1,1" "3")
+          (cat "2 3 0.4 null 0.4 0.4 " no " " no " " no " 9 1"))
+    (same "95 of 100 reach p95" (live 100 (times 94 "1" "7") (times 95 "0.5" "") "5")
+          (cat "95 5 0.95 null 0.95 0.95 1 7 " no " 7 0.5"))
+    (same "99 of 100 reach p99" (live 100 (times 97 "2" "7,9") (times 100 "0.5" "") "1")
+          "99 1 0.99 null 0.99 0.99 2 2 9 9 0.5")
+    (same "100 of 100" (live 100 (times 94 "1.0005" "2,3,4,5,6,7") (times 100 "0.0015" "") "0")
+          "100 0 1 null 1 1 1 2 6 7 0.002")))
+
+;; Values of a G4A record.
+(def- compiled ((xs Times)) -> str (record-text (core/compile-json "-O1" xs (ck/make-size 100.0 40.0)) 0))
+
+;; Compile times: the upper median, both ends and rounding to 2 digits.
+(def- check-compile () -> bool
+  (progn
+    (same "one run" (compiled (list 7.0)) "\"-O1\" 1 7 7 7 100 40")
+    (same "odd count" (compiled (list 5.0 1.0 4.0 2.0 3.0)) "\"-O1\" 5 3 1 5 100 40")
+    (same "even count" (compiled (list 4.0 1.0 3.0 2.0)) "\"-O1\" 4 3 1 4 100 40")
+    (same "ties" (compiled (list 2.0 2.0 1.0 2.0 1.0)) "\"-O1\" 5 2 1 2 100 40")
+    (same "rounding" (compiled (list 1.005 0.125 592.9549999)) "\"-O1\" 3 1 0.13 592.95 100 40")))
+
+;; ---- Selection ----
+
+;; n-1 down to 0 before acc, each multiplied by step modulo n.
+(def- sweep ((i i64) (n i64) (step i64) (acc Times)) -> Times
+  (if (fx= i n) acc (sweep (fx+ i 1) n step (cons (f64 (fxmod (fx* i step) n)) acc))))
+
+;; The same value n times.
+(def- equal-times ((n i64) (acc Times)) -> Times (if (fx= n 0) acc (equal-times (fx- n 1) (cons 5.0 acc))))
+
+;; 0 1 2 ... up to the middle and down again, which defeats a middle or median-of-three pivot.
+(def- organ-pipe ((i i64) (n i64) (acc Times)) -> Times
+  (if (fx= i n) acc (organ-pipe (fx+ i 1) n (cons (f64 (if (fx< (fx* 2 i) n) i (fx- n i))) acc))))
+
+;; Orders that make a naive selection quadratic. This one takes a second or two for all of them. A quadratic one needs
+;; minutes, so the 60 s limit of bench_g4_test.aln would end it.
+(def- check-orders () -> bool
+  (let ((n 200000) (tail "0 199999 100 40"))
+    (same "descending" (compiled (sweep 0 n 1 nil)) (cat "\"-O1\" 200000 100000 " tail))
+    (same "ascending" (compiled (reverse (sweep 0 n 1 nil))) (cat "\"-O1\" 200000 100000 " tail))
+    (same "scattered" (compiled (sweep 0 n 77777 nil)) (cat "\"-O1\" 200000 100000 " tail))
+    (same "equal" (compiled (equal-times n nil)) "\"-O1\" 200000 5 5 5 100 40")
+    (same "organ pipe" (compiled (organ-pipe 0 n nil)) "\"-O1\" 200000 50000 0 100000 100 40")))
+
+;; ---- Report ----
+
+;; The whole report passes the checks of the consolidated runner, which prints the same text from its checked record.
+(def- check-report () -> bool
+  (let* ((size (ck/make-size 100.0 40.0))
+         (o1 (core/compile-json "-O1" (list 5.0 1.0 4.0 2.0 3.0) size))
+         (o2 (core/compile-json "-O2" (list 50.0 10.0 40.0 20.0 30.0) size))
+         (o (observed (core/submitted) (times 95 "16.67" "250") (times 100 "0.1" "") "4"))
+         (doc (core/report-json "2026-01-02T03:04:05.000Z" o1 o2 o)))
+    (match (ck/parse-g4 doc)
+      ((res/Err e) (ok (cat "parse-g4 refused the report: " e) nil))
+      ((res/Ok g) (same "report" (js/pretty doc) (js/pretty (rp/g4-json g)))))))
+
+;; Run every check. The caller expects the printed result 0.
+(def main () -> i64
+  (progn (check-command-line) (check-durations) (check-counts) (check-shape) (check-live) (check-compile) (check-orders)
+         (check-report) 0))
