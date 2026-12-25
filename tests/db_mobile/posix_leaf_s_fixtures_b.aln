@@ -2161,7 +2161,7 @@
           (vec "the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
           (vec "a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
           (vec "later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
-               "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "383")
+               "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "691")
           (vec "deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
           (vec "a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
                "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")

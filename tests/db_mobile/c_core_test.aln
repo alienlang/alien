@@ -92,6 +92,20 @@
          (let ((rest (resolve-unit-srcs root wd name (cdr rels))))
            (if (null rest) nil (cons item rest))))))))
 
+;; Compile each C source once as wd/<tag>_<file>.o with argv prefix base (compiler and flags); a later binary with the
+;; same tag links the same object, and a .o input is kept as is. Returns the objects in order, or nil after printing the
+;; failed compile.
+(def- shared-c-objs ((wd str) (tag str) (base (list str)) (srcs (list str)) (acc (list str))) -> (? (list str))
+      (!io !fs-ro !exec)
+  (if (null srcs)
+    (reverse acc)
+    (let* ((obj (if (s/ends-with (car srcs) ".o") (car srcs)
+                  (sh/path-join wd (cat tag "_" (sh/basename (car srcs)) ".o"))))
+           (rc (if (sh/file-p obj) (list 0 "" "") (sh/exec-cmd (append base (list "-c" (car srcs) "-o" obj)) ""))))
+      (if (fx= (at rc 0) 0)
+        (shared-c-objs wd tag base (cdr srcs) (cons obj acc))
+        (progn (print-err (cat "[FAIL] " tag " " (car srcs) " compile: " (at rc 2))) nil)))))
+
 ;; Build and run one C11/Pure-Alien no-engine test binary with strict warnings and best available sanitizer.
 (def- run-c-unit ((root str) (wd str) (cc str) (hc-obj str) (name str) (srcs-rel (list str)) (extra-defs (list str))
                   (extra-link (list str))) -> i64
@@ -113,19 +127,23 @@
                        (t nil)))
              (init-fl (probe-cc-flag wd use-cc "-ftrivial-auto-var-init=pattern"))
              (exe (sh/path-join wd name))
-             (srcs (append (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                                 (sh/path-join root "ext/db_mobile/core/adm_core.c"))
-                           (append unit-srcs
-                                   (list hc-obj (sh/path-join wd "adm_core_leaf_s.o")
-                                         (sh/path-join wd "adm_store_leaf_s.o")
-                                         (sh/path-join wd "adm_store_posix_leaf_s.o")
-                                         (sh/path-join wd "adm_core_s.o")))))
+             (inputs (append (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                   (sh/path-join root "ext/db_mobile/core/adm_core.c"))
+                             (append unit-srcs
+                                     (list hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+                                           (sh/path-join wd "adm_store_leaf_s.o")
+                                           (sh/path-join wd "adm_store_posix_leaf_s.o")
+                                           (sh/path-join wd "adm_core_s.o")))))
              (base-fl (append (list use-cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                     "-DADM_NO_NATIVE_ENGINE" (cat "-I" (sh/path-join root "ext/db_mobile/core")))
-                              (append init-fl extra-defs)))
+                              (append init-fl (append extra-defs san-fl))))
+             ;; Units without extra defines share one object per C source, so their link takes no compile-only flags.
+             (link-in (if (null extra-defs) (shared-c-objs wd "c_unit" base-fl inputs nil) inputs))
+             (link-cc (if (null extra-defs) (cons use-cc san-fl) base-fl))
              (link-fl (append extra-link (list "-pthread" "-lm" "-o" exe)))
-             (cmd (append base-fl (append san-fl (append srcs link-fl))))
-             (rc (sh/exec-cmd cmd "")))
+             (rc (if (null link-in)
+                   (list 1 "" "shared C objects failed")
+                   (sh/exec-cmd (append link-cc (append link-in link-fl)) ""))))
         (if (not (fx= (at rc 0) 0))
           (progn (print-err (cat "[FAIL] " name " compile: " (at rc 2))) 1)
           (let* ((env (if (eq (car p-asan) 'ok)
@@ -151,18 +169,22 @@
                                  "--lib" "--lib-dir" lib-dir "--file" src-aln "--out-obj" obj) "")))
     (if (not (fx= (at rc1 0) 0))
       (progn (print-err (cat "[FAIL] profile_" prof "_native.o compile: " (at rc1 2))) nil)
-      (let* ((srcs (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
-                         (sh/path-join root "ext/db_mobile/core/adm_core.c")
-                         (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
-                         (sh/path-join root "tests/db_mobile/c_core_integration_shim.c")
-                         int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
+      ;; The core, search and full binaries differ only in the profile object: build the C sources once.
+      (let* ((c-objs (shared-c-objs wd "c_int"
+                                    (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
+                                          "-DADM_ENABLE_TEST_HOOKS"
+                                          (cat "-I" (sh/path-join root "ext/db_mobile/core")))
+                                    (list (sh/path-join root "ext/db_mobile/core/adm_store_posix.c")
+                                          (sh/path-join root "ext/db_mobile/core/adm_core.c")
+                                          (sh/path-join root "tests/db_mobile/adm_test_posix_shim.c")
+                                          (sh/path-join root "tests/db_mobile/c_core_integration_shim.c"))
+                                    nil))
+             (objs (list int-obj obj hc-obj (sh/path-join wd "adm_core_leaf_s.o")
                          (sh/path-join wd "adm_store_leaf_s.o") (sh/path-join wd "adm_store_posix_leaf_s.o")
                          (sh/path-join wd "adm_core_s.o")))
-             (cmd (append (list cc "-std=c11" "-O1" "-g" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                "-DADM_ENABLE_TEST_HOOKS"
-                                (cat "-I" (sh/path-join root "ext/db_mobile/core")))
-                          (append srcs (list "-pthread" "-lm" "-o" exe))))
-             (rc2 (sh/exec-cmd cmd "")))
+             (rc2 (if (null c-objs)
+                    (list 1 "" "shared C objects failed")
+                    (sh/exec-cmd (cons cc (append c-objs (append objs (list "-pthread" "-lm" "-o" exe)))) ""))))
         (if (not (fx= (at rc2 0) 0))
           (progn (print-err (cat "[FAIL] c_core_integration_" prof " link: " (at rc2 2))) nil)
           exe)))))

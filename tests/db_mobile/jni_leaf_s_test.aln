@@ -2115,11 +2115,11 @@
             (equal ln want))
           (line-match-p (cdr lines) want digits)))))
 
-;; Compile each mutant leaf (the shell leaf, or with a 5th "lib" element the lib leaf), relink the unit harness with
+;; Compile each mutant leaf (the shell leaf, or with a 5th "lib" element the lib leaf), relink the unit object with
 ;; the other unmutated leaf object, and require a raw (never signal, which sys-exec reports as < 0) exit status ==
 ;; CHK id plus complete stderr lines `UNIT FAIL <id> line <n>` and the exact mutant-specific diagnostic (unless "");
 ;; returns 0 when every mutant is killed exactly, else -1.
-(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (src str) (objs (vec str)) (incs (list str))
+(def- run-leaf-mutants ((alien str) (cc str) (htgt str) (wd str) (unit-o str) (objs (vec str))
                         (leaves (vec str)) (ms (list (vec str))) (idx i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (null ms)
     0
@@ -2138,9 +2138,7 @@
                  (sh/exec-cmd (list alien "--alien-s" "--hidden" "--target" htgt "-O2" "--file" msrc
                                     "--out-obj" mobj) "")))
            (rl (if (fx= (at rc 0) 0)
-                 (sh/exec-cmd (append (list cc "-std=c11" "-O2")
-                                      (append incs (list src (at objs (if lib 1 0)) mobj "-o" mbin)))
-                              "")
+                 (sh/exec-cmd (list cc unit-o (at objs (if lib 1 0)) mobj "-o" mbin) "")
                  rc))
            (rr (if (fx= (at rl 0) 0) (sys-exec (list mbin) "") (list -1 "" (at rl 2))))
            (lines (s/split-char (at rr 2) "\n")))
@@ -2151,7 +2149,7 @@
           (print (cat "[OK] jni_leaf_s_test mutant killed: `"
                       (s/replace-all (if (equal (at m 1) "") (cat "delete " (at m 0)) (at m 1)) "\n" " ") "` -> exit "
                       code))
-          (run-leaf-mutants alien cc htgt wd src objs incs leaves (cdr ms) (fx+ idx 1)))
+          (run-leaf-mutants alien cc htgt wd unit-o objs leaves (cdr ms) (fx+ idx 1)))
         (progn
           (print-err (cat "[FAIL] jni_leaf_s_test mutant `" (at m 1) "` expected exit " code " + UNIT FAIL " code
                           " + " (at m 3)
@@ -2182,10 +2180,13 @@
                                        (unit-c-part7-exhaust) (unit-c-part7-null) (unit-c-part8-jstr)
                                        (unit-cleanup) (unit-c-part2))))
                (b-o2 (sh/path-join wd "adm_jni_leaf_unit_o2"))
-               (c-o2 (if (fx>= r-jvm 0)
+               ;; One -O2 unit object serves this run and every mutant, which only relinks it.
+               (unit-o (sh/path-join wd "adm_jni_leaf_unit.o"))
+               (u-o2 (if (fx>= r-jvm 0)
                        (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
-                                          (cat "-I" inc-core) (cat "-I" inc-and) src obj obj2 "-o" b-o2) "")
+                                          (cat "-I" inc-core) (cat "-I" inc-and) "-c" src "-o" unit-o) "")
                        (list 1 "" "")))
+               (c-o2 (if (fx= (at u-o2 0) 0) (sh/exec-cmd (list cc unit-o obj obj2 "-o" b-o2) "") u-o2))
                (e-o2 (if (fx= (at c-o2 0) 0) (sh/exec-cmd (list b-o2) "") (list 1 "" (at c-o2 2))))
                (san-fl (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined" "-fno-omit-frame-pointer"))
                (pin (sh/getenv "ALIEN_ML_SAN_CC"))
@@ -2219,8 +2220,7 @@
                          (progn (print "[SKIP] jni_leaf_s_test (Valgrind): valgrind not found") 1))
                        -1))
                (r-mut (if (fx>= r-vg 0)
-                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd src (vec obj obj2)
-                                          (list (cat "-I" inc-core) (cat "-I" inc-and))
+                        (run-leaf-mutants (sh/path-join root "build/alien") cc htgt wd unit-o (vec obj obj2)
                                           (vec (sh/path-join root "lib/db_mobile/adm_jni_leaf_s.aln")
                                                (sh/path-join root "ext/db_mobile/android/adm_jni_shell_leaf_s.aln"))
                                           (append (publish-mutants) (pin-mutants) (cleanup-mutants)
