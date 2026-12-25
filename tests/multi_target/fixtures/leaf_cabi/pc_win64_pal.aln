@@ -1,0 +1,68 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_pal.aln
+;;; Win64 program run by host_win64_pal.aln: prints its arguments, prints its working directory
+;;; (`cwd`), or runs file operations on the directory and file name it receives as UTF-8
+;;; arguments (`fs <dir> <name>`).
+
+(import str :as s)
+
+;; Print one `tag[i]=<value>` line per list element.
+(def show ((tag str) (xs (list str)) (i i64)) -> i64 !io
+  (if (null xs)
+    i
+    (progn
+      (print (cat tag "[" (str i) "]=<" (car xs) ">"))
+      (show tag (cdr xs) (fx+ i 1)))))
+
+;; Print `label: value`, or `label: ERR` when the operation raises an I/O error.
+(def try-op ((label str) (f any)) -> any (!io !fs !fs-ro !try !dyn)
+  (let ((r (xa-try f)))
+    (print (cat label ": " (if (eq (at r 0) (quote ok)) (str (at r 1)) "ERR")))))
+
+;; Print `label: (size mode is-dir)`, or nil for a missing path.
+(def try-stat ((label str) (f any)) -> any (!io !fs !fs-ro !try !dyn)
+  (try-op label
+    (lambda () (let ((r (f))) (if (null r) nil (list (nth 0 r) (nth 2 r) (nth 3 r)))))))
+
+;; Run every path operation on dir/name.
+(def run-fs ((dir str) (name str)) -> i64 (!io !fs !fs-ro !try !dyn)
+  (let* ((p (cat dir "/" name))
+         (sub-d (cat p ".d"))
+         (moved (cat sub-d "/" name))
+         (far (cat dir "/" (s/repeat "./" 400) name)))
+    (try-op "write" (lambda () (write-file p "hello")))
+    (try-op "append" (lambda () (append-file p " world")))
+    (try-op "read" (lambda () (read-file p)))
+    (try-stat "stat" (lambda () (sys-stat p)))
+    (try-stat "lstat" (lambda () (sys-lstat p)))
+    (try-op "read far" (lambda () (read-file far)))
+    (try-stat "stat far" (lambda () (sys-stat far)))
+    (try-op "eaccess-x" (lambda () (sys-eaccess-x p)))
+    (try-op "mkdir" (lambda () (sys-mkdir sub-d)))
+    (try-op "mkdir again" (lambda () (sys-mkdir sub-d)))
+    (try-stat "stat dir" (lambda () (sys-stat sub-d)))
+    (try-op "rename" (lambda () (sys-rename p moved)))
+    (try-stat "stat gone" (lambda () (sys-stat p)))
+    (try-op "read gone" (lambda () (read-file p)))
+    (try-op "read new" (lambda () (read-file moved)))
+    (try-op "stat link" (lambda () (sys-stat (cat dir "/link"))))
+    (try-op "stat old" (lambda () (sys-stat (cat dir "/old.txt"))))
+    (try-stat "lstat link" (lambda () (sys-lstat (cat dir "/link"))))
+    (try-stat "stat dangling" (lambda () (sys-stat (cat dir "/dangling"))))
+    (try-stat "lstat dangling" (lambda () (sys-lstat (cat dir "/dangling"))))
+    (try-stat "lstat denied.dedup" (lambda () (sys-lstat (cat dir "/denied.dedup"))))
+    (try-stat "lstat notag.reparse" (lambda () (sys-lstat (cat dir "/notag.reparse"))))
+    (try-stat "stat ro.txt" (lambda () (sys-stat (cat dir "/ro.txt"))))
+    (try-op "unlink" (lambda () (sys-unlink moved)))
+    (try-op "unlink again" (lambda () (sys-unlink moved)))
+    (try-op "bad utf-8 read" (lambda () (read-file (cat p (bytes-byte 255)))))
+    (try-op "bad utf-8 write" (lambda () (write-file (cat p (bytes-byte 255)) "x")))
+    (try-op "bad utf-8 stat" (lambda () (sys-stat (cat p (bytes-byte 255)))))
+    0))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try !dyn)
+  (let ((av (sys-argv)))
+    (cond
+      ((equal av (list "p" "cwd")) (try-op "cwd" (lambda () (sys-getcwd))))
+      ((and (fx= (len av) 4) (equal (nth 1 av) "fs")) (run-fs (nth 2 av) (nth 3 av)))
+      (t (show "argv" av 0) (show "cli" (cli-args) 0)))
+    0))

@@ -973,7 +973,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   `mmap-file: not a regular file` for `mmap-file`, while `read-file` streams pipes and devices to EOF (64
   MiB cap).
 - **Old-generation snapshot pre-tenuring**: on the main heap, before the first major GC,
-  [`rt_w1s_file_str_storage`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L263) places a snapshot of 64 KiB up to
+  [`rt_w1s_file_str_storage`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L251) places a snapshot of 64 KiB up to
   the nursery size directly in the old generation while old-gen occupancy stays within 1.5x the nursery
   (capped at 48 MiB), so a retained batch of snapshots is never copied out of the nursery. Snapshots that
   die young then stay until the first major GC, so a read-and-discard loop can peak up to that budget above

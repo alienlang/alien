@@ -208,7 +208,7 @@ Windows x64 NEVER touches `gs:` (the Windows TEB) and NEVER uses the SysV precom
 Pure public Win32 APIs, linkable with standard `kernel32.lib` + `ws2_32.lib` + `bcrypt.lib` (**zero `Synchronization.lib` dependency**):
 
 - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`. Futex/parking: **64-bucket `SRWLOCK` + `CONDITION_VARIABLE` table** (`InitializeSRWLock`, `AcquireSRWLockExclusive`, `ReleaseSRWLockExclusive`, `InitializeConditionVariable`, `SleepConditionVariableSRW`, `WakeConditionVariable`, `WakeAllConditionVariable`; all in `kernel32.lib` since Windows Vista/7).
-- Threads & TLS: `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `TlsFree`, `CreateThread`, `WaitForSingleObject`, `CloseHandle`, `ExitProcess`. File/console: `GetStdHandle`, `CreateFileA`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileA`, `MoveFileExA`, `CreateDirectoryA`, `GetFileAttributesExA`.
+- Threads & TLS: `TlsAlloc`, `TlsGetValue`, `TlsSetValue`, `TlsFree`, `CreateThread`, `WaitForSingleObject`, `CloseHandle`, `ExitProcess`. File/console: `GetStdHandle`, `CreateFileW`, `ReadFile`, `WriteFile`, `CloseHandle`, `DeleteFileW`, `MoveFileExW`, `CreateDirectoryW`, `FindFirstFileW`, `FindClose`, `GetFileInformationByHandle`, `GetFileInformationByHandleEx`, `GetCommandLineW` (paths and arguments are UTF-8 in the runtime and UTF-16 at the Win32 boundary).
 - Clocks/random/errors: `QueryPerformanceCounter`, `QueryPerformanceFrequency`, `GetSystemTimePreciseAsFileTime`, `BCryptGenRandom`, `GetLastError` (captured immediately after the failing Win32 call, before any TLS/helper call) normalized into `PAL_E*`.
 
 ## 6. Track E: FFI v2 Ergonomics

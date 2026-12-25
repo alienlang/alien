@@ -1,6 +1,6 @@
 /* tests/multi_target/fixtures/leaf_cabi/win64_msabi_bridge.c
- * Shared minimal Win64 ms_abi boundary shim for Pure-Alien Win64 COFF tests.
- * Provides ONLY irreducible __attribute__((ms_abi)) Win32 import shims, LastError/TlsGetValue
+ * Minimal Win64 ms_abi boundary shim for Pure-Alien COFF tests.
+ * Provides only __attribute__((ms_abi)) Win32 import shims, LastError/TlsGetValue
  * counters, RWX mmap/mprotect, and generic ms_abi call trampolines. All COFF parsing, relocation,
  * test vectors, reference oracles, and assertions live in Pure .aln (win64_coff_loader.aln + host_*_win64.aln). */
 #define _GNU_SOURCE
@@ -18,14 +18,14 @@
 
 static __thread uint32_t t_last_err;
 static volatile int64_t g_tlsget_calls;
-static struct { const char *name; void *fn; } g_extra[16];
+static struct { const char *name; void *fn; } g_extra[32];
 static int g_nextra;
 
 uint32_t w64_get_last_err(void) { return t_last_err; }
 void w64_set_last_err(uint32_t e) { t_last_err = e; }
 int64_t w64_get_tls_calls(void) { return __atomic_load_n(&g_tlsget_calls, __ATOMIC_SEQ_CST); }
 void w64_register_extra(const char *name, void *fn) {
-  if (g_nextra < 16) { g_extra[g_nextra].name = name; g_extra[g_nextra].fn = fn; g_nextra++; }
+  if (g_nextra < 32) { g_extra[g_nextra].name = name; g_extra[g_nextra].fn = fn; g_nextra++; }
 }
 void *w64_mmap_rwx(uint64_t sz) {
   void *p = mmap(NULL, (size_t)sz, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -50,7 +50,7 @@ static MS int s_TlsFree(uint32_t k) { return pthread_key_delete((pthread_key_t)k
 static MS void *s_TlsGetValue(uint32_t k) {
   __atomic_add_fetch(&g_tlsget_calls, 1, __ATOMIC_RELAXED);
   void *v = pthread_getspecific((pthread_key_t)k);
-  t_last_err = 0; /* Authentic Win32: TlsGetValue clears LastError on success. */
+  t_last_err = 0; /* Win32 TlsGetValue clears LastError on success. */
   return v;
 }
 static MS int s_TlsSetValue(uint32_t k, void *v) { return pthread_setspecific((pthread_key_t)k, v) == 0; }
@@ -61,9 +61,7 @@ static MS int s_SleepCV(void *cv, uintptr_t *l, uint32_t ms, uint32_t fl) {
 }
 static MS void s_WakeCV(void *cv) { (void)cv; }
 static MS int s_CloseHandle(void *h) { (void)h; return 1; }
-static MS void *s_CreateFileA(const char *n, uint32_t a, uint32_t s, void *sa, uint32_t c, uint32_t f, void *t) {
-  (void)n; (void)a; (void)s; (void)sa; (void)c; (void)f; (void)t; t_last_err = 2; return (void *)(intptr_t)-1;
-}
+static MS intptr_t s_CreateFileW(void) { t_last_err = 2; return -1; }
 static MS int s_ReadFile(void *h, void *b, uint32_t n, uint32_t *g, void *o) { (void)h; (void)b; (void)n; (void)o; if (g) *g = 0; return 1; }
 static MS int s_WriteFile(void *h, const void *b, uint32_t n, uint32_t *w, void *o) {
   (void)o; ssize_t r = write((h == (void *)2) ? 2 : 1, b, n); if (w) *w = r > 0 ? (uint32_t)r : 0; return r >= 0;
@@ -122,16 +120,16 @@ void *w64_lookup_import(const char *nm) {
     {"TlsGetValue", (void *)s_TlsGetValue}, {"TlsSetValue", (void *)s_TlsSetValue},
     {"AcquireSRWLockExclusive", (void *)s_AcquireSRW}, {"ReleaseSRWLockExclusive", (void *)s_ReleaseSRW},
     {"SleepConditionVariableSRW", (void *)s_SleepCV}, {"WakeAllConditionVariable", (void *)s_WakeCV},
-    {"CloseHandle", (void *)s_CloseHandle}, {"CreateFileA", (void *)s_CreateFileA},
+    {"CloseHandle", (void *)s_CloseHandle}, {"CreateFileW", (void *)s_CreateFileW},
     {"ReadFile", (void *)s_ReadFile}, {"WriteFile", (void *)s_WriteFile},
     {"GetStdHandle", (void *)s_GetStdHandle}, {"VirtualAlloc", (void *)s_VirtualAlloc},
     {"VirtualFree", (void *)s_VirtualFree}, {"VirtualProtect", (void *)s_VirtualProtect},
     {"ExitProcess", (void *)s_ExitProcess}, {"GetCurrentThreadId", (void *)s_GetTid},
     {"GetCurrentThreadStackLimits", (void *)s_GetStackLimits}, {"GetEnvironmentVariableA", (void *)s_GetEnvA},
-    {"GetProcessTimes", (void *)s_Ret0_5}, {"GetThreadTimes", (void *)s_Ret0_5},
+    {"GetProcessTimes", (void *)s_Ret0_5}, {"GetThreadTimes", (void *)s_Ret0_5}, {"MultiByteToWideChar", (void *)s_Ret0_5},
     {"GetSystemTimePreciseAsFileTime", (void *)s_GetFileTime}, {"SetFilePointerEx", (void *)s_SetFPEx},
     {"SwitchToThread", (void *)s_Switch}, {"WSAGetLastError", (void *)s_WSAGetErr},
-    {"WSAPoll", (void *)s_WSAPoll}, {"closesocket", (void *)s_CloseSock}, {"sendto", (void *)s_SendTo},
+    {"WSAPoll", (void *)s_WSAPoll}, {"closesocket", (void *)s_CloseSock}, {"sendto", (void *)s_SendTo}, {"recvfrom", (void *)s_SendTo},
     {"QueryPerformanceFrequency", (void *)s_QPF}, {"QueryPerformanceCounter", (void *)s_QPC},
     {"Sleep", (void *)s_Sleep}, {"CreateThread", (void *)s_CreateThread},
     {"WaitForSingleObject", (void *)s_WaitSingle}, {"GetSystemInfo", (void *)s_GetSysInfo},
