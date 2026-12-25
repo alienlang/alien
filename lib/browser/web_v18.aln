@@ -19,7 +19,15 @@
   (struct GradV18 (kind i64) (angle-deg i64) (stops (list GradStopV18)))
   (struct ShadowV18 (ox i64) (oy i64) (blur i64) (spread i64) (rgba i64) (inset bool))
   ;; Circular per-corner rounded rect in CSS or backing integer units (tl, tr, br, bl normalized).
-  (struct RRectV18 (x i64) (y i64) (w i64) (h i64) (tl i64) (tr i64) (br i64) (bl i64))
+  (type RRectV18 p18/PaintRRectV18)
+  ;; Normalized top-left corner radius.
+  (def rrectv18-tl ((r RRectV18)) -> i64 (p18/paintrrectv18-tl r))
+  ;; Normalized top-right corner radius.
+  (def rrectv18-tr ((r RRectV18)) -> i64 (p18/paintrrectv18-tr r))
+  ;; Normalized bottom-right corner radius.
+  (def rrectv18-br ((r RRectV18)) -> i64 (p18/paintrrectv18-br r))
+  ;; Normalized bottom-left corner radius.
+  (def rrectv18-bl ((r RRectV18)) -> i64 (p18/paintrrectv18-bl r))
   ;; Ancestor rounded-clip stack (fail-closed clipped-out=t when depth > 8 or singular/degenerate).
   (struct ClipStackV18 (clips (list RRectV18)) (depth i64) (clipped-out bool))
   ;; Unified #80 + #85 offscreen surface & pixel ledger (opacity/filter/backdrop-filter/shadow).
@@ -27,10 +35,8 @@
   (struct AnimKeyframeV18 (t-q16 i64) (val-q16 i64))
   (struct AnimSpecV18 (prop str) (dur-ms i64) (delay-ms i64) (iter-cap i64)
                       (layout-affecting bool) (frames (list AnimKeyframeV18)))
-  (def- isqrt-go ((n i64) (x i64)) -> i64
-    (let ((y (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= y x) x (isqrt-go n y))))
-  (def- isqrt-u ((n i64)) -> i64
-    (cond ((fx<= n 0) 0) ((fx< n 4) 1) ((fx< n 4503599627370496) (let ((r (f64->int (f64sqrt (f64 n))))) (cond ((fx> (fx* r r) n) (fx- r 1)) ((fx<= (fx* (fx+ r 1) (fx+ r 1)) n) (fx+ r 1)) (t r)))) (t (isqrt-go n (fxshr n 26)))))
+  ;; Exact floor square root for `0 <= n < 2^52` (box-local radial distances stay below 2^43; correctly rounded sqrt never crosses a square).
+  (def- isqrt-u ((n i64)) -> i64 (f64->int (f64sqrt (f64 n))))
   ;; Deterministic Q12 Bhaskara-I integer sine/cosine (zero float, exact at 0/90/180/270 deg).
   (def- sin-q12-0-180 ((d i64)) -> i64
     (let* ((a (if (fx> d 90) (fx- 180 d) d))
@@ -73,34 +79,25 @@
                (i0 (if (or neg (fx= (lim/lim-b-at t0 0) 43)) 1 0))
                (r (parse-int-go t0 i0 n 0 0)))
           (if (fx= (cdr r) 0) (cons nil 0) (cons t (if neg (fx- 0 (car r)) (car r))))))))
+  ;; Accumulate hex digits `s[i..n)` into `acc` (each nibble doubled when `dup?`), or `-1` on a non-hex byte.
+  (def- hex-go ((s str) (i i64) (n i64) (dup? bool) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((v (_cu/hex-val (lim/lim-b-at s i))))
+        (if (fx< v 0) -1 (hex-go s (fx+ i 1) n dup? (if dup? (fx+ (fxshl acc 8) (fx* v 17)) (fx+ (fxshl acc 4) v)))))))
+  ;; Parse `#rgb`, `#rgba`, `#rrggbb`, or `#rrggbbaa` (leading `#` already checked) into packed RGBA (`-1` if invalid).
   (def- parse-hex-color ((s str)) -> i64
-    (let ((n (len s)))
-      (cond
-        ((and (fx= n 4) (fx= (lim/lim-b-at s 0) 35))
-         (let ((r (_cu/hex-val (lim/lim-b-at s 1))) (g (_cu/hex-val (lim/lim-b-at s 2))) (b (_cu/hex-val (lim/lim-b-at s 3))))
-           (if (or (fx< r 0) (fx< g 0) (fx< b 0)) -1
-             (pack-rgba (fx* r 17) (fx* g 17) (fx* b 17) 255))))
-        ((and (or (fx= n 7) (fx= n 9)) (fx= (lim/lim-b-at s 0) 35))
-         (let ((r0 (_cu/hex-val (lim/lim-b-at s 1))) (r1 (_cu/hex-val (lim/lim-b-at s 2)))
-               (g0 (_cu/hex-val (lim/lim-b-at s 3))) (g1 (_cu/hex-val (lim/lim-b-at s 4)))
-               (b0 (_cu/hex-val (lim/lim-b-at s 5))) (b1 (_cu/hex-val (lim/lim-b-at s 6)))
-               (a0 (if (fx= n 9) (_cu/hex-val (lim/lim-b-at s 7)) 15))
-               (a1 (if (fx= n 9) (_cu/hex-val (lim/lim-b-at s 8)) 15)))
-           (if (or (fx< r0 0) (fx< r1 0) (fx< g0 0) (fx< g1 0) (fx< b0 0) (fx< b1 0) (fx< a0 0) (fx< a1 0))
-             -1
-             (pack-rgba (fx+ (fxshl r0 4) r1) (fx+ (fxshl g0 4) g1)
-                        (fx+ (fxshl b0 4) b1) (fx+ (fxshl a0 4) a1)))))
-        (t -1))))
+    (let* ((n (len s)) (dup? (fx< n 6)) (v (if (or (fx= n 4) (fx= n 5) (fx= n 7) (fx= n 9)) (hex-go s 1 n dup? 0) -1)))
+      (if (and (fx>= v 0) (or (fx= n 4) (fx= n 7))) (fxor (fxshl v 8) 255) v)))
   (def- parse-color-tok ((raw str)) -> i64
     (let ((lo (bytes-ascii-downcase (trim raw))))
       (cond
         ((and (fx> (len lo) 0) (fx= (lim/lim-b-at lo 0) 35)) (parse-hex-color lo))
-        ((lim/lim-se? lo "black") (pack-rgba 0 0 0 255))
-        ((lim/lim-se? lo "white") (pack-rgba 255 255 255 255))
-        ((lim/lim-se? lo "red") (pack-rgba 255 0 0 255))
-        ((lim/lim-se? lo "green") (pack-rgba 0 128 0 255))
-        ((lim/lim-se? lo "blue") (pack-rgba 0 0 255 255))
-        ((lim/lim-se? lo "transparent") (pack-rgba 0 0 0 0))
+        ((lim/lim-se? lo "black") 255)
+        ((lim/lim-se? lo "white") 4294967295)
+        ((lim/lim-se? lo "red") 4278190335)
+        ((lim/lim-se? lo "green") 8388863)
+        ((lim/lim-se? lo "blue") 65535)
+        ((lim/lim-se? lo "transparent") 0)
         (t -1))))
   ;; Split comma-separated tokens outside parentheses, bounded to `rem` parts to prevent comma-flood DoS.
   (def- split-top-comma ((s str) (i i64) (n i64) (st i64) (dep i64) (rem i64) (acc (list str))) -> (list str)
@@ -184,6 +181,7 @@
           (if (fx<= t0 (gradstopv18-pos-q16 h)) (gradstopv18-rgba h) (sample-stops-go (cdr sts) h t0))))))
   (def- pack-le-opaque ((r i64) (g i64) (b i64)) -> i64
     (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl 255 24)))))
+  ;; Rounded `x / 255` with `x` clamped to `0..65025` (definition pinned by `BrowserRenderMathExtracted.lean`).
   (def- div255-fast ((x i64)) -> i64
     (let ((t0 (fx+ (_cu/clampi x 0 65025) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))
   ;; Precompute 257-entry LUT (`sa << 32 | pack-le-opaque(r,g,b)`) for arbitrary-angle V18 gradients.
@@ -198,6 +196,13 @@
     (if (fx>= off end) buf
       (let ((px (fxand (at lut (_cu/clampi (fxshr tq 16) 0 256)) 4294967295)))
         (paint-v18-dda-op! (u8-vec-set-u32 buf off px) (fx+ off 4) end (fx+ tq dt) dt lut))))
+  ;; Blend LUT entry `ent` with alpha `sa` in `1..254` over the opaque pixel at byte offset `off`.
+  (def- blend-ent! ((buf !u8-vec) (off i64) (ent i64) (sa i64)) -> !u8-vec
+    (let* ((inv (fx- 255 sa))
+           (nr (div255-fast (fx+ (fx* (fxand ent 255) sa) (fx* (u8-vec-ref buf off) inv))))
+           (ng (div255-fast (fx+ (fx* (fxand (fxshr ent 8) 255) sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv))))
+           (nb (div255-fast (fx+ (fx* (fxand (fxshr ent 16) 255) sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)))))
+      (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))))
   (def- paint-v18-dda-alpha! ((buf !u8-vec) (off i64) (end i64) (tq i64) (dt i64) (lut i64-vec)) -> !u8-vec
     (if (fx>= off end) buf
       (let* ((ent (at lut (_cu/clampi (fxshr tq 16) 0 256)))
@@ -206,14 +211,7 @@
           ((fx= sa 0) (paint-v18-dda-alpha! buf (fx+ off 4) end (fx+ tq dt) dt lut))
           ((fx>= sa 255)
            (paint-v18-dda-alpha! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) end (fx+ tq dt) dt lut))
-          (t
-           (let* ((sr (fxand ent 255)) (sg (fxand (fxshr ent 8) 255)) (sb (fxand (fxshr ent 16) 255))
-                  (inv (fx- 255 sa))
-                  (nr (div255-fast (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv))))
-                  (ng (div255-fast (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv))))
-                  (nb (div255-fast (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)))))
-             (paint-v18-dda-alpha! (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))
-               (fx+ off 4) end (fx+ tq dt) dt lut)))))))
+          (t (paint-v18-dda-alpha! (blend-ent! buf off ent sa) (fx+ off 4) end (fx+ tq dt) dt lut))))))
   (def- paint-v18-lin-rows! ((buf !u8-vec) (bw i64) (bh i64) (cx0 i64) (cx1 i64) (y i64) (y1 i64)
                              (t-row i64) (dt-dx i64) (dt-dy i64) (lut i64-vec) (all-op bool)) -> !u8-vec
     (if (fx>= y y1) buf
@@ -231,7 +229,8 @@
         (paint-v18-lin-rows! b1 bw bh cx0 cx1 (fx+ y 1) y1 (fx+ t-row dt-dy) dt-dx dt-dy lut all-op))))
   (def- paint-v18-rad-row! ((buf !u8-vec) (off i64) (x i64) (x1 i64) (cx i64) (cy2 i64) (rad i64)
                             (lut i64-vec) (all-op bool)) -> !u8-vec
-    (if (fx>= x x1) buf
+    (if (fx>= x x1)
+      buf
       (let* ((dx (fx- x cx))
              (d (isqrt-u (fx+ (fx* dx dx) cy2)))
              (idx (_cu/clampi (fx/ (fxshl d 8) rad) 0 256))
@@ -239,18 +238,9 @@
         (if all-op
           (paint-v18-rad-row! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)
           (let ((sa (fxand (fxshr ent 32) 255)))
-            (cond
-              ((fx= sa 0) (paint-v18-rad-row! buf (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op))
-              ((fx>= sa 255)
-               (paint-v18-rad-row! (u8-vec-set-u32 buf off (fxand ent 4294967295)) (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op))
-              (t
-               (let* ((sr (fxand ent 255)) (sg (fxand (fxshr ent 8) 255)) (sb (fxand (fxshr ent 16) 255))
-                      (inv (fx- 255 sa))
-                      (nr (div255-fast (fx+ (fx* sr sa) (fx* (u8-vec-ref buf off) inv))))
-                      (ng (div255-fast (fx+ (fx* sg sa) (fx* (u8-vec-ref buf (fx+ off 1)) inv))))
-                      (nb (div255-fast (fx+ (fx* sb sa) (fx* (u8-vec-ref buf (fx+ off 2)) inv)))))
-                 (paint-v18-rad-row! (u8-vec-set-u32 buf off (pack-le-opaque nr ng nb))
-                   (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)))))))))
+            (if (fx= sa 0) (paint-v18-rad-row! buf (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)
+              (paint-v18-rad-row! (if (fx>= sa 255) (u8-vec-set-u32 buf off (fxand ent 4294967295)) (blend-ent! buf off ent sa))
+                (fx+ off 4) (fx+ x 1) x1 cx cy2 rad lut all-op)))))))
   (def- paint-v18-rad-rows! ((buf !u8-vec) (bw i64) (cx0 i64) (cx1 i64) (y i64) (y1 i64)
                              (cx i64) (cy i64) (rad i64) (lut i64-vec) (all-op bool)) -> !u8-vec
     (if (fx>= y y1) buf
@@ -278,8 +268,7 @@
                      (adx (if (fx< dx 0) (fx- 0 dx) dx)) (ady (if (fx< dy 0) (fx- 0 dy) dy))
                      (span (fx+ (fx* rw adx) (fx* rh ady))))
                 (if (fx<= span 0)
-                  (let ((c0 (v18-grad-sample-rgba g 0)))
-                    (paint-v18-lin-rows! buf bw bh cx0 cx1 cy0 cy1 0 0 0 lut all-op))
+                  (paint-v18-lin-rows! buf bw bh cx0 cx1 cy0 cy1 0 0 0 lut all-op)
                   (let* ((dt-dx (fx/ (fxshl dx 24) span))
                          (dt-dy (fx/ (fxshl dy 24) span))
                          (mx (fx+ x0 (fxshr rw 1))) (my (fx+ y0 (fxshr rh 1)))
@@ -348,20 +337,16 @@
       (if (or (fx= (len lo) 0) (lim/lim-se? lo "none")) nil (parse-one-shadow raw nil))))
   ;; --- Circular Per-Corner `border-radius` Normalizer, Exact Q16 SDF & <= 8 Ancestor Clip Stack ---
   (def v18-norm-radii ((x i64) (y i64) (bw i64) (bh i64) (tl i64) (tr i64) (br i64) (bl i64)) -> RRectV18
-    (let ((r (p18/v18-norm-radii-p x y bw bh tl tr br bl)))
-      (make-rrectv18 (p18/paintrrectv18-x r) (p18/paintrrectv18-y r) (p18/paintrrectv18-w r) (p18/paintrrectv18-h r)
-                     (p18/paintrrectv18-tl r) (p18/paintrrectv18-tr r) (p18/paintrrectv18-br r) (p18/paintrrectv18-bl r))))
+    (p18/v18-norm-radii-p x y bw bh tl tr br bl))
+  ;; True when Q16 point `(px, py)` lies inside rounded rect `rr` (exact shared paint SDF, zero copies).
   (def v18-point-in-rrect-q16? ((rr RRectV18) (px-q16 i64) (py-q16 i64)) -> bool
-    (p18/v18-point-in-rrect-p-q16?
-      (p18/make-paintrrectv18 (rrectv18-x rr) (rrectv18-y rr) (rrectv18-w rr) (rrectv18-h rr)
-                              (rrectv18-tl rr) (rrectv18-tr rr) (rrectv18-br rr) (rrectv18-bl rr))
-      px-q16 py-q16))
+    (p18/v18-point-in-rrect-p-q16? rr px-q16 py-q16))
   (def v18-clip-stack-empty () -> ClipStackV18 (make-clipstackv18 nil 0 nil))
   ;; Push an ancestor rounded clip; fail-closed sets `clipped-out = t` if depth > 8 or rect is degenerate.
   (def v18-clip-stack-push ((st ClipStackV18) (rr RRectV18)) -> ClipStackV18
     (let ((nd (fx+ (clipstackv18-depth st) 1)))
       (if (or (clipstackv18-clipped-out st) (fx> nd (V18-MAX-CLIP-DEPTH))
-              (fx<= (rrectv18-w rr) 0) (fx<= (rrectv18-h rr) 0))
+              (fx<= (p18/paintrrectv18-w rr) 0) (fx<= (p18/paintrrectv18-h rr) 0))
         (make-clipstackv18 (clipstackv18-clips st) nd t)
         (make-clipstackv18 (cons rr (clipstackv18-clips st)) nd nil))))
   (def- clip-list-hit? ((cs (list RRectV18)) (px-q16 i64) (py-q16 i64)) -> bool
@@ -397,8 +382,7 @@
   ;; --- Deterministic Fixed-Timestep `@keyframes` & `transition` Evaluator ---
   ;; Paint-only props (`opacity`, `transform`, `color`, `background-color`) return nil; layout props return t.
   (def v18-anim-prop-layout? ((prop str)) -> bool
-    (let ((lo (bytes-ascii-downcase (trim prop))))
-      (not (or (lim/lim-se? lo "opacity") (lim/lim-se? lo "transform") (lim/lim-se? lo "color") (lim/lim-se? lo "background-color")))))
+    (not (lim/tbl-has? ";opacity;transform;color;background-color;" (bytes-ascii-downcase (trim prop)))))
   (def- eval-kfs-go ((kfs (list AnimKeyframeV18)) (prev AnimKeyframeV18) (t-q16 i64)) -> i64
     (if (null kfs)
       (animkeyframev18-val-q16 prev)
