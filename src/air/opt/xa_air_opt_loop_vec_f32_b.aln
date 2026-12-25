@@ -9,18 +9,7 @@
 ;;; 5. Vector Body DAG Emitter (`xa-lvf-emit-*`)
 ;;; ============================================================================
 
-;; True when 64-bit IEEE-754 binary64 bit pattern `bits` is non-NaN and bit-exact in binary32.
-(def xa-lvf-f32-exact-bits-p (bits)
-  (if (or (not (numberp bits)) (f64p bits)
-          (< bits -9223372036854775808) (>= bits 18446744073709551616))
-    nil
-    (let* ((u (if (< bits 0) (+ bits 18446744073709551616) bits))
-           (r (mod u 9223372036854775808))
-           (e (/ r 4503599627370496))
-           (m (mod r 4503599627370496)))
-      (or (and (= e 0) (= m 0))
-          (and (= e 2047) (= m 0))
-          (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
+;; (`xa-lvf-f32-exact-bits-p`, `xa-lvf-aligned8-p`, `xa-lvf-splat-cap` live in `src/air/opt/xa_air_opt_loop_inv.aln`.)
 
 ;; Materialize and guard every invariant leaf in `invs` inside D2 dispatch: returns `(list conds scmap ms)` or nil.
 (def- xa-lvf-prep-invs (invs lp fx am ms conds scmap)
@@ -306,22 +295,6 @@
 ;;; ============================================================================
 ;;; 6. Dispatch, Dual-Width 128b/256b Arm Builder & Driver Entry (`xa-lvf-build`)
 ;;; ============================================================================
-
-;; True when operand `v` is statically proven to have low 3 bits zero (`val (fix)`, `l.val.bits` of `val (fix)`, or `l.shl _ k` with `3 <= k <= 63`).
-(def xa-lvf-aligned8-p (v (fx vec))
-  (if (not (xa-air-opt-licm-var-p v)) nil
-    (let ((ty (xa-air-opt-licm-type-of (nth 1 v) (vec-ref fx 2)))
-          (op (xa-air-opt-loop-def-op v fx))
-          (as (xa-air-opt-loop-def-args v fx)))
-      (cond
-        ((equal ty "val")
-         (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 v) (vec-ref fx 2)) "fix"))
-        ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (xa-air-opt-licm-var-p (nth 0 as)))
-         (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 (nth 0 as)) (vec-ref fx 2)) "fix"))
-        ((and (equal op "l.shl") (fx= (xa-list-len as) 2))
-         (let ((sh (xa-air-opt-loop-imm (nth 1 as))))
-           (and (numberp sh) (not (f64p sh)) (>= sh 3) (<= sh 63))))
-        (t nil)))))
 
 ;; Materialize every unique affine index invariant `(inv-op . inv-tag)` into untagged `i64` in `inv-m`.
 ;; For tagged offsets (`itg = t`), requires `(inv & 7) == 0` (statically or via a D2 alignment guard).
@@ -645,16 +618,6 @@
          (xa-lvf-rw-bc insts (fx+ i 1) n bckeys ldkeys sub (put env dn (get sub (get bckeys dn))) acc))
         (t (xa-lvf-rw-bc insts (fx+ i 1) n bckeys ldkeys sub env (cons (xa-air-opt-subst-inst ins env) acc)))))))
 
-;; Only strict AArch64 -O2 may use all 22 volatile NEON registers (v0..v7 and v16..v29).
-(def xa-lvf-splat-cap (fn) -> i64
-  (let ((at (xa-air-fn-attrs fn)))
-    (cond
-      ((xa-air-v-has-attr-p at "tgt-win64") 6)
-      ((xa-air-v-has-attr-p at "tgt-a64") (if (xa-air-o2-only-fn-p fn) 22 8))
-      ((xa-air-v-has-attr-p at "tgt-wasm") 14)
-      ((xa-air-v-has-attr-p at "tgt-x64-sysv") 15)
-      (t 14))))
-
 ;; Fold operands into `(seen . copies)`. Quieted uses (`qp`) charge each raw splat source once; a raw use at or after
 ;; the first quieted use of another vector charges its `wt`, because the memoized quiet copy then overlaps it.
 (def- xa-lvf-quiet-args (as qp cls (wt i64) seen (copies i64))
@@ -804,19 +767,32 @@
 ;; Returns `(list blks vh-nm taken)`; `q32-p` forces preheader `"f32"` sNaN quieting on Wasm32/AArch64.
 (def- xa-lvf-mk-arm ((w i64) lim (plan vec) (lp vec) (iv vec) (fx vec) am dps scmap0 inv-m bbases
                      pre-nm vb-nm vz-nm vze-nm taken wf q32-p (cap-reg i64) a64-ms)
-  (let* ((eb (vec-ref plan 0)) (sts (vec-ref plan 1)) (early-ref (vec-ref plan 2))
-         (early-m (vec-ref plan 3)) (bms (vec-ref plan 4)) (bmns (vec-ref plan 5))
+  (let* ((eb (vec-ref plan 0))
+         (sts (vec-ref plan 1))
+         (early-ref (vec-ref plan 2))
+         (early-m (vec-ref plan 3))
+         (bms (vec-ref plan 4))
+         (bmns (vec-ref plan 5))
          (hps (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))))
-         (sc8 (xa-lvf-iv-scaled8-p iv)) (uset0 (xa-lvf-tag-bm-set bms (map)))
-         (uset (if sc8 (put uset0 (vec-ref iv 0) t) uset0)) (need-ex (fx> (map-len uset) 0))
-         (ex-nm (cond ((not (null vz-nm)) vz-nm)
+         (sc8 (xa-lvf-iv-scaled8-p iv))
+         (uset0 (xa-lvf-tag-bm-set bms (map)))
+         (uset (if sc8 (put uset0 (vec-ref iv 0) t) uset0))
+         (need-ex (fx> (map-len uset) 0))
+         (ex-nm (cond ((pairp vz-nm) (car vz-nm))
+                      ((not (null vz-nm)) vz-nm)
                       (need-ex (xa-air-opt-loop-fresh-blk (vec-ref lp 5) "_vx2" 0 (vec-ref fx 1) taken))
                       (t nil)))
+         (vz-arg (if (pairp vz-nm) (cdr vz-nm) (not (null vz-nm))))
          (tk0 (if (null ex-nm) taken (put taken ex-nm t)))
          (ubp (xa-lvf-unbox-pre bms iv sc8 lim dps (xa-air-opt-loop-ms tk0) fx))
-         (dps-u (nth 0 ubp)) (lim-u (nth 1 ubp)) (ms-pre0 (nth 2 ubp))
+         (dps-u (nth 0 ubp))
+         (lim-u (nth 1 ubp))
+         (ms-pre0 (nth 2 ubp))
          (vh (xa-lvf-mk-vhdr-u lp iv fx lim-u uset vb-nm ex-nm (vec-ref ms-pre0 1)))
-         (hvars (nth 2 vh)) (xv (nth 3 vh)) (vmap (xa-air-vsum-bind-map hps hvars (map))) (bmap (map))
+         (hvars (nth 2 vh))
+         (xv (nth 3 vh))
+         (vmap (xa-air-vsum-bind-map hps hvars (map)))
+         (bmap (map))
          (ubb (if (and (null early-ref) (or sc8 (and (not (vec-ref iv 2)) (fx= (vec-ref iv 5) 1)))) (xa-lvf-uni-bbase bms bbases) nil))
          (si-nm (if (null ubb) nil (xa-air-opt-licm-fresh "lvf_si" "_iv" 0 (vec-ref fx 2) (nth 4 vh))))
          (ms-pre1 (vec (vec-ref ms-pre0 0) (if (null si-nm) (nth 4 vh) (put (nth 4 vh) si-nm t)) (vec-ref ms-pre0 2)))
@@ -826,17 +802,22 @@
                         (let ((d0 (xa-air-opt-le2 ms-pre1 "lvf_sd" "i64" "l.sub" i0 bv0 fx)))
                           (if tg0 (xa-air-opt-le2 (cdr d0) "lvf_s0" "i64" "l.add" (car d0) (xa-air-iop 3) fx) d0))))))
          (tb (if (null ubb) (xa-lvf-tag-bbases bms bbases ms-pre1 (map) nil fx) (cons bbases (cdr si-init))))
-         (bbases1 (car tb)) (invs7 (vec-ref plan 7))
+         (bbases1 (car tb))
+         (invs7 (vec-ref plan 7))
          (ilr (xa-lvf-emit-inv-lds invs7 inv-m am scmap0 (cdr tb) fx 0
                 (if (xa-lvf-has-inv-ld-p invs7) (xa-lvf-nq-plan plan) (map)) q32-p))
-         (scmap (car ilr)) (pre0-rev (vec-ref (cdr ilr) 0))
+         (scmap (car ilr))
+         (pre0-rev (vec-ref (cdr ilr) 0))
          (ms00 (xa-air-opt-loop-ms (vec-ref (cdr ilr) 1)))
          (ms0a (if (null ubb) ms00
                  (vec (vec-ref ms00 0) (vec-ref ms00 1)
                    (put (vec-ref ms00 2) (cat "__bsi:" (cat (if (car ubb) "t:" "u:") (str (cdr ubb)))) (xa-air-vop si-nm)))))
          (ms0 (if (and (not q32-p) (not (null vz-nm))) (vec (vec-ref ms0a 0) (vec-ref ms0a 1) (put (vec-ref ms0a 2) '__x64_w4k t)) ms0a))
          (sv-res (xa-lvf-emit-stores-vals sts w eb xv bmap scmap inv-m vmap ms0 fx nil))
-         (svs (car sv-res)) (ms1 (cdr sv-res)) (fety (if (fx= eb 4) "f32" "f64")) (mvty (list 'vec fety w)))
+         (svs (car sv-res))
+         (ms1 (cdr sv-res))
+         (fety (if (fx= eb 4) "f32" "f64"))
+         (mvty (list 'vec fety w)))
     (cond
       ((not (null early-ref))
        (let* ((rm (xa-lvf-emit-node early-m w eb xv bmap scmap inv-m vmap ms1 fx))
@@ -852,13 +833,16 @@
               (vhb (if wf (xa-air-opt-lv-mark-wfh (nth 0 vh)) (nth 0 vh)))
               (pre (xa-air-mk-blk -1 pre-nm nil (nth 0 hs) (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) dps-u)) nil))
               (exr (if (null ex-nm) (cons nil (vec-ref (cdr in) 1))
-                     (xa-lvf-mk-exit-blk ex-nm (not (null vz-nm)) bms iv sc8 (vec-ref lp 5) hvars (vec-ref (cdr in) 1) fx)))
+                     (xa-lvf-mk-exit-blk ex-nm vz-arg bms iv sc8 (vec-ref lp 5) hvars (vec-ref (cdr in) 1) fx)))
               (vze (if (null vz-nm) nil
                      (xa-air-mk-blk -1 vze-nm nil (vec (xa-air-mk-inst nil "v.zeroupper" nil nil nil nil))
                        (xa-air-opt-loop-jump early-ref) nil)))
-              (blks (cond ((not (null vz-nm)) (list pre vhb vb (car exr) vze))
-                          ((not (null ex-nm)) (list pre vhb vb (car exr)))
-                          (t (list pre vhb vb)))))
+              (exl
+                (cond
+                  ((null (car exr)) nil)
+                  ((pairp (car exr)) (car exr))
+                  (t (list (car exr)))))
+              (blks (append (list pre vhb vb) (if (null vze) exl (append exl (list vze))))))
          (list blks (nth 1 vh) (cdr exr))))
       (t
        (let* ((bm-res (xa-lvf-emit-bmasks bms bmns bbases1 w eb xv mvty bmap scmap inv-m vmap hvars ms1 fx t))
@@ -879,8 +863,8 @@
               (vhb (if wf (xa-air-opt-lv-mark-wfh vh0) vh0))
               (pre (xa-air-mk-blk -1 pre-nm nil (nth 0 hs) (xa-air-opt-loop-jump (xa-air-bref (nth 1 vh) dps-p)) nil))
               (exr (if (null ex-nm) (cons nil (vec-ref ms-end 1))
-                     (xa-lvf-mk-exit-blk ex-nm (not (null vz-nm)) bms iv sc8 (vec-ref lp 5) hvars (vec-ref ms-end 1) fx)))
-              (blks (if (null ex-nm) (list pre vhb vb) (list pre vhb vb (car exr)))))
+                     (xa-lvf-mk-exit-blk ex-nm vz-arg bms iv sc8 (vec-ref lp 5) hvars (vec-ref ms-end 1) fx)))
+              (blks (cond ((null ex-nm) (list pre vhb vb)) ((pairp (car exr)) (append (list pre vhb vb) (car exr))) (t (list pre vhb vb (car exr))))))
          (list blks (nth 1 vh) (cdr exr)))))))
 
 ;; Slimmed D1 preheader range check for `w` lanes (`ml >= wstep`, `b0 u<= ml - wstep`, raw step-8 non-overflow).
@@ -1007,6 +991,26 @@
                             (xa-air-opt-loop-jump ex-ref) nil)))))
     (list blks rm0 (vec-ref (cdr ml-r) 1))))
 
+;; Build 512-bit AVX-512 tier `(list sel5-nm blks5 vh5-nm taken)` behind `lv-avx2` for `xa-lvf-build-asm`.
+(def- xa-lvf-build-avx512 ((fx vec) (lp vec) (iv vec) (plan vec) (dk vec) dps (pr vec) p4-nm wf q32-p (cap-reg i64) a64-ms (w256 i64) inv-m scmap bbases tk0)
+  (let* ((hn (vec-ref lp 5)) (bi (vec-ref fx 1))
+         (nm5 (xa-air-opt-lv-avx512-names lp fx tk0)) (tk1 (vec-ref nm5 5))
+         (vz5-nm (xa-air-opt-loop-fresh-blk hn "_vz5" 0 bi tk1)) (tk2 (put tk1 vz5-nm t))
+         (ze5-nm (xa-air-opt-loop-fresh-blk hn "_ze5" 0 bi tk2)) (tk3 (put tk2 ze5-nm t))
+         (w512 (fx* 2 w256)) (w5step (fx* w512 (vec-ref iv 5)))
+         (lim5 (xa-air-opt-le2 (xa-air-opt-loop-ms tk3) "lvf_5l" "i64" "l.sub" (vec-ref pr 2) (xa-air-iop w5step) fx))
+         (c5 (xa-air-opt-le2 (cdr lim5) "lvf_5c" "b1" "l.le" (vec-ref pr 3) (car lim5) fx))
+         (chk5 (xa-air-mk-blk -1 (vec-ref nm5 1) nil (xa-air-list-to-vec (reverse (vec-ref (cdr c5) 0)))
+                 (xa-air-mk-term "br" (list (car c5) (xa-air-bref0 (vec-ref nm5 2)) (xa-air-bref p4-nm dps)) nil nil) nil))
+         (arm5 (xa-lvf-mk-arm w512 (car lim5) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases
+                 (vec-ref nm5 2) (vec-ref nm5 3) (list (vec-ref nm5 4) (vec-ref pr 1) p4-nm vz5-nm)
+                 ze5-nm (vec-ref (cdr c5) 1) wf q32-p cap-reg a64-ms))
+         (h5 (xa-air-opt-le1 (xa-air-opt-loop-ms (nth 2 arm5)) "lv_h5" "b1" "l.cpu.has" (list 'imm-sym "avx512vl-dq") fx))
+         (sel5 (xa-air-mk-blk -1 (vec-ref nm5 0) nil (xa-air-list-to-vec (reverse (vec-ref (cdr h5) 0)))
+                 (xa-air-mk-term "br" (list (car h5) (xa-air-bref0 (vec-ref nm5 1)) (xa-air-bref p4-nm dps)) nil nil)
+                 (list "lv-avx512"))))
+    (list (vec-ref nm5 0) (cons sel5 (cons chk5 (nth 0 arm5))) (nth 1 arm5) (vec-ref (cdr h5) 1))))
+
 ;; Second half of `xa-lvf-build`: build slim D1/D2 plus exact-1-step straight-line arm (when `ex1` holds),
 ;; else 256-bit `lv-avx2` arm (no dead 128-bit loop) or 128-bit-only arm.
 (def- xa-lvf-build-asm (fn (fx vec) (lp vec) (iv vec) (plan vec) (dk vec) dps (pr vec) d1-ok inv-m scmap bbases conds2 ms2 (w128 i64) (w256 i64))
@@ -1069,10 +1073,16 @@
               (b4-nm (xa-air-opt-loop-fresh-blk hn "_vb4" 0 bi tk3)) (tk4 (put tk3 b4-nm t))
               (z4-nm (xa-air-opt-loop-fresh-blk hn "_vz4" 0 bi tk4)) (tk5 (put tk4 z4-nm t))
               (ze-nm (xa-air-opt-loop-fresh-blk hn "_ze4" 0 bi tk5)) (tk6 (put tk5 ze-nm t))
-              (arm4 (xa-lvf-mk-arm w256 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) dps scmap inv-m bbases p4-nm b4-nm z4-nm ze-nm tk6 wf q32-p cap-reg a64-ms))
-              (hx (xa-air-opt-le1 (xa-air-opt-loop-ms (nth 2 arm4)) "lv_hx" "b1" "l.cpu.has" (list 'imm-sym "avx2-fma") fx))
+              (use5 (and (vec-ref plan 15) (xa-air-v-has-attr-p fattrs "tgt-x64-sysv") (not (xa-air-v-has-attr-p fattrs "opt-size")) (not (xa-air-v-has-attr-p fattrs "tgt-win64"))))
+              (p4r (if use5 (xa-air-opt-loop-name-vals (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) fx (map) tk6) nil))
+              (p4-ps (if use5 (xa-air-opt-loop-ren-params (xa-air-blk-params (vec-ref (vec-ref fx 0) (vec-ref lp 0))) (car p4r) nil) nil))
+              (arm4 (xa-lvf-mk-arm w256 (vec-ref pr 1) plan lp iv fx (vec-ref dk 2) (if use5 (xa-air-sroa-param-vars p4-ps nil) dps) scmap inv-m bbases p4-nm b4-nm z4-nm ze-nm (if use5 (cdr p4r) tk6) wf q32-p cap-reg a64-ms))
+              (a4b (nth 0 arm4)) (p4b0 (car a4b))
+              (bl4 (if use5 (cons (xa-air-mk-blk -1 p4-nm p4-ps (xa-air-blk-insts p4b0) (xa-air-blk-term p4b0) (xa-air-blk-attrs p4b0)) (cdr a4b)) a4b))
+              (r5 (if use5 (xa-lvf-build-avx512 fx lp iv plan dk dps pr p4-nm wf q32-p cap-reg a64-ms w256 inv-m scmap bbases (nth 2 arm4)) nil))
+              (hx (xa-air-opt-le1 (xa-air-opt-loop-ms (if use5 (nth 3 r5) (nth 2 arm4))) "lv_hx" "b1" "l.cpu.has" (list 'imm-sym "avx2-fma") fx))
               (sel (xa-air-mk-blk -1 sl-nm nil (xa-air-list-to-vec (reverse (vec-ref (cdr hx) 0)))
-                     (xa-air-mk-term "br" (list (car hx) (xa-air-bref0 p4-nm) href) nil nil)
+                     (xa-air-mk-term "br" (list (car hx) (xa-air-bref0 (if use5 (nth 0 r5) p4-nm)) href) nil nil)
                      (list "lv-avx2")))
               (d2b (xa-air-mk-blk -1 d2-nm nil (xa-air-list-to-vec (reverse (vec-ref ms2b 0)))
                      (if (null a2) (xa-air-opt-loop-jump (xa-air-bref0 sl-nm))
@@ -1080,8 +1090,8 @@
                      (if wf (list "lv-wdisp") nil)))
               (nfn (xa-air-opt-lv-avx2-eff
                      (xa-air-opt-loop-assemble fn fx lp (map)
-                       (append (list d1b d2b sel) (nth 0 arm4)) (vec-ref dk 0)))))
-         (cons nfn (list (nth 1 arm4))))))))
+                       (append (list d1b d2b sel) (if use5 (append (nth 1 r5) bl4) bl4)) (vec-ref dk 0)))))
+         (cons nfn (if use5 (list (nth 2 r5) (nth 1 arm4)) (list (nth 1 arm4)))))))))
 
 ;; General-purpose entry point: attempt f32/f64/i32/i64 DAG, conditional `v.select` store, or `v.movemask` vectorization.
 (def xa-air-opt-lv-f32-try (fn (fx vec) (lp vec) (iv vec) no-map)

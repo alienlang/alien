@@ -1763,7 +1763,7 @@
         (xa-lvf-body-has-loadx-p (cdr bids) h blocks)))))
 
 ;; Match full vectorization plan for single-latch unit-stride loop `lp`: returns plan vec or nil.
-;; Plan: `#(eb sts early-ref early-mask bms bmns all-lds invs pairs w-bases need-sb r32-invs allow-256 inv-bounds bce-ok)`
+;; Plan: `#(eb sts early-ref early-mask bms bmns all-lds invs pairs w-bases need-sb r32-invs allow-256 inv-bounds bce-ok allow-512)`
 (def xa-lvf-match-loop ((lp vec) (iv vec) (fx vec) no-map)
   (let* ((h (vec-ref lp 0))
          (blocks (vec-ref fx 0))
@@ -1825,7 +1825,8 @@
                      (let ((bce-ok (and (null early0) (null (vec-ref tr 2)) (vec-ref tr 7)
                                         (xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks h)) "lv-bce-fh"))))
                        (vec eb sts (if early0 (car early0) nil) em bms0 bmns (nth 0 cv) invs
-                         ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv) bce-ok))))))))))))))
+                         ap-pairs (nth 1 cv) (nth 2 cv) (nth 3 cv) (fx>= (cdr ap0) (fx* 2 w128)) (nth 4 cv) bce-ok
+                         (fx>= (cdr ap0) (fx* 4 w128))))))))))))))))
 
 ;; Seed keyed pair map `pm` from existing pointer inequality pairs `ps`.
 (def- xa-lvf-pairs-map (ps pm)
@@ -2701,7 +2702,8 @@
            (nv8 (if (and tok (fx<= (fx+ tot ni) max-ins) (fx<= nhot max-hot)
                          (xa-air-opt-l-sl-params-fix-only-p bps) (not (and allow-lp (xa-lvf-inl-bps-f64vec-p bps)))
                          (not (or (xa-air-opt-tags-has-p ba "handler") (xa-air-opt-tags-has-p ba "lv-wfh")
-                                  (xa-air-opt-tags-has-p ba "lv-wdisp") (xa-air-opt-tags-has-p ba "lv-avx512")
+                                  (xa-air-opt-tags-has-p ba "lv-wdisp")
+                                  (and (not allow-lp) (xa-air-opt-tags-has-p ba "lv-avx512"))
                                   (and (not allow-lp) (xa-air-opt-tags-has-p ba "lv-avx2") (not (xa-air-opt-tags-has-p ba "lv-avx2-sl"))))))
                   (xa-lvf-inl-insts-ok-p insts 0 ni (equal top "unreachable") allow-lp vt v8)
                   -1)))
@@ -2713,9 +2715,10 @@
   (if (null fns)
     m
     (let* ((f (car fns)) (blks (xa-air-fn-blocks f)) (nb (if (vecp blks) (vec-len blks) 0)) (nr (xa-list-len (xa-air-fn-rets f)))
-           (has-avx2 (and (fx>= nb 2) (fx<= nb 96) (equal (xa-air-fn-caps f) 0) (fx>= nr 1) (fx<= nr 4)
-                          (xa-air-opt-loop-attr-any-p blks 0 nb "lv-avx2"))))
-      (if (not has-avx2) (xa-lvf-inl-collect (cdr fns) m)
+           (has-avx2 (and (fx>= nb 2) (fx<= nb 128) (equal (xa-air-fn-caps f) 0) (fx>= nr 1) (fx<= nr 4)
+                          (xa-air-opt-loop-attr-any-p blks 0 nb "lv-avx2")))
+           (has5 (and has-avx2 (xa-air-opt-loop-attr-any-p blks 0 nb "lv-avx512"))))
+      (if (or (not has-avx2) (and (fx> nb 96) (not has5))) (xa-lvf-inl-collect (cdr fns) m)
         (let* ((at (xa-air-fn-attrs f))
                (has-sl (and (fx= nr 1) (fx<= nb 56) (xa-air-opt-loop-attr-any-p blks 0 nb "lv-avx2-sl")))
                (nf64 (if has-sl 0 (xa-lvf-inl-f64-params (xa-air-fn-params f) 0)))
@@ -2725,8 +2728,8 @@
           (if (not (or has-sl has-lp)) (xa-lvf-inl-collect (cdr fns) m)
             (let* ((nm (str (xa-air-fn-name f))) (vt (xa-air-fn-valtbl f))
                    (bps (xa-air-opt-l-sl-callee-bps f)) (gp-m (xa-air-opt-l-sl-seed-param-fix bps (map)))
-                   (max-i (if (and has-lp (fx> nr 1)) 1400 420))
-                   (max-h (cond (has-sl 420) ((fx> nr 1) 720) (t 280)))
+                   (max-i (fx+ (if (and has-lp (fx> nr 1)) 1400 420) (if has5 240 0)))
+                   (max-h (fx+ (cond (has-sl 420) ((fx> nr 1) 720) (t 280)) (if has5 200 0)))
                    (sz (if (and (mapp vt) (not (eq gp-m 'reject)) (not (xa-air-opt-h-inline-fn-forbidden-attr-p f))
                                 (not (xa-air-v-has-attr-p at "ffi-export")) (not (xa-air-v-has-attr-p at "wproof-body"))
                                 (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params f) vt))

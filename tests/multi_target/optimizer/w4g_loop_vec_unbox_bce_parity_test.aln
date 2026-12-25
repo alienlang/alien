@@ -465,21 +465,33 @@
       ((line-ws-ok-p fnd p) p)
       (t (find-addr-line fnd hex (fx+ p 1) lim)))))
 
-;; Extract exact AVX2 loop body slice from back-edge `jle <addr>` target line through `vzeroupper`; fails closed without back-edge.
+;; Find first `vmovup` instruction at or after `pos` whose disassembly line uses `%ymm`, returning its offset or -1.
+(def- find-ymm-vmovup ((fnd str) (pos i64)) -> i64
+  (let ((p (string-find fnd "vmovup" pos)))
+    (if (fx< p 0) -1
+      (let* ((nl (string-find fnd "\n" p))
+             (e (if (fx>= nl 0) nl (len fnd)))
+             (ln (sub fnd p e)))
+        (if (s/contains ln "%ymm") p (find-ymm-vmovup fnd (fx+ p 6)))))))
+
+;; Extract exact AVX2 YMM vector loop body slice from back-edge `jle <addr>` target line through latch; handles 2- and 3-tier loops.
 (def- extract-vec-slice ((fnd str) (pos i64)) -> (pair bool str)
-  (let* ((pvm (string-find fnd "vmovup" pos))
+  (let* ((pvm (find-ymm-vmovup fnd pos))
          (pvz (if (fx>= pvm 0) (string-find fnd "vzeroupper" pvm) -1)))
     (if (or (fx< pvm 0) (fx<= pvz pvm))
-      (cons nil "no vmovup..vzeroupper")
-      (let* ((pj0 (rfind-before fnd "\tjle" pvm pvz -1))
-             (pjle (if (fx>= pj0 0) pj0 (rfind-before fnd " jle" pvm pvz -1)))
+      (cons nil "no ymm vmovup..vzeroupper")
+      (let* ((pf0 (string-find fnd "\tjle" pvm))
+             (pf1 (if (and (fx>= pf0 0) (fx< pf0 pvz)) pf0 (string-find fnd " jle" pvm)))
+             (pjle (if (and (fx>= pf1 0) (fx< pf1 pvz)) pf1
+                     (let ((pr (rfind-before fnd "\tjle" pvm pvz -1)))
+                       (if (fx>= pr 0) pr (rfind-before fnd " jle" pvm pvz -1)))))
              (hex (if (and (fx>= pjle 0) (fx< (fx+ pjle 4) pvz)
                            (or (fx= (byte fnd (fx+ pjle 4)) 32) (fx= (byte fnd (fx+ pjle 4)) 9)))
                     (parse-jle-hex fnd (fx+ pjle 4) pvz)
                     ""))
              (p0 (if (fx> (len hex) 0) (find-addr-line fnd hex pos pvm) -1)))
         (if (and (fx>= p0 0) (fx<= p0 pvm))
-          (cons t (sub fnd p0 pvz))
+          (cons t (sub fnd p0 (fx+ pjle 4)))
           (cons nil "no back-edge"))))))
 
 ;; True when disassembly line `ln` is an `and`/`andq` instruction masking by `-8` (GNU or llvm-objdump hex/dec).
