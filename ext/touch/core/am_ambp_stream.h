@@ -31,16 +31,6 @@ extern "C" {
 #define AMBS_FLAG_MASK       (AMBS_FLAG_FULL_RESET | AMBS_FLAG_CONTINUES)
 
 typedef struct {
-    uint16_t flags;
-    uint32_t view_epoch;
-    uint32_t frame_seq;
-    uint16_t chunk_idx;
-    uint16_t total_chunks;
-    uint32_t op_count;
-    uint32_t payload_bytes;
-} AmAmbsHeader;
-
-typedef struct {
     uint8_t *dst;
     uint32_t dst_cap;
     uint32_t dst_used;
@@ -54,9 +44,6 @@ typedef struct {
     uint8_t  aborted;
     uint8_t  full_reset;
 } AmAmbpStreamReader;
-
-/* Parses and validates a single AMBS v2 chunk header against buf[0..len). */
-int am_ambs_parse_header(const uint8_t *buf, uint32_t len, AmAmbsHeader *out_hdr);
 
 /* Initializes a caller-owned fail-closed multi-chunk reassembler over dst[0..dst_cap). */
 int am_ambs_reader_init(AmAmbpStreamReader *r, uint8_t *dst, uint32_t dst_cap);
