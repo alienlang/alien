@@ -5,13 +5,13 @@
   (export CssDecl make-cssdecl cssdecl-p cssdecl-prop cssdecl-val cssdecl-important CssRule make-cssrule cssrule-p cssrule-selector cssrule-specificity cssrule-decls cssrule-order CssSheet make-csssheet csssheet-p csssheet-rules csssheet-urls-found csssheet-index CompiledRule compiledrule-rule css-parse-stylesheet css-parse-stylesheet-forgiving css-parse-inline-decls css-specificity-of css-color-rgba css-len-px css-len-none css-box-sides css-grid-template css-resolve-var css-rule-bucket-key css-index-rules css-cascade-decls-for-elem css-compile-sheet-selectors css-compile-sheet-selectors-sc css-wrap-sheet-rules css-selector-matches-elem? css-resolve-style-for-elem css-resolve-style-for-html-node css-match-html-node css-match-html-node-ctx css-apply-rules-decls css-ws? css-trim-l css-trim-r css-trim css-side-idx css-milli css-opacity-q8 css-str-in-list? css-sort-rules css-split-imp-rev css-flatten-rule-decls)
 
   (import result :as res)
-  (import browser.verify_sec :as vs)
+  (import common_util :as _cu)
   (import html5 :as h5)
   (import browser.web_v16_sc :as w16)
   (import browser.limits :as lim)
   (import browser.aml_ast :as ast)
   (import browser.aml_style :as st)
-  (import browser.css_core :as cc) (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b)))
+  (import browser.css_core :as cc)
 
   (type CssDecl cc/CssDecl)
   (type CssRule cc/CssRule)
@@ -63,271 +63,248 @@
   (def css-parse-inline-decls ((raw str)) -> (pair (list CssDecl) (list str)) (cc/css-parse-inline-decls raw))
   (def css-parse-stylesheet ((raw str) (vw-px i64) (dark bool) (limits lim/BrowserLimits)) -> (res/Result CssSheet str)
     (cc/css-parse-stylesheet raw vw-px dark limits))
+  ;; Forgiving stylesheet parse with rule bucket index populated so `css-resolve-style-for-elem` works directly.
   (def css-parse-stylesheet-forgiving ((raw0 str) (vw-px i64) (dark bool) (limits lim/BrowserLimits)) -> CssSheet
-    (cc/css-parse-stylesheet-forgiving raw0 vw-px dark limits))
+    (let* ((sh (cc/css-parse-stylesheet-forgiving raw0 vw-px dark limits))
+           (rs (cc/csssheet-rules sh)))
+      (if (null rs) sh (cc/make-csssheet rs (cc/csssheet-urls-found sh) (cc/css-index-rules rs)))))
   (def css-selector-matches-elem? ((sel str) (tag str) (id-val str) (classes (list str))) -> bool
-    (cc/css-selector-matches-elem? sel tag id-val classes))
+    (sel-match-elem? sel (cc/css-fast-lo tag) id-val nil classes))
   (def css-cascade-decls-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
-    (cc/css-cascade-decls-for-elem sheet tag id-val classes inline-decls limits))
+    (cc/css-flatten-rules-decls
+      (match (elem-matched-rules sheet tag id-val classes limits) ((res/Ok xs) xs) ((res/Err _) nil))
+      inline-decls))
 
-  (def- css-split-imp ((ds (list CssDecl))) -> (pair (list CssDecl) (list CssDecl))
-    (let ((sp (css-split-imp-rev ds nil nil)))
-      (cons (reverse (car sp)) (reverse (cdr sp)))))
-
-  (def- wrap-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
-    (if (null rs) (reverse acc) (wrap-rules-loop (cdr rs) (cons (make-compiledrule (car rs) nil) acc))))
-
-  (def css-wrap-sheet-rules ((sheet CssSheet)) -> (list CompiledRule)
-    (wrap-rules-loop (csssheet-rules sheet) nil))
-
-  ;; Compile and intern all rules in `rs` into shared SibCache `sc`.
-  (def- compile-rules-sc-loop ((rs (list CssRule)) (sc w16/SibCache) (acc (list CompiledRule))) -> (pair (list CompiledRule) w16/SibCache)
+  ;; Compile/wrap rules in `rs` (`mode`: `0` compile+intern into `sc`, `1` wrap with `sel=nil`, `2` compile without interning).
+  (def- compile-rules-sc-loop ((rs (list CssRule)) (mode i64) (sc w16/SibCache) (acc (list CompiledRule))) -> (pair (list CompiledRule) w16/SibCache)
     (if (null rs) (cons (reverse acc) sc)
-      (let* ((r (car rs)) (cs0 (w16/v16-compile-selector (cssrule-selector r))))
-        (if (null cs0) (compile-rules-sc-loop (cdr rs) sc (cons (make-compiledrule r nil) acc))
-          (let ((ip (w16/h5-intern-sel cs0 sc)))
-            (compile-rules-sc-loop (cdr rs) (cdr ip) (cons (make-compiledrule r (car ip)) acc)))))))
+      (let* ((r (car rs)) (cs0 (if (fx= mode 1) nil (w16/v16-compile-selector (cc/cssrule-selector r))))
+             (ip (if (or (null cs0) (fx= mode 2)) (cons cs0 sc) (w16/h5-intern-sel cs0 sc))))
+        (compile-rules-sc-loop (cdr rs) mode (cdr ip) (cons (make-compiledrule r (car ip)) acc)))))
 
-  ;; Compile all rules in `rs` without suffix-ID interning.
-  (def- compile-rules-loop ((rs (list CssRule)) (acc (list CompiledRule))) -> (list CompiledRule)
-    (if (null rs) (reverse acc)
-      (let ((r (car rs))) (compile-rules-loop (cdr rs) (cons (make-compiledrule r (w16/v16-compile-selector (cssrule-selector r))) acc)))))
+  ;; Wrap sheet rules without compiling selectors (simple-sheet fast path).
+  (def css-wrap-sheet-rules ((sheet CssSheet)) -> (list CompiledRule)
+    (car (compile-rules-sc-loop (cc/csssheet-rules sheet) 1 (w16/empty-sibcache) nil)))
 
   ;; Compile and intern all sheet selectors into one fresh per-document SibCache (never reuse across documents); pass the returned SibCache to `css-match-html-node-ctx`.
   (def css-compile-sheet-selectors-sc ((sheet CssSheet)) -> (pair (list CompiledRule) w16/SibCache)
-    (compile-rules-sc-loop (csssheet-rules sheet) (w16/empty-sibcache) nil))
+    (compile-rules-sc-loop (cc/csssheet-rules sheet) 0 (w16/empty-sibcache) nil))
 
   ;; Compile all sheet selectors without suffix-ID interning (safe with fresh-cache per-node matchers).
-  (def css-compile-sheet-selectors ((sheet CssSheet)) -> (list CompiledRule) (compile-rules-loop (csssheet-rules sheet) nil))
-
-  (def- parse-css-color ((raw str)) -> (res/Result i64 str)
-    (let ((c (css-color-rgba raw)))
-      (if (fx< c 0) (res/Err (cat "ERR_CSS: unsupported color " (bytes-ascii-downcase (css-trim raw)))) (res/Ok c))))
+  (def css-compile-sheet-selectors ((sheet CssSheet)) -> (list CompiledRule)
+    (car (compile-rules-sc-loop (cc/csssheet-rules sheet) 2 (w16/empty-sibcache) nil)))
 
   ;; Q4 length of one box-shorthand side token (`auto` and unknown values read as 0).
-  (def- side-q4 ((tok str)) -> i64
-    (let ((q (parse-css-len-q4 tok))) (if (fx< q 0) 0 q)))
+  (def- side-q4 ((tok str)) -> i64 (_cu/imax 0 (parse-css-len-q4 tok)))
 
-  ;; ComputedStyle with all four margins (pad? nil) or paddings (pad? t) replaced in Q4.
-  (def- style-with-box4 ((st ast/ComputedStyle) (pad? bool) (t0 i64) (r0 i64) (b0 i64) (l0 i64)) -> ast/ComputedStyle
+  ;; Select `new` when bit `b` of `m` is set, else `old`.
+  (def- pick ((m i64) (b i64) (new i64) (old i64)) -> i64 (if (fx= (fxand m b) 0) old new))
+
+  ;; ComputedStyle with the padding (mask bits 1,2,4,8 = t,r,b,l) and margin (bits 16,32,64,128) sides in `m` replaced in Q4.
+  (def- style-with-box4 ((st ast/ComputedStyle) (m i64) (t0 i64) (r0 i64) (b0 i64) (l0 i64)) -> ast/ComputedStyle
     (ast/make-computedstyle (ast/computedstyle-w-q4 st) (ast/computedstyle-h-q4 st)
       (ast/computedstyle-min-w-q4 st) (ast/computedstyle-min-h-q4 st) (ast/computedstyle-max-w-q4 st)
       (ast/computedstyle-max-h-q4 st)
-      (if pad? t0 (ast/computedstyle-pad-t-q4 st)) (if pad? r0 (ast/computedstyle-pad-r-q4 st))
-      (if pad? b0 (ast/computedstyle-pad-b-q4 st)) (if pad? l0 (ast/computedstyle-pad-l-q4 st))
-      (if pad? (ast/computedstyle-margin-t-q4 st) t0) (if pad? (ast/computedstyle-margin-r-q4 st) r0)
-      (if pad? (ast/computedstyle-margin-b-q4 st) b0) (if pad? (ast/computedstyle-margin-l-q4 st) l0)
+      (pick m 1 t0 (ast/computedstyle-pad-t-q4 st)) (pick m 2 r0 (ast/computedstyle-pad-r-q4 st))
+      (pick m 4 b0 (ast/computedstyle-pad-b-q4 st)) (pick m 8 l0 (ast/computedstyle-pad-l-q4 st))
+      (pick m 16 t0 (ast/computedstyle-margin-t-q4 st)) (pick m 32 r0 (ast/computedstyle-margin-r-q4 st))
+      (pick m 64 b0 (ast/computedstyle-margin-b-q4 st)) (pick m 128 l0 (ast/computedstyle-margin-l-q4 st))
       (ast/computedstyle-bg-rgba st) (ast/computedstyle-fg-rgba st) (ast/computedstyle-border-rgba st)
       (ast/computedstyle-gap-q4 st) (ast/computedstyle-border-w-q4 st) (ast/computedstyle-radius-q4 st)
       (ast/computedstyle-font-size-q4 st) (ast/computedstyle-opacity-q8 st)
       (ast/computedstyle-align-justify st) (ast/computedstyle-text-weight-flags st) (ast/computedstyle-grid-cols st)))
 
-  ;; ComputedStyle with all four margins (pad? nil) or paddings (pad? t) taken from a 1-4 value shorthand.
-  (def- style-with-sides ((st ast/ComputedStyle) (pad? bool) (raw str)) -> ast/ComputedStyle
-    (let ((sd (css-box-sides raw)))
-      (style-with-box4 st pad? (side-q4 (at sd 0)) (side-q4 (at sd 1)) (side-q4 (at sd 2)) (side-q4 (at sd 3)))))
-
-  ;; ComputedStyle with one margin/padding side replaced (side index 0..3), zero string reparsing.
-  (def- sides-with ((st ast/ComputedStyle) (pad? bool) (idx i64) (v str)) -> ast/ComputedStyle
-    (let ((q (side-q4 v)))
-      (style-with-box4 st pad?
-        (if (fx= idx 0) q (if pad? (ast/computedstyle-pad-t-q4 st) (ast/computedstyle-margin-t-q4 st)))
-        (if (fx= idx 1) q (if pad? (ast/computedstyle-pad-r-q4 st) (ast/computedstyle-margin-r-q4 st)))
-        (if (fx= idx 2) q (if pad? (ast/computedstyle-pad-b-q4 st) (ast/computedstyle-margin-b-q4 st)))
-        (if (fx= idx 3) q (if pad? (ast/computedstyle-pad-l-q4 st) (ast/computedstyle-margin-l-q4 st))))))
-
-
-  (def- side-idx ((p str) (pre str)) -> i64 (css-side-idx p pre))
-
   ;; Parse CSS px/rem/em/0 length into Q4 via shared css-len-px (-1 for auto/unknown).
   (def- parse-css-len-q4 ((raw str)) -> i64
-    (let ((px (css-len-px raw 16 -1)))
-      (if (fx= px (css-len-none)) -1 (fxshl px 4))))
+    (let ((px (cc/css-len-px raw 16 -1)))
+      (if (fx= px (cc/css-len-none)) -1 (fxshl px 4))))
 
-  ;; Resolve var() against already-computed element custom properties in O(1) per lookup.
-  (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
+  ;; Resolve var() against already-computed element custom properties in O(1) per lookup (supporting direct `var(--...)` > 4096 B).
+  (def- resolve-css-var ((val str) (vars (map str str))) -> str
     (let ((n (len val)))
-      (cond
-        ((or (fx< n 6) (fx< (bytes-find-byte val 0 40) 0)) val)
-        ((and (fx>= n 8) (string-eq-at val 0 "var(--") (fx= (bytes-find-byte val 6 41) (fx- n 1))
-              (fx< (bytes-find-byte val 6 44) 0) (fx< (bytes-find-byte val 6 40) 0))
-         (let* ((k (sub val 4 (fx- n 1))) (rv (get-or vars k "")))
-           (if (and (fx> (len rv) 0) (not (fx= (lim/lim-b-at rv 0) 0)) (fx< (bytes-find-byte rv 0 31) 0))
-             rv (cc/css-resolve-var-computed val vars))))
-        (t (cc/css-resolve-var-computed val vars)))))
-  ;; Set only top or left margin/offset without clobbering the other 3 margins.
-  (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
-    (style-with-box4 st nil mt (ast/computedstyle-margin-r-q4 st) (ast/computedstyle-margin-b-q4 st)
-      (ast/computedstyle-margin-l-q4 st)))
+      (if (or (fx< n 6) (fx< (bytes-find-byte val 0 40) 0)) val
+        (let ((rv (if (and (fx>= n 8) (_cu/ci-match? val 0 "var(" 0 4) (fx= (bytes-find-byte val 4 41) (fx- n 1))
+                           (fx< (bytes-find-byte val 4 44) 0) (fx< (bytes-find-byte val 4 40) 0))
+                    (let ((k (cc/css-trim (sub val 4 (fx- n 1)))))
+                      (if (and (fx>= (len k) 3) (string-eq-at k 0 "--")) (get-or vars k "") "")) "")))
+          (if (and (fx> (len rv) 0) (not (fx= (lim/lim-b-at rv 0) 0)) (fx< (bytes-find-byte rv 0 31) 0))
+            rv (cc/css-resolve-var-computed val vars))))))
 
-  (def- style-with-margin-l ((st ast/ComputedStyle) (ml i64)) -> ast/ComputedStyle
-    (style-with-box4 st nil (ast/computedstyle-margin-t-q4 st) (ast/computedstyle-margin-r-q4 st)
-      (ast/computedstyle-margin-b-q4 st) ml))
-
-  ;; Set or clear single bit `bit` in `cs`'s `text-weight-flags` without clobbering any other bit.
-  (def- toggle-twf-bit ((cs ast/ComputedStyle) (bit i64) (on? bool)) -> ast/ComputedStyle
-    (let* ((twf (ast/computedstyle-text-weight-flags cs))
-           (clr (fxand twf (fx- -1 bit))))
-      (st/style-with-text-flags cs (if on? (fxor clr bit) clr))))
-
-  ;; Apply one non-display, non-custom declaration onto ComputedStyle via compact property-code dispatch.
+  ;; Apply one non-display, non-custom declaration onto ComputedStyle via shared `cc/css-prop-id` codes
+  ;; (`padding`/`margin` and their sides have no shared ID; logical sizes and `grid-{row,column}-gap` share an ID but are ignored, since
+  ;; `css_core` rollback cutoffs are keyed by exact property name).
   (def- apply-one-decl ((cs ast/ComputedStyle) (p str) (v str)) -> ast/ComputedStyle
-    (let ((id (lim/tbl-u8
-                ";color=14;width=00;height=01;margin=05;padding=04;max-width=02;min-width=03;gap=06;row-gap=06;column-gap=06;grid-gap=06;opacity=07;border-radius=08;border-color=09;border-width=10;grid-template-columns=11;font-size=12;background=13;background-color=13;font-weight=15;flex-wrap=16;overflow=17;position=18;top=19;left=20;"
-                p)))
+    (let ((id (cc/css-prop-id p)))
       (cond
-        ((fx= id 0) (st/style-with-w cs (parse-css-len-q4 v)))
-        ((fx= id 1) (st/style-with-h cs (parse-css-len-q4 v)))
-        ((fx= id 2) (st/style-with-max-w cs (parse-css-len-q4 v)))
-        ((fx= id 3) (st/style-with-min-w cs (parse-css-len-q4 v)))
-        ((fx= id 4) (style-with-sides cs t v))
-        ((fx= id 5) (style-with-sides cs nil v))
-        ((fx= id 6) (st/style-with-gap cs (side-q4 (at (css-box-sides v) 0))))
-        ((fx= id 7) (let ((q (css-opacity-q8 v))) (if (fx>= q 0) (st/style-with-opacity cs q) cs)))
-        ((fx= id 8) (st/style-with-radius cs (parse-css-len-q4 v)))
-        ((fx= id 9)
-         (let ((c (css-color-rgba v)))
-           (if (fx< c 0) cs (let ((bw0 (ast/computedstyle-border-w-q4 cs))) (st/style-with-border cs (if (fx> bw0 16) bw0 16) c)))))
-        ((fx= id 10)
-         (let ((bw (parse-css-len-q4 v))) (if (fx>= bw 0) (st/style-with-border cs bw (ast/computedstyle-border-rgba cs)) cs)))
-        ((fx= id 11)
-         (let ((gc (car (css-grid-template v)))) (if (and (fx> gc 0) (fx<= gc 64)) (st/style-with-grid-cols cs gc) cs)))
-        ((fx= id 12) (let ((q (parse-css-len-q4 v))) (if (fx> q 0) (st/style-with-font-size cs q) cs)))
-        ((fx= id 13) (let ((c (css-color-rgba v))) (if (fx< c 0) cs (st/style-with-bg cs c))))
-        ((fx= id 14) (let ((c (css-color-rgba v))) (if (fx< c 0) cs (st/style-with-fg cs c))))
-        ((fx= id 15)
-         (toggle-twf-bit cs 4 (or (se? (bytes-ascii-downcase v) "bold") (fx>= (fx/ (css-milli v) 1000) 600))))
-        ((fx= id 16)
-         (let ((lv (bytes-ascii-downcase v))) (toggle-twf-bit cs 8 (or (se? lv "wrap") (se? lv "wrap-reverse")))))
-        ((fx= id 17)
-         (let ((lv (bytes-ascii-downcase v)))
+        ((fx< id 0)
+         (let* ((m (cond ((lim/lim-se? p "padding") 15) ((lim/lim-se? p "margin") 240) (t 0)))
+                (pi (cc/css-side-idx p "padding-")) (i (if (fx< pi 0) (fx+ (cc/css-side-idx p "margin-") 4) pi)))
            (cond
-             ((or (se? lv "scroll") (se? lv "auto") (se? lv "hidden")) (toggle-twf-bit cs 16 t))
-             ((se? lv "visible") (toggle-twf-bit cs 16 nil))
-             (t cs))))
-        ((fx= id 18) (toggle-twf-bit cs 32 (se? (bytes-ascii-downcase v) "sticky")))
-        ((fx= id 19) (let ((q (parse-css-len-q4 v))) (if (fx>= q 0) (style-with-margin-t cs q) cs)))
-        ((fx= id 20) (let ((q (parse-css-len-q4 v))) (if (fx>= q 0) (style-with-margin-l cs q) cs)))
-        ((and (fx>= (len p) 11) (fx= (lim/lim-b-at p 0) 112) (fx>= (side-idx p "padding-") 0))
-         (sides-with cs t (side-idx p "padding-") v))
-        ((and (fx>= (len p) 10) (fx= (lim/lim-b-at p 0) 109) (fx>= (side-idx p "margin-") 0))
-         (sides-with cs nil (side-idx p "margin-") v))
+             ((fx> m 0)
+              (let ((sd (cc/css-box-sides v)))
+                (style-with-box4 cs m (side-q4 (at sd 0)) (side-q4 (at sd 1)) (side-q4 (at sd 2)) (side-q4 (at sd 3)))))
+             ((and (fx< pi 0) (fx= i 3)) cs)
+             (t (let ((q (side-q4 v))) (style-with-box4 cs (fxshl 1 i) q q q q))))))
+        ((or (fx= id 12) (fx= id 16) (fx= id 17) (fx= id 33) (fx= id 36) (lim/tbl-has? ";width;min-width;max-width;height;" p))
+         (let ((q (parse-css-len-q4 v)))
+           (cond
+             ((fx= id 40) (st/style-with-w cs q))
+             ((fx= id 43) (st/style-with-h cs q))
+             ((fx= id 42) (st/style-with-max-w cs q))
+             ((fx= id 41) (st/style-with-min-w cs q))
+             ((fx= id 36) (st/style-with-radius cs q))
+             ((fx< q 0) cs)
+             ((fx= id 33) (st/style-with-border cs q (ast/computedstyle-border-rgba cs)))
+             ((or (fx= id 16) (fx= id 17)) (if (lim/lim-se? p (if (fx= id 16) "top" "left")) (style-with-box4 cs (if (fx= id 16) 16 128) q q q q) cs))
+             ((fx= q 0) cs)
+             (t (st/style-with-font-size cs q)))))
+        ((or (fx= id 1) (fx= id 34) (fx= id 37) (fx= id 38))
+         (let ((c (cc/css-color-rgba v)))
+           (cond
+             ((fx< c 0) cs)
+             ((fx= id 1) (st/style-with-fg cs c))
+             ((fx= id 34) (st/style-with-border cs (_cu/imax (ast/computedstyle-border-w-q4 cs) 16) c))
+             (t (st/style-with-bg cs c)))))
+        ((lim/tbl-has? ";gap;row-gap;column-gap;grid-gap;" p) (st/style-with-gap cs (side-q4 (at (cc/css-box-sides v) 0))))
+        ((fx= id 23) (let ((q (cc/css-opacity-q8 v))) (if (fx< q 0) cs (st/style-with-opacity cs q))))
+        ((fx= id 65) (let ((gc (car (cc/css-grid-template v)))) (if (and (fx> gc 0) (fx<= gc 64)) (st/style-with-grid-cols cs gc) cs)))
+        ((or (fx= id 5) (fx= id 13) (fx= id 26) (fx= id 55))
+         (let* ((lv (cc/css-fast-lo v))
+                (pk (cond
+                      ((fx= id 13) (if (or (lim/tbl-has? ";bold;bolder;" lv) (fx>= (cc/css-milli lv) 600000)) 5 4))
+                      ((fx= id 55) (if (lim/tbl-has? ";wrap;wrap-reverse;" lv) 9 8))
+                      ((fx= id 26) (cond ((lim/tbl-has? ";scroll;auto;hidden;" lv) 17) ((lim/lim-se? lv "visible") 16) (t 0)))
+                      (t (if (lim/lim-se? lv "sticky") 33 32)))))
+           (if (fx= pk 0) cs
+             (let* ((bit (fxand pk 60))
+                    (clr (fxand (ast/computedstyle-text-weight-flags cs) (fx- -1 bit))))
+               (st/style-with-text-flags cs (if (fx= (fxand pk 1) 1) (fxor clr bit) clr))))))
         (t cs))))
 
-  ;; Apply non-custom declarations onto ComputedStyle against already-computed custom properties vars.
+  ;; Apply non-custom declarations onto ComputedStyle against already-computed custom properties vars, splicing the
+  ;; surviving longhands of deferred `var()` shorthand rollbacks (flag 128: 2-byte 12-bit cut mask prefix) in place.
   (def- apply-decls-body ((ds (list CssDecl)) (vars (map str str)) (cs ast/ComputedStyle) (disp-none bool))
       -> (pair ast/ComputedStyle bool)
     (if (null ds)
       (cons cs disp-none)
-      (let* ((d (car ds))
-             (p (cssdecl-prop d)))
-        (if (and (fx>= (len p) 2) (fx= (lim/lim-b-at p 0) 45) (fx= (lim/lim-b-at p 1) 45))
-          (apply-decls-body (cdr ds) vars cs disp-none)
-          (let ((v (resolve-css-var (cssdecl-val d) vars 0)))
-            (if (se? p "display")
-              (apply-decls-body (cdr ds) vars cs (se? (bytes-ascii-downcase v) "none"))
-              (apply-decls-body (cdr ds) vars (apply-one-decl cs p v) disp-none)))))))
+      (let* ((d (car ds)) (p (cc/cssdecl-prop d)) (v0 (cc/cssdecl-val d)) (skip? (string-eq-at p 0 "--"))
+             (cut? (fx> (fxand (cc/cssdecl-flags d) 128) 0))
+             (v (if skip? "" (resolve-css-var (if cut? (sub v0 2 (len v0)) v0) vars)))
+             (disp? (lim/lim-se? p "display")))
+        (if cut?
+          (apply-decls-body
+            (cc/css-expand-sh-cut p v (fxor (fx- (lim/lim-b-at v0 0) 64) (fxshl (fx- (lim/lim-b-at v0 1) 64) 6)) (cc/cssdecl-important d) (cdr ds))
+            vars cs disp-none)
+          (apply-decls-body (cdr ds) vars (if (or skip? disp?) cs (apply-one-decl cs p v))
+            (if disp? (lim/lim-se? (cc/css-fast-lo v) "none") disp-none))))))
 
-  ;; Apply resolved CSS declarations onto ComputedStyle + display-none flag (computes custom properties once in O(k)).
-  (def- apply-decls ((ds (list CssDecl)) (vars (map str str)) (cs ast/ComputedStyle) (disp-none bool))
+  ;; Apply already-sorted matched rules and inline declarations into a final `(ComputedStyle . display-none?)` pair
+  ;; (CSS Cascade 5 `!important`, `@layer`, and `revert[-layer]` order via `css_core/css-flatten-rules-decls`).
+  (def css-apply-rules-decls ((sorted-rules (list CssRule)) (inline-decls (list CssDecl)))
       -> (pair ast/ComputedStyle bool)
-    (apply-decls-body ds (cc/css-apply-custom-props vars ds) cs disp-none))
+    (let ((ds (cc/css-flatten-rules-decls sorted-rules inline-decls)))
+      (apply-decls-body ds (cc/css-apply-custom-props (map) ds) (ast/default-computed-style) nil)))
 
+  ;; Build deduplicated lowercase bucket-lookup class list and O(1) exact-case class membership set in one pass.
+  (def- prep-classes ((cs (list str)) (bseen (map str i64)) (cset (map str i64))
+                      (ucls (list str))) -> (pair (list str) (map str i64))
+    (if (null cs) (cons ucls cset)
+      (let* ((c (car cs)) (k (cc/css-fast-lo c)) (dup? (has bseen k)))
+        (prep-classes (cdr cs) (if dup? bseen (put bseen k 1)) (if (has cset c) cset (put cset c 1)) (if dup? ucls (cons k ucls))))))
 
+  ;; Exact-case single-selector match against lowercased tag `tl`, raw `id-val`, and optional O(1) class-set `cset` (or `classes` list when `cset` is `nil`).
+  (def- sel-match-elem? ((sel str) (tl str) (id-val str) (cset (? (map str i64))) (classes (list str))) -> bool
+    (let* ((s (cc/css-trim sel)) (n (len s)) (dot (bytes-find-byte s 0 46)) (hash (bytes-find-byte s 0 35))
+           (cl? (and (fx>= dot 0) (not (fx= hash 0)))) (pos (if cl? dot hash)))
+      (cond
+        ((fx= n 0) nil)
+        ((and (fx= n 1) (fx= (lim/lim-b-at s 0) 42)) t)
+        ((fx>= pos 0)
+         (let ((suf (sub s (fx+ pos 1) n)))
+           (and (or (fx= pos 0) (lim/lim-se? (cc/css-fast-lo (sub s 0 pos)) tl))
+                (cond ((not cl?) (lim/lim-se? suf id-val))
+                      ((null cset) (cc/css-str-in-list? suf classes))
+                      (t (has cset suf))))))
+        (t (lim/lim-se? (cc/css-fast-lo s) tl)))))
+
+  ;; Collect and cascade-sort candidate rules matching `(tl, id-val, cset)` within `max-work` (O(1) class membership).
+  (def- collect-matched-fast ((rs (list CssRule)) (tl str) (id-val str) (cset (map str i64))
+                              (work i64) (max-work i64) (acc (list CssRule))) -> (res/Result (list CssRule) str)
+    (cond
+      ((null rs) (res/Ok (cc/css-sort-rules (reverse acc) (len acc))))
+      ((fx>= work max-work) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      (t
+       (let ((r (car rs)))
+         (collect-matched-fast (cdr rs) tl id-val cset (fx+ work 1) max-work
+           (if (sel-match-elem? (cc/cssrule-selector r) tl id-val cset nil) (cons r acc) acc))))))
+
+  ;; Shared deduplicated O(1)-class matched-rule collector used by both `css-resolve-style-for-elem` and `css-cascade-decls-for-elem`.
+  (def- elem-matched-rules ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
+                            (limits lim/BrowserLimits)) -> (res/Result (list CssRule) str)
+    (let ((rs (cc/csssheet-rules sheet)))
+      (if (null rs) (res/Ok nil)
+        (let* ((pr (prep-classes classes (map) (map) nil))
+               (cands (if (fx= (len (cc/csssheet-index sheet)) 0) rs (cc/css-elem-candidates sheet tag id-val (car pr)))))
+          (collect-matched-fast cands (cc/css-fast-lo tag) id-val (cdr pr) 0
+            (lim/browserlimits-max-selector-work (lim/browser-clamp-limits limits)) nil)))))
+
+  ;; Resolve `(ComputedStyle . display-none?)` for `(tag, id-val, classes)` through the indexed sheet cascade
+  ;; (falls back to the raw rule list when given an unindexed `css_core` forgiving sheet).
   (def css-resolve-style-for-elem ((sheet CssSheet) (tag str) (id-val str) (classes (list str))
                                    (inline-decls (list CssDecl)) (limits lim/BrowserLimits))
       -> (res/Result (pair ast/ComputedStyle bool) str)
-    (if (null (csssheet-rules sheet))
-      (let* ((isp (css-split-imp inline-decls))
-             (all-decls (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
-        (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil)))
-      (let ((l (lim/browser-clamp-limits limits))
-            (cands (cc/css-elem-candidates sheet tag id-val classes)))
-        (match (cc/css-collect-matched-rules cands tag id-val classes 0
-                                      (lim/browserlimits-max-selector-work l))
-          ((res/Err e) (res/Err e))
-          ((res/Ok sorted-rules)
-           (let* ((pr (css-flatten-rule-decls sorted-rules nil nil))
-                  (isp (css-split-imp inline-decls))
-                  (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
-             (res/Ok (apply-decls all-decls (map) (ast/default-computed-style) nil))))))))
+    (match (elem-matched-rules sheet tag id-val classes limits)
+      ((res/Err e) (res/Err e))
+      ((res/Ok rs) (res/Ok (css-apply-rules-decls rs inline-decls)))))
 
   ;; Collect rules matching a real WHATWG HtmlDoc element via pre-compiled CSS Selectors Level 4 using a shared context.
   (def- collect-matched-h5-ctx ((crs (list CompiledRule)) (doc h5/HtmlDoc) (tix i64-vec) (node-id i64)
-                                (work i64) (max-work i64) (rem i64) (sc w16/SibCache) (acc (list CssRule)))
+                                (work i64) (rem i64) (sc w16/SibCache) (acc (list CssRule)))
       -> (res/Result (pair (list CssRule) w16/MRes) str)
     (cond
       ((null crs)
-       (res/Ok (cons (if (or (null acc) (null (cdr acc))) acc (css-sort-rules (reverse acc) (len acc))) (w16/make-mres nil rem sc))))
-      ((or (fx>= work max-work) (fx<= rem 0)) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+       (res/Ok (cons (cc/css-sort-rules (reverse acc) (len acc)) (w16/make-mres nil rem sc))))
+      ((or (fx<= work 0) (fx<= rem 0)) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
       (t
-       (let* ((cr (car crs)) (r (compiledrule-rule cr)) (csel (compiledrule-sel cr)))
-         (if (null csel) (collect-matched-h5-ctx (cdr crs) doc tix node-id (fx+ work 1) max-work rem sc acc)
-           (let ((mr (w16/h5-matches-compiled-ctx? doc tix node-id csel rem sc)))
-             (if (fx<= (w16/mres-rem mr) 0) (res/Err "ERR_LIMIT: CSS selector work budget exceeded")
-               (collect-matched-h5-ctx (cdr crs) doc tix node-id (fx+ work 1) max-work (w16/mres-rem mr) (w16/mres-sc mr)
-                                       (if (w16/mres-ok mr) (cons r acc) acc)))))))))
-
-  ;; Strip foreign suffix IDs from every compiled selector in `crs`.
-  (def- strip-compiled-rules ((crs (list CompiledRule)) (acc (list CompiledRule))) -> (list CompiledRule)
-    (if (null crs) (reverse acc)
-      (let* ((cr (car crs)) (cs (compiledrule-sel cr)))
-        (strip-compiled-rules (cdr crs) (cons (if (null cs) cr (make-compiledrule (compiledrule-rule cr) (w16/h5-strip-sel cs))) acc)))))
+       (let* ((cr (car crs)) (cs (compiledrule-sel cr)))
+         (if (null cs)
+           (collect-matched-h5-ctx (cdr crs) doc tix node-id (fx- work 1) rem sc acc)
+           (let* ((mr (w16/h5-matches-compiled-ctx? doc tix node-id cs rem sc)) (rem1 (w16/mres-rem mr)))
+             (collect-matched-h5-ctx (if (fx<= rem1 0) crs (cdr crs)) doc tix node-id (fx- work 1) rem1 (w16/mres-sc mr)
+               (if (w16/mres-ok mr) (cons (compiledrule-rule cr) acc) acc))))))))
 
   ;; Match candidate compiled rules with a shared styling context (`compiled-rules` must share `sc`'s SibCache lineage).
   (def css-match-html-node-ctx ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (tix i64-vec) (node-id i64)
                                 (max-work i64) (rem i64) (sc w16/SibCache)) -> (res/Result (pair (list CssRule) w16/MRes) str)
-    (if (null compiled-rules) (res/Ok (cons nil (w16/make-mres nil rem sc)))
-      (collect-matched-h5-ctx compiled-rules doc tix node-id 0 max-work rem sc nil)))
+    (collect-matched-h5-ctx compiled-rules doc tix node-id max-work rem sc nil))
 
-  ;; Match candidate compiled rules against a WHATWG HtmlDoc element (strips foreign suffix IDs before using a fresh SibCache).
+  ;; Collect rules against a fresh SibCache, lazily stripping foreign suffix IDs without pulling `h5-strip-sel` into `app_browser_full_wasm32`.
+  (def- collect-matched-h5-fresh ((crs (list CompiledRule)) (doc h5/HtmlDoc) (tix i64-vec) (node-id i64)
+                                  (work i64) (rem i64) (sc w16/SibCache) (acc (list CssRule)))
+      -> (res/Result (list CssRule) str)
+    (cond
+      ((null crs)
+       (res/Ok (if (or (null acc) (null (cdr acc))) acc (cc/css-sort-rules (reverse acc) (len acc)))))
+      ((or (fx<= work 0) (fx<= rem 0)) (res/Err "ERR_LIMIT: CSS selector work budget exceeded"))
+      (t
+       (let* ((cr (car crs)) (cs (compiledrule-sel cr))
+              (mr (if (null cs) (w16/make-mres nil rem sc)
+                    (let ((cs1 (if (and (fx> (car (car (car cs))) 7) (not (and (null (cdr cs)) (null (cdr (car cs)))))) (w16/h5-strip-sel cs) cs)))
+                      (w16/h5-matches-compiled-ctx? doc tix node-id cs1 rem sc))))
+              (rem1 (w16/mres-rem mr)))
+         (collect-matched-h5-fresh (if (fx<= rem1 0) crs (cdr crs)) doc tix node-id (fx- work 1) rem1 (w16/mres-sc mr)
+           (if (w16/mres-ok mr) (cons (compiledrule-rule cr) acc) acc))))))
+
+  ;; Match candidate compiled rules against a WHATWG HtmlDoc element under a fresh SibCache (foreign suffix IDs stripped lazily).
   (def css-match-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64) (max-work i64))
       -> (res/Result (list CssRule) str)
-    (match (css-match-html-node-ctx (strip-compiled-rules compiled-rules nil) doc (i64-vec-make 0 0) node-id max-work 16384 (w16/empty-sibcache))
-      ((res/Err e) (res/Err e)) ((res/Ok pr) (res/Ok (car pr)))))
-
-  ;; Apply already-sorted matched rules and inline declarations into a final `(ComputedStyle . display-none?)` pair.
-  (def css-apply-rules-decls ((sorted-rules (list CssRule)) (inline-decls (list CssDecl)))
-      -> (pair ast/ComputedStyle bool)
-    (cond
-      ((and (null sorted-rules) (null inline-decls)) (cons (ast/default-computed-style) nil))
-      ((null inline-decls)
-       (let* ((pr (css-flatten-rule-decls sorted-rules nil nil))
-              (all-decls (if (null (cdr pr)) (car pr) (append (car pr) (cdr pr)))))
-         (apply-decls all-decls (map) (ast/default-computed-style) nil)))
-      (t
-       (let* ((pr (css-flatten-rule-decls sorted-rules nil nil))
-              (isp (css-split-imp inline-decls))
-              (all-decls (append (car pr) (append (car isp) (append (cdr pr) (cdr isp))))))
-         (apply-decls all-decls (map) (ast/default-computed-style) nil)))))
+    (collect-matched-h5-fresh compiled-rules doc (i64-vec-make 0 0) node-id max-work 16384 (w16/empty-sibcache) nil))
 
   ;; Resolve ComputedStyle + display:none for a WHATWG HtmlDoc element using full CSS Selectors Level 4.
   (def css-resolve-style-for-html-node ((compiled-rules (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
                                         (inline-decls (list CssDecl)) (limits lim/BrowserLimits))
       -> (res/Result (pair ast/ComputedStyle bool) str)
-    (if (and (null compiled-rules) (null inline-decls))
-      (res/Ok (cons (ast/default-computed-style) nil))
-      (let ((l (lim/browser-clamp-limits limits)))
-        (match (css-match-html-node compiled-rules doc node-id (lim/browserlimits-max-selector-work l))
-          ((res/Err e) (res/Err e))
-          ((res/Ok sorted-rules) (res/Ok (css-apply-rules-decls sorted-rules inline-decls)))))))
-  ;; --- Forgiving real-world CSS value helpers (colors, lengths, box shorthands, grid templates, cascade) ---
-
-
-  ;; Return cascade-ordered declarations for a WHATWG HtmlDoc element (strips foreign suffix IDs via `css-match-html-node`).
-  (def- css-cascade-decls-for-html-node ((crs (list CompiledRule)) (doc h5/HtmlDoc) (node-id i64)
-                                        (inline-decls (list CssDecl)) (limits lim/BrowserLimits)) -> (list CssDecl)
-    (if (null crs)
-      (if (null inline-decls)
-        nil
-        (let ((isp (css-split-imp inline-decls))) (if (null (cdr isp)) (car isp) (append (car isp) (cdr isp)))))
-      (let* ((l (lim/browser-clamp-limits limits))
-             (sorted (match (css-match-html-node crs doc node-id (lim/browserlimits-max-selector-work l))
-                       ((res/Ok xs) xs)
-                       ((res/Err _) nil)))
-             (pr (css-flatten-rule-decls sorted nil nil))
-             (isp (css-split-imp inline-decls)))
-        (append (car pr) (append (car isp) (append (cdr pr) (cdr isp)))))))
-
-)
+    (match (css-match-html-node compiled-rules doc node-id (lim/browserlimits-max-selector-work (lim/browser-clamp-limits limits)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok rs) (res/Ok (css-apply-rules-decls rs inline-decls))))))

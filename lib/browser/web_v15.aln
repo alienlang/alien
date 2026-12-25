@@ -140,19 +140,15 @@
   (def- strip-bidi-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
-      (let ((b0 (lim/lim-b-at s i)))
-        (cond
-          ((and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 128))
-           (let ((b2 (lim/lim-b-at s (fx+ i 2))))
-             (if (or (and (fx>= b2 139) (fx<= b2 143)) (and (fx>= b2 170) (fx<= b2 174)))
-               (strip-bidi-go s (fx+ i 3) n sb)
-               (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))
-          ((and (fx= b0 226) (fx< (fx+ i 2) n) (fx= (lim/lim-b-at s (fx+ i 1)) 129))
-           (let ((b2 (lim/lim-b-at s (fx+ i 2))))
-             (if (and (fx>= b2 166) (fx<= b2 169))
-               (strip-bidi-go s (fx+ i 3) n sb)
-               (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))
-          (t (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0)))))))
+      (let* ((b0 (lim/lim-b-at s i)) (e2? (and (fx= b0 226) (fx< (fx+ i 2) n)))
+             (b1 (if e2? (lim/lim-b-at s (fx+ i 1)) 0)) (b2 (if e2? (lim/lim-b-at s (fx+ i 2)) 0)))
+        (if (or (and (fx= b1 128) (or (and (fx>= b2 139) (fx<= b2 143)) (and (fx>= b2 170) (fx<= b2 174))))
+                (and (fx= b1 129) (fx>= b2 166) (fx<= b2 169)))
+          (strip-bidi-go s (fx+ i 3) n sb)
+          (strip-bidi-go s (fx+ i 1) n (strbuf-push-byte! sb b0))))))
+  ;; `s` without bidi overrides or zero-width format chars (returned as is, without copying, when it has no `0xE2` lead byte).
+  (def- strip-bidi ((s str)) -> str
+    (let ((n (len s))) (if (fx< (bytes-find-byte s 0 226) 0) s (strip-bidi-go s 0 n (strbuf-new n)))))
 
   ;; Unquote literal quoted string "..." or '...' (max 256 bytes); fails closed on url()/attr()/counter().
   (def- unquote-go ((s str) (i i64) (end i64) (sb !strbuf) (cnt i64)) -> (pair bool str)
@@ -176,9 +172,9 @@
          (let ((q0 (lim/lim-b-at t0 0)) (q1 (lim/lim-b-at t0 (fx- n 1))))
            (if (not (and (fx= q0 q1) (or (fx= q0 34) (fx= q0 39))))
              nil
-             (let ((uq (unquote-go t0 1 (fx- n 1) (strbuf-new 64) 0)))
+             (let ((uq (if (and (fx<= n 258) (fx< (bytes-find-byte t0 0 92) 0)) (cons t (sub t0 1 (fx- n 1))) (unquote-go t0 1 (fx- n 1) (strbuf-new 64) 0))))
                (if (not (car uq)) nil
-                 (let* ((clean (strip-bidi-go (cdr uq) 0 (len (cdr uq)) (strbuf-new (len (cdr uq)))))
+                 (let* ((clean (strip-bidi (cdr uq)))
                         (ok (vs/sec-pseudo-content-ok (_cu/clampi depth -10 10) (_cu/clampi (len clean) 0 1000) 1
                                                       (_cu/clampi doc-cnt -10 1000))))
                    (if (fx= ok 1) clean nil))))))))))
@@ -207,25 +203,27 @@
     (let* ((pr (w17/v17-parse-aspect-ratio s)) (num (car pr)) (den (cdr pr)))
       (if (or (fx<= num 0) (fx<= den 0)) 0 (_cu/clampi (lim/lim-fxd (fx* num 1000) den) 62 16000))))
 
+  ;; Missing dimension (`axis` 0 = height from width, 1 = width from height) for given size `g` at ratio `rm`/1000 (`0` = overflow fallback).
+  (def- ratio-dim ((axis i64) (g i64) (rm i64) (md i64)) -> i64
+    (let ((d (w17/v17-aspect-ratio-dim axis (_cu/imin 10000 rm) (if (fx> rm 10000) (lim/lim-fxd 10000000 rm) 1000) (_cu/clampi g 1 md))))
+      (_cu/clampi (cond ((fx> d 0) d) ((fx= axis 0) (lim/lim-fxd (fx* g 1000) rm)) (t (lim/lim-fxd (fx* g rm) 1000))) 1 md)))
   ;; Resolve missing width or height from aspect-ratio (thousandths) via canonical browser.web_v17 (`#77`).
   (def v15-aspect-ratio-resolve ((w i64) (h i64) (ratio-milli i64) (max-dim i64)) -> (pair i64 i64)
-    (let ((rm (_cu/clampi ratio-milli 0 16000)) (md (_cu/clampi max-dim 1 16384)))
+    (let* ((rm (_cu/clampi ratio-milli 0 16000)) (md (_cu/clampi max-dim 1 16384)) (cw (_cu/clampi w 0 md)) (ch (_cu/clampi h 0 md)))
       (cond
-        ((fx<= rm 0) (cons (_cu/clampi w 0 md) (_cu/clampi h 0 md)))
-        ((and (fx> w 0) (fx<= h 0))
-         (let ((d (w17/v17-aspect-ratio-dim 0 (_cu/imin 10000 rm) (if (fx> rm 10000) (lim/lim-fxd (fx* 1000 10000) rm) 1000) (_cu/clampi w 1 md))))
-           (cons (_cu/clampi w 1 md) (_cu/clampi (if (fx> d 0) d (lim/lim-fxd (fx* w 1000) rm)) 1 md))))
-        ((and (fx<= w 0) (fx> h 0))
-         (let ((d (w17/v17-aspect-ratio-dim 1 (_cu/imin 10000 rm) (if (fx> rm 10000) (lim/lim-fxd (fx* 1000 10000) rm) 1000) (_cu/clampi h 1 md))))
-           (cons (_cu/clampi (if (fx> d 0) d (lim/lim-fxd (fx* h rm) 1000)) 1 md) (_cu/clampi h 1 md))))
-        (t (cons (_cu/clampi w 0 md) (_cu/clampi h 0 md))))))
+        ((fx<= rm 0) (cons cw ch))
+        ((and (fx> w 0) (fx<= h 0)) (cons cw (ratio-dim 0 w rm md)))
+        ((and (fx<= w 0) (fx> h 0)) (cons (ratio-dim 1 h rm md) ch))
+        (t (cons cw ch)))))
 
   ;; Compute clipped [sx sy sw sh dx dy dw dh] for object-fit via canonical browser.web_v17 (`#75`).
   (def v15-object-fit-rects ((fit str) (sw i64) (sh i64) (dw i64) (dh i64)) -> (vec i64)
     (let* ((sw1 (_cu/clampi sw 1 8192)) (sh1 (_cu/clampi sh 1 8192)) (dw1 (_cu/clampi dw 1 8192)) (dh1 (_cu/clampi dh 1 8192))
-           (r (w17/v17-object-fit-rect (w17/v17-parse-object-fit fit) sw1 sh1 dw1 dh1)) (ok (w17/objfitrect-ok r)))
-      (vec (if ok (w17/objfitrect-sx r) 0) (if ok (w17/objfitrect-sy r) 0) (if ok (w17/objfitrect-sw r) sw1) (if ok (w17/objfitrect-sh r) sh1)
-           (if ok (w17/objfitrect-dx r) 0) (if ok (w17/objfitrect-dy r) 0) (if ok (w17/objfitrect-dw r) dw1) (if ok (w17/objfitrect-dh r) dh1))))
+           (r (w17/v17-object-fit-rect (w17/v17-parse-object-fit fit) sw1 sh1 dw1 dh1)))
+      (if (w17/objfitrect-ok r)
+        (vec (w17/objfitrect-sx r) (w17/objfitrect-sy r) (w17/objfitrect-sw r) (w17/objfitrect-sh r)
+             (w17/objfitrect-dx r) (w17/objfitrect-dy r) (w17/objfitrect-dw r) (w17/objfitrect-dh r))
+        (vec 0 0 sw1 sh1 0 0 dw1 dh1))))
 
   ;; ---------------------------------------------------------------------------
   ;; Two-Phase Candidate-Relative Floor-Division Transmittance Anti-Clickjacking

@@ -67,7 +67,7 @@
   ;; Construct a PresentedFrame.
   (def make-presentedframe ((fid i64) (crev i64) (vp w17/ViewportDesc) (df i64) (comp bool) (rsy i64) (mrsy i64)
                             (offs (map i64 (pair i64 i64))) (scs (vec PresentedScrollV17)) (bs (vec PresentedBoxV17)) (sd (? wsel/SelDoc))) -> PresentedFrame
-    (lc/make-presentedframe fid crev vp df comp rsy mrsy offs scs bs sd))
+    (lc/make-presentedframe fid crev vp df comp rsy mrsy offs scs bs (if (null sd) nil (wsel/_seldoc-to-sc sd))))
   ;; Accessor for `frame-id`.
   (def presentedframe-frame-id ((pf PresentedFrame)) -> i64 (lc/presentedframe-frame-id pf))
   ;; Accessor for `vp`.
