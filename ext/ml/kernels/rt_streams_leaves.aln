@@ -175,6 +175,10 @@
 
 ;; Stream liveness, capture-stream counting, capture DAG transitions, and pointer deduplication.
 (def xa-stm-dag-src ()
+  (append (xa-stm-capture) (xa-stm-dedup) (xa-stm-fences) (xa-stm-pool)))
+
+;; Capture queries and per-event dependency transitions.
+(def xa-stm-capture ()
   '(
     ;; Returns 1 iff target stream matches any live session/DLPack/aux/origin/default/comm/user stream.
     (def stm_as_is_live ((hdr (slice u8)) (streams (slice u8)) (used (slice u8))) -> i64
@@ -307,8 +311,11 @@
                 (let ((joff i64 (+ 144 (shl src_idx 3))))
                   (if (u> rseq (load-u64 dag joff)) (put-u64! dag joff rseq))))))
           (return 0)))
-      (return -1))
+      (return -1))))
 
+;; Collect distinct non-origin streams before ending a capture.
+(def xa-stm-dedup ()
+  '(
     ;; Deduplicates non-zero u64 stream handles from in_ptrs (skipping skip_val) into out_ptrs.
     ;; Bounded to <= 64 handles (RT_MAX_STREAMS == 16) to prevent hostile quadratic scans; returns count or -1.
     (def stm_as_dedup_streams ((in_ptrs (slice u8)) (out_ptrs (slice u8 mut)) (skip_val i64)) -> i64
@@ -328,13 +335,151 @@
           (set! i (+ i 1)))
         (return n_out)))))
 
+;; Teardown policy. The pool and RtWork offsets are pinned in rt_cuda_streams.h.
+(def xa-stm-fences ()
+  '(
+    ;; Select a free fence without overwriting a pending tail. Slot zero covers foreign
+    ;; streams; 16..30 are spare slots and bit 31 quarantines the group.
+    (def- stm_fence_slot ((ss (slice u8)) (stream i64) (busy i64)) -> i64
+      (if (u> busy 0x7fffffff) (return -1))
+      (let ((id i64 0))
+        (if (!= (len ss) 0)
+          (progn
+            (if (or (slice-null? ss) (< (len ss) 3488)) (return -1))
+            (set! id (load-u32 ss 64))
+            (if (or (>= id 16) (!= (load-u64 ss (+ 72 (* id 8))) stream)) (set! id 0))))
+        (if (= (bit-and busy (shl 1 id)) 0) (return id))
+        (let ((free i64 (bit-and (bit-xor busy -1) 0x7fff0000)))
+          (return (if (= free 0) -1 (ctz free))))))
+
+    ;; Reserve the comm, private lane and unfenced last-stream prefix in zeroed
+    ;; RtWork records. Quarantined tails must never reach a driver query.
+    (def- stm_group_deps ((ss (slice u8)) (id i64) (comm i64) (last i64) (has_last i64)
+                          (mask i64) (out (slice u8 mut))) -> i64
+      (if (or (u>= id 16) (u> mask 0x7fffffff) (slice-null? out) (< (len out) 96)
+              (and (!= (len ss) 0) (or (slice-null? ss) (< (len ss) 3488)))) (return -1))
+      (let ((p i64 0))
+        (if (!= comm 0) (progn (put-u64! out 0 comm) (set! p 32)))
+        (if (!= (len ss) 0)
+          (let ((lane i64 (load-u64 ss (+ 1456 (* id 16)))))
+            (if (and (!= lane 0) (!= lane (load-u64 ss 216)))
+              (progn (put-u64! out p lane) (set! p (+ p 32))))))
+        (if (!= has_last 0) (progn (put-u64! out p last) (set! p (+ p 32))))
+        (return (shr p 5))))
+
+    ;; Shared work gets the full deadline. A private lane or a fenced prefix can
+    ;; use early abort, but a KV handoff without a pre-fence can contain peer work.
+    (def- stm_drain_flags ((ss (slice u8)) (id i64) (s i64) (aborted i64) (arena i64)
+                          (ev i64) (pre i64) (shared i64)) -> i64
+      (if (!= aborted 0) (return 16))
+      (let ((flags i64 (if (!= arena 0) 2 1)))
+        (if (and (= ev 0) (!= shared 0)) (return flags))
+        (set! flags (bit-or flags 32))
+        (if (and (= arena 0)
+                 (or (and (!= ev 0) (!= pre 0))
+                     (and (!= s 0) (u< id 16) (>= (len ss) 3488) (not (slice-null? ss))
+                          (= s (load-u64 ss (+ 1456 (* id 16)))) (!= s (load-u64 ss 216)))))
+          (set! flags (bit-or flags 8)))
+        (return flags)))
+
+    ;; A zero budget requests an unbounded poll. Clamp an expired or backwards
+    ;; clock to a single probe or the initial budget, without signed overflow.
+    (def- stm_poll_ms ((budget i64) (start i64) (now i64)) -> i64
+      (if (= budget 0) (return 0))
+      (if (< budget 0) (return -1))
+      (if (<= now start) (return budget))
+      (let ((elapsed i64 (- now start)))
+        (return (if (u>= elapsed budget) -1 (- budget elapsed)))))))
+
+;; Stream and event pool scheduling, before driver calls or state mutation.
+(def xa-stm-pool ()
+  '(
+    ;; SET and CAP_SET share resolution but only eager SET promotes the pool.
+    ;; Return bits: promote, sync default, check join, update active id, update DAG.
+    (def- stm_set_plan ((capture i64) (sid i64) (target i64) (default_s i64)
+                       (origin i64) (mock i64) (promoted i64)) -> i64
+      (if (!= capture 0)
+        (return (if (and (!= target origin) (= mock 0)) 28 24)))
+      (let ((flags i64 (if (= sid -2) 0 8)))
+        (if (!= target default_s) (set! flags (bit-or flags (if (= promoted 0) 3 1))))
+        (return flags)))
+
+    ;; Issue only missing copy resources, in H2D, D2H, then four handoff-event order.
+    (def- stm_copy_plan ((ss (slice u8))) -> i64
+      (if (or (slice-null? ss) (< (len ss) 3488)) (return -1))
+      (if (!= (at ss 280) 0) (return 0))
+      (let ((i i64 0) (mask i64 0))
+        (while (< i 6)
+          (if (= (load-u64 ss (+ 232 (* 8 i))) 0) (set! mask (bit-or mask (shl 1 i))))
+          (set! i (+ i 1)))
+        (return mask)))
+
+    ;; Pick the driver path before creating a user or communication stream.
+    ;; Priority creation is never retried. Only ordinary user streams retry blocking.
+    (def- stm_create_plan ((priority i64) (basic i64) (lane i64)) -> i64
+      (if (!= priority 0) (return 1))
+      (if (= basic 0) (return 0))
+      (return (if (!= lane 0) 2 3)))
+
+    ;; Mark only private lanes for teardown. The host retires each handle
+    ;; after a successful join and destroy, retaining the failed tail.
+    (def- stm_private_lanes ((ss (slice u8))) -> i64
+      (if (or (slice-null? ss) (< (len ss) 3488)) (return -1))
+      (let ((comm i64 (load-u64 ss 216)) (i i64 0) (mask i64 0))
+        (while (< i 16)
+          (let ((s i64 (load-u64 ss (+ 1456 (* i 16)))))
+            (if (and (!= s 0) (!= s comm)) (set! mask (bit-or mask (shl 1 i))))
+            (set! i (+ i 1))))
+        (return mask)))
+
+    ;; Prefer the event, then the explicit stream. Without either, join a valid
+    ;; group lane before the caller's standard communication drain.
+    (def- stm_wait_plan ((ss (slice u8)) (id i64) (event i64) (stream i64) (can_sync i64)) -> i64
+      (if (!= event 0) (return 1))
+      (if (= can_sync 0) (return 0))
+      (if (!= stream 0) (return 2))
+      (if (and (u< id 16) (not (slice-null? ss)) (>= (len ss) 3488)
+               (!= (load-u64 ss (+ 1456 (* id 16))) 0)) (return 3))
+      (return 0))))
+
 ;; Collective validators, CSV handle parser, O(M log M) bucket validators, and metadata ring packer.
 (def xa-stm-coll-src ()
+  (append (xa-stm-schedule) (xa-stm-collectives) (xa-stm-handles) (xa-stm-buckets) (xa-stm-metadata)))
+
+;; Stream scheduling shares the collective planner's request/data/result ABI.
+;; Negative kinds select an eight-word request; positive kinds keep StmCollReq.
+(def xa-stm-schedule ()
   '(
-    ;; Validates single-tensor async (kind 1..4), capture (kind 1..3), or alltoall (kind 5).
-    ;; slots[0..1] = {in, out}. Returns 0 ok (fills StmCollPlan), or negative err_code (-1..-7).
+    ;; Match RtStmSchedule in rt_cuda_streams.h. Operations taking the pool
+    ;; accept an empty slice only where the caller can run before allocation.
+    (def- stm_schedule ((req (slice u8)) (data (slice u8)) (out (slice u8 mut))) -> i64
+      (let ((op i64 (load-u64 req 0)) (a i64 (load-u64 req 8)) (b i64 (load-u64 req 16))
+            (c i64 (load-u64 req 24)) (d i64 (load-u64 req 32)) (e i64 (load-u64 req 40))
+            (f i64 (load-u64 req 48)) (g i64 (load-u64 req 56)))
+        (cond
+          ((= op -1) (return (call-leaf stm_fence_slot data a b)))
+          ((= op -2) (return (call-leaf stm_group_deps data a b c d e out)))
+          ((= op -3) (return (call-leaf stm_drain_flags data a b c d e f g)))
+          ((= op -4) (return (call-leaf stm_poll_ms a b c)))
+          ((= op -5) (return (call-leaf stm_set_plan a b c d e f g)))
+          ((= op -6) (return (call-leaf stm_copy_plan data)))
+          ((= op -7) (return (call-leaf stm_create_plan a b c)))
+          ((= op -8) (return (call-leaf stm_private_lanes data)))
+          ((= op -9) (return (call-leaf stm_wait_plan data a b c d)))
+          ((= op -10) (return (call-leaf stm_long_token data out a)))
+          ((= op -11) (return (call-leaf stm_bucket_pairs data a out)))
+          (else (return -1)))))))
+
+;; Single and fused collective eligibility.
+(def xa-stm-collectives ()
+  '(
+    ;; Negative kinds schedule streams. Kinds 1..5 validate {in, out} for async,
+    ;; capture or alltoall and return 0 with StmCollPlan or an error (-1..-7).
     (def stm_as_plan_coll ((req (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof StmCollReq)) (< (len slots) 96) (< (len plan) (sizeof StmCollPlan)))
+      (if (slice-null? req) (return -6))
+      (if (and (= (len req) 64) (< (load-u64 req 0) 0)) (return (call-leaf stm_schedule req slots plan)))
+      (if (or (slice-null? slots) (slice-null? plan)
+              (< (len req) (sizeof StmCollReq)) (< (len slots) 96) (< (len plan) (sizeof StmCollPlan)))
         (return -6))
       (let* ((kind i64 (field-get StmCollReq kind req 0))
              (w i64 (field-get StmCollReq world req 0))
@@ -444,7 +589,42 @@
             (let ((res_ov i64 (if (!= has_res 0) (call-leaf stm_range_ov pres nres pout nout) 0)))
               (if (and (!= has_res 0) (!= pres pout) (!= res_ov 0)) (return -9))
               (put-u64! out_flags 0 res_ov)
-              (return 0))))))
+              (return 0))))))))
+
+;; Token and handle transport for collective requests.
+(def xa-stm-handles ()
+  '(
+    ;; Reduce a long decimal token to its significant digits. Preserve a leading minus,
+    ;; comma detection for CSV dispatch and a single zero before a non-digit.
+    (def- stm_long_token ((s (slice u8)) (dst (slice u8 mut)) (mark i64)) -> i64
+      (if (or (slice-null? s) (slice-null? dst) (< (len s) 1) (< (len dst) 1)) (return -1))
+      (let* ((neg i64 (if (= (at s 0) 45) 1 0)) (i i64 0))
+        (if (!= mark 0)
+          (while (< i (len s))
+            (if (= (at s i) 44) (progn (put! dst 0 44) (return 1)))
+            (set! i (+ i 1))))
+        (set! i neg)
+        (while (and (< i (- (len s) 1)) (= (at s i) 48)
+                    (>= (at s (+ i 1)) 48) (<= (at s (+ i 1)) 57))
+          (set! i (+ i 1)))
+        (if (> (- (len s) i) (- (len dst) neg)) (progn (put! dst 0 33) (return 1)))
+        (if (= neg 1) (put! dst 0 45))
+        (while (< i (len s))
+          (put! dst neg (at s i))
+          (set! neg (+ neg 1))
+          (set! i (+ i 1)))
+        (return neg)))
+
+    ;; Zip input and output handles, including in-place requests, for one bulk slot lookup.
+    (def- stm_bucket_pairs ((src (slice u8)) (n i64) (pairs (slice u8 mut))) -> i64
+      (if (or (slice-null? src) (slice-null? pairs) (< n 1) (> n 512)
+              (and (!= (len src) (* n 8)) (!= (len src) (* n 16))) (< (len pairs) (* n 16))) (return -1))
+      (let ((i i64 0) (base i64 (- (len src) (* n 8))))
+        (while (< i (* n 8))
+          (put-u64! pairs (* i 2) (load-u64 src i))
+          (put-u64! pairs (+ (* i 2) 8) (load-u64 src (+ base i)))
+          (set! i (+ i 8)))
+        (return (* n 2))))
 
     ;; Parses comma-separated list of n unsigned 64-bit decimal handles into out_u64[0..8*n).
     ;; Returns 0 ok, -1 bad token/len, -2 bad int/overflow, -3 trailing comma, -4 count mismatch.
@@ -474,8 +654,11 @@
                 (set! pos (+ pos 1))
                 (if (= pos clen) (return -3))))))
         (if (or (!= cnt n) (< pos clen)) (return -4))
-        (return 0)))
+        (return 0)))))
 
+;; Duplicate detection and AllReduce planning.
+(def xa-stm-buckets ()
+  '(
     ;; In-place O(M log M) heapsort over m u64 values in buf[0..8*m) + duplicate detector (1 iff dup).
     (def- stm_has_dup_u64 ((buf (slice u8 mut)) (m i64)) -> i64
       (if (<= m 1) (return 0))
@@ -578,12 +761,16 @@
           (field-put! StmBucketPlan align_mask plan 0 amask)
           (field-put! StmBucketPlan err_code plan 0 0)
           (field-put! StmBucketPlan err_idx plan 0 0)
-          (return 0))))
+          (return 0))))))
 
+;; Device layout and grouped FSDP planning.
+(def xa-stm-metadata ()
+  '(
     ;; Packs host bucket metadata ring slot & computes kernel launch parameters into StmMetaPlan.
     ;; info: 24 B hdr {m, all_inplace, align_mask} + m * 24 B entries {src_ptr, dst_ptr, nbytes}.
     (def stm_as_pack_bucket_meta ((info (slice u8)) (mhost (slice u8 mut)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len info) 24) (< (len plan) (sizeof StmMetaPlan))) (return -1))
+      (if (or (slice-null? info) (slice-null? mhost) (slice-null? plan)
+              (< (len info) 24) (< (len plan) (sizeof StmMetaPlan))) (return -1))
       (let* ((m i64 (load-u64 info 0))
              (all_ip i64 (load-u64 info 8))
              (amask i64 (load-u64 info 16)))
@@ -610,6 +797,8 @@
               (put-u64! mhost (+ offs_base (shl m 3)) cur)
               (if (u> cur -256) (return -1))
               (let ((gx i64 (shr (+ cur 255) 8)))
+                ;; A grid wider than CUDA's x dimension must not truncate to an unsigned int.
+                (if (> gx 2147483647) (return -1))
                 (field-put! StmMetaPlan word_shift plan 0 wsh)
                 (field-put! StmMetaPlan dev_dst_off plan 0 (if (!= all_ip 0) 0 (shl m 3)))
                 (field-put! StmMetaPlan dev_offs_off plan 0 offs_base)
