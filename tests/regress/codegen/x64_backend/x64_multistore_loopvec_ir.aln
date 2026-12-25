@@ -19,10 +19,10 @@
   (let ((p (string-find s needle pos)))
     (if (fx< p 0) acc (count-sub s needle (fx+ p (len needle)) (fx+ acc 1)))))
 
-;; Emit AIR-L for `tests/regress/codegen/x64_multistore_loopvec_alias.aln` at `-O2` and check all vectorization & guard invariants.
+;; Emit AIR-L for `tests/regress/codegen/x64_backend/x64_multistore_loopvec_alias.aln` at `-O2` and check all vectorization & guard invariants.
 (def- check-ir () -> bool (!io !fs !exec)
   (let* ((o (cat "/tmp/alien_ms_ir_" (str (sys-time-ns)) ".airl"))
-         (res (sys-exec (list "./build/alien" "--file" "tests/regress/codegen/x64_multistore_loopvec_alias.aln" "-O2" "--emit-air-l" "--out" o) ""))
+         (res (sys-exec (list "./build/alien" "--file" "tests/regress/codegen/x64_backend/x64_multistore_loopvec_alias.aln" "-O2" "--emit-air-l" "--out" o) ""))
          (txt (if (fx= (car res) 0) (read-file o) ""))
          (_u (if (fx= (car res) 0) (sys-unlink o) nil))
          (f-dst (slice-fn txt "__air_lam_two-dst-f64_rmv"))

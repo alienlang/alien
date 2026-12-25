@@ -4,7 +4,7 @@
 ;;;   1. `alien-compiler --call xa-air-opt-selftest` (its SLP fixtures: two lane groups, read-after-store and
 ;;;      same-vector rejection, the dispatch NaN test of a commuted `f64` broadcast, an `i64` commute, and a two-latch
 ;;;      two-group loop whose writability-probing dispatch ACR revocation removes).
-;;;   2. `alien -O2 --emit-air-l` on tests/regress/codegen/slp_multistore_bcast_bits.aln: the two-, three- and four-store
+;;;   2. `alien -O2 --emit-air-l` on tests/regress/codegen/vectorization/slp_multistore_bcast_bits.aln: the two-, three- and four-store
 ;;;      kernels, the unrolled two-group kernel and the neighbor-read kernel store 2/3/4/2/2 vectors per vector arm
 ;;;      (3-tier 512/256/128-bit `lv-avx512`+`lv-avx2` on scalar-step `f64` kernels, 2-tier `lv-avx2` on `k-unr`), the
 ;;;      recurrence and read-after-store kernels keep no vector store, and every kernel with a commuted `f64` invariant
@@ -68,8 +68,8 @@
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (st-comp (tk/resolve-selftest-compiler))
          (alien (env-or "ALIEN" "build/alien"))
-         (src "tests/regress/codegen/slp_multistore_bcast_bits.aln")
-         (exp "tests/regress/codegen/slp_multistore_bcast_bits.expected")
+         (src "tests/regress/codegen/vectorization/slp_multistore_bcast_bits.aln")
+         (exp "tests/regress/codegen/vectorization/slp_multistore_bcast_bits.expected")
          (_m (sh/mkdir-p work))
          (fails (fx+ (check-call st-comp "xa-air-opt-selftest") (fx+ (check-ir alien src work) (check-acr alien src exp work)))))
     (if (fx= fails 0)

@@ -1841,7 +1841,7 @@
        (bind ((x i64) (y i64)) (values 1 2) (+ (cmp x y) (max-of x y)))"
       1)
     ;; The def prescan reads unvalidated return types: a malformed one must reach the def's own type check
-    ;; instead of crashing the alias expander (tests/regress/o/o4r9_ret_dotted_type.aln) or preempting its diagnostics.
+    ;; instead of crashing the alias expander (tests/regress/o/malformed_params_and_fields/o4r9_ret_dotted_type.aln) or preempting its diagnostics.
     (xae-check-error-msg "t10-prescan-dotted-ret-type"
       "(def f () -> (i64 . 1) 1)
        42"

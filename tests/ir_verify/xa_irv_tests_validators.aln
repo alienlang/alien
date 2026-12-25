@@ -2420,17 +2420,17 @@
     (values nil 0 0 "unknown rt_otel_* fail-closed unit pin failed")
     (bind (ok1 f1 i1 m1)
       (xav-a64-verify-real-pair comp td rt-a
-        "tests/regress/codegen/a64_o1_u8_vec_set_u64_irv_test.aln" "st_a64_u64")
+        "tests/regress/codegen/aarch64_and_wasm32/a64_o1_u8_vec_set_u64_irv_test.aln" "st_a64_u64")
       (if (null ok1) (values nil 0 0 m1)
         (bind (ok2 f2 i2 m2)
           (xav-a64-verify-real-pair comp td rt-a
-            "tests/regress/codegen/a64_o2_acsp_fixvec_rt_arity_test.aln" "st_a64_fv")
+            "tests/regress/codegen/aarch64_and_wasm32/a64_o2_acsp_fixvec_rt_arity_test.aln" "st_a64_fv")
           (if (null ok2) (values nil 0 0 m2)
             (bind (ok3 f3 i3 m3)
               (xav-a64-verify-real-pair comp td rt-a
-                "tests/regress/codegen/a64_o2_acsp_cold_edge_stub_test.aln" "st_a64_cstub")
+                "tests/regress/codegen/aarch64_and_wasm32/a64_o2_acsp_cold_edge_stub_test.aln" "st_a64_cstub")
               (if (null ok3) (values nil 0 0 m3)
-                (let ((p4 "tests/regress/codegen/x64_o2_str_len_sub1_irv_test.aln"))
+                (let ((p4 "tests/regress/codegen/x64_backend/x64_o2_str_len_sub1_irv_test.aln"))
                   (if (not (xav-file-exists-p p4))
                     (values nil 0 0 (cat "missing real x64 self-test source file: " p4))
                     (bind (ok4 m4 _a4 _f4 _i4)

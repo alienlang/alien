@@ -736,8 +736,8 @@
 ;; Verify Wave-4D wasm32 `-O1`/`-O2` parity (Node + Bun), caller-scoped AIR-L, structural/SIMD128 scan, and `WebAssembly.validate`.
 (def- check-w4d-wasm ((alien str) (js str) (node str) (bun str) (work str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((src (jpath work "w4d.aln"))
-         (_ (write-file src (cat (read-file "tests/regress/codegen/lvf_w4d_invload_inline8_parity.aln") "\n(print (main))\n")))
-         (raw (s/trim (read-file "tests/regress/codegen/lvf_w4d_invload_inline8_parity.expected")))
+         (_ (write-file src (cat (read-file "tests/regress/codegen/vectorization/lvf_w4d_invload_inline8_parity.aln") "\n(print (main))\n")))
+         (raw (s/trim (read-file "tests/regress/codegen/vectorization/lvf_w4d_invload_inline8_parity.expected")))
          (want (if (and (fx>= (len raw) 2) (equal (sub raw 0 1) "\"") (equal (sub raw (fx- (len raw) 1) (len raw)) "\""))
                  (sub raw 1 (fx- (len raw) 1)) raw))
          (w1 (jpath work "w4d_o1.wasm"))
@@ -1404,8 +1404,8 @@
          (f-2k (check-w4e-par2050 alien objdump work))
          ;; Also verify lvf_w4e_bce_splat_inline_parity.aln on Wasm32 -O2 (per-fn load64_splat + Node/Bun parity).
          (e-src (jpath work "w4e.aln")) (e-w2 (jpath work "w4e_o2.wasm"))
-         (_ (write-file e-src (cat (read-file "tests/regress/codegen/lvf_w4e_bce_splat_inline_parity.aln") "\n(print (main))\n")))
-         (e-raw (s/trim (read-file "tests/regress/codegen/lvf_w4e_bce_splat_inline_parity.expected")))
+         (_ (write-file e-src (cat (read-file "tests/regress/codegen/vectorization/lvf_w4e_bce_splat_inline_parity.aln") "\n(print (main))\n")))
+         (e-raw (s/trim (read-file "tests/regress/codegen/vectorization/lvf_w4e_bce_splat_inline_parity.expected")))
          (e-want (if (and (fx>= (len e-raw) 2) (equal (sub e-raw 0 1) "\"")) (sub e-raw 1 (fx- (len e-raw) 1)) e-raw))
          (ce2 (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" e-src "--target" "wasm32-wasi" "-O2" "--opt-notes" "--json" "--out-obj" e-w2) ""))
          (sp-res (if (fx= (vec-ref ce2 0) 0) (w4e-inspect-splat-wasm (read-file e-w2)) (list 0 0 t 0 0)))

@@ -186,7 +186,7 @@
 ;; Check structural AArch64 MIR dump invariants for Fix 1, Fix 2 (all 6 arms + dead ins0), and Fix 3 (ubfm + read guard).
 (def- check-mir-shapes ((comp str) (work str)) -> i64 (!io !exec !fs)
   (let* ((lv-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-to"
-                    "tests/regress/codegen/loop_iv_a64_shrinkwrap_bitmask_parity.aln" (cat work "/loop_iv_o1.mir")))
+                    "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln" (cat work "/loop_iv_o1.mir")))
          (f1 (ck (any-rec-bridge-scrub-p lv-recs "rt_add2")
                "Fix 1: Case-A cold-call bridge nil-scrubs saved GC slots after reload" ""))
          (db-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
@@ -197,13 +197,13 @@
          (f2g (ck (and (def-has-name-p cex-defs "l_267") (not (def-has-name-p cex-defs "l_268")))
                 "Fix 2g: Dead fused ins0 l_268 gets no anchor and does not strip predecessor l_267" ""))
          (adv-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
-                     "tests/regress/audit/adv5_oos3_join_cap.aln" (cat work "/adv5_o2.mir")))
+                     "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln" (cat work "/adv5_o2.mir")))
          (f3b (ck (and (not (null adv-recs))
                        (any-rec-def-anchors-reg-p adv-recs "l_1" "x1")
                        (not (any-rec-def-anchors-reg-p adv-recs "l_1" "x27")))
                 "Fix 3b: Read-of-loc guard keeps inline cons l_1 anchored to x1 (not bump add-i x27)" ""))
          (par-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
-                     "tests/regress/codegen/a64_ccsw_bridge_fused_anchor_parity.aln" (cat work "/parity_o2.mir")))
+                     "tests/regress/codegen/aarch64_and_wasm32/a64_ccsw_bridge_fused_anchor_parity.aln" (cat work "/parity_o2.mir")))
          (f2a (check-fused-ins1 par-recs "fused-bfx-and-shr" 'ubfm 4 15
                 "Fix 2a: Fused l.and+l.shr (bfx) attributes ubfm to ins1"))
          (f2b (check-fused-ins1 par-recs "fused-bfx-shl-rsh" 'sbfm 7 59
@@ -213,7 +213,7 @@
          (f2f (check-fused-ins1 par-recs "fused-madd-alloc" 'madd -1 -1
                 "Fix 2f: Fused l.mul+l.add (madd) attributes madd to ins1"))
          (sw-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
-                    "tests/regress/neon/neon_r12_a64_sw_loop_hdr.aln" (cat work "/sw_hdr_o2.mir")))
+                    "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln" (cat work "/sw_hdr_o2.mir")))
          (f2c (check-fused-ins1 sw-recs "eval-mini" 'ubfm 14 15
                 "Fix 2c: Fused l.shr+l.and (ubfx) attributes ubfm to ins1"))
          (f2d (check-fused-ins1 sw-recs "stress-sw" 'and-r-asr -1 -1
@@ -225,10 +225,10 @@
   (let* ((_mk (sh/mkdir-p work))
          (comp (env-or "COMPILER" "build/alien-compiler"))
          (irv (env-or "IRV" "build/alien-ir-verify"))
-         (files (list "tests/regress/codegen/a64_ccsw_bridge_fused_anchor_parity.aln"
-                      "tests/regress/codegen/loop_iv_a64_shrinkwrap_bitmask_parity.aln"
-                      "tests/regress/neon/neon_r12_a64_sw_loop_hdr.aln"
-                      "tests/regress/audit/adv5_oos3_join_cap.aln"
+         (files (list "tests/regress/codegen/aarch64_and_wasm32/a64_ccsw_bridge_fused_anchor_parity.aln"
+                      "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln"
+                      "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln"
+                      "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln"
                       "bench/awfy/aln/DeltaBlue.aln"
                       "lib/num/rational.aln"
                       "lib/num/dsp_spectral.aln"

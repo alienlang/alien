@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/compiler/x64_sib_vec_test.aln -- x86-64 SIB vector move gate (MIR 210 / 211): -O2 vector loops over
 ;;; `f64-vec` / `i64-vec` address `[base + idx + disp]` directly in movupd / movdqu with no `lea r11` per access. The
-;;; corpus of tests/regress/codegen/x64_sib_vec_loops.aln (the FDTD Ez update, a disp32 far stencil, an i64 minimum, an
+;;; corpus of tests/regress/codegen/x64_backend/x64_sib_vec_loops.aln (the FDTD Ez update, a disp32 far stencil, an i64 minimum, an
 ;;; eight-stream kernel, empty, negative-index and out-of-bounds ranges) prints the same line at x86-64 -O1 / -O2 /
 ;;; GC64K, under alien-eval and at AArch64 -O1 / -O2 (qemu-aarch64); alien-ir-verify accepts its AIR and MIR; its -O2
 ;;; kernels hold only SIB vector moves (disp8 and disp32); and a generated raw-MIR fixture runs every SIB edge case
@@ -205,7 +205,7 @@
          (qemu (sh/find-qemu-aarch64))
          (od (sh/which "objdump"))
          (src (join-path work "corpus.aln"))
-         (_w (write-file src (cat (read-file "tests/regress/codegen/x64_sib_vec_loops.aln") "\n(print (main))\n")))
+         (_w (write-file src (cat (read-file "tests/regress/codegen/x64_backend/x64_sib_vec_loops.aln") "\n(print (main))\n")))
          (r-o1 (build-and-run alien src (join-path work "c_o1") (list "-O1") nil))
          (base (cdr r-o1))
          (f-o1 (ck (car r-o1) "x86-64 -O1 baseline" base))

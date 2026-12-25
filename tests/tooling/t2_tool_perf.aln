@@ -163,7 +163,7 @@
          (rc-dirty (sh/exec-cmd (list fmt big-dirty) ""))
          (rc-bad (sh/exec-cmd (list fmt big-bad) ""))
          (rc-r29 (sh/exec-cmd (list render "--lang" "cpp" "--file" "lib/ml/tensor.aln") ""))
-         (rc-ev (sh/exec-cmd (list eval-bin "--eval-file" "tests/regress/neon/neon_r12_tools_eval_shadow.aln" "--call" "main") ""))
+         (rc-ev (sh/exec-cmd (list eval-bin "--eval-file" "tests/regress/neon/cli_and_tooling/neon_r12_tools_eval_shadow.aln" "--call" "main") ""))
          (air-mod
            (cat "(air-module r12\n"
                 "  (func main () -> (val)\n"

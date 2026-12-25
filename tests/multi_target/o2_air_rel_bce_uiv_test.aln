@@ -740,7 +740,7 @@
        "(block done ((rv i64)) (ret rv))))"))))
 
 ;; Direct AIR-L unit assertions for descending-IV BCE `i64`-width and single-step `shl 3` limit guards,
-;; plus Wasm32-WASI `-O1`/`-O2`/`GC64K` parity for `tests/regress/codegen/air_desc_bce_and_i32_range_fold.aln`.
+;; plus Wasm32-WASI `-O1`/`-O2`/`GC64K` parity for `tests/regress/codegen/air_optimizer/air_desc_bce_and_i32_range_fold.aln`.
 (def- check-desc-bce-and-wasi ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
   (let* ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
          (f-air
@@ -761,8 +761,8 @@
                    (fx+ (ck ok-s2 "AIR-L desc-BCE rejects chained (l.shl (l.shl len 3) 3) limit" (cat o-s2 (at r-s2 2)))
                         (ck ok-s1 "AIR-L desc-BCE accepts single-step (l.shl len 3) positive control" (cat o-s1 (at r-s1 2))))))))
          (node (find-path-or-home-tool "node"))
-         (reg-p "tests/regress/codegen/air_desc_bce_and_i32_range_fold.aln")
-         (exp-p "tests/regress/codegen/air_desc_bce_and_i32_range_fold.expected")
+         (reg-p "tests/regress/codegen/air_optimizer/air_desc_bce_and_i32_range_fold.aln")
+         (exp-p "tests/regress/codegen/air_optimizer/air_desc_bce_and_i32_range_fold.expected")
          (f-wasi
           (cond
             ((or (not (sh/file-p reg-p)) (not (sh/file-p exp-p)))
@@ -938,8 +938,8 @@
                         (fx+ (ck ok-mix "AIR-L Mode-3C mixed 65535/65536/65537 clones at 65536 and retains 65537 check" (cat omix (at r-mix 2)))
                              (ck ok-ro "AIR-L r3sd keeps potentially-trapping l.loadx in entry (no trap suppression)" (cat oro (at r-ro 2)))))))))
          (node (find-path-or-home-tool "node"))
-         (reg-p "tests/regress/codegen/air_r3_dom_arena_lut_and_ro_sink.aln")
-         (exp-p "tests/regress/codegen/air_r3_dom_arena_lut_and_ro_sink.expected")
+         (reg-p "tests/regress/codegen/air_optimizer/air_r3_dom_arena_lut_and_ro_sink.aln")
+         (exp-p "tests/regress/codegen/air_optimizer/air_r3_dom_arena_lut_and_ro_sink.expected")
          (f-wasi
           (cond
             ((or (not (sh/file-p reg-p)) (not (sh/file-p exp-p)))
@@ -1235,10 +1235,10 @@
     (fx+ (fx+ f-x64 f-a64) (check-swing404-air-pins))))
 
 ;; Wave 4 regression: 6-mode parity (`-O1`, `-O2 --verify-ir`, `-O2 GC64K`, `alien-eval`, `aarch64`, `wasm32-wasi`)
-;; on `tests/regress/codegen/air_w4_bce_stride_dom_range.aln` covering leaf Mode-3B, stride-8, dom-ult, and range folding.
+;; on `tests/regress/codegen/air_optimizer/air_w4_bce_stride_dom_range.aln` covering leaf Mode-3B, stride-8, dom-ult, and range folding.
 (def- check-w4-bce-stride-dom-range ((alien str) (comp str) (ev str) (dir str)) -> i64 (!io !fs !exec)
-  (let* ((reg-p "tests/regress/codegen/air_w4_bce_stride_dom_range.aln")
-         (exp-p "tests/regress/codegen/air_w4_bce_stride_dom_range.expected"))
+  (let* ((reg-p "tests/regress/codegen/air_optimizer/air_w4_bce_stride_dom_range.aln")
+         (exp-p "tests/regress/codegen/air_optimizer/air_w4_bce_stride_dom_range.expected"))
     (if (or (not (sh/file-p reg-p)) (not (sh/file-p exp-p)))
       (ck nil "air_w4_bce_stride_dom_range fixture and .expected present" (cat reg-p (cat " / " exp-p)))
       (let* ((exp (s/trim (read-file exp-p)))

@@ -294,8 +294,8 @@
 "))
          (jit (list (ctx-alien ctx) "--compiler" (ctx-m4b ctx) "--jit-aln"))
          (run-main (list "--run" "main"))
-         (rt3 "tests/regress/runtime/rt3_errscratch_depth")
-         (adv5 "tests/regress/audit/adv5_merge_rt_msgs"))
+         (rt3 "tests/regress/runtime/catch_depth/rt3_errscratch_depth")
+         (adv5 "tests/regress/audit/error_messages/adv5_merge_rt_msgs"))
     (run-checks
       (list
         (list "AIR JIT current and ancestor closure names" (append jit (cons src run-main)) 'eq

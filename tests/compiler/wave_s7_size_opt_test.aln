@@ -439,7 +439,7 @@
            (f1 (chk ok (cat "AArch64 --verify-ir & qemu-aarch64 -O1 == -O2 == -Os == GC64K parity (" o1 ")")
                  (cat o1 " | " o2 " | " os " | " og " | " (at c1 2) (at c2 2) (at cs 2)) fail))
            (n4-e (cat dir "/n4_adt_a64_os"))
-           (cn4 (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" "tests/regress/n/n4_adt_shadow_accessors.aln" "--out-elf" n4-e) ""))
+           (cn4 (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" "tests/regress/n/lowering_and_optimizer/n4_adt_shadow_accessors.aln" "--out-elf" n4-e) ""))
            (rn4 (if (fx= (at cn4 0) 0) (sh/exec-cmd (list qemu n4-e "--call" "main") "") (vec 1 "" (at cn4 2))))
            (f2 (chk (and (fx= (at cn4 0) 0) (fx= (at rn4 0) 0) (equal (s/trim (at rn4 1)) "(t t 11 22 t 9)"))
                  "AArch64 -Os qemu-aarch64 n4_adt_shadow_accessors prints (t t 11 22 t 9)"

@@ -2,7 +2,7 @@
 ;;; tests/compiler/avx2_v4f64_test.aln -- x86-64 AVX2 dual-width f64 loop gate: -O2 f64 maps, SLP loops (single-latch
 ;;; and 4x source-unrolled two-latch, 1..4 stored vectors) and their div / sqrt trees gain a 256-bit `(vec f64 4)` arm
 ;;; selected on the startup AVX2 flag beside the 128-bit arm, exiting through vzeroupper. The corpus of
-;;; tests/regress/codegen/slp_f64_avx2_v4_ieee_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, with the 256-bit arm
+;;; tests/regress/codegen/vectorization/slp_f64_avx2_v4_ieee_bits.aln prints the same line at x86-64 -O1 / -O2 / GC64K, with the 256-bit arm
 ;;; disabled (ALIEN_NO_AVX2=1, every SSE2 fallback), under alien-eval and at AArch64 -O1 / -O2 (qemu-aarch64; AArch64
 ;;; and wasm32 compile only the 128-bit arm); alien-ir-verify accepts its AIR and MIR; its AIR-L holds one `lv-avx2`
 ;;; select and one `v.zeroupper` per dual-width kernel and none for the 2-lane-only ones; its -O2 disassembly shows
@@ -258,7 +258,7 @@
          (qemu (sh/find-qemu-aarch64))
          (od (sh/which "objdump"))
          (src (join-path work "corpus.aln"))
-         (_w (write-file src (cat (read-file "tests/regress/codegen/slp_f64_avx2_v4_ieee_bits.aln") "\n(print (main))\n")))
+         (_w (write-file src (cat (read-file "tests/regress/codegen/vectorization/slp_f64_avx2_v4_ieee_bits.aln") "\n(print (main))\n")))
          (r-o1 (build-and-run alien src (join-path work "c_o1") (list "-O1") nil))
          (base (cdr r-o1))
          (f-o1 (ck (and (car r-o1) (s/contains base " 0)")) "x86-64 -O1 baseline (0 mismatching lanes)" base))

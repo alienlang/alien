@@ -4,7 +4,7 @@
 ;;   1. `MicroIntChecked.aln` `loop-chk__fx` AIR-L folds `(* x 48271)`, `(+ ... 12345)`, and `(+ i 1)`
 ;;      to plain `l.mul`/`l.add` with zero `l.mul.ovf`/`l.add.ovf` or cold `rt_mul2`/`rt_add2` for those sites.
 ;;   2. `MicroIntChecked.aln` compiles cleanly under `--verify-ir` for both `x86-64-linux` and `aarch64-linux`.
-;;   3. `tests/regress/codegen/dom_prop_ovf_range_fold.aln` compiles and passes at `-O2` (including dynamic bignum boundaries).
+;;   3. `tests/regress/codegen/scalar_lowering_and_ir_checks/dom_prop_ovf_range_fold.aln` compiles and passes at `-O2` (including dynamic bignum boundaries).
 
 (import mt_test_helpers :only (run-rc-combined))
 
@@ -57,7 +57,7 @@
          (no-12345-slow (fx< (string-find fn-fx "(h.const (i 12345))" 0) 0))
          (c-x64 (run-rc-combined (list "build/alien" "--target" "x86-64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-x64)))
          (c-a64 (run-rc-combined (list "build/alien" "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" mic "--out-obj" obj-a64)))
-         (c-reg (run-rc-combined (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/codegen/dom_prop_ovf_range_fold.aln" "--out-elf" bin-reg)))
+         (c-reg (run-rc-combined (list "build/alien" "-O2" "--verify-ir" "--file" "tests/regress/codegen/scalar_lowering_and_ir_checks/dom_prop_ovf_range_fold.aln" "--out-elf" bin-reg)))
          (r-reg (if (fx= (car c-reg) 0) (run-rc-combined (list bin-reg)) (cons 1 "")))
          (_ (rm-files tmp-fs))
          (rc (fx+ (assert-ok (fx= (car air-r) 0) "emit-air-l on MicroIntChecked failed")

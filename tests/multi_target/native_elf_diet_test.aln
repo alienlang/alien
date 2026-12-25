@@ -419,8 +419,8 @@
 ;; hot `catch-return`, tail `and`/`or` vs non-tail cold `and`/`or`, and empty-bodied `case`.
 (def- check-o2-fmt-lut-sel ((repo str) (alien str) (tdir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((nm-bin (or (sh/which "nm") (sh/which "llvm-nm")))
-         (cold-src (sh/path-join repo "tests/regress/runtime/rt_o2_cold_fmt_iso.aln"))
-         (hot-src (sh/path-join repo "tests/regress/runtime/rt_o2_veclit_fmt_sel.aln"))
+         (cold-src (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_cold_fmt_iso.aln"))
+         (hot-src (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_veclit_fmt_sel.aln"))
          (catch-hot-src (sh/path-join tdir "catch_hot_fmt.aln"))
          (_w (write-file catch-hot-src
                (cat "(def- walk-hot ((n i64)) -> i64\n"
@@ -461,8 +461,8 @@
                      "      0\n"
                      "      (fx+ (len (str (fx* n 100000000))) (walk-case-empty (fx- n 1))))))\n"
                      "(def main () (walk-case-empty 3))\n")))
-         (cold-want (s/trim (read-file (sh/path-join repo "tests/regress/runtime/rt_o2_cold_fmt_iso.expected"))))
-         (hot-want (s/trim (read-file (sh/path-join repo "tests/regress/runtime/rt_o2_veclit_fmt_sel.expected")))))
+         (cold-want (s/trim (read-file (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_cold_fmt_iso.expected"))))
+         (hot-want (s/trim (read-file (sh/path-join repo "tests/regress/runtime/strings_maps_and_bigints/rt_o2_veclit_fmt_sel.expected")))))
     (->> fail
       (check-o2-fmt-sym-one alien nm-bin tdir "o2_cold_fmt_iso" cold-src nil cold-want)
       (check-o2-fmt-sym-one alien nm-bin tdir "o2_veclit_fmt_sel" hot-src t hot-want)

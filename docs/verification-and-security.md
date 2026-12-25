@@ -1460,7 +1460,7 @@ promotion into `.github/workflows/multi-target.yml`).
     over abstract 16-lane specification models (`simd16_eq_mask_exact`, `simd16_msb_mask_exact`;
     `u8-vec-eq16-mask` and `u8-vec-msb16-mask` are trusted compiler/runtime SIMD16 primitives covered
     empirically across targets by
-    [`tests/regress/codegen/u8_vec_mask16_simd.aln`](../tests/regress/codegen/u8_vec_mask16_simd.aln), not
+    [`tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_mask16_simd.aln`](../tests/regress/codegen/bytes_strings_and_u8_vectors/u8_vec_mask16_simd.aln), not
     extracted backend lowering proofs), packed `(h2, step)` probing (`h2s_pack_roundtrip_and_inc`),
     triangular probe bijection (`triangular_probe_bijection`), load-factor/MAX-CAP rehash growth invariants
     (`load_factor_leaves_empty`, `rehash_cap_leaves_growth`), control-header and interleaved KV/value arena

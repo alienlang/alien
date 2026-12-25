@@ -722,7 +722,7 @@
   (let* ((bin (cat wd "/lv_wide_a64"))
          (_c (nf-ok "hosted aarch64-linux -O2 -g compile lv_avx2_wide_map_bits"
                (list alien "--target" "aarch64-linux" "-O2" "-g" "--file"
-                     "tests/regress/codegen/lv_avx2_wide_map_bits.aln" "--bin" bin)))
+                     "tests/regress/codegen/vectorization/lv_avx2_wide_map_bits.aln" "--bin" bin)))
          (b (read-file bin))
          (shoff (rd-u64 b 40)) (shnum (rd-u16 b 60)) (shstr (rd-u16 b 62))
          (sho (rd-u64 b (fx+ (fx+ shoff (fx* shstr 64)) 24)))
