@@ -38,8 +38,8 @@
   (struct Acc (code Wb) (fix Wb) (labs Wb) (nlab i64) (regs (list i64)) (hnds (list i64)) (nreg i64))
 
   ;; Compile state: byte offset, first error, type stack and height, slot height and maximum, frames (innermost first),
-  ;; the frame index (outermost first; entries at or above nctrl are stale) for O(log n) label lookup, and accumulator.
-  (struct Cs (p i64) (err str) (vals (list i64)) (nvals i64) (slots i64) (maxs i64) (ctrls (list Ctrl)) (cidx (pvec Ctrl))
+  ;; lazy frame index (nil until nctrl >= 2; outermost first, entries >= nctrl stale) for O(log n) label lookup, and accumulator.
+  (struct Cs (p i64) (err str) (vals (list i64)) (nvals i64) (slots i64) (maxs i64) (ctrls (list Ctrl)) (cidx (? (pvec Ctrl)))
     (nctrl i64) (acc Acc))
 
   ;; Records the first error, tagged with the current byte offset.
@@ -121,15 +121,18 @@
       (make-cs (cs-p cs) (cs-err cs) (_cu/drop-n (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height f))) (ctrl-height f)
         (ctrl-sh f) (cs-maxs cs) (cons (ctrl-with-unreach f t) (cdr (cs-ctrls cs))) (cs-cidx cs) (cs-nctrl cs) (cs-acc cs))))
 
-  ;; Control frame at label depth d (from the index, so its unreachable flag may be stale), or nil when out of range.
+  ;; Control frame at label depth d (d=0 directly from ctrls, deeper via lazy pvec index), or nil when out of range.
   (def- frame-at ((cs Cs) (d i64)) -> (? Ctrl)
     (let ((n (cs-nctrl cs)))
-      (if (and (fx>= d 0) (fx< d n)) (pvec-ref (cs-cidx cs) (fx- (fx- n 1) d)) nil)))
+      (cond
+        ((or (fx< d 0) (fx>= d n)) nil)
+        ((fx= d 0) (car (cs-ctrls cs)))
+        (t (let ((ix (cs-cidx cs))) (if (null ix) nil (pvec-ref ix (fx- (fx- n 1) d))))))))
 
-  ;; Pushes frame f on the frame list and the index (overwriting a stale index entry when there is one).
+  ;; Pushes frame f on the frame list and lazily allocates/updates the pvec label index only once depth >= 2.
   (def- cs-push-frame ((cs Cs) (f Ctrl)) -> Cs
-    (let ((n (cs-nctrl cs))
-          (ix (cs-cidx cs)))
+    (let* ((n (cs-nctrl cs)) (ix0 (cs-cidx cs))
+           (ix (if (null ix0) (pvec-push (pvec-empty) (car (cs-ctrls cs))) ix0)))
       (make-cs (cs-p cs) (cs-err cs) (cs-vals cs) (cs-nvals cs) (cs-slots cs) (cs-maxs cs) (cons f (cs-ctrls cs))
         (if (fx< n (pvec-len ix)) (pvec-set ix n f) (pvec-push ix f)) (fx+ n 1) (cs-acc cs))))
 
@@ -260,7 +263,7 @@
           (s (fx+ (ctrl-sh f) extra)))
       (pushvs (make-cs (cs-p cs) (cs-err cs) (_cu/drop-n (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height f))) (ctrl-height f) s
                 (if (fx> s (cs-maxs cs)) s (cs-maxs cs)) (cons nf (cdr (cs-ctrls cs)))
-                (pvec-set (cs-cidx cs) (fx- (cs-nctrl cs) 1) nf) (cs-nctrl cs) (cs-acc cs))
+                (let ((ix (cs-cidx cs))) (if (null ix) nil (pvec-set ix (fx- (cs-nctrl cs) 1) nf))) (cs-nctrl cs) (cs-acc cs))
               ts)))
 
   ;; Emits a branch from the current slot height to frame f, whose label operands occupy keep slots.
@@ -846,6 +849,12 @@
        (c-loop ,fx cs2# (cs-p cs2#) (cs-vals cs2#) (cs-nvals cs2#) (cs-slots cs2#) (cs-maxs cs2#)
          (wb-ws wb2#) (fx- (wb-n wb2#) (wb-base wb2#)) (cs-lh cs2#))))
 
+  ;; Finalizes a validated 0- or 1-result function body directly from c-loop (skips c-cold/c-end/pop-results/emit3).
+  (def- c-fn-end ((cs Cs) (p1 i64) (maxs i64) (ws (list i64)) (wn i64) (nres i64) (nls i64)) -> Cs
+    (let* ((ac (cs-acc cs)) (wb (acc-code ac))
+           (wb1 (make-wb (cons nls (cons nres (cons 10 ws))) (fx+ (fx+ (wb-base wb) wn) 3) (wb-chunks wb) (wb-base wb))))
+      (make-cs p1 "" nil 0 0 maxs nil (cs-cidx cs) 0 (acc-with-code ac wb1))))
+
   ;; Strictly self-tail-recursive unpacked compilation loop (O(1) Wasm32 stack!):
   ;; eliminates Cs/Acc/Wb heap allocations across all hot local/const/num/mem/nop/drop/br_if-loop ops.
   (def- c-loop ((fx Fx) (cs Cs) (p i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64)
@@ -932,6 +941,11 @@
               (let ((ns (fx+ slots 2)))
                 (c-loop fx cs (fx+ p1 8) (cons 124 vals) (fx+ nv 1) ns (if (fx> ns maxs) ns maxs)
                   (cons (bytes-u32-at s (fx+ p1 4)) (cons (bytes-u32-at s p1) (cons 66 ws))) (fx+ wn 3) lh)))
+             ((and hot (fx= op 11) (fx= (cs-nctrl cs) 1) (fx<= wn 1020)
+                   (let ((rs (fx-results fx)))
+                     (or (and (null rs) (fx= nv 0))
+                         (and (pairp rs) (null (cdr rs)) (fx= nv 1) (or (fx= (car vals) (car rs)) (fx= (car vals) 0))))))
+              (c-fn-end cs p1 maxs ws wn (fx-nres fx) (fx-nls fx)))
              (t (c-cold-go! fx cs p vals nv slots maxs ws wn p1 op))))))))
 
   ;; Reads local declarations as runs after the parameter runs: merges adjacent identical-type runs so homogeneous
@@ -972,50 +986,36 @@
   ;; Per-function compile result: entry pc, parameter slots, local slots, frame need and result slots.
   (struct FInfo (entry i64) (nps i64) (nls i64) (need i64) (nrs i64) (rfirst i64) (rcount i64))
 
+  ;; Error return helper for compile-func (avoids allocating a dummy FInfo on the happy path).
+  (def- cf-err ((ac Acc) (msg str)) -> (values FInfo Acc str) (values (make-finfo 0 0 0 0 0 0 0) ac msg))
+
   ;; Validates and compiles one function body; returns the info and the accumulator, or an error.
   (def- compile-func ((mv Mv) (f i64) (ac Acc)) -> (values FInfo Acc str)
-    (let* ((s (mv-bytes mv))
-           (ci (fx- f (mv-nfimp mv)))
-           (cstart (at (mv-cstarts mv) ci))
-           (end (at (mv-cends mv) ci))
-           (ti (at (mv-ftypes mv) f))
-           (params (at (mv-tparams mv) ti))
-           (results (at (mv-tresults mv) ti))
-           (none (make-finfo 0 0 0 0 0 0 0)))
-      (bind ((k i64) (q i64)) (rd-u32 s cstart end)
-        (let ((np (tl-len params 0))
-              (maxl (mv-max-locals mv)))
-          (cond
-            ((fx< q 0) (values none ac (rd-err q "local declaration count" cstart)))
-            ((fx> np maxl) (values none ac "wasm: malformed: too many locals"))
-            (t
-             (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64))
-                   (param-runs params 0 0 nil nil nil)
-               (bind ((rs (list i64)) (ts (list i64)) (os (list i64)) (total i64) (nls i64) (q2 i64))
-                 (read-locals s q end k np2 pslots maxl (mv-mvp mv) prs pts pos)
-                 (cond
-                   ((fx= q2 -13) (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-                   ((fx< q2 0)
-                    (values none ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
-                   ((and (mv-mvp mv) (has-v128 params))
-                    (values none ac "wasm: invalid: v128 requires the SIMD extension"))
-                   (t
-                    (let* ((fx (make-fx s end mv (rev-i64-vec rs) (rev-i64-vec ts)
-                                 (rev-i64-vec os) total nls results (tl-slots results 0)))
-                           (entry (acc-pc ac))
-                           (rfirst (acc-nreg ac))
-                           (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
-                           (cs0 (make-cs q2 "" nil 0 0 0 (list fr) (pvec-push (pvec-empty) fr) 1 ac))
-                           (wb0 (acc-code ac))
-                           (cs (c-loop fx cs0 q2 nil 0 0 0 (wb-ws wb0) (fx- (wb-n wb0) (wb-base wb0)) 0)))
-                      (cond
-                        ((cerr-p cs) (values none ac (cs-err cs)))
-                        ((not (fx= (cs-p cs) end))
-                         (values none ac (cat "wasm: malformed: section size mismatch (operators after function end, offset "
-                                           (str (cs-p cs)) ")")))
-                        (t (values (make-finfo entry (tl-slots params 0) nls (fx+ (fx+ nls 2) (cs-maxs cs))
-                                     (fx-nres fx) rfirst (fx- (acc-nreg (cs-acc cs)) rfirst))
-                                   (cs-acc cs) ""))))))))))))))
+    (let* ((s (mv-bytes mv)) (ci (fx- f (mv-nfimp mv))) (cstart (at (mv-cstarts mv) ci)) (end (at (mv-cends mv) ci))
+           (ti (at (mv-ftypes mv) f)) (params (at (mv-tparams mv) ti)) (results (at (mv-tresults mv) ti)))
+      (bind ((k i64) (q i64)) (if (and (fx< cstart end) (fx= (byte s cstart) 0)) (values 0 (fx+ cstart 1)) (rd-u32 s cstart end))
+        (let ((maxl (mv-max-locals mv)))
+          (if (fx< q 0) (cf-err ac (rd-err q "local declaration count" cstart))
+            (bind ((prs (list i64)) (pts (list i64)) (pos (list i64)) (np2 i64) (pslots i64)) (param-runs params 0 0 nil nil nil)
+              (if (fx> np2 maxl) (cf-err ac "wasm: malformed: too many locals")
+                (bind ((rs (list i64)) (ts (list i64)) (os (list i64)) (total i64) (nls i64) (q2 i64))
+                      (if (fx= k 0) (values prs pts pos np2 pslots q)
+                        (read-locals s q end k np2 pslots maxl (mv-mvp mv) prs pts pos))
+                  (cond
+                    ((fx= q2 -13) (cf-err ac "wasm: invalid: v128 requires the SIMD extension"))
+                    ((fx< q2 0) (cf-err ac (if (fx= q2 -6) "wasm: malformed: too many locals" (rd-err q2 "local declaration" q))))
+                    ((and (mv-mvp mv) (has-v128 params)) (cf-err ac "wasm: invalid: v128 requires the SIMD extension"))
+                    (t
+                     (let* ((fx (make-fx s end mv (rev-i64-vec rs) (rev-i64-vec ts) (rev-i64-vec os) total nls results (tl-slots results 0)))
+                            (entry (acc-pc ac)) (rfirst (acc-nreg ac)) (fr (make-ctrl 7 nil results 0 nil t 0 -1 -1 -1 -1 -1))
+                            (cs0 (make-cs q2 "" nil 0 0 0 (list fr) nil 1 ac)) (wb0 (acc-code ac))
+                            (cs (c-loop fx cs0 q2 nil 0 0 0 (wb-ws wb0) (fx- (wb-n wb0) (wb-base wb0)) 0)))
+                       (cond
+                         ((cerr-p cs) (cf-err ac (cs-err cs)))
+                         ((not (fx= (cs-p cs) end))
+                          (cf-err ac (cat "wasm: malformed: section size mismatch (operators after function end, offset " (str (cs-p cs)) ")")))
+                         (t (values (make-finfo entry pslots nls (fx+ (fx+ nls 2) (cs-maxs cs)) (fx-nres fx) rfirst
+                                      (fx- (acc-nreg (cs-acc cs)) rfirst)) (cs-acc cs) ""))))))))))))))
 
   ;; Four little-endian u32 words at p (a v128 immediate).
   (def- rd-v128 ((s str) (p i64) (end i64)) -> (values i64 i64 i64 i64 i64)
@@ -1214,23 +1214,24 @@
 
   ;; Builds exception region/handler/boundary tables and packs final i32-vec code + 19-vector WComp payload (skips 14 empty vectors when nreg==0).
   (def- finish-module-raw ((mv Mv) (infos (list FInfo)) (ac Acc) (canon i64-vec) (ftypes i64-vec)
-                           (nf i64) (ngslots i64) (hid i64)) -> (values str i32-vec (vec i64-vec) i64 i64 (map i64 i64) bool)
+                           (nf i64) (ngslots i64) (hid i64) (z0 i64-vec)) -> (values str i32-vec (vec i64-vec) i64 i64 (map i64 i64) bool)
     (let* (((code0 !i32-vec) (wb-vec (acc-code ac) 1))
            ((code1 !i32-vec)
             (if (fx= (wb-n (acc-fix ac)) 0)
               code0
               (patch-code code0 (fill-labs (i32-vec-make (fx+ (acc-nlab ac) 1) -1) (acc-labs ac)) (acc-fix ac))))
-           (nreg (acc-nreg ac))
-           (fcan (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf)))
+           (nreg (acc-nreg ac)))
       (bind ((code i32-vec) (needs-fp bool)) (fuse-code code1 0 (wb-n (acc-code ac)) nil)
         (if (fx= nreg 0)
-          (let ((z0 (i64-vec-make 0 0))
-                (zf (i64-vec-make nf 0)))
+          (let* ((zf (i64-vec-make nf 0))
+                 (fcan (if (and (fx= nf 1) (fx= (i64-vec-ref canon (i64-vec-ref ftypes 0)) 0)) zf
+                         (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf))))
             (values "" code
               (vec (func-frames mv infos) (func-vec mv infos 4) fcan
                 zf zf z0 z0 z0 z0 z0 z0 z0 z0 z0 (mv-gslot mv) (mv-tagslots mv) zf zf z0)
               ngslots hid (map) needs-fp))
-          (let* ((regs (reverse (acc-regs ac)))
+          (let* ((fcan (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf))
+                 (regs (reverse (acc-regs ac)))
                  (hs (reverse (acc-hnds ac)))
                  (hcount (handler-counts (i64-vec-make (fx+ nreg 1) 0) hs))
                  (hfirst (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0))
@@ -1257,21 +1258,15 @@
                            (nfimp i64) (gvts (list i64)) (gmuts (list i64)) (tags i64-vec)
                            (nmems i64) (ntables i64) (ndatas i64) (datacount i64)
                            (cstarts i64-vec) (cends i64-vec)) -> (values str i32-vec (vec i64-vec) i64 i64 (map i64 i64) bool)
-    (let* ((nf (len ftypes))
-           (ntags (len tags))
-           (tagsl (if (fx= ntags 0) nil (tag-slot-list tparams tags 0 nil)))
-           (hid (if (fx= ntags 0) 1 (fx+ 1 (_cu/list-max tagsl 0))))
-           (z0 (i64-vec-make 0 0))
+    (let* ((nf (len ftypes)) (ntags (len tags)) (tagsl (if (fx= ntags 0) nil (tag-slot-list tparams tags 0 nil)))
+           (hid (if (fx= ntags 0) 1 (fx+ 1 (_cu/list-max tagsl 0)))) (z0 (i64-vec-make 0 0)) (ewb (make-wb nil 0 nil 0))
            (mv (make-mv bytes tparams tresults canon ftypes nfimp tags cstarts cends max-locals max-br-table mvp
                  (len tparams) nf (if (null gvts) z0 (i64-vec-from-list gvts))
                  (if (null gmuts) z0 (i64-vec-from-list gmuts))
                  (if (null gvts) z0 (i64-vec-from-list (slot-offsets gvts 0 nil)))
-                 nmems ntables ntags ndatas (fx>= datacount 0)
-                 hid (if (fx= ntags 0) z0 (i64-vec-from-list tagsl)))))
-      (bind ((infos (list FInfo)) (ac Acc) (e str))
-            (compile-funcs mv nfimp nf (make-acc (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) (make-wb nil 0 nil 0) 0 nil nil 0) nil)
-        (if (fx> (len e) 0)
-          (values e (i32-vec-make 0 0) (vec) 0 0 (map) nil)
-          (finish-module-raw mv infos ac canon ftypes nf (if (null gvts) 0 (tl-slots gvts 0)) hid)))))
+                 nmems ntables ntags ndatas (fx>= datacount 0) hid (if (fx= ntags 0) z0 (i64-vec-from-list tagsl)))))
+      (bind ((infos (list FInfo)) (ac Acc) (e str)) (compile-funcs mv nfimp nf (make-acc ewb ewb ewb 0 nil nil 0) nil)
+        (if (fx> (len e) 0) (values e (i32-vec-make 0 0) (vec) 0 0 (map) nil)
+          (finish-module-raw mv infos ac canon ftypes nf (if (null gvts) 0 (tl-slots gvts 0)) hid z0)))))
 
 )

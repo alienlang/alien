@@ -472,21 +472,15 @@
       (dm-end dm p end "data")
       (dm-read dm ((fl i64) (q i64)) (rd-u32 s p end) "data segment flags" p
         (cond
-          ((wasmconfig-mvp cfg)
-           (if (fx= fl 0)
-             (bind ((nq i64) (dm1 Dm)) (dec-data-off s q end 0 0 dm)
-               (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1)))
-             (dm-fail dm (cat "wasm: invalid: unknown memory " (str fl) " (data segment at offset " (str p) ")"))))
           ((fx= fl 0)
-           (bind ((nq i64) (dm1 Dm)) (dec-data-off s q end 0 0 dm)
-             (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
+           (bind ((nq i64) (dm1 Dm)) (dec-data-off s q end 0 0 dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
+          ((wasmconfig-mvp cfg)
+           (dm-fail dm (cat "wasm: invalid: unknown memory " (str fl) " (data segment at offset " (str p) ")")))
           ((fx= fl 1)
-           (bind ((nq i64) (dm1 Dm)) (dec-data-bytes s q end 1 0 -1 dm)
-             (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
+           (bind ((nq i64) (dm1 Dm)) (dec-data-bytes s q end 1 0 -1 dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1))))
           ((fx= fl 2)
            (dm-read dm ((mi i64) (q2 i64)) (rd-u32 s q end) "data memory index" q
-             (bind ((nq i64) (dm1 Dm)) (dec-data-off s q2 end 0 mi dm)
-               (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1)))))
+             (bind ((nq i64) (dm1 Dm)) (dec-data-off s q2 end 0 mi dm) (if (fx< nq 0) dm1 (dec-datas s cfg nq end (fx- k 1) dm1)))))
           (t (dm-fail dm (cat "wasm: malformed: malformed data segment kind " (str fl) " at offset " (str p))))))))
 
   ;; Decodes offset expression and payload of an active data segment, returning (next-pos, updated-dm).
@@ -877,10 +871,22 @@
   (defmacro mem-at (pc st sp mem fuel)
     `(let* ((pc# (fx- -2 ,pc)) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
        (run st# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
-  ;; Exits store-active mode back to run-hot at pc >= 0 via direct self-tail-call (O(1) Wasm32 stack on all targets!).
+  ;; Single bridge from switch-default exits of store-active mode into run-hot (eliminates switch->entry edges so
+  ;; pwf threads writable proofs on BOTH st & mem in run, while keeping all if-guarded exits as compact 1-line tailcalls!).
+  (def- run-hot-bridge ((st !i32-vec) (px Px) (code i32-vec) (pc i64) (sp i64) (fp i64)
+                        (mem &i32-vec) (msz i64) (fuel i64) (depth i64)) -> !i32-vec
+    (run-hot st code (px-frames32 px) (px-tab0 px) pc sp fp mem
+      (fxor (if (fx< msz 0) 0 (fx+ msz 1)) (fxshl (fx- (px-maxdepth px) depth) 30)) fuel))
+
+  ;; Compact exit from if-guarded store-active failures back to run-hot at pc >= 0 (strict O(1) Wasm32 stack!).
   (defmacro mem-to-hot (pc st sp mem fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
        (run st# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
+  ;; Switch-default exit from store-active mode via run-hot-bridge (0 switch->entry edge -> unlocks pwf on run!).
+  (defmacro mem-sw-to-hot (pc st sp mem fuel)
+    `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st0# !i32-vec) ,st)
+            ((st1# !i32-vec) (run-hot-bridge st0# ,(sym "px") code pc# sp# fp mem# msz fl# depth)))
+       (run st1# ,(sym "px") code -1 sp# fp mem# msz fl# depth)))
   ;; Continues after a scalar store in store-active mode (hot-mem-step!/hot-mem-ext!), exiting directly on ops 240, 244, 246..251, 253..254.
   (defmacro store-at (pc sp mem fuel)
     `(let* ((pc0# ,pc) (nx# (cref code pc0#))
@@ -1191,12 +1197,9 @@
     (if (fx< pc -1)
       (if (fx<= fuel 0)
         (trap st mem msz fuel "wasm: out of fuel")
-        (hot-mem-step! code st mem msz (fx- -2 pc) sp fp (fx- fuel 1) mem-at mem-to-hot))
+        (hot-mem-step! code st mem msz (fx- -2 pc) sp fp (fx- fuel 1) mem-at mem-to-hot mem-sw-to-hot))
       (let* ((maxd (px-maxdepth px))
-             ((st1 !i32-vec)
-              (if (fx< pc 0) st
-                (run-hot st code (px-frames32 px) (px-tab0 px) pc sp fp mem
-                  (fxor (if (fx< msz 0) 0 (fx+ msz 1)) (fxshl (fx- maxd depth) 30)) fuel)))
+             ((st1 !i32-vec) (if (fx< pc 0) st (run-hot-bridge st px code pc sp fp mem msz fuel depth)))
              (m (fx- (i32-vec-len st1) 8))
              (ec1 (sref-s st1 (fx+ m 7))) (dl1 (sref-s st1 (fx+ m 6)))
              (fl1 (meta-fuel st1 m)) (fp1 (sref-s st1 (fx+ m 3)))

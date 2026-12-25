@@ -99,21 +99,14 @@
       (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
         (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 lim la lb)))))
 
-  ;; Return the maximum of two fixnums.
-  (def- fx-max ((a i64) (b i64)) -> i64
-    (if (fx> a b) a b))
-
   ;; Largest non-negative 61-bit fixnum: every counter, clock, seq and wire integer is bounded by it.
-  (def crdt-fx-cap () -> i64
-    1152921504606846975)
+  (def crdt-fx-cap () -> i64 1152921504606846975)
 
   ;; Maximum number of concurrent MV-Register entries admitted from the wire (bounds quadratic merge work).
-  (def crdt-mv-max-entries () -> i64
-    1024)
+  (def crdt-mv-max-entries () -> i64 1024)
 
   ;; Maximum total vector-clock components across all entries of one wire MV-Register (bounds O(N^2 * K) DoS).
-  (def- crdt-mv-max-vc-entries () -> i64
-    65536)
+  (def- crdt-mv-max-vc-entries () -> i64 65536)
 
   ;; Saturating addition of two non-negative fixnums, clamped at crdt-fx-cap instead of wrapping negative.
   (def- sat-add ((a i64) (b i64)) -> i64
@@ -211,68 +204,43 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Create an empty positive-negative counter with value 0.
-  (def pncounter-new () -> PNCounter
-    (make-pncounter (gcounter-new) (gcounter-new)))
-
+  (def pncounter-new () -> PNCounter (make-pncounter (gcounter-new) (gcounter-new)))
   ;; Increment replica's positive counter by delta (non-positive deltas are ignored).
   (def pncounter-inc ((pn PNCounter) (replica str) (delta i64)) -> PNCounter
     (make-pncounter (gcounter-inc (pncounter-pos pn) replica delta) (pncounter-neg pn)))
-
   ;; Increment replica's negative counter by delta (non-positive deltas are ignored).
   (def pncounter-dec ((pn PNCounter) (replica str) (delta i64)) -> PNCounter
     (make-pncounter (pncounter-pos pn) (gcounter-inc (pncounter-neg pn) replica delta)))
-
   ;; Return the signed net value (pos - neg) of a PN-Counter.
   (def pncounter-value ((pn PNCounter)) -> i64
     (fx- (gcounter-value (pncounter-pos pn)) (gcounter-value (pncounter-neg pn))))
-
   ;; Semilattice join of two PN-Counters by merging pos and neg G-Counters independently.
   (def pncounter-merge ((a PNCounter) (b PNCounter)) -> PNCounter
-    (make-pncounter
-      (gcounter-merge (pncounter-pos a) (pncounter-pos b))
-      (gcounter-merge (pncounter-neg a) (pncounter-neg b))))
+    (make-pncounter (gcounter-merge (pncounter-pos a) (pncounter-pos b)) (gcounter-merge (pncounter-neg a) (pncounter-neg b))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. LWW-Register (Last-Write-Wins Register)
   ;; ---------------------------------------------------------------------------
 
   ;; Create a new LWW-Register with initial value, timestamp, and replica id.
-  (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister
-    (make-lwwregister val ts replica))
-
+  (def lww-new ((val str) (ts i64) (replica str)) -> LWWRegister (make-lwwregister val ts replica))
   ;; Strict total order on LWWRegister: (ts, replica, val) lexicographically (single scan on equal replica!).
   (def- lww-lt ((a LWWRegister) (b LWWRegister)) -> bool
-    (let ((ta (lwwregister-ts a))
-          (tb (lwwregister-ts b)))
-      (cond
-        ((fx< ta tb) t)
-        ((fx> ta tb) nil)
-        (t
-         (let ((ra (lwwregister-replica a))
-               (rb (lwwregister-replica b)))
-           (if (or (eq ra rb) (equal ra rb))
-             (str-lt (lwwregister-val a) (lwwregister-val b))
-             (str-lt ra rb)))))))
-
+    (let ((ta (lwwregister-ts a)) (tb (lwwregister-ts b)))
+      (cond ((fx< ta tb) t) ((fx> ta tb) nil)
+            (t (let ((ra (lwwregister-replica a)) (rb (lwwregister-replica b)))
+                 (if (or (eq ra rb) (equal ra rb)) (str-lt (lwwregister-val a) (lwwregister-val b)) (str-lt ra rb)))))))
   ;; Semilattice join of two LWW-Registers using deterministic (ts, replica, val) ordering.
-  (def lww-merge ((a LWWRegister) (b LWWRegister)) -> LWWRegister
-    (if (lww-lt a b) b a))
-
+  (def lww-merge ((a LWWRegister) (b LWWRegister)) -> LWWRegister (if (lww-lt a b) b a))
   ;; Monotonically update an LWW-Register by merging with a candidate (val, ts, replica) write.
   (def lww-set ((reg LWWRegister) (val str) (ts i64) (replica str)) -> LWWRegister
     (lww-merge reg (make-lwwregister val ts replica)))
-
   ;; Read the current string value stored in an LWW-Register.
-  (def lww-get ((reg LWWRegister)) -> str
-    (lwwregister-val reg))
-
+  (def lww-get ((reg LWWRegister)) -> str (lwwregister-val reg))
   ;; Read the winning timestamp stored in an LWW-Register.
-  (def lww-ts ((reg LWWRegister)) -> i64
-    (lwwregister-ts reg))
-
+  (def lww-ts ((reg LWWRegister)) -> i64 (lwwregister-ts reg))
   ;; Read the winning replica id stored in an LWW-Register.
-  (def lww-replica ((reg LWWRegister)) -> str
-    (lwwregister-replica reg))
+  (def lww-replica ((reg LWWRegister)) -> str (lwwregister-replica reg))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. OR-Set (Observed-Remove Add-Wins Set)
@@ -538,6 +506,36 @@
       ((null (cdr runs)) (car runs))
       (t (msort-prep-all (msort-prep-pass runs nil)))))
 
+  ;; Single-pass MVPrep builder verifying strict descending (asc=nil) or ascending (asc=t) key order + max-sum.
+  ;; Returns (values ok asc-list max-sum); falls back cleanly to merge-sort on unsorted or duplicate inputs.
+  (def- prep-ordered ((xs (list MVEntry)) (asc bool) (prev (? str)) (ms i64) (acc (list MVPrep)))
+      -> (values bool (list MVPrep) i64)
+    (if (null xs)
+      (values t (if asc (rev-append-prep acc nil) acc) ms)
+      (let* ((p (prep-mventry (car xs))) (k (mvprep-key p))
+             (ord (or (null prev) (if asc (str-lt prev k) (str-lt k prev)))))
+        (if (not ord) (values nil nil 0)
+          (let ((s (mvprep-sum p)))
+            (prep-ordered (cdr xs) asc k (if (fx> s ms) s ms) (cons p acc)))))))
+
+  ;; Linear merge + deduplication + max-sum over two strictly ascending MVPrep lists (0 merge-sort passes!).
+  (def- merge-dedup-prep ((a (list MVPrep)) (b (list MVPrep)) (ms i64) (acc (list MVPrep)))
+      -> (values (list MVPrep) i64)
+    (cond
+      ((and (null a) (null b)) (values (rev-append-prep acc nil) ms))
+      ((null a)
+       (let ((p (car b))) (merge-dedup-prep a (cdr b) (if (fx> (mvprep-sum p) ms) (mvprep-sum p) ms) (cons p acc))))
+      ((null b)
+       (let ((p (car a))) (merge-dedup-prep (cdr a) b (if (fx> (mvprep-sum p) ms) (mvprep-sum p) ms) (cons p acc))))
+      (t
+       (let* ((pa (car a)) (pb (car b)) (ka (mvprep-key pa)) (kb (mvprep-key pb)) (eqk (equal ka kb))
+              (ltb (and (not eqk) (str-lt kb ka))) (p (if ltb pb pa)) (s (mvprep-sum p)))
+         (merge-dedup-prep (if ltb a (cdr a)) (if (or eqk ltb) (cdr b) b) (if (fx> s ms) s ms) (cons p acc))))))
+
+  ;; Finalize deduplicated sorted MVPrep list with max-sum into canonical maximal antichain.
+  (def- mv-finish-uniq ((uniq (list MVPrep)) (ms i64)) -> (list MVEntry)
+    (rev-append-mv (filter-maximal-prep uniq uniq (if (fx< ms (crdt-fx-cap)) ms -1) nil) nil))
+
   ;; Deduplicate adjacent equal precomputed keys in a sorted MVPrep list and track max positive VC sum in one pass.
   (def- dedup-sorted-prep ((xs (list MVPrep)) (prev-key (? str)) (max-sum i64) (acc (list MVPrep)))
       -> (values (list MVPrep) i64)
@@ -587,15 +585,17 @@
     (let ((b (mventry-vc hi)))
       (all-vc-lt-loop xs b (vc-pos-count b))))
 
+  ;; Order and deduplicate two concurrent MVEntry items by canonical key (deduplicates 4 identical fallback sites).
+  (def- mv-pair-ord ((e0 MVEntry) (e1 MVEntry)) -> (list MVEntry)
+    (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
+      (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1)))))
+
   ;; Canonical MV entry set: 0-alloc 1-entry-VC fast path + single-pass dominance check on 2-entry sets, else sort+dedup+max.
   (def- mv-normalize ((xs (list MVEntry))) -> (list MVEntry)
     (cond
       ((or (null xs) (null (cdr xs))) xs)
       ((null (cddr xs))
-       (let* ((e0 (car xs))
-              (e1 (cadr xs))
-              (vc0 (mventry-vc e0))
-              (vc1 (mventry-vc e1)))
+       (let* ((e0 (car xs)) (e1 (cadr xs)) (vc0 (mventry-vc e0)) (vc1 (mventry-vc e1)))
          (cond
            ((eq e0 e1) (list e0))
            ((eq vc0 vc1)
@@ -603,8 +603,7 @@
               (cond
                 ((or (eq v0 v1) (equal v0 v1)) (list e0))
                 ((fx= (len v0) (len v1)) (if (str-lt v1 v0) (list e1 e0) (list e0 e1)))
-                (t (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
-                     (if (str-lt p1 p0) (list e1 e0) (list e0 e1)))))))
+                (t (mv-pair-ord e0 e1)))))
            ((and (fx= (len vc0) 1) (fx= (len vc1) 1))
             (let* ((k0 (map-fold pick-i64-key "" vc0)) (v0 (get-or vc0 k0 0))
                    (k1 (map-fold pick-i64-key "" vc1)) (v1 (get-or vc1 k1 0)))
@@ -614,29 +613,23 @@
                    ((and (fx< v0 v1) (fx> v1 0)) (list e1))
                    ((and (fx< v1 v0) (fx> v0 0)) (list e0))
                    ((and (fx= v0 v1) (equal (mventry-val e0) (mventry-val e1))) (list e0))
-                   (t
-                    (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
-                      (if (str-lt p1 p0) (list e1 e0) (list e0 e1))))))
+                   (t (mv-pair-ord e0 e1))))
                 ((and (fx<= v0 0) (fx> v1 0)) (list e1))
                 ((and (fx<= v1 0) (fx> v0 0)) (list e0))
                 ((and (fx> v0 0) (fx> v1 0) (fx= (len k0) (len k1)) (fx= (dec-digits v0) (dec-digits v1)))
                  (if (str-lt k1 k0) (list e1 e0) (list e0 e1)))
-                (t
-                 (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
-                   (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
+                (t (mv-pair-ord e0 e1)))))
            ((vc-strictly-lt-lazy vc0 vc1) (list e1))
            ((vc-strictly-lt-lazy vc1 vc0) (list e0))
-           (t
-            (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
-              (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
+           (t (mv-pair-ord e0 e1)))))
       (t
-       (let ((sorted (msort-prep-all (msort-prep-init xs nil))))
-         (bind ((uniq (list MVPrep)) (max-sum i64)) (dedup-sorted-prep sorted nil 0 nil)
-           (let* ((dom-lim (if (fx< max-sum (crdt-fx-cap)) max-sum -1))
-                  (maxed (filter-maximal-prep uniq uniq dom-lim nil)))
-             (rev-append-mv maxed nil)))))))
+       (bind ((ok bool) (uniq (list MVPrep)) (max-sum i64)) (prep-ordered xs nil nil 0 nil)
+         (if ok
+           (mv-finish-uniq uniq max-sum)
+           (let ((sorted (msort-prep-all (msort-prep-init xs nil))))
+             (bind ((u2 (list MVPrep)) (ms2 i64)) (dedup-sorted-prep sorted nil 0 nil) (mv-finish-uniq u2 ms2))))))))
 
-  ;; Semilattice join of two MV-Registers: empty/eq/1x1/singleton causal-overwrite fast paths, else canonical maximal antichain.
+  ;; Semilattice join of two MV-Registers: empty/eq/1x1/singleton/linear-sorted-merge fast paths, else canonical maximal antichain.
   (def mvreg-merge ((a MVRegister) (b MVRegister)) -> MVRegister
     (let ((ea (mvregister-entries a)) (eb (mvregister-entries b)))
       (cond
@@ -645,7 +638,13 @@
         ((and (null (cdr ea)) (null (cdr eb))) (make-mvregister (mv-normalize (list (car ea) (car eb)))))
         ((and (null (cdr eb)) (all-vc-lt-entry ea (car eb))) b)
         ((and (null (cdr ea)) (all-vc-lt-entry eb (car ea))) a)
-        (t (make-mvregister (mv-normalize (append-mventries ea eb)))))))
+        (t
+         (bind ((oka bool) (pa (list MVPrep)) (_sa i64)) (prep-ordered ea t nil 0 nil)
+           (bind ((okb bool) (pb (list MVPrep)) (_sb i64)) (if oka (prep-ordered eb t nil 0 nil) (values nil nil 0))
+             (if (and oka okb)
+               (bind ((uniq (list MVPrep)) (ms i64)) (merge-dedup-prep pa pb 0 nil)
+                 (make-mvregister (mv-finish-uniq uniq ms)))
+               (make-mvregister (mv-normalize (append-mventries ea eb))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. Pure Wire Serialization & Deserialization (Single-!strbuf & Zero-Box)
