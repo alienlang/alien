@@ -40,7 +40,7 @@
 ;; Pure event reducer handling theme switches, filter chips, counter, toggles, input, and tabs.
 (def update ((s State) (ev Event))
   (let* ((m (State-m s)) (hid (ev-handler-id ev)) (note (State-note s))
-         (hap (vec (make-effect 4 "light"))))
+         (hap (vec (make-effect 3 "light"))))
     (case hid
       (1 (cons (make-State (vec-set m 0 (if (= (vec-get m 0) 1) 0 1)) note) hap))
       (2 (cons (make-State (vec-set m 1 0) note) hap))

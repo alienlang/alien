@@ -26,7 +26,7 @@ typedef void (^AMNativeEffectCompleteBlock)(int32_t status, NSString *detail);
 typedef void (^AMNativeEffectHandlerBlock)(uint32_t effectId, NSString *serviceId, NSString *body,
                                            AMNativeEffectCompleteBlock complete);
 
-/* Normative T*R*S transform builder (ALIEN-UI-DESIGN §2.2.B). */
+/* Normative T*R*S transform builder. */
 CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t rotQ4, int32_t scaleQ8);
 
 @interface AMUIKitViewController : UIViewController
@@ -60,7 +60,7 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t r
 - (int)hotReloadReplayTapeWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
 #endif
 - (UIScrollView *)primaryScrollView;
-/* Wave 12A: 120 Hz CADisplayLink-driven interruptible physics & hero engine (am_anim). */
+/* 120 Hz CADisplayLink-driven interruptible physics & hero engine (am_anim). */
 - (AmAnimHandle)startSpringForNodeId:(uint32_t)nodeId propKind:(uint8_t)propKind valueFormat:(uint8_t)valueFormat
                                 from:(double)pos velocity:(double)vel to:(double)target
                            stiffness:(double)stiffness damping:(double)damping;
@@ -75,13 +75,13 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4, int32_t r
 - (void)registerNativeEffectService:(NSString *)serviceId handler:(AMNativeEffectHandlerBlock)handler;
 - (void)registerStandardNativeEffects;
 - (void)dispatchCommittedEffects;
-/* Wave 3 (§A.5.1, §A.5.4) HTTPS image & Universal Link allowlists + ingress. */
+/* HTTPS image & Universal Link allowlists + ingress. */
 - (void)setAllowedImageHosts:(NSArray<NSString *> *)hosts;
 - (void)setAllowedDeepLinkHosts:(NSArray<NSString *> *)hosts;
 - (BOOL)handleDeepLinkURL:(NSURL *)url;
-/* Wave 13B: multi-chunk AMBS v2 host transport (main-thread only). */
+/* Multi-chunk AMBS v2 host transport (main-thread only). */
 - (int)applyAmbsChunk:(NSData *)chunk;
-/* Wave 14C: variable-height LazyList, sticky headers & gesture reducers (main-thread only). */
+/* Variable-height LazyList, sticky headers & gesture reducers (main-thread only). */
 - (int)varlistInitCount:(uint32_t)count defaultHeightQ4:(int32_t)defaultHeightQ4;
 - (int)varlistSetHeightAtIndex:(uint32_t)idx heightQ4:(int32_t)heightQ4 anchorIndex:(uint32_t)anchorIdx
                      scrollYQ4:(int64_t)oldScrollQ4 viewportHQ4:(int64_t)viewportHQ4

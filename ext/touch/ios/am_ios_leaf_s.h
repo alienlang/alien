@@ -1,6 +1,5 @@
-/* Private internal prototypes for Typed Alien-S leaves: `lib/touch/am_ios_leaf_s.aln` (am_ios_s_*, used by
- * am_ios_reconciler.c) and `ext/touch/ios/am_uikit_leaf_s.aln` (am_uikit_s_*, --allow-fp-simd, used by
- * AMUIKitHost.m). Never export from shared/framework binaries. */
+/* Hidden prototypes: `lib/touch/am_ios_leaf_s.aln` (am_ios_s_*, for am_ios_reconciler.c) and
+ * `ext/touch/ios/am_uikit_leaf_s.aln` (am_uikit_s_*, --allow-fp-simd, for AMUIKitHost.m). */
 #ifndef AM_IOS_LEAF_S_H
 #define AM_IOS_LEAF_S_H
 #include <stdint.h>
@@ -74,8 +73,9 @@ int64_t am_uikit_s_photo_key(const uint8_t *k_base, int64_t k_len);
 int64_t am_uikit_s_ui_enum(int64_t sel, int64_t x);
 int64_t am_uikit_s_text_rev(int64_t text_rev, int64_t local_rev, int64_t len);
 int64_t am_uikit_s_a11y_role(const uint8_t *s_base, int64_t s_len);
-int64_t am_uikit_s_element(int64_t kind, int64_t mask, int64_t children, int64_t has_interactive_child,
+int64_t am_uikit_s_element(int64_t kind, int64_t mask, int64_t children, int64_t nested,
                            int64_t semantic, int64_t bindings);
+int64_t am_uikit_s_host_label(int64_t hosted, int64_t labelled, int64_t renamed);
 int64_t am_uikit_s_a11y_traits(int64_t cur, int64_t mask, int64_t hdr, int64_t sel, int64_t mode);
 int64_t am_uikit_s_deep_link(const uint8_t *r_base, int64_t r_len);
 int64_t am_uikit_s_deep_route(const uint8_t *r_base, int64_t r_len, const uint8_t *h_base, int64_t h_len);

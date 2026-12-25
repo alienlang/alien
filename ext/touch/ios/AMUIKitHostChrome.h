@@ -1,7 +1,7 @@
 /* AMUIKitHostChrome.h -- SF Symbols, image cache, semantic chrome & frame helpers.
  * Internal implementation fragment included only by AMUIKitHost.m. */
 
-/* AMUIKitNode.chromeBits layout produced by the Typed Alien-S am_uikit_s_chrome_bits leaf. */
+/* AMUIKitNode.chromeBits layout produced by the am_uikit_s_chrome_bits leaf. */
 enum { AMC_ID_MASK = 0xFF, AMC_OWNS_BG = 0x100, AMC_OWNS_BORDER = 0x200, AMC_TINTED = 0x400,
        AMC_NO_CLIP = 0x800, AMC_TAP_POP = 0x1000 };
 /* Role ids: chrome:root, chrome:nav, chrome:tabbar, chrome:glass_pill, chrome:tab_active, chrome:chip,
@@ -37,7 +37,7 @@ static NSDictionary<NSAttributedStringKey, id> *measureAttrsFor(AMUIKitViewContr
 static void applyFont(AMUIKitViewController *vc, AMUIKitNode *n) {
   UIFont *f = measureAttrsFor(vc, 0, PS_VAL(n, AM_PROP_FONT_WEIGHT),
                               PS_VAL(n, AM_PROP_FONT_SIZE_Q4))[NSFontAttributeName];
-  int64_t s = am_uikit_s_view_slot(n.kind, 0, 3); /* Typed Alien-S: 1 button title label, 2 label, 3 text field */
+  int64_t s = am_uikit_s_view_slot(n.kind, 0, 3); /* 1 button title label, 2 label, 3 text field */
   UIView *tv = s == 1 ? ((UIButton *)n.view).titleLabel : s ? n.view : nil;
   if (tv && ((NSObject<AMTextStyle> *)tv).font != f)
     ((NSObject<AMTextStyle> *)tv).font = f;
@@ -53,13 +53,13 @@ static NSCache<NSString *, UIImage *> *photoAssetCache(void) {
   return cache;
 }
 
-/* Template SF Symbol of an AlienTouch `icon:` name via the Typed Alien-S am_uikit_s_sf_symbol AM_SF_TAB (20 / 68 pt
+/* Template SF Symbol of an AlienTouch `icon:` name via the am_uikit_s_sf_symbol AM_SF_TAB (20 / 68 pt
  * burst, Semibold `.fill` else Medium; unknown names pass through, over-long or unencodable ones resolve to nil),
  * cached under "sf:<symbol>:<pt>:<weight>" in a main-thread cache disjoint from photoAssetCache() bundle asset IDs. */
 static UIImage *sfTemplate(NSString *icon, BOOL burst) {
   static NSCache<NSString *, UIImage *> *sfCache = nil;
   if (!sfCache) sfCache = newCache(64, nil);
-  NSData *d = [icon dataUsingEncoding:NSUTF8StringEncoding];
+  NSData *d = utf8(icon);
   uint8_t kb[160];
   int64_t r = d ? am_uikit_s_sf_symbol(d.bytes, (int64_t)d.length, burst ? 1 : 0, kb, (int64_t)sizeof kb) : -1;
   NSString *key = r > 0 ? [[NSString alloc] initWithBytes:kb length:(NSUInteger)(r & 255) encoding:NSUTF8StringEncoding]
@@ -77,7 +77,7 @@ static UIImage *sfTemplate(NSString *icon, BOOL burst) {
   return tmpl;
 }
 
-/* photoAssetCache() insert costed by the Typed Alien-S decoded-bitmap size (w * h * scale^2 * 4 B, >= 1). */
+/* photoAssetCache() insert costed by the decoded-bitmap size (w * h * scale^2 * 4 B, >= 1). */
 static void cachePhoto(UIImage *img, NSString *key) {
   int64_t cost = am_uikit_s_img_cost(img.size.width, img.size.height, img.scale);
   [photoAssetCache() setObject:img forKey:key cost:(NSUInteger)cost];
@@ -95,13 +95,12 @@ static NSString *bundledPhotoPath(NSString *key) {
              ?: [[NSBundle mainBundle] pathForResource:key ofType:@"png"];
 }
 
-/* Pre-decode upcoming bundled photo_NNN assets off the main thread on image transitions/cache misses
- * so 120 Hz LazyList scroll turns hit warm decoded bitmaps in photoAssetCache(). Coalesces repeated
- * calls for the same base index and remembers only missing bundle keys so evicted valid photos can
- * always be re-prefetched cleanly. */
+/* Pre-decode upcoming bundled photo_NNN assets off main on image transitions and cache misses, so LazyList
+ * scroll turns hit decoded bitmaps. Coalesces a repeated base index and remembers only missing bundle keys,
+ * so an evicted photo is prefetched again. */
 static void prefetchBundledPhotoSiblings(NSString *assetId) {
-  if (assetId.length < 7 || assetId.length > 15 || ![assetId hasPrefix:@"photo_"]) return; /* O(1), 0 alloc */
-  NSData *ad = [assetId dataUsingEncoding:NSUTF8StringEncoding];
+  if (assetId.length < 7 || assetId.length > 15 || ![assetId hasPrefix:@"photo_"]) return;
+  NSData *ad = utf8(assetId);
   int64_t pk = am_uikit_s_photo_key(ad.bytes, (int64_t)ad.length); /* photo_<1..9 digits> */
   if (pk < 0) return;
   NSInteger baseIdx = (NSInteger)(pk & 0xFFFFFFFF);
@@ -109,14 +108,14 @@ static void prefetchBundledPhotoSiblings(NSString *assetId) {
   if (baseIdx == lastPrefetchedBase) return;
   lastPrefetchedBase = baseIdx;
   static NSMutableSet<NSString *> *missingKeys = nil;
-  static dispatch_queue_t q = nil; /* main thread only, like lastPrefetchedBase; missingKeys lives on q */
+  static dispatch_queue_t q = nil; /* main thread only; q owns missingKeys */
   if (!q)
     q = dispatch_queue_create("com.alien.touch.photo_prefetch",
                               dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
   dispatch_async(q, ^{
     if (!missingKeys) missingKeys = [NSMutableSet setWithCapacity:16];
     for (int64_t off = 1; off <= 3; ++off) {
-      uint8_t kb[24]; /* Typed Alien-S: photo_<base + off>, keeping the zero-padded digit count of assetId */
+      uint8_t kb[24]; /* photo_<base + off>, keeping the zero-padded digit count of assetId */
       int64_t kl = am_uikit_s_photo_next(pk, off, kb, (int64_t)sizeof(kb));
       NSString *key = kl > 0 ? [[NSString alloc] initWithBytes:kb length:(NSUInteger)kl encoding:NSASCIIStringEncoding]
                              : nil;
@@ -163,7 +162,7 @@ static BOOL restoreNodeColor(AMUIKitNode *n) {
   return setNodeFg(n, PS_HAS(n, AM_PROP_FG_RGBA) ? n.fgColor : UIColor.labelColor, 2) != 0;
 }
 
-/* Tints (c) or restores v's subview tree; Typed Alien-S step: 1 title, 2 tint, 3 text, 4 restore | 8 skip subtree.
+/* Tints (c) or restores v's subview tree; step: 1 title, 2 tint, 3 text, 4 restore | 8 skip subtree.
  * Only a tint of a view outside nested tinted chrome reads the UIView class. */
 static void walkDescendantColors(AMUIKitViewController *vc, UIView *v, UIColor *c, BOOL restore) {
   for (UIView *sub in v.subviews) {
@@ -201,7 +200,7 @@ static void syncChromeLayout(AMUIKitViewController *vc, AMUIKitNode *n) {
     return;
   CGRect b = n.view.bounds;
   UIEdgeInsets sa = vc.viewIfLoaded ? vc.view.safeAreaInsets : UIEdgeInsetsZero;
-  /* Typed Alien-S: nav grows under the safe top; tabbar is an iOS 26 Liquid Glass floating capsule when tall
+  /* Nav grows under the safe top; tabbar is an iOS 26 Liquid Glass floating capsule when tall
    * enough (3), else full safe-bottom chrome; 3 and a glass pill (4) round and clip the blur to radius io[4]. */
   double io[7] = {b.origin.x, b.origin.y, b.size.width, b.size.height, sa.top, sa.bottom, n.view.layer.cornerRadius};
   int64_t cf = am_uikit_s_chrome_frame_v2(CHROME_ID(n), io);
@@ -225,7 +224,7 @@ static UIColor *chromeColor(int64_t code, double alpha) {
   return alpha < 1.0 ? [c colorWithAlphaComponent:alpha] : c;
 }
 
-/* Typed Alien-S semantic style of n's chrome role (dark picks the card variant): blur views are created once,
+/* Semantic style of n's chrome role (dark picks the card variant): blur views are created once,
  * tinted roles recolor their own subtree and blur-backed roles resync their layout last. */
 static void applyChromeStyle(AMUIKitViewController *vc, AMUIKitNode *n, BOOL dark) {
   double s[7];
@@ -332,12 +331,12 @@ static void applyChromeRole(AMUIKitViewController *vc, AMUIKitNode *n, NSString 
     ((UIImageView *)n.view).image = sfTemplate(@"heart.fill", YES); /* 68 pt Semibold template */
 }
 
-/* Normative bounds + center frame application (NEVER view.frame, ALIEN-UI-DESIGN §2.2.B). */
+/* Frames are applied as bounds + center, never view.frame. */
 static void applyFrame(AMUIKitViewController *vc, AMUIKitNode *n) {
   CGRect f = n.layoutFrame;
   UIScrollView *body = n.presentationContent;
   BOOL presented = body && n.view.superview == body;
-  /* Typed Alien-S: g = {bounds w, h, center x, y, body extent w, h}; presented roots shift up by the Q4 safe top. */
+  /* g = {bounds w, h, center x, y, body extent w, h}; presented roots shift up by the Q4 safe top. */
   double g[6] = {f.origin.x, f.origin.y, f.size.width, f.size.height, presented ? vc.view.safeAreaInsets.top : 0.0};
   (void)am_uikit_s_frame_geom(g);
   CGRect targetBounds = CGRectMake(0, 0, g[0], g[1]);
