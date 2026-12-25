@@ -224,7 +224,8 @@ theorem ssh_packet_framing_rejects_oversize (buf : List Int) (pos end_v bs ml ma
              show (decide (max_pkt > ssh_checked_max_cap_typed)) = false by
                simp only [decide_eq_false_iff_not]; omega,
              show Not (end_v - pos < 5) by omega, h_over]
-  exact meta_fail_rc_new (-3) (by omega)
+  -- `rw`, not `exact`: a changed bound or code then fails at once instead of timing out in unification
+  rw [meta_fail_rc_new (-3) (by omega)]
 
 /-- Universal RFC 4253 s6 / RFC 5647 binary packet length/alignment soundness:
     if `packet_length < 12` or `pkt_aligned packet_length block_size (FLAG-ETM-AEAD) = false`,
@@ -257,7 +258,7 @@ theorem ssh_packet_framing_rejects_bad_len_or_align (buf : List Int) (pos end_v 
              show Not (end_v - pos < 5) by omega,
              show Not (ssh_checked_read_u32_be_typed buf pos > max_pkt) by omega]
   rw [dite_eq_left hcond]
-  exact meta_fail_rc_new (-6) (by omega)
+  rw [meta_fail_rc_new (-6) (by omega)]
 
 /-- Universal RFC 5647 / OpenSSH `FLAG-ETM-AEAD` (bit 4 = `16`) binary packet alignment
     characterization: when `FLAG-ETM-AEAD` is set, the 4-byte length is AAD so `pkt_len % bs = 0`

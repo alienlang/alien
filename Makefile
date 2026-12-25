@@ -3098,7 +3098,7 @@ verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/ali
 TLS13_CHECKED_LEAN_FILES := bench/verify/tls13_checked/Tls13CheckedExtracted.lean bench/verify/tls13_checked/Tls13CheckedProof.lean
 TLS13_MUTANT_JOBS ?= 12
 
-# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 84 real-production mutants).
+# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 103 real-production mutants).
 verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3275,7 +3275,7 @@ verify-uri-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 7468 PEM armor & non-malleable RFC 4648 Base64 codec Lean 4.36.0 files (93-root mechanical alien-lean extraction + PEM proofs; referenced by verify-pem-checked).
 PEM_CHECKED_LEAN_FILES := bench/verify/pem_checked/PemCheckedExtracted.lean bench/verify/pem_checked/PemCheckedProof.lean
 
-# Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 93-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 83 real-production mutants).
+# Verify lib/pem_checked Lean 4.36.0 proofs (zero-drift 93-root extraction + universal Base64 bijection/non-malleable trailing-bit/label-match/allowlist/flags/reused-meta/61-bit/cap-monotonicity/error-unchanged theorems + concrete witnesses + 90 real-production mutants).
 PEM_MUTANT_JOBS ?= 16
 verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3297,7 +3297,7 @@ verify-pem-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 5280 X.509 v3 DER certificate anti-CVE codec Lean 4.36.0 files (125-root mechanical alien-lean extraction + X.509 proofs; referenced by verify-x509-checked).
 X509_CHECKED_LEAN_FILES := bench/verify/x509_checked/X509CheckedExtracted.lean bench/verify/x509_checked/X509CheckedProof.lean
 
-# Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 125-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 102 real-production mutants).
+# Verify lib/x509_checked Lean 4.36.0 proofs (zero-drift 125-root extraction + universal DER non-malleability/no-constructed-primitives/reserved-0x0F/schema-less-DER-primitives-T61-diacritic-BMP-Universal-ENUMERATED-REL-OID-Numeric/alg-substitution/strict-Name-RDN-SET-order-UTF8/version-gating/serial-20B/validity-calendar/canonical-KeyUsage-bits-0..8/pathLen-keyCertSign/4-validated-critical-exts/deep-DER-SAN-CVE-2009-2408/61-bit theorems + concrete witnesses + 105 real-production mutants).
 X509_MUTANT_JOBS ?= 16
 verify-x509-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3363,7 +3363,7 @@ verify-multipart-checked: build/alien-compiler build/alien build/alien-lean buil
 # Checked RFC 4251/4253/4252/5656/8332/8709 SSHv2 anti-CVE codec Lean 4.36.0 files (103-root mechanical alien-lean extraction + SSHv2 proofs; referenced by verify-ssh-checked).
 SSH_CHECKED_LEAN_FILES := bench/verify/ssh_checked/SshCheckedExtracted.lean bench/verify/ssh_checked/SshCheckedProof.lean
 
-# Verify lib/ssh_checked Lean 4.36.0 proofs (zero-drift 103-root extraction + universal banner/packet/ETM-AEAD/Terrapin strict-KEX/KEXINIT none-downgrade/pubkey/sig/canonical-mpint/61-bit/error-unchanged theorems + concrete witnesses + 106/106 real-production mutants).
+# Verify lib/ssh_checked Lean 4.36.0 proofs (zero-drift 103-root extraction + universal banner/packet/ETM-AEAD/Terrapin strict-KEX/KEXINIT none-downgrade/pubkey/sig/canonical-mpint/61-bit/error-unchanged theorems + concrete witnesses + 109/109 real-production mutants).
 SSH_MUTANT_JOBS ?= 16
 verify-ssh-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

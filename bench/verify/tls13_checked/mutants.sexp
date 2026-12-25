@@ -171,4 +171,50 @@
       "((or (< rlen 1) (> rlen 16640)) -4)" "((or (< rlen 1) (> rlen 16640)) -3)")
     ("T84_err_ku_len_code" "tls13_validate_key_update_err_exact"
       "(def- validate-key-update ((buf u8-vec) (bpos i64) (bend i64)) -> i64\n    (if (not (= (- bend bpos) 1))\n      -4"
-      "(def- validate-key-update ((buf u8-vec) (bpos i64) (bend i64)) -> i64\n    (if (not (= (- bend bpos) 1))\n      -5"))))
+      "(def- validate-key-update ((buf u8-vec) (bpos i64) (bend i64)) -> i64\n    (if (not (= (- bend bpos) 1))\n      -5")
+    ("T85_seen_make_one_extra_word" "tls13_seen_make_empty" "(i64-vec-make 2187 0))" "(i64-vec-make 2188 0))")
+    ("T86_bitset_set_skips_65535" "tls13_bitset_groups_exact"
+      "(if (and (>= key 0) (<= key 65535) (>= base 1) (>= (i64-vec-len st) 2187))\n      (let* ((w"
+      "(if (and (>= key 0) (< key 65535) (>= base 1) (>= (i64-vec-len st) 2187))\n      (let* ((w")
+    ("T87_ccs_accepts_higher_version" "tls13_validate_record_ccs_exact"
+      "((= ctype 20)\n              (cond\n                ((not (= ver 771)) -3)\n                ((not (= rlen 1)) -4)"
+      "((= ctype 20)\n              (cond\n                ((< ver 771) -3)\n                ((not (= rlen 1)) -4)")
+    ("T88_alert_accepts_higher_version" "tls13_validate_record_alert_exact"
+      "((not (= ver 771)) -3)\n                ((not (= rlen 2)) -4)"
+      "((< ver 771) -3)\n                ((not (= rlen 2)) -4)")
+    ("T89_appdata_accepts_higher_version" "tls13_validate_record_limits_exact"
+      "((not (= ver 771)) -3)\n                ((or (< rlen 1) (> rlen 16640)) -4)"
+      "((< ver 771) -3)\n                ((or (< rlen 1) (> rlen 16640)) -4)")
+    ("T90_stream_accepts_empty_span" "tls13_validate_record_stream_sound"
+      "(>= pos end) (> end n))\n        -1\n        (record-stream-loop"
+      "(> pos end) (> end n))\n        -1\n        (record-stream-loop")
+    ("T91_alpn_accepts_empty_list" "tls13_validate_alpn_sound"
+      "(if (or (< llen 1) (not (= (+ (+ dstart 2) llen) dend)))\n            nil\n            (alpn-entries-loop"
+      "(if (or (< llen 0) (not (= (+ (+ dstart 2) llen) dend)))\n            nil\n            (alpn-entries-loop")
+    ("T92_ks_ch_accepts_trailing_bytes" "tls13_validate_key_share_ch_into_sound"
+      "((not (= (+ (+ dstart 2) llen) dend)) (st-set-rc st 0))" "((> (+ (+ dstart 2) llen) dend) (st-set-rc st 0))")
+    ("T93_ext_small_scratch_code" "tls13_validate_extensions_into_sound"
+      "((< (i64-vec-len st) 2187)\n         (st-set-rc st -1))\n        ((= pos end)"
+      "((< (i64-vec-len st) 2187)\n         (st-set-rc st -2))\n        ((= pos end)")
+    ("T94_ext_empty_hrr_accepted" "tls13_validate_extensions_sound"
+      "((= pos end) (if (<= ctx 3) -7 end))\n        (t (tls13-seen-rc"
+      "((= pos end) (if (<= ctx 2) -7 end))\n        (t (tls13-seen-rc")
+    ("T95_ee_vector_skips_length_check" "tls13_validate_encrypted_extensions_into_sound"
+      "((not (= (+ estart elen) bend)) (st-set-rc st -1))" "((> (+ estart elen) bend) (st-set-rc st -1))")
+    ("T96_cert_loop_end_off_by_one" "tls13_cert_entries_loop_into_sound"
+      "((= p end) (st-set-rc st end))" "((= p end) (st-set-rc st (+ end 1)))")
+    ("T97_cert_list_trailing_bytes" "tls13_validate_certificate_into_sound"
+      "(if (not (= (+ lstart llen) bend))" "(if (> (+ lstart llen) bend)")
+    ("T98_hs_wrapper_ignores_end" "tls13_validate_handshake_sound"
+      "(tls13-seen-rc (tls13-validate-handshake-into buf pos end (tls13-seen-make))))"
+      "(tls13-seen-rc (tls13-validate-handshake-into buf pos (u8-vec-len buf) (tls13-seen-make))))")
+    ("T99_enc_hs_len_off_by_one" "tls13_encode_hs_hdr_checked_sound"
+      "(< body-len 0) (> body-len 16777215))\n      (res/Err -1)"
+      "(< body-len 0) (> body-len 16777216))\n      (res/Err -1)")
+    ("T100_enc_sv_sh_tls12" "tls13_encode_supported_versions_sh_checked_roundtrip"
+      "(res/Ok (put-u16be o1 4 772))))" "(res/Ok (put-u16be o1 4 771))))")
+    ("T101_bit60_has_compares_one" "aval_tls13_predicates_and_bit60_bridge"
+      "(not (= (fxand word (fxshl 1 b)) 0)))" "(not (= (fxand word (fxshl 1 b)) 1)))")
+    ("T102_key_update_bad_value_code" "aval_tls13_bounds_and_key_update_bridge" "bend -5))))" "bend -6))))")
+    ("T103_hs_overrun_code_m2" "tls13_validate_handshake_into_compose"
+      "((> bend end) (st-set-rc st -1))" "((> bend end) (st-set-rc st -2))"))))

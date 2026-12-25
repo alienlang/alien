@@ -166,4 +166,22 @@
       "(if (fx= col 60)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)"
       "(if (fx= col 56)\n          (dec4-flat buf tbl (fx+ ni 1) lim d0 (fx+ dp 3) 0)")
     ("P83_enc3_flat_corrupt_lf" "pem_encode_validate_decode_roundtrip_witnesses"
-      "(u8-vec-set-u32 d0 (fx+ dp 4) 10)" "(u8-vec-set-u32 d0 (fx+ dp 4) 13)"))))
+      "(u8-vec-set-u32 d0 (fx+ dp 4) 10)" "(u8-vec-set-u32 d0 (fx+ dp 4) 13)")
+    ("P84_validate_into_begin_line_error_keeps_meta" "pem_validate_into_reused_overwrite_universal"
+      "(meta-fail meta ble)" "meta")
+    ("P85_match_str_first_step_overruns_rem" "pem_match_str_loop_terminates_universal"
+      "(t (match-str-loop buf p s (+ i 1) (- rem 1)))))"
+      "(t (match-str-loop buf p s (+ i 1) (if (= i 0) (+ rem 1000) (- rem 1))))))")
+    ("P86_line64_ok_first_step_overruns_end" "pem_val_line64_ok_terminates_universal"
+      "(val-line64-ok? buf tbl (fx+ i 16) end64))"
+      "(val-line64-ok? buf tbl (fx+ i 16) (if (fx= i 0) (fx+ end64 4096) end64)))")
+    ("P87_lines64_first_line_overruns_lim" "pem_val_lines64_loop_terminates_universal"
+      "(val-lines64-loop buf tbl (fx+ cur 65) lim))"
+      "(val-lines64-loop buf tbl (fx+ cur 65) (if (fx= cur 0) (fx+ lim 65000) lim)))")
+    ("P88_dec4_first_quad_overruns_lim" "pem_dec4_flat_terminates_universal"
+      "(dec4-flat buf tbl ni lim d0" "(dec4-flat buf tbl ni (if (fx= i 0) (fx+ lim 4000) lim) d0")
+    ("P89_copy_str_first_byte_overruns_n" "pem_copy_str_loop_terminates_universal"
+      "(copy-str-loop s (fx+ i 1) n " "(copy-str-loop s (fx+ i 1) (if (fx= i 0) (fx+ n 1000) n) ")
+    ("P90_enc3_first_quad_overruns_fse" "pem_enc3_flat_terminates_universal"
+      "(enc3-flat der alpha (fx+ sp 3) fse d0 (fx+ dp 4) (fx+ col 4))"
+      "(enc3-flat der alpha (fx+ sp 3) (if (fx= sp 0) (fx+ fse 3000) fse) d0 (fx+ dp 4) (fx+ col 4))"))))

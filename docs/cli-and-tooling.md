@@ -267,7 +267,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context
     allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
     `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
-    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 84/84 non-equivalent
+    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 103/103 non-equivalent
     semantic mutants killed) and [`lib/http2_checked.aln`](../lib/http2_checked.aln) (33 roots, 62 public /
     96 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
     24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
@@ -339,7 +339,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     recursive loops (12 extracted `*_spec` + 6 fast-path universal termination proofs) from concrete
     witnesses for all 13 error codes `-1..-13`, RFC 7468 labels/flags, multi-PEM chain stepping, streaming
     byte recovery, full encode/validate/decode round-trips, and SWAR+LUT fast-path edge cases;
-    83/83 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln) (125 roots,
+    90/90 non-equivalent mutants killed) and [`lib/x509_checked.aln`](../lib/x509_checked.aln) (125 roots,
     57 public / 90 total theorems including 19 `*_aval_bridge` theorems, separating universal proofs for DER length, universal-tag (forbidding
     X.680 reserved `0x0F`, constructed universal primitives `0x2C`/`0x25`, and primitive `0x10`/`0x11`), &
     schema-less DER primitive content non-malleability (BOOLEAN `0x00`/`0xFF`, minimal INTEGER & ENUMERATED
@@ -364,7 +364,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     printable ASCII `rfc822Name`/`URI`, CVE-2009-2408 SAN `dNSName` NUL-byte impossibility & `{4, 16}` IP
     lengths) `-15`, 61-bit fixnum range safety, cap monotonicity, and wrapper propagation from concrete
     witnesses for all 15 error codes `-1..-15`, valid v1/v3 CA & leaf certificates across all 16 metadata
-    slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 102/102 non-equivalent
+    slots, duplicate extension OIDs `-11`, and checked DER builder round-trips; 105/105 non-equivalent
     mutants killed).
   - `verify-cose-checked` and `verify-multipart-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
@@ -405,7 +405,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     non-minimal `mpint` rejection, and error-unchanged destination safety + packet alignment + string-size
     bounds on checked encoders from concrete witnesses for banner smuggling, strict-KEX, KEXINIT,
     Ed25519/ECDSA-P256 keys & signatures, weak RSA-1024/legacy `ssh-rsa` rejection, and checked encoder
-    round-trips; 106/106 non-equivalent mutants killed) and [`lib/elf_checked.aln`](../lib/elf_checked.aln)
+    round-trips; 109/109 non-equivalent mutants killed) and [`lib/elf_checked.aln`](../lib/elf_checked.aln)
     (82 roots, 101 public / 201 total theorems,
     including 12 `*_aval_bridge` theorems, separating universal proofs for `flags` bounds, metadata
     stale-slot clearing, `u64` 61-bit fixnum overflow safety, exact power-of-2 alignment & `p_align`
