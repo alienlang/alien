@@ -6,6 +6,7 @@
 ;;; reference matmuls, SQNR/cosine/error calibration metrics, and signed-int8 byte packing.
 
 (module ml.quant_ptq
+  (import internal_util :only (u64->fx))
   (import ml.num :as num)
   (import ml.math_pure :as mp)
   (export QuantWeightPC make-quantweightpc quantweightpc-p
@@ -163,36 +164,47 @@
            (mn (f64- 0.0 (row-min-simd v s e (f64- 0.0 acc)))))
       (if (f64> mx mn) mx mn)))
 
-  ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization into scratch f64-vec tmp[0..k) (exact on finite v).
+  ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization storing shifted (qi + 1.5*2^52 + 128) in tmp[0..k) (0-ULP exact).
   (def- quant-row-rne-f64 ((v f64-vec) (base i64) (j i64) (k i64) (scale f64) (tmp !f64-vec)) -> !f64-vec
     (if (fx>= j k) tmp
       (let* ((q (f64/ (f64-vec-ref v (fx+ base j)) scale))
              (q0 (if (f64< q -127.0) -127.0 q))
-             (qc (if (f64> q0 127.0) 127.0 q0))
-             (qi (f64- (f64+ qc 6755399441055744.0) 6755399441055744.0)))
-        (quant-row-rne-f64 v base (fx+ j 1) k scale (f64-vec-set tmp j qi)))))
+             (qc (if (f64> q0 127.0) 127.0 q0)))
+        (quant-row-rne-f64 v base (fx+ j 1) k scale (f64-vec-set tmp j (f64+ qc 6755399441055872.0))))))
 
-  ;; Converts pre-rounded integral f64 values in tmp[0..k) into qdata[base..base+k) (4x unrolled).
+  ;; Extracts exact signed int8 in [-127, 127] from shifted (qi + 1.5*2^52 + 128) into qdata[base..base+k) (4x, zero f64->int, PWF-clean!).
   (def- f64v-to-i64v ((tmp &f64-vec) (base i64) (j i64) (k i64) (qdata !i64-vec)) -> !i64-vec
     (cond
       ((fx<= (fx+ j 4) k)
        (let* ((p (fx+ base j))
-              ((q1 !i64-vec) (i64-vec-set qdata p (f64->int (f64-vec-ref tmp j))))
-              ((q2 !i64-vec) (i64-vec-set q1 (fx+ p 1) (f64->int (f64-vec-ref tmp (fx+ j 1)))))
-              ((q3 !i64-vec) (i64-vec-set q2 (fx+ p 2) (f64->int (f64-vec-ref tmp (fx+ j 2)))))
-              ((q4 !i64-vec) (i64-vec-set q3 (fx+ p 3) (f64->int (f64-vec-ref tmp (fx+ j 3))))))
-         (f64v-to-i64v tmp base (fx+ j 4) k q4)))
+              (q0 (fx- (u64->fx (u64- (f64->bits (f64-vec-ref tmp j)) 4843621399236968448)) 128))
+              (q1 (fx- (u64->fx (u64- (f64->bits (f64-vec-ref tmp (fx+ j 1))) 4843621399236968448)) 128))
+              (q2 (fx- (u64->fx (u64- (f64->bits (f64-vec-ref tmp (fx+ j 2))) 4843621399236968448)) 128))
+              (q3 (fx- (u64->fx (u64- (f64->bits (f64-vec-ref tmp (fx+ j 3))) 4843621399236968448)) 128))
+              ((d1 !i64-vec) (i64-vec-set qdata p q0))
+              ((d2 !i64-vec) (i64-vec-set d1 (fx+ p 1) q1))
+              ((d3 !i64-vec) (i64-vec-set d2 (fx+ p 2) q2)))
+         (f64v-to-i64v tmp base (fx+ j 4) k (i64-vec-set d3 (fx+ p 3) q3))))
       ((fx< j k)
-       (f64v-to-i64v tmp base (fx+ j 1) k (i64-vec-set qdata (fx+ base j) (f64->int (f64-vec-ref tmp j)))))
+       (f64v-to-i64v tmp base (fx+ j 1) k
+         (i64-vec-set qdata (fx+ base j) (fx- (u64->fx (u64- (f64->bits (f64-vec-ref tmp j)) 4843621399236968448)) 128))))
       (t qdata)))
 
-  ;; Dequantizes row elements qdata[base..base+k) into out using scale.
+  ;; 4x-unrolled row dequantization qdata[base..base+k) * scale into out (0 ULP).
   (def- dequant-row-loop ((qdata i64-vec) (base i64) (j i64) (k i64) (scale f64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= j k)
-      out
-      (let* ((idx (fx+ base j))
-             (val (f64* (f64 (i64-vec-ref qdata idx)) scale)))
-        (dequant-row-loop qdata base (fx+ j 1) k scale (f64-vec-set out idx val)))))
+    (cond
+      ((fx<= (fx+ j 4) k)
+       (let* ((idx (fx+ base j))
+              (v0 (f64* (f64 (i64-vec-ref qdata idx)) scale))
+              (v1 (f64* (f64 (i64-vec-ref qdata (fx+ idx 1))) scale))
+              (v2 (f64* (f64 (i64-vec-ref qdata (fx+ idx 2))) scale))
+              (v3 (f64* (f64 (i64-vec-ref qdata (fx+ idx 3))) scale))
+              ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx v0) (fx+ idx 1) v1) (fx+ idx 2) v2) (fx+ idx 3) v3)))
+         (dequant-row-loop qdata base (fx+ j 4) k scale o1)))
+      ((fx< j k)
+       (let ((idx (fx+ base j)))
+         (dequant-row-loop qdata base (fx+ j 1) k scale (f64-vec-set out idx (f64* (f64 (i64-vec-ref qdata idx)) scale)))))
+      (t out)))
 
   ;; Weight quantization: symmetric per-channel INT8 (absmax and MSE clipping)
 
@@ -788,22 +800,17 @@
         (ptq-r1-axpy1-f64 wt w0 n a0 ob (fx+ c 1)
                           (f64-vec-set out idx (f64+ (f64-vec-ref out idx) (f64* a0 (f64-vec-ref wt (fx+ w0 c)))))))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 safe post-scale (no bias): out[ob+c] *= (a-scale * ws[c]).
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 safe post-scale (no bias / with bias) and bias-add helpers.
   (def- post-f64-safe-nb ((out !f64-vec) (ob i64) (c i64) (n i64) (a-scale f64) (ws f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let ((idx (fx+ ob c)))
-        (post-f64-safe-nb (f64-vec-set out idx (f64* (f64-vec-ref out idx) (f64* a-scale (f64-vec-ref ws c))))
-                          ob (fx+ c 1) n a-scale ws))))
-
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 safe post-scale (with bias): out[ob+c] = out[ob+c] * (a-scale * ws[c]) + bias[c].
+        (post-f64-safe-nb (f64-vec-set out idx (f64* (f64-vec-ref out idx) (f64* a-scale (f64-vec-ref ws c)))) ob (fx+ c 1) n a-scale ws))))
+  ;; Scales out[ob..ob+n) by a-scale * ws[c] and adds bias[c] (overflow-safe path).
   (def- post-f64-safe-b ((out !f64-vec) (ob i64) (c i64) (n i64) (a-scale f64) (ws f64-vec) (bias f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let ((idx (fx+ ob c)))
-        (post-f64-safe-b (f64-vec-set out idx (f64+ (f64* (f64-vec-ref out idx) (f64* a-scale (f64-vec-ref ws c)))
-                                                    (f64-vec-ref bias c)))
-                         ob (fx+ c 1) n a-scale ws bias))))
-
-  ;; Vectorized bias add into !f64-vec out[ob..ob+n).
+        (post-f64-safe-b (f64-vec-set out idx (f64+ (f64* (f64-vec-ref out idx) (f64* a-scale (f64-vec-ref ws c))) (f64-vec-ref bias c))) ob (fx+ c 1) n a-scale ws bias))))
+  ;; Adds bias[c] to out[ob..ob+n) in place.
   (def- add-row-bias-f64 ((out !f64-vec) (ob i64) (c i64) (n i64) (bias f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let ((idx (fx+ ob c)))
@@ -1065,7 +1072,7 @@
   (def- ptq-zero-f64v ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (ptq-zero-f64v (f64-vec-set dst i 0.0) (fx+ i 1) n)))
 
-  ;; Scans row A[ab..ab+k) for top-2 hi/lo extrema and writes meta[ri, bm+ri..5*bm+ri] directly (zero values boxing).
+  ;; Branchless-threshold top-2 hi/lo extrema scan over A[ab..ab+k) with unboxed f64 params (0 BigInt alloc, 0 50%-branch misses!).
   (def- w8a16-find-ext2 ((a f64-vec) (ab i64) (j i64) (k i64)
                          (hm1 f64) (hi1 i64) (hm2 f64) (hi2 i64)
                          (lm1 f64) (li1 i64) (lm2 f64) (li2 i64)
@@ -1079,18 +1086,22 @@
              ((m4 !f64-vec) (f64-vec-set m3 (fx+ (fx* 3 bm) ri) (f64 lidx)))
              ((m5 !f64-vec) (f64-vec-set m4 (fx+ (fxshl bm 2) ri) (f64 hi2))))
         (f64-vec-set m5 (fx+ (fx* 5 bm) ri) (f64 li2)))
-      (let* ((v (f64-vec-ref a (fx+ ab j)))
-             (nv (f64- 0.0 v))
-             (abv (if (f64> v nv) v nv)))
-        (cond
-          ((not (f64< abv 1.0))
-           (cond
-             ((f64> abv hm1) (w8a16-find-ext2 a ab (fx+ j 1) k abv j hm1 hi1 lm1 li1 lm2 li2 ri bm meta))
-             ((f64> abv hm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 abv j lm1 li1 lm2 li2 ri bm meta))
-             (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2 ri bm meta))))
-          ((f64> abv lm1) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 abv j lm1 li1 ri bm meta))
-          ((f64> abv lm2) (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 abv j ri bm meta))
-          (t (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2 ri bm meta))))))
+      (let* ((ab-b (u64-and (f64->bits (f64-vec-ref a (fx+ ab j))) 9223372036854775807))
+             (lo-m (u64- 0 (u64-shr (u64- ab-b 4607182418800017408) 63)))
+             (hb2 (f64->bits hm2))
+             (lb2 (f64->bits lm2))
+             (thr (u64-xor hb2 (u64-and (u64-xor hb2 lb2) lo-m))))
+        (if (u64<= ab-b thr)
+          (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 lm2 li2 ri bm meta)
+          (let ((abv (bits->f64 ab-b)))
+            (cond
+              ((u64= lo-m 0)
+               (if (f64> abv hm1) (w8a16-find-ext2 a ab (fx+ j 1) k abv j hm1 hi1 lm1 li1 lm2 li2 ri bm meta)
+                 (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 abv j lm1 li1 lm2 li2 ri bm meta)))
+              ((f64> abv lm1)
+               (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 abv j lm1 li1 ri bm meta))
+              (t
+               (w8a16-find-ext2 a ab (fx+ j 1) k hm1 hi1 hm2 hi2 lm1 li1 abv j ri bm meta))))))))
 
   ;; Finds column-specific single-band extremum over contiguous non-zero qdata[qb..qb+k), early-exiting on tie with emax.
   (def- w8a16-col-ext1-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
@@ -1130,21 +1141,26 @@
               (match-b (if is-hi (not (f64< abv 1.0)) (f64< abv 1.0))))
          (w8a16-col-ext2-qd a ab qd qb (fx+ j 1) k is-hi bmax (if (and match-b (f64> abv cur)) abv cur))))))
 
-  ;; Recomputes 2-band dot over contiguous qdata[qb..qb+k) using exact column-specific extrema (ch, cl) (0-ULP parity).
-  (def- w8a16-dot2-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
-                       (ch f64) (cl f64) (wsc f64) (ha f64) (la f64)) -> f64
-    (if (fx>= j k)
-      (f64+ (if (f64= ch 0.0) 0.0 (scale-two-f64 ha ch wsc))
-            (if (f64= cl 0.0) 0.0 (scale-two-f64 la cl wsc)))
-      (let ((qv (i64-vec-ref qd (fx+ qb j))))
-        (if (fx= qv 0)
-          (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc ha la)
-          (let* ((av (f64-vec-ref a (fx+ ab j)))
-                 (nv (f64- 0.0 av))
-                 (abv (if (f64> av nv) av nv)))
-            (if (not (f64< abv 1.0))
-              (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc (f64+ ha (f64* (f64/ av ch) (f64 qv))) la)
-              (w8a16-dot2-qd a ab qd qb (fx+ j 1) k ch cl wsc ha (f64+ la (f64* (f64/ av cl) (f64 qv))))))))))
+  ;; Branchless 2x-unrolled single-band dot over qdata[qb..qb+k) (is-hi=1 -> |v|>=1, 0 -> |v|<1; 0 BigInt alloc, 0 branch misses, 0 ULP).
+  (def- w8a16-dot-band-qd ((a f64-vec) (ab i64) (qd i64-vec) (qb i64) (j i64) (k i64)
+                           (denom f64) (is-hi i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ j 2) k)
+       (let* ((q0 (i64-vec-ref qd (fx+ qb j))) (q1 (i64-vec-ref qd (fx+ qb (fx+ j 1))))
+              (b0 (f64->bits (f64-vec-ref a (fx+ ab j)))) (b1 (f64->bits (f64-vec-ref a (fx+ ab (fx+ j 1)))))
+              (lo0 (u64-shr (u64- (u64-and b0 9223372036854775807) 4607182418800017408) 63))
+              (lo1 (u64-shr (u64- (u64-and b1 9223372036854775807) 4607182418800017408) 63))
+              (m0 (u64-and (u64- 0 (u64-xor lo0 is-hi)) (u64- 0 (u64-shr (u64-or q0 (u64- 0 q0)) 63))))
+              (m1 (u64-and (u64- 0 (u64-xor lo1 is-hi)) (u64- 0 (u64-shr (u64-or q1 (u64- 0 q1)) 63))))
+              (t0 (f64* (f64/ (bits->f64 (u64-and b0 m0)) denom) (f64 q0)))
+              (t1 (f64* (f64/ (bits->f64 (u64-and b1 m1)) denom) (f64 q1))))
+         (w8a16-dot-band-qd a ab qd qb (fx+ j 2) k denom is-hi (f64+ (f64+ acc t0) t1))))
+      ((fx< j k)
+       (let* ((q0 (i64-vec-ref qd (fx+ qb j))) (b0 (f64->bits (f64-vec-ref a (fx+ ab j))))
+              (lo0 (u64-shr (u64- (u64-and b0 9223372036854775807) 4607182418800017408) 63))
+              (m0 (u64-and (u64- 0 (u64-xor lo0 is-hi)) (u64- 0 (u64-shr (u64-or q0 (u64- 0 q0)) 63)))))
+         (w8a16-dot-band-qd a ab qd qb (fx+ j 1) k denom is-hi (f64+ acc (f64* (f64/ (bits->f64 (u64-and b0 m0)) denom) (f64 q0))))))
+      (t acc)))
 
   ;; Prescales single active band of A[ab..ab+k) into dst[db..db+k) (vectorized f64 div).
   (def- w8a16-fill-band1 ((a f64-vec) (ab i64) (db i64) (j i64) (k i64) (denom f64) (dst !f64-vec)) -> !f64-vec
@@ -1180,16 +1196,23 @@
              (w8a16-fixup-zero1 a ab qd wt ws bias emax eoff eoff2 emax2 ob (fx+ c 1) n k
                                 (f64-vec-set out (fx+ ob c) v))))))))
 
-  ;; Fixes up rare W8A16 2-band columns where wt[hidx, c] == 0 or wt[lidx, c] == 0 using O(1) 2nd-extremum + contiguous qdata.
+  ;; Fixes up rare W8A16 2-band columns where wt[hidx, c] == 0 or wt[lidx, c] == 0, reusing unchanged band from hraw/lraw!
   (def- w8a16-fixup-zero2 ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any)
+                           (hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64)
                            (hmax f64) (hoff i64) (hoff2 i64) (hmax2 f64)
                            (lmax f64) (loff i64) (loff2 i64) (lmax2 f64)
                            (ob i64) (c i64) (n i64) (k i64) (out !f64-vec)) -> !f64-vec
     (cond
       ((fx>= c n) out)
+      ((and (fx<= (fx+ c 4) n)
+            (or (f64= hmax 0.0) (and (not (f64= (f64-vec-ref wt (fx+ hoff c)) 0.0)) (not (f64= (f64-vec-ref wt (fx+ hoff (fx+ c 1))) 0.0))
+                                     (not (f64= (f64-vec-ref wt (fx+ hoff (fx+ c 2))) 0.0)) (not (f64= (f64-vec-ref wt (fx+ hoff (fx+ c 3))) 0.0))))
+            (or (f64= lmax 0.0) (and (not (f64= (f64-vec-ref wt (fx+ loff c)) 0.0)) (not (f64= (f64-vec-ref wt (fx+ loff (fx+ c 1))) 0.0))
+                                     (not (f64= (f64-vec-ref wt (fx+ loff (fx+ c 2))) 0.0)) (not (f64= (f64-vec-ref wt (fx+ loff (fx+ c 3))) 0.0)))))
+       (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 4) n k out))
       ((and (or (f64= hmax 0.0) (not (f64= (f64-vec-ref wt (fx+ hoff c)) 0.0)))
             (or (f64= lmax 0.0) (not (f64= (f64-vec-ref wt (fx+ loff c)) 0.0))))
-       (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out))
+       (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out))
       (t
        (let* ((qb (fx* c k))
               (ch (cond
@@ -1203,64 +1226,52 @@
                     ((not (f64= (f64-vec-ref wt (fx+ loff2 c)) 0.0)) lmax2)
                     (t (w8a16-col-ext2-qd a ab qd qb 0 k nil lmax 0.0)))))
          (if (and (f64= ch hmax) (f64= cl lmax))
-           (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out)
-           (let* ((sc (if (and (f64= ch 0.0) (f64= cl 0.0)) 0.0
-                        (w8a16-dot2-qd a ab qd qb 0 k ch cl (f64-vec-ref ws c) 0.0 0.0)))
+           (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k out)
+           (let* ((wsc (f64-vec-ref ws c))
+                  (ht (cond ((f64= ch 0.0) 0.0)
+                            ((f64= ch hmax) (scale-two-f64 (f64-vec-ref hraw (fx+ rb c)) hmax wsc))
+                            (t (scale-two-f64 (w8a16-dot-band-qd a ab qd qb 0 k ch 1 0.0) ch wsc))))
+                  (lt (cond ((f64= cl 0.0) 0.0)
+                            ((f64= cl lmax) (scale-two-f64 (f64-vec-ref lraw (fx+ lb c)) lmax wsc))
+                            (t (scale-two-f64 (w8a16-dot-band-qd a ab qd qb 0 k cl 0 0.0) cl wsc))))
+                  (sc (f64+ ht lt))
                   (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-             (w8a16-fixup-zero2 a ab qd wt ws bias hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k
+             (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax hoff hoff2 hmax2 lmax loff loff2 lmax2 ob (fx+ c 1) n k
                                 (f64-vec-set out (fx+ ob c) v))))))))
 
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 single-band safe post-scale (no bias); + 0.0 matches 2-band unused +0.0 sign.
+  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 single-band safe post-scale (no bias / with bias; +0.0 matches 2-band signed-zero).
   (def- w8a16-post1-safe-nb ((out !f64-vec) (ob i64) (c i64) (n i64) (emax f64) (ws f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let ((idx (fx+ ob c)))
-        (w8a16-post1-safe-nb (f64-vec-set out idx (f64+ (f64* (f64-vec-ref out idx) (f64* emax (f64-vec-ref ws c))) 0.0))
-                             ob (fx+ c 1) n emax ws))))
-
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 single-band safe post-scale (with bias); + 0.0 before bias preserves -0.0 bias.
+        (w8a16-post1-safe-nb (f64-vec-set out idx (f64+ (f64* (f64-vec-ref out idx) (f64* emax (f64-vec-ref ws c))) 0.0)) ob (fx+ c 1) n emax ws))))
+  ;; Single-band safe-scale W8A16 postprocess with bias over columns [c..n).
   (def- w8a16-post1-safe-b ((out !f64-vec) (ob i64) (c i64) (n i64) (emax f64) (ws f64-vec) (bias f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let ((idx (fx+ ob c)))
-        (w8a16-post1-safe-b (f64-vec-set out idx (f64+ (f64+ (f64* (f64-vec-ref out idx) (f64* emax (f64-vec-ref ws c))) 0.0)
-                                                       (f64-vec-ref bias c)))
-                            ob (fx+ c 1) n emax ws bias))))
-
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (no bias, lraw offset lb).
-  (def- w8a16-post2-safe-nb ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
-                             (hmax f64) (lmax f64) (ws f64-vec) (out !f64-vec)) -> !f64-vec
+        (w8a16-post1-safe-b (f64-vec-set out idx (f64+ (f64+ (f64* (f64-vec-ref out idx) (f64* emax (f64-vec-ref ws c))) 0.0) (f64-vec-ref bias c))) ob (fx+ c 1) n emax ws bias))))
+  ;; Two-band safe-scale W8A16 postprocess without bias over columns [c..n).
+  (def- w8a16-post2-safe-nb ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64) (hmax f64) (lmax f64) (ws f64-vec) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let* ((wsc (f64-vec-ref ws c))
-             (v (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc))
-                      (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc)))))
+             (v (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc)) (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc)))))
         (w8a16-post2-safe-nb hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws (f64-vec-set out (fx+ ob c) v)))))
-
-  ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 2-band safe post-scale (with bias, lraw offset lb).
-  (def- w8a16-post2-safe-b ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
-                            (hmax f64) (lmax f64) (ws f64-vec) (bias f64-vec) (out !f64-vec)) -> !f64-vec
+  ;; Two-band safe-scale W8A16 postprocess with bias over columns [c..n).
+  (def- w8a16-post2-safe-b ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64) (hmax f64) (lmax f64) (ws f64-vec) (bias f64-vec) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let* ((wsc (f64-vec-ref ws c))
-             (v (f64+ (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc))
-                            (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc)))
-                      (f64-vec-ref bias c))))
+             (v (f64+ (f64+ (f64* (f64-vec-ref hraw (fx+ rb c)) (f64* hmax wsc)) (f64* (f64-vec-ref lraw (fx+ lb c)) (f64* lmax wsc))) (f64-vec-ref bias c))))
         (w8a16-post2-safe-b hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
-
-  ;; Single-band unsafe-scale finalize with explicit + 0.0 before optional bias (matches 2-band +0.0 signed-zero rule).
+  ;; Single-band and two-band unsafe-scale finalize for extreme scale ranges.
   (def- w8a16-post1-unsafe ((out !f64-vec) (ob i64) (c i64) (emax f64) (ws f64-vec) (bias any)) -> !f64-vec
     (if (fx< c 0) out
-      (let* ((idx (fx+ ob c))
-             (sc (f64+ (scale-two-f64 (f64-vec-ref out idx) emax (f64-vec-ref ws c)) 0.0))
-             (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-        (w8a16-post1-unsafe (f64-vec-set out idx v) ob (fx- c 1) emax ws bias))))
-
-  ;; Two-band unsafe-scale finalize for extreme scale ranges (lraw offset lb).
-  (def- w8a16-post2-unsafe ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64)
-                            (hmax f64) (lmax f64) (ws f64-vec) (bias any) (out !f64-vec)) -> !f64-vec
+      (let* ((idx (fx+ ob c)) (sc (f64+ (scale-two-f64 (f64-vec-ref out idx) emax (f64-vec-ref ws c)) 0.0)))
+        (w8a16-post1-unsafe (f64-vec-set out idx (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))) ob (fx- c 1) emax ws bias))))
+  (def- w8a16-post2-unsafe ((hraw &f64-vec) (lraw &f64-vec) (rb i64) (lb i64) (ob i64) (c i64) (n i64) (hmax f64) (lmax f64) (ws f64-vec) (bias any) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
       (let* ((wsc (f64-vec-ref ws c))
              (sc (f64+ (if (f64= hmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref hraw (fx+ rb c)) hmax wsc))
-                       (if (f64= lmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref lraw (fx+ lb c)) lmax wsc))))
-             (v (if (null bias) sc (f64+ sc (f64-vec-ref bias c)))))
-        (w8a16-post2-unsafe hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) v)))))
+                       (if (f64= lmax 0.0) 0.0 (scale-two-f64 (f64-vec-ref lraw (fx+ lb c)) lmax wsc)))))
+        (w8a16-post2-unsafe hraw lraw rb lb ob (fx+ c 1) n hmax lmax ws bias (f64-vec-set out (fx+ ob c) (if (null bias) sc (f64+ sc (f64-vec-ref bias c))))))))
 
   ;; Vectorized 8-wide AVX-512 / 4-wide AVX2 finalize for single-band W8A16 rows + O(1) 2nd-extremum zero-weight fixup.
   (def- w8a16-fin-1band ((a f64-vec) (ab i64) (qd i64-vec) (wt f64-vec) (ws f64-vec) (bias any) (ws-safe bool)
@@ -1386,7 +1397,7 @@
                 ((null bias) (w8a16-post2-safe-nb hraw lraw rb lb ob 0 n hmax lmax ws out))
                 (t (w8a16-post2-safe-b hraw lraw rb lb ob 0 n hmax lmax ws bias out))))
              ((out2 !f64-vec)
-              (w8a16-fixup-zero2 a ab qd wt ws bias hmax (fx* hidx ld) hoff2 hmax2
+              (w8a16-fixup-zero2 a ab qd wt ws bias hraw lraw rb lb hmax (fx* hidx ld) hoff2 hmax2
                                  lmax (fx* lidx ld) loff2 lmax2 ob 0 n k out1)))
         (w8a16-fin-block2 a qd wt ws bias ws-safe meta bm hraw lraw lboff r0 (fx+ r 1) r1 n ld k out2))))
 
@@ -1508,82 +1519,80 @@
 
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)
 
-  ;; Finds independent maxima (max|ref|, max|approx|, max|ref-approx|) to avoid overflow/underflow.
-  (def- metrics-maxima ((ref f64-vec) (approx f64-vec) (i i64) (n i64)
-                        (mr f64) (ma f64) (me f64)) -> (list f64)
-    (if (fx>= i n)
-      (list mr ma me)
-      (let* ((rv (f64-vec-ref ref i))
-             (av (f64-vec-ref approx i))
-             (ar (num/f64-abs rv))
-             (aa (num/f64-abs av))
-             (ae (num/f64-abs (f64- rv av))))
-        (metrics-maxima ref approx (fx+ i 1) n
-                        (if (f64> ar mr) ar mr)
-                        (if (f64> aa ma) aa ma)
-                        (if (f64> ae me) ae me)))))
+  ;; Canonical Family-5 SIMD max/min reductions over (ref[i] - approx[i]) for 8-wide AVX-512 max|ref-approx|.
+  (def- diff-max-simd ((r f64-vec) (a f64-vec) (i i64) (n i64) (mx f64)) -> f64
+    (if (fx>= i n) mx
+      (let ((d (f64- (f64-vec-ref r i) (f64-vec-ref a i)))) (diff-max-simd r a (fx+ i 1) n (if (f64> d mx) d mx)))))
+
+  ;; Canonical Family-5 SIMD min reduction over (ref[i] - approx[i]) for 8-wide AVX-512 max|ref-approx|.
+  (def- diff-min-simd ((r f64-vec) (a f64-vec) (i i64) (n i64) (mn f64)) -> f64
+    (if (fx>= i n) mn
+      (let ((d (f64- (f64-vec-ref r i) (f64-vec-ref a i)))) (diff-min-simd r a (fx+ i 1) n (if (f64< d mn) d mn)))))
 
   ;; Clamps a cosine similarity scalar into [-1.0, 1.0].
   (def- clamp-cos ((c f64)) -> f64
-    (cond
-      ((f64> c 1.0) 1.0)
-      ((f64< c -1.0) -1.0)
-      (t c)))
+    (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
 
-  ;; Accumulates independently normalized signal, approx, and error norms without overflow/underflow.
-  (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64)
-                           (max-ref f64) (max-app f64) (max-err f64)
-                           (sig-pow f64) (app-pow f64) (dot f64)
-                           (err-pow f64) (err-abs f64)) -> QuantMetrics
-    (if (fx>= i n)
-      (let* ((nf (f64 n))
-             (mae (if (f64= max-err 0.0) 0.0 (f64* max-err (f64/ err-abs nf))))
-             (rmse (if (f64= max-err 0.0) 0.0 (f64* max-err (f64sqrt (f64/ err-pow nf)))))
-             (sqnr (cond
-                     ((f64= max-err 0.0) 120.0)
-                     ((f64= max-ref 0.0) 0.0)
-                     (t
-                      (let* ((log-sig (f64+ (mp/log max-ref) (f64* 0.5 (mp/log sig-pow))))
-                             (log-err (f64+ (mp/log max-err) (f64* 0.5 (mp/log err-pow)))))
-                        (f64* 20.0 (f64/ (f64- log-sig log-err) (mp/log 10.0)))))))
-             (cos (cond
-                    ((f64= max-err 0.0) 1.0)
-                    ((or (f64= max-ref 0.0) (f64= max-app 0.0)) 0.0)
-                    (t (clamp-cos (f64* dot (f64* (mp/rsqrt sig-pow) (mp/rsqrt app-pow))))))))
-        (make-quantmetrics sqnr cos max-err mae rmse))
-      (let* ((rv (f64-vec-ref ref i))
-             (av (f64-vec-ref approx i))
-             (rs (if (f64= max-ref 0.0) 0.0 (f64/ rv max-ref)))
-             (as (if (f64= max-app 0.0) 0.0 (f64/ av max-app)))
-             (es (if (f64= max-err 0.0) 0.0 (f64/ (num/f64-abs (f64- rv av)) max-err))))
-        (eval-metrics-loop ref approx (fx+ i 1) n max-ref max-app max-err
-                           (f64+ sig-pow (f64* rs rs))
-                           (f64+ app-pow (f64* as as))
-                           (f64+ dot (f64* rs as))
-                           (f64+ err-pow (f64* es es))
-                           (f64+ err-abs es)))))
+  ;; Finalizes QuantMetrics from accumulated normalized sums.
+  (def- finish-metrics ((n i64) (max-ref f64) (max-app f64) (max-err f64)
+                        (sig-pow f64) (app-pow f64) (dot f64) (err-pow f64) (err-abs f64)) -> QuantMetrics
+    (let* ((nf (f64 n))
+           (mae (if (f64= max-err 0.0) 0.0 (f64* max-err (f64/ err-abs nf))))
+           (rmse (if (f64= max-err 0.0) 0.0 (f64* max-err (f64sqrt (f64/ err-pow nf)))))
+           (sqnr (cond ((f64= max-err 0.0) 120.0) ((f64= max-ref 0.0) 0.0)
+                       (t (f64* 20.0 (f64/ (f64- (f64+ (mp/log max-ref) (f64* 0.5 (mp/log sig-pow)))
+                                                 (f64+ (mp/log max-err) (f64* 0.5 (mp/log err-pow)))) (mp/log 10.0))))))
+           (cos (cond ((f64= max-err 0.0) 1.0) ((or (f64= max-ref 0.0) (f64= max-app 0.0)) 0.0)
+                      (t (clamp-cos (f64* dot (f64* (mp/rsqrt sig-pow) (mp/rsqrt app-pow))))))))
+      (make-quantmetrics sqnr cos max-err mae rmse)))
+
+  ;; 2x-unrolled branch-hoisted metrics accumulation for the common positive-maxima case (exact 0-ULP left-to-right order).
+  (def- eval-metrics-fast ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
+                           (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
+    (cond
+      ((fx<= (fx+ i 2) n)
+       (let* ((r0 (f64-vec-ref ref i)) (a0 (f64-vec-ref approx i)) (d0 (f64- r0 a0))
+              (r1 (f64-vec-ref ref (fx+ i 1))) (a1 (f64-vec-ref approx (fx+ i 1))) (d1 (f64- r1 a1))
+              (rs0 (f64/ r0 mr)) (as0 (f64/ a0 ma)) (es0 (f64/ (num/f64-abs d0) me))
+              (rs1 (f64/ r1 mr)) (as1 (f64/ a1 ma)) (es1 (f64/ (num/f64-abs d1) me)))
+         (eval-metrics-fast ref approx (fx+ i 2) n mr ma me
+           (f64+ (f64+ sp (f64* rs0 rs0)) (f64* rs1 rs1)) (f64+ (f64+ ap (f64* as0 as0)) (f64* as1 as1))
+           (f64+ (f64+ dt (f64* rs0 as0)) (f64* rs1 as1)) (f64+ (f64+ ep (f64* es0 es0)) (f64* es1 es1))
+           (f64+ (f64+ ea es0) es1))))
+      ((fx< i n)
+       (let* ((r0 (f64-vec-ref ref i)) (a0 (f64-vec-ref approx i))
+              (rs0 (f64/ r0 mr)) (as0 (f64/ a0 ma)) (es0 (f64/ (num/f64-abs (f64- r0 a0)) me)))
+         (finish-metrics n mr ma me (f64+ sp (f64* rs0 rs0)) (f64+ ap (f64* as0 as0)) (f64+ dt (f64* rs0 as0)) (f64+ ep (f64* es0 es0)) (f64+ ea es0))))
+      (t (finish-metrics n mr ma me sp ap dt ep ea))))
+
+  ;; Accumulates independently normalized signal, approx, and error norms when any maximum is zero.
+  (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
+                           (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
+    (if (fx>= i n) (finish-metrics n mr ma me sp ap dt ep ea)
+      (let* ((rv (f64-vec-ref ref i)) (av (f64-vec-ref approx i))
+             (rs (if (f64= mr 0.0) 0.0 (f64/ rv mr)))
+             (as (if (f64= ma 0.0) 0.0 (f64/ av ma)))
+             (es (if (f64= me 0.0) 0.0 (f64/ (num/f64-abs (f64- rv av)) me))))
+        (eval-metrics-loop ref approx (fx+ i 1) n mr ma me
+          (f64+ sp (f64* rs rs)) (f64+ ap (f64* as as)) (f64+ dt (f64* rs as)) (f64+ ep (f64* es es)) (f64+ ea es)))))
 
   ;; Computes SQNR (dB), cosine similarity, max abs error, MAE, and RMSE between ref and approx.
   (def eval-quant-metrics ((ref f64-vec) (approx f64-vec)) -> (pair sym any)
-    (let ((nr (f64-vec-len ref))
-          (na (f64-vec-len approx)))
+    (let ((nr (f64-vec-len ref)) (na (f64-vec-len approx)))
       (cond
-        ((or (fx<= nr 0) (not (fx= nr na)))
-         (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
+        ((or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
         ((or (not (all-finite-f64-p ref 0 nr)) (not (all-finite-f64-p approx 0 na)))
          (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
         (t
-         (let* ((ms (metrics-maxima ref approx 0 nr 0.0 0.0 0.0))
-                (mr (at ms 0))
-                (ma (at ms 1))
-                (me (at ms 2)))
+         (let* ((mr (row-amax ref 0 0 nr 0.0)) (ma (row-amax approx 0 0 nr 0.0))
+                (dhi (diff-max-simd ref approx 0 nr 0.0)) (dlo (f64- 0.0 (diff-min-simd ref approx 0 nr 0.0)))
+                (me (if (f64> dhi dlo) dhi dlo)))
            (cond
-             ((not (num/f64-finite-p me))
-              (cons 'err "eval-quant-metrics: difference overflows finite f64"))
-             ((and (f64= mr 0.0) (f64= ma 0.0))
-              (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
-             (t
-              (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
+             ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
+             ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
+             ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0))
+              (cons 'ok (eval-metrics-fast ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))
+             (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
 
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
 

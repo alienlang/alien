@@ -1355,25 +1355,25 @@
   (defmacro f64-max-nan (mx v)
     `(let ((mx# ,mx) (v# ,v)) (if (f64> v# mx#) v# (if (f64= v# v#) mx# (if (f64= mx# mx#) v# mx#)))))
 
-  ;; 4x-unrolled NaN-propagating maximum over flat f32-vec xv[base+j..base+d) (exact left-to-right NaN order).
-  (def- sm-row-max-f32v ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
-    (cond
-      ((fx<= (fx+ j 4) d)
-       (let* ((o (fx+ base j))
-              (m0 (f64-max-nan mx (f32-vec-ref xv o)))
-              (m1 (f64-max-nan m0 (f32-vec-ref xv (fx+ o 1))))
-              (m2 (f64-max-nan m1 (f32-vec-ref xv (fx+ o 2)))))
-         (sm-row-max-f32v xv base (fx+ j 4) d (f64-max-nan m2 (f32-vec-ref xv (fx+ o 3))))))
-      ((fx< j d) (sm-row-max-f32v xv base (fx+ j 1) d (f64-max-nan mx (f32-vec-ref xv (fx+ base j)))))
-      (t mx)))
+  ;; Canonical Family-5 SIMD max & sum finiteness check over flat f32-vec (16-wide AVX-512 / 8-wide AVX2, 0 ULP).
+  (def- sm-max-simd-f32v ((xv &f32-vec) (i i64) (end i64) (mx f64)) -> f64
+    (if (fx>= i end) mx (let ((v (f32-vec-ref xv i))) (sm-max-simd-f32v xv (fx+ i 1) end (if (f64> v mx) v mx)))))
+  (def- sm-sum-simd-f32v ((xv &f32-vec) (i i64) (end i64) (s f64)) -> f64
+    (if (fx>= i end) s (sm-sum-simd-f32v xv (fx+ i 1) end (f64+ s (f32-vec-ref xv i)))))
+  (def- sm-row-max-nan ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
+    (if (fx>= j d) mx (sm-row-max-nan xv base (fx+ j 1) d (f64-max-nan mx (f32-vec-ref xv (fx+ base j))))))
 
-  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted exp-tab, 0 ULP diff).
-  (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (dst !f32-vec)) -> f32-vec
+  ;; 16-wide AVX-512 / 8-wide AVX2 NaN-propagating maximum over flat f32-vec xv[base+j..base+d) (0-ULP exact).
+  (def- sm-row-max-f32v ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
+    (let* ((s (fx+ base j)) (e (fx+ base d)) (m (sm-max-simd-f32v xv s e mx)) (ss (sm-sum-simd-f32v xv s e 0.0)))
+      (if (and (f64= (f64- mx mx) 0.0) (f64= (f64- ss ss) 0.0)) m (sm-row-max-nan xv base j d mx))))
+
+  ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted finiteness, 0 ULP).
+  (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (all-fin bool) (dst !f32-vec)) -> f32-vec
     (if (fx>= r m) dst
-      (let* ((base (fx* r d))
-             (mx (sm-row-max-f32v xv base 1 d (f32-vec-ref xv base)))
-             ((dst1 !f32-vec) (mp/softmax-row-f32v xv base mx d dst)))
-        (sm-rows-f32v xv (fx+ r 1) m d dst1))))
+      (let* ((base (fx* r d)) (v0 (f32-vec-ref xv base))
+             (mx (if all-fin (sm-max-simd-f32v xv (fx+ base 1) (fx+ base d) v0) (sm-row-max-nan xv base 1 d v0))))
+        (sm-rows-f32v xv (fx+ r 1) m d all-fin (mp/softmax-row-f32v xv base mx d dst)))))
 
   ;; Computes 4 Q.K dot products for p in [q-off..end) returning unboxed (values s0 s1 s2 s3) (8 GPRs -> 0 fallbacks, 4-wide AVX2 lv3).
   (def- sdpa-dot4-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64) (d2 i64) (d3 i64)
@@ -1617,15 +1617,19 @@
   ;; Accumulates 4 rows of probs sc4[0,sk,2sk,3sk + j] @ v64[j*vld..+dv) via L1d-reusing paired 512-bit 2x4 microkernel.
   (def- sdpa-pv4-loop ((sc4 &f32-vec) (sk i64) (v64 &f64-vec) (vld i64) (j i64) (lim0 i64) (dv i64) (acc4 !f64-vec)) -> !f64-vec
     (cond
+      ((and (fx<= (fx+ j 4) lim0) (fx= vld 68))
+       (let* ((p1 (fx+ sk j)) (p2 (fx+ p1 sk)) (p3 (fx+ p2 sk)) (w0 (fx* j 68))
+              ((ac1 !f64-vec) (sdpa-k2x4-68 v64 w0 0 (f32-vec-ref sc4 j) (f32-vec-ref sc4 (fx+ j 1)) (f32-vec-ref sc4 (fx+ j 2)) (f32-vec-ref sc4 (fx+ j 3)) (f32-vec-ref sc4 p1) (f32-vec-ref sc4 (fx+ p1 1)) (f32-vec-ref sc4 (fx+ p1 2)) (f32-vec-ref sc4 (fx+ p1 3)) 0 dv acc4)))
+         (sdpa-pv4-loop sc4 sk v64 vld (fx+ j 4) lim0 dv (sdpa-k2x4-68 v64 w0 528 (f32-vec-ref sc4 p2) (f32-vec-ref sc4 (fx+ p2 1)) (f32-vec-ref sc4 (fx+ p2 2)) (f32-vec-ref sc4 (fx+ p2 3)) (f32-vec-ref sc4 p3) (f32-vec-ref sc4 (fx+ p3 1)) (f32-vec-ref sc4 (fx+ p3 2)) (f32-vec-ref sc4 (fx+ p3 3)) 0 dv ac1))))
       ((fx<= (fx+ j 4) lim0)
        (let* ((p1 (fx+ sk j)) (p2 (fx+ p1 sk)) (p3 (fx+ p2 sk)) (w0 (fx* j vld))
               (a00 (f32-vec-ref sc4 j)) (a01 (f32-vec-ref sc4 (fx+ j 1))) (a02 (f32-vec-ref sc4 (fx+ j 2))) (a03 (f32-vec-ref sc4 (fx+ j 3)))
               (a10 (f32-vec-ref sc4 p1)) (a11 (f32-vec-ref sc4 (fx+ p1 1))) (a12 (f32-vec-ref sc4 (fx+ p1 2))) (a13 (f32-vec-ref sc4 (fx+ p1 3)))
               (a20 (f32-vec-ref sc4 p2)) (a21 (f32-vec-ref sc4 (fx+ p2 1))) (a22 (f32-vec-ref sc4 (fx+ p2 2))) (a23 (f32-vec-ref sc4 (fx+ p2 3)))
               (a30 (f32-vec-ref sc4 p3)) (a31 (f32-vec-ref sc4 (fx+ p3 1))) (a32 (f32-vec-ref sc4 (fx+ p3 2))) (a33 (f32-vec-ref sc4 (fx+ p3 3))))
-         (if (fx= vld 68)
-           (let (((ac1 !f64-vec) (sdpa-k2x4-68 v64 w0 0 a00 a01 a02 a03 a10 a11 a12 a13 0 dv acc4)))
-             (sdpa-pv4-loop sc4 sk v64 vld (fx+ j 4) lim0 dv (sdpa-k2x4-68 v64 w0 528 a20 a21 a22 a23 a30 a31 a32 a33 0 dv ac1)))
+         (if (fx= vld 132)
+           (let (((ac1 !f64-vec) (sdpa-k2x4-132 v64 w0 0 a00 a01 a02 a03 a10 a11 a12 a13 0 dv acc4)))
+             (sdpa-pv4-loop sc4 sk v64 vld (fx+ j 4) lim0 dv (sdpa-k2x4-132 v64 w0 528 a20 a21 a22 a23 a30 a31 a32 a33 0 dv ac1)))
            (let (((ac1 !f64-vec) (sdpa-k2x4-264 v64 w0 0 a00 a01 a02 a03 a10 a11 a12 a13 0 dv acc4)))
              (sdpa-pv4-loop sc4 sk v64 vld (fx+ j 4) lim0 dv (sdpa-k2x4-264 v64 w0 528 a20 a21 a22 a23 a30 a31 a32 a33 0 dv ac1))))))
       ((fx< j lim0)
@@ -1763,7 +1767,7 @@
                (vsum (f32-vec-sum vv)) (v-finite (f64= (f64- vsum vsum) 0.0))
                (np (if (fx<= sk 128) 1 (fxshr (fx+ sk 255) 8)))
                (pstr (fx* d (if (fx<= sk 128) 132 264)))
-               (vld (cond ((and (fx>= sq 4) (fx>= sk 64) (fx>= dv 16) (fx<= dv 64)) 68) ((and (fx>= sq 4) (fx>= sk 64) (fx> dv 64) (fx<= dv 256)) 264) ((fx= (fxand dv 15) 0) (fx+ dv 4)) (t dv)))
+               (vld (cond ((and (fx>= sq 4) (fx>= sk 64) (fx>= dv 16) (fx<= dv 64)) 68) ((and (fx>= sq 4) (fx>= sk 64) (fx> dv 64) (fx<= dv 128)) 132) ((and (fx>= sq 4) (fx>= sk 64) (fx> dv 128) (fx<= dv 256)) 264) ((fx= (fxand dv 15) 0) (fx+ dv 4)) (t dv)))
                (use-kt (and (fx>= sq 4) (fx>= sk 16) (fx<= pstr (fx/ 33554432 np)) (fx<= sk (fx/ 33554432 vld))))
                ((kt !f64-vec) (if use-kt (sdpa-tr-k-slice kv 0 0 sk d pstr (f64-vec-make (fx* np pstr) 0.0)) (f64-vec-make 1 0.0)))
                ((v64 !f64-vec) (if use-kt (unpack-f32-slice! vv 0 0 sk dv vld (f64-vec-make (fx* sk vld) 0.0)) (f64-vec-make 1 0.0))))
@@ -1851,7 +1855,8 @@
       (cond
         ((or (fx<= m 0) (fx<= d 0)) (f32-vec-make 0 0.0))
         ((eq verb 'softmax-fwd)
-         (sm-rows-f32v (pure-buf->f32-vec (car pvs)) 0 m d (f32-vec-make (fx* m d) 0.0)))
+         (let* ((xv (pure-buf->f32-vec (car pvs))) (ts (f32-vec-sum xv)))
+           (sm-rows-f32v xv 0 m d (f64= (f64- ts ts) 0.0) (f32-vec-make (fx* m d) 0.0))))
         ((eq verb 'rmsnorm-fwd)
          (norm-fwd-go (car pvs) (cadr pvs) nil 0 m d (car (cddr args)) t nil ""))
         (t (error "ml-eval-pure: unsupported pure-fused op")))))
