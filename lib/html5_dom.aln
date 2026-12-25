@@ -27,7 +27,8 @@
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
 
   ;; Monomorphic borrowed i64-vec element read keeping Wasm32 -O1 compact without rt_wasm_chk_int.
-  (def mr ((m &i64-vec) (i i64)) -> i64 (i64-vec-ref m i))
+  ;; Adding 0 marks the result as a plain integer, so Wasm32 callers need not spill and reload their roots around the call.
+  (def mr ((m &i64-vec) (i i64)) -> i64 (fx+ 0 (i64-vec-ref m i)))
   ;; Out-of-line node kind reader (bits 0..3 of word 0; inlines at -O2, stays compact at Wasm32 -O1).
   (def nd-kind-f ((m &i64-vec) (id i64)) -> i64 (fxand (mr m id) 15))
   ;; Out-of-line node namespace reader (bits 4..5 of word 0).
