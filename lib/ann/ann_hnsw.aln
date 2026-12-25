@@ -351,38 +351,19 @@
              (v (shifted-norm2-f64 data (fx* i dim) w center 0 dim 0.0)))
         (all-max-shifted-n2 data norms2 center (fx+ i 1) n dim unit? (if (f64> v mx) v mx)))))
 
-  ;; 4x-unrolled #505-BCE scaled copy of data[src+j..src+dim4) into slab[dst+j..dst+dim4).
-  (def- copy-row-scaled4! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim4 i64)
-                           (scale f64)) -> !f32-vec
-    (if (fx>= j dim4)
-      slab
-      (let* ((s0 (fx+ src j))
-             (d0 (fx+ dst j))
-             (v0 (f64* (f32-vec-ref data s0) scale))
-             (v1 (f64* (f32-vec-ref data (fx+ s0 1)) scale))
-             (v2 (f64* (f32-vec-ref data (fx+ s0 2)) scale))
-             (v3 (f64* (f32-vec-ref data (fx+ s0 3)) scale))
-             ((sl1 !f32-vec) (f32-vec-set slab d0 v0))
-             ((sl2 !f32-vec) (f32-vec-set sl1 (fx+ d0 1) v1))
-             ((sl3 !f32-vec) (f32-vec-set sl2 (fx+ d0 2) v2)))
-        (copy-row-scaled4! data src (f32-vec-set sl3 (fx+ d0 3) v3) dst (fx+ j 4) dim4 scale))))
-
-  ;; Scalar tail for copy-row-scaled! over remaining 0..3 lanes.
-  (def- copy-row-scaled1! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
-                           (scale f64)) -> !f32-vec
+  ;; @opt-hot Keep the whole span in one counted map so SIMD can guard the f64 scale and handle the tail.
+  (def- scale-span! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
+                     (scale f64)) -> !f32-vec
     (if (fx>= j dim)
       slab
-      (copy-row-scaled1! data src
-        (f32-vec-set slab (fx+ dst j) (f64* (f32-vec-ref data (fx+ src j)) scale))
+      (scale-span! data src
+        (f32-vec-set slab (fx+ dst j) (f64* scale (f32-vec-ref data (fx+ src j))))
         dst (fx+ j 1) dim scale)))
 
   ;; Copies row data[src..src+dim) scaled by scale into slab[dst..dst+dim), storing norm-lane at dst+dim.
   (def- copy-row-scaled! ((data f32-vec) (src i64) (slab !f32-vec) (dst i64) (j i64) (dim i64)
                           (scale f64) (norm-lane f64)) -> !f32-vec
-    (let* ((dim4 (fx+ j (fxand (fx- dim j) -4)))
-           ((sl1 !f32-vec) (copy-row-scaled4! data src slab dst j dim4 scale))
-           ((sl2 !f32-vec) (copy-row-scaled1! data src sl1 dst dim4 dim scale)))
-      (f32-vec-set sl2 (fx+ dst dim) norm-lane)))
+    (f32-vec-set (scale-span! data src slab dst j dim scale) (fx+ dst dim) norm-lane))
 
   ;; Copies centered-and-scaled row (w * data[src+j] - center[j]) * scale into slab[dst..] and norm-lane at dst+dim.
   (def- copy-row-centered! ((data f32-vec) (src i64) (w f64) (center f64-vec) (scale f64)
@@ -503,27 +484,6 @@
                   (res/Ok (build-scaled-slab! mc data raw-norms 1.0 0 n dim stride
                             (f32-vec-make (fx* n stride) 0.0) (f64-vec-make n 0.0)))))))))))
 
-  ;; 4x-unrolled #505-BCE scaled query-form writer for lanes [j..dim4).
-  (def- qform-scale4! ((src f32-vec) (soff i64) (scale f64) (j i64) (dim4 i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j dim4)
-      dst
-      (let* ((s0 (fx+ soff j))
-             (v0 (f64* scale (f32-vec-ref src s0)))
-             (v1 (f64* scale (f32-vec-ref src (fx+ s0 1))))
-             (v2 (f64* scale (f32-vec-ref src (fx+ s0 2))))
-             (v3 (f64* scale (f32-vec-ref src (fx+ s0 3))))
-             ((d1 !f32-vec) (f32-vec-set dst j v0))
-             ((d2 !f32-vec) (f32-vec-set d1 (fx+ j 1) v1))
-             ((d3 !f32-vec) (f32-vec-set d2 (fx+ j 2) v2)))
-        (qform-scale4! src soff scale (fx+ j 4) dim4 (f32-vec-set d3 (fx+ j 3) v3)))))
-
-  ;; Scalar tail for ann-qform-into! scaling lanes [j..dim).
-  (def- qform-scale1! ((src f32-vec) (soff i64) (scale f64) (j i64) (dim i64) (dst !f32-vec)) -> !f32-vec
-    (if (fx>= j dim)
-      dst
-      (qform-scale1! src soff scale (fx+ j 1) dim
-        (f32-vec-set dst j (f64* scale (f32-vec-ref src (fx+ soff j)))))))
-
   ;; Zero-pads trailing alignment lanes [j..stride) of an augmented query form.
   (def- qform-zero-pad! ((j i64) (stride i64) (dst !f32-vec)) -> !f32-vec
     (if (fx>= j stride)
@@ -537,11 +497,9 @@
       ((fx>= j stride) dst)
       ((fx< j dim)
        (let* ((lim (imin dim stride))
-              (end4 (fx+ j (fxand (fx- lim j) -4)))
-              ((d1 !f32-vec) (qform-scale4! src soff scale j end4 dst))
-              ((d2 !f32-vec) (qform-scale1! src soff scale end4 lim d1))
-              ((d3 !f32-vec) (if (fx< dim stride) (f32-vec-set d2 dim (if (fx= mc 0) 1.0 0.0)) d2)))
-         (qform-zero-pad! (fx+ dim 1) stride d3)))
+              ((d1 !f32-vec) (scale-span! src soff dst 0 j lim scale))
+              ((d2 !f32-vec) (if (fx< dim stride) (f32-vec-set d1 dim (if (fx= mc 0) 1.0 0.0)) d1)))
+         (qform-zero-pad! (fx+ dim 1) stride d2)))
       ((fx= j dim)
        (qform-zero-pad! (fx+ dim 1) stride (f32-vec-set dst dim (if (fx= mc 0) 1.0 0.0))))
       (t (qform-zero-pad! j stride dst))))
