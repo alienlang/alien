@@ -1048,7 +1048,7 @@ Plain accesses are unordered between threads (like C11 relaxed, but with no tear
   - **AArch64:** dmb ish
 - **spin-hint:**
   - **x86-64:** pause
-  - **AArch64:** yield
+  - **AArch64:** isb (`yield` is a no-op on Apple Silicon and Neoverse V2)
 
 - `load.sc` is never `ldapr`. An acq_rel RMW is **not** a StoreLoad fence on AArch64: where code relies on a `lock` op as a full fence (Dekker or futex-waiter patterns), the runtime writes RMW + `fence.sc`. On a failed compare-and-swap, `l.cas` follows C11/Linux `cmpxchg` acquire-on-failure semantics (`casal` performs an acquire load without a trailing release/full fence on mismatch); callers requiring a full StoreLoad fence after a CAS emit `fence.sc` explicitly.
 - **AArch64 LSE & CRC32 selection (compile-time)**:

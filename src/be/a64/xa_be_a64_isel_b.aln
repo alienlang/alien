@@ -2077,7 +2077,7 @@
                        (xa-be-a64-e3 'svc 0 'a64-svc0 st1)
                        (xa-be-a64-e2 'svc 0 st1))))
            (xa-be-a64-store-gpr d0-xloc 0 st2)))))
-    ((equal opstr "l.spin-hint") (xa-be-a64-e1 'yield st))
+    ((equal opstr "l.spin-hint") (xa-be-a64-e1 'isb st))
     (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
 
 ;; Lower `l.a*` opcodes (`add`, `and`, `alloc*`, `addr`, `alloca`, `add.ovf`, `add.c`).

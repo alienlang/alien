@@ -157,8 +157,8 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
 [`lib/acr_cluster.aln`](../../../lib/acr_cluster.aln).
 
 - **Split Chase-Lev Deque and Remote Inbox Stealing (`[existing]` `t09`, `t72`; `[extend]` W1/W3):**
-  - Real structures: fixed 256-slot Split Chase-Lev deque (`CL_SPLIT` +128000, `CL_BOT` +128064,
-    `CL_TOP`, spilling overflow to a locked FIFO; `xa-acr-cl-pop-bottom-form` and
+  - Real structures: fixed 256-slot Split Chase-Lev deque (`CL_TOP` +127936, `CL_SPLIT` +128000,
+    `CL_BUF` +128128, owner-private `CL_BOT` +130432 on its own 128-byte line, spilling overflow to a locked FIFO; `xa-acr-cl-pop-bottom-form` and
     `xa-acr-cl-steal-victim-form` in [`src/acr/xa_acr_compile.aln`](../../../src/acr/xa_acr_compile.aln))
     plus a separate lock-free MPSC remote inbox (`+130304`) stolen via `xchg` in
     `rt_acr_inbox_steal` ([`src/acr/xa_acr_links.aln`](../../../src/acr/xa_acr_links.aln)).

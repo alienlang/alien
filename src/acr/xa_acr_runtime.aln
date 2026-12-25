@@ -17,7 +17,7 @@
 ;;; while in its worker's timer heap, its heap index at +136 and membership flag +144.
 ;;; +248 is the compact parked block of a recv-parked actor whose heap (and possibly stack, then +40 = 0) moved out;
 ;;; a stack image there is stored sparse or as the words that differ from a per-worker template (block +8).
-;;; AcrWorker (192 B): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
+;;; AcrWorker (256 B, 128 B cache-line aligned): +0 protects runqueue +8/+16 (length +152), timer min-heap +24, and runnext +80; +120 caps handoff
 ;;; streaks; +144 is the timer-scan tick, +160 the runq drain epoch; +176 is the atomic sleep intent.
 ;;; Scheduler TC (128 KiB; every TC keeps its ACR fields at +122880..+123007; on live actors +122968 holds the
 ;;; monotonic recv-match stash_ever_used flag (0/1, zeroed in init/clear, preserved by snapshots) and after exit
@@ -36,9 +36,11 @@
 ;;; +127600 message-node magazine (head, count; at most 64 x 4 KiB / 16 x 16 KiB nodes), +127616 parked-image templates
 ;;; (8 slots, +127680 replacement cursor, +127688 MRU slot), +127696 lane node magazine (pop-head, +127704 ret-head,
 ;;; +127712 ret-tail, +127720 ret-count), +127728 template baselines (8 x 8 B), +127792 old-gen slab magazines (6 x 16 B: 64K/128K/256K/512K/1M/2M),
-;;; +127936..+130175 Split Chase-Lev work-stealing deque (64 B cache-line aligned: +127936 CL_TOP, +127944 CL_STOLEN,
-;;; +128000 CL_SPLIT, +128064 CL_BOT, +128072 CL_CTOP, +128080 CL_SKIP_EP, +128104 reactor poll clock-throttle counter,
-;;; +128128..+130175 CL_BUF[256]); +130304..+130319 lock-free MPSC remote inbox (+130304 INBOX_HEAD, +130312 INBOX_LD); actor
+;;; +127936..+130175 Split Chase-Lev work-stealing deque (+127936 CL_TOP, +127944 CL_STOLEN, 64 B aligned, on
+;;; the 128 B line of the last slab magazine; 128 B aligned: +128000 CL_SPLIT, +128128..+130175 CL_BUF[256]),
+;;; +130176..+130239 nursery magazines (4 x 16 B), +130304..+130319 lock-free MPSC remote inbox (+130304 INBOX_HEAD,
+;;; +130312 INBOX_LD), +130432..+130479 owner-private line, 128 B aligned (+130432 CL_BOT, +130440 CL_CTOP,
+;;; +130448 CL_SKIP_EP, +130456/+130464/+130472 reactor repoll budget and poll counters), Win64 ledger at +130816; actor
 ;;; TC+184 (inside the live snapshot range [8..512)) marks a VMA-split old-gen (mremap DONTUNMAP/FIXED, never recycled);
 ;;; the rest is free.
 
@@ -77,32 +79,39 @@
       "acr_sarg_batches" "acr_slab_batches" "acr_tcp_lock" "acr_tcp_free" "acr_tcp_cur" "acr_tcp_batches"
       ("acr_tc_cache" . 1024) ("acr_tc_eff_cap" . 1024) "acr_glane_any")
     (xa-asm acc (align8))))
-;; Emit the remaining shared state and counters in their original cache-line layout.
+;; Emit the remaining shared state and counters with >=128 B separation between every hot atomic global (0 B growth).
 (def- xa-acr-rt-data-shared-ir (acc)
   (xa-asm
     (xa-acr-emit-qspecs
-      '("acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" 31 "acr_cblk_batches" 31
+      '(15 "acr_tc_attached"
+        "acr_cblk_lock" "acr_cblk_ptr" "acr_cblk_end" "acr_cblk_free" 31
+        "acr_live_actors"
+        "acr_cblk_batches" 31
+        "acr_w_asleep"
         "acr_msg_lock" "acr_msg_head" "acr_msg_cnt" "acr_msg_cap" "acr_msg_batches" "acr_msg_gact"
-        "acr_msg_trim_act" "acr_msg_trim_ns" "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom"
+        "acr_msg_trim_act" "acr_msg_trim_ns" "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_sim_tc_oom" 4
+        "acr_idle_sleepers"
         "acr_rmon_lock" "acr_rmon_head" ("acr_rmon_next_ref" . 1) ("acr_next_ref" . 1) "acr_rmon_fl_lock"
         "acr_rmon_fl_head" "acr_rwatch_lock" "acr_rwatch_head" "acr_rwatch_cnt" "acr_rwatch_fl_lock"
         "acr_rwatch_fl_head" "acr_conn_fl_lock" "acr_conn_fl_head" "acr_sym_ok" "acr_sym_down"
-        "acr_sym_normal" "acr_sym_error" ("acr_mv_pin_budget" . 4096) 7 "acr_tc_attached" 7
-        "acr_live_actors" 7 "acr_w_asleep" 7 "acr_slab_cold_pages" "acr_slab_warm_count"
-        "acr_reactor_wshards" "acr_reactor_nwshards" "acr_idle_sleepers" "acr_idle_nappers"
-        "acr_idle_spinner" "acr_lib_stopping" "acr_slab_cold_spare" 4 "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
+        "acr_sym_normal" "acr_sym_error" ("acr_mv_pin_budget" . 4096)
+        "acr_idle_nappers"
+        "acr_cap_lock" "acr_cap_free" "acr_cap_cnt"
         "acr_old_pool_lock" "acr_old_pool_free" 5 "acr_old_pool_cnt" 5 "acr_old_pool_cap"
         "acr_old_pool_bytes" "acr_old_pool_hits" "acr_old_pool_misses" "acr_old_pool_dnz"
+        "acr_idle_spinner"
         "acr_old_bkt_act" 5 "acr_old_bkt_seen" 5 "acr_old_bkt_ns" 5 "acr_nur_grown" "acr_nur_budget"
+        "acr_slab_cold_pages" "acr_slab_cold_spare" "acr_slab_warm_count" "acr_reactor_wshards" "acr_reactor_nwshards" "acr_lib_stopping"
         "acr_wake_stats" 7 "acr_vdso_clock_fn" ("acr_vdso_clock_clo" . 8224))
       acc)
     (quad-data 0) (quad-data 2) (quad-data 0)))
-;; Emit the Wave 12D parked-image template arena and class hints and native main's fan-in lane state.
+;; Emit the Wave 12D parked-image template arena and class hints and native main's fan-in lane state (>=128 B lines).
 (def- xa-acr-rt-data-w12d-ir (acc)
   (xa-acr-emit-qspecs
     '("acr_stpl_lock" "acr_stpl_ptr" "acr_stpl_end" "acr_stpl_bytes" "acr_dimg_hints" 63
-      8 "acr_mlane_head" 8 "acr_mlane_free" 8 "acr_mlane_ovf" "acr_mlane_pfirst" "acr_mlane_pcur" "acr_mlane_bulk" "acr_mlane_single" "acr_mlane_rr"
-      8 "acr_mlane_bmap" 8 "acr_main_sleep" 8 "acr_main_spin_ns" "acr_main_spin_streak" 8)
+      "acr_mlane_head" 15 "acr_mlane_free" 15
+      "acr_mlane_ovf" "acr_mlane_pfirst" "acr_mlane_pcur" "acr_mlane_bulk" "acr_mlane_single" "acr_mlane_rr" 10
+      "acr_mlane_bmap" 15 "acr_main_sleep" "acr_main_spin_ns" "acr_main_spin_streak" 14)
     acc))
 ;; Emit forward x86-64 .data IR, ending with the apply-list and actor builtin closures.
 (def xa-acr-rt-data-ir ()
@@ -544,7 +553,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
                     (break))
                   (if (!= r0_s 0)
                     (if (!= (and (load-acq i64 (i64->ptr r0_s) 0) 9223372036854775807)
-                            (load-acq i64 (i64->ptr r0_s) 64))
+                            (load-acq i64 (i64->ptr r0_s) 128))
                       (break))
                     (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_mlane_bmap")) 0) 0)
                       (if (!= (call "rt_acr_mlane_any_ready") 0) (break))))
@@ -890,7 +899,7 @@ $x6(sym-addr\"acr_tc_eff_cap\")0)tc_c))($x48(sym-addr\"acr_tc_eff_cap\")0 tc_c))
 load-acq i64 clp 0)))(if(<= r c)(break))(let-mv((_old i64)(ok b1))(cas i64 clp 0 c r)(if ok(progn($x23 tk
 (- r c))(break)))))))(ret tk)))(routine\"rt_acr_live_reclaim_all\"()i64(let*(($x2 nw(load-acq i64(i64->ptr
 (sym-addr\"acr_nworkers\"))0)warr(load-acq i64(i64->ptr(sym-addr\"acr_workers_ptr\"))0))($x2 tot 0 k 0))(
-$x14(== warr 0)0)(while(< k nw)($x9(stc(load-acq i64(i64->ptr(+ warr(* k 192)))48))($x12 stc($x9(tk(call
+$x14(== warr 0)0)(while(< k nw)($x9(stc(load-acq i64(i64->ptr(+ warr(shl k 8)))48))($x12 stc($x9(tk(call
 \"rt_acr_live_drain_stc\"stc))($x11(> tk 0)($x23 tot tk)))))($x23 k 1))(if(> tot 0)(call-void
 \"rt_acr_live_sub\"tot))(ret tot)))(routine\"rt_acr_live_take\"(($x7 cur_w max_l))i64(let((lp ptr(i64->ptr(sym-addr
 \"acr_live_actors\")))(cur i64 -1))($x12 cur_w(let*((stc i64($x6 cur_w 48))(cp ptr(i64->ptr(+ stc 127592)))(cr i64(
@@ -915,17 +924,22 @@ i64->ptr(+ stc 123144))))($x12 flush_all($x9(tk(call\"rt_acr_live_drain_stc\"stc
 (store-rel i64 rp 0 r)(if(< av 64)(if(>=(load-acq i64(i64->ptr(sym-addr\"acr_max_live\"))0)1024)(ret)))(
 let((take i64(if(>= av 64)64 av)))(if(> take 0)(let-mv((_old i64)(ok b1))(cas i64 clp 0 c(+ c take))(if ok
 (call-void\"rt_acr_live_sub\"take))))))))"))
-;; Emit sticky peer worker selection helper for deep green spawners (kept under 150 LOC per def-).
+;; Emit sticky peer worker selection helper for deep green and native-main spawners (kept under 150 LOC per def-).
+;; Native main batches only when peers can steal; otherwise each spawn picks the less loaded of two workers.
 (def- xa-acr-rt-abi-spawn-pick ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_spawn_pick_w\"(($x7 cur_w nw warr my_idx))i64($x9(moff(if(!= cur_w 0)152 56)s 0 rp 0)(
 $x12 cur_w(progn(set! rp(+($x6 cur_w 48)127568))($x8(st($x6 rp 0)rem(and st 15)sw(and(shr st 4)255))($x11(
-and(> rem 0)(< sw nw)(!= sw my_idx))($x45 rp 0(- st 1))(ret sw))(set! s(shr st 12))))(set! s(xadd i64(
-i64->ptr(sym-addr\"acr_rr_seed\"))0 1)))(let*((p2 b1(==(and nw(- nw 1))0))($x2 i1(if p2(and s(- nw 1))(
-urem s nw))h(shr(* s 2654435761)16)d(+ 1(urem h(- nw 1)))i2(if p2(and(+ i1 d)(- nw 1))(urem(+ i1 d)nw))l1(
-load-acq i64(i64->ptr(+ warr(* i1 192)))moff)l2(load-acq i64(i64->ptr(+ warr(* i2 192)))moff)pick0(if(<=
-l1 l2)i1 i2)pick(if(and(!= cur_w 0)(== pick0 my_idx))(if p2(and(+ pick0 1)(- nw 1))(urem(+ pick0 1)nw))
-pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
+and(> rem 0)(< sw nw)(!= sw my_idx))($x45 rp 0(- st 1))(ret sw))(set! s(shr st 12))))(if(and(!=($x6(
+sym-addr\"acr_steal_enabled\")0)0)(>($x6(sym-addr\"acr_live_actors\")0)(shl nw 2)))(progn(set! rp(+(tc-load
+base)127568))($x8(st($x6 rp 0)rem(and st 15)sw(
+and(shr st 4)255))($x11(and(> rem 0)(< sw nw))($x45 rp 0(- st 1))(ret sw))(set! s(xadd i64(i64->ptr(
+sym-addr\"acr_rr_seed\"))0 1))))(set! s(xadd i64(i64->ptr(sym-addr\"acr_rr_seed\"))0 1))))(let*((p2 b1(==
+(and nw(- nw 1))0))($x2 i1(if p2(and s(- nw 1))(urem s nw))h(shr(* s 2654435761)16)d(+ 1(urem h(- nw 1)))
+i2(if p2(and(+ i1 d)(- nw 1))(urem(+ i1 d)nw))l1(load-acq i64(i64->ptr(+ warr(shl i1 8)))moff)l2(load-acq
+i64(i64->ptr(+ warr(shl i2 8)))moff)pick0(if(<= l1 l2)i1 i2)pick(if(and(!= cur_w 0)(== pick0 my_idx))(if
+p2(and(+ pick0 1)(- nw 1))(urem(+ pick0 1)nw))pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(
+ret pick))))"))
 ;; An unpublished descriptor owns the child region, not the argument message. The parent
 ;; always frees that message on failure, after removing any links and before raising.
 (def- xa-acr-win-spawn-rollback ()
@@ -956,7 +970,7 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
         (if (> nw 1)
           (if (if (== cur 0) (== 1 1) (>= (@la cur 152) 64))
             (set! idx (call "rt_acr_spawn_pick_w" cur nw workers idx))))
-        (let ((w i64 (+ workers (* idx 192))))
+        (let ((w i64 (+ workers (shl idx 8))))
           (while (== 1 1)
             (set! act (call "rt_acr_desc_alloc"))
             (if (== act 0) (break))
@@ -1045,7 +1059,7 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
 ;; outside both locks with the returned token, worker|claimed.
 (def- xa-acr-win-mail-wake ()
   '((routine "rt_acr_win_unpark_locked" ((act i64)) -> (i64) (attrs noguard)
-      (let ((w i64 (+ (@gla "acr_workers_ptr") (* (@la act 8) 192))) (claimed i64 0))
+      (let ((w i64 (+ (@gla "acr_workers_ptr") (shl (@la act 8) 8))) (claimed i64 0))
         (@spin w) (call-void "rt_acr_timer_remove_locked" w act) (@s act 128 0)
         (@sr act 16 0) (call-void "rt_acr_runq_push_locked" w act)
         (set! claimed (call "rt_acr_claim_worker_wake_ex" w)) (@unspin w)
@@ -1471,7 +1485,7 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
                           (set! cdep_s (+ (load-acq i64 (i64->ptr cur_w) 152) cl_ds0))))
                       (if (or (== cur_w 0) (>= cdep_s 64))
                         (set! widx (call "rt_acr_spawn_pick_w" cur_w nw warr widx)))))
-                  (let* ((w i64 (+ warr (* widx 192)))
+                  (let* ((w i64 (+ warr (shl widx 8)))
                          (stk_bytes i64 (load-acq i64 (i64->ptr (sym-addr "acr_stack_bytes")) 0))
                          (slab i64 (load-acq i64 (i64->ptr (sym-addr "acr_slab_enabled")) 0))
                          (stk i64 0)
@@ -1482,7 +1496,7 @@ pick0)))($x12 rp($x45 rp 0($x28(+ s 1)12($x28 pick 4 15))))(ret pick))))"))
                       (let ((pk i64 0))
                         ;; Legacy mode: own pool first, then peers with a non-empty pool hint.
                         (while (< pk nw)
-                          (let ((pw i64 (+ warr (* (urem (+ widx pk) nw) 192))))
+                          (let ((pw i64 (+ warr (shl (urem (+ widx pk) nw) 8))))
                             (if (> (load-acq i64 (i64->ptr pw) 136) 0)
                               (let-mv ((ptc i64) (psb i64) (pns i64) (prb i64)) (call "rt_acr_pool_pop" pw stk_bytes)
                                 (if (!= ptc 0)

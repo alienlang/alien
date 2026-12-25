@@ -57,7 +57,7 @@ ret 0)))"))
                 (set! widx (load-acq i64 (i64->ptr target) 8))
                 (if (>= widx 0)
                   (while (== 1 1)
-                    (set! w (+ warr (* widx 192))) (call-void "rt_spin_lock" w)
+                    (set! w (+ warr (shl widx 8))) (call-void "rt_spin_lock" w)
                     ($x9 (widx2 (load-acq i64 (i64->ptr target) 8))
                       (if (== widx2 widx)
                         (progn
@@ -617,6 +617,8 @@ ctx)))(ret(call\"rt_acr_dimg_pack\"srsp(shr used 3)110 q4 ctx)))))"))
 ;; Push immediate word onto main's lane. Declines (0, take the locked path) in --lib builds, under the seeded
 ;; simulator, below a 65,536-message mailbox cap, off a worker, within 8,192 messages of the cap, or at 4,096 lane
 ;; words; from 64 words a pusher that wins main's mailbox lock without waiting spills the lane first. Returns 1.
+;; rt_acr_mlane_push has no fence after its ring-tail CAS or after rt_acr_mlane_bmap_or: a seq-cst `cas` is already a full
+;; barrier (lock cmpxchg on x86-64, trailing `dmb ish` on AArch64), so its store is visible before acr_main_sleep is read.
 (def xa-acr-links-mlane ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_mlane_node\"()->(i64)(attrs noguard)(let*((mw i64($x6(+(tc-load base)122896)0))(slot
@@ -628,20 +630,20 @@ m 0(+ m 16))(set! h m)))))($x45 slot 0($x6 h 0))(ret h))))(routine\"rt_acr_mlane
 last i64))->()(attrs noguard)(let((fp i64(sym-addr\"acr_mlane_free\"))(done i64 0))(while(== done 0)(let((
 old i64(load-acq i64(i64->ptr fp)0)))($x45 last 0 old)(let-mv((_seen i64)(ok b1))(cas i64(i64->ptr fp)0
 old first)($x15 ok done 1))))))(routine\"rt_acr_mlane_ring_at\"((warr i64)(k i64))->(i64)(attrs noguard)(let((stc i64(load-acq i64(i64->ptr(+ warr
-(* k 192)))48)))(if(== stc 0)(ret 0))(let((r i64(load-acq i64(i64->ptr(+ stc 123072))0)))(ret(if(> r 0)r
+(shl k 8)))48)))(if(== stc 0)(ret 0))(let((r i64(load-acq i64(i64->ptr(+ stc 123072))0)))(ret(if(> r 0)r
 0)))))(routine\"rt_acr_mlane_any_ready\"()->(i64)(attrs noguard)(if(or(!=(shr(load-acq i64(i64->ptr(
 sym-addr\"acr_mlane_head\"))0)48)0)(!=(load-acq i64(i64->ptr(sym-addr\"acr_mlane_ovf\"))0)0))(ret 1))(let
 ((bm i64(load-acq i64(i64->ptr(sym-addr\"acr_mlane_bmap\"))0)))(if(== bm 0)(ret 0))(let*((nw i64(load-acq
 i64(i64->ptr(sym-addr\"acr_nworkers\"))0))(warr i64(load-acq i64(i64->ptr(sym-addr\"acr_workers_ptr\"))0)
-))(if(or(<= nw 0)(== warr 0))(ret 0))(if(<= nw 64)(let((m i64 bm))(while(!= m 0)(let((k i64(ctz m)))(if(>= k nw)(break))(let((stc i64(load-acq i64(i64->ptr(+ warr(* k 192)))48)))(if(!= stc 0)(let((r i64(load-acq i64(
+))(if(or(<= nw 0)(== warr 0))(ret 0))(if(<= nw 64)(let((m i64 bm))(while(!= m 0)(let((k i64(ctz m)))(if(>= k nw)(break))(let((stc i64(load-acq i64(i64->ptr(+ warr(shl k 8)))48)))(if(!= stc 0)(let((r i64(load-acq i64(
 i64->ptr(+ stc 123072))0)))(if(and(> r 0)(!=(and(load-acq i64(i64->ptr r)0)9223372036854775807)(load-acq
-i64(i64->ptr r)64)))(ret 1)))))(set! m(and m(- m 1))))))(let((k i64 0))(while(< k nw)(if(and(==(and k 7)
+i64(i64->ptr r)128)))(ret 1)))))(set! m(and m(- m 1))))))(let((k i64 0))(while(< k nw)(if(and(==(and k 7)
 0)(==(and(shr bm(and k 63))255)0))($x23 k 8)(progn(if(!=(and bm(shl 1(and k 63)))0)(let((stc i64(load-acq
-i64(i64->ptr(+ warr(* k 192)))48)))(if(!= stc 0)(let((r i64(load-acq i64(i64->ptr(+ stc 123072))0)))(if(
-and(> r 0)(!=(and(load-acq i64(i64->ptr r)0)9223372036854775807)(load-acq i64(i64->ptr r)64)))(ret 1)))))
+i64(i64->ptr(+ warr(shl k 8)))48)))(if(!= stc 0)(let((r i64(load-acq i64(i64->ptr(+ stc 123072))0)))(if(
+and(> r 0)(!=(and(load-acq i64(i64->ptr r)0)9223372036854775807)(load-acq i64(i64->ptr r)128)))(ret 1)))))
 )($x23 k 1))))))(ret 0))))(routine\"rt_acr_mlane_sync_worker\"((stc i64))->()(attrs noguard)(let((r
 i64(load-acq i64(i64->ptr(+ stc 123072))0)))(if(<= r 0)(ret))(if(==(and(load-acq i64(i64->ptr r)0)
-9223372036854775807)(load-acq i64(i64->ptr r)64))(ret))(let((ma i64(load-acq i64(i64->ptr(sym-addr
+9223372036854775807)(load-acq i64(i64->ptr r)128))(ret))(let((ma i64(load-acq i64(i64->ptr(sym-addr
 \"acr_main_act\"))0)))(if(== ma 0)(ret))(let((mlk i64(+ ma 64)))(if(!=(xchg i64(i64->ptr mlk)0 1)0)(
 call-void\"rt_spin_lock\"mlk))(if(!=($x6 ma 88)0)(call\"rt_acr_mlane_spill_locked\"ma))($x48 mlk 0 0)))))(
 routine\"rt_acr_mlane_bmap_or\"((mask i64))->()(attrs noguard)(let((bp ptr(i64->ptr(sym-addr\"acr_mlane_bmap\"))))(
@@ -657,10 +659,10 @@ if(< r 0)(ret 0))(if(== r 0)(progn(set! r(sys mmap 0 16384 3 34 -1 0))(if(or(<= 
 $x48(+ stc 123072)0 -1)(ret 0)))($x48(+ stc 123072)0 r)(fence)(if(!=(and(load-acq i64(i64->ptr(sym-addr
 \"acr_mlane_head\"))0)1)0)(ret 0))))(let*((ts i64(load-acq i64(i64->ptr r)0))(nw i64(load-acq i64(i64->ptr
 (sym-addr\"acr_nworkers\"))0))(rcap i64(if(<= nw 4)1024(if(<= nw 8)512(if(<= nw 16)256(if(<= nw 64)64 16)
-))))(ch i64($x6 r 8)))(if(< ts 0)(ret 0))(if(>=(- ts ch)rcap)(progn(set! ch(load-acq i64(i64->ptr r)64))(
-$x45 r 8 ch)(if(>=(- ts ch)rcap)(ret 0))))(storex i64(i64->ptr r)(and ts 1023)8 128 word)(let-mv((_seen
-i64)(ok b1))(cas i64(i64->ptr r)0 ts(+ ts 1))(if(not ok)(ret 0)))(impl(x86-64(progn))(portable(fence)))(let((bit i64(shl 1(and($x6 mw 72)63))))(if(==(and(load-acq i64(i64->ptr(sym-addr\"acr_mlane_bmap\"))0)
-bit)0)(progn(call-void\"rt_acr_mlane_bmap_or\"bit)(impl(x86-64(progn))(portable(fence))))))(
+))))(ch i64($x6 r 8)))(if(< ts 0)(ret 0))(if(>=(- ts ch)rcap)(progn(set! ch(load-acq i64(i64->ptr r)128))(
+$x45 r 8 ch)(if(>=(- ts ch)rcap)(ret 0))))(storex i64(i64->ptr r)(and ts 1023)8 256 word)(let-mv((_seen
+i64)(ok b1))(cas i64(i64->ptr r)0 ts(+ ts 1))(if(not ok)(ret 0)))(impl(x86-64(progn))(aarch64(progn))(portable(fence)))(let((bit i64(shl 1(and($x6 mw 72)63))))(if(==(and(load-acq i64(i64->ptr(sym-addr\"acr_mlane_bmap\"))0)
+bit)0)(progn(call-void\"rt_acr_mlane_bmap_or\"bit)(impl(x86-64(progn))(aarch64(progn))(portable(fence))))))(
 if(!=(load-acq i64(i64->ptr(sym-addr\"acr_main_sleep\"))0)0)(if(!=(load-acq i64(i64->ptr act)120)0)(progn
 (xadd i64(i64->ptr act)152 1)(sys-void futex(+ act 152)129 1 0 0 0))))(if(!=($x6(sym-addr
 \"acr_wake_stats\")0)1)(call-void\"rt_acr_wake_stat_k\"6))(ret 1))))))"))
@@ -683,10 +685,10 @@ mlk(+ act 64)warr(load-acq i64(i64->ptr(sym-addr\"acr_workers_ptr\"))0)cur_w($x6
 0 need_wake 0 wake_peer 0)(if(!=(xchg i64(i64->ptr mlk)0 1)0)(call-void\"rt_spin_lock\"mlk))(if(and(!=($x6
 act 88)0)(==(load-acq i64(i64->ptr act)16)4)(!= warr 0))(let((widx i64(load-acq i64(i64->ptr act)8)))(if(
 and(>= widx 0)(==(load-acq i64(i64->ptr act)128)0)(==(load-acq i64(i64->ptr act)144)0)(==(load-acq i64(
-i64->ptr act)16)4)(==(load-acq i64(i64->ptr(sym-addr\"acr_sim_seed\"))0)0))($x8(tw(+ warr(* widx 192))tstc
+i64->ptr act)16)4)(==(load-acq i64(i64->ptr(sym-addr\"acr_sim_seed\"))0)0))($x8(tw(+ warr(shl widx 8))tstc
 (load-acq i64(i64->ptr tw)48))($x12 tstc(progn($x3(i64->ptr act)16 0 128 0)($x9(ir(call
 \"rt_acr_inbox_push\"tw act 0))($x48 mlk 0 0)(call-void\"rt_acr_inbox_wake\"tw ir)(ret))))))(while(>= widx
-0)(set! w(+ warr(* widx 192)))(if(!=(xchg i64(i64->ptr w)0 1)0)(call-void\"rt_spin_lock\"w))(let((widx2
+0)(set! w(+ warr(shl widx 8)))(if(!=(xchg i64(i64->ptr w)0 1)0)(call-void\"rt_spin_lock\"w))(let((widx2
 i64(load-acq i64(i64->ptr act)8)))(if(== widx2 widx)(progn($x11(==($x6 act 16)4)($x12($x6 act 144)(
 call-void\"rt_acr_timer_remove_locked\"w act))($x3(i64->ptr act)16 0 128 0)(call-void
 \"rt_acr_runq_push_locked\"w act)(set! wake_peer 1)($x15(!= w cur_w)need_wake(call
@@ -1199,7 +1201,8 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
     (routine "rt_acr_inbox_wake" ((w i64) (ires i64)) -> ()
       (attrs noguard)
       (if (<= ires 0) (ret))
-      (fence)
+      ;; No fence: the seq-cst inbox CAS already ends in a full barrier (trailing dmb ish on AArch64).
+      (impl (x86-64 (progn)) (aarch64 (progn)) (portable (fence)))
       (let ((need i64 0))
         (if (!= (load-acq i64 (i64->ptr w) 176) 0)
           (set! need (call "rt_acr_claim_worker_wake_ex" w)))
@@ -1207,7 +1210,8 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
           (progn
             (call-void "rt_acr_signal_worker" w need)
             (ret)))
-        (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+        (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0)
+                 (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
           (call-void "rt_acr_signal_sleeping_peer" w))))
 
     ;; Owner-only lock-free drain of worker w's MPSC remote inbox (tc+130304): detaches all pushed actors in one xchg,
@@ -1232,16 +1236,16 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
               (store i64 (i64->ptr first) 56 0) (store i64 (i64->ptr first) 16 1)
               (if (== rest 0)
                 (progn
-                  (if (and (<= (load i64 (i64->ptr (+ tc 128064)) 0) (load i64 (i64->ptr (+ tc 128072)) 0))
+                  (if (and (<= (load i64 (i64->ptr (+ tc 130432)) 0) (load i64 (i64->ptr (+ tc 130440)) 0))
                            (== (load-acq i64 (i64->ptr w) 152) 0))
                     (xadd i64 (i64->ptr w) 160 1))
                   (ret first)))
-              (let* ((cl_b i64 (load i64 (i64->ptr (+ tc 128064)) 0))
-                     (cl_t i64 (load i64 (i64->ptr (+ tc 128072)) 0)))
+              (let* ((cl_b i64 (load i64 (i64->ptr (+ tc 130432)) 0))
+                     (cl_t i64 (load i64 (i64->ptr (+ tc 130440)) 0)))
                 (if (< (- 256 (- cl_b cl_t)) (- cnt 1))
                   (progn
                     (set! cl_t (load-acq i64 (i64->ptr (+ tc 127936)) 0))
-                    (store i64 (i64->ptr (+ tc 128072)) 0 cl_t)))
+                    (store i64 (i64->ptr (+ tc 130440)) 0 cl_t)))
                 (let ((room i64 (- 256 (- cl_b cl_t))))
                   (while (and (!= rest 0) (< pushed room))
                     (let ((nx2 i64 (load i64 (i64->ptr rest) 56)))
@@ -1251,7 +1255,7 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                       (set! rest nx2)))
                   (if (> pushed 0)
                     (let ((nb i64 (+ cl_b pushed)))
-                      (store i64 (i64->ptr (+ tc 128064)) 0 nb)
+                      (store i64 (i64->ptr (+ tc 130432)) 0 nb)
                       (store-rel i64 (i64->ptr (+ tc 128000)) 0 nb)))))
               (if (!= rest 0)
                 (let ((rtail i64 raw) (rcnt i64 (- (- cnt 1) pushed)))
@@ -1343,7 +1347,7 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                      (oidx i64 (if (== (and nw nmask) 0)
                                  (if (== r cidx) (and (+ r 1) nmask) r)
                                  (urem (+ (+ cidx 1) (urem aid nmask)) nw))))
-                (set! tw (+ warr (* oidx 192))) (set! tstc (load-acq i64 (i64->ptr tw) 48))
+                (set! tw (+ warr (shl oidx 8))) (set! tstc (load-acq i64 (i64->ptr tw) 48))
                 (if (== tstc 0) (ret 0))
                 (store-rel i64 (i64->ptr act) 8 oidx)
                 (let ((ldp i64 (+ (load i64 (i64->ptr cur_w) 48) 127576)))
@@ -1368,22 +1372,29 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
           (let ((ir i64 0))
             ,(xa-acr-links-inbox-push-form 'tstc 'act 'ld 'ir)
             (if (== can_direct 2) (xadd i64 (i64->ptr act) 208 -1))
-            (store-rel i64 (i64->ptr mlk) 0 0) (impl (x86-64 (progn)) (portable (fence)))
+            ;; No fence: the inbox CAS above is seq-cst and already ends in a full barrier (dmb ish on AArch64).
+            (store-rel i64 (i64->ptr mlk) 0 0) (impl (x86-64 (progn)) (aarch64 (progn)) (portable (fence)))
             (let ((need i64 0))
               (if (!= (load-acq i64 (i64->ptr tw) 176) 0)
                 (set! need (call "rt_acr_claim_worker_wake_ex" tw)))
               (if (!= need 0)
                 (call-void "rt_acr_signal_worker" tw need)
-                (if (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0)
+                (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_idle_nappers")) 0) 0)
+                         (!= (load-acq i64 (i64->ptr (sym-addr "acr_idle_sleepers")) 0) 0))
                   (call-void "rt_acr_signal_sleeping_peer" tw))))
             (ret 1)))))
 
     ;; Enqueue a newly spawned actor onto target worker w: lock-free Split Chase-Lev for local green spawns,
-    ;; lock-free MPSC remote inbox for remote green spawns, and w.lock FIFO for native main or simulator mode.
+    ;; lock-free MPSC remote inbox for remote green and native-main spawns, and w.lock FIFO for simulator mode.
+    ;; With stealing off nothing can move a misplaced actor, so native main also takes w.lock: that updates the w+56
+    ;; load its next placement reads, while an inbox push would hide it until w drains.
     (routine "rt_acr_spawn_enqueue" ((w i64) (cur_w i64) (act i64)) -> ()
       (attrs noguard)
-      (if (and (!= cur_w 0) (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0))
-        (if (== w cur_w)
+      (if (and (== (load-acq i64 (i64->ptr (sym-addr "acr_sim_seed")) 0) 0)
+               (or (!= cur_w 0)
+                   (and (!= (load-acq i64 (i64->ptr (sym-addr "acr_steal_enabled")) 0) 0)
+                        (> (load-acq i64 (i64->ptr (sym-addr "acr_nworkers")) 0) 1))))
+        (if (and (!= cur_w 0) (== w cur_w))
           (let ((ldp i64 (+ (load i64 (i64->ptr cur_w) 48) 127576)))
             (store i64 (i64->ptr ldp) 0 (+ (load i64 (i64->ptr ldp) 0) 1))
             ,(xa-acr-cl-push-pub-form 'cur_w 'act nil)
@@ -1441,7 +1452,7 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
             (if (and (>= widx 0) (!= warr 0))
               (progn
                 (store i64 (i64->ptr act) 200 (xor payload 3)) (store i64 (i64->ptr act) 168 1)
-                (if (!= (call "rt_acr_deliver_remote_lf" act mlk (+ warr (* widx 192)) 0 0 2 payload 0) 0)
+                (if (!= (call "rt_acr_deliver_remote_lf" act mlk (+ warr (shl widx 8)) 0 0 2 payload 0) 0)
                   (ret 1))
                 (store i64 (i64->ptr act) 200 0) (store i64 (i64->ptr act) 168 0)))))
         (store-rel i64 (i64->ptr mlk) 0 0)
@@ -1688,7 +1699,7 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                          (store i64 (i64->ptr nx_a) 56 0) (store i64 (i64->ptr cw) 8 nx2)
                          (store i64 (i64->ptr cw) 152 ql_io)
                          (if (== ql_io 0)
-                           (if (and (<= (load-acq i64 (i64->ptr (+ stc_io 128064)) 0) (load-acq i64 (i64->ptr (+ stc_io 127936)) 0))
+                           (if (and (<= (load-acq i64 (i64->ptr (+ stc_io 130432)) 0) (load-acq i64 (i64->ptr (+ stc_io 127936)) 0))
                                     (== (load-acq i64 (i64->ptr (+ stc_io 130304)) 0) 0))
                              (xadd i64 (i64->ptr cw) 160 1)))
                          (if (== nx2 0) (store i64 (i64->ptr cw) 16 0))
@@ -1749,35 +1760,38 @@ best d3)($x15(and(> d4 0)(or(== best 0)(< d4 best)))best d4)(ret best)))"))
                  (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
                          (!= (load-acq i64 (i64->ptr w) 8) 0)
                          (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
-                         (> (load i64 (i64->ptr (+ tc 128064)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0)))
+                         (> (load i64 (i64->ptr (+ tc 130432)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0)))
                    (break))
                  (spin-hint)
                  (set! ps (+ ps 1)))
                (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
                        (!= (load-acq i64 (i64->ptr w) 8) 0)
                        (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
-                       (> (load i64 (i64->ptr (+ tc 128064)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0)))
+                       (> (load i64 (i64->ptr (+ tc 130432)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0)))
                  (continue))))
-           (xchg i64 (i64->ptr spa) 0 w)
-           (while (< sp 4096)
-             (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                     (!= (load-acq i64 (i64->ptr w) 8) 0)
-                     (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
-                     (> (load i64 (i64->ptr (+ tc 128064)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0))
-                     (!= (load-acq i64 (i64->ptr spa) 0) w)) (break))
-             (spin-hint)
-             (if (== (and sp 255) 255)
-               (progn
-                 (set! act (call "rt_acr_try_steal" w 0))
-                 (if (!= act 0) (break))))
-             (set! sp (+ sp 1)))
-           (let-mv ((_sp_old i64) (_sp_ok b1)) (cas i64 (i64->ptr spa) 0 w 0)
-             (if (and (== act 0)
-                      (or (!= (load-acq i64 (i64->ptr w) 80) 0)
-                          (!= (load-acq i64 (i64->ptr w) 8) 0)
-                          (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
-                          (> (load i64 (i64->ptr (+ tc 128064)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0))))
-               (continue))))))))
+           (if (== (load-acq i64 (i64->ptr spa) 0) 0)
+             (let-mv ((_sc_old i64) (_sc_ok b1)) (cas i64 (i64->ptr spa) 0 0 w)
+               (if _sc_ok
+                 (progn
+                   (while (< sp 4096)
+                     (if (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                             (!= (load-acq i64 (i64->ptr w) 8) 0)
+                             (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
+                             (> (load i64 (i64->ptr (+ tc 130432)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0)))
+                       (break))
+                     (spin-hint)
+                     (if (== (and sp 255) 255)
+                       (progn
+                         (set! act (call "rt_acr_try_steal" w 0))
+                         (if (!= act 0) (break))))
+                     (set! sp (+ sp 1)))
+                   (store-rel i64 (i64->ptr spa) 0 0)
+                   (if (and (== act 0)
+                            (or (!= (load-acq i64 (i64->ptr w) 80) 0)
+                                (!= (load-acq i64 (i64->ptr w) 8) 0)
+                                (!= (load-acq i64 (i64->ptr (+ tc 130304)) 0) 0)
+                                (> (load i64 (i64->ptr (+ tc 130432)) 0) (load-acq i64 (i64->ptr (+ tc 127936)) 0))))
+                     (continue)))))))))))
 ;; Return the ACR supervision and remote-monitor runtime routines in manifest order.
 (def xa-acr-links-routines ()
   (xa-air-rt-w1n-expand-list

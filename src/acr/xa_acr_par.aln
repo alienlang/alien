@@ -67,9 +67,9 @@
 \"rt_acr_desc_alloc\")))($x11(== act 0)(xadd i64(i64->ptr(sym-addr\"acr_live_actors\"))0 -1)(ret 0))($x8(
 nw(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"))0)warr(load-acq i64(i64->ptr(sym-addr
 \"acr_workers_ptr\"))0)widx 0)(if(> nw 1)($x8(s(xadd i64(i64->ptr(sym-addr\"acr_rr_seed\"))0 1)i1(urem s
-nw)h(shr(* s 2654435761)16)i2(urem($x40 i1 1(urem h(- nw 1)))nw)l1(load-acq i64(i64->ptr(+ warr(* i1 192))
-)56)l2(load-acq i64(i64->ptr(+ warr(* i2 192)))56))(set! widx(if(<= l1 l2)i1 i2))))($x8(w(+ warr(* widx
-192))stk_bytes(load-acq i64(i64->ptr(sym-addr\"acr_stack_bytes\"))0)nur_bytes(load-acq i64(i64->ptr(
+nw)h(shr(* s 2654435761)16)i2(urem($x40 i1 1(urem h(- nw 1)))nw)l1(load-acq i64(i64->ptr(+ warr(shl i1 8))
+)56)l2(load-acq i64(i64->ptr(+ warr(shl i2 8)))56))(set! widx(if(<= l1 l2)i1 i2))))($x8(w(+ warr(shl widx
+8))stk_bytes(load-acq i64(i64->ptr(sym-addr\"acr_stack_bytes\"))0)nur_bytes(load-acq i64(i64->ptr(
 sym-addr\"acr_nursery_bytes\"))0)slab(load-acq i64(i64->ptr(sym-addr\"acr_slab_enabled\"))0)stk 0 tc 0 ns0
 0 rb0 0)(if(and(== slab 0)(>(load-acq i64(i64->ptr(sym-addr\"acr_pool_cap\"))0)0)(>(load-acq i64(i64->ptr
 w)136)0))(let-mv((ptc i64)(psb i64)(pns i64)(prb i64))(call\"rt_acr_pool_pop\"w stk_bytes)(if(!= ptc 0)(

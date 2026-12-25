@@ -178,15 +178,16 @@ Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protoc
 - **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)
 
-## Currently Unpinned Legacy Hand-Written Models & Design-Specs (83)
+## Currently Unpinned Legacy Hand-Written Models & Design-Specs (82)
 
 Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier (`extracted` for pure `.aln` logic, `pinned-model` for runtime/C11/hardware/GPU models, `design-spec` for abstract protocol/math/architecture theorems); parentheses give the rationale.
 
-### Core/ACR & Compiler (45 files: 7 `extracted`, 28 `pinned-model`, 10 `design-spec`)
+### Core/ACR & Compiler (44 files: 7 `extracted`, 27 `pinned-model`, 10 `design-spec`)
 
 - **`extracted`**: `bench/verify/acr/CrdtSec.lean` (pure `.aln` CRDT strong eventual consistency in `lib/store/crdt.aln`), `bench/verify/acr/QuicH2Safety.lean` (QUIC/HTTP2 state logic; wire codecs already extracted), `bench/verify/acr/RaftSafety.lean` (Raft election/log-matching in `lib/store/raft.aln`), `bench/verify/acr/RaftWalMembershipSafety.lean` (Raft WAL, joint membership)
   - `bench/verify/otel/OtelContextProofs.lean` (W3C Trace Context and Baggage in `lib/otel/core.aln`), `bench/verify/otel/OtelProtoProofs.lean` (OTLP v1.3.2 wire encoding in `lib/otel/`), `bench/verify/otel/OtelSamplerProofs.lean` (OTel sampler decisions in `lib/otel/`)
-- **`pinned-model`** (runtime constants unless noted): `bench/verify/acr/A64PreemptSafe.lean` (AArch64 preemption safepoint ABI, register frame), `bench/verify/acr/AdaptiveNurseryEpollH3Safety.lean` (nursery, epoll, H3 pool), `bench/verify/acr/ChaseLevDequeSafety.lean` (work-stealing deque layout, capacity)
+- **`pinned-model`** (runtime constants unless noted): `bench/verify/acr/A64PreemptSafe.lean` (AArch64 preemption safepoint ABI, register frame), `bench/verify/acr/AdaptiveNurseryEpollH3Safety.lean` (nursery, epoll, H3 pool)
+  - `bench/verify/acr/ChaseLevDequeSafety.lean` left this list: `check-chaselev-layout.aln` now pins its layout to `src/acr/`.
   - `bench/verify/acr/DirectHandoff.lean` (ACR direct handoff scheduler invariants), `bench/verify/acr/DirtyIoOffloadSafety.lean` (dirty I/O pool queue, state tags), `bench/verify/acr/GcSemiSpaceSafety.lean` (two-generation semi-space GC layout), `bench/verify/acr/PreemptSafe.lean` (x86-64 preemption safepoint ABI, stack)
   - `bench/verify/acr/SlabDetachment.lean` (slab allocator detachment), `bench/verify/acr/TemplateDeltaLaneSafety.lean` (template/delta lane framing), `bench/verify/acr/TreeShakePoolSafety.lean` (pool tree-shaking layout), `bench/verify/acr/UringPbufSafety.lean` (Linux `io_uring` provided-buffer ring layout)
   - `bench/verify/acr/UringSendZcSafety.lean` (Linux `io_uring` zero-copy send ring lifecycle), `bench/verify/alien_actor_sandbox_proofs.lean` (Linux seccomp-bpf, FD-table isolation), `bench/verify/alien_gc_hamt_proofs.lean` (GC and HAMT bitmask/layout)

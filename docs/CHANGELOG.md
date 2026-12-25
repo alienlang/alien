@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed slow [actor](acr.md) fan-out at 8 threads on AArch64 with 128-byte spacing of hot state, `isb` spin pauses, and lock-free spawns (follow-up native AArch64 tuning should re-measure the `1024`/`2048` spin limits in `rt_spin_lock`, `rt_acr_pool_lock`, and `xa-acr-links-worker-spin` calibrated for `yield` once running with `isb`).
 - FlashAttention backward launch ordering and argument packing, FP8 post-epilogue packing, and transformer tensor-reference decoding now run in freestanding Typed Alien-S leaves. CUDA driver calls and capture error handling remain in the host adapter.
 - Source faults now break the proofs of 764 of 766 public theorems in the proof modules of 23
   [checked codec suites](verification-and-security.md), up from 590. The other two are arithmetic facts about `swiss_map`
