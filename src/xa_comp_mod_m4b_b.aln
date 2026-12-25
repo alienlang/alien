@@ -954,7 +954,6 @@
          (kd2 (if (and o2 (nth 1 ptw) (pairp kd1))
                 (cons (put (car kd1) '__ro_fns__ (xa-air-pwf-ro-fns (nth 1 ptw) (map))) (cdr kd1)) kd1)))
     (cons ptw (xa-lvf-par-attach-kd kd2 ptw (cdr wcr) cmod prof flm on-p))))
-
 ;; Compile already-lowered AIR-H functions in a parallel fused pipeline (LPT chunks + single-wave RT overlap when JIT),
 ;; overlapping `bclo-tbl`, deferred `chk`, and (at `-O2`) `ipa-hrel` behind user codegen with exact hit recompilation.
 (def xa-air-m4b-finish-hmod-par (cmod0 top-fn prof hfuncs-in mod-data chk) (!fs-ro !try)
@@ -964,9 +963,10 @@
          (hfuncs0 (if (and (xa-air-m4b-rmv-any-p hfuncs) (not (xa-air-m4b-any-raw-mv-p hfuncs)))
                     (xa-air-w13b-promote-mod hfuncs dk0)
                     hfuncs))
-         (wcr (xa-air-wproof-certify-fns-opt hfuncs0 dk0))
-         (data-kinds (cdr wcr))
-         (o2-p (xa-cmod-o2-p cmod0))
+         (wcr0 (xa-air-wproof-certify-fns-opt hfuncs0 dk0))
+         (data-kinds (cdr wcr0)) (o2-p (xa-cmod-o2-p cmod0))
+         (wcr (if (and o2-p (not (xa-cmod-opt-size-p cmod0)) (null prof))
+                (cons (xa-air-ipa-h-len-mod (car wcr0) mod-data (xa-air-wproof-tbl data-kinds)) data-kinds) wcr0))
          (hjit (xa-air-m4b-hfuncs-jit-p hfuncs0))
          (cmod-d-sc (if hjit (cons (map) nil) (xa-air-m4b-scan-sexp-bclos (xa-cmod-xcmdata cmod0) 'raw (map) nil)))
          (pre-jit-p (or hjit (xa-air-m4b-any-full-runtime-ref-p (cdr cmod-d-sc))))

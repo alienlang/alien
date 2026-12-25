@@ -2924,7 +2924,7 @@
 
 ;; Pre-allocation rematerialization: clones cheap constants live across calls/safepoints after marking loop-exit call blocks cold.
 (def xa-air-ra-remat-presplit (air-fn0 target)
-  (let* ((air-fn (xa-air-ra-xc-mark-exit-calls air-fn0 target))
+  (let* ((air-fn (xa-air-ra-xb-mark-bypass-calls (xa-air-ra-xc-mark-exit-calls air-fn0 target) target))
          (blocks (xa-air-fn-blocks air-fn)) (nb (vec-len blocks))
          (sc (if (fx= nb 0) nil
                (xa-air-ra-remat-pre-scan blocks 0 nb 0 nil 0 0 (xa-air-ra-tgt-name target)

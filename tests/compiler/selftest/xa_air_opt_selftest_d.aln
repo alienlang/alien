@@ -1730,7 +1730,7 @@
                               (append (xa-air-opt-w4p3-a64-budget-selftest)
                                 (append (xa-air-opt-w9-cwclo-funcall-selftest)
                                   (append (xa-air-opt-w8-r2j-cfg-parity-selftest)
-                                    (xa-air-opt-w4n-bitop-selftest)))))))))))))))))))
+                                    (append (xa-air-ihl-selftest) (append (xa-air-ra-xb-selftest) (xa-air-opt-w4n-bitop-selftest)))))))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -12081,3 +12081,166 @@
         (append (xa-air-opt-w4n-cn1-checks xa-air-opt-bitop-fold-fn "w4n-bitop")
           (append (xa-air-opt-w4n-cn1-checks xa-air-opt-r2-and-zext-fn "w4n-andz")
             (append (xa-air-opt-w4n-bitop-st-d) (xa-air-opt-w4n-bitop-st-e))))))))
+
+;; AIR-H function `nm` of one vector parameter `v` with block text `blks`.
+(def- xa-air-ihl-st-fn ((nm str) (blks str)) -> str
+  (let ((k "((v val ((kind i64-vec))))"))
+    (cat "(func " nm " " k " -> (val) (attrs (effects read write alloc move hp trap)) (block e " k " " blks ") ")))
+
+;; Definitions of the vectors `a1` (length 1) and `a8` (length 8).
+(def- xa-air-ihl-st-mk () -> str
+  (cat "(= (z val) (h.const (i 0))) (= (k1 val) (h.const (i 1))) (= (k8 val) (h.const (i 8))) "
+       "(= (a1 val) (call.rt (sym rt_b_i64_vec_make) k1 z)) (= (a8 val) (call.rt (sym rt_b_i64_vec_make) k8 z)) "))
+
+;; Run the AIR-H exact-length IPA on functions `fns`, `poke` and a `top` that defines `a1` and `a8`, then runs `body`.
+;; Returns `(len-fact . spec-stamp)` of private `poke`, or `'err` when the fixture does not parse.
+(def- xa-air-ihl-st-mod ((fns str) (body str))
+  (let* ((pr (xa-air-parse-str
+               (cat "(air-module m " (xa-air-ihl-st-fn "poke" "(ret v))") fns
+                    "(func top () -> (val) (attrs (effects read write alloc move hp trap)) (block e () " (xa-air-ihl-st-mk) body ")))"))))
+    (if (xa-air-err-p pr) 'err
+      (let* ((fns (xa-obj-add-fn-attr-fns (xa-air-mod-funcs (cdr pr)) "mod-local" nil))
+             (m (xa-air-mk-mod "m" nil (xa-air-ipa-h-len-mod fns nil nil) nil))
+             (fn (xa-air-opt-st-find-fn m "poke")))
+        (cons (xa-air-dp-len-is-fact (xa-air-v-param-facts (car (xa-air-fn-params fn))))
+              (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "ipa-param-spec"))))))
+;; The same on `top -> mid -> poke`, where `mid` has blocks `blks`.
+(def- xa-air-ihl-st-run ((blks str) (body str)) (xa-air-ihl-st-mod (xa-air-ihl-st-fn "mid" (cat (xa-air-ihl-st-mk) blks)) body))
+
+;; Block `y` of function `x` passes `poke` first length 8, then length 1. Block `c` of `a:b` meets length 1 in the same
+;; round that `x` does. When both blocks share a fixpoint key, `x` misses its own change and `poke` keeps length 8.
+(def- xa-air-ihl-st-alias ((x str) (y str))
+  (let ((p " ((p val ((kind i64-vec)))) "))
+    (xa-air-ihl-st-mod
+      (cat (xa-air-ihl-st-fn "a:b" (cat "(jump c v)) (block c" p "(ret p))"))
+           (xa-air-ihl-st-fn x (cat "(jump " y " v)) (block " y p "(= (r val) (call (sym poke) p)) (ret r))"))
+           (xa-air-ihl-st-fn "u1" "(= (r val) (call (sym u2) v)) (ret r))")
+           (xa-air-ihl-st-fn "u2" (cat "(= (r val) (call (sym " x ") v)) (ret r))"))
+           (xa-air-ihl-st-fn "w1" "(= (r val) (call (sym w2) v)) (ret r))")
+           (xa-air-ihl-st-fn "w2" "(= (r val) (call (sym a:b) v)) (ret r))"))
+      (cat "(= (r1 val) (call (sym " x ") a8)) (= (r2 val) (call (sym u1) a1)) (= (r3 val) (call (sym w1) a1)) (ret r3)"))))
+
+;; Exact-length IPA soundness: `h.case`-only values and blocks, handlers and indirect returns must defeat the
+;; `(len-is 8)` fact on `poke`, while the plain-edge control keeps it and records the specialization.
+(def xa-air-ihl-selftest ()
+  (let* ((via "(= (r val) (call (sym mid) a8)) (ret r)")
+         (ret-poke "(= (q val) (call (sym mid) a8) (facts (kind i64-vec))) (= (r val) (call (sym poke) q)) (ret r)")
+         (arm "(block arm ((p val ((kind i64-vec)))) (= (r val) (call (sym poke) p)) (ret r))")
+         (arm1 "(block arm () (= (r val) (call (sym poke) a1)) (ret r))"))
+    (xa-air-opt-licm-st-fails
+      (list
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-run (cat "(jump arm v)) " arm) via) (cons 8 t)) "ihl-jump-param-control")
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-run "(ret a8))" ret-poke) (cons 8 t)) "ihl-ret-len-control")
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-run "(ret v))" ret-poke) (cons 8 t)) "ihl-len-preserving-control")
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-run (cat "(h.case z (blk arm a1)) (jump arm v)) " arm) via) (cons nil nil))
+          "ihl-hcase-arm-param")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run (cat "(h.case z (blk arm)) (= (r0 val) (call (sym poke) v)) (ret r0)) " arm1) via) (cons nil nil))
+          "ihl-hcase-only-arm")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run (cat "(h.catch.enter (blk hnd)) (h.case z (blk arm)) (= (r0 val) (call (sym poke) v)) (h.catch.exit) (ret r0)) "
+                                         arm1 " (block hnd ((hv val)) (attrs handler) (ret hv))") via) (cons nil nil))
+          "ihl-hcase-arm-beside-handler")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run "(h.case z (blk arm)) (ret v)) (block arm () (ret a1))" ret-poke) (cons nil nil)) "ihl-hcase-len-preserving")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run "(h.catch.enter (blk hnd)) (h.catch.exit) (ret a8)) (block hnd ((hv val)) (attrs handler) (ret hv))" ret-poke)
+                 (cons nil nil)) "ihl-handler-ret")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run "(= (c b1) (h.eq v z)) (br c x y)) (block x () (ret a8)) (block y () (tailcall.clo v))" ret-poke)
+                 (cons nil nil)) "ihl-tailcall-clo-ret")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ihl-st-run "(= (c b1) (h.eq v z)) (br c x y)) (block x () (ret a8)) (block y () (ret a1 a1))" ret-poke)
+                 (cons nil nil)) "ihl-multi-value-ret")
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-alias "x" "y") (cons nil nil)) "ihl-distinct-block-keys")
+        (xa-air-opt-licm-st-check (equal (xa-air-ihl-st-alias "a" "b:c") (cons nil nil)) "ihl-colon-block-keys"))
+      nil)))
+
+;; Parse AIR-L module text, run the production `-O2` module optimizer and print the result, for pins that evaluate and
+;; natively run the optimized module.
+(def xa-air-opt-l-o2-str (src)
+  (let ((pr (xa-air-parse-str src)))
+    (if (xa-air-err-p pr) (error (cdr pr))
+      (let ((r (xa-air-opt-l-mod-prof (cdr pr) 'o2)))
+        (if (xa-air-err-p r) (error (cdr r)) (xa-air-print-mod (cdr r)))))))
+
+;; Names of the blocks of `(func f ((n i64) (q i64)) ...)` with blocks `blks` that the bypass pass marks cold.
+(def- xa-air-ra-xb-st-cold-loop ((bs vec) (i i64) acc)
+  (if (fx>= i (vec-len bs)) (reverse acc)
+    (let ((b (vec-ref bs i)))
+      (xa-air-ra-xb-st-cold-loop bs (fx+ i 1)
+        (if (xa-air-v-has-attr-p (xa-air-blk-attrs b) "cold") (cons (str (xa-air-blk-name b)) acc) acc)))))
+(def- xa-air-ra-xb-st-cold ((blks str))
+  (let ((pr (xa-air-parse-str
+              (cat "(air-module m (func f ((n i64) (q i64)) -> (i64) (attrs (effects) (caps) loop-opt) "
+                   "(block e ((n i64) (q i64)) (jump h1 n)) " blks "))"))))
+    (if (xa-air-err-p pr) (cdr pr)
+      (xa-air-ra-xb-st-cold-loop
+        (xa-air-fn-blocks (xa-air-ra-xb-mark-bypass-calls (car (xa-air-mod-funcs (cdr pr))) (xa-air-ra-target-x64))) 0 nil))))
+
+;; A call is cold only when an iteration of its own innermost loop bypasses it. A call-free cycle in a disjoint loop, a
+;; nested loop or the enclosing loop does not count.
+(def xa-air-ra-xb-selftest ()
+  (let* ((hd "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c b1 x1)) ")
+         (call "(block b1 () (= (r i64) (call (sym g) i)) (jump l1)) ")
+         (lt "(block l1 () (= (i2 i64) (l.sub i (i 1))) (jump h1 i2)) ")
+         (byp (cat "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c d1 x1)) "
+                   "(block d1 () (= (s b1) (l.eq i q)) (br s b1 l1)) "))
+         (loop2 (cat "(block x1 () (jump h2 n)) (block h2 ((j i64)) (= (c2 b1) (l.gt j (i 0))) (br c2 b2 x2)) "
+                     "(block b2 () (= (j2 i64) (l.sub j (i 1))) (jump h2 j2)) (block x2 () (ret q))"))
+         (byp2 (cat "(block x1 () (jump h2 n)) (block h2 ((j i64)) (= (c2 b1) (l.gt j (i 0))) (br c2 d2 x2)) "
+                    "(block d2 () (= (s2 b1) (l.eq j q)) (br s2 b2 l2)) (block b2 () (= (r2 i64) (call (sym g) j)) (jump l2)) "
+                    "(block l2 () (= (j2 i64) (l.sub j (i 1))) (jump h2 j2)) (block x2 () (ret q))"))
+         (ret "(block x1 () (ret q))")
+         (dia0 "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c b1 b2)) (block b1 () (= (r i64) (call (sym ")
+         (dia1 ") i)) (jump j r)) (block b2 () (jump j q)) (block j ((p i64)) (= (s i64) (l.add p q)) (ret s))"))
+    (xa-air-opt-licm-st-fails
+      (list
+        (xa-air-opt-licm-st-check (equal (xa-air-ra-xb-st-cold (cat byp call lt ret)) (list "b1")) "xb-own-loop-bypass-control")
+        (xa-air-opt-licm-st-check (equal (xa-air-ra-xb-st-cold (cat dia0 "g" dia1)) (list "b1")) "xb-diamond-control")
+        ;; The call-free arm of a self-recursive function is its base case, not a hot path around a rare call.
+        (xa-air-opt-licm-st-check (null (xa-air-ra-xb-st-cold (cat dia0 "f" dia1))) "xb-diamond-self-recursive")
+        (xa-air-opt-licm-st-check (null (xa-air-ra-xb-st-cold (cat hd call lt ret))) "xb-mandatory")
+        (xa-air-opt-licm-st-check (null (xa-air-ra-xb-st-cold (cat hd call lt loop2))) "xb-disjoint-call-free-loop")
+        (xa-air-opt-licm-st-check (equal (xa-air-ra-xb-st-cold (cat byp call lt loop2)) (list "b1")) "xb-bypass-then-disjoint")
+        (xa-air-opt-licm-st-check (equal (xa-air-ra-xb-st-cold (cat hd call lt byp2)) (list "b2")) "xb-mandatory-then-bypass")
+        ;; The call runs once per outer iteration ahead of a call-free inner loop.
+        (xa-air-opt-licm-st-check
+          (null (xa-air-ra-xb-st-cold
+                  (cat hd "(block b1 () (= (r i64) (call (sym g) i)) (jump h2 n)) (block h2 ((j i64)) (= (c2 b1) (l.gt j (i 0))) (br c2 b2 l1)) "
+                       "(block b2 () (= (j2 i64) (l.sub j (i 1))) (jump h2 j2)) " lt ret))) "xb-nested-call-free-inner")
+        ;; The enclosing loop skips the inner body when the inner trip count is zero.
+        (xa-air-opt-licm-st-check
+          (null (xa-air-ra-xb-st-cold
+                  (cat hd "(block b1 () (jump h2 n)) (block h2 ((j i64)) (= (c2 b1) (l.gt j (i 0))) (br c2 b2 l1)) "
+                       "(block b2 () (= (r i64) (call (sym g) j)) (jump l2)) (block l2 () (= (j2 i64) (l.sub j (i 1))) (jump h2 j2)) "
+                       lt ret))) "xb-enclosing-zero-trip")
+        ;; x86-64 MIR R2-03 untag guard: entry i64 param reaching sub 1|2|5 (directly, via block param, or chained) + l.fix.word or ret.
+        (xa-air-opt-licm-st-check
+          (null (xa-air-ra-xb-st-cold
+                  (cat "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c m b1)) "
+                       "(block b1 () (= (r i64) (call (sym g) i)) (jump m)) "
+                       "(block m () (jump t1 (i 2))) "
+                       "(block t1 ((v i64)) (= (u i64) (l.sub n v)) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) (ret q))")))
+          "xb-diamond-untag-fixword-param")
+        (xa-air-opt-licm-st-check
+          (equal (xa-air-ra-xb-st-cold
+                   (cat "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c m b1)) "
+                        "(block b1 () (= (r i64) (call (sym g) i)) (jump m)) "
+                        "(block m () (jump t1 (i 3))) "
+                        "(block t1 ((v i64)) (= (u i64) (l.sub n v)) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) (ret q))"))
+                 (list "b1"))
+          "xb-diamond-untag-fixword-safe3")
+        (xa-air-opt-licm-st-check
+          (null (xa-air-ra-xb-st-cold
+                  (cat "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c m b1)) "
+                       "(block b1 () (= (r i64) (call (sym g) i)) (jump m)) "
+                       "(block m () (= (t0 i64) (l.add n (i 3))) (= (u i64) (l.sub t0 (i 4))) (= (s i64) (l.shl u (i 3))) (= (w val) (l.fix.word s)) (ret q))")))
+          "xb-diamond-untag-fixword-chain")
+        (xa-air-opt-licm-st-check
+          (null (xa-air-ra-xb-st-cold
+                  (cat "(block h1 ((i i64)) (= (c b1) (l.gt i (i 0))) (br c m b1)) "
+                       "(block b1 () (= (r i64) (call (sym g) i)) (jump m)) "
+                       "(block m () (= (u i64) (l.sub n (i 1))) (ret u))")))
+          "xb-diamond-untag-ret"))
+      nil)))

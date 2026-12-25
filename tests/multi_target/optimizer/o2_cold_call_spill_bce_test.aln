@@ -1,0 +1,400 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/o2_cold_call_spill_bce_test.aln -- Regression test for -O2 cold-call spill
+;;; shrink-wrapping (loop-body and diamond bypassable slow-path calls) and large multi-module (>= 64 fns)
+;;; known-buffer-length (len-is K) + scaled/unsigned-range BCE retention.
+;;; Verifies disassembly invariants, -O0/-O1/-O2/-Os semantic parity, GC64K root preservation across
+;;; allocating cold calls, and --verify-ir soundness.
+;;; Usage: [ALIEN=...] [IRV=...] ./tests/multi_target/optimizer/o2_cold_call_spill_bce_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (count-of env-or find-qemu join-path no-skip-mode-p run-cmd))
+
+;; Fail closed immediately with `msg` if `ok` is false.
+(def- assert-ok ((ok bool) (msg str)) -> nil
+  (if ok nil (error msg)))
+
+;; Run `argv` and fail closed with `label` on non-zero exit.
+(def- must-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat label " failed: " (cdr r))))))
+
+;; Keep the build above the 64-function parallel-codegen threshold.
+(def- mk-filler-fns ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (let* ((nm (cat "pad-fn-" (str i)))
+           (body (cat "(def " nm " ((x i64) (y i64)) -> i64\n"
+                      "  (if (fx> x 0) (fx+ (fx* x " (str (fx+ i 3)) ") (fx- y " (str (fx+ i 1)) "))\n"
+                      "    (fx- (fx* y " (str (fx+ i 5)) ") x)))\n")))
+      (mk-filler-fns (fx+ i 1) k (strbuf-push-str! sb body)))))
+
+;; Generate sum expression invoking all `k` filler functions so tree-shaking keeps every function live.
+(def- mk-filler-calls ((i i64) (k i64) (acc str)) -> str
+  (if (fx>= i k) acc
+    (mk-filler-calls (fx+ i 1) k
+      (cat "(fx+ (hm/pad-fn-" (str i) " (hm/pad-fn-" (str i) " 1 2) 3) " acc ")"))))
+
+;; Use small unary pads here: larger bodies change the inlining plan and can
+;; hide the caller-first pruning bug on the shortest chain. `sig` and `access` complete poke.
+(def- chain-writer ((i i64) (sb !strbuf) (acc str) (sig str) (access str)) -> str
+  (if (fx= i 80)
+    (cat (strbuf-to-str sb) "(def- poke " sig " !io\n  (print (str " acc ")) " access ")\n")
+    (let* ((nm (cat "pad" (str i)))
+           (body (cat "(def- " nm " ((x i64)) -> i64 (if (fx> x 0) (fx* x "
+                      (str (fx+ i 1)) ") (fx- x " (str i) ")))\n")))
+      (chain-writer (fx+ i 1) (strbuf-push-str! sb body) (cat "(fx+ (" nm " (" nm " 2)) " acc ")") sig access))))
+
+;; Caller first: only the last function changes length. Each wrapper has a
+;; direct return and a tail call whose invalidation must propagate to g1.
+(def- chain-src ((i i64) (depth i64) (sb !strbuf)) -> str
+  (let (((out !strbuf) (strbuf-push-str! sb (cat "(def- g" (str i) " ((v !i64-vec)) -> !i64-vec "))))
+    (if (fx= i depth)
+      (strbuf-to-str (strbuf-push-str! out "(i64-vec-make 1 42))\n"))
+      (chain-src (fx+ i 1) depth
+        (strbuf-push-str! out (cat "(if (fx= (len v) 0) v (g" (str (fx+ i 1)) " v)))\n"))))))
+
+;; Poke must check index 4 against the returned length 1, not g1's input length 8.
+;; Keep the sibling live and the writer out of line, with all 80 private pads reachable.
+(def- check-chain ((alien str) (wd str) (depth i64)) -> nil (!fs !exec)
+  (let* ((src (join-path wd (cat "chain" (str depth) ".aln")))
+         (bin (join-path wd (cat "chain" (str depth))))
+         (label (cat "-O2 chain depth " (str depth))))
+    (write-file src (cat (chain-src 1 depth (strbuf-new 1024))
+      (chain-writer 0 (strbuf-new 8192) "0" "((v !i64-vec)) -> !i64-vec" "(i64-vec-set v 4 99)")
+      "(def xa-cli-main () -> i64 !io\n"
+      "  (let* (((v !i64-vec) (g1 (i64-vec-make 8 0)))\n"
+      "         ((sibling !i64-vec) (i64-vec-make 8 17)) ((w !i64-vec) (poke v)))\n"
+      "    (print (str (list (i64-vec-ref w 0) (i64-vec-ref sibling 0)))) 0))\n"))
+    (must-run label (list alien "-O2" "--file" src "--out-elf" bin))
+    (assert-bounds-trap label bin)))
+
+;; Run `bin` and require the runtime bounds error.
+(def- assert-bounds-trap ((label str) (bin str)) -> nil !exec
+  (let ((r (sh/exec-cmd (list bin) "")))
+    (assert-ok (and (fx= (at r 0) 1) (s/contains (at r 2) "Index out of bounds"))
+      (cat label ": expected bounds trap, got " (str r)))))
+
+;; mk-bad returns length 8 for even n, else length 1 through `escape`: an exit that no direct return shows.
+;; Every call site must keep the length unknown, so poke traps at index 4. The prints keep mk-bad out of line.
+(def- check-escape ((alien str) (wd str) (name str) (escape str)) -> nil (!fs !exec)
+  (let* ((src (join-path wd (cat "escape-" name ".aln")))
+         (bin (join-path wd (cat "escape-" name)))
+         (label (cat "-O2 mixed-length " name)))
+    (write-file src (cat (chain-writer 0 (strbuf-new 8192) "0" "((v i64-vec)) -> i64" "(i64-vec-ref v 4)")
+      "(def- one () -> i64-vec (i64-vec-make 1 42))\n(def- two () -> i64-vec (i64-vec-make 2 43))\n"
+      "(def- mk-bad ((n i64) (f fn)) -> i64-vec (!io !try)\n"
+      "  (progn (print (cat \"a\" (str n))) (print (cat \"b\" (str (fx* n 3)))) (print (cat \"c\" (str (fx* n 7))))\n"
+      "    " escape "))\n"
+      "(def xa-cli-main () -> i64 (!io !try)\n"
+      "  (let* ((n (len (cli-args))) (fs (list one two)) (sib (mk-bad 0 (nth n fs))) (v (mk-bad 1 (nth n fs))) (w (poke v)))\n"
+      "    (print (str (list w (i64-vec-ref sib 0)))) 0))\n"))
+    (must-run label (list alien "-O2" "--file" src "--out-elf" bin))
+    (assert-bounds-trap label bin)))
+
+;; Path of the compiler self-test binary, or nil after a printed skip. Fails instead under ALIEN_NO_SKIP.
+(def- selftest-bin ((label str)) -> (? str) (!io !fs-ro !exec)
+  (let ((st (env-or "ALIEN_SELFTEST_BIN" "./build/alien-compiler-selftest")))
+    (cond ((sh/file-p st) st)
+          ((no-skip-mode-p) (error (cat "missing " st)))
+          (t (print (cat "[SKIP] " label ": " st " not found")) nil))))
+
+;; Run the zero-argument self-test `fname`, which returns the list of failed checks.
+(def- check-selftest ((fname str)) -> nil (!io !fs-ro !exec)
+  (let ((st (selftest-bin fname)))
+    (if (null st) nil
+      (let ((out (s/trim (must-run fname (list st "--call" fname)))))
+        (assert-ok (equal out "nil") (cat fname " failed: " out))))))
+
+;; AIR-L module with one function `pick` of parameters `ps` and entry block `body`, plus result blocks one, two and z (3).
+(def- pick-mod-src ((ps str) (body str)) -> str
+  (cat "(air-module pin (attrs privileged)\n"
+       "  (func pick (" ps ") -> (i64) (attrs (effects read) (caps) noguard loop-opt)\n"
+       "    (block e (" ps ") " body "\n"
+       "    (block z () (ret (i 3)))\n"
+       "    (block one () (ret (i 1)))\n"
+       "    (block two () (ret (i 2)))))\n"))
+
+;; Machine code loading `args` into `regs`. A string becomes a stack object at `off` holding only its length word.
+(def- native-args (args regs (off i64) (acc str)) -> str
+  (if (null args) acc
+    (let ((r (str (car regs))) (a (car args)))
+      (native-args (cdr args) (cdr regs) (fx+ off 32)
+        (cat acc
+          (if (stringp a)
+            (cat " (\"mov-ri\" 0 " (str (len a)) ") (\"mov-mr\" 4 " (str (fx+ off 8)) " 0) (\"mov-rr\" " r " 4) (\"add-ri\" " r " " (str (fx+ off 2)) ")")
+            (cat " (\"mov-ri\" " r " " (str a) ")")))))))
+
+;; Evaluate `pick` of the AIR-L module text `src` on `args` with alien-air-eval and as a native x86-64 ELF whose exit
+;; status is the result. Both must equal `want`.
+(def- check-pick ((st str) (wd str) (label str) (src str) args (want i64)) -> nil (!fs !exec)
+  (let* ((af (join-path wd "pick.air")) (xf (join-path wd "pick_x64.aln")) (bin (join-path wd "pick_x64"))
+         (what (cat label " " (str args)))
+         (ev (s/trim (must-run (cat what " air-eval")
+                       (list (env-or "AIR_EVAL" "./build/alien-air-eval") "--file" (progn (write-file af src) af)
+                             "--call" "pick" "--args" (str args))))))
+    (assert-ok (equal ev (str want)) (cat what ": air-eval returned " ev ", expected " (str want)))
+    ;; Point GS at a 1 KiB stack block for the epilogue root slot, then call `pick`.
+    (write-file xf (cat src "((\"label\" \"_start\") (\"sub-ri\" 4 1024) (\"mov-ri\" 0 158) (\"mov-ri\" 7 4097) (\"mov-rr\" 6 4) (\"syscall\")"
+                        (native-args args '(7 6 2 1) 768 "")
+                        " (\"call\" \"xfn_pick\") (\"mov-rr\" 7 0) (\"mov-ri\" 0 60) (\"syscall\"))\n()\n"))
+    (must-run (cat what " x86-64 build") (list st "--call" "xa-be-x64-emit-air-raw-elf" "--aln-file-arg" xf "--out-elf" bin))
+    (must-run "chmod" (list "/bin/chmod" "+x" bin))
+    (let ((r (sh/exec-cmd (list bin) "")))
+      (assert-ok (fx= (at r 0) want) (cat what ": native exit " (str (at r 0)) ", expected " (str want))))))
+
+;; Run every `(args want)` of `cases` on `src` before and after the `-O2` optimizer.
+(def- check-cases ((st str) (wd str) (label str) (src str) (opt str) cases) -> nil (!fs !exec)
+  (if (null cases) nil
+    (let ((args (nth 0 (car cases))) (want (nth 1 (car cases))))
+      (check-pick st wd (cat label " -O0") src args want)
+      (check-pick st wd (cat label " -O2") opt args want)
+      (check-cases st wd label src opt (cdr cases)))))
+(def- check-names ((st str) (wd str) (label str) (src str) cases) -> nil (!fs !exec)
+  (check-cases st wd label src (must-run (cat label " optimizer") (list st "--call" "xa-air-opt-l-o2-str" "--arg" src "--raw")) cases))
+
+;; For each name pair `(v x)`: a false `x <u 42` must say nothing about `v <u 42`. The lower-bound fact on `x` is
+;; recorded only when `x` is known nonnegative, so check that form (`1 <= x <= 101`) and the unknown-sign form.
+(def- check-name-pairs ((st str) (wd str) ps) -> nil (!fs !exec)
+  (if (null ps) nil
+    (let* ((v (nth 0 (car ps))) (x (nth 1 (car ps))) (sig (cat "(" v " i64) (" x " i64)"))
+           (tst (cat "(= (c2 b1) (l.ult " x " (i 42))) (br c2 z v))\n    (block v () (= (c3 b1) (l.ult " v " (i 42))) (br c3 one two))")))
+      (check-names st wd (cat v "/" x " nonnegative")
+        (pick-mod-src sig (cat "(= (d i64) (l.sub " x " (i 1))) (= (c1 b1) (l.ugt d (i 100))) (br c1 z w))\n    (block w () " tst))
+        '(((99 50) 2) ((41 50) 1) ((99 7) 3) ((41 -1) 3)))
+      (check-names st wd (cat v "/" x " unknown sign") (pick-mod-src sig tst)
+        '(((99 50) 2) ((41 -1) 1) ((99 7) 3) ((-1 -1) 2)))
+      (check-name-pairs st wd (cdr ps)))))
+
+;; Legal names that build the same unframed fact key must stay distinct after `-O2`. With variable limits the pairs
+;; `(a, b:v:c)` and `(a:v:b, c)` both spelled "a:v:b:v:c" as an upper bound, a window and a lower bound.
+(def- check-fact-names ((wd str)) -> nil (!io !fs !fs-ro !exec)
+  (let ((st (selftest-bin "AIR-L name collision")))
+    (if (null st) nil
+      (let* ((s2 "ab") (s8 "abcdefgh") (s40 "abcdefghabcdefghabcdefghabcdefghabcdefgh")
+             (sig "(s val ((kind string))) (u val ((kind string))) (a i64) (a:v:b i64)")
+             (lens "(= (b:v:c i64) (l.load (type i64) s (i 6))) (= (c i64) (l.load (type i64) u (i 6))) "))
+        (check-names st wd "ulo/i:42"
+          (pick-mod-src "(ulo i64) (i:42 i64)"
+            "(= (c1 b1) (l.ult (i 0) i:42)) (br c1 x z))\n    (block x () (= (c2 b1) (l.ult ulo (i 42))) (br c2 one two))")
+          '(((99 1) 2) ((41 1) 1) ((41 0) 3)))
+        (check-name-pairs st wd '(("ge:x" "x") ("a:b" "b:c") ("w:x" "x") ("g:1:x" "x") ("u:1:x" "x") ("w:1:x" "x") ("x" "ge:x")))
+        (check-names st wd "upper bound"
+          (pick-mod-src sig (cat lens "(= (c1 b1) (l.ult a b:v:c)) (br c1 w z))\n"
+                                 "    (block w () (= (c2 b1) (l.ult a:v:b c)) (br c2 one two))"))
+          (list (list (list s8 s2 3 7) 2) (list (list s8 s2 3 1) 1) (list (list s2 s8 3 7) 3)))
+        ;; Offset 20 is outside the length-chain rewrite, so the window facts `a + [0, 20] <u L` decide this one.
+        (check-names st wd "window"
+          (pick-mod-src sig (cat lens "(= (c1 b1) (l.ult a b:v:c)) (br c1 g z))\n"
+                                 "    (block g () (= (a1 i64) (l.add a (i 20))) (= (c3 b1) (l.ult a1 b:v:c)) (br c3 w z))\n"
+                                 "    (block w () (= (y1 i64) (l.add a:v:b (i 20))) (= (c2 b1) (l.ult y1 c)) (br c2 one two))"))
+          (list (list (list s40 s2 3 7) 2) (list (list s40 s40 3 7) 1) (list (list s8 s40 3 7) 3)))
+        ;; `a >=u b:v:c` must not make `a:v:b + c <u c` false: with a:v:b = -1 it is true.
+        (check-names st wd "lower bound"
+          (pick-mod-src sig (cat lens "(= (d i64) (l.sub a (i 1))) (= (c0 b1) (l.ugt d (i 100))) (br c0 z g))\n"
+                                 "    (block g () (= (c1 b1) (l.ult a b:v:c)) (br c1 z w))\n"
+                                 "    (block w () (= (y i64) (l.add a:v:b c)) (= (c2 b1) (l.ult y c)) (br c2 one two))"))
+          (list (list (list s2 s8 50 -1) 1) (list (list s2 s8 50 7) 2) (list (list s8 s2 3 -1) 3)))))))
+
+;; Generate space-separated export names `pad-fn-0 ... pad-fn-(k-1)`.
+(def- mk-filler-exports ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (mk-filler-exports (fx+ i 1) k (strbuf-push-str! sb (cat " pad-fn-" (str i))))))
+
+;; Helper module source: allocates constant-length vectors, hosts allocating slow-path helpers and >= 72 fns.
+(def- helper-mod-src () -> str
+  (cat
+    "(module helper_mod\n"
+    "  (export mk-req2 mk-state8 slow-refill slow-scan slow-value" (mk-filler-exports 0 72 (strbuf-new 1024)) ")\n"
+    "  (def mk-req2 ((a i64) (b i64)) -> !i64-vec\n"
+    "    (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 a) 1 b))\n"
+    "  (def mk-state8 () -> !i64-vec (i64-vec-make 8 0))\n"
+    "  (def slow-refill ((st !i64-vec) (rem i64)) -> !i64-vec\n"
+    "    (let* ((s0 (cat \"refill-\" (str rem)))\n"
+    "           (s1 (cat s0 (cat \"-\" s0)))\n"
+    "           (k (len s1)))\n"
+    "      (i64-vec-set st 0 (fx+ (i64-vec-ref st 0) k))))\n"
+    "  (def slow-scan ((s str) (pos i64)) -> i64\n"
+    "    (if (fx>= pos (len s)) -1\n"
+    "      (if (fx= (byte s pos) 10) pos (slow-scan s (fx+ pos 1)))))\n"
+    "  (def slow-value ((n i64) (fail bool)) -> i64\n"
+    "    (let* ((s (cat \"slow-value-\" (str n))) (v (u8-vec-make 4096 (len s))))\n"
+    "      (if fail (error s) (u8-vec-ref v (fxand n 4095)))))\n"
+    (mk-filler-fns 0 72 (strbuf-new 8192))
+    ")\n"))
+
+;; Entry module source exercising cold-call shrink-wrapping, multi-module (len-is K) BCE, and range BCE.
+(def- main-mod-src () -> str
+  (cat
+    "(import helper_mod :as hm)\n"
+    "(def- hot-ring-loop ((st !i64-vec) (req &i64-vec) (src &u8-vec) (dst !u8-vec) (rem i64) (acc i64)) -> i64\n"
+    "  (if (fx<= rem 0)\n"
+    "    (fx+ acc (i64-vec-ref st 0))\n"
+    "    (let* ((plen (len src))\n"
+    "           (k0 (i64-vec-ref req 0))\n"
+    "           (k1 (i64-vec-ref req 1))\n"
+    "           ((st1 !i64-vec) (if (fx= (fxand rem 63) 1)\n"
+    "                             (hm/slow-refill st rem)\n"
+    "                             (i64-vec-set st 0 (fx+ (i64-vec-ref st 0) (fx+ k0 k1)))))\n"
+    "           ((dst0 !u8-vec) (u8-vec-set dst 0 (fxxor (u8-vec-ref src 0) 255)))\n"
+    "           ((dst1 !u8-vec) (u8-vec-copy dst0 0 src 0 plen))\n"
+    "           (chk (fx+ (u8-vec-ref dst1 0) (u8-vec-ref dst1 (fx- plen 1)))))\n"
+    "      (hot-ring-loop st1 req src dst1 (fx- rem 1) (fx+ acc chk)))))\n"
+    "(def- parse-hdr-fast ((s str)) -> i64\n"
+    "  (let ((n (len s)))\n"
+    "    (if (or (fx< n 16) (fx> n 8192))\n"
+    "      -1\n"
+    "      (let* ((w0 (bytes-u64-at s 0))\n"
+    "             (w1 (bytes-u64-at s 8))\n"
+    "             (b9 (byte s 9))\n"
+    "             (b10 (byte s 10))\n"
+    "             (b11 (byte s 11))\n"
+    "             (d (fx+ (fx* (fx- b9 48) 100) (fx+ (fx* (fx- b10 48) 10) (fx- b11 48))))\n"
+    "             (eol (if (and (fx>= n 17) (fx= (byte s 16) 10))\n"
+    "                    16\n"
+    "                    (hm/slow-scan s 12))))\n"
+    "        (fx+ (fx+ d eol) (if (u64= w0 w1) 1 0))))))\n"
+    ;; Two live doubles across the call, 64 allocations at 4 KiB each. Catch outside the loop.
+    "(def- hot-fp ((n i64) (x f64) (y f64) (fail bool)) -> f64\n"
+    "  (if (fx<= n 0) (f64+ x y)\n"
+    "    (let* ((live (f64+ x 0.25)) (k (if (fx= (fxand n 31) 1) (hm/slow-value n fail) 1)))\n"
+    "      (hot-fp (fx- n 1) (f64+ live (f64 k)) (f64+ y 0.5) fail))))\n"
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* (((req !i64-vec) (hm/mk-req2 3 5))\n"
+    "         ((st0 !i64-vec) (hm/mk-state8))\n"
+    "         ((dst0 !u8-vec) (u8-vec-make 1600 0))\n"
+    "         ((src64 !u8-vec) (u8-vec-make 64 42))\n"
+    "         ((src1220 !u8-vec) (u8-vec-make 1220 77))\n"
+    "         (r1 (hot-ring-loop st0 req src64 dst0 200 0))\n"
+    "         (r2 (hot-ring-loop (hm/mk-state8) req src1220 (u8-vec-make 1600 0) 80 0))\n"
+    "         (p0 (parse-hdr-fast \"\"))\n"
+    "         (p1 (parse-hdr-fast \"0123456789abcde\"))\n"
+    "         (p2 (parse-hdr-fast \"HTTP/1.1 200 OK\\r\\n\"))\n"
+    "         (p3 (parse-hdr-fast \"HTTP/1.1 404 NotFound\\r\\n\"))\n"
+    "         (pad " (mk-filler-calls 0 72 "0") ")\n"
+    "         (fp (hot-fp 2048 0.5 1.5 nil))\n"
+    "         (r (xa-try (lambda () (hot-fp 33 1.0 2.0 t)))))\n"
+    "    (if (and (f64= fp 4445.0) (eq (at r 0) 'err) (equal (at r 1) \"slow-value-33\"))\n"
+    "      nil (error \"cold f64 or throw mismatch\"))\n"
+    "    (print (cat (str r1) \" \" (str r2) \" \" (str p0) \" \" (str p1) \" \"\n"
+    "                (str p2) \" \" (str p3) \" \" (str pad)))\n"
+    "    0))\n"))
+
+;; Count disassembly lines containing `needle` before the first `call` to `stop-sym` (or end).
+(def- count-before-call ((ls (list str)) (needle str) (stop-sym str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((ln (car ls)))
+      (if (and (fx> (len stop-sym) 0) (fx>= (string-find ln stop-sym 0) 0))
+        acc
+        (count-before-call (cdr ls) needle stop-sym
+          (if (fx>= (string-find ln needle 0) 0) (fx+ acc 1) acc))))))
+
+;; With AT&T operands, (%rbp), is a stack source, not a spill store. Subtract
+;; prefix counts at backward jg targets to exclude setup, teardown and cold blocks.
+(def- check-reloads (ls starts (loads i64) (loops i64) (budget i64) (name str)) -> nil
+  (if (null ls)
+    (assert-ok (fx> loops 0) (cat name ": no loop backedge found"))
+    (let* ((ln (car ls)) (ts (s/split-ws ln))
+           (start (if (and (pairp ts) (pairp (cdr ts)) (equal (cadr ts) "jg"))
+                    (get starts (cat (nth 2 ts) ":")) nil))
+           (reload (and (s/contains ln "(%rbp),") (not (s/contains ln "lea")))))
+      (if (null start) nil
+        (assert-ok (fx<= (fx- loads start) budget)
+          (cat name ": " (str (fx- loads start)) " hot-loop stack reloads, expected <= " (str budget))))
+      (check-reloads (cdr ls) (if (null ts) starts (put starts (car ts) loads))
+        (if reload (fx+ loads 1) loads) (if (null start) loops (fx+ loops 1)) budget name))))
+
+;; Verify x86-64 -O2 disassembly invariants for hot-ring-loop and parse-hdr-fast.
+(def- check-disasm ((bin str)) -> nil !exec
+  (let* ((d-loop (must-run "objdump hot-ring-loop" (list "objdump" "-d" "--no-show-raw-insn" "--disassemble=hot-ring-loop" bin)))
+         (d-fp (must-run "objdump hot-fp" (list "objdump" "-d" "--no-show-raw-insn" "--disassemble=hot-fp" bin)))
+         (d-hdr (must-run "objdump parse-hdr-fast" (list "objdump" "-d" "--disassemble=parse-hdr-fast" bin)))
+         (loop-ls (s/split-lines d-loop))
+         (hdr-ls (s/split-lines d-hdr)))
+    ;; 1. Multi-module (len-is 1600) folded dst length to $0x640 and eliminated req length checks.
+    (assert-ok (fx> (count-of d-loop "$0x640" 0 0) 0)
+      (cat "expected (len-is 1600) folded to $0x640 in hot-ring-loop:\n" d-loop))
+    (assert-ok (fx= (count-before-call loop-ls "cmp    $0x2," "slow-refill" 0) 0)
+      (cat "expected req (len-is 2) bounds check eliminated in hot-ring-loop:\n" d-loop))
+    ;; 2. Check the full ring loop (including copy alternatives) and the isolated FP loop.
+    (check-reloads loop-ls (map) 0 0 6 "hot-ring-loop")
+    (check-reloads (s/split-lines d-fp) (map) 0 0 0 "hot-fp")
+    (assert-ok (and (s/contains d-fp "slow-value") (s/contains d-fp "addsd"))
+      "expected floating-point loop with out-of-line slow-value")
+    (assert-ok (fx> (count-of d-loop "slow-refill" 0 0) 0)
+      (cat "expected slow-refill call present in hot-ring-loop:\n" d-loop))
+    ;; 3. Scaled/unsigned-range string BCE in parse-hdr-fast: zero cmp $0x7/$0x9/$0xa/$0xb/$0xf/$0x10.
+    (assert-ok (s/contains d-hdr "<parse-hdr-fast>:") "missing parse-hdr-fast disassembly")
+    (assert-ok (fx= (count-of d-hdr "cmp    $0x7," 0 0) 0)
+      (cat "expected cmp $0x7 eliminated in parse-hdr-fast:\n" d-hdr))
+    (assert-ok (fx= (count-of d-hdr "cmp    $0xf," 0 0) 0)
+      (cat "expected cmp $0xf eliminated in parse-hdr-fast:\n" d-hdr))
+    (assert-ok (fx= (count-of d-hdr "cmp    $0x9," 0 0) 0)
+      (cat "expected cmp $0x9 eliminated in parse-hdr-fast:\n" d-hdr))
+    (assert-ok (fx= (count-of d-hdr "cmp    $0xa," 0 0) 0)
+      (cat "expected cmp $0xa eliminated in parse-hdr-fast:\n" d-hdr))
+    (assert-ok (fx= (count-of d-hdr "cmp    $0xb," 0 0) 0)
+      (cat "expected cmp $0xb eliminated in parse-hdr-fast:\n" d-hdr))
+    (assert-ok (fx= (count-of d-hdr "cmp    $0x10," 0 0) 0)
+      (cat "expected cmp $0x10 eliminated in parse-hdr-fast:\n" d-hdr))))
+
+;; Entry point: build multi-module corpus across -O0/-O1/-O2/-Os, verify parity, GC64K, --verify-ir, and disasm.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((args (cli-args))
+         (own-wd (null args))
+         (wd (if own-wd (sh/mktemp-dir "alien-o2-ccsbce") (car args)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (hmod (join-path wd "helper_mod.aln"))
+         (mmod (join-path wd "main_mod.aln"))
+         (b-o0 (join-path wd "bin_o0"))
+         (b-o1 (join-path wd "bin_o1"))
+         (b-o2 (join-path wd "bin_o2"))
+         (b-o2g (join-path wd "bin_o2g"))
+         (b-os (join-path wd "bin_os"))
+         (b-o2v (join-path wd "bin_o2v")))
+    (write-file hmod (helper-mod-src))
+    (write-file mmod (main-mod-src))
+    (must-run "build -O0" (list alien "-O0" "--lib-dir" wd "--file" mmod "--out-elf" b-o0))
+    (must-run "build -O1" (list alien "-O1" "--lib-dir" wd "--file" mmod "--out-elf" b-o1))
+    (must-run "build -O2" (list alien "-O2" "--lib-dir" wd "--file" mmod "--out-elf" b-o2))
+    (must-run "build -O2 -g" (list alien "-O2" "-g" "--lib-dir" wd "--file" mmod "--out-elf" b-o2g))
+    (must-run "build -Os" (list alien "-Os" "--lib-dir" wd "--file" mmod "--out-elf" b-os))
+    (must-run "build -O2 --verify-ir"
+      (list alien "-O2" "--verify-ir" "--lib-dir" wd "--file" mmod "--out-elf" b-o2v))
+    (let* ((o0 (s/trim (must-run "run -O0" (list b-o0))))
+           (o1 (s/trim (must-run "run -O1" (list b-o1))))
+           (o2 (s/trim (must-run "run -O2" (list b-o2))))
+           (o2g (s/trim (must-run "run -O2 -g" (list b-o2g))))
+           (os (s/trim (must-run "run -Os" (list b-os))))
+           (o2v (s/trim (must-run "run -O2 --verify-ir" (list b-o2v))))
+           (gc64 (s/trim (must-run "run -O2 GC64K" (list b-o2 "--gc-size" "65536")))))
+      (assert-ok (fx> (len o0) 0) "expected non-empty output")
+      (assert-ok (equal o1 o0) (cat "-O1 mismatch: " o1 " vs " o0))
+      (assert-ok (equal o2 o0) (cat "-O2 mismatch: " o2 " vs " o0))
+      (assert-ok (equal o2g o0) (cat "-O2 -g mismatch: " o2g " vs " o0))
+      (assert-ok (equal os o0) (cat "-Os mismatch: " os " vs " o0))
+      (assert-ok (equal o2v o0) (cat "-O2 --verify-ir mismatch: " o2v " vs " o0))
+      (assert-ok (equal gc64 o0) (cat "-O2 GC64K mismatch: " gc64 " vs " o0))
+      (check-disasm b-o2g)
+      (let ((qemu (find-qemu)) (a64 (join-path wd "bin_a64")))
+        (if (null qemu)
+          (if (no-skip-mode-p) (error "missing qemu-aarch64") (print "[SKIP] missing qemu-aarch64"))
+          (progn
+            (must-run "build AArch64" (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" wd "--file" mmod "--out-elf" a64))
+            (assert-ok (equal (must-run "AArch64 GC64K" (list qemu a64 "--gc-size" "65536")) o0)
+              "AArch64 GC64K mismatch"))))
+      (check-chain alien wd 5)
+      (check-chain alien wd 7)
+      ;; Exceed even the raised eight-round cap.
+      (check-chain alien wd 11)
+      (check-escape alien wd "funcall" "(if (fx= (fxand n 1) 0) (i64-vec-make 8 0) (funcall f))")
+      (check-escape alien wd "catch" "(catch-return (if (fx= (fxand n 1) 0) (i64-vec-make 8 0) (return-val (funcall f))))")
+      (check-escape alien wd "xa-try" "(let ((r (xa-try (lambda () (if (fx= (fxand n 1) 0) 0 (error \"odd\")))))) (if (eq (at r 0) 'err) (funcall f) (i64-vec-make 8 0)))")
+      ;; AIR fixtures: length IPA over switch arms, handlers and indirect returns, then own-loop cold-call marking.
+      (check-selftest "xa-air-ihl-selftest")
+      (check-selftest "xa-air-ra-xb-selftest")
+      (check-fact-names wd)
+      (if own-wd (sh/rm-rf wd) nil)
+      (print (cat "[PASS] o2_cold_call_spill_bce_test: parity(-O0/-O1/-O2/-Os/GC64K/--verify-ir) + disasm OK (" o2 ")"))
+      0)))

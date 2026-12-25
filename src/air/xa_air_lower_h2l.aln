@@ -2513,18 +2513,19 @@
                       (fx>= (xa-air-v-op-arg1 (nth 1 as)) 3) (fx<= (xa-air-v-op-arg1 (nth 1 as)) 10))) nil
           (let ((ix (get rm (xa-air-v-op-arg1 (nth 0 as)))))
             (and (xa-air-r2-iv-bnd-p ix) (>= (car ix) -4294967296) (<= (cdr ix) 4294967296))))))))
-;; Record `(l.ult v L)` into `(rng-m ult-m win-m)`. Uses half-open `(0 . nil)` when `L` is var or `> 10^15`.
-(def- xa-air-r2-add-ult (v lim len-m def-m rng-m ult-m win-m)
+;; Record `(l.ult v L)` into `(rng-m bnd win-m)`, using half-open `(0 . nil)` when `L` is var or `> 10^15`. `bnd` pairs the
+;; `xa-air-r2x-fk` upper-bound map with a separate lower-bound map (bare SSA name `v` -> `lb <=u v`), so names never alias.
+(def- xa-air-r2-add-ult (v lim len-m def-m rng-m bnd win-m)
   (let ((lk (xa-air-r2-ult-key lim len-m)))
-    (if (null lk) (list rng-m ult-m win-m)
+    (if (null lk) (list rng-m bnd win-m)
       (let* ((k-hi (if (eq (xa-air-v-op-tag lim) 'imm-i)
                      (let ((kv (xa-air-v-op-arg1 lim))) (if (<= kv 1000000000000000) (fx- kv 1) nil))
                      nil))
              (iv1 (xa-air-r2-iv-inter (get rng-m v) (cons 0 k-hi)))
              (rm1 (if (null iv1) rng-m (put rng-m v iv1)))
-             (um1 (put ult-m (cat v ":" lk) t))
+             (um1 (cons (put (car bnd) (xa-air-r2x-fk "u:" v lk) t) (cdr bnd)))
              (bo (xa-air-r2-base-off v def-m))
-             (wk (cat (car bo) ":" lk)) (dk (cdr bo))
+             (wk (xa-air-r2x-fk "w:" (car bo) lk)) (dk (cdr bo))
              (old (get win-m wk))
              (wm1 (cond
                     ((null old) (put win-m wk (cons dk dk)))
@@ -2555,7 +2556,7 @@
                    (let* ((vx (xa-air-v-op-arg1 (nth 0 cas))) (lim (nth 1 cas))
                           (ivx (get rm vx)) (lk (xa-air-r2-ult-key lim len-m)))
                      (if (and (not (null lk)) (not (null ivx)) (not (null (car ivx))) (>= (car ivx) 0))
-                       (let* ((um1 (put um (cat "ge:" (cat vx (cat ":" lk))) t))
+                       (let* ((um1 (cons (put (car um) (xa-air-r2x-fk "g:" vx lk) t) (cdr um)))
                               (rm1 (if (eq (xa-air-v-op-tag lim) 'imm-i)
                                      (let ((ni (xa-air-r2-iv-inter ivx (cons (xa-air-v-op-arg1 lim) nil))))
                                        (if (null ni) rm (put rm vx ni))) rm)))
@@ -2572,10 +2573,16 @@
                                  ((or (and is-t (equal cop "l.le")) (and is-f (equal cop "l.gt"))) (cons nil k))
                                  ((or (and is-t (equal cop "l.lt")) (and is-f (equal cop "l.ge"))) (cons nil (- k 1)))
                                  (t nil)))
-                          (ni (if (null eff) nil (xa-air-r2-iv-inter (get rm x) eff))))
-                     (if (null ni) st (list (put rm x ni) um wm))))
+                          (ni (if (null eff) nil (xa-air-r2-iv-inter (get rm x) eff)))
+                          (pr (cond ((not (null ni)) (xa-air-r2x-prop-shl3 x ni len-m def-m rm (cdr um)))
+                                    ((and is-f (equal cop "l.ugt")) (xa-air-r2x-refine-window x k len-m def-m rm (cdr um)))
+                                    (t nil))))
+                     (if (null pr) st (list (car pr) (cons (car um) (cdr pr)) wm))))
+                  ((and is-t (equal cop "l.ult") (eq (xa-air-v-op-tag (nth 0 cas)) 'imm-i) (eq (xa-air-v-op-tag (nth 1 cas)) 'var))
+                   (let ((pr (xa-air-r2x-refine-low (xa-air-v-op-arg1 (nth 0 cas)) (xa-air-v-op-arg1 (nth 1 cas)) len-m rm (cdr um))))
+                     (if (null pr) st (list (car pr) (cons (car um) (cdr pr)) wm))))
                   (t st))))))))))
-;; Evaluate a `b1` comparison under `(rm um wm)` with half-open `nil` endpoints; returns `1`, `0`, or `-1` (unknown).
+;; Evaluate a `b1` comparison under `(rm um wm)` (`um` = `bnd` pair) with half-open `nil` endpoints; returns `1`, `0`, or `-1` (unknown).
 (def- xa-air-r2-eval-cmp (op as rm um wm len-m def-m) -> i64
   (if (not (fx= (xa-list-len as) 2)) -1
     (let ((a (nth 0 as)) (b (nth 1 as)))
@@ -2583,22 +2590,30 @@
         ((equal op "l.ult")
          (let ((ia (xa-air-r2-op-iv a rm)) (lk (xa-air-r2-ult-key b len-m)))
            (cond
+             ((and (eq (xa-air-v-op-tag a) 'imm-i) (eq (xa-air-v-op-tag b) 'var)
+                   (xa-air-s3-fixnum-p (xa-air-v-op-arg1 a)) (>= (xa-air-v-op-arg1 a) 0))
+              (let* ((vx (xa-air-v-op-arg1 b)) (k (xa-air-v-op-arg1 a))
+                     (ul (get (cdr um) vx)) (ib (if (has len-m vx) (get rm vx) nil)))
+                (cond ((and (numberp ul) (> ul k)) 1)
+                      ((and (pairp ib) (not (null (car ib))) (> (car ib) k)) 1)
+                      ((and (pairp ib) (not (null (cdr ib))) (>= (cdr ib) 0) (<= (cdr ib) k)) 0)
+                      (t -1))))
              ((and (xa-air-r2-iv-bnd-p ia) (eq (xa-air-v-op-tag b) 'imm-i) (xa-air-s3-fixnum-p (xa-air-v-op-arg1 b))
                    (> (xa-air-v-op-arg1 b) 0) (>= (car ia) 0) (< (cdr ia) (xa-air-v-op-arg1 b)))
               1)
              ((and (not (null lk)) (eq (xa-air-v-op-tag a) 'var))
               (let* ((vx (xa-air-v-op-arg1 a)))
-                (if (has um (cat vx ":" lk)) 1
+                (if (has (car um) (xa-air-r2x-fk "u:" vx lk)) 1
                   (let* ((ai (get def-m vx))
                          (ge-false (and (not (null ai)) (equal (str (xa-air-inst-op ai)) "l.add")
                                         (fx= (xa-list-len (xa-air-inst-args ai)) 2)
                                         (let ((x0 (nth 0 (xa-air-inst-args ai))) (x1 (nth 1 (xa-air-inst-args ai))))
                                           (or (and (equal x1 b) (eq (xa-air-v-op-tag x0) 'var)
-                                                   (has um (cat "ge:" (cat (xa-air-v-op-arg1 x0) (cat ":" lk)))))
+                                                   (has (car um) (xa-air-r2x-fk "g:" (xa-air-v-op-arg1 x0) lk)))
                                               (and (equal x0 b) (eq (xa-air-v-op-tag x1) 'var)
-                                                   (has um (cat "ge:" (cat (xa-air-v-op-arg1 x1) (cat ":" lk))))))))))
+                                                   (has (car um) (xa-air-r2x-fk "g:" (xa-air-v-op-arg1 x1) lk))))))))
                     (if ge-false 0
-                      (let* ((bo (xa-air-r2-base-off vx def-m)) (w (get wm (cat (car bo) ":" lk))))
+                      (let* ((bo (xa-air-r2-base-off vx def-m)) (w (get wm (xa-air-r2x-fk "w:" (car bo) lk))))
                         (if (and (not (null w)) (fx>= (cdr bo) 0) (fx<= (cdr bo) (cdr w))
                                  (or (fx= (car w) 0)
                                      (and (fx= (fxshr (cdr bo) 3) (fxshr (cdr w) 3))
@@ -2706,7 +2721,7 @@
            (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
                      (and (fx> (map-len inst-tgts) 0) (has inst-tgts (str (xa-air-blk-name blk))))))
            (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
-           (pst (if (null pid) (list (map) (map) (map)) (let ((s (vec-ref ex-m pid))) (if (null s) (list (map) (map) (map)) s))))
+           (pst (if (null pid) (list (map) (cons (map) (map)) (map)) (let ((s (vec-ref ex-m pid))) (if (null s) (list (map) (cons (map) (map)) (map)) s))))
            (st (xa-air-r2-dom-step b blocks idom pred-cnt pv inst-tgts len-m def-m vt pst edits chg)))
       (xa-air-r2-dom-walk-v (cdr rpo) blocks idom pred-cnt pv inst-tgts len-m def-m vt
         (vec-set ex-m b (nth 2 st)) (nth 0 st) (nth 1 st)))))
@@ -2717,7 +2732,7 @@
            (is-h (or (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler")
                      (and (fx> (map-len inst-tgts) 0) (has inst-tgts (str (xa-air-blk-name blk))))))
            (pid (if (or (fx= b 0) is-h) nil (xa-air-opt-dp-idom-at idom b)))
-           (pst (if (null pid) (list (map) (map) (map)) (let ((s (get ex-m pid))) (if (null s) (list (map) (map) (map)) s))))
+           (pst (if (null pid) (list (map) (cons (map) (map)) (map)) (let ((s (get ex-m pid))) (if (null s) (list (map) (cons (map) (map)) (map)) s))))
            (st (xa-air-r2-dom-step b blocks idom pred-cnt pv inst-tgts len-m def-m vt pst edits chg)))
       (xa-air-r2-dom-walk-m (cdr rpo) blocks idom pred-cnt pv inst-tgts len-m def-m vt
         (put ex-m b (nth 2 st)) (nth 0 st) (nth 1 st)))))

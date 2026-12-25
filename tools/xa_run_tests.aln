@@ -2097,6 +2097,7 @@
       #("o2-simd-scan-licm-bce" "o2simdscan" "tests/multi_target/optimizer/o2_simd_scan_licm_bce_test.aln")
       #("x64-uarch-codegen" "x64uarch" "tests/multi_target/codegen/x64_uarch_codegen_test.aln")
       #("zero-gap-codegen" "zerogapcg" "tests/multi_target/codegen/zero_gap_codegen_test.aln")
+      #("o2-cold-call-spill-bce" "o2ccsbce" "tests/multi_target/optimizer/o2_cold_call_spill_bce_test.aln")
       #("x64-avx2-u64-loop-vec" "x64avx2u64" "tests/multi_target/codegen/x64_avx2_u64_loop_vec_test.aln")
       #("o2-loop-vec-fma-mv" "o2lvfmamv" "tests/multi_target/optimizer/o2_loop_vec_fma_mv_test.aln")
       #("w4f-outer-hoist-dot3" "w4fdot3" "tests/multi_target/optimizer/w4f_outer_hoist_dot3_test.aln")
