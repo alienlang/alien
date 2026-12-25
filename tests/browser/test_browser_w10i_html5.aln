@@ -1,0 +1,394 @@
+;;; tests/browser/test_browser_w10i_html5.aln -- Golden differential suite for the HTML5 tokenizer, entity decoder,
+;;; tree builder, arena DOM, sanitizer input, selector index, and the browser's LegacyDoc conversion.
+;;; Every group folds the complete observable result of a fixed or seeded input family into one 32-bit FNV-1a digest and
+;;; compares it with the digest recorded from the implementation that preceded the direct-arena rewrite. Node handles are
+;;; opaque, so trees are pinned by document order, child counts, and link consistency instead of by handle value.
+;;; Exact checks beside the digests pin the exported html5_dom and html5_body helpers that callers may import directly,
+;;; the arena words spent on text promotion, and the annotation-xml encoding match on both element-insertion paths.
+;;; Browser Gate 4 runs it natively at -O2 and at -O1 with contracts; Gate 6 runs the same `main` as compact Wasm32
+;;; (`--wasm-no-eh --wasm-no-tail-call`) under `node --stack-size=60`, which also pins O(1) stack on deep and wide trees.
+;;; Compile & run:
+;;;   ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10i_html5.aln --bin /tmp/tw10i && /tmp/tw10i --call main
+
+(import result :as res)
+(import html5 :as h5)
+(import html5_ent :as ent)
+(import html5_dom :as d)
+(import html5_body :as bd)
+(import html5_tags :as tg)
+(import html5_sanitize :as sz)
+(import css_selector :as css)
+(import browser.limits :as lim)
+(import browser.legacy_parse :as lp)
+
+;; Fold a signed integer into a 32-bit FNV-1a digest (low and high halves).
+(def- dg ((h i64) (v i64)) -> i64
+  (let ((a (fxand (fx* (fxxor h (fxand v 4294967295)) 16777619) 4294967295)))
+    (fxand (fx* (fxxor a (fxand (fxshr v 32) 268435455)) 16777619) 4294967295)))
+
+;; Fold the bytes of s starting at i.
+(def- dg-bytes ((h i64) (s str) (i i64)) -> i64
+  (if (fx>= i (len s)) h (dg-bytes (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295) s (fx+ i 1))))
+
+;; Fold a length-prefixed string.
+(def- dg-str ((h i64) (s str)) -> i64 (dg-bytes (dg h (len s)) s 0))
+
+;; Fold a list of strings terminated by a marker.
+(def- dg-strs ((h i64) (xs (list str))) -> i64 (if (null xs) (dg h -7) (dg-strs (dg-str h (car xs)) (cdr xs))))
+
+;; Fold attribute pairs in source order.
+(def- dg-pairs ((h i64) (xs (list (pair str str)))) -> i64
+  (if (null xs) (dg h -3) (dg-pairs (dg-str (dg-str h (car (car xs))) (cdr (car xs))) (cdr xs))))
+
+;; Advance the 31-bit LCG used for every generated choice, and pick a value in [0, n) from its state.
+(def- lcg ((x i64)) -> i64 (fxand (fx+ (fx* x 1103515245) 12345) 2147483647))
+(def- pick ((x i64) (n i64)) -> i64 (fxmod (fxshr x 8) n))
+
+;; Small integer code of a node kind.
+(def- kind-code ((k sym)) -> i64
+  (cond ((eq k 'document) 0) ((eq k 'element) 1) ((eq k 'text) 2) ((eq k 'comment) 3) ((eq k 'doctype) 4) (t 9)))
+
+;; Check parent and sibling links of a child list against its order.
+(def- links-ok? ((d h5/HtmlDoc) (par i64) (prev i64) (xs (list i64))) -> bool
+  (or (null xs)
+      (let ((c (car xs)))
+        (and (fx= (h5/html-parent d c) par) (fx= (h5/html-prev-sibling d c) prev)
+             (fx= (h5/html-next-sibling d c) (if (null (cdr xs)) -1 (car (cdr xs)))) (links-ok? d par c (cdr xs))))))
+
+;; Fold every node of the worklist and its subtree in document order (O(1) stack).
+(def- dg-nodes ((h i64) (d h5/HtmlDoc) (xs (list i64))) -> i64
+  (if (null xs) h
+    (let* ((n (car xs)) (k (kind-code (h5/html-node-kind d n))) (cs (h5/html-children d n))
+           (h1 (dg (dg h k) (len cs)))
+           (h2 (cond ((fx= k 1) (dg-pairs (dg (dg-str h1 (h5/html-tag-name d n)) (cond ((eq (h5/html-namespace d n) 'svg) 1) ((eq (h5/html-namespace d n) 'mathml) 2) (t 0)))
+                                  (h5/html-attrs d n)))
+                     ((fx= k 4) (dg-str h1 (h5/html-tag-name d n)))
+                     (t (dg-str h1 (h5/html-text d n))))))
+      (dg-nodes (if (links-ok? d n -1 cs) h2 (dg h2 -99)) d (cdr xs)))))
+
+;; Fold the selector index: [tag, class bloom, ancestor bloom] per element, without handles.
+(def- dg-order ((h i64) (o i64-vec) (i i64)) -> i64
+  (if (fx>= i (i64-vec-len o)) (dg h i)
+    (dg-order (dg (dg (dg h (fxand (i64-vec-ref o i) 1048575)) (i64-vec-ref o (fx+ i 1))) (i64-vec-ref o (fx+ i 2))) o (fx+ i 3))))
+
+;; Fold the per-tag reverse index.
+(def- dg-tidx ((h i64) (v i32-vec) (i i64)) -> i64
+  (if (fx>= i (i32-vec-len v)) (dg h i) (dg-tidx (dg h (i32-vec-ref v i)) v (fx+ i 1))))
+
+;; Position-weighted fold of selected handles through their tag names and first attributes.
+(def- dg-sel ((h i64) (d h5/HtmlDoc) (xs (list i64))) -> i64
+  (if (null xs) (dg h -13) (dg-sel (dg-pairs (dg-str h (h5/html-tag-name d (car xs))) (h5/html-attrs d (car xs))) d (cdr xs))))
+
+;; Fold the matches of one selector.
+(def- dg-query ((h i64) (d h5/HtmlDoc) (q str)) -> i64
+  (match (css/css-compile q)
+    ((res/Ok s) (match (css/css-select d s) ((res/Ok xs) (dg-sel h d xs)) ((res/Err e) (dg-str h e))))
+    ((res/Err e) (dg-str h e))))
+
+;; Fold a complete parse result: tree, serialization, index, quirks flag, text, selector matches (when the tree
+;; holds an element), or the error text.
+(def- dg-doc ((h i64) (r (res/Result h5/HtmlDoc str))) -> i64
+  (match r
+    ((res/Err e) (dg-str (dg h -1) e))
+    ((res/Ok d)
+     (let* ((root (h5/html-document d)) (h1 (dg-nodes (dg (dg h (h5/html-node-count d)) (h5/htmldoc-quirks d)) d (cons root (h5/html-descendants d root))))
+            (h2 (match (h5/html-serialize d) ((res/Ok s) (dg-str h1 s)) ((res/Err e) (dg-str h1 e))))
+            (h3 (dg-tidx (dg-order h2 (h5/html-doc-order d) 0) (h5/html-doc-tidx d) 0)))
+       (if (fx= (h5/html-doc-order-len d) 0) h3
+         (dg-query (dg-query (dg-query (dg-str h3 (h5/html-text-content d root)) d "div > p:nth-child(2n+1), li:last-child") d "[id] .a, .post span") d "td + td, b i, svg *"))))))
+
+;; Fold every map entry of a LegacyNode reachable through the listed keys, plus its size.
+(def- dg-keys ((h i64) (m (map str str)) (ks (list str))) -> i64
+  (if (null ks) (dg h (len m)) (dg-keys (dg-str h (get-or m (car ks) "<none>")) m (cdr ks))))
+
+;; Prepend child nodes onto a worklist.
+(def- push-kids ((xs (list lp/LegacyNode)) (tail (list lp/LegacyNode))) -> (list lp/LegacyNode)
+  (if (null xs) tail (push-kids (cdr xs) (cons (car xs) tail))))
+
+;; Fold a LegacyNode forest in O(1) stack; prev is the last handle seen, so only handle order is pinned.
+(def- dg-legacy ((h i64) (work (list lp/LegacyNode))) -> i64
+  (if (null work) h
+    (let* ((n (car work)) (cs (lp/legacynode-children n))
+           (h1 (dg-str (dg-str (dg h (len cs)) (lp/legacynode-tag n)) (lp/legacynode-text n))))
+      (dg-legacy (dg (dg-keys h1 (lp/legacynode-attrs n)
+                       (list "class" "id" "href" "src" "style" "type" "data-x" "viewbox" "content" "http-equiv" "ping" "onclick" "q" "title"))
+                     (if (fx> (lp/legacynode-dom-id n) 0) 1 0))
+        (push-kids cs (cdr work))))))
+
+;; Fold a LegacyDoc: title, tree, styles, scripts, blocked sinks, external URLs.
+(def- dg-ldoc ((h i64) (d lp/LegacyDoc)) -> i64
+  (dg-strs (dg-strs (dg-strs (dg-strs (dg-legacy (dg-str h (lp/legacydoc-title d)) (list (lp/legacydoc-root d)))
+    (lp/legacydoc-styles d)) (lp/legacydoc-scripts d)) (lp/legacydoc-blocked-sinks d)) (lp/legacydoc-external-urls d)))
+
+;; Fold both LegacyDoc entry points for one source.
+(def- dg-leg ((h i64) (s str) (l lim/BrowserLimits)) -> i64
+  (let ((h1 (dg-ldoc h (lp/legacy-parse-html-forgiving s l))))
+    (match (lp/legacy-parse-html s l) ((res/Ok d) (dg-ldoc h1 d)) ((res/Err e) (dg-str h1 e)))))
+
+;; Fold the sanitizer output (raw fragment arena consumer).
+(def- dg-san ((h i64) (s str)) -> i64
+  (match (sz/html-sanitize s) ((res/Ok x) (dg-str h x)) ((res/Err e) (dg-str h e))))
+
+;; Fold one source through the document parsers, a body fragment, the sanitizer, and the LegacyDoc conversion.
+(def- dg-src ((h i64) (s str) (l lim/BrowserLimits)) -> i64
+  (let* ((hl (h5/html-default-limits)) (h1 (dg-doc (dg-doc h (h5/html-parse-opts s hl)) (h5/html-parse-opts-std s hl))))
+    (dg-leg (dg-san (dg-doc h1 (h5/html-parse-fragment-opts s "body" hl)) s) s l)))
+
+;; Fold every source of a list.
+(def- dg-srcs ((h i64) (xs (list str)) (l lim/BrowserLimits)) -> i64 (if (null xs) h (dg-srcs (dg-src h (car xs) l) (cdr xs) l)))
+
+;; Hand-written documents, one per tree-construction or tokenizer rule family.
+(def- docs () -> (list str)
+  (list "" "x" " \n " "<" "</" "<!" "<!-" "<!--" "<!-->x" "<!--->y" "<!--a--!>b" "<!--a-->b<!--c" "<?pi?>z" "</>e" "</ x>f" "a<b" "a<1" "<a" "<a b" "<a b=" "<a b='c" "<a b=c"
+    "<!DOCTYPE html><html><head><title>A &amp; B</title></head><body><p class=\"a b\" id=x>hi</p></body></html>"
+    "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\"><p><table>" "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\" \"u\"><p>" "<!doctype html system \"about:legacy-compat\">q"
+    "<!DOCTYPE>" "<!DOCTYPE foo bar>" "<!DOCTYPE html PUBLIC \"-//IETF//DTD HTML 2.0//EN\">" "<!DOCTYPE HTML PUBLIC 'a' 'b' c><i>"
+    "<b>1<i>2</b>3</i>4" "<b>1<p>2</b>3</p>" "<a>1<p>2</a>3</p>" "<a>1<div>2<div>3</a>4</div>5</div>" "<b><b><b><b><p></b></b></b></b>x" "<b class=q><b class=q><b class=q><b class=q><p>z"
+    "<b id=1 class=2><b class=2 id=1><b id=1 class=2><b class=2 id=1></p>w" "<nobr>1<nobr>2<div><nobr>3" "<a href=1><table><a href=2></table>x" "<font size=4><p><font size=5>a</p>b"
+    "<table><tr><td>1<td>2<tr><td>3</table>" "<table>a<b>b</b><tr>c<td>d</table>e" "<table><caption>c<tr><td>x</caption>y" "<table><col><col span=2><colgroup> z<col></table>" "<table><input type=hidden><input type=text><form><td>"
+    "<table><tbody><tr><th>h</th></tr></tbody><tfoot><thead></table>" "<table><td><table><td></table></table>q" "<table> \n <tr> x </tr></table>" "<table><select><option>1<tr><td>2" "<table><script>a</script><style>b</style><template>c</template></table>"
+    "<ul><li>1<li>2<ul><li>3</ul><li>4</ul>" "<dl><dt>a<dd>b<dt>c</dl>" "<ol><li><div><li>x" "<p>1<p>2<h1>3<h2>4</h1>5" "</p>x" "</br>y" "<h1>a</h3>b" "<button>1<button>2" "<form>1<form>2</form>3</form>" "<div><form><div></form>x</div>"
+    "<select><option>1<option>2<optgroup><option>3</select>4" "<select><select>x" "<select><input>y" "<ruby>a<rb>b<rt>c<rtc>d<rt>e<rp>f</ruby>" "<pre>\n\nx</pre><textarea>\n\n&lt;y</textarea><listing>\nz"
+    "<svg viewBox='0 0 1 1'><g><path d=M/><foreignObject><p>x</p></foreignObject><title><b>t</title><desc>d</desc></g></svg>y" "<svg><p>x" "<svg><font>a</font><font color=red>b" "<svg><![CDATA[a<b]]>c</svg>" "<![CDATA[x]]>"
+    "<math><mi>a<b>c</b></mi><annotation-xml encoding=text/html><p>x</annotation-xml><annotation-xml><svg></annotation-xml></math>" "<math><mi><mglyph><p></math>" "<svg><script>a<b</script><style>c<d</style></svg>" "<svg/><math/>x" "<svg><a><a>" "<svg></p>x"
+    "<script>if(a<b){'</div>'}</script>x" "<script><!--<script></script>--></script>y" "<script><!-- <script> </script> x" "<style>a{}</style  x=y>z" "<title>a</titlex></title >b" "<textarea>a</text></textarea>" "<xmp><b></xmp>" "<iframe><p></iframe>" "<noembed><b></noembed><noframes><i></noframes><plaintext><b></plaintext>"
+    "<noscript><p>a</noscript>" "<head><noscript><link><style>a</style><p>b" "<template><tr><td>a</td></tr></template><template><col></template><template><div>x" "<template><template></template></template>" "<head></head><title>x</title><body a=1><body a=2 b=3><html c=4>" "</head>x" "</body>x<!--y--></html> <!--z-->w"
+    "<frameset><frame><frameset></frameset><noframes>a</noframes>x</frameset> y</html><!--e-->" "<p><frameset>" "<body><frameset><frame>" "<html><head><base><meta charset=x><link><bgsound></head><frameset>"
+    "<p a=1 A=2 b b=3 c='' d=\"\" e=& f=&amp g=&amp;h &lt=5 =x ==y '\"=z>k" "<p/ a / b=/c/>x" "<P CLASS=A ID='B' Data-X=\"&quot;q&quot;\">" "<img src=a onclick=b><br/><hr></hr><image x=1>" "<x-y Foo=1><X-Y></x-y>q</X-y>" "<a-b><c-d></a-b>z<svg><a-b>"
+    "a&amp;b &lt;&gt;&quot;&apos;&nbsp;&copy;&reg;&mdash;&hellip;" "&ampx &notit; &notin; &not &copycat &AMP &LT; &zzz; & &; &#; &#x; &#xg;" "&#65;&#x41;&#0;&#128;&#x9F;&#55296;&#1114112;&#99999999999;&#13;&#xFDD0;&#65" "<a q=\"&notit;&copy=1&copy;&ampx&amp\" title=&lt>x</a>"
+    "&NotEqualTilde;&nGt;&fjlig;&Afr;&zopf;&ascr;&Bscr;&CounterClockwiseContourIntegral;&NotSquareSupersetEqual;&bne;&ThickSpace;"
+    "<meta http-equiv=' Refresh ' content='0;url=x'><a ping=/p href=/h>l</a><form action=/f><video poster=/v><object data=/d></object>" "<base href=/b><img srcset='a 1x' src=b xlink:href=c><style>s1</style><style>s2</style><script src=x>no</script><script type=text/plain>no</script><script type=' MODULE '>yes</script><script> </script>"))
+
+;; Raw-byte documents: NUL, CR, form feed, BOM, truncated and invalid UTF-8.
+(def- raw-docs () -> (list str)
+  (let ((z (bytes-byte 0)) (cr (bytes-byte 13)) (ff (bytes-byte 12)) (hi (bytes-byte 255)) (c3 (bytes-byte 195)) (e2 (cat (bytes-byte 226) (bytes-byte 130))) (f0 (cat (bytes-byte 240) (bytes-byte 159))) (bom (cat (bytes-byte 239) (cat (bytes-byte 187) (bytes-byte 191)))))
+    (list (cat "a" z "b") (cat "<p" z " x" z "=1" z ">" z z "t</p" z ">") (cat "<svg>" z "a" z "</svg><table>" z "<td>" z) (cat "<!--" z "--><title>" z "</title><script>" z "</script>") (cat "<!DOCTYPE h" z "><i>" z)
+      (cat "a" cr "b" cr "\nc" cr) (cat "<pre>" cr "\nx" cr "</pre>") (cat "<p" ff "a=1" cr "b='" cr "'>" ff "</p>") (cat bom "<b>x") (cat "a" hi "b" c3 "<i>" e2) (cat e2 (bytes-byte 172) c3 (bytes-byte 169) hi hi f0) (cat "<a href='" c3 "' " hi "=" c3 (bytes-byte 169) ">" f0 "x")
+      (cat (bytes-byte 237) (cat (bytes-byte 160) (cat (bytes-byte 128) "abcdefgh"))) (cat "&" z "amp;&am" z "p;") (cat "<svg><![CDATA[" z "x" z "]]>" z))))
+
+;; Fragments of tag soup spliced by the random generator.
+(def- soup () -> (vec str)
+  (vec "<div class=\"a b\">" "</div>" "<p>" "</p>" "<b>" "</b>" "<i class=q>" "</i>" "<a href=\"/x?a=1&amp;b=2\">" "</a>" "<table>" "</table>" "<tr>" "<td>" "</td>" "<th id=h>" "<tbody>" "</tr>" "<li>" "<ul>" "</ul>" "<span id=\"s\" class=\" c  d \">" "</span>"
+       "text " "\n  " "&amp;" "&eacute;x" "&notit;" "&#8217;" "<!--c-->" "<br>" "<img src=\"i\" alt='&lt;'>" "<input type=hidden name=n>" "<select>" "<option>" "</select>" "<svg>" "</svg>" "<g fill=none>" "<path d=\"M0\"/>" "<foreignObject>" "<math>" "<mi>" "</math>" "<template>" "</template>"
+       "<script>a<b</script>" "<style>x{}</style>" "<title>t</title>" "<h1>" "</h1>" "<h2>" "<form>" "</form>" "<button>" "</button>" "<nobr>" "<font color=red>" "</font>" "<em>" "</em>" "<caption>" "<col>" "<colgroup>" "<pre>" "</pre>" "<x-tag data-x=1 DATA-X=2>" "</x-tag>"
+       "<body z=1>" "<html y=2>" "</body>" "<head>" "</head>" "<frameset>" "<dd>" "<dt>" "<ruby>" "<rt>" "</" "<" ">" "\"" "=" "<strong>" "</strong>" "<object>" "</object>" "<textarea>" "</textarea>" "<hr>" "<section>" "</section>"))
+
+;; Append n random fragments chosen from LCG state x.
+(def- mix ((sb !strbuf) (v (vec str)) (x i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (mix (strbuf-push-str! sb (at v (pick x (len v)))) v (lcg x) (fx- n 1))))
+
+;; Fold n random tag-soup documents of 4..63 fragments; every other one starts with a DOCTYPE.
+(def- dg-soup ((h i64) (x i64) (n i64) (l lim/BrowserLimits)) -> i64
+  (if (fx<= n 0) h
+    (let* ((x1 (lcg x)) (s (strbuf-to-str (mix (strbuf-push-str! (strbuf-new 1024) (if (fx= (fxand n 1) 0) "<!DOCTYPE html>" "")) (soup) x1 (fx+ 4 (pick x 60))))))
+      (dg-soup (dg-src h s l) (lcg (fx+ x1 n)) (fx- n 1) l))))
+
+;; Fold n byte-level mutants (overwrite, delete, or truncate) of the documents in v.
+(def- dg-mutants ((h i64) (v (vec str)) (x i64) (n i64) (l lim/BrowserLimits)) -> i64
+  (if (fx<= n 0) h
+    (let* ((x1 (lcg x)) (x2 (lcg x1)) (x3 (lcg x2)) (s (at v (pick x1 (len v)))) (sn (len s)) (p (if (fx= sn 0) 0 (pick x2 sn)))
+           (m (case (pick x3 4)
+                ((0) (sub s 0 p))
+                ((1) (cat (sub s 0 p) (sub s (if (fx< p sn) (fx+ p 1) p) sn)))
+                (else (cat (sub s 0 p) (cat (bytes-byte (byte "<>/=&;\"' !-a?" (pick x3 13))) (sub s (if (fx< p sn) (fx+ p 1) p) sn)))))))
+      (dg-mutants (dg-src h m l) v (lcg x3) (fx- n 1) l))))
+
+;; Append k copies of s.
+(def- rep ((sb !strbuf) (s str) (k i64)) -> !strbuf (if (fx<= k 0) sb (rep (strbuf-push-str! sb s) s (fx- k 1))))
+(def- reps ((s str) (k i64)) -> str (strbuf-to-str (rep (strbuf-new (fx+ 16 (fx* (len s) k))) s k)))
+
+;; Append i-numbered attributes; every seventh name repeats an earlier one.
+(def- many-attrs ((sb !strbuf) (i i64) (n i64)) -> !strbuf
+  (if (fx>= i n) sb
+    (many-attrs (strbuf-push-str! sb (cat " " (if (fx= (fxmod i 5) 0) "Data-" "data-") (str (if (fx= (fxmod i 7) 6) (fx/ i 2) i)) "=\"v" (str i) (if (fx= (fxmod i 11) 3) "&amp;" "") "\"")) (fx+ i 1) n)))
+(def- attr-doc ((n i64)) -> str (cat "<div" (strbuf-to-str (many-attrs (strbuf-new 1024) 0 n)) ">x</div>"))
+
+;; Fold parses of one source under tight node, depth, attribute, and output limits.
+(def- dg-tight ((h i64) (s str) (k i64)) -> i64
+  (if (fx> k 24) h
+    (let* ((h1 (dg-doc h (h5/html-parse-opts s (h5/html-limits 65536 (fx+ 1 k) 2000 k 65536))))
+           (h2 (dg-doc h1 (h5/html-parse-opts-std s (h5/html-limits 65536 512 k 256 65536))))
+           (h3 (dg-doc h2 (h5/html-parse-opts-std s (h5/html-limits (fx* k 40) 64 2000 256 (fx* k 9))))))
+      (dg-tight h3 s (fx+ k 1)))))
+
+;; Fold fragment parses of one source in every context family.
+(def- dg-ctx ((h i64) (s str) (cs (list str))) -> i64
+  (if (null cs) h (dg-ctx (dg-doc h (h5/html-parse-fragment-opts s (car cs) (h5/html-default-limits))) s (cdr cs))))
+(def- dg-ctxs ((h i64) (xs (list str))) -> i64
+  (if (null xs) h
+    (dg-ctxs (dg-ctx h (car xs) (list "div" "table" "tbody" "tr" "td" "select" "template" "title" "style" "script" "plaintext" "svg" "math" "html" "head" "colgroup" "caption" "frameset" "form" "x-y")) (cdr xs))))
+
+;; Letter k (mod 26) as a one-byte string, upper case when up is odd.
+(def- letter ((up i64) (k i64)) -> str (bytes-byte (fx+ (if (fx= (fxand up 1) 0) 97 65) (fxmod k 26))))
+
+;; Fold text and attribute decoding of every three-letter name, with and without `;`.
+(def- dg-names ((h i64) (i i64)) -> i64
+  (if (fx>= i 17576) h
+    (let* ((nm (cat (letter (fxshr i 3) i) (cat (letter (fxshr i 4) (fx/ i 26)) (letter (fxshr i 5) (fx/ i 676))))) (s (cat "&" nm (cat ";=&" (cat nm "=&x" (cat nm ";"))))))
+      (dg-names (dg-str (dg-str h (ent/html-decode-refs s 0 (len s) nil)) (ent/html-decode-refs s 0 (len s) t)) (fx+ i 1)))))
+
+;; Longer entity names covering every length bucket, both legacy and `;`-only forms, folded case pairs, and two-scalar names.
+(def- long-names () -> (list str)
+  (list "Aacute" "aacute" "AElig" "aelig" "Alpha" "alpha" "Omega" "omega" "Zcaron" "zcaron" "Yuml" "yuml" "OElig" "oelig" "Dagger" "dagger" "ldquo" "rdquo" "lsquo" "rsquo" "mdash" "ndash" "hellip" "bull" "trade" "middot" "times" "divide" "frac12" "frac34" "sup2" "szlig" "eth" "ETH" "thorn" "THORN" "euro" "pound" "yen" "sect"
+    "leftrightarrow" "LeftRightArrow" "Leftrightarrow" "rightarrow" "RightArrow" "NotSucceedsEqual" "NotNestedGreaterGreater" "DoubleLongLeftRightArrow" "ClockwiseContourIntegral" "EmptyVerySmallSquare" "FilledVerySmallSquare" "NegativeVeryThinSpace" "bigtriangledown" "blacktriangleright" "circlearrowleft" "curvearrowright" "downharpoonleft" "trianglelefteq"
+    "lesseqqgtr" "nleftrightarrow" "nLeftrightarrow" "ntrianglerighteq" "rightleftharpoons" "straightepsilon" "thickapprox" "twoheadrightarrow" "upharpoonleft" "varsubsetneqq" "varsupsetneq" "vartriangleleft" "acE" "bnequiv" "caps" "cups" "gvertneqq" "lvertneqq" "napid" "ncongdot" "nedot" "nesim" "ngE" "ngeqslant" "nGg" "nGtv" "nlE" "nLl" "nLtv" "notindot" "notinE" "nparsl" "npart" "npreceq" "nrarrc" "nrarrw" "nsubE" "nsupseteqq" "nvap" "nvge" "nvsim" "race" "sqcaps" "vnsub" "vsubne" "ThickSpace" "NoBreak" "ZeroWidthSpace" "zwnj" "zwj" "lrm" "rlm" "shy" "Zscr" "zscr" "Jfr" "jopf" "oscr" "escr" "gscr" "escri" "Afrx" "notanentity" "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" "a1" "sup1" "there4" "blk14" "b" "Z"))
+(def- dg-longs ((h i64) (xs (list str))) -> i64
+  (if (null xs) h
+    (let ((s (cat "[&" (car xs) (cat ";|&" (cat (car xs) (cat "z;|&" (cat (car xs) (cat "=|&" (cat (car xs) "]")))))))))
+      (dg-longs (bind (c1 c2 used) (ent/html-entity-match (cat (car xs) ";") 0 64)
+                  (dg (dg (dg (dg-str (dg-str (dg-str h (ent/html-decode-refs s 0 (len s) nil)) (ent/html-decode-refs s 0 (len s) t)) (lp/legacy-decode-entities s)) c1) c2) used)) (cdr xs)))))
+
+;; Browser limits with the given depth and node ceilings (clamped by the browser to 128 and 100,000).
+(def- lims-of ((depth i64) (nodes i64)) -> lim/BrowserLimits
+  (lim/make-browserlimits 4194304 16777216 50 5 depth nodes 2048 8 32768 4194304 3686400 8388608 4194304 33554432 524288 4194304 64 4096 8388608 100000 8 500000 1000000 20000000 16384 8388608 10000 32 256 200000 4 4 67108864))
+
+;; Fold LegacyDoc conversions of xs under depth and node ceilings around the truncation boundary.
+(def- dg-lims ((h i64) (xs (list str)) (k i64)) -> i64
+  (cond ((null xs) h) ((fx> k 9) (dg-lims h (cdr xs) 1)) (t (dg-lims (dg-leg (dg-leg h (car xs) (lims-of k 5000)) (car xs) (lims-of 64 (fx+ 96 k))) xs (fx+ k 1)))))
+
+;; Fold sources of 120,000 bytes or more whose every `<` starts something other than a well-formed tag: any scanner that
+;; looks past the current token turns these quadratic (minutes instead of milliseconds).
+(def- dg-linear ((h i64) (xs (list str)) (l lim/BrowserLimits)) -> i64
+  (if (null xs) h
+    (dg-linear (dg-doc h (h5/html-parse-opts-std (reps (car xs) 60000) (h5/html-limits 4194304 512 200000 256 4194304))) (cdr xs) l)))
+
+;; Fold 12,000-deep and 12,000-wide trees, long text, unclosed formatting, and wide attributes through every entry point.
+(def- dg-big ((h i64) (l lim/BrowserLimits)) -> i64
+  (let* ((hl (h5/html-limits 4194304 20000 200000 256 4194304)) (n 12000)
+         (deep (cat (reps "<div>" n) (cat "x" (reps "</div>" n)))) (span (cat "<!DOCTYPE html><body>" (reps "<span>" n)))
+         (wide (reps "<p>a<br>" n)) (rows (cat "<table>" (reps "<tr><td>1<td class=a>2" 4000))) (svg (cat "<svg>" (cat (reps "<g>" n) (reps "</g>" n)))))
+    (dg-leg (dg-leg (dg-leg
+      (dg-doc (dg-doc (dg-doc (dg-doc (dg-doc (dg-doc (dg-doc h (h5/html-parse-opts-std deep hl)) (h5/html-parse-opts span hl)) (h5/html-parse-opts-std wide hl)) (h5/html-parse-opts rows hl)) (h5/html-parse-opts-std svg hl))
+                (h5/html-parse-opts-std (reps "<b>x<i>y" 200) hl)) (h5/html-parse-opts-std (cat "<p>" (reps "a &amp; b &eacute; " 3000)) hl))
+      deep l) wide l) rows l)))
+
+;; Fold parses of 4 MB newline-dense inputs. Normalization must search for the next non-ASCII byte once per byte found, not
+;; once per CR: the per-CR search takes about a minute on `a\r` instead of milliseconds.
+(def- dg-crs ((h i64) (xs (list str))) -> i64
+  (if (null xs) h
+    (dg-crs (dg-doc h (h5/html-parse-opts-std (reps (car xs) (fx/ 4194304 (len (car xs)))) (h5/html-limits 4194304 512 200000 256 4194304))) (cdr xs))))
+
+;; Prefixes that leave the parser in each insertion mode, foreign context, or scope corner, and tokens to deliver there.
+(def- mode-prefixes () -> (list str)
+  (list "" "<!DOCTYPE html>" "<html>" "<head>" "<head><noscript>" "<head></head>" "<body>" "<pre>" "<table>" "<table>x" "<table> " "<table><caption>" "<table><colgroup>" "<table><tbody>" "<table><tr>" "<table><td>" "<table><td><b>" "<table><td><applet><b>" "<table><td><svg><g>"
+    "<template>" "<template><tr>" "<svg><template>" "<math><template><mi>" "<svg><desc><template><svg><template>" "<body></body>" "<body><svg></body>" "<body></body></html>" "<frameset>" "<frameset></frameset>" "<frameset></frameset></html>" "<select>" "<form><h2><button>" "<ruby><rb>"))
+(def- mode-tokens () -> (list str)
+  (list "<!--c--><i>z" "<!DOCTYPE html><i>z" "<html q=1><i>z" "<body r=2><i>z" " x<i>z" "</table>y" "</html><!--d-->w" "</template><form><form>" "<tr><td>t" "</td></tr></svg>v" "<a b/ c='d'/>u" "<p a=1 B=2 a=3 c=&lt; c=4 b/" "<p a/" "<a-b x=1></a-b></x-y><a=b>" "<h1></h3></button></rb><nobr><nobr>" "<select><option><hr></select>s"))
+
+;; Fold every token after every prefix.
+(def- dg-modes ((h i64) (ps (list str)) (ts (list str)) (l lim/BrowserLimits)) -> i64
+  (cond ((null ps) h) ((null ts) (dg-modes h (cdr ps) (mode-tokens) l)) (t (dg-modes (dg-src h (cat (car ps) (car ts)) l) ps (cdr ts) l))))
+
+;; Digest of one named group.
+(def- group ((g i64)) -> i64
+  (let ((h0 2166136261) (l (lim/browser-default-limits)))
+    (cond
+      ((fx= g 0) (dg-srcs h0 (docs) l))
+      ((fx= g 1) (dg-srcs h0 (raw-docs) l))
+      ((fx= g 2) (dg-soup h0 4242 4000 l))
+      ((fx= g 3) (dg-mutants h0 (apply vec (docs)) 777 6000 l))
+      ((fx= g 4) (dg-ctxs h0 (docs)))
+      ((fx= g 5) (dg-tight (dg-tight h0 (at (apply vec (docs)) 22) 1) (cat "<table><b>x<tr><td a=1 b=2 c=3 d=4 e=5 f=6 g=7 h=8 i=9>&eacute;<svg><g/></svg>" (reps "<i>y" 12)) 1))
+      ((fx= g 6) (dg-srcs h0 (list (attr-doc 1) (attr-doc 2) (attr-doc 9) (attr-doc 17) (attr-doc 40) (attr-doc 256) (attr-doc 300)) l))
+      ((fx= g 7) (dg-longs (dg-names h0 0) (long-names)))
+      ((fx= g 8) (dg-lims h0 (list (cat "<div><p>a<b>c<svg><g></svg></b><style>s</style><script>t</script><title>u</title>" (reps "<i>x</i>" 60)) (reps "<div><img src=q>" 12)) 1))
+      ((fx= g 9) (dg-linear (dg-big h0 l) (list "<1" "</" "</1" "<!" "<?" "<" "<a" "</a" "<a b" "<a b='" "&a" "&#" "<svg><![CDATA[") l))
+      ((fx= g 10) (dg-modes h0 (mode-prefixes) (mode-tokens) l))
+      (t (let ((cr (bytes-byte 13))) (dg-crs h0 (list (cat "a" cr) (cat "a" cr "\n") (cat "abcdefg" cr "\n" (bytes-byte 195) (bytes-byte 169) cr (bytes-byte 255)))))))))
+
+;; Recorded digests, in group order.
+(def- goldens () -> (vec i64) (vec 362306828 1562621154 3937876508 730592765 3707014865 2816436542 798905114 3337623590 4238172388 225733849 158621880 1711355919))
+
+;; Run group g onward, counting mismatches and printing any digest that moved.
+(def- run-groups ((g i64) (fails i64)) -> i64 !io
+  (if (fx>= g (len (goldens))) fails
+    (let ((d (group g)) (names (vec "documents" "raw-bytes" "tag-soup" "mutants" "fragments" "limits" "attributes" "entities" "legacy-limits" "deep-wide" "mode-tokens" "cr-dense")))
+      (if (fx= d (at (goldens) g)) (run-groups (fx+ g 1) fails)
+        (progn (print (cat "[FAIL] " (at names g) " digest " (str d) "\n")) (run-groups (fx+ g 1) (fx+ fails 1)))))))
+
+;; An arena holding a Document and an open p element, with n heap words to spare.
+(def- arena ((ps d/ParseSrc)) -> !i64-vec
+  (let* (((m !i64-vec) (d/node-new (d/mem-new 4096 64 1000 64 100000) 0 0 0)) (doc (d/reg m tmp0)))
+    (d/insert-element-p (d/push-open m doc) ps (tg/tag p) 0 nil)))
+
+;; Arena words used by each of four adjacent one-byte text insertions, as decimal digits base 100: a compact node (4), its
+;; promotion (8 for the node and 4 for the new piece, reusing the compact words as the first piece), then 4 per piece.
+(def- text-words ((m !i64-vec) (k i64) (acc i64)) -> i64
+  (if (fx>= k 4) acc
+    (let* ((h (d/reg m heap)) ((m1 !i64-vec) (d/insert-chars-fast m -1 k (fx+ k 1))) (h1 (d/reg m1 heap)))
+      (text-words m1 (fx+ k 1) (fx+ (fx* acc 100) (fx- h1 h))))))
+
+;; Integration-point flag of `annotation-xml encoding=v` inserted by insert-element (1) and by insert-element-p (2).
+(def- ann-flags ((v str)) -> i64
+  (let* ((s (cat "encoding=" v)) (ps (d/make-parsesrc s (d/strarr-empty))) (n (len s))
+         (raw (let* (((m !i64-vec) (arena ps)) (p (d/reg m tattr))
+                     ((m1 !i64-vec) (d/insert-element (d/set-reg (d/write-tattrs m p (list -1 0 8 -1 9 n)) tacnt 1) s (pvec-empty) (tg/tag annotation-xml) 2 t)))
+                (fxand (d/mr m1 (d/reg m1 tmp0)) 256)))
+         (fast (let* (((m !i64-vec) (arena ps)) (p (d/reg m tattr))
+                      ((m1 !i64-vec) (d/insert-element-p (d/set-reg (d/write-tattrs m p (list -1 0 8 -1 9 n)) tacnt 1) ps (tg/tag annotation-xml) 2 t)))
+                 (fxand (d/mr m1 (d/reg m1 tmp0)) 256))))
+    (fx+ (if (fx= raw 0) 0 1) (if (fx= fast 0) 0 2))))
+
+;; Serialized tree of a parse result, or its error text.
+(def- ser ((r (res/Result h5/HtmlDoc str))) -> str
+  (match r ((res/Ok d) (match (h5/html-serialize d) ((res/Ok x) x) ((res/Err e) e))) ((res/Err e) e)))
+;; Serialization of `<math><annotation-xml encoding=v><p>X` when both document parsers agree, else a marker.
+(def- ann-html ((v str)) -> str
+  (let* ((s (cat "<math><annotation-xml encoding=\"" v "\"><p>X")) (l (h5/html-default-limits))
+         (a (ser (h5/html-parse-opts s l))))
+    (if (equal a (ser (h5/html-parse-opts-std s l))) a "parsers disagree")))
+
+;; Expected serialization: p stays inside an HTML integration point and breaks out of math otherwise.
+(def- ann-want ((v str) (in? bool)) -> str
+  (cat "<html><head></head><body><math><annotation-xml encoding=\"" v "\">"
+       (if in? "<p>X</p></annotation-xml></math>" "</annotation-xml></math><p>X</p>") "</body></html>"))
+
+;; True when every encoding of vs gives the wanted integration decision through all four entry points.
+(def- ann-ok? ((vs (list str)) (in? bool)) -> bool
+  (or (null vs) (and (fx= (ann-flags (car vs)) (if in? 3 0)) (equal (ann-html (car vs)) (ann-want (car vs) in?)) (ann-ok? (cdr vs) in?))))
+
+;; Results stored in res by the exported vector-returning helpers, as decimal digits: active formatting index of the second
+;; entry and of an absent node (plus 1), template on the stack and template contents before and after opening a template.
+(def- res-digits () -> i64
+  (let* ((ps (d/make-parsesrc "" (d/strarr-empty))) ((m !i64-vec) (arena ps)) (p (d/reg m tmp0))
+         ((m1 !i64-vec) (d/insert-element-p m ps (tg/tag b) 0 nil)) (b (d/reg m1 tmp0))
+         ((m2 !i64-vec) (d/afl-index (d/afl-insert (d/afl-insert m1 0 b) 1 p) p)) (r1 (d/reg m2 res))
+         ((m3 !i64-vec) (d/afl-index m2 64)) (r2 (d/reg m3 res))
+         ((m4 !i64-vec) (bd/template-on-stack m3)) (r3 (d/reg m4 res))
+         ((m5 !i64-vec) (bd/parsing-template m4)) (r4 (d/reg m5 res))
+         ((m6 !i64-vec) (bd/template-on-stack (d/insert-element-p m5 ps (tg/tag template) 0 nil))) (r5 (d/reg m6 res))
+         ((m7 !i64-vec) (bd/parsing-template m6)) (r6 (d/reg m7 res)))
+    (fx+ (fx* 100000 (fx+ r1 1)) (fx+ (fx* 10000 (fx+ r2 1)) (fx+ (fx* 1000 r3) (fx+ (fx* 100 r4) (fx+ (fx* 10 r5) r6)))))))
+
+;; True when the token-attribute lookups see exactly the first cnt records and fp-ret2 fills tmp0 and tmp2.
+(def- tattr-ok? () -> bool
+  (let* ((ps (d/make-parsesrc "ab=c d ab" (d/strarr-empty))) ((m !i64-vec) (arena ps)) (p (d/reg m tattr))
+         ((m1 !i64-vec) (d/fp-ret2 (d/write-tattrs m p (list -1 0 2 -1 3 4 -1 5 6 -1 6 6)) 77 88)))
+    (and (d/tattr-dup? m1 ps 2 -1 7 9) (not (d/tattr-dup? m1 ps 1 -1 5 6)) (not (d/tattr-dup? m1 ps 0 -1 7 9))
+         (d/tattr-has-str? m1 ps 2 "d") (not (d/tattr-has-str? m1 ps 1 "d")) (not (d/tattr-has-str? m1 ps 2 "a"))
+         (fx= (d/reg m1 tmp0) 77) (fx= (d/reg m1 tmp2) 88)
+         (fx= (d/acount nil) 0) (fx= (d/acount (list 1 2 3 4 5 6 7 8 9 10 11 12)) 2))))
+
+;; Open-element depth after body-start inserts a div and after body-end closes it, as two digits.
+(def- body-depths () -> i64
+  (let* ((ps (d/make-parsesrc "" (d/strarr-empty))) ((m !i64-vec) (bd/body-start (arena ps) ps (tg/tag span) 0)) (n1 (d/reg m sp))
+         ((m1 !i64-vec) (bd/body-end m ps (tg/tag span))) (n2 (d/reg m1 sp)))
+    (fx+ (fx* 10 n1) n2)))
+
+;; Count and print failed exact checks.
+(def- run-checks ((xs (list (pair str bool))) (fails i64)) -> i64 !io
+  (cond ((null xs) fails) ((cdr (car xs)) (run-checks (cdr xs) fails))
+        (t (progn (print (cat "[FAIL] " (car (car xs)) "\n")) (run-checks (cdr xs) (fx+ fails 1))))))
+(def- checks () -> (list (pair str bool))
+  (list (cons "text promotion spends 4, 12, 4, 4 arena words" (fx= (text-words (arena (d/make-parsesrc "" (d/strarr-empty))) 0 0) 4120404))
+        (cons "annotation-xml encodings that are integration points" (ann-ok? (list "text/html" "TEXT/HTML" "application/xhtml+xml" "Application/XHTML+XML") t))
+        (cons "annotation-xml encodings that only share a prefix" (ann-ok? (list "text/htmlx" "text/htmlfoo" "application/xhtml+xmlx" "text/htm" " text/html" "") nil))
+        (cons "afl-index, template-on-stack and parsing-template store res" (fx= (res-digits) 200011))
+        (cons "acount, tattr-dup?, tattr-has-str? and fp-ret2" (tattr-ok?))
+        (cons "body-start and body-end" (fx= (body-depths) 32))))
+
+(def main () -> i64 !io
+  (let ((fails (run-groups 0 0)) (bad (run-checks (checks) 0)))
+    (print (cat "test_browser_w10i_html5: " (str (fx- (len (goldens)) fails)) "/" (str (len (goldens))) " digest groups match, "
+                (str (fx- (length (checks)) bad)) "/" (str (length (checks))) " exact checks pass\n"))
+    (fx+ fails bad)))

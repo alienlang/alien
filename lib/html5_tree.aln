@@ -1,7 +1,9 @@
 ;;; WHATWG tree-construction insertion modes outside body and tables (13.2.6.4.1-6, 8, 19-23) plus the rules for
-;;; parsing tokens in foreign content (13.2.6.5) for html5. Handlers share the signature of html5_body.
+;;; parsing tokens in foreign content (13.2.6.5) for html5. Handlers share the signature of html5_body; the dispatcher
+;;; places comments, drops misplaced DOCTYPE tokens and applies the in body rules to later html start tags, so no
+;;; handler sees those (except DOCTYPE in initial and html in before html and in template).
 (module html5_tree
-  (export tree-mode foreign-mode tms-push)
+  (export tree-mode foreign-mode text-ip? tms-push)
   (import html5_dom :as d)
   (import html5_tags :as tg)
   (import html5_body :as bd)
@@ -16,12 +18,13 @@
   (def- tms-pop ((m !i64-vec)) -> !i64-vec
     (let ((n (d/reg m tmn))) (if (fx> n 0) (d/set-reg m tmn (fx- n 1)) m)))
 
+  ;; Pops through the open template, clears its formatting entries and mode, and resets the insertion mode.
+  (def- close-template ((m !i64-vec)) -> !i64-vec
+    (d/reset-mode (tms-pop (d/afl-clear-to-marker (d/pop-until-tag m (tg/tag template))))))
+
   ;; End tag template (13.2.6.4.4): closes the open template and resets the insertion mode.
   (def- end-template ((m !i64-vec)) -> !i64-vec
-    (let* (((m1 !i64-vec) (bd/template-on-stack m)))
-      (if (fx= (d/reg m1 res) 0) m1
-        (let* (((m2 !i64-vec) (d/pop-until-tag (d/gen-implied-thorough m1) (tg/tag template))))
-          (d/reset-mode (tms-pop (d/afl-clear-to-marker m2)))))))
+    (if (bd/template-open? m) (close-template (d/gen-implied-thorough m)) m))
 
   ;; Inserts a DOCTYPE node carrying its name reference under the Document.
   (def- insert-doctype ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
@@ -68,7 +71,6 @@
     -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil 0))
-      ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
       ((fx= k (d/tt doctype)) (go-mode (d/set-reg (insert-doctype m src a b) quirks t0) (d/md before-html) nil))
       (t (d/set-redo (initial-else m)))))
 
@@ -85,8 +87,6 @@
   (def- before-html-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil 1))
-      ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
-      ((fx= k (d/tt doctype)) m)
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (make-root m ps t))
       ((and (fx= k (d/tt end)) (not (head-end-reproc? t0))) m)
       (t (d/set-redo (before-html-else m)))))
@@ -104,9 +104,6 @@
   (def- before-head-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b nil 2))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
-      ((fx= k (d/tt doctype)) m)
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag head))) (make-head m ps t))
       ((and (fx= k (d/tt end)) (not (head-end-reproc? t0))) m)
       (t (d/set-redo (before-head-else m)))))
@@ -121,7 +118,6 @@
   ;; Start tags in head.
   (def- in-head-start ((m !i64-vec) (ps d/ParseSrc) (t0 i64)) -> !i64-vec
     (tg/tag-case t0
-      ((html) (d/set-use m (d/md in-body)))
       ((base basefont bgsound link meta) (d/pop-open (bd/ins m ps t0)))
       ((title) (bd/raw-text m ps t0 1))
       ((noframes style) (bd/raw-text m ps t0 2))
@@ -135,8 +131,6 @@
   (def- in-head-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b t 3))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
-      ((fx= k (d/tt doctype)) m)
       ((fx= k (d/tt start)) (in-head-start m ps t0))
       ((fx= k (d/tt end))
        (cond ((fx= t0 (tg/tag head)) (in-head-else m))
@@ -152,11 +146,8 @@
   (def- in-head-noscript-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b t 4))
-      ((fx= k (d/tt comment)) (d/set-use m (d/md in-head)))
-      ((fx= k (d/tt doctype)) m)
       ((fx= k (d/tt start))
-       (cond ((fx= t0 (tg/tag html)) (d/set-use m (d/md in-body)))
-             ((or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag noscript))) m)
+       (cond ((or (fx= t0 (tg/tag head)) (fx= t0 (tg/tag noscript))) m)
              ((and (head-start-tag? t0) (not (or (fx= t0 (tg/tag base)) (fx= t0 (tg/tag script))
                                                  (fx= t0 (tg/tag template)) (fx= t0 (tg/tag title)))))
               (d/set-use m (d/md in-head)))
@@ -180,11 +171,8 @@
   (def- after-head-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64) (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (ws-prefix-fn m ps src a b t 5))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
-      ((fx= k (d/tt doctype)) m)
       ((fx= k (d/tt start))
-       (cond ((fx= t0 (tg/tag html)) (d/set-use m (d/md in-body)))
-             ((fx= t0 (tg/tag body)) (go-mode (d/set-reg (bd/ins m ps t0) fsok 0) (d/md in-body) nil))
+       (cond ((fx= t0 (tg/tag body)) (go-mode (d/set-reg (bd/ins m ps t0) fsok 0) (d/md in-body) nil))
              ((fx= t0 (tg/tag frameset)) (go-mode (bd/ins m ps t0) (d/md in-frameset) nil))
              ((head-start-tag? t0) (after-head-in-head m ps t0))
              ((fx= t0 (tg/tag head)) m)
@@ -208,9 +196,6 @@
                         (b i64)) -> !i64-vec
     (cond
       ((and (fx= k (d/tt chars)) (d/ws-only? ps src a b)) (d/set-use m (d/md in-body)))
-      ((fx= k (d/tt comment)) (let ((root (d/stack-at m 0))) (d/insert-comment m src a b root)))
-      ((fx= k (d/tt doctype)) m)
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
       ((and (fx= k (d/tt end)) (fx= t0 (tg/tag html)))
        (if (fx= (d/reg m frag) 1) m (d/set-reg m mode (d/md after-after-body))))
       ((fx= k (d/tt eof)) (d/set-reg m done 1))
@@ -221,10 +206,8 @@
                          (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (d/insert-ws-runs m ps src a b))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt start))
        (tg/tag-case t0
-         ((html) (d/set-use m (d/md in-body)))
          ((frameset) (bd/ins m ps t0))
          ((frame) (d/pop-open (bd/ins m ps t0)))
          ((noframes) (d/set-use m (d/md in-head)))
@@ -242,8 +225,6 @@
                             (a i64) (b i64)) -> !i64-vec
     (cond
       ((fx= k (d/tt chars)) (d/insert-ws-runs m ps src a b))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
-      ((and (fx= k (d/tt start)) (fx= t0 (tg/tag html))) (d/set-use m (d/md in-body)))
       ((and (fx= k (d/tt start)) (fx= t0 (tg/tag noframes))) (d/set-use m (d/md in-head)))
       ((and (fx= k (d/tt end)) (fx= t0 (tg/tag html))) (d/set-reg m mode (d/md after-after-frameset)))
       ((fx= k (d/tt eof)) (d/set-reg m done 1))
@@ -253,9 +234,7 @@
   (def- after-after-mode ((m !i64-vec) (ps d/ParseSrc) (k i64) (t0 i64) (src i64)
                            (a i64) (b i64) (frameset? bool)) -> !i64-vec
     (cond
-      ((fx= k (d/tt comment)) (let ((doc (d/reg m doc))) (d/insert-comment m src a b doc)))
-      ((or (fx= k (d/tt doctype)) (and (fx= k (d/tt chars)) (d/ws-only? ps src a b))
-           (and (fx= k (d/tt start)) (fx= t0 (tg/tag html))))
+      ((and (fx= k (d/tt chars)) (d/ws-only? ps src a b))
        (d/set-use m (d/md in-body)))
       ((fx= k (d/tt eof)) (d/set-reg m done 1))
       ((not frameset?) (d/set-redo (d/set-reg m mode (d/md in-body))))
@@ -269,15 +248,12 @@
 
   ;; End of file inside template contents: unwinds the template (or stops in the fragment case).
   (def- template-eof ((m !i64-vec)) -> !i64-vec
-    (let* (((m1 !i64-vec) (bd/template-on-stack m)))
-      (if (fx= (d/reg m1 res) 0) (d/set-reg m1 done 1)
-        (let* (((m2 !i64-vec) (d/pop-until-tag m1 (tg/tag template))))
-          (d/set-redo (d/reset-mode (tms-pop (d/afl-clear-to-marker m2))))))))
+    (if (bd/template-open? m) (d/set-redo (close-template m)) (d/set-reg m done 1)))
 
   ;; The in template insertion mode (13.2.6.4.18).
   (def- in-template-mode ((m !i64-vec) (k i64) (t0 i64)) -> !i64-vec
     (cond
-      ((or (fx= k (d/tt chars)) (fx= k (d/tt nul)) (fx= k (d/tt comment)) (fx= k (d/tt doctype)))
+      ((or (fx= k (d/tt chars)) (fx= k (d/tt nul)))
        (d/set-use m (d/md in-body)))
       ((fx= k (d/tt start))
        (cond
@@ -297,8 +273,11 @@
   (def- breakout-stop? ((w i64) (t0 i64)) -> bool
     (let ((ns (fxand (fxshr w 4) 3)))
       (or (fx= ns 0) (fx= (fxand w 256) 256)
-          (and (fx= ns 2) (or (fx= t0 (tg/tag mi)) (fx= t0 (tg/tag mo)) (fx= t0 (tg/tag mn)) (fx= t0 (tg/tag ms))
-                              (fx= t0 (tg/tag mtext)))))))
+          (and (fx= ns 2) (text-ip? t0)))))
+
+  ;; True for the MathML text integration point tags mi, mo, mn, ms and mtext.
+  (def text-ip? ((t0 i64)) -> bool
+    (or (fx= t0 (tg/tag mi)) (fx= t0 (tg/tag mo)) (fx= t0 (tg/tag mn)) (fx= t0 (tg/tag ms)) (fx= t0 (tg/tag mtext))))
 
   ;; Pops foreign elements until the current node ends the breakout, then reprocesses with the insertion mode rules.
   (def- breakout ((m !i64-vec)) -> !i64-vec
@@ -339,7 +318,6 @@
        (let (((m1 !i64-vec) (d/insert-chars m src a b)))
          (if (d/ws-only? ps src a b) m1 (d/set-reg m1 fsok 0))))
       ((fx= k (d/tt nul)) (d/insert-chars m src a b))
-      ((fx= k (d/tt comment)) (d/insert-comment m src a b -1))
       ((fx= k (d/tt start)) (foreign-start m ps t0 src ns))
       ((fx= k (d/tt end))
        (if (or (fx= t0 (tg/tag br)) (fx= t0 (tg/tag p))) (breakout m)
