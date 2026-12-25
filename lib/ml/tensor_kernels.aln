@@ -1493,19 +1493,19 @@
   (def- f64v-zero ((acc !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) acc (f64v-zero (f64-vec-set acc i 0.0) (fx+ i 1) n)))
 
-  ;; Unpacks one bh V-slice row vv[sbase..sbase+dv) into v64[dbase..dbase+dv) (4x unrolled).
-  (def- unpack-f32-row! ((src f32-vec) (sbase i64) (dbase i64) (k i64) (dv i64) (dst !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 4) dv)
-       (let* ((s (fx+ sbase k)) (d (fx+ dbase k))
-              ((d2 !f64-vec) (f64-vec-set (f64-vec-set dst d (f32-vec-ref src s)) (fx+ d 1) (f32-vec-ref src (fx+ s 1)))))
-         (unpack-f32-row! src sbase dbase (fx+ k 4) dv (f64-vec-set (f64-vec-set d2 (fx+ d 2) (f32-vec-ref src (fx+ s 2))) (fx+ d 3) (f32-vec-ref src (fx+ s 3))))))
-      ((fx< k dv) (unpack-f32-row! src sbase dbase (fx+ k 1) dv (f64-vec-set dst (fx+ dbase k) (f32-vec-ref src (fx+ sbase k)))))
-      (t dst)))
+  ;; Tail 0..3 element unpack of one bh V-slice row vv[sbase..sbase+dv) into v64[dbase..dbase+dv).
+  (def- unpack-f32-tail! ((src f32-vec) (sbase i64) (dbase i64) (k i64) (dv i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k dv) dst (unpack-f32-tail! src sbase dbase (fx+ k 1) dv (f64-vec-set dst (fx+ dbase k) (f32-vec-ref src (fx+ sbase k))))))
+  ;; Single-latch 4x-unrolled BCE-clean unpack of one bh V-slice row vv[sbase..sbase+dv) into v64[dbase..dbase+dv).
+  (def- unpack-f32-row4! ((src f32-vec) (sbase i64) (dbase i64) (k i64) (dv4 i64) (dv i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k dv4) (unpack-f32-tail! src sbase dbase k dv dst)
+      (let* ((s (fx+ sbase k)) (d (fx+ dbase k))
+             ((d2 !f64-vec) (f64-vec-set (f64-vec-set dst d (f32-vec-ref src s)) (fx+ d 1) (f32-vec-ref src (fx+ s 1)))))
+        (unpack-f32-row4! src sbase dbase (fx+ k 4) dv4 dv (f64-vec-set (f64-vec-set d2 (fx+ d 2) (f32-vec-ref src (fx+ s 2))) (fx+ d 3) (f32-vec-ref src (fx+ s 3)))))))
 
   ;; Unpacks one bh V-slice vv[v-base..v-base+sk*dv) into padded !f64-vec v64[sk, vld].
   (def- unpack-f32-slice! ((src f32-vec) (v-base i64) (j i64) (sk i64) (dv i64) (vld i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= j sk) dst (unpack-f32-slice! src v-base (fx+ j 1) sk dv vld (unpack-f32-row! src (fx+ v-base (fx* j dv)) (fx* j vld) 0 dv dst))))
+    (if (fx>= j sk) dst (unpack-f32-slice! src v-base (fx+ j 1) sk dv vld (unpack-f32-row4! src (fx+ v-base (fx* j dv)) (fx* j vld) 0 (fxand dv -4) dv dst))))
 
   ;; Generates a zero-spill 512-bit AVX-512 / 256-bit AVX2 2x4 microkernel over fixed-stride mat into acc[aoff,aoff+264 + j].
   (defmacro def-sdpa-k2x4 (nm s1 s2 s3)
@@ -1552,16 +1552,19 @@
          (sdpa-qk4-loop qv kt q0 d pbase kld (fx+ p 1) tc (sdpa-r4-axpy1 kt (fx+ pbase (fx* p kld)) (f32-vec-ref qv a0) (f32-vec-ref qv a1) (f32-vec-ref qv a2) (f32-vec-ref qv (fx+ a2 d)) 0 tc acc4))))
       (t acc4)))
 
-  ;; Scales and packs acc[soff..soff+tc) into sc[doff..doff+tc) (4x unrolled, 0-ULP parity).
+  ;; Tail 0..3 element scale & pack of acc[soff..soff+cnt) into sc[doff..doff+cnt) (0-ULP parity).
+  (def- sdpa-pack-sc-tail ((s64 &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (scale32 f64) (sc !f32-vec)) -> !f32-vec
+    (if (fx>= j cnt) sc (sdpa-pack-sc-tail s64 soff doff (fx+ j 1) cnt scale32 (f32-vec-set sc (fx+ doff j) (f64* (f32-round (f64-vec-ref s64 (fx+ soff j))) scale32)))))
+  ;; Single-latch 4x-unrolled BCE-clean scale & pack of acc[soff..soff+cnt) into sc[doff..doff+cnt) (0-ULP parity).
+  (def- sdpa-pack-sc-off4 ((s64 &f64-vec) (soff i64) (doff i64) (j i64) (cnt4 i64) (cnt i64) (scale32 f64) (sc !f32-vec)) -> !f32-vec
+    (if (fx>= j cnt4) (sdpa-pack-sc-tail s64 soff doff j cnt scale32 sc)
+      (let* ((s (fx+ soff j)) (d (fx+ doff j))
+             ((s2 !f32-vec) (f32-vec-set (f32-vec-set sc d (f64* (f32-round (f64-vec-ref s64 s)) scale32)) (fx+ d 1) (f64* (f32-round (f64-vec-ref s64 (fx+ s 1))) scale32))))
+        (sdpa-pack-sc-off4 s64 soff doff (fx+ j 4) cnt4 cnt scale32
+          (f32-vec-set (f32-vec-set s2 (fx+ d 2) (f64* (f32-round (f64-vec-ref s64 (fx+ s 2))) scale32)) (fx+ d 3) (f64* (f32-round (f64-vec-ref s64 (fx+ s 3))) scale32))))))
+  ;; Dispatches single-latch 4x-unrolled scale & pack over [j..cnt).
   (def- sdpa-pack-sc-off ((s64 &f64-vec) (soff i64) (doff i64) (j i64) (cnt i64) (scale32 f64) (sc !f32-vec)) -> !f32-vec
-    (cond
-      ((fx<= (fx+ j 4) cnt)
-       (let* ((s (fx+ soff j)) (d (fx+ doff j))
-              ((s2 !f32-vec) (f32-vec-set (f32-vec-set sc d (f64* (f32-round (f64-vec-ref s64 s)) scale32)) (fx+ d 1) (f64* (f32-round (f64-vec-ref s64 (fx+ s 1))) scale32))))
-         (sdpa-pack-sc-off s64 soff doff (fx+ j 4) cnt scale32
-           (f32-vec-set (f32-vec-set s2 (fx+ d 2) (f64* (f32-round (f64-vec-ref s64 (fx+ s 2))) scale32)) (fx+ d 3) (f64* (f32-round (f64-vec-ref s64 (fx+ s 3))) scale32)))))
-      ((fx< j cnt) (sdpa-pack-sc-off s64 soff doff (fx+ j 1) cnt scale32 (f32-vec-set sc (fx+ doff j) (f64* (f32-round (f64-vec-ref s64 (fx+ soff j))) scale32))))
-      (t sc)))
+    (sdpa-pack-sc-off4 s64 soff doff j (fxand cnt -4) cnt scale32 sc))
 
   ;; Packs all 4 rows of acc4[0,264,528,792 + 0..tc) into sc4[r*sk + j0..+tc).
   (def- sdpa-pack-sc4 ((a1 &f64-vec) (sk i64) (j0 i64) (tc i64) (scale32 f64) (sc4 !f32-vec)) -> !f32-vec
@@ -1586,30 +1589,31 @@
     (let ((ninf (f64/ -1.0 0.0)))
       (cond ((and zero-neginf (f64= mx ninf)) 1) ((or (not (f64= mx mx)) (f64= mx ninf)) 2) (t 0))))
 
-  ;; Accumulates 4 rows of f32 V[v0..v0+3*dv + k] directly into !f64-vec acc[0..dv) (5 GPRs -> 0 TLS, 2x unrolled ILP).
-  (def- sdpa-axpy4-f32 ((vv f32-vec) (v0 i64) (dv i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (k i64) (acc !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ k 2) dv)
-       (let* ((r0 (fx+ v0 k)) (r1 (fx+ r0 dv)) (r2 (fx+ r1 dv)) (r3 (fx+ r2 dv)) (k1 (fx+ k 1))
-              (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k) (f64* p0 (f32-vec-ref vv r0))) (f64* p1 (f32-vec-ref vv r1))) (f64* p2 (f32-vec-ref vv r2))) (f64* p3 (f32-vec-ref vv r3))))
-              (s1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k1) (f64* p0 (f32-vec-ref vv (fx+ r0 1)))) (f64* p1 (f32-vec-ref vv (fx+ r1 1)))) (f64* p2 (f32-vec-ref vv (fx+ r2 1)))) (f64* p3 (f32-vec-ref vv (fx+ r3 1))))))
-         (sdpa-axpy4-f32 vv v0 dv p0 p1 p2 p3 (fx+ k 2) (f64-vec-set (f64-vec-set acc k s0) k1 s1))))
-      ((fx< k dv)
-       (let* ((r0 (fx+ v0 k)) (r1 (fx+ r0 dv)) (r2 (fx+ r1 dv))
-              (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k) (f64* p0 (f32-vec-ref vv r0))) (f64* p1 (f32-vec-ref vv r1))) (f64* p2 (f32-vec-ref vv r2))) (f64* p3 (f32-vec-ref vv (fx+ r2 dv))))))
-         (sdpa-axpy4-f32 vv v0 dv p0 p1 p2 p3 (fx+ k 1) (f64-vec-set acc k s))))
-      (t acc)))
+  ;; Tail 0..1 element handler for single-latch 2x-unrolled BCE-clean sdpa-axpy4-f32.
+  (def- sdpa-axpy4-f32-t ((vv f32-vec) (v0 i64) (dv i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (k i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= k dv) acc
+      (let* ((r0 (fx+ v0 k)) (r1 (fx+ r0 dv)) (r2 (fx+ r1 dv))
+             (s (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k) (f64* p0 (f32-vec-ref vv r0))) (f64* p1 (f32-vec-ref vv r1))) (f64* p2 (f32-vec-ref vv r2))) (f64* p3 (f32-vec-ref vv (fx+ r2 dv))))))
+        (sdpa-axpy4-f32-t vv v0 dv p0 p1 p2 p3 (fx+ k 1) (f64-vec-set acc k s)))))
+
+  ;; Single-latch 2x-unrolled BCE-clean accumulation of 4 rows of f32 V into !f64-vec acc[0..dv) (0 spills, 0 bounds checks!).
+  (def- sdpa-axpy4-f32 ((vv f32-vec) (v0 i64) (dv i64) (dv2 i64) (p0 f64) (p1 f64) (p2 f64) (p3 f64) (k i64) (acc !f64-vec)) -> !f64-vec
+    (if (fx>= k dv2) (sdpa-axpy4-f32-t vv v0 dv p0 p1 p2 p3 k acc)
+      (let* ((r0 (fx+ v0 k)) (r1 (fx+ r0 dv)) (r2 (fx+ r1 dv)) (r3 (fx+ r2 dv)) (k1 (fx+ k 1))
+             (s0 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k) (f64* p0 (f32-vec-ref vv r0))) (f64* p1 (f32-vec-ref vv r1))) (f64* p2 (f32-vec-ref vv r2))) (f64* p3 (f32-vec-ref vv r3))))
+             (s1 (f64+ (f64+ (f64+ (f64+ (f64-vec-ref acc k1) (f64* p0 (f32-vec-ref vv (fx+ r0 1)))) (f64* p1 (f32-vec-ref vv (fx+ r1 1)))) (f64* p2 (f32-vec-ref vv (fx+ r2 1)))) (f64* p3 (f32-vec-ref vv (fx+ r3 1))))))
+        (sdpa-axpy4-f32 vv v0 dv dv2 p0 p1 p2 p3 (fx+ k 2) (f64-vec-set (f64-vec-set acc k s0) k1 s1)))))
 
   ;; Accumulates 1 row of f32 V[v0..v0+dv) directly into !f64-vec acc[0..dv).
   (def- sdpa-axpy1-f32 ((vv f32-vec) (v0 i64) (p0 f64) (k i64) (dv i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= k dv) acc (sdpa-axpy1-f32 vv v0 p0 (fx+ k 1) dv (f64-vec-set acc k (f64+ (f64-vec-ref acc k) (f64* p0 (f32-vec-ref vv (fx+ v0 k))))))))
 
-  ;; Decode fast path: accumulates probs[0..p-lim) @ vv[v-base..] directly from f32-vec.
+  ;; Decode fast path: accumulates probs[0..p-lim) @ vv[v-base..] directly from f32-vec (0 spills, BCE-clean!).
   (def- sdpa-pv-accum-f32 ((probs &f32-vec) (vv f32-vec) (v-base i64) (j i64) (p-lim i64) (dv i64) (acc !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ j 4) p-lim)
        (sdpa-pv-accum-f32 probs vv v-base (fx+ j 4) p-lim dv
-         (sdpa-axpy4-f32 vv (fx+ v-base (fx* j dv)) dv (f32-vec-ref probs j) (f32-vec-ref probs (fx+ j 1)) (f32-vec-ref probs (fx+ j 2)) (f32-vec-ref probs (fx+ j 3)) 0 acc)))
+         (sdpa-axpy4-f32 vv (fx+ v-base (fx* j dv)) dv (fxand dv -2) (f32-vec-ref probs j) (f32-vec-ref probs (fx+ j 1)) (f32-vec-ref probs (fx+ j 2)) (f32-vec-ref probs (fx+ j 3)) 0 acc)))
       ((fx< j p-lim) (sdpa-pv-accum-f32 probs vv v-base (fx+ j 1) p-lim dv (sdpa-axpy1-f32 vv (fx+ v-base (fx* j dv)) (f32-vec-ref probs j) 0 dv acc)))
       (t acc)))
 
@@ -1644,15 +1648,15 @@
   (def- sdpa-pv-diag ((sc4 &f32-vec) (pbase i64) (v64 &f64-vec) (vld i64) (j i64) (lim i64) (aoff i64) (dv i64) (acc4 !f64-vec)) -> !f64-vec
     (if (fx>= j lim) acc4 (sdpa-pv-diag sc4 pbase v64 vld (fx+ j 1) lim aoff dv (hstu-axpy-f64v v64 (fx* j vld) (f32-vec-ref sc4 (fx+ pbase j)) aoff 0 dv acc4))))
 
-  ;; Packs acc[soff..soff+dv) into !f32-vec dst[doff..doff+dv) (4x unrolled f64->f32 narrow).
-  (def- sdpa-pack-out4 ((acc &f64-vec) (soff i64) (doff i64) (k i64) (dv i64) (dst !f32-vec)) -> !f32-vec
-    (cond
-      ((fx<= (fx+ k 4) dv)
-       (let* ((s (fx+ soff k)) (d (fx+ doff k))
-              ((d2 !f32-vec) (f32-vec-set (f32-vec-set dst d (f64-vec-ref acc s)) (fx+ d 1) (f64-vec-ref acc (fx+ s 1)))))
-         (sdpa-pack-out4 acc soff doff (fx+ k 4) dv (f32-vec-set (f32-vec-set d2 (fx+ d 2) (f64-vec-ref acc (fx+ s 2))) (fx+ d 3) (f64-vec-ref acc (fx+ s 3))))))
-      ((fx< k dv) (sdpa-pack-out4 acc soff doff (fx+ k 1) dv (f32-vec-set dst (fx+ doff k) (f64-vec-ref acc (fx+ soff k)))))
-      (t dst)))
+  ;; Tail 0..3 element pack of acc[soff..soff+dv) into !f32-vec dst[doff..doff+dv).
+  (def- sdpa-pack-out-t ((acc &f64-vec) (soff i64) (doff i64) (k i64) (dv i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= k dv) dst (sdpa-pack-out-t acc soff doff (fx+ k 1) dv (f32-vec-set dst (fx+ doff k) (f64-vec-ref acc (fx+ soff k))))))
+  ;; Single-latch 4x-unrolled BCE-clean pack of acc[soff..soff+dv) into !f32-vec dst[doff..doff+dv).
+  (def- sdpa-pack-out4 ((acc &f64-vec) (soff i64) (doff i64) (k i64) (dv4 i64) (dv i64) (dst !f32-vec)) -> !f32-vec
+    (if (fx>= k dv4) (sdpa-pack-out-t acc soff doff k dv dst)
+      (let* ((s (fx+ soff k)) (d (fx+ doff k))
+             ((d2 !f32-vec) (f32-vec-set (f32-vec-set dst d (f64-vec-ref acc s)) (fx+ d 1) (f64-vec-ref acc (fx+ s 1)))))
+        (sdpa-pack-out4 acc soff doff (fx+ k 4) dv4 dv (f32-vec-set (f32-vec-set d2 (fx+ d 2) (f64-vec-ref acc (fx+ s 2))) (fx+ d 3) (f64-vec-ref acc (fx+ s 3)))))))
 
   ;; Finishes one row among a 4-row block when at least one row hit zero-neginf (st=1) or bad-mx NaN/-Inf (st=2).
   (def- sdpa-fin-1of4 ((ps &f32-vec) (pbase i64) (st i64) (lim i64) (sk i64) (v64 &f64-vec) (vld i64) (dv i64)
@@ -1667,12 +1671,12 @@
        (let (((a1 !f64-vec) (sdpa-pv-diag ps pbase v64 vld 0 lim 0 dv (f64-vec-make dv 0.0))))
          (pack-f64-slice a1 out-off 0 dv dst)))))
 
-  ;; Runs in-place softmax + PV4 (paired 512-bit 2x4) + pack over 4 query rows reusing acc4 and sc4 (zero per-block alloc!).
+  ;; Runs in-place softmax + PV4 (paired 512-bit 2x4) + BCE-clean pack over 4 query rows reusing acc4 and sc4 (0 per-block alloc!).
   (def- sdpa-bh-4rows-fin ((qv f32-vec) (kv f32-vec) (vv f32-vec) (kt !f64-vec) (v64 !f64-vec) (use-kt bool)
                            (kld i64) (vld i64) (bh i64) (bh-cnt i64) (i i64) (sq i64) (sk i64) (d i64) (dv i64)
                            (causal-p bool) (scale32 f64) (zero-neginf bool) (v-finite bool)
                            (s64 !f64-vec) (sc !f32-vec) (acc !f64-vec) (dst !f32-vec)) -> f32-vec
-    (let* ((o0 (fx* (fx+ (fx* bh sq) i) dv)) (sk2 (fxshl sk 1)) (sk3 (fx* 3 sk))
+    (let* ((o0 (fx* (fx+ (fx* bh sq) i) dv)) (sk2 (fxshl sk 1)) (sk3 (fx* 3 sk)) (dv4 (fxand dv -4))
            (lim0 (if causal-p (fx+ i 1) sk)) (lim1 (if causal-p (fx+ i 2) sk))
            (lim2 (if causal-p (fx+ i 3) sk)) (lim3 (if causal-p (fx+ i 4) sk))
            (mx0 (sm-row-max-f32v sc 0 1 lim0 (f32-vec-ref sc 0))) (st0 (sdpa-mx-st mx0 zero-neginf))
@@ -1687,9 +1691,9 @@
                                   (sdpa-pv-diag ps sk2 v64 vld lim0 lim2 528 dv
                                     (sdpa-pv-diag ps sk v64 vld lim0 lim1 264 dv a0)))
                                 a0))
-               ((d1 !f32-vec) (sdpa-pack-out4 a1 792 (fx+ o0 (fx* 3 dv)) 0 dv
-                                (sdpa-pack-out4 a1 528 (fx+ o0 (fxshl dv 1)) 0 dv
-                                  (sdpa-pack-out4 a1 264 (fx+ o0 dv) 0 dv (sdpa-pack-out4 a1 0 o0 0 dv dst))))))
+               ((d1 !f32-vec) (sdpa-pack-out4 a1 792 (fx+ o0 (fx* 3 dv)) 0 dv4 dv
+                                (sdpa-pack-out4 a1 528 (fx+ o0 (fxshl dv 1)) 0 dv4 dv
+                                  (sdpa-pack-out4 a1 264 (fx+ o0 dv) 0 dv4 dv (sdpa-pack-out4 a1 0 o0 0 dv4 dv dst))))))
           (sdpa-bh-rows qv kv vv kt v64 use-kt kld vld bh bh-cnt (fx+ i 4) sq sk d dv causal-p scale32 zero-neginf v-finite s64 ps a1 d1))
         (let (((d1 !f32-vec)
                (sdpa-fin-1of4 ps sk3 st3 lim3 sk v64 vld dv (fx+ o0 (fx* 3 dv))

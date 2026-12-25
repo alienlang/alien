@@ -1475,104 +1475,77 @@
 
   ;; Calibration quality metrics (SQNR, cosine similarity, MAE, max abs, RMSE)
 
-  ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) (replaces 2 scalar diff passes, 0-ULP exact).
+  ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) (0-ULP exact).
   (def- diff-abs-simd ((r f64-vec) (a f64-vec) (off i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) buf
-      (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d)))
-        (diff-abs-simd r a off (fx+ j 1) tc (f64-vec-set buf j (if (f64> d nd) d nd))))))
-
-  ;; L1D-chunked 8-wide AVX-512 max|r - a| storing result at buf[767] so eval-metrics-chunks reuses buf (0 extra alloc!).
-  (def- diff-max-chunks ((r f64-vec) (a f64-vec) (i i64) (n i64) (mx f64) (buf !f64-vec)) -> !f64-vec
-    (if (fx>= i n) (f64-vec-set buf 767 mx)
-      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem))
-             ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf))
-             (nmx (row-max-simd b1 0 tc mx)))
-        (diff-max-chunks r a (fx+ i tc) n nmx b1))))
-
+    (if (fx>= j tc) buf (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d))) (diff-abs-simd r a off (fx+ j 1) tc (f64-vec-set buf j (if (f64> d nd) d nd))))))
+  ;; Single-pass L1d-chunked 8-wide AVX-512 max|ref|, max|approx|, max|ref-approx| reusing 768-elem buf (streams r & a ONCE!).
+  (def- metrics-prescan ((r f64-vec) (a f64-vec) (i i64) (n i64) (rmx f64) (rmn f64) (amx f64) (amn f64) (me f64) (buf !f64-vec)) -> !f64-vec
+    (if (fx>= i n)
+      (let* ((nrmn (f64- 0.0 rmn)) (mr (if (f64> rmx nrmn) rmx nrmn)) (namn (f64- 0.0 amn)) (ma (if (f64> amx namn) amx namn)))
+        (f64-vec-set (f64-vec-set (f64-vec-set buf 765 mr) 766 ma) 767 me))
+      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem)) (e (fx+ i tc))
+             (rmx1 (row-max-simd r i e rmx)) (rmn1 (row-min-simd r i e rmn)) (amx1 (row-max-simd a i e amx)) (amn1 (row-min-simd a i e amn))
+             ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf)))
+        (metrics-prescan r a e n rmx1 rmn1 amx1 amn1 (row-max-simd b1 0 tc me) b1))))
   ;; Clamps a cosine similarity scalar into [-1.0, 1.0].
   (def- clamp-cos ((c f64)) -> f64 (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
-
   ;; Finalizes QuantMetrics from accumulated normalized sums.
   (def- finish-metrics ((n i64) (max-ref f64) (max-app f64) (max-err f64)
                         (sig-pow f64) (app-pow f64) (dot f64) (err-pow f64) (err-abs f64)) -> QuantMetrics
-    (let* ((nf (f64 n))
-           (mae (if (f64= max-err 0.0) 0.0 (f64* max-err (f64/ err-abs nf))))
+    (let* ((nf (f64 n)) (mae (if (f64= max-err 0.0) 0.0 (f64* max-err (f64/ err-abs nf))))
            (rmse (if (f64= max-err 0.0) 0.0 (f64* max-err (f64sqrt (f64/ err-pow nf)))))
            (sqnr (cond ((f64= max-err 0.0) 120.0) ((f64= max-ref 0.0) 0.0)
-                       (t (f64* 20.0 (f64/ (f64- (f64+ (mp/log max-ref) (f64* 0.5 (mp/log sig-pow)))
-                                                 (f64+ (mp/log max-err) (f64* 0.5 (mp/log err-pow)))) (mp/log 10.0))))))
-           (cos (cond ((f64= max-err 0.0) 1.0) ((or (f64= max-ref 0.0) (f64= max-app 0.0)) 0.0)
-                      (t (clamp-cos (f64* dot (f64* (mp/rsqrt sig-pow) (mp/rsqrt app-pow))))))))
+                       (t (f64* 20.0 (f64/ (f64- (f64+ (mp/log max-ref) (f64* 0.5 (mp/log sig-pow))) (f64+ (mp/log max-err) (f64* 0.5 (mp/log err-pow)))) (mp/log 10.0))))))
+           (cos (cond ((f64= max-err 0.0) 1.0) ((or (f64= max-ref 0.0) (f64= max-app 0.0)) 0.0) (t (clamp-cos (f64* dot (f64* (mp/rsqrt sig-pow) (mp/rsqrt app-pow))))))))
       (make-quantmetrics sqnr cos max-err mae rmse)))
-
   ;; 8-wide AVX-512 / 4-wide AVX2 vector division buf[db+j] = src[off+j] / den into L1D chunk buffer.
   (def- metrics-div1 ((src f64-vec) (off i64) (den f64) (db i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
-    (if (fx>= j tc) buf
-      (metrics-div1 src off den db (fx+ j 1) tc (f64-vec-set buf (fx+ db j) (f64/ (f64-vec-ref src (fx+ off j)) den)))))
-
+    (if (fx>= j tc) buf (metrics-div1 src off den db (fx+ j 1) tc (f64-vec-set buf (fx+ db j) (f64/ (f64-vec-ref src (fx+ off j)) den)))))
   ;; 8-wide AVX-512 / 4-wide AVX2 vector abs-diff-division buf[db+j] = max(d, -d) / me into L1D chunk buffer (0 branches).
   (def- metrics-divd ((r f64-vec) (a f64-vec) (off i64) (me f64) (db i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= j tc) buf
       (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d)) (ad (if (f64> d nd) d nd)))
         (metrics-divd r a off me db (fx+ j 1) tc (f64-vec-set buf (fx+ db j) (f64/ ad me))))))
-
-  ;; Zero-spill 2x-unrolled sequential L1D accumulator updating st[0..4] = (sp, ap, dt, ep, ea) in exact 0-ULP order.
-  (def- metrics-acc-chunk ((buf &f64-vec) (j i64) (tc i64) (sp f64) (ap f64) (dt f64) (ep f64) (ea f64) (st !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 2) tc)
-       (let* ((j1 (fx+ j 1)) (r0 (f64-vec-ref buf j)) (r1 (f64-vec-ref buf j1))
-              (a0 (f64-vec-ref buf (fx+ 256 j))) (a1 (f64-vec-ref buf (fx+ 256 j1)))
-              (e0 (f64-vec-ref buf (fx+ 512 j))) (e1 (f64-vec-ref buf (fx+ 512 j1))))
-         (metrics-acc-chunk buf (fx+ j 2) tc
-           (f64+ (f64+ sp (f64* r0 r0)) (f64* r1 r1)) (f64+ (f64+ ap (f64* a0 a0)) (f64* a1 a1))
-           (f64+ (f64+ dt (f64* r0 a0)) (f64* r1 a1)) (f64+ (f64+ ep (f64* e0 e0)) (f64* e1 e1))
-           (f64+ (f64+ ea e0) e1) st)))
-      ((fx< j tc)
-       (let ((r0 (f64-vec-ref buf j)) (a0 (f64-vec-ref buf (fx+ 256 j))) (e0 (f64-vec-ref buf (fx+ 512 j))))
-         (metrics-acc-chunk buf (fx+ j 1) tc
-           (f64+ sp (f64* r0 r0)) (f64+ ap (f64* a0 a0)) (f64+ dt (f64* r0 a0))
-           (f64+ ep (f64* e0 e0)) (f64+ ea e0) st)))
-      (t (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st 0 sp) 1 ap) 2 dt) 3 ep) 4 ea))))
-
-  ;; L1D-chunked 8-wide AVX-512 vdivpd metrics driver reusing one 6 KiB buf + 5-slot state st (0-ULP exact).
-  (def- eval-metrics-chunks ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
-                             (buf !f64-vec) (st !f64-vec)) -> QuantMetrics
-    (if (fx>= i n)
-      (finish-metrics n mr ma me (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4))
+  ;; Tail 0..3 element sequential L1D accumulator updating st[0..4] = (sp, ap, dt, ep, ea) in exact 0-ULP order.
+  (def- metrics-acc-tail ((buf &f64-vec) (j i64) (tc i64) (sp f64) (ap f64) (dt f64) (ep f64) (ea f64) (st !f64-vec)) -> !f64-vec
+    (if (fx>= j tc) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set st 0 sp) 1 ap) 2 dt) 3 ep) 4 ea)
+      (let ((r0 (f64-vec-ref buf j)) (a0 (f64-vec-ref buf (fx+ 256 j))) (e0 (f64-vec-ref buf (fx+ 512 j))))
+        (metrics-acc-tail buf (fx+ j 1) tc (f64+ sp (f64* r0 r0)) (f64+ ap (f64* a0 a0)) (f64+ dt (f64* r0 a0)) (f64+ ep (f64* e0 e0)) (f64+ ea e0) st))))
+  ;; Single-latch 4x-unrolled BCE-clean 5-acc sequential L1D accumulator over tc4 = tc & -4 (0 bounds checks, 0 ULP).
+  (def- metrics-acc4 ((buf &f64-vec) (j i64) (tc4 i64) (tc i64) (sp f64) (ap f64) (dt f64) (ep f64) (ea f64) (st !f64-vec)) -> !f64-vec
+    (if (fx>= j tc4) (metrics-acc-tail buf j tc sp ap dt ep ea st)
+      (let* ((r0 (f64-vec-ref buf j)) (a0 (f64-vec-ref buf (fx+ 256 j))) (e0 (f64-vec-ref buf (fx+ 512 j)))
+             (sp0 (f64+ sp (f64* r0 r0))) (ap0 (f64+ ap (f64* a0 a0))) (dt0 (f64+ dt (f64* r0 a0))) (ep0 (f64+ ep (f64* e0 e0))) (ea0 (f64+ ea e0))
+             (r1 (f64-vec-ref buf (fx+ j 1))) (a1 (f64-vec-ref buf (fx+ 257 j))) (e1 (f64-vec-ref buf (fx+ 513 j)))
+             (sp1 (f64+ sp0 (f64* r1 r1))) (ap1 (f64+ ap0 (f64* a1 a1))) (dt1 (f64+ dt0 (f64* r1 a1))) (ep1 (f64+ ep0 (f64* e1 e1))) (ea1 (f64+ ea0 e1))
+             (r2 (f64-vec-ref buf (fx+ j 2))) (a2 (f64-vec-ref buf (fx+ 258 j))) (e2 (f64-vec-ref buf (fx+ 514 j)))
+             (sp2 (f64+ sp1 (f64* r2 r2))) (ap2 (f64+ ap1 (f64* a2 a2))) (dt2 (f64+ dt1 (f64* r2 a2))) (ep2 (f64+ ep1 (f64* e2 e2))) (ea2 (f64+ ea1 e2))
+             (r3 (f64-vec-ref buf (fx+ j 3))) (a3 (f64-vec-ref buf (fx+ 259 j))) (e3 (f64-vec-ref buf (fx+ 515 j))))
+        (metrics-acc4 buf (fx+ j 4) tc4 tc (f64+ sp2 (f64* r3 r3)) (f64+ ap2 (f64* a3 a3)) (f64+ dt2 (f64* r3 a3)) (f64+ ep2 (f64* e3 e3)) (f64+ ea2 e3) st))))
+  ;; L1d-chunked (256-elem, 4K-alias-free) 8-wide AVX-512 vdivpd metrics driver reusing 6 KiB buf (0-ULP exact).
+  (def- eval-metrics-chunks ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64) (buf !f64-vec) (st !f64-vec)) -> QuantMetrics
+    (if (fx>= i n) (finish-metrics n mr ma me (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4))
       (let* ((rem (fx- n i)) (tc (if (fx> rem 256) 256 rem))
-             ((b0 !f64-vec) (metrics-div1 ref i mr 0 0 tc buf))
-             ((b1 !f64-vec) (metrics-div1 approx i ma 256 0 tc b0))
-             ((b2 !f64-vec) (metrics-divd ref approx i me 512 0 tc b1))
-             ((s1 !f64-vec) (metrics-acc-chunk b2 0 tc (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4) st)))
+             ((b2 !f64-vec) (metrics-divd ref approx i me 512 0 tc (metrics-div1 approx i ma 256 0 tc (metrics-div1 ref i mr 0 0 tc buf))))
+             ((s1 !f64-vec) (metrics-acc4 b2 0 (fxand tc -4) tc (f64-vec-ref st 0) (f64-vec-ref st 1) (f64-vec-ref st 2) (f64-vec-ref st 3) (f64-vec-ref st 4) st)))
         (eval-metrics-chunks ref approx (fx+ i tc) n mr ma me b2 s1))))
-
   ;; Accumulates independently normalized signal, approx, and error norms when any maximum is zero.
-  (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64)
-                           (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
+  (def- eval-metrics-loop ((ref f64-vec) (approx f64-vec) (i i64) (n i64) (mr f64) (ma f64) (me f64) (sp f64) (ap f64) (dt f64) (ep f64) (ea f64)) -> QuantMetrics
     (if (fx>= i n) (finish-metrics n mr ma me sp ap dt ep ea)
-      (let* ((rv (f64-vec-ref ref i)) (av (f64-vec-ref approx i))
-             (rs (if (f64= mr 0.0) 0.0 (f64/ rv mr))) (as (if (f64= ma 0.0) 0.0 (f64/ av ma)))
-             (es (if (f64= me 0.0) 0.0 (f64/ (num/f64-abs (f64- rv av)) me))))
-        (eval-metrics-loop ref approx (fx+ i 1) n mr ma me
-          (f64+ sp (f64* rs rs)) (f64+ ap (f64* as as)) (f64+ dt (f64* rs as)) (f64+ ep (f64* es es)) (f64+ ea es)))))
-
+      (let* ((rv (f64-vec-ref ref i)) (av (f64-vec-ref approx i)) (rs (if (f64= mr 0.0) 0.0 (f64/ rv mr)))
+             (as (if (f64= ma 0.0) 0.0 (f64/ av ma))) (es (if (f64= me 0.0) 0.0 (f64/ (num/f64-abs (f64- rv av)) me))))
+        (eval-metrics-loop ref approx (fx+ i 1) n mr ma me (f64+ sp (f64* rs rs)) (f64+ ap (f64* as as)) (f64+ dt (f64* rs as)) (f64+ ep (f64* es es)) (f64+ ea es)))))
   ;; Computes SQNR (dB), cosine similarity, max abs error, MAE, and RMSE between ref and approx.
   (def eval-quant-metrics ((ref f64-vec) (approx f64-vec)) -> (pair sym any)
     (let ((nr (f64-vec-len ref)) (na (f64-vec-len approx)))
-      (cond
-        ((or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
-        ((or (not (all-finite-f64-p ref 0 nr)) (not (all-finite-f64-p approx 0 na)))
-         (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
-        (t
-         (let* ((mr (row-amax ref 0 0 nr 0.0)) (ma (row-amax approx 0 0 nr 0.0))
-                ((mbuf !f64-vec) (diff-max-chunks ref approx 0 nr 0.0 (f64-vec-make 768 0.0)))
-                (me (f64-vec-ref mbuf 767)))
-           (cond
-             ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
-             ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
-             ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0))
-              (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
-             (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
+      (cond ((or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
+            ((or (not (all-finite-f64-p ref 0 nr)) (not (all-finite-f64-p approx 0 na))) (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
+            (t (let* (((mbuf !f64-vec) (metrics-prescan ref approx 0 nr 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 768 0.0)))
+                      (mr (f64-vec-ref mbuf 765)) (ma (f64-vec-ref mbuf 766)) (me (f64-vec-ref mbuf 767)))
+                 (cond ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
+                       ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
+                       ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0)) (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
+                       (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
 
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
 
