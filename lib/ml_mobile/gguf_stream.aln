@@ -24,13 +24,11 @@
   ;; GGUF tensor payload specification for gguf-write-v3.
   (struct GgufWriteTensor (name str) (dims (list i64)) (dtype i64) (raw str))
 
-  ;; GGUF KV value types (v2/v3 specification).
-  ;; 0=u8 1=i8 2=u16 3=i16 4=u32 5=i32 6=f32 7=bool 8=str 9=arr 10=u64 11=i64 12=f64.
+  ;; GGUF KV value types (v2/v3 specification). 0=u8 1=i8 2=u16 3=i16 4=u32 5=i32 6=f32 7=bool 8=str 9=arr 10=u64 11=i64 12=f64.
   (struct GgufKv (key str) (vtype i64) (elem-type i64) (ival i64) (ival-ok bool)
                  (sval str) (fval i64) (arr (list str)) (iarr (list i64)))
 
-  ;; One tensor entry from the GGUF tensor directory: name, dims (fastest first), GGUF type id,
-  ;; absolute file byte offset, and exact byte length (-1 only for unsupported dtypes).
+  ;; One tensor entry from the GGUF tensor directory: name, dims (fastest first), GGUF type id, absolute file byte offset, and exact byte length (-1 only for unsupported dtypes).
   (struct GgufTensor (name str) (dims (list i64)) (dtype i64) (offset i64) (nbytes i64))
 
   ;; Parsed GGUF header + metadata + tensor directory.
@@ -56,8 +54,7 @@
     (let ((kv (gguf-find-kv kvs key)))
       (if (and (not (null kv)) (gguf-kv-is-float-p kv)) (ggufkv-fval kv) nil)))
 
-  ;; True when GGUF dtype is supported by AMPK Wave 1/2 packer (Section 9.1):
-  ;; F32(0), F16(1), Q4_0(2), Q8_0(8), Q4_K(12), Q6_K(14), BF16(30 -> exact F32).
+  ;; True when GGUF dtype is supported by AMPK Wave 1/2 packer (Section 9.1): F32(0), F16(1), Q4_0(2), Q8_0(8), Q4_K(12), Q6_K(14), BF16(30 -> exact F32).
   (def gguf-supported-dtype-p ((dt i64)) -> bool
     (or (fx= dt 0) (fx= dt 1) (fx= dt 2) (fx= dt 8) (fx= dt 12) (fx= dt 14) (fx= dt 30)))
 
@@ -160,8 +157,7 @@
     (let ((sign (fxshl 1 (fx- bits 1))))
       (if (fx>= u sign) (fx- u (fxshl 1 bits)) u)))
 
-  ;; Read a GGUF length-prefixed string (`u64 len` + bytes); returns (tag . (next-off . str-or-err)).
-  ;; tag is "ok", "more", or "err".
+  ;; Read a GGUF length-prefixed string (`u64 len` + bytes); returns (tag . (next-off . str-or-err)). tag is "ok", "more", or "err".
   (def- read-gstr ((b str) (off i64)) -> (pair str (pair i64 str))
     (let ((slen (read-u64-48 b off)))
       (cond
@@ -361,8 +357,7 @@
   (def- tensor-names ((ts (list GgufTensor)) (acc (list str))) -> (list str)
     (if (null ts) acc (tensor-names (cdr ts) (cons (gguftensor-name (car ts)) acc))))
 
-  ;; Tail-recursively validate alignment + 48-bit bounds and absolutize tensor offsets.
-  ;; Returns (ok . (err . absolutized-tensors)).
+  ;; Tail-recursively validate alignment + 48-bit bounds and absolutize tensor offsets. Returns (ok . (err . absolutized-tensors)).
   (def- absolutize-tensors ((ts (list GgufTensor)) (data-off i64) (al i64) (acc (list GgufTensor)))
     -> (pair bool (pair str (list GgufTensor)))
     (if (null ts)

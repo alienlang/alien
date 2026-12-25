@@ -27,8 +27,7 @@
     (let ((lo (bytes-u32-at b i)) (hi (bytes-u32-at b (fx+ i 4))))
       (if (fx>= hi 134217728) (fx+ 576460752303423488 lo) (fx+ (fxshl hi 32) lo))))
 
-  ;; Whether the u64 at i equals the nonnegative integer v exactly: both 32-bit words compared, never the mapped
-  ;; value, so the comparison holds for every 64-bit observed size.
+  ;; Whether the u64 at i equals the nonnegative integer v exactly: both 32-bit words compared, never the mapped value, so the comparison holds for every 64-bit observed size.
   (def u64-eq ((b str) (i i64) (v int)) -> bool
     (let ((lo (mod v 4294967296)))
       (and (= (bytes-u32-at b i) lo) (= (bytes-u32-at b (fx+ i 4)) (/ (- v lo) 4294967296)))))
@@ -214,8 +213,7 @@
   (def- mg-lt ((a (list i64)) (b (list i64))) -> bool
     (or (fx< (car a) (car b)) (and (fx= (car a) (car b)) (fx< (cadr a) (cadr b)))))
 
-  ;; Legacy top-down merge-sort fallback used only when duplicate keys occur.
-  ;; Pass strict lt to the shared merge so equal keys still take the right run first.
+  ;; Legacy top-down merge-sort fallback used only when duplicate keys occur. Pass strict lt to the shared merge so equal keys still take the right run first.
   (def (msort-dup a) ((xs (list a)) (lt (fn (a a) bool))) -> (list a)
     (if (or (null xs) (null (cdr xs)))
       xs

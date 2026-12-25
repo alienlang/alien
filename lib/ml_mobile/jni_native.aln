@@ -1,8 +1,7 @@
 ;;; Freestanding, hidden LP64 leaves for the Android JNI bridge, never part of libampk.a.
 ;;; The caller serializes slot transitions and keeps a model busy across calls and result copies.
 
-;; Each zeroed 16-byte slot holds an opaque pointer, a 24-bit generation in a u32 and a busy u32.
-;; A vacant slot at generation 0xffffff is permanently retired, never wrapped back to generation 1.
+;; Each zeroed 16-byte slot holds an opaque pointer, a 24-bit generation in a u32 and a busy u32. A vacant slot at generation 0xffffff is permanently retired, never wrapped back to generation 1.
 (def- xa-mlm-jni-slots ()
   '((def ampk_jni_slot ((slots (slice u8 mut)) (arg i64) (op i64)) -> i64
       (if (or (slice-null? slots) (!= (len slots) 1024)) (return 0))
@@ -31,8 +30,7 @@
               (return model))))
         (return 0)))))
 
-;; Snapshot the exact UTF-8 bytes as they are checked, so a mutable direct buffer cannot inject a NUL
-;; between validation and the copy. The JNI adapter represents absent objects by capacity -2.
+;; Snapshot the exact UTF-8 bytes as they are checked, so a mutable direct buffer cannot inject a NUL between validation and the copy. The JNI adapter represents absent objects by capacity -2.
 (def- xa-mlm-jni-strings ()
   '((def ampk_jni_path ((src (slice u8)) (dst (slice u8 mut)) (n i64) (threads i64) (weights i64) (ceiling i64)) -> i64
       (if (or (= (len src) -2) (<= n 0) (>= n 4096) (< threads 0) (< weights 0) (< ceiling 0)) (return -1))
@@ -58,8 +56,7 @@
         (if (and (>= i 0) (< i (len dst))) (put! dst i 0))
         (return i)))))
 
-;; Return -1 for invalid scalar/null arguments, -2 for unsuitable direct buffers, or the clamped
-;; token capacity. The primary buffer is the destination except for prefill and audio input.
+;; Return -1 for invalid scalar/null arguments, -2 for unsuitable direct buffers, or the clamped token capacity. The primary buffer is the destination except for prefill and audio input.
 (def- xa-mlm-jni-buffers ()
   '((def ampk_jni_buffers ((op i64) (p i64) (cap i64) (src i64) (scap i64) (n i64) (flags i64)) -> i64
       ;; 0 tokenize, 1 prefill/audio, 2 logits, 3 token bytes, 4 image, 5 VAD.
@@ -75,8 +72,7 @@
       (if (and (= op 5) (or (< cap 4) (< scap 2048) (!= (bit-and src 3) 0))) (return -2))
       (return 0))
 
-    ;; Checked byte count for the C ABI memcpy. Only an empty token may have no backing bytes.
-    ;; Check the unsigned size_t against INT32_MAX before multiplying or narrowing to jint.
+    ;; Checked byte count for the C ABI memcpy. Only an empty token may have no backing bytes. Check the unsigned size_t against INT32_MAX before multiplying or narrowing to jint.
     (def ampk_jni_bytes ((src i64) (n i64) (cap i64) (width i64)) -> i64
       (if (and (= width 4) (or (= src 0) (<= n 0))) (return -1))
       (if (or (and (!= width 1) (!= width 4)) (u> n 2147483647) (and (!= n 0) (= src 0))) (return -2))
@@ -87,8 +83,7 @@
     (def ampk_jni_result ((rc i64) (value i64) (status i64)) -> i64
       (return (if (!= status 0) rc (if (= rc 0) value (- 0 rc)))))))
 
-;; Check binary64 ranges by ordered positive bit patterns only. Accept either signed zero where
-;; allowed, never evaluate a signaling NaN, and leave the model-dependent top_k ceiling to ampk.
+;; Check binary64 ranges by ordered positive bit patterns only. Accept either signed zero where allowed, never evaluate a signaling NaN, and leave the model-dependent top_k ceiling to ampk.
 (def- xa-mlm-jni-sampling ()
   '((def ampk_jni_sampling ((s (slice u8))) -> i64
       (if (or (slice-null? s) (< (len s) 48)) (return 1))

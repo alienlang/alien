@@ -54,8 +54,7 @@
           (let ((c i64 (at src i))) (if (= c 0) (break)) (put! dst i c) (set! i (+ i 1))))
         (put! dst i 0) (return i)))
 
-    ;; Validate one ampk_metal_qual_entry (120 B, LP64) + non-empty string flags (mask == 7).
-    ;; O(1) prefix check rejects empty dmp or lone comma "," in at most 2 byte reads (stops at NUL).
+    ;; Validate one ampk_metal_qual_entry (120 B, LP64) + non-empty string flags (mask == 7). O(1) prefix check rejects empty dmp or lone comma "," in at most 2 byte reads (stops at NUL).
     (def ampk_mtl_entry_valid ((dmp (slice u8)) (e (slice u8)) (mask i64)) -> i64
       (if (or (< (len e) 120) (<= (len dmp) 0) (!= mask 7)) (return 0))
       (let ((c0 i64 (at dmp 0)))
@@ -76,8 +75,7 @@
 ;; Step 4 qualification lookup state + Metal budget leaves.
 (def- xa-mlm-metal-step4-src ()
   '(;; Step 4 qualification lookup state update (flags bit 7 == 0) and priority finalization (bit 7 != 0).
-    ;; flags: 1=dev, 2=os, 4=msl, 8=valid, 16=pair_compat, 32=allow_nz, 64=strict_only, 128=finalize.
-    ;; seen_bits: 1=dev, 2=hash_err, 4=no_allow, 8=bad_prof, 16=policy.
+    ;; flags: 1=dev, 2=os, 4=msl, 8=valid, 16=pair_compat, 32=allow_nz, 64=strict_only, 128=finalize. seen_bits: 1=dev, 2=hash_err, 4=no_allow, 8=bad_prof, 16=policy.
     (def ampk_mtl_lookup_op ((st (slice u8 mut)) (idx i64) (prof i64) (flags i64)) -> i64
       (if (< (len st) 32) (return 3))
       (let ((seen i64 (field-get MtlLookupSt seen_bits st 0)))
@@ -147,8 +145,7 @@
 ;; Step 9 plan gate: META geometry, full-plan op scan, and 9-term envelope check in one leaf.
 (def- xa-mlm-metal-gate-src ()
   '(;; Decide whether op range [s0, s0+sc) of plan runs on Metal inside env (0 call-leaf frames, 0 OOB traps).
-    ;; Rejects in a fixed order: META (1, 10), op scan (1, 8, 9, 10, 17), then u32 demand and envelope (11..19).
-    ;; Writes the 48-byte demand when dem is present and the scan passed, even if the envelope then rejects.
+    ;; Rejects in a fixed order: META (1, 10), op scan (1, 8, 9, 10, 17), then u32 demand and envelope (11..19). Writes the 48-byte demand when dem is present and the scan passed, even if the envelope then rejects.
     (def ampk_mtl_plan_gate ((meta (slice u8)) (plan (slice u8)) (tens (slice u8)) (env (slice u8))
                              (dem (slice u8 mut)) (eff i64) (s0 i64) (sc i64) (r4 i64) (r5 i64) (wsz i64)) -> i64
       (if (or (< (len meta) 512) (< (len plan) 16) (< (len tens) 16) (< (len env) 48)) (return 1))

@@ -90,8 +90,7 @@
                (let ((p2 (io/pread-exact in-fd (pp/fetchtask-off2 t0) n2)))
                  (if (car p2) (cons t (cat (cdr p1) (cdr p2))) p2))))))))
 
-  ;; Repack one tile of `rc` rows for Layout 1 (R=4), Layout 2 (R=8), or Layout 3 (split Q4_K/Q6_K).
-  ;; Returns (ok . (quant-bytes . scale-bytes)) or (nil . (err . "")).
+  ;; Repack one tile of `rc` rows for Layout 1 (R=4), Layout 2 (R=8), or Layout 3 (split Q4_K/Q6_K). Returns (ok . (quant-bytes . scale-bytes)) or (nil . (err . "")).
   (def- pack-tile-rows ((lay i64) (ddt i64) (raw str) (rc i64) (nb i64)) -> (pair bool (pair str str))
     (cond
       ((and (fx= lay 1) (fx= ddt 2)) (cons t (rl/pack-layout1-q4-0 raw rc nb)))
@@ -194,8 +193,7 @@
                                             "repacked" ""
                                             (cat "repack byte count mismatch on " (pp/fetchtask-name t0))))))))))
             (t
-             ;; Row-tiled two-pass streaming for Layout 1 (R=4), Layout 2 (R=8), and Layout 3 (Q4_K/Q6_K) > 16 MiB
-             ;; (peak string strictly <= 8 MiB!).
+             ;; Row-tiled two-pass streaming for Layout 1 (R=4), Layout 2 (R=8), and Layout 3 (Q4_K/Q6_K) > 16 MiB (peak string strictly <= 8 MiB!).
              (let* ((lay (pp/fetchtask-layout t0)) (ddt (pp/fetchtask-dst-dtype t0))
                     (dims (pp/fetchtask-dims t0)) (d0 (car dims)) (rows (cadr dims))
                     (be (if (fx= lay 3) 256 32))

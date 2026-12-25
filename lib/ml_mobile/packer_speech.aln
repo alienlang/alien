@@ -90,8 +90,7 @@
       ((fx= dt 1) (gs/f16-to-f32-bytes raw))
       (t (cons nil (cat "expected F32/F16 tensor, got " (gm/ggml-dtype-name dt))))))
 
-  ;; Transpose & slice a GGML Conv1d F32 weight [k_w, c_in, c_out] to AMPK [c_in * (k_hi - k_lo), c_out],
-  ;; extracting kernel taps k in [k_lo, k_hi) in AMPK order e = (k - k_lo) * c_in + c.
+  ;; Transpose & slice a GGML Conv1d F32 weight [k_w, c_in, c_out] to AMPK [c_in * (k_hi - k_lo), c_out], extracting kernel taps k in [k_lo, k_hi) in AMPK order e = (k - k_lo) * c_in + c.
   (def transpose-conv1d-slice ((raw str) (c-in i64) (c-out i64) (k-w i64) (k-lo i64) (k-hi i64)) -> str
     (tconv-out-loop raw c-in c-out k-w k-lo k-hi 0 nil))
 
@@ -545,8 +544,7 @@
         (cons nil (cons "audio_window too small for Whisper reflect padding (needs > 200 samples)" nil))
         (let* ((pl (car (cdr pad-r))) (pr (cdr (cdr pad-r))) (ts (whispertensors-tensors wt))
                (tv (pp/list->tvec ts (pvec-empty))) (tvs (pp/build-tensor-views ts 0 nil))
-               ;; Role buffers 0..6: TOKENS_IN(1), PCM_IN(2), LOGITS_OUT(4), TOKEN_HISTORY(7),
-               ;; ENCODER_KV(8), SAMPLER_SCRATCH(11), LOGIT_MASK(13).
+               ;; Role buffers 0..6: TOKENS_IN(1), PCM_IN(2), LOGITS_OUT(4), TOKEN_HISTORY(7), ENCODER_KV(8), SAMPLER_SCRATCH(11), LOGIT_MASK(13).
                (pb0 (pp/make-planb 7 (len tvs) (map) (reverse tvs) nil))
                ;; STEP program
                (r-tok (pp/pb-add-view pb0 (af/make-ampkview 0 1 0 4 4 0))) (v-tok (car r-tok))
@@ -649,8 +647,7 @@
   ;; Pre-validated streaming Whisper AMPK layout ready for tiled fd-pread/fd-pwrite + streaming XXH64.
   (struct WhStreamLayout (prefix str) (weights-off i64) (weights-size i64) (file-size i64) (tasks (list WhTask)))
 
-  ;; Multi-span task accumulator: reversed task list, completed (base . size) spans, active span index/base/cursor,
-  ;; and first error string ("" while ok).
+  ;; Multi-span task accumulator: reversed task list, completed (base . size) spans, active span index/base/cursor, and first error string ("" while ok).
   (struct WhAcc (tasks (list WhTask)) (spans (list (pair i64 i64))) (span i64) (base i64) (cur i64) (err str))
 
   ;; Fail a WhAcc with message msg (preserving the first error).
@@ -1000,8 +997,7 @@
        "Silero ggml header dims disagree with the tensor shapes")
       (t nil)))
 
-  ;; Reorder Silero's split STFT basis rows [re_0 .. re_{nb-1}, im_0 .. im_{nb-1}] (each 256 F32 = 1,024 bytes)
-  ;; into interleaved [re_0, im_0, re_1, im_1, ...] so MAGNITUDE's (in[2k], in[2k + 1]) pairs are (re_k, im_k).
+  ;; Reorder Silero's split STFT basis rows [re_0 .. re_{nb-1}, im_0 .. im_{nb-1}] (each 256 F32 = 1,024 bytes) into interleaved [re_0, im_0, re_1, im_1, ...] so MAGNITUDE's (in[2k], in[2k + 1]) pairs are (re_k, im_k).
   (def- interleave-stft-rows ((raw str) (nb i64) (k i64) (acc (list str))) -> str
     (if (fx>= k nb)
       (bytes-concat (reverse acc))
@@ -1261,8 +1257,7 @@
       ((fx= dt 8) (synth-q8-bytes (fx* (fx/ d0 32) rows) seed nil))
       (t (synth-f32-bytes (fx* d0 rows) seed nil))))
 
-  ;; Build a valid synthetic Whisper token vocabulary of size n_vocab (>= 256) with single-space blank at id 32,
-  ;; standard control tokens, optional multilingual lang/task tokens, and timestamps starting at first_ts.
+  ;; Build a valid synthetic Whisper token vocabulary of size n_vocab (>= 256) with single-space blank at id 32, standard control tokens, optional multilingual lang/task tokens, and timestamps starting at first_ts.
   (def- synth-whisper-vocab ((nv i64) (multi bool)) -> (list str)
     (let* ((n-ts 60)
            (n-ctrl (if multi 10 6))
@@ -1351,8 +1346,7 @@
            (mel-raw (synth-f32-bytes (fx* n-mels 201) 17 nil))
            (toks (synth-whisper-vocab n-vocab multilingual))
            (ones (fill-f32 emb 1065353216 nil)) (z-e (ad/zeros (fx* 4 emb)))
-           ;; As convert-pt-to-ggml.py writes them: conv weights F16 (F32 for an F32 model, unquantized in Q8_0
-           ;; files) and conv biases reshaped to [n, 1], i.e. ggml dims (1, n).
+           ;; As convert-pt-to-ggml.py writes them: conv weights F16 (F32 for an F32 model, unquantized in Q8_0 files) and conv biases reshaped to [n, 1], i.e. ggml dims (1, n).
            (cdt (if (fx= dtype 0) 0 1))
            (base (list (gm/make-ggmlwritetensor "encoder.conv1.weight" (list 3 n-mels emb) cdt
                                                 (synth-weight-raw cdt (fx* 3 n-mels) emb 19))
@@ -1374,8 +1368,7 @@
            (t2 (synth-w-dec 0 dec-layers emb ffn dtype t1)))
       (gm/ggml-write-whisper hp n-mels 201 mel-raw toks t2)))
 
-  ;; Silero's STFT forward basis for 2 * n-bins rows of 256 taps in its split order (rows 0 .. n-bins - 1 real
-  ;; cos(2 pi k n / 256), rows n-bins .. 2 * n-bins - 1 imaginary -sin(2 pi k n / 256)), as F32 bytes.
+  ;; Silero's STFT forward basis for 2 * n-bins rows of 256 taps in its split order (rows 0 .. n-bins - 1 real cos(2 pi k n / 256), rows n-bins .. 2 * n-bins - 1 imaginary -sin(2 pi k n / 256)), as F32 bytes.
   (def build-silero-dft-basis ((n-bins i64)) -> str
     (dft-rows-loop 0 n-bins nil))
 

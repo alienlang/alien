@@ -454,8 +454,7 @@
   (def mat->f32v ((rows (list (list f64))) (cols i64) (off i64) (dst !f32-vec)) -> !f32-vec
     (if (null rows) dst
       (mat->f32v (cdr rows) cols (fx+ off cols) (list->f32v-at (car rows) off cols dst))))
-  ;; Single-pass 6-param register-only row packer (flags: bit0=exact-p, bit1=chk-fin, bit2=bad-f; 0 TLS boxing).
-  ;; Writes status at dst[st-idx]: 0.0=ok, 1.0=bad-len (err-arg), 5.0=non-finite (err-nonfinite); err-arg wins over nonfinite.
+  ;; Single-pass 6-param register-only row packer (flags: bit0=exact-p, bit1=chk-fin, bit2=bad-f; 0 TLS boxing). Writes status at dst[st-idx]: 0.0=ok, 1.0=bad-len (err-arg), 5.0=non-finite (err-nonfinite); err-arg wins over nonfinite.
   (def- pack-row-chk ((xs (list f64)) (i i64) (rem i64) (flags i64) (st-idx i64) (dst !f32-vec)) -> !f32-vec
     (cond
       ((fx<= rem 0)

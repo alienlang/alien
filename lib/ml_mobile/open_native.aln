@@ -11,8 +11,7 @@
 ;;;     (`ampk_open_parse_u64`, `ampk_open_parse_meminfo`, `ampk_open_find_cg0`,
 ;;;     `ampk_open_build_cg_dir`, `ampk_open_parse_cg2_mount`).
 
-;; Lay out the six regions from validated META and section sizes indexed by kind (minus one).
-;; C zeroes the layout. Sizes end with base, scratch, work, vocab index, vision, initial extent and stack/retained.
+;; Lay out the six regions from validated META and section sizes indexed by kind (minus one). C zeroes the layout. Sizes end with base, scratch, work, vocab index, vision, initial extent and stack/retained.
 (def- xa-mlm-slab-src ()
   '((def ampk_open_layout ((l (slice u8 mut)) (s (slice u8)) (m (slice u8)) (o (slice u8)) (b (slice u8 mut))) -> i64
       (if (or (< (len m) 176) (< (len o) 44) (< (len s) 104) (< (len l) 296)) (return 4))
@@ -25,8 +24,7 @@
           (if (and (> threads 0) (< threads nt)) (set! nt threads)))
         (if (<= (load-u32 m 0) 2) (if (= ctx 0) (return 2)) (set! ctx 0))
         (if (or (u>= (- nt 1) 64) (> ctx 131072) (u>= (load-u64 m 8) limit)) (return 4))
-        ;; Eleven 48-bit sizes, at most 64 workers and bounded KV dimensions keep every sum below 2^56.
-        ;; All aligned ends are monotone, so one final slab check covers every intermediate region.
+        ;; Eleven 48-bit sizes, at most 64 workers and bounded KV dimensions keep every sum below 2^56. All aligned ends are monotone, so one final slab check covers every intermediate region.
         (let ((i i64 80))
           (while (and (>= i 0) (<= i (- (len s) 8)))
             (if (u>= (load-u64 s i) limit) (return 4))
@@ -158,8 +156,7 @@
 (def xa-mlm-layout-src ()
   (append (xa-mlm-slab-src) (xa-mlm-programs-src)))
 
-;; Walk validated sections in order. Placement validation pins META first and the last end to file size.
-;; Emit gaps before each section, splitting reads at 64 MiB. Only the runtime sees slab destinations.
+;; Walk validated sections in order. Placement validation pins META first and the last end to file size. Emit gaps before each section, splitting reads at 64 MiB. Only the runtime sees slab destinations.
 (def xa-mlm-reads-src ()
   '((def ampk_open_reads ((sec (slice u8)) (lay (slice u8)) (out (slice u8 mut)) (dst (slice u8 mut))) -> i64
       (if (or (< (len lay) 256) (< (len out) 3080) (< (len dst) 1024)) (return 0))
@@ -210,8 +207,7 @@
     (struct-layout BudgetInfo
       (total_bytes u64) (r1 u64) (r2 u64) (cgroup_bytes u64) (margin_bytes u64))
 
-    ;; The caller owns tab[1552] and its lock: reserved@0, reserved_cg@8, then 64 slots of
-    ;; { used@0, b@8, b_cg@16 } from byte 16. Only these two leaves read or write the slots.
+    ;; The caller owns tab[1552] and its lock: reserved@0, reserved_cg@8, then 64 slots of { used@0, b@8, b_cg@16 } from byte 16. Only these two leaves read or write the slots.
 
     ;; Section 7.3 Step 4: check candidate bi against the ledger totals and claim the first free slot.
     ;; opts is ampk_open_opts (memory_ceiling@16, margin_bytes@24) or empty for no ceiling and no extra margin.
@@ -244,8 +240,7 @@
           (set! off (+ off 24)))
         (return -5)))
 
-    ;; Replace the (b, b_cg) of a claimed slot and adjust both totals; used=0 with zero bytes releases it.
-    ;; Returns 1, or 0 with no write for a short tab, an out-of-range slot, or a slot that is not claimed.
+    ;; Replace the (b, b_cg) of a claimed slot and adjust both totals; used=0 with zero bytes releases it. Returns 1, or 0 with no write for a short tab, an out-of-range slot, or a slot that is not claimed.
     (def ampk_open_ledger_set ((tab (slice u8 mut)) (slot i64) (b i64) (bcg i64) (used i64)) -> i64
       (if (or (< (len tab) 1552) (< slot 0) (> slot 63)) (return 0))
       (let ((off i64 (+ 16 (* slot 24))))
@@ -288,9 +283,7 @@
           (put-u64! out 0 v)
           (return 1))))
 
-    ;; Scans /proc/meminfo buffer src[0..n) for "MemAvailable:" and writes kb*1024 to out[0..8).
-    ;; Short-circuits on first byte mismatch/NUL so no read ever crosses NUL even if n overstates length.
-    ;; Returns 1 on success, 0 otherwise.
+    ;; Scans /proc/meminfo buffer src[0..n) for "MemAvailable:" and writes kb*1024 to out[0..8). Short-circuits on first byte mismatch/NUL so no read ever crosses NUL even if n overstates length. Returns 1 on success, 0 otherwise.
     (def ampk_open_parse_meminfo ((src (slice u8)) (out (slice u8 mut))) -> i64
       (let ((n i64 (len src)) (p i64 0))
         (if (> n 1073741824) (return 0))
@@ -313,8 +306,7 @@
                 (if (= c 10) (break))))))
         (return 0)))
 
-    ;; Scans /proc/self/cgroup buffer cg[0..n) for a line starting with "0::".
-    ;; Returns byte offset immediately after "0::" on match, or -1 if absent.
+    ;; Scans /proc/self/cgroup buffer cg[0..n) for a line starting with "0::". Returns byte offset immediately after "0::" on match, or -1 if absent.
     (def ampk_open_find_cg0 ((cg (slice u8))) -> i64
       (let ((n i64 (len cg)) (p i64 0))
         (if (> n 1073741824) (return -1))

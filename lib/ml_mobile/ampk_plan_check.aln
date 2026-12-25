@@ -11,8 +11,7 @@
   (import ml_mobile.ampk_plan_ops_check :as po)
   (export check-plan check-plan-full role-size kind-roles kind-programs)
 
-  ;; The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check
-  ;; also requires of the descriptor).
+  ;; The PLAN header: counts equal to META's, the reserved word zero and the exact length (which the prefix check also requires of the descriptor).
   (def- check-plan-header ((p str) (pl str)) -> ac/Verdict
     (if (fx< (len pl) 16)
       (ac/v-bad 80 16)
@@ -29,8 +28,7 @@
   (def kind-programs ((kind i64)) -> i64
     (cond ((fx= kind 1) 1) ((fx= kind 2) 3) ((fx= kind 3) 4) ((fx= kind 4) 8) (t 0)))
 
-  ;; Program descriptors from i: kinds 1..4 each once, nonempty op ranges inside the op table and disjoint from every
-  ;; earlier descriptor's (in any order), together covering every op.
+  ;; Program descriptors from i: kinds 1..4 each once, nonempty op ranges inside the op table and disjoint from every earlier descriptor's (in any order), together covering every op.
   (def- programs-loop ((pl str) (i i64) (np i64) (no i64) (total i64) (seen i64) (want i64)) -> ac/Verdict
     (if (fx>= i np)
       (if (not (fx= total no)) (ac/v-bad 82 np) (program-set seen want 1))
@@ -73,8 +71,7 @@
             (and (fx= off 0) (fx= stride 0) (fx= rb 0) (fx= rows trows))
             (and (fx= stride rs) (fx= rb rs) (fx= (fxmod off rs) 0) (fx<= (fx/ off rs) trows) (fx<= rows (fx- trows (fx/ off rs)))))))))
 
-  ;; View records from i (Section 6.2, Appendix A.5): reserved and mode, target, row mode and count (row mode n only
-  ;; with a STEP program, tensor views constant), then the byte geometry.
+  ;; View records from i (Section 6.2, Appendix A.5): reserved and mode, target, row mode and count (row mode n only with a STEP program, tensor views constant), then the byte geometry.
   (def- views-loop ((pl str) (ts str) (i i64) (nv i64) (v0 i64) (nt i64) (nbuf i64) (has-step bool)) -> ac/Verdict
     (if (fx>= i nv)
       (ac/v-ok)
@@ -87,9 +84,7 @@
           ((not (view-bytes-ok pl v ts tensor id rows)) (ac/v-bad 87 i))
           (t (views-loop pl ts (fx+ i 1) nv v0 nt nbuf has-step))))))
 
-  ;; Op records from i: a known opcode, reserved zero, at most six operands, each operand's view id below the view
-  ;; count (the slots past the operand count are not read), and no row mode n view in an op of a program other than
-  ;; STEP.
+  ;; Op records from i: a known opcode, reserved zero, at most six operands, each operand's view id below the view count (the slots past the operand count are not read), and no row mode n view in an op of a program other than STEP.
   (def- ops-loop ((pl str) (i i64) (no i64) (o0 i64) (nv i64)) -> ac/Verdict
     (if (fx>= i no)
       (ac/v-ok)
@@ -106,8 +101,7 @@
       (let* ((e (fx+ 16 (fx* 16 j))) (first (ad/u32 pl (fx+ e 4))) (count (ad/u32 pl (fx+ e 8))))
         (if (and (fx>= i first) (fx< (fx- i first) count)) (ad/u32 pl e) (op-program pl i (fx+ j 1) np)))))
 
-  ;; The operand slots from s below n of op i in a program of kind: each a view id under nv, and not a row mode n
-  ;; view outside STEP.
+  ;; The operand slots from s below n of op i in a program of kind: each a view id under nv, and not a row mode n view outside STEP.
   (def- slots-verdict ((pl str) (at0 i64) (s i64) (n i64) (nv i64) (i i64) (kind i64) (v0 i64)) -> ac/Verdict
     (if (fx>= s n)
       (ac/v-ok)
