@@ -965,6 +965,19 @@
 (def- xa-air-rt-st-log-called-p (xs nm)
   (cond ((null xs) nil) ((and (pairp (car xs)) (eq (car (car xs)) 'call) (equal (nth 1 (car xs)) nm)) t) (t (xa-air-rt-st-log-called-p (cdr xs) nm))))
 
+;; True when the kind-5 runner and everything it calls between publish and retire are noguard (a trap there would
+;; strand workers in caller memory) and its log `xs` shows the first and last of 5 copies plus the join.
+(def- xa-air-rt-st-l0-copy-ok-p (rmap xs)
+  (let ((ng-p (lambda (nm) (xa-air-v-has-attr-p (nth 5 (xa-air-rt-st-get-rt rmap nm)) "noguard"))))
+    (and (ng-p "rt_w2p_pool_run_copy") (ng-p "rt_w2p_pool_l0_publish") (ng-p "rt_w2p_pool_wake")
+         (ng-p "rt_w2p_pool_copy_one") (ng-p "rt_w2p_xf_reloc_range") (ng-p "rt_w2p_pool_l0_retire")
+         (ng-p "rt_w2p_pool_wait_l0_done")
+         (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_l0_publish" 9000 1))
+         (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_copy_one" 9000 0))
+         (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_copy_one" 9000 4))
+         (not (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_copy_one" 9000 5)))
+         (xa-air-rt-st-log-has-p xs '(call "rt_w2p_pool_l0_retire" 1)))))
+
 ;; Behavioral verification of map-cache epoch wraparound parity (Bug 1), JIT teardown epoch bumps (Bug 3),
 ;; future/deep-L0 pool growth + zero-worker fast path (Bug 4 / LOW-2), and idle nursery trim (Bug 5).
 (def- xa-air-rt-selftest-cache-pool-invariants (e13)
@@ -1003,23 +1016,30 @@
                       (equal (get (vec-ref sj3 1) (+ tc 77384)) 42)
                       (equal (get (vec-ref sj4 1) (+ tc 77384)) 42)))
          ;; Bug 4 + LOW-2: `rt_w2p_pool_grow_fut` grows to min(7,cap), bails on non-main==2 or busy lock; `rt_b_future`
-         ;; skips grow_fut on zero-worker lazy path and calls it when nworkers > 0; `rt_w2p_pool_run_l0` grows on can_steal==0.
+         ;; skips grow_fut on zero-worker lazy path and calls it when nworkers > 0; `rt_w2p_pool_run_l0` tail-calls
+         ;; `rt_w2p_pool_run_l0_opt` without deferral, which grows one extra worker on can_steal==0. The kind-5 runner
+         ;; `rt_w2p_pool_run_copy` stays noguard (a trap after publish would strand workers) and always joins the copy.
          (pm0 (put (put (put (map) 8000 (fxor (fxshl 7 8) 1)) 8008 1) 8016 0))
          (sgf1 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) pm0 syms (put (map) 'non-main 0) 80 arms))
          (sgf2 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) pm0 syms (put (map) 'non-main 2) 80 arms))
          (sgf3 (xa-air-rt-st-run-rt rm "rt_w2p_pool_grow_fut" (map) (put pm0 8016 1) syms (put (map) 'non-main 0) 80 arms))
          (sf0 (xa-air-rt-st-run-rt rm "rt_b_future" (put (map) 'thunk 12) (put pm0 8008 0) syms (put (map) 'sandbox 0) 80 arms))
          (sf1 (xa-air-rt-st-run-rt rm "rt_b_future" (put (map) 'thunk 12) pm0 syms (put (map) 'sandbox 0) 45 arms))
-         (jm-l0 (put (put pm0 9000 0) 9008 5))
-         (sl0-a (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_l0" (put (map) 'job 9000) jm-l0 syms (put (put (map) 'stack-limit 100000) 'fp 104096) 55 arms))
-         (sl0-b (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_l0" (put (map) 'job 9000) jm-l0 syms (put (put (map) 'stack-limit 100000) 'fp 131072) 55 arms))
+         (jm-l0 (put (put pm0 9000 0) 9008 5)) (l0-env (put (put (map) 'job 9000) 'defer_ok 0))
+         (sl0-w (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_l0" (put (map) 'job 9000) jm-l0 syms (map) 20 arms))
+         (sl0-c (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_copy" (put (map) 'job 9000) (put jm-l0 9000 5) syms
+                  (put (put (map) 'stack-limit 100000) 'fp 104096) 900 arms))
+         (sl0-a (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_l0_opt" l0-env jm-l0 syms (put (put (map) 'stack-limit 100000) 'fp 104096) 55 arms))
+         (sl0-b (xa-air-rt-st-run-rt rm "rt_w2p_pool_run_l0_opt" l0-env jm-l0 syms (put (put (map) 'stack-limit 100000) 'fp 131072) 55 arms))
          (ok-pool (and (xa-air-rt-st-log-has-p (vec-ref sgf1 4) '(call "rt_w2p_pool_grow" 7))
                        (not (xa-air-rt-st-log-called-p (vec-ref sgf2 4) "rt_w2p_pool_grow"))
                        (not (xa-air-rt-st-log-called-p (vec-ref sgf3 4) "rt_w2p_pool_grow"))
                        (not (xa-air-rt-st-log-called-p (vec-ref sf0 4) "rt_w2p_pool_grow_fut"))
                        (xa-air-rt-st-log-called-p (vec-ref sf1 4) "rt_w2p_pool_grow_fut")
                        (xa-air-rt-st-log-has-p (vec-ref sl0-a 4) '(call "rt_w2p_pool_grow" 5))
-                       (xa-air-rt-st-log-has-p (vec-ref sl0-b 4) '(call "rt_w2p_pool_grow" 4))))
+                       (xa-air-rt-st-log-has-p (vec-ref sl0-b 4) '(call "rt_w2p_pool_grow" 4))
+                       (xa-air-rt-st-log-has-p (vec-ref sl0-w 4) '(tailcall "rt_w2p_pool_run_l0_opt" 9000 0))
+                       (xa-air-rt-st-l0-copy-ok-p rm (vec-ref sl0-c 4))))
          ;; Bug 5: `rt_w2p_pool_park_trim` calls `sys madvise ks nlen 4` up to mapping end (including soft-ended nurseries
          ;; after temporary lifts) when os==0 and skips on 64 KiB GC64K nursery.
          (tct1 (put (put (put (put (put (put (map) 'base tc) 'nursery-start 268435456) 'nursery-end 285212672)

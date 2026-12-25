@@ -151,7 +151,7 @@
 
 ;; Generates a small AArch64 parallel probe with varying code length to hit both aligned and unaligned data-vaddr mod 64.
 (def- src-a64-pad-probe ((pad i64)) -> str
-  (let* ((nh (cond ((fx<= pad 3) 0) ((fx= pad 4) 12) ((fx= pad 5) 28) (t 48)))
+  (let* ((nh (cond ((fx<= pad 3) 0) ((fx= pad 4) 12) ((fx= pad 5) 28) (t (fx+ 48 (fx- pad 6)))))
          (body (cond
                  ((fx= pad 0) "x")
                  ((fx= pad 1) "(fx+ (fx* x 3) 1)")
@@ -169,7 +169,7 @@
   (cond
     ((and seen-al seen-un)
      (progn (print "PASS aarch64 direct static ELF64 rt_pool_l0_done mod 64 == 0 (both data-vaddr mod 64 == 0 and != 0)") 0))
-    ((fx>= pad 7)
+    ((fx>= pad 10)
      (error "check-a64-l0-done-align: failed to observe both aligned and unaligned data-vaddr mod 64"))
     (t
      (let* ((psrc (cat dir "/a64_pad_" (str pad) ".aln"))

@@ -1562,11 +1562,12 @@
         0)) (ad0 b1 (== (tc-load arena-depth) 0)) (need_gc b1 (and ad0 (or (u> u_nur thr) (u> delta_ten
         thr)))) ($x2 pool_b 0 nf 2097152 nf_loc 8388608)) (if (u< u_ten idle0) (store i64 (i64->ptr (+ tc
         73800)) 0 (or u_ten (and idle_raw -281474976710656)))) (impl (linux-kernel (set! pool_b (load-acq
+        i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 16))) (apple (set! pool_b (load-acq
         i64 (i64->ptr (sym-addr \"rt_slab_pool\")) 16)))) (impl (apple (set! nf_loc 4194304))) (let* ((ep i64 (if (u> nsz_cur nf_loc) (or (+ (+ (tc-load gc-minor-cnt) (tc-load
         gc-major-cnt)) 1) 4611686018427387904) (+ (tc-load gc-major-cnt) 1))) (loc_trim b1 (and ad0 (!= ep
         ($x6 (+ tc 70136) 0)) (or (u> f_old 4194304) (u> f_alt 4194304) (u> f_nur nf_loc))))) ($x11 (and
         (not need_gc) (not loc_trim)) (if (u> pool_b 0) (impl (linux-kernel (call \"rt_w1s_slab_pool_op\" 2
-        0 0)))) (if ad0 (store i64 (i64->ptr (+ tc 70136)) 0 ep)) (ret))) ($x11 need_gc (tc-store is-major
+        0 0)) (apple (call \"rt_w1s_slab_pool_op\" 2 0 0)))) (if ad0 (store i64 (i64->ptr (+ tc 70136)) 0 ep)) (ret))) ($x11 need_gc (tc-store is-major
         1) (call-void \"rt_gc_run\") ($x8 (l1 (tc-load gc-bytes-live) l2 (load i64 (i64->ptr (+ tc 69992))
         0)) (store i64 (i64->ptr (+ tc 73800)) 0 (if (u> l1 (- m48 l2)) m48 (+ l1 l2))))) ($x8 (_n (call
         \"rt_lib_trim_tc_unused\" tc (hp-get) 2097152 nf) ns2 (tc-load nursery-start) ne2 (tc-load
@@ -1580,6 +1581,7 @@
         (portable ($x8 (tc (tc-load base) ep (+ (tc-load gc-major-cnt) 1) pool_b 0 ns (tc-load
         nursery-start) nsz (- (tc-load nursery-end) ns) u_nur (- (hp-get) ns) u_old (- (tc-load old-bump)
         (tc-load old-start)) nf_loc 8388608) (impl (linux-kernel (set! pool_b (load-acq i64 (i64->ptr
+        (sym-addr \"rt_slab_pool\")) 16))) (apple (set! pool_b (load-acq i64 (i64->ptr
         (sym-addr \"rt_slab_pool\")) 16)))) (impl (apple (set! nf_loc 4194304))) (if (and (== ep ($x6 (+ tc
         70136) 0)) (== (load i64 (i64->ptr (+ tc 69704)) 0) 0) (== pool_b 0) (u<= nsz nf_loc) (u<= u_nur
         4194304) (u<= u_old 4194304)) (ret)) (tailcall \"rt_lib_exit_maybe_trim_slow\")))))"))))
