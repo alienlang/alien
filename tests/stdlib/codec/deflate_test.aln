@@ -3078,12 +3078,12 @@
          ((dp1 !u8-vec) (z/zlib-decompress-into! c-m0-z1 (u8-vec-make (fx+ (len m0-src) 328) 0) 67108864))
          (lp1 (z/deflate-into-len dp1))
          (ok-m0-z1 (and (fx> (len c-m0-z1) 2000) (fx= lp1 (len m0-src)) (equal (bytes-from-tvec dp1 0 lp1) m0-src)))
-         ;; Directly verify fused-build-tab! selects mode 0 (tab[7164] == 0) on a complete balanced 12-bit tree.
+         ;; Directly verify fused-build-tab! selects mode 0 ((tab[7133] >> 2) & 3 == 0) on a balanced 12-bit tree.
          (m0-lens (u8-vec-fill (u8-vec-fill (u8-vec-make 320 0) 0 256 8) 256 32 5))
          (m0-cl (i32-vec-set (i32-vec-make 16 0) 8 256))
          (m0-cd (i32-vec-set (i32-vec-make 16 0) 5 32))
          ((m0-tab !i32-vec) (dinf/fused-build-tab! m0-lens 256 32 m0-cl m0-cd 0 0 (i32-vec-make 7168 0)))
-         (ok-m0-sel (fx= (i32-vec-ref m0-tab 7164) 0))
+         (ok-m0-sel (fx= (fxand (fxshr (i32-vec-ref m0-tab 7133) 2) 3) 0))
          (mixed (mk-short-dist-buf 0 4096 42 (strbuf-new 32768)))
          (c-mix-r (z/deflate-compress-level mixed 6))
          (c-mix-z (z/zlib-compress-level mixed 6))
