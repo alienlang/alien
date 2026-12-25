@@ -39,7 +39,7 @@
 
   (import result :as res)
   (import image :as img)
-  (import png :as png)
+  (import png_enc :as enc)
   (import raster_math :as m)
   (import raster_path :as rp)
   (import raster_stroke :as rs)
@@ -310,11 +310,18 @@
   (def buf-to-image ((buf !u8-vec) (w i64) (h i64)) -> (res/Result img/Image str)
     (img/image-make w h 4 8 buf))
 
-  ;; Freezes an affine RGBA buffer and encodes it to PNG bytes via png.
-  (def buf-to-png ((buf !u8-vec) (w i64) (h i64)) -> (res/Result str str)
-    (match (img/image-make w h 4 8 buf)
+  ;; Encodes an image/Image Result to PNG bytes via png_enc, passing an Err through unchanged.
+  (def- image-to-png ((ri (res/Result img/Image str)) (level i64) (filter-mode sym)) -> (res/Result str str)
+    (match ri
       ((res/Err e) (res/Err e))
-      ((res/Ok im) (png/png-encode im))))
+      ((res/Ok im)
+       (enc/png-encode-raw (img/image-width im) (img/image-height im) (img/image-channels im) (img/image-depth im)
+                           (img/image-colorspace im) (img/image-bytes im) (img/image-chunks im)
+                           (img/image-chunk-rows im) level filter-mode))))
+
+  ;; Freezes an affine RGBA buffer and encodes it to PNG bytes via png_enc.
+  (def buf-to-png ((buf !u8-vec) (w i64) (h i64)) -> (res/Result str str)
+    (image-to-png (buf-to-image buf w h) 6 'adaptive))
 
   ;; Creates a transparent w x h Canvas enforcing explicit RasterLimits before allocation.
   (def canvas-new-limits ((w i64) (h i64) (lim RasterLimits)) -> (res/Result Canvas str)
@@ -425,15 +432,11 @@
   (def canvas-to-image ((cv Canvas)) -> (res/Result img/Image str)
     (img/image-make (canvas-width cv) (canvas-height cv) 4 8 (canvas-pixels cv)))
 
-  ;; Encodes Canvas to PNG bytes via png with explicit compression level (0..9) and filter mode.
+  ;; Encodes Canvas to PNG bytes via png_enc with explicit compression level (0..9) and filter mode.
   (def canvas-to-png-opts ((cv Canvas) (level i64) (filter-mode sym)) -> (res/Result str str)
-    (match (canvas-to-image cv)
-      ((res/Err e) (res/Err e))
-      ((res/Ok im) (png/png-encode-opts im level filter-mode))))
+    (image-to-png (canvas-to-image cv) level filter-mode))
 
-  ;; Encodes Canvas to PNG bytes via png using default adaptive filtering and level 6 deflate.
+  ;; Encodes Canvas to PNG bytes via png_enc using default adaptive filtering and level 6 deflate.
   (def canvas-to-png ((cv Canvas)) -> (res/Result str str)
-    (match (canvas-to-image cv)
-      ((res/Err e) (res/Err e))
-      ((res/Ok im) (png/png-encode im))))
+    (canvas-to-png-opts cv 6 'adaptive))
 )

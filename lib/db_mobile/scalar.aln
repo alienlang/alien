@@ -4,7 +4,7 @@
 (module db_mobile.scalar
   (export
     DBM-U60-MAX DBM-I61-MIN
-    dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p dbm-neg-zero-p
+    dbm-add-u60 dbm-u60-valid-p dbm-i61-valid-p dbm-f64-finite-p dbm-neg-zero-p
     dbm-ascii-span-p dbm-utf8-range-p dbm-utf8-valid-p
     dbm-err dbm-rev-append dbm-str-mem-p dbm-cat3 dbm-append-u32)
 
@@ -49,6 +49,10 @@
 
   ;; Minimum signed 61-bit fixnum integer (-2^60).
   (def DBM-I61-MIN () -> i64 (- -1152921504606846975 1))
+
+  ;; Checked non-negative 61-bit addition; returns -1 on negative operand or overflow.
+  (def dbm-add-u60 ((a i64) (b i64)) -> i64
+    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (DBM-U60-MAX) a))) -1 (fx+ a b)))
 
   ;; True when n lies inside [0, 2^60 - 1] without BigInt promotion.
   (def dbm-u60-valid-p ((n i64)) -> bool

@@ -48,7 +48,6 @@
   (import db_mobile.scalar :as sl)
   (import db.types :as dbt)
   (import db_mobile.validate :as val)
-  (import db_mobile.codec :as cd)
   (import db_mobile.registers :as rg)
   (import db_mobile.sync_tree :as ft)
 
@@ -273,11 +272,47 @@
   (def- cell-gran-p ((mt val/MobileTable)) -> bool
     (match (val/mobiletable-sync-gran mt) ((val/SyncCell) t) (_ nil)))
 
+  ;; Merge two ascending i64 lists into one ascending list (100% tail-recursive).
+  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (sl/dbm-rev-append acc b))
+      ((null b) (sl/dbm-rev-append acc a))
+      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
+      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
+
+  ;; Convert a flat i64 list into ascending runs for bottom-up O(n log n) merge sort (100% tail-recursive).
+  (def- runs-i64 ((xs (list i64)) (runs (list (list i64)))) -> (list (list i64))
+    (if (null xs)
+      runs
+      (let ((x (car xs)) (t1 (cdr xs)))
+        (if (null t1)
+          (cons (list x) runs)
+          (let ((y (car t1)))
+            (runs-i64 (cdr t1) (cons (if (fx<= x y) (list x y) (list y x)) runs)))))))
+
+  ;; Merge adjacent pairs of sorted runs in one pass (100% tail-recursive).
+  (def- merge-pass-i64 ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pass-i64 (cdr (cdr runs)) (cons (merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
+
+  ;; Repeatedly merge sorted runs until a single sorted list remains (O(n log n), O(1) stack on Wasm32).
+  (def- merge-all-i64 ((runs (list (list i64)))) -> (list i64)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all-i64 (merge-pass-i64 runs nil)))))
+
+  ;; Sort a list of i64 keys ascending in O(n log n) time and O(1) stack depth.
+  (def- sort-i64 ((xs (list i64))) -> (list i64)
+    (merge-all-i64 (runs-i64 xs nil)))
+
   ;; Initialize SyncTable map and sorted table-ids from validated synced MobileTables (100% tail-recursive).
   (def- init-sync-tables ((mts (list val/MobileTable)) (acc (map i64 SyncTable)) (tids (list i64)))
       -> (res/Result (pair (map i64 SyncTable) (list i64)) SyncErr)
     (if (null mts)
-      (res/Ok (cons acc (cd/sort-i64 tids nil)))
+      (res/Ok (cons acc (sort-i64 tids)))
       (let ((mt (car mts)))
         (if (not (synced-table-p mt))
           (init-sync-tables (cdr mts) acc tids)
@@ -537,7 +572,7 @@
       (t (match (rg/hlc-unpack (rg/regver-hlc v))
            ((res/Err _) (cons mo sq))
            ((res/Ok h)
-            (let ((lim (cd/add-u60 pt ms)))
+            (let ((lim (sl/dbm-add-u60 pt ms)))
               (cond
                 ((and (fx>= lim 0) (fx> (rg/hlc-ms h) lim)) (cons mo t))
                 ((or (null mo) (fx> (rg/hlc-cmp h mo) 0)) (cons h sq))
@@ -574,7 +609,7 @@
       (match (rg/hlc-unpack (rg/regver-hlc v))
         ((res/Err _) t)
         ((res/Ok h)
-         (let ((lim (cd/add-u60 pt ms))
+         (let ((lim (sl/dbm-add-u60 pt ms))
                (hms (rg/hlc-ms h)))
            (and (fx>= lim 0) (fx> hms lim) (fx>= hms (fx- (rg/HLC-CEILING-MS) 1))))))))
 
@@ -600,14 +635,14 @@
       (match r
         ((SyncRowCell cr)
          (let* ((nc (map-len (rg/cellrow-cols cr)))
-                (ch (cd/add-u60 (fx+ 160 (fx* nc 96)) wb)))
+                (ch (sl/dbm-add-u60 (fx+ 160 (fx* nc 96)) wb)))
            (if (fx< ch 0) -1 ch)))
         ((SyncRowGran rr)
          (let* ((vc (match (rg/rowgranrow-val rr)
                       ((rg/RowRegAlive vs) (fx* (vec-len vs) 16))
                       ((rg/RowRegDeleted) 0)))
                 (base (if (fx> wb 160) wb 160))
-                (ch (cd/add-u60 (fx+ base 64) vc)))
+                (ch (sl/dbm-add-u60 (fx+ base 64) vc)))
            (if (fx< ch 0) -1 ch))))))
 
   ;; Sum conservative heap bytes for all CellRows in one table (live + tombstones + per-column register overhead).
@@ -615,7 +650,7 @@
     (if (null pks)
       acc
       (let* ((c (sync-row-heap-bytes (SyncRowCell (get m (car pks)))))
-             (nxt (if (fx< c 0) -1 (cd/add-u60 acc c))))
+             (nxt (if (fx< c 0) -1 (sl/dbm-add-u60 acc c))))
         (if (fx< nxt 0) -1 (cell-rows-est-bytes (cdr pks) m nxt)))))
 
   ;; Sum conservative heap bytes for all RowGranRows in one table (live + tombstones).
@@ -623,7 +658,7 @@
     (if (null pks)
       acc
       (let* ((c (sync-row-heap-bytes (SyncRowGran (get m (car pks)))))
-             (nxt (if (fx< c 0) -1 (cd/add-u60 acc c))))
+             (nxt (if (fx< c 0) -1 (sl/dbm-add-u60 acc c))))
         (if (fx< nxt 0) -1 (gran-rows-est-bytes (cdr pks) m nxt)))))
 
   ;; Sum estimated heap bytes across all synced tables of rep (registers + tombstones + fingerprint tree nodes).
@@ -635,8 +670,8 @@
              (rm (synctable-row-rows st))
              (cb (cell-rows-est-bytes (map-keys cm) cm 0))
              (rb (if (fx< cb 0) -1 (gran-rows-est-bytes (map-keys rm) rm cb)))
-             (tb (if (fx< rb 0) -1 (cd/add-u60 rb (fx* (ft/fptree-node-count (synctable-fp-tree st)) 128))))
-             (nxt (if (fx< tb 0) -1 (cd/add-u60 acc tb))))
+             (tb (if (fx< rb 0) -1 (sl/dbm-add-u60 rb (fx* (ft/fptree-node-count (synctable-fp-tree st)) 128))))
+             (nxt (if (fx< tb 0) -1 (sl/dbm-add-u60 acc tb))))
         (if (fx< nxt 0) -1 (sync-tables-est-bytes (cdr tids) tbls nxt)))))
 
   ;; Conservative heap-byte charge for all live registers, tombstones, and fingerprint tree nodes in rep.

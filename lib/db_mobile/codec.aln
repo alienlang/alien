@@ -11,7 +11,7 @@
     admmpayload-schema
     AdrsTableRows make-adrstablerows adrstablerows-tid adrstablerows-rows
     AdrsPayload adrspayload-schema-bytes adrspayload-schema adrspayload-table-rows
-    u60-to-dec add-u60 mul-u60 sort-i64 adsm-v2-chunks-valid-p
+    u60-to-dec add-u60 mul-u60 adsm-v2-chunks-valid-p
     push-i61! read-i61 push-u16! u16-at push-row-vals! dec-row-vals valid-vals-p tid-in-mts-p
     adsc-encode adsc-decode
     admw-encode admw-decode adml-write-frame-encode adml-write-frame-parts
@@ -90,12 +90,12 @@
     (table-rows (list AdrsTableRows)))
 
   ;; ---------------------------------------------------------------------------
-  ;; Checked u60 Math, Decimal Formatting, Sorting, and Binary Primitives
+  ;; Checked u60 Math, Decimal Formatting, and Binary Primitives
   ;; ---------------------------------------------------------------------------
 
   ;; Checked non-negative 61-bit addition; returns -1 on negative operand or overflow.
   (def add-u60 ((a i64) (b i64)) -> i64
-    (if (or (fx< a 0) (fx< b 0) (fx> b (fx- (dbt/DB-U60-MAX) a))) -1 (fx+ a b)))
+    (sl/dbm-add-u60 a b))
 
   ;; Checked non-negative 61-bit multiplication; returns -1 on negative operand or overflow.
   (def mul-u60 ((a i64) (b i64)) -> i64
@@ -118,47 +118,6 @@
     (if (fx<= n 0)
       "0"
       (let ((ds (u60-digits n nil))) (strbuf-to-str (push-bytes! (strbuf-new (len ds)) ds)))))
-
-  ;; Prepend rev in reverse onto tail (100% tail-recursive).
-  (def- rev-onto-i64 ((rev (list i64)) (tail (list i64))) -> (list i64)
-    (if (null rev) tail (rev-onto-i64 (cdr rev) (cons (car rev) tail))))
-
-  ;; Merge two ascending i64 lists into one ascending list (100% tail-recursive).
-  (def- merge-i64 ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
-    (cond
-      ((null a) (rev-onto-i64 acc b))
-      ((null b) (rev-onto-i64 acc a))
-      ((fx<= (car a) (car b)) (merge-i64 (cdr a) b (cons (car a) acc)))
-      (t (merge-i64 a (cdr b) (cons (car b) acc)))))
-
-  ;; Convert a flat i64 list into ascending runs for bottom-up O(n log n) merge sort (100% tail-recursive).
-  (def- runs-i64 ((xs (list i64)) (runs (list (list i64)))) -> (list (list i64))
-    (if (null xs)
-      runs
-      (let ((x (car xs)) (t1 (cdr xs)))
-        (if (null t1)
-          (cons (list x) runs)
-          (let ((y (car t1)))
-            (runs-i64 (cdr t1) (cons (if (fx<= x y) (list x y) (list y x)) runs)))))))
-
-  ;; Merge adjacent pairs of sorted runs in one pass (100% tail-recursive).
-  (def- merge-pass-i64 ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
-    (cond
-      ((null runs) acc)
-      ((null (cdr runs)) (cons (car runs) acc))
-      (t (merge-pass-i64 (cdr (cdr runs)) (cons (merge-i64 (car runs) (car (cdr runs)) nil) acc)))))
-
-  ;; Repeatedly merge sorted runs until a single sorted list remains (O(n log n), O(1) stack on Wasm32).
-  (def- merge-all-i64 ((runs (list (list i64)))) -> (list i64)
-    (cond
-      ((null runs) nil)
-      ((null (cdr runs)) (car runs))
-      (t (merge-all-i64 (merge-pass-i64 runs nil)))))
-
-  ;; Sort a list of i64 keys ascending in O(n log n) time and O(1) stack depth (merges optional pre-sorted acc).
-  (def sort-i64 ((xs (list i64)) (acc (list i64))) -> (list i64)
-    (let ((s (merge-all-i64 (runs-i64 xs nil))))
-      (if (null acc) s (merge-i64 s acc nil))))
 
   ;; Validate that raw[off..end) holds exactly rem length-prefixed non-empty ADSM v2 chunks with zero trailing bytes.
   (def adsm-v2-chunks-valid-p ((raw str) (off i64) (end i64) (rem i64)) -> bool
