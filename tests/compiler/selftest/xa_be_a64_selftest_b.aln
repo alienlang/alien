@@ -2573,7 +2573,8 @@
                   (xa-be-a64-ir-has-op-p pp-ubw-mv 'ubfm)
                   (xa-be-a64-selftest-cold-vecmake-ok)
                   (xa-be-a64-selftest-storex-scratch-ok)
-                  (xa-be-a64-selftest-a64-peep-range-ok))))
+                  (xa-be-a64-selftest-a64-peep-range-ok)
+                  (xa-be-a64-selftest-w4p3-f32-splat-ok))))
     (if ok
       t
       (error (cat "a64 opt-codegen selftest failed: "
@@ -2592,6 +2593,131 @@
     (and (not (fx= (fxand fl 256) 0))
          (xa-be-a64-ir-has-exact-op-p ir '(bl "rt_b_vec_make"))
          (not (xa-be-a64-ir-has-exact-op-p ir '(add-i 3 3 104))))))
+
+;; Parse and verify the whole module before using a fixture for compilation or isolated selection.
+(def- xa-be-a64-w4p3-fn (ats lanes producer ret tail)
+  (let* ((ty (cat "(vec f32 " lanes ")")) (ps "((p ptr) (bits i32))")
+         (pr (xa-air-parse-str
+               (cat "(air-module splats (func bc_splat " ps " -> (" ret ") (attrs (effects write) " ats ")"
+                    " (block entry " ps " " producer " (= (v " ty ") (v.broadcast (type " ty ") f))"
+                    " (v.store (type " ty ") p (i 0) v) " tail ")))")))
+         (md (if (car pr) (cdr pr) (error (str (cdr pr))))) (vr (xa-air-verify-mod md)))
+    (if (car vr) (car (xa-air-mod-funcs md)) (error (cat "splat AIR: " (str (cdr vr)))))))
+
+;; Exercise real use counts, including terminator operands and nested successor arguments.
+(def- xa-be-a64-w4p3-uses ()
+  (let* ((bc "(= (f f32) (l.bitcast (type f32) bits))") (end "(ret (i 0))")
+         (compile (lambda (ats lanes ret tail)
+                    (nth 1 (xa-be-a64-compile-fn-opts (xa-be-a64-w4p3-fn ats lanes bc ret tail) (map) (map) (xa-cmod-new) nil t))))
+         (kept (lambda (ir) (and (xa-be-a64-ir-has-op-p ir 'fmov-sx) (not (xa-be-a64-ir-has-op-p ir 'v-dup-gpr)))))
+         (fused (lambda (ir) (and (xa-be-a64-ir-has-op-p ir 'v-dup-gpr) (not (xa-be-a64-ir-has-op-p ir 'fmov-sx))))))
+    (and (funcall fused (funcall compile "loop-opt" "4" "i64" end))
+         (funcall fused (funcall compile "loop-opt" "2" "i64" end))
+         ;; Use s2 to exclude the independent late s4 fmov/dup peephole.
+         (funcall kept (funcall compile "" "2" "i64" end))
+         (funcall kept (funcall compile "loop-opt opt-size" "2" "i64" end))
+         (funcall kept (funcall compile "loop-opt wasm-compact" "2" "i64" end))
+         (funcall kept (funcall compile "loop-opt" "4" "f64" "(= (d f64) (l.cvt.f64.f32 f)) (ret d)"))
+         (funcall kept (funcall compile "loop-opt" "4" "f32" "(ret f)"))
+         (funcall kept (funcall compile "loop-opt" "4" "f32" "(jump (next f))) (block next ((g f32)) (ret g)")))))
+
+;; Select the first two instructions of a verified fixture with explicit physical locations and require the Tier-2 mark in
+;; both streams.
+(def- xa-be-a64-w4p3-select (lanes producer spill)
+  (let* ((fn (xa-be-a64-w4p3-fn "loop-opt" lanes producer "i64" "(ret (i 0))"))
+         (iv (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0))) (i0 (vec-ref iv 0))
+         (vm (put (put (map) "bits" 0) "v" 1))
+         (xs (if spill (vec (cons 'mem -8) (cons 'mem-simd -32)) (vec (cons 'gpr 3) (cons 'fpr 4))))
+         (fr (vec-set (xa-air-mk-vec-fill 26 nil) 25 xs))
+         (ctx (vec nil (map) (map) vm fr nil nil nil (put (map) "f" 1) nil nil nil nil nil nil t))
+         (st (xa-be-a64-try-bitcast-vbcast i0 (vec-ref iv 1) (str (xa-air-inst-op i0)) "v.broadcast"
+               0 fn ctx (list nil nil (xa-cmod-new))))
+         (mark (list 'air-mark 1 t)) (ir (if st (reverse (car st)) nil)))
+    (if (and (pairp ir) (equal (car ir) mark) (equal (nth 1 st) (list mark))) (cdr ir) nil)))
+
+;; Check bitcasts from a register and a forced spill, and conversions of literals including a signaling NaN.
+(def- xa-be-a64-w4p3-locations ()
+  (let* ((bc "(= (f f32) (l.bitcast (type f32) bits))")
+         (cv (lambda (s) (xa-be-a64-w4p3-select "4" (cat "(= (f f32) (l.cvt.f32.f64 (f " s ")))") nil))))
+    (and (equal (xa-be-a64-w4p3-select "2" bc nil) '((v-dup-gpr s2 4 3)))
+         (equal (xa-be-a64-w4p3-select "4" bc nil) '((v-dup-gpr s4 4 3)))
+         (equal (xa-be-a64-w4p3-select "4" bc t) '((ldur-x 16 29 -8) (v-dup-gpr s4 30 16) (stur-q 30 29 -32)))
+         (equal (funcall cv "#x7ff0000000000001") '((movz 16 32704 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall cv "#x3ff0000010000000") '((v-fmov-s4 4 112)))
+         (equal (funcall cv "#xbff0000030000000") '((movz 16 2 0) (movk 16 49024 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall cv "#x47f0000000000000") '((movz 16 32640 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall cv "-0.0") '((movz 16 32768 1) (v-dup-gpr s4 4 16)))
+         (equal (xa-be-a64-w4p3-select "2" "(= (f f32) (l.cvt.f32.f64 (f 1.0)))" nil)
+                '((movz 16 16256 1) (v-dup-gpr s2 4 16))))))
+
+;; True when `ir` has every exact instruction of `ops` and no instruction with a mnemonic of `no-ops`.
+(def- xa-be-a64-w4p3-ops-p (ir ops no-ops)
+  (cond
+    ((pairp ops) (if (xa-be-a64-ir-has-exact-op-p ir (car ops)) (xa-be-a64-w4p3-ops-p ir (cdr ops) no-ops) nil))
+    ((null no-ops) t)
+    ((xa-be-a64-ir-has-op-p ir (car no-ops)) nil)
+    (t (xa-be-a64-w4p3-ops-p ir nil (cdr no-ops)))))
+
+;; Compile a verified fixture through the production selector and check its instructions. The evidence dump must have the text
+;; `imap`, and define the scalars `lo` and `f` only when `defs` lists them.
+(def- xa-be-a64-w4p3-prod-p (ats lanes producer tail ops no-ops imap defs)
+  (let* ((fn (xa-be-a64-w4p3-fn ats lanes producer "i64" tail))
+         (r (xa-be-a64-compile-fn-ev fn (map) (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil))
+         (ir (nth 1 r)) (ev (nth 4 r)) (has-ev (lambda (x) (fx>= (string-find ev x 0) 0))))
+    (and (equal ir (nth 1 (xa-be-a64-compile-fn-opts fn (map) (map) (xa-cmod-new) nil t)))
+         (xa-be-a64-w4p3-ops-p ir ops no-ops) (funcall has-ev imap)
+         (eq (funcall has-ev "(\"lo\" ") (if (member "lo" defs) t nil))
+         (eq (funcall has-ev "(\"f\" ") (if (member "f" defs) t nil)))))
+
+;; Fuse a spilled wide word through its truncation and bitcast into a spilled splat, marking both producers in each stream.
+(def- xa-be-a64-w4p3-trunc-spill ()
+  (let* ((fn (xa-be-a64-w4p3-fn "loop-opt" "4"
+               (cat "(= (wide i64) (l.zext (type i64) bits)) (= (lo i32) (l.trunc (type i32) wide))"
+                    " (= (f f32) (l.bitcast (type f32) lo))") "i64" "(ret (i 0))"))
+         (iv (xa-air-blk-insts (vec-ref (xa-air-fn-blocks fn) 0))) (uses (put (put (map) "lo" 1) "f" 1))
+         (fr (vec-set (xa-air-mk-vec-fill 26 nil) 25 (vec (cons 'mem -8) (cons 'mem-simd -32))))
+         (ctx (vec nil (map) (map) (put (put (map) "wide" 0) "v" 1) fr nil nil nil uses nil nil nil nil nil nil t))
+         (st (xa-be-a64-try-trunc-vbcast iv 1 (vec-len iv) (vec-ref iv 1) (vec-ref iv 2) "l.trunc" "l.bitcast" fn ctx
+               (list nil nil (xa-cmod-new))))
+         (marks '((air-mark 2 t) (air-mark 3 t))))
+    (and (pairp st) (equal (reverse (nth 1 st)) marks)
+         (equal (reverse (car st)) (append marks '((ldur-x 16 29 -8) (v-dup-gpr s4 30 16) (stur-q 30 29 -32)))))))
+
+;; Fuse a truncated negative word or a raw signaling NaN literal with its splat. Both producers must own no code, while a second
+;; use of either one, or a size profile, keeps it.
+(def- xa-be-a64-w4p3-trunc ()
+  (let* ((cast "(= (f f32) (l.bitcast (type f32) lo))") (end "(ret (i 0))")
+         (neg (cat "(= (wide i64) (l.add (i -2155872256) (i 1))) (= (lo i32) (l.trunc (type i32) wide)) " cast))
+         (imm (cat "(= (lo i32) (l.trunc (type i32) (i 2139095041))) " cast))
+         (gone '(fmov-sx sbfm ubfm v-dup-elt))
+         (nev "(0 1 main 9 9) (0 2 main 9 9) (0 3 main 9 10)") (iev "(0 0 main 6 6) (0 1 main 6 6) (0 2 main 6 9)"))
+    (and (xa-be-a64-w4p3-trunc-spill)
+         (xa-be-a64-w4p3-prod-p "loop-opt" "2" neg end '((v-dup-gpr s2 0 1)) gone nev nil)
+         (xa-be-a64-w4p3-prod-p "loop-opt" "4" neg end '((v-dup-gpr s4 0 1)) gone nev nil)
+         (xa-be-a64-w4p3-prod-p "loop-opt" "2" imm end '((movz 16 1 0) (movk 16 32640 1) (v-dup-gpr s2 0 16)) gone iev nil)
+         (xa-be-a64-w4p3-prod-p "loop-opt" "4" imm end '((movz 16 1 0) (movk 16 32640 1) (v-dup-gpr s4 0 16)) gone iev nil)
+         (xa-be-a64-w4p3-prod-p "loop-opt" "2" neg (cat "(l.store (type i32) p (i 16) lo) " end)
+           '((sbfm 1 1 0 31) (v-dup-gpr s2 0 1)) '(fmov-sx) "(0 1 main 9 10) (0 2 main 10 10) (0 3 main 10 11)" '("lo"))
+         (xa-be-a64-w4p3-prod-p "loop-opt" "2" neg (cat "(l.store (type f32) p (i 16) f) " end)
+           '((fmov-sx 0 1)) '(v-dup-gpr sbfm) "(0 1 main 9 9) (0 2 main 9 10) (0 3 main 10 11)" '("f"))
+         (xa-be-a64-w4p3-prod-p "loop-opt opt-size" "2" neg end '((fmov-sx 0 1)) '(v-dup-gpr) "(0 1 main 9 9) (0 2 main 9 10)" '("f")))))
+
+;; Verify exact literal encodings and strict single-use -O2 selection.
+(def- xa-be-a64-selftest-w4p3-f32-splat-ok ()
+  (let* ((st0 (list nil nil (xa-cmod-new)))
+         (em (lambda (b32) (reverse (nth 0 (xa-be-a64-emit-v-bcast-f32-bits 's4 4 b32 st0))))))
+    (and (equal (funcall em 0) '((v-movi0 4)))
+         (equal (funcall em 2147483648) '((movz 16 32768 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall em -2147483648) '((movz 16 32768 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall em 1065353216) '((v-fmov-s4 4 112)))
+         (equal (funcall em 3212836864) '((v-fmov-s4 4 240)))
+         (equal (funcall em 1056964608) '((v-fmov-s4 4 96)))
+         (equal (funcall em 1078530011) '((movz 16 4059 0) (movk 16 16457 1) (v-dup-gpr s4 4 16)))
+         (equal (funcall em 1) '((movz 16 1 0) (v-dup-gpr s4 4 16)))
+         (equal (funcall em 2139095040) '((movz 16 32640 1) (v-dup-gpr s4 4 16)))
+         (xa-be-a64-w4p3-uses)
+         (xa-be-a64-w4p3-trunc)
+         (xa-be-a64-w4p3-locations))))
 
 ;; True when `ir` writes GPR `reg` in any instruction matching the AArch64 def positions used by storex/idx-addr helpers.
 (def- xa-be-a64-st-writes-reg-p (ir reg)

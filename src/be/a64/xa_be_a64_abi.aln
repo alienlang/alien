@@ -2491,7 +2491,7 @@
   (and (pairp ty) (eq (car ty) 'vec) (equal (str (nth 1 ty)) "f32") (equal (nth 2 ty) 4)))
 
 ;; True when `op` is a scalar `f32` producer whose result cannot be an unquieted sNaN.
-(def- xa-be-a64-fq-sf32-quiet-p (op)
+(def xa-be-a64-fq-sf32-quiet-p (op)
   (or (equal op "l.cvt.f32.f64") (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul")
       (equal op "l.fdiv") (equal op "l.fsqrt") (equal op "l.ffloor") (equal op "l.fceil")
       (equal op "l.ftrunc") (equal op "l.fma") (equal op "l.fmsub") (equal op "l.f16.widen")))
@@ -2501,11 +2501,11 @@
   (or (equal op "l.fadd") (equal op "l.fsub") (equal op "l.fmul") (equal op "l.fdiv")))
 
 ;; True when `op` is a `(vec f32 4)` op whose result cannot hold an unquieted sNaN.
-(def- xa-be-a64-fq-vf32-quiet-p (op)
+(def xa-be-a64-fq-vf32-quiet-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.sqrt") (equal op "v.fma")))
 
 ;; True when `op` is a `(vec f32 4)` binary op whose 2nd operand must be quieted for ARMv8 sNaN-priority parity.
-(def- xa-be-a64-fq-bin-p (op)
+(def xa-be-a64-fq-bin-p (op)
   (or (equal op "v.add") (equal op "v.sub") (equal op "v.mul") (equal op "v.div") (equal op "v.min") (equal op "v.max")))
 
 ;; True when unsigned 32-bit IEEE-754 `f32` pattern `b32` is a signaling NaN (`exp=0xff`, `qbit=0`, `payload!=0`).
@@ -2536,7 +2536,7 @@
 
 ;; Scan `insts[i..n)` updating quiet scalar `sqm`, non-NaN scalar `snnm`, quiet vector `vqm`, and const `i32m`. Loads are
 ;; quiet too when `closed`: no cell of a closed program holds raw bits.
-(def- xa-be-a64-fq-scan-insts (insts (i i64) (n i64) closed sqm snnm vqm i32m)
+(def xa-be-a64-fq-scan-insts (insts (i i64) (n i64) closed sqm snnm vqm i32m)
   (if (fx>= i n)
     (list sqm snnm vqm i32m)
     (let* ((ins (vec-ref insts i))

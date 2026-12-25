@@ -1872,6 +1872,69 @@
                      (xa-be-a64-emit-load-ex (cons 'fpr 31) (xa-air-inst-args ins0) ety nil nil lm vm fr dm st))))
           (xa-be-a64-v-put d1-xloc rd fr (xa-be-a64-e5 'v-dup-elt (xa-be-a64-v-arr-of d1ty) rd 31 0 s0)))))))
 
+;; Fuse strict `-O2` `(l.bitcast|l.cvt.f32.f64 (type f32) src)` + single-use `(v.broadcast (type (vec f32 2|4)) d0)`
+;; directly into `movi`/`fmov`/`movz[/movk]; dup vd.T, w16` (or `dup vd.T, wSrc` for GPR vars), eliminating `fmov s, w`.
+(def xa-be-a64-try-bitcast-vbcast (ins0 ins1 op0 op1 (i i64) air-fn ctx st)
+  (if (not (and (or (equal op0 "l.bitcast") (equal op0 "l.cvt.f32.f64")) (equal op1 "v.broadcast")
+                (xa-air-o2-only-fn-p air-fn)))
+    nil
+    (let* ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
+           (a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
+           (src0 (if (and (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-type)) (nth 1 a0) (car a0)))
+           (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1)))
+           (d0 (if (and (pairp d0s) (null (cdr d0s))) (car d0s) nil))
+           (d1 (if (and (pairp d1s) (null (cdr d1s))) (car d1s) nil))
+           (d0nm (if (null d0) "" (xa-air-v-dst-name d0)))
+           (ety (if (null d0) "" (str (xa-air-v-param-type d0))))
+           (d1ty (if (null d1) nil (xa-air-v-param-type d1)))
+           (vi (if (null d1ty) nil (xa-be-x64-vec-info d1ty)))
+           (tb (if (null vi) 0 (nth 3 vi))))
+      (if (not (and (equal ety "f32") (not (null vi)) (or (fx= tb 16) (fx= tb 8))
+                    (equal (nth 0 vi) "f32") (pairp src0) (pairp src1)
+                    (eq (xa-air-v-op-tag src1) 'var) (equal (xa-air-v-op-arg1 src1) d0nm)
+                    (equal (xa-be-a64-use-cnt-get (at ctx 8) d0nm) 1)))
+        nil
+        (let* ((tag0 (xa-air-v-op-tag src0))
+               (bc-p (equal op0 "l.bitcast"))
+               (sty0 (if (and bc-p (eq tag0 'var)) (str (xa-air-v-op-type src0 (xa-air-fn-valtbl air-fn))) ""))
+               (lm (at ctx 2)) (vm (at ctx 3)) (fr (at ctx 4)) (dm (at ctx 1))
+               (d1-xloc (xa-be-a64-vreg-loc (xa-air-v-dst-name d1) lm vm fr))
+               (rd (xa-be-a64-v-dst-reg d1-xloc 30))
+               (arr (xa-be-a64-v-arr-of d1ty)))
+          (cond
+            ((and bc-p (eq tag0 'imm-i))
+             (xa-be-a64-v-put d1-xloc rd fr
+               (xa-be-a64-emit-v-bcast-f32-bits arr rd (xa-air-v-op-arg1 src0) (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st))))
+            ((eq tag0 'imm-f)
+             (let ((b32 (xa-be-x64-f64-to-f32-bits (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src0)))))
+               (xa-be-a64-v-put d1-xloc rd fr
+                 (xa-be-a64-emit-v-bcast-f32-bits arr rd b32 (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))))
+            ((and bc-p (eq tag0 'var) (or (equal sty0 "i32") (equal sty0 "i64")))
+             (let* ((sm (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st))
+                    (sg (xa-be-a64-op-gpr-reg src0 lm vm fr))
+                    (rs (if (fx>= sg 0) sg 16))
+                    (s0 (if (fx>= sg 0) sm (xa-be-a64-load-op-gpr src0 16 lm vm fr nil dm sm))))
+               (xa-be-a64-v-put d1-xloc rd fr (xa-be-a64-e4 'v-dup-gpr arr rd rs s0))))
+            (t nil)))))))
+
+;; Fuse strict `-O2` single-use `(l.trunc (type i32) src)` + `l.bitcast` + `v.broadcast` through the 2-op selector on
+;; `src` (which reads only its low 32 bits), recording both eliminated producers, before the `fmov s, w` pair fusion.
+(def xa-be-a64-try-trunc-vbcast ((insts vec) (i i64) (n i64) ins0 ins1 op0 op1 air-fn ctx st)
+  (if (not (and (fx< (fx+ i 2) n) (equal op0 "l.trunc") (equal op1 "l.bitcast") (xa-air-o2-only-fn-p air-fn)))
+    nil
+    (let* ((ins2 (vec-ref insts (fx+ i 2))) (op2 (xa-be-a64-op-str (xa-air-inst-op ins2)))
+           (d0s (xa-air-inst-dsts ins0)) (a0 (xa-air-inst-args ins0)) (a1 (xa-air-inst-args ins1))
+           (d0 (if (and (pairp d0s) (null (cdr d0s))) (car d0s) nil)) (d0nm (if (null d0) "" (xa-air-v-dst-name d0)))
+           (src0 (if (and (pairp a0) (eq (xa-air-v-op-tag (car a0)) 'imm-type)) (nth 1 a0) (car a0)))
+           (src1 (if (and (pairp a1) (eq (xa-air-v-op-tag (car a1)) 'imm-type)) (nth 1 a1) (car a1))))
+      (if (not (and (equal op2 "v.broadcast") (not (null d0)) (equal (str (xa-air-v-param-type d0)) "i32")
+                    (pairp src1) (eq (xa-air-v-op-tag src1) 'var) (equal (xa-air-v-op-arg1 src1) d0nm)
+                    (equal (xa-be-a64-use-cnt-get (at ctx 8) d0nm) 1)))
+        nil
+        (xa-be-a64-try-bitcast-vbcast
+          (xa-air-mki2 (xa-air-inst-dsts ins1) "l.bitcast" (xa-air-top "f32") src0 nil nil nil)
+          ins2 op1 op2 (fx+ i 1) air-fn ctx (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st))))))
+
 ;; Sequentially lower a block's non-fused instructions, decoding each opcode string once and gating 2-op isel fusions on leading bytes.
 (def- xa-be-a64-lower-blk-insts-fuse ((insts vec) (i i64) (n i64) (bstart i64) air-fn (ctx vec) st (ins vec) (op0 str) (c0 i64))
   (cond
@@ -1960,10 +2023,12 @@
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
              ((or (and (fx= c20 98) (fx= c21 122)) (and (fx= c20 116) (fx= c21 98)))
-              (let ((f32-s (xa-be-a64-try-f32-bitcast-fuse ins ins1 op0 op1 use-cnt-m (xa-air-fn-valtbl air-fn) ctx
-                             (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st))))
+              (let* ((tv-s (xa-be-a64-try-trunc-vbcast insts i n ins ins1 op0 op1 air-fn ctx st))
+                     (f32-s (if (not (null tv-s)) tv-s
+                              (xa-be-a64-try-f32-bitcast-fuse ins ins1 op0 op1 use-cnt-m (xa-air-fn-valtbl air-fn) ctx
+                                (xa-be-a64-ev-mark-fused ctx (fx+ i 1) st)))))
                 (if (not (null f32-s))
-                  (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx f32-s)
+                  (xa-be-a64-lower-blk-insts insts (fx+ i (if (null tv-s) 2 3)) n bstart air-fn ctx f32-s)
                   (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                          (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                     (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
@@ -1971,7 +2036,10 @@
               (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))
                      (st1 (xa-be-a64-lower-inst-op ins ipos air-fn ctx st op0 c0)))
                 (xa-be-a64-lower-blk-insts-op insts (fx+ i 1) n bstart air-fn ctx st1 ins1 op1 c01)))))
-         (let ((lv-s (if (and (fx= c0 108) (fx= c01 118)) (xa-be-a64-try-load-vbcast ins ins1 op0 op1 ctx st) nil)))
+         (let ((lv-s (if (and (fx= c0 108) (fx= c01 118))
+                       (or (xa-be-a64-try-load-vbcast ins ins1 op0 op1 ctx st)
+                           (xa-be-a64-try-bitcast-vbcast ins ins1 op0 op1 i air-fn ctx st))
+                       nil)))
            (if (not (null lv-s))
              (xa-be-a64-lower-blk-insts insts (fx+ i 2) n bstart air-fn ctx lv-s)
              (let* ((ipos (fx+ bstart (fx* 2 (fx+ i 1))))

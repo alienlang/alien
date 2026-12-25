@@ -1634,9 +1634,10 @@
                         (append (xa-air-opt-w4j-bitop-selftest)
                           (append (xa-air-opt-w4j-c2-selftest)
                             (append (xa-air-opt-w4j-c3-selftest)
-                              (append (xa-air-opt-w9-cwclo-funcall-selftest)
-                                (append (xa-air-opt-w8-r2j-cfg-parity-selftest)
-                                  (xa-air-opt-w4n-bitop-selftest))))))))))))))))))
+                              (append (xa-air-opt-w4p3-a64-budget-selftest)
+                                (append (xa-air-opt-w9-cwclo-funcall-selftest)
+                                  (append (xa-air-opt-w8-r2j-cfg-parity-selftest)
+                                    (xa-air-opt-w4n-bitop-selftest)))))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -10152,25 +10153,27 @@
     (xa-air-opt-w4j-c3-bc-cnt iv (fx+ i 1) n
       (if (equal (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref iv i))) "v.broadcast") (fx+ acc 1) acc))))
 
-;; Unit tests for Wave-4J Commit 3: 15-YMM explicit SysV splat-hoist cap, Win64 6-FP-reg gate, AArch64/Wasm32/unstamped 14-reg gate.
+;; Check target caps, strict speed gates and the legacy unweighted hoisting wrapper.
 (def xa-air-opt-w4j-c3-selftest ()
-  (let* ((cap-ok (and (fx= (xa-lvf-splat-cap nil) 14)
-                      (fx= (xa-lvf-splat-cap '("loop-opt")) 14)
-                      (fx= (xa-lvf-splat-cap '("tgt-x64-sysv")) 15)
-                      (fx= (xa-lvf-splat-cap '("loop-opt" "tgt-x64-sysv")) 15)
-                      (fx= (xa-lvf-splat-cap '("tgt-win64")) 6)
-                      (fx= (xa-lvf-splat-cap '("loop-opt" "tgt-win64")) 6)
-                      (fx= (xa-lvf-splat-cap '("tgt-x64-sysv" "tgt-win64")) 6)
-                      (fx= (xa-lvf-splat-cap '("tgt-a64")) 14)
-                      (fx= (xa-lvf-splat-cap '("tgt-wasm")) 14)))
+  (let* ((cap (lambda (at) (xa-lvf-splat-cap (xa-air-mk-fn "cap" nil nil nil nil (vec) (map) nil (map) at))))
+         (cap-ok (and (fx= (funcall cap nil) 14)
+                      (fx= (funcall cap '("loop-opt")) 14)
+                      (fx= (funcall cap '("tgt-x64-sysv")) 15)
+                      (fx= (funcall cap '("loop-opt" "tgt-x64-sysv")) 15)
+                      (fx= (funcall cap '("tgt-win64")) 6)
+                      (fx= (funcall cap '("loop-opt" "tgt-win64")) 6)
+                      (fx= (funcall cap '("tgt-x64-sysv" "tgt-win64")) 6)
+                      (fx= (funcall cap '("tgt-a64")) 8)
+                      (fx= (funcall cap '("tgt-a64" "loop-opt")) 22)
+                      (fx= (funcall cap '("tgt-a64" "loop-opt" "opt-size")) 8)
+                      (fx= (funcall cap '("tgt-a64" "loop-opt" "wasm-compact")) 8)
+                      (fx= (funcall cap '("tgt-wasm")) 14)))
          ;; Build a synthetic loop body with 7 loop-live non-broadcast scalar `f32` values (`nfp = 7`) and 8 distinct
-         ;; loop-invariant `v.broadcast` ops used sequentially (`peak_body = 1` before hoisting).
-         (vt (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (put (map)
-                "s0" "f32") "s1" "f32") "s2" "f32") "s3" "f32") "s4" "f32") "s5" "f32") "s6" "f32") "s7" "f32")
-                "f0" "f32") "f1" "f32") "f2" "f32") "f3" "f32") "f4" "f32") "f5" "f32") "f6" "f32") "v_in" '(vec "f32" 8)))
+         ;; loop-invariant `v.broadcast` ops used sequentially (one input plus one splat before hoisting).
          (vty '(vec "f32" 8)) (vtop (xa-air-top vty))
+         (vt (put (put (map) "f0" (list 0 "f32")) "v_in" (list 1 vty)))
          (mk-bc (lambda (dn sn) (xa-air-mk-inst (list (list dn vty)) "v.broadcast" (list vtop (xa-air-vop sn)) nil nil nil)))
-         (mk-va (lambda (dn a b) (xa-air-mk-inst (list (list dn vty)) "v.fadd" (list vtop (xa-air-vop a) (xa-air-vop b)) nil nil nil)))
+         (mk-va (lambda (dn a b) (xa-air-mki2 (list (list dn vty)) "v.add" (xa-air-vop a) (xa-air-vop b) nil nil nil)))
          (mk-fa (lambda (dn a b) (xa-air-mk-inst (list (list dn "f32")) "l.fadd" (list (xa-air-vop a) (xa-air-vop b)) nil nil nil)))
          (vb (vec (funcall mk-fa "f1" "f0" "f0") (funcall mk-fa "f2" "f1" "f0")
                   (funcall mk-fa "f3" "f2" "f1") (funcall mk-fa "f4" "f3" "f2")
@@ -10186,9 +10189,9 @@
          (vhdr (xa-air-mk-blk -1 "vh" nil (vec) nil nil))
          (tm0 (xa-air-mk-term "ret" (list (xa-air-vop "a7")) nil nil))
          (fx (vec (vec) (map) vt))
-         (r15 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 15))
-         (r14 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 14))
-         (r6 (xa-lvf-hoist-splats-ex nil vb vhdr tm0 fx 6))
+         (r15 (xa-lvf-hoist-splats-w nil vb vhdr tm0 fx 15 8 nil))
+         (r14 (xa-lvf-hoist-splats-w nil vb vhdr tm0 fx 14 8 nil))
+         (r6 (xa-lvf-hoist-splats-w nil vb vhdr tm0 fx 6 8 nil))
          (sysv-ok (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r15) 0 (vec-len (nth 0 r15)) 0) 6)
                        (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 1 r15) 0 (vec-len (nth 1 r15)) 0) 2)))
          (a64-ok (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r14) 0 (vec-len (nth 0 r14)) 0) 5)
@@ -10198,8 +10201,140 @@
     (xa-air-opt-licm-st-fails
       (list (xa-air-opt-licm-st-check cap-ok "w4j-c3-splat-cap-target-gates")
             (xa-air-opt-licm-st-check sysv-ok "w4j-c3-sysv-15ymm-hoists-one-more")
-            (xa-air-opt-licm-st-check a64-ok "w4j-c3-a64-wasm-14-cap-preserved")
+            (xa-air-opt-licm-st-check a64-ok "w4j-c3-legacy-14-cap-preserved")
             (xa-air-opt-licm-st-check w64-ok "w4j-c3-win64-6-cap-guards-spills"))
+      nil)))
+
+;; Append independent splats and stores, keeping body pressure separate from the initial peak.
+(def- xa-air-opt-w4p3-tail (ty (n i64) acc)
+  (if (fx= n 0) acc
+    (let* ((nm (cat "lit" (str n))) (top (xa-air-top ty))
+           (bc (xa-air-mki2 (list (list nm ty)) "v.broadcast" top (list 'imm-f (cat (str n) ".0")) nil nil nil))
+           (wr (xa-air-mk-inst nil "v.store" (list top (xa-air-vop "p") (xa-air-iop (fx* n 32)) (xa-air-vop nm)) nil nil nil)))
+      (xa-air-opt-w4p3-tail ty (fx- n 1) (cons bc (cons wr acc))))))
+
+;; Five live vectors followed by independent splats distinguish a 128-bit arm from two 128-bit halves.
+(def- xa-air-opt-w4p3-fit (ty (n i64) dual)
+  (let* ((ld (lambda (nm off) (xa-air-mk-inst (list (list nm ty)) "v.load"
+                                (list (xa-air-top ty) (xa-air-vop "p") (xa-air-iop off)) nil nil nil)))
+         (wr (lambda (nm off) (xa-air-mk-inst nil "v.store"
+                                (list (xa-air-top ty) (xa-air-vop "q") (xa-air-iop off) (xa-air-vop nm)) nil nil nil)))
+         (body (xa-air-list-to-vec
+                 (append (list (funcall ld "v0" 0) (funcall ld "v1" 32) (funcall ld "v2" 64) (funcall ld "v3" 96) (funcall ld "v4" 128)
+                               (funcall wr "v0" 0) (funcall wr "v1" 32) (funcall wr "v2" 64) (funcall wr "v3" 96) (funcall wr "v4" 128))
+                         (xa-air-opt-w4p3-tail ty n nil))))
+         (vh (xa-air-mk-blk -1 "vh" nil (vec) nil nil))
+         (r (xa-lvf-hoist-splats-w nil body vh nil (vec (vec) (map) (map)) 22 22 dual)))
+    (vec-len (car r))))
+
+;; The low FMA result overlaps X, B and C. Neither B nor C is invariant, so all 18 other splats cannot move.
+(def- xa-air-opt-w4p3-midpoint ()
+  (let* ((ty '(vec "f32" 8)) (top (xa-air-top ty))
+         (bc (lambda (nm src) (xa-air-mki2 (list (list nm ty)) "v.broadcast" top (xa-air-vop src) nil nil nil)))
+         (ld (xa-air-mk-inst (list (list "X" ty)) "v.load" (list top (xa-air-vop "p") (xa-air-iop 0)) nil nil nil))
+         (ma (xa-air-mk-inst (list (list "Y" ty)) "v.fma" (list (xa-air-vop "X") (xa-air-vop "B") (xa-air-vop "C")) nil nil nil))
+         (wr (xa-air-mk-inst nil "v.store" (list top (xa-air-vop "q") (xa-air-iop 0) (xa-air-vop "Y")) nil nil nil))
+         (b (funcall bc "B" "sb")) (c (funcall bc "C" "sc"))
+         (defs (put (put (put (put (map) "X" t) "B" 'bc) "C" 'bc) "Y" t))
+         (peak (car (xa-lvf-peak-vec-w (vec ma wr) 2 defs (map) (map) 22 t (map) (map) 18 18 (map))))
+         (body (xa-air-list-to-vec (append (list ld b c ma wr) (xa-air-opt-w4p3-tail ty 18 nil))))
+         (vh (xa-air-mk-blk -1 "vh" '(("sb" "f32" nil) ("sc" "f32" nil)) (vec) nil nil))
+         (fx (vec (vec) (map) (map)))
+         (r (xa-lvf-hoist-splats-w nil body vh nil fx 22 22 t)))
+    (and (fx= peak 23) (fx= (vec-len (car r)) 17)
+         (fx= (xa-lvf-a64-f32-cap nil nil body fx 2) 19))))
+
+;; Check the AArch64 budget of small bodies: raw operands `X` and `Z`, raw splats of `sb` and quiet splats of `sq`.
+(def- xa-air-opt-w4p3-quiet-cap ()
+  (let* ((ty '(vec "f32" 8)) (top (xa-air-top ty)) (v (lambda (n) (xa-air-vop n))) (fx (vec (vec) (map) (map)))
+         (ld (lambda (nm) (xa-air-mk-inst (list (list nm ty)) "v.load" (list top (funcall v "p") (xa-air-iop 0)) nil nil nil)))
+         (bc (lambda (nm src) (xa-air-mki2 (list (list nm ty)) "v.broadcast" top src nil nil nil)))
+         (op2 (lambda (nm op a b) (xa-air-mki2 (list (list nm ty)) op (funcall v a) (funcall v b) nil nil nil)))
+         (fma (lambda (nm a b c) (xa-air-mki3 (list (list nm ty)) "v.fma" (funcall v a) (funcall v b) (funcall v c) nil nil '(("fq-a" t)))))
+         (wr (lambda (nm) (xa-air-mk-inst nil "v.store" (list top (funcall v "q") (xa-air-iop 0) (funcall v nm)) nil nil nil)))
+         (sq (list (xa-air-mki1 '(("sq" "f32")) "l.cvt.f32.f64" (funcall v "d") nil nil nil)))
+         (cap (lambda (d2 pre wt is) (xa-lvf-a64-f32-cap d2 pre (xa-air-list-to-vec (cons (funcall ld "X") (cons (funcall ld "Z") is))) fx wt)))
+         (cap2 (lambda (is) (funcall cap nil nil 2 is)))
+         (lit (funcall bc "L" (list 'imm-f "33.0"))) (b0 (funcall bc "B0" (funcall v "sb"))) (b1 (funcall bc "B1" (funcall v "sb")))
+         (q0 (funcall bc "Q" (funcall v "sq"))) (mq (funcall op2 "M" "v.mul" "X" "Q")) (ml (funcall op2 "M" "v.mul" "X" "L"))
+         (fx3 (funcall fma "F" "X" "L" "Z"))
+         (raw (lambda (d) (funcall cap2 (list lit d (funcall op2 "E" "v.mul" "X" "D") (funcall wr "D"))))))
+    (and ;; Literals, arithmetic results and splats converted in the preheader or dispatch block need no quiet copy.
+         (fx= (funcall cap2 (list lit ml (funcall op2 "N" "v.add" "X" "M") (funcall wr "N"))) 22)
+         (fx= (funcall cap nil sq 2 (list q0 mq)) 22) (fx= (funcall cap sq nil 2 (list q0 mq)) 22) (fx= (funcall cap2 (list q0 mq)) 20)
+         ;; Two splats of one raw scalar share a copy.
+         (fx= (funcall cap2 (list b0 b1 (funcall op2 "M" "v.mul" "X" "B0") (funcall op2 "N" "v.mul" "M" "B1"))) 20)
+         ;; A quiet copy which replaces its source is free, but it overlaps any use of the raw value from then on.
+         (fx= (funcall cap2 (list lit (funcall wr "X") fx3 (funcall fma "G" "F" "X" "Z") (funcall wr "G"))) 21)
+         (fx= (funcall cap2 (list lit fx3 (funcall wr "X"))) 19) (fx= (funcall cap nil nil 1 (list lit fx3 (funcall wr "X"))) 20)
+         (fx= (funcall cap2 (list lit fx3 (funcall op2 "D" "v.sub" "X" "F") (funcall op2 "E" "v.add" "Z" "D") (funcall wr "X"))) 17)
+         (fx= (funcall cap2 (list (funcall op2 "D" "v.add" "X" "X"))) 19)
+         ;; Min, max and select can return a raw operand, so their results are raw as well.
+         (fx= (funcall raw (funcall op2 "D" "v.min" "X" "L")) 19) (fx= (funcall raw (funcall op2 "D" "v.max" "X" "L")) 19)
+         (fx= (funcall raw (xa-air-mki3 (list (list "D" ty)) "v.select" (funcall v "K") (funcall v "X") (funcall v "L") nil nil nil)) 19))))
+
+;; Budget one splat of scalar `src`, defined ahead of the loop: 22 when it is quiet, and 20 when it can signal.
+(def- xa-air-opt-w4p3-outer-cap (fx src)
+  (let* ((ty '(vec "f32" 8)) (top (xa-air-top ty)) (v (lambda (n) (xa-air-vop n))))
+    (xa-lvf-a64-f32-cap nil nil
+      (vec (xa-air-mk-inst (list (list "X" ty)) "v.load" (list top (funcall v "p") (xa-air-iop 0)) nil nil nil)
+           (xa-air-mki2 (list (list "Q" ty)) "v.broadcast" top (funcall v src) nil nil nil)
+           (xa-air-mki2 (list (list "M" ty)) "v.mul" (funcall v "X") (funcall v "Q") nil nil nil)
+           (xa-air-mk-inst nil "v.store" (list top (funcall v "q") (xa-air-iop 0) (funcall v "M")) nil nil nil))
+      fx 2)))
+
+;; Constants, copies and selects ahead of the loop follow the NEON quieting pass: 1.0 is quiet and 0x7f800001 is not.
+;; `l.copy` exists only between passes, so the AIR verifier rejects this fixture.
+(def- xa-air-opt-w4p3-outer-quiet ()
+  (let* ((pr (xa-air-parse-str
+               (cat "(air-module q (func q ((c b1) (u f32)) -> (f32) (attrs (effects) loop-opt) (block entry ((c b1) (u f32))"
+                    " (= (l1 i32) (l.trunc (type i32) (i 1065353216))) (= (one f32) (l.bitcast (type f32) l1))"
+                    " (= (l2 i32) (l.trunc (type i32) (i 2139095041))) (= (bad f32) (l.bitcast (type f32) l2))"
+                    " (= (c1 f32) (l.copy one)) (= (c2 f32) (l.copy bad)) (= (s1 f32) (l.select c one c1))"
+                    " (= (s2 f32) (l.select c c1 bad)) (= (s3 f32) (l.select c s1 u)) (ret s3))))")))
+         (fn (if (car pr) (car (xa-air-mod-funcs (cdr pr))) (error (str (cdr pr)))))
+         (fx (vec (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))
+         (cap (lambda (s) (xa-air-opt-w4p3-outer-cap fx s))))
+    (and (fx= (funcall cap "one") 22) (fx= (funcall cap "c1") 22) (fx= (funcall cap "s1") 22) (fx= (funcall cap "bad") 20)
+         (fx= (funcall cap "c2") 20) (fx= (funcall cap "s2") 20) (fx= (funcall cap "s3") 20) (fx= (funcall cap "u") 20))))
+
+;; Check both NEON widths, split-half peaks and the old unweighted control.
+(def xa-air-opt-w4p3-a64-budget-selftest ()
+  (let* ((vty '(vec "f32" 8)) (vtop (xa-air-top vty))
+         (mk-bc (lambda (dn sn) (xa-air-mk-inst (list (list dn vty)) "v.broadcast" (list vtop (xa-air-vop sn)) nil nil nil)))
+         (mk-va (lambda (dn a b) (xa-air-mki2 (list (list dn vty)) "v.add" (xa-air-vop a) (xa-air-vop b) nil nil nil)))
+         (vt (put (map) "v_in" (list 0 vty)))
+         (vhdr (xa-air-mk-blk -1 "vh" nil (vec) nil nil)) (fx (vec (vec) (map) vt))
+         ;; 10 live non-bcast vectors (`v0..v9`, 20 NEON regs) + 4 simultaneously live broadcasts = 24 > 22 (must hoist 0).
+         (vb-ov (vec (funcall mk-bc "b0" "s0") (funcall mk-bc "b1" "s1")
+                     (funcall mk-bc "b2" "s2") (funcall mk-bc "b3" "s3")
+                     (funcall mk-va "v0" "v_in" "v_in") (funcall mk-va "v1" "v_in" "v_in")
+                     (funcall mk-va "v2" "v_in" "v_in") (funcall mk-va "v3" "v_in" "v_in")
+                     (funcall mk-va "v4" "v_in" "v_in") (funcall mk-va "v5" "v_in" "v_in")
+                     (funcall mk-va "v6" "v_in" "v_in") (funcall mk-va "v7" "v_in" "v_in")
+                     (funcall mk-va "v8" "v_in" "v_in") (funcall mk-va "v9" "v_in" "v_in")
+                     (funcall mk-va "q0" "v0" "b0") (funcall mk-va "q1" "q0" "b1")
+                     (funcall mk-va "q2" "q1" "b2") (funcall mk-va "q3" "q2" "b3")
+                     (funcall mk-va "u1" "q3" "v1") (funcall mk-va "u2" "u1" "v2")
+                     (funcall mk-va "u3" "u2" "v3") (funcall mk-va "u4" "u3" "v4")
+                     (funcall mk-va "u5" "u4" "v5") (funcall mk-va "u6" "u5" "v6")
+                     (funcall mk-va "u7" "u6" "v7") (funcall mk-va "u8" "u7" "v8")
+                     (funcall mk-va "u9" "u8" "v9")))
+         (tm-ov (xa-air-mk-term "ret" (list (xa-air-vop "u9")) nil nil))
+         (r-ov-dual (xa-lvf-hoist-splats-w nil vb-ov vhdr tm-ov fx 22 22 t))
+         (r-ov-old (xa-lvf-hoist-splats-w nil vb-ov vhdr tm-ov fx 14 8 nil))
+         (ok-d12 (and (fx= (xa-air-opt-w4p3-fit vty 12 t) 12) (fx= (xa-air-opt-w4p3-fit vty 13 t) 12)))
+         (ok-s12 (fx= (xa-air-opt-w4p3-fit '(vec "f32" 4) 17 nil) 17))
+         (ok-ov (and (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r-ov-dual) 0 (vec-len (nth 0 r-ov-dual)) 0) 0)
+                     (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 1 r-ov-dual) 0 (vec-len (nth 1 r-ov-dual)) 0) 4)
+                     (fx= (xa-air-opt-w4j-c3-bc-cnt (nth 0 r-ov-old) 0 (vec-len (nth 0 r-ov-old)) 0) 4))))
+    (xa-air-opt-licm-st-fails
+      (list (xa-air-opt-licm-st-check ok-d12 "w4p3-a64-256b-5nb-12bc-hoists-all-12")
+            (xa-air-opt-licm-st-check ok-s12 "w4p3-a64-128b-22reg-hoists-all-17")
+            (xa-air-opt-licm-st-check (xa-air-opt-w4p3-midpoint) "w4p3-a64-midpoint-and-quieting")
+            (xa-air-opt-licm-st-check (xa-air-opt-w4p3-quiet-cap) "w4p3-a64-quiet-copy-budget")
+            (xa-air-opt-licm-st-check (xa-air-opt-w4p3-outer-quiet) "w4p3-a64-outer-quiet-scalars")
+            (xa-air-opt-licm-st-check ok-ov "w4p3-a64-256b-10nb-4bc-rejects-overcommit"))
       nil)))
 
 ;; Wave 9 regression: verify `xa-air-cwclo-mod` devirtualizes a `def-` caller whose sole closure site is non-tail `call.rt rt_b_funcall`.

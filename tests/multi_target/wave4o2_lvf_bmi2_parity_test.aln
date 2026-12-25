@@ -172,7 +172,7 @@
     "           ((p !f32-vec) (f32-vec-set out i (if h1 (f32-fma 1.0 fb r0) r0))))\n"
     "      (f32-dup-bc! (fx+ i 1) n p tk a0 a1 b0 b1))))\n"
     ;; 4. Intra-body CSE kernel: 8 count-2 exact literal splats saturate the 8-slot preheader hoist cap so literal 2.0
-    ;; (used twice in the 9th FMA) stays unhoisted in the vector body and is CSE'd to 1 broadcast by xa-lvf-cse-body-bc.
+    ;; (used twice in the 9th FMA) stays unhoisted in the vector body and is CSE'd to 1 broadcast by xa-lvf-cse-body-bc-w.
     "(def f32-cse-body! ((i i64) (n i64) (out !f32-vec) (src &f32-vec)) -> !f32-vec\n"
     "  (if (fx>= i n) out\n"
     "    (let* ((x (f32-vec-ref src i))\n"

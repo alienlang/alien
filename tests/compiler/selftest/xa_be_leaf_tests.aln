@@ -1671,7 +1671,7 @@
          (null (xa-lvf-uni-bbase (list mt) (list nil)))
          (null (xa-lvf-uni-bbase nil nil)))))
 
-;; Verify `xa-lvf-cse-body-bc` CSEs duplicate unhoisted `v.broadcast` within budget/cap, declines tight/cap=0, and skips pairs.
+;; Verify `xa-lvf-cse-body-bc-w` CSEs duplicate unhoisted `v.broadcast` within budget/cap, declines tight/cap=0, and skips pairs.
 (def- xa-w4o2-st-cse-bc () -> bool
   (let* ((vty '(vec "f32" 8))
          (i0 (xa-air-mk-inst (list (list "b0" vty)) "v.broadcast" (list (xa-air-top vty) '(imm-f "2.0")) nil nil nil))
@@ -1682,10 +1682,10 @@
          (vdefs (put (put (put (put (map) "b0" t) "r0" t) "b1" t) "r1" t))
          (bckeys (put (put (map) "b0" k) "b1" k))
          (cnt (put (map) k 2)) (fst (put (map) k i0))
-         (ok-r (xa-lvf-cse-body-bc (list k) vb vdefs bckeys cnt fst (map) 8 4 (map)))
-         (cap0-r (xa-lvf-cse-body-bc (list k) vb vdefs bckeys cnt fst (map) 0 4 (map)))
-         (tight-r (xa-lvf-cse-body-bc (list k) vb vdefs bckeys cnt fst (map) 8 1 (map)))
-         (pair-r (xa-lvf-cse-body-bc (list k) vb vdefs bckeys cnt (put (map) k (cons i0 i0)) (map) 8 4 (map))))
+         (ok-r (xa-lvf-cse-body-bc-w (list k) vb vdefs bckeys cnt fst (map) 8 4 nil (map)))
+         (cap0-r (xa-lvf-cse-body-bc-w (list k) vb vdefs bckeys cnt fst (map) 0 4 nil (map)))
+         (tight-r (xa-lvf-cse-body-bc-w (list k) vb vdefs bckeys cnt fst (map) 8 1 nil (map)))
+         (pair-r (xa-lvf-cse-body-bc-w (list k) vb vdefs bckeys cnt (put (map) k (cons i0 i0)) (map) 8 4 nil (map))))
     (and (fx= (vec-len (car ok-r)) 3) (equal (get (cdr ok-r) "b1") '(var "b0"))
          (fx= (vec-len (car cap0-r)) 4) (null (get (cdr cap0-r) "b1"))
          (fx= (vec-len (car tight-r)) 4) (null (get (cdr tight-r) "b1"))

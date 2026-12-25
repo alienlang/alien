@@ -884,23 +884,26 @@
                    (xa-be-a64-e4 'v-zip1-d rd ra rb s1))))
         (xa-be-a64-v-put d0-xloc rd fr s2)))))
 
-;; Lower `v.broadcast` of an `imm-f` literal directly on AArch64 NEON:
-;; 1-insn `v-movi0` (4 B) for zero, 1-insn `v-fmov-s4`/`v-fmov-d2` (4 B, 0 .rodata, 0 v31 clobber) for VFP-imm8,
-;; 2-3-insn `movz/movk x16` + `v-dup-gpr` (8-12 B, strictly beating 12 B + 4-8 B `.rodata` + L1D load `adrp+add+ld1r`)
-;; for all f32 and <=2-chunk/no-rodata f64, else the deduplicated `xba_dfk_` pool load + `v-dup-elt`.
+;; Splat 32-bit IEEE-754 `f32` bit pattern `b32` into all lanes of `rd` (`arr` in `{s4, s2}`):
+;; 1-insn `movi`/`fmov`, or 2-3-insn `movz[/movk] x16; dup vd, w16` with zero `fmov s, w` cross-domain hop.
+(def xa-be-a64-emit-v-bcast-f32-bits (arr rd b32 st)
+  (let* ((u32 (fxand (mod b32 4294967296) 4294967295))
+         (im (xa-be-a64-fmov-imm8-f32 u32)))
+    (cond
+      ((fx= u32 0) (xa-be-a64-e2 'v-movi0 rd st))
+      ((and (fx>= im 0) (eq arr 's4)) (xa-be-a64-e3 'v-fmov-s4 rd im st))
+      (t (let ((lo (fxand u32 65535)) (hi (fxand (fxshr u32 16) 65535)))
+           (xa-be-a64-e4 'v-dup-gpr arr rd 16
+             (cond
+               ((fx= hi 0) (xa-be-a64-e4 'movz 16 lo 0 st))
+               ((fx= lo 0) (xa-be-a64-e4 'movz 16 hi 1 st))
+               (t (->> st (xa-be-a64-e4 'movz 16 lo 0) (xa-be-a64-e4 'movk 16 hi 1))))))))))
+
+;; Lower `v.broadcast` of an `imm-f` literal directly on AArch64 NEON (`v-movi0`, `v-fmov`, `v-dup-gpr`, or pool).
 (def- xa-be-a64-emit-v-bcast-immf (arr ety rd src-op loc-map vmap fr data-map st)
   (let ((b64 (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 src-op))))
     (if (equal ety "f32")
-      (let* ((b32 (xa-be-x64-f64-to-f32-bits b64)) (im (xa-be-a64-fmov-imm8-f32 b32)))
-        (cond
-          ((fx= b32 0) (xa-be-a64-e2 'v-movi0 rd st))
-          ((and (fx>= im 0) (eq arr 's4)) (xa-be-a64-e3 'v-fmov-s4 rd im st))
-          (t (let ((lo (fxand b32 65535)) (hi (fxand (fxshr b32 16) 65535)))
-               (xa-be-a64-e4 'v-dup-gpr arr rd 16
-                 (cond
-                   ((fx= hi 0) (xa-be-a64-e4 'movz 16 lo 0 st))
-                   ((fx= lo 0) (xa-be-a64-e4 'movz 16 hi 1 st))
-                   (t (->> st (xa-be-a64-e4 'movz 16 lo 0) (xa-be-a64-e4 'movk 16 hi 1)))))))))
+      (xa-be-a64-emit-v-bcast-f32-bits arr rd (xa-be-x64-f64-to-f32-bits b64) st)
       (let ((im (xa-be-a64-fmov-imm8 b64))
             (no-ro (and (mapp data-map) (has data-map 'xa-fs-no-rodata) (not (null (get data-map 'xa-fs-no-rodata))))))
         (cond
