@@ -135,13 +135,16 @@
           (t
            (scan-pipe-sym s (fx+ pos 1) n (cons (bytes-byte b) acc)))))))
 
-  ;; Scan raw atom end offset until whitespace or delimiter; packs `end | (has-up << 58)` (fast >96, '-', and SP/')' paths).
+  ;; Scan raw atom end offset until whitespace or delimiter; packs `end | (has-up << 58)` (2-byte lowercase fast step + SP/')' exit).
   (def- scan-atom-end-pk ((s str) (pos i64) (n i64) (up i64)) -> i64
     (if (fx>= pos n)
       (fxor pos up)
       (let ((b (byte s pos)))
         (cond
-          ((fx> b 96) (scan-atom-end-pk s (fx+ pos 1) n up))
+          ((fx> b 96)
+           (if (and (fx< (fx+ pos 1) n) (fx> (byte s (fx+ pos 1)) 96))
+             (scan-atom-end-pk s (fx+ pos 2) n up)
+             (scan-atom-end-pk s (fx+ pos 1) n up)))
           ((or (fx= b 32) (fx= b 41)) (fxor pos up))
           ((fx= b 45) (scan-atom-end-pk s (fx+ pos 1) n up))
           ((fx>= b 60)
@@ -332,6 +335,10 @@
                          ((fx= c0 32)
                           (let ((p1 (fx+ pos 1)))
                             (if (and (fx< p1 n) (let ((c1 (byte s p1))) (and (fx> c1 32) (not (fx= c1 59))))) p1 (skip-ws s p1 n))))
+                         ((fx= c0 10)
+                          (let ((p1 (fx+ pos 1)))
+                            (if (and (fx<= (fx+ p1 8) n) (u64= (bytes-u64-at s p1) 2314885530818453536))
+                              (skip-ws s (fx+ p1 8) n) (skip-ws s p1 n))))
                          (t (skip-ws s pos n)))))))
            (if (fx>= p0 n)
              (StepErr (p/AM-ERR-INVALID) "unterminated list")
@@ -362,7 +369,11 @@
                                (end (fxand pk 288230376151711743)) (al (fx- end p0)))
                           (if (and (fx> al 1) (fx= (fxand pk 288230376151711744) 0)
                                    (not (and (fx= al 3) (fx= b 110))) (not (and (fx= al 5) (fx= b 102))))
-                            (parse-loop s end mvd (cons (SSym (sub s p0 end)) cur-acc) val stk)
+                            (let ((sym-s (cond ((and (fx= al 2) (fx= b 115) (fx= nb 116)) "st")
+                                               ((and (fx= al 2) (fx= b 105) (fx= nb 102)) "if")
+                                               ((and (fx= al 3) (fx= b 108) (fx= (bytes-u16-at s p1) 29797)) "let")
+                                               (t (sub s p0 end)))))
+                              (parse-loop s end mvd (cons (SSym sym-s) cur-acc) val stk))
                             (parse-loop s end mvd
                                         (cons (classify-atom-slice s p0 end (not (fx= (fxand pk 288230376151711744) 0))) cur-acc)
                                         val stk))))))
@@ -386,8 +397,12 @@
                     (match (scan-str-fast s p1 p1 n 0)
                       ((StepErr code msg) (StepErr code msg))
                       ((StepOk po) (parse-loop s (parseout-next po) mvd (cons (parseout-expr po) cur-acc) val stk))))
+                   ((and (fx= b 45) (fx< (fx+ p1 1) n)
+                         (let ((d (byte s p1)) (b2 (byte s (fx+ p1 1))))
+                           (and (fx>= d 48) (fx<= d 57) (or (fx= b2 32) (fx= b2 41)))))
+                    (parse-loop s (fx+ p1 1) mvd (cons (SInt (fx- 48 (byte s p1))) cur-acc) val stk))
                    ((and (fx< p1 n) (let ((nb (byte s p1))) (or (fx= nb 32) (fx= nb 41)))
-                         (let ((s1 (sym-1byte b))) (fx> (len s1) 0)))
+                         (or (fx= b 43) (fx= b 45) (fx= b 42) (fx= b 62) (fx= b 60) (fx= b 61) (fx= b 47)))
                     (parse-loop s p1 mvd (cons (SSym (sym-1byte b)) cur-acc) val stk))
                    ((or (fx= b 39) (fx= b 96) (fx= b 44) (fx= b 124) (and (fx= b 35) (fx< p1 n) (fx= (byte s p1) 40)))
                     (let ((depth (fxand (fxshr mvd 2) 16383)))
