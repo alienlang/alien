@@ -491,7 +491,7 @@
   (let ((cc (find-tool "CC" "/usr/bin/gcc" "gcc")))
     (cond
       ((equal cc "") (print "[SKIP] in-process harness: no C compiler"))
-      (t (let* ((hdr (sh/exec-cmd (list cc "-x" "c" "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror" "ext/ml/rt_common.h") ""))
+      (t (let* ((hdr (sh/exec-cmd (list cc "-x" "c" "-fsyntax-only" "-std=c11" "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W2H_LEAVES" "ext/ml/rt_common.h") ""))
                 (_h (check (cat "rt_common.h standalone syntax check: " (at hdr 2)) (fx= 0 (at hdr 0))))
                 (_so (build-lib! cc dir))
                 (bin (build-harness! cc dir)))

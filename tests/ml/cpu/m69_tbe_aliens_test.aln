@@ -1,0 +1,244 @@
+;;; Exact CPU TBE wire and leaf ABI tests. Expected sums and means are dyadic and
+;;; the optimizer reference rounds every operation to f32, so even a single wrong
+;;; output bit is observable. No row or gradient is constant across its columns.
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Extract an RPC success, retaining the daemon error on failure.
+(def- ok (r)
+  (if (eq (car r) 'ok) (cdr r) (error (cat "TBE RPC: " (str (cdr r))))))
+
+;; Require the specific error class, not just a rejected operation.
+(def- rejected (r code)
+  (if (and (eq (car r) 'err) (s/contains (str (cdr r)) code)) t
+    (error (cat "expected " code ", got " (format-sexp r)))))
+
+;; Build four embedding rows (two per table) of distinct integers. Each row
+;; spans exactly `span` units, so a packed row has step 1.
+(def- weights ((i i64) (d i64) (span i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((r (fx/ i d)) (j (fxmod i d))
+           (k (cond ((fx= j 0) 0) ((fx= j 1) span) (t (fxmod (fx+ (fx* r 5) (fx* j 7)) (fx+ span 1))))))
+      (weights (fx- i 1) d span (cons (f64 (fx+ k (fx- (fx* 4 r) 8))) acc)))))
+
+;; CSR in table-major order: [[1,1],[],[0]], [[0],[1,0],[]]. The output
+;; is batch-major. In particular row 2 is visited twice in different bags.
+(def- expected ((w f32-vec) (d i64) (i i64) (weighted bool) (mean bool) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((bag (fx/ i d)) (j (fxmod i d))
+           (x0 (f32-vec-ref w j)) (x1 (f32-vec-ref w (fx+ d j)))
+           (x2 (f32-vec-ref w (fx+ (fx* 2 d) j))) (x3 (f32-vec-ref w (fx+ (fx* 3 d) j)))
+           (v (cond ((fx= bag 0) (if weighted x1 (f64+ x1 x1)))
+                    ((fx= bag 1) (if weighted (f64* -2.0 x2) x2))
+                    ((fx= bag 3) (f64+ x3 (if weighted (f64* 3.0 x2) x2)))
+                    ((fx= bag 4) (if weighted (f64* 0.5 x0) x0))
+                    (t 0.0)))
+           (out (if (and mean (or (fx= bag 0) (fx= bag 3))) (f64* v 0.5) v)))
+      ;; The accumulator starts at positive zero, even for a negative weight.
+      (expected w d (fx- i 1) weighted mean (cons (f64+ 0.0 out) acc)))))
+
+;; Compare raw f32 bytes, including the sign of zero in empty bags.
+(def- exact! (sess tag handle xs) (!io !fs-ro !net !try)
+  (let* ((ref (f32-vec-from-list xs)) (want (bytes-from-tvec ref 0 (length xs)))
+         (got (ok (rt/rt-download-bytes sess handle))))
+    (if (equal want got) t (error (cat "bit mismatch: " tag " n=" (str (length xs))
+                                  " expected=" (s/bytes-to-hex want) " got=" (s/bytes-to-hex got))))))
+
+;; Check sum and mean independently for f32, both half formats and packed rows.
+;; INT8 rows span 255 units and have their own reference.
+(def- forward! (sess d w w8 raw half bf q4 q8 ro ix bo psw mode) (!io !fs-ro !net !try)
+  (let ((ref (expected w d (fx- (fx* 6 d) 1) (not (null psw)) (fx= mode 1) nil))
+        (ref8 (expected w8 d (fx- (fx* 6 d) 1) (not (null psw)) (fx= mode 1) nil)))
+    (exact! sess "f32" (ok (rt/rt-tbe-fwd sess raw ro ix bo psw 3 2 d mode)) ref)
+    (exact! sess "f16" (ok (rt/rt-tbe-fwd sess half ro ix bo psw 3 2 d mode)) ref)
+    (exact! sess "bf16" (ok (rt/rt-tbe-fwd sess bf ro ix bo psw 3 2 d mode)) ref)
+    (exact! sess "int4" (ok (rt/rt-tbe-quant-fwd sess (car q4) (cdr q4) ro ix bo psw 3 2 d 4 mode)) ref)
+    (exact! sess "int8" (ok (rt/rt-tbe-quant-fwd sess (car q8) (cdr q8) ro ix bo psw 3 2 d 8 mode)) ref8)))
+
+;; Round to f32. Doubles are wide enough that rounding a double sum, product,
+;; quotient or root again gives the correctly rounded f32 operation.
+(def- r32 ((x f64)) -> f64 (f32-bits->f64 (f64->f32-bits x)))
+
+;; Batch gradient of column j of output row 2b + t.
+(def- dout ((row i64) (j i64)) -> f64 (f64* 0.25 (f64 (fx- (fxmod (fx+ (fx* row 5) (fx* j 3)) 17) 6))))
+
+;; Visits of global row r in bag order: output row, sample weight, bag length.
+(def- visits ((r i64)) -> (list any)
+  (nth r '(((4 0.5 1)) ((0 2.0 2) (0 -1.0 2)) ((1 -2.0 1) (3 3.0 2)) ((3 1.0 2)))))
+
+;; Accumulated gradient of column j over the remaining visits.
+(def- gradient ((vs (list any)) (j i64) (mean bool) (acc f64)) -> f64
+  (if (null vs) acc
+    (let* ((v (car vs)) (scale (r32 (f64* (nth 1 v) (if mean (r32 (f64/ 1.0 (f64 (nth 2 v)))) 1.0)))))
+      (gradient (cdr vs) j mean (r32 (f64+ acc (r32 (f64* (dout (nth 0 v) j) scale))))))))
+
+;; Columns 0..i of gradient row r plus its weight decay.
+(def- effective ((w f32-vec) (d i64) (r i64) (wd f64) (mean bool) (i i64) (acc (list f64))) -> f32-vec
+  (if (fx< i 0) (f32-vec-from-list acc)
+    (let ((g (gradient (visits r) i mean 0.0)))
+      (effective w d r wd mean (fx- i 1)
+                 (cons (if (f64= wd 0.0) g (r32 (f64+ g (r32 (f64* wd (f32-vec-ref w (fx+ (fx* r d) i))))))) acc)))))
+
+;; Batch gradient elements 0..i.
+(def- douts ((d i64) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc (douts d (fx- i 1) (cons (dout (fx/ i d) (fxmod i d)) acc))))
+
+;; Sum of squares over columns i, i + step, ... below n.
+(def- square-sum ((g f32-vec) (i i64) (n i64) (step i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (let ((x (f32-vec-ref g i))) (square-sum g (fx+ i step) n step (r32 (f64+ acc (r32 (f64* x x))))))))
+
+;; Reduce the 16 lanes of the first n columns left to right.
+(def- lane-sum ((g f32-vec) (k i64) (n i64) (acc f64)) -> f64
+  (if (fx= k 16) acc (lane-sum g (fx+ k 1) n (r32 (f64+ acc (square-sum g k n 16 0.0))))))
+
+;; New accumulator of row r, whose old value is (r + 1) / 4.
+(def- new-acc ((g f32-vec) (d i64) (r i64)) -> f64
+  (let* ((n (fxand d -16)) (sum (square-sum g n d 1 (if (fx> n 0) (lane-sum g 0 n 0.0) 0.0))))
+    (r32 (f64+ (f64* 0.25 (f64 (fx+ r 1))) (r32 (f64* sum (r32 (f64/ 1.0 (f64 d)))))))))
+
+;; Square root of a positive x by Newton's method from above, where it is monotone.
+(def- root-from ((x f64) (y f64)) -> f64
+  (let ((z (f64* 0.5 (f64+ y (f64/ x y))))) (if (f64< z y) (root-from x z) y)))
+(def- root ((x f64)) -> f64 (root-from x (f64+ x 1.0)))
+
+;; Elements 0..i after one RowWiseAdagrad step with lr = .1 and eps = .001.
+(def- updated ((w f32-vec) (d i64) (gs (list f32-vec)) (accs (list f64)) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx< i 0) acc
+    (let* ((r (fx/ i d)) (step (r32 (f64/ (r32 0.1) (r32 (f64+ (r32 (root (nth r accs))) (r32 0.001)))))))
+      (updated w d gs accs (fx- i 1)
+               (cons (r32 (f64- (f32-vec-ref w i) (r32 (f64* (f32-vec-ref (nth r gs) (fxmod i d)) step)))) acc)))))
+
+;; One out-of-place backward pass against the reference.
+(def- backward! (sess d w raw ro ix bo psw (wd f64) (mode i64)) (!io !fs !fs-ro !net !try)
+  (let* ((mean (fx= mode 1)) (wd32 (r32 wd))
+         (g0 (effective w d 0 wd32 mean (fx- d 1) nil)) (g1 (effective w d 1 wd32 mean (fx- d 1) nil))
+         (g2 (effective w d 2 wd32 mean (fx- d 1) nil)) (g3 (effective w d 3 wd32 mean (fx- d 1) nil))
+         (accs (list (new-acc g0 d 0) (new-acc g1 d 1) (new-acc g2 d 2) (new-acc g3 d 3)))
+         (a (ok (rt/rt-upload-f32 sess (f32-vec-from-list '(0.25 0.5 0.75 1.0)))))
+         (g (ok (rt/rt-upload-f32 sess (f32-vec-from-list (douts d (fx- (fx* 6 d) 1) nil)))))
+         (pair (ok (rt/rt-tbe-bwd-adagrad sess raw a g ro ix bo psw 3 2 d 0.1 0.001 wd mode nil))))
+    (exact! sess (cat "acc wd=" (str wd)) (cdr pair) accs)
+    (exact! sess (cat "updated weights wd=" (str wd)) (car pair)
+            (updated w d (list g0 g1 g2 g3) accs (fx- (fx* 4 d) 1) nil))))
+
+;; Pin local index bounds, offset order, shape overflow, and empty shapes.
+(def- bounds! (sess raw ro ix bo) (!io !fs !fs-ro !net !try)
+  (let* ((bad-i (ok (rt/rt-upload-i32 sess (i32-vec-from-list '(1 1 0 0 2 0)))))
+         (neg-i (ok (rt/rt-upload-i64 sess (i64-vec-from-list '(-1 1 0 0 1 0)))))
+         (back (ok (rt/rt-upload-i32 sess (i32-vec-from-list '(0 2 1 3 4 6 6)))))
+         (past (ok (rt/rt-upload-i64 sess (i64-vec-from-list '(0 2 2 3 4 6 7)))))
+         (bad-r (ok (rt/rt-upload-i64 sess (i64-vec-from-list '(0 3 2))))))
+    (rejected (rt/rt-tbe-fwd sess raw ro bad-i bo nil 3 2 1 0) "ERR_RANGE")
+    (rejected (rt/rt-tbe-fwd sess raw ro neg-i bo nil 3 2 1 0) "ERR_RANGE")
+    (rejected (rt/rt-tbe-fwd sess raw ro ix back nil 3 2 1 0) "ERR_RANGE")
+    (rejected (rt/rt-tbe-fwd sess raw ro ix past nil 3 2 1 0) "ERR_RANGE")
+    (rejected (rt/rt-tbe-fwd sess raw bad-r ix bo nil 3 2 1 0) "ERR_RANGE")
+    ;; Use the raw wire to exceed the host's tagged i64 range.
+    (let ((reply (ok (rt/rt-raw-rpc sess (cat "V1 69001 TBE_FWD " (str raw) " " (str ro) " "
+                                              (str ix) " " (str bo) " none 3 2 9223372036854775807 0")))))
+      (if (not (s/contains reply "ERR_RANGE")) (error (cat "overflow: " reply)) nil))
+    (rejected (rt/rt-tbe-fwd sess raw ro ix bo nil 3 2 -1 0) "ERR_INVALID_ARG")
+    (rejected (rt/rt-tbe-fwd sess raw ro ix bo nil 3 2 1 2) "ERR_PARSE")
+    (rejected (rt/rt-tbe-fwd sess raw ro ix bo nil 3 3 1 0) "ERR_RANGE")
+    (exact! sess "no bags" (ok (rt/rt-tbe-fwd sess raw ro ix bo nil 0 2 1 1)) nil)
+    (exact! sess "no tables" (ok (rt/rt-tbe-fwd sess raw ro ix bo nil 3 0 1 1)) nil)
+    (exact! sess "zero width" (ok (rt/rt-tbe-fwd sess raw ro ix bo nil 3 2 0 0)) nil)))
+
+;; Exercise the public runtime with mixed offset widths, duplicates and two
+;; independently packed formats. Out-of-place updates must preserve the input.
+(def- case! (sess d) (!io !fs !fs-ro !net !try)
+  (let* ((xs (weights (fx- (fx* 4 d) 1) d 15 nil)) (w (f32-vec-from-list xs))
+         (w8 (f32-vec-from-list (weights (fx- (fx* 4 d) 1) d 255 nil)))
+         (raw (ok (rt/rt-upload-f32 sess w))) (raw8 (ok (rt/rt-upload-f32 sess w8)))
+         (half (ok (rt/rt-upload-f16 sess xs))) (bf (ok (rt/rt-upload-bf16 sess xs)))
+         (ro (ok (rt/rt-upload-i64 sess (i64-vec-from-list '(0 2 4)))))
+         (ix (ok (rt/rt-upload-i32 sess (i32-vec-from-list '(1 1 0 0 1 0)))))
+         (bo (ok (rt/rt-upload-i64 sess (i64-vec-from-list '(0 2 2 3 4 6 6)))))
+         (psw (ok (rt/rt-upload-f32 sess (f32-vec-from-list '(2.0 -1.0 0.5 -2.0 1.0 3.0)))))
+         (q4 (ok (rt/rt-tbe-quant-pack sess raw 4 d 4))) (q8 (ok (rt/rt-tbe-quant-pack sess raw8 4 d 8))))
+    (backward! sess d w raw ro ix bo psw 0.0 0)
+    (backward! sess d w raw ro ix bo psw 0.01 0)
+    (backward! sess d w raw ro ix bo psw 0.01 1)
+    (exact! sess "source" raw xs)
+    (if (fx= d 1) (bounds! sess raw ro ix bo) nil)
+    (forward! sess d w w8 raw half bf q4 q8 ro ix bo nil 0)
+    (forward! sess d w w8 raw half bf q4 q8 ro ix bo nil 1)
+    (forward! sess d w w8 raw half bf q4 q8 ro ix bo psw 0)
+    (forward! sess d w w8 raw half bf q4 q8 ro ix bo psw 1)))
+
+;; Run an ABI build step without invoking a shell. Retain both diagnostic streams.
+(def- run! ((argv (list str))) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1) (error (cat (car argv) ": " (at r 1) (at r 2))))))
+
+;; Exercise the freestanding object directly, including NULLs that a well-formed
+;; daemon request cannot represent. No C fixture or checked-in generated header.
+(def- abi! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src "ext/ml/kernels/rt_tbe_cpu_leaves.aln")
+         (obj (sh/path-join tmp "leaf.o")) (hdr (sh/path-join tmp "leaf.h"))
+         (test (sh/path-join tmp "probe.o")) (exe (sh/path-join tmp "probe")))
+    ;; The runtime builder selects ELF or Mach-O for this host. Independently
+    ;; compile the second architecture to check the portable ABI declaration.
+    (run! (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                "--src" src "--quoted-def" "auto" "--visibility" "hidden" "--allow-fp-simd" "--out" obj
+                "--alien" "build/alien" "--verifier" "build/alien-ir-verify"))
+    (run! (list "build/alien" "--alien-s" "--allow-fp-simd" "--verify-ir" "--hidden" "--target"
+                (if (equal (s/trim (run! '("uname" "-m"))) "x86_64") "aarch64-none" "x86-64-none") "-O2"
+                "--file" src "--quoted-def" "xa-tbe-csr-src,xa-tbe-rows-src,xa-tbe-bwd-src,xa-tbe-quant-src"
+                "--out-obj" (sh/path-join tmp "cross.o") "--emit-header" hdr))
+    (run! (list "cc" "-x" "c" "-std=c11" "-fsyntax-only" hdr))
+    (run! (list "build/alien" "--lib-dir" "lib" "-O2" "--file" "tests/ml/fixtures/m69_tbe_abi.aln" "--out-obj" test))
+    (run! (list "cc" test obj "-lm" "-o" exe))
+    (let ((out (run! (list exe))))
+      (if (s/contains out "M69_ABI_OK") nil (error "missing ABI success marker"))
+      ;; The probe can set MXCSR on x86-64 Linux, so there the DAZ and FTZ checks must have run.
+      (or (s/contains out "M69_DAZ_FTZ_OK") (not (equal (run! '("uname" "-sm")) "Linux x86_64\n"))
+          (error (cat "DAZ and FTZ checks did not run: " out))))))
+
+;; Whether a build with these flags sends wide rows to the 128-bit leaves.
+(def- leaf-rows? ((flags (list str))) -> bool (!exec)
+  (s/contains (run! (append (list "cc" "-std=c11" "-O2" "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                                  "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES")
+                            (append flags (list "-dM" "-E" "ext/ml/rt_tbe_ops.h"))))
+              "#define RT_TBE_LEAVES 1"))
+
+;; Require the row leaves, or their absence, in a build with these flags.
+(def- leaves! ((want bool) (label str) (flags (list str))) -> nil (!exec)
+  (if (equal (leaf-rows? flags) want) nil (error (cat label (if want " without" " with") " row leaves"))))
+
+;; The flags the Makefile passes to the runtime compiler for this ML_RT_CFLAGS.
+(def- make-flags ((tmp str) (cflags str)) -> (list str) (!fs !exec)
+  (let ((mk (sh/path-join tmp "flags.mk")))
+    (write-file mk "m69-flags:\n\t@: $(info $(ML_RT_FLAGS))\n")
+    (s/split-ws (run! (list "make" "--no-print-directory" "-f" "Makefile" "-f" mk (cat "ML_RT_CFLAGS=" cflags) "m69-flags")))))
+
+;; Builds whose C row loops the compiler vectorizes must keep them: AVX2 and wider, and
+;; GCC -O3, which shows as RT_TBE_VECTOR_LOOPS, SSE3 or AArch64. The rest use the leaves.
+(def- gating! ((tmp str)) -> any (!io !fs !exec)
+  (let ((clang (s/contains (run! '("cc" "-dM" "-E" "-x" "c" "/dev/null")) "#define __clang__ ")))
+    (if (equal (s/trim (run! '("uname" "-m"))) "x86_64")
+      (progn
+        (leaves! t "portable build" (list "-march=x86-64"))
+        (leaves! clang "RT_TBE_VECTOR_LOOPS build" (list "-march=x86-64" "-DRT_TBE_VECTOR_LOOPS"))
+        (leaves! clang "SSE3 build" (list "-march=x86-64-v2"))
+        (leaves! nil "AVX2 build" (list "-march=x86-64-v3"))
+        (leaves! nil "AVX-512 build" (list "-march=x86-64-v4"))
+        (leaves! t "make -O2 build" (make-flags tmp "-O2 -march=x86-64"))
+        (leaves! clang "make -O3 build" (make-flags tmp "-O3 -march=x86-64")))
+      (leaves! clang "AArch64 build" nil))))
+
+;; Widths on both sides of every vector block and leaf threshold.
+(def- cases! (sess ds) (!io !fs !fs-ro !net !try)
+  (if (null ds) nil (progn (case! sess (car ds)) (cases! sess (cdr ds)))))
+
+;; Check the linked daemon, always tearing it down even when an assertion fails.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (sh/with-temp-dir "m69-tbe" (lambda ((tmp str)) (gating! tmp) (abi! tmp)))
+  (let* ((path (or (sh/getenv "ALIEN_ML_RT_BIN") (ok (rt/rt-build-daemon "." nil))))
+         (sess (ok (rt/rt-start path "cpu")))
+         (r (xa-try (lambda () (cases! sess '(1 3 8 15 16 17 31 32 64 129 257))))))
+    (rt/rt-stop sess)
+    (if (not (eq (at r 0) 'ok)) (error (str (at r 1))) nil)
+    (print "M69_TBE_ALIENS_PASSED") 0))
