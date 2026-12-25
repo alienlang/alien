@@ -64,7 +64,7 @@ typedef struct {
     bool fp8, failed;
 } RsEngine;
 
-/* Freestanding Typed Alien-S arena planner, PRNG, BF16 RNE, and state validators (rt_recsys_e2e_leaves.aln). */
+/* Regular Alien PRNG (rt_recsys_math_leaves.aln); arena, BF16 and state checks in rt_recsys_e2e_leaves.aln. */
 extern int64_t rs_as_random(int64_t x);
 extern int64_t rs_as_bf16(int64_t bits);
 extern int64_t rs_as_plan(const uint8_t *cw, int64_t cw_len, uint8_t *plan, int64_t plen);

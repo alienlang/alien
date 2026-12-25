@@ -1,14 +1,8 @@
-;;; ext/ml/rt_recsys_e2e_leaves.aln -- Freestanding Typed Alien-S leaves for alien-recsys-e2e:
-;;;   1. SHA-256 (FIPS 180-4) and canonical JSON string escaping for ALNCKPT v1 checkpoints
-;;;   2. Strict JSON key / number / uint / GPU-list parsers for RecSys config overrides
-;;;   3. ALDW binary shard header validator, CSR/label/weight verifier, and sample unpacker
-;;;   4. Synthetic batch generator and BF16/state validators (IEEE-754 binary64 task metrics and
-;;;      strict worst-case O(N) Bentley-McIlroy + BFPRT telemetry live in ext/ml/kernels/rt_recsys_math_leaves.aln)
-;;; Compiled via `build/alien --target x86-64-none` (or `aarch64-none`) `--quoted-def xa-rs-e2e-leaves-src`
-;;; `--trap-mode inline --verify-ir` and gated by `build/alien-ir-verify --strict-unpriv`.
+;;; Checked byte-slice leaves for ALNCKPT v1, ALDW, model state and CUDA layout.
+;;; Configuration, synthetic generation and telemetry use regular Alien in rt_recsys_math_leaves.aln.
 
-;; Returns the Typed Alien-S module forms for RecSys E2E checkpointing, config parsing, and ALDW shards.
-(def xa-rs-e2e-leaves-src ()
+;; Checkpoint hash state and round constants.
+(def xa-rs-sha-state ()
   '(
     ;; RsCkSha (104 B): h[0..7] (32 B), bytes (8 B), block[64] (64 B).
     (struct-layout RsShaS
@@ -70,6 +64,11 @@
       (put-u32! wbuf 504 3204031479) (put-u32! wbuf 508 3329325298)
       (return 1))
 
+   ))
+
+;; Finish buffered input across checkpoint updates.
+(def xa-rs-sha-buffer ()
+  '(
     ;; Compresses one 64-byte block from st[40..104) using wbuf[0..256)=W[64] and wbuf[256..512)=K[64].
     (def rs_as_sha_compress_st ((st (slice u8 mut)) (wbuf (slice u8 mut))) -> i64
       (if (or (< (len st) 104) (< (len wbuf) 512)) (return 0))
@@ -122,6 +121,11 @@
         (field-put! RsShaS h7 st 0 (bit-and (+ (field-get RsShaS h7 st 0) h) 4294967295)))
       (return 1))
 
+   ))
+
+;; Process full blocks directly from tensor storage.
+(def xa-rs-sha-blocks ()
+  '(
     ;; Compresses all full 64-byte blocks starting at byte offset wbuf[0..8) in blk[0..len) (6 ABI words).
     ;; Proves boff <= len(blk) - 64 so all 8 block loads emit zero bounds checks, eliminates the 0xffffffff
     ;; mask constant spill via (shl x 32) | (shr (shl x 32) 32), and statically unrolls 8 rounds per loop
@@ -251,6 +255,11 @@
             (set! boff (+ boff 64)))
         (return boff)))
 
+   ))
+
+;; Incremental checkpoint digest over the manifest and tensors.
+(def xa-rs-sha-stream ()
+  '(
     ;; Streams data[0..len) into RsCkSha state (104 B) using caller-provided 512-byte wbuf scratch.
     (def rs_as_sha_add ((st (slice u8 mut)) (wbuf (slice u8 mut)) (data (slice u8))) -> i64
       (if (or (< (len st) 104) (< (len wbuf) 512)) (return 0))
@@ -329,56 +338,11 @@
             (set! i (+ i 1)))))
       (return 1))
 
-    ;; Escapes an ASCII string as a canonical JSON string? Superseded by ext/ml/kernels/rt_ckpt_e2e_leaves.aln.
+   ))
 
-    ;; Parses an unsigned 32-bit decimal integer starting at buf[pos..len).
-    ;; Writes value to out_u64[0..8) and returns new offset (> pos), or -1 on error / u32 overflow.
-    (def rs_as_cfg_uint ((buf (slice u8)) (pos i64) (out_u64 (slice u8 mut))) -> i64
-      (let ((n i64 (len buf)))
-        (if (or (< (len out_u64) 8) (or (< pos 0) (>= pos n))) (return -1))
-        (let ((c0 i64 (at buf pos)))
-          (if (or (< c0 48) (> c0 57)) (return -1)))
-        (let ((val i64 0)
-              (i i64 pos))
-          (while (< i n)
-            (let ((c i64 (at buf i)))
-              (if (or (< c 48) (> c 57)) (break))
-              (set! val (+ (* val 10) (- c 48)))
-              (if (u> val 4294967295) (return -1))
-              (set! i (+ i 1))))
-          (put-u64! out_u64 0 val)
-          (return i))))
-
-    ;; Parses comma-separated unique u32 GPU IDs from buf[0..len) into out_ids[0..128) (max 32 u32s).
-    ;; Returns gpu_count (1..32) on success, or -1 on syntax/overflow/duplicate error.
-    (def rs_as_cfg_gpus ((buf (slice u8)) (out_ids (slice u8 mut))) -> i64
-      (let ((n i64 (len buf))
-            (pos i64 0)
-            (cnt i64 0))
-        (if (or (< (len out_ids) 128) (= n 0)) (return -1))
-        (while (< pos n)
-          (if (= cnt 32) (return -1))
-          (let ((c0 i64 (at buf pos)))
-            (if (or (< c0 48) (> c0 57)) (return -1)))
-          (let ((val i64 0))
-            (while (< pos n)
-              (let ((c i64 (at buf pos)))
-                (if (or (< c 48) (> c 57)) (break))
-                (set! val (+ (* val 10) (- c 48)))
-                (if (u> val 4294967295) (return -1))
-                (set! pos (+ pos 1))))
-            (let ((j i64 0))
-              (while (< j cnt)
-                (if (= (load-u32 out_ids (shl j 2)) val) (return -1))
-                (set! j (+ j 1))))
-            (put-u32! out_ids (shl cnt 2) val)
-            (set! cnt (+ cnt 1)))
-          (if (= pos n) (return cnt))
-          (if (!= (at buf pos) 44) (return -1))
-          (set! pos (+ pos 1))
-          (if (= pos n) (return -1)))
-        (return -1)))
-
+;; ALDW header, body and sparse ID checks at the ring boundary.
+(def xa-rs-shard ()
+  '(
     ;; Validates an ALDW 120-byte shard header h[0..120) against params[0..48) =
     ;; [batch, dense, tables, rem_file_bytes] (4 x u64) and writes out_meta[0..80) =
     ;; [frame, nids, ow, off0..off6] (10 x u64). Returns 1 if valid, else 0.
@@ -515,13 +479,12 @@
             (set! prev nxt))
           (set! i (+ i 1)))
         (return 1)))
-    ;; Pure integer hash PRNG matching rs_random(uint32_t x).
-    (def rs_as_random ((x i64)) -> i64
-      (let ((v i64 (bit-and x 4294967295)))
-        (set! v (bit-and (* (bit-xor v (shr v 16)) 2146121005) 4294967295))
-        (set! v (bit-and (* (bit-xor v (shr v 15)) 2221713035) 4294967295))
-        (return (bit-and (bit-xor v (shr v 16)) 4294967295))))
 
+   ))
+
+;; Raw BF16 and binary32 device-state checks.
+(def xa-rs-state ()
+  '(
     ;; Pure IEEE-754 binary32-bits -> BF16 RNE conversion (NaN -> 0x7fff).
     (def rs_as_bf16 ((bits i64)) -> i64
       (let ((u i64 (bit-and bits 4294967295)))
@@ -575,6 +538,11 @@
           (set! i (+ i 1)))
         (return 1)))
 
+   ))
+
+;; GPU workspace and pinned input layout.
+(def xa-rs-layout ()
+  '(
     ;; Helper: rs_count(x, y) -> x*y if in [1, UINT32_MAX - 128], else -1.
     (def rs_as_cnt ((x i64) (y i64)) -> i64
       (if (!= (umulh x y) 0) (return -1))
@@ -715,6 +683,11 @@
                   (put-u64! p 520 (call-leaf rs_as_res p ma))
                   (put-u64! p 528 (call-leaf rs_as_res p mw))))))))
       (return 1))
+   ))
+
+;; Self-test data for ALDW and checkpoint integrity.
+(def xa-rs-fixtures ()
+  '(
     ;; Builds one of the 13 ALDW self-test frames (tc in 0..12) into buf[0..264).
     ;; Returns the emitted frame byte count (end) on success, or -1 on invalid buffer/tc.
     (def rs_as_shard_build_test_frame ((tc i64) (buf (slice u8 mut))) -> i64
@@ -785,175 +758,12 @@
                          (= (load-u64 out32 24) -5974868289610903372))))
         (return 1))
       (return 0))
-    ;; Exact unsigned 64-bit integer division a / b (returns 0 if b == 0).
-    (def rs_as_udiv64 ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (q i64 0)
-             (r i64 a)
-             (i i64 (+ sh 1)))
-        (while (> i 0)
-          (set! q (shl q 1))
-          (if (u>= r d)
-            (progn
-              (set! r (- r d))
-              (set! q (bit-or q 1))))
-          (set! d (shr d 1))
-          (set! i (- i 1)))
-        (return q)))
 
-    ;; Exact IEEE-754 binary32 RNE multiply for two non-negative normal f32 bit patterns.
-    (def rs_as_f32_mul_pos ((a i64) (b i64)) -> i64
-      (if (or (= a 0) (= b 0)) (return 0))
-      (let* ((ea i64 (bit-and (shr a 23) 255))
-             (eb i64 (bit-and (shr b 23) 255))
-             (ma i64 (bit-or (bit-and a 8388607) 8388608))
-             (mb i64 (bit-or (bit-and b 8388607) 8388608))
-             (p i64 (* ma mb))
-             (exp i64 (- (+ ea eb) 127))
-             (q i64 0)
-             (guard i64 0)
-             (sticky i64 0))
-        (if (>= p 140737488355328)
-          (progn
-            (set! q (shr p 24))
-            (set! guard (bit-and (shr p 23) 1))
-            (set! sticky (if (!= (bit-and p 8388607) 0) 1 0))
-            (set! exp (+ exp 1)))
-          (progn
-            (set! q (shr p 23))
-            (set! guard (bit-and (shr p 22) 1))
-            (set! sticky (if (!= (bit-and p 4194303) 0) 1 0))))
-        (if (and (!= guard 0) (or (!= sticky 0) (!= (bit-and q 1) 0)))
-          (progn
-            (set! q (+ q 1))
-            (if (= q 16777216)
-              (progn (set! q 8388608) (set! exp (+ exp 1))))))
-        (return (bit-or (shl exp 23) (bit-and q 8388607)))))
+   ))
 
-    ;; Exact IEEE-754 binary32 RNE add for two non-negative normal f32 bit patterns.
-    (def rs_as_f32_add_pos ((a0 i64) (b0 i64)) -> i64
-      (if (= a0 0) (return b0))
-      (if (= b0 0) (return a0))
-      (let ((a i64 (if (u< a0 b0) b0 a0))
-            (b i64 (if (u< a0 b0) a0 b0)))
-        (let* ((ea i64 (bit-and (shr a 23) 255))
-               (eb i64 (bit-and (shr b 23) 255))
-               (diff i64 (- ea eb)))
-          (if (> diff 25) (return a))
-          (let* ((ma3 i64 (shl (bit-or (bit-and a 8388607) 8388608) 3))
-                 (mb0 i64 (shl (bit-or (bit-and b 8388607) 8388608) 3))
-                 (st0 i64 (if (and (> diff 0) (!= (bit-and mb0 (- (shl 1 diff) 1)) 0)) 1 0))
-                 (mb3 i64 (bit-or (shr mb0 diff) st0))
-                 (s i64 (+ ma3 mb3))
-                 (exp i64 ea))
-            (if (>= s 134217728)
-              (progn
-                (set! s (bit-or (shr s 1) (bit-and s 1)))
-                (set! exp (+ exp 1))))
-            (let ((q i64 (shr s 3))
-                  (rem i64 (bit-and s 7)))
-              (if (or (> rem 4) (and (= rem 4) (!= (bit-and q 1) 0)))
-                (progn
-                  (set! q (+ q 1))
-                  (if (= q 16777216)
-                    (progn (set! q 8388608) (set! exp (+ exp 1))))))
-              (return (bit-or (shl exp 23) (bit-and q 8388607))))))))
-
-    ;; Converts 24-bit unsigned integer u to exact IEEE-754 f32 bits for (float)u * 2^-22 (= 4 * uniform).
-    (def rs_as_u24_to_f32_4u ((u24 i64)) -> i64
-      (let ((u i64 (bit-and u24 16777215)))
-        (if (= u 0) (return 0))
-        (let* ((k i64 (- 63 (clz u)))
-               (exp i64 (+ 105 k))
-               (frac i64 (bit-and (shl u (- 23 k)) 8388607)))
-          (return (bit-or (shl exp 23) frac)))))
-
-    ;; Maps class index c in 0..6 to exact IEEE-754 binary32 bits for (float)c.
-    (def rs_as_cls7_f32 ((c i64)) -> i64
-      (if (= c 0) (return 0))
-      (if (= c 1) (return 1065353216))
-      (if (= c 2) (return 1073741824))
-      (if (= c 3) (return 1077936128))
-      (if (= c 4) (return 1082130432))
-      (if (= c 5) (return 1084227584))
-      (return 1086324736))
-
-    ;; Maps exact IEEE-754 binary32 class bits in {0.0..6.0} to integer 0..6, or -1 if invalid.
-    (def rs_as_f32_cls7_idx ((u i64)) -> i64
-      (if (= (bit-and u 2147483647) 0) (return 0))
-      (if (= u 1065353216) (return 1))
-      (if (= u 1073741824) (return 2))
-      (if (= u 1077936128) (return 3))
-      (if (= u 1082130432) (return 4))
-      (if (= u 1084227584) (return 5))
-      (if (= u 1086324736) (return 6))
-      (return -1))
-
-    ;; Fills one ring slot buffer with deterministic synthetic RecSys batch data (bit-exact vs C).
-    ;; params[0..80) = [seed0, gpu_count, step, rank, batch, dense, ids_count, id_off, lbl_off, wgt_off] (10 x u64).
-    (def rs_as_synthetic ((buf (slice u8 mut)) (params (slice u8))) -> i64
-      (if (< (len params) 80) (return 0))
-      (let* ((seed0 i64 (load-u64 params 0))
-             (ngpu i64 (load-u64 params 8))
-             (step i64 (load-u64 params 16))
-             (rank i64 (load-u64 params 24))
-             (batch i64 (load-u64 params 32))
-             (dense i64 (load-u64 params 40))
-             (nids i64 (load-u64 params 48))
-             (ido i64 (load-u64 params 56))
-             (lbl i64 (load-u64 params 64))
-             (wgt i64 (load-u64 params 72))
-             (blen i64 (len buf)))
-        (if (or (= dense 0) (or (!= (umulh batch dense) 0) (!= (umulh (* batch dense) 4) 0))) (return 0))
-        (let* ((x_bytes i64 (shl (* batch dense) 2))
-               (id_bytes i64 (shl nids 3))
-               (t_bytes i64 (* batch 12)))
-          (if (or (!= (umulh nids 8) 0) (!= (umulh batch 12) 0)) (return 0))
-          (if (or (u> x_bytes blen)
-                  (or (u> ido blen) (or (u> id_bytes (- blen ido))
-                  (or (u> lbl blen) (or (u> t_bytes (- blen lbl))
-                  (or (u> wgt blen) (u> t_bytes (- blen wgt))))))))
-            (return 0))
-          (let ((seed i64 (call-leaf rs_as_random (bit-and (+ (+ seed0 (* step ngpu)) rank) 4294967295)))
-                (i i64 0))
-            (while (< i batch)
-              (let ((d i64 0)
-                    (row_off i64 (shl (* i dense) 2))
-                    (score i64 0))
-                (while (< d dense)
-                  (let* ((rv i64 (call-leaf rs_as_random seed))
-                         (xb i64 (call-leaf rs_as_u24_to_f32_4u (shr rv 8))))
-                    (set! seed (bit-and (+ seed 1) 4294967295))
-                    (put-u32! buf (+ row_off (shl d 2)) xb)
-                    (if (= d 0) (set! score xb)))
-                  (set! d (+ d 1)))
-                (let* ((y0 i64 (if (u> score 1073741824) 1065353216 0))
-                       (p02 i64 (call-leaf rs_as_f32_mul_pos 1045220557 score))
-                       (y1 i64 (call-leaf rs_as_f32_add_pos 1036831949 p02))
-                       (rc i64 (call-leaf rs_as_random seed))
-                       (q7 i64 (umulh rc 2635249153387078803))
-                       (cls i64 (- rc (* q7 7)))
-                       (y2 i64 (call-leaf rs_as_cls7_f32 cls))
-                       (yo i64 (+ lbl (* i 12)))
-                       (wo i64 (+ wgt (* i 12))))
-                  (set! seed (bit-and (+ seed 1) 4294967295))
-                  (put-u32! buf yo y0)
-                  (put-u32! buf (+ yo 4) y1)
-                  (put-u32! buf (+ yo 8) y2)
-                  (put-u32! buf wo 1065353216)
-                  (put-u32! buf (+ wo 4) 1065353216)
-                  (put-u32! buf (+ wo 8) 1065353216)))
-              (set! i (+ i 1)))
-            (let ((k i64 0))
-              (while (< k nids)
-                (let ((rid i64 (call-leaf rs_as_random seed)))
-                  (set! seed (bit-and (+ seed 1) 4294967295))
-                  (put-u64! buf (+ ido (shl k 3)) rid))
-                (set! k (+ k 1))))
-            (return 1)))))
-
+;; Model-dependent embedding name used as a checkpoint key.
+(def xa-rs-embedding ()
+  '(
     ;; Formats unsigned 64-bit integer as decimal ASCII into dst[pos..len); returns new pos or -1.
     (def rs_as_put_u64_dec ((v i64) (dst (slice u8 mut)) (pos i64)) -> i64
       (let ((dn i64 (len dst)))
@@ -1023,3 +833,8 @@
           (put! dst (+ p 4) 103) (put! dst (+ p 5) 104) (put! dst (+ p 6) 116) (put! dst (+ p 7) 0)
           (return (+ p 7)))))
    ))
+
+;; The same quoted entry is built by the executable and both ABI harnesses.
+(def xa-rs-e2e-leaves-src ()
+  (append (xa-rs-sha-state) (xa-rs-sha-buffer) (xa-rs-sha-blocks) (xa-rs-sha-stream)
+          (xa-rs-shard) (xa-rs-state) (xa-rs-layout) (xa-rs-fixtures) (xa-rs-embedding)))

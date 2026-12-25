@@ -2120,7 +2120,7 @@ $(ML_OPS_PLAN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_ops_plan_leaves.aln build/alien
 
 # Freestanding Typed Alien-S Wave C7B target-scoped leaves:
 #   - rt_c7b_interact_leaves.o (2 hidden c7b_interact_* globals -> alien-ml-rt / libalien_ml_rt.so only)
-#   - rt_c7b_recsys_e2e_leaves.o (8 hidden c7b_rs_* globals -> alien-recsys-e2e only)
+#   - rt_c7b_recsys_e2e_leaves.o (5 CUDA/ABI exports; the other 3 are in rt_recsys_math_leaves.o)
 $(ML_C7B_INTERACT_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c7b_interact_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 $(ML_C7B_RECSYS_LEAVES_O): $(ML_RT_DIR)/kernels/rt_c7b_recsys_e2e_leaves.aln $(ML_FS_LEAF_DEPS)
