@@ -13,6 +13,8 @@
   (import os.sys :as y)
   (import os.ref :as r)
   (import os.ref_life :as life)
+  (import os.ref_ipc :as ipc)
+  (import os.ref_index :as ci)
   (import os.vfs :as vfs)
   (import os.ui_access :as ui)
   (import os.ui_profiles :as uip)
@@ -505,11 +507,88 @@
     (and (fx> (len fast-cid) 0) (mapp caps)
          (let ((c (get caps fast-cid)))
            (and (mapp c) (let ((o (get c "obj"))) (or (eq o chan-obj) (equal o chan-obj)))))))
-  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj` via `life/ref-trap` (no extra imports).
+  ;; ---- Kernel ops of DRAIN_SLOT ----
+  ;; `life/ref-trap` picks its handler from an op name at run time, so one call links the handlers of all 30 ops
+  ;; (17 KB gzipped in the full Wasm32 profile). Draining and recycling a slot use five fixed ops, which enter the
+  ;; kernel transitions directly behind the gates of `ref-trap`: live principal, then framed_ro. The states and
+  ;; errors equal those of `ref-trap`; test_browser_w10k_full.aln replays both and compares whole kernel states.
+  ;; "" when `p` is a live principal of the booted kernel `kst`, else the `ref-trap` error.
+  (def- trap-err ((kst (map str any)) (p y/Principal)) -> str
+    (if (has kst "boot_id") (r/ref-principal-err kst p) (y/os-err "ERR_STATE" "kernel not booted")))
+  ;; `ipc_recv` (`recv?`) or `mem_unmap` on slot or handle `arg`: `#(kst' ok payload)`. Both are refused under framed_ro.
+  (def- trap-ipc ((kst (map str any)) (p y/Principal) (recv? bool) (arg str)) -> (vec any)
+    (cond ((or (not (equal (trap-err kst p) "")) (get kst "ro")) (vec kst nil nil))
+          (recv? (ipc/ipc-recv kst p (vec arg)))
+          (t (ipc/ipc-unmap kst p (vec arg)))))
+  ;; `trap-err` for a lifecycle op on pool slot `slot` (never `kernel` or `init`), which must exist.
+  (def- slot-op-err ((kst (map str any)) (p y/Principal) (slot str)) -> str
+    (let ((e (trap-err kst p)))
+      (if (and (equal e "") (null (r/ref-dom kst slot))) (y/os-err "ERR_ARG" (cat "unknown domain " slot)) e)))
+  ;; Store crashed or failed record `d`, reclaim its frames, queues and reservations, and drop its egress cap and state.
+  (def- slot-cleanup ((kst (map str any)) (d (map str any))) -> (map str any)
+    (let* ((dom (get d "name"))
+           (k0 (ipc/ipc-crash-cleanup (ci/set-domain kst d) dom))
+           (ecaps (get-or k0 "egress_caps" nil))
+           (dsm (get-or k0 "dom_states" nil))
+           (k1 (if (and (mapp ecaps) (has ecaps dom)) (life/ref-egress-revoke k0 dom) k0)))
+      (if (and (mapp dsm) (has dsm dom)) (put k1 "dom_states" (del dsm dom)) k1)))
+  ;; Move `d` to FAILED for `why` (the caller checked effect room).
+  (def- slot-to-failed ((kst (map str any)) (d (map str any)) (why str)) -> (map str any)
+    (let ((dom (get d "name")))
+      (r/ref-audit (r/ref-push-effect (slot-cleanup kst (put d "state" "FAILED")) "fail_domain"
+                                      (list "dom" dom "reason" why))
+                   (cat (cat (cat (cat "FAILED: " dom) " (") why) ")"))))
+  ;; `domain_begin_crash slot`: RUNNING -> QUIESCING at the next generation, or FAILED: `#(kst' ok error)`.
+  (def- slot-crash ((kst (map str any)) (p y/Principal) (slot str)) -> (vec any)
+    (let ((e (slot-op-err kst p slot)))
+      (if (not (equal e "")) (vec kst nil e)
+        (let ((d (r/ref-dom kst slot)))
+          (if (not (or (r/ref-operator-p p) (equal (get d "sup") (y/principal-dom p))))
+            (y/os-fail kst "ERR_PERM" "only operators or the supervisor may crash a domain")
+            (let ((dom (get d "name")) (s (get d "state")) (ng (y/os-ctr-next (get d "gen"))))
+              (cond ((equal s "FAILED") (y/os-fail kst "ERR_STATE" (cat dom " already FAILED")))
+                    ((not (r/ref-effect-room-p kst 1)) (y/os-fail kst "ERR_LIMIT" "effect queue full"))
+                    ((not (equal s "RUNNING")) (y/os-ok (slot-to-failed kst d "crash during recovery") nil))
+                    ((fx< ng 0) (y/os-ok (slot-to-failed kst d "generation exhausted") nil))
+                    (t (y/os-ok
+                         (r/ref-audit
+                           (r/ref-push-effect (slot-cleanup kst (put (put d "state" "QUIESCING") "gen" ng))
+                                              "crash_domain" (list "dom" dom "gen" ng))
+                           (cat (cat (cat "CRASH: " dom) " -> QUIESCING gen ") (str ng)))
+                         nil)))))))))
+  ;; `domain_begin_recovery slot` as init: QUIESCING -> RECOVERING with default caps minted again, or FAILED once the
+  ;; restart budget is spent. nil when the op is refused.
+  (def- slot-recover ((kst (map str any)) (pi y/Principal) (slot str)) -> (? (map str any))
+    (let ((d (if (equal (slot-op-err kst pi slot) "") (r/ref-dom kst slot) nil)))
+      (cond ((or (null d) (not (equal (get d "state") "QUIESCING"))) nil)
+            ((fx>= (get d "restarts") (get kst "restart_budget"))
+             (if (r/ref-effect-room-p kst 1) (slot-to-failed kst d "restart budget exhausted") nil))
+            (t (let* ((dom (get d "name"))
+                      (k1 (r/ref-mint-defaults (ci/set-domain kst (put d "state" "RECOVERING")) (get kst "dcaps") 0 dom)))
+                 (if (null k1) nil (r/ref-audit k1 (cat (cat "RECOVERING: " dom) " hydrated"))))))))
+  ;; `domain_finish_respawn slot` as init: RECOVERING -> RUNNING, or FAILED at the restart ceiling: `#(kst' ok error)`.
+  (def- slot-respawn ((kst (map str any)) (pi y/Principal) (slot str)) -> (vec any)
+    (let ((e (slot-op-err kst pi slot)))
+      (if (not (equal e ""))
+        (vec kst nil e)
+        (let* ((d (r/ref-dom kst slot))
+               (s (get d "state")))
+          (cond ((not (equal s "RECOVERING"))
+                 (y/os-fail kst "ERR_STATE" (cat (cat (cat slot " is ") s) ", expected RECOVERING")))
+                ((not (r/ref-effect-room-p kst 1)) (y/os-fail kst "ERR_LIMIT" "effect queue full"))
+                (t (let ((dom (get d "name")) (nr (y/os-ctr-next (get d "restarts"))))
+                     (if (fx< nr 0) (y/os-ok (slot-to-failed kst d "restart counter exhausted") nil)
+                       (y/os-ok
+                         (r/ref-audit
+                           (r/ref-push-effect (ci/set-domain kst (put (put d "state" "RUNNING") "restarts" nr))
+                                              "respawn_domain" (list "dom" dom "gen" (get d "gen")))
+                           (cat (cat (cat "RESPAWN: " dom) " restart #") (str nr)))
+                         nil)))))))))
+  ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`.
   ;; Returns `(values next-kst chan-empty?)` and skips post-unmap queue re-lookup when `qlen == 1`.
   (def- drain-chan-slot-p ((kst (map str any)) (p y/Principal) (svc-dom str) (chan-obj str) (guard i64)
                            (slot str) (qlen i64) (allow-fb? bool)) -> (values (map str any) bool)
-    (let ((tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+    (let ((tr (trap-ipc kst p t slot)))
       (cond
         ((not (at tr 1))
          (if (not allow-fb?)
@@ -523,7 +602,7 @@
          (let* ((kst1 (at tr 0))
                 (h0 (at tr 2))
                 (h (if (stringp h0) h0 (str h0)))
-                (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
+                (tr2 (trap-ipc kst1 p nil h))
                 (kst2 (if (at tr2 1) (at tr2 0) kst1)))
            (if (fx= qlen 1)
              (values kst2 t)
@@ -658,10 +737,9 @@
         ((and (fx> (len ret0) 0) (has ret0 slot)) (values 1 bs "slot already retired (FAILED)"))
         (t
          (let* ((k0 (browserosstate-kst bs))
-                (sarg (vec slot))
                 (pc (r/ref-principal-of k0 "chrome"))
                 (bid (y/principal-boot-id pc))
-                (tr1 (life/ref-trap k0 pc "domain_begin_crash" sarg)))
+                (tr1 (slot-crash k0 pc slot)))
            (if (not (at tr1 1))
              (values 2 bs (str (at tr1 2)))
              (let* ((k-cr (at tr1 0))
@@ -677,18 +755,17 @@
                           (pols0 (browserosstate-policies bs))
                           (pols1 (if (and (fx> (len pols0) 0) (has pols0 slot)) (del pols0 slot) pols0))
                           (pi (y/make-principal bid "init" (get (get doms1 "init") "gen")))
-                          (tr2 (life/ref-trap k1 pi "domain_begin_recovery" sarg)))
-                     (if (not (at tr2 1))
+                          (kr (slot-recover k1 pi slot)))
+                     (if (null kr)
                        ;; Slot entered terminal FAILED: preserve drained + retired BrowserOsState cleanly!
                        (values 1 (make-browserosstate k1 pols1 inf1
                                    (put ret0 slot t) (browserosstate-next-nav-id bs)
                                    (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
                                    (browserosstate-clip-grants bs) (browserosstate-storage-used bs))
                                "ERR_FAILED_RETIRED: slot entered FAILED and was permanently retired")
-                       (let* ((k2 (at tr2 0))
-                              (tr3 (life/ref-trap k2 pi "domain_finish_respawn" sarg)))
+                       (let ((tr3 (slot-respawn kr pi slot)))
                          (if (not (at tr3 1))
-                           (values 1 (make-browserosstate k2 pols1 inf1
+                           (values 1 (make-browserosstate kr pols1 inf1
                                        (put ret0 slot t) (browserosstate-next-nav-id bs)
                                        (browserosstate-next-gesture-id bs) (browserosstate-token-seed bs)
                                        (browserosstate-clip-grants bs) (browserosstate-storage-used bs))
