@@ -39,7 +39,9 @@ EL1/EL0 AArch64 capstone design see
     drops/retx, max `0` `tx_full`, `0` checksum mismatches across all 40 arms on W1/W8a and all 39
     non-Go arms on W4 with `go-4` W4 self-consistent on `&#34;` escaping: recycled pages zeroed
     dropped from `265,368 -> 38,040 KiB` W1 and `234,648 -> 7,320 KiB` W4, with 1-core peak RSS
-    `9.63 MiB` W1 and `9.02 MiB` W4). Balanced Wave 7 vs prior Wave 5B+6 (`39e30422d0`) sweep notes:
+    `9.63 MiB` W1 and `9.02 MiB` W4). Balanced Wave 7 vs prior Wave 5B+6
+    ([`51d0617508`](https://github.com/alienlang/alien/commit/51d0617508751b712957cf9080b16ed41d43ac20))
+    sweep notes:
     8-core W4 jumped to `272,210 req/s` (`aw-5v3q-spsc-8c`, `+48.4%` vs prior `183,410`; `1.12x`
     Linux `alienweb-8` `244,094`), and 8-core W1 reached `909,224 req/s` (`aw-2v6q-poll-8c`, `+27.0%`
     vs prior best 8c arm `aw-4v-poll-8c` `715,829`, `+56.7%` vs prior noisy `aw-2v6q-poll-8c`
@@ -81,7 +83,7 @@ EL1/EL0 AArch64 capstone design see
   shutdown, and error exits. Linux system calls live in
   [`uk_vmm_sys.aln`](../../../bench/alien_os/uk_web/uk_vmm_sys.aln), and the test suite pins their
   structure layouts and constants with `_Static_assert`. All pure VMM logic lives in [`uk_vmm_leaves.aln`](../../../bench/alien_os/uk_web/uk_vmm_leaves.aln)
-  (`2,439` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
+  (`2,449` LOC): CLI/IP parsing, guest memory layout (rejecting flat `nqueues < ncpu` while
   supporting ELF SPSC worker layouts), linear-time ELF64 validation (the full-read fallback copies
   `PT_LOAD` bytes from the already-validated image buffer so post-validation file swaps cannot reach
   guest RAM), 4-level W^X page tables, `vmm_plan_vhost_prepare`/`vmm_plan_vhost_start` ioctl plans,
@@ -110,6 +112,21 @@ EL1/EL0 AArch64 capstone design see
   ring writers while any ZC frame is in flight (even after an early ACK or ring wrap, arming
   `K-FL-ZCWAIT` / `K-H-ZCWAIT` so TX completion notifications stay active), and `conn_free` quarantines
   any closed slot with `K-CF-ZCINFL > 0` (`K-H-ZCNPEND`) until its final completion releases it.
+- **Host-matched `XCR0` and `TSC_AUX`:** with `--simd max`, `vmm_cpuid_scan` requests the `XCR0` components that KVM
+  advertises among SSE, AVX, AVX-512 (all three parts or none) and PKRU. When the host enables nothing else (AMX, for
+  example), guest and host `XCR0` match and KVM skips the `XSETBV` on each guest entry and exit. KVM still swaps `PKRU`
+  itself whenever the guest and host values differ. For a pinned vCPU, `vmm_sys_match_tsc_aux` also tries to set
+  `IA32_TSC_AUX` to the host CPU's value, which saves two `WRMSR` per userspace exit. That step is best-effort: a failure
+  is ignored, for example when KVM or the host does not expose the MSR. Under nested virtualization each skipped `XSETBV`
+  or `WRMSR` would have been a trap to the outer hypervisor.
+- **Link MTU:** the VMM reads the TAP's `IFLA_MTU` and stores it in `K-BP-LMTU` before `DRIVER_OK` completes. The guest
+  sends a payload longer than the MSS as one unsegmented frame only within `min(peer MSS, link MTU - 40)`, and only when
+  it ends the response (`tcp_one_frame`). Such frames count in `jumbo_tx`, GSO segments in `tso_segs`.
+  - **Smaller MTU further along the path:** the guest does not process ICMP "fragmentation needed". Instead, the first
+    retransmission timeout lowers the connection's unsegmented limit to its MSS (at most 1460), so a 1500-byte hop behind
+    a jumbo TAP costs a connection one timeout.
+  - **Minimum:** Linux allows TAP MTUs from 68, but the guest's smallest MSS is 88, so `uk_vmm` refuses a TAP MTU below
+    128 with an error before the guest can send. The guest itself treats a reported MTU below 128 as 1500.
 - **Unconditional RX kick invariant:** `ring_flush` publishes reposted RX buffers and kicks
   `K-M-NOTIFY 0` whenever `VIRTQ_USED_F_NO_NOTIFY` (used-ring flag bit 0) is clear, regardless of
   batch size (only shared-core `K-H-KICKMODE 1` defers kicks to the imminent `HLT` exit). This

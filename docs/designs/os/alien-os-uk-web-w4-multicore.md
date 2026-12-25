@@ -87,8 +87,9 @@ VMM change is kept; this lane's driver retried each boot up to 8 times.
   cheaper per exit than the userspace path) and let the L1 halt-poll window absorb short idle gaps.
 - A vhost worker shared across queues on one core (today vhost-net binds one worker per device fd) would let exit-free
   layouts give 5 to 6 of 8 cores to rendering.
-- A 64 KiB-MTU TAP link with a matching guest MSS and larger RX buffers would remove the per-request pure ACK, as Linux
-  loopback does.
+- A 64 KiB-MTU TAP link would remove the per-request pure ACK, as Linux loopback does (done in Wave 7R, see
+  [Implemented: Wave 7R](#implemented-wave-7r-cross-core-copies-link-mtu-and-cheaper-exits); it needs no larger RX
+  buffers, because the guest still advertises a 1460-byte MSS).
 
 ## Implemented: pure-Alien guest-RAM SPSC render workers
 
@@ -126,7 +127,8 @@ that own none, so most of the core budget renders HTML while only the I/O queues
   `w6/prefault-per-vcpu-partition` checks the full `1..8 x 1..8` per-vCPU prefault split, and production-linked
   `w6/spsc-stale-slot-and-ring-full` and `w6/multidev-fairness-and-bounded-chain` exercise `uk_alienweb.aln` +
   `uk_os.o` directly, all in [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln).
-- Historical 5-round Wave 5B+6 Genoa throughput (pinned to prior snapshot commit `39e30422d0` of
+- Historical 5-round Wave 5B+6 Genoa throughput (pinned to prior snapshot commit
+  [`51d0617508`](https://github.com/alienlang/alien/commit/51d0617508751b712957cf9080b16ed41d43ac20) of
   `bench/alien_os/uk_web/results.json`; pinned CPUs `0-47`, THP `madvise`, host loadavg
   `75.80 -> 56.36`; `0` checksum mismatches across all 40 arms on W1/W8a and all 39 non-Go arms on W4, with `go-4` W4
   verified round-to-round against its own digest because Go `html/template` encodes `"` as `&#34;` rather than
@@ -162,3 +164,87 @@ that own none, so most of the core budget renders HTML while only the I/O queues
     AlienWeb-on-AlienOS now leads Linux `alienweb` on W4 at 1 core (`73,555` vs `72,132`, `1.02x`) and 8 cores
     (`272,210` vs `244,094`, `1.12x`; both with overlapping IQRs under ~50% host load `101.30 -> 102.02`), while 2-core
     (`0.87x`) and 4-core (`0.80x`) W4 remain Active WIP.
+
+## Implemented: Wave 7R cross-core copies, link MTU and cheaper exits
+
+Wave 7R profiled the 4-core arms with `perf record` (guest samples symbolized through `uk_os.o` and `uk_alienweb.o`),
+`perf stat`, per-stage ring occupancy and the exit calibration. All numbers below are paired medians from interleaved
+rounds on the shared nested-KVM Genoa host (CPUs 0-47, load average 50 to 85), so compare ratios, not absolute rates.
+
+### Root causes
+
+- **W4: a 14 KB copy into lines another core still holds.** On `aw-1v3q-poll-4c` 42.6% of the vCPU's cycles were the
+  copy of the rendered page into the connection's TX ring. The vhost worker has just read those lines, so every vector
+  store waits for an ownership read. A two-thread microbenchmark puts the 14 KB copy at 2.6 to 3.1 us with AVX-512
+  stores and 0.6 to 0.7 us with `rep movsq`, which claims whole lines without reading them. Below 2 KiB both cost the
+  same, and on one shared core there is nothing to win.
+- **W4: one pure ACK per page.** With a 1500-byte MTU the client counts a page as ten segments and ACKs at once, so the
+  guest received 2.0 frames per request.
+- **Halt arms: extra traps on every exit.** The VMM gave the guest `XCR0 = 0xE7` while the host runs `0x2E7`, so KVM
+  executed `XSETBV` before each guest entry and after each exit. It also swapped `TSC_AUX` on each `KVM_RUN` from
+  userspace. Under nested virtualization each of those four instructions traps to the outer hypervisor.
+- **W1 and W8a at 4 cores: the vhost cores, not the guest.** Sampling the rings of `aw-1v3q-poll-4c` found on average 23
+  of 64 requests published for TX and not yet completed, while the vCPU was 28 to 43% idle. A worker that only transmits
+  saturates near 390,000 small responses per second (2.5 us each), 57% of it in the client's own `tcp_v4_rcv`, which
+  Linux loopback pays as well. More connections remove the gap: at 128 connections the same arm serves 1.26x of
+  `alienweb-4`.
+
+### Changes
+
+- `write-shared` in `uk_alienweb.aln` copies long bodies with `rep movsq` after checking the destination itself.
+- `tcp_one_frame` in `uk_guest_l3.aln` sends a page as one plain frame when the link carries it whole. The limit is
+  `min(peer MSS, link MTU - 40)`; the VMM reads the TAP's MTU and reports it in `K-BP-LMTU`, so a 1500-byte TAP behaves
+  as before. A frame that does not end the response, or that leaves a writer waiting for ring space, stays GSO at the
+  MSS: otherwise the client delays its ACK and a body longer than the TX ring stalls (60 ms instead of 17 ms for five
+  16 KB pages on one connection). After a retransmission timeout the connection falls back to GSO at the MSS, so a
+  1500-byte hop behind a jumbo TAP costs one timeout. `uk_vmm` refuses TAP MTUs below 128.
+- The benchmark sets both the TAP and the veth pair to MTU 65521 and removes the TAP's `fq_codel` qdisc, which `lo` and
+  `veth` never have. That qdisc cost the clients 0.4 us of kernel time per request.
+- The VMM requests the `XCR0` components KVM advertises among SSE, AVX, AVX-512 and PKRU, and tries to set a pinned
+  vCPU's `IA32_TSC_AUX` to the host CPU's value (best-effort: ignored when KVM or the host does not expose the MSR). On
+  this host the two `XCR0` values then match, which removes the `XSETBV` traps on entry and exit. KVM still swaps `PKRU`
+  when the guest and host values differ. A userspace exit fell from 17,356 to 12,538 TSC cycles and an in-kernel exit
+  from 12,284 to 10,815 (medians of nine boots).
+
+### Results against Wave 7O and Linux
+
+These rounds ran before the change was rebased. The baseline was Wave 7O before it landed as
+[`78a1c1873f`](https://github.com/alienlang/alien/commit/78a1c1873f3da30486d97598947eb37aefadc12c), on an older tree
+without the HTTP admission fix
+([`f0e99e5e5e`](https://github.com/alienlang/alien/commit/f0e99e5e5ecf1551921322bf0824610cdd9693cf)) and the Typed
+Alien-S VMM control flow
+([`99e61e29e6`](https://github.com/alienlang/alien/commit/99e61e29e6ad3fdbdf9454f3b62f7f7c57d5af9b)). Two five-round spot
+checks of the rebased change kept the gains:
+
+- Against main at [`3d8b4c5308`](https://github.com/alienlang/alien/commit/3d8b4c5308f9ce546edf21a7a0067ba1646be116) (load
+  average 45 to 51), before the timeout fallback and the TAP MTU check: W4 `aw-1v3q-poll-4c` +44.7% and `aw-2v-poll-4c`
+  +12.0% (5 of 5 rounds each), `aw-4v-halt-4c` W1 +9.0% (4 of 5) and W8a +8.3% (5 of 5).
+- Against main at [`ed2fdb4f4c`](https://github.com/alienlang/alien/commit/ed2fdb4f4c8bd9901b76e88c69c60ae8e334e5f1) (load
+  average 77 to 81), with both: W4 `aw-1v3q-poll-4c` +36.2% (5 of 5) and `aw-4v-halt-4c` +18.9% (4 of 5), W1
+  `aw-4v-halt-4c` +4.7% (4 of 5).
+
+The baseline ran with its own link settings (TAP at MTU 1500 with `fq_codel`). Ratios to Linux use the faster of
+`alienweb-N` and `alienweb-veth-N` at MTU 1500, by median rate; `alienweb-veth-N` at MTU 65521 was never faster than
+both by a significant margin.
+
+- **4 cores (24 rounds; 11 for `aw-4v-halt-4c` W4):**
+  - W4: `aw-2v-poll-4c` +13.7% (24 of 24 rounds), `aw-1v3q-poll-4c` +52.9% (24 of 24), `aw-4v-halt-4c` +3.8%. The best
+    arm goes from 0.94x to 1.10x of Linux.
+  - W1: `aw-4v-halt-4c` +6.9%, `aw-1v3q-poll-4c` unchanged. The best arm stays level with Linux (1.01x).
+  - W8a: `aw-4v-halt-4c` +8.2%, `aw-1v3q-poll-4c` +2.2% (not significant). The best arm still trails (0.97x, from
+    0.93x).
+- **8 cores (11 rounds, 24 for W8a):** W4 `aw-4v-poll-8c` +6.1% (1.13x), W1 `aw-2v6q-poll-8c` +4.4% (not significant,
+  1.06x), W8a `aw-2v6q-poll-8c` +2.3% (not significant, 1.04x; the baseline measured 1.00x).
+- **1 and 2 cores (11 rounds):** +6.2% and +4.2% on W1, +12.3% and +3.7% on W8a, +9.7% and +10.3% on W4.
+
+W1 and W8a at 4 cores remain Active WIP.
+
+### Tried and rejected
+
+- Separate vhost instances for RX and TX (one RX core, two TX cores): 8% slower on W8a.
+- Sending a response on the least loaded sibling TX queue of the vCPU: up to 7% slower at 4 cores, although a queueing
+  model predicted +5%.
+- `IFF_NAPI` on the TAP: 7% slower on W8a, no gain on W4.
+- Reading the first lines of a whole RX batch ahead: at most 0.03 us per request.
+- Publishing TX after every response, or after every four, instead of every two: 3% and 2 to 6% slower.
+- Transparent huge pages for all guest RAM, and shorter or longer scheduler slices: no significant change.

@@ -7,7 +7,8 @@
 
 (module uk_alienweb
   (export
-    uk-main finish-spsc-one spsc-engine-credit spsc-try-submit spsc-commit step-fl mv3-fl step-conn check-tmo-one worker-run-one try-local-w4-fast try-local-w4-fast-fn rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN)
+    uk-main finish-spsc-one spsc-engine-credit spsc-try-submit spsc-commit step-fl mv3-fl step-conn check-tmo-one worker-run-one try-local-w4-fast try-local-w4-fast-fn rdy-chain-commit rdy-chain-pop should-halt-p MAX-RDY-CHAIN
+    write-shared)
 
   (import web.types :as wt)
   (import web.router :as wr)
@@ -176,13 +177,24 @@
         (progn (aos-ring-flush qp (DEV-Q-LEN) mp (MMIO-STRIDE)) -1)
         (aos-rdy-pop-view-or-flush q-base q-len mp (MMIO-STRIDE) dev))))
 
+  ;; Copy all of `s` to the `room` guest-RAM bytes at `dst` that a vhost worker on another core reads next; returns the
+  ;; byte count, trapping when `s` is longer than `room` (as `ffi-write-bytes` does). That worker's cache still holds the
+  ;; lines from the previous response, so each store must first take the line back: vector stores wait for every such
+  ;; ownership read (2.6..3.1 us per 14 KB page across L3 domains on Zen 4, 40% of a W4 poll vCPU), while a long
+  ;; `rep movsq` claims whole lines without reading them (0.6..0.7 us). `ffi-write-bytes` copies with `rep movsq` when its
+  ;; capacity exceeds 2^28 bytes, so a long body passes that capacity after this function has checked `room` itself.
+  ;; Below 2 KiB both copies cost the same.
+  (def write-shared ((dst i64) (room i64) (s str)) -> i64 !ffi
+    (let ((n (len s)))
+      (ffi-write-bytes dst (if (and (fx>= n 2048) (fx<= n room)) 268435457 room) s)))
+
   ;; Write up to `cnt` bytes of `s[off..off+cnt)` into explicit connection `(qp, cid)`'s circular TX ring.
   (def- tx-write-once ((qp i64) (cid i64) (s str) (off i64) (cnt i64)) -> i64 !ffi
     (let ((rv (aos-tcp-tx-claim qp (DEV-Q-LEN) cid cnt)))
       (if (fx<= rv 0)
         rv
         (let ((take (fxshr rv 36)))
-          (ffi-write-bytes (fxand rv 68719476735) take
+          (write-shared (fxand rv 68719476735) take
             (if (and (fx= off 0) (fx= take (len s))) s (sub s off (fx+ off take))))
           take))))
 
@@ -202,7 +214,7 @@
       (if (fx<= rv 0)
         rv
         (let ((take (fxshr rv 36)))
-          (ffi-write-bytes (fxand rv 68719476735) take
+          (write-shared (fxand rv 68719476735) take
             (if (and (fx= off 0) (fx= take (len s))) s (sub s off (fx+ off take))))
           take))))
 
@@ -234,10 +246,10 @@
                 (progn
                   (if (fx> na 0) (ffi-write-bytes ptr na a))
                   (if (fx> nb 0) (ffi-write-bytes (fx+ ptr na) nb b))
-                  (if (fx> nc 0) (ffi-write-bytes (fx+ ptr (fx+ na nb)) nc c))
+                  (if (fx> nc 0) (write-shared (fx+ ptr (fx+ na nb)) nc c))
                   tot)
                 (let ((wire (cat a b c)))
-                  (ffi-write-bytes ptr take (sub wire 0 take))
+                  (write-shared ptr take (sub wire 0 take))
                   (let ((r2 (tx-write-slice-cur q0 q0-len wire take (fx- tot take))))
                     (if (fx< r2 0) -1 (fx+ take r2)))))))))))
 
@@ -499,11 +511,11 @@
            (blen (len html-s)))
       (cond
         ((and (not (fx= ddst 0)) (fx> blen 0) (fx<= blen (SPSC-DIRECT-CAP)))
-         (ffi-write-bytes ddst blen html-s)
+         (write-shared ddst blen html-s)
          (aos-spsc-finish s-ptr s-len r seq (fxor blen (SPSC-DIRECT-BIT))))
         ((and (fx> blen 0) (fx<= blen (SPSC-SLAB-SZ)))
          (let ((slab-ptr (fx+ s-ptr (fx+ (SPSC-SLAB-OFF) (fxshl (fx+ (fxshl r 2) (fxand seq 3)) 15)))))
-           (ffi-write-bytes slab-ptr blen html-s)
+           (write-shared slab-ptr blen html-s)
            (aos-spsc-finish s-ptr s-len r seq blen)))
         (t (aos-spsc-finish s-ptr s-len r seq -2)))))
 

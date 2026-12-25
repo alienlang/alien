@@ -326,7 +326,8 @@
 
     ;; Precomputes the 64-byte CSUM-offload TX header template (non-TSO and ZC TSO) for connection `c` at
     ;; K-CONN-TPL + idx*64: bytes 0..49 hold virtio_net_hdr (12 B) + Ethernet (14 B) + IPv4 (20 B) + TCP sport/dport
-    ;; (4 B); bytes 50..51 hold valid=1, 52..55 ip_csum_base, 56..59 tcp_pseudo_base, and 60..63 (gen + 1) low 32 bits.
+    ;; (4 B); bytes 50..51 hold K-TPL-FMSS (nonzero marks a valid template; the MSS until tcp_listen_syn raises it on a
+    ;; jumbo link), 52..55 ip_csum_base, 56..59 tcp_pseudo_base, and 60..63 (gen + 1) low 32 bits.
     (def conn_tpl_init ((q (slice u8 mut)) (c i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -366,11 +367,24 @@
         (put-u32! q (+ tpl 42) pip)
         (put-u16! q (+ tpl 46) (load-u64 q K-H-PORTBE))
         (put-u16! q (+ tpl 48) (load-u64 q (+ c K-CF-PPORT)))
-        (put-u16! q (+ tpl 50) 1)
+        (put-u16! q (+ tpl K-TPL-FMSS) (load-u64 q (+ c K-CF-MSS)))
         (put-u32! q (+ tpl 52) ip-base)
         (put-u32! q (+ tpl 56) tcp-base)
         (put-u32! q (+ tpl 60) (bit-and (+ (load-u64 q (+ c K-CF-GEN)) 1) 4294967295))
         (return 0)))
+
+    ;; 1 when a payload longer than the MSS may leave as one plain (non-GSO) frame: it fits the link and the peer's MSS
+    ;; offer (K-TPL-FMSS), ends the pending response (PSH) and no writer waits for ring space. The receiver then counts
+    ;; it as one full segment, so its ACK rides on the next request, as over Linux loopback. Every other long send stays
+    ;; GSO at the MSS: the receiver then sees several segments and ACKs at once, which is what frees ring or window space
+    ;; for the rest (a delayed ACK there would stall the response for up to 40 ms). A retransmission timeout lowers
+    ;; K-TPL-FMSS to the MSS (tcp_rto_fire), so a hop that silently drops long frames costs a connection one timeout.
+    (def- tcp_one_frame ((q (slice u8)) (c i64) (sf i64) (plen i64)) -> i64
+      (if (< (len q) K-QLEN) (return 0))
+      (win! q c K-CS)
+      (if (or (= (bit-and (shr sf 32) K-TF-PSH) 0) (!= (bit-and (load-u64 q (+ c K-CF-FLAGS)) K-FL-TXWAIT) 0)) (return 0))
+      (let ((fm i64 (load-u16 q (+ (+ K-CONN-TPL (shl (bit-and (load-u64 q (+ c K-CF-IDX)) 255) 6)) K-TPL-FMSS))))
+        (return (if (> plen fm) 0 1))))
 
     ;; Cold path of tcp_emit: handles SYN (with MSS option), software TCP checksum (no CSUM offload),
     ;; non-templated segments, and copied large-slot TSO segments. Out-of-line so tcp_emit's hot path
@@ -389,7 +403,7 @@
              (seq i64 (bit-and sf 4294967295))
              (flags i64 (bit-and (shr sf 32) 255))
              (feat i64 (load-u64 q K-H-FEAT))
-             (mss i64 (load-u64 q (+ c K-CF-MSS)))
+             (gso i64 (if (= tso 0) 0 (- 1 (call-leaf tcp_one_frame q c sf plen))))
              (thl i64 (if (= (bit-and flags K-TF-SYN) 0) 20 24))
              (ring i64 (+ c K-CF-TXB))
              (tb i64 (if (or (= tso 0) (= zcf 1)) (+ K-TXB (shl id K-BUFSH)) (call-leaf big_attach q id))))
@@ -457,24 +471,27 @@
               ;; virtio_net_hdr: NEEDS_CSUM, GSO type (TCPv4 or none), header length, gso_size, csum_start 34,
               ;; csum_offset 16; the checksum field carries the folded pseudo-header sum.
               (put! q tb 1)
-              (put! q (+ tb 1) tso)
+              (put! q (+ tb 1) gso)
               (put-u16! q (+ tb 2) (+ 34 thl))
-              (put-u16! q (+ tb 4) (if (= tso 1) mss 0))
+              (put-u16! q (+ tb 4) (if (= gso 1) (load-u64 q (+ c K-CF-MSS)) 0))
               (put-u16! q (+ tb 6) 34)
               (put-u16! q (+ tb 8) 16)
               (put-u16! q (+ tb 62) phx)
               (cnt! q K-S-TXOFF)))
-          (if (= tso 1) (progn (cnt! q K-S-TSO) (cnt+! q K-S-TSOB plen)))
+          (if (= gso 1)
+            (progn (cnt! q K-S-TSO) (cnt+! q K-S-TSOB plen))
+            (if (= tso 1) (cnt! q K-S-JUMBO)))
           (return (+ 12 (+ 34 (+ thl (if (= zcf 1) 0 plen))))))))
 
     ;; Frames one TCP segment of record `c` (offset in q): `sf` = (flags << 32) | seq, and `plen` payload bytes
     ;; taken from the record's unacknowledged response stream at offset `doff`. SYN segments carry an MSS option.
     ;; With VIRTIO_NET_F_CSUM the virtio_net_hdr asks the device to complete the TCP checksum (the field holds the
-    ;; pseudo-header sum); a payload longer than the peer MSS (HOST_TSO4 only, at most K-TSOMAX) goes out as one
-    ;; TCPv4 GSO segment. In zero-copy mode (K-H-ZC) such a TSO payload contiguous in the TX ring is not copied: the
-    ;; head descriptor carries only the headers and chains a second descriptor pointing into the ring. Otherwise
-    ;; the payload is copied behind the headers (a TSO segment then needs a large slot). Queues the TX descriptor;
-    ;; returns 0, -1 when the TX ring is full, or -2 when a copied TSO segment finds no free large slot.
+    ;; pseudo-header sum); a payload longer than the MSS (HOST_TSO4 only, at most K-TSOMAX) goes out as one TCPv4 GSO
+    ;; segment, or as one plain frame on a link that carries it whole (tcp_one_frame). In zero-copy mode (K-H-ZC)
+    ;; such a long payload, when contiguous in the TX ring, is not copied: the head descriptor carries only the headers
+    ;; and chains a second descriptor pointing into the ring. Otherwise the payload is copied behind the headers (a
+    ;; long payload then needs a large slot). Queues the TX descriptor; returns 0, -1 when the TX ring is full, or -2
+    ;; when a copied long payload finds no free large slot.
     (def tcp_emit ((q (slice u8 mut)) (c i64) (sf i64) (doff i64) (plen i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -506,7 +523,7 @@
           ;; Fast path: non-SYN CSUM-offload segment (non-TSO or ZC TSO) with valid precomputed 64-byte header template.
           (if (and (= (bit-and flags K-TF-SYN) 0) (or (= tso 0) (>= pd 0)) (!= (bit-and feat K-F-CSUM) 0)
                    (>= tpl 0) (< tpl K-NCONN)
-                   (= (load-u16 q (+ (+ K-CONN-TPL (shl tpl 6)) 50)) 1)
+                   (!= (load-u16 q (+ (+ K-CONN-TPL (shl tpl 6)) K-TPL-FMSS)) 0)
                    (= (load-u32 q (+ (+ K-CONN-TPL (shl tpl 6)) 60))
                       (bit-and (+ (load-u64 q (+ c K-CF-GEN)) 1) 4294967295)))
             (let ((tb i64 (+ K-TXB (shl id K-BUFSH)))
@@ -542,11 +559,14 @@
               (put-u32! q (+ tb 62) s0)
               (if (= tso 1)
                 (progn
-                  (put! q (+ tb 1) 1)
-                  (put-u16! q (+ tb 4) mss)
+                  (if (= (call-leaf tcp_one_frame q c sf plen) 0)
+                    (progn
+                      (put! q (+ tb 1) 1)
+                      (put-u16! q (+ tb 4) mss)
+                      (cnt! q K-S-TSO)
+                      (cnt+! q K-S-TSOB plen))
+                    (cnt! q K-S-JUMBO))
                   (call-leaf tx_head_zc q id pd (+ (+ c K-CF-TXB) pos) plen fln)
-                  (cnt! q K-S-TSO)
-                  (cnt+! q K-S-TSOB plen)
                   (set! fln 66))
                 (progn
                   (if (> plen 0)

@@ -17,7 +17,7 @@
     ;; Request-parse scratch words.
     (K-P-A 192) (K-P-B 200) (K-P-C 208) (K-P-D 216) (K-P-E 224) (K-P-F 232) (K-P-CLOSE 240) (K-P-HOST 248)
     (K-P-RB 512) (K-P-SEGLEN 520) (K-H-TXBLK 560) (K-BP-CAL 568) (K-CAL-K 576) (K-CAL-U 584) (K-P-TH 592) (K-BP-IDLEMS 600)
-    (K-BP-APPMODE 608) (K-BP-NDEV 616) (K-BP-MDEV 624)
+    (K-BP-APPMODE 608) (K-BP-NDEV 616) (K-BP-MDEV 624) (K-BP-LMTU 632)
     (K-RXSTAGE 768) (K-P-HEAD 528) (K-P-V10 536) (K-P-KA 544) (K-P-CL 552)
     (K-TXINFL 640) (K-RXPOST 672) (K-H-TXPUBAV 704)
     ;; Kick policy written by the VMM (vmm_plan_vhost: 0 = always kick, 1 = shared-core halt coalescing, 2 =
@@ -30,6 +30,8 @@
     ;; Second statistics block (8 u64 counters; order matches uk_vmm.c print_stats) and 256-bit OS ready bitmap.
     (K-S-TSO 1408) (K-S-TXOFF 1416) (K-S-RXOFF 1424) (K-S-GSODROP 1432) (K-S-SPINHIT 1440) (K-S-SPINMISS 1448)
     (K-S-BIGFULL 1456) (K-S-TSOB 1464) (K-H-RDY 1472) (K-S-TXWRAP 1504)
+    ;; Payloads longer than the MSS that left as one plain frame (tcp_one_frame); K-S-TSO counts only GSO segments.
+    (K-S-JUMBO 1568)
     ;; Zero-copy TX (AlienOS `uk_os.o` only; zero in Wave 2): mode flag, quarantined-slot count, ZC frame and
     ;; quarantine counters. A ZC frame (a TSO segment longer than the MSS) is a head descriptor (headers in its own
     ;; slot) chained to a second free descriptor pointing straight into the connection's circular TX ring (no staging
@@ -40,8 +42,9 @@
     ;; ready-bitmap scan cursor (0..255) used by rdy_pop_view to prevent higher-CID starvation across chain caps.
     (K-H-ZC 1512) (K-H-ZCNPEND 1520) (K-S-ZCTX 1528) (K-S-ZCQUAR 1536) (K-H-ZCWAIT 1544) (K-H-RDYCUR 1552) (K-H-POLLSEQ 1560)
     ;; Per-descriptor ZC head owner (connection index + 1, 0 = none) and chained payload descriptor (id + 1, 0 =
-    ;; none), K-Q u16 each, after the TSO slots; 64-byte per-connection TX header/checksum templates at K-CONN-TPL.
-    (K-ZCOWN 8192000) (K-ZCTAIL 8192512) (K-CONN-TPL 8200192)
+    ;; none), K-Q u16 each, after the TSO slots; 64-byte per-connection TX header/checksum templates at K-CONN-TPL,
+    ;; whose u16 at K-TPL-FMSS is the largest payload one unsegmented frame may carry (0 = template not valid).
+    (K-ZCOWN 8192000) (K-ZCTAIL 8192512) (K-CONN-TPL 8200192) (K-TPL-FMSS 50)
     ;; Statistics block (32 u64 counters; order matches uk_vmm.c print_stats).
     (K-S-RX 256) (K-S-TX 264) (K-S-ARP 272) (K-S-HTTP 280) (K-S-OPEN 288) (K-S-CLOSE 296) (K-S-RSTTX 304)
     (K-S-RSTRX 312) (K-S-DCSUM 320) (K-S-DIP 328) (K-S-DTCP 336) (K-S-DETH 344) (K-S-HBAD 352) (K-S-RETX 360)
