@@ -6,8 +6,45 @@
 ;;; PT_ROPE_TABLE, PT_COPY, PT_NORM_EXPORT/DUMMY, PT_ROPE_GQA_FWD/BWD, and all 4
 ;;; PT_EMB_LAZY_* verbs + eager history bounds checking.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;;;
+;;; Verb contracts (stream ordered; capturable after one eager warm-up unless noted; 0 omits an optional operand):
+;;; - PT_PREPARE: loads the PTX module and the default stream's partials. Run it before any capture.
+;;; - PT_LT_GEMM ep A B D M N K ta tb alpha beta bias aux: cuBLASLt D[M,N] = ep(alpha * op(A) @ op(B) + beta * D),
+;;;   row-major "<handle>+<element offset>" views of one f32 or bf16 dtype, every pointer 256-byte aligned.
+;;;   ep: none bias gelu gelu_aux dgelu gelu_bias gelu_aux_bias dgelu_bgrad (GELU is the tanh approximation).
+;;; - PT_LN_BWD dy x w dres dx dx2 dw M D eps accum_dw: weight-only LayerNorm backward, D <= 8192. With
+;;;   g = dy * w: dx = dres + rstd * (g - mean(g) - xhat * mean(g * xhat)), mean and rstd recomputed from f32 x.
+;;;   dy and w are f32 or bf16, dx2 is an optional bf16 copy, dw is f32 and zeroed first unless accum_dw = 1.
+;;; - PT_NORM_BWD mode dy x w inv dres dx dx2 dw M D eps accum_dw: mode ln or rms, D <= 2048. inv is the saved
+;;;   f32 inv_rms (rms only, recomputed when 0). dw is reduced in a fixed order, so it is bit-deterministic.
+;;;   Partials are per stream: run one eager call on a stream before capturing there, and replay a graph on its own
+;;;   capture stream, not concurrently with eager calls there. Eager calls and graphs never share a buffer because
+;;;   the driver can reuse a destroyed stream's handle. A capture promotes the stream's eager buffer. When a dead
+;;;   stream's entry is handed to a new stream, a buffer some live graph still replays into is retired, not freed.
+;;; - PT_XENT logits tgt dlogits nll loss N V scale: dlogits = scale * (softmax - onehot) / N (in place allowed),
+;;;   nll[row], and loss[0] = mean(nll) in a fixed order.
+;;; - PT_NORM_EXPORT state out: moves an optimizer state's pending NO_FINALIZE partials into f64 out[0..1].
+;;; - PT_NORM_DUMMY in sub|0 z: z[0] = f32(sqrt(in[0] - sub[0])), NaN when in[1] or sub[1] flags inf/NaN.
+;;;   For a sharded global norm: GRAD_NORM(NO_FINALIZE), export, sum the f64 pair, dummy, finalize over [z].
+;;; - PT_SUMSQ x n buf: buf[0] += sum(x^2) in f64 and buf[1] = 1 on inf/NaN (x f32 or bf16).
+;;; - PT_ROPE_TABLE cos sin P half theta: NeoX f32 [P, half] tables of cos/sin(p / theta^(j / half)).
+;;; - PT_ROPE_GQA_FWD qkv cos sin Q K V M S Hq Hkv D and PT_ROPE_GQA_BWD dQ dK dV cos sin dqkv M S Hq Hkv D.
+;;; - PT_COPY dst src n: copies n elements between two views of one dtype.
+;;; - PT_INIT dst R C ld row_off col_off gcols seed scale bias: bias + scale * u, u in [-1, 1) hashed from
+;;;   (seed, (row_off + r) * gcols + col_off + c), so shards match the full tensor.
+;;; - PT_AR_RANGE pg token n op stream [wait_eid [done_eid]]: in-place NCCL all-reduce on the group's comm lane.
+;;;   Stream 0 is ordered with the compute stream. Every group has its own lane, so stream 1 is ordered only after
+;;;   wait_eid: a compute-stream event, another lane's done event, or an event of stream -1, which covers every
+;;;   queued async collective. done_eid is recorded right after the all-reduce, so another group's collective on
+;;;   the same buffer can wait for exactly this one. Not capturable.
+;;; - PT_EMB_HIST_PUSH state hist lr wd max_hist. PT_EMB_HIST_STEPS hist returns the steps since the last flush.
+;;; - PT_EMB_LAZY_CATCHUP p m v sh ids fmask uniq last_step state hist M D V b1 b2 eps max_hist.
+;;; - PT_EMB_LAZY_STEP p g m v sh uniq last_step state M D V lr wd b1 b2 eps max_norm.
+;;; - PT_EMB_LAZY_FLUSH p m v sh last_step state hist D V b1 b2 eps max_hist.
+;;; - PT_STREAM_FORK, PT_STREAM_USE 0|1 and PT_STREAM_JOIN switch between the compute and auxiliary streams.
+;;; - PT_RESOURCES: live slot, graph, event, optimizer list and group counts plus epoch depth (leak checks).
 
-;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_pretrain.h).
+;; Pinned C layouts and launch adapters for stream scratch, normalization and loss.
 (def xa-w2gp-layout-src ()
   '(
     ;; Flat 32-byte snapshot of one XfArg tensor view.
@@ -21,7 +58,71 @@
 
     ;; Reusable 64-byte output launch-plan struct.
     (struct-layout W2gPtOut
-      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))))
+      (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64) (v6 i64) (v7 i64))
+
+    ;; A primary launch and optional follow-up work. fn indexes the norm family or selects the verb variant.
+    (struct-layout W2gPtLaunch
+      (gx i64) (bx i64) (smem i64) (flags i64) (fn i64) (partial i64) (clear i64) (reduce i64))
+
+    ;; Cold and warm calls must agree on both regions of the same allocation. Both counts are C ints.
+    (def w2gp_as_capacity ((sms i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 24) (> sms 536870911)) (return -1))
+      (let* ((count i64 (if (> sms 0) sms 108)) (rows i64 (shl count 1)) (cap i64 (shl count 2)))
+        (field-put! W2gPtOut v0 out 0 rows)
+        (field-put! W2gPtOut v1 out 0 cap)
+        (field-put! W2gPtOut v2 out 0 (call-leaf w2gp_as_part_bytes rows cap))
+        (return 0)))
+
+    ;; Normalize LN and register-cached norm into one launch contract. The latter always needs scratch,
+    ;; even without dw. Only deterministic LN uses the two-pass dw path. fn 6 selects vector RMS, 7 LN.
+    (def w2gp_as_backward ((ln i64) (args (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len in) 96) (< (len out) (sizeof W2gPtLaunch))) (return -2))
+      ;; Reuse the caller's output slice. Read accum before the validator writes and its plan before replacing it.
+      (let* ((accum i64 (if (!= ln 0) (field-get W2gPtIn p3 in 0) (field-get W2gPtIn p4 in 0)))
+             (rc i64 (if (!= ln 0) (call-leaf w2gp_as_ln_bwd_validate args in out)
+                         (call-leaf w2gp_as_norm_bwd_validate args in out))))
+        (if (!= rc 0) (return rc))
+        (let* ((flags i64 (field-get W2gPtOut v0 out 0)) (dw i64 (bit-and (shr flags 2) 1))
+               (gx i64 (field-get W2gPtOut v1 out 0)) (ki i64 (field-get W2gPtOut v2 out 0))
+               (variant i64 (field-get W2gPtOut v3 out 0))
+               (smem i64 (if (!= ln 0) ki (field-get W2gPtOut v4 out 0)))
+               (partial i64 (if (!= ln 0) variant 1))
+               (fn i64 (if (!= ln 0) 7 (if (!= variant 0) 6 ki))))
+          (field-put! W2gPtLaunch gx out 0 gx)
+          (field-put! W2gPtLaunch bx out 0 256)
+          (field-put! W2gPtLaunch smem out 0 smem)
+          (field-put! W2gPtLaunch flags out 0 flags)
+          (field-put! W2gPtLaunch fn out 0 fn)
+          (field-put! W2gPtLaunch partial out 0 partial)
+          (field-put! W2gPtLaunch clear out 0 (if (= accum 0) dw 0))
+          (field-put! W2gPtLaunch reduce out 0 (bit-and partial dw))
+          (return 0))))
+
+    ;; Resolve the shared-memory fallback only after module attribute negotiation, never before validation.
+    (def w2gp_as_xent_launch ((rows i64) (enabled i64) (plan (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len plan) 24) (< (len out) (sizeof W2gPtLaunch)) (< rows 1) (> rows 1073741824)) (return -1))
+      (let ((shared i64 (if (and (!= enabled 0) (!= (field-get W2gPtOut v1 plan 0) 0)) 1 0))
+            (flags i64 (field-get W2gPtOut v0 plan 0)) (bytes i64 (field-get W2gPtOut v2 plan 0)))
+        (if (and (!= shared 0) (or (< bytes 1) (> bytes 131072))) (return -1))
+        (field-put! W2gPtLaunch gx out 0 rows)
+        (field-put! W2gPtLaunch bx out 0 512)
+        (field-put! W2gPtLaunch smem out 0 (if (!= shared 0) bytes 0))
+        (field-put! W2gPtLaunch flags out 0 flags)
+        (field-put! W2gPtLaunch fn out 0 shared)
+        (field-put! W2gPtLaunch partial out 0 0)
+        (field-put! W2gPtLaunch clear out 0 0)
+        (field-put! W2gPtLaunch reduce out 0 1)
+        (return 0)))
+
+    ;; Check both scratch offsets and the complete u32 flag tail before materializing device addresses.
+    (def w2gp_as_sumsq_addresses ((base i64) (cap i64) (grid (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len grid) 24) (< (len out) 16) (= base 0) (< cap 1) (> cap 2147483647)) (return -1))
+      (let ((sums i64 (field-get W2gPtOut v1 grid 0)) (bad i64 (field-get W2gPtOut v2 grid 0)))
+        (if (or (< sums 0) (< bad 0) (!= (- bad sums) (shl cap 3)) (u> (+ bad (shl cap 2)) (- -1 base)))
+          (return -1))
+        (field-put! W2gPtOut v0 out 0 (+ base sums))
+        (field-put! W2gPtOut v1 out 0 (+ base bad))
+        (return 0)))))
 
 ;; Scalar float-bit guards, dtype helpers, byte-range overlap, part-buffer sizing, and epilogue parser.
 (def xa-w2gp-core-src ()
@@ -99,6 +200,19 @@
             (b i64 (* sumsq_cap 12)))
         (if (> b (- 9223372036854775807 a)) (return -1))
         (return (+ a b))))
+
+    ;; Resolve the eager history operands and follow-up grids only for a validated embedding verb.
+    ;; v0=primary grid, v1=clear/mark grid, v2=block, v3=state index (-1 skips readback), v4=rebase grid.
+    (def w2gp_as_emb_launch ((args (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
+      (if (< (len in) (sizeof W2gPtIn)) (return -2))
+      (let* ((op i64 (field-get W2gPtIn p0 in 0)) (rc i64 (call-leaf w2gp_as_emb_validate args in out)))
+        (if (!= rc 0) (return rc))
+        (if (= op 0) (field-put! W2gPtOut v0 out 0 1))
+        (if (!= op 1) (field-put! W2gPtOut v1 out 0 0))
+        (field-put! W2gPtOut v2 out 0 (if (= op 0) 32 256))
+        (field-put! W2gPtOut v3 out 0 (if (= op 0) 0 (if (= op 1) 8 (if (= op 2) -1 5))))
+        (field-put! W2gPtOut v4 out 0 (if (= op 3) 1 0))
+        (return 0)))
 
     ;; Exact rt_pt_epilogue: decodes epilogue name into out v0..v4=(ep, bias_in, bias_out, aux_in, aux_out).
     ;; Returns 1 if matched, 0 if unknown.
@@ -446,7 +560,7 @@
             (field-put! W2gPtOut v2 out 0 (if (= (field-get W2gPtArg dt d_arg 0) 8) 1 0))
             (return 0)))))
 
-    ;; Validates PT_ROPE_TABLE: in=(P, half, theta_bits, cos_ptr, sin_ptr). Writes out v0=n, v1=gx.
+    ;; Validates PT_ROPE_TABLE: in=(P, half, theta_bits, cos_ptr, sin_ptr). Writes v0=n, v1=gx, v2=bx.
     (def w2gp_as_rope_table_validate ((in (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len in) (sizeof W2gPtIn)) (< (len out) (sizeof W2gPtOut))) (return -2))
       (let* ((P i64 (field-get W2gPtIn p0 in 0))
@@ -465,6 +579,7 @@
           (let* ((b i64 (shr (+ n 255) 8)) (gx i64 (if (> b 1024) 1024 b)))
             (field-put! W2gPtOut v0 out 0 n)
             (field-put! W2gPtOut v1 out 0 gx)
+            (field-put! W2gPtOut v2 out 0 256)
             (return 0)))))
 
     ;; Validates PT_COPY: args[2]={dst, src}, n >= 0. Returns 0=ok, -1=bad n, -2=bad view/overlap.
@@ -499,7 +614,7 @@
 (def xa-w2gp-rope-src ()
   '(
     ;; Validates PT_ROPE_GQA_FWD (bwd=0) / PT_ROPE_GQA_BWD (bwd=1):
-    ;; args[6], in=(bwd, M, S, Hq, Hkv, D). Writes out v0=gx. Returns 0/-1/-2/-3.
+    ;; args[6], in=(bwd, M, S, Hq, Hkv, D). Writes v0=gx, v1=bx, v2=backward. Returns 0/-1/-2/-3.
     (def w2gp_as_rope_gqa_validate ((args (slice u8)) (in (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len args) 192) (< (len in) (sizeof W2gPtIn)) (< (len out) (sizeof W2gPtOut))) (return -2))
       (let* ((bwd i64 (field-get W2gPtIn p0 in 0))
@@ -578,6 +693,8 @@
                         (!= (bit-and p5 7) 0))
                   (return -2)))))
           (field-put! W2gPtOut v0 out 0 (shr (+ M 3) 2))
+          (field-put! W2gPtOut v1 out 0 256)
+          (field-put! W2gPtOut v2 out 0 (if (!= bwd 0) 1 0))
           (return 0))))
 
     ;; Exact eager history bounds check (matches rt_pt_emb_check_hist_eager):
