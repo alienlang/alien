@@ -35,7 +35,7 @@
     admin-plan-check admin-plan-finish admin-plan-write admin-repo-err-status admin-plan-add-pre admin-page-limit
     admin-parse-cursor admin-list-read admin-search-read admin-audit-read admin-read-limit admin-page-empty
     admin-page-step admin-page-more-p admin-page-next admin-audit-schema admin-audit-index-name admin-audit-row
-    admin-audit-decode admin-audit-cells mvc__admin-edit)
+    admin-audit-decode admin-audit-cells admin-errs->changeset mvc__admin-edit)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -389,6 +389,18 @@
       (let ((f (core/fielderr-field (car errs))))
         (errors-loop edit (cdr errs)
           (if (_cu/str-in-p edit f) (cons (cons f (admin-error-text f (core/fielderr-code (car errs)))) acc) acc)))))
+
+  ;; Update changeset of the fixed (field . text) pairs in order, built in one linear pass (the console's 422 batch).
+  (def admin-errs->changeset ((es (list (pair str str)))) -> (core/Changeset i64)
+    (core/changeset-new 'admin 'update 0 0 (fixed-errs es nil)))
+
+  ;; FieldErrs of the pairs of es in order (acc holds them reversed).
+  (def- fixed-errs ((es (list (pair str str))) (acc (list core/FieldErr))) -> (list core/FieldErr)
+    (if (null es) (reverse acc)
+      (let ((e (car es))) (fixed-errs (cdr es) (cons (fixed-err (car e) (cdr e)) acc)))))
+
+  ;; One fixed validation error (str parameters let -Os inline the constructor).
+  (def- fixed-err ((f str) (m str)) -> core/FieldErr (core/make-fielderr f "admin" m))
 
   ;; Typed :edit-only step of a defadmin expansion: decode the authoritative old row, permit the filtered fields,
   ;; run <n>-changeset-update-only over exactly cols and encode the candidate (secret cells are carried unchanged).
