@@ -3869,12 +3869,13 @@
          "@manifest:bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt")
     (vec "MlDsaNttExtracted" 'extracted-typed "bench/verify/crypto/MlDsaNttExtracted.lean" "lib/crypto_mldsa_ntt.aln"
          (cat "mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,reduce32,caddq,freeze,power2-round,decompose,"
-              "make-hint,use-hint,norm-step,reject-combine")
+              "make-hint,use-hint,norm-step,reject-combine,hint-row-strict-p,zero-tail,hint-scan-code")
          (list "  (def mldsa-q " "  (def sign-mask " "  (def eq-mask " "  (def select-mask " "  (def- signed32 "
                "  (def montgomery-reduce " "  (def reduce32 " "  (def caddq " "  (def freeze " "  (struct Parts "
                "  (def- power-high " "  (def- power-low " "  (def power2-round " "  (def- raw-high " "  (def- high-modulus "
                "  (def high-bits " "  (def low-bits " "  (def decompose " "  (def make-hint " "  (def use-hint "
-               "  (def- norm-step " "  (def- reject-combine "))
+               "  (def- norm-step " "  (def- reject-combine "
+               "  (def- hint-row-strict-p " "  (def- zero-tail " "  (def- hint-scan-code "))
     (vec "PrivacyPolicyExtracted" 'extracted-typed "bench/verify/privacy/PrivacyPolicyExtracted.lean" "lib/privacy/policy.aln"
          (rv-privacy-roots))
     (vec "PrivacySafety" 'proof "bench/verify/privacy/PrivacySafety.lean" nil nil)

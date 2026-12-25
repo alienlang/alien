@@ -261,33 +261,52 @@
   (def hint-pack ((v i64-vec) (k i64) (omega i64)) -> str
     (pack (hint-write v 0 k omega 0 (i64-vec-make (fx+ omega k) 0)) (fx+ omega k) 8 1 0))
 
-  ;; Decode public indices within one polynomial, rejecting duplicates and descending order.
-  (def- hint-row ((s str) (pos i64) (end i64) (prev i64) (v !i64-vec) (o i64)) -> !i64-vec
-    (if (fx= pos end)
-      v
+  ;; Check strict ascending order of public hint indices in s[pos..end) after prev.
+  (def- hint-row-strict-p ((s str) (pos i64) (end i64) (prev i64)) -> bool
+    (if (fx>= pos end)
+      t
       (let ((j (byte s pos)))
         (if (fx<= j prev)
-          (let ((status (fx- (i64-vec-len v) 1))) (put v status 1))
-          (hint-row s (fx+ pos 1) end j (put v (fx+ o j) 1) o)))))
+          nil
+          (hint-row-strict-p s (fx+ pos 1) end j)))))
 
   ;; Check all remaining index bytes are zero after the last endpoint.
   (def- zero-tail ((s str) (i i64) (end i64)) -> bool
-    (or (fx= i end) (and (fx= (byte s i) 0) (zero-tail s (fx+ i 1) end))))
+    (if (fx>= i end)
+      t
+      (and (fx= (byte s i) 0) (zero-tail s (fx+ i 1) end))))
 
-  ;; Validate each public endpoint before decoding that row; the final vector slot tracks malformed rows.
-  (def- hint-read ((s str) (i i64) (k i64) (omega i64) (used i64) (v !i64-vec)) -> (res/Result i64-vec str)
-    (if (fx= i k)
-      (if (and (fx= (i64-vec-ref v (fxshl k 8)) 0) (zero-tail s used omega))
-        (res/Ok v)
-        (res/Err "mldsa: noncanonical hint indices"))
+  ;; Validate canonical FIPS 204 hint encoding for rows i..k: 0 if canonical, 1 if an endpoint exceeds omega,
+  ;; 2 if endpoints decrease, 3 if row indices are non-ascending or trailing padding is non-zero.
+  (def- hint-scan-code ((s str) (i i64) (k i64) (omega i64) (used i64) (row-ok bool)) -> i64
+    (if (fx>= i k)
+      (if (and row-ok (zero-tail s used omega)) 0 3)
       (let ((end (byte s (fx+ omega i))))
         (cond
-          ((fx> end omega) (res/Err "mldsa: hint endpoint exceeds omega"))
-          ((fx< end used) (res/Err "mldsa: decreasing hint endpoint"))
-          (else (hint-read s (fx+ i 1) k omega end (hint-row s used end -1 v (fxshl i 8))))))))
+          ((fx> end omega) 1)
+          ((fx< end used) 2)
+          (t (hint-scan-code s (fx+ i 1) k omega end (and row-ok (hint-row-strict-p s used end -1))))))))
+
+  ;; Populate one verified hint row of public indices s[pos..end) into v starting at offset o.
+  (def- hint-row-fill ((s str) (pos i64) (end i64) (v !i64-vec) (o i64)) -> !i64-vec
+    (if (fx= pos end)
+      v
+      (hint-row-fill s (fx+ pos 1) end (put v (fx+ o (byte s pos)) 1) o)))
+
+  ;; Populate all k verified hint rows into v (caller verified hint-scan-code == 0).
+  (def- hint-fill ((s str) (i i64) (k i64) (omega i64) (used i64) (v !i64-vec)) -> !i64-vec
+    (if (fx= i k)
+      v
+      (let ((end (byte s (fx+ omega i))))
+        (hint-fill s (fx+ i 1) k omega end (hint-row-fill s used end v (fxshl i 8))))))
 
   ;; Decode exactly omega+k bytes, rejecting noncanonical encodings. Result has one extra zero sentinel.
   (def hint-unpack ((s str) (k i64) (omega i64)) -> (res/Result i64-vec str)
-    (if (fx= (len s) (fx+ omega k))
-      (hint-read s 0 k omega 0 (i64-vec-make (fx+ (fxshl k 8) 1) 0))
-      (res/Err "mldsa: invalid hint length"))))
+    (if (not (fx= (len s) (fx+ omega k)))
+      (res/Err "mldsa: invalid hint length")
+      (let ((code (hint-scan-code s 0 k omega 0 t)))
+        (cond
+          ((fx= code 0) (res/Ok (hint-fill s 0 k omega 0 (i64-vec-make (fx+ (fxshl k 8) 1) 0))))
+          ((fx= code 1) (res/Err "mldsa: hint endpoint exceeds omega"))
+          ((fx= code 2) (res/Err "mldsa: decreasing hint endpoint"))
+          (else (res/Err "mldsa: noncanonical hint indices")))))))

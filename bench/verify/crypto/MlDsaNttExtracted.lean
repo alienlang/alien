@@ -196,6 +196,30 @@ def reject_combine (__xal_var_mz : AVal) (__xal_var_mr : AVal) (__xal_var_mt : A
 @[simp] def reject_combine_typed (__xal_var_mz : Int) (__xal_var_mr : Int) (__xal_var_mt : Int) (__xal_var_w : Int) (__xal_var_omega : Int) : Int :=
   (aFxOrInt (aFxOrInt __xal_var_mz __xal_var_mr) (aFxOrInt __xal_var_mt (sign_mask_typed (aFxSubInt __xal_var_omega __xal_var_w))))
 
+mutual
+/-- Alien type: (s : List UInt8) -> (pos : Int) -> (end_v : Int) -> (prev : Int) -> Bool -/
+def hint_row_strict_p (fuel : Nat) (__xal_var_s : AVal) (__xal_var_pos : AVal) (__xal_var_end : AVal) (__xal_var_prev : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_pos) (aGuard (aIn61 __xal_var_end) (aGuard (aIn61 __xal_var_prev) (if aTruth (aFxGe __xal_var_pos __xal_var_end) then aTrue else (let __xal_var_j := (aCharCodeAt __xal_var_s __xal_var_pos); (if aTruth (aFxLe __xal_var_j __xal_var_prev) then AVal.nil else (hint_row_strict_p fuel __xal_var_s (aFxAdd __xal_var_pos (AVal.int 1)) __xal_var_end __xal_var_j))))))))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> (end_v : Int) -> Bool -/
+def zero_tail (fuel : Nat) (__xal_var_s : AVal) (__xal_var_i : AVal) (__xal_var_end : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_end) (if aTruth (aFxGe __xal_var_i __xal_var_end) then aTrue else (if aTruth (aFxEq (aCharCodeAt __xal_var_s __xal_var_i) (AVal.int 0)) then (zero_tail fuel __xal_var_s (aFxAdd __xal_var_i (AVal.int 1)) __xal_var_end) else AVal.nil)))))
+
+/-- Alien type: (s : List UInt8) -> (i : Int) -> (k : Int) -> (omega : Int) -> (used : Int) -> (row_ok : Bool) -> Int -/
+def hint_scan_code (fuel : Nat) (__xal_var_s : AVal) (__xal_var_i : AVal) (__xal_var_k : AVal) (__xal_var_omega : AVal) (__xal_var_used : AVal) (__xal_var_row_45_ok : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (aGuardTy (aIsStr __xal_var_s) __xal_var_s (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_k) (aGuard (aIn61 __xal_var_omega) (aGuard (aIn61 __xal_var_used) (aRet61 (if aTruth (aFxGe __xal_var_i __xal_var_k) then (if aTruth (if aTruth __xal_var_row_45_ok then (zero_tail fuel __xal_var_s __xal_var_used __xal_var_omega) else AVal.nil) then (AVal.int 0) else (AVal.int 3)) else (let __xal_var_end := (aCharCodeAt __xal_var_s (aFxAdd __xal_var_omega __xal_var_i)); (if aTruth (aFxGt __xal_var_end __xal_var_omega) then (AVal.int 1) else (if aTruth (aFxLt __xal_var_end __xal_var_used) then (AVal.int 2) else (hint_scan_code fuel __xal_var_s (aFxAdd __xal_var_i (AVal.int 1)) __xal_var_k __xal_var_omega __xal_var_end (if aTruth __xal_var_row_45_ok then (hint_row_strict_p fuel __xal_var_s __xal_var_used __xal_var_end (AVal.int (-1))) else AVal.nil))))))))))))
+
+end
+
 namespace AlienNative
 
 structure Parts where
@@ -389,6 +413,9 @@ def reject_combine (__xal_var_mz : _root_.Int64) (__xal_var_mr : _root_.Int64) (
 
 -- [unbridged: manual conditional AVal bridge required; reason: reject_combine outside total auto-bridge fragment]
 
+-- [alien-lean --typed] omitted MlDsaNttExtracted.AlienNative.hint_row_strict_p: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted MlDsaNttExtracted.AlienNative.zero_tail: unclassified or mutual recursive loop
+-- [alien-lean --typed] omitted MlDsaNttExtracted.AlienNative.hint_scan_code: unclassified or mutual recursive loop
 end AlienNative
 
 end MlDsaNttExtracted
