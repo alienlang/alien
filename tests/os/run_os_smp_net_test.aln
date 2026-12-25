@@ -411,35 +411,32 @@
     ((fx>= (string-find syms (cat " T " (car names) "\n") 0) 0) (keep-missing (cdr names) syms))
     (t (cons (car names) (keep-missing (cdr names) syms)))))
 
-;; Compiles and runs vnet_unit_test.aln against vmm_vnet.h to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
-(def- check-vnet-unit ((work str)) -> sym (!fs-ro !exec !io)
-  (let ((cc (sh/which "cc"))
-        (adapter "examples/alien_os/smp_net_x64/kvm_smp_net.c")
-        (src "examples/alien_os/smp_net_x64/vnet_unit_test.aln"))
-    (cond
-      ((null cc) (skip "vmm_vnet.h VirtIO 1.2 unit tests" "cc not found"))
-      ((not (sh/exists-p src)) (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat src " not found")))
-      (t
-       (let* ((vnet-o (cat work "/vmm_vnet.o"))
-              (aln-o (cat work "/vnet_unit_test.o"))
-              (bin (cat work "/vnet_unit_test"))
-              (b-c (sh/exec-timeout 60 nil
-                     (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-pthread" "-DALIEN_OS_VNET_EXPORT"
-                           "-iquote" work "-c" adapter "-o" vnet-o) nil))
-              (b-a (if (fx= (at b-c 0) 0)
-                     (sh/exec-timeout 60 nil
-                       (list "./build/alien" "--strict-types" "--out-obj" aln-o "--file" src) nil)
-                     b-c))
-              (b (if (fx= (at b-a 0) 0)
-                   (sh/exec-timeout 60 nil (list cc aln-o vnet-o (cat work "/vmm-vnet-leaves.o")
-                                          (cat work "/ksn_policy.o") "-pthread" "-lm" "-o" bin) nil)
-                   b-a)))
-         (if (not (fx= (at b 0) 0))
-           (report nil "vmm_vnet.h VirtIO 1.2 unit tests" (cat "build failed: " (at b 2)))
-           (let ((r (sh/exec-timeout 30 nil (list bin) nil)))
-             (report (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "VNET-UNIT PASS" 0) 0))
-                     "vmm_vnet.h VirtIO 1.2 unit tests"
-                     (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2)))))))))))
+;; pthread entry for the lock contention group of vnet_unit_test.aln: 50,000 ksn_vnet_mmio calls from one argument block.
+(def- hammer-src () -> str
+  (cat ".text\n.globl vnet_hammer_fn\nvnet_hammer_fn:\nleaq vnet_hammer(%rip), %rax\nret\nvnet_hammer:\n"
+       "pushq %rbx\npushq %r12\npushq %r13\nmovq %rdi, %rbx\nmovl $50000, %r12d\n"
+       "1: movq (%rbx), %rdi\nmovl $1968, %esi\nmovq 8(%rbx), %rdx\nmovq 16(%rbx), %rcx\nmovq 24(%rbx), %r8\n"
+       "movl $56, %r9d\ncall ksn_vnet_mmio\ndecl %r12d\njnz 1b\nxorl %eax, %eax\npopq %r13\npopq %r12\npopq %rbx\nret\n"
+       ".section .note.GNU-stack,\"\",@progbits\n"))
+
+;; Compiles and runs vnet_unit_test.aln against the production host module (kvm_smp_net_device.aln, policy
+;; and leaves) to verify VirtIO 1.2 status, ring disjointness, and descriptor checks.
+(def- check-vnet-unit ((work str)) -> sym (!fs-ro !fs !exec !io)
+  (let ((cc (sh/which "cc")) (name "VirtIO 1.2 device unit tests")
+        (aln-o (cat work "/vnet_unit_test.o")) (bin (cat work "/vnet_unit_test")))
+    (if (null cc) (skip name "cc not found")
+      (let* ((_ (write-file (cat work "/vnet_hammer.S") (hammer-src)))
+             (b-a (sh/exec-timeout 60 nil
+                    (list "./build/alien" "--strict-types" "--out-obj" aln-o "--file"
+                          "examples/alien_os/smp_net_x64/vnet_unit_test.aln") nil))
+             (b (if (fx= (at b-a 0) 0)
+                  (sh/exec-timeout 60 nil (list cc aln-o (cat work "/vnet_hammer.S") (cat work "/ksn_host.o") "-pthread" "-lm"
+                                                "-o" bin) nil)
+                  b-a)))
+        (if (not (fx= (at b 0) 0)) (report nil name (cat "build failed: " (at b 2)))
+          (let ((r (sh/exec-timeout 30 nil (list bin) nil)))
+            (report (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "VNET-UNIT PASS" 0) 0)) name
+                    (if (fx= (at r 0) 0) (s/trim (at r 1)) (cat "rc=" (str (at r 0)) " " (at r 2))))))))))
 
 ;; Report name of the negative security parity probe.
 (def- leaf-security-name () -> str
@@ -475,44 +472,47 @@
          (e6 (if (fx= (len e5) 0) (chk-lsec "iters max+1" (list bin elf miss "1000000010") 2 "invalid FUZZ_ITERS" "") e5)))
     (if (fx= (len e6) 0) (chk-lsec "iters ovf" (list bin elf miss "500000000000000000") 2 "invalid FUZZ_ITERS" "") e6)))
 
-;; Compiles leaf_security_test.aln + leaf_security_shim.c against the C twin and runs it on both twins (no KVM needed):
-;; every hostile input must give the expected result and byte-identical memory in both, or trap in both.
-(def- check-leaf-security ((work str)) -> sym (!fs-ro !fs !exec !io)
-  (let ((cc (sh/which "cc"))
-        (src "examples/alien_os/smp_net_x64/leaf_security_test.aln")
-        (shim "examples/alien_os/smp_net_x64/leaf_security_shim.c"))
-    (cond
-      ((null cc) (skip (leaf-security-name) "cc not found"))
-      ((not (sh/exists-p src)) (report nil (leaf-security-name) (cat src " not found")))
-      ((not (sh/exists-p shim)) (report nil (leaf-security-name) (cat shim " not found")))
-      (t
-       (let* ((aln-o (cat work "/leaf_security_test.o"))
-              (shim-o (cat work "/leaf_security_shim.o"))
-              (bin (cat work "/leaf_security_test"))
-              (b-a (sh/exec-timeout 60 nil
-                     (list "./build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
-                           "--out-obj" aln-o "--file" src) nil))
-              (b-c (if (fx= (at b-a 0) 0)
-                     (sh/exec-timeout 60 nil
-                       (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-no-pie"
-                             "-c" shim "-o" shim-o) nil)
-                     b-a))
-              (b (if (fx= (at b-c 0) 0)
-                   (sh/exec-timeout 60 nil
-                     (list cc "-no-pie" aln-o shim-o (cat work "/leaf_bench_shim.o")
-                           (cat work "/net_c.o") "-lm" "-pthread" "-o" bin) nil)
-                   b-c)))
-         (if (not (fx= (at b 0) 0))
-           (report nil (leaf-security-name) (cat "build failed: " (at b 2)))
-           (let* ((r (sh/exec-timeout 120 nil
-                       (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil))
-                  (line (line-with (at r 1) "LEAF-SECURITY PASS"))
-                  (cli-err (if (and (fx= (at r 0) 0) (fx> (len line) 0)) (check-leaf-sec-cli-guards work bin) "")))
-             (report (and (fx= (at r 0) 0) (fx> (len line) 0) (fx= (len cli-err) 0)) (leaf-security-name)
-                     (cond
-                       ((not (fx= (at r 0) 0)) (cat "rc=" (str (at r 0)) " " (s/trim (at r 2))))
-                       ((fx> (len cli-err) 0) cli-err)
-                       (t line))))))))))
+;; Edge groups of leaf_security_test.aln that must each have finished with identical twin memory.
+(def- edge-groups-ok-p ((out str) (names (list str))) -> bool
+  (or (null names) (and (s/contains out (cat "SEC " (car names) " ok\n")) (edge-groups-ok-p out (cdr names)))))
+
+;; Report name of the net_poll edge groups.
+(def- leaf-edges-name () -> str
+  "leaf net_poll budget<=0 (+misaligned), broadcast-MAC demux, strict CRLF HTTP/1.[01] & RPC op==1 parity (Alien-S + C)")
+
+;; Compiles leaf_security_test.aln against the C twin and runs it on both twins (no KVM needed): every hostile input
+;; must give the expected result and byte-identical memory in both, or trap in both. Returns the edge-group status
+;; and the whole-probe status.
+(def- check-leaf-security ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
+  (let ((cc (sh/which "cc")) (aln-o (cat work "/leaf_security_test.o")) (bin (cat work "/leaf_security_test")))
+    (if (null cc) (list (skip (leaf-edges-name) "cc not found") (skip (leaf-security-name) "cc not found"))
+      (let* ((b-a (sh/exec-timeout 60 nil
+                    (list "./build/alien" "-O2" "--strict-types" "--lib-dir" "examples/alien_os/smp_net_x64"
+                          "--out-obj" aln-o "--file" "examples/alien_os/smp_net_x64/leaf_security_test.aln") nil))
+             (b (if (fx= (at b-a 0) 0)
+                  (sh/exec-timeout 60 nil
+                    (list cc "-no-pie" aln-o (cat work "/leaf_bench_shim.o") (cat work "/net_c.o") "-lm" "-pthread"
+                          "-o" bin) nil)
+                  b-a)))
+        (if (not (fx= (at b 0) 0))
+          (let ((why (cat "build failed: " (at b 2))))
+            (list (report nil (leaf-edges-name) why) (report nil (leaf-security-name) why)))
+          (let* ((r (sh/exec-timeout 120 nil
+                      (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil))
+                 (runs (lines-with (at r 1) "SEC-RUN "))
+                 (why (cat "rc=" (str (at r 0)) " last " (if (null runs) "group: none" (car (reverse runs))) " "
+                           (s/trim (at r 2))))
+                 (edges (edge-groups-ok-p (at r 1) (list "net-edges" "net-bcast-0" "net-bcast-1" "net-bcast-2"
+                                                         "net-bcast-3" "net-bcast-4" "net-bcast-5")))
+                 (line (line-with (at r 1) "LEAF-SECURITY PASS"))
+                 (cli-err (if (and (fx= (at r 0) 0) (fx> (len line) 0)) (check-leaf-sec-cli-guards work bin) "")))
+            (list
+              (report edges (leaf-edges-name) (if edges "7/7 groups" why))
+              (report (and (fx= (at r 0) 0) (fx> (len line) 0) (fx= (len cli-err) 0)) (leaf-security-name)
+                      (cond
+                        ((not (fx= (at r 0) 0)) why)
+                        ((fx> (len cli-err) 0) cli-err)
+                        (t line))))))))))
 
 ;; Runs kvm_smp_net on one malformed kernel path with --kvm-dev pointing at a missing device: exit 1 (never 77)
 ;; proves the loader rejected the image before any KVM device was opened. "" or what happened instead.
@@ -674,6 +674,27 @@
       (if (and (fx= (at r 0) 77) (s/contains (at r 2) "[SKIP] kvm_smp_net:")) (rc77-loop (cdr cases) (fx+ idx 1))
         (cat "case " (str idx) " " (str (cdr (car cases))) ": rc=" (str (at r 0)) " err=" (s/trim (at r 2)))))))
 
+;; An LD_PRELOAD ioctl that announces itself, fails with ENOTTY and defines only EAX, as a C int return may (Ubuntu
+;; 24.04 glibc 2.39 does; glibc 2.34 happens to fill RAX). A VMM that reads 64 bits sees 4294967295, not -1.
+(def- int-ioctl-src () -> str
+  (cat ".text\n.globl ioctl\n.type ioctl, @function\nioctl:\npushq %rbx\nmovl $1, %eax\nmovl $2, %edi\n"
+       "leaq 1f(%rip), %rsi\nmovl $10, %edx\nsyscall\ncall __errno_location@PLT\n"
+       "movl $25, (%rax)\nmovl $-1, %eax\npopq %rbx\nret\n1: .ascii \"int-ioctl\\n\"\n"
+       ".section .note.GNU-stack,\"\",@progbits\n"))
+
+;; "" when `exe` exits 77 on /dev/null through the EAX-only ioctl, whose marker must appear: a loader that ignores
+;; the preload fails. The object loads by relative name from a directory whose name holds both loader separators.
+(def- int-ioctl-why ((work str) (exe str) (kernel str)) -> str (!fs-ro !fs !exec)
+  (let* ((dir (cat work "/int ioctl:preload"))
+         (_ (sh/mkdir-p dir))
+         (_ (write-file (cat dir "/i.S") (int-ioctl-src)))
+         (b (sh/exec-in-dir dir nil (list "timeout" "30" "cc" "-shared" "-fPIC" "-o" "i.so" "i.S") nil))
+         (r (sh/exec-in-dir dir nil (list "timeout" "20" "env" "LD_PRELOAD=./i.so" exe "--kernel" kernel "--script-text"
+                                          "halt\n" "--kvm-dev" "/dev/null") nil)))
+    (if (and (fx= (at b 0) 0) (fx= (at r 0) 77) (s/contains (at r 2) "int-ioctl\n")
+             (s/contains (at r 2) "[SKIP] kvm_smp_net:")) ""
+      (cat "EAX-only ioctl: cc rc=" (str (at b 0)) " rc=" (str (at r 0)) " err=" (s/trim (at r 2))))))
+
 ;; EXIT_NO_KVM (77): a missing, non-KVM (/dev/null), directory, or FIFO KVM device exits 77 in every mode,
 ;; after the kernel and script were validated.
 (def- check-no-kvm-77 ((work str)) -> (list sym) (!fs-ro !fs !exec !io)
@@ -692,13 +713,14 @@
                         (list v "--kvm-dev" nk "--kernel" k "--bench-net" "10" "--script-text" "net\nhalt\n")
                         (list v "--kvm-dev" "/dev/null" "--kernel" (cat work "/smpnet-c.elf") "--script-text" "smp\n"))
                   (if made (list (append base (list "--kvm-dev" kfifo))) nil)))
-         (why (rc77-loop cases 0)))
+         (why0 (rc77-loop cases 0))
+         (why (if (equal why0 "") (int-ioctl-why work v k) why0)))
     (if made (sys-unlink kfifo))
     (append
       (if made nil (list (skip "kvm_smp_net FIFO --kvm-dev EXIT_NO_KVM(77)" "mkfifo not found")))
-      (list (report (fx= (len why) 0) "kvm_smp_net EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO)"
+      (list (report (fx= (len why) 0) "kvm_smp_net EXIT_NO_KVM (77) propagation (missing, /dev/null, dir, FIFO, EAX-only ioctl)"
                     (if (fx= (len why) 0)
-                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs exit 77")
+                      (cat (str (length cases)) "/" (str (length cases)) " unavailable-KVM runs and the EAX-only ioctl exit 77")
                       why))))))
 
 ;; Script inputs are snapshotted regular files: a FIFO (O_NONBLOCK, no hang), a directory and a missing file exit 1
@@ -928,183 +950,6 @@
             (if ok (cat "line_len=" (str (len smp)))
               (cat "rc=" (str (at r 0)) " line_len=" (str (len smp)) " " (at r 2))))))
 
-;; Inline C probe checking net_poll budget<=0 (aligned and misaligned regions), broadcast-MAC Ethernet demux,
-;; strict CRLF HTTP/1.[01] and malformed RPC op==1 parity on both Alien-S and C leaves; a trap names the probe stage.
-(def- leaf-regress-c () -> str
-  (cat
-    "#include <fcntl.h>\n#include <signal.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
-    "#include <string.h>\n#include <sys/mman.h>\n#include <sys/stat.h>\n#include <unistd.h>\n"
-    "#include \"smp_net.h\"\n#include \"wire_frames.h\"\n"
-    "typedef int64_t i64;\n"
-    "typedef i64 (*poll_fn)(void *, i64, void *, i64, i64);\n"
-    "extern i64 net_poll(void *, i64, void *, i64, i64);\n"
-    "extern i64 obj_init(void *, i64, i64, i64, i64);\n"
-    "extern i64 cap_mint(void *, i64, const void *, i64, i64, i64);\n"
-    "static void p64(uint8_t *m, uint64_t o, uint64_t v){memcpy(m+o,&v,8);}\n"
-    "static void p32(uint8_t *m, uint64_t o, uint32_t v){memcpy(m+o,&v,4);}\n"
-    "static void p16(uint8_t *m, uint64_t o, uint16_t v){memcpy(m+o,&v,2);}\n"
-    "static uint64_t g64(const uint8_t *m, uint64_t o){uint64_t v;memcpy(&v,m+o,8);return v;}\n"
-    "static uint32_t g32(const uint8_t *m, uint64_t o){uint32_t v;memcpy(&v,m+o,4);return v;}\n"
-    "static void init_n(uint8_t *n, uint8_t *m){\n"
-    "  static const uint8_t ip[4]={GUEST_IP_BYTES}, mac[6]={GUEST_MAC_BYTES};\n"
-    "  static const uint16_t pts[3]={7,80,9000};\n"
-    "  memset(n,0,NET_LEN); memset(m,0,4096);\n"
-    "  uint64_t b=(uint64_t)(uintptr_t)n; p64(n,H_BASE,b);\n"
-    "  memcpy(n+H_IP,ip,4); memcpy(n+H_MAC,mac,6);\n"
-    "  for(int i=0;i<NET_Q;++i){\n"
-    "    p64(n,NET_RXD+16*i,b+NET_RXB+(uint64_t)i*NET_BUF); p32(n,NET_RXD+16*i+8,NET_BUF);\n"
-    "    p16(n,NET_RXD+16*i+12,2); p64(n,NET_TXD+16*i,b+NET_TXB+(uint64_t)i*NET_BUF);\n"
-    "    p16(n,NET_RXA+4+2*i,(uint16_t)i);\n"
-    "  }\n"
-    "  p64(n,H_RXAV,NET_Q); p32(n,NET_RXA,1|(NET_Q<<16)); p32(n,NET_TXA,1);\n"
-    "  p16(n,NET_RXU,1); p16(n,NET_TXU,1);\n"
-    "  for(int i=0;i<3;++i){\n"
-    "    p16(n,NET_PT+16*i,pts[i]); p16(n,NET_PT+16*i+2,(uint16_t)i); p32(n,NET_PT+16*i+4,(uint32_t)(i+1));\n"
-    "    obj_init(n+NET_OBJS,128,i,i+1,3);\n"
-    "    cap_mint(n+NET_CAPS,256,n+NET_OBJS,128,i|((i64)i<<32),3);\n"
-    "  }\n"
-    "}\n"
-    "static void push_f(uint8_t *n, uint16_t *u, const uint8_t *f, size_t l){\n"
-    "  uint16_t id=*u%NET_Q; uint8_t *b=n+NET_RXB+(uint64_t)id*NET_BUF;\n"
-    "  memset(b,0,12); b[10]=1; memcpy(b+12,f,l);\n"
-    "  p32(n,NET_RXU+4+8u*id,id); p32(n,NET_RXU+8+8u*id,(uint32_t)(12+l));\n"
-    "  ++(*u); p16(n,NET_RXU+2,*u);\n"
-    "}\n"
-    "static int run_one(poll_fn fn){\n"
-    "  uint8_t *n=aligned_alloc(4096,NET_LEN), *m=aligned_alloc(4096,4096), f[2048];\n"
-    "  if(!n||!m) return 1;\n"
-    "  init_n(n,m); uint16_t u=0;\n"
-    "  size_t l=w_udp_frame(f,40000,7,\"hi\",2,0); push_f(n,&u,f,l);\n"
-    "  if(fn(m,512,n,NET_LEN,-1)!=0 || g64(n,H_RXLAST)!=0) return 2;\n"
-    "  if(fn(m,512,n,NET_LEN,0)!=0 || g64(n,H_RXLAST)!=0) return 3;\n"
-    "  if(fn(m,512,n,NET_LEN,32)!=1 || g64(n,H_RXLAST)!=1) return 4;\n"
-    "  const char *bads[8]={\"GET /a HTTP/1.\", \"GET /a HTTP/1.9\\r\\n\\r\\n\", \"GET /a HTTP/1.10\\r\\n\\r\\n\",\n"
-    "                       \"GET /a HTTP/1.1x\\r\\n\\r\\n\", \"GET /a HTTP/1.01\", \"GET /a HTTP/1.1\",\n"
-    "                       \"GET /a HTTP/1.1\\n\", \"GET /a HTTP/1.1\\r\"};\n"
-    "  for(int k=0;k<8;++k){\n"
-    "    init_n(n,m); u=0;\n"
-    "    l=w_udp_frame(f,40000,80,bads[k],strlen(bads[k]),0); push_f(n,&u,f,l);\n"
-    "    if(fn(m,512,n,NET_LEN,32)!=1) return 10+k;\n"
-    "    uint32_t dl=g32(n,NET_TXD+8);\n"
-    "    if(dl<54+12 || memcmp(n+NET_TXB+54,\"HTTP/1.0 400\",12)!=0) return 20+k;\n"
-    "  }\n"
-    "  const char *goods[3]={\"GET /a HTTP/1.0\\r\\n\", \"GET /a HTTP/1.1\\r\\n\", \"GET /a HTTP/1.1\\r\\n\\r\\n\"};\n"
-    "  for(int k=0;k<3;++k){\n"
-    "    init_n(n,m); u=0;\n"
-    "    l=w_udp_frame(f,40000,80,goods[k],strlen(goods[k]),0); push_f(n,&u,f,l);\n"
-    "    if(fn(m,512,n,NET_LEN,32)!=1) return 30+k;\n"
-    "    uint32_t dl=g32(n,NET_TXD+8);\n"
-    "    if(dl<54+12 || memcmp(n+NET_TXB+54,\"HTTP/1.0 200\",12)!=0) return 40+k;\n"
-    "  }\n"
-    "  uint8_t rpc_ok[28]={'A','R','P','C',0,1,0,0,0,0,0,7,0,0,0,0,0,0,0,10,0,0,0,0,0,0,0,32};\n"
-    "  uint8_t rpc_badm[28]; memcpy(rpc_badm,rpc_ok,28); rpc_badm[0]='X';\n"
-    "  const struct {const uint8_t *p; size_t len;} rbad[4]={{rpc_badm,28},{rpc_ok,27},{rpc_ok,6},{rpc_ok,0}};\n"
-    "  for(int k=0;k<4;++k){\n"
-    "    init_n(n,m); u=0;\n"
-    "    l=w_udp_frame(f,40000,9000,rbad[k].p,rbad[k].len,0); push_f(n,&u,f,l);\n"
-    "    if(fn(m,512,n,NET_LEN,32)!=1) return 50+k;\n"
-    "    if(g64(n,C_RPC)!=1 || g64(n,C_DOTHER)!=1 || g64(n,C_TX)!=0 || g64(n,H_TXAV)!=0) return 60+k;\n"
-    "  }\n"
-    "  init_n(n,m); u=0; l=w_udp_frame(f,40000,9000,rpc_ok,28,0); push_f(n,&u,f,l);\n"
-    "  if(fn(m,512,n,NET_LEN,32)!=1 || g64(n,C_RPC)!=1 || g64(n,C_DOTHER)!=0 || g64(n,C_TX)!=1) return 70;\n"
-    "  uint8_t want[28]={'A','R','P','C',0x80,1,0,0,0,0,0,7,0,0,0,0,0,0,0,42,0,0,0,0,0,0,0,0};\n"
-    "  if(g32(n,NET_TXD+8)!=54+28 || memcmp(n+NET_TXB+54,want,28)!=0) return 71;\n"
-    "  free(n); free(m); return 0;\n"
-    "}\n"
-    (leaf-regress-c-edge)
-    "int main(int argc, char **argv){\n"
-    "  if(argc!=3) return 2;\n"
-    "  FILE *wf=fopen(argv[2],\"rb\"); if(!wf) return 3;\n"
-    "  fseek(wf,0,SEEK_END); size_t wn=(size_t)ftell(wf); fseek(wf,0,SEEK_SET);\n"
-    "  char *w=calloc(1,wn+1); if(!w||fread(w,1,wn,wf)!=wn) return 4; fclose(wf);\n"
-    "  const char *inc=strstr(w,\".incbin \\\"\"); if(!inc) return 5;\n"
-    "  unsigned long off=strtoul(strstr(inc,\"\\\",\")+2,NULL,10);\n"
-    "  const char *p=strstr(w,\".set net_poll, smp_net_leaves+\"); if(!p) return 6;\n"
-    "  unsigned long po=strtoul(p+strlen(\".set net_poll, smp_net_leaves+\"),NULL,10);\n"
-    "  int fd=open(argv[1],O_RDONLY); struct stat st; if(fd<0||fstat(fd,&st)) return 7;\n"
-    "  uint8_t *mm=mmap(NULL,(size_t)st.st_size,PROT_READ|PROT_EXEC,MAP_PRIVATE,fd,0);\n"
-    "  close(fd); if(mm==MAP_FAILED) return 8;\n"
-    "  signal(SIGILL,on_trap); signal(SIGSEGV,on_trap); signal(SIGBUS,on_trap);\n"
-    "  poll_fn aos=(poll_fn)(mm+off+po);\n"
-    "  g_stage=\"aos edge checks\"; int rc1=run_one(aos); g_stage=\"c edge checks\"; int rc2=run_one(net_poll);\n"
-    "  int rc3=run_misaligned(aos,\"aos budget<=0 on a misaligned net region\");\n"
-    "  int rc4=run_misaligned(net_poll,\"c budget<=0 on a misaligned net region\");\n"
-    "  int rc5=run_bcast(aos,net_poll);\n"
-    "  if(rc1||rc2||rc3||rc4||rc5){\n"
-    "    fprintf(stderr,\"aos=%d c=%d misaligned(aos=%d c=%d) bcast=%d\\n\",rc1,rc2,rc3,rc4,rc5); return 1;\n"
-    "  }\n"
-    "  return 0;\n"
-    "}\n"))
-
-;; C probe pieces for leaf-regress-c: the trap reporter, net_poll with budget<=0 on a misaligned net region (must
-;; return 0 and leave the region untouched) and the broadcast-MAC demux matrix (Alien-S and C must leave identical
-;; regions; broadcast IPv4 is dropped as "other" even when the device MAC is ff:ff:ff:ff:ff:ff).
-(def- leaf-regress-c-edge () -> str
-  (cat
-    "static const char *volatile g_stage=\"start\";\n"
-    "static void on_trap(int s){\n"
-    "  (void)s; const char *p=g_stage;\n"
-    "  if(write(2,\"trap in \",8)<0||write(2,p,strlen(p))<0||write(2,\"\\n\",1)<0) _exit(71);\n"
-    "  _exit(70);\n"
-    "}\n"
-    "static int run_misaligned(poll_fn fn, const char *who){\n"
-    "  uint8_t *raw=aligned_alloc(4096,NET_LEN+4096), *m=aligned_alloc(4096,4096), *snap=malloc(NET_LEN), f[64];\n"
-    "  if(!raw||!m||!snap) return 1;\n"
-    "  static const i64 bs[3]={0,-1,INT64_MIN};\n"
-    "  for(int a=1;a<4;++a){\n"
-    "    uint8_t *n=raw+a; uint16_t u=0; init_n(n,m);\n"
-    "    size_t l=w_udp_frame(f,40000,7,\"hi\",2,0); push_f(n,&u,f,l); memcpy(snap,n,NET_LEN);\n"
-    "    for(int k=0;k<3;++k){\n"
-    "      g_stage=who;\n"
-    "      if(fn(m,512,n,NET_LEN,bs[k])!=0 || memcmp(snap,n,NET_LEN)!=0) return 100+3*a+k;\n"
-    "    }\n"
-    "  }\n"
-    "  free(raw); free(m); free(snap); return 0;\n"
-    "}\n"
-    "static int run_bcast(poll_fn a, poll_fn c){\n"
-    "  uint8_t *n=aligned_alloc(4096,NET_LEN), *m=aligned_alloc(4096,4096), *sn=malloc(NET_LEN), *sm=malloc(4096);\n"
-    "  uint8_t f[2048]; static const uint8_t bmac[6]={0xff,0xff,0xff,0xff,0xff,0xff};\n"
-    "  if(!n||!m||!sn||!sm) return 1;\n"
-    "  for(int k=0;k<6;++k){\n"
-    "    i64 r0=0;\n"
-    "    size_t l=k>>1==2 ? w_arp_frame(f,w_guest_ip) : w_udp_frame(f,40000,7,\"hi\",2,(k>>1)?WF_BCAST:0);\n"
-    "    for(int w=0;w<2;++w){\n"
-    "      uint16_t u=0; init_n(n,m); if(k&1) memcpy(n+H_MAC,bmac,6);\n"
-    "      push_f(n,&u,f,l);\n"
-    "      g_stage=w?\"c broadcast-MAC demux\":\"aos broadcast-MAC demux\";\n"
-    "      i64 r=(w?c:a)(m,512,n,NET_LEN,32);\n"
-    "      if(!w){r0=r; memcpy(sn,n,NET_LEN); memcpy(sm,m,4096);}\n"
-    "      else if(r!=r0 || memcmp(sn,n,NET_LEN)!=0 || memcmp(sm,m,4096)!=0) return 120+k;\n"
-    "    }\n"
-    "    if(k==3 && (r0!=1 || g64(n,H_TXAV)!=0 || g64(n,C_DOTHER)!=1)) return 130;\n"
-    "  }\n"
-    "  free(n); free(m); free(sn); free(sm); return 0;\n"
-    "}\n"))
-
-;; Report name of the direct leaf regression probe.
-(def- leaf-regress-name () -> str
-  "leaf net_poll budget<=0 (+misaligned), broadcast-MAC demux, strict CRLF HTTP/1.[01] & RPC op==1 parity (Alien-S + C)")
-
-;; Direct leaf regression probe for net_poll budget<=0 (also misaligned), broadcast-MAC demux, strict CRLF
-;; HTTP/1.[01] and malformed RPC op==1 parity on the Alien-S and C twins.
-(def- check-leaf-regress ((work str)) -> sym (!fs-ro !fs !exec !io)
-  (let ((cc-bin (sh/which "cc")))
-    (if (null cc-bin)
-      (skip (leaf-regress-name) "cc not found")
-      (let* ((src (cat work "/leaf_regress.c"))
-             (bin (cat work "/leaf_regress"))
-             (_ (write-file src (leaf-regress-c)))
-             (cc (sh/exec-timeout 60 nil
-                   (list cc-bin "-std=c11" "-O2" "-no-pie" "-I" "examples/alien_os/smp_net_x64"
-                         src (cat work "/net_c.o") (cat work "/vmm-vnet-leaves.o") "-o" bin)
-                   nil))
-             (run (if (fx= (at cc 0) 0)
-                    (sh/exec-timeout 30 nil
-                      (list bin (cat work "/smp-net-leaves.elf") (cat work "/smp-net-leaves.S")) nil)
-                    cc)))
-        (report (fx= (at run 0) 0) (leaf-regress-name)
-                (if (fx= (at run 0) 0) "ok" (cat (at run 1) (at run 2))))))))
-
 ;; Boot, scheduler, isolation, architectural witness, shootdown and SMP stress checks of one guest build.
 (def- guest-checks ((work str) (kind str) (hp (vec bool))) -> (list sym) (!fs-ro !exec !io)
   (let* ((b1 (check-boot work kind 1)) (b2 (check-boot work kind 2)) (b4 (check-boot work kind 4))
@@ -1289,14 +1134,13 @@
          (sc (check-stale-cleanup work))
          (ts (check-twin-symbols work))
          (vu (check-vnet-unit work))
-         (lr (check-leaf-regress work))
          (ls (check-leaf-security work))
          (sb (check-sk-leaf-bounds work))
          (ve (check-vmm-elf work))
          (va (check-vmm-args work))
          (nk (check-no-kvm-77 work))
          (si (check-script-inputs work)))
-    (append v (list mg sc ts vu lr ls sb) ve (list va) nk si)))
+    (append v (list mg sc ts vu) ls (list sb) ve (list va) nk si)))
 
 ;; Builds into work and runs every check, returning #(statuses kvm-statuses).
 (def- run-suite ((work str) (require-kvm bool)) -> (vec any) (!fs-ro !fs !exec !io)

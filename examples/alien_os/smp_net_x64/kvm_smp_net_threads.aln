@@ -1,18 +1,21 @@
 ;;; Pure-Alien multi-threaded VMM runtime for kvm_smp_net (--lib per-thread TC):
 ;;; vm_finish, COM1 I/O wrapper, vCPU KVM_RUN loop, VirtIO-Net RX/poll device threads,
-;;; and watchdog thread. Keep one lock across each VirtIO poll transaction; the
-;;; admission leaves never need a callback into this thread's Alien runtime.
+;;; and watchdog thread. Every device event is one kvm_smp_net_device.aln leaf that takes the
+;;; Vnet lock itself and never calls back into this thread's Alien runtime.
 
 (module kvm_smp_net_threads
   (export thr-entry write-all-loop)
 
   (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
-  (extern-c c-ioctl-u64 "ksn_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i64)
-  (extern-c c-ioctl-ptr "ksn_ioctl_ptr" ((fd i32) (req u64) (arg c-ptr)) -> i64)
-  (extern-c c-io-policy "handle_io" ((run c-ptr) (extent i64) (snapshot c-ptr)) -> i64)
-  (extern-c c-vnet-mmio "ksn_vnet_mmio" ((cpu i32)) -> i32)
-  (extern-c c-tx "vnet_tx_drain" ((v c-ptr)) -> i32)
-  (extern-c c-rx "vnet_rx_deliver" ((v c-ptr) (f c-ptr) (n u64)) -> i32)
+  ;; ioctl returns a C int: only its low 32 bits are defined, so a 64-bit binding can read -1 as 4294967295.
+  (extern-c c-ioctl-u64 "ksn_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
+  (extern-c c-ioctl-ptr "ksn_ioctl_ptr" ((fd i32) (req u64) (arg c-ptr)) -> i32)
+  (extern-c c-io-policy "ksn_io_exit" ((run c-ptr) (extent i64) (snapshot c-ptr) (n i64)) -> i64)
+  (extern-c c-vnet-mmio "ksn_vnet_mmio"
+    ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (run c-ptr) (rn i64)) -> i64)
+  (extern-c c-vnet-tx "ksn_vnet_tx" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64)) -> i64)
+  (extern-c c-vnet-rx "ksn_vnet_rx" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (f c-ptr) (n i64)) -> i64)
+  (extern-c c-vnet-poll "ksn_vnet_poll" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (f c-ptr) (n i64)) -> i64)
   (extern-c c-set-imex "ksn_set_imex" ((cpu i32)) -> void)
   (extern-c c-vnet-flag "ksn_vnet_flag" ((which i32)) -> i32)
   (extern-c c-pause "ksn_pause" () -> void)
@@ -53,6 +56,9 @@
   (def- now-ns ((ts int)) -> i64 !ffi
     (c-clock-gettime 1 ts)
     (fx+ (fx* (as-fx (ffi-read-i64 ts 0)) 1000000000) (as-fx (ffi-read-i64 ts 8))))
+
+  ;; Host address of the 270336-byte DMA window, recorded in the Vnet before any device thread starts.
+  (def- dma-of ((vnet-p int)) -> int !ffi (ffi-read-u64 vnet-p 40))
 
   ;; Write all n bytes from buf to fd, retrying on EINTR.
   (def write-all-loop ((fd i64) (buf int) (off i64) (n i64)) -> bool !ffi
@@ -230,7 +236,7 @@
   ;; Snapshot the kernel-owned fields once, between KVM_RUNs on this vCPU.
   ;; The vCPU mapping is at least sizeof(kvm_run); form no payload pointer before validation.
   (def- handle-io ((cpu i64) (run int) (extent i64) (snapshot int)) -> i64 (!io !ffi)
-    (let* ((action (c-io-policy run extent snapshot))
+    (let* ((action (c-io-policy run extent snapshot 16))
            (dir (ffi-read-u8 snapshot 0))
            (width (ffi-read-u8 snapshot 1))
            (port (ffi-read-u16 snapshot 2))
@@ -291,7 +297,8 @@
       t))
 
   ;; Main KVM_RUN loop for vCPU `cpu`.
-  (def- vcpu-loop ((cpu i64) (vcpu-fd i64) (run int) (run-sz i64) (st-p int) (kicks int) (zts int)) -> bool (!io !ffi)
+  (def- vcpu-loop ((cpu i64) (vcpu-fd i64) (run int) (run-sz i64) (st-p int) (vnet-p int) (dma int) (kicks int) (zts int))
+    -> bool (!io !ffi)
     (if (not (= (c-vm-ctrl st-p 128 0 0) 0)) t
       (let ((rc (as-fx (c-ioctl-u64 vcpu-fd 44672 0))))
         (if (fx< rc 0)
@@ -301,7 +308,7 @@
                 (if (and (fx= e 4) (= (c-vm-ctrl st-p 128 0 0) 0))
                   (c-sigtimedwait kicks 0 zts)
                   nil)
-                (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts))
+                (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p dma kicks zts))
               (progn
                 (print-err (cat "kvm_smp_net: vcpu " (str cpu) " KVM_RUN failed errno=" (str e)))
                 (vm-finish-str 1 "KVM_RUN failed")
@@ -310,13 +317,13 @@
             (cond
               ((fx= act 1)
                (handle-io cpu run run-sz (ffi-ptr-add zts 16))
-               (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts))
-              ((and (fx= act 2) (fx= (as-fx (c-vnet-mmio cpu)) 0))
-               (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts))
-              ((fx= act 0) (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts))
+               (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p dma kicks zts))
+              ((and (fx= act 2) (= (c-vnet-mmio vnet-p 1968 dma 270336 run run-sz) 0))
+               (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p dma kicks zts))
+              ((fx= act 0) (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p dma kicks zts))
               (t
                (fail-vcpu-exit vcpu-fd cpu run act)
-               (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts))))))))
+               (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p dma kicks zts))))))))
 
   ;; Fail closed immediately if a VMM worker thread fails to allocate its scratch buffers.
   (def- fail-thr-oom ((tag str)) -> bool (!io !ffi)
@@ -335,6 +342,7 @@
                  (opt-p (ffi-read-u64 ptrs 8))
                  (st-p (ffi-read-u64 ptrs 16))
                  (bar-p (ffi-read-u64 ptrs 64))
+                 (vnet-p (ffi-ptr-add (ffi-read-u64 ptrs 88) -192))
                  (pin (as-fx (ffi-read-i32 opt-p (fx* cpu 4))))
                  (sfb (as-fx (ffi-read-i32 vm-p 4)))
                  (vcpu-fd (as-fx (ffi-read-i32 vm-p (fx+ 8 (fx* cpu 4)))))
@@ -363,23 +371,21 @@
                   nil)
                 ;; No vCPU runs (and so none can call vm_finish, which signals thread[]) until main created them all.
                 (c-barrier-wait bar-p)
-                (vcpu-loop cpu vcpu-fd run run-sz st-p kicks zts)
+                (vcpu-loop cpu vcpu-fd run run-sz st-p vnet-p (dma-of vnet-p) kicks zts)
                 (ffi-free-buf kicks 128)
                 (ffi-free-buf zts 32)
                 t)))))))
 
   ;; Retry RX frame delivery up to 2 seconds until a receive buffer is posted or VM stops.
-  (def- rx-deliver-loop ((f int) (n i64) (t0 i64) (ts int) (st-p int) (vnet-p int)) -> bool !ffi
-    (c-mutex-lock vnet-p)
-    (let ((rrc (as-fx (c-rx vnet-p f n))))
-      (c-mutex-unlock vnet-p)
+  (def- rx-deliver-loop ((f int) (n i64) (t0 i64) (ts int) (st-p int) (vnet-p int) (dma int)) -> bool !ffi
+    (let ((rrc (as-fx (c-vnet-rx vnet-p 1968 dma 270336 f n))))
       (cond
         ((or (not (fx= rrc 0)) (not (= (c-vm-ctrl st-p 128 0 0) 0))) t)
         ((fx> (fx- (now-ns ts) t0) 2000000000) (c-inc-u64 vnet-p 400 384) t)
-        (t (c-sched-yield) (rx-deliver-loop f n t0 ts st-p vnet-p)))))
+        (t (c-sched-yield) (rx-deliver-loop f n t0 ts st-p vnet-p dma)))))
 
   ;; Blocking poll() loop for notify-mode VirtIO-Net device thread.
-  (def- rx-loop ((st-p int) (vnet-p int) (vfd i64) (verr int) (f int) (pfd int) (ts int)) -> bool !ffi
+  (def- rx-loop ((st-p int) (vnet-p int) (dma int) (vfd i64) (verr int) (f int) (pfd int) (ts int)) -> bool !ffi
     (if (not (= (c-vm-ctrl st-p 128 0 0) 0)) t
       (let* ((want-tx (not (fx= (as-fx (c-vnet-flag 1)) 0)))
              (ev (if want-tx 5 1)))
@@ -387,10 +393,10 @@
         (ffi-write-u16 pfd 4 ev)
         (ffi-write-u16 pfd 6 0)
         (if (fx<= (as-fx (c-poll pfd 1 10)) 0)
-          (rx-loop st-p vnet-p vfd verr f pfd ts)
+          (rx-loop st-p vnet-p dma vfd verr f pfd ts)
           (let ((rev (ffi-read-u16 pfd 6)))
             (if (not (fx= (fxand rev 4) 0))
-              (progn (c-mutex-lock vnet-p) (c-tx vnet-p) (c-mutex-unlock vnet-p)) nil)
+              (c-vnet-tx vnet-p 1968 dma 270336) nil)
             (if (not (fx= (as-fx (c-vnet-flag 0)) 0))
               (progn (vm-finish 1 verr) t)
               (progn
@@ -399,9 +405,9 @@
                     (cond
                       ((fx< n 0) nil)
                       ((or (fx= n 0) (fx> n 1514)) (c-inc-u64 vnet-p 400 384))
-                      (t (rx-deliver-loop f n (now-ns ts) ts st-p vnet-p))))
+                      (t (rx-deliver-loop f n (now-ns ts) ts st-p vnet-p dma))))
                   nil)
-                (rx-loop st-p vnet-p vfd verr f pfd ts))))))))
+                (rx-loop st-p vnet-p dma vfd verr f pfd ts))))))))
 
   ;; Entry point for notify-mode VirtIO-Net device pthread.
   (def rx-thread () -> bool (!io !ffi)
@@ -427,22 +433,15 @@
                  (dev-cpu (as-fx (ffi-read-i32 opt-p 16))))
             (ffi-free-buf ptrs 136)
             (pin-self dev-cpu)
-            (rx-loop st-p vnet-p vfd verr f pfd ts)
+            (rx-loop st-p vnet-p (dma-of vnet-p) vfd verr f pfd ts)
             (ffi-free-buf f 2048)
             (ffi-free-buf pfd 8)
             (ffi-free-buf ts 16)
             t)))))
 
-  ;; Busy-poll loop for poll-mode VirtIO-Net device thread.
-  (def- poll-step ((v int) (f int) (n i64) (have i64)) -> i64 !ffi
-    (c-mutex-lock v)
-    (let* ((rrc (if (fx= have 0) 0 (as-fx (c-rx v f n))))
-           (sent (as-fx (c-tx v))))
-      (c-mutex-unlock v)
-      (fxor (if (or (fx> rrc 0) (fx> sent 0)) 1 0) (if (fx= rrc 0) 0 2))))
-
-  ;; Retry a held frame until consumed or dropped, servicing TX on each pass.
-  (def- poll-loop ((st-p int) (vnet-p int) (vfd i64) (f int) (have i64) (len-n i64)) -> bool !ffi
+  ;; Busy-poll loop for the poll-mode device thread: retry a held frame until consumed or dropped, servicing TX
+  ;; under the same lock on each pass.
+  (def- poll-loop ((st-p int) (vnet-p int) (dma int) (vfd i64) (f int) (have i64) (len-n i64)) -> bool !ffi
     (if (not (= (c-vm-ctrl st-p 128 0 0) 0)) t
       (let* ((nv (if (fx= have 0) (as-fx (c-recv vfd f 2048 64)) len-n))
              (h1 (cond
@@ -451,11 +450,11 @@
                    ((and (fx>= nv 1) (fx<= nv 1514)) 1)
                    (t (c-inc-u64 vnet-p 400 384) 0)))
              (n1 (if (fx= h1 1) nv 0))
-             (sr (poll-step vnet-p f n1 h1))
+             (sr (as-fx (c-vnet-poll vnet-p 1968 dma 270336 f n1)))
              (did (fxand sr 1))
              (h2 (if (not (fx= (fxand sr 2) 0)) 0 h1)))
         (if (fx= did 0) (c-pause) nil)
-        (poll-loop st-p vnet-p vfd f h2 n1))))
+        (poll-loop st-p vnet-p dma vfd f h2 n1))))
 
   ;; Entry point for poll-mode VirtIO-Net device pthread.
   (def poll-thread () -> bool (!io !ffi)
@@ -476,7 +475,7 @@
                  (dev-cpu (as-fx (ffi-read-i32 opt-p 16))))
             (ffi-free-buf ptrs 136)
             (pin-self dev-cpu)
-            (poll-loop st-p vnet-p vfd f 0 0)
+            (poll-loop st-p vnet-p (dma-of vnet-p) vfd f 0 0)
             (ffi-free-buf f 2048)
             t)))))
 

@@ -1,5 +1,5 @@
 ;;; examples/alien_os/smp_net_x64/smp_kernel_leaves_2.aln -- Freestanding dual-arch (x86-64 + AArch64)
-;;; --strict-unpriv Typed Alien-S leaves for smp_kernel.c: per-CPU table accessors, acquire-ordered
+;;; --strict-unpriv Typed Alien-S leaves for the Ring-0 kernel: per-CPU table accessors, acquire-ordered
 ;;; scheduler stop/CR3 decision, atomic flag-leak & CR4 mask sync, and BSP context helpers.
 
 ;; Freestanding dual-arch --strict-unpriv auxiliary kernel leaves part 1 (5 leaves).

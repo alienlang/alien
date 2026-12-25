@@ -14,7 +14,8 @@
 
 (extern-c c-socketpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
-(extern-c c-init-vnet "vnet_init_net_region" ((v c-ptr) (net c-ptr) (gpa u64) (fd i32) (poll i32)) -> void)
+(extern-c c-vnet-init "ksn_vnet_init_net"
+  ((v c-ptr) (vn i64) (self c-ptr) (net c-ptr) (gpa u64) (fd-poll i64)) -> i64)
 (extern-c c-mutex-init "pthread_mutex_init" ((mutex c-ptr) (attr c-ptr)) -> i32)
 (extern-c c-get-ptrs "ksn_get_ptrs" ((out c-ptr)) -> void)
 (extern-c c-barrier-init "pthread_barrier_init" ((b c-ptr) (attr c-ptr) (cnt u32)) -> i32)
@@ -86,8 +87,10 @@
                         (thr-fn (ffi-read-u64 ptrs 112)))
                     (let* ((poll (as-fx (ffi-read-i32 opt-p 24)))
                            (dev-tag (if (fx= poll 0) 4 5)))
-                      (c-init-vnet vnet (ffi-ptr-add ram 25165824) 25165824 fd0 poll)
                       (cond
+                        ((not (= (c-vnet-init vnet 1968 vnet (ffi-ptr-add ram 25165824) 25165824
+                                  (fxor (fxand fd0 4294967295) (fxshl poll 32))) 0))
+                         (print-err "kvm_smp_net: VirtIO-Net init failed") (vec -1 0 0))
                         ((not (= (c-mutex-init (ffi-read-u64 ptrs 48) 0) 0))
                          (print-err "kvm_smp_net: COM1 mutex init failed") (vec -1 0 0))
                         ((not (fx= (as-fx (c-pthread-create tids 0 thr-fn dev-tag)) 0))
@@ -147,7 +150,7 @@
               (wire/WireRes-failures wr) (wire/WireRes-last-err wr)
               tx rx drops notifies)))))))
 
-;; Main entry point for kvm_smp_net invoked from thin C main() after alien_lib_init().
+;; Main entry point for kvm_smp_net invoked from the emitted main() after alien_lib_init().
 (def aln-main ((argc i64) (argv int)) -> i64 (!io !ffi)
   (let* ((args (if (fx> argc 1) (argv-to-list argv 1 argc nil) nil))
          (cfg (cli/parse-smp-args args)))

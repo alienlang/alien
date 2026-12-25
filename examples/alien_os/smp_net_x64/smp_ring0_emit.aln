@@ -1,7 +1,7 @@
 ;;; examples/alien_os/smp_net_x64/smp_ring0_emit.aln -- Pure-Alien EM_X86_64 relocatable object
 ;;; emitter for Ring-0 smp-kcore.o (replacing uart_write, panic, record_cpu_prot, cpu_init,
 ;;; start_timer, sched_step, trap_dispatch, ap_main, exec_core_leaf, exec_net_poll_loop,
-;;; sk_run_bsp, and kernel_main of smp_kernel.c), with 0 SIMD/x87 instructions.
+;;; sk_run_bsp, and kernel_main), with 0 SIMD/x87 instructions.
 
 (module smp_ring0_emit
   (import smp_x64_asm :as a)
@@ -607,7 +607,7 @@
       (let ((d (car ds)))
         (push-bss-syms (cdr ds) (cons (vec (at d 0) 1 1 3 (at d 1) (at d 2)) acc)))))
 
-  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime and .bss buffers linked with smp_kernel.c.
+  ;; Emit smp-kcore.o: full Ring-0 SMP kernel runtime and .bss buffers linked with smp_guest_entry.aln.
   (def emit-smp-kcore-obj ((out-path str)) -> bool !fs
     (let* ((ext (sk-ext-names))
            (bds (sk-bss-defs))

@@ -1,29 +1,7 @@
-/* Preprocessor ABI for the unmodified C -O3 twin, C parity probe and Linux UAPI checks.
- * Guest-only layouts live in smp_guest_abi.aln; the emitted leaves use net_emit.aln. */
+/* Layouts of the C -O3 twin (net_c.c) only. The Alien-S leaves it is measured against take the same
+ * values from net_emit.aln; check_uapi_pins.aln pins these macros at build time. */
 #ifndef SMP_NET_H
 #define SMP_NET_H
-
-/* ---- Guest physical map (identity-mapped by the guest) ---- */
-#define G_RAM_SIZE 0x4000000ull     /* 64 MiB */
-#define G_AP_TRAMP 0x8000ull        /* SIPI vector 0x08 */
-#define G_DOM_POOL 0x1000000ull     /* domain page tables and frames */
-#define G_DOM_POOL_END 0x1800000ull
-#define G_NET 0x1800000ull          /* virtio-net rings and buffers (NET_LEN bytes) */
-#define G_VNET_MMIO 0xd0000000ull   /* virtio-mmio v2 window, 512 bytes */
-#define G_VNET_MMIO_SIZE 0x200ull
-#define G_LAPIC 0xfee00000ull
-#define G_PVH_INFO 0x6000ull
-#define G_PVH_MEMMAP 0x6040ull
-#define G_PVH_CMDLINE 0x6100ull
-#define G_PVH_END 0x7000ull
-#define G_SHUTDOWN_PORT 0x604
-#define G_SHUTDOWN_NMI 0x2002      /* Distinguishes the fatal NMI path from ordinary guest failure. */
-
-#define MAX_CPUS 4
-#define VEC_TIMER 0x30
-#define VEC_SHOOT 0x40
-#define VEC_KICK 0x41
-#define VEC_SPURIOUS 0xff
 
 /* ---- Net region (net_emit.aln K- constants) ---- */
 #define NET_Q 64
@@ -31,7 +9,6 @@
 #define NET_FRAME_MAX 1514
 #define NET_RX_MAX (VIRTIO_NET_HDR_SIZE + NET_FRAME_MAX)
 #define NET_LEN 0x43000
-#define NET_DMA_OFF 0x1000 /* device DMA starts at the first ring; the control page below it stays guest-private */
 #define NET_RXD 0x1000
 #define NET_RXA 0x1400
 #define NET_RXU 0x1800
@@ -94,17 +71,13 @@
 /* ---- Scheduler table (sched_* leaves) ---- */
 #define ST_LEN 8192
 #define ST_ND 16
-#define ST_DOM(d) ((d) * 256)
 #define ST_CPU(c) (4096 + (c) * 256)
 #define ST_STOP 6144
-#define D_STATE 0
 #define D_AFF 4
 #define D_CPU 8
-#define D_KIND 12
 #define D_RUNS 16
 #define D_PREEMPT 24
 #define D_MIGR 32
-#define D_CR3 40
 #define D_FVEC 48
 #define D_FCPU 52
 #define D_FCR2 56
@@ -118,7 +91,6 @@
 #define P_IDLE 32
 #define P_CR2 40
 #define P_CTX 80
-#define DS_FREE 0
 #define DS_RUNNABLE 1
 #define DS_RUNNING 2
 #define DS_FAULTED 3
@@ -132,9 +104,5 @@
 #define MB_APIC 16
 #define MB_OTHERS 24 /* the sender's all-other-CPUs mask (shorthand IPI) */
 #define MB_ACK(c) (64 + (c) * 64)
-
-/* ---- Network identities of the test wire ---- */
-#define GUEST_IP_BYTES 10, 0, 2, 15
-#define GUEST_MAC_BYTES 0x52, 0x54, 0x00, 0x12, 0x34, 0x56
 
 #endif

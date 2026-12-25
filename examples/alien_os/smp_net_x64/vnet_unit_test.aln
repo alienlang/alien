@@ -1,68 +1,89 @@
-;;; Pure-Alien host unit tests for vmm_vnet.h VirtIO-MMIO v2 protocol, ring placement,
-;;; DMA aperture isolation, backpressure recovery, and descriptor validation.
+;;; Pure-Alien host unit tests for the production VirtIO-MMIO v2 device (kvm_smp_net_device.aln
+;;; with vmm_vnet_leaves.aln): protocol, ring placement, DMA aperture isolation, backpressure recovery,
+;;; and descriptor validation.
 
-(extern-c c-handle-io "handle_io" ((run c-ptr) (extent i64) (snapshot c-ptr)) -> i64)
+(extern-c c-io-exit "ksn_io_exit" ((run c-ptr) (extent i64) (snapshot c-ptr) (n i64)) -> i64)
 (extern-c c-validate "ksn_elf_validate_loads" ((img c-ptr) (size i64) (entry i64)) -> i64)
-(extern-c c-vnet-bind "vnet_abi_bind" ((base c-ptr)) -> void)
-(extern-c c-vnet-init-dev "vnet_init_dev"
-  ((v c-ptr) (dma c-ptr) (base u64) (sz u64) (fd i32) (poll i32)) -> void)
-(extern-c c-vnet-init-net "vnet_init_net_region"
-  ((v c-ptr) (net c-ptr) (gpa u64) (fd i32) (poll i32)) -> void)
-(extern-c c-vnet-write-reg "vnet_write_reg" ((v c-ptr) (off u64) (val u32)) -> i32)
-(extern-c c-vnet-rd "vnet_abi_rd" ((v c-ptr) (off u64)) -> u32)
-(extern-c c-tx-drain "vnet_abi_tx_drain" ((v c-ptr)) -> i32)
-(extern-c c-rx-deliver "vnet_rx_deliver" ((v c-ptr) (frame c-ptr) (n u64)) -> i32)
-(extern-c c-gpa "vnet_gpa" ((v c-ptr) (a u64) (n u64)) -> u64)
-(extern-c c-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
-(extern-c c-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
-(extern-c c-mutex-destroy "pthread_mutex_destroy" ((m c-ptr)) -> i32)
+(extern-c c-gpa-leaf "vnet_aln_gpa" ((v c-ptr) (vn i64) (a u64) (n u64)) -> u64)
+(extern-c c-init "ksn_vnet_init"
+  ((v c-ptr) (vn i64) (self c-ptr) (dma c-ptr) (base u64) (size i64) (fd-poll i64)) -> i64)
+(extern-c c-init-net "ksn_vnet_init_net"
+  ((v c-ptr) (vn i64) (self c-ptr) (net c-ptr) (gpa u64) (fd-poll i64)) -> i64)
+(extern-c c-mmio "ksn_vnet_mmio" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (run c-ptr) (rn i64)) -> i64)
+(extern-c c-tx "ksn_vnet_tx" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64)) -> i64)
+(extern-c c-rx "ksn_vnet_rx" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (f c-ptr) (n i64)) -> i64)
+(extern-c c-poll "ksn_vnet_poll" ((v c-ptr) (vn i64) (dma c-ptr) (dn i64) (f c-ptr) (n i64)) -> i64)
 (extern-c c-raw-sockpair "socketpair" ((dom i32) (ty i32) (proto i32) (sv c-ptr)) -> i32)
 (extern-c c-setsockopt "setsockopt" ((fd i32) (lvl i32) (opt i32) (val c-ptr) (len u32)) -> i32)
 (extern-c c-send "send" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
 (extern-c c-recv "recv" ((fd i32) (buf c-ptr) (n u64) (flags i32)) -> i64)
 (extern-c c-close "close" ((fd i32)) -> i32)
 (extern-c c-errno-loc "__errno_location" () -> c-ptr)
-(extern-c c-mmap "mmap" ((addr u64) (len u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
-(extern-c c-mprotect "mprotect" ((addr c-ptr) (len u64) (prot i32)) -> i32)
+
+;; Thread entry the test suite links in: 50,000 ksn_vnet_mmio calls on #(vnet dma dma-len kvm_run) at its argument.
+(extern-c c-hammer-fn "vnet_hammer_fn" () -> u64)
+(extern-c c-thread-create "pthread_create" ((t c-ptr) (attr c-ptr) (fn u64) (arg c-ptr)) -> i32)
+(extern-c c-attr-init "pthread_attr_init" ((a c-ptr)) -> i32)
+(extern-c c-attr-destroy "pthread_attr_destroy" ((a c-ptr)) -> i32)
+(extern-c c-attr-stack "pthread_attr_setstacksize" ((a c-ptr) (n u64)) -> i32)
+(extern-c c-thread-join "pthread_join" ((t u64) (ret c-ptr)) -> i32)
 
 ;; Convert int to fixnum i64 safely.
 (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-;; Allocate and zero a 400-byte Vnet struct buffer.
+;; Resolve a guest DMA span to its host address, or 0 outside the aperture.
+(def- c-gpa ((v int) (a int) (n int)) -> int !ffi (c-gpa-leaf v 400 a n))
+
+;; Allocate and zero one Vnet with its TX snapshot.
 (def- c-vnet-new () -> int !ffi
-  (let ((v (ffi-alloc-buf 400)))
-    (if (not (= v 0)) (ffi-memset v 0 400) nil)
+  (let ((v (ffi-alloc-buf 1968)))
+    (if (not (= v 0)) (ffi-memset v 0 1968) nil)
     v))
 
-;; Free a 400-byte Vnet struct buffer.
+;; Free one Vnet.
 (def- c-vnet-free ((v int)) -> bool !ffi
-  (ffi-free-buf v 400)
+  (ffi-free-buf v 1968)
   t)
 
-;; Destroy the Vnet mutex at offset 0.
-(def- c-vnet-destroy ((v int)) -> bool !ffi
-  (c-mutex-destroy v)
-  t)
+;; Initialize a device over [base, base+size) mapped at dma.
+(def- c-vnet-init-dev ((v int) (dma int) (base int) (size i64) (fd i64) (poll i64)) -> bool !ffi
+  (= (c-init v 1968 v dma base size (fxor (fxand fd 4294967295) (fxshl poll 32))) 0))
 
-;; Issue one 4-byte MMIO write to Vnet register off (locked, alignment/range-checked).
-(def- c-wr ((v int) (off i64) (val i64)) -> i64 !ffi
-  (if (or (not (fx= (fxand off 3) 0)) (fx< off 0) (fx>= off 512)) -1
-    (progn
-      (c-mutex-lock v)
-      (let ((rc (as-fx (c-vnet-write-reg v off val))))
-        (c-mutex-unlock v)
-        rc))))
+;; Initialize a device over the production net region mapped at net.
+(def- c-vnet-init-net ((v int) (net int) (gpa i64) (fd i64) (poll i64)) -> bool !ffi
+  (= (c-init-net v 1968 v net gpa (fxor (fxand fd 4294967295) (fxshl poll 32))) 0))
 
-;; Issue one 4-byte MMIO read from Vnet register off (locked, alignment/range-checked).
-(def- c-rd ((v int) (off i64)) -> i64 !ffi
-  (if (or (not (fx= (fxand off 3) 0)) (fx< off 0) (fx>= off 512)) 0
-    (progn
-      (c-mutex-lock v)
-      (let ((val (as-fx (c-vnet-rd v off))))
-        (c-mutex-unlock v)
-        val))))
+;; DMA window recorded by init: host base and length.
+(def- dma-of ((v int)) -> int !ffi (ffi-read-u64 v 40))
+;; DMA window length.
+(def- dma-len ((v int)) -> i64 !ffi (as-fx (ffi-read-u64 v 56)))
 
-;; Read Vnet test-inspected fields matching Vnet struct offsets (sizeof=400).
+;; Drain queued TX frames; returns the number sent.
+(def- c-tx-drain ((v int)) -> i64 !ffi (as-fx (c-tx v 1968 (dma-of v) (dma-len v))))
+
+;; Deliver one wire frame.
+(def- c-rx-deliver ((v int) (f int) (n i64)) -> i64 !ffi (as-fx (c-rx v 1968 (dma-of v) (dma-len v) f n)))
+
+;; Issue one KVM_EXIT_MMIO through the production entry point; returns #(rc data), and data is -1 on refusal.
+(def- mmio ((v int) (gpa i64) (size i64) (write i64) (val i64)) -> (vec i64) !ffi
+  (let ((run (ffi-alloc-buf 56)))
+    (ffi-memset run 0 56)
+    (ffi-write-u64 run 32 gpa)
+    (write-u32-le run 40 val)
+    (write-u32-le run 48 size)
+    (ffi-write-u8 run 52 write)
+    (let* ((rc (as-fx (c-mmio v 1968 (dma-of v) (dma-len v) run 56)))
+           (data (if (fx= rc 0) (read-u32-le run 40) -1)))
+      (ffi-free-buf run 56)
+      (vec rc data))))
+
+;; One 4-byte register write at window offset off.
+(def- c-wr ((v int) (off i64) (val i64)) -> i64 !ffi (at (mmio v (fx+ 3489660928 off) 4 1 val) 0))
+
+;; One 4-byte register read at window offset off.
+(def- c-rd ((v int) (off i64)) -> i64 !ffi (at (mmio v (fx+ 3489660928 off) 4 0 0) 1))
+
+;; Read Vnet test-inspected fields matching the 400-byte Vnet layout.
 (def- c-field ((v int) (which i64)) -> int !ffi
   (cond
     ((fx= which 0) (ffi-read-u32 v 192))
@@ -116,29 +137,6 @@
 (def- c-recv-nb ((fd i64) (buf int) (cap i64)) -> i64 !ffi
   (as-fx (c-recv fd buf cap 64)))
 
-;; Find the last '/' index in path, or -1 if absent.
-(def- last-slash ((s str) (i i64) (last i64)) -> i64
-  (let ((p (string-find s "/" i)))
-    (if (fx< p 0) last (last-slash s (fx+ p 1) p))))
-
-;; Map sibling <work>/smp-host-vmm.bin executable and pass base pointer to vmm_vnet.h.
-(def- bind-vnet-blob () -> bool (!fs-ro !io !ffi)
-  (let* ((exe (car (sys-argv)))
-         (sl (last-slash exe 0 -1))
-         (dir (if (fx> sl 0) (sub exe 0 sl) "."))
-         (blob (read-file (cat dir "/smp-host-vmm.bin")))
-         (sz (len blob)))
-    (if (fx< sz 72)
-      (progn (print-err "VNET-UNIT: missing or truncated smp-host-vmm.bin") nil)
-      (let ((mm (c-mmap 0 sz 3 34 -1 0)))
-        (if (or (= mm 0) (= mm -1) (= mm 18446744073709551615))
-          (progn (print-err "VNET-UNIT: cannot mmap smp-host-vmm.bin") nil)
-          (progn
-            (ffi-write-bytes mm sz blob)
-            (if (not (fx= (as-fx (c-mprotect mm sz 5)) 0))
-              (progn (print-err "VNET-UNIT: cannot mprotect smp-host-vmm.bin") nil)
-              (progn (c-vnet-bind mm) t))))))))
-
 ;; Single-threaded test helpers for u16 ring indices.
 (def- c-store-u16-rel ((p int) (val i64)) -> bool !ffi
   (ffi-write-u16 p 0 val)
@@ -154,7 +152,7 @@
 ;; Test virtqueue ring size (8 descriptors).
 (def- qnum () -> i64 8)
 
-;; Shared ring and buffer offsets matching smp_net.h.
+;; Shared ring and buffer offsets of the guest net region.
 (def- rx-desc () -> i64 4096)
 ;; RX available ring offset (0x1400).
 (def- rx-avail () -> i64 5120)
@@ -184,7 +182,7 @@
 ;; Control-page object table offset (768).
 (def- net-objs () -> i64 768)
 
-;; VirtIO-MMIO register offsets from smp_net.h.
+;; VirtIO-MMIO register offsets.
 (def- vm-drv-feat () -> i64 32)
 ;; DriverFeaturesSel register (0x024).
 (def- vm-drv-feat-sel () -> i64 36)
@@ -354,7 +352,6 @@
          (f (chk f (and (fx= (c-wr v (vm-queue-ready) 1) 0) (= (c-field v 7) 0) (= (c-field v 8) 0))
                  "QueueReady=1 resets cursors"))
          (f (chk f (fx< (c-wr v (vm-queue-notify) 2) 0) "invalid QueueNotify queue rejected")))
-    (c-vnet-destroy v)
     f))
 
 ;; Fill socket fd with 1400-byte datagrams until non-blocking EAGAIN, returning count sent.
@@ -404,7 +401,6 @@
                      (f (chk f (and (fx= (c-wr v (vm-queue-sel) 1) 0)
                                     (fx= (c-wr v (vm-queue-ready) 0) 0)
                                     (= (c-field v 1) 0)) "QueueReady=0 on q1 clears tx_pending")))
-                (c-vnet-destroy v)
                 (c-close bp0)
                 (c-close bp1)
                 f))))
@@ -421,7 +417,6 @@
     (post-avail ram (tx-avail) 0 0 1)
     (c-wr v (vm-queue-notify) 1)
     (let ((f1 (chk f (broken? v) msg)))
-      (c-vnet-destroy v)
       f1)))
 
 ;; Group 3: TX descriptor chaining, bounds, cycle detection, flags, runt, and runaway checks.
@@ -453,7 +448,6 @@
                         (fx= (c-recv-nb peer-fd got 128) 60) (= (ffi-read-u8 got 0) 171)
                         (fx= (c-recv-nb peer-fd got 128) 60) (= (ffi-read-u8 got 0) 42)
                         (fx= (c-recv-nb peer-fd got 128) -1)) "TX wrap drains each posted head once in order"))
-         (_ (c-vnet-destroy v))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 0 0 0 "zero-len TX descriptor rejected" f))
          (f (expect-tx-broken v ram dev-fd (tx-buf) (fx+ (vnet-hdr-sz) (fx+ (vnet-frame-max) 1)) 0 0
                               "oversized TX descriptor rejected" f))
@@ -463,7 +457,6 @@
          (_ (post-avail ram (tx-avail) 0 0 1))
          (_ (c-wr v (vm-queue-notify) 1))
          (f (chk f (broken? v) "oversized chained TX rejected"))
-         (_ (c-vnet-destroy v))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 16 (desc-next) 0 "self-loop TX chain rejected" f))
          (f (setup-live v ram dev-fd f))
          (_ (put-desc ram (tx-desc) 0 (tx-buf) 16 (desc-next) 1))
@@ -471,7 +464,6 @@
          (_ (post-avail ram (tx-avail) 0 0 1))
          (_ (c-wr v (vm-queue-notify) 1))
          (f (chk f (broken? v) "2-node cyclic TX chain rejected"))
-         (_ (c-vnet-destroy v))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 64 (desc-write) 0 "invalid TX WRITE flag rejected" f))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 64 4 0 "invalid TX INDIRECT flag rejected" f))
          (f (expect-tx-broken v ram dev-fd (tx-buf) 64 128 0 "invalid TX reserved flag rejected" f))
@@ -484,23 +476,20 @@
          (_ (post-avail ram (tx-avail) 0 0 1))
          (_ (c-wr v (vm-queue-notify) 1))
          (f (chk f (broken? v) "unnegotiated virtio_net_hdr flags rejected"))
-         (_ (c-vnet-destroy v))
          (f (setup-live v ram dev-fd f))
          (_ (post-avail ram (tx-avail) 0 0 (fx+ (qnum) 1)))
          (_ (c-wr v (vm-queue-notify) 1))
-         (f (chk f (broken? v) "runaway TX avail index rejected"))
-         (_ (c-vnet-destroy v)))
+         (f (chk f (broken? v) "runaway TX avail index rejected")))
     (ffi-free-buf got 128)
     f))
 
-;; Run a single invalid RX descriptor test expecting vnet_rx_deliver == 0 and broken == 1.
+;; Run a single invalid RX descriptor test expecting ksn_vnet_rx == 0 and broken == 1.
 (def- expect-rx-broken ((v int) (ram int) (fd i64) (frame int) (addr i64) (dlen i64) (flags i64) (msg str) (f0 i64))
   -> i64 (!io !ffi)
   (let ((f (setup-live v ram fd f0)))
     (put-desc ram (rx-desc) 0 addr dlen flags 0)
     (post-avail ram (rx-avail) 0 0 1)
     (let ((f1 (chk f (and (fx= (c-rx-deliver v frame 60) 0) (broken? v)) msg)))
-      (c-vnet-destroy v)
       f1)))
 
 ;; Group 4: RX descriptor validation, drop handling, bounds, flags, and runaway indices.
@@ -513,7 +502,6 @@
          (_ (put-desc ram (rx-desc) 0 (rx-buf) 2048 (desc-write) 0))
          (_ (post-avail ram (rx-avail) 0 0 1))
          (f (chk f (and (fx= (c-rx-deliver v frame 60) 1) (not (broken? v))) "valid RX succeeds"))
-         (_ (c-vnet-destroy v))
          (f (setup-live v ram dev-fd f))
          (_ (put-desc ram (rx-desc) 0 (rx-buf) 2048 (desc-write) 0))
          (_ (post-avail ram (rx-avail) 0 0 1))
@@ -523,7 +511,6 @@
                         (= (c-field v 4) 2) (= (c-field v 5) 0)) "oversize RX frame drops cleanly (-1)"))
          (f (chk f (and (fx= (c-rx-deliver v frame 60) 1) (not (broken? v)) (= (c-field v 3) 1))
                  "valid RX succeeds after dropped invalid frames"))
-         (_ (c-vnet-destroy v))
          (f (expect-rx-broken v ram dev-fd frame (rx-buf) 2048 0 "bad RX flag 0 rejected" f))
          (f (expect-rx-broken v ram dev-fd frame (rx-buf) 2048 3 "bad RX flag WRITE|NEXT rejected" f))
          (f (expect-rx-broken v ram dev-fd frame (rx-buf) 2048 6 "bad RX flag WRITE|INDIRECT rejected" f))
@@ -536,11 +523,9 @@
          (f (setup-live v ram dev-fd f))
          (_ (post-avail ram (rx-avail) 0 (qnum) 1))
          (f (chk f (and (fx= (c-rx-deliver v frame 60) 0) (broken? v)) "RX bad head index rejected"))
-         (_ (c-vnet-destroy v))
          (f (setup-live v ram dev-fd f))
          (_ (post-avail ram (rx-avail) 0 0 (fx+ (qnum) 1)))
-         (f (chk f (and (fx= (c-rx-deliver v frame 60) 0) (broken? v)) "RX runaway avail index rejected"))
-         (_ (c-vnet-destroy v)))
+         (f (chk f (and (fx= (c-rx-deliver v frame 60) 0) (broken? v)) "RX runaway avail index rejected")))
     (ffi-free-buf big (fx+ (vnet-frame-max) 8))
     (ffi-free-buf frame 60)
     f))
@@ -570,7 +555,6 @@
                                (ffi-read-str frame 60)))
                  "RX completion crosses 16-bit wrap once"))
          (f (chk f (fx= (c-rx-deliver v frame 60) 0) "RX wrap does not replay the descriptor")))
-    (c-vnet-destroy v)
     (ffi-free-buf frame 60)
     f))
 
@@ -652,7 +636,6 @@
                           "broken device stays stopped"))
                    f)))))
          (f (chk f (equal snap (ffi-read-str net (net-dma-off))) "control page never written by the device")))
-    (c-vnet-destroy v)
     f))
 
 ;; Group 6: Production aperture excludes the guest control page below NET_DMA_OFF.
@@ -693,10 +676,9 @@
                         (fx= (c-recv-nb peer-fd got 128) 60))
                  "QueueNotify after DRIVER_OK transmits the queued chain"))
          (f (chk f (and (fx= (c-rx-deliver v frame 60) 1) (= (c-field v 3) 1)) "RX after DRIVER_OK delivers"))
-         (_ (c-vnet-destroy v))
-         (_ (c-vnet-init-dev v (ffi-ptr-add ram 8) 0 (fx- (ram-sz) 8) dev-fd 0))
-         (f (chk f (broken? v) "non-congruent host mapping rejected"))
-         (_ (c-vnet-destroy v))
+         (f (chk f (and (not (c-vnet-init-dev v (ffi-ptr-add ram 8) 0 (fx- (ram-sz) 8) dev-fd 0)) (broken? v))
+                 "non-congruent host mapping fails init and latches"))
+         (f (chk f (= (c-init v 1968 (ffi-ptr-add v 1) ram 0 (ram-sz) dev-fd) -1) "misaligned lock address rejected"))
          (_ (c-vnet-init-dev v (ffi-ptr-add ram 1) 1 (fx- (ram-sz) 1) dev-fd 0))
          (_ (c-wr v (vm-status) (s-ack)))
          (_ (c-wr v (vm-status) (fxor (s-ack) (s-driver))))
@@ -708,10 +690,77 @@
          (_ (c-wr v (vm-queue-driver) 5120)) (_ (c-wr v (fx+ (vm-queue-driver) 4) 0))
          (_ (c-wr v (vm-queue-device) 6144)) (_ (c-wr v (fx+ (vm-queue-device) 4) 0))
          (f (chk f (and (fx= (c-wr v (vm-queue-ready) 1) -1) (broken? v))
-                 "odd dma_base used-ring flags rejected fail-closed"))
-         (_ (c-vnet-destroy v)))
+                 "odd dma_base used-ring flags rejected fail-closed")))
     (ffi-free-buf got 128)
     (ffi-free-buf frame 60)
+    f))
+
+;; True when both a write and a read of `size` bytes at gpa are refused.
+(def- refused-p ((v int) (gpa i64) (size i64)) -> bool !ffi
+  (and (fx= (at (mmio v gpa size 1 1) 0) -1) (fx= (at (mmio v gpa size 0 0) 0) -1)))
+
+;; Group 8: KVM_EXIT_MMIO is served only as an aligned 4-byte access inside the 512-byte window.
+(def- test-mmio-envelope ((v int) (ram int) (fd i64) (f0 i64)) -> i64 (!io !ffi)
+  (c-vnet-init-dev v ram 0 (ram-sz) fd 0)
+  (let* ((w 3489660928)
+         (f (chk f0 (fx= (c-rd v 0) 1953655158) "MagicValue read"))
+         (f (chk f (fx= (at (mmio v (fx+ w 508) 4 0 0) 0) 0) "last window register served"))
+         (f (chk f (and (refused-p v (fx+ w 512) 4) (refused-p v (fx- w 4) 4) (refused-p v 0 4)) "accesses outside the window"))
+         (f (chk f (and (refused-p v (fx+ w 113) 4) (refused-p v (fx+ w 114) 4)) "misaligned accesses"))
+         (f (chk f (and (refused-p v (fx+ w 112) 1) (refused-p v (fx+ w 112) 2) (refused-p v (fx+ w 112) 8) (refused-p v (fx+ w 112) 0))
+                 "accesses that are not 4 bytes")))
+    (chk f (and (fx= (c-rd v (vm-status)) 0) (= (ffi-read-u32 v 0) 0)) "refusals leave the device idle and unlocked")))
+
+;; Group 9: one poll transaction delivers or drops the held frame and drains TX.
+(def- test-poll ((v int) (ram int) (dev-fd i64) (peer-fd i64) (f0 i64)) -> i64 (!io !ffi)
+  (let* ((big (ffi-alloc-buf 1600))
+         (_ (ffi-memset big 85 1600))
+         (f (setup-live v ram dev-fd f0))
+         (f (chk f (= (c-poll v 1968 ram (ram-sz) big 0) 0) "idle poll does nothing"))
+         (f (chk f (= (c-poll v 1968 ram (ram-sz) big 60) 0) "frame without an RX buffer stays held"))
+         (f (chk f (= (c-poll v 1968 ram (ram-sz) big 1515) 2) "oversized frame is dropped without work"))
+         (_ (put-desc ram (rx-desc) 0 (rx-buf) 2048 (desc-write) 0))
+         (_ (post-avail ram (rx-avail) 0 0 1))
+         (_ (put-desc ram (tx-desc) 0 (tx-buf) 72 0 0))
+         (_ (post-avail ram (tx-avail) 0 0 1))
+         (f (chk f (= (c-poll v 1968 ram (ram-sz) big 60) 3) "frame delivered with TX drained"))
+         (f (chk f (and (= (c-field v 2) 1) (= (c-field v 3) 1) (fx= (c-recv-nb peer-fd big 1600) 60)) "one frame each way"))
+         (f (chk f (= (ffi-read-u32 v 0) 0) "lock released")))
+    (ffi-free-buf big 1600)
+    f))
+
+;; Start hammer threads i..3 and return how many started, stopping at the first failure. Thread `bad` gets a stack
+;; larger than the address space, so its creation fails. Each thread owns a 96-byte argument block and kvm_run.
+(def- start-hammers ((v int) (ram int) (blk int) (ths int) (attr int) (bad i64) (i i64)) -> i64 !ffi
+  (if (fx>= i 4) 4
+    (let* ((a (ffi-ptr-add blk (fx* i 96))) (run (ffi-ptr-add a 32)))
+      (ffi-write-u64 a 0 v) (ffi-write-u64 a 8 ram) (ffi-write-u64 a 16 (ram-sz)) (ffi-write-u64 a 24 run)
+      (ffi-write-u64 run 32 (fx+ 3489660928 (vm-queue-notify)))
+      (write-u32-le run 40 1) (write-u32-le run 48 4) (ffi-write-u8 run 52 1)
+      (if (= (c-thread-create (ffi-ptr-add ths (fx* i 8)) (if (fx= i bad) attr 0) (c-hammer-fn) a) 0)
+        (start-hammers v ram blk ths attr bad (fx+ i 1))
+        i))))
+
+;; Join the first n hammer threads; returns how many joins succeeded.
+(def- join-hammers ((ths int) (i i64) (n i64) (ok i64)) -> i64 !ffi
+  (if (fx>= i n) ok
+    (join-hammers ths (fx+ i 1) n (if (= (c-thread-join (ffi-read-u64 ths (fx* i 8)) 0) 0) (fx+ ok 1) ok))))
+
+;; Group 10: the notify counter is a plain read-modify-write under Vnet.lock, so contending threads lose no
+;; increment only if the lock excludes them. Every started thread is joined before its storage is freed, also
+;; when creating thread `bad` fails (4 = none). Futex wake marking is pinned by the OS formal gate, not here.
+(def- lock-contention ((v int) (ram int) (fd i64) (bad i64) (f0 i64)) -> i64 (!io !ffi)
+  (c-vnet-init-dev v ram 0 (ram-sz) fd 0)
+  (let* ((blk (ffi-alloc-buf 384)) (ths (ffi-alloc-buf 32)) (attr (ffi-alloc-buf 64))
+         (_ (ffi-memset blk 0 384))
+         (_ (c-attr-init attr))
+         (f (chk f0 (= (c-attr-stack attr 140737488355328) 0) "oversized stack attribute"))
+         (n (start-hammers v ram blk ths attr bad 0))
+         (joined (join-hammers ths 0 n 0))
+         (f (chk f (and (fx= n bad) (fx= joined n)) "every started hammer thread joined"))
+         (f (chk f (and (= (ffi-read-u64 v 392) (fx* n 50000)) (= (ffi-read-u32 v 0) 0)) "no lost update under contention")))
+    (c-attr-destroy attr)
+    (ffi-free-buf blk 384) (ffi-free-buf ths 32) (ffi-free-buf attr 64)
     f))
 
 ;; A KVM exit can name bytes only after the fixed header. Exercise offset wrap,
@@ -724,21 +773,21 @@
     (ffi-write-u16 run 34 1540)
     (write-u32-le run 36 1)
     (ffi-write-u64 run 40 4094)
-    (let* ((f (chk f0 (and (= (c-handle-io run 4096 snap) 1) (= (ffi-read-u64 snap 8) 4094)
+    (let* ((f (chk f0 (and (= (c-io-exit run 4096 snap 16) 1) (= (ffi-read-u64 snap 8) 4094)
                            (= (ffi-read-u16 snap 2) 1540)) "shutdown at exact extent"))
-           (f (chk f (= (c-handle-io run 4095 snap) -2) "shutdown crosses extent"))
+           (f (chk f (= (c-io-exit run 4095 snap 16) -2) "shutdown crosses extent"))
            (_ (ffi-write-u64 run 40 18446744073709551615))
-           (f (chk f (= (c-handle-io run 4096 snap) -2) "wrapped I/O offset"))
+           (f (chk f (= (c-io-exit run 4096 snap 16) -2) "wrapped I/O offset"))
            (_ (ffi-write-u64 run 40 2351))
-           (f (chk f (= (c-handle-io run 4096 snap) -2) "I/O inside kvm_run header"))
+           (f (chk f (= (c-io-exit run 4096 snap 16) -2) "I/O inside kvm_run header"))
            (_ (ffi-write-u64 run 40 2352))
            (_ (write-u32-le run 36 2147483649))
-           (f (chk f (= (c-handle-io run 4096 snap) -2) "size times count exceeds u32"))
+           (f (chk f (= (c-io-exit run 4096 snap 16) -2) "size times count exceeds u32"))
            (_ (write-u32-le run 36 0))
-           (f (chk f (= (c-handle-io run 4096 snap) -1) "zero I/O count"))
+           (f (chk f (= (c-io-exit run 4096 snap 16) -1) "zero I/O count"))
            (_ (write-u32-le run 36 1))
            (_ (ffi-write-u8 run 32 2)))
-      (chk f (= (c-handle-io run 4096 snap) -1) "invalid I/O direction"))))
+      (chk f (= (c-io-exit run 4096 snap 16) -1) "invalid I/O direction"))))
 
 ;; Fill a bounded ELF program header array with one-byte, readable PT_LOADs.
 (def- fill-loads ((img int) (off i64)) -> bool !ffi
@@ -766,28 +815,31 @@
 
 ;; Run the host policy and device groups before reporting success.
 (def main () -> i64 (!fs-ro !io !ffi)
-  (if (not (bind-vnet-blob)) 2
-    (let* ((ram (ffi-alloc-buf (ram-sz)))
-           (fds (ffi-alloc-buf 16))
-           (v (c-vnet-new)))
-      (if (not (fx= (c-sockpair fds) 0))
-        (progn (c-vnet-free v) (ffi-free-buf fds 16) (ffi-free-buf ram (ram-sz)) 2)
-        (let* ((sv0 (read-u32-le fds 0))
-               (sv1 (read-u32-le fds 4))
-               (f (test-io-snapshot ram 0))
-               (f (test-load-window ram f))
-               (f (test-status-and-queues v ram sv0 f))
-               (f (test-tx-backpressure v ram f))
-               (f (test-tx-descriptors v ram sv0 sv1 f))
-               (f (test-rx-descriptors v ram sv0 f))
-               (f (test-aperture-and-wrap v ram sv0 f))
-               (f (test-control-page-exclusion v sv0 sv1 f))
-               (f (test-driver-ok-gate v ram sv0 sv1 f)))
-          (c-close sv0)
-          (c-close sv1)
-          (c-vnet-free v)
-          (ffi-free-buf fds 16)
-          (ffi-free-buf ram (ram-sz))
-          (if (fx> f 0)
-            (progn (print-err (cat "VNET-UNIT: " (str f) " failures")) 1)
-            (progn (print "VNET-UNIT PASS") 0)))))))
+  (let* ((ram (ffi-alloc-buf (ram-sz)))
+         (fds (ffi-alloc-buf 16))
+         (v (c-vnet-new)))
+    (if (not (fx= (c-sockpair fds) 0))
+      (progn (c-vnet-free v) (ffi-free-buf fds 16) (ffi-free-buf ram (ram-sz)) 2)
+      (let* ((sv0 (read-u32-le fds 0))
+             (sv1 (read-u32-le fds 4))
+             (f (test-io-snapshot ram 0))
+             (f (test-load-window ram f))
+             (f (test-status-and-queues v ram sv0 f))
+             (f (test-tx-backpressure v ram f))
+             (f (test-tx-descriptors v ram sv0 sv1 f))
+             (f (test-rx-descriptors v ram sv0 f))
+             (f (test-aperture-and-wrap v ram sv0 f))
+             (f (test-control-page-exclusion v sv0 sv1 f))
+             (f (test-driver-ok-gate v ram sv0 sv1 f))
+             (f (test-mmio-envelope v ram sv0 f))
+             (f (test-poll v ram sv0 sv1 f))
+             (f (lock-contention v ram sv0 4 f))
+             (f (lock-contention v ram sv0 2 f)))
+        (c-close sv0)
+        (c-close sv1)
+        (c-vnet-free v)
+        (ffi-free-buf fds 16)
+        (ffi-free-buf ram (ram-sz))
+        (if (fx> f 0)
+          (progn (print-err (cat "VNET-UNIT: " (str f) " failures")) 1)
+          (progn (print "VNET-UNIT PASS") 0))))))

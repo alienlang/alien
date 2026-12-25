@@ -1,5 +1,5 @@
 ;;; examples/alien_os/smp_net_x64/smp_hal_isa.aln -- Privileged x86-64 ISA HAL leaves for
-;;; smp_kernel.c: polled COM1 UART LSR/RX, ACPI poweroff/halt, CPUID + IA32_APIC_BASE,
+;;; the Ring-0 kernel: polled COM1 UART LSR/RX, ACPI poweroff/halt, CPUID + IA32_APIC_BASE,
 ;;; serialized RDTSC, MSR access, GS_BASE setup, and io-test port probes.
 ;;;
 ;;; Linked into both smpnet-aos.elf and smpnet-c.elf (.text.alien_hal), gated in build_smp_net.aln
@@ -97,7 +97,7 @@
               (return 1))))
         (return 0)))))
 
-;; Public exported ABI symbols of smp-hal-isa.o called from smp_kernel.c.
+;; Public exported ABI symbols of smp-hal-isa.o called from smp-kcore.o.
 (def xa-sk-hal-isa-exports ()
   '("hal_com1_status" "hal_poweroff" "hal_rdtsc" "hal_msr_op" "hal_bsp_op"))
 

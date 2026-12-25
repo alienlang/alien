@@ -1,13 +1,13 @@
 ;;; examples/alien_os/smp_net_x64/smp_kernel_ctrl.aln -- Freestanding Typed Alien-S Ring-0
-;;; BSP kernel control-plane state machine for smp_kernel.c: boot/PVH/W^X/LAPIC/AP bring-up,
+;;; BSP kernel control-plane state machine for smp_ring0_emit.aln: boot/PVH/W^X/LAPIC/AP bring-up,
 ;;; shell REPL/dispatch, prot, sched, shootdown, witness, net/netcap, and AP wait helpers
 ;;; (100% --strict-unpriv MIR verified, zero SIMD/x87, zero .rodata constant pool).
 
-;; Buffer IDs matching sk_bufs[] in smp_kernel.c:
+;; Buffer IDs matching sk_bufs in smp_ring0_emit.aln:
 ;; 0=kout 1=st 2=percpu 3=DOM_POOL 4=NETP 5=LAPIC 6=pt0 7=pt2 8=pd 9=pd_mmio
 ;; 10=idt 11=tss 12=mbox 13=kfull 14=kipi 15=kline 16=pvh
 ;;
-;; Hardware/leaf opcodes matching sk_run_bsp() in smp_kernel.c:
+;; Hardware/leaf opcodes matching sk_run_bsp in smp_ring0_emit.aln:
 ;; 0=NEXT 1=OUT8 2=UART_PUT 3=UART_GET 4=POWEROFF 5=PANIC 6=RDTSC 7=PAUSE 8=STI_HLT_CLI
 ;; 9=CPUID_INFO 10=WX_ACTIVATE 11=CPU0_INIT 12=RECORD_PROT0 13=READ_CR4 14=START_TIMER0
 ;; 15=SPIN 16=ATOMIC 17=CORE_LEAF 18=NET_POLL_LOOP 19=INT2 20=IO_TEST
@@ -1114,7 +1114,7 @@
         (emit-s! b0 pos "\n")
         (return (req! ctx 900 5 0 0 pos))))
 
-    ;; Top-level BSP control-plane state machine entry point called by sk_run_bsp() in smp_kernel.c.
+    ;; Top-level BSP control-plane state machine entry point called by sk_run_bsp in smp_ring0_emit.aln.
     (def sk_aln_ctrl_step ((ctx (slice u8 mut)) (b0 (slice u8 mut)) (b1 (slice u8 mut))) -> i64
       (if (< (len ctx) 1088) (return -1))
       (let* ((pc i64 (load-u64 ctx 656)))

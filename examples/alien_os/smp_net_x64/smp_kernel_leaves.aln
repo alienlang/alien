@@ -1,6 +1,6 @@
 ;;; examples/alien_os/smp_net_x64/smp_kernel_leaves.aln -- Freestanding Typed Alien-S Ring-0
 ;;; W^X page-table, PVH boot, domain/scheduler setup, shell command parsing, trap/prot/sched/
-;;; shootdown/witness/net reporting, and hardware table leaves for smp_kernel.c.
+;;; shootdown/witness/net reporting, and hardware table leaves for the Ring-0 kernel.
 
 ;; Expand emit-s! string literal into <=7-byte sk_put7 calls so zero .rodata constant pool is needed.
 (def- xa-sk-emit-str (buf pos s i acc)
@@ -1384,7 +1384,7 @@
                                                                                                     (append (xa-sk-sync-src)
                                                                                                             (xa-sk-ctrl-src))))))))))))))))
 
-;; Public exported ABI symbols of smp-kernel-leaves.o called from smp_kernel.c.
+;; Public exported ABI symbols of smp-kernel-leaves.o called from smp-kcore.o.
 (def xa-sk-exports ()
   '("sk_aln_init_idt" "sk_aln_init_cpu_tables" "sk_aln_lapic_op" "sk_aln_record_cpu_prot"
     "sk_aln_trap_classify" "sk_aln_fmt_trap" "sk_aln_ctrl_step"

@@ -1,10 +1,13 @@
 ;;; x86-64 host storage and admission policy. The shim's ksn_get_ptrs returns
-;;; borrowed views of these hidden, process-lifetime symbols. kvm_smp_net.c
+;;; borrowed views of these hidden, process-lifetime symbols. check_uapi_pins.aln
 ;;; checks the Linux/pthread ABI at build time; no guest controls these extents.
+;; vm: ncpu 0, unblock mask 4, vCPU fds 8, kvm_run 24, run size 56, RAM 64, threads 72, barrier 104, why 136.
+;; opt: vCPU pins 0, device CPU 16, wire CPU 20, poll mode 24, timeout 28. com1: mutex 0, script 40, state 64,
+;; line 192, stdin 705. vnet: device 0, TX snapshot 400. kimg: size 0, entry 8, span count 16, LoadSpans 24.
 (static-buf vm 392 :align 64 :export)
 (static-buf opt 32 :align 16 :export)
 (static-buf com1 1024 :align 64 :export)
-(static-buf vnet 400 :align 64 :export)
+(static-buf vnet 1968 :align 64 :export)
 (static-buf kimg 3608 :align 64 :export)
 
 ;; A staged record is not counted until both its bounds and page permissions pass.
@@ -91,3 +94,18 @@
   (if (and (u>= port 0x3f8) (u<= port 0x3ff))
     (return (if (= width 1) 2 -4)))
   (return -5))
+
+;; Snapshot the anonymous kvm_run.io record once for both policy and dispatch.
+(def ksn_io_exit ((run (slice u8)) (snapshot (slice u8 mut))) -> i64
+  (if (or (< (len run) 2352) (< (len snapshot) 16)) (return -2))
+  (put-u64! snapshot 0 (mmio-load-u64 run 32))
+  (put-u64! snapshot 8 (mmio-load-u64 run 40))
+  (return (call-leaf ksn_io_policy (at snapshot 0) (at snapshot 1) (load-u16 snapshot 2)
+                     (load-u32 snapshot 4) (load-u64 snapshot 8) (len run))))
+
+;; Build-time witness, linked as main() of a probe: kvm_smp_net_{kvm,vmm}.aln read kimg spans at these literals.
+(def ksn_layout_check () -> i64
+  (return (if (and (= (sizeof LoadSpan) 56) (= (offsetof LoadSpan lo) 0) (= (offsetof LoadSpan hi) 8)
+                   (= (offsetof LoadSpan file_hi) 16) (= (offsetof LoadSpan off) 40) (= (offsetof LoadSpan flags) 48)
+                   (= (len kimg) (+ 24 (* 64 (sizeof LoadSpan)))))
+            0 1)))
