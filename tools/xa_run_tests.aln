@@ -1730,7 +1730,7 @@
 (def- xrt-list-pillar-files (repo-root dirs acc) (!fs-ro !try)
   (if (null dirs) (reverse acc)
     (xrt-list-pillar-files repo-root (cdr dirs)
-      (xrt-rev-onto (xrt-list-matching-files repo-root (car dirs) "" ".aln" nil) acc))))
+      (xrt-rev-onto (append (exp-manifest/xrt-topic-sources repo-root (car dirs)) (xrt-list-matching-files repo-root (car dirs) "" ".aln" nil)) acc))))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated build/xa_compiler_all.aln). The
 ;; stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
@@ -1739,8 +1739,8 @@
          (tool-fs (exp-manifest/xrt-fmt-check-tool-files repo-root))
          (tool-main-fs (list "tools/cli/xa_compiler_main.aln" "tools/mvc/alien_mvc.aln" "tools/ml/alien_serve.aln"
                              "tools/os_lean_extract.aln"))
-         (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
-         (ml-fs (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil))
+         (lib-fs (append (xrt-list-matching-files repo-root "lib" "" ".aln" nil) (exp-manifest/xrt-topic-sources repo-root "lib")))
+         (ml-fs (append (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil) (exp-manifest/xrt-topic-sources repo-root "lib/ml")))
          (pillar-fs (xrt-list-pillar-files repo-root
                       (list "lib/db" "lib/mvc" "lib/web" "lib/browser" "lib/touch" "lib/surface" "lib/series"
                             "lib/stats" "lib/num" "lib/text" "lib/doc" "lib/data" "lib/os" "lib/store" "lib/query"
@@ -1980,6 +1980,7 @@
       (xrt-mk-job 'dup-defs "no-duplicate-toplevel-defs" "" repo)
       (xrt-cmd-job "cli-flag-handling" "" (xrt-aln-script repo "tests/tooling/t2_cli_flags.aln" nil) env-s wd nil)
       (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
+      (xrt-cmd-job "topic-folders" "" (xrt-aln-script repo "tests/tooling/topic_folders_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "test-tree-listing" ""
         (append (list (sh/path-join repo "build/alien-run") "--lib-dir" "lib" "--lib-dir" "tools/scripts" "--lib-dir" "tests/media")
                 (list "tests/tooling/test_tree_test.aln")) env-s wd 180)

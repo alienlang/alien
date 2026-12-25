@@ -1,4 +1,6 @@
 *.aln linguist-language=Common-Lisp
+# The compiler reads this marker on every host.
+lib/TOPIC-FOLDERS text eol=lf
 docs/rendered/*/** linguist-generated=true
 
 # Generated/derived files: resolve merges with the alien-derived driver instead of conflict markers, then rerun the

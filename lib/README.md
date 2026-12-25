@@ -7,7 +7,8 @@ By design (keeping the embedded stdlib lean and placing specialized APIs in opt-
 1. **Zero Runtime Bloat**: Code in `lib/` adds ZERO bytes to embedded standard library images, runtime binaries, compiler builtins, or runtime primitives.
 2. **Opt-in via `--lib-dir lib`**: Modules are only loaded when explicitly imported using `(import <name>)` or `(import <name> :as <alias>)` with compiler flag `--lib-dir lib`. Unimported modules are never parsed or compiled.
 3. **Pure & Static Capabilities**: Packages are pure by default and strictly capability-checked (`--caps none` compatible where stated). Only `path` is extractable to Lean 4 via `alien --lean` (checked by `./tests/run_pkg_test.aln` / `make test-lib`); `str` contains f64 literals, so `--lean` of it or its importers (such as `cli`) fails closed. A `--verify` run reporting zero contracts and zero theorems does not certify the module's exports. `--sandbox`/`--safe-jit` cannot resolve `lib/` modules: amalgamate the module source into the program first.
-4. **Evolving Surface**: APIs in `lib/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
+4. **Topic folders**: A folder whose name ends in `_mods` groups files of its package and is not part of any module name: module `os.x` may live in `os/<topic>_mods/x.aln`. [`TOPIC-FOLDERS`](TOPIC-FOLDERS) opts this root in; tools share the lookup in [`devtools.mod_path`](devtools/mod_path.aln).
+5. **Evolving Surface**: APIs in `lib/` may evolve as patterns harden across practical Alien applications before any eventual graduation.
 
 ## Available Modules
 

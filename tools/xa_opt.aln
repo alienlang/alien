@@ -76,11 +76,13 @@
         (if (null (car r))
           (cons nil (cat "parse error in " in-path ": " (cdr r)))
           (let* ((forms (cdr r))
-                 (res (xao-mg-resolve forms (xao-dirname in-path) lib-dirs))
-                 (err (xao-check-res forms src res)))
-            (if (null err)
-              (cons t (vec forms res))
-              (cons nil (cat "parse error in " in-path ": " err)))))))))
+                 (rr (xa-try (lambda () (xao-mg-resolve forms (xao-dirname in-path) lib-dirs)))))
+            (if (not (eq (at rr 0) 'ok))
+              (cons nil (str (at rr 1))) ; an import that must stop the run
+              (let ((err (xao-check-res forms src (at rr 1))))
+                (if (null err)
+                  (cons t (vec forms (at rr 1)))
+                  (cons nil (cat "parse error in " in-path ": " err)))))))))))
 
 ;; Return true when `p` contains ASCII control bytes unsafe in file paths.
 (def- xao-path-bad-ctrl-p ((p str) (i i64) (n i64)) -> bool

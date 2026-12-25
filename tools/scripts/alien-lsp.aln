@@ -18,6 +18,7 @@
 ;;; 1 otherwise, 2 usage error.
 
 (import devtools.lsp :as lsp)
+(import devtools.mod_path :as mp)
 (import path :as path)
 (import sh :as sh)
 
@@ -27,6 +28,9 @@
 ;; Loop state: server, private temporary directory ("" when unavailable), exit code (-1 while running) and the
 ;; sequence number naming the next per-call scratch directory.
 (struct Run (srv lsp/Server) (tmp str) (code i64) (seq i64))
+
+;; The module search of one client message, with the directories it was opened for.
+(struct Memo (dir str) (lib str) (srch mp/Search))
 
 ;; Writes one framed message to stdout; false when stdout is gone.
 (def- emit ((body str)) -> bool (!io !try)
@@ -356,58 +360,41 @@
                (st (lstat-safe next)))
           (and (not (null st)) (= (ftype st) 16384) (root-ok-p next (cdr segs))))))))
 
-;; Walks rel's segments under cur with lstat: ok path, missing, or refused (dot-segments, symlink, or a non-regular leaf);
-;; the leaf must be a regular file of at most 16 MiB.
-(def- probe-segs ((cur str) (segs (list str))) -> (pair sym str) (!fs-ro !try)
-  (if (null segs)
-    (cons 'missing "")
-    (let ((seg (car segs)))
-      (if (or (equal seg ".") (equal seg ".."))
-        (cons 'refused (sh/path-join cur seg))
-        (let* ((next (sh/path-join cur seg))
-               (st (lstat-safe next)))
-          (cond
-            ((null st) (cons 'missing ""))
-            ((= (ftype st) 40960) (cons 'refused next))
-            ((null (cdr segs))
-             (if (and (= (ftype st) 32768) (<= (nth 0 st) (max-file-bytes))) (cons 'ok next) (cons 'refused next)))
-            ((= (ftype st) 16384) (probe-segs next (cdr segs)))
-            (t (cons 'missing ""))))))))
+;; Loads an imported module with the lookup every Alien tool shares: the importing document's directory, then the library
+;; dir. A refused, unreadable or ambiguous path is logged and the module stays missing, as the compiler would fail.
+;; `memo` keeps the search of one client message, so a batch of imports indexes each package once.
+(def- run-load ((run Run) (m str) (dir str) (memo (? Memo))) -> (pair Run (? Memo)) (!io !fs-ro !try)
+  (let* ((srv (run-srv run)) (lib (lsp/server-lib srv))
+         (srch (if (and memo (equal (memo-dir memo) dir) (equal (memo-lib memo) lib)) (memo-srch memo)
+                 (mp/open-search (abs-or-none dir) (list (abs-or-none lib)))))
+         (r (mp/find-module srch m)) (why (mp/stop-text (cdr r)))
+         (_w (if why (warn why) nil))
+         (path (match (cdr r) ((mp/Found p) p) (_ "")))
+         (st (if (= (len path) 0) nil (lstat-safe path)))
+         (text (if (and (not (null st)) (<= (nth 0 st) (max-file-bytes))) (sh/read-file-or path nil) nil)))
+    (cons (with-srv run (if (and (stringp text) (<= (len text) (max-file-bytes)))
+                          (lsp/server-add-module (lsp/server-with-dir srv dir) m path text)
+                          (lsp/server-missing-module (lsp/server-with-dir srv dir) m)))
+          (make-memo dir lib (car r)))))
 
-;; Probes module file rel under an absolute root, mirroring the compiler's symlink-refusing module search.
-(def- probe-module ((root str) (rel str)) -> (pair sym str) (!fs-ro !try)
-  (cond
-    ((or (= (len root) 0) (not (= (byte root 0) 47))) (cons 'missing ""))
-    ((not (root-ok-p "" (path/split-segments root))) (cons 'refused root))
-    (t (probe-segs root (path/split-segments rel)))))
-
-;; Loads an imported module from the importing document's directory, then the library dir (a refused path stops
-;; the search like the compiler's).
-(def- run-load ((run Run) (m str) (rel str) (dir str)) -> Run (!fs-ro !try)
-  (let* ((srv (run-srv run))
-         (lib (lsp/server-lib srv))
-         (p1 (probe-module dir rel))
-         (p2 (if (eq (car p1) 'missing) (probe-module lib rel) p1))
-         (text (if (eq (car p2) 'ok) (sh/read-file-or (cdr p2) nil) nil)))
-    (with-srv run (if (and (stringp text) (<= (len text) (max-file-bytes)))
-                    (lsp/server-add-module srv m (cdr p2) text)
-                    (lsp/server-missing-module srv m)))))
+;; An absolute directory, or "" so that the search skips it.
+(def- abs-or-none ((d str)) -> str (if (and (> (len d) 0) (= (byte d 0) 47)) d ""))
 
 ;; Runs one command under a fault boundary: a failed load marks the module missing, a failed formatting run is
 ;; answered with an error, a failed check is logged.
-(def- run-cmd ((env Env) (run Run) (cmd lsp/Cmd)) -> Run (!io !fs !exec !try)
+(def- run-cmd ((env Env) (run Run) (cmd lsp/Cmd) (memo (? Memo))) -> (pair Run (? Memo)) (!io !fs !exec !try)
   (let ((res (xa-try (lambda ()
                        (match cmd
-                         ((lsp/CLoad m rel dir) (run-load run m rel dir))
-                         ((lsp/CCheck uri ver p text) (run-check env run uri ver p text))
-                         ((lsp/CFmt id uri ver text) (run-format env run id uri ver text))
-                         ((lsp/CExit code) (make-run (run-srv run) (run-tmp run) code (run-seq run))))))))
+                         ((lsp/CLoad m _ dir) (run-load run m dir memo))
+                         ((lsp/CCheck uri ver p text) (cons (run-check env run uri ver p text) memo))
+                         ((lsp/CFmt id uri ver text) (cons (run-format env run id uri ver text) memo))
+                         ((lsp/CExit code) (cons (make-run (run-srv run) (run-tmp run) code (run-seq run)) memo)))))))
     (if (eq (at res 0) 'ok)
       (at res 1)
       (progn
         (warn (cat "command failed: " (fail-text res)))
-        (match cmd
-          ((lsp/CLoad m _ _) (with-srv run (lsp/server-missing-module (run-srv run) m)))
+        (cons (match cmd
+          ((lsp/CLoad m _ dir) (with-srv run (lsp/server-missing-module (lsp/server-with-dir (run-srv run) dir) m)))
           ((lsp/CCheck uri ver p _)
            (if (ext-p p ".als")
              (let ((o (lsp/server-check-done (run-srv run) uri ver t 1
@@ -416,11 +403,12 @@
                (with-srv run (lsp/out-srv o)))
              run))
           ((lsp/CFmt id _ _ _) (progn (emit (lsp/error-response id -32803 (cat "formatting failed: " (fail-text res)))) run))
-          (_ run))))))
+          (_ run)) nil)))))
 
 ;; Executes shell commands in order; an exit command ends the session with its status.
-(def- run-cmds ((env Env) (run Run) (cmds (list lsp/Cmd))) -> Run (!io !fs !exec !try)
-  (if (or (null cmds) (>= (run-code run) 0)) run (run-cmds env (run-cmd env run (car cmds)) (cdr cmds))))
+(def- run-cmds ((env Env) (run Run) (cmds (list lsp/Cmd)) (memo (? Memo))) -> Run (!io !fs !exec !try)
+  (if (or (null cmds) (>= (run-code run) 0)) run
+    (let ((r (run-cmd env run (car cmds) memo))) (run-cmds env (car r) (cdr cmds) (cdr r)))))
 
 ;; Library dir after initialize: the libDir option, the workspace lib/, then the repository lib/ ("" if none).
 (def- pick-lib ((env Env) (srv lsp/Server)) -> str (!fs-ro !try)
@@ -493,7 +481,7 @@
                      ((eq (at ai 0) 'ok) (at ai 1))
                      (t (progn (warn (cat "initialization follow-up failed: " (fail-text ai))) srv2)))))
         (send-all (filter-out-msgs (lsp/out-msgs o) (lsp/out-cmds o) nil))
-        (run-cmds env (with-srv run srv3) (lsp/out-cmds o))))))
+        (run-cmds env (with-srv run srv3) (lsp/out-cmds o) nil)))))
 
 ;; Status when input ends without an exit notification.
 (def- eof-code () -> i64 1)
@@ -659,10 +647,10 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
              (bad-ex (sys-exec (list (car (sys-argv)) "--self-test" "--bogus") ""))
              (t5 (check t4 (= (car bad-ex) 2) "CLI rejects extra unknown argument with exit 2"
                         (cat "rc=" (str (car bad-ex)))))
-             (t6 (check t5 (eq (car (probe-module real-d "../real/a.aln")) 'refused)
-                        "probe-module refuses .. path traversal" ""))
-             (t7 (check t6 (eq (car (probe-module real-d "./a.aln")) 'refused)
-                        "probe-module refuses . path segment" "")))
+             (t6 (check t5 (match (cdr (mp/find-module (mp/open-search real-d nil) "a")) ((mp/Found p) (equal p real-f)) (_ nil))
+                        "module search finds a real file" ""))
+             (t7 (check t6 (match (cdr (mp/find-module (mp/open-search link-d nil) "a")) ((mp/Refused _) t) (_ nil))
+                        "module search refuses a symlinked root" "")))
         (sh/rm-rf tmp)
         t7))))
 

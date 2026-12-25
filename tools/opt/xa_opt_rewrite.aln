@@ -1312,18 +1312,6 @@
     (and (fx>= n 1) (fx<= n 64)
          (xao-valid-mod-name-loop s 0 n 0 1))))
 
-;; Tail-recursively split a validated dotted module name on '.' into relative path segments.
-(def xao-split-mod-segs-loop ((s str) (i i64) (n i64) (start i64) (acc xao-str-list)) -> xao-str-list
-  (cond
-    ((fx>= i n) (reverse (cons (sub s start n) acc)))
-    ((fx= (at s i) 46)
-     (xao-split-mod-segs-loop s (fx+ i 1) n (fx+ i 1) (cons (sub s start i) acc)))
-    (t (xao-split-mod-segs-loop s (fx+ i 1) n start acc))))
-
-;; Map a validated dotted module name like "sub.evil" to its relative file path "sub/evil.aln".
-(def xao-mod-name-to-relpath ((name str)) -> str
-  (cat (xao-join (xao-split-mod-segs-loop name 0 (len name) 0 nil) "/") ".aln"))
-
 ;; Return true if every element of an :only symbol list is a symbol without a '/' separator.
 (def xao-all-syms-no-slash-p ((xs (list any))) -> bool
   (cond

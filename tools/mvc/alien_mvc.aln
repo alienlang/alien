@@ -1,5 +1,6 @@
 ;;; AlienMVC source generator and application launcher. Generation modes write only
 ;;; source to stdout, except `new`, which creates a fresh project directory.
+(import devtools.mod_path :as mp)
 (import sh :as sh)
 (import str :as s)
 (import mvc.schema :as schema)
@@ -57,17 +58,9 @@
 (def- mvc-cli-file-p ((p str)) -> bool (!fs-ro !try)
   (let ((st (mvc-cli-stat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))))
 
-;; True iff path is an existing directory (S_IFDIR) via guarded sys-stat.
-(def- mvc-cli-dir-p ((p str)) -> bool (!fs-ro !try)
-  (let ((st (mvc-cli-stat p))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 16384))))
-
 ;; True iff path is a symbolic link (S_IFLNK) via guarded sys-lstat.
 (def- mvc-cli-symlink-p ((p str)) -> bool (!fs-ro !try)
   (let ((st (mvc-cli-lstat-raw p))) (and (pairp st) (fx= (fxand (nth 2 st) 61440) 40960))))
-
-;; True iff path exists (following symlinks) via guarded sys-stat.
-(def- mvc-cli-exists-p ((p str)) -> bool (!fs-ro !try)
-  (not (null (mvc-cli-stat p))))
 
 ;; True iff path contains an ASCII control byte (< 32 or 127).
 (def- mvc-cli-ctrl-p ((p str) (i i64) (n i64)) -> bool
@@ -1105,32 +1098,15 @@
              (mvc-cli-module-name-loop n (fx+ i 1) nil segments))
             (t nil)))))
 
-;; Probe the same ordered module roots, refusing symlinks and stat errors rather than falling through to another copy.
-(def- mvc-cli-probe-module ((root str) (parts args)) -> (res/Result (? str) str) (!fs-ro !try)
-  (let* ((leaf (null (cdr parts))) (path (sh/path-join root (cat (car parts) (if leaf ".aln" ""))))
-         (lst (mvc-cli-lstat-raw path)))
-    (cond
-      ((eq lst 'err) (res/Err (cat "cannot stat module path: " path)))
-      ((and (pairp lst) (fx= (fxand (nth 2 lst) 61440) 40960))
-       (res/Err (cat "refusing symlinked module path: " path)))
-      (leaf (cond ((mvc-cli-file-p path) (res/Ok path))
-              ((mvc-cli-exists-p path) (res/Err (cat "module path is not a regular file: " path)))
-              (t (res/Ok nil))))
-      ((mvc-cli-dir-p path) (mvc-cli-probe-module path (cdr parts)))
-      (t (res/Ok nil)))))
-
-;; Resolve each import from the entry directory first, then the configured library root.
-(def- mvc-cli-module-path ((name str) (dir str) (lib str)) -> (res/Result str str) (!fs-ro !try)
+;; Resolve each import with the lookup every tool shares: the entry directory first, then the library root.
+(def- mvc-cli-module-path ((name str) (srch mp/Search)) -> (res/Result (pair mp/Search str) str) (!fs-ro !try)
   (if (not (and (fx<= (len name) 64) (mvc-cli-module-name-loop name 0 t 1)))
     (res/Err (cat "invalid module name: " name))
-    (let ((parts (s/split-char name ".")))
-      (match (mvc-cli-probe-module dir parts)
-        ((res/Err e) (res/Err e))
-        ((res/Ok path)
-         (if (not (null path)) (res/Ok path)
-           (match (mvc-cli-probe-module lib parts)
-             ((res/Err e) (res/Err e))
-             ((res/Ok p) (if (null p) (res/Err (cat "module not found: " name)) (res/Ok p))))))))))
+    (let* ((r (mp/find-module srch name)) (stop (mp/stop-text (cdr r))))
+      (if stop (res/Err stop)
+        (match (cdr r)
+          ((mp/Found p) (res/Ok (cons (car r) p)))
+          (_ (res/Err (cat "module not found: " name))))))))
 
 ;; Read one dependency and refuse every ambient top-level form, even if the compiler accepts it.
 (def- mvc-cli-read-module ((path str) (name str)) -> (res/Result forms str) (!fs-ro !try)
@@ -1150,21 +1126,21 @@
                                   ((null xs) "end of file") (t (mvc-cli-head x))))))))))))))
 
 ;; Check the entire source import closure before expansion, tracking visited module names across cycles.
-(def- mvc-cli-audit-imports ((work forms) (dir str) (lib str) (seen (map str bool))) -> (res/Result bool str) (!fs-ro !try)
+(def- mvc-cli-audit-imports ((work forms) (srch mp/Search) (seen (map str bool))) -> (res/Result bool str) (!fs-ro !try)
   (if (not (pairp work)) (res/Ok t)
     (let* ((x (mvc-cli-items (car work))) (h (mvc-cli-head x)) (tail (cdr work)))
       (cond
-        ((and (equal h "progn") (mvc-cli-proper-cdr-p x)) (mvc-cli-audit-imports (append (cdr x) tail) dir lib seen))
-        ((not (equal h "import")) (mvc-cli-audit-imports tail dir lib seen))
+        ((and (equal h "progn") (mvc-cli-proper-cdr-p x)) (mvc-cli-audit-imports (append (cdr x) tail) srch seen))
+        ((not (equal h "import")) (mvc-cli-audit-imports tail srch seen))
         ((mvc-cli-reserved-meta-p (list x)) (res/Err "mvc__cli is reserved for artifact generation"))
         (t (let ((n (if (pairp (cdr x)) (mvc-cli-symbol (cadr x)) "")))
-             (if (has seen n) (mvc-cli-audit-imports tail dir lib seen)
-               (match (mvc-cli-module-path n dir lib)
+             (if (has seen n) (mvc-cli-audit-imports tail srch seen)
+               (match (mvc-cli-module-path n srch)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok path)
-                  (match (mvc-cli-read-module path n)
+                 ((res/Ok hit)
+                  (match (mvc-cli-read-module (cdr hit) n)
                     ((res/Err e) (res/Err e))
-                    ((res/Ok body) (mvc-cli-audit-imports (append body tail) dir lib (put seen n t)))))))))))))
+                    ((res/Ok body) (mvc-cli-audit-imports (append body tail) (car hit) (put seen n t)))))))))))))
 
 ;; Invoke the normal macro expander, capturing only the AST output, not compiler chatter.
 (def- mvc-cli-expand-to ((tool Toolchain) (path str) (out str)) -> (res/Result forms str) (!exec !fs-ro !try)
@@ -1375,7 +1351,7 @@
          ((mvc-cli-module-meta-p xs) (mvc-cli-error (cat "module metadata files are not supported in v1: " meta)))
          ((mvc-cli-reserved-meta-p xs) (mvc-cli-error "mvc__cli is reserved for artifact generation"))
          (t (let ((prelude '((import mvc.openapi) (import mvc.core) (import result))))
-              (match (mvc-cli-audit-imports (append xs prelude) (sh/dirname meta) (toolchain-lib tool) (map))
+              (match (mvc-cli-audit-imports (append xs prelude) (mp/open-search (sh/dirname meta) (list (toolchain-lib tool))) (map))
                 ((res/Err e) (mvc-cli-error e))
                 ((res/Ok _)
                  (sh/with-temp-dir "alien-mvc-api"

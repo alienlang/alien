@@ -1114,9 +1114,9 @@
          (pp (xao-parse-program "(import bmod) (import cmod) (import dmod :as d2) (def f ((x i64)) -> i64 (fx+ x 0))"))
          (forms (if (car pp) (cdr pp) nil)))
     (bind (m unres _me _et _es vis _mt pc)
-      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (list root) (map) nil (map) (map) nil (map) (map) (map))
+      (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (map) nil (map) (map) nil (map) (map) (cons (map) (mp/open-search root nil)))
       (xao-st-report "r16-import-diamond-parse-once"
-        (and (car pp) (not unres) (fx= (len pc) 3) (fx= (len vis) 3)
+        (and (car pp) (not unres) (fx= (len (car pc)) 3) (fx= (len vis) 3)
              (has m 'dmac) (has m 'dmod/dmac) (has m 'dd/dmac) (has m 'd2/dmac))
         "diamond imports parse each of the 3 module files once; resolution complete; macro seen under every alias"))))
 

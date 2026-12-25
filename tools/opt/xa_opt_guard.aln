@@ -57,12 +57,15 @@
     (cons nil (cat "missing value for " flag))
     (xao-parse-args-loop (cdr rest) (put opts key (car rest)))))
 
-;; Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use.
+;; Directory without trailing slashes, keeping a lone "/".
+(def- xao-bare-dir ((d str)) -> str (if (and (fx> (len d) 1) (fx= (at d -1) 47)) (xao-bare-dir (sub d 0 (fx- (len d) 1))) d))
+
+;; Consume a repeatable --lib-dir option value, preserving CLI order after reversing on use. A repeated root counts once.
 (def xao-take-lib-dir ((flag str) (rest xao-str-list) (opts xao-opts-map)) -> (pair bool any)
   (if (null rest)
     (cons nil (cat "missing value for " flag))
     (let ((prev (get opts "lib-dirs")))
-      (xao-parse-args-loop (cdr rest) (put opts "lib-dirs" (cons (car rest) prev))))))
+      (xao-parse-args-loop (cdr rest) (put opts "lib-dirs" (let ((d (xao-bare-dir (car rest)))) (if (member d prev) prev (cons d prev))))))))
 
 ;; Consume, parse, and range-check a required non-negative integer option value (0..1000000) during CLI argument parsing.
 (def xao-take-uint ((flag str) (rest xao-str-list) (opts xao-opts-map) (key str)) -> (pair bool any)
@@ -194,30 +197,12 @@
         ((fx= (at s i) 47) t)
         (t (xao-str-has-slash-loop s (fx+ i 1)))))
 
-;; Probe candidate search roots in order for a validated module relative path, failing closed on stat I/O errors.
-(def xao-mg-find-mod-in-roots ((roots xao-str-list) (rel1 str) rel2) (!fs-ro !try)
-  (if (null roots)
-    nil
-    (let* ((root (car roots))
-           (p1 (xao-path-join root rel1))
-           (r1 (xao-mod-file-probe p1)))
-      (cond
-        ((eq r1 'err) 'err)
-        ((eq r1 t) p1)
-        ((not (null rel2))
-         (let* ((p2 (xao-path-join root rel2))
-                (r2 (xao-mod-file-probe p2)))
-           (cond
-             ((eq r2 'err) 'err)
-             ((eq r2 t) p2)
-             (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2)))))
-        (t (xao-mg-find-mod-in-roots (cdr roots) rel1 rel2))))))
-
-;; Locate an external module file across entry-dir and --lib-dir roots using dotted-to-path mapping.
-(def xao-mg-find-mod-file ((roots xao-str-list) (raw-name str) (mname str)) (!fs-ro !try)
-  (let ((rel1 (xao-mod-name-to-relpath raw-name))
-        (rel2 (if (equal raw-name mname) nil (xao-mod-name-to-relpath mname))))
-    (xao-mg-find-mod-in-roots roots rel1 rel2)))
+;; Locate an external module file with the shared lookup, by lowercase name as the compiler does. Returns the search for
+;; the next import and the path, or nil when absent; a refused, unreadable or ambiguous path stops the run.
+(def- xao-mg-find-mod-file ((srch mp/Search) (mname str)) -> (pair mp/Search (? str)) (!fs-ro !try)
+  (let* ((r (mp/find-module srch mname)) (stop (mp/stop-text (cdr r))))
+    (if stop (error stop)
+      (cons (car r) (match (cdr r) ((mp/Found p) p) (_ nil))))))
 
 ;; Collect exported type declarations from an external imported module file (wrapped or bare) into `mod-tdecls`, returning `(ok-p . updated-mod-tdecls)`.
 (def- xao-collect-ext-mod-tdecls ((ext-forms (list any)) (mname str) mod-tdecls)
@@ -241,16 +226,23 @@
       (vec t hit pcache)
       (let ((rd (xa-try (lambda () (read-file path)))))
         (if (not (eq (at rd 0) 'ok))
-          (vec nil nil pcache)
+          (error (cat "Module error: cannot read file: " path))
           (let ((pr (xao-parse-program-raw (at rd 1))))
             (if (null (car pr))
               (vec nil nil pcache)
               (vec t (cdr pr) (put pcache path (cdr pr))))))))))
 
-;; Resolve (import ...) declarations recursively across entry-dir and --lib-dir roots, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the module parse cache.
-(def- xao-mg-import-loop-t ((imps (list any)) (forms (list any)) (search-roots xao-str-list) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set) mod-tdecls pc) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set any any) (!fs-ro !try)
+;; True when a file declares modules but not `mname`; a bare file without any `(module ...)` stays accepted.
+(def- xao-mg-other-module-p ((forms (list any)) (mname str)) -> bool
+  (and (not (xao-has-top-module-p forms mname)) (xao-mg-any-module-p forms)))
+
+(def- xao-mg-any-module-p ((forms (list any))) -> bool
+  (and (pairp forms) (or (and (pairp (car forms)) (eq (car (car forms)) 'module)) (xao-mg-any-module-p (cdr forms)))))
+
+;; Resolve (import ...) declarations recursively with the shared lookup, returning macros, unresolved flag, exports, leaked top shadows, external strict flag, visited paths, exported module type declarations, and the pair of module parse cache and search.
+(def- xao-mg-import-loop-t ((imps (list any)) (forms (list any)) (m xao-sym-set) (unres bool) (mod-exps xao-mod-exports) (ext-top xao-shadow-set) (ext-strict bool) (visited xao-str-set) mod-tdecls (pcs (pair any mp/Search))) -> (values xao-sym-set bool xao-mod-exports xao-shadow-set bool xao-str-set any (pair any mp/Search)) (!fs-ro !try)
   (if (null imps)
-    (values m unres mod-exps ext-top ext-strict visited mod-tdecls pc)
+    (values m unres mod-exps ext-top ext-strict visited mod-tdecls pcs)
     (let* ((imp (car imps))
            (raw-name (if (and (pairp (cdr imp)) (symbolp (cadr imp)))
                        (str (cadr imp))
@@ -263,30 +255,32 @@
            (alias (at opts 1)))
       (cond
         ((or (null raw-name) (null opts-ok) (not (xao-valid-mod-name-p raw-name)))
-         (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc))
+         (xao-mg-import-loop-t (cdr imps) forms m t mod-exps ext-top ext-strict visited mod-tdecls pcs))
         ((xao-mg-in-file-module-p forms mname)
          (let ((m1 (xao-mg-collect-in-file-mod forms mname alias m)))
-           (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc)))
+           (xao-mg-import-loop-t (cdr imps) forms m1 unres mod-exps ext-top ext-strict visited mod-tdecls pcs)))
         (t
-         (let ((path (xao-mg-find-mod-file search-roots raw-name mname)))
-           (if (or (null path) (eq path 'err))
-             (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc)
+         (let* ((fr (xao-mg-find-mod-file (cdr pcs) mname)) (s1 (car fr)) (path (cdr fr)) (pc (car pcs)))
+           (if (null path)
+             (xao-mg-import-loop-t (cdr imps) forms m t mod-exps ext-top ext-strict visited mod-tdecls (cons pc s1))
              (let* ((rm (xao-mg-read-module path pc))
-                    (pc1 (at rm 2)))
+                    (pc1 (cons (at rm 2) s1))
+                    (_own (if (and (at rm 0) (xao-mg-other-module-p (at rm 1) mname))
+                            (error (cat "Module error: file " path " must declare (module " raw-name " ...)")) nil)))
                (if (null (at rm 0))
-                 (xao-mg-import-loop-t (cdr imps) forms search-roots m t mod-exps ext-top ext-strict visited mod-tdecls pc1)
+                 (xao-mg-import-loop-t (cdr imps) forms m t mod-exps ext-top ext-strict visited mod-tdecls pc1)
                  (let* ((ext-forms (at rm 1))
                         (m1 (xao-mg-collect ext-forms mname alias m)))
                    (cond
                      ((has visited path)
-                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                      (xao-mg-import-loop-t (cdr imps) forms m1 unres mod-exps ext-top ext-strict visited mod-tdecls pc1))
                      ((fx>= (len visited) 1024) ; Same inclusive limit as xac-resolve-dfs-prepped.
-                      (xao-mg-import-loop-t (cdr imps) forms search-roots m1 t mod-exps ext-top ext-strict visited mod-tdecls pc1))
+                      (xao-mg-import-loop-t (cdr imps) forms m1 t mod-exps ext-top ext-strict visited mod-tdecls pc1))
                      (t
                       (let ((vis1 (put visited path t))
                             (sub-imps (xao-mg-imports ext-forms nil)))
                         (bind (m2 unres2 me2 et2 es2 vis2 mt2 pc2)
-                          (xao-mg-import-loop-t sub-imps ext-forms search-roots m1 unres mod-exps ext-top ext-strict vis1 mod-tdecls pc1)
+                          (xao-mg-import-loop-t sub-imps ext-forms m1 unres mod-exps ext-top ext-strict vis1 mod-tdecls pc1)
                           (let* ((me3 (xao-collect-ext-mod-exports ext-forms mname me2))
                                  (sc-ext (xao-mg-scan-toplevel ext-forms es2 m2))
                                  (mtr (xao-collect-ext-mod-tdecls ext-forms mname mt2))
@@ -294,7 +288,7 @@
                                  (m3 (cdr sc-ext))
                                  (et-local (xao-apply-imports-in-body ext-forms me3 (xao-collect-top-shadow ext-forms (map))))
                                  (et3 (xao-shadow-merge-op-only et2 et-local)))
-                            (xao-mg-import-loop-t (cdr imps) forms search-roots m3 unres2 me3 et3 es3 vis2 (cdr mtr) pc2))))))))))))))))
+                            (xao-mg-import-loop-t (cdr imps) forms m3 unres2 me3 et3 es3 vis2 (cdr mtr) pc2))))))))))))))))
 
 ;; Stack-walk an expression to detect any list headed by a known macro name. Quoted data is walked too: `(quote ...)`
 ;; is also a case/cond/match clause or a binding named quote, and over-approximating only keeps more defs verbatim.
@@ -529,5 +523,5 @@
     (let ((m0 (xao-mg-collect forms nil nil (map)))
           (me0 (xao-collect-mod-exports-with-imps forms (xao-collect-mod-exports forms (map)))))
       (bind (m1 unres mod-exps ext-top ext-strict _vis mod-tdecls _pc)
-        (xao-mg-import-loop-t (xao-mg-imports forms nil) forms (cons dir lib-dirs) m0 nil me0 (map) nil (map) (map) (map))
+        (xao-mg-import-loop-t (xao-mg-imports forms nil) forms m0 nil me0 (map) nil (map) (map) (cons (map) (mp/open-search dir lib-dirs)))
         (vec m1 unres mod-exps ext-top ext-strict mod-tdecls)))))

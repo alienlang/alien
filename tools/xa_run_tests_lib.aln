@@ -2,11 +2,12 @@
 ;;; Keep entries in submission order. The driver supplies the environment and executes the jobs.
 
 (module xa_run_tests_lib
+  (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
   (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
-          xrt-wave1-lib-jobs xrt-compression-manifest)
+          xrt-wave1-lib-jobs xrt-compression-manifest xrt-topic-sources)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
@@ -20,6 +21,15 @@
     (let ((r (xa-try (lambda () (sys-lstat path)))))
       (if (and (eq (at r 0) 'ok) (pairp (at r 1))) (fxand (nth 2 (at r 1)) 61440)
         (error (cat "cannot lstat entry: " path)))))
+
+  ;; Alien sources in the topic folders of library directory dir, as repository paths.
+  (def xrt-topic-sources ((repo str) (dir str)) -> (list str) !fs-ro
+    (topic-sources dir (mp/package-files (sh/path-join repo dir)) nil))
+
+  (def- topic-sources ((dir str) (es (list str)) (acc (list str))) -> (list str)
+    (if (null es) (reverse acc)
+      (topic-sources dir (cdr es)
+        (if (and (s/contains (car es) "/") (xrt-sfx-p (car es) ".aln")) (cons (cat dir "/" (car es)) acc) acc))))
 
   ;; Classify each entry once without following links. Only standalone trees directly under tools/ are excluded.
   (def- xrt-tool-shard-files-loop (repo dir entries dirs work acc) (!fs-ro !try)
@@ -127,7 +137,7 @@
       "tests/multi_target/leaf_cabi/p5_a64_leaf_export_test.aln"
       "tests/multi_target/wasm32/p6_wasm_exact_liveness_size_test.aln"
       "tests/tooling/tooling_harness_check.aln" "tests/tooling/t2_cli_flags.aln" "tests/act2_oom_check.aln"
-      "tests/tooling/lib_dir_search_test.aln" "tests/tooling/test_tree_test.aln"
+      "tests/tooling/lib_dir_search_test.aln" "tests/tooling/topic_folders_test.aln" "tests/tooling/test_tree_test.aln"
       "tests/rt3_tls_check.aln" "tests/tooling/dwarf_debuginfo_test.aln"
       "tests/compiler/debug_info/p3_dwarf_a64_macho_test.aln"
       "tests/compiler/debug_info/p4_dwarf_locals_inlined_test.aln"
