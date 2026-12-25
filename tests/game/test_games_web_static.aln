@@ -348,6 +348,83 @@
                          rc)))
               (chk (fx= (at rb 0) 0) (cat "Android NDK CMake build of alien_game_jni failed: " (at rb 2))))))))))
 
+;; Probe PATH, then the conventional LLVM prefix (leaf_obj_audit's lookup; sh/which skips user-local toolchains).
+(def- find-tool ((name str)) -> (? str) (!exec !fs-ro)
+  (let ((r (sh/exec-cmd (list "sh" "-c" (cat "command -v " name)) "")))
+    (if (fx= (at r 0) 0)
+      (let ((p (s/trim (at r 1)))) (if (equal p "") nil p))
+      (let ((alt (cat "/opt/llvm/bin/" name))) (if (sh/safe-exe-p alt) alt nil)))))
+
+;; Collect the names of defined non-local symbols from `readelf --dyn-syms -W` lines.
+(def- dyn-exports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    acc
+    (let* ((f (s/split-ws (car lines)))
+           (def-p (and (fx>= (len f) 8) (or (equal (nth 4 f) "GLOBAL") (equal (nth 4 f) "WEAK"))
+                       (not (equal (nth 6 f) "UND")))))
+      (dyn-exports (cdr lines) (if def-p (cons (nth 7 f) acc) acc)))))
+
+;; Return t iff every name in syms is a Java_* JNI entrypoint.
+(def- all-java-p ((syms (list str))) -> bool
+  (or (null syms) (and (s/starts-with (car syms) "Java_") (all-java-p (cdr syms)))))
+
+;; Link objs under version script map-p (ld.lld --no-undefined-version) and return the exported dynamic symbols.
+(def- jni-exports ((ld str) (re str) (objs (list str)) (map-p str) (so str)) -> (list str) (!fs-ro !exec)
+  (let* ((link (list ld "-shared" "--no-undefined-version" (cat "--version-script=" map-p) "-o" so))
+         (rl (sh/exec-cmd (append link objs) ""))
+         (_l (chk (fx= (at rl 0) 0) (cat "JNI .so link with " map-p " failed: " (at rl 2))))
+         (rs (sh/exec-cmd (list re "--dyn-syms" "-W" so) ""))
+         (_r (chk (fx= (at rs 0) 0) (cat "readelf failed on " so ": " (at rs 2)))))
+    (dyn-exports (s/split-lines (at rs 1)) nil)))
+
+;; The CMake map must export only the 7 Java_* methods; without `local: *;` the default-visibility ag_* stub
+;; must leak, and an undefined literal must fail the link. Every output stays under wd.
+(def- run-jni-version-script ((ld str) (re str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
+         (ag-o (if (equal arch "aarch64")
+                 "build/games/native/ag_agdl_s_a64.o"
+                 "build/games/native/ag_agdl_s_x64.o"))
+         (jni-o (sh/path-join wd "alien_game_jni.o"))
+         (gles-o (sh/path-join wd "alien_game_gles3.o"))
+         (stub-c (sh/path-join wd "ag_stub.c"))
+         (stub-o (sh/path-join wd "ag_stub.o"))
+         (_s (write-file stub-c "int ag_init(void) { return 0; }\nint ag_step(void) { return 1; }\n"))
+         (cc (list "cc" "-std=c11" "-Wall" "-Wextra" "-Werror" "-fPIC"
+                   "-Itests/game/mock_jni" "-Iext/game/native" "-c"))
+         (c1 (sh/exec-cmd (append cc (list "ext/game/android/jni/alien_game_jni.c" "-o" jni-o)) ""))
+         (c2 (sh/exec-cmd (append cc (list "ext/game/android/jni/alien_game_gles3.c" "-o" gles-o)) ""))
+         (c3 (sh/exec-cmd (append cc (list stub-c "-o" stub-o)) ""))
+         (_c (chk (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at c3 0) 0))
+                  (cat "JNI object compile failed: " (at c1 2) (at c2 2) (at c3 2))))
+         (objs (list jni-o gles-o ag-o stub-o))
+         (so (sh/path-join wd "libalien_game_jni.so"))
+         (map-p "build/games/native/cmake_chk/jni_exports.map")
+         (syms (jni-exports ld re objs map-p so))
+         (_e (chk (and (fx= (len syms) 7) (all-java-p syms))
+                  (cat "JNI .so must export exactly 7 Java_* symbols: " (str syms))))
+         (open-p (sh/path-join wd "no_local_jni_exports.map"))
+         (_o (write-file open-p (s/replace-all (read-file map-p) "  local:\n    *;\n" "")))
+         (leaked (jni-exports ld re objs open-p so))
+         (_k (chk (and (fx> (len leaked) 7) (member "ag_init" leaked) (member "ag_step" leaked))
+                  (cat "dropping `local: *;` must leak the ag_* symbols: " (str leaked))))
+         (bad-p (sh/path-join wd "undefined_jni_exports.map"))
+         (_w (write-file bad-p (s/replace-all (read-file map-p) "Java_*;" "Java_*;\n    JNI_OnLoad;")))
+         (rb (sh/exec-cmd (append (list ld "-shared" "--no-undefined-version" (cat "--version-script=" bad-p)
+                                        "-o" so)
+                                  objs) "")))
+    (chk (and (not (fx= (at rb 0) 0)) (s/contains (at rb 2) "JNI_OnLoad"))
+         "ld.lld --no-undefined-version must reject an undefined JNI_OnLoad entry")))
+
+;; Run the JNI version-script gate in a private temp dir against the map check-mobile-cross-objs generated.
+(def- check-jni-version-script () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ld (find-tool "ld.lld"))
+        (re (find-tool "readelf"))
+        (cm (sh/which "cmake"))
+        (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1))))
+    (if (or (not (equal os "Linux")) (null ld) (null re) (null cm))
+      (progn (print "[SKIP] test_games_web_static (JNI version script): Linux, ld.lld, readelf or cmake not found") t)
+      (sh/with-temp-dir "ag-jni-vs-" (lambda ((wd str)) -> bool (run-jni-version-script ld re wd))))))
+
 ;; Verify signed AGMP1 mutator CLI signs a valid Ed25519 envelope from ALIEN_GAMES_ED25519_SEED.
 (def- check-signed-mutator-cli () -> bool !exec
   (let* ((rr (sh/exec-env (list (cons "ALIEN_GAMES_ED25519_SEED" "0123456789abcdef0123456789abcdef"))
@@ -364,7 +441,7 @@
       (chk (fx= (len (j/jget-str env "sig_hex" "")) 128) "AGMP1 sig_hex 128 hex chars"))))
 
 ;; Entry point running all pure-Alien static, budget, JNI, mobile cross-compile, and signed CLI checks.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (check-size-budgets)
   (check-worker-zero-net)
   (check-sibling-pages
@@ -374,6 +451,7 @@
   (check-site-and-html-guards)
   (check-android-jni)
   (check-mobile-cross-objs)
+  (check-jni-version-script)
   (check-signed-mutator-cli)
   (print "[PASS] test_games_web_static: gzip-9 budgets + worker zero-net + 8 HTML/CSP/PWA/SW guards + 7/7 Android JNI + iOS Mach-O / Android ELF + signed AGMP1 CLI")
   0)
