@@ -1883,9 +1883,82 @@
     (xrt-mk-job 'temp-cmd "p6-dwarf-param-ffi-cfi (-g)" ""
       (vec repo need-cd "p6dwarf" (xrt-aln-script repo "tests/compiler/p6_dwarf_param_ffi_cfi_test.aln" nil) env-s))))
 
+;; Build Wave 1 core W13, size, P12, SROA, FBIP, and loop optimization jobs in deterministic order.
+(def- xrt-wave1-core-opt-jobs ((repo str) (need-cd bool) (env-s any)) -> (list xrt-job)
+  (list
+    (xrt-mk-job 'temp-cmd "w13c-wproof-airl" ""
+      (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/w13c_wproof_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""
+      (vec repo need-cd "w13cae" (xrt-aln-script repo "tests/compiler/w13c_abi_entry_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-sdot" ""
+      (vec repo need-cd "w13dsdot" (xrt-aln-script repo "tests/compiler/w13d_sdot_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-builtins" ""
+      (vec repo need-cd "w13dbi" (xrt-aln-script repo "tests/compiler/w13d_builtins_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-contract" ""
+      (vec repo need-cd "w13dfpc" (xrt-aln-script repo "tests/compiler/w13d_contract_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-fpre-verify" ""
+      (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/w13d_fpre_verify_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p2-rt-shake" ""
+      (vec repo need-cd "p2rtshake" (xrt-aln-script repo "tests/compiler/p2_rt_shake_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p2-lazy-struct-tag-intern" ""
+      (vec repo need-cd "p2lazysym" (xrt-aln-script repo "tests/compiler/p2_lazy_struct_tag_intern_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p2b-compile-speed-quote" ""
+      (vec repo need-cd "p2bcsq" (xrt-aln-script repo "tests/compiler/p2b_compile_speed_quote_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p2b-native-diet" ""
+      (vec repo need-cd "p2bdiet" (xrt-aln-script repo "tests/compiler/p2b_native_diet_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "rodata-const-section" ""
+      (vec repo need-cd "rodata" (xrt-aln-script repo "tests/compiler/rodata_const_section_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "os-size-opt" ""
+      (vec repo need-cd "ossize" (xrt-aln-script repo "tests/compiler/os_size_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "wave-s6-size-opt" ""
+      (vec repo need-cd "waves6" (xrt-aln-script repo "tests/compiler/wave_s6_size_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "wave-s7-size-opt" ""
+      (vec repo need-cd "waves7" (xrt-aln-script repo "tests/compiler/wave_s7_size_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
+      (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/p3_a64_static_quote_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
+      (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/w13b_layout_sites_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""
+      (vec repo need-cd "w13bmv" (xrt-aln-script repo "tests/multi_target/w13b_mv_f64_abi_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-typefacts" ""
+      (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""
+      (vec repo need-cd "p12sfl" (xrt-aln-script repo "tests/compiler/p12_scalar_fp_los_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p12-compile-speed-inliner" ""
+      (vec repo need-cd "p12csi" (xrt-aln-script repo "tests/compiler/p12_compile_speed_inliner_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
+      (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/mt6_licm_remat_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p8-struct-inline" ""
+      (vec repo need-cd "p8si" (xrt-aln-script repo "tests/compiler/p8_struct_inline_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-sroa-inline" ""
+      (vec repo need-cd "p9si" (xrt-aln-script repo "tests/compiler/p9_sroa_inline_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "r16-fbip-if-join-airl" ""
+      (vec repo need-cd "r16fbip" (xrt-aln-script repo "tests/compiler/r16_fbip_if_join_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t14-vecn-bce-airl" ""
+      (vec repo need-cd "t14bce" (xrt-aln-script repo "tests/compiler/t14_vecn_bce_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t18c-fbip-join-airl" ""
+      (vec repo need-cd "t18cfb" (xrt-aln-script repo "tests/compiler/t18c_fbip_join_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "t21c-bce-airl" ""
+      (vec repo need-cd "t21cbce" (xrt-aln-script repo "tests/compiler/t21c_bce_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p8-loop-opt" ""
+      (vec repo need-cd "p8lo" (xrt-aln-script repo "tests/compiler/p8_loop_opt_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "p9-loop-v2" ""
+      (vec repo need-cd "p9lv2" (xrt-aln-script repo "tests/compiler/p9_loop_v2_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "r16-bce-window-airl" ""
+      (vec repo need-cd "r16bw" (xrt-aln-script repo "tests/compiler/r16_bce_window_airl_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "u8-vec-blit-2d" ""
+      (vec repo need-cd "u8blit2d" (xrt-aln-script repo "tests/compiler/u8_vec_blit_2d_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
+      (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
+      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
+      (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/f16c_licm_bce_ipa_f64_test.aln" nil) env-s))))
+
 ;; Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order.
 (def- xrt-wave1-core-jobs (repo need-cd wd self-exe script-path env-s env-m5b)
   (append (xrt-wave1-dwarf-jobs repo need-cd env-s)
+  (append
     (list
       (xrt-cmd-job "alien-runner summary-selftest" "" (list self-exe "summary-selftest")
         (list (cons "PATH" script-path) (cons "ALIEN_TEST_JOBS" nil)) wd nil)
@@ -1966,75 +2039,8 @@
     (xrt-mk-job 'temp-cmd "w13a-a64-cold-call" ""
       (vec repo need-cd "w13acsp" (xrt-aln-script repo "tests/compiler/w13a_a64_cold_call_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "a64-ccsw-fused-anchor-irv" ""
-      (vec repo need-cd "a64ccswirv" (xrt-aln-script repo "tests/compiler/a64_ccsw_fused_anchor_irv_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13c-wproof-airl" ""
-      (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/w13c_wproof_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""
-      (vec repo need-cd "w13cae" (xrt-aln-script repo "tests/compiler/w13c_abi_entry_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-sdot" ""
-      (vec repo need-cd "w13dsdot" (xrt-aln-script repo "tests/compiler/w13d_sdot_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-builtins" ""
-      (vec repo need-cd "w13dbi" (xrt-aln-script repo "tests/compiler/w13d_builtins_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-contract" ""
-      (vec repo need-cd "w13dfpc" (xrt-aln-script repo "tests/compiler/w13d_contract_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13d-fpre-verify" ""
-      (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/w13d_fpre_verify_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2-rt-shake" ""
-      (vec repo need-cd "p2rtshake" (xrt-aln-script repo "tests/compiler/p2_rt_shake_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2-lazy-struct-tag-intern" ""
-      (vec repo need-cd "p2lazysym" (xrt-aln-script repo "tests/compiler/p2_lazy_struct_tag_intern_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2b-compile-speed-quote" ""
-      (vec repo need-cd "p2bcsq" (xrt-aln-script repo "tests/compiler/p2b_compile_speed_quote_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p2b-native-diet" ""
-      (vec repo need-cd "p2bdiet" (xrt-aln-script repo "tests/compiler/p2b_native_diet_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "rodata-const-section" ""
-      (vec repo need-cd "rodata" (xrt-aln-script repo "tests/compiler/rodata_const_section_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "os-size-opt" ""
-      (vec repo need-cd "ossize" (xrt-aln-script repo "tests/compiler/os_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "wave-s6-size-opt" ""
-      (vec repo need-cd "waves6" (xrt-aln-script repo "tests/compiler/wave_s6_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "wave-s7-size-opt" ""
-      (vec repo need-cd "waves7" (xrt-aln-script repo "tests/compiler/wave_s7_size_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p3-a64-static-quote" ""
-      (vec repo need-cd "p3a64qs" (xrt-aln-script repo "tests/compiler/p3_a64_static_quote_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13b-layout-sites" ""
-      (vec repo need-cd "w13bsite" (xrt-aln-script repo "tests/compiler/w13b_layout_sites_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "w13b-mv-f64-abi" ""
-      (vec repo need-cd "w13bmv" (xrt-aln-script repo "tests/multi_target/w13b_mv_f64_abi_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-typefacts" ""
-      (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""
-      (vec repo need-cd "p12sfl" (xrt-aln-script repo "tests/compiler/p12_scalar_fp_los_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p12-compile-speed-inliner" ""
-      (vec repo need-cd "p12csi" (xrt-aln-script repo "tests/compiler/p12_compile_speed_inliner_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "mt6-licm-remat" ""
-      (vec repo need-cd "mt6lr" (xrt-aln-script repo "tests/compiler/mt6_licm_remat_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p8-struct-inline" ""
-      (vec repo need-cd "p8si" (xrt-aln-script repo "tests/compiler/p8_struct_inline_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-sroa-inline" ""
-      (vec repo need-cd "p9si" (xrt-aln-script repo "tests/compiler/p9_sroa_inline_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r16-fbip-if-join-airl" ""
-      (vec repo need-cd "r16fbip" (xrt-aln-script repo "tests/compiler/r16_fbip_if_join_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t14-vecn-bce-airl" ""
-      (vec repo need-cd "t14bce" (xrt-aln-script repo "tests/compiler/t14_vecn_bce_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t18c-fbip-join-airl" ""
-      (vec repo need-cd "t18cfb" (xrt-aln-script repo "tests/compiler/t18c_fbip_join_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "t21c-bce-airl" ""
-      (vec repo need-cd "t21cbce" (xrt-aln-script repo "tests/compiler/t21c_bce_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p8-loop-opt" ""
-      (vec repo need-cd "p8lo" (xrt-aln-script repo "tests/compiler/p8_loop_opt_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "p9-loop-v2" ""
-      (vec repo need-cd "p9lv2" (xrt-aln-script repo "tests/compiler/p9_loop_v2_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "r16-bce-window-airl" ""
-      (vec repo need-cd "r16bw" (xrt-aln-script repo "tests/compiler/r16_bce_window_airl_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "u8-vec-blit-2d" ""
-      (vec repo need-cd "u8blit2d" (xrt-aln-script repo "tests/compiler/u8_vec_blit_2d_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "u8-vec-fbip-freeze-copy" ""
-      (vec repo need-cd "u8fbip" (xrt-aln-script repo "tests/compiler/u8_vec_fbip_freeze_copy_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "ipa-ub-bmi2-select" ""
-      (vec repo need-cd "w10snd" (xrt-aln-script repo "tests/compiler/ipa_ub_bmi2_select_test.aln" nil) env-s))
-    (xrt-mk-job 'temp-cmd "f16c-licm-bce-ipa-f64" ""
-      (vec repo need-cd "f16cbce" (xrt-aln-script repo "tests/multi_target/f16c_licm_bce_ipa_f64_test.aln" nil) env-s)))))
+      (vec repo need-cd "a64ccswirv" (xrt-aln-script repo "tests/compiler/a64_ccsw_fused_anchor_irv_test.aln" nil) env-s)))
+    (xrt-wave1-core-opt-jobs repo need-cd env-s))))
 
 ;; Build `'temp-cmd` runner jobs from `#(label prefix script-path)` specs in deterministic order.
 (def- xrt-temp-aln-jobs ((specs (list (tuple str str str))) (repo str) (need-cd bool) (env-s any) (acc (list xrt-job))) -> (list xrt-job)
