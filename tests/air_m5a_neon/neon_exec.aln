@@ -1,5 +1,5 @@
 ;;; tests/air_m5a_neon/neon_exec.aln -- AArch64 NEON execution fixture for tests/air/run_air_m5a_selftest.aln.
-;;; Three privileged AIR-L functions (each `(po ptr) (pi ptr) -> (i64)`, returning 0) run the `v.*` lowering of
+;;; Four privileged AIR-L functions (each `(po ptr) (pi ptr) -> (i64)`, returning 0) run the `v.*` lowering of
 ;;; src/be/a64/xa_be_a64.aln on the inputs at "nin" and store results to po; the m5a script appends a raw `_start`
 ;;; driver that calls them (full and fast register allocator) and compares every output word with "nexp".
 ;;;   c_press: 26 f64x2 loads and 31 FMA/mul/add results all live at once (spilled operands and results, FMLA
@@ -10,6 +10,8 @@
 ;;;   c_flt:   f32x4/f32x2/f64x2 widen, fused FMLA, f32 reduce in f64 (input that separates sequential f64
 ;;;            from pairwise or f32 accumulation), NaN cmpeq,
 ;;;            extract, literal and register broadcasts (incl. -0.0).                                  -> 30 words
+;;;   c_fmul_elt: indexed NEON FP multiply (`v-fmul-d2e`/`v-fmul-s4e`/`v-fmul-s2e`) with dual-NaN payload
+;;;               priority and signed-zero parity; driver also verifies `v-fmul-s2e` zeroes upper 64 bits. -> 12 words
 ;;; Expected words come from an independent exact-rational IEEE-754 model (correctly rounded fused products
 ;;; and f32 results), not from either backend.
 (air-module a64_neon_exec (attrs privileged)
@@ -313,9 +315,42 @@
         (= (p18 f32) (v.reduce (sym add) (type (vec f32 4)) f4b))
         (= (p18d f64) (l.cvt.f64.f32 p18))
         (l.store (type f64) po (i 232) p18d)
+        (ret (i 0))))
+    (func c_fmul_elt ((po ptr) (pi ptr)) -> (i64)
+      (attrs (effects read write) noguard)
+      (block b0 ((po ptr) (pi ptr))
+        (= (dv (vec f64 2)) (v.load (type (vec f64 2)) pi (i 584)))
+        (= (ds f64) (l.load (type f64) pi (i 600)))
+        (= (dm f64) (l.load (type f64) pi (i 608)))
+        (= (fv (vec f32 4)) (v.load (type (vec f32 4)) pi (i 616)))
+        (= (fs0 f32) (l.load (type f32) pi (i 632)))
+        (= (fm0 f32) (l.load (type f32) pi (i 636)))
+        (= (one32 f32) (l.cvt.f32.f64 (f 1.0)))
+        (= (fs f32) (l.fmul fs0 one32))
+        (= (fm f32) (l.fmul fm0 one32))
+        (= (hv (vec f32 2)) (v.load (type (vec f32 2)) pi (i 640)))
+        (= (b1 (vec f64 2)) (v.broadcast (type (vec f64 2)) ds))
+        (= (r1 (vec f64 2)) (v.mul dv b1))
+        (v.store (type (vec f64 2)) po (i 0) r1)
+        (= (b2 (vec f64 2)) (v.broadcast (type (vec f64 2)) dm))
+        (= (r2 (vec f64 2)) (v.mul dv b2))
+        (v.store (type (vec f64 2)) po (i 16) r2)
+        (= (b3 (vec f32 4)) (v.broadcast (type (vec f32 4)) fs))
+        (= (r3 (vec f32 4)) (v.mul fv b3))
+        (v.store (type (vec f32 4)) po (i 32) r3)
+        (= (b4 (vec f32 4)) (v.broadcast (type (vec f32 4)) fm))
+        (= (r4 (vec f32 4)) (v.mul fv b4))
+        (v.store (type (vec f32 4)) po (i 48) r4)
+        (= (b5 (vec f32 2)) (v.broadcast (type (vec f32 2)) fs))
+        (= (r5 (vec f32 2)) (v.mul hv b5))
+        (v.store (type (vec f32 2)) po (i 64) r5)
+        (= (b6 (vec f32 2)) (v.broadcast (type (vec f32 2)) fm))
+        (= (r6 (vec f32 2)) (v.mul hv b6))
+        (v.store (type (vec f32 2)) po (i 72) r6)
+        (v.store (type (vec f32 4)) po (i 80) fv)
         (ret (i 0)))))
 (align8)
-;; inputs (584 bytes)
+;; inputs (648 bytes)
 (label "nin")
 (u64 4607182418800017408) (u64 4608683618675807573) (u64 4610184818551597738) (u64 4611686018427387904)
 (u64 4612436618365282986) (u64 4613187218303178070) (u64 4613937818241073152) (u64 4614688418178968235)
@@ -336,7 +371,9 @@
 (u64 9221120237041090560) (u64 4612811918334230528) (u64 9221120237041090560) (u64 4612811918334230528)
 (u64 72623860011521656) (u64 4591870180066957722) (u64 13843220829606772736) (u64 4539628425454813184)
 (u64 15672526704750886912)
-;; expected output words: c_press (62), c_int (74), c_flt (30)
+(u64 4609434218613702656) (u64 9221120237041090577) (u64 9221120237041090594) (u64 13836183955189006336)
+(u64 9223372037924323328) (u64 13853072455934935057) (u64 13844065256680194082) (u64 9205357712429285376)
+;; expected output words: c_press (62), c_int (74), c_flt (30), c_fmul_elt (12)
 (label "nexp")
 (u64 4626135067231868246) (u64 4626510367200815787) (u64 4626572917195640377) (u64 4627073317154237098)
 (u64 4627260967138710870) (u64 4627886467086956771) (u64 4628199217061079722) (u64 4628949816998974806)
@@ -380,3 +417,6 @@
 (u64 0) (u64 4629700418014806016) (u64 4629700418014806016) (u64 4591870180066957722)
 (u64 4591870180066957722) (u64 4592590756007337001) (u64 4631573984750600192) (u64 13875590453006434304)
 (u64 4489188110508228608) (u64 4611686018427387904)
+(u64 9221120237041090594) (u64 9221120237041090577) (u64 13838998704956112896) (u64 9221120237041090577)
+(u64 9205357786517471266) (u64 9205357786517471249) (u64 3228565504) (u64 4679240014981234705)
+(u64 9205357713503027234) (u64 9205357714588303360) (u64 9223372037924323328) (u64 13853072455934935057)

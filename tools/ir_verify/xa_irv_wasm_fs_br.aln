@@ -956,11 +956,11 @@
 ;; True when AArch64 FP/NEON opcode `op` is in the strict positive ARMv8 baseline `--allow-fp-simd` allowlist.
 (def- xav-a64-fs-neon-ok-p (op) -> bool
   (case op
-    ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcsel-d
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcsel-s fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
+    ((fmov-dx fmov-xd fmov-sx fmov-xs fmov-dd fmov-ss fmov-di fmov-si fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d fcmp-d fcmp-d0 fcsel-d
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fcmp-s fcmp-s0 fcsel-s fcvt-ds fcvt-sd scvtf-dx fcvtzs-xd
       ldr-d str-d ldur-d stur-d ldr-rd str-rd stp-d-off ldp-d-off ldr-s str-s ldur-s stur-s ldr-rs str-rs
       ldr-q str-q ldur-q stur-q ldr-rq str-rq stp-q-off ldp-q-off cnt-8b addv-8b v-add v-sub v-mul v-fadd v-fsub
-      v-fmul v-fdiv v-fsqrt v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
+      v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-orr v-and v-eor v-bsl v-mov
       v-cmeq v-cmgt v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d v-addp-d v-addv v-sminv v-smaxv v-dup-elt v-dup-gpr
       v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s v-zip1-d v-zip2-d) t)
     (else nil)))
@@ -1177,7 +1177,7 @@
               fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha256h v-sha256h2 v-sha256su1
               fmadd-d fmadd-s fmsub-d fmsub-s fcsel-d fcsel-s ldr-d ldr-s ldr-q ldur-d ldur-s ldur-q ldr-rd ldr-rs ldr-rq
               v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-rev32 v-sha1h v-sha1su1 v-sha256su0 v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
+              v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b v-fmul-d2e v-fmul-s4e v-fmul-s2e
               v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2)
      (xav-a64-vbit (xav-i1 ins)))
     ((ldp-d-off ldp-q-off) (fxor (xav-a64-vbit (xav-i1 ins)) (xav-a64-vbit (xav-i2 ins))))

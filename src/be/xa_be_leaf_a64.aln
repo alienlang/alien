@@ -136,6 +136,7 @@
       ((fmov-di) (if (and (numberp (nth 2 ins)) (>= (nth 2 ins) 0) (<= (nth 2 ins) 255))
                    (xa-be-a64-leaf-xfer ins s 3 nil nil nil 'f nil 0 amask) 'fail))
       ((fcmp-d) (xa-be-a64-leaf-xfer ins s 3 nil '(1 2) nil nil nil 15 amask))
+      ((fcmp-d0 fcmp-s0) (xa-be-a64-leaf-xfer ins s 2 nil '(1) nil nil nil 15 amask))
       ((fcsel-d) (xa-be-a64-leaf-xfer ins s 5 nil '(2 3) nil 'f 4 0 amask))
       ((v-rev32) (xa-be-a64-leaf-xfer ins s 3 nil '(2) nil 'f nil 0 amask))
       ((v-dup-gpr) (xa-be-a64-leaf-vxfer ins s 4 '(3) nil (case (nth 1 ins) ((b8 b16 h4 h8 s2 s4 d2) t) (else nil))))
@@ -532,7 +533,7 @@
       ((and (symbolp op)
             (case op
               ((lbl nop ret b bcond cbz cbnz tbz tbnz cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 cmp-r cmp-r-asr63
-                tst-r cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i fcmp-d str-x str-w str-h str-b
+                tst-r cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i fcmp-d fcmp-d0 fcmp-s0 str-x str-w str-h str-b
                 stur-x stur-w stur-h stur-b str-d str-s stur-d stur-s str-rx str-rw str-rh str-rb str-rd str-rs stp-off
                 fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d fmov-dx scvtf-dx fcsel-d
                 v-movi0 fmov-di ldr-d ldr-s ldur-d ldur-s ldr-rd ldr-rs) t)
@@ -799,7 +800,7 @@
            cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr ccmp-i
            csel csinc csinv csneg cset adr-ldr-x adr-lbl-add
            fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd
-           fmadd-d fmsub-d fmov-dx scvtf-dx fmov-xd v-movi0 fmov-di fcmp-d fcsel-d
+           fmadd-d fmsub-d fmov-dx scvtf-dx fmov-xd v-movi0 fmov-di fcmp-d fcmp-d0 fcmp-s0 fcsel-d
            ldr-x ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x
            ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x
            ldr-d ldr-s ldur-d ldur-s
@@ -1102,7 +1103,7 @@
         (case op
           ((lbl nop ret b bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
             cmp-i cmn-i cmp-i12 cmn-i12 tst-bm tst-bm0 ccmp-i cmp-r cmp-r-asr63 tst-r
-            cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr fcmp-d
+            cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr fcmp-d fcmp-d0 fcmp-s0
             str-x str-w str-h str-b stur-x stur-w stur-h stur-b str-rx str-rw str-rh str-rb stp-off
             str-d str-s stur-d stur-s str-rd str-rs str-q stur-q str-rq)
            (xa-be-a64-leaf-written-masks (cdr xs) wg wf))
@@ -1783,7 +1784,7 @@
         ((and (pairp (car xs)) (symbolp (car (car xs)))
               (case (car (car xs))
                 ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d frintm-d frintp-d frintz-d fmov-dd fcvt-ds fcvt-sd fmadd-d fmsub-d
-                  fcmp-d fcsel-d fmov-dx scvtf-dx fmov-xd fcvtzs-xd v-movi0 fmov-di ldr-d ldr-s ldur-d ldur-s str-d str-s
+                  fcmp-d fcmp-d0 fcmp-s0 fcsel-d fmov-dx scvtf-dx fmov-xd fcvtzs-xd v-movi0 fmov-di ldr-d ldr-s ldur-d ldur-s str-d str-s
                   stur-d stur-s ldr-rd ldr-rs str-rd str-rs ldr-q str-q ldur-q stur-q ldr-rq str-rq v-rev32 v-dup-gpr v-and v-orr v-eor v-add v-sub) t)
                 (else nil)))
          t)

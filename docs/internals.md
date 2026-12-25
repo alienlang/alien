@@ -832,7 +832,7 @@ It stays resident in every process, setting the startup time and memory floor of
   zero-on-disk `.bss` (`xa_qs_cells`, `SHT_NOBITS` in ELF64, `IMAGE_SCN_CNT_UNINITIALIZED_DATA` `.bss` in
   Win64 COFF, and `__DATA,__bss` `S_ZEROFILL` in Mach-O 64) and are materialized once on first access via a
   spin-locked lazy unpacker (`xa_qs_chk` / `xa_qs_fix`), costing neither init time nor GC heap.
-  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1719) uses acquire/release ordering
+  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1729) uses acquire/release ordering
   (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across
   frameless leaves and `csel` diamonds.
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.

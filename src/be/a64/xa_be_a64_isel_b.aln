@@ -382,7 +382,27 @@
       (xa-be-a64-e5 'csel rd rc rd "vs")
       (xa-be-a64-store-gpr dst rd))))
 
-;; Emit native `fcmp-s` (f32) or `fcmp-d` (f64) directly on allocated FPRs into NZCV flags, returning normalized pred.
+;; True when AIR operand `op` is an `f64` floating-point zero literal (`+0.0` or `-0.0`).
+(def- xa-be-a64-imm-f-zero-p (op)
+  (if (not (eq (xa-air-v-op-tag op) 'imm-f))
+    nil
+    (let ((b64 (xa-be-a64-imm-f-bits (xa-air-v-op-arg1 op))))
+      (or (equal b64 0) (equal b64 -9223372036854775808) (equal b64 9223372036854775808)))))
+
+;; Reverse an IEEE-754 float comparison predicate when swapping `(op-a, op-b)` to `(op-b, op-a)` (bit-exact for NaN/-0.0).
+(def- xa-be-a64-fcmp-swap-pred (pred)
+  (cond
+    ((or (equal pred "olt") (equal pred "lt")) "ogt")
+    ((or (equal pred "ole") (equal pred "le")) "oge")
+    ((or (equal pred "ogt") (equal pred "gt")) "olt")
+    ((or (equal pred "oge") (equal pred "ge")) "ole")
+    ((equal pred "ult") "ugt")
+    ((equal pred "ule") "uge")
+    ((equal pred "ugt") "ult")
+    ((equal pred "uge") "ule")
+    (t pred)))
+
+;; Emit native `fcmp-s`/`fcmp-d` (or single-instruction `fcmp-d0` against `#0.0`) into NZCV flags, returning normalized pred.
 (def xa-be-a64-emit-fcmp-flags (args valtbl loc-map vmap fr data-map st)
   (let* ((has-pred (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)))
          (pred0 (if has-pred (string-downcase (xa-air-v-op-arg1 (car args))) "eq"))
@@ -395,14 +415,26 @@
          (op-b (nth 1 rem))
          (f32-p (or (xa-air-v-type-is-p (xa-air-v-op-type op-a valtbl) "f32")
                     (xa-air-v-type-is-p (xa-air-v-op-type op-b valtbl) "f32")))
-         (ety (if f32-p "f32" "f64"))
-         (ax (xa-be-a64-op-fpr-reg op-a loc-map vmap fr))
-         (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
-         (la (if (fx>= ax 0) ax 30))
-         (rb (if (fx>= bx 0) bx 31))
-         (s0 (if (fx>= ax 0) st (xa-be-a64-load-op-fpr-typed op-a ety 30 loc-map vmap fr data-map st)))
-         (s1 (if (fx>= bx 0) s0 (xa-be-a64-load-op-fpr-typed op-b ety 31 loc-map vmap fr data-map s0))))
-    (cons pred (xa-be-a64-e3 (if f32-p 'fcmp-s 'fcmp-d) la rb s1))))
+         (ety (if f32-p "f32" "f64")))
+    (cond
+      ((and (not f32-p) (xa-be-a64-imm-f-zero-p op-b))
+       (let* ((ax (xa-be-a64-op-fpr-reg op-a loc-map vmap fr))
+              (la (if (fx>= ax 0) ax 30))
+              (s0 (if (fx>= ax 0) st (xa-be-a64-load-op-fpr-typed op-a "f64" 30 loc-map vmap fr data-map st))))
+         (cons pred (xa-be-a64-e2 'fcmp-d0 la s0))))
+      ((and (not f32-p) (xa-be-a64-imm-f-zero-p op-a))
+       (let* ((bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+              (rb (if (fx>= bx 0) bx 31))
+              (s0 (if (fx>= bx 0) st (xa-be-a64-load-op-fpr-typed op-b "f64" 31 loc-map vmap fr data-map st))))
+         (cons (xa-be-a64-fcmp-swap-pred pred) (xa-be-a64-e2 'fcmp-d0 rb s0))))
+      (t
+       (let* ((ax (xa-be-a64-op-fpr-reg op-a loc-map vmap fr))
+              (bx (xa-be-a64-op-fpr-reg op-b loc-map vmap fr))
+              (la (if (fx>= ax 0) ax 30))
+              (rb (if (fx>= bx 0) bx 31))
+              (s0 (if (fx>= ax 0) st (xa-be-a64-load-op-fpr-typed op-a ety 30 loc-map vmap fr data-map st)))
+              (s1 (if (fx>= bx 0) s0 (xa-be-a64-load-op-fpr-typed op-b ety 31 loc-map vmap fr data-map s0))))
+         (cons pred (xa-be-a64-e3 (if f32-p 'fcmp-s 'fcmp-d) la rb s1)))))))
 
 ;; Map IEEE-754 float predicates representable by a single ARMv8 condition code after `fcmp-d` (all except `ueq`/`one`).
 (def xa-be-a64-fcmp-single-cc (pred)

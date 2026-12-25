@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added AArch64 NEON indexed FP multiply fusion (`v-fmul-d2e`/`s4e`/`s2e`, zero FMA, bit-exact NaN parity),
+  expanded 128-bit `ldr-rq`/`str-rq` -> `ldp q`/`stp q` pairing with live `x16` base reuse, `v-movi0`/`v-dup-elt`/`v-mov`
+  peepholes, harmonized auxiliary AArch64 FP/NEON opcode tables, and `fcmp #0.0` (`fcmp-d0`/`s0`) encoder/peephole
+  support, cutting Grace Neoverse-V2 instructions by 6.17% on `awfy_bounce` (1.03x wall), 5.93% on `gemm_256_1c`,
+  5.60% on `awfy_nbody` (1.044x wall on Apple M4 Pro), 4.57% on `qr_256`, and 4.21% on `fft_64k` with zero guarded
+  binary size growth and byte-identical x86-64/Wasm32 output.
+
 - The [AlienOS Capstone](../examples/alien_os/unified_x64/README.md#kernel-test-scripts) in-kernel tests are now
   declarative scripts in ordinary Alien, compiled into one step table and run by a single small Alien-S leaf. This
   replaced seven hand-written state machines with 61% less source and kept every check, failure tag and banner.
