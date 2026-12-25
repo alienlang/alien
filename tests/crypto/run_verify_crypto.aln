@@ -7,11 +7,13 @@
 ;;; *_suite.aln that nothing runs, or a differential driver outside openssl_diff/. Its self-test runs first. Later steps
 ;;; only use inventoried files.
 ;;; Steps, in order:
-;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all required files) through
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 33 required crypto files + 2 shared preludes) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
-;;;      `#print axioms` per public theorem, 0 sorry), with fresh extractions, negative provenance checks on
-;;;      hand-edited Field25519, ML-DSA, P-256, ChaCha20/GHASH and TLS/QUIC artifacts, and extraction drift checks
-;;;      (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash,tls-quic}-extraction.aln --check`). Fails closed without `lean`.
+;;;      `#print axioms` per public theorem, 0 sorry), with 10 negative provenance tamper checks on hand-edited
+;;;      Field25519, ML-DSA, P-256, ChaCha20/GHASH, TLS/QUIC, TLS/QUIC sans-I/O, Noise, SLH-DSA, ASN.1 DER, and
+;;;      QUIC Key Update artifacts, 11 extraction drift checks (`check-{mldsa,p256,crypto,aes-poly,chacha-ghash,
+;;;      tls-quic,tls-sansio,noise,slhdsa,asn1-der,quic-ku}-extraction.aln --check`), and 44 live source semantic
+;;;      mutants across 14 outputs (`test-crypto-mutants.aln`). Fails closed without `lean`.
 ;;;   2. `tests/run_pkg_test.aln crypto`: 20 zero-capability module compiles, crypto, codec memory/scale
 ;;;      bounds, scalar25519, ML-KEM, ML-DSA, HPKE/X-Wing, webauth JWKS, P-256, crypto_safe, crypto_stream,
 ;;;      crypto_xeddsa, crypto_blake3, Wycheproof/ACVP, the Wycheproof-derived classical corpus, the ACVP-style PQC KAT suite,
@@ -61,6 +63,8 @@
 (def- required-lean-files () -> (list str)
   (list "bench/verify/crypto/AesCtExtracted.lean"
         "bench/verify/crypto/AesCtExtractedProof.lean"
+        "bench/verify/crypto/Asn1DerExtracted.lean"
+        "bench/verify/crypto/Asn1DerExtractedProof.lean"
         "bench/verify/crypto/ChaChaGhashAesProofs.lean"
         "bench/verify/crypto/ChaChaGhashExtracted.lean"
         "bench/verify/crypto/ChaChaGhashExtractedProof.lean"
@@ -80,12 +84,12 @@
         "bench/verify/crypto/Poly1305Extracted.lean"
         "bench/verify/crypto/Poly1305ExtractedProof.lean"
         "bench/verify/crypto/Poly1305Proofs.lean"
-        "bench/verify/crypto/QuicTlsStateProofs.lean"
+        "bench/verify/crypto/QuicKeyUpdateExtracted.lean"
+        "bench/verify/crypto/QuicKeyUpdateExtractedProof.lean"
         "bench/verify/crypto/Scalar25519Extracted.lean"
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/SlhDsaExtracted.lean"
         "bench/verify/crypto/SlhDsaExtractedProof.lean"
-        "bench/verify/crypto/TlsAndAsn1Proofs.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
         "bench/verify/crypto/TlsSansIoExtracted.lean"
@@ -523,8 +527,10 @@
               (g6 (step-provenance-neg g5 runner "TlsQuicKeyScheduleExtracted.lean" "68719476704" "68719476705"))
               (g7 (step-provenance-neg g6 runner "TlsSansIoExtracted.lean" "8388608" "8388609"))
               (g8 (step-provenance-neg g7 runner "NoiseExtracted.lean" "65535" "65534"))
-              (g9 (step-provenance-neg g8 runner "SlhDsaExtracted.lean" "49856" "49855")))
-         (->> g9
+              (g9 (step-provenance-neg g8 runner "SlhDsaExtracted.lean" "49856" "49855"))
+              (g10 (step-provenance-neg g9 runner "Asn1DerExtracted.lean" "AVal.int 255" "AVal.int 254"))
+              (g11 (step-provenance-neg g10 runner "QuicKeyUpdateExtracted.lean" "AVal.int 0" "AVal.int 1")))
+         (->> g11
            (step-into "ML-DSA extraction provenance (check-mldsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-mldsa-extraction.aln" "--check")
              "[PASS] MlDsaNttExtracted is byte-identical to a fresh alien-lean extraction")
@@ -552,9 +558,15 @@
            (step-into "SLH-DSA FIPS 205 extraction provenance (check-slhdsa-extraction.aln --check)"
              (list runner "bench/verify/crypto/check-slhdsa-extraction.aln" "--check")
              "[PASS] SlhDsaExtracted matches a fresh alien-lean extraction")
+           (step-into "ASN.1 DER extraction provenance (check-asn1-der-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-asn1-der-extraction.aln" "--check")
+             "[PASS] Asn1DerExtracted matches a fresh alien-lean extraction")
+           (step-into "QUIC Key Update extraction provenance (check-quic-ku-extraction.aln --check)"
+             (list runner "bench/verify/crypto/check-quic-ku-extraction.aln" "--check")
+             "[PASS] QuicKeyUpdateExtracted matches a fresh alien-lean extraction")
            (step-into "Live source mutations across all crypto extractions"
              (list runner "--lib-dir" "lib" "--lib-dir" "bench/verify" "bench/verify/crypto/test-crypto-mutants.aln")
-             "[PASS] crypto mutants: 32/32 killed across 12 outputs, 0 survived, 0 invalid")))))))
+             "[PASS] crypto mutants: 44/44 killed across 14 outputs, 0 survived, 0 invalid")))))))
 
 ;; Step 3 body for one extra suite: enforce its success marker or run the generic test modes.
 (def- extra-suite ((g Gate) (runner str) (alien str) (name str)) -> Gate (!io !fs-ro !exec !try)

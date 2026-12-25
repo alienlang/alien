@@ -673,7 +673,7 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
     - `make verify-ml` runs `--verify-acr-file` on [`bench/verify/ml/`](../bench/verify/ml/) plus `tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean` (auditing every theorem and verifying rejection of bypass fixtures). `--lean FILE` selects an absolute, permission-checked (`sh/safe-exe-p`) Lean binary.
 - **Crypto bridge gate (`make verify-crypto`)**:
   - **Allowlisted imports & byte-exact extraction:**
-    - Every file in [`bench/verify/crypto/`](../bench/verify/crypto/) passes `--verify-acr-file`; local imports must match the exact allowlist in `run_verify.aln` (`Field25519Extracted`, `Field25519Proofs`, `Scalar25519Extracted`, `Ed25519Proofs`, `MlKemNttExtracted`, `MlKemProofs`, `MlDsaNttExtracted`, `P256Extracted`, `AesCtExtracted`, `ChaChaGhashAesProofs`, `ChaChaGhashExtracted`, `Poly1305Extracted`, `Poly1305Proofs`, `TlsQuicKeyScheduleExtracted`, `TlsSansIoExtracted`, `NoiseExtracted`, `SlhDsaExtracted`).
+    - Every file in [`bench/verify/crypto/`](../bench/verify/crypto/) passes `--verify-acr-file`; local imports must match the exact allowlist in `run_verify.aln` (`Field25519Extracted`, `Field25519Proofs`, `Scalar25519Extracted`, `Ed25519Proofs`, `MlKemNttExtracted`, `MlKemProofs`, `MlDsaNttExtracted`, `P256Extracted`, `AesCtExtracted`, `ChaChaGhashAesProofs`, `ChaChaGhashExtracted`, `Poly1305Extracted`, `Poly1305Proofs`, `TlsQuicKeyScheduleExtracted`, `QuicKeyUpdateExtracted`, `TlsSansIoExtracted`, `NoiseExtracted`, `SlhDsaExtracted`, `Asn1DerExtracted`).
     - Each extracted module is regenerated via `alien --expand-macros` + `alien-lean --roots` (for `Poly1305Extracted`, the listed blocks of [`lib/crypto.aln`](../lib/crypto.aln)), checked byte-for-byte against the checked-in file, and compiled into a private `LEAN_PATH`.
   - **Extracted-to-model bridges:**
     - [`Field25519ExtractedProof.lean`](../bench/verify/crypto/Field25519ExtractedProof.lean) proves `fp-add`, `fp-sub`, `fp-mul`, `fp-square`, `fp-a24`, `fp-select`, `ct-eq-mask`, `fp-chain250`, and `fp-inv` ([`lib/crypto_field25519.aln`](../lib/crypto_field25519.aln)) equal [`Field25519Proofs.lean`](../bench/verify/crypto/Field25519Proofs.lean) modulo `2^255 - 19` for every `AValModel`.
@@ -690,16 +690,18 @@ Every detail below defines what a Lean 4 theorem over extracted Alien code **doe
       [`check-chacha-ghash-extraction.aln`](../bench/verify/crypto/check-chacha-ghash-extraction.aln),
       [`check-tls-quic-extraction.aln`](../bench/verify/crypto/check-tls-quic-extraction.aln),
       [`check-tls-sansio-extraction.aln`](../bench/verify/crypto/check-tls-sansio-extraction.aln),
-      [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln), and
-      [`check-slhdsa-extraction.aln`](../bench/verify/crypto/check-slhdsa-extraction.aln) verify standalone
+      [`check-noise-extraction.aln`](../bench/verify/crypto/check-noise-extraction.aln),
+      [`check-slhdsa-extraction.aln`](../bench/verify/crypto/check-slhdsa-extraction.aln),
+      [`check-asn1-der-extraction.aln`](../bench/verify/crypto/check-asn1-der-extraction.aln), and
+      [`check-quic-ku-extraction.aln`](../bench/verify/crypto/check-quic-ku-extraction.aln) verify standalone
       parity and fail on tampered bridges.
-    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + `AlienTypedPrelude.lean` + 31 crypto files (**1,402** crypto public / **1,803** total theorems; **1,798** deduplicated public with both preludes), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
-- **ChaCha20, GHASH, Noise and QUIC/TLS models**:
+    - The [crypto proof inventory](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) covers `AlienPrelude.lean` + `AlienTypedPrelude.lean` + 33 crypto files (**1,256** crypto public / **1,698** total theorems; **1,652** deduplicated public with both preludes), plus OpenSSL 3.5.9 / reference-oracle checks, CT-taint checks, and the machine-code leaf audit (see [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md); not third-party audited or FIPS 140-3 validated).
+- **ChaCha20, GHASH, Noise, ASN.1 DER and QUIC/TLS extractions**:
   - [`ChaChaGhashExtractedProof.lean`](../bench/verify/crypto/ChaChaGhashExtractedProof.lean) proves the extracted ChaCha20 quarter round matches RFC 8439 (bijective on 32-bit words) and proves Karatsuba carry-less multiplication and polynomial reduction equal `GF(2^128)` multiplication modulo `x^128 + x^7 + x^2 + x + 1` in NIST bit order (`check-chacha-ghash-extraction.aln` supports `--check` and `--generate`).
-  - [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) proves extracted TLS suite widths, record sequence/limit guards, QUIC replay/header guards, nonce boundaries, and AEAD counter updates.
+  - [`TlsQuicKeyScheduleExtractedProof.lean`](../bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean) proves extracted TLS suite widths, record sequence/limit guards, QUIC replay/header guards, nonce injectivity, and AEAD counter updates; [`QuicKeyUpdateExtractedProof.lean`](../bench/verify/crypto/QuicKeyUpdateExtractedProof.lean) proves the extracted RFC 9001 s6.2 `sku-can-initiate-phase-ok` initiation guard directly over [`lib/acr_quic_tx.aln`](../lib/acr_quic_tx.aln).
   - [`TlsSansIoExtractedProof.lean`](../bench/verify/crypto/TlsSansIoExtractedProof.lean) proves extracted sans-I/O TLS 1.3 and QUIC suite/ctag bijections, single-HRR stage guards, RFC 8446 record-length bounds, AEAD limits, and QUIC RFC 9001 `bswap32` involution/injectivity directly over [`lib/acr_tls_sansio_core.aln`](../lib/acr_tls_sansio_core.aln) and [`lib/acr_quic_sansio_core.aln`](../lib/acr_quic_sansio_core.aln).
   - [`NoiseExtractedProof.lean`](../bench/verify/crypto/NoiseExtractedProof.lean) proves Noise Protocol Framework rev 34 Section 3 message/tag budgets, 64-bit `inc_nonce_pair` validity/exhaustion/successor monotonicity across the 32-bit carry boundary, `bswap32` involution and 64-bit AESGCM word-pair injectivity, and XX/IK/NK handshake wire overheads directly over [`lib/noise.aln`](../lib/noise.aln) (`make-aesgcm-nonce` serialization is covered by OpenSSL differential tests).
-  - [`QuicTlsStateProofs.lean`](../bench/verify/crypto/QuicTlsStateProofs.lean) models authenticated QUIC key updates and 1-RTT sealing limits, TLS suite-bound key derivation and HRR transcript framing, and hybrid share validation/guessing bounds (not a network implementation refinement or IND-CCA2 proof).
+  - [`Asn1DerExtractedProof.lean`](../bench/verify/crypto/Asn1DerExtractedProof.lean) proves exact X.690 DER INTEGER minimal sign-extension acceptance, full signed two's-complement canonical uniqueness (`asn1_integer_ok_p_canonical_unique`), and DER BIT STRING unused-bit / zero-pad validation directly over live [`lib/asn1.aln`](../lib/asn1.aln) slices (retiring uncoupled `TlsAndAsn1Proofs.lean` and `QuicTlsStateProofs.lean`; 0 uncoupled crypto debt files remain).
 - **`53/53` audited E-graph laws** verified live against [`alien_opt_rules.lean`](../bench/verify/alien_opt_rules.lean) via [`opt_law_obligations.aln`](../bench/verify/opt_law_obligations.aln).
 - **Core-name shadowing guard** (part of the static audit):
   - **Reserved Lean core names:** No declaration, `namespace` component, structure/class field (bare or in
@@ -805,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,310 public / 24,277 total deduplicated theorems** with
+**435** Lean 4 proof files prove **17,164 public / 24,172 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -942,11 +944,11 @@ the approved recovery process.
   - **Total Theorems:** 2,053
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
-  - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicTlsStateProofs`, `Scalar25519*`, `SlhDsa*`, `TlsAndAsn1Proofs`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
-  - **Files:** 31
-  - **Public Theorems:** 1,402
-  - **Total Theorems:** 1,803
-  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` + `AlienTypedPrelude.lean` for 1,798 deduplicated public theorems, including 84 generated `AlienNative` typed-to-`AVal` bridges across 9 of 10 `--typed` extracted modules; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
+  - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `Asn1Der*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicKeyUpdate*`, `Scalar25519*`, `SlhDsa*`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
+  - **Files:** 33
+  - **Public Theorems:** 1,256
+  - **Total Theorems:** 1,698
+  - **Make Target / Notes:** `make verify-crypto` / `make verify-crypto-lean` (also run by `make verify`; imports `AlienPrelude.lean` + `AlienTypedPrelude.lean` for 1,652 deduplicated public theorems, including 86 generated `AlienNative` typed-to-`AVal` bridges across 11 of 12 `--typed` extracted modules; 0 uncoupled crypto debt files; breakdown in [Crypto Audit Scope](designs/crypto/crypto-audit-scope.md#4-lean-4-proof-inventory-extraction-vs-reference-model) and [Cryptography](cryptography.md))
 - **AlienWeb Safety:**
   - **Directory / Files:** [`bench/verify/web/`](../bench/verify/web/) ([`AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), [`AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean), `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`)
   - **Files:** 5
@@ -4330,9 +4332,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **433**
-  - **Public Theorems:** **17,310**
-  - **Total Theorems:** **24,277**
+  - **Files:** **435**
+  - **Public Theorems:** **17,164**
+  - **Total Theorems:** **24,172**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

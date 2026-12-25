@@ -119,8 +119,8 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   [`docs/designs/compiler/alien-tv-x86-validators-design.md`](../designs/compiler/alien-tv-x86-validators-design.md)
   for design details).
 - **Constant-Time Crypto & Security Gates:** Validate constant-time invariants via
-  `build/alien-ir-verify --ct-check` / `--ct-leaf` and `make verify-crypto` (31 crypto proof files under
-  `bench/verify/crypto/` plus shared `AlienPrelude.lean` and `AlienTypedPrelude.lean` = 33 files, OpenSSL/Wycheproof-style differential
+  `build/alien-ir-verify --ct-check` / `--ct-leaf` and `make verify-crypto` (33 crypto proof files under
+  `bench/verify/crypto/` plus shared `AlienPrelude.lean` and `AlienTypedPrelude.lean` = 35 files, OpenSSL/Wycheproof-style differential
   checks, CT-taint audits, leaf audits), preserve external-audit honesty disclaimers
   ([`docs/designs/crypto/crypto-audit-scope.md`](../designs/crypto/crypto-audit-scope.md)), and coordinate
   edits to `docs/cryptography.md` with the crypto owner.

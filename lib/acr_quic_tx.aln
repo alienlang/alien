@@ -301,13 +301,18 @@
       (make-qslotku cipher t-ss r-ss 0 0 0 0 0 t-ks t-iv t-hps t-hp r-ks r-iv r-hps r-hp
         0 "" nr-ss nr-ks nr-iv 0 0 (qc/quic-aead-integ-limit cipher) (qc/quic-aead-conf-limit cipher))))
 
+  ;; Pure RFC 9001 Section 6.2 phase-parity, first-sent-PN, and acknowledgement predicate for 1-RTT Key Update.
+  (def- sku-can-initiate-phase-ok ((tx-phase i64) (rx-phase i64) (first-tx-pn i64) (largest-acked i64)) -> bool
+    (and (fx= tx-phase rx-phase)
+         (fx>= first-tx-pn 0)
+         (fx>= largest-acked first-tx-pn)))
+
   ;; True when local 1-RTT Key Update initiation is permitted per RFC 9001 Section 6.2.
   (def sku-can-initiate ((sk QSlotKu) (largest-acked i64)) -> bool
     (and (sku-live-p sk)
          (fx> (qslotku-tx-sec-sl sk) 0) (secret-slot-live-p (qslotku-tx-sec-sl sk))
-         (fx= (qslotku-tx-phase sk) (qslotku-rx-phase sk))
-         (fx>= (qslotku-first-tx-pn sk) 0)
-         (fx>= largest-acked (qslotku-first-tx-pn sk))))
+         (sku-can-initiate-phase-ok (qslotku-tx-phase sk) (qslotku-rx-phase sk)
+                                    (qslotku-first-tx-pn sk) largest-acked)))
 
   ;; Deterministically wipe and clear previous-phase 1-RTT RX SecretSlot once 3-PTO window expires.
   (def sku-clear-prev! ((sk QSlotKu)) -> QSlotKu

@@ -130,6 +130,16 @@
       (list "bench/verify/crypto/check-slhdsa-extraction.aln"
             "lib/crypto_slhdsa_hash.aln" "lib/crypto_slhdsa.aln" "lib/crypto_slhdsa_internal.aln")
       (list "bench/verify/crypto/SlhDsaExtractedProof.lean")
+      "make crypto-extract")
+    (rv-entry "crypto-asn1-der" "Asn1DerExtracted"
+      "bench/verify/crypto/Asn1DerExtracted.lean"
+      (list "bench/verify/crypto/check-asn1-der-extraction.aln" "lib/asn1.aln")
+      (list "bench/verify/crypto/Asn1DerExtractedProof.lean")
+      "make crypto-extract")
+    (rv-entry "crypto-quic-ku" "QuicKeyUpdateExtracted"
+      "bench/verify/crypto/QuicKeyUpdateExtracted.lean"
+      (list "bench/verify/crypto/check-quic-ku-extraction.aln" "lib/acr_quic_tx.aln")
+      (list "bench/verify/crypto/QuicKeyUpdateExtractedProof.lean")
       "make crypto-extract")))
 
 ;; Compression, math, SwissTable, and checked wire-protocol extraction checks.
