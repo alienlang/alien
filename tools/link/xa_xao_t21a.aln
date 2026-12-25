@@ -167,7 +167,7 @@
            (let ((f (car (at r 1))))
              (cond
                ((and (equal h "__xa_struct_meta") (fx>= (xal-list-len f) 6))
-                (xal-t21a-type-needs-t21-p (list (nth 5 f)) nt-names 0))
+                (xal-t21a-type-needs-t21-p (nth 5 f) nt-names 0))
                ((and (equal h "__xa_data_meta") (fx>= (xal-list-len f) 7))
                 (xal-t21a-type-needs-t21-p (list (nth 6 f)) nt-names 0))
                ((and (equal h "__xa_type_meta") (fx>= (xal-list-len f) 5))

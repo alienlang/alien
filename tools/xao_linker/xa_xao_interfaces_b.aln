@@ -1472,13 +1472,51 @@
                (xal-tgen-bin-names pbin 0 (len pbin) (map))))
          (mods (at tg 0))
          (mod-metas (xal-xif-mods-metas (xal-xif-sort-fx (map-keys mods)) (at ictx 0) nil))
-         (mk (xal-xif-mark-sig-names mod-metas (at ictx 2) (map)))
+         (mk (xal-xif-mark-accs mod-metas (at r2 1) (at ictx 2)
+               (xal-xif-mark-sig-names mod-metas (at ictx 2) (map))))
          (snames2 (xal-sort-str-list (map-keys (xal-xif-union-keys (map-keys mk) (at tg 1)))))
          (impls (xal-sort-str-list (map-keys (xal-xif-impl-names mod-metas (at ictx 2) (map)))))
          (xnames (xal-sort-str-list (map-keys (xal-xif-union-keys impls (xal-xif-union-keys (map-keys mk) (at tg 2)))))))
     (vec mods (if (null impls) snames2 (xal-sort-str-list (append impls snames2)))
       (if (null xnames) "" (xal-xif-names-bin xnames nil))
       (xal-tgen-link-map (at tg 3) (map)))))
+
+;; Adds the field accessors of every pulled `data` variant whose constructor the unit names (in
+;; `refs`). A `match` pattern binds fields through accessors only once it is expanded, so a
+;; macro-expanded unit (which has no import list left to pull every stub) never spells them and
+;; would otherwise read each field as `any`.
+(def- xal-xif-mark-accs ((metas xal-StrList) (refs xal-StrSet) (smap xal-VecMap)
+                         (acc xal-StrSet)) -> xal-StrSet
+  (if (null metas)
+    acc
+    (xal-xif-mark-accs (cdr metas) refs smap
+      (if (string-eq-at (car metas) 0 "(__xa_data_meta")
+        (let ((r (try-parse-lisp (car metas))))
+          (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))
+                (fx>= (xal-list-len (car (at r 1))) 4))
+            (xal-xif-mark-variant-accs (nth 3 (car (at r 1))) refs smap acc)
+            acc))
+        acc))))
+
+;; Worker of `xal-xif-mark-accs` over one record's variants `(name tag (field ...) codes)`.
+(def- xal-xif-mark-variant-accs (vs (refs xal-StrSet) (smap xal-VecMap) (acc xal-StrSet))
+  -> xal-StrSet
+  (if (not (pairp vs))
+    acc
+    (let ((v (car vs)))
+      (xal-xif-mark-variant-accs (cdr vs) refs smap
+        (if (and (pairp v) (fx>= (xal-list-len v) 3) (stringp (car v)) (has refs (car v)))
+          (xal-xif-mark-field-accs (car v) (nth 2 v) smap acc)
+          acc)))))
+
+;; Adds the accessor `<variant>-<field>` of each of `fields` that some unit publishes.
+(def- xal-xif-mark-field-accs ((vname str) fields (smap xal-VecMap) (acc xal-StrSet))
+  -> xal-StrSet
+  (if (not (pairp fields))
+    acc
+    (let ((nm (cat vname "-" (str (car fields)))))
+      (xal-xif-mark-field-accs vname (cdr fields) smap
+        (if (has smap nm) (put acc nm t) acc)))))
 
 ;; Adds to `acc` every sibling signature name (a key of `smap`) that the slot-5 refinement predicate of a pulled
 ;; `__xa_type_meta` calls, so a unit importing a refined alias whose predicate calls a helper of the declaring

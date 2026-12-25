@@ -219,9 +219,11 @@
          (cache (sh/path-join dir "xao"))
          (vars (list (cons "ALIEN_XAO_KEY_FILE" (sh/path-join dir "xao.key"))))
          (xao (alien env vars (append (list "--xao-cache" cache "--workers" "1") entry)))
-         ;; The CLI bundles aliased imports into a user unit before emitting the XAO object.
-         (objects (timed env nil (list find cache "-type" "f" "-name" "_bundle_*.xao2" "-print" "-quit")))
-         (built (and (fx= (at objects 0) 0) (not (equal (at objects 1) ""))))
+         ;; Modules are separate XAO units: the user unit and web/html.aln each emit an object.
+         (objects (timed env nil (list find cache "-name" "smoke_*.xao2" "-o"
+                                       "-regex" ".*/html_[0-9a-f]*[.]xao2")))
+         (built (and (fx= (at objects 0) 0) (s/contains (at objects 1) "/smoke_")
+                     (s/contains (at objects 1) "/html_")))
          (linked (s/contains (cat (at xao 1) (at xao 2)) "backend=xao")))
     (report "multi-module .xao build and run" (and (success-42 xao) linked built) xao next)))
 

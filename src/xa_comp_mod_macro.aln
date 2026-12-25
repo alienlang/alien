@@ -710,6 +710,20 @@
          (xa-umac-filter-data-syms (xa-umac-all-syms-loop (list hbody) nil) vmap rsyms)))
       (t nil))))
 
+;; A unit expanded alone (XAO) lacks sibling types, so its macro environment reads an alias of
+;; one as `any`: macro helpers only build syntax, never such values.
+(def- xa-umac-env-decl (hf tmap)
+  (if (and (equal (string-downcase (str (car hf))) "type")
+        (xa-umac-foreign-type-p (xa-umac-all-syms-loop (list (nth 2 hf)) nil) tmap))
+    (list (car hf) (nth 1 hf) 'any)
+    hf))
+
+;; True when one of `syms` is a module-qualified name that `tmap` does not declare.
+(def- xa-umac-foreign-type-p (syms tmap)
+  (and (pairp syms)
+    (or (and (fx>= (string-find (car syms) "/" 0) 0) (null (xa-avl-get (car syms) tmap)))
+      (xa-umac-foreign-type-p (cdr syms) tmap))))
+
 ;; Transitive reachability closure finding all pure `def`/`struct`/`data` helpers needed by a macro (failing if it depends on an unexpanded macro).
 (def- xa-umac-reach-loop (todo vmap tmap all-mset vseen tseen forms-acc)
   (if (null todo)
@@ -726,7 +740,7 @@
                       (hnm0 (string-downcase (str (if (pairp (nth 1 hf)) (car (nth 1 hf)) (nth 1 hf)))))
                       (already (not (null (xa-avl-get hnm0 tseen))))
                       (tseen1 (xa-avl-put nm t (xa-avl-put hnm0 t tseen)))
-                      (facc1 (if already forms-acc (cons hf forms-acc)))
+                     (facc1 (if already forms-acc (cons (xa-umac-env-decl hf tmap) forms-acc)))
                       (hsyms (if already nil (xa-umac-helper-extra-syms hf vmap))))
                  (xa-umac-reach-loop (xa-rev-prepend hsyms rem) vmap tmap all-mset vseen tseen1 facc1))))))
         ((not (null (xa-avl-get nm all-mset))) (cons nil nil))

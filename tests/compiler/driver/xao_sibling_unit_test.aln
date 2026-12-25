@@ -1,0 +1,146 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/compiler
+;;; tests/compiler/driver/xao_sibling_unit_test.aln -- A unit compiled apart from its siblings
+;;; (`--xao-cache`, macro-expanded because a sibling exports a macro) accepts what the
+;;; whole-program build accepts, and still rejects effects:
+;;; 1. `lib/web/html.aln` compiles standalone, and its newtypes pass module export checks.
+;;; 2. Sibling types cross the boundary: an alias a macro helper names, effect-carrying types
+;;;    through `res/Ok` and `match`, and a struct whose first field is a packed vector.
+;;; 3. Negative: an effectful closure cannot pass as pure through an imported constructor, and
+;;;    a bodiless sibling generic function (not a `data` operation) still refuses the separate
+;;;    build.
+
+(import str :as s)
+(import sh :as sh)
+(import compiler_test_util :only (has-sub))
+(import compiler_test_io :only (report))
+
+(def- mac-src () -> str
+  "(module xfmac (export twice) (defmacro twice (x) `(fx+ ,x ,x)))\n")
+
+;; A macro that reaches another module makes the linker extract the full cross-unit prelude.
+(def- full-src () -> str
+  (cat "(module xffull (export four) (import xfmac :as m)\n"
+       "  (defmacro four (x) `(m/twice (m/twice ,x))))\n"))
+
+;; A newtype in a unit that itself expands an imported macro.
+(def- nt-src () -> str
+  (cat "(module xfnt (export Plan mk plan-n) (import xfmac :as m)\n"
+       "  (newtype Plan i64)\n"
+       "  (def mk ((n i64)) -> Plan (make-plan (m/twice n)))\n"
+       "  (def plan-n ((p Plan)) -> i64 (plan-val p)))\n"))
+
+(def- ty-src () -> str
+  (cat "(module xfty (export Rec Page mk-page page-n Box Full ident)\n"
+       "  (struct Rec (buf u8-vec) (next (? i64)))\n"
+       "  (struct (Pg !e) (g (fn (i64) str !e)))\n"
+       "  (struct Page (n i64) (pg (? (Pg !pure))))\n"
+       "  (data (Box a) (Full (v a)))\n"
+       "  (def (ident a) ((x a)) -> a x)\n"
+       "  (def mk-page ((n i64)) -> Page (make-page n nil)))\n"))
+
+;; The macro helper's template names the alias, so the macro environment compiles it without
+;; the sibling `Rec`.
+(def- alias-src () -> str
+  (cat "(module xfalias (export RecT typed) (import xfty :as t)\n"
+       "  (type RecT t/Rec)\n"
+       "  (def- h (n) `(def ,n ((r (? xfalias/RecT))) -> i64 1))\n"
+       "  (defmacro typed (name) (h name)))\n"))
+
+;; The opaque table-plan and table-builder newtypes of `web.html`, used across the unit
+;; boundary.
+(def- tables-src () -> str
+  (cat "(def- tables () -> i64\n"
+       "  (let* ((plan (html/html-compile-id-table-plan\n"
+       "                 \"T \" \"n\" \"\" \"/u/\" 0 \"\" \"go\"))\n"
+       "         ((t0 html/HtmlTitleBuf) (html/html-table-begin 256))\n"
+       "         ((t1 html/HtmlTitleBuf) (html/html-title-text! t0 \"T\"))\n"
+       "         ((tb html/HtmlTableBuf) (html/html-title-end! t1))\n"
+       "         ((r0 html/HtmlCellBuf) (html/html-table-row-begin! tb))\n"
+       "         ((c0 html/HtmlCellBuf) (html/html-cell-int! r0 5))\n"
+       "         (b (html/html-table-finish! (html/html-cell-end-row! c0)))\n"
+       "         (a (html/html-render-id-table-plan-safe plan nil 3 2)))\n"
+       "    (if (and (html/id-table-plan-ok-p plan) (fx> (html-len (res/Ok a)) 0)\n"
+       "             (fx> (len (html/safehtml-bytes b)) 0))\n"
+       "      1 0)))\n"))
+
+(def- main-src () -> str
+  (cat "(import web.html :as html)\n(import result :as res)\n(import xfnt :as n)\n"
+       "(import xffull :as q)\n(import xfty :as t)\n(import xfalias :as a)\n"
+       "(a/typed probe)\n"
+       "(def- wrap ((n i64)) -> (res/Result t/Page str)\n"
+       "  (if (fx< n 0) (res/Err \"negative\") (res/Ok (t/mk-page n))))\n"
+       "(def- page-of ((r (res/Result t/Page str))) -> i64\n"
+       "  (match r ((res/Ok p) (t/page-n p)) ((res/Err _) 0)))\n"
+       "(def- html-len ((r (res/Result html/SafeHtml str))) -> i64\n"
+       "  (match r ((res/Ok h) (len (html/safehtml-bytes h))) ((res/Err _) 0)))\n"
+       (tables-src)
+       "(def main () -> i64\n"
+       "  (if (and (fx= (fx+ (q/four 5) (n/plan-n (n/mk 1))) 22) (fx= (page-of (wrap 7)) 7)\n"
+       "           (fx= (tables) 1))\n"
+       "    42 0))\n"))
+
+(def- effect-src () -> str
+  (cat "(import result :as res)\n(import xffull :as q)\n"
+       "(def- eff () -> i64 !io (progn (print \"EFFECT\") 1))\n"
+       "(def- f () -> (res/Result (fn () i64 !pure) str)\n  (res/Ok (lambda () (eff))))\n"
+       "(def main () -> i64 (match (f) ((res/Ok g) (q/four (g))) ((res/Err _) 0)))\n"))
+
+;; `t/ident` is a generic function, so its unknown body must still refuse an effect-carrying
+;; instantiation.
+(def- generic-src () -> str
+  (cat "(import xfty :as t)\n"
+       "(def- get () -> (fn () i64 !pure) (t/ident (lambda () 42)))\n"
+       "(def main () -> i64 ((get)))\n"))
+
+;; Build and run `path` against the fixtures with `extra` flags; returns `(rc stdout stderr)`.
+(def- alien ((tmp str) (path str) (extra (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-in-dir "." (list (cons "ALIEN_XAO_KEY_FILE" (cat tmp "/xao.key")))
+    (append (list "build/alien" "--lib-dir" tmp "--lib-dir" "lib" "--strict-types"
+              "--file" path)
+      extra)
+    ""))
+
+(def- check ((label str) (ok bool) (r (tuple i64 str str))) -> i64 !io
+  (report ok label
+    (cat "rc=" (str (at r 0)) " " (s/trunc (cat (at r 1) (at r 2)) 400 "..."))))
+
+(def- xao-run ((tmp str) (name str)) -> (tuple i64 str str) !exec
+  (alien tmp (cat tmp "/" name ".aln")
+    (list "--xao-cache" (cat tmp "/cache") "--workers" "1" "--run" "main")))
+
+(def- run-checks ((tmp str)) -> i64 (!io !fs !exec !try)
+  (progn
+    (bytes-write-file (mac-src) (cat tmp "/xfmac.aln") 384)
+    (bytes-write-file (full-src) (cat tmp "/xffull.aln") 384)
+    (bytes-write-file (nt-src) (cat tmp "/xfnt.aln") 384)
+    (bytes-write-file (ty-src) (cat tmp "/xfty.aln") 384)
+    (bytes-write-file (alias-src) (cat tmp "/xfalias.aln") 384)
+    (bytes-write-file (main-src) (cat tmp "/main.aln") 384)
+    (bytes-write-file (effect-src) (cat tmp "/effect.aln") 384)
+    (bytes-write-file (generic-src) (cat tmp "/generic.aln") 384)
+    (let* ((alone (alien tmp "lib/web/html.aln" (list "--bin" (cat tmp "/html.bin"))))
+           (whole (alien tmp (cat tmp "/main.aln") (list "--run" "main")))
+           (xao (xao-run tmp "main"))
+           (eff (xao-run tmp "effect"))
+           (gen (xao-run tmp "generic"))
+           (f0 (check "lib/web/html.aln compiles standalone" (fx= (at alone 0) 0) alone))
+           (f1 (check "whole-program sibling fixtures run (42)"
+                 (and (fx= (at whole 0) 0) (has-sub (at whole 1) "42")) whole))
+           (f2 (check "xao sibling units build and run (42, backend=xao)"
+                 (and (fx= (at xao 0) 0) (has-sub (at xao 1) "42")
+                      (has-sub (cat (at xao 1) (at xao 2)) "backend=xao"))
+                 xao))
+           (f3 (check "xao rejects an effectful closure claimed pure through res/Ok"
+                 (and (not (fx= (at eff 0) 0))
+                      (has-sub (cat (at eff 1) (at eff 2)) "Capability error")
+                      (not (has-sub (at eff 1) "EFFECT")))
+                 eff))
+           (f4 (check "xao still refuses a bodiless sibling generic (whole-program fallback)"
+                 (and (fx= (at gen 0) 0)
+                      (not (has-sub (cat (at gen 1) (at gen 2)) "backend=xao")))
+                 gen)))
+      (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 f4)))))))
+
+;; Run every check in a private temporary directory and return the failure count.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "xao_sibling" (lambda ((tmp str)) -> i64 (run-checks tmp))))

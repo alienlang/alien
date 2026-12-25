@@ -1414,7 +1414,8 @@
                  (xa-xif-record-xu name (car pu) (xa-scan-record-fnmeta sname (cons (cdr pu) (car pu)) runiq nil mod))))
          (mod2 (xa-xif-put-extft name (nth 1 pr) rtype (nth 2 pr) mod1))
          (mod3 (if (equal sname name) mod2 (xa-xif-put-extft sname (nth 1 pr) rtype (nth 2 pr) mod2)))
-         (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen mod3))
+         (mod4 (xa-xif-record-gfn name rawptypes rawret ret-ok fntps need-gen
+                 (xa-xif-mark-acc rawparams name mod3)))
          (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
          (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5))
          (ridx (xa-rest-marker-idx rawparams 0))
@@ -2304,7 +2305,7 @@
 ;; Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 ;; for incremental per-unit prelude assembly in `alien-link`.
 (def xa-xao-unit-prelude-slice (uforms uid-str) !jit
-  (let* ((u0 (xa-norm-vec-lits uforms))
+  (let* ((u0 (xa-norm-vec-lits (xa-nt-desugar-forms uforms)))
          (_chk1 (xa-check-no-internal-syms-only u0))
          (_chk2 (xa-mod-chk-nested-modimp u0))
          (_chk3 (xa-umac-chk-no-xam-pre-only u0))

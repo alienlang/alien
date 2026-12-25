@@ -345,10 +345,10 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
   this fast gate instead of only a full corpus run. Finally it holds the compiler's
   [init prefix](#init-prefix-and-static-quote-images) to its budget.
 - **Macro expansion under Stage-0**: the compiler's own `defmacro`s expand through the same sandboxed walker
-  during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod_macro.aln#L1485) passes the
+  during the cold bootstrap. [`xa-umac-scratch-caps`](../src/xa_comp_mod_macro.aln#L1499) passes the
   non-forgeable `xa-macro-scratch-caps` vector (its only effect: the scratch compile drops `--strict-types`)
   on native hosts and `"none"` on the Stage-0 VM, whose interpreted `xa-jit-sandbox` accepts only caps
-  strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod_macro.aln#L1480) tells them
+  strings and never type-checks; [`xa-umac-stage0-host-p`](../src/xa_comp_mod_macro.aln#L1494) tells them
   apart by the VM's 2-slot `xa-jit-sandbox-stats` results.
 - **Stage-0 C VM & Phase 0 full typing/effect syntax**: Both
   [`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c) and Phase 0 of `alien-test` support
