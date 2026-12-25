@@ -9,7 +9,6 @@
           web-verify-adms-hdr web-verify-admb-footer web-verify-adrs-hdr web-verify-adrs-dir
           web-verify-adrs-pks-batch web-verify-adrs-offs-batch
           web-check-inner-adms-v1 web-ckpt-plan web-seal-parse-select)
-  (import result :as res)
   (import db.types :as dbt)
   (import db_mobile.proto :as pr)
   (import db_mobile.segment :as sg)
@@ -379,12 +378,11 @@
   (def web-rec-encode ((kind i64) (b0 i64) (cls i64) (hb i64) (ed str) (nm str) (bid str)
                        (out int) (cap i64)) -> i64 !ffi
     (let ((r (case kind
-               ((0 1) (let ((cr (st/make-creationrec b0 cls hb ed nm)))
-                        (if (fx= kind 1) (st/admt-encode cr) (st/admk-encode cr))))
-               (2 (st/admd-encode (st/make-destroyrec b0 cls ed nm)))
-               (3 (st/admf-encode (st/make-writefailedrec (not (fx= b0 0)) bid ed nm)))
-               (else (res/Err (st/StoreBadArg))))))
-      (match r ((res/Err _) -1) ((res/Ok raw) (write-bytes-fit out cap raw)))))
+               ((0 1) (st/enc-creation-rec (fx= kind 1) (st/make-creationrec b0 cls hb ed nm)))
+               (2 (st/enc-destroy-rec (st/make-destroyrec b0 cls ed nm)))
+               (3 (st/enc-failed-rec (st/make-writefailedrec (not (fx= b0 0)) bid ed nm)))
+               (else nil))))
+      (if (null r) -1 (write-bytes-fit out cap r))))
 
   ;; Decode ADMK(0)/ADMT(1)/ADMD(2)/ADMF(3) from buf[0..blen) using exp-ptr[0..exp-len) into out[0..cap).
   (def web-rec-decode ((kind i64) (buf int) (blen i64) (exp-ptr int) (exp-len i64) (out int) (cap i64)) -> i64 !ffi
@@ -400,20 +398,21 @@
             (cond
               ((or (null raw) (null ed) (null nm)) -2)
               ((or (fx= kind 0) (fx= kind 1))
-               (match (if (fx= kind 1) (st/admt-decode raw ed nm) (st/admk-decode raw ed nm))
-                 ((res/Err _) -2)
-                 ((res/Ok cr)
-                  (ffi-write-u8 out 0 (st/creationrec-mode cr))
-                  (ffi-write-u8 out 1 (st/creationrec-cls cr))
-                  (ffi-write-u64 out 8 (st/creationrec-heap-budget cr)) 0)))
+               (let ((cr (st/dec-creation-rec (fx= kind 1) raw ed nm)))
+                 (if (null cr)
+                   -2
+                   (progn (ffi-write-u8 out 0 (st/creationrec-mode cr))
+                          (ffi-write-u8 out 1 (st/creationrec-cls cr))
+                          (ffi-write-u64 out 8 (st/creationrec-heap-budget cr)) 0))))
               ((fx= kind 2)
-               (match (st/admd-decode raw ed nm)
-                 ((res/Err _) -2)
-                 ((res/Ok dr) (ffi-write-u8 out 0 (st/destroyrec-mode dr)) (ffi-write-u8 out 1 (st/destroyrec-cls dr)) 0)))
+               (let ((dr (st/dec-destroy-rec raw ed nm)))
+                 (if (null dr)
+                   -2
+                   (progn (ffi-write-u8 out 0 (st/destroyrec-mode dr)) (ffi-write-u8 out 1 (st/destroyrec-cls dr)) 0))))
               ((fx= kind 3)
-               (match (st/admf-decode raw ed nm)
-                 ((res/Err _) -2)
-                 ((res/Ok wf)
+               (let ((wf (st/dec-failed-rec raw ed nm)))
+                 (if (null wf)
+                   -2
                   (let* ((bid (st/writefailedrec-boot-id wf)) (bl (len bid)))
                     (if (fx< (fx- cap 16) bl)
                       -2

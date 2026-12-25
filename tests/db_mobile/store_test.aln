@@ -100,6 +100,16 @@
                    (not (st/engine-file-name-p ".created")) (not (st/engine-file-name-p ".stable"))
                    (not (st/engine-file-name-p ".destroying")) (not (st/engine-file-name-p "other.txt")))))))
 
+;; Zero the eight little-endian heap-budget bytes of a creation record, starting at off.
+(def- zero-heap-budget ((b str) (off i64)) -> str
+  (if (fx>= off 20) b (zero-heap-budget (set-b b off 0) (fx+ off 1))))
+
+;; True iff dec rejects b with any single byte changed at or after i, and every shorter prefix of b.
+(def- all-tampers-rejected-p ((dec (fn (str) bool)) (b str) (i i64)) -> bool
+  (or (fx>= i (len b))
+      (and (not (funcall dec (set-b b i (fxxor (char-code-at b i) 32)))) (not (funcall dec (sub b 0 i)))
+           (all-tampers-rejected-p dec b (fx+ i 1)))))
+
 ;; Group 2: ADMK / ADMT / ADMD / ADMF binary codecs (incl. name checks & boot-known=0/bl>0), bare .intent-failed-.
 (def- g-records () -> bool
   (let* ((ed "0123456789abcdef") (ed2 "fedcba9876543210") (nm "my_+db")
@@ -137,6 +147,34 @@
                    (fx= (err-code (st/admf-decode (reseal (set-b b-mf-k 8 2)) ed nm)) 2)
                    (fx= (err-code (st/admf-encode (st/make-writefailedrec t "" ed nm))) 1)
                    (fx= (err-code (st/admf-encode (st/make-writefailedrec nil "x" ed nm))) 1)))
+         (chk "nil-returning codec cores accept originals and reject every byte change, truncation, and extra byte"
+              (let ((k? (lambda ((b str)) -> bool (not (null (st/dec-creation-rec nil b ed nm)))))
+                    (d? (lambda ((b str)) -> bool (not (null (st/dec-destroy-rec b ed nm)))))
+                    (f? (lambda ((b str)) -> bool (not (null (st/dec-failed-rec b ed nm))))))
+                (and (funcall k? b-mk) (funcall d? b-md) (funcall f? b-mf-k) (funcall f? b-mf-u)
+                     (all-tampers-rejected-p k? b-mk 0) (all-tampers-rejected-p d? b-md 0)
+                     (all-tampers-rejected-p f? b-mf-k 0) (all-tampers-rejected-p f? b-mf-u 0)
+                     (not (funcall k? (cat b-mk "x"))) (not (funcall d? (cat b-md "x")))
+                     (not (funcall f? (cat b-mf-k "x")))
+                     (null (st/enc-creation-rec nil (st/make-creationrec 2 2 0 ed nm)))
+                     (null (st/enc-destroy-rec (st/make-destroyrec 9 9 ed nm)))
+                     (null (st/enc-failed-rec (st/make-writefailedrec t "" ed nm)))
+                     (null (st/intent-failed-name t "..")))))
+         ;; Resealed records have a valid CRC, so only the field checks can refuse them.
+         (chk "resealed ADMK/ADMT zero heap budget and ADMK/ADMT/ADMD invalid durability are rejected"
+              (and (fx= (err-code (st/admk-decode (reseal b-mk) ed nm)) 0)
+                   (fx= (err-code (st/admk-decode (reseal (zero-heap-budget b-mk 12)) ed nm)) 2)
+                   (fx= (err-code (st/admt-decode (reseal (zero-heap-budget b-mt 12)) ed nm)) 2)
+                   (fx= (err-code (st/admt-encode (st/make-creationrec 2 2 0 ed nm))) 1)
+                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 8 0)) ed nm))
+                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 8 9)) ed nm))
+                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 9 0)) ed nm))
+                   (null (st/dec-creation-rec nil (reseal (set-b b-mk 9 9)) ed nm))
+                   (null (st/dec-creation-rec t (reseal (set-b b-mt 9 9)) ed nm))
+                   (null (st/dec-creation-rec t b-mk ed nm))
+                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 8 0)) ed nm)) 2)
+                   (fx= (err-code (st/admd-decode (reseal (set-b b-md 9 9)) ed nm)) 2)
+                   (fx= (err-code (st/admd-encode (st/make-destroyrec 0 (sg/DUR-CLASS-TERM) ed nm))) 1)))
          (chk "intent-failed-filename and intent-failed-active-p (incl. bare .intent-failed- fail-closed)"
               (and (equal (ok-str (st/intent-failed-filename t "boot-1")) ".intent-failed-boot-1")
                    (equal (ok-str (st/intent-failed-filename nil "")) ".intent-failed-unknown")

@@ -30,6 +30,7 @@
     StepOut make-stepout stepout-state stepout-resp stepout-poisoned
     core-state-new core-state-with-eng core-state-with-live core-state-with-sync core-state-with-reg-segs
     core-state-with-ready-step core-state-with-pending-flush core-state-with-r2 core-state-commit-vcache
+    core-commit-vr
     cs-make-open cs-finish-open core-state-with-inspect core-state-with-load
     core-state-quarantined-p core-state-table-quarantined-p core-state-live-seg-ids
     core-state-invalidate-struct core-state-poison core-state-clear-step-meta
@@ -399,6 +400,10 @@
   (def (core-state-commit-vcache r m) ((st (CoreState r m)) (vc vv/VerifiedCache) (dirty bool)
                                        (cid (? vv/VerifiedSegId))) -> (CoreState r m)
     (if (and (not dirty) (null cid)) st (cvc-slow st vc dirty cid)))
+
+  ;; Commit the cache, dirty flag, and corrupt segment id that the read vr recorded, whether it succeeded or failed.
+  (def (core-commit-vr r m a) ((st (CoreState r m)) (vr (vv/VblkResult a))) -> (CoreState r m)
+    (core-state-commit-vcache st (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr)))
 
   ;; Collect all lazy RowSegView VerifiedSegIds present in a table map (100% tail-recursive).
   (def- collect-tbls-seg-ids ((tids (list i64)) (tbls (map i64 en/TableSnap)) (acc (map vv/VerifiedSegId bool)))

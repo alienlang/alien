@@ -31,6 +31,10 @@
          (rc (sh/exec-cmd (list cc "-std=c11" "-O1" "-Werror" flag src "-o" bin) "")))
     (if (fx= (at rc 0) 0) (list flag) nil)))
 
+;; True iff obj defines interned symbols or quoted constants, which link a 64K-bucket symbol-table walk into its init.
+(def- has-const-globals-p ((obj str)) -> bool !fs-ro
+  (let ((raw (read-file obj))) (or (s/contains raw "xsym_") (s/contains raw "xq_"))))
+
 ;; Compile host_codec_native.aln plus Typed Alien-S adm_{core,store,store_posix}_leaf_s.aln and ext adm_core_s.aln
 ;; into wd once for all C11 links.
 (def- build-host-codec-obj ((root str) (wd str)) -> (? str) (!io !fs-ro !exec)
@@ -65,9 +69,10 @@
                 (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
                                    "--file" cs-src "--out-obj" cs-obj) "")
                 rc4)))
-    (if (fx= (at rc5 0) 0)
-      hc-obj
-      (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s/adm_core_s compile: " (at rc5 2))) nil))))
+    (cond
+      ((not (fx= (at rc5 0) 0))
+       (progn (print-err (cat "[FAIL] host_codec/adm_*_leaf_s/adm_core_s compile: " (at rc5 2))) nil))
+      ((has-const-globals-p hc-obj) (print-err "[FAIL] host codec interns symbols or quotes") nil) (t hc-obj))))
 
 ;; Compile one Pure-Alien test suite .aln file to a native object file in wd.
 (def- compile-suite-obj ((root str) (wd str) (name str) (aln-rel str)) -> (? str) (!io !fs-ro !exec)

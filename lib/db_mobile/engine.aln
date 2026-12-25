@@ -14,6 +14,7 @@
     tablesnap-row-count tablesnap-pinned-seg-bytes tablesnap-delta-bytes tablesnap-delta-count tablesnap-delta-payload
     tablesnap-chunk-heap-bytes
     DbSnap dbsnap-schema-version dbsnap-schema-fp dbsnap-schema-bytes dbsnap-tables dbsnap-total-live-bytes
+    dbsnap-mobile-tables vblk-fwd-err
     PendingPub PubNone PubCkpt PubRotate
     Engine engine-dur-mode engine-dur-class engine-replica-id engine-read-only engine-poisoned
     engine-rebuild-fence-lsn engine-rebuild-fence-pending engine-published-lsn
@@ -128,6 +129,12 @@
   (def tablesnap-all-delta-rows ((ts TableSnap)) -> (map i64 dbt/DbRow)
     (cd/materialize-delta-map (tablesnap-delta-rows ts) (tablesnap-delta-chunks ts)))
 
+  ;; Map the CodecErr of a RowSegView result to EngErr, keeping its cache, dirty flag, and corrupt segment id.
+  (def- (map-vblk-err a) ((r (vv/VblkResult (res/Result a cd/CodecErr)))) -> (vv/VblkResult (res/Result a EngErr))
+    (match (vv/vblkresult-val r)
+      ((res/Err e) (vblk-fwd-err r (map-codec-err e)))
+      ((res/Ok v) (vv/make-vblkresult (vv/vblkresult-vcache r) (vv/vblkresult-dirty r) nil (res/Ok v)))))
+
   ;; Materialize the full row map for ts threading VerifiedCache, propagating any RowSegView corruption or schema error.
   (def tablesnap-rows-checked-vcache ((ts TableSnap) (vcache vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (map i64 dbt/DbRow) EngErr))
@@ -135,13 +142,9 @@
           (all-d (tablesnap-all-delta-rows ts)))
       (if (null sv)
         (vv/make-vblkresult vcache nil nil (res/Ok all-d))
-        (let* ((tid (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts))))
-               (rm (rsv/row-seg-materialize-overlay-vcache sv tid all-d
-                                                           (tablesnap-tombstones ts) vcache)))
-          (match (vv/vblkresult-val rm)
-            ((res/Ok m) (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm) nil (res/Ok m)))
-            ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm)
-                                             (vv/vblkresult-corrupt-id rm) (res/Err (map-codec-err e)))))))))
+        (map-vblk-err (rsv/row-seg-materialize-overlay-vcache
+                        sv (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts))) all-d
+                        (tablesnap-tombstones ts) vcache)))))
 
   ;; Materialize the full row map for ts (eager/default vcache compatibility wrapper; fail-closed on corruption).
   (def tablesnap-rows-checked ((ts TableSnap)) -> (res/Result (map i64 dbt/DbRow) EngErr)
@@ -159,12 +162,8 @@
         (let ((sv (tablesnap-seg-view ts)))
           (if (or (null sv) (has (tablesnap-tombstones ts) pk))
             (vv/make-vblkresult vcache nil nil (res/Ok nil))
-            (let ((rg (rsv/row-seg-get-vcache sv (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts)))
-                                              pk vcache)))
-              (match (vv/vblkresult-val rg)
-                ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache rg) (vv/vblkresult-dirty rg)
-                                                 (vv/vblkresult-corrupt-id rg) (res/Err (map-codec-err e))))
-                ((res/Ok r) (vv/make-vblkresult (vv/vblkresult-vcache rg) (vv/vblkresult-dirty rg) nil (res/Ok r))))))))))
+            (map-vblk-err (rsv/row-seg-get-vcache
+                            sv (dbt/tableschema-id (val/mobiletable-schema (tablesnap-table ts))) pk vcache)))))))
 
   ;; Look up a single row in ts using an empty eager cache (for eager views / unit tests).
   (def tablesnap-get-row ((ts TableSnap) (pk i64)) -> (res/Result (? dbt/DbRow) EngErr)
@@ -237,6 +236,10 @@
   (def- (eng-vblk-err a) ((vc vv/VerifiedCache) (d bool) (cid (? vv/VerifiedSegId)) (e EngErr))
       -> (vv/VblkResult (res/Result a EngErr))
     (vv/vv-vblk-err vc d cid e ""))
+
+  ;; Report e for the failed read r, keeping the cache, dirty flag, and corrupt segment id r recorded.
+  (def (vblk-fwd-err a b e) ((r (vv/VblkResult a)) (e e)) -> (vv/VblkResult (res/Result b e))
+    (vv/vv-vblk-err (vv/vblkresult-vcache r) (vv/vblkresult-dirty r) (vv/vblkresult-corrupt-id r) e ""))
 
   ;; Helper replacing Engine staging/commit/ledger/v2 fields (non-acyclic: keeps 1 33-field ctor at -O2).
   (def- eng-upd-run ((e Engine) (flsn i64) (plsn i64) (dlsn i64) (nlsn i64) (ps DbSnap) (ds DbSnap) (hs DbSnap)
@@ -757,7 +760,7 @@
                                     (tablesnap-pinned-seg-bytes ts0) (tablesnap-delta-bytes ts0)
                                     (tablesnap-delta-count ts0) tot-live ops rep-acc td idx pidxs drops vc dirty)))
             (match (vv/vblkresult-val rr)
-              ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache rr) (vv/vblkresult-dirty rr) (vv/vblkresult-corrupt-id rr) (res/Err e)))
+              ((res/Err e) (vblk-fwd-err rr e))
               ((res/Ok ro)
                (let* ((pr-ts (tidrunout-tbls ro)) (tsd (car pr-ts)) (dcs (cdr pr-ts))
                       (vc1 (vv/vblkresult-vcache rr)) (d1 (vv/vblkresult-dirty rr)))
@@ -865,7 +868,7 @@
         (let* ((s0 (engine-staged-head-snap eng))
                (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
           (match (vv/vblkresult-val ar)
-            ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache ar) (vv/vblkresult-dirty ar) (vv/vblkresult-corrupt-id ar) (res/Err e)))
+            ((res/Err e) (vblk-fwd-err ar e))
             ((res/Ok pr-op)
              (let ((vc1 (vv/vblkresult-vcache ar)) (d1 (vv/vblkresult-dirty ar)))
                (if nofb
@@ -889,7 +892,7 @@
       -> (vv/VblkResult (res/Result StageResult EngErr))
     (let ((vr (eng-stage-write-core eng ops free-bytes td pidxs nil)))
       (match (vv/vblkresult-val vr)
-        ((res/Err e) (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) (vv/vblkresult-corrupt-id vr) (res/Err e)))
+        ((res/Err e) (vblk-fwd-err vr e))
         ((res/Ok pr)
          (let ((sr (car pr)))
            (vv/make-vblkresult (vv/vblkresult-vcache vr) (vv/vblkresult-dirty vr) nil
@@ -924,7 +927,7 @@
           (let* ((s0 (engine-staged-head-snap eng))
                  (ar (apply-ops-cached s0 (dbsnap-tables s0) (dbsnap-total-live-bytes s0) ops 0 td 0 pidxs nil vc0 nil)))
             (match (vv/vblkresult-val ar)
-              ((res/Err e) (eng-vblk-err (vv/vblkresult-vcache ar) (vv/vblkresult-dirty ar) (vv/vblkresult-corrupt-id ar) e))
+              ((res/Err e) (vblk-fwd-err ar e))
               ((res/Ok pr-op)
                (let ((vc1 (vv/vblkresult-vcache ar)))
                  (vv/make-vblkresult vc1 (vv/vblkresult-dirty ar) nil
@@ -1231,7 +1234,7 @@
                       ((res/Ok _)
                        (let ((sw (sweep-tbls-ckpt-vc tids (dbsnap-tables dsnap) vc0 nil)))
                          (match (vv/vblkresult-val sw)
-                           ((res/Err e) (eng-vblk-err (vv/vblkresult-vcache sw) (vv/vblkresult-dirty sw) (vv/vblkresult-corrupt-id sw) e))
+                           ((res/Err e) (vblk-fwd-err sw e))
                            ((res/Ok _)
                             (let* ((vc1 (vv/vblkresult-vcache sw)) (d1 (vv/vblkresult-dirty sw))
                                    (rm (rsv/row-seg-encode-adms-ckpt-vcache (dbsnap-schema-bytes dsnap) srcs
@@ -1461,14 +1464,15 @@
   ;; Open-Time LSN-Bearing Migrations, Row-Segment Loading, and Exact Replay
   ;; ---------------------------------------------------------------------------
 
-  ;; Collect all MobileTables from tables map, replacing tid with new-mt (100% tail-recursive).
-  (def- collect-mts ((tids (list i64)) (tbls (map i64 TableSnap)) (tid i64) (new-mt val/MobileTable)
-                     (acc (list val/MobileTable))) -> (list val/MobileTable)
-    (if (null tids)
-      (reverse acc)
-      (let* ((id (car tids))
-             (mt (if (fx= id tid) new-mt (tablesnap-table (get tbls id)))))
-        (collect-mts (cdr tids) tbls tid new-mt (cons mt acc)))))
+  ;; Collect the MobileTables of tbls in the order of tids (100% tail-recursive).
+  (def- collect-mts ((tids (list i64)) (tbls (map i64 TableSnap)) (acc (list val/MobileTable)))
+      -> (list val/MobileTable)
+    (if (null tids) (reverse acc)
+      (collect-mts (cdr tids) tbls (cons (tablesnap-table (get tbls (car tids))) acc))))
+
+  ;; Validated schema tables of snap in ascending table-id order, as decoding its ADSC bytes would return them.
+  (def dbsnap-mobile-tables ((snap DbSnap)) -> (list val/MobileTable)
+    (let ((tbls (dbsnap-tables snap))) (collect-mts (map-keys tbls) tbls nil)))
 
   ;; Finalize staged migration after rebuild admission (checks row 1 MiB limit, openability + staged heap peak, stages).
   (def- finish-mig-stage ((eng Engine) (ts TableSnap) (tid i64) (new-mt val/MobileTable) (new-ver i64) (new-fp str)
@@ -1539,7 +1543,7 @@
               (new-mt (val/make-mobiletable new-sc new-cids new-lims (val/mobiletable-sync-gran old-mt)
                                             (val/mobiletable-mobile-indexes old-mt)
                                             (val/mobiletable-extra-local-structs old-mt)))
-              (all-mts (collect-mts (map-keys tbls) tbls tid new-mt nil)))
+              (all-mts (collect-mts (map-keys tbls) (put tbls tid (bare-tablesnap new-mt 0 nil 0 0)) nil)))
          (with-codec adsc-b (cd/adsc-encode new-ver all-mts)
             (with-required new-fp (EngSchemaErr) (val/schema-fingerprint all-mts)
                (let* ((rcount (tablesnap-row-count ts)) (non-empty (fx> rcount 0))

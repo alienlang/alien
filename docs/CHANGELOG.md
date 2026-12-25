@@ -100,6 +100,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved the [AlienGames benchmark runner](../bench/games/README.md) from JavaScript to Alien.
   A bridge of 50 lines remains for Go Wasm and zlib on V8.
 
+- Cut the instructions of opening an [AlienDB Mobile](db-mobile.md) database by 5x, measured on the 100k-row lazy v2
+  open call (shell creation excluded, matched repository benchmark). Every checksum and ordering check stays in place.
+
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 - Added [checked MQTT 3.1.1 and 5.0 framing](../lib/mqtt_checked.aln) and canonical packet encoders.

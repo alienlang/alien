@@ -6,7 +6,7 @@
     wasm-adm-open wasm-adm-exec wasm-adm-read-response wasm-adm-close
     r1-adm-open r1-adm-step r1-adm-read r1-adm-exec-into r1-adm-exec-into-open r1-adm-exec-into-fast r1-adm-get-pk r1-adm-range-pk
     r1-adm-get-pk-v2 r1-adm-range-pk-v2 r1-adm-get-pk-arena r1-adm-range-pk-arena r1-adm-close
-    r1-vp-err r1-take-idle)
+    r1-vp-err r1-take-idle crc32c-mul crc32c-slot-frame)
 
   (import result :as res)
   (import db_mobile.proto :as pr)
@@ -242,8 +242,30 @@
       (and (ffi-all-zero-small-p ptr off (fx+ off 32))
            (ffi-memeq ptr off ptr (fx+ off 32) (fx- end (fx+ off 32))))))
 
+  ;; Multiply reflected CRC-32C remainders a and b modulo the Castagnoli polynomial, adding p (at most 32 steps).
+  ;; a is reduced to u32 on entry; b and p must already be u32 remainders.
+  (def crc32c-mul ((a i64) (b i64) (p i64)) -> i64
+    (let ((u (fxand a 4294967295)))
+      (if (fx= u 0) p
+        (crc32c-mul (fxshl u 1) (fxxor (fxshr b 1) (if (fx= (fxand b 1) 0) 0 2197175160))
+                    (if (fx< u 2147483648) p (fxxor p b))))))
+
+  ;; CRC32C of an OP-OPEN-SELECT frame from the CRC of its bytes before the valid 65536-byte manifest slot. A slot
+  ;; ending in its own CRC32C always leaves the residue 0x48674BC7, so only the shift over what follows is needed:
+  ;; x^(8 * 65536) for slot 1, or x^(8 * 65541) and the fixed bytes 06 00 00 00 00 of the empty second slot for slot 0.
+  (def crc32c-slot-frame ((head-crc i64) (sl i64)) -> i64
+    (if (fx= sl 0) (crc32c-mul head-crc 3953715824 729942347) (crc32c-mul head-crc 4269228262 1214729159)))
+
+  ;; CRC32C of slot bytes [0, 65532) after the caller proved [off-pad, 65532) is zero. A prefix within 2 KiB is hashed
+  ;; alone, then shifted over the 63484 zero bytes by x^(8 * 63484).
+  (def- slot-crc-zero-tail ((sp int) (off-pad i64)) -> i64 !ffi
+    (if (fx> off-pad 2048) (ffi-crc32c sp 65532)
+      (fxxor (crc32c-mul (fxxor (ffi-crc32c sp 2048) 4294967295) 3529967469 0) 4294967295)))
+
   ;; Attempt zero-64KiB-copy direct-pointer OP-OPEN-SELECT on a 65571-byte single-slot ADMQ buffer: verifies both
   ;; ADMQ and ADMN CRC32C plus trailing zero-padding directly on C memory, reading only the ~300 B manifest prefix.
+  ;; The zero tail is compared directly. The slot CRC hashes only the first 2 KiB when the prefix fits there, and the
+  ;; ADMQ CRC is derived from the verified slot CRC without a second 64 KiB pass.
   (def- (try-r1-open-select-ptr s) ((st s) (req-ptr int) (len-rc i64)
                                     (open-sel-fn (fn (s i64 str) (? (pair s (pair str bool))))))
       -> (? (pair s (pair str bool))) !ffi
@@ -261,13 +283,10 @@
                    ((and (fx= n0 65536) (fx= (ffi-read-u8 req-ptr 65562) 6) (fx= (ffi-read-u32 req-ptr 65563) 0)) 0)
                    ((and (fx= n0 0) (fx= (ffi-read-u8 req-ptr 26) 6) (fx= (ffi-read-u32 req-ptr 27) 65536)) 1)
                    (t -1))))
-        (if (or (fx< sl 0)
-                (not (fx= (ffi-read-u32 req-ptr 65567) (ffi-crc32c req-ptr 65567))))
+        (if (fx< sl 0)
           nil
-          (let ((sp (ffi-ptr-add req-ptr (if (fx= sl 0) 26 31))))
-            (if (or (not (fx= (ffi-read-u32 sp 0) 1313686593))
-                    (not (fx= (ffi-read-u32 sp 4) 1))
-                    (not (fx= (ffi-read-u32 sp 65532) (ffi-crc32c sp 65532))))
+          (let* ((hn (if (fx= sl 0) 26 31)) (sp (ffi-ptr-add req-ptr hn)))
+            (if (or (not (fx= (ffi-read-u32 sp 0) 1313686593)) (not (fx= (ffi-read-u32 sp 4) 1)))
               nil
               (let* ((ns (ffi-read-u16 sp 88))
                      (ng (ffi-read-u16 sp 90))
@@ -275,7 +294,9 @@
                      (off-pad (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64))))))
                 (if (or (fx> ns 64) (fx> ng 512) (fx< nl 1) (fx> nl 64)
                         (fx> off-pad 65532)
-                        (not (ffi-all-zero-p sp off-pad 65532)))
+                        (not (ffi-all-zero-p sp off-pad 65532))
+                        (not (fx= (ffi-read-u32 sp 65532) (slot-crc-zero-tail sp off-pad)))
+                        (not (fx= (ffi-read-u32 req-ptr 65567) (crc32c-slot-frame (ffi-crc32c req-ptr hn) sl))))
                   nil
                   (funcall open-sel-fn st sl (ffi-read-str sp off-pad))))))))))
 

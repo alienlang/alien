@@ -21,8 +21,9 @@
     HandleCache hcache-empty hcache-open hcache-mark-dirty hcache-explicit-flush hcache-delete-file
     hcache-poisoned-p hcache-open-count hcache-early-count
     edition-id-valid-p edition-dir-valid-p enc-name-valid-p boot-id-valid-p engine-file-name-p
+    enc-creation-rec dec-creation-rec enc-destroy-rec dec-destroy-rec enc-failed-rec dec-failed-rec
     admk-encode admk-decode admt-encode admt-decode admd-encode admd-decode admf-encode admf-decode
-    intent-failed-filename intent-failed-active-p write-failed-quarantined-p
+    intent-failed-name intent-failed-filename intent-failed-active-p write-failed-quarantined-p
     classify-edition destroy-gate-class
     SimFs sim-fs-new sim-set-unreadable sim-set-fail-flush sim-set-fail-write sim-set-crash-after
     sim-set-data-quar sim-set-intent-quar sim-put-raw sim-del-raw
@@ -99,14 +100,24 @@
       ((StoreCorrupt) 6) ((StorePersistFailed) 7) ((StoreDurabilityUnavailable) 8)
       ((StoreDurabilityDegraded) 9) ((StoreQuotaFull) 10)))
 
-  ;; Creation/stability record payload (.created ADMK and .stable ADMT).
-  (struct CreationRec (mode i64) (cls i64) (heap-budget i64) (ed-id str) (enc-name str))
+  ;; Creation/stability record payload (.created ADMK and .stable ADMT). The three records are single-variant ADTs:
+  ;; integer tags keep the host codec symbol-free, so its library init skips the symbol-table freeze.
+  (data CreationRec (CreationRec (mode i64) (cls i64) (heap-budget i64) (ed-id str) (enc-name str)))
+  ;; Build a creation/stability record.
+  (def make-creationrec ((mode i64) (cls i64) (heap-budget i64) (ed-id str) (enc-name str)) -> CreationRec
+    (CreationRec mode cls heap-budget ed-id enc-name))
 
   ;; Destruction intent record payload (.destroying ADMD).
-  (struct DestroyRec (mode i64) (cls i64) (ed-id str) (enc-name str))
+  (data DestroyRec (DestroyRec (mode i64) (cls i64) (ed-id str) (enc-name str)))
+  ;; Build a destruction intent record.
+  (def make-destroyrec ((mode i64) (cls i64) (ed-id str) (enc-name str)) -> DestroyRec
+    (DestroyRec mode cls ed-id enc-name))
 
   ;; Failed-flush quarantine record payload (.write-failed ADMF).
-  (struct WriteFailedRec (boot-known bool) (boot-id str) (ed-id str) (enc-name str))
+  (data WriteFailedRec (WriteFailedRec (boot-known bool) (boot-id str) (ed-id str) (enc-name str)))
+  ;; Build a failed-flush quarantine record.
+  (def make-writefailedrec ((boot-known bool) (boot-id str) (ed-id str) (enc-name str)) -> WriteFailedRec
+    (WriteFailedRec boot-known boot-id ed-id enc-name))
 
   ;; Three-way outcome of reading a file or slot (storage design section 3.2).
   (data ReadVal (ReadAbsent) (ReadOk (bytes str)) (ReadUnreadable))
@@ -250,152 +261,146 @@
   (def- push-u16! ((sb !strbuf) (v i64)) -> !strbuf
     (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255)))
 
-  ;; Encode a creation/stability record with magic ("ADMK" or "ADMT"):
+  ;; Append the CRC32C of the finished record body in sb.
+  (def- seal-rec! ((sb !strbuf)) -> str
+    (let ((body (strbuf-to-str sb)))
+      (strbuf-to-str (strbuf-push-u32! sb (bytes-crc32c body 0 (len body))))))
+
+  ;; Start a record of n bytes with its magic and format version.
+  (def- open-rec! ((magic str) (n i64)) -> !strbuf
+    (strbuf-push-u32! (strbuf-push-str! (strbuf-new n) magic) (STORE-REC-VERSION)))
+
+  ;; True iff record b has exactly n bytes, the expected magic and version, and a matching CRC32C trailer.
+  (def- rec-frame-ok-p ((b str) (n i64) (magic str)) -> bool
+    (and (fx= (len b) n) (string-eq-at b 0 magic) (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))
+         (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))))
+
+  ;; True iff ed and nm are valid and equal the expected edition id and encoded name.
+  (def- rec-owner-ok-p ((ed str) (nm str) (exp-ed str) (exp-name str)) -> bool
+    (and (edition-id-valid-p ed) (enc-name-valid-p nm) (equal ed exp-ed) (equal nm exp-name)))
+
+  ;; Wrap an encoder result, reporting nil as StoreBadArg.
+  (def- (or-bad-arg a) ((v (? a))) -> (res/Result a StoreErr)
+    (if (null v) (res/Err (StoreBadArg)) (res/Ok v)))
+
+  ;; Wrap a decoder result, reporting nil as StoreBadRecord.
+  (def- (or-bad-rec a) ((v (? a))) -> (res/Result a StoreErr)
+    (if (null v) (res/Err (StoreBadRecord)) (res/Ok v)))
+
+  ;; Magic of a creation record: ADMT for .stable, ADMK for .created. A bool selector leaves no invalid magic to pass.
+  (def- creation-magic ((stable bool)) -> str (if stable "ADMT" "ADMK"))
+
+  ;; Encode a .stable (ADMT) or .created (ADMK) record, or nil when a field is invalid:
   ;; magic(4) ver(4) mode(1) cls(1) pad(2) heap-budget(8) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
-  (def- enc-creation-rec ((magic str) (rec CreationRec)) -> (res/Result str StoreErr)
-    (let ((m (creationrec-mode rec))
-          (c (creationrec-cls rec))
-          (hb (creationrec-heap-budget rec))
-          (ed (creationrec-ed-id rec))
-          (nm (creationrec-enc-name rec)))
+  (def enc-creation-rec ((stable bool) (rec CreationRec)) -> (? str)
+    (let ((m (creationrec-mode rec)) (c (creationrec-cls rec)) (hb (creationrec-heap-budget rec))
+          (ed (creationrec-ed-id rec)) (nm (creationrec-enc-name rec)))
       (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (fx> hb (dbt/DB-U60-MAX))
               (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm)))
-        (res/Err (StoreBadArg))
+        nil
         (let* ((nl (len nm))
-               (body-len (fx+ 38 nl))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) magic)
-                                               (STORE-REC-VERSION)))
+               ((s0 !strbuf) (open-rec! (creation-magic stable) (fx+ 42 nl)))
                ((s1 !strbuf) (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0))
-               ((s2 !strbuf) (push-u16! (strbuf-push-u64! s1 hb) nl))
-               ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! s2 ed) nm))
-               (body (strbuf-to-str s3))
-               (crc (bytes-crc32c body 0 body-len)))
-          (res/Ok (strbuf-to-str (strbuf-push-u32! s3 crc)))))))
+               ((s2 !strbuf) (push-u16! (strbuf-push-u64! s1 hb) nl)))
+          (seal-rec! (strbuf-push-str! (strbuf-push-str! s2 ed) nm))))))
 
-  ;; Decode and validate a creation/stability record against expected magic, ed-id, and enc-name.
-  (def- dec-creation-rec ((magic str) (b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
-    (let ((n (len b)))
-      (if (fx< n 43)
-        (res/Err (StoreBadRecord))
-        (let ((nl (u16-at b 20)))
-          (cond
-            ((not (fx= n (fx+ 42 nl))) (res/Err (StoreBadRecord)))
-            ((not (string-eq-at b 0 magic)) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
-            ((not (fx= (u16-at b 10) 0)) (res/Err (StoreBadRecord)))
-            (t (let ((m (char-code-at b 8))
-                     (c (char-code-at b 9))
-                     (hb (sg/read-u60 b 12))
-                     (ed (sub b 22 38))
-                     (nm (sub b 38 (fx+ 38 nl))))
-                 (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (edition-id-valid-p ed))
-                         (not (enc-name-valid-p nm)) (not (equal ed exp-ed)) (not (equal nm exp-name)))
-                   (res/Err (StoreBadRecord))
-                   (res/Ok (make-creationrec m c hb ed nm))))))))))
+  ;; Decode and validate a .stable or .created record against expected ed-id and enc-name (nil if invalid).
+  (def dec-creation-rec ((stable bool) (b str) (exp-ed str) (exp-name str)) -> (? CreationRec)
+    (let ((nl (if (fx< (len b) 43) 0 (u16-at b 20))))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 42 nl) (creation-magic stable)))
+              (not (fx= (u16-at b 10) 0)))
+        nil
+        (let ((m (char-code-at b 8)) (c (char-code-at b 9)) (hb (sg/read-u60 b 12))
+              (ed (sub b 22 38)) (nm (sub b 38 (fx+ 38 nl))))
+          (if (or (not (sg/durability-valid-p m c)) (fx< hb 1) (not (rec-owner-ok-p ed nm exp-ed exp-name)))
+            nil
+            (CreationRec m c hb ed nm))))))
 
   ;; Encode a `.created` record (magic ADMK).
-  (def admk-encode ((rec CreationRec)) -> (res/Result str StoreErr) (enc-creation-rec "ADMK" rec))
+  (def admk-encode ((rec CreationRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-creation-rec nil rec)))
 
   ;; Decode and validate a `.created` record (magic ADMK) against expected ed-id and enc-name.
   (def admk-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
-    (dec-creation-rec "ADMK" b exp-ed exp-name))
+    (or-bad-rec (dec-creation-rec nil b exp-ed exp-name)))
 
   ;; Encode a `.stable` record (magic ADMT).
-  (def admt-encode ((rec CreationRec)) -> (res/Result str StoreErr) (enc-creation-rec "ADMT" rec))
+  (def admt-encode ((rec CreationRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-creation-rec t rec)))
 
   ;; Decode and validate a `.stable` record (magic ADMT) against expected ed-id and enc-name.
   (def admt-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result CreationRec StoreErr)
-    (dec-creation-rec "ADMT" b exp-ed exp-name))
+    (or-bad-rec (dec-creation-rec t b exp-ed exp-name)))
 
-  ;; Encode .destroying record (magic ADMD):
+  ;; Encode .destroying record (magic ADMD), or nil when a field is invalid:
   ;; magic(4) ver(4) mode(1) cls(1) pad(2) name-len(2) ed-id(16) enc-name(name-len) crc32c(4).
-  (def admd-encode ((rec DestroyRec)) -> (res/Result str StoreErr)
+  (def enc-destroy-rec ((rec DestroyRec)) -> (? str)
     (let ((m (destroyrec-mode rec)) (c (destroyrec-cls rec))
           (ed (destroyrec-ed-id rec)) (nm (destroyrec-enc-name rec)))
       (if (or (not (sg/durability-valid-p m c)) (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm)))
-        (res/Err (StoreBadArg))
+        nil
         (let* ((nl (len nm))
-               (body-len (fx+ 30 nl))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) "ADMD")
-                                               (STORE-REC-VERSION)))
-               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0) nl))
-               ((s2 !strbuf) (strbuf-push-str! (strbuf-push-str! s1 ed) nm))
-               (body (strbuf-to-str s2))
-               (crc (bytes-crc32c body 0 body-len)))
-          (res/Ok (strbuf-to-str (strbuf-push-u32! s2 crc)))))))
+               ((s0 !strbuf) (open-rec! "ADMD" (fx+ 34 nl)))
+               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-byte! (strbuf-push-byte! s0 m) c) 0) nl)))
+          (seal-rec! (strbuf-push-str! (strbuf-push-str! s1 ed) nm))))))
 
-  ;; Decode and validate .destroying (ADMD) against expected ed-id and enc-name.
+  ;; Decode and validate .destroying (ADMD) against expected ed-id and enc-name (nil if invalid).
+  (def dec-destroy-rec ((b str) (exp-ed str) (exp-name str)) -> (? DestroyRec)
+    (let ((nl (if (fx< (len b) 35) 0 (u16-at b 12))))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 34 nl) "ADMD")) (not (fx= (u16-at b 10) 0)))
+        nil
+        (let ((m (char-code-at b 8)) (c (char-code-at b 9))
+              (ed (sub b 14 30)) (nm (sub b 30 (fx+ 30 nl))))
+          (if (or (not (sg/durability-valid-p m c)) (not (rec-owner-ok-p ed nm exp-ed exp-name)))
+            nil
+            (DestroyRec m c ed nm))))))
+
+  ;; Result form of enc-destroy-rec.
+  (def admd-encode ((rec DestroyRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-destroy-rec rec)))
+
+  ;; Result form of dec-destroy-rec.
   (def admd-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result DestroyRec StoreErr)
-    (let ((n (len b)))
-      (if (fx< n 35)
-        (res/Err (StoreBadRecord))
-        (let ((nl (u16-at b 12)))
-          (cond
-            ((not (fx= n (fx+ 34 nl))) (res/Err (StoreBadRecord)))
-            ((not (string-eq-at b 0 "ADMD")) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
-            ((not (fx= (u16-at b 10) 0)) (res/Err (StoreBadRecord)))
-            (t (let ((m (char-code-at b 8)) (c (char-code-at b 9))
-                     (ed (sub b 14 30)) (nm (sub b 30 (fx+ 30 nl))))
-                 (if (or (not (sg/durability-valid-p m c)) (not (edition-id-valid-p ed))
-                         (not (enc-name-valid-p nm)) (not (equal ed exp-ed)) (not (equal nm exp-name)))
-                   (res/Err (StoreBadRecord))
-                   (res/Ok (make-destroyrec m c ed nm))))))))))
+    (or-bad-rec (dec-destroy-rec b exp-ed exp-name)))
 
-  ;; Encode .write-failed record (magic ADMF):
+  ;; Encode .write-failed record (magic ADMF), or nil when a field is invalid:
   ;; magic(4) ver(4) boot-known(1) pad(3) name-len(2) boot-len(2) ed-id(16) enc-name(nl) boot-id(bl) crc32c(4).
-  (def admf-encode ((rec WriteFailedRec)) -> (res/Result str StoreErr)
-    (let ((bk (writefailedrec-boot-known rec))
-          (bid (writefailedrec-boot-id rec))
-          (ed (writefailedrec-ed-id rec))
-          (nm (writefailedrec-enc-name rec)))
+  (def enc-failed-rec ((rec WriteFailedRec)) -> (? str)
+    (let ((bk (writefailedrec-boot-known rec)) (bid (writefailedrec-boot-id rec))
+          (ed (writefailedrec-ed-id rec)) (nm (writefailedrec-enc-name rec)))
       (if (or (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm))
               (if bk (not (boot-id-valid-p bid)) (not (fx= (len bid) 0))))
-        (res/Err (StoreBadArg))
-        (let* ((nl (len nm))
-               (bl (len bid))
-               (body-len (fx+ 32 (fx+ nl bl)))
-               ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ body-len 4)) "ADMF")
-                                               (STORE-REC-VERSION)))
-               ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte!
-                                                                     (strbuf-push-byte! s0 (if bk 1 0)) 0) 0) 0))
-               ((s2 !strbuf) (push-u16! (push-u16! s1 nl) bl))
-               ((s3 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 ed) nm) bid))
-               (body (strbuf-to-str s3))
-               (crc (bytes-crc32c body 0 body-len)))
-          (res/Ok (strbuf-to-str (strbuf-push-u32! s3 crc)))))))
+        nil
+        (let* ((nl (len nm)) (bl (len bid))
+               ((s0 !strbuf) (open-rec! "ADMF" (fx+ 36 (fx+ nl bl))))
+               ((s1 !strbuf) (push-u16! (push-u16! (strbuf-push-u32! s0 (if bk 1 0)) nl) bl)))
+          (seal-rec! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s1 ed) nm) bid))))))
 
-  ;; Decode and validate .write-failed (ADMF) against expected ed-id and enc-name.
+  ;; Decode and validate .write-failed (ADMF) against expected ed-id and enc-name (nil if invalid).
+  (def dec-failed-rec ((b str) (exp-ed str) (exp-name str)) -> (? WriteFailedRec)
+    (let* ((n (len b)) (nl (if (fx< n 37) 0 (u16-at b 12))) (bl (if (fx< n 37) 0 (u16-at b 14))))
+      (if (or (fx< nl 1) (not (rec-frame-ok-p b (fx+ 36 (fx+ nl bl)) "ADMF")) (not (sg/all-zero-p b 9 12)))
+        nil
+        (let ((bkb (char-code-at b 8)) (ed (sub b 16 32)) (nm (sub b 32 (fx+ 32 nl)))
+              (bid (sub b (fx+ 32 nl) (fx+ 32 (fx+ nl bl)))))
+          (if (and (rec-owner-ok-p ed nm exp-ed exp-name)
+                   (or (and (fx= bkb 0) (fx= bl 0)) (and (fx= bkb 1) (boot-id-valid-p bid))))
+            (WriteFailedRec (fx= bkb 1) bid ed nm)
+            nil)))))
+
+  ;; Result form of enc-failed-rec.
+  (def admf-encode ((rec WriteFailedRec)) -> (res/Result str StoreErr) (or-bad-arg (enc-failed-rec rec)))
+
+  ;; Result form of dec-failed-rec.
   (def admf-decode ((b str) (exp-ed str) (exp-name str)) -> (res/Result WriteFailedRec StoreErr)
-    (let ((n (len b)))
-      (if (fx< n 37)
-        (res/Err (StoreBadRecord))
-        (let ((nl (u16-at b 12)) (bl (u16-at b 14)))
-          (cond
-            ((not (fx= n (fx+ 36 (fx+ nl bl)))) (res/Err (StoreBadRecord)))
-            ((not (string-eq-at b 0 "ADMF")) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b 4) (STORE-REC-VERSION))) (res/Err (StoreBadRecord)))
-            ((not (fx= (bytes-u32-at b (fx- n 4)) (bytes-crc32c b 0 (fx- n 4)))) (res/Err (StoreBadRecord)))
-            ((not (sg/all-zero-p b 9 12)) (res/Err (StoreBadRecord)))
-            (t (let ((bkb (char-code-at b 8))
-                     (ed (sub b 16 32))
-                     (nm (sub b 32 (fx+ 32 nl)))
-                     (bid (sub b (fx+ 32 nl) (fx+ 32 (fx+ nl bl)))))
-                 (cond
-                   ((and (not (fx= bkb 0)) (not (fx= bkb 1))) (res/Err (StoreBadRecord)))
-                   ((or (not (edition-id-valid-p ed)) (not (enc-name-valid-p nm))
-                        (not (equal ed exp-ed)) (not (equal nm exp-name))) (res/Err (StoreBadRecord)))
-                   ((and (fx= bkb 0) (not (fx= bl 0))) (res/Err (StoreBadRecord)))
-                   ((and (fx= bkb 1) (not (boot-id-valid-p bid))) (res/Err (StoreBadRecord)))
-                   (t (res/Ok (make-writefailedrec (fx= bkb 1) bid ed nm)))))))))))
+    (or-bad-rec (dec-failed-rec b exp-ed exp-name)))
 
-  ;; Build the atomic zero-byte native intent-failure marker filename for boot-known / boot-id (section 6.4).
+  ;; Atomic zero-byte native intent-failure marker filename for boot-known / boot-id, or nil (section 6.4).
+  (def intent-failed-name ((boot-known bool) (boot-id str)) -> (? str)
+    (cond ((not boot-known) ".intent-failed-unknown")
+          ((boot-id-valid-p boot-id) (cat ".intent-failed-" boot-id))
+          (t nil)))
+
+  ;; Result form of intent-failed-name.
   (def intent-failed-filename ((boot-known bool) (boot-id str)) -> (res/Result str StoreErr)
-    (if boot-known
-      (if (boot-id-valid-p boot-id) (res/Ok (cat ".intent-failed-" boot-id)) (res/Err (StoreBadArg)))
-      (res/Ok ".intent-failed-unknown")))
+    (or-bad-arg (intent-failed-name boot-known boot-id)))
 
   ;; True iff entry fname is a native `.intent-failed-*` marker that is active for the current boot (section 5/6.4):
   ;; any `.intent-failed-*` entry (including bare `".intent-failed-"` with empty suffix) NOT proven to name a
