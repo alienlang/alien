@@ -4,7 +4,7 @@
 (module dw_gpu_ptx_rel_scan
   (export
     dw-ptx-r1-mask-count dw-ptx-r1-scan-tiles dw-ptx-r1-scatter-mask
-    dw-ptx-r2-hist-all dw-ptx-r2-hist-scan dw-ptx-r2-onesweep
+    dw-r2-ntid dw-r2-tile dw-r2-smem dw-ptx-r2-hist-all dw-ptx-r2-hist-scan dw-ptx-r2-onesweep
     dw-ptx-r2d-topk-split dw-ptx-r2d-topk-merge
     dw-ptx-r5d-validate-offsets dw-ptx-r5d-jagged-pipe)
   ;; Emits PTX 8.0 header for 'sm_80 or 'sm_90.
@@ -24,15 +24,17 @@
             (t (cat "  " s ";")))))
   (def- fmt-lns ((xs (list str)) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc) (fmt-lns (cdr xs) (cons (fmt-ln (car xs)) acc))))
-  (def- entry-lines-nt ((nm str) (ntid i64) (params (list str)) (chunks (list (list str)))) -> (list str)
-    (flat (list (list (cat ".visible .entry " nm "(")) params (list (cat ") .maxntid " (str ntid) ", 1, 1 {"))
-                (fmt-lns (flat chunks nil) nil) (list "L_done:" "  ret;" "}")) nil))
+  (def- entry-lines-ntm ((nm str) (ntid i64) (mincta i64) (params (list str)) (chunks (list (list str)))) -> (list str)
+    (let ((md (if (fx> mincta 0) (cat " .minnctapersm " (str mincta)) "")))
+      (flat (list (list (cat ".visible .entry " nm "(")) params (list (cat ") .maxntid " (str ntid) ", 1, 1" md " {"))
+                  (fmt-lns (flat chunks nil) nil) (list "L_done:" "  ret;" "}")) nil)))
   (def- entry-lines ((nm str) (params (list str)) (chunks (list (list str)))) -> (list str)
-    (entry-lines-nt nm 256 params chunks))
+    (entry-lines-ntm nm 256 0 params chunks))
   (def- ptx-entry ((arch sym) (nm str) (params (list str)) (chunks (list (list str)))) -> str
     (cat (string-join (append (ptx-hdr arch) (entry-lines nm params chunks)) "\n") "\n"))
-  (def- ptx-entry-nt ((arch sym) (nm str) (ntid i64) (params (list str)) (chunks (list (list str)))) -> str
-    (cat (string-join (append (ptx-hdr arch) (entry-lines-nt nm ntid params chunks)) "\n") "\n"))
+  (def- ptx-entry-ntm ((arch sym) (nm str) (ntid i64) (mincta i64) (dyn-sm? bool) (params (list str)) (chunks (list (list str)))) -> str
+    (let ((hdr (if dyn-sm? (append (ptx-hdr arch) (list ".extern .shared .align 16 .b8 smem[];" "")) (ptx-hdr arch))))
+      (cat (string-join (append hdr (entry-lines-ntm nm ntid mincta params chunks)) "\n") "\n")))
   ;; Emits 256-thread CTA exclusive scan of u32 reg -> exc, CTA total -> tot (uses 80 B SMEM at sm-base).
   (def- emit-cta-scan256 ((reg str) (exc str) (tot str) (tid str) (wid str) (lane str) (sm-base str) (lbl str)) -> (list str)
     (flat (list
@@ -177,18 +179,23 @@
           "ld.shared.u32 %r25, [%r24]" "add.u32 %r26, %r3, %r23" "mul.wide.u32 %rd11, %r26, 4" "add.u64 %rd11, %rd5, %rd11" "st.global.cs.u32 [%rd11], %r25"))))
 
   ;; --- R2: 8-Bit (256-Bin) Dynamic-Tile-ID Onesweep LSD Radix Sort ((u32,u32), (u64,u64), (f32,u32)) ---
-  ;; Arch-tuned static SMEM (<= 48 KiB, 0 spills across sm_80 & sm_90 under ptxas 12.8 & 13.0):
-  ;;   sm_80: u32/f32 = 512t*22 = 11264 (46080B, 64r, 2 CTAs/SM), u64 = 512t*11 = 5632 (46080B, 58r, 2 CTAs/SM)
-  ;;   sm_90: u32 = 512t*22 = 11264, f32 = 256t*36 = 9216 (8w, 128r, 2 CTAs/SM), u64 = 384t*15 = 5760 (80r, 2 CTAs/SM)
-  (def- r2-ntid ((arch sym) (kt sym)) -> i64
-    (if (eq arch 'sm_90)
-      (cond ((eq kt 'u64) 384) ((eq kt 'f32) 256) (t 512))
-      512))
+  ;; Arch-tuned SMEM (0 spills across sm_80 & sm_90 under ptxas 12.8 & 13.0, 64r, 2 CTAs/SM = 1024t/SM):
+  ;;   sm_80: u32/f32 = 512t*22 = 11264 (46080B static), u64 = 512t*11 = 5632 (46080B static)
+  ;;   sm_90: u32/f32 = 512t*30 = 15360 (62464B dyn SMEM), u64 = 512t*18 = 9216 (74752B dyn SMEM)
+  (def- r2-ntid ((arch sym) (kt sym)) -> i64 512)
   (def- r2-ipt ((arch sym) (kt sym)) -> i64
     (cond
-      ((eq arch 'sm_90) (cond ((eq kt 'u64) 15) ((eq kt 'f32) 36) (t 22)))
+      ((eq arch 'sm_90) (if (eq kt 'u64) 18 30))
       ((eq kt 'u64) 11)
       (t 22)))
+  (def- r2-mincta ((arch sym) (kt sym)) -> i64
+    (if (eq arch 'sm_90) 2 0))
+  (def dw-r2-ntid ((arch sym) (kt sym)) -> i64 (r2-ntid arch kt))
+  (def dw-r2-tile ((arch sym) (kt sym)) -> i64 (fx* (r2-ntid arch kt) (r2-ipt arch kt)))
+  (def dw-r2-smem ((arch sym) (kt sym)) -> i64
+    (let* ((eb (if (eq kt 'u64) 8 4))
+           (tot (fx+ (fx* (dw-r2-tile arch kt) eb) 1024)))
+      (if (fx> tot 49152) tot 0)))
   (def- emit-ha-inc4 ((kr str) (base-off i64)) -> (list str)
     (map-rng 0 4 (lambda ((p i64))
       (list (cat "bfe.u32 %r20, " kr ", " (str (fx* p 8)) ", 8") "shl.b32 %r20, %r20, 2" "add.u32 %r20, %r9, %r20"
@@ -303,14 +310,14 @@
                 (list (cat "shfl.sync.up.b32 %r24|%p7, %r26, " (str (fxshl 1 k)) ", 0, 0xffffffff") "@%p7 add.u32 %r26, %r26, %r24")))
               (list "sub.u32 %r27, %r26, %r27" (cat "shfl.sync.idx.b32 %r24, %r27, " wid ", 31, 0xffffffff")
                     (cat "add.u32 " exc ", " exc ", %r24") "L_cs_b2:")) nil)))
-  (def- emit-r2-os-ld ((is64 bool) (ntid i64) (ipt i64) (ptr str) (lbl str)) -> (list str)
-    (let ((kt (if is64 "u64" "u32")) (st (if is64 256 128)) (eb (if is64 "8" "4")) (kp (if is64 "%kd" "%kw")) (tile (fx* ntid ipt)))
+  (def- emit-r2-os-ld ((arch sym) (is64 bool) (ntid i64) (ipt i64) (ptr str) (lbl str)) -> (list str)
+    (let ((kt (if is64 "u64" "u32")) (ldop (if (eq arch 'sm_90) "ld.global.nc." "ld.global.")) (st (if is64 256 128)) (eb (if is64 "8" "4")) (kp (if is64 "%kd" "%kw")) (tile (fx* ntid ipt)))
       (flat (list
               (list "add.u32 %r14, %r10, %r12" (cat "mul.wide.u32 %rd2, %r14, " eb) (cat "add.u64 %rd2, " ptr ", %rd2") (cat "setp.eq.u32 %p0, %r11, " (str tile)) (cat "@!%p0 bra " lbl "_t"))
-              (map-rng 0 ipt (lambda ((i i64)) (list (cat "ld.global." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
+              (map-rng 0 ipt (lambda ((i i64)) (list (cat ldop kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
               (list (cat "bra " lbl "_d") (cat lbl "_t:"))
               (map-rng 0 ipt (lambda ((i i64))
-                (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))) (cat "mov." kt " " kp (str i) ", 0") (cat "@%p0 ld.global." kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
+                (list (cat "setp.gt.u32 %p0, %rrem, " (str (fx* i 32))) (cat "mov." kt " " kp (str i) ", 0") (cat "@%p0 " ldop kt " " kp (str i) ", [%rd2 + " (str (fx* i st)) "]"))))
               (list (cat lbl "_d:"))) nil)))
   ;; Early-Counts per-warp u32 histogram (18x red.shared.add.u32, zero barriers, zero match!).
   (def- emit-r2-os-hist-warp ((i i64) (is64 bool) (full? bool)) -> (list str)
@@ -411,7 +418,7 @@
                            (if isf '(", .param .u32 s_canon") nil)))
            (chunks
              (list
-               (list (cat "  .shared .align 16 .b8 smem[" (str sm-tot) "];") "  .reg .pred %p<8>;"
+               (list (if (fx> sm-tot 49152) "" (cat "  .shared .align 16 .b8 smem[" (str sm-tot) "];")) "  .reg .pred %p<8>;"
                 (cat "  .reg .b32 %r<32>, %rk<" (str n-rk) ">, %rdg<" (str n-dg) ">, %rrem, %rbas0" (if is64 ";" (cat ", %kw<" (str ipt) ">;")))
                 (if is64 (cat "  .reg .b64 %rd<16>, %kd<" (str ipt) ">;") "  .reg .b64 %rd<16>;")
                 "ld.param.u64 %rd2, [n_keys_in]" "ld.param.u64 %rd4, [n_vals_in]" "ld.param.u32 %r1, [s_n_keys]" "ld.param.u32 %r2, [s_num_tiles]" "ld.param.u32 %r4, [s_pass]"
@@ -436,9 +443,18 @@
                 "cvt.u32.u64 %r10, %rd1" "sub.u32 %r14, %r1, %r10" (cat "min.u32 %r14, %r14, " (str tile)) "selp.u32 %r11, %r14, 0, %p0"
                 (cat "mul.lo.u32 %r12, %r7, " (str (fx* ipt 32))) "add.u32 %r12, %r12, %r0" "setp.gt.u32 %p0, %r11, %r12" "sub.u32 %r14, %r11, %r12" "selp.u32 %rrem, %r14, 0, %p0"
                 "mov.u32 %r13, %lanemask_lt" "ld.param.u64 %rd1, [p_keys_in]")
-          (emit-r2-os-ld is64 ntid ipt "%rd1" "L_lk")
-          (if isf (append '("@!%p1 bra L_f32_d")
-                          (append (map-rng 0 ipt (lambda ((i i64)) (emit-f32-to-ord (cat "%kw" (str i)) "%p2" "%r16" "%r17" "%p3"))) '("L_f32_d:"))) nil)
+          (emit-r2-os-ld arch is64 ntid ipt "%rd1" "L_lk")
+          (cond
+            (isf (append '("@!%p1 bra L_f32_d")
+                         (append (map-rng 0 ipt (lambda ((i i64)) (emit-f32-to-ord (cat "%kw" (str i)) "%p2" "%r16" "%r17" "%p3"))) '("L_f32_d:"))))
+            ((eq arch 'sm_90)
+             (append (if is64 '("setp.eq.u32 %p1, %r4, 0" "@!%p1 bra L_k_ok" "cvt.u64.u32 %rd3, %r3")
+                              '("setp.eq.u32 %p1, %r4, 0" "@!%p1 bra L_k_ok"))
+                     (append (map-rng 0 ipt (lambda ((i i64))
+                               (list (if is64 (cat "xor.b64 %kd" (str i) ", %kd" (str i) ", %rd3")
+                                              (cat "xor.b32 %kw" (str i) ", %kw" (str i) ", %r3")))))
+                             '("L_k_ok:"))))
+            (t nil))
           ;; Step A: Early Counts per-warp histogram (zero barriers, zero match).
           (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_hw_p")
           (map-rng 0 ipt (lambda ((i i64)) (emit-r2-os-hist-warp i is64 t)))
@@ -447,9 +463,13 @@
           ;; Step B: Upsweep warp histograms and publish AGGREGATE/PREFIX before scan and ranking.
           (list "L_hw_d:" "bar.sync 0" "mov.u32 %r29, 0" "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_agg_d"
                 "shl.b32 %r14, %r6, 2" "add.u32 %r14, %r8, %r14")
-          (map-rng 0 nw (lambda ((w i64))
-            (let ((o (str (fx* w 1024))))
-              (list (cat "ld.shared.u32 %r16, [%r14 + " o "]") (cat "st.shared.u32 [%r14 + " o "], %r29") "add.u32 %r29, %r29, %r16"))))
+          (if (eq arch 'sm_90)
+            (list (cat "add.u32 %r15, %r14, " (str (fx* nw 1024)))
+                  "L_up_lp:" "ld.shared.u32 %r16, [%r14]" "st.shared.u32 [%r14], %r29" "add.u32 %r29, %r29, %r16"
+                  "add.u32 %r14, %r14, 1024" "setp.lt.u32 %p0, %r14, %r15" "@%p0 bra L_up_lp")
+            (map-rng 0 nw (lambda ((w i64))
+              (let ((o (str (fx* w 1024))))
+                (list (cat "ld.shared.u32 %r16, [%r14 + " o "]") (cat "st.shared.u32 [%r14 + " o "], %r29") "add.u32 %r29, %r29, %r16")))))
           (list "ld.param.u64 %rd1, [p_lookback]" "mul.wide.u32 %rd2, %r4, %r2" "cvt.u64.u32 %rd3, %r5" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 8"
                 "cvt.u64.u32 %rd3, %r6" "add.u64 %rd2, %rd2, %rd3" "shl.b64 %rd2, %rd2, 2" "add.u64 %rd14, %rd1, %rd2"
                 "setp.eq.u32 %p0, %r5, 0" "or.b32 %r19, %r29, 0x40000000" "or.b32 %r21, %r29, 0x80000000" "selp.b32 %r19, %r21, %r19, %p0"
@@ -457,9 +477,13 @@
           ;; Step C: Intra-CTA 256-bin exclusive scan + warp downsweep + pre-load global_off[bin] - exc into sm_bas[bin].
           (emit-scan256-os ntid "%r16" "%r17" "%r6" "%r7" "%r0" "%r28")
           (list "setp.lt.u32 %p0, %r6, 256" "@!%p0 bra L_dn_d" "shl.b32 %r14, %r6, 2" "add.u32 %r14, %r8, %r14")
-          (map-rng 0 nw (lambda ((w i64))
-            (let ((o (str (fx* w 1024))))
-              (list (cat "ld.shared.u32 %r19, [%r14 + " o "]") "add.u32 %r19, %r19, %r17" (cat "st.shared.u32 [%r14 + " o "], %r19")))))
+          (if (eq arch 'sm_90)
+            (list (cat "add.u32 %r15, %r14, " (str (fx* nw 1024)))
+                  "L_dn_lp:" "ld.shared.u32 %r19, [%r14]" "add.u32 %r19, %r19, %r17" "st.shared.u32 [%r14], %r19"
+                  "add.u32 %r14, %r14, 1024" "setp.lt.u32 %p0, %r14, %r15" "@%p0 bra L_dn_lp")
+            (map-rng 0 nw (lambda ((w i64))
+              (let ((o (str (fx* w 1024))))
+                (list (cat "ld.shared.u32 %r19, [%r14 + " o "]") "add.u32 %r19, %r19, %r17" (cat "st.shared.u32 [%r14 + " o "], %r19"))))))
           '("ld.param.u64 %rd1, [p_global_off]" "shl.b32 %r21, %r4, 8" "add.u32 %r21, %r21, %r6" "mul.wide.u32 %rd2, %r21, 4" "add.u64 %rd2, %rd1, %rd2"
             "ld.global.nc.u32 %r22, [%rd2]" "mov.u32 %r30, %r22" "sub.u32 %r22, %r22, %r17" "shl.b32 %r23, %r6, 2" "add.u32 %r23, %rbas0, %r23" "st.shared.u32 [%r23], %r22"
             "L_dn_d:" "bar.sync 0")
@@ -496,7 +520,7 @@
           ;; Step F: Phase A global scatter keys (extracting %rdg), THEN load values.
           (emit-r2-os-scatter arch is64 isf t ntid ipt "p_keys_out" "n_keys_out" "L_ka")
           '("ld.param.u64 %rd1, [p_vals_in]")
-          (emit-r2-os-ld is64 ntid ipt "%rd1" "L_lv")
+          (emit-r2-os-ld arch is64 ntid ipt "%rd1" "L_lv")
           '("bar.sync 0")
           ;; Phase B stage values into sm_buf and scatter to vals_out.
           (list (cat "setp.eq.u32 %p0, %r11, " (str tile)) "@!%p0 bra L_sv_p")
@@ -512,7 +536,7 @@
                     (cat "shl.b32 %r20, %r19, " sh) "add.u32 %r20, %r8, %r20" (cat "@%p0 st.shared." kty " [%r20], " kr)))))
           '("L_sv_d:" "bar.sync 0")
           (emit-r2-os-scatter arch is64 isf nil ntid ipt "p_vals_out" "n_vals_out" "L_va"))))
-      (ptx-entry-nt arch (cat "dw_ptx_r2_onesweep_" knm) ntid params chunks)))
+      (ptx-entry-ntm arch (cat "dw_ptx_r2_onesweep_" knm) ntid (r2-mincta arch kt) (fx> sm-tot 49152) params chunks)))
 
   ;; --- R2d: Warp-Bitonic Top-K (f32, K <= 64, 5-rank total order) ---
   (def- emit-bfly64 ((reg str) (vreg str) (stride i64) (dir-mode sym)) -> (list str)
