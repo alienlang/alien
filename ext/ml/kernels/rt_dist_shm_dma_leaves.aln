@@ -21,12 +21,86 @@
       (gpu_uuid_lo u64) (gpu_uuid_hi u64)
       (pci_bdf u64) (chunk_kb u64) (min_bytes u64))
 
-    ;; Per-rank SHM setup ranges output (64 bytes).
-    (struct-layout DmaSetupRanges
-      (ag_off i64) (ag_len i64)
-      (rs_in_off i64) (rs_in_len i64)
-      (rs_out_off i64) (rs_out_len i64)
-      (ar_ooff i64) (ar_olen i64))
+    ;; Check the stream/slot selection before touching a KV generation or entering CUDA.
+    ;; Result bits: 1 = valid, 2 = dKV, 4 = upload.
+    (def dma_as_cp_direction ((op i64) (slot i64) (n i64)) -> i64
+      (if (or (< n 1) (> n 4)) (return 0))
+      (if (or (= op 0) (= op 1))
+        (return (if (u> slot 1) 0 (if (= op 0) 5 1))))
+      (if (and (!= n 2) (!= n 4)) (return 0))
+      (return (if (= op 3) 7 (if (= op 4) 3 0))))
+
+    ;; Pack the NCCL fallback shape and W8C flags without narrowing world or rank to eight bits.
+    ;; in: W, rank, bf16, is_ar, has_slice, input count, output count, offset, length, alias.
+    (def dma_as_reduce_args ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (< (len req) 80) (< (len out) 32)) (return -3))
+      (let* ((w i64 (load-u64 req 0)) (r i64 (load-u64 req 8))
+             (es i64 (if (= (load-u64 req 16) 0) 4 2)) (ar i64 (load-u64 req 24))
+             (slice i64 (load-u64 req 32)) (ni i64 (load-u64 req 40)) (no i64 (load-u64 req 48))
+             (off i64 (load-u64 req 56)) (n i64 (load-u64 req 64)) (chunk i64 1048576)
+             (flags i64 (bit-or (shl w 8) (bit-or (shl r 24) (shl es 40)))) (rc i64 0))
+        (if (or (< w 1) (> w 256) (u>= r w) (u> ar 1) (< ni 0) (< no 0)) (return -3))
+        (if (= ar 0)
+          (progn
+            (set! rc (call-leaf dma_as_validate_ag_rs 1 w ni no (load-u64 req 72)))
+            (set! off 0) (set! n no))
+          (progn
+            (set! rc (call-leaf dma_as_validate_ar_slice ni no slice off n))
+            (if (= slice 0) (progn (set! off 0) (set! n ni)))
+            (set! flags (bit-or flags 1))
+            (if (and (= off 0) (= n ni) (= ni no)) (set! flags (bit-or flags (shl 1 48))))
+            (set! chunk (call-leaf dma_as_ar_chunk (* n es)))))
+        (if (!= rc 0) (return rc))
+        (if (or (!= (umulh (+ off n) es) 0) (< (* (+ off n) es) 0)) (return -3))
+        (put-u64! out 0 flags) (put-u64! out 8 off)
+        (put-u64! out 16 n) (put-u64! out 24 chunk)
+        (return 0)))
+
+    ;; Resolve a negotiated route to one or two passes. For RS+AG, mid is the local output shard.
+    ;; Result = pass count, out = [zero_copy, first_mode, bytes, mid_offset, scatter].
+    (def dma_as_passes ((req (slice u8)) (rank i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out) (< (len out) 40)) (return 0))
+      (let ((route i64 (call-leaf dma_as_cap_coll_route req)))
+        (if (= route 0) (return 0))
+        (let* ((w i64 (load-u64 req 0)) (b i64 (load-u64 req 40))
+               (mode i64 (if (<= route 2) 0 (if (= route 6) 2 1)))
+               (rs i64 (if (or (= route 3) (= route 4) (> route 6)) 1 0)) (mid i64 0))
+          (if (u>= rank w) (return 0))
+          (if (or (= route 3) (= route 4)) (set! b (load-u64 req 48)))
+          (if (> route 6)
+            (progn (set! b (call-leaf dma_udiv64 b w)) (set! mid (* b rank))))
+          (put-u64! out 0 (bit-and route 1)) (put-u64! out 8 mode)
+          (put-u64! out 16 b) (put-u64! out 24 mid) (put-u64! out 32 rs)
+          (return (if (> route 6) 2 1)))))
+
+    ;; Map each upload/download to [SHM offset, input/output offset, source rank].
+    ;; The first 8 entries are uploads, the next 8 are downloads. W8C supplies RS subslot offsets.
+    (def dma_as_cap_moves ((req (slice u8)) (step (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? step) (slice-null? out)
+              (< (len req) 80) (< (len step) 256) (< (len out) 384)) (return -1))
+      (let* ((mode i64 (load-u64 req 0)) (r i64 (load-u64 req 8)) (w i64 (load-u64 req 16))
+             (total i64 (load-u64 req 48)) (slot i64 (load-u64 step 0)) (off i64 (load-u64 step 8))
+             (size i64 (load-u64 step 16)) (count i64 (load-u64 step 24))
+             (base i64 (call-leaf dma_as_offset 9 r slot 0 0)) (i i64 0))
+        (if (or (< w 2) (> w 8) (u>= r w) (u> mode 2) (and (= mode 2) (!= w 2))
+                (!= count (- w 1)) (u>= slot 4) (<= size 0) (> size 2097152) (<= total 0)
+                (u>= off total) (> size (- total off)) (!= (umulh total w) 0) (< (* total w) 0))
+          (return -1))
+        (while (< i count)
+          (let* ((j i64 (* i 24)) (peer i64 (+ (+ r 1) i))
+                 (up i64 (load-u64 step (+ 128 (shl i 3)))) (dn i64 (load-u64 step (+ 192 (shl i 3)))))
+            (if (>= peer w) (set! peer (- peer w)))
+            (if (or (u> up (- 2097152 size)) (u> dn (- 2097152 size))) (return -1))
+            (if (or (= i 0) (= mode 1))
+              (progn
+                (put-u64! out j (+ base up))
+                (put-u64! out (+ j 8) (if (= mode 1) (+ (* peer total) off) off))
+                (put-u64! out (+ j 16) (if (= mode 1) peer r))))
+            (put-u64! out (+ 192 j) (+ (call-leaf dma_as_offset 9 peer slot 0 0) dn))
+            (put-u64! out (+ 200 j) (+ (* peer total) off))
+            (put-u64! out (+ 208 j) peer))
+          (set! i (+ i 1)))
+        (return (if (= mode 1) count 1))))
 
     ;; Collective routing query for rt_dma_cap_coll (72 bytes).
     (struct-layout DmaCollPlanIn
@@ -44,6 +118,7 @@
     ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
     (def- dma_udiv64 ((a i64) (b i64)) -> i64
       (if (or (= b 0) (u< a b)) (return 0))
+      (if (>= a 0) (return (/ a b)))
       (let* ((sh i64 (- (clz b) (clz a)))
              (d i64 (shl b sh))
              (q i64 0)
@@ -101,6 +176,52 @@
               (> off out_n) (> snum (- out_n off)))
         (return -2))
       (return 0))
+
+    ;; Plan the subslot and chunk count once before the graph forks. Avoid ceil-add overflow.
+    (def dma_as_pass_chunks ((mode i64) (w i64) (cfg i64) (bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (u> mode 2) (< w 2) (> w 8) (< bytes 0) (u> cfg 2097152) (< (len out) 16)) (return -1))
+      (let* ((sub i64 (if (= mode 1) (bit-and (call-leaf dma_udiv64 2097152 (- w 1)) -4096) 2097152))
+             (ch i64 (call-leaf dma_as_cap_chunk_bytes cfg bytes sub)))
+        (put-u64! out 0 ch) (put-u64! out 8 sub)
+        (return (if (= bytes 0) 0 (+ 1 (call-leaf dma_udiv64 (- bytes 1) ch))))))
+
+    ;; Compute the worker's local result and all W sources together after W8C validates the chunk.
+    ;; AR reads diagonal uploads, RS reads the owner's row. Return the number of elements to reduce.
+    (def dma_as_worker_span ((flags i64) (slot i64) (bytes i64) (out (slice u8 mut))) -> i64
+      (let* ((r i64 (bit-and flags 255)) (w i64 (bit-and (shr flags 8) 255))
+             (ar i64 (bit-and (shr flags 16) 255)) (shift i64 (if (= (shr flags 24) 0) 2 1))
+             (lo i64 0) (hi i64 bytes) (i i64 0))
+        (if (or (< w 2) (> w 8) (>= r w) (> ar 2) (u> flags 33554431)
+                (slice-null? out) (u>= slot 8) (u> bytes 1048576) (< (len out) 72)) (return -1))
+        (if (!= ar 0)
+          (progn
+            (if (<= (call-leaf dma_as_ar_slice_range bytes r w out) 0) (return 0))
+            (set! lo (load-u64 out 0)) (set! hi (load-u64 out 8))))
+        (while (< i w)
+          (put-u64! out (shl i 3) (+ lo (call-leaf dma_as_offset 2 w (if (= ar 0) r i) i slot)))
+          (set! i (+ i 1)))
+        (put-u64! out 64 (+ lo (if (= ar 0) (call-leaf dma_as_offset 3 w r slot 0)
+                                     (call-leaf dma_as_offset 4 w slot 0 0))))
+        (return (shr (- hi lo) shift))))
+
+    ;; Hoist all rank-dependent addresses out of the chunk loop. AG lists self then peers in
+    ;; ascending order, RS uploads to every owner, AR only to self. Last word is the result base.
+    (def dma_as_lanes ((mode i64) (w i64) (r i64) (bytes i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 200) (< w 1) (> w 256) (u>= r w) (u> mode 2)
+              (< bytes 0) (!= (umulh bytes w) 0) (< (* bytes w) 0)) (return -1))
+      (if (or (< w 2) (> w 8) (= bytes 0) (!= (bit-and bytes 15) 0)) (return 0))
+      (let ((i i64 0) (n i64 (if (= mode 2) 1 w)))
+        (while (< i n)
+          (let* ((j i64 (* 24 i)) (q i64 (if (= mode 2) r i)))
+            (if (= mode 0) (set! q (if (= i 0) r (if (<= i r) (- i 1) i))))
+            (put-u64! out j (if (= mode 0) (call-leaf dma_as_offset 0 q 0 0 0)
+                                           (call-leaf dma_as_offset 2 w q r 0)))
+            (put-u64! out (+ j 8) (if (= mode 2) 0 (* q bytes)))
+            (put-u64! out (+ j 16) (shl q 3)))
+          (set! i (+ i 1)))
+        (put-u64! out 192 (if (= mode 2) (call-leaf dma_as_offset 4 w 0 0 0)
+                                         (call-leaf dma_as_offset 3 w r 0 0)))
+        (return n)))
 
     ;; Plans CP SHM strides (4 KiB aligned, min 4096) and total size (<= 64 GiB); writes [kv_st, dkv_st, total] to out.
     (def dma_as_cp_prepare_plan ((w i64) (kv_bytes i64) (dkv_bytes i64) (out (slice u8 mut))) -> i64
@@ -254,20 +375,21 @@
         (put-u64! out 8 b1)
         (return (if (u> b1 b0) 1 0))))
 
-    ;; Computes per-rank NUMA fallocate/zero ranges into 64-byte DmaSetupRanges out.
-    (def dma_as_setup_ranges ((w i64) (rank i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof DmaSetupRanges)) (< w 2) (> w 8) (< rank 0) (>= rank w)) (return -1))
-      (let* ((ar_sh i64 (bit-and (call-leaf dma_udiv64 1048576 w) (bit-not 4095)))
-             (ar_ooff i64 (* rank ar_sh))
-             (ar_olen i64 (if (= (+ rank 1) w) (- 1048576 ar_ooff) ar_sh)))
-        (field-put! DmaSetupRanges ag_off out 0 (call-leaf dma_as_offset 0 rank 0 0 0))
-        (field-put! DmaSetupRanges ag_len out 0 16777216)
-        (field-put! DmaSetupRanges rs_in_off out 0 (call-leaf dma_as_offset 2 w rank 0 0))
-        (field-put! DmaSetupRanges rs_in_len out 0 (shl w 23))
-        (field-put! DmaSetupRanges rs_out_off out 0 (call-leaf dma_as_offset 3 w rank 0 0))
-        (field-put! DmaSetupRanges rs_out_len out 0 8388608)
-        (field-put! DmaSetupRanges ar_ooff out 0 ar_ooff)
-        (field-put! DmaSetupRanges ar_olen out 0 ar_olen)
+    ;; NUMA first-touch ranges: [11 offsets, 11 lengths]. The last rank takes the page remainder.
+    (def dma_as_setup_ranges ((w i64) (r i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 176) (< w 2) (> w 8) (u>= r w)) (return -1))
+      (let* ((share i64 (bit-and (call-leaf dma_udiv64 1048576 w) -4096))
+             (lo i64 (* r share)) (size i64 (if (= (+ r 1) w) (- 1048576 lo) share)) (i i64 0))
+        (put-u64! out 0 (call-leaf dma_as_offset 0 r 0 0 0))
+        (put-u64! out 88 16777216)
+        (put-u64! out 8 (call-leaf dma_as_offset 2 w r 0 0))
+        (put-u64! out 96 (shl w 23))
+        (put-u64! out 16 (call-leaf dma_as_offset 3 w r 0 0))
+        (put-u64! out 104 8388608)
+        (while (< i 8)
+          (put-u64! out (+ 24 (shl i 3)) (+ lo (call-leaf dma_as_offset 4 w i 0 0)))
+          (put-u64! out (+ 112 (shl i 3)) size)
+          (set! i (+ i 1)))
         (return 0)))))
 
 ;; Collective setup record verification, Phase-1 topology/UUID/BDF uniqueness, and collective routing.
