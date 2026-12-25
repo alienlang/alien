@@ -1,4 +1,4 @@
-/* Shared Linux UAPI adapters. Both launchers link the same checked policy. */
+/* kvm_boot Linux UAPI adapters. warm_kvm_bench compiles the same policy. */
 #ifndef ALIEN_OS_KVM_BOOT_POLICY_H
 #define ALIEN_OS_KVM_BOOT_POLICY_H
 #include "boot-policy.h"

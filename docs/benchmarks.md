@@ -1729,11 +1729,14 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
     `0.204 ms` / `GOGC=off` `0.210 ms` = `1.56x-1.60x`).
   - **KVM boot & standalone warm KVM reset ([`boot_results.json`](../examples/alien_os/boot_x64/boot_results.json), [`warm_kvm/results.json`](../bench/alien_os/warm_kvm/results.json)):**
     - Standalone `warm_kvm_bench` (CPUs `24,25`, 31 runs, 37/37 SHA-256 RAM+vCPU+54 MSRs+disk witness
-      verified, 0 leaks, `pvh-packed-com1`, shared busy host): selective dirty-page warm reset **17.5 us**
+      verified, 0 leaks, `pvh-packed-com1`, shared busy host, captured from the C harness before its Typed
+      Alien-S port): selective dirty-page warm reset **17.5 us**
       restore-only (**10.4x** `linux_posix_spawn` `180.9 us`, **52.4x** `linux_unshare` `916.3 us`;
       up from `8.98 us` prior baseline), **154.1 us** pre-banner to banner (**1.17x** `linux_posix_spawn`),
       **222.9 us** ready to `ps` (`299.8 us` pre-banner to `ps`), **697.3 us** full 8 MiB memset to banner,
-      and **2.94 ms** cold KVM boot to banner.
+      and **2.94 ms** cold KVM boot to banner. A paired check of the port against that C harness
+      (30 interleaved runs each) measured `0.93x` on full wipe and `0.96x` on ready reset, both within noise
+      ([details](os-boot.md)).
     - Integrated `kvm_boot` (`boot_results.json`): selective dirty-page warm reset **203.5 us** to banner, **221.2 us** to `ps`, **78.3 us** restore-only; full warm reset **761.5 us**; cold KVM boot **1.67 ms**.
   - **SMP + `virtio-net`:** **7/7** direct-call leaves beat GCC `-O3` (`0.933x` 31-round geomean; [SMP + Net guide](designs/os/alien-os-smp-net.md), [`smp_net_results.json`](../bench/alien_os/results/smp_net_results.json), [`bench-os-smp-net.svg`](assets/charts/bench-os-smp-net.svg)).
   - **AlienNet (`-O2` + Typed Alien-S S2 leaves vs matched `gcc -O3 -march=native` and `rustc -C opt-level=3 -C target-cpu=native`, 9/9 exact unique ID + per-round checksum parity on the shared fixtures, **9/9 #1 vs C11 and 9/9 #1 vs Rust**, x86-64 + AArch64 `--strict-unpriv` MIR PASS, pinned runs with 9/9 matched warmup counts `2000/2000/1000/1000/2000/500/500/2000/100`; anti-hoisted pure `-O2` shadow timings for the 6 S2 rows are recorded separately in `pure_o2_p50_ns`):**

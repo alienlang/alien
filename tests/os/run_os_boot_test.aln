@@ -2104,12 +2104,14 @@
          ok)))))
 
 ;; Run each malformed kernel ELF case through kvm_boot (with extra flags) and verify exit 1 and the stderr reason.
+;; Each fixture and its reason stay in the work directory for the standalone loader's parity check.
 (def- check-vmm-elf-cases ((work str) (vmm str) (disk str) (scr str) (cases (list (vec any))) (flags (list str)) (i i64))
   -> bool (!fs-ro !fs !io !exec)
   (if (null cases) t
     (let* ((c (car cases))
            (bad (cat work "/bad-kernel-" (str i) ".elf"))
            (_ (write-file bad (at c 1)))
+           (_ (write-file (cat bad ".reason") (at c 2)))
            (r (sh/exec-timeout 15 nil (append (list vmm "--kernel" bad "--disk" disk "--script" scr) flags) "")))
       (if (and (fx= (at r 0) 1) (s/contains (at r 2) (at c 2)))
         (check-vmm-elf-cases work vmm disk scr (cdr cases) flags (fx+ i 1))
@@ -2232,47 +2234,188 @@
         (if (and (= (at res 0) 0) (s/contains (at res 1) "VMM-POLICY PASS")) t
           (progn (print-err (cat "FAIL: VMM I/O and warm restore policy: " (str res))) nil))))))
 
-;; Check standalone loader parity, input protection and the packed COM1 checkpoint boundary.
-(def- standalone-guards-p ((work str) (elf-path str)) -> bool (!fs-ro !io !exec)
-  (let ((cc (sh/which "cc")) (bench (cat work "/warm-kvm-guards")))
-    (if (null cc) (progn (print-err "FAIL: standalone warm guards require the boot build's cc") nil)
-      (let* ((build (sh/exec-timeout 30 nil
-                      (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-DALIENOS_TEST_WARM_FAULTS"
-                        "-I" "examples/alien_os/boot_x64" "-iquote" work "bench/alien_os/warm_kvm/warm_kvm_bench.c"
-                        (cat work "/boot-host.o") "-o" bench) ""))
-             (disk (cat work "/elf-guard.img"))
-             (probe (cat work "/boot_probe"))
-             (bad (cat work "/bad-kernel-0.elf"))
-             (bad-sh (cat work "/bad-kernel-6.elf"))
-             (bad-sh-fb (cat work "/bad-kernel-7.elf"))
-             (report (cat work "/warm-kvm-guards.json"))
-             (args (list bench "--kernel" elf-path "--disk" disk "--baseline" probe "--json")))
-        (if (not (fx= (at build 0) 0)) (progn (print-err (at build 2)) nil)
-          (let* ((before (read-file disk))
-                 (alias (sh/exec-timeout 10 nil (append args (list disk)) ""))
-                 (invalid (sh/exec-timeout 10 nil
-                            (list bench "--kernel" bad "--disk" disk "--baseline" probe "--json" report) ""))
-                 (shared (sh/exec-timeout 10 nil
-                           (list bench "--kernel" bad-sh "--disk" disk "--baseline" probe "--json" report) ""))
-                 (shared-fb (sh/exec-timeout 10 nil
-                              (list bench "--kernel" bad-sh-fb "--disk" disk "--baseline" probe "--json" report) ""))
-                 (com1 (sh/exec-timeout 10 nil (list bench "--test-com1-checkpoint") "")))
-            (if (and (fx= (at alias 0) 1) (s/contains (at alias 2) "report path aliases")
-                     (fx= (at invalid 0) 1) (s/contains (at invalid 2) "writable and executable")
-                     (fx= (at shared 0) 1) (s/contains (at shared 2) "conflicting W/X share a 4 KiB page")
-                     (fx= (at shared-fb 0) 1) (s/contains (at shared-fb 2) "conflicting W/X share a 4 KiB page")
-                     (fx= (at com1 0) 0) (s/contains (at com1 2) "discard packed UART bytes")
-                     (reject-cli-suffixes-p (append args (list report)) "usage:"
-                       (list (list "--cpus") (list "--cpus" "16") (list "--cpus" "16,")
-                             (list "--cpus" "16,16") (list "--cpus" "01,2") (list "--cpus" "-16,17")
-                             (list "--cpus" "+16,17") (list "--cpus" "16, 17") (list "--cpus" "16,17junk")
-                             (list "--cpus" "16,17,18") (list "--cpus" "1024,17")
-                             (list "--cpus" "18446744073709551616,17")
-                             (list "--cpus" "16,17" "--cpus" "16,18") (list "--json" report)))
-                     (equal before (read-file disk)) (not (sh/exists-p report)))
-              t
-              (progn (print-err (cat "FAIL: standalone warm benchmark guards: "
-                                     (str (vec alias invalid shared shared-fb com1)))) nil))))))))
+;; Check the linked inputs independently of the standalone builder and its stdout.
+(def- standalone-verified-p ((base str)) -> bool (!fs-ro !exec !io)
+  (let* ((mir (cat base ".mir")) (obj (cat base ".o"))
+         (result (sh/exec-timeout 90 nil
+                   (list "./build/alien-ir-verify" "--strict-unpriv" "--allow-syscall" "--allow-static-mut"
+                         "--target" "x86-64-linux" "--air-file" mir "--obj-file" obj) "")))
+    (if (and (fx= (at result 0) 0) (s/starts-with (at result 1) "IR-VERIFY PASS (")
+             (s/contains (at result 1) (cat "air-file=" mir " air_fns=0 mir_fns=")))
+      (progn (print (cat "[PASS] standalone " (s/trim (at result 1)))) t)
+      (progn (print-err (cat "FAIL: standalone MIR/object proof: " (str result))) nil))))
+
+;; Build one standalone variant into its own directory, then prove both of its objects again.
+(def- standalone-build-p ((dir str) (flags (list str))) -> bool (!fs-ro !fs !io !exec)
+  (let ((arun (find-alien-run))
+        (loc (length (s/split-lines (read-file "bench/alien_os/warm_kvm/warm_kvm_bench.c")))))
+    (if (or (null arun) (> loc 48) (not (sh/mkdir-p dir)))
+      (progn (print-err "FAIL: missing alien-run, no build directory or warm KVM shim exceeds 48 LOC") nil)
+      (let ((build (sh/exec-timeout 240 nil
+                     (append (list arun "--lib-dir" "lib" "bench/alien_os/warm_kvm/build_warm_kvm.aln" dir) flags) "")))
+        (if (fx= (at build 0) 0)
+          (and (standalone-verified-p (cat dir "/warm_kvm")) (standalone-verified-p (cat dir "/warm_kvm_report")))
+          (progn (print-err (cat "FAIL: standalone build/verify: " (at build 2))) nil))))))
+
+;; The production variant is what users run; the fault variant lives beside the other fault builds.
+(def- standalone-prod-dir ((work str)) -> str (cat work "/warm-kvm-prod"))
+
+;; Every malformed kernel that kvm_boot rejected must fail here with exit 1 and the same specific reason.
+(def- standalone-elf-p ((work str) (bench str) (tail (list str)) (i i64)) -> bool (!fs-ro !io !exec)
+  (let ((bad (cat work "/bad-kernel-" (str i) ".elf")))
+    (if (not (sh/file-p (cat bad ".reason")))
+      (or (fx= i 27) (progn (print-err (cat "FAIL: expected 27 malformed kernels, found " (str i))) nil))
+      (and (reject-command-p (append (list bench "--kernel" bad) tail) 1 (read-file (cat bad ".reason")))
+           (standalone-elf-p work bench tail (fx+ i 1))))))
+
+;; Check standalone loader parity, input protection, fault-flag gating and the packed COM1 checkpoint boundary.
+(def- standalone-guards-p ((work str) (elf-path str)) -> bool (!fs-ro !fs !io !exec)
+  (let* ((bench (cat work "/warm_kvm_bench")) (prod (cat (standalone-prod-dir work) "/warm_kvm_bench"))
+         (disk (cat work "/elf-guard.img")) (report (cat work "/warm-kvm-guards.json"))
+         (tail (list "--disk" disk "--baseline" (cat work "/boot_probe") "--json"))
+         (good-args (append (list "--kernel" elf-path) tail)) (args (cons bench good-args))
+         (before (read-file disk)))
+    (and (standalone-build-p work (list "--test")) (standalone-build-p (standalone-prod-dir work) nil)
+         (reject-command-p (append args (list disk)) 1 "report path aliases")
+         (standalone-elf-p work prod (append tail (list report)) 0)
+         (reject-command-p (list bench "--test-com1-checkpoint") 0 "discard packed UART bytes")
+         (reject-command-p (list prod "--test-com1-checkpoint") 2 "usage:")
+         (reject-command-p (append (list prod "--test-leak") (append good-args (list report))) 2 "usage:")
+         (reject-cli-suffixes-p (append args (list report)) "usage:"
+           (list (list "--cpus") (list "--cpus" "16") (list "--cpus" "16,")
+                 (list "--cpus" "16,16") (list "--cpus" "01,2") (list "--cpus" "-16,17")
+                 (list "--cpus" "+16,17") (list "--cpus" "16, 17") (list "--cpus" "16,17junk")
+                 (list "--cpus" "16,17,18") (list "--cpus" "1024,17")
+                 (list "--cpus" "18446744073709551616,17")
+                 (list "--cpus" "16,17" "--cpus" "16,18") (list "--json" report)))
+         (or (and (equal before (read-file disk)) (not (sh/exists-p report)))
+             (progn (print-err "FAIL: standalone guards changed the disk or wrote a report") nil))
+         (progn (print (cat "[PASS] standalone loader parity on 27 malformed kernels; production build rejects"
+                            " --test-leak and --test-com1-checkpoint with exit 2"))
+                t))))
+
+;; The standalone series have different endpoints from the integrated boot report. Recompute the
+;; order statistics and means from the raw samples, including the two mandatory Linux rivals.
+(def- standalone-series-p ((arms (map str any)) (series (list (pair str str)))) -> bool !io
+  (if (null series)
+    (match (validate-bench-arm arms "linux_unshare_user_mnt_pid" 31 t)
+      ((r/Ok _) t) ((r/Err e) (progn (print-err e) nil)))
+    (let* ((name (car (car series))) (arm (j/jget-map arms name (map))))
+      (and (equal (j/jget-str arm "status" "") "ok")
+           (equal (j/jget-str arm "timing_scope" "") (cdr (car series)))
+           (match (validate-ok-arm name arm 31)
+             ((r/Ok _) (standalone-series-p arms (cdr series))) ((r/Err e) (progn (print-err e) nil)))))))
+
+;; Every pre-restore observation and every post-restore audit must cover exactly 1 + 5 + 31 tenants.
+(def- standalone-report-p ((raw str)) -> bool !io
+  (let* ((dec (j/decode raw)) (doc (if (and (eq (car dec) 'ok) (mapp (cdr dec))) (cdr dec) (map)))
+         (w (j/jget-map doc "isolation_witness" (map))) (arms (j/jget-map doc "results" (map))))
+    (and (equal (j/jget-str doc "schema" "") "alien-os-warm-kvm-bench/2")
+         (= (j/jget-int doc "runs" -1) 31) (= (j/jget-int doc "warmup" -1) 1)
+         (equal (j/jget-str doc "percentile_method" "") "nearest-rank")
+         (equal (j/jget-str doc "units" "") "ns") (equal (j/jget-str doc "clock" "") "CLOCK_MONOTONIC_RAW")
+         (j/json-true-p (get w "pv_cpuid_masked")) (j/json-true-p (get w "disk_readonly"))
+         (j/json-true-p (get w "pre_banner_vs_ready_vcpu_distinct")) (j/json-true-p (get w "guest_ps_and_mem_clean"))
+         (= (j/jget-int w "msrs_required_count" -1) 13) (>= (j/jget-int w "msrs_restored_count" -1) 13)
+         (= (j/jget-int w "sha256_total_rounds" -1) 37) (= (j/jget-int w "sha256_verified_rounds" -1) 37)
+         (= (j/jget-int w "vcpu_state_verified_rounds" -1) 37) (= (j/jget-int w "disk_verified_rounds" -1) 37)
+         (= (j/jget-int w "guest_ps_and_mem_verified_rounds" -1) 37) (= (j/jget-int w "pre_restore_secret_seen" -1) 37)
+         (= (j/jget-int w "pre_restore_canary_seen" -1) 37) (= (j/jget-int w "pre_restore_ram_dirty_seen" -1) 37)
+         (= (j/jget-int w "secret_canary_leaks" -1) 0) (= (j/jget-int w "byte_mismatches_total" -1) 0)
+         (= (j/jget-int w "vcpu_state_mismatches_total" -1) 0) (= (j/jget-int w "disk_mismatches_total" -1) 0)
+         (= (length (map-keys arms)) 13)
+         (standalone-series-p arms
+           (list (cons "cold_kvm_banner" "host-open-to-banner") (cons "cold_kvm_ps" "host-open-to-ps")
+                 (cons "warm_full_memset_pvh_banner" "full-8MiB-memset-to-banner")
+                 (cons "warm_full_memset_pvh_ps" "full-8MiB-memset-to-ps")
+                 (cons "warm_dirty_pvh_banner" "hybrid-rw-plus-dirty-pvh-to-banner")
+                 (cons "warm_dirty_pvh_ps" "hybrid-rw-plus-dirty-pvh-to-ps")
+                 (cons "warm_dirty_pre_banner_banner" "hybrid-rw-plus-dirty-snapshot-to-banner")
+                 (cons "warm_dirty_pre_banner_ps" "hybrid-rw-plus-dirty-snapshot-to-ps")
+                 (cons "warm_dirty_ready_reset" "hybrid-rw-plus-dirty-snapshot-to-ready")
+                 (cons "warm_dirty_ready_ps" "hybrid-rw-plus-dirty-snapshot-ready-to-ps")
+                 (cons "linux_posix_spawn" "spawn-to-ready") (cons "linux_fork_exec" "fork-to-ready"))))))
+
+;; Exit 77 is a skip only with the launcher's own [SKIP] reason, no report file and a byte-identical disk.
+(def- standalone-skip-p ((res (vec any)) (report str) (disk str) (seed str)) -> bool (!fs-ro !io)
+  (and (fx= (at res 0) 77) (s/starts-with (at res 2) "[SKIP] warm_kvm_bench: ") (not (sh/exists-p report))
+       (equal seed (read-file disk))
+       (progn (print (s/trim (at res 2))) t)))
+
+;; The one note a successful run may print: the full wipe fell back from a hugetlb memfd to /dev/zero.
+(def- standalone-zero-note () -> str "warm_kvm_bench: note: no hugetlb memfd, full wipe reads /dev/zero\n")
+
+;; Run the benchmark under a shell wrapper that sees it as "$@". Require exit 0, the exact stdout (unless nil),
+;; one of the allowed stderr texts and a valid report.
+(def- standalone-wrapped-p ((work str) (argv (list str)) (name str) (script str) (out any) (errs (list str))) -> bool
+  (!fs-ro !fs !io !exec)
+  (let* ((report (cat work "/standalone-" name ".json")) (_ (if (sh/exists-p report) (sys-unlink report) t))
+         (res (sh/exec-timeout 180 nil (append (list "/bin/sh" "-c" script "sh") (append argv (list report))) "")))
+    (if (and (fx= (at res 0) 0) (or (null out) (equal (at res 1) out)) (member (at res 2) errs)
+             (sh/file-p report) (standalone-report-p (read-file report)))
+      t
+      (progn (print-err (cat "FAIL: standalone publication with " name ": " (str res))) nil))))
+
+;; Publication decides the exit code: a full or closed stdout after the rename still exits 0 with a valid report,
+;; while a report that cannot be created exits 1. A file-size limit below 8 MiB (4096 blocks of 512 or 1024 bytes)
+;; must select the announced /dev/zero fallback instead of dying on SIGXFSZ.
+(def- standalone-publish-p ((work str) (argv (list str)) (disk str) (seed str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((either (list "" (standalone-zero-note))))
+    (and (standalone-wrapped-p work argv "full-stdout" "exec \"$@\" >/dev/full" "" either)
+         (standalone-wrapped-p work argv "closed-pipe" "{ { \"$@\" 3>&-; echo \"rc=$?\" >&3; } | :; } 3>&1" "rc=0\n" either)
+         (standalone-wrapped-p work argv "fsize-limit" "ulimit -f 4096 && exec \"$@\"" nil (list (standalone-zero-note)))
+         (reject-command-p (append argv (list (cat work "/no-such-dir/report.json"))) 1 "cannot publish benchmark report")
+         (or (equal seed (read-file disk))
+             (progn (print-err "FAIL: standalone publication changed the disk") nil)))))
+
+;; Replace the kernel entry with short probes and require the port, transcript byte or KVM exit reason by name.
+(def- standalone-exits-p ((work str) (elf-path str) (bench str) (tail (list str)) (cases (list (pair str str)))) -> bool
+  (!fs-ro !fs !io !exec)
+  (if (null cases) t
+    (let* ((raw (read-file elf-path)) (bad (cat work "/standalone-exit.elf")) (entry (u32-le raw 24))
+           (p0 (find-load-phdr-off raw (u32-le raw 32) 0 (u16-le raw 56) 0 0))
+           (off (fx+ (u32-le raw (fx+ p0 8)) (fx- entry (u32-le raw (fx+ p0 16)))))
+           (_ (write-file bad (patch-bytes raw off (car (car cases))))))
+      (and (reject-command-p (append (list bench "--kernel" bad) tail) 1 (cdr (car cases)))
+           (standalone-exits-p work elf-path bench tail (cdr cases))))))
+(def- standalone-exit-cases () -> (list (pair str str))
+  (list (cons (port-probe-code 128 238) "unmodeled port I/O or invalid payload at 0x80 (direction 1, size 1, count 1)")
+        (cons (cat (bytes-byte 176) (bytes-byte 88) (port-probe-code 1016 238))
+              "COM1 stage 0 mismatch at byte 0: expected 0x41, saw 0x58")
+        (cons (cat (bytes-byte 250) (bytes-byte 244)) "unexpected KVM exit reason 5")))
+
+;; Exercise real KVM. A planted secret must reach the actual post-restore scanner in the fault build, not merely
+;; an exit-1 path. The production build must then pass. No run can mutate the input, and only a clean run may
+;; publish a report.
+(def- standalone-live ((work str) (elf-path str)) -> str (!fs-ro !fs !io !exec)
+  (let* ((disk (cat work "/standalone.img")) (report (cat work "/standalone.json"))
+         (seed (s/repeat (bytes-byte 0) 65536)) (_ (write-file disk seed))
+         (rejected (cat work "/standalone-leak.json"))
+         (_ (if (sh/exists-p rejected) (sys-unlink rejected) t)) (_ (if (sh/exists-p report) (sys-unlink report) t))
+         (args (list "--kernel" elf-path "--disk" disk "--baseline" (cat work "/boot_probe") "--json"))
+         (prod (cons (cat (standalone-prod-dir work) "/warm_kvm_bench") args))
+         (bad (sh/exec-timeout 180 nil
+                (append (list (cat work "/warm_kvm_bench") "--test-leak") (append args (list rejected))) "")))
+    (cond
+      ((standalone-skip-p bad rejected disk seed) "skip-bench")
+      ((not (and (= (at bad 0) 1) (s/contains (at bad 2) "witness FAIL: post-restore SECRET_CANARY leak!")
+                 (not (sh/exists-p rejected)) (equal seed (read-file disk))))
+       (print-err (cat "FAIL: standalone negative canary control: " (str bad))) "fail")
+      (t
+       (let ((good (sh/exec-timeout 180 nil (append prod (list report)) "")))
+         (cond
+           ((standalone-skip-p good report disk seed) "skip-bench")
+           ((not (and (= (at good 0) 0) (s/contains (at good 1) "ISOLATION WITNESS: 37/37 RAM SHA-256")
+                      (equal seed (read-file disk)) (sh/file-p report) (standalone-report-p (read-file report))))
+            (print-err (cat "FAIL: standalone warm KVM report: " (str good))) "fail")
+           ((not (and (standalone-publish-p work prod disk seed)
+                      (standalone-exits-p work elf-path (car prod) (append (cdr (cdr args)) (list rejected))
+                                          (standalone-exit-cases))
+                      (not (sh/exists-p rejected)))) "fail")
+           (t (print (cat "[PASS] standalone warm KVM: 37/37 witnesses, zero leaks; injected SECRET_CANARY rejected;"
+                          " full or closed stdout keeps a published report at exit 0; a small file-size limit"
+                          " selects the announced /dev/zero fallback"))
+              "ok")))))))
 
 ;; Inject a post-replay stall, requiring the expected transcript and no disk mutation.
 (def- fs-post-replay-stall-p ((work str) (vmm str) (elf-path str) (label str) (steps (list (pair str str))))
@@ -2897,8 +3040,9 @@
            (list 'skip))
     (let* ((json-path (if (null results-json) (cat work "/boot_bench.json") results-json))
            (bs (run-bench-json work vmm elf-path (cat work "/bench.img") (cat work "/boot_probe") json-path))
-           (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path))))
-      (append (stage-statuses bs) (stage-statuses us)))))
+           (us (if (equal bs "fail") "fail" (run-user-bench work vmm elf-path)))
+           (wk (standalone-live work elf-path)))
+      (append (stage-statuses bs) (append (stage-statuses us) (stage-statuses wk))))))
 
 ;; Execute all E2E stages inside the prepared work directory and return the process exit status.
 (def- run-e2e-in-work ((work str) (results-json (? str)) (no-bench bool) (req-kvm bool)) -> i64

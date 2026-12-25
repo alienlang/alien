@@ -1,0 +1,229 @@
+;;; The driver owns every transition. Return 100 to reborrow mmap windows, 101 for libc spawn,
+;;; or a process exit code. Mode -1 discovers MSRs, 0 is cold boot, 1..4 are warm, 5 is Linux.
+(static-i64 modeId -1)
+(static-i64 coldRound 0)
+(static-i64 coldStart 0)
+(const-bytes Errors "warm_kvm_bench: report path aliases a benchmark input
+warm_kvm_bench: failed to load ELF
+[SKIP] warm_kvm_bench: failed to pin 2 CPUs
+warm_kvm_bench: failed to load disk
+[SKIP] warm_kvm_bench: /dev/kvm unavailable
+warm_kvm_bench: KVM setup failed
+warm_kvm_bench: MSR discovery failed
+warm_kvm_bench: cold KVM boot failed
+warm_kvm_bench: snapshot capture failed
+warm_kvm_bench: checkpoint restore failed
+warm_kvm_bench: unexpected guest exit or invalid I/O
+warm_kvm_bench: FAIL: one or more isolation witness invariants did not hold
+warm_kvm_bench: cannot publish benchmark report
+warm_kvm_bench: cannot open a zero source or map the clean checkpoint
+warm_kvm_bench: timing sample out of order
+warm_kvm_bench: VM teardown failed
+warm_kvm_bench: Linux baseline launch failed")
+
+;; Only unavailable KVM or affinity use the conventional skip status.
+(def- error_code ((id i64)) -> i64
+  (call-leaf explain Errors id)
+  (return (if (or (= id 3) (= id 5)) 77 1)))
+
+;; The entry adapter sees only the currently mapped spans and the pending spawn's two ABI operands.
+(def warm_window ((id i64)) -> i64
+  (if (= id 0) (return (static-get guestAddr)))
+  (if (= id 1) (return (if (= (static-get guestAddr) 0) 0 8388608)))
+  (if (= id 2) (return (static-get runAddr)))
+  (if (= id 3) (return (static-get runSize)))
+  (if (= id 4) (return (static-get cleanAddr)))
+  (if (= id 5) (return (if (= (static-get cleanAddr) 0) 0 8388608)))
+  (if (= id 6) (return (static-get diskMem)))
+  (if (= id 7) (return (* 2 (static-get diskSize))))
+  (if (= id 8) (return (call-leaf addr (if (= (static-get rival) 12) 672 576))))
+  (return (load-u32 wk_io 516)))
+
+;; Schedule a new mapping only after releasing all previous VM windows.
+(def- new_vm ((mode i64)) -> i64
+  (static-set! modeId mode)
+  (return 108))
+
+;; 108: start the cold timer before opening KVM, never reusing a VM's mapping or dirty history.
+(def warm_open ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((mode i64 (static-get modeId)))
+    (if (= mode 0) (static-set! coldStart (call-leaf now)))
+    (let ((rc i64 (call-leaf create_vm io (if (>= mode 2) 1 0))))
+      (if (!= rc 0) (return (call-leaf error_code (if (= rc 77) 5 6)))))
+    (if (> mode 0)
+      (progn
+        (static-set! cleanAddr (linux-syscall 9 0 8388608 3 34 -1 0))
+        (if (or (<= (static-get cleanAddr) 0) (!= (linux-syscall 28 (static-get cleanAddr) 8388608 10) 0)
+                (and (= mode 1) (!= (call-leaf open_zero) 0)))
+          (return (call-leaf error_code 14)))))
+    (return 100)))
+
+;; Emit the original usage and preserve the strict exit-2 CLI contract.
+(def- usage () -> i64
+  (call-leaf write_all 2 (call-leaf cstr 1024 (bytes "usage: ")) 7)
+  (call-leaf write_all 2 (call-leaf addr 1048576) (load-u64 argLens 0))
+  (call-leaf usage_tail)
+  (return 2))
+(def- usage_tail () -> i64
+  (return (call-leaf fail (bytes " --kernel ELF --disk FILE --baseline PROBE --json OUT [--cpus A,B]"))))
+
+;; Complete all input checks before opening the first KVM descriptor.
+(def warm_start ((argc i64) (p i64) (io (slice u8 mut))) -> i64
+  (static-set! base p)
+  (if (and (= argc 2) (!= (static-get testBuild) 0))
+    (progn
+      (slice-sub key io 1179648 (load-u64 argLens 8))
+      (if (= (call-leaf option key) 6) (return (call-leaf boundary_test io)))))
+  (if (!= (call-leaf parse_cli io argc) 0) (return (call-leaf usage)))
+  (if (!= (call-leaf report_alias io) 0) (return (call-leaf error_code 1)))
+  (if (!= (call-leaf load_elf io) 0) (return (call-leaf error_code 2)))
+  (if (!= (call-leaf pin) 0) (return (call-leaf error_code 3)))
+  (if (!= (call-leaf load_disk) 0) (return (call-leaf error_code 4)))
+  (return (call-leaf new_vm -1)))
+
+;; Cold and warm rounds share series numbering and measurement boundaries. Never include the dirty workload.
+(def- record ((mode i64) (round i64) (start i64) (ready i64)) -> i64
+  (let ((first i64 (if (= mode 4) ready (field-get Serial bannerTime uart 0)))
+        (ps i64 (field-get Serial psTime uart 0)))
+    (if (or (<= first start) (<= ps first)) (return -1))
+    (call-leaf sample (* 2 mode) round (- first start))
+    (call-leaf sample (+ 1 (* 2 mode)) round (- ps start)))
+  (if (and (>= mode 2) (> round 0))
+    (let ((o i64 (* (- mode 2) (sizeof Metrics))) (d i64 (static-get dirtyPages)))
+      (field-put! Metrics pages counts o (+ (field-get Metrics pages counts o) d))
+      (if (> d (field-get Metrics peak counts o)) (field-put! Metrics peak counts o d))
+      (field-put! Metrics banner counts o (field-get Serial bannerIO uart 0))
+      (field-put! Metrics ps counts o (field-get Serial psIO uart 0))))
+  (return 0))
+
+;; Cold mode never reuses the VM or runs the departing-tenant workload.
+(def- cold () -> i64
+  (if (or (!= (call-leaf record 0 (static-get coldRound) (static-get coldStart) 0) 0)
+          (!= (call-leaf destroy_vm) 0)) (return (call-leaf error_code 8)))
+  (static-set! coldRound (+ (static-get coldRound) 1))
+  (return (call-leaf new_vm (if (= (static-get coldRound) 32) 1 0))))
+
+;; Distinct host sentinels per mode, rotated again after every untimed tenant.
+(def- seed ((mode i64) (audit i64)) -> i64
+  (if (!= audit 0) (return (if (= mode 3) 0x9988776655443322 0x55aa55aa55aa55aa)))
+  (if (= mode 1) (return 0xfedcba9876543210))
+  (if (= mode 2) (return 0xdeadbeefcafebabe))
+  (return (if (= mode 3) 0x1122334455667788 0xaa55aa55aa55aa55)))
+
+;; The adapter only returns slices. All state transitions, round counts and clocks live here.
+(static-i64 afterRun 0)
+(static-i64 iteration 0)
+(static-i64 auditRound 0)
+(static-i64 lastCanary 0)
+(static-i64 started 0)
+(static-i64 readyTime 0)
+
+;; 102: the sole KVM_RUN loop, shared by cold boots, snapshot capture, timed resets and live witnesses.
+(def warm_drive ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                 (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((before i64 (if (and (= (static-get afterRun) 103) (= (static-get modeId) 3)) 1 0)))
+    (if (!= (call-leaf run_vm run ram vb scratch before) 0) (return (call-leaf error_code 11)))
+    (return (static-get afterRun))))
+
+;; 103: freeze one snapshot per warm arm, not one per round.
+(def warm_capture ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                   (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (if (!= (call-leaf capture io vb scratch ram run clean (static-get modeId)) 0) (return (call-leaf error_code 9)))
+  (static-set! iteration 0) (static-set! auditRound 0)
+  (return 104))
+
+;; 104: the ready-reset clock stops before arming the next command or returning to the entry adapter.
+(def warm_reset ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                 (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((mode i64 (static-get modeId)))
+    (static-set! started (call-leaf now))
+    (if (!= (call-leaf restore io vb ram run clean mode) 0) (return (call-leaf error_code 10)))
+    (if (= mode 4) (static-set! readyTime (call-leaf now)))
+    (call-leaf arm_uart 1 (if (= mode 4) 1 0) (static-get hybrid))
+    (static-set! afterRun 105)
+    (return 102)))
+
+;; 105: record a completed timed transcript, or verify the guest portion of the pending audit.
+(def warm_record ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                  (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((mode i64 (static-get modeId)) (r i64 (static-get iteration)))
+    (if (= mode 0) (return (call-leaf cold)))
+    (if (< r 32)
+      (progn
+        (if (!= (call-leaf record mode r (static-get started) (static-get readyTime)) 0) (return (call-leaf error_code 15)))
+        (static-set! lastCanary (bit-xor (call-leaf seed mode 0) (if (= mode 1) 0 r)))
+        (call-leaf plant ram (static-get lastCanary))
+        (static-set! iteration (+ r 1))
+        (return (if (< r 31) 104 106))))
+    (if (!= (call-leaf guest_clean) 0) (return 1))
+    (static-set! lastCanary (bit-xor (call-leaf seed mode 1) (static-get auditRound)))
+    (call-leaf plant ram (static-get lastCanary))
+    (static-set! auditRound (+ (static-get auditRound) 1))
+    (return 106)))
+
+;; 106: the exact 1 + 5 + 31 untimed schedule, including a complete final tenant.
+(def warm_audit ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                 (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((mode i64 (static-get modeId)) (audits i64 0))
+    (if (= mode 2) (set! audits 1))
+    (if (= mode 3) (set! audits 5))
+    (if (= mode 4) (set! audits 31))
+    (if (< (static-get auditRound) audits)
+      (progn
+        (if (!= (call-leaf witness io vb scratch ram run clean disk mode (static-get lastCanary)) 0) (return 1))
+        (static-set! afterRun 105)
+        (return 102)))
+    (return (call-leaf finish_mode io mode))))
+
+;; Release both mappings before the next checkpoint, or hand off to Linux after the ready arm.
+(def- finish_mode ((io (slice u8 mut)) (mode i64)) -> i64
+  (if (or (!= (linux-syscall 11 (static-get cleanAddr) 8388608) 0) (!= (call-leaf close_zero) 0)
+          (!= (call-leaf destroy_vm) 0)) (return (call-leaf error_code 16)))
+  (static-set! cleanAddr 0) (static-set! cleanBytes 0)
+  (if (< mode 4) (return (call-leaf new_vm (+ mode 1))))
+  (static-set! modeId 5)
+  (call-leaf linux_init)
+  (slice-sub opts io 3200 128)
+  (call-leaf unshare_args opts)
+  (return 100))
+
+;; Insist on the exact schedule, not merely a positive count of successful rounds.
+(def- audited () -> i64
+  (return (if (and (= (static-get total) 37) (= (static-get verifiedRAM) 37) (= (static-get verifiedCPU) 37)
+                   (= (static-get verifiedGuest) 37) (= (static-get verifiedDisk) 37) (= (static-get preCanary) 37)
+                   (= (static-get preDirty) 37) (= (static-get preSecret) 37) (= (static-get byteErrors) 0)
+                   (= (static-get cpuErrors) 0) (= (static-get diskErrors) 0) (= (static-get leaks) 0)
+                   (>= (static-get msrCount) 13) (= (static-get pvMasked) 1) (= (static-get diskRO) 1)
+                   (!= (slice-memcmp digests 160 digests 192 32) 0)) 1 0)))
+
+;; 107: never publish a partial report, including on the negative control.
+(def warm_report ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                  (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (if (= (call-leaf audited) 0) (return (call-leaf error_code 12)))
+  (call-leaf pack_report io)
+  (return 109))
+
+;; Keep the error path in the VMM's normal diagnostic catalog.
+(def warm_publish_failed () -> i64 (return (call-leaf error_code 13)))
+
+;; 100: initialize a fresh VM or start the next Linux child.
+(def warm_step ((io (slice u8 mut)) (vb (slice u8 mut)) (scratch (slice u8 mut)) (ram (slice u8 mut))
+                (run (slice u8 mut)) (clean (slice u8 mut)) (disk (slice u8 mut))) -> i64
+  (let ((mode i64 (static-get modeId)))
+    (if (= mode 5)
+      (return (if (< (static-get linuxRound) 32) (call-leaf linux_step) 107)))
+    (if (or (!= (call-leaf install_image ram io) 0)
+            (!= (call-leaf bw_vblk_init_s vb (static-get diskFd) (static-get diskSize) (static-get guestAddr) 8388608) 0))
+      (return (call-leaf error_code 6)))
+    (if (= mode -1)
+      (progn
+        (slice-sub ref disk 0 (static-get diskSize))
+        (if (or (!= (call-leaf digest ref scratch 0) 0) (!= (call-leaf discover) 0) (!= (call-leaf destroy_vm) 0))
+          (return (call-leaf error_code 7)))
+        (return (call-leaf new_vm 0))))
+    (if (or (= mode 1) (= mode 2)) (return 103))
+    (call-leaf arm_uart 0 0 0)
+    (field-put! Serial stop uart 0 (if (= mode 4) 1 0))
+    (static-set! afterRun (if (= mode 0) 105 103))
+    (return 102)))

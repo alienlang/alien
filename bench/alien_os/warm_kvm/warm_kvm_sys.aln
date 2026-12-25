@@ -1,0 +1,286 @@
+;;; Single-threaded Linux x86-64 host ABI. wk_io is page aligned and lent to the kernel by address.
+;;; [0,4096) clock, diagnostics, pipes, paths, stat and affinity; 4096/8192/12288 ELF header/phdrs/note;
+;;; 16384 CPUID scratch; 100000 flat SREGS; 102400 MSR plan; 120000 CPU scratch; 131072 WarmCpu;
+;;; 151552 XSAVE; 221184 readback; 327680 report; 420000 temporary path; 450000 host metadata;
+;;; 500000 report handoff; 524288 serialized CPU image; 600000 report templates and indexes;
+;;; [1,3) MiB argv slots (Linux MAX_ARG_STRLEN), [3,11) MiB staged file-backed PT_LOAD bytes by GPA.
+(static-buf wk_io 11534336 :align 4096 :export)
+(static-i64 injectLeak 0)
+(static-buf argLens 128)
+(static-buf xen 16)
+(static-i64 phCount 0)
+(static-i64 diskDev 0)
+(static-i64 diskIno 0)
+(static-i64 diskSize 0)
+(static-i64 diskMem 0)
+
+;; A failed clock must not turn into a plausible latency sample.
+(def- now () -> i64
+  (if (!= (linux-syscall 228 4 (static-get base)) 0) (return (linux-syscall 231 1)))
+  (return (+ (* (load-u64 wk_io 0) 1000000000) (load-u64 wk_io 8))))
+
+;; Return -1 so a failed guard can pass the diagnostic straight up to the driver.
+(def- fail ((msg (slice u8))) -> i64
+  (call-leaf copy_text wk_io 32 msg 10)
+  (call-leaf write_all 2 (call-leaf addr 32) (+ 1 (len msg)))
+  (return -1))
+
+;; Append one unsigned decimal or hexadecimal value to the diagnostic line; return the next offset.
+(def- put_num ((p i64) (v i64) (radix i64)) -> i64
+  (let ((n i64 1) (x i64 (udiv v radix)) (y i64 v))
+    (while (!= x 0) (set! n (+ n 1)) (set! x (udiv x radix)))
+    (let ((i i64 n))
+      (while (> i 0)
+        (set! i (- i 1))
+        (let* ((q i64 (udiv y radix)) (digit i64 (- y (* q radix))))
+          (put! wk_io (+ p i) (+ digit (if (< digit 10) 48 87)))
+          (set! y q))))
+    (return (+ p n))))
+
+;; Copy one catalog line to 1024 so its .rodata address does not stay live while the operands expand.
+(def- stage_line ((catalog (slice u8)) (id i64)) -> i64
+  (let-mv ((o i64) (n i64)) (call-leaf field_span catalog (- id 1) 10)
+    (slice-sub msg catalog o n)
+    (return (call-leaf copy_text wk_io 1024 msg 0))))
+
+;; Print the staged line with its operands in order: % is decimal, # is 0x-prefixed hexadecimal.
+;; Text starts at 32 and operands sit at 480. Every template and its widest operands fit between them.
+(def- fail_fmt ((a i64) (b i64) (c i64) (d i64)) -> i64
+  (put-u64! wk_io 480 a) (put-u64! wk_io 488 b) (put-u64! wk_io 496 c) (put-u64! wk_io 504 d)
+  (let ((i i64 1024) (p i64 32) (k i64 480))
+    (while (and (!= (at wk_io i) 0) (< p 448))
+      (let ((ch i64 (at wk_io i)))
+        (if (or (= ch 35) (= ch 37))
+          (progn
+            (if (= ch 35) (progn (put-u16! wk_io p 0x7830) (set! p (+ p 2))))
+            (set! p (call-leaf put_num p (load-u64 wk_io k) (if (= ch 35) 16 10)))
+            (set! k (+ k 8)))
+          (progn (put! wk_io p ch) (set! p (+ p 1)))))
+      (set! i (+ i 1)))
+    (put! wk_io p 10)
+    (call-leaf write_all 2 (call-leaf addr 32) (- p 31)))
+  (return -1))
+
+;; Read immutable input spans by offset; EOF before the stat'ed size is fatal.
+(def- pread_all ((fd i64) (p i64) (n i64) (off i64)) -> i64
+  (let ((i i64 0))
+    (while (< i n)
+      (let ((r i64 (linux-syscall 17 fd (+ p i) (- n i) (+ off i))))
+        (if (= r -4) (continue))
+        (if (<= r 0) (return -1))
+        (set! i (+ i r))))
+    (return 0)))
+
+;; Store a NUL-terminated syscall argument in the supplied arena slot.
+(def- cstr ((off i64) (s (slice u8))) -> i64
+  (call-leaf copy_text wk_io off s 0)
+  (return (call-leaf addr off)))
+
+;; Take argv straight from the entry ABI, without libc parsing or a dependency on procfs.
+(def warm_arg ((i i64) (p (ptr u8))) -> i64
+  (if (u>= i 16) (return -1))
+  (let ((o i64 (+ 1048576 (shl i 17))) (j i64 0))
+    (while (< j 131072)
+      (let ((b i64 (ptr-load-u8 p j)))
+        (put! wk_io (+ o j) b)
+        (if (= b 0) (progn (put-u64! argLens (* i 8) j) (return 0))))
+      (set! j (+ j 1)))
+    (return -1)))
+
+;; Match a complete byte span, not a prefix of a flag or CPU model.
+(def- same ((a (slice u8)) (b (slice u8))) -> i64
+  (return (if (and (= (len a) (len b)) (= (slice-memcmp a 0 b 0 (len a)) 0)) 1 0)))
+
+;; Canonical decimal only, no whitespace, signs, leading zeroes, trailing junk or overflow.
+(def- parse_cpus ((s (slice u8))) -> i64
+  (let ((a i64 -1) (v i64 0) (digits i64 0) (i i64 0))
+    (while (< i (len s))
+      (let ((c i64 (at s i)))
+        (if (= c 44)
+          (progn
+            (if (or (!= a -1) (= digits 0)) (return -1))
+            (set! a v) (set! v 0) (set! digits 0))
+          (progn
+            (if (or (< c 48) (> c 57) (and (> digits 0) (= v 0))) (return -1))
+            (set! v (+ (* v 10) (- c 48)))
+            (if (> v 1023) (return -1))
+            (set! digits (+ digits 1)))))
+      (set! i (+ i 1)))
+    (if (or (< a 0) (= digits 0) (= a v)) (return -1))
+    (static-set! cpuA a) (static-set! cpuB v)
+    (return 0)))
+
+;; Locate a field in a small constant catalog. Return an empty span for a missing field.
+(def- field_span ((s (slice u8)) (id i64) (sep i64)) -> (values i64 i64)
+  (let ((i i64 0) (start i64 0) (k i64 0))
+    (while (< i (len s))
+      (if (= (at s i) sep)
+        (progn
+          (if (= k id) (return (values start (- i start))))
+          (set! start (+ i 1)) (set! k (+ k 1))))
+      (set! i (+ i 1)))
+    (return (values start (if (= k id) (- i start) 0)))))
+
+;; Return the exact option index; reject prefixes and unknown flags.
+(def- lookup ((key (slice u8)) (catalog (slice u8))) -> i64
+  (let ((id i64 0))
+    (while (< id 7)
+      (let-mv ((o i64) (n i64)) (call-leaf field_span catalog id 124)
+        (slice-sub word catalog o n)
+        (if (= (call-leaf same key word) 1) (return id)))
+      (set! id (+ id 1)))
+    (return -1)))
+
+;; The last two options can only be selected by a fault-test build.
+(def- option ((key (slice u8))) -> i64
+  (return (call-leaf lookup key (bytes "--kernel|--disk|--baseline|--json|--cpus|--test-leak|--test-com1-checkpoint"))))
+
+;; Path slots: kernel, disk, baseline, report. Test-only poison is never a production option.
+(def- parse_cli ((io (slice u8 mut)) (argc i64)) -> i64
+  (if (or (> argc 12) (< argc 9)) (return -1))
+  (let ((i i64 1) (seen i64 0))
+    (while (< i argc)
+      (slice-sub key io (+ 1048576 (shl i 17)) (load-u64 argLens (* i 8)))
+      (if (and (!= (static-get testBuild) 0) (= i 1) (= (call-leaf option key) 5))
+        (progn (static-set! injectLeak 1) (set! i 2) (continue)))
+      (set! i (+ i 1))
+      (if (>= i argc) (return -1))
+      (let ((o i64 (+ 1048576 (shl i 17))) (n i64 (load-u64 argLens (* i 8))) (slot i64 (call-leaf option key)))
+        (slice-sub value io o (+ n 1))
+        (if (= (call-leaf bw_path_arg_valid_s value) 0) (return -1))
+        (if (or (u> slot 4) (!= (bit-and seen (shl 1 slot)) 0)) (return -1))
+        (if (= slot 4)
+          (progn
+            (slice-sub pair value 0 n)
+            (if (!= (call-leaf parse_cpus pair) 0) (return -1))))
+        (set! seen (bit-or seen (shl 1 slot)))
+        (if (< slot 4) (put-u64! paths (* slot 8) o)))
+      (set! i (+ i 1)))
+    (return (if (= (bit-and seen 15) 15) 0 -1))))
+
+;; Membership in the inherited 1024-bit cpu_set_t, never in the machine-wide set.
+(def- allowed ((c i64)) -> i64
+  (return (bit-and (shr (at wk_io (+ 2048 (shr c 3))) (bit-and c 7)) 1)))
+
+;; Preserve fallback to the two lowest allowed CPUs if either requested CPU is unavailable.
+(def- pin () -> i64
+  (slice-memset! wk_io 2048 0 256)
+  (if (< (linux-syscall 204 0 128 (call-leaf addr 2048)) 0) (return -1))
+  (if (or (= (call-leaf allowed (static-get cpuA)) 0) (= (call-leaf allowed (static-get cpuB)) 0))
+    (let ((i i64 0) (n i64 0))
+      (static-set! fallback 1)
+      (while (and (< i 1024) (< n 2))
+        (if (!= (call-leaf allowed i) 0)
+          (progn
+            (if (= n 0) (static-set! cpuA i) (static-set! cpuB i))
+            (set! n (+ n 1))))
+        (set! i (+ i 1)))
+      (if (< n 2) (return -1))))
+  (let ((i i64 0))
+    (while (< i 2)
+      (let* ((c i64 (if (= i 0) (static-get cpuA) (static-get cpuB))) (o i64 (+ 2176 (shr c 3))))
+        (put! wk_io o (bit-or (at wk_io o) (shl 1 (bit-and c 7)))))
+      (set! i (+ i 1))))
+  (return (linux-syscall 203 0 128 (call-leaf addr 2176))))
+
+;; O_NONBLOCK keeps a hostile FIFO from stalling the loader before the regular-file check.
+(def- regular_size ((fd i64)) -> i64
+  (if (or (< fd 0) (!= (linux-syscall 5 fd (call-leaf addr 2048)) 0)
+          (!= (bit-and (load-u32 wk_io 2072) 0xf000) 0x8000)) (return -1))
+  (return (load-u64 wk_io 2096)))
+
+;; Check every Xen note with the boot VMM's parser, including alignment and the 4 KiB cap.
+(def- scan_notes ((io (slice u8 mut)) (fd i64) (size i64) (sz i64)) -> i64
+  (slice-sub ph io 8192 sz)
+  (let ((i i64 0))
+    (while (< i (len ph))
+      (if (= (field-get BootPhdr kind ph i) 4)
+        (let ((o i64 (field-get BootPhdr offset ph i)) (n i64 (field-get BootPhdr filesz ph i))
+              (al i64 (if (= (field-get BootPhdr align ph i) 8) 8 4)))
+          (if (or (u> o size) (u> n (- size o)) (u> n 4096)
+                  (!= (call-leaf pread_all fd (call-leaf addr 12288) n o) 0)) (return -1))
+          (slice-sub note io 12288 n)
+          (if (!= (call-leaf bw_elf_scan_pvh_note note xen al) 0) (return -1))))
+      (set! i (+ i 56)))
+    (return (if (= (load-u32 xen 8) 1) 0 -1))))
+
+;; Lines 1..13 are boot_elf_validate's own codes, 14..16 its -1..-3 and 24..27 bw_elf_check_phdrs' -7..-10.
+(const-bytes ElfErrors "warm_kvm_bench: ELF64 e_entry disagrees with the Xen PVH entry
+warm_kvm_bench: ELF64 program header file range out of bounds
+warm_kvm_bench: ELF64 PT_LOAD is both writable and executable
+warm_kvm_bench: ELF64 PT_LOAD missing PF_R
+warm_kvm_bench: ELF64 PT_LOAD is not identity-linked
+warm_kvm_bench: ELF64 PT_LOAD alignment is not a power of two
+warm_kvm_bench: ELF64 PT_LOAD alignment below 4 KiB
+warm_kvm_bench: ELF64 PT_LOAD alignment mismatch
+warm_kvm_bench: ELF64 PT_LOAD overlaps the PVH start_info area
+warm_kvm_bench: ELF64 PT_LOAD overlaps a benchmark witness page
+warm_kvm_bench: overlapping ELF64 PT_LOAD segments
+warm_kvm_bench: ELF64 PT_LOAD segments with conflicting W/X share a 4 KiB page
+warm_kvm_bench: ELF64 invalid program headers
+warm_kvm_bench: PVH entry # outside 8 MiB guest RAM
+warm_kvm_bench: ELF64 PT_LOAD [#, +#) outside usable 8 MiB RAM
+warm_kvm_bench: ELF64 missing executable PT_LOAD covering PVH entry #
+warm_kvm_bench: open kernel: errno %
+warm_kvm_bench: invalid kernel file
+warm_kvm_bench: failed to read ELF64 header
+warm_kvm_bench: unsupported or invalid ELF64 header
+warm_kvm_bench: ELF64 program headers out of bounds
+warm_kvm_bench: failed to read ELF64 program headers
+warm_kvm_bench: no valid Xen PVH XEN_ELFNOTE_PHYS32_ENTRY note
+warm_kvm_bench: ELF64 PT_INTERP/PT_DYNAMIC/PT_TLS not supported
+warm_kvm_bench: ELF64 executable PT_GNU_STACK not supported
+warm_kvm_bench: ELF64 PT_LOAD filesz > memsz
+warm_kvm_bench: ELF64 PT_LOAD has unsupported flags
+warm_kvm_bench: ELF64 cannot stage PT_LOAD data
+warm_kvm_bench: hybrid reset requires one interior writable PT_LOAD")
+(def- elf_error ((id i64) (a i64) (b i64)) -> i64
+  (call-leaf stage_line ElfErrors id)
+  (return (call-leaf fail_fmt a b 0 0)))
+
+;; A bad range reports the offending address and size left in elfSpan; the entry errors report the PVH entry.
+(def- elf_reject ((rc i64)) -> i64
+  (if (= rc -2) (return (call-leaf elf_error 15 (load-u64 elfSpan 8) (load-u64 elfSpan 16))))
+  (return (call-leaf elf_error (if (> rc 0) rc (- 13 rc)) (load-u64 xen 0) 0)))
+
+;; Stage only validated file-backed spans. The surrounding anonymous memory supplies zero BSS.
+(def- load_elf ((io (slice u8 mut))) -> i64
+  (let* ((fd i64 (linux-syscall 2 (call-leaf path 0) 0x80800)) (size i64 (call-leaf regular_size fd)))
+    (slice-sub eh io 4096 64)
+    (if (< fd 0) (return (call-leaf elf_error 17 (- 0 fd) 0)))
+    (if (< size 64) (return (call-leaf elf_error 18 0 0)))
+    (if (!= (call-leaf pread_all fd (call-leaf addr 4096) 64 0) 0) (return (call-leaf elf_error 19 0 0)))
+    (let ((rc i64 (call-leaf bw_elf_check_ehdr eh size)))
+      (if (!= rc 0) (return (call-leaf elf_error (- 19 rc) 0 0))))
+    (let* ((count i64 (load-u16 eh 56)) (sz i64 (* count 56)) (i i64 0))
+      (slice-sub ph io 8192 sz)
+      (if (!= (call-leaf pread_all fd (call-leaf addr 8192) sz (load-u64 eh 32)) 0) (return (call-leaf elf_error 22 0 0)))
+      (if (!= (call-leaf scan_notes io fd size sz) 0) (return (call-leaf elf_error 23 0 0)))
+      (let ((rc i64 (call-leaf bw_elf_check_phdrs ph count size)))
+        (if (!= rc 0) (return (call-leaf elf_error (- 17 rc) 0 0))))
+      (let ((rc i64 (call-leaf boot_elf_validate ph count size 8388608 (load-u64 xen 0) (load-u64 eh 24) elfSpan)))
+        (if (!= rc 0) (return (call-leaf elf_reject rc))))
+      (if (or (!= (load-u64 elfSpan 0) 1) (= (call-leaf boot_hybrid_span_valid (load-u64 elfSpan 8) (load-u64 elfSpan 16)) 0))
+        (return (call-leaf elf_error 29 0 0)))
+      (static-set! phCount count)
+      (while (< i sz)
+        (if (and (= (field-get BootPhdr kind ph i) 1)
+                 (!= (call-leaf pread_all fd (call-leaf addr (+ 3145728 (field-get BootPhdr paddr ph i)))
+                       (field-get BootPhdr filesz ph i) (field-get BootPhdr offset ph i)) 0)) (return (call-leaf elf_error 28 0 0)))
+        (set! i (+ i 56))))
+    (return (call-leaf close_fd fd))))
+
+;; Keep separate disk reference and readback spans, sized from the opened inode, not the path.
+(def- load_disk () -> i64
+  (let* ((fd i64 (linux-syscall 2 (call-leaf path 1) 0x80800)) (n i64 (call-leaf regular_size fd)))
+    (if (or (< n 512) (!= (bit-and n 511) 0) (> n 0x3fffffffffffffff)) (return -1))
+    (static-set! diskDev (load-u64 wk_io 2048)) (static-set! diskIno (load-u64 wk_io 2056))
+    (static-set! diskSize n)
+    (static-set! diskMem (linux-syscall 9 0 (* n 2) 3 34 -1 0))
+    (if (or (<= (static-get diskMem) 0) (!= (call-leaf pread_all fd (static-get diskMem) n 0) 0)) (return -1))
+    (return (call-leaf close_fd fd))))
+
+;; All VM opens and witness readbacks must refer to exactly that same regular file.
+(def- disk_ok ((fd i64)) -> i64
+  (return (if (and (= (call-leaf regular_size fd) (static-get diskSize))
+                   (= (load-u64 wk_io 2048) (static-get diskDev)) (= (load-u64 wk_io 2056) (static-get diskIno))) 1 0)))

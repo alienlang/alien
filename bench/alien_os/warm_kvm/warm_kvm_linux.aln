@@ -1,0 +1,113 @@
+;;; Linux rival arms, same affinity and empty environment. Only libc's spawn actions and posix_spawn
+;;; cross the ABI. wk_io: pipe@512, pollfd@520, reply@528, status@544, argv@576, envp@640.
+(static-i64 linuxRound 0)
+(static-i64 rival 10)
+(static-i64 launchTime 0)
+(static-i64 launchNs 0)
+
+;; Each series has 32 words. Store the original 31 observations in order, never the warmup.
+(def- sample ((series i64) (round i64) (ns i64)) -> i64
+  (if (> round 0) (put-u64! samples (+ (* series 256) (* (- round 1) 8)) ns))
+  (return 0))
+
+;; Pick the first executable absolute path, as in the standalone Linux baseline.
+(def- unshare_args ((options (slice u8))) -> i64
+  (let ((i i64 0) (u i64 0))
+    (while (< i 8)
+      (let-mv ((o i64) (n i64)) (call-leaf field_span options i 124)
+        (slice-sub word options o n)
+        (let ((p i64 (call-leaf cstr (+ 768 (* i 32)) word)))
+          (if (< i 3)
+            (if (and (= u 0) (= (linux-syscall 21 p 1) 0)) (set! u p))
+            (put-u64! wk_io (+ 656 (* i 8)) p))))
+      (set! i (+ i 1)))
+    (static-set! unsharePath u)
+    (put-u64! wk_io 672 u) (put-u64! wk_io 720 (call-leaf path 2)) (put-u64! wk_io 728 0)
+    (put-u64! wk_io 576 (call-leaf path 2)) (put-u64! wk_io 584 0) (put-u64! wk_io 640 0)
+    (return 0)))
+
+;; argv for unshare is staged separately, outside launch timing.
+(def- linux_init () -> i64
+  (return (call-leaf copy_text wk_io 3200
+            (bytes "/usr/bin/unshare|/bin/unshare|/usr/local/bin/unshare|--user|--map-root-user|--mount|--pid|--fork|") 0)))
+
+;; Stop timing after all six bytes; still require the exact reply and EOF within the tail timeout.
+(def- read_ready ((fd i64)) -> i64
+  (let ((got i64 0) (r i64 -4))
+    (while (< got 6)
+      (set! r (linux-syscall 0 fd (call-leaf addr (+ 528 got)) (- 6 got)))
+      (if (= r -4) (continue))
+      (if (<= r 0) (return -1))
+      (set! got (+ got r)))
+    (static-set! launchNs (- (call-leaf now) (static-get launchTime)))
+    (if (or (!= (load-u32 wk_io 528) 0x64616572) (!= (load-u16 wk_io 532) 0x0a79)) (return -1))
+    (put-u32! wk_io 520 fd) (put-u32! wk_io 524 17)
+    (set! r -4)
+    (while (= r -4) (set! r (linux-syscall 7 (call-leaf addr 520) 1 5000)))
+    (if (<= r 0) (return -1))
+    (set! r -4)
+    (while (= r -4) (set! r (linux-syscall 0 fd (call-leaf addr 534) 1)))
+    (return (if (= r 0) 0 -1))))
+
+;; Close both ends and reap exactly our child. A bad transcript, signal or failed exec is not a sample.
+(def- collect_child ((pid i64)) -> i64
+  (let ((fd i64 (load-u32 wk_io 512)) (r i64 -4) (ok i64 -1))
+    (call-leaf close_fd (load-u32 wk_io 516))
+    (if (> pid 0) (set! ok (call-leaf read_ready fd)))
+    (call-leaf close_fd fd)
+    (if (<= pid 0) (return -1))
+    (if (!= ok 0) (let ((_ i64 (linux-syscall 62 pid 9))) (set! _ 0)))
+    (while (= r -4) (set! r (linux-syscall 61 pid (call-leaf addr 544) 0 0)))
+    (if (or (!= r pid) (!= (load-u32 wk_io 544) 0)) (return -1))
+    (return ok)))
+
+;; The timer includes pipe2, fork/spawn setup, exec, and the handshake, not the wait or result validation.
+(def- begin_child () -> i64
+  (static-set! launchTime (call-leaf now))
+  (return (linux-syscall 293 (call-leaf addr 512) 0x80000)))
+
+;; Linux SYS_fork, dup2 and execve. The child cannot return through the C adapter.
+(def- fork_exec () -> i64
+  (if (!= (call-leaf begin_child) 0) (return -1))
+  (let ((pid i64 (linux-syscall 57)) (rd i64 (load-u32 wk_io 512)) (wr i64 (load-u32 wk_io 516)))
+    (if (= pid 0)
+      (progn
+        (if (= wr 1)
+          (if (!= (linux-syscall 72 1 2 0) 0) (return (linux-syscall 60 126)))
+          (progn
+            (if (< (linux-syscall 33 wr 1) 0) (return (linux-syscall 60 126)))
+            (call-leaf close_fd wr)))
+        (if (!= rd 1) (call-leaf close_fd rd))
+        (let ((_ i64 (linux-syscall 59 (call-leaf path 2) (call-leaf addr 576) (call-leaf addr 640))))
+          (return (linux-syscall 60 127)))))
+    (return (call-leaf collect_child pid))))
+
+;; Move to the next interleaved spawn/fork/unshare round only after recording its last arm.
+(def- next_round () -> i64
+  (static-set! linuxRound (+ (static-get linuxRound) 1))
+  (static-set! rival 10)
+  (return 100))
+
+;; Callback immediately after posix_spawn. A missing namespace facility may skip only during warmup.
+(def warm_spawn_done ((pid i64)) -> i64
+  (let ((arm i64 (static-get rival)) (r i64 (static-get linuxRound)))
+    (if (!= (call-leaf collect_child pid) 0)
+      (progn
+        (if (or (!= arm 12) (!= r 0)) (return (call-leaf error_code 17)))
+        (static-set! unsharePath 0))
+      (call-leaf sample arm r (static-get launchNs)))
+    (if (= arm 12) (return (call-leaf next_round)))
+    (static-set! rival 11)
+    (return 100)))
+
+;; Return 101 solely to invoke the real libc posix_spawn; no fork emulation of that baseline.
+(def- linux_step () -> i64
+  (if (= (static-get rival) 11)
+    (progn
+      (if (!= (call-leaf fork_exec) 0) (return (call-leaf error_code 17)))
+      (call-leaf sample 11 (static-get linuxRound) (static-get launchNs))
+      (if (= (static-get unsharePath) 0) (return (call-leaf next_round)))
+      (static-set! rival 12)))
+  (if (!= (call-leaf begin_child) 0) (return (call-leaf error_code 17)))
+  (if (and (= (load-u32 wk_io 516) 1) (!= (linux-syscall 72 1 2 0) 0)) (return (call-leaf warm_spawn_done -1)))
+  (return 101))

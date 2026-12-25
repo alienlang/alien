@@ -1,5 +1,5 @@
-/* Standalone benchmark vCPU capture/replay ABI (boot_warm_leaves.aln +
- * boot_warm_emit.aln). Full warm replay for kvm_boot lives in kvm_boot_warm_cpu.aln. */
+/* C reference for the WarmCpu ABI in boot_warm_leaves.aln. No launcher includes it:
+ * see kvm_boot_warm_cpu.aln (kvm_boot) and warm_kvm_cpu.aln (warm_kvm_bench). */
 #ifndef ALIEN_OS_KVM_BOOT_WARM_CPU_H
 #define ALIEN_OS_KVM_BOOT_WARM_CPU_H
 

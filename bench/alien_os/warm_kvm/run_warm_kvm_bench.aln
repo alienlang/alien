@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; bench/alien_os/warm_kvm/run_warm_kvm_bench.aln -- AlienOS sub-300 us warm KVM reset benchmark
 ;;; Builds the unmodified `alienos-x64.elf` kernel and `boot_probe` into a temp directory via
-;;; `examples/alien_os/boot_x64/build_boot.aln`, compiles `warm_kvm_bench.c`, runs 31 pinned rounds
+;;; `examples/alien_os/boot_x64/build_boot.aln`, verifies both freestanding objects, runs 31 pinned rounds
 ;;; on CPUs 32,33 (with fallback when unavailable), verifies the full SHA-256 RAM + vCPU + MSR + disk
 ;;; isolation witness, and writes results to a temp file unless `--write-results` or `--json PATH` is given.
 
@@ -40,7 +40,7 @@
         (pvmask (get wit "pv_cpuid_masked"))
         (nmsrs (get wit "msrs_restored_count"))
         (vdist (get wit "pre_banner_vs_ready_vcpu_distinct")))
-    (and (numberp tot) (> tot 0)
+    (and (numberp tot) (= tot 37)
          (numberp ver) (= ver tot)
          (numberp pre-sec) (= pre-sec tot)
          (numberp pre-ram) (= pre-ram tot)
@@ -55,7 +55,7 @@
          (json/json-true-p gclean)
          (numberp gver) (= gver tot)
          (json/json-true-p pvmask)
-         (numberp nmsrs) (>= nmsrs 11)
+         (numberp nmsrs) (>= nmsrs 13) (equal (get wit "msrs_required_count") 13)
          (json/json-true-p vdist))))
 
 ;; Verify the JSON output's full isolation witness and print a concise summary line.
@@ -67,7 +67,8 @@
       (let* ((doc (cdr pr))
              (wit (get doc "isolation_witness"))
              (res (get doc "results")))
-        (if (not (witness-valid-p wit))
+        (if (not (and (equal (get doc "schema") "alien-os-warm-kvm-bench/2")
+                      (equal (get doc "runs") 31) (mapp wit) (witness-valid-p wit)))
           (progn
             (print-err (cat "FAIL: isolation witness check failed: " (str wit)))
             nil)
@@ -87,9 +88,9 @@
 
 ;; Build prerequisites, compile and execute warm_kvm_bench, and validate its freshly generated JSON.
 (def- run-suite ((cpus str) (out-json str)) -> i64 (!fs-ro !fs !exec !io)
-  (let ((cc (sh/which "gcc")))
+  (let ((cc (sh/which "cc")))
     (cond
-      ((not cc) (progn (print "[SKIP] warm_kvm_bench: gcc not found") 0))
+      ((not cc) (progn (print "[SKIP] warm_kvm_bench: cc not found") 0))
       ((not (sh/exists-p "/dev/kvm")) (progn (print "[SKIP] warm_kvm_bench: /dev/kvm not found") 0))
       ((not (sh/exec-p "build/alien-compiler"))
        (progn (print "[SKIP] warm_kvm_bench: build/alien-compiler not found") 0))
@@ -110,12 +111,10 @@
                        (bin (cat work "/warm_kvm_bench"))
                        (jpath (if (equal out-json "") (cat work "/results.json") out-json))
                        (_ (write-disk-image disk))
-                       (cr (run-bounded 60 (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
-                                                 "-I" "examples/alien_os/boot_x64"
-                                                 "-iquote" work "bench/alien_os/warm_kvm/warm_kvm_bench.c"
-                                                 (cat work "/boot-host.o") "-o" bin))))
+                       (cr (run-bounded 240 (list "./build/alien-run" "--lib-dir" "lib"
+                                                  "bench/alien_os/warm_kvm/build_warm_kvm.aln" work))))
                   (if (not (= (at cr 0) 0))
-                    (progn (print-err (cat "FAIL: compile warm_kvm_bench.c:\n" (at cr 1) (at cr 2)))
+                    (progn (print-err (cat "FAIL: build/verify warm KVM:\n" (at cr 1) (at cr 2)))
                            (sh/rm-rf work) 1)
                     (let* ((rr (run-bounded 180 (list bin
                                                       "--kernel" (cat work "/alienos-x64.elf")
@@ -125,6 +124,8 @@
                                                       "--json" jpath)))
                            (rrc (at rr 0)))
                       (if (not (equal (at rr 1) "")) (print (s/rstrip-nl (at rr 1))))
+                      ;; Keep notes from a successful run visible, such as the slower /dev/zero full wipe.
+                      (if (and (= rrc 0) (not (equal (at rr 2) ""))) (print-err (s/rstrip-nl (at rr 2))))
                       (let ((rc (cond
                                   ((= rrc 77)
                                    (let ((msg (s/trim (at rr 2))))

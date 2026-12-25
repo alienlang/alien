@@ -1,8 +1,6 @@
-/* Read-only VirtIO-MMIO modern v2 block device header shared with standalone warm_kvm_bench.c.
- * Full writable, multi-slot, and quirk-mode VirtIO-blk emulation for kvm_boot lives in Pure Alien
- * (kvm_boot_virtio.aln); standalone warm VMM emulation lives in dual-arch --strict-unpriv Typed
- * Alien-S (boot_warm_leaves.aln) and the linked boot_warm_emit.aln bridge.
- */
+/* C view of the read-only VirtIO-MMIO v2 ABI in boot_warm_leaves.aln and boot_warm_emit.aln.
+ * kvm_boot.c uses only the MMIO window and status constants; its device model is
+ * kvm_boot_virtio.aln. warm_kvm_bench calls the leaves directly without this header. */
 #ifndef ALIEN_OS_KVM_BOOT_VIRTIO_H
 #define ALIEN_OS_KVM_BOOT_VIRTIO_H
 
