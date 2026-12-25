@@ -63,6 +63,10 @@
 
 ;; Core math, shape/shard/matrix/concat planners, and verb classifier.
 (def xa-l3tp-core-src ()
+  (append (xa-l3tp-shapes) (xa-l3tp-matrices)))
+
+;; Shape selection shared by decode and pipeline initialization.
+(def xa-l3tp-shapes ()
   '(
     ;; Classifies LLAMA3_* verb: 0 not LLAMA3_, -1 unknown LLAMA3_, 1..13 valid verb id.
     (def l3tp_as_classify_verb ((v (slice u8))) -> i64
@@ -139,7 +143,7 @@
         (return 1)))
 
     ;; Computes TP-sharded dimensions & staging buffer sizes into L3tpShardDims; returns 1 ok else 0.
-    (def l3tp_as_shard_dims ((sh (slice u8)) (w_b_cap i64) (out (slice u8 mut))) -> i64
+    (def- l3tp_shard_dims ((sh (slice u8)) (w_b_cap i64) (out (slice u8 mut))) -> i64
       ;; w_b_cap packs: bits 0..7 = world, bits 8..15 = batch, bits 16..47 = capacity.
       (if (or (< (len sh) (sizeof L3tpShape)) (< (len out) (sizeof L3tpShardDims))) (return 0))
       (let* ((world i64 (bit-and w_b_cap 255))
@@ -181,8 +185,11 @@
           (field-put! L3tpShardDims codes_bytes out 0 codes_b)
           (field-put! L3tpShardDims qkv_bytes out 0 (shl (+ q_len (shl kv_len 1)) 1))
           (field-put! L3tpShardDims gu_bytes out 0 (shl (* batch ff) 2))
-          (return 1))))
+          (return 1))))))
 
+;; Weight packing and fusion descriptors.
+(def xa-l3tp-matrices ()
+  '(
     ;; Computes W4T matrix packing layout (padded_k, words, scales, raw_bytes, pack_gx).
     (def l3tp_as_matrix_layout ((n i64) (k i64) (embedding i64) (out (slice u8 mut))) -> i64
       (if (or (< n 1) (> n 268435456) (< k 1) (> k 268435456) (< (len out) (sizeof L3tpMatLayout))) (return 0))
@@ -243,6 +250,10 @@
 
 ;; Checkpoints, exact IEEE-754 norm conversion, page table, FNV-1a hashing, and nccl.conf/oneshot.
 (def xa-l3tp-io-src ()
+  (append (xa-l3tp-weights) (xa-l3tp-config)))
+
+;; Safetensors inputs and KV page mapping.
+(def xa-l3tp-weights ()
   '(
     ;; Validates & converts count norm weights (fc: 0=F32, 1=BF16, 2=F16) to BF16; returns 0 ok, -1 non-finite/bad.
     (def l3tp_as_convert_norm_bf16 ((raw (slice u8)) (dst (slice u8 mut)) (count i64) (fc i64)) -> i64
@@ -358,9 +369,12 @@
             (set! cur (+ cur 1))
             (if (= cur blocks) (set! cur 0))
             (set! i (+ i 1)))
-          (return 0))))
+          (return 0))))))
 
-    ;; FNV-1a 64-bit update over raw bytes (prime 1099511628211).
+;; Agreements, run fingerprints and NCCL configuration.
+(def xa-l3tp-config ()
+  '(
+    ;; Hash a raw byte range without a fixed staging limit.
     (def l3tp_as_fnv1a_bytes ((seed i64) (data (slice u8))) -> i64
       (let ((n i64 (len data)))
         (if (<= n 0) (return seed))
@@ -472,6 +486,79 @@
 
 ;; L3 split-K env parser, planner, and gemm_name formatter.
 (def xa-l3tp-plan-src ()
+  (append (xa-l3tp-splits) (xa-l3tp-model)))
+
+;; Bind the W8D model layout to the checked shard and launch planners.
+(def xa-l3tp-model ()
+  '(
+    ;; Widen the embedded i32 shape once. PP has world=1 after its rank-local remap.
+    ;; Layout: shard dimensions, rotary half-width / elements, page bytes, logits, fast norm eligibility.
+    (def- l3tp_model_layout ((m (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? m) (slice-null? out) (< (len m) 103512) (< (len out) 144)) (return -1))
+      (local-buf shape 56)
+      (let* ((w i64 (load-u32 m 36)) (b i64 (load-u32 m 40)) (cap i64 (load-u32 m 44))
+             (blocks i64 (load-u32 m 48)) (half i64 (shr (load-u32 m 24) 1))
+             (dim i64 (load-u32 m 4)) (i i64 0))
+        (if (or (< w 1) (> w 8) (!= (bit-and w (- w 1)) 0) (>= (load-u32 m 32) w)
+                (< b 1) (> b 64) (< cap 1) (> cap 131072) (< half 1) (!= blocks (shr (+ cap 15) 4)))
+          (return -1))
+        (while (< i 7)
+          (put-u64! shape (shl i 3) (load-u32 m (shl i 2)))
+          (set! i (+ i 1)))
+        (if (= (call-leaf l3tp_shard_dims shape (+ w (+ (shl b 8) (shl cap 16))) out) 0) (return -1))
+        (put-u64! out 104 half)
+        (put-u64! out 112 (* half cap))
+        (put-u64! out 120 (shl (* b blocks) 2))
+        (put-u64! out 128 (* b (load-u32 m 20)))
+        (put-u64! out 136 (if (and (<= dim 8192) (= (bit-and dim 255) 0)) 1 0))
+        (return 0)))
+
+    ;; Materialize three non-owning BF16 RtSlots over one contiguous QKV allocation. Check
+    ;; the complete byte extent, including the last V byte, before writing any descriptor.
+    (def- l3tp_bind_qkv ((m (slice u8 mut)) (sd (slice u8))) -> i64
+      (if (or (slice-null? m) (slice-null? sd) (< (len m) 103512) (< (len sd) 104)) (return -1))
+      (let* ((q i64 (field-get L3tpShardDims q_len sd 0)) (kv i64 (field-get L3tpShardDims kv_len sd 0))
+             (p i64 (load-u64 m 102880)) (bytes i64 (field-get L3tpShardDims qkv_bytes sd 0)) (i i64 0))
+        (if (or (= p 0) (< q 1) (> q 1048576) (< kv 1) (> kv 1048576) (!= (load-u32 m 40) 1)
+                (!= bytes (shl (+ q (shl kv 1)) 1)) (u< (+ p (- bytes 1)) p)) (return -1))
+        (slice-memset! m 97896 0 672)
+        (while (< i 3)
+          (let ((off i64 (+ 97896 (* i 224))) (n i64 (if (= i 0) q kv)))
+            (put-u32! m (+ off 20) 8)
+            (put-u64! m (+ off 24) n)
+            (put-u64! m (+ off 32) (shl n 1))
+            (put! m (+ off 48) 1)
+            (put-u64! m (+ off 104) p)
+            (set! p (+ p (shl n 1))))
+          (set! i (+ i 1)))
+        (put! m 102875 1)
+        (return 0)))
+
+    ;; Positive packed geometry selects the flat shape ABI. The two non-geometry selectors
+    ;; plan directly from the model (0) and bind the resulting shard to its allocation (-1).
+    (def l3tp_as_shard_dims ((sh (slice u8)) (w_b_cap i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? sh) (slice-null? out)) (return 0))
+      (if (= w_b_cap 0) (return (if (= (call-leaf l3tp_model_layout sh out) 0) 1 0)))
+      (if (= w_b_cap -1) (return (if (= (call-leaf l3tp_bind_qkv out sh) 0) 1 0)))
+      (return (call-leaf l3tp_shard_dims sh w_b_cap out)))
+
+    ;; Extended RoPE request appends x, cos, sin, pos and capacity. Return the grid and
+    ;; bind the 22 PTX argument words (32-bit arguments occupy the low word).
+    (def- l3tp_rope_launch ((req (slice u8)) (geo (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 176) (u> (load-u64 req 32) 2147483647) (u> (load-u64 req 40) 2147483647)
+              (< (load-u64 req 80) 1) (> (load-u64 req 80) 131072) (> (load-u64 geo 32) 2147483647)) (return -1))
+      (slice-memset! out 0 0 176)
+      (put-u64! out 0 (load-u64 req 48)) (put-u64! out 24 (load-u64 req 48))
+      (put-u64! out 48 (load-u64 req 56)) (put-u64! out 56 (load-u64 req 64))
+      (put-u64! out 64 (load-u64 geo 0)) (put-u64! out 72 (load-u64 geo 8))
+      (put-u64! out 80 (load-u64 req 24)) (put-u64! out 88 (load-u64 req 16)) (put-u64! out 96 1)
+      (put-u64! out 112 (load-u64 geo 16)) (put-u64! out 128 (load-u64 geo 16))
+      (put-u64! out 136 (load-u64 req 72)) (put-u64! out 144 (load-u64 geo 24))
+      (put-u64! out 152 (load-u64 req 80)) (put-u64! out 160 1065353216) (put-u64! out 168 3)
+      (return (load-u64 geo 32)))))
+
+;; Parse and resolve split policy, including the W4T fallback.
+(def xa-l3tp-splits ()
   '(
     ;; Parses ALIEN_ML_LLAMA3_L3_SPLITS (up to 10 comma-separated integers in [-1, 64]) into i32[10].
     ;; Returns 0 ok, -1 invalid.
@@ -542,7 +629,7 @@
 
     ;; Computes RoPE launch parameters (b, s, stride, offset, gx) into out[0..40].
     ;; req: i64[6] = {batch, spec, dh, h, ld, row0}.
-    (def l3tp_as_rope_params ((req (slice u8)) (out (slice u8 mut))) -> i64
+    (def- l3tp_rope_geometry ((req (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len req) 48) (< (len out) 40)) (return -1))
       (let* ((batch i64 (load-u64 req 0))
              (spec i64 (load-u64 req 8))
@@ -562,4 +649,13 @@
           (put-u64! out 16 stride)
           (put-u64! out 24 offset)
           (put-u64! out 32 gx)
-          (return 0))))))
+          (return 0))))
+
+    ;; A six-word request reads only geometry. The eleven-word launch form additionally
+    ;; requires space for the complete parameter vector and leaves it untouched on failure.
+    (def l3tp_as_rope_params ((req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? out)) (return -1))
+      (if (!= (len req) 88) (return (call-leaf l3tp_rope_geometry req out)))
+      (local-buf geo 40)
+      (if (!= (call-leaf l3tp_rope_geometry req geo) 0) (return -1))
+      (return (call-leaf l3tp_rope_launch req geo out)))))

@@ -187,16 +187,34 @@
 
 ;; RPC validators: LOAD_MOE_SHARD_W4, W4_QUANT_SYNTH, AUXFREE_BIAS_UPD, MOE_EP_FWD, MOE_EP_BWD.
 (def xa-ep8-ops-src ()
+  (append (xa-ep8-stages) (xa-ep8-simple) (xa-ep8-moe)))
+
+;; Shard loading, quantization and bias updates.
+(def xa-ep8-simple ()
   '(
-    ;; Validates op=1 LOAD_MOE_SHARD_W4, op=2 W4_QUANT_SYNTH, op=3 AUXFREE_BIAS_UPD.
+    ;; RPC plans 1..3 validate load, quantize and bias. Op 4 returns the optional handle mask;
+    ;; op 5 binds a validated schedule (slots) to the actual W8D allocations, not guessed offsets.
     (def ep8_as_plan_simple ((req (slice u8)) (slots (slice u8)) (plan (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof Ep8SimpleReq)) (< (len plan) (sizeof Ep8SimplePlan))) (return -1))
+      (if (or (slice-null? req) (slice-null? plan) (< (len req) (sizeof Ep8SimpleReq))
+              (< (len plan) (sizeof Ep8SimplePlan))) (return -1))
       (let ((op i64 (field-get Ep8SimpleReq op req 0))
             (d0 i64 (field-get Ep8SimpleReq d0 req 0))
             (d1 i64 (field-get Ep8SimpleReq d1 req 0))
             (d2 i64 (field-get Ep8SimpleReq d2 req 0))
             (d3 i64 (field-get Ep8SimpleReq d3 req 0))
             (d4 i64 (field-get Ep8SimpleReq d4 req 0)))
+        (if (= op 4)
+          (progn
+            (put-u64! plan 0 (call-leaf ep8_optional_mask d0 d1))
+            (return 0)))
+        (if (slice-null? slots) (return -1))
+        (if (= op 5)
+          (progn
+            (if (or (< (len req) 184) (> (len req) 344)) (return -1))
+            (slice-sub cfg req 8 88)
+            (slice-sub ko req 96 88)
+            (slice-sub bp req 184 (- (len req) 184))
+            (return (call-leaf ep8_stage slots cfg bp ko plan))))
         (if (= op 1)
           ;; LOAD_MOE_SHARD_W4: d0=layer, d1=e_start, d2=E_local, d3=I, d4=D; slots[0..5]=gc,gs,uc,us,dc,ds.
           (progn
@@ -267,8 +285,11 @@
                 (return -3))
               (field-put! Ep8SimplePlan err plan 0 0)
               (return 0))))
-        (return -1)))
+        (return -1)))))
 
+;; Shared expert shape and alias checks.
+(def xa-ep8-moe ()
+  '(
     ;; Checks common base MoE slots (x, w_rtr, W4 experts) at indices [0..8] (with opt bias/dy at idx 2).
     (def- ep8_check_base_slots ((req (slice u8)) (slots (slice u8)) (el i64)) -> i64
       ;; FWD ins: 0=x, 1=w_rtr, 2=bias(opt), 3=gc, 4=gs, 5=uc, 6=us, 7=dc, 8=ds.
@@ -397,6 +418,82 @@
               (field-put! Ep8MoePlan n_ri plan 0 n_ri)
               (field-put! Ep8MoePlan err plan 0 0)
               (return 0))))))))
+
+;; Stage argument binding for forward, cached backward and rematerialized backward.
+(def xa-ep8-stages ()
+  '(
+    ;; Optional handles by argument position. LoRA inputs and gradients are optional only at R=0.
+    (def- ep8_optional_mask ((bwd i64) (r i64)) -> i64
+      (let ((lora i64 (if (= r 0) (shl 63 9) 0)))
+        (return (bit-or lora (if (= bwd 0) (bit-or 4 (shl 3 22)) (if (= r 0) (shl 63 22) 0))))))
+
+    ;; Pack one W8D projection context. The caller changes only the expert index at execution time.
+    (def- ep8_projection ((out (slice u8 mut)) (pk i64) (a i64) (b i64) (c i64)) -> i64
+      (let ((p i64 (+ 112 (* pk 112))))
+        (put-u64! out (+ p 64) a)
+        (put-u64! out (+ p 72) b)
+        (put-u64! out (+ p 80) c)
+        (return 0)))
+
+    ;; Resolve W8D's variable-length allocation list, including optional LoRA scratch, spans and
+    ;; rematerialized activations. cfg extends the W8D request with alpha bits, D2D and force-remat.
+    (def- ep8_stage ((pl (slice u8)) (cfg (slice u8)) (bp (slice u8)) (ko (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? pl) (slice-null? cfg) (slice-null? bp) (slice-null? out)
+              (< (len pl) 53800) (< (len cfg) 88) (< (len out) 784)) (return -1))
+      (let* ((bwd i64 (load-u64 cfg 0)) (mode i64 (load-u64 cfg 8)) (r i64 (load-u64 cfg 16))
+             (el i64 (load-u32 pl 16)) (d i64 (load-u32 pl 24)) (inter i64 (load-u32 pl 28))
+             (recv i64 (load-u64 pl 40)) (bat i64 (load-u64 pl 56)) (ns i64 (load-u64 pl 64))
+             (rows i64 (load-u64 pl 72)) (scratch i64 (if (and (> r 0) (> rows 0)) (+ 1 bwd) 0))
+             (base i64 (if (= bwd 0) 7 12)) (span i64 (+ base scratch))
+             (rm i64 (+ span (if (> ns 0) 1 0))) (remat i64 (bit-and bwd mode))
+             (need i64 (+ rm (* remat 4))))
+        (if (or (u> bwd 1) (u> mode (- 2 bwd)) (u> r 256) (< el 1) (> el 256)
+                (< d 128) (> d 65536) (< inter 128) (> inter 65536) (!= (bit-and (bit-or d inter) 127) 0)
+                (u> bat 1) (u> ns 4096) (u> rows 2147483647) (u> recv rows)
+                (!= (len bp) (shl need 3)) (and (!= bwd 0) (or (slice-null? ko) (< (len ko) 88)))) (return -1))
+        (let* ((ckpt i64 (if (and (= mode 2) (!= (load-u64 cfg 72) 0) (= (load-u64 cfg 80) 0)) 1 0))
+               (wtmp i64 (load-u64 bp (shl (- base 1) 3)))
+               (htmp i64 (if (> scratch 0) (load-u64 bp (shl (- span 1) 3)) 0))
+               (gtmp i64 (if (= scratch 2) (load-u64 bp 96) 0))
+               (cw i64 (* inter (shr d 3))) (sc i64 (* inter (shr d 7)))
+               (rd i64 (* (* el r) d)) (ri i64 (* (* el r) inter)) (pk i64 0))
+          (put-u64! out 0 (if (> ns 0) (load-u64 bp (shl span 3)) 0))
+          (put-u64! out 8 (* ns 12))
+          (put-u64! out 16 (if (!= bat 0) (shr (* rows d) 1) 0))
+          (put-u64! out 24 (if (!= bat 0) 1 el))
+          (put-u64! out 32 (load-u64 pl 112))
+          (put-u64! out 40 (* rows inter))
+          (put-u64! out 48 ckpt)
+          (put-u64! out 56 (if (and (!= ckpt 0) (> recv 0)) (shl (* recv d) 1) 0))
+          (while (< pk 6)
+            (let ((p i64 (+ 112 (* pk 112))))
+              (put-u64! out (+ 64 (shl pk 3)) (if (or (= pk 0) (= pk 2) (= pk 5)) rd ri))
+              (put-u64! out p pk) (put-u64! out (+ p 8) 0)
+              (put-u64! out (+ p 16) r)
+              (put-u64! out (+ p 24) (load-u64 cfg 64))
+              ;; D and I are both multiples of 128, so the two orientations have identical strides.
+              (put-u64! out (+ p 32) cw) (put-u64! out (+ p 40) sc)
+              (put-u64! out (+ p 48) cw) (put-u64! out (+ p 56) sc)
+              (put-u64! out (+ p 88) wtmp) (put-u64! out (+ p 96) htmp) (put-u64! out (+ p 104) gtmp))
+            (set! pk (+ pk 1)))
+          (let* ((off i64 (shl rm 3))
+                 (x i64 (if (= bwd 0) (load-u64 bp 8) (if (= remat 0) (load-u64 ko 56) (load-u64 bp off))))
+                 (gt i64 (if (= bwd 0) (load-u64 bp 24) (if (= remat 0) (load-u64 ko 64) (load-u64 bp (+ off 8)))))
+                 (up i64 (if (= bwd 0) (load-u64 bp 32) (if (= remat 0) (load-u64 ko 72) (load-u64 bp (+ off 16)))))
+                 (ac i64 (if (= bwd 0) (load-u64 bp 40) (if (= remat 0) (load-u64 ko 80) (load-u64 bp (+ off 24))))))
+            (call-leaf ep8_projection out 0 x gt 0)
+            (call-leaf ep8_projection out 1 x up 0)
+            (call-leaf ep8_projection out 2 ac (load-u64 bp 16) 0)
+            (if (= bwd 0)
+              (progn
+                (call-leaf ep8_projection out 3 0 0 0)
+                (call-leaf ep8_projection out 4 0 0 0)
+                (call-leaf ep8_projection out 5 0 0 0))
+              (progn
+                (call-leaf ep8_projection out 3 ac (load-u64 bp 40) (load-u64 bp 56))
+                (call-leaf ep8_projection out 4 x (load-u64 bp 64) (load-u64 bp 48))
+                (call-leaf ep8_projection out 5 x (load-u64 bp 72) (load-u64 bp 48))))
+            (return 0)))))))
 
 ;; Host MoE routing schedule, prefix offsets, batched heuristic, and span-table planner.
 (def xa-ep8-sched-src ()
