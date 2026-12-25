@@ -31,15 +31,15 @@
     (cond ((fx< v 0) 0) ((fx> v 255) 255) (t v)))
 
   ;; Constructs a clamped RGBA Color.
-  (def rgba ((r i64) (g i64) (b i64) (a i64)) -> Color
+  (def- rgba ((r i64) (g i64) (b i64) (a i64)) -> Color
     (make-color (clamp-u8 r) (clamp-u8 g) (clamp-u8 b) (clamp-u8 a)))
 
   ;; Constructs an opaque RGB Color (alpha = 255).
-  (def rgb ((r i64) (g i64) (b i64)) -> Color
+  (def- rgb ((r i64) (g i64) (b i64)) -> Color
     (make-color (clamp-u8 r) (clamp-u8 g) (clamp-u8 b) 255))
 
   ;; Scales a Color's alpha by opacity in [0.0, 1.0].
-  (def color-with-alpha ((c Color) (opacity f64)) -> Color
+  (def- color-with-alpha ((c Color) (opacity f64)) -> Color
     (let* ((op (m/f64-clamp opacity 0.0 1.0))
            (na (m/safe-round-i64 (f64* (f64 (fx+ (color-a c) 0)) op) 0 255)))
       (make-color (color-r c) (color-g c) (color-b c) na)))
@@ -51,7 +51,7 @@
       (fxor (fxshl sa 24) (fxor cr (fxor (fxshl cg 8) (fxshl cb 16))))))
 
   ;; Packs a Color into a signed 32-bit little-endian pixel word.
-  (def color-pack-i32 ((c Color)) -> i64
+  (def- color-pack-i32 ((c Color)) -> i64
     (pack-rgba-i32 (color-r c) (color-g c) (color-b c) (color-a c)))
 
   ;; Gradient color stop at offset in [0.0, 1.0].
@@ -60,7 +60,7 @@
     (color Color))
 
   ;; Constructs a GradStop with offset clamped into [0.0, 1.0].
-  (def grad-stop ((offset f64) (c Color)) -> GradStop
+  (def- grad-stop ((offset f64) (c Color)) -> GradStop
     (make-gradstop (m/f64-clamp offset 0.0 1.0) c))
 
   ;; Fill/stroke paint source: solid RGBA, linear/radial gradient (stops or precomputed 256-entry LUT).
@@ -72,38 +72,48 @@
     (PaintRadialLut (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (lut i64-vec) (spread sym)))
 
   ;; Constructs a solid Paint.
-  (def paint-solid ((c Color)) -> Paint
+  (def- paint-solid ((c Color)) -> Paint
     (PaintSolid c))
 
   ;; Constructs a linear gradient Paint from (x0, y0) to (x1, y1).
-  (def paint-linear ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (stops (list GradStop)) (spread sym)) -> Paint
+  (def- paint-linear ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (stops (list GradStop)) (spread sym)) -> Paint
     (PaintLinear x0 y0 x1 y1 stops spread))
 
   ;; Constructs a radial gradient Paint centered at (cx, cy) with radius r and focal point (fx, fy).
-  (def paint-radial ((cx f64) (cy f64) (r f64) (fx f64) (fy f64) (stops (list GradStop)) (spread sym)) -> Paint
+  (def- paint-radial ((cx f64) (cy f64) (r f64) (fx f64) (fy f64) (stops (list GradStop)) (spread sym)) -> Paint
     (PaintRadial cx cy r fx fy stops spread))
 
   ;; Constructs a linear gradient Paint using a precomputed 256-entry packed RGBA LUT.
-  (def paint-linear-lut ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (lut i64-vec) (spread sym)) -> Paint
+  (def- paint-linear-lut ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (lut i64-vec) (spread sym)) -> Paint
     (PaintLinearLut x0 y0 x1 y1 lut spread))
 
   ;; Constructs a radial gradient Paint using a precomputed 256-entry packed RGBA LUT.
-  (def paint-radial-lut ((cx f64) (cy f64) (r f64) (fx f64) (fy f64) (lut i64-vec) (spread sym)) -> Paint
+  (def- paint-radial-lut ((cx f64) (cy f64) (r f64) (fx f64) (fy f64) (lut i64-vec) (spread sym)) -> Paint
     (PaintRadialLut cx cy r fx fy lut spread))
 
   ;; Integer pixel clip rectangle [x0, x1) x [y0, y1).
-  (struct ClipRect
-    (x0 i64)
-    (y0 i64)
-    (x1 i64)
-    (y1 i64))
+  (struct ClipRectData (x0 i64) (y0 i64) (x1 i64) (y1 i64) (_b bool))
+  ;; Public alias for `ClipRectData`.
+  (type ClipRect ClipRectData)
+  ;; Construct a `ClipRect` (`[x0, x1) x [y0, y1)`).
+  (def- make-cliprect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect (make-cliprectdata x0 y0 x1 y1 nil))
+  ;; Predicate for `ClipRect`.
+  (def- (cliprect-p a) ((x a)) -> bool (cliprectdata-p x))
+  ;; Left clip edge `x0`.
+  (def- cliprect-x0 ((c ClipRect)) -> i64 (cliprectdata-x0 c))
+  ;; Top clip edge `y0`.
+  (def- cliprect-y0 ((c ClipRect)) -> i64 (cliprectdata-y0 c))
+  ;; Right clip edge `x1`.
+  (def- cliprect-x1 ((c ClipRect)) -> i64 (cliprectdata-x1 c))
+  ;; Bottom clip edge `y1`.
+  (def- cliprect-y1 ((c ClipRect)) -> i64 (cliprectdata-y1 c))
 
   ;; Constructs a ClipRect.
-  (def clip-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect
+  (def- clip-rect ((x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> ClipRect
     (make-cliprect x0 y0 x1 y1))
 
   ;; Full-canvas ClipRect [0, w) x [0, h).
-  (def clip-full ((w i64) (h i64)) -> ClipRect
+  (def- clip-full ((w i64) (h i64)) -> ClipRect
     (make-cliprect 0 0 w h))
 
   ;; Exact integer round(v / 255) for all v in [0, 65025] without division.
@@ -141,13 +151,13 @@
            (if (f64< x ft) (f64- ft 1.0) ft)))))
 
   ;; Allocates an affine packed RGBA !i32-vec initialized to color c in one memset/fill pass (empty on overflow/bad dims).
-  (def px32-make ((w i64) (h i64) (c Color)) -> !i32-vec
+  (def- px32-make ((w i64) (h i64) (c Color)) -> !i32-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ 67108864 h)))
       (i32-vec-make 0 0)
       (i32-vec-make (fx* w h) (color-pack-i32 c))))
 
   ;; Clears a packed RGBA !i32-vec to color c.
-  (def px32-clear ((px !i32-vec) (c Color)) -> !i32-vec
+  (def- px32-clear ((px !i32-vec) (c Color)) -> !i32-vec
     (i32-vec-make (i32-vec-len px) (color-pack-i32 c)))
 
   ;; Serializes packed RGBA i32-vec into a raw little-endian RGBA byte string using inline strbuf-push-u32!.
@@ -158,14 +168,14 @@
 
   ;; Converts packed RGBA i32-vec into raw RGBA byte string (4 bytes per pixel, little-endian R,G,B,A):
   ;; one bulk memcpy (bytes-from-tvec) up to the 64 MiB string cap, else the per-pixel builder loop.
-  (def px32-to-rgba-str ((px i32-vec)) -> str
+  (def- px32-to-rgba-str ((px i32-vec)) -> str
     (let ((n (i32-vec-len px)))
       (if (fx<= n 16777216)
         (bytes-from-tvec px 0 n)
         (px32-str-loop px 0 n (strbuf-new (fxshl n 2))))))
 
   ;; Converts packed RGBA i32-vec into a standard row-major RGBA u8-vec.
-  (def px32-to-u8vec ((px i32-vec)) -> u8-vec
+  (def- px32-to-u8vec ((px i32-vec)) -> u8-vec
     (let ((n (i32-vec-len px)))
       (px32-to-u8-chunk-mut px 0 n (u8-vec-make (fxshl n 2) 0))))
 
@@ -179,7 +189,7 @@
         (u8-to-px32-loop src (fx+ i 1) n (i32-vec-set dst i w)))))
 
   ;; Converts a row-major RGBA u8-vec into a packed affine !i32-vec.
-  (def u8vec-to-px32 ((src u8-vec)) -> !i32-vec
+  (def- u8vec-to-px32 ((src u8-vec)) -> !i32-vec
     (let ((n (fxshr (u8-vec-len src) 2)))
       (u8-to-px32-loop src 0 n (i32-vec-make n 0))))
 
@@ -196,7 +206,7 @@
       (t (u8-vec-copy-str buf off (sub tile 0 (fx- n off))))))
 
   ;; Clears an affine RGBA u8-vec buffer to color c via single memset or 64 KiB memcpy tiling.
-  (def raster-clear-buf ((buf !u8-vec) (c Color)) -> !u8-vec
+  (def- raster-clear-buf ((buf !u8-vec) (c Color)) -> !u8-vec
     (let ((r (clamp-u8 (color-r c))) (g (clamp-u8 (color-g c)))
           (b (clamp-u8 (color-b c))) (a (clamp-u8 (color-a c)))
           (n (u8-vec-len buf)))
@@ -314,7 +324,7 @@
            (build-grad-lut-walk prev rest (fx+ i 1) (i64-vec-set lut i (lut-word-i k i)) k))))))
 
   ;; Builds a 256-entry packed RGBA gradient LUT in O(n + 256) time with SVG-spec monotonic stop clamping.
-  (def build-grad-lut ((stops (list GradStop))) -> i64-vec
+  (def- build-grad-lut ((stops (list GradStop))) -> i64-vec
     (if (and (pairp stops) (pairp (cdr stops)) (null (cdr (cdr stops))))
       (let* ((s0 (car stops))
              (s1 (car (cdr stops)))
@@ -353,7 +363,7 @@
         (scale-lut-loop src (fx+ i 1) op (i64-vec-set dst i nw)))))
 
   ;; Returns lut unchanged when lut is shorter than 256 or op >= 1.0, or a 256-entry copy with alpha scaled by op.
-  (def grad-lut-scale-alpha ((lut i64-vec) (op f64)) -> i64-vec
+  (def- grad-lut-scale-alpha ((lut i64-vec) (op f64)) -> i64-vec
     (let ((op1 (m/f64-clamp op 0.0 1.0)))
       (cond
         ((fx< (i64-vec-len lut) 256) lut)
@@ -1923,7 +1933,7 @@
 
   ;; Rasterizes a list of FillOps into affine packed RGBA !i32-vec reusing one delta buffer, cfg, iota, and guarded
   ;; early-exit opacity proof (skips full-canvas scan on small ops, exits in O(1) on transparent canvases).
-  (def px32-fill-ops ((px !i32-vec) (w i64) (h i64) (ops (list FillOp))) -> !i32-vec
+  (def- px32-fill-ops ((px !i32-vec) (w i64) (h i64) (ops (list FillOp))) -> !i32-vec
     (if (or (null ops) (fx<= w 0) (fx<= h 0) (fx> w (fx/ (i32-vec-len px) h)))
       px
       (let* ((use-ops (if (fx> w 33554429) (split-wide-ops ops w h nil) ops))
@@ -1938,7 +1948,7 @@
                         (m/init-iota! (f64-vec-make 256 0.0) 0 256) w h dst-opq))))
 
   ;; Rasterizes packed Edges into affine packed RGBA !i32-vec with exact analytic AA, fill-rule, and Paint.
-  (def px32-fill-edges ((px !i32-vec) (w i64) (h i64) (clip ClipRect)
+  (def- px32-fill-edges ((px !i32-vec) (w i64) (h i64) (clip ClipRect)
                         (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !i32-vec
     (cond
       ((or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (i32-vec-len px) h))) px)
@@ -1961,7 +1971,7 @@
         (px32-to-u8-chunk-mut px (fx+ i cnt) n dst))))
 
   ;; Rasterizes packed Edges into an affine RGBA !u8-vec buffer (no-op if buffer is undersized for w x h).
-  (def raster-fill-edges-buf ((buf !u8-vec) (w i64) (h i64) (clip ClipRect)
+  (def- raster-fill-edges-buf ((buf !u8-vec) (w i64) (h i64) (clip ClipRect)
                               (ed rp/Edges) (fill-rule sym) (paint Paint)) -> !u8-vec
     (if (or (fx<= w 0) (fx<= h 0) (fx> w (fx/ (fxshr (u8-vec-len buf) 2) h)))
       buf

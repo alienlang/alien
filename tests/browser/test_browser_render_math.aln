@@ -144,7 +144,7 @@
 ;; Style with a box and the given `box-sizing`, `min-width` and `max-width` fields.
 (def mk-style ((bb i64) (mnw i64) (mnp i64) (mxw i64) (mxp i64)) -> ws/Sty
   (let ((st (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 "")))
-    (ws/sp (ws/sp (ws/sp (ws/sp (ws/sp st "bbox" bb) "minw" mnw) "minwp" mnp) "maxw" mxw) "maxwp" mxp)))
+    (ws/ip (ws/ip (ws/ip (ws/ip (ws/ip st 17 bb) 49 mnw) 93 mnp) 50 mxw) 94 mxp)))
 
 ;; Count mismatches of `clamp-content` against production `clamp-content-w` over `n` random styles.
 (def clamp-diff ((n i64) (s i64) (bad i64)) -> i64
@@ -162,17 +162,17 @@
     (let* ((s1 (lcg s)) (s2 (lcg s1))
            (bb (fxand (fxshr s1 9) 1)) (h (fxand (fxshr s1 12) 1023)) (padv (fxand (fxshr s2 12) 127))
            (st0 (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 ""))
-           (st (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" bb) "h" h) "minh" -1) "maxh" -1))
+           (st (ws/ip (ws/ip (ws/ip (ws/ip st0 17 bb) 51 h) 52 -1) 53 -1))
            (ok (fx= (rm/add-box (fx= bb 1) h padv) (gt/resolve-block-h st 0 0 padv 0 -1))))
       (add-box-diff (fx- n 1) s2 (if ok bad (fx+ bad 1))))))
 
 ;; Boundary witnesses for `add-box` / `resolve-block-h` above 4095 (kills local `(def- max2 ... (fxand ... 4095))` at `web_grid_table.aln:227`!).
 (def add-box-boundary-ok? () -> bool
   (let* ((st0 (ws/make-sty (map) t (map) "" "" 0 (map) (map) 0 0 16 20 1 0 0 0 255 ""))
-         (st-bb64 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 64) "minh" -1) "maxh" -1))
-         (st-bb4096 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 4096) "minh" -1) "maxh" -1))
-         (st-bb5000 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 1) "h" 5000) "minh" -1) "maxh" -1))
-         (st-cb64 (ws/sp (ws/sp (ws/sp (ws/sp st0 "bbox" 0) "h" 64) "minh" -1) "maxh" -1)))
+         (st-bb64 (ws/ip (ws/ip (ws/ip (ws/ip st0 17 1) 51 64) 52 -1) 53 -1))
+         (st-bb4096 (ws/ip (ws/ip (ws/ip (ws/ip st0 17 1) 51 4096) 52 -1) 53 -1))
+         (st-bb5000 (ws/ip (ws/ip (ws/ip (ws/ip st0 17 1) 51 5000) 52 -1) 53 -1))
+         (st-cb64 (ws/ip (ws/ip (ws/ip (ws/ip st0 17 0) 51 64) 52 -1) 53 -1)))
     (and (fx= (gt/resolve-block-h st-bb64 0 0 4096 0 -1) 4096)
          (fx= (rm/add-box t 64 4096) 4096)
          (fx= (gt/resolve-block-h st-bb4096 0 0 64 0 -1) 4096)

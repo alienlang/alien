@@ -47,6 +47,7 @@
 (import browser.legacy_parse :as lp)
 (import browser.js_dom_v16 :as d16)
 (import browser.web_canvas2d :as c2d)
+(import browser.web_engine_core :as wec)
 (import browser.web_v12 :as w12)
 (import browser.web_v13 :as w13)
 (import browser.js_dom_v12 :as jd12)
@@ -3908,6 +3909,9 @@
                (ws/sty-fg st) (ws/sty-fs st) (ws/sty-lh st) (ws/sty-disp st)
                (ws/sty-align st) (ws/sty-flags st) (ws/sty-list-ty st) (ws/sty-op st) (ws/sty-sh-s st)))
 
+;; Style `st` with raw `grid-column` value `gc` (integer-keyed meta slot 28).
+(def- sty-gc-set ((st ws/Sty) (gc str)) -> ws/Sty (ws/smeta-set st 28 gc))
+
 ;; Regression guards for CSS escaped selectors/important/orientation/hsl, WHATWG quoted/CI selectors and MQ4,
 ;; CSS Grid negative/reversed/span-end lines and clamped gap math, transform units/rejects, and Canvas2D quad-to.
 (def- test-css-sel-grid-fx-canvas-seals ((p0 i64)) -> i64 !io
@@ -3974,10 +3978,10 @@
          ;; 4. web_grid_table: negative grid lines, reversed lines, start-span with end-line, clamped gap math.
          (st0 (ws/root-style nil))
          (nd0 (lp/make-legacynode "div" (map) "" nil 1))
-         (s-neg (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "-2 / -1")))) st0 4)) 0 4 1))
-         (s-neg2 (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "-3 / -1")))) st0 4)) 0 4 1))
-         (s-rev (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "3 / 1")))) st0 4)) 0 4 1))
-         (s-se (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "span 2 / 4")))) st0 4)) 0 4 1))
+         (s-neg (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "-2 / -1"))) st0 4)) 0 4 1))
+         (s-neg2 (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "-3 / -1"))) st0 4)) 0 4 1))
+         (s-rev (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "3 / 1"))) st0 4)) 0 4 1))
+         (s-se (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "span 2 / 4"))) st0 4)) 0 4 1))
          (gt-tr (list (wgt/make-gridtrack 1 1000) (wgt/make-gridtrack 2 0)))
          (gt-neg-gap (wgt/grid-resolve-tracks-ext gt-tr 400 -100 (list (cons nd0 st0)) st0))
          (gt-big (wgt/grid-resolve-tracks-ext gt-tr 65000 1000 (list (cons nd0 st0)) st0))
@@ -4260,12 +4264,12 @@
          (nd0 (lp/make-legacynode "div" (map) "" nil 1))
          (cw-lo (wgt/grid-resolve-tracks-ext nil 0 10 nil st0))
          (cw-hi (wgt/grid-resolve-tracks-ext nil 99999 10 nil st0))
-         (pl-sa (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "span 2 / auto")))
-                                          (cons nd0 (sty-vars-set st0 (map " __v19_gc" "4 / 5")))) st0 4)))
+         (pl-sa (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "span 2 / auto"))
+                                          (cons nd0 (sty-gc-set st0 "4 / 5"))) st0 4)))
          (s-sa (wgt/grid-slot pl-sa 0 4 1))
-         (s-ls (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "2 / span 2")))) st0 4)) 0 4 1))
-         (s-la (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "2 / auto")))) st0 4)) 0 4 1))
-         (s-eq (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" "2 / 2")))) st0 4)) 0 4 1)))
+         (s-ls (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "2 / span 2"))) st0 4)) 0 4 1))
+         (s-la (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "2 / auto"))) st0 4)) 0 4 1))
+         (s-eq (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 "2 / 2"))) st0 4)) 0 4 1)))
     (check (and (fx= (len df) 1) (not (cssc/cssdecl-important (car df))) (equal (cssc/cssdecl-val (car df)) "10px important")
                 (fx= (len ds) 1) (not (cssc/cssdecl-important (car ds))) (equal (cssc/cssdecl-val (car ds)) "4px important")
                 (fx= (cssc/css-color-rgba "rgb(50%x, 0, 0)") -1)
@@ -4359,7 +4363,7 @@
          (st0 (ws/root-style nil))
          (nd0 (lp/make-legacynode "div" (map) "" nil 1))
          (slot-of (lambda ((gc str)) -> (tuple i64 i64 i64)
-                    (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-vars-set st0 (map " __v19_gc" gc)))) st0 4)) 0 4 1)))
+                    (wgt/grid-slot (cdr (wgt/grid-plan (list (cons nd0 (sty-gc-set st0 gc))) st0 4)) 0 4 1)))
          (s-big (funcall slot-of "1 / 1000000"))
          (s-badnum (funcall slot-of "1 / 1000000x"))
          (s-negbig (funcall slot-of "-1000000 / 3"))
@@ -8274,6 +8278,193 @@
                    "js-jbc-op-mul-negzero-parity-seals" p)))
     p))
 
+;; Append boxes `bs[i..]` to `acc` as `(x,y,w,h,'text')` tuples.
+(def- w7-dump-boxes ((bs (vec wec/WebBox)) (i i64) (acc str)) -> str
+  (if (fx>= i (len bs)) acc
+    (let ((b (at bs i)))
+      (w7-dump-boxes bs (fx+ i 1)
+        (cat acc "(" (str (wec/webbox-x b)) "," (str (wec/webbox-y b)) "," (str (wec/webbox-w b)) "," (str (wec/webbox-h b)) ",'" (wec/webbox-text b) "')")))))
+
+;; Rendered box list of body HTML `h` in a `vw`-wide viewport, as `(x,y,w,h,'text')` tuples.
+(def- w7-boxes ((h str) (vw i64)) -> str
+  (w7-dump-boxes (wec/webpage-boxes (wec/web-render-page-nojs "https://t.local/" (cat "<!doctype html><body style='margin:0'>" h "</body>") "" (map) (map) "" vw 400
+                                     nil nil nil nil nil nil nil (lim/browser-default-limits) nil (map) nil 0 nil 1))
+    0 ""))
+
+;; Add `n` 1px-high left floats cycling through 16 widths (`many? = nil`: 105, 106, then steps of 5) or 4096 widths.
+(def- w7-add-floats ((fs (? bd18/FltState)) (i i64) (n i64) (many? bool)) -> (? bd18/FltState)
+  (if (fx>= i n) fs
+    (let* ((k (fxand i 15)) (w (cond (many? (fx+ 1000 (fxand i 4095))) ((fx= k 0) 105) (t (fx+ 101 (fx* k 5))))))
+      (w7-add-floats (bd18/v18-flt-add fs 0 w i (fx+ i 1) 1) (fx+ i 1) n many?))))
+
+;; Sum of the placement y of `n` identical 2px-high queries of width `pw` in a band of width `fw`.
+(def- w7-query-floats ((fs (? bd18/FltState)) (i i64) (n i64) (fw i64) (pw i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (w7-query-floats fs (fx+ i 1) n fw pw (fx+ acc (cdr (bd18/v18-flt-band-h fs 0 2 0 fw pw))))))
+
+;; Brute-force profile update over rows `[y, y1)`: raise the left edge (`side = 1`) or lower the right edge to `x`.
+(def- w7-bf-add ((v !i64-vec) (y i64) (y1 i64) (x i64) (side i64)) -> !i64-vec
+  (if (fx>= y y1) v
+    (let ((c (i64-vec-ref v y)))
+      (w7-bf-add (if (if (fx= side 1) (fx> x c) (fx< x c)) (i64-vec-set v y x) v) (fx+ y 1) y1 x side))))
+
+;; Brute-force free width of a 200px band over rows `[k, e)` between left and right profiles.
+(def- w7-bf-free ((l &i64-vec) (r &i64-vec) (k i64) (e i64) (le i64) (re i64)) -> i64
+  (if (or (fx>= k 64) (fx>= k e)) (fx- re le)
+    (let ((a (i64-vec-ref l k)) (b (i64-vec-ref r k))) (w7-bf-free l r (fx+ k 1) e (if (fx> a le) a le) (if (fx< b re) b re)))))
+
+;; Brute-force first row `>= y` where a box of height `h` and width `pw` fits a 200px band between both profiles.
+(def- w7-bf-fit ((l &i64-vec) (r &i64-vec) (y i64) (h i64) (pw i64)) -> i64
+  (if (fx>= y 64) y
+    (let ((w (w7-bf-free l r y (fx+ y h) 0 200))) (if (or (fx<= pw w) (fx= w 200)) y (w7-bf-fit l r (fx+ y 1) h pw)))))
+
+;; Differential fuzz of the float index against the brute-force profiles; returns `(next-seed . mismatches)` after 20 floats.
+(def- w7-fuzz-floats ((sd i64) (fs (? bd18/FltState)) (l !i64-vec) (r !i64-vec) (k i64) (bad i64)) -> (pair i64 i64)
+  (if (fx>= k 20) (cons sd bad)
+    (let* ((s1 (fxand (fx+ (fx* sd 1103515245) 12345) 2147483647)) (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (side (fx+ 1 (fxand (fxshr s1 8) 1))) (y0 (fxand (fxshr s1 10) 31)) (y1 (fx+ y0 (fx+ 1 (fxand (fxshr s1 15) 15))))
+           (w (fx+ 10 (fxand (fxshr s1 20) 127))) (left? (fx= side 1))
+           (fs1 (bd18/v18-flt-add fs (if left? 0 (fx- 200 w)) (if left? w 200) y0 y1 side))
+           ((l1 !i64-vec) (if left? (w7-bf-add l y0 y1 w 1) l)) ((r1 !i64-vec) (if left? r (w7-bf-add r y0 y1 (fx- 200 w) 2)))
+           (qy (fxand (fxshr s2 8) 31)) (qh (fx+ 1 (fxand (fxshr s2 13) 15))) (pw (fx+ 10 (fxmod (fxshr s2 18) 190)))
+           (ok (fx= (cdr (bd18/v18-flt-band-h fs1 qy qh 0 200 pw)) (w7-bf-fit l1 r1 qy qh pw))))
+      (w7-fuzz-floats s2 fs1 l1 r1 (fx+ k 1) (if ok bad (fx+ bad 1))))))
+
+;; Total mismatches over `n` fuzz trials.
+(def- w7-fuzz-trials ((n i64) (sd i64) (bad i64)) -> i64
+  (if (fx<= n 0) bad
+    (let ((r (w7-fuzz-floats sd nil (i64-vec-make 64 0) (i64-vec-make 64 200) 0 0))) (w7-fuzz-trials (fx- n 1) (car r) (fx+ bad (cdr r))))))
+
+;; Wave 7: float bands, BFC and inline-block placement beside stepped floats, individual transform `inherit`, bidi override
+;; runs and the string-key style accessors.
+(def- test-w7-floats-bfc-transforms ((p0 i64)) -> i64 !io
+  (let* ((step "<div style='float:left;width:20px;height:10px'></div><div style='float:left;clear:left;width:120px;height:60px;background:blue'></div>")
+         (fl "<div style='float:left;width:100px;height:20px;background:red'></div>") (fr "<div style='float:right;width:100px;height:20px;background:red'></div>")
+         (ib "<span style='display:inline-block;width:90px;height:40px;background:lime'></span>")
+         (at-end? (lambda ((want str) (got str)) -> bool (let ((k (fx- (len got) (len want)))) (and (fx>= k 0) (string-eq-at got k want)))))
+         (p (check (and (funcall at-end? "(0,70,90,40,'')" (w7-boxes (cat step ib) 200))
+                        (funcall at-end? "(100,0,90,40,'')(0,40,90,40,'')(90,40,90,40,'')" (w7-boxes (cat fl ib ib ib) 200)))
+                   "w7-inline-block-lines-clear-stepped-floats" p0))
+         (p (check (and (funcall at-end? "(0,70,90,40,'')"
+                          (w7-boxes (cat step "<div style='overflow:hidden;width:90px;height:40px;max-height:max-content;background:lime'><div style='height:50px'></div></div>") 200))
+                        (funcall at-end? "(0,0,100,40,'')" (w7-boxes (cat fr "<div style='overflow:hidden;width:50%;height:40px;background:lime'></div>") 200))
+                        (funcall at-end? "(0,0,80,40,'')" (w7-boxes (cat fr "<div style='overflow:hidden;width:150px;max-width:80px;height:40px;background:lime'></div>") 200)))
+                   "w7-bfc-used-size-beside-floats" p))
+         (kid (lambda ((pr str) (v str)) -> str
+                (w7-boxes (cat "<div style='" pr ":" v "'><div style='" pr ":inherit;width:30px;height:10px;background:lime'></div></div>") 200)))
+         (same (lambda ((pr str) (v str)) -> bool
+                 (equal (funcall kid pr v) (w7-boxes (cat "<div style='" pr ":" v "'><div style='" pr ":" v ";width:30px;height:10px;background:lime'></div></div>") 200))))
+         (p (check (and (equal (funcall kid "translate" "20px") "(40,0,30,10,'')") (funcall same "translate" "20px") (funcall same "scale" "2") (funcall same "rotate" "90deg"))
+                   "w7-individual-transform-inherit" p))
+         (bd (w7-boxes "<p>AA <span style='unicode-bidi:bidi-override;direction:rtl'>ABC</span> XYZ</p>" 400))
+         (p (check (and (fx> (string-find bd "'CBA'" 0) (string-find bd "'AA '" 0)) (fx> (string-find bd "' XYZ'" 0) (string-find bd "'CBA'" 0))) "w7-bidi-override-run-order" p))
+         (sk (ws/sp4 (ws/sp (ws/sp (ws/root-style nil) "bbox" 1) "h" 64) "m" 1 2 3 4))
+         (p (check (and (fx= (ws/sg0 sk "bbox") 1) (fx= (ws/sg1 sk "h") 64) (fx= (ws/sg0 sk "mt") 1) (fx= (ws/sg0 sk "ml") 4) (fx= (ws/sg1 sk "w") -1))
+                   "w7-string-key-style-accessors" p))
+         (bad (w7-fuzz-trials 1000 42 0))
+         (p (check (fx= bad 0) "w7-float-index-differential-20k" p))
+         ;; Every query lands below all floats, so a search that visits each float costs n^2 steps (over 4 * 10^9 here). The tall right
+         ;; float beside them (a sidebar) must not make each later add rebuild the tables of the rows above it.
+         (n 65536) (t0 (sys-time-ns)) (bar (bd18/v18-flt-add nil 900000 1000000 0 (fx* n 2) 2))
+         (s16 (w7-query-floats (w7-add-floats bar 0 n nil) 0 n 200 95 0)) (s4k (w7-query-floats (w7-add-floats bar 0 n t) 0 n 6000 5001 0))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (check (and (fx= s16 (fx* n n)) (fx= s4k (fx* n n)) (< ms 15000)) (cat "w7-float-index-subquadratic-ms=" (str ms)) p)))
+
+;; Page for body HTML `h` in a 200x100 viewport with a zero-margin body.
+(def- w7-page ((h str)) -> wec/WebPage
+  (wec/web-render-page-nojs "https://t.local/" (cat "<!doctype html><body style='margin:0'>" h "</body>") "" (map) (map) "" 200 100
+    nil nil nil nil nil nil nil (lim/browser-default-limits) nil (map) nil 0 nil 1))
+
+;; True when CSS pixel `(x, y)` of body HTML `h` paints green (`#008000`) at 1x.
+(def- w7-green? ((h str) (x i64) (y i64)) -> bool
+  (let* (((fb !u8-vec) (u8-vec-make 80000 255)) ((out !u8-vec) (wec/web-paint-page! fb 200 100 16 0 (w7-page h) nil nil nil nil nil nil)) (o (fxshl (fx+ (fx* y 200) x) 2)))
+    (and (fx= (u8-vec-ref out o) 0) (fx= (u8-vec-ref out (fx+ o 1)) 128) (fx= (u8-vec-ref out (fx+ o 2)) 0))))
+
+;; Wave 7: a float paints above the backgrounds around it whatever contains it, below positioned boxes, and stays inert on flex items;
+;; every block formatting context encloses its floats; `bidi-override` never leaks out of large fonts.
+(def- test-w7-float-paint-and-bfc ((p0 i64)) -> i64 !io
+  (let* ((fl "<div style='float:left;width:50px;height:30px;background:green'></div>")
+         (in (lambda ((st str)) -> bool (w7-green? (cat "<div style='" st ";width:150px;height:60px;background:red'>" fl "</div>") 20 10)))
+         (p (check (and (funcall in "position:static") (funcall in "position:relative") (funcall in "position:absolute") (funcall in "position:fixed;top:0;left:0") (funcall in "position:relative;z-index:1")
+                        (funcall in "float:left") (funcall in "opacity:.999;overflow:hidden") (funcall in "display:flow-root")
+                        (w7-green? (cat "<div style='float:left;width:180px;height:60px;background:red'><div style='float:left;width:100px;height:50px;background:blue'>" fl "</div></div>") 20 10)
+                        (w7-green? (cat fl "<div style='height:60px;background:red'></div>") 20 10)
+                        (w7-green? (cat "<div style='position:absolute;top:0;left:0;width:40px;height:20px;background:green'></div><div style='float:left;width:50px;height:30px;background:red'></div>") 20 10)
+                        (not (w7-green? (cat fl "<div style='position:absolute;top:0;left:0;width:40px;height:20px;background:red'></div>") 20 10)))
+                   "w7-float-paint-order-by-container" p0))
+         (tail (lambda ((want str) (h str)) -> bool (let* ((got (w7-boxes h 200)) (k (fx- (len got) (len want)))) (and (fx>= k 0) (string-eq-at got k want)))))
+         (side "<div style='float:left;width:80px;height:50px;background:blue'></div>") (g "height:40px;background:green")
+         (p (check (and (funcall tail "(90,0,110,40,'')" (cat side "<div style='overflow:hidden;margin-left:90px;" g "'></div>"))
+                        (funcall tail "(80,0,120,40,'')" (cat side "<div style='overflow:hidden;margin-left:20px;" g "'></div>"))
+                        (funcall tail "(0,0,110,40,'')" (cat "<div style='float:right;width:80px;height:50px'></div><div style='overflow:hidden;margin-right:90px;" g "'></div>"))
+                        (funcall tail "(0,50,100,40,'')" (cat "<div style='width:100px'><div style='float:right;width:50px;height:50px'></div><div style='margin-right:50px'><div style='overflow:hidden;width:100px;" g "'></div></div></div>"))
+                        (fx>= (string-find (w7-boxes (cat side "<table style='background:green'><tr><td><div style='width:150px'>x</div></td></tr></table>") 200) "(0,50," 0) 0))
+                   "w7-bfc-margins-and-tables-beside-floats" p))
+         (kid "<div style='float:left;width:20px;height:30px'></div>")
+         (p (check (and (funcall tail "(0,0,200,30,'')" (cat "<div style='overflow:hidden;background:green'><div>" kid "</div></div>"))
+                        (funcall tail "(0,0,200,30,'')" (cat "<div style='overflow:hidden;background:green'>" kid "<p style='margin:0;height:5px'></p></div>"))
+                        (funcall tail "(0,0,200,30,'')" (cat "<div style='columns:2;background:green'>" kid "</div>"))
+                        (funcall tail "(0,0,200,30,'')" (cat "<div style='display:grid'><div style='background:green'>" kid "</div></div>"))
+                        (funcall tail "(0,0,200,0,'')" (cat "<div style='background:green'>" kid "</div>")))
+                   "w7-bfc-encloses-nested-floats" p))
+         (bd (lambda ((px str)) -> str (w7-boxes (cat "<div style='font-size:" px "px'>ab&#1513; <span style='unicode-bidi:bidi-override;direction:rtl'>XYZ</span></div>") 4000)))
+         (p (check (and (fx>= (string-find (funcall bd "31") "'ab" 0) 0) (fx>= (string-find (funcall bd "32") "'ab" 0) 0) (fx>= (string-find (funcall bd "64") "'ab" 0) 0) (fx>= (string-find (funcall bd "92") "'ab" 0) 0)
+                        (fx>= (string-find (funcall bd "32") "'ZYX'" 0) 0) (fx>= (string-find (funcall bd "92") "'ZYX'" 0) 0))
+                   "w7-bidi-override-independent-of-font-size" p)))
+    (check (and (equal (w7-boxes "<table style='contain:size;background:green;width:200px'><tr><td>x</td></tr></table>" 200) "(0,0,200,36,'')(10,6,8,24,'x')")
+                (equal (w7-boxes "<div style='contain:size;width:60px;background:green'>x</div>" 200) "(0,0,60,0,'')(0,0,8,24,'x')"))
+      "w7-size-containment-skips-tables" p)))
+
+;; Page of `n` blocks of paired left and right floats whose free width never fits a box, then `8 n` line queries beside them.
+(def- w7-stairs-html ((n i64)) -> str
+  (let* ((lefts (w7-stairs-go 135 ""))
+         (one (cat "<div style='float:right;clear:both;width:50px;height:136px'></div>" lefts "<div style='float:right;clear:right;width:165px;height:120px'></div>")))
+    (cat "<div style='width:200px'>" (w7-rep one n (strbuf-new 4096)) (w7-rep "<div style='height:0'>XXXXX</div>" (fx* 8 n) (strbuf-new 4096)) "</div>")))
+(def- w7-stairs-go ((w i64) (acc str)) -> str
+  (if (fx< w 105) acc (w7-stairs-go (fx- w 2) (cat acc "<div style='float:left;clear:left;height:8px;width:" (str w) "px'></div>"))))
+(def- w7-rep ((s str) (n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (w7-rep s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Wave 7: float widths, floats on the current line, order inside bidi isolates, and paint and hit order of floats against inline content.
+(def- test-w7-float-lines-and-isolates ((p0 i64)) -> i64 !io
+  (let* ((at0? (lambda ((want str) (h str)) -> bool (fx>= (string-find (w7-boxes h 800) want 0) 0)))
+         (p (check (and (funcall at0? "(0,0,86,24,'Hey there!')" "<div style='float:left;max-width:60%'>Hey there!</div>")
+                        (funcall at0? "(0,0,200,24,'')" "<div style='width:400px'><div style='float:left;width:300px;max-width:50%;background:red'>x</div></div>")
+                        (funcall at0? "(0,0,300,24,'')" "<div style='width:600px'><div style='float:left;width:300px;max-width:50%;background:red'>x</div></div>"))
+                   "w7-float-percent-limits-resolve-once" p0))
+         (p (check (and (funcall at0? "(783,0,17,24,'$1')" "<div>Apples <span style='float:right'>$1</span></div><div>Pears</div>") (funcall at0? "(0,24,44,24,'Pears')" "<div>Apples <span style='float:right'>$1</span></div><div>Pears</div>")
+                        (funcall at0? "(17,0,26,24,'abc')" "abc <span style='float:left'>LL</span>")
+                        (funcall at0? "(51,0,122,24,'Paragraph text')" "<div style='float:left'><button>OK</button></div>Paragraph text")
+                        (funcall at0? "(66,16," "<div style='float:left'><a style='display:inline-block;padding:10px 20px'>Buy</a></div><p>Only</p>")
+                        (funcall at0? "(0,60,200,64,'')" "<div style='width:200px'><div style='float:right;width:180px;height:60px'></div><div style='display:flex;padding:20px;background:red'>X</div></div>")
+                        (funcall at0? "(0,25,8,24,'X')" "<div style='height:40px'></div><div style='margin-bottom:-15px'></div><div>X</div>"))
+                   "w7-floats-share-the-current-line" p))
+         (ord? (lambda ((a str) (b str) (h str)) -> bool
+                 (let* ((bs (wec/webpage-boxes (w7-page h))) (x (lambda ((t0 str)) -> i64 (w7-text-x bs 0 t0)))) (and (fx>= (funcall x a) 0) (fx< (funcall x a) (funcall x b))))))
+         (p (check (and (funcall ord? "12" "34" "<div dir=rtl><span style='direction:ltr;unicode-bidi:isolate'><b>12</b> 34</span></div>") (funcall ord? "408" "123" "<div dir=rtl>&#1488; <bdi dir=ltr><b>408</b> 123</bdi></div>")
+                        (funcall ord? "gh" "ab" "<div dir=rtl><bdi>ab</bdi> <bdi>gh</bdi></div>")
+                        (funcall at0? "'ABC'" "<div style='direction:rtl;text-overflow:ellipsis'>ABC</div>") (funcall at0? "'ABCDEFGHIJK'" "<div style='width:40px;unicode-bidi:plaintext'>ABCDEFGHIJK</div>"))
+                   "w7-bidi-isolates-and-packed-line-bits" p))
+         (lk "<div style='width:200px'><div style='float:right;width:100px;height:40px;background:red'></div><div style='width:100px;white-space:nowrap'><a href='https://ok.example/'>AAAAABBBBBCCCCCDDDDD</a></div></div>")
+         (p (check (and (w7-green? "<div style='float:left;width:100px;height:50px;background:red'></div><div style='display:inline-block;margin-left:-50px;width:100px;height:50px;background:green'></div>" 70 10)
+                        (fx>= (string-find (wec/web-click-info-json (w7-page lk) 130 12) "ok.example" 0) 0)
+                        (w7-green? "<div style='width:50px;height:50px;background:green;backface-visibility:hidden;transform:rotateX(180deg) rotateX(120deg) rotateX(60deg)'></div>" 25 25)
+                        (not (w7-green? "<div style='width:50px;height:50px;background:green;backface-visibility:hidden;transform:rotateX(180deg)'></div>" 25 25))
+                        (funcall at0? "(0,0,50,20,'')" "<div style='width:50px;height:20px;background:green;rotate:bogus 90deg'></div>") (funcall at0? "(0,0,50,0,'')" "<div style='width:50px;background:green;contain:size;contain:bogus'>x</div>")
+                        (fx>= (string-find (wec/web-find-text-json (w7-page "<div style='background:red;background-clip:padding-box;height:20px'></div>") "1") "\"count\":0" 0) 0))
+                   "w7-inline-content-over-floats-and-invalid-values" p))
+         (st (ws/sp (ws/sp (ws/sp (ws/root-style nil) "list" 3) "pre" 1) "upper" 1))
+         (p (check (and (fx= (ws/sty-list-ty st) 3) (fx= (ws/sg0 st "pre") 1) (fx= (ws/sg0 st "upper") 1) (fx= (ws/sg0 st "nw") 1)) "w7-string-key-aliases" p))
+         (h (w7-stairs-html 256)) (t0 (sys-time-ns)) (nb (len (wec/webpage-boxes (w7-page h)))) (ms (/ (- (sys-time-ns) t0) 1000000)))
+    ;; Each query meets thousands of rows that fit alone but not together; the pages before the fix took over a second here and grew fourfold per doubling.
+    (check (and (fx= nb 2048) (< ms 8000)) (cat "w7-two-sided-stairs-subquadratic-ms=" (str ms)) p)))
+
+;; Left edge of the first box whose trimmed text is `t0`, or `-1`.
+(def- w7-text-x ((bs (vec wec/WebBox)) (i i64) (t0 str)) -> i64
+  (cond
+    ((fx>= i (len bs)) -1)
+    ((equal (ws/trim (wec/webbox-text (at bs i))) t0)
+     (wec/webbox-x (at bs i)))
+    (t (w7-text-x bs (fx+ i 1) t0))))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -8297,7 +8488,8 @@
          (p21 (test-v9-media-forms-find-hardening p20))
          (p22 (test-v13-r218d-seals (test-v12-r218b-seals (test-v12-audit-regressions p21))))
          (p23 (test-css-sel-grid-fx-canvas-seals (test-js-num-math-parse-seals (test-cors-cache-chunk-rx-session-seals (test-quirks-paint-budget-patch-seals (test-paint-glyph-rich-bridge-seals (test-aml-dom-grid-audio-seals (test-es6-for-of-and-forged-struct-seals (test-linear-vec-and-a11y-o1-stack-seals (test-js-media-dos-and-wasm-stack-seals (test-deep-wasm-stack-and-i61-seals (test-css-nest-url-mq4-grid-seals (test-webkit-parity-swarm (test-r730-browser-seals (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))))))))))))))
-         (p24 (test-js-noncallable-and-jbc-negzero-seals (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23))))))))))))))))))))))))
-    (if (< p24 0)
+         (p24 (test-js-noncallable-and-jbc-negzero-seals (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))))))))))))))))
+         (p25 (test-w7-float-lines-and-isolates (test-w7-float-paint-and-bfc (test-w7-floats-bfc-transforms p24)))))
+    (if (< p25 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p24) "/" (str p24) " regression checks PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_regress: " (str p25) "/" (str p25) " regression checks PASSED\n")) 0))))

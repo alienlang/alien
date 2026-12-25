@@ -27,66 +27,66 @@
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
 
   ;; Monomorphic borrowed i64-vec element read keeping Wasm32 -O1 compact without rt_wasm_chk_int.
-  (def mr ((m &i64-vec) (i i64)) -> i64 (i64-vec-ref m i))
+  (def- mr ((m &i64-vec) (i i64)) -> i64 (i64-vec-ref m i))
   ;; Out-of-line node kind reader (bits 0..3 of word 0; inlines at -O2, stays compact at Wasm32 -O1).
-  (def nd-kind-f ((m &i64-vec) (id i64)) -> i64 (fxand (mr m id) 15))
+  (def- nd-kind-f ((m &i64-vec) (id i64)) -> i64 (fxand (mr m id) 15))
   ;; Out-of-line node namespace reader (bits 4..5 of word 0).
-  (def nd-ns-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 4) 3))
+  (def- nd-ns-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 4) 3))
   ;; Out-of-line node tag id reader (bits 10..30 of word 0).
-  (def nd-tag-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 10) 2097151))
+  (def- nd-tag-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 10) 2097151))
   ;; Out-of-line node document-order index reader (bits 31..55 of word 0).
-  (def nd-idx-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 31) 33554431))
+  (def- nd-idx-f ((m &i64-vec) (id i64)) -> i64 (fxand (fxshr (mr m id) 31) 33554431))
   ;; Out-of-line packed low-26-bit field reader (`parent` at id+2 or `x` at id+5).
-  (def nd-get-lo ((m &i64-vec) (i i64)) -> i64 (fx- (fxand (mr m i) 67108863) 1))
+  (def- nd-get-lo ((m &i64-vec) (i i64)) -> i64 (fx- (fxand (mr m i) 67108863) 1))
   ;; Out-of-line packed high-bit field reader (`prev` at id+2 or `y` at id+5).
-  (def nd-get-hi ((m &i64-vec) (i i64)) -> i64 (fx- (fxshr (mr m i) 26) 1))
+  (def- nd-get-hi ((m &i64-vec) (i i64)) -> i64 (fx- (fxshr (mr m i) 26) 1))
   ;; Out-of-line packed low-26-bit field writer (`parent` at id+2 or `x` at id+5).
-  (def nd-set-lo ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (def- nd-set-lo ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (let ((w (mr m i))) (put m i (fxor (fxand w -67108864) (fx+ v 1)))))
   ;; Out-of-line packed high-bit field writer (`prev` at id+2 or `y` at id+5).
-  (def nd-set-hi ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (def- nd-set-hi ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (let ((w (mr m i))) (put m i (fxor (fxand w 67108863) (fxshl (fx+ v 1) 26)))))
   ;; Out-of-line document-order index writer (`idx` in bits 31..55 of word 0).
-  (def nd-set-idx ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
+  (def- nd-set-idx ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
     (let ((w (mr m id))) (put m id (fxor (fxand w -72057591890444289) (fxshl v 31)))))
   ;; Out-of-line element child-count writer (`nelem` in bits 0..25 of word 1).
-  (def nd-set-nelem ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
+  (def- nd-set-nelem ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
     (let* ((i (fx+ id 1)) (w (mr m i))) (put m i (fxor (fxand w -67108864) v))))
   ;; Out-of-line element sibling-position writer (`esib` in bits 26+ of word 1).
-  (def nd-set-esib ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
+  (def- nd-set-esib ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
     (let* ((i (fx+ id 1)) (w (mr m i))) (put m i (fxor (fxand w 67108863) (fxshl v 26)))))
   ;; Out-of-line HTML element test helper.
-  (def html-elem-f ((m &i64-vec) (node i64)) -> bool (fx= (fxand (mr m node) 63) 1))
+  (def- html-elem-f ((m &i64-vec) (node i64)) -> bool (fx= (fxand (mr m node) 63) 1))
   ;; Out-of-line HTML element tag match helper.
-  (def is-tag-f ((m &i64-vec) (node i64) (t0 i64)) -> bool
+  (def- is-tag-f ((m &i64-vec) (node i64) (t0 i64)) -> bool
     (let ((w (mr m node))) (and (fx= (fxand w 63) 1) (fx= (fxand (fxshr w 10) 2097151) t0))))
   ;; Out-of-line open-element refcount test for tag `t0`.
-  (def tag-open-f ((m &i64-vec) (t0 i64)) -> bool
+  (def- tag-open-f ((m &i64-vec) (t0 i64)) -> bool
     (and (fx>= t0 0) (fx>= (mr m (fx+ 1088 (fx+ (fxand t0 511) (fxand (fxshr (fx- 255 t0) 60) 256)))) 0)))
   ;; Out-of-line attribute name-source index reader.
-  (def attr-nsrc-f ((m &i64-vec) (r i64)) -> i64 (let ((w (mr m r))) (if (fx< w 0) -1 (fx- (fxand w 268435455) 1))))
+  (def- attr-nsrc-f ((m &i64-vec) (r i64)) -> i64 (let ((w (mr m r))) (if (fx< w 0) -1 (fx- (fxand w 268435455) 1))))
   ;; Out-of-line attribute value-source index reader.
-  (def attr-vsrc-f ((m &i64-vec) (r i64)) -> i64 (let ((w (mr m r))) (if (fx< w 0) -1 (fx- (fxshr w 28) 1))))
+  (def- attr-vsrc-f ((m &i64-vec) (r i64)) -> i64 (let ((w (mr m r))) (if (fx< w 0) -1 (fx- (fxshr w 28) 1))))
   ;; Out-of-line low 28-bit span reader (`na`, `va`, `text1-a`).
-  (def attr-lo-f ((m &i64-vec) (i i64)) -> i64 (fxand (mr m i) 268435455))
+  (def- attr-lo-f ((m &i64-vec) (i i64)) -> i64 (fxand (mr m i) 268435455))
   ;; Out-of-line high 28-bit span reader (`nb`, `vb`, `text1-b`).
-  (def attr-hi-f ((m &i64-vec) (i i64)) -> i64 (fxshr (mr m i) 28))
+  (def- attr-hi-f ((m &i64-vec) (i i64)) -> i64 (fxshr (mr m i) 28))
   ;; Out-of-line packed `(ns, vs)` attribute source word builder.
-  (def attr-pack-src-f ((ns i64) (vs i64)) -> i64
+  (def- attr-pack-src-f ((ns i64) (vs i64)) -> i64
     (if (and (fx< ns 0) (fx< vs 0)) -1 (fxor (fx+ ns 1) (fxshl (fx+ vs 1) 28))))
 
   ;; Compact O(1)-fast-path + O(log32 N) persistent string pool (replaces pvec internally so cold Wasm32 builds drop 3.7 KB pvec runtime).
   (struct StrArr (n i64) (v0 str) (v1 str) (v2 str) (rest (map i64 str)))
   ;; Empty StrArr sentinel.
-  (def strarr-empty () -> StrArr (make-strarr 0 "" "" "" (make-map)))
+  (def- strarr-empty () -> StrArr (make-strarr 0 "" "" "" (make-map)))
   ;; Number of strings stored in StrArr `a`.
-  (def strarr-len ((a StrArr)) -> i64 (strarr-n a))
+  (def- strarr-len ((a StrArr)) -> i64 (strarr-n a))
   ;; O(1) indexed read of string `i` in StrArr `a` (direct field load for `0..2`, HAMT lookup for `>= 3`).
-  (def strarr-ref ((a StrArr) (i i64)) -> str
+  (def- strarr-ref ((a StrArr) (i i64)) -> str
     (cond ((fx= i 0) (strarr-v0 a)) ((fx= i 1) (strarr-v1 a)) ((fx= i 2) (strarr-v2 a))
           (t (get-or (strarr-rest a) i ""))))
   ;; Persistent O(1) / O(log32 N) append of string `v` onto StrArr `a`.
-  (def strarr-push ((a StrArr) (v str)) -> StrArr
+  (def- strarr-push ((a StrArr) (v str)) -> StrArr
     (let ((n (strarr-n a)))
       (cond ((fx= n 0) (make-strarr 1 v "" "" (strarr-rest a)))
             ((fx= n 1) (make-strarr 2 (strarr-v0 a) v "" (strarr-rest a)))
@@ -95,11 +95,11 @@
   ;; Convert StrArr `a` to `(pvec str)` for external compatibility accessors (dead-code-shaken when unused).
   (def- strarr->pvec-go ((a StrArr) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
     (if (fx>= i n) acc (strarr->pvec-go a (fx+ i 1) n (pvec-push acc (strarr-ref a i)))))
-  (def strarr->pvec ((a StrArr)) -> (pvec str) (strarr->pvec-go a 0 (strarr-n a) (pvec-empty)))
+  (def- strarr->pvec ((a StrArr)) -> (pvec str) (strarr->pvec-go a 0 (strarr-n a) (pvec-empty)))
   ;; Convert `(pvec str)` `pv` to StrArr for external compatibility wrappers (dead-code-shaken when unused).
   (def- pvec->strarr-go ((pv (pvec str)) (i i64) (n i64) (acc StrArr)) -> StrArr
     (if (fx>= i n) acc (pvec->strarr-go pv (fx+ i 1) n (strarr-push acc (pvec-ref pv i)))))
-  (def pvec->strarr ((pv (pvec str))) -> StrArr (pvec->strarr-go pv 0 (pvec-len pv) (strarr-empty)))
+  (def- pvec->strarr ((pv (pvec str))) -> StrArr (pvec->strarr-go pv 0 (pvec-len pv) (strarr-empty)))
 
   ;; Nominal bundle of document source string and interned string pool.
   (struct ParseSrc (s str) (strs StrArr))
@@ -144,7 +144,7 @@
         (go go names 0))))
 
   ;; Number of 6-word attribute records in a flat token attribute list.
-  (def acount ((xs (list i64))) -> i64 (fx/ (length xs) 6))
+  (def- acount ((xs (list i64))) -> i64 (fx/ (length xs) 6))
 
   ;; Expands to a register read, or to the constant base of the open-element stack or active formatting list.
   (defmacro reg (m name)
@@ -168,7 +168,7 @@
     `(nd-tag-f ,m ,id))
 
   ;; Out-of-line node tag id writer (`tag` in bits 10..30 of word 0; sets err 6 on overflow).
-  (def nd-set-tag ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
+  (def- nd-set-tag ((m !i64-vec) (id i64) (v i64)) -> !i64-vec
     (if (or (fx< v 0) (fx>= v 2097152)) (set-reg m err 6)
       (let ((w (mr m id))) (put m id (fxor (fxand w -2147482625) (fxshl v 10))))))
 
@@ -244,7 +244,7 @@
 
   ;; Out-of-line source index reader of a compact 4-word text node: idx bits hold src + 1; 0 there means the fast path's
   ;; entity pool (string 2) when header bit 128 is set, else the document source (-1).
-  (def text1-src-f ((m &i64-vec) (n i64)) -> i64
+  (def- text1-src-f ((m &i64-vec) (n i64)) -> i64
     (let* ((w (mr m n)) (k (fxand (fxshr w 31) 33554431)))
       (cond ((fx> k 0) (fx- k 1)) ((fx= (fxand w 128) 128) 2) (t -1))))
   ;; Expands to the source index of a compact 4-word single-piece text node.
@@ -261,7 +261,7 @@
 
   ;; Base of every node record's first word (-2^59, with 56 payload bits 0..55: kind/ns/flags[0..9], tag[10..30], idx[31..55]).
   ;; All node headers lie in [-2^59, -7*2^56) while every non-header arena word is >= -2, guaranteeing exact handle validation.
-  (def node-magic () -> i64 -576460752303423488)
+  (def- node-magic () -> i64 -576460752303423488)
 
   ;; Offset of the trash record returned when an allocation fails (the parse then stops with an error).
   (def- trash () -> i64 48)
@@ -271,21 +271,21 @@
 
   ;; Requests reprocessing the current token through the tree construction dispatcher (13.2.6) in the (possibly new)
   ;; current insertion mode.
-  (def set-redo ((m !i64-vec)) -> !i64-vec
+  (def- set-redo ((m !i64-vec)) -> !i64-vec
     (i64-vec-set m (rg redo) -2))
 
   ;; Requests reprocessing the remainder [j, b) of a character token through the dispatcher.
-  (def redo-at ((m !i64-vec) (j i64)) -> !i64-vec
+  (def- redo-at ((m !i64-vec) (j i64)) -> !i64-vec
     (i64-vec-set (i64-vec-set m (rg redo) -2) (rg ra) j))
 
   ;; Requests processing the current token using the rules of mode without changing the insertion mode.
-  (def set-use ((m !i64-vec) (mode i64)) -> !i64-vec
+  (def- set-use ((m !i64-vec) (mode i64)) -> !i64-vec
     (i64-vec-set m (rg redo) (fx+ mode 1)))
 
   ;; Allocates a parser memory with n heap words (the caller's estimate; it regrows by doubling) under the given
   ;; limits: m[0..42] registers, m[48..55] trash, m[64..1087] fast-path class-bloom cache (slow-path AFL m[64..319]),
   ;; m[1088..1855] open-tag refcounts (count - 1; 256 exact known + 512 custom slots), and constant stack=1856.
-  (def mem-new ((n i64) (lim-depth i64) (lim-nodes i64) (lim-attrs i64) (lim-heap i64)) -> !i64-vec
+  (def- mem-new ((n i64) (lim-depth i64) (lim-nodes i64) (lim-attrs i64) (lim-heap i64)) -> !i64-vec
     (let* ((sc (fx+ lim-depth 8))
            (tms (fx+ 1856 sc))
            (tattr (fx+ tms sc))
@@ -323,7 +323,7 @@
 
   ;; Bump-allocates w words, storing the address in tmp0; doubles the vector (up to lim-heap) when full. On failure
   ;; it records error 3 and returns the trash record, which callers may freely write.
-  (def alloc ((m !i64-vec) (w i64)) -> !i64-vec
+  (def- alloc ((m !i64-vec) (w i64)) -> !i64-vec
     (let ((h (reg m heap)) (cap (i64-vec-len m)))
       (if (fx<= (fx+ h w) cap)
         (set-reg (set-reg m heap (fx+ h w)) tmp0 h)
@@ -342,7 +342,7 @@
       (set-reg (set-reg m2 heap (fx+ h w)) tmp0 h)))
 
   ;; Allocates an 8-word (64B) node record of kind/ns/tag, enforcing max-nodes and 21-bit tag bounds; the id is left in tmp0.
-  (def node-new ((m !i64-vec) (kind i64) (ns i64) (tag i64)) -> !i64-vec
+  (def- node-new ((m !i64-vec) (kind i64) (ns i64) (tag i64)) -> !i64-vec
     (let ((cnt (reg m nodes)))
       (cond
         ((or (fx< tag 0) (fx>= tag 2097152))
@@ -361,43 +361,43 @@
                (set-reg (set-reg m2 nodes (fx+ cnt 1)) tmp0 id))))))))
 
   ;; Allocates a 4-word text piece (src a b next) and leaves its address in tmp0.
-  (def text-ref-new ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- text-ref-new ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (alloc m 4))
            (p (reg m1 tmp0)))
       (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set m1 p src) (fx+ p 1) a) (fx+ p 2) b) (fx+ p 3) -1)))
 
   ;; Returns the string a reference denotes from a ParseSrc bundle.
-  (def ref-str-p ((ps ParseSrc) (src i64) (a i64) (b i64)) -> str
+  (def- ref-str-p ((ps ParseSrc) (src i64) (a i64) (b i64)) -> str
     (if (fx>= a b) ""
       (let ((x (ps-str ps src)))
         (if (and (fx>= src 0) (fx= a 0) (fx= b (len x))) x (sub x a b)))))
 
   ;; Returns the string a reference denotes (external wrapper for html5_sanitize).
   ;; Returns the substring described by a reference (O(1) direct lookup into s or strs).
-  (def ref-str ((s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> str
+  (def- ref-str ((s str) (strs (pvec str)) (src i64) (a i64) (b i64)) -> str
     (if (fx<= b a) "" (sub (if (fx< src 0) s (pvec-ref strs src)) a b)))
 
   ;; Byte length of a reference.
-  (def ref-len ((a i64) (b i64)) -> i64
+  (def- ref-len ((a i64) (b i64)) -> i64
     (if (fx> b a) (fx- b a) 0))
 
   ;; Out-of-line single-byte string reader deduplicating Wasm32 -O1 inline bounds checks on cold DOM helpers.
   (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
 
   ;; Returns byte k of a reference.
-  (def ref-byte ((ps ParseSrc) (src i64) (a i64) (k i64)) -> i64
+  (def- ref-byte ((ps ParseSrc) (src i64) (a i64) (k i64)) -> i64
     (b-at (ps-str ps src) (fx+ a k)))
 
   ;; True when a reference equals the literal w byte for byte.
-  (def ref-eq-lit? ((ps ParseSrc) (src i64) (a i64) (b i64) (w str)) -> bool
+  (def- ref-eq-lit? ((ps ParseSrc) (src i64) (a i64) (b i64) (w str)) -> bool
     (and (fx= (fx- b a) (len w)) (string-eq-at (ps-str ps src) a w)))
 
   ;; True when a reference equals lowercase literal w ignoring ASCII case.
-  (def ref-ci-eq-lit? ((ps ParseSrc) (src i64) (a i64) (b i64) (w str)) -> bool
+  (def- ref-ci-eq-lit? ((ps ParseSrc) (src i64) (a i64) (b i64) (w str)) -> bool
     (and (fx= (fx- b a) (len w)) (tok/tok-ci-at? (ps-str ps src) a b w)))
 
   ;; True when two references denote equal byte strings.
-  (def refs-equal? ((ps ParseSrc) (s1 i64) (a1 i64) (b1 i64) (s2 i64) (a2 i64) (b2 i64)) -> bool
+  (def- refs-equal? ((ps ParseSrc) (s1 i64) (a1 i64) (b1 i64) (s2 i64) (a2 i64) (b2 i64)) -> bool
     (and (fx= (fx- b1 a1) (fx- b2 a2))
          (bytes-eq-range (ps-str ps s1) a1 (ps-str ps s2) a2 (fx- b1 a1))))
 
@@ -406,18 +406,18 @@
     (or (fx<= k 0) (and (fx= (b-at x i) (b-at y j)) (bytes-eq-range x (fx+ i 1) y (fx+ j 1) (fx- k 1)))))
 
   ;; Finds the attribute named w among the cnt 3-word records at base of a frozen arena, returning its address or -1.
-  (def attr-find ((m &i64-vec) (ps ParseSrc) (base i64) (cnt i64) (w str)) -> i64
+  (def- attr-find ((m &i64-vec) (ps ParseSrc) (base i64) (cnt i64) (w str)) -> i64
     (cond
       ((fx<= cnt 0) -1)
       ((ref-eq-lit? ps (attr-nsrc m base) (attr-na m base) (attr-nb m base) w) base)
       (t (attr-find m ps (fx+ base 3) (fx- cnt 1) w))))
 
   ;; Returns the value of 3-word attribute record r of a frozen arena as a string.
-  (def attr-value-str ((m &i64-vec) (ps ParseSrc) (r i64)) -> str
+  (def- attr-value-str ((m &i64-vec) (ps ParseSrc) (r i64)) -> str
     (ref-str-p ps (attr-vsrc m r) (attr-va m r) (attr-vb m r)))
 
   ;; Returns the value of the current start-tag token attribute named w from the arena scratch region, or nil.
-  (def tattr-value ((m &i64-vec) (ps ParseSrc) (w str)) -> (? str)
+  (def- tattr-value ((m &i64-vec) (ps ParseSrc) (w str)) -> (? str)
     (let ((r (attr-find m ps (reg m tattr) (reg m tacnt) w))) (if (fx< r 0) nil (attr-value-str m ps r))))
 
   ;; True when x is present and equals lowercase v ignoring ASCII case (whole value, never a prefix).
@@ -430,7 +430,7 @@
     (or (val-is-ci? x "text/html") (val-is-ci? x "application/xhtml+xml")))
 
   ;; True when the current start-tag token attribute w has value equal to lowercase v ignoring ASCII case.
-  (def tattr-is-ci? ((m &i64-vec) (ps ParseSrc) (w str) (v str)) -> bool (val-is-ci? (tattr-value m ps w) v))
+  (def- tattr-is-ci? ((m &i64-vec) (ps ParseSrc) (w str) (v str)) -> bool (val-is-ci? (tattr-value m ps w) v))
 
   ;; True when the attribute name (ns na nb) is among the c 3-word records at p.
   (def- attr-has-ref? ((m &i64-vec) (ps ParseSrc) (p i64) (c i64) (ns i64) (na i64) (nb i64)) -> bool
@@ -439,9 +439,9 @@
              (attr-has-ref? m ps (fx+ p 3) (fx- c 1) ns na nb))))
 
   ;; True when attribute name (ns na nb), or name string w, is among the first cnt arena token attributes.
-  (def tattr-dup? ((m &i64-vec) (ps ParseSrc) (cnt i64) (ns i64) (na i64) (nb i64)) -> bool
+  (def- tattr-dup? ((m &i64-vec) (ps ParseSrc) (cnt i64) (ns i64) (na i64) (nb i64)) -> bool
     (attr-has-ref? m ps (reg m tattr) cnt ns na nb))
-  (def tattr-has-str? ((m &i64-vec) (ps ParseSrc) (cnt i64) (w str)) -> bool
+  (def- tattr-has-str? ((m &i64-vec) (ps ParseSrc) (cnt i64) (w str)) -> bool
     (fx>= (attr-find m ps (reg m tattr) cnt w) 0))
 
   ;; Inserts the names of the first cnt arena token attributes into duplicate-check map acc directly via ref-str.
@@ -451,12 +451,12 @@
         (put acc (ref-str s strs (attr-nsrc m p) (attr-na m p) (attr-nb m p)) t))))
 
   ;; Builds a duplicate-check map from the first cnt arena token attributes.
-  (def tattr-names-map ((m &i64-vec) (s str) (strs (pvec str)) (cnt i64) (acc (map str bool))) -> (map str bool)
+  (def- tattr-names-map ((m &i64-vec) (s str) (strs (pvec str)) (cnt i64) (acc (map str bool))) -> (map str bool)
     (let ((base (reg m tattr)))
       (tattr-map-pvec-loop m s strs base (fx+ base (fx* cnt 3)) acc)))
 
   ;; Writes flat 6-int attribute tuples from xs as packed 3-word records into the arena scratch region starting at offset p.
-  (def write-tattrs ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
+  (def- write-tattrs ((m !i64-vec) (p i64) (xs (list i64))) -> !i64-vec
     (if (null xs) m
       (let* ((a0 (ka xs)) (r1 (kd xs)) (a1 (ka r1)) (r2 (kd r1)) (a2 (ka r2)) (r3 (kd r2))
              (a3 (ka r3)) (r4 (kd r3)) (a4 (ka r4)) (r5 (kd r4)) (a5 (ka r5))
@@ -473,7 +473,7 @@
     `(is-tag-f ,m ,node ,t0))
 
   ;; True when an element of namespace ns and tag t0 is in the special category (13.2.4.2).
-  (def special-tag? ((ns i64) (t0 i64)) -> bool
+  (def- special-tag? ((ns i64) (t0 i64)) -> bool
     (cond ((fx= ns 0) (fx= (fxand (tg/html-tag-props-i64 t0) (tg/pbit special)) (tg/pbit special)))
           ((fx= ns 2) (or (fx= t0 (tg/tag mi)) (fx= t0 (tg/tag mo)) (fx= t0 (tg/tag mn)) (fx= t0 (tg/tag ms))
                           (fx= t0 (tg/tag mtext)) (fx= t0 (tg/tag annotation-xml))))
@@ -484,7 +484,7 @@
     (list 'special-tag? (list 'nd-ns m node) (list 'nd-tag m node)))
 
   ;; Out-of-line current open-element stack top reader.
-  (def stack-top-f ((m &i64-vec)) -> i64
+  (def- stack-top-f ((m &i64-vec)) -> i64
     (let ((sp (mr m (rg sp)))) (if (fx> sp 0) (mr m (fx+ 1855 sp)) 48)))
 
   ;; Expands to the current node (top of the stack of open elements), or the trash record 48 on an empty stack.
@@ -492,7 +492,7 @@
     `(stack-top-f ,m))
 
   ;; Returns stack entry i (0 is the bottom), or the trash record 48 when i is out of range.
-  (def stack-at-fn ((m &i64-vec) (i i64)) -> i64
+  (def- stack-at-fn ((m &i64-vec) (i i64)) -> i64
     (if (and (fx>= i 0) (fx< i (mr m (rg sp)))) (mr m (fx+ 1856 i)) 48))
 
   ;; Expands to stack entry i (0 is the bottom), or the trash record 48 when i is out of range.
@@ -504,7 +504,7 @@
     `(tag-open-f ,m ,t0))
 
   ;; Adjusts the open-element stack refcount slot for tag t0 by d (+1 on push, -1 on pop); -1 encodes count 0.
-  (def open-tag-adj ((m !i64-vec) (t0 i64) (d i64)) -> !i64-vec
+  (def- open-tag-adj ((m !i64-vec) (t0 i64) (d i64)) -> !i64-vec
     (if (fx< t0 0) m
       (let* ((s (fx+ 1088 (fx+ (fxand t0 511) (fxand (fxshr (fx- 255 t0) 60) 256))))
              (v (mr m s))
@@ -512,7 +512,7 @@
         (put m s nv))))
 
   ;; Pushes node onto the stack of open elements, recording error 2 instead past max-depth.
-  (def push-open ((m !i64-vec) (node i64)) -> !i64-vec
+  (def- push-open ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((sp (reg m sp)))
       (if (fx>= sp (reg m lim-depth)) (set-reg m err 2)
         (let* ((oc (nd-get m node z))
@@ -524,7 +524,7 @@
           (set-reg (nd-set m1 node z (fx+ oc 1)) sp (fx+ sp 1))))))
 
   ;; Pops the current node (no-op on an empty stack).
-  (def pop-open ((m !i64-vec)) -> !i64-vec
+  (def- pop-open ((m !i64-vec)) -> !i64-vec
     (let ((sp (reg m sp)))
       (if (fx<= sp 0) m
         (let* ((node (mr m (fx+ (reg m stack) (fx- sp 1))))
@@ -552,18 +552,18 @@
         (vec-shift-up (put m (fx+ base (fx+ j 1)) v) (fx- j 1) i base))))
 
   ;; Stack index of node searching from the top, or -1 (O(1) early exit when node is not open).
-  (def stack-idx ((m &i64-vec) (node i64)) -> i64
+  (def- stack-idx ((m &i64-vec) (node i64)) -> i64
     (if (or (fx< node 0) (fx<= (nd-get m node z) 0)) -1 (vec-find-rev m (reg m stack) node (fx- (reg m sp) 1))))
   ;; stack-idx, in-scope?, node-in-scope?, heading-in-scope? and tag-idx with the answer stored in res.
-  (def stack-index ((m !i64-vec) (node i64)) -> !i64-vec (let ((r (stack-idx m node))) (set-reg m res r)))
-  (def in-scope ((m !i64-vec) (t0 i64) (kind i64)) -> !i64-vec (let ((r (in-scope? m t0 kind))) (set-reg m res (if r 1 0))))
-  (def node-in-scope ((m !i64-vec) (target i64) (kind i64)) -> !i64-vec
+  (def- stack-index ((m !i64-vec) (node i64)) -> !i64-vec (let ((r (stack-idx m node))) (set-reg m res r)))
+  (def- in-scope ((m !i64-vec) (t0 i64) (kind i64)) -> !i64-vec (let ((r (in-scope? m t0 kind))) (set-reg m res (if r 1 0))))
+  (def- node-in-scope ((m !i64-vec) (target i64) (kind i64)) -> !i64-vec
     (let ((r (node-in-scope? m target kind))) (set-reg m res (if r 1 0))))
-  (def heading-in-scope ((m !i64-vec)) -> !i64-vec (let ((r (heading-in-scope? m))) (set-reg m res (if r 1 0))))
-  (def last-tag-index ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec (let ((r (tag-idx m t0 i))) (set-reg m res r)))
+  (def- heading-in-scope ((m !i64-vec)) -> !i64-vec (let ((r (heading-in-scope? m))) (set-reg m res (if r 1 0))))
+  (def- last-tag-index ((m !i64-vec) (t0 i64) (i i64)) -> !i64-vec (let ((r (tag-idx m t0 i))) (set-reg m res r)))
 
   ;; Removes node from the stack of open elements wherever it is.
-  (def remove-from-stack ((m !i64-vec) (node i64)) -> !i64-vec
+  (def- remove-from-stack ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((i (stack-idx m node)))
       (if (fx< i 0) m
         (let* ((sp (reg m sp)) (oc (nd-get m node z)) (tg (nd-tag m node)) (base (reg m stack))
@@ -571,7 +571,7 @@
           (set-reg (nd-set m1 node z (if (fx> oc 0) (fx- oc 1) 0)) sp (fx- sp 1))))))
 
   ;; Inserts node at stack index i (entries at and above i move up), honoring max-depth.
-  (def stack-insert-at ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
+  (def- stack-insert-at ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
     (let ((sp (reg m sp)))
       (if (fx>= sp (reg m lim-depth)) (set-reg m err 2)
         (let* ((base (reg m stack)) (oc (nd-get m node z)) (tg (nd-tag m node))
@@ -580,7 +580,7 @@
           (set-reg (nd-set m2 node z (fx+ oc 1)) sp (fx+ sp 1))))))
 
   ;; Replaces stack entry i with node.
-  (def stack-replace ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
+  (def- stack-replace ((m !i64-vec) (i i64) (node i64)) -> !i64-vec
     (let* ((base (reg m stack)) (old (mr m (fx+ base i))) (oc (nd-get m old z))
            (otg (nd-tag m old)) (ntg (nd-tag m node))
            ((m1 !i64-vec) (open-tag-adj (open-tag-adj (nd-set m old z (if (fx> oc 0) (fx- oc 1) 0)) otg -1) ntg 1))
@@ -588,20 +588,20 @@
       (nd-set (put m1 (fx+ base i) node) node z (fx+ nc 1))))
 
   ;; Out-of-line active formatting entry reader (`-1` is a marker).
-  (def afl-at-f ((m &i64-vec) (i i64)) -> i64 (mr m (fx+ 64 i)))
+  (def- afl-at-f ((m &i64-vec) (i i64)) -> i64 (mr m (fx+ 64 i)))
 
   ;; Expands to active formatting entry i (-1 is a marker).
   (defmacro afl-at (m i)
     `(afl-at-f ,m ,i))
 
   ;; Overwrites active formatting entry i.
-  (def afl-set ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (def- afl-set ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (put m (fx+ 64 i) v))
 
   ;; Index of node in the active formatting list, or -1; afl-index stores the same answer in res.
-  (def afl-pos ((m &i64-vec) (node i64)) -> i64
+  (def- afl-pos ((m &i64-vec) (node i64)) -> i64
     (vec-find-rev m (reg m afl) node (fx- (reg m afn) 1)))
-  (def afl-index ((m !i64-vec) (node i64)) -> !i64-vec (let ((r (afl-pos m node))) (set-reg m res r)))
+  (def- afl-index ((m !i64-vec) (node i64)) -> !i64-vec (let ((r (afl-pos m node))) (set-reg m res r)))
 
   ;; Removes active formatting entry i.
   (def- afl-remove-at ((m !i64-vec) (i i64)) -> !i64-vec
@@ -610,11 +610,11 @@
         (let ((base (reg m afl))) (set-reg (vec-shift-down m i n base) afn (fx- n 1))))))
 
   ;; Removes node from the active formatting list if present.
-  (def afl-remove ((m !i64-vec) (node i64)) -> !i64-vec
+  (def- afl-remove ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((i (afl-pos m node))) (afl-remove-at m i)))
 
   ;; Inserts v at active formatting index i, first dropping the oldest element entry when the list is full.
-  (def afl-insert ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+  (def- afl-insert ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
     (if (fx>= (reg m afn) (afl-cap))
       (let ((old (afl-first-element m 0)))
         (if (fx< old 0) m (afl-insert (afl-remove-at m old) (if (fx> i old) (fx- i 1) i) v)))
@@ -627,7 +627,7 @@
     (cond ((fx>= i (reg m afn)) -1) ((fx>= (afl-at m i) 0) i) (t (afl-first-element m (fx+ i 1)))))
 
   ;; Pushes a marker onto the active formatting list.
-  (def afl-push-marker ((m !i64-vec)) -> !i64-vec
+  (def- afl-push-marker ((m !i64-vec)) -> !i64-vec
     (let ((n (reg m afn))) (afl-insert m n -1)))
 
   ;; True when the packed 3-word attribute records at r and b are equal.
@@ -791,7 +791,7 @@
               (noah-scan m1 ps node (fx- i 1) cnt first)))))))
 
   ;; Pushes a formatting element, applying the Noah's Ark clause (fast-paths empty/marker-top list with zero scan).
-  (def afl-push ((m !i64-vec) (ps ParseSrc) (node i64)) -> !i64-vec
+  (def- afl-push ((m !i64-vec) (ps ParseSrc) (node i64)) -> !i64-vec
     (let ((n (reg m afn)))
       (if (or (fx= n 0) (fx< (afl-at m (fx- n 1)) 0))
         (afl-insert m n node)
@@ -802,7 +802,7 @@
           (afl-insert m1 n1 node)))))
 
   ;; Clears the active formatting list back to and including the last marker.
-  (def afl-clear-to-marker ((m !i64-vec)) -> !i64-vec
+  (def- afl-clear-to-marker ((m !i64-vec)) -> !i64-vec
     (let ((n (reg m afn)))
       (if (fx<= n 0) m
         (let* ((e (afl-at m (fx- n 1))) ((m1 !i64-vec) (set-reg m afn (fx- n 1))))
@@ -810,7 +810,7 @@
 
   ;; True when an element of namespace ns and tag t0 bounds the scope kind: 0 default, 1 list item, 2 button,
   ;; 3 table, 4 select.
-  (def boundary? ((ns i64) (t0 i64) (kind i64)) -> bool
+  (def- boundary? ((ns i64) (t0 i64) (kind i64)) -> bool
     (cond
       ((fx= kind 4) (not (and (fx= ns 0) (or (fx= t0 (tg/tag optgroup)) (fx= t0 (tg/tag option))))))
       ((fx= kind 3) (and (fx= ns 0) (or (fx= t0 (tg/tag html)) (fx= t0 (tg/tag table)) (fx= t0 (tg/tag template)))))
@@ -839,15 +839,15 @@
                (and (not (boundary? (nd-ns m node) (nd-tag m node) kind)) (scope-walk m target kind (fx- i 1)))))))
 
   ;; True when an HTML element with tag t0 is in the given scope (13.2.4.2) (O(1) when not open).
-  (def in-scope? ((m &i64-vec) (t0 i64) (kind i64)) -> bool
+  (def- in-scope? ((m &i64-vec) (t0 i64) (kind i64)) -> bool
     (and (tag-open? m t0) (in-scope-from m t0 kind (fx- (reg m sp) 1))))
 
   ;; True when the specific node is in the given scope (O(1) early exit when node is not open).
-  (def node-in-scope? ((m &i64-vec) (target i64) (kind i64)) -> bool
+  (def- node-in-scope? ((m &i64-vec) (target i64) (kind i64)) -> bool
     (and (fx>= target 0) (fx> (nd-get m target z) 0) (scope-walk m target kind (fx- (reg m sp) 1))))
 
   ;; True when an HTML h1-h6 element is in default scope (O(1) when no heading is open).
-  (def heading-in-scope? ((m &i64-vec)) -> bool
+  (def- heading-in-scope? ((m &i64-vec)) -> bool
     (and (or (tag-open? m (tg/tag h1)) (tag-open? m (tg/tag h2)) (tag-open? m (tg/tag h3)) (tag-open? m (tg/tag h4))
              (tag-open? m (tg/tag h5)) (tag-open? m (tg/tag h6)))
          (scope-walk m -1 0 (fx- (reg m sp) 1))))
@@ -861,15 +861,15 @@
         m)))
 
   ;; Generates implied end tags except for HTML elements with tag except (0 for none) (13.2.6.3).
-  (def gen-implied ((m !i64-vec) (except i64)) -> !i64-vec
+  (def- gen-implied ((m !i64-vec) (except i64)) -> !i64-vec
     (gen-implied-mask m except (tg/pbit implied)))
 
   ;; Generates all implied end tags thoroughly (13.2.6.3).
-  (def gen-implied-thorough ((m !i64-vec)) -> !i64-vec
+  (def- gen-implied-thorough ((m !i64-vec)) -> !i64-vec
     (gen-implied-mask m 0 (fxor (tg/pbit implied) (tg/pbit thorough))))
 
   ;; Pops elements until an HTML element with tag t0 has been popped (direct loop for hot list/table/p closers).
-  (def pop-until-tag ((m !i64-vec) (t0 i64)) -> !i64-vec
+  (def- pop-until-tag ((m !i64-vec) (t0 i64)) -> !i64-vec
     (if (fx<= (reg m sp) 0) m
       (let* ((node (stack-top m)) ((m1 !i64-vec) (pop-open m)))
         (if (is-tag? m1 node t0) m1 (pop-until-tag m1 t0)))))
@@ -882,13 +882,13 @@
         (if done m1 (pop-until m1 mode arg)))))
 
   ;; Pops elements until node has been popped.
-  (def pop-until-node ((m !i64-vec) (target i64)) -> !i64-vec (pop-until m 1 target))
+  (def- pop-until-node ((m !i64-vec) (target i64)) -> !i64-vec (pop-until m 1 target))
 
   ;; Pops elements until an HTML heading element has been popped.
-  (def pop-until-heading ((m !i64-vec)) -> !i64-vec (pop-until m 2 0))
+  (def- pop-until-heading ((m !i64-vec)) -> !i64-vec (pop-until m 2 0))
 
   ;; Closes a p element: implied end tags except p, then pops through the p (13.2.6.4.7).
-  (def close-p ((m !i64-vec)) -> !i64-vec
+  (def- close-p ((m !i64-vec)) -> !i64-vec
     (pop-until-tag (gen-implied m (tg/tag p)) (tg/tag p)))
 
   ;; Walks the stack down from index i looking for an HTML element with tag t0.
@@ -896,12 +896,12 @@
     (if (or (fx< i 0) (is-tag? m (mr m (fx+ (reg m stack) i)) t0)) (if (fx< i 0) -1 i) (tag-idx-from m t0 (fx- i 1))))
 
   ;; Index of the topmost HTML element with tag t0 at or below stack index i, or -1 (O(1) when not open).
-  (def tag-idx ((m &i64-vec) (t0 i64) (i i64)) -> i64
+  (def- tag-idx ((m &i64-vec) (t0 i64) (i i64)) -> i64
     (if (tag-open? m t0) (tag-idx-from m t0 i) -1))
 
   ;; Computes the appropriate place for inserting a node (13.2.6.1) into tmp0 (parent) and tmp1 (reference child or
   ;; -1 to append), applying foster parenting when enabled. Checks foster==0 first on the common path.
-  (def insert-loc ((m !i64-vec) (target0 i64)) -> !i64-vec
+  (def- insert-loc ((m !i64-vec) (target0 i64)) -> !i64-vec
     (let ((target (if (fx< target0 0) (stack-top m) target0)))
       (if (and (not (fx= (reg m foster) 0)) (html-elem? m target)
                (let ((t0 (nd-tag m target)))
@@ -919,7 +919,7 @@
       (set-reg (set-reg m tmp0 e) tmp1 (if (fx>= par 0) table -1))))
 
   ;; Unlinks node from its parent, if any.
-  (def detach-node ((m !i64-vec) (node i64)) -> !i64-vec
+  (def- detach-node ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((par (nd-get m node parent)))
       (if (fx< par 0) m
         (let* ((pv (nd-get m node prev)) (nx (nd-get m node next))
@@ -928,11 +928,11 @@
           (put (put m2 (fx+ node 2) 0) (fx+ node 3) -1)))))
 
   ;; Appends node (detached first) as the last child of par.
-  (def append-child ((m !i64-vec) (par i64) (node i64)) -> !i64-vec
+  (def- append-child ((m !i64-vec) (par i64) (node i64)) -> !i64-vec
     (append-fresh (detach-node m node) par node))
 
   ;; Inserts node (detached first) before ref under par; ref -1 appends.
-  (def insert-before ((m !i64-vec) (par i64) (node i64) (ref i64)) -> !i64-vec
+  (def- insert-before ((m !i64-vec) (par i64) (node i64) (ref i64)) -> !i64-vec
     (if (fx< ref 0) (append-child m par node)
       (let* (((m0 !i64-vec) (detach-node m node))
              (pv (nd-get m0 ref prev))
@@ -941,22 +941,22 @@
         (if (fx< pv 0) (nd-set m2 par first node) (nd-set m2 pv next node)))))
 
   ;; Inserts node at the location held in tmp0/tmp1.
-  (def insert-node-at ((m !i64-vec) (node i64)) -> !i64-vec
+  (def- insert-node-at ((m !i64-vec) (node i64)) -> !i64-vec
     (let ((par (reg m tmp0)) (ref (reg m tmp1)))
       (insert-before m par node ref)))
 
   ;; Appends piece p to text node tx, extending its byte length.
-  (def text-append-piece ((m !i64-vec) (tx i64) (p i64) (n i64)) -> !i64-vec
+  (def- text-append-piece ((m !i64-vec) (tx i64) (p i64) (n i64)) -> !i64-vec
     (let* ((lp (nd-get m tx y)) (tl (nd-get m tx z))
            ((m1 !i64-vec) (if (fx< lp 0) (nd-set m tx x p) (put m (fx+ lp 3) p))))
       (nd-set (nd-set m1 tx y p) tx z (fx+ tl n))))
 
   ;; True when bytes a..b of a reference are all HTML whitespace.
-  (def ws-only? ((ps ParseSrc) (src i64) (a i64) (b i64)) -> bool
+  (def- ws-only? ((ps ParseSrc) (src i64) (a i64) (b i64)) -> bool
     (fx>= (first-non-ws ps src a b) b))
 
   ;; Returns the first offset in a..b whose byte is not HTML whitespace, or b.
-  (def first-non-ws ((ps ParseSrc) (src i64) (a i64) (b i64)) -> i64
+  (def- first-non-ws ((ps ParseSrc) (src i64) (a i64) (b i64)) -> i64
     (non-ws-loop (ps-str ps src) a b))
 
   ;; Scans x from i for a non-whitespace byte.
@@ -966,7 +966,7 @@
   ;; Inserts only the whitespace runs of a character token, for modes that insert whitespace characters and ignore
   ;; every other character one by one (frameset modes, and column groups outside a colgroup element); stops as soon as
   ;; an error is recorded (the parse is failing), before scanning the next non-whitespace run.
-  (def insert-ws-runs ((m !i64-vec) (ps ParseSrc) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- insert-ws-runs ((m !i64-vec) (ps ParseSrc) (src i64) (a i64) (b i64)) -> !i64-vec
     (if (or (fx>= a b) (not (fx= (reg m err) 0))) m
       (let* ((j (first-non-ws ps src a b))
              ((m1 !i64-vec) (if (fx> j a) (insert-chars m src a j) m)))
@@ -978,7 +978,7 @@
     (if (or (fx>= i b) (tok/tok-ws? (byte x i))) i (skip-non-ws x (fx+ i 1) b)))
 
   ;; Alias of insert-chars kept for existing importers.
-  (def insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec (insert-chars m src a b))
+  (def- insert-chars-fast ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec (insert-chars m src a b))
 
   ;; Appends a brand-new unattached node (parent=-1, next=-1 already) as the last child of par.
   (def- append-fresh ((m !i64-vec) (par i64) (node i64)) -> !i64-vec
@@ -1014,7 +1014,7 @@
 
   ;; Inserts character data (13.2.6.1 "insert a character"), merging into an adjacent preceding text node (promoting
   ;; any compact 4-word fast-path text node first) and dropping text whose location is the Document.
-  (def insert-chars ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
+  (def- insert-chars ((m !i64-vec) (src i64) (a i64) (b i64)) -> !i64-vec
     (if (fx>= a b) m
       (let* (((m1 !i64-vec) (insert-loc m -1))
              (par (reg m1 tmp0)) (ref (reg m1 tmp1)))
@@ -1031,7 +1031,7 @@
                 (if (fx= tx (trash)) m2 (insert-before m2 par tx ref)))))))))
 
   ;; Inserts a comment carrying a string reference under par (or at the appropriate place when par is -1).
-  (def insert-comment ((m !i64-vec) (src i64) (a i64) (b i64) (par0 i64)) -> !i64-vec
+  (def- insert-comment ((m !i64-vec) (src i64) (a i64) (b i64) (par0 i64)) -> !i64-vec
     (let* (((m1 !i64-vec) (node-new m 3 0 0)) (c (reg m1 tmp0))
            ((m2 !i64-vec) (nd-set (nd-set (nd-set m1 c x src) c y a) c z b)))
       (insert-node-at (if (fx>= par0 0) (set-reg (set-reg m2 tmp0 par0) tmp1 -1) (insert-loc m2 -1)) c)))
@@ -1055,7 +1055,7 @@
 
   ;; Creates an element for a token (13.2.6.1) reading attributes from the arena scratch region when use-attrs? holds,
   ;; setting the HTML integration point flag (bit 256) for SVG foreignObject/desc/title and HTML-encoded annotation-xml.
-  (def create-element ((m !i64-vec) (ps ParseSrc) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
+  (def- create-element ((m !i64-vec) (ps ParseSrc) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
     (let* ((cnt (if use-attrs? (reg m tacnt) 0))
            ((m0 !i64-vec) (node-new m 1 ns t0)) (e (reg m0 tmp0)))
       (if (fx= e (trash)) m0
@@ -1070,7 +1070,7 @@
 
   ;; Copies an element (tag, namespace, flags, attributes and canonical attribute view) as a new unattached element
   ;; left in tmp0.
-  (def clone-element ((m !i64-vec) (src0 i64)) -> !i64-vec
+  (def- clone-element ((m !i64-vec) (src0 i64)) -> !i64-vec
     (let* ((t0 (nd-tag m src0)) (ns (nd-ns m src0)) (flags (fxand (mr m src0) 256))
            (cnt (nd-get m src0 x)) (blk0 (nd-get m src0 y)) (cv (nd-get m src0 idx))
            ((m1 !i64-vec) (node-new m 1 ns t0)) (e (reg m1 tmp0)))
@@ -1078,7 +1078,7 @@
         (attach-attrs (let ((k (mr m1 e))) (nd-set (put m1 e (fxor k flags)) e idx cv)) e blk0 cnt))))
 
   ;; Copies k words from offset a to offset b inside the arena.
-  (def copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
+  (def- copy-words ((m !i64-vec) (a i64) (b i64) (k i64)) -> !i64-vec
     (if (fx<= k 0) m (let ((v (mr m a))) (copy-words (put m b v) (fx+ a 1) (fx+ b 1) (fx- k 1)))))
 
   ;; Fused fast-path HTML element creation, child append, and open-stack push in one bump check (foster == 0, ns == 0).
@@ -1103,7 +1103,7 @@
       (set-reg (set-reg (set-reg (set-reg m6 heap (fx+ h need)) nodes (fx+ ncnt 1)) sp (fx+ sp 1)) tmp0 h)))
 
   ;; Inserts a newly created element at the appropriate place and pushes it (13.2.6.1); fast-paths foster==0, ns==0.
-  (def insert-element-p ((m !i64-vec) (ps ParseSrc) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
+  (def- insert-element-p ((m !i64-vec) (ps ParseSrc) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
     (let ((cnt (if use-attrs? (reg m tacnt) 0)) (h (reg m heap)) (ncnt (reg m nodes)) (sp (reg m sp)))
       (if (and (fx= (reg m foster) 0) (fx= ns 0)
                (fx>= t0 0) (fx< t0 2097152) (fx< ncnt (reg m lim-nodes)) (fx< sp (reg m lim-depth))
@@ -1126,7 +1126,7 @@
 
   ;; Compatibility wrapper for external tests calling insert-element with raw (s, strs) without O(|strs|) conversion; it
   ;; applies the same exact annotation-xml encoding match as create-element.
-  (def insert-element ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
+  (def- insert-element ((m !i64-vec) (s str) (strs (pvec str)) (t0 i64) (ns i64) (use-attrs? bool)) -> !i64-vec
     (let* ((axml? (and (fx= ns 2) (fx= t0 (tg/tag annotation-xml)) use-attrs? (fx> (reg m tacnt) 0)))
            ((m1 !i64-vec) (insert-element-p m (make-parsesrc (if axml? "" s) (strarr-empty)) t0 ns use-attrs?))
            (e (reg m1 tmp0)))
@@ -1159,7 +1159,7 @@
         (else (if last? (md in-body) -1)))))
 
   ;; Resets the insertion mode appropriately (13.2.4.1), using the fragment context element for the bottom entry.
-  (def reset-mode ((m !i64-vec)) -> !i64-vec
+  (def- reset-mode ((m !i64-vec)) -> !i64-vec
     (let ((i (fx- (reg m sp) 1))) (reset-walk m i)))
 
   ;; Tries stack entries from index i downward.
@@ -1172,7 +1172,7 @@
         (if (fx>= pick 0) (set-reg m mode pick) (reset-walk m (fx- i 1))))))
 
   ;; Reconstructs the active formatting elements (13.2.4.3): clones every entry after the last marker or open element.
-  (def reconstruct-afe ((m !i64-vec)) -> !i64-vec
+  (def- reconstruct-afe ((m !i64-vec)) -> !i64-vec
     (let ((n (reg m afn)))
       (if (fx= n 0) m
         (let ((e (afl-at m (fx- n 1))))
@@ -1206,23 +1206,23 @@
       (t dst)))
 
   ;; Trims or grows an affine i64-vec preserving [0..cnt) into a new vector of length new-len filled with fill.
-  (def fp-resize-i64 ((src !i64-vec) (cnt i64) (new-len i64) (fill i64)) -> !i64-vec
+  (def- fp-resize-i64 ((src !i64-vec) (cnt i64) (new-len i64) (fill i64)) -> !i64-vec
     (fp-copy-i64 (i64-vec-make new-len fill) src 0 cnt))
 
   ;; Fills m[i..e) with -1 so unused scratch words past heap stay pristine on bailout to step.
-  (def fp-fill-neg1 ((m !i64-vec) (i i64) (e i64)) -> !i64-vec
+  (def- fp-fill-neg1 ((m !i64-vec) (i i64) (e i64)) -> !i64-vec
     (if (fx>= i e) m (fp-fill-neg1 (put m i -1) (fx+ i 1) e)))
 
   ;; Writes the packed return pair r0-r1 to tmp0 and r2 to tmp2.
-  (def fp-ret2 ((m !i64-vec) (r0-r1 i64) (r2 i64)) -> !i64-vec
+  (def- fp-ret2 ((m !i64-vec) (r0-r1 i64) (r2 i64)) -> !i64-vec
     (set-reg (set-reg m tmp2 r2) tmp0 r0-r1))
 
   ;; Writes the 3 return registers (tmp0, tmp1, tmp2) of fp-attrs-clean in one out-of-line call.
-  (def fp-ret3 ((m !i64-vec) (r0 i64) (r1 i64) (r2 i64)) -> !i64-vec
+  (def- fp-ret3 ((m !i64-vec) (r0 i64) (r1 i64) (r2 i64)) -> !i64-vec
     (set-reg (set-reg (set-reg m tmp0 r0) tmp1 r1) tmp2 r2))
 
   ;; Cold out-of-line handler for non-body whitespace text (<0.1% of tokens, non-acyclic keeps it OUT of fp-loop!).
-  (def fp-nonbody-text ((m !i64-vec) (s str) (pos i64) (lt i64) (hc i64) (clast i64) (nodes i64) (st i64) (ln2 i64)) -> !i64-vec
+  (def- fp-nonbody-text ((m !i64-vec) (s str) (pos i64) (lt i64) (hc i64) (clast i64) (nodes i64) (st i64) (ln2 i64)) -> !i64-vec
     (if (fx< pos 0) (fp-nonbody-text m s 0 lt hc clast nodes st ln2)
       (let ((mode (fxand (fxshr st 16) 255)) (h (fxand hc 33554431)))
         (cond
@@ -1245,18 +1245,18 @@
           ord (fx+ k 3) ok (fx+ ei 1)))))
 
   ;; Builds compact i32-vec reverse per-tag index for known HTML tags 1..159 from document-order vector ord[0..ok).
-  (def fp-build-tidx ((ord i64-vec) (ok i64)) -> i32-vec
+  (def- fp-build-tidx ((ord i64-vec) (ok i64)) -> i32-vec
     (let* ((olen (len ord)) (n (fx/ (if (fx> ok olen) olen ok) 3)))
       (if (or (fx<= n 0) (fx> n 134217726)) (i32-vec-make 0 0) (build-tidx-tail (i32-vec-make (fx+ 160 n) 0) ord 0 (fx* n 3) 0))))
 
   ;; Preorder ascent helper for number-nodes and fp-reset-tree.
-  (def fp-next-up ((m &i64-vec) (root i64) (node i64)) -> i64
+  (def- fp-next-up ((m &i64-vec) (root i64) (node i64)) -> i64
     (cond ((fx= node root) -1)
           ((fx>= (nd-get m node next) 0) (nd-get m node next))
           (t (let ((p (nd-get m node parent))) (if (or (fx< p 0) (fx= p root)) -1 (fp-next-up m root p))))))
 
   ;; Resets precomputed idx/esib/nelem/cls/z fields on every node and restores parent `last` pointers (word 7) for bailout.
-  (def fp-reset-tree ((m !i64-vec) (root i64) (cur i64)) -> !i64-vec
+  (def- fp-reset-tree ((m !i64-vec) (root i64) (cur i64)) -> !i64-vec
     (if (fx< cur 0) m
       (let* ((k (nd-kind m cur))
              (par (if (fx= cur root) -1 (nd-get m cur parent)))
@@ -1275,7 +1275,7 @@
         (fp-reset-tree m1 root nx))))
 
   ;; Reconstructs open-stack node ids (unmasking packed tag bits at const sbase=1856), z=1, open-tag counts, and AFL at abase=64.
-  (def fp-rebuild-afl ((m !i64-vec) (cats str) (i i64) (sp i64) (afn i64)) -> !i64-vec
+  (def- fp-rebuild-afl ((m !i64-vec) (cats str) (i i64) (sp i64) (afn i64)) -> !i64-vec
     (if (fx>= i sp) (set-reg m afn afn)
       (let* ((nd (fxand (at m (fx+ 1856 i)) 33554431))
              (tg (nd-tag m nd)) (c (byte cats tg))
@@ -1286,7 +1286,7 @@
           (t (fp-rebuild-afl m1 cats (fx+ i 1) sp afn))))))
 
   ;; Cold rawtext/RCDATA/entity-attr leaf emitter (PTW __pwf-eligible compact 8-word elem + optional 4-word text1).
-  (def fp-leaf-emit ((m !i64-vec) (cls i64) (anc i64) (hc i64) (ctan i64) (ab i64)) -> !i64-vec
+  (def- fp-leaf-emit ((m !i64-vec) (cls i64) (anc i64) (hc i64) (ctan i64) (ab i64)) -> !i64-vec
     (if (fx< hc 0) (fp-leaf-emit m cls anc 0 ctan ab)
       (let* ((h (fxand hc 33554431)) (cur (fxshr hc 25))
              (clast (fx- (fxand ctan 16777215) 1)) (tid (fxand (fxshr ctan 24) 4095))
@@ -1319,7 +1319,7 @@
       (if (and (fx>= as 0) (fx< as n) (fx= (byte s as) 62)) (fxor k (fxshl (fx+ as 1) 25)) -1)))
 
   ;; Zero-alloc PTW (__pwf)-eligible handler for kind==4 rawtext/RCDATA/script elements (<title>/<style>/<script>/<iframe>).
-  (def fp-raw-emit ((m1 !i64-vec) (s str) (nx0 i64) (hc i64) (ctan i64) (cls i64) (anc i64) (cat i64) (st0 i64)) -> !i64-vec
+  (def- fp-raw-emit ((m1 !i64-vec) (s str) (nx0 i64) (hc i64) (ctan i64) (cls i64) (anc i64) (cat i64) (st0 i64)) -> !i64-vec
     (if (fx< nx0 0) (fp-raw-emit m1 s 0 hc ctan cls anc cat st0)
       (let* ((n (len s)) (h (fxand hc 33554431)) (acnt (fxand (fxshr ctan 36) 7))
              (nh (fx+ h (fx+ 8 (fx+ (fxshl acnt 1) acnt)))) (rr (fp-raw-scan s nx0 n cat)))

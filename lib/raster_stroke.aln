@@ -21,7 +21,7 @@
     (dash-offset f64))
 
   ;; Default stroke style: width 1.0, butt cap, miter join, miter limit 4.0, solid.
-  (def stroke-default () -> StrokeStyle
+  (def- stroke-default () -> StrokeStyle
     (make-strokestyle 1.0 'butt 'miter 4.0 nil 0.0))
 
   ;; Normalizes a line cap symbol to 'butt, 'round, or 'square.
@@ -33,7 +33,7 @@
     (cond ((or (eq j 'round) (eq j 'bevel)) j) (t 'miter)))
 
   ;; Constructs a validated StrokeStyle (clamps miter-limit >= 1.0).
-  (def stroke-style ((width f64) (cap sym) (join sym) (miter-limit f64)
+  (def- stroke-style ((width f64) (cap sym) (join sym) (miter-limit f64)
                      (dash-array (list f64)) (dash-offset f64)) -> StrokeStyle
     (let ((ml (if (and (m/f64-finite? miter-limit) (f64> miter-limit 1.0)) miter-limit 1.0)))
       (make-strokestyle width (norm-cap cap) (norm-join join) ml dash-array dash-offset)))
@@ -791,14 +791,14 @@
                                       (f64-vec-ref eb 3) (f64-vec-ref eb 4)))))))))
 
   ;; Expands path p into a fillable Path representing its stroked outline (caps, joins, dashes).
-  (def stroke-path ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Path str)
+  (def- stroke-path ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Path str)
     (match (expand-stroke-subs p style lim)
       ((res/Err e) (res/Err e))
       ((res/Ok polys) (res/Ok (subs-to-path polys (rp/path-empty))))))
 
   ;; Expands path p directly into packed SoA Edges for immediate non-zero rasterization with zero intermediate
   ;; polygon Subpath or cons allocations, enforcing RasterLimits before buffer allocation.
-  (def stroke-path-edges ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Edges str)
+  (def- stroke-path-edges ((p rp/Path) (style StrokeStyle) (lim rp/RasterLimits)) -> (res/Result rp/Edges str)
     (let ((w (strokestyle-width style))
           (doff (strokestyle-dash-offset style)))
       (cond
