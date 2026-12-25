@@ -119,16 +119,18 @@
             ((s7# !f64-vec) (,op s6# ,adj (fx+ b# 6) x#)))
        (,op s7# ,adj (fx+ b# 7) x#)))
 
-  ;; 0-BCE 6-GP-param zero-spill 2-vertex (16-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
+  ;; 0-BCE 6-GP-param zero-spill 4-vertex (32-edge) scatter over contiguous degree-8 [u, end) into >=65536-lane out.
   (def- rank-deg8-fast-64k ((out !f64-vec) (scale f64) (adj i32-vec) (cur &f64-vec)
                             (u i64) (end i64) (delta i64)) -> !f64-vec
     (cond
       ((fx< (f64-vec-len out) 65536) (rank-deg8-fast out scale adj cur u end delta))
-      ((fx>= (fx+ u 1) end) (rank-deg8-fast out scale adj cur u end delta))
+      ((fx>= (fx+ u 3) end) (rank-deg8-fast out scale adj cur u end delta))
       (t (let* ((base (fx+ delta (fxshl u 3)))
-                ((o8 !f64-vec) (scatter8 scatter-at-64k out adj base (f64* scale (f64-vec-ref cur u)))))
-           (rank-deg8-fast-64k (scatter8 scatter-at-64k o8 adj (fx+ base 8) (f64* scale (f64-vec-ref cur (fx+ u 1))))
-             scale adj cur (fx+ u 2) end delta)))))
+                ((o1 !f64-vec) (scatter8 scatter-at-64k out adj base (f64* scale (f64-vec-ref cur u))))
+                ((o2 !f64-vec) (scatter8 scatter-at-64k o1 adj (fx+ base 8) (f64* scale (f64-vec-ref cur (fx+ u 1)))))
+                ((o3 !f64-vec) (scatter8 scatter-at-64k o2 adj (fx+ base 16) (f64* scale (f64-vec-ref cur (fx+ u 2))))))
+           (rank-deg8-fast-64k (scatter8 scatter-at-64k o3 adj (fx+ base 24) (f64* scale (f64-vec-ref cur (fx+ u 3))))
+             scale adj cur (fx+ u 4) end delta)))))
 
   ;; Copies the first n lanes of padded rank vector src into an exact length-n output f64-vec.
   (def- trim-f64-vec ((src f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
@@ -1007,6 +1009,12 @@
     (if (fx>= k 56) row
       (bp-row-set1! (f64-vec-set row k (f64-vec-ref src (fx+ s0 k))) src s0 (fx+ k 1))))
 
+  ;; Initializes nursery 56-lane L1d row from 2 active neighbor rows in strict left-to-right order (5 GP params, 1 AVX-512 pass vs 2).
+  (def- bp-row-set2! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (k i64)) -> !f64-vec
+    (if (fx>= k 56) row
+      (bp-row-set2! (f64-vec-set row k (f64+ (f64-vec-ref src (fx+ s0 k)) (f64-vec-ref src (fx+ s1 k))))
+        src s0 s1 (fx+ k 1))))
+
   ;; Initializes nursery 56-lane L1d row from 3 active neighbor rows in strict left-to-right order (6 GP params, 0 spills).
   (def- bp-row-set3! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (k i64)) -> !f64-vec
     (if (fx>= k 56) row
@@ -1037,7 +1045,7 @@
                             (f64-vec-ref src (fx+ s2 k))))
         src s0 s1 s2 (fx+ k 1))))
 
-  ;; Batched 3-neighbor vectorized pull over adj[p..end) into nursery 56-lane L1d row (st = (inited<<2)|cnt; sets row[56]=1.0/0.0).
+  ;; Batched 3-neighbor vectorized pull over adj[p..end) into nursery 56-lane L1d row (st = (inited<<2)|cnt; single-pass set2!).
   (def- bp-pull-u! ((row !f64-vec) (buf &f64-vec) (bm &i64-vec) (adj &i32-vec)
                     (p i64) (end i64) (fv i64) (lbase i64) (src0 i64)
                     (st i64) (s0 i64) (s1 i64)) -> !f64-vec
@@ -1045,7 +1053,7 @@
       (cond
         ((fx= st 0) (f64-vec-set row 56 0.0))
         ((fx= st 1) (f64-vec-set (bp-row-set1! row buf s0 0) 56 1.0))
-        ((fx= st 2) (f64-vec-set (bp-row-add1! (bp-row-set1! row buf s0 0) buf s1 0) 56 1.0))
+        ((fx= st 2) (f64-vec-set (bp-row-set2! row buf s0 s1 0) 56 1.0))
         ((fx= st 4) (f64-vec-set row 56 1.0))
         ((fx= st 5) (f64-vec-set (bp-row-add1! row buf s0 0) 56 1.0))
         (t          (f64-vec-set (bp-row-add2! row buf s0 s1 0) 56 1.0)))
@@ -1101,18 +1109,31 @@
         ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) -1))
         (t (bp-bfs-all! bm2 off adj n (fx+ d 1) maxd)))))
 
-  ;; 2-bit unrolled sigma commit from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
+  ;; 4-bit unrolled sigma commit from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
   (def- bp-commit-row! ((buf !f64-vec) (row &f64-vec) (d1 i64) (d2 i64) (m i64) (ovf-idx i64)) -> !f64-vec
     (if (fx= m 0) buf
       (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1))) (v0 (f64-vec-ref row k0)))
         (if (fx= m1 0)
           (let (((b1 !f64-vec) (if (f64< v0 1e300) buf (f64-vec-set buf ovf-idx -1.0))))
             (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
-          (let* ((k1 (i64-ctz m1)) (v1 (f64-vec-ref row k1))
-                 ((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
-                 ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0)))
-            (bp-commit-row! (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1)
-              row d1 d2 (fxand m1 (fx- m1 1)) ovf-idx))))))
+          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1))) (v1 (f64-vec-ref row k1)))
+            (if (fx= m2 0)
+              (let* (((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
+                     ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0)))
+                (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1))
+              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1))) (v2 (f64-vec-ref row k2)))
+                (if (fx= m3 0)
+                  (let* (((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300) (f64< v2 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
+                         ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
+                         ((b3 !f64-vec) (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1)))
+                    (f64-vec-set (f64-vec-set b3 (fx+ d1 k2) v2) (fx+ d2 k2) v2))
+                  (let* ((k3 (i64-ctz m3)) (v3 (f64-vec-ref row k3))
+                         ((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300) (f64< v2 1e300) (f64< v3 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
+                         ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
+                         ((b3 !f64-vec) (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1))
+                         ((b4 !f64-vec) (f64-vec-set (f64-vec-set b3 (fx+ d1 k2) v2) (fx+ d2 k2) v2)))
+                    (bp-commit-row! (f64-vec-set (f64-vec-set b4 (fx+ d1 k3) v3) (fx+ d2 k3) v3)
+                      row d1 d2 (fxand m3 (fx- m3 1)) ovf-idx))))))))))
 
   ;; Zeroes only the active 56-lane rows of buffer offset b0 that belong to layer lbase.
   (def- bp-clear-lvl! ((buf !f64-vec) (bm &i64-vec) (u i64) (n i64) (lbase i64) (b0 i64)) -> !f64-vec
@@ -1124,31 +1145,45 @@
        (let ((s (fx+ b0 (fx* u 56))))
          (bp-clear-lvl! (fill-const buf 0.0 s (fx+ s 56)) bm (fx+ u 1) n lbase b0)))))
 
-  ;; Leaf / zero-dependency reverse finalizer (2-bit unrolled concurrent 1.0 / su; skips row read, mul, and out-u update).
+  ;; Leaf / zero-dependency reverse finalizer (4-bit unrolled concurrent 1.0 / su hiding 13-cycle vdivsd latency).
   (def- bp-rev-leaf! ((buf !f64-vec) (cvb i64) (sigb i64) (m i64)) -> !f64-vec
     (if (fx= m 0) buf
       (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1))) (q0 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k0)))))
-        (if (fx= m1 0)
-          (f64-vec-set buf (fx+ cvb k0) q0)
-          (let* ((k1 (i64-ctz m1)) (q1 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k1)))))
-            (bp-rev-leaf! (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)
-              cvb sigb (fxand m1 (fx- m1 1))))))))
+        (if (fx= m1 0) (f64-vec-set buf (fx+ cvb k0) q0)
+          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1))) (q1 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k1)))))
+            (if (fx= m2 0) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)
+              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1))) (q2 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k2)))))
+                (if (fx= m3 0)
+                  (f64-vec-set (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1) (fx+ cvb k2) q2)
+                  (let* ((k3 (i64-ctz m3)) (q3 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k3))))
+                         ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
+                    (bp-rev-leaf! (f64-vec-set (f64-vec-set b1 (fx+ cvb k2) q2) (fx+ cvb k3) q3)
+                      cvb sigb (fxand m3 (fx- m3 1))))))))))))
 
-  ;; Finalizes vertex u's reverse Brandes dependencies for active bits m (2-bit unrolled concurrent vdivsd, exact k-order acc).
+  ;; Finalizes vertex u's reverse Brandes dependencies for active bits m (4-bit unrolled concurrent vdivsd, exact k-order acc).
   (def- bp-rev-fin! ((buf !f64-vec) (row &f64-vec) (cvb i64) (sigb i64) (out-u i64) (m i64) (acc f64)) -> !f64-vec
-    (if (fx= m 0)
-      (f64-vec-set buf out-u (f64+ (f64-vec-ref buf out-u) acc))
+    (if (fx= m 0) (f64-vec-set buf out-u (f64+ (f64-vec-ref buf out-u) acc))
       (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1)))
-             (su0 (f64-vec-ref buf (fx+ sigb k0))) (du0 (f64* su0 (f64-vec-ref row k0)))
-             (q0 (f64/ (f64+ 1.0 du0) su0)))
+             (su0 (f64-vec-ref buf (fx+ sigb k0))) (du0 (f64* su0 (f64-vec-ref row k0))) (q0 (f64/ (f64+ 1.0 du0) su0)))
         (if (fx= m1 0)
           (let (((b1 !f64-vec) (f64-vec-set buf (fx+ cvb k0) q0)))
             (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ acc du0))))
-          (let* ((k1 (i64-ctz m1))
-                 (su1 (f64-vec-ref buf (fx+ sigb k1))) (du1 (f64* su1 (f64-vec-ref row k1)))
-                 (q1 (f64/ (f64+ 1.0 du1) su1)))
-            (bp-rev-fin! (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)
-              row cvb sigb out-u (fxand m1 (fx- m1 1)) (f64+ (f64+ acc du0) du1)))))))
+          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1)))
+                 (su1 (f64-vec-ref buf (fx+ sigb k1))) (du1 (f64* su1 (f64-vec-ref row k1))) (q1 (f64/ (f64+ 1.0 du1) su1)))
+            (if (fx= m2 0)
+              (let (((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
+                (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ (f64+ acc du0) du1))))
+              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1)))
+                     (su2 (f64-vec-ref buf (fx+ sigb k2))) (du2 (f64* su2 (f64-vec-ref row k2))) (q2 (f64/ (f64+ 1.0 du2) su2)))
+                (if (fx= m3 0)
+                  (let (((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1) (fx+ cvb k2) q2)))
+                    (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ (f64+ (f64+ acc du0) du1) du2))))
+                  (let* ((k3 (i64-ctz m3))
+                         (su3 (f64-vec-ref buf (fx+ sigb k3))) (du3 (f64* su3 (f64-vec-ref row k3))) (q3 (f64/ (f64+ 1.0 du3) su3))
+                         ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
+                    (bp-rev-fin! (f64-vec-set (f64-vec-set b1 (fx+ cvb k2) q2) (fx+ cvb k3) q3)
+                      row cvb sigb out-u (fxand m3 (fx- m3 1))
+                      (f64+ (f64+ (f64+ (f64+ acc du0) du1) du2) du3)))))))))))
 
   ;; 5-GP-param 0-TLS Loop-BCE leaf summing single active lane k across adj[p..end) (inactive buf lanes are +0.0).
   (def- bp-pull-1 ((acc f64) (buf &f64-vec) (adj &i32-vec) (p i64) (end i64) (sk i64)) -> f64
@@ -1173,8 +1208,27 @@
                    (f64+ a3 (f64-vec-ref buf (fx+ base (fxshr d123 12))))
                    buf adj (fx+ p 1) end sk0 d123))))
 
+  ;; Fills 1..4 active lanes of mask m into row via 0-TLS Loop-BCE leaves bp-pull-1/2/4 (sets row[56]=1.0).
+  (def- bp-pull-sparse4! ((row !f64-vec) (buf &f64-vec) (adj &i32-vec) (lo i64) (hi i64) (src0 i64) (m i64)) -> !f64-vec
+    (let* ((f1 (fxand m (fx- m 1))) (f2 (fxand f1 (fx- f1 1))))
+      (cond
+        ((fx= f1 0)
+         (let ((k0 (i64-ctz m)))
+           (f64-vec-set (f64-vec-set row k0 (bp-pull-1 0.0 buf adj lo hi (fx+ src0 k0))) 56 1.0)))
+        ((fx= f2 0)
+         (let ((k0 (i64-ctz m)) (k1 (i64-ctz f1)))
+           (mv-let (s0 s1) (bp-pull-2 0.0 0.0 buf adj lo hi (fx+ src0 k0) (fx- k1 k0))
+             (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) 56 1.0))))
+        (t
+         (let* ((f3 (fxand f2 (fx- f2 1)))
+                (k0 (i64-ctz m)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2))
+                (k3 (if (fx= f3 0) k2 (i64-ctz f3)))
+                (d123 (fxor (fxshl (fx- k3 k0) 12) (fxor (fxshl (fx- k2 k0) 6) (fx- k1 k0)))))
+           (mv-let (s0 s1 s2 s3) (bp-pull-4 0.0 0.0 0.0 0.0 buf adj lo hi (fx+ src0 k0) d123)
+             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3) 56 1.0)))))))
+
   ;; Unified level sweeper for forward sigma (fwd=t) and reverse backprop/leaf init (fwd=nil; pull-base < 0 skips pull).
-  ;; For sparse masks popcnt(fv) <= 4 (40%+ of vertex-layers), fills active row[k] lanes directly via 0-TLS Loop-BCE leaves.
+  ;; For sparse masks popcnt(fv) <= 8 (~53% of vertex-layers), fills active row[k] lanes via 0-TLS Loop-BCE bp-pull-1/2/4!
   (def- bp-lvl! ((buf !f64-vec) (row !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
                  (v i64) (n i64) (act-base i64) (pull-base i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
     (if (fx>= v n) buf
@@ -1186,23 +1240,21 @@
               (bp-lvl! (bp-rev-leaf! buf (fx+ dst0 vb) (fx+ sig0 vb) fv) row bm off adj
                 (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
               (let* ((lo (i32-vec-ref off v)) (hi (i32-vec-ref off (fx+ v 1)))
-                     (f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1))) (f3 (fxand f2 (fx- f2 1)))
+                     (f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1)))
+                     (f3 (fxand f2 (fx- f2 1))) (f4 (fxand f3 (fx- f3 1)))
+                     (f5 (fxand f4 (fx- f4 1))) (f6 (fxand f5 (fx- f5 1)))
+                     (f7 (fxand f6 (fx- f6 1))) (f8 (fxand f7 (fx- f7 1)))
                      (out0 (fx+ sig0 nb))
                      ((r1 !f64-vec)
                       (cond
-                        ((fx= f1 0)
-                         (let ((k0 (i64-ctz fv)))
-                           (f64-vec-set (f64-vec-set row k0 (bp-pull-1 0.0 buf adj lo hi (fx+ src0 k0))) 56 1.0)))
-                        ((fx= f2 0)
-                         (let ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)))
-                           (mv-let (s0 s1) (bp-pull-2 0.0 0.0 buf adj lo hi (fx+ src0 k0) (fx- k1 k0))
-                             (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) 56 1.0))))
-                        ((fx= (fxand f3 (fx- f3 1)) 0)
-                         (let* ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2))
-                                (k3 (if (fx= f3 0) k2 (i64-ctz f3)))
+                        ((fx= f4 0) (bp-pull-sparse4! row buf adj lo hi src0 fv))
+                        ((fx= f8 0)
+                         (let* ((k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2)) (k3 (i64-ctz f3))
                                 (d123 (fxor (fxshl (fx- k3 k0) 12) (fxor (fxshl (fx- k2 k0) 6) (fx- k1 k0)))))
                            (mv-let (s0 s1 s2 s3) (bp-pull-4 0.0 0.0 0.0 0.0 buf adj lo hi (fx+ src0 k0) d123)
-                             (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3) 56 1.0))))
+                             (bp-pull-sparse4!
+                               (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 s0) k1 s1) k2 s2) k3 s3)
+                               buf adj lo hi src0 f4))))
                         (t (bp-pull-u! row buf bm adj lo hi fv pull-base src0 0 0 0))))
                      (inited (f64> (f64-vec-ref r1 56) 0.5))
                      ((r2 !f64-vec) (if (and fwd (not inited)) (fill-const r1 0.0 0 56) r1))
