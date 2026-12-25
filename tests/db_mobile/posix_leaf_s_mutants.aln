@@ -1,0 +1,350 @@
+;;; POSIX leaf and adapter mutations with the first mismatch or failure required for each kill.
+(module posix_leaf_s_mutants
+  (export h-leaf-mutants h-c-mutants n-leaf-mutants n-c-mutants f-leaf-mutants f-c-mutants io-leaf-mutants
+          pick-mutants pick-c-mutants path-mutants path-c-mutants)
+  ;; Wave 13H leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def h-leaf-mutants () -> (list (vec any))
+    (list (vec "manifest.0 generation 1 counts as use" "(u>= (load-u64 cls 864) 2)" "(u>= (load-u64 cls 864) 1)"
+               "w13h ed_verdict case 455 got 5 want 6")
+          (vec "manifest.1 validity ignored" "(or (!= (at cls 888) 0)" "(or (!= (at cls 888) 9)"
+               "w13h ed_verdict case 0 got 5 want 6")
+          (vec "a 36-byte log counts as use" "(> lsz 36)" "(>= lsz 36)" "w13h ed_verdict case 790 got 5 want 6")
+          (vec "a bare 100-byte header counts as use" "(!= lsz 100)" "(!= lsz 99)"
+               "w13h ed_verdict case 862 got 6 want 5")
+          (vec "size evidence without a scan" "(!= scan 0)" "(= scan 0)" "w13h ed_verdict case 538 got 5 want 6")
+          (vec "size evidence from a non-regular log" "(and (= lk 2) (> lsz 36)" "(and (> lk 0) (> lsz 36)"
+               "w13h ed_verdict bytes case 820 got 0 want 1")
+          (vec "a non-regular log reads readable" "(= lk 1) (= lk 3)" "(= lk 9) (= lk 3)"
+               "w13h ed_verdict case 460 got 6 want 2")
+          (vec "a log stat error reads readable" "(= lk 1) (= lk 3)" "(= lk 1) (= lk 9)"
+               "w13h ed_verdict case 472 got 6 want 2")
+          (vec "the caller's unreadable flag ignored" "(!= unr 0)" "(< unr 0)" "w13h ed_verdict case 1 got 6 want 2")
+          (vec "destroying_unreadable ignored" "(at cls 22)" "(at cls 21)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "created_unreadable ignored" "(at cls 284)" "(at cls 285)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "stable_unreadable ignored" "(at cls 569)" "(at cls 570)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "slot0_unreadable ignored" "(at cls 858)" "(at cls 859)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "slot1_unreadable ignored" "(at cls 889)" "(at cls 890)" "w13h ed_verdict case 0 got 2 want 6")
+          (vec "record mode and class unchecked" "(= (load-u16 cls 288) (load-u16 cls 576))"
+               "(= (load-u16 cls 288) (load-u16 cls 288))" "w13h ed_verdict case 52 got 3 want 5")
+          (vec "record heap budget unchecked" "(= (load-u64 cls 296) (load-u64 cls 584))"
+               "(= (load-u64 cls 296) (load-u64 cls 296))" "w13h ed_verdict case 60 got 3 want 5")
+          (vec "UNSTABLE despite evidence of use" "((and (!= hc 0) (= ev 0)) (return 4))" "((!= hc 0) (return 4))"
+               "w13h ed_verdict case 18 got 4 want 5")
+          (vec "evidence alone reads as garbage" "((or (!= hc 0) (!= hs 0) (!= ev 0)) (return 5))"
+               "((or (!= hc 0) (!= hs 0)) (return 5))" "w13h ed_verdict case 2 got 6 want 5")
+          (vec "garbage reads as corrupt" "(t (return 6))" "(t (return 5))" "w13h ed_verdict case 0 got 5 want 6")
+          (vec "evidence lands on slot0_valid" "(put! cls 856 1)" "(put! cls 857 1)"
+               "w13h ed_verdict case 456 got 6 want 5")
+          (vec "a 943-byte row accepted" "(< (len cls) 944)" "(< (len cls) 943)"
+               "w13h ed_verdict short case 0 got 5 want 2")
+          (vec "lk 4 accepted" "(> lk 3)) (return 2))" "(> lk 4)) (return 2))"
+               "w13h ed_verdict case 478 got 6 want 2")))
+  ;; Wave 13H adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
+  (def h-c-mutants () -> (list (vec any))
+    (list (vec "open drops the different-boot .write-failed flag" "&h->had_diff_boot_wf" "&(bool){false}" "593")
+          (vec "a non-regular log-1.adml reads readable" "(S_ISREG(lst.st_mode) ? 2 : 1)"
+               "(S_ISREG(lst.st_mode) ? 2 : 0)" "514")
+          (vec "a log-1.adml stat error reads absent" "(lr == -1 && errno != ENOENT) ? 3 : 0"
+               "(lr == -1 && errno != ENOENT) ? 0 : 0" "519")
+          (vec "the 100-byte log header is never read" "if (lk == 2 && lsz == ADM_ADME_LOG_HEADER_BYTES)"
+               "if (lk == 2 && lsz == 99)" "511")
+          (vec "an unreadable log header reads readable" "        if (rs == READ_UNREADABLE) unr = true;"
+               "        if (rs == READ_UNREADABLE) unr = false;" "517")
+          (vec "the engine-file scan inverted" "(scan && walk_dir_entries(ed_fd, true, ev_use_visit"
+               "(!scan && walk_dir_entries(ed_fd, true, ev_use_visit" "515")
+          (vec "the verdict never sees the scan" "lk, lsz, scan, unr);" "lk, lsz, 0, unr);" "512")
+          (vec "the verdict never sees unreadable" "lk, lsz, scan, unr);" "lk, lsz, scan, false);" "510")
+          (vec "the log size reads as 0" "int64_t lsz = (lr == 0) ? (int64_t)lst.st_size : 0;" "int64_t lsz = 0;" "511")
+          (vec "the log-1.adml scan bit ignored" "(!unr && (sm & 128u) != 0u)" "(!unr && (sm & 64u) != 0u)" "511")
+          (vec "a stat fault still stats log-1.adml" "int lr = (!unr && (sm" "int lr = (true && (sm" "511")
+          (vec "a same-boot .write-failed reads stale"
+               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 1) *out_diff"
+               "read_disk_wf_boot_cmp(store, ed_fd, enc_name, ed_id) == 0) *out_diff" "582")
+          (vec "a stale .write-failed still quarantines" "    return !*out_diff_boot;" "    return true;" "583")
+          (vec "a .write-failed stat error reads clean"
+               "AT_SYMLINK_NOFOLLOW) < 0) return (errno != ENOENT);\n    if (S_ISREG"
+               "AT_SYMLINK_NOFOLLOW) < 0) return false;\n    if (S_ISREG" "586")
+          (vec "a non-regular .write-failed reads stale" "if (S_ISREG(st.st_mode) && read_disk_wf_boot_cmp"
+               "if (!S_ISREG(st.st_mode) || read_disk_wf_boot_cmp" "585")
+          (vec "fresh intents run before the intent checks" "int i = ops[p] & 63, op = ops[p] >> 6;"
+               (cat "int q = p < 2 && end > 1 && ops[0] < 64 && ops[1] / 64 == 1 ? 1 - p : p;\n"
+                    "        int i = ops[q] & 63, op = ops[q] >> 6;") "523")
+          (vec "the inherited intent check never runs" "check_active_intent_quarantine(store, ed_fd, name, r->ed_id)"
+               "false" "522")
+          (vec "a failed intent check does not refuse" "name, r->ed_id)) st = ADM_ERR_PERSIST_FAILED;"
+               "name, r->ed_id)) st = ADM_OK;" "522")
+          (vec "no edition is ever finished" "else st = finish_destruction(store, nd->root_fd"
+               "else if (op == 4) st = finish_destruction(store, nd->root_fd" "527")
+          (vec "a failed pass keeps going" "p < end && st == ADM_OK; p++" "p < end; p++" "522")
+          (vec "delete ignores the prepared flag" "h->writable, h->mutation_prepared);" "h->writable, 1);" "531")
+          (vec "a poisoned handle passes the guard" "{ sub, h->poisoned, h->writable," "{ sub, 0, h->writable," "540")
+          (vec "write_file skips its guard" "io_guard(h, 1, off, len, 0)" "ADM_OK" "534")
+          (vec "empty append skips its guard" "frame != NULL, lsn, n," "frame != NULL, lsn, 1," "535")
+          (vec "a manifest slot is guarded as a file write" "io_guard(h, 2, k," "io_guard(h, 1, k," "533")
+          (vec "a segment map is guarded as a file write" "io_guard(h, 4, n," "io_guard(h, 1, n," "536")
+          (vec "the sweep runs only when the listing fails" "64u, &ed_cnt) != ADM_OK) ed_cnt = 0;"
+               "64u, &ed_cnt) == ADM_OK) ed_cnt = 0;" "552")
+          (vec "the sweep removes its own edition"
+               "            if (strcmp(ed_dirs[i] + 3, h->ed_id) != 0 &&\n                adm_store_classify"
+               "            if (\n                adm_store_classify" "553")
+          (vec "the sweep removes a CORRUPT edition" "c.state == ADM_ED_GARBAGE) (void)remove_garbage_edition(h->store"
+               "c.state != ADM_ED_STABLE) (void)remove_garbage_edition(h->store" "554")
+          (vec "a store-less scope unlocks through the store" "if (s->lock_held && s->store != NULL)"
+               "if (s->lock_held)" "561")
+          (vec "genesis and log-1 buffers swapped" "{ files->genesis, files->log1_hdr, files->manifest0, inv_slot1 }"
+               "{ files->log1_hdr, files->genesis, files->manifest0, inv_slot1 }" "575")
+          (vec "manifest.1 written empty" "files->manifest0_len, ADM_ADMN_SLOT_BYTES };"
+               "files->manifest0_len, 0u };" "574")
+          (vec "manifest names swapped" "\"manifest.0\", \"manifest.1\" };\n    const uint8_t *d[4]"
+               "\"manifest.1\", \"manifest.0\" };\n    const uint8_t *d[4]" "577")))
+  ;; First divergent transition or state byte, not a trap, timeout or failed link.
+  (def path-mutants () -> (list (vec any))
+    (list (vec "null reads as root" "(u> d 4096)) (return -1)" "(u> d 4096)) (return 0)"
+               "w15d null case 0 got 0 want -1")
+          (vec "reject exact identities" "(< (len ids) 48)" "(<= (len ids) 48)" "w15d walk case 4 got -1 want 1")
+          (vec "signed depth" "(u> d 4096)" "(> d 4096)" "w15d walk case 2 got 0 want -1")
+          (vec "extra hop" "(u> d 4096)" "(u> d 4097)" "w15d walk case 3 got 0 want -1")
+          (vec "initial pair is root" "(!= d 0) (= dev" "(= dev" "w15d walk case 4 got 0 want 1")
+          (vec "reject root at limit" "(u> d 4096)" "(u>= d 4096)" "w15d walk case 6 got -1 want 0")
+          (vec "no depth stop" "(if (= d 4096) (return -1))" "" "w15d walk case 7 got 1 want -1")
+          (vec "root ignores inode" "(= ino (load-u64 ids 40))" "(= ino ino)" "w15d walk case 7 got 0 want -1")
+          (vec "root ignores device" "(= dev (load-u64 ids 32))" "(= dev dev)" "w15d walk case 9 got 0 want 1")
+          (vec "edition accepted" "(= ino (load-u64 ids 8))" "(= ino 55)" "w15d walk case 10 got 1 want -1")
+          (vec "staging accepted" "(!= stage 0)" "(= stage 0)" "w15d walk case 11 got 1 want -1")
+          (vec "stale staging" "(!= stage 0)" "(= stage stage)" "w15d walk case 12 got -1 want 1")
+          (vec "lost previous device" "(put-u64! ids 32 dev)" "(put-u64! ids 32 ino)" "w15d dev case 4 got 5 want 4")
+          (vec "lost previous inode" "(put-u64! ids 40 ino)" "(put-u64! ids 40 dev)" "w15d ino case 4 got 4 want 5")
+          (vec "not regular" "(if (= reg 0) (return -6))" "" "w15d read case 0 got 0 want -6")
+          (vec "marker treated as engine" "(!= marker 0)" "(= marker 0)" "w15d read case 2 got -6 want 0")
+          (vec "exact marker overflows" "(u> sz cap) 1 0" "(u>= sz cap) 1 0" "w15d read case 2 got 1 want 0")
+          (vec "signed marker" "(u> sz cap) 1 0" "(> sz cap) 1 0" "w15d read case 4 got 0 want 1")
+          (vec "negative engine" "(or (< sz 0) (u> sz max))" "(u> sz max)" "w15d read case 5 got 0 want -6")
+          (vec "ignore maximum" "(u> sz max)" "(u> sz -1)" "w15d read case 6 got -11 want -6")
+          (vec "full buffer" "(u> sz cap) -11 0" "(u>= sz cap) -11 0" "w15d read case 7 got -11 want 0")
+          (vec "signed maximum" "(u> sz max)" "(> sz max)" "w15d read case 9 got -6 want 0")
+          (vec "signed capacity" "(u> sz cap) -11 0" "(> sz cap) -11 0" "w15d read case 9 got -11 want 0")))
+  ;; Adapter arguments and cleanup under injected stat, read, close and free-space failures.
+  (def path-c-mutants () -> (list (vec any))
+    (list (vec "stage absent" "sizeof(ids), stage, d" "sizeof(ids), false, d" "819")
+          (vec "short walk input" "sizeof(ids), stage, d" "sizeof(ids) - 1, stage, d" "334")
+          (vec "leak ancestor" "if (cur != pfd) close(cur);" "" "337")
+          (vec "unknown edition allowed" "if (!known) return ADM_ERR_BAD_ARG;" "if (!known) return ADM_OK;" "336")
+          (vec "engine has no space" "st.st_size, max, cap);" "st.st_size, max, size ? 0 : cap);" "724")
+          (vec "marker as engine" "adm_sp_s_read_stat(!size," "adm_sp_s_read_stat(false," "592")
+          (vec "lost extra probe" "rc = pread_all(fd, &extra, 1, cap, &more, NULL);" "rc = (int)sizeof(extra);" "814")
+          (vec "lost fallback" "fstatvfs(fd, &v) == 0 && v.f_frsize" "fstatvfs(fd, &v) == 0 && !v.f_frsize" "817")))
+  ;; Exact first divergent row for bounds, garbage, duplicates and each descriptor action.
+  (def pick-mutants () -> (list (vec any))
+    (list (vec "65 rows" "(u> n 64) (u>= i n)" "(u> n 65) (u>= i n)" "w14w bound case 0 got 128 want -6")
+          (vec "negative row" "(u>= i n) (< state" "(>= i n) (< state" "w14w bound case 1 got -1 want -6")
+          (vec "row beyond end" "(u>= i n) (< state" "(u> i n) (< state" "w14w bound case 2 got 1 want -6")
+          (vec "zero state" "(< state 1)" "(< state 0)" "w14w bound case 3 got 0 want -6")
+          (vec "unknown state" "(> state 6)" "(> state 7)" "w14w bound case 4 got 0 want -6")
+          (vec "missing fd adopted" "(or (< fd 0) (and (> n 1)" "(or (< fd -1) (and (> n 1)"
+               "w14w pick case 0 got 0 want 128")
+          (vec "reopen sole fd" "(and (> n 1) (= known 0))" "(= known 0)" "w14w pick case 1 got 128 want 0")
+          (vec "lost selection" "(= state 6) (return prev)" "(= state 6) (return -3)"
+               "w14w pick case 49 got -3 want 128")
+          (vec "missing identity reused" "(and (> n 1) (= known 0))" "(and (> n 2) (= known 0))"
+               "w14w pick case 50 got 64 want 128")
+          (vec "skip recheck" "(if (= n 1) i (+ i 64))" "i" "w14w pick case 54 got 0 want 64")
+          (vec "accept duplicate" "(if (!= prev -3) (return -6))" "(if (!= prev -3) (return prev))"
+               "w14w pick case 194 got 128 want -6")))
+  ;; Errors must release exactly the transient descriptor and prevent subsequent writes.
+  (def pick-c-mutants () -> (list (vec any))
+    (list (vec "non-regular fd leak" "rc ? close_result(fd, rc) : fd;"
+               "rc ? close_result(site == 7 ? -1 : fd, rc) : fd;" "782")
+          (vec "read-only append" "h->poisoned, h->writable);" "h->poisoned, 1);" "783")
+          (vec "failed write not poisoned" "if (h) h->poisoned = true;" "" "786")
+          (vec "failed transient flush leaks fd" "if (transient) close(fd);" "if (transient && !bad) close(fd);" "789")
+          (vec "failed transient flush closes twice" "if (transient) close(fd);"
+               "if (transient) close(fd);\n    if (transient && bad) close(fd);" "789")
+          (vec "skip inode recheck" "(uint64_t)st.st_ino != ed.ed_ino" "false" "803")
+          (vec "reuse unverified fd" "else if (pick & 128)" "else if (false)" "804")
+          (vec "lose generation" "h->selected_manifest_gen = (uint64_t)ev[0];" "h->selected_manifest_gen = 0;" "805")))
+  ;; Wave 13S leaf mutants (label, fragment occurring exactly once in the leaf source, replacement, and the exact
+  ;; "<wave> <check> case <i> got <g> want <w>" tail of the first [MISMATCH] line the bridge must print for it).
+  (def n-leaf-mutants () -> (list (vec any))
+    (list (vec "an absent manifest blocks the pair" "(return (if (= fl 2) 0 1))" "(return (if (= fl 0) 0 1))"
+               "w13s man_plan case 25 got 3 want 2")
+          (vec "unknown flag bit accepted" "(u> fl 31)" "(u> fl 63)" "w13s man_plan case 7024 got 4 want 0")
+          (vec "negative flags accepted" "(u> fl 31)" "(> fl 31)" "w13s man_plan case 7025 got 15 want 0")
+          (vec "unstatted regular file reads fast" "(= (bit-and fl 24) 24)" "(= (bit-and fl 16) 16)"
+               "w13s man_plan case 81 got 3 want 2")
+          (vec "unstatted regular file pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 20) 20)"
+               "w13s man_plan case 21 got 10 want 2")
+          (vec "a 64 KiB size off by one" "(= size 65536)) 0 1)" "(= size 65537)) 0 1)"
+               "w13s man_plan case 89 got 2 want 3")
+          (vec "a non-regular slot reads fast" "(and (= (bit-and fl 24) 24) (= size 65536))" "(= size 65536)"
+               "w13s man_plan case 33 got 1 want 0")
+          (vec "a hard-linked manifest pinned" "(= nlink 1)) 4 0)" "(>= nlink 1)) 4 0)"
+               "w13s man_plan case 1026 got 4 want 0")
+          (vec "a read-only manifest pinned" "(= (bit-and fl 28) 28)" "(= (bit-and fl 24) 24)"
+               "w13s man_plan case 25 got 10 want 2")
+          (vec "manifest.1 pinned as manifest.0" "(shl (bit-and r1 4) 1)" "(shl (bit-and r1 4) 0)"
+               "w13s man_plan case 29 got 6 want 10")
+          (vec "only manifest.0 can block the pair" "(= (bit-and (bit-or r0 r1) 1) 0)" "(= (bit-and r0 1) 0)"
+               "w13s man_plan case 65 got 3 want 2")
+          (vec "the pair needs manifest.1 open" "(bit-or m (bit-and (bit-or f0 f1) 1))" "(bit-or m (bit-and f1 1))"
+               "w13s man_plan case 802 got 0 want 1")
+          (vec "a lone manifest.1 is not read first" "(if (= (bit-and f0 1) 0) (return (bit-or m 2)))"
+               "(if (= (bit-and f0 1) 0) (return m))" "w13s man_plan case 1 got 0 want 2")
+          (vec "an unstatted manifest compares mtimes" "(= (bit-and (bit-and f0 f1) 8) 0)"
+               "(= (bit-and (bit-or f0 f1) 8) 0)" "w13s man_plan case 41 got 2 want 0")
+          (vec "equal mtime seconds read as older" "(< s1 s0)) (return m))" "(<= s1 s0)) (return m))"
+               "w13s man_plan case 297 got 0 want 2")
+          (vec "equal mtimes read as newer" "(> (load-u64 rows 72) (load-u64 rows 32))"
+               "(>= (load-u64 rows 72) (load-u64 rows 32))" "w13s man_plan case 1157 got 2 want 0")
+          (vec "exact 80-byte plan rows refused" "(< (len rows) 80)" "(< (len rows) 81)"
+               "w13s man_plan case 1 got 0 want 2")
+          (vec "a three-byte dot name skipped" "(and (<= n 2) (= (at name 0) 46)" "(and (<= n 3) (= (at name 0) 46)"
+               "w13s row_push case 74 got 0 want -3")
+          (vec "a trailing dot skipped" "(= (at name 0) 46) (= (at name (- n 1)) 46)) (return cnt))"
+               "(= (at name (- n 1)) 46)) (return cnt))" "w13s row_push case 76 got 0 want -3")
+          (vec "a full table reads as a bad argument" "(if (= cnt cap) (return -3))" "(if (= cnt cap) (return -2))"
+               "w13s row_push case 74 got -2 want -3")
+          (vec "a stride-long name loses its NUL" "(if (>= n stride) (return -4))" "(if (> n stride) (return -4))"
+               "w13s row_push case 315 got 1 want -4")
+          (vec "ledger 15 refused" "(u> idx 15)" "(u> idx 14)" "w13s log_step case 9 got 0 want 288230376151711744")
+          (vec "ledger op 4 accepted" "(u> op 3)" "(u> op 4)" "w13s log_step case 1 got 6 want -1")
+          (vec "a flush without a ledger fails" "(= (bit-and op -2) 2) 0 -1)" "(= (bit-and op -2) 9) 0 -1)"
+               "w13s log_step case 5 got -1 want 0")
+          (vec "the flush target read marks it flushed" "(if (= op 3) (put-u64! r 32 alsn))"
+               "(if (>= op 2) (put-u64! r 32 alsn))" "w13s log_step table case 8 got 0 want 1")
+          (vec "a negative frame length accepted" "(or (< flen 0) (u> eoff" "(or (< flen -1) (u> eoff"
+               "w13s log_step case 49 got 288230376151711744 want -1")
+          (vec "a negative end offset accepted" "(u> eoff (- 9223372036854775807 flen))"
+               "(> eoff (- 9223372036854775807 flen))" "w13s log_step case 74 got 131071 want -1")
+          (vec "an append may not end at INT64_MAX" "(u> eoff (- 9223372036854775807 flen))"
+               "(u>= eoff (- 9223372036854775807 flen))" "w13s log_step edge case 0 got -1 want 9223372036854775804")
+          (vec "the offset probe already appends" "(if (= op 0) (return eoff))" "(if (= op 9) (return eoff))"
+               "w13s log_step case 22 got 131108 want 36")
+          (vec "LSNs compared signed" "(u> lsn alsn)" "(> lsn alsn)" "w13s log_step table case 19 got 0 want 1")
+          (vec "an append never moves the end" "(put-u64! r 16 (+ eoff flen))" "(put-u64! r 16 eoff)"
+               "w13s log_step table case 19 got 0 want 1")))
+  ;; Wave 13S adapter mutants: label, unique fragment, replacement and exact first whitebox failure code.
+  (def n-c-mutants () -> (list (vec any))
+    (list (vec "a writable open is not recorded" "p->m[k][0] = (fd >= 0) ? 5 : 1;" "p->m[k][0] = 1;" "451")
+          (vec "every failed open reads as absent" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 2;" "602")
+          (vec "an absent manifest reads as an error" "p->m[k][0] = (errno == ENOENT) ? 2 : 0;" "p->m[k][0] = 0;" "602")
+          (vec "a dir reads as a regular manifest" "S_ISREG(p->st.st_mode) ? 24 : 8;" "24;" "602")
+          (vec "the manifest size is assumed" "= (int64_t)p->st.st_size;" "= 65536;" "451")
+          (vec "the link count is assumed" "= (int64_t)p->st.st_nlink;" "= 1;" "602")
+          (vec "mtime seconds ignored" "= (int64_t)p->st.st_mtim.tv_sec;" "= 0;" "603")
+          (vec "mtime nanoseconds ignored" "= (int64_t)p->st.st_mtim.tv_nsec;" "= 0;" "603")
+          (vec "the fast pair waits for manifest.1" "(mp.plan & 1) != 0" "(mp.plan & 3) == 3" "622")
+          (vec "both pins follow manifest.0" "(mp.plan & (4 << k))" "(mp.plan & 4)" "624")
+          (vec "manifest.0 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 0, oth" "624")
+          (vec "manifest.1 is always read first" "int win = (p->plan & 2) != 0, oth" "int win = 1, oth" "625")
+          (vec "the scan mask never leaves classify" "if (saw != NULL) *saw = sm;" "if (saw != NULL) *saw = 0xFFu;"
+               "621")
+          (vec "an armed fault trusts the scan" "== ADM_FAULT_NONE) ? saw : 0xFFu;" "== ADM_FAULT_NONE) ? saw : saw;"
+               "614")
+          (vec "new append stats twice" "log_ledger_idx(h, seq, fd, size)"
+               "log_ledger_idx(h, seq, fd, frame ? UINT64_MAX : size)" "648")
+          (vec "inactive flush stats twice" "log_ledger_idx(h, seq, fd, size)"
+               "log_ledger_idx(h, seq, fd, frame ? size : UINT64_MAX)" "656")
+          (vec "a failed ledger fstat reads as full" "idx == -2 ? ADM_ERR_IO" "idx == -3 ? ADM_ERR_IO" "655")
+          (vec "a refused new log leaks its fd" "close_result(plan ? fd : -1," "close_result(-1," "652")
+          (vec "an overflowing append is written" "if (frame && pos < 0) return ADM_ERR_BAD_ARG;" "" "647")
+          (vec "an append is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 0 : 3, n, lsn" "472")
+          (vec "a flush is never recorded" "idx, op + 1, n, lsn" "idx, frame ? 1 : 2, n, lsn" "646")
+          (vec "the flush target reads as 0" "if (out) *out = (uint64_t)pos;" "if (out) *out = 0;" "646")
+          (vec "a failed log flush reads as clean" "if (bad) return handle_persist_fail(h);\n    if (!dur)"
+               "if (!dur)" "645")
+          (vec "flush_log leaks an inactive log fd" "if (transient) close(fd);" "" "374")
+          (vec "rotation retains the LRU copy" "close_lru_slot_by_name(h, name);" "" "764")
+          (vec "rotation leaks old pin" "adm_store_handle_set_active_log(h, seq);" "h->active_log_seq = seq;" "764")
+          (vec "delete retains ledger" "if (seq) (void)adm_s_log_ledger_op" "if (!seq) (void)adm_s_log_ledger_op" "767")
+          (vec "map ignores size" "if (size != n) return ADM_ERR_CORRUPT;" "" "772")
+          (vec "a file reads as the nearest dir" "(stat(out, &st) != 0 || !S_ISDIR(st.st_mode)))\n        n ="
+               "stat(out, &st) != 0)\n        n =" "665")
+          (vec "a missing root still has a nearest dir" "    return n > 0;" "    return true;" "670")
+          (vec "reads at the fd offset restart at 0" "(off == k_off_cur) ? read(fd, buf + done, len - done)"
+               "(off == k_off_cur) ? pread(fd, buf + done, len - done, (off_t)done)" "683")
+          (vec "a read past INT64_MAX is tried" "if (off != k_off_cur && !adm_s_check_io_span(off, len))"
+               "if (off != k_off_cur && false)" "686")
+          (vec "the kept entry is deleted" "c->keep && strcmp((const char *)nm, c->keep) == 0" "false" "383")
+          (vec "a full delete batch fails" "if (rc < 0 && rc != -3)" "if (rc < 0)" "695")
+          (vec "later delete passes do not rewind" "walk_dir_entries(ed_fd, true, list_rows_visit, &c);"
+               "walk_dir_entries(ed_fd, false, list_rows_visit, &c);" "691")
+          (vec "deletes list engine files only" "sizeof(batch[0]) };" "64 };" "383")
+          (vec "a failed delete listing reads as empty" "(rc == -4) ? ADM_ERR_CORRUPT : ADM_ERR_PERSIST_FAILED;"
+               "(rc == -4) ? ADM_ERR_CORRUPT : ADM_OK;" "698")
+          (vec "a taken premmap is unmapped" "        h->premmap_base = NULL; /* handed out" "        /* handed out"
+               "702")
+          (vec "a discarded premmap stays mapped"
+               "if (h->premmap_base != NULL) (void)munmap(h->premmap_base, h->premmap_len);"
+               "if (h->premmap_base != NULL) (void)h;" "704")))
+  ;; Exact raw exit 3 plus the first divergent plan length, byte sequence or rejection in the freestanding bridge.
+  (def f-leaf-mutants () -> (list (vec any))
+    (list (vec "null actions accepted" "(slice-null? a) (slice-null? ops)" "(slice-null? ops)"
+               "w14f bounds case 0 got 0 want -1")
+          (vec "null plan accepted" "(slice-null? ops) (u> n 64)" "(u> n 64)" "w14f bounds case 1 got 0 want -1")
+          (vec "negative length accepted" "(u> n 64) (< (len ops)" "(> n 64) (< (len ops)"
+               "w14f bounds case 2 got 0 want -1")
+          (vec "index spills into opcode" "(u> n 64) (< (len ops)" "(u> n 65) (< (len ops)"
+               "w14f bounds case 3 got 65 want -1")
+          (vec "negative capacity accepted" "(< (len ops) (* 2 n))" "(u< (len ops) (* 2 n))"
+               "w14f bounds case 4 got 0 want -1")
+          (vec "last row not checked" "(while (< i n)\n      (let ((v i64 (at a i)))"
+               "(while (< i (- n 1))\n      (let ((v i64 (at a i)))" "w14f invalid case 16128 got 127 want -1")
+          (vec "zero action allowed" "(!= v 2) (!= v 4)" "(!= v 0) (!= v 2) (!= v 4)"
+               "w14f invalid case 0 got 127 want -1")
+          (vec "bare check allowed" "(!= v 8) (!= v 9)" "(!= v 1) (!= v 8) (!= v 9)"
+               "w14f invalid case 1 got 128 want -1")
+          (vec "mixed check and write allowed" "(!= v 8) (!= v 9)" "(!= v 3) (!= v 8) (!= v 9)"
+               "w14f invalid case 3 got 129 want -1")
+          (vec "final pass missing" "(while (< pass 3)" "(while (< pass 2)" "w14f count case 100000 got 1 want 2")
+          (vec "write intent missing" "(shl 1 pass)" "1" "w14f count case 100000 got 1 want 2")
+          (vec "wrong check bit" "(shl 1 pass)" "(shl 2 pass)" "w14f order case 100000 got 0 want 1")
+          (vec "finish as garbage" "(!= v 4)) 3 pass" "(!= v 2)) 3 pass" "w14f order case 100000 got 0 want 1")
+          (vec "garbage as inherited" "(!= v 4)) 3 pass" "(!= v 0)) 3 pass" "w14f order case 100001 got 0 want 1")
+          (vec "wrong opcode shift" "(shl kind 6)" "(shl kind 5)" "w14f order case 100000 got 0 want 1")
+          (vec "edition zero reused" "(+ (shl kind 6) i)" "(shl kind 6)" "w14f order case 200000 got 0 want 1")
+          (vec "last index wraps" "(+ (shl kind 6) i)" "(+ (shl kind 6) (bit-and i 31))"
+               "w14f order case 3300000 got 0 want 1")))
+  ;; Exact raw exit 1 and first whitebox rejection of incorrect S4/S9 routing, marker durability and EOF handling.
+  (def f-c-mutants () -> (list (vec any))
+    (list (vec "skip S4 preflight" "act[i] & 8, !create" "act[i] & 8, true" "711")
+          (vec "S4 skips the old editions" "retire_editions(&nd, &batch, true)" "ADM_OK" "423")
+          (vec "skip unmap quarantine" "!create && i < n" "false && i < n" "717")
+          (vec "skip replacement unlink" "st = replace ? safe_unlinkat" "st = false ? safe_unlinkat" "731")
+          (vec "skip torn marker sync" "if (present && sync && flush_dir_fd" "if (false && sync && flush_dir_fd" "732")
+          (vec "dir sync failure routed to data" "if (intent) record_intent_quarantine(s, fd"
+               "if (!intent) record_intent_quarantine(s, fd" "734")
+          (vec "marker file flush failure ignored" "if (failed || (st == ADM_OK && sync" "if ((st == ADM_OK && sync"
+               "735")
+          (vec "short reads report full" "return done != len;" "return 0;" "684")
+          (vec "over-cap markers truncated" "n = cap + 1;" "n = cap;" "722")
+          (vec "short probe skips size" "if (rc && n && size) *size = n;" "" "725")
+          (vec "fresh intent swaps mode and class" "mc[2 * i], mc[2 * i + 1]" "mc[2 * i + 1], mc[2 * i]" "749")
+          (vec "replacement unlink sync failure reads as done"
+               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_ERR_PERSIST_FAILED;"
+               "flush_dir_fd(s, fd, tag, NULL) < 0) return ADM_OK;" "736")))
+  ;; Each mutant must return raw exit 3 and identify the precise first divergent handle and name or log tuple.
+  (def io-leaf-mutants () -> (list (vec any))
+    (list (vec "edition admitted" "(or (= k 0) (= k 1)) (return -1)" "(= k 0) (return -1)"
+               "w14s delete case 0 got -9 want -1")
+          (vec "poisoned delete" "(if (!= pois 0) (return -13))\n    (if (or (= wr" "(if (or (= wr"
+               "w14s delete case 33 got -9 want -13")
+          (vec "unprepared delete" "(or (= wr 0) (= prep 0))" "(= wr 0)" "w14s delete case 34 got 42 want -9")
+          (vec "read-only delete" "(or (= wr 0) (= prep 0))" "(= prep 0)" "w14s delete case 36 got 42 want -9")
+          (vec "active log removed" "(or (= k 2) (= (- 0 k) active))" "(= k 2)" "w14s delete case 46 got 42 want -1")
+          (vec "protected file removed" "(or (= k 2) (= (- 0 k) active))" "(= (- 0 k) active)"
+               "w14s delete case 134 got -2 want -1")
+          (vec "segment retires ledger" "(if (= k 3) (return 0))" "(if (= k 3) (return 1))"
+               "w14s delete case 86 got 1 want 0")
+          (vec "invalid verb" "(u> app 1)" "(> app 1)" "w14s op case 0 got 0 want -1")
+          (vec "zero sequence" "(= seq 0) (u> seq" "(u> seq" "w14s log case 0 got 1 want -1")
+          (vec "pin not borrowed" "(if (= seq pin) 0 (+ 1 app))" "(+ 1 app)" "w14s log case 792 got 1 want 0")
+          (vec "flush rotates" "(+ 1 app)" "2" "w14s log case 784 got 2 want 1")
+          (vec "empty append" "(or (= n 0) (u> lsn 1152921504606846975))" "(u> lsn 1152921504606846975)"
+               "w14s log case 785 got -9 want -1")
+          (vec "read-only append" "(and (= app 1) (= wr 0))" "(and (= app 1) (= wr 2))"
+               "w14s log case 801 got 2 want -9")
+          (vec "flush ignores poison" "(if (!= pois 0) (return -13))\n  (if (and (= app" "(if (and (= app"
+               "w14s log case 786 got 1 want -13")
+          (vec "append LSN too large" "(u> lsn 1152921504606846975)" "(u> lsn 1152921504606846976)"
+               "w14s log case 1137 got -9 want -1"))))
