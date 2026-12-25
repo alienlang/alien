@@ -70,55 +70,59 @@
         (fx= b 43) (fx= b 45) (fx= b 46)))
 
   ;; True for ASCII tab, LF and CR, which the WHATWG URL parser removes anywhere in a URL.
-  (def- tab-lf? ((b i64)) -> bool
-    (or (fx= b 9) (fx= b 10) (fx= b 13)))
+  (def- tab-lf? ((b i64)) -> bool (or (fx= b 9) (fx= b 10) (fx= b 13)))
 
   ;; Skips leading C0 controls and spaces from i (tab, LF and CR included).
   (def- lead ((v str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (fx<= (byte v i) 32)) (lead v (fx+ i 1) n) i))
 
-  ;; Collects the scheme candidate from i (skipping tab/LF/CR) into sb, returning the builder; the caller checks
-  ;; the stop byte with scheme-stop.
+  ;; Collects the scheme candidate from i (skipping tab/LF/CR) into sb, returning the builder.
   (def- scheme-run ((v str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (cond ((fx>= i n) sb)
-          ((tab-lf? (byte v i)) (scheme-run v (fx+ i 1) n sb))
-          ((scheme-char? (byte v i)) (scheme-run v (fx+ i 1) n (strbuf-push-byte! sb (byte v i))))
-          (t sb)))
+    (cond ((fx>= i n) sb) ((tab-lf? (byte v i)) (scheme-run v (fx+ i 1) n sb))
+          ((scheme-char? (byte v i)) (scheme-run v (fx+ i 1) n (strbuf-push-byte! sb (byte v i)))) (t sb)))
 
   ;; Returns the first byte after the scheme candidate from i (skipping tab/LF/CR), or -1 at the end.
   (def- scheme-stop ((v str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1)
-          ((or (tab-lf? (byte v i)) (scheme-char? (byte v i))) (scheme-stop v (fx+ i 1) n))
-          (t (byte v i))))
+    (cond ((fx>= i n) -1) ((or (tab-lf? (byte v i)) (scheme-char? (byte v i))) (scheme-stop v (fx+ i 1) n)) (t (byte v i))))
 
-  ;; True when the URL in v[a..b) is safe: after the URL parser's tab/LF/CR removal and leading C0/space stripping,
-  ;; it has no scheme (a relative URL) or its ASCII-lowercased scheme is in schemes. Non-acyclic so hot callers stay L1i-slim.
+  ;; True when the URL in v[a..b) is safe: relative or allowed lowercased scheme (non-acyclic so hot callers stay L1i-slim).
   (def- url-safe-range? ((v str) (a i64) (b i64) (schemes (map str bool))) -> bool
     (if (fx< a 0) (url-safe-range? v 0 b schemes)
       (let ((i (lead v a b)))
         (cond
-          ((or (fx>= i b) (not (or (and (fx>= (byte v i) 97) (fx<= (byte v i) 122)) (and (fx>= (byte v i) 65) (fx<= (byte v i) 90)))))
-           t)
+          ((or (fx>= i b) (not (or (and (fx>= (byte v i) 97) (fx<= (byte v i) 122)) (and (fx>= (byte v i) 65) (fx<= (byte v i) 90))))) t)
           ((not (fx= (scheme-stop v i b) 58)) t)
-          (t
-           (has schemes (bytes-ascii-downcase (strbuf-to-str (scheme-run v i b (strbuf-new 16))))))))))
+          (t (has schemes (bytes-ascii-downcase (strbuf-to-str (scheme-run v i b (strbuf-new 16))))))))))
 
-  ;; Zero-allocation http:/https: and relative-path ('/'/'#'/'?') fast path ahead of general url-safe-range?.
-  ;; Takes z:San and chases cfg->z->o->schemes ONLY on rare non-http(s)/non-relative schemes (zero duplicate helper!).
+  ;; Computes 4-bit scheme allowlist mask: bit0=http, bit1=https, bit2=mailto, bit3=only-known (all allowed schemes in {http,https,mailto}).
+  (def- compute-smask ((sch (map str bool))) -> i64
+    (let* ((h1 (if (has sch "http") 1 0)) (h2 (if (has sch "https") 1 0)) (h3 (if (has sch "mailto") 1 0)))
+      (fxor h1 (fxor (fxshl h2 1) (fxor (fxshl h3 2) (if (fx= (len sch) (fx+ h1 (fx+ h2 h3))) 8 0))))))
+
+  ;; First non-scheme byte from i without skipping tab/LF/CR: 58 (':') = clean scheme, 9/10/13 = obfuscated, else relative.
+  (def- clean-scheme-stop ((v str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1) ((scheme-char? (byte v i)) (clean-scheme-stop v (fx+ i 1) n)) (t (byte v i))))
+
+  ;; Zero-allocation http:/https:/mailto:/relative/known-only URL check ahead of general url-safe-range?.
   (def- url-safe-fast? ((v str) (a i64) (b i64) (z San) (smask i64)) -> bool
     (if (fx>= a b) t
-      (let* ((c0 (byte v a))
-             (i (if (fx> c0 32) a (lead v (fx+ a 1) b))))
-        (cond
-          ((fx>= i b) t)
-          ((let ((ci (if (fx= i a) c0 (byte v i)))) (or (fx= ci 47) (fx= ci 35) (fx= ci 63))) t)
-          ((and (fx<= (fx+ i 5) b) (fx= (fxor (bytes-u32-at v i) 538976288) 1886680168))
-           (let ((c4 (byte v (fx+ i 4))))
-             (cond
-               ((fx= c4 58) (fx= (fxand smask 1) 1))
-               ((and (fx= (fxor c4 32) 115) (fx< (fx+ i 5) b) (fx= (byte v (fx+ i 5)) 58)) (fx= (fxand smask 2) 2))
-               (t (url-safe-range? v i b (sanitizeopts-schemes (san-o z)))))))
-          (t (url-safe-range? v i b (sanitizeopts-schemes (san-o z))))))))
+      (let* ((c0 (byte v a)) (i (if (fx> c0 32) a (lead v (fx+ a 1) b))))
+        (if (fx>= i b) t
+          (let* ((ci (if (fx= i a) c0 (byte v i))) (lc (fxor ci 32)))
+            (cond
+              ((or (fx< lc 97) (fx> lc 122)) t)
+              ((and (fx<= (fx+ i 5) b) (fx= (fxor (bytes-u32-at v i) 538976288) 1886680168))
+               (let ((c4 (byte v (fx+ i 4))))
+                 (cond ((fx= c4 58) (fx= (fxand smask 1) 1))
+                       ((and (fx= (fxor c4 32) 115) (fx< (fx+ i 5) b) (fx= (byte v (fx+ i 5)) 58)) (fx= (fxand smask 2) 2))
+                       (t (url-safe-range? v i b (sanitizeopts-schemes (san-o z)))))))
+              ((and (fx<= (fx+ i 7) b) (fx= (fxor (bytes-u32-at v i) 538976288) 1818845549)
+                    (fx= (fxor (bytes-u16-at v (fx+ i 4)) 8224) 28532) (fx= (byte v (fx+ i 6)) 58))
+               (fx= (fxand smask 4) 4))
+              ((not (fx= (fxand smask 8) 0))
+               (let ((st (clean-scheme-stop v (fx+ i 1) b)))
+                 (cond ((fx= st 58) nil) ((tab-lf? st) (url-safe-range? v i b (sanitizeopts-schemes (san-o z)))) (t t))))
+              (t (url-safe-range? v i b (sanitizeopts-schemes (san-o z))))))))))
 
   ;; True when a URL attribute value is safe (see url-safe-range?).
   (def html-url-safe? ((url str) (schemes (map str bool))) -> bool (url-safe-range? url 0 (len url) schemes))
@@ -404,8 +408,7 @@
            (est (fx+ (len s) 1024))
            (cap-hi (if (fx< cap 67108848) (fx+ cap 16) 67108864))
            (init-cap (if (fx< est cap-hi) est cap-hi))
-           (sch (sanitizeopts-schemes o))
-           (smask (fxor (if (has sch "http") 1 0) (if (has sch "https") 2 0)))
+           (smask (compute-smask (sanitizeopts-schemes o)))
            (z (make-san m s strs ctags o smask bkt cls))
            ((sb !strbuf) (walk (strbuf-new init-cap) z m root (d/nd-get m root first) cap nil)))
       (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
@@ -417,7 +420,7 @@
       (go go (- (len w) 1) 0)))
 
   ;; Loop-invariant configuration for the compact register-resident streaming sanitizer loop.
-  ;; alcfg packs: amask(0..13) | smask(14..15) | la7(31..33) | lim-depth(34..43).
+  ;; alcfg packs: amask(0..13) | smask(14..17) | la7(26..28) | lim-depth(34..43).
   (struct StCfg (n i64) (z San) (cls str) (clens str) (cu64 str) (cmask str)
                 (tag-ht str) (alcfg i64) (cap i64))
 
@@ -451,15 +454,18 @@
   (def- st-scan-tag-slow ((s str) (pos i64) (n i64) (w7 i64)) -> i64
     (cond
       ((fx< pos 0) (st-scan-tag-slow s 0 n 0))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<articl")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 101)
-            (let ((c8 (byte s (fx+ pos 8)))) (or (fx= c8 32) (fx= c8 62))))
-       (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= (byte s (fx+ pos 8)) 62) 524288 0) (fxor (fxshl 2 12) (tg/tag article)))))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<strong")) (fx< (fx+ pos 7) n)
-            (let ((c7 (byte s (fx+ pos 7)))) (or (fx= c7 32) (fx= c7 62))))
-       (fxor (fxshl (fx+ pos 7) 20) (fxor (if (fx= (byte s (fx+ pos 7)) 62) 524288 0) (fxor (fxshl 6 12) (tg/tag strong)))))
-      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<sectio")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 110)
-            (let ((c8 (byte s (fx+ pos 8)))) (or (fx= c8 32) (fx= c8 62))))
-       (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= (byte s (fx+ pos 8)) 62) 524288 0) (fxor (fxshl 2 12) (tg/tag section)))))
+      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<articl")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 101))
+       (let ((c8 (byte s (fx+ pos 8))))
+         (if (or (fx= c8 32) (fx= c8 62))
+           (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= c8 62) 524288 0) (fxor (fxshl 2 12) (tg/tag article)))) 0)))
+      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<strong")) (fx< (fx+ pos 7) n))
+       (let ((c7 (byte s (fx+ pos 7))))
+         (if (or (fx= c7 32) (fx= c7 62))
+           (fxor (fxshl (fx+ pos 7) 20) (fxor (if (fx= c7 62) 524288 0) (fxor (fxshl 6 12) (tg/tag strong)))) 0)))
+      ((and (not (fx= w7 0)) (fx= w7 (st-lit "<sectio")) (fx< (fx+ pos 8) n) (fx= (byte s (fx+ pos 7)) 110))
+       (let ((c8 (byte s (fx+ pos 8))))
+         (if (or (fx= c8 32) (fx= c8 62))
+           (fxor (fxshl (fx+ pos 8) 20) (fxor (if (fx= c8 62) 524288 0) (fxor (fxshl 2 12) (tg/tag section)))) 0)))
       ((and (not (fx= w7 0))
             (let ((w6m (fxand w7 281474976710655)) (c6 (fxshr w7 48)))
               (and (or (fx= c6 32) (fx= c6 62))
@@ -643,8 +649,7 @@
       (t (not (urls-safe? s va vr (stcfg-z cfg) smask)))))
 
   ;; Compact 4-GPR single-pass clean-attribute scanner from i to `>`:
-  ;; ast = seen(0..25)|cnt(26..28)|dirty(29)|emit(30)|la7(31..33)|amask(34..49) (zero cfg loads on fast path!).
-  ;; Single-site SWAR/AVX value scan (keeps st-attrs-scan ~3.8 KiB L1i-hot!), unboxed i64 drop flag, immediate `>` exit.
+  ;; ast = seen(0..25)|rem-a(26..28)|dirty(29)|emit(30)|amask(34..47)|smask(48..51) (single-test attr limit countdown!).
   (def- st-attrs-scan ((cfg StCfg) (s str) (i i64) (ast i64)) -> i64
     (let ((n (len s)))
       (if (fx>= i n) -1
@@ -656,8 +661,8 @@
                       (w7 (if has15 (bytes-u56-at s j) 0))
                       (c1 (if has15 (fxand w7 255) (byte s j))))
                  (if (fx= c1 62) (fxor (fx+ j 1) 33554432)
-                   (let ((bit (fxshl 1 (fx- c1 97))) (cnt (fxand (fxshr ast 26) 7)))
-                     (if (or (fx< c1 97) (fx> c1 122) (fx>= cnt (fxand (fxshr ast 31) 7))
+                   (let ((bit (fxshl 1 (fx- c1 97))))
+                     (if (or (fx< c1 97) (fx> c1 122) (fx= (fxand ast 469762048) 0)
                              (not (fx= (fxand ast bit) 0)))
                        -1
                        (let* ((amask (fxshr ast 34))
@@ -689,7 +694,7 @@
                                         (fxor (fx+ nx1 1) (fxor 67108864 (fxshl i 27)))
                                         (fxor (fx+ nx1 1) 33554432))
                                       (fxor (fx+ nx1 1) (if (fx= (fxand ast 536870912) 0) 0 33554432)))
-                                    (st-attrs-scan cfg s nx1 (fxor (fx+ (fxor ast bit) 67108864) drop)))))
+                                    (st-attrs-scan cfg s nx1 (fxor (fx- (fxor ast bit) 67108864) drop)))))
                                ((fx= vr -1) -1)
                                (t (let ((er (st-val-ent-tail s (fx- -2 vr) n t)))
                                     (if (fx< er 0) -1
@@ -698,7 +703,7 @@
                                                            (and all-id? (or (fx= kind 0) https-ok
                                                                             (and (fx= kind 1) (st-url-clean-ok? s va vb (fxshr amask 14))))))
                                                      0 536870912)))
-                                        (st-attrs-scan cfg s (fx+ vb 1) (fxor (fx+ (fxor ast bit) 67108864) drop))))))))))))))))))))
+                                        (st-attrs-scan cfg s (fx+ vb 1) (fxor (fx- (fxor ast bit) 67108864) drop))))))))))))))))))))
 
   ;; Emits one kept clean attribute into non-empty sb (returns empty strbuf on cap overflow).
   (def- st-emit-one-fast ((sb !strbuf) (z San) (s str) (na i64) (va i64) (vb i64) (uk i64) (has-amp? bool) (cap i64)) -> !strbuf
@@ -906,10 +911,11 @@
       (t 0)))
 
   ;; Hot inline start-tag planner covering 98%+ of tags (cats 1..8 + tr/td/th); delegates rare cats to st-start-plan-cold.
+  ;; Reachable modes are strictly {6,8,12,13,14}, so (mode & 2) != 0 uniquely identifies {6,14} in one test instruction!
   (defmacro st-start-plan-fast! (mode flags cat tcls cur-cat)
     `(cond
        ((or (fx= ,tcls 0) (fx= ,tcls 5)) (st-start-plan-cold ,mode ,flags ,cat ,tcls))
-       ((or (fx= ,mode 6) (fx= ,mode 14))
+       ((not (fx= (fxand ,mode 2) 0))
         (let ((sp--mf (fxor (fxshl ,mode 16) ,flags)))
           (case ,cat
             ((1) (fxor 16777216 sp--mf))
@@ -932,23 +938,21 @@
       ((and (fx= mode 12) (fx= cat 23)) (fxor (fxshl 8 16) flags))
       ((and (fx= mode 8) (fx= cat 14))
        (fxor (fxshl 6 16) (fxor (fxand flags 33) (fxand (fxshr flags 8) 222))))
-      ((and (or (fx= mode 6) (fx= mode 14)) (fx= cat 12)) (fxor (fxshl mode 16) (fxand flags -33)))
-      ((and (or (fx= mode 6) (fx= mode 14)) (fx= cat 13)) (fxor (fxshl mode 16) (fxand flags -17)))
+      ((and (not (fx= (fxand mode 2) 0)) (fx= cat 12)) (fxor (fxshl mode 16) (fxand flags -33)))
+      ((and (not (fx= (fxand mode 2) 0)) (fx= cat 13)) (fxor (fxshl mode 16) (fxand flags -17)))
       (t -1)))
 
-  ;; Hot inline end-tag planner covering 99% of closing tags.
+  ;; Branchless hot inline end-tag planner covering 99% of closing tags (zero indirect jump table!).
   (defmacro st-end-plan-fast! (mode flags cat)
     `(cond
-       ((and (fx= ,mode 14) (fx= ,cat 25)) (fxor (fxshl 13 16) (fxand ,flags 65313)))
+       ((not (fx= (fxand ,mode 2) 0))
+        (cond
+          ((and (fx>= ,cat 1) (fx<= ,cat 7))
+           (fxor (fxshl ,mode 16)
+             (fx- (fxand ,flags (fxxor -1 (fxand (fxshr 2151686144 (fxshl ,cat 2)) 15))) (if (fx>= ,cat 6) 64 0))))
+          ((and (fx= ,mode 14) (fx= ,cat 25)) (fxor (fxshl 13 16) (fxand ,flags 65313)))
+          (t (st-end-plan-cold ,mode ,flags ,cat))))
        ((and (fx= ,mode 13) (fx= ,cat 24)) (fxor (fxshl 12 16) ,flags))
-       ((or (fx= ,mode 6) (fx= ,mode 14))
-        (case ,cat
-          ((1 2 4) (fxor (fxshl ,mode 16) ,flags))
-          ((3) (fxor (fxshl ,mode 16) (fxand ,flags -3)))
-          ((5) (fxor (fxshl ,mode 16) (fxand ,flags -5)))
-          ((6) (fxor (fxshl ,mode 16) (fx- ,flags 64)))
-          ((7) (fxor (fxshl ,mode 16) (fx- (fxand ,flags -9) 64)))
-          (else (st-end-plan-cold ,mode ,flags ,cat))))
        (t (st-end-plan-cold ,mode ,flags ,cat))))
 
   ;; Packs (sp(0..11), mode(12..15), flags(16..31), ci(32..47)) where ci = tid(0..7)|cat(8..12)|tcls(13..15) into one 48-bit fixnum.
@@ -956,17 +960,17 @@
     `(fxor ,sp (fxor (fxshl ,mode 12) (fxor (fxshl ,flags 16) (fxshl ,ci 32)))))
 
   ;; Non-discarding ` class="..."` fast path: if followed by `>`, done immediately; if followed by ` `, continues st-attrs-scan
-  ;; at r+1 with seen=4 ('c'), cnt=1, emit=1, la7(31..33), amask(34..49) packed (ZERO cfg loads inside st-attrs-scan!).
+  ;; at r+1 with seen=4 ('c'), rem-a=la7-1, emit=1, amask(34..47), smask(48..51) packed (ZERO cfg loads inside st-attrs-scan!).
   (defmacro st-scan-attrs-fast! (cfg s fb n alcfg emit)
-    `(let* ((sc--la7 (fxand ,alcfg 15032385536))
-            (sc--hi (fxor sc--la7 (fxshl (fxand ,alcfg 65535) 34))))
+    `(let* ((sc--la7 (fxand ,alcfg 469762048))
+            (sc--hi (fxor sc--la7 (fxshl (fxand ,alcfg 262143) 34))))
        (if (and (not (fx= ,emit 0)) (fx<= (fx+ ,fb 16) ,n) (not (fx= (fxand ,alcfg 1) 0)) (not (fx= sc--la7 0))
                 (u64= (bytes-u64-at ,s ,fb) (u64-or (u64-shl 574452595 32) 1634493216)))
          (let ((sc--r (st-val-w1-fast! ,s (fx+ ,fb 8) ,n)))
            (if (and (fx>= sc--r 0) (fx< (fx+ sc--r 1) ,n))
              (let ((sc--c (byte ,s (fx+ sc--r 1))))
                (cond ((fx= sc--c 62) (fx+ sc--r 2))
-                     ((fx= sc--c 32) (st-attrs-scan ,cfg ,s (fx+ sc--r 1) (fxor sc--hi 1140850692)))
+                     ((fx= sc--c 32) (st-attrs-scan ,cfg ,s (fx+ sc--r 1) (fxor (fx- sc--hi 67108864) 1073741828)))
                      (t -1)))
              (st-attrs-scan ,cfg ,s ,fb (fxor sc--hi 1073741824))))
          (st-attrs-scan ,cfg ,s ,fb (fxor sc--hi ,emit)))))
@@ -1065,8 +1069,7 @@
                             ((and (not (fx= emit 0)) (fx= astat 0))
                              (if (and (fx= kind 1) (fx< nx0 ,n) (not (fx= (byte ,s nx0) 60))
                                       (fx> ,rem 5)
-                                      (or (and (or (fx= mode 6) (fx= mode 14))
-                                               (or (fx<= cat 7) (fx= cat 12) (fx= cat 13)))
+                                      (or (and (not (fx= (fxand mode 2) 0)) (or (fx<= cat 7) (fx= cat 12) (fx= cat 13)))
                                           (and (fx= mode 13) (fx= cat 25))))
                                (let* ((k0 (st-text-stop! ,s nx0 ,n))
                                       (ec0 (if (and (fx< k0 ,n) (fx= (byte ,s k0) 38)) (st-id-text-ent! ,s k0 ,n) 0))
@@ -1133,12 +1136,11 @@
         (let ((c0 (byte s pos)))
           (if (fx= c0 60)
             (st-loop-lt! sb stk cfg s pos n run rem st)
-            (let* ((mode (fxand (fxshr st 12) 15))
-                   (k (cond ((or (fx= c0 38) (fx= c0 62)) pos)
-                            ((and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 60)) (fx+ pos 1))
-                            (t (st-text-stop! s (fx+ pos 1) n)))))
+            (let ((k (cond ((or (fx= c0 38) (fx= c0 62)) pos)
+                           ((and (fx< (fx+ pos 1) n) (fx= (byte s (fx+ pos 1)) 60)) (fx+ pos 1))
+                           (t (st-text-stop! s (fx+ pos 1) n)))))
               (cond
-                ((or (fx= mode 8) (fx= mode 12) (fx= mode 13))
+                ((fx= (fxand st 8192) 0)
                  (if (and (or (fx>= k n) (fx= (byte s k) 60))
                           (if (fx= k (fx+ pos 1)) (or (fx= c0 10) (fx= c0 32) (fx= c0 9) (fx= c0 12))
                             (tok/tok-ws-only? s pos k)))
@@ -1186,12 +1188,12 @@
                 (let* ((cap (h/htmllimits-output lim)) (est (fx+ n 1024))
                        (cap-hi (if (fx< cap 67108848) (fx+ cap 16) 67108864))
                        (init-cap (if (fx< est cap-hi) est cap-hi))
-                       (sch (sanitizeopts-schemes o)) (smask (fxor (if (has sch "http") 1 0) (if (has sch "https") 2 0)))
+                       (smask (compute-smask (sanitizeopts-schemes o)))
                        (z (make-san (i64-vec-make 0 0) s (pvec-empty) (pvec-empty) o smask bkt cls))
                        (dlim (h/htmllimits-depth lim)) (dlim-c (if (fx< dlim 512) dlim 512))
                        (la0 (h/htmllimits-attrs lim)) (la7 (cond ((fx<= la0 0) 0) ((fx> la0 7) 7) (t la0)))
                        (alcfg (fxor (compute-amask (sanitizeopts-attrs o))
-                                    (fxor (fxshl smask 14) (fxor (fxshl la7 31) (fxshl dlim-c 34)))))
+                                    (fxor (fxshl smask 14) (fxor (fxshl la7 26) (fxshl dlim-c 34)))))
                        (cfg (make-stcfg n z cls (tg/html-close-len-table) (tg/html-close-u64-table)
                                         (tg/html-close-mask-tid7) (tg/html-tag-fast-ht) alcfg cap)))
                   (st-loop (strbuf-new init-cap) (i64-vec-make (fx+ dlim-c 4) 0) cfg s 0 0

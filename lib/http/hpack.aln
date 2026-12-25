@@ -389,14 +389,17 @@
         (ring-get (htablelarge-ring lg) cs (fx- (fxshl 1 cs) 1) slot))))
 
   ;; Entry at relative index d (0 = newest); constant-shift cshift=4 vec-ref fast path for <= 4096 B tables!
+  ;; Non-inlined dynamic entry lookup (keeps dec-lit-idx-fast slim in L1i!).
   (def- tb-get ((tb HTable) (d i64)) -> HpackField
-    (if (fx< d (ht-rlen tb))
-      (recent-h-nth (htable-recent tb) d)
-      (let ((lg (htable-large tb)))
-        (if (null lg)
-          (let ((slot (fxand (fx- (ht-ins tb) d) 127)))
-            (vec-ref (vec-ref (htable-ring tb) (fxshr slot 4)) (fxand slot 15)))
-          (tb-get-large lg (ht-ins tb) d)))))
+    (cond
+      ((fx< d 0) (tb-get tb 0))
+      ((fx< d (ht-rlen tb)) (recent-h-nth (htable-recent tb) d))
+      (t
+       (let ((lg (htable-large tb)))
+         (if (null lg)
+           (let ((slot (fxand (fx- (ht-ins tb) d) 127)))
+             (vec-ref (vec-ref (htable-ring tb) (fxshr slot 4)) (fxand slot 15)))
+           (tb-get-large lg (ht-ins tb) d))))))
 
   ;; Inline Section 4.1 size of a stored field (avoids function-call overhead in hot decode loops).
   (defmacro field-size-inline (f)
@@ -406,9 +409,9 @@
   (defmacro fsz-byte (f)
     `(let ((z# (field-size-inline ,f))) (if (fx< z# 255) z# 255)))
 
-  ;; Section 4.1 size of a stored field.
+  ;; Non-inlined Section 4.1 size of a stored field (used on cold fb==255 / fallback paths to keep dec-fields-fast L1i-hot!).
   (def- field-size ((f HpackField)) -> i64
-    (field-size-inline f))
+    (if (fx< (len (hpackfield-name f)) 0) (field-size f) (field-size-inline f)))
 
   ;; Takes at most k elements from xs (used to drop evicted entries from recent).
   (def- take-h ((xs (list HpackField)) (k i64)) -> (list HpackField)
@@ -1017,7 +1020,7 @@
                             (sl1 (fxand (fx- ins d0) 127))
                             (f (vec-ref (vec-ref ring (fxshr sl1 4)) (fxand sl1 15)))
                             (fb (u8-vec-ref fsz sl1))
-                            (r2 (fx- rem-bf (fx+ (if (fx< fb 255) fb (field-size-inline f)) 268435456))))
+                            (r2 (fx- rem-bf (fx+ (if (fx< fb 255) fb (field-size f)) 268435456))))
                        (if (fx= (fxand r2 562950087639040) 0)
                          (let ((p1 (fx+ p 1)))
                            (if (fx< p1 end)
@@ -1028,7 +1031,7 @@
                                      (let* ((sl2 (fxand (fx- ins d2) 127))
                                             (f2 (vec-ref (vec-ref ring (fxshr sl2 4)) (fxand sl2 15)))
                                             (fb2 (u8-vec-ref fsz sl2))
-                                            (r3 (fx- r2 (fx+ (if (fx< fb2 255) fb2 (field-size-inline f2)) 268435456))))
+                                            (r3 (fx- r2 (fx+ (if (fx< fb2 255) fb2 (field-size f2)) 268435456))))
                                        (if (fx= (fxand r3 562950087639040) 0)
                                          (dec-fields-fast cfg tb s (fx+ p 2) r3 (cons f2 (cons f acc)))
                                          (dec-swar-err tb r3)))
@@ -1047,13 +1050,13 @@
                          (dec-swar-err tb r2))))))))
             (bind ((tb1 HTable) (f1 (? HpackField)) (q-esz i64))
                   (cond
-                    ((and (fx= b 31) (fx< (fx+ p 2) end) (fx<= (byte s (fx+ p 1)) 46))
-                     (dec-lit-never-fast cfg tb s p end (fxand rem-bf 134217727)))
                     ((or (and (fx> b 64) (fx< b 127))
                          (and (fx= b 127) (fx< (fx+ p 1) end) (fx< (byte s (fx+ p 1)) 128)))
                      (let* ((two (fx= b 127)) (q0 (if two (fx+ p 2) (fx+ p 1)))
                             (ix (if two (fx+ 63 (byte s (fx+ p 1))) (fx- b 64))))
                        (dec-lit-idx-fast cfg tb s q0 ix (fxand rem-bf 134217727))))
+                    ((and (fx= b 31) (fx< (fx+ p 2) end) (fx<= (byte s (fx+ p 1)) 46))
+                     (dec-lit-never-fast cfg tb s p end (fxand rem-bf 134217727)))
                     (t (values tb nil -1)))
               (if (and (fx>= q-esz 0) (not (null f1)))
                 (let ((r2 (fx- rem-bf (fx+ (fxshr q-esz 28) 268435456))))
@@ -1062,7 +1065,7 @@
                     (dec-swar-err tb r2)))
                 (bind ((tc HTable) (fc (? HpackField)) (qc i64) (ec (? HpackError))) (dec-fields-cold cfg tb s p end rem-bf)
                   (if (or (not (null ec)) (null fc)) (values tb nil ec)
-                    (let ((r2 (fx- rem-bf (fx+ (field-size-inline fc) 268435456))))
+                    (let ((r2 (fx- rem-bf (fx+ (field-size fc) 268435456))))
                       (if (fx= (fxand r2 562950087639040) 0)
                         (dec-fields-fast cfg tc s qc r2 (cons fc acc))
                         (dec-swar-err tb r2))))))))))))
@@ -1187,37 +1190,34 @@
   (def- str-hash-long ((sx str) (sn i64)) -> i64
     (fxand (bytes-crc32c sx 0 sn) 536870911))
 
-  ;; Full-byte 29-bit hash: compact inline imm32-prime mix for <= 28 B (covers 27B :path without crc32c call, zero jump table!)
-  ;; and str-hash-long (bytes-crc32c) for > 28 B (hashes 100% of every byte across all lengths!).
+  ;; Full-byte 29-bit hash: compact inline imm32-prime mix for <= 28 B (w1/w2 share a multiply at 22..28 B; repeated IDs
+  ;; never cancel, last 2 octets folded into bit 0) and str-hash-long (bytes-crc32c) for > 28 B.
   (defmacro str-hash-inline (x)
     `(let* ((sx# ,x) (sn# (len sx#)))
-       (cond
-         ((fx> sn# 28) (str-hash-long sx# sn#))
-         ((fx> sn# 21)
-          (let* ((w1# (bytes-u56-at sx# 7)) (w0# (bytes-u56-at sx# 0))
-                 (w2# (bytes-u56-at sx# 14)) (w3# (bytes-u56-at sx# (fx- sn# 7)))
-                 (h1# (fx* (fxxor w0# (fxshl sn# 56)) 16777619))
-                 (h2# (fx* (fxxor w1# (fxxor (fxshl w2# 1) (fxshr w3# 32))) 132721789))
-                 (h3# (fx* (fxxor (fxxor h1# h2#) (fxxor w3# (fxshr w3# 40))) 16777619)))
-            (fxand (fxxor h3# (fxxor (fxshr h3# 29) (fxshr h3# 15))) 536870911)))
-         ((fx> sn# 14)
-          (let* ((w1# (bytes-u56-at sx# 7)) (w0# (bytes-u56-at sx# 0)) (w2# (bytes-u56-at sx# (fx- sn# 7)))
-                 (h1# (fx* (fxxor w0# (fxshl sn# 56)) 16777619))
-                 (h2# (fx* (fxxor w1# (fxxor (fxshl w2# 1) (fxshr w2# 32))) 132721789))
-                 (h3# (fx* (fxxor h1# (fxxor h2# (fxshr w2# 40))) 16777619)))
-            (fxand (fxxor h3# (fxxor (fxshr h3# 29) (fxshr h3# 15))) 536870911)))
-         ((fx>= sn# 8)
-          (let* ((w1# (bytes-u56-at sx# (fx- sn# 7)))
-                 (h1# (fx* (fxxor (bytes-u56-at sx# 0) (fxshl sn# 56)) 16777619))
-                 (h2# (fx* (fxxor h1# w1#) 132721789)))
-            (fxand (fxxor h2# (fxshr h2# 29)) 536870911)))
-         ((fx>= sn# 4)
-          (let ((sh# (fx* (fxxor (fxor (bytes-u32-at sx# 0) (fxshl (bytes-u32-at sx# (fx- sn# 4)) 24)) (fxshl sn# 17)) 16777619)))
-            (fxand (fxxor sh# (fxshr sh# 29)) 536870911)))
-         (t (let* ((w0# (cond ((fx= sn# 3) (fxor (bytes-u16-at sx# 0) (fxshl (byte sx# 2) 16)))
-                              ((fx= sn# 2) (bytes-u16-at sx# 0)) ((fx= sn# 1) (byte sx# 0)) (t 0)))
-                   (sh# (fx* (fxxor w0# (fxshl sn# 24)) 16777619)))
-              (fxand (fxxor sh# (fxshr sh# 29)) 536870911))))))
+       (if (fx> sn# 28)
+         (str-hash-long sx# sn#)
+         (let ((h# (cond
+                     ((fx> sn# 21)
+                      (let* ((w0# (bytes-u56-at sx# 0)) (w1# (bytes-u56-at sx# 7))
+                             (w2# (bytes-u56-at sx# 14)) (w3# (bytes-u56-at sx# (fx- sn# 7)))
+                             (h1# (fx* (fxxor w0# (fxshl sn# 56)) 16777619))
+                             (h2# (fx* (fxxor h1# (fxxor w1# (fxshl w2# 1))) 132721789)))
+                        (fx* (fxxor h2# (fxxor w3# (fxshr w3# 40))) 16777619)))
+                     ((fx> sn# 14)
+                      (let* ((w0# (bytes-u56-at sx# 0)) (w1# (bytes-u56-at sx# 7)) (w2# (bytes-u56-at sx# (fx- sn# 7)))
+                             (h1# (fx* (fxxor w0# (fxshl sn# 56)) 16777619))
+                             (h2# (fx* (fxxor h1# w1#) 132721789)))
+                        (fx* (fxxor h2# (fxxor w2# (fxshr w2# 40))) 16777619)))
+                     ((fx>= sn# 8)
+                      (let* ((w1# (bytes-u56-at sx# (fx- sn# 7)))
+                             (h1# (fx* (fxxor (bytes-u56-at sx# 0) (fxshl sn# 56)) 16777619)))
+                        (fx* (fxxor h1# (fxxor w1# (fxshr w1# 40))) 132721789)))
+                     ((fx>= sn# 4)
+                      (fx* (fxxor (fxor (bytes-u32-at sx# 0) (fxshl (bytes-u32-at sx# (fx- sn# 4)) 24)) (fxshl sn# 17)) 16777619))
+                     (t (let ((w0# (cond ((fx= sn# 3) (fxor (bytes-u16-at sx# 0) (fxshl (byte sx# 2) 16)))
+                                         ((fx= sn# 2) (bytes-u16-at sx# 0)) ((fx= sn# 1) (byte sx# 0)) (t 0))))
+                          (fx* (fxxor w0# (fxshl sn# 24)) 16777619))))))
+           (fxand (fxxor h# (fxshr h# 29)) 536870911)))))
 
   ;; An empty encoder table: 4-field ETableCold (8x16 ring + 384B meta u8-vec + 256-bucket pflat) + 9-field ETable.
   (def- et-new ((max-size i64) (cap i64)) -> ETable
@@ -1919,12 +1919,13 @@
                               ((and (fx= vl# 4) (fx= (bytes-u32-at v# 0) 1886680168)) 6) (t 0))))
                      (t 0)))))
        (if (fx> sv# 0) sv#
-         (let* ((eid# (i32-vec-ref (etable-sids ,tb) si#))
-                (ic# (etable-icnt ,tb))
-                (ins# (fxand ic# 1073741823))
-                (cnt# (fxand (fxshr ic# 30) 1048575)))
-           (if (and (fx> eid# (fx- ins# cnt#)) (str-eq? (vec-ref (etable-svals ,tb) si#) v#))
-             (fx+ 62 (fx- ins# eid#)) 0)))))
+         (let ((eid# (i32-vec-ref (etable-sids ,tb) si#)))
+           (if (fx<= eid# 0) 0
+             (let* ((ic# (etable-icnt ,tb))
+                    (ins# (fxand ic# 1073741823))
+                    (cnt# (fxand (fxshr ic# 30) 1048575)))
+               (if (and (fx> eid# (fx- ins# cnt#)) (str-eq? (vec-ref (etable-svals ,tb) si#) v#))
+                 (fx+ 62 (fx- ins# eid#)) 0)))))))
 
   ;; Cold non-inlined Huffman pair-table promoter (keeps 1.5 KiB fill-pair-rows/copy-enc32-lo out of hot enc-loop!).
   (def- promote-enc-cfg ((cfg HpackEncCfg) (g i64)) -> HpackEncCfg
@@ -1943,24 +1944,18 @@
              (rep (hpackfield-rep f))
              (nlen (len nm))
              (si0 (static-name-fast-inline nm nlen))
-             (hit (if (fx> si0 0) (if (fx= rep 3) -1 (enc-hit-static tb si0 v)) 0)))
-        (cond
-          ((fx> hit 0)
-           (enc-loop (if (fx< hit 127) (strbuf-push-byte! sb (fxor 128 hit))
-                       (enc-cold-emit sb hcodes huff (fxshl hit 2) nm v))
-                     cfg (cdr fs) tb hcodes huff))
-          ((fx< hit 0)
-           (let ((pfx (if (fx< si0 15) (fxor 16 si0) (fxor 65567 (fxshl (fx- si0 15) 8)))))
-             (enc-loop (hf/huff-push-prefixed-str sb hcodes pfx v huff) cfg (cdr fs) tb hcodes huff)))
-          (t
-           (bind ((tb2 ETable) (act i64)) (enc-cold-plan cfg tb nm v rep si0)
-             (let ((aix (fxshr act 2)) (ak (fxand act 3)))
-               (cond
-                 ((and (fx= ak 3) (fx> aix 0) (fx< aix 191))
-                  (let ((pfx (if (fx< aix 63) (fxor 64 aix) (fxor 65663 (fxshl (fx- aix 63) 8)))))
-                    (enc-loop (hf/huff-push-prefixed-str sb hcodes pfx v huff)
-                              cfg (cdr fs) tb2 hcodes huff)))
-                 (t (enc-loop (enc-cold-emit sb hcodes huff act nm v) cfg (cdr fs) tb2 hcodes huff))))))))))
+             (hit (if (and (fx> si0 0) (not (fx= rep 3))) (enc-hit-static tb si0 v) 0)))
+        (if (fx> hit 0)
+          (enc-loop (if (fx< hit 127) (strbuf-push-byte! sb (fxor 128 hit))
+                      (enc-cold-emit sb hcodes huff (fxshl hit 2) nm v))
+                    cfg (cdr fs) tb hcodes huff)
+          (bind ((tb2 ETable) (act i64)) (enc-cold-plan cfg tb nm v rep si0)
+            (let ((aix (fxshr act 2)) (ak (fxand act 3)))
+              (if (and (fx= ak 3) (fx> aix 0) (fx< aix 191))
+                (let ((pfx (if (fx< aix 63) (fxor 64 aix) (fxor 65663 (fxshl (fx- aix 63) 8)))))
+                  (enc-loop (hf/huff-push-prefixed-str sb hcodes pfx v huff)
+                            cfg (cdr fs) tb2 hcodes huff))
+                (enc-loop (enc-cold-emit sb hcodes huff act nm v) cfg (cdr fs) tb2 hcodes huff))))))))
 
   ;; Cold non-inlined encoder entry for pending table-size updates (keeps hot hpack-encode ~300 B in L1i!).
   (def- hpack-encode-pending ((e HpackEncoder) (fs (list HpackField)) (g i64)) -> (values HpackEncoder str)
