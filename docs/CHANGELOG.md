@@ -27,6 +27,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [AlienDW-GPU](../bench/verify/dw_gpu/verify_lean.aln) Lean proof gates from Bash and Python to Alien. All three now
   compile the exact text they checked, replay it through the kernel with `leanchecker` and audit every compiled constant.
 
+- Moved the [AlienGames benchmark runner](../bench/games/README.md) from JavaScript to Alien.
+  A bridge of 50 lines remains for Go Wasm and zlib on V8.
+
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 

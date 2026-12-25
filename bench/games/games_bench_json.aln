@@ -1,0 +1,233 @@
+;;; bench/games/games_bench_json.aln -- JSON values and JavaScript number text for the AlienGames benchmark runner.
+;;; Pure (--caps none). The child benchmarks print JSON, and results.json keeps the key order, number text and layout
+;;; of JSON.stringify(value, null, 2), which the sorted sjson encoder does not.
+
+(module games_bench_json
+  (export Json JNull JBool JNum JStr JArr JObj
+          decode field with-field show pretty num-text fixed-text fixed finite-p whole-p le)
+  (import result :as res)
+  (import sjson :as j)
+
+  ;; JSON tree. Numbers are doubles, as in JavaScript, and JObj keeps its members in output order.
+  (data Json
+    (JNull)
+    (JBool (flag bool))
+    (JNum (value f64))
+    (JStr (text str))
+    (JArr (items (list Json)))
+    (JObj (members (list (pair str Json)))))
+
+  ;; ---- Decoding ----
+
+  ;; View a decoded value at the type its predicate has just established.
+  (def- (as-type a b) ((v a)) -> b (get (map 0 v) 0))
+
+  ;; Convert a decoded sjson value.
+  (def- (convert a) ((v a)) -> Json
+    (cond
+      ((stringp v) (JStr (as-type v)))
+      ((f64p v) (JNum (as-type v)))
+      ((numberp v) (JNum (f64 v)))
+      ((eq v '__sjson_true) (JBool t))
+      ((eq v '__sjson_false) (JBool nil))
+      ((vecp v) (JArr (convert-items (as-type v) (fx- (len v) 1) nil)))
+      ((mapp v) (JObj (convert-members (as-type v) (map-keys (as-type v)) nil)))
+      (t (JNull))))
+
+  ;; Convert array elements i down to 0 onto acc.
+  (def- (convert-items a) ((v (vec a)) (i i64) (acc (list Json))) -> (list Json)
+    (if (fx< i 0) acc (convert-items v (fx- i 1) (cons (convert (at v i)) acc))))
+
+  ;; Convert the members named by keys, in that order.
+  (def- (convert-members a) ((m (map str a)) (keys (list str)) (acc (list (pair str Json)))) -> (list (pair str Json))
+    (if (null keys)
+      (reverse acc)
+      (convert-members m (cdr keys) (cons (cons (car keys) (convert (get m (car keys)))) acc))))
+
+  ;; in-range-p of every array element.
+  (def- items-in-range-p ((items (list Json))) -> bool
+    (or (null items) (and (in-range-p (car items)) (items-in-range-p (cdr items)))))
+
+  ;; in-range-p of every object member.
+  (def- members-in-range-p ((ms (list (pair str Json)))) -> bool
+    (or (null ms) (and (in-range-p (cdr (car ms))) (members-in-range-p (cdr ms)))))
+
+  ;; True when every number in v is finite. sjson keeps whole numbers exact, so 309 digits only overflow in convert.
+  (def- in-range-p ((v Json)) -> bool
+    (match v
+      ((JNum x) (finite-p x))
+      ((JArr items) (items-in-range-p items))
+      ((JObj ms) (members-in-range-p ms))
+      (_ t)))
+
+  ;; Parse strict JSON text. Duplicate keys, trailing text and numbers outside the f64 range are errors.
+  (def decode ((text str)) -> (res/Result Json str)
+    (let ((r (j/decode text)))
+      (if (eq (car r) 'ok)
+        (let ((v (convert (cdr r))))
+          (if (in-range-p v) (res/Ok v) (res/Err "whole number overflows f64 range")))
+        (res/Err (str (cdr r))))))
+
+  ;; ---- Objects ----
+
+  ;; Find key among members.
+  (def- find-member ((ms (list (pair str Json))) (key str)) -> (? Json)
+    (cond
+      ((null ms) nil)
+      ((equal (car (car ms)) key) (cdr (car ms)))
+      (t (find-member (cdr ms) key))))
+
+  ;; Member of an object, or nil when the member is absent or v is not an object. A JSON null member is JNull.
+  (def field ((v (? Json)) (key str)) -> (? Json)
+    (if (null v) nil
+      (match v ((JObj ms) (find-member ms key)) (_ nil))))
+
+  ;; Replace key among members, or append it.
+  (def- set-member ((ms (list (pair str Json))) (key str) (v Json) (acc (list (pair str Json)))) ->
+        (list (pair str Json))
+    (cond
+      ((null ms) (reverse (cons (cons key v) acc)))
+      ((equal (car (car ms)) key) (append (reverse (cons (cons key v) acc)) (cdr ms)))
+      (t (set-member (cdr ms) key v (cons (car ms) acc)))))
+
+  ;; Copy of an object with one member set. Any other value is returned unchanged.
+  (def with-field ((o Json) (key str) (v Json)) -> Json
+    (match o ((JObj ms) (JObj (set-member ms key v nil))) (_ o)))
+
+  ;; ---- Numbers ----
+
+  ;; False for infinities and NaN.
+  (def finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; a <= b for finite numbers.
+  (def le ((a f64) (b f64)) -> bool (not (f64> a b)))
+
+  ;; n zero digits.
+  (def- zeros ((n i64) (acc str)) -> str
+    (if (fx<= n 0) acc (zeros (fx- n 1) (cat acc "0"))))
+
+  ;; Index after the last digit of s that is not zero.
+  (def- trimmed-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 48)) (trimmed-end s (fx- n 1)) n))
+
+  ;; Index of the first digit of s that is not zero.
+  (def- leading-zeros ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (fx= (byte s i) 48)) (leading-zeros s (fx+ i 1)) i))
+
+  ;; Lay out decimal digits (no leading or trailing zeros) whose point sits after digit point, by the rules of
+  ;; JavaScript Number::toString: plain text from 1e-6 up to 1e21, else an exponent.
+  (def- layout ((digits str) (point i64)) -> str
+    (let ((k (len digits)))
+      (cond
+        ((and (fx<= k point) (fx<= point 21)) (cat digits (zeros (fx- point k) "")))
+        ((and (fx> point 0) (fx<= point 21)) (cat (sub digits 0 point) "." (sub digits point k)))
+        ((and (fx> point -6) (fx<= point 0)) (cat "0." (zeros (fx- 0 point) "") digits))
+        (t
+         (let ((e (fx- point 1)))
+           (cat (sub digits 0 1) (if (fx= k 1) "" (cat "." (sub digits 1 k))) (if (fx< e 0) "e-" "e+")
+                (str (if (fx< e 0) (fx- 0 e) e))))))))
+
+  ;; num-text of finite x > 0, from its shortest round-trip digits.
+  (def- positive-text ((x f64)) -> str
+    (let* ((s (f64->str x))
+           (e-at (string-find s "e" 0))
+           (mant (if (fx< e-at 0) s (sub s 0 e-at)))
+           (e-from (if (and (fx>= e-at 0) (fx= (byte s (fx+ e-at 1)) 43)) (fx+ e-at 2) (fx+ e-at 1)))
+           (e (if (fx< e-at 0) 0 (int (sub s e-from (len s)))))
+           (dot (string-find mant "." 0))
+           (whole (if (fx< dot 0) (len mant) dot))
+           (all (if (fx< dot 0) mant (cat (sub mant 0 dot) (sub mant (fx+ dot 1) (len mant)))))
+           (skip (leading-zeros all 0)))
+      (layout (sub all skip (trimmed-end all (len all))) (fx- (fx+ whole e) skip))))
+
+  ;; Text JSON.stringify gives a number: -0 prints 0 and a value that is not finite prints null.
+  (def num-text ((x f64)) -> str
+    (cond
+      ((not (finite-p x)) "null")
+      ((f64= x 0.0) "0")
+      ((f64< x 0.0) (cat "-" (positive-text (f64- 0.0 x))))
+      (t (positive-text x))))
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int
+    (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x > 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits x))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1))))
+      (if (>= shift 0)
+        (* num (power 2 shift 1))
+        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+
+  ;; JavaScript text of a number that is not finite.
+  (def- non-finite-text ((x f64)) -> str
+    (cond
+      ((f64> x 0.0) "Infinity")
+      ((f64< x 0.0) "-Infinity")
+      (t "NaN")))
+
+  ;; JavaScript x.toFixed(digits) for digits in 1..20. Like toFixed, a tiny negative x gives "-0.00" and -0 gives
+  ;; "0.00".
+  (def fixed-text ((x f64) (digits i64)) -> str
+    (let ((mag (if (f64< x 0.0) (f64- 0.0 x) x)))
+      (cond
+        ((not (finite-p x)) (non-finite-text x))
+        ((not (f64< mag 1.0e21)) (num-text x))
+        (t
+         (let* ((raw (if (f64= mag 0.0) "0" (str (scaled mag digits))))
+                (text (cat (zeros (fx- (fx+ digits 1) (len raw)) "") raw))
+                (cut (fx- (len text) digits)))
+           (cat (if (f64< x 0.0) "-" "") (sub text 0 cut) "." (sub text cut (len text))))))))
+
+  ;; JavaScript Number(x.toFixed(digits)), which keeps infinities and NaN.
+  (def fixed ((x f64) (digits i64)) -> f64 (if (finite-p x) (f64 (fixed-text x digits)) x))
+
+  ;; JavaScript Number.isInteger. Doubles of 2^52 or more in size have no fraction bits.
+  (def whole-p ((x f64)) -> bool
+    (and (finite-p x)
+         (or (f64> x 4.503599627370496e15) (f64< x -4.503599627370496e15) (f64= (f64 (f64->int x)) x))))
+
+  ;; ---- Output ----
+
+  ;; Indentation one level deeper, or nil for one-line text.
+  (def- deeper ((ind (? str))) -> (? str) (if (null ind) nil (cat ind "  ")))
+
+  ;; Members of a container on separate lines closed at indentation ind, or on one line when ind is nil.
+  (def- block ((open str) (close str) (items (list str)) (ind (? str))) -> str
+    (cond
+      ((null items) (cat open close))
+      ((null ind) (cat open (string-join items ", ") close))
+      (t (cat open "\n  " ind (string-join items (cat ",\n  " ind)) "\n" ind close))))
+
+  ;; Render array items at indentation ind.
+  (def- item-texts ((items (list Json)) (ind (? str)) (acc (list str))) -> (list str)
+    (if (null items) (reverse acc) (item-texts (cdr items) ind (cons (render (car items) ind) acc))))
+
+  ;; Render object members at indentation ind.
+  (def- member-texts ((ms (list (pair str Json))) (ind (? str)) (acc (list str))) -> (list str)
+    (if (null ms)
+      (reverse acc)
+      (let ((m (car ms)))
+        (member-texts (cdr ms) ind (cons (cat (j/encode (car m)) ": " (render (cdr m) ind)) acc)))))
+
+  ;; Render v, whose first line is already indented by ind.
+  (def- render ((v Json) (ind (? str))) -> str
+    (match v
+      ((JNull) "null")
+      ((JBool flag) (if flag "true" "false"))
+      ((JNum x) (num-text x))
+      ((JStr s) (j/encode s))
+      ((JArr items) (block "[" "]" (item-texts items (deeper ind) nil) ind))
+      ((JObj ms) (block "{" "}" (member-texts ms (deeper ind) nil) ind))))
+
+  ;; JSON.stringify(v, null, 2).
+  (def pretty ((v Json)) -> str (render v ""))
+
+  ;; One-line text of a value inside an error message.
+  (def show ((v (? Json))) -> str
+    (if (null v) "undefined" (render v nil))))

@@ -1,0 +1,1045 @@
+#!/usr/bin/env alien-run
+;;; tests/game/test_games_bench_runner.aln -- Regression suite for bench/games/run_all_benchmarks.aln.
+;;;
+;;; Usage: build/alien-run --lib-dir lib tests/game/test_games_bench_runner.aln
+;;;
+;;; Compiles every module with strict types and IR verification, the pure ones under --caps none. Runs the compiled
+;;; benchmark without ALIEN_SCRIPT_PATH in a stand-in checkout whose tools print fixed results, and requires the bytes
+;;; the former JavaScript runner wrote for the same results. Plants faults in every child, checks number text against
+;;; Node, and ends with one live run in this checkout. Needs Node. The live run also uses Go and Bun when present.
+;;; --stand-in BENCHMARK runs only the stand-in groups, on a compiled benchmark. The suite runs itself that way with
+;;; TMPDIR inside this checkout and with a relative TMPDIR that needs quoting.
+
+(import sh :as sh)
+(import sjson :as j)
+
+;; Shared paths: checkout, compiled benchmark, Node and the private work directory.
+(struct Ctx (root str) (elf str) (node str) (dir str))
+
+;; Exit status, stdout and stderr.
+(type Out (tuple i64 str str))
+
+;; Environment changes for a child: a value, or nil to unset.
+(type EnvPairs (list (pair str (? str))))
+
+;; Report a failed condition and return it.
+(def- chk ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "[FAIL] " msg)) nil)))
+
+;; Print a passing line.
+(def- pass ((msg str)) -> bool !io (progn (print (cat "[PASS] games_bench_runner: " msg)) t))
+
+;; True when s contains needle.
+(def- has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Replace the first occurrence of old in s, which must exist.
+(def- swap ((s str) (old str) (new str)) -> str
+  (let ((hit (string-find s old 0)))
+    (if (fx< hit 0) (error (cat "fixture lacks: " old)) (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))))))
+
+;; Apply several swaps in order.
+(def- swaps ((s str) (pairs (list (pair str str)))) -> str
+  (if (null pairs) s (swaps (swap s (car (car pairs)) (cdr (car pairs))) (cdr pairs))))
+
+;; Replace every occurrence of old in s from pos.
+(def- swap-all ((s str) (old str) (new str) (pos i64)) -> str
+  (let ((hit (string-find s old pos)))
+    (if (fx< hit 0)
+      s
+      (swap-all (cat (sub s 0 hit) new (sub s (fx+ hit (len old)) (len s))) old new (fx+ hit (len new))))))
+
+;; Path of a file under the checkout.
+(def- src ((ctx Ctx) (name str)) -> str (sh/path-join (ctx-root ctx) name))
+
+;; ---- Compile gates ----
+
+;; Modules that must compile without any capability.
+(def- pure-modules () -> (list str)
+  (list "games_bench_json" "games_bench_checks" "games_bench_report" "games_bench_selftest"))
+
+;; Compile one source with strict types, -O2 and IR verification.
+(def- strict-build ((ctx Ctx) (path str) (extra (list str))) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 300 nil
+             (append (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--strict-types" "-O2" "--verify-ir"
+                           "--file" (src ctx path))
+                     extra)
+             "")))
+    (chk (fx= (at r 0) 0) (cat path " --strict-types -O2 --verify-ir: " (at r 1) (at r 2)))))
+
+;; Compile the pure modules in turn.
+(def- build-pure ((ctx Ctx) (names (list str))) -> bool (!io !fs-ro !exec)
+  (or (null names)
+      (and (strict-build ctx (cat "bench/games/" (car names) ".aln")
+                         (list "--caps" "none" "--lib" "--out-obj" (sh/path-join (ctx-dir ctx) (cat (car names) ".o"))))
+           (build-pure ctx (cdr names)))))
+
+;; Compile everything, this suite included.
+(def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
+  (and (build-pure ctx (pure-modules))
+       (strict-build ctx "bench/games/run_all_benchmarks.aln" (list "--out-elf" (ctx-elf ctx)))
+       (strict-build ctx "tests/game/test_games_bench_runner.aln"
+                     (list "--out-elf" (sh/path-join (ctx-dir ctx) "suite")))
+       (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none")))
+
+;; ---- JavaScript bridge ----
+
+;; True when every line of text from pos is at most 120 columns and packs at most one statement.
+(def- lines-ok ((text str) (pos i64)) -> bool !io
+  (let ((end (string-find text "\n" pos)))
+    (if (fx< end 0)
+      (chk (fx= pos (len text)) "bridge must end with a newline")
+      (let* ((line (sub text pos end)) (semi (string-find line ";" 0)))
+        (if (and (fx<= (len line) 120)
+                 (or (fx< semi 0) (has-text line "for (") (fx< (string-find line ";" (fx+ semi 1)) 0)))
+          (lines-ok text (fx+ end 1))
+          (chk nil (cat "bridge line is over 120 columns or packs statements: " line)))))))
+
+;; True when text has none of the words.
+(def- lacks-all ((text str) (words (list str))) -> bool !io
+  (or (null words)
+      (and (chk (not (has-text text (car words))) (cat "bridge must leave '" (car words) "' to Alien"))
+           (lacks-all text (cdr words)))))
+
+;; Count line breaks in text from pos.
+(def- count-lines ((text str) (pos i64) (n i64)) -> i64
+  (let ((end (string-find text "\n" pos))) (if (fx< end 0) n (count-lines text (fx+ end 1) (fx+ n 1)))))
+
+;; Requests without an operation of the bridge, some of which every JavaScript object inherits a member for.
+(def- unknown-requests () -> (list (list str))
+  (list nil (list "") (list "median") (list "constructor" "x") (list "toString") (list "hasOwnProperty" "sizes")
+        (list "__proto__")))
+
+;; The bridge must refuse each request and print nothing.
+(def- refuses-all ((ctx Ctx) (requests (list (list str)))) -> bool (!io !fs-ro !exec)
+  (or (null requests)
+      (let ((r (sh/exec-timeout 60 nil (append (list (ctx-node ctx) (src ctx "bench/games/games_v8_bridge.mjs"))
+                                               (car requests)) "")))
+        (and (chk (and (not (fx= (at r 0) 0)) (equal (at r 1) "") (has-text (at r 2) "unknown operation"))
+                  (cat "bridge accepted '" (string-join (car requests) " ") "': " (at r 1) (at r 2)))
+             (refuses-all ctx (cdr requests))))))
+
+;; Stand-in for wasm_exec.js. Its clock advances 5 ms per kernel call and 1 s per array push, so a sample is 5 only when
+;; the clock was read before the push. A kernel returns its number, 100 or 200, plus the count of calls so far, and
+;; throws unless the first call of each kernel is the 20-tick warmup and all others have 300 ticks.
+(def- fake-go () -> str
+  (string-join
+    (list "let clock = 0;"
+          "let calls = 0;"
+          "Object.defineProperty(globalThis, 'performance', { value: { now: () => clock } });"
+          "const push = Array.prototype.push;"
+          "Array.prototype.push = function (...items) { clock += 1000; return push.apply(this, items); };"
+          "const kernel = (base) => (ticks) => {"
+          "  calls++;"
+          "  if (ticks !== (calls <= 2 ? 20 : 300)) throw new Error(`call ${calls} got ${ticks} ticks`);"
+          "  clock += 5;"
+          "  return base + calls;"
+          "};"
+          "globalThis.Go = class {"
+          "  run() { globalThis.goBenchG1 = kernel(100); globalThis.goBenchG2 = kernel(200); }"
+          "};")
+    "\n"))
+
+;; Node program that prints the raw and gzip-9 size of a file, and fails when the default level gives the same size.
+(def- gzip-source () -> str
+  (cat "const file = require('fs').readFileSync(process.argv[1]);"
+       "const size = (level) => require('zlib').gzipSync(file, { level }).byteLength;"
+       "if (size(9) === size(-1)) process.exit(1);"
+       "console.log(JSON.stringify([[file.byteLength, size(9)]]));"))
+
+;; The bridge warms up, times and reports the Go kernels in order, and packs files at gzip level 9.
+(def- check-bridge-replies ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (src ctx "bench/games/games_v8_bridge.mjs"))
+         (go-js (sh/path-join (ctx-dir ctx) "fake_go.js"))
+         (wasm (sh/path-join (ctx-dir ctx) "empty.wasm"))
+         (sample (src ctx "lib/sjson.aln"))
+         (_js (write-file go-js (fake-go)))
+         (made (sh/exec-timeout 60 nil (list "sh" "-c" "printf '\\000asm\\001\\000\\000\\000' >\"$1\"" "_" wasm) ""))
+         (go (sh/exec-timeout 60 nil (list (ctx-node ctx) path "go-wasm" go-js wasm "20" "300" "7") ""))
+         (sizes (sh/exec-timeout 60 nil (list (ctx-node ctx) path "sizes" sample) ""))
+         (want (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (gzip-source) sample) "")))
+    (and (chk (fx= (at made 0) 0) "write empty.wasm")
+         (chk (equal (at go 1)
+                     (cat "{\"g1\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[103,104,105,106,107,108,109]},"
+                          "\"g2\":{\"samples\":[5,5,5,5,5,5,5],\"checksums\":[210,211,212,213,214,215,216]}}\n"))
+              (cat "bridge go-wasm: " (at go 1) (at go 2)))
+         (chk (and (fx= (at want 0) 0) (equal (at sizes 1) (at want 1)))
+              (cat "bridge sizes: " (at sizes 1) (at sizes 2) "want gzip-9: " (at want 1))))))
+
+;; The bridge stays small and readable, parses, holds no statistics or reports, and answers only its two operations.
+(def- check-bridge ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (src ctx "bench/games/games_v8_bridge.mjs"))
+         (text (read-file path))
+         (parsed (sh/exec-timeout 60 nil (list (ctx-node ctx) "--check" path) "")))
+    (and (chk (fx<= (count-lines text 0 0) 60) "bridge exceeds 60 lines")
+         (lines-ok text 0)
+         (lacks-all text (list ".sort" "toFixed" "median" "checksum_raw" "writeFile" "console." "process.env" "SKIP"))
+         (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+         (refuses-all ctx (unknown-requests))
+         (check-bridge-replies ctx)
+         (pass "V8 bridge is small, warms up, times only the kernels, packs at level 9 and refuses other operations"))))
+
+;; ---- Number text against Node ----
+
+;; Program that prints bits, num-text and fixed-text for random bit patterns, decimal ties and edge values.
+(def- probe-source () -> str
+  (string-join
+    (list "(import games_bench_json :as js)"
+          ";; One line: bits, JSON text and toFixed text of x."
+          "(def- show ((x f64)) -> bool !io"
+          "  (progn (print (cat (str (f64->bits x)) \" \" (js/num-text x) \" \" (js/fixed-text x 2) \" \""
+          "                     (js/fixed-text x 4) \" \" (js/num-text (js/fixed x 3)))) t))"
+          ";; Random patterns, each with a tie or near-tie such as 12.345 or -0.0005."
+          "(def- run ((n i64) (seed int)) -> i64 !io"
+          "  (if (fx= n 0) 0"
+          "    (let* ((next (mod (+ (* seed 6364136223846793005) 1442695040888963407) 18446744073709551616))"
+          "           (x (bits->f64 next)) (k (f64 (- (mod (/ next 4294967296) 2000001) 1000000))))"
+          "      (show x)"
+          "      (show (f64/ k 2000.0))"
+          "      (show (f64/ k 1024.0))"
+          "      (show (f64* k 1.0e15))"
+          "      (run (fx- n 1) next))))"
+          ";; Edge values, then n random rounds."
+          "(def- edges ((xs (list f64))) -> i64 !io"
+          "  (if (null xs) (run 1500 20260102) (progn (show (car xs)) (edges (cdr xs)))))"
+          "(def xa-cli-main () -> i64 !io"
+          "  (edges (list 0.0 -0.0 5.0e-324 -5.0e-324 1.7976931348623157e308 1.0e21 -1.0e21 999999999999999900000.0"
+          "               1.0e20 1.0e-6 9.999999e-7 1.0e-7 -1.5e-7 0.005 1.005 -1.005 2.675 0.125 -0.125"
+          "               1125899906842624.5 4503599627370497.5 9007199254740993.0 123456789012345680000.0"
+          "               6801931.069121755 0.00005"
+          "               450.0 (bits->f64 9218868437227405312) (bits->f64 18442240474082181120)"
+          "               (bits->f64 9221120237041090560))))")
+    "\n"))
+
+;; Node program that recomputes each line and prints the first difference, or the line count.
+(def- oracle-source () -> str
+  (string-join
+    (list "const lines = require('fs').readFileSync(0, 'utf8').trim().split('\\n');"
+          "for (const line of lines) {"
+          "  const bits = line.split(' ')[0];"
+          "  const x = new Float64Array(new BigUint64Array([BigInt.asUintN(64, BigInt(bits))]).buffer)[0];"
+          "  const want = [bits, JSON.stringify(x), x.toFixed(2), x.toFixed(4),"
+          "    JSON.stringify(Number(x.toFixed(3)))].join(' ');"
+          "  if (line !== want) { console.log(`got ${line}, want ${want}`); process.exit(1); }"
+          "}"
+          "console.log(lines.length);")
+    "\n"))
+
+;; Number text equals JSON.stringify and toFixed on thousands of values.
+(def- check-numbers ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join (ctx-dir ctx) "probe")) (probe (sh/path-join dir "probe.aln")))
+    (sh/mkdir-p dir)
+    (write-file probe (cat (probe-source) "\n"))
+    (write-file (sh/path-join dir "games_bench_json.aln") (read-file (src ctx "bench/games/games_bench_json.aln")))
+    (let* ((r (sh/exec-timeout 300 nil (list (src ctx "build/alien-run") "--lib-dir" (src ctx "lib") probe) ""))
+           (o (sh/exec-timeout 60 nil (list (ctx-node ctx) "-e" (oracle-source)) (at r 1))))
+      (and (chk (fx= (at r 0) 0) (cat "number probe: " (at r 2)))
+           (chk (fx= (at o 0) 0) (cat "number text differs from JavaScript: " (at o 1) (at o 2)))
+           (chk (fx> (string-to-number (sub (at o 1) 0 (fx- (len (at o 1)) 1))) 5000) "number probe printed too little")
+           (pass (cat (sub (at o 1) 0 (fx- (len (at o 1)) 1)) " values print like JSON.stringify and toFixed"))))))
+
+;; ---- Stand-in checkout ----
+
+;; Kernel record in bench_w4.mjs form; the fields hold number text.
+(def- kernel ((lo str) (med str) (hi str) (sum str)) -> str
+  (cat "{\"ticks\": 300, \"runs\": 7, \"median_ms\": " med ", \"us_per_tick\": 1, \"min_ms\": " lo ", \"max_ms\": " hi
+       ", \"checksum\": 1, \"checksum_raw\": " sum "}"))
+
+;; bench_w4.mjs output with the four given kernels.
+(def- suite-json ((runtime str) (al1 str) (js1 str) (al2 str) (js2 str)) -> str
+  (cat "{\"runtime\": \"" runtime "\", \"g1_swarm_5k\": {\"alien_wasm_o2\": " al1 ", \"js_float64array\": " js1
+       ", \"speedup_alien_vs_js\": 999}, \"g2a_collide_200\": {\"alien_wasm_o2\": " al2 ", \"js_float64array\": " js2
+       ", \"speedup_alien_vs_js\": 999}}\n"))
+
+;; Node output: median ties that binary rounding settles, whole and exponent number text.
+(def- node-json () -> str
+  (suite-json "Node v24.0.0" (kernel "8" "8.125" "9.5" "6801931.069121755")
+              (kernel "10.283" "10.283" "1.1e1" "6801931.069121756")
+              (kernel "9.75" "10.005" "11.0" "335502.04191720847") (kernel "12" "14.175" "15" "335502.04191720847")))
+
+;; Bun output, where Alien loses G2A.
+(def- bun-json () -> str
+  (suite-json "Bun 1.3.0" (kernel "8.5" "8.753" "9" "6801931.069121755") (kernel "11" "11.301" "12" "6801931.069121756")
+              (kernel "10" "12.345" "13" "335502.04191720847") (kernel "10" "11.291" "12" "335502.04191720847")))
+
+;; Bridge reply for Go: unsorted samples and equal checksums. Go beats Alien on G1.
+(def- go-json () -> str
+  (cat "{\"g1\": {\"samples\": [9.5, 7.0005, 6.25, 88.125, 7.0004999999999997, 6.5, 7.25], \"checksums\": "
+       "[6801931.069121718, 6801931.069121718, 6801931.069121718, 6801931.069121718, 6801931.069121718, "
+       "6801931.069121718, 6801931.069121718]}, \"g2\": {\"samples\": [18.141, 18.1415, 18.1425, 18, 19, 20, 17], "
+       "\"checksums\": [335502.04191720847, 335502.04191720847, 335502.04191720847, 335502.04191720847, "
+       "335502.04191720847, 335502.04191720847, 335502.04191720847]}}\n"))
+
+;; bench_g4.mjs output with every edit applied.
+(def- g4-json () -> str
+  (cat
+   "{\"schema\": \"alien_games_g4_v1\", \"timestamp_utc\": \"2026-01-02T03:04:05.678Z\", "
+       "\"runtime\": \"Node v24.0.0\", "
+       "\"g4a_saucer_breaker_o1\": {\"opt\": \"-O1\", \"runs\": 5, \"median_ms\": 450.5, \"min_ms\": 400, "
+       "\"max_ms\": 500.25, \"raw_bytes\": 100000, \"gzip9_bytes\": 40000}, "
+       "\"g4a_saucer_breaker_o2\": {\"opt\": \"-O2\", \"runs\": 5, \"median_ms\": 650, \"min_ms\": 600, "
+       "\"max_ms\": 700, \"raw_bytes\": 120000, \"gzip9_bytes\": 48000}, "
+       "\"g4b_agmp_live_mutation\": {\"obs_window_ms\": 250, \"submitted_edits\": 100, \"applied_within_250ms\": 100, "
+       "\"never_applied_count\": 0, \"applied_fraction_16_67ms_all_submitted\": 1, "
+       "\"applied_fraction_16_67ms_cutoff_cohort\": null, \"applied_fraction_25ms_all_submitted\": 1, "
+       "\"applied_fraction_250ms_all_submitted\": 1, \"p50_ms\": 1.5, \"p95_ms\": 2.5, \"p99_ms\": 3.5, "
+       "\"max_applied_ms\": 4.5, \"livec_compile_p50_ms\": 0.25, \"livec_wasm_bytes\": 80000, "
+       "\"livec_wasm_gzip9_bytes\": 29000}}\n"))
+
+;; The part of g4-json that depends on how many edits were applied.
+(def- g4-applied () -> str
+  (let* ((s (g4-json)) (a (string-find s "\"applied_within" 0)) (b (string-find s ", \"livec_wasm_bytes" 0)))
+        (sub s a b)))
+
+;; g4-json for n applied edits, all under 16.67 ms, that never reach a percentile. n16 is the fraction text.
+(def- g4-partial ((n str) (rest str) (frac str) (top str) (compile str)) -> str
+  (swap (g4-json) (g4-applied)
+        (cat "\"applied_within_250ms\": " n ", \"never_applied_count\": " rest
+             ", \"applied_fraction_16_67ms_all_submitted\": " frac
+             ", \"applied_fraction_16_67ms_cutoff_cohort\": null, "
+             "\"applied_fraction_25ms_all_submitted\": " frac ", \"applied_fraction_250ms_all_submitted\": " frac
+             ", \"p50_ms\": \"not-reached (> 250 ms)\", \"p95_ms\": \"not-reached (> 250 ms)\", "
+             "\"p99_ms\": \"not-reached (> 250 ms)\", \"max_applied_ms\": " top
+             ", \"livec_compile_p50_ms\": " compile)))
+
+;; Shell word that stands for s, so that a path may hold spaces and quotes.
+(def- quoted ((s str)) -> str (cat "'" (swap-all s "'" "'\\''" 0) "'"))
+
+;; Write an executable shell script that finds the stand-in checkout in $ROOT. Its PATH is fixed, because the benchmark
+;; gets one with only the stand-ins.
+(def- script ((root str) (name str) (body str)) -> bool (!io !fs !exec)
+  (let ((path (sh/path-join root name)))
+    (write-file path (cat "#!/bin/sh\nPATH=/usr/bin:/bin\nROOT=" (quoted root) "\n" body "\n"))
+    (chk (sh/chmod 493 path) (cat "chmod " path))))
+
+;; Files whose sizes G3 reports.
+(def- payloads () -> (list str)
+  (list "build/games/plasma_rift.wasm" "build/games/hyperion_3d.wasm" "build/games/aether_drift_3d.wasm"
+        "build/games/void_sentinel_3d.wasm" "build/games/saucer_breaker.wasm" "build/games/nebula_drop.wasm"
+        "build/games/swarm_gliese.wasm" "build/games/kepler_dash.wasm" "build/games/titan_defense.wasm"
+        "ext/game/web/alien_game_host.mjs" "ext/game/web/game_render_gl.mjs" "build/games/adsp_game_sfx.unshared.wasm"
+        "build/games/alien_games_livec.wasm" "build/games/bench_kernels.wasm"))
+
+;; Write every payload as the first i letters of the alphabet. Without repeats, every zlib packs it alike.
+(def- write-payloads ((root str) (names (list str)) (i i64)) -> bool !fs
+  (if (null names)
+    t
+    (progn
+      (write-file (sh/path-join root (car names)) (sub "abcdefghijklmnopqrstuvwxyz" 0 i))
+      (write-payloads root (cdr names) (fx+ i 1)))))
+
+;; Write the child outputs of a passing run.
+(def- write-outputs ((root str)) -> bool !fs
+  (progn
+    (write-file (sh/path-join root "node.json") (node-json))
+    (write-file (sh/path-join root "bun.json") (bun-json))
+    (write-file (sh/path-join root "go.json") (go-json))
+    (write-file (sh/path-join root "g4.json") (g4-json))
+    t))
+
+;; Shell line that logs the time limit of a stand-in, read from the timeout command that started it, its name and its
+;; arguments.
+(def- log-line () -> str
+  "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-6) ${0##*/} $*\" >>\"$ROOT/log\"")
+
+;; Build a checkout whose compiler, Node, Bun and Go are scripts that log their arguments and print fixed results. The
+;; real bridge measures sizes on the real Node.
+(def- make-checkout ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (progn
+    (sh/mkdir-p (cat root "/bench/games/deep"))
+    (sh/mkdir-p (cat root "/build/games"))
+    (sh/mkdir-p (cat root "/ext/game/web"))
+    (sh/mkdir-p (cat root "/bin"))
+    (sh/mkdir-p (cat root "/user/bin"))
+    (sh/mkdir-p (cat root "/goroot/lib/wasm"))
+    (write-file (cat root "/goroot/lib/wasm/wasm_exec.js") "")
+    (write-file (cat root "/bench/games/run_all_benchmarks.aln") "")
+    (write-file (cat root "/bench/games/games_v8_bridge.mjs") (read-file (src ctx "bench/games/games_v8_bridge.mjs")))
+    (write-payloads root (payloads) 1)
+    (write-outputs root)
+    (and (script root "build/alien" (log-line))
+         (script root "build/alien-run" (log-line))
+         (script root "bin/bun" (cat (log-line) "\nexec cat \"$ROOT/bun.json\""))
+         (script root "bin/node"
+                 (cat (log-line) "\ncase \"$1 $2\" in\n*bench_w4.mjs*) exec cat \"$ROOT/node.json\";;\n"
+                      "*bench_g4.mjs*) exec cat \"$ROOT/g4.json\";;\n*' go-wasm') exec cat \"$ROOT/go.json\";;\nesac\n"
+                      "exec " (quoted (ctx-node ctx)) " \"$@\""))
+         (script root "bin/go"
+                 (cat (log-line) "\nif [ \"$1\" = env ]; then printf '%s\\n' \"$ROOT/goroot\"; exit 0; fi\n"
+                      "echo \"$GOOS $GOARCH $LC_ALL ${LANGUAGE-unset}\" >\"$ROOT/go.env\"\n"
+                      "printf 0123456789 >\"$3\"")))))
+
+;; ---- Runs ----
+
+;; Environment of a stand-in run: only the stand-in tools, a home without Bun, and no inherited settings.
+(def- run-env ((root str) (more EnvPairs)) -> EnvPairs
+  (let (((base EnvPairs)
+          (list (cons "PATH" (cat root "/bin")) (cons "HOME" (cat root "/user")) (cons "ALIEN_SCRIPT_PATH" nil)
+                (cons "NODE_BIN" nil) (cons "BUN_BIN" nil))))
+    (append base more)))
+
+;; Run a compiled benchmark from dir.
+(def- run-program ((elf str) (root str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+  (sh/exec-in-dir dir (run-env root more) (append (list "timeout" "-k" "5" "--" "120" elf) args) ""))
+
+;; Run the compiled benchmark from dir.
+(def- run-elf ((ctx Ctx) (root str) (dir str) (more EnvPairs) (args (list str))) -> Out !exec
+  (run-program (ctx-elf ctx) root dir more args))
+
+;; Start a fresh log, run the compiled benchmark with LANGUAGE set, which no child may see, and return its result.
+(def- run-logged ((ctx Ctx) (root str)) -> Out (!fs !exec)
+  (progn (write-file (cat root "/log") "") (run-elf ctx root root (list (cons "LANGUAGE" "de")) nil)))
+
+;; True when dir or a directory above it is an Alien checkout, where the benchmark would find a root.
+(def- in-checkout-p ((dir str)) -> bool !fs-ro
+  (cond
+    ((sh/exists-p (sh/path-join dir "bench/games/run_all_benchmarks.aln")) t)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (in-checkout-p (sh/dirname dir)))))
+
+;; Run the benchmark where it finds no checkout. When TMPDIR is inside one, a copy in /tmp runs instead, and PATH names
+;; no tool at all, so that even a wrong root could not build or write anything.
+(def- run-outside ((ctx Ctx) (root str)) -> Out (!fs !fs-ro !exec)
+  (let (((bare EnvPairs) (list (cons "PATH" "/nonexistent"))))
+    (if (not (in-checkout-p (ctx-dir ctx)))
+      (run-program (ctx-elf ctx) root "/" bare nil)
+      (let ((copy (sh/mktemp-file "/tmp" "alien-games-bench")))
+        (if (or (null copy) (not (sh/cp-file (ctx-elf ctx) copy)))
+          (error "cannot copy the benchmark to /tmp")
+          (let ((r (run-program copy root "/" bare nil)))
+            (sys-unlink copy)
+            r))))))
+
+;; SHA-256 of text.
+(def- digest ((text str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "sha256sum") text))) (if (fx= (at r 0) 0) (sub (at r 1) 0 64)
+                                                       (error "sha256sum failed"))))
+
+;; results.json with its time replaced, after checking that time's shape.
+(def- untimed ((text str)) -> str
+  (let* ((key "\"timestamp_utc\": \"") (from (fx+ (string-find text key 0) (len key)))
+         (to (string-find text "\"" from)))
+    (if (and (fx= (fx- to from) 24) (string-eq-at text (fx- to 5) ".000Z") (string-eq-at text (fx+ from 10) "T"))
+      (cat (sub text 0 from) "TIME" (sub text to (len text)))
+      (error (cat "bad timestamp_utc: " (sub text from to))))))
+
+;; Require a passing run whose stdout and reports in dir have the digests the JavaScript runner gave.
+(def- expect-golden ((label str) (r Out) (dir str) (want str) (want-g4 str)) -> bool (!io !fs-ro !exec)
+  (and (chk (fx= (at r 0) 0) (cat label ": " (at r 2)))
+       (let* ((report (read-file (sh/path-join dir "results.json")))
+              (got (digest (untimed report)))
+              (got-g4 (digest (read-file (sh/path-join dir "results_g4.json")))))
+         (and (chk (equal (at r 1) report) (cat label ": stdout differs from results.json"))
+              (chk (equal got want) (cat label ": results.json is " got ", the JavaScript runner wrote " want "\n"
+                                         report))
+              (chk (equal got-g4 want-g4) (cat label ": results_g4.json is " got-g4 ", want " want-g4))))))
+
+;; Commands of a full run in order, as the JavaScript runner issued them, except that the bridge replaces node -e. Each
+;; follows the arguments of its timeout command, which end with the limit in seconds.
+(def- expected-log ((root str)) -> str
+  (cat "--foreground -k 5 -- "
+       (string-join
+         (list "1800 alien-run tools/scripts/build-games-site.aln"
+               (cat "600 alien --target wasm32-web -O2 --lib --strict-types --wasm-strip --wasm-no-eh "
+                    "--wasm-min-pages 16 --wasm-max-pages 512 --lib-dir lib --file bench/games/bench_kernels_wasm.aln "
+                    "--out-obj build/games/bench_kernels.wasm")
+               "900 node bench/games/bench_w4.mjs"
+               "900 bun bench/games/bench_w4.mjs"
+               "60 go env GOROOT"
+               "900 go build -o build/games/bench_go.wasm bench/games/g1_g2_go.go"
+               (cat "900 node bench/games/games_v8_bridge.mjs go-wasm " root "/goroot/lib/wasm/wasm_exec.js "
+                    "build/games/bench_go.wasm 20 300 7")
+               "900 node bench/games/bench_g4.mjs --no-write"
+               (cat "900 node bench/games/games_v8_bridge.mjs sizes " (string-join (payloads) " "))
+               "900 node bench/games/games_v8_bridge.mjs sizes build/games/bench_go.wasm")
+         "\n--foreground -k 5 -- ")
+       "\n"))
+
+;; Digest of results.json for node-json, bun-json, go-json and g4-json.
+(def- full-digest () -> str "34628f75cecd3eb35890919a20be818b79c9bffe7c3adf30d73af0a8d344c95b")
+
+;; Reports with all comparators, from the checkout root, a subdirectory, a foreign locale and a program inside the
+;; checkout started elsewhere.
+(def- check-full ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((games (cat root "/bench/games"))
+         (want (full-digest))
+         (want-g4 (g4-digest))
+         (at-root (run-logged ctx root))
+         (log (read-file (cat root "/log")))
+         (inside (cat root "/build/games_bench")))
+    (and (expect-golden "root" at-root games want want-g4)
+         (chk (equal log (expected-log root)) (cat "commands differ:\n" log))
+         (chk (equal (read-file (cat root "/go.env")) "js wasm C unset\n")
+              "go build did not get GOOS=js GOARCH=wasm LC_ALL=C and an unset LANGUAGE")
+         (expect-golden "subdirectory and foreign locale"
+                        (run-elf ctx root (cat games "/deep")
+                                 (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr")
+                                       (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln"))
+                                 (list "--out-dir" "../../../user"))
+                        (cat root "/user") want want-g4)
+         (chk (sh/cp-file (ctx-elf ctx) inside) "copy into the checkout")
+         (expect-golden "program inside the checkout, started in /"
+                        (sh/exec-in-dir "/" (run-env root nil) (list "timeout" "-k" "5" "--" "120" inside)
+                                        "") games want
+                        want-g4)
+         (expect-golden "ALIEN_SCRIPT_PATH, started in /"
+                        (run-elf ctx root "/" (list (cons "ALIEN_SCRIPT_PATH" (cat games "/run_all_benchmarks.aln")))
+                                 nil)
+                        games want want-g4)
+         (pass "reports and commands match the JavaScript runner from every start directory"))))
+
+;; Reports when comparators are absent and few edits apply. Checksums are huge, tiny or negative zero.
+(def- check-skips ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((games (cat root "/bench/games")) (hide (cat root "/hidden")))
+    (sh/mkdir-p hide)
+    (write-file (cat root "/node.json")
+      (suite-json "Node v24.0.0" (kernel "1" "1" "1" "1.2345678901234568e21")
+                  (kernel "1" "1.005" "2" "1234567890123456800000") (kernel "0.001" "0.0015" "0.002" "-0.0")
+                  (kernel "0.001" "0.001" "0.001" "0")))
+    (write-file (cat root "/g4.json") (g4-partial "49" "51" "0.49" "4.5" "0.241"))
+    (sys-rename (cat root "/bin/go") (cat hide "/go"))
+    (sys-rename (cat root "/bin/bun") (cat hide "/bun"))
+    (let ((none (expect-golden "no Bun, no Go, 49 edits" (run-elf ctx root root nil nil) games
+                               "a153e87101a236b43a73f0a34173f63429a5b0b27c64a9e58e5d3cd6dfd839d1"
+                               "60c1e90fecf5065cc748a4b3eb90dc5c729ff17efa93da157a9aefb037b9f457")))
+      (sys-rename (cat hide "/go") (cat root "/bin/go"))
+      (sys-rename (cat hide "/bun") (cat root "/bin/bun"))
+      (write-file (cat root "/node.json")
+        (suite-json "Node v24.0.0" (kernel "2" "3" "4" "123456789012345680000")
+                    (kernel "1" "2" "3" "123456789012345680000")
+                    (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "-1.5e-7")))
+      (write-file (cat root "/bun.json")
+        (suite-json "Bun 1.3.0" (kernel "2" "3" "4" "123456789012345680000")
+                    (kernel "1" "4" "5" "123456789012345680000")
+                    (kernel "2" "3" "4" "-1.5e-7") (kernel "1" "2" "3" "0.00005")))
+      (write-file (cat root "/g4.json") (g4-partial "0" "100" "0" "\"not-reached (> 250 ms)\"" "null"))
+      (sys-rename (cat root "/goroot/lib/wasm/wasm_exec.js") (cat hide "/wasm_exec.js"))
+      (let ((zero (expect-golden "Go without wasm_exec.js, 0 edits" (run-elf ctx root root nil nil) games
+                                 "796d0e378c12e342ca00d20538ceaa391818a119e3d827094d67afb2ac154164"
+                                 "589bbd4f35bb7c04c3e208b9e80d7d64ccae2ad9cecb70e39d75a597b3d0d218")))
+        (sys-rename (cat hide "/wasm_exec.js") (cat root "/goroot/lib/wasm/wasm_exec.js"))
+        (write-outputs root)
+        (and none zero
+             (pass "reports match with absent comparators, 0 and 49 applied edits, -0 and 21-digit checksums"))))))
+
+;; One run whose reports the JavaScript runner fixed: child outputs, both digests, and texts results.json must hold.
+(struct Golden (label str) (node str) (bun str) (go str) (g4 str) (want str) (want-g4 str) (texts (list str)))
+
+;; Digest of results_g4.json for g4-json.
+(def- g4-digest () -> str "f8f263a73961a0c1d22fff1010221876fec8f6844373d11bb15bef35219f0bc0")
+
+;; Kernel record with checksum 1 whose runs all took ms.
+(def- flat ((ms str)) -> str (kernel ms ms ms "1"))
+
+;; Go reply with checksum 1 whose samples are all g1 and all g2 ms.
+(def- flat-go ((g1 str) (g2 str)) -> str
+  (let ((ones "[1, 1, 1, 1, 1, 1, 1]"))
+    (cat "{\"g1\": {\"samples\": " (swap-all ones "1" g1 0) ", \"checksums\": " ones "}, \"g2\": {\"samples\": "
+         (swap-all ones "1" g2 0) ", \"checksums\": " ones "}}\n")))
+
+;; Runs at the edges of the number range and of the rules. A median of 1e308 ms overflows us_per_tick, and one of 5e-324
+;; ms overflows the ratio to JavaScript. In binary, 0.29 of 100 edits is a little under 29, so the count needs rounding.
+;; The compile median may exceed p50_ms by the slack of 0.001 ms.
+(def- goldens () -> (list Golden)
+  (list
+    (make-golden "ties are not wins" (suite-json "Node v24.0.0" (flat "8.125") (flat "8.125") (flat "9") (flat "10"))
+                 (suite-json "Bun 1.3.0" (flat "8") (flat "9") (flat "9.5") (flat "9.5")) (flat-go "9" "9") (g4-json)
+                 "2327c9ee34aece985ac076d9f84784e611cb3eeb4b9f2c90d1cc2b4ce4ab4dee" (g4-digest)
+                 (list "\"compiler_ceiling_note\": \"1/4 #1 vs"))
+    (make-golden "median 1e308"
+                 (suite-json "Node v24.0.0" (flat "1e308") (flat "1e308") (flat "1e308") (flat "1.5e308"))
+                 (suite-json "Bun 1.3.0" (flat "1") (flat "1e308") (flat "2") (flat "3"))
+                 (flat-go "1e308" "7") (g4-json)
+                 "3134f76db864c72c59aad657cd00e44a0b397ecaceb78b5e30264b37d55311ba" (g4-digest)
+                 (list "\"us_per_tick\": null" "Node G2A 1e+308 ms (1.50x JS)"))
+    (make-golden "median 5e-324" (suite-json "Node v24.0.0" (flat "5e-324") (flat "2") (flat "5e-324") (flat "2"))
+                 (suite-json "Bun 1.3.0" (flat "5e-324") (flat "5e-324") (flat "5e-324") (flat "1e308"))
+                 (flat-go "1" "2") (g4-json)
+                 "49cc7b1eefbce07825476e24c500f23b9a29f777290a4cd728fe8a3fe86e5616" (g4-digest)
+                 (list "\"speedup_alien_vs_js\": null"
+                       "Node G2A 0.00 ms (Infinityx JS); Bun G2A 0.00 ms (Infinityx JS)."))
+    (make-golden "status inside records"
+                 (swap-all (node-json) "{\"ticks\"" "{\"status\": \"SKIP\", \"ticks\"" 0)
+                 (swap (bun-json) "{\"alien_wasm_o2\"" "{\"status\": \"FAIL\", \"alien_wasm_o2\"") (go-json)
+                 (swaps (g4-json) (list (cons "{\"opt\"" "{\"status\": \"SKIP\", \"opt\"")
+                                        (cons "{\"obs_window_ms\"" "{\"status\": \"FAIL\", \"obs_window_ms\"")))
+                 (full-digest) (g4-digest) nil)
+    (make-golden "leap day" (node-json) (bun-json) (go-json) (swap (g4-json) "2026-01-02T03" "2024-02-29T03")
+                 (full-digest) "e067c20cea13a6aba9f277cbe34a5d17c8d480e90e79c56a4a5c1058df7332e9" nil)
+    (make-golden "29 edits" (node-json) (bun-json) (go-json) (g4-partial "29" "71" "0.29" "4.5" "0.241")
+                 "28cf8bc32dce3c2063d3482247fe1466574d8df42c9b7fbadc0f38eca1511c9a"
+                 "0d4bc142e46a63d21c49a26e55dc4ddba450fc491cd0920ae81801d6046f08a5"
+                 (list "\"applied_fraction_16_67ms_all_submitted\": 0.29,"))
+    (make-golden "compile median within the slack" (node-json) (bun-json) (go-json)
+                 (swap (g4-json) "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.501")
+                 "39c09f0657fd050ca177b2a2fbc205f1cbb526cf19b6573d12b1fb1ac9cb66a5"
+                 "994e9ef6cefb5ab9fe692aae5737cd2f6c637dafac56e6443382299d84a3e173"
+                 (list "\"livec_compile_p50_ms\": 1.501,"))))
+
+;; True when text has each of the needles.
+(def- has-all ((text str) (needles (list str))) -> bool !io
+  (or (null needles)
+      (and (chk (has-text text (car needles)) (cat "results.json lacks " (car needles))) (has-all text (cdr needles)))))
+
+;; Run each fixture and compare its reports.
+(def- check-goldens ((ctx Ctx) (root str) (gs (list Golden)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (null gs)
+    (progn
+      (write-outputs root)
+      (pass (cat "reports match for " (str n)
+                 " runs with ties, infinite ratios, nested status, a leap day, 29 edits and compile slack")))
+    (let ((g (car gs)) (games (cat root "/bench/games")))
+      (write-file (cat root "/node.json") (golden-node g))
+      (write-file (cat root "/bun.json") (golden-bun g))
+      (write-file (cat root "/go.json") (golden-go g))
+      (write-file (cat root "/g4.json") (golden-g4 g))
+      (and (expect-golden (golden-label g) (run-elf ctx root root nil nil) games (golden-want g) (golden-want-g4 g))
+           (has-all (read-file (cat games "/results.json")) (golden-texts g))
+           (check-goldens ctx root (cdr gs) (fx+ n 1))))))
+
+;; Go before 1.24 keeps wasm_exec.js in misc/wasm, and a go that cannot run hides none that can.
+(def- check-go-lookup ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((new (cat root "/goroot/lib/wasm/wasm_exec.js")) (old (cat root "/goroot/misc/wasm/wasm_exec.js"))
+        (blocked (cat root "/blocked")))
+    (sh/mkdir-p (cat root "/goroot/misc/wasm"))
+    (sh/mkdir-p blocked)
+    (write-file (cat blocked "/go") "")
+    (sys-rename new old)
+    (write-file (cat root "/log") "")
+    (let ((r (run-elf ctx root root (list (cons "PATH" (cat blocked ":" root "/bin"))) nil)))
+      (sys-rename old new)
+      (and (expect-golden "misc/wasm and a blocked go" r (cat root "/bench/games") (full-digest) (g4-digest))
+           (chk (equal (read-file (cat root "/log"))
+                       (swap (expected-log root) "/goroot/lib/wasm/wasm_exec.js" "/goroot/misc/wasm/wasm_exec.js"))
+                "the bridge did not get misc/wasm/wasm_exec.js")
+           (pass "Go is found past a go that cannot run, with wasm_exec.js in misc/wasm")))))
+
+;; What a successful child prints on stderr reaches the caller, and its stdout stays out of the report.
+(def- check-forwarding ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (cat root "/build/alien-run"))
+         (saved (read-file path))
+         (_noisy (write-file path (cat saved "echo building games\necho stale cache >&2\n")))
+         (r (run-elf ctx root root nil nil)))
+    (write-file path saved)
+    (and (expect-golden "build with a warning" r (cat root "/bench/games") (full-digest) (g4-digest))
+         (chk (has-text (at r 2) "stale cache\n") (cat "the warning of a successful child is lost: " (at r 2)))
+         (pass "warnings of a successful child reach stderr"))))
+
+;; ---- Build outputs ----
+
+;; A stand-in that replaces a payload before some program reads it: script, text to replace, text before and after the
+;; planted command, payload and the number of commands that may have started when the run fails.
+(struct Plant (file str) (old str) (before str) (after str) (payload str) (commands i64))
+
+;; One plant per build, and one after all builds, which the size measurement must notice.
+(def- plants () -> (list Plant)
+  (let ((livec "build/games/alien_games_livec.wasm") (saucer "build/games/saucer_breaker.wasm"))
+    (list (make-plant "build/alien-run" "echo" "" "\necho" livec 1)
+          (make-plant "build/alien-run" "echo" "" "\necho" saucer 1)
+          (make-plant "build/alien" "echo" "" "\necho" "build/games/bench_kernels.wasm" 2)
+          (make-plant "bin/go" "printf 0123456789 >\"$3\"" "" "" "build/games/bench_go.wasm" 6)
+          (make-plant "bin/node" "*bench_g4.mjs*)" "*bench_g4.mjs*) " ";" livec 8))))
+
+;; Commands that put something other than a regular file at $F, or nothing.
+(def- impostors () -> (list str)
+  (list "mkfifo \"$F\"" "ln -s /dev/zero \"$F\"" "ln -s \"$ROOT/node.json\" \"$F\"" ":"))
+
+;; Run with one plant and one impostor. The run must fail before another command starts.
+(def- check-plant ((ctx Ctx) (root str) (p Plant) (impostor str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (sh/path-join root (plant-file p)))
+         (saved (read-file path))
+         (payload (sh/path-join root (plant-payload p)))
+         (bytes (if (sh/file-p payload) (read-file payload) "0123456789"))
+         (command (cat "F=\"$ROOT/" (plant-payload p) "\"; rm -f \"$F\"; " impostor))
+         (_bug (write-file path (swap saved (plant-old p) (cat (plant-before p) command (plant-after p)))))
+         (r (run-logged ctx root))
+         (commands (count-lines (read-file (cat root "/log")) 0 0)))
+    (write-file path saved)
+    (sys-unlink payload)
+    (write-file payload bytes)
+    (and (expect-fail (cat (plant-payload p) " after " impostor) r 1
+                      (cat "missing or not a regular file: " (plant-payload p)))
+         (chk (fx= commands (plant-commands p))
+              (cat (plant-payload p) " after " impostor ": " (str commands) " commands started, want "
+                   (str (plant-commands p)))))))
+
+;; Every impostor in one plant.
+(def- check-impostors ((ctx Ctx) (root str) (p Plant) (kinds (list str))) -> bool (!io !fs !fs-ro !exec)
+  (or (null kinds) (and (check-plant ctx root p (car kinds)) (check-impostors ctx root p (cdr kinds)))))
+
+;; Every plant.
+(def- check-plants ((ctx Ctx) (root str) (ps (list Plant))) -> bool (!io !fs !fs-ro !exec)
+  (if (null ps)
+    (pass "FIFOs, devices, links and gaps left by a build are refused before the next command")
+    (and (check-impostors ctx root (car ps) (impostors)) (check-plants ctx root (cdr ps)))))
+
+;; ---- Signals ----
+
+;; Shell program that starts the benchmark ($2) in the stand-in checkout $1 as its own process group, waits until its
+;; child has become sleep, sends signal $3 to the group as a terminal does on Ctrl-C, and prints whether it ended.
+;; An earlier SIGINT could reach the shell just after its mv ended, and a shell drops one that spared its command.
+(def- interrupt-source () -> str
+  (string-join
+    (list "PATH=/usr/bin:/bin"
+          "cd \"$1\" && rm -f pid"
+          "env PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
+          "group=$!"
+          "n=0; until [ -s pid ] || [ $n -ge 600 ]; do sleep 0.05; n=$((n + 1)); done"
+          "read -r child <pid || { kill -s KILL -- \"-$group\"; exit 1; }"
+          "n=0; until read -r name <\"/proc/$child/comm\" && [ \"$name\" = sleep ] || [ $n -ge 600 ]; do"
+          "  sleep 0.05; n=$((n + 1))"
+          "done"
+          "kill -s \"$3\" -- \"-$group\""
+          "n=0; while [ -d \"/proc/$child\" ] && [ $n -lt 60 ]; do sleep 0.05; n=$((n + 1)); done"
+          "if [ -d \"/proc/$child\" ]; then kill -s KILL \"$child\"; echo survived; else echo ended; fi")
+    "\n"))
+
+;; A signal to the process group of the benchmark ends its child too.
+(def- check-interrupts ((ctx Ctx) (root str) (signals (list str))) -> bool (!io !fs !fs-ro !exec)
+  (if (null signals)
+    (pass "SIGINT and SIGTERM to the process group end the running child")
+    (let* ((path (cat root "/bin/node"))
+           (saved (read-file path))
+           (wait (cat "echo $$ >\"$ROOT/pid.new\"; mv \"$ROOT/pid.new\" \"$ROOT/pid\"\n" "exec sleep 100\n"))
+           (_slow (write-file path (swap saved "case" (cat wait "case"))))
+           (r (sh/exec-timeout 90 (run-env root nil)
+                (list "/bin/sh" "-c" (interrupt-source) "_" root (ctx-elf ctx) (car signals)) "")))
+      (write-file path saved)
+      (and (chk (equal (at r 1) "ended\n") (cat "child after SIG" (car signals) ": " (at r 1) (at r 2)))
+           (check-interrupts ctx root (cdr signals))))))
+
+;; ---- Faults ----
+
+;; Require exit status rc, a message and no JSON on stdout.
+(def- expect-fail ((label str) (r Out) (rc i64) (want str)) -> bool !io
+  (chk (and (fx= (at r 0) rc) (has-text (at r 2) want) (equal (at r 1) ""))
+       (cat label ": want rc=" (str rc) " and '" want "', got rc=" (str (at r 0)) " " (at r 1) (at r 2))))
+
+;; One planted fault: a file of the stand-in checkout, text to replace (all of it when old is empty), its replacement
+;; and the expected error.
+(struct Fault (file str) (old str) (new str) (want str))
+
+;; g4-json with other fractions of edits applied within 16.67 and 25 ms and other latencies.
+(def- g4-late ((f16 str) (f25 str) (p95 str) (p99 str) (top str)) -> str
+  (swaps (g4-json)
+    (list (cons "\"applied_fraction_16_67ms_all_submitted\": 1,"
+                (cat "\"applied_fraction_16_67ms_all_submitted\": " f16 ","))
+          (cons "\"applied_fraction_25ms_all_submitted\": 1,"
+                (cat "\"applied_fraction_25ms_all_submitted\": " f25 ","))
+          (cons "\"p95_ms\": 2.5" (cat "\"p95_ms\": " p95)) (cons "\"p99_ms\": 3.5" (cat "\"p99_ms\": " p99))
+          (cons "\"max_applied_ms\": 4.5" (cat "\"max_applied_ms\": " top)))))
+
+;; Latencies and counts that contradict each other.
+(def- latency-faults () -> (list Fault)
+  (list (make-fault "g4.json" "" (g4-late "0.9" "0.95" "30" "35" "40") "G4B p95_ms is over 25 ms")
+        (make-fault "g4.json" "" (g4-late "0.9" "0.94" "20" "30" "40") "G4B p95_ms is under 25 ms")
+        (make-fault "g4.json" "" (g4-late "1" "1" "2.5" "3.5" "20") "G4B max_applied_ms is over 16.67 ms")
+        (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "4.5") "G4B max_applied_ms is under 16.67 ms")
+        (make-fault "g4.json" "" (g4-late "0.99" "1" "2.5" "3.5" "30") "G4B max_applied_ms is over 25 ms")
+        (make-fault "g4.json" "" (g4-late "0.99" "0.99" "2.5" "3.5" "20") "G4B max_applied_ms is under 25 ms")
+        (make-fault "g4.json" "" (g4-late "1" "1" "4" "3.5" "4.5") "invalid G4B latency percentile order")
+        (make-fault "g4.json" "\"p50_ms\": 1.5" "\"p50_ms\": \"not-reached (> 250 ms)\"" "G4B p50_ms must be a number")
+        (make-fault "g4.json" "\"livec_compile_p50_ms\": 0.25" "\"livec_compile_p50_ms\": 1.502"
+                    "G4B livec_compile_p50_ms exceeds p50_ms")
+        (make-fault "g4.json" ""
+          (swaps (g4-json) (list (cons "\"applied_within_250ms\": 100" "\"applied_within_250ms\": 99.5")
+                                 (cons "\"never_applied_count\": 0" "\"never_applied_count\": 0.5")))
+          "G4B invalid applied_within_250ms: 99.5")))
+
+;; Whole number of n nines. 309 of them exceed every double.
+(def- nines ((n i64) (acc str)) -> str (if (fx= n 0) acc (nines (fx- n 1) (cat acc "9"))))
+
+;; Faults in child programs and their output.
+(def- faults () -> (list Fault)
+  (list (make-fault "node.json" "\"median_ms\": 8.125" (cat "\"median_ms\": " (nines 309 ""))
+                    "whole number overflows f64 range")
+        (make-fault "node.json" "\"median_ms\": 8.125" "\"median_ms\": 1e309" "number overflows f64 range")
+        (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-02-29T12:00:00.000Z" "invalid G4 timestamp_utc")
+        (make-fault "g4.json" "2026-01-02T03:04:05.678Z" "2026-99-99T99:99:99.999Z" "invalid G4 timestamp_utc")
+        (make-fault "node.json" "}}\n" "}" "malformed JSON from")
+        (make-fault "node.json" "{\"runtime\"" "{\"runtime\": \"Node v1\", \"runtime\"" "duplicate object key")
+        (make-fault "node.json" "\"runtime\"" "\"status\": \"FAIL\", \"runtime\"" "invalid Node benchmark output")
+        (make-fault "node.json" "\"max_ms\": 1.1e1" "\"max_ms\": 1e1" "G1 Node JS invalid range")
+        (make-fault "bun.json" "Bun 1.3.0" "Node v24.0.0" "invalid Bun benchmark output")
+        (make-fault "bun.json" "\"median_ms\": 8.753" "\"median_ms\": \"8.753\""
+                    "G1 Bun Alien invalid median_ms: \"8.753\"")
+        (make-fault "bun.json" "\"checksum_raw\": 6801931.069121755" "\"checksum_raw\": 6801931.0693"
+                    "G1 Bun JS checksum mismatch")
+        (make-fault "bun.json" "" (swap-all (bun-json) "6801931.06" "6801931.07" 0) "G1 Bun Alien checksum mismatch")
+        (make-fault "go.json" "" (swap-all (go-json) "335502.04" "335502.05" 0) "G2A Go checksum mismatch")
+        (make-fault "go.json" "9.5, " "" "G1 Go malformed Go samples: {\"checksums\": [6801931.069121718, ")
+        (make-fault "go.json" "[6801931.069121718, " "[6801931.069121719, " "G1 Go non-deterministic")
+        (make-fault "go.json" "{\"g1\"" "{\"status\": \"SKIP\", \"g1\"" "malformed Go bridge reply")
+        (make-fault "g4.json" "\"runs\": 5" "\"runs\": 4" "G4A -O1 invalid runs: 4")
+        (make-fault "g4.json" "\"p99_ms\": 3.5" "\"p99_ms\": 5" "p99_ms exceeds max_applied_ms")
+        (make-fault "g4.json" "05.678Z" "05Z" "invalid G4 timestamp_utc")
+        (make-fault "bin/node" "case" "exit 5; case" "exit 5 from")
+        (make-fault "bin/bun" "exec cat" "echo broken pipe >&2; exit 7; cat" "exit 7 from")
+        (make-fault "bin/bun" "exec cat" "echo half a report; exit 7; cat"
+                    " bench/games/bench_w4.mjs\nhalf a report\n")
+        (make-fault "bin/bun" "exec cat" "exit 124; cat" "timed out after 900 s: ")
+        (make-fault "bin/go" "if [" "exit 3; if [" "exit 3 from")
+        (make-fault "bin/go" "printf" "echo no compiler >&2; exit 1; printf" "no compiler")
+        (make-fault "bin/go" "printf 0123456789" ":" "invalid size of build/games/bench_go.wasm")
+        (make-fault "build/alien" "echo" "echo type error >&2; exit 1; echo" "type error")
+        (make-fault "build/alien-run" "echo" "exit 4; echo" "exit 4 from")
+        (make-fault "bench/games/games_v8_bridge.mjs" "function sizes" "function" "SyntaxError")
+        (make-fault "bench/games/games_v8_bridge.mjs" "[bytes.byteLength, " "["
+                    "invalid size of build/games/plasma_rift.wasm: [21]")))
+
+;; Each planted fault must fail with its own error and leave both old reports alone.
+(def- check-faults ((ctx Ctx) (root str) (fs (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec)
+  (if (null fs)
+    (pass (cat (str n) " faults in child programs and their output are refused, old reports kept"))
+    (let* ((f (car fs))
+           (path (sh/path-join root (fault-file f)))
+           (games (cat root "/bench/games"))
+           (saved (read-file path))
+           (_old (progn (write-file (cat games "/results.json") "old")
+                        (write-file (cat games "/results_g4.json") "old")))
+           (_bug (write-file path (if (equal (fault-old f) "") (fault-new f) (swap saved (fault-old f) (fault-new f)))))
+           (r (run-elf ctx root root nil nil))
+           (_back (write-file path saved)))
+      (and (expect-fail (cat (fault-file f) " fault " (str n)) r 1 (fault-want f))
+           ;; A shell may first warn on stderr that the locale of the caller is not installed.
+           (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat "no [FAIL] line: " (at r 2)))
+           (chk (and (equal (read-file (cat games "/results.json")) "old")
+                     (equal (read-file (cat games "/results_g4.json")) "old"))
+                "a failed run touched a report")
+           (check-faults ctx root (cdr fs) (fx+ n 1))))))
+
+;; Tools on PATH that exist but cannot run. Only an absent Go or Bun may be skipped.
+(def- check-blocked-tools ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((go (cat root "/bin/go"))
+         (hidden (cat root "/hidden-go"))
+         (plain (progn (sh/chmod 420 go) (run-elf ctx root root nil nil)))
+         (dangling (progn (sys-rename go hidden) (sh/exec-cmd (list "ln" "-s" "/nonexistent" go) "")
+                          (run-elf ctx root root nil nil)))
+         (_go (progn (sys-unlink go) (sys-rename hidden go) (sh/chmod 493 go)))
+         (bun (progn (sh/chmod 420 (cat root "/bin/bun")) (run-elf ctx root root nil nil))))
+    (sh/chmod 493 (cat root "/bin/bun"))
+    (and (expect-fail "go without execute permission" plain 1 (cat "go in PATH cannot be executed (EACCES): " go))
+         (expect-fail "go is a dangling link" dangling 1 (cat "go in PATH cannot be executed (EACCES): " go))
+         (expect-fail "bun without execute permission" bun 1 "bun in PATH cannot be executed (EACCES): "))))
+
+;; Command lines that must end with status 2 and the usage line.
+(def- check-usage ((ctx Ctx) (root str) (cases (list (list str)))) -> bool (!io !exec)
+  (or (null cases)
+      (and (expect-fail (string-join (car cases) " ") (run-elf ctx root root nil (car cases)) 2
+                        "usage: run_all_benchmarks.aln [--out-dir DIR | --self-test | --help]")
+           (check-usage ctx root (cdr cases)))))
+
+;; Command line, tool and output path errors.
+(def- check-refusals ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((games (cat root "/bench/games"))
+         (out (cat root "/out")))
+    (sh/mkdir-p (cat out "/results.json"))
+    (sh/mkdir-p (cat root "/link"))
+    (sh/exec-cmd (list "ln" "-s" "/dev/null" (cat root "/link/results_g4.json")) "")
+    (and (check-usage ctx root
+           (list (list "--selftest") (list "--self-test" "x") (list "--out-dir") (list "--out-dir" "")
+                 (list "--out-dir" "--self-test") (list "--out-dir" "a" "b") (list "--help" "x")
+                 (list "bench") (list "")))
+         (let ((r (run-elf ctx root "/" nil (list "--self-test"))))
+           (chk (and (fx= (at r 0) 0) (equal (at r 1) "[PASS] run_all_benchmarks validator self-test\n"))
+                "--self-test"))
+         (let ((r (run-elf ctx root "/" nil (list "--help"))))
+              (chk (and (fx= (at r 0) 0) (has-text (at r 1) "usage:")) "--help"))
+         (expect-fail "outside any checkout" (run-outside ctx root) 1
+                      "no Alien checkout around the working directory")
+         (expect-fail "absent --out-dir" (run-elf ctx root root nil (list "--out-dir" "nowhere")) 1
+                      "no such directory: ")
+         (expect-fail "file as --out-dir" (run-elf ctx root root nil (list "--out-dir" "log")) 1 "no such directory: ")
+         (expect-fail "directory as report" (run-elf ctx root root nil (list "--out-dir" out)) 1 "not a regular file: ")
+         (expect-fail "link as report" (run-elf ctx root root nil (list "--out-dir" "link")) 1 "not a regular file: ")
+         (expect-fail "bad NODE_BIN" (run-elf ctx root root (list (cons "NODE_BIN" "log")) nil) 1
+                      "NODE_BIN does not name an executable file")
+         (expect-fail "NODE_BIN is a directory" (run-elf ctx root root (list (cons "NODE_BIN" "/usr")) nil) 1
+                      "NODE_BIN does not name an executable file")
+         (expect-fail "bad BUN_BIN" (run-elf ctx root root (list (cons "BUN_BIN" "bun-missing")) nil) 1
+                      "BUN_BIN does not name an executable file")
+         (check-blocked-tools ctx root)
+         (chk (write-file (cat root "/user/bin/bun") "") "write bun")
+         (expect-fail "bun in ~/bin is not executable" (run-elf ctx root root nil nil) 1
+                      "HOME does not name an executable file")
+         (chk (sys-unlink (cat root "/user/bin/bun")) "unlink bun")
+         (expect-fail "no node" (run-elf ctx root root (list (cons "PATH" "bin::/nonexistent")) nil) 1
+                      "node not found in PATH")
+         (chk (sys-rename (cat root "/build/games/nebula_drop.wasm") (cat root "/nebula")) "hide a game")
+         (expect-fail "game missing" (run-elf ctx root root nil nil) 1
+                      "missing or not a regular file: build/games/nebula_drop.wasm")
+         (chk (fx= (at (sh/exec-cmd (list "mkfifo" (cat root "/build/games/nebula_drop.wasm")) "") 0) 0) "mkfifo")
+         (expect-fail "game is a FIFO" (run-elf ctx root root nil nil) 1
+                      "missing or not a regular file: build/games/nebula_drop.wasm")
+         (chk (sys-rename (cat root "/nebula") (cat root "/build/games/nebula_drop.wasm")) "restore the game")
+         (chk (sh/chmod 420 (cat root "/build/alien")) "chmod")
+         (expect-fail "no compiler" (run-elf ctx root root nil nil) 1 "build/alien and build/alien-run not found")
+         (chk (sh/chmod 493 (cat root "/build/alien")) "chmod")
+         (chk (fx= (len (sys-readdir games)) 5) "a run left a file beside its reports")
+         (pass "bad command lines, tools and report paths are refused"))))
+
+;; Copy the modules of the benchmark into dir.
+(def- copy-modules ((ctx Ctx) (dir str) (names (list str))) -> bool !fs
+  (if (null names)
+    t
+    (progn (write-file (sh/path-join dir (car names)) (read-file (src ctx (cat "bench/games/" (car names)))))
+           (copy-modules ctx dir (cdr names)))))
+
+;; A benchmark whose validator accepts any fraction must fail its own controls and never start a command.
+(def- check-controls-first ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (sh/path-join (ctx-dir ctx) "lax"))
+         (elf (sh/path-join dir "lax"))
+         (checks (sh/path-join dir "games_bench_checks.aln"))
+         (want "[FAIL] run_all_benchmarks: expected a validation error for: G4B fraction above 1"))
+    (sh/mkdir-p dir)
+    (copy-modules ctx dir (list "games_bench_json.aln" "games_bench_checks.aln" "games_bench_report.aln"
+                                "games_bench_selftest.aln" "run_all_benchmarks.aln"))
+    (write-file checks (swap (read-file checks) "(and (js/le 0.0 x) (js/le x 1.0))" "(js/le 0.0 x)"))
+    (write-file (cat root "/log") "")
+    (let ((built (sh/exec-timeout 300 nil
+                   (list (src ctx "build/alien") "--lib-dir" (src ctx "lib") "--file"
+                         (sh/path-join dir "run_all_benchmarks.aln") "--out-elf" elf) "")))
+      (and (chk (fx= (at built 0) 0) (cat "lax benchmark: " (at built 1) (at built 2)))
+           (expect-fail "lax --self-test" (run-program elf root root nil (list "--self-test")) 1 want)
+           (expect-fail "lax benchmark" (run-program elf root root nil nil) 1 want)
+           (chk (equal (read-file (cat root "/log")) "") "a command started before the validator controls")
+           (pass "a weakened validator stops the benchmark before its first command")))))
+
+;; ---- Unusual temporary directories ----
+
+;; Identity, size, time and digest of the files that a benchmark run would replace in this checkout.
+(def- real-outputs ((ctx Ctx)) -> str !exec
+  (let ((files (list (src ctx "bench/games/results.json") (src ctx "bench/games/results_g4.json")
+                     (src ctx "build/games/bench_go.wasm"))))
+    (cat (at (sh/exec-cmd (append (list "stat" "-c" "%n %i %s %y" "--") files) "") 1)
+         (at (sh/exec-cmd (append (list "sha256sum" "--") files) "") 1))))
+
+;; Run this suite's stand-in groups again from dir with another TMPDIR.
+(def- run-stand-in ((ctx Ctx) (dir str) (tmpdir str)) -> bool (!io !exec)
+  (let ((r (sh/exec-in-dir dir
+             (list (cons "TMPDIR" tmpdir)
+                   (cons "ALIEN_SCRIPT_PATH" (src ctx "tests/game/test_games_bench_runner.aln")))
+             (list "timeout" "--foreground" "-k" "5" "--" "900" (sh/path-join (ctx-dir ctx) "suite") "--stand-in"
+                   (ctx-elf ctx))
+             "")))
+    (chk (and (fx= (at r 0) 0) (has-text (at r 1) "stand-in checks passed\n"))
+         (cat "with TMPDIR=" tmpdir ": " (at r 1) (at r 2)))))
+
+;; With TMPDIR inside this checkout, the stand-in groups must leave the published reports and the Go module alone.
+(def- check-tmpdir-in-checkout ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((tmpdir (src ctx (cat "build/games-bench-tmp-" (sh/rand-hex 8))))
+         (_made (sh/mkdir-p tmpdir))
+         (before (real-outputs ctx))
+         (ran (run-stand-in ctx (ctx-root ctx) tmpdir))
+         (after (real-outputs ctx))
+         (left (len (sys-readdir tmpdir))))
+    (sh/rm-rf tmpdir)
+    (and ran
+         (chk (has-text before "bench/games/results_g4.json\n") "cannot read the published reports")
+         (chk (equal before after) (cat "a stand-in run changed this checkout:\n" before "became\n" after))
+         (chk (fx= left 0) "the stand-in groups left files in TMPDIR")
+         (pass "TMPDIR inside the checkout: published reports and bench_go.wasm untouched"))))
+
+;; TMPDIR as a relative path with spaces and a quote. An unquoted word would create a file called rel beside it.
+(def- check-tmpdir-with-spaces ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((base (sh/path-join (ctx-dir ctx) "names")) (cwd (sh/path-join base "cwd")) (name "rel space's"))
+    (sh/mkdir-p cwd)
+    (sh/mkdir-p (sh/path-join base name))
+    (and (run-stand-in ctx cwd (cat "../" name))
+         (chk (and (fx= (len (sys-readdir base)) 2) (fx= (len (sys-readdir cwd)) 0)
+                   (fx= (len (sys-readdir (sh/path-join base name))) 0))
+              (cat "stray files beside TMPDIR: " (string-join (sys-readdir base) ", ")))
+         (pass "relative TMPDIR with spaces and a quote: no stray file"))))
+
+;; ---- Live run ----
+
+;; Object keys of JSON text in order: every string that a colon follows.
+(def- keys-of ((text str) (pos i64) (acc (list str))) -> (list str)
+  (let ((colon (string-find text "\":" pos)))
+    (if (fx< colon 0) (reverse acc)
+      (keys-of text (fx+ colon 2) (cons (sub text (fx+ (quote-before text (fx- colon 1)) 1) colon) acc)))))
+
+;; Index of the closest double quote at or before i.
+(def- quote-before ((text str) (i i64)) -> i64 (if (fx= (byte text i) 34) i (quote-before text (fx- i 1))))
+
+;; One real run through alien-run. The published results.json came from the JavaScript runner, so with every comparator
+;; present both must have the same keys in the same order, and checksums must agree to 4 decimals.
+(def- check-live ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join (ctx-dir ctx) "live"))
+         (_dir (sh/mkdir-p out))
+         (r (sh/exec-timeout 1800 (list (cons "TMPDIR" (ctx-dir ctx)))
+              (list (src ctx "build/alien-run") "--lib-dir" (src ctx "lib")
+                    (src ctx "bench/games/run_all_benchmarks.aln")
+                    "--out-dir" out)
+              ""))
+         (ran (chk (fx= (at r 0) 0) (cat "live run: " (at r 2))))
+         (report (if ran (read-file (sh/path-join out "results.json")) ""))
+         (old (read-file (src ctx "bench/games/results.json"))))
+    (cond
+      ((not ran) nil)
+      ((not (and (chk (equal (at r 1) report) "live stdout differs from results.json")
+                 (chk (eq (car (j/decode report)) 'ok) "live results.json is not JSON")
+                 (chk (has-text report "\"checksum\": 6801931.0691,") "live G1 checksum")
+                 (chk (has-text report "\"checksum\": 335502.0419,") "live G2A checksum")
+                 (chk (fx= (len (sys-readdir out)) 2) "live run left a temporary file")))
+       nil)
+      ((has-text report "\"status\": \"SKIP\"")
+       (print "[SKIP] games_bench_runner: live key comparison: Go or Bun not found")
+       (pass "live run"))
+      (t
+       (and (chk (equal (keys-of report 0 nil) (keys-of old 0 nil))
+                 "live results.json keys differ from the published ones")
+            (chk (equal (keys-of (read-file (sh/path-join out "results_g4.json")) 0 nil)
+                        (keys-of (read-file (src ctx "bench/games/results_g4.json")) 0 nil))
+                 "live results_g4.json keys differ from the published ones")
+            (pass "live run has the published keys and checksums on Node, Bun and Go"))))))
+
+;; ---- Entry point ----
+
+;; Groups that need only the compiled benchmark and a stand-in checkout.
+(def- check-stand-in ((ctx Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let ((fake (sh/path-join (ctx-dir ctx) "checkout")))
+    (and (make-checkout ctx fake) (check-full ctx fake) (check-skips ctx fake) (check-goldens ctx fake (goldens) 0)
+         (check-go-lookup ctx fake) (check-forwarding ctx fake) (check-plants ctx fake (plants))
+         (check-interrupts ctx fake (list "INT" "TERM"))
+         (check-faults ctx fake (append (faults) (latency-faults)) 0) (check-refusals ctx fake))))
+
+;; Run every group in dir, stopping at the first failure. A given benchmark program (built) limits the run to the
+;; stand-in groups, which use a copy of it in dir.
+(def- run-all ((root str) (node str) (built (? str)) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((ctx (make-ctx root (sh/path-join dir "games_bench") node dir)))
+    (if (null built)
+      (and (check-builds ctx) (check-bridge ctx) (check-numbers ctx) (check-stand-in ctx)
+           (check-controls-first ctx (sh/path-join dir "checkout")) (check-tmpdir-in-checkout ctx)
+           (check-tmpdir-with-spaces ctx) (check-live ctx))
+      (and (chk (sh/cp-file built (ctx-elf ctx)) "copy the benchmark") (check-stand-in ctx)))))
+
+;; Checkout of this script, or the working directory for a compiled copy.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" ""))
+        (cwd (sh/cwd)))
+    (cond
+      ((equal (sh/basename script) "test_games_bench_runner.aln")
+       (sh/dirname (sh/dirname (sh/dirname script))))
+      ((null cwd) ".")
+      (t cwd))))
+
+;; Benchmark program named by --stand-in, or nil without arguments.
+(def- built-arg ((args (list str))) -> (? str)
+  (cond
+    ((null args) nil)
+    ((and (equal (car args) "--stand-in") (fx= (len args) 2)) (nth 1 args))
+    (t (error "usage: test_games_bench_runner.aln [--stand-in BENCHMARK]"))))
+
+;; Run the suite in a private directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/which "node"))
+        (root (repo-root))
+        (built (built-arg (cdr (sys-argv)))))
+    (cond
+      ((null node)
+       (progn (print "[SKIP] games_bench_runner: node not found") 0))
+      ((sh/with-temp-dir "alien-games-bench" (lambda ((dir str)) -> bool (run-all root node built (sh/abs-path dir))))
+       (progn (print (if (null built) "[PASS] games_bench_runner: all checks passed"
+                       "[PASS] games_bench_runner: stand-in checks passed"))
+              0))
+      (t 1))))

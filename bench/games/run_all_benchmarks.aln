@@ -1,0 +1,324 @@
+#!/usr/bin/env alien-run
+;;; bench/games/run_all_benchmarks.aln -- Consolidated AlienGames G1-G4 benchmark runner.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/games/run_all_benchmarks.aln [--out-dir DIR | --self-test | --help]
+;;;
+;;; Rebuilds the showcase games and benchmark kernels, runs every comparator, validates what they print, and writes
+;;; results.json and results_g4.json into DIR (default bench/games). results.json also goes to stdout. It covers:
+;;;   - G1: 5,000-entity swarm, 1,000 XP gems and 512 projectiles, Alien Wasm32 against JavaScript (Node, Bun) and Go
+;;;   - G2A: 200 colliding circles, same comparators, checksums within 1e-4 of each other
+;;;   - G3: raw and gzip-9 payload of every game, the web host, lazy audio, the live compiler and Go Wasm
+;;;   - G4: compile time of a full game and headless live edits, from bench_g4.mjs
+;;; Go and Bun are optional and reported as SKIP when absent. One that is present but cannot run is an error. NODE_BIN
+;;; and BUN_BIN name other executables. No CPU is pinned: the children inherit this process's affinity, so prefix the
+;;; command with taskset to choose CPUs. They also stay in its process group, so Ctrl-C ends them too.
+;;; Nothing is written unless every check passes. A compiled copy finds the checkout from the working directory or from
+;;; its own location. games_v8_bridge.mjs only runs Go Wasm and zlib on V8.
+
+(import datetime :as dt)
+(import games_bench_checks :as ck)
+(import games_bench_json :as js)
+(import games_bench_report :as rp)
+(import games_bench_selftest :as st)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; Resolved run: checkout, Node, the executable search path and the output directory.
+(struct Run (root str) (node str) (path str) (out str))
+
+;; Environment changes for a child: a value, or nil to unset.
+(type EnvPairs (list (pair str (? str))))
+
+;; Unwrap a checked value or raise its error.
+(def- (need a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Raise an error text, if any.
+(def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+;; Length of the first n bytes of s without trailing spaces and line breaks.
+(def- text-end ((s str) (n i64)) -> i64
+  (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (text-end s (fx- n 1)) n))
+
+;; Text without trailing spaces and line breaks.
+(def- trimmed ((s str)) -> str (sub s 0 (text-end s (len s))))
+
+;; ---- Executables ----
+
+;; How a path looks to a program search.
+(data Candidate (Runnable) (Blocked) (Absent))
+
+;; Classify file. Any entry that is not an executable file is blocked, and so is one below a directory without access,
+;; where the system calls raise.
+(def- candidate ((file str)) -> Candidate (!fs-ro !try)
+  (match (rio/try-result
+           (lambda () -> Candidate
+             (cond
+               ((and (sh/file-p file) (sh/exec-p file)) (Runnable))
+               ((null (sys-lstat file)) (Absent))
+               (t (Blocked)))))
+    ((res/Ok c) c)
+    ((res/Err _) (Blocked))))
+
+;; First executable file called name in the absolute entries of a PATH value, from pos, or nil when no entry has that
+;; name. Like execvp, passes over entries that cannot run, but raises when such an entry (blocked) was all there is.
+(def- on-path ((name str) (path str) (pos i64) (blocked (? str))) -> (? str) (!fs-ro !try)
+  (if (fx> pos (len path))
+    (if (null blocked) nil (error (cat name " in PATH cannot be executed (EACCES): " blocked)))
+    (let* ((colon (string-find path ":" pos))
+           (end (if (fx< colon 0) (len path) colon))
+           (file (sh/path-join (sub path pos end) name)))
+      (if (not (string-eq-at file 0 "/"))
+        (on-path name path (fx+ end 1) blocked)
+        (match (candidate file)
+          ((Runnable) file)
+          ((Blocked) (on-path name path (fx+ end 1) (if (null blocked) file blocked)))
+          ((Absent) (on-path name path (fx+ end 1) blocked)))))))
+
+;; Executable that a variable names by path, relative to dir, or by bare name.
+(def- named-exe ((variable str) (value str) (dir str) (path str)) -> str (!fs-ro !try)
+  (let* ((file (if (fx< (string-find value "/" 0) 0) (on-path value path 0 nil) (sh/path-join dir value))))
+    (if (and (not (null file)) (sh/file-p file) (sh/exec-p file))
+      file
+      (error (cat variable " does not name an executable file: " value)))))
+
+;; Bun: $BUN_BIN, then ~/bin/bun, then PATH, or nil. Only the last may be absent.
+(def- bun-exe ((env (map str str)) (dir str) (path str)) -> (? str) (!fs-ro !try)
+  (let ((named (get-or env "BUN_BIN" "")) (home (get-or env "HOME" "")))
+    (cond
+      ((not (equal named "")) (named-exe "BUN_BIN" named dir path))
+      ((and (not (equal home "")) (sh/exists-p (sh/path-join home "bin/bun")))
+       (named-exe "HOME" (sh/path-join home "bin/bun") dir path))
+      (t (on-path "bun" path 0 nil)))))
+
+;; ---- Children ----
+
+;; Run argv in the checkout for at most secs seconds and return its stdout, or raise with its exit status and output.
+;; --foreground keeps the child in this process group, so a signal to the group, as Ctrl-C sends, ends it too. At the
+;; limit only the child is signalled. A wrapper script must therefore exec its program, which would otherwise live on
+;; and keep our pipes open. The build scripts and benchmarks pipe the output of their own children, so those do not.
+(def- checked ((run Run) (secs i64) (env EnvPairs) (argv (list str))) -> str (!io !exec)
+  (let* (((c-locale EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)))
+         (r (sh/exec-in-dir (run-root run) (append c-locale env)
+              (append (list "timeout" "--foreground" "-k" "5" "--" (str secs)) argv) "")))
+    (cond
+      ((fx= (at r 0) 0) (progn (if (not (equal (at r 2) "")) (print-err (trimmed (at r 2)))) (at r 1)))
+      ((fx= (at r 0) 124) (error (cat "timed out after " (str secs) " s: " (string-join argv " "))))
+      (t (error (cat "exit " (str (at r 0)) " from " (string-join argv " ") "\n" (trimmed (cat (at r 1) (at r 2)))))))))
+
+;; Run argv and decode the JSON document it prints.
+(def- json-from ((run Run) (argv (list str))) -> js/Json (!io !exec)
+  (match (js/decode (checked run 900 nil argv))
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "malformed JSON from " (string-join argv " ") ": " e)))))
+
+;; Run one operation of the V8 bridge.
+(def- bridge ((run Run) (args (list str))) -> js/Json (!io !exec)
+  (json-from run (cons (run-node run) (cons "bench/games/games_v8_bridge.mjs" args))))
+
+;; Second halves of pairs.
+(def- paths-of ((files (list (pair str str))) (acc (list str))) -> (list str)
+  (if (null files) (reverse acc) (paths-of (cdr files) (cons (cdr (car files)) acc))))
+
+;; True for a regular file. A symbolic link to one does not count.
+(def- plain-file-p ((path str)) -> bool !fs-ro (and (sh/file-p path) (not (sh/symlink-p path))))
+
+;; Raise unless every path under the checkout is a regular file. Reading a device or FIFO may never end, so this runs
+;; after each build, before the first program that reads its output.
+(def- regular-files ((root str) (paths (list str))) -> bool !fs-ro
+  (cond
+    ((null paths) t)
+    ((plain-file-p (sh/path-join root (car paths))) (regular-files root (cdr paths)))
+    (t (error (cat "missing or not a regular file: " (car paths))))))
+
+;; Rebuild the games, live compiler and audio kernel, so that G3 is never stale, and the -O2 benchmark kernels.
+(def- build-alien ((run Run)) -> bool (!io !fs-ro !exec)
+  (progn
+    (checked run 1800 nil (list "./build/alien-run" "tools/scripts/build-games-site.aln"))
+    (regular-files (run-root run) (paths-of (rp/game-files) nil))
+    (checked run 600 nil
+      (list "./build/alien" "--target" "wasm32-web" "-O2" "--lib" "--strict-types" "--wasm-strip" "--wasm-no-eh"
+            "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" "lib" "--file"
+            "bench/games/bench_kernels_wasm.aln" "--out-obj" (rp/kernel-wasm)))
+    (regular-files (run-root run) (list (rp/kernel-wasm)))))
+
+;; ---- Comparators ----
+
+;; G1 and G2A on Node or Bun.
+(def- run-suite ((run Run) (engine str) (exe str)) -> ck/Suite (!io !exec)
+  (need (ck/parse-suite engine (json-from run (list exe "bench/games/bench_w4.mjs")))))
+
+;; Go's JavaScript support file under GOROOT, where it moved in Go 1.24, or nil.
+(def- go-support ((goroot str)) -> (? str) !fs-ro
+  (let ((new (sh/path-join goroot "lib/wasm/wasm_exec.js")) (old (sh/path-join goroot "misc/wasm/wasm_exec.js")))
+    (cond
+      ((sh/file-p new) new)
+      ((sh/file-p old) old)
+      (t nil))))
+
+;; Whole number as an argument.
+(def- count-arg ((x f64)) -> str (js/num-text x))
+
+;; Build the Go kernels and time them on Node, or say why not.
+(def- run-go ((run Run)) -> (rp/Comparator ck/GoRun) (!io !fs-ro !exec !try)
+  (let ((go (on-path "go" (run-path run) 0 nil)))
+    (if (null go)
+      (rp/Skipped "go not found in PATH")
+      (let ((support (go-support (trimmed (checked run 60 nil (list go "env" "GOROOT"))))))
+        (if (null support)
+          (rp/Skipped "wasm_exec.js not found in GOROOT")
+          (progn
+            (checked run 900 (list (cons "GOOS" "js") (cons "GOARCH" "wasm"))
+              (list go "build" "-o" (rp/go-wasm) "bench/games/g1_g2_go.go"))
+            (regular-files (run-root run) (list (rp/go-wasm)))
+            (rp/Ran
+              (need (ck/parse-go
+                      (bridge run (list "go-wasm" support (rp/go-wasm) (count-arg (ck/warmup)) (count-arg (ck/ticks))
+                                        (count-arg (ck/runs)))))))))))))
+
+;; Raise unless a comparator's kernel agrees with Alien on Node.
+(def- agree ((label str) (got ck/Kernel) (ref ck/Cell)) -> bool (must (ck/parity-error label got (ck/cell-alien ref))))
+
+;; Raise unless both Bun kernels agree with Alien on Node.
+(def- agree-cell ((label str) (got ck/Cell) (ref ck/Cell)) -> bool
+  (progn
+    (agree (cat label " Alien") (ck/cell-alien got) ref)
+    (agree (cat label " JS") (ck/cell-js got) ref)))
+
+;; Check every comparator that ran against Alien on Node.
+(def- check-agreement ((node ck/Suite) (bun (rp/Comparator ck/Suite)) (go (rp/Comparator ck/GoRun))) -> bool
+  (progn
+    (match bun
+      ((rp/Skipped _) t)
+      ((rp/Ran b)
+       (progn
+         (agree-cell "G1 Bun" (ck/suite-g1 b) (ck/suite-g1 node))
+         (agree-cell "G2A Bun" (ck/suite-g2 b) (ck/suite-g2 node)))))
+    (match go
+      ((rp/Skipped _) t)
+      ((rp/Ran g)
+       (progn
+         (agree "G1 Go" (ck/gorun-g1 g) (ck/suite-g1 node))
+         (agree "G2A Go" (ck/gorun-g2 g) (ck/suite-g2 node)))))))
+
+;; Pair every results.json key with the size of its file.
+(def- with-sizes ((files (list (pair str str))) (sizes (list ck/Size)) (acc (list (pair str ck/Size))))
+    -> (list (pair str ck/Size))
+  (if (or (null files) (null sizes))
+    (reverse acc)
+    (with-sizes (cdr files) (cdr sizes) (cons (cons (car (car files)) (car sizes)) acc))))
+
+;; Raw and gzip-9 sizes of files under the checkout.
+(def- measure-sizes ((run Run) (paths (list str))) -> (list ck/Size) (!io !fs-ro !exec)
+  (progn (regular-files (run-root run) paths) (need (ck/parse-sizes paths (bridge run (cons "sizes" paths))))))
+
+;; Size of the Go module, or nil when Go did not run.
+(def- go-size ((run Run) (go (rp/Comparator ck/GoRun))) -> (? ck/Size) (!io !fs-ro !exec)
+  (match go
+    ((rp/Skipped _) nil)
+    ((rp/Ran _) (car (measure-sizes run (list (rp/go-wasm)))))))
+
+;; Build and run everything, then check the comparators against each other.
+(def- measure ((run Run) (bun-bin (? str))) -> rp/Measured (!io !fs-ro !exec !try)
+  (let* ((_build (build-alien run))
+         (node (run-suite run "Node" (run-node run)))
+         (bun (if (null bun-bin) (rp/Skipped "bun not found") (rp/Ran (run-suite run "Bun" bun-bin))))
+         (go (run-go run))
+         (g4 (need (ck/parse-g4 (json-from run (list (run-node run) "bench/games/bench_g4.mjs" "--no-write")))))
+         (_agree (check-agreement node bun go))
+         (files (rp/footprint-files))
+         (sizes (measure-sizes run (paths-of files nil))))
+    (rp/make-measured node bun go (go-size run go) (with-sizes files sizes nil) g4)))
+
+;; ---- Reports ----
+
+;; Current UTC time in the form of JavaScript's Date.toISOString, to the second.
+(def- utc-now () -> str !io
+  (let ((now (need (dt/epoch-secs-to-datetime (sys-wall-seconds) 0))))
+    (cat (sub (need (dt/datetime-format now)) 0 19) ".000Z")))
+
+;; Replace one report through a temporary file and rename.
+(def- publish ((path str) (doc js/Json)) -> bool (!fs !exec !try)
+  (if (sh/write-atomic path (cat (js/pretty doc) "\n") 420) t (error (cat "cannot write " path))))
+
+;; Raise unless a report path is free or holds a regular file.
+(def- writable-target ((path str)) -> bool !fs-ro
+  (if (or (null (sys-lstat path)) (plain-file-p path))
+    t
+    (error (cat "not a regular file: " path))))
+
+;; Measure, then write both reports and print results.json.
+(def- bench ((run Run) (bun (? str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((g4-path (sh/path-join (run-out run) "results_g4.json"))
+         (path (sh/path-join (run-out run) "results.json"))
+         (_targets (progn (writable-target g4-path) (writable-target path)))
+         (m (measure run bun))
+         (doc (rp/results-json m (utc-now))))
+    (publish g4-path (rp/g4-json (rp/measured-g4 m)))
+    (publish path doc)
+    (print (js/pretty doc))
+    0))
+
+;; ---- Checkout ----
+
+;; Nearest directory at or above dir that holds this benchmark, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((and (sh/file-p (sh/path-join dir "bench/games/run_all_benchmarks.aln"))
+          (sh/file-p (sh/path-join dir "bench/games/games_v8_bridge.mjs")))
+     dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Checkout that holds file, with symbolic links resolved, or nil.
+(def- checkout-of ((file str)) -> (? str) (!fs-ro !exec)
+  (let ((real (sh/realpath-existing file))) (if (null real) nil (climb (sh/dirname real)))))
+
+;; Checkout that holds this program's file, or nil.
+(def- checkout-of-self () -> (? str) !fs-ro
+  (let ((exe (sys-readlink "/proc/self/exe"))) (if (null exe) nil (climb (sh/dirname exe)))))
+
+;; Checkout to benchmark: the one of the script that alien-run started, else the one around the working directory, else
+;; the one around this program. A script path left in the environment by another program is ignored.
+(def- repo-root ((script str) (dir str)) -> str (!fs-ro !exec)
+  (let ((root (or (if (equal (sh/basename script) "run_all_benchmarks.aln") (checkout-of script) nil)
+                  (climb dir)
+                  (checkout-of-self))))
+    (if (null root) (error "no Alien checkout around the working directory or this program") root)))
+
+;; Resolve tools and directories, then run the benchmark. A relative out-dir starts at the caller's directory.
+(def- start ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH" "PATH" "HOME" "NODE_BIN" "BUN_BIN")))
+         (cwd (sh/cwd))
+         (dir (if (null cwd) (error "the working directory no longer exists") cwd))
+         (path (get-or env "PATH" ""))
+         (root (repo-root (get-or env "ALIEN_SCRIPT_PATH" "") dir))
+         (named (get-or env "NODE_BIN" ""))
+         (node (if (equal named "") (on-path "node" path 0 nil) (named-exe "NODE_BIN" named dir path)))
+         (bun (bun-exe env dir path))
+         (out (if (equal out-dir "") (sh/path-join root "bench/games") (sh/path-join dir out-dir))))
+    (cond
+      ((null node) (error "node not found in PATH (install Node.js or set NODE_BIN)"))
+      ((not (and (sh/exec-p (sh/path-join root "build/alien")) (sh/exec-p (sh/path-join root "build/alien-run"))))
+       (error (cat "build/alien and build/alien-run not found in " root " (run make)")))
+      ((not (sh/dir-p out)) (error (cat "no such directory: " out)))
+      (t (bench (make-run root node path out) bun)))))
+
+;; Run the validator controls, then the requested mode.
+(def- dispatch ((mode rp/Mode)) -> i64 (!io !fs !fs-ro !exec !try)
+  (progn
+    (must (st/self-test-error))
+    (match mode
+      ((rp/Help) (progn (print (rp/usage)) 0))
+      ((rp/SelfTest) (progn (print "[PASS] run_all_benchmarks validator self-test") 0))
+      ((rp/Bench out-dir) (start out-dir)))))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rp/parse-args (cdr (sys-argv)))
+    ((res/Err e) (progn (print-err (cat "run_all_benchmarks: " e "\n" (rp/usage))) 2))
+    ((res/Ok mode)
+     (match (rio/try-result (lambda () -> i64 (dispatch mode)))
+       ((res/Ok status) status)
+       ((res/Err e) (progn (print-err (cat "[FAIL] run_all_benchmarks: " e)) 1))))))

@@ -152,10 +152,10 @@ Use the developer CLI ([`tools/scripts/alien-games.aln`](../tools/scripts/alien-
 ./tools/scripts/alien-games.aln check-reload build/games/saucer_breaker.wasm
 ```
 
-Run the full head-to-head benchmark suite (`G1`-`G4`):
+Run the full head-to-head [benchmark suite](../bench/games/README.md) (`G1`-`G4`). It needs Node, and uses Go and Bun when installed:
 
 ```bash
-node bench/games/run_all_benchmarks.mjs
+./build/alien-run --lib-dir lib bench/games/run_all_benchmarks.aln
 ```
 
 ## Formal Verification (`make verify-game`)
