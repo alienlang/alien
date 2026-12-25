@@ -357,7 +357,7 @@
 ;; Register the generated file at p as the extracted module nm of run_verify.aln in wt, and bind it in the lockfile. A new
 ;; Lean file needs both: the proof ratchet rejects one that only a comment mentions.
 (def- wire-module ((wt str) (nm str) (p str)) -> any (!io !fs !fs-ro)
-  (let* ((rv (sh/path-join wt "bench/verify/run_verify.aln")) (anchor "    (vec \"WireCheckedExtracted\" 'extracted ")
+  (let* ((rv (sh/path-join wt "bench/verify/run_verify.aln")) (anchor "    (vec \"WireCheckedExtracted\" 'extracted-typed ")
          (_rv (write-file rv (replace-once (read-file rv) anchor
                 (cat "    (vec \"" nm "\" 'extracted \"" p "\" \"lib/hpack_checked.aln\" nil)\n" anchor)))))
     (relock wt p t)))

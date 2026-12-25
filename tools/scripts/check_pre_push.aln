@@ -2729,7 +2729,7 @@
   (if (or (not (sh/file-p (cat repo-cwd "/bench/verify/rv_proof_value.aln")))
           (not (sh/file-p (cat repo-cwd "/bench/verify/run_verify.aln"))))
     fails
-    (let* ((td (sh/mktemp-dir "prepush-prov-gate-"))
+    (let* ((td (sh/mktemp-dir "prepush-prov-gate-")) (tbin (sh/mktemp-dir "prepush-prov-bin-"))
            (g (list "git" "-c" "core.hooksPath=/dev/null" "-C" td))
            (_i (st-git td (list "init" "-q")))
            (_u (st-git td (list "config" "user.name" "Test Dev")))
@@ -2739,12 +2739,13 @@
                                    (cat "mkdir -p \"$2/lib\" \"$2/tools/scripts\" \"$2/bench/verify\" \"$2/tests/browser\" && "
                                         "cp \"$1/lib/\"*.aln \"$2/lib/\" && "
                                         "printf '(def xa-cli-main () -> i64 0)\\n' > \"$2/bench/verify/check-lean-extraction.aln\" && "
+                                        "for b in alien-compiler alien alien-run alien-fmt alien-lean; do if [ -x \"$1/build/$b\" ]; then ln -sf \"$1/build/$b\" \"$3/$b\"; else printf '#!/bin/sh\\nexit 0\\n' > \"$3/$b\" && chmod +x \"$3/$b\"; fi; done && "
                                         "for f in tools/scripts/stub tools/os_lean_extract tools/os_unified_extract tools/os_whole_audit "
                                         "tests/browser/check_browser_extraction; do printf '; stub\\n' > \"$2/$f.aln\" || exit 1; done")
-                                   "_" repo-cwd td) ""))
+                                   "_" repo-cwd td tbin) ""))
            (c0 (st-snap td "init"))
-           (env-orig (list (cons "ALIEN_PUSH_REMOTE" "origin") (cons "ALIEN_TRUSTED_BIN_DIR" (cat repo-cwd "/build"))
-                           (cons "ALIEN_TRUSTED_RUN" run-abs) (cons "ALIEN_TRUSTED_FMT" (cat repo-cwd "/build/alien-fmt"))))
+           (env-orig (list (cons "ALIEN_PUSH_REMOTE" "origin") (cons "ALIEN_TRUSTED_BIN_DIR" tbin)
+                           (cons "ALIEN_TRUSTED_RUN" run-abs) (cons "ALIEN_TRUSTED_FMT" (cat tbin "/alien-fmt"))))
            (run-gate (lambda ((env any) (args (list str))) -> (vec any)
                        (sh/exec-in-dir td env (append (list run-abs "--lib-dir" lib-abs sc-abs) args) "")))
            ;; 1. Pre-bootstrap direct-main push with 0 .lean changes -> PASS
@@ -2788,16 +2789,15 @@
            (_w4b (sh/write-atomic (cat td "/NewDebt.LEAN") "theorem bad : 1 = 1 := rfl\n" nil))
            (_a4b (sh/exec-cmd (append g (list "add" "NewDebt.LEAN")) ""))
            (r-stg-bad (run-gate env-orig (list "--staged" "--trusted-ref" c2)))
-           (_rm (sh/rm-rf td))
+           (_rm (progn (sh/rm-rf td) (sh/rm-rf tbin)))
            (ok (and (fx= (at r-boot-ok 0) 0)
                     (not (fx= (at r-boot-bad 0) 0)) (s/contains (at r-boot-bad 1) "cannot change Lean files before bootstrap")
                     (fx= (at r-post-ok 0) 0)
                     (not (fx= (at r-mismatch 0) 0)) (s/contains (at r-mismatch 1) "cannot establish the trusted provenance base")
                     (fx= (at r-stg-ok 0) 0)
                     (not (fx= (at r-stg-bad 0) 0)) (s/contains (at r-stg-bad 1) "trusted provenance ratchet failed (rc=1): "))))
-      (if (not ok)
-        (print-err (string-join (map (lambda (r) (cat "  [DBG] rc=" (str (at r 0)) " " (at r 1)))
-                                     (list r-boot-ok r-boot-bad r-post-ok r-mismatch r-stg-ok r-stg-bad)) "\n"))
+      (if (not ok) (let ((dbg (lambda ((r (vec any))) -> str (cat "  [DBG] rc=" (str (at r 0)) " " (at r 1) "\n"))))
+        (print-err (cat (dbg r-boot-ok) (dbg r-boot-bad) (dbg r-post-ok) (dbg r-mismatch) (dbg r-stg-ok) (dbg r-stg-bad))))
         nil)
       (st-chk ok
         "provenance-gate passes bootstrap/post-bootstrap direct-main/clean-staged while blocking pre-bootstrap .LEAN, trusted-base mismatch, & staged debt" fails))))
