@@ -12,7 +12,7 @@ import { makePortPair } from "./web_worklet_shim.mjs";
 if (!globalThis.crypto || !globalThis.crypto.subtle) globalThis.crypto = webcrypto;
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const WEB_DIR = path.join(REPO_ROOT, "ext/audio_rt/web");
-const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".wasm": "application/wasm" };
+const MIME = { ".html": "text/html; charset=utf-8", ".css": "text/css; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".json": "application/json; charset=utf-8", ".wasm": "application/wasm" };
 const cfg = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
 const isoHdrs = (iso, ct) => ({ "Cache-Control": "no-store", ...(ct ? { "Content-Type": ct } : {}), ...(iso ? { "Cross-Origin-Opener-Policy": "same-origin", "Cross-Origin-Embedder-Policy": "require-corp", "Cross-Origin-Resource-Policy": "same-origin" } : {}) });
 const isWasmMagic = (b) => b.length >= 4 && b[0] === 0 && b[1] === 97 && b[2] === 115 && b[3] === 109;
@@ -35,8 +35,8 @@ function startStudioServer(studioDir, iso) {
     const u = (req.url || "/").split("?")[0], rel = u === "/" ? "index.html" : u.replace(/^\/+/, "");
     if (!rel || rel.includes("..") || rel.includes("/") || rel.includes("\\")) { res.writeHead(400); return res.end("bad"); }
     const fp = path.join(root, rel); let st; try { st = fs.lstatSync(fp); } catch { res.writeHead(404); return res.end("not found"); }
-    if (!st.isFile() || st.isSymbolicLink()) { res.writeHead(403); return res.end("forbidden"); }
-    res.writeHead(200, isoHdrs(iso, MIME[path.extname(rel)] || "application/octet-stream")); res.end(fs.readFileSync(fp));
+    if (!st.isFile()) { res.writeHead(403); return res.end("forbidden"); }
+    res.writeHead(200, isoHdrs(iso, MIME[path.extname(rel)])); setTimeout(() => res.end(fs.readFileSync(fp)), rel === "studio_app.mjs" ? 500 : 0); // Early clicks are lost.
   }).then((s) => ({ ...s, url: `http://127.0.0.1:${s.port}/index.html` }));
 }
 
@@ -156,7 +156,7 @@ async function runChromeCdp(chromeBin, urls, studioUrls) {
       ws.close(); return null;
     };
     for (const u of urls) { const c = await openEval(u, "globalThis.__ADSP_CERT_RESULT__ ? JSON.stringify(globalThis.__ADSP_CERT_RESULT__) : ''"); if (!c) throw new Error("CDP cert timeout " + u); results.push({ engine: "chromium-cdp", ...c }); }
-    for (const st of studioUrls) { const expTr = st.mode === "shared" ? "SharedArrayBuffer" : "MessagePort"; const c = await openEval(st.url, `(()=>{const b=document.getElementById('btn-start');if(b&&!b.disabled&&!window.__cs){window.__cs=1;b.click();}const r=document.getElementById('m-rtf'),st=document.getElementById('status-pill')?.textContent||'',tr=document.getElementById('m-transport')?.textContent||'';if(r&&r.textContent.trim()==='19 / 19'&&!window.__ir){window.__ir=1;document.querySelector('.ir-btn[data-ir="plate"]')?.click();}if(window.__ir&&st.includes('1s Convolver IR active: plate')&&document.querySelector('.ir-btn[data-ir="plate"].active')){const ok=tr.includes(${JSON.stringify(expTr)})&&!/error:/i.test(st);return JSON.stringify({ok,mode:'studio-${st.mode}',checks:['studio 19/19 (${st.mode}, '+tr+')',st],rtf:{},errors:ok?[]:['mismatch: '+tr+' / '+st]});}return ''})()`); if (!c) throw new Error("CDP studio timeout " + st.url); results.push({ engine: "chromium-cdp", ...c }); }
+    for (const st of studioUrls) { const expTr = st.mode === "shared" ? "SharedArrayBuffer" : "MessagePort"; const c = await openEval(st.url, `(()=>{if(document.readyState==='complete'&&!window.__cs){window.__cs=1;document.getElementById('btn-start').click();}const r=document.getElementById('m-rtf'),st=document.getElementById('status-pill')?.textContent||'',tr=document.getElementById('m-transport')?.textContent||'';if(r&&r.textContent.trim()==='19 / 19'&&!window.__ir){window.__ir=1;document.querySelector('.ir-btn[data-ir="plate"]')?.click();}if(window.__ir&&st.includes('1s Convolver IR active: plate')&&document.querySelector('.ir-btn[data-ir="plate"].active')){const ok=tr.includes(${JSON.stringify(expTr)})&&!/error:/i.test(st);return JSON.stringify({ok,mode:'studio-${st.mode}',checks:['studio 19/19 (${st.mode}, '+tr+')',st],rtf:{},errors:ok?[]:['mismatch: '+tr+' / '+st]});}return ''})()`); if (!c) throw new Error("CDP studio timeout " + st.url); results.push({ engine: "chromium-cdp", ...c }); }
   } finally { proc.kill("SIGTERM"); }
   return results;
 }

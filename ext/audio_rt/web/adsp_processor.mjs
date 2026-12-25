@@ -94,11 +94,11 @@ function makeIoViews(buf, addrs, frames) {
   return out;
 }
 
-// Non-capturing zero-GC pool writer used by steady-state shared-mode swap event mirroring.
-function setPoolEvent(pool, idx, kind, flags, target, whenVal, group, value) {
+// Zero-GC pool writer. Takes record `s`, not its value: V8 boxes a double argument unless it inlines the call.
+function setPoolEvent(pool, idx, s, flags, target, whenVal, group) {
   const d = pool[idx];
-  d.kind = kind; d.flags = flags; d.target = target;
-  d.when = whenVal; d.offset = 0; d.group = group; d.value = value;
+  d.kind = s.kind; d.flags = flags; d.target = target;
+  d.when = whenVal; d.offset = 0; d.group = group; d.value = s.value;
 }
 
 // Strict nested Map lookup for bank matching by (name:string, size:int, unit_size:int, partial:bool)
@@ -130,7 +130,7 @@ function buildStrictBankMap(banksA, banksB, nBanksA, nBanksB) {
   return out;
 }
 
-// Apply persistent power-of-two (512-frame) compensation delay line across all output channels (zero allocation).
+// Apply the persistent 512-frame compensation delay line to all output channels (zero allocation).
 function applyCompDelay(srcViews, rings, wp0, delay, dstViews, frames) {
   const nCh = srcViews.length;
   if (delay <= 0) { for (let c = 0; c < nCh; c++) dstViews[c].set(srcViews[c]); return wp0; }
@@ -159,8 +159,8 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       this._prodIdx = 0; this._consIdx = 0; this._mbBase = 0; this._ringBase = 0; this._ringMask = 0;
       this._bus = null; this._pendingGap = true; this._lastValidGen = -1; this._lead = 0;
       this._grantOut = false; this._paramVals = null; this._paramHas = null;
-      // Reusable fixed-shape messages mutated in place: zero JS heap allocation inside process() on grant/swap retire/abort.
-      // postMessage() structured-clones synchronously at the MessagePort boundary, so later in-place mutation is safe.
+      // Reusable fixed-shape messages, mutated in place so process() does not allocate on grant/swap retire/abort.
+      // postMessage() structured-clones synchronously, so later in-place mutation is safe.
       this._grantMsg = { type: "grant", slots: 0 };
       this._swapDoneMsg = { type: "swap_complete", swapId: 0, latencyFrames: 0, rackLatency: ADSP_RACK_LATENCY, memoryBuffer: null };
       this._swapAbortMsg = { type: "swap_aborted", swapId: 0, rc: 0 };
@@ -618,29 +618,29 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
           }
           if (mCnt === 1 && outCnt < poolB.length) {
             const m = poolA[memBuf[0]];
-            setPoolEvent(poolB, outCnt++, EV_PARAM, EV_FLAG_SINGLE, pMap[m.target], whenB, 0, m.value);
+            setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], whenB, 0);
           } else if (mCnt > 1 && mCnt + 1 <= gbB && outCnt + 1 + mCnt <= poolB.length) {
-            setPoolEvent(poolB, outCnt++, EV_PARAM_GROUP, EV_FLAG_HEAD, head.target, whenB, mCnt + 1, head.value);
+            setPoolEvent(poolB, outCnt++, head, EV_FLAG_HEAD, head.target, whenB, mCnt + 1);
             for (let j = 0; j < mCnt; j++) {
               const m = poolA[memBuf[j]];
-              setPoolEvent(poolB, outCnt++, EV_PARAM, EV_FLAG_MEMBER, pMap[m.target], whenB, 0, m.value);
+              setPoolEvent(poolB, outCnt++, m, EV_FLAG_MEMBER, pMap[m.target], whenB, 0);
             }
           } else if (mCnt > 1 && mCnt + 1 > gbB && outCnt + mCnt <= poolB.length) {
             for (let j = 0; j < mCnt; j++) {
               const m = poolA[memBuf[j]];
-              setPoolEvent(poolB, outCnt++, EV_PARAM, EV_FLAG_SINGLE, pMap[m.target], whenB, 0, m.value);
+              setPoolEvent(poolB, outCnt++, m, EV_FLAG_SINGLE, pMap[m.target], whenB, 0);
             }
           }
         } else if (head.kind === EV_PARAM) {
           if (pMap && head.target >= 0 && head.target < pMap.length && pMap[head.target] >= 0 && outCnt < poolB.length)
-            setPoolEvent(poolB, outCnt++, EV_PARAM, EV_FLAG_SINGLE, pMap[head.target], whenB, 0, head.value);
+            setPoolEvent(poolB, outCnt++, head, EV_FLAG_SINGLE, pMap[head.target], whenB, 0);
         } else if (head.kind === EV_BANK) {
           if (bMap && head.target >= 0 && head.target < bMap.length && bMap[head.target] >= 0 && outCnt + sz <= poolB.length) {
             const baseOut = outCnt;
-            setPoolEvent(poolB, outCnt++, head.kind, head.flags, bMap[head.target], whenB, head.group, head.value);
+            setPoolEvent(poolB, outCnt++, head, head.flags, bMap[head.target], whenB, head.group);
             for (let j = 1; j < sz; j++) {
               const s = poolA[si + j];
-              setPoolEvent(poolB, outCnt++, s.kind, s.flags, s.target, whenB, s.group, s.value);
+              setPoolEvent(poolB, outCnt++, s, s.flags, s.target, whenB, s.group);
             }
             if (classifyEventUnit(mB, poolB, baseOut, false, outCnt) !== sz) outCnt = baseOut;
           }
@@ -653,9 +653,9 @@ export function createAdspProcessorClass(BaseClass, getSampleRate, getCurrentFra
       const usedB = (prodB - consB) >>> 0;
       if (usedB > sb.ringCap || (sb.ringCap - usedB) < outCnt) return;
       for (let k = 0; k < outCnt; k++) {
-        const e = poolB[k];
-        writeEventRecord(sb.mbDv, sb.ringBase + (((prodB + k) & sb.ringMask) >>> 0) * ADSP_EV_STRIDE,
-          e.kind, e.flags, e.target, e.when, e.group, e.value);
+        const e = poolB[k], dv = sb.mbDv, o = sb.ringBase + (((prodB + k) & sb.ringMask) >>> 0) * ADSP_EV_STRIDE;
+        dv.setUint16(o, e.kind, true); dv.setUint16(o + 2, e.flags, true); dv.setUint32(o + 4, e.target, true);
+        dv.setUint32(o + 8, e.when, true); dv.setUint32(o + 12, e.group, true); dv.setFloat64(o + 16, e.value, true);
         if (e.kind === EV_PARAM && e.target >= 0 && e.target < sb.paramVals.length) {
           sb.paramVals[e.target] = e.value; sb.paramHas[e.target] = 1;
         }

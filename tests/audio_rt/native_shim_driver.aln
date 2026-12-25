@@ -68,6 +68,8 @@
            (icap u32) (lw u32) (hw u32) (cf c-ptr) (ff c-ptr) (sf c-ptr) (st c-ptr) (ac c-ptr)) -> i32)
 
 (extern-c b-is-san "ns_is_sanitized" () -> i32)
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-strcmp "strcmp" ((a c-ptr) (b c-str)) -> i32)
 (extern-c b-ctrl-ptr "ns_ctrl_ptr" () -> c-ptr)
 (extern-c b-vt "ns_vt" ((k i32)) -> c-ptr)
 (extern-c b-gate-op "ns_gate_op" ((g c-ptr) (op i32)) -> i32)
@@ -1165,7 +1167,13 @@
            (ok1 (and ok (fx= rc 0) (fx= pr 0) vo (fx= re 1))))
       (bench-1000-loop rack in0 o0 o1 (fx+ i 1) ok1 (cons dt acc)))))
 
-;; Test 15: 1000x warm ping-pong commit benchmark (< 1.0 us median when unsanitized).
+;; True iff `ADSP_SHIM_UNTIMED` is exactly "1" (set for valgrind only); unset, empty or "0" keep the latency bound.
+;; The `getenv` builtin is unavailable under `--out-obj`, so this reads libc directly.
+(def- untimed-p () -> bool !ffi
+  (let ((v (c-getenv "ADSP_SHIM_UNTIMED")))
+    (and (not (= v 0)) (fx= (c-strcmp v "1") 0))))
+
+;; Test 15: 1000x warm ping-pong commit benchmark (< 1.0 us median when unsanitized and not under valgrind).
 (def- test-15-swap-bench () -> i64 (!io !ffi)
   (let* ((rack (zalloc128 (b-sizeof 6))) (st4 (c-calloc 4 8))
          (in0 (c-calloc 64 4)) (o0 (c-calloc 64 4)) (o1 (c-calloc 64 4))
@@ -1185,7 +1193,7 @@
                         " ns (" (str (f64/ (f64 med) 1000.0)) " us) p99=" (str p99)
                         " ns (" (str (f64/ (f64 p99) 1000.0)) " us)")))
          (e1 (chk (and asc-ok (car br) (= (ffi-read-u64 st4 0) 1001)) "1000x ping-pong parity + swaps==1001 + BFPRT"))
-         (e2 (if (fx= (b-is-san) 0)
+         (e2 (if (and (fx= (b-is-san) 0) (not (untimed-p)))
                (chk (fx< med 1000) "adsp_swap_rack_commit_warm median latency < 1000 ns")
                0))
          (_ (c-sr-destroy rack)))

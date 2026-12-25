@@ -1163,6 +1163,7 @@
 (def- web-r6-gc-loop-source () -> str
   (cat
     "const negMode = process.env.ADSP_SWAP_GC_NEG === '1';\n"
+    "let oracle = true; // Off inside the window without inlining: the oracle's own double returns would be boxed.\n"
     "let junk = null, mirroredRecs = 0, wantRecs = 0, fadeCycles = 0, preChecks = 0, badFade = 0, badPre = 0;\n"
     "const arm = (dA, dB) => {\n"
     "  if (p._slotB === null) p._applyActiveSlot(slotA);\n"
@@ -1193,10 +1194,10 @@
     "  if (p.process(ins, outs) !== true) throw new Error(`process() returned non-true at k=${k}`);\n"
     "  if (q === CYCLE - 1) {\n"
     "    if (p.swapCount !== swaps0 + 1 || p._slotB !== null) throw new Error(`cycle ${k} did not retire the swap`);\n"
-    "    badFade += checkFade(k); fadeCycles++;\n"
+    "    if (oracle) badFade += checkFade(k); fadeCycles++;\n"
     "  } else if (q >= 2) {\n"
     "    if (p._slotB !== slotB) throw new Error(`slot B lost mid-cycle at k=${k}`);\n"
-    "    badPre += checkPre(k); preChecks++;\n"
+    "    if (oracle) badPre += checkPre(k); preChecks++;\n"
     "  }\n"
     "  const pb = Atomics.load(slotB.hdrI32, prodIdx) >>> 0;\n"
     "  if (pb !== wantN) throw new Error(`slotB mirrored count mismatch: got=${pb} want=${wantN}`);\n"
@@ -1212,6 +1213,7 @@
     "const swapsAtBegin = p.swapCount, newSpace = () => v8.getHeapSpaceStatistics().find((x) => x.space_name === 'new_space').space_used_size;\n"
     "mirroredRecs = 0; wantRecs = 0; fadeCycles = 0; preChecks = 0; badFade = 0; badPre = 0;\n"
     "const probeA = newSpace(), probe = newSpace() - probeA;\n"
+    "oracle = !process.execArgv.includes('--no-turbo-inlining');\n"
     "process.stdout.write('GC_SWAP_BEGIN\\n');\n"
     "const ns0 = newSpace();\n"
     "for (let k = WARM; k < WARM + WIN; k++) { runQuantum(k, DELAY_A, DELAY_B); if (negMode && (k & 3) === 0) junk = new Float64Array(64); }\n"
@@ -1223,8 +1225,10 @@
     "assert.equal(fadeCycles, WIN / CYCLE); assert.equal(p.swapCount - swapsAtBegin, WIN / CYCLE);\n"
     "assert.equal(preChecks, (WIN / CYCLE) * (CYCLE - 3)); assert.equal(mirroredRecs, wantRecs); assert.ok(mirroredRecs > 400000);\n"
     "assert.ok(slotB.mbDv.getUint16(ringBase, true) > 0);\n"
-    "// Any per-swap object (>= 16 B) would add >= 50 KB over 3,125 swaps; net growth must stay < 1 B per swap.\n"
-    "if (!negMode) assert.ok(nsGrowth < 1024, `3,125 swaps grew new space by ${nsGrowth} B net of the ${probe} B probe (want ~0)`);\n"
+    "// Any per-swap object (>= 12 B) would add >= 37 KB over 3,125 swaps.\n"
+    "// One-time JIT tier-up may add a few KB (Node 22: 5.4 KB).\n"
+    "if (!negMode) assert.ok(nsGrowth < 8192,\n"
+    "  `3,125 swaps grew new space by ${nsGrowth} B net of the ${probe} B probe (want ~0)`);\n"
     "console.log(`WEB_R2_GC_OK new_space_growth=${nsGrowth}`);\n"))
 
 ;; Check whether `--trace-gc` output contains ANY V8 GC line between `GC_SWAP_BEGIN` and `GC_SWAP_END`.
@@ -1239,7 +1243,8 @@
      t)
     (t (gc-window-has-gc-p (cdr lines) in-win))))
 
-;; Run the Node.js R2/R3 web regression suite + real process() shared-swap zero-GC gate + negative control.
+;; Run the Node.js R2/R3 web regression suite, the shared-swap zero-GC gate and its negative control. The gate also runs
+;; with `--no-turbo-inlining`: any helper that takes a double argument then boxes it on every call.
 (def- run-web-r2-regress ((root str) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (if-some (node (find-tool "node"))
     (let* ((ujs (sh/path-join tmp "web_r2_unit.mjs"))
@@ -1248,8 +1253,12 @@
            (_w2 (write-file gjs (web-r2-gc-source root)))
            (ru (sh/exec-cmd (list node ujs) ""))
            (rg (sh/exec-cmd (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1" gjs) ""))
-           (rn (sh/exec-cmd (list "sh" "-c" (cat "ADSP_SWAP_GC_NEG=1 " node " --trace-gc --min-semi-space-size=1 --max-semi-space-size=1 " gjs)) ""))
+           (rb (sh/exec-cmd (list node "--trace-gc" "--min-semi-space-size=1" "--max-semi-space-size=1"
+                                  "--no-turbo-inlining" gjs) ""))
+           (neg-cmd (cat "ADSP_SWAP_GC_NEG=1 " node " --trace-gc --min-semi-space-size=1 --max-semi-space-size=1 " gjs))
+           (rn (sh/exec-cmd (list "sh" "-c" neg-cmd) ""))
            (gout (cat (at rg 1) "\n" (at rg 2)))
+           (bout (cat (at rb 1) "\n" (at rb 2)))
            (nout (cat (at rn 1) "\n" (at rn 2))))
       (cond
         ((or (not (fx= (at ru 0) 0)) (not (s/contains (at ru 1) "WEB_R2_UNIT_OK")))
@@ -1259,9 +1268,17 @@
          (progn (print-err (cat "[FAIL] web_r2_gc:\n" gout)) 1))
         ((gc-window-has-gc-p (s/split-lines gout) nil)
          (progn (print-err (cat "[FAIL] shared swap process() triggered GC inside zero-GC window:\n" gout)) 1))
+        ((or (not (fx= (at rb 0) 0)) (not (s/contains bout "WEB_R2_GC_OK"))
+             (gc-window-has-gc-p (s/split-lines bout) nil))
+         (progn (print-err (cat "[FAIL] shared swap process() allocates when helpers are not inlined:\n" bout)) 1))
         ((or (not (fx= (at rn 0) 0)) (not (gc-window-has-gc-p (s/split-lines nout) nil)))
          (progn (print-err (cat "[FAIL] web_r2_gc negative control failed to detect deliberate allocation:\n" nout)) 1))
-        (t (progn (print "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, O(B + U) banks, 3,125 exact 64-frame raised-cosine + A/B-delay swaps over a period-509 signal, 0 GC + ~0 B new-space growth without forced GC + negative control)") 0))))
+        (t (progn
+             (print (cat "[OK] plugin_shim_test (Web R2/R3: 10k FIFO, non-vacuous whole-batch reject, strict partial, "
+                         "O(B + U) banks, 3,125 exact 64-frame raised-cosine + A/B-delay swaps over a period-509 "
+                         "signal, 0 GC + ~0 B new-space growth without forced GC, also with no inlining "
+                         "+ negative control)"))
+             0))))
     (progn (print "[SKIP] plugin_shim_test (Web R2/R3 regressions): node not found") 0)))
 
 ;; Check `readelf -rW` on a compiled CLAP `.so` to verify zero lazy PLT `JUMP_SLOT` relocations for `adsp_s_*`.

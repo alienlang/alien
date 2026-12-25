@@ -747,7 +747,7 @@
                                             "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
                                             "-I" inc-nat "-c" lit-c "-o" lit-o) ""))
                    (_4 (need (fx= (at rc-c 0) 0) (cat "clang a64 litmus failed: " (at rc-c 2))))
-                   (rc-l (sh/exec-cmd (list (or lld "ld.lld") "-static" "-nostdlib" "-e" "_start"
+                   (rc-l (sh/exec-cmd (list (or lld "ld.lld") "-flavor" "gnu" "-static" "-nostdlib" "-e" "_start"
                                             lit-o gate-a64-o gate-s-a64-o "-o" lit-elf) ""))
                    (_5 (need (fx= (at rc-l 0) 0) (cat "ld.lld a64 litmus failed: " (at rc-l 2))))
                    (rc-q (sh/exec-cmd (list (or qemu "qemu-aarch64") lit-elf) ""))
