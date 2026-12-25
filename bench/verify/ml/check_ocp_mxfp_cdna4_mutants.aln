@@ -1,11 +1,10 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln -- Tier A production fault gate
 ;;; Each case plants one semantic fault in a scratch copy of the shipped
-;;; lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln (the bridge cases plant a native-only
-;;; divergence in the fresh extraction instead), re-runs build/alien --expand-macros
+;;; lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln, re-runs build/alien --expand-macros
 ;;; and build/alien-lean --typed --import-prelude, then asks Lean two questions about
-;;; the result. Claim probes must compile, each proving the negation of one public
-;;; theorem at a concrete in-domain input, and the unchanged
+;;; the result. Claim probes must compile, each deriving False from the frozen
+;;; statement of one public theorem at a concrete in-domain input, and the unchanged
 ;;; OcpMxfpCdna4Proofs.lean must fail inside the case's named theorem. Together the
 ;;; probes cover every public theorem exactly once, which the gate checks first.
 ;;; A stale pin, a syntax error, or a missing file therefore cannot count as a
@@ -14,120 +13,124 @@
 ;;; so the textual scanners aren't the final authority on which names Lean
 ;;; actually put in the environment.
 ;;; Run from the repo root:
-;;;   build/alien-run --lib-dir lib bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln [--lean /abs/path] [--jobs N]
+;;;   build/alien-run --lib-dir lib --lib-dir bench/verify \
+;;;     bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln [--lean /abs/path] [--jobs N]
 
 (import str :as s)
+(import lean_replay :as lr)
 (import sh :as sh)
+(import ml_lean_rejection :as mlr)
+(import verify_mutants :as vm)
 
 ;; Shipped source the gate mutates in scratch copies.
 (def- source-path () -> str "lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln")
 ;; Unchanged proof module compiled against each freshly extracted mutant.
 (def- proof-path () -> str "bench/verify/ml/OcpMxfpCdna4Proofs.lean")
 
-;; Planted faults as #(id theorem source-anchor source-replacement extracted-anchor
-;; extracted-replacement claims). The first 28 mutate the shipped source: one semantic
-;; fault per extracted function, plus eight more aimed at claims the first set can't
-;; reach. A bridge between two representations of the same source can't be refuted
-;; that way, since both sides move together, so the last seven plant the divergence
-;; the bridge exists to catch, in the freshly extracted module's native definition only.
+;; Planted faults as #(id theorem source-anchor source-replacement claims). Every
+;; fault edits the shipped source: one per extracted function, eight more aimed at
+;; claims the first set can't reach, and seven for the bridge theorems. A bridge
+;; relates two representations of one definition, so most edits move both sides.
+;; They part when an edit can divide by zero, where the boxed form reports an error
+;; and the native form still returns a number.
 ;; Each claim is #(theorem probe), where the probe proves the negation of that
-;; theorem's statement at a concrete in-domain input. The gate checks mechanically
+;; theorem's conclusion at a concrete in-domain input. The gate checks mechanically
 ;; that the claims name every public theorem in the proof module exactly once, and the
 ;; named theorem is where the unchanged proofs must fail.
-(def- mutants () -> (list (tuple str str str str str str (list (tuple str str))))
+(def- mutants () -> (list (tuple str str str str (list (tuple str str))))
   (list
-    (vec "01-ue8m0-nan" "ue8m0_nan_iff" "(def omc-ue8m0-nan-p ((e i64)) -> bool (fx= e 255))" "(def omc-ue8m0-nan-p ((e i64)) -> bool (fx= e 254))" "" ""
+    (vec "01-ue8m0-nan" "ue8m0_nan_iff" "(def omc-ue8m0-nan-p ((e i64)) -> bool (fx= e 255))" "(def omc-ue8m0-nan-p ((e i64)) -> bool (fx= e 254))"
       (list (vec "ue8m0_nan_iff" "example : Not ((ueNanP (Int64.ofInt 254)) = true <-> (254:Int) = 255) := by decide")))
-    (vec "02-ue8m0-clamp" "ue8m0_clamp_eq" "((fx> e 254) 254)" "((fx> e 254) 255)" "" ""
+    (vec "02-ue8m0-clamp" "ue8m0_clamp_eq" "((fx> e 254) 254)" "((fx> e 254) 255)"
       (list (vec "ue8m0_clamp_eq" "example : Not ((ueClamp (Int64.ofInt 300)).toInt = if (300:Int) < 0 then 0 else if 254 < (300:Int) then 254 else 300) := by decide")
         (vec "ue8m0_clamp_range" "example : Not (0 <= (ueClamp (Int64.ofInt 300)).toInt /\\ (ueClamp (Int64.ofInt 300)).toInt <= 254) := by decide")
         (vec "ue8m0_clamp_not_nan" "example : Not ((ueNanP (ueClamp (Int64.ofInt 300))) = false) := by decide")))
-    (vec "03-e2m1-code" "e2m1_code_iff" "(def omc-e2m1-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 16)))" "(def omc-e2m1-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 17)))" "" ""
+    (vec "03-e2m1-code" "e2m1_code_iff" "(def omc-e2m1-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 16)))" "(def omc-e2m1-code-ok-p ((c i64)) -> bool (and (fx>= c 0) (fx< c 17)))"
       (list (vec "e2m1_code_iff" "example : Not ((e2m1P (Int64.ofInt 16)) = true <-> 0 <= (16:Int) /\\ (16:Int) < 16) := by decide")
         (vec "code_rejections" "example : Not ((((16:Int) < 0 \\/ 16 <= (16:Int)) -> (e2m1P (Int64.ofInt 16)) = false) /\\ (((16:Int) < 0 \\/ 64 <= (16:Int)) -> (e2m3P (Int64.ofInt 16)) = false)) := by decide")))
-    (vec "04-e2m3-code" "e2m3_code_iff" "(fx< c 64)" "(fx< c 65)" "" ""
+    (vec "04-e2m3-code" "e2m3_code_iff" "(fx< c 64)" "(fx< c 65)"
       (list (vec "e2m3_code_iff" "example : Not ((e2m3P (Int64.ofInt 64)) = true <-> 0 <= (64:Int) /\\ (64:Int) < 64) := by decide")))
-    (vec "05-pack-pair" "pack_pair_eq" "(fx* hi 16)" "(fx* hi 15)" "" ""
+    (vec "05-pack-pair" "pack_pair_eq" "(fx* hi 16)" "(fx* hi 15)"
       (list (vec "pack_pair_eq" "example : Not ((packPair (Int64.ofInt 1) (Int64.ofInt 2)).toInt = if 0 <= (1:Int) /\\ (1:Int) < 16 /\\ 0 <= (2:Int) /\\ (2:Int) < 16 then 1 + 2 * 16 else -1) := by decide")
         (vec "pack_unpack" "example : Not ((unpackLo (packPair (Int64.ofInt 1) (Int64.ofInt 2))).toInt = 1 /\\ (unpackHi (packPair (Int64.ofInt 1) (Int64.ofInt 2))).toInt = 2) := by decide")
         (vec "unpack_pack_byte" "example : Not ((packPair (unpackLo (Int64.ofInt 33)) (unpackHi (Int64.ofInt 33))).toInt = 33) := by decide")
         (vec "pack_pair_injective" "example : Not ((packPair (Int64.ofInt 15) (Int64.ofInt 0)) = (packPair (Int64.ofInt 0) (Int64.ofInt 1)) -> (15:Int) = 0 /\\ (0:Int) = 1) := by decide")))
-    (vec "06-unpack-lo" "unpack_lo_eq" "(fxmod b 16)" "(fxmod b 15)" "" ""
+    (vec "06-unpack-lo" "unpack_lo_eq" "(fxmod b 16)" "(fxmod b 15)"
       (list (vec "unpack_lo_eq" "example : Not ((unpackLo (Int64.ofInt 16)).toInt = if 0 <= (16:Int) /\\ (16:Int) <= 255 then 16 % 16 else -1) := by decide")))
-    (vec "07-unpack-hi" "unpack_hi_eq" "(fx/ b 16)" "(fx/ b 15)" "" ""
+    (vec "07-unpack-hi" "unpack_hi_eq" "(fx/ b 16)" "(fx/ b 15)"
       (list (vec "unpack_hi_eq" "example : Not ((unpackHi (Int64.ofInt 255)).toInt = if 0 <= (255:Int) /\\ (255:Int) <= 255 then 255 / 16 else -1) := by decide")
         (vec "unpack_codes_ok" "example : Not ((e2m1P (unpackLo (Int64.ofInt 255))) = true /\\ (e2m1P (unpackHi (Int64.ofInt 255))) = true) := by decide")))
-    (vec "08-align-k128" "align_k128_eq" "(fx+ k 127)" "k" "" ""
+    (vec "08-align-k128" "align_k128_eq" "(fx+ k 127)" "k"
       (list (vec "align_k128_eq" "example : Not ((alignK (Int64.ofInt 1)).toInt = if 1 <= (1:Int) /\\ (1:Int) <= 1125899906842624 then (1 + 127) / 128 * 128 else -1) := by decide")
         (vec "align_k128_spec" "example : Not (1 <= (alignK (Int64.ofInt 1)).toInt /\\ (alignK (Int64.ofInt 1)).toInt % 128 = 0 /\\ (alignK (Int64.ofInt 1)).toInt - 1 < 128 /\\ (alignK (Int64.ofInt 1)).toInt <= 1125899906842624) := by decide")
         (vec "align_k128_idempotent" "example : Not ((alignK (alignK (Int64.ofInt 1))).toInt = (alignK (Int64.ofInt 1)).toInt) := by decide")))
-    (vec "09-cta-count" "cta_count_eq" "(fx+ (fx/ run block) (if (fx= (fxmod run block) 0) 0 1))" "(fx/ run block)" "" ""
+    (vec "09-cta-count" "cta_count_eq" "(fx+ (fx/ run block) (if (fx= (fxmod run block) 0) 0 1))" "(fx/ run block)"
       (list (vec "cta_count_eq" "example : Not ((ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt = 65 / 64 + (if 65 % 64 = 0 then 0 else 1)) := by decide")
         (vec "cta_count_covers" "example : Not (1 <= (ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt /\\ ((ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt - 1) * 64 < 65 /\\ 65 <= (ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt * 64 /\\ 65 - ((ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt - 1) * 64 <= 64) := by decide")
         (vec "cta_count_single" "example : Not ((ctaCount (Int64.ofInt 1) (Int64.ofInt 64)).toInt = 1) := by decide")
         (vec "cta_row_covered" "example : Not (Exists fun i => 0 <= i /\\ i < (ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt /\\ i * 64 <= 64 /\\ (64:Int) < (i + 1) * 64) := by have hc := (by decide : (ctaCount (Int64.ofInt 65) (Int64.ofInt 64)).toInt = 1); rw [hc]; omega")))
-    (vec "10-kv-ok" "kv_ok_iff" "(fx<= kv max-kv)" "t" "" ""
+    (vec "10-kv-ok" "kv_ok_iff" "(fx<= kv max-kv)" "t"
       (list (vec "kv_ok_iff" "example : Not ((kvP (Int64.ofInt 9) (Int64.ofInt 8)) = true <-> 0 <= (9:Int) /\\ (9:Int) <= 8) := by decide")))
-    (vec "11-lds-banks" "lds_banks_eq" "(def omc-lds-banks ((gfx i64)) -> i64 (if (fx= gfx 950) 64 32))" "(def omc-lds-banks ((gfx i64)) -> i64 (if (fx= gfx 950) 32 32))" "" ""
+    (vec "11-lds-banks" "lds_banks_eq" "(def omc-lds-banks ((gfx i64)) -> i64 (if (fx= gfx 950) 64 32))" "(def omc-lds-banks ((gfx i64)) -> i64 (if (fx= gfx 950) 32 32))"
       (list (vec "lds_banks_eq" "example : Not ((ldsBanks (Int64.ofInt 950)).toInt = if (950:Int) = 950 then 64 else 32) := by decide")
         (vec "lds_geometry" "example : Not ((ldsPhase (Int64.ofInt 950)).toInt * 4 = (ldsBanks (Int64.ofInt 950)).toInt /\\ (((ldsBanks (Int64.ofInt 950)).toInt = 64 /\\ (ldsPhase (Int64.ofInt 950)).toInt = 16 /\\ (ldsCap (Int64.ofInt 950)).toInt = 163840) \\/ ((ldsBanks (Int64.ofInt 950)).toInt = 32 /\\ (ldsPhase (Int64.ofInt 950)).toInt = 8 /\\ (ldsCap (Int64.ofInt 950)).toInt = 65536))) := by decide")))
-    (vec "12-lds-phase" "lds_phase_rows_eq" "(def omc-lds-phase-rows ((gfx i64)) -> i64 (if (fx= gfx 950) 16 8))" "(def omc-lds-phase-rows ((gfx i64)) -> i64 (if (fx= gfx 950) 8 8))" "" ""
+    (vec "12-lds-phase" "lds_phase_rows_eq" "(def omc-lds-phase-rows ((gfx i64)) -> i64 (if (fx= gfx 950) 16 8))" "(def omc-lds-phase-rows ((gfx i64)) -> i64 (if (fx= gfx 950) 8 8))"
       (list (vec "lds_phase_rows_eq" "example : Not ((ldsPhase (Int64.ofInt 950)).toInt = if (950:Int) = 950 then 16 else 8) := by decide")))
-    (vec "13-lds-cap" "lds_cap_bytes_eq" "163840" "65536" "" ""
+    (vec "13-lds-cap" "lds_cap_bytes_eq" "163840" "65536"
       (list (vec "lds_cap_bytes_eq" "example : Not ((ldsCap (Int64.ofInt 950)).toInt = if (950:Int) = 950 then 163840 else 65536) := by decide")))
-    (vec "14-lds-stride" "lds_stride_eq" "(fx+ tile-k 8)" "tile-k" "" ""
+    (vec "14-lds-stride" "lds_stride_eq" "(fx+ tile-k 8)" "tile-k"
       (list (vec "lds_stride_eq" "example : Not ((ldsStride (Int64.ofInt 64)).toInt = 64 + 8) := by decide")
         (vec "lds_stride_skewed" "example : Not ((ldsStride (Int64.ofInt 64)).toInt % 16 = 8 /\\ 64 < (ldsStride (Int64.ofInt 64)).toInt) := by decide")
         (vec "lds_cdna4_no_bank_conflicts" "example : Not (Not ((bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 950)).toInt + 0)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 950))).toInt = (bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 950)).toInt + 2)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 950))).toInt)) := by decide")
         (vec "lds_cdna3_no_bank_conflicts" "example : Not (Not ((bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 942)).toInt + 0)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 942))).toInt = (bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 942)).toInt + 1)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 942))).toInt)) := by decide")
         (vec "lds_phase_no_bank_conflicts" "example : Not (Not ((bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 950)).toInt + 0)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 950))).toInt = (bankIndex (Int64.ofInt (0 * (ldsPhase (Int64.ofInt 950)).toInt + 2)) (Int64.ofInt ((ldsStride (Int64.ofInt 64)).toInt / 2)) (Int64.ofInt 0) (Int64.ofInt 0) (ldsBanks (Int64.ofInt 950))).toInt)) := by decide")))
-    (vec "15-lds-tile-bytes" "lds_tile_bytes_eq" "(if (fx<= n cap) n (fx- 0 n))" "n" "" ""
+    (vec "15-lds-tile-bytes" "lds_tile_bytes_eq" "(if (fx<= n cap) n (fx- 0 n))" "n"
       (list (vec "lds_tile_bytes_eq" "example : Not ((ldsBytes (Int64.ofInt 4096) (Int64.ofInt 4104) (Int64.ofInt 163840)).toInt = if 4096 * (4104 * 2) <= (163840:Int) then 4096 * (4104 * 2) else 0 - 4096 * (4104 * 2)) := by decide")
         (vec "lds_tile_bytes_cap" "example : Not (((ldsBytes (Int64.ofInt 4096) (Int64.ofInt 4104) (Int64.ofInt 163840)).toInt >= 0 -> (ldsBytes (Int64.ofInt 4096) (Int64.ofInt 4104) (Int64.ofInt 163840)).toInt <= 163840) /\\ ((163840:Int) < 4096 * (4104 * 2) -> (ldsBytes (Int64.ofInt 4096) (Int64.ofInt 4104) (Int64.ofInt 163840)).toInt < 0)) := by decide")
         (vec "lds_layout_fits" "example : Not (0 <= (ldsBytes (Int64.ofInt 4096) (ldsStride (Int64.ofInt 4096)) (ldsCap (Int64.ofInt 950))).toInt -> (ldsBytes (Int64.ofInt 4096) (ldsStride (Int64.ofInt 4096)) (ldsCap (Int64.ofInt 950))).toInt <= (ldsCap (Int64.ofInt 950)).toInt /\\ (ldsBytes (Int64.ofInt 4096) (ldsStride (Int64.ofInt 4096)) (ldsCap (Int64.ofInt 950))).toInt = 4096 * ((4096 + 8) * 2)) := by decide")))
-    (vec "16-lds-bank-index" "lds_bank_index_eq" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks)" "(fxmod (fx+ (fx* lane stride-w) col-w) banks)" "" ""
+    (vec "16-lds-bank-index" "lds_bank_index_eq" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks)" "(fxmod (fx+ (fx* lane stride-w) col-w) banks)"
       (list (vec "lds_bank_index_eq" "example : Not ((bankIndex (Int64.ofInt 1) (Int64.ofInt 36) (Int64.ofInt 0) (Int64.ofInt 3) (Int64.ofInt 64)).toInt = (1 * 36 + 0 + 3) % 64) := by decide")))
-    (vec "17-hip-i32" "hip_i32_iff" "(fx<= x 2147483647)" "(fx<= x 2147483648)" "" ""
+    (vec "17-hip-i32" "hip_i32_iff" "(fx<= x 2147483647)" "(fx<= x 2147483648)"
       (list (vec "hip_i32_iff" "example : Not ((i32P (Int64.ofInt 2147483648)) = true <-> -2147483648 <= (2147483648:Int) /\\ (2147483648:Int) <= 2147483647) := by decide")))
-    (vec "18-hip-prio" "hip_prio_iff" "(fx= p first)" "t" "" ""
+    (vec "18-hip-prio" "hip_prio_iff" "(fx= p first)" "t"
       (list (vec "hip_prio_iff" "example : Not ((prioP (Int64.ofInt 1) (Int64.ofInt 0) (Int64.ofInt 5) (Int64.ofInt 2)) = true <-> 0 <= (1:Int) /\\ (1:Int) <= 5 /\\ (1:Int) = 2) := by decide")
         (vec "hip_prio_uniform" "example : Not (((prioP (Int64.ofInt 1) (Int64.ofInt 0) (Int64.ofInt 5) (Int64.ofInt 2)) = true /\\ (prioP (Int64.ofInt 2) (Int64.ofInt 0) (Int64.ofInt 5) (Int64.ofInt 2)) = true) -> (1:Int) = 2 /\\ 0 <= (1:Int) /\\ (1:Int) <= 5) := by decide")))
-    (vec "19-mfma-tiles" "mfma_tiles_eq" "(fx+ (fx/ dim tile) (if (fx= (fxmod dim tile) 0) 0 1))" "(fx/ dim tile)" "" ""
+    (vec "19-mfma-tiles" "mfma_tiles_eq" "(fx+ (fx/ dim tile) (if (fx= (fxmod dim tile) 0) 0 1))" "(fx/ dim tile)"
       (list (vec "mfma_tiles_eq" "example : Not ((mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt = 33 / 32 + (if 33 % 32 = 0 then 0 else 1)) := by decide")
         (vec "mfma_tiles_covers" "example : Not (1 <= (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt /\\ ((mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt - 1) * 32 < 33 /\\ 33 <= (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt * 32 /\\ (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt * 32 < 33 + 32) := by decide")))
-    (vec "20-mfma-k-iters" "mfma_k_iters_eq" "(fx+ (fx/ k tk) (if (fx= (fxmod k tk) 0) 0 1))" "(fx/ k tk)" "" ""
+    (vec "20-mfma-k-iters" "mfma_k_iters_eq" "(fx+ (fx/ k tk) (if (fx= (fxmod k tk) 0) 0 1))" "(fx/ k tk)"
       (list (vec "mfma_k_iters_eq" "example : Not ((mfmaK (Int64.ofInt 17) (Int64.ofInt 16)).toInt = 17 / 16 + (if 17 % 16 = 0 then 0 else 1)) := by decide")
         (vec "mfma_k_iters_covers" "example : Not (1 <= (mfmaK (Int64.ofInt 17) (Int64.ofInt 16)).toInt /\\ ((mfmaK (Int64.ofInt 17) (Int64.ofInt 16)).toInt - 1) * 16 < 17 /\\ 17 <= (mfmaK (Int64.ofInt 17) (Int64.ofInt 16)).toInt * 16 /\\ (mfmaK (Int64.ofInt 17) (Int64.ofInt 16)).toInt * 16 < 17 + 16) := by decide")))
-    (vec "21-clamp-identity" "ue8m0_clamp_eq" "(t e)))" "(t 0)))" "" ""
+    (vec "21-clamp-identity" "ue8m0_clamp_eq" "(t e)))" "(t 0)))"
       (list (vec "ue8m0_clamp_identity" "example : Not ((ueClamp (Int64.ofInt 100)).toInt = 100) := by decide")))
-    (vec "22-pack-range" "pack_pair_eq" "(fx* hi 16)" "(fx* hi 17)" "" ""
+    (vec "22-pack-range" "pack_pair_eq" "(fx* hi 16)" "(fx* hi 17)"
       (list (vec "pack_pair_range" "example : Not (0 <= (packPair (Int64.ofInt 15) (Int64.ofInt 15)).toInt /\\ (packPair (Int64.ofInt 15) (Int64.ofInt 15)).toInt <= 255) := by decide")))
-    (vec "23-unpack-rejections" "unpack_lo_eq" "(def omc-unpack-lo ((b i64)) -> i64 (if (and (fx>= b 0) (fx<= b 255)) (fxmod b 16) -1))" "(def omc-unpack-lo ((b i64)) -> i64 (fxmod b 16))" "" ""
+    (vec "23-unpack-rejections" "unpack_lo_eq" "(def omc-unpack-lo ((b i64)) -> i64 (if (and (fx>= b 0) (fx<= b 255)) (fxmod b 16) -1))" "(def omc-unpack-lo ((b i64)) -> i64 (fxmod b 16))"
       (list (vec "unpack_rejections" "example : Not ((unpackLo (Int64.ofInt 256)).toInt = -1 /\\ (unpackHi (Int64.ofInt 256)).toInt = -1) := by decide")))
-    (vec "24-align-rejections" "align_k128_eq" "(fx>= k 1)" "(fx>= k 0)" "" ""
+    (vec "24-align-rejections" "align_k128_eq" "(fx>= k 1)" "(fx>= k 0)"
       (list (vec "align_k128_rejections" "example : Not ((alignK (Int64.ofInt 0)).toInt = -1) := by decide")))
-    (vec "25-align-exact" "align_k128_eq" "(fx+ k 127)" "(fx+ k 128)" "" ""
+    (vec "25-align-exact" "align_k128_eq" "(fx+ k 127)" "(fx+ k 128)"
       (list (vec "align_k128_exact" "example : Not ((alignK (Int64.ofInt 128)).toInt = 128) := by decide")))
-    (vec "26-bank-range" "lds_bank_index_eq" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks)" "(fx+ (fx+ (fx* lane stride-w) col-w) j)" "" ""
+    (vec "26-bank-range" "lds_bank_index_eq" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks)" "(fx+ (fx+ (fx* lane stride-w) col-w) j)"
       (list (vec "lds_bank_index_range" "example : Not (0 <= (bankIndex (Int64.ofInt 2) (Int64.ofInt 36) (Int64.ofInt 0) (Int64.ofInt 0) (Int64.ofInt 64)).toInt /\\ (bankIndex (Int64.ofInt 2) (Int64.ofInt 36) (Int64.ofInt 0) (Int64.ofInt 0) (Int64.ofInt 64)).toInt < 64) := by decide")))
-    (vec "27-prio-i32" "hip_prio_iff" "(and (fx>= p lo) (fx<= p hi) (fx= p first))" "(fx= p first)" "" ""
+    (vec "27-prio-i32" "hip_prio_iff" "(and (fx>= p lo) (fx<= p hi) (fx= p first))" "(fx= p first)"
       (list (vec "hip_prio_i32" "example : Not (((prioP (Int64.ofInt 3000000000) (Int64.ofInt 0) (Int64.ofInt 5) (Int64.ofInt 3000000000)) = true /\\ (i32P (Int64.ofInt 0)) = true /\\ (i32P (Int64.ofInt 5)) = true) -> (i32P (Int64.ofInt 3000000000)) = true) := by decide")))
-    (vec "28-mfma-padded" "mfma_tiles_eq" "(fx+ (fx/ dim tile) (if (fx= (fxmod dim tile) 0) 0 1))" "(fx+ (fx/ dim tile) 2)" "" ""
+    (vec "28-mfma-padded" "mfma_tiles_eq" "(fx+ (fx/ dim tile) (if (fx= (fxmod dim tile) 0) 0 1))" "(fx+ (fx/ dim tile) 2)"
       (list (vec "mfma_padded_bounds" "example : Not ((mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt <= 33 /\\ (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt * 32 <= 33 + 31 /\\ (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32)).toInt * 32 <= 2147483678) := by decide")))
-    (vec "29-bridge-unpack-lo" "unpack_lo_bridge" "" "" "aFx61Mod (__xal_var_b) ((_root_.Int64.ofInt ((16" "aFx61Mod (__xal_var_b) ((_root_.Int64.ofInt ((15"
-      (list (vec "unpack_lo_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_unpack_lo (aOfI64 (Int64.ofInt 16)) = aOfI64 (unpackLo (Int64.ofInt 16))) := by decide")))
-    (vec "30-bridge-unpack-hi" "unpack_hi_bridge" "" "" "aFx61Div (__xal_var_b) ((_root_.Int64.ofInt ((16" "aFx61Div (__xal_var_b) ((_root_.Int64.ofInt ((15"
-      (list (vec "unpack_hi_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_unpack_hi (aOfI64 (Int64.ofInt 255)) = aOfI64 (unpackHi (Int64.ofInt 255))) := by decide")))
-    (vec "31-bridge-align" "align_k128_bridge" "" "" "(__xal_var_k) ((_root_.Int64.ofInt ((127" "(__xal_var_k) ((_root_.Int64.ofInt ((0"
-      (list (vec "align_k128_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_cdna4_align_k128 (aOfI64 (Int64.ofInt 1)) = aOfI64 (alignK (Int64.ofInt 1))) := by decide")))
-    (vec "32-bridge-cta" "cta_count_bridge" "" "" "aFx61Mod (__xal_var_run) (__xal_var_block))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((1 : _root_.Int))" "aFx61Mod (__xal_var_run) (__xal_var_block))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((0 : _root_.Int))"
-      (list (vec "cta_count_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_xattn_cta_count (aOfI64 (Int64.ofInt 65)) (aOfI64 (Int64.ofInt 64)) = aOfI64 (ctaCount (Int64.ofInt 65) (Int64.ofInt 64))) := by decide")))
-    (vec "33-bridge-bank" "lds_bank_index_bridge" "" "" "aFx61Mod ((_root_.AlienTypedPrelude.aFx61Add" "aFx61Div ((_root_.AlienTypedPrelude.aFx61Add"
-      (list (vec "lds_bank_index_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_lds_bank_index (aOfI64 (Int64.ofInt 1)) (aOfI64 (Int64.ofInt 36)) (aOfI64 (Int64.ofInt 0)) (aOfI64 (Int64.ofInt 3)) (aOfI64 (Int64.ofInt 64)) = aOfI64 (bankIndex (Int64.ofInt 1) (Int64.ofInt 36) (Int64.ofInt 0) (Int64.ofInt 3) (Int64.ofInt 64))) := by decide")))
-    (vec "34-bridge-mfma-tiles" "mfma_tiles_bridge" "" "" "aFx61Mod (__xal_var_dim) (__xal_var_tile))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((1 : _root_.Int))" "aFx61Mod (__xal_var_dim) (__xal_var_tile))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((0 : _root_.Int))"
-      (list (vec "mfma_tiles_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_mfma_tiles (aOfI64 (Int64.ofInt 33)) (aOfI64 (Int64.ofInt 32)) = aOfI64 (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 32))) := by decide")))
-    (vec "35-bridge-mfma-k" "mfma_k_iters_bridge" "" "" "aFx61Mod (__xal_var_k) (__xal_var_tk))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((1 : _root_.Int))" "aFx61Mod (__xal_var_k) (__xal_var_tk))) ((_root_.Int64.ofInt ((0 : _root_.Int)))))) then ((0 : _root_.Int)) else ((0 : _root_.Int))"
-      (list (vec "mfma_k_iters_bridge" "example [AValModel] : Not (ml_ocp_mxfp_cdna4_contracts_omc_mfma_k_iters (aOfI64 (Int64.ofInt 17)) (aOfI64 (Int64.ofInt 16)) = aOfI64 (mfmaK (Int64.ofInt 17) (Int64.ofInt 16))) := by decide")))))
+    (vec "29-lo-divisor" "unpack_lo_bridge" "(fxmod b 16)" "(fxmod 16 b)"
+      (list (vec "unpack_lo_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_unpack_lo (aOfI64 (Int64.ofInt 0)) = aOfI64 (unpackLo (Int64.ofInt 0))) := by decide")))
+    (vec "30-hi-divisor" "unpack_hi_bridge" "(fx/ b 16)" "(fx/ 16 b)"
+      (list (vec "unpack_hi_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_unpack_hi (aOfI64 (Int64.ofInt 0)) = aOfI64 (unpackHi (Int64.ofInt 0))) := by decide")))
+    (vec "31-align-divisor" "align_k128_bridge" "(fx/ (fx+ k 127) 128)" "(fx/ (fx+ k 127) (fx- k 1))"
+      (list (vec "align_k128_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_cdna4_align_k128 (aOfI64 (Int64.ofInt 1)) = aOfI64 (alignK (Int64.ofInt 1))) := by decide")))
+    (vec "32-cta-divisor" "cta_count_bridge" "(fx/ run block)" "(fx/ run (fx- block 1))"
+      (list (vec "cta_count_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_xattn_cta_count (aOfI64 (Int64.ofInt 65)) (aOfI64 (Int64.ofInt 1)) = aOfI64 (ctaCount (Int64.ofInt 65) (Int64.ofInt 1))) := by decide")))
+    (vec "33-bank-divisor" "lds_bank_index_bridge" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) banks)" "(fxmod (fx+ (fx+ (fx* lane stride-w) col-w) j) (fx- banks 1))"
+      (list (vec "lds_bank_index_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_lds_bank_index (aOfI64 (Int64.ofInt 1)) (aOfI64 (Int64.ofInt 36)) (aOfI64 (Int64.ofInt 0)) (aOfI64 (Int64.ofInt 3)) (aOfI64 (Int64.ofInt 1)) = aOfI64 (bankIndex (Int64.ofInt 1) (Int64.ofInt 36) (Int64.ofInt 0) (Int64.ofInt 3) (Int64.ofInt 1))) := by decide")))
+    (vec "34-tiles-divisor" "mfma_tiles_bridge" "(fx/ dim tile)" "(fx/ dim (fx- tile 1))"
+      (list (vec "mfma_tiles_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_mfma_tiles (aOfI64 (Int64.ofInt 33)) (aOfI64 (Int64.ofInt 1)) = aOfI64 (mfmaTiles (Int64.ofInt 33) (Int64.ofInt 1))) := by decide")))
+    (vec "35-iters-divisor" "mfma_k_iters_bridge" "(fx/ k tk)" "(fx/ k (fx- tk 1))"
+      (list (vec "mfma_k_iters_bridge" "example : Not (ml_ocp_mxfp_cdna4_contracts_omc_mfma_k_iters (aOfI64 (Int64.ofInt 17)) (aOfI64 (Int64.ofInt 1)) = aOfI64 (mfmaK (Int64.ofInt 17) (Int64.ofInt 1))) := by decide")))))
 
 ;; Number of occurrences of needle in text from byte pos on.
 (def- count-from ((text str) (needle str) (pos i64) (acc i64)) -> i64
@@ -135,11 +138,11 @@
     (if (fx< k 0) acc (count-from text needle (fx+ k 1) (fx+ acc 1)))))
 
 ;; First mutant whose anchor doesn't occur exactly once, or "" when every anchor is exact.
-(def- bad-anchor ((src str) (ms (list (tuple str str str str str str (list (tuple str str)))))) -> str
+(def- bad-anchor ((src str) (ms (list (tuple str str str str (list (tuple str str)))))) -> str
   (if (null ms)
     ""
     (let ((m (car ms)))
-      (if (or (equal (at m 2) "") (fx= (count-from src (at m 2) 0 0) 1))
+      (if (fx= (count-from src (at m 2) 0 0) 1)
         (bad-anchor src (cdr ms))
         (cat (at m 0) " (anchor occurs " (str (count-from src (at m 2) 0 0)) " times)")))))
 
@@ -148,16 +151,27 @@
   (if (null claims) (reverse acc) (claim-names-of (cdr claims) (cons (at (car claims) 0) acc))))
 
 ;; Every claim name across cases, so coverage can't be asserted by hand.
-(def- claim-names ((ms (list (tuple str str str str str str (list (tuple str str)))))
+(def- claim-names ((ms (list (tuple str str str str (list (tuple str str)))))
                    (acc (list str))) -> (list str)
-  (if (null ms) acc (claim-names (cdr ms) (append acc (claim-names-of (at (car ms) 6) nil)))))
+  (if (null ms) acc (claim-names (cdr ms) (append acc (claim-names-of (at (car ms) 4) nil)))))
 
-;; The probe source for one case: one refutation example per claim.
-(def- claim-probes ((claims (list (tuple str str))) (acc (list str))) -> str
-  (if (null claims)
-    (string-join (reverse acc) "\n")
-    (claim-probes (cdr claims)
-                  (cons (cat "-- claim: " (at (car claims) 0) "\n" (at (car claims) 1)) acc))))
+;; Specialize the frozen statement to the probe's input. Its premises are evaluated, or, when the
+;; probe keeps some of them as an implication, taken from there first because they fix the other inputs.
+(def- specialize () -> str
+  (let ((side "decide | exact And.intro (by decide) (by decide)"))
+    (cat "  apply n\n  first\n    | (apply h <;> first | " side ")\n"
+         "    | (intro p; apply h\n       all_goals try first | exact p | exact p.1 | exact p.2 | exact p.2.1 | exact p.2.2\n"
+         "       all_goals first | " side ")\n")))
+
+;; Rows for the claims of one case. A probe alone only negates text written in this file, so each claim must also derive
+;; False from the statement in the proof module.
+(def- claim-rows ((proof str) (claims (list (tuple str str)))) -> (list lr/Row)
+  (if (null claims) nil
+    (let* ((name (at (car claims) 0)) (probe (at (car claims) 1)))
+      (cons (lr/make-Row name (mlr/statement proof name)
+              (cat "  have n" (sub probe (len "example") (len probe)) "\n" (specialize)))
+            (claim-rows proof (cdr claims))))))
+(def- case-of ((proof str) (rows (list lr/Row))) -> lr/Case (lr/make-Case (probe-header proof) "" rows proof))
 
 ;; Skip a nested `/- ... -/` block comment, as the m13 driver does.
 (def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
@@ -482,6 +496,14 @@
   (cat "import OcpMxfpCdna4Proofs\n"
        (check-claims-lines (qualify-claims (claim-names (mutants) nil) nil) nil) "\n"))
 
+;; On the clean replay, the statement text each probe assumes must be the theorem's own type.
+(def- bound-statements ((proof str) (names (list str)) (acc (list str))) -> str
+  (if (null names)
+    (cat "open AlienPrelude AlienTypedPrelude OcpMxfpCdna4Extracted OcpMxfpCdna4Proofs\n"
+         "set_option linter.unusedVariables false\n" (string-join (reverse acc) "\n") "\n")
+    (bound-statements proof (cdr names)
+      (cons (cat "example : " (mlr/statement proof (car names)) " := @OcpMxfpCdna4Proofs." (car names)) acc))))
+
 ;; First claimed name Lean didn't print as a theorem at a line start in out,
 ;; or "" when every one did. The caller prefixes a newline to out, and a
 ;; universe-polymorphic theorem prints as `theorem name.{u}`, hence the
@@ -495,32 +517,19 @@
      (unprinted-theorem out (cdr names)))
     (t (car names))))
 
-;; Imports and the same abbreviations the proof module uses, so probes can
-;; state each claim in the theorem's own terms.
-(def- probe-header () -> str
+;; Definitions that occur in the statements: the one-line abbreviations and the size bound.
+(def- statement-defs ((lines (list str)) (acc (list str))) -> str
+  (if (null lines) (string-join (reverse acc) "\n")
+    (statement-defs (cdr lines)
+      (if (or (s/starts-with (car lines) "abbrev ") (s/starts-with (car lines) "def Size ")) (cons (car lines) acc) acc))))
+
+;; Imports and the proof module's own definitions, so a probe reads each statement as the theorem does.
+(def- probe-header ((proof str)) -> str
   (cat "import Init\nimport AlienPrelude\nimport AlienTypedPrelude\n"
        "import OcpMxfpCdna4Extracted\n"
        "open AlienPrelude AlienTypedPrelude OcpMxfpCdna4Extracted\n"
-       "abbrev ueNanP := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_ue8m0_nan_p\n"
-       "abbrev ueClamp := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_ue8m0_clamp\n"
-       "abbrev e2m1P := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_e2m1_code_ok_p\n"
-       "abbrev e2m3P := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_e2m3_code_ok_p\n"
-       "abbrev packPair := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_pack_pair_byte\n"
-       "abbrev unpackLo := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_unpack_lo\n"
-       "abbrev unpackHi := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_unpack_hi\n"
-       "abbrev alignK := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_cdna4_align_k128\n"
-       "abbrev ctaCount := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_xattn_cta_count\n"
-       "abbrev kvP := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_xattn_kv_ok_p\n"
-       "abbrev ldsBanks := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_banks\n"
-       "abbrev ldsPhase := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_phase_rows\n"
-       "abbrev ldsCap := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_cap_bytes\n"
-       "abbrev ldsStride := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_stride_elems\n"
-       "abbrev ldsBytes := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_tile_bytes\n"
-       "abbrev bankIndex := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_lds_bank_index\n"
-       "abbrev i32P := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_hip_i32_ok_p\n"
-       "abbrev prioP := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_hip_prio_ok_p\n"
-       "abbrev mfmaTiles := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_mfma_tiles\n"
-       "abbrev mfmaK := AlienNative.ml_ocp_mxfp_cdna4_contracts_omc_mfma_k_iters\n"))
+       "set_option linter.unusedVariables false\n"
+       (statement-defs (s/split-lines proof) nil) "\n" (mlr/model)))
 
 ;; Run one command and return "" on success or its output on failure.
 (def- run-or-error ((argv (list str)) (env (list (pair str (? str))))) -> str (!fs-ro !exec !try)
@@ -541,49 +550,40 @@
     (let* ((n (car names))
            (dst (sh/path-join shared (cat n ".lean")))
            (_w (write-file dst (read-file (cat "bench/verify/" n ".lean"))))
-           (e (run-or-error (list lean "-DwarningAsError=true" (cat "--root=" shared) "-o" (sh/path-join shared (cat n ".olean")) dst)
+           (e (run-or-error (list lean "-M" "12000" "-DwarningAsError=true" (cat "--root=" shared) "-o" (sh/path-join shared (cat n ".olean")) dst)
                             (list (cons "LEAN_PATH" shared)))))
       (if (fx> (len e) 0) (cat n ": " e) (build-preludes-loop lean shared (cdr names))))))
 
 ;; Prepare one case directory: mutated (or clean) Alien source, fresh typed
 ;; extraction, the given proofs, and the counterexample probe. Mutants all
 ;; get the unchanged proofs; only the section control passes its own.
-(def- prepare-case ((tmp str) (id str) (src str) (proof str) (probe str) (ext-anchor str)
-                    (ext-repl str)) -> str (!fs !exec !try)
+(def- prepare-case ((tmp str) (id str) (src str) (proof str) (claims (list (tuple str str)))) -> str (!fs !exec !try)
   (let* ((dir (sh/path-join tmp id))
          (_m (sh/mkdir-p dir))
          (aln (sh/path-join dir "ocp_mxfp_cdna4_contracts.aln"))
          (expanded (sh/path-join dir "expanded.aln"))
          (_w (write-file aln src))
          (_p (write-file (sh/path-join dir "OcpMxfpCdna4Proofs.lean") proof))
-         (_q (write-file (sh/path-join dir "Probe.lean") (cat (probe-header) probe "\n")))
-         (e1 (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--file" aln
+         (e0 (if (null claims) "" (lr/write-case (sh/path-join dir "Probe.lean") (case-of proof (claim-rows proof claims)))))
+         (e1 (run-or-error (list (sh/abs-path "build/alien") "--expand-macros" "--no-macro-cache" "--file" aln
                                  "--lib-dir" "lib" "--out" expanded) nil)))
-    (if (fx> (len e1) 0)
-      (cat id " expand-macros " e1)
+    (if (fx> (len (cat e0 e1)) 0)
+      (cat id " expand-macros or claims: " e0 e1)
       (let ((e2 (run-or-error (list (sh/abs-path "build/alien-lean") "--file" expanded
                                     "--module" "OcpMxfpCdna4Extracted" "--import-prelude" "--typed"
                                     "--out" (sh/path-join dir "OcpMxfpCdna4Extracted.lean")) nil)))
-        (cond
-          ((fx> (len e2) 0) (cat id " alien-lean " e2))
-          ((equal ext-anchor "") "")
-          (t (let* ((path (sh/path-join dir "OcpMxfpCdna4Extracted.lean"))
-                    (ext (read-file path)))
-               (if (fx= (count-from ext ext-anchor 0 0) 1)
-                 (progn (write-file path (s/replace-all ext ext-anchor ext-repl)) "")
-                 (cat id " extracted anchor occurs "
-                      (str (count-from ext ext-anchor 0 0)) " times")))))))))
+        (if (fx> (len e2) 0) (cat id " alien-lean " e2) "")))))
 
 ;; Prepare every mutant in order; extraction is fast and sequential is clearer.
 (def- prepare-all ((tmp str) (src str) (proof str)
-                   (ms (list (tuple str str str str str str (list (tuple str str))))))
+                   (ms (list (tuple str str str str (list (tuple str str))))))
   -> str (!fs !exec !try)
   (if (null ms)
     ""
     (let* ((m (car ms))
            (e (prepare-case tmp (at m 0)
-                             (if (equal (at m 2) "") src (s/replace-all src (at m 2) (at m 3)))
-                             proof (claim-probes (at m 6) nil) (at m 4) (at m 5))))
+                             (s/replace-all src (at m 2) (at m 3))
+                             proof (at m 4))))
       (if (fx> (len e) 0) e (prepare-all tmp src proof (cdr ms))))))
 
 ;; Case ids whose proofs compile to an olean for CheckClaims to import: the
@@ -594,15 +594,15 @@
 ;; Prepare the clean replay and the section control, each with a fresh clean
 ;; extraction and the same generated CheckClaims module. "" or an error.
 (def- prepare-replays ((tmp str) (src str) (proof str)) -> str (!fs !exec !try)
-  (let* ((e1 (prepare-case tmp "0-clean" src proof "example : True := trivial" "" ""))
+  (let* ((e1 (prepare-case tmp "0-clean" src proof nil))
          (e2 (if (fx> (len e1) 0) e1
                (prepare-case tmp "0-neg-section" src (section-fixture proof)
-                             "example : True := trivial" "" ""))))
+                             nil))))
     (if (fx> (len e2) 0)
       e2
       (progn
         (write-file (sh/path-join (sh/path-join tmp "0-clean") "CheckClaims.lean")
-                    (check-claims-source))
+                    (cat (check-claims-source) (bound-statements proof (claim-names (mutants) nil) nil)))
         (write-file (sh/path-join (sh/path-join tmp "0-neg-section") "CheckClaims.lean")
                     (check-claims-source))
         ""))))
@@ -612,11 +612,13 @@
 (def- lean-job ((lean str) (tmp str) (id str) (file str) (olean bool)) -> any
   (let* ((dir (sh/path-join tmp id))
          (env (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join tmp "shared")))))
-         (argv (if olean
-                 (list lean "-DwarningAsError=true" (cat "--root=" dir) "-o"
+         (argv (cond
+                 ((equal file "Probe.lean") (lr/replay-file lean nil (sh/path-join dir file)))
+                 (olean
+                 (list lean "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) "-o"
                        (sh/path-join dir (cat (sub file 0 (fx- (len file) 5)) ".olean"))
-                       (sh/path-join dir file))
-                 (list lean "-DwarningAsError=true" (cat "--root=" dir) (sh/path-join dir file)))))
+                       (sh/path-join dir file)))
+                 (t (list lean "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) (sh/path-join dir file))))))
     (vec (cat id "/" file) argv env nil 600)))
 
 ;; Jobs for one phase across case ids.
@@ -660,21 +662,9 @@
   -> (pair i64 i64)
   (decl-range decls (cat "OcpMxfpCdna4Proofs." name) last))
 
-;; True when Lean output carries an error inside [start, end) of the proof module.
-(def- error-in-range-p ((out str) (pos i64) (start i64) (end i64)) -> bool
-  (let ((k (string-find out "OcpMxfpCdna4Proofs.lean:" pos)))
-    (if (fx< k 0)
-      nil
-      (let* ((p (fx+ k 24))
-             (q (string-find out ":" p))
-             (n (if (fx> q p) (s/parse-pos-int (sub out p q)) nil)))
-        (or (and (not (null n)) (fx>= n start) (fx< n end)
-                 (s/contains (sub out q (fx+ q 40)) "error"))
-            (error-in-range-p out (fx+ k 1) start end))))))
-
-;; A kill needs both halves: every claim refutation compiles and the proofs
-;; fail with a real error inside the named theorem. Returns (cases . claims).
-(def- report-mutants ((rs (list any)) (ms (list (tuple str str str str str str (list (tuple str str)))))
+;; A kill needs both halves: Lean rejects the named theorem without a resource failure, and every
+;; claim of the case has an axiom-clean refutation. Returns (cases . claims).
+(def- report-mutants ((tmp str) (text str) (rs (list any)) (ms (list (tuple str str str str (list (tuple str str)))))
                       (decls (list (tuple str i64 bool))) (last i64)
                       (killed (pair i64 i64))) -> (pair i64 i64) !io
   (if (null ms)
@@ -682,20 +672,23 @@
     (let* ((m (car ms))
            (proof (result-of rs (cat (at m 0) "/OcpMxfpCdna4Proofs.lean")))
            (probe (result-of rs (cat (at m 0) "/Probe.lean")))
-           (out (cat (at proof 2) (at proof 3)))
+           (out (cat (at proof 2) "\n" (at proof 3)))
            (range (theorem-range decls last (at m 1)))
-           (named (error-in-range-p out 0 (car range) (cdr range)))
-           (ok (and (fx= (at proof 1) 1) named (fx= (at probe 1) 0))))
-      (print (cat (if ok "[KILLED] " "[SURVIVED] ") (at m 0) " -> " (at m 1)
+           (file (cat tmp "/" (at m 0) "/OcpMxfpCdna4Proofs.lean"))
+           (named (mlr/rejected? (at proof 1) out file (car range) (cdr range)))
+           (claims (claim-names-of (at m 4) nil))
+           (ok (and named (fx= (at probe 1) 0)
+                    (vm/check-refute-axioms-ok? (cat (at probe 2) "\n" (at probe 3)) (lr/refuted-names (case-of text (claim-rows text (at m 4)))))))
+           (status (cond (ok "[KILLED] ") ((fx= (at proof 1) 0) "[SURVIVED] ") (else "[INVALID] "))))
+      (print (cat status (at m 0) " -> " (at m 1)
                   " proof rc=" (str (at proof 1)) " named-theorem-error=" (str named)
-                  " refutations rc=" (str (at probe 1)) " claims="
-                  (string-join (claim-names-of (at m 6) nil) ",")
-                  (if ok "" (cat ": " (s/trunc (s/trim (cat out (at probe 2) (at probe 3))) 600 "...")))))
-      (report-mutants rs (cdr ms) decls last
-                      (if ok (cons (fx+ (car killed) 1) (fx+ (cdr killed) (len (at m 6)))) killed)))))
+                  " refutations rc=" (str (at probe 1)) " claims=" (string-join claims ",")
+                  (if ok "" (cat ": " (s/trunc (s/trim (cat (at probe 2) (at probe 3) out)) 1200 "...")))))
+      (report-mutants tmp text rs (cdr ms) decls last
+        (if ok (cons (fx+ (car killed) 1) (fx+ (cdr killed) (len claims))) killed)))))
 
 ;; Mutant ids in order.
-(def- mutant-ids ((ms (list (tuple str str str str str str (list (tuple str str))))) (acc (list str))) -> (list str)
+(def- mutant-ids ((ms (list (tuple str str str str (list (tuple str str))))) (acc (list str))) -> (list str)
   (if (null ms) (reverse acc) (mutant-ids (cdr ms) (cons (at (car ms) 0) acc))))
 
 ;; Value following flag in args, or nil when the flag is absent or last.
@@ -744,6 +737,14 @@
             (s/trunc (s/trim (cat (at neg 2) (at neg 3))) 600 "...")))
       (t ""))))
 
+;; A row that redefines `<=` for the claim after it must be refused, with and without the check of its text.
+(def- hijack-error ((lean str) (tmp str) (proof str)) -> str (!io !fs !exec !try)
+  (let ((goal "0 <= (ueClamp (Int64.ofInt 300)).toInt /\\ (ueClamp (Int64.ofInt 300)).toInt <= 254"))
+    (lr/hijack-error lean (cat (sh/path-join tmp "0-clean") ":" (sh/path-join tmp "shared")) (sh/path-join tmp "hijack")
+      (case-of proof (claim-rows proof (list (vec "ue8m0_clamp_range" (cat "example : Not (" goal ") := by decide")))))
+      (cat " instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\n"
+           " instance (priority := high) (a b : Int) : Decidable (a <= b) := isFalse id\n"))))
+
 ;; Preludes once, then extractions, then proofs and probes, then CheckClaims
 ;; against both replays, each phase in parallel batches.
 (def- run-batch ((tmp str) (lean str) (jobs i64) (src str)) -> i64
@@ -755,20 +756,23 @@
          (ids (mutant-ids (mutants) nil))
          (all (append (replay-ids) ids)))
     (cond
+      ((not (mlr/controls?)) (progn (print-err "[FAIL] proof diagnostic controls") 1))
       ((fx> (len cov) 0)
        (progn (print-err (cat "[FAIL] claim coverage: " cov)) 1))
       ((fx> (len bad) 0)
        (progn (print-err (cat "[FAIL] mutant anchor is not exact: " bad)) 1))
       (t
        (print "[PASS] claim coverage: canonical scan and token scan agree on exactly 57 public theorems for 57 distinct claims, attributed/indented/lemma and scoped declarations resolved as Lean does, appended @[simp], foreign-namespace, and section-shadowed theorems rejected by name")
-       (let* ((e0 (build-preludes lean tmp))
+       (let* ((e00 (build-preludes lean tmp))
+              (e0 (if (equal e00 "") (lr/self-test lean tmp) e00))
               (e1 (if (fx> (len e0) 0) e0 (prepare-replays tmp src proof-src)))
               (e2 (if (fx> (len e1) 0) e1 (prepare-all tmp src proof-src (mutants)))))
          (if (fx> (len e2) 0)
            (progn (print-err (cat "[FAIL] " e2)) 1)
            (let* ((ext (sh/run-parallel jobs
                          (jobs-for lean tmp all "OcpMxfpCdna4Extracted.lean" t nil)))
-                  (ee (extraction-error ext all)))
+                  (e3 (extraction-error ext all))
+                  (ee (if (equal e3 "") (hijack-error lean tmp proof-src) e3)))
              (if (fx> (len ee) 0)
                (progn (print-err (cat "[FAIL] " ee)) 1)
                (let* ((specs (append
@@ -779,7 +783,7 @@
                       (clean (result-of rs "0-clean/OcpMxfpCdna4Proofs.lean"))
                       (clean-ok (silent-ok-p clean))
                       (neg-proof (result-of rs "0-neg-section/OcpMxfpCdna4Proofs.lean"))
-                      (killed (report-mutants rs (mutants) (lean-decls proof-src)
+                      (killed (report-mutants tmp proof-src rs (mutants) (lean-decls proof-src)
                                       (fx+ (len (s/split-lines proof-src)) 1) (cons 0 0)))
                       (checks (if (and clean-ok (silent-ok-p neg-proof))
                                 (sh/run-parallel jobs
@@ -793,11 +797,10 @@
                              "Lean #check pigeonhole: all 57 distinct claimed theorems resolve as theorems in the clean replay against the canonical count of 57, and the section-shadowed fixture compiles on its own yet leaves OcpMxfpCdna4Proofs.code_rejections unknown"
                              (if (fx= (len pigeonhole) 0) "" (cat ": " pigeonhole))))
                  (print (cat "check_ocp_mxfp_cdna4_mutants: " (str (car killed)) "/" (str (len ids))
-                             " faults killed (28 shipped-source, 7 native-only bridge divergences), "
-                             (str (cdr killed)) "/57 public theorems directly refuted, Lean #check pigeonhole "
-                             (if (fx= (len pigeonhole) 0) "PASS" "FAIL")))
-                 (if (and clean-ok (fx= (len pigeonhole) 0) (fx= (car killed) (len ids))
-                          (fx= (len ids) 35) (fx= (cdr killed) 57)) 0 1))))))))))
+                             " production faults killed, " (str (cdr killed))
+                             "/57 public statements refuted by edits of the shipped source"))
+                 (if (and clean-ok (fx= (len pigeonhole) 0) (fx= (len ids) 35)
+                          (fx= (car killed) 35) (fx= (cdr killed) 57)) 0 1))))))))))
 
 ;; Entry point: fail closed without lean, the shipped source, or the proofs.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)

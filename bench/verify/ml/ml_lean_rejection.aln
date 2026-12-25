@@ -1,0 +1,75 @@
+;;; Shared by the serving and launch gates: read a frozen statement from its proof file, accept only a normal rejection
+;;; of the named theorem, and refute the claims of a launch fault.
+(module ml_lean_rejection
+  (import lean_replay :as lr)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export rejected? controls? statement model applied-row refute! refute-bridge!)
+
+  ;; Closed statement of public theorem `name`. Both proof files have grouped binders, one `) :` before the conclusion
+  ;; and a final `:= by`. An unknown or repeated name yields text that Lean rejects.
+  (def statement ((src str) (name str)) -> str
+    (let* ((mark (cat "\ntheorem " name " ")) (p (string-find src mark 0)) (a (fx+ p (len mark)))
+           (colon (string-find src ") :" a)) (end (string-find src " := by" a)))
+      (if (or (fx< p 0) (fx<= colon a) (fx<= end colon) (fx>= (string-find src mark a) 0))
+        "MissingServingStatement"
+        (cat "forall " (sub src a (fx+ colon 1)) "," (sub src (fx+ colon 3) end)))))
+
+  ;; Bridge theorems hold for every model of unmodelled values, so one concrete model is enough to refute them.
+  (def model () -> str (lr/value-model))
+
+  ;; Launch gates: claim `ty` of theorem `name`, for every value model when `inst` is not "", contradicted by the
+  ;; concrete `args`. Reverting the specialized implication makes `decide` check the hypotheses as well.
+  (def applied-row ((name str) (inst str) (ty str) (args str)) -> lr/Row
+    (lr/make-Row name (if (equal inst "") ty (cat "forall " inst (sub ty 7 (len ty))))
+      (cat (if (equal (s/trim args) "") "" (cat "  specialize h" args "\n"))
+           "  revert h\n  try unfold Fix\n  try unfold AlienTypedPrelude.alienInFix61I64\n"
+           "  try unfold AlienTypedPrelude.alienInFix61\n"
+           "  decide +kernel")))
+  ;; Refute all rows over the modules in `dir`, or raise an error. `head` is text up to a point in `ns`, cut from `src`.
+  (def refute! ((lean str) (dir str) (src str) (head str) (ns str) (rows (list lr/Row))) -> bool (!fs !exec !try)
+    (let* ((file (cat dir "/Refute.lean")) (c (lr/make-Case head ns rows src)) (e (lr/write-case file c)))
+      (if (not (equal e "")) (error (cat "Refute: " e))
+        (let* ((r (sh/exec-timeout 900 (list (cons "LEAN_PATH" dir)) (lr/replay-file lean (list "-j1") file) ""))
+               (out (cat (at r 1) "\n" (at r 2))))
+          (if (and (fx= (at r 0) 0) (vm/check-refute-axioms-ok? out (lr/refuted-names c))) t
+            (error (cat "Refute: " out)))))))
+
+  ;; Refute the generated bridge theorem of `name` in the generated module `mixed`, whose two halves come from different
+  ;; sources. The claim is that theorem as generated, for all inputs, and `args` are the inputs from the fault, or "".
+  (def refute-bridge! ((lean str) (dir str) (mixed str) (ns str) (name str) (args str)) -> bool (!fs !exec !try)
+    (let* ((full (cat name "_aval_bridge")) (mark (cat "\ntheorem " full " "))
+           (p (string-find mixed mark 0)) (a (fx+ p (len mark)))
+           (colon (string-find mixed ":\n" a)) (end (string-find mixed " := by" a)))
+      (if (or (fx< p 0) (fx< colon a) (fx<= end colon)) (error (cat "missing bridge: " full))
+        (let ((binders (s/trim (sub mixed a colon))) (goal (sub mixed (fx+ colon 1) end)))
+          (refute! lean dir mixed (sub mixed 0 (fx+ p 1)) (cat ns ".AlienNative")
+            (list (applied-row full "" (if (equal binders "") goal (cat "forall " binders "," goal))
+                    (cat " " args))))))))
+
+  ;; A diagnostic anywhere in the replay can invalidate a genuine-looking earlier failure.
+  (def- invalid? ((d str)) -> bool
+    (or (s/contains d "heartbeat") (s/contains d "timeout") (s/contains d "timed out")
+        (s/contains d "time limit") (s/contains d "out of memory") (s/contains d "excessive memory")
+        (s/contains d "stack overflow")
+        (s/contains d "memory limit") (s/contains d "bad_alloc") (s/contains d "recursion depth")
+        (s/contains d "deep recursion") (s/contains d "interrupted") (s/contains d "aborted")
+        (s/contains d "declaration uses") (s/contains d "sorryax") (s/contains d "unexpected token")
+        (s/contains d "unknown identifier") (s/contains d "unknown module") (s/contains d "no such file")))
+
+  ;; The proof files have no axiom-print commands. The probes run separately and cannot supply this diagnostic.
+  (def rejected? ((rc i64) (out str) (file str) (start i64) (end i64)) -> bool
+    (and (fx= rc 1) (fx> start 0) (fx> end start) (not (invalid? (string-downcase out)))
+         (vm/diag-hits-target-error? out file start (fx- end 1))))
+
+  ;; Exercise both an error outside the claim and poison after an in-span error.
+  (def controls? () -> bool
+    (let ((hit "Proof.lean:5:2: error: unsolved goals") (p "Proof.lean:5:2: error: "))
+      (and (rejected? 1 hit "Proof.lean" 5 8)
+           (not (rejected? 1 hit "Proof.lean" 2 5)) (not (rejected? 124 hit "Proof.lean" 5 8))
+           (not (rejected? 1 (cat hit "\nProof.lean:9:2: error: timeout") "Proof.lean" 5 8))
+           (not (rejected? 1 (cat p "(kernel) excessive memory consumption detected") "Proof.lean" 5 8))
+           (not (rejected? 1 (cat p "declaration uses\n `sorry`") "Proof.lean" 5 8))
+           (not (rejected? 1 (cat p "depends on axioms: [sorryAx]") "Proof.lean" 5 8))
+           (not (rejected? 1 (cat p "unexpected token") "Proof.lean" 5 8))))))

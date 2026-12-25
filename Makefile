@@ -5855,13 +5855,13 @@ verify-ml: build/alien-compiler build/alien build/alien-run build/alien-lean
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction DlrmLaunchExtracted; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --check-crypto-extraction FlashAttnLaunchExtracted; \
 	build/alien-run --lib-dir lib tests/ml/core/m13_lean_ml_proofs_test.aln --require-lean --jobs "$(VERIFY_JOBS)" "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_recsys_serving_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_recsys_serving_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_ocp_mxfp_cdna4_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
 	build/alien-run --lib-dir lib bench/verify/ml/check_shape_mutants.aln --jobs "$(VERIFY_JOBS)" "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_launch_mutants.aln "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_dcn_wide_mutants.aln "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_dlrm_launch_mutants.aln "$$@"; \
-	build/alien-run --lib-dir lib bench/verify/ml/check_flash_attn_launch_mutants.aln "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_dcn_launch_mutants.aln "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_dcn_wide_mutants.aln "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_dlrm_launch_mutants.aln "$$@"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/ml/check_flash_attn_launch_mutants.aln "$$@"; \
 	build/alien-run --lib-dir lib tests/ml/gpu/pure_aln_gpu_bridge_test.aln --require-lean "$$@"
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN=$(LEAN) build/alien-run --lib-dir lib tests/ml/pure_aln_gpu_sm90a_bridge_test.aln --require-lean

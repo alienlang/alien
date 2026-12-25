@@ -1,10 +1,12 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; DCN claim-level fault gate. Run from the checkout root, optionally --lean PATH.
 ;;; Only mutate scratch files. Reuse run_verify's exact extraction path, including
 ;;; macro expansion, qualified roots, dependency closure and the typed prelude.
 ;;; For bridges we pair the clean AVal side with the faulty native namespace:
 ;;; changing both sides together would test agreement of two identical mistakes.
 (import devtools.mod_path :as mp)
+(import lean_replay :as lr)
+(import ml_lean_rejection :as mlr)
 (import sh :as sh)
 (import str :as s)
 
@@ -110,7 +112,7 @@
 (def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
   (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
          (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
-              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+              (list lean "-j1" "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
     (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
       (error (cat name ": " (at r 1) (at r 2))))))
 
@@ -125,19 +127,23 @@
       (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
       (error (cat "expected a single statement delimiter: " name)))))
 
-;; Clean: Lean checks each type against the real declaration. Mutant: the exact
-;; same proposition implies False, witnessed by its concrete arguments. Reverting
-;; the specialized implication makes decide check the hypotheses as well.
-(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
-  (if (null apps) acc
+;; Clean: Lean checks each type against the real declaration.
+(def- clean-claims ((proof str) (apps (list str))) -> str !try
+  (if (null apps) ""
     (let* ((app (car apps)) (name (car (s/split-ws app))) (sig (signature proof name))
-           (inst (at sig 0)) (ty (at sig 1)) (bridge (not (equal inst "")))
-           (p (cond
-                ((equal mode "clean") (cat "example " inst ": " ty " := DcnLaunchProofs." name "\n"))
-                ((not (eq bridge (equal mode "bridge"))) "")
-                (t (cat "-- " app "\nexample " inst "(h : " ty ") : False := by\n  specialize h"
-                        (sub app (len name) (len app)) "\n  revert h\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n  decide +kernel\n")))))
-      (probes proof (cdr apps) mode (cat acc p)))))
+           (inst (at sig 0)) (ty (at sig 1)))
+      (cat "example " inst ": " ty " := DcnLaunchProofs." name "\n"
+           (clean-claims proof (cdr apps))))))
+
+;; Mutant: the exact same proposition implies False, witnessed by its concrete arguments. The bridge claims need another
+;; extraction than the rest, so `bridge` picks one of the two groups.
+(def- rows ((proof str) (apps (list str)) (bridge bool)) -> (list lr/Row) !try
+  (if (null apps) nil
+    (let* ((app (car apps)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (rest (rows proof (cdr apps) bridge)))
+      (if (eq (not (equal (at sig 0) "")) bridge)
+        (cons (mlr/applied-row name (at sig 0) (at sig 1) (sub app (len name) (len app))) rest)
+        rest))))
 
 ;; Require distinct, Lean-resolved names and the canonical gate's full count.
 (def- applications ((ms (list (tuple str str str str (list str))))) -> (list str)
@@ -164,28 +170,25 @@
 
 ;; Compile the fresh mutant and the checked refutations. A bridge divergence
 ;; takes the complete native section from that same fresh extraction.
-(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
-  (or (equal body "") (and (compile! lean dir "DcnLaunchExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+(def- refute! ((dir str) (lean str) (proof str) (pre str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
+  (or (null claims)
+      (and (compile! lean dir "DcnLaunchExtracted" ext) (mlr/refute! lean dir proof pre "DcnLaunchProofs" claims))))
 
 ;; The unchanged proofs must also fail inside the indicated declaration, not
 ;; merely somewhere in the module. Only accept an ordinary Lean error exit.
 (def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
   (let* ((path (cat dir "/DcnLaunchProofs.lean"))
-         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
          (out (s/split-str (cat (at r 1) (at r 2)) "DcnLaunchProofs.lean:"))
          (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
          (i (string-find proof (cat "\ntheorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
     (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
          (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
 
-;; For each automatically bridged constant, negate the exact generated statement
-;; in the mixed module. The unmodified generated theorem is checked in both the
-;; clean and the uniformly mutated extraction before this divergence test.
+;; The claim is the generated bridge theorem itself, checked unmodified in the clean and the uniformly mutated
+;; extraction before this divergence test.
 (def- auto-bridge! ((lean str) (dir str) (mixed str) (name str)) -> bool (!fs !exec !try)
-  (let* ((tag (cat "theorem ml_cuda_dcn_tc_dyn_dcn_tc_dyn_" name "_aval_bridge :"))
-         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n")))
-         (claim (car (s/split-str decl " := by"))))
-    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+  (mlr/refute-bridge! lean dir mixed "DcnLaunchExtracted" (cat "ml_cuda_dcn_tc_dyn_dcn_tc_dyn_" name) ""))
 
 ;; Run serially, sharing the three immutable prelude oleans across all cases.
 (def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
@@ -197,13 +200,13 @@
            (_r (write-file path original))
            (tag "namespace AlienNative") (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
            (apps (at m 4)) (target (at m 3)))
-      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+      (if (and (not (equal ext clean)) (refute! dir lean proof pre ext (rows proof apps nil))
                (fails-at-p dir lean proof target)
                (cond
                  ((equal target "dyn_warps") (auto-bridge! lean dir mixed "block"))
                  ((equal target "dyn_stage") (auto-bridge! lean dir mixed "smem_bytes"))
                  ((s/starts-with (at m 1) "(def dcn-tc-dyn-general-block ") (auto-bridge! lean dir mixed "general_block"))
-                 (t (refute! dir lean pre mixed (probes proof apps "bridge" "")))))
+                 (t (refute! dir lean proof pre mixed (rows proof apps t)))))
         (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
         (error (cat "not killed in " target))))))
 
@@ -219,7 +222,7 @@
          (runner (s/trim (at r 1))) (scan (sh/exec-cmd (list runner "--scan-lean-file" p) ""))
          (open-names "open AlienPrelude AlienTypedPrelude AlienSimp DcnLaunchExtracted\n")
          (pre (cat "import DcnLaunchExtracted\nimport AlienSimp\n" open-names
-                   "namespace DcnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names))))
+                   "namespace DcnLaunchProofs\n" (nth 1 (s/split-str (car (s/split-str proof "private theorem")) open-names)) (mlr/model)))
          (clean (read-file "bench/verify/ml/DcnLaunchExtracted.lean")))
     (if (not (and (fx= (at r 0) 0) (fx= (at scan 0) 0) (unique-p apps (map)) (fx= (len apps) 74)
                   (equal (nth 2 (s/split-ws (at scan 1))) (str (len apps))))) (error "DCN claim coverage mismatch")
@@ -234,7 +237,7 @@
         (compile! lean dir "AlienTypedPrelude" (read-file "bench/verify/AlienTypedPrelude.lean"))
         (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
         (replay! runner dir lean proof clean)
-        (compile! lean dir "Claims" (cat "import DcnLaunchProofs\nopen DcnLaunchProofs\n" open-names (probes proof apps "clean" "")))
+        (compile! lean dir "Claims" (cat "import DcnLaunchProofs\nopen DcnLaunchProofs\n" open-names (clean-claims proof apps)))
         (faults! runner dir lean proof pre clean (cases))
         (print (cat "[PASS] DCN launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 3 generated bridges; 8 wiring faults; clean replay")) 0))))
 

@@ -1,7 +1,9 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; FlashAttention launch geometry: confirm live plan mismatches, then refute each clean declaration's exact
 ;;; quantified type against a fresh production extraction. Mixed modules pair clean boxed code with mutated
 ;;; native code, so representation faults are tested apart from arithmetic faults.
+(import lean_replay :as lr)
+(import ml_lean_rejection :as mlr)
 (import sh :as sh)
 (import str :as s)
 (import devtools.mod_path :as mp)
@@ -71,12 +73,12 @@
            "  unless 1000 < admitted && admitted < 7192 && 1000 < shaped && shaped < 7192 do\n"
            "    throw (IO.userError s!\"one-sided sample: {admitted} {shaped}\")\n"
            "  IO.println \"8192/8192\"\n")))
-         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" "--run" file data) "")))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-M" "12000" "-DwarningAsError=true" "--run" file data) "")))
     (if (and (fx= (at r 0) 0) (equal (at r 2) "") (equal (s/trim (at r 1)) "8192/8192"))
       (progn (print "[PASS] Native/Lean parity: 8192 pairs x 10 roots") t) (error (cat "parity: " (at r 1) (at r 2))))))
 
 ;; A concrete model of the unmodelled operations. Claims hold for every model, so one model refutes them.
-(def- model () -> str "instance : AValModel := AValModel.mk (fun _ v => v) (fun _ => false) (fun _ _ => false)\n")
+(def- model () -> str (mlr/model))
 
 ;; Source module, single edit, first live verdict, first broken proof and refutations. Arguments
 ;; after | inhabit the clean premises when the refuting ones are only admitted by the fault.
@@ -483,7 +485,7 @@
 (def- compile! ((lean str) (dir str) (name str) (src str)) -> bool (!fs !exec !try)
   (let* ((path (cat dir "/" name)) (_w (write-file (cat path ".lean") src))
          (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir))
-              (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
+              (list lean "-j1" "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) "-o" (cat path ".olean") (cat path ".lean")) "")))
     (if (and (fx= (at r 0) 0) (equal (at r 1) "") (equal (at r 2) "")) t
       (error (cat name ": " (at r 1) (at r 2))))))
 
@@ -498,30 +500,32 @@
       (vec inst (cat "forall " (s/replace-all (sub (car pair) (len inst) (len (car pair))) "(h" "(_h") ",\n" (nth 1 pair)))
       (error (cat "expected a single statement delimiter: " name)))))
 
-;; Expose the fixnum bounds so decide can evaluate every premise.
-(def- unfolds () -> str "  try unfold Fix\n  try unfold alienInFix61I64\n  try unfold alienInFix61\n")
-
 ;; Also inhabit every original premise in the clean module, not only in the
 ;; refutation. The statement reader has normalized hypothesis binders to _h.
 (def- witnesses ((n i64)) -> str
   (if (fx= n 0) "" (cat " (by\n    try unfold Fix\n    try unfold alienInFix61I64\n    try unfold alienInFix61\n    decide +kernel)" (witnesses (fx- n 1)))))
 
-;; Clean: Lean checks each type against the real declaration. Mutant: the exact same proposition implies
-;; False, witnessed by its concrete arguments. Reverting the specialized implication makes decide check the
-;; hypotheses as well. Boxed claims quantify over the model, which the concrete instance then supplies.
-(def- probes ((proof str) (apps (list str)) (mode str) (acc str)) -> str !try
-  (if (null apps) acc
+;; Clean: Lean checks each type against the real declaration.
+(def- clean-claims ((proof str) (apps (list str))) -> str !try
+  (if (null apps) ""
     (let* ((parts (s/split-str (car apps) " | ")) (app (car parts)) (name (car (s/split-ws app))) (sig (signature proof name))
-           (args (sub app (len name) (len app))) (safe (if (null (cdr parts)) args (cat " " (cadr parts))))
-           (inst (at sig 0)) (ty (at sig 1)) (every (if (equal inst "") ty (cat "forall " inst (sub ty 7 (len ty)))))
-           (p (cond
-                ((equal mode "clean") (cat "example " inst ": " ty " := FlashAttnLaunchProofs." name "\n"
-                   "example : True := by\n  have _w := FlashAttnLaunchProofs." name safe
-                   (witnesses (fx- (len (s/split-str ty "(_h")) 1)) "\n  trivial\n"))
-                ((not (eq (s/ends-with name "_bridge") (equal mode "bridge"))) "")
-                (t (cat "-- " app "\nexample (h : " every ") : False := by\n  specialize h" args
-                        "\n  revert h\n" (unfolds) "  decide +kernel\n")))))
-      (probes proof (cdr apps) mode (cat acc p)))))
+           (safe (if (null (cdr parts)) (sub app (len name) (len app)) (cat " " (cadr parts))))
+           (inst (at sig 0)) (ty (at sig 1)))
+      (cat "example " inst ": " ty " := FlashAttnLaunchProofs." name "\n"
+           "example : True := by\n  have _w := FlashAttnLaunchProofs." name safe
+           (witnesses (fx- (len (s/split-str ty "(_h")) 1)) "\n  trivial\n"
+           (clean-claims proof (cdr apps))))))
+
+;; Mutant: the exact same proposition implies False, witnessed by its concrete arguments. The bridge claims need another
+;; extraction than the rest, so `bridge` picks one of the two groups.
+(def- rows ((proof str) (apps (list str)) (bridge bool)) -> (list lr/Row) !try
+  (if (null apps) nil
+    (let* ((parts (s/split-str (car apps) " | ")) (app (car parts)) (name (car (s/split-ws app))) (sig (signature proof name))
+           (args (sub app (len name) (len app)))
+           (rest (rows proof (cdr apps) bridge)))
+      (if (eq (s/ends-with name "_bridge") bridge)
+        (cons (mlr/applied-row name (at sig 0) (at sig 1) args) rest)
+        rest))))
 
 ;; Require distinct, Lean-resolved names and the canonical gate's full count.
 (def- applications ((ms (list (tuple str str str str str (list str))))) -> (list str)
@@ -551,25 +555,25 @@
 
 ;; Compile the fresh mutant and the checked refutations. A bridge divergence
 ;; takes the complete native section from that same fresh extraction.
-(def- refute! ((dir str) (lean str) (pre str) (ext str) (body str)) -> bool (!fs !exec !try)
-  (or (equal body "") (and (compile! lean dir "FlashAttnLaunchExtracted" ext) (compile! lean dir "Refute" (cat pre body)))))
+(def- refute! ((dir str) (lean str) (proof str) (pre str) (ext str) (claims (list lr/Row))) -> bool (!fs !exec !try)
+  (or (null claims)
+      (and (compile! lean dir "FlashAttnLaunchExtracted" ext) (mlr/refute! lean dir proof pre "FlashAttnLaunchProofs" claims))))
 
 ;; The unchanged proofs must also fail inside the indicated declaration, not
 ;; merely somewhere in the module. Only accept an ordinary Lean error exit.
 (def- fails-at-p ((dir str) (lean str) (proof str) (name str)) -> bool (!fs-ro !exec !try)
   (let* ((path (cat dir "/FlashAttnLaunchProofs.lean"))
-         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
+         (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" dir)) (list lean "-j1" "-M" "12000" "-DwarningAsError=true" (cat "--root=" dir) path) ""))
          (out (s/split-str (cat (at r 1) (at r 2)) "FlashAttnLaunchProofs.lean:"))
          (line (if (null (cdr out)) nil (s/parse-pos-int (car (s/split-str (nth 1 out) ":")))))
          (i (string-find proof (cat "theorem " name " ") 0)) (j (string-find proof "\n\n" (fx+ i 1))))
     (and (fx= (at r 0) 1) (not (null line)) (fx>= i 0) (fx> j i)
          (fx> line (len (s/split-lines (sub proof 0 i)))) (fx<= line (len (s/split-lines (sub proof 0 j)))))))
 
-;; Replace the now false generated bridge of the split count by its checked negation in the mixed module.
+;; The claim is the generated bridge theorem itself, checked unmodified in the clean and the uniformly mutated
+;; extraction before this divergence test.
 (def- auto-bridge! ((lean str) (dir str) (mixed str)) -> bool (!fs !exec !try)
-  (let* ((tag "theorem ml_cuda_flash_attn_plan_ln_bwd_nb_aval_bridge :")
-         (decl (car (s/split-str (nth 1 (s/split-str mixed tag)) "\n\n"))) (claim (car (s/split-str decl " := by"))))
-    (compile! lean dir "AutoRefute" (change mixed (cat tag decl) (cat "example : Not (" claim ") := by decide +kernel")))))
+  (mlr/refute-bridge! lean dir mixed "FlashAttnLaunchExtracted" "ml_cuda_flash_attn_plan_ln_bwd_nb" ""))
 
 ;; Every row has to change a live plan or admission result as well as a checked proposition.
 (def- faults! ((runner str) (dir str) (lean str) (proof str) (pre str) (clean str)
@@ -580,10 +584,10 @@
            (ext (extract runner dir)) (_r (write-file path original)) (tag "namespace AlienNative")
            (mixed (cat (car (s/split-str clean tag)) tag (nth 1 (s/split-str ext tag))))
            (apps (at m 5)) (target (at m 4)))
-      (if (and (not (equal ext clean)) (refute! dir lean pre ext (probes proof apps "fault" ""))
+      (if (and (not (equal ext clean)) (refute! dir lean proof pre ext (rows proof apps nil))
                (fails-at-p dir lean proof target)
                (if (s/starts-with (at m 1) "(def ln-bwd-nb") (auto-bridge! lean dir mixed)
-                 (refute! dir lean pre mixed (probes proof apps "bridge" ""))))
+                 (refute! dir lean proof pre mixed (rows proof apps t))))
         (progn (print (cat "[KILLED] " target ": " (string-join apps "; "))) (faults! runner dir lean proof pre clean (cdr ms)))
         (error (cat "not killed in " target))))))
 
@@ -615,7 +619,7 @@
         (compile! lean dir "AlienSimp" (read-file "bench/verify/AlienSimp.lean"))
         (replay! runner dir lean proof clean)
         (parity! dir lean)
-        (compile! lean dir "Claims" (cat "import FlashAttnLaunchProofs\n" open-names "open FlashAttnLaunchProofs\n" (model) (probes proof apps "clean" "")))
+        (compile! lean dir "Claims" (cat "import FlashAttnLaunchProofs\n" open-names "open FlashAttnLaunchProofs\n" (model) (clean-claims proof apps)))
         (faults! runner dir lean proof pre clean (cases))
         (print (cat "[PASS] FlashAttention launch: " (str (len (cases))) " production faults; " (str (len apps)) " checked claims + 1 generated bridge; "
                     (str (len (wirings))) " wiring faults; clean replay")) 0))))
