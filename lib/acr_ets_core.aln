@@ -282,57 +282,36 @@
 
   ;; Allocate a fresh unseeded packed i64->i64 table (seed = 0) for deterministic standalone callers.
   (def i64t-new ((init-cap i64)) -> !i64-vec (i64t-new-seeded init-cap 0))
-
   ;; Read table slot capacity (power of two).
   (def i64t-cap ((tab &i64-vec)) -> i64 (eref tab (it-off-cap)))
-
   ;; Read table slot bitmask (cap - 1).
   (def i64t-mask ((tab &i64-vec)) -> i64 (eref tab (it-off-mask)))
-
   ;; Read total live entry count (including key 0 when present).
   (def i64t-size ((tab &i64-vec)) -> i64 (eref tab (it-off-cnt)))
-
   ;; Return 1 if key 0 is currently stored, else 0.
   (def i64t-has0 ((tab &i64-vec)) -> i64 (eref tab (it-off-has0)))
-
   ;; Read stored value for key 0 (valid when i64t-has0 is 1).
   (def i64t-val0 ((tab &i64-vec)) -> i64 (eref tab (it-off-val0)))
-
   ;; Read timing-wheel node id for key 0 (-1 if persistent or absent).
   (def i64t-nid0 ((tab &i64-vec)) -> i64 (eref tab (it-off-nid0)))
-
   ;; Update timing-wheel node id for key 0 in place.
   (def i64t-set-nid0 ((tab !i64-vec) (nid i64)) -> !i64-vec (i64-vec-set tab (it-off-nid0) nid))
-
   ;; Read scratch return slot 0 from the last mutation.
   (def i64t-ret0 ((tab &i64-vec)) -> i64 (eref tab (it-off-ret0)))
-
   ;; Read the 60-bit per-table HashDoS seed stored in tab.
   (def i64t-seed ((tab &i64-vec)) -> i64 (eref tab (it-off-seed)))
-
   ;; True when inserting a brand-new nonzero key would reach the 75% load threshold.
   (def i64t-needs-grow-p ((tab &i64-vec)) -> bool
-    (let ((nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0))))
-          (cap (eref tab (it-off-cap))))
-      (fx>= (fxshl (fx+ nzc 1) 2) (fx* cap 3))))
-
+    (fx>= (fxshl (fx+ (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0))) 1) 2) (fx* (eref tab (it-off-cap)) 3)))
   ;; True iff tab can double its slot capacity without exceeding the 8,388,608-slot cap.
-  (def i64t-can-grow-p ((tab &i64-vec)) -> bool
-    (fx< (eref tab (it-off-cap)) (it-max-cap)))
-
+  (def i64t-can-grow-p ((tab &i64-vec)) -> bool (fx< (eref tab (it-off-cap)) (it-max-cap)))
   ;; True when load falls to <= 12.5% (or empty) above the initial floor, warranting a hysteresis-safe shrink.
   (def i64t-should-shrink-p ((tab &i64-vec)) -> bool
-    (let ((cap (eref tab (it-off-cap)))
-          (icap (eref tab (it-off-icap)))
-          (nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0)))))
-      (and (fx> cap icap)
-           (or (fx= nzc 0) (and (fx>= cap 64) (fx<= (fxshl nzc 3) cap))))))
-
+    (let ((cap (eref tab (it-off-cap))) (icap (eref tab (it-off-icap))) (nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0)))))
+      (and (fx> cap icap) (or (fx= nzc 0) (and (fx>= cap 64) (fx<= (fxshl nzc 3) cap))))))
   ;; Compute shrunk power-of-two slot capacity (>= init-cap, targeting <= 25% load post-shrink).
   (def i64t-shrink-target ((tab &i64-vec)) -> i64
-    (let* ((icap (eref tab (it-off-icap)))
-           (nzc (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0))))
-           (need (fxshl nzc 2))
+    (let* ((icap (eref tab (it-off-icap))) (need (fxshl (fx- (eref tab (it-off-cnt)) (eref tab (it-off-has0))) 2))
            (p (ets-pow2-cap (if (fx< need 16) 16 need) (it-max-cap))))
       (if (fx< p icap) icap p)))
 
@@ -730,8 +709,6 @@
   (def- sm-off-icap () -> i64 9)
   ;; Header offset: minimum initial slab byte floor for shrink.
   (def- sm-off-islab () -> i64 10)
-  ;; Header offset: scratch return slot 0.
-  (def- sm-off-ret0 () -> i64 11)
   ;; Arena offset: start of interleaved [tag, slab_off] slots.
   (def- sm-off-slots () -> i64 12)
   ;; Hard maximum slot count for string meta tables (12 + 2*8388608 <= 33554432).
@@ -906,18 +883,23 @@
             (u8-vec-u32-at slab (fx+ soff 4))
             (u8-vec-u32-at slab (fx+ soff (tag-klen tag))))))))
 
-  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 16B/8B high-offset-first u64 pushes (sb param 0).
+  ;; Copy rem bytes from borrowed slab[off..off+rem) into !strbuf via 32B/16B/8B high-offset-first u64 pushes.
   (def- slab-read-sb ((sb !strbuf) (slab &u8-vec) (off i64) (rem i64)) -> str
     (cond
+      ((fx>= rem 32)
+       (let* ((w3 (u8-vec-u64-at slab (fx+ off 24))) (w2 (u8-vec-u64-at slab (fx+ off 16)))
+              (w1 (u8-vec-u64-at slab (fx+ off 8))) (w0 (u8-vec-u64-at slab off))
+              ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! sb w0) w1) w2) w3)))
+         (if (fx= rem 32) (strbuf-to-str sb1) (slab-read-sb sb1 slab (fx+ off 32) (fx- rem 32)))))
       ((fx>= rem 16)
-       (let* ((w1 (u8-vec-u64-at slab (fx+ off 8))) (w0 (u8-vec-u64-at slab off)))
-         (slab-read-sb (strbuf-push-u64! (strbuf-push-u64! sb w0) w1) slab (fx+ off 16) (fx- rem 16))))
+       (let* ((w1 (u8-vec-u64-at slab (fx+ off 8))) (w0 (u8-vec-u64-at slab off))
+              ((sb1 !strbuf) (strbuf-push-u64! (strbuf-push-u64! sb w0) w1)))
+         (if (fx= rem 16) (strbuf-to-str sb1) (slab-read-sb sb1 slab (fx+ off 16) (fx- rem 16)))))
       ((fx>= rem 8)
-       (slab-read-sb (strbuf-push-u64! sb (u8-vec-u64-at slab off)) slab (fx+ off 8) (fx- rem 8)))
-      ((fx>= rem 4)
-       (slab-read-sb (strbuf-push-u32! sb (u8-vec-u32-at slab off)) slab (fx+ off 4) (fx- rem 4)))
-      ((fx>= rem 2)
-       (slab-read-sb (strbuf-push-u16! sb (u8-vec-u16-at slab off)) slab (fx+ off 2) (fx- rem 2)))
+       (let (((sb1 !strbuf) (strbuf-push-u64! sb (u8-vec-u64-at slab off))))
+         (if (fx= rem 8) (strbuf-to-str sb1) (slab-read-sb sb1 slab (fx+ off 8) (fx- rem 8)))))
+      ((fx>= rem 4) (slab-read-sb (strbuf-push-u32! sb (u8-vec-u32-at slab off)) slab (fx+ off 4) (fx- rem 4)))
+      ((fx>= rem 2) (slab-read-sb (strbuf-push-u16! sb (u8-vec-u16-at slab off)) slab (fx+ off 2) (fx- rem 2)))
       ((fx= rem 1) (strbuf-to-str (strbuf-push-byte! sb (u8-vec-ref slab off))))
       (t (strbuf-to-str sb))))
 
@@ -962,8 +944,14 @@
       ((fx= n 8) (u64= (u8-vec-u64-at slab off) (bytes-u64-at s 0)))
       ((fx<= n 16)
        (let ((d (fx- n 8)))
-         (and (u64= (u8-vec-u64-at slab (fx+ off d)) (bytes-u64-at s d))
-              (u64= (u8-vec-u64-at slab off) (bytes-u64-at s 0)))))
+         (u64= (u64-or (u64-xor (u8-vec-u64-at slab (fx+ off d)) (bytes-u64-at s d))
+                       (u64-xor (u8-vec-u64-at slab off) (bytes-u64-at s 0))) 0)))
+      ((fx<= n 32)
+       (let ((d1 (fx- n 8)) (d2 (fx- n 16)))
+         (u64= (u64-or (u64-or (u64-xor (u8-vec-u64-at slab (fx+ off d1)) (bytes-u64-at s d1))
+                               (u64-xor (u8-vec-u64-at slab (fx+ off d2)) (bytes-u64-at s d2)))
+                       (u64-or (u64-xor (u8-vec-u64-at slab (fx+ off 8)) (bytes-u64-at s 8))
+                               (u64-xor (u8-vec-u64-at slab off) (bytes-u64-at s 0)))) 0)))
       (t (slab-eq-long slab off s 0 n))))
 
   ;; Check whether occupied slot with (tag, soff) matches (key, klen, h31).

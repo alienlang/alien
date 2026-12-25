@@ -337,13 +337,14 @@
     (if (or (fx>= pos end) (fx< sh 0)) acc
       (huff-load-tail-u40 s (fx+ pos 1) end (fx- sh 8) (fxor acc (fxshl (byte s pos) sh)))))
 
-  ;; O(1) canonical lookup for all 74 length-5..8 symbols directly from top 8 bits c8 < 254 (returns sym | (bl << 8)).
+  ;; O(1) canonical lookup for all 74 length-5..8 symbols directly from top 8 bits c8 < 254 (bl in bits 0..3, sym in 8..15
+  ;; so u64-shl shifts directly by e without an intermediate shift on the serial decode chain!).
   (def- huff-canon-c8 ((c8 i64) (ss str)) -> i64
     (cond
-      ((fx< c8 80) (fxor (byte ss (fxshr c8 3)) 1280))
-      ((fx< c8 184) (fxor (byte ss (fx- (fxshr c8 2) 10)) 1536))
-      ((fx< c8 248) (fxor (byte ss (fx- (fxshr c8 1) 56)) 1792))
-      (t (fxor (byte ss (fx- c8 180)) 2048))))
+      ((fx< c8 80) (fxor 5 (fxshl (byte ss (fxshr c8 3)) 8)))
+      ((fx< c8 184) (fxor 6 (fxshl (byte ss (fx- (fxshr c8 2) 10)) 8)))
+      ((fx< c8 248) (fxor 7 (fxshl (byte ss (fx- (fxshr c8 1) 56)) 8)))
+      (t (fxor 8 (fxshl (byte ss (fx- c8 180)) 8)))))
 
   ;; Zero-allocation canonical lookup for RFC 7541 symbols with bl>=10 from top 30 bits c30 (-1 on EOS).
   (def- huff-canon-long ((c30 i64) (cnts str) (ss str) (i i64) (fc i64) (base i64)) -> i64
@@ -360,11 +361,14 @@
   ;; Decode one canonical RFC 7541 symbol from top 30 bits c30 (O(1) for bl=5..8, loop only for bl>=10; -1 on EOS).
   (def- huff-canon-sym ((c30 i64)) -> i64
     (let ((c8 (fxshr c30 22)) (ss (huff-short-syms)))
-      (if (fx< c8 254) (huff-canon-c8 c8 ss) (huff-canon-long c30 (huff-len-counts) ss 5 1016 74))))
+      (if (fx< c8 254)
+        (let ((e (huff-canon-c8 c8 ss))) (fxor (fxshr e 8) (fxshl (fxand e 15) 8)))
+        (huff-canon-long c30 (huff-len-counts) ss 5 1016 74))))
 
-  ;; Zero-table 2-symbol/u64-load canonical decoder for one-shot < 1024 B strings (0 LUT alloc, compact Wasm32!).
-  (def- huff-decode-canon2 ((sb !strbuf) (ss str) (s str) (pboff i64) (safe-end i64) (end-lim i64)) -> (res/Result str str)
-    (let ((pos (fxshr pboff 3)))
+  ;; Zero-table 5-param 4-symbol/u64-load canonical decoder for one-shot < 1024 B strings (0 LUT alloc, 0 LICM fallback!).
+  ;; Low-4-bit bitlen in huff-canon-c8 lets u64-shl shift directly by e0..e2, cutting 4 cycles off the serial chain.
+  (def- huff-decode-canon4 ((sb !strbuf) (ss str) (s str) (bit-end i64) (end-lim i64)) -> (res/Result str str)
+    (let* ((pboff (fxand bit-end 2147483647)) (safe-end (fxshr bit-end 31)) (pos (fxshr pboff 3)))
       (if (fx> (fx+ pos 8) safe-end)
         (let ((rem (fx- (fxshr end-lim 29) (strbuf-len sb))))
           (huff-decode-lut-tail sb s pboff (fxor (fxand end-lim 536870911) (fxshl rem 29)) nil))
@@ -373,14 +377,25 @@
           (if (fx>= c0 254)
             (let ((el (huff-canon-sym (huff-u64-fx (u64-shr w0 34) 1073741823))))
               (if (fx< el 0) (res/Err "huff: unexpected EOS symbol")
-                (huff-decode-canon2 (strbuf-push-byte! sb (fxand el 255)) ss s (fx+ pboff (fxshr el 8)) safe-end end-lim)))
-            (let* ((e0 (huff-canon-c8 c0 ss)) (l0 (fxshr e0 8))
-                   (w1 (u64-shl w0 l0)) (c1 (huff-u64-fx (u64-shr w1 56) 255)))
-              (if (fx< c1 254)
-                (let ((e1 (huff-canon-c8 c1 ss)))
-                  (huff-decode-canon2 (strbuf-push-u16! sb (fxor (fxand e0 255) (fxshl (fxand e1 255) 8))) ss s
-                    (fx+ pboff (fx+ l0 (fxshr e1 8))) safe-end end-lim))
-                (huff-decode-canon2 (strbuf-push-byte! sb (fxand e0 255)) ss s (fx+ pboff l0) safe-end end-lim))))))))
+                (huff-decode-canon4 (strbuf-push-byte! sb (fxand el 255)) ss s (fx+ bit-end (fxshr el 8)) end-lim)))
+            (let* ((e0 (huff-canon-c8 c0 ss))
+                   (w1 (u64-shl w0 e0)) (c1 (huff-u64-fx (u64-shr w1 56) 255)))
+              (if (fx>= c1 254)
+                (huff-decode-canon4 (strbuf-push-byte! sb (fxshr e0 8)) ss s (fx+ bit-end (fxand e0 15)) end-lim)
+                (let* ((e1 (huff-canon-c8 c1 ss))
+                       (w2 (u64-shl w1 e1)) (c2 (huff-u64-fx (u64-shr w2 56) 255))
+                       (p01 (fxor (fxshr e0 8) (fxand e1 65280))))
+                  (if (fx>= c2 254)
+                    (huff-decode-canon4 (strbuf-push-u16! sb p01) ss s (fx+ bit-end (fxand (fx+ e0 e1) 31)) end-lim)
+                    (let* ((e2 (huff-canon-c8 c2 ss))
+                           (w3 (u64-shl w2 e2)) (c3 (huff-u64-fx (u64-shr w3 56) 255)))
+                      (if (fx>= c3 254)
+                        (huff-decode-canon4 (strbuf-push-byte! (strbuf-push-u16! sb p01) (fxshr e2 8)) ss s
+                          (fx+ bit-end (fxand (fx+ (fx+ e0 e1) e2) 31)) end-lim)
+                        (let ((e3 (huff-canon-c8 c3 ss)))
+                          (huff-decode-canon4
+                            (strbuf-push-u32! sb (fxor p01 (fxor (fxshl (fxand e2 65280) 8) (fxshl (fxand e3 65280) 16))))
+                            ss s (fx+ bit-end (fxand (fx+ (fx+ e0 e1) (fx+ e2 e3)) 63)) end-lim)))))))))))))
 
   ;; Unified 5-param RFC 7541 tail/budget & zero-setup one-shot decoder:
   ;; non-nil lut (5269) decodes via 12-bit + 3-band LUT; nil lut decodes canonically with zero table allocation!
@@ -481,10 +496,10 @@
                  (let* ((n0 (if (fx>= e0 0) 2 1)) (n1 (if (fx>= e1 0) 2 1))
                         (n2 (if (fx>= e2 0) 2 1)) (n3 (if (fx>= e3 0) 2 1))
                         (d1 (fx+ n0 n1)) (d2 (fx+ d1 n2)) (d3 (fx+ d2 n3))
-                        (p1 (u64-or (u64-and (u64-shr e0 8) 65535) (u64-shl (u64-and (u64-shr e1 8) 65535) (fxshl n0 3))))
-                        (p2 (u64-or p1 (u64-shl (u64-and (u64-shr e2 8) 65535) (fxshl d1 3))))
-                        (p3 (u64-or p2 (u64-shl (u64-and (u64-shr e3 8) 65535) (fxshl d2 3)))))
-                   (huff-decode-lut12 (huff-push-4to7! sb (huff-u64-fx p3 72057594037927935) d3) lut s
+                        (p1 (fxor (fxand (fxshr e0 8) 65535) (fxshl (fxand (fxshr e1 8) 65535) (fxshl n0 3))))
+                        (p2 (fxor p1 (fxshl (fxand (fxshr e2 8) 65535) (fxshl d1 3))))
+                        (p3 (fxor p2 (fxshl (fxand (fxshr e3 8) 65535) (fxshl d2 3)))))
+                   (huff-decode-lut12 (huff-push-4to7! sb p3 d3) lut s
                      (fx+ bit-end (fxand (fx+ (fx+ e0 e1) (fx+ e2 e3)) 63)) end-lim)))
                 (t
                  (let* ((n0 (if (fx>= e0 0) 2 1))
@@ -527,11 +542,9 @@
 
   ;; Dispatch LUT decode: enters 5-param zero-BCE huff-decode-lut12 with safe-end=start so its rechunk guard computes the first chunk.
   (def- huff-decode-lut-dispatch ((s str) (start i64) (end i64) (eff-lim i64) (lut i32-vec)) -> (res/Result str str)
-    (let* ((raw-len (fx- end start))
-           (est-cap (fx+ raw-len (fxshr raw-len 1)))
-           (init-cap (if (fx< est-cap eff-lim) est-cap eff-lim)))
-      (huff-decode-lut12 (strbuf-new init-cap) lut s (fxor (fxshl start 3) (fxshl start 31))
-        (fxor end (fxshl eff-lim 29)))))
+    (let* ((raw-len (fx- end start)) (est-cap (fx+ raw-len (fxshr raw-len 1))))
+      (huff-decode-lut12 (strbuf-new (if (fx< est-cap eff-lim) est-cap eff-lim)) lut s
+        (fxor (fxshl start 3) (fxshl start 31)) (fxor end (fxshl eff-lim 29)))))
 
   ;; Decode a slice s[start..end) using a prebuilt table, rejecting invalid slices, tables, padding, or output > limit.
   (def acr-huff-decode-range-with ((ht HuffTable) (s str) (start i64) (end i64) (limit i64)) -> (res/Result str str)
@@ -543,25 +556,23 @@
            ((fx< limit 0) (res/Err "huff: negative limit"))
            ((or (fx<= tlen 0) (not (fx= (i64-vec-len right) tlen)) (not (fx= (i64-vec-len syms) tlen)))
             (res/Err "huff: invalid Huffman table"))
-           (t
-            (let ((eff-lim (if (fx> limit 67108864) 67108864 limit)) (raw-len (fx- end start)))
-              (if (and (fx= (i32-vec-len lut) 5269) (fx<= end 268435455))
-                (huff-decode-lut-dispatch s start end eff-lim lut)
-                (huff-decode-loop s start end 0 -1 0 0 t left right syms tlen
-                  (strbuf-new (if (fx< raw-len eff-lim) raw-len eff-lim)) 0 eff-lim)))))))))
+           (t (let ((eff-lim (if (fx> limit 67108864) 67108864 limit)) (raw-len (fx- end start)))
+                (if (and (fx= (i32-vec-len lut) 5269) (fx<= end 268435455))
+                  (huff-decode-lut-dispatch s start end eff-lim lut)
+                  (huff-decode-loop s start end 0 -1 0 0 t left right syms tlen
+                    (strbuf-new (if (fx< raw-len eff-lim) raw-len eff-lim)) 0 eff-lim)))))))))
 
   ;; Decode a Huffman-encoded string with an explicit decoded-byte budget limit:
   ;; canonical decoder for < 1024 B (skips 5269-entry LUT build), 12-bit LUT for 1024..268435455 B, trie fallback above.
   (def acr-huff-decode-limit ((s str) (limit i64)) -> (res/Result str str)
     (if (fx< limit 0)
       (res/Err "huff: negative limit")
-      (let* ((n (len s))
-             (eff-lim (if (fx> limit 67108864) 67108864 limit)))
+      (let ((n (len s)) (eff-lim (if (fx> limit 67108864) 67108864 limit)))
         (cond
           ((fx< n 1024)
-           (let* ((est (fx+ n (fxshr n 1))) (cap (if (fx< est eff-lim) est eff-lim))
-                  (cand (fxshr (fx* eff-lim 5) 3)) (safe0 (if (fx< cand n) cand n)))
-             (huff-decode-canon2 (strbuf-new cap) (huff-short-syms) s 0 safe0 (fxor n (fxshl eff-lim 29)))))
+           (let* ((est (fx+ n (fxshr n 1))) (cand (fxshr (fx* eff-lim 5) 3)))
+             (huff-decode-canon4 (strbuf-new (if (fx< est eff-lim) est eff-lim)) (huff-short-syms) s
+               (fxshl (if (fx< cand n) cand n) 31) (fxor n (fxshl eff-lim 29)))))
           ((fx<= n 268435455)
            (let* ((bls (huff-bitlens-str)) (codes (huff-build-codes bls)))
              (huff-decode-lut-dispatch s 0 n eff-lim (huff-build-lut codes bls))))
@@ -569,9 +580,5 @@
 
   ;; Decode a Huffman-encoded string with the RFC 7541 worst-case 8/5x ceiling (<= 64 MiB).
   (def acr-huff-decode ((s str)) -> (? str)
-    (let* ((n (len s))
-           (max-out (fx/ (fx+ (fx* n 8) 4) 5))
-           (cap (if (fx> max-out 67108864) 67108864 max-out)))
-      (match (acr-huff-decode-limit s cap)
-        ((res/Ok v) v)
-        ((res/Err _) nil)))))
+    (let ((max-out (fx/ (fx+ (fx* (len s) 8) 4) 5)))
+      (match (acr-huff-decode-limit s (if (fx> max-out 67108864) 67108864 max-out)) ((res/Ok v) v) ((res/Err _) nil)))))

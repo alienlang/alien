@@ -353,12 +353,20 @@
           w
           (drain-chain (i64-vec-set w b-off -1) head now)))))
 
-  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (short-circuits upper levels on L0/L1 ticks!).
+  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (1-tick L0 bit-test fast path!).
   (def wheel-advance ((w !i64-vec) (now i64)) -> !i64-vec
     (let ((cur (wref w (w-off-cur))))
       (cond
         ((fx<= now cur) w)
         ((fx= (wref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
+        ((and (fx= now (fx+ cur 1)) (fx= (fxshr cur 5) (fxshr now 5)))
+         (let* ((bit-idx (fxand now 31)) (bit (fxshl 1 bit-idx)) (bm (wref w (w-off-bm0))))
+           (if (fx= (fxand bm bit) 0)
+             (i64-vec-set w (w-off-cur) now)
+             (let* ((b-off (fx+ (w-off-buckets) bit-idx)) (head (wref w b-off))
+                    ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w b-off -1) (w-off-bm0) (fxand bm (fxxor 4294967295 bit)))
+                                     (w-off-cur) now)))
+               (drain-chain w1 head now)))))
         (t
          (let (((w0 !i64-vec) (sweep-level w 0 cur now)))
            (if (fx= (fxshr cur 5) (fxshr now 5))
