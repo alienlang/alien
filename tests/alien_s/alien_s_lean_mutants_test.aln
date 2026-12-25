@@ -14,6 +14,8 @@
 
 (import lean_mutant_gate :as g)
 (import lean_source_manifest :as m)
+(import alien_s_lean_mutants_claims :as mc)
+(import lean_replay :as lr)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
@@ -29,19 +31,22 @@
        "def replies (w : Word) (_ : Unit) (_ : IoOp) : Prod IoReply Unit := (.word w, ())\n"
        "def idle : IoEnv Unit := { state := (), events := [] }\n"
        "def bytes (bs : List Nat) : Slice := { base := 0#64, len := sWord bs.length, data := fun i => UInt8.ofNat (bs.getD i 0) }\n"
-       "def window (n : Nat) (fill : Nat) : Slice := { base := 0#64, len := BitVec.ofNat 64 n, data := fun _ => UInt8.ofNat fill }\n"))
+       "def window (n : Nat) (fill : Nat) : Slice := { base := 0#64, len := BitVec.ofNat 64 n, data := fun _ => UInt8.ofNat fill }\n"
+       (mc/result-helpers)))
 
 ;; VirtIO slot answering magic at offset 0 and one at every other register: a legacy version-1 network device.
 (def- hal-helpers () -> str
   (cat (result-helpers)
        "def legacySlot (_ : Unit) (op : IoOp) : Prod IoReply Unit :=\n  match op with\n"
-       "  | .mmioLoad _ _ off => (.word (if off == 0#64 then sWord 1953655158 else 1#64), ())\n  | _ => (.unit, ())\n"))
+       "  | .mmioLoad _ _ off => (.word (if off == 0#64 then sWord 1953655158 else 1#64), ())\n  | _ => (.unit, ())\n"
+       (mc/hal-helpers)))
 
 ;; Access record that is valid in every field except its erased flag (word 1).
 (def- fs-helpers () -> str
   (cat (result-helpers)
        "def erasedAccess : Slice := packWords 43 (fun i => sWord ([1, 1, 1, 7, 7, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1,\n"
-       "  63, 4095, 63, 0, 3, 0, 0, 0, 0, 63, 63, 0, 0, 0, 0, 0, 63, 3, 2, 1, 1, 100, 0].getD i 0))\n"))
+       "  63, 4095, 63, 0, 3, 0, 0, 0, 0, 63, 63, 0, 0, 0, 0, 0, 63, 3, 2, 1, 1, 100, 0].getD i 0))\n"
+       (mc/fs-helpers)))
 
 ;; Public definitions of the runtime template modules that are not Typed Alien-S leaves.
 (def- hamt-skipped () -> (list (pair str str))
@@ -370,7 +375,8 @@
     (if (fx= (at r 0) 0) (at r 1) (cat "FAILED " label ": " (at r 1) (at r 2)))))
 
 ;; Plant `(set! c c)` in the doubling loop, re-extract, and refute the frozen success claim under a model
-;; whose fuel is unknown. Returns the complaint, or "" when the kernel refutes it cleanly.
+;; whose fuel is unknown. The shared gate's text check and kernel replay judge that refutation too. Returns the
+;; complaint, or "" when the kernel refutes it cleanly.
 (def- hanging-check ((lean str) (dir str)) -> str (!fs !fs-ro !exec !try)
   (let* ((c (hanging-case))
          (ed (g/case-edit c))
@@ -378,7 +384,10 @@
          (src (cat dir "/am_ios_leaf_s.aln"))
          (ext (cat dir "/ExtractedMobileLeaves.lean"))
          (model (cat dir "/AlienSModel.lean"))
-         (env (list (cons "LEAN_PATH" ol))))
+         (env (list (cons "LEAN_PATH" ol)))
+         (proof (sh/read-file-or "bench/verify/alien_s/MobileLeavesProofs.lean" ""))
+         (bad (g/text-errors "." (cat proof "\n" (sh/read-file-or "bench/verify/alien_s/ExtractedMobileLeaves.lean" ""))
+                (list (mobile)) (list c))))
     (bind ((ok bool) (body str))
         (vm/replace-unique (sh/read-file-or "lib/touch/am_ios_leaf_s.aln" "")
           (vm/MutantEdit-needle ed) (vm/MutantEdit-repl ed))
@@ -388,9 +397,9 @@
         (cond
           ((not ok) "the hanging edit does not match exactly one occurrence")
           ((not mok) "the model does not declare defaultFuel as expected")
+          ((pairp bad) (car bad))
           ((not (and (sh/mkdir-p ol) (sh/write-atomic src body 420) (sh/write-atomic model mbody 420)
-                     (sh/write-atomic (cat dir "/Refute.lean")
-                       (g/refute-source c (sh/read-file-or "bench/verify/alien_s/MobileLeavesProofs.lean" "")) 420)))
+                     (g/write-proofs c proof "" dir)))
            "cannot write the hanging case files")
           (t
            (let* ((s1 (hanging-step "extraction" nil
@@ -408,7 +417,7 @@
                                 "-o" (cat ol "/ExtractedMobileLeaves.olean") ext))))
                   (s4 (if (s/starts-with s3 "FAILED") s3
                         (hanging-step "refutation" env
-                          (list lean "--threads=1" "-DwarningAsError=true" (cat dir "/Refute.lean"))))))
+                          (lr/replay-file lean (list "--threads=1") (cat dir "/Refute.lean"))))))
              (cond
                ((not changed) "the hanging edit does not change the extraction")
                ((s/starts-with s4 "FAILED") s4)
@@ -501,12 +510,12 @@
     (m/make-Family "src" "xa_air_rt_w1_"
       (list (cons "xa_air_rt_w1_sys.aln" "AIR routines for closures, GC, files and sockets; it defines no Typed Alien-S leaf")))
     (list (rt) (hal) (isr) (fs) (mobile))
-    (append (g/cases (rt) "src/xa_air_rt_w1_data_hamt_a.aln" (rt-hamt-rows))
-    (append (g/cases (rt) "src/xa_air_rt_w1_data_pvec.aln" (rt-find-rows))
-    (append (g/cases (rt) "src/xa_air_rt_w1_num.aln" (rt-scan-rows))
-    (append (g/cases (hal) (hal-source) (append (hal-gic-rows) (append (hal-virtio-rows) (hal-priv-rows))))
-    (append (g/cases (isr) (isr-source) (isr-rows))
-    (append (g/cases (fs) (fs-source) (fs-rows))
+    (append (g/cases (rt) "src/xa_air_rt_w1_data_hamt_a.aln" (append (rt-hamt-rows) (mc/hamt-rows)))
+    (append (g/cases (rt) "src/xa_air_rt_w1_data_pvec.aln" (append (rt-find-rows) (mc/pvec-rows)))
+    (append (g/cases (rt) "src/xa_air_rt_w1_num.aln" (append (rt-scan-rows) (mc/num-rows)))
+    (append (g/cases (hal) (hal-source) (append (hal-gic-rows) (append (hal-virtio-rows) (append (hal-priv-rows) (mc/hal-rows)))))
+    (append (g/cases (isr) (isr-source) (append (isr-rows) (mc/isr-rows)))
+    (append (g/cases (fs) (fs-source) (append (fs-rows) (mc/fs-rows)))
     (append (g/cases (mobile) "lib/db_mobile/adm_store_leaf_s.aln" (mobile-slot-rows))
             (g/cases (mobile) "lib/touch/am_ios_leaf_s.aln" (mobile-grow-rows)))))))))
     (controls)))

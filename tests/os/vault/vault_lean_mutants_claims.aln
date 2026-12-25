@@ -1,0 +1,345 @@
+;;; One production edit and one contradiction for each vault theorem that the first catalog does not reach.
+;;; The rows extend tests/os/vault/vault_lean_mutants_test.aln. A ground witness needs no instance: its frozen statement is
+;;; evaluated as it stands over the definitions extracted from the edited source.
+(module vault_lean_mutants_claims
+  (import lean_mutant_gate :as g)
+  (export v1-rows v2-rows pq-rows ext-rows sm-rows v2sm-rows
+          obligation-rows witness-core-rows witness-lease-rows cert-rows)
+
+  ;; Agent reveal, mode pin, TOTP step and the boot fences of the blind network and application sinks.
+  (def v1-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_reveal_ok~agent" "V1_agent_zero_reveal_and_crud" (cat "(fx= caller-dom 19)\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") (cat "(fx>= caller-dom 13)\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") "h.1 13 0 1 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000")
+      (vec "os_vlt_lease_live_ok~mode" "V7_respawn_rotation_and_mode_pin" (cat "(fx= lease-mode req-mode)\n"
+                "         (fx>= lease-mode 1) (fx<= lease-mode 5)\n"
+                "         (fx>= used-cnt 0)") (cat "(fx>= lease-mode 1) (fx<= lease-mode 5)\n"
+                "         (fx>= used-cnt 0)")
+           (cat "(h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 2 0 3 1000 5000 1 1 0 0 (by decide) (by decide)"
+                " (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide)).1"))
+      (vec "os_vlt_reveal_ok~totp" "V17_root8_totp_step_gate"
+           "(or (not (fx= cred-kind 10)) (fx= totp-interval-ok 1))" "(fx>= totp-interval-ok 0)"
+           "h 19 0 1 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000")
+      (vec "os_vlt_blind_net_ok~mode" "V19_blind_net_boot_respawn_expiry_fence"
+           "policy-ver live-policy-ver lease-mode 4" "policy-ver live-policy-ver lease-mode lease-mode"
+           "h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 4 0 3 1000 5000 1 1 0 0 1 1 1 1 0 0 1 1 1 1 1")
+      (vec "os_vlt_blind_app_ok~mode" "V20_blind_app_boot_respawn_expiry_fence"
+           "policy-ver live-policy-ver lease-mode 5" "policy-ver live-policy-ver lease-mode lease-mode"
+           "h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 5 0 3 1000 5000 1 1 0 0 6 6 2 2 0 1 1 1 1")))
+
+  ;; Order laws of the sync merge.
+  (def v2-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_v2_sync_merge_pick~reflexive" "V2_12_sync_merge_reflexive" "((fx>= a-dig b-dig) 1)"
+           "((fx> a-dig b-dig) 1)" "h 0 0 0 0 0 0")
+      (vec "os_vlt_v2_sync_merge_pick~antisymmetric" "V2_13_sync_merge_antisymmetric"
+           "((fx> a-op b-op) 1) ((fx< a-op b-op) 0)" "((fx>= a-op b-op) 1) ((fx< a-op b-op) 0)"
+           "h 0 0 0 1 0 0 0 0 0 0 0 0")
+      (vec "os_vlt_v2_sync_merge_pick~transitive" "V2_14_sync_merge_transitive"
+           "((fx> a-cnt b-cnt) 1) ((fx< a-cnt b-cnt) 0)" "((fx> a-cnt b-cnt) 1)"
+           "h 0 0 1 0 0 0 0 1 0 0 0 0 0 0 2 0 0 0")
+      (vec "os_vlt_v2_sync_merge_pick~total" "V2_15_sync_merge_total" "((fx> a-ms b-ms) 1)"
+           "((fx> a-ms (fx+ b-ms 1)) 1)" "h 1 0 0 0 0 0 0 1 0 0 0 0")))
+
+  ;; Genesis, key wrap and epoch steps, including the two migration steps and the finality trace.
+  (def pq-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_pq_genesis_ok~proof" "PQ1_genesis_witness" "(fx= genesis-pop-ok 1)" "(fx= genesis-pop-ok 0)" "h")
+      (vec "os_vlt_pq_genesis_ok~classical" "PQ1_genesis_rejects_classical" "(fx= pq-enforced 1)"
+           "(fx<= pq-enforced 1)" "h")
+      (vec "os_vlt_pq_wrap_ok~kem" "PQ2_hybrid_wrap_enforced" "(fx= mlkem-ct-len 1088)" "(fx>= mlkem-ct-len 0)"
+           "@h 7 1 0 32 1 1 0 12 48 1 1 1")
+      (vec "os_vlt_pq_wrap_ok~nonce" "PQ2_wrap_witness" "(fx= nonce-len 12)" "(fx= nonce-len 24)" "h")
+      (vec "os_vlt_pq_epoch_transition_ok~skip" "PQ4_forbids_mig0_to_mig2_and_mig1_repeat_and_bad_revoc"
+           "(and (fx= prev-pq 0) (fx= next-pq 0)" "(and (fx= prev-pq 0)" "h")
+      (vec "os_vlt_pq_quorum_finalize_ok~departing" "PQ6_forbids_departing_only_quorum"
+           "(fx>= continuing-voters-count 1)" "(fx>= continuing-voters-count 0)" "h")
+      (vec "os_vlt_pq_fork_rotate_ok~live" "PQ8_rotate_witness_and_reject" "(fx= old-sync-halted 1)"
+           "(fx= old-sync-halted 0)" "h")
+      (vec "os_vlt_pq_epoch_transition_ok~legacy" "PQ9a_mig1_normal_successor_is_mig2" "(if (fx= parent-had-pq 0)"
+           "(if (fx<= parent-had-pq 1)"
+           (cat "@h (.mk 1 5 0 1 0 0 0 0 0 0) (.mk 1 6 0 1 0 0 0 0 0 0) rfl rfl (.normal _ _ 0 0 rfl rfl (by"
+                " decide) (by decide +kernel) (by decide) (by decide))"))
+      (vec "os_vlt_pq_epoch_transition_ok~stall" "PQ9a_mig0_two_steps_is_mig2"
+           "(and (fx= next-pq 1) (fx= parent-keys-immutable-ok 1))" "(fx= parent-keys-immutable-ok 1)"
+           (cat "@h (.mk 1 4 0 0 0 0 0 0 0 0) (.mk 1 5 0 1 0 0 0 0 0 0) (.mk 1 6 0 1 0 0 0 0 0 0) (.normal _ _"
+                " 0 0 rfl rfl (by decide) (by decide +kernel) (by decide) (by decide))\n"
+                "      (.normal _ _ 0 0 rfl rfl (by decide) (by decide +kernel) (by decide) (by decide))"))
+      (vec "os_vlt_pq_genesis_ok~fork" "PQ9b_mig2_irreversible_inductive" "(fx= has-pq-keys 1)"
+           "(fx>= has-pq-keys 0)" (cat "@h (.mk 1 5 0 1 1 0 0 0 0 1) (.mk 2 0 0 0 1 0 0 0 0 0)\n"
+                "      (.step (.forkRotate _ _ (by decide) (by decide) (by decide +kernel) (by decide)) (.refl"
+                " _)) (by decide)"))
+      (vec "os_vlt_pq_epoch_transition_ok~closed" "PQ9c_non_vacuity_witness" "(fx= vault-uuid-match 1)"
+           "(fx= vault-uuid-match 0)" (cat "(match h with\n"
+                "    | .step (.normal _ _ _ _ _ _ _ g _ _) _ =>\n"
+                "      by simp (decide := true) [os_vault_pq_access_os_vlt_pq_epoch_transition_ok_typed] at g\n"
+                "    | .step (.forkRotate _ _ _ _ g _) _ =>\n"
+                "      by simp (decide := true) [os_vault_pq_access_os_vlt_pq_fork_rotate_ok_typed] at g : False)"))))
+
+  ;; Signing, credential creation and relay checks that the first catalog leaves to other theorems.
+  (def ext-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_ext_ssh_sign_ok~host" "EXT1_ssh_sign_full_invariants" "(fx= host-match 1)" "(fx>= host-match 0)"
+           "@h 18 1 1 4 1 0 1 16 1 1 18 7 32 1 1 1 1 1 1 1 1 0")
+      (vec "os_vlt_ext_ssh_sign_ok~agent" "EXT2_ssh_agent_dom13_never_signs" "(fx= caller-dom 18)"
+           "(fx>= caller-dom 13)" "@h 1 1 4 1 1 1 16 1 1 18 7 32 1 1 1 1 1 1 1 1 0")
+      (vec "os_vlt_ext_ssh_sign_ok~export" "EXT4_ssh_privkey_export_impossible" "(fx= export-privkey 0)"
+           "(fx>= export-privkey 0)" "@h 18 1 1 4 1 1 1 16 1 1 18 7 32 1 1 1 1 1 1 1 1")
+      (vec "os_vlt_ext_webauthn_create_ok~downgrade" "EXT7_webauthn_create_no_silent_uv_downgrade"
+           "(fx= emitted-flags 69)" "(fx>= emitted-flags 65)" "@h 19 0 0 1 2 1 1 16 1 1 1 1 1 1 1 1 1")
+      (vec "os_vlt_ext_webauthn_create_ok~browser" "EXT8_webauthn_create_uv1_forbids_browser_dom5"
+           (cat "(fx= uv-req 1)\n"
+                "                  (fx= caller-dom 19)") (cat "(fx= uv-req 1)\n"
+                "                  (fx>= caller-dom 5)") "@h 0 0 1 2 1 1 16 1 1 1 1 1 1 1 1 1 69")
+      (vec "os_vlt_ext_webauthn_create_ok~agent" "EXT9_webauthn_create_agent_always_denied" "(fx= is-agent 0)"
+           "(fx>= is-agent 0)" "@h 19 0 1 2 1 1 16 1 0 0 0 0 0 0 0 0 0 65")
+      (vec "os_vlt_ext_tls13_relay_ok~hybrid" "EXT12_tls13_relay_full_invariants" "(fx= pinned-hybrid 1)"
+           "(fx>= pinned-hybrid 0)" "@h 1 1 0 16 1 100")
+      (vec "os_vlt_ext_tls13_relay_ok~oversize" "EXT14_tls13_oversize_record_chunk_rejected" "(fx<= chunk-len 16384)"
+           "(fx<= chunk-len 16385)" "@h 1 1 1 16 100")))
+
+  ;; Receipt, publication and lease traces of more than one step.
+  (def sm-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_sm_receipt_consume_allow~epoch" "S1_receipt_consume_exact" "(fx= recip-ok 1) (fx= ep-ok 1)) 1 0)"
+           "(fx= recip-ok 1) (fx>= ep-ok 0)) 1 0)" "h 0 1 1 1 0")
+      (vec "os_vlt_sm_receipt_consume_next_used~reset" "S1_receipt_used_absorbing_trace" "((fx= used 1) 1)"
+           "((fx= used 1) tok-exists)" "h [0]")
+      (vec "os_vlt_sm_pub_next_state~custody" "S2_pub_bad_custody_cancels"
+           "(if (and (fx= custody-ok 1) (fx= root17-ok 1)) 2 3)" "(if (fx= root17-ok 1) 2 3)" "h 0 1")
+      (vec "os_vlt_sm_pub_next_state~reopen" "S2_pub_at_most_once_trace" "(fx= root17-ok 1)) 2 3)"
+           "(fx= root17-ok 1)) 1 3)" "h [(1, 1), (1, 1)]")
+      (vec "os_vlt_sm_lease_debit_used~leap" "S6_lease_multi_step_never_exceeds_max" (cat "(fx< used max-uses))\n"
+                "      (fx+ used 1)") (cat "(fx< used max-uses))\n"
+                "      (fx+ used 9)")
+           "(show 0 <= (9 : Int) /\\ (9 : Int) <= 1 from h 1 (by decide) 1 1 0 0 (by decide) (by decide) (by decide))")))
+
+  ;; Outbox and invariant preservation of the v2 state machine.
+  (def v2sm-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_v2_sm_next_ob~drop" "VS7_idempotent_cert_preserves_outbox" (cat "(fx+ ob 1))\n"
+                "      ((fx= op 4) 0)") (cat "(fx+ ob 1))\n"
+                "      ((fx= op 7) 0)")
+           "h (.mk 3 0 0 0 100 0 1 1 48 5 2 1 2) (by decide) (.mk 7 0 0 1 0) (by decide) rfl rfl rfl")
+      (vec "os_vlt_v2_sm_next_ob~flood" "VS8_well_formed_invariant_preservation" (cat "192))\n"
+                "       (fx+ ob 1))") (cat "192))\n"
+                "       (fx+ ob 33))")
+           (cat "h (s0 := .mk 3 1 0 0 100 0 1 1 48 5 2 1 0) (by decide) (oneStep (.mk 3 1 0 0 100 0 1 1 48 5 2"
+                " 1 0) (.mk 1 0 0 0 0) (by decide))"))))
+
+  ;; One fault for each exported obligation, stated apart from the safety theorem it cites.
+  (def obligation-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_reveal_ok~V1" "Obl_V1" (cat "(fx= caller-dom 19)\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") (cat "(or (fx= caller-dom 13) (fx= caller-dom 19))\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") "h.1 13 0 1 8 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000")
+      (vec "os_vlt_reveal_ok~V2" "Obl_V2" "(fx= cred-kind 8) (fx= cred-kind 10)"
+           "(fx= cred-kind 8) (fx>= cred-kind 9)" "h 19 0 1 9 0 1 1 18 7 16 1 1 1 1 1 1 1000 5000")
+      (vec "os_vlt_consent_admit_ok~V3" "Obl_V3" "(not (fx= agent-dom 5))" "(fx>= agent-dom 5)"
+           "h.1 5 1 0 3 1 8 1 1 60000 32 1 0 0")
+      (vec "os_vlt_lease_time_ok~V4" "Obl_V4" "(fx<= now-ms exp-ms)" "(fx< (fx+ now-ms 1) exp-ms)" "h.2.2.2.2 5000 5000")
+      (vec "os_vlt_lease_mint_ok~V5" "Obl_V5" "(fx<= chosen-uses policy-max-uses)" "(fx<= chosen-uses (fx+ policy-max-uses 1))"
+           "h 1 1 18 6 1 1 1 1 1 2 1000 5000 61000 1 900000 13 1 0 3 1 8 1 3 60000 2 60000 32 1 0 0")
+      (vec "os_vlt_lease_live_ok~V6" "Obl_V6" "(fx= lease-active 1)" "(fx>= used-cnt lease-active)"
+           (cat "(h 1 1 2 2 3 3 4 4 0 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 (by decide) (by decide)"
+                " (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).1"))
+      (vec "os_vlt_lease_live_ok~V7" "Obl_V7" (cat "(fx= lease-mode req-mode)\n"
+                "         (fx>= lease-mode 1) (fx<= lease-mode 5)\n"
+                "         (fx>= used-cnt 0)") (cat "(fx<= lease-mode req-mode)\n"
+                "         (fx>= lease-mode 1) (fx<= lease-mode 5)\n"
+                "         (fx>= used-cnt 0)")
+           (cat "(h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 2 0 3 1000 5000 1 1 0 0 (by decide) (by decide)"
+                " (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide)).1"))
+      (vec "os_vlt_blind_browser_ok~V8" "Obl_V8" "(fx= is-https 1)" "(fx= is-https 0)"
+           "h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 1 1 0 3 1000 5000 1 1 0 0 1 0 1 1 1 1 1 1 0 1 1 1 1 1 0 0 0 0")
+      (vec "os_vlt_blind_net_ok~V9" "Obl_V9" "(or (fx= tls-mode 1) (fx= tls-mode 2))" "(or (fx= tls-mode 1) (fx= tls-mode 3))"
+           "h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 4 4 0 3 1000 5000 1 1 0 0 3 1 1 1 0 0 1 1 1 1 1")
+      (vec "os_vlt_blind_app_ok~V10" "Obl_V10" "(not (fx= target-dom agent-dom))" "(fx= target-dom agent-dom)"
+           "h 1 1 2 2 3 3 4 4 1 13 13 5 5 10 10 1 1 5 5 0 3 1000 5000 1 1 0 0 13 13 2 2 0 1 1 1 1")
+      (vec "os_vlt_profile_matrix_ok~V11" "Obl_V11" "(fx= has-net-grant-vaultd 0)" "(fx= has-net-grant-vaultd 1)"
+           "h 5 1 1 0 1")
+      (vec "os_vlt_unlock_admit_ok~V12" "Obl_V12" "(fx>= now-ms backoff-until)" "(fx>= (fx+ now-ms 1) backoff-until)"
+           "h 499 500 1 16 1 0 0 0")
+      (vec "os_vlt_publish_commit_ok~V13" "Obl_V13" "(or (not (fx= lease-mode 3)) (fx= totp-step-eq 1))"
+           "(or (not (fx= lease-mode 3)) (fx= totp-step-eq 0))"
+           "h 1 1 1 2 2 3 3 1 1 0 0 0 1000 5000 13 13 5 5 6 6 10 10 1 1 4 4 5 5 2 2 7 7 3 3 0")
+      (vec "os_vlt_unlock_install_ok~V14" "Obl_V14" "(fx= attempt-unused 1)" "(fx= attempt-unused 0)"
+           "h 1 1 1 0 2 2 3 3 4 4 5 5 6 6 7 7 1 1 0 0 0")))
+
+  ;; Accepted and rejected inputs of the scalar, unlock, entry and reveal decisions.
+  (def witness-core-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_valid_id_p~R01_accept" "Witness_R01_accept" "(and (fx>= x 1) (fx<= x 4503599627370495))"
+           "(and (fx>= x 2) (fx<= x 4503599627370495))" "h")
+      (vec "os_vlt_valid_id_p~R01_max" "Witness_R01_max" "(and (fx>= x 1) (fx<= x 4503599627370495))"
+           "(and (fx>= x 1) (fx< x 4503599627370495))" "h")
+      (vec "os_vlt_valid_id_p~R01_reject" "Witness_R01_reject" "(and (fx>= x 1) (fx<= x 4503599627370495))"
+           "(and (fx>= x -1) (fx<= x 4503599627370495))" "h")
+      (vec "os_vlt_valid_ts_p~R02_accept" "Witness_R02_accept" "(and (fx>= x 0) (fx<= x 4503599627370495))"
+           "(and (fx> x 0) (fx<= x 4503599627370495))" "h")
+      (vec "os_vlt_valid_ts_p~R02_reject" "Witness_R02_reject" "(and (fx>= x 0) (fx<= x 4503599627370495))"
+           "(and (fx>= x -2) (fx<= x 4503599627370495))" "h")
+      (vec "os_vlt_flag_p~R03_accept" "Witness_R03_accept" "(or (fx= x 0) (fx= x 1))" "(fx= x 0)" "h")
+      (vec "os_vlt_flag_p~R03_reject" "Witness_R03_reject" "(or (fx= x 0) (fx= x 1))" "(or (fx= x 0) (fx= x 1) (fx= x 2))" "h")
+      (vec "os_vlt_lease_time_ok~R04_accept" "Witness_R04_accept" "(fx<= now-ms exp-ms)" "(fx>= now-ms exp-ms)" "h")
+      (vec "os_vlt_lease_time_ok~R04_reject_inf" "Witness_R04_reject_inf" (cat "(os-vlt-valid-id-p exp-ms)\n"
+                "         (fx<= now-ms exp-ms)") "(or (fx= exp-ms 0) (fx<= now-ms exp-ms))" "h")
+      (vec "os_vlt_lease_time_ok~R04_reject_exp" "Witness_R04_reject_exp" "(fx<= now-ms exp-ms)"
+           "(fx<= now-ms (fx+ exp-ms 2))" "h")
+      (vec "os_vlt_state_unlocked_ok~R05_accept" "Witness_R05_accept" (cat "(fx= vault-state 1)\n"
+                "         (os-vlt-valid-id-p lock-ep)") (cat "(fx= vault-state 2)\n"
+                "         (os-vlt-valid-id-p lock-ep)") "h")
+      (vec "os_vlt_state_unlocked_ok~R05_reject_lck" "Witness_R05_reject_lck" (cat "(fx= vault-state 1)\n"
+                "         (os-vlt-valid-id-p lock-ep)") (cat "(or (fx= vault-state 1) (fx= vault-state 3))\n"
+                "         (os-vlt-valid-id-p lock-ep)") "h")
+      (vec "os_vlt_state_unlocked_ok~R05_reject_fro" "Witness_R05_reject_fro" (cat "(fx= lock-ep live-lock-ep)\n"
+                "         (fx= qstate 0)\n"
+                "         (fx= framed-ro 0)") (cat "(fx= lock-ep live-lock-ep)\n"
+                "         (fx= qstate 0)\n"
+                "         (fx>= framed-ro 0)") "h")
+      (vec "os_vlt_unlock_admit_ok~R06_accept" "Witness_R06_accept" "(fx>= pass-len 1)" "(fx>= pass-len 17)" "h")
+      (vec "os_vlt_unlock_admit_ok~R06_reject_boff" "Witness_R06_reject_boff" "(fx>= now-ms backoff-until)"
+           "(fx<= now-ms backoff-until)" "h")
+      (vec "os_vlt_unlock_admit_ok~R06_reject_term" "Witness_R06_reject_term" "(fx< now-ms 4503599627370495)"
+           "(fx<= now-ms 4503599627370495)" "h")
+      (vec "os_vlt_entry_crud_ok~R07_accept_meta" "Witness_R07_accept_meta"
+           "(or (not (fx= op-bit 2)) (fx= meta-only-unchanged 1))" "(not (fx= op-bit 2))" "h")
+      (vec "os_vlt_entry_crud_ok~R07_accept_sens" "Witness_R07_accept_sens" "rcpt-op op-bit rcpt-action-match"
+           "rcpt-op 8 rcpt-action-match" "h")
+      (vec "os_vlt_entry_crud_ok~R07_reject_dom" "Witness_R07_reject_dom" (cat "(fx= caller-dom 19)\n"
+                "           (fx= caller-untrusted 0)\n"
+                "           (fx= unlocked-ok 1)\n"
+                "           (or (fx= op-bit 1)") (cat "(fx>= caller-dom 13)\n"
+                "           (fx= caller-untrusted 0)\n"
+                "           (fx= unlocked-ok 1)\n"
+                "           (or (fx= op-bit 1)") "h")
+      (vec "os_vlt_cat_kind_ok_p~R07_reject_osdl" "Witness_R07_reject_osdl" "(fx<= cred-kind 5) (fx= delegable 0)"
+           "(fx<= cred-kind 5) (fx= delegable 1)" "h")
+      (vec "os_vlt_action_receipt_ok~R07_reject_op" "Witness_R07_reject_op" "(fx= rcpt-op expected-op)"
+           "(fx>= rcpt-op expected-op)" "h")
+      (vec "os_vlt_action_receipt_ok~R07_reject_deny" "Witness_R07_reject_deny" (cat "(fx= rcpt-entry-match 1)\n"
+                "         (fx= rcpt-boot-eq 1)\n"
+                "         (fx= rcpt-lock-ep-eq 1)\n"
+                "         (fx= rcpt-disp-ep-eq 1)\n"
+                "         (fx= rcpt-decision 1)") (cat "(fx= rcpt-entry-match 1)\n"
+                "         (fx= rcpt-boot-eq 1)\n"
+                "         (fx= rcpt-lock-ep-eq 1)\n"
+                "         (fx= rcpt-disp-ep-eq 1)\n"
+                "         (fx>= rcpt-decision 1)") "h")
+      (vec "os_vlt_reveal_ok~R08_accept_site" "Witness_R08_accept_site" "(fx= cred-kind 8) (fx= cred-kind 10)"
+           "(fx= cred-kind 10)" "h")
+      (vec "os_vlt_reveal_ok~R08_accept_totp" "Witness_R08_accept_totp"
+           "(or (not (fx= cred-kind 10)) (fx= totp-interval-ok 1))" "(not (fx= cred-kind 10))" "h")
+      (vec "os_vlt_reveal_ok~R08_reject_agnt" "Witness_R08_reject_agnt" (cat "(fx= caller-dom 19)\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") (cat "(fx>= caller-dom 5)\n"
+                "         (fx= caller-untrusted 0)\n"
+                "         (fx= unlocked-ok 1)\n"
+                "         (os-vlt-flag-p totp-interval-ok)") "h")
+      (vec "os_vlt_reveal_ok~R08_reject_pk" "Witness_R08_reject_pk" "(fx= cred-kind 8) (fx= cred-kind 10)"
+           "(fx= cred-kind 8) (fx= cred-kind 9) (fx= cred-kind 10)" "h")
+      (vec "os_vlt_reveal_ok~R08_reject_os" "Witness_R08_reject_os" "(or (fx= cred-kind 5) (fx= cred-kind 6)"
+           "(or (fx<= cred-kind 5) (fx= cred-kind 6)" "h")
+      (vec "os_vlt_reveal_ok~R08_reject_xop" "Witness_R08_reject_xop" "rcpt-op 16 rcpt-action-match"
+           "rcpt-op rcpt-op rcpt-action-match" "h")))
+
+  ;; Accepted and rejected inputs of the consent, lease, sink, profile and commit decisions.
+  (def witness-lease-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_consent_admit_ok~R09_accept_form" "Witness_R09_accept_form"
+           "(and (fx= cat 3) (fx= cred-kind 8) (fx= auth-mode 1))"
+           "(and (fx= cat 3) (fx= cred-kind 8) (fx= auth-mode 0))" "h")
+      (vec "os_vlt_consent_admit_ok~R09_accept_pk" "Witness_R09_accept_pk" "(fx= auth-mode 2) (fx= req-uses 1)"
+           "(fx= auth-mode 2) (fx= req-uses 2)" "h")
+      (vec "os_vlt_consent_admit_ok~R09_reject_os" "Witness_R09_reject_os"
+           "(and (fx= cat 3) (fx= cred-kind 8) (fx= auth-mode 1))" "(fx= auth-mode 1)" "h")
+      (vec "os_vlt_consent_admit_ok~R09_reject_sink" "Witness_R09_reject_sink" "(not (fx= agent-dom 5))"
+           "(not (fx= agent-dom 4))" "h")
+      (vec "os_vlt_consent_admit_ok~R09_reject_pk2" "Witness_R09_reject_pk2" "(fx= auth-mode 2) (fx= req-uses 1)"
+           "(fx= auth-mode 2)" "h")
+      (vec "os_vlt_lease_mint_ok~R10_accept_once" "Witness_R10_accept_once" "(fx= chosen-uses 1)"
+           "(fx= chosen-uses 2)" "h")
+      (vec "os_vlt_lease_mint_ok~R10_accept_15m" "Witness_R10_accept_15m" "(fx<= chosen-uses 3)"
+           "(fx<= chosen-uses 2)" "h")
+      (vec "os_vlt_lease_mint_ok~R10_reject_deny" "Witness_R10_reject_deny" (cat "(fx= rcpt-target-kind 6)\n"
+                "         (fx= rcpt-action-match 1)\n"
+                "         (fx= rcpt-boot-eq 1)\n"
+                "         (fx= rcpt-lock-ep-eq 1)\n"
+                "         (fx= rcpt-disp-ep-eq 1)\n"
+                "         (fx= rcpt-decision 1)") (cat "(fx= rcpt-target-kind 6)\n"
+                "         (fx= rcpt-action-match 1)\n"
+                "         (fx= rcpt-boot-eq 1)\n"
+                "         (fx= rcpt-lock-ep-eq 1)\n"
+                "         (fx= rcpt-disp-ep-eq 1)\n"
+                "         (fx>= rcpt-decision 1)") "h")
+      (vec "os_vlt_lease_mint_ok~R10_reject_pk15" "Witness_R10_reject_pk15" "(not (fx= auth-mode 2))"
+           "(not (fx= auth-mode 0))" "h")
+      (vec "os_vlt_lease_mint_ok~R10_reject_pol" "Witness_R10_reject_pol" "(fx<= chosen-uses policy-max-uses)"
+           "(fx>= chosen-uses policy-max-uses)" "h")
+      (vec "os_vlt_lease_live_ok~R11_accept" "Witness_R11_accept" "(fx= lease-active 1)" "(fx= lease-active 0)" "h")
+      (vec "os_vlt_lease_live_ok~R11_reject_lck" "Witness_R11_reject_lck" (cat "(fx<= max-uses 8)\n"
+                "         (fx= desktop-state 1)\n"
+                "         (fx= vault-state 1)") (cat "(fx<= max-uses 8)\n"
+                "         (fx= desktop-state 1)\n"
+                "         (fx>= vault-state 1)") "h")
+      (vec "os_vlt_lease_live_ok~R11_reject_pep" "Witness_R11_reject_pep" (cat "(fx= policy-ep live-policy-ep)\n"
+                "         (fx= lease-active 1)") "(fx= lease-active 1)" "h")
+      (vec "os_vlt_blind_browser_ok~R12_accept_form" "Witness_R12_accept_form" "(fx= auth-mode 1) (fx= ctl-kind 1)"
+           "(fx= auth-mode 1) (fx= ctl-kind 2)" "h")
+      (vec "os_vlt_blind_browser_ok~R12_accept_pk" "Witness_R12_accept_pk" "(fx= rp-id-match 1)"
+           "(fx= rp-id-match 0)" "h")
+      (vec "os_vlt_blind_browser_ok~R12_reject_http" "Witness_R12_reject_http" "(fx= is-https 1)" "(or (fx= is-https 1) (fx= auth-mode 1))"
+           "h")
+      (vec "os_vlt_blind_browser_ok~R12_reject_ctl" "Witness_R12_reject_ctl" "(fx= auth-mode 1) (fx= ctl-kind 1)"
+           "(fx= auth-mode 1) (fx>= ctl-kind 1)" "h")
+      (vec "os_vlt_blind_net_ok~R13_accept" "Witness_R13_accept" "(fx= backend-allows-blind 1)"
+           "(fx= backend-allows-blind 0)" "h")
+      (vec "os_vlt_blind_net_ok~R13_reject_tls3" "Witness_R13_reject_tls3" "(or (fx= tls-mode 1) (fx= tls-mode 2))"
+           "(or (fx= tls-mode 1) (fx= tls-mode 2) (fx= tls-mode 3))" "h")
+      (vec "os_vlt_blind_net_ok~R13_reject_wasm" "Witness_R13_reject_wasm" "(fx= backend-allows-blind 1)"
+           "(fx>= backend-allows-blind 0)" "h")
+      (vec "os_vlt_blind_app_ok~R14_accept" "Witness_R14_accept" "(fx= target-sink-certified 1)"
+           "(fx= target-sink-certified 0)" "h")
+      (vec "os_vlt_blind_app_ok~R14_reject_self" "Witness_R14_reject_self" "(not (fx= target-dom agent-dom))"
+           "(fx>= target-dom agent-dom)" "h")
+      (vec "os_vlt_app_dom_p~R14_reject_u19" "Witness_R14_reject_u19" "(and (fx>= d 3) (fx<= d 13))"
+           "(and (fx>= d 3) (fx<= d 20))" "h")
+      (vec "os_vlt_os_cred_use_ok~R15_accept_wifi" "Witness_R15_accept_wifi" "(fx= caller-dom 43)"
+           "(fx= caller-dom 42)" "h")
+      (vec "os_vlt_os_cred_use_ok~R15_reject_wdrv" "Witness_R15_reject_wdrv" "(fx= caller-dom 43)"
+           "(or (fx= caller-dom 42) (fx= caller-dom 43))" "h")
+      (vec "os_vlt_os_cred_use_ok~R15_accept_ssh" "Witness_R15_accept_ssh" "rcpt-op 32 rcpt-action-match"
+           "rcpt-op 16 rcpt-action-match" "h")
+      (vec "os_vlt_profile_matrix_ok~R16_accept_wasm" "Witness_R16_accept_wasm"
+           "(fx= tpm-backed 0) (fx= wasm-disclosed 1)" "(fx= tpm-backed 0) (fx= wasm-disclosed 0)" "h")
+      (vec "os_vlt_profile_matrix_ok~R16_reject_net" "Witness_R16_reject_net" "(fx= has-net-grant-vaultd 0)"
+           "(or (fx= has-net-grant-vaultd 0) (fx= has-vault-mod 1))" "h")
+      (vec "os_vlt_publish_commit_ok~R17_accept" "Witness_R17_accept" "(fx= lease-revoked 0)" "(fx= lease-revoked 1)"
+           "h")
+      (vec "os_vlt_publish_commit_ok~R17_reject_totp" "Witness_R17_reject_totp"
+           "(or (not (fx= lease-mode 3)) (fx= totp-step-eq 1))" "(or (fx= lease-mode 3) (fx= totp-step-eq 1))" "h")
+      (vec "os_vlt_unlock_install_ok~R18_accept" "Witness_R18_accept" "(fx= img-digest-eq 1)" "(fx= img-digest-eq 0)"
+           "h")
+      (vec "os_vlt_unlock_install_ok~R18_reject_used" "Witness_R18_reject_used" "(fx= attempt-unused 1)"
+           "(or (fx= attempt-unused 1) (fx= vault-state 0))" "h")))
+
+  ;; Certified profile matrix.
+  (def cert-rows () -> (list g/Row)
+    (list
+      (vec "os_vlt_profile_matrix_ok~certified" "cert_all_profiles_admitted"
+           "(fx= tpm-backed 0) (fx= wasm-disclosed 1)" "(fx= tpm-backed 1) (fx= wasm-disclosed 1)" "h")
+      (vec "os_vlt_profile_matrix_ok~headless" "cert_headless_zero_vault" "(fx= has-vault-mod 0) (fx= tpm-backed 0)"
+           "(fx= tpm-backed 0)" "h"))))

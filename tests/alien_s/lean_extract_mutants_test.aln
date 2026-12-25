@@ -156,6 +156,9 @@
   (let ((v (voices "va_age_next_exact" nil (list (idle-control term)))))
     (make-Table name "idle_term: INVALID, a control term may only apply its claim" (car v) (cdr v))))
 
+;; A false equation that Lean accepts when a term switches the kernel off. No axiom gives it away: only a replay does.
+(def- forged-term () -> str "(by set_option debug.skipKernelTC true in decide +kernel : (0 : Int) = 1)")
+
 ;; A bad table: its name, the reason that its refusal must give, the proof and the module.
 (struct Table (name str) (reason str) (proof lx/Proof) (extract lx/Extract))
 
@@ -178,6 +181,8 @@
         (frames (list (vec "always" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 0\n  theorem x : True := trivial" "")) nil))
       (make-Table "sorry-term" "always term: INVALID, forbidden Lean text: sorry" (interlock flip "")
         (frames (list (vec "always" flip "(if (fx= got want) 1 0)" "1" "(sorry : (1 : Int) = 0)" "")) nil))
+      (make-Table "kernel-off" "always term: INVALID, forbidden Lean text: set_option" (interlock flip "")
+        (frames (list (vec "always" flip "(if (fx= got want) 1 0)" "1" (forged-term) "")) nil))
       (make-Table "counted-twice" "again: INVALID, same edited source as always" (interlock flip "")
         (frames (list all-verify (vec "again" flip "(if (fx= got want) 1 0)" "1" "h 0 0 0 1" "")) nil))
       ;; The same edit cut out wider, and with a comment.
@@ -256,6 +261,7 @@
           ;; Nothing in the table proves this edit harmless, and the kernel says its claim holds.
           (vec "equivalent_edit" ge percent "(if (fx>= p 1) (let"
                "decide_eq_true (@h 0 0 0 0 (-1) 0 (-5) false (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))" "clamp_b_min_eq")
+          (vec "forged_equivalent" ge percent "(if (fx>= p 1) (let" (forged-term) "clamp_b_min_eq")
           (vec "empty_term" ge percent "(if (fx>= p 1) (let" "" "clamp_b_min_eq")
           (vec "wrong_site" "adj_box_nonneg" "(if (fx> v 0) v 0)" "(if (fx> v 0) v -1)" "@h 0 true 0" "")
           (vec "spacing_only" "band_hi_exact" "(if (fx< y1 cy1) y1 cy1)" "(if  (fx< y1 cy1) y1 cy1)" "@h 2 1" "")
@@ -268,7 +274,8 @@
           (vec "false_control" size adj "(pos0 (fx- x pad))" "(@h 5 1 (by decide) (by decide) (by decide)).2.1 0" "" "intro x pad hx hp hs; decide")
           (vec "ignored_claim" ge percent "(if (fx>= p 1) (let" "(rfl : (1 : Int) = 1)" "clamp_b_min_eq" "exact h"))))
       (list (vec "shadow_clamp" "UNREFUTED" "still holds here") (vec "shadow_adj" "UNREFUTED" "still holds here")
-            (vec "equivalent_edit" "UNREFUTED" "still holds here") (vec "empty_term" "INVALID" "refutation failed for another reason")
+            (vec "equivalent_edit" "UNREFUTED" "still holds here")
+            (vec "forged_equivalent" "INVALID" "(kernel)") (vec "empty_term" "INVALID" "refutation failed for another reason")
             (vec "wrong_site" "INVALID" "but not in adj_box_nonneg") (vec "spacing_only" "NO-OP" "does not change the extraction")
             (vec "broken_source" "INVALID" "compile check failed") (vec "real_fault" "KILLED" "refuted")
             (vec "fault_as_control" "INVALID" "its control needs a term") (vec "open_premise" "INVALID" "refutation failed for another reason")

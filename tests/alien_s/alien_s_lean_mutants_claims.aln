@@ -1,0 +1,393 @@
+;;; One production edit and one concrete contradiction for each Alien-S claim that the first catalog does not reach.
+;;; The rows extend tests/alien_s/alien_s_lean_mutants_test.aln, whose gate instantiates the committed statement over the
+;;; re-extracted definitions and lets the kernel evaluate it. A length guard moved one byte down lets a short slice
+;;; through; moved one byte up, it hides the trap that a misaligned base must cause.
+(module alien_s_lean_mutants_claims
+  (import lean_mutant_gate :as g)
+  (export result-helpers hal-helpers fs-helpers hamt-rows pvec-rows num-rows hal-rows isr-rows fs-rows)
+
+  ;; Slices of any signed length or with an odd base, and Boolean views of claims that only assert an existing result.
+  (def result-helpers () -> str
+    (cat "def sized (n : Int) : Slice := { base := 0#64, len := sWord n, data := fun _ => 0 }\n"
+         "def skewed (n : Nat) : Slice := { base := 1#64, len := BitVec.ofNat 64 n, data := fun _ => 0 }\n"
+         "def okWith (p : Word -> Bool) : SRes Word Unit -> Bool\n  | .ok v _ => p v\n  | _ => false\n"
+         "theorem ok_check {f : SRes Word Unit} {P : Word -> Prop} [DecidablePred P] (h : Exists fun v => f = SRes.ok v () /\\ P v) :\n"
+         "    okWith (fun v => decide (P v)) f = true := match h with\n"
+         "  | .intro _ (.intro e p) => (congrArg (okWith _) e).trans (decide_eq_true p)\n"
+         "theorem ok_some {f : SRes Word Unit} (h : Exists fun v => f = SRes.ok v ()) : okWith (fun _ => true) f = true :=\n"
+         "  match h with | .intro _ e => congrArg (okWith _) e\n"))
+
+  ;; Devices whose replies change: a distributor that enables late, a two-frame redistributor walk and a version-2 disk.
+  (def hal-helpers () -> str
+    (cat "def flagOf {st : Type} : SRes (Flow Word (Prod Word Word)) st -> Option Word\n  | .ok (.next p) _ => some p.1\n"
+         "  | _ => none\n"
+         "def enabling (n : Nat) (_ : IoOp) : Prod IoReply Nat := (.word (if n < 10 then 16#64 else 18#64), n + 1)\n"
+         "def twoFrames (_ : Unit) (op : IoOp) : Prod IoReply Unit :=\n  match op with\n"
+         "  | .mmioLoad _ _ off => (.word (if off == 131080#64 then 16#64 else 0#64), ())\n  | _ => (.unit, ())\n"
+         "def modernDisk (_ : Unit) (op : IoOp) : Prod IoReply Unit :=\n  match op with\n"
+         "  | .mmioLoad _ _ off => (.word (if off == 0#64 then sWord 1953655158 else 2#64), ())\n  | _ => (.unit, ())\n"))
+
+  ;; A valid access record with one field replaced, a log frame, and a ring or snapshot-table header. An all-zero checksum
+  ;; table makes 4294967295 the valid checksum of every frame, so only the header check under test can reject it.
+  (def fs-helpers () -> str
+    (cat "def accessBut (k : Nat) (v : Int) : Slice := packWords 43 (fun i => if i = k then sWord v else\n"
+         "  sWord ([1, 0, 1, 7, 7, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 63, 4095, 63, 0, 3, 0, 0, 0, 0, 63, 63, 0, 0, 0,\n"
+         "  0, 0, 63, 3, 2, 1, 1, 100, 0].getD i 0))\n"
+         "def frame (ws : List Nat) : Slice := packWords 5 (fun i => BitVec.ofNat 64 (ws.getD i 0))\n"
+         "def ring (ws : List Nat) : Slice := packWords 16 (fun i => BitVec.ofNat 64 (ws.getD i 0))\n"))
+
+  ;; Byte equality and comparison: length, order and sign faults, and a read past the shorter operand.
+  (def hamt-rows () -> (list g/Row)
+    (list
+      (vec "rt_w1d_eq_bytes_raw~length" "eq_bytes_raw_len_mismatch" "(if (!= n (len b)) (return 0))"
+           "(if (< n (len b)) (return 0))"
+           "congrArg valueOf (h (bytes [1]) (bytes []) (by decide))")
+      (vec "rt_w1d_eq_bytes_raw~result" "eq_bytes_raw_never_traps" "(= (at a 0) (at b 0)) 1 0)"
+           "(= (at a 0) (at b 0)) 2 0)"
+           "ok_check (h (bytes [0]) (bytes [0]))")
+      (vec "rt_w1d_eq_bytes_raw~tail4" "eq_bytes_raw_refl" "(= (load-u32 a (- n 4))" "(= (load-u32 a 0)"
+           "congrArg valueOf (h (bytes [0,0,0,0,1]))")
+      (vec "rt_w1d_eq_bytes_raw~order" "eq_bytes_raw_symm" "(= (load-u16 a (- n 2))" "(<= (load-u16 a (- n 2))"
+           "congrArg valueOf (h (bytes [0,0,1]) (bytes [0,0,2]) (by decide) (by decide))")
+      (vec "rt_w1d_eq_bytes_raw~negative" "eq_bytes_raw_equal_negative_len_returns_one"
+           "(at b 0)) 1 0))) (return 1)" "(at b 0)) 1 0))) (return (if (< n 0) 0 1))"
+           "congrArg valueOf (h (sized (-1)) (sized (-1)) rfl (by decide))")
+      (vec "rt_w1d_cmp_bytes~limit" "cmp_bytes_never_traps" "(lim i64 (if (< la lb) la lb))"
+           "(lim i64 (if (< la lb) lb la))"
+           "ok_check (h (bytes []) (bytes [1]))")
+      (vec "rt_w1d_cmp_bytes~tie" "cmp_bytes_refl" "(if (> la lb) 1 0)" "(if (>= la lb) 1 0)"
+           "congrArg valueOf (h (bytes []))")
+      (vec "rt_w1d_cmp_bytes~shorter" "cmp_bytes_antisym" "(tie i64 (if (< la lb) -1" "(tie i64 (if (< la lb) 1"
+           "congrArg valueOf (h (bytes [1]) (bytes []) (by decide) (by decide))")
+      (vec "rt_w1d_cmp_bytes~longer" "cmp_bytes_prefix_tiebreak" "(if (> la lb) 1 0)" "(if (> la lb) 0 0)"
+           "congrArg valueOf (h (bytes [1]) (bytes []) (by decide) (by decide) (by decide))")
+      (vec "rt_w1d_cmp_bytes_loop_1~differ" "cmp_bytes_unsigned_high_bytes_80_lt_ff"
+           "(cb i64 (at b i))) (if (!= ca cb)" "(cb i64 (at b i))) (if (= ca cb)"
+           (cat "congrArg valueOf (h (bytes [128]) (bytes [255]) (by decide) (by decide) 0 (by decide) (by"
+                " decide) (by decide) (by decide))"))))
+
+  ;; Byte search: target range, clamped start, reported index and the end of the scan.
+  (def pvec-rows () -> (list g/Row)
+    (list
+      (vec "rt_w1d_find_byte_raw~target" "find_byte_raw_rejects_invalid_target" "(if (u> target 255) (return -1))"
+           "(if (u> target 255) (return 0))"
+           "congrArg valueOf (h (bytes []) 0#64 256#64 (by decide))")
+      (vec "rt_w1d_find_byte_raw~clamp" "find_byte_raw_clamps_negative_start" "(if (< start 0) 0 start)"
+           "(if (< start 0) 1 start)"
+           "congrArg valueOf (h (bytes [9]) (sWord (-1)) 9#64 (by decide))")
+      (vec "rt_w1d_find_byte_raw_loop_1~end" "find_byte_raw_never_traps"
+           "(while (< i n) (if (= (at bytes i) target)" "(while (<= i n) (if (= (at bytes i) target)"
+           "ok_some (h (bytes []) 0#64 0#64)")
+      (vec "rt_w1d_find_byte_raw_loop_1~index" "find_byte_raw_found_iff" "(return i)) (set! i (+ i 1))"
+           "(return (+ i 1))) (set! i (+ i 1))"
+           (cat "((h (bytes [9,9]) 0#64 9#64 1#64 (by decide) (by decide) (by decide)).mp rfl).2.2.2 0 (by"
+                " decide) (by decide)"))
+      (vec "rt_w1d_find_byte_raw~missing" "find_byte_raw_not_found_iff" "(set! i (+ i 1))) (return -1)"
+           "(set! i (+ i 1))) (return -2)"
+           (cat "congrArg valueOf ((h (bytes []) 0#64 9#64 (by decide) (by decide)).mpr (fun j _ hj => absurd"
+                " hj (Nat.not_lt_zero j)))"))))
+
+  ;; Decimal exponent scanning: bounds, marker, sign, saturation and the end of the scan.
+  (def num-rows () -> (list g/Row)
+    (list
+      (vec "rt_w1n_scan_dec_exp~bounds" "scan_dec_exp_oob_returns_zero" "(if (or (< i 0) (>= i n)) (return 0))"
+           "(if (or (< i 0) (> i n)) (return 0))"
+           "congrArg valueOf (h (bytes []) 0#64 (by decide))")
+      (vec "rt_w1n_scan_dec_exp~marker" "scan_dec_exp_non_e_returns_zero" "(!= ce 69)) (return 0))"
+           "(!= ce 69)) (return 1))"
+           "congrArg valueOf (h (bytes [0]) 0#64 (by decide) (by decide) (by decide))")
+      (vec "rt_w1n_scan_dec_exp~plus" "scan_dec_exp_eq_spec" "(if (= ce1 43)" "(if (= ce1 44)"
+           "congrArg valueOf (h (bytes [101,43,49]) 0#64)")
+      (vec "rt_w1n_scan_dec_exp_loop_0~end" "scan_dec_exp_never_traps" "(while (< i n)\n            (let* ((d i64"
+           "(while (<= i n)\n            (let* ((d i64"
+           "ok_some (h (bytes [101]) 0#64)")
+      (vec "rt_w1n_scan_dec_exp_loop_0~saturate" "scan_dec_exp_non_overflowing_bound"
+           "(if (u> d 9) (return (if (!= e_neg 0) (- 0 e_val) e_val)))\n              (if (<= e_val 100000000000000)"
+           "(if (u> d 9) (return (if (!= e_neg 0) (- 0 e_val) e_val)))\n              (if (<= e_val 1000000000000000)"
+           "congrArg valueOf (h (bytes [101,49,48,48,48,48,48,48,48,48,48,48,48,48,48,48,48,57]) 0#64).1")))
+
+  ;; Interrupt controller, VirtIO and CPU-interface leaves: length guards, alignment traps, readback and poll limits.
+  (def hal-rows () -> (list g/Row)
+    (list
+      (vec "hal_a64_gic_intid_allowed~range" "gic_intid_allowed_rejects_invalid_args"
+           "(>= intid 96) (< caller_slot 0)" "(>= intid 97) (< caller_slot 0)"
+           "congrArg valueOf (h (window 384 2) 2#64 96#64 (by decide))")
+      (vec "hal_a64_gic_intid_allowed~result" "gic_intid_allowed_total" "(if (= owner caller_slot) (return 1))"
+           "(if (= owner caller_slot) (return 2))"
+           "ok_check (h (window 384 2) 33686018#64 0#64)")
+      (vec "hal_a64_gic_intid_allowed~unowned" "gic_intid_allowed_rejects_negative_owner"
+           "(if (>= owner 2147483648) (return 0))" "(if (>= owner 4294967296) (return 0))"
+           "congrArg valueOf (h (window 384 255) 4294967295#64 0#64 (by decide) (by decide) (by decide) (by decide))")
+      (vec "hal_a64_gic_spi_enable~range" "gic_spi_enable_rejects_invalid_intid"
+           "(if (or (< intid 32) (>= intid 96)) (return -1))" "(if (or (< intid 32) (>= intid 97)) (return -1))"
+           "congrArg valueOf (h (window 4096 0) 96#64 (replies 0#64) idle (by decide))")
+      (vec "hal_a64_gic_spi_enable~short" "gic_spi_enable_rejects_short_slice" "(+ isenabler 4)) (return -1)"
+           "(+ isenabler 3)) (return -1)"
+           "congrArg valueOf (h (window 263 0) 32#64 (replies 0#64) idle (by decide) (by decide) (by decide))")
+      (vec "hal_a64_gic_spi_enable~aligned" "gic_spi_enable_traps_misaligned" "(+ isenabler 4)) (return -1)"
+           "(+ isenabler 5)) (return -1)"
+           (cat "congrArg valueOf (h (skewed 264) 32#64 (replies 0#64) idle (by decide) (by decide) (by"
+                " decide) (by decide))"))
+      (vec "hal_a64_gic_dist_enable~short" "gic_dist_enable_rejects_short_slice" "(if (< (len gicd) 4) (return -1))"
+           "(if (< (len gicd) 3) (return -1))"
+           "congrArg valueOf (h (window 3 0) (replies 0#64) idle (by decide))")
+      (vec "hal_a64_gic_dist_enable~aligned" "gic_dist_enable_traps_misaligned" "(if (< (len gicd) 4) (return -1))"
+           "(if (< (len gicd) 5) (return -1))"
+           "congrArg valueOf (h (skewed 4) (replies 0#64) idle (by decide) (by decide))")
+      (vec "hal_a64_gic_dist_enable_loop_0~latch" "gic_dist_enable_loop0_clear_immediate" "(set! ok1 1)"
+           "(set! ok1 2)"
+           "congrArg flagOf (h 0 (replies 0#64) (window 4 0) idle (by decide) (by decide) (by decide))")
+      (vec "hal_a64_gic_dist_enable_loop_0~bound" "gic_dist_enable_timeout_returns_neg2"
+           "(while (and (< s1 1000000) (= ok1 0))" "(while (and (< s1 3) (= ok1 0))"
+           (cat "match h (window 4 0) (replies 2147483648#64) idle (by decide) (by decide) (fun | () => by"
+                " decide) with\n"
+                "      | .intro _ (.intro polls (.intro hl (.intro _ e))) =>\n"
+                "        show _ = 1000003 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
+                " [eventsOf, idle, hl])"))
+      (vec "hal_a64_gic_dist_enable~groups" "gic_dist_enable_readback1_mismatch"
+           "(if (!= (bit-and v1 7) 0) (return -3))" "(if (!= (bit-and v1 7) 0) (return -2))"
+           "congrArg valueOf (h (window 4 0) (replies 1#64) idle (by decide) (by decide) (by decide) (by decide))")
+      (vec "hal_a64_gic_dist_enable~routing" "gic_dist_enable_readback2_mismatch"
+           "(!= (bit-and v2 7) 0)) (return -3))" "(!= (bit-and v2 7) 0)) (return -4))"
+           (cat "congrArg valueOf (h (window 4 0) (replies 0#64) idle (by decide) (by decide) (by decide) (by"
+                " decide) (by decide) (by decide))"))
+      (vec "hal_a64_gic_dist_enable~enabled" "gic_dist_enable_readback3_mismatch"
+           "(if (!= (bit-and v3 18) 18) (return -3))" "(if (!= (bit-and v3 18) 18) (return -4))"
+           (cat "congrArg valueOf (h (window 4 0) (replies 16#64) idle (by decide) (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide) (by decide))"))
+      (vec "hal_a64_gic_dist_enable~success" "gic_dist_enable_any_oracle_exact_trace"
+           "(fence-seq)\n              (return 0)" "(fence-seq)\n              (return 1)"
+           (cat "congrArg valueOf (h (window 4 0) enabling (IoEnv.mk 0 []) (by decide) (by decide) (by decide)"
+                " (by decide) (by decide) (by decide) (by decide) (by decide))"))
+      (vec "hal_a64_gic_redist_wake~short" "gic_redist_wake_rejects_short_slice"
+           "(if (< (len gicr) 131072) (return -1))" "(if (< (len gicr) 131071) (return -1))"
+           "congrArg valueOf (h (window 131071 0) 0#64 (replies 0#64) idle (by decide))")
+      (vec "hal_a64_gic_redist_wake~aligned" "gic_redist_wake_traps_misaligned"
+           "(if (< (len gicr) 131072) (return -1))" "(if (< (len gicr) 131073) (return -1))"
+           "congrArg valueOf (h (skewed 131072) 0#64 (replies 0#64) idle (by decide) (by decide))")
+      (vec "hal_a64_gic_redist_wake_loop_0~last" "gic_redist_wake_last_frame_not_found"
+           "(if (!= (bit-and typer_lo 16) 0) (return -4))" "(if (!= (bit-and typer_lo 16) 0) (return -2))"
+           (cat "congrArg valueOf (h (window 131072 0) 0#64 (replies 16#64) idle (by decide) (by decide) (by"
+                " decide) (by decide))"))
+      (vec "hal_a64_gic_redist_wake_loop_1~bound" "gic_redist_wake_asleep_timeout"
+           "(while (and (< spins 1000000) (= awake 0))" "(while (and (< spins 3) (= awake 0))"
+           (cat "match h (window 131072 0) 4#64 (replies 4#64) idle (by decide) (by decide) (by decide) (fun |"
+                " () => by decide) with\n"
+                "      | .intro _ (.intro polls (.intro hl (.intro _ e))) =>\n"
+                "        show _ = 1000005 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
+                " [eventsOf, idle, hl])"))
+      (vec "hal_a64_gic_redist_wake_loop_0~enabled" "gic_redist_wake_matching_frame_succeeds"
+           "(= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 0)"
+           "(= (bit-and (mmio-load-u32 gicr (+ frame 65792)) 1) 1)"
+           (cat "match h (window 131072 0) 0#64 [] (by decide) (by decide) with\n"
+                "      | .intro _ e => show _ = some 0#64 from congrArg valueOf e.1"))
+      (vec "hal_a64_gic_redist_wake_loop_0~stride" "gic_redist_wake_stride_walk_not_found" " 262144 131072)"
+           " 131072 262144)"
+           (cat "congrArg eventsOf (h (window 262144 0) 1#64 twoFrames idle (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide))"))
+      (vec "hal_a64_virtio_probe_slot~short" "virtio_probe_slot_rejects_short_slice"
+           "(if (< (len mmio) 16) (return -1))" "(if (< (len mmio) 15) (return -1))"
+           "congrArg valueOf (h (window 15 0) (replies 0#64) idle (by decide))")
+      (vec "hal_a64_virtio_probe_slot~aligned" "virtio_probe_slot_traps_misaligned"
+           "(if (< (len mmio) 16) (return -1))" "(if (< (len mmio) 17) (return -1))"
+           "congrArg valueOf (h (skewed 16) (replies 0#64) idle (by decide) (by decide))")
+      (vec "hal_a64_virtio_probe_slot~magic" "virtio_probe_slot_bad_magic" " 1953655158) (return 0))"
+           " 1953655158) (return 1))"
+           "congrArg valueOf (h (window 16 0) (replies 0#64) idle (by decide) (by decide) (by decide))")
+      (vec "hal_a64_virtio_probe_slot~device" "virtio_probe_slot_v2_match" "(return dev_id)" "(return 1)"
+           (cat "congrArg valueOf (h (window 16 0) modernDisk idle (by decide) (by decide) (by decide) (by"
+                " decide) (by decide))"))
+      (vec "hal_a64_virtio_reset_slot~short" "virtio_reset_slot_rejects_short_slice"
+           "(if (< (len mmio) 116) (return -1))" "(if (< (len mmio) 115) (return -1))"
+           "congrArg valueOf (h (window 115 0) (replies 0#64) idle (by decide))")
+      (vec "hal_a64_virtio_reset_slot~aligned" "virtio_reset_slot_traps_misaligned"
+           "(if (< (len mmio) 116) (return -1))" "(if (< (len mmio) 117) (return -1))"
+           "congrArg valueOf (h (skewed 116) (replies 0#64) idle (by decide) (by decide))")
+      (vec "hal_a64_virtio_reset_slot_loop_0~bound" "virtio_reset_slot_timeout" "(while (< spins 1000000)"
+           "(while (< spins 3)"
+           (cat "match h (window 116 0) (replies 1#64) idle (by decide) (by decide) (fun | () => by decide) with\n"
+                "      | .intro polls (.intro hl (.intro _ e)) =>\n"
+                "        show _ = 1000002 from (congrArg (fun r => (eventsOf r).length) e).trans (by simp"
+                " [eventsOf, idle, hl])"))
+      (vec "hal_a64_gic_eoi~mask" "gic_eoi_valid_exact_trace" "(bit-and intid 16777215)" "(bit-and intid 1023)"
+           "congrArg eventsOf (h 1024#64 (replies 0#64) idle (by decide) (by decide) (by decide))")
+      (vec "hal_a64_gic_cpu_init~readback" "gic_cpu_init_sre_readback_abort"
+           "(bit-and (a64-mrs ICC_SRE_EL1) 1) 0) (return -2))" "(bit-and (a64-mrs ICC_SRE_EL1) 1) 0) (return -1))"
+           "congrArg valueOf (h (replies 0#64) idle (by decide))")))
+
+  ;; Spinlock and counter fixture: length guards on both sides of the limit, held locks and acquired locks.
+  (def isr-rows () -> (list g/Row)
+    (list
+      (vec "isr_spin_trylock~grant" "isr_spin_trylock_acquires_when_free" "(return 1))\n      (return 0)" "(return 2))\n      (return 0)"
+           (cat "(show _ = some 1#64 from congrArg valueOf (And.left (h (window 8 0) (replies 0#64) idle (by decide) (by"
+                " decide) (by decide))))"))
+      (vec "isr_spin_unlock~result" "isr_spin_unlock_releases_and_reacquires" "lock 0 0)\n  (return 0)" "lock 0 0)\n  (return 2)"
+           (cat "(show _ = some 0#64 from congrArg valueOf (And.left (h (window 8 1) (replies 0#64) idle (by decide) (by"
+                " decide))))"))
+      (vec "isr_counter_inc~result" "isr_counter_inc_and_read_roundtrip" "(return (atomic-xadd-u64! ctr 0 delta))"
+           "(return (+ (atomic-xadd-u64! ctr 0 delta) 1))"
+           "(show _ = some 0#64 from congrArg valueOf (And.left (h (window 8 0) 5#64 (by decide) (by decide))))")
+      (vec "isr_spin_lock_wait~timeout" "isr_spin_lock_wait_timeout_when_held" "(set! spins (+ spins 1)))\n    (return 0)"
+           "(set! spins (+ spins 1)))\n    (return 2)"
+           (cat "congrArg valueOf (h (window 8 1) 1#64 (replies 0#64) idle (by decide) (by decide) (by decide)"
+                " (by decide))"))
+      (vec "isr_spin_trylock~short" "isr_spin_trylock_rejects_short"
+           "(def isr_spin_trylock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 8) (return -1))"
+           "(def isr_spin_trylock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 7) (return -1))"
+           "congrArg valueOf (h (window 7 0) (replies 0#64) idle (by decide))")
+      (vec "isr_spin_trylock~aligned" "isr_spin_trylock_traps_misaligned"
+           "(def isr_spin_trylock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 8) (return -1))"
+           "(def isr_spin_trylock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 9) (return -1))"
+           "congrArg valueOf (h (skewed 8) (replies 0#64) idle (by decide) (by decide))")
+      (vec "isr_spin_unlock~short" "isr_spin_unlock_rejects_short"
+           "(def isr_spin_unlock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 8) (return -1))"
+           "(def isr_spin_unlock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 7) (return -1))"
+           "congrArg valueOf (h (window 7 0) (replies 0#64) idle (by decide))")
+      (vec "isr_spin_unlock~aligned" "isr_spin_unlock_traps_misaligned"
+           "(def isr_spin_unlock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 8) (return -1))"
+           "(def isr_spin_unlock ((lock (slice u8 mut))) -> i64 (attrs isr)\n  (if (< (len lock) 9) (return -1))"
+           "congrArg valueOf (h (skewed 8) (replies 0#64) idle (by decide) (by decide))")
+      (vec "isr_counter_inc~short" "isr_counter_inc_rejects_short"
+           "(def isr_counter_inc ((ctr (slice u8 mut)) (delta i64)) -> i64 (attrs isr)\n  (if (< (len ctr) 8) (return -1))"
+           "(def isr_counter_inc ((ctr (slice u8 mut)) (delta i64)) -> i64 (attrs isr)\n  (if (< (len ctr) 7) (return -1))"
+           "congrArg valueOf (h (window 7 0) 5#64 (by decide))")
+      (vec "isr_counter_inc~aligned" "isr_counter_inc_traps_misaligned"
+           "(def isr_counter_inc ((ctr (slice u8 mut)) (delta i64)) -> i64 (attrs isr)\n  (if (< (len ctr) 8) (return -1))"
+           "(def isr_counter_inc ((ctr (slice u8 mut)) (delta i64)) -> i64 (attrs isr)\n  (if (< (len ctr) 9) (return -1))"
+           "congrArg valueOf (h (skewed 8) 5#64 (by decide) (by decide))")
+      (vec "isr_counter_read~short" "isr_counter_read_rejects_short"
+           "(def isr_counter_read ((ctr (slice u8))) -> i64 (attrs isr)\n  (if (< (len ctr) 8) (return -1))"
+           "(def isr_counter_read ((ctr (slice u8))) -> i64 (attrs isr)\n  (if (< (len ctr) 7) (return -1))"
+           "congrArg valueOf (h (window 7 0) (by decide))")
+      (vec "isr_counter_read~aligned" "isr_counter_read_traps_misaligned"
+           "(def isr_counter_read ((ctr (slice u8))) -> i64 (attrs isr)\n  (if (< (len ctr) 8) (return -1))"
+           "(def isr_counter_read ((ctr (slice u8))) -> i64 (attrs isr)\n  (if (< (len ctr) 9) (return -1))"
+           "congrArg valueOf (h (skewed 8) (by decide) (by decide))")
+      (vec "isr_spin_lock_wait~short" "isr_spin_lock_wait_rejects_short"
+           "(def isr_spin_lock_wait ((lock (slice u8 mut)) (max_spins i64)) -> i64 (attrs isr)\n  (if (< (len lock) 8) (return -1))"
+           "(def isr_spin_lock_wait ((lock (slice u8 mut)) (max_spins i64)) -> i64 (attrs isr)\n  (if (< (len lock) 7) (return -1))"
+           "congrArg valueOf (h (window 7 0) 1#64 (replies 0#64) idle (by decide))")
+      (vec "isr_spin_lock_wait_loop_0~result" "isr_spin_lock_wait_acquires_free" "(return 1)))\n      (set! spins"
+           "(return 2)))\n      (set! spins"
+           (cat "congrArg valueOf (h (window 8 0) 1#64 (replies 0#64) idle (by decide) (by decide) (by decide)"
+                " (by decide))"))
+      (vec "isr_spin_trylock~held" "isr_spin_trylock_mutual_exclusion" "(return 1))\n      (return 0)"
+           "(return 1))\n      (return 2)"
+           "congrArg valueOf (h (window 8 1) (replies 0#64) idle (by decide) (by decide) (by decide))")
+      (vec "isr_spin_trylock~free" "isr_spin_trylock_second_acquire_denied" "(if (= old 0)" "(if (= old 1)"
+           (cat "match h (window 8 0) (replies 0#64) idle (by decide) (by decide) (by decide) with\n"
+                "      | .intro _ (.intro _ e) => show _ = some 1#64 from congrArg valueOf e.1"))))
+
+  ;; AlienFS access, checksum, frame, log and snapshot leaves: one lost check for each rejected input.
+  (def fs-rows () -> (list g/Row)
+    (list
+      (vec "os_acc_fs_allowed_s2~short" "afs_s2_access_rejects_short" "(if (< (len f) 344) (return -1))"
+           "(if (< (len f) 343) (return -1))"
+           "congrArg valueOf (h (window 343 0) (by decide))")
+      (vec "os_acc_fs_allowed_s2~inactive" "afs_s2_access_denies_inactive"
+           "(bit-or (- (load-u64 f 0) 1) (load-u64 f 8))" "(load-u64 f 8)"
+           "congrArg valueOf (h (accessBut 0 2) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~ancestor" "afs_s2_access_denies_dead_anc" "(bit-or (- (load-u64 f 16) 1)"
+           "(bit-or 0"
+           "congrArg valueOf (h (accessBut 2 2) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~boot" "afs_s2_access_denies_boot_mismatch" "(bit-xor x (load-u64 f 32))"
+           "(bit-xor x x)"
+           "congrArg valueOf (h (accessBut 4 9) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~owner" "afs_s2_access_denies_owner_mismatch" "(bit-xor x (load-u64 f 48))"
+           "(bit-xor x x)"
+           "congrArg valueOf (h (accessBut 5 2) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~space" "afs_s2_access_denies_space_mismatch" "(bit-xor x (load-u64 f 112))"
+           "(bit-xor x x)"
+           "congrArg valueOf (h (accessBut 13 2) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~lease" "afs_s2_access_denies_expired_lease" "(u> (- now_ms 1) (- lease_exp 1))"
+           "(u> (- now_ms 1) lease_exp)"
+           "congrArg valueOf (h (accessBut 42 99) (by decide) (by decide) (by decide))")
+      (vec "os_acc_fs_allowed_s2~sealed" "afs_s2_access_positive_read_witness" "(- (load-u64 f 312) 1)"
+           "(- (load-u64 f 312) 2)"
+           "h")
+      (vec "os_acc_fs_allowed_s2~read" "afs_s2_access_denies_op_sink_sealed_witnesses"
+           "(bit-xor (bit-and (bit-and co (bit-and cs os)) 1) 1)" "0"
+           "h")
+      (vec "crc32c_tbl_init_s2~short" "afs_s2_crc_init_rejects_short" "(if (< (len tbl) 8192) (return -1))"
+           "(if (< (len tbl) 8192) (return -2))"
+           "congrArg valueOf (h (window 0 0) (by decide))")
+      (vec "crc32c_s2~table" "afs_s2_crc_rejects_short_tbl" "(if (or (< (len tbl) 8192) (< off 0) (< n 0)"
+           "(if (or (< off 0) (< n 0)"
+           "congrArg valueOf (h (window 0 0) (bytes []) 0#64 0#64 (by decide))")
+      (vec "crc32c_s2~length" "afs_s2_crc_rejects_neg_off_or_len" "(< off 0) (< n 0) (> off (len buf))"
+           "(< off 0) (> off (len buf))"
+           "congrArg valueOf (h (window 8192 0) (bytes []) 0#64 (sWord (-1)) (by decide))")
+      (vec "aoslog_frame_verify_s2~table" "afs_s2_frame_verify_rejects_short_or_neg"
+           "(if (or (< (len tbl) 8192) (< blen 32)" "(if (or (< blen 32)"
+           (cat "congrArg valueOf (h (frame [1105087123265,1,1,18446744069414584320,0]) (window 0 0) 0#64 0#64"
+                " (by decide))"))
+      (vec "aoslog_frame_verify_s2~magic" "afs_s2_frame_verify_rejects_bad_magic_or_ver"
+           "(!= (bit-and hdr0 1099511627775) 5575495489) (> rt 6)" "(> rt 6)"
+           (cat "congrArg valueOf (h (frame [1099511627776,1,1,18446744069414584320,0]) (window 8192 0) 0#64"
+                " 0#64 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide))"))
+      (vec "aoslog_frame_verify_s2~type" "afs_s2_frame_verify_rejects_bad_rt" "(> rt 6)" "(> rt 7)"
+           (cat "congrArg valueOf (h (frame [7702156889921,1,1,18446744069414584320,0]) (window 8192 0) 0#64"
+                " 0#64 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide))"))
+      (vec "aoslog_frame_verify_s2~flags" "afs_s2_frame_verify_rejects_bad_flags" "(> fl 3)" "(> fl 4)"
+           (cat "congrArg valueOf (h (frame [1127004993965889,1,1,18446744069414584320,0]) (window 8192 0)"
+                " 0#64 0#64 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by"
+                " decide) (by decide) (by decide))"))
+      (vec "aoslog_frame_verify_s2~sequence" "afs_s2_frame_verify_rejects_seq_sid_over_52bit"
+           "(!= (shr (bit-or seq sid) 52) 0)" "(!= (shr (bit-or seq sid) 53) 0)"
+           (cat "congrArg valueOf (h (frame [1105087123265,4503599627370496,1,18446744069414584320,0]) (window"
+                " 8192 0) 0#64 0#64 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)"
+                " (by decide) (by decide) (by decide))"))
+      (vec "aoslog_frame_verify_s2~payload" "afs_s2_frame_verify_rejects_plen_exceeds_max_pl"
+           "(> plen max_pl) (> plen (- (- blen off) 32))" "(> plen (- (- blen off) 32))"
+           (cat "congrArg valueOf (h (frame [1105087123265,1,1,4,4294967295]) (window 8192 0) 0#64 0#64 (by"
+                " decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)"
+                " (by decide))"))
+      (vec "hot_log_append_s2~short" "afs_s2_append_rejects_short_ring" "(if (or (< (len ring) 64) (< eoff 0)"
+           "(if (or (< eoff 0)"
+           "congrArg valueOf (h (window 0 0) (bytes [1]) 0#64 1#64 (by decide))")
+      (vec "hot_log_append_s2~power" "afs_s2_append_rejects_nonpow2_cap"
+           "(!= (bit-and cap (- cap 1)) 0)\n                 (u> used cap)" "(u> used cap)"
+           "congrArg valueOf (h (ring [0,12,0,65536,0]) (bytes [1]) 0#64 1#64 (by decide) (by decide))")
+      (vec "hot_log_append_s2~offset" "afs_s2_append_rejects_neg_eoff" "(< eoff 0) (<= elen 0)" "(<= elen 0)"
+           "congrArg valueOf (h (ring [0,8,0,65536,0]) (bytes [1]) (sWord (-1)) 1#64 (by decide) (by decide))")
+      (vec "hot_log_append_s2~empty" "afs_s2_append_rejects_nonpos_elen" "(<= elen 0)" "(< elen 0)"
+           "congrArg valueOf (h (ring [0,8,0,65536,0]) (bytes [1]) 0#64 0#64 (by decide) (by decide))")
+      (vec "hot_log_append_s2~minimum" "afs_s2_append_rejects_int64_min_elen" "(<= elen 0) (> eoff (len src))"
+           "(> eoff (len src))"
+           "congrArg valueOf (h (ring [0,8,0,65536,0]) (bytes [1]) 0#64 (by decide))")
+      (vec "hot_log_append_s2~ceiling" "afs_s2_append_rejects_seq_ceiling"
+           "(u>= (load-u64 ring 32) 4503599627370495)" "(u> (load-u64 ring 32) 4503599627370495)"
+           "congrArg valueOf (h (ring [0,8,0,65536,4503599627370495]) (bytes [1]) 0#64 1#64 (by decide) (by decide))")
+      (vec "hot_log_append_s2~count" "afs_s2_append_positive_witness" "(+ (load-u64 ring 32) 1)"
+           "(+ (load-u64 ring 32) 2)"
+           "h")
+      (vec "hot_log_read_4k_s2~short" "afs_s2_read_rejects_short"
+           "(if (or (< (len ring) 64) (< (len out) 8)) (return -1))" "(if (< (len out) 8) (return -1))"
+           "congrArg valueOf (h (window 0 0) (window 8 0) 0#64 0#64 (by decide))")
+      (vec "hot_log_read_4k_s2~header" "afs_s2_read_rejects_bad_header"
+           "(> cap (- (len ring) 64)) (u> used cap)) (return -1))" "(> cap (- (len ring) 64))) (return -1))"
+           "congrArg valueOf (h (ring [9,8,0,65536,0]) (window 8 0) 0#64 0#64 (by decide) (by decide) (by decide))")
+      (vec "hot_log_read_4k_s2~start" "afs_s2_read_rejects_neg_start_or_maxn" "(< (bit-or start maxn) 0)"
+           "(< maxn 0)"
+           (cat "congrArg valueOf (h (ring [1,8,0,65536,0]) (window 8 0) (sWord (-1)) 0#64 (by decide) (by"
+                " decide) (by decide))"))
+      (vec "hot_log_read_4k_s2_loop_2~digest" "afs_s2_read_nonzero_payload_and_digest_witness"
+           "(bit-xor h b) 1099511628211)" "(bit-xor h b) 1099511628213)"
+           "h")
+      (vec "cow_snapshot_pin_s2~short" "afs_s2_snap_pin_rejects_short_tbl" "(if (or (< (len tbl) 64) (< roff 0)"
+           "(if (or (< roff 0)"
+           "congrArg valueOf (h (window 0 0) (window 32 1) 0#64 0#64 (by decide))")
+      (vec "cow_snapshot_pin_s2~root" "afs_s2_snap_pin_rejects_zero_root_cid" "(field-get Cid32 r3 src roff))) 0)"
+           "(field-get Cid32 r3 src roff))) 1)"
+           (cat "congrArg valueOf (h (ring [0,1,1,1]) (window 32 0) 0#64 1#64 (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide) (by decide) (by decide))"))
+      (vec "cow_snapshot_pin_s2~stale" "afs_s2_snap_pin_rejects_stale_gen"
+           "(if (!= gen (load-u64 tbl 16)) (return -2))" "(if (!= gen (load-u64 tbl 16)) (return -1))"
+           (cat "congrArg valueOf (h (ring [0,1,1,1]) (window 32 1) 0#64 5#64 (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))"))
+      (vec "cow_snapshot_pin_s2~full" "afs_s2_snap_pin_rejects_quota_full" "(if (>= cnt maxs) (return -3))"
+           "(if (>= cnt maxs) (return -4))"
+           (cat "congrArg valueOf (h (ring [1,1,1,1]) (window 32 1) 0#64 1#64 (by decide) (by decide) (by"
+                " decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide))")))))

@@ -13,6 +13,7 @@
 ;;; declarations. Generated Lean and tracked sources are never edited.
 
 (module lean_mutant_gate
+  (import lean_replay :as lr)
   (import sh :as sh)
   (import str :as s)
   (import verify_mutants :as vm)
@@ -22,8 +23,8 @@
           ;; Stages and judgements that lean_extract_mutants reuses for proof files outside the extraction checker.
           Run make-Run Run-c Run-dir Run-status Run-detail Ctx make-Ctx Ctx-tmp Ctx-jobs Ctx-lean Result JobSpec
           case-id case-thm case-edit settle live? stage judge-ok judge-frozen judge-refuted judge-holds failed-in? first-bad-claim first-failure
-          start-runs control build-preludes lean-spec olean-spec tmp-env in-root print-runs tally outcome-text
-          control-source committed-control refute-source holds-source text-errors rebind-errors id-errors repeat-errors check-spec
+          start-runs control build-preludes lean-spec replay-spec replay-control write-proofs olean-spec tmp-env in-root print-runs tally outcome-text
+          control-source committed-control text-errors rebind-errors id-errors repeat-errors check-spec
           some-fuel confirm-fuel)
 
   ;; One extracted module: committed Lean file, frozen proof file, reviewed production sources, extraction arguments, and
@@ -75,8 +76,27 @@
   (def- run-target ((r Run)) -> Target (Case-target (Run-c r)))
   (def live? ((r Run)) -> bool (equal (Run-status r) ""))
   (def- ext-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-ext tg) ".lean"))
-  (def- proof-rel ((suite Suite) (tg Target)) -> str (cat (Suite-dir suite) "/" (Target-proof tg) ".lean"))
+  ;; Proof files of a target from the root, one for each module name, first last.
+  (def- proof-rels ((suite Suite) (mods (list str)) (acc (list str))) -> (list str)
+    (if (null mods) acc (proof-rels suite (cdr mods) (cons (cat (Suite-dir suite) "/" (car mods) ".lean") acc))))
   (def in-root ((ctx Ctx) (rel str)) -> str (sh/path-join (Ctx-root ctx) rel))
+  ;; Join proof files whose last one imports the earlier ones. An imported file cannot be compiled over a mutant that
+  ;; breaks it, so its text goes inline, where a frozen slice takes only the lemmas its theorem uses.
+  (def- join-proofs ((lines (list str)) (own (list str)) (imports (list str)) (body !strbuf)) -> str
+    (if (null lines) (cat (string-join (reverse imports) "") (strbuf-to-str body))
+      (let ((ln (car lines)))
+        (cond ((not (s/starts-with ln "import ")) (join-proofs (cdr lines) own imports (strbuf-push-str! body (cat ln "\n"))))
+              ((member (nth 1 (s/split-ws ln)) own) (join-proofs (cdr lines) own imports body))
+              (t (join-proofs (cdr lines) own (cons (cat ln "\n") imports) body))))))
+  (def- read-proofs ((ctx Ctx) (mods (list str)) (sb !strbuf)) -> str (!fs-ro !try)
+    (if (null mods) (strbuf-to-str sb)
+      (let ((rel (cat (Suite-dir (Ctx-suite ctx)) "/" (car mods) ".lean")))
+        (read-proofs ctx (cdr mods) (strbuf-push-str! sb (sh/read-file-or (in-root ctx rel) ""))))))
+
+  ;; Committed proof text of a target.
+  (def- proof-text ((ctx Ctx) (tg Target)) -> str (!fs-ro !try)
+    (let* ((mods (s/split-ws (Target-proof tg))) (txt (read-proofs ctx mods (strbuf-new 65536))))
+      (if (null (cdr mods)) txt (join-proofs (s/split-lines txt) mods nil (strbuf-new 65536)))))
   (def- brief ((res Result)) -> str (s/trunc (s/trim (cat (at res 2) (at res 3))) 700 "..."))
   (def settle ((r Run) (status str) (detail str)) -> Run (make-Run (Run-c r) (Run-dir r) status detail (Run-ms r)))
 
@@ -152,11 +172,16 @@
               ((and (fx= c 58) (fx= depth 0)) i)
               (t (top-colon txt (fx+ i 1) depth))))))
 
+  ;; Offset of the proof that follows a statement: `:= by`, or a term on the next line. -1 when there is none.
+  (def- proof-start ((proof str) (start i64)) -> i64
+    (let ((tactic (string-find proof ":= by" start)) (term (string-find proof ":=\n" start)))
+      (cond ((fx< tactic 0) term) ((fx< term 0) tactic) ((fx< term tactic) term) (t tactic))))
+
   ;; Closed proposition stated by theorem `thm`, or "" when the proof file does not declare it exactly once.
   (def- frozen-prop ((proof str) (thm str)) -> str
     (let* ((head (cat "\ntheorem " thm)) (i (string-find proof head 0)) (start (fx+ i (len head))))
       (if (or (fx< i 0) (not (member (byte proof start) (list 32 10))) (fx>= (string-find proof (cat head " ") (fx+ i 1)) 0)) ""
-        (let* ((stop (string-find proof ":= by" start)) (txt (sub proof start (if (fx< stop 0) start stop)))
+        (let* ((stop (proof-start proof start)) (txt (sub proof start (if (fx< stop 0) start stop)))
                (colon (top-colon txt 0 0)))
           (if (fx< colon 0) ""
             (let ((binders (s/trim (sub txt 0 colon))) (stmt (s/trim (sub txt (fx+ colon 1) (len txt)))))
@@ -225,88 +250,57 @@
   ;; Last step of a refutation: the instantiated conclusion evaluates to false.
   (def- final-step () -> str "\n  exact absurd k (by decide +kernel)")
 
+  ;; Module of the claim of a case: the context of its theorem and the claim, all of it committed text.
+  (def- claim-source ((c Case) (proof str) (head str)) -> str
+    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
+      (lr/publish (cat head context "\nend " ns "\n" (claim-mark) (claim-scope tg proof context) (claim-def proof thm) "end " ns "\n"))))
+  ;; Start of a module that imports the claim from `mod`, in the scope of the claim and with the helpers of the table.
+  (def- proof-opening ((c Case) (proof str) (mod str)) -> str
+    (let* ((tg (Case-target c)) (context (claim-context (proof-chunks proof (Target-ns tg)) (case-thm c))))
+      (cat "import " mod "\nnamespace " (Target-ns tg) "\n" (open-lines (s/split-lines context) nil)
+           "set_option linter.all false\n" (Target-helpers tg) "\n")))
+
   ;; Kernel obligation: the frozen claim is false once its definitions come from the mutated extraction. The case term
   ;; instantiates the claim; its premises must then evaluate to true and its conclusion to false. A control's term must
   ;; be an equation as written, so an undischarged premise cannot stand in for a claim that holds.
-  (def refute-source ((c Case) (proof str)) -> str
-    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
-      (cat context (claim-text tg proof thm context)
-           "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n  have k"
-           (if (equal (Case-expect c) "UNREFUTED") " : _ = _ := " " := ")
-           (Case-term c) "\n  repeat replace k := k (by decide)" (final-step) "\nend " ns
-           "\n#print axioms " ns ".frozen_claim_refuted\n")))
+  (def- refute-source ((c Case) (proof str) (mod str)) -> str
+    (cat (proof-opening c proof mod)
+         "theorem frozen_claim_refuted : _root_.Not FrozenClaim := by\n  intro h\n  delta FrozenClaim at h\n  have k"
+         (if (equal (Case-expect c) "UNREFUTED") " : _ = _ := " " := ")
+         (Case-term c) "\n  repeat replace k := k (by decide)" (final-step) "\nend " (Target-ns (Case-target c)) "\n"))
 
   ;; Certificate of an equivalent rewrite: the whole frozen claim holds over the edited definitions, and the case term
   ;; stops elaborating once `h` proves some unknown proposition of the same name. A term may still use the claim and then
   ;; discard it, so the proof of the whole claim is what counts.
-  (def holds-source ((c Case) (proof str)) -> str
-    (let* ((tg (Case-target c)) (ns (Target-ns tg)) (thm (case-thm c)) (context (claim-context (proof-chunks proof ns) thm)))
-      (cat context (claim-text tg proof thm context)
-           "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n  " (Case-holds c)
-           "\n\ntheorem term_uses_claim {FrozenClaim : Prop} (h : FrozenClaim) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
-           "\n  trivial\nend " ns "\n#print axioms " ns ".frozen_claim_holds\n#print axioms " ns ".term_uses_claim\n")))
+  (def- holds-source ((c Case) (proof str) (mod str)) -> str
+    (cat (proof-opening c proof mod)
+         "theorem frozen_claim_holds : FrozenClaim := by\n  delta FrozenClaim\n  " (Case-holds c)
+         "\n\ntheorem term_uses_claim {FrozenClaim : Prop} (h : FrozenClaim) : True := by\n  fail_if_success\n    have k : _ = _ := " (Case-term c)
+         "\n  trivial\nend " (Target-ns (Case-target c)) "\n"))
+
+  ;; Write one proof of a case with its audit, and its claim as `frozen` states it.
+  (def- put-proof ((c Case) (dir str) (head str) (name str) (frozen str) (text str) (goals (list lr/Goal))) -> bool (!fs !try)
+    (let ((file (cat dir "/" name ".lean")))
+      (and (sh/write-atomic (lr/claims-file file) (claim-source c frozen head) 420) (lr/write-checked file text goals nil))))
+  ;; Write the refutations and the certificate of a case below directory `dir`, each with its audit and with its claim in a
+  ;; module of its own. `head` holds the imports. The helpers of the table stand beside the proof, not beside the claim, so
+  ;; the kernel checks them again and none of them can change what the claim says.
+  (def write-proofs ((c Case) (proof str) (head str) (dir str)) -> bool (!fs !try)
+    (let* ((ns (Target-ns (Case-target c))) (claim (cat ns ".FrozenClaim")) (fuel (some-fuel proof))
+           (refuted (list (lr/make-Goal (cat ns ".frozen_claim_refuted") claim "refutes")))
+           (mod (lambda ((name str)) -> str (lr/claims-module (cat dir "/" name ".lean"))))
+           (holds (list (lr/make-Goal (cat ns ".frozen_claim_holds") claim "proves") (lr/make-Goal (cat ns ".term_uses_claim") claim "uses"))))
+      (and (put-proof c dir head "Refute" proof (refute-source c proof (funcall mod "Refute")) refuted)
+           (sh/mkdir-p (cat dir "/fuel")) (put-proof c (cat dir "/fuel") head "Fuel" fuel (refute-source c fuel (funcall mod "fuel/Fuel")) refuted)
+           (put-proof c dir head "Holds" proof (holds-source c proof (funcall mod "Holds")) holds))))
 
   ;; ---------------------------------------------------------------------------
   ;; Lean text of the case tables
   ;; ---------------------------------------------------------------------------
 
-  ;; Words that could reconfigure Lean, extend its syntax, run code, add axioms or leave the enclosing namespace.
-  (def- banned-words () -> (list str)
-    (s/split-ws
-      (cat "set_option axiom constant opaque unsafe partial implemented_by extern csimp attribute local scoped open end"
-           " namespace section export import universe variable include omit mutual prefix postfix binder_predicate by_elab"
-           " eval native native_decide bv_decide sorry sorryAx admit stop ofReduceBool ofReduceNat trustCompiler Lean")))
-  ;; Families of such words: `macro_rules`, `elab_rules`, `run_cmd`, `infixl`, `declare_syntax_cat` and so on.
-  (def- banned-starts () -> (list str)
-    (s/split-ws "macro elab syntax notation infix run_ declare_ builtin_ initialize simproc dsimproc register_"))
-
-  (def- word-byte? ((c i64)) -> bool
-    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (fx= c 39)))
-  (def- starts-any? ((w str) (heads (list str))) -> bool
-    (and (pairp heads) (or (s/starts-with w (car heads)) (starts-any? w (cdr heads)))))
-
-  ;; True iff bytes i and after are all decimal digits.
-  (def- digits? ((w str) (i i64)) -> bool
-    (or (fx>= i (len w)) (and (fx>= (byte w i) 48) (fx<= (byte w i) 57) (digits? w (fx+ i 1)))))
-
-  ;; True iff `w` is banned, or is a literal that could hide a banned word: Lean reads `1axiom` as `1` and `axiom`.
-  (def- banned? ((w str)) -> bool
-    (or (pairp (member w (banned-words))) (starts-any? w (banned-starts)) (s/starts-with w "'")
-        (and (starts-any? w (s/split-ws "0 1 2 3 4 5 6 7 8 9")) (not (digits? w 0)))))
-
-  ;; Byte of `txt` at i, or 0 past its end.
-  (def- byte-or ((txt str) (i i64)) -> i64 (if (fx< i (len txt)) (byte txt i) 0))
-
-  ;; Symbol at i that starts a command, attribute, comment, string, quotation or non-ASCII name, or "". Only a digit may
-  ;; follow `#`, as in `0#64`.
-  (def- banned-symbol ((txt str) (i i64)) -> str
-    (let ((c (byte txt i)) (d (byte-or txt (fx+ i 1))))
-      (cond ((and (fx= c 35) (not (and (fx>= d 48) (fx<= d 57)))) "#")
-            ((and (fx= c 64) (fx= d 91)) "@[")
-            ((and (fx= c 45) (fx= d 45)) "--")
-            ((and (fx= c 47) (fx= d 45)) "/-")
-            ((member c (list 34 96)) "a quote")
-            ((or (fx> c 126) (and (fx< c 32) (not (fx= c 10)))) "a non-printable or non-ASCII byte")
-            (t ""))))
-
-  ;; First banned word or symbol of `txt`; `start` is where the current word began.
-  (def- banned-text ((txt str) (i i64) (start i64)) -> str
-    (let ((in-text (fx< i (len txt))))
-      (if (and in-text (word-byte? (byte txt i))) (banned-text txt (fx+ i 1) start)
-        (let ((w (sub txt start i)))
-          (cond ((banned? w) w)
-                ((not in-text) "")
-                (t (let ((sym (banned-symbol txt i))) (if (equal sym "") (banned-text txt (fx+ i 1) (fx+ i 1)) sym))))))))
-
-  ;; First unindented line that does not begin with one of `heads`, or "".
-  (def- stray-line ((lines (list str)) (heads (list str))) -> str
-    (cond ((null lines) "")
-          ((or (equal (car lines) "") (s/starts-with (car lines) " ") (starts-any? (car lines) heads)) (stray-line (cdr lines) heads))
-          (t (car lines))))
-
   ;; Prepend a complaint when `txt` holds banned text or a stray line.
   (def- lint-lean ((what str) (txt str) (lines (list str)) (heads (list str)) (acc (list str))) -> (list str)
-    (let ((bad (banned-text txt 0 0)) (line (stray-line lines heads)))
+    (let ((bad (lr/banned-text txt 0 0)) (line (lr/stray-line lines heads)))
       (cond ((not (equal bad "")) (cons (cat what ": INVALID, forbidden Lean text: " bad) acc))
             ((not (equal line "")) (cons (cat what ": INVALID, unindented Lean line: " line) acc))
             (t acc))))
@@ -316,7 +310,7 @@
 
   ;; End of the identifier that starts at byte i. A dot belongs to it only before another component: `f.{u}` ends after `f`.
   (def- ident-end ((w str) (i i64)) -> i64
-    (if (and (fx< i (len w)) (or (word-byte? (byte w i)) (and (fx= (byte w i) 46) (word-byte? (byte-or w (fx+ i 1))))))
+    (if (and (fx< i (len w)) (or (lr/word-byte? (byte w i)) (and (fx= (byte w i) 46) (lr/word-byte? (lr/byte-or w (fx+ i 1))))))
       (ident-end w (fx+ i 1)) i))
 
   ;; Last component of the name at the start of a word such as `Ext.f` or `f(x`, or "" when it starts with a symbol.
@@ -385,7 +379,7 @@
 
   ;; True iff every name in the list is a number, `mp` or `mpr`.
   (def- projections? ((names (list str))) -> bool
-    (or (null names) (and (or (member (car names) (list "mp" "mpr")) (and (fx> (len (car names)) 0) (digits? (car names) 0))) (projections? (cdr names)))))
+    (or (null names) (and (or (member (car names) (list "mp" "mpr")) (and (fx> (len (car names)) 0) (lr/digits? (car names) 0))) (projections? (cdr names)))))
   ;; True iff every text starts with projections of a conjunction or an equivalence, such as `2.1` or `mpr`. Another name,
   ;; as in `.trans`, could trade the conclusion of the claim for a different one.
   (def- projected? ((parts (list str))) -> bool
@@ -418,12 +412,17 @@
       (let ((txt (Target-helpers (car tgs))))
         (helper-errors (cdr tgs)
           (lint-lean (cat (Target-tag (car tgs)) " helpers") txt (s/split-lines txt) (list "def " "theorem " "instance ") acc)))))
-  (def- term-errors ((cs (list Case)) (acc (list str))) -> (list str)
+  ;; Complaint about a term or proof with anything but proof steps and the names of committed text or helpers.
+  (def- step-errors ((what str) (txt str) (known (map str bool)) (acc (list str))) -> (list str)
+    (let ((bad (if (equal (s/trim txt) "") "" (lr/tactics-error (cat "  " txt) known))))
+      (if (equal bad "") acc (cons (cat what ": INVALID, no proof step: " bad) acc))))
+  (def- term-errors ((cs (list Case)) (known (map str bool)) (acc (list str))) -> (list str)
     (if (null cs) (reverse acc)
       (let* ((c (car cs)) (term (Case-term c)) (holds (Case-holds c)))
-        (term-errors (cdr cs)
+        (term-errors (cdr cs) known
+          (step-errors (cat (case-id c) " proof") holds known (step-errors (cat (case-id c) " term") term known
           (lint-lean (cat (case-id c) " proof") holds (cdr (s/split-lines (cat holds "\n"))) nil
-            (lint-lean (cat (case-id c) " term") term (cdr (s/split-lines (cat term "\n"))) nil (evidence-errors c acc)))))))
+            (lint-lean (cat (case-id c) " term") term (cdr (s/split-lines (cat term "\n"))) nil (evidence-errors c acc)))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; Identifiers and repeated edits
@@ -497,7 +496,7 @@
                      (olean-spec ctx (case-id (Run-c r)) pre (funcall dir r) src (cat (sub src 0 (fx- (len src) 5)) ".olean"))))
                  (lambda ((r Run) (res Result)) -> Run (judge-ok "sealed extraction" r res)))))
       (stage ctx r1
-        (lambda ((r Run)) -> JobSpec (lean-spec ctx (case-id (Run-c r)) (cat (funcall dir r) ":" (funcall path r)) (list (cat (Run-dir r) "/olean/Fuel.lean"))))
+        (lambda ((r Run)) -> JobSpec (replay-spec ctx (case-id (Run-c r)) (cat (funcall dir r) ":" (funcall path r)) (cat (Run-dir r) "/olean/fuel/Fuel.lean")))
         (lambda ((r Run) (res Result)) -> Run (judge-sealed r res)))))
 
   ;; ---------------------------------------------------------------------------
@@ -560,7 +559,14 @@
 
   ;; Single-threaded warnings-as-errors Lean run with module search path `path`.
   (def lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> JobSpec
-    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-DwarningAsError=true") args) (list (cons "LEAN_PATH" path) (tmp-env ctx)) nil 300))
+    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-M" "12000" "-DwarningAsError=true") args) (list (cons "LEAN_PATH" path) (tmp-env ctx)) nil 300))
+
+  ;; Compile a file of `write-proofs` and let the kernel replay it in a second Lean process, which reports the axioms.
+  (def replay-spec ((ctx Ctx) (id str) (path str) (file str)) -> JobSpec
+    (vec id (lr/replay-file (Ctx-lean ctx) (list "--threads=1") file) (list (cons "LEAN_PATH" path) (tmp-env ctx)) nil 300))
+  ;; nil when that replay refuses forged proofs which Lean itself accepts.
+  (def replay-control ((ctx Ctx)) -> (? str) (!io !fs !exec !try)
+    (let ((e (lr/self-test (Ctx-lean ctx) (Ctx-tmp ctx)))) (if (equal e "") nil e)))
 
   ;; Compile module file `src` from source root `dir` to `out`.
   (def olean-spec ((ctx Ctx) (id str) (path str) (dir str) (src str) (out str)) -> JobSpec
@@ -595,7 +601,7 @@
   (def- prepare ((ctx Ctx) (r Run)) -> Run (!fs !try)
     (let* ((suite (Ctx-suite ctx)) (c (Run-c r)) (tg (Case-target c)) (ed (case-edit c)) (dir (Run-dir r))
            (src (sh/path-join dir (vm/MutantEdit-file ed))) (ext (ext-rel suite tg)) (work (sh/path-join dir "olean"))
-           (proof (sh/read-file-or (in-root ctx (proof-rel suite tg)) "")))
+           (proof (proof-text ctx tg)))
       (bind ((ok bool) (body str)) (vm/replace-unique (sh/read-file-or src "") (vm/MutantEdit-needle ed) (vm/MutantEdit-repl ed))
         (cond ((not ok) (settle r "INVALID" "edit does not match exactly one occurrence"))
               ((equal (frozen-prop proof (case-thm c)) "") (settle r "INVALID" (cat "no frozen statement: " (case-thm c))))
@@ -604,9 +610,7 @@
                          (sh/mkdir-p work)
                          (sh/write-atomic (sh/path-join work "Frozen.lean")
                            (control-source tg proof (case-thm c)) 420)
-                         (sh/write-atomic (sh/path-join work "Refute.lean") (refute-source c proof) 420)
-                         (sh/write-atomic (sh/path-join work "Fuel.lean") (refute-source c (some-fuel proof)) 420)
-                         (sh/write-atomic (sh/path-join work "Holds.lean") (holds-source c proof) 420)))
+                         (write-proofs c proof "" work)))
                (settle r "INVALID" "snapshot write failed"))
               (t r)))))
 
@@ -655,7 +659,7 @@
   ;; True iff Lean stopped for a reason that says nothing about the statement: a resource limit or an unresolved name.
   (def- poisoned? ((out str) (marks (list str))) -> bool (and (pairp marks) (or (s/contains out (car marks)) (poisoned? out (cdr marks)))))
   (def- poison () -> (list str)
-    (list "deterministic) timeout" "timed out" "heartbeats" "maximum recursion depth" "unknown identifier" "unknownidentifier" "unknown constant"))
+    (list "deterministic) timeout" "timed out" "heartbeats" "excessive memory" "out of memory" "maximum recursion depth" "unknown identifier" "unknownidentifier" "unknown constant"))
 
   ;; Words of a checker, compiler or extractor that failed instead of comparing.
   (def- breakdown () -> (list str) (append (list "compiler:" "unknown " "panic" "error:") (poison)))
@@ -791,10 +795,10 @@
                  (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Frozen.lean"))))
                  (lambda ((r Run) (res Result)) -> Run (judge-frozen r res))))
            (r5 (stage ctx r4
-                 (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Refute.lean"))))
+                 (lambda ((r Run)) -> JobSpec (replay-spec ctx (funcall id r) (funcall path r) (funcall work r "Refute.lean")))
                  (lambda ((r Run) (res Result)) -> Run (judge-refuted r res))))
            (r6 (stage ctx r5
-                 (lambda ((r Run)) -> JobSpec (lean-spec ctx (funcall id r) (funcall path r) (list (funcall work r "Holds.lean"))))
+                 (lambda ((r Run)) -> JobSpec (replay-spec ctx (funcall id r) (funcall path r) (funcall work r "Holds.lean")))
                  (lambda ((r Run) (res Result)) -> Run (judge-holds r res)))))
       (confirm-fuel ctx r6 (lambda ((r Run)) -> str (sh/path-join (Run-dir r) (ext-rel suite (run-target r))))
         (lambda ((_r Run)) -> str (sh/path-join (Ctx-tmp ctx) "olean")))))
@@ -856,6 +860,12 @@
           ((checked? (car results)) (control-checks (cdr specs) (cdr results)))
           (t (cat (str (at (car results) 0)) ": " (brief (car results))))))
 
+  ;; First target of each extracted module, since targets may share one.
+  (def- by-module ((tgs (list Target)) (seen (list str)) (acc (list Target))) -> (list Target)
+    (cond ((null tgs) (reverse acc))
+          ((member (Target-ext (car tgs)) seen) (by-module (cdr tgs) seen acc))
+          (t (by-module (cdr tgs) (cons (Target-ext (car tgs)) seen) (cons (car tgs) acc)))))
+
   ;; Extraction, compile or proof control specs, one per target.
   (def- target-specs ((tgs (list Target)) (spec (fn (Target) JobSpec)) (acc (list JobSpec))) -> (list JobSpec)
     (if (null tgs) (reverse acc) (target-specs (cdr tgs) spec (cons (funcall spec (car tgs)) acc))))
@@ -871,7 +881,7 @@
     (if (null cs) (reverse acc)
       (let* ((c (car cs)) (tg (Case-target c)) (thm (case-thm c)) (key (cat (Target-tag tg) "." thm))
              (dir (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag tg)))) (file (cat dir "/" thm ".lean"))
-             (proof (sh/read-file-or (in-root ctx (proof-rel (Ctx-suite ctx) tg)) "")))
+             (proof (proof-text ctx tg)))
         (if (has seen key) (claim-specs ctx (cdr cs) seen acc)
           (let ((_w (sh/write-atomic file (control-source tg proof thm) 420)))
             (claim-specs ctx (cdr cs) (put seen key t)
@@ -944,8 +954,27 @@
         (t (let ((why (or (control ctx sjobs) (control-claims ctx (sealed-claim-specs ctx cs sdirs (make-map) nil)))))
              (if why (cat "clean control depends on exhausted fuel (failed on sealed extraction): " why) nil))))))
 
-  ;; Clean baseline: every checker passes, re-extraction is byte-identical, and each targeted proof slice proves the
-  ;; claim its refutations negate (including over isolated fuel-sealed clean extractions), with standard axioms only.
+  ;; The committed proofs of each target that has a case, as a whole. Their text may switch nothing off, the kernel checks
+  ;; every declaration again, and no theorem may rest on anything but the standard axioms, also one that no case selects.
+  (def- control-proofs ((ctx Ctx) (tgs (list Target)) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (if (null tgs) nil
+      (let* ((tg (car tgs)) (names (thms-of tg cs nil)) (dir (sh/path-join (Ctx-tmp ctx) (cat "clean/" (Target-tag tg)))) (file (cat dir "/proof/Proof.lean"))
+             (e (cond ((null names) "") ((sh/mkdir-p (cat dir "/proof")) (lr/write-proof file (proof-text ctx tg) names)) (t "no folder for the proofs"))))
+        (cond ((not (equal e "")) (cat "proofs of " (Target-tag tg) ": " e))
+              ((null names) (control-proofs ctx (cdr tgs) cs))
+              (t (or (control-claims ctx (list (cons (string-join names " ")
+                       (vec (cat "proofs of " (Target-tag tg)) (lr/replay-file (Ctx-lean ctx) (list "--threads=1") file)
+                            (list (cons "LEAN_PATH" (cat dir ":" (sh/path-join (Ctx-tmp ctx) "olean"))) (tmp-env ctx)) nil 900))))
+                     (control-proofs ctx (cdr tgs) cs)))))))
+  ;; Full names of the theorems of `tg` that the cases name.
+  (def- thms-of ((tg Target) (cs (list Case)) (acc (list str))) -> (list str)
+    (if (null cs) acc
+      (let ((n (cat (Target-ns tg) "." (case-thm (car cs)))))
+        (thms-of tg (cdr cs) (if (and (equal (Target-tag (Case-target (car cs))) (Target-tag tg)) (not (member n acc))) (cons n acc) acc)))))
+
+  ;; Clean baseline: every checker passes, re-extraction is byte-identical, every committed proof holds on the standard
+  ;; axioms, and each targeted proof slice proves the claim its refutations negate (including over isolated fuel-sealed
+  ;; clean extractions), with standard axioms only.
   (def- clean-control ((ctx Ctx) (cs (list Case))) -> (? str) (!io !fs !fs-ro !exec !actors !try)
     (let* ((suite (Ctx-suite ctx)) (tgs (Suite-targets suite)) (pre (sh/path-join (Ctx-tmp ctx) "olean"))
            (base (sh/path-join (Ctx-tmp ctx) "base"))
@@ -957,12 +986,14 @@
       (or (if (make-clean-dirs ctx tgs) nil "control directories failed")
           (let ((specs (source-specs ctx (all-sources tgs nil) nil)))
             (control-checks specs (sh/run-parallel (Ctx-jobs ctx) specs)))
-          (control ctx (target-specs tgs extract nil))
+          (control ctx (target-specs (by-module tgs nil nil) extract nil))
           (clean-drift ctx tgs)
           (build-preludes ctx (Suite-preludes suite))
           (control ctx (target-specs tgs compile nil))
           (control-claims ctx (claim-specs ctx cs (make-map) nil))
-          (sealed-clean-control ctx tgs cs))))
+          (control-proofs ctx tgs cs)
+          (sealed-clean-control ctx tgs cs)
+          (replay-control ctx))))
 
   ;; ---------------------------------------------------------------------------
   ;; Report
@@ -973,6 +1004,12 @@
     (cond ((null rs) (reverse acc))
           ((equal (Target-tag (run-target (car rs))) tag) (of-target (cdr rs) tag (cons (car rs) acc)))
           (t (of-target (cdr rs) tag acc))))
+
+  ;; Runs over one extracted module, whichever target's proofs they refute.
+  (def- of-module ((rs (list Run)) (ext str) (acc (list Run))) -> (list Run)
+    (cond ((null rs) (reverse acc))
+          ((equal (Target-ext (run-target (car rs))) ext) (of-module (cdr rs) ext (cons (car rs) acc)))
+          (t (of-module (cdr rs) ext acc))))
 
   ;; Count runs with a status, or with their required outcome when status is "expected".
   (def tally ((rs (list Run)) (status str) (n i64)) -> i64
@@ -1001,12 +1038,13 @@
   (def- report-targets ((tgs (list Target)) (muts (list Run)) (ctls (list Run)) (full bool) (bad i64)) -> i64 !io
     (if (null tgs) bad
       (let* ((tg (car tgs)) (ms (of-target muts (Target-tag tg) nil)) (cs (of-target ctls (Target-tag tg) nil))
-             (roots (m/reviewed-roots (Target-sources tg) nil)) (gap (uncovered roots (covered-roots ms (make-map)) nil))
+             (roots (m/reviewed-roots (Target-sources tg) nil))
+             (gap (uncovered roots (covered-roots (of-module muts (Target-ext tg) nil) (make-map)) nil))
              (held (tally cs "expected" 0))
              (ok (and (fx= (tally ms "KILLED" 0) (len ms)) (fx= held (len cs))
                       (or (not full) (and (null gap) (pairp ms) (pairp cs))))))
         (if (and full (pairp gap)) (print (cat "[FAIL] " (Target-ext tg) " roots without a killed mutant: " (string-join gap ", "))) nil)
-        (print (cat (if ok "[PASS] " "[FAIL] ") (Target-ext tg) ": " (outcome-text ms) " controls=" (str held) "/" (str (len cs))
+        (print (cat (if ok "[PASS] " "[FAIL] ") (Target-ext tg) " (" (Target-tag tg) "): " (outcome-text ms) " controls=" (str held) "/" (str (len cs))
                     " roots=" (str (fx- (len roots) (len gap))) "/" (str (len roots)) " child_ms=" (str (sum-ms cs (sum-ms ms 0)))))
         (report-targets (cdr tgs) muts ctls full (if ok bad (fx+ bad 1))))))
 
@@ -1114,18 +1152,26 @@
     (if (null tgs) n (count-roots (cdr tgs) (fx+ n (len (m/reviewed-roots (Target-sources (car tgs)) nil))))))
 
   ;; Unusable identifiers, repeated edits, and banned Lean text in the helpers of the targets or in the terms and proofs of
-  ;; the cases.
-  (def text-errors ((root str) (tgs (list Target)) (cs (list Case))) -> (list str) (!fs-ro !try)
-    (append (id-errors (case-ids cs nil) (make-map) nil) (append (repeat-errors root cs (make-map) nil) (helper-errors tgs (term-errors cs nil)))))
+  ;; the cases. `text` is the committed Lean text whose names these may use.
+  (def text-errors ((root str) (text str) (tgs (list Target)) (cs (list Case))) -> (list str) (!fs-ro !try)
+    (append (id-errors (case-ids cs nil) (make-map) nil) (append (repeat-errors root cs (make-map) nil) (helper-errors tgs (term-errors cs (lr/known-words (cat text "\n" (helper-texts tgs))) nil)))))
 
   ;; Problems found before anything runs: the case tables, then the source manifest.
   (def- static-errors ((root str) (suite Suite)) -> (list str) (!fs-ro !try)
-    (append (text-errors root (Suite-targets suite) (append (Suite-cases suite) (Suite-controls suite)))
+    (append (text-errors root (committed-text root suite (Suite-targets suite)) (Suite-targets suite)
+              (append (Suite-cases suite) (Suite-controls suite)))
       (append (target-rebinds root suite (Suite-targets suite) nil) (manifest-errors root suite (Suite-targets suite) nil))))
+  ;; Extractions and proof files of the targets.
+  (def- committed-text ((root str) (suite Suite) (tgs (list Target))) -> str (!fs-ro !try)
+    (if (null tgs) ""
+      (cat (string-join (read-rels root (cons (ext-rel suite (car tgs)) (proof-rels suite (s/split-ws (Target-proof (car tgs))) nil)) nil) "\n")
+           (committed-text root suite (cdr tgs)))))
+  (def- helper-texts ((tgs (list Target))) -> str
+    (if (null tgs) "" (cat (Target-helpers (car tgs)) "\n" (helper-texts (cdr tgs)))))
   ;; Helper names of each target that its extraction, proof file or preludes already declare.
   (def- target-rebinds ((root str) (suite Suite) (tgs (list Target)) (acc (list str))) -> (list str) (!fs-ro !try)
     (if (null tgs) acc
-      (let* ((tg (car tgs)) (rels (cons (ext-rel suite tg) (cons (proof-rel suite tg) (Suite-preludes suite)))))
+      (let* ((tg (car tgs)) (rels (cons (ext-rel suite tg) (proof-rels suite (s/split-ws (Target-proof tg)) (Suite-preludes suite)))))
         (target-rebinds root suite (cdr tgs) (append (rebind-errors (Target-tag tg) (Target-helpers tg) (read-rels root rels nil)) acc)))))
   ;; Texts of files named from the root.
   (def- read-rels ((root str) (rels (list str)) (acc (list str))) -> (list str) (!fs-ro !try)

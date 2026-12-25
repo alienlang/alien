@@ -1,7 +1,7 @@
 #!/usr/bin/env -S ./build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
-;;; tests/os/vault/vault_lean_mutants_test.aln -- Live semantic mutants of the six production modules behind the vault proofs.
-;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s tests/os/vault/vault_lean_mutants_test.aln [--lean FILE]
-;;;        [--jobs N] [--only ID,...] [--require-lean]
+;;; tests/os/vault/vault_lean_mutants_test.aln -- Live semantic mutants of the six production modules behind the
+;;; vault proofs. Usage: build/alien-run --lib-dir lib --lib-dir bench/verify --lib-dir tests/alien_s
+;;;        tests/os/vault/vault_lean_mutants_test.aln [--lean FILE] [--jobs N] [--only ID,...] [--require-lean]
 ;;; Every generated root and helper of OsVault{,V2,Pq,Ext,Sm,V2Sm}Extracted has at least one fault in its production
 ;;; `.aln` source. The gate (tests/alien_s/lean_mutant_gate.aln) counts a fault as killed only when the kernel refutes the
 ;;; committed theorem statement over the re-extracted definitions. Runs from tests/run_os_vault_access_test.aln.
@@ -10,6 +10,7 @@
 (import lean_mutant_gate :as g)
 (import lean_source_manifest :as m)
 (import str :as s)
+(import vault_lean_mutants_claims :as c)
 
 ;; Refutations evaluate closed range premises, so the opaque range predicate needs a decision procedure.
 (def- range-helpers () -> str
@@ -22,12 +23,15 @@
        "instance (a : V2Action) : Decidable (V2ActWf a) := by unfold V2ActWf; infer_instance\n"
        "theorem oneStep (s : V2State) (a : V2Action) (h : V2ActWf a) : V2Reachable s (v2Step s a) := .step a (.refl s) h\n"))
 
+;; Last entry of a non-empty list: the namespace of a target is the name of its last proof file.
+(def- last-word ((ws (list str))) -> str (if (null (cdr ws)) (car ws) (last-word (cdr ws))))
+
 ;; One vault module extracted from lib/os/<file>.aln. `roots` lists its exports and `private` its `def-` helpers; no
 ;; definition is left out. `siblings` names the other extractions of the same source, stale whenever it is edited.
 (def- vault-target ((tag str) (file str) (ext str) (proof str) (check-id str) (siblings (list (pair str str))) (args (list str))
                     (roots str) (private str) (helpers str)) -> g/Target !fs-ro
   (let ((src (mp/locate "." (cat "lib/os/" file ".aln"))))
-    (g/make-Target tag ext proof proof check-id siblings (cat "os_" file "_") "_typed" (list (m/make-Source src roots private nil))
+    (g/make-Target tag ext proof (last-word (s/split-ws proof)) check-id siblings (cat "os_" file "_") "_typed" (list (m/make-Source src roots private nil))
       (append (list "--file" src "--module" ext) (append args (list "--import-prelude" "--untyped"))) helpers)))
 
 ;; Exported decisions of the v1 kernel, which its extraction names explicitly.
@@ -37,11 +41,16 @@
        " os-vlt-lease-live-ok os-vlt-blind-browser-ok os-vlt-blind-net-ok os-vlt-blind-app-ok os-vlt-os-cred-use-ok"
        " os-vlt-profile-matrix-ok os-vlt-publish-commit-ok os-vlt-unlock-install-ok"))
 
-(def- v1 () -> g/Target !fs-ro
-  (vault-target "v1" "vault_access" "OsVaultExtracted" "OsVaultSafety" "os-vault"
+;; `proof` lists the proof files of one target: the ones it imports, then the file whose theorems are refuted.
+(def- v1-over ((tag str) (proof str) (helpers str)) -> g/Target !fs-ro
+  (vault-target tag "vault_access" "OsVaultExtracted" proof "os-vault"
     (list (cons "os-whole-system" "OsWholeSystemExtracted"))
     (list "--roots" (s/replace-all (v1-exports) " " ","))
-    (v1-exports) "os-vlt-app-dom-p os-vlt-cat-kind-ok-p os-vlt-action-receipt-ok" (range-helpers)))
+    (v1-exports) "os-vlt-app-dom-p os-vlt-cat-kind-ok-p os-vlt-action-receipt-ok" helpers))
+(def- v1 () -> g/Target !fs-ro (v1-over "v1" "OsVaultSafety" (range-helpers)))
+(def- obl () -> g/Target !fs-ro
+  (v1-over "obl" "OsVaultSafety OsVaultLockDag OsVaultObligations" (range-helpers)))
+(def- cert () -> g/Target !fs-ro (v1-over "cert" "AlienOsVaultCert" ""))
 (def- v2 () -> g/Target !fs-ro
   (vault-target "v2" "vault_v2_access" "OsVaultV2Extracted" "OsVaultV2Safety" "os-vault-v2" nil nil
     (cat "os-vlt-v2-import-ok os-vlt-v2-export-ok os-vlt-v2-restore-ok"
@@ -358,6 +367,12 @@
             "(if (fx= status 1)\n      1\n      0)")
   (append (layout-control (v2sm) "vault_v2_sm" "VS3_tombstone_floor_monotonic" "(fx>= new-floor floor-ms)"
             "(fx>= new-floor  floor-ms)")
+  (append (g/controls-of (obl) "lib/os/vault_access.aln" "SURVIVED"
+            (list (vec "os_vlt_valid_ts_p~equivalent" "Witness_R02_accept"
+                       "(and (fx>= x 0) (fx<= x 4503599627370495))" "(and (fx> x -1) (fx<= x 4503599627370495))" "h")))
+  (append (g/controls-of (cert) "lib/os/vault_access.aln" "SURVIVED"
+            (list (vec "os_vlt_profile_matrix_ok~equivalent" "cert_headless_zero_vault"
+                       "(fx= has-net-grant-vaultd 0)" "(fx< has-net-grant-vaultd 1)" "h")))
   (append (g/controls-of (v1) "lib/os/vault_access.aln" "SURVIVED"
             (list (vec "os_vlt_valid_id_p~equivalent" "V4_consent_and_allow_decision_required"
                        "(and (fx>= x 1) (fx<= x 4503599627370495))" "(and (fx> x 0) (fx<= x 4503599627370495))" "h.2.2.2.2 0 1")))
@@ -371,7 +386,7 @@
                             "      else n % 2305843009213693952) = n\n    split <;> omega\n  intro u l b r e hu hl hb hr he\n"
                             "  unfold os_vault_sm_os_vlt_sm_receipt_consume_allow_typed\n"
                             "  rw [w u hu, w l hl, w b hb, w r hr, w e he, w 0 (by decide), w 1 (by decide)]\n"
-                            "  by_cases c : u = 0 <;> simp [c, and_assoc]"))))))))))))
+                            "  by_cases c : u = 0 <;> simp [c, and_assoc]"))))))))))))))
 
 ;; The vault family and its reviewed faults.
 (def- vault-suite () -> g/Suite !fs-ro
@@ -379,13 +394,16 @@
     ;; `vault_sm.aln` also feeds the boot keystore extraction, which the checker selects with it.
     (list "bench/verify/vault" "bench/verify/AlienPrelude.lean" "bench/verify/verif_targets.aln" "lib/os/keystore.aln"
           "lib/os/boot_mods/boot_commit.aln" "bench/verify/os/typed_extract/OsBootKeystoreTypedExtracted.lean")
-    (vault-family) (list (v1) (v2) (pq) (ext) (sm) (v2sm))
-    (append (g/cases (v1) "lib/os/vault_access.aln" (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows))))
-    (append (g/cases (v2) "lib/os/vault_v2_access.aln" (append (v2-custody-rows) (v2-sync-rows)))
-    (append (g/cases (pq) "lib/os/vault_pq_access.aln" (append (pq-root-rows) (pq-constant-rows)))
-    (append (g/cases (ext) "lib/os/vault_mods/vault_ext_access.aln" (append (ext-root-rows) (ext-constant-rows)))
-    (append (g/cases (sm) "lib/os/vault_sm.aln" (sm-rows))
-            (g/cases (v2sm) "lib/os/vault_mods/vault_v2_sm.aln" (append (v2sm-auth-rows) (v2sm-pool-rows))))))))
+    (vault-family) (list (v1) (obl) (cert) (v2) (pq) (ext) (sm) (v2sm))
+    (append (g/cases (v1) "lib/os/vault_access.aln" (append (c/v1-rows) (append (v1-scalar-rows) (append (v1-owner-rows) (v1-use-rows)))))
+    (append (g/cases (obl) "lib/os/vault_access.aln"
+              (append (c/obligation-rows) (append (c/witness-core-rows) (c/witness-lease-rows))))
+    (append (g/cases (cert) "lib/os/vault_access.aln" (c/cert-rows))
+    (append (g/cases (v2) "lib/os/vault_v2_access.aln" (append (c/v2-rows) (append (v2-custody-rows) (v2-sync-rows))))
+    (append (g/cases (pq) "lib/os/vault_pq_access.aln" (append (c/pq-rows) (append (pq-root-rows) (pq-constant-rows))))
+    (append (g/cases (ext) "lib/os/vault_mods/vault_ext_access.aln" (append (c/ext-rows) (append (ext-root-rows) (ext-constant-rows))))
+    (append (g/cases (sm) "lib/os/vault_sm.aln" (append (c/sm-rows) (sm-rows)))
+            (g/cases (v2sm) "lib/os/vault_mods/vault_v2_sm.aln" (append (c/v2sm-rows) (append (v2sm-auth-rows) (v2sm-pool-rows)))))))))))
     (controls)))
 
 ;; CLI entry point.

@@ -161,7 +161,7 @@
     (let* ((mods (modules p ms nil)) (muts (all-cases mods nil nil)) (cs (append muts (all-cases mods t nil)))
            (raw (proof-text p)) (hit (targeted muts (make-map))) (support (support-names (Proof-support p) (make-map)))
            (files (cons (Proof-file p) (append (Proof-modules p) (append (preludes ms) (ext-files ms nil)))))
-           (texts (append (g/text-errors "." (list (target p (car ms))) cs) (g/rebind-errors "table" (Proof-helpers p) (read-texts files nil)))))
+           (texts (append (g/text-errors "." (string-join (cons raw (read-texts files nil)) "\n") (list (target p (car ms))) cs) (g/rebind-errors "table" (Proof-helpers p) (read-texts files nil)))))
       (bind ((ok bool) (public (map str bool)) (_n i64) (err str)) (vmg/collect-public-thms raw)
         (cond ((equal raw "") (cons (cat "missing proof text: " (Proof-file p)) texts))
               ((not ok) (cons err texts))
@@ -325,7 +325,8 @@
                                          (compile-job ctx (pre-dir ctx) (lean-file (clean-dir ctx m) m) (Extract-ext m) (ext-dir ctx))) nil)))
           (check-claims ctx (all-claims ctx p mods cs text nil) (list (compile-job ctx path lean (stem lean) (proof-dir ctx))))
           (check-claims ctx (list (committed-claim ctx p (car mods) cs text)) nil)
-          (sealed-clean-control ctx p mods cs text))))
+          (sealed-clean-control ctx p mods cs text)
+          (g/replay-control ctx))))
 
   ;; ---- Case stages ----
 
@@ -339,9 +340,7 @@
               (cond ((not ok) (g/settle r "INVALID" "edit does not match exactly one occurrence"))
                     ((and (sh/mkdir-p (cat dir "olean")) (sh/write-atomic (cat dir (sh/basename (vm/MutantEdit-file e))) body 420)
                           (sh/write-atomic (cat dir "olean/Frozen.lean") (cat head (g/control-source (g/Case-target c) text (g/case-thm c))) 420)
-                          (sh/write-atomic (cat dir "olean/Refute.lean") (cat head (g/refute-source c text)) 420)
-                          (sh/write-atomic (cat dir "olean/Fuel.lean") (cat head (g/refute-source c (g/some-fuel text))) 420)
-                          (sh/write-atomic (cat dir "olean/Holds.lean") (cat head (g/holds-source c text)) 420)) r)
+                          (g/write-proofs c text head (cat dir "olean"))) r)
                     (t (g/settle r "INVALID" "cannot write the case files"))))
             acc)))))
 
@@ -373,6 +372,8 @@
            (sealed-base (lambda ((_r g/Run)) -> str (cat (sup-dir ctx) ":" (pre-dir ctx))))
            (lean (lambda ((r g/Run) (path str) (f str)) -> g/JobSpec
                    (g/lean-spec ctx (funcall id r) path (list (cat (g/Run-dir r) "/olean/" f)))))
+           (replay (lambda ((r g/Run) (f str)) -> g/JobSpec
+                     (g/replay-spec ctx (funcall id r) (funcall path r) (cat (g/Run-dir r) "/olean/" f))))
            ;; Compile job of an edited extraction below a directory of the case.
            (olean (lambda ((r g/Run) (dir str) (out str)) -> g/JobSpec
                     (g/olean-spec ctx (funcall id r) (pre-dir ctx) dir (lean-file dir (module-of ms r))
@@ -393,9 +394,9 @@
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-ok "edited extraction" r res))))
            (r3 (g/stage ctx r2 (lambda ((r g/Run)) -> g/JobSpec (funcall lean r (funcall path r) "Frozen.lean"))
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (judge-proof r res))))
-           (r4 (g/stage ctx r3 (lambda ((r g/Run)) -> g/JobSpec (funcall lean r (funcall path r) "Refute.lean"))
+           (r4 (g/stage ctx r3 (lambda ((r g/Run)) -> g/JobSpec (funcall replay r "Refute.lean"))
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-refuted r res))))
-           (r5 (g/stage ctx r4 (lambda ((r g/Run)) -> g/JobSpec (funcall lean r (funcall path r) "Holds.lean"))
+           (r5 (g/stage ctx r4 (lambda ((r g/Run)) -> g/JobSpec (funcall replay r "Holds.lean"))
                  (lambda ((r g/Run) (res g/Result)) -> g/Run (g/judge-holds r res)))))
       (g/confirm-fuel ctx r5 (lambda ((r g/Run)) -> str (lean-file (g/Run-dir r) (module-of ms r))) sealed-base)))
 

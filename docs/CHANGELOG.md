@@ -5,6 +5,19 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 **Coverage:** `2026-12-02` through `2026-12-28` (`27` complete days, `11,426` first-parent commits on `main`).
 
 ## Unreleased
+
+- For nine [checked codecs](verification-and-security.md#running-source-mutants) a planted source fault now counts only
+  when Lean's kernel proves the named theorem false for it, on a concrete input: 902 faults across 318 public theorems.
+  Five faults that counted before did not contradict their theorem. Four theorems now say more: the exact checksum fold
+  of a network packet, a WebM frame that fits exactly, every rejected Ogg page field, and the column types of any
+  deferred Parquet schema.
+- Every handwritten public theorem over extracted code in the vault, Alien-S, AlienDB, AlienDB Mobile, media, touch, touch
+  kit, game, codec, f32, Zstd, typed pilot, recommendation serving and MXFP4 proofs now has a source fault that contradicts
+  it.
+- In the gates of these suites, and in the MySQL, RESP and launch geometry gates, a counterexample can no longer switch
+  the kernel off or change what a statement means. The statements are compiled first, in a module of their own that
+  holds no text of a refutation, and a clean Lean process checks every finished refutation and its exact statement
+  again. The binding gates check their refutations in the kernel a second time too.
 - **A `db.pager` opened during a vacuum keeps its rows:** a process that opened a pager while another one vacuumed it could get the
   old `pager.db`, lock it after the vacuum had closed it, and commit into a file that was already replaced. It answered ok, and
   the rows were gone at the next open. The vacuum now locks the new file before it renames it, and an open takes the file that
