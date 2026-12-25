@@ -1,0 +1,159 @@
+;;; Kernel counterexamples for the MP4 production mutants. Only specialize the claim in the proof file;
+;;; never import a failed proof or infer a counterexample from the failure of a private helper.
+(module mp4_refute
+  (import lean_replay :as lr)
+  (import str :as s)
+  (export case-for claim-of)
+
+  ;; Project the indicated conjunct of a specialized theorem, counting from one.
+  (def- part ((args str) (k i64)) -> str
+    (cat "(h " args ")" (s/repeat ".2" (fx- k 1)) ".1"))
+
+  ;; A nonzero slice offset separates the chunk index bound (slice length) from the absolute end.
+  (def- offset-args () -> str
+    (cat "[1,0,0,0,60,109,111,111,118,0,0,0,52,116,114,97,107,0,0,0,44,109,100,105,97,"
+         "0,0,0,36,109,105,110,102,0,0,0,28,115,116,98,108,0,0,0,20,115,116,99,111,"
+         "0,0,0,0,0,0,0,1,0,0,0,60] (List.replicate 10 0) 1 60 0 16 8"))
+
+  ;; Flags, metadata post-state, argument guards, and exact errors.
+  (def- scalar ((i i64)) -> str
+    (let ((flags "[] 0 0 0 0 0 0 0 0 0") (slots " 2 0 0 0 0 0 0 0 0 0 0"))
+      (case i
+        (1 (part flags 1)) (2 (part flags 2)) (3 (part flags 5)) (4 (part flags 6))
+        (5 (part "[] 0 0 0 0 0 0 0 64 0" 7)) (6 (part "[] 0 0 0 0 0 0 0 (-1) 0" 7))
+        (7 (part "[] 0 (-1) 0 0 0 0 0 0 0" 9))
+        (8 "h [] 31 0") (9 "h [] 127 0") (10 "h [32,32,0,32] 0 0") (11 "h [32,32,32,0] 0 0")
+        (12 (part (cat "[]" slots) 1))
+        (13 (cat "(" (part (cat "(List.replicate 9 0)" slots) 3) " (by decide)).1"))
+        (14 (cat "((h (List.replicate 10 0)" slots ").2.2.2.2 (by decide)).2.2.1 1 (by decide) (by decide)"))
+        (15 (cat "((h (List.replicate 10 0)" slots ").2.2.2.2 (by decide)).1"))
+        (16 "(h [] [7] 0 0 0 1 1).2.1 0 (by decide) (by decide)")
+        (17 "(h [] [7] 0 0 0 1 1).2.1 0 (by decide) (by decide)")
+        (18 "(h [] (List.replicate 9 7) 0 0 0 1 1).2.2")
+        (19 "(h 0).1") (20 "(h 0).2.2.2.2.2.2.2 (-1) (by decide) (by decide)")
+        (21 "(h 0).2.2.2.2.2.2.2 (-12) (by decide) (by decide)")
+        (22 (part "[] [] 0 0 0 0 1" 2)) (23 (part "[] [] 0 0 0 65537 1" 2))
+        (24 (cat (part (offset-args) 3) (s/repeat " (by decide)" 11)))
+        (25 "(h [] [] 0 0 0 1 1).2.2.2") (else ""))))
+
+  ;; Framing boundaries and brand decisions, including a missing compatible brand at index zero.
+  (def- headers ((i i64)) -> str
+    (case i
+      (26 "h [] 0 7 0 0 false") (27 "h [] 0 7 1 0 true") (28 "h [] 0 8 0 0 false")
+      (29 "h [0,0,0,7,32,32,32,32] 0 8 0 0 false") (30 "h [0,0,0,7,32,32,32,32] 0 8 0 0 false")
+      (31 "h [] 0 7 0 0 false") (32 "h [0,0,0,1,32,32,32,32] 0 15 0 0 false")
+      (33 "h [0,0,0,1,32,32,32,32,16] 0 16 0 0 false")
+      (34 "h [0,0,0,1,32,32,32,32,0,0,0,0,0,0,0,15] 0 16 0 0 false")
+      (35 "h [0,0,0,1,32,32,32,32] 0 16 0 0 false") (36 "h [0,0,0,1] 0 0 0 0 false")
+      (37 "h [] 0 0 0 0 false") (38 "h [0,0,0,0,32,32,32,32] 0 8 0 0 false")
+      (39 "h [0,0,0,0,32,32,32,32] 0 8 0 8 true")
+      (40 "h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,32] 0 32 0 4 true")
+      (41 "h [0,0,0,1,117,117,105,100,0,0,0,0,0,0,0,31] 0 31 0 0 true")
+      (42 "h [0,0,0,23,117,117,105,100] 0 23 0 0 true")
+      (43 "h [0,0,0,24,117,117,105,100] 0 24 0 4 true")
+      (44 "(h [] 0 8 true false).1") (45 "(h [] 0 0 false false).2.1")
+      (46 (cat "(((h [32,32,32,32] 0 8 false true).2.2.2.2 rfl (by decide) rfl rfl).1.mp (by decide +kernel)).2 rfl"
+               "\n  have ex := k.resolve_left (by decide)\n  apply ex.elim\n  intro n hn\n"
+               "  have k := Nat.lt_of_le_of_lt (Nat.zero_le n) hn.1"))
+      (47 (cat "(((h [32,32,32,32] 0 12 false false).2.2.2.2 rfl (by decide) rfl rfl).1.mp"
+               " (by decide +kernel)).1 0 (by decide)"))
+      (48 "h (List.replicate 12 0 ++ [1]) 0 99") (49 "h [] 0 100")
+      (50 "h (List.replicate 12 0 ++ [1]) 0 23") (51 "h [] 0 24") (52 "h [] 0 83") (53 "h [1] 0 95")
+      (else "")))
+
+  ;; Select only the failing implication. In particular, do not ask Decidable to eliminate unrelated local lets.
+  (def- framing ((i i64)) -> str
+    (let* ((term (headers i)) (h (cat "(" term ")")))
+      (case i
+        (26 (cat h ".1")) (27 (cat h ".2.1")) (28 (cat h ".2.2.2.1"))
+        (29 (cat h ".2.2.2.2.1 (by decide) rfl")) (30 (cat h ".2.2.2.2.1 (by decide) rfl"))
+        (31 (cat h ".1")) (32 (cat h ".1")) (33 (cat h ".2.1"))
+        (34 (cat h ".2.2.1 (by decide) rfl rfl (by decide)"))
+        (35 (cat h ".2.2.1 (by decide) rfl rfl (by decide)"))
+        (36 (cat h ".2.2.2.2.2.1")) (37 (cat h ".2.2.2.2.2.2.1"))
+        (38 (cat h ".1")) (39 (cat h ".2.1"))
+        (40 (cat h ".2.2.2.2 (by decide) rfl rfl rfl (by decide)"))
+        (41 (cat h ".2.2.2.2 (by decide) rfl rfl rfl (by decide)"))
+        (42 (cat h ".2.2.2.1 (by decide) rfl rfl")) (43 (cat h ".2.2.2.1 (by decide) rfl rfl"))
+        (else term))))
+
+  ;; Instantiate the quantified table laws at a missing, repeated or out-of-bounds entry.
+  (def- tables ((i i64)) -> str
+    (let ((entry "[0,0,0,0,0,0,0,1") (accept " (by decide)).1.mp (by decide +kernel)"))
+      (case i
+        (54 (part "[] 0 0 0 4 0" 1))
+        (55 (cat "((" (part (cat entry "] 0 0 20 0 0") 11) ".2" accept " 0 (by decide)).1"))
+        (56 (part "[2] 0 0 8 0 0" 13)) (57 (part "[0,0,0,0,0,0,0,4] 0 0 13 0 0" 9))
+        (58 (part "[] 0 0 0 0 0" 5)) (59 (part (cat entry "] 0 0 13 0 0") 8))
+        (60 (cat (part (cat entry ",0,0,0,1,0,0,0,1,0,0,0,1] 0 0 24 0 0") 11) ".1"))
+        (61 (part (cat entry "] 0 0 16 0 0") 12))
+        (62 (cat "((h " entry "] 0 12 0).1.2" accept " 0 (by decide)"))
+        (63 (cat "((h [0,0,0,0,0,0,0,2,0,0,0,0,0,0,0,1] 0 16 1).1.2" accept " 1 (by decide)"))
+        (64 (cat "((h " entry "] 0 16 0).2.2" accept " 0 (by decide)"))
+        (65 (cat "((h ([0,0,0,0,0,0,0,2] ++ List.replicate 15 0 ++ [1]) 0 24 1).2.2" accept " 1 (by decide)"))
+        (else ""))))
+
+  ;; Distinguish guard failures from success by retaining ten writable metadata slots.
+  (def- tree ((i i64)) -> str
+    (let* ((mt "(List.replicate 10 0)") (empty (cat "[] " mt " 0 0 0 1 0 9 8 0 0 false false false"))
+           (step (cat " " mt " 0 92 92 1 0 9 8 0 0 false true false"))
+           (go " 1 (by decide) (by decide)"))
+      (case i
+        (66 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 3)) (67 (part (cat mt " 2 0 1 1 0 0 0 0 0 0") 3))
+        (68 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 4)) (69 (part (cat mt " 1 0 0 1 0 0 0 0 0 0") 4))
+        (70 (cat "(h " mt " 1 0 1 1 0 0 0 0 0 0).2.2.2.2"))
+        (71 (part empty 8)) (72 (part empty 8))
+        (73 (part (cat "[0,0,0,8,115,116,99,111] " mt " 0 8 8 1 0 9 8 1 0 false false false") 3))
+        (74 (cat "(" (part (cat "[0,0,0,108,109,118,104,100,0,0,0,0,0,0,0,0,0,0,0,0,1] " mt
+                                 " 0 108 108 1 0 9 8 0 0 false false false") 9) go ").1"))
+        (75 (cat "(" (part (cat "[0,0,0,92,116,107,104,100]" step) 9) go ").2"))
+        (76 (part (cat "[0,0,0,8,109,100,97,116] " mt " 0 8 8 16 9 8 0") 4))
+        (77 (part (cat "[] " mt " 0 0 0 1 9 8 0") 5)) (78 (part (cat "[] " mt " 0 0 0 2 9 8 0") 5))
+        (79 (part (cat "[] " mt " 0 0 0 0 9 8 0") 5)) (else ""))))
+
+  ;; Size limits, untouched output on error, payload identity and canary preservation.
+  (def- encoder ((i i64)) -> str
+    (case i
+      (80 "(h [] [] 0 4294967288 0 0).1") (81 "(h [] [] 0 (-1) 0 0).1")
+      (82 "(h [] [] 0 0 151 0).2.1") (83 "(h [] [] 0 0 152 (-1)).2.1") (84 "(h [] [1] 0 0 0 0).2.2.1")
+      (85 "(h [1,1,1] [] 0 0 0 0 1 1 (by decide)).2.1 2 (by decide) (by decide)")
+      (86 "(h [1,1] [7] 0 0 0 0 1 1 (by decide)).2.2.2.1 1 (by decide) (by decide)")
+      (87 "((h [7] (List.replicate 153 0) 0 1 0).2.2 rfl (by decide +kernel)).1 0 (by decide) (by decide)")
+      (88 "((h [] (List.replicate 152 0) 0 0 0).2.2 rfl (by decide +kernel)).2")
+      (89 "(h [7] (List.replicate 156 170) 0 1 0).2.1 153 (by decide) (by decide)") (else "")))
+
+  ;; One claim over the extraction, after `defs`, committed text that its proof needs.
+  (def- claim-case ((src str) (defs str) (name str) (stmt str) (tactics str)) -> lr/Case
+    (lr/make-Case (cat "import Mp4CheckedExtracted\nnamespace Mp4CheckedProof\n"
+                       "open AlienPrelude AlienTypedPrelude Mp4CheckedExtracted\n" defs)
+      "Mp4CheckedProof" (list (lr/make-Row name stmt tactics)) src))
+
+
+  ;; Reuse the proof's private input declarations and choice equation, not its proof of the claim.
+  (def- ground ((src str) (name str) (start i64) (stop i64) (body str)) -> lr/Case
+    (let* ((p (s/last-index-of (sub src 0 start) "\nprivate theorem witness_mp4_"))
+           (q (string-find src "\n/--" p)) (r (string-find src "\n  rw [show witness_mp4_" stop))
+           (e (string-find src "\n" (fx+ r 1))))
+      (if (and (fx>= p 0) (fx< p q) (fx< q start) (fx< stop r) (fx< r e))
+        (claim-case src (sub src p q) name body (cat "  revert h" (sub src r e) "\n  decide +kernel"))
+        (claim-case src "" name "" ""))))
+
+  ;; Detect the proof delimiter, not a local let-binding. The two supported layouts are checked on the clean file.
+  (def- case-at ((src str) (name str) (i i64)) -> lr/Case
+    (let* ((mark (cat "\ntheorem " name)) (p (string-find src mark 0)) (b (fx+ p (len mark)))
+           (sep (string-find src " :\n" b)) (q (string-find src " := by\n" sep))
+           (short (string-find src " :=\n" sep)) (end (if (and (fx> short sep) (fx< short q)) short q)))
+      (if (or (fx< p 0) (fx< sep b) (fx<= end sep) (fx>= (string-find src mark b) 0)) (claim-case src "" name "" "")
+        (let ((goal (sub src (fx+ sep 2) end))
+              ;; The copy loop's nonnegativity premise is implicit in omega's proof terms.
+              (args (s/replace-all (s/trim (sub src b sep)) "(hi :" "(_hi :")))
+          (if (fx>= i 90) (ground src name p end goal)
+            (let ((term (cond ((fx<= i 25) (scalar i)) ((fx<= i 53) (framing i)) ((fx<= i 65) (tables i))
+                              ((fx<= i 79) (tree i)) (else (encoder i)))))
+              (claim-case src "" name (cat "forall " args "," goal) (cat "  have k := " term "\n  revert k\n  decide +kernel"))))))))
+
+  ;; The claim that a mutant refutes. Without a statement or a counterexample the case is empty, and `write-case` refuses it.
+  (def case-for ((src str) (name str) (label str)) -> lr/Case
+    (case-at src name (int (sub label 1 (string-find label "_" 0)))))
+  ;; Its statement.
+  (def claim-of ((c lr/Case)) -> str (lr/Row-statement (car (lr/Case-rows c)))))

@@ -1,0 +1,258 @@
+;;; Counterexamples of the ebml fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module ebml_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "E01_bounds_lt_end"
+       "(h 4 0 4 0 0 0 [] 0 0 0).1")
+     (list "E02_span_lt_rem"
+       "(h 3 0 0 3 0 0 [] 0 0 0).2.1")
+     (list "E03_mod_pos_plus1"
+       "((h 0 0 0 0 0 1 [] 0 0 0).2.2.2.2.2.2.2!).2")
+     (list "E04_div_pos_plus1"
+       "((h 0 0 0 0 0 1 [] 0 0 0).2.2.2.2.2.2.2!).1")
+     (list "E05_flags_allow_32"
+       "(h 32 [] 0 0 0 0 0 0 0 0 0 0 0).1")
+     (list "E06_meta_new_init0"
+       "(h 0 [] 0 0 0 0 0 0 0 0 0 0 0).2.2.1.2")
+     (list "E07_meta_rc_short_0"
+       "((h 0 [] 0 0 0 0 0 0 0 0 0 0 0).2.2.2.1!).1")
+     (list "E08_meta_fail_slot1_0"
+       "((h 0 (List.replicate 10 0) 0 0 0 0 0 0 0 0 0 0 0).2.2.2.2!).2.2.2.1 1!!")
+     (list "E09_vint_width_129"
+       "(h 128 0).2.1!!")
+     (list "E10_vint_id_min_forbid_80"
+       "(h 0 0).2.2.2.2.2.2.2.2.2.2.2.1.1")
+     (list "E11_X2_band3"
+       (cat "h ([22, 84, 174, 107, 146, 39, 0, 0, 129, 0, 115, 0, 129, 0, 153, 129, 0, 134, 129, 0, 156, 129, 0,"
+            " 31, 67, 182, 117, 141, 231, 129, 0, 163, 136, 229, 0, 0, 2, 1] ++ List.replicate 7 0) (List.replicate"
+            " 10 0) [0, 0, 0, 1, 0, 0, 0, 1, 0, 6] 0 0 45 0 0 1 9 0 3 11 0 0 1 0 0 1 0 2 2997187420 289 5 18"
+            " false!!!!!!!!!!!!!!!"))
+     (list "E12_OOC1_read_be_w6"
+       "(h (List.replicate 9 0 ++ [1]) 5 0 0 0).2.2.2.2.2.2.2.1")
+     (list "E13_OOC1_read_be_w2"
+       "(h [0, 0, 0, 0, 0, 1] 5 0 0 0).2.2.2.1")
+     (list "E14_vint_signed_bias_w1"
+       "(h 0 0).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1.1")
+     (list "E15_R5_nl0"
+       (cat "h [22, 84, 174, 107, 143, 174, 141, 215, 129, 1, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86, 31, 67,"
+            " 182, 117, 141, 231, 129, 0, 163, 136, 129, 0, 0, 2, 1, 0, 0, 0] (List.replicate 6 0) [0, 1, 0, 0, 1,"
+            " 0] 0 0 38 0 0 1 0 0 6 11 0 0 0 1 0 0 0 2 2997187420 241 5 15 false!!!!!!!!!!!!!!!"))
+     (list "E16_read_uint_def_zero"
+       "(h [] 0 0 0 1).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "E17_bytes_nonzero_8b_drop_hi"
+       "(h [1] 0 0 8 0).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2!!")
+     (list "E18_R5_overflow"
+       "(h [] 0 0).2.2.2.2.1")
+     (list "E19_magic_min_5"
+       "h [26, 69, 223, 163] 0 4")
+     (list "E20_R5_nd1"
+       (cat "h ([22, 84, 174, 107, 143, 174, 141, 215, 129, 51, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86, 31,"
+            " 67, 182, 117, 141, 231, 129, 0, 163, 136, 179] ++ List.replicate 7 0) (List.replicate 6 0) [0, 0, 1,"
+            " 0, 0, 0] 0 0 38 0 0 1 0 0 4 8 0 0 0 0 0 0 0 2 2997187420 241 5 15 false!!!!!!!!!!!!!!!"))
+     (list "E21_R5_tracks_second"
+       (cat "h (List.replicate 10 0 ++ [174, 144, 215, 129, 1, 115, 197, 129, 1, 131, 129, 1, 156, 129, 0, 134,"
+            " 129, 86]) [0, 0, 0] [0, 0, 1] 10 28 1 0 0 7 0 1 0 0 0 0 1 1393 257 12 16!!!!!!!!!!!!!!"))
+     (list "E22_R5_cluster_resume"
+       "h [231, 129, 0] [0, 0, 0, 0, 0] [0, 0, 0, 0, 0] 0 3 1 0 0 3 0 0 0 0 0 0 0 false!!!")
+     (list "E23_vint_id_allow_w5"
+       "((h [0, 0, 9] 2 3).2.1!!).1!")
+     (list "E24_vint_id_trunc_neg3"
+       "((h [0, 0, 0, 115] 3 4).2.1!!).2.1!!!")
+     (list "E25_vint_id_allow_noncanon"
+       "(((h [0, 16, 0, 0, 0] 1 5).2.1!!).2.2!!!).1!")
+     (list "E26_vint_id_allow_all1"
+       "(((h [0, 255, 0] 1 3).2.1!!).2.2!!!).1!")
+     (list "E27_vint_id_pack_w_plus1"
+       "(((h [128] 0 1).2.1!!).2.2!!!).2!!")
+     (list "E28_vint_size_msl_lt2"
+       "((((h [0, 0, 254] 2 3 1).2!!!!).2!!!).2!).2")
+     (list "E29_vint_size_msl_gt7"
+       "((((h [0, 0, 255] 2 3 8).2!!!!).2!!!).1!).2")
+     (list "E30_vint_size_all1_normal"
+       "((((h [0, 0, 0, 0, 255, 0] 4 6 1).2!!!!).2!!!).1!).2")
+     (list "E31_R4_te_tts_width"
+       "(h [] (List.replicate 10 0) 0 0 5 0 0 0 0 0 0 0 0!!).2.2.2.2.2.2.2.1")
+     (list "E32_R4_bg_refblock_gt8"
+       (cat "((h ([0, 0, 251, 155] ++ List.replicate 33 0) (List.replicate 10 0) 2 37 1 1 7 0 0 0 0 0 0 0 0 2"
+            " false!!).2.2.2!!!!!).2.2.2.2!!!!"))
+     (list "E33_ascii_reject_nul"
+       "(h (List.replicate 8 0 ++ [119, 101, 98, 109]) 8 7).2.2.2.2.2.1!!!!!")
+     (list "E34_ascii_reject_tilde"
+       "(h [0, 126, 106] 0 0).2.2.1 1 7 6 3!!!!!!!")
+     (list "E35_doctype_allow_empty"
+       "(h [] 0 1).2.2.2.2.1!!")
+     (list "E36_doctype_webm_as_other"
+       "(h [0, 0, 0, 119, 101, 98, 109] 3 7).2.2.2.2.2.1!!!!!")
+     (list "E37_hdr_bit_doctype_0"
+       "(h 0 0 0 0).1.2.2.2.2.1")
+     (list "E38_R5_group_tracks"
+       (cat "(h [236, 128, 161, 133, 129, 0, 0, 0, 0] [0] 0 9 1 0 6 5 0 0 0 0 0 0 0 2 1889 1 2 0 false false"
+            " true!!!!!!!!!!!).1!"))
+     (list "E39_hdr_max_id_ne3"
+       "(h 3 0 0 0).2.2.2.2.1")
+     (list "E40_R5_cluster_tracks"
+       (cat "(h ([0, 0, 0, 236, 128, 163, 133, 129] ++ List.replicate 7 0) (List.replicate 10 0) 3 15 1 2 3 6 0 0 0"
+            " 0 0 0 0 2 1889 1 5 0 false false true!!!!!!!!!!!).2.1!"))
+     (list "E41_hdr_child_overrun"
+       "((h [0, 129, 90, 0, 0, 0] (List.replicate 10 0) 1 6 1 2 16 0 0 1 1 0 0 1!!).2.2.2!!!!!).2!!")
+     (list "E42_hdr_child_unk_neg4"
+       "((h [0, 0, 0, 0, 0, 136, 255, 0, 0, 0, 0] (List.replicate 10 0) 5 11 1 3 0 0 0 0 0 0 0 1!!).2.2.2!!!!!).1!")
+     (list "E43_hdr_ok_no_msl"
+       "(((h [] (List.replicate 10 0) 0 0 0 0 27 0 0 1 1 0 0 0!!).1!).2!!!!).2.2.2.1")
+     (list "E44_N11_cl_bg_no_cont"
+       (cat "(((h (List.replicate 13 0 ++ [160, 139, 161, 137, 129] ++ List.replicate 8 0) (List.replicate 10 0) 0"
+            " 13 26 1 2 4 13 0 0 0 0 0 0 1 false false false!!).2.2.2.2.2.2!!!!!!).2.2.2.1!!!!).2!"))
+     (list "E45_xiph_255_dec_left"
+       "((h [0, 255] 1 257 1 0 1!).2.2.2.1!!!!).1!")
+     (list "E46_N06_cl_crc32_ne4"
+       (cat "((h ([0, 191, 32, 0, 5] ++ List.replicate 195 0 ++ [64, 16, 0, 5, 7, 0, 127, 4, 0, 0, 0, 0, 116, 0,"
+            " 127, 0, 7, 81, 0, 0, 0, 0, 0, 100, 1, 10, 160, 31, 0, 16] ++ List.replicate 6 0 ++ [22, 16, 61, 3, 0,"
+            " 21, 32, 169, 24, 24, 0, 16] ++ List.replicate 7 0 ++ [20, 128, 0, 0, 0, 19, 2, 0, 0, 254, 127, 107,"
+            " 174, 84, 0, 0, 1, 84, 18, 0, 254, 5, 64, 7, 89, 0, 0, 11, 0, 255, 16, 16, 0, 26, 26, 4, 223, 163, 23,"
+            " 0, 10, 0, 16, 0, 128, 0, 0, 0, 0, 64, 0, 16, 0, 128, 0, 0, 255, 103, 195, 84, 18, 26, 69, 223, 163,"
+            " 50, 1, 0, 163, 3, 23, 3, 103, 127, 225, 0, 201, 16, 0, 0, 0, 5, 3, 33, 255, 0, 0, 163, 7, 0, 0, 160,"
+            " 103, 231, 57, 0, 8, 105, 112, 160, 25, 140, 127, 100, 0, 0, 0, 100, 0, 0, 0, 5, 112, 0, 128, 5] ++"
+            " List.replicate 9 0 ++ [163, 0, 4]) (List.replicate 10 0) 0 1 383 3 1 5 0 0 0 0 0 0 0 382 false false"
+            " false!!).2.2.2.2.2.2!!!!!!).2.2.2.2.2!!!!"))
+     (list "E47_xiph_byte_ge"
+       "((h [] 0 2 1 1 1!).2.2.2.1!!!!).2!")
+     (list "E48_M2_ebml_first_no_raw"
+       "((h (List.replicate 15 0 ++ [255, 0]) 15 17 0 0 0 0 false!).2.1.2!).2!!")
+     (list "E49_ebml_lace_cum_ge"
+       "((h [129, 0, 0] 0 3 1 0 1 1 true!).2.2.2.2.1!!!!).2!")
+     (list "E50_ebml_lace_bias_plus1"
+       "((h [0, 215] 1 2 0 0 0 0 false!).2.1.2!).2!!")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "E51_N04_cl_max_elems"
+       (cat "(h (List.replicate 8 0 ++ [88, 0, 0]) (List.replicate 10 0) 0 8 11 0 0 3 0 0 0 0 0 0 0 1 false false"
+            " false!!).2.2.2.2.2.1!!!!!"))
+     (list "E52_M4_block_track_always_ok"
+       (cat "((h (List.replicate 38 0 ++ [185] ++ List.replicate 8 0) 38 47 11 0 0 0 0 0 0 0 0 false"
+            " true).2.2.2.2.2.2.2.1!!!).2.2.2.2.1!!!!!"))
+     (list "E53_M4_block_ignore_flag_lacing"
+       "(h [] 0 0 0 1 0 0 1 0 0 1 1 false false).2.2.1!!")
+     (list "E54_block_res_flags_112"
+       (cat "((h ([0, 0, 0, 0, 0, 129, 0, 0, 1] ++ List.replicate 6 0) 5 15 10 0 0 0 0 0 0 0 0 false"
+            " false).2.2.2.2.2.2.2.1!!!).2.2.2.1!!!!"))
+     (list "E55_allow_single_frame_lace"
+       (cat "((h (List.replicate 9 0 ++ [255, 0, 0, 3, 0, 0]) 9 15 10 0 0 0 0 0 0 0 0 true"
+            " false).2.2.2.2.2.2.2.1!!!).2.2.2.2.2.2.1!!!!!!!"))
+     (list "E56_info_child_overrun"
+       (cat "((h [127, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0] (List.replicate 10 0) 0 0 0 11 8 1 5 1"
+            " false!!).2.2.2.2.2.2!!!!!).2.1!!"))
+     (list "E57_info_allow_dup_ts"
+       (cat "((h ([0, 0, 0, 0, 42, 215, 177, 16] ++ List.replicate 7 0) (List.replicate 10 0) 0 0 4 15 7 1 3 1"
+            " true!!).2.2.2.2.2.2!!!!!).2.2!!!!"))
+     (list "E58_info_allow_ts0"
+       "(h [] (List.replicate 10 0) 0 1 0 0 0 0 0 0 false!!).1")
+     (list "E59_M3_te_allow_dup_type"
+       "(h [] (List.replicate 10 0) 3 1 1 0 0 0 0 0 0 0 0!!).2.2.1")
+     (list "E60_M3_te_allow_dup_codec"
+       "(h [] (List.replicate 10 0) 29638 1 0 0 0 0 0 0 0 0 0!!).2.2.2.1")
+     (list "E61_M3_te_allow_dup_uid"
+       "(h [] (List.replicate 10 0) 12 1 0 0 0 0 0 0 0 0 0!!).2.2.2.2.1")
+     (list "E62_M4_te_allow_dup_dd"
+       "(h [] (List.replicate 10 0) 32 1 0 0 0 0 0 0 0 0 0!!).2.2.2.2.2.2.1")
+     (list "E63_tracks_child_overrun"
+       (cat "((h [0, 0, 0, 0, 134, 184, 0, 0, 0] (List.replicate 10 0) 0 0 0 4 9 1 1 0 3 0 0 0 0 0 0 0"
+            " 1!!).2.2.2.2.2.2.2!!!!!).2!!"))
+     (list "E64_tracks_max_gt"
+       "(h [] (List.replicate 10 0) 174 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0!!).2.1!!!")
+     (list "E65_N08_cl_max_depth"
+       "(h [0, 134] (List.replicate 10 0) 0 1 2 0 1 2 0 0 0 0 0 0 0 1 false false false!!).2.2.2.2.2.1!!!!!")
+     (list "E66_bg_skip_block_val"
+       (cat "((h ([161, 134] ++ List.replicate 7 0) (List.replicate 10 0) 0 9 1 1 4 0 0 0 0 0 0 0 0 1"
+            " false!!).2.2.2!!!!!).2.2.2.1!!!!!"))
+     (list "E67_bg_allow_empty"
+       "((h [] (List.replicate 10 0) 0 0 0 0 0 0 0 0 0 0 0 0 0 0 false!!).1!).2!")
+     (list "E68_bg_allow_dup_block"
+       (cat "((h ([161, 133, 129] ++ List.replicate 12 0) (List.replicate 10 0) 0 15 1 1 5 7 0 0 0 0 0 0 1 1"
+            " false!!).2.2.2!!!!!).2.2.1!!!!"))
+     (list "E69_cl_skip_sb_val"
+       (cat "((h (List.replicate 10 0 ++ [163, 223] ++ List.replicate 145 0) (List.replicate 10 0) 0 10 157 1 1 3 0"
+            " 0 0 0 0 0 0 1 false false false!!).2.2.2.2.2.2!!!!!!).2.2.1!!!!"))
+     (list "E70_H3_cl_no_top_level_stop"
+       (cat "((h [24, 83, 128, 103, 0, 0] (List.replicate 10 0) 0 0 6 0 0 0 0 0 0 0 0 0 0 1 true true"
+            " false!!).2.2.2.2.1!!!!!).1!"))
+     (list "E71_H3_top_level_id_no_ebml"
+       "(h [] (List.replicate 10 0) 440786851 0 0 0 0 0 0 0 0 0 0 0 0 0 false false false!!).1")
+     (list "E72_H3_seg_no_unk_stop"
+       (cat "(((h [24, 83, 128, 103] (List.replicate 10 0) 0 0 0 0 0 0 4 0 0 0 0 0 0 0 0 0 0 0 0 0 0 1 false false"
+            " true!!).2.2.2.2.2.2.2.1!!!!!).2!!).1"))
+     (list "E73_seg_unk_non_cluster"
+       (cat "((h [0, 0, 0, 0, 22, 0, 0, 0, 255, 0] (List.replicate 10 0) 0 0 0 0 4 0 10 0 0 1 1 0 3 0 0 0 0 0 0 0 0"
+            " 1 false false false!!).2.2.2.2.2.2.2.2.2!!!!!!).1!!"))
+     (list "E74_seg_allow_dup_info"
+       (cat "((h ([0, 0, 0, 0, 21, 73, 169, 102, 15] ++ List.replicate 6 0) (List.replicate 10 0) 0 0 0 0 4 0 15 0"
+            " 0 7 1 0 2 0 0 0 0 0 0 0 1 1 false false false!!).2.2.2.2.2.2.2.2.2!!!!!!).2.1!!"))
+     (list "E75_seg_child_overrun"
+       (cat "((h [0, 0, 0, 0, 197, 43, 0, 0] (List.replicate 10 0) 0 0 0 0 4 0 8 0 0 3 1 0 3 0 0 0 0 0 0 0 0 1"
+            " false false false!!).2.2.2.2.2.2.2.2.2!!!!!!).2.2!!!!"))
+     (list "E76_val_short_meta_keep"
+       "(h [] [0] 0 0 0 0 0 0 0).1!")
+     (list "E77_val_allow_mbb0"
+       "((h [] (List.replicate 10 0) 0 0 0 1 1 1 0).2.1!).1!")
+     (list "E78_R5_cluster_ts"
+       "(h [0, 236, 16, 0, 0, 0] [0] 1 6 7 0 5 0 0 0 0 0 0 0 0 1 1889 4 6 0 false true false!!!!!!!!!!!).2.1!")
+     (list "E79_R5_segment_id"
+       (cat "(h [26, 69, 223, 163, 132, 66, 130, 129, 88, 0, 0] (List.replicate 10 0) [0, 3, 1, 1, 8, 9, 0, 0, 0,"
+            " 2] 11 3 1 3 1 4 5 (-3)!!!!!!!!!!!!!!!!).1!"))
+     (list "E80_R5_segment_size"
+       (cat "(h ([26, 69, 223, 163, 136, 66, 130, 133, 57, 0, 0, 0, 0, 24, 83, 128, 103] ++ List.replicate 8 0)"
+            " (List.replicate 10 0) [0, 3, 1, 1, 8, 13, 0, 0, 0, 2] 25 3 1 2 1 8 5 3265004348!!!!!!!!!!!!!!!!).2!!!!"))
+     (list "E81_vint_len_w5"
+       "(h [] 0 34359738367 0 0).2.2.2.2.2.2.1!!")
+     (list "E82_N02_tracks_decl_or"
+       (cat "(((((h [215, 129, 1, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86] (List.replicate 10 0) 174 0 13 0 0 8"
+            " 99 99 9 2 0 0 0 0 0 13 0!!).2.2.1!!!!!!).2.1!!).2!)).1"))
+     (list "E83_N03_tracks_loff_or"
+       (cat "(((((h [215, 129, 1, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86, 156, 129, 0] (List.replicate 10 0)"
+            " 174 0 16 0 0 8 99 99 9 0 0 0 2 0 0 16 0!!).2.2.1!!!!!!).2.1!!).2!)).2"))
+     (list "E84_vint_write_no_preflight"
+       "(h [0] 0 127 0 0).2.2.2.2.2.2.2.2.2.2.1!")
+     (list "E85_F5_tracks_gt150_neg9"
+       (cat "((h [215, 129, 151, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86] (List.replicate 10 0) 174 0 13 0 0 8"
+            " 99 99 9 0 0 0 0 0 0 13 0!!).2.2.1!!!!!!).1!"))
+     (list "E86_enc_check_ge_dst"
+       "(h (List.replicate 115 0) [] 0 1 1 0 0).2.2.2.2!!!!!!")
+     (list "E87_OOC5_tracks_dup_band2"
+       (cat "(((h [215, 129, 51, 115, 197, 129, 1, 131, 129, 1, 134, 129, 86] (List.replicate 10 0) 174 0 13 0 0 8"
+            " 99 99 9 0 1 0 0 0 0 13 0!!).2.2.1!!!!!!).2.2.1!!).1!"))
+     (list "E88_enc_err_clobber"
+       "(h [1] [] 0 0 0 0 0).2.2.1!")
+     (list "E89_enc_pay_off_shift"
+       "(h (List.replicate 116 0) [1] 0 1 1 0 1!!!!!!!).2.2 0!!")
+     (list "E90_R4_te_req_trackuid"
+       "((h [] (List.replicate 10 0) 215 0 0 0 0 0 0 0 1 0 0!!).2.2.2.2.2.2.2.2.2.1!).1!")
+     (list "E91_enc_clobber_canary0"
+       "(h ([1] ++ List.replicate 115 0) [] 1 1 1 0 0!!!!!!!).2.1 0!")
+     (list "E92_err_msg_0_eq_neg1"
+       "(h 0 [] 0 0 0 0 0 0 0).1.1")
+     (list "E93_R4_seg_flag8_req_info"
+       (cat "((h [] (List.replicate 6 0 ++ [1, 0, 0, 0]) 0 0 0 0 0 0 0 0 13 0 0 0 0 0 0 0 0 0 0 0 0 0 false false"
+            " false!!).2.2.2.2.2.2.1!).1!!"))
+     (list "E94_valid_ge_neg1"
+       "(h 0 [] 0 0 0 0 0 0 0).2.2.2")
+     (list "E95_H1_enc_vp9_size_33"
+       "h.1")
+     (list "E96_R4_cl_req_timestamp"
+       "((h [] (List.replicate 10 0) 0 0 0 0 0 0 0 0 0 0 0 0 0 0 false false false!!).2.2.1!).2!")
+     (list "E97_sb_reject_xiph"
+       "h.2.2.2.2.2.2.2.1")
+     (list "E98_M2_sb_no_raw_tn"
+       "h.2.1")
+     (list "E99_val_hdr_unk_neg4"
+       "h.2.2.2.2.2.2.2.2.2.1")))
+
+  (def- cases-c () -> (list (list str))
+    (list
+     (list "E100_cluster_ts_neg7"
+       "h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (append (cases-b) (cases-c)))))

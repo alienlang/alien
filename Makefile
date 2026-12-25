@@ -4347,7 +4347,7 @@ verify-pcap-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked Ethernet II / 802.1Q VLAN / IPv4 / IPv6 / TCP / UDP / ICMPv4 / ICMPv6 anti-CVE codec Lean 4.36.0 files (51-root mechanical alien-lean --typed extraction + network packet proofs; referenced by verify-net-pkt-checked).
 NET_PKT_CHECKED_LEAN_FILES := bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean bench/verify/net_pkt_checked/NetPktCheckedProof.lean
 
-# Verify lib/net_pkt_checked Lean 4.36.0 proofs (zero-drift 51-root extraction + universal flags/meta/RFC-1071-checksum/Ethernet/VLAN/IPv4/IPv6/RH0/fragment/order/TCP/UDP/ICMP/NoNext/payload-bounds/encoder-roundtrip theorems + 3 concrete witnesses + 100 real-production mutants + 500K fuzz).
+# Verify lib/net_pkt_checked Lean 4.36.0 proofs (zero-drift 51-root extraction + universal flags/meta/RFC-1071-checksum/Ethernet/VLAN/IPv4/IPv6/RH0/fragment/order/TCP/UDP/ICMP/NoNext/payload-bounds/encoder-roundtrip theorems + 3 concrete witnesses + 102 real-production mutants + 500K fuzz).
 NET_PKT_MUTANT_JOBS ?= 16
 verify-net-pkt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \

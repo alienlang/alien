@@ -1571,8 +1571,15 @@ theorem ogg_encode_page_size_and_check_universal
           (aFxAndInt htype 4 ≠ 0 ∨ ogg_checked_granule_unset_p_typed gran_hi gran_lo = false)) ∨
          dst_len - wp < ogg_checked_ogg_encode_page_size_typed payload_len
       then -12
-      else ogg_checked_ogg_encode_page_size_typed payload_len) := by
-  refine ⟨?_, ?_, ?_⟩
+      else ogg_checked_ogg_encode_page_size_typed payload_len) ∧
+    (0 ≤ payload_len → payload_len ≤ 65025 →
+      (htype < 0 ∨ htype > 7 ∨ gran_lo < 0 ∨ gran_lo > 4294967295 ∨ gran_hi < 0 ∨ gran_hi > 4294967295 ∨
+       serial < 0 ∨ serial > 4294967295 ∨ seqno < 0 ∨ seqno > 4294967295 ∨
+       ogg_checked_check_span_typed src_len src_off payload_len = false ∨
+       dst_len < 0 ∨ wp < 0 ∨ wp > dst_len) →
+      ogg_checked_ogg_encode_page_check_typed htype gran_lo gran_hi serial seqno
+        src_len src_off payload_len dst_len wp = -1) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
   · unfold ogg_checked_ogg_encode_page_size_typed
     by_cases hbad : payload_len < 0 ∨ payload_len > 65025
     · have hor : ((decide (payload_len < 0)) || (decide (payload_len > 65025))) = true := by
@@ -1623,6 +1630,13 @@ theorem ogg_encode_page_size_and_check_universal
         by_cases hcap : dst_len - wp < ogg_checked_ogg_encode_page_size_typed payload_len
         · simp only [hcap, ↓reduceDIte, ↓reduceIte]
         · simp only [hcap, ↓reduceDIte, ↓reduceIte]
+  · intro hp0 hp1 hbad
+    unfold ogg_checked_ogg_encode_page_check_typed
+    have hor : ((decide (payload_len < 0)) || (decide (payload_len > 65025))) = false := by
+      simp only [Bool.or_eq_false_iff, decide_eq_false_iff_not]; omega
+    simp only [hor, Bool.false_eq_true, ↓reduceDIte]
+    rcases hbad with h | h | h | h | h | h | h | h | h | h | h | h | h | h <;>
+      simp only [h, decide_true, Bool.not_false, Bool.or_true, Bool.true_or, ↓reduceDIte, dite_eq_ite, ite_self]
 
 /-- 17. `ogg-encode-page-into` error-untouched and canary-preservation theorem:
     on any `-1`/`-12` check failure, returns `dst` identically unchanged; on success (`out_len > 0`),
@@ -1800,7 +1814,7 @@ private theorem encode_page_into_fields
   have hchk : ogg_checked_ogg_encode_page_check_typed htype gran_lo gran_hi serial seqno
       (aU8VecLenTyped payload) src_off payload_len (aU8VecLenTyped dst) wp = out_len := by
     rw [(ogg_encode_page_size_and_check_universal htype gran_lo gran_hi serial seqno
-          (aU8VecLenTyped payload) src_off payload_len (aU8VecLenTyped dst) wp).2.2
+          (aU8VecLenTyped payload) src_off payload_len (aU8VecLenTyped dst) wp).2.2.1
           hpl0 hpl1 hht0 hht1 hgl0 hgl1 hgh0 hgh1 hsr0 hsr1 hsq0 hsq1
           hsrc_nonneg hso0 hsrc hdst_nonneg hwp0 (by omega)]
     have hno12 : ¬ (aFxAndInt htype 3 = 3 ∨
@@ -2297,7 +2311,7 @@ theorem ogg_encode_page_wrapper_and_err_msg_universal (buf payload : List Int)
         ogg_checked_ogg_encode_page_size_typed (aU8VecLenTyped payload) := by
       rw [(ogg_encode_page_size_and_check_universal htype gran_lo gran_hi serial seqno
             (aU8VecLenTyped payload) 0 (aU8VecLenTyped payload)
-            (ogg_checked_ogg_encode_page_size_typed (aU8VecLenTyped payload)) 0).2.2
+            (ogg_checked_ogg_encode_page_size_typed (aU8VecLenTyped payload)) 0).2.2.1
             hpl0 hpl1 hh0 hh1 gl0 gl1 gh0 gh1 sr0 sr1 sq0 sq1 hpl0 (by omega) (by omega)
             (by omega) (by omega) (by omega)]
       have hno12 : ¬ (aFxAndInt htype 3 = 3 ∨

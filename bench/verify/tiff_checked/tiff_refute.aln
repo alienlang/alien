@@ -1,0 +1,228 @@
+;;; Counterexamples of the tiff fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module tiff_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "M01_flags_allow_neg1"
+       "(h (-1) 0 0 0 0 0).1")
+     (list "M02_flags_allow_32"
+       "(h 32 0 0 0 0 0).1")
+     (list "M03_rps_allow_zero"
+       "(h [] 0 0 false 0 3 1 0 0 0 0 0).2.2.2.1")
+     (list "M04_rps_type_and_count"
+       "(h (List.replicate 8 0 ++ [1]) 0 0 false 0 3 0 0 0 0 0 0).2.2.2.1")
+     (list "M05_meta_new_len_138"
+       "(h [] 0).2.2.1")
+     (list "M06_photometric_type_and_count"
+       "(h [] 0 0 false 0 3 0 0 0 0 0 0).2.2.2.2.1")
+     (list "M07_meta_rc_short_0"
+       "(h [] 0).2.2.2.2.1!")
+     (list "M08_tiles_missing_image_dimension"
+       (cat "(h [] [0] 0 0 false false 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 30721 0 0 0 0 0 0 0 0"
+            " 0).2.2.2.2.2.2.2!!!"))
+     (list "M09_clear_intervals_128"
+       "((h (List.replicate 139 0) 0).2.2.2.2.2.2.2.2.2!).2.2.2.2.2.2.2.2.2.2.2.2 138!!")
+     (list "M10_le_magic_byte0_74"
+       "(h [73, 73, 42] 0 0).2.2.2.2.1")
+     (list "M11_next_empty_err_neg3"
+       "((h [] [] 0 22 false 0 0 0 0 0 0 12 0 0 0).2.2.2.2.2.2.2.2.2!!!!).1!")
+     (list "M12_has_magic_min_9"
+       "(h [73, 73, 42, 0, 0, 0, 0, 0] 0 8).2.2.2.2.2.2")
+     (list "M13_read_u16_swap_endian"
+       "(h (List.replicate 6 0 ++ [1]) 6 0).1")
+     (list "M14_short_meta_thresh_138"
+       "(h [] (List.replicate 138 0) 0 0 0 1 1 1 1).1!")
+     (list "M15_bad_args_max_ifds_0"
+       "((h [] (List.replicate 139 0) 0 0 0 0 1 1 1).2!!).1")
+     (list "M16_next_truncated_err_neg4"
+       "((h (List.replicate 12 0 ++ [1]) [] 0 31 true 0 0 0 0 0 0 12 0 0 0).2.2.2.2.2.2.2.2.2!!!!).2!!")
+     (list "M17_X3_rect"
+       (cat "(h 0 0 0 0 [0, 1, 67, 0, 4, 0, 0, 0, 1, 1] [0] (-5) 0 0 true false false 0 1 0 0 false 6 0 0 0 0 0 0 0"
+            " 0 0 0 1 0 0 0 0 0 0 0 0 0 0).2.2.2.2 1!!!"))
+     (list "M18_trunc_avail_lt_7"
+       "(h [73, 73, 42, 0, 0, 0, 0] (List.replicate 139 0) 0 7 0 1 1 1 1!!!!!!!!).1")
+     (list "M19_tile_cap_strict"
+       "(h 0 1 1 1 0 0 0 0 0 false false).1")
+     (list "M20_bad_magic_err_neg3"
+       "(h (List.replicate 9 0) (List.replicate 139 0) 0 9 0 1 1 1 1!!!!!!!!).2")
+     (list "M21_ifd_hdr_allow_off_6"
+       "(h [] 0 13 false 0 6 0 0).1!")
+     (list "M22_ifd_hdr_empty_err_neg3"
+       "(h [] 0 27 false 0 10 0 0).2.1!!!!")
+     (list "M23_ifd_hdr_max_ent_off1"
+       "(h (List.replicate 10 0 ++ [1]) 2 15 false 6 8 6 0).2.2.1!!!!!")
+     (list "M24_ifd_hdr_trunc_err_neg4"
+       "(h (List.replicate 18 0 ++ [1]) 0 24 false 1 18 0 0).2.2.2.1!!!!!!")
+     (list "M25_short_repeat_first"
+       "(h (List.replicate 6 0 ++ [1]) 0 0 false false 0 0 0 0 3 0 0 0 0 0 0 3 0).1")
+     (list "M26_next_ifd_drop_req_exif"
+       "(h [] [] 0 0 false 15 0 0 0 0 0 0 0 0 0).2.2.2.1!!!")
+     (list "M27_next_ifd_allow_in_hdr"
+       "(h [] [] 0 0 false 0 0 0 0 0 0 4 0 0 0).2.2.2.2.2.1!!")
+     (list "M28_next_ifd_drop_ascending"
+       "(h [] [] 0 0 false 1 0 0 9 0 0 8 0 0 0).2.2.2.2.2.2.2.1!!!!")
+     (list "M29_next_ifd_odd_err_neg5"
+       "(h [] [] 0 0 false 0 0 0 0 0 0 9 0 0 0).2.2.2.2.2.2.1!!")
+     (list "M30_next_ifd_visited_err_neg4"
+       "((h [] (List.replicate 11 0 ++ [1]) 0 0 false 0 0 0 0 1 0 0 0 0 1).1!!).2!")
+     (list "M31_chain_hdr_err_neg4"
+       "(h [] [0] 0 0 false 0 0 0 0 0 0 0 0 0 0 0 0 0).2 1!!!")
+     (list "M32_omit_bps_single_bit"
+       (cat "h [0, 0, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 2, 0, 0, 0] (List.replicate 139 0)"
+            " false 0 24 8 1 3 0 12 100 0 1000 0 0 0 0!!"))
+     (list "M33_type_size_5_is_4"
+       "(h [] 0 0 false 0 0).1.2.2.2.2.1")
+     (list "M34_type_size_else_1"
+       "(h [] 0 0 false 0 0).2.1!")
+     (list "M35_entry_cnt_0_allow"
+       "(h [] 0 0 false 1 0).2.2.1!")
+     (list "M36_entry_val_voff_lt_4"
+       "(h (List.replicate 8 0 ++ [7]) 0 18 false 1 6).2.2.2.2.2!!!!")
+     (list "M37_entry_val_ovf_allow"
+       "(h [] 0 0 false 1 5).2.2.2.2.1!!!!")
+     (list "M38_main_dup_prev_err_neg7"
+       "(h [] 0 0 false 0 0 0 0 0 0 0).2.1!")
+     (list "M39_main_unsorted_drop"
+       "(h [] 0 0 false 251 0 0 1 0 0 0).2.2.1!!!")
+     (list "M40_main_seen_dup_drop"
+       "(h [0, 1] 0 0 true 0 0 1 0 1 0 0).2.2.2.1!!!!")
+     (list "M41_tracked_tag_322_zero"
+       "(h [] 0 0 false 0 0 0 0 0 0 0).1.2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "M42_width_allow_zero"
+       "((h [] 0 0 false 0 3 1 0 0 0).2.2.2.1!!).1!")
+     (list "M43_width_drop_pixel_bomb"
+       "((h (List.replicate 29 0 ++ [1]) 0 21 false 0 3 1 0 0 1).2.2.2.1!!).2.1!!!")
+     (list "M44_height_drop_pixel_bomb"
+       "((h (List.replicate 8 0 ++ [1]) 0 0 false 0 3 1 0 1 0).2.2.2.2!!).2.1!!!")
+     (list "M45_read_short_or_long_ty4"
+       "(h (List.replicate 13 0 ++ [1]) 0 3 false 0 0 0 0 0 0).1")
+     (list "M46_comp_drop_32773"
+       "(h [] 0 0 false 0 0 0 0 0 0 32773 0).1")
+     (list "M47_baseline_comp_allow_5"
+       "(h [] 0 0 false 0 0 0 0 0 0 5 0).2.1")
+     (list "M48_comp_drop_forbid_flag4"
+       "((h (List.replicate 9 0 ++ [7]) 0 0 true 7 3 1 0 0 0 0 0).2.2.2.2.2.2.1!!).2.1!!")
+     (list "M49_photometric_allow_7"
+       "(h [] 0 0 false 0 0 0 0 0 0 0 7).2.2.1")
+     (list "M50_planar_allow_3"
+       "(h (List.replicate 10 0 ++ [3]) 0 2 false 0 3 1 0 0 0 0 0).2.2.2.2.2.2.2.2.2.2.1!")
+     (list "M51_tile_width_drop_mod16"
+       "((h (List.replicate 8 0 ++ [1]) 0 0 false 0 3 1 0 0 0 0 0).2.2.2.2.2.2.2.2.2.2.2.1!).1")
+     (list "M52_tile_length_drop_mod16"
+       "((h (List.replicate 12 0 ++ [1]) 0 3 true 0 3 1 0 0 0 0 0).2.2.2.2.2.2.2.2.2.2.2.1!).2")
+     (list "M53_bps_loop_allow_65"
+       "(h [0, 0, 65] 2 false 0 0).2.1 1!!!")
+     (list "M54_bps_loop_skip_acc"
+       "(h (List.replicate 8 0 ++ [1]) 2 false 3 0).2.2.1 1!!!!")
+     (list "M55_ceil_div_floor"
+       "((h 1 2 0 0 0 0 0 0).2.1!!).1")
+     (list "M56_eff_rps_zero_not_h"
+       "(h 0 0 0 1 0 0 0 0).2.2.1!")
+     (list "M57_row_bytes_floor_rem"
+       "((h 0 0 1 0 0 0 1 0).2.2.2.2.2.1!!).1")
+     (list "M58_cover_rows_strict_gt"
+       "(h 0 0 1 1 0 0 1 1).2.2.2.2.2.2.2.2!!!!")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "M59_strip_allow_soff_4"
+       "(h (List.replicate 15 0 ++ [4]) 3 6 false false false 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 3 0).2.2.2.1 1!!!")
+     (list "M60_strip_drop_cum_budget"
+       "(h (List.replicate 18 0 ++ [44]) 10 57 false false false 0 0 0 0 0 0 0 0 1 3 0 0 3 0 0 1 4 0).2.2.2.1 1!!!")
+     (list "M61_strip_drop_uncomp_rows"
+       "(h (List.replicate 6 0 ++ [16]) 3 17 true false true 0 0 0 0 0 0 0 0 0 3 0 0 5 0 0 0 1 0).2.2.2.1 1!!!")
+     (list "M62_strip_drop_rps_card"
+       (cat "(h [0, 0, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 1, 0, 0, 0] 0 24 false true false 16 1"
+            " 2 1 8 1 0 0 0 4 12 4 1 100 0 0 0 0).2.2.2.2!"))
+     (list "M63_strip_short_reads_u32"
+       "(h (List.replicate 10 0 ++ [1]) 0 0 false false false 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0).1")
+     (list "M64_tile_count_drop_planes"
+       "(h [] [] 0 0 false false 0 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 0 0 0 0 1 1 3 0 0 0 0 0 0 0 0 0 0).2.1!!!!")
+     (list "M65_tile_allow_toff_4"
+       (cat "(h [0, 0, 4, 0, 1, 0, 0, 0, 5, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0] (List.replicate 139 0) 0"
+            " 24 false false 0 1 1 1 8 1 1 1 1 0 4 12 4 1 100 9 0 0 0 0 1 1 1 0 0 0 0 0 0 0 0 0 0).2.2.2.2.1 1!!!"))
+     (list "M66_tile_drop_uncomp_cov"
+       (cat "(h (List.replicate 21 0 ++ [19]) [] 6 26 true true 0 0 0 0 0 0 0 0 0 0 0 4 0 1 0 0 0 0 1 0 0 0 0 0 0"
+            " 0 0 0 0 0 0 0 0).2.2.2.2.1 1!!!"))
+     (list "M67_tile_drop_cnt_match"
+       (cat "(h [0, 0, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0] (List.replicate 139 0) 0"
+            " 24 false false 0 2 1 1 8 1 1 1 1 0 4 12 4 1 100 9 0 0 0 0 1 1 1 0 0 0 0 0 0 0 0 0 0).2.2.2.2.2.1!"))
+     (list "M68_tile_allow_rows_per_strip"
+       (cat "(h [0, 0, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 0, 0, 4, 0, 1, 0, 0, 0, 0, 0, 0, 0] (List.replicate 139 0) 0"
+            " 24 false false 0 1 1 1 8 1 1 1 1 0 4 12 4 1 100 9 0 0 0 0 1 1 1 30848 1 8 1 0 0 0 0 0"
+            " 0).2.2.2.2.2.2.2!!!"))
+     (list "M69_exif_circular_allow"
+       "(h [0, 135, 105] [] 0 0 true false 0 1 0 0 0 0 0 0 0).2.2.2.1!!!")
+     (list "M70_exif_ver_drop_ty_cnt"
+       (cat "((h (List.replicate 6 0 ++ [144, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 11]) [] 6 270 true false 0 0 0 0 0 0 0"
+            " 0 0).2.2.2.2.1!!!!!).1!"))
+     (list "M71_exif_dup_tag_err_neg11"
+       "(h [] [] 0 0 false false 0 0 0 0 0 0 0 0 0).1!")
+     (list "M72_exif_empty_err_neg4"
+       "((h [] [] 0 44 false false 0 0 0 30 0 0 0 0 0).2.2.2.2.2.2.2.2.2!!!).1!")
+     (list "M73_exif_cap_err_neg9"
+       "((h (List.replicate 13 0 ++ [1]) [] 3 21 false false 0 0 0 10 0 0 0 0 0).2.2.2.2.2.2.2.2.2!!!).2.1!!")
+     (list "M74_finish_baseline_mask_18"
+       "(h [] [0] 0 0 false 22 0 0 true (-2) 0 0 1 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0).1!!!")
+     (list "M75_finish_drop_base_comp"
+       "(h [] [0] 0 0 false 16 0 0 false 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0).2.2.1!!")
+     (list "M76_finish_drop_planar2"
+       "(h [] [0] 0 0 false 17 0 0 false 0 0 0 1 0 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0).2.2.1!!")
+     (list "M77_finish_drop_default_spp"
+       "(h [] [0] 0 0 false 0 0 0 false 0 0 0 0 2 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0).2.2.2.1!!!")
+     (list "M78_ranges_overlap_le"
+       "(h 0 1 0 0 [] [] 0 0 0 false false false 0 0 0 0 false 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0).1")
+     (list "M79_scan_main_err_neg6"
+       (cat "(h 0 0 0 0 [] [0] 0 0 0 false false false 0 0 0 0 false 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0"
+            " 0).2.2.2.1 1!!!"))
+     (list "M80_bump_vis_cnt_noop"
+       "(h [] [] 0 0 false 0 0 0 0 0 0 0 0 0 1).2.1!!")
+     (list "M81_bump_max_end_reads_137"
+       "(h [] (List.replicate 138 0 ++ [1]) 0 0 false 0 0 0 0 0 0 0 0 0 1).2.2.2.2.1!!")
+     (list "M82_exif_scratch_clobbers_137"
+       (cat "((h (List.replicate 8 0 ++ [1, 0, 0, 0, 1, 0, 1]) (List.replicate 139 0) (-2) 31 false 1 0 0 0 0 0 0 0"
+            " 0 0).2.2.2.2.2.2 10 0 (-1) 0 0 0 0 69!!!!!).2.1"))
+     (list "M83_enc_size_allow_samp_2"
+       "(h 1 1 2 0 0 0).1!")
+     (list "M84_X5_tile_budget"
+       (cat "(h [0, 0, 0, 9] [] 0 26 true false 0 0 0 0 0 0 0 0 0 0 0 0 0 0 9 0 0 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+            "0).2.2.2.2.1 1!!!"))
+     (list "M85_enc_check_paylen_neg12"
+       "((h 1 1 1 0 0 0).2.2.2.2!!!!!).1!")
+     (list "M86_enc_check_small_neg1"
+       "((h 1 1 1 1 0 0).2.2.2.2!!!!!).2.1!!")
+     (list "M87_enc_into_err_writes_0"
+       "h 0 0 0 [] 0 0 [1] 0!")
+     (list "M88_scan_first_bps_only"
+       (cat "h [2, 1, 3, 0, 3, 0, 0, 0, 36, 0, 0, 0, 17, 1, 4, 0, 1, 0, 0, 0, 8, 0, 0, 0, 23, 1, 4, 0, 1, 0, 0, 0,"
+            " 1, 0, 0, 0, 8, 0, 8, 0, 8, 0] (List.replicate 139 0) 0 42 false true false 16 1000 1000 0 0 0 371 1 1"
+            " 1 0 0 3 1 1 0 0 12 24 0 0 0 0 0 0 0 2 1!!!!"))
+     (list "M89_enc_into_pay_off_shift1"
+       "(h 3 1 1 (List.replicate 26 0 ++ [1]) 24 3 (List.replicate 177 0) 0!!!!!!).2.2 1!!")
+     (list "M90_enc_into_strip_shift1"
+       "(h 1 2 1 [0, 0] 0 2 (List.replicate 178 0 ++ [1]) 2!!!!!!).2.1 178!!")
+     (list "M91_err_msg_collide_1_2"
+       "(h 0).1.1")
+     (list "M92_err_msg_default_corrupt"
+       "(h 0).2!")
+     (list "M93_valid_p_allow_neg1"
+       "(h [] 0 0 0 0 0 0 0).1")
+     (list "M94_validate_bad_args_neg2"
+       "(h [] 0 0 0 0 0 0 0).2.1!")
+     (list "M95_copy_loop_writes_0"
+       "(h (List.replicate 31 0 ++ [1]) [0] 31 0 0 1 0 0 0 0!).2.2.2.2.2!! 0!!")
+     (list "M96_X9_long_pos"
+       "(h (List.replicate 13 0 ++ [1]) 1 0 false false 0 0 0 0 3 0 0 0 0 0 0 3 0).2.1!")
+     (list "M97_be_magic_ver_43"
+       "h.2.1")
+     (list "M98_exif_subifd_snext_0_rej"
+       "h.2.1.1")
+     (list "M99_ifd_hdr_oob_err_neg2"
+       "h.2.2.1")
+     (list "M100_enc_size_lim_gray_1"
+       "h.2.2.2.2.2.2.1")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

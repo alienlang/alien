@@ -1,0 +1,219 @@
+;;; Counterexamples of the rtp rtcp fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module rtp_rtcp_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "R001_flag_mux_val"
+       "(h 0 0 0 0 0).2.1")
+     (list "R002_flags_valid_hi30"
+       "(h 31 0 0 0 0).2.2.2.2.2.2.2.1")
+     (list "R003_max_fixnum_m1"
+       "(h 0 0 0 0 0).2.2.2.2.2.2.1")
+     (list "R004_check_span_off_lt_n"
+       "(h 0 0 3 3 0).2.2.2.2.2.2.2.2.2.2.2.2.2.2")
+     (list "R005_err_msg_empty_m1"
+       "(h 0 []).2.1")
+     (list "R006_meta_new_len9"
+       "(h 0 []).2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "R007_meta_rc_short_0"
+       "(h 0 []).2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1!")
+     (list "R008_clear_short_skip_len1"
+       "(h [] [0] 0 0 0 0 0 0 0).2.1 0!!")
+     (list "R009_rtcp_short_meta_lt9"
+       "((h [] (List.replicate 9 0) 0 0 0 0 0 0 0).2.2!).2.1")
+     (list "R010_rtp_short_meta_lt9"
+       "((h [] (List.replicate 9 0) 0 0 0 0 0 0 0).2.2!).1")
+     (list "R011_rtp_bad_meb_neg1"
+       "((h [] (List.replicate 10 0) 0 0 0 (-1) 0 0 0!).1!).1")
+     (list "R012_rtcp_mrp_allow0"
+       "((h [] (List.replicate 10 0) 0 0 0 0 0 0 0!).2.1!).1")
+     (list "R013_dedicated_rtp_drop_flags"
+       "(h ([177] ++ List.replicate 21 0) (List.replicate 10 0) 0 22 3 0 0 0 0!).2.2.2.1!!!!!!!!")
+     (list "R014_dedicated_rtcp_drop_flags"
+       "(h [128, 201, 0, 1, 0, 0, 0, 0] (List.replicate 10 0) 0 8 16 0 0 1 9!).2.2.2.2!!!!!!")
+     (list "R015_scalar_pkts_from_elems"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0 1 0!!!!!!!!!!!).2.2.2.2.2.2.2")
+     (list "R016_scalar_elems_from_pkts"
+       (cat "(h ([177] ++ List.replicate 15 0 ++ [190, 222, 0, 2, 0, 0, 0, 32] ++ List.replicate 7 0)"
+            " (List.replicate 10 0) 0 31 0 8 0 1 0!!!!!!!!!!!).2.2.2.2.2.2.2"))
+     (list "R017_demux_pt_lo193"
+       "(h [128, 192, 0, 0] (List.replicate 10 0) 0 4 0 0 0 1 0!!!!!!!!!!!).2.2.2.1!!!!")
+     (list "R018_demux_pt_hi222"
+       "(h [128, 223, 0, 0, 0] (List.replicate 10 0) 0 5 0 0 0 1 0!!!!!!!!!!!).2.2.2.1!!!!")
+     (list "R019_demux_force_mux_drop"
+       "(h ([177, 95] ++ List.replicate 15 0) (List.replicate 10 0) 0 17 0 0 0 1 0!!!!!!!!!!!).2.2.2.2.1!!!")
+     (list "R020_valid_pred_gt1"
+       "(h ([144] ++ List.replicate 15 0) (List.replicate 10 0) 0 16 0 0 0 1 0!!!!!!!!!!!).1")
+     (list "R021_zero_bytes_shift_start"
+       "h [0, 0, 0, 0, 0, 1] 5 1")
+     (list "R022_zero_bytes_skip_n1"
+       "h (List.replicate 6 0 ++ [1]) 6 1")
+     (list "R023_rtp_slen_lt11"
+       "(h [] (List.replicate 10 0) 0 11 0 0 0 0).1!")
+     (list "R024_rtp_ver_ne3"
+       "(h [0, 0, 234] (List.replicate 10 0) 2 19 0 0 0 0).2.1!!")
+     (list "R025_rtp_no_ext_ignore_csrc"
+       "(h (List.replicate 12 0 ++ [133]) (List.replicate 10 0) 12 37 0 0 0 5).2.2.2.2.2!!!!!!!")
+     (list "R026_rtp_no_ext_drop_flags"
+       "(h ([160] ++ List.replicate 21 0 ++ [1]) (List.replicate 10 0) 0 23 4 0 0 0).2.2.2.2.2!!!!!!!")
+     (list "R027_rtp_csrc_mul2"
+       "(h [0, 0, 0, 170] (List.replicate 10 0) 3 39 0 0 0 0).2.2.2.2.1!!!")
+     (list "R028_ext_forbid_drop"
+       "(h [150] (List.replicate 10 0) 0 63 2 0 0 0!!!!!!!).1!")
+     (list "R029_ext_hdr_err4"
+       "(h [177] (List.replicate 10 0) 0 16 0 0 0 0!!!!!!!).2.1!")
+     (list "R030_ext_oob_p4"
+       "(h ([177] ++ List.replicate 18 0 ++ [2]) (List.replicate 10 0) 0 27 0 8 0 0!!!!!!!).2.2.1!")
+     (list "R031_ext_max_bytes_p4"
+       (cat "(h (List.replicate 6 0 ++ [147] ++ List.replicate 26 0 ++ [2]) (List.replicate 10 0) 6 63 0 7 0"
+            " 0!!!!!!!).2.2.1!"))
+     (list "R032_rtp_ssrc_read_off9"
+       "(h 0 0 0 0 1 [] (List.replicate 12 0) (List.replicate 10 0) 0 0 0 0 0 0 0 0!!!!!!!!!!!!!!!!!!!!!!!!!!!).1!")
+     (list "R033_ext1_max_elems_gt"
+       "(h [96] 48862 0 3 0 0 0 0 0!).2.2.2.1!!!")
+     (list "R034_ext1_overrun_p1"
+       "(h [0, 0, 0, 201] 0 0 0 1 3 13 0 1!).2.2.2.2.2.1!!!!!!")
+     (list "R035_ext1_id15_to14"
+       "(h [255] 0 0 0 0 0 1 0 1!).2.2.2.2.1!!!!")
+     (list "R036_ext1_id0_stop_drop"
+       "(h [0, 0, 1] 0 0 0 0 2 3 0 1!).2.2.2.2.1!!!!")
+     (list "R037_ext2_max_elems_gt"
+       "(h [1] 0 0 0 1 0 3 1 3!).2.2.2.2.2.2.1!!!!")
+     (list "R038_ext2_appbits_exact4096"
+       "(h (List.replicate 25 0 ++ [1]) 4102 25 1 0 0 0 0 0!).2.1!!!")
+     (list "R039_ext2_overrun_p1"
+       "(h (List.replicate 12 0 ++ [1, 15]) 0 0 0 1 12 28 0 1!).2.2.2.2.2.2.1!!!!")
+     (list "R040_rtp_pad_forbid_drop"
+       "(h (List.replicate 16 0 ++ [1]) (List.replicate 10 0) 0 17 1 0 0 0 0 0 0 6 0).1!!")
+     (list "R041_rtp_pad_zero_ok"
+       "(h [] (List.replicate 10 0) 0 1 1 0 0 0 0 0 0 0 0).1!!")
+     (list "R042_rtp_pad_nonzero_drop"
+       "(h (List.replicate 10 0 ++ [1, 3]) (List.replicate 10 0) 0 12 1 0 0 0 0 0 0 8 0).1!!")
+     (list "R043_rtp_pad_max_pay_p1"
+       "(h (List.replicate 6 0 ++ [1]) (List.replicate 10 0) 0 7 1 0 0 0 0 3 0 0 2).2.1!!!!!!!")
+     (list "R044_rtp_nopad_max_pay_p1"
+       "(h [] (List.replicate 10 0) 0 2 0 0 0 0 0 0 0 0 1).2.2.1!!")
+     (list "R045_rtp_ext_hdr_end_p1"
+       "(h ([144] ++ List.replicate 15 0) (List.replicate 10 0) 0 16 0 0 0 0!!).2.2.2.2.1")
+     (list "R046_rtp_csrc_hdr_end_m4"
+       "(h ([0, 0, 0, 0, 128] ++ List.replicate 14 0) (List.replicate 10 0) 4 15 0 0 0 10!!).2.2.1")
+     (list "R047_rtcp_pad_forbid_drop"
+       "(h (List.replicate 15 0 ++ [4]) 16 10 1 4).2.1!!")
+     (list "R048_rtcp_pad_pkt_ok"
+       "(h [] 0 0 1 0).2.1!!")
+     (list "R049_rtcp_pad_align_drop"
+       "(h [0, 0, 1] 3 8 1 0).2.1!!")
+     (list "R050_rtcp_pad_overrun"
+       "(h [8] 1 10 1 0).2.1!!")
+     (list "R051_rtcp_pad_nonzero_drop"
+       "(h (List.replicate 31 0 ++ [1, 4]) 33 8 1 27).2.1!!")
+     (list "R052_rtcp_sr_min24"
+       "(h [] 0 0 0 26).1")
+     (list "R053_rtcp_rr_min4"
+       "(h [] 0 0 0 4).2.1")
+     (list "R054_rtcp_bye_reason_as_ssrc"
+       "(((h [128, 203, 0, 1, 1, 97, 0, 0] (List.replicate 10 0) 0 8 0 1).2.2.2.2.2!!!!!!!!).2.2!!!).2.2.2.2.2.1")
+     (list "R055_rtcp_first_ssrc_guard_ge4"
+       "(((h [128, 202, 0, 0, 0, 0, 1] (List.replicate 10 0) 0 7 0 1).2.2.2.2.2!!!!!!!!).2.2!!!).2.2.2.2.2.1")
+     (list "R056_rtcp_bye_trailing_drop"
+       "(h [] 0 0 0 6).2.2.2.2.1!")
+     (list "R057_rtcp_bye_nullpad_drop"
+       "(h [0, 0, 0, 0, 0, 1] 0 0 0 8).2.2.2.2.1!")
+     (list "R058_rtcp_app_min8"
+       "(h [] 0 204 0 10).2.2.2.2.2.1!")
+     (list "R059_rtcp_rtpfb_nack_min12"
+       "(h [] 0 0 1 12).2.2.2.2.2.2.1")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "R060_rtcp_psfb_min8"
+       "(h [] 0 206 0 8).2.2.2.2.2.1!")
+     (list "R061_rtcp_rsi_min8"
+       "(h [] 0 0 0 12).2.2.2.2.2.2.2.2.1")
+     (list "R062_sdes_no_end_ok"
+       "(h [] 0 0 0 0 0 0 0 false!).1!")
+     (list "R063_sdes_chunk_hdr_ok"
+       "(h [] 0 0 0 1 1 0 0 false!).2.2.2.2.2.2.1!!")
+     (list "R064_sdes_item_overrun_ok"
+       "(h [1, 1] 0 0 2 0 1 0 0 false!).2.2.2.1!!!!")
+     (list "R065_sdes_trailing_ok"
+       "(h [] 0 0 1 0 0 0 0 false!).2.2.2.2.2.1!")
+     (list "R066_sdes_nzpad_drop"
+       "(h [0, 1] 0 0 6 0 1 0 0 false!).2.1!!!!")
+     (list "R067_sdes_align_from_p"
+       "(h [] 0 1 5 0 1 0 0 false!).2.2.1!!!!!")
+     (list "R068_sdes_empty_cname_ok"
+       "(h [0, 0, 1] 1 2 7 0 3 0 0 false!).2.2.2.2.1!!!!!")
+     (list "R069_xr_trunc_ok"
+       "(h [] 0 0 0 0 0 0!).2.2.2.1!")
+     (list "R070_xr_end_err9"
+       "(h [] 0 0 0 0 0 0!).1!")
+     (list "R071_xr_blk_overrun_ok"
+       "(h [0, 0, 1] 0 0 5 1 0 0!).2.1!")
+     (list "R072_xr_start_cur4"
+       "(h (List.replicate 8 0 ++ [1]) 2 0 0 0 0 12!).2.2.2.2!")
+     (list "R073_rtcp_max_pkts_gt"
+       "(h [] (List.replicate 10 0) 0 0 0 0).1!")
+     (list "R074_rtcp_ver_ne3"
+       "(h [170] (List.replicate 10 0) 0 6 0 1).2.2.2.1!!!!")
+     (list "R075_rtcp_pt_range_err9"
+       "(h [170] (List.replicate 10 0) 0 6 0 1).2.2.2.1!!!!")
+     (list "R076_rtcp_strict_first_drop"
+       "(h [128, 202] [0, 0, 0] 0 6 82 1).2.2.2.2.1!!!!!!!!")
+     (list "R077_rtcp_strict_pad_last_drop"
+       "(h [0, 0, 0, 0, 0, 182, 202] ([0, 0, 1] ++ List.replicate 7 0) 5 15 31 2).2.2.2.2.1!!!!!!!!")
+     (list "R078_rtcp_slen_lt3"
+       "(h [] (List.replicate 10 0) 0 3 0 0 0 0 0 0!).1!")
+     (list "R079_rtcp_preflight_ver3"
+       "(h [177] (List.replicate 10 0) 0 4 0 0 0 0 0 0!).2.2.1!!!")
+     (list "R080_rtcp_preflight_maxpay_p1"
+       "(h [128] (List.replicate 10 0) 0 19 0 0 0 0 18 0!).2.2.1!!!")
+     (list "R081_rtcp_strict_cname_drop"
+       "(h [] [0] 0 0 0 0 16 0 0 0!).2.2.2.1!!!")
+     (list "R082_rtcp_kind_1"
+       "(h [] [0] 0 0 0 0 0 0 0 0!).2.2.2.2.1!!")
+     (list "R083_rtcp_short_meta_replaces"
+       "(h [] [] 0 0 0 0 0 0 0).2.1")
+     (list "R084_demux_short_meta_replaces"
+       "(h [] [] 0 0 0 0 0 0 0).2.2")
+     (list "R085_enc_size_11"
+       "(h 0 0 0 0 0 [] 0 0 0 0).1")
+     (list "R086_enc_chk_marker_gt2"
+       "(h 2 0 0 0 0 [] 0 0 15 0).2.1")
+     (list "R087_enc_chk_pt_gt128"
+       "(h 0 128 0 0 0 [] 0 0 17 0).2.1")
+     (list "R088_enc_chk_dst_11"
+       "(h 0 0 0 0 0 [0, 0, 0] 0 3 16 2).2.1")
+     (list "R089_copy_span_skip_last"
+       "(h [0, 0, 0, 1] [0] 3 0 0 1!!!!!).2.1 0!!")
+     (list "R090_copy_span_zero_byte"
+       "(h [0, 0] [0, 0, 1] 0 1 1 1!!!!!).2.1 0!!")
+     (list "R091_enc_into_clobber_err"
+       "(h 0 0 0 0 0 [] 0 0 [1] 0).1!")
+     (list "R092_enc_into_copy_dp11"
+       "((h 0 0 0 0 1 [0] 0 1 (List.replicate 13 0) 0).2!!!!!!!!!!!!!!!!!!).2.2.2.2.2.2.2.1")
+     (list "R093_enc_into_drop_payoff"
+       "((h 0 0 0 0 0 [1, 0] 1 1 (List.replicate 13 0) 0).2!!!!!!!!!!!!!!!!!!).2.2.2.2.2.2.2.2 0!!")
+     (list "R094_enc_into_reject_empty"
+       "((h 0 0 0 0 0 [] 0 0 (List.replicate 12 0) 0).2!!!!!!!!!!!!!!!!!!).2.2.2.1")
+     (list "R095_enc_wrap_cap12"
+       "(h 0 0 0 0 0 [0] 0 1).2.2!!!")
+     (list "R096_enc_failed_check_returns_buffer"
+       "(h 0 0 0 0 0 [] 0 1).2.1!!!")
+     (list "R097_rtp_ext_profile_48863"
+       "h"
+       "  rw [witnessRtpBuf_eq] at k\n  revert k\n  decide +kernel\n")
+     (list "R098_rtcp_sdes_cnt_drop"
+       "h"
+       "  rw [witnessRtcpBuf_eq] at k\n  revert k\n  decide +kernel\n")
+     (list "R099_rtcp_pkt_overrun_err8"
+       "h"
+       "  rw [witnessErrBufs_eq] at k\n  revert k\n  decide +kernel\n")
+     (list "R100_rtp_seq_read_off3"
+       "h"
+       "  rw [witnessEncBufs_eq] at k\n  revert k\n  decide +kernel\n")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

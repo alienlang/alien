@@ -1,0 +1,234 @@
+;;; Counterexamples of the net pkt fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module net_pkt_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "m01_flag_has_eth"
+       "(h 0 0).1")
+     (list "m02_flag_verify_csum"
+       "(h 0 0).2.1")
+     (list "m03_flag_forbid_frags"
+       "(h 0 0).2.2.1")
+     (list "m04_ipv6_frag_drop_unfrag"
+       (cat "((((h (List.replicate 50 0 ++ [255, 248, 0, 0, 0, 0]) (List.replicate 10 0) 0 0 48 56 44 0 0 0 56 56 0"
+            " 8 8 1500 1!).2!).2.1!!).2.2.2.2)!!!!!!"))
+     (list "m05_ipv4_mf_align8"
+       (cat "((((((h (List.replicate 6 0 ++ [69, 0, 1, 0, 0, 0, 54]) (List.replicate 10 0) 3 3 511 0 0 0 "
+            "0).2!).2.2!!!!!).2!).2.2!).2!).1!!"))
+     (list "m06_flags_valid_hi"
+       "(h 64 0).2.2.2.2.2.2.1")
+     (list "m07_check_span_slen_gt0"
+       "(h [] [] [] 0 0 0 0 0 0).1")
+     (list "m08_check_span_off_lt_n"
+       "(h [] [] [] 4294967294 4294967294 0 0 0 0).1")
+     (list "m09_get_be16_shift"
+       "(h [] [0, 0] [] 0 0 0 0 0 256).2.2.2.2.2.2.1!!!!")
+     (list "m10_put_be16_lo_mask"
+       "(h [] [0, 0] [] 0 0 0 0 0 255).2.2.2.2.2.2.1!!!!")
+     (list "m11_put_be32_hi_mask"
+       "((h [] [0, 0, 0, 0] [] 0 0 0 0 0 4294967295).2.2.2.2.2.2.2.1!!!!).1")
+     (list "m12_meta_new_init"
+       "(h [] 0 0 0 0 0 0 0 0 0 0 0).2.1")
+     (list "m13_meta_new_len"
+       "(h [] 0 0 0 0 0 0 0 0 0 0 0).1")
+     (list "m14_meta_rc_short"
+       "(h [] 0 0 0 0 0 0 0 0 0 0 0).2.2.1!")
+     (list "m15_meta_fail_slot1"
+       "((h (List.replicate 10 0) 0 0 0 0 0 0 0 0 0 0 0).2.2.2!).2.2.2.2 1!!")
+     (list "m16_clear_short_meta_val"
+       "(h [0]).2 0!!")
+     (list "m17_clear_short_meta_skip0"
+       "(h [0]).2 0!!")
+     (list "m18_validate_short_meta_guard"
+       "((h [] (List.replicate 9 0) 0 0 0 0 0 0).1!).1")
+     (list "m19_validate_max_ext_zero"
+       "((h [] (List.replicate 10 0) 0 0 0 0 1 1).2!!).1")
+     (list "m20_validate_max_tcp_zero"
+       "((h [] (List.replicate 10 0) 0 0 0 1 0 1).2!!).1")
+     (list "m21_validate_max_pay_zero"
+       "((h [] (List.replicate 10 0) 0 0 0 1 1 0).2!!).1")
+     (list "m22_validate_bad_args_err"
+       "((h [] (List.replicate 10 0) 0 0 0 0 0 0).2!!).1")
+     (list "m23_csum_fold_invert"
+       "(h [] 0 0 1).2.2.2.2.2.2.2!!")
+     (list "m24_csum_fold_no_invert"
+       "(h [] 0 0 1).2.1!!")
+     (list "m25_csum_fold_drop_carry"
+       "(h [] 0 0 65536).2.2.2.2.2.2.2!!")
+     (list "m26_csum_bad_span_ret"
+       "(h [] 0 1 0).2.2.1!")
+     (list "m27_csum_odd_byte_pad"
+       "(h [1] 0 0 0).2.2.2.2.2.2.1!!")
+     (list "m28_vlan_8021q_drop"
+       "(h [] [] 0 0 0 0 33024 0 0 0 0).1")
+     (list "m29_vlan_8021ad_drop"
+       "(h [] [] 0 0 0 0 34984 0 0 0 0).1")
+     (list "m30_dispatch_ipv4_etype"
+       "(h [] (List.replicate 10 0) 0 31 0 0 2048 0 0 0 0).2.1!")
+     (list "m31_dispatch_bad_etype_err"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0 0 0 0 0).2.2.2!!")
+     (list "m32_eth_min_len_err"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0 0).1!")
+     (list "m33_eth_vlan1_count"
+       (cat "((h (List.replicate 12 0 ++ [129, 0, 0, 0, 8, 0, 69, 0, 0, 32]) (List.replicate 10 0) 0 63 0 0 0"
+            " 12).2.1!).2.2.1!!!"))
+     (list "m34_eth_vlan2_count"
+       (cat "((h (List.replicate 12 0 ++ [129, 0, 0, 1, 129, 0, 0, 2, 8, 0, 69, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0,"
+            " 10, 0, 0, 1, 10, 0, 0, 2, 0, 1, 0, 2, 0, 8, 0, 0]) (List.replicate 10 0) 0 50 1 8 8"
+            " 1500).2.1!).2.2.2.2.2!!!!"))
+     (list "m35_eth_vlan3_err"
+       (cat "((h (List.replicate 12 0 ++ [129, 0, 0, 0, 129, 0, 0, 0, 129]) (List.replicate 10 0) 0 29 0 0 0"
+            " 0).2.1!).2.2.2.2.1!!!!"))
+     (list "m36_raw_l3_empty_err"
+       "(((h [] (List.replicate 10 0) 0 0 0 1 1 1).2.2!!!!!!!).2!).1!")
+     (list "m37_raw_l3_bad_ver_err"
+       "(((h [0] (List.replicate 10 0) 0 1 0 1 1 1).2.2!!!!!!!).2!).2.2.2!!!")
+     (list "m38_ipv4_opts_eol_err"
+       "((h [] 0 1 1!).2.2.1!!).1!")
+     (list "m39_ipv4_opts_nop_step"
+       "((h [0, 0, 0, 0, 1, 32] 4 9 3!).2.2.1!!).2.1!")
+     (list "m40_ipv4_opts_olen_lt2"
+       "(((h [0, 0, 255, 1] 2 4 2!).2.2.1!!).2.2.2!!!).1!")
+     (list "m41_ipv4_opts_trunc_hdr"
+       "(((h [7, 2] 0 2 1!).2.2.1!!).2.2.2!!!).2!!")
+     (list "m42_ipv4_min_len"
+       "((h [] (List.replicate 10 0) 0 0 20 0 0 0 0).2!).1!")
+     (list "m43_ipv4_bad_ver_err"
+       "((h [] (List.replicate 10 0) 0 0 28 0 0 0 0).2!).1!")
+     (list "m44_ipv4_ihl_lt5"
+       "((h (List.replicate 12 0 ++ [68, 0, 1]) (List.replicate 10 0) 11 1 511 0 0 0 0).2!).2.1!!")
+     (list "m45_ipv4_tcp_rfc1858"
+       (cat "(((((((h (List.replicate 6 0 ++ [72, 0, 1, 0, 0, 0, 0, 1, 0, 6]) (List.replicate 10 0) 2 4 256 0 0 0"
+            " 0).2!).2.2!!!!!).2!).2.2!).2!).2!).2!!!"))
+     (list "m46_ipv4_csum_err_code"
+       "(((h (List.replicate 91 0 ++ [71, 0, 1]) (List.replicate 10 0) 5 86 511 0 2 0 0).2!).2.2!!!!!).1!!")
+     (list "m47_ipv4_forbid_opts_err"
+       "((((h (List.replicate 7 0 ++ [74, 0, 1]) (List.replicate 10 0) 1 6 511 0 13 0 0).2!).2.2!!!!!).2!).1!!")
+     (list "m48_ipv4_frag_overflow"
+       (cat "(((((((h (List.replicate 33 0 ++ [76, 0, 8, 0, 0, 0, 31]) (List.replicate 10 0) 32 1 4095 0 0 0"
+            " 0).2!).2.2!!!!!).2!).2.2!).2!).2!).1!!"))
+     (list "m49_ipv4_dispatch_l4_off"
+       "h (List.replicate 18 0 ++ [73, 0, 0, 38]) (List.replicate 10 0) 12 6 63 0 0 0 2!!!!!!!!!")
+     (list "m50_ipv4_dispatch_l4_len"
+       "h (List.replicate 7 0 ++ [72, 0, 0, 47]) (List.replicate 10 0) 0 7 84 0 0 0 21!!!!!!!!!")
+     (list "m51_ipv4_dispatch_nonfirst"
+       "h (List.replicate 18 0 ++ [69, 0, 0, 32, 0, 0, 0, 0, 0, 1]) (List.replicate 10 0) 18 0 42 0 0 0 6!!!!!!!!!")
+     (list "m52_ipv6_ext_drop_hbh"
+       "(h [] [] 0 0 0 0 0 0 0 0 0).1")
+     (list "m53_ipv6_ext_drop_dstopt"
+       "(h [] [] 0 0 0 0 0 0 0 0 60).1")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "m54_ipv6_min_len"
+       "((h [] (List.replicate 10 0) 0 0 40 0 0 0 0 0 0).2.2!).1!")
+     (list "m55_ipv6_bad_ver_err"
+       "((h [] (List.replicate 10 0) 0 0 43 0 0 0 0 0 0).2.2!).1!")
+     (list "m56_ipv6_plen_oob"
+       "((h [0, 0, 0, 0, 0, 100, 0, 0, 0, 0, 23] (List.replicate 10 0) 2 3 62 0 0 0 0 0 0).2.2!).2.1!!")
+     (list "m57_ipv6_frag_dup_err"
+       "(((h [] (List.replicate 10 0) 0 0 0 0 44 0 3 0 0 0 0 0 0 0 1!).2!).2.1!!).1!")
+     (list "m58_ipv6_frag_m_align8"
+       (cat "(((h (List.replicate 16 0 ++ [1]) (List.replicate 10 0) 0 0 13 41 44 0 0 0 0 0 0 1 0 0"
+            " 1!).2!).2.1!!).2.2.2.2!!!!!!"))
+     (list "m59_ipv6_frag_overflow"
+       "(((h [0, 0, 0, 110] (List.replicate 10 0) 38 19 0 65537 44 0 0 0 0 0 0 1 0 0 1!).2!).2.1!!).2.2.2.2!!!!!!")
+     (list "m60_ipv6_hbh_not_first"
+       "((h [0, 0, 1] (List.replicate 10 0) 0 0 2 12 0 1 0 0 0 0 0 2 0 0 1!).2!).2.2!!!")
+     (list "m61_ipv6_dup_routing"
+       "((h [0, 0, 0, 0, 1] (List.replicate 10 0) 0 0 4 0 43 0 1 0 0 0 0 1 0 0 1!).2!).2.2!!!")
+     (list "m62_ipv6_rh0_allow"
+       "((h (List.replicate 7 0 ++ [1]) (List.replicate 10 0) 0 0 7 24 43 0 0 0 0 0 0 1 0 0 1!).2!).2.2!!!")
+     (list "m63_ipv6_frag_step_len"
+       "((h [0, 1] (List.replicate 10 0) 0 0 1 10 44 0 0 0 0 0 0 1 0 0 1!!!!!!).1!!!!!).2!")
+     (list "m64_ipv6_frag_pay_bounds"
+       (cat "((h ([96, 0, 0, 0, 0, 8, 44, 64] ++ List.replicate 16 1 ++ List.replicate 16 2 ++ [17, 0, 0, 8, 0, 0,"
+            " 0, 0]) (List.replicate 10 0) 0 48 0 8 8 1500)!).2.2.2.2.2.2.2.1"))
+     (list "m65_ipv6_ext_hlen_calc"
+       "(h [1] (List.replicate 10 0) 0 0 0 9 0 0 0 0 0 0 0 1 0 1 1!!!!!!).2!!!!!!")
+     (list "m66_tcp_syn_fin_allow"
+       "(h 3 0).1")
+     (list "m67_tcp_syn_rst_allow"
+       "(h 6 0).1")
+     (list "m68_tcp_fin_rst_allow"
+       "(h 5 0).1")
+     (list "m69_tcp_null_allow"
+       "(h 0 0).1")
+     (list "m70_tcp_xmas_allow"
+       "(h 41 1).1")
+     (list "m71_tcp_urg_uptr0_allow"
+       "(h 33 0).1")
+     (list "m72_tcp_opts_eol_err"
+       "((h [] 0 1 0 0 1!).2.2.1!!).1!")
+     (list "m73_tcp_opts_cap_off1"
+       "((h [170, 2] 0 2 1 1 1!).2.2.1!!).2.1!!")
+     (list "m74_tcp_opts_olen_lt2"
+       "(((h [0, 2, 1] 1 3 0 3 3!).2.2.1!!).2.2.2.2!!!!).1!")
+     (list "m75_tcp_opts_olen_oob"
+       "(((h (List.replicate 14 0 ++ [4, 4]) 14 17 0 1 1!).2.2.1!!).2.2.2.2!!!!).1!")
+     (list "m76_finish_trailing_err"
+       "(h 0 0 0 0 0 0 0 0 0 0 1 33 0 (List.replicate 10 0)).1!!")
+     (list "m77_finish_max_pay_off1"
+       "((h 0 0 0 0 0 0 10 0 0 0 0 0 10 (List.replicate 10 0)).2!).2!")
+     (list "m78_finish_max_pay_err"
+       "((h 0 0 0 0 0 0 1 0 0 0 0 0 0 (List.replicate 10 0)).2!).1!")
+     (list "m79_udp_min_len"
+       (cat "((((h (List.replicate 19 0 ++ [1]) (List.replicate 10 0) 13 0 17 0 0 2 8 0 0 0 0 0 "
+            "true).2.2.1!).2!).1!).2!!"))
+     (list "m80_udp_ulen_lt8"
+       "((((h (List.replicate 7 0 ++ [7]) (List.replicate 10 0) 0 0 17 0 0 2 15 0 0 0 0 0 false).2.2.1!).2!).2!).1!")
+     (list "m81_udp_first_frag_ulen"
+       "((((h (List.replicate 7 0 ++ [1]) (List.replicate 10 0) 2 0 17 0 0 1 10 0 0 0 0 0 true).2.2.1!).2!).1!).2!!")
+     (list "m82_tcp_min_len"
+       (cat "((((h (List.replicate 17 0 ++ [93]) (List.replicate 10 0) 3 0 6 0 0 2 20 0 0 0 0 0"
+            " false).2.2.2.1!).2!).2.2!!!).2!"))
+     (list "m83_tcp_doff_lt5"
+       (cat "(((h (List.replicate 23 0 ++ [77]) (List.replicate 10 0) 1 0 6 0 0 10 31 0 0 0 0 0 "
+            "false).2.2.2.1!).2!).1!"))
+     (list "m84_tcp_strict_flags_err"
+       (cat "(((h (List.replicate 18 0 ++ [161]) (List.replicate 10 0) 3 0 6 0 0 3 58 0 0 26 0 0 "
+            "false).2.2.2.1!).2!).2.1!!!!"))
+     (list "m85_icmp_min_len"
+       "((h [] (List.replicate 10 0) 0 4 1 0 0 0 8 0 0 0 0 0 false).2.2.2.2.1!).2!")
+     (list "m86_valid_pred_invert"
+       "(h [] 0 0 0 0 0 0 0).2.1")
+     (list "m87_err_msg_ok"
+       "(h [] 0 0 0 0 0 0 0).2.2.1")
+     (list "m88_err_msg_dup_11_12"
+       "(h [] 0 0 0 0 0 0 0).2.2.2.2.2.2.2.2.2.2")
+     (list "m89_enc_size_max_pay"
+       "(h 0 0 0 0 0 65508 0 0 []).2.1!")
+     (list "m90_enc_size_hdr_len"
+       "(h 0 0 0 0 0 0 0 0 []).1!")
+     (list "m91_enc_check_src_port_hi"
+       "(h 0 0 65536 0 0 0 63 0 []).2.2.2!")
+     (list "m92_enc_check_dst_ip_hi"
+       "(h 0 4294967296 0 0 0 0 63 0 []).2.2.2!")
+     (list "m93_enc_into_err_corrupt"
+       "(h 0 0 0 0 0 0 0 [] [1]).1!")
+     (list "m94_enc_payload_off_shift"
+       "(h 0 0 0 0 1 3 0 [0, 0, 0, 1] (List.replicate 45 0)!!!!!!!!!!!!).1 1!!")
+     (list "m95_enc_ipv4_csum_const"
+       "(h 0 0 0 0 0 0 0 [] (List.replicate 42 0)!!!!!!!!!!!!).2.2.2.2.2.2.2.2.2")
+     (list "m96_enc_udp_len_hdr"
+       "(h 0 0 0 0 0 0 0 [] (List.replicate 42 0)!!!!!!!!!!!!).2.2.2.2.2.2.2.2.1")
+     (list "m97_enc_alloc_bad_cap"
+       (cat "(h 0 0 0 0 0 65507 0 1 1 1 65507 (List.replicate 65507 0) (List.replicate 65549 0) (List.replicate 10"
+            " 0)!!!!!!!!!!!!!!!!!!!!).2.2.1"))
+     (list "m98_udp_sport_offset"
+       (cat "((((h (List.replicate 6 0 ++ [1, 0, 0, 0, 1]) (List.replicate 10 0) 4 0 17 0 0 2 10 0 0 0 0 2 "
+            "true).2.2.1!).2!).1!).2!!"))
+     (list "m99_tcp_dport_offset"
+       (cat "((((h ([0, 0, 0, 0, 1] ++ List.replicate 7 0 ++ [254]) (List.replicate 10 0) 0 0 6 0 0 0 63 0 0 0 0 "
+            "5 false).2.2.2.1!).2!).2.2!!!).2!"))
+     (list "m100_ipv4_mf_bit_shift"
+       "h.2.2.2.2.2.1")
+     (list "m101_flags_all"
+       "h.1")
+     (list "m102_flags_tcp"
+       "h")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

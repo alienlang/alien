@@ -1,0 +1,255 @@
+;;; Counterexamples of the brotli fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module brotli_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "B001_flag_none_1"
+       "(h 0 0).1")
+     (list "B002_prefix_valid_p_gt0"
+       "(h (List.replicate 7 0 ++ [6]) 7 1 0 0).2.1")
+     (list "B003_comp_stop_rc0"
+       "((h [0, 0, 0, 0, 0] (List.replicate 10 0) 0 0 36 0 1 1!!!!!!!).2.2.2.2!!!).1")
+     (list "B004_X10_next_hdr_5nib_no_uncomp"
+       "((h [0, 0, 0, 0] 0 131071 0).2.2.2.2.1!!!!).2.2.2")
+     (list "B005_X22_next_hdr_6nib_no_uncomp"
+       "((h [0, 0, 0, 0] 0 1048577 0).2.2.2.2.2!!!).2.2.2.2")
+     (list "B006_flag_req_nonempty_32"
+       "(h 0 0).2.2.2.2.2.1")
+     (list "B007_flags_valid_lo1"
+       "(h 0 0).2.2.2.2.2.2.1")
+     (list "B008_flags_valid_hi30"
+       "(h 31 0).2.2.2.2.2.2.1")
+     (list "B009_flag_set_bit1_zero"
+       "(h 0 0).2.2.2.2.2.2.2.1")
+     (list "B010_span_pos_neg1"
+       "(h 0 (-1) 0 0 0 0 [] []).1")
+     (list "B011_span_k_ge1"
+       "(h 0 0 0 0 0 0 [] []).1")
+     (list "B012_span_k_oob1"
+       "(h 0 0 1 0 0 0 [] []).1")
+     (list "B013_meta_new_init0"
+       "(h 0 0 0 0 0 0 [] []).2.2.2.2.2.2.2.2.2")
+     (list "B014_meta_rc_short_0"
+       "((h [] 0 0 0 0 0 0 0 0 0 0 0 0).2.2.1!).2")
+     (list "B015_clear_short_meta_val0"
+       "(h [0] 0 0 0 0 0 0 0 0 0 0 0 0).2.1!!")
+     (list "B016_clear_short_meta_skip_last"
+       "(h [0] 0 0 0 0 0 0 0 0 0 0 0 0).2.1!!")
+     (list "B017_meta_write_short_noop"
+       "((h [0] 0 0 0 0 0 0 0 0 0 0 0 0).2.2.1!).1")
+     (list "B018_meta_fail_stale_s1"
+       "((h (List.replicate 10 0) 0 1 0 0 0 0 0 0 0 0 0 0).2.2.2!).2!!")
+     (list "B019_val_skip_flags"
+       "(h [] (List.replicate 10 0) 0 0 33 11 0 1).1!")
+     (list "B020_val_max_wb_lt9"
+       "(h [] (List.replicate 10 0) 0 0 0 9 0 1).1!")
+     (list "B021_varu8_neg_bp_skip"
+       "(h [] (-1) 0).1!")
+     (list "B022_val_max_uncomp_neg1"
+       "(h [] (List.replicate 10 0) 0 0 0 10 (-1) 1).1!")
+     (list "B023_val_max_blocks_lt0"
+       "(h [] (List.replicate 10 0) 0 0 0 13 0 0).1!")
+     (list "B024_val_off_slen_cap16"
+       "((h (List.replicate 17 0) (List.replicate 10 0) 17 0 0 11 0 1).2!).2")
+     (list "B025_val_empty_err1"
+       "((h [] (List.replicate 10 0) 0 0 0 10 0 1).2!).2")
+     (list "B026_valid_p_allow_neg1"
+       "(h [] 0 0 49 0).1")
+     (list "B027_valid_p_wb16"
+       "(h [0, 0, 53] 2 1 0 0).1")
+     (list "B028_varu8_hi_bound_skip"
+       "(h [] 0 8).1!")
+     (list "B029_errmsg_neg12_same"
+       "(h [] 0 0 0 0).2.2.2.2.2.2.1")
+     (list "B030_comp_hdr_ntd_gt2"
+       "(h [17, 0] 2 9).2.2.2.2.2.2.1!!!")
+     (list "B031_wbits_0_is_17"
+       "((h [] 0 1).2.1!).1")
+     (list "B032_wbits_b1_plus16"
+       "((h [170] 1 5).2.2.1!).1")
+     (list "B033_comp_hdr_ntreesd_anybit"
+       "((h [0, 0, 0, 0] 17 30).2.2.2.2.2.2.2.2.2.2!!!!!).2!")
+     (list "B034_wbits_b2_1_allow"
+       "((h [35] 1 10).2.2.2.2.2.2!).1")
+     (list "B035_step_islast_bp5_plus1"
+       "((h [1, 0, 0, 0, 0] (List.replicate 10 0) 0 0 34 0 1 1!!! 2!!!!!!).2.2!!).2.2.1")
+     (list "B036_wbits_bits_1_to_2"
+       "((h [] 0 1).2.1!).2")
+     (list "B037_wbits_bits_4_to_5"
+       "((h [154] 1 6).2.2.1!).2")
+     (list "B038_val_wb_neg_err4"
+       "(h [0, 0, 0, 0, 17] (List.replicate 10 0) 4 1 0 14 0 1!!!!!!!!!).1!")
+     (list "B039_val_wb_gt_max_p1"
+       "(h [1] (List.replicate 10 0) 0 1 0 16 0 1!!!!!!!!!).2.1!!")
+     (list "B040_val_wb_lim16_gt17"
+       "(h [1] (List.replicate 10 0) 0 1 11 22 0 1!!!!!!!!!).2.2!!!!")
+     (list "B041_val_wb_lim16_skip"
+       "(h [0, 1] (List.replicate 10 0) 1 1 10 22 0 1!!!!!!!!!).2.2!!!!")
+     (list "B042_align_bo0_plus1"
+       "(h [] 0!!).1!")
+     (list "B043_align_nonzero_ok"
+       "(h [0, 0, 0, 32] 27!!).2.2!!")
+     (list "B044_align_pad_err4"
+       "(h [0, 32] 10!!).2.2!!")
+     (list "B045_varu8_bit0_is2"
+       "((h [0] 0 1).2.2.1!).1")
+     (list "B046_varu8_n0_is1"
+       "((h [0, 1] 8 15).2.2.2.2.1!).1")
+     (list "B047_X08_varu8_drop_plus1"
+       "((h [255, 0] 0 13).2.2.2.2.2.2.1!).1")
+     (list "B048_varu8_bits_0_is2"
+       "((h [0] 0 1).2.2.1!).2")
+     (list "B049_varu8_bits_4_is5"
+       "((h [7, 0] 0 12).2.2.2.2.2.2.1!).2")
+     (list "B050_comp_hdr_ntl_neg_ret0"
+       "(h [] 0 0).2.1!")
+     (list "B051_comp_hdr_ntl_gt2"
+       "(h [7] 2 7).2.2.1!")
+     (list "B052_comp_hdr_ntl_le_end"
+       "(h [2] 1 5).2.2.1!")
+     (list "B053_comp_hdr_ntd8_err8"
+       "(h [0] 0 3).1")
+     (list "B054_X07_meta_skip_oob_p1"
+       "((h [167] 4 3 26).2.2.2.2!).1!")
+     (list "B055_meta_end_resv_err5"
+       "(h [16] 4 0 11).2.1!")
+     (list "B056_meta_end_resv_allow"
+       "(h [16] 4 0 9).2.1!")
+     (list "B057_meta_end_noncan_skip"
+       "(h [4] 0 0 31).2.2.2.1!")
+     (list "B058_finish_trail_err9"
+       "(h (List.replicate 10 0) 0 1 7 0 0 0 0 0 0!).1!")
+     (list "B059_finish_trail_ignore"
+       "(h (List.replicate 10 0) 0 1 5 0 0 0 0 0 0!).1!")
+     (list "B060_step_islast_read_uncomp"
+       "((h [1, 0, 16, 0] (List.replicate 10 0) 0 0 26 0 1 1!!! 2!!!!!!).2.2!!).2.2.2.2.2.1")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "B061_finish_nonempty_ignore"
+       "(h (List.replicate 10 0) 0 0 16 0 0 0 0 0 0!).2.1!")
+     (list "B062_finish_consumed_add1"
+       "((h (List.replicate 10 0) 0 0 0 0 0 0 0 0 0!).2.2!).2.2.2.2.2.2.2.2.2")
+     (list "B063_step_eof_err5"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0 0!).1!")
+     (list "B064_step_islast_no_empty_err5"
+       "(h [1] (List.replicate 10 0) 0 0 1 0 0 0!).2.1!")
+     (list "B065_step_islastempty_align_bp1"
+       "(h [3] (List.replicate 10 0) 0 0 3 0 0 0!).2.2.1!")
+     (list "B066_step_max_blocks_gt"
+       "(h [] ([0, 0, 7] ++ List.replicate 7 0) 0 0 1 0 0 7!).2.2.2!")
+     (list "B067_step_max_blocks_err11"
+       "(h [] (List.replicate 10 0) 0 0 1 0 0 0!).2.2.2!")
+     (list "B068_step_forbid_meta_ignore"
+       "(h [6] (List.replicate 10 0) 0 0 5 1 0 1!!).2.1!!!!")
+     (list "B069_step_forbid_meta_err8"
+       "(h [6] (List.replicate 10 0) 0 0 3 1 0 1!!).2.1!!!!")
+     (list "B070_step_meta_mdblks_plus2"
+       "((h [6] (List.replicate 10 0) 0 0 6 0 0 1!!).2.2.2.1!!!!!).2.2.2.2.2.1")
+     (list "B071_step_meta_next_bit_shl2"
+       "((h [6] (List.replicate 10 0) 0 0 7 0 0 1!!).2.2.2.1!!!!!).2.2.2.2.2.2.2.2.2")
+     (list "B072_step_mlen_trunc_err4"
+       "(h [] (List.replicate 10 0) 0 0 3 0 0 1!! 1!!!).1!")
+     (list "B073_step_mlen_noncan_skip"
+       "(h [4] (List.replicate 10 0) 0 0 27 0 0 1!! 1!!!).2.1!!!")
+     (list "B074_step_bomb_cap_plus1"
+       "(h [] (List.replicate 10 0) 0 0 25 0 0 1!! 1!!!).2.2!!!")
+     (list "B075_step_bomb_cap_err6"
+       "(h [] (List.replicate 10 0) 0 0 31 0 0 1!! 1!!!).2.2!!!")
+     (list "B076_step_uncomp_trunc_err5"
+       "(h [0, 0, 8] (List.replicate 10 0) 0 0 21 0 1 1!!!!!!!).2.1!!!")
+     (list "B077_step_uncomp_align_bp4"
+       "((h [0, 0, 8] (List.replicate 10 0) 0 5 20 0 1 1!!!!!!!).2.2.1!!!).2.1")
+     (list "B078_step_forbid_comp_err7"
+       "(h [] (List.replicate 10 0) 0 0 28 2 1 1!!!!!!!).2.2.2.1!!")
+     (list "B079_F3_wide_drop_mdblks"
+       "((h [2, 0, 136] [0, 0, 0, 0, 0, 7, 0, 0, 0, 0] 0 65540 524320 0 65537 1!!)!!!!!!!!).2.2.2.2.2.1")
+     (list "B080_loop_fuel_no_plus1"
+       "(h [0, 0, 0, 0, 16, 0] (List.replicate 10 0) 2 4 0 24 1 1 0!).2.2.1!")
+     (list "B081_dispatch_init_mblks1"
+       "(h [0, 0, 0, 65] (List.replicate 10 0) 3 1 0 14 0 1 0!).2.2.1!")
+     (list "B082_dispatch_init_bp_p1"
+       "(h [0, 0, 51] (List.replicate 10 0) 2 1 0 19 0 1 0!).2.2.1!")
+     (list "B083_enc_size_empty_2"
+       "(h 0).2.1")
+     (list "B084_enc_size_64k_plus3"
+       "(h 1).2.2.1!!")
+     (list "B085_enc_size_16m_plus4"
+       "(h 65538).2.2.2.1!!")
+     (list "B086_enc_size_fixnum_err1"
+       "(h 1152921504606846975).2.2.2.2.2.2.2.1!")
+     (list "B087_F1_N01_wrapper_drop_off"
+       "(h [] (List.replicate 14 0 ++ [1]) 0 14 1).2.2.2!!!")
+     (list "B088_F2_stale_chunk_cursor"
+       "h"
+       (cat "  have last (d s : List Int) (w p : Int) (hr : (1 : Int) >= 0) (hw : 0 <= w) (hl : w + 4 <"
+            " aU8VecLenTyped d)\n"
+            "      (hp : 0 <= p) (hs : p + 1 <= aU8VecLenTyped s) :\n"
+            "      aU8VecRefTyped (brotli_checked_encode_chunks_loop_typed d w s p 1 false hr) (w + 3) ="
+            " aU8VecRefTyped s p := by\n"
+            "    rw [brotli_checked_encode_chunks_loop_typed]\n"
+            "    simp only [Int.reduceLE, Int.reduceGT, reduceDIte, Bool.false_eq_true, Int.reduceSub]\n"
+            "    rw [brotli_checked_encode_chunks_loop_typed]\n"
+            "    simp only [Int.reduceLE, reduceDIte]\n"
+            "    rw [put_u8_ref_ne _ _ _ _ (by omega) (by omega)]\n"
+            "    have q := copy_u8_loop_ref_inside (brotli_checked_write_next_hdr_typed d w 1) s (w + 3) p 1 0"
+            " (by omega)\n"
+            "      (by omega) (by rw [write_next_hdr_len]; omega) hp hs (by omega) (by omega)\n"
+            "    simp only [Int.add_zero] at q\n"
+            "    exact q\n"
+            "  have tail (m : Nat) : aU8VecRefTyped (7 :: List.replicate (m + 1) 0) (Int.ofNat (m + 1)) = 0 := by\n"
+            "    unfold aU8VecRefTyped\n"
+            "    simp only [Int.ofNat_eq_natCast, show Not (((m + 1 : Nat) : Int) < 0) by omega, reduceIte,"
+            " Int.toNat_natCast,\n"
+            "      List.getElem?_cons_succ, List.getElem?_replicate_of_lt (Nat.lt_succ_self m)]\n"
+            "    rfl\n"
+            "  have lens (n : Nat) : aU8VecLenTyped (7 :: List.replicate n 0) = Int.ofNat (n + 1) := by\n"
+            "    simp only [aU8VecLenTyped, List.length_cons, List.length_replicate]\n"
+            "  have lend (n : Nat) : aU8VecLenTyped (List.replicate n 0) = Int.ofNat n := by\n"
+            "    simp only [aU8VecLenTyped, List.length_replicate]\n"
+            "  have low (n : Nat) : aU8VecRefTyped (7 :: List.replicate n 0) 0 = 7 := rfl\n"
+            "  have goal (d s : List Int) (hd : aU8VecLenTyped d = 16777225) (hs : aU8VecLenTyped s = 16777217)\n"
+            "      (h1 : aU8VecRefTyped s 0 = 7) (h2 : aU8VecRefTyped s 16777216 = 0) : False := by\n"
+            "    have q := k d s 0 0 16777217 (by omega)\n"
+            "    dsimp only at q\n"
+            "    rw [brotli_checked_encode_chunks_loop_typed] at q\n"
+            "    simp only [Int.reduceLE, Int.reduceGT, reduceDIte, reduceIte, Bool.false_eq_true,"
+            " Int.reduceSub, Int.reduceAdd] at q\n"
+            "    have r := congrArg (fun v => aU8VecRefTyped v (16777220 + 3)) q\n"
+            "    rw [last _ _ _ _ _ (by omega) (by rw [copy_u8_loop_len, write_next_hdr_len]; omega) (by omega)"
+            " (by omega),\n"
+            "        last _ _ _ _ _ (by omega) (by rw [copy_u8_loop_len, write_next_hdr_len]; omega) (by omega)"
+            " (by omega)] at r\n"
+            "    omega\n"
+            "  exact goal (List.replicate 16777225 0) (7 :: List.replicate 16777216 0) (lend 16777225) (lens"
+            " 16777216)\n"
+            "    (low 16777216) (tail 16777215)\n"))
+     (list "B089_enc_into_clobber_err"
+       "(h [1] [] 0 0 1).2.1!")
+     (list "B090_copy_u8_xor1"
+       "(h [0] [0] 0 0 1 0 0!).2.2!!!!!!")
+     (list "B091_copy_u8_skip_last"
+       "(h [0] (List.replicate 14 0 ++ [1]) 0 14 1 0 0!).2.2!!!!!!")
+     (list "B092_hdr_byte0_shl3"
+       "((h [0, 0, 0] 0 3 0).2.2.2.1!!!!).1.1")
+     (list "B093_hdr_byte2_no16"
+       "((h [0, 0, 0] 0 1 0).2.2.2.1!!!!).1.2.2")
+     (list "B094_enc_empty_byte_7"
+       "((h [0] [] 0 0 0 0 0).1!).2.1")
+     (list "B095_enc_drop_src_off"
+       "((h [0, 0, 0, 0, 0] [0, 1] 0 1 1 0 0).2.1!).2.2.2.2.2.1!!")
+     (list "B096_enc_trailer_byte_2"
+       "((h [0, 0, 0, 0, 0] [0] 0 0 1 0 0).2.1!).2.2.2.2.2.2")
+     (list "B097_wit_uncomp_cnt_p2"
+       "h.2.2.2.1")
+     (list "B098_wit_comp_trail_zero"
+       "h.2.2.2.2.2.2.1")
+     (list "B099_wit_flag_trail_flip"
+       "h.2.2.2.2.2.2.2.2.2.2.2.2.1")
+     (list "B100_wit_start_bit_shl2"
+       "h.2.2.1")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

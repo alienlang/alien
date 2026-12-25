@@ -1,0 +1,217 @@
+;;; Counterexamples of the ogg fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module ogg_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "O01_flag_allow_trailing_2"
+       "(h 0).1")
+     (list "O02_flag_require_eos_3"
+       "(h 0).2.1")
+     (list "O03_flag_single_stream_5"
+       "(h 0).2.2.1")
+     (list "O04_flag_forbid_cont_9"
+       "(h 0).2.2.2.1")
+     (list "O05_max_fixnum_minus1"
+       "(h 0).2.2.2.2.1")
+     (list "O06_flags_reject_0"
+       "(h 0).2.2.2.2.2.1")
+     (list "O07_flags_allow_16"
+       "(h 16).2.2.2.2.2.1")
+     (list "O08_flag_set_inv"
+       "(h 0).2.2.2.2.2.2")
+     (list "O09_has_magic_min_28"
+       "h ([79, 103, 103, 83] ++ List.replicate 23 0) 0 27")
+     (list "O10_has_magic_min_26"
+       "h ([79, 103, 103, 83] ++ List.replicate 22 0) 0 26")
+     (list "O11_magic_b0_80"
+       "h ([79, 103, 103, 83] ++ List.replicate 24 0) 0 28")
+     (list "O12_magic_b1_104"
+       "h ([79, 103, 103, 83] ++ List.replicate 24 0) 0 28")
+     (list "O13_enc_payload_copy_off1"
+       (cat "(h 0 0 0 0 1 0 1 100 [1, 0] (List.replicate 29 0) (List.replicate 10"
+            " 0)!!!!!!!!!!!!!!!!!).2.2.2.2.2.2.2.2.2.2.2.2 0!!"))
+     (list "O14_magic_b3_84"
+       "h ([79, 103, 103, 83] ++ List.replicate 23 0) 0 27")
+     (list "O15_crc32_m0_corrupt"
+       "(h [] [] 0 0 0 1).1")
+     (list "O16_rule_zseg_cont_allow"
+       "h 0 1 1 0 0 0 0 0 0 0 0 0 0 0!!!!!!!")
+     (list "O17_rule_eos_last255_allow"
+       "h 0 0 126 0 0 1 0 0 0 0 0 0 0 0!!!!!!!")
+     (list "O18_rule_rfc_s6_gran_allow"
+       "h 0 0 2 1 0 0 0 0 0 0 0 0 0 0!!!!!!!!!!!!")
+     (list "O19_finish_open_pkt_neg8"
+       "(h [] (List.replicate 10 0) 0 0 3 0 0 0 0 0 0 0 0 8).2.2.2.2.1!!")
+     (list "O20_crc32_page_bad_neg2"
+       "(h [] [] 0 0 0 0).2.1!")
+     (list "O21_crc32_page_no_zero_b22"
+       "(h (List.replicate 29 0) (List.replicate 23 0 ++ [1, 0, 0, 0, 0, 0]) 1 28 0 0).2.2!!!!!")
+     (list "O22_meta_new_init0"
+       "(h [] [] 0 0 0 0 0).1.2.1")
+     (list "O23_meta_rc_min11"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0).2.1")
+     (list "O24_meta_rc_short_neg2"
+       "((h [] [] 0 0 0 0 0).2.2.2!).2.1")
+     (list "O25_short_meta_untouched"
+       "((h [] [0] 0 0 0 0 0).2.2.2!).2.2 0!!")
+     (list "O26_enc_check_bos_cont_neg1"
+       "(h 3 0 0 0 0 0 0 0 0 0).2.2.1!!!!!!!!!!!!!!!!!!")
+     (list "O27_meta_fail_noop"
+       "(h (List.replicate 10 0)! 0 0 0 0 0 0 0 0 0 0 0).2.2.2.2 1!!")
+     (list "O28_meta_fail_only_slot0"
+       "(h (List.replicate 10 0)! 0 0 0 0 0 0 0 0 0 0 0).2.2.2.2 1!!")
+     (list "O29_enc_check_65025_eos_neg1"
+       "(h 0 0 0 0 0 65535 0 65025 0 0).2.2.1!!!!!!!!!!!!!!!!!!")
+     (list "O30_enc_size_28"
+       "h.1.1")
+     (list "O31_max_pages_allow_0"
+       "(h [] (List.replicate 10 0) 0 0 0 0 1!!).1")
+     (list "O32_max_pages_allow_65537"
+       "(h [] (List.replicate 10 0) 0 0 0 65537 1!!).1")
+     (list "O33_max_bytes_allow_0"
+       "(h [] (List.replicate 10 0) 0 0 0 1 0!!).1")
+     (list "O34_bad_args_ignore_flags"
+       "(h [] (List.replicate 10 0) 0 0 18 1 1!!).2.1")
+     (list "O35_bad_args_neg2"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0!!).1")
+     (list "O36_one_page_magic_neg3"
+       "(h [] 0 0 0 0 0 0 0 0 0 0 0).1!")
+     (list "O37_one_page_avail_26"
+       "(h [79, 103, 103, 83] 0 26 0 0 0 0 0 0 0 0 0).1!")
+     (list "O38_one_page_ver_neg4"
+       "(h [79, 103, 103, 83, 1] 0 31 0 0 0 0 0 0 0 0 0).2.1!!!")
+     (list "O39_one_page_ver_1"
+       "(h [79, 103, 103, 83, 1] 0 27 0 0 0 0 0 0 0 0 0).2.1!!!")
+     (list "O40_one_page_htype_neg5"
+       "(h [79, 103, 103, 83, 0, 64] 0 31 0 0 0 0 0 0 0 0 0).2.2!!!!")
+     (list "O41_one_page_htype_mask_240"
+       "(h [79, 103, 103, 83, 0, 8] 0 31 0 0 0 0 0 0 0 0 0).2.2!!!!")
+     (list "O42_trunc_nseg_neg4"
+       "(h ([79, 103, 103, 83] ++ List.replicate 22 0 ++ [79]) 0 28 0 0 0 0 0 0 0 0 0!!!!).1!")
+     (list "O43_trunc_nseg_28"
+       "(h ([79, 103, 103, 83] ++ List.replicate 22 0 ++ [2]) 0 29 0 0 0 0 0 0 0 0 0!!!!).2!!!")
+     (list "O44_trunc_body_neg6"
+       "(h ([79, 103, 103, 83] ++ List.replicate 22 0 ++ [4, 0, 67]) 0 38 0 0 0 0 0 0 0 0 0!!!!).1!")
+     (list "O45_cap_pages_gt"
+       "(h [79, 103, 103, 83] 0 27 0 1 30 1 0 0 0 0 0!!!!).2!!!")
+     (list "O46_cap_bytes_ge"
+       (cat "h [79, 103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0] 0 27 0 1 "
+            "27 0 0 0 0 0 0!!!!!!!!!"))
+     (list "O47_cap_bytes_neg5"
+       "(h [79, 103, 103, 83] 0 29 0 1 0 0 0 0 0 0 0!!!!).2!!!")
+     (list "O48_crc_mismatch_neg8"
+       "h [79, 103, 103, 83] 0 31 0 1 31 0 0 0 0 0 0!!!!!!!!!")
+     (list "O49_crc_off_21"
+       (cat "h [79, 103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 6, 0, 0, 0, 0, 0, 0, 185, 51, 102, 0, 0] 0 27 "
+            "0 1 27 0 0 0 0 0 0!!!!!!!!!"))
+     (list "O50_crc_plus1"
+       "h [79, 103, 103, 83] 0 34 0 0 31 (-1) 0 0 0 0 0!!!!!!!!!")
+     (list "O51_signed_hi32_gt"
+       "((h 2147483648 0 0 0 0 0).2.1!!).2")
+     (list "O52_granule_unset_lo"
+       "(h 4294967295 4294967294 0 0 0 0).1")
+     (list "O53_granule_lt_le_lo"
+       "(h 0 0 0 0 0 0).2.2.1")
+     (list "O54_granule_lt_le_hi"
+       "(h 0 0 0 0 0 0).2.2.1")
+     (list "O55_rule_first_bos_neg9"
+       "h 0 0 0 0 0 0 0 0 0 0 0 0 0 0!")
+     (list "O56_rule_first_cont_neg9"
+       "h 0 0 3 0 0 0 0 0 0 0 0 0 0 0!")
+     (list "O57_rule_bos_cont_neg9"
+       "h 0 1 3 0 0 0 0 0 0 0 0 0 0 0!")
+     (list "O58_rule_forbid_cont_neg9"
+       "h 8 1 1 0 0 0 0 0 0 0 0 0 0 0!")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "O59_rule_dup_bos_neg9"
+       "h 4 1 6 0 0 0 0 0 0 0 0 0 0 0!")
+     (list "O60_rule_serial_chg_neg9"
+       "h 4 1 0 0 0 0 0 0 1 0 0 0 0 0!")
+     (list "O61_rule_seqno_neg8"
+       "h 293 0 6 0 0 0 0 1 0 0 0 0 0 0!!!!!!!")
+     (list "O62_rule_cont_no_open_neg8"
+       "h 4 5 1 1 0 0 0 5 0 0 0 0 0 0!!!!!!!")
+     (list "O63_rule_open_no_cont_neg8"
+       "h 7 1 0 1 0 0 1 1 1 138 0 0 0 0!!!!!!!")
+     (list "O64_rule_zseg_eos_open_neg8"
+       "h 4 9 4 0 0 0 1 9 1 8 0 0 0 0!!!!!!!")
+     (list "O65_rule_zseg_eos_open_flip"
+       "h 4 1 4 0 0 0 2 1 2 9 0 0 0 0!!!!!!!")
+     (list "O66_rule_granule_neg9"
+       "h 7 3 0 0 0 0 0 3 0 208 0 0 1 0!!!!!!!!!!!!")
+     (list "O67_rule_granule_no_has"
+       "h 7 0 2 0 0 0 0 0 0 0 0 0 1 0!!!!!!!!!!!!")
+     (list "O68_rule_default_neg10"
+       "h 0 0 2 0 0 0 0 0 0 0 0 0 0 0!!!!!!!!!!!!")
+     (list "O69_stop_pages_lt0"
+       "(h [] [] 0 0 0 0 0 0 0 0 0 0 0 0).1!")
+     (list "O70_stop_allow_trail_neg11"
+       "(h [] [] 0 1 7 1 0 0 0 0 0 1 0 0).2.2.1!!!!")
+     (list "O71_stop_after_eos_neg11"
+       "(h [79, 103, 103, 83] [] 0 7 4 1 0 0 0 0 0 1 0 0).2.2.1!!!!")
+     (list "O72_stop_trail_neg8"
+       "(h [] [] 0 1 6 1 0 0 0 0 0 1 0 0).2.2.1!!!!")
+     (list "O73_finish_ignore_bos_cnt"
+       "(h [] (List.replicate 10 0) 0 0 2 0 0 0 0 0 2 1 0 0).2.2.2.2.2.1!!!")
+     (list "O74_finish_req_eos_neg9"
+       "(h [] (List.replicate 10 0) 0 0 3 0 0 0 0 0 0 0 0 0).2.2.2.2.2.1!!!")
+     (list "O75_lacing_pkts_mul4"
+       "(h [] 0 0 0 0 0 0!).2.2!!!!")
+     (list "O76_lacing_count_255_pkt"
+       "(h [255] 0 1 0 0 0 0!).2.1!")
+     (list "O77_lacing_last_254"
+       "(h [0, 255] 1 1 0 0 0 0!).2.1!")
+     (list "O78_lacing_body_plus1"
+       "(h [] 0 0 0 0 0 0!).2.2!!!!")
+     (list "O79_enc_size_65025_256"
+       "(h 0 0 0 0 0 0 0 65025 0 0).1")
+     (list "O80_enc_size_bad_neg1"
+       "(h 0 0 0 0 0 0 0 65026 0 0).1")
+     (list "O81_enc_check_reject_65025"
+       "(h 0 4294967295 4294967295 0 0 65025 0 65025 65307 0).2.2.1!!!!!!!!!!!!!!!!!!")
+     (list "O82_enc_check_htype_8"
+       "(h 8 0 0 0 0 0 0 0 0 0).2.2.2!!!")
+     (list "O83_enc_check_cap_le"
+       "(h 0 0 0 0 0 3 0 2 30 0).2.2.1!!!!!!!!!!!!!!!!!!")
+     (list "O84_enc_check_cap_neg1"
+       "h.2.2.2.2.2.2.2.2.2.2.2.2")
+     (list "O85_enc_touch_on_err"
+       "(h 0 0 0 0 0 0 0 0 [] [1]).1!")
+     (list "O86_enc_clobber_canary"
+       "((h 0 0 0 0 0 0 1 3 [0] (List.replicate 32 0 ++ [1])).2!).2 32!")
+     (list "O87_enc_magic_80"
+       "(h 0 0 0 0 0 0 1 28 [] (List.replicate 28 0) (List.replicate 10 0)!!!!!!!!!!!!!!!!!).2.1")
+     (list "O88_enc_ver_1"
+       "(h 0 0 0 0 0 0 1 30 [] (List.replicate 28 0) (List.replicate 10 0)!!!!!!!!!!!!!!!!!).2.2.1")
+     (list "O89_enc_serial_plus1"
+       "(h 0 0 0 0 0 0 1 31 [] (List.replicate 28 0) (List.replicate 10 0)!!!!!!!!!!!!!!!!!).2.2.2.2.1")
+     (list "O90_enc_last_lace_0"
+       "(h 0 0 0 0 1 0 1 31 [0] (List.replicate 29 0) (List.replicate 10 0)!!!!!!!!!!!!!!!!!).2.2.1")
+     (list "O91_valid_ge_neg1"
+       "(h [] [] 0 0 0 0 0 0 0 0 0 0).1")
+     (list "O92_enc_wrap_reject_65307"
+       "(h [] (List.replicate 65025 0) 0 0 0 0 0 0 4294967295 4294967295 0 0).2.1!!!!!!!!!!!!!")
+     (list "O93_err_msg_neg1"
+       "(h [] [] 0 0 0 0 0 0 0 0 0 0).2.2.1")
+     (list "O94_err_msg_neg7"
+       "(h [] [] 0 0 0 0 0 0 0 0 0 0).2.2.1")
+     (list "O95_err_msg_neg12"
+       "(h [] [] 0 0 0 0 0 0 0 0 0 0).2.2.1")
+     (list "O96_crc32_m7_corrupt"
+       "h.1")
+     (list "O97_bos_cnt_plus2"
+       "(h 0 0 0 0 0 0 1 30 [] (List.replicate 28 0) (List.replicate 10 0)!!!!!!!!!!!!!!!!!).2.2.1")
+     (list "O98_loop_err_force_neg1"
+       "h.2.1")
+     (list "O99_stop_eos_gt1"
+       "(h [] [] 0 1 4 1 0 0 0 0 0 1 0 0).2.2.1!!!!")
+     (list "O100_next_st_drop_open"
+       "h.1"
+       "  clear h\n  revert k\n  decide +kernel\n")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

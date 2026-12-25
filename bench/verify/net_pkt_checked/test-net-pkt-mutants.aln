@@ -12,108 +12,17 @@
 ;;;    IPv4 IHL/total_len/csum/options/fragments/overflow, IPv6 ext-hdr/RH0/Fragment
 ;;;    + TCP/UDP/ICMP/trailing/max-payload, and canonical encoder roundtrip at
 ;;;    non-zero wp and non-zero pay_off with 0xAA canaries and payload identity).
-;;; 2. Reads bench/verify/net_pkt_checked/net_pkt_roots.txt, precompiles
-;;;    AlienPrelude.olean + AlienTypedPrelude.olean + NetPktCheckedExtracted.olean
-;;;    once, positive-control checks unmutated NetPktCheckedProof.lean on Lean 4.36.0,
-;;;    indexes all top-level public `theorem` declarations in one single-pass O(lines)
-;;;    scan stopping at `#print axioms `, validates the 100-mutant catalog in O(M) via
-;;;    `(map str bool)` (exact count 100, zero duplicate IDs, zero duplicate edits,
-;;;    unique needles, 27/27 public theorems), injects 100 real-production faults into
-;;;    temp copies of lib/net_pkt_checked.aln, re-extracts NetPktCheckedExtracted
-;;;    with `--typed --import-prelude`, enforces result-count == mutant-count across
-;;;    all 4 parallel phases, and asserts Lean rejects each mutant inside its pinned
-;;;    PUBLIC theorem span.
+;;; 2. Plants each shipped-source fault, re-extracts it, and requires the kernel to refute the named public theorem
+;;;    for a concrete input from net_pkt_refute.aln. checked_refute.aln holds the shared runner and its controls.
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
-(import devtools.mod_path :as mp)
-(import sh :as sh)
-(import str :as s)
-(import verify_mutants :as vm)
+(import refute.checked_refute :as ck)
+(import net_pkt_refute :as rf)
 (import net_pkt_checked :as np)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Diagnostic Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; True iff needle occurs exactly once in haystack.
-(def- needle-unique? ((haystack str) (needle str)) -> bool
-  (let ((idx (string-find haystack needle 0)))
-    (and (fx>= idx 0) (fx< (string-find haystack needle (fx+ idx 1)) 0))))
-
-;; Lookup roots column for mod-name in bench/verify/net_pkt_checked/net_pkt_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration / boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((st str) (i i64)) -> i64
-  (if (fx>= i (len st))
-    i
-    (let ((c (byte st i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end st (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (mp/locate "." (cat "lib/" f)) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated 500,000-Iteration Property Fuzzer (xorshift32 + splitmix)
+;; 1. Decorrelated 500,000-Iteration Property Fuzzer (xorshift32 + splitmix)
 ;; ============================================================================
 
 ;; xorshift32 state advance (strictly unsigned 32-bit inside 61-bit fixnums, period 2^32 - 1).
@@ -850,7 +759,7 @@
                                0))))))))))))))))
 
 ;; ============================================================================
-;; 3. 100 Real-Production Semantic Mutants Across All 27/27 Public Theorems
+;; 2. 100 Real-Production Semantic Mutants Across All 27/27 Public Theorems
 ;; ============================================================================
 
 ;; Mutants 1..25: flags, constants, span/accessors, meta, clear-short-meta, bad-args, csum.
@@ -1111,348 +1020,33 @@
           "(put-be16 (put-be16 d3 (+ wp 38) (+ 9 pay-len)) (+ wp 40) 0)")
     (list "m97_enc_alloc_bad_cap" "net_pkt_checked.aln" "net_pkt_encode_roundtrip_validate_universal"
           "(> need 65549)" "(> need 65548)")
-    (list "m98_udp_sport_offset" "net_pkt_checked.aln" "witness_eth_vlan_ipv4_udp_and_encoder_roundtrip"
+    (list "m98_udp_sport_offset" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
           "(let ((sport (get-be16 buf p4))\n                 (dport (get-be16 buf (+ p4 2)))\n                 (ulen"
           "(let ((sport (get-be16 buf (+ p4 2)))\n                 (dport (get-be16 buf (+ p4 2)))\n                 (ulen")
-    (list "m99_tcp_dport_offset" "net_pkt_checked.aln" "witness_ipv6_ext_hdr_tcp_end_to_end"
+    (list "m99_tcp_dport_offset" "net_pkt_checked.aln" "net_pkt_validate_l4_universal"
           "(dport (get-be16 buf (+ p4 2)))\n                  (doff"
           "(dport (get-be16 buf (+ p4 4)))\n                  (doff")
     (list "m100_ipv4_mf_bit_shift" "net_pkt_checked.aln" "witness_all_twelve_error_codes"
-          "(mf (fxand (fxshr ff 13) 1))" "(mf (fxand (fxshr ff 14) 1))")))
+          "(mf (fxand (fxshr ff 13) 1))" "(mf (fxand (fxshr ff 14) 1))")
+    ;; The two end-to-end packets use flags 63 and 53. Refusing them must break the witness.
+    (list "m101_flags_all" "net_pkt_checked.aln" "witness_eth_vlan_ipv4_udp_and_encoder_roundtrip"
+          "(<= flags 63)" "(<= flags 62)")
+    (list "m102_flags_tcp" "net_pkt_checked.aln" "witness_ipv6_ext_hdr_tcp_end_to_end"
+          "(<= flags 63)" "(<= flags 52)")))
 
-;; Full 100-mutant catalog spanning all 27/27 public theorems.
+;; Full 102-mutant catalog spanning all 27/27 public theorems.
 (def- net-pkt-mutants () -> (list (list str))
   (append (mutants-part1) (append (mutants-part2) (append (mutants-part3) (mutants-part4)))))
 
-;; Mutants that break only a lemma of their target, each with a call and its right value, which the mutant must change. The call
-;; is one of a public function, or reads one element of its result.
-(def- lemma-witnesses () -> (list (list str))
-  (list
-    (list "m09_get_be16_shift" "net_pkt_checked_net_ipv4_checksum_typed [1, 2] 0 2" "65277")
-    (list "m10_put_be16_lo_mask"
-      "net_pkt_checked_get_u8_typed (net_pkt_checked_net_pkt_encode_eth_ipv4_udp_into_typed 0 0 255 0 [] 0 0 (List.replicate 42 0) 0) 35" "255")
-    (list "m11_put_be32_hi_mask"
-      "net_pkt_checked_get_u8_typed (net_pkt_checked_net_pkt_encode_eth_ipv4_udp_into_typed 4278190080 0 0 0 [] 0 0 (List.replicate 42 0) 0) 26" "255")
-    (list "m15_meta_fail_slot1"
-      "net_pkt_checked_get_i64_typed (net_pkt_checked_net_pkt_validate_into_typed [] 0 0 0 4 4 100 (List.replicate 10 0)) 1" "-1")
-    (list "m16_clear_short_meta_val" "(net_pkt_checked_net_pkt_validate_into_typed [] 0 0 0 4 4 100 [5])" "[-1]")
-    (list "m17_clear_short_meta_skip0" "(net_pkt_checked_net_pkt_validate_into_typed [] 0 0 0 4 4 100 [5])" "[-1]")
-    (list "m23_csum_fold_invert" "net_pkt_checked_net_ipv4_checksum_typed [] 0 0" "65535")
-    (list "m24_csum_fold_no_invert" "net_pkt_checked_net_ipv4_checksum_typed [] 0 0" "65535")
-    (list "m25_csum_fold_drop_carry" "net_pkt_checked_net_ipv4_checksum_typed [255, 255, 0, 1] 0 4" "65534")
-    (list "m64_ipv6_frag_pay_bounds"
-      "net_pkt_checked_get_i64_typed (net_pkt_checked_net_pkt_validate_into_typed [96, 0, 0, 0, 0, 8, 44, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 59, 0, 0, 8, 0, 0, 0, 0] 0 48 0 4 4 100 (List.replicate 10 0)) 7" "0")
-    (list "m95_enc_ipv4_csum_const"
-      "net_pkt_checked_get_u8_typed (net_pkt_checked_net_pkt_encode_eth_ipv4_udp_into_typed 0 0 0 0 [] 0 0 (List.replicate 42 0) 0) 25" "210")
-    (list "m98_udp_sport_offset"
-      "net_pkt_checked_get_i64_typed (net_pkt_checked_net_pkt_validate_into_typed [69, 0, 0, 28, 0, 0, 0, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 8, 0, 0] 0 28 0 4 4 100 (List.replicate 10 0)) 8" "1")
-    (list "m99_tcp_dport_offset"
-      "net_pkt_checked_get_i64_typed (net_pkt_checked_net_pkt_validate_into_typed [69, 0, 0, 40, 0, 0, 0, 0, 64, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 80, 0, 0, 0, 0, 0, 0, 0] 0 40 0 4 4 100 (List.replicate 10 0)) 9" "2")
-    (list "m100_ipv4_mf_bit_shift"
-      "net_pkt_checked_get_i64_typed (net_pkt_checked_net_pkt_validate_into_typed [69, 0, 0, 28, 0, 0, 32, 0, 64, 17, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0] 0 28 4 4 4 100 (List.replicate 10 0)) 0" "-6")))
-
-;; Pinned catalog counts.
-(def- expected-mutant-count () -> i64 100)
-(def- expected-public-theorems () -> i64 27)
-
-;; O(M) catalog integrity checks using `(map str bool)` hash maps.
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (get seen id) id (find-dup-id (cdr ms) (put seen id t))))))
-
-(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (key (cat (nth 1 m) "\n<<N>>\n" (nth 3 m) "\n<<R>>\n" (nth 4 m))))
-      (if (get seen key) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
-
-(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (ndl (nth 3 m))
-           (rpl (nth 4 m)))
-      (if (or (equal ndl rpl) (not (needle-unique? src ndl)))
-        (car m)
-        (find-bad-needle (cdr ms) src)))))
-
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((tgt (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx tgt)) 0) tgt (find-missing-target (cdr ms) thm-idx)))))
-
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (acc i64)) -> i64
-  (if (null ms)
-    acc
-    (let ((tgt (nth 2 (car ms))))
-      (if (get seen tgt)
-        (count-unique-targets (cdr ms) seen acc)
-        (count-unique-targets (cdr ms) (put seen tgt t) (fx+ acc 1))))))
-
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64))) (src str)) -> bool !io
-  (let ((n (length ms))
-        (dup (find-dup-id ms (make-map)))
-        (dup-e (find-dup-edit ms (make-map)))
-        (bad-n (find-bad-needle ms src))
-        (miss (find-missing-target ms thm-idx))
-        (bad-w (vm/witness-list-error (lemma-witnesses) ms nil))
-        (ut (count-unique-targets ms (make-map) 0)))
-    (cond
-      ((not (fx= n (expected-mutant-count)))
-       (progn (print-err (cat "[FAIL] net_pkt mutants: expected " (str (expected-mutant-count))
-                              " mutants, found " (str n))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] net_pkt mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len dup-e) 0)
-       (progn (print-err (cat "[FAIL] net_pkt mutants: duplicate needle/repl edit in " dup-e)) nil))
-      ((fx> (len bad-n) 0)
-       (progn (print-err (cat "[FAIL] net_pkt mutants: non-unique or no-op needle in " bad-n)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] net_pkt mutants: target theorem not public in proof file: " miss)) nil))
-      ((not (fx= ut (expected-public-theorems)))
-       (progn (print-err (cat "[FAIL] net_pkt mutants: expected " (str (expected-public-theorems))
-                              " public theorems covered, found " (str ut))) nil))
-      ((fx> (len bad-w) 0) (progn (print-err (cat "[FAIL] net_pkt mutants: " bad-w)) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 4. Parallel Lean 4.36.0 Mutation Runner & CLI
+;; 3. Command Line
 ;; ============================================================================
 
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 32) 32) (t j)))
-
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "NET_PKT_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 16)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 5) 5 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Precompile AlienPrelude.olean + AlienTypedPrelude.olean + NetPktCheckedExtracted.olean once and verify baseline.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((r0 (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean") "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
-                                  "bench/verify/AlienTypedPrelude.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "NetPktCheckedExtracted.olean")
-                                  "bench/verify/net_pkt_checked/NetPktCheckedExtracted.lean") "")
-               r1))
-         (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "LEAN_PATH=" base-dir) lean-bin "-DwarningAsError=true"
-                                  proof-file) "")
-               r2)))
-    (if (vm/clean-control? (at r3 0) (cat (at r3 1) (at r3 2)))
-      (progn (print "[PASS] positive control: unmutated NetPktCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/net_pkt_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "net_pkt_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for macro expansion, typed alien-lean extraction, or Lean compile.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "net_pkt_checked.aln"))
-           (expanded (sh/path-join mdir "NetPktCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "NetPktCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "NetPktCheckedExtracted.olean"))
-           (lp (vm/lean-env (cat moln ":" base-dir)))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "NetPktCheckedExtracted"
-                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 300))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 300)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Verify every mutant failed Lean proof checking specifically inside its pinned PUBLIC theorem span.
-(def- check-proof-kills-loop ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (diag (cat (at r 2) (at r 3))))
-      (bind ((evidence str) (problem str))
-        (vm/judge-mutant lean-bin (sh/path-join dir "base") (sh/path-join dir label) "NetPktCheckedExtracted" proof-file
-                         (vm/make-ThmSpan (car span) -1 (cdr span) -1) target-thm label (at r 1) diag (lemma-witnesses))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((fx= (at r 1) 0)
-           (progn (print-err (cat "[FAIL] mutant " label " SURVIVED Lean proof gate!")) 1))
-          ((not (equal problem ""))
-           (progn (print-err (cat "[FAIL] mutant " label " " problem ". Target " target-thm
-                                  " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected)"
-                              (if (s/starts-with evidence "through a lemma") " through a lemma, with a witness" ""))) 0)))
-        (check-proof-kills-loop lean-bin dir proof-file thm-idx (cdr ms) (cdr rs)))))))
-
-(def- check-proof-kills ((lean-bin str) (dir str) (proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 (!io !fs !exec !try)
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop lean-bin dir proof-file thm-idx ms rs)))
-
-;; Execute all 4 parallel mutant phases inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (net-pkt-mutants))
-         (n-ms (length ms))
-         (src (sh/read-file-or "lib/checked_net_mods/net_pkt_checked.aln" ""))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx src))
-      1
-      (sh/with-temp-dir "netpkt-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                         (f-exp (check-all-rc0 "expand" n-ms r-exp)))
-                    (if (fx> f-exp 0)
-                      f-exp
-                      (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                             (f-ext (check-all-rc0 "alien-lean extract" n-ms r-ext)))
-                        (if (fx> f-ext 0)
-                          f-ext
-                          (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file ms)))
-                                 (f-oln (check-all-rc0 "compile mutated NetPktCheckedExtracted" n-ms r-oln)))
-                            (if (fx> f-oln 0)
-                              f-oln
-                              (let ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file ms))))
-                                (check-proof-kills lean-bin dir proof-file thm-idx ms r-prf)))))))))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+;; Main CLI entry point (`[--lean PATH] [--jobs N] [--fuzz-iters N] [--fuzz-only|--mutants-only] [--only ID,...]`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/net_pkt_checked/net_pkt_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "NetPktCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/net_pkt_checked/NetPktCheckedProof.lean")
-              (ms (net-pkt-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] net_pkt mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] net_pkt mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] net_pkt mutants: missing NetPktCheckedExtracted in net_pkt_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] net_pkt mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production net_pkt mutants KILLED across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+         (fuzz? (not (ck/flag? args "--mutants-only")))
+         (fuzz-rc (if fuzz? (run-fuzz-suite (ck/int-arg args "--fuzz-iters" 500000)) 0)))
+    (cond ((not (fx= fuzz-rc 0)) fuzz-rc) ((ck/flag? args "--fuzz-only") 0)
+          (t (ck/run-gate (ck/make-Suite "net_pkt_checked" "NetPktChecked" 27 102 (net-pkt-mutants) (rf/cases)
+                                     "(def NET-FLAG-HAS-ETH () -> i64 (+ 0 1))") args)))))

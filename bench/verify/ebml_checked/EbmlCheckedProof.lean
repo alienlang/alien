@@ -3485,7 +3485,8 @@ theorem ebml_vint_size_len_and_write_vint_universal (dst : List Int) (wp val v j
 
 /-- 22. Universal encoder size/check (`ebml-encode-webm-single-block-size`,
     `ebml-encode-webm-single-block-check`) and error-untouched `dst` invariant
-    (`ebml-encode-webm-single-block-into` returns `dst` identically on `-1` or `-12`). -/
+    (`ebml-encode-webm-single-block-into` returns `dst` identically on `-1` or `-12`). A frame that fits, an exact fit
+    included, reports its size. -/
 theorem ebml_encode_webm_single_block_size_check_and_untouched_universal
     (dst pay : List Int) (wp dk ck pay_off pay_len : Int) :
     (((dk ≠ 1 ∧ dk ≠ 2) ∨ (ck ≠ 1 ∧ ck ≠ 2) ∨ pay_len < 0 ∨ pay_len > 67108864) →
@@ -3501,8 +3502,15 @@ theorem ebml_encode_webm_single_block_size_check_and_untouched_universal
       ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len > aU8VecLenTyped dst - wp →
       ebml_checked_ebml_encode_webm_single_block_check_typed
         (aU8VecLenTyped dst) wp dk ck (aU8VecLenTyped pay) pay_off pay_len = -12 ∧
-      ebml_checked_ebml_encode_webm_single_block_into_typed dst wp dk ck pay pay_off pay_len = dst) := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+      ebml_checked_ebml_encode_webm_single_block_into_typed dst wp dk ck pay pay_off pay_len = dst) ∧
+    (0 ≤ ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len →
+      0 ≤ aU8VecLenTyped dst → 0 ≤ wp → wp ≤ aU8VecLenTyped dst →
+      ebml_checked_check_span_typed (aU8VecLenTyped pay) pay_off pay_len = true →
+      ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len ≤ aU8VecLenTyped dst - wp →
+      ebml_checked_ebml_encode_webm_single_block_check_typed
+        (aU8VecLenTyped dst) wp dk ck (aU8VecLenTyped pay) pay_off pay_len =
+        ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len) := by
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro hbad; unfold ebml_checked_ebml_encode_webm_single_block_size_typed
     split
     · rfl
@@ -3555,6 +3563,14 @@ theorem ebml_encode_webm_single_block_size_check_and_untouched_universal
     refine ⟨hchk, ?_⟩
     unfold ebml_checked_ebml_encode_webm_single_block_into_typed
     simp only [hchk, show (-12 : Int) < 0 by omega, ↓reduceDIte]
+  · intro hneed hdl hwp0 hwp1 hsp hfit
+    unfold ebml_checked_ebml_encode_webm_single_block_check_typed
+    dsimp only
+    simp only [show ¬ (ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len < 0) by omega,
+               show ¬ (aU8VecLenTyped dst < 0) by omega, show ¬ (wp < 0) by omega,
+               show ¬ (wp > aU8VecLenTyped dst) by omega, hsp, Bool.not_true, Bool.false_eq_true,
+               show ¬ (ebml_checked_ebml_encode_webm_single_block_size_typed dk ck pay_len >
+                 aU8VecLenTyped dst - wp) by omega, ↓reduceDIte]
 
 private theorem copy_u8_loop_inside_eq (dst src : List Int) (doff soff idx n rem j p : Int)
     (hrem : rem ≥ 0) (hd0 : 0 ≤ doff) (hdn : doff + n ≤ aU8VecLenTyped dst)

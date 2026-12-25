@@ -1,0 +1,496 @@
+;;; bench/verify/refute/checked_refute.aln -- Shared fault gate of the checked codecs. A fault counts as killed only
+;;; when the kernel derives False from the committed theorem statement over the re-extracted faulty source, for one
+;;; concrete input. A proof script that merely stops working is no evidence: it can break while its statement still
+;;; holds. lean_replay.aln compiles the claim before any text of the case, and checks the refutation again in a clean
+;;; process.
+(module refute.checked_refute
+  (import devtools.mod_path :as mp)
+  (import lean_replay :as lr)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (export Suite make-Suite run-gate flag? int-arg)
+
+  ;; codec: file stem below lib/ and bench/verify/. ns: Lean namespace stem. faults: id, file, theorem, old text, new
+  ;; text. cases: id, term that contradicts the claim `h`, and an optional tactic script instead of evaluation. In a
+  ;; term, `!` stands for a side condition that the kernel evaluates. harmless: a replacement for the old text of the
+  ;; first fault that keeps its meaning.
+  (struct Suite (codec str) (ns str) (theorems i64) (count i64) (faults (list (list str))) (cases (list (list str)))
+    (harmless str))
+
+  ;; ---- Statements and the definitions they use -----------------------------------------------------------------
+
+  ;; At most n bytes of txt from i.
+  (def- clip ((txt str) (i i64) (n i64)) -> str
+    (sub txt i (if (fx< (fx- (len txt) i) n) (len txt) (fx+ i n))))
+
+  ;; Offset of byte c at bracket depth zero, or -1.
+  (def- at-top ((txt str) (c i64) (i i64) (depth i64)) -> i64
+    (if (fx>= i (len txt)) -1
+      (let ((b (byte txt i)))
+        (cond ((and (fx= depth 0) (fx= b c)) i)
+              ((or (fx= b 40) (fx= b 91) (fx= b 123)) (at-top txt c (fx+ i 1) (fx+ depth 1)))
+              ((or (fx= b 41) (fx= b 93) (fx= b 125)) (at-top txt c (fx+ i 1) (fx- depth 1)))
+              (t (at-top txt c (fx+ i 1) depth))))))
+
+  ;; First proof delimiter at or after i: `:= by`, or `:=` that ends its line.
+  (def- delimiter ((src str) (i i64)) -> i64
+    (let ((p (string-find src ":=" i)))
+      (cond ((fx< p 0) -1)
+            ((member (clip src p 6) (list ":= by\n" ":= by ")) p) ((equal (clip src p 3) ":=\n") p)
+            (t (delimiter src (fx+ p 2))))))
+
+  ;; Closed statement of public theorem `name`, exactly as committed. Text that does not parse cannot type check.
+  (def- statement ((src str) (name str)) -> str
+    (let* ((head (cat "\ntheorem " name)) (p (string-find src head 0)) (a (fx+ p (len head)))
+           (end (if (fx< p 0) -1 (delimiter src a))) (txt (if (fx< end 0) "" (sub src a end)))
+           (colon (at-top txt 58 0 0)))
+      (if (or (fx< colon 0) (not (member (byte txt 0) (list 10 32)))) "MissingStatement"
+        (let ((binders (s/trim (sub txt 0 colon))) (goal (sub txt (fx+ colon 1) (len txt))))
+          (if (equal binders "") goal (cat "forall " binders "," goal))))))
+
+  (def- ident-byte? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 95) (fx= b 39)))
+
+  ;; Identifiers of a Lean text.
+  (def- idents ((txt str) (i i64) (start i64) (acc (map str bool))) -> (map str bool)
+    (let* ((n (len txt)) (id? (and (fx< i n) (ident-byte? (byte txt i))))
+           (acc1 (if (and (not id?) (fx>= start 0)) (put acc (sub txt start i) t) acc)))
+      (cond ((fx>= i n) acc1) (id? (idents txt (fx+ i 1) (if (fx< start 0) i start) acc1))
+            (t (idents txt (fx+ i 1) -1 acc1)))))
+
+  ;; Name declared by a top-level line, or "".
+  (def- declared ((ws (list str))) -> str
+    (cond ((null ws) "") ((member (car ws) (list "private" "noncomputable")) (declared (cdr ws)))
+          ((and (member (car ws) (list "def" "abbrev" "theorem")) (pairp (cdr ws))) (cadr ws))
+          ((s/starts-with (car ws) "@[") (declared (cdr ws))) (t "")))
+
+  ;; Top-level declarations of the proof file, last first.
+  (def- blocks ((lines (list str)) (name str) (cur (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+    (let ((flush (if (equal name "") acc (cons (cons name (string-join (reverse cur) "\n")) acc))))
+      (cond ((null lines) flush)
+            ((or (equal (car lines) "") (s/starts-with (car lines) " "))
+             (blocks (cdr lines) name (if (equal name "") nil (cons (car lines) cur)) acc))
+            (t (blocks (cdr lines) (declared (s/split-ws (car lines))) (list (car lines)) flush)))))
+
+  ;; Declarations that `used` needs, in file order. Lean declares before use, so one pass from the end is enough.
+  (def- context ((bs (list (pair str str))) (used (map str bool)) (acc (list str))) -> str
+    (cond ((null bs) (string-join acc "\n"))
+          ((get-or used (car (car bs)) nil)
+           (context (cdr bs) (idents (cdr (car bs)) 0 -1 used) (cons (cdr (car bs)) acc)))
+          (t (context (cdr bs) used acc))))
+
+  ;; ---- Lean files ----------------------------------------------------------------------------------------------
+
+  (def- opening ((ns str)) -> str
+    (cat "\nnamespace " ns "Proof\nopen AlienPrelude AlienTypedPrelude " ns "Extracted\n"
+         "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"))
+
+  ;; The proof files choose their buffers by length and content. Such a choice equals an ordinary list, which the kernel
+  ;; can run. The entries of a scratch buffer stay unknown: a result that depended on one would not reduce.
+  (def- ext ((spec str) (n str) (inside str)) -> str
+    (cat "  apply List.ext_getElem?\n  intro i\n  by_cases hi : i < " n "\n  . " inside "\n"
+         "  . rw [List.getElem?_eq_none (by rw [" spec "]; omega), List.getElem?_eq_none (by simp; omega)]\n"))
+  ;; Slot count of the scratch buffer, from the length lemma of the proof file.
+  (def- dirty-length ((ctx str)) -> str
+    (let* ((head "dirtyMeta_len : aI64VecLenTyped dirtyMeta = ") (p (string-find ctx head 0)))
+      (if (fx< p 0) "0" (str (vm/parse-uint ctx (fx+ p (len head)))))))
+  ;; Lemmas that turn the chosen buffers of the context into lists.
+  (def- buffers ((ctx str)) -> str
+    (let ((own (s/contains ctx "theorem sparseBuf_exists ")))
+      (cat
+        (if (not (s/contains ctx "def sparseBuf ")) ""
+          (cat "theorem sparse_list (n : Nat) (f : Nat -> Int) : sparseBuf n f = (List.range n).map f := by\n"
+               "  have s := Classical.choose_spec (" (if own "sparseBuf_exists" "alien_sparseBuf_exists") " n f)\n"
+               "  unfold sparseBuf" (if own "" " alienSparseBuf") "\n"
+               (ext "s.1" "n" "rw [s.2 i hi]; simp [hi]")))
+        (if (not (s/contains ctx "def dirtyMeta ")) ""
+          (let ((n (dirty-length ctx)))
+            (cat "noncomputable def slot (i : Nat) : Int := dirtyMeta.getD i 0\n"
+                 "theorem dirty_list : dirtyMeta = (List.range " n ").map slot := by\n  have s : dirtyMeta.length = " n
+                 " := by have q := dirtyMeta_len; unfold aI64VecLenTyped at q; exact Int.ofNat.inj q\n"
+                 (ext "s" n "simp [slot, hi, s]")))))))
+
+  ;; Tactics that unfold the chosen buffers of a statement, when it has any.
+  (def- opaque-names ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((s/contains (car lines) "noncomputable def ")
+           (let ((nm (declared (s/split-ws (car lines)))))
+             (cons (cond ((equal nm "sparseBuf") "sparse_list") ((equal nm "dirtyMeta") "dirty_list") (t nm))
+                   (opaque-names (cdr lines)))))
+          (t (opaque-names (cdr lines)))))
+  (def- unfold-buffers ((names (list str))) -> str
+    (if (null names) "" (cat "  try simp only [" (string-join names ", ") "] at k\n")))
+
+  (def- eval-script () -> str "  revert k\n  decide +kernel\n")
+
+  ;; Text of the case as Lean reads it, with the side conditions spelled out.
+  (def- term-of ((c (list str))) -> str (s/replace-all (nth 1 c) "!" " (by decide +kernel)"))
+  (def- script-of ((c (list str))) -> str (if (pairp (cddr c)) (nth 2 c) ""))
+
+  ;; Declarations of the proof file that the claim and the case use.
+  (def- case-context ((bs (list (pair str str))) (claim str) (c (list str))) -> str
+    (let* ((used (cat claim " " (term-of c) " " (script-of c))) (ctx0 (context bs (idents used 0 -1 (make-map)) nil))
+           (ctx (if (s/contains ctx0 "def dirtyMeta ")
+                  (context bs (idents (cat used " dirtyMeta_len") 0 -1 (make-map)) nil) ctx0)))
+      (cat "\n" ctx "\n")))
+
+  ;; The claim of theorem `name`, exactly as committed, with what it needs, and the refutation from the table.
+  (def- case-for ((ns str) (src str) (bs (list (pair str str))) (name str) (c (list str))) -> lr/Case
+    (let* ((claim (statement src name)) (ctx (case-context bs claim c)) (own (script-of c))
+           (names (opaque-names (s/split-lines ctx)))
+           (script (if (equal own "") (cat "  clear h\n" (unfold-buffers names) (eval-script)) own)))
+      (lr/make-Case
+        (cat "import AlienTypedPrelude\nimport " ns "Extracted" (opening ns) (lr/range-kit) ctx (buffers ctx))
+        (cat ns "Proof") (list (lr/make-Row name claim (cat "  have k := " (term-of c) "\n" script))) src)))
+
+  (def- bindings ((ns str) (src str) (names (list str))) -> str
+    (if (null names) ""
+      (cat "example : " (statement src (car names)) " := @" ns "Proof." (car names) "\n"
+           (bindings ns src (cdr names)))))
+
+  ;; The committed proof file, followed by a check that each statement text is its theorem's own type.
+  (def- bound-proof ((ns str) (src str) (names (list str))) -> str
+    (cat src (opening ns) (bindings ns src names) "end " ns "Proof\n"))
+
+  ;; ---- Catalog -------------------------------------------------------------------------------------------------
+
+  (def- case-of ((id str) (cs (list (list str)))) -> (list str)
+    (cond ((null cs) nil) ((equal (car (car cs)) id) (car cs)) (t (case-of id (cdr cs)))))
+
+  (def- targets ((ms (list (list str))) (acc (list str))) -> (list str)
+    (cond ((null ms) (reverse acc)) ((member (nth 2 (car ms)) acc) (targets (cdr ms) acc))
+          (t (targets (cdr ms) (cons (nth 2 (car ms)) acc)))))
+
+  ;; Public theorems of the proof file.
+  (def- public-theorems ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((s/starts-with (car lines) "theorem ")
+           (public-theorems (cdr lines) (cons (cadr (s/split-ws (car lines))) acc)))
+          (t (public-theorems (cdr lines) acc))))
+
+  (def- missing ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) nil) ((member (car xs) ys) (missing (cdr xs) ys)) (t (cons (car xs) (missing (cdr xs) ys)))))
+
+  ;; First defect of the fault list: a repeated id or edit, an edit that does not match once, or no counterexample.
+  (def- fault-defect ((ms (list (list str))) (cs (list (list str))) (src str) (seen (map str bool))) -> str
+    (if (null ms) ""
+      (let* ((m (car ms)) (id (car m)) (edit (cat (nth 3 m) " => " (nth 4 m))))
+        (bind ((once bool) (new str)) (vm/replace-unique src (nth 3 m) (nth 4 m))
+          (cond ((get-or seen id nil) (cat "repeated fault " id)) ((get-or seen edit nil) (cat "repeated edit in " id))
+                ((or (not once) (equal new src)) (cat "edit does not match exactly once: " id))
+                ((null (case-of id cs)) (cat "no counterexample for " id))
+                (t (fault-defect (cdr ms) cs src (put (put seen id t) edit t))))))))
+
+  ;; Every public theorem needs a fault, every fault a counterexample, and nothing may be left over.
+  (def- defect ((su Suite) (src str) (lib str)) -> str
+    (let* ((all (public-theorems (s/split-lines src) nil)) (hit (targets (Suite-faults su) nil))
+           (gap (missing all hit)) (odd (missing hit all)) (text (lr/admitted (lr/forgeries "x"))))
+      (cond ((not (fx= (length all) (Suite-theorems su)))
+             (cat "expected " (str (Suite-theorems su)) " public theorems, found " (str (length all))))
+            ((not (fx= (length (Suite-faults su)) (Suite-count su)))
+             (cat "expected " (str (Suite-count su)) " faults, found " (str (length (Suite-faults su)))))
+            ((pairp gap) (cat "no fault for " (string-join gap ", ")))
+            ((pairp odd) (cat "unknown theorem " (string-join odd ", ")))
+            ((not (fx= (length (Suite-cases su)) (length (Suite-faults su))))
+             "counterexamples and faults differ in number")
+            ((not (equal text "")) (cat "the text check admits a forged proof: " text))
+            (t (fault-defect (Suite-faults su) (Suite-cases su) lib (make-map))))))
+
+  ;; Control: the suite without its first fault and that fault's row must be refused for its size.
+  (def- without-row ((id str) (cs (list (list str)))) -> (list (list str))
+    (cond ((null cs) nil) ((equal (car (car cs)) id) (cdr cs)) (t (cons (car cs) (without-row id (cdr cs))))))
+  (def- shrunk-refused? ((su Suite) (src str) (lib str)) -> bool
+    (let ((fs (Suite-faults su)) (n (Suite-count su)))
+      (and (pairp fs)
+           (equal (cat "expected " (str n) " faults, found " (str (fx- n 1)))
+             (defect (make-Suite (Suite-codec su) (Suite-ns su) (Suite-theorems su) n (cdr fs)
+                       (without-row (car (car fs)) (Suite-cases su)) (Suite-harmless su)) src lib)))))
+
+  ;; ---- Execution -----------------------------------------------------------------------------------------------
+
+  (struct Ctx (lean str) (dir str) (jobs i64) (roots str) (ns str) (codec str))
+
+  (def- lean-job ((c Ctx) (id str) (args (list str)) (path str))
+      -> (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)
+    (vec id (cons (Ctx-lean c) (append (list "-M" "12000" "-DwarningAsError=true") args))
+         (list (cons "LEAN_PATH" path)) nil 900))
+
+  ;; Job of one fault in one stage: expand, extract, compile, refute.
+  (def- job ((c Ctx) (stage i64) (id str))
+      -> (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)
+    (let* ((d (cat (Ctx-dir c) "/" id)) (base (cat (Ctx-dir c) "/base")) (mod (cat (Ctx-ns c) "Extracted")))
+      (case stage
+        (0 (vec id (list "build/alien" "--expand-macros" "--file" (cat d "/lib/" (Ctx-codec c) ".aln") "--lib-dir"
+                         (cat d "/lib") "--out" (cat d "/expanded.aln")) nil nil 300))
+        (1 (vec id (list "build/alien-lean" "--file" (cat d "/expanded.aln") "--roots" (Ctx-roots c) "--module" mod
+                         "--typed" "--import-prelude" "--out" (cat d "/" mod ".lean")) nil nil 300))
+        (2 (lean-job c id (list "-R" d "-o" (cat d "/olean/" mod ".olean") (cat d "/" mod ".lean")) base))
+        (else (replay-job c id d (cat d "/olean:" base))))))
+
+  ;; Compile the refutation or the proof file in `d` and check it again in a clean process.
+  (def- replay-job ((c Ctx) (id str) (d str) (path str))
+      -> (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)
+    (vec id (lr/replay-file (Ctx-lean c) nil (cat d "/Refute.lean"))
+         (list (cons "LEAN_PATH" path)) nil 900))
+
+  ;; Report failures of a stage and return the ids that passed it.
+  (def- passed ((what str) (rs (list (tuple str i64 str str i64))) (acc (list str))) -> (list str) !io
+    (cond ((null rs) (reverse acc))
+          ((fx= (at (car rs) 1) 0) (passed what (cdr rs) (cons (at (car rs) 0) acc)))
+          (t (let* ((r (car rs)) (log (cat (at r 2) (at r 3))))
+               (progn
+                 (print-err (cat "[INVALID] " (at r 0) ": " what " failed, exit " (str (at r 1)) ": "
+                                 (clip log 0 600)))
+                 (passed what (cdr rs) acc))))))
+
+  (def- stage ((c Ctx) (n i64) (what str) (ids (list str))
+               (extra (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)))) -> (list str)
+      (!io !exec !actors !try)
+    (passed what (sh/run-parallel (Ctx-jobs c) (append extra (map-ids c n ids))) nil))
+  (def- cases-in ((ids (list str)) (ok (list str))) -> (list str)
+    (cond ((null ids) nil) ((member (car ids) ok) (cons (car ids) (cases-in (cdr ids) ok)))
+          (t (cases-in (cdr ids) ok))))
+  (def- map-ids ((c Ctx) (n i64) (ids (list str)))
+      -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+    (if (null ids) nil (cons (job c n (car ids)) (map-ids c n (cdr ids)))))
+
+  ;; ---- Slices ---------------------------------------------------------------------------------------------------
+
+  ;; A refutation needs only the extracted definitions that its claim reaches, and no generated theorem. Compiling just
+  ;; those is several times faster. All of them come from the faulty extraction. One left out by mistake is an unknown
+  ;; name in the refutation, which is a failure and never a kill.
+  (def- names-in ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) acc)
+          ((or (s/starts-with (car lines) "def ") (s/starts-with (car lines) "@["))
+           (names-in (cdr lines) (cons (declared (s/split-ws (car lines))) acc)))
+          (t (names-in (cdr lines) acc))))
+  (def- any-line? ((lines (list str)) (head str)) -> bool
+    (and (pairp lines) (or (s/starts-with (car lines) head) (any-line? (cdr lines) head))))
+  (def- without-reports ((lines (list str)) (acc (list str))) -> str
+    (cond ((null lines) (string-join (reverse acc) "\n"))
+          ((s/starts-with (car lines) "#print axioms ") (without-reports (cdr lines) acc))
+          (t (without-reports (cdr lines) (cons (car lines) acc)))))
+
+  ;; Paragraphs of an extraction, last first. A mutual group is one paragraph.
+  (def- paragraphs ((ps (list str)) (group str) (acc (list str))) -> (list str)
+    (if (null ps) acc
+      (let* ((lines (s/split-lines (car ps))) (open (or (not (equal group "")) (member "mutual" lines)))
+             (txt (if (equal group "") (car ps) (cat group "\n\n" (car ps)))))
+        (if (and open (not (member "end" lines))) (paragraphs (cdr ps) txt acc)
+          (paragraphs (cdr ps) "" (cons txt acc))))))
+
+  ;; Keep the paragraphs that `used` reaches. A definition follows everything it needs, so one pass from the end does.
+  (def- used-any? ((names (list str)) (used (map str bool))) -> bool
+    (and (pairp names) (or (get-or used (car names) nil) (used-any? (cdr names) used))))
+  (def- slice ((ps (list str)) (used (map str bool)) (acc (list str))) -> str
+    (if (null ps) (string-join acc "\n\n")
+      (let* ((lines (s/split-lines (car ps))) (names (names-in lines nil)))
+        (cond ((any-line? lines "theorem ") (slice (cdr ps) used acc))
+              ((null names) (slice (cdr ps) used (cons (without-reports lines nil) acc)))
+              ((used-any? names used) (slice (cdr ps) (idents (car ps) 0 -1 used) (cons (car ps) acc)))
+              (t (slice (cdr ps) used acc))))))
+
+  ;; Cut the faulty extraction of each case down to what its refutation names.
+  (def- slice-extractions ((c Ctx) (ids (list str))) -> (list str) (!io !fs !try)
+    (if (null ids) nil
+      (let* ((d (cat (Ctx-dir c) "/" (car ids))) (path (cat d "/" (Ctx-ns c) "Extracted.lean"))
+             (src (sh/read-file-or path "")) (claim (sh/read-file-or (lr/claims-file (cat d "/Refute.lean")) ""))
+             (used (idents (cat claim "\n" (sh/read-file-or (cat d "/Refute.lean") "")) 0 -1 (make-map)))
+             (cut (slice (paragraphs (s/split-str src "\n\n") "" nil) used nil))
+             (ok (and (not (equal src "")) (not (equal claim "")) (sh/write-atomic path cut 420)))
+             (rest (slice-extractions c (cdr ids))))
+        (if ok (cons (car ids) rest)
+          (progn (print-err (cat "[INVALID] " (car ids) ": cannot read or write its extraction")) rest)))))
+
+  (def- refuted? ((ns str) (name str) (r (tuple str i64 str str i64))) -> bool
+    (and (fx= (at r 1) 0)
+         (vm/check-refute-axioms-ok? (cat (at r 2) "\n" (at r 3)) (list (cat ns "Proof.refute_" name)))))
+
+  ;; Print one line per fault and return the number of kills.
+  (def- judge ((c Ctx) (ms (list (list str))) (rs (list (tuple str i64 str str i64))) (n i64)) -> i64 !io
+    (if (null rs) n
+      (let* ((r (car rs)) (m (case-of (at r 0) ms)) (ok (refuted? (Ctx-ns c) (nth 2 m) r))
+             (log (cat (at r 2) (at r 3))))
+       (progn
+        (if ok (print (cat "[PASS] fault " (at r 0) " KILLED: the kernel refutes " (nth 2 m)))
+          (print-err (cat "[FAIL] fault " (at r 0) " is NOT refuted for " (nth 2 m) ", exit " (str (at r 1)) ": "
+                          (clip log 0 900))))
+        (judge c ms (cdr rs) (if ok (fx+ n 1) n))))))
+
+  ;; Write the faulty source, the claim and the refutation of each fault.
+  (def- prepare ((c Ctx) (su Suite) (src str) (bs (list (pair str str))) (lib str) (ms (list (list str))))
+      -> bool (!io !fs !try)
+    (if (null ms) t
+      (let* ((m (car ms)) (d (cat (Ctx-dir c) "/" (car m)))
+             (k (case-of (if (equal (car m) "harmless") (car (car (Suite-faults su))) (car m)) (Suite-cases su)))
+             (e (if (not (sh/mkdir-p d)) "no directory"
+                  (lr/write-case (cat d "/Refute.lean") (case-for (Ctx-ns c) src bs (nth 2 m) k)))))
+        (if (not (equal e "")) (progn (print-err (cat "[FAIL] " (car m) ": " e)) nil)
+          (bind ((once bool) (new str)) (vm/replace-unique lib (nth 3 m) (nth 4 m))
+            (and once (sh/mkdir-p (cat d "/lib")) (sh/mkdir-p (cat d "/olean"))
+                 (sh/write-atomic (cat d "/lib/" (Ctx-codec c) ".aln") new 420)
+                 (prepare c su src bs lib (cdr ms))))))))
+
+  (def- without-id ((id str) (ids (list str))) -> (list str)
+    (cond ((null ids) nil) ((equal (car ids) id) (without-id id (cdr ids))) (t (cons (car ids) (without-id id (cdr ids))))))
+  (def- ids-of ((ms (list (list str)))) -> (list str) (if (null ms) nil (cons (car (car ms)) (ids-of (cdr ms)))))
+
+  ;; Controls that run beside the faults. The committed extraction must be what the unchanged source gives now. The
+  ;; committed proof must check together with every statement text, once more in the kernel, and every public theorem must
+  ;; rest on the standard axioms alone. An edit that keeps the meaning of the source must survive the counterexample of the
+  ;; first fault, and every forged one.
+  (def- harmless ((su Suite)) -> (list str)
+    (let ((m (car (Suite-faults su)))) (list "harmless" (nth 1 m) (nth 2 m) (nth 3 m) (Suite-harmless su))))
+  (def- clean-jobs ((c Ctx) (stage i64)) -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+    (let* ((base (cat (Ctx-dir c) "/base")) (mod (cat (Ctx-ns c) "Extracted")) (d (cat (Ctx-dir c) "/harmless")))
+      (if (fx= stage 2)
+        (list (lean-job c "clean extraction"
+                (list "-o" (cat base "/" mod ".olean") (cat "bench/verify/" (Ctx-codec c) "/" mod ".lean")) base))
+        (cons (replay-job c "clean proof" (cat (Ctx-dir c) "/proof") base)
+              (forged-jobs c (cat d "/forged") (cat d "/olean:" base) (lr/forgeries "x") 0)))))
+  (def- forged-jobs ((c Ctx) (d str) (path str) (fs (list lr/Forgery)) (k i64))
+      -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+    (if (null fs) nil
+      (cons (replay-job c (cat "forged " (str k)) (cat d (str k)) path) (forged-jobs c d path (cdr fs) (fx+ k 1)))))
+  ;; Forged refutations of the claim that the harmless edit keeps true, beside a copy of its claims.
+  (def- first-theorem ((su Suite)) -> str (nth 2 (car (Suite-faults su))))
+  (def- write-forged ((ns str) (name str) (dir str) (fs (list lr/Forgery)) (k i64)) -> bool (!fs !try)
+    (or (null fs)
+        (let ((file (cat dir "/forged" (str k) "/Refute.lean")))
+          (and (sh/mkdir-p (sh/dirname file))
+               (sh/write-atomic (lr/claims-file file) (sh/read-file-or (lr/claims-file (cat dir "/Refute.lean")) "") 420)
+               (lr/write-checked file (lr/forged-text (car fs) file)
+                 (list (lr/make-Goal "forged" (cat ns "Proof.claim_" name) "refutes")) t)
+               (write-forged ns name dir (cdr fs) (fx+ k 1))))))
+
+  (def- result-of ((id str) (rs (list (tuple str i64 str str i64)))) -> (tuple str i64 str str i64)
+    (cond ((null rs) (vec id 127 "" "did not run" 0)) ((equal (at (car rs) 0) id) (car rs))
+          (t (result-of id (cdr rs)))))
+  (def- fault-results ((ms (list (list str))) (rs (list (tuple str i64 str str i64))))
+      -> (list (tuple str i64 str str i64))
+    (cond ((null rs) nil) ((null (case-of (at (car rs) 0) ms)) (fault-results ms (cdr rs)))
+          (t (cons (car rs) (fault-results ms (cdr rs))))))
+
+  (def- forged-error ((rs (list (tuple str i64 str str i64))) (fs (list lr/Forgery)) (k i64)) -> str
+    (if (null fs) ""
+      (let* ((r (result-of (cat "forged " (str k)) rs))
+             (e (lr/forgery-error (car fs) (at r 1) (cat (at r 2) (at r 3)))))
+        (if (equal e "") (forged-error rs (cdr fs) (fx+ k 1)) e))))
+
+  ;; Lean itself rejects the counterexample on the harmless edit, with exit status 1 and an error inside its theorem in
+  ;; `file`, whose text is `text`. A timeout, a crash, a limit or an error elsewhere proves nothing.
+  (def- rejected? ((rc i64) (log str) (file str) (text str)) -> bool
+    (let ((p (string-find text "\ntheorem refute_" 0)))
+      (and (fx= rc 1) (fx>= p 0) (not (lr/over-memory? log))
+           (vm/diag-hits-target-error? log file (length (s/split-lines (sub text 0 (fx+ p 2)))) (length (s/split-lines text))))))
+  ;; Results that must not count as a rejection of a theorem on lines 3 to 5 of `R/Refute.lean`, and one that must.
+  (def- judged-right? () -> bool
+    (let ((text "import C\n\ntheorem refute_x (h : claim_x) : False := by\n  delta claim_x at h\n  exact h\n")
+          (hit "R/Refute.lean:5:2: error: Type mismatch\n"))
+      (and (rejected? 1 hit "R/Refute.lean" text) (not (rejected? 124 hit "R/Refute.lean" text)) (not (rejected? 0 hit "R/Refute.lean" text))
+           (none-rejected? text
+             (list "" "R/Refute.lean:5:2: error: (kernel) excessive memory consumption detected\n"
+                   "R/Refute.lean:5:2: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n"
+                   "R/Refute.lean:1:0: error: unknown module prefix 'C'\n" "R/RefuteAudit.lean:4:2: error: Type mismatch\n"
+                   "R/RefuteAudit.lean:5:2: error: audit: missing theorem: refute_x\n"
+                   "R/Refute.lean:5:2: error: unexpected token 'end'; expected term\n")))))
+  (def- none-rejected? ((text str) (logs (list str))) -> bool
+    (or (null logs) (and (not (rejected? 1 (car logs) "R/Refute.lean" text)) (none-rejected? text (cdr logs)))))
+  (def- controls-hold? ((c Ctx) (names (list str)) (rs (list (tuple str i64 str str i64)))) -> bool (!io !fs-ro !try)
+    (let* ((r (result-of "clean proof" rs)) (k (result-of "harmless" rs)) (log (cat (at k 2) (at k 3)))
+           (e (forged-error rs (lr/forgeries "x") 0)) (file (cat (Ctx-dir c) "/harmless/Refute.lean")))
+      (cond
+        ((not (and (fx= (at r 1) 0) (vm/check-refute-axioms-ok? (cat (at r 2) "\n" (at r 3)) names)))
+         (progn (print-err (cat "[FAIL] clean proof, its axioms or statement text: " (at r 2) (at r 3))) nil))
+        ((not (judged-right?)) (progn (print-err "[FAIL] control: a timeout or an error elsewhere counts as a rejection") nil))
+        ((not (rejected? (at k 1) log file (sh/read-file-or file "")))
+         (progn (print-err (cat "[FAIL] control: harmless edit, exit " (str (at k 1)) ": " (clip log 0 600))) nil))
+        ((not (equal e "")) (progn (print-err (cat "[FAIL] control: " e)) nil))
+        (t (progn (print (cat "[PASS] control: proof and statement texts check, " (str (length names))
+                              " public theorems rest on the standard axioms, a harmless edit is not refuted, "
+                              (str (length (lr/forgeries "x"))) " forged refutations of it are refused")) t)))))
+
+  (def- compiled? ((c Ctx) (mod str)) -> bool (!io !exec !try)
+    (let ((base (cat (Ctx-dir c) "/base")))
+      (fx= 0 (at (sh/exec-timeout 900 (list (cons "LEAN_PATH" base))
+                   (list (Ctx-lean c) "-M" "12000" "-DwarningAsError=true" "-o" (cat base "/" mod ".olean")
+                         (cat "bench/verify/" mod ".lean")) "") 0))))
+  (def- full-names ((ns str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat ns "Proof." (car names)) (full-names ns (cdr names)))))
+  (def- ready? ((c Ctx) (su Suite) (src str)) -> bool (!io !fs !exec !try)
+    (and (sh/mkdir-p (cat (Ctx-dir c) "/base")) (compiled? c "AlienPrelude") (compiled? c "AlienTypedPrelude")
+         (sh/mkdir-p (cat (Ctx-dir c) "/proof"))
+         (let ((e (lr/write-proof (cat (Ctx-dir c) "/proof/Refute.lean") (bound-proof (Ctx-ns c) src (targets (Suite-faults su) nil))
+                    (full-names (Ctx-ns c) (public-theorems (s/split-lines src) nil)))))
+           (or (equal e "") (progn (print-err (cat "[FAIL] " e)) nil)))))
+  ;; The unchanged source, for a fresh extraction, and whether it still gives the committed one. A claim could otherwise
+  ;; be false, or its proof about other code, before any fault.
+  (def- write-clean ((c Ctx) (lib str)) -> bool (!fs !try)
+    (let ((d (cat (Ctx-dir c) "/clean/lib"))) (and (sh/mkdir-p d) (sh/write-atomic (cat d "/" (Ctx-codec c) ".aln") lib 420))))
+  (def- current? ((c Ctx)) -> bool (!io !fs-ro !try)
+    (let* ((mod (cat (Ctx-ns c) "Extracted.lean")) (new (sh/read-file-or (cat (Ctx-dir c) "/clean/" mod) "")))
+      (or (and (not (equal new "")) (equal new (sh/read-file-or (cat "bench/verify/" (Ctx-codec c) "/" mod) "")))
+          (progn (print-err (cat "[FAIL] the source no longer gives the committed " mod ", so its proofs say nothing about it")) nil))))
+
+  ;; Requested ids that name no fault.
+  (def- unknown-ids ((only (list str)) (ms (list (list str)))) -> (list str)
+    (cond ((null only) nil) ((null (case-of (car only) ms)) (cons (car only) (unknown-ids (cdr only) ms)))
+          (t (unknown-ids (cdr only) ms))))
+  (def- select ((ms (list (list str))) (only (list str))) -> (list (list str))
+    (cond ((null ms) nil) ((or (null only) (member (car (car ms)) only)) (cons (car ms) (select (cdr ms) only)))
+          (t (select (cdr ms) only))))
+
+  (def- run-faults ((su Suite) (lean str) (jobs i64) (roots str) (src str) (lib str) (ms (list (list str)))) -> i64
+      (!io !fs !exec !actors !try)
+    (sh/with-temp-dir (cat (Suite-codec su) "-faults")
+      (lambda ((dir str))
+        (let ((c (make-Ctx lean dir jobs roots (Suite-ns su) (Suite-codec su)))
+              (bs (blocks (s/split-lines src) "" nil nil)))
+          (if (not (and (prepare c su src bs lib (cons (harmless su) ms)) (write-clean c lib) (ready? c su src)
+                        (write-forged (Suite-ns su) (first-theorem su) (cat dir "/harmless")
+                          (lr/forgeries (cat (Suite-ns su) "Proof.claim_" (first-theorem su))) 0)))
+            (progn (print-err "[FAIL] cannot prepare the workspace or the preludes") 0)
+            (let* ((expanded (stage c 0 "macro expansion" (cons "clean" (cons "harmless" (ids-of ms))) nil))
+                   (extracted (stage c 1 "extraction" expanded nil))
+                   (cut (if (current? c) (slice-extractions c (without-id "clean" extracted)) nil))
+                   (built (stage c 2 "compilation" cut (clean-jobs c 2)))
+                   (todo (map-ids c 3 (cases-in cut built)))
+                   (rs (sh/run-parallel jobs (append (clean-jobs c 3) todo))))
+              (if (and (current? c) (controls-hold? c (full-names (Ctx-ns c) (public-theorems (s/split-lines src) nil)) rs)) (judge c ms (fault-results ms rs) 0) 0)))))))
+
+  ;; ---- Command line --------------------------------------------------------------------------------------------
+
+  (def flag? ((args (list str)) (name str)) -> bool (pairp (member name args)))
+  (def- text-arg ((args (list str)) (name str) (dflt str)) -> str
+    (let ((r (member name args))) (if (and (pairp r) (pairp (cdr r))) (cadr r) dflt)))
+  (def int-arg ((args (list str)) (name str) (dflt i64)) -> i64
+    (let ((n (vm/parse-uint (text-arg args name "") 0))) (if (fx> n 0) n dflt)))
+
+  ;; Run every fault, or those of `--only ID,...`. Returns the process exit status.
+  (def run-gate ((su Suite) (args (list str))) -> i64 (!io !fs !fs-ro !exec !actors !try)
+    (let* ((codec (Suite-codec su)) (ns (Suite-ns su)) (dir (cat "bench/verify/" codec "/"))
+           (src (sh/read-file-or (cat dir ns "Proof.lean") ""))
+           (lib (sh/read-file-or (mp/locate "." (cat "lib/" codec ".aln")) ""))
+           (roots (vm/find-manifest-roots
+                    (s/split-lines (sh/read-file-or (cat dir (s/replace-all codec "_checked" "_roots.txt")) ""))
+                    (cat ns "Extracted")))
+           (bad (defect su src lib)) (only (text-arg args "--only" ""))
+           (ids (if (equal only "") nil (s/split-str only ","))) (odd (unknown-ids ids (Suite-faults su)))
+           (ms (select (Suite-faults su) ids)))
+      (bind ((ok bool) (lean str) (ver str)) (vm/discover-lean (text-arg args "--lean" "") "4.36.0")
+        (cond ((not ok) (print-err (cat "[FAIL] " codec " faults: " ver)) 1)
+              ((pairp odd) (print-err (cat "[FAIL] " codec " faults: unknown fault " (string-join odd ", "))) 1)
+              ((or (equal roots "") (null ms))
+               (print-err (cat "[FAIL] " codec " faults: no roots or no fault selected")) 1)
+              ((not (equal bad "")) (print-err (cat "[FAIL] " codec " faults: " bad)) 1)
+              ((not (shrunk-refused? su src lib))
+               (print-err (cat "[FAIL] " codec " faults: control: a suite without one fault is not refused")) 1)
+              (t (let ((k (run-faults su lean (int-arg args "--jobs" 8) roots src lib ms)))
+                   (if (fx= k (length ms))
+                     (progn (print (cat "[PASS] " codec ": the kernel refutes " (str (length (targets ms nil)))
+                                        " public theorems under " (str k) "/" (str (length ms))
+                                        " shipped-source faults")) 0)
+                     (progn (print-err (cat "[FAIL] " codec ": " (str k) "/" (str (length ms)) " faults refuted"))
+                            1)))))))))

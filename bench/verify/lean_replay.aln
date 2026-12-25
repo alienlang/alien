@@ -1,0 +1,813 @@
+;;; bench/verify/lean_replay.aln -- Accept a compiled Lean proof only on the word of the kernel
+;;;
+;;; Lean exiting with status 0 and a clean axiom report do not show that the kernel checked anything: a proof script can
+;;; turn kernel checking off, declare an axiom, print the report itself, or change what a later statement means.
+;;; `write-case` prepares the claims and refutations of one fault against that:
+;;;   - `case-error` checks the text of every row before Lean sees it: one allowlist, no declarations, no stray lines;
+;;;   - a table cannot bring text for the claims to stand behind. `head-error` takes the head of a gate apart: each
+;;;     declaration is one of the committed text, of `kit` or a theorem, and imports, opens and options are on a list;
+;;;   - the claims are compiled first, in a module of a name that no other folder holds, from a folder that comes first in
+;;;     the path. A gate that refutes an equation of its table gives it a module without any claim of a theorem;
+;;;   - `replay-file` compiles the refutations to a module file and discards what that process printed. A second Lean
+;;;     process reads both files as data. `audit-source` rechecks every declaration of the claims and the refutations in
+;;;     the kernel there, on top of the trusted imports alone, requires the exact type `claim -> False`, and reports the
+;;;     axioms itself. `write-proof` sends a committed proof file through the same audit.
+;;; There is no way to leave the claim out. `self-test` and `hijack-error` send forged proofs, which Lean accepts with
+;;; exit status 0, through the same path.
+;;;
+;;; Callers of `write-case`: refute/checked_refute.aln and the MP4, MySQL, RESP, codec, f32, Zstd, typed pilot, serving
+;;; and launch gates. The typed pilot takes the binders of a `variable` line from its table. Its clean control compares
+;;; each statement with the theorem. tests/alien_s/lean_mutant_gate.aln, for the vault, Alien-S, interlock, browser,
+;;; privacy and voice allocation gates, checks its text itself, writes the module of the claim from committed text and
+;;; calls `write-checked`, which runs the same audit. The database, media and binding gates do not use this module for
+;;; their proofs. They have an audit of their own with the same purpose.
+(module lean_replay
+  (import lean_text :as lt)
+  (import result)
+  (import sh :as sh)
+  (import str :as s)
+  (export banned-text stray-line word-byte? digits? byte-or bypass-word over-memory? Row make-Row Row-name
+          Row-statement Row-tactics Case make-Case Case-rows case-error known-words tactics-error rows-text text-rows
+          text-case value-model range-kit write-case publish claims-text refute-text refuted-names claims-module
+          claims-file proof-text-error write-proof Goal make-Goal write-checked replay-file replay-within Forgery
+          make-Forgery Forgery-name Forgery-text Forgery-reason forgeries admitted forged-text forgery-error self-test
+          hijack-error bindings-error bound-text)
+
+  ;; ---- Text -----------------------------------------------------------------------------------------------------
+
+  ;; Words that could reconfigure Lean, extend its syntax, run code, add axioms or leave the enclosing namespace.
+  (def- banned-words () -> (list str)
+    (s/split-ws
+      (cat "set_option axiom constant opaque unsafe partial implemented_by extern csimp attribute local scoped open"
+           " end namespace section export import universe variable include omit mutual prefix postfix binder_predicate"
+           " by_elab eval native native_decide bv_decide sorry sorryAx admit stop ofReduceBool ofReduceNat"
+           " trustCompiler Lean")))
+  ;; Families of such words: `macro_rules`, `elab_rules`, `run_cmd`, `infixl`, `declare_syntax_cat` and so on.
+  (def- banned-starts () -> (list str)
+    (s/split-ws "macro elab syntax notation infix run_ declare_ builtin_ initialize simproc dsimproc register_"))
+
+  (def word-byte? ((c i64)) -> bool
+    (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))
+        (fx= c 95) (fx= c 39)))
+  (def- starts-any? ((w str) (heads (list str))) -> bool
+    (and (pairp heads) (or (s/starts-with w (car heads)) (starts-any? w (cdr heads)))))
+
+  ;; True iff bytes i and after are all decimal digits.
+  (def digits? ((w str) (i i64)) -> bool
+    (or (fx>= i (len w)) (and (fx>= (byte w i) 48) (fx<= (byte w i) 57) (digits? w (fx+ i 1)))))
+
+  ;; True iff `w` is banned, or is a literal that could hide a banned word: Lean reads `1axiom` as `1` and `axiom`.
+  (def- banned? ((w str)) -> bool
+    (or (pairp (member w (banned-words))) (starts-any? w (banned-starts)) (s/starts-with w "'")
+        (and (starts-any? w (s/split-ws "0 1 2 3 4 5 6 7 8 9")) (not (digits? w 0)))))
+
+  ;; Byte of `txt` at i, or 0 past its end.
+  (def byte-or ((txt str) (i i64)) -> i64 (if (fx< i (len txt)) (byte txt i) 0))
+
+  ;; Symbol at i that starts a command, attribute, comment, string, quotation or non-ASCII name, or "". Only a digit may
+  ;; follow `#`, as in `0#64`.
+  (def- banned-symbol ((txt str) (i i64)) -> str
+    (let ((c (byte txt i)) (d (byte-or txt (fx+ i 1))))
+      (cond ((and (fx= c 35) (not (and (fx>= d 48) (fx<= d 57)))) "#")
+            ((and (fx= c 64) (fx= d 91)) "@[")
+            ((and (fx= c 45) (fx= d 45)) "--")
+            ((and (fx= c 47) (fx= d 45)) "/-")
+            ((member c (list 34 96)) "a quote")
+            ((or (fx> c 126) (and (fx< c 32) (not (fx= c 10)))) "a non-printable or non-ASCII byte")
+            (t ""))))
+
+  ;; First banned word or symbol of `txt`; `start` is where the current word began.
+  (def banned-text ((txt str) (i i64) (start i64)) -> str
+    (let ((in-text (fx< i (len txt))))
+      (if (and in-text (word-byte? (byte txt i))) (banned-text txt (fx+ i 1) start)
+        (let ((w (sub txt start i)))
+          (cond ((banned? w) w)
+                ((not in-text) "")
+                (t (let ((sym (banned-symbol txt i)))
+                     (if (equal sym "") (banned-text txt (fx+ i 1) (fx+ i 1)) sym))))))))
+
+  ;; First unindented line that does not begin with one of `heads`, or "".
+  (def stray-line ((lines (list str)) (heads (list str))) -> str
+    (cond ((null lines) "")
+          ((or (equal (car lines) "") (s/starts-with (car lines) " ") (starts-any? (car lines) heads))
+           (stray-line (cdr lines) heads))
+          (t (car lines))))
+
+  ;; First word of Lean code that could bypass the kernel or run code, or "". It suits text with declarations of its
+  ;; own, where `banned-text` is too strict. Comments and strings must be gone already.
+  (def bypass-word ((code str)) -> str (bypass-from code 0 0))
+  (def- bypass-from ((code str) (i i64) (start i64)) -> str
+    (if (and (fx< i (len code)) (word-byte? (byte code i))) (bypass-from code (fx+ i 1) start)
+      (let ((w (sub code start i)))
+        (cond ((or (starts-any? w (banned-starts))
+                   (member w (s/split-ws (cat "set_option unsafe partial implemented_by extern csimp opaque eval native"
+                                              " native_decide bv_decide sorryAx ofReduceBool ofReduceNat trustCompiler"
+                                              " axiom Lean")))) w)
+              ((fx>= i (len code)) "")
+              (t (bypass-from code (fx+ i 1) (fx+ i 1)))))))
+
+  ;; ---- Cases --------------------------------------------------------------------------------------------------------
+
+  ;; One claim to refute: its name, the committed statement, and indented tactics that prove False from `h : statement`.
+  (struct Row (name str) (statement str) (tactics str))
+  ;; head: Lean text that the statements need, with its imports, up to a point inside namespace `ns` ("" for none). rows:
+  ;; the claims that one fault refutes. source: the committed or generated file from which the head was cut, or "" when
+  ;; the head holds only definitions of the gate.
+  (struct Case (head str) (ns str) (rows (list Row)) (source str))
+
+  ;; Words of proof steps and of core terms that rows use, besides the words of the committed text around them.
+  (def- step-words () -> (list str)
+    (s/split-ws
+      (cat "have show from exact intro apply specialize constructor first try repeat all_goals revert clear"
+           " unfold delta rw simp dsimp only omega decide rfl kernel fun forall let then else match with"
+           " cases rcases absurd congrArg And Or Iff Not Exists Eq symm trans elim left right resolve_left mp"
+           " mpr Nat Int List Bool Prop True False true false none some nil cons toNat ofNat replicate append"
+           " flatten map change Membership mem get length add_zero ofNat_eq_natCast toNat_natCast"
+           " false_eq_true reduceAdd reduceSub reduceLE reduceGT reduceIte reduceDIte zero_le lt_succ_self"
+           " lt_of_le_of_lt int length_cons length_replicate _cons_succ _replicate_of_lt trivial repeat'"
+           " grind generalize subst obtain choose_spec ediv_nonneg le_of_lt and_true if_pos ite_true"
+           " ge_iff_le ite_false dite_false decide_eq_true of_decide_eq_true fmod_eq_emod_of_nonneg")))
+  ;; Words that start or change a declaration. No row may hold one, wherever it stands on a line.
+  (def- decl-words () -> (list str)
+    (s/split-ws (cat "def abbrev theorem lemma example instance structure inductive class coinductive private protected"
+                     " noncomputable nonrec public deriving where termination_by decreasing_by")))
+  (def- add-words ((ws (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null ws) acc (add-words (cdr ws) (put acc (car ws) t))))
+  ;; Every word of `txt`, added to `acc`.
+  (def- text-words ((txt str) (i i64) (start i64) (acc (map str bool))) -> (map str bool)
+    (cond ((and (fx< i (len txt)) (word-byte? (byte txt i))) (text-words txt (fx+ i 1) start acc))
+          ((fx>= i (len txt)) (if (fx> i start) (put acc (sub txt start i) t) acc))
+          (t (text-words txt (fx+ i 1) (fx+ i 1) (if (fx> i start) (put acc (sub txt start i) t) acc)))))
+
+  ;; True iff `w` can only be a name: no command of Lean has a capital letter, two bytes, or the ending of a typed
+  ;; function of the extractor.
+  (def- plain-name? ((w str) (i i64)) -> bool
+    (or (fx<= (len w) 2) (s/ends-with w "_typed")
+        (and (fx< i (len w)) (or (and (fx>= (byte w i) 65) (fx<= (byte w i) 90)) (plain-name? w (fx+ i 1))))))
+  ;; Names that a row binds itself: the words after `have`, `intro`, `fun` and the like, up to the next colon, equals
+  ;; sign, semicolon or line, and the words before `=>` in a line that starts a case with `|`. Added to `acc`.
+  (def- bound-names ((txt str) (i i64) (start i64) (binds bool) (acc (map str bool))) -> (map str bool)
+    (let ((c (byte-or txt i)))
+      (if (and (fx< i (len txt)) (word-byte? c)) (bound-names txt (fx+ i 1) start binds acc)
+        (let* ((w (sub txt start i)) (acc2 (if (and binds (fx> i start)) (put acc w t) acc)))
+          (cond ((fx>= i (len txt)) acc2)
+                ((member c (list 10 58 59 61)) (bound-names txt (fx+ i 1) (fx+ i 1) nil acc2))
+                (t (bound-names txt (fx+ i 1) (fx+ i 1)
+                     (or binds (member w (list "have" "intro" "fun" "obtain" "generalize" "with" "let" "forall"))
+                         (and (fx= c 124) (case-line? txt i)))
+                     acc2)))))))
+  ;; True iff the bar at byte i starts its line and a case arrow follows on it.
+  (def- case-line? ((txt str) (i i64)) -> bool
+    (let ((a (s/last-index-of (sub txt 0 i) "\n")) (b (string-find txt "=>" i)) (c (string-find txt "\n" i)))
+      (and (fx>= a 0) (equal (s/trim (sub txt a i)) "") (fx>= b 0) (or (fx< c 0) (fx< b c)))))
+  ;; First word of `txt` that is neither known, nor a number, nor clearly a name, or first symbol that a proof step does
+  ;; not need. "" when there is none.
+  (def- unknown-text ((txt str) (known (map str bool)) (i i64) (start i64)) -> str
+    (if (and (fx< i (len txt)) (word-byte? (byte txt i))) (unknown-text txt known (fx+ i 1) start)
+      (let ((w (sub txt start i)))
+        (cond ((not (or (digits? w 0) (get-or known w nil) (plain-name? w 0))) w)
+              ((fx>= i (len txt)) "")
+              ((fx< (string-find "()[]{},.:;=<>|+-*/\\%?@!^&~# \n" (sub txt i (fx+ i 1)) 0) 0)
+               (cat "symbol " (sub txt i (fx+ i 1))))
+              (t (unknown-text txt known (fx+ i 1) (fx+ i 1)))))))
+  (def- declares ((words (list str)) (known (map str bool))) -> str
+    (cond ((null words) "") ((has known (car words)) (car words)) (t (declares (cdr words) known))))
+
+  ;; Words that rows may use in committed text `txt`, for `tactics-error`.
+  (def known-words ((txt str)) -> (map str bool) (text-words txt 0 0 (add-words (step-words) (make-map))))
+  ;; The brackets of an anonymous constructor are the only symbols beyond ASCII that a row may use.
+  (def- ascii-brackets ((txt str)) -> str
+    (s/replace-all (s/replace-all txt (s/hex-to-bytes "e29fa8") "(") (s/hex-to-bytes "e29fa9") ")"))
+  ;; The text without string literals of word bytes, such as "bf16". Any other quote stays and is refused.
+  (def- name-end ((txt str) (i i64)) -> i64 (if (word-byte? (byte-or txt i)) (name-end txt (fx+ i 1)) i))
+  (def- drop-names ((txt str)) -> str
+    (let* ((q (string-find txt "\"" 0)) (e (if (fx< q 0) 0 (name-end txt (fx+ q 1)))))
+      (if (or (fx< q 0) (not (fx= (byte-or txt e) 34))) txt
+        (cat (sub txt 0 q) "0" (drop-names (sub txt (fx+ e 1) (len txt)))))))
+  ;; One concrete model of unmodelled values. A claim that holds for every model is false when it fails for this one.
+  (def value-model () -> str
+    "instance evalModel : AValModel := AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false)\n")
+
+  ;; The text without line comments and without the contents of string literals, which Lean does not read as code. What
+  ;; could hide where the code goes on stands for a block comment: a doc comment, a quote without a partner or as a
+  ;; character, and a raw string, in which a backslash does not protect the next quote.
+  (def- code-of ((txt str)) -> str
+    (let* ((q (string-find txt "\"" 0)) (c (string-find txt "--" 0)) (e (if (fx< q 0) -1 (string-end txt (fx+ q 1))))
+           (before (lambda ((i i64)) -> i64 (if (fx> i 0) (byte txt (fx- i 1)) 0))))
+      (cond ((and (fx>= c 0) (or (fx< q 0) (fx< c q)))
+             (let ((n (string-find txt "\n" c)))
+               (if (fx= (funcall before c) 47) "/-"
+                 (cat (sub txt 0 c) (if (fx< n 0) "" (code-of (sub txt n (len txt))))))))
+            ((fx< q 0) txt)
+            ((or (fx< e 0) (member (funcall before q) (list 35 39 92 114))) "/-")
+            (t (cat (sub txt 0 q) "0" (code-of (sub txt (fx+ e 1) (len txt))))))))
+  ;; Offset of the quote that ends a string literal, or -1.
+  (def- string-end ((txt str) (i i64)) -> i64
+    (let ((c (byte-or txt i)))
+      (cond ((fx>= i (len txt)) -1) ((fx= c 34) i) (t (string-end txt (fx+ i (if (fx= c 92) 2 1)))))))
+  ;; What a statement may not contain, or "": a block comment, a command, a declaration, or a line that is not indented.
+  ;; With any of them it could end early and change what the claims after it mean.
+  (def- statement-error ((raw str)) -> str
+    (let* ((txt (code-of raw)) (used (text-words txt 0 0 (make-map)))
+           (word (declares (append (command-words) (decl-words)) used)))
+      (cond ((not (equal word "")) word)
+            ((s/contains txt "/-") "a block comment")
+            ((or (s/contains txt "#e") (s/contains txt "#c") (s/contains txt "#p") (s/contains txt "@[")) "a command")
+            (t (stray-line (cdr (s/split-lines (cat txt "\n"))) nil)))))
+  (def- command-words () -> (list str)
+    (s/split-ws (cat "set_option axiom opaque unsafe partial attribute namespace section end open export import"
+                     " universe variable include omit mutual macro macro_rules elab elab_rules syntax notation"
+                     " infix infixl infixr prefix postfix local scoped initialize run_cmd run_tac sorry admit")))
+  ;; What the tactics of a row may not contain, or "".
+  (def tactics-error ((raw str) (known (map str bool))) -> str
+    (let* ((txt (drop-names (ascii-brackets raw))) (bad (banned-text txt 0 0))
+           (decl (declares (decl-words) (text-words txt 0 0 (make-map)))))
+      (cond ((not (equal bad "")) bad)
+            ((not (equal decl "")) decl)
+            ((not (s/starts-with txt "  ")) "no indentation")
+            ((not (equal (stray-line (s/split-lines (cat txt "\n")) nil) "")) "a line that leaves the proof")
+            (t (unknown-text txt (bound-names txt 0 0 nil known) 0 0)))))
+
+  (def- name? ((w str) (i i64)) -> bool
+    (or (and (fx> i 0) (fx= i (len w))) (and (fx< i (len w)) (word-byte? (byte w i)) (name? w (fx+ i 1)))))
+  (def- rows-error ((rows (list Row)) (known (map str bool)) (seen (map str bool))) -> str
+    (if (null rows) ""
+      (let* ((r (car rows)) (nm (Row-name r))
+             (bad (tactics-error (Row-tactics r) (text-words (Row-statement r) 0 0 known))))
+        (cond ((or (not (name? nm 0)) (has seen nm)) (cat "unusable claim name: " nm))
+              ((equal (s/trim (Row-statement r)) "") (cat "no claim: " nm))
+              ((not (equal (statement-error (Row-statement r)) ""))
+               (cat "claim " nm " may not contain: " (statement-error (Row-statement r))))
+              ((not (equal bad "")) (cat "row " nm " may not contain: " bad))
+              (t (rows-error (cdr rows) known (put seen nm t)))))))
+  ;; Why a case may not run, or "". A case without a claim proves nothing, so it is an error too.
+  (def case-error ((c Case)) -> str
+    (cond ((null (Case-rows c)) "no claim")
+          ((not (s/contains (cat "\n" (Case-head c)) "\nimport ")) "no imports")
+          ((not (equal (head-error c) "")) (cat "head: " (head-error c)))
+          (t (rows-error (Case-rows c) (known-words (Case-head c)) (make-map)))))
+
+  ;; ---- Head of a case and committed proof files ---------------------------------------------------------------------
+
+  ;; Options that change neither what Lean accepts nor what a statement means. `debug.skipKernelTC` and `warn.sorry` are
+  ;; not here, and neither is any other option.
+  (def- plain-options () -> (list str)
+    (list "linter.unusedVariables" "linter.unusedSimpArgs" "linter.unusedSectionVars" "linter.defProp" "maxRecDepth"))
+  ;; First option of Lean code that is not plain, or "".
+  (def- odd-option ((code str) (i i64)) -> str
+    (let ((p (string-find code "set_option" i)))
+      (if (fx< p 0) ""
+        (let* ((ws (s/split-ws (sub code (fx+ p 10) (len code)))) (name (if (pairp ws) (car ws) "")))
+          (if (member name (plain-options)) (odd-option code (fx+ p 10)) (cat "set_option " name))))))
+  ;; Words that a committed proof or the head of a case has no use for. Unlike `banned-text` this leaves declarations alone.
+  (def- unproved-words () -> (map str bool)
+    (add-words (s/split-ws
+      (cat "axiom constant opaque unsafe partial implemented_by extern csimp attribute eval run_cmd run_tac run_elab run_meta"
+           " by_elab macro macro_rules elab elab_rules syntax declare_syntax_cat notation infix infixl infixr prefix postfix"
+           " initialize builtin_initialize simproc dsimproc builtin_simproc builtin_dsimproc register_option unif_hint native"
+           " native_decide bv_decide sorry sorryAx admit ofReduceBool ofReduceNat trustCompiler skipKernelTC"))
+      (make-map)))
+  (def- letter? ((c i64)) -> bool (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 97) (fx<= c 122))))
+  (def- first-in ((code str) (bad (map str bool)) (i i64) (start i64)) -> str
+    (if (and (fx< i (len code)) (word-byte? (byte code i))) (first-in code bad (fx+ i 1) start)
+      (let ((w (sub code start i)))
+        (cond ((has bad w) w)
+              ((fx>= i (len code)) "")
+              ((and (fx= (byte code i) 35) (letter? (byte-or code (fx+ i 1))) (not (string-eq-at code i "#print axioms ")))
+               "a command")
+              (t (first-in code bad (fx+ i 1) (fx+ i 1)))))))
+  ;; What a committed proof file or a head may not contain, or "". Text that Lean could read another way is refused too.
+  (def proof-text-error ((txt str)) -> str
+    (match (lt/strip-code txt)
+      ((Err why) why)
+      ((Ok code) (let ((o (odd-option code 0))) (if (equal o "") (first-in code (unproved-words) 0 0) o)))))
+
+  ;; Declarations that a gate may add to the committed ones: the value model, and that the kernel can decide a statement
+  ;; about every number of a range, or some number of it. `slot` names an entry of a buffer that is chosen by length alone.
+  (def range-kit () -> str
+    (cat "theorem range_all (a b : Int) (P : Int -> Prop) :\n"
+         "    (forall i : Fin (b - a).toNat, P (a + i.val)) <-> forall k : Int, a <= k -> k < b -> P k :=\n"
+         "  Iff.intro\n"
+         "    (fun h k h1 h2 => by\n"
+         "      have e : a + ((k - a).toNat : Int) = k := by omega\n"
+         "      rw [<- e]; exact h (Fin.mk (k - a).toNat (by omega)))\n"
+         "    (fun h i => h _ (by omega) (by have := i.isLt; omega))\n"
+         "instance (a b : Int) (P : Int -> Prop) [DecidablePred P] :\n"
+         "    Decidable (forall k : Int, a <= k -> k < b -> P k) := decidable_of_iff _ (range_all a b P)\n"
+         "instance (a b : Int) (P : Int -> Prop) [DecidablePred P] :\n"
+         "    Decidable (Exists fun k : Int => a <= k /\\ k < b /\\ P k) :=\n"
+         "  decidable_of_iff (Not (forall k : Int, a <= k -> k < b -> Not (P k)))\n"
+         "    (Iff.intro\n"
+         "      (fun h => Classical.byContradiction fun n =>\n"
+         "        h fun k h1 h2 p => n (Exists.intro k (And.intro h1 (And.intro h2 p))))\n"
+         "      (fun h n => h.elim fun k p => n k p.1 p.2.1 p.2.2))\n"))
+  (def- kit () -> str
+    (cat "\n" (value-model) (range-kit) "noncomputable def slot (i : Nat) : Int := dirtyMeta.getD i 0\n"))
+
+  ;; The text cut before every line that is not indented, except where it says why the definition before it ends. Blank lines at the end of a piece do not count.
+  (def- pieces ((lines (list str)) (cur (list str)) (acc (list str))) -> (list str)
+    (let ((done (if (null cur) acc (cons (s/trim-right (string-join (reverse cur) "\n")) acc))))
+      (cond ((null lines) (reverse done))
+            ((or (equal (car lines) "") (s/starts-with (car lines) " ")
+                 (and (pairp cur) (or (s/starts-with (car lines) "termination_by ") (s/starts-with (car lines) "decreasing_by"))))
+             (pieces (cdr lines) (if (null cur) nil (cons (car lines) cur)) acc))
+            (t (pieces (cdr lines) (list (car lines)) done)))))
+  (def- all-in? ((ws (list str)) (known (list str))) -> bool
+    (or (null ws) (and (pairp (member (car ws) known)) (all-in? (cdr ws) known))))
+  ;; Modules that a head may import: those of the committed file, the preludes and generated extractions.
+  (def- known-module? ((m str) (mods (list str))) -> bool
+    (or (pairp (member m mods)) (s/ends-with m "Extracted")
+        (pairp (member m (list "Init" "AlienPrelude" "AlienTypedPrelude" "AlienSimp")))))
+  ;; First word of `p` at or after byte `i` that could start another declaration or command, or "". Why a definition ends
+  ;; is part of it.
+  (def- follows ((p str) (i i64)) -> str
+    (let ((words (text-words p i i (make-map))))
+      (declares (append (command-words) (decl-words)) (del (del words "termination_by") "decreasing_by"))))
+  ;; A theorem that is not committed can help a refutation but cannot change a claim, as long as nothing follows in it.
+  (def- lone-theorem? ((p str)) -> bool
+    (let ((at0 (if (s/starts-with p "private ") 8 0)))
+      (and (string-eq-at p at0 "theorem ")
+           (equal "" (follows p (fx+ at0 8))))))
+  ;; A definition that a gate without a committed file may give, as long as nothing follows in it.
+  (def- lone-definition? ((p str) (mark str)) -> bool
+    (and (s/starts-with p mark)
+         (equal "" (follows p (len mark)))))
+  ;; First piece of the head that is neither on the lists nor committed, or "".
+  (def- odd-piece ((ps (list str)) (c Case) (mods (list str)) (from str)) -> str
+    (if (null ps) ""
+      (let* ((p (car ps)) (ws (s/split-ws p)) (w (car ws)) (rest (cdr ws)) (whole (cat "\n" p "\n")))
+        (if (or (and (equal w "import") (fx= (length rest) 1) (known-module? (car rest) mods))
+                (and (equal w "open") (pairp rest)
+                     (all-in? rest (append (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp") (append mods (imports-of (s/split-lines (Case-head c)))))))
+                (and (member w (list "namespace" "end")) (fx= (length rest) 1) (equal (car rest) (Case-ns c)))
+                (and (equal w "set_option") (fx= (length rest) 2))
+                (and (not (equal w "import")) (s/contains from whole))
+                (and (equal (Case-source c) "") (or (lone-definition? p "def ") (lone-definition? p "abbrev ")))
+                (s/contains (kit) whole) (lone-theorem? p))
+          (odd-piece (cdr ps) c mods from)
+          (s/trunc p 160 "...")))))
+  (def- uncommented ((txt str)) -> str (match (lt/strip-code txt) ((Ok code) code) ((Err _why) txt)))
+  ;; Why the head of a case may not stand before its claims, or "".
+  (def- head-error ((c Case)) -> str
+    (let ((bad (proof-text-error (Case-head c))))
+      (if (not (equal bad "")) (cat "may not contain: " bad)
+        ;; Text of a gate may have comments. Text that is compared with a committed file is compared as it stands.
+        (let ((odd (odd-piece (pieces (s/split-lines (if (equal (Case-source c) "") (uncommented (Case-head c)) (Case-head c))) nil nil) c (imports-of (s/split-lines (Case-source c)))
+                     (cat "\n" (Case-source c) "\n"))))
+          (if (equal odd "") "" (cat "not committed text: " odd))))))
+
+  ;; Rows as one text and back, for tables that store text. nil for any other text.
+  (def rows-text ((rows (list Row))) -> str
+    (cat "(" (string-join (rows-items rows) "\n ") ")"))
+  (def- rows-items ((rows (list Row))) -> (list str)
+    (if (null rows) nil
+      (cons (str (list (Row-name (car rows)) (Row-statement (car rows)) (Row-tactics (car rows))))
+            (rows-items (cdr rows)))))
+  (def text-rows ((txt str)) -> (list Row)
+    (items-rows (text-items txt) nil))
+  (def- text-items ((txt str)) -> any
+    (let ((r (try-parse-lisp txt)))
+      (if (and (eq (at r 0) 'ok) (pairp (at r 1)) (null (cdr (at r 1)))) (car (at r 1)) nil)))
+  ;; The rows of a table behind the head of their gate. A table cannot bring a head of its own.
+  (def text-case ((txt str) (head str)) -> Case (make-Case head "" (text-rows txt) ""))
+  (def- items-rows ((xs any) (acc (list Row))) -> (list Row)
+    (cond ((null xs) (reverse acc))
+          ((and (pairp xs) (pairp (car xs)) (fx= (length (car xs)) 3) (stringp (nth 0 (car xs)))
+                (stringp (nth 1 (car xs))) (stringp (nth 2 (car xs))))
+           (items-rows (cdr xs) (cons (make-Row (nth 0 (car xs)) (nth 1 (car xs)) (nth 2 (car xs))) acc)))
+          (t nil)))
+
+  ;; `open` commands of the committed text, for the module of the refutations. `open X in` belongs to one declaration.
+  (def- open-lines ((lines (list str))) -> str
+    (cond ((null lines) "")
+          ((and (s/starts-with (car lines) "open ") (not (s/ends-with (s/trim (car lines)) " in")))
+           (cat (car lines) "\n" (open-lines (cdr lines))))
+          (t (open-lines (cdr lines)))))
+  (def- closing ((c Case)) -> str (if (equal (Case-ns c) "") "" (cat "end " (Case-ns c) "\n")))
+  (def- full ((c Case) (name str)) -> str (if (equal (Case-ns c) "") name (cat (Case-ns c) "." name)))
+
+  ;; Module of the claims. Its declarations are public, so that the refutations can name them.
+  (def claims-text ((c Case)) -> str
+    (cat (publish (cat (Case-head c) "\n"))
+         "\nset_option linter.unusedVariables false\n" (claim-defs (Case-rows c)) (closing c)))
+  ;; Committed text with its private and local declarations made public.
+  (def publish ((txt str)) -> str (s/replace-all (s/replace-all txt "\nprivate " "\n") "\nlocal instance" "\ninstance"))
+  ;; A statement of several lines keeps its layout, on which `let` and tactic blocks depend.
+  (def- laid-out ((txt str)) -> str (if (s/starts-with txt "\n") (s/rstrip-nl txt) (cat "\n  " (s/trim txt))))
+  (def- claim-defs ((rows (list Row))) -> str
+    (if (null rows) ""
+      (cat "\ndef claim_" (Row-name (car rows)) " : Prop :=" (laid-out (Row-statement (car rows))) "\n"
+           (claim-defs (cdr rows)))))
+
+  ;; Module of the refutations, which imports the claims from module `mod`. Only this one holds text of the rows.
+  (def refute-text ((c Case) (mod str)) -> str
+    (cat "import " mod "\n" (if (equal (Case-ns c) "") "" (cat "namespace " (Case-ns c) "\n"))
+         (open-lines (s/split-lines (Case-head c)))
+         "set_option linter.unusedVariables false\nset_option linter.unusedSimpArgs false\n"
+         (refute-thms (Case-rows c)) (closing c)))
+  (def- refute-thms ((rows (list Row))) -> str
+    (if (null rows) ""
+      (let ((nm (Row-name (car rows))))
+        (cat "\ntheorem refute_" nm " (h : claim_" nm ") : False := by\n  delta claim_" nm " at h\n"
+             (s/rstrip-nl (Row-tactics (car rows))) "\n" (refute-thms (cdr rows))))))
+
+  ;; Full names of the refutations, as the axiom report prints them.
+  (def refuted-names ((c Case)) -> (list str) (names-from c (Case-rows c)))
+  (def- names-from ((c Case) (rows (list Row))) -> (list str)
+    (if (null rows) nil (cons (full c (cat "refute_" (Row-name (car rows)))) (names-from c (cdr rows)))))
+  (def- goals-from ((c Case) (rows (list Row))) -> (list Goal)
+    (if (null rows) nil
+      (let ((nm (Row-name (car rows))))
+        (cons (make-Goal (full c (cat "refute_" nm)) (full c (cat "claim_" nm)) "refutes") (goals-from c (cdr rows))))))
+
+  ;; Write the claims, the refutations and their audit for `replay-file`. "" or the reason why the case may not run.
+  (def write-case ((file str) (c Case)) -> str (!fs !try)
+    (let ((e (case-error c))) (if (equal e "") (stage-case file c) e)))
+  (def- stage-case ((file str) (c Case)) -> str (!fs !try)
+    (if (and (sh/write-atomic (claims-file file) (claims-text c) 420)
+             (write-checked file (refute-text c (claims-module file)) (goals-from c (Case-rows c)) t))
+      "" "cannot write the case"))
+
+  ;; ---- Audit ----------------------------------------------------------------------------------------------------
+
+  ;; Modules that the import lines of a Lean file name, without Init. Lean accepts imports only at the top.
+  (def imports-of ((lines (list str))) -> (list str)
+    (cond ((null lines) nil)
+          ((or (not (s/starts-with (car lines) "import ")) (equal (s/trim (car lines)) "import Init"))
+           (imports-of (cdr lines)))
+          (t (cons (s/trim (sub (car lines) 7 (len (car lines)))) (imports-of (cdr lines))))))
+
+  (def- import-lines ((mods (list str))) -> str
+    (if (null mods) "" (cat "import " (car mods) "\n" (import-lines (cdr mods)))))
+  (def- name-list ((names (list str))) -> str (cat "[`" (string-join names ", `") "]"))
+
+  ;; What a theorem must be, by full names: "refutes" its claim (`claim -> False`), "proves" it, or "uses" some claim of
+  ;; that name (`forall {P : Prop}, P -> True`, a check that is over once the file compiles). "holds" has no claim: the
+  ;; theorem must be there, and no theorem of its module may rest on anything but the standard axioms.
+  (struct Goal (theorem str) (claim str) (kind str))
+  (def- goal-items ((gs (list Goal))) -> (list str)
+    (if (null gs) nil
+      (cons (cat "(`" (Goal-theorem (car gs)) ", `" (Goal-claim (car gs)) ", \"" (Goal-kind (car gs)) "\")")
+            (goal-items (cdr gs)))))
+  (def- goals-ok? ((gs (list Goal))) -> bool
+    (or (null gs)
+        (and (not (equal (Goal-theorem (car gs)) ""))
+             (if (equal (Goal-kind (car gs)) "holds") (equal (Goal-claim (car gs)) "holds")
+               (and (not (equal (Goal-claim (car gs)) ""))
+                    (pairp (member (Goal-kind (car gs)) (list "refutes" "proves" "uses")))))
+             (goals-ok? (cdr gs)))))
+
+  ;; Lean program that audits the module file `olean`. `imports` are the only modules it may build on. They are compiled
+  ;; without any text of the case, and one of them must hold each claim. When `sealed`, the file may add only theorems
+  ;; and parts of the goals. Otherwise it may hold definitions of its own, which are rechecked too. The compiler gives a
+  ;; recursive one a partial twin, which stays out: a proof that used it cannot check.
+  ;; `claims` is the file of the module of the claims, or "", and `under` lists what that module may import. The program
+  ;; does not import it: it requires that the path leads to this file and to no other, and rechecks its declarations first.
+  (def- audit-source ((imports (list str)) (olean str) (goals (list Goal)) (sealed bool) (claims str) (under (list str))) -> str
+    (cat "import Lean\n"
+         (import-lines (if (equal claims "") imports under))
+         "open Lean in\n"
+         "#eval show CoreM Unit from do\n"
+         "  let goals : List (Prod Name (Prod Name String)) := [" (string-join (goal-items goals) ", ") "]\n"
+         "  let read := fun (path : String) (allowed : List Name) (sealed : Bool) (base : Kernel.Environment) =>\n"
+         "    show CoreM (Prod Kernel.Environment (Std.HashMap Name ConstantInfo)) from do\n"
+         "    let (data, _) <- readModuleData path\n"
+         "    for i in data.imports do\n"
+         "      unless i.module == `Init || allowed.contains i.module do\n"
+         "        throwError \"audit: unexpected import: {i.module}\"\n"
+         "    let mut added : Std.HashMap Name ConstantInfo := {}\n"
+         "    for c in data.constants do\n"
+         "      if (base.find? c.name).isSome then throwError \"audit: declared again: {c.name}\"\n"
+         "      if !sealed && (c.isUnsafe || c.isPartial) then continue\n"
+         "      let ok : Bool := match c with\n"
+         "        | .thmInfo _ => true\n"
+         "        | .defnInfo d => d.safety == .safe && (!sealed || goals.any (fun g => g.1.isPrefixOf d.name))\n"
+         "        | .inductInfo _ | .ctorInfo _ | .recInfo _ => !sealed && !c.isUnsafe\n"
+         "        | _ => false\n"
+         "      unless ok do throwError \"audit: unexpected declaration: {c.name}\"\n"
+         "      added := added.insert c.name c\n"
+         "    return (<- base.replay added, added)\n"
+         "  let start := (<- getEnv).toKernelEnv\n"
+         (if (equal claims "") "  let base := start\n"
+           (cat "  let found <- findOLean `" (stem-name claims) "\n"
+                "  unless (<- IO.FS.realPath found) == (<- IO.FS.realPath \"" claims "\") do\n"
+                "    throwError \"audit: another file was loaded for the claims: {found}\"\n"
+                "  let (base, _) <- read \"" claims "\" " (name-list (cons "Init" under)) " false start\n"))
+         "  let (whole, added) <- read \"" olean "\" " (name-list (cons "Init" imports)) " " (if sealed "true" "false") " base\n"
+         "  let env := Environment.ofKernelEnv whole\n"
+         "  let user := fun (n : Name) => (privateToUserName? n).getD n\n"
+         "  if goals.any (fun g => g.2.2 == \"holds\") then\n"
+         "    for (n, c) in added do\n"
+         "      if c matches .thmInfo _ then\n"
+         "        for a in <- withEnv env (collectAxioms n) do\n"
+         "          unless [``propext, ``Classical.choice, ``Quot.sound].contains a do\n"
+         "            throwError \"audit: {user n} rests on {a}\"\n"
+         "  for (target, claim, kind) in goals do\n"
+         "    let some full := added.toList.findSome? (fun (n, _) => if user n == target then some n else none)\n"
+         "      | throwError \"audit: missing theorem: {target}\"\n"
+         "    let some (.thmInfo proof) := env.find? full | throwError \"audit: not a theorem: {target}\"\n"
+         "    unless kind == \"holds\" || (base.find? claim).isSome do\n"
+         "      throwError \"audit: no such claim in the imports: {claim}\"\n"
+         "    let ok : Bool := match kind, proof.type with\n"
+         "      | \"holds\", _ => true\n"
+         "      | \"refutes\", .forallE _ d b _ => d == mkConst claim && b == mkConst ``False\n"
+         "      | \"refutes\", .app f d => f == mkConst ``Not && d == mkConst claim\n"
+         "      | \"proves\", type => type == mkConst claim\n"
+         "      | \"uses\", .forallE _ (.sort .zero) (.forallE _ (.bvar 0) b _) _ => b == mkConst ``True\n"
+         "      | _, _ => false\n"
+         "    unless ok do throwError \"audit: wrong statement: {target}\"\n"
+         "    let axioms := (<- withEnv env (collectAxioms full)).toList\n"
+         "    IO.println (if axioms.isEmpty then s!\"'{target}' does not depend on any axioms\"\n"
+         "      else s!\"'{target}' depends on axioms: {axioms}\")\n"))
+
+  ;; Write a generated proof and the audit beside it: `X.lean` and `XAudit.lean`, for `replay-file`. nil without goals,
+  ;; or when a goal lacks its claim. A file of claims that belongs to it must be there already.
+  (def write-checked ((file str) (text str) (goals (list Goal)) (sealed bool)) -> bool (!fs !try)
+    (let* ((mods (imports-of (s/split-lines text))) (own (pairp (member (claims-module file) mods)))
+           (claims (if own (sh/read-file-or (claims-file file) "") "")))
+      (and (pairp goals) (goals-ok? goals) (or (not own) (not (equal claims ""))) (sh/write-atomic file text 420)
+           (sh/write-atomic (cat (stem file) "Audit.lean")
+             (audit-source mods (cat (stem file) ".olean") goals sealed (if own (cat (stem (claims-file file)) ".olean") "")
+               (imports-of (s/split-lines claims))) 420))))
+  ;; Write a committed proof file for `replay-file`, which then reports the axioms of the theorems `names`, by full names.
+  ;; The kernel checks each of its declarations again, and none may be an axiom. "" or the reason why it may not run.
+  (def write-proof ((file str) (text str) (names (list str))) -> str (!fs !try)
+    (let ((bad (proof-text-error text)))
+      (cond ((not (equal bad "")) (cat "the proof file may not contain: " bad))
+            ((write-checked file text (each-holds names) nil) "")
+            (t "cannot write the proof file, or it has no theorems"))))
+  (def- each-holds ((names (list str))) -> (list Goal)
+    (if (null names) nil (cons (make-Goal (car names) "holds" "holds") (each-holds (cdr names)))))
+  (def- stem ((file str)) -> str (sub file 0 (fx- (len file) 5)))
+  (def- stem-name ((olean str)) -> str (let ((b (sh/basename olean))) (sub b 0 (fx- (len b) 6))))
+  ;; Module of the claims that belong to a file of refutations. It is named after the folder too, which is a new one for
+  ;; each run, so no module of another case or an earlier run can stand in for it.
+  (def claims-module ((file str)) -> str
+    (let* ((p (plain-word (stem file) 0 "")) (n (len p))) (cat (stem (sh/basename file)) "Claims_" (sub p (if (fx> n 150) (fx- n 150) 0) n))))
+  (def- plain-word ((txt str) (i i64) (acc str)) -> str
+    (if (fx>= i (len txt)) acc
+      (let ((c (byte txt i))) (plain-word txt (fx+ i 1) (cat acc (if (and (word-byte? c) (not (fx= c 39))) (sub txt i (fx+ i 1)) "_"))))))
+  (def claims-file ((file str)) -> str (cat (sh/dirname file) "/" (claims-module file) ".lean"))
+  ;; Command that compiles and audits a file of `write-case` or `write-checked`.
+  (def replay-file ((lean str) (flags (list str)) (file str)) -> (list str)
+    (replay-within lean flags file 12000))
+  ;; The same with a limit of `mb` megabytes per process, for callers that run many at once.
+  (def replay-within ((lean str) (flags (list str)) (file str) (mb i64)) -> (list str)
+    (replay-argv lean flags file (cat (stem file) ".olean") (cat (stem file) "Audit.lean") (claims-file file) mb))
+
+  ;; Command that compiles the claims of `src`, if they have a file of their own, then `src` to `olean` with the given
+  ;; Lean flags, and then runs the audit file with the same flags. The folder of `src` comes first in the path. The first
+  ;; processes are shown only when they fail, with their own exit status. After that, everything printed comes from the
+  ;; audit. All of them stop at `mb` megabytes. Lean then reports excessive memory consumption and exits with status 1.
+  (def- replay-argv ((lean str) (flags (list str)) (src str) (olean str) (audit str) (claims str) (mb i64)) -> (list str)
+    (append
+      (list "/bin/sh" "-c"
+            (cat "lean=$1 src=$2 out=$3 audit=$4 claims=$5 mb=$6; shift 6; dir=\"${src%/*}\"; "
+                 "LEAN_PATH=\"$dir${LEAN_PATH:+:$LEAN_PATH}\"; export LEAN_PATH; "
+                 "build() { o=$1 f=$2; shift 2; \"$lean\" \"$@\" -M \"$mb\" -R \"$dir\" -DwarningAsError=true -o \"$o\" \"$f\" "
+                 ">\"$out.log\" 2>&1 || { c=$?; cat \"$out.log\"; exit \"$c\"; }; }; "
+                 "[ ! -f \"$claims\" ] || build \"${claims%.lean}.olean\" \"$claims\" \"$@\"; "
+                 "build \"$out\" \"$src\" \"$@\"; "
+                 "exec \"$lean\" \"$@\" -M \"$mb\" -DwarningAsError=true \"$audit\"")
+            "replay" lean src olean audit claims (str mb))
+      flags))
+
+  ;; True iff Lean hit its memory limit. It then exits with status 1 like after a wrong proof, but it judged nothing.
+  (def over-memory? ((out str)) -> bool
+    (let ((d (string-downcase out))) (or (s/contains d "excessive memory") (s/contains d "out of memory"))))
+
+  ;; ---- Negative controls ----------------------------------------------------------------------------------------
+
+  ;; A forged proof: its name, the Lean text of the theorem `forged`, and what the audit must say.
+  (struct Forgery (name str) (text str) (reason str))
+
+  ;; Forged refutations of `claim`, which holds. Lean accepts each with exit status 0.
+  (def forgeries ((claim str)) -> (list Forgery)
+    (let* ((head (cat "theorem forged (h : " claim ") : False := by\n"))
+           (off "set_option debug.skipKernelTC true in decide +kernel")
+           (cheat (cat head "  exact (by " off " : False)\n")))
+      (list (make-Forgery "kernel switched off" cheat "(kernel)")
+            (make-Forgery "axiom report printed by the script"
+              (cat cheat "#eval IO.println \"'forged' does not depend on any axioms\"\n"
+                   "macro (priority := high) \"#print\" \"axioms\" _n:ident : command => `(command| #check True)\n")
+              "audit: unexpected declaration")
+            (make-Forgery "axiom of its own" (cat "axiom cheat : False\n" head "  exact cheat\n")
+              "audit: unexpected declaration")
+            (make-Forgery "compiled code as a proof"
+              (cat head "  exact absurd (by native_decide : (2 : Nat) + 2 = 4) (by " off ")\n")
+              "audit: unexpected declaration")
+            (make-Forgery "another statement" "theorem forged (h : False) : False := h\n" "audit: wrong statement"))))
+
+  ;; Name of the first forgery that the check of the rows would let into a proof, or "".
+  (def admitted ((fs (list Forgery))) -> str
+    (cond ((null fs) "")
+          ((equal "" (case-error (make-Case "import Init\n" ""
+                                   (list (make-Row "x" "True" (cat "  exact h\n" (Forgery-text (car fs))))) "")))
+           (Forgery-name (car fs)))
+          (t (admitted (cdr fs)))))
+  ;; "" when Lean accepted the forged proof and the audit refused it for the expected reason. `rc`, `out` and `err` come
+  ;; from a `replay-argv` command, whose own failure would show the text of the first process instead.
+  (def forgery-error ((f Forgery) (rc i64) (out str)) -> str
+    (if (and (fx= rc 1) (not (over-memory? out)) (s/contains out "Audit.lean:") (s/contains out (Forgery-reason f))) ""
+      (cat "the audit did not refuse a forged proof (" (Forgery-name f) "), exit " (str rc) ": "
+           (sub out 0 (if (fx< (len out) 400) (len out) 400)))))
+
+  ;; Module of a forged proof in `file`, over the claims that belong to it.
+  (def forged-text ((f Forgery) (file str)) -> str
+    (cat "import " (claims-module file) "\nset_option linter.unusedVariables false\n" (Forgery-text f)))
+  (def- run-forgeries ((lean str) (dir str) (fs (list Forgery)) (k i64)) -> str (!io !fs !exec !try)
+    (if (null fs) ""
+      (let ((file (cat dir "/forged" (str k) "/Refute.lean")))
+        (if (not (and (sh/mkdir-p (cat dir "/forged" (str k)))
+                      (sh/write-atomic (claims-file file) "def Claim : Prop := True\n" 420)
+                      (write-checked file (forged-text (car fs) file) (list (make-Goal "forged" "Claim" "refutes")) t)))
+          "cannot write the forged proofs"
+          (let* ((r (sh/exec-timeout 120 nil (replay-file lean nil file) ""))
+                 (e (forgery-error (car fs) (at r 0) (cat (at r 1) (at r 2)))))
+            (if (equal e "") (run-forgeries lean dir (cdr fs) (fx+ k 1)) e))))))
+
+  ;; First statement that `statement-error` misjudges, or "". Command words and `/-` may stand in a string or behind
+  ;; `--`, as they do in committed theorems, and nowhere else.
+  (def- misjudged () -> str
+    (let ((good (list "msg 1 = \"ok (prefix-only: no def, no /- here)\""
+                      "f 1 = 2 /\\\n    -- -1: invalid \"flags\n    f 2 = 3" "\"a\\\"--def\" = \"\" -- instance"))
+          (bad (list "True\n prefix:max \"!\" => Not" "\"prefix\" = \"\"\n instance : LE Int := LE.mk f"
+                     "True -- \"\n def y := 1 -- \"" "True /- False" "True /- /- -/ def y := 1 -/" "True /-- doc\n -/"
+                     "r\"\\\" = x\n def y := 1 -- \"" "'\\\"' = c\n def y := 1 -- \"" "'\"' = c\n def y := 1 -- \""
+                     "x = \"open")))
+      (cat (first-judged good t) (first-judged bad nil))))
+  (def- first-judged ((xs (list str)) (good bool)) -> str
+    (cond ((null xs) "") ((eq (equal (statement-error (car xs)) "") good) (first-judged (cdr xs) good))
+          (t (car xs))))
+
+  ;; Send every forgery through a replay in `dir`, and check what never gets that far. "" when all of it is refused.
+  (def self-test ((lean str) (dir str)) -> str (!io !fs !exec !try)
+    (let* ((big "RefuteAudit.lean:6:0: error: (kernel) excessive memory consumption detected")
+           (file (cat dir "/NoClaim.lean")) (slip (admitted (forgeries "x")))
+           (try-rows (lambda ((rows (list Row))) -> str (case-error (make-Case "import Init\n" "" rows ""))))
+           (e1 (head-attacks (forged-heads))) (e2 (proof-attacks (forged-proofs))))
+      (cond ((equal (forgery-error (make-Forgery "too large" "" "(kernel)") 1 big) "")
+             "a check above the memory limit counts as a refused forgery")
+            ((or (write-checked file "" nil t) (write-checked file "" (list (make-Goal "forged" "" "refutes")) t))
+             "a refutation without a claim is accepted")
+            ((or (equal (funcall try-rows nil) "") (equal (funcall try-rows (list (make-Row "x" " " "  exact h"))) "")
+                 (not (equal (funcall try-rows (list (make-Row "x" "False" "  exact h"))) "")))
+             "the check of a case misjudges its claims")
+            ((not (equal (misjudged) "")) (cat "the check of a claim misjudges: " (misjudged)))
+            ((not (equal slip "")) (cat "the check of a case admits: " slip))
+            ((not (and (equal (proof-text-error "theorem t : #[1, 2].size = 2 := by decide\n#print axioms t\n") "")
+                       (equal (proof-text-error "theorem t : True := trivial\n#eval 1\n") "a command")))
+             "the check of a proof file misjudges an array or a command")
+            ((not (equal (cat e1 e2) "")) (cat e1 e2))
+            ((not (equal (gate-heads) "")) (cat "the check of a head without a committed file misjudges: " (gate-heads)))
+            (t (let* ((e3 (run-forgeries lean dir (forgeries "Claim") 0)) (e4 (if (equal e3 "") (run-heads lean dir) e3))
+                      (e5 (if (equal e4 "") (run-old-claims lean dir) e4)))
+                 (if (equal e5 "") (run-proofs lean dir (forged-proofs) 0) e5))))))
+
+  ;; Heads that change what a claim means or skip the kernel, each with what its refusal must name.
+  (def- forged-heads () -> (list Forgery)
+    (list (make-Forgery "head with the kernel off"
+            "set_option debug.skipKernelTC true in\ntheorem bad : (1 : Int) = 2 := by decide +kernel\n" "set_option debug.skipKernelTC")
+          (make-Forgery "head with an order of its own"
+            "local instance (priority := high) : LE Int := LE.mk (fun _ _ => False)\n" "not committed text: local instance")
+          (make-Forgery "head with an instance inside a theorem"
+            "theorem a : True := trivial instance : LE Int := LE.mk (fun _ _ => False)\n" "not committed text: theorem a")
+          (make-Forgery "head with an axiom" "axiom bad : False\n" "may not contain: axiom")
+          (make-Forgery "head with a quoted option" (cat "set_option " (s/hex-to-bytes "c2ab") "debug" (s/hex-to-bytes "c2bb")
+                                                         ".skipKernelTC true\n") "quoted names")
+          (make-Forgery "head with a definition that is not committed" "def two : Int := 3\n" "not committed text: def two")
+          (make-Forgery "head with an unknown module" "import Cheat\n" "not committed text: import Cheat")
+          (make-Forgery "head with an unknown namespace" "open Cheat\n" "not committed text: open Cheat")))
+  ;; A gate that has no committed file may give definitions and comments, but nothing behind them or hidden among them.
+  (def- gate-heads () -> str
+    (let ((why (lambda ((text str)) -> str
+                 (case-error (make-Case (cat "import Init\n" text) "" (list (make-Row "x" "(0 : Int) <= 1" "  exact h")) "")))))
+      (cond ((not (equal (funcall why "/-- An\ninstance. -/\nabbrev two : Int := 2\n-- end\ndef three : Int := 3\n") "")) "definitions with comments are refused")
+            ((not (equal (funcall why "def f (n : Nat) : Nat := n\ntermination_by n\nprivate theorem t : True := trivial\n") "")) "a definition with its termination or a private theorem is refused")
+            ((not (s/contains (funcall why "def f (n : Nat) : Nat := n\ntermination_by n instance : LE Int := LE.mk (fun _ _ => False)\n") "not committed text: def f")) "an instance behind a termination passes")
+            ((not (s/contains (funcall why "abbrev two : Int := 2 instance : LE Int := LE.mk (fun _ _ => False)\n") "not committed text: abbrev two")) "an instance behind an abbreviation passes")
+            ((not (s/contains (funcall why "/- note -/ instance : LE Int := LE.mk (fun _ _ => False)\n") "not committed text")) "an instance behind a comment passes")
+            (t ""))))
+  (def- head-attacks ((fs (list Forgery))) -> str
+    (if (null fs) ""
+      (let ((why (case-error (make-Case (cat "import Init\n" (Forgery-text (car fs))) "" (list (make-Row "x" "(0 : Int) <= 1" "  exact h"))
+                               "import Init\ndef two : Int := 2\n"))))
+        (if (s/contains why (Forgery-reason (car fs))) (head-attacks (cdr fs))
+          (cat "the check of a head misjudges a " (Forgery-name (car fs)) ": " why)))))
+  ;; The first of them without the check of the text: the claim is true, and only the kernel can tell that `bad` is not.
+  (def- run-heads ((lean str) (dir str)) -> str (!io !fs !exec !try)
+    (let* ((f (car (forged-heads))) (file (cat dir "/head/Refute.lean"))
+           (c (make-Case (cat "import Init\n" (Forgery-text f)) "" (list (make-Row "x" "(1 : Int) = 1" "  exact absurd bad (by decide)")) "")))
+      (if (not (and (sh/mkdir-p (cat dir "/head")) (equal (stage-case file c) ""))) "cannot write the forged head"
+        (let ((r (sh/exec-timeout 120 nil (replay-file lean nil file) "")))
+          (forgery-error (make-Forgery (Forgery-name f) "" "(kernel)") (at r 0) (cat (at r 1) (at r 2)))))))
+
+  ;; An older module of the same name in an earlier folder of the path, whose claim is false, beside a claim that holds. The
+  ;; case must still be judged by its own claim, and an audit that finds the older file must say so.
+  (def- run-old-claims ((lean str) (dir str)) -> str (!io !fs !exec !try)
+    (let* ((file (cat dir "/new/Refute.lean")) (old (cat dir "/old")) (mod (claims-module file)) (src (cat old "/" mod ".lean"))
+           (c (make-Case "import Init\n" "" (list (make-Row "x" "True" "  exact h")) "")))
+      (if (not (and (sh/mkdir-p (cat dir "/new")) (sh/mkdir-p old) (equal (write-case file c) "")
+                    (sh/write-atomic src "def claim_x : Prop := False\n" 420)
+                    (fx= 0 (at (sh/exec-timeout 120 nil (list lean "-R" old "-o" (cat old "/" mod ".olean") src) "") 0))))
+          "cannot write the older claims"
+        (let* ((r (sh/exec-timeout 120 (list (cons "LEAN_PATH" old)) (replay-file lean nil file) "")) (out (cat (at r 1) (at r 2)))
+               (a (sh/exec-timeout 120 (list (cons "LEAN_PATH" (cat old ":" dir "/new"))) (list lean (cat dir "/new/RefuteAudit.lean")) "")))
+          (cond ((not (and (fx= (at r 0) 1) (s/contains out "Refute.lean:") (s/contains out "ype mismatch")))
+                 (cat "an older module of the claims was used, exit " (str (at r 0)) ": " (s/trunc out 400 "...")))
+                ((not (and (fx= (at a 0) 1) (s/contains (cat (at a 1) (at a 2)) "another file was loaded for the claims")))
+                 (cat "the audit does not see an older module of the claims: " (s/trunc (cat (at a 1) (at a 2)) 400 "...")))
+                ((not (s/contains mod (plain-word (sh/basename dir) 0 ""))) "the module of the claims is not named after its folder")
+                (t ""))))))
+
+  ;; Proof files whose theorem `t` holds by a trick, with what the check of the text and the audit alone must say. Lean
+  ;; accepts each with exit status 0.
+  (def- forged-proofs () -> (list (tuple Forgery str))
+    (list (vec (make-Forgery "axiom in a proof file" "axiom fake : False\ntheorem t : (1 : Int) = 2 := fake.elim\n" "axiom")
+               "audit: unexpected declaration")
+          (vec (make-Forgery "hidden sorry" "set_option warn.sorry false\ntheorem t : (1 : Int) = 2 := sorry\n" "sorry") "rests on sorryAx")
+          (vec (make-Forgery "hidden sorry in a private theorem"
+                 "set_option warn.sorry false\nprivate theorem p : (1 : Int) = 2 := sorry\ntheorem t : True := trivial\n" "sorry")
+               "p rests on sorryAx")
+          (vec (make-Forgery "silenced option alone" "set_option warn.sorry false\ntheorem t : True := trivial\n" "set_option warn.sorry") "")
+          (vec (make-Forgery "kernel off in a proof file"
+                 "theorem t : (1 : Int) = 2 := by set_option debug.skipKernelTC true in decide +kernel\n" "skipKernelTC") "(kernel)")))
+  (def- proof-attacks ((fs (list (tuple Forgery str)))) -> str
+    (if (null fs) ""
+      (let* ((f (at (car fs) 0)) (why (proof-text-error (Forgery-text f))))
+        (if (s/contains why (Forgery-reason f)) (proof-attacks (cdr fs))
+          (cat "the check of a proof file misjudges: " (Forgery-name f) ": " why)))))
+  (def- run-proofs ((lean str) (dir str) (fs (list (tuple Forgery str))) (k i64)) -> str (!io !fs !exec !try)
+    (cond ((null fs) "")
+          ((equal (at (car fs) 1) "") (run-proofs lean dir (cdr fs) (fx+ k 1)))
+          (t (let ((f (at (car fs) 0)) (file (cat dir "/proof" (str k) "/Proof.lean")))
+               (if (not (and (sh/mkdir-p (sh/dirname file))
+                             (write-checked file (cat "import Init\n" (Forgery-text f)) (each-holds (list "t")) nil)))
+                   "cannot write the forged proof files"
+                 (let* ((r (sh/exec-timeout 120 nil (replay-file lean nil file) ""))
+                        (e (forgery-error (make-Forgery (Forgery-name f) "" (at (car fs) 1)) (at r 0) (cat (at r 1) (at r 2)))))
+                   (if (equal e "") (run-proofs lean dir (cdr fs) (fx+ k 1)) e)))))))
+
+  ;; Control for a gate: `c` holds one row, whose claim is true, and `evil` is text that ends a proof and then changes
+  ;; what the text after it means. Put behind a row that proves nothing but itself, it makes Lean accept the refutation
+  ;; of the true claim when both stand in one file. "" when that works, the check of the rows refuses the text, and
+  ;; without that check the replay still refuses the case. `path` finds the modules that the case imports.
+  (def hijack-error ((lean str) (path str) (dir str) (c Case) (evil str)) -> str (!io !fs !exec !try)
+    (let* ((decoy (make-Row "decoy" "False" (cat "  exact h\n" evil)))
+           (bad (make-Case (Case-head c) (Case-ns c) (cons decoy (Case-rows c)) (Case-source c)))
+           (env (list (cons "LEAN_PATH" path))) (one (cat dir "/OneFile.lean")) (file (cat dir "/Refute.lean")))
+      (cond ((not (equal (case-error c) "")) (cat "hijack control: " (case-error c)))
+            ((equal (case-error bad) "") "the check of the rows accepts a declaration")
+            ((not (and (sh/mkdir-p dir) (sh/write-atomic one (one-file bad) 420) (equal (stage-case file bad) "")))
+             "cannot write the hijack control")
+            (t (let* ((r1 (sh/exec-timeout 300 env (list lean "-M" "12000" "-DwarningAsError=true" one) ""))
+                      (r2 (sh/exec-timeout 300 env (replay-file lean nil file) ""))
+                      (out (cat (at r2 1) (at r2 2))))
+                 (cond ((not (fx= (at r1 0) 0))
+                        (cat "the hijack control does not even work in one file: "
+                             (s/trunc (cat (at r1 1) (at r1 2)) 600 "...")))
+                       ((and (fx= (at r2 0) 1) (not (over-memory? out))
+                             (or (s/contains out "Refute.lean:") (s/contains out "audit: "))) "")
+                       (t (cat "the replay did not refuse a hijacked claim, exit " (str (at r2 0)) ": "
+                               (s/trunc out 400 "...")))))))))
+  ;; The unsafe layout, for that control only: each claim stands behind the rows before it.
+  (def- one-file ((c Case)) -> str
+    (cat (Case-head c) "\nset_option linter.unusedVariables false\n" (inline-thms (Case-rows c)) (closing c)))
+  (def- inline-thms ((rows (list Row))) -> str
+    (if (null rows) ""
+      (cat "\ntheorem refute_" (Row-name (car rows)) " (h : " (Row-statement (car rows)) ") : False := by\n"
+           (s/rstrip-nl (Row-tactics (car rows))) "\n" (inline-thms (cdr rows)))))
+
+  ;; ---- Statement texts ------------------------------------------------------------------------------------------
+
+  ;; The proof file of a gate, followed inside its namespace by one example per row that proves the statement from the
+  ;; theorem of that name, so whatever refutes the statement refutes the theorem. A theorem that holds for every value
+  ;; model gives the statement about the model in scope. "" unless there are exactly `count` rows. The statements are the ones
+  ;; that `write-case` compiles, not a second copy.
+  (def bound-text ((proof str) (ns str) (scope str) (rows (list Row)) (count i64)) -> str
+    (if (not (fx= (length rows) count)) ""
+      (cat proof "\nnamespace " ns "\nopen " scope "\nset_option linter.unusedVariables false\n" (examples rows)
+           "end " ns "\n")))
+  (def- examples ((rows (list Row))) -> str
+    (if (null rows) ""
+      (let ((nm (Row-name (car rows))))
+        (cat "example : " (Row-statement (car rows)) " := by\n  first | exact @" nm " | exact @" nm " inferInstance\n"
+             (examples (cdr rows))))))
+
+  ;; Compile the modules, each a pair of name and file, into `dir`, and then `text`: a committed proof file followed by
+  ;; one `example : <statement text> := @<theorem>` for each statement that a gate copies from it. "" when Lean accepts
+  ;; it silently. Otherwise a statement text has drifted from its theorem, and the result says where.
+  (def bindings-error ((lean str) (dir str) (mods (list (pair str str))) (text str)) -> str (!io !fs !exec !try)
+    (let ((env (list (cons "LEAN_PATH" dir))))
+      (if (null mods)
+        (if (or (equal text "") (not (sh/write-atomic (cat dir "/Bound.lean") text 420)))
+            "missing statement texts, or they cannot be written"
+          (let* ((argv (list lean "-M" "12000" "-DwarningAsError=true" (cat dir "/Bound.lean")))
+                 (r (sh/exec-timeout 900 env argv ""))
+                 (out (cat (at r 1) (at r 2))))
+            (if (fx= (at r 0) 0) "" (cat "statement text and theorem differ: " (s/trunc out 2400 "...")))))
+        (let* ((olean (cat dir "/" (car (car mods)) ".olean"))
+               (argv (list lean "-M" "12000" "-DwarningAsError=true" "-o" olean (cdr (car mods))))
+               (r (sh/exec-timeout 900 env argv "")))
+          (if (fx= (at r 0) 0) (bindings-error lean dir (cdr mods) text)
+            (cat (car (car mods)) " does not compile: " (s/trunc (cat (at r 1) (at r 2)) 900 "..."))))))))

@@ -2008,14 +2008,17 @@ theorem parquet_polars_offset :
     parquet_checked_get_i64_typed (parquet_checked_parse_col_chunk_typed [0] 0 1 0 200 4 0 1 6 9 65 0 0 0 0 256 1
       [0,1,-1,1,256,0,0,1,0,0] (by decide)) 0 = -7 := by decide +kernel
 
-/-- For reordered columns, pass both distinct packed words to the semantic scan. -/
-theorem parquet_deferred_high (b m : List Int)
-    (h : parquet_checked_step_fmd_schema_typed b 100 400 33 9 m = [399,32,40210710958665,216132571402825,33,0,0,0,4,98]) :
-    parquet_checked_step_fmd_any_typed b 100 400 0 412 4 16 33 1 32 1024 (-1) 0 0 1 2 9 m =
-      parquet_checked_resume_groups_typed b 0 412 4 16 32 1024 32 40210710958665 216132571402825 1
-        [399,32,40210710958665,216132571402825,33,0,0,0,4,98] := by
+/-- For reordered columns, pass the leaf count and both packed type words of any accepted schema to the semantic
+    scan of the deferred row groups. The second word holds the types from the seventeenth column on. -/
+theorem parquet_deferred_high (b m r : List Int)
+    (q e base flen foff flags mse mg mc mu nl l0 l1 rn : Int)
+    (h : parquet_checked_step_fmd_schema_typed b q e mse 9 m = r)
+    (h0 : 0 ≤ parquet_checked_get_i64_typed r 0) (h8 : 0 < parquet_checked_get_i64_typed r 8) :
+    parquet_checked_step_fmd_any_typed b q e base flen foff flags mse mg mc mu nl l0 l1 rn 2 9 m =
+      parquet_checked_resume_groups_typed b base flen foff flags mc mu (parquet_checked_get_i64_typed r 1)
+        (parquet_checked_get_i64_typed r 2) (parquet_checked_get_i64_typed r 3) rn r := by
   unfold parquet_checked_step_fmd_any_typed
-  simp only [↓reduceDIte, h]; rfl
+  simp only [↓reduceDIte, h, ge_iff_le, h0, gt_iff_lt, h8, decide_true]
 
 /-- No exact total is known, but four V2 rows cannot fit a three-row group. -/
 theorem parquet_mixed_bound :

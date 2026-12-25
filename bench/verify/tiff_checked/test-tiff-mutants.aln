@@ -1,4 +1,4 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Real-production mutant testing + 500,000-iteration structured + 10,000-iteration
 ;;; raw random-byte decorrelated property fuzzer for `lib/tiff_checked.aln`
 ;;; (TIFF 6.0 & EXIF IFD Cycle-Free Checked Codec and Canonical Baseline TIFF 6.0
@@ -17,160 +17,17 @@
 ;;;    allowlist & `PlanarConfiguration=2`, 64-IFD + Exif on IFD 63 non-aliasing,
 ;;;    reused-meta stale-interval hygiene, and 10,000-iter raw random-byte sweep
 ;;;    (`0` traps, `-11..0`, 56/56 scenario buckets).
-;;; 2. Reads bench/verify/tiff_checked/tiff_roots.txt, precompiles AlienPrelude,
-;;;    AlienTypedPrelude, and TiffCheckedExtracted once, positive-control checks
-;;;    unmutated TiffCheckedProof.lean on Lean 4.36.0, indexes all top-level public
-;;;    `theorem` declarations in one single-pass O(lines) scan stopping at
-;;;    `#print axioms `, validates the 100-mutant catalog in O(M) via `(map str bool)`
-;;;    (duplicate-ID, duplicate-edit, missing-target, 34/34 theorem coverage), injects
-;;;    100 real-production semantic faults into temp copies of lib/tiff_checked.aln,
-;;;    re-extracts TiffCheckedExtracted via build/alien + build/alien-lean --typed,
-;;;    enforces fail-closed `result-count == mutant-count`, streams per-batch progress,
-;;;    and asserts Lean rejects each mutant with a substantive direct proof error
-;;;    inside its SPECIFIC pinned PUBLIC `theorem` span (exit 1 only, no global
-;;;    resource or abort diagnostics, no indirect sorryAx-only cascades).
+;;; 2. Plants each shipped-source fault, re-extracts it, and requires the kernel to refute the named public theorem
+;;;    for a concrete input from tiff_refute.aln. checked_refute.aln holds the shared runner and its controls.
 ;;;
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
-(import devtools.mod_path :as mp)
-(import sh :as sh)
-(import str :as s)
+(import refute.checked_refute :as ck)
+(import tiff_refute :as rf)
 (import tiff_checked :as tc)
 
 ;; ============================================================================
-;; 1. Shared Utilities, O(lines) Public-Theorem Indexer & Strict Kill Matcher
-;; ============================================================================
-
-;; Replace the unique occurrence of needle in haystack; returns (nil . haystack) if 0 or >= 2 hits.
-(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
-  (let ((idx (string-find haystack needle 0)))
-    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
-      (values nil haystack)
-      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
-
-;; Lookup roots column for mod-name in bench/verify/tiff_checked/tiff_roots.txt.
-(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
-  (if (null lines)
-    ""
-    (let* ((ln (s/trim (car lines)))
-           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
-      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
-        (nth 3 cols)
-        (find-manifest-roots (cdr lines) mod-name)))))
-
-;; True when line starts a new top-level Lean declaration or boundary ending the previous theorem.
-(def- thm-boundary-line? ((t0 str)) -> bool
-  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ")
-      (s/starts-with t0 "set_option maxRecDepth ") (s/starts-with t0 "#print axioms ")
-      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
-      (s/starts-with t0 "private def ") (s/starts-with t0 "private noncomputable def ")
-      (s/starts-with t0 "end ")))
-
-;; Scan exact Lean identifier boundary starting at index i (stops at whitespace/delimiter/CR).
-(def- scan-ident-end ((st str) (i i64)) -> i64
-  (if (fx>= i (len st))
-    i
-    (let ((c (byte st i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
-        i
-        (scan-ident-end st (fx+ i 1))))))
-
-;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
-(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
-                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
-  (if (null lines)
-    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
-    (let* ((t0 (car lines))
-           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
-                   (put acc cur-name (cons cur-start (fx- ln 1)))
-                   acc)))
-      (cond
-        ((s/starts-with t0 "#print axioms ") acc1)
-        ((s/starts-with t0 "theorem ")
-         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
-           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
-        ((thm-boundary-line? t0)
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
-        (t
-         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
-
-;; Build O(lines) map from top-level public theorem name to 1-indexed [start . end] span.
-(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
-  (index-thm-spans-loop lines 1 "" -1 (make-map)))
-
-;; O(1) lookup of 1-indexed [start . end] line span for an exact public theorem name.
-(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
-  (let ((sp (get idx target-thm)))
-    (if (null sp) (cons -1 -1) sp)))
-
-;; Parse decimal integer prefix starting at position i of st; returns -1 if none.
-(def- parse-uint ((st str) (i i64) (acc i64) (seen bool)) -> i64
-  (if (fx>= i (len st))
-    (if seen acc -1)
-    (let ((c (byte st i)))
-      (cond
-        ((and (fx>= c 48) (fx<= c 57)) (parse-uint st (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48)) t))
-        (seen acc)
-        (t -1)))))
-
-;; A resource failure anywhere in either stream invalidates even an earlier in-span error.
-(def- resource-failure? ((diag str)) -> bool
-  (let ((low (string-downcase diag)))
-    (or (s/contains low "deep recursion") (s/contains low "maxrecdepth") (s/contains low "maximum recursion")
-        (s/contains low "heartbeat") (s/contains low "timeout") (s/contains low "timed out")
-        (s/contains low "excessive memory") (s/contains low "stack overflow") (s/contains low "out of memory")
-        (s/contains low "not enough memory") (s/contains low "memory exhausted") (s/contains low "std::bad_alloc")
-        (s/contains low "interrupted") (s/contains low "aborting") (s/contains low "aborted"))))
-
-;; True when a single Lean diagnostic line is a genuine substantive proof error in proof-file.
-(def- genuine-error-line? ((ln str) (pfx str)) -> bool
-  (and (s/starts-with ln pfx) (s/contains ln ": error:")
-       (let ((low (string-downcase ln)))
-         (not (or (s/contains low "linter.") (s/contains low "unused")
-                  (s/contains low "declaration uses 'sorry'") (s/contains low "declaration uses `sorry`")
-                  (s/contains low "sorryax")
-                  (s/contains low "unknown module") (s/contains low "no such file"))))))
-
-;; True when Lean diagnostic reports a direct substantive proof error inside [lo, hi] of proof-file.
-(def- diag-hits-target-error? ((lines (list str)) (pfx str) (lo i64) (hi i64)) -> bool
-  (if (null lines)
-    nil
-    (let ((ln (car lines)))
-      (if (genuine-error-line? ln pfx)
-        (let ((line-no (parse-uint ln (len pfx) 0 nil)))
-          (if (and (fx>= line-no lo) (fx<= line-no hi)) t (diag-hits-target-error? (cdr lines) pfx lo hi)))
-        (diag-hits-target-error? (cdr lines) pfx lo hi)))))
-
-;; Only a normal Lean rejection with a substantive error in the designated theorem counts.
-(def- direct-kill? ((rc i64) (diag str) (pfx str) (lo i64) (hi i64)) -> bool
-  (and (fx= rc 1) (not (resource-failure? diag)) (diag-hits-target-error? (s/split-lines diag) pfx lo hi)))
-
-;; Exercise abnormal exits, mixed-case diagnostics outside the span and indirect-only failures.
-(def- classifier-ok? () -> bool
-  (let ((err "P:4:1: error: unsolved goals\n"))
-    (and (direct-kill? 1 err "P:" 4 4)
-         (not (direct-kill? 1 err "P:" 5 8))
-         (not (direct-kill? 0 err "P:" 4 4)) (not (direct-kill? 2 err "P:" 4 4))
-         (not (direct-kill? 124 err "P:" 4 4)) (not (direct-kill? 134 err "P:" 4 4))
-         (not (direct-kill? 137 err "P:" 4 4)) (not (direct-kill? 139 err "P:" 4 4))
-         (not (direct-kill? 1 (cat err "P:9:1: Stack OVERFLOW") "P:" 4 4))
-         (not (direct-kill? 1 (cat err "maxRecDepth") "P:" 4 4))
-         (not (direct-kill? 1 "P:4:1: error: declaration uses 'sorry'" "P:" 4 4))
-         (not (direct-kill? 1 "P:4:1: error: declaration uses `sorry`" "P:" 4 4))
-         (not (direct-kill? 1 "P:4:1: error: depends on sorryAx" "P:" 4 4)))))
-
-;; Copy required production lib/*.aln modules into a scratch directory.
-(def- copy-lib-files ((files (list str)) (dst-dir str)) -> bool (!fs !try)
-  (if (null files)
-    t
-    (let* ((f (car files))
-           (body (sh/read-file-or (mp/locate "." (cat "lib/" f)) "")))
-      (if (or (fx= (len body) 0) (not (sh/write-atomic (sh/path-join dst-dir f) body 420)))
-        nil
-        (copy-lib-files (cdr files) dst-dir)))))
-
-;; ============================================================================
-;; 2. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & TIFF Buffer Helpers
+;; 1. Decorrelated PRNG (xorshift32 + SplitMix Avalanche) & TIFF Buffer Helpers
 ;; ============================================================================
 
 ;; Overflow-free 32-bit xorshift PRNG step inside 61-bit Alien fixnums.
@@ -285,7 +142,7 @@
   (fxor cov (fxshl 1 b)))
 
 ;; ============================================================================
-;; 3. 500,000 Structured + 10,000 Raw Random-Byte Property Fuzzer (56 Buckets)
+;; 2. 500,000 Structured + 10,000 Raw Random-Byte Property Fuzzer (56 Buckets)
 ;; ============================================================================
 
 ;; Independent exact diagnostic oracle for randomly selected public error codes.
@@ -995,7 +852,7 @@
                                           0)))))))))))))))))))))
 
 ;; ============================================================================
-;; 4. 100 Real-Production Semantic Mutants Across All 34/34 Public Proof Theorems
+;; 3. 100 Real-Production Semantic Mutants Across All 34/34 Public Proof Theorems
 ;; ============================================================================
 
 ;; Catalog A: Flags, Meta Hygiene, Endian/Magic, Bad Args, Truncation (20 mutants: M01..M20).
@@ -1326,342 +1183,15 @@
           (append (tiff-mutants-b)
                   (append (tiff-mutants-c) (append (tiff-mutants-d) (tiff-mutants-e))))))
 
-;; Expected total number of mutants in the catalog.
-(def- expected-mutant-count () -> i64 100)
-
-;; Expected number of distinct public theorems in TiffCheckedProof.lean covered by mutants.
-(def- expected-theorem-count () -> i64 34)
-
-;; O(M) duplicate mutant-ID check via (map str bool).
-(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let ((id (car (car ms))))
-      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
-
-;; O(M) duplicate (needle + repl) edit check via (map str bool).
-(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
-  (if (null ms)
-    ""
-    (let* ((m (car ms))
-           (key (cat (nth 1 m) "\n" (nth 3 m) "\n==>\n" (nth 4 m))))
-      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
-
-;; O(M) unique target-theorem counter via (map str bool).
-(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
-  (if (null ms)
-    n
-    (let ((thm (nth 2 (car ms))))
-      (if (not (null (get seen thm)))
-        (count-unique-targets (cdr ms) seen n)
-        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
-
-;; O(M) missing-target check against the O(lines) public-theorem index.
-(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
-  (if (null ms)
-    ""
-    (let ((thm (nth 2 (car ms))))
-      (if (fx< (car (find-thm-span thm-idx thm)) 0)
-        thm
-        (find-missing-target (cdr ms) thm-idx)))))
-
-;; Validate mutant catalog cardinality, ID uniqueness, edit uniqueness, and 34/34 theorem coverage.
-(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> bool !io
-  (let ((cnt (length ms))
-        (exp (expected-mutant-count))
-        (dup (find-dup-id ms (make-map)))
-        (duped (find-dup-edit ms (make-map)))
-        (miss (find-missing-target ms thm-idx))
-        (nthms (count-unique-targets ms (make-map) 0))
-        (exp-thms (expected-theorem-count)))
-    (cond
-      ((not (fx= cnt exp))
-       (progn (print-err (cat "[FAIL] tiff mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
-      ((fx> (len dup) 0)
-       (progn (print-err (cat "[FAIL] tiff mutants: duplicate mutant id " dup)) nil))
-      ((fx> (len duped) 0)
-       (progn (print-err (cat "[FAIL] tiff mutants: duplicate (needle, repl) edit on " duped)) nil))
-      ((fx> (len miss) 0)
-       (progn (print-err (cat "[FAIL] tiff mutants: target theorem not public in proof file: " miss)) nil))
-      ((not (fx= nthms exp-thms))
-       (progn (print-err (cat "[FAIL] tiff mutants: expected " (str exp-thms) " unique theorems, found " (str nthms))) nil))
-      (t t))))
-
 ;; ============================================================================
-;; 5. Parallel Batched Lean 4.36.0 Mutation Runner & CLI
+;; 4. Command Line
 ;; ============================================================================
 
-;; Parse `--lean <path>` CLI argument or fall back to sh/find-lean.
-(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
-  (cond
-    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
-    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
-    (else (parse-lean-arg (cdr args)))))
-
-;; Clamp parallel job count to safe bounds [1, 16].
-(def- clamp-jobs ((j i64)) -> i64
-  (cond ((fx< j 1) 1) ((fx> j 16) 16) (t j)))
-
-;; Parse `--jobs <N>` or `TIFF_MUTANT_JOBS` env var (default 4).
-(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
-  (cond
-    ((null args)
-     (let ((ev (sh/getenv "TIFF_MUTANT_JOBS")))
-       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 4)))
-    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
-    (else (parse-jobs-arg (cdr args)))))
-
-;; Parse `--fuzz-iters <N>` CLI argument (default 500000 structured iterations).
-(def- parse-fuzz-iters-arg ((args (list str))) -> i64
-  (cond
-    ((null args) 500000)
-    ((and (equal (car args) "--fuzz-iters") (pairp (cdr args)))
-     (let ((n (int (cadr args)))) (if (fx< n 7) 7 n)))
-    (else (parse-fuzz-iters-arg (cdr args)))))
-
-;; Return true if flag appears in CLI argument list args.
-(def- has-flag? ((args (list str)) (flag str)) -> bool
-  (cond
-    ((null args) nil)
-    ((equal (car args) flag) t)
-    (t (has-flag? (cdr args) flag))))
-
-;; Precompile AlienPrelude, AlienTypedPrelude, and TiffCheckedExtracted once, then verify TiffCheckedProof.
-(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
-  (let* ((lp (cat "LEAN_PATH=" base-dir))
-         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
-                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
-                                "bench/verify/AlienPrelude.lean") ""))
-         (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
-                                  "bench/verify/AlienTypedPrelude.lean") "")
-               r0))
-         (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
-                                  "-o" (sh/path-join base-dir "TiffCheckedExtracted.olean")
-                                  "bench/verify/tiff_checked/TiffCheckedExtracted.lean") "")
-               r1))
-         (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
-               r2)))
-    (if (fx= (at r3 0) 0)
-      (progn (print "[PASS] positive control: unmutated TiffCheckedProof.lean compiles cleanly") t)
-      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
-
-;; Prepare one mutant scratch workspace (copy lib/tiff_checked.aln, inject unique fault).
-(def- prep-mutant-dir ((dir str) (m (list str))) -> bool (!io !fs !try)
-  (let* ((label (car m))
-         (lib-file (nth 1 m))
-         (needle (nth 3 m))
-         (repl (nth 4 m))
-         (mdir (sh/path-join dir label))
-         (mlib (sh/path-join mdir "lib"))
-         (moln (sh/path-join mdir "olean")))
-    (if (not (and (sh/mkdir-p mlib) (sh/mkdir-p moln) (copy-lib-files (list "tiff_checked.aln") mlib)))
-      (progn (print-err (cat "[FAIL] mutant " label ": workspace setup failed")) nil)
-      (let* ((target (sh/path-join mlib lib-file))
-             (orig (sh/read-file-or target "")))
-        (bind ((matched bool) (mutated str)) (replace-unique orig needle repl)
-          (if (and matched (sh/write-atomic target mutated 420))
-            t
-            (progn (print-err (cat "[FAIL] mutant " label ": unique pattern not found in " lib-file)) nil)))))))
-
-;; Prepare scratch directories for every mutant in ms, returning failure count.
-(def- prep-all-mutants ((dir str) (ms (list (list str)))) -> i64 (!io !fs !try)
-  (if (null ms)
-    0
-    (fx+ (if (prep-mutant-dir dir (car ms)) 0 1) (prep-all-mutants dir (cdr ms)))))
-
-;; Build sh/run-parallel JobSpec list for expand, alien-lean --typed extract, olean build, or proof check.
-(def- build-phase-specs ((phase i64) (dir str) (base-dir str) (alien str) (alien-lean str)
-                         (lean-bin str) (roots str) (proof-file str) (ms (list (list str))))
-    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
-  (if (null ms)
-    nil
-    (let* ((m (car ms))
-           (label (car m))
-           (mdir (sh/path-join dir label))
-           (mlib (sh/path-join mdir "lib"))
-           (moln (sh/path-join mdir "olean"))
-           (entry (sh/path-join mlib "tiff_checked.aln"))
-           (expanded (sh/path-join mdir "TiffCheckedExtracted.expanded.aln"))
-           (ext-lean (sh/path-join mdir "TiffCheckedExtracted.lean"))
-           (ext-oln (sh/path-join moln "TiffCheckedExtracted.olean"))
-           (lp (list (cons "LEAN_PATH" (cat moln ":" base-dir))))
-           (spec (cond
-                   ((fx= phase 0)
-                    (vec label (list alien "--expand-macros" "--file" entry "--lib-dir" mlib "--out" expanded) nil nil 120))
-                   ((fx= phase 1)
-                    (vec label (list alien-lean "--file" expanded "--roots" roots "--module" "TiffCheckedExtracted"
-                                     "--typed" "--import-prelude" "--out" ext-lean) nil nil 120))
-                   ((fx= phase 2)
-                    (vec label (list lean-bin "-R" mdir "-DwarningAsError=true" "-o" ext-oln ext-lean) lp nil 300))
-                   (else
-                    (vec label (list lean-bin "-DwarningAsError=true" proof-file) lp nil 300)))))
-      (cons spec (build-phase-specs phase dir base-dir alien alien-lean lean-bin roots proof-file (cdr ms))))))
-
-;; Loop checking that every job in a parallel phase exited with rc == 0.
-(def- check-all-rc0-loop ((phase-name str) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (null rs)
-    0
-    (let ((r (car rs)))
-      (if (fx= (at r 1) 0)
-        (check-all-rc0-loop phase-name (cdr rs))
-        (progn
-          (print-err (cat "[FAIL] mutant " (at r 0) " " phase-name " failed (rc=" (str (at r 1)) "): "
-                          (at r 2) (at r 3)))
-          (fx+ 1 (check-all-rc0-loop phase-name (cdr rs))))))))
-
-;; Assert every job in a parallel phase exited with rc == 0 and result count == expected-n.
-(def- check-all-rc0 ((phase-name str) (expected-n i64) (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) expected-n))
-    (progn
-      (print-err (cat "[FAIL] " phase-name ": result count " (str (length rs)) " != mutant count " (str expected-n)))
-      1)
-    (check-all-rc0-loop phase-name rs)))
-
-;; Strictly verify every mutant failed Lean proof checking with a direct substantive error inside its
-;; pinned PUBLIC theorem span. Require the batch label to match as well as the proof and exit code.
-(def- check-proof-kills-loop ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                              (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (or (null ms) (null rs))
-    0
-    (let* ((m (car ms))
-           (r (car rs))
-           (label (car m))
-           (lib-file (nth 1 m))
-           (target-thm (nth 2 m))
-           (span (find-thm-span thm-idx target-thm))
-           (rc (at r 1))
-           (diag (cat (at r 2) "\n" (at r 3)))
-           (pfx (cat proof-file ":")))
-      (fx+
-        (cond
-          ((fx< (car span) 0)
-           (progn (print-err (cat "[FAIL] mutant " label ": public theorem " target-thm " not found")) 1))
-          ((not (equal label (at r 0)))
-           (progn (print-err (cat "[FAIL] expected " label ", got " (at r 0))) 1))
-          ((not (direct-kill? rc diag pfx (car span) (cdr span)))
-           (progn (print-err (cat "[FAIL] mutant " label " not a clean direct rejection (rc=" (str rc) ") in "
-                                  target-thm " (" (str (car span)) ".." (str (cdr span)) "): " diag)) 1))
-          (else
-           (progn (print (cat "[PASS] mutant " label " KILLED directly in " target-thm
-                              " (" lib-file " -> re-extracted -> proof rejected, rc=1)")) 0)))
-        (check-proof-kills-loop proof-file thm-idx (cdr ms) (cdr rs))))))
-
-;; Check proof-kill results for one batch, failing closed if result count mismatches batch size.
-(def- check-proof-kills ((proof-file str) (thm-idx (map str (pair i64 i64))) (ms (list (list str)))
-                         (rs (list (tuple str i64 str str i64)))) -> i64 !io
-  (if (not (fx= (length rs) (length ms)))
-    (progn
-      (print-err (cat "[FAIL] proof phase: result count " (str (length rs)) " != mutant count " (str (length ms))))
-      1)
-    (check-proof-kills-loop proof-file thm-idx ms rs)))
-
-;; Take up to k elements from the front of list xs.
-(def- take-n ((xs (list (list str))) (k i64)) -> (list (list str))
-  (if (or (null xs) (fx<= k 0)) nil (cons (car xs) (take-n (cdr xs) (fx- k 1)))))
-
-;; Drop up to k elements from the front of list xs.
-(def- drop-n ((xs (list (list str))) (k i64)) -> (list (list str))
-  (if (or (null xs) (fx<= k 0)) xs (drop-n (cdr xs) (fx- k 1))))
-
-;; Run all 4 phases for a single mutant batch (size <= 10) and emit streaming `[BATCH]` progress.
-(def- run-mutant-batches ((batch-idx i64) (total-batches i64) (done-so-far i64) (total-ms i64)
-                          (dir str) (base-dir str) (alien str) (alien-lean str) (lean-bin str)
-                          (roots str) (proof-file str) (thm-idx (map str (pair i64 i64)))
-                          (jobs i64) (rem-ms (list (list str)))) -> i64 (!io !fs !exec !actors !try)
-  (if (null rem-ms)
-    0
-    (let* ((chunk (take-n rem-ms 10))
-           (rest (drop-n rem-ms 10))
-           (cn (length chunk))
-           (end-idx (fx+ done-so-far cn)))
-      (print (cat "[BATCH " (str batch-idx) "/" (str total-batches) "] mutants "
-                  (str (fx+ done-so-far 1)) ".." (str end-idx) "/" (str total-ms)
-                  " (jobs=" (str jobs) ") ..."))
-      (let* ((r-exp (sh/run-parallel jobs (build-phase-specs 0 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
-             (f-exp (check-all-rc0 "expand" cn r-exp)))
-        (if (fx> f-exp 0)
-          f-exp
-          (let* ((r-ext (sh/run-parallel jobs (build-phase-specs 1 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
-                 (f-ext (check-all-rc0 "alien-lean extract" cn r-ext)))
-            (if (fx> f-ext 0)
-              f-ext
-              (let* ((r-oln (sh/run-parallel jobs (build-phase-specs 2 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
-                     (f-oln (check-all-rc0 "compile mutated TiffCheckedExtracted" cn r-oln)))
-                (if (fx> f-oln 0)
-                  f-oln
-                  (let* ((r-prf (sh/run-parallel jobs (build-phase-specs 3 dir base-dir alien alien-lean lean-bin roots proof-file chunk)))
-                         (f-prf (check-proof-kills proof-file thm-idx chunk r-prf)))
-                    (print (cat "[BATCH " (str batch-idx) "/" (str total-batches) "] done: "
-                                (str (fx- cn f-prf)) "/" (str cn) " killed directly ("
-                                (str end-idx) "/" (str total-ms) " total)"))
-                    (fx+ f-prf
-                         (run-mutant-batches (fx+ batch-idx 1) total-batches end-idx total-ms
-                                             dir base-dir alien alien-lean lean-bin roots proof-file
-                                             thm-idx jobs rest))))))))))))
-
-;; Execute all 100 mutants in 10 streaming batches inside a temp workspace and return total failures.
-(def- run-mutant-suite ((lean-bin str) (alien str) (alien-lean str) (roots str)
-                        (proof-file str) (jobs i64)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((ms (tiff-mutants))
-         (n-ms (length ms))
-         (n-batches (fx/ (fx+ n-ms 9) 10))
-         (thm-idx (index-thm-spans (s/split-lines (sh/read-file-or proof-file "")))))
-    (if (not (validate-mutant-catalog ms thm-idx))
-      1
-      (sh/with-temp-dir "tiff-mutants"
-        (lambda ((dir str))
-          (let ((base-dir (sh/path-join dir "base")))
-            (if (not (and (sh/mkdir-p base-dir) (build-positive-control lean-bin base-dir proof-file)))
-              1
-              (let ((f-prep (prep-all-mutants dir ms)))
-                (if (fx> f-prep 0)
-                  f-prep
-                  (run-mutant-batches 1 n-batches 0 n-ms dir base-dir alien alien-lean lean-bin
-                                      roots proof-file thm-idx jobs ms))))))))))
-
-;; Main CLI entry point (`[--lean <path>] [--jobs <N>] [--fuzz-iters <N>] [--fuzz-only|--mutants-only]`).
-(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+;; Main CLI entry point (`[--lean PATH] [--jobs N] [--fuzz-iters N] [--fuzz-only|--mutants-only] [--only ID,...]`).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((args (cdr (sys-argv)))
-         (fuzz-only (has-flag? args "--fuzz-only"))
-         (mutants-only (has-flag? args "--mutants-only"))
-         (fuzz-iters (parse-fuzz-iters-arg args))
-         (fuzz-rc (if mutants-only 0 (run-fuzz-suite fuzz-iters))))
-    (cond
-      ((not (classifier-ok?)) (progn (print-err "[FAIL] tiff mutant classifier self-test") 1))
-      ((not (fx= fuzz-rc 0)) fuzz-rc)
-      (fuzz-only 0)
-      (else
-       (let* ((alien (sh/abs-path "build/alien"))
-              (alien-lean (sh/abs-path "build/alien-lean"))
-              (lean-bin (parse-lean-arg args))
-              (jobs (parse-jobs-arg args))
-              (r-ver (if (fx> (len lean-bin) 0)
-                       (sh/exec-cmd (list lean-bin "--version") "")
-                       (vec 1 "" "lean not found")))
-              (mraw (sh/read-file-or "bench/verify/tiff_checked/tiff_roots.txt" ""))
-              (roots (if (fx> (len mraw) 0)
-                       (find-manifest-roots (s/split-lines mraw) "TiffCheckedExtracted")
-                       ""))
-              (proof-file "bench/verify/tiff_checked/TiffCheckedProof.lean")
-              (ms (tiff-mutants)))
-         (cond
-           ((not (sh/exec-p alien)) (progn (print-err "[FAIL] tiff mutants: build/alien not found") 1))
-           ((not (sh/exec-p alien-lean)) (progn (print-err "[FAIL] tiff mutants: build/alien-lean not found") 1))
-           ((fx= (len roots) 0)
-            (progn (print-err "[FAIL] tiff mutants: missing TiffCheckedExtracted in tiff_roots.txt") 1))
-           ((not (fx= (at r-ver 0) 0))
-            (progn (print-err (cat "[FAIL] tiff mutants: lean not usable: " (at r-ver 2))) 1))
-           (else
-            (let ((fails (run-mutant-suite lean-bin alien alien-lean roots proof-file jobs)))
-              (if (fx= fails 0)
-                (progn
-                  (print (cat "[PASS] all " (str (length ms)) "/" (str (length ms))
-                              " target-pinned real-production tiff mutants KILLED directly across "
-                              (str (count-unique-targets ms (make-map) 0)) " public theorems on "
-                              (s/trim (at r-ver 1))))
-                  0)
-                1)))))))))
+         (fuzz? (not (ck/flag? args "--mutants-only")))
+         (fuzz-rc (if fuzz? (run-fuzz-suite (ck/int-arg args "--fuzz-iters" 500000)) 0)))
+    (cond ((not (fx= fuzz-rc 0)) fuzz-rc) ((ck/flag? args "--fuzz-only") 0)
+          (t (ck/run-gate (ck/make-Suite "tiff_checked" "TiffChecked" 34 100 (tiff-mutants) (rf/cases)
+                                     "(and (<= 0 flags) (<= flags 31))") args)))))

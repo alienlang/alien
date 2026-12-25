@@ -546,8 +546,10 @@ theorem net_pkt_csum_fold_and_loop_universal (buf : List Int) (off slen base : I
         net_pkt_checked_csum_fold_typed (acc + net_pkt_checked_get_u8_typed buf cur * 256)) ∧
     (0 ≤ off → off + 1 ≤ aU8VecLenTyped buf →
       net_pkt_checked_net_ipv4_checksum_typed buf off 1 =
-        net_pkt_checked_csum_fold_typed (net_pkt_checked_get_u8_typed buf off * 256)) := by
-  refine ⟨csum_fold_bounds base, csum_fold_self_cancel base, ?_, ?_, ?_, ?_, ?_⟩
+        net_pkt_checked_csum_fold_typed (net_pkt_checked_get_u8_typed buf off * 256)) ∧
+    (1 ≤ base → base ≤ 65535 * 100 →
+      net_pkt_checked_csum_fold_typed base = 65534 - (base - 1) % 65535) := by
+  refine ⟨csum_fold_bounds base, csum_fold_self_cancel base, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hsp; unfold net_pkt_checked_net_ipv4_checksum_typed
     simp only [hsp, Bool.not_false, ↓reduceDIte]
   · intro hsp; unfold net_pkt_checked_net_ipv4_checksum_typed
@@ -579,6 +581,10 @@ theorem net_pkt_csum_fold_and_loop_universal (buf : List Int) (off slen base : I
     simp only [show ¬ (off ≥ off + 1) by omega,
                show ¬ (Int.fdiv 1 2 + 1 ≤ 0) by decide,
                show (off + 1) - off = 1 by omega, Int.zero_add, ↓reduceDIte]
+  · intro hlo hhi
+    have h := csum_fold_eq_small base hlo (by omega)
+    dsimp only at h
+    omega
 
 /-! ## Section 4: L2 Ethernet II & 802.1Q / 802.1ad VLAN Tag Parsing -/
 

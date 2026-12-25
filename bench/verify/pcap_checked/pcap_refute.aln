@@ -1,0 +1,222 @@
+;;; Counterexamples of the pcap fault gate, one per fault: a concrete input for which the committed statement `h`
+;;; is false over the faulty source. checked_refute.aln explains the format.
+(module pcap_refute
+  (export cases)
+
+  (def- cases-a () -> (list (list str))
+    (list
+     (list "P001_flag_allow_pcapng"
+       "(h 0 0 0).1")
+     (list "P002_flag_require_eth"
+       "(h 0 0 0).2.1")
+     (list "P003_epb_route_idb0_snap"
+       (cat "(((h [6, 0, 0, 0, 36, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 1, 2, 3, 4,"
+            " 36, 0, 0, 0] [0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 1, 100] 0 36 false 0 9 100!).2.2.2.1!!!!!).2!).1"))
+     (list "P004_flag_forbid_trunc"
+       "(h 0 0 0).2.2.2.1")
+     (list "P005_flags_valid_hi14"
+       "(h 15 0 0).2.2.2.2.2.1")
+     (list "P006_flags_valid_lo1"
+       "(h 0 0 0).2.2.2.2.2.1")
+     (list "P007_pad4_plus2"
+       "((h 0 0 1).2.2.2.2.2.2.2.2!).1")
+     (list "P008_errmsg_neg1_empty"
+       "(h 0).1")
+     (list "P009_spb_route_eff_snap"
+       (cat "(((h ([3, 0, 0, 0, 32, 0, 0, 0, 0, 0, 1] ++ List.replicate 17 0 ++ [32]) (List.replicate 7 0 ++ [1, 0,"
+            " 0, 13]) 0 39 false 0 1 13!).2.2.2.2.1!!!!).2!).1"))
+     (list "P010_opt_skip_zero_pad"
+       "(h ([0, 0, 0, 1, 9] ++ List.replicate 12 0 ++ [1]) 2 22 false).2.2.2.2!!!!")
+     (list "P011_obsolete_pb_err9"
+       "((h ([2, 0, 0, 0, 32] ++ List.replicate 23 0 ++ [32]) (List.replicate 10 0) 0 40 0 false 0 0 0 0!!).2.2!!).1")
+     (list "P012_errmsg_neg12_empty"
+       "(h 0).1")
+     (list "P013_meta_rc_short_ret0"
+       "(h [] [] 0 0 0 0 0!).2.1")
+     (list "P014_short_meta_thresh9"
+       "(h [] (List.replicate 9 0) 0 0 0 0 0!).2.2 0!!")
+     (list "P015_span_slen_neg1"
+       "(h [] (List.replicate 10 0) 0 (-1) 0 1 1!!).2.1")
+     (list "P016_enc_chk_ltype_neg1"
+       "(h (-1) 1 0 0 [] 0 0 0 0).2.1!")
+     (list "P017_span_off_neg1"
+       "(h [] (List.replicate 10 0) (-1) 0 0 1 1!!).2.1")
+     (list "P018_span_slen_plus1"
+       "(h (List.replicate 12 0) (List.replicate 10 0) 10 3 0 1 1!!).2.1")
+     (list "P019_max_pkts_allow0"
+       "(h [] (List.replicate 10 0) 0 0 0 0 1!!).2.1")
+     (list "P020_max_snap_allow0"
+       "(h [] (List.replicate 10 0) 0 0 0 1 0!!).2.1")
+     (list "P021_skip_flags_check"
+       "(h [] (List.replicate 10 0) 0 0 31 1 1!!).2.1")
+     (list "P022_bad_args_err_neg2"
+       "(h [] (List.replicate 10 0) 0 0 0 0 0!!).2.1")
+     (list "P023_enc_chk_snap_allow0"
+       "(h 0 0 0 0 [] 0 0 0 0).2.1!")
+     (list "P024_short_slen_err5"
+       "(h [] (List.replicate 10 0) 0 0 0 1 1!!!!!!!).2.1")
+     (list "P025_magic_classic_le_us"
+       "(h ([0, 0, 0, 212, 195, 178, 162] ++ List.replicate 26 0) (List.replicate 10 0) 3 30 0 1 1!!!!!!!).2.1")
+     (list "P026_magic_classic_be_us"
+       "(h ([0, 0, 0, 161, 178, 195, 213] ++ List.replicate 26 0) (List.replicate 10 0) 3 30 0 1 1!!!!!!!).2.1")
+     (list "P027_magic_classic_le_ns"
+       "(h ([0, 0, 0, 77, 60, 178, 162] ++ List.replicate 26 0) (List.replicate 10 0) 3 30 0 1 1!!!!!!!).2.1")
+     (list "P028_magic_classic_be_ns"
+       "(h ([0, 0, 0, 161, 178, 60, 78] ++ List.replicate 26 0) (List.replicate 10 0) 3 30 0 1 1!!!!!!!).2.1")
+     (list "P029_magic_pcapng"
+       (cat "(h ([10, 13, 13, 11, 28, 0, 0, 0, 77, 60, 43, 26, 1, 0, 0, 0] ++ List.replicate 8 255 ++ [28, 0, 0,"
+            " 0]) (List.replicate 10 0) 0 28 1 1 100!!!!!!!).2.1"))
+     (list "P030_bad_magic_err3"
+       "(h (List.replicate 24 0) (List.replicate 10 0) 0 24 0 1 1!!!!!!!).2.1")
+     (list "P031_classic_slen_lt25"
+       "((h [] (List.replicate 10 0) 0 24 false 0 0 0 0!).2.1!!).1")
+     (list "P032_classic_vmaj_1"
+       "((h (List.replicate 8 0 ++ [2, 0, 4]) (List.replicate 10 0) 3 29 true 0 0 0 0!).2.2!!!!).1")
+     (list "P033_classic_vmin_3"
+       "((h (List.replicate 6 0 ++ [2, 0, 4]) (List.replicate 10 0) 1 28 true 0 0 0 0!).2.2!!!!).1")
+     (list "P034_isb_blen_lt20"
+       "(h [] 0 20 false 0 0 0).1!")
+     (list "P035_classic_snap_allow0"
+       "((h (List.replicate 7 0 ++ [2, 0, 4]) (List.replicate 10 0) 2 24 true 0 0 0 0!).2.2!!!!).2 1!!")
+     (list "P036_classic_snap_over1"
+       (cat "((h ([0, 0, 0, 0, 0, 2, 0, 4] ++ List.replicate 11 0 ++ [64]) (List.replicate 10 0) 0 24 true 0 0 0"
+            " 63!).2.2!!!!).2 1!!"))
+     (list "P037_classic_eth_err3"
+       (cat "((h ([0, 0, 0, 0, 0, 2, 0, 4] ++ List.replicate 9 0 ++ [1]) (List.replicate 10 0) 1 45 false 0 27 0"
+            " 1!).2.2!!!!).1"))
+     (list "P038_classic_pkt_hdr_err2"
+       "(h [] (List.replicate 10 0) 0 0 false 0 0 0 0 0 0!).1!")
+     (list "P039_classic_pkt_incl_oob1"
+       "(h (List.replicate 9 0 ++ [8]) (List.replicate 10 0) 1 24 false 0 0 0 0 0 0!).1!")
+     (list "P040_classic_max_pkts_gt"
+       "(h [] (List.replicate 10 0) 0 29 false 0 0 0 0 0 0!).2!!!")
+     (list "P041_classic_incl_snap_p1"
+       "(h (List.replicate 13 0 ++ [4, 0, 1]) (List.replicate 10 0) 2 25 true 0 0 1 3 0 0!).2!!!")
+     (list "P042_classic_incl_orig_p1"
+       "(h (List.replicate 8 0 ++ [1]) (List.replicate 10 0) 0 17 false 0 0 1 1 0 0!).2!!!")
+     (list "P043_classic_ignore_ftrunc"
+       "(h (List.replicate 12 0 ++ [1]) (List.replicate 10 0) 0 23 false 0 15 1 0 0 0!).2!!!")
+     (list "P044_classic_us_lim_p1"
+       "(h (List.replicate 29 0 ++ [64, 66, 15]) (List.replicate 10 0) 25 61 false 1 0 1 0 0 0!!!!!!!).1!")
+     (list "P045_classic_sub_gt_lim"
+       "(h [0, 0, 0, 0, 59, 154, 202] (List.replicate 10 0) 0 21 true 0 0 1 0 0 0!!!!!!!).1!")
+     (list "P046_classic_mono_skip_sec"
+       "(h [] [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] 0 17 false 0 151 2 0 1 0!!!!!!!).2!!!!")
+     (list "P047_classic_mono_skip_sub"
+       "(h [] [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] 0 25 false 0 5 2 0 0 1!!!!!!!).2!!!!")
+     (list "P048_classic_mono_err7"
+       "(h [] [0, 0, 0, 0, 0, 1, 0, 0, 0, 0] 0 30 false 0 6 3 0 1 0!!!!!!!).2!!!!")
+     (list "P049_classic_next_orig"
+       "(h (List.replicate 12 0 ++ [1]) (List.replicate 10 0) 0 17 false 0 0 1 0 0 0!!!!!!!!!).2.1")
+     (list "P050_classic_pkts_plus2"
+       "(h [] (List.replicate 10 0) 0 30 false 0 0 1 0 0 0!!!!!!!!!).2.2.1")
+     (list "P051_classic_cap_orig"
+       "(h (List.replicate 22 0 ++ [1]) (List.replicate 10 0) 10 31 false 0 0 1 0 0 0!!!!!!!!!).2.2.2.1")
+     (list "P052_classic_trunc_nocnt"
+       "(h (List.replicate 12 0 ++ [1]) (List.replicate 10 0) 0 16 false 0 0 1 0 0 0!!!!!!!!!).2.2.2.2.1")
+     (list "P053_classic_trunc_nofseen"
+       "(h (List.replicate 12 0 ++ [1]) (List.replicate 10 0) 0 28 false 0 0 1 0 0 0!!!!!!!!!).2.2.2.2.2.1")
+     (list "P054_classic_end_off_m1"
+       "((h [] (List.replicate 10 0) 0 0 false 0 0 0 0 0 0 0! 0 0).2.1!!).1")
+     (list "P055_valid_p_allow_neg1"
+       "(h [] [] 0 0 false 0 0 0 0 0 0 0! 0 0).2.2")
+     (list "P056_opt_hdr_lt8"
+       "(h [] 7 11 false).2.2.2.1!!!!")
+     (list "P057_opt_eoo_len_le4"
+       "(h [0, 0, 1] 0 4 false).2.2.2.1!!!!")))
+
+  (def- cases-b () -> (list (list str))
+    (list
+     (list "P058_opt_eoo_trailing"
+       "(h [] 0 7 false).2.2.2.1!!!!")
+     (list "P059_opt_step_oob4"
+       "(h [0, 0, 0, 1, 0, 1] 2 9 true).2.2.2.2!!!!")
+     (list "P060_opt_no_pad4"
+       "(h [0, 0, 0, 1, 0, 2] 2 8 true).2.2.2.2!!!!")
+     (list "P061_blk_limit_err9"
+       "(h [] 0 0 false).1!")
+     (list "P062_blk_blen_lt8"
+       "(h (List.replicate 8 0 ++ [8]) 1 13 true).2.1!!")
+     (list "P063_blk_skip_align4"
+       "(h [1, 0, 0, 0, 13, 0, 0, 0, 0, 13, 0, 0, 0] 0 13 false).2.1!!")
+     (list "P064_blk_blen_oob4"
+       "(h ([0, 0, 0, 0, 32] ++ List.replicate 23 0 ++ [32]) 0 29 false).2.1!!")
+     (list "P065_blk_skip_trail_len"
+       "(h (List.replicate 20 0 ++ [12]) 13 31 true).2.1!!")
+     (list "P066_shb_unspec_lo"
+       "(h (List.replicate 21 0 ++ List.replicate 7 255 ++ [254]) 5 true 0).2.1!!")
+     (list "P067_shb_hi_ret_unspec"
+       "(h (List.replicate 23 0 ++ [128]) 0 false 0).2.1!!")
+     (list "P068_shb_seclen_align_drop"
+       "(h (List.replicate 20 0 ++ [1]) 4 false 1).2.1!!")
+     (list "P069_shb_seclen_oob4"
+       "(h (List.replicate 16 0 ++ [4]) 0 false 0).2.1!!")
+     (list "P070_shb_ignore_flag1"
+       "(h (List.replicate 10 0 ++ [77, 60, 43, 26]) (List.replicate 10 0) 2 30 0 0 0!).1!")
+     (list "P071_shb_slen_lt27"
+       "(h (List.replicate 15 0 ++ [26, 43, 60, 77]) (List.replicate 10 0) 7 27 1 0 0!).1!")
+     (list "P072_shb_le_bom_corrupt"
+       "(h (List.replicate 19 0 ++ [77, 60, 43, 26]) (List.replicate 10 0) 11 46 1 0 0!).2.1!!!!")
+     (list "P073_shb_vmaj_2"
+       (cat "(h ([0, 0, 0, 0, 32, 0, 0, 0, 77, 60, 43, 26, 1, 0, 0, 0, 1] ++ List.replicate 11 0 ++ [32])"
+            " (List.replicate 10 0) 0 37 1 0 0!).2.2.2.1!!!!!!!"))
+     (list "P074_shb_vmin_1"
+       (cat "(h ([0, 0, 0, 0, 32, 0, 0, 0, 77, 60, 43, 26, 1, 0, 0, 0, 1] ++ List.replicate 11 0 ++ [32])"
+            " (List.replicate 10 0) 0 37 1 0 0!).2.2.2.1!!!!!!!"))
+     (list "P075_pcapng_allow_trailing"
+       "((h [] (List.replicate 10 0) 0 0 1 false 0 0 0 0!!).1!!).1")
+     (list "P076_pcapng_trailing_err5"
+       "((h [] (List.replicate 10 0) 0 0 1 false 0 0 0 0!!).1!!).1")
+     (list "P077_pcapng_nested_shb_err9"
+       (cat "((h ([10, 13, 13, 10, 32] ++ List.replicate 23 0 ++ [32]) (List.replicate 10 0) 0 40 0 false 0 0 0"
+            " 0!!).2.1!!).1"))
+     (list "P078_idb_blen_lt16"
+       "(h [] 0 16 false 0 0).1!")
+     (list "P079_idb_allow_resv"
+       "(h (List.replicate 10 0 ++ [1]) 0 30 false 0 0).1!")
+     (list "P080_idb_snap_over1"
+       "(h (List.replicate 15 0 ++ [1]) 3 27 false 0 0).1!")
+     (list "P081_idb_eth_err9"
+       "(h [] 0 20 false 2 0).2.1!!!!!")
+     (list "P082_epb_blen_err5"
+       "(h [] 0 0 false 0 0 0 0 0 0).1!")
+     (list "P083_epb_cap_orig_p1"
+       "(h (List.replicate 23 0 ++ [1]) 3 36 false 0 1 1 1 0 0).2.2.1!!!!")
+     (list "P084_epb_per_idb_snap_drop"
+       "(h (List.replicate 49 0 ++ [35, 0, 0, 0, 0, 1]) 29 76 false 0 1 61 1 1 0).2.2.1!!!!")
+     (list "P085_epb_pad4_room28"
+       "(h (List.replicate 23 0 ++ [1, 0, 0, 0, 1]) 3 33 false 0 1 1 1 0 0).2.2.1!!!!")
+     (list "P086_epb_skip_zero_pad"
+       "(h (List.replicate 23 0 ++ [1, 0, 0, 0, 1, 0, 0, 1]) 0 41 true 0 1 1 1 0 0).2.2.2.2.1!!!!!!!!!!")
+     (list "P087_spb_ignore_ftrunc"
+       "(h (List.replicate 13 0 ++ [1]) 5 20 true 15 1 1 1 1 0).2.2.1!!!!!!")
+     (list "P088_spb_allow_oversized"
+       "(h [] 0 18 false 0 0 0 1 0 0).2.1!!!!")
+     (list "P089_spb_ignore_idb0_snap"
+       "(h (List.replicate 8 0 ++ [1]) 0 20 true 0 0 1 1 1 0).2.2.1!!!!!!")
+     (list "P090_idb_table_cap_drop"
+       (cat "(h ([1, 0, 0, 0, 32] ++ List.replicate 9 0 ++ [1] ++ List.replicate 13 0 ++ [32]) (List.replicate 10"
+            " 0) 0 33 false 0 0 0!).2.1!!!"))
+     (list "P091_isb_iid_check_drop"
+       "(h (List.replicate 8 0 ++ [1]) 0 28 false 1 0 0).2.1!!")
+     (list "P092_short_meta_replaces_len"
+       "h [] [] 0 0 0 0 0")
+     (list "P093_enc_size_39"
+       "(h 0 0 0 0 [] 0 0 0 0).1")
+     (list "P094_enc_chk_usec_gt"
+       "(h 0 1 0 1000000 [] 0 0 0 0).2.1!")
+     (list "P095_enc_chk_dst_39"
+       "(((h 0 1 0 0 [0] 0 1 40 0).2.2!!!!!!!!!!!).2!!!!!).1!")
+     (list "P096_enc_into_clobber_err"
+       "(h 0 0 0 0 [] [0, 0, 0, 0, 0, 1] 0 0 5).1!")
+     (list "P097_enc_copy_drop_payoff"
+       "((h 0 2 0 0 [0, 0, 1] (List.replicate 42 0) 1 2 0).2!!!!!!!!!!!!!!!).2.2 1!!")
+     (list "P098_classic_le_us_flip_be"
+       "(h 0 1 0 0 [] (List.replicate 40 0) (List.replicate 10 0) 0 0 0 1 1!!!!!!!!!!!!!!!!!!!!).1")
+     (list "P099_classic_ns_fseen_drop"
+       "h.2.2.2.2.2.2.2.2.2.2.1")
+     (list "P100_pcapng_bounded_fseen_drop"
+       "h.2.2.2.2.2.2.2.2.2.2.1")))
+
+  ;; Fault id, contradicting term, and a script where evaluation alone does not settle it.
+  (def cases () -> (list (list str)) (append (cases-a) (cases-b))))

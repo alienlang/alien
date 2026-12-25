@@ -1,10 +1,12 @@
-#!/usr/bin/env alien-run
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
 ;;; Checked RESP: generated trees, prefix replay and real production substitutions.
 ;;; The full proof is the positive control. Each negative check isolates the exact
 ;;; pinned declaration to prevent cascade errors, preserving source line numbers.
 (import judged :as ju)
+(import lean_replay :as lr)
 (import sh :as sh)
 (import str :as s)
+(import verify_mutants :as vm)
 (import resp_checked :as r)
 
 ;; Advance a reproducible 32-bit xorshift state.
@@ -942,21 +944,21 @@
 ;; Precompile shared `.olean` files once and verify unmutated `RespCheckedProof.lean` compiles cleanly.
 (def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
   (let* ((lp (cat "LEAN_PATH=" base-dir))
-         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
                                 "-o" (sh/path-join base-dir "AlienPrelude.olean")
                                 "bench/verify/AlienPrelude.lean") ""))
          (r1 (if (fx= (at r0 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
                                   "bench/verify/AlienTypedPrelude.lean") "")
                r0))
          (r2 (if (fx= (at r1 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true"
                                   "-o" (sh/path-join base-dir "RespCheckedExtracted.olean")
                                   "bench/verify/resp_checked/RespCheckedExtracted.lean") "")
                r1))
          (r3 (if (fx= (at r2 0) 0)
-               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-M" "12000" "-DwarningAsError=true" proof-file) "")
                r2)))
     (if (fx= (at r3 0) 0)
       (progn (print "[PASS] positive control: unmutated RespCheckedProof.lean compiles cleanly") t)
@@ -1007,29 +1009,33 @@
             ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
             ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
 
-;; Require a separate kernel proof of the negated statement too, quantifiers included. In particular,
-;; a failed tactic or stuck reduction alone can never count as a semantic kill.
-(def- counterexample ((root str) (target str) (proof str) (script str)) -> bool (!fs !try)
+;; The statement of the target, quantifiers included, with its refutation. lean_replay.aln compiles the statement before any
+;; text of the catalog and lets the kernel check the finished refutation in a clean process. In particular, a failed
+;; tactic or stuck reduction alone can never count as a semantic kill. Without the target the case has no claim.
+(def- counterexample ((target str) (proof str) (script str)) -> lr/Case
   (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
-         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c))))
-    (and (> e 0)
-         (let ((binders (s/trim (sub proof b c))))
-           (sh/write-atomic (sh/path-join root "Counterexample.lean")
-             (cat (sub proof 0 (+ i 1)) "set_option linter.unusedVariables false in\ntheorem " target " : Not (" (if (= (len binders) 0) "" (cat "forall " binders ", "))
-                  (sub proof (+ c 1) e) ") := by\n  " script "\n") 420)))))
+         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c)))
+         (binders (if (> e 0) (s/trim (sub proof b c)) "")))
+    (lr/make-Case (if (> e 0) (sub proof 0 (+ i 1)) "") "RespCheckedProof"
+      (list (lr/make-Row target
+              (if (> e 0) (cat (if (= (len binders) 0) "" (cat "forall " binders ", ")) (sub proof (+ c 1) e)) "")
+              (cat "  revert h\n  " script))) proof)))
 
 ;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script.
 (def- refutation ((m (list str))) -> str (if (= (length m) 6) (nth 5 m) "decide +kernel"))
 
+;; Say why a case may not run.
+(def- refuted-case? ((why str)) -> bool !io (or (= (len why) 0) (progn (print-err (cat "[FAIL] " why)) nil)))
+
 ;; Store an independent module and proof per worker. No shared mutable compiler input.
-(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!fs !try)
+(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!io !fs !try)
   (or (null ms)
       (let* ((m (car ms)) (root (sh/path-join dir (car m)))
              (pin (isolate decls (nth 2 m) "" nil)))
         (bind ((ok bool) (body str)) (replace-unique src (nth 3 m) (nth 4 m))
           (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "resp_checked.aln") body 420)
                (sh/write-atomic (sh/path-join root "RespCheckedProof.lean") pin 420)
-               (counterexample root (nth 2 m) pin (refutation m))
+               (refuted-case? (lr/write-case (sh/path-join root "Counterexample.lean") (counterexample (nth 2 m) pin (refutation m))))
                (prepare dir (cdr ms) src decls))))))
 
 ;; Compile and execute the same unit suite for each edited module. Keep all Lean
@@ -1047,9 +1053,9 @@
                   (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
                   (2 (list "./build/alien-lean" "--file" exp "--roots" roots "--module" "RespCheckedExtracted"
                            "--typed" "--import-prelude" "--out" ext))
-                  (3 (list lean "-j1" "-R" root "-DwarningAsError=true" "-o" ol ext))
-                  (4 (list lean "-j1" "-DwarningAsError=true" (sh/path-join root "Counterexample.lean")))
-                  (else (list lean "-j1" "-DwarningAsError=true" proof)))))
+                  (3 (list lean "-j1" "-R" root "-M" "12000" "-DwarningAsError=true" "-o" ol ext))
+                  (4 (lr/replay-file lean (list "-j1") (sh/path-join root "Counterexample.lean")))
+                  (else (list lean "-j1" "-M" "12000" "-DwarningAsError=true" proof)))))
       (cons (vec label cmd lp nil 120) (jobs-for dir base (cdr ms) lean roots phase)))))
 
 ;; A runtime assertion (or the pinned checked overflow) is mandatory. Crashes and setup errors fail closed.
@@ -1063,6 +1069,7 @@
                     (case phase
                       (0 (or (runtime-kill? rc out err)
                              (trap? label rc out err)))
+                      (4 (and (= rc 0) (vm/check-refute-axioms-ok? (cat out "\n" err) (list (cat "RespCheckedProof.refute_" target)))))
                       (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 6)))
                       (else (= rc 0))))))
       (if ok
