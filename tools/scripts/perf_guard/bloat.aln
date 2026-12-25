@@ -64,6 +64,16 @@
             (vec nil nil (cat "find failed on " dir " (rc=" (str (at r 0)) "): " (s/trim (at r 2)))))))))
   ;; Enumerates non-directory entries under dir pruning build/.git/__pycache__ dirs; returns #(ok_bool paths err_msg).
   (def- find-pruned-files ((dir str) (aln-only bool)) -> (vec any) (!io !fs-ro !exec !try) (find-pruned-files-ex dir aln-only nil))
+  ;; Remove the command's final LF without altering significant whitespace in a directory name.
+  (def- path-line ((out str)) -> str (let ((n (len out))) (if (and (fx> n 0) (fx= (byte out (fx- n 1)) 10)) (sub out 0 (fx- n 1)) out)))
+  ;; Resolve an existing directory physically via POSIX cd -P and /bin/pwd -P without requiring GNU readlink on Darwin.
+  (def- physical-dir ((dir str)) -> (? str) !exec
+    (if (fx= (len dir) 0) nil
+      (let* ((env (list (cons "SHELLOPTS" nil) (cons "BASHOPTS" nil) (cons "ENV" nil) (cons "BASH_ENV" nil) (cons "CDPATH" nil)))
+             (shc "unset -f cd 2>/dev/null || true; CDPATH=; case \"$1\" in -*) d=\"./$1\";; *) d=\"$1\";; esac; cd -P -- \"$d\" && /bin/pwd -P")
+             (r (sh/exec-env env (list "/bin/sh" "-c" shc "_" dir) ""))
+             (out (path-line (at r 1))))
+        (if (and (fx= (at r 0) 0) (s/starts-with out "/")) out nil))))
   ;; Classifies root for Git-tracked vs non-git directory enumeration: returns #('git "tracked-v1" "") when root has .git and git rev-parse matches root, #('walk "walk-v1" "") ONLY when root has no .git entry, and #('err "" msg) fail-closed if root has .git but git rev-parse fails or mismatches (e.g. broken GIT_DIR).
   (def classify-git-root ((root str)) -> (vec any) (!io !fs-ro !exec !try)
     (let ((gr (lstat-raw (cat root "/.git"))))
@@ -76,7 +86,7 @@
                (let ((r2 (sh/exec-cmd (list "git" "-C" root "rev-parse" "--show-toplevel") "")))
                  (if (not (fx= (at r2 0) 0))
                    (vec 'err "" (cat "root has .git entry but git rev-parse --show-toplevel failed (fail-closed): " (s/trim (at r2 2))))
-                   (let ((rr (sh/realpath-existing root)) (tr (sh/realpath-existing (s/trim (at r2 1)))))
+                   (let ((rr (physical-dir root)) (tr (physical-dir (path-line (at r2 1)))))
                      (if (and (stringp rr) (stringp tr) (equal rr tr))
                        (vec 'git "tracked-v1" "")
                        (vec 'err "" (cat "root has .git entry but git toplevel mismatch (fail-closed): " root " vs " (s/trim (at r2 1))))))))))))))
