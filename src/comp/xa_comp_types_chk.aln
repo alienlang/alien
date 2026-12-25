@@ -2383,8 +2383,9 @@
 ;; `#(grtbl deps selfs inames all-ord full post-r1 c2-nonempty-p c1-ok-p dment dext-ok)` for dead-closure reuse.
 (def- xa-gtyp-check-indexed-ex (names chk-names funs tops ft2 st0 has-gen msets wlim d-ext)
   (let* ((eligible (xa-gtyp-infer-names names funs st0 has-gen nil))
+         (gr0 (if has-gen (xa-gtyp-seed-ext-adt-flags st0 funs nil) nil))
          (c1 (if has-gen (xa-gtyp-flag-cands names funs st0 nil t nil) nil))
-         (f1e (if (null c1) (vec nil 1 t) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 nil) 0 wlim 1)))
+         (f1e (if (null c1) (vec gr0 1 t) (xa-gtyp-flags-fix c1 funs ft2 st0 msets (xa-gtyp-flags-seed c1 gr0) 0 wlim 1)))
          (f1 (cons (at f1e 0) (at f1e 1)))
          (c1ok (at f1e 2))
          (inf
@@ -2470,10 +2471,11 @@
                                " ?gfn-mono" midx) " ?ft2-norm" fnidx) " ?has-user-std" has-ustd) " ?has-struct-data" has-sd))
          (st0b (xa-gtyp-with-nt-noms keys
                  (if has-gen
-                   (xa-gtyp-with-fn-noms keys
-                     (xa-gtyp-with-pid-noms keys
-                       (xa-gtyp-with-claim-noms keys
-                         (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets)))))
+                   (xa-gtyp-with-ext-gen-safe keys
+                     (xa-gtyp-with-fn-noms keys
+                       (xa-gtyp-with-pid-noms keys
+                         (xa-gtyp-with-claim-noms keys
+                           (xa-gtyp-with-tvar-noms keys (put st0a " ?gtyp-msets" msets))))))
                    st0a)))
          (evtbl (if has-gen (xa-gtyp-effvar-tbl keys st0b) nil))
          (st0i (if (null evtbl) st0b (put st0b " ?effcov" evtbl)))

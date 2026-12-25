@@ -2670,8 +2670,9 @@
     (xa-umac-prune-dead-helpers out0 hset)))
 ;; Reference prep: the standard frontend's checks and full (non-partial) module flattening, so every import must
 ;; resolve to a supplied module; returns `(start-id . flattened-forms)`.
-(def- xa-mpm-flat-prep (forms)
-  (let* ((_chk (xa-check-no-internal-syms-only-opts forms nil))
+(def- xa-mpm-flat-prep (forms0)
+  (let* ((forms (xa-nt-desugar-forms forms0))
+         (_chk (xa-check-no-internal-syms-only-opts forms nil))
          (_chkx (xa-umac-chk-no-xam-defs forms))
          (_nchk (xa-mod-chk-nested-modimp forms))
          (mforms (xa-expand-modules-if-opt forms nil nil))
@@ -2742,8 +2743,9 @@
       (cdr res)
       (xa-mpm-reject (cat what (cat ": " (if (stringp (cdr res)) (cdr res) (format-sexp (cdr res)))))))))
 ;; Flatten an already macro-free program exactly as a downstream build would (full non-partial flattening).
-(def xa-mpm-flatten (forms)
-  (let* ((_chk (xa-check-no-internal-ops forms))
+(def xa-mpm-flatten (forms0)
+  (let* ((forms (xa-nt-desugar-forms forms0))
+         (_chk (xa-check-no-internal-ops forms))
          (_nchk (xa-mod-chk-nested-modimp forms)))
     (xa-mod-enforce-privs (xa-expand-modules-if-opt forms nil nil))))
 ;; Gensym id span of a (lowercased) symbol name: `(start . end)` of `__mg_<digits>` (end at the `_` after the digits),

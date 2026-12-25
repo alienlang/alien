@@ -623,6 +623,47 @@
              (t
               (xa-umac-scan-eval-syms (cons (cons hd lex) (xa-ffi-push-env-exprs args lex rem)) out)))))))))
 
+;; Queue depth-0 unquoted expressions from a `quasiquote` template onto plain AST worklist `out`.
+(def- xa-umac-push-qq-unq-raw (stk out)
+  (if (null stk)
+    out
+    (let* ((it (car stk)) (rem (cdr stk)) (e (car it)) (d (cdr it)))
+      (if (null (pairp e))
+        (xa-umac-push-qq-unq-raw rem out)
+        (let ((hd (car e)) (tl (cdr e)))
+          (cond
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "__xa_vec_lit"))
+             (xa-umac-push-qq-unq-raw (xa-ffi-push-env-exprs tl d rem) out))
+            ((and (symbolp hd)
+                  (or (equal (string-downcase (str hd)) "unquote")
+                      (equal (string-downcase (str hd)) "unquote-splicing"))
+                  (pairp tl) (null (cdr tl)))
+             (if (equal d 0)
+               (xa-umac-push-qq-unq-raw rem (cons (car tl) out))
+               (xa-umac-push-qq-unq-raw (cons (cons (car tl) (- d 1)) rem) out)))
+            ((and (symbolp hd) (equal (string-downcase (str hd)) "quasiquote") (pairp tl) (null (cdr tl)))
+             (xa-umac-push-qq-unq-raw (cons (cons (car tl) (+ d 1)) rem) out))
+            (t (xa-umac-push-qq-unq-raw (cons (cons hd d) (cons (cons tl d) rem)) out))))))))
+
+;; Collect symbols appearing outside `quote` and non-unquoted `quasiquote` templates (descending into depth-0
+;; `unquote`/`unquote-splicing`), so quoted macro-output types never pull unused cross-unit aliases into the sandbox.
+(def xa-umac-unquoted-syms-loop (stk out)
+  (if (null stk)
+    out
+    (let ((e (car stk)) (rem (cdr stk)))
+      (cond
+        ((symbolp e) (xa-umac-unquoted-syms-loop rem (cons (string-downcase (str e)) out)))
+        ((vecp e) (xa-umac-unquoted-syms-loop (xa-umac-push-vec e 0 (len e) rem) out))
+        ((null (pairp e)) (xa-umac-unquoted-syms-loop rem out))
+        ((symbolp (car e))
+         (let ((hn (string-downcase (str (car e)))) (args (cdr e)))
+           (cond
+             ((or (equal hn "quote") (equal hn "__xa_vec_lit")) (xa-umac-unquoted-syms-loop rem out))
+             ((and (equal hn "quasiquote") (pairp args) (null (cdr args)))
+              (xa-umac-unquoted-syms-loop (xa-umac-push-qq-unq-raw (list (cons (car args) 0)) rem) out))
+             (t (xa-umac-unquoted-syms-loop (cons (car e) (cons args rem)) out)))))
+        (t (xa-umac-unquoted-syms-loop (cons (car e) (cons (cdr e) rem)) out))))))
+
 ;; Collect all symbols appearing anywhere (including inside quotes/types/vectors) in an AST subtree.
 (def xa-umac-all-syms-loop (stk out)
   (if (null stk)
@@ -748,7 +789,7 @@
                     (hbody (if (and is-def (null already)) (nth 4 (xa-split-defun-sig (cdr (cdr (cdr hf))))) nil))
                     (hlex (if (and is-def (null already)) (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
                     (hsyms0 (if already nil (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-ffi-push-env-exprs hbody hlex nil) nil) nil)))
-                    (hsyms1 (if (and is-def (null already)) (xa-umac-filter-type-syms (xa-umac-all-syms-loop (list hbody) nil) tmap hsyms0) hsyms0))
+                    (hsyms1 (if (and is-def (null already)) (xa-umac-filter-type-syms (xa-umac-unquoted-syms-loop (list hbody) nil) tmap hsyms0) hsyms0))
                     (hsyms (if already nil (xa-rev-prepend (xa-umac-helper-extra-syms hf vmap) hsyms1))))
                (xa-umac-reach-loop (xa-rev-prepend hsyms rem) vmap tmap all-mset vseen1 tseen1 facc1)))))))))
 
@@ -808,7 +849,7 @@
            (all-s (xa-umac-all-syms-loop (list body) nil))
            (bsyms0 (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-ffi-push-env-exprs body mlex nil) nil) nil))
            (bsyms1 (xa-umac-filter-data-syms all-s vmap bsyms0))
-           (bsyms (xa-umac-filter-type-syms all-s tmap bsyms1))
+           (bsyms (xa-umac-filter-type-syms (xa-umac-unquoted-syms-loop (list body) nil) tmap bsyms1))
            (rr (xa-umac-reach-loop bsyms vmap tmap all-mset nil nil nil)))
       (if (null (car rr))
         (xa-umac-split-ready (cdr macs) all-mset vmap tmap ready (cons mf defer) hseen hacc)

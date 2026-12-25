@@ -587,13 +587,70 @@
          (dyn (xa-gtyp-eff-tp-drain st dyn0)))
     (if (null wlim) w (cdr dyn))))
 
+;; Stub body for a compiler-generated ADT constructor (`isgen = t`): preserves `(__xa_vec_lit k)` for nullary
+;; constructors and emits `(__xa_vec_lit k)` for `(vec k f1 ...)` constructors as structural proof against user redefs.
+(def xa-xif-ctor-lit (isgen params body)
+  (if (and isgen (pairp body) (null (cdr body)))
+    (let ((b (car body)))
+      (cond
+        ((and (null params) (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit")
+              (pairp (cdr b)) (null (cdr (cdr b))) (numberp (nth 1 b)) (not (f64p (nth 1 b)))) b)
+        ((and (pairp params) (pairp b) (symbolp (car b)) (xa-str-in (str (car b)) "vec" "__xa_b_vec")
+              (pairp (cdr b)) (numberp (nth 1 b)) (not (f64p (nth 1 b)))) (list '__xa_vec_lit (nth 1 b)))
+        (t nil)))
+    nil))
+
+;; True when `vname` was proven by its XIF stub (` ?xnull:` / ` ?xctor:`) to be a genuine generated constructor of `tname`.
+(def- xa-gtyp-ext-ctor-proven-p (vname tname nullary-p st0)
+  (let ((k (xa-sb-get-val (cat (if nullary-p " ?xnull:" " ?xctor:") vname) st0)))
+    (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
+
+;; Records proven compiler-generated variant constructors from `vmeta` of an imported generic ADT into `acc`.
+(def- xa-gtyp-ext-adt-vmeta (tname vmeta st0 acc)
+  (if (null (pairp vmeta))
+    acc
+    (let* ((v (car vmeta))
+           (vname (if (and (pairp v) (stringp (car v))) (string-downcase (car v)) nil))
+           (fnames (if (and (not (null vname)) (pairp (cdr v)) (pairp (cdr (cdr v)))) (nth 2 v) nil))
+           (ok (and (not (null vname)) (xa-gtyp-ext-ctor-proven-p vname tname (null fnames) st0))))
+      (xa-gtyp-ext-adt-vmeta tname (cdr vmeta) st0 (if ok (put acc vname t) acc)))))
+
+;; Builds the set of imported XIF-proven compiler-generated generic ADT constructors in `st0` whose fixed bodies
+;; (`(vec tag args...)` / `(__xa_vec_lit tag)`) never widen to `any` or invoke unchecked effects.
+(def- xa-gtyp-ext-gen-safe-loop (keys st0 acc)
+  (if (null keys)
+    acc
+    (let ((k (car keys)))
+      (if (and (fx> (len k) 10) (string-eq-at k 0 " ?typmeta:"))
+        (let* ((tname (sub k 10 (len k)))
+               (tm (get st0 k)))
+          (if (and (pairp tm) (fx> (nth 0 tm) 0) (not (null (nth 3 tm))))
+            (let ((drec (get st0 (cat "data:" tname))))
+              (xa-gtyp-ext-gen-safe-loop (cdr keys) st0
+                (if (and (pairp drec) (pairp (cdr drec))) (xa-gtyp-ext-adt-vmeta tname (nth 1 drec) st0 acc) acc)))
+            (xa-gtyp-ext-gen-safe-loop (cdr keys) st0 acc)))
+        (xa-gtyp-ext-gen-safe-loop (cdr keys) st0 acc)))))
+
+;; Attaches `" ?ext-gen-safe"` to `st0` in XAO builds (` ?extft` present); O(1) no-op in whole-program builds.
+(def xa-gtyp-with-ext-gen-safe (keys st0)
+  (if (or (null st0) (null (xa-sb-has-p " ?extft" st0)))
+    st0
+    (let ((s (xa-gtyp-ext-gen-safe-loop keys st0 (map))))
+      (if (fx> (map-len s) 0) (put st0 " ?ext-gen-safe" s) st0))))
+
+;; True when extern generic `hn` is a compiler-generated ADT/struct constructor or ADT field accessor in `st0`.
+(def- xa-gtyp-ext-gen-safe-p (hn st0)
+  (let ((s (if (null st0) nil (xa-sb-get-val " ?ext-gen-safe" st0))))
+    (and (not (null s)) (not (null (get s hn))))))
+
 ;; At an instantiation `tmap` of generic module function `hn` with type parameters `tps`, re-checks the body
 ;; (`xa-gtyp-eff-tp-recheck`) for the parameters a value can flow back through (`xa-gtyp-tp-out-filter`) that the
 ;; instantiation binds to a claiming type (`xa-gtyp-eff-tp-bound`), and for every parameter it binds to a type owing a
 ;; negative effect obligation (a value of it flows into the body, which must not hand it to `any`), each unless all of
 ;; them are already active for `hn`. A body the module does not hold, as for a generic imported from a separately
-;; compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed). Skipped while return types
-;; are inferred. Returns `dyn`, its work clock advanced in a sandbox.
+;; compiled unit, cannot be re-checked, so such an instantiation is refused (fail closed), except for compiler-generated
+;; ADT/struct constructors and ADT field accessors whose fixed bodies never cast or invoke effects. Skipped while return
+;; types are inferred. Returns `dyn`, its work clock advanced in a sandbox.
 (def- xa-gtyp-eff-tp-chk-call (hn tps tmap state dyn)
   (if (or (null tps) (not (null (vec-ref state 6))))
     dyn
@@ -607,8 +664,10 @@
       (cond
         ((and (null bound) (null nbound)) dyn)
         ((or (null frec) (null (nth 3 frec)))
-         (error
-           (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": generic " hn " is defined in a separately compiled unit, so its body cannot be re-checked for the ") "effect-carrying instantiation of its type parameters; compile the units together")))
+         (if (xa-gtyp-ext-gen-safe-p hn st0)
+           dyn
+           (error
+             (cat (xa-cat5 "Capability error in " (vec-ref state 0) ": generic " hn " is defined in a separately compiled unit, so its body cannot be re-checked for the ") "effect-carrying instantiation of its type parameters; compile the units together"))))
         (t (xa-gtyp-eff-tp-recheck-if hn frec ghit nbound t state
              (xa-gtyp-eff-tp-recheck-if hn frec ghit bound nil state dyn)))))))
 

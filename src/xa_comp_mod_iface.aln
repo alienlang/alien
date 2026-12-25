@@ -1023,11 +1023,8 @@
                  (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))
                stub)))
       (t nil))))
-;; Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
-;; `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
-;; instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
-(def- xa-xif-null-body (isgen params body)
-  (if (and isgen (null params) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body))) (car body) nil))
+;; Stub body of a generated ADT constructor (`xa-xif-ctor-lit` keeps the tag proof `(__xa_vec_lit k)` only when `isgen`).
+(def- xa-xif-null-body (isgen params body) (xa-xif-ctor-lit isgen params body))
 ;; True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
 (def- xa-xif-null-lit-p (b)
   (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
@@ -1424,16 +1421,14 @@
       mod7
       (let ((mod8 (xa-scan-record-fneff sname fneff fneffdecl mod7)))
         (if (< ridx 0) mod8 (xa-xif-record-rest sname ridx mod8))))))
-;; Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
-;; `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+;; Records a sibling's generated ADT constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+;; `" ?xnull:<name>"` (nullary) or `" ?xctor:<name>"` (non-nullary) = tag; user redefinitions have stub body `nil`.
 (def- xa-xif-record-xnull (name sname rawparams body mod)
-  (if (and (null rawparams) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body)))
-    (let* ((tt (xa-cmod-typtbl mod))
-           (ft (if (null tt) nil (car tt)))
-           (st (if (null tt) nil (car (cdr tt))))
-           (k (nth 1 (car body)))
-           (st1 (xa-sb-put (cat " ?xnull:" (string-downcase name)) k st)))
-      (xa-cmod-set-typtbl mod (list ft (xa-sb-put (cat " ?xnull:" (string-downcase sname)) k st1))))
+  (if (and (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body)))
+    (let* ((tt (xa-cmod-typtbl mod)) (ft (if (null tt) nil (car tt))) (st (if (null tt) nil (car (cdr tt))))
+           (k (nth 1 (car body))) (pfx (if (null rawparams) " ?xnull:" " ?xctor:"))
+           (st1 (xa-sb-put (cat pfx (string-downcase name)) k st)))
+      (xa-cmod-set-typtbl mod (list ft (xa-sb-put (cat pfx (string-downcase sname)) k st1))))
     mod))
 ;; Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 ;; the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.
@@ -2304,7 +2299,7 @@
 ;; Extract one unit's cached prelude slice `(xao-unit-pre types mods has-exp-mac self-items need-full-pre pub-defs ext-refs)`
 ;; for incremental per-unit prelude assembly in `alien-link`.
 (def xa-xao-unit-prelude-slice (uforms uid-str) !jit
-  (let* ((u0 (xa-norm-vec-lits uforms))
+  (let* ((u0 (xa-norm-vec-lits (xa-nt-desugar-forms uforms)))
          (_chk1 (xa-check-no-internal-syms-only u0))
          (_chk2 (xa-mod-chk-nested-modimp u0))
          (_chk3 (xa-umac-chk-no-xam-pre-only u0))

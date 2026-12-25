@@ -813,7 +813,7 @@
            (all-s (xa-umac-all-syms-loop (list body) nil))
            (acc0 (xa-umac-tag-val-syms bsyms acc))
            (acc1 (xa-xao-filter-tagged-data-syms all-s hmap acc0))
-           (acc1b (xa-umac-filter-type-syms all-s tmap acc1))
+           (acc1b (xa-umac-filter-type-syms (xa-umac-unquoted-syms-loop (list body) nil) tmap acc1))
            (acc2 (if (xa-xao-sym-in-list-p "defmacro" all-s) (xa-umac-tag-val-syms all-s acc1b) acc1b)))
       (xa-xao-seed-mac-syms (cdr tmacs) hmap tmap acc2))))
 
@@ -920,7 +920,8 @@
                                (hbody (if (and is-def (null already)) (nth 4 (xa-split-defun-sig (cdr (cdr (cdr hf))))) nil))
                                (hlex (if (and is-def (null already)) (xa-umac-bind-ps-avl (nth 2 hf) nil) nil))
                                (hsyms0 (if already nil (xa-umac-tag-val-syms (xa-umac-scan-eval-syms (xa-ffi-push-env-exprs hbody hlex nil) nil) nil)))
-                               (hsyms (if already nil (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms0))))
+                               (hsyms1 (if (and is-def (null already)) (xa-umac-filter-type-syms (xa-umac-unquoted-syms-loop (list hbody) nil) tmap hsyms0) hsyms0))
+                               (hsyms (if already nil (xa-rev-prepend (xa-xao-tagged-extra-syms hf hmap) hsyms1))))
                           (xa-xao-reach-all-ext (xa-rev-prepend hsyms rem) hmap tmap mmap vseen1 tseen mseen facc1 ext rmap))))))))))))))
 
 ;; Identify macro-generating macros (macros whose bodies mention `defmacro`) requiring pre-harvesting across units.
@@ -1097,12 +1098,17 @@
     (let ((key (car keys)))
       (xa-xao-pre-type-entries (cdr keys) types (xa-cl2 key (cdr (xa-avl-get key types)) acc)))))
 
+;; Desugar `(newtype ...)` declarations in every manifest unit before type/module prescans and macro-prelude passes.
+(def- xa-xao-nt-desugar-units (units acc)
+  (if (null units) (reverse acc) (xa-xao-nt-desugar-units (cdr units) (cons (xa-nt-desugar-forms (car units)) acc))))
+
 ;; Include the outer type and module headers in the prelude so consumers use the same struct field syntax and cross-unit
 ;; imports as prelude extraction; `hdr-p` keeps them even when no unit exports a macro (header-only: zero synthetic bindings).
 (def- xa-xao-macro-prelude (units hdr-p) !jit
-  (let* ((outer-types (xa-xao-prescan-types units nil))
-         (outer-mods (xa-xao-prescan-mods units nil nil))
-         (items0 (xa-xao-macro-prelude-with-types units outer-types outer-mods))
+  (let* ((dunits (xa-xao-nt-desugar-units units nil))
+         (outer-types (xa-xao-prescan-types dunits nil))
+         (outer-mods (xa-xao-prescan-mods dunits nil nil))
+         (items0 (xa-xao-macro-prelude-with-types dunits outer-types outer-mods))
          (items1 (if (and (or items0 hdr-p) outer-mods)
                    (xa-cl2 'xao-pre-mods (xa-xao-mod-metas-to-entries outer-mods nil) items0)
                    items0)))
@@ -1302,7 +1308,7 @@
 ;; Expand all macros in one XAO compilation unit against the shared cross-unit macro prelude, checking per-wave and
 ;; post-wave trait collisions against all active macros and unqualified imports; returns `(forms mac-names imp-names privmap ifm)`.
 (def xa-xao-expand-unit-core (unit-forms prelude-items unit-idx-str) (!jit !try)
-  (let* ((uforms (xa-norm-vec-lits unit-forms))
+  (let* ((uforms (xa-norm-vec-lits (xa-nt-desugar-forms unit-forms)))
          (prelude (xa-norm-vec-lits prelude-items))
          (_chk1 (xa-check-no-internal-syms-only uforms))
          (_chk2 (xa-check-no-internal-syms-only prelude))
@@ -1350,7 +1356,7 @@
                  (mac-names (if (null seen-unit) nil (xa-avl-keys-stk (list seen-unit) nil)))
                  (uout1 (if hasm (xa-mod-enforce-privs (xa-mh-strip uout0)) uout0))
                  (_chk4 (xa-check-no-internal-ops uout1)))
-            (list (xa-umac-prune-dead-helpers uout1 hset) mac-names imp-names
+            (list (xa-nt-desugar-forms (xa-umac-prune-dead-helpers uout1 hset)) mac-names imp-names
               (xa-umac-out-privmap hasm uout0)
               (if hasm (car (xa-mod-unit-iface uforms other-mods)) nil))))))))
 

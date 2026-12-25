@@ -164,18 +164,10 @@
        (let ((r (try-parse-lisp m)))
          (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
            nil
-           (let ((f (car (at r 1))))
-             (cond
-               ((and (equal h "__xa_struct_meta") (fx>= (xal-list-len f) 6))
-                (xal-t21a-type-needs-t21-p (list (nth 5 f)) nt-names 0))
-               ((and (equal h "__xa_data_meta") (fx>= (xal-list-len f) 7))
-                (xal-t21a-type-needs-t21-p (list (nth 6 f)) nt-names 0))
-               ((and (equal h "__xa_type_meta") (fx>= (xal-list-len f) 5))
-                (xal-t21a-type-needs-t21-p (list (nth 4 f)) nt-names 0))
-               ((or (equal h "__xa_trait_meta") (equal h "__xa_trait_meta2")
-                    (equal h "__xa_impl_meta") (equal h "__xa_impl_meta2") (equal h "__xa_tgen_meta"))
-                (xal-t21a-type-needs-t21-p (list (cdr f)) nt-names 0))
-               (t nil)))))))))
+           (let* ((f (car (at r 1)))
+                  (tys0 (xal-t21-meta-form-types f))
+                  (tys (if (and (equal h "__xa_impl_meta2") (fx>= (xal-list-len f) 3)) (cons (nth 2 f) tys0) tys0)))
+             (xal-t21a-type-needs-t21-p tys nt-names 0))))))))
 
 ;; True when any metadata entry of a unit requires the `t21` feature marker.
 (def- xal-t21a-metas-need-t21-p ((ms xal-StrList) (nt-names xal-StrSet)) -> bool
@@ -189,10 +181,7 @@
   (let ((r (try-parse-lisp stub)))
     (if (not (and (eq (at r 0) 'ok) (pairp (at r 1)) (pairp (car (at r 1)))))
       nil
-      (let ((f (car (at r 1))))
-        (if (and (pairp (cdr f)) (pairp (cddr f)) (pairp (cdr (cddr f))))
-          (xal-t21a-type-needs-t21-p (xal-xif-stub-param-types (nth 2 f) (list (cdr (cddr f)))) nt-names 0)
-          nil)))))
+      (xal-t21a-type-needs-t21-p (xal-t21-def-types (car (at r 1)) nil) nt-names 0))))
 
 ;; True when any signature record of a unit requires the `t21` feature marker.
 (def- xal-t21a-sigs-need-t21-p ((sigs xal-VecList) (nt-names xal-StrSet)) -> bool
@@ -452,6 +441,8 @@
           ((not (and (equal (xal-xif-trig-idxs "&buf" tmap) (list 0))
                      (equal (xal-xif-trig-idxs "!buf" tmap) (list 0))))
            "Self-test failed: t21a xal-xif-trig-idxs did not strip leading &")
+          ((xal-t21a-meta-needs-t21-p "(__xa_struct_meta \"d/ctx\" 2 (\"u8-vec\" \"opt:i64\") 0 (u8-vec (? i64)) nil)" (map))
+           "Self-test failed: t21a misclassified 2-field u8-vec struct as compound-length T21")
           (t nil))))))
 
 ;; Checks duplicate walker payload comparison: identical merge, conflicting payload rejection, and struct collision.

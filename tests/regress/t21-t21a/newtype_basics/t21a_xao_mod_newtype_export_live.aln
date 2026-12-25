@@ -1,0 +1,117 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar A XAO regression:
+;;   1. Module exporting local & affine `(newtype ...)` and a `(newtype Plan b/RawPlan)` over a qualified
+;;      cross-module struct compiles across `.xao` prelude slice, full macro prelude, `.xme`, cold build, and
+;;      warm-cache reload (`backend=xao`), while keeping unexported newtype constructors/accessors private.
+;;   2. A 2-field struct whose first field is `u8-vec` (`(struct Ctx (buf u8-vec) (aux (? i64)))`) does not
+;;      false-positive as a Wave-T21 compound-length vector in `xal-t21a-meta-needs-t21-p`.
+;;   3. A macro unit whose quasiquote template names a local `(type Alias other/Struct)` does not pull that
+;;      quoted alias into its isolated macro sandbox.
+;;   4. An `.xme`-expanded unit matching on an imported generic ADT (`BoxRes`) carrying an effect-claiming
+;;      struct preserves variant field types, bottom slots (`Err`), and extern ctor safety (`Ok`).
+
+;; Unit 1: base module defining RawPlan, a 2-field u8-vec struct, and a generic Result-like ADT.
+(def- nt-base-src () -> str
+  (cat "(module ntbase\n"
+       "  (export RawPlan raw-make raw-read Ctx make-ctx ctx-aux BoxRes BOk BErr)\n"
+       "  (struct RawPlan (v i64) (tag str))\n"
+       "  (struct Ctx (buf u8-vec) (aux (? i64)))\n"
+       "  (data (BoxRes ok err) (BOk (val ok)) (BErr (err err)))\n"
+       "  (def raw-make ((v i64) (tag str)) -> RawPlan (make-rawplan v tag))\n"
+       "  (def raw-read ((p RawPlan)) -> i64 (+ (rawplan-v p) (len (rawplan-tag p)))))\n"))
+
+;; Unit 2: wrapper module exporting local, affine, and cross-module qualified newtypes + an effect-claiming struct.
+(def- nt-wrap-src () -> str
+  (cat "(module ntwrap\n"
+       "  (export LocalId make-localid localid-val BufNew buf-start buf-push! buf-finish!\n"
+       "          Plan compile-plan eval-plan SafeBox make-safebox safebox-n mk-ok mk-err)\n"
+       "  (import ntbase :as b)\n"
+       "  (newtype LocalId i64)\n"
+       "  (newtype BufNew !strbuf)\n"
+       "  (newtype Plan b/RawPlan)\n"
+       "  (struct SafeBox (n i64) (seal (? (fn () i64 !pure))))\n"
+       "  (def buf-start () -> BufNew (make-bufnew (strbuf-new 16)))\n"
+       "  (def buf-push! ((x BufNew) (s str)) -> BufNew (make-bufnew (strbuf-push-str! (bufnew-val x) s)))\n"
+       "  (def buf-finish! ((x BufNew)) -> str (strbuf-to-str (bufnew-val x)))\n"
+       "  (def compile-plan ((n i64) (s str)) -> Plan (make-plan (b/raw-make n s)))\n"
+       "  (def eval-plan ((p Plan)) -> i64 (b/raw-read (plan-val p)))\n"
+       "  (def mk-ok ((n i64)) -> (b/BoxRes SafeBox str) (b/BOk (make-safebox n nil)))\n"
+       "  (def mk-err () -> (b/BoxRes SafeBox str) (b/BErr \"boom\")))\n"))
+
+;; Unit 3: macro module with a cross-module type alias used ONLY inside a quasiquote template.
+(def- nt-mac-src () -> str
+  (cat "(module ntmac\n"
+       "  (export RawAlias use-alias with-plan)\n"
+       "  (import ntbase :as b)\n"
+       "  (import ntwrap :as w)\n"
+       "  (type RawAlias b/RawPlan)\n"
+       "  (def use-alias ((p RawAlias)) -> i64 (b/raw-read p))\n"
+       "  (def- emit-fn (fnm) `(def ,fnm ((p ntmac/RawAlias)) -> i64 (ntmac/use-alias p)))\n"
+       "  (defmacro with-plan (fnm) (emit-fn fnm)))\n"))
+
+;; Unit 4 (positive): consumer using local/affine/qualified newtypes, macro expansion, Ctx, and BoxRes match.
+(def- nt-app-ok () -> str
+  (cat "(import ntbase :as b)\n"
+       "(import ntwrap :as w)\n"
+       "(import ntmac :as m)\n"
+       "(m/with-plan check-raw)\n"
+       "(def- check-box ((r (b/BoxRes w/SafeBox str))) -> i64\n"
+       "  (match r ((b/BOk sb) (w/safebox-n sb)) ((b/BErr e) (len e))))\n"
+       "(def main () -> i64\n"
+       "  (let* ((lid (w/make-localid 10))\n"
+       "         ((bf w/BufNew) (w/buf-push! (w/buf-start) \"hi\"))\n"
+       "         (s (w/buf-finish! bf))\n"
+       "         (pl (w/compile-plan 20 \"abc\"))\n"
+       "         (c (b/make-ctx (u8-vec-make 2 0) 3))\n"
+       "         (okv (check-box (w/mk-ok 4)))\n"
+       "         (errv (check-box (w/mk-err)))\n"
+       "         (rv (check-raw (b/raw-make 1 \"z\"))))\n"
+       "    (+ (w/localid-val lid) (+ (len s) (+ (w/eval-plan pl) (+ (or (b/ctx-aux c) 0) (+ okv (+ errv rv))))))))\n"))
+
+;; Unit 4 (negative): consumer attempting to call unexported opaque newtype constructor `w/make-plan`.
+(def- nt-app-priv-bad () -> str
+  (cat "(import ntbase :as b)\n"
+       "(import ntwrap :as w)\n"
+       "(def main () -> i64 (w/eval-plan (w/make-plan (b/raw-make 1 \"x\"))))\n"))
+
+;; True when `needle` occurs in `hay`.
+(def- nt-has ((hay str) (needle str)) -> bool
+  (>= (string-find hay needle 0) 0))
+
+;; True when one whole output line of `out` is `v`.
+(def- nt-val ((out str) (v str)) -> bool
+  (nt-has (cat "\n" out) (cat "\n" v "\n")))
+
+;; Runs one 4-unit XAO manifest build with an explicit cache directory and returns `(rc . combined-output)`.
+(def- nt-run-man ((dir str) (tag str) (cache str) (app str)) -> (pair i64 str) (!io !fs !exec)
+  (let* ((p1 (cat dir "/" tag "_base.aln"))
+         (p2 (cat dir "/" tag "_wrap.aln"))
+         (p3 (cat dir "/" tag "_mac.aln"))
+         (p4 (cat dir "/" tag "_app.aln"))
+         (man (cat dir "/" tag ".manifest"))
+         (_w1 (write-file p1 (nt-base-src)))
+         (_w2 (write-file p2 (nt-wrap-src)))
+         (_w3 (write-file p3 (nt-mac-src)))
+         (_w4 (write-file p4 app))
+         (_w5 (write-file man (cat p1 "\n" p2 "\n" p3 "\n" p4 "\n")))
+         (_c (sys-exec (list "/bin/mkdir" "-m" "700" "-p" cache) ""))
+         (r (sys-exec (list "./build/alien" "--aln-manifest" man "--xao-cache" cache "--workers" "1" "--run" "main") "")))
+    (cons (car r) (cat (cadr r) (nth 2 r)))))
+
+;; Runs cold + warm reload positive builds and opaque-privacy negative check inside `dir`.
+(def- nt-body ((dir str)) -> (list bool) (!io !fs !exec)
+  (let* ((_md (sys-exec (list "/bin/mkdir" "-m" "700" "-p" dir) ""))
+         (cache (cat dir "/xao"))
+         (cold (nt-run-man dir "ok" cache (nt-app-ok)))
+         (warm (nt-run-man dir "ok" cache (nt-app-ok)))
+         (bad (nt-run-man dir "bad" (cat dir "/xao_bad") (nt-app-priv-bad))))
+    (list (and (fx= (car cold) 0) (nt-has (cdr cold) "backend=xao") (nt-val (cdr cold) "48"))
+          (and (fx= (car warm) 0) (nt-has (cdr warm) "backend=xao") (nt-val (cdr warm) "48"))
+          (and (not (fx= (car bad) 0)) (nt-has (cdr bad) "not exported")))))
+
+;; Entrypoint with guaranteed scratch cleanup.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21a_xao_nt_" (str (sys-time-ns))))
+         (res (xa-try (lambda () (nt-body dir))))
+         (_rm (sys-exec (list "rm" "-rf" "--" dir) "")))
+    (if (eq (at res 0) 'ok) (at res 1) (error (at res 1)))))

@@ -933,6 +933,66 @@
     (let ((c (car cands)))
       (xa-gtyp-flags-clear (cdr cands) (xa-sb-put (nth 4 c) nil (xa-sb-put (nth 3 c) nil grtbl))))))
 
+;; Collects all lowercased symbol names appearing anywhere in a raw type list `stk` into an AVL set.
+(def- xa-gtyp-raw-syms-set (stk acc)
+  (cond
+    ((null stk) acc)
+    ((symbolp (car stk)) (xa-gtyp-raw-syms-set (cdr stk) (if (null (car stk)) acc (xa-avl-put (string-downcase (str (car stk))) t acc))))
+    ((pairp (car stk)) (xa-gtyp-raw-syms-set (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) acc))
+    (t (xa-gtyp-raw-syms-set (cdr stk) acc))))
+
+;; Filters plain type-parameter names `qs` to those absent from `used`.
+(def- xa-gtyp-qs-unused (qs used acc)
+  (cond
+    ((null qs) (reverse acc))
+    ((null (xa-avl-get (car qs) used)) (xa-gtyp-qs-unused (cdr qs) used (cons (car qs) acc)))
+    (t (xa-gtyp-qs-unused (cdr qs) used acc))))
+
+;; True when `vname` was proven by its XIF stub (` ?xnull:` / ` ?xctor:`) to be a genuine generated constructor of `tname`.
+(def- xa-gtyp-ext-adt-ctor-ok-p (vname tname nullary-p st0)
+  (let ((k (xa-sb-get-val (cat (if nullary-p " ?xnull:" " ?xctor:") vname) st0)))
+    (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
+
+;; Seeds `" ?bot:<vname>"` and `" ?pres:<vname>"` for each proven extern variant constructor of an imported generic ADT.
+(def- xa-gtyp-seed-ext-adt-vars (tname vars funs st0 gidx grtbl)
+  (if (null (pairp vars))
+    grtbl
+    (let* ((v (car vars))
+           (vname (if (and (pairp v) (stringp (car v))) (string-downcase (car v)) nil))
+           (fhit (if (null vname) nil (get funs vname)))
+           (ghit
+             (cond
+               ((or (null vname) (and (not (null fhit)) (not (null (nth 3 fhit)))))
+                nil)
+               ((null gidx) (xa-sb-get-val (cat " ?gfn:" vname) st0))
+               (t (get gidx vname)))))
+      (if (or (null ghit) (null (cdr ghit)) (not (xa-gtyp-ext-adt-ctor-ok-p vname tname (null (car ghit)) st0)))
+        (xa-gtyp-seed-ext-adt-vars tname (cdr vars) funs st0 gidx grtbl)
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap vname nil (cdr ghit) st0)))
+               (bots (if (null qs) nil (xa-gtyp-qs-unused qs (xa-gtyp-raw-syms-set (car ghit) nil) nil)))
+               (gr1 (if (null qs) grtbl (xa-sb-put (cat " ?pres:" vname) qs grtbl)))
+               (gr2 (if (null bots) gr1 (xa-sb-put (cat " ?bot:" vname) bots gr1))))
+          (xa-gtyp-seed-ext-adt-vars tname (cdr vars) funs st0 gidx gr2))))))
+
+;; Scans `st0`'s `" ?typmeta:*"` entries to seed `" ?bot:*"` / `" ?pres:*"` for imported generic ADT constructors.
+(def- xa-gtyp-seed-ext-adt-loop (keys funs st0 gidx grtbl)
+  (if (null keys)
+    grtbl
+    (let ((k (car keys)))
+      (if (and (fx> (len k) 10) (string-eq-at k 0 " ?typmeta:"))
+        (let ((tm (get st0 k)))
+          (xa-gtyp-seed-ext-adt-loop (cdr keys) funs st0 gidx
+            (if (and (pairp tm) (fx> (nth 0 tm) 0) (not (null (nth 3 tm))))
+              (xa-gtyp-seed-ext-adt-vars (sub k 10 (len k)) (nth 2 tm) funs st0 gidx grtbl)
+              grtbl)))
+        (xa-gtyp-seed-ext-adt-loop (cdr keys) funs st0 gidx grtbl)))))
+
+;; Seeds bottom/preserving flags for imported generic ADT constructors in XAO builds (O(1) no-op without ` ?extft`).
+(def xa-gtyp-seed-ext-adt-flags (st0 funs grtbl)
+  (if (or (null st0) (null (xa-sb-has-p " ?extft" st0)))
+    grtbl
+    (xa-gtyp-seed-ext-adt-loop (map-keys st0) funs st0 (xa-sb-get-val " ?gfn-index" st0) grtbl)))
+
 ;; Seeds the optimistic fixpoint: every return-template parameter starts flagged both bottom and bottom-preserving.
 (def xa-gtyp-flags-seed (cands grtbl)
   (if (null cands) grtbl
@@ -1827,6 +1887,36 @@
         nil))
     nil))
 
+;; Instantiates the field type of ADT variant accessor `acc` (`<vname>-<fname>`) directly from `st0`'s
+;; `"data:<tname>"` / `" ?typmeta:<tname>"` when an XME-flattened XAO unit omitted `acc` from `xif-sig`.
+(def- xa-gtyp-mfld-from-meta-flds (vname fnames raws acc tmap st0)
+  (cond
+    ((or (null (pairp fnames)) (null (pairp raws))) nil)
+    ((and (symbolp (car fnames)) (equal (cat vname (cat "-" (string-downcase (str (car fnames))))) acc))
+     (cons t (xa-gtyp-raw-eval (car raws) tmap st0 nil)))
+    (t (xa-gtyp-mfld-from-meta-flds vname (cdr fnames) (cdr raws) acc tmap st0))))
+
+;; Walks `vmeta` and `rawvars` of `"data:<tname>"` / `" ?typmeta:<tname>"` to resolve accessor `acc`.
+(def- xa-gtyp-mfld-from-meta-loop (vmeta rawvars acc tmap st0)
+  (if (or (null (pairp vmeta)) (null (pairp rawvars)))
+    nil
+    (let* ((vm (car vmeta))
+           (rv (car rawvars))
+           (vn (if (and (pairp vm) (stringp (car vm))) (string-downcase (car vm)) ""))
+           (fnames (if (and (pairp vm) (pairp (cdr vm)) (pairp (cdr (cdr vm)))) (nth 2 vm) nil))
+           (raws (if (pairp rv) (cdr rv) nil))
+           (hit (xa-gtyp-mfld-from-meta-flds vn fnames raws acc tmap st0)))
+      (if (not (null hit)) hit (xa-gtyp-mfld-from-meta-loop (cdr vmeta) (cdr rawvars) acc tmap st0)))))
+
+;; Resolves missing extern variant accessor `acc` on ADT `tname` (`vt` when `adt-p`) from `st0` metadata.
+(def- xa-gtyp-mfld-from-meta (acc tname vt adt-p st0)
+  (let ((drec (xa-sb-get-val (cat "data:" tname) st0))
+        (tm (xa-sb-get-val (cat " ?typmeta:" tname) st0)))
+    (if (or (null drec) (null (pairp (cdr drec))) (null tm) (null (nth 3 tm)))
+      nil
+      (let ((tmap (if (and adt-p (xa-gtyp-tag-p vt "g")) (xa-ta-bind-submap (nth 1 tm) (nth 2 vt) nil) nil)))
+        (xa-gtyp-mfld-from-meta-loop (nth 1 drec) (nth 2 tm) acc tmap st0)))))
+
 ;; Types an ADT `match` field binder directly against the generated accessor's module signature (`xa-gtyp-apcv-user`),
 ;; bypassing local lexical shadowing of `acc` because runtime projection lowers to `__xa_b_vec-ref` and never calls
 ;; the shadowed local. Under `--strict-types`, rigid type parameters evaluate `rhs` directly, while a non-ADT scrutinee
@@ -1849,9 +1939,18 @@
       ((null vs) (xa-gtyp-cont nil env kstk state dyn))
       (t
        (let* ((ghit (xa-gtyp-raw-signature acc state))
-              (res (xa-gtyp-apcv-user acc (list vs) (list (if adt-p vt nil)) env state dyn 1 ghit
-                     (vec-ref state 0) (vec-ref state 2) (vec-ref state 3) (vec-ref state 6))))
-         (if (and (null kstk) (null (vec-ref state 8))) res (xa-gtyp-cont (car res) env kstk state (cdr res))))))))
+              (ft2 (vec-ref state 2))
+              (st0 (vec-ref state 3))
+              (mhit (if (and (null ghit) (null (xa-sb-get-val acc ft2)))
+                      (xa-gtyp-mfld-from-meta acc tname vt adt-p st0)
+                      nil)))
+         (if (not (null mhit))
+           (if (and (null kstk) (null (vec-ref state 8)))
+             (cons (cdr mhit) dyn)
+             (xa-gtyp-cont (cdr mhit) env kstk state dyn))
+           (let ((res (xa-gtyp-apcv-user acc (list vs) (list (if adt-p vt nil)) env state dyn 1 ghit
+                        (vec-ref state 0) ft2 st0 (vec-ref state 6))))
+             (if (and (null kstk) (null (vec-ref state 8))) res (xa-gtyp-cont (car res) env kstk state (cdr res))))))))))
 
 ;; Checks a typed uniqueness/let-annotation wrapper (including bidirectional typed-lambda, effect, and branch checks),
 ;; preserving parameter static types across contract snapshot wrappers.
