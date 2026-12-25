@@ -153,16 +153,18 @@
                          (vec t nrev (if (fx= n 0) v1 (put v1 "used" (fx+ used n)))))))))))))))
 
   ;; List one directory level: `#(ok sorted-names-or-error)`; files are not directories.
+  ;; Precondition: `v` was built via `os-vfs-new`/`os-vfs-write` (all keys in `files` canonical, matching `os-vfs-read`/`os-vfs-stat`).
   (def os-vfs-list ((v (map str any)) (dir any)) -> (vec any)
     (let ((files (get v "files")))
-      (cond ((and (stringp dir) (fx= (len dir) 1) (fx= (byte dir 0) 47))
-             (vec t (child-names-root files)))
-            ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+      (cond ((and (stringp dir) (fx= (string-length dir) 1) (fx= (byte dir 0) 47)) (vec t (child-names-root files)))
+            ((not (and (stringp dir) (fx>= (string-length dir) 2) (fx= (byte dir 0) 47)
+                       (not (fx= (byte dir (fx- (string-length dir) 1)) 47))))
+             (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
             ((not (null (get files dir))) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
             (t (let ((names (child-names files dir)))
-                 (if (null names)
-                   (vec nil (y/os-err "ERR_ENOENT" dir))
-                   (vec t names)))))))
+                 (cond ((not (null names)) (vec t names))
+                       ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+                       (t (vec nil (y/os-err "ERR_ENOENT" dir)))))))))
 
   ;; Check proper ancestors of length >= min-len against the full manifest; skips prefixes shorter than any file.
   (def- parent-file-min-p ((files (map str any)) (path str) (i i64) (min-len i64)) -> bool
@@ -394,15 +396,16 @@
                       (dir-acc-miss acc p lk slot))))))))
         (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 nil) files)))
 
-  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc; returns sorted names.
+  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc; skips redundant `get` on leaf files.
   (def- child-names ((files (map str any)) (dir str)) -> (list str)
     (let ((dlen (string-length dir)) (plen (fx+ (string-length dir) 1)) (b1 (byte dir 1)))
       (map-keys
         (map-fold (lambda ((acc (map str bool)) (p str) (_v any)) -> (map str bool)
                     (if (and (fx> (string-length p) plen) (fx= (byte p 1) b1) (fx= (byte p dlen) 47) (string-eq-at p 0 dir))
-                      (let* ((sl (bytes-find-byte p plen 47))
-                             (seg (sub p plen (if (fx< sl 0) (string-length p) sl))))
-                        (if (get acc seg) acc (put acc seg t)))
+                      (let ((sl (bytes-find-byte p plen 47)))
+                        (if (fx< sl 0)
+                          (put acc (sub p plen (string-length p)) t)
+                          (let ((seg (sub p plen sl))) (if (get acc seg) acc (put acc seg t)))))
                       acc))
                   (map) files))))
 

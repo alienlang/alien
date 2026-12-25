@@ -896,21 +896,33 @@
                                  (fx+ acc (fx+ (kidx-kern-fast kidx prev gid) (i32-vec-ref kidx (fx+ 1160 gid))))))
             (fxor pos (fxor (fxshl prev 17) (fxshl (fx+ acc 2147483648) 25))))))))
 
-  ;; 4-byte SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts: sums 4 hmtx u16be advances
-  ;; per step in integer units using hoisted `hbase = hoff + (fd << 2)`; returns `pos | (acc << 17)`.
-  (def- measure-ascii-nokern ((data str) (text str) (pos i64) (epk i64) (hoff i64) (acc i64)) -> i64
-    (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127))
-           (fec (fxand (fxshr epk 24) 127)) (hbase (fx+ hoff (fxshl (fx- (fxshr epk 31) 65536) 2)))
-           (w (if (fx<= (fx+ pos 4) n) (bytes-u32-at text pos) -1)))
-      (if (and (fx>= w 0) (ascii4-in-range? w fsc fec))
-        (let ((a0 (bytes-u16be-at data (fx+ hbase (fxshl (fxand w 127) 2))))
-              (a1 (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr w 8) 127) 2))))
-              (a2 (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr w 16) 127) 2))))
-              (a3 (bytes-u16be-at data (fx+ hbase (fxshl (fxshr w 24) 2)))))
-          (measure-ascii-nokern data text (fx+ pos 4) epk hoff (fx+ acc (fx+ (fx+ a0 a1) (fx+ a2 a3)))))
+  ;; 8-byte u64 SWAR predicate: true iff all 8 lanes of 64-bit LE word `w` lie in `[fsc .. fec]` (`0 <= fsc <= fec <= 127`).
+  (defmacro ascii8-in-range? (w-e fsc-e fec-e)
+    `(let* ((a8--w ,w-e)
+            (a8--lo (u64- (u64-or a8--w 9259542123273814144) (u64* ,fsc-e 72340172838076673)))
+            (a8--hi (u64+ a8--w (u64* (fx- 127 ,fec-e) 72340172838076673))))
+       (u64= (u64-and (u64-or a8--w (u64-or a8--hi (u64- 9259542123273814144 (u64-and a8--lo 9259542123273814144)))) 9259542123273814144) 0)))
+
+  ;; 8-byte u64 SWAR ASCII measurement loop for kernless (`knp == 0`) exact binary-scaled fonts: sums 8 hmtx u16be
+  ;; advances per step in integer units using hoisted `hbase = hoff + (fd << 2)`; returns `pos | (acc << 17)`.
+  (def- measure-ascii-nokern ((data str) (text str) (pos i64) (epk i64) (hbase i64) (acc i64)) -> i64
+    (let* ((n (fxand epk 131071)) (fsc (fxand (fxshr epk 17) 127)) (fec (fxand (fxshr epk 24) 127))
+           (ok8 (fx<= (fx+ pos 8) n)) (w (if ok8 (bytes-u64-at text pos) (u64-and 0 0))))
+      (if (and ok8 (ascii8-in-range? w fsc fec))
+        (let* ((l0 (u64->i64 (u64-and w 4294967295))) (h0 (u64->i64 (u64-shr w 32)))
+               (lw (if (fixnump l0) l0 0)) (hw (if (fixnump h0) h0 0))
+               (s0 (fx+ (fx+ (bytes-u16be-at data (fx+ hbase (fxshl (fxand lw 127) 2)))
+                             (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr lw 8) 127) 2))))
+                        (fx+ (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr lw 16) 127) 2)))
+                             (bytes-u16be-at data (fx+ hbase (fxshl (fxshr lw 24) 2))))))
+               (s1 (fx+ (fx+ (bytes-u16be-at data (fx+ hbase (fxshl (fxand hw 127) 2)))
+                             (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr hw 8) 127) 2))))
+                        (fx+ (bytes-u16be-at data (fx+ hbase (fxshl (fxand (fxshr hw 16) 127) 2)))
+                             (bytes-u16be-at data (fx+ hbase (fxshl (fxshr hw 24) 2)))))))
+          (measure-ascii-nokern data text (fx+ pos 8) epk hbase (fx+ acc (fx+ s0 s1))))
         (let ((b0 (if (fx< pos n) (byte text pos) -1)))
           (if (and (fx>= b0 fsc) (fx<= b0 fec))
-            (measure-ascii-nokern data text (fx+ pos 1) epk hoff (fx+ acc (bytes-u16be-at data (fx+ hbase (fxshl b0 2)))))
+            (measure-ascii-nokern data text (fx+ pos 1) epk hbase (fx+ acc (bytes-u16be-at data (fx+ hbase (fxshl b0 2)))))
             (fxor pos (fxshl acc 17)))))))
 
   ;; Measures horizontal advance width of UTF-8 text at px-size pixels (with kerning).
@@ -943,7 +955,7 @@
                  (res
                    (cond
                      ((and exact-ok (fx= knp 0) (fx<= (fx+ fec fd) nhm1))
-                      (let ((r0 (measure-ascii-nokern data text 0 epk hoff 0)))
+                      (let ((r0 (measure-ascii-nokern data text 0 epk (fx+ hoff (fxshl fd 2)) 0)))
                         (fxor (fxand r0 131071) (fxor (fxshl 128 17) (fxshl (fx+ (fxshr r0 17) 2147483648) 25)))))
                      ((and exact-ok (not (null kidx)) (fx= (i32-vec-ref kidx 3336) 0) (fx< (fx+ fec fd) 128))
                       (measure-ascii-int text kidx 0 epk 128 0))
