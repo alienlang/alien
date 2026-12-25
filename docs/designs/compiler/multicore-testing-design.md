@@ -273,8 +273,8 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
   - Exact bit-for-bit parity across eligible widths (`T=1, 2, 4, 8`, plus `T=16` on static Linux
     with `nproc >= 16`) for `pmap`, `pmap-vec`, `par-let`, `pfold`, and `future`/`force`.
   - L0/L1 execution witnesses: note `rt_b_pmap` and `rt_b_pmap_vec` run serially inside a pool
-    worker (`non-main == 2`), while `rt_b_par_run` (`n <= 16`) uses `L1` helpers (`rt_pool_l1_job`
-    / `rt_pool_l1_helpers`). Tests assert real `L1` helper participation on nested `par-let` and
+    worker (`non-main == 2`), while `rt_b_par_run` (`n <= 16`) uses `L1` helpers (`rt_pool_hot+640` bitmask
+    / per-slot `helpers` at `slot+384`). Tests assert real `L1` helper participation on nested `par-let` and
     exercise multi-thread `--lib` L0 lock CAS contention.
   - `(with-arena ...)` + `pmap`/`par-let` steal-save and unwind (`rt_w2p_pool_enter_steal` /
     `exit_steal`, up to 64 saved arena stack frames, `remset`, `old_alt`, Darwin reuse slots).
