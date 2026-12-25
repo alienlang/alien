@@ -26,7 +26,7 @@
 
 ;; `t` when the shadowing case `name` is rejected under `--strict-types` at both optimization levels.
 (def- shadow-case-p ((name str)) -> bool !exec
-  (let ((path (cat "tests/regress/opus_r5-r15/opus_r14_wave15_soundness_lam_eff_" name "_shadow_rej.aln")))
+  (let ((path (cat "tests/regress/opus_r5-r15/builtin_shadow_effects/opus_r14_wave15_soundness_lam_eff_" name "_shadow_rej.aln")))
     (and (strict-rejects-p path nil) (strict-rejects-p path (list "-O2")))))
 
 ;; `t` when building `path` with `--strict-types` and the `extra` flags succeeds and the program prints 42.

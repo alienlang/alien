@@ -1158,7 +1158,7 @@
     (progn (print "[FAIL] irv_regress_test requires build/alien-ir-verify (run make)") 1)
     (let* ((tmp (sh/mktemp-dir "irv_regress"))
            (r1 (irvr-ct-lane (irvr-all-ct-cases) tmp 0))
-           (r2 (irvr-file-lane (list "opus_r16-r479/opus_r107_jtbl_index_copy" "t21b-t21d/t21c_append_ok" "t21b-t21d/t21c_push_ok" "t21b-t21d/t21c_sub_ok"
+           (r2 (irvr-file-lane (list "opus_r16-r479/codegen/opus_r107_jtbl_index_copy" "t21b-t21d/t21c_append_ok" "t21b-t21d/t21c_push_ok" "t21b-t21d/t21c_sub_ok"
                                      "t21b-t21d/t21c_take_drop_tail_ok" "t20-t24/t24_papercuts_borrow_plain_ok"
                                      "r1-r10/r5ai_eb_sar_tag_guard_a64_parity")))
            (miss (irvr-clo-missing))

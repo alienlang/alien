@@ -13,12 +13,18 @@
          (fx>= (string-find out diag 0) 0)
          (fx< (string-find out "IO-SIDE-EFFECT-ESCAPED" 0) 0))))
 
-;; `t` when the sibling case `name` is rejected with `diag` at -O1, at -O2 and for AArch64.
-(def- case-p ((name str) (diag str)) -> bool !exec
-  (let ((path (cat "tests/regress/opus_r16-r479/opus_r16_cons_eff_escape_" name "_rej.aln")))
+;; `t` when case `name` in folder `dir` is rejected with `diag` at -O1, at -O2 and for AArch64.
+(def- dir-case-p ((dir str) (name str) (diag str)) -> bool !exec
+  (let ((path (cat "tests/regress/opus_r16-r479/" dir "/opus_r16_cons_eff_escape_" name "_rej.aln")))
     (and (strict-rejects-p path diag nil)
          (strict-rejects-p path diag (list "-O2"))
          (strict-rejects-p path diag (list "--target" "aarch64-linux" "-O2")))))
+
+;; `dir-case-p` for a case in this folder.
+(def- case-p ((name str) (diag str)) -> bool !exec (dir-case-p "bottom_effect_escape" name diag))
+
+;; `dir-case-p` for a case whose bottom type arrives through a join (`if`, generic pick or contravariant argument).
+(def- join-case-p ((name str) (diag str)) -> bool !exec (dir-case-p "join_effect_escape" name diag))
 
 ;; Path of the legitimate-builder control case.
 (def- control-path () -> str "tests/regress/opus_r16-r479/bottom_effect_escape/opus_r16_cons_eff_escape_builders_ok.aln")
@@ -37,7 +43,7 @@
          (ok (fx= (car r) 0)))
     (if ok (progn (sys-unlink bp) t) nil)))
 
-;; Runs the twenty-two rejection siblings and the three control builds under `--strict-types`.
+;; Runs the twenty-two rejection cases and the three control builds under `--strict-types`.
 (def main () -> (list bool) (!io !fs !exec)
   (let ((pw "argument to pure-call expected (router ()), got (router !io)")
         (bp (cat "/tmp/alien_r16_cons_eff_a64_" (str (sys-time-ns)))))
@@ -46,7 +52,7 @@
       (case-p "map_val" "argument to store expected (router ())") (case-p "eff_poly" "calling call-eff requires effect !io")
       (case-p "none_list" pw) (case-p "none_pick" pw) (case-p "none_cons" pw) (case-p "none_ctor" pw) (case-p "none_vecset" pw)
       (case-p "none_pvec" pw) (case-p "none_getor" pw) (case-p "empty_nested" pw) (case-p "append" pw)
-      (case-p "hvec_list" "argument to use-tup expected") (case-p "hvec_if" "argument to use-tup expected (tuple (opt (router ())) i64)")
-      (case-p "hvec_pick" "argument to pick expected") (case-p "contra" "argument to app3 expected (opt (router ()))")
-      (case-p "contra_opt" "argument to app3 expected (opt (router ()))")
-      (case-p "contra_or" "argument to app3 expected (opt (router ()))") (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp))))
+      (join-case-p "hvec_list" "argument to use-tup expected") (join-case-p "hvec_if" "argument to use-tup expected (tuple (opt (router ())) i64)")
+      (join-case-p "hvec_pick" "argument to pick expected") (join-case-p "contra" "argument to app3 expected (opt (router ()))")
+      (join-case-p "contra_opt" "argument to app3 expected (opt (router ()))")
+      (join-case-p "contra_or" "argument to app3 expected (opt (router ()))") (strict-runs-p nil) (strict-runs-p (list "-O2")) (strict-builds-a64-p bp))))
