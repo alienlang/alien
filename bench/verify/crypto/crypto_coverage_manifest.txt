@@ -1,13 +1,13 @@
-# Reviewed Wave A Crypto Coverage Denominator Manifest
-# Reconciles 100% of registered bench/verify/crypto extracted roots (167 across 11 modules)
-# and 100% of production (export ...) symbols across all 18 source files behind those 11 modules.
+# Reviewed Crypto Coverage Denominator Manifest
+# Reconciles 100% of registered bench/verify/crypto extracted roots (186 across 12 modules)
+# and 100% of production (export ...) symbols across all 21 source files behind those 12 modules.
 # Formats:
 #   root-group|<Mod>|<class>|<ref>|<reason>|<root1>[,<root2>...]
 #   helper|<Mod>|<file>|<helper>|<class>|<ref>|<reason>
 #   export-group|<file>|<class>|<ref>|<reason>|<sym1>[,<sym2>...]
 # Classes: probed | extracted-root-pending | out-of-scope-non-extracted
 
-# --- Registered Extracted Roots (167 total: 13 probed in Wave A, 154 extracted-root-pending) ---
+# --- Registered Extracted Roots (186 total: 24 probed, 162 extracted-root-pending) ---
 root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add
 root-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-sub,fp-mul,fp-square,fp-a24,fp-select,fp-chain250,fp-inv,ct-eq-mask
 root-group|Scalar25519Extracted|probed|cond-add-l|wave-a-live-semantic-mutant|cond-add-l
@@ -51,12 +51,25 @@ root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wa
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|p256-scalar-add-n,p256-scalar-mul-n,fe-addl,fe-mulk,fe-one,fe-r2,fe-b,fe-r3,fe-sqrs
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fe-pow-x30,fe-pow-x32,fe-sqrt,fe-from-mont,fe-to-mont,fe-lt-p,fe-eq,limbs-eq,ct-eq-mask
 root-group|P256Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|ct-zero-mask,limb-at,odd-digit,divsteps,sn-neg,sn-r2,sn-reduce
+root-group|SlhDsaExtracted|probed|adrs-wots-hash|slhdsa-live-semantic-mutant|adrs-wots-hash
+root-group|SlhDsaExtracted|probed|slh-params|slhdsa-live-semantic-mutant|slh-params
+root-group|SlhDsaExtracted|probed|slh-prehash-bits|slhdsa-live-semantic-mutant|slh-prehash-bits
+root-group|SlhDsaExtracted|probed|slh-prehash-ok|slhdsa-live-semantic-mutant|slh-prehash-ok
+root-group|SlhDsaExtracted|probed|tree-idx-step-leaf|slhdsa-live-semantic-mutant|tree-idx-step-leaf
+root-group|SlhDsaExtracted|probed|tree-idx-step-next|slhdsa-live-semantic-mutant|tree-idx-step-next
+root-group|SlhDsaExtracted|probed|bswap32-fx|slhdsa-live-semantic-mutant|bswap32-fx
+root-group|SlhDsaExtracted|probed|slhdsa-max-msg-bytes|slhdsa-live-semantic-mutant|slhdsa-max-msg-bytes
+root-group|SlhDsaExtracted|probed|pack4|slhdsa-live-semantic-mutant|pack4
+root-group|SlhDsaExtracted|probed|pack4-nib|slhdsa-live-semantic-mutant|pack4-nib
+root-group|SlhDsaExtracted|probed|pack-chain4-sched|slhdsa-live-semantic-mutant|pack-chain4-sched
+root-group|SlhDsaExtracted|extracted-root-pending|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-root-pending-follow-on-mutant|adrs-wots-pk,adrs-tree,adrs-fors-tree,adrs-fors-roots,adrs-wots-prf,adrs-fors-prf
+root-group|SlhDsaExtracted|extracted-root-pending|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-root-pending-follow-on-mutant|slhdsa-max-hash-msg-bytes,slhdsa-max-mprime-bytes
 
-# --- Sliced Helper Probes (2 Wave A probes targeting private/exported sliced helpers) ---
+# --- Sliced Helper Probes (2 probes targeting private/exported sliced helpers) ---
 helper|P256Extracted|lib/crypto_p256.aln|borrow52|probed|borrow52|wave-a-sliced-borrow-helper-under-p256-extracted
 helper|TlsQuicKeyScheduleExtracted|lib/acr_quic_wire.aln|ranges-has|probed|ranges-has|wave-a-sliced-interval-helper-under-tls-quic-extracted
 
-# --- Production (export ...) Inventory Across All 18 Source Files ---
+# --- Production (export ...) Inventory Across All 21 Source Files ---
 export-group|lib/acr_quic_crypto.aln|extracted-root-pending|TlsQuicKeyScheduleExtracted:tests/crypto/run_verify_crypto.aln|wave-a-exported-root-pending-follow-on-mutant|quic-key-len,quic-aead-conf-limit,quic-aead-integ-limit,quic-suite-for-key
 export-group|lib/acr_quic_crypto.aln|extracted-root-pending|TlsQuicKeyScheduleExtracted:tests/crypto/run_verify_crypto.aln|wave-a-exported-root-pending-follow-on-mutant|quic-secret-len-ok
 export-group|lib/acr_quic_crypto.aln|out-of-scope-non-extracted|tests/crypto/run_verify_crypto.aln|quic-key-schedule-runtime-io-outside-pure-guard-slice|cipher-aes-128-gcm,cipher-aes-256-gcm,cipher-chacha20-poly1305,group-x25519
@@ -360,3 +373,37 @@ export-group|lib/noise.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:cry
 export-group|lib/noise.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:cryptoproto|noise-stateful-handshake-transport-outside-pure-guard-slice|noiseslotstepresult-data,noise-transport-into-slots,noise-slot-live?,noise-slot-encrypt
 export-group|lib/noise.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:cryptoproto|noise-stateful-handshake-transport-outside-pure-guard-slice|noise-slot-decrypt,noise-slot-encrypt-into,noise-slot-decrypt-into!,noise-slot-next-send
 export-group|lib/noise.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:cryptoproto|noise-stateful-handshake-transport-outside-pure-guard-slice|noise-slot-next-recv,noise-slot-rekey-send!,noise-slot-rekey-recv!,noise-slot-close!
+export-group|lib/crypto_slhdsa_hash.aln|probed|adrs-wots-hash|slhdsa-live-semantic-mutant|ADRS-WOTS-HASH
+export-group|lib/crypto_slhdsa_hash.aln|probed|slh-params|slhdsa-live-semantic-mutant|slh-params
+export-group|lib/crypto_slhdsa_hash.aln|probed|slh-prehash-bits|slhdsa-live-semantic-mutant|slh-prehash-bits
+export-group|lib/crypto_slhdsa_hash.aln|probed|slh-prehash-ok|slhdsa-live-semantic-mutant|slh-prehash-ok
+export-group|lib/crypto_slhdsa_hash.aln|probed|tree-idx-step-leaf|slhdsa-live-semantic-mutant|tree-idx-step-leaf
+export-group|lib/crypto_slhdsa_hash.aln|probed|tree-idx-step-next|slhdsa-live-semantic-mutant|tree-idx-step-next
+export-group|lib/crypto_slhdsa_hash.aln|extracted-root-pending|SlhDsaExtracted:tests/crypto/diff_slhdsa_openssl.aln|slhdsa-exported-root-pending-follow-on-mutant|ADRS-WOTS-PK,ADRS-TREE,ADRS-FORS-TREE,ADRS-FORS-ROOTS,ADRS-WOTS-PRF,ADRS-FORS-PRF
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|ParamSet,SlhSha2_128s,SlhSha2_128f,SlhSha2_192s,SlhSha2_192f,SlhSha2_256s,SlhSha2_256f
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|SlhShake_128s,SlhShake_128f,SlhShake_192s,SlhShake_192f,SlhShake_256s,SlhShake_256f,PreHash
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|PhSha256,PhSha384,PhSha512,PhSha3_256,PhSha3_384,PhSha3_512,PhShake128_256,PhShake256_512
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|SlhParams,make-slhparams,slhparams-n,slhparams-h,slhparams-d,slhparams-hp,slhparams-a,slhparams-k
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|slhparams-len1,slhparams-len2,slhparams-wots-len,slhparams-m,slhparams-ka-bytes,slhparams-tree-bytes
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|slhparams-leaf-bytes,slhparams-pk-bytes,slhparams-sk-bytes,slhparams-sig-bytes,slhparams-is-shake
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|slhparams-is-cat1,slhparams-name,slhparams-oid,TreeIdx,make-treeidx,treeidx-hi,treeidx-lo
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|QuadStr,make-quadstr,quadstr-q0,quadstr-q1,quadstr-q2,quadstr-q3,slh-param-from-name
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|slh-prehash-oid-der,slh-prehash-digest,slh-make-pk-pad,slh-pk-sha256-st,slh-zero-bytes,trunc-n,x4-lane-n
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|digest-split-md,digest-split-tree,digest-split-leaf,base-2b,adrs-encode,adrs-encode-6,adrs-set-type-and-clear
+export-group|lib/crypto_slhdsa_hash.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-hash-types-and-sponge-io-outside-pure-guard-slice|slh-h-msg,slh-prf,slh-prf-msg,slh-f,slh-h,slh-t-l,slh-shake-prf4,slh-shake-f4,slh-shake-h4,slh-shake-f4-raw,cat-list-bin
+export-group|lib/crypto_slhdsa.aln|probed|slhdsa-max-msg-bytes|slhdsa-live-semantic-mutant|SLHDSA-MAX-MSG-BYTES
+export-group|lib/crypto_slhdsa.aln|extracted-root-pending|SlhDsaExtracted:tests/crypto/diff_slhdsa_openssl.aln|slhdsa-exported-root-pending-follow-on-mutant|SLHDSA-MAX-HASH-MSG-BYTES
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|ParamSet,SlhSha2_128s,SlhSha2_128f,SlhSha2_192s,SlhSha2_192f,SlhSha2_256s,SlhSha2_256f
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|SlhShake_128s,SlhShake_128f,SlhShake_192s,SlhShake_192f,SlhShake_256s,SlhShake_256f,PreHash
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|PhSha256,PhSha384,PhSha512,PhSha3_256,PhSha3_384,PhSha3_512,PhShake128_256,PhShake256_512
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|SlhSigningKey,SlhVerifyKey,SlhKeyPair,slhdsa-param-from-name,slhdsa-param-name,slhdsa-param-oid
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-pk-len,slhdsa-sk-len,slhdsa-sig-len,slhdsa-n,slhdsa-keygen-from-seed,slhdsa-expand-sk
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-expand-sk-unchecked,slhdsa-expand-pk,slhdsa-keypair-vk,slhdsa-keypair-sk,slhdsa-signing-key-param
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-verify-key-param,slhdsa-export-pk,slhdsa-signing-key-pk,slhdsa-export-sk,slhdsa-sign
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-sign-deterministic,slhdsa-sign-expanded,slhdsa-sign-expanded-deterministic,slhdsa-verify,slhdsa-verify-expanded
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-hash-sign,slhdsa-hash-sign-deterministic,slhdsa-hash-sign-expanded,slhdsa-hash-sign-expanded-deterministic
+export-group|lib/crypto_slhdsa.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-public-api-wrappers-outside-pure-guard-slice|slhdsa-hash-verify,slhdsa-hash-verify-expanded
+export-group|lib/crypto_slhdsa_internal.aln|extracted-root-pending|SlhDsaExtracted:tests/crypto/diff_slhdsa_openssl.aln|slhdsa-exported-root-pending-follow-on-mutant|SLHDSA-MAX-MPRIME-BYTES
+export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-extract-sk-parts,slh-extract-pk-parts,slhdsa-prf-msg,slhdsa-fors-sign,slhdsa-xmss-sign-layer
+export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slhdsa-xmss-node,slh-keygen-internal,slh-sign-internal,slh-verify-internal,slh-sign-core-expanded
+export-group|lib/crypto_slhdsa_internal.aln|out-of-scope-non-extracted|tests/crypto/diff_slhdsa_openssl.aln|slhdsa-wots-fors-xmss-kernels-outside-pure-guard-slice|slh-verify-core-expanded,slh-hash-sign-internal-allow-weak,slh-hash-verify-internal-allow-weak

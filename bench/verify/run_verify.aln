@@ -3656,6 +3656,23 @@
     (rv-tls-quic-extraction)
     (rv-tls-sansio-extraction)
     (rv-noise-extraction)
+    (vec "SlhDsaExtracted" 'extracted-typed "bench/verify/crypto/SlhDsaExtracted.lean"
+         "lib/crypto_slhdsa_hash.aln,lib/crypto_slhdsa.aln,lib/crypto_slhdsa_internal.aln"
+         (cat "adrs-wots-hash,adrs-wots-pk,adrs-tree,adrs-fors-tree,adrs-fors-roots,adrs-wots-prf,adrs-fors-prf,"
+              "slh-params,slh-prehash-bits,slh-prehash-ok,tree-idx-step-leaf,tree-idx-step-next,bswap32-fx,"
+              "slhdsa-max-msg-bytes,slhdsa-max-hash-msg-bytes,slhdsa-max-mprime-bytes,"
+              "pack4,pack4-nib,pack-chain4-sched")
+         (cons 'parsed
+               (list (list "lib/crypto_slhdsa_hash.aln" "crypto_slhdsa_hash"
+                           (list "paramset" "prehash" "slhparams" "treeidx"
+                                 "adrs-wots-hash" "adrs-wots-pk" "adrs-tree" "adrs-fors-tree"
+                                 "adrs-fors-roots" "adrs-wots-prf" "adrs-fors-prf"
+                                 "slh-params" "slh-prehash-bits" "slh-prehash-ok"
+                                 "tree-idx-step-leaf" "tree-idx-step-next" "bswap32-fx"))
+                     (list "lib/crypto_slhdsa.aln" "crypto_slhdsa"
+                           (list "slhdsa-max-msg-bytes" "slhdsa-max-hash-msg-bytes"))
+                     (list "lib/crypto_slhdsa_internal.aln" "crypto_slhdsa_internal"
+                           (list "slhdsa-max-mprime-bytes" "pack4" "pack4-nib" "pack-chain4-sched")))))
     (rv-db-extraction)
     (rv-db-typed-extraction)
     (rv-db-mobile-extraction)

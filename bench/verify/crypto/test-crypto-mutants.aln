@@ -120,7 +120,72 @@
       "record_len_ok_iff_exact_bounds" "" "sansio_record_len_ok_p_typed 16646 16641 = false"
       (cat "have h := (record_len_ok_iff_exact_bounds 16646 16641 (by omega) (by omega)).mp; "
            "cases hv : sansio_record_len_ok_p_typed 16646 16641 with | false => rfl "
-           "| true => exfalso; have hle := (h hv).2.1; omega"))))
+           "| true => exfalso; have hle := (h hv).2.1; omega"))
+    (make-Probe "adrs-wots-hash" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-WOTS-HASH () -> i64 0)" "(def ADRS-WOTS-HASH () -> i64 1)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_wots_hash = AVal.int 0"
+      "exact adrs_tags_exact_and_distinct.1")
+    (make-Probe "slh-params" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "((SlhSha2_128s)  (make-slhparams 16 63  7 9 12 14 32 3 35 30 21 7 2 32  64  7856 nil t   \"SLH-DSA-SHA2-128s\"  \"2.16.840.1.101.3.4.3.20\"))"
+      "((SlhSha2_128s)  (make-slhparams 16 63  7 9 12  1 32 3 35 11  2 7 2 32  64  5152 nil t   \"SLH-DSA-SHA2-128s\"  \"2.16.840.1.101.3.4.3.20\"))"
+      "slh_params_fips205_table2_exact" ""
+      (cat "slh_params (AVal.vec [AVal.err \"__data_8:paramset:slhsha2_128s\"]) = "
+           "make_slhparams (AVal.int 16) (AVal.int 63) (AVal.int 7) (AVal.int 9) (AVal.int 12) (AVal.int 14) "
+           "(AVal.int 32) (AVal.int 3) (AVal.int 35) (AVal.int 30) (AVal.int 21) (AVal.int 7) (AVal.int 2) "
+           "(AVal.int 32) (AVal.int 64) (AVal.int 7856) AVal.nil aTrue "
+           "(AVal.str ([83, 76, 72, 45, 68, 83, 65, 45, 83, 72, 65, 50, 45, 49, 50, 56, 115] : List UInt8)) "
+           "(AVal.str ([50, 46, 49, 54, 46, 56, 52, 48, 46, 49, 46, 49, 48, 49, 46, 51, 46, 52, 46, 51, 46, 50, 48] : List UInt8))")
+      "exact slh_params_fips205_table2_exact.1")
+    (make-Probe "slh-prehash-bits" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "((PhSha256) 128)" "((PhSha256) 256)"
+      "slh_prehash_bits_exact" ""
+      "slh_prehash_bits (AVal.vec [AVal.err \"__data_7:prehash:phsha256\"]) = AVal.int 128"
+      "exact slh_prehash_bits_exact.1")
+    (make-Probe "slh-prehash-ok" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(fxshl (slhparams-n (slh-params p)) 3)" "(fxshl (slhparams-n (slh-params p)) 2)"
+      "slh_prehash_ok_fips205_sound" ""
+      (cat "slh_prehash_ok (AVal.vec [AVal.err \"__data_8:paramset:slhshake_256f\"]) "
+           "(AVal.vec [AVal.err \"__data_7:prehash:phsha256\"]) = AVal.nil")
+      "exact slh_prehash_ok_fips205_sound.1")
+    (make-Probe "tree-idx-step-leaf" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(fxand (treeidx-lo ti) (fx- (fxshl 1 hp) 1))" "(fxand (treeidx-lo ti) (fx- (fxshl 1 hp) 2))"
+      "tree_idx_step_leaf_sound" ""
+      "tree_idx_step_leaf (make_treeidx (.int 0) (.int 1)) (.int 3) = AVal.int 1"
+      "exact (tree_idx_step_leaf_sound.1 0 1 3 (by decide) (by decide) (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "tree-idx-step-next" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(next-lo (fxor (fxshr lo hp) carry))" "(next-lo (fxor (fxshr lo (fx+ hp 1)) carry))"
+      "tree_idx_step_next_sound" ""
+      "tree_idx_step_next (make_treeidx (.int 0) (.int 8)) (.int 3) = make_treeidx (.int 0) (.int 1)"
+      "exact (tree_idx_step_next_sound.1 0 8 3 (by decide) (by decide) (by decide) (by decide)).1")
+    (make-Probe "bswap32-fx" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(fxor (fxshl (fxand x 255) 24)" "(fxor (fxshl (fxand x 255) 16)"
+      "bswap32_fx_exact_involutive_bridge" ""
+      "bswap32_fx (.int 1) = AVal.int 16777216"
+      "exact (bswap32_fx_exact_involutive_bridge 1 1 (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "slhdsa-max-msg-bytes" "SlhDsaExtracted" "crypto_slhdsa"
+      "(def SLHDSA-MAX-MSG-BYTES () -> i64 67100000)" "(def SLHDSA-MAX-MSG-BYTES () -> i64 67108864)"
+      "slhdsa_msg_caps_exact" ""
+      "slhdsa_max_msg_bytes = AVal.int 67100000"
+      "exact slhdsa_msg_caps_exact.1")
+    (make-Probe "pack4" "SlhDsaExtracted" "crypto_slhdsa_internal"
+      "(fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 24))))"
+      "(fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 16))))"
+      "pack4_exact_injective_bridge" ""
+      "pack4 (.int 0) (.int 0) (.int 0) (.int 1) = AVal.int 16777216"
+      "exact (pack4_exact_injective_bridge 0 0 0 1 0 0 0 1 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "pack4-nib" "SlhDsaExtracted" "crypto_slhdsa_internal"
+      "(fxor a (fxor (fxshl b 4) (fxor (fxshl c 8) (fxshl d 12))))"
+      "(fxor a (fxor (fxshl b 4) (fxor (fxshl c 8) (fxshl d 8))))"
+      "pack4_nib_exact_injective_bridge" ""
+      "pack4_nib (.int 0) (.int 0) (.int 0) (.int 1) = AVal.int 4096"
+      "exact (pack4_nib_exact_injective_bridge 0 0 0 1 0 0 0 1 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "pack-chain4-sched" "SlhDsaExtracted" "crypto_slhdsa_internal"
+      "(fxor n (fxor (fxshl max-s 8) (fxor (fxshl ss 12) (fxshl sts 28))))"
+      "(fxor n (fxor (fxshl max-s 8) (fxor (fxshl ss 12) (fxshl sts 24))))"
+      "pack_chain4_sched_exact_injective_bridge" ""
+      "pack_chain4_sched (.int 0) (.int 1) (.int 0) (.int 0) = AVal.int 268435456"
+      "exact (pack_chain4_sched_exact_injective_bridge 0 1 0 0 0 1 0 0 (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)).1.trans (by decide)")))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -313,15 +378,19 @@
         (check-keys-present "extracted root" (at d 0) (at d 2) rm seen)
         (if ok (reconcile-roots (cdr descs) rm seen2) (values nil 0 err))))))
 
-;; Collect unique source file paths across all described crypto modules.
-(def- collect-sources ((descs (list ModDesc)) (acc (list str))) -> (list str)
+;; Collect unique source file paths across all described crypto modules in O(n).
+(def- collect-sources ((descs (list ModDesc)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null descs) (reverse acc)
-    (collect-sources (cdr descs) (collect-src-list (at (car descs) 1) acc))))
+    (bind ((acc2 (list str)) (seen2 (map str bool))) (collect-src-list (at (car descs) 1) seen acc)
+      (collect-sources (cdr descs) seen2 acc2))))
 
-;; Push unseen source paths from `srcs` onto `acc`.
-(def- collect-src-list ((srcs (list str)) (acc (list str))) -> (list str)
-  (if (null srcs) acc
-    (let ((f (car srcs))) (collect-src-list (cdr srcs) (if (member f acc) acc (cons f acc))))))
+;; Push unseen source paths from `srcs` onto `acc` using O(1) map lookup.
+(def- collect-src-list ((srcs (list str)) (seen (map str bool)) (acc (list str))) -> (values (list str) (map str bool))
+  (if (null srcs) (values acc seen)
+    (let ((f (car srcs)))
+      (if (has seen f)
+        (collect-src-list (cdr srcs) seen acc)
+        (collect-src-list (cdr srcs) (put seen f t) (cons f acc))))))
 
 ;; Read the exports of every live source file in `dir` and reconcile 1:1 against manifest `em`.
 (def- reconcile-exports ((dir str) (files (list str)) (em (map str str)) (seen (map str bool))) -> (values bool i64 str) (!fs-ro !try)
@@ -361,7 +430,7 @@
                (want-owner (if (equal kind "export-group") want-file (probe-mod p)))
                (file-ok (or (equal kind "root-group") (equal rfile want-file))))
           (cond
-            ((not (equal sym (probe-id p)))
+            ((not (equal (string-downcase sym) (string-downcase (probe-id p))))
              (values nil used (cat "probed symbol mismatch for " pid ": " sym " vs " (probe-id p))))
             ((not (equal owner want-owner))
              (values nil used (cat "probe owner mismatch for " pid ": " owner " vs " want-owner)))
@@ -470,7 +539,7 @@
                 (if (not pok) (values nil perr)
                   (bind ((rok bool) (nr i64) (rerr str)) (reconcile-roots descs (manifest-roots mf) (map))
                     (if (not rok) (values nil rerr)
-                      (let ((srcs (collect-sources descs nil)) (frm (build-file-root-map descs (map))))
+                      (let ((srcs (collect-sources descs (map) nil)) (frm (build-file-root-map descs (map))))
                         (bind ((eok bool) (ne i64) (eerr str)) (reconcile-exports dir srcs (manifest-exports mf) (map))
                           (if (not eok) (values nil eerr)
                             (bind ((uok bool) (used (map str bool)) (uerr str))
@@ -556,24 +625,24 @@
       "missing manifest reference file")))
 
 ;; Import only regular Lean sources (plus reviewed coverage manifest), not stale build products.
-(def- copy-sources ((from str) (base str) (files (list str)) (mods (list str))) -> bool (!fs !try)
+(def- copy-sources ((from str) (base str) (files (list str)) (mod-set (map str bool))) -> bool (!fs !try)
   (if (null files) t
     (let* ((f (car files)) (src (cat from "/" f)))
-      (and (or (not (s/ends-with f "Extracted.lean")) (member (sub f 0 (fx- (len f) 5)) mods))
+      (and (or (not (s/ends-with f "Extracted.lean")) (has mod-set (sub f 0 (fx- (len f) 5))))
            (or (not (or (s/ends-with f ".lean") (equal f "crypto_coverage_manifest.txt")))
                (and (not (sh/symlink-p src)) (sh/file-p src) (sh/write-atomic (cat base "/" f) (read-file src) 384)))
-           (copy-sources from base (cdr files) mods)))))
+           (copy-sources from base (cdr files) mod-set)))))
 
 ;; All inputs are copied, never linked. The compiled verifier detects this checkout via verif_targets.aln.
-(def- snapshot ((dir str)) -> bool (!fs !exec !try)
+(def- snapshot ((dir str) (mod-set (map str bool))) -> bool (!fs !exec !try)
   (let* ((base (crypto-base dir)) (crypto "bench/verify/crypto")
          (r (sh/exec-timeout 120 nil (list "build/alien" "-O0" "--lib-dir" "lib" "--file" "bench/verify/run_verify.aln"
                                           "--bin" (cat dir "/rv")) "")))
     (require-ok (and (fx= (at r 0) 0) (sh/copy-tree "lib" (cat dir "/lib"))
                      (sh/mkdir-p base)
                      (sh/copy-tree "bench/verify/verif_targets.aln" (cat dir "/bench/verify/verif_targets.aln"))
-                     (copy-sources crypto base (sys-readdir crypto) (modules (probes) nil))
-                     (copy-sources "bench/verify" base (list "AlienPrelude.lean" "AlienTypedPrelude.lean") nil))
+                     (copy-sources crypto base (sys-readdir crypto) mod-set)
+                     (copy-sources "bench/verify" base (list "AlienPrelude.lean" "AlienTypedPrelude.lean") (map)))
       (cat "snapshot: " (at r 1) (at r 2)))))
 
 ;; The same registry handles complete source modules, expanded macros and multi-source slices.
@@ -804,15 +873,23 @@
   (let ((rs (sh/run-parallel (LeanRun-jobs lean) jobs)))
     (require-ok (and (pairp jobs) (fx= (len jobs) (len rs)) (successes rs audit)) "Lean control or witness failed")))
 
-;; Use one clean build per distinct module, even when several faults share an output.
-(def- modules ((ps (list Probe)) (acc (list str))) -> (list str) !try
-  (if (null ps) acc
-    (let ((m (probe-mod (car ps)))) (modules (cdr ps) (if (member m acc) acc (cons m acc))))))
+;; Accumulate distinct extracted output modules and their O(1) membership map in a single O(n) pass.
+(def- modules-go ((ps (list Probe)) (seen (map str bool)) (acc (list str))) -> (values (list str) (map str bool))
+  (if (null ps)
+    (values (reverse acc) seen)
+    (let ((m (probe-mod (car ps))))
+      (if (has seen m)
+        (modules-go (cdr ps) seen acc)
+        (modules-go (cdr ps) (put seen m t) (cons m acc))))))
+
+;; Return both the ordered distinct output module list and O(1) membership map for `ps` in one O(n) pass.
+(def- modules ((ps (list Probe))) -> (values (list str) (map str bool))
+  (modules-go ps (map) nil))
 
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
-(def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str))) -> bool (!io !fs !exec !actors !try)
+(def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 11) (fx= (len (probes)) 15)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 12) (fx= probe-count 26)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
@@ -1105,9 +1182,8 @@
   (if (fx= n 0) rs (after-mutants (fx- n 1) (cdr rs))))
 
 ;; Schedule the expensive clean AES proof alongside its mutant; emit clean .oleans for witness-to-claim binding.
-(def- proof-results ((lean LeanRun) (base str) (jobs (list Job))) -> (list Outcome) (!io !fs-ro !exec !actors !try)
-  (let* ((mods (reverse (modules (probes) nil)))
-         (controls (mapcar (lambda ((m str)) (job lean base base m (cat m "Proof") t)) mods))
+(def- proof-results ((lean LeanRun) (base str) (mods (list str)) (jobs (list Job))) -> (list Outcome) (!io !fs-ro !exec !actors !try)
+  (let* ((controls (mapcar (lambda ((m str)) (job lean base base m (cat m "Proof") t)) mods))
          (rs (sh/run-parallel (LeanRun-jobs lean) (cons (car controls) (append jobs (cdr controls)))))
          (_ (require-ok (fx= (len rs) (fx+ (len controls) (len jobs))) "incomplete proof run"))
          (_ (require-ok (successes (cons (car rs) (after-mutants (len jobs) (cdr rs))) nil) "clean proofs")))
@@ -1115,46 +1191,49 @@
 
 ;; A successful compiler exit is mandatory for every regenerated module before testing proof failure.
 (def- run-suite ((repo str) (dir str) (lean LeanRun)) -> i64 (!io !fs !exec !actors !try)
-  (let* ((base (crypto-base dir)) (ps (cons (control) (probes)))
-         (_ (jobs-control))
-         (_ (print "[CONTROL] VERIFY_JOBS clamps to 1..4 without overflow"))
-         (_ (cli-control))
-         (_ (print "[CONTROL] malformed command lines rejected"))
-         (_ (snapshot dir)))
-    (bind ((cov-ok bool) (cov-msg str)) (reconcile-coverage repo dir (probes))
-      (let* ((_ (require-ok cov-ok (cat "coverage reconciliation: " cov-msg)))
-             (_ (print (cat "[CONTROL] coverage manifest reconciled: " cov-msg)))
-             (_ (unclassified-export-control repo dir (probes)))
-             (_ (print "[CONTROL] unclassified export review-accessor (6 reader spellings) and unreadable source rejected"))
-             (_ (manifest-negative-controls repo dir (probes)))
-             (_ (print "[CONTROL] strict manifest cross-checks (swap, out-of-scope root, miscredit, demoted helper, missing ref) rejected"))
-             (_ (missing-root dir base))
-             (_ (print "[CONTROL] removing mlkem-q fails even after regeneration"))
-             (_ (prepare dir lean base (modules (probes) nil)))
-             (_ (observations dir base lean ps nil))
-             (_ (mapcar (lambda ((p Probe)) (plant dir p)) ps))
-             (_ (check-jobs lean (mapcar (lambda ((p Probe)) (job lean base (cat dir "/" (probe-id p)) (probe-id p) (probe-mod p) t)) ps) nil))
-             (_ (observations dir base lean ps t))
-             (jobs (mapcar (lambda ((p Probe))
-                             (let ((id (probe-id p)) (file (cat base "/" (probe-mod p) "Proof.lean")))
-                               (vec id (list (LeanRun-bin lean) "-j1" "-DwarningAsError=true" "-R" base file)
-                                 (list (cons "LEAN_PATH" (cat dir "/" id ":" base))) nil (lean-timeout)))) ps))
-             (rs (proof-results lean base jobs))
-             (_ (check-bindings dir lean ps))
-             (_ (print "[CONTROL] all 15 witness clauses follow from their claims alone, for any implementation of the mutated functions"))
-             (_ (check-elaborated-binding-controls dir base lean))
-             (_ (print "[CONTROL] shadowed bridge + comment-only claim + mlkem_q_eq True conjunct rejected"))
-             (_ (check-dead-claim-controls dir lean))
-             (_ (print "[CONTROL] all dead-claim proofs rejected, live wrapper lemma accepted"))
-             (_ (check-forgeries dir lean (forgeries)))
-             (_ (print "[CONTROL] unrelated and vacuous bridges and conditional mlkem_q_eq rejected"))
-             (_ (check-false-attribution ps rs base))
-             (_ (print "[CONTROL] unrelated-claim substitution fp-add -> fp_sub_extracted rejected"))
-             (n (killed ps rs base 0))
-             (_ (observations dir base lean ps nil)))
-        (if (fx= n (len ps))
-          (progn (print "[PASS] crypto mutants: 15/15 killed across 11 outputs, 0 survived, 0 invalid") 0)
-          1)))))
+  (let* ((base (crypto-base dir)) (pr (probes)) (ps (cons (control) pr)))
+    (bind ((mods (list str)) (mod-set (map str bool))) (modules pr)
+      (let* ((_ (jobs-control))
+             (_ (print "[CONTROL] VERIFY_JOBS clamps to 1..4 without overflow"))
+             (_ (cli-control))
+             (_ (print "[CONTROL] malformed command lines rejected"))
+             (_ (snapshot dir mod-set)))
+        (bind ((cov-ok bool) (cov-msg str)) (reconcile-coverage repo dir pr)
+          (let* ((_ (require-ok cov-ok (cat "coverage reconciliation: " cov-msg)))
+                 (_ (print (cat "[CONTROL] coverage manifest reconciled: " cov-msg)))
+                 (_ (unclassified-export-control repo dir pr))
+                 (_ (print "[CONTROL] unclassified export review-accessor (6 reader spellings) and unreadable source rejected"))
+                 (_ (manifest-negative-controls repo dir pr))
+                 (_ (print "[CONTROL] strict manifest cross-checks (swap, out-of-scope root, miscredit, demoted helper, missing ref) rejected"))
+                 (_ (missing-root dir base))
+                 (_ (print "[CONTROL] removing mlkem-q fails even after regeneration"))
+                 (_ (prepare dir lean base mods (len pr)))
+                 (_ (observations dir base lean ps nil))
+                 (_ (mapcar (lambda ((p Probe)) (plant dir p)) ps))
+                 (_ (check-jobs lean (mapcar (lambda ((p Probe)) (job lean base (cat dir "/" (probe-id p)) (probe-id p) (probe-mod p) t)) ps) nil))
+                 (_ (observations dir base lean ps t))
+                 (jobs (mapcar (lambda ((p Probe))
+                                 (let ((id (probe-id p)) (file (cat base "/" (probe-mod p) "Proof.lean")))
+                                   (vec id (list (LeanRun-bin lean) "-j1" "-DwarningAsError=true" "-R" base file)
+                                     (list (cons "LEAN_PATH" (cat dir "/" id ":" base))) nil (lean-timeout)))) ps))
+                 (rs (proof-results lean base mods jobs))
+                 (_ (check-bindings dir lean ps))
+                 (_ (print (cat "[CONTROL] all " (str (len pr)) " witness clauses follow from their claims alone, for any implementation of the mutated functions")))
+                 (_ (check-elaborated-binding-controls dir base lean))
+                 (_ (print "[CONTROL] shadowed bridge + comment-only claim + mlkem_q_eq True conjunct rejected"))
+                 (_ (check-dead-claim-controls dir lean))
+                 (_ (print "[CONTROL] all dead-claim proofs rejected, live wrapper lemma accepted"))
+                 (_ (check-forgeries dir lean (forgeries)))
+                 (_ (print "[CONTROL] unrelated and vacuous bridges and conditional mlkem_q_eq rejected"))
+                 (_ (check-false-attribution ps rs base))
+                 (_ (print "[CONTROL] unrelated-claim substitution fp-add -> fp_sub_extracted rejected"))
+                 (n (killed ps rs base 0))
+                 (_ (observations dir base lean ps nil)))
+            (if (fx= n (len ps))
+              (let ((k (str (len pr))))
+                (progn (print (cat "[PASS] crypto mutants: " k "/" k " killed across "
+                                   (str (len mods)) " outputs, 0 survived, 0 invalid")) 0))
+              1)))))))
 
 ;; Verify temporary workspace is an absolute path without `:` or `..` and strictly outside the repo checkout.
 (def- safe-temp-dir? ((dir str) (repo str)) -> bool

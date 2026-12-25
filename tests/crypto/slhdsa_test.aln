@@ -194,6 +194,48 @@
                            (not (is-err (slh/slhdsa-expand-sk p sk-bytes))))
                       (cat tag " roundtrip & mutations"))))))))))))
 
+;; Check all 8 PreHash strengths and all 96 (ParamSet x PreHash) >= 8n-bit guard results exhaustively.
+(def- check-prehash-row ((p h/ParamSet) (min-bits i64) (phs (list h/PreHash)) (bits (list i64))
+                         (checked i64) (accepted i64) (rejected i64) (ok bool))
+    -> (values i64 i64 i64 bool)
+  (if (null phs)
+    (values checked accepted rejected ok)
+    (let* ((ph (car phs))
+           (exp-bits (car bits))
+           (got-bits (h/slh-prehash-bits ph))
+           (exp-ok (fx>= exp-bits min-bits))
+           (got-ok (h/slh-prehash-ok p ph))
+           (row-ok (and ok (fx= got-bits exp-bits) (equal got-ok exp-ok))))
+      (check-prehash-row p min-bits (cdr phs) (cdr bits)
+        (fx+ checked 1)
+        (if got-ok (fx+ accepted 1) accepted)
+        (if got-ok rejected (fx+ rejected 1))
+        row-ok))))
+
+;; Walk all 12 standardized FIPS 205 parameter sets against all 8 approved pre-hash algorithms.
+(def- check-prehash-matrix ((ps (list h/ParamSet)) (mins (list i64)) (phs (list h/PreHash)) (bits (list i64))
+                            (checked i64) (accepted i64) (rejected i64) (ok bool))
+    -> (values i64 i64 i64 bool)
+  (if (null ps)
+    (values checked accepted rejected ok)
+    (bind ((c i64) (a i64) (r i64) (row-ok bool))
+      (check-prehash-row (car ps) (car mins) phs bits checked accepted rejected ok)
+      (check-prehash-matrix (cdr ps) (cdr mins) phs bits c a r row-ok))))
+
+;; Exhaustively verify all 8 slh-prehash-bits mappings and all 96 (ParamSet x PreHash) guard outcomes (64 ok / 32 reject).
+(def- test-prehash-matrix-96 () -> i64 !io
+  (let ((ps (list (h/SlhSha2_128s) (h/SlhSha2_128f) (h/SlhSha2_192s) (h/SlhSha2_192f)
+                  (h/SlhSha2_256s) (h/SlhSha2_256f) (h/SlhShake_128s) (h/SlhShake_128f)
+                  (h/SlhShake_192s) (h/SlhShake_192f) (h/SlhShake_256s) (h/SlhShake_256f)))
+        (mins (list 128 128 192 192 256 256 128 128 192 192 256 256))
+        (phs (list (h/PhSha256) (h/PhSha384) (h/PhSha512) (h/PhSha3_256)
+                   (h/PhSha3_384) (h/PhSha3_512) (h/PhShake128_256) (h/PhShake256_512)))
+        (bits (list 128 192 256 128 192 256 128 256)))
+    (bind ((checked i64) (accepted i64) (rejected i64) (ok bool))
+      (check-prehash-matrix ps mins phs bits 0 0 0 t)
+      (chk (and ok (fx= checked 96) (fx= accepted 64) (fx= rejected 32))
+           "Pre-Hash exhaustive 96-pair matrix (12x8: 64 accepted, 32 rejected, 8/8 strengths)"))))
+
 ;; Test Pre-Hash strength enforcement (>= 8n bits), Pure/PreHash disjointness, and internal allow-weak.
 (def- test-prehash-and-strength () -> i64 !io
   (let* ((p128 (slh/SlhShake_128f))
@@ -449,7 +491,7 @@
          (f8 (test-roundtrip (slh/SlhShake_192f) "SLH-DSA-SHAKE-192f"))
          (f9 (test-roundtrip (slh/SlhShake_256f) "SLH-DSA-SHAKE-256f"))
          (f10 (test-roundtrip (slh/SlhSha2_128s) "SLH-DSA-SHA2-128s"))
-         (f11 (test-prehash-and-strength))
+         (f11 (fx+ (test-prehash-matrix-96) (test-prehash-and-strength)))
          (f12 (test-safety-boundaries))
          (f13 (test-secret-wrapper))
          (f14 (test-standalone-kats))

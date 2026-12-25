@@ -2384,7 +2384,7 @@ Alien vs `1,451` OpenSSL and `1,448` Go, `1.00x`). See
   - SLH-DSA-SHAKE-128f (FIPS 205, 4-lane AVX2 Keccak): **677 ops/s** keygen (**1.38x** OpenSSL), **25.6 ops/s** sign (**1.22x** OpenSSL), **433 ops/s** verify (**1.26x** OpenSSL)
 - **Audit scope & internal verification:**
   - Not externally audited or FIPS 140-3 validated ([`docs/cryptography.md`](cryptography.md), [`docs/designs/crypto/crypto-audit-scope.md`](designs/crypto/crypto-audit-scope.md)).
-  - Internally verified with **33** Lean 4.36.0 proof files (**1,803** public theorems, including **1,409** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `864` `--ct-leaf` suite checks (`608` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `96` unit tests in `alien-ir-verify --selftest`), `3,926` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 / reference-oracle differential parity (`make verify-crypto`, strict PASS).
+  - Internally verified with **35** Lean 4.36.0 proof files (**1,830** public theorems, including **1,434** in `bench/verify/crypto/`, with `0 sorry` (zero skipped proof steps inside Lean), `#print axioms` audited), `864` `--ct-leaf` suite checks (`608` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`, plus `96` unit tests in `alien-ir-verify --selftest`), `3,926` CT-taint checks, `SecretSlot` non-moving key storage, and OpenSSL 3.5.9 / reference-oracle differential parity (`make verify-crypto`, strict PASS).
 
 #### Mobile Media Codecs (`png`, `webp_lossless` vs libpng 1.6.59, Wuffs & libwebp 1.6.0)
 

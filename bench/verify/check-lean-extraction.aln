@@ -122,6 +122,12 @@
       "bench/verify/crypto/NoiseExtracted.lean"
       (list "bench/verify/crypto/check-noise-extraction.aln" "lib/noise.aln")
       (list "bench/verify/crypto/NoiseExtractedProof.lean")
+      "make crypto-extract")
+    (rv-entry "crypto-slhdsa" "SlhDsaExtracted"
+      "bench/verify/crypto/SlhDsaExtracted.lean"
+      (list "bench/verify/crypto/check-slhdsa-extraction.aln"
+            "lib/crypto_slhdsa_hash.aln" "lib/crypto_slhdsa.aln" "lib/crypto_slhdsa_internal.aln")
+      (list "bench/verify/crypto/SlhDsaExtractedProof.lean")
       "make crypto-extract")))
 
 ;; Compression, math, SwissTable, and checked wire-protocol extraction checks.
