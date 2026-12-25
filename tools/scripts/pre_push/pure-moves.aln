@@ -6,7 +6,7 @@
 ;;; Usage: tools/scripts/pre_push/pure-moves.aln (--staged | --base REV --head REV) --paths FILE | --self-test
 ;;; FILE holds NUL-terminated records. "g" + path names a deleted file that the format check did not cover, so moving it
 ;;; excuses nothing. "c" + path names a file that the check covers now. No other added file is excused or uses up a deleted
-;;; one. A list that cannot be read or is cut short is an error.
+;;; one. A list that cannot be read, is cut inside a record, or has an empty record or path is an error.
 ;;; Prints each excused path followed by a NUL byte, then a [PASS] line. The caller ignores output without that line.
 (import sh :as sh)
 (import str :as s)
@@ -35,11 +35,21 @@
 (def- nul-join ((xs (list str)) (sb !strbuf)) -> str
   (if (null xs) (strbuf-to-str sb) (nul-join (cdr xs) (strbuf-push-byte! (strbuf-push-str! sb (car xs)) 0))))
 
+;; Check that only a complete, well-formed path list is accepted.
+(def- list-ok-p ((hex str)) -> bool (at (parse-list (s/hex-to-bytes hex)) 0))
+(def- lists-ok-p () -> bool
+  ;; "ga b" and "cc"; then nothing, a cut last byte, an empty record first, between two others and last, a tag without a
+  ;; path first and last, and an unknown tag.
+  (let ((l (parse-list (s/hex-to-bytes "6761206200636300"))))
+    (and (at l 0) (has (at l 1) "a b") (has (at l 2) "c") (list-ok-p "636300")
+         (not (or (list-ok-p "") (list-ok-p "63630063") (list-ok-p "00636300") (list-ok-p "63630000636400") (list-ok-p "63630000") (list-ok-p "6300636300")
+                  (list-ok-p "6363006700") (list-ok-p "786300"))))))
+
 ;; Check the matching rule on small changes, where the format check covers every .aln file. Returns t when all hold.
 (def- added-aln ((cs (list any)) (m (map str bool))) -> (map str bool)
   (if (null cs) m (added-aln (cdr cs) (if (s/ends-with (at (car cs) 5) ".aln") (put m (at (car cs) 5) t) m))))
 (def- moves ((cs (list any))) -> (list str) (pure-moves cs (put (make-map) "src/gen.aln" t) (added-aln cs (make-map))))
-(def- run-self-test () -> bool (!fs-ro !try)
+(def- run-self-test () -> bool
   (let ((d (lambda ((o str) (p str)) -> any (vec "D" "100644" "000000" o "0" p))) (a (lambda ((o str) (p str)) -> any (vec "A" "000000" "100644" "0" o p))))
     (and (equal (moves (list (a "1" "n/x.aln") (d "1" "x.aln"))) (list "n/x.aln"))
          (null (moves (list (a "2" "n/x.aln") (d "1" "x.aln"))))
@@ -52,8 +62,7 @@
          (null (moves (list (a "1" "n/x.aln") (d "1" "src/gen.aln"))))
          (equal (moves (list (a "1" "n/x.aln") (d "1" "a/xa_air_rt_x64_tmpl_notes.aln"))) (list "n/x.aln"))
          (null (pure-moves (list (a "1" "n/x.aln") (d "1" "x.aln")) (make-map) (make-map)))
-         (not (at (read-paths "/nonexistent/paths") 0)) (not (at (parse-paths (list "c" "x") (make-map) (make-map)) 0))
-         (has (at (parse-paths (list "ga b" "cc") (make-map) (make-map)) 1) "a b") (has (at (parse-paths (list "ga b" "cc") (make-map) (make-map)) 2) "c")
+         (lists-ok-p)
          (equal (nul-join (list "a b" "c") (strbuf-new 8)) (s/hex-to-bytes "612062006300")))))
 
 ;; Read the path list into #(ok generated checked).
@@ -62,19 +71,20 @@
     (vec t g c)
     (let* ((r (car recs)) (p (sub r 1 (len r))))
       (cond
+        ((equal p "") (vec nil g c))
         ((s/starts-with r "g") (parse-paths (cdr recs) (put g p t) c))
         ((s/starts-with r "c") (parse-paths (cdr recs) g (put c p t)))
         (t (vec nil g c))))))
-(def- read-paths ((file str)) -> (vec any) (!fs-ro !try)
-  (let ((txt (sh/read-file-or file "")))
-    (if (and (fx> (len txt) 0) (fx= (at txt (fx- (len txt) 1)) 0)) (parse-paths (gc/split-nul txt) (make-map) (make-map)) (vec nil nil nil))))
+(def- parse-list ((txt str)) -> (vec any)
+  (let ((nul (s/hex-to-bytes "00")))
+    (if (and (s/ends-with txt nul) (not (s/contains (cat nul txt) (cat nul nul)))) (parse-paths (gc/split-nul txt) (make-map) (make-map)) (vec nil nil nil))))
 
 ;; Print one failure and return the exit code.
 (def- fail ((msg str)) -> i64 !io (progn (print-err (cat "[FAIL] pure-moves: " msg)) 1))
 
 ;; Compare `from` with `to` ("" for the index) and print the excused paths.
 (def- run-moves ((from str) (to str) (staged bool) (file str)) -> i64 (!io !fs-ro !exec !try)
-  (let ((l (read-paths file)) (a (gc/resolve-commit from)) (b (if staged "" (gc/resolve-commit to))))
+  (let ((l (parse-list (sh/read-file-or file ""))) (a (gc/resolve-commit from)) (b (if staged "" (gc/resolve-commit to))))
     (cond
       ((not (at l 0)) (fail "cannot read the path list"))
       ((or (equal a "") (and (not staged) (equal b ""))) (fail "cannot resolve the commits"))

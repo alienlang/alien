@@ -2157,7 +2157,7 @@
                "sandbox order/fuel/memory metering+100k keys+per-process random hash seed OK")))))
 
 ;;; ============================================================================
-;;; Section 14b: Regression corpus (tests/regress/*.aln + NAME.expected)
+;;; Section 14b: Regression corpus (tests/regress/**/NAME.aln, found recursively, each with NAME.expected beside it)
 ;;;   First line of NAME.aln:  ;; regress: modes=o1,o2,gc64k,eval   (any subset)
 ;;;   (`notc` reruns a value case with --no-typecheck at x86-64 and AArch64 -O1/-O2; see xat-rg-exec-notc)
 ;;;   NAME.expected: exact first output line of `bin --call main`, or
