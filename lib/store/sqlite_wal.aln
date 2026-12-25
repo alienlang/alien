@@ -44,10 +44,12 @@
                 (,loop ,s (fx+ ,p 8) ,end (fxand a# 4294967295) (fxand b# 4294967295))))))
 
   ;; Native little-endian checksum words.
+  ;; @opt-hot
   (def- checksum-le ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
     (checksum-run s p end s0 s1 bytes-u32-at checksum-le))
 
   ;; Byte-swapped big-endian checksum words.
+  ;; @opt-hot
   (def- checksum-be ((s str) (p i64) (end i64) (s0 i64) (s1 i64)) -> (values i64 i64)
     (checksum-run s p end s0 s1 bytes-u32be-at checksum-be))
 
@@ -58,6 +60,7 @@
   ;; Walks frames from index i with the running checksum (s0, s1); last is the index after the newest
   ;; commit frame and pages the database size it recorded. Stops at the first frame that is truncated,
   ;; has page number 0, foreign salts or a checksum mismatch, or at the frame limit.
+  ;; @opt-hot
   (def- frames-loop ((s str) (ps i64) (salt1 i64) (salt2 i64) (big bool) (i i64) (maxf i64)
                      (s0 i64) (s1 i64) (last i64) (pages i64) (total i64)) -> WalInfo
     (let* ((o (frame-offset ps i)) (data (fx+ o 24)) (end (fx+ data ps)))
@@ -102,6 +105,7 @@
 
   ;; Records frames i..n-1 at or below dense into the dense map (later frames win); pages beyond npages are
   ;; ignored.
+  ;; @opt-hot
   (def- dense-loop ((s str) (ps i64) (i i64) (n i64) (npages i64) (dense i64) (fr !i64-vec)) -> i64-vec
     (if (fx>= i n) fr
       (let* ((o (frame-offset ps i)) (pgno (h/be32 s o)))
@@ -119,6 +123,7 @@
               (t (sparse-loop s ps (fx+ i 1) n npages dense (put m pgno k) (i64-vec-set offs k (fx+ o 24)) (fx+ k 1)))))))
 
   ;; Largest page number among frames 0..n-1 that is at most npages.
+  ;; @opt-hot
   (def- max-page ((s str) (ps i64) (i i64) (n i64) (npages i64) (acc i64)) -> i64
     (if (fx>= i n) acc
       (let ((pgno (h/be32 s (frame-offset ps i))))

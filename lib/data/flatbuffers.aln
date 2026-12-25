@@ -315,10 +315,12 @@
   (def string-obj ((s str)) -> Fb (FbString s))
 
   ;; Appends 64-bit integers directly into sb.
+  ;; @opt-hot
   (def- push-i64s! ((xs (list int)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (push-i64s! (cdr xs) (strbuf-push-u64! sb (car xs)))))
 
   ;; Appends 32-bit integers directly into sb.
+  ;; @opt-hot
   (def- push-i32s! ((xs (list int)) (sb !strbuf)) -> str
     (if (null xs) (strbuf-to-str sb) (push-i32s! (cdr xs) (strbuf-push-u32! sb (car xs)))))
 
@@ -341,13 +343,14 @@
   (struct Out (chunks (list str)) (size i64) (cap i64) (err str))
 
   ;; Appends n zero bytes directly into sb.
+  ;; @opt-hot
   (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
     (cond ((fx<= n 0) sb)
           ((fx>= n 8) (push-zeros! (strbuf-push-u64! sb 0) (fx- n 8)))
           (t (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1)))))
 
   ;; Padding that makes (size + extra) a multiple of align (a power of two).
-  (def- pad-for ((size i64) (extra i64) (align i64)) -> i64 (fxand (fx- 0 (fx+ size extra)) (fx- align 1)))
+  (def- pad-for ((extra i64) (size i64) (align i64)) -> i64 (fxand (fx- 0 (fx+ size extra)) (fx- align 1)))
 
   ;; True for the alignments the builder lays out (1, 2, 4 and 8 bytes).
   (def- align-ok? ((a i64)) -> bool (or (fx= a 1) (fx= a 2) (fx= a 4) (fx= a 8)))
@@ -366,6 +369,7 @@
     (fail o (if (fx< (out-cap o) 67108864) "fb: buffer exceeds the size limit" "fb: buffer exceeds the 64 MiB string limit")))
 
   ;; Appends uoffset words for placed targets directly into sb.
+  ;; @opt-hot
   (def- push-ref-words! ((ps (list i64)) (at-pos i64) (sb !strbuf)) -> !strbuf
     (if (null ps) sb (push-ref-words! (cdr ps) (fx- at-pos 4) (strbuf-push-u32! sb (fx- at-pos (car ps))))))
 
@@ -376,7 +380,7 @@
       ((fx> (len s) 67108859) (cons (fail o "fb: string exceeds the 64 MiB string limit") (out-size o)))
       (t (let* ((slen (len s))
                 (raw (fx+ slen 5))
-                (pad (pad-for (out-size o) raw 4))
+                (pad (pad-for raw (out-size o) 4))
                 (tot (fx+ raw pad)))
            (if (fx> tot (fx- (out-cap o) (out-size o)))
              (cons (fail-cap o) (out-size o))
@@ -386,14 +390,14 @@
                (cons (make-out (cons chunk (out-chunks o)) nsz (out-cap o) "") nsz)))))))
 
   ;; Places a raw scalar/struct vector with its 4-byte count prefix and element alignment.
-  (def- place-vec ((o Out) (width i64) (align i64) (count i64) (bytes str)) -> (pair Out i64)
+  (def- place-vec ((width i64) (align i64) (count i64) (o Out) (bytes str)) -> (pair Out i64)
     (cond
       ((not (equal (out-err o) "")) (cons o (out-size o)))
       ((not (vec-ok? width align count bytes))
        (cons (fail o "fb: invalid vector alignment, width, count or byte length") (out-size o)))
       (t (let* ((blen (len bytes))
                 (balign (if (fx< align 4) 4 align))
-                (pad (pad-for (out-size o) blen balign))
+                (pad (pad-for blen (out-size o) balign))
                 (tot (fx+ (fx+ 4 blen) pad)))
            (if (fx> tot (fx- (out-cap o) (out-size o)))
              (cons (fail-cap o) (out-size o))
@@ -429,7 +433,7 @@
         ((PWGo x)
          (match x
            ((FbString s) (let ((p (place-string o s))) (place-loop (car p) (PWRet (cdr p)) stk)))
-           ((FbVec width align count bytes) (let ((p (place-vec o width align count bytes))) (place-loop (car p) (PWRet (cdr p)) stk)))
+           ((FbVec width align count bytes) (let ((p (place-vec width align count o bytes))) (place-loop (car p) (PWRet (cdr p)) stk)))
            ((FbRefs items) (place-loop o (PWRefs (reverse items) nil) stk))
            ((FbTable slots) (place-loop o (PWBucket slots nil nil nil nil nil nil -1) stk))))
         ((PWRefs xs acc)
@@ -438,7 +442,7 @@
            (place-loop o (PWGo (car xs)) (cons (KRefs (cdr xs) acc) stk))))
         ((PWBucket ss a8 a4 a2 a1 ba bi mx)
          (if (null ss)
-           (let ((p (finish-table o a8 a4 a2 a1 ba bi mx))) (place-loop (car p) (PWRet (cdr p)) stk))
+           (let ((p (finish-table a8 mx a2 ba bi a1 a4 o))) (place-loop (car p) (PWRet (cdr p)) stk))
            (match (car ss)
              ((Ref id x)
               (let ((bad (or bi (fx< id 0) (fx>= id 1024)))
@@ -473,7 +477,7 @@
         ((not (equal (out-err o) "")) (cons o (out-size o)))
         ((fx> n 16777215) (cons (fail o "fb: reference vector exceeds the 64 MiB string limit") (out-size o)))
         (t (let* ((body-len (fxshl n 2))
-                  (pad (pad-for (out-size o) body-len 4))
+                  (pad (pad-for body-len (out-size o) 4))
                   (tot (fx+ (fx+ 4 body-len) pad)))
              (if (fx> tot (fx- (out-cap o) (out-size o)))
                (cons (fail-cap o) (out-size o))
@@ -490,14 +494,15 @@
   (struct Laid (off i64) (bytes str) (target i64))
 
   ;; Assigns aligned offsets across buckets 8->4->2->1, detecting duplicates via affine vtoff, then emits the table.
-  (def- layout-buckets ((xs (list PlacedSlot)) (align i64) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
-                        (a1 (list PlacedSlot)) (cur i64) (acc (list Laid)) (vtoff !i32-vec)
-                        (o Out) (n i64) (talign i64)) -> (pair Out i64)
+  ;; vtoff precedes acc, so each lane is written in place before the field record is allocated.
+  ;; @opt-hot
+  (def- layout-buckets ((xs (list PlacedSlot)) (n i64) (cur i64) (vtoff !i32-vec) (talign i64) (a2 (list PlacedSlot))
+                        (acc (list Laid)) (align i64) (o Out) (a4 (list PlacedSlot)) (a1 (list PlacedSlot))) -> (pair Out i64)
     (if (null xs)
-      (cond ((fx= align 8) (layout-buckets a4 4 nil a2 a1 cur acc vtoff o n talign))
-            ((fx= align 4) (layout-buckets a2 2 nil nil a1 cur acc vtoff o n talign))
-            ((fx= align 2) (layout-buckets a1 1 nil nil nil cur acc vtoff o n talign))
-            (t (emit-table o cur acc vtoff n talign)))
+      (cond ((fx= align 8) (layout-buckets a4 n cur vtoff talign a2 acc 4 o nil a1))
+            ((fx= align 4) (layout-buckets a2 n cur vtoff talign nil acc 2 o nil a1))
+            ((fx= align 2) (layout-buckets a1 n cur vtoff talign nil acc 1 o nil nil))
+            (t (emit-table o vtoff cur talign n acc)))
       (let* ((ps (car xs))
              (id (placedslot-id ps))
              (off (fx+ cur (fxand (fx- 0 cur) (fx- align 1))))
@@ -508,16 +513,17 @@
                (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
               ((fx> end 65535)
                (cons (fail o "fb: invalid table layout") (out-size o)))
-              (t (layout-buckets (cdr xs) align a4 a2 a1 end
-                   (cons (make-laid off (placedslot-bytes ps) tgt) acc)
-                   (i32-vec-set vtoff id off) o n talign))))))
+              (t (layout-buckets (cdr xs) n end (i32-vec-set vtoff id off) talign a2
+                   (cons (make-laid off (placedslot-bytes ps) tgt) acc) align o a4 a1))))))
 
   ;; Appends vtable slot offsets vtoff[i..n) as little-endian u16 words into sb.
-  (def- push-vt! ((vtoff &i32-vec) (i i64) (n i64) (sb !strbuf)) -> !strbuf
-    (if (fx>= i n) sb (push-vt! vtoff (fx+ i 1) n (strbuf-push-u16! sb (i32-vec-ref vtoff i)))))
+  ;; @opt-hot
+  (def- push-vt! ((vtoff &i32-vec) (n i64) (i i64) (sb !strbuf)) -> !strbuf
+    (if (fx>= i n) sb (push-vt! vtoff n (fx+ i 1) (strbuf-push-u16! sb (i32-vec-ref vtoff i)))))
 
   ;; Appends inline table fields (after the 4-byte soffset) and inter-field alignment gaps into sb.
-  (def- push-fields! ((ls (list Laid)) (cur i64) (tpos i64) (sb !strbuf)) -> !strbuf
+  ;; @opt-hot
+  (def- push-fields! ((tpos i64) (cur i64) (sb !strbuf) (ls (list Laid))) -> !strbuf
     (if (null ls) sb
       (let* ((l (car ls))
              (off (laid-off l))
@@ -526,37 +532,38 @@
              (tgt (laid-target l)))
         (if (fx< tgt 0)
           (let ((b (laid-bytes l)))
-            (push-fields! (cdr ls) (fx+ off (len b)) tpos (strbuf-push-str! sb1 b)))
-          (push-fields! (cdr ls) (fx+ off 4) tpos (strbuf-push-u32! sb1 (fx- (fx- tpos off) tgt)))))))
+            (push-fields! tpos (fx+ off (len b)) (strbuf-push-str! sb1 b) (cdr ls)))
+          (push-fields! tpos (fx+ off 4) (strbuf-push-u32! sb1 (fx- (fx- tpos off) tgt)) (cdr ls))))))
 
   ;; Writes [vtable][soffset][fields][pad] into one exact-sized chunk after layout succeeds.
-  (def- emit-table ((o Out) (tlen i64) (ls (list Laid)) (vtoff &i32-vec) (n i64) (talign i64)) -> (pair Out i64)
+  ;; @opt-hot
+  (def- emit-table ((o Out) (vtoff &i32-vec) (tlen i64) (talign i64) (n i64) (ls (list Laid))) -> (pair Out i64)
     (if (fx> tlen 65535)
       (cons (fail o "fb: invalid table layout") (out-size o))
       (let* ((vtlen (fx+ 4 (fxshl n 1)))
-             (pad (pad-for (out-size o) tlen talign))
+             (pad (pad-for tlen (out-size o) talign))
              (tot (fx+ (fx+ vtlen tlen) pad)))
         (if (fx> tot (fx- (out-cap o) (out-size o)))
           (cons (fail-cap o) (out-size o))
           (let* ((tpos (fx+ (out-size o) (fx+ pad tlen)))
                  ((sb0 !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-new tot) vtlen) tlen))
-                 ((sb1 !strbuf) (strbuf-push-u32! (push-vt! vtoff 0 n sb0) vtlen))
-                 ((sb2 !strbuf) (push-fields! (reverse ls) 4 tpos sb1))
+                 ((sb1 !strbuf) (strbuf-push-u32! (push-vt! vtoff n 0 sb0) vtlen))
+                 ((sb2 !strbuf) (push-fields! tpos 4 sb1 (reverse ls)))
                  (chunk (strbuf-to-str (push-zeros! sb2 pad))))
             (cons (make-out (cons chunk (out-chunks o)) (fx+ (out-size o) tot) (out-cap o) "") tpos))))))
 
   ;; Validates bucketed slots and lays out the table inline data and vtable.
-  (def- finish-table ((o Out) (a8 (list PlacedSlot)) (a4 (list PlacedSlot)) (a2 (list PlacedSlot))
-                      (a1 (list PlacedSlot)) (bad-align bool) (bad-id bool) (max-id i64)) -> (pair Out i64)
+  (def- finish-table ((a8 (list PlacedSlot)) (max-id i64) (a2 (list PlacedSlot)) (bad-align bool) (bad-id bool)
+                      (a1 (list PlacedSlot)) (a4 (list PlacedSlot)) (o Out)) -> (pair Out i64)
     (cond ((not (equal (out-err o) "")) (cons o (out-size o)))
           (bad-align (cons (fail o "fb: field alignment must be 1, 2, 4 or 8") (out-size o)))
           (bad-id (cons (fail o "fb: duplicate or invalid slot id") (out-size o)))
           (t (let* ((n (if (fx< max-id 0) 0 (fx+ max-id 1)))
                     (talign (if (pairp a8) 8 4)))
-               (layout-buckets (reverse a8) 8 (reverse a4)
-                 (reverse a2) (reverse a1) 4 nil (i32-vec-make n 0) o n talign)))))
+               (layout-buckets (reverse a8) n 4 (i32-vec-make n 0) talign (reverse a2) nil 8 o (reverse a4) (reverse a1))))))
 
   ;; Appends all chunks in order into sb.
+  ;; @opt-hot
   (def- push-chunks! ((cs (list str)) (sb !strbuf)) -> str
     (if (null cs) (strbuf-to-str sb) (push-chunks! (cdr cs) (strbuf-push-str! sb (car cs)))))
 
@@ -568,7 +575,7 @@
        (let* ((cap (if (fx< limit 67108864) limit 67108864))
               (p (place (make-out nil 0 (if (fx< cap 0) 0 cap) "") root-obj))
               (o (car p))
-              (pad (pad-for (out-size o) 4 8))
+              (pad (pad-for 4 (out-size o) 8))
               (total (fx+ (out-size o) (fx+ pad 4))))
          (cond ((not (equal (out-err o) "")) (r/Err (out-err o)))
                ((fx> total cap) (r/Err "fb: buffer exceeds the size limit"))

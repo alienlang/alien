@@ -3730,6 +3730,7 @@
     ;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
     (sec "regex" '((ra run-opt-fallback-dual "regex" "lib/regex.aln")
       (ra run-opt-fallback-dual "regex_dfa" "lib/regex_dfa.aln")
+      (ra run-opt-fallback-dual "regex_syntax (14 @opt-hot)" "lib/regex_syntax.aln")
       (r run-marker-check "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "x86-64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf" "--opt-notes-fn"
           "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_dfa.aln") nil nil)
@@ -4121,7 +4122,8 @@
     ;; Section protobuf: zero-caps compile check of protobuf, its pure and conformance suites in every mode and on
     ;; AArch64, the depth, length-prefix, packed-element and exact 64 MiB cap bomb timings, the length-delimited encode DoS
     ;; timings and the per-case peak live heap bound.
-    (sec "protobuf" '((rat run-pdf-compiles ("data.protobuf"))
+    (sec "protobuf" '((ra run-opt-fallback-dual "data.protobuf (8 @opt-hot)" "lib/data/protobuf.aln")
+      (rat run-pdf-compiles ("data.protobuf"))
       (ra run-modes "protobuf --strict-types --caps none" "tests/stdlib/codec/protobuf_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "protobuf" "tests/stdlib/codec/protobuf_test.aln")
       (ra run-modes "protobuf_bomb depth/length/size bombs --strict-types --caps io" "tests/stdlib/codec/protobuf_bomb_time.aln"
@@ -4393,9 +4395,9 @@
       (rat run-pure-a64 "image" "tests/stdlib/media/image_test.aln")
       (ra run-modes "image_scale resize, normalize, and PNM scale gate" "tests/stdlib/media/image_scale_test.aln"
         ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))
-    ;; Section sqlite: zero-caps strict compile, the fixture suite in every mode and on AArch64, the bit-exact C SQLite
-    ;; oracle, the fuzz, bomb and head-to-head scale gates, and sqlite_checked.
-    (sec "sqlite" '((rat run-pdf-compiles ("store.sqlite"))
+    ;; SQLite: WAL hot loops, strict fixtures, C oracle, fuzz, bomb and scale checks, and sqlite_checked.
+    (sec "sqlite" '((ra run-opt-fallback-dual "store.sqlite_wal (5 @opt-hot)" "lib/store/sqlite_wal.aln")
+      (rat run-pdf-compiles ("store.sqlite"))
       (rat run-sqlite-modes "sqlite --strict-types --caps none" "tests/stdlib/data/sqlite_test.aln" ("--caps" "none") "main" "ALL_TESTS_PASSED" all)
       (rat run-sqlite-a64) (rat run-sqlite-oracle)
       (rat run-sqlite-modes "sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/stdlib/data/sqlite_scale_test.aln" nil "main" "SQLITE_SCALE_OK"
@@ -4412,8 +4414,8 @@
       (ra run-modes "git_scale bombs/cycles/deep-chains and scale gates" "tests/stdlib/net/git_scale_test.aln" ("--strict-types" "--caps" "io")
         "GIT_SCALE_OK" (o1 o2))
       (ra run-git-oracle-modes all)))
-    ;; Section flatbuffers: zero-caps compile check of flatbuffers, then its suite in every mode and on AArch64.
-    (sec "flatbuffers" '((rat run-pdf-compiles ("data.flatbuffers"))
+    ;; FlatBuffers: dual-target hot loops, strict compile and all suite modes.
+    (sec "flatbuffers" '((ra run-opt-fallback-dual "data.flatbuffers (9 @opt-hot)" "lib/data/flatbuffers.aln") (rat run-pdf-compiles ("data.flatbuffers"))
       (ra run-modes "flatbuffers --strict-types --caps none" "tests/stdlib/codec/flatbuffers_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "flatbuffers" "tests/stdlib/codec/flatbuffers_test.aln")))
     ;; Section arrow: zero-caps compile checks, the fixture/API and hostile suites in every mode and on AArch64, the
@@ -5038,6 +5040,7 @@
     ;; mode and on AArch64.
     (sec "vector" '((ra run-opt-fallback-dual "db.vector" "lib/db/vector.aln")
       (ra run-opt-fallback-dual "db.vector_1m (17 @opt-hot)" "lib/db/vector_1m.aln")
+      (ra run-opt-fallback-dual "db.vector_quant (17 @opt-hot)" "lib/db/vector_quant.aln")
       (ra run-opt-fallback-dual "db.aql (11 @opt-hot)" "lib/db/aql.aln")
       (ra run-modes-call "db.vector suite --strict-types --caps none" "tests/db/vector_test.aln" strict "suite" nil "VECTOR_SUITE_OK" all)
       (ra run-modes "db.vector SIMD builtin trap checks" "tests/db/vector_oob_test.aln" ("--strict-types" "--caps" "io,try")
