@@ -9,10 +9,10 @@ const CORE_EXPORTS = [
   "memory", "alien_lib_init", "alien_wasm_alloc", "alien_wasm_free",
   "studio_biquad_admissible", "studio_peaking_coeffs", "studio_eq_bank", "studio_fft256",
   "studio_build_wavetable", "studio_build_convolver", "studio_build_hrtf",
-  "studio_compute_rms", "studio_compute_db_red", "studio_synth_demo_pcm",
+  "studio_compute_rms", "studio_compute_db_red", "studio_synth_demo_pcm", "studio_control_plan", "studio_meter_frame",
 ];
 const coreUrl = new URL("./studio_core.wasm", import.meta.url);
-let coreEx = null, corePromise = null, coreLoadErr = null, meterPtr = 0, meterCap = 0, manifestPromise = null;
+let coreEx = null, corePromise = null, coreLoadErr = null, meterPtr = 0, meterCap = 0, planPtr = 0, manifestPromise = null;
 
 function validateAndInitCore(inst) {
   const ex = inst?.exports;
@@ -22,7 +22,7 @@ function validateAndInitCore(inst) {
     }
   }
   ex.alien_lib_init();
-  coreEx = ex; coreLoadErr = null; meterPtr = 0; meterCap = 0;
+  coreEx = ex; coreLoadErr = null; meterPtr = 0; meterCap = 0; planPtr = 0;
   return ex;
 }
 
@@ -48,7 +48,7 @@ export async function ensureStudioCore(opts = {}) {
 }
 
 /** Reset cached core instance (for unit tests exercising 404, corrupt binary, and missing-export recovery). */
-export function resetStudioCoreForTest() { coreEx = null; corePromise = null; coreLoadErr = null; meterPtr = 0; meterCap = 0; }
+export function resetStudioCoreForTest() { coreEx = null; corePromise = null; coreLoadErr = null; meterPtr = 0; meterCap = 0; planPtr = 0; }
 export function resetManifestForTest() { state.manifest = null; manifestPromise = null; }
 export const getStudioCoreMemoryBytes = () => (coreEx?.memory?.buffer?.byteLength ?? 0);
 let coreAllocCalls = 0; export const getStudioCoreAllocCount = () => coreAllocCalls;
@@ -98,11 +98,35 @@ export const STUDIO_MODULE_KEYS = Object.freeze([
   "wt_synth", "granular", "zdf_ladder", "tape_sat", "shimmer_delay",
 ]);
 
-const NOTES = [[60,"C4"],[61,"C#4",1],[62,"D4"],[63,"D#4",1],[64,"E4"],[65,"F4"],[66,"F#4",1],[67,"G4"],[68,"G#4",1],[69,"A4"],[70,"A#4",1],[71,"B4"],[72,"C5"],[74,"D5"]];
-const EQ_BANDS = ["60Hz", "170Hz", "350Hz", "1kHz", "2.5kHz", "5kHz", "10kHz", "14kHz"];
-const EQ_FREQS = [60, 170, 350, 1000, 2500, 5000, 10000, 14000];
-const ARP_PATTERN = [60, 64, 67, 71, 72, 67, 64, 62];
 const PROCESSOR_NAME = "adsp-audio-worklet";
+
+// Index order is the `studio_control_plan` ABI (studio_core_wasm.aln): control group and ramp target ids.
+const CONTROL_GROUPS = ["synth", "chorus", "pitch", "hrtf", "mbcomp", "reverb", "convmix", "ns", "ladder", "tape", "gran", "shimmer", "wt", "voice", "note"];
+const RAMP_NODES = ["hrtfDry", "hrtfWet", "mbDry", "mbWet", "rvbWet", "convWet", "ladderDry", "ladderWet", "tapeDry", "tapeWet", "granDry", "granWet", "shimWet", "voiceBus", "farGain", "voiceMonGain", "neuralNsMon"];
+
+// Run `call(ex, ptr)` on a persistent 512-byte scratch span and read `count(rc)` f64s back.
+function withPlanBuf(name, call, count) {
+  const ex = reqCore();
+  if (!planPtr) {
+    coreAllocCalls++;
+    const p = ex.alien_wasm_alloc(512);
+    if (!p || p <= 0 || p + 512 > ex.memory.buffer.byteLength) { if (p > 0) ex.alien_wasm_free(p, 512); throw new Error("studio_core plan alloc failed"); }
+    planPtr = p;
+  }
+  const rc = chkRc(name, call(ex, planPtr)), n = count(rc);
+  if (!Number.isSafeInteger(n) || n < 0 || n * 8 > 512) throw new Error(`${name} invalid count ${n}`);
+  return Array.from(new Float64Array(ex.memory.buffer, planPtr, n));
+}
+
+/** Records `[kind, target, id, value]` for one control group (kind 0 = worklet param, 1 = gain ramp). */
+export function controlPlan(group, a = 0, b = 0, c = 0, flags = 0, sr = 48000) {
+  const f = withPlanBuf("studio_control_plan", (ex, p) => ex.studio_control_plan(BigInt(CONTROL_GROUPS.indexOf(group)), a, b, c, BigInt(flags), sr, p, 512n), (n) => n * 4);
+  return Array.from({ length: f.length / 4 }, (_, i) => f.slice(i * 4, i * 4 + 4));
+}
+
+/** Voice Lab meter values `[rnnPct, w7Pct, erlePct, nsPct, erleDb, nsDb]` (see `studio_meter_frame`). */
+export const meterFrame = (flags, rnn, w7, pre, post, denoised) =>
+  withPlanBuf("studio_meter_frame", (ex, p) => ex.studio_meter_frame(BigInt(flags), rnn, w7, pre, post, denoised, p, 48n), () => 6);
 
 /** Build 8x256 band-limited morphing wavetable atlas via `studio_core.wasm`. */
 export function buildWavetableAtlas() {
@@ -340,24 +364,28 @@ export function createIrController({ isRunning, swapFn, onHighlight, onStatus, i
 }
 
 // ---- Thin Browser DOM / WebAudio / Canvas / Worker Shell ----
+// Keyboard, EQ, sequencer, bindings (`data-*`) and the audio routing table live in studio_html.aln; parameter,
+// routing and metering math lives in studio_core_wasm.aln.
 const state = {
   manifest: null, ctx: null, starting: false, running: false, variant: "unshared", artifactsCache: {}, handles: {}, nodes: {},
-  bypass: { eq: false, chorus: true, pitch: true, hrtf: true, mbcomp: false, fx: false, ladder: true, tape: true, gran: true, shimmer: true },
   activeSource: "synth64", neuralNsOn: true,
-  seqSteps: [1,0,0,1,0,0,1,0,1,0,1,0,0,1,0,1], seqNotes: [60,64,67,71,72,67,64,60,62,65,69,72,74,71,67,64],
   seqTimer: null, seqPos: 0, worker: null, workerReqId: 0, workerPending: new Map(), arpTimer: null, arpStep: 0,
   probeTimer: null, voiceTestActive: false, voiceMonitor: false, micActive: false, micStream: null, micSource: null,
-  eqGainsDb: new Float32Array(8), activeIr: "hall", elevDeg: 0, voiceOscs: null, irCtrl: null, swapHrtf: null,
+  eqGainsDb: new Float32Array(8), activeIr: "hall", elevDeg: 0, irCtrl: null, swapHrtf: null,
 };
+const SOURCES = ["synth64", "fm4_synth", "wt_synth"];
 
 const $ = (id) => (typeof document !== "undefined" ? document.getElementById(id) : null);
+const $$ = (sel) => [...document.querySelectorAll(sel)];
 const setStatus = (t) => { const el = $("status-pill"); if (el) el.textContent = t; };
 const fmtBytes = (n) => !Number.isFinite(n) ? "--" : n >= 1024 ? `${(n / 1024).toFixed(1)} KB` : `${n} B`;
 const fetchOk = async (u, bin) => { const r = await fetch(u); if (!r.ok) throw new Error(`HTTP ${r.status} for ${u}`); return bin ? new Uint8Array(await r.arrayBuffer()) : r.json(); };
 const checkRc = (lbl, rc) => { if (rc !== ADSP_OK) console.warn(`[studio] ${lbl} rc=${rc}`); };
 const ramp = (g, v) => { if (g && state.ctx) g.gain.setTargetAtTime(v, state.ctx.currentTime, 0.015); };
-const numEl = (id, d = 0) => Number($(id)?.value ?? d);
+const numEl = (id) => Number($(id)?.value);
 const txtEl = (id, s) => { if ($(id)) $(id).textContent = s; };
+// An effect is bypassed when its button is not `.active`; the two reverb sends share the FX button.
+const bypassed = (group) => { const b = $(`btn-bypass-${group === "reverb" || group === "convmix" ? "fx" : group}`); return Boolean(b) && !b.classList.contains("active"); };
 
 async function loadWorkletBundle(key, extra = {}) {
   let art = state.artifactsCache[key];
@@ -371,74 +399,37 @@ async function loadWorkletBundle(key, extra = {}) {
   return createAdspWorklet(state.ctx, art.manifest, { wasmShared: art.wasmShared, wasmUnshared: art.wasmUnshared }, { processorName: PROCESSOR_NAME, ...setup });
 }
 
-function triggerNote(midi, velocity) {
-  if (!state.ctx) return;
-  const dt = Math.min(0.45, Math.max(1e-5, (440 * Math.pow(2, (midi - 69) / 12)) / state.ctx.sampleRate));
-  const gate = velocity > 0 ? Math.min(1, velocity) : 0;
-  const send = (h, mod, lbl) => { if (h) { const v = ((midi % mod) + mod) % mod; checkRc(lbl, sendParamUpdates(h, [{ id: v, value: dt }, { id: mod + v, value: gate }])); } };
-  if (gate === 0) { send(state.handles.synth64, 64, "synth64"); send(state.handles.fm4_synth, 8, "fm4"); send(state.handles.wt_synth, 8, "wt"); return; }
-  if (state.activeSource === "fm4_synth") send(state.handles.fm4_synth, 8, "fm4");
-  else if (state.activeSource === "wt_synth") send(state.handles.wt_synth, 8, "wt");
-  else send(state.handles.synth64, 64, "synth64");
+function applyPlan(records) {
+  const sends = {};
+  for (const [kind, target, id, value] of records) {
+    if (kind) ramp(state.nodes[RAMP_NODES[target]], value);
+    else (sends[STUDIO_MODULE_KEYS[target]] ||= []).push({ id, value });
+  }
+  for (const [key, pairs] of Object.entries(sends)) if (state.handles[key]) checkRc(key, sendParamUpdates(state.handles[key], pairs));
 }
 
-function pushEqBand(i) { if (state.handles.biquad8 && state.ctx && coreEx) checkRc(`eq${i}`, sendBankBandUpdate(state.handles.biquad8, 0, i, peakingCoeffs(EQ_FREQS[i], state.ctx.sampleRate, state.bypass.eq ? 0 : state.eqGainsDb[i]))); }
-const pushAllEqBands = () => { for (let i = 0; i < 8; i++) pushEqBand(i); };
+function triggerNote(midi, velocity) {
+  if (state.ctx && coreEx) applyPlan(controlPlan("note", midi, velocity, 0, SOURCES.indexOf(state.activeSource), state.ctx.sampleRate));
+}
+const playNote = (midi, velocity, ms) => { triggerNote(midi, velocity); setTimeout(() => triggerNote(midi, 0), ms); };
 
-// Targeted per-module parameter dispatchers (avoid flooding unrelated rings on single-slider moves).
-const pushSynthParams = () => {
-  if (!state.handles.synth64 || !state.ctx) return;
-  const g = Math.min(1.5, Math.max(0.01, Math.tan((Math.PI * numEl("p-cutoff", 2400)) / state.ctx.sampleRate)));
-  const rel = Math.min(1, Math.max(1e-4, 1 / (numEl("p-release", 0.3) * state.ctx.sampleRate * 0.05)));
-  checkRc("synth64", sendParamUpdates(state.handles.synth64, [{ id: 128, value: g }, { id: 133, value: rel }]));
-};
-const pushChorusParams = () => {
-  const cRate = numEl("p-chorus-rate", 1), cDep = numEl("p-chorus-depth", 3), cMix = numEl("p-chorus-mix", 0.4);
-  txtEl("val-chorus-rate", cRate.toFixed(2)); txtEl("val-chorus-depth", cDep.toFixed(1)); txtEl("val-chorus-mix", String(Math.round(cMix * 100)));
-  if (state.handles.chorus) checkRc("chorus", sendParamUpdates(state.handles.chorus, [{ id: 0, value: cRate }, { id: 1, value: cDep }, { id: 4, value: state.bypass.chorus ? 0 : cMix }]));
-};
-const pushPitchParams = () => {
-  const pit = numEl("p-pitch", 1); txtEl("val-pitch", pit.toFixed(2));
-  if (state.handles.pitch_shift) checkRc("pitch", sendParamUpdates(state.handles.pitch_shift, [{ id: 0, value: state.bypass.pitch ? 1 : pit }]));
-};
-const pushHrtfParams = () => {
-  const az = numEl("p-az", 0); txtEl("val-az", String(az));
-  if (state.handles.binaural_hrtf) checkRc("hrtf", sendParamUpdates(state.handles.binaural_hrtf, [{ id: 0, value: ((Math.round((az + 180) / 15) % 24) + 24) % 24 }]));
-  const hOn = !state.bypass.hrtf && Boolean(state.handles.binaural_hrtf); ramp(state.nodes.hrtfDry, hOn ? 0 : 1); ramp(state.nodes.hrtfWet, hOn ? 1 : 0);
-};
-const pushMbCompParams = () => {
-  const drv = numEl("p-mbcomp", 0.3), thr = numEl("p-mbthr", 0.4), rat = 1 + drv * 7, mk = 1 + drv * 1.2;
-  txtEl("val-mbcomp", String(Math.round(drv * 100))); txtEl("val-mbthr", thr.toFixed(2));
-  if (state.handles.multiband_comp3) checkRc("mbcomp", sendParamUpdates(state.handles.multiband_comp3, [0, 5, 10].flatMap((b) => [{ id: b, value: thr }, { id: b + 1, value: rat }, { id: b + 4, value: mk }])));
-  const mOn = !state.bypass.mbcomp && Boolean(state.handles.multiband_comp3); ramp(state.nodes.mbDry, mOn ? 0 : 1); ramp(state.nodes.mbWet, mOn ? 1 : 0);
-};
-const pushReverbParams = () => {
-  const rWet = numEl("p-rvb-wet", 0.25);
-  if (state.handles.freeverb) checkRc("freeverb", sendParamUpdates(state.handles.freeverb, [{ id: 0, value: numEl("p-rvb-room", 0.7) }, { id: 1, value: numEl("p-rvb-damp", 0.3) }, { id: 2, value: rWet }, { id: 3, value: 0 }]));
-  ramp(state.nodes.rvbWet, state.bypass.fx ? 0 : rWet);
-};
-const pushConvMix = () => ramp(state.nodes.convWet, state.bypass.fx ? 0 : numEl("p-conv-wet", 0.2));
-const pushNsParams = () => { if (state.handles.ns_48k) checkRc("ns", sendParamUpdates(state.handles.ns_48k, [{ id: 0, value: $("t-ns")?.checked ? numEl("p-ns-level", 2) : 0 }])); };
-const pushLadderParams = () => {
-  const zc = numEl("p-zdf-cut", 1800), zr = numEl("p-zdf-res", 0.4); txtEl("val-zdf-cut", String(zc)); txtEl("val-zdf-res", zr.toFixed(2));
-  ramp(state.nodes.ladderDry, state.bypass.ladder ? 1 : 0); ramp(state.nodes.ladderWet, state.bypass.ladder ? 0 : 1);
-  if (state.handles.zdf_ladder) checkRc("zdf_ladder", sendParamUpdates(state.handles.zdf_ladder, [{ id: 0, value: zc }, { id: 1, value: zr }]));
-};
-const pushTapeParams = () => {
-  const td = numEl("p-tape-drv", 2); txtEl("val-tape-drv", td.toFixed(1));
-  ramp(state.nodes.tapeDry, state.bypass.tape ? 1 : 0); ramp(state.nodes.tapeWet, state.bypass.tape ? 0 : 1);
-  if (state.handles.tape_sat) checkRc("tape_sat", sendParamUpdates(state.handles.tape_sat, [{ id: 0, value: td }]));
-};
-const pushGranParams = () => {
-  const gm = state.bypass.gran ? 0 : numEl("p-gran-mix", 0.35); txtEl("val-gran-mix", String(Math.round(numEl("p-gran-mix", 0.35) * 100)));
-  ramp(state.nodes.granDry, 1 - gm * 0.5); ramp(state.nodes.granWet, gm);
-};
-const pushShimmerParams = () => {
-  const sw = state.bypass.shimmer ? 0 : numEl("p-shim-wet", 0.3); txtEl("val-shim-wet", String(Math.round(numEl("p-shim-wet", 0.3) * 100)));
-  ramp(state.nodes.shimWet, sw);
-};
-const pushWtParams = () => { if (state.handles.wt_synth && $("p-wt-morph")) checkRc("wt_synth", sendParamUpdates(state.handles.wt_synth, [{ id: 16, value: numEl("p-wt-morph", 0) }])); };
-const pushAllParams = () => { pushSynthParams(); pushChorusParams(); pushPitchParams(); pushHrtfParams(); pushMbCompParams(); pushReverbParams(); pushConvMix(); pushNsParams(); pushLadderParams(); pushTapeParams(); pushGranParams(); pushShimmerParams(); pushWtParams(); };
+const eqInputs = () => $$("#eq-sliders input");
+function pushEqBand(i) { if (state.handles.biquad8 && state.ctx && coreEx) checkRc(`eq${i}`, sendBankBandUpdate(state.handles.biquad8, 0, i, peakingCoeffs(Number(eqInputs()[i].dataset.freq), state.ctx.sampleRate, bypassed("eq") ? 0 : state.eqGainsDb[i]))); }
+
+// Targeted per-group dispatch (avoid flooding unrelated rings on single-slider moves).
+function push(group) {
+  if (group === "eq") { for (let i = 0; i < 8; i++) pushEqBand(i); return; }
+  const inputs = $$(`[data-group="${group}"]`);
+  for (const el of inputs) {
+    const { out, dec, scale } = el.dataset;
+    if (out) txtEl(out, scale ? String(Math.round(Number(el.value) * scale)) : dec ? Number(el.value).toFixed(dec) : el.value);
+  }
+  if (!state.ctx || !coreEx) return;
+  const [a, b, c] = inputs.map((el) => Number(el.type === "checkbox" ? el.checked : el.value));
+  const mod = group === "hrtf" ? "binaural_hrtf" : group === "mbcomp" ? "multiband_comp3" : null;
+  applyPlan(controlPlan(group, a, b, c, bypassed(group) || (mod && !state.handles[mod]) ? 1 : 0, state.ctx.sampleRate));
+}
+const pushAllParams = () => CONTROL_GROUPS.slice(0, 13).forEach(push);
 
 async function replaceWorklet(key, optKey, val, inNode, outNode) {
   if (!state.ctx || !inNode || !outNode) return false;
@@ -450,26 +441,33 @@ async function replaceWorklet(key, optKey, val, inNode, outNode) {
 }
 
 function updateVoiceLabGains() {
-  if (!state.ctx || !state.voiceOscs) return;
-  ramp(state.voiceOscs.bus, state.voiceTestActive && !state.micActive ? 0.85 : 0);
-  ramp(state.voiceOscs.farGain, state.voiceTestActive || state.micActive ? 0.35 : 0);
-  const mon = state.voiceMonitor ? 0.35 : 0;
-  if (state.nodes.neuralNsMon) { ramp(state.nodes.neuralNsMon, state.neuralNsOn ? mon : 0); ramp(state.nodes.voiceMonGain, state.neuralNsOn ? 0 : mon); }
-  else ramp(state.nodes.voiceMonGain, mon);
+  if (state.ctx && coreEx) applyPlan(controlPlan("voice", 0, 0, 0, state.voiceTestActive | (state.micActive << 1) | (state.voiceMonitor << 2) | (state.neuralNsOn << 3)));
 }
 
-function buildVoiceSource(ctx) {
-  const bus = ctx.createGain(), bp = ctx.createBiquadFilter(), gate = ctx.createGain(), lfo = ctx.createOscillator(), ld = ctx.createGain();
-  const o1 = ctx.createOscillator(), o2 = ctx.createOscillator(), far = ctx.createOscillator(), farGain = ctx.createGain();
-  bus.gain.value = farGain.gain.value = 0; o1.type = "sawtooth"; o1.frequency.value = 155; o2.type = "triangle"; o2.frequency.value = 310;
-  bp.type = "bandpass"; bp.frequency.value = 720; bp.Q.value = 2.2; gate.gain.value = 0.25; lfo.frequency.value = 1.6; ld.gain.value = 0.22;
-  far.type = "sine"; far.frequency.value = 420;
+// Looping LCG noise bed for the synthetic test voice.
+function noiseSource(ctx) {
   const nb = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate), nd = nb.getChannelData(0);
   for (let i = 0, s = 2463534242; i < nd.length; i++) { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; nd[i] = ((s / 4294967296) * 2 - 1) * 0.08; }
-  const ns = ctx.createBufferSource(); ns.buffer = nb; ns.loop = true;
-  o1.connect(bp); o2.connect(bp); bp.connect(gate); gate.connect(bus); ns.connect(bus); lfo.connect(ld); ld.connect(gate.gain); far.connect(farGain);
-  [o1, o2, lfo, ns, far].forEach((x) => x.start());
-  return { bus, farGain };
+  return Object.assign(ctx.createBufferSource(), { buffer: nb, loop: true });
+}
+
+// Create, start and wire the `#audio-graph` routing table (grammar documented in studio_html.aln).
+function buildGraph(ctx, h, { nodes, edges }) {
+  const made = { out: ctx.destination };
+  for (const spec of nodes.split(" ")) {
+    const [name, kind, arg, props] = spec.split(":");
+    const n = kind === "Noise" ? noiseSource(ctx) : ctx[`create${kind}`](...(arg ? [Number(arg)] : []));
+    for (const [k, v] of (props?.split(",") ?? []).map((p) => p.split("="))) {
+      const val = v[0] === "@" ? numEl(v.slice(1)) : Number.isNaN(Number(v)) ? v : Number(v);
+      if (n[k] instanceof AudioParam) n[k].value = val; else n[k] = val;
+    }
+    n.start?.(); made[name] = n;
+  }
+  for (const edge of edges.split(" ")) {
+    const [ends, ...ports] = edge.split(":"), [from, to] = ends.split(">"), [dst, param] = to.split(".");
+    (h[from]?.node ?? made[from]).connect(param ? made[dst][param] : h[dst]?.inputGains[0] ?? made[dst], ...ports.map(Number));
+  }
+  return made;
 }
 
 function updateModuleChips() {
@@ -498,42 +496,8 @@ async function startEngine() {
     state.ctx = ctx; await ctx.audioWorklet.addModule("./adsp_processor.mjs");
     const loaded = await Promise.all(STUDIO_MODULE_KEYS.map((k) => loadWorkletBundle(k, k === "convolver_1s" ? { activeIr: bootIr } : {})));
     STUDIO_MODULE_KEYS.forEach((k, i) => { state.handles[k] = loaded[i]; });
-    const h = state.handles, g = (v = 1) => { const x = ctx.createGain(); x.gain.value = v; return x; };
-    const an = (sz) => { const a = ctx.createAnalyser(); a.fftSize = sz; return a; };
-    state.variant = h.synth64.variant;
-    const analyser = an(1024), master = g(numEl("p-master", 0.7)), hrtfMonoIn = g(), hrtfDry = g(), hrtfWet = g();
-    hrtfMonoIn.channelCountMode = "explicit"; hrtfMonoIn.channelCount = 1;
-    const fxSendBus = g(), dryFx = g(0.78), rvbWet = g(numEl("p-rvb-wet", 0.25)), convWet = g(numEl("p-conv-wet", 0.2));
-    const postFxBus = g(), mbDry = g(), mbWet = g(), srcBus = g(), preTapeBus = g(), preEqBus = g(), preHrtfBus = g();
-    const ladderDry = g(), ladderWet = g(), tapeDry = g(), tapeWet = g(), granDry = g(), granWet = g(), shimWet = g();
-    const srcGains = { synth64: g(1), fm4_synth: g(0), wt_synth: g(0) };
-    for (const k of ["synth64", "fm4_synth", "wt_synth"]) { h[k].node.connect(srcGains[k]); srcGains[k].connect(srcBus); }
-    const wireIns = (inp, key, dry, wet, out) => { inp.connect(dry); inp.connect(h[key].inputGains[0]); h[key].node.connect(wet); dry.connect(out); wet.connect(out); };
-    wireIns(srcBus, "zdf_ladder", ladderDry, ladderWet, preTapeBus);
-    wireIns(preTapeBus, "tape_sat", tapeDry, tapeWet, preEqBus);
-    preEqBus.connect(h.biquad8.inputGains[0]); h.biquad8.node.connect(h.chorus.inputGains[0]); h.chorus.node.connect(h.pitch_shift.inputGains[0]);
-    wireIns(h.pitch_shift.node, "granular", granDry, granWet, preHrtfBus);
-    preHrtfBus.connect(hrtfDry); preHrtfBus.connect(hrtfMonoIn); hrtfMonoIn.connect(h.binaural_hrtf.inputGains[0]); h.binaural_hrtf.node.connect(hrtfWet);
-    hrtfDry.connect(fxSendBus); hrtfWet.connect(fxSendBus);
-    fxSendBus.connect(dryFx); dryFx.connect(postFxBus);
-    for (const [k, w] of [["freeverb", rvbWet], ["convolver_1s", convWet], ["shimmer_delay", shimWet]]) { fxSendBus.connect(h[k].inputGains[0]); h[k].node.connect(w); w.connect(postFxBus); }
-    wireIns(postFxBus, "multiband_comp3", mbDry, mbWet, master);
-    master.connect(analyser); analyser.connect(ctx.destination);
-    const voiceMicBus = g(), voiceOscs = state.voiceOscs = buildVoiceSource(ctx), echoDelay = ctx.createDelay(0.1), echoGain = g(0.55), aecMicMix = g();
-    echoDelay.delayTime.value = 0.012; voiceOscs.bus.connect(voiceMicBus); voiceOscs.farGain.connect(echoDelay); echoDelay.connect(echoGain);
-    voiceMicBus.connect(aecMicMix); echoGain.connect(aecMicMix);
-    const capValid = ctx.createConstantSource(); capValid.offset.value = 1; capValid.start();
-    const aecM = ctx.createChannelMerger(3), aecS = ctx.createChannelSplitter(2);
-    aecMicMix.connect(aecM, 0, 0); voiceOscs.farGain.connect(aecM, 0, 1); capValid.connect(aecM, 0, 2);
-    aecM.connect(h.aec_dual.inputGains[0]); h.aec_dual.node.connect(aecS);
-    const aecMicAnalyser = an(512), aecSendAnalyser = an(512), nsOutAnalyser = an(512), w7VadAnalyser = an(256), rnnVadAnalyser = an(256);
-    aecMicMix.connect(aecMicAnalyser); aecS.connect(aecSendAnalyser, 1); aecS.connect(h.ns_48k.inputGains[0], 1); aecS.connect(h.w8b_neural_ns.inputGains[0], 1);
-    h.ns_48k.node.connect(nsOutAnalyser); h.ns_48k.node.connect(h.vad_48k.inputGains[0]); h.vad_48k.node.connect(w7VadAnalyser);
-    h.ns_48k.node.connect(h.rnn_vad.inputGains[0]); h.rnn_vad.node.connect(rnnVadAnalyser);
-    const voiceSink = g(0), voiceMonGain = g(0), neuralNsMon = g(0);
-    h.ns_48k.node.connect(voiceMonGain); h.w8b_neural_ns.node.connect(neuralNsMon); voiceMonGain.connect(ctx.destination); neuralNsMon.connect(ctx.destination);
-    aecS.connect(voiceSink, 0); h.w8b_neural_ns.node.connect(voiceSink); w7VadAnalyser.connect(voiceSink); rnnVadAnalyser.connect(voiceSink); voiceSink.connect(ctx.destination);
-    state.nodes = { analyser, master, srcGains, ladderDry, ladderWet, tapeDry, tapeWet, granDry, granWet, shimWet, hrtfMonoIn, hrtfDry, hrtfWet, fxSendBus, dryFx, rvbWet, convWet, postFxBus, mbDry, mbWet, voiceMicBus, voiceMonGain, neuralNsMon, aecMicAnalyser, aecSendAnalyser, nsOutAnalyser, w7VadAnalyser, rnnVadAnalyser };
+    state.variant = state.handles.synth64.variant;
+    state.nodes = buildGraph(ctx, state.handles, $("audio-graph").dataset);
     state.starting = false; state.running = true;
     pushAllParams(); updateVoiceLabGains(); updateModuleChips();
     $("m-transport").textContent = state.variant === "shared" ? "SharedArrayBuffer" : "MessagePort (unshared)";
@@ -560,7 +524,7 @@ function startVisualizerLoop() {
   const scope = $("scope"), spec = $("spec"), sCtx = scope.getContext("2d"), fCtx = spec.getContext("2d");
   const td = new Float32Array(state.nodes.analyser.fftSize), fd = new Uint8Array(state.nodes.analyser.frequencyBinCount);
   const micB = new Float32Array(512), sendB = new Float32Array(512), nsB = new Float32Array(512), w7B = new Float32Array(256), rnnB = new Float32Array(256);
-  const setBar = (bId, vId, pct, lbl) => { $(bId).style.width = `${Math.min(100, Math.round(pct))}%`; $(vId).textContent = lbl; };
+  const setBar = (name, pct, lbl) => { $(`bar-${name}`).style.width = `${Math.min(100, Math.round(pct))}%`; $(`val-${name}`).textContent = lbl; };
   const draw = () => {
     if (!state.nodes.analyser) return;
     requestAnimationFrame(draw);
@@ -578,13 +542,10 @@ function startVisualizerLoop() {
     if (state.nodes.aecMicAnalyser && coreEx) {
       state.nodes.aecMicAnalyser.getFloatTimeDomainData(micB); state.nodes.aecSendAnalyser.getFloatTimeDomainData(sendB);
       state.nodes.nsOutAnalyser.getFloatTimeDomainData(nsB); state.nodes.w7VadAnalyser.getFloatTimeDomainData(w7B); state.nodes.rnnVadAnalyser.getFloatTimeDomainData(rnnB);
-      const vadOn = $("t-vad").checked, cl01 = (v) => (vadOn && isNum(v) ? Math.max(0, Math.min(1, v)) : 0);
-      const rnnP = cl01(rnnB[255]), w7G = cl01(w7B[255]), pre = computeRms(micB), post = computeRms(sendB);
-      const erle = $("t-aec").checked ? computeDbReduction(pre, post) : 0, nsDb = $("t-ns").checked ? computeDbReduction(post, computeRms(nsB)) : 0;
-      setBar("bar-vad", "val-vad", rnnP * 100, `${Math.round(rnnP * 100)}%`);
-      setBar("bar-w7vad", "val-w7vad", w7G * 100, `${Math.round(w7G * 100)}%`);
-      setBar("bar-erle", "val-erle", (erle / 55) * 100, `${erle.toFixed(1)} dB`);
-      setBar("bar-ns", "val-ns", (nsDb / 30) * 100, `${nsDb.toFixed(1)} dB`);
+      const flags = $("t-vad").checked | ($("t-aec").checked << 1) | ($("t-ns").checked << 2);
+      const [rnn, w7, erlePct, nsPct, erle, nsDb] = meterFrame(flags, rnnB[255], w7B[255], computeRms(micB), computeRms(sendB), computeRms(nsB));
+      setBar("vad", rnn, `${Math.round(rnn)}%`); setBar("w7vad", w7, `${Math.round(w7)}%`);
+      setBar("erle", erlePct, `${erle.toFixed(1)} dB`); setBar("ns", nsPct, `${nsDb.toFixed(1)} dB`);
     }
   };
   requestAnimationFrame(draw);
@@ -603,20 +564,21 @@ function callStudioWorker(msg, transfer = []) {
 }
 
 function syncIrButtons(activeKey) {
-  document.querySelectorAll(".ir-btn").forEach((x) => x.classList.toggle("active", (x.dataset.ir || "hall") === activeKey));
+  $$(".ir-btn").forEach((x) => x.classList.toggle("active", (x.dataset.ir || "hall") === activeKey));
 }
 
 function renderManifestBadges() {
   if (!state.manifest) return;
-  const m = state.manifest.modules || {}, setB = (id, t) => { if ($(id)) $(id).textContent = t; };
-  if (m.synth64) setB("b-synth", fmtBytes(m.synth64.unshared_bytes));
-  if (m.biquad8) setB("b-eq", fmtBytes(m.biquad8.unshared_bytes));
-  if (m.chorus && m.pitch_shift) setB("b-mod", `${fmtBytes(m.chorus.unshared_bytes)} + ${fmtBytes(m.pitch_shift.unshared_bytes)}`);
-  if (m.binaural_hrtf && m.multiband_comp3) setB("b-spatial", `${fmtBytes(m.binaural_hrtf.unshared_bytes)} + ${fmtBytes(m.multiband_comp3.unshared_bytes)}`);
-  if (m.convolver_1s) { setB("b-conv", fmtBytes(m.convolver_1s.unshared_bytes)); setB("m-conv-sz", fmtBytes(m.convolver_1s.unshared_bytes)); }
-  if (m.rnn_vad) setB("b-voice", `RNN-VAD ${fmtBytes(m.rnn_vad.unshared_bytes)}`);
+  const m = state.manifest.modules || {};
+  for (const el of $$("[data-badge]")) {
+    const keys = el.dataset.badge.split(" ");
+    if (keys.every((k) => m[k])) el.textContent = (el.dataset.prefix || "") + keys.map((k) => fmtBytes(m[k].unshared_bytes)).join(" + ");
+  }
   updateModuleChips();
 }
+
+// Flip a toggle button's `.active` class and label from its `data-on` / `data-off` texts.
+function setToggle(btn, on) { btn.classList.toggle("active", on); btn.textContent = on ? btn.dataset.on : btn.dataset.off; }
 
 async function init() {
   state.irCtrl = createIrController({
@@ -628,65 +590,53 @@ async function init() {
   });
   state.swapHrtf = createSwapRunner(
     (d) => replaceWorklet("binaural_hrtf", "elevDeg", d, state.nodes.hrtfMonoIn, state.nodes.hrtfWet),
-    () => pushHrtfParams(),
+    () => push("hrtf"),
     (e) => setStatus(`binaural_hrtf swap error: ${e.message}`),
     state.elevDeg,
   );
-  const kb = $("keyboard"), eq = $("eq-sliders"), seq = $("sequencer");
-  if (kb) { kb.textContent = ""; for (const [midi, name, sharp] of NOTES) { const b = document.createElement("button"); b.type = "button"; b.className = sharp ? "key sharp" : "key"; b.textContent = name; b.dataset.midi = String(midi); const dn = (e) => { e.preventDefault(); b.classList.add("active"); triggerNote(midi, 0.85); }, up = () => { b.classList.remove("active"); triggerNote(midi, 0); }; b.addEventListener("pointerdown", dn); ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, up)); kb.appendChild(b); } }
-  if (eq) { eq.textContent = ""; EQ_BANDS.forEach((lbl, i) => { const w = document.createElement("div"), inp = document.createElement("input"), val = document.createElement("span"), nm = document.createElement("span"); w.className = "eq-band"; Object.assign(inp, { type: "range", min: "-12", max: "12", step: "0.5", value: "0" }); inp.setAttribute("aria-label", `EQ ${lbl}`); val.textContent = "0dB"; nm.textContent = lbl; inp.addEventListener("input", () => { const d = Number(inp.value); state.eqGainsDb[i] = d; val.textContent = `${d > 0 ? "+" : ""}${d}dB`; pushEqBand(i); }); w.append(val, inp, nm); eq.appendChild(w); }); }
-  if (seq) { seq.textContent = ""; for (let i = 0; i < 16; i++) { const b = document.createElement("button"); b.type = "button"; b.className = `seq-step${state.seqSteps[i] ? " on" : ""}`; b.textContent = String(i + 1); b.addEventListener("click", () => { state.seqSteps[i] ^= 1; b.classList.toggle("on", !!state.seqSteps[i]); }); seq.appendChild(b); } }
+  for (const b of $$("#keyboard [data-midi]")) {
+    const midi = Number(b.dataset.midi), dn = (e) => { e.preventDefault(); b.classList.add("active"); triggerNote(midi, 0.85); }, up = () => { b.classList.remove("active"); triggerNote(midi, 0); };
+    b.addEventListener("pointerdown", dn); ["pointerup", "pointerleave", "pointercancel"].forEach((ev) => b.addEventListener(ev, up));
+  }
+  eqInputs().forEach((inp, i) => inp.addEventListener("input", () => { const d = Number(inp.value); state.eqGainsDb[i] = d; inp.previousElementSibling.textContent = `${d > 0 ? "+" : ""}${d}dB`; pushEqBand(i); }));
+  for (const b of $$(".seq-step")) b.addEventListener("click", () => b.classList.toggle("on"));
   $("m-transport").textContent = globalThis.crossOriginIsolated && typeof SharedArrayBuffer !== "undefined" ? "SAB Ready" : "MessagePort Ready";
 
   // Wire all UI controls BEFORE async asset/core fetches so UI remains responsive & retryable on load failure.
   $("btn-start")?.addEventListener("click", startEngine);
   $("btn-arp")?.addEventListener("click", () => {
-    const b = $("btn-arp"), on = !state.arpTimer;
+    const b = $("btn-arp"), notes = b.dataset.notes.split(" ").map(Number);
     if (state.arpTimer) { clearInterval(state.arpTimer); state.arpTimer = null; }
-    else state.arpTimer = setInterval(() => { const m = ARP_PATTERN[state.arpStep++ % ARP_PATTERN.length]; triggerNote(m, 0.75); setTimeout(() => triggerNote(m, 0), 150); }, 190);
-    b.textContent = on ? "Auto-Arp: ON" : "Auto-Arp: OFF"; b.classList.toggle("active", on);
+    else state.arpTimer = setInterval(() => playNote(notes[state.arpStep++ % notes.length], 0.75, 150), 190);
+    setToggle(b, Boolean(state.arpTimer));
   });
   $("btn-mic")?.addEventListener("click", async () => {
     if (!state.ctx) return;
     const b = $("btn-mic");
-    if (state.micActive) { state.micActive = false; try { state.micSource?.disconnect(); } catch {} state.micStream?.getTracks().forEach((t) => t.stop()); state.micSource = state.micStream = null; b.textContent = "Live Mic: OFF"; b.classList.remove("active"); updateVoiceLabGains(); return setStatus("Live microphone stopped"); }
+    if (state.micActive) { state.micActive = false; try { state.micSource?.disconnect(); } catch {} state.micStream?.getTracks().forEach((t) => t.stop()); state.micSource = state.micStream = null; setToggle(b, false); updateVoiceLabGains(); return setStatus("Live microphone stopped"); }
     try {
       const st = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
       state.micStream = st; state.micSource = state.ctx.createMediaStreamSource(st); state.micSource.connect(state.nodes.voiceMicBus); state.micActive = true;
-      b.textContent = "Live Mic: ON"; b.classList.add("active"); updateVoiceLabGains(); setStatus("Live mic routed into Voice Lab");
-    } catch (e) { state.voiceTestActive = true; $("btn-voice-run").textContent = "Voice Test: ON"; $("btn-voice-run").classList.add("active"); updateVoiceLabGains(); setStatus(`Mic unavailable (${e.name || "error"}); running synthetic Voice Lab`); }
+      setToggle(b, true); updateVoiceLabGains(); setStatus("Live mic routed into Voice Lab");
+    } catch (e) { state.voiceTestActive = true; setToggle($("btn-voice-run"), true); updateVoiceLabGains(); setStatus(`Mic unavailable (${e.name || "error"}); running synthetic Voice Lab`); }
   });
-  const bindFlag = (id, key, onTxt, offTxt, cb) => $(id)?.addEventListener("click", () => { state[key] = !state[key]; $(id).textContent = state[key] ? onTxt : offTxt; $(id).classList.toggle("active", state[key]); cb(); });
-  bindFlag("btn-voice-run", "voiceTestActive", "Voice Test: ON", "Voice Test: OFF", updateVoiceLabGains);
-  bindFlag("btn-voice-mon", "voiceMonitor", "Monitor: ON", "Monitor: OFF", updateVoiceLabGains);
-  bindFlag("btn-neural-ns", "neuralNsOn", "Neural Denoise: ON", "Neural Denoise: OFF", updateVoiceLabGains);
-  $("btn-eq-flat")?.addEventListener("click", () => { state.eqGainsDb.fill(0); document.querySelectorAll("#eq-sliders input").forEach((e) => { e.value = "0"; }); document.querySelectorAll("#eq-sliders .eq-band span:first-child").forEach((e) => { e.textContent = "0dB"; }); pushAllEqBands(); });
-  for (const [id, key, onT, offT, fn] of [
-    ["btn-bypass-eq", "eq", "Bypassed", "Active", pushAllEqBands], ["btn-bypass-fx", "fx", "Bypassed", "Active", () => { pushReverbParams(); pushConvMix(); }],
-    ["btn-bypass-chorus", "chorus", "Chorus: Bypass", "Chorus: Active", pushChorusParams], ["btn-bypass-pitch", "pitch", "Pitch: Bypass", "Pitch: Active", pushPitchParams],
-    ["btn-bypass-hrtf", "hrtf", "HRTF: Bypass", "HRTF: Active", pushHrtfParams], ["btn-bypass-mbcomp", "mbcomp", "Comp3: Bypass", "Comp3: Active", pushMbCompParams],
-    ["btn-bypass-ladder", "ladder", "Ladder: Bypass", "Ladder: Active", pushLadderParams], ["btn-bypass-tape", "tape", "Tape: Bypass", "Tape: Active", pushTapeParams],
-    ["btn-bypass-gran", "gran", "Gran: Bypass", "Gran: Active", pushGranParams], ["btn-bypass-shimmer", "shimmer", "Shimmer: Bypass", "Shimmer: Active", pushShimmerParams],
-  ]) $(id)?.addEventListener("click", () => { state.bypass[key] = !state.bypass[key]; $(id).textContent = state.bypass[key] ? onT : offT; $(id).classList.toggle("active", !state.bypass[key]); fn(); });
+  for (const [id, key] of [["btn-voice-run", "voiceTestActive"], ["btn-voice-mon", "voiceMonitor"], ["btn-neural-ns", "neuralNsOn"]]) $(id)?.addEventListener("click", () => { state[key] = !state[key]; setToggle($(id), state[key]); updateVoiceLabGains(); });
+  $("btn-eq-flat")?.addEventListener("click", () => { state.eqGainsDb.fill(0); eqInputs().forEach((e) => { e.value = "0"; e.previousElementSibling.textContent = "0dB"; }); push("eq"); });
+  for (const b of $$("[data-push]")) b.addEventListener("click", () => { setToggle(b, !b.classList.contains("active")); b.dataset.push.split(" ").forEach(push); });
   $("p-master")?.addEventListener("input", (e) => ramp(state.nodes.master, Number(e.target.value)));
   $("p-el")?.addEventListener("input", (e) => { const d = Number(e.target.value); txtEl("val-el", String(d)); state.elevDeg = d; state.swapHrtf(d); });
-  for (const [id, fn] of [
-    ["p-cutoff", pushSynthParams], ["p-release", pushSynthParams],
-    ["p-chorus-rate", pushChorusParams], ["p-chorus-depth", pushChorusParams], ["p-chorus-mix", pushChorusParams],
-    ["p-pitch", pushPitchParams], ["p-az", pushHrtfParams], ["p-mbcomp", pushMbCompParams], ["p-mbthr", pushMbCompParams],
-    ["p-rvb-room", pushReverbParams], ["p-rvb-damp", pushReverbParams], ["p-rvb-wet", pushReverbParams],
-    ["p-conv-wet", pushConvMix], ["p-ns-level", pushNsParams],
-    ["p-zdf-cut", pushLadderParams], ["p-zdf-res", pushLadderParams], ["p-tape-drv", pushTapeParams],
-    ["p-gran-mix", pushGranParams], ["p-shim-wet", pushShimmerParams], ["p-wt-morph", pushWtParams],
-  ]) $(id)?.addEventListener("input", fn);
-  $("t-ns")?.addEventListener("change", pushNsParams);
-  document.querySelectorAll(".ir-btn").forEach((b) => b.addEventListener("click", () => state.irCtrl.click(b.dataset.ir || "hall")));
-  document.querySelectorAll(".src-btn").forEach((b) => b.addEventListener("click", () => { const sk = state.activeSource = b.dataset.src || "synth64"; document.querySelectorAll(".src-btn").forEach((x) => x.classList.toggle("active", x.dataset.src === sk)); if (state.nodes.srcGains) for (const k of ["synth64", "fm4_synth", "wt_synth"]) ramp(state.nodes.srcGains[k], k === sk ? 1 : 0); }));
-  const tickSeq = () => { const s = state.seqPos % 16; state.seqPos = (s + 1) % 16; document.querySelectorAll(".seq-step").forEach((e, i) => e.classList.toggle("now", i === s)); if (state.seqSteps[s]) { const m = state.seqNotes[s]; triggerNote(m, 0.72); setTimeout(() => triggerNote(m, 0), 110); } };
-  $("p-bpm")?.addEventListener("input", () => { txtEl("val-bpm", $("p-bpm").value); if (state.seqTimer) { clearInterval(state.seqTimer); state.seqTimer = setInterval(tickSeq, Math.round(60000 / Math.max(40, Number($("p-bpm").value) || 118) / 4)); } });
-  $("btn-seq")?.addEventListener("click", () => { if (state.seqTimer) { clearInterval(state.seqTimer); state.seqTimer = null; $("btn-seq").textContent = "16-Step Seq: OFF"; $("btn-seq").classList.remove("active"); document.querySelectorAll(".seq-step.now").forEach((e) => e.classList.remove("now")); return; } $("btn-seq").textContent = "16-Step Seq: ON"; $("btn-seq").classList.add("active"); state.seqTimer = setInterval(tickSeq, Math.round(60000 / Math.max(40, numEl("p-bpm", 118)) / 4)); tickSeq(); });
-  document.querySelectorAll(".opus-btn").forEach((b) => b.addEventListener("click", async () => {
-    document.querySelectorAll(".opus-btn").forEach((x) => x.classList.remove("active")); b.classList.add("active");
+  for (const el of $$("[data-group]")) { const fn = () => push(el.dataset.group); el.addEventListener("input", fn); if (el.type === "checkbox") el.addEventListener("change", fn); }
+  $$(".ir-btn").forEach((b) => b.addEventListener("click", () => state.irCtrl.click(b.dataset.ir || "hall")));
+  $$(".src-btn").forEach((b) => b.addEventListener("click", () => { const sk = state.activeSource = b.dataset.src || "synth64"; $$(".src-btn").forEach((x) => x.classList.toggle("active", x.dataset.src === sk)); for (const k of SOURCES) ramp(state.nodes[`${k}Gain`], k === sk ? 1 : 0); }));
+  const tickSeq = () => { const steps = $$(".seq-step"), s = state.seqPos % steps.length; state.seqPos = (s + 1) % steps.length; steps.forEach((e, i) => e.classList.toggle("now", i === s)); if (steps[s].classList.contains("on")) playNote(Number(steps[s].dataset.note), 0.72, 110); };
+  const startSeq = () => { state.seqTimer = setInterval(tickSeq, Math.round(60000 / Math.max(40, numEl("p-bpm") || 118) / 4)); };
+  $("p-bpm")?.addEventListener("input", () => { txtEl("val-bpm", $("p-bpm").value); if (state.seqTimer) { clearInterval(state.seqTimer); startSeq(); } });
+  $("btn-seq")?.addEventListener("click", () => {
+    if (state.seqTimer) { clearInterval(state.seqTimer); state.seqTimer = null; $$(".seq-step.now").forEach((e) => e.classList.remove("now")); setToggle($("btn-seq"), false); return; }
+    setToggle($("btn-seq"), true); startSeq(); tickSeq();
+  });
+  $$(".opus-btn").forEach((b) => b.addEventListener("click", async () => {
+    $$(".opus-btn").forEach((x) => x.classList.remove("active")); b.classList.add("active");
     const bps = Number(b.dataset.bps || 64000), st = $("opus-status"); if (st) st.textContent = `Encoding ${bps / 1000} kbps Opus in Worker...`;
     try {
       await ensureStudioCore();
@@ -705,9 +655,9 @@ async function init() {
       a.href = url; a.download = `alien-audio-studio.${fmt}`; a.click(); setTimeout(() => URL.revokeObjectURL(url), 5000);
     } catch (e) { if (st) st.textContent = `Export error: ${e.message}`; }
   });
-  const km = { a:60, w:61, s:62, e:63, d:64, f:65, t:66, g:67, y:68, h:69, u:70, j:71, k:72 }, held = new Set();
-  window.addEventListener("keydown", (e) => { const m = km[e.key.toLowerCase()]; if (m && !held.has(m)) { held.add(m); triggerNote(m, 0.8); } });
-  window.addEventListener("keyup", (e) => { const m = km[e.key.toLowerCase()]; if (m && held.has(m)) { held.delete(m); triggerNote(m, 0); } });
+  const keyNotes = new Map($$("#keyboard [data-key]").map((b) => [b.dataset.key, Number(b.dataset.midi)])), held = new Set();
+  window.addEventListener("keydown", (e) => { const m = keyNotes.get(e.key.toLowerCase()); if (m && !held.has(m)) { held.add(m); triggerNote(m, 0.8); } });
+  window.addEventListener("keyup", (e) => { const m = keyNotes.get(e.key.toLowerCase()); if (m && held.has(m)) { held.delete(m); triggerNote(m, 0); } });
 
   ensureManifest().then(renderManifestBadges).catch((err) => setStatus(`Manifest load error (click Start to retry): ${err.message}`));
   ensureStudioCore().catch((err) => setStatus(`Core Wasm load error (click Start to retry): ${err.message}`));

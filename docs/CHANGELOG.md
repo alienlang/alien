@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved more of the [audio studio](audio-dsp.md) out of JavaScript: parameter, routing and meter math now runs in
+  pure-Alien Wasm, controls and the WebAudio graph are declared in the `.aln` page generator, and
+  [media studio](media.md) reset text moved into `.aln` HTML attributes.
+
 - The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
   It rejects unsafe public labels and non-finite metrics before replacing an output file.
 
