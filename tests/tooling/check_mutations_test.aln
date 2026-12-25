@@ -4,6 +4,7 @@
 ;;;   ./build/alien --lib-dir lib --lib-dir bench/verify --file tests/tooling/check_mutations_test.aln --run main
 ;;;   ./build/alien -O1 --gc-size 65536 --lib-dir lib --lib-dir bench/verify --file tests/tooling/check_mutations_test.aln --run pure-main
 
+(import lean_replay :as lr)
 (import sh :as sh)
 (import str :as s)
 (import sjson :as j)
@@ -268,6 +269,8 @@
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error: expected ')'") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error: (kernel) deep recursion detected") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error: (kernel) deterministic timeout") pf 9 12))
+                    (not (vm/diag-hits-target-error?
+                           (cat pf ":10:2: error: (kernel) excessive memory consumption detected") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error: maximum number of steps exceeded") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error(lean.unknownIdentifier): x") pf 9 12))
                     (not (vm/diag-hits-target-error? (cat pf ":10:2: error: Variable `x` is not explicitly referenced.\nNote: linter.unusedVariables") pf 9 12))
@@ -348,6 +351,10 @@
                (and (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "-- no witness") (not ok))
                     (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : False := by sorry") (not ok))
                     (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : 1 = 1 := by rfl axiom bogus : False") (not ok))
+                    (bind ((ok bool) (_ts (list str)) (_e str))
+                      (vm/extract-refute-thms "theorem r : False := by set_option debug.skipKernelTC true in decide +kernel") (not ok))
+                    (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : False := by native_decide") (not ok))
+                    (bind ((ok bool) (_ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r : False := by run_tac pure ()") (not ok))
                     (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms "theorem r1 : 1 = 1 := by rfl theorem r2 : 2 = 2 := by rfl")
                       (and ok (equal ts (list "r1" "r2"))))
                     (bind ((ok bool) (ts (list str)) (_e str)) (vm/extract-refute-thms "private theorem\n  sorry' : 1 = 1 := by rfl")
@@ -875,9 +882,14 @@
        (test-w2b-diag-and-fuel-fixes) (test-w2b-hardening) (test-w2e-unused-poison)
        (test-verify-mutants-guard)))
 
+;; True iff the positive control refused the text of the proof file for `why`, so that no mutant was judged.
+(def- refused-proof? ((r vm/SuiteReport) (why str)) -> bool
+  (and (not (vm/SuiteReport-positive-ok r)) (fx= (vm/SuiteReport-killed r) 0) (fx= (vm/suite-exit-code r) 1)
+       (s/contains (vm/SuiteReport-error-msg r) "positive control proof file may not contain: ") (s/contains (vm/SuiteReport-error-msg r) why)))
+
 ;; Live Lean 4.36.0 soundness regressions for W2B Round 3 seal:
-;; Fix #1 (Opus M1/Sol H1 helper maxHeartbeats timeout before target rfl -> infra_error),
-;; Fix #2 (Sol H2 Lean elab/mkIdent macro & sibling HelperExtracted.lean -> infra_error),
+;; Fix #1 (helper limit before target rfl -> infra_error; maxHeartbeats in a proof file -> refused),
+;; Fix #2 (Lean elab/mkIdent macro -> refused; sibling HelperExtracted.lean -> infra_error),
 ;; and Fix #3 (Sol M3 continuation-line Unknown identifier after live clean hit -> rejected).
 (def- run-lean-w2b-r3-seal ((dir str) (lean-bin str) (st (pair (list str) i64)))
     -> (pair (list str) i64) (!io !fs !exec !actors !try)
@@ -909,9 +921,20 @@
                      "hb_m1/steps" "HbM1Extracted" hb-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
                      (list (vm/make-mutant "HB_M1" "target" "(+ x 1)" "(+ x 400)"))))
          (r-hb (vm/run-mutant-suite hb-suite (vm/default-run-opts)))
-         (st (chk "R3 Fix #1 live Lean 4.36.0 suite: helper maxHeartbeats timeout before target rfl -> infra_error (killed=0, rc=1)"
-               (and (vm/SuiteReport-positive-ok r-hb) (fx= (vm/SuiteReport-killed r-hb) 0)
-                    (fx= (vm/SuiteReport-infra-errors r-hb) 1) (fx= (vm/suite-exit-code r-hb) 1)) st))
+         (st (chk "R3 Fix #1 live Lean 4.36.0 suite: a proof file that sets maxHeartbeats is refused on clean code (killed=0, rc=1)"
+               (refused-proof? r-hb "set_option maxHeartbeats") st))
+         ;; The same helper without the option: under the fault it hits Lean's own recursion limit before the target fails.
+         (rd-prf (sh/path-join d-hb "HbM1Limit.lean"))
+         (_ (sh/write-atomic rd-prf (s/replace-all (sh/read-file-or hb-prf "") "set_option maxHeartbeats 500 in\n" "") 420))
+         (r-rd (vm/run-mutant-suite
+                 (vm/make-MutantSuite "r3-hb-limit" "4.36.0" "bench/verify/AlienPrelude.lean" hb-src nil "" ""
+                   "hb_m1/steps" "HbM1Extracted" rd-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
+                   (list (vm/make-mutant "HB_RD" "target" "(+ x 1)" "(+ x 3000)")))
+                 (vm/default-run-opts)))
+         (st (chk "R3 Fix #1 live Lean 4.36.0 suite: helper recursion limit before target rfl -> infra_error (killed=0, rc=1)"
+               (and (vm/SuiteReport-positive-ok r-rd) (fx= (vm/SuiteReport-killed r-rd) 0)
+                    (fx= (vm/SuiteReport-infra-errors r-rd) 1) (fx= (vm/suite-exit-code r-rd) 1)
+                    (s/contains (vm/report->json r-rd) "recursion depth")) st))
          (ma-src (sh/path-join d-ma "aval_madd.aln"))
          (ma-prf (sh/path-join d-ma "MacroAddProof.lean"))
          (md-src (sh/path-join d-md "aval_mdrp.aln"))
@@ -936,11 +959,9 @@
                      (list (vm/make-mutant "M_DRP" "t_mdrp" "(g (cons x nil))" "2"))))
          (r-ma (vm/run-mutant-suite ma-suite (vm/default-run-opts)))
          (r-md (vm/run-mutant-suite md-suite (vm/default-run-opts)))
-         (st (chk "R3 Fix #2A live Lean 4.36.0: elab/mkIdent referencing AVal wrapper with added/dropped fuel -> infra_error (killed=0, rc=1)"
-               (and (vm/SuiteReport-positive-ok r-ma) (fx= (vm/SuiteReport-killed r-ma) 0)
-                    (fx= (vm/SuiteReport-infra-errors r-ma) 1) (fx= (vm/suite-exit-code r-ma) 1)
-                    (vm/SuiteReport-positive-ok r-md) (fx= (vm/SuiteReport-killed r-md) 0)
-                    (fx= (vm/SuiteReport-infra-errors r-md) 1) (fx= (vm/suite-exit-code r-md) 1)) st))
+         ;; That such text also disables the fuel tolerance is tested on `diff-extracted-sigs-for-proof` in the pure suite.
+         (st (chk "R3 Fix #2A live Lean 4.36.0: a proof file with elab/mkIdent is refused on clean code (killed=0, rc=1)"
+               (and (refused-proof? r-ma "may not contain: elab") (refused-proof? r-md "may not contain: elab")) st))
          (sb-src (sh/path-join d-sb "aval_sib.aln"))
          (sb-prf (sh/path-join d-sb "SibProof.lean"))
          (sb-hlp (sh/path-join d-sb "HelperExtracted.lean"))
@@ -981,9 +1002,8 @@
                      "aval_interp/f" "AvalInterpExtracted" in-prf "" (list "--no-macro-cache") (list "--import-prelude") nil
                      (list (vm/make-mutant "IN_ADD" "t_in" "2" "(if (= x 99) (f x) 3)"))))
          (r-in (vm/run-mutant-suite in-suite (vm/default-run-opts)))
-         (st (chk "R4 Fix #2 live Lean 4.36.0 (Sol H2): string interpolation `s!\"...\"` disables AVal fuel tolerance -> infra_error (killed=0, rc=1)"
-               (and (vm/SuiteReport-positive-ok r-in) (fx= (vm/SuiteReport-killed r-in) 0)
-                    (fx= (vm/SuiteReport-infra-errors r-in) 1) (fx= (vm/suite-exit-code r-in) 1)) st))
+         (st (chk "R4 Fix #2 live Lean 4.36.0: a proof file with string interpolation `s!\"...\"` is refused on clean code (killed=0, rc=1)"
+               (refused-proof? r-in "a brace in a string could be an interpolation") st))
          (bv-p (sh/path-join d-in "BvLimitProbe.lean"))
          (_ (sh/write-atomic bv-p "import Std.Tactic.BVDecide\ntheorem t_bv (f : BitVec 8 -> BitVec 8) (a b : BitVec 8) (h : a = b) : f a = f b := by\n  bv_decide (config := { uf := true, cegarRounds := 0 })\n" 420))
          (rbv (sh/exec-cmd (list lean-bin bv-p) ""))
@@ -1137,9 +1157,9 @@
                       (list "--no-macro-cache") (list "--import-prelude") nil
                       (list (vm/make-oracle-mutant "V1" "o1" "main_dep/run" "+ x 1" "+ x 9"
                               "theorem o1 : main_dep_run_typed 5 = 16 := by rfl"
-                              "theorem vacuous_witness : 1 = 1 := by rfl"))))
+                              (lr/rows-text (list (lr/make-Row "vacuous" "(1 : Nat) = 2" "  exact absurd h (by decide)")))))))
          (vac-rep (vm/run-mutant-suite vac-suite (vm/default-run-opts)))
-         (st (chk "Sol H3 vacuous refutation (1 = 1) rejected by control-refutation relevance gate"
+         (st (chk "vacuous refutation (of 1 = 2) rejected by control-refutation relevance gate"
                (and (not (vm/SuiteReport-positive-ok vac-rep)) (fx= (vm/suite-exit-code vac-rep) 1)
                     (s/contains (vm/SuiteReport-error-msg vac-rep) "refutation relevance")) st))
          (bad-ref-suite (vm/make-MutantSuite "bad-ref" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
@@ -1147,22 +1167,38 @@
                           (list "--no-macro-cache") (list "--import-prelude") nil
                           (list (vm/make-oracle-mutant "B1" "o1" "main_dep/run" "+ x 1" "+ x 9"
                                   "theorem o1 : main_dep_run_typed 5 = 16 := by rfl"
-                                  "#check nonexistent_ident_outside_thm\ntheorem r_ok : 1 = 1 := by rfl"))))
+                                  (lr/rows-text (list (lr/make-Row "r_ok" "nonexistent_ident_outside_thm = 1" "  exact absurd h (by decide)")))))))
          (bad-ref-rep (vm/run-mutant-suite bad-ref-suite (vm/default-run-opts)))
          (st (chk "Sol M1 Refute.lean control relevance rejects unrelated error outside refutation theorem span"
                (and (not (vm/SuiteReport-positive-ok bad-ref-rep)) (fx= (vm/suite-exit-code bad-ref-rep) 1)
                     (s/contains (vm/SuiteReport-error-msg bad-ref-rep) "refutation relevance")) st))
+         (cmd-suite (vm/make-MutantSuite "cmd-ref" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
+                      "MainDepExtracted" "" "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
+                      (list "--no-macro-cache") (list "--import-prelude") nil
+                      (list (vm/make-oracle-mutant "C1" "o1" "main_dep/run" "+ x 1" "+ x 9"
+                              "theorem o1 : main_dep_run_typed 5 = 16 := by rfl"
+                              (lr/rows-text (list (lr/make-Row "r_ok" "main_dep_run_typed 5 = 16"
+                                                    "  exact absurd h (by decide)\n instance : Inhabited Nat := Inhabited.mk 1")))))))
+         (cmd-rep (vm/run-mutant-suite cmd-suite (vm/default-run-opts)))
+         (st (chk "a row that declares something is refused before Lean runs"
+               (and (not (vm/SuiteReport-positive-ok cmd-rep)) (fx= (vm/suite-exit-code cmd-rep) 1)
+                    (s/contains (vm/SuiteReport-error-msg cmd-rep) "row r_ok may not contain: instance")) st))
          (good-ref-suite (vm/make-MutantSuite "good-ref" "4.36.0" "bench/verify/AlienPrelude.lean" msrc (list "dep.aln") "" "" "main_dep/run"
                            "MainDepExtracted" "" "import AlienPrelude\nimport MainDepExtracted\nopen MainDepExtracted\n"
                            (list "--no-macro-cache") (list "--import-prelude") nil
                            (list (vm/make-oracle-mutant "G1" "o1" "main_dep/run" "+ x 1" "+ x 9"
                                    "theorem o1 : main_dep_run_typed 5 = 16 := by rfl"
-                                   "theorem r_helper : 1 = 1 := by rfl\nprivate theorem\n  refute_g1' : main_dep_run_typed 5 = 24 := by rfl"))))
+                                   (lr/rows-text (list (lr/make-Row "o1" "main_dep_run_typed 5 = 16" "  exact absurd h (by decide)")
+                                                       (lr/make-Row "g1'" "Not (main_dep_run_typed 5 = 24)" "  exact h (by rfl)")))))))
          (good-rep (vm/run-mutant-suite good-ref-suite (vm/default-run-opts)))
          (g1-det (if (pairp (vm/SuiteReport-outcomes good-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes good-rep))) ""))
-         (st (chk "Sol H3/M1/M2/M5/L1 multi-thm single-pass Refute.lean (multiline private prime) passes & preserves kill snippet"
+         (st (chk "multi-thm single-pass Refute.lean (two rows, prime name) passes & preserves kill snippet"
                (and (vm/suite-passed? good-rep) (s/contains g1-det "+ refutation proved:") (s/contains g1-det "error:")) st)))
     (run-lean-native-fuel-tests dir st)))
+
+;; Refutation row for a statement that the edited source makes true by evaluation.
+(def- holds ((name str) (stmt str)) -> str
+  (lr/rows-text (list (lr/make-Row name (cat "Not (" stmt ")") "  exact h (by rfl)"))))
 
 ;; Live Lean 4.36.0 tests for native/boxed fuel sealing, AlienNative namespace tracking, and non-oracle refute sig symmetry.
 (def- run-lean-native-fuel-tests ((dir str) (st (pair (list str) i64)))
@@ -1182,7 +1218,7 @@
                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                      (list (vm/make-oracle-mutant "NF_EXH" "o_f" "mr/f,mr/g,mr/leaf" "(g (fx- n 1))" "(g n)"
                              "theorem o_f : AlienNative.mr_f 2 1 = 7 := by rfl"
-                             "theorem r_f : AlienNative.mr_f 2 1 = 0 := by rfl"))))
+                             (holds "r_f" "AlienNative.mr_f 2 1 = 0")))))
          (nf-rep (vm/run-mutant-suite nf-suite (vm/default-run-opts)))
          (nf-det (if (pairp (vm/SuiteReport-outcomes nf-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes nf-rep))) ""))
          (st (chk "fuel-seal live Lean 4.36.0: mutually recursive native fuel exhaustion is rejected (NOT killed=1)"
@@ -1193,7 +1229,7 @@
                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                      (list (vm/make-oracle-mutant "NF_LEAF" "o_leaf" "mr/f,mr/g,mr/leaf" "(fx+ x 7)" "(fx+ x 8)"
                              "theorem o_leaf : AlienNative.mr_leaf 1 = 8 := by rfl"
-                             "theorem r_leaf : AlienNative.mr_leaf 1 = 9 := by rfl"))))
+                             (holds "r_leaf" "AlienNative.mr_leaf 1 = 9")))))
          (lf-rep (vm/run-mutant-suite lf-suite (vm/default-run-opts)))
          (st (chk "fuel-seal live Lean 4.36.0: genuine fuel-free AlienNative leaf bug alongside fueled mutual defs is KILLED"
                (and (vm/suite-passed? lf-rep) (fx= (vm/SuiteReport-killed lf-rep) 1)) st))
@@ -1203,7 +1239,7 @@
                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                      (list (vm/make-oracle-mutant "BF_EXH" "o_bf" "mr/f,mr/g,mr/leaf" "(g (fx- n 1))" "(g n)"
                              "theorem o_bf : mr_f 2 (.int 1) = .int 7 := by rfl"
-                             "theorem r_bf : mr_f 2 (.int 1) = .err \"i64-range\" := by rfl"))))
+                             (holds "r_bf" "mr_f 2 (.int 1) = .err \"i64-range\"")))))
          (bf-rep (vm/run-mutant-suite bf-suite (vm/default-run-opts)))
          (bf-det (if (pairp (vm/SuiteReport-outcomes bf-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes bf-rep))) ""))
          (st (chk "fuel-seal live Lean 4.36.0: boxed fuel exhaustion refutation in verify_mutants is rejected (NOT killed)"
@@ -1215,7 +1251,7 @@
                      (list (vm/make-oracle-mutant "OR_SIG" "o_leaf_boxed" "mr/f,mr/g,mr/leaf,mr/helper"
                              "(helper (fx- x 1))" "(helper (fx- x 2))"
                              "theorem o_leaf_boxed : mr_leaf (.int 1) = .int 8 := by rfl"
-                             "theorem r_nat : AlienNative.mr_leaf 1 = 9 := by rfl"))))
+                             (holds "r_nat" "AlienNative.mr_leaf 1 = 9")))))
          (or-rep (vm/run-mutant-suite or-suite (vm/default-run-opts)))
          (or-det (if (pairp (vm/SuiteReport-outcomes or-rep)) (vm/MutantOutcome-detail (car (vm/SuiteReport-outcomes or-rep))) ""))
          (st (chk "native-sig live Lean 4.36.0: boxed oracle + AlienNative refute catches native-only header drift"
@@ -1271,7 +1307,7 @@
                       "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                       (list (vm/make-oracle-mutant "RNF_EXH" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
                               "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by rfl"
-                              "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+                              (holds "r_rf" "AlienNative.mr_f 2 1 = 7")))))
          (rnf-rep (vm/run-mutant-suite rnf-suite (vm/default-run-opts)))
          (st (chk "reverse-fuel live Lean 4.36.0: reverse native fuel exhaustion in clean oracle is rejected (NOT killed=1)"
                (and (not (vm/SuiteReport-positive-ok rnf-rep)) (fx= (vm/SuiteReport-killed rnf-rep) 0)
@@ -1281,7 +1317,7 @@
                       "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                       (list (vm/make-oracle-mutant "RBF_EXH" "o_rbf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
                               "theorem o_rbf : mr_f 2 (.int 1) = .err \"i64-range\" := by rfl"
-                              "theorem r_rbf : mr_f 2 (.int 1) = .int 7 := by rfl"))))
+                              (holds "r_rbf" "mr_f 2 (.int 1) = .int 7")))))
          (rbf-rep (vm/run-mutant-suite rbf-suite (vm/default-run-opts)))
          (st (chk "reverse-fuel live Lean 4.36.0: reverse boxed fuel exhaustion in clean oracle is rejected (NOT killed=1)"
                (and (not (vm/SuiteReport-positive-ok rbf-rep)) (fx= (vm/SuiteReport-killed rbf-rep) 0)
@@ -1295,21 +1331,22 @@
   (let* ((mr-src (sh/path-join d-nf "mr.aln"))
          (rev-prf (sh/path-join d-nf "MrRevProof.lean"))
          (_ (sh/write-atomic rev-prf (cat pfx "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by rfl\n") 420))
-         ;; (1) native_decide clean oracle must be rejected by `#print axioms` audit (cannot bypass opaque fuel sentinel).
+         ;; (1) native_decide clean oracle must be rejected (cannot bypass opaque fuel sentinel).
          (nd-suite (vm/make-MutantSuite "rev-native-decide" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                      (list (vm/make-oracle-mutant "RND" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
                              "theorem o_rf : AlienNative.mr_f 2 1 = 0 := by native_decide"
-                             "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+                             (holds "r_rf" "AlienNative.mr_f 2 1 = 7")))))
          (nd-rep (vm/run-mutant-suite nd-suite (vm/default-run-opts)))
-         (st (chk "oracle-audit live Lean 4.36.0: native_decide clean oracle is rejected by axiom audit (NOT killed=1)"
-               (and (not (vm/SuiteReport-positive-ok nd-rep)) (fx= (vm/SuiteReport-killed nd-rep) 0)) st))
+         (st (chk "oracle-audit live Lean 4.36.0: native_decide clean oracle is rejected before Lean runs (NOT killed=1)"
+               (and (not (vm/SuiteReport-positive-ok nd-rep)) (fx= (vm/SuiteReport-killed nd-rep) 0)
+                    (s/contains (vm/SuiteReport-error-msg nd-rep) "forbidden word native_decide")) st))
          ;; (2) set_option warn.sorry false + sorry in clean oracle must be rejected fail-closed.
          (ws-suite (vm/make-MutantSuite "rev-warn-sorry" "4.36.0" "bench/verify/AlienPrelude.lean" rev-src nil "" ""
                      "mr/f,mr/g,mr/leaf" "MrExtracted" "" pfx (list "--no-macro-cache") (list "--import-prelude" "--typed") nil
                      (list (vm/make-oracle-mutant "RWS" "o_rf" "mr/f,mr/g,mr/leaf" "(g n)" "(g (fx- n 1))"
                              "set_option warn.sorry false\ntheorem o_rf : AlienNative.mr_f 2 1 = 0 := by sorry"
-                             "theorem r_rf : AlienNative.mr_f 2 1 = 7 := by rfl"))))
+                             (holds "r_rf" "AlienNative.mr_f 2 1 = 7")))))
          (ws-rep (vm/run-mutant-suite ws-suite (vm/default-run-opts)))
          (st (chk "oracle-audit live Lean 4.36.0: warn.sorry false + sorry clean oracle is rejected fail-closed"
                (and (not (vm/SuiteReport-positive-ok ws-rep)) (fx= (vm/SuiteReport-killed ws-rep) 0)) st))

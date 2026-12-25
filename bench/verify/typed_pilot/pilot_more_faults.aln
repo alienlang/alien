@@ -1,0 +1,170 @@
+;;; Faults for the storage, routing, entropy-table and Huffman claims of the typed pilot.
+;;; Each row names one production edit and an admitted input at which every listed statement becomes false.
+(module pilot_more_faults
+  (import pilot_faults :as pf)
+  (export storage routing tables)
+
+  ;; One edit of a lib/db module, refuting statements of AlienDbTypedPilot.
+  (def- db ((id str) (file str) (old str) (new str) (tests (list pf/Test))) -> pf/Fault
+    (pf/make-Fault "AlienDb" id (cat "lib/db/" file ".aln") old new tests))
+
+  ;; One edit of an entropy-coding module, refuting statements of ZstdFseTypedPilot.
+  (def- fse ((id str) (file str) (old str) (new str) (tests (list pf/Test))) -> pf/Fault
+    (pf/make-Fault "ZstdFse" id (cat "lib/compressors_mods/" file ".aln") old new tests))
+
+  ;; A claim whose section variables Lean places before the written parameters.
+  (def- in-section ((name str) (vars str) (args str) (n i64) (proj str)) -> pf/Test
+    (let ((base (pf/part name args n proj))) (pf/make-Test (pf/Test-name base) (pf/Test-args base) vars proj)))
+
+  ;; Backup framing, integer ranges, page layout and reactive buffer offsets.
+  (def storage () -> (list pf/Fault)
+    (let ((backup "backup_enc") (react "embed_reactive_core") (inl "pager_inline"))
+      (list
+        ;; Two suites with one code are neither distinct nor both admitted.
+        (db "suite-alias" backup "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 2)" "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 1)"
+          (list (pf/test "backup_suite_valid_iff" "2" 1) (pf/test "backup_suites_distinct_and_valid" "" 0)))
+        (db "chunk-cap" backup "BACKUP-MAX-CHUNK-SIZE () -> i64 16777216)" "BACKUP-MAX-CHUNK-SIZE () -> i64 4194304)"
+          (list (pf/test "backup_constants_well_formed" "" 0) (pf/test "db_row_cap_fits_wal_and_backup_max" "" 0)))
+        (db "chunk-ceiling" backup "(fx/ (fx- plaintext-len 1) chunk-size)" "(fx/ plaintext-len chunk-size)"
+          (list (pf/test "backup_chunk_count_positive_exact" "4 4" 4)))
+        (db "wal-u32" "embed_wasm_wal" "(fx<= n 4294967295)" "(fx<= n 4294967296)"
+          (list (pf/test "wasm_wal_u32_iff" "4294967296" 1)))
+        (db "u60-floor" "types" "(and (>= n 0) (<= n (DB-U60-MAX)))" "(and (>= n -1) (<= n (DB-U60-MAX)))"
+          (list (pf/test "db_u60_valid_iff" "(-1)" 0)))
+        (db "vacuum-range" "pager_vacuum" "PV-ERR-INJECT () -> i64 5)" "PV-ERR-INJECT () -> i64 6)"
+          (list (pf/test "pager_vacuum_err_codes_positive" "" 0)))
+        (db "vacuum-alias" "pager_vacuum" "PV-ERR-READ () -> i64 1)" "PV-ERR-READ () -> i64 2)"
+          (list (pf/test "pager_vacuum_err_codes_pairwise_distinct" "" 0)))
+        ;; A shorter subscription record also moves the first table.
+        (db "sub-stride" react "(fx* (fx- id 1) 88)" "(fx* (fx- id 1) 80)"
+          (list (pf/test "reactive_sub_offset_exact" "2" 2) (pf/test "reactive_sub_offset_bounds_and_disjoint" "1 2" 2)
+                (pf/test "reactive_table_offset_exact_and_disjoint" "0 0" 2)))
+        (db "table-stride" react "(fx* id (fx+ 24 (fx* (rows) 16)))" "(fx* id (fx+ 16 (fx* (rows) 16)))"
+          (list (pf/test "reactive_row_offset_bounds_and_disjoint" "0 255 0 255" 4)))
+        (db "signed-cap" react "(<= x 9223372036854775807)" "(<= x 9223372036854775808)"
+          (list (pf/test "reactive_signed_word_iff" "9223372036854775808" 0)))
+        (db "contribution" react "(<= value b)" "(< value b)" (list (pf/test "reactive_contribution_spec" "1 0 5 5" 1)))
+        ;; Without the radix, the high word is added to the low word and distinct pairs collide.
+        (db "join-radix" react "(* (+ hi (if (< lo 0) 1 0)) 18446744073709551616)" "(* (+ hi (if (< lo 0) 1 0)) 1)"
+          (list (pf/test "reactive_join_sum_exact_formula" "0 1" 1)
+                (pf/test "reactive_join_sum_split_roundtrip" "18446744073709551616" 2)
+                (pf/test "reactive_join_sum_injective" "0 1 1 0" 5)))
+        (db "inline-first" inl "(if (fx<= ln 6) 1" "(if (fx<= ln 6) 11"
+          (list (pf/test "pager_inl_count_exact" "0" 2) (pf/test "pager_inl_count_monotone" "6 7" 3)
+                (pf/part "pager_inl_count_bounds_and_minimal" "" 0 ".2 0 (by decide) (by decide)")))
+        (db "inline-word" inl "(fx< w 72057594037927936)" "(fx<= w 72057594037927936)"
+          (list (pf/test "pager_inl_word_ok_iff" "72057594037927936" 1)))
+        (db "inline-head" inl "(fx<= k 10)" "(fx<= k 11)"
+          (list (pf/test "pager_inl_head_ok_implies_negative_and_bounded" "(-1149825279863029760)" 2)))
+        (db "inline-count" inl "(fxand (fxshr (fxxor h (HM60)) 48) 15)" "(fxand (fxshr (fxxor h (HM60)) 48) 7)"
+          (list (pf/test "pager_inl_head_pack_roundtrip" "0 8 0" 3))))))
+
+  ;; Shard ownership, live migration, route selection and the identifier alphabet.
+  (def routing () -> (list pf/Fault)
+    (let ((htap "dw_dist_htap") (alnr "acr_dist_alnr") (accounts "embed_wasm_accounts") (sql "sql_render")
+          (ov "[AValModel] (sid1 lo1 hi1 sid2 lo2 hi2 : Int) ") (mv "[AValModel] (sg sp slo shi sflo sfhi dg dp dlo dhi dflo dfhi : Int) "))
+      (list
+        (db "pk-end" htap "(fx<= pk (shardrange-pk-max sr))" "(fx< pk (shardrange-pk-max sr))"
+          (list (pf/test "htap_pk_in_range_iff" "1 0 10 10" 4)))
+        ;; Ranges that share only the first range's lower endpoint overlap in one argument order and not in the other.
+        (db "overlap-end" htap "(fx<= (shardrange-pk-min a) (shardrange-pk-max b))"
+          "(fx< (shardrange-pk-min a) (shardrange-pk-max b))"
+          (list (in-section "htap_ranges_overlap_iff" ov "1 1 1 2 0 1" 6 "")
+                (in-section "htap_ranges_overlap_symm" ov "1 1 1 2 0 1" 6 "")
+                (in-section "htap_ranges_overlap_witness_iff" ov "1 1 1 2 0 1" 8 (cat ".mpr (Exists.intro 1 (And.intro"
+                  (pf/premises 1) " (And.intro" (pf/premises 2) ")))"))))
+        (db "prior-shard" htap "(check-disjoint-against sr (cdr prior))" "(check-disjoint-against (car prior) (cdr prior))"
+          (list (pf/part "htap_check_disjoint_against_iff" "1 0 10" 3
+                  (cat " [(2, 50, 60), (3, 0, 5)] 3" (pf/premises 2)))))
+        (db "row-floor" accounts "(and (> n 0) (<= n (max-rows)))" "(and (>= n 0) (<= n (max-rows)))"
+          (list (pf/test "wasm_valid_rows_iff" "0" 0) (pf/test "wasm_valid_rows_staging_byte_bound" "0" 1)
+                (pf/test "wasm_valid_rows_rejects_nonpositive_and_overflow" "0" 1)))
+        (db "key-end" alnr "(fx<= rk hi)" "(fx<= rk (fx+ hi 1))"
+          (list (pf/test "alnr_in_p_iff" "1 0 0" 3) (pf/test "alnr_in_p_empty_interval" "1 1 0" 4)
+                (pf/test "alnr_in_p_disjoint_adjacent" "1 0 0 1 1" 6)))
+        (db "key-start" alnr "(fx<= lo rk)" "(fx< lo rk)" (list (pf/test "alnr_in_p_partition_cover" "1 0 0 1" 6)))
+        (db "not-sent" alnr "NOT-SENT () -> i64 254)" "NOT-SENT () -> i64 253)"
+          (list (pf/test "alnr_reroute_p_iff" "254" 1) (pf/test "alnr_reroute_excludes_lost_and_ok" "" 0)))
+        (db "inverted" alnr "(or (fx> lo hi) (fx< lo slo) (fx> hi shi))" "(or (fx< lo slo) (fx> hi shi))"
+          (list (in-section "alnr_move_ranges_rejects_inverted" mv "1 1 1 2 1 0 2 2 1 0 1 0 1 0" 3 "")))
+        (db "interior" alnr "(cons slo (fx- lo 1)))\n                     (t nil)))"
+          "(cons slo (fx- lo 1)))\n                     (t (cons slo (fx- lo 1)))))"
+          (list (in-section "alnr_move_ranges_rejects_out_of_bounds" mv "1 1 0 10 1 0 2 2 1 0 1 0 3 5" 5 "")))
+        ;; An empty destination must receive the moved interval, not its reversal.
+        (db "empty-dest" alnr "((fx> dlo dhi) (cons lo hi))" "((fx> dlo dhi) (cons hi lo))"
+          (list (in-section "alnr_move_ranges_prefix_split_conserves_keyspace" mv "1 1 0 10 1 0 2 2 1 0 1 0 5" 8 ".1")
+                (in-section "alnr_move_ranges_suffix_split_conserves_keyspace" mv "1 1 0 10 1 0 2 2 1 0 1 0 5" 8 ".1")))
+        ;; A fully moved source must become empty. Leaving [0, 0] behind keeps one stale key.
+        (db "stale-source" alnr "((and (fx= lo slo) (fx= hi shi)) (cons 1 0))" "((and (fx= lo slo) (fx= hi shi)) (cons 0 0))"
+          (list (in-section "alnr_move_ranges_full_merge_conserves_keyspace" mv "1 1 10 20 1 0 2 2 0 9 1 0" 6 ".1")
+                (in-section "alnr_move_ranges_right_merge_conserves_keyspace" mv "1 1 0 1 1 0 2 2 2 3 1 0" 6 ".1")))
+        (db "wraparound" alnr "(and (fx< dhi lo) (fx= (fx+ dhi 1) lo))" "(fx= (fx+ dhi 1) lo)"
+          (list (pf/test "alnr_move_ranges_rejects_wraparound_merge" "1 1 1 0 2 2 3 1 0 0" 4)))
+        (db "route-gid" alnr "(fx= (danroute-gid (car rs)) gid)" "(fx>= (danroute-gid (car rs)) gid)"
+          (list (pf/test "alnr_route_gid_spec" "[(5, 1, 0, 1, 1, 0), (3, 2, 2, 3, 1, 0)] 3 3" 3)))
+        (db "route-frozen" alnr "(if (null fallback) r fallback)" "fallback"
+          (list (pf/test "alnr_route_for_prefers_unfrozen" "[(1, 1, 0, 10, 0, 10)] 5 4" 3)))
+        (db "ident-start" sql "(and (fx>= b 65) (fx<= b 90))" "(and (fx>= b 57) (fx<= b 90))"
+          (list (in-section "sql_ident_start_iff" "(b : Int) " "57" 1 "")
+                (in-section "sql_ident_start_subset_cont" "(b : Int) " "57" 1 "")))
+        (db "ident-cont" sql "(and (fx>= b 48) (fx<= b 57))" "(and (fx>= b 47) (fx<= b 57))"
+          (list (in-section "sql_ident_cont_iff" "(b : Int) " "47" 1 "")
+                (in-section "sql_ident_cont_printable_ascii_only" "(b : Int) " "47" 2 "")
+                (in-section "sql_ident_cont_excludes_sqli_metachars" "(b : Int) " "47" 2 ""))))))
+
+  ;; Entropy-table fields, literal tables, and the bounds of the Huffman burst decoder.
+  (def tables () -> (list pf/Fault)
+    (let ((f "zstd_fse") (h "zstd_huff"))
+      (list
+        ;; The boxed and typed forms share one source. They differ only once a result leaves the fixnum range.
+        (fse "unpack" f "(def fse-symbol ((entry i64)) -> i64 (fxand entry 255))"
+          "(def fse-symbol ((entry i64)) -> i64 (* entry 2))"
+          (list (pf/test "fse_unpack_aval_bridge" "1152921504606846975" 2)))
+        (fse "literal-table" f "(at #(513 577 641" "(at #(514 577 641" (list (pf/test "literal_code_matches_rfc8878" "16" 1)))
+        (fse "match-base" f "(if (fx< x 32) (fxshl (fx+ x 3) 5)" "(if (fx< x 32) (fxshl (fx+ x 4) 5)"
+          (list (pf/test "match_code_matches_rfc8878" "0" 1)))
+        (fse "length-base" f "(fxshl base 4) (fxor (fxshl ew 13)" "(fxshl base 5) (fxor (fxshl ew 13)"
+          (list (pf/test "pack_len_entry_exact" "0 1 0 0" 4)))
+        (fse "offset-base" f "(fxshl base 9) (fxor (fxshl ob 18)" "(fxshl base 8) (fxor (fxshl ob 18)"
+          (list (pf/test "pack_off_entry_exact" "0 0 1 0" 3)))
+        (fse "offset-symbol" f "(fx>= sym 32)) 0 (pack-off-entry sym w b)" "(fx> sym 32)) 0 (pack-off-entry sym w b)"
+          (list (pf/test "decorate_entry_rejects_oob_symbol" "0 32 1" 3)))
+        (fse "max-log" f "((fx= kind 1) 8)" "((fx= kind 1) 9)" (list (pf/test "extracted_max_log_for_kind_sound" "1" 1)))
+        (fse "even-step" f "(fxshr size 3)) 3)" "(fxshr size 3)) 2)"
+          (list (pf/test "extracted_fse_spread_step_coprime" "4" 2)))
+        (fse "step-top" f "(if (fx<= next top) next (step-to next step mask top))"
+          "(if (fx<= next (fx+ top 1)) next (step-to next step mask top))"
+          (list (pf/test "step_to_returns_in_bounds" "2 0 1 1 0 1" 5)))
+        ;; A tree with no leaf at the maximum depth must not pass as complete.
+        (fse "no-leaves" h "(fx>= rank1 2)" "(fx>= rank1 0)"
+          (list (pf/part "extracted_huff_gap_valid_kraft_complete" "[2] 2 0" 6 ".1")))
+        (fse "third-symbol" h "(fxshl s3 22) (fxor (fxshl s2 14)" "(fxshl s3 21) (fxor (fxshl s2 14)"
+          (list (pf/test "extracted_pack_tab3_word_sound" "1 0 0 1 3" 9)))
+        (fse "slot-width" h "(fxor 1073741824 (fxor (fxshl s1 6) nb))" "(fxor 1073741824 (fxor (fxshl s1 6) 0))"
+          (list (pf/part "pack_tab3_slot_exact" "(fun _ => 11) 11 0" 3 " (by intro i _; decide)")))
+        (fse "zero-width" f "(if (or (fx<= n 0) (fx> n 32) (fx< bit 0)) 0" "(if (or (fx<= n 0) (fx> n 32) (fx< bit 0)) 1"
+          (list (pf/test "extracted_bits_at_zero_returns_zero" "1 [] 0 0" 2)))
+        (fse "packed-base" f "(fxshl base 16) (fxshl bl 42)" "(fxshl base 17) (fxshl bl 42)"
+          (list (pf/test "pack_len_1280_exact" "0 1 0 0" 4)
+                (pf/part "wbt_rodata_entry_pack_exact" "5 3 0 0 0" 7 ".2.2.2.2.2.2.1")))
+        (fse "length-lut" f "70368744179713 79164837201921" "70368744179714 79164837201921"
+          (list (pf/part "extracted_len_code_1280_lut_exact" "" 0 ".1 16")))
+        (fse "default-lut" f "#(516 1049092 4398048608901" "#(517 1049092 4398048608901"
+          (list (pf/part "extracted_default_lut_1280_exact" "" 0 ".1 0")))
+        (fse "decorate-limit" f "(fx>= sym 36)) 0 (pack-len-1280" "(fx>= sym 36)) 1 (pack-len-1280"
+          (list (pf/part "extracted_decorate_entry_1280_exact" "" 0 ".2.2.2.1")))
+        (fse "depth-ten" h "((fx= sh 54) 1310)" "((fx= sh 54) 1456)"
+          (list (pf/test "extracted_quad4_x1_nb_floor_safe" "10 1048576 1073741824" 4)))
+        (fse "negative-slack" h "(if (fx< md 0) 0 (quad4-x1-min" "(if (fx< md 0) 1 (quad4-x1-min"
+          (list (pf/test "extracted_quad4_x1_nb_neg_zero" "(-1) 0 0" 2)))
+        (fse "table-offset" f "(defmacro fse-wbt-base (sz) `(fxshl ,sz 3))" "(defmacro fse-wbt-base (sz) `(fxshl ,sz 2))"
+          (list (pf/part "extracted_wbt_rodata_bijection_and_bounds" "5 1 0" 5 ".2.2.2.2.2.2.2.2.2.1")))
+        ;; Clearing must remove the sentinel as well as the cursor, or a stamped word never reads as empty again.
+        (fse "clear-mask" f "(defmacro fse-hi-clear-mask () 576459652825350143)"
+          "(defmacro fse-hi-clear-mask () 576460202581164031)"
+          (list (pf/test "extracted_fse_hi_sentinel_and_mask_disjoint" "0 0 0 0 0 0 0" 7)))
+        (fse "burst-count" h "(fxshr (fx- mo# 3) 4)" "(fxshr (fx- mo# 3) 3)"
+          (list (pf/test "extracted_tab3_burst_lane_disjoint" "19 16 0 0 0 1 1 1 1 1" 8)))
+        (fse "short-code" f "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 2) ,left))"
+          "(defmacro fse-prob-short (half left) `(fx- (fx- (fxshl ,half 1) 1) ,left))"
+          (list (pf/part "extracted_normalized_fast_sc_zero_run_bit_budget" "1 1 0" 2 ".2.2.2.2.2.1")))))))

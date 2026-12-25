@@ -7,8 +7,10 @@
 ;;; `ZstdSeqFrameProof.lean`) (`--lean <path>`, `--jobs <N>`, `--json`, `--only <ids>`, `--quiet`).
 ;;; Clean-room pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
+(import lean_replay :as lr)
 (import sh :as sh)
 (import verify_mutants :as vm)
+(import zstd_counterexamples :as zc)
 
 ;; Resolve default parallel worker count from ZSTD_MUTANT_JOBS env var or 8.
 (def- default-jobs () -> i64 !exec
@@ -35,7 +37,7 @@
     (vm/make-mutant "M5_huff_tab3_word" "extracted_pack_tab3_word_sound"
       "(fxshl s3 22) (fxor (fxshl s2 14)" "(fxshl s3 21) (fxor (fxshl s2 14)")
     (vm/make-mutant "M6_huff_rank1_min" "extracted_huff_gap_valid_kraft_complete"
-      "(fx>= rank1 2)" "(fx>= rank1 1)")
+      "(fx>= rank1 2)" "(fx>= rank1 0)")
     (vm/make-file-mutant "M11_fse_1280_len_lut" "zstd_fse.aln" "extracted_len_code_1280_lut_exact"
       "70368744179713 79164837201921" "70368744179714 79164837201921")
     (vm/make-file-mutant "M12_fse_1280_default_lut" "zstd_fse.aln" "extracted_default_lut_1280_exact"
@@ -169,35 +171,78 @@
     "ZstdFrameExtracted" "bench/verify/zstd/ZstdSeqFrameProof.lean" ""
     (list "--no-macro-cache") (list "--import-prelude" "--typed") (list "-DwarningAsError=true") ms))
 
-;; Main CLI entry point verifying positive control and killing all 19 Zstd mutants.
+;; Every statement that the refutations take from the contract is the type of its theorem in the proof file.
+(def- rows-of ((ms (list vm/MutantSpec))) -> (list lr/Row)
+  (if (null ms) nil (append (lr/text-rows (vm/MutantSpec-refute (car ms))) (rows-of (cdr ms)))))
+(def- bound? ((lean-opt str) (tables bool) (proof str) (ms (list vm/MutantSpec))) -> bool (!io !fs !fs-ro !exec !try)
+  (bind ((ok bool) (lean str) (why str)) (vm/discover-lean lean-opt "4.36.0")
+    (let* ((v "bench/verify/") (ext (if tables "ZstdFseExtracted" "ZstdFrameExtracted"))
+           (ns (if tables "ZstdFseHuffProof" "ZstdSeqFrameProof"))
+           (e (if (not ok) why
+                (sh/with-temp-dir "zstd-bound"
+                  (lambda ((dir str))
+                    (lr/bindings-error lean dir
+                      (list (cons "AlienPrelude" (cat v "AlienPrelude.lean"))
+                            (cons "AlienTypedPrelude" (cat v "AlienTypedPrelude.lean"))
+                            (cons "AlienSimp" (cat v "AlienSimp.lean")) (cons ext (cat v "zstd/" ext ".lean")))
+                      (lr/bound-text proof ns (cat "AlienPrelude " ext "\n" (lr/value-model)) (rows-of ms)
+                                     (if tables 27 15))))))))
+      (if (equal e "") t (progn (print-err (cat "[FAIL] zstd statements: " e)) nil)))))
+
+;; Reuse the identical staging and extraction manifest for proof diagnostics and independent public refutations.
+(def- claim-gate ((opts vm/RunOpts) (tables bool)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((base (if tables (make-fse-suite nil) (make-frame-suite nil)))
+         (stem (if tables "ZstdFseHuff" "ZstdSeqFrame"))
+         (proof (sh/read-file-or (vm/MutantSuite-proof-file base) ""))
+         (contract (sh/read-file-or (cat "bench/verify/zstd/" stem "Contract.txt") ""))
+         (ms (if tables (zc/fse contract) (zc/frame contract)))
+         (suite (vm/make-MutantSuite (cat (vm/MutantSuite-name base) "_claims") "4.36.0"
+                  (vm/MutantSuite-prelude base) (vm/MutantSuite-source base) (vm/MutantSuite-copy-libs base)
+                  (vm/MutantSuite-roots-file base) (vm/MutantSuite-roots-module base) ""
+                  (vm/MutantSuite-extracted-mod base) "" (zc/prefix proof tables)
+                  (vm/MutantSuite-expand-args base) (vm/MutantSuite-extract-args base)
+                  (vm/MutantSuite-lean-args base) ms))
+         (r (vm/run-trimmed-suite suite opts)) (bound (bound? (vm/RunOpts-lean-bin opts) tables proof ms)))
+    (if (or (not bound) (vm/RunOpts-json-out opts))
+      (if (and bound (fx= (vm/SuiteReport-killed r) (if tables (len (zc/fse contract)) (len (zc/frame contract))))) 0
+        (progn (print-err (cat "[FAIL] " stem " public statement refutations")) 1))
+      (vm/print-report r opts))))
+
+;; Main CLI entry point: a full run checks the public claims and all original proof-file mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
+  (bind ((ok bool) (opts vm/RunOpts) (err str))
+    (vm/parse-cli-opts (cdr (sys-argv)) (default-jobs))
     (if (not ok)
       (progn (print-err (cat "[FAIL] zstd mutants: " err)) 2)
       (let* ((fse-ms (zstd-fse-mutants))
              (frm-ms (zstd-frame-mutants))
              (all-ms (append fse-ms frm-ms)))
-        (if (not (fx= (len all-ms) 19))
-          (progn (print-err (cat "[FAIL] zstd mutants: expected 19 mutants, found " (str (len all-ms)))) 2)
-          (let* ((amap (short-alias-map (zstd-canonical-order) (make-map)))
-                 (only-ids (resolve-zstd-only (vm/RunOpts-only-ids opts) amap nil)))
-            (bind ((fok bool) (kept (list vm/MutantSpec)) (ferr str))
-              (vm/filter-mutants all-ms only-ids)
-              (if (not fok)
-                (vm/print-report (vm/make-SuiteReport "zstd" "" 19 0 0 1 0 nil nil ferr) opts)
-                (let* ((has-only (pairp only-ids))
-                     (fse-ids (pick-suite-ids kept (spec-id-set fse-ms (make-map)) nil))
-                     (frm-ids (pick-suite-ids kept (spec-id-set frm-ms (make-map)) nil))
-                     (r-fse (if (pairp fse-ids)
-                              (vm/run-trimmed-suite (make-fse-suite fse-ms)
-                                (opts-with-only opts (if has-only fse-ids nil)))
-                              nil))
-                     (r-frm (if (pairp frm-ids)
-                              (vm/run-trimmed-suite (make-frame-suite frm-ms)
-                                (opts-with-only opts (if has-only frm-ids nil)))
-                              nil))
-                     (rep (cond
-                            ((and (not (null r-fse)) (not (null r-frm))) (merge-reports r-fse r-frm))
-                            ((not (null r-fse)) (rename-report r-fse))
-                            (t (rename-report r-frm)))))
-                (vm/print-report rep opts))))))))))
+        (cond
+          ((and (null (vm/RunOpts-only-ids opts))
+                (or (not (fx= (claim-gate opts t) 0)) (not (fx= (claim-gate opts nil) 0))))
+           1)
+          ((not (fx= (len all-ms) 19))
+           (progn (print-err (cat "[FAIL] zstd mutants: expected 19 mutants, found " (str (len all-ms)))) 2))
+          (t
+           (let* ((amap (short-alias-map (zstd-canonical-order) (make-map)))
+                  (only-ids (resolve-zstd-only (vm/RunOpts-only-ids opts) amap nil)))
+             (bind ((fok bool) (kept (list vm/MutantSpec)) (ferr str))
+               (vm/filter-mutants all-ms only-ids)
+               (if (not fok)
+                 (vm/print-report (vm/make-SuiteReport "zstd" "" 19 0 0 1 0 nil nil ferr) opts)
+                 (let* ((has-only (pairp only-ids))
+                      (fse-ids (pick-suite-ids kept (spec-id-set fse-ms (make-map)) nil))
+                      (frm-ids (pick-suite-ids kept (spec-id-set frm-ms (make-map)) nil))
+                      (r-fse (if (pairp fse-ids)
+                               (vm/run-trimmed-suite (make-fse-suite fse-ms)
+                                 (opts-with-only opts (if has-only fse-ids nil)))
+                               nil))
+                      (r-frm (if (pairp frm-ids)
+                               (vm/run-trimmed-suite (make-frame-suite frm-ms)
+                                 (opts-with-only opts (if has-only frm-ids nil)))
+                               nil))
+                      (rep (cond
+                             ((and (not (null r-fse)) (not (null r-frm))) (merge-reports r-fse r-frm))
+                             ((not (null r-fse)) (rename-report r-fse))
+                             (t (rename-report r-frm)))))
+                 (vm/print-report rep opts)))))))))))

@@ -8,7 +8,8 @@
 ;;;   3. Lean rejects the unchanged proofs over the edited code with its ordinary status. Every error is a failed step
 ;;;      inside a theorem, and the axiom report of each refuted theorem shows the failed step. A timeout, a limit error,
 ;;;      an unknown name or a parse error is INVALID, also when a refutation would succeed.
-;;;   4. The kernel accepts a proof that the claim is false. The audit reads its type and its axioms from the compiled file.
+;;;   4. The kernel accepts a proof that the claim is false. The audit checks the compiled file in the kernel once more and
+;;;      reads its type and its axioms from there.
 ;;; A control is an edit that keeps the behavior, although it may break the proof scripts. Lean must accept a proof that every
 ;;; definition that the edit changes, and that a claim reaches, equals the committed one. It also reuses the refutation of a
 ;;; real fault, and Lean must reject that text in its last `decide` step and nowhere else, so a broken refutation can neither
@@ -171,6 +172,14 @@
       "def load (dirs : List String) (m : String) : IO Environment := do"
       "  searchPathRef.set (dirs.map System.FilePath.mk ++ [(<- findSysroot) / \"lib\" / \"lean\"])"
       "  importModules #[{ module := m.toName }] {}"
+      ;; Loading a file trusts it. A proof that switched the kernel off is found only by checking it again.
+      "def rechecked (dirs : List String) (m : String) : IO Bool := do"
+      "  let env <- load dirs m"
+      "  let some i := env.getModuleIdx? m.toName | return false"
+      "  let data := env.header.moduleData[i.toNat]!"
+      "  let base <- importModules data.imports {}"
+      "  let fresh := data.constants.foldl (fun (t : Std.HashMap Name ConstantInfo) c => if c.isUnsafe || c.isPartial then t else t.insert c.name c) {}"
+      "  try discard <| base.toKernelEnv.replay fresh; return true catch e => IO.println s!\"AUDIT: {e}\"; return false"
       "def constsOf (env : Environment) (m : String) : List ConstantInfo :="
       "  match env.getModuleIdx? m.toName with"
       "  | none => []"
@@ -321,6 +330,7 @@
       "  let c0 <- load [clean, shared] \"GateClaims\""
       "  if names.isEmpty then say \"no claims\""
       "  if mode == \"clean\" then"
+      "    unless (<- rechecked [clean, shared] proof) do say \"the kernel refuses the committed proofs\""
       "    let p <- load [clean, shared] proof"
       "    let real := (constsOf p proof).filterMap fun c =>"
       "      if isThm c && !hidden p c.name && !madeByLean p c.name && homeOf c0 c.name != ext then some c.name else none"
@@ -376,6 +386,7 @@
       "      unless pairs.any fun q => (match q with | (some u, some v) => !matches' u v | _ => false) do"
       "        say s!\"the edit does not reach {x}\""
       "    if mode == \"control\" then"
+      "      unless (<- rechecked [clean, dir, shared] \"GateSame\") do say \"the kernel refuses a proof that the edit keeps a definition\""
       "      let e <- load [clean, dir, shared] \"GateSame\""
       "      let renamed (n : Name) : Name := if homeOf e n == ext then n.replacePrefix n.getRoot `GateEdited else n"
       "      let swap := renameIn renamed"
@@ -390,6 +401,7 @@
       "              if (<- badAxioms e c.name).isEmpty then ok := true"
       "          unless ok do say s!\"no proof that the edit keeps {n}\""
       "    if mode == \"case\" then"
+      "      unless (<- rechecked [dir, shared] \"GateRefute\") do say \"the kernel refuses a refutation\""
       "      let r <- load [dir, shared] \"GateRefute\""
       "      for x in names do"
       "        let claim := full \"gate_claim_\" x"

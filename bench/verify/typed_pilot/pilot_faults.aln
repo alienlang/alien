@@ -1,0 +1,185 @@
+;;; Production edits and admitted inputs. All conclusions come from the pilot's actual theorem headers.
+(module pilot_faults
+  (import lean_replay :as lr)
+  (import str :as s)
+  (export Fault make-Fault Fault-suite Fault-id Fault-file Fault-old Fault-new Fault-tests Test make-Test Test-name
+          Test-args test part premises base-faults claims rows case-for control-case controls rounding)
+
+  ;; Keep the declaration list, control checks and reports in the same order.
+  (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (funcall f (car xs)) (each f (cdr xs)))))
+
+  ;; Inputs for a public claim, any section variables generalized by Lean, and the conclusion they contradict.
+  (struct Test (name str) (args str) (section str) (proj str))
+  (struct Fault (suite str) (id str) (file str) (old str) (new str) (tests (list Test)))
+
+  ;; Proofs of n consecutive premises, each checked by kernel reduction.
+  (def premises ((n i64)) -> str (s/repeat " (by decide +kernel)" n))
+
+  ;; Use explicit arguments throughout, and check every premise at this input.
+  (def test ((name str) (args str) (n i64)) -> Test (part name args n ""))
+
+  ;; Refute one conjunct or instance of the conclusion when the whole of it is not decidable.
+  (def part ((name str) (args str) (n i64) (proj str)) -> Test (make-Test name (cat args (premises n)) "" proj))
+
+  ;; One fault can contradict several independent statements; never infer a kill through a helper.
+  (def- ziv ((id str) (old str) (new str) (tests (list Test))) -> Fault
+    (make-Fault "F32Math" id "lib/algorithms_mods/f32_math.aln" old new tests))
+
+  ;; Boundary values distinguish normal from scalar exponents and exact midpoint ties from safe roundings.
+  (def rounding () -> (list Fault)
+    (list
+      (ziv "exponent" "(u64-shr ,b 52) 2047" "(u64-shr ,b 51) 2047"
+        (list (test "ziv_exp_bits_eq" "B52" 2)))
+      (ziv "normal" "(u64< (u64- ,e 897) 254)" "(u64< (u64- ,e 896) 254)"
+        (list (test "ziv_normal_exp_iff" "896" 2)
+              (test "ziv_safe_iff" "896 0 0" 6)
+              (test "ziv_raw_bits_ok_iff" "(896 * B52) 0" 4)
+              (test "ziv_dual_select_subnormal_uses_fallback" "896 0 0 1" 9)))
+      (ziv "scalar" "(u64< (u64- ,e 897) 253)" "(u64< (u64- ,e 896) 253)"
+        (list (test "ziv_scalar_exp_iff" "896" 2)
+              (test "ziv_safe_scalar_iff" "896 0 0" 6)
+              (test "ziv_scalar_bits_no_overflow" "0 896 0 0 0" 10)
+              (test "ziv_scalar_bits_select_refines_rne" "0 896 0 0 B52 0 0" 11)))
+      (ziv "binade" "(and (fx>= err 0) (fx< err 134217728))" "(and (fx>= err 0) (fx<= err 134217728))"
+        (list (test "ziv_binade_safe_err_iff" "Q27" 2)
+              (test "ziv_low_safe_rejects_invalid_err" "0 Q27" 5)
+              (test "ziv_low_safe_full_iff" "0 Q27" 4)))
+      (ziv "midpoint" "(u64> (u64-and (u64+ ,b (u64+ 268435456 ,err))"
+                      "(u64>= (u64-and (u64+ ,b (u64+ 268435456 ,err))"
+        (list (test "ziv_low_safe_iff" "H28 0" 4)
+              (test "ziv_rounding_soundness" "H28 H28 0" 7)
+              (test "ziv_fast_sig_eq_rne" "H28 0" 5)
+              (test "ziv_rounding_soundness_across_binades" "(B52 + H28) (B52 + H28) 0" 6)
+              (test "ziv_dual_select_refines_rne_across_binades" "897 (B52 + H28) (B52 + H28) 0" 7)))
+      (ziv "truncate" "(u64+ ,b 268435456) 18446744073172680704" "(u64+ ,b 0) 18446744073172680704"
+        (list (test "ziv_round_bits_exact" "H28" 2)))))
+
+  ;; The WAL section generalizes op alone in the zero-length theorem and op,n in its other claims.
+  (def- wal ((name str) (args str) (n i64)) -> Test
+    (make-Test (cat "wasm_wal_" name) (cat args (premises n))
+      (if (equal name "valid_length_rejects_zero") "(op : Int) " "(op n : Int) ") ""))
+
+  ;; Crossing a length cap, dropping a slot field, and losing a boundary value are distinct faults.
+  (def- database () -> (list Fault)
+    (let ((backup "lib/db/backup_enc.aln") (log "lib/db/embed_wasm_wal.aln"))
+      (list
+        (make-Fault "AlienDb" "u32" backup "(fx< v 4294967296)" "(fx<= v 4294967296)"
+          (list (test "backup_u32_valid_iff" "4294967296" 1) (test "backup_u32_boundary_edges" "" 0)
+                (test "wasm_wal_u32_agrees_with_backup_u32" "4294967296" 1)))
+        (make-Fault "AlienDb" "chunks" backup "(if (fx= plaintext-len 0)\n      1"
+          "(if (fx= plaintext-len 0)\n      0"
+          (list (test "backup_chunk_count_zero_is_one" "1" 1)
+                (test "backup_total_ciphertext_no_fix61_overflow" "0 1" 4)))
+        (make-Fault "AlienDb" "wal-short" log "((fx= op 1) (fx>= n 22))" "((fx= op 1) (fx>= n 0))"
+          (list (wal "valid_length_iff" "1 0" 2) (wal "valid_length_rejects_zero" "1" 1)
+                (wal "frame_size_no_i61_overflow" "1 0" 3)))
+        (make-Fault "AlienDb" "wal-long" log "(fx<= n (WAL-MAX-BYTES))" "(fx<= n (fx+ (WAL-MAX-BYTES) 1))"
+          (list (wal "valid_length_rejects_oversized" "1 16777217" 3)))
+        (make-Fault "AlienDb" "wal-op" log "((fx= op 3) (fx>= n 4)) (t nil)"
+          "((fx= op 3) (fx>= n 4)) (t t)" (list (wal "valid_length_rejects_unknown_op" "4 4" 5)))
+        (make-Fault "AlienDb" "word" "lib/db/pager_wb.aln" "(fx* start 4294967296)" "(fx* start 0)"
+          (list (test "pager_layout_word_exact_and_no_overflow" "0 1" 3)
+                (test "pager_layout_word_bitfields_roundtrip" "0 1" 3)
+                (test "pager_layout_word_injective" "0 1 1 0" 7)))
+        (make-Fault "AlienDb" "signed" "lib/db/types.aln" "(<= n (DB-I61-MAX))" "(< n (DB-I61-MAX))"
+          (list (test "db_i61_valid_iff" "1152921504606846975" 0)
+                (test "db_u60_implies_i61" "1152921504606846975" 1)
+                (test "pager_fixp_eq_db_i61_valid" "1152921504606846975" 0))))))
+
+  ;; Code 37 is outside the literal alphabet. Symbol 128 distinguishes a seven-bit mask from an octet.
+  (def base-faults () -> (list Fault)
+    (append (rounding) (append (database)
+      (list (make-Fault "ZstdFse" "symbols" "lib/compressors_mods/zstd_fse.aln"
+              "((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 36)))"
+              "((fx= kind 0) (and (fx>= symbols 1) (fx<= symbols 37)))"
+              (list (test "valid_fse_kind_iff" "0 37" 2) (test "valid_fse_kind_rejects_oversized" "0 37" 3)))
+            (make-Fault "ZstdFse" "symbol-mask" "lib/compressors_mods/zstd_fse.aln"
+              "(def fse-symbol ((entry i64)) -> i64 (fxand entry 255))"
+              "(def fse-symbol ((entry i64)) -> i64 (fxand entry 127))"
+              (list (test "fse_entry_roundtrip" "128 0 0" 3)))))))
+
+  ;; Find the conclusion colon outside grouped parameters. These headers contain no literal delimiters.
+  (def- colon ((txt str) (i i64) (depth i64)) -> i64
+    (if (or (fx>= i (len txt)) (fx< depth 0)) -1
+      (case (byte txt i)
+        (40 (colon txt (fx+ i 1) (fx+ depth 1))) (41 (colon txt (fx+ i 1) (fx- depth 1)))
+        (58 (if (fx= depth 0) i (colon txt (fx+ i 1) depth)))
+        (else (colon txt (fx+ i 1) depth)))))
+
+  ;; Skip local assignments such as `let bits := ...`; only the proof itself ends the statement.
+  (def- proof-start ((txt str) (i i64)) -> i64
+    (let ((p (string-find txt " :=" i)))
+      (cond ((fx< p 0) -1)
+            ((or (string-eq-at txt p " := by") (string-eq-at txt p " :=\n") (string-eq-at txt p " := bf_of")) p)
+            (else (proof-start txt (fx+ p 3))))))
+
+  ;; Quantify exactly the frozen header. Every such type is checked against its actual declaration on clean code.
+  (def- statement ((src str) (tc Test)) -> str
+    (let* ((head (cat "\ntheorem " (Test-name tc))) (inline (string-find src (cat head " ") 0))
+           (mark (cat head (if (fx< inline 0) "\n" " "))) (loc (string-find src mark 0))
+           (start (fx+ loc (len mark))) (sep (colon src start 0))
+           (end (if (fx< sep 0) -1 (proof-start src (fx+ sep 1)))))
+      (if (or (fx< loc 0) (fx< sep start) (fx<= end sep) (fx>= (string-find src mark start) 0)) ""
+        (let ((args (s/trim (cat (Test-section tc) (sub src start sep)))))
+          (cat (if (fx> (len args) 0) (cat "forall " args ", ") "") (sub src (fx+ sep 1) end))))))
+
+  ;; True when ln starts a declaration that a statement may mention: context lines and definitions, never a proof.
+  (def- context-line? ((ln str)) -> bool
+    (or (s/starts-with ln "import ") (s/starts-with ln "namespace ") (s/starts-with ln "open ")
+        (s/starts-with ln "def ") (s/starts-with ln "private def ") (s/starts-with ln "private abbrev ")))
+
+  ;; Copy whole definitions. A line that starts with neither a blank nor a match arm begins the next declaration.
+  (def- definitions ((lines (list str)) (keep bool) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse acc) "\n")
+      (let* ((ln (car lines)) (more (or (equal ln "") (s/starts-with ln " ") (s/starts-with ln "|")))
+             (k (if more keep (context-line? ln))))
+        (definitions (cdr lines) k (if k (cons ln acc) acc)))))
+
+  ;; No proof lemma can enter a probe's scope. The rounding pilot keeps all its definitions in its first section.
+  (def- preamble ((src str) (suite str)) -> str
+    (if (equal suite "F32Math")
+      (let ((end (string-find src "/-! ## Section 2:" 0))) (if (fx< end 0) "" (sub src 0 end)))
+      (definitions (s/split-lines src) nil nil)))
+
+  ;; The same explicit AVal instance instantiates the universally quantified model, not an extra assumption.
+  (def- row ((src str) (tc Test)) -> lr/Row
+    (let* ((stmt (statement src tc))
+           ;; A private abbreviation for a user-defined range has no Decidable instance until unfolded.
+           (range (s/contains stmt "I61"))
+           (admit (lambda ((txt str)) -> str
+                    (if range (s/replace-all txt "(by decide +kernel)"
+                                "(by first | decide +kernel | unfold I61 inFix61; decide +kernel)") txt)))
+           (model (if (s/starts-with stmt "forall [AValModel]")
+                    " (AValModel.mk (fun _ x => x) (fun _ => false) (fun _ _ => false))" "")))
+      (lr/make-Row (Test-name tc) stmt
+        (cat "  have k := (@h" model " " (funcall admit (Test-args tc)) ")" (funcall admit (Test-proj tc))
+             "\n  revert k\n  try dsimp only\n" (if range "  try unfold I61 inFix61\n" "") "  decide +kernel"))))
+
+  ;; The claims that one fault refutes. The baseline and pilot have different source files, so each one's own headers
+  ;; count, not a shared model.
+  (def rows ((src str) (f Fault)) -> (list lr/Row) (each (lambda ((tc Test)) (row src tc)) (Fault-tests f)))
+
+  ;; The public theorems one fault refutes.
+  (def claims ((f Fault)) -> (list str) (each (lambda ((tc Test)) (Test-name tc)) (Fault-tests f)))
+
+  ;; Claims of a fault, over the definitions of the proof file and independent of its rejected proofs.
+  (def case-for ((src str) (f Fault)) -> lr/Case
+    (lr/make-Case (cat (preamble src (Fault-suite f)) "\nset_option linter.unusedVariables false\n")
+      (cat (Fault-suite f) "TypedPilot") (rows src f) src))
+  ;; A claim that holds, with inputs that refute it once a row before it has changed `AVal.nil`.
+  (def control-case ((src str)) -> lr/Case
+    (case-for src (ziv "control" "" "" (list (test "ziv_low_safe_rejects_invalid_err" "0 Q27" 5)))))
+  ;; The statements against their theorems, in the scope that the refutations use.
+  (def- restated ((rs (list lr/Row))) -> str
+    (if (null rs) ""
+      (cat "example : " (lr/Row-statement (car rs)) " := @" (lr/Row-name (car rs)) "\n" (restated (cdr rs)))))
+
+  ;; Reopen the namespace in the clean module so private abbreviations still have their original meaning.
+  (def controls ((src str) (suite str) (fs (list Fault))) -> str
+    (cat src "\nnamespace " suite "TypedPilot\nopen AlienPrelude AlienTypedPrelude AlienSimp " suite "TypedExtracted\n"
+         "set_option linter.unusedVariables false\n"
+         (string-join (each (lambda ((f Fault))
+           (if (equal (Fault-suite f) suite)
+             (restated (rows src f)) "")) fs) "\n")
+         "\nend " suite "TypedPilot\n")))

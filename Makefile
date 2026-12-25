@@ -5945,7 +5945,8 @@ verify-typed-pilot: build/alien-compiler build/alien build/alien-lean build/alie
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	for req in $(TYPED_PILOT_LEAN_FILES); do [ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; done; \
 	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-extraction.aln --check; \
-	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-parity.aln --verify-all --jobs "$(VERIFY_JOBS)"
+	build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-parity.aln --verify-all --jobs "$(VERIFY_JOBS)"; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/typed_pilot/check-typed-pilot-mutants.aln --jobs "$(VERIFY_JOBS)"
 
 .PHONY: audit-proof-value
 audit-proof-value: build/alien-compiler build/alien build/alien-run

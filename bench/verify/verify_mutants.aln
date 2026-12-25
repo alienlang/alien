@@ -4,6 +4,7 @@
 (module verify_mutants
   (import crypto :as crypto)
   (import devtools.mod_path :as mp)
+  (import lean_replay :as lr)
   (import sh :as sh)
   (import str :as s)
   (import sjson :as j)
@@ -1268,6 +1269,7 @@
            (values nil nil "refutation contains forbidden sorry/admit"))
           ((has-word-tok? code "axiom" 0)
            (values nil nil "refutation contains forbidden axiom declaration"))
+          ((fx> (len (lr/bypass-word code)) 0) (values nil nil (cat "refutation contains forbidden word " (lr/bypass-word code))))
           (t (bind ((ok bool) (pend2 bool) (sc2 (list (pair sym str))) (thms2 (list str)) (err str))
                (scan-refute-seg code 0 pend scopes thms)
                (if ok (scan-refute-loop (cdr lines) depth2 in-str2 raw-h2 pend2 sc2 thms2)
@@ -1386,7 +1388,8 @@
                          "deep recursion" "maximum recursion" "recursion limit" "depth exceeded"
                          "specialization limit" "recursively inlined more than"
                          "step limit" "round limit" "iteration limit" "depth limit"
-                         "search limit" "resource limit" "fuel exhausted") t))
+                         "search limit" "resource limit" "fuel exhausted"
+                         "excessive memory" "out of memory") t))
   ;; Per-error-block poison (linter/unused) preventing that block or span from counting as a kill.
   (def- err-block-poison-patterns () -> (list str)
     (list "error(linter." "[linter." "note: linter." "this linter can be disabled"
@@ -2148,8 +2151,10 @@
                   (if (or (not ok) (not (sh/write-atomic tgt mut 420)))
                     (values nil (cat "non-unique or missing edit needle in " rel))
                     (apply-mutant-edits (cdr edits) src-dir mlib def-rel))))))))))
-  ;; Append non-overridable `-DwarningAsError=true` at the end of lean flags for integrity-checked invocations (Sol H4).
-  (def- strict-lean-args ((largs (list str))) -> (list str) (append largs (list "-DwarningAsError=true")))
+  ;; Append non-overridable `-DwarningAsError=true` at the end of lean flags for integrity-checked invocations,
+  ;; and a limit of 12 GB per process. A check that hits the limit is an infrastructure error, not a kill.
+  (def- strict-lean-args ((largs (list str))) -> (list str)
+    (append largs (list "-DwarningAsError=true" "-M" "12000")))
   ;; True iff positive-control Lean output contains sorry or warning diagnostics (Sol H2).
   (def- ctrl-has-sorry-or-warn? ((out str)) -> bool
     (match-any? (ascii-lower out) (list "declaration uses" "uses `sorry`" "uses 'sorry'" "sorryax" ": warning:" ": warning(") t))
@@ -2264,7 +2269,8 @@
   ;; The compiled clean proof beside it, where Lean finds it as a module.
   (def- ctrl-proof-olean ((ctx RunCtx) (rdir str)) -> str
     (let ((p (ctrl-proof-path ctx rdir))) (cat (if (s/ends-with p ".lean") (sub p 0 (fx- (len p) 5)) p) ".olean")))
-  ;; Verify proof-file compiles cleanly with strict-lean-args, standard axioms on every target theorem, AND passes over native-fuel-sealed clean extractions.
+  ;; Verify proof-file compiles cleanly with strict-lean-args, standard axioms on EVERY theorem of the file, targeted or not, AND passes over native-fuel-sealed clean extractions.
+  ;; Its text may set no option and use no command that could hide a missing proof from Lean's own report.
   ;; Where fuel was sealed and the proof names `AlienNative`, which alone can lead to a pruned replay, the routine also records
   ;; whether the pruned slice carried the proof, without letting that answer change the control.
   (def- check-ctrl-proofs ((ctx RunCtx) (rlist (list str)) (rdirs (map str str)) (ms (list MutantSpec))
@@ -2276,11 +2282,13 @@
              (largs (strict-lean-args (MutantSuite-lean-args suite))))
         (bind ((tok bool) (all-q (list str)) (esc (list (pair sym str))))
           (scan-proof-thms-loop (s/split-lines pbody) 0 nil -1 nil nil nil)
-          (if (not tok) (values nil pruned "failed to parse proof file theorem declarations for positive control axiom audit")
-            (bind ((qok bool) (qthms (list str)) (qerr str))
+          (if (or (not tok) (not (equal (lr/proof-text-error pbody) "")))
+            (values nil pruned (if tok (cat "positive control proof file may not contain: " (lr/proof-text-error pbody))
+                                 "failed to parse proof file theorem declarations for positive control axiom audit"))
+            (bind ((qok bool) (targeted (list str)) (qerr str))
               (resolve-root-qthms ms (RunCtx-roots ctx) r all-q (make-map) nil)
               (if (not qok) (values nil pruned qerr)
-                (let* ((cpath (ctrl-proof-path ctx rdir))
+                (let* ((qthms (if (null targeted) nil all-q)) (cpath (ctrl-proof-path ctx rdir))
                        (cbody (cat pbody "\n" (close-open-scopes esc nil) "\n" (print-axioms-lines qthms nil) "\n")))
                   (if (not (and (sh/mkdir-p (sh/dirname cpath)) (sh/write-atomic cpath cbody 420)))
                     (values nil pruned "failed to write the control proof")
@@ -2323,6 +2331,16 @@
     (let* ((nc (sh/nproc)) (cap (cond ((fx<= nc 0) 1) ((fx< nc 16) nc) (t 16)))) (cond ((fx< j0 1) 1) ((fx> j0 cap) cap) (t j0))))
   ;; Append `--threads=1` when dispatching >1 concurrent Lean processes so total Lean worker threads stay <= `effective-jobs` (last flag wins).
   (def- lean-par-args ((slargs (list str)) (jw i64)) -> (list str) (if (fx> jw 1) (append slargs (list "--threads=1")) slargs))
+  ;; Claims and refutations of a mutant. Its refute text holds rows of lean_replay.aln: name, statement, tactics.
+  (def- refute-case ((suite MutantSuite) (sp MutantSpec)) -> lr/Case
+    (lr/text-case (MutantSpec-refute sp) (MutantSuite-oracle-prefix suite)))
+  ;; Names of the refutations of a mutant, or why its rows are refused.
+  (def- refute-names ((suite MutantSuite) (sp MutantSpec)) -> (values bool (list str) str)
+    (let* ((c (refute-case suite sp)) (e (lr/case-error c)) (txt (lr/refute-text c "Claims")) (i (string-find txt "\ntheorem " 0)))
+      (if (and (equal e "") (fx>= i 0)) (extract-refute-thms (sub txt i (len txt))) (values nil nil (cat "refutation: " e)))))
+  ;; Lean text of the claims and refutations of a mutant, for the check of the names that they use.
+  (def- refute-source ((suite MutantSuite) (sp MutantSpec)) -> str
+    (let ((c (refute-case suite sp))) (cat (lr/claims-text c) (lr/refute-text c "Claims"))))
   ;; Build isolated parallel JobSpecs for control oracles (`Oracle.lean` + `#print axioms`) and refutation relevance (`Refute.lean` + ThmSpans).
   (def- build-ctrl-oracle-jobs ((ctx RunCtx) (jw i64) (odir str) (rdirs (map str str)) (ms (list MutantSpec)) (idx i64)
                                 (ojobs (list any)) (ometa (list (list str))) (rjobs (list any)) (rids (list str))
@@ -2336,7 +2354,7 @@
              (lp (lean-env (cat rdir ":" (RunCtx-base ctx))))
              (has-ref (fx> (len (MutantSpec-refute sp)) 0))
              (sub-r (sh/path-join odir (cat "r" (str idx) "_" id))) (rpath (sh/path-join sub-r "Refute.lean"))
-             (rbody (if has-ref (cat (MutantSuite-oracle-prefix suite) "\n" (MutantSpec-refute sp) "\n") "")))
+             (rcase (refute-case suite sp)) (rbody (if has-ref (lr/refute-text rcase (lr/claims-module rpath)) "")))
         (bind ((ook bool) (othms (list str)) (oerr str)) (extract-refute-thms (MutantSpec-oracle sp))
           (cond
             ((not ook) (values nil nil nil nil nil nil (cat "invalid control oracle for " id ": " oerr)))
@@ -2349,15 +2367,15 @@
                    (let ((oj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list opath))) lp nil 300)))
                      (if (not has-ref)
                        (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) (cons othms ometa) rjobs rids rmeta)
-                       (bind ((rok bool) (rthms (list str)) (rerr str)) (extract-refute-thms (MutantSpec-refute sp))
+                       (bind ((rok bool) (rthms (list str)) (rerr str)) (refute-names suite sp)
                          (if (not rok) (values nil nil nil nil nil nil (cat "invalid refutation for " id ": " rerr))
                            (bind ((sok bool) (rspans (list ThmSpan)))
                              (lookup-thm-spans rthms (index-thm-col-spans (s/split-lines rbody)) nil)
                              (cond
                                ((not sok) (values nil nil nil nil nil nil (cat "refutation theorem span not found for " id)))
-                               ((not (and (sh/mkdir-p sub-r) (sh/write-atomic rpath rbody 420)))
+                               ((not (and (sh/mkdir-p sub-r) (equal (lr/write-case rpath rcase) "")))
                                 (values nil nil nil nil nil nil (cat "failed to write control Refute.lean for " id)))
-                               (t (let ((rj (vec id (append (list (RunCtx-lean ctx)) (append slargs (list rpath))) lp nil 300)))
+                               (t (let ((rj (vec id (lr/replay-file (RunCtx-lean ctx) slargs rpath) lp nil 300)))
                                     (build-ctrl-oracle-jobs ctx jw odir rdirs (cdr ms) (fx+ idx 1) (cons oj ojobs) (cons othms ometa)
                                       (cons rj rjobs) (cons id rids) (cons (cons rpath rspans) rmeta))))))))))))))))))
 
@@ -2384,6 +2402,8 @@
           (verify-ctrl-refute-loop (cdr ids) (cdr res) (cdr rmeta))
           (values nil (cat "refutation relevance (must fail inside refutation theorem on unmutated control) failed for "
                            id " (rc=" (str (at r 1)) "): " (s/trim out)))))))
+  ;; Send forged refutations through the replay that judges the real ones. "" when it refuses them all.
+  (def- forged-error ((ctx RunCtx) (dir str)) -> str (!io !fs !exec !try) (lr/self-test (RunCtx-lean ctx) dir))
   ;; Verify control oracles after exact ID/count validation (Sol H2/M3).
   (def- verify-ctrl-oracles ((ids (list str)) (res (list any)) (ometa (list (list str)))) -> (values bool str)
     (bind ((ok bool) (err str)) (check-par-ids-loop ids res)
@@ -2498,6 +2518,8 @@
                                            (bind ((svok bool) (sverr str)) (confirm-sealed-ctrl-oracles ctx jw odir rlist rdirs ms ometa)
                                              (cond ((not svok) (values nil csigs (make-map) sverr))
                                                    ((null rjobs) (values t csigs (make-map) ""))
+                                                   ((fx> (len (forged-error ctx odir)) 0)
+                                                    (values nil csigs (make-map) "kernel replay accepted a forged refutation"))
                                                    (t (bind ((rok bool) (rerr str))
                                                         (verify-ctrl-refutes rids (sh/run-parallel jw rjobs) rmeta)
                                                         (if rok (values t csigs (make-map) "") (values nil csigs (make-map) rerr)))))))))))))))))))))))))))
@@ -2523,7 +2545,7 @@
            (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o "missing roots or empty edits")))
           (t (bind ((dok bool) (def-rel str) (derr str)) (canonical-mlib-dest (MutantSuite-source suite) t)
                (bind ((rok bool) (rthms (list str)) (rerr str))
-                 (if (fx> (len (MutantSpec-refute sp)) 0) (extract-refute-thms (MutantSpec-refute sp)) (values t nil ""))
+                 (if (fx> (len (MutantSpec-refute sp)) 0) (refute-names suite sp) (values t nil ""))
                  (cond
                    ((not dok) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o derr)))
                    ((not rok) (prep-workspaces dir ctx pidx (cdr ms) (fx+ idx 1) preps (err-o rerr)))
@@ -2542,7 +2564,7 @@
                                    (cons (make-PrepItem sp mdir mlib moln (sh/path-join mlib def-rel)
                                            mroots ora-path span rthms nil) preps) outs)))))))))))))))
 
-  ;; Build `#print axioms <thm>` lines for all refutation theorems.
+  ;; Build `#print axioms <thm>` lines for all theorems.
   (def- print-axioms-lines ((thms (list str)) (acc (list str))) -> str
     (if (null thms) (string-join (reverse acc) "\n") (print-axioms-lines (cdr thms) (cons (cat "#print axioms " (car thms)) acc))))
 
@@ -2572,13 +2594,13 @@
                      (vec id (append (list lb "-R" sdir) (append slargs (list "-o" soln sext)))
                           (lean-env (RunCtx-base ctx)) nil 300))
                     ((eq kind 'sealed-refute)
-                     (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) slp nil 300))
+                     (vec id (lr/replay-file lb slargs (sh/path-join sdir "Refute.lean")) slp nil 300))
                     ((eq kind 'pruned-olean)
                      (vec id (append (list lb "-R" pdir) (append slargs (list "-o" poln pext)))
                           (lean-env (RunCtx-base ctx)) nil 300))
                     ((eq kind 'pruned-proof)
                      (vec id (append (list lb) (append slargs (list (PrepItem-proof-path p)))) plp nil 300))
-                    (t (vec id (append (list lb) (append slargs (list (sh/path-join mdir "Refute.lean")))) lp nil 300)))))
+                    (t (vec id (lr/replay-file lb slargs (sh/path-join mdir "Refute.lean")) lp nil 300)))))
         (build-jobs kind ctx jw (cdr preps) (cons job acc)))))
 
   ;; Mark all remaining preps as infra_error when sh/run-parallel returns truncated/surplus/mismatched results (Sol M3).
@@ -2639,8 +2661,8 @@
              (own
                (cond
                  ((RunCtx-oracle-p ctx)
-                  (list (sh/read-file-or (PrepItem-proof-path p) "") (MutantSpec-refute sp)))
-                 ((fx> (len (MutantSpec-refute sp)) 0) (list (MutantSpec-refute sp)))
+                  (list (sh/read-file-or (PrepItem-proof-path p) "") (refute-source (RunCtx-suite ctx) sp)))
+                 ((fx> (len (MutantSpec-refute sp)) 0) (list (refute-source (RunCtx-suite ctx) sp)))
                  (t nil)))
              (shared (if (RunCtx-oracle-p ctx) nil ptexts))
              (pts (append own shared)))
@@ -2677,9 +2699,7 @@
             (put outs id (make-MutantOutcome id thm "infra_error" tot
               (cat "error outside " thm " (" (str (ThmSpan-lo spn)) ".." (str (ThmSpan-hi spn)) ") or filtered false-kill: " (s/trim diag)))) refs snips))
           ((fx> (len (MutantSpec-refute sp)) 0)
-           (let* ((rbody (cat (MutantSuite-oracle-prefix (RunCtx-suite ctx)) "\n" (MutantSpec-refute sp) "\n"
-                              (print-axioms-lines (PrepItem-ref-thms p) nil) "\n"))
-                  (ok (sh/write-atomic (sh/path-join (PrepItem-mdir p) "Refute.lean") rbody 420)))
+           (let ((ok (equal (lr/write-case (sh/path-join (PrepItem-mdir p) "Refute.lean") (refute-case (RunCtx-suite ctx) sp)) "")))
              (if ok (collect-proof-loop ctx (cdr preps) (cdr res) ms2 outs (cons p refs) (put snips id snip))
                (collect-proof-loop ctx (cdr preps) (cdr res) ms2
                  (put outs id (make-MutantOutcome id thm "infra_error" tot "failed to write Refute.lean")) refs snips))))
@@ -2762,8 +2782,8 @@
              (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0)
                             "cannot seal fuel of mutated extraction")) next))
           ((equal new old) (prep-sealed-refutes ctx (cdr preps) ms-map outs next))
-          ((and (sh/mkdir-p sdir)
-                (sh/write-atomic (sh/path-join sdir (cat emod ".lean")) new 420))
+          ((and (sh/mkdir-p sdir) (sh/write-atomic (sh/path-join sdir (cat emod ".lean")) new 420)
+                (equal (lr/write-case (sh/path-join sdir "Refute.lean") (refute-case (RunCtx-suite ctx) sp)) ""))
            (prep-sealed-refutes ctx (cdr preps) ms-map outs (cons p next)))
           (t (prep-sealed-refutes ctx (cdr preps) ms-map
                (put outs id (make-MutantOutcome id thm "infra_error" (get-or ms-map id 0)

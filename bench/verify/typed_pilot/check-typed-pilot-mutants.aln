@@ -1,0 +1,222 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; Fresh production mutants for all three typed pilot modules. A proof error alone never counts:
+;;; an independent theorem must negate the same statement using only the new extraction.
+(import pilot_snap :as ps)
+(import pilot_faults :as pf)
+(import pilot_more_faults :as pm)
+(import verify_mutants :as vm)
+(import lean_replay :as lr)
+(import sh :as sh)
+(import str :as s)
+
+;; Every production edit of the gate, in report order.
+(def- all-faults () -> (list pf/Fault)
+  (append (pf/base-faults) (append (pm/storage) (append (pm/routing) (pm/tables)))))
+
+(struct Context (root str) (bin str) (work str) (lean str) (jobs i64))
+(type Job (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+(type Result (tuple str i64 str str i64))
+
+;; All generated files are confined to the work directory. Never import from a checkout or the clean proof cache.
+(def- extracted ((suite str)) -> str (cat suite "TypedExtracted"))
+
+;; The proof is not staged in the mutant import path until the fresh extraction has been generated.
+(def- pilot ((suite str)) -> str (cat suite "TypedPilot"))
+
+;; The snapshot holds only the files read by the extraction command and the three proof modules.
+(def- source ((ctx Context) (mod str)) -> str
+  (cat (Context-work ctx) "/bench/verify/typed_pilot/" mod ".lean"))
+
+;; Centralize failure diagnostics so incomplete or invalid test runs return a nonzero status.
+(def- fail ((msg str)) -> bool !io (progn (print-err (cat "[FAIL] typed pilot mutants: " msg)) nil))
+
+;; Reuse the freshness checker's snapshot boundary, including the source modules reached through imports.
+(def- snapshot ((ctx Context) (candidate str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((work (Context-work ctx))
+         (files (list "lean-toolchain" "bench/verify/verif_targets.aln" "bench/verify/f32_math/f32_math_roots.txt"
+                      "bench/verify/zstd/zstd_roots.txt" "bench/verify/typed_pilot/F32MathTypedPilot.lean"
+                      "bench/verify/typed_pilot/AlienDbTypedPilot.lean"
+                      "bench/verify/typed_pilot/ZstdFseTypedPilot.lean"))
+         (r (ps/copy-reg-files candidate work files))
+         (r2 (if (eq (car r) 'ok) (ps/copy-reg-tree candidate work "lib") r)))
+    (or (eq (car r2) 'ok) (fail (cdr r2)))))
+
+;; The trusted generator runs from the disposable tree, with the toolchain resolved before the copy.
+(def- extract ((ctx Context)) -> bool (!io !fs !exec !try)
+  (let* ((root (Context-root ctx)) (bin (Context-bin ctx))
+         (env (list (cons "ALIEN_TRUSTED_BIN_DIR" bin) (cons "ALIEN_TRUSTED_SCRIPTS_DIR" root)))
+         (cmd (list "/usr/bin/env" "-C" (Context-work ctx) (cat bin "/alien-run") "--lib-dir" (cat root "/lib")
+                    (cat root "/bench/verify/run_verify.aln") "--typed-pilot-extract"))
+         (r (sh/exec-timeout 300 env cmd "")))
+    (or (fx= (at r 0) 0) (fail (cat "generation failed: " (at r 1) (at r 2))))))
+
+;; Compile prelude dependencies once. This directory must never contain a pilot extraction.
+(def- preludes ((ctx Context) (mods (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null mods) t
+    (let* ((base (cat (Context-work ctx) "/pre")) (name (car mods))
+           (src (ps/read-reg-fd (Context-root ctx) (cat "bench/verify/" name ".lean")))
+           (path (cat base "/" name ".lean")))
+      (and (eq (car src) 'ok) (sh/write-atomic path (cdr src) 420)
+           (let* ((args (list (Context-lean ctx) "-j1" "-M" "12000" "-DwarningAsError=true" "-R" base
+                              "-o" (cat base "/" name ".olean") path))
+                  (r (sh/exec-timeout 300 (list (cons "LEAN_PATH" base)) args "")))
+             (if (and (fx= (at r 0) 0) (not (s/contains (cat (at r 1) (at r 2)) "sorry")))
+               (preludes ctx (cdr mods)) (fail (cat name ": " (at r 1) (at r 2)))))))))
+
+;; Stage the exact extraction and proof used by each job, for one fault or for none. The clean control additionally
+;; typechecks each frozen claim.
+(def- stage ((ctx Context) (suite str) (id str) (faults (list pf/Fault))) -> bool (!io !fs !try)
+  (let* ((dir (cat (Context-work ctx) "/" id)) (mod (extracted suite))
+         (src (sh/read-file-or (source ctx (pilot suite)) "")) (ext (sh/read-file-or (source ctx mod) ""))
+         (base (cat (Context-work ctx) "/clean-" suite "/" mod ".lean")))
+    (or (and (fx> (len src) 0) (fx> (len ext) 0) (sh/mkdir-p dir)
+             (or (null faults) (not (equal ext (sh/read-file-or base ""))))
+             (sh/write-atomic (cat dir "/" mod ".lean") ext 420)
+             (sh/write-atomic (cat dir "/Proof.lean") (if (null faults) (pf/controls src suite (all-faults)) src) 420)
+             (or (null faults) (equal (lr/write-case (cat dir "/Probe.lean") (pf/case-for src (car faults))) "")))
+        (fail (cat id ": unchanged, missing or unwritable extraction or proof, or refused claims")))))
+
+;; Compare the clean control against all checked-in generated bytes before trying any mutation.
+(def- clean-files ((ctx Context) (candidate str) (suites (list str))) -> bool (!io !fs !fs-ro !try)
+  (if (null suites) t
+    (let* ((s (car suites)) (mod (extracted s))
+           (r (ps/read-reg-fd candidate (cat "bench/verify/typed_pilot/" mod ".lean"))))
+      (and (or (and (eq (car r) 'ok) (equal (cdr r) (sh/read-file-or (source ctx mod) "")))
+               (fail (cat "stale clean extraction: " mod)))
+           (stage ctx s (cat "clean-" s) nil) (clean-files ctx candidate (cdr suites))))))
+
+;; Restore the source between cases. Empty the generated target first so even a successful no-op cannot reuse it.
+(def- prepare ((ctx Context) (fs (list pf/Fault))) -> bool (!io !fs !exec !try)
+  (if (null fs) t
+    (let* ((f (car fs)) (s (pf/Fault-suite f)) (id (pf/Fault-id f))
+           (path (cat (Context-work ctx) "/" (pf/Fault-file f))) (src (sh/read-file-or path ""))
+           (parts (s/split-str src (pf/Fault-old f))))
+      (and (or (and (fx= (length parts) 2) (not (equal (pf/Fault-old f) (pf/Fault-new f))))
+               (fail (cat id ": ambiguous or missing edit")))
+           (sh/write-atomic path (string-join parts (pf/Fault-new f)) 420)
+           (sh/write-atomic (source ctx (extracted s)) "" 420)
+           (extract ctx) (stage ctx s id (list f)) (sh/write-atomic path src 420)
+           (prepare ctx (cdr fs))))))
+
+;; The only shared import path is the three compiled prelude modules.
+(def- job ((ctx Context) (suite str) (id str) (phase str)) -> Job
+  (let* ((dir (cat (Context-work ctx) "/" id)) (lp (cat dir ":" (Context-work ctx) "/pre"))
+         (mod (cat dir "/" (extracted suite)))
+         (args (if (equal phase "compile") (list "-o" (cat mod ".olean") (cat mod ".lean"))
+                 (list (cat dir "/" phase ".lean")))))
+    (vec id (if (equal phase "Probe") (lr/replay-file (Context-lean ctx) (list "-j1") (cat dir "/Probe.lean"))
+              (append (list (Context-lean ctx) "-j1" "-M" "12000" "-DwarningAsError=true" "-R" dir) args))
+         (list (cons "LEAN_PATH" lp)) nil 300)))
+
+;; All clean modules are independently compiled and checked before generating faults.
+(def- clean-jobs ((ctx Context) (suites (list str)) (phase str)) -> (list Job)
+  (if (null suites) nil
+    (cons (job ctx (car suites) (cat "clean-" (car suites)) phase) (clean-jobs ctx (cdr suites) phase))))
+
+;; One job per production mutant in each stage, retaining stable case identities.
+(def- jobs ((ctx Context) (fs (list pf/Fault)) (phase str)) -> (list Job)
+  (if (null fs) nil
+    (cons (job ctx (pf/Fault-suite (car fs)) (pf/Fault-id (car fs)) phase) (jobs ctx (cdr fs) phase))))
+
+;; Nonsemantic failures poison the whole proof log, not merely the first diagnostic.
+(def- invalid? ((txt str)) -> bool
+  (let ((d (string-downcase txt)))
+    (or (s/contains d "timeout") (s/contains d "heartbeat") (s/contains d "timed out")
+        (s/contains d "stack overflow") (s/contains d "recursion depth") (lr/over-memory? d)
+        (s/contains d "memory limit") (s/contains d "bad_alloc") (s/contains d "unknown module")
+        (s/contains d "unexpected token") (s/contains d "unknown identifier") (s/contains d "declaration uses"))))
+
+;; Every successful stage must return exactly the requested jobs. Do not zip a short result list silently.
+(def- check ((js (list Job)) (rs (list Result)) (reject bool)) -> bool !io
+  (cond ((null js) (null rs)) ((null rs) (fail "missing job result"))
+        (else
+         (let* ((r (car rs)) (out (cat (at r 2) "\n" (at r 3))) (id (at (car js) 0))
+                (ok (if reject
+                      (and (fx= (at r 1) 1) (s/contains out "Proof.lean:") (s/contains out ": error:"))
+                      (and (fx= (at r 1) 0) (not (s/contains out "sorry"))))))
+           (if (and ok (equal id (at r 0)) (not (invalid? out))) (check (cdr js) (cdr rs) reject)
+             (fail (cat id " rc=" (str (at r 1)) ": " (s/trunc out 1200 "..."))))))))
+
+;; Public theorems of the entropy pilot that mention no extracted definition: fixnum lemmas, code tables of the format
+;; and arithmetic about prefix codes. No production edit can change them, so they are listed and never counted.
+(def- support () -> (list str)
+  (list "aFxWrap_eq_self" "aFxWrap_bounds" "aIsFix_of_bounds" "aIsFix_aFxWrap" "aIn61_of_bounds" "aRet61_of_bounds"
+        "aFxAndInt_nat" "aFxOrInt_nat" "aFxShlInt_nat" "aFxShrInt_nat" "aFxSubInt_nat"
+        "literal_code_partitions_0_to_131071" "literal_code_field_bounds" "match_code_partitions_3_to_131074"
+        "match_code_field_bounds" "fse_spread_step_odd" "fse_spread_step_coprime" "fse_transition_state_in_bounds"
+        "canonical_ranks_disjoint" "disjoint_slots_implies_prefix_free" "huff_shifted_cursor_and_sentinel_exact"
+        "huff_split_tab2_meta2_pack_exact" "quad4_u32_pair_exact" "carry_free_need_1280_exact"))
+
+;; Public theorem names of one proof file, after `suite`, in source order.
+(def- public-names ((suite str) (lines (list str))) -> (list str)
+  (cond ((null lines) nil)
+        ((s/starts-with (car lines) "theorem ")
+         (cons (cat suite "." (cadr (s/split-ws (car lines)))) (public-names suite (cdr lines))))
+        (else (public-names suite (cdr lines)))))
+
+;; Names the catalog refutes, one entry per refutation.
+(def- refuted ((fs (list pf/Fault))) -> (list str)
+  (if (null fs) nil
+    (append (each-in (pf/Fault-suite (car fs)) (pf/claims (car fs))) (refuted (cdr fs)))))
+
+;; Qualify every name with its suite.
+(def- each-in ((suite str) (names (list str))) -> (list str)
+  (if (null names) nil (cons (cat suite "." (car names)) (each-in suite (cdr names)))))
+
+;; Every public theorem is refuted exactly once or listed as support, so a new theorem without a fault fails here.
+(def- covered? ((ctx Context) (fs (list pf/Fault)) (suites (list str)) (acc (list str))) -> bool (!io !fs-ro !try)
+  (if (pairp suites)
+    (let ((lines (s/split-lines (sh/read-file-or (source ctx (pilot (car suites))) ""))))
+      (covered? ctx fs (cdr suites) (append (public-names (car suites) lines) acc)))
+    (or (equal (s/sort-strings acc) (s/sort-strings (append (refuted fs) (each-in "ZstdFse" (support)))))
+        (fail "the fault catalog and the support list do not match the public theorems"))))
+
+;; Only a clean kernel refutation of each named statement contributes to the count.
+(def- names-of ((ctx Context) (f pf/Fault)) -> (list str) (!fs-ro !try)
+  (lr/refuted-names (pf/case-for (sh/read-file-or (source ctx (pilot (pf/Fault-suite f))) "") f)))
+(def- audit ((ctx Context) (fs (list pf/Fault)) (rs (list Result)) (n i64)) -> bool (!io !fs-ro !try)
+  (cond ((null fs) (and (null rs) (fx= n (length (refuted (all-faults)))))) ((null rs) nil)
+        (else
+         (let* ((f (car fs)) (r (car rs)) (out (cat (at r 2) "\n" (at r 3))) (names (names-of ctx f)))
+           (if (and (equal (at r 0) (pf/Fault-id f)) (fx= (at r 1) 0) (not (invalid? out))
+                    (vm/check-refute-axioms-ok? out names))
+             (progn (print (cat "[KILLED] " (at r 0) ": " (string-join names ", ")))
+                    (audit ctx (cdr fs) (cdr rs) (fx+ n (length names))))
+             (fail (cat "no refutation for " (at r 0) ": " (s/trunc out 1500 "..."))))))))
+
+;; A row that redefines `AVal.nil` for the claim after it must be refused, with and without the check of its text.
+(def- hijack-refused? ((ctx Context)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((work (Context-work ctx))
+         (e (lr/hijack-error (Context-lean ctx) (cat work "/clean-F32Math:" work "/pre") (cat work "/hijack")
+              (pf/control-case (sh/read-file-or (source ctx (pilot "F32Math")) "")) " abbrev AVal.nil := AVal.int 7\n")))
+    (or (equal e "") (fail e))))
+
+;; Check the frozen proof separately from the counterexamples. A broken helper alone is insufficient.
+(def- run ((ctx Context) (candidate str)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((n (Context-jobs ctx)) (suites (list "F32Math" "AlienDb" "ZstdFse")) (fs (all-faults))
+         (c1 (clean-jobs ctx suites "compile")) (c2 (clean-jobs ctx suites "Proof"))
+         (m1 (jobs ctx fs "compile")) (m2 (jobs ctx fs "Proof")) (m3 (jobs ctx fs "Probe")))
+    (and (snapshot ctx candidate) (covered? ctx fs suites nil) (extract ctx) (clean-files ctx candidate suites)
+         (sh/mkdir-p (cat (Context-work ctx) "/pre"))
+         (preludes ctx (list "AlienPrelude" "AlienTypedPrelude" "AlienSimp"))
+         (let ((e (lr/self-test (Context-lean ctx) (Context-work ctx)))) (or (equal e "") (fail e)))
+         (check c1 (sh/run-parallel n c1) nil) (check c2 (sh/run-parallel n c2) nil)
+         (hijack-refused? ctx) (prepare ctx fs) (check m1 (sh/run-parallel n m1) nil)
+         (check m2 (sh/run-parallel n m2) t) (audit ctx fs (sh/run-parallel n m3) 0))))
+
+;; Use the same candidate/trusted-root split as verify-typed-pilot's existing freshness and parity checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let* ((args (cdr (sys-argv))) (n (if (and (fx= (length args) 2) (equal (car args) "--jobs")) (int (cadr args)) 1))
+         (root (ps/resolve-trusted-root)) (bin (ps/resolve-trusted-bin root)) (lean (ps/resolve-real-lean-bin)))
+    (cond ((or (equal root "") (equal bin "") (not (eq (car lean) 'ok)) (fx< n 1))
+           (progn (print-err "[FAIL] typed pilot mutants require trusted tools, Lean 4.36.0 and positive jobs") 1))
+          (else
+           (sh/with-temp-dir "pilot-mutants"
+             (lambda ((dir str))
+               (let ((ctx (make-Context root bin dir (cdr lean) (if (fx> n 4) 4 n))))
+                 (if (run ctx (ps/resolve-candidate-root root))
+                   (progn (print (cat "[PASS] typed pilot: " (str (length (all-faults))) " production edits, "
+                                      (str (length (refuted (all-faults)))) " public statements refuted, "
+                                      (str (length (support))) " support theorems not counted"))
+                     0)
+                   1))))))))

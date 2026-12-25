@@ -7,7 +7,8 @@
 ;;;   3. Lean rejects the unchanged proofs over the edited code with its ordinary status, every error is a failed step
 ;;;      inside a theorem, and the axiom report of each refuted theorem shows the failed step. A timeout, a limit error, an
 ;;;      unknown name or a parse error is INVALID, also when a refutation would succeed;
-;;;   4. the kernel accepts a proof that the statement is false, whose type and axioms the audit reads from the compiled file;
+;;;   4. the kernel accepts a proof that the statement is false. The audit checks the compiled file in the kernel once more
+;;;      and reads the type and the axioms from there;
 ;;;   5. a native test on the edited library reports a failure of its own. The report says whether a caller showed it, or
 ;;;      only a check that calls the guard itself. It passes only with its whole expected output and nothing else.
 ;;; A masked fault meets 1 to 4 and passes 5. A control keeps the behavior: the unchanged proofs still accept the edit, so
@@ -119,6 +120,14 @@
       "def load (dirs : List String) (m : String) : IO Environment := do"
       "  searchPathRef.set (dirs.map System.FilePath.mk ++ [(<- findSysroot) / \"lib\" / \"lean\"])"
       "  importModules #[{ module := m.toName }] {}"
+      ;; Loading a file trusts it. A proof that switched the kernel off is found only by checking it again.
+      "def rechecked (dirs : List String) (m : String) : IO Bool := do"
+      "  let env <- load dirs m"
+      "  let some i := env.getModuleIdx? m.toName | return false"
+      "  let data := env.header.moduleData[i.toNat]!"
+      "  let base <- importModules data.imports {}"
+      "  let fresh := data.constants.foldl (fun (t : Std.HashMap Name ConstantInfo) c => if c.isUnsafe || c.isPartial then t else t.insert c.name c) {}"
+      "  try discard <| base.toKernelEnv.replay fresh; return true catch e => IO.println s!\"AUDIT: {e}\"; return false"
       "def constsOf (env : Environment) (m : String) : List ConstantInfo :="
       "  match env.getModuleIdx? m.toName with"
       "  | none => []"
@@ -182,6 +191,7 @@
       "  let c0 <- load [clean, shared] \"GateClaims\""
       "  if names.isEmpty then say \"no claims\""
       "  if mode == \"clean\" then"
+      "    unless (<- rechecked [clean, shared] \"Proof\") do say \"the kernel refuses the committed proofs\""
       "    let p <- load [clean, shared] \"Proof\""
       "    let real := (constsOf p \"Proof\").filterMap fun c =>"
       "      if (c matches .thmInfo _) && !hidden p c.name && !derived p c.name && !generated.contains c.name.getString! then some c.name else none"
@@ -208,6 +218,7 @@
       "      | some u, some v => unless strip u == strip v do say s!\"the statement of {x} reads differently over the edit\""
       "      | _, _ => say s!\"no statement for {x} over the edit\""
       "    if mode == \"case\" then"
+      "      unless (<- rechecked [dir, shared] \"GateRefute\") do say \"the kernel refuses a refutation\""
       "      let r <- load [dir, shared] \"GateRefute\""
       "      for x in names do"
       "        let claim := full \"gate_claim_\" x"

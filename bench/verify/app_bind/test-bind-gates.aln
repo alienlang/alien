@@ -386,7 +386,7 @@
   (let ((r (sh/exec-cmd
              (list "/bin/sh" "-c"
                (cat "set -e; mkdir -p \"$1/bench/verify\" \"$1/tests\" \"$1/examples/alienpic\" \"$1/stand-in\"; ln -s \"$PWD/build\" \"$1/build\"; "
-                    "cp -R --reflink=auto lib \"$1/lib\"; cp bench/verify/verify_mutants.aln bench/verify/AlienPrelude.lean bench/verify/AlienTypedPrelude.lean \"$1/bench/verify/\"; "
+                    "cp -R --reflink=auto lib \"$1/lib\"; cp bench/verify/verify_mutants.aln bench/verify/lean_replay.aln bench/verify/lean_text.aln bench/verify/AlienPrelude.lean bench/verify/AlienTypedPrelude.lean \"$1/bench/verify/\"; "
                     "for d in acr app_bind web otel playground; do cp -R --reflink=auto bench/verify/$d \"$1/bench/verify/$d\"; done; "
                     "for d in web otel; do cp -R --reflink=auto tests/$d \"$1/tests/$d\"; done; "
                     "cp -R --reflink=auto examples/alienpic/playground \"$1/examples/alienpic/playground\"")

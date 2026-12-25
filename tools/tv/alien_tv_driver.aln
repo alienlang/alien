@@ -277,7 +277,7 @@
         "tools/tv/tv_witness_s1.aln" "tools/tv/tv_witness_s2.aln" "tools/tv/tv_witness_s3.aln"
         "bench/verify/run_verify.aln" "bench/verify/opt_law_obligations.aln" "bench/verify/rv_pins.aln"
         "bench/verify/core_diff.aln" "bench/verify/core_diff_laws.aln" "bench/verify/core_diff_pins.aln"
-        "bench/verify/verify_mutants.aln"
+        "bench/verify/verify_mutants.aln" "bench/verify/lean_replay.aln" "bench/verify/lean_text.aln"
         "bench/verify/rv_w7_vectors.aln" "bench/verify/rv_w8_vectors.aln"
         "bench/verify/rv_provenance.aln" "bench/verify/rv_mk_wiring.aln" "bench/verify/rv_layout.aln"
         "bench/verify/rv_collateral.aln" "bench/verify/rv_harness.aln" "bench/verify/rv_proof_value.aln"

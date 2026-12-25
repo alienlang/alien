@@ -4,13 +4,15 @@
 ;;;   2. Runs 1,024 adversarial LZ4 fuzz cases, max-distance 65535, M4 61-bit wraparound runtime check,
 ;;;      Zstd RFC 8878 atomic transitions, and 64 KiB / 1 MiB / 8 MiB O(N) zero-copy GC stats check.
 ;;;   3. Runs the M4 runtime dual-oracle wraparound kill at -O2 --strict-types.
-;;;   4. Executes all 15 semantic mutants (M1..M15) in parallel via bench/verify/verify_mutants.aln
+;;;   4. Executes 17 semantic mutants (M1..M17) and refutes all 12 public claims via bench/verify/verify_mutants.aln
 ;;;      (positive control on all 15 oracles, fail-closed unique mutation, clean extraction & .olean,
 ;;;      target-pinned oracle rejection, and constructive refutation witness proof on Lean 4.36.0).
 
+(import lean_replay :as lr)
 (import sh :as sh)
 (import str :as s)
 (import verify_mutants :as vm)
+(import codec_refute :as cr)
 
 ;; Execute command with a bounded 120 s timeout, failing closed on timeout or non-zero exit (Sol M4).
 (def- must-exec ((cmd (list str)) (label str)) -> str (!io !fs-ro !exec !try)
@@ -234,17 +236,43 @@
                   0)))))))))
 
 ;; Main CLI entry point running Gate 8a runtime/GC checks, M4 dual-oracle, and 15 parallel Lean 4.36.0 mutants.
+;; Every statement that the refutations copy from the proof file is the type of its theorem.
+(def- bound? ((lean-opt str) (src str) (ms (list vm/MutantSpec))) -> bool (!io !fs !fs-ro !exec !try)
+  (bind ((ok bool) (lean str) (why str)) (vm/discover-lean lean-opt "4.36.0")
+    (let* ((v "bench/verify/")
+           (e0 (cat (cr/oracle-error ms) (cr/head-error src)))
+           (e (if (or (not ok) (not (equal e0 ""))) (cat why e0)
+                (sh/with-temp-dir "codec-bound"
+                  (lambda ((dir str))
+                    (let ((e1 (lr/bindings-error lean dir
+                                (list (cons "AlienPrelude" (cat v "AlienPrelude.lean"))
+                                      (cons "AlienTypedPrelude" (cat v "AlienTypedPrelude.lean"))
+                                      (cons "AlienSimp" (cat v "AlienSimp.lean"))
+                                      (cons "CodecEmitExtracted" (cat v "codec/CodecEmitExtracted.lean")))
+                                (lr/bound-text src "CodecEmitProof"
+                                  "AlienPrelude AlienTypedPrelude AlienSimp CodecEmitExtracted" (cr/rows ms) 12))))
+                      ;; A row that redefines the literal 0 for the claim after it must be refused, with and without
+                      ;; the check of its text.
+                      (if (not (equal e1 "")) e1
+                        (lr/hijack-error lean dir (cat dir "/hijack")
+                          (lr/make-Case (cat "import AlienPrelude\nimport CodecEmitExtracted\n"
+                                             "open AlienPrelude CodecEmitExtracted\n") "" (cr/control-rows src) "")
+                          " instance (priority := high) : OfNat Int 0 := OfNat.mk 1\n"))))))))
+      (if (equal e "") t (progn (print-err (cat "[FAIL] codec statements: " e)) nil)))))
+
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
-  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 8)
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
     (if (not ok)
       (progn (print-err (cat "[FAIL] codec mutants: " err)) 2)
       (let* ((_ (run-runtime-gates (sh/abs-path "build/alien") (vm/RunOpts-json-out opts)))
+             (claims (sh/read-file-or "bench/verify/codec/CodecEmitProof.lean" ""))
              (suite (vm/make-MutantSuite
                       "codec_emit" "4.36.0" "bench/verify/AlienPrelude.lean" "lib/algorithms_mods/codec_emit.aln"
                       nil "bench/verify/codec/codec_roots.txt" "CodecEmitExtracted" ""
-                      "MutantExtracted" "" (lean-wire-prefix)
+                      "MutantExtracted" "" (cr/head (lean-wire-prefix) claims)
                       (list "--no-macro-cache") (list "--import-prelude" "--typed")
-                      nil (codec-mutants)))
-             (rc (vm/print-report (vm/run-mutant-suite suite opts) opts)))
+                      nil (cr/with-claims claims (codec-mutants))))
+             (rc (if (bound? (vm/RunOpts-lean-bin opts) claims (vm/MutantSuite-mutants suite))
+                   (vm/print-report (vm/run-mutant-suite suite opts) opts) 1)))
         (if (and (fx= rc 0) (not (vm/RunOpts-json-out opts))) (print "test-codec-mutants: PASS") 0)
         rc))))

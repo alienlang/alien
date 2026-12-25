@@ -51,4 +51,7 @@ To run the checks separately:
 
 # Lean 4.36.0 kernel parity, axiom checks and negative controls.
 ./build/alien-run --lib-dir lib bench/verify/typed_pilot/check-typed-pilot-parity.aln --verify-all --jobs 2
+
+# Edit the shipped sources, re-extract, and refute each frozen statement in the kernel (113 statements, 70 edits)
+./build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/typed_pilot/check-typed-pilot-mutants.aln --jobs 2
 ```

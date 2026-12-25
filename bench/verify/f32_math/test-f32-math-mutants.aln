@@ -158,12 +158,23 @@
       "(ziv-safe? exp (fxand approx-sig 536870911) err)"
       "(ziv-safe? exp (fxand approx-sig 268435455) err)")))
 
-;; Main CLI entry point verifying positive control and killing all 19 f32_math mutants.
+;; A full run must also refute the frozen statements, including corollaries that use failed helpers.
+;; Filtered runs keep the original mutant ID semantics and machine-readable report format.
+(def- public-claims ((opts vm/RunOpts)) -> i64 (!io !fs-ro !exec)
+  (let* ((lean (vm/RunOpts-lean-bin opts)) (j (vm/RunOpts-jobs opts))
+         (cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" "--lib-dir"
+                    "bench/verify/typed_pilot" "bench/verify/f32_math/check-public-claims.aln" "--jobs" (str (if (fx> j 4) 4 j))))
+         (r (sh/exec-timeout 600 nil (if (equal lean "") cmd (append cmd (list "--lean" lean))) "")))
+    (if (fx= (at r 0) 0)
+      (progn (if (or (vm/RunOpts-json-out opts) (vm/RunOpts-quiet opts)) nil (print (s/trim (at r 1)))) 0)
+      (progn (print-err (cat "[FAIL] f32_math public claims: " (at r 1) (at r 2))) 1))))
+
+;; Main CLI entry point verifying the control, all public claims and the 19 original diagnostic mutants.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let ((args (cdr (sys-argv))))
     (if (and (pairp args) (equal (car args) "--file"))
       (slice-and-extract args)
-      (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 8)
+      (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts args 4)
         (if (not ok)
           (progn (print-err (cat "[FAIL] f32_math mutants: " err)) 2)
           (let* ((self-bin (resolve-self-bin (car (sys-argv))))
@@ -176,4 +187,5 @@
                           "F32MathExtracted" "bench/verify/f32_math/F32MathProof.lean" ""
                           (list "--no-macro-cache") (list "--import-prelude" "--typed")
                           (list "-DwarningAsError=true") (f32-math-mutants))))
-            (vm/print-report (vm/run-trimmed-suite suite opts2) opts2)))))))
+            (if (or (pairp (vm/RunOpts-only-ids opts2)) (fx= (public-claims opts2) 0))
+              (vm/print-report (vm/run-trimmed-suite suite opts2) opts2) 1)))))))
