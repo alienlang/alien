@@ -1943,9 +1943,7 @@
          (bind (ok sc2 cnts nxt0 ic-n sc-n vc-n)
                (try-fast-insert-multi src pos sc mr null-p vkey sql-int-p to-int int64-v make-int64 sql-int-of sql-int sql-real sql-text sql-ext-const (SqlNull) icache scache vcache)
            (if ok
-             (let ((ic2 (if (and (fx= (vec-len ic-n) 0) (fx< nxt0 (len src)))
-                          (if (fx> (len src) 65536) (make-bulk-cache sql-int sql-real (SqlNull)) (make-int-cache 0 512 sql-int (vec-make 512 (SqlNull)))) ic-n)))
-               (exec-stream src nxt0 mx (db-with db sc2) params ic2 sc-n vc-n (push-no-rows (reverse cnts) acc)))
+             (exec-stream src nxt0 mx (db-with db sc2) params ic-n sc-n vc-n (push-no-rows (reverse cnts) acc))
              (let ((one (step-one-slow src pos mx db params)))
                (if (step-done one) (make-sqlrun (step-db one) (reverse acc))
                  (exec-stream src (step-next one) (step-mx one) (step-db one) params ic-n sc-n vc-n (cons (step-res one) acc))))))))))
