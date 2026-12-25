@@ -5474,7 +5474,7 @@
                   (list self-bin "--inner-chunk" (str cid) sec)
                   (list self-bin "--inner" sec))))
       (build-par-jobs self-bin env cwd (cdr secs) cmap
-                      (cons (vec (vec sec "") cmd env cwd 900) acc)))))
+                      (cons (vec (vec sec "") cmd env cwd 1500) acc)))))
 
 ;; Collect and print distinct [SKIP] lines from a child's output, updating the seen-skip map and count.
 (def- collect-child-skips ((lines (list str)) (seen (map str bool)) (nskip i64)) -> (pair (map str bool) i64) !io

@@ -544,7 +544,7 @@
          (stub (script (sh/path-join dir "clang") "echo 'shadowed clang' >&2\nexit 1"))
          (made (sh/exec-in-dir dir env (list "sh" "-ec" "ln -s \"$(command -v wasm-ld)\" wasm-ld") ""))
          ((shadowed EnvPairs) (list (cons "PATH" (cat dir ":" (or (cdr (car env)) "")))))
-         (found (sh/exec-in-dir dir shadowed (list "sh" "-c" "command -v clang wasm-ld") "")))
+         (found (sh/exec-in-dir dir shadowed (list "sh" "-c" "command -v clang; command -v wasm-ld") "")))
     (and stub
          (chk (fx= (at made 0) 0) (cat "link to wasm-ld: " (at made 2)))
          (chk (equal (at found 1) (cat dir "/clang\n" dir "/wasm-ld\n"))

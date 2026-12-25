@@ -12,8 +12,8 @@
 ;;;      `requires-gpu`, `requires-kvm`, `requires-device`, or `subset-covered-by:<ci-invoked-target>`.
 ;;;   4. Every allowlist entry refers to a real Makefile `test-*` target, is non-redundant, non-duplicate,
 ;;;      has a non-empty rationale, and any `subset-covered-by:<target>` points directly to a CI-invoked target.
-;;;   5. Every `tests/<domain>/` directory containing `*.aln` files is exercised by at least one Makefile
-;;;      `test-*` target recipe (or a runner `.aln` script / `build/alien-test` / `build/alien-ir-verify`
+;;;   5. Every `tests/<domain>/` directory containing `*.aln` or `*.als` files is exercised by at least one Makefile
+;;;      `test-*` target recipe (or a runner `.aln`/`.als` script / `build/alien-test` / `build/alien-ir-verify`
 ;;;      prerequisite directly referenced by a `test-*` target), verified in one O(N) corpus scan.
 
 (module ci_coverage
@@ -24,6 +24,7 @@
     parse-ci-invoked-targets
     parse-allowlist
     extract-aln-script-refs
+    extract-recipe-script-refs
     extract-test-domains
     check-ci-coverage
     run-self-test)
@@ -226,6 +227,42 @@
         (s/starts-with tr "override define ")
         (s/starts-with tr "export define ")))
 
+  ;; Strip leading Make recipe indentation (`\t`, ` `) and recipe-line prefix modifiers (`@`, `-`, `+`).
+  (def- strip-mk-recipe-prefix-loop ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (at s i)))
+        (if (or (fx= b 9) (fx= b 32) (fx= b 64) (fx= b 45) (fx= b 43))
+          (strip-mk-recipe-prefix-loop s (fx+ i 1) n)
+          i))))
+
+  ;; Strip POSIX shell comments (`#` ONLY at the start of an unquoted shell word, NOT mid-word like `a.als#suffix`).
+  (def- strip-shell-comment-loop ((s str) (i i64) (n i64) (q i64) (wstart bool)) -> str
+    (if (fx>= i n)
+      s
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((and wstart (fx= b 35)) (sub s 0 i))
+             ((fx= b 92) (strip-shell-comment-loop s (fx+ i 2) n 0 nil))
+             ((or (fx= b 39) (fx= b 34)) (strip-shell-comment-loop s (fx+ i 1) n b nil))
+             ((shell-word-sep-p b) (strip-shell-comment-loop s (fx+ i 1) n 0 t))
+             (t (strip-shell-comment-loop s (fx+ i 1) n 0 nil))))
+          ((fx= q 39)
+           (strip-shell-comment-loop s (fx+ i 1) n (if (fx= b 39) 0 39) nil))
+          (t
+           (cond
+             ((fx= b 92) (strip-shell-comment-loop s (fx+ i 2) n 34 nil))
+             ((fx= b 34) (strip-shell-comment-loop s (fx+ i 1) n 0 nil))
+             (t (strip-shell-comment-loop s (fx+ i 1) n 34 nil))))))))
+
+  (def- clean-mk-recipe-line ((ln str)) -> str
+    (let* ((n (len ln))
+           (s0 (strip-mk-recipe-prefix-loop ln 0 n))
+           (body (sub ln s0 n)))
+      (strip-shell-comment-loop body 0 (len body) 0 t)))
+
   ;; Scan logical Makefile lines in O(N), preserving rule association across blank lines and Make conditionals
   ;; while ignoring `define ... endef` macro bodies.
   (def- scan-mk-lines ((ls (list str)) (cur-tgts (list str)) (in-def bool) (tset (map str bool))
@@ -240,7 +277,7 @@
              (scan-mk-lines (cdr ls) cur-tgts (not (equal tr "endef")) tset rm irv-rev)))
           ((fx= n 0) (scan-mk-lines (cdr ls) cur-tgts nil tset rm irv-rev))
           ((fx= (at ln 0) 9)
-           (let ((rm1 (if (null cur-tgts) rm (push-recipe-line cur-tgts (strip-unquoted-comment ln) rm))))
+           (let ((rm1 (if (null cur-tgts) rm (push-recipe-line cur-tgts (clean-mk-recipe-line ln) rm))))
              (scan-mk-lines (cdr ls) cur-tgts nil tset rm1 irv-rev)))
           (t
            (let* ((clean (strip-unquoted-comment ln))
@@ -1106,9 +1143,10 @@
   ;; 4. `tests/<domain>/` Discovery & Single-Pass O(N) Exercised-Runner Tracing
   ;; ===========================================================================
 
-  ;; Advance past valid path characters in `s[i..n)`.
-  (def- skip-path-chars ((s str) (i i64) (n i64)) -> i64
-    (if (or (fx>= i n) (not (path-char-p (at s i)))) i (skip-path-chars s (fx+ i 1) n)))
+  ;; True when byte `b` separates unquoted POSIX shell words in Makefile recipes.
+  (def- shell-word-sep-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
+        (fx= b 59) (fx= b 38) (fx= b 124) (fx= b 40) (fx= b 41) (fx= b 60) (fx= b 62)))
 
   ;; True when `text` at index `i` begins a standalone repo-relative path (either start/non-path-char before `i`,
   ;; or an explicit `./` prefix preceded by start/non-path-char). Rejects `other/tests/...`.
@@ -1120,88 +1158,300 @@
        (or (fx= i 2) (not (path-char-p (at text (fx- i 3))))))
       (t nil)))
 
-  ;; Scan `text` in O(N) for repo-relative `.aln` paths beginning with `tests/` or `tools/` (including `./tests/`).
-  (def- scan-aln-refs-loop ((text str) (i i64) (n i64) (acc (list str))) -> (list str)
-    (if (fx>= i n)
-      (sort-uniq acc)
-      (let ((b (at text i)))
-        (if (and (fx= b 116)
-                 (aln-ref-boundary-p text i)
-                 (or (and (fx<= (fx+ i 6) n) (equal (sub text i (fx+ i 6)) "tests/"))
-                     (and (fx<= (fx+ i 6) n) (equal (sub text i (fx+ i 6)) "tools/"))))
-          (let* ((j (skip-path-chars text i n))
-                 (p (sub text i j)))
-            (if (and (s/ends-with p ".aln") (not (s/contains p "..")))
-              (scan-aln-refs-loop text j n (cons p acc))
-              (scan-aln-refs-loop text (fx+ i 1) n acc)))
-          (scan-aln-refs-loop text (fx+ i 1) n acc)))))
+  ;; True when repo path `p` ends with `.aln` or Typed Alien-S `.als` (Phase 1 dual-accept).
+  (def- aln-or-als-p ((p str)) -> bool
+    (or (s/ends-with p ".aln") (s/ends-with p ".als")))
 
-  ;; Extract sorted unique `(tests|tools)/*.aln` paths referenced inside `text`.
-  (def extract-aln-script-refs ((text str)) -> (list str)
-    (scan-aln-refs-loop text 0 (len text) nil))
+  ;; True when every byte of `s[i..n)` satisfies `path-char-p`.
+  (def- path-only-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (path-char-p (at s i)) (path-only-p s (fx+ i 1) n))))
 
-  ;; Extract sorted unique immediate `tests/<domain>/` directory names from repo file list `test-files` (only dirs with >=1 `.aln`).
+  ;; True when byte `b` is an Alien reader delimiter (`rt_d_w1s_pl_delim`: whitespace, `"`, `'`, `(`, `)`, `,`, `;`, `` ` ``).
+  (def- lisp-delim-p ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)
+        (fx= b 34) (fx= b 39) (fx= b 40) (fx= b 41) (fx= b 44) (fx= b 59) (fx= b 96)))
+
+  ;; True when byte `b` terminates a path token in `extract-ref-domains-loop` (Lisp/shell delimiters, NOT `+`/`\`/`@`).
+  (def- domain-delim-p ((b i64)) -> bool
+    (or (lisp-delim-p b) (fx= b 38) (fx= b 124) (fx= b 60) (fx= b 62)))
+
+  ;; Advance past non-delimiter token characters in `s[i..n)` (covers valid filename chars like `+`, `@`, `\`).
+  (def- skip-domain-token ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (domain-delim-p (at s i))) i (skip-domain-token s (fx+ i 1) n)))
+
+  ;; Extract sorted unique immediate `tests/<domain>/` directory names from repo file list `test-files` (dirs with >=1 `.aln`/`.als`).
   (def- extract-domains-loop ((files (list str)) (acc (list str))) -> (list str)
     (if (null files)
       (sort-uniq acc)
       (let ((p (car files)))
-        (if (and (s/starts-with p "tests/") (s/ends-with p ".aln"))
+        (if (and (s/starts-with p "tests/") (aln-or-als-p p))
           (let* ((rest (sub p 6 (len p)))
                  (sl (s/index-of rest "/")))
             (extract-domains-loop (cdr files)
               (if (fx> sl 0) (cons (sub rest 0 sl) acc) acc)))
           (extract-domains-loop (cdr files) acc)))))
 
-  ;; Return sorted unique `<domain>` names for every `tests/<domain>/` directory containing `*.aln` files.
+  ;; Return sorted unique `<domain>` names for every `tests/<domain>/` directory containing `*.aln` or `*.als` files.
   (def extract-test-domains ((test-files (list str))) -> (list str)
     (extract-domains-loop test-files nil))
 
-  ;; Strip `;...` Lisp comments (outside double-quoted strings) from `.aln` source so comments never fake coverage.
-  (def- strip-lisp-comment-pos ((ln str) (i i64) (n i64) (in-str bool)) -> i64
+  ;; Advance past a shebang `#!...` on line 0 (matching `rt_w1s_parse_lisp_core`), returning starting scan offset.
+  (def- skip-shebang-nl ((text str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((fx= (at text i) 10) (fx+ i 1))
+      (t (skip-shebang-nl text (fx+ i 1) n))))
+
+  (def- skip-shebang ((text str) (n i64)) -> i64
+    (if (and (fx>= n 2) (fx= (at text 0) 35) (fx= (at text 1) 33))
+      (skip-shebang-nl text 2 n)
+      0))
+
+  ;; Decode one backslash-escaped byte inside an Alien string literal (matching `rt_w1s_pl_unesc`), mapping literal
+  ;; `\"` to SOH (`1`) so embedded quotes inside string data can never spoof a closing `"` domain boundary.
+  (def- unesc-lisp-byte ((b i64)) -> i64
+    (cond ((fx= b 110) 10) ((fx= b 116) 9) ((fx= b 114) 13) ((fx= b 34) 1) (t b)))
+
+  ;; Advance past closing `|` of a token-start `|...|` bar-quoted symbol (escape-aware); returns index after `|` or `n`.
+  (def- skip-lisp-bar ((text str) (i i64) (n i64)) -> i64
     (if (fx>= i n)
       n
-      (let ((b (at ln i)))
+      (let ((b (at text i)))
         (cond
-          (in-str
-           (cond
-             ((and (fx= b 92) (fx< (fx+ i 1) n)) (strip-lisp-comment-pos ln (fx+ i 2) n t))
-             ((fx= b 34) (strip-lisp-comment-pos ln (fx+ i 1) n nil))
-             (t (strip-lisp-comment-pos ln (fx+ i 1) n t))))
-          ((fx= b 59) i)
-          ((fx= b 34) (strip-lisp-comment-pos ln (fx+ i 1) n t))
-          (t (strip-lisp-comment-pos ln (fx+ i 1) n nil))))))
+          ((fx= b 92) (skip-lisp-bar text (fx+ i 2) n))
+          ((fx= b 124) (fx+ i 1))
+          (t (skip-lisp-bar text (fx+ i 1) n))))))
 
-  ;; Return `.aln` text with all `;` line comments removed in O(N).
-  (def- strip-aln-comments-loop ((ls (list str)) (sb !strbuf)) -> str
-    (if (null ls)
+  ;; Scan double-quoted Alien string starting after opening `"`, decoding escapes into `sbuf`.
+  ;; Returns `(cons next-idx decoded)` or `(cons n "")` if unterminated (fail-closed).
+  (def- scan-lisp-str ((text str) (i i64) (n i64) (sbuf !strbuf)) -> (pair i64 str)
+    (if (fx>= i n)
+      (cons n "")
+      (let ((b (at text i)))
+        (cond
+          ((fx= b 34) (cons (fx+ i 1) (strbuf-to-str sbuf)))
+          ((fx= b 92)
+           (if (fx< (fx+ i 1) n)
+             (scan-lisp-str text (fx+ i 2) n (strbuf-push-byte! sbuf (unesc-lisp-byte (at text (fx+ i 1)))))
+             (cons n "")))
+          (t (scan-lisp-str text (fx+ i 1) n (strbuf-push-byte! sbuf b)))))))
+
+  ;; Advance past bare atom bytes up to the next Alien reader delimiter (so mid-atom `|` in `'a|b` never opens `|...|`).
+  (def- skip-lisp-atom ((text str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (lisp-delim-p (at text i))) i (skip-lisp-atom text (fx+ i 1) n)))
+
+  ;; Single-pass O(N) Alien-reader-exact comment stripper & string decoder for `.aln`/`.als` runners:
+  ;; strips `#!` and `;...` comments, consumes token-start `|...|` symbols as spaces (so `|a"b|` cannot flip
+  ;; string parity), preserves bare atoms (`'a|b`), and decodes `"..."` string escapes while dropping any string
+  ;; literal containing `..` so escaped/whitespace/special-char parent traversals never grant false coverage.
+  (def- strip-aln-comments-scan ((text str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
       (strbuf-to-str sb)
-      (let* ((ln (strip-cr (car ls)))
-             (p (strip-lisp-comment-pos ln 0 (len ln) nil)))
-        (strip-aln-comments-loop (cdr ls)
-          (strbuf-push-byte! (strbuf-push-str! sb (if (fx< p (len ln)) (sub ln 0 p) ln)) 10)))))
+      (let ((b (at text i)))
+        (cond
+          ((fx= b 59)
+           (let ((nl (string-find text "\n" i)))
+             (if (fx< nl 0)
+               (strbuf-to-str sb)
+               (strip-aln-comments-scan text (fx+ nl 1) n (strbuf-push-byte! sb 10)))))
+          ((fx= b 124)
+           (strip-aln-comments-scan text (skip-lisp-bar text (fx+ i 1) n) n (strbuf-push-byte! sb 32)))
+          ((fx= b 34)
+           (let* ((r (scan-lisp-str text (fx+ i 1) n (strbuf-new 32)))
+                  (nxt (car r))
+                  (dec (cdr r)))
+             (strip-aln-comments-scan text nxt n
+               (if (or (fx= (len dec) 0) (s/contains dec ".."))
+                 (strbuf-push-str! sb "\"\"")
+                 (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! sb 34) dec) 34)))))
+          ((and (fx= b 44) (fx< (fx+ i 1) n) (fx= (at text (fx+ i 1)) 64))
+           (strip-aln-comments-scan text (fx+ i 2) n (strbuf-push-str! sb ",@")))
+          ((lisp-delim-p b)
+           (strip-aln-comments-scan text (fx+ i 1) n (strbuf-push-byte! sb b)))
+          (t
+           (let ((ae (skip-lisp-atom text i n)))
+             (strip-aln-comments-scan text ae n (strbuf-push-str! sb (sub text i ae)))))))))
 
-  ;; Return `text` with `;` Lisp comments stripped.
+  ;; Return `.aln`/`.als` `text` with `;` comments stripped and string escapes decoded (reader-exact, O(N)).
   (def- strip-aln-comments ((text str)) -> str
-    (strip-aln-comments-loop (s/split-lines text) (strbuf-new (len text))))
+    (let ((n (len text)))
+      (strip-aln-comments-scan text (skip-shebang text n) n (strbuf-new n))))
+
+  ;; Skip balanced `$(...)` command/Make substitution starting after `$(` (`depth = 1`), respecting quotes and `\`.
+  ;; Returns index immediately after matching `)`, or `-1` if unterminated (fail-closed).
+  (def- skip-cmd-subst-paren ((s str) (i i64) (n i64) (depth i64) (q i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 39) (skip-cmd-subst-paren s (fx+ i 1) n depth (if (fx= b 39) 0 39)))
+          ((fx= q 34)
+           (cond
+             ((fx= b 92) (skip-cmd-subst-paren s (fx+ i 2) n depth 34))
+             ((fx= b 34) (skip-cmd-subst-paren s (fx+ i 1) n depth 0))
+             (t (skip-cmd-subst-paren s (fx+ i 1) n depth 34))))
+          (t
+           (cond
+             ((fx= b 92) (skip-cmd-subst-paren s (fx+ i 2) n depth 0))
+             ((or (fx= b 39) (fx= b 34)) (skip-cmd-subst-paren s (fx+ i 1) n depth b))
+             ((fx= b 40) (skip-cmd-subst-paren s (fx+ i 1) n (fx+ depth 1) 0))
+             ((fx= b 41)
+              (if (fx= depth 1) (fx+ i 1) (skip-cmd-subst-paren s (fx+ i 1) n (fx- depth 1) 0)))
+             (t (skip-cmd-subst-paren s (fx+ i 1) n depth 0))))))))
+
+  ;; Skip backtick command substitution `` `...` `` starting after opening `` ` ``; returns index after closing `` ` `` or `-1`.
+  (def- skip-backtick ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (at s i)))
+        (cond
+          ((fx= b 92) (skip-backtick s (fx+ i 2) n))
+          ((fx= b 96) (fx+ i 1))
+          (t (skip-backtick s (fx+ i 1) n))))))
+
+  ;; Scan one POSIX shell word starting at `i` in `s[0..n)` (respecting `'...'`, `"..."`, `\x`, `$(...)`, and `` `...` ``),
+  ;; mapping literal `"` and command-substitution spans to SOH (`1`) so expansions stay opaque within the same word.
+  ;; Returns `(cons next-idx decoded)` or `(cons n "")` on unterminated quote/escape/expansion (fail-closed).
+  (def- scan-shell-word-dec ((s str) (i i64) (n i64) (q i64) (wb !strbuf)) -> (pair i64 str)
+    (if (fx>= i n)
+      (if (fx= q 0) (cons n (strbuf-to-str wb)) (cons n ""))
+      (let ((b (at s i)))
+        (cond
+          ((fx= q 0)
+           (cond
+             ((shell-word-sep-p b) (cons i (strbuf-to-str wb)))
+             ((or (fx= b 39) (fx= b 34)) (scan-shell-word-dec s (fx+ i 1) n b wb))
+             ((and (fx= b 36) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
+              (let ((j (skip-cmd-subst-paren s (fx+ i 2) n 1 0)))
+                (if (fx< j 0) (cons n "") (scan-shell-word-dec s j n 0 (strbuf-push-byte! wb 1)))))
+             ((fx= b 96)
+              (let ((j (skip-backtick s (fx+ i 1) n)))
+                (if (fx< j 0) (cons n "") (scan-shell-word-dec s j n 0 (strbuf-push-byte! wb 1)))))
+             ((fx= b 92)
+              (if (fx< (fx+ i 1) n)
+                (let ((nx (at s (fx+ i 1))))
+                  (if (fx= nx 10)
+                    (scan-shell-word-dec s (fx+ i 2) n 0 wb)
+                    (scan-shell-word-dec s (fx+ i 2) n 0 (strbuf-push-byte! wb (if (fx= nx 34) 1 nx)))))
+                (cons n "")))
+             (t (scan-shell-word-dec s (fx+ i 1) n 0 (strbuf-push-byte! wb b)))))
+          ((fx= q 39)
+           (if (fx= b 39)
+             (scan-shell-word-dec s (fx+ i 1) n 0 wb)
+             (scan-shell-word-dec s (fx+ i 1) n 39 (strbuf-push-byte! wb (if (fx= b 34) 1 b)))))
+          (t
+           (cond
+             ((fx= b 34) (scan-shell-word-dec s (fx+ i 1) n 0 wb))
+             ((and (fx= b 36) (fx< (fx+ i 1) n) (fx= (at s (fx+ i 1)) 40))
+              (let ((j (skip-cmd-subst-paren s (fx+ i 2) n 1 0)))
+                (if (fx< j 0) (cons n "") (scan-shell-word-dec s j n 34 (strbuf-push-byte! wb 1)))))
+             ((fx= b 96)
+              (let ((j (skip-backtick s (fx+ i 1) n)))
+                (if (fx< j 0) (cons n "") (scan-shell-word-dec s j n 34 (strbuf-push-byte! wb 1)))))
+             ((fx= b 92)
+              (if (fx< (fx+ i 1) n)
+                (let ((nx (at s (fx+ i 1))))
+                  (cond
+                    ((fx= nx 10) (scan-shell-word-dec s (fx+ i 2) n 34 wb))
+                    ((fx= nx 34) (scan-shell-word-dec s (fx+ i 2) n 34 (strbuf-push-byte! wb 1)))
+                    ((or (fx= nx 92) (fx= nx 36) (fx= nx 96))
+                     (scan-shell-word-dec s (fx+ i 2) n 34 (strbuf-push-byte! wb nx)))
+                    (t (scan-shell-word-dec s (fx+ i 2) n 34
+                         (strbuf-push-byte! (strbuf-push-byte! wb 92) nx)))))
+                (cons n "")))
+             (t (scan-shell-word-dec s (fx+ i 1) n 34 (strbuf-push-byte! wb b)))))))))
+
+  ;; Return canonical `(tests|tools)/*.{aln,als}` path when complete decoded shell word `w` is a clean repo-relative
+  ;; runner script (with optional `./` prefix), or `""` otherwise (rejecting `..`, spaces, `;`, `'`, `,`, `+`, etc.).
+  (def- valid-runner-word ((w str)) -> str
+    (let ((p (if (s/starts-with w "./") (sub w 2 (len w)) w)))
+      (if (and (or (s/starts-with p "tests/") (s/starts-with p "tools/"))
+               (aln-or-als-p p)
+               (path-only-p p 0 (len p))
+               (not (s/contains p "..")))
+        p
+        "")))
+
+  ;; Single-pass O(N) POSIX shell-word runner-reference extractor over raw Makefile recipes: decodes each complete
+  ;; shell word via `scan-shell-word-dec`, deduplicates via `seen` in O(1), and preserves discovery order.
+  (def- extract-recipe-refs-loop ((s str) (i i64) (n i64) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((fx>= i n) (reverse acc))
+      ((shell-word-sep-p (at s i))
+       (extract-recipe-refs-loop s (fx+ i 1) n seen acc))
+      (t
+       (let* ((r (scan-shell-word-dec s i n 0 (strbuf-new 32)))
+              (nxt (car r))
+              (p (valid-runner-word (cdr r))))
+         (if (and (fx> (len p) 0) (not (has seen p)))
+           (extract-recipe-refs-loop s nxt n (put seen p t) (cons p acc))
+           (extract-recipe-refs-loop s nxt n seen acc))))))
+
+  ;; Shared end-to-end O(N) runner-reference extractor over raw Makefile recipes (CLI loading + `check-ci-coverage`).
+  (def extract-recipe-script-refs ((all-rec str)) -> (list str)
+    (extract-recipe-refs-loop all-rec 0 (len all-rec) (map) nil))
+
+  ;; Backward-compatible alias over shell-word runner extraction (end-to-end O(N)).
+  (def extract-aln-script-refs ((text str)) -> (list str)
+    (extract-recipe-script-refs text))
 
   ;; Advance past valid domain-name characters (`[a-zA-Z0-9_-]`) in `hay[i..n)`.
   (def- skip-domain-chars ((hay str) (i i64) (n i64)) -> i64
     (if (or (fx>= i n) (not (target-char-p (at hay i)))) i (skip-domain-chars hay (fx+ i 1) n)))
 
+  ;; Return `<domain>` when complete decoded POSIX shell word `w` is a clean repo-relative `tests/<domain>` or
+  ;; `tests/<domain>/...` path (optional leading `./`, no `..` or `\`), or `""` otherwise.
+  (def- valid-domain-word ((w str)) -> str
+    (let ((p (if (s/starts-with w "./") (sub w 2 (len w)) w)))
+      (if (and (s/starts-with p "tests/")
+               (not (s/contains p ".."))
+               (not (s/contains p "\\")))
+        (let* ((n (len p))
+               (dend (skip-domain-chars p 6 n)))
+          (if (and (fx> dend 6) (or (fx= dend n) (fx= (at p dend) 47)))
+            (sub p 6 dend)
+            ""))
+        "")))
+
+  ;; Single-pass O(N) POSIX shell-word domain extractor over raw Makefile recipes: validates each complete decoded
+  ;; word via `valid-domain-word` without flattening words back into text (so `'a;'te"sts"/dom/x` never credits `dom`).
+  (def- extract-recipe-domains-loop ((s str) (i i64) (n i64) (m (map str bool))) -> (map str bool)
+    (cond
+      ((fx>= i n) m)
+      ((shell-word-sep-p (at s i))
+       (extract-recipe-domains-loop s (fx+ i 1) n m))
+      (t
+       (let* ((r (scan-shell-word-dec s i n 0 (strbuf-new 32)))
+              (nxt (car r))
+              (d (valid-domain-word (cdr r))))
+         (extract-recipe-domains-loop s nxt n (if (fx> (len d) 0) (put m d t) m))))))
+
+  ;; True when string `x` is already in list `xs`.
+  (def- list-has-str-p ((x str) (xs (list str))) -> bool
+    (cond
+      ((null xs) nil)
+      ((equal x (car xs)) t)
+      (t (list-has-str-p x (cdr xs)))))
+
   ;; Single-pass O(len(hay)) scanner collecting every referenced `tests/<domain>` followed by `/` or `"`
   ;; at a valid repo-relative boundary (`tests/<dom>/`, `./tests/<dom>/`, `"tests/<dom>"`) into a membership map.
+  ;; Validates the complete non-delimiter path token before granting domain credit (rejecting `..` and `\` escapes).
   (def- extract-ref-domains-loop ((hay str) (pos i64) (n i64) (m (map str bool))) -> (map str bool)
     (let ((idx (string-find hay "tests/" pos)))
       (cond
         ((fx< idx 0) m)
         ((aln-ref-boundary-p hay idx)
          (let* ((dstart (fx+ idx 6))
-                (dend (skip-domain-chars hay dstart n)))
+                (dend (skip-domain-chars hay dstart n))
+                (pend (skip-domain-token hay idx n))
+                (tok (sub hay idx pend)))
            (if (and (fx> dend dstart)
                     (fx< dend n)
-                    (let ((b (at hay dend))) (or (fx= b 47) (fx= b 34))))
-             (extract-ref-domains-loop hay dend n (put m (sub hay dstart dend) t))
-             (extract-ref-domains-loop hay (fx+ idx 6) n m))))
+                    (let ((b (at hay dend))) (or (fx= b 47) (fx= b 34)))
+                    (not (s/contains tok ".."))
+                    (not (s/contains tok "\\")))
+             (extract-ref-domains-loop hay pend n (put m (sub hay dstart dend) t))
+             (extract-ref-domains-loop hay pend n m))))
         (t (extract-ref-domains-loop hay (fx+ idx 6) n m)))))
 
   ;; Concatenate comment-stripped text of all referenced runner scripts present in `runner-texts` in O(N).
@@ -1294,14 +1544,18 @@
            (e3 (check-targets-covered tgts ci-m al-m e2))
            (e4 (check-allowlist-entries al-ents mk-m ci-m e3))
            (all-rec (join-makefile-recipes tgts rm))
-           (refs0 (extract-aln-script-refs all-rec))
-           (refs1 (if (s/contains all-rec "build/alien-test") (sort-uniq (cons "tools/xa_run_tests.aln" refs0)) refs0))
+           (refs0 (extract-recipe-script-refs all-rec))
+           (refs1 (if (and (s/contains all-rec "build/alien-test")
+                           (not (list-has-str-p "tools/xa_run_tests.aln" refs0)))
+                    (cons "tools/xa_run_tests.aln" refs0)
+                    refs0))
            (runner-blob (join-runner-texts refs1 runner-texts (strbuf-new 8192)))
            (irv-blob (if (s/contains all-rec "build/alien-ir-verify") irv-mods ""))
-           (hay (cat all-rec "\n" irv-blob "\n" runner-blob))
-           (ref-doms (extract-ref-domains-loop hay 0 (len hay) (map)))
+           (ref-doms0 (extract-recipe-domains-loop all-rec 0 (len all-rec) (map)))
+           (hay (cat irv-blob "\n" runner-blob))
+           (ref-doms (extract-ref-domains-loop hay 0 (len hay) ref-doms0))
            (doms (extract-test-domains test-files))
-           (e5 (if (null doms) (cons "tests/ contains zero domain directories with .aln files (fail-closed)" e4)
+           (e5 (if (null doms) (cons "tests/ contains zero domain directories with .aln/.als files (fail-closed)" e4)
                  (check-domains-covered doms ref-doms e4)))
            (errs (reverse e5))
            (n-ci (count-in-map tgts ci-m 0))
@@ -1311,7 +1565,7 @@
       (vec (null errs) summary errs)))
 
   ;; ===========================================================================
-  ;; 6. Exhaustive Positive & Negative Mutant Self-Test Suite (37 checks)
+  ;; 6. Exhaustive Positive & Negative Mutant Self-Test Suite (46 checks)
   ;; ===========================================================================
 
   ;; Check one boolean self-test assertion and return updated fail count.
@@ -1324,7 +1578,7 @@
   (def- st-sum ((jid str)) -> str
     (cat "  ci-summary:\n    needs: [" jid "]\n    steps:\n      - run: test \"${{ needs." jid ".result }}\" = success\n"))
 
-  ;; Run all 37 positive and negative mutant self-tests for `ci_coverage`. Returns 0 on pass, >0 fail count on failure.
+  ;; Run all 46 positive and negative mutant self-tests for `ci_coverage`. Returns 0 on pass, >0 fail count on failure.
   (def run-self-test () -> i64 (!io !try)
     (let* ((mk-ok (cat
                     "test-var := not-a-target\n"
@@ -1397,11 +1651,11 @@
            (f6 (st-assert (not (has (parse-ci-invoked-targets yml-echo) "test-unwired")) "6. echo make fails closed" f5))
            (f18 (run-self-test-allow-dom mk-ok yml-ok al-ok files-ok rtexts f6))
            (f28 (run-self-test-shell-bypasses f18))
-           (f37 (run-self-test-rollup-matrix mk-ok f28)))
-      (if (fx= f37 0)
-        (print "[PASS] ci_coverage self-test: 37/37 positive & negative mutant checks passed")
-        (print-err (cat "[FAIL] ci_coverage self-test: " (str f37) " failure(s)")))
-      f37))
+           (f46 (run-self-test-rollup-matrix mk-ok yml-ok al-ok files-ok rtexts f28)))
+      (if (fx= f46 0)
+        (print "[PASS] ci_coverage self-test: 46/46 positive & negative mutant checks passed")
+        (print-err (cat "[FAIL] ci_coverage self-test: " (str f46) " failure(s)")))
+      f46))
 
   ;; Allowlist and domain-coverage mutant self-tests 7..18.
   (def- run-self-test-allow-dom ((mk-ok str) (yml-ok str) (al-ok str) (files-ok (list str))
@@ -1512,8 +1766,9 @@
       (st-assert (and (has (at mkr28 1) "test-g1") (has (at mkr28 1) "test-g2"))
                  "28. grouped Makefile targets (test-g1 test-g2&:) parsed cleanly" f27)))
 
-  ;; Rollup, matrix-shard, and Makefile-define self-tests 29..35.
-  (def- run-self-test-rollup-matrix ((mk-ok str) (f28 i64)) -> i64 !io
+  ;; Rollup, matrix-shard, Makefile-define, and `.als` dual-accept self-tests 29..46.
+  (def- run-self-test-rollup-matrix ((mk-ok str) (yml-ok str) (al-ok str) (files-ok (list str))
+                                     (rtexts (map str str)) (f28 i64)) -> i64 (!io !try)
     (let* ((mkr29 (parse-makefile-test-targets mk-ok))
            (f29 (st-assert (not (has (at mkr29 1) "test-not-a-rule"))
                            "29. Makefile define...endef macro body ignored" f28))
@@ -1552,6 +1807,103 @@
            (f36 (st-assert (not (has (parse-ci-invoked-targets yml-dsum) "test-dsum"))
                            "36. disabled ci-summary (if: false) fails closed" f35))
            ;; 37. Commented-out `# ${{ needs.j.result }}` or heredoc in `ci-summary` fails closed
-           (yml-csum "jobs:\n  j:\n    steps:\n      - run: make test-csum\n  ci-summary:\n    needs: [j]\n    steps:\n      - run: |\n          # ${{ needs.j.result }}\n          cat <<'EOF'\n          ${{ needs.j.result }}\n          EOF\n"))
-      (st-assert (not (has (parse-ci-invoked-targets yml-csum) "test-csum"))
-                 "37. commented or heredoc needs.<job>.result in ci-summary fails closed" f36))))
+           (yml-csum "jobs:\n  j:\n    steps:\n      - run: make test-csum\n  ci-summary:\n    needs: [j]\n    steps:\n      - run: |\n          # ${{ needs.j.result }}\n          cat <<'EOF'\n          ${{ needs.j.result }}\n          EOF\n")
+           (f37 (st-assert (not (has (parse-ci-invoked-targets yml-csum) "test-csum"))
+                           "37. commented or heredoc needs.<job>.result in ci-summary fails closed" f36))
+           ;; 38. Phase 1 `.als` dual-accept: `.als` runner refs and covered `tests/<domain>/*.als` domains pass
+           (refs38 (extract-aln-script-refs "./tests/run_s.als foo/tests/bad.als \"./tools/run_t.als\""))
+           (mk-als (cat mk-ok "test-als:\n\tbuild/alien-run --lib-dir lib tests/run_als.als\n"))
+           (yml-als (cat "jobs:\n  dom:\n    steps:\n      - run: |\n          make test-db\n          make test-dw\n          make test-als\n" (st-sum "dom")))
+           (rt-als (put rtexts "tests/run_als.als" "(def x () \"tests/alien_s/leaf_test.als\")\n"))
+           (f38 (st-assert (and (equal refs38 (list "tests/run_s.als" "tools/run_t.als"))
+                                (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/alien_s/leaf_test.als" files-ok) rt-als) 0))
+                           "38. .als runner refs and covered tests/<domain>/*.als domain pass" f37))
+           ;; 39. Phase 1 `.als` dual-accept: uncovered `tests/<domain>/*.als` domain fails closed
+           (f39 (st-assert (not (at (check-ci-coverage mk-ok yml-ok yml-ok al-ok (cons "tests/orphan_als/x_test.als" files-ok) rtexts) 0))
+                           "39. uncovered tests/<domain>/*.als domain fails closed" f38))
+           ;; 40. Multiline string literal followed by `;` comment on closing line cannot fake domain coverage
+           (rt-ml (put rtexts "tests/run_als.als" "(print \"line one\nline two\") ;; tests/orphan_ml/x_test.als\n"))
+           (f40 (st-assert (not (at (check-ci-coverage mk-als yml-als yml-als al-ok
+                                      (cons "tests/orphan_ml/x_test.als" files-ok) rt-ml) 0))
+                           "40. multiline string followed by ; comment fails closed" f39))
+           ;; 41. Parent-directory traversal (`tests/<dom>/../...`) cannot fake domain coverage for `.aln` or `.als`
+           (rt-tr (put rtexts "tests/run_als.als"
+                    "(def x () (list \"tests/orphan_tr/../web/data.txt\" \"tests/orphan_tr2/../web/x_test.aln\"))\n"))
+           (f41a (not (at (check-ci-coverage mk-als yml-als yml-als al-ok
+                            (cons "tests/orphan_tr/x_test.als" files-ok) rt-tr) 0)))
+           (f41b (not (at (check-ci-coverage mk-als yml-als yml-als al-ok
+                            (cons "tests/orphan_tr2/x_test.aln" files-ok) rt-tr) 0)))
+           (f41 (st-assert (and f41a f41b)
+                           "41. parent-directory traversal tests/<dom>/../ fails closed for .als and .aln" f40))
+           ;; 42. Independent single-bar `|a"b|`, escaped `|x\|y"z|`, mid-atom `'a|b`, and bar-quoted path cases
+           (rt-b1 (put rtexts "tests/run_als.als"
+                    "(print '|a\"b|)\n;; see \"tests/orphan_b1/x_test.als\"\n(print \"tests/alien_s/ok.als\")\n"))
+           (rt-b2 (put rtexts "tests/run_als.als" "(print '|x\\|y\"z|)\n;; see \"tests/orphan_b2/x_test.als\"\n"))
+           (rt-b3 (put rtexts "tests/run_als.als" "(print 'a|b)\n(print \"|\")\n;; see \"tests/orphan_b3/x_test.als\"\n"))
+           (rt-b4 (put rtexts "tests/run_als.als" "(print '|tests/orphan_b4/x_test.als|)\n"))
+           (f42a (and (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_b1/x_test.als" files-ok) rt-b1) 0))
+                      (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/alien_s/ok.als" files-ok) rt-b1) 0)))
+           (f42b (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_b2/x_test.als" files-ok) rt-b2) 0)))
+           (f42c (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_b3/x_test.als" files-ok) rt-b3) 0)))
+           (f42d (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_b4/x_test.als" files-ok) rt-b4) 0)))
+           (f42 (st-assert (and f42a f42b f42c f42d)
+                           "42. single bar-quoted |a\"b|, |x\\|y\"z|, mid-atom 'a|b, and bar path fail closed" f41))
+           ;; 43. Escaped `\.`, `+`, space, `\"` traversals, bare-atom `..`, nested shell `\..`, and embedded `\"` fail closed
+           (rt-esc (put rtexts "tests/run_als.als"
+                     "(def x () (list \"tests/orphan_e1/\\../web/x.als\" \"tests/orphan_e2/a+b/../../web/x.als\" \"tests/orphan_e3/a b/../web/x.als\" \"tests/orphan_e4/a\\\"b/../web/x.als\" \"tests/orphan_e5\\\"suffix/x.als\" 'tests/orphan_e6/../web/x.aln \"sh -c 'cat tests/orphan_e7/.\\\\./x'\"))\n"))
+           (f43a (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e1/x_test.als" files-ok) rt-esc) 0)))
+           (f43b (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e2/x_test.als" files-ok) rt-esc) 0)))
+           (f43c (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e3/x_test.als" files-ok) rt-esc) 0)))
+           (f43d (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e4/x_test.als" files-ok) rt-esc) 0)))
+           (f43e (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e5/x_test.als" files-ok) rt-esc) 0)))
+           (f43f (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e6/x_test.aln" files-ok) rt-esc) 0)))
+           (f43g (not (at (check-ci-coverage mk-als yml-als yml-als al-ok (cons "tests/orphan_e7/x_test.aln" files-ok) rt-esc) 0)))
+           (f43 (st-assert (and f43a f43b f43c f43d f43e f43f f43g)
+                           "43. escaped \\.., +, space, \\\", bare-atom .., nested shell \\.., & embedded \\\" fail closed" f42))
+           ;; 44. Makefile recipe shell traversals, embedded-quote spoofs, and quoted-separator prefixes fail closed
+           (mk-m4 (cat mk-ok
+                    "test-als:\n"
+                    "\tbuild/alien-run tests/orphan_m1/../web/x.aln\n"
+                    "\tbuild/alien-run tests/orphan_m2/.\\./actual.als\n"
+                    "\tbuild/alien-run \"tests/orphan_m3/a b/../../real/x.als\"\n"
+                    "\tbuild/alien-run 'tests/orphan_m4/a b/../../real/x.als'\n"
+                    "\tsh -c \"build/alien-run tests/orphan_m5/.\\./x.als\"\n"
+                    "\tbuild/alien-run 'tests/orphan_m6\"suffix/x.als'\n"
+                    "\tbuild/alien-run tests/orphan_m7\\\"suffix/x.als\n"
+                    "\tbuild/alien-run \"tests/orphan_m8\\\"suffix/x.als\"\n"
+                    "\tbuild/alien-run 'fixtures/case;'te\"sts\"/orphan_m9/x_test.aln\n"))
+           (f44a (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m1/x_test.aln" files-ok) rtexts) 0)))
+           (f44b (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m2/x_test.als" files-ok) rtexts) 0)))
+           (f44c (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m3/x_test.als" files-ok) rtexts) 0)))
+           (f44d (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m4/x_test.als" files-ok) rtexts) 0)))
+           (f44e (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m5/x_test.als" files-ok) rtexts) 0)))
+           (f44f (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m6/x_test.als" files-ok) rtexts) 0)))
+           (f44g (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m7/x_test.als" files-ok) rtexts) 0)))
+           (f44h (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m8/x_test.als" files-ok) rtexts) 0)))
+           (f44i (not (at (check-ci-coverage mk-m4 yml-als yml-als al-ok (cons "tests/orphan_m9/x_test.aln" files-ok) rtexts) 0)))
+           (f44 (st-assert (and f44a f44b f44c f44d f44e f44f f44g f44h f44i)
+                           "44. Makefile recipe shell traversals, embedded-quote & quoted-separator spoofs fail closed" f43))
+           ;; 45. Truncated/malformed `.als`/`.aln` runner refs (`+`, `,`, `..`, wrong dir/ext, quoted `;`/`'`, escaped space, mid-word `#`, `$(...)`) fail closed
+           (refs45 (extract-recipe-script-refs
+                     "build/alien-run tests/run.als+other.als tests/run.als,extra.als tests/x/../run.als lib/run.als tests/run.sh tests/ok.als tests/ok.als"))
+           (mk-m5 (cat mk-ok
+                    "test-als:\n"
+                    "\tbuild/alien-run tests/run_als.als+other.als\n"
+                    "\tbuild/alien-run tests/run_als.als,extra.als\n"
+                    "\tbuild/alien-run 'tests/run_als.als;extra.als'\n"
+                    "\tbuild/alien-run \"tests/run_als.als'extra.als\"\n"
+                    "\tbuild/alien-run tests/run_als.als\\ extra.als\n"
+                    "\tbuild/alien-run te\"sts\"/run_als.als#suffix\n"
+                    "\tbuild/alien-run $$(printf x)te\"sts\"/run_als.als\n"
+                    "\tbuild/alien-run `printf x`te\"sts\"/run_als.als\n"))
+           (f45 (st-assert (and (equal refs45 (list "tests/ok.als"))
+                                (not (at (check-ci-coverage mk-m5 yml-als yml-als al-ok (cons "tests/alien_s/leaf_test.als" files-ok) rt-als) 0)))
+                           "45. malformed/truncated runner refs never load unrelated runner" f44))
+           ;; 46. Shared `extract-recipe-script-refs` resolves shell-quoted, escaped, and Make-prefixed (`@./`) runner paths
+           (refs46 (extract-recipe-script-refs "build/alien-run te\"sts\"/run_s.als te\\sts/run_t.als"))
+           (mk-q (cat mk-ok "test-als:\n\tbuild/alien-run te\"sts\"/run_als.als\n"))
+           (mk-at (cat mk-ok "test-als:\n\t@./tests/run_als.als\n")))
+      (st-assert (and (equal refs46 (list "tests/run_s.als" "tests/run_t.als"))
+                      (at (check-ci-coverage mk-q yml-als yml-als al-ok (cons "tests/alien_s/leaf_test.als" files-ok) rt-als) 0)
+                      (at (check-ci-coverage mk-at yml-als yml-als al-ok (cons "tests/alien_s/leaf_test.als" files-ok) rt-als) 0))
+                 "46. shared extract-recipe-script-refs resolves quoted, escaped & @-prefixed runner paths" f45))))

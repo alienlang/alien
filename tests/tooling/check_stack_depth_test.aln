@@ -1302,14 +1302,14 @@
                  "real(R5-Item6): gcc -O2 red-zone leaf fails --max-bytes 8" "gcc not found")
                (let* ((p1c (cat tdir "/put.c")) (p1o (cat tdir "/put.o"))
                       (_w1 (write-file p1c "__attribute__((noinline)) void put(long *p, long v){*p=v;}\nlong f(long x){long y; put(&y,x); return y+1;}\n"))
-                      (r1 (sh/exec-cmd (list gcc "-O0" "-c" p1c "-o" p1o) ""))
+                      (r1 (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector" "-c" p1c "-o" p1o) ""))
                       (st (if (fx= (at r1 0) 0)
                             (chk-pass st "real(R5-Item1a): gcc -O0 put(&y, x) PASSES WHOLE"
                               (read-file p1o) (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
                             (chk st "real(R5-Item1a): compile put.c" nil (at r1 2))))
                       (p2c (cat tdir "/vol.c")) (p2o (cat tdir "/vol.o"))
                       (_w2 (write-file p2c "__attribute__((noinline)) int c(volatile int *p){*p=*p+1; return *p;}\n__attribute__((noinline)) int b(int x){volatile int v=x; return c(&v);}\nint a(int x){return b(x)+1;}\n"))
-                      (r2 (sh/exec-cmd (list gcc "-O0" "-c" p2c "-o" p2o) ""))
+                      (r2 (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector" "-c" p2c "-o" p2o) ""))
                       (st (if (fx= (at r2 0) 0)
                             (chk-pass st "real(R5-Item1b): gcc -O0 a -> b -> c with &v PASSES WHOLE"
                               (read-file p2o) (sd/make-verifyopts 128 nil nil nil nil nil nil "" nil))
@@ -1323,7 +1323,7 @@
                             (chk st "real(R5-Item3): compile ab.c" nil (at r3 2))))
                       (p4c (cat tdir "/rz.c")) (p4o (cat tdir "/rz.o"))
                       (_w4 (write-file p4c "long rz(long x){volatile long a[15]; a[0]=x; a[14]=x+1; return a[0]+a[14];}\n"))
-                      (r4 (sh/exec-cmd (list gcc "-O2" "-c" p4c "-o" p4o) ""))
+                      (r4 (sh/exec-cmd (list gcc "-O2" "-fno-stack-protector" "-c" p4c "-o" p4o) ""))
                       (st (if (fx= (at r4 0) 0)
                             (chk-viol st "real(R5-Item6): gcc -O2 red-zone leaf counted & fails --max-bytes 8"
                               (read-file p4o) (sd/make-verifyopts 8 nil nil nil nil nil nil "" nil) "exceeds --max-bytes 8B")
@@ -1426,8 +1426,8 @@
                    "real(R6-Fix4-gccO0): gcc -O0 &local + struct-local PASSES WHOLE" "gcc not found")
                (let* ((gc (cat tdir "/r6_g.c")) (go1 (cat tdir "/r6_g1.o")) (go2 (cat tdir "/r6_g2.o"))
                       (_wg (write-file gc rz-src))
-                      (rg1 (sh/exec-cmd (list gcc "-O1" "-c" gc "-o" go1) ""))
-                      (rg2 (sh/exec-cmd (list gcc "-O2" "-c" gc "-o" go2) ""))
+                      (rg1 (sh/exec-cmd (list gcc "-O1" "-fno-stack-protector" "-c" gc "-o" go1) ""))
+                      (rg2 (sh/exec-cmd (list gcc "-O2" "-fno-stack-protector" "-c" gc "-o" go2) ""))
                       (st (if (fx= (at rg1 0) 0)
                             (let ((bs1 (read-file go1)))
                               (chk-viol (chk-viol st
@@ -1446,14 +1446,14 @@
                             (chk st "real(R6-Fix3-OpusO2): compile g.c" nil (at rg2 2))))
                       (sc (cat tdir "/r6_sol.c")) (so2 (cat tdir "/r6_sol.o"))
                       (_ws (write-file sc sol-src))
-                      (rs2 (sh/exec-cmd (list gcc "-O2" "-c" sc "-o" so2) ""))
+                      (rs2 (sh/exec-cmd (list gcc "-O2" "-fno-stack-protector" "-c" sc "-o" so2) ""))
                       (st (if (fx= (at rs2 0) 0)
                             (chk-viol st "real(R6-Fix3-SolO2): gcc -O2 redzone_alias fails closed under --max-bytes 0"
                               (read-file so2) (sd/make-verifyopts 0 nil nil nil nil nil nil "" nil) "unbounded/unknown %rsp-derived")
                             (chk st "real(R6-Fix3-SolO2): compile redzone_alias.c" nil (at rs2 2))))
                       (lc (cat tdir "/r6_loc.c")) (lo (cat tdir "/r6_loc_gcc.o"))
                       (_wl (write-file lc loc-src))
-                      (rl (sh/exec-cmd (list gcc "-O0" "-c" lc "-o" lo) ""))
+                      (rl (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector" "-c" lc "-o" lo) ""))
                       (st (if (fx= (at rl 0) 0)
                             (chk-pass st "real(R6-Fix4-gccO0): gcc -O0 &local + struct-local PASSES WHOLE"
                               (read-file lo) (sd/default-verify-opts))
@@ -1895,7 +1895,7 @@
                (skip-chk st "real(R7-Fix4-gccO0): gcc -O0 spilled int *p = &x; *p = 1 PASSES" "gcc not found")
                (let* ((sc (cat tdir "/r7_sp_gcc.c")) (so (cat tdir "/r7_sp_gcc.o"))
                       (_w (write-file sc sp-src))
-                      (rc (sh/exec-cmd (list gcc "-O0" "-c" sc "-o" so) "")))
+                      (rc (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector" "-c" sc "-o" so) "")))
                  (if (fx= (at rc 0) 0)
                    (chk-pass st "real(R7-Fix4-gccO0): gcc -O0 spilled int *p = &x; *p = 1 PASSES"
                      (read-file so) (sd/default-verify-opts))
@@ -2418,7 +2418,7 @@
                (skip-chk st "real(R9-OpusH1-gccArr): gcc -O0 local array disp(%rbp,%rax,4) PASSES" "gcc not found")
                (let* ((sc (cat tdir "/r9_arr_gcc.c")) (so (cat tdir "/r9_arr_gcc.o"))
                       (_w (write-file sc arr-src))
-                      (rc (sh/exec-cmd (list gcc "-O0" "-c" sc "-o" so) "")))
+                      (rc (sh/exec-cmd (list gcc "-O0" "-fno-stack-protector" "-c" sc "-o" so) "")))
                  (if (fx= (at rc 0) 0)
                    (chk-pass st "real(R9-OpusH1-gccArr): gcc -O0 local array disp(%rbp,%rax,4) PASSES"
                      (read-file so) (sd/default-verify-opts))
