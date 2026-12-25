@@ -155,16 +155,16 @@
   ;; List one directory level: `#(ok sorted-names-or-error)`; files are not directories.
   ;; Precondition: `v` was built via `os-vfs-new`/`os-vfs-write` (all keys in `files` canonical, matching `os-vfs-read`/`os-vfs-stat`).
   (def os-vfs-list ((v (map str any)) (dir any)) -> (vec any)
-    (let ((files (get v "files")))
-      (cond ((and (stringp dir) (fx= (string-length dir) 1) (fx= (byte dir 0) 47)) (vec t (child-names-root files)))
-            ((not (and (stringp dir) (fx>= (string-length dir) 2) (fx= (byte dir 0) 47)
-                       (not (fx= (byte dir (fx- (string-length dir) 1)) 47))))
-             (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
-            ((not (null (get files dir))) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
-            (t (let ((names (child-names files dir)))
-                 (cond ((not (null names)) (vec t names))
-                       ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
-                       (t (vec nil (y/os-err "ERR_ENOENT" dir)))))))))
+    (if (not (and (stringp dir) (fx>= (string-length dir) 1) (fx= (byte dir 0) 47)))
+      (vec nil (y/os-err "ERR_PATH" "non-canonical directory"))
+      (let ((files (get v "files")) (dl (string-length dir)))
+        (cond ((fx= dl 1) (vec t (child-names-root files)))
+              ((fx= (byte dir (fx- dl 1)) 47) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+              ((not (null (get files dir))) (vec nil (y/os-err "ERR_ARG" (cat dir " is a file"))))
+              (t (let ((names (child-names files dir)))
+                   (cond ((not (null names)) (vec t names))
+                         ((not (os-vfs-canon-p dir)) (vec nil (y/os-err "ERR_PATH" "non-canonical directory")))
+                         (t (vec nil (y/os-err "ERR_ENOENT" dir))))))))))
 
   ;; Check proper ancestors of length >= min-len against the full manifest; skips prefixes shorter than any file.
   (def- parent-file-min-p ((files (map str any)) (path str) (i i64) (min-len i64)) -> bool
@@ -396,20 +396,52 @@
                       (dir-acc-miss acc p lk slot))))))))
         (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 nil) files)))
 
-  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc: `(stringp p)` refinement
-  ;; enables inline loads; checking `/` at `dlen` and last char `dir[dlen-1]` rejects siblings before `string-eq-at`.
+  ;; Pack leaf segment `p[i..n)` (1..7 bytes, NO '/') into 56-bit BE i64, or -1 if '/' found.
+  (def- scan-pk7-leaf ((p str) (i i64) (n i64) (sh i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((b (byte p i)))
+        (if (fx= b 47) -1 (scan-pk7-leaf p (fx+ i 1) n (fx- sh 8) (fxor acc (fxshl b sh)))))))
+
+  ;; Convert accumulated unique 56-bit BE leaf key list into an affine dedup map (cold overflow/subdir bridge).
+  (def- pks-list->map ((m (!map str bool)) (xs list)) -> (map str bool)
+    (if (null xs) m (pks-list->map (put m (spk->str-go (strbuf-new 7) (car xs) 48) t) (cdr xs))))
+
+  ;; Fill unboxed `!i64-vec` from `<=32` unique 56-bit BE leaf keys (`spks` arg 0 -> `__pwf`).
+  (def- list->spks! ((spks !i64-vec) (xs list) (i i64)) -> !i64-vec
+    (if (null xs) spks (list->spks! (i64-vec-set spks i (car xs)) (cdr xs) (fx+ i 1))))
+
+  ;; Cold map-dedup insert for `child-names` on nested subdirs (`sl >= 0`) or `>= 8B` names (non-acyclic: 1 copy).
+  (def- child-names-map ((acc any) (p str) (plen i64)) -> any
+    (if (fx< plen 0) (child-names-map acc p 0)
+      (let* ((m (if (mapp acc) acc (pks-list->map (map) acc)))
+             (sl (bytes-find-byte p plen 47))
+             (seg (sub p plen (if (fx< sl 0) (string-length p) sl))))
+        (if (get m seg) m (put m seg t)))))
+
+  ;; Deduplicate one non-root directory level's children without `(cat dir "/")` alloc: fuses `dir[dlen-1]` + `'/'`
+  ;; into one `bytes-u16-at` prefilter and collects `1..7B` direct leaves into a zero-HAMT `(list i64)` sorted via
+  ;; `spks->sorted2` when `cnt <= 32` (falling back to `pks-list->map` + `map-keys` for subdirs, `>=8B`, or `>32`).
   (def- child-names ((files (map str any)) (dir str)) -> (list str)
-    (let ((dlen (string-length dir)) (plen (fx+ (string-length dir) 1)) (blast (byte dir (fx- (string-length dir) 1))))
-      (map-keys
-        (map-fold (lambda ((acc (map str bool)) (p any) (_v any)) -> (map str bool)
-                    (if (and (stringp p) (fx> (string-length p) plen) (fx= (byte p dlen) 47)
-                             (fx= (byte p (fx- dlen 1)) blast) (or (fx= dlen 2) (string-eq-at p 0 dir)))
-                      (let ((sl (bytes-find-byte p plen 47)))
-                        (if (fx< sl 0)
-                          (put acc (sub p plen (string-length p)) t)
-                          (let ((seg (sub p plen sl))) (if (get acc seg) acc (put acc seg t)))))
+    (let* ((dlen (string-length dir)) (d1 (fx- dlen 1)) (plen (fx+ dlen 1))
+           (t16 (fxor (byte dir d1) 12032))
+           (res (map-fold
+                  (lambda ((acc any) (p any) (_v any)) -> any
+                    (if (and (stringp p) (fx> (string-length p) plen) (fx= (bytes-u16-at p d1) t16)
+                             (or (fx= d1 1) (string-eq-at p 0 dir)))
+                      (let ((pn (string-length p)))
+                        (if (and (not (mapp acc)) (fx<= (fx- pn plen) 7))
+                          (let ((pk (scan-pk7-leaf p plen pn 48 0)))
+                            (if (fx>= pk 0) (cons pk acc) (child-names-map acc p plen)))
+                          (child-names-map acc p plen)))
                       acc))
-                  (map) files))))
+                  nil files)))
+      (cond
+        ((null res) nil)
+        ((mapp res) (map-keys res))
+        (t (let ((cnt (length res)))
+             (if (fx<= cnt 32)
+               (spks->sorted2 (list->spks! (i64-vec-make cnt 0) res 0) cnt 0 72057594037927936 -1 -1 nil)
+               (map-keys (pks-list->map (map) res))))))))
 
   ;; A manifest quota is a non-negative fixnum; reject malformed runtime values before arithmetic.
   (def- quota-p ((x any)) -> bool

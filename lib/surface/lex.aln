@@ -193,10 +193,12 @@
                  (skip-trivia s end n eline ecol nil (cons c acc))))))
           (t (values nil idx line col (if (null acc) nil (reverse acc))))))))
 
-  ;; Scans horizontal spaces and tabs (32, 9) without crossing newlines, returning end index (jcol = col + (j - idx)).
+  ;; Scans horizontal spaces and tabs (32, 9) without crossing newlines using 4-space SWAR skip (jcol = col + (j - idx)).
   (def- scan-horiz-ws ((s str) (idx i64) (n i64)) -> i64
-    (if (fx>= idx n) idx
-      (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx))))
+    (cond
+      ((and (fx<= (fx+ idx 4) n) (fx= (bytes-u32-at s idx) 538976288)) (scan-horiz-ws s (fx+ idx 4) n))
+      ((fx>= idx n) idx)
+      (t (let ((cc (byte s idx))) (if (or (fx= cc 32) (fx= cc 9)) (scan-horiz-ws s (fx+ idx 1) n) idx)))))
 
   ;; Collects same-line trailing // or end-of-line single-line /* */ comments without consuming LF (zero-alloc values).
   (def- scan-trail-loop ((s str) (idx i64) (n i64) (line i64) (col i64) (acc list))
@@ -234,9 +236,13 @@
 
   ;; ---- String, backtick raw-ident, identifier, and numeric scanners ----
 
-  ;; Scans contiguous plain identifier continuation bytes [A-Za-z0-9_].
+  ;; Scans contiguous plain identifier continuation bytes [A-Za-z0-9_] with 4-byte pure-fixnum SWAR lowercase [a-z] skip.
   (def- scan-ident ((s str) (idx i64) (n i64)) -> i64
     (cond
+      ((and (fx<= (fx+ idx 4) n)
+            (let ((w (bytes-u32-at s idx)))
+              (fx= (fxand (fxor w (fxor (fx- w 1633771873) (fx+ w 84215045))) 2155905152) 0)))
+       (scan-ident s (fx+ idx 4) n))
       ((fx>= idx n) idx)
       ((is-ident-cont (byte s idx)) (scan-ident s (fx+ idx 1) n))
       (t idx)))
@@ -463,15 +469,21 @@
       ((null b) a)
       (t (prepend-rev (reverse a) b))))
 
-  ;; Zero-alloc single-line unescaped quoted scanner: returns closing quote index, or -1 on escape/CR/LF/EOF.
+  ;; Zero-alloc single-line unescaped quoted scanner using SIMD `bytes-find-json-special` for `"` strings; returns closing quote index or -1.
   (def- scan-plain-quoted ((s str) (idx i64) (n i64) (term i64)) -> i64
-    (if (fx>= idx n)
-      -1
-      (let ((cc (byte s idx)))
-        (cond
-          ((fx= cc term) idx)
-          ((or (fx= cc 92) (fx= cc 10) (fx= cc 13)) -1)
-          (t (scan-plain-quoted s (fx+ idx 1) n term))))))
+    (cond
+      ((fx>= idx n) -1)
+      ((fx= term 34)
+       (let ((j (bytes-find-json-special s idx n)))
+         (if (fx>= j n) -1
+           (let ((cc (byte s j)))
+             (cond ((fx= cc 34) j)
+                   ((or (fx= cc 92) (fx= cc 10) (fx= cc 13)) -1)
+                   (t (scan-plain-quoted s (fx+ j 1) n 34)))))))
+      (t (let ((cc (byte s idx)))
+           (cond ((fx= cc term) idx)
+                 ((or (fx= cc 92) (fx= cc 10) (fx= cc 13)) -1)
+                 (t (scan-plain-quoted s (fx+ idx 1) n term)))))))
 
   ;; Attaches trailing comments to one finished token (8 args instead of 13; direct fast paths for non-ws, 1-space, and LF).
   (def- emit-tok-and-loop ((s str) (n i64) (tok Tok) (end i64) (eline i64) (ecol i64)
@@ -640,15 +652,15 @@
               (vec 'ok (vec sheb (list eof-tok) nil)))))
         (lex-loop src 0 n 1 1 t nil nil nil))))
 
-  ;; Tight 3-arg backwards copy once `has-loop` is already proven true (zero per-token span/kind checks).
-  (def- fill-tok-vec-only! ((dst (!vec Tok)) (rxs list) (i i64)) -> (vec Tok)
+  ;; Tight 3-arg backwards copy once `has-loop` is already proven true (typed `(list Tok)` -> zero per-token struct check).
+  (def- fill-tok-vec-only! ((dst (!vec Tok)) (rxs (list Tok)) (i i64)) -> (vec Tok)
     (if (null rxs)
       (let ((done dst)) done)
       (fill-tok-vec-only! (put dst i (car rxs)) (cdr rxs) (fx- i 1))))
 
-  ;; Fills a statically typed (!vec Tok) backwards from reversed token list rxs (`dst` first -> `__pwf`, zero COW check).
+  ;; Fills a statically typed (!vec Tok) backwards from reversed token list rxs (`dst` first -> `__pwf`, typed `(list Tok)`).
   ;; Pre-filters by integer span `end - start in 3..5`; once `has-loop` fires, switches to zero-check `fill-tok-vec-only!`.
-  (def- fill-tok-vec-info! ((dst (!vec Tok)) (rxs list) (i i64)) -> (values (vec Tok) bool)
+  (def- fill-tok-vec-info! ((dst (!vec Tok)) (rxs (list Tok)) (i i64)) -> (values (vec Tok) bool)
     (if (null rxs)
       (let ((done dst)) (values done nil))
       (let* ((t0 (car rxs))
@@ -665,7 +677,7 @@
           (fill-tok-vec-info! (put dst i t0) (cdr rxs) (fx- i 1))))))
 
   ;; Converts non-empty reversed token list (eof-tok . prev) directly into (values (vec Tok) has-loop).
-  (def- rev-list->tok-vec-info ((rtoks list)) -> (values (vec Tok) bool)
+  (def- rev-list->tok-vec-info ((rtoks (list Tok))) -> (values (vec Tok) bool)
     (let* ((n (length rtoks))
            (eof-tok (car rtoks))
            ((dst (!vec Tok)) (vec-make n eof-tok)))

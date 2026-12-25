@@ -77,44 +77,48 @@
       (let* ((en0 (car ens))
              (ek0 (vec-ref en0 0)))
         (cond
+          ((eq ek0 'atom)
+           (if (null sns)
+             nil
+             (let (((s0 SNodeRec) (car sns))
+                   (ep (vec-ref en0 1)))
+               (if (or (and (stringp ep)
+                            (let ((raw (snoderec-raw s0)) (st (snoderec-tag s0)))
+                              (or (and (or (eq st 'sym) (eq st 'int) (eq st 'str) (eq st 'f64))
+                                       (let ((rn (string-length raw)))
+                                         (and (fx> rn 0) (fx= rn (string-length ep))
+                                              (or (and (eq raw ep) (not (and (fx= rn 1) (fx= (byte raw 0) 46))))
+                                                  (case rn
+                                                    ((1) (let ((b (byte raw 0))) (and (not (fx= b 46)) (fx= b (byte ep 0)))))
+                                                    ((2) (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)))
+                                                    ((3) (and (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)) (fx= (byte raw 2) (byte ep 2))))
+                                                    ((4) (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0)))
+                                                    ((5 6 7) (and (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0))
+                                                                  (fx= (bytes-u32-at raw (fx- rn 4)) (bytes-u32-at ep (fx- rn 4)))))
+                                                    ((8) (u64= (bytes-u64-at raw 0) (bytes-u64-at ep 0)))
+                                                    (else (string-eq-at raw 0 ep)))))))
+                                  (snode-atom-eq-p s0 ep))))
+                       (sub-oracle s0 en0 d))
+                 (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+                 nil))))
+          ((and (eq ek0 'list) (fx< d 64))
+           (if (null sns)
+             nil
+             (let* (((s0 SNodeRec) (car sns)) (st (snoderec-tag s0)))
+               (cond
+                 ((eq st 'list)
+                  (let ((ss (snoderec-val s0)))
+                    (if (or (and (pairp ss) (snode-emit-list-fast ss (vec-ref en0 1) (fx+ d 1) sub-oracle))
+                            (sub-oracle s0 en0 d))
+                      (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+                      nil)))
+                 ((eq st 'nil)
+                  (if (null (emit-skip-cmt-local (vec-ref en0 1)))
+                    (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
+                    nil))
+                 (t (if (sub-oracle s0 en0 d) (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle) nil))))))
           ((eq ek0 'cmt) (snode-emit-list-fast sns (cdr ens) d sub-oracle))
           ((null sns) nil)
-          ((eq ek0 'atom)
-           (let (((s0 SNodeRec) (car sns))
-                 (ep (vec-ref en0 1)))
-             (if (or (and (stringp ep)
-                          (let ((raw (snoderec-raw s0)) (st (snoderec-tag s0)))
-                            (or (and (or (eq st 'sym) (eq st 'int) (eq st 'str) (eq st 'f64))
-                                     (let ((rn (string-length raw)))
-                                       (and (fx> rn 0) (fx= rn (string-length ep))
-                                            (not (and (fx= rn 1) (fx= (byte raw 0) 46)))
-                                            (or (eq raw ep)
-                                                (cond
-                                                  ((fx= rn 1) (fx= (byte raw 0) (byte ep 0)))
-                                                  ((fx= rn 2) (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)))
-                                                  ((fx= rn 4) (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0)))
-                                                  ((fx= rn 3) (and (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)) (fx= (byte raw 2) (byte ep 2))))
-                                                  ((fx<= rn 8) (and (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0))
-                                                                    (fx= (bytes-u32-at raw (fx- rn 4)) (bytes-u32-at ep (fx- rn 4)))))
-                                                  (t (string-eq-at raw 0 ep)))))))
-                                (snode-atom-eq-p s0 ep))))
-                     (sub-oracle s0 en0 d))
-               (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
-               nil)))
-          ((and (eq ek0 'list) (fx< d 64))
-           (let* (((s0 SNodeRec) (car sns)) (st (snoderec-tag s0)))
-             (cond
-               ((eq st 'list)
-                (let ((ss (snoderec-val s0)))
-                  (if (or (and (pairp ss) (snode-emit-list-fast ss (vec-ref en0 1) (fx+ d 1) sub-oracle))
-                          (sub-oracle s0 en0 d))
-                    (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
-                    nil)))
-               ((eq st 'nil)
-                (if (null (emit-skip-cmt-local (vec-ref en0 1)))
-                  (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
-                  nil))
-               (t (if (sub-oracle s0 en0 d) (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle) nil)))))
           (t
            (if (snode-emit-eq-fast (car sns) en0 d sub-oracle)
              (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
@@ -613,12 +617,17 @@
                 (cdr ritems))
           (cons (snode-with-trail hd (list-cat (snode-trail hd) extra)) (cdr ritems))))))
 
-  ;; Returns `1073741824` iff child `c` itself or any descendant of `c` carries a non-blank comment.
+  ;; Returns `1073741824` iff child `c` itself or any descendant of `c` carries a non-blank comment (fast O(1) nil skip).
   (def- snode-child-cmt-bit ((c SNodeRec)) -> i64
-    (if (or (not (fx= (fxand (snoderec-col c) 1073741824) 0))
-            (comments-have-nonblank-p (snoderec-lead c))
-            (comments-have-nonblank-p (snoderec-trail c)))
-      1073741824 0))
+    (if (not (fx= (fxand (snoderec-col c) 1073741824) 0))
+      1073741824
+      (let ((ld (snoderec-lead c))
+            (tr (snoderec-trail c)))
+        (cond
+          ((and (null ld) (null tr)) 0)
+          ((or (comments-have-nonblank-p ld) (comments-have-nonblank-p tr))
+           1073741824)
+          (t 0)))))
 
   ;; Returns `1073741824` iff any SNode in `xs` carries an own or descendant non-blank comment.
   (def- snode-list-cmt-bit ((xs list)) -> i64
@@ -676,10 +685,10 @@
                   (cons (car r2) (cons (car r1) (cons (car xs) nil)))
                   (reverse xs)))))))))
 
-  ;; Builds the SNode for a closed (...) or #(...) frame (fast reverse when kind has no dot-marker bit 4).
+  ;; Builds the SNode for a closed (...) or #(...) frame (fast O(1) comment-bit from `kind` bit 30 when non-dotted).
   (def- close-frame-node ((kind i64) (ritems list) (fstart i64) (end i64)
                           (fline i64) (fcol i64) (flead list) (pre-close list)) -> any
-    (let ((is-vec (or (fx= kind 2) (fx= kind 6))))
+    (let* ((k0 (fxand kind 7)) (is-vec (or (fx= k0 2) (fx= k0 6))))
       (cond
         ((null ritems)
          (let* ((has-ic (and (not (null pre-close)) (comments-have-nonblank-p pre-close)))
@@ -691,12 +700,13 @@
                        (t "()"))))
            (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline
                        (if has-ic (fxor fcol 1073741824) fcol) flead nil)))
-        ((fx= (fxand kind 4) 0)
+        ((fx= (fxand k0 4) 0)
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
-                (elems (rev-snode-list r2)))
-           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline
-                       (fxor fcol (snode-list-cmt-bit elems)) flead nil)))
-        ((and (fx= kind 5) (frame-dot-penult-p ritems))
+                (elems (rev-snode-list r2))
+                (cb (fxor (fxand kind 1073741824)
+                          (if (and (not (null pre-close)) (comments-have-nonblank-p pre-close)) 1073741824 0))))
+           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline (fxor fcol cb) flead nil)))
+        ((and (fx= k0 5) (frame-dot-penult-p ritems))
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
                 (tail (undot-item (car r2)))
                 (pfx-elems (undot-rev (cdr (cdr r2)) nil))
@@ -719,31 +729,31 @@
     (flead list)
     (pfdepth i64))
 
-  ;; Attaches a trailing comment onto a finished wrapped node with zero-alloc same-line and newline+indent fast paths.
-  (def- attach-and-continue ((s str) (idx i64) (n i64) (line i64) (col i64) (node any)
+  ;; Attaches a trailing comment onto a finished wrapped node with zero-alloc same-line/newline fast paths,
+  ;; folding child comment-presence bit 30 directly into `kind` to avoid a second O(N) walk on frame close.
+  (def- attach-and-continue ((s str) (idx i64) (n i64) (line i64) (col i64) (node SNodeRec)
                              (items list) (kind i64) (parents list) (shebang any) (fdepth i64))
     -> (tuple sym any)
     (let* ((j (scan-horiz-ws s idx n))
            (jcol (fx+ col (fx- j idx))))
       (if (fx>= j n)
-        (parse-loop s j n line jcol nil (cons node items) nil kind parents shebang fdepth 0)
+        (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0)
         (let ((cj (byte s j)))
           (cond
             ((fx= cj 59)
              (bind ((eol i64) c) (read-line-comment s j n line jcol)
-               (let ((node2 (snode-with-trail node (list-cat (snode-trail node) (list c)))))
-                 (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil kind parents shebang fdepth 0))))
+               (let ((node2 (snode-with-trail node (list-cat (snoderec-trail node) (list c)))))
+                 (parse-loop s eol n line (fx+ jcol (fx- eol j)) nil (cons node2 items) nil (fxor kind 1073741824) parents shebang fdepth 0))))
             ((fx> cj 32)
-             (parse-tok s j n line jcol nil (cons node items) nil kind parents shebang fdepth 0))
+             (parse-tok s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0))
             ((fx= cj 10)
-             (let* ((j1 (fx+ j 1))
-                    (k (scan-horiz-ws s j1 n)))
+             (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)) (k1 (fxor kind (snode-child-cmt-bit node))))
                (if (and (fx< k n)
                         (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 59)))))
-                 (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil kind parents shebang fdepth 0)
-                 (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil kind parents shebang fdepth 0))))
+                 (parse-tok s k n (fx+ line 1) (fx+ 1 (fx- k j1)) nil (cons node items) nil k1 parents shebang fdepth 0)
+                 (parse-loop s j1 n (fx+ line 1) 1 t (cons node items) nil k1 parents shebang fdepth 0))))
             (t
-             (parse-loop s j n line jcol nil (cons node items) nil kind parents shebang fdepth 0)))))))
+             (parse-loop s j n line jcol nil (cons node items) nil (fxor kind (snode-child-cmt-bit node)) parents shebang fdepth 0)))))))
 
   ;; Handles ')' closure inside parse-loop, validating balance, quotes, and vector dotted pairs.
   (def- handle-rparen ((s str) (next i64) (n i64) (line i64) (ncol i64) (lead list)
@@ -751,7 +761,7 @@
     (cond
       ((null parents) (suffix-lex-check s next n "Unexpected ')'"))
       ((not (null pfx)) (suffix-lex-check s next n "Dangling quote before ')'"))
-      ((and (fx= kind 6) (frame-dot-penult-p items))
+      ((and (fx= (fxand kind 7) 6) (frame-dot-penult-p items))
        (suffix-lex-check s next n "Dotted pair syntax not allowed inside vector literal"))
       (t
        (let* ((fr (car parents))
