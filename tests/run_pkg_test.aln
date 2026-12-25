@@ -342,6 +342,7 @@
 ;;;         FileMetaData + PageHeader (v1/v2) validator and canonical minimal Parquet 1.0
 ;;;         encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback, AArch64 -O2 under
 ;;;         qemu-aarch64, and Wasm32 compact).
+;;;   resp_checked Redis / Valkey RESP2 and RESP3 checked pipeline and canonical request encoders.
 ;;;   ebml_checked ebml_checked RFC 8794 EBML v1 & Matroska/WebM anti-CVE container validator and canonical
 ;;;         single-track WebM/Matroska encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
@@ -1321,8 +1322,8 @@
     nil nil tally))
 
 ;; Run a Lean-verified checked codec suite across all native modes, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-(def- run-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
-                         (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+(def- run-checked-codec-wasm ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
+                              (wasm-flags (list str)) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien (cat name " --strict-types --caps none") file
       (list "--strict-types" "--caps" "none") marker (all-modes))
@@ -1331,7 +1332,13 @@
             "--file" file)
       nil nil)
     (run-pure-a64 repo-dir alien tmp-dir name file)
-    (run-pure-wasm32-compact repo-dir alien tmp-dir name file)))
+    (run-pure-wasm32-opts repo-dir alien tmp-dir name file (append (list "--wasm-compact" "--wasm-no-tail-call") wasm-flags)
+      " compact/no-tail-call" "_cmp")))
+
+;; Run a checked codec suite with the default compact Wasm profile.
+(def- run-checked-codec ((repo-dir str) (alien str) (tmp-dir str) (name str) (file str) (marker str)
+                         (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (run-checked-codec-wasm repo-dir alien tmp-dir name file marker nil tally))
 
 ;; Checked codec suites shared by their parent section and their own `<name>` section: (name test-file marker).
 (def- checked-codec-specs () -> (list (list str))
@@ -4864,6 +4871,10 @@
     (sec "tiff_checked" '((rat run-checked-codec "tiff_checked" "tests/stdlib/checked/tiff_checked_test.aln" "TIFF_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "mqtt_checked" '((rat run-checked-codec "mqtt_checked" "tests/stdlib/checked/mqtt_checked_test.aln" "MQTT_CHECKED_OK ALL_TESTS_PASSED")))
     (sec "parquet_checked" '((rat run-checked-codec "parquet_checked" "tests/stdlib/checked/parquet_checked_test.aln" "PARQUET_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section resp_checked: RESP2/RESP3 framing and byte-exact encoder conformance. The exact 512-continuation
+    ;; boundary needs about 448 KiB of Wasm shadow stack, more than the 192 KiB default of --wasm-compact.
+    (sec "resp_checked" '((rat run-checked-codec-wasm "resp_checked" "tests/stdlib/checked/resp_checked_test.aln" "RESP_CHECKED_OK ALL_TESTS_PASSED"
+                               ("--wasm-stack-size" "512"))))
     ;; Section ebml_checked: checked RFC 8794 EBML v1 & Matroska/WebM anti-CVE codec conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "ebml_checked" '((rat run-checked-codec "ebml_checked" "tests/stdlib/checked/ebml_checked_test.aln" "EBML_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
@@ -5321,7 +5332,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "resp_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5369,7 +5380,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "resp_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand "all" into every unique section name, deduplicating repeated names in deterministic order.

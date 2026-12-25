@@ -690,13 +690,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**424** Lean 4 proof files prove **16,260 public / 23,017 total deduplicated theorems** with
+**426** Lean 4 proof files prove **16,313 public / 23,095 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 147
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 149
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -709,7 +709,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/PostgreSQL/MQTT
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -727,7 +727,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-pgwire-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -3856,6 +3856,71 @@ promotion into `.github/workflows/multi-target.yml`).
     source span counts. For closed `decide +kernel` witnesses, it also proves the negated claim on the
     mutant, so a stuck reduction on its own cannot count as a kill. The gate also runs 500,000 generated
     cases, 2,400 guard cases and 10,000 raw byte inputs.
+<a id="redis-and-valkey-resp"></a>
+
+- **Checked Redis and Valkey RESP2/RESP3 pipelines (`bench/verify/resp_checked/`):**
+  - **Directory / Files:** [`bench/verify/resp_checked/`](../bench/verify/resp_checked/) (`RespCheckedExtracted`, `RespCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 53
+  - **Total Theorems:** 78
+  - **Make Target / Notes:** `make verify-resp-checked RESP_MUTANT_JOBS=2` verifies 64 typed roots from
+    [`lib/resp_checked.aln`](../lib/resp_checked.aln) with Lean 4.36.0. The proofs concern the typed
+    definitions, not machine code.
+  - **Production guarantees:** the 43 public / 68 total theorems of
+    [`RespCheckedProof.lean`](../bench/verify/resp_checked/RespCheckedProof.lean), where 22 public theorems
+    quantify over their inputs and 21 fix exact boundary records. Each holds under its stated hypotheses.
+    - `validate_sound` relates the pipeline, for any valid slice and budgets, to a sequence of complete
+      forests built from checked node transitions. `walk_sound` builds each forest and tracks its live
+      continuations and whether a push may appear.
+    - `continuation_step` gives the exact 512-continuation bound and its propagation for every state.
+    - `inner_push_rejected` excludes nested pushes under all flags and budgets.
+    - `prefix_rollback` protects every committed counter. `integer_range` is the signed 64-bit range check.
+    - Encoder equalities specify whole byte lists, including decimal value preservation, binary payloads and
+      the empty failure sentinel. Payload lengths above 268,435,456 bytes are outside their hypotheses.
+  - **Generated helpers:** the 10 theorems of `RespCheckedExtracted.lean` are not functional guarantees.
+    Eight `resp_checked_*_spec` theorems only restate that the fuel of a recursive definition is nonnegative.
+    Two `*_aval_bridge` theorems equate the boxed and typed forms of `between` and `valid?`.
+  - **Mutation gate:** the [runner](../bench/verify/resp_checked/test-resp-mutants.aln) checks 305 production
+    edits, with at least one pinned to each of the 43 public theorems. Every edit must fail at run time, fail
+    the proof of its pinned theorem inside that theorem's own source lines, and admit a kernel proof that the
+    pinned statement is false on the mutant, quantifiers included. The lemmas used by the pinned proof must
+    still check, so a cascade never counts. Exactly five edits (`R164` to `R168`) weaken the decimal overflow
+    guard and stop at the runtime's checked 61-bit range error, raised in `unsigned` itself, instead of an
+    assertion. The unmodified full proof must pass first. Fuzzing covers 500,000 structured pipelines and
+    10,000 raw slices.
+  - **Usage:** Import `resp_checked` as `r`. Pass `(r/resp-meta-new)` once, then reuse the returned record
+    in `(r/resp-validate-into b off end flags max-bytes max-frames max-nodes max-depth m)`.
+    Slots 0 through 7 hold status, complete frames, relative bytes consumed, last top-level tag, nodes,
+    peak aggregate depth, counted payload bytes (including verbatim tags), and attribute count. An empty
+    slice succeeds. A failed frame contributes nothing. Resume at `off + consumed` after adding bytes.
+    The wire byte, frame and node limits apply to the pipeline. Scalar depth is zero; empty containers
+    count as one level. Final children and siblings use tail calls; at most 512 simultaneous non-final
+    child continuations are allowed to bound native stack use independently of the caller's depth limit.
+    `--wasm-compact` reserves only 192 KiB of shadow stack, enough for about 170. Pass
+    `--wasm-stack-size 512` to reach the full bound, otherwise deeper input stops with a `Stack overflow` error.
+  - **Policy:** Inline commands and streamed lengths are never accepted. Bit 1 adds fixed-length RESP3
+    to RESP2, retaining `$-1` and `*-1`. Bit 2 requires nonempty arrays of non-null bulks. A push must be
+    a top-level frame or the value of top-level attributes. Bits 4 and 8 forbid pushes and errors at every
+    level. Bit 16 checks UTF-8 on simple strings, both error types and verbatim strings,
+    rejecting DEL and C0 except tab. Bulk strings stay binary. Attributes include their following value.
+    Integer and big-number signs are optional; the only special doubles are `inf`, `-inf` and `nan`,
+    following the [Redis protocol specification](https://redis.io/docs/latest/develop/reference/protocol-spec/).
+    `-nan` is rejected per the RESP3 specification as of Redis 7.2, although older servers could send it.
+  - **Nested push precedence:** No flag word accepts a push inside an array, map, set, push or attribute entry.
+    The version check comes first, then the policy bits, then the position:
+    - `-3` for the 16 even flag words (bit 1 off, RESP2), where `>` is not a type.
+    - `-10` for the 12 odd flag words with bit 2 (commands only) or bit 4 (no push).
+    - `-5` for the remaining RESP3 flag words `1`, `9`, `17` and `25`.
+
+    The `policy_matrix` theorem fixes the code of all 32 flag words, `inner_push_rejected` proves the rejection for
+    every input, and the runtime fixtures check all 160 combinations of flag word and enclosing type.
+  - **Status:** `0` success, `-1` arguments (including flags outside 0..31 or short metadata), `-2` incomplete
+    frame, `-3` unknown or disabled type, `-4` invalid number or length, `-5` syntax or delimiter, `-6` byte
+    limit (including truncation at a clipped boundary), `-7` frame limit, `-8` node limit, `-9` depth or
+    continuation limit, `-10` policy, `-11` strict text. Lengths and counts must fit a nonnegative Alien
+    fixnum apart from legacy nulls. `resp-encode-int` takes `int` to cover the full signed 64-bit range.
+    Encoders return an empty vector on invalid input or if the wire image exceeds the vector size limit.
+
 - **Checked RFC 8794 EBML v1 & Matroska/WebM Anti-CVE Framing Codec & Canonical Single-Track Encoder (`bench/verify/ebml_checked/`):**
   - **Directory / Files:** [`bench/verify/ebml_checked/`](../bench/verify/ebml_checked/) (`EbmlCheckedExtracted`, `EbmlCheckedProof`)
   - **Files:** 2
@@ -4022,9 +4087,9 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Make Target / Notes:** `make verify-browser-render` (also run by `make verify` and `make check`; Tier-1 mechanically extracted Lean 4.36.0 proofs over zero-import pure [`lib/browser/render_math.aln`](../lib/browser/render_math.aln) with 42 mirrored production kernels = 21 direct 1-to-1 full-definition mirrors plus 21 structurally pinned compound/sub-AST kernels and 0 unpinned standalone exports, mechanically pinned with strict export uniqueness, per-file exact qualified helper checks, anti-shadowing checks, full ordered signatures, and O(N) structural AST checks across 35 production function pins in 10 `lib/browser/*.aln` modules plus 7 resolved-import pins and 5 transitive helper pins in `lib/common_util.aln` and `lib/browser/limits.aln` by [`bench/verify/browser/check-browser-render-extraction.aln`](../bench/verify/browser/check-browser-render-extraction.aln), verifying CSS number and math-expression bit packing, exact `10^8` scanner overflow threshold, box sizing and min/max clamping against exact mathematical percentages, Q4 floor/span clipping, 8-byte-headroom `fill-end`/`u64-lane?` guard equivalence and zero-trap `AVal` bounds, sc=2 text and card-band guards establishing all admission invariants (`min_p <= plen`, text-range, width/height, `w = tw`, exact `band-lo`/`band-hi`, and `body1` row-length invariants), and `div255`/gradient/alpha-blend ranges and monotonicity; `0 sorry`, `0` custom axioms, paired with differential production parity and exhaustive 16,777,216/16,777,216 byte-triple `v15-blend-channel`, 65,536/65,536 byte-pair `v15-eff-opacity`, and 65,026/65,026 `[0..65025]` `v15-div255-exact` oracle checks in [`tests/browser/test_browser_render_math.aln`](../tests/browser/test_browser_render_math.aln))
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **424**
-  - **Public Theorems:** **16,260**
-  - **Total Theorems:** **23,017**
+  - **Files:** **426**
+  - **Public Theorems:** **16,313**
+  - **Total Theorems:** **23,095**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
