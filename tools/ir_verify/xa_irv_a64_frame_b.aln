@@ -1,5 +1,4 @@
 ;;; tools/ir_verify/xa_irv_a64_frame_b.aln -- Contiguous companion shard split from tools/ir_verify/xa_irv_a64_frame.aln.
-
 ;; Post-step hook of the AArch64 step (xav-a64-step-inst) on its post-state `nst`: a dead scratch spill
 ;; (xav-a64-dead-spill-p) marks its stack word (eslots bit 4), a call-clobbered-dead own-stack spill marks
 ;; its stack word (eslots bit 8), and handler/call MV delivery facts advance (xav-a64-hdlv-post). A call leaves x16/x17
@@ -28,7 +27,6 @@
                  (h1 (if (fx= cd7 0) h0 (fxor (fxor cd7 256) (fxand h0 (fxxor 2251799813685247 -1))))))
             (put (put n2 16 (fxor (at n2 16) 196608)) 31 h1))
           n2)))))
-
 ;; Handler delivery facts (state slot 31, `hdlv`), set at a catch-handler entry (xav-a64-hdl-hdlv) or after a cleared
 ;; multi-value call (xav-a64-step-post) and only weakened afterwards: bits 1..7 (DLV) the dead lanes x1..x7 still as
 ;; left; 256 (FRESH) the multi-value count [x28 + 216] and marker [x28 + 224] unchanged; 512 (MKOK) the entry marker
@@ -49,7 +47,6 @@
                    33 (fxand (at n2 33) clr))
               22 (if (xav-a64-elig-reg-p (xav-i3 ins) (at st 22)) (fxor (at n2 22) (xav-bit d)) (at n2 22))))
           n2)))))
-
 ;; Dead scratch bits (hdlv 51..58) after `ins` from facts `h`: a write retires its registers, while a copy of a dead
 ;; register or a whole-word reload of a marked dead stack word (eslots bit 4) at or above sp into x8 or x11..x17 makes
 ;; the destination dead (a stale word below sp keeps its mark but grants no spill permission).
@@ -67,7 +64,6 @@
          (bind (is-stk boff) (xav-a64-stk-base-off (xav-i2 ins) st)
            (let ((w (fx+ boff (xav-i3 ins))))
              (if (and is-stk (fx>= w (at st 0)) (fx= (fxand (get-or (at st 23) w 0) 4) 4)) (fxor d (xav-bit rd)) d))))))))
-
 ;; Handler delivery facts of a CFG join of states `a` and `b` (xav-a64-st-merge): the lane, count and flag facts hold
 ;; only when they hold on both edges (AND), and a register stays dead scratch when it is an unknown-offset pointer on an
 ;; edge and, on each edge, either dead scratch or no frame, stack, TC or catch pointer at all.
@@ -347,9 +343,9 @@
                  (values s2 sp-unk tc 0)))
               ((or (fx= base 31) is-x29 (and (fx>= base 0) (fx< base 31) (not (fx= (fxand spm (xav-bit base)) 0))))
                (values sp-sa (fxor sp-unk vall) tc 0))
-              ((and (fx= base 28) (fx>= lo 512) (fx< lo 8704) (or (eq op 'str-x) (eq op 'stur-x) (eq op 'str-d) (eq op 'stur-d)))
+              ((and (fx= base 28) (fx>= lo 512) (fx< lo 8704) (fx= (fxand lo 7) 0) (or (eq op 'str-x) (eq op 'stur-x) (eq op 'str-d) (eq op 'stur-d)))
                (values sp-sa sp-unk (xav-a64-sa-tc-put tc lo v1) 0))
-              ((and (fx= base 28) (fx>= lo 512) (fx< lo 8696) (or (eq op 'stp-off) (eq op 'stp-d-off)))
+              ((and (fx= base 28) (fx>= lo 512) (fx< lo 8696) (fx= (fxand lo 7) 0) (or (eq op 'stp-off) (eq op 'stp-d-off)))
                (values sp-sa sp-unk (xav-a64-sa-tc-put (xav-a64-sa-tc-put tc lo v1) (fx+ lo 8) v2) 0))
               ((or (fx= base 28) (and (fx>= base 0) (fx< base 31) (not (fx= (fxand tcm (xav-bit base)) 0))))
                (values sp-sa sp-unk (xav-a64-sa-tc-or-unk tc vall) 0))
@@ -470,6 +466,9 @@
     ((and (not (null sp-off)) (has sp-off b)) (values (xav-a64-sa-stk-read sp-sa sp-unk (fx+ (get sp-off b) off) w) 0))
     ((or (fx= b 31) (and (fx>= b 0) (fx< b 31) (not (fx= (fxand spm (xav-bit b)) 0)))) (values (xav-a64-sa-stk-all sp-sa sp-unk) 0))
     ((fx= b 28) (xav-a64-sa-tc-read-info tc off w tc-probe))
+    ((and (fx>= b 0) (fx< b 30) (not (null sp-off)) (has sp-off (fx+ 600 b)))
+     (let ((lo (if (fixnump off) (fx+ (get sp-off (fx+ 600 b)) off) -1)))
+       (if (fx>= lo 0) (xav-a64-sa-tc-read-info tc lo w tc-probe) (values (fxor 512 (xav-a64-sa-tc-out tc)) 4294967296))))
     ((and (fx>= b 0) (fx< b 31) (not (fx= (fxand tcm (xav-bit b)) 0))) (values (fxor 512 (xav-a64-sa-tc-out tc)) 4294967296))
     (t (values (xav-a64-p-get b p0 p1 p2 p3 p4 p5) 0))))
 
@@ -497,6 +496,10 @@
                   (t (fx* -4096 (xav-i3 ins)))))
             (s0 (if (null sp-off) nil (xav-a64-spoff-del sp-off d))))
        (values sp-rel (put (if (null s0) (map) s0) d (fx+ bo dl)))))
+    ((and (or (eq op 'mov-rr) (eq op 'add-i) (eq op 'sub-i) (eq op 'add-i12) (eq op 'sub-i12))
+          (fixnump d) (fx>= d 0) (fx< d 30) (not (fx= d 28)) (not (fx= d 29))
+          (or (equal sr 28) (and (fixnump sr) (fx>= sr 0) (fx< sr 30) (not (null sp-off)) (has sp-off (fx+ 600 sr)))))
+     (values sp-rel (xav-a64-sa-step-tc-alu op ins d sr sp-off)))
     ((and (eq op 'sub-i) (fx= d 0) (equal (xav-i3 ins) 5) (fixnump sr) (fx>= sr 0) (fx< sr 19)
           (not (null sp-off)) (has sp-off (fx+ 100 sr)))
      (let* ((v (get sp-off (fx+ 100 sr))) (s0 (xav-a64-spoff-del sp-off 0)))
@@ -1216,18 +1219,24 @@
            (at sv 6) (at sv 7) (at sv 8) (at sv 9) (at sv 10) (at sv 11) (at sv 12) (at sv 13) (at sv 14) (at sv 15) (at sv 16) acc)
          (if dead
            (xav-a64-sa-solve inq1 in-m cfg fctx acc1 (fx- fuel 1))
-           (let* ((last-ins (at imap (fx- (cdr br) 1)))
-                  (lop (car last-ins))
-                  (is-bc (eq lop 'bcond))
-                  (ft (fx+ b 1)))
-             (if (not (or is-bc (eq lop 'cbz) (eq lop 'cbnz)))
-               (bind (m1 inq2) (xav-a64-sa-push-q (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg)) st-out in-m inq1)
-                 (xav-a64-sa-solve inq2 m1 cfg fctx acc1 (fx- fuel 1)))
-               (let* ((z0-dead (and (eq lop 'cbnz) (equal (xav-i1 last-ins) 0)
-                                    (not (fx= (fxand (at st-out 9) 2147483648) 0))))
-                      (succs (if (and z0-dead (fx< ft (nth 2 cfg)))
-                               (list ft)
-                               (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) (nth 4 cfg) (nth 5 cfg))))
+           (bind (in-m0 inq0a)
+             (let ((addr (nth 4 cfg)))
+               (if (null addr)
+                 (values in-m inq1)
+                 (let ((so-h (xav-a64-spoff-del-tc (at st-out 15))))
+                   (xav-a64-sa-push-q addr (if (eq so-h (at st-out 15)) st-out (put st-out 15 so-h)) in-m inq1))))
+             (let* ((last-ins (at imap (fx- (cdr br) 1)))
+                    (lop (car last-ins))
+                    (is-bc (eq lop 'bcond))
+                    (ft (fx+ b 1)))
+               (if (not (or is-bc (eq lop 'cbz) (eq lop 'cbnz)))
+                 (bind (m1 inq2) (xav-a64-sa-push-q (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg)) st-out in-m0 inq0a)
+                   (xav-a64-sa-solve inq2 m1 cfg fctx acc1 (fx- fuel 1)))
+                 (let* ((z0-dead (and (eq lop 'cbnz) (equal (xav-i1 last-ins) 0)
+                                      (not (fx= (fxand (at st-out 9) 2147483648) 0))))
+                        (succs (if (and z0-dead (fx< ft (nth 2 cfg)))
+                                 (list ft)
+                                 (xav-a64-x9-succs imap bmap b (nth 2 cfg) (nth 3 cfg) nil (nth 5 cfg))))
                       (bcc (if is-bc (xav-i1 last-ins) ""))
                       (is-eq-ne (and is-bc (or (equal bcc "eq") (equal bcc "ne"))))
                       (has-gen (not (fx= (fxand (fxor (at st-out 0) (fxor (at st-out 1) (fxor (at st-out 2)
@@ -1316,7 +1325,7 @@
                    (bind (st-tk acc3) (xav-a64-sa-tag0-oc st-tk4 acc2 fctx (car br) (fx- (cdr br) 1) t)
                      (if (and (or (not (eq st-ft st-out)) (not (eq st-tk st-out))) (fx< ft (nth 2 cfg)))
                        (bind (m0 inq0)
-                         (xav-a64-sa-push-q (list ft) st-ft in-m inq1)
+                         (xav-a64-sa-push-q (list ft) st-ft in-m0 inq0a)
                          (let ((other
                                  (cond
                                    ((and (pairp succs) (fx= (car succs) ft)) (cdr succs))
@@ -1324,8 +1333,8 @@
                                    (t succs))))
                            (bind (m1 inq2) (xav-a64-sa-push-q other st-tk m0 inq0)
                              (xav-a64-sa-solve inq2 m1 cfg fctx acc3 (fx- fuel 1)))))
-                       (bind (m1 inq2) (xav-a64-sa-push-q succs st-tk in-m inq1)
-                         (xav-a64-sa-solve inq2 m1 cfg fctx acc3 (fx- fuel 1)))))))))))))))
+                       (bind (m1 inq2) (xav-a64-sa-push-q succs st-tk in-m0 inq0a)
+                         (xav-a64-sa-solve inq2 m1 cfg fctx acc3 (fx- fuel 1))))))))))))))))
 
 ;; Run one CFG summary pass over `cfg` under `fctx` from entry state `(p0, p1, p3, p4, p5, fp0, fp1, fph, spm0, tcm0)`.
 (def xav-a64-sa-run-pass ((cfg list) (fctx vec) (p0 i64) (p1 i64) (p3 i64) (p4 i64) (p5 i64)

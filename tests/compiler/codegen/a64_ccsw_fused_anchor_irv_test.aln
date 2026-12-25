@@ -113,31 +113,112 @@
     ((def-anchors-reg-p (rec-defs (car recs)) vname reg) t)
     (t (any-rec-def-anchors-reg-p (cdr recs) vname reg))))
 
-;; True when `defs` anchors `vname` to a `ubfm` instruction in `mir` writing its anchored register.
-(def- def-anchors-ubfm-p ((defs list) (mir list) (vname str)) -> bool
+;; True when `mir[s, k)` contains an instruction writing GPR `reg` (e.g. a reload before a retargeted `ubfm`).
+(def- mir-writes-gpr-in-p ((mir list) (s i64) (k i64) (reg i64)) -> bool
+  (if (fx>= s k)
+    nil
+    (let ((ins (nth s mir)))
+      (if (and (pairp ins) (not (eq (car ins) 'lbl)) (not (member (car ins) '(b bcond cbz cbnz tbz tbnz str-x stur-x stp-off cmp-i cmp-r)))
+               (fx>= (length ins) 2) (equal (nth 1 ins) reg))
+        t
+        (mir-writes-gpr-in-p mir (fx+ s 1) k reg)))))
+
+;; True when `defs` in `rec` anchors some def (matching `prefix`, or "" for any) to a retargeted `(ubfm dst src ...)`
+;; with `dst != src` (and `dst` in `[min-dst, max-dst]`) preceded inside the same `imap` run by a write to `src`.
+(def- def-retargeted-ubfm-p ((defs list) (mir list) (entries list) (prefix str) (min-dst i64) (max-dst i64)) -> bool
   (if (null defs)
     nil
     (let ((d (car defs)))
-      (if (and (pairp d) (fx>= (length d) 3) (equal (nth 0 d) vname)
+      (if (and (pairp d) (fx>= (length d) 3) (stringp (nth 0 d))
+               (or (equal prefix "") (s/starts-with (nth 0 d) prefix))
                (pairp (nth 1 d)) (pairp (car (nth 1 d)))
                (eq (car (car (nth 1 d))) 'main) (numberp (nth 1 (car (nth 1 d)))))
         (let* ((k (nth 1 (car (nth 1 d))))
+               (ins (if (and (fx>= k 0) (fx< k (length mir))) (nth k mir) nil))
+               (en (if (and (pairp ins) (eq (car ins) 'ubfm) (numberp (nth 1 ins)) (numberp (nth 2 ins))
+                            (not (fx= (nth 1 ins) (nth 2 ins)))
+                            (fx>= (nth 1 ins) min-dst) (fx<= (nth 1 ins) max-dst)
+                            (equal (nth 2 d) (cat "x" (str (nth 1 ins)))))
+                     (find-imap-covering entries k) nil)))
+          (if (and (not (null en)) (fx< (nth 3 en) k) (mir-writes-gpr-in-p mir (nth 3 en) k (nth 2 ins)))
+            t
+            (def-retargeted-ubfm-p (cdr defs) mir entries prefix min-dst max-dst)))
+        (def-retargeted-ubfm-p (cdr defs) mir entries prefix min-dst max-dst)))))
+
+;; True when `rec` has a retargeted `ubfm` def anchor matching `prefix` with destination GPR in `[min-dst, max-dst]`.
+(def- rec-retargeted-ubfm-p ((rec list) (prefix str) (min-dst i64) (max-dst i64)) -> bool
+  (if (null rec)
+    nil
+    (let ((mir (nth 4 rec))
+          (entries (cdr (cdr (nth 3 (nth 2 (nth 6 rec)))))))
+      (def-retargeted-ubfm-p (rec-defs rec) mir entries prefix min-dst max-dst))))
+
+;; True when `mir` contains `(add-i dst base off)` with `base >= 19` and `dst < 16` (hoisted loop-invariant base address).
+(def- mir-has-hoisted-base-p ((mir list)) -> bool
+  (if (null mir)
+    nil
+    (let ((ins (car mir)))
+      (if (and (pairp ins) (eq (car ins) 'add-i) (numberp (nth 1 ins)) (numberp (nth 2 ins))
+               (fx>= (nth 1 ins) 1) (fx< (nth 1 ins) 16) (fx>= (nth 2 ins) 19) (fx<= (nth 2 ins) 22))
+        t
+        (mir-has-hoisted-base-p (cdr mir))))))
+
+;; True when no def in `defs` starts with `prefix`.
+(def- defs-lack-prefix-p ((defs list) (prefix str)) -> bool
+  (if (null defs)
+    t
+    (let ((d (car defs)))
+      (if (and (pairp d) (stringp (nth 0 d)) (s/starts-with (nth 0 d) prefix))
+        nil
+        (defs-lack-prefix-p (cdr defs) prefix)))))
+
+;; True when `defs` anchors some value to an instruction `(op ...)` in `mir` writing its anchored GPR.
+(def- defs-anchor-op-p ((defs list) (mir list) (op sym)) -> bool
+  (if (null defs)
+    nil
+    (let ((d (car defs)))
+      (if (and (pairp d) (fx>= (length d) 3) (pairp (nth 1 d)) (pairp (car (nth 1 d)))
+               (eq (car (car (nth 1 d))) 'main) (numberp (nth 1 (car (nth 1 d)))))
+        (let* ((k (nth 1 (car (nth 1 d))))
                (ins (if (and (fx>= k 0) (fx< k (length mir))) (nth k mir) nil)))
-          (if (and (pairp ins) (eq (car ins) 'ubfm) (numberp (nth 1 ins))
+          (if (and (pairp ins) (eq (car ins) op) (numberp (nth 1 ins))
                    (equal (nth 2 d) (cat "x" (str (nth 1 ins)))))
             t
-            (def-anchors-ubfm-p (cdr defs) mir vname)))
-        (def-anchors-ubfm-p (cdr defs) mir vname)))))
+            (defs-anchor-op-p (cdr defs) mir op)))
+        (defs-anchor-op-p (cdr defs) mir op)))))
 
-;; True when any record in `recs` anchors `vname` at a `ubfm` instruction writing its anchored register.
-(def- any-rec-def-anchors-ubfm-p ((recs list) (vname str)) -> bool
-  (if (null recs)
-    nil
-    (let* ((rec (car recs))
-           (mir (if (and (pairp rec) (fx>= (length rec) 5)) (nth 4 rec) nil)))
-      (if (def-anchors-ubfm-p (rec-defs rec) mir vname)
-        t
-        (any-rec-def-anchors-ubfm-p (cdr recs) vname)))))
+;; Self-contained overflow-branch fusion repro exercising `xa-be-a64-ev-ovf-br-fused-p` on both `adds-r` and `subs-r`.
+(def- ovf-pin-repro-src () -> str
+  (cat "(def ovf-pin ((a i64) (b i64) (xs any)) -> any\n"
+       "  (cons (+ a b) (cons (- a b) xs)))\n"
+       "(def main () -> i64\n"
+       "  (let ((r (ovf-pin 10 3 nil)))\n"
+       "    (if (pairp r) (car r) 0)))\n"
+       "(main)\n"))
+
+;; Self-contained 4x-unrolled f64-vec reverse-load loop triggering preheader base hoisting + same-arm `lv_rb_lv*` selects.
+(def- rev-load-repro-src () -> str
+  (cat "(def rfft-rev-repro ((ore &f64-vec) (oim &f64-vec) (tmp !f64-vec) (mk0 i64) (j i64) (cnt i64)) -> !f64-vec\n"
+       "  (cond\n"
+       "    ((fx<= (fx+ j 4) cnt)\n"
+       "     (let* ((p0 (fx- mk0 j)) (p1 (fx- p0 1)) (p2 (fx- p0 2)) (p3 (fx- p0 3))\n"
+       "            (j1 (fx+ j 1)) (j2 (fx+ j 2)) (j3 (fx+ j 3))\n"
+       "            ((t1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set tmp\n"
+       "              j (f64-vec-ref ore p0)) j1 (f64-vec-ref ore p1)) j2 (f64-vec-ref ore p2)) j3 (f64-vec-ref ore p3)))\n"
+       "            ((t2 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set t1\n"
+       "              (fx+ 512 j) (f64-vec-ref oim p0)) (fx+ 512 j1) (f64-vec-ref oim p1))\n"
+       "              (fx+ 512 j2) (f64-vec-ref oim p2)) (fx+ 512 j3) (f64-vec-ref oim p3))))\n"
+       "       (rfft-rev-repro ore oim t2 mk0 (fx+ j 4) cnt)))\n"
+       "    ((fx< j cnt)\n"
+       "     (let ((p0 (fx- mk0 j)))\n"
+       "       (rfft-rev-repro ore oim (f64-vec-set (f64-vec-set tmp j (f64-vec-ref ore p0)) (fx+ 512 j) (f64-vec-ref oim p0))\n"
+       "         mk0 (fx+ j 1) cnt)))\n"
+       "    (t tmp)))\n"
+       "(def main () -> i64\n"
+       "  (let* ((a (f64-vec-make 1024 1.5)) (b (f64-vec-make 1024 2.5))\n"
+       "         (out (rfft-rev-repro a b (f64-vec-make 1024 0.0) 511 0 512)))\n"
+       "    (f64-vec-len out)))\n"
+       "(main)\n"))
 
 ;; True when `mir` tail after a bridge call has reload(s), `(movz 16 7 0)`, and a nil-scrub store before frame pop.
 (def- bridge-has-scrub-p ((mir list) (seen-load bool) (seen-nil bool)) -> bool
@@ -183,16 +264,18 @@
         (if (and (pairp d) (fx>= (length d) 5)) (nth 4 d) nil))
       nil)))
 
-;; Check structural AArch64 MIR dump invariants for Fix 1, Fix 2 (all 6 arms + dead ins0), and Fix 3 (ubfm + read guard).
-(def- check-mir-shapes ((comp str) (work str)) -> i64 (!io !exec !fs)
+;; Check structural AArch64 MIR dump invariants for Fix 1, Fix 2 (all 6 arms + dead ins0), Fix 3 (ubfm + read guard), and Fix 4 (terminator preheader base-hoist).
+(def- check-mir-shapes ((irv str) (comp str) (work str)) -> i64 (!io !exec !fs)
   (let* ((lv-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-to"
                     "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln" (cat work "/loop_iv_o1.mir")))
          (f1 (ck (any-rec-bridge-scrub-p lv-recs "rt_add2")
                "Fix 1: Case-A cold-call bridge nil-scrubs saved GC slots after reload" ""))
          (db-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
                     "bench/awfy/aln/DeltaBlue.aln" (cat work "/deltablue_o2.mir")))
-         (f3a (ck (any-rec-def-anchors-ubfm-p db-recs "_r12fs_s_5")
-                "Fix 3a: Retargeted ubfm shift anchors _r12fs_s_5 to consumer root register" ""))
+         (cch-rec (find-mir-rec db-recs "c-choose"))
+         (f3a (ck (and (rec-retargeted-ubfm-p cch-rec "" 19 22)
+                       (rec-retargeted-ubfm-p cch-rec "_r12fs_s_" 0 7))
+                "Fix 3a: Retargeted ubfm shifts in c-choose anchor to consumer root (x19..x22) and arg (x0..x7) registers (j0a)" ""))
          (cex-defs (rec-defs (find-mir-rec db-recs "c-exec")))
          (f2g (ck (and (def-has-name-p cex-defs "l_267") (not (def-has-name-p cex-defs "l_268")))
                 "Fix 2g: Dead fused ins0 l_268 gets no anchor and does not strip predecessor l_267" ""))
@@ -217,8 +300,26 @@
          (f2c (check-fused-ins1 sw-recs "eval-mini" 'ubfm 14 15
                 "Fix 2c: Fused l.shr+l.and (ubfx) attributes ubfm to ins1"))
          (f2d (check-fused-ins1 sw-recs "stress-sw" 'and-r-asr -1 -1
-                "Fix 2d: Fused l.sar+l.and (shift-alu fallback) attributes and-r-asr to ins1")))
-    (fx+ f1 (fx+ f3a (fx+ f3b (fx+ f2a (fx+ f2b (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f f2g)))))))))))
+                "Fix 2d: Fused l.sar+l.and (shift-alu fallback) attributes and-r-asr to ins1"))
+         (rev-src (cat work "/rev_load_repro.aln"))
+         (_wr (write-file rev-src (rev-load-repro-src)))
+         (rev-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to" rev-src (cat work "/rev_load_o2.mir")))
+         (rev-rec (find-mir-rec rev-recs "rfft-rev-repro"))
+         (f4a (ck (and (not (null rev-rec))
+                       (mir-has-hoisted-base-p (nth 4 rev-rec))
+                       (defs-lack-prefix-p (rec-defs rev-rec) "lv_rb_lv"))
+                "Fix 4a: Empty same-arm lv_rb_lv selects do not mis-anchor to hoisted terminator base adds" ""))
+         (f4b (check-irv-files irv comp (list rev-src) 0))
+         (ovf-src (cat work "/ovf_pin_repro.aln"))
+         (_wo (write-file ovf-src (ovf-pin-repro-src)))
+         (ovf-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to" ovf-src (cat work "/ovf_pin_o2.mir")))
+         (ovf-rec (find-mir-rec ovf-recs "ovf-pin"))
+         (f4c (ck (and (not (null ovf-rec))
+                       (defs-anchor-op-p (rec-defs ovf-rec) (nth 4 ovf-rec) 'adds-r)
+                       (defs-anchor-op-p (rec-defs ovf-rec) (nth 4 ovf-rec) 'subs-r))
+                "Fix 4c: Fused overflow terminator ops adds-r and subs-r in ovf-pin retain def anchors" ""))
+         (f4d (check-irv-files irv comp (list ovf-src) 0)))
+    (fx+ f1 (fx+ f3a (fx+ f3b (fx+ f2a (fx+ f2b (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f (fx+ f2g (fx+ f4a (fx+ f4b (fx+ f4c f4d)))))))))))))))
 
 ;; Run full AArch64 IR-Verify gate inside `work`.
 (def- run-suite ((work str)) -> i64 (!io !exec !fs)
@@ -235,7 +336,7 @@
                       "lib/os/net_wpan.aln"
                       "lib/asn1.aln"))
          (f-irv (check-irv-files irv comp files 0))
-         (f-mir (check-mir-shapes comp work))
+         (f-mir (check-mir-shapes irv comp work))
          (fails (fx+ f-irv f-mir)))
     (print (if (fx= fails 0) "a64_ccsw_fused_anchor_irv_test: PASS"
              (cat "a64_ccsw_fused_anchor_irv_test: FAIL (" (cat (str fails) ")"))))

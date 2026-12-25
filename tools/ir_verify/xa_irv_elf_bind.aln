@@ -6,7 +6,6 @@
   (if (fx= i n)
     acc
     (xav-elf-le s off n (fx+ i 1) (fxor acc (fxshl (at s (fx+ off i)) (fx* 8 i))))))
-
 ;; Read an ELF64 address or size restricted to 32 bits, without truncating hostile high words.
 (def- xav-elf-small64 ((s str) (off i64)) -> i64
   (if (fx= (xav-elf-le s (fx+ off 4) 4 0 0) 0) (xav-elf-le s off 4 0 0) -1))
@@ -1991,29 +1990,32 @@
                (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor (fxand v 4095) ib)) (xav-a64-sa-tr-or acc-r (xav-bit k)) tc-probe)))
            (xav-a64-sa-tc-arg-for tc rest (fxor acc-v (fxor ib (if (null tc) 0 (cdr tc)))) (xav-a64-sa-tr-or acc-r (xav-bit k)) tc-probe)))))))
 
-;; Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: exact overwritten slots yield stored provenance
-;; and `rd-bit = 0`, one-edge slots (bit 12) add `in-bit` and `rd-bit`, `[216, 224)` yields `2048`, and untouched slots
-;; yield `in-bit` (`0` for exact aligned 8B slots `[512, 2808)` under wildcard-only probe 4).
+;; Read `(values prov rd-bit)` for TC bytes `[lo, lo + w)` under `tc`: aligned 8B overwritten slots yield exact stored
+;; provenance (`rd-bit = 0`, or adding `in-bit` on one-edge bit 12), `[216, 224)` yields `2048`, and wide/sub-word/
+;; unaligned reads aggregate every overlapping `(car tc)` slot in `[lo, lo + w)` with `(cdr tc)` and `in-bit`.
 (def xav-a64-sa-tc-read-info (tc (lo i64) (w i64) (tc-probe i64)) -> (values i64 i64)
   (let* ((is-mv (and (fx= lo 216) (fx= w 8)))
+         (a8 (and (fx= w 8) (fx= (fxand lo 7) 0)))
          (in-ea (xav-a64-tc-wr-overlap-p lo (fx+ lo w)))
          (in-bit (cond
                    (is-mv 2048)
-                   ((and (fx= tc-probe 1) (fx= w 8) (fx>= lo 512) (fx< lo 576) (fx= (fxand lo 7) 0))
-                    (xav-bit (fxshr (fx- lo 512) 3)))
-                   ((and (fx= tc-probe 2) (fx= w 8) (fx>= lo 576) (fx< lo 640) (fx= (fxand lo 7) 0))
-                    (xav-bit (fx- (fxshr (fx- lo 512) 3) 8)))
-                   ((and (fx= tc-probe 4) (fx= w 8) (fx>= lo 512) (fx< lo 2808) (fx= (fxand lo 7) 0)) 0)
+                   ((and (fx= tc-probe 1) a8 (fx>= lo 512) (fx< lo 576)) (xav-bit (fxshr (fx- lo 512) 3)))
+                   ((and (fx= tc-probe 2) a8 (fx>= lo 576) (fx< lo 640)) (xav-bit (fx- (fxshr (fx- lo 512) 3) 8)))
+                   ((and (fx= tc-probe 4) a8 (fx>= lo 512) (fx< lo 2808)) 0)
                    (in-ea 512)
                    (t 0))))
     (cond
       ((null tc) (if (fx= in-bit 0) (values 0 0) (values in-bit (xav-a64-sa-tc-rd-bit lo w))))
-      ((and (fx= w 8) (has (car tc) lo))
+      ((and a8 (has (car tc) lo))
        (let ((v (get (car tc) lo)))
          (if (fx= (fxand v 4096) 0)
            (values v 0)
            (values (fxor (fxand v 4095) in-bit) (if (fx= in-bit 0) 0 (xav-a64-sa-tc-rd-bit lo w))))))
-      (t (values (fxor in-bit (cdr tc)) (if (fx= in-bit 0) 0 (xav-a64-sa-tc-rd-bit lo w)))))))
+      ((or a8 (fx= (map-len (car tc)) 0))
+       (values (fxor in-bit (cdr tc)) (if (fx= in-bit 0) 0 (xav-a64-sa-tc-rd-bit lo w))))
+      (t
+       (let ((ov (if (fx> w 0) (fxand (xav-a64-sa-stk-probe (car tc) (fx- lo 7) (fx+ lo w) (cdr tc)) 4095) (xav-a64-sa-tc-out tc))))
+         (values (fxor in-bit ov) (if (fx= in-bit 0) 0 (xav-a64-sa-tc-rd-bit lo w))))))))
 
 ;; Record an exact 8-byte TC extra-arg store at `lo` with 12-bit provenance `v` (clearing untouched-edge bit 12).
 (def xav-a64-sa-tc-put (tc (lo i64) (v i64))
