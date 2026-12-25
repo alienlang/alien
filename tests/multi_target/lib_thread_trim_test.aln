@@ -1096,9 +1096,93 @@
         "actor sbin (subtag 144) 1st-trim reclaim + pid (subtag 72) zero auto-trim GC" (cat (at ca 2) (at cca 2) (at ra 2)) f1))))
 
 ;; Run all Wave S4 C-ABI trampoline, RSS trim, reentrant/error, no-alloc, tc-r15, AArch64/iOS, and LOS GC checks.
-;; True iff disassembly `lines` contains at least one call to `<rt_ffi_set_last_err_val_h>` and every call to plain
-;; `<rt_ffi_set_last_err_val>` occurs strictly inside `rt_ffi_set_last_err_val_h` (never in catch/callback trampolines).
-(def- verify-only-err-h-tramps ((lines (list str)) (in-h bool) (saw-h bool)) -> bool
+;; Parse non-negative base-16 ASCII string (optional `0x` prefix) to i64, or -1 on invalid/overflow.
+(def- ltt-hex-i64-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((c (byte s i))
+           (d (cond
+                ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                ((and (fx>= c 97) (fx<= c 102)) (fx+ 10 (fx- c 97)))
+                ((and (fx>= c 65) (fx<= c 70)) (fx+ 10 (fx- c 65)))
+                (t -1))))
+      (if (or (fx< d 0) (fx> acc 72057594037927935)) -1
+        (ltt-hex-i64-loop s (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+(def- ltt-parse-hex ((s str)) -> i64
+  (let* ((t0 (s/trim s))
+         (t1 (if (and (fx>= (len t0) 2) (s/starts-with t0 "0x")) (sub t0 2 (len t0)) t0)))
+    (if (fx= (len t1) 0) -1 (ltt-hex-i64-loop t1 0 (len t1) 0))))
+
+;; Extract parsed hex PC before `:` from an objdump instruction or relocation line, or -1.
+(def- ltt-line-pc ((ln str)) -> i64
+  (let ((c (string-find ln ":" 0)))
+    (if (fx<= c 0) -1 (ltt-parse-hex (sub ln 0 c)))))
+
+;; Extract parsed hex address before `<` from a symbol header line `0000000000020bb4 <sym>:`, or -1.
+(def- ltt-hdr-pc ((ln str)) -> i64
+  (let ((lt (string-find ln "<" 0)))
+    (if (fx<= lt 0) -1 (ltt-parse-hex (sub ln 0 lt)))))
+
+;; Find `(cons lo hi)` byte address span of `<rt_ffi_set_last_err_val>:` in `lines` (`hi=-1` if last symbol, `lo=-1` if absent).
+(def- ltt-find-err-val-span ((lines (list str)) (lo i64)) -> (pair i64 i64)
+  (if (null lines)
+    (cons lo -1)
+    (let* ((l (car lines))
+           (is-hdr (and (s/contains l "<") (s/contains l ">:"))))
+      (cond
+        ((not is-hdr) (ltt-find-err-val-span (cdr lines) lo))
+        ((fx>= lo 0) (cons lo (ltt-hdr-pc l)))
+        ((s/contains l "<rt_ffi_set_last_err_val>:") (ltt-find-err-val-span (cdr lines) (ltt-hdr-pc l)))
+        (t (ltt-find-err-val-span (cdr lines) lo))))))
+
+;; True when `sym` is a non-executable ELF data section reference (`.bss`, `.data`, or `.rodata`, optionally `+0x<hex>`).
+(def- ltt-data-sec-reloc-p ((sym str)) -> bool
+  (cond
+    ((or (equal sym ".bss") (equal sym ".data") (equal sym ".rodata")) t)
+    ((s/starts-with sym ".bss+") (fx>= (ltt-parse-hex (sub sym 5 (len sym))) 0))
+    ((s/starts-with sym ".data+") (fx>= (ltt-parse-hex (sub sym 6 (len sym))) 0))
+    ((s/starts-with sym ".rodata+") (fx>= (ltt-parse-hex (sub sym 8 (len sym))) 0))
+    (t nil)))
+
+;; True iff `l` is an AArch64 `adrp` whose `<rt_ffi_set_last_err_val>` annotation is solely an unrelocated 4 KiB
+;; page-boundary placeholder overridden by a single matching-PC `R_AARCH64_ADR_PREL_PG_HI21` / `ARM64_RELOC_PAGE21`
+;; targeting a non-executable data section, a `.text+0x...` address strictly outside `[ev-lo, ev-hi)`, or a clean
+;; distinct symbol with NO `+`/`-` addend. Fails closed on unresolved symbolic addends (e.g. `sym-0x40`) and sections.
+(def- ltt-adrp-relocated-away-p ((l str) (rest (list str)) (ev-lo i64) (ev-hi i64)) -> bool
+  (if (or (not (s/contains l "\tadrp\t")) (null rest))
+    nil
+    (let* ((rl (car rest))
+           (pc1 (ltt-line-pc l))
+           (pc2 (ltt-line-pc rl))
+           (has-extra (and (not (null (cdr rest))) (fx= (ltt-line-pc (car (cdr rest))) pc1)
+                           (or (s/contains (car (cdr rest)) "R_AARCH64_") (s/contains (car (cdr rest)) "ARM64_RELOC"))))
+           (i-elf (string-find rl "R_AARCH64_ADR_PREL_PG_HI21" 0))
+           (i-mac (string-find rl "ARM64_RELOC_PAGE21" 0))
+           (sym (cond
+                  ((fx>= i-elf 0) (s/trim (sub rl (fx+ i-elf 26) (len rl))))
+                  ((fx>= i-mac 0) (s/trim (sub rl (fx+ i-mac 18) (len rl))))
+                  (t ""))))
+      (cond
+        ((or (fx< pc1 0) (not (fx= pc1 pc2)) has-extra (fx= (len sym) 0)
+             (s/contains sym " ") (s/contains sym "\t"))
+         nil)
+        ((ltt-data-sec-reloc-p sym) t)
+        ((s/starts-with sym ".text+")
+         (let ((off (ltt-parse-hex (sub sym 6 (len sym)))))
+           (and (fx>= off 0) (fx>= ev-lo 0)
+                (or (fx< off ev-lo) (and (fx> ev-hi ev-lo) (fx>= off ev-hi))))))
+        ((or (s/contains sym "+") (s/contains sym "-") (s/contains sym ".")
+             (s/contains sym "<") (s/contains sym ">")
+             (s/starts-with sym "__")
+             (equal sym "rt_ffi_set_last_err_val")
+             (equal sym "_rt_ffi_set_last_err_val"))
+         nil)
+        (t t)))))
+
+;; True iff disassembly `lines` contains at least one call to `<rt_ffi_set_last_err_val_h>` and every real reference to
+;; plain `<rt_ffi_set_last_err_val>` occurs strictly inside `rt_ffi_set_last_err_val_h` (never in catch/callback trampolines).
+(def- verify-only-err-h-loop ((lines (list str)) (ev-lo i64) (ev-hi i64) (in-h bool) (saw-h bool)) -> bool
   (if (null lines)
     saw-h
     (let* ((l (car lines))
@@ -1106,9 +1190,66 @@
            (next-h (if is-hdr (s/contains l "<rt_ffi_set_last_err_val_h>:") in-h))
            (calls-h (and (not is-hdr) (s/contains l "<rt_ffi_set_last_err_val_h>")))
            (calls-plain (and (not is-hdr) (s/contains l "<rt_ffi_set_last_err_val>"))))
-      (if (and calls-plain (not next-h))
+      (if (and calls-plain (not next-h) (not (ltt-adrp-relocated-away-p l (cdr lines) ev-lo ev-hi)))
         nil
-        (verify-only-err-h-tramps (cdr lines) next-h (or saw-h calls-h))))))
+        (verify-only-err-h-loop (cdr lines) ev-lo ev-hi next-h (or saw-h calls-h))))))
+
+(def- verify-only-err-h-tramps ((lines (list str)) (in-h bool) (saw-h bool)) -> bool
+  (let ((sp (ltt-find-err-val-span lines -1)))
+    (verify-only-err-h-loop lines (car sp) (cdr sp) in-h saw-h)))
+
+;; Positive & fail-closed negative self-tests for AArch64 page-boundary `adrp` relocation filtering in `verify-only-err-h-tramps`.
+(def- verify-err-h-adrp-selftest () -> bool
+  (let* ((base (list "0000000000000100 <tramp>:" " 100:\tbl\t0x20040 <rt_ffi_set_last_err_val_h>"
+                     "0000000000020000 <rt_ffi_set_last_err_val>:" " 20000:\tret"
+                     "0000000000020040 <rt_ffi_set_last_err_val_h>:" " 20040:\tbl\t0x20000 <rt_ffi_set_last_err_val>"))
+         (ok-data (append base (list "0000000000020200 <other>:"
+                                     " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                     "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\t.bss+0x18")))
+         (ok-txt (append base (list "0000000000020200 <other>:"
+                                    " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                    "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\t.text+0x20400")))
+         (ok-sym (append base (list "0000000000020200 <other>:"
+                                    " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                    "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\trt_lib_tc_key")))
+         (bad-unrel (append base (list "0000000000020200 <other>:"
+                                       " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>")))
+         (bad-bl (append base (list "0000000000020200 <other>:"
+                                    " 20200:\tbl\t0x20000 <rt_ffi_set_last_err_val>"
+                                    "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\t.bss+0x18")))
+         (bad-inspan (append base (list "0000000000020200 <other>:"
+                                        " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                        "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\t.text+0x20004")))
+         (bad-sym (append base (list "0000000000020200 <other>:"
+                                     " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                     "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\trt_ffi_set_last_err_val")))
+         (bad-usym (append base (list "0000000000020200 <other>:"
+                                      " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                      "\t\t0000000000020200:  ARM64_RELOC_PAGE21\t_rt_ffi_set_last_err_val")))
+         (bad-sub (append base (list "0000000000020200 <other>:"
+                                     " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                     "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\trt_ffi_set_last_err_val_h-0x40")))
+         (bad-add (append base (list "0000000000020200 <other>:"
+                                     " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                     "\t\t0000000000020200:  R_AARCH64_ADR_PREL_PG_HI21\tother_sym+0x10")))
+         (bad-sec (append base (list "0000000000020200 <other>:"
+                                     " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                     "\t\t0000000000020200:  ARM64_RELOC_PAGE21\t__text")))
+         (bad-pc (append base (list "0000000000020200 <other>:"
+                                    " 20200:\tadrp\tx0, 0x20000 <rt_ffi_set_last_err_val>"
+                                    "\t\t0000000000020204:  R_AARCH64_ADR_PREL_PG_HI21\t.bss+0x18"))))
+    (and (verify-only-err-h-tramps ok-data nil nil)
+         (verify-only-err-h-tramps ok-txt nil nil)
+         (verify-only-err-h-tramps ok-sym nil nil)
+         (not (verify-only-err-h-tramps bad-unrel nil nil))
+         (not (verify-only-err-h-tramps bad-bl nil nil))
+         (not (verify-only-err-h-tramps bad-inspan nil nil))
+         (not (verify-only-err-h-tramps bad-sym nil nil))
+         (not (verify-only-err-h-tramps bad-usym nil nil))
+         (not (verify-only-err-h-tramps bad-sub nil nil))
+         (not (verify-only-err-h-tramps bad-add nil nil))
+         (not (verify-only-err-h-tramps bad-sec nil nil))
+         (not (verify-only-err-h-tramps bad-pc nil nil)))))
 
 ;; Verify AArch64 `--lib` catch helpers (`__xa_a64_tramp_catch_f`/`_r`) and callbacks, ACR x86-64/AArch64 `--acr --lib`,
 ;; and live x86-64 `ffi-callback` + `--acr --lib` busy-handle poison on trap (`rt_ffi_set_last_err_val_h`).
@@ -1218,7 +1359,7 @@
                 (chk (and (fx= (at dax 0) 0) (verify-only-err-h-tramps axl nil nil))
                   "ACR x86-64 --acr --lib handle+callback trampolines call rt_ffi_set_last_err_val_h (never plain _val)"
                   (at dax 2))
-                (chk (and (fx= (at daa 0) 0) (verify-only-err-h-tramps aal nil nil))
+                (chk (and (fx= (at daa 0) 0) (verify-err-h-adrp-selftest) (verify-only-err-h-tramps aal nil nil))
                   "ACR AArch64 --acr --lib handle+callback trampolines call rt_ffi_set_last_err_val_h (never plain _val)"
                   (at daa 2)))))))
     (if (not (stringp cc))
