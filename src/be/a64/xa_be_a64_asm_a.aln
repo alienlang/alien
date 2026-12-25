@@ -2112,7 +2112,7 @@
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
         ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
         cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
-        v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
+        v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
         v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-gpr v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
         align8 align16 align32 zeros bytes u64 u64-lbl addr)
        fpd)
@@ -2296,7 +2296,7 @@
           fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
           ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldr-rd ldr-rs ldr-rq ldp-d-off ldp-q-off
           cnt-8b addv-8b v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-mov v-fcvtl v-fcvtl2 v-sxtl
-          v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-tbl1-16b
+          v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
           v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-addp-d v-faddp-d v-dup-elt v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si)
          (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm))
         (else t)))))

@@ -950,7 +950,19 @@
           (while (< j argc)
             (let* ((ws i64 (val->i64 (loadx val argv j 8 0))) (slen i64 (load i64 (i64->ptr ws) 6)))
               (if (> slen 0)
-                (progn (memcpy (i64->ptr dst) (i64->ptr (+ ws 14)) slen) (set! dst (+ dst slen)))))
+                (progn
+                  (impl
+                    (aarch64
+                      (let ((dp ptr (i64->ptr dst)) (sp ptr (i64->ptr (+ ws 14))) (rem i64 slen))
+                        (while (u>= rem 32)
+                          (let ((v0 (vec i32 4) (vload (vec i32 4) sp 0))
+                                (v1 (vec i32 4) (vload (vec i32 4) sp 16)))
+                            (vstore (vec i32 4) dp 0 v0)
+                            (vstore (vec i32 4) dp 16 v1))
+                          (set! dp (ptr+ dp 32)) (set! sp (ptr+ sp 32)) (set! rem (- rem 32)))
+                        (memcpy dp sp rem)))
+                    (portable (memcpy (i64->ptr dst) (i64->ptr (+ ws 14)) slen)))
+                  (set! dst (+ dst slen)))))
             (set! j (+ j 1)))
           (ret (i64->val (or cur 2)))))
       ;; Frameless flat-loop fill for variadic string-append (all elements verified <= 32B in pass 1).
@@ -1004,9 +1016,13 @@
     (parse-s "rt_w1d_join_copy_long" ((cur i64) (lst val) (sep val) (seplen i64)) (val) (attrs noguard)
       "(routine\"rt_w1d_join_copy_long\"((cur i64)(lst val)(sep val)(seplen i64))->(val)(attrs noguard)(let(
   (dst i64(+ cur 16))(c2 i64(val->i64 lst))(fst i64 1))(while(==(and c2 7)1)(if(and(== fst 0)(> seplen 0))(
-  progn(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)($x23 dst seplen)))(set! fst 0)(let*((we i64
-  (val->i64(load val(i64->ptr c2)7)))(elen i64($x6 we 6)))(if(> elen 0)(progn(memcpy(i64->ptr dst)(i64->ptr(
-  + we 14))elen)($x23 dst elen)))(set! c2(val->i64(load val(i64->ptr c2)15)))))(ret(i64->val(or cur 2)))))")
+  progn(memcpy(i64->ptr dst)(i64->ptr(+(val->i64 sep)14))seplen)($x23 dst seplen)))(set! fst 0)(let*((we i64(
+  val->i64(load val(i64->ptr c2)7)))(elen i64($x6 we 6)))(if(> elen 0)(progn(impl(aarch64(let((dp ptr(
+  i64->ptr dst))(sp ptr(i64->ptr(+ we 14)))(rem i64 elen))(while(u>= rem 32)(let((v0(vec i32 4)(vload(vec i32
+  4)sp 0))(v1(vec i32 4)(vload(vec i32 4)sp 16)))(vstore(vec i32 4)dp 0 v0)(vstore(vec i32 4)dp 16 v1))(set!
+  dp(ptr+ dp 32))(set! sp(ptr+ sp 32))(set! rem(- rem 32)))(memcpy dp sp rem)))(portable(memcpy(
+  i64->ptr dst)(i64->ptr(+ we 14))elen)))($x23 dst elen)))(set! c2(val->i64(load val(i64->ptr c2)15)))))(ret(
+  i64->val(or cur 2)))))")
    ))
 
 ;; Build a frameless string-join fill routine (`rt_w1d_join_fill_sep1` or `rt_w1d_join_fill_sepN`).

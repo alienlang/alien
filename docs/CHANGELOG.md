@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 NEON 2D blits (`u8-vec-blit-2d`), long string/buffer copies (`rt_w1d_str_append_copy_long`,
+  `rt_w1d_join_copy_long`, `rt_w1d_u8_move`, `rt_w1d_strbuf_reserve`), dynamic `l.memcpy` loops, and lowered
+  `v.packh` directly to single-instruction NEON `zip2.2d` (`v-zip2-d`) across the AArch64 ELF/Mach-O backends
+  and `alien-ir-verify`, cutting `dom_browser` instructions by 74.9% (2.76x kernel wall on Apple M4 Pro, 2.08x on
+  Grace Neoverse-V2), `copy_concat` by 61.5% (~1.5x kernel wall), and `awfy_bounce` by 7.6% (~1.14x wall) with zero
+  x86-64/Wasm32 template diff and size-neutral or smaller guarded AArch64 benchmarks.
 - [Alien-H (`.alh`)](language-guide.md) now maps hyphenated identifiers bijectively to bare `snake_case` (breaking change for unbackticked literal-underscore `.alh` identifiers; use backticks for literal underscores), uses `::` for module qualification (`nn::swiglu_fwd`), adds `===`/`!==` numeric equality infix operators alongside `==`/`!=` (`equal`) and `eq(...)`, and formats idiomatic constructs against a 78-column soft line-width target (see [Design Section 6.5](designs/compiler/alien-surface-syntax-design.md#65-pretty-printer-formatting--78-column-soft-wrapping-libsurfaceprintaln) for wrapping behavior and soft-target boundaries).
 - Added [AlienTouch](touch.md) tests for Android role lengths, UIKit role IDs and mixed Clang Wasm witnesses.
 - The [KV-cache decode benchmark](../bench/ml/xform/README.md) now has a pure Alien driver instead of a shell script.

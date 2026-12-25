@@ -391,6 +391,54 @@
         (bench-row "720p scroll by 8 rows" (bench-run pin perf bin "scroll-2d" 400) (bench-run pin perf bin "scroll-loop" 400))
         (bench-row "720p 256x256 dirty-rect blit" (bench-run pin perf bin "rect-2d" 4000) (bench-run pin perf bin "rect-loop" 4000))))))
 
+;; Boundary-length concat/join/blit-2d parity program covering 0..65 and 2049-byte lengths.
+(def- a64-edge-src () -> str
+  (cat "(def- mk-s ((n i64) (seed i64) (i i64) (sb !strbuf)) -> str\n"
+       "  (if (fx>= i n) (strbuf-to-str sb)\n"
+       "    (mk-s n seed (fx+ i 1) (strbuf-push-byte! sb (fx+ 65 (fxmod (fx+ i seed) 26))))))\n"
+       "(def- h-str ((s str) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (h-str s (fx+ i 1) n (fxmod (fx+ (fx* h 131) (fx+ 1 (byte s i))) 2147483647))))\n"
+       "(def- h-u8 ((v &u8-vec) (i i64) (n i64) (h i64)) -> i64\n"
+       "  (if (fx>= i n) h (h-u8 v (fx+ i 1) n (fxmod (fx+ (fx* h 131) (fx+ 1 (u8-vec-ref v i))) 2147483647))))\n"
+       "(def- chk-cat ((lens (list i64)) (h i64)) -> i64\n"
+       "  (if (null lens) h\n"
+       "    (let* ((n (car lens)) (a (mk-s n 1 0 (strbuf-new n))) (b (mk-s n 7 0 (strbuf-new n)))\n"
+       "           (c (mk-s (if (fx> n 0) (fx- n 1) 0) 13 0 (strbuf-new n)))\n"
+       "           (s1 (cat a b c)) (s2 (string-join (list a b c) (mk-s (fxand n 31) 3 0 (strbuf-new 32))))\n"
+       "           (h1 (h-str s1 0 (len s1) h)) (h2 (h-str s2 0 (len s2) h1)))\n"
+       "      (chk-cat (cdr lens) h2))))\n"
+       "(def- chk-b ((ws (list i64)) (h i64)) -> i64\n"
+       "  (if (null ws) h\n"
+       "    (let* ((w (car ws)) ((s0 !u8-vec) (u8-vec-make 512 0))\n"
+       "           ((s1 !u8-vec) (u8-vec-copy-str-2d s0 0 128 4 (mk-s 128 5 0 (strbuf-new 128))))\n"
+       "           ((d0 !u8-vec) (u8-vec-make 1024 0))\n"
+       "           ((d1 !u8-vec) (u8-vec-blit-2d d0 0 (fx+ w 11) s1 3 128 w 4))\n"
+       "           ((d2 !u8-vec) (u8-vec-blit-2d d1 512 0 s1 7 128 w 4))\n"
+       "           ((d3 !u8-vec) (u8-vec-blit-2d d2 256 9 s1 1 128 w 4)))\n"
+       "      (chk-b (cdr ws) (h-u8 d3 0 1024 h)))))\n"
+       "(print (cat (str (chk-cat (list 0 1 15 16 17 31 32 33 63 64 65 2049) 17)) \" \"\n"
+       "            (str (chk-b (list 1 15 16 17 31 32 33 63 64 65) 29))))\n"))
+
+;; Check 8: x86-64 vs AArch64 parity on boundary-length concat, string-join, and 2D blits.
+(def- check-a64-edges ((alien str) (qemu (? str)) (work str)) -> i64 (!io !fs !exec)
+  (if (null qemu)
+    (skip "aarch64 boundary concat/join/blit parity" "qemu-aarch64")
+    (let* ((src (join-path work "a64_edges.aln"))
+           (_w (write-file src (a64-edge-src)))
+           (bx (join-path work "a64_edges_x64"))
+           (ba (join-path work "a64_edges_a64"))
+           (cx (sh/exec-cmd (list alien "--file" src "-O2" "--verify-ir" "--out-elf" bx) ""))
+           (ca (sh/exec-cmd (list alien "--file" src "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" ba) "")))
+      (if (and (fx= (at cx 0) 0) (fx= (at ca 0) 0))
+        (let* ((rx (sh/exec-cmd (list bx) ""))
+               (ra (sh/exec-cmd (list qemu ba) ""))
+               (ox (first-line (at rx 1)))
+               (oa (first-line (at ra 1))))
+          (ck (and (fx= (at rx 0) 0) (fx= (at ra 0) 0) (fx> (len ox) 0) (equal ox oa))
+              "aarch64 boundary concat/join/blit parity"
+              (cat "rc=" (str (at rx 0)) "/" (str (at ra 0)) " " ox " vs " oa)))
+        (ck nil "aarch64 boundary concat/join/blit build" (cat (at cx 2) (at ca 2)))))))
+
 ;; Entry point: runs every check (or the benchmark) and exits non-zero on any failure.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((args0 (cdr (sys-argv)))
@@ -418,7 +466,8 @@
              (f5 (fx+ (check-uniq alien (uniq-programs) 0 work 0) (check-contracts alien ev work)))
              (f6 (check-sandbox comp work))
              (f7 (check-irv-caps alien irv (list src esrc) work))
-             (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) f7))))
+             (f8 (check-a64-edges alien qemu work))
+             (fails (fx+ (fx+ (fx+ f1 f2) (fx+ f3 f4)) (fx+ (fx+ f5 f6) (fx+ f7 f8)))))
         (if (fx= fails 0)
           (progn (print "u8_vec_blit_2d_test: PASS") 0)
           (progn (print (cat "u8_vec_blit_2d_test: FAIL (" (cat (str fails) " check(s))"))) 1))))))
