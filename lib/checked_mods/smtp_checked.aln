@@ -1,0 +1,439 @@
+;;; RFC 5321 / 5322 SMTP command, reply and DATA framing. No session state beyond DATA and BDAT order,
+;;; no AUTH exchange, source route, quoted local part or general address literal: all are refused.
+;;; Every line ends in CR LF. A bare CR or LF is never repaired, whatever the flags.
+;;; Flags: 1 server replies, 2 SMTPUTF8, 4 CHUNKING, 8 STARTTLS, 16 nothing may follow STARTTLS
+;;; in the slice, 32 refuse VRFY.
+;;; Record: [rc, frames, consumed, first kind, last kind, data bytes, data lines, policy bits used].
+;;; A kind is a reply code or a verb: 1 EHLO, 2 HELO, 3 MAIL, 4 RCPT, 5 DATA (with its body),
+;;; 6 BDAT (with its chunk), 7 RSET, 8 NOOP, 9 QUIT, 10 STARTTLS, 11 VRFY.
+;;; Errors: -1 arguments, -2 incomplete, -3 verb or reply code, -4 bare CR or LF, -5 syntax,
+;;; -6 line length, -7 frame or reply line count, -8 data size, -9 reply code changed,
+;;; -10 policy, -11 forbidden octet, -12 DATA or BDAT out of order.
+(module smtp_checked
+  (export smtp-meta-new smtp-meta-rc smtp-meta-frames smtp-meta-consumed smtp-meta-first-kind smtp-meta-last-kind
+          smtp-meta-data-bytes smtp-meta-data-lines smtp-meta-policy smtp-validate-into smtp-validate
+          smtp-ehlo-size smtp-mail-from-size smtp-rcpt-to-size smtp-simple-cmd-size smtp-data-body-size
+          smtp-reply-size smtp-encode-ehlo-into smtp-encode-mail-from-into smtp-encode-rcpt-to-into
+          smtp-encode-simple-cmd-into smtp-encode-data-body-into smtp-encode-reply-into smtp-encode-ehlo
+          smtp-encode-mail-from smtp-encode-rcpt-to smtp-encode-simple-cmd smtp-encode-data-body smtp-encode-reply)
+
+  ;; Allocate the caller-owned record once.
+  (def smtp-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; A short record has no readable fields.
+  (def- field ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= (i64-vec-len m) 8) (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+  ;; Total metadata update, including for short caller records.
+  (def- store ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+  ;; No negative-index normalization: outside the vector there is no octet.
+  (def- load ((b &u8-vec) (i i64)) -> i64 (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+  ;; Only write octets to valid output indices.
+  (def- put ((d !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len d)) (>= v 0) (<= v 255)) (u8-vec-set d i v) d))
+
+  ;; Status, then complete frames, then the length of the accepted prefix from the requested offset.
+  (def smtp-meta-rc ((m &i64-vec)) -> i64 (field m 0))
+  (def smtp-meta-frames ((m &i64-vec)) -> i64 (field m 1))
+  (def smtp-meta-consumed ((m &i64-vec)) -> i64 (field m 2))
+  ;; Verb or reply code of the first and last accepted frames, or zero.
+  (def smtp-meta-first-kind ((m &i64-vec)) -> i64 (field m 3))
+  (def smtp-meta-last-kind ((m &i64-vec)) -> i64 (field m 4))
+  ;; Message octets after dot removal (line ends included, final dot excluded) and DATA lines; BDAT adds
+  ;; octets only. For a server: reply text octets and reply lines.
+  (def smtp-meta-data-bytes ((m &i64-vec)) -> i64 (field m 5))
+  (def smtp-meta-data-lines ((m &i64-vec)) -> i64 (field m 6))
+  ;; Flag bits 2, 4, 8 and 32 whose extension or verb occurs in the accepted prefix.
+  (def smtp-meta-policy ((m &i64-vec)) -> i64 (field m 7))
+
+  ;; Write the whole record at a transaction boundary, leaving spare capacity alone.
+  (def- record ((m !i64-vec) (rc i64) (k i64) (used i64) (first i64) (last i64) (bytes i64) (lines i64)
+                (seen i64)) -> !i64-vec
+    (store (store (store (store (store (store (store (store m 0 rc) 1 k) 2 used) 3 first) 4 last) 5 bytes) 6 lines) 7 seen))
+
+  ;; Test one policy bit.
+  (def- on? ((f i64) (mask i64)) -> bool (not (= (fxand f mask) 0)))
+  ;; Inclusive range test; a missing octet (-1) is in no range used here.
+  (def- between ((c i64) (lo i64) (hi i64)) -> bool (and (>= c lo) (<= c hi)))
+  ;; Alphabet position 1..26 regardless of case, else zero.
+  (def- letter ((c i64)) -> i64 (cond ((between c 65 90) (- c 64)) ((between c 97 122) (- c 96)) (t 0)))
+
+  ;; Octet classes: 10 digits, 16 hex digits, 33 no space or control, 62 also no right angle.
+  ;; Any other class is a tab, printable ASCII, or an octet from the class number up.
+  (def- in? ((c i64) (class i64)) -> bool
+    (cond ((= class 10) (between c 48 57)) ((= class 16) (or (between c 48 57) (between (letter c) 1 6)))
+          ((= class 33) (> c 32)) ((= class 62) (and (> c 32) (not (= c 62))))
+          (t (or (= c 9) (between c 32 126) (>= c class)))))
+
+  ;; First index outside the class, within `left` octets.
+  (def- span ((b &u8-vec) (p i64) (class i64) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (cond ((<= left 0) p) ((in? (load b p) class) (span b (+ p 1) class (- left 1))) (t p)))
+
+  ;; Index of the CR of one complete line of at most `cap` octets, CR LF included.
+  ;; A lone CR at the very end may still be completed, a line at its limit may not.
+  (def- line ((b &u8-vec) (p i64) (e i64) (cap i64) (class i64)) -> i64
+    (if (or (< cap 0) (> p e)) -2
+      (let* ((clip (< cap (- e p))) (n (if clip cap (- e p))) (q (span b p class n)) (c (load b q)) (short (if clip -6 -2)))
+        (cond ((>= q (+ p n)) short) ((= c 10) -4) ((not (= c 13)) -11) ((>= (+ q 1) (+ p n)) short)
+              ((not (= (load b (+ q 1)) 10)) -4) (t q)))))
+
+  ;; RFC 3629 width. Second octet ranges exclude overlongs, surrogates and > U+10FFFF.
+  (def- width ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond ((< a 128) 1)
+          ((and (between a 194 223) (between b 128 191)) 2)
+          ((and (between a 224 239) (between b (if (= a 224) 160 128) (if (= a 237) 159 191)) (between c 128 191)) 3)
+          ((and (between a 240 244) (between b (if (= a 240) 144 128) (if (= a 244) 143 191)) (between c 128 191)
+                (between d 128 191)) 4)
+          (t 0)))
+
+  ;; The CR at `q` is no continuation octet, so a scalar cannot cross the line end.
+  (def- utf8? ((b &u8-vec) (p i64) (q i64) (left i64)) -> bool
+    (requires (>= left 0)) (decreases left)
+    (cond ((>= p q) t) ((<= left 0) nil)
+          (t (let ((n (width (load b p) (load b (+ p 1)) (load b (+ p 2)) (load b (+ p 3)))))
+               (and (> n 0) (utf8? b (+ p n) q (- left 1)))))))
+
+  ;; Command or reply line: ASCII, or valid UTF-8 under SMTPUTF8.
+  (def- row ((b &u8-vec) (p i64) (e i64) (f i64) (lim i64)) -> i64
+    (let ((q (line b p e (if (< lim 512) lim 512) (if (on? f 2) 128 256))))
+      (if (or (< q 0) (not (on? f 2)) (utf8? b p q 512)) q -11)))
+  ;; Policy bit 2 if a complete line leaves ASCII.
+  (def- high ((b &u8-vec) (p i64) (q i64)) -> i64 (if (= (span b p 256 512) q) 0 2))
+
+  ;; Case-insensitive base-32 value of a maximal letter run, at most 11 letters. Letters are 1..26,
+  ;; so equal values mean equal words, including their length.
+  (def- word ((b &u8-vec) (p i64) (acc i64) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (let ((c (letter (load b p))))
+      (cond ((<= left 0) acc) ((= c 0) acc) (t (word b (+ p 1) (+ (* acc 32) c) (- left 1))))))
+
+  ;; Words of the verb kinds, in the order listed above.
+  (def- name ((k i64)) -> i64
+    (case k (1 172431) (2 267663) (3 427308) (4 593428) (5 132737) (6 69684) (7 609460) (8 474608) (9 578868)
+      (10 674362970515) (11 739545) (else 0)))
+
+  ;; Kind of a word, searching down from `k`, or zero.
+  (def- verb ((w i64) (k i64)) -> i64
+    (requires (>= k 0)) (decreases k)
+    (cond ((<= k 0) 0) ((= w (name k)) k) (t (verb w (- k 1)))))
+
+  ;; Value of up to `left` digits; 17 digits cannot overflow.
+  (def- number ((b &u8-vec) (p i64) (acc i64) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (let ((c (load b p)))
+      (cond ((<= left 0) acc) ((between c 48 57) (number b (+ p 1) (+ (* acc 10) (- c 48)) (- left 1))) (t acc))))
+
+  ;; Letters, digits and, for internationalized names, any octet of checked UTF-8.
+  (def- alnum? ((c i64) (wide bool)) -> bool
+    (or (> (letter c) 0) (between c 48 57) (and wide (>= c 128))))
+
+  ;; Label length after octet `c`, or -1. A label neither starts nor ends (`prev`) with a hyphen.
+  ;; Continuation octets do not count, so the limit of 63 applies to characters.
+  (def- label ((c i64) (prev i64) (run i64) (wide bool)) -> i64
+    (cond ((= c 46) (if (or (= run 0) (= prev 45)) -1 0))
+          ((between c 128 191) (if (and wide (> run 0)) run -1))
+          ((or (>= run 63) (not (or (alnum? c wide) (and (= c 45) (> run 0))))) -1)
+          (t (+ run 1))))
+
+  ;; Dot-separated LDH labels. The fuel of 256 limits the whole name to 255 octets.
+  (def- domain? ((b &u8-vec) (p i64) (e i64) (run i64) (wide bool) (left i64)) -> bool
+    (requires (>= left 0)) (decreases left)
+    (cond ((<= left 0) nil) ((< run 0) nil) ((>= p e) (>= (label 46 (load b (- p 1)) run wide) 0))
+          (t (domain? b (+ p 1) e (label (load b p) (load b (- p 1)) run wide) wide (- left 1)))))
+
+  ;; Dotted quad of `k` + 1 numbers 0..255, without ambiguous leading zeros.
+  (def- quad? ((b &u8-vec) (p i64) (e i64) (k i64)) -> bool
+    (requires (>= k 0)) (decreases k)
+    (let* ((r (span b p 10 3)) (ok (and (> r p) (or (= r (+ p 1)) (not (= (load b p) 48))) (<= (number b p 0 3) 255))))
+      (cond ((not ok) nil) ((<= k 0) (= r e)) ((= (load b r) 46) (quad? b (+ r 1) e (- k 1))) (t nil))))
+
+  ;; IPv6 groups from the `n`th. A double colon (`comp`) stands for at least two groups, and only right
+  ;; after one (`open`) may the address end. A trailing dotted quad fills two groups.
+  (def- groups? ((b &u8-vec) (p i64) (e i64) (n i64) (comp bool) (open bool) (left i64)) -> bool
+    (requires (>= left 0)) (decreases left)
+    (let* ((r (span b p 16 4)) (c (load b r)))
+      (cond ((<= left 0) nil) ((>= p e) (and open (<= n 6)))
+            ((= c 46) (and (if comp (<= n 4) (= n 6)) (quad? b p e 3))) ((= r p) nil)
+            ((>= r e) (if comp (<= n 5) (= n 7))) ((not (= c 58)) nil)
+            ((not (= (load b (+ r 1)) 58)) (groups? b (+ r 1) e (+ n 1) comp nil (- left 1))) (comp nil)
+            (t (groups? b (+ r 2) e (+ n 1) t t (- left 1))))))
+
+  ;; The inside of an address literal: IPv6 behind its tag, else IPv4.
+  (def- literal? ((b &u8-vec) (p i64) (e i64)) -> bool
+    (cond ((not (= (word b p 0 11) 9750)) (quad? b p e 3))
+          ((not (and (= (load b (+ p 3)) 54) (= (load b (+ p 4)) 58))) nil)
+          ((and (= (load b (+ p 5)) 58) (= (load b (+ p 6)) 58)) (groups? b (+ p 7) e 0 t t 9))
+          (t (groups? b (+ p 5) e 0 nil nil 9))))
+
+  ;; A domain or, where `lit` allows it, a bracketed address literal.
+  (def- host? ((b &u8-vec) (p i64) (e i64) (wide bool) (lit bool)) -> bool
+    (if (= (load b p) 91) (and lit (= (load b (- e 1)) 93) (literal? b (+ p 1) (- e 1))) (domain? b p e 0 wide 256)))
+
+  ;; RFC 5321 atext; no dot, quote, comment, angle, at, comma, colon or backslash.
+  (def- atext? ((c i64) (wide bool)) -> bool
+    (or (and wide (>= c 128))
+        (and (between c 33 126) (not (or (= c 34) (between c 40 41) (= c 44) (= c 46) (between c 58 60) (= c 62)
+                                         (= c 64) (between c 91 93))))))
+
+  ;; Index of the at sign behind a dot-atom of at most 64 octets, or -1.
+  (def- local-end ((b &u8-vec) (p i64) (dot bool) (wide bool) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (let ((c (load b p)))
+      (cond ((<= left 0) -1) ((= c 64) (if dot -1 p)) ((and dot (= c 46)) -1)
+            ((or (= c 46) (atext? c wide)) (local-end b (+ p 1) (= c 46) wide (- left 1))) (t -1))))
+  ;; Exactly local@domain in [p, z).
+  (def- mailbox? ((b &u8-vec) (p i64) (z i64) (wide bool)) -> bool
+    (let ((at (local-end b p t wide 65))) (and (>= at 0) (< at z) (host? b (+ at 1) z wide t))))
+  ;; The only recipient without a domain.
+  (def- postmaster? ((b &u8-vec) (p i64) (z i64)) -> bool
+    (and (= z (+ p 10)) (= (word b p 0 11) 580117375602866)))
+
+  ;; End of a path of at most 256 octets, or -5. `from` allows the null path, else postmaster is allowed.
+  (def- path ((b &u8-vec) (p i64) (from bool) (wide bool)) -> i64
+    (let* ((s (+ p 1)) (z (span b s 62 254)))
+      (cond ((not (and (= (load b p) 60) (= (load b z) 62))) -5)
+            ((or (if from (= z s) (postmaster? b s z)) (mailbox? b s z wide)) (+ z 1)) (t -5))))
+
+  ;; One MAIL parameter behind the space at `p`, ending at `z`: 1 SIZE, 2 BODY, 4 SMTPUTF8, or 0.
+  (def- param ((b &u8-vec) (p i64) (z i64)) -> i64
+    (let ((w (word b (+ p 1) 0 11)) (c (load b (+ p 5))) (v (load b (+ p 6))) (x (word b (+ p 7) 0 11)))
+      (cond ((not (= (load b p) 32)) 0)
+            ((and (= w 632645) (= c 61) (> z (+ p 6)) (= (span b (+ p 6) 10 20) z)) 1)
+            ((and (= w 81049) (= c 61) (or (and (= v 55) (= x 2356) (= z (+ p 10)))
+                                           (and (= v 56) (= x 2470880677) (= z (+ p 14))))) 2)
+            ((and (= w 20858820230) (= (load b (+ p 8)) 56) (= z (+ p 9))) 4) (t 0))))
+
+  ;; Accept a known parameter at most once, and SMTPUTF8 only under its policy bit.
+  (def- accept ((bit i64) (seen i64) (f i64)) -> i64
+    (cond ((or (= bit 0) (on? seen bit)) -5) ((and (= bit 4) (not (on? f 2))) -10) (t (+ seen bit))))
+
+  ;; Parameters up to the CR at `q`; returns their set, or an error.
+  (def- params ((b &u8-vec) (p i64) (q i64) (f i64) (seen i64) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (cond ((< p 0) p) ((< seen 0) seen) ((= p q) seen) ((<= left 0) -5)
+          (t (let ((z (span b (+ p 1) 33 512))) (params b z q f (accept (param b p z) seen f) (- left 1))))))
+
+  ;; One printable argument without spaces in (a, q).
+  (def- token? ((b &u8-vec) (a i64) (q i64)) -> bool (and (< (+ a 1) q) (= (span b (+ a 1) 33 512) q)))
+
+  ;; Arguments of kind `k` between the verb end `a` and the CR at `q`; MAIL parameters or an error.
+  (def- args ((b &u8-vec) (a i64) (q i64) (k i64) (f i64)) -> i64
+    (let* ((s (+ a 1)) (w (word b s 0 11)) (wide (on? f 2)))
+      (cond ((and (= k 3) (= w 215533) (= (load b (+ a 5)) 58)) (params b (path b (+ a 6) t wide) q f 0 4))
+            ((case k (1 (host? b s q nil t)) (2 (host? b s q nil nil)) (3 nil)
+               (4 (and (= w 655) (= (load b (+ a 3)) 58) (= (path b (+ a 4) nil wide) q)))
+               (8 (or (= a q) (token? b a q))) (11 (token? b a q)) (else (= a q))) 0)
+            (t -5))))
+
+  ;; BDAT size at `s`, doubled, plus one for LAST. A leading zero or a sign is no size.
+  (def- chunk ((b &u8-vec) (s i64) (q i64)) -> i64
+    (let* ((r (span b s 10 18)) (n (number b s 0 17)))
+      (cond ((or (= r s) (and (> r (+ s 1)) (= (load b s) 48))) -5) ((>= (- r s) 18) -8) ((= r q) (* n 2))
+            ((and (= (load b r) 32) (= (word b (+ r 1) 0 11) 394868) (= q (+ r 5))) (+ (* n 2) 1)) (t -5))))
+
+  ;; Content start of a body line, behind the dot of a stuffed or final line.
+  (def- content ((b &u8-vec) (p i64)) -> i64 (if (= (load b p) 46) (+ p 1) p))
+  ;; CR of one body line. A leading dot must be doubled or stand alone, and is not measured.
+  (def- body-line ((b &u8-vec) (p i64) (e i64) (lim i64)) -> i64
+    (let* ((s (content b p)) (q (line b s e (if (< lim 1000) lim 1000) 127)))
+      (if (and (> s p) (> q s) (not (= (load b s) 46))) -5 q)))
+
+  ;; Take one body line. Slot 0 receives the next index and slot 3 becomes 5 at the lone dot.
+  (def- body-step ((b &u8-vec) (p i64) (e i64) (lim i64) (limit i64) (m !i64-vec)) -> !i64-vec
+    (let* ((q (body-line b p e lim)) (s (content b p)) (z (+ q 2)) (n (+ (field m 5) (- z s))) (lines (+ (field m 6) 1)))
+      (cond ((< q 0) (store m 0 q)) ((and (> s p) (= q s)) (store (store m 0 z) 3 5)) ((> n limit) (store m 0 -8))
+            (t (store (store (store (store m 0 z) 3 0) 5 n) 6 lines)))))
+
+  ;; Body lines through the lone dot.
+  (def- body ((b &u8-vec) (p i64) (e i64) (lim i64) (limit i64) (m !i64-vec) (left i64)) -> !i64-vec
+    (requires (>= left 0)) (decreases left)
+    (if (<= left 0) (store m 0 -2)
+      (let* (((a !i64-vec) (body-step b p e lim limit m)) (q (field a 0)))
+        (cond ((< q 0) a) ((= (field a 3) 5) a) (t (body b q e lim limit a (- left 1)))))))
+
+  ;; During a frame slots 3, 4 and 7 carry its kind, the next BDAT state and its policy bits.
+  (def- settle ((m !i64-vec) (kind i64) (state i64) (bits i64)) -> !i64-vec
+    (store (store (store m 3 kind) 4 state) 7 bits))
+  ;; BDAT and STARTTLS need their policy bit, VRFY needs its bit clear.
+  (def- gate ((k i64)) -> i64 (case k (6 4) (10 8) (11 32) (else 0)))
+  (def- refused? ((k i64) (f i64)) -> bool
+    (if (= k 11) (on? f 32) (and (> (gate k) 0) (not (on? f (gate k))))))
+
+  ;; Skip exactly the announced octets. State 1 expects more chunks, 2 a new transaction.
+  (def- bdat ((n i64) (z i64) (e i64) (limit i64) (state i64) (m !i64-vec)) -> !i64-vec
+    (let ((size (/ n 2)) (bytes (field m 5)))
+      (cond ((< n 0) (store m 0 n)) ((= state 2) (store m 0 -12)) ((> size (- limit bytes)) (store m 0 -8))
+            ((> size (- e z)) (store m 0 -2))
+            (t (settle (store (store m 0 (+ z size)) 5 (+ bytes size)) 6 (+ 1 (mod n 2)) 4)))))
+
+  ;; One client command with its body or chunk. RCPT, NOOP and VRFY keep the BDAT state.
+  (def- command ((b &u8-vec) (p i64) (e i64) (f i64) (lim i64) (limit i64) (state i64) (m !i64-vec)
+                 (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (let* ((q (row b p e f lim)) (k (verb (word b p 0 11) 11)) (a (+ p (if (= k 10) 8 4))) (z (+ q 2)))
+      (cond ((< q 0) (store m 0 q)) ((or (= k 0) (not (or (= a q) (= (load b a) 32)))) (store m 0 -3))
+            ((refused? k f) (store m 0 -10)) ((= k 6) (bdat (chunk b (+ a 1) q) z e limit state m))
+            (t (let* ((r (args b a q k f)) (bits (fxor (fxor (gate k) (high b p q)) (if (>= r 4) 2 0))))
+                 (cond ((< r 0) (store m 0 r)) ((and (= k 10) (on? f 16) (< z e)) (store m 0 -10))
+                       ((not (= k 5)) (settle (store m 0 z) k (if (or (= k 4) (= k 8) (= k 11)) state 0) bits))
+                       ((not (= state 0)) (store m 0 -12)) (t (settle (body b z e lim limit m fuel) 5 0 0))))))))
+
+  ;; Three digits 200..599 with a middle digit of 0..5, or -1.
+  (def- code ((b &u8-vec) (p i64)) -> i64
+    (let ((x (load b p)) (y (load b (+ p 1))) (z (load b (+ p 2))))
+      (if (and (between x 50 53) (between y 48 53) (between z 48 57)) (- (+ (+ (* x 100) (* y 10)) z) 5328) -1)))
+
+  ;; Take one reply line. Slot 3 receives its code, which must equal `want` unless that is zero.
+  ;; A hyphen asks for another line (slot 4); a space or an immediate line end closes the reply.
+  (def- reply-step ((b &u8-vec) (p i64) (e i64) (f i64) (lim i64) (want i64) (m !i64-vec)) -> !i64-vec
+    (let* ((q (row b p e f lim)) (c (code b p)) (s (+ p 3)) (sep (if (= q s) 32 (load b s)))
+           (n (+ (field m 5) (if (= q s) 0 (- (- q s) 1)))) (lines (+ (field m 6) 1))
+           (used (fxor (if (= want 0) 0 (field m 7)) (high b p q))))
+      (cond ((< q 0) (store m 0 q)) ((< c 0) (store m 0 -3)) ((and (> want 0) (not (= c want))) (store m 0 -9))
+            ((not (or (= sep 32) (= sep 45))) (store m 0 -5))
+            (t (settle (store (store (store m 0 (+ q 2)) 5 n) 6 lines) c (if (= sep 45) 1 0) used)))))
+
+  ;; One whole reply of at most `left` lines.
+  (def- reply ((b &u8-vec) (p i64) (e i64) (f i64) (lim i64) (want i64) (m !i64-vec) (left i64)) -> !i64-vec
+    (requires (>= left 0)) (decreases left)
+    (if (<= left 0) (store m 0 -7)
+      (let* (((a !i64-vec) (reply-step b p e f lim want m)) (q (field a 0)))
+        (cond ((< q 0) a) ((= (field a 4) 0) a) (t (reply b q e f lim (field a 3) a (- left 1)))))))
+
+  ;; Commit a whole frame that ends at slot 0, or restore every field of the accepted prefix.
+  (def- finish ((a !i64-vec) (off i64) (k i64) (used i64) (first i64) (last i64) (bytes i64) (lines i64)
+                (seen i64)) -> !i64-vec
+    (let ((q (field a 0)) (kind (field a 3)) (d (field a 5)) (n (field a 6)) (bits (field a 7)))
+      (if (< q 0) (record a q k used first last bytes lines seen)
+        (record a 0 (+ k 1) (- q off) (if (= k 0) kind first) kind d n (fxor seen bits)))))
+
+  ;; Snapshot the prefix as scalars before lending the record to a frame scanner.
+  (def- pipeline ((b &u8-vec) (off i64) (p i64) (e i64) (f i64) (lim i64) (mf i64) (limit i64) (ml i64)
+                  (state i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= ml 0) (>= fuel 0)) (decreases fuel)
+    (cond ((>= p e) m) ((>= (field m 1) mf) (store m 0 -7)) ((<= fuel 0) (store m 0 -2))
+          (t (let* ((k (field m 1)) (used (field m 2)) (first (field m 3)) (last (field m 4)) (bytes (field m 5))
+                    (lines (field m 6)) (seen (field m 7))
+                    ((a !i64-vec) (if (on? f 1) (reply b p e f lim 0 m ml) (command b p e f lim limit state m fuel)))
+                    (q (field a 0)) (next (field a 4)) ((z !i64-vec) (finish a off k used first last bytes lines seen)))
+               (if (< q 0) z (pipeline b off q e f lim mf limit ml next z (- fuel 1)))))))
+
+  ;; Check all public arguments before subtraction or input access.
+  (def- valid? ((n i64) (off i64) (end i64) (f i64) (lim i64) (mf i64) (limit i64) (ml i64)) -> bool
+    (and (>= off 0) (>= end off) (<= end n) (>= f 0) (<= f 63) (>= lim 0) (>= mf 0) (>= limit 0) (>= ml 0)))
+
+  ;; Validate a possibly empty pipeline of commands or replies, reusing eight slots without heap allocation.
+  ;; `max-line` can only lower the limits of 512 (commands, replies) and 1000 (message lines).
+  ;; `max-data` bounds the message octets and `max-frames` the frames of the whole slice.
+  (def smtp-validate-into ((b &u8-vec) (off i64) (end i64) (flags i64) (max-line i64) (max-frames i64)
+                           (max-data i64) (max-reply-lines i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) (if (= (i64-vec-len m) 0) m (store m 0 -1)))
+          ((not (valid? (u8-vec-len b) off end flags max-line max-frames max-data max-reply-lines))
+           (record m -1 0 0 0 0 0 0 0))
+          (t (pipeline b off off end flags max-line max-frames max-data max-reply-lines 0
+                       (record m 0 0 0 0 0 0 0 0) (- end off)))))
+
+  ;; One-shot validation for callers that do not maintain a reusable record.
+  (def smtp-validate ((b &u8-vec) (off i64) (end i64) (flags i64) (max-line i64) (max-frames i64) (max-data i64)
+                      (max-reply-lines i64)) -> !i64-vec
+    (smtp-validate-into b off end flags max-line max-frames max-data max-reply-lines (smtp-meta-new)))
+
+  ;; The `left` upper-case letters of a packed word.
+  (def- put-word ((d !u8-vec) (p i64) (w i64) (left i64)) -> !u8-vec
+    (requires (>= left 0)) (decreases left)
+    (if (<= left 0) d (put (put-word d p (/ w 32) (- left 1)) (+ p (- left 1)) (+ 64 (mod w 32)))))
+  ;; Copy the rest of a borrowed vector from index `i`.
+  (def- copy ((b &u8-vec) (d !u8-vec) (p i64) (i i64) (left i64)) -> !u8-vec
+    (requires (>= left 0)) (decreases left)
+    (if (<= left 0) d (copy b (put d p (load b i)) (+ p 1) (+ i 1) (- left 1))))
+  ;; Common line end.
+  (def- crlf ((d !u8-vec) (p i64)) -> !u8-vec (put (put d p 13) (+ p 1) 10))
+
+  ;; Encoded size of EHLO with a domain or address literal, or -5.
+  (def smtp-ehlo-size ((host &u8-vec)) -> i64
+    (let ((n (u8-vec-len host))) (if (host? host 0 n nil t) (+ n 7) -5)))
+  ;; Encoded size of MAIL FROM with an ASCII mailbox or, if empty, the null path, or -5.
+  (def smtp-mail-from-size ((addr &u8-vec)) -> i64
+    (let ((n (u8-vec-len addr))) (if (or (= n 0) (and (<= n 254) (mailbox? addr 0 n nil))) (+ n 14) -5)))
+  ;; Encoded size of RCPT TO with an ASCII mailbox or postmaster, or -5.
+  (def smtp-rcpt-to-size ((addr &u8-vec)) -> i64
+    (let ((n (u8-vec-len addr)))
+      (if (or (postmaster? addr 0 n) (and (<= n 254) (mailbox? addr 0 n nil))) (+ n 12) -5)))
+  ;; Encoded size of a bare DATA, RSET, NOOP, QUIT or STARTTLS by kind, or -3.
+  (def smtp-simple-cmd-size ((kind i64)) -> i64
+    (cond ((= kind 10) 10) ((or (= kind 5) (between kind 7 9)) 6) (t -3)))
+
+  ;; Add up strict body lines, one more octet for each leading dot and three for the end.
+  (def- body-size ((b &u8-vec) (i i64) (n i64) (total i64) (left i64)) -> i64
+    (requires (>= left 0)) (decreases left)
+    (let ((q (line b i n 1000 127)))
+      (cond ((>= i n) (+ total 3)) ((<= left 0) -2) ((< q 0) q)
+            (t (body-size b (+ q 2) n (+ total (- (+ q 2) (if (= (load b i) 46) (- i 1) i))) (- left 1))))))
+  ;; Encoded size of a message body that is empty or ends in CR LF, or its framing error.
+  (def smtp-data-body-size ((b &u8-vec)) -> i64 (body-size b 0 (u8-vec-len b) 0 (u8-vec-len b)))
+  ;; Encoded size of one reply line with printable ASCII text, or -3, -6 or -11.
+  (def smtp-reply-size ((status i64) (text &u8-vec)) -> i64
+    (let ((n (u8-vec-len text)))
+      (cond ((not (and (between status 200 599) (< (mod status 100) 60))) -3) ((> n 506) -6)
+            ((= (span text 0 256 506) n) (+ n 6)) (t -11))))
+
+  ;; Encoders write a whole image that fits at `p`, or leave the output alone. This is their one gate.
+  (def- fits? ((d &u8-vec) (p i64) (n i64)) -> bool (and (> n 0) (>= p 0) (<= n (- (u8-vec-len d) p))))
+
+  ;; Verb `k`, word `w` of `n` letters, colon, bracketed address and line end.
+  (def- put-path ((d !u8-vec) (p i64) (k i64) (w i64) (n i64) (addr &u8-vec)) -> !u8-vec
+    (requires (>= n 0))
+    (let* ((len (u8-vec-len addr)) (s (+ (+ p 7) n)) (z (+ s len))
+           ((a !u8-vec) (put-word (put (put-word d p (name k) 4) (+ p 4) 32) (+ p 5) w n)))
+      (crlf (put (copy addr (put (put a (- s 2) 58) (- s 1) 60) s 0 len) z 62) (+ z 1))))
+
+  ;; EHLO with a domain or address literal.
+  (def smtp-encode-ehlo-into ((host &u8-vec) (d !u8-vec) (p i64)) -> !u8-vec
+    (let ((n (u8-vec-len host)))
+      (if (fits? d p (smtp-ehlo-size host))
+        (crlf (copy host (put (put-word d p (name 1) 4) (+ p 4) 32) (+ p 5) 0 n) (+ (+ p 5) n)) d)))
+  ;; MAIL FROM without parameters.
+  (def smtp-encode-mail-from-into ((addr &u8-vec) (d !u8-vec) (p i64)) -> !u8-vec
+    (if (fits? d p (smtp-mail-from-size addr)) (put-path d p 3 215533 4 addr) d))
+  ;; RCPT TO without parameters.
+  (def smtp-encode-rcpt-to-into ((addr &u8-vec) (d !u8-vec) (p i64)) -> !u8-vec
+    (if (fits? d p (smtp-rcpt-to-size addr)) (put-path d p 4 655 2 addr) d))
+  ;; DATA (5), RSET (7), NOOP (8), QUIT (9) or STARTTLS (10).
+  (def smtp-encode-simple-cmd-into ((kind i64) (d !u8-vec) (p i64)) -> !u8-vec
+    (let ((n (smtp-simple-cmd-size kind)))
+      (if (fits? d p n) (crlf (put-word d p (name kind) (if (= kind 10) 8 4)) (+ p (- n 2))) d)))
+
+  ;; Copy octets, doubling a dot at the start of each line.
+  (def- stuff ((b &u8-vec) (d !u8-vec) (p i64) (i i64) (start bool) (left i64)) -> !u8-vec
+    (requires (>= left 0)) (decreases left)
+    (if (<= left 0) d
+      (let* ((c (load b i)) (dot (and start (= c 46))) (x (if dot (+ p 1) p)))
+        (stuff b (put (if dot (put d p 46) d) x c) (+ x 1) (+ i 1) (= c 10) (- left 1)))))
+
+  ;; Dot-stuffed message body and its final dot line.
+  (def smtp-encode-data-body-into ((b &u8-vec) (d !u8-vec) (p i64)) -> !u8-vec
+    (let ((n (smtp-data-body-size b)))
+      (if (fits? d p n) (crlf (put (stuff b d p 0 t (u8-vec-len b)) (+ p (- n 3)) 46) (+ p (- n 2))) d)))
+
+  ;; One reply line. All but the last line of a reply continue.
+  (def smtp-encode-reply-into ((status i64) (text &u8-vec) (last bool) (d !u8-vec) (p i64)) -> !u8-vec
+    (let ((n (u8-vec-len text)) (tens (/ (mod status 100) 10)))
+      (if (fits? d p (smtp-reply-size status text))
+        (let (((a !u8-vec) (put (put d p (+ 48 (/ status 100))) (+ p 1) (+ 48 tens))))
+          (crlf (copy text (put (put a (+ p 2) (+ 48 (mod status 10))) (+ p 3) (if last 32 45)) (+ p 4) 0 n)
+                (+ (+ p 4) n))) d)))
+
+  ;; Allocating forms return exactly the image, or the empty vector.
+  (def- fresh ((n i64)) -> !u8-vec (if (and (> n 0) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)))
+  (def smtp-encode-ehlo ((host &u8-vec)) -> !u8-vec (smtp-encode-ehlo-into host (fresh (smtp-ehlo-size host)) 0))
+  (def smtp-encode-mail-from ((addr &u8-vec)) -> !u8-vec
+    (smtp-encode-mail-from-into addr (fresh (smtp-mail-from-size addr)) 0))
+  (def smtp-encode-rcpt-to ((addr &u8-vec)) -> !u8-vec
+    (smtp-encode-rcpt-to-into addr (fresh (smtp-rcpt-to-size addr)) 0))
+  (def smtp-encode-simple-cmd ((kind i64)) -> !u8-vec
+    (smtp-encode-simple-cmd-into kind (fresh (smtp-simple-cmd-size kind)) 0))
+  (def smtp-encode-data-body ((b &u8-vec)) -> !u8-vec
+    (smtp-encode-data-body-into b (fresh (smtp-data-body-size b)) 0))
+  (def smtp-encode-reply ((status i64) (text &u8-vec) (last bool)) -> !u8-vec
+    (smtp-encode-reply-into status text last (fresh (smtp-reply-size status text)) 0)))

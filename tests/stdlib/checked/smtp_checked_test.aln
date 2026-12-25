@@ -1,0 +1,343 @@
+;;; SMTP commands, replies, message bodies and canonical encoders: byte-exact vectors, smuggling
+;;; witnesses, fixed limits and transaction boundaries.
+(import smtp_checked :as m)
+
+;; Strings here are wire literals; copy bytes without any Unicode conversion.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (fill s (u8-vec-set b i (byte s i)) (+ i 1))))
+
+;; Borrowable input for fixed goldens.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (len s) 0) 0))
+
+;; Validate a whole vector with ample budgets.
+(def- code ((b &u8-vec) (f i64)) -> i64
+  (m/smtp-meta-rc (m/smtp-validate b 0 (u8-vec-len b) f 1000 99 9999 99)))
+
+;; Each fixture checks the exact error class, not just rejection. `pre` and `post` frame every entry.
+(def- each ((f i64) (want i64) (pre str) (post str) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (wire (cat pre (car xs) post)) f) want) (each f want pre post (cdr xs)))))
+
+;; Entries that are complete streams of their own.
+(def- cases ((f i64) (want i64) (xs (list str))) -> bool (each f want "" "" xs))
+
+;; Match consecutive record slots against their expected values.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Compare every metadata slot, not only the status.
+(def- meta ((s str) (f i64) (want (list i64))) -> bool
+  (let ((b (wire s))) (slots (m/smtp-validate b 0 (u8-vec-len b) f 1000 99 9999 99) 0 want)))
+
+;; The same for arbitrary octets.
+(def- raw ((xs (list i64)) (f i64) (want (list i64))) -> bool
+  (let ((b (u8-vec-from-list xs))) (slots (m/smtp-validate b 0 (u8-vec-len b) f 1000 99 9999 99) 0 want)))
+
+;; Octets of a string followed by further octets.
+(def- octets ((s str) (i i64) (xs (list i64))) -> (list i64)
+  (if (< i 0) xs (octets s (- i 1) (cons (byte s i) xs))))
+
+;; Splice arbitrary octets between two literals.
+(def- around ((a str) (xs (list i64)) (z str)) -> (list i64)
+  (octets a (- (len a) 1) (append xs (octets z (- (len z) 1) nil))))
+
+;; Repeat a wire fragment.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; `n` two-octet letters.
+(def- accents ((n i64) (acc (list i64))) -> (list i64) (if (<= n 0) acc (accents (- n 1) (cons 195 (cons 169 acc)))))
+
+;; Every verb in any case, and no near miss, prefix or neighbor of the letter ranges.
+(def- verbs () -> bool
+  (and (meta "EHLO a\r\nHELO a\r\nMAIL FROM:<>\r\nRCPT TO:<a@b>\r\nDATA\r\n.\r\nBDAT 0\r\nRSET\r\nNOOP\r\nQUIT\r\nSTARTTLS\r\nVRFY a\r\n" 12
+             (list 0 11 98 1 11 0 0 44))
+       (meta "ehlo a\r\n" 0 (list 0 1 8 1 1 0 0 0)) (meta "hElO a\r\n" 0 (list 0 1 8 2 2 0 0 0))
+       (meta "mail from:<>\r\n" 0 (list 0 1 14 3 3 0 0 0)) (meta "rcpt To:<a@b>\r\n" 0 (list 0 1 15 4 4 0 0 0))
+       (meta "dATA\r\n.\r\n" 0 (list 0 1 9 5 5 0 0 0)) (meta "bdat 0 last\r\n" 4 (list 0 1 13 6 6 0 0 4))
+       (meta "rset\r\n" 0 (list 0 1 6 7 7 0 0 0)) (meta "noop\r\n" 0 (list 0 1 6 8 8 0 0 0))
+       (meta "quit\r\n" 0 (list 0 1 6 9 9 0 0 0)) (meta "StartTls\r\n" 8 (list 0 1 10 10 10 0 0 8))
+       (meta "vrfy z\r\n" 0 (list 0 1 8 11 11 0 0 32))
+       (each 12 -3 "" "\r\n"
+         (list "EHLOX a" "EHL a" "EHLO1 a" "DATAX" "RSETS" "QUI" "STARTTLSX" "STARTTL" "STARTTLSSTARTTLS" "HELP" "AUTH x" "" " RSET" "NOOP\t"
+               "NOOP-a" "@HLO a" "[HLO a" "{HLO a" "`HLO a" "RSE\\" "EXPN a" "MAILFROM:<>" "NOOPNOOPNOOP"))))
+
+;; Dotted quads and all four IPv6 forms.
+(def- literals () -> bool
+  (and (each 0 0 "EHLO [" "]\r\n"
+         (list "1.2.3.4" "0.0.0.0" "255.249.199.100" "IPv6:::" "IPv6:::1" "ipV6:1::" "IPv6:1:2:3:4:5:6:7:8" "IPv6:1:2:3:4:5:6::" "IPv6:::1:2:3:4:5:6"
+               "IPv6:1:2:3::4:5:6" "IPv6:aBcD:Ef01::" "IPv6:::ffff:1.2.3.4" "IPv6:1:2:3:4:5:6:1.2.3.4" "IPv6:1:2:3:4::1.2.3.4" "IPv6:0000:FFFF::9" "IPv6:a:2:3:4:5:6:7:8"))
+       (each 0 -5 "EHLO [" "]\r\n"
+         (list "" "1.2.3" "1.2.3.4.5" "1.2.3." ".1.2.3" "1..2.3" "256.1.1.1" "1.2.3.300" "01.2.3.4" "1.2.3.00" "1.2.3.0004" "1.2.3.a" "1-2.3.4" "1.2.3.4 " "1:2:3:4"
+               "IPv6" "IPv6:" "IPv6::" "IPv6::1" "IPv6:1:" "IPv6:1:2:3:4:5:6:7" "IPv6:1:2:3:4:5:6:7:8:9" "IPv6:1:2:3:4:5:6:7::" "IPv6:1::2:3:4:5:6:7"
+               "IPv6:1::2::3" "IPv6:1:::2" "IPv6:12345::" "IPv6:g::" "IPv6:G::" "IPv6:1:2:3:4:5:1.2.3.4" "IPv6:1:2:3:4:5:6:7:1.2.3.4" "IPv6:1:2:3:4:5::1.2.3.4"
+               "IPv6:::1.2.3" "IPv6-::1" "IPv7:::1" "IPv5:::1" "IPW6:::1" "IPU6:::1" "IPv6;::1" "IPv6:1/2::" "IPv6:1;::" "IPv6:1;2:3:4:5:6:7:8" "x-tag:1" "1.2.3.4]" "[1.2.3.4]"))
+       (cases 0 -5 (list "EHLO [1.2.3.4\r\n" "EHLO [1.2.3.45\r\n" "EHLO [1.2.3.4x\r\n" "EHLO [1.2.3.4-\r\n" "HELO [1.2.3.4]\r\n" "EHLO [\r\n" "EHLO 1.2.3.4]\r\n"))))
+
+;; LDH labels of 1..63 characters and at most 255 octets in all.
+(def- domains () -> bool
+  (let* ((l63 (rep "a" 63 "")) (three (cat l63 "." l63 "." l63 ".")))
+    (and (each 0 0 "EHLO " "\r\n" (list "a" "9" "a-b" "a--b.c" "xn--p1ai" "Z.A.z.0.9" l63 (cat three l63) (cat three (rep "b" 61 "") ".c")))
+         (each 0 0 "HELO " "\r\n" (list "a" "a.b" (cat three l63)))
+         (each 0 -5 "EHLO " "\r\n"
+           (list "" "-a" "a-" "a.-b" "a-.b" ".a" "a." "a..b" "a_b" "a b" "a/b" "a:b" "a@b" "a[b" "a`b" "a{b" (cat l63 "a") (cat "a." l63 "a")
+                 (cat three (rep "b" 62 "") ".c") " a" "a " "a\t"))
+         (cases 0 -5 (list "EHLO\r\n" "HELO\r\n" "HELO -\r\n"))
+         (raw (around "EHLO " (list 195 169) "\r\n") 2 (list -5 0 0 0 0 0 0 0)) (raw (around "HELO " (list 195 169) "\r\n") 2 (list -5 0 0 0 0 0 0 0))
+         (raw (around "MAIL FROM:<a@" (list 195 169 46 195 169) ">\r\n") 2 (list 0 1 21 3 3 0 0 2))
+         (raw (around "MAIL FROM:<a@" (list 195 169 45) ">\r\n") 2 (list -5 0 0 0 0 0 0 0))
+         (raw (around "MAIL FROM:<a@" (accents 63 nil) ">\r\n") 2 (list 0 1 142 3 3 0 0 2))
+         (raw (around "MAIL FROM:<a@" (accents 64 nil) ">\r\n") 2 (list -5 0 0 0 0 0 0 0)))))
+
+;; Reverse and forward paths: one bracket pair, one at sign, dot-atoms and the two special paths.
+(def- paths () -> bool
+  (let* ((l63 (rep "a" 63 "")) (long (cat (rep "l" 60 "") "@" l63 "." l63 "." l63 ".")))
+    (and (each 0 0 "MAIL FROM:" "\r\n"
+           (list "<>" "<a@b>" "<9@b>" "<A@b>" "<Z@b>" "<a.b+c@d.e>" "<!#$%&'*+-/=?^_`{|}~@x>" (cat "<" (rep "l" 64 "") "@b>") "<a@[1.2.3.4]>" "<a@[IPv6:::1]>" (cat "<" long "d>")))
+         (each 0 -5 "MAIL FROM:" "\r\n"
+           (list "" "<" ">" "< >" "a@b" "<a@b" "a@b>" "<a@b>>" "<a@b><c@d>" "<a<b@c>" "<a>b@c>" "<a b@c>" "<a@b >" "<@b>" "<a@>" "<a>" "<.a@b>" "<a.@b>"
+                 "<a..b@c>" "<\"a\"@b>" "<a\\b@c>" "<@x:a@b>" "<a,b@c>" "<a;b@c>" "<a:b@c>" "<(a)@b>" "<(a@b>" "ab@c>" "1a@b>" "<a@b  SIZE=1" "<a)@b>" "<a[@b>" "<a]@b>" "<a@b@c>" "<postmaster>" "<a@b>x"
+                 (cat "<" (rep "l" 65 "") "@b>") (cat "<" long "de>") "<a@[1.2.3]>" "<a@b\t>" "<a\t@b>"))
+         (each 0 0 "RCPT TO:" "\r\n" (list "<a@b>" "<postmaster>" "<PostMaster>" "<postmaster@a>" "<a@[1.2.3.4]>" (cat "<" long "d>")))
+         (each 0 -5 "RCPT TO:" "\r\n"
+           (list "<>" "<postmaste>" "<postmasterx>" "<postmasterpostmaster>" "<postmaste1>" "<postmaster1>" "<aaaaaaaaaa>" "<zzzzzzzzzz>" "<a@b> SIZE=1" "<a@b> " "<a>" "postmaster" (cat "<" long "de>")))
+         (each 0 -5 "" "\r\n"
+           (list "MAIL" "MAIL <a@b>" "MAIL FROM <a@b>" "MAIL FROM: <a@b>" "MAIL  FROM:<a@b>" "MAIL TO:<a@b>" "MAIL FROL:<a@b>" "MAIL FRON:<a@b>" "MAIL FROM;<a@b>" "RCPT TN:<a@b>" "RCPT TP:<a@b>" "RCPT TO;<a@b>" "MAIL FROMX:<a@b>" "RCPT" "RCPT FROM:<a@b>"
+                 "RCPT TO <a@b>" "RCPT TOO:<a@b>" "RCPT TO: <a@b>"))
+         (raw (around "MAIL FROM:<" (list 195 169 64 97) ">\r\n") 0 (list -11 0 0 0 0 0 0 0))
+         (raw (around "MAIL FROM:<" (list 195 169 64 97) ">\r\n") 2 (list 0 1 18 3 3 0 0 2))
+         (raw (around "RCPT TO:<" (list 195 169 64 195 169) ">\r\n") 2 (list 0 1 17 4 4 0 0 2)))))
+
+;; Known MAIL parameters, each at most once, and SMTPUTF8 only by policy.
+(def- parameters () -> bool
+  (and (each 0 0 "MAIL FROM:<a@b>" "\r\n"
+         (list " SIZE=0" " size=12345678901234567890" " BODY=7BIT" " body=8bitmime" " SIZE=1 BODY=7BIT" " BODY=8BITMIME SIZE=007"))
+       (each 0 -5 "MAIL FROM:<a@b>" "\r\n"
+         (list " " "  SIZE=1" " SIZE=1 " " SIZE" " SIZE=" " SIZE=x" " SIZE=1x" " SIZE=-1" " SIZE=123456789012345678901" " SIZE:1" " SIZES=1" " SIZF=1" " SIZE=1 SIZE=2"
+               " BODY" " BODY=" " BODY=7" " BODY=8BIT" " BODY=7BITMIME" " BODY=8BITMIMES" " BODY=7BITS" " BODY=9BIT" " BODY=9BITMIME" " BODZ=7BIT" " BODX=7BIT" " BODY=6BIT" " BODY=7BIS" " BODY=7BIU" " BODY=8BITMIMD" " BODY=8BITMIMF" " BODY>7BIT" " SIZE>1" " BODY=7BIT8" " BODY=8BITMIME9" " BODY:7BIT" " BODY=7BIT BODY=7BIT" " X=1" " =1"
+               "\tSIZE=1" " SIZE=1\tBODY=7BIT" " SIZE=1 BODY=7BIT X"))
+       (each 0 -10 "MAIL FROM:<a@b>" "\r\n" (list " SMTPUTF8" " SIZE=1 smtputf8"))
+       (each 2 -5 "MAIL FROM:<>" "\r\n" (list " SMTPUTF" " SMTPUTF88" " SMTPUTF7" " SMTPUTE8" " SMTPUTG8" " SMTPUTF8=1" " SMTPUTF8 SMTPUTF8"))
+       (meta "MAIL FROM:<> SMTPUTF8\r\n" 2 (list 0 1 23 3 3 0 0 2)) (meta "MAIL FROM:<> smtputf8 SIZE=1\r\n" 2 (list 0 1 30 3 3 0 0 2))
+       (meta "MAIL FROM:<> SIZE=1 BODY=7BIT SMTPUTF8\r\n" 2 (list 0 1 40 3 3 0 0 2)) (meta "MAIL FROM:<> SIZE=1 BODY=7BIT\r\n" 2 (list 0 1 31 3 3 0 0 0))))
+
+;; Commands without an argument, with one optional token and with one required token.
+(def- arguments () -> bool
+  (and (cases 0 0 (list "RSET\r\n" "NOOP\r\n" "NOOP x\r\n" "NOOP ~!\r\n" "QUIT\r\n" "VRFY a@b\r\n" "VRFY <a>\r\n"))
+       (cases 8 -5 (list "RSET x\r\n" "RSET \r\n" "QUIT 1\r\n" "DATA x\r\n.\r\n" "DATA \r\n.\r\n" "STARTTLS x\r\n" "STARTTLS \r\n" "NOOP \r\n" "NOOP a b\r\n" "NOOP a\tb\r\n"
+                         "NOOP  a\r\n" "NOOP a \r\n" "VRFY\r\n" "VRFY \r\n" "VRFY a b\r\n"))
+       (cases 0 -2 (list "NOOP" "NOOP\r" "EHLO a" "RSET\r\nQUIT")) (cases 0 -4 (list "NOOP\n" "NOOP\r\r\n" "NOOP a\nb\r\n" "\n" "\rNOOP\r\n" "RSET\r\nQUIT\n" "NOOP\n\r"))
+       (raw (around "NOOP " (list 0) "\r\n") 0 (list -11 0 0 0 0 0 0 0)) (raw (around "NOOP " (list 127) "\r\n") 2 (list -11 0 0 0 0 0 0 0))
+       (raw (around "NOOP " (list 11) "\r\n") 0 (list -11 0 0 0 0 0 0 0)) (raw (around "NOOP " (list 31) "\r\n") 0 (list -11 0 0 0 0 0 0 0))
+       (raw (around "NOOP " (list 195 169) "\r\n") 2 (list 0 1 9 8 8 0 0 2)) (raw (around "NOOP " (list 195 169) "\r\n") 0 (list -11 0 0 0 0 0 0 0))))
+
+;; Exact chunk sizes and the BDAT transaction state.
+(def- chunks () -> bool
+  (and (meta "BDAT 3\r\n\n\r.BDAT 0\r\nBDAT 2 LAST\r\nab" 4 (list 0 3 34 6 6 5 0 4)) (meta "BDAT 1\r\nRQUIT\r\n" 4 (list 0 2 15 6 9 1 0 4))
+       (each 4 -5 "BDAT" ""
+         (list "\r\n" " \r\n" " x\r\n" " -1\r\n" " +1\r\na" " 01\r\na" " 00\r\n" " 1x\r\na" " 1 \r\na" " 1 LASTS\r\na" " 1 LAS\r\na" " 1 LASR\r\na" " 1 LASU\r\na" " 1-LAST\r\na" " 1  LAST\r\na" " 1 LAST \r\na"
+               " 1LAST\r\na" " 1\tLAST\r\na" " 0x1\r\na" " LAST\r\n" " :\r\n" " /\r\n" "  1\r\na"))
+       (cases 4 -8 (list "BDAT 10000\r\n" "BDAT 99999999999999999\r\n" "BDAT 100000000000000000\r\n" "BDAT 99999999999999999999999999\r\n"))
+       (cases 4 -2 (list "BDAT 1\r\n" "BDAT 3\r\nab" "BDAT 9999\r\n" "BDAT 2 LAST\r\na"))
+       (cases 4 -12 (list "BDAT 1 LAST\r\naBDAT 1\r\nb" "BDAT 1 LAST\r\naBDAT 0 LAST\r\n" "BDAT 0\r\nDATA\r\n.\r\n" "BDAT 0 LAST\r\nDATA\r\n.\r\n"
+                          "BDAT 0 LAST\r\nNOOP\r\nRCPT TO:<a@b>\r\nVRFY a\r\nBDAT 0\r\n" "BDAT 0\r\nNOOP\r\nDATA\r\n.\r\n"))
+       (each 12 0 "BDAT 0 LAST\r\n" "\r\nBDAT 0\r\nRSET\r\nDATA\r\n.\r\n" (list "RSET" "EHLO a" "HELO a" "MAIL FROM:<>" "QUIT" "STARTTLS"))
+       (cases 4 0 (list "BDAT 0\r\nBDAT 0\r\nBDAT 0 LAST\r\n" "DATA\r\n.\r\nBDAT 0\r\n" "BDAT 9\r\nDATA\n.\r\n\r"))))
+
+;; Only a lone dot line ends a body. No other reading of CR, LF or a dot is accepted.
+(def- bodies () -> bool
+  (and (meta "DATA\r\nab\r\n\r\n..\r\n..c.\r\n.\r\nQUIT\r\n" 0 (list 0 2 31 5 9 14 4 0)) (meta "DATA\r\n.\r\n" 0 (list 0 1 9 5 5 0 0 0))
+       (meta "DATA\r\na\r\n.\r\nDATA\r\nbc\r\n..\r\n.\r\n" 0 (list 0 2 29 5 5 10 3 0))
+       (each 0 -2 "DATA\r\n" "" (list "" "." ".\r" "a\r\n" "a\r\n." "a\r\n..\r\n" "a\r\n.\r" "a" "a\r"))
+       (each 0 -4 "DATA\r\n" ""
+         (list "a\n.\n" "a\r\n.\n" "a\n.\r\n" "a\r.\r\n.\r\n" "a\r\n.\r\r\n" "\n.\r\n" "\r.\r\n" "a\r\n\r\r\n.\r\n" "a\r\n.\r\n.\n.\r\n" ".\n" ".\rMAIL"))
+       (cases 0 -4 (list "DATA\n.\r\n" "DATA\r.\r\n"))
+       (each 0 -5 "DATA\r\n" "" (list ".a\r\n.\r\n" "a\r\n.b\r\n.\r\n" ". \r\n.\r\n" ".\t\r\n.\r\n"))
+       (raw (around "DATA\r\n" (list 9 127 128 255) "\r\n.\r\n") 0 (list 0 1 15 5 5 6 1 0)) (raw (around "DATA\r\n" (list 0) "\r\n.\r\n") 0 (list -11 0 0 0 0 0 0 0))
+       (raw (around "DATA\r\n" (list 31) "\r\n.\r\n") 0 (list -11 0 0 0 0 0 0 0)) (raw (around "DATA\r\n" (list 46 12) "\r\n.\r\n") 0 (list -11 0 0 0 0 0 0 0))
+       (cases 0 -3 (list "DATA\r\n.\r\n.\r\n" "DATA\r\na\r\n.\r\nb\r\n"))))
+
+;; Multiline replies keep one code, end at the first line without a hyphen and carry text only.
+(def- replies () -> bool
+  (and (meta "220 a b\r\n250-x\r\n250-\r\n250 y\r\n354\r\n" 1 (list 0 3 34 220 354 5 5 0)) (meta "559 \r\n200\t\r\n" 1 (list -5 1 6 559 559 0 1 0))
+       (each 1 0 "" "\r\n" (list "200" "259 a" "559-a\r\n559" "300-\r\n300 " "250 a\tb" "459 -" "250-250 a\r\n250 250-"))
+       (each 1 -3 "" "\r\n" (list "" "2" "25" "2 0" "25a" "159 a" "199 a" "600 a" "260 a" "599 a" "2/0 a" "25: a" "25/ a" "a50 a" "250-a\r\n" "-250 a"))
+       (each 1 -9 "" "\r\n" (list "250-a\r\n220 b" "250-a\r\n251-b\r\n250 c" "250-a\r\n250-b\r\n550 c" "250-a\r\n350 b"))
+       (each 1 -5 "" "\r\n" (list "250x" "2500" "250_a" "250." "250-a\r\n250+b"))
+       (cases 1 -2 (list "250-a\r\n" "250 a" "250 a\r" "250-a\r\n250-b\r\n" "2")) (cases 1 -4 (list "250 a\n" "250 a\r\r\n" "250-a\n250 b\r\n" "250\n" "250-a\r250 b\r\n"))
+       (raw (around "250 " (list 127) "\r\n") 1 (list -11 0 0 0 0 0 0 0)) (raw (around "250 " (list 1) "\r\n") 3 (list -11 0 0 0 0 0 0 0))
+       (raw (around "250-" (list 195 169) "\r\n250 a\r\n") 3 (list 0 1 15 250 250 3 2 2)) (raw (around "250-" (list 195 169) "\r\n250 a\r\n") 1 (list -11 0 0 0 0 0 0 0))
+       (raw (around "250-a\r\n250 " (list 195 169) "\r\n") 3 (list 0 1 15 250 250 3 2 2)) (raw (around "250-" (list 195 169) "\r\n220 a\r\n") 3 (list -9 0 0 0 0 0 0 0))
+       (raw (around "250 " (list 195 169) "\r\n220 a\r\n") 3 (list 0 2 15 250 220 3 2 2))))
+
+;; Nothing may be pipelined behind STARTTLS in strict mode; the command is then not reported either.
+(def- starttls () -> bool
+  (and (meta "STARTTLS\r\n" 24 (list 0 1 10 10 10 0 0 8)) (meta "NOOP\r\nSTARTTLS\r\nX" 24 (list -10 1 6 8 8 0 0 0))
+       (cases 24 -10 (list "STARTTLS\r\nNOOP\r\n" "STARTTLS\r\n\r" "STARTTLS\r\n " "STARTTLS\r\n\n" "STARTTLS\r\nSTARTTLS\r\n"))
+       (meta "STARTTLS\r\nNOOP\r\n" 8 (list 0 2 16 10 8 0 0 8)) (cases 0 -10 (list "STARTTLS\r\n")) (cases 16 -10 (list "STARTTLS\r\n")) (cases 24 0 (list "NOOP\r\nRSET\r\n"))
+       (let ((b (wire "STARTTLS\r\nNOOP\r\n"))) (= (m/smtp-meta-rc (m/smtp-validate b 0 10 24 1000 9 9 9)) 0))))
+
+;; Policy bits act alone, and the last slot shows exactly the ones that mattered.
+(def- policies () -> bool
+  (and (cases 0 -10 (list "BDAT 0\r\n" "BDAT x\r\n")) (cases 4 0 (list "BDAT 0\r\n")) (cases 8 -10 (list "BDAT 0\r\n")) (cases 12 0 (list "BDAT 0\r\n" "STARTTLS\r\n"))
+       (cases 4 -10 (list "STARTTLS\r\n")) (cases 0 0 (list "VRFY a\r\n")) (cases 32 -10 (list "VRFY a\r\n" "VRFY\r\n")) (cases 32 0 (list "NOOP\r\n"))
+       (meta "VRFY a\r\nBDAT 0\r\nSTARTTLS\r\nNOOP\r\n" 12 (list 0 4 32 11 8 0 0 44)) (meta "BDAT 0\r\nMAIL FROM:<> SMTPUTF8\r\n" 6 (list 0 2 31 6 3 0 0 6))))
+
+;; One UTF-8 token as the argument of NOOP.
+(def- utf ((xs (list i64)) (want i64)) -> bool (= (code (u8-vec-from-list (around "NOOP " xs "\r\n")) 2) want))
+
+;; Lead, continuation, truncation and scalar-value boundaries.
+(def- unicode () -> bool
+  (and (utf (list 194 128 223 191 224 160 128 237 159 191 239 191 191 240 144 128 128 244 143 191 191) 0) (utf (list 65 225 128 128 241 191 191 191 241 128 128 128 66) 0)
+       (utf (list 128) -11) (utf (list 193 191) -11) (utf (list 194) -11) (utf (list 194 65) -11) (utf (list 194 192) -11) (utf (list 224 159 191) -11) (utf (list 237 160 128) -11)
+       (utf (list 225 128) -11) (utf (list 225 128 65) -11) (utf (list 225 192 128) -11) (utf (list 225 128 192) -11) (utf (list 240 143 191 191) -11)
+       (utf (list 244 144 128 128) -11) (utf (list 245 128 128 128) -11) (utf (list 241 128 128) -11) (utf (list 241 128 128 65) -11) (utf (list 241 128 192 128) -11) (utf (list 241 192 128 128) -11)
+       (utf (list 241 128 128 192) -11) (utf (list 255) -11) (utf (list 65 194) -11)))
+
+;; Status with explicit budgets, at a nonzero offset inside a larger buffer.
+(def- capped ((s str) (f i64) (lim i64) (mf i64) (limit i64) (ml i64)) -> i64
+  (m/smtp-meta-rc (m/smtp-validate (wire (cat "##" s "\r\n")) 2 (+ 2 (len s)) f lim mf limit ml)))
+
+;; Every cap at its exact value and one off.
+(def- budgets () -> bool
+  (and (= (capped "NOOP\r\n" 0 6 1 0 0) 0) (= (capped "NOOP\r\n" 0 5 1 0 0) -6) (= (capped "NOOP\r\n" 0 0 1 0 0) -6) (= (capped "NOOP\r\n" 0 6 0 0 0) -7)
+       (= (capped "NOOP\r\nNOOP\r\n" 0 99 1 0 0) -7) (= (capped "NOOP\r\nNOOP\r\n" 0 99 2 0 0) 0) (= (capped "" 0 0 0 0 0) 0) (= (capped "NOOP" 0 99 9 9 9) -2)
+       (= (capped "NOOP\r" 0 99 9 9 9) -2) (= (capped "NOOP" 0 4 9 9 9) -2) (= (capped "NOOP\r\nx" 0 6 1 0 0) -7)
+       (= (capped "DATA\r\na\r\nb\r\n.\r\n" 0 99 1 6 0) 0) (= (capped "DATA\r\na\r\nb\r\n.\r\n" 0 99 1 5 0) -8) (= (capped "DATA\r\n.\r\n" 0 99 1 0 0) 0)
+       (= (capped "DATA\r\na\r\n.\r\nDATA\r\nb\r\n.\r\n" 0 99 9 5 0) -8) (= (capped "DATA\r\na\r\n.\r\nDATA\r\nb\r\n.\r\n" 0 99 9 6 0) 0)
+       (= (capped "DATA\r\nabcdef\r\n.\r\n" 0 8 9 99 0) 0) (= (capped "DATA\r\nabcdefg\r\n.\r\n" 0 8 9 99 0) -6)
+       (= (capped "DATA\r\n..abcde\r\n.\r\n" 0 8 9 99 0) 0) (= (capped "DATA\r\n..abcdef\r\n.\r\n" 0 8 9 99 0) -6)
+       (= (capped "BDAT 2\r\nabBDAT 1\r\nc" 4 99 9 3 0) 0) (= (capped "BDAT 2\r\nabBDAT 1\r\nc" 4 99 9 2 0) -8)
+       (= (capped "250-a\r\n250 b\r\n" 1 99 1 0 2) 0) (= (capped "250-a\r\n250 b\r\n" 1 99 1 0 1) -7) (= (capped "250 b\r\n" 1 99 1 0 0) -7)
+       (= (capped "250 b\r\n250 c\r\n" 1 99 9 0 1) 0)))
+
+;; Fixed RFC limits: 512 octets for commands and replies, 1000 for message lines without the extra dot.
+(def- limits () -> bool
+  (let* ((x5 (rep "x" 505 "")) (x9 (rep "y" 997 "")))
+    (and (each 0 0 "NOOP " "\r\n" (list x5)) (each 0 -6 "NOOP " "\r\n" (list (cat x5 "x"))) (each 0 0 "VRFY " "\r\n" (list x5)) (= (capped (cat "NOOP " x5 "x\r\n") 0 5000 9 9 9) -6)
+         (each 1 0 "250 " "\r\n" (list (cat x5 "x"))) (each 1 -6 "250 " "\r\n" (list (cat x5 "xx"))) (each 1 0 "250-" "\r\n250\r\n" (list (cat x5 "x")))
+         (each 0 0 "DATA\r\n" "\r\n.\r\n" (list (cat x9 "y") (cat ".." x9))) (each 0 -6 "DATA\r\n" "\r\n.\r\n" (list (cat x9 "yy") (cat ".." x9 "y")))
+         (meta (cat "DATA\r\n.." x9 "\r\n.\r\n") 0 (list 0 1 1010 5 5 1000 1 0)) (= (capped (cat "DATA\r\n" x9 "yy\r\n.\r\n") 0 5000 9 5000 9) -6)
+         (each 0 -2 "NOOP " "" (list x5)) (each 0 -6 "NOOP " "" (list (cat x5 "xxx"))) (= (code (wire (cat "NOOP " x5 "xx")) 0) -2))))
+
+;; Fill a record so that no two slots agree.
+(def- ramp ((m !i64-vec) (i i64)) -> !i64-vec (if (= i 8) m (ramp (i64-vec-set m i (+ 10 i)) (+ i 1))))
+
+;; Invalid arguments must clear stale metadata and leave spare capacity alone.
+(def- bad ((o i64) (e i64) (f i64) (lim i64) (mf i64) (limit i64) (ml i64)) -> bool
+  (slots (m/smtp-validate-into (wire "RSET\r\n") o e f lim mf limit ml (i64-vec-make 9 17)) 0 (list -1 0 0 0 0 0 0 0 17)))
+
+;; Accessors read distinct slots, and a short record is only marked, never read or overrun.
+(def- records () -> bool
+  (let* ((m (ramp (i64-vec-make 8 0) 0)) (b (wire "RSET\r\n")) (z (m/smtp-validate-into b 0 6 0 99 9 9 9 (i64-vec-make 7 5))))
+    (and (= (m/smtp-meta-rc m) 10) (= (m/smtp-meta-frames m) 11) (= (m/smtp-meta-consumed m) 12) (= (m/smtp-meta-first-kind m) 13)
+         (= (m/smtp-meta-last-kind m) 14) (= (m/smtp-meta-data-bytes m) 15) (= (m/smtp-meta-data-lines m) 16) (= (m/smtp-meta-policy m) 17)
+         (= (m/smtp-meta-rc z) -1) (= (m/smtp-meta-frames z) -1) (slots z 0 (list -1 5 5 5 5 5 5)) (= (i64-vec-len (m/smtp-validate-into b 0 6 0 99 9 9 9 (i64-vec-make 0 0))) 0)
+         (= (i64-vec-ref (m/smtp-validate-into b 0 6 0 99 9 9 9 (i64-vec-make 1 5)) 0) -1)
+         (slots (m/smtp-validate-into b 0 6 0 99 9 9 9 (i64-vec-make 9 17)) 0 (list 0 1 6 7 7 0 0 0 17))
+         (slots (m/smtp-meta-new) 0 (list 0 0 0 0 0 0 0 0)) (= (i64-vec-len (m/smtp-meta-new)) 8)
+         (bad -1 6 0 9 9 9 9) (bad 1 0 0 9 9 9 9) (bad 0 7 0 9 9 9 9) (bad 0 6 -1 9 9 9 9) (bad 0 6 64 9 9 9 9) (bad 0 6 0 -1 9 9 9) (bad 0 6 0 9 -1 9 9)
+         (bad 0 6 0 9 9 -1 9) (bad 0 6 0 9 9 9 -1) (= (m/smtp-meta-rc (m/smtp-validate b 0 0 63 0 0 0 0)) 0) (= (m/smtp-meta-rc (m/smtp-validate b 6 6 0 0 0 0 0)) 0))))
+
+;; A failure keeps every field of the accepted prefix, and that prefix alone is accepted.
+(def- rollback ((bad str) (want i64) (f i64)) -> bool
+  (let* ((good (if (= (fxand f 1) 0) "vrfy q\r\nBDAT 2\r\n\n\nRSET\r\nDATA\r\n..\r\nx\r\n.\r\n" "250-a\r\n250 bc\r\n354\r\n"))
+         (rest (if (= (fxand f 1) 0) (list 4 40 11 5 8 2 36) (list 2 20 250 354 3 3 0))) (b (wire (cat good bad)))
+         (m (m/smtp-validate b 0 (u8-vec-len b) f 1000 9 99 3)))
+    (and (slots m 0 (cons want rest)) (slots (m/smtp-validate b 0 (m/smtp-meta-consumed m) f 1000 9 99 3) 0 (cons 0 rest)))))
+
+;; Failures at every stage after the counters have moved.
+(def- transactions () -> bool
+  (and (rollback "" 0 4) (rollback "RSET\n" -4 4) (rollback "RSET" -2 4) (rollback "HELP\r\n" -3 4) (rollback "DATA\r\nq\r\nr\r\n" -2 4) (rollback "DATA\r\nq\r\n.r\r\n" -5 4)
+       (rollback "DATA\r\nq\r\n\n" -4 4) (rollback "BDAT 5\r\n" -2 4) (rollback "BDAT 99\r\n" -8 4) (rollback "STARTTLS\r\n" -10 4)
+       (rollback "" 0 1) (rollback "250-x\r\n250-y\r\n" -2 1) (rollback "250-x\r\n251 y\r\n" -9 1) (rollback "250-a\r\n250-b\r\n250-c\r\n250 d\r\n" -7 1) (rollback "250 \n" -4 1)
+       (meta "EHLO a\r\nMAIL FROM:<>\r\nRCPT TO:<a@b>\r\nDATA\r\nx\r\ny\r\n" 0 (list -2 3 37 1 4 0 0 0))))
+
+;; Compare octets, not vector identity.
+(def- same ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (and (= (u8-vec-len a) (u8-vec-len b)) (or (>= i (u8-vec-len a)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (same a b (+ i 1))))))
+
+;; A golden image must also be accepted as a complete stream under all extensions.
+(def- golden ((a &u8-vec) (s str) (f i64)) -> bool (and (same a (wire s) 0) (= (code a f) 0)))
+
+;; Refusal is the empty vector.
+(def- none ((a &u8-vec)) -> bool (= (u8-vec-len a) 0))
+
+;; Images of every encoder, and refusal of anything that could end or extend its line.
+(def- encoders () -> bool
+  (let* ((l63 (rep "a" 63 "")) (long (cat (rep "l" 60 "") "@" l63 "." l63 "." l63 ".d")) (e (wire "")) (ab (wire "a@b")))
+    (and (golden (m/smtp-encode-ehlo (wire "a.b")) "EHLO a.b\r\n" 0) (golden (m/smtp-encode-ehlo (wire "[IPv6:::1]")) "EHLO [IPv6:::1]\r\n" 0)
+         (none (m/smtp-encode-ehlo e)) (none (m/smtp-encode-ehlo (wire "a b"))) (none (m/smtp-encode-ehlo (wire "a\r\nRSET"))) (none (m/smtp-encode-ehlo (wire "[1.2.3]")))
+         (none (m/smtp-encode-ehlo (u8-vec-from-list (list 195 169)))) (none (m/smtp-encode-ehlo (u8-vec-from-list (list 195)))) (none (m/smtp-encode-ehlo (u8-vec-from-list (list 97 169)))) (golden (m/smtp-encode-mail-from e) "MAIL FROM:<>\r\n" 0)
+         (golden (m/smtp-encode-mail-from ab) "MAIL FROM:<a@b>\r\n" 0) (golden (m/smtp-encode-mail-from (wire long)) (cat "MAIL FROM:<" long ">\r\n") 0)
+         (none (m/smtp-encode-mail-from (wire (cat long "d")))) (none (m/smtp-encode-mail-from (wire "a@b>\r\nRSET"))) (none (m/smtp-encode-mail-from (wire "postmaster"))) (none (m/smtp-encode-mail-from (wire "a>b@c"))) (none (m/smtp-encode-mail-from (wire "a b@c")))
+         (none (m/smtp-encode-mail-from (u8-vec-from-list (list 127 64 97))))
+         (none (m/smtp-encode-mail-from (wire "a@b> SIZE=1"))) (none (m/smtp-encode-mail-from (u8-vec-from-list (list 195 169 64 97))))
+         (golden (m/smtp-encode-rcpt-to ab) "RCPT TO:<a@b>\r\n" 0) (golden (m/smtp-encode-rcpt-to (wire "Postmaster")) "RCPT TO:<Postmaster>\r\n" 0)
+         (golden (m/smtp-encode-rcpt-to (wire long)) (cat "RCPT TO:<" long ">\r\n") 0) (none (m/smtp-encode-rcpt-to (wire (cat long "d")))) (none (m/smtp-encode-rcpt-to e))
+         (none (m/smtp-encode-rcpt-to (wire "a"))) (none (m/smtp-encode-rcpt-to (u8-vec-from-list (list 195 169 64 97))))
+         (same (m/smtp-encode-simple-cmd 5) (wire "DATA\r\n") 0) (golden (m/smtp-encode-simple-cmd 7) "RSET\r\n" 0) (golden (m/smtp-encode-simple-cmd 8) "NOOP\r\n" 0)
+         (golden (m/smtp-encode-simple-cmd 9) "QUIT\r\n" 0) (golden (m/smtp-encode-simple-cmd 10) "STARTTLS\r\n" 24) (none (m/smtp-encode-simple-cmd 6)) (none (m/smtp-encode-simple-cmd 0))
+         (none (m/smtp-encode-simple-cmd 11)) (none (m/smtp-encode-simple-cmd 4)) (golden (m/smtp-encode-reply 250 (wire "ok") t) "250 ok\r\n" 1)
+         (same (m/smtp-encode-reply 354 e nil) (wire "354-\r\n") 0) (golden (m/smtp-encode-reply 200 e t) "200 \r\n" 1) (golden (m/smtp-encode-reply 559 (wire "a\tb") t) "559 a\tb\r\n" 1)
+         (none (m/smtp-encode-reply 159 ab t)) (none (m/smtp-encode-reply 199 ab t)) (none (m/smtp-encode-reply 600 ab t)) (none (m/smtp-encode-reply 260 ab t)) (none (m/smtp-encode-reply 250 (wire "a\n") t))
+         (none (m/smtp-encode-reply 250 (wire "a\r\n220 b") nil)) (none (m/smtp-encode-reply 250 (u8-vec-from-list (list 127)) t)) (none (m/smtp-encode-reply 250 (u8-vec-from-list (list 200)) t)) (none (m/smtp-encode-reply 250 (u8-vec-from-list (list 255)) t))
+         (= (u8-vec-len (m/smtp-encode-reply 250 (wire (rep "x" 506 "")) t)) 512) (none (m/smtp-encode-reply 250 (wire (rep "x" 507 "")) t))
+         (= (m/smtp-ehlo-size e) -5) (= (m/smtp-mail-from-size (wire "a")) -5) (= (m/smtp-rcpt-to-size e) -5) (= (m/smtp-simple-cmd-size 6) -3) (= (m/smtp-reply-size 260 e) -3)
+         (= (m/smtp-reply-size 250 (wire (rep "x" 507 ""))) -6) (= (m/smtp-reply-size 250 (wire "\r")) -11))))
+
+;; Stuffing doubles exactly the dots that open a line. The validator recovers size and line count.
+(def- stuffing () -> bool
+  (let* ((x (rep "x" 997 "")) (image (m/smtp-encode-data-body (wire (cat "." x "\r\n")))))
+    (and (same (m/smtp-encode-data-body (wire "")) (wire ".\r\n") 0) (same (m/smtp-encode-data-body (wire ".\r\na.\r\n..b\r\n\r\n")) (wire "..\r\na.\r\n...b\r\n\r\n.\r\n") 0)
+         (= (u8-vec-len image) 1004) (= (u8-vec-ref image 1) 46) (none (m/smtp-encode-data-body (wire (cat "." x "x\r\n"))))
+         (= (m/smtp-data-body-size (wire "a")) -2) (= (m/smtp-data-body-size (wire "a\n")) -4) (= (m/smtp-data-body-size (wire "a\r")) -2) (= (m/smtp-data-body-size (wire "\n.\r\n")) -4)
+         (= (m/smtp-data-body-size (wire "a\rb\r\n")) -4) (= (m/smtp-data-body-size (u8-vec-from-list (list 0 13 10))) -11) (= (m/smtp-data-body-size (wire (cat x "xx\r\n"))) -6)
+         (same (m/smtp-encode-data-body (u8-vec-from-list (list 255 127 9 13 10))) (u8-vec-from-list (list 255 127 9 13 10 46 13 10)) 0) (none (m/smtp-encode-data-body (wire "a"))) (none (m/smtp-encode-data-body (wire "a\n.\r\n")))
+         (let ((z (m/smtp-encode-data-body-into (wire ".a\r\n.\r\n\r\n") (fill "DATA\r\n" (u8-vec-make 20 35) 0) 6)))
+           (slots (m/smtp-validate z 0 20 0 1000 1 99 0) 0 (list 0 1 20 5 5 9 3 0))))))
+
+;; Output that already holds other octets.
+(def- dirty ((n i64)) -> !u8-vec (u8-vec-make n 170))
+
+;; An image between two untouched octets.
+(def- hash ((s str)) -> u8-vec (u8-vec-from-list (cons 170 (octets s (- (len s) 1) (list 170)))))
+
+;; Placement in dirty output: untouched neighbors on success, untouched output on any refusal.
+(def- placement () -> bool
+  (let ((ab (wire "a@b")))
+    (and (same (m/smtp-encode-ehlo-into (wire "a") (dirty 10) 1) (hash "EHLO a\r\n") 0) (same (m/smtp-encode-mail-from-into ab (dirty 19) 1) (hash "MAIL FROM:<a@b>\r\n") 0)
+         (same (m/smtp-encode-rcpt-to-into ab (dirty 17) 1) (hash "RCPT TO:<a@b>\r\n") 0) (same (m/smtp-encode-simple-cmd-into 10 (dirty 12) 1) (hash "STARTTLS\r\n") 0)
+         (same (m/smtp-encode-data-body-into (wire ".\r\n") (dirty 9) 1) (hash "..\r\n.\r\n") 0) (same (m/smtp-encode-reply-into 451 ab nil (dirty 11) 1) (hash "451-a@b\r\n") 0)
+         (same (m/smtp-encode-ehlo-into (wire "a") (dirty 8) 1) (dirty 8) 0) (same (m/smtp-encode-mail-from-into ab (dirty 17) 1) (dirty 17) 0)
+         (same (m/smtp-encode-rcpt-to-into ab (dirty 15) -1) (dirty 15) 0) (same (m/smtp-encode-simple-cmd-into 9 (dirty 6) 1) (dirty 6) 0)
+         (same (m/smtp-encode-simple-cmd-into 6 (dirty 6) 0) (dirty 6) 0) (same (m/smtp-encode-data-body-into (wire "a") (dirty 9) 0) (dirty 9) 0)
+         (same (m/smtp-encode-data-body-into (wire ".\r\n") (dirty 6) 0) (dirty 6) 0) (same (m/smtp-encode-reply-into 250 ab t (dirty 9) 1) (dirty 9) 0)
+         (same (m/smtp-encode-reply-into 999 ab t (dirty 9) 0) (dirty 9) 0))))
+
+;; Steady-state validation of both roles, including UTF-8, a chunk, a body and a rollback.
+(def- spin ((a &u8-vec) (b &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (<= n 0) (m/smtp-meta-frames m)
+    (spin a b (- n 1) (m/smtp-validate-into b 0 (u8-vec-len b) 3 1000 9 99 9 (m/smtp-validate-into a 0 (u8-vec-len a) 14 1000 9 99 9 m)))))
+
+;; Steady-state encoding into one reused buffer.
+(def- press ((host &u8-vec) (addr &u8-vec) (body &u8-vec) (n i64) (d !u8-vec)) -> i64
+  (if (<= n 0) (u8-vec-ref d 0)
+    (press host addr body (- n 1)
+      (m/smtp-encode-reply-into 250 host t
+        (m/smtp-encode-data-body-into body
+          (m/smtp-encode-simple-cmd-into 5 (m/smtp-encode-rcpt-to-into addr (m/smtp-encode-mail-from-into addr (m/smtp-encode-ehlo-into host d 0) 0) 0) 0) 0) 0))))
+
+;; Compare --gc-stats at two equal-width iteration counts.
+(def gc-probe ((n i64)) -> i64
+  (+ (spin (u8-vec-from-list (around "EHLO [1.2.3.4]\r\nMAIL FROM:<" (accents 2 nil)
+                               "@b> SMTPUTF8 SIZE=9\r\nBDAT 2 LAST\r\nxyRSET\r\nDATA\r\n..a\r\n.\r\nNOPE\r\n")) (wire "250-a\r\n250 b\r\n354\r\n250-c\r\n") n (m/smtp-meta-new))
+     (press (wire "a.b") (wire "c@d") (wire ".e\r\nf\r\n") n (u8-vec-make 64 0))))
+
+;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
+(def main () -> str
+  (cond ((not (verbs)) "SMTP_ASSERT verbs") ((not (literals)) "SMTP_ASSERT literals") ((not (domains)) "SMTP_ASSERT domains")
+        ((not (paths)) "SMTP_ASSERT paths") ((not (parameters)) "SMTP_ASSERT parameters") ((not (arguments)) "SMTP_ASSERT arguments")
+        ((not (chunks)) "SMTP_ASSERT chunks") ((not (bodies)) "SMTP_ASSERT bodies") ((not (replies)) "SMTP_ASSERT replies")
+        ((not (starttls)) "SMTP_ASSERT starttls") ((not (policies)) "SMTP_ASSERT policies") ((not (unicode)) "SMTP_ASSERT unicode")
+        ((not (budgets)) "SMTP_ASSERT budgets") ((not (limits)) "SMTP_ASSERT limits") ((not (records)) "SMTP_ASSERT records")
+        ((not (transactions)) "SMTP_ASSERT transactions") ((not (encoders)) "SMTP_ASSERT encoders") ((not (stuffing)) "SMTP_ASSERT stuffing")
+        ((not (placement)) "SMTP_ASSERT placement") ((not (= (gc-probe 100) 52)) "SMTP_ASSERT reuse") (t "SMTP_CHECKED_OK ALL_TESTS_PASSED")))

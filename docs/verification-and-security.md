@@ -784,13 +784,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**431** Lean 4 proof files prove **17,220 public / 24,163 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,294 public / 24,294 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 152
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -803,7 +803,7 @@ promotion into `.github/workflows/multi-target.yml`).
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF/SMTP
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -821,7 +821,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-smtp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4021,6 +4021,65 @@ promotion into `.github/workflows/multi-target.yml`).
     fixnum apart from legacy nulls. `resp-encode-int` takes `int` to cover the full signed 64-bit range.
     Encoders return an empty vector on invalid input or if the wire image exceeds the vector size limit.
 
+<a id="smtp-anti-smuggling"></a>
+
+- **Checked SMTP commands, replies and message bodies (`bench/verify/smtp_checked/`):**
+  - **Directory / Files:** [`bench/verify/smtp_checked/`](../bench/verify/smtp_checked/) (`SmtpCheckedExtracted`, `SmtpCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 74
+  - **Total Theorems:** 131
+  - **Make Target / Notes:** `make verify-smtp-checked SMTP_MUTANT_JOBS=2` verifies 89 typed roots from
+    [`lib/checked_mods/smtp_checked.aln`](../lib/checked_mods/smtp_checked.aln) with Lean 4.36.0. The proofs concern the typed
+    definitions, not machine code.
+  - **Production guarantees:** the 55 public / 112 total theorems of
+    [`SmtpCheckedProof.lean`](../bench/verify/smtp_checked/SmtpCheckedProof.lean), where 36 public theorems
+    quantify over their inputs and 19 fix exact boundary records. Each holds under its stated hypotheses.
+    - `line_exact`, `row_exact` and `body_line_exact` characterize every accepted line in both directions:
+      allowed octets, then CR LF, inside the slice and the length limit. `stream_unbroken` lifts this to whole
+      streams of either role: without CHUNKING, no accepted prefix has a bare CR, a bare LF or a control other than tab.
+    - `body_sound` places the end of a body right behind its only undoubled dot line and fixes both counters.
+    - `starttls_ends_stream`: in strict mode an accepted STARTTLS is the last thing in the slice.
+    - `reply_sound`: all lines of a reply carry one code, and exactly the lines before the last have a hyphen.
+    - `rollback`, `pipeline_sound` and `validate_sound` allow only whole committed frames in a record. `stream_totals`
+      equates success with full consumption and bounds the frames and message octets.
+    - `path_sound`, `local_part_sound` and `domain_sound` exclude a second angle bracket, spaces, empty atoms and
+      hyphens on the edge of a label.
+    - The encoder image theorems give whole output vectors, with untouched surroundings and no write on refusal.
+      `data_round_trip` shows that the body validator accepts every stuffed message and recovers its size and lines.
+  - **Generated helpers:** the 19 theorems of `SmtpCheckedExtracted.lean` are not functional guarantees.
+    Seventeen `smtp_checked_*_spec` theorems only restate that the fuel of a recursive definition is nonnegative.
+    Two `*_aval_bridge` theorems equate the boxed and typed forms of `between` and `valid?`.
+  - **Mutation gate:** the [runner](../bench/verify/smtp_checked/test-smtp-mutants.aln) checks 247 production
+    edits, with at least one pinned to each of the 55 public theorems. Every edit must fail a runtime assertion, fail
+    the proof of its pinned theorem inside that theorem's own source lines, and admit a kernel proof that the
+    pinned statement is false on the mutant, quantifiers included. The lemmas used by the pinned proof must
+    still check, so a cascade never counts. The unmodified full proof must pass first. Fuzzing covers 500,000
+    streams from six case families with predicted records and 10,000 raw slices with prefix replay.
+  - **Usage:** Import `smtp_checked` as `m`. Pass `(m/smtp-meta-new)` once, then reuse the returned record in
+    `(m/smtp-validate-into b off end flags max-line max-frames max-data max-reply-lines m)`.
+    Slots 0 through 7 hold the status, complete frames, octets consumed, first and last kind, message octets,
+    message lines and the policy bits that occurred. A kind is a reply code or a verb: 1 `EHLO`, 2 `HELO`, 3 `MAIL`,
+    4 `RCPT`, 5 `DATA`, 6 `BDAT`, 7 `RSET`, 8 `NOOP`, 9 `QUIT`, 10 `STARTTLS`, 11 `VRFY`. `DATA` includes its body and
+    `BDAT` its chunk. An empty slice succeeds. A failed frame contributes nothing; resume at `off + consumed`.
+    A server that has to answer `DATA` with 354 sees `-2` until the body has arrived.
+  - **Flags:** bit 1 selects server replies. Bit 2 (SMTPUTF8) allows checked UTF-8 and the `SMTPUTF8` parameter, bit 4
+    allows `BDAT` and bit 8 allows `STARTTLS`. Bit 16 refuses a `STARTTLS` that anything follows in the slice, the
+    command injection of [CVE-2011-0411](https://nvd.nist.gov/vuln/detail/CVE-2011-0411). Bit 32 refuses `VRFY`.
+  - **Framing:** no flag accepts a bare CR or LF, so `LF . LF`, `CR LF . LF` and the other line ends behind
+    [CVE-2023-51764](https://nvd.nist.gov/vuln/detail/CVE-2023-51764) never end a body. A leading dot in a body must be doubled.
+    Commands and replies are limited to 512 octets and message lines to 1000, CR LF included and the extra dot excluded;
+    `max-line` can only lower both. `max-data` bounds the message octets of the whole slice.
+    `BDAT` octets are skipped unread. After `LAST`, another `BDAT` or `DATA` needs a new transaction.
+  - **Scope:** source routes, quoted local parts, general address literals, leading zeros in sizes or IPv4 numbers, `RCPT`
+    parameters and `AUTH` are refused. `MAIL` accepts `SIZE`, `BODY=7BIT`, `BODY=8BITMIME` and `SMTPUTF8`, each once.
+    Command order is not checked, apart from `DATA` and `BDAT`.
+  - **Status:** `0` success, `-1` arguments, `-2` incomplete, `-3` unknown verb or invalid reply code, `-4` bare CR or LF,
+    `-5` syntax, `-6` line length, `-7` frame or reply line count, `-8` data size, `-9` reply code changed,
+    `-10` policy, `-11` forbidden octet, `-12` `DATA` or `BDAT` out of order.
+  - **Encoders:** each `smtp-encode-*-into` writes a whole image at the given index or leaves the output alone; the matching
+    `smtp-*-size` returns the image length or a negative reason. The allocating forms return the image or an empty vector.
+    A message must be empty or end in CR LF.
+
 - **Checked RFC 8794 EBML v1 & Matroska/WebM Anti-CVE Framing Codec & Canonical Single-Track Encoder (`bench/verify/ebml_checked/`):**
   - **Directory / Files:** [`bench/verify/ebml_checked/`](../bench/verify/ebml_checked/) (`EbmlCheckedExtracted`, `EbmlCheckedProof`)
   - **Files:** 2
@@ -4276,9 +4335,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **431**
-  - **Public Theorems:** **17,220**
-  - **Total Theorems:** **24,163**
+  - **Files:** **433**
+  - **Public Theorems:** **17,294**
+  - **Total Theorems:** **24,294**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

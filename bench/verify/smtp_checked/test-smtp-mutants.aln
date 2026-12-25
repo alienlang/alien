@@ -1,0 +1,1166 @@
+#!/usr/bin/env alien-run
+;;; Checked SMTP: decorrelated stream families, prefix replay and real production substitutions.
+;;; The full proof is the positive control. Each negative check isolates the exact
+;;; pinned declaration to prevent cascade errors, preserving source line numbers.
+(import sh :as sh)
+(import str :as s)
+(import devtools.mod_path :as mp)
+(import smtp_checked :as m)
+
+;; Advance a reproducible 32-bit xorshift state.
+(def- step ((x i64)) -> i64
+  (let* ((a (fxxor x (fxand (fxshl x 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Write a short framing literal into reusable storage.
+(def- put-lit ((b !u8-vec) (p i64) (s str) (i i64)) -> !u8-vec
+  (if (>= i (len s)) b (put-lit (u8-vec-set b (+ p i) (byte s i)) p s (+ i 1))))
+
+;; Unconstrained octets for a chunk, delimiters and NUL included.
+(def- noise ((b !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) b (noise (u8-vec-set b p (fxand x 255)) (+ p 1) (- n 1) (step x))))
+
+;; Octet `i` of the message line with seed `x`: often a dot, otherwise a tab, a high octet or printable.
+(def- oct ((x i64) (i i64)) -> i64
+  (let ((r (fxand (step (fxand (+ x (* (+ i 1) 40503)) 4294967295)) 255)))
+    (cond ((< r 64) 46) ((< r 72) 9) ((< r 96) (+ 159 (- r 72))) (t (+ 32 (mod r 95))))))
+
+;; Length of the line with seed `x`, and the extra octet that stuffing gives it.
+(def- width ((x i64)) -> i64 (mod (fxshr x 5) 9))
+(def- extra ((x i64)) -> i64 (if (and (> (width x) 0) (= (oct x 0) 46)) 1 0))
+
+;; The octets of one line.
+(def- fill-line ((b !u8-vec) (p i64) (x i64) (i i64)) -> !u8-vec
+  (if (>= i (width x)) b (fill-line (u8-vec-set b (+ p i) (oct x i)) p x (+ i 1))))
+
+;; `k` whole lines, stuffed or plain, and independently the number of octets they take.
+(def- fill-lines ((b !u8-vec) (p i64) (k i64) (x i64) (stuffed bool)) -> !u8-vec
+  (if (<= k 0) b
+    (let* ((s (if stuffed (+ p (extra x)) p)) (z (+ s (width x))))
+      (fill-lines (put-lit (fill-line (if (> s p) (u8-vec-set b p 46) b) s x 0) z "\r\n" 0) (+ z 2) (- k 1) (step x) stuffed))))
+(def- total ((k i64) (x i64) (stuffed bool)) -> i64
+  (if (<= k 0) 0 (+ (+ (+ (width x) 2) (if stuffed (extra x) 0)) (total (- k 1) (step x) stuffed))))
+
+;; Compare the whole record: status, frames, consumed octets, kinds, counters and policy bits.
+(def- is? ((m &i64-vec) (rc i64) (k i64) (used i64) (first i64) (last i64) (d i64) (n i64) (v i64)) -> bool
+  (and (= (m/smtp-meta-rc m) rc) (= (m/smtp-meta-frames m) k) (= (m/smtp-meta-consumed m) used) (= (m/smtp-meta-first-kind m) first)
+       (= (m/smtp-meta-last-kind m) last) (= (m/smtp-meta-data-bytes m) d) (= (m/smtp-meta-data-lines m) n) (= (m/smtp-meta-policy m) v)))
+
+;; An accepted NOOP, then a body of `k` lines whose end is spoiled in one of five ways.
+(def- body-case ((x i64) (b !u8-vec) (m !i64-vec)) -> bool
+  (let* ((k (fxand x 3)) (mode (mod (fxshr x 2) 7)) (y (step x)) (d (total k y nil)) (z (+ 12 (total k y t)))
+         (last (case mode (1 ".\n") (2 ".\r") (3 ".x\r\n") (5 "\r.\r\n") (6 "\n.\r\n") (else ".\r\n")))
+         ((a !u8-vec) (put-lit (fill-lines (put-lit b 0 "NOOP\r\nDATA\r\n" 0) 12 k y t) z last 0))
+         ((c !u8-vec) (if (= mode 4) (u8-vec-set a z 0) a)) (tight (= (fxand (fxshr x 9) 7) 0)) (e (+ z (len last)))
+         (r (m/smtp-validate-into c 0 e 0 1000 9 (if tight (- d 1) d) 0 m)))
+    (cond ((and tight (= k 0)) (is? r -1 0 0 0 0 0 0 0)) (tight (is? r -8 1 6 8 8 0 0 0)) ((= mode 0) (is? r 0 2 e 8 5 d k 0))
+          (t (is? r (case mode (1 -4) (2 -2) (3 -5) (4 -11) (else -4)) 1 6 8 8 0 0 0)))))
+
+;; A chunk of arbitrary octets, then a chunk that is legal only if the first was not the last.
+(def- chunk-case ((x i64) (b !u8-vec) (m !i64-vec)) -> bool
+  (let* ((n (mod x 10)) (last (= (fxand (fxshr x 4) 1) 1)) (mode (mod (fxshr x 5) 6)) (head (if last " LAST\r\n" "\r\n"))
+         (p (+ 12 (len head))) (z (+ p n))
+         ((a !u8-vec) (put-lit (u8-vec-set (put-lit b 0 "NOOP\r\nBDAT " 0) 11 (+ 48 n)) 12 head 0))
+         ((c !u8-vec) (put-lit (noise a p n (step x)) z "BDAT 0\r\n" 0)) (e (if (= mode 1) (- z 1) (+ z 8)))
+         (r (m/smtp-validate-into c 0 e (if (= mode 2) 0 4) 1000 9 (if (= mode 3) (- n 1) n) 0 m)))
+    (cond ((and (= mode 3) (= n 0)) (is? r -1 0 0 0 0 0 0 0)) ((= mode 1) (is? r (if (= n 0) -2 -2) 1 6 8 8 0 0 0)) ((= mode 2) (is? r -10 1 6 8 8 0 0 0))
+          ((= mode 3) (is? r -8 1 6 8 8 0 0 0)) (last (is? r -12 2 z 8 6 n 0 4)) (t (is? r 0 3 e 8 6 n 0 4)))))
+
+;; Lower-case letters of a name.
+(def- fill-name ((b !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) b (fill-name (u8-vec-set b p (+ 97 (mod x 26))) (+ p 1) (- n 1) (step x))))
+
+;; A reverse path with an octet planted in its local part, or a strict STARTTLS with or without a tail.
+(def- path-case ((x i64) (b !u8-vec) (m !i64-vec)) -> bool
+  (let* ((n (+ 1 (fxand x 15))) (h (+ 1 (fxand (fxshr x 4) 15))) (mode (mod (fxshr x 8) 9)) (at (+ 11 (mod (fxshr x 12) n))) (e (+ (+ 15 n) h))
+         ((a !u8-vec) (fill-name (put-lit b 0 "MAIL FROM:<" 0) 11 n (step x))) ((c !u8-vec) (fill-name (u8-vec-set a (+ 11 n) 64) (+ 12 n) h (step (step x))))
+         ((d !u8-vec) (put-lit c (+ (+ 12 n) h) ">\r\n" 0))
+         (plant (case mode (1 32) (2 60) (3 62) (4 13) (5 10) (6 0) (7 200) (8 64) (else (u8-vec-ref d at)))) ((f !u8-vec) (u8-vec-set d at plant))
+         (r (m/smtp-validate-into f 0 e 0 1000 9 9 0 m)))
+    (if (= mode 0) (is? r 0 1 e 3 3 0 0 0)
+      (is? r (case mode (4 -4) (5 -4) (6 -11) (7 -11) (else -5)) 0 0 0 0 0 0 0))))
+
+;; Strict STARTTLS after an accepted command: alone it is accepted, with any tail it is refused.
+(def- tls-case ((x i64) (b !u8-vec) (m !i64-vec)) -> bool
+  (let* ((n (mod x 4)) ((a !u8-vec) (noise (put-lit b 0 "NOOP\r\nSTARTTLS\r\n" 0) 16 n (step x))) (r (m/smtp-validate-into a 0 (+ 16 n) 24 1000 9 9 0 m)))
+    (if (= n 0) (is? r 0 2 16 8 10 0 0 8) (is? r -10 1 6 8 8 0 0 0))))
+
+;; `k` continuation lines "ccc-ab" after an accepted "354".
+(def- fill-reply ((b !u8-vec) (p i64) (k i64) (c i64)) -> !u8-vec
+  (if (<= k 0) b
+    (let (((a !u8-vec) (put-lit b p "000-ab\r\n" 0)))
+      (fill-reply (u8-vec-set (u8-vec-set (u8-vec-set a p (+ 48 (/ c 100))) (+ p 1) (+ 48 (/ (mod c 100) 10))) (+ p 2) (+ 48 (mod c 10))) (+ p 8) (- k 1) c))))
+
+;; A reply of `k` lines: changed code, missing last line, bad separator, line budget, bare line feed.
+(def- reply-case ((x i64) (b !u8-vec) (m !i64-vec)) -> bool
+  (let* ((k (+ 1 (fxand x 3))) (c (+ (* 100 (+ 2 (fxand (fxshr x 2) 3))) (mod (fxshr x 4) 60))) (mode (mod (fxshr x 12) 6)) (e (+ 5 (* 8 k))) (p (- e 8))
+         ((a !u8-vec) (fill-reply (put-lit b 0 "354\r\n" 0) 5 k c))
+         ((z !u8-vec) (case mode (1 (u8-vec-set (u8-vec-set a (+ p 3) 32) (+ p 2) (+ 48 (mod (+ 1 (mod c 10)) 10)))) (2 a) (3 (u8-vec-set a (+ p 3) 43))
+                        (5 (u8-vec-set (u8-vec-set a (+ p 3) 32) (+ p 6) 10)) (else (u8-vec-set a (+ p 3) 32))))
+         (r (m/smtp-validate-into z 0 e 1 1000 9 0 (if (= mode 4) (- k 1) 5) m)))
+    (cond ((and (= mode 4) (= k 1)) (is? r -7 0 0 0 0 0 0 0)) ((and (= mode 4) (> k 1)) (is? r -7 1 5 354 354 0 1 0))
+          ((or (= mode 0) (and (= mode 1) (= k 1))) (is? r 0 2 e 354 (if (= mode 0) c (- (+ c (mod (+ 1 (mod c 10)) 10)) (mod c 10))) (* 2 k) (+ 1 k) 0))
+          (t (is? r (case mode (1 -9) (2 -2) (3 -5) (else -4)) 1 5 354 354 0 1 0)))))
+
+;; Encode a random message between two canaries; the validator must recover its size and line count.
+(def- encode-case ((x i64) (d !u8-vec) (m !i64-vec)) -> bool
+  (let* ((k (mod x 5)) (y (step x)) (n (total k y nil)) (z (+ (total k y t) 3)) ((msg !u8-vec) (fill-lines (u8-vec-make n 0) 0 k y nil))
+         (spoiled (and (> n 0) (= (fxand (fxshr x 6) 3) 0))) ((src !u8-vec) (if spoiled (u8-vec-set msg (- n 2) 46) msg))
+         ((a !u8-vec) (u8-vec-set (put-lit d 0 "DATA\r\n" 0) (+ 6 z) 170)) ((o !u8-vec) (m/smtp-encode-data-body-into src a 6)))
+    (if spoiled (< (m/smtp-data-body-size src) 0)
+      (and (= (m/smtp-data-body-size src) z) (= (u8-vec-ref o (+ 6 z)) 170) (is? (m/smtp-validate-into o 0 (+ 6 z) 0 1000 1 n 0 m) 0 1 (+ 6 z) 5 5 n k 0)))))
+
+;; Independently chosen case families; return the first failing PRNG state.
+(def- structured ((left i64) (x i64)) -> i64
+  (if (<= left 0) 0
+    (let* ((y (step x)) ((m !i64-vec) (m/smtp-meta-new)) ((b !u8-vec) (u8-vec-make 128 0))
+           (ok (case (mod (fxshr x 7) 6) (0 (body-case y b m)) (1 (chunk-case y b m)) (2 (path-case y b m)) (3 (tls-case y b m)) (4 (reply-case y b m))
+                 (else (encode-case y b m)))))
+      (if ok (structured (- left 1) y) x))))
+
+;; Octets that matter to the grammar, so that raw input gets past the first line.
+(def- alphabet () -> str "\r\n\r\n\r\n.. -:<>@[]0125NOPRSETQUIDAnoopbdat\t")
+(def- raw-fill ((b !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) b (raw-fill (u8-vec-set b p (if (= (fxand x 63) 0) (fxand (fxshr x 8) 255) (byte (alphabet) (mod (fxshr x 6) (len (alphabet)))))) (+ p 1) (- n 1) (step x))))
+
+;; Compare every committed field after replaying exactly the reported prefix.
+(def- replay? ((a &i64-vec) (z &i64-vec) (i i64)) -> bool
+  (or (= i 8) (and (= (i64-vec-ref a i) (i64-vec-ref z i)) (replay? a z (+ i 1)))))
+
+;; No bare CR or LF in [p, z).
+(def- unbroken? ((b &u8-vec) (o i64) (p i64) (z i64)) -> bool
+  (or (>= p z)
+      (let ((c (u8-vec-ref b p)))
+        (and (or (not (= c 10)) (and (> p o) (= (u8-vec-ref b (- p 1)) 13))) (or (not (= c 13)) (and (< (+ p 1) z) (= (u8-vec-ref b (+ p 1)) 10)))
+             (unbroken? b o (+ p 1) z)))))
+
+;; Whole streams of weighted octets behind a legal start, with varying offsets, flags and budgets.
+(def- raw ((left i64) (x i64) (b !u8-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((y (step x)) (f (fxand (fxshr x 12) 63)) (o (fxand x 7)) (n (fxand (fxshr x 4) 127)) (head (if (= (fxand f 1) 1) "250-" "NOOP\r\nDATA\r\n"))
+           ((a !u8-vec) (raw-fill (put-lit b o head 0) (+ o (len head)) n y)) (e (+ (+ o (len head)) n))
+           (r (m/smtp-validate a o e f 120 15 90 5)) (rc (m/smtp-meta-rc r)) (k (m/smtp-meta-consumed r)))
+      (if (and (>= rc -12) (<= rc 0) (>= k 0) (if (= rc 0) (= k (- e o)) (< k (- e o))) (or (= (fxand f 4) 4) (unbroken? a o o (+ o k)))
+               (let ((z (m/smtp-validate a o (+ o k) f 120 15 90 5))) (and (= (m/smtp-meta-rc z) 0) (replay? r z 1))))
+        (raw (- left 1) (step y) a) x))))
+
+;; Return a reproducible first failing PRNG state.
+(def- fuzz () -> bool !io
+  (let ((x (structured 500000 314159265)) (y (raw 10000 271828183 (u8-vec-make 160 0))))
+    (if (and (= x 0) (= y 0)) (progn (print "[PASS] 500000 structured + 10000 raw; 0 violations") t)
+      (progn (print-err (cat "[FAIL] SMTP fuzz states: " (str x) " / " (str y))) nil))))
+
+;; Case-insensitive process, compiler, resource and placeholder exclusions.
+(def- exclusions () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
+        "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
+        "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
+        "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "sigsegv" "sigbus" "sigabrt" "sigxcpu" "resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
+
+;; Scan the whole stream, not merely the line that would earn credit.
+(def- clean? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+
+;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
+(def- number-end ((ln str) (i i64)) -> i64
+  (if (and (< i (len ln)) (>= (byte ln i) 48) (<= (byte ln i) 57)) (number-end ln (+ i 1)) i))
+
+;; Accept only a fully closed nonempty dotted Lean diagnostic name.
+(def- name-end ((ln str) (i i64) (seen bool)) -> i64
+  (if (>= i (len ln)) -1
+    (let ((c (byte ln i)))
+      (cond ((and seen (string-eq-at ln i "): ")) (+ i 3))
+            ((and seen (= c 46)) (name-end ln (+ i 1) nil))
+            ((or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)
+                 (and seen (>= c 48) (<= c 57))) (name-end ln (+ i 1) t)) (t -1)))))
+
+;; Failures of a quantified proof script, beyond those of a closed decision.
+(def- script-failure? ((ln str) (i i64)) -> bool
+  (or (string-eq-at ln i "Tactic `rewrite` failed: Did not find an occurrence of the pattern")
+      (string-eq-at ln i "Tactic `rfl` failed: The left-hand side") (string-eq-at ln i "`grind` failed")
+      (string-eq-at ln i "omega could not prove the goal:") (string-eq-at ln i "Application type mismatch: The argument")
+      (string-eq-at ln i "Tactic `apply` failed: could not unify the conclusion of")
+      (string-eq-at ln i "`simp` made no progress") (string-eq-at ln i "No goals to be solved")))
+
+;; Only a proof failure, never a parser, name-resolution or elaborator setup error.
+(def- header? ((ln str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (s/starts-with ln pfx)
+       (let* ((i (len pfx)) (j (number-end ln i)) (k (number-end ln (+ j 1)))
+              (msg (cond ((string-eq-at ln k ": error: ") (+ k 9))
+                         ((string-eq-at ln k ": error(") (name-end ln (+ k 8) nil)) (t -1))))
+         (and (> j i) (<= (- j i) 8) (< j (len ln)) (= (byte ln j) 58) (> k (+ j 1))
+              (>= (int (sub ln i j)) lo) (<= (int (sub ln i j)) hi) (> msg 0)
+              (or (string-eq-at ln msg "Tactic `decide` proved that the proposition")
+                  (string-eq-at ln msg "Tactic `decide` failed to reduce")
+                  (string-eq-at ln msg "unsolved goals") (string-eq-at ln msg "Type mismatch")
+                  (and quantified (script-failure? ln msg)))
+              (< (string-find ln ": error" msg) 0)))))
+
+;; An off-target diagnostic in either order invalidates the whole run.
+(def- hits? ((lines (list str)) (pfx str) (lo i64) (hi i64) (quantified bool) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond ((header? ln pfx lo hi quantified) (hits? (cdr lines) pfx lo hi quantified t))
+            ((or (s/starts-with ln pfx) (s/contains ln "error:") (s/contains ln "error(")
+                 (s/contains ln ": error") (s/contains ln ": info:")) nil)
+            (t (hits? (cdr lines) pfx lo hi quantified hit))))))
+
+;; Require exactly one diagnostic channel and ordinary Lean proof rejection status.
+(def- pinned-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((s0 (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase s0) (exclusions)) (hits? (s/split-lines s0) pfx lo hi quantified nil)))))
+
+;; Closed decisions admit only the four closed failure kinds.
+(def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
+  (pinned-kill? rc out err pfx lo hi nil))
+
+;; Crash and resource markers as printed, independent of the exclusion list they must hit.
+(def- crash-markers () -> (list str)
+  (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "Resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "Stack overflow detected. Aborting." "LLVM ERROR: out of memory" "LLVM ERROR: x" "PANIC at Lean.f"
+        "INTERNAL PANIC: x" "uncaught exception: x" "Segmentation fault" "Bus error" "Killed" "std::bad_alloc"
+        "(deterministic) timeout" "maximum recursion depth has been reached"))
+
+;; Exercise every marker after and before a real-looking hit, in either channel and any letter case.
+(def- rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (and (direct-kill? 1 hit "" pfx 5 5) (direct-kill? 1 "" hit pfx 5 5)
+           (not (direct-kill? 1 hit (car xs) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (car xs)) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat hit (car xs)) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
+
+;; Compiled controls run even in fuzz-only mode.
+(def- controls? () -> bool
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (direct-kill? 1 hit "" "P:" 5 5) (direct-kill? 1 "" "P:5:0: error(lean.typeMismatch): Type mismatch" "P:" 5 5)
+         (not (direct-kill? 0 hit "" "P:" 5 5)) (not (direct-kill? 2 hit "" "P:" 5 5))
+         (not (direct-kill? 124 hit "" "P:" 5 5)) (not (direct-kill? 137 hit "" "P:" 5 5))
+         (rejects? (exclusions) hit "P:")
+         (rejects? (list "Q:5:1: error: unsolved goals" "P:4:1: error: unsolved goals" "P:6:0: error: unsolved goals"
+                         "P:5:1: warning: example: error: unsolved goals" "P:5:1: error(foo: unsolved goals"
+                         "P:5:1: error(lean.unknownIdentifier): Unknown identifier unsolved goals"
+                         "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
+                         "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
+         (rejects? (crash-markers) "SmtpCheckedProof.lean:5:1: error: unsolved goals\n" "SmtpCheckedProof.lean:")
+         (script-controls? (list "Tactic `rewrite` failed: Did not find an occurrence of the pattern" "`grind` failed"
+                                 "Tactic `rfl` failed: The left-hand side" "omega could not prove the goal:"
+                                 "Application type mismatch: The argument"
+                                 "Tactic `apply` failed: could not unify the conclusion of `f`" "`simp` made no progress" "No goals to be solved")))))
+
+;; The wider failure kinds count for quantified claims only, and only as whole diagnostics.
+(def- script-controls? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((hit (cat "P:5:1: error: " (car xs) "\n")))
+        (and (pinned-kill? 1 hit "" "P:" 5 5 t) (not (pinned-kill? 1 hit "" "P:" 5 5 nil)) (not (pinned-kill? 1 hit "" "P:" 6 9 t))
+             (not (pinned-kill? 1 (cat hit "P:5:1: error: Unknown identifier `x`\n") "" "P:" 5 5 t))
+             (not (pinned-kill? 1 (cat hit "(deterministic) timeout") "" "P:" 5 5 t)) (script-controls? (cdr xs))))))
+
+;; A tactic script refuting a universal claim from one concrete, decidable instance of it.
+(def- at-point ((instance str)) -> str (cat "intro h\n  have x := " instance "\n  revert x\n  decide +kernel"))
+
+;; A tactic script given by its lines, for claims with undecidable parts.
+(def- refute ((lines (list str))) -> str (string-join lines "\n"))
+
+;; Production substitutions for line_edges.
+(def- of-line-edges () -> (list (list str))
+  (list
+    (list "S001_line_edges" "smtp_checked.aln" "line_edges" "(n (if clip cap (- e p)))" "(n (- e p))")
+    (list "S002_line_edges" "smtp_checked.aln" "line_edges" "(short (if clip -6 -2))" "(short -2)")
+    (list "S003_line_edges" "smtp_checked.aln" "line_edges" "((= c 10) -4)" "((= c 10) -11)")
+    (list "S004_line_edges" "smtp_checked.aln" "line_edges" "((not (= c 13)) -11)" "((not (= c 13)) -4)")
+    (list "S005_line_edges" "smtp_checked.aln" "line_edges" "((not (= (load b (+ q 1)) 10)) -4)" "((= (load b (+ q 1)) 13) -4)")
+    (list "S006_line_edges" "smtp_checked.aln" "line_edges" "(or (= c 9) (between c 32 126) (>= c class))" "(or (between c 32 126) (>= c class))")
+    (list "S007_line_edges" "smtp_checked.aln" "line_edges" "(or (= c 9) (between c 32 126) (>= c class))" "(or (= c 9) (between c 31 126) (>= c class))")
+    (list "S008_line_edges" "smtp_checked.aln" "line_edges" "(or (= c 9) (between c 32 126) (>= c class))" "(or (= c 9) (between c 32 126) (> c class))")))
+
+;; Production substitutions for verb_words.
+(def- of-verb-words () -> (list (list str))
+  (list
+    (list "S009_verb_words" "smtp_checked.aln" "verb_words" "(1 172431)" "(1 172430)")
+    (list "S010_verb_words" "smtp_checked.aln" "verb_words" "(2 267663)" "(2 267664)")
+    (list "S011_verb_words" "smtp_checked.aln" "verb_words" "(3 427308)" "(3 427309)")
+    (list "S012_verb_words" "smtp_checked.aln" "verb_words" "(4 593428)" "(4 593429)")
+    (list "S013_verb_words" "smtp_checked.aln" "verb_words" "(5 132737)" "(5 132738)")
+    (list "S014_verb_words" "smtp_checked.aln" "verb_words" "(6 69684)" "(6 69685)")
+    (list "S015_verb_words" "smtp_checked.aln" "verb_words" "(7 609460)" "(7 609461)")
+    (list "S016_verb_words" "smtp_checked.aln" "verb_words" "(8 474608)" "(8 474609)")
+    (list "S017_verb_words" "smtp_checked.aln" "verb_words" "(9 578868)" "(9 578869)")
+    (list "S018_verb_words" "smtp_checked.aln" "verb_words" "(10 674362970515)" "(10 674362970516)")
+    (list "S019_verb_words" "smtp_checked.aln" "verb_words" "(11 739545)" "(11 739546)")
+    (list "S020_verb_words" "smtp_checked.aln" "verb_words" "(word b p 0 11) 11)) (a" "(word b p 0 4) 11)) (a")
+    (list "S021_verb_words" "smtp_checked.aln" "verb_words" "((= c 0) acc)" "((< c 0) acc)")
+    (list "S022_verb_words" "smtp_checked.aln" "verb_words" "(or (= a q) (= (load b a) 32))" "t")
+    (list "S023_verb_words" "smtp_checked.aln" "verb_words" "(or (= k 0) (not" "(or (= k 10) (not")
+    (list "S024_verb_words" "smtp_checked.aln" "verb_words" "((between c 97 122) (- c 96))" "((between c 98 122) (- c 96))")
+    (list "S025_verb_words" "smtp_checked.aln" "verb_words" "(a (+ p (if (= k 10) 8 4)))" "(a (+ p 4))")))
+
+;; Production substitutions for literal_edges.
+(def- of-literal-edges () -> (list (list str))
+  (list
+    (list "S026_literal_edges" "smtp_checked.aln" "literal_edges" "(<= (number b p 0 3) 255)" "(<= (number b p 0 3) 256)")
+    (list "S027_literal_edges" "smtp_checked.aln" "literal_edges" "(not (= (load b p) 48))) (<=" "t) (<=")
+    (list "S028_literal_edges" "smtp_checked.aln" "literal_edges" "((<= k 0) (= r e))" "((<= k 0) t)")
+    (list "S029_literal_edges" "smtp_checked.aln" "literal_edges" "((= (load b r) 46) (quad? b (+ r 1) e (- k 1)))" "((>= (load b r) 46) (quad? b (+ r 1) e (- k 1)))")
+    (list "S030_literal_edges" "smtp_checked.aln" "literal_edges" "(and open (<= n 6))" "(<= n 6)")
+    (list "S031_literal_edges" "smtp_checked.aln" "literal_edges" "(and open (<= n 6))" "(and open (<= n 7))")
+    (list "S032_literal_edges" "smtp_checked.aln" "literal_edges" "(if comp (<= n 4) (= n 6))" "(if comp (<= n 5) (= n 6))")
+    (list "S033_literal_edges" "smtp_checked.aln" "literal_edges" "(if comp (<= n 5) (= n 7))" "(if comp (<= n 6) (= n 7))")
+    (list "S034_literal_edges" "smtp_checked.aln" "literal_edges" "((not (= c 58)) nil)" "((< c 58) nil)")
+    (list "S035_literal_edges" "smtp_checked.aln" "literal_edges" "(comp nil)" "((> n 9) nil)")
+    (list "S036_literal_edges" "smtp_checked.aln" "literal_edges" "(span b p 16 4)" "(span b p 16 5)")
+    (list "S037_literal_edges" "smtp_checked.aln" "literal_edges" "(= (load b (+ p 3)) 54)" "(>= (load b (+ p 3)) 54)")
+    (list "S038_literal_edges" "smtp_checked.aln" "literal_edges" "(= (load b (+ p 4)) 58)" "t")
+    (list "S039_literal_edges" "smtp_checked.aln" "literal_edges" "(= (load b (- e 1)) 93)" "t")
+    (list "S040_literal_edges" "smtp_checked.aln" "literal_edges" "(host? b s q nil nil)" "(host? b s q nil t)")))
+
+;; Production substitutions for domain_edges.
+(def- of-domain-edges () -> (list (list str))
+  (list
+    (list "S041_domain_edges" "smtp_checked.aln" "domain_edges" "(or (= run 0) (= prev 45))" "(= prev 45)")
+    (list "S042_domain_edges" "smtp_checked.aln" "domain_edges" "(or (= run 0) (= prev 45))" "(= run 0)")
+    (list "S043_domain_edges" "smtp_checked.aln" "domain_edges" "(and wide (> run 0)) run -1" "(and wide (> run 0)) (+ run 1) -1")
+    (list "S044_domain_edges" "smtp_checked.aln" "domain_edges" "(and (= c 45) (> run 0))" "(= c 45)")
+    (list "S045_domain_edges" "smtp_checked.aln" "domain_edges" "((< run 0) nil) ((>= p e)" "((< run -1) nil) ((>= p e)")
+    (list "S046_domain_edges" "smtp_checked.aln" "domain_edges" "(between c 48 57) (and wide (>= c 128))" "(between c 47 57) (and wide (>= c 128))")))
+
+;; Production substitutions for mailbox_edges.
+(def- of-mailbox-edges () -> (list (list str))
+  (list
+    (list "S047_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "((and dot (= c 46)) -1)" "((and dot (= c 47)) -1)")
+    (list "S048_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "wide 65)))" "wide 66)))")
+    (list "S049_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= c 46) wide (- left 1)" "nil wide (- left 1)")
+    (list "S050_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(between c 58 60)" "(between c 58 59)")
+    (list "S051_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= c 64) (between c 91 93)" "(= c 64) (between c 92 93)")
+    (list "S052_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= c 34) (between c 40 41)" "(= c 34) (between c 41 41)")
+    (list "S053_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "580117375602866" "580117375602867")
+    (list "S054_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "((not (and (= (load b p) 60) (= (load b z) 62))) -5)" "((not (= (load b z) 62)) -5)")
+    (list "S055_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= (load b (+ a 5)) 58)" "t")
+    (list "S056_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= (load b (+ a 3)) 58)" "t")
+    (list "S057_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(= (path b (+ a 4) nil wide) q)" "(> (path b (+ a 4) nil wide) 0)")
+    (list "S058_mailbox_edges" "smtp_checked.aln" "mailbox_edges" "(path b (+ a 4) nil wide)" "(path b (+ a 4) t wide)")))
+
+;; Production substitutions for parameter_edges.
+(def- of-parameter-edges () -> (list (list str))
+  (list
+    (list "S059_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= w 632645)" "(>= w 632645)")
+    (list "S060_parameter_edges" "smtp_checked.aln" "parameter_edges" "(> z (+ p 6)) (= (span b (+ p 6) 10 20) z)" "(= (span b (+ p 6) 10 20) z)")
+    (list "S061_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= (span b (+ p 6) 10 20) z)" "(= (span b (+ p 6) 10 21) z)")
+    (list "S062_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= w 81049)" "(>= w 81049)")
+    (list "S063_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= x 2356) (= z (+ p 10))" "(= x 2356)")
+    (list "S064_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= z (+ p 14))" "t")
+    (list "S065_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= v 56)" "(>= v 56)")
+    (list "S066_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= (load b (+ p 8)) 56)" "t")
+    (list "S067_parameter_edges" "smtp_checked.aln" "parameter_edges" "(= z (+ p 9))" "t")
+    (list "S068_parameter_edges" "smtp_checked.aln" "parameter_edges" "(and (= bit 4) (not (on? f 2)))" "nil")
+    (list "S069_parameter_edges" "smtp_checked.aln" "parameter_edges" "(if (>= r 4) 2 0)" "(if (>= r 1) 2 0)")))
+
+;; Production substitutions for argument_edges.
+(def- of-argument-edges () -> (list (list str))
+  (list
+    (list "S070_argument_edges" "smtp_checked.aln" "argument_edges" "(8 (or (= a q) (token? b a q)))" "(8 t)")
+    (list "S071_argument_edges" "smtp_checked.aln" "argument_edges" "(8 (or (= a q) (token? b a q)))" "(8 (token? b a q))")
+    (list "S072_argument_edges" "smtp_checked.aln" "argument_edges" "(11 (token? b a q))" "(11 (or (= a q) (token? b a q)))")
+    (list "S073_argument_edges" "smtp_checked.aln" "argument_edges" "(else (= a q))" "(else t)")
+    (list "S074_argument_edges" "smtp_checked.aln" "argument_edges" "(< (+ a 1) q)" "t")
+    (list "S075_argument_edges" "smtp_checked.aln" "argument_edges" "((= class 33) (> c 32))" "((= class 33) (>= c 32))")))
+
+;; Production substitutions for bdat_edges.
+(def- of-bdat-edges () -> (list (list str))
+  (list
+    (list "S076_bdat_edges" "smtp_checked.aln" "bdat_edges" "(or (= r s) (and (> r (+ s 1)) (= (load b s) 48)))" "(= r s)")
+    (list "S077_bdat_edges" "smtp_checked.aln" "bdat_edges" "(or (= r s) (and (> r (+ s 1)) (= (load b s) 48)))" "(and (> r (+ s 1)) (= (load b s) 48))")
+    (list "S078_bdat_edges" "smtp_checked.aln" "bdat_edges" "((>= (- r s) 18) -8)" "((>= (- r s) 18) -5)")
+    (list "S079_bdat_edges" "smtp_checked.aln" "bdat_edges" "(and (= (load b r) 32) (= (word" "(and (>= (load b r) 9) (= (word")
+    (list "S080_bdat_edges" "smtp_checked.aln" "bdat_edges" "394868" "394869")
+    (list "S081_bdat_edges" "smtp_checked.aln" "bdat_edges" "(= q (+ r 5))) (+ (* n 2) 1)" "(= q (+ r 5))) (* n 2)")
+    (list "S082_bdat_edges" "smtp_checked.aln" "bdat_edges" "(= q (+ r 5))" "t")
+    (list "S083_bdat_edges" "smtp_checked.aln" "bdat_edges" "((= r q) (* n 2))" "((= r q) (+ (* n 2) 1))")
+    (list "S084_bdat_edges" "smtp_checked.aln" "bdat_edges" "((= state 2) (store m 0 -12))" "((> state 0) (store m 0 -12))")
+    (list "S085_bdat_edges" "smtp_checked.aln" "bdat_edges" "((not (= state 0)) (store m 0 -12))" "((= state 1) (store m 0 -12))")
+    (list "S086_bdat_edges" "smtp_checked.aln" "bdat_edges" "((not (= state 0)) (store m 0 -12))" "((= state 2) (store m 0 -12))")
+    (list "S087_bdat_edges" "smtp_checked.aln" "bdat_edges" "(if (or (= k 4) (= k 8) (= k 11)) state 0)" "0")
+    (list "S088_bdat_edges" "smtp_checked.aln" "bdat_edges" "(if (or (= k 4) (= k 8) (= k 11)) state 0)" "state")
+    (list "S089_bdat_edges" "smtp_checked.aln" "bdat_edges" "(+ (* acc 10) (- c 48))" "(- c 48)")
+    (list "S090_bdat_edges" "smtp_checked.aln" "bdat_edges" "limit ml next" "limit ml state")))
+
+;; Production substitutions for data_edges.
+(def- of-data-edges () -> (list (list str))
+  (list
+    (list "S091_data_edges" "smtp_checked.aln" "data_edges" "(if (and (> s p) (> q s) (not (= (load b s) 46))) -5 q)" "q")
+    (list "S092_data_edges" "smtp_checked.aln" "data_edges" "(< lim 1000) lim 1000) 127)" "(< lim 1000) lim 1000) 256)")
+    (list "S093_data_edges" "smtp_checked.aln" "data_edges" "(lines (+ (field m 6) 1)))\n      (cond ((< q 0) (store m 0 q)) ((and (> s p) (= q s))" "(lines (field m 6)))\n      (cond ((< q 0) (store m 0 q)) ((and (> s p) (= q s))")
+    (list "S094_data_edges" "smtp_checked.aln" "data_edges" "(n (+ (field m 5) (- z s)))" "(n (- z s))")
+    (list "S095_data_edges" "smtp_checked.aln" "data_edges" "(n (+ (field m 5) (- z s)))" "(n (+ (field m 5) (- q s)))")
+    (list "S096_data_edges" "smtp_checked.aln" "data_edges" "(if (= (load b p) 46) (+ p 1) p)" "p")
+    (list "S097_data_edges" "smtp_checked.aln" "data_edges" "((and (> s p) (= q s)) (store (store m 0 z) 3 5))" "((= q s) (store (store m 0 z) 3 5))")))
+
+;; Production substitutions for reply_edges.
+(def- of-reply-edges () -> (list (list str))
+  (list
+    (list "S098_reply_edges" "smtp_checked.aln" "reply_edges" "(between x 50 53)" "(between x 49 53)")
+    (list "S099_reply_edges" "smtp_checked.aln" "reply_edges" "(between x 50 53)" "(between x 50 54)")
+    (list "S100_reply_edges" "smtp_checked.aln" "reply_edges" "(between y 48 53)" "(between y 48 54)")
+    (list "S101_reply_edges" "smtp_checked.aln" "reply_edges" "(between z 48 57)" "(between z 48 58)")
+    (list "S102_reply_edges" "smtp_checked.aln" "reply_edges" "5328)" "5327)")
+    (list "S103_reply_edges" "smtp_checked.aln" "reply_edges" "(sep (if (= q s) 32 (load b s)))" "(sep (load b s))")
+    (list "S104_reply_edges" "smtp_checked.aln" "reply_edges" "((not (or (= sep 32) (= sep 45))) (store m 0 -5))" "((< sep 32) (store m 0 -5))")
+    (list "S105_reply_edges" "smtp_checked.aln" "reply_edges" "(n (+ (field m 5) (if (= q s) 0 (- (- q s) 1))))" "(n (+ (field m 5) (- q s)))")
+    (list "S106_reply_edges" "smtp_checked.aln" "reply_edges" "(n (+ (field m 5) (if (= q s) 0 (- (- q s) 1))))" "(n (if (= q s) 0 (- (- q s) 1)))")
+    (list "S107_reply_edges" "smtp_checked.aln" "reply_edges" "(if (= sep 45) 1 0)" "(if (= sep 45) 0 1)")
+    (list "S108_reply_edges" "smtp_checked.aln" "reply_edges" "((< c 0) (store m 0 -3))" "((< c 0) (store m 0 -5))")
+    (list "S109_reply_edges" "smtp_checked.aln" "reply_edges" "(and (> want 0) (not (= c want)))" "(and (> want 0) (< c want))")))
+
+;; Production substitutions for starttls_edges.
+(def- of-starttls-edges () -> (list (list str))
+  (list
+    (list "S110_starttls_edges" "smtp_checked.aln" "starttls_edges" "(on? f 16) (< z e)" "(on? f 16) (< (+ z 1) e)")
+    (list "S111_starttls_edges" "smtp_checked.aln" "starttls_edges" "(and (= k 10) (on? f 16) (< z e))" "(and (on? f 16) (< z e))")))
+
+;; Production substitutions for policy_edges.
+(def- of-policy-edges () -> (list (list str))
+  (list
+    (list "S112_policy_edges" "smtp_checked.aln" "policy_edges" "(6 4) (10 8)" "(6 8) (10 8)")
+    (list "S113_policy_edges" "smtp_checked.aln" "policy_edges" "(6 4) (10 8)" "(6 4) (10 4)")
+    (list "S114_policy_edges" "smtp_checked.aln" "policy_edges" "(if (= k 11) (on? f 32)" "(if (= k 11) (not (on? f 32))")
+    (list "S115_policy_edges" "smtp_checked.aln" "policy_edges" "(= (span b p 256 512) q) 0 2" "(= (span b p 256 512) q) 2 0")
+    (list "S116_policy_edges" "smtp_checked.aln" "policy_edges" "(1 (host? b s q nil t))" "(1 (host? b s q wide t))")
+    (list "S117_policy_edges" "smtp_checked.aln" "policy_edges" "(2 (host? b s q nil nil))" "(2 (host? b s q wide nil))")
+    (list "S118_policy_edges" "smtp_checked.aln" "policy_edges" "(path b (+ a 6) t wide)" "(path b (+ a 6) t nil)")
+    (list "S119_policy_edges" "smtp_checked.aln" "policy_edges" "(fxor seen bits)" "bits")
+    (list "S120_policy_edges" "smtp_checked.aln" "policy_edges" "(if (= want 0) 0 (field m 7))" "0")
+    (list "S121_policy_edges" "smtp_checked.aln" "policy_edges" "6 (+ 1 (mod n 2)) 4)" "6 (+ 1 (mod n 2)) 0)")))
+
+;; Production substitutions for utf8_edges.
+(def- of-utf8-edges () -> (list (list str))
+  (list
+    (list "S122_utf8_edges" "smtp_checked.aln" "utf8_edges" "(between a 194 223)" "(between a 193 223)")
+    (list "S123_utf8_edges" "smtp_checked.aln" "utf8_edges" "(= a 224) 160 128)" "(= a 224) 159 128)")
+    (list "S124_utf8_edges" "smtp_checked.aln" "utf8_edges" "(between a 240 244)" "(between a 240 245)")
+    (list "S125_utf8_edges" "smtp_checked.aln" "utf8_edges" "(between a 224 239)" "(between a 224 238)")
+    (list "S126_utf8_edges" "smtp_checked.aln" "utf8_edges" "(= a 240) 144 128)" "(= a 240) 143 128)")
+    (list "S127_utf8_edges" "smtp_checked.aln" "utf8_edges" "(= a 244) 143 191)" "(= a 244) 144 191)")
+    (list "S128_utf8_edges" "smtp_checked.aln" "utf8_edges" "(between d 128 191)) 4)" "(between d 64 191)) 4)")
+    (list "S129_utf8_edges" "smtp_checked.aln" "utf8_edges" "(between c 128 191)) 3)" "(between c 64 191)) 3)")
+    (list "S130_utf8_edges" "smtp_checked.aln" "utf8_edges" "(utf8? b (+ p n) q" "(utf8? b (+ p 1) q")
+    (list "S131_utf8_edges" "smtp_checked.aln" "utf8_edges" "(cond ((< a 128) 1)" "(cond ((<= a 128) 1)")))
+
+;; Production substitutions for budget_edges.
+(def- of-budget-edges () -> (list (list str))
+  (list
+    (list "S132_budget_edges" "smtp_checked.aln" "budget_edges" "(< cap (- e p))) (n" "(<= cap (- e p))) (n")
+    (list "S133_budget_edges" "smtp_checked.aln" "budget_edges" "((>= (field m 1) mf) (store m 0 -7))" "((>= (field m 1) mf) (store m 0 -6))")
+    (list "S134_budget_edges" "smtp_checked.aln" "budget_edges" "((> n limit) (store m 0 -8))" "((>= n limit) (store m 0 -8))")
+    (list "S135_budget_edges" "smtp_checked.aln" "budget_edges" "((> size (- limit bytes)) (store m 0 -8))" "((> size limit) (store m 0 -8))")
+    (list "S136_budget_edges" "smtp_checked.aln" "budget_edges" "(if (< lim 512) lim 512)" "512")
+    (list "S137_budget_edges" "smtp_checked.aln" "budget_edges" "(let* ((s (content b p)) (q (line b s e" "(let* ((s (content b p)) (q (line b p e")
+    (list "S138_budget_edges" "smtp_checked.aln" "budget_edges" "(if (<= left 0) (store m 0 -7)" "(if (<= left 1) (store m 0 -7)")
+    (list "S139_budget_edges" "smtp_checked.aln" "budget_edges" "lim 0 m ml)" "lim 0 m 9)")))
+
+;; Production substitutions for length_edges.
+(def- of-length-edges () -> (list (list str))
+  (list
+    (list "S140_length_edges" "smtp_checked.aln" "length_edges" "(span b s 62 254)" "(span b s 62 255)")
+    (list "S141_length_edges" "smtp_checked.aln" "length_edges" "(span b s 62 254)" "(span b s 62 253)")
+    (list "S142_length_edges" "smtp_checked.aln" "length_edges" "(t (domain? b (+ p 1) e" "(t (domain? b (+ p 2) e")))
+
+;; Production substitutions for record_edges.
+(def- of-record-edges () -> (list (list str))
+  (list
+    (list "S143_record_edges" "smtp_checked.aln" "record_edges" "(store m 0 rc)" "(store m 0 0)")
+    (list "S144_record_edges" "smtp_checked.aln" "record_edges" "(if (= k 0) kind first)" "kind")
+    (list "S145_record_edges" "smtp_checked.aln" "record_edges" "(if (= k 0) kind first)" "first")
+    (list "S146_record_edges" "smtp_checked.aln" "record_edges" "(+ k 1) (- q off)" "k (- q off)")
+    (list "S147_record_edges" "smtp_checked.aln" "record_edges" "kind d n (fxor" "first d n (fxor")
+    (list "S148_record_edges" "smtp_checked.aln" "record_edges" "a q k used first last bytes lines seen)" "a q k used first last d lines seen)")
+    (list "S149_record_edges" "smtp_checked.aln" "record_edges" "a q k used first last bytes lines seen)" "a q k used first last bytes n seen)")
+    (list "S150_record_edges" "smtp_checked.aln" "record_edges" "a q k used first last bytes lines seen)" "a q k used first kind bytes lines seen)")
+    (list "S151_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-rc ((m &i64-vec)) -> i64 (field m 0)" "smtp-meta-rc ((m &i64-vec)) -> i64 (field m 1)")
+    (list "S152_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-frames ((m &i64-vec)) -> i64 (field m 1)" "smtp-meta-frames ((m &i64-vec)) -> i64 (field m 2)")
+    (list "S153_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-consumed ((m &i64-vec)) -> i64 (field m 2)" "smtp-meta-consumed ((m &i64-vec)) -> i64 (field m 3)")
+    (list "S154_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-first-kind ((m &i64-vec)) -> i64 (field m 3)" "smtp-meta-first-kind ((m &i64-vec)) -> i64 (field m 4)")
+    (list "S155_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-last-kind ((m &i64-vec)) -> i64 (field m 4)" "smtp-meta-last-kind ((m &i64-vec)) -> i64 (field m 3)")
+    (list "S156_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-data-bytes ((m &i64-vec)) -> i64 (field m 5)" "smtp-meta-data-bytes ((m &i64-vec)) -> i64 (field m 6)")
+    (list "S157_record_edges" "smtp_checked.aln" "record_edges" "smtp-meta-policy ((m &i64-vec)) -> i64 (field m 7)" "smtp-meta-policy ((m &i64-vec)) -> i64 (field m 6)")
+    (list "S158_record_edges" "smtp_checked.aln" "record_edges" "(if (= (i64-vec-len m) 0) m (store m 0 -1))" "m")
+    (list "S159_record_edges" "smtp_checked.aln" "record_edges" "(<= f 63)" "(<= f 64)")))
+
+;; Production substitutions for encoder_edges.
+(def- of-encoder-edges () -> (list (list str))
+  (list
+    (list "S160_encoder_edges" "smtp_checked.aln" "encoder_edges" "(host? host 0 n nil t)" "(host? host 0 n nil nil)")
+    (list "S161_encoder_edges" "smtp_checked.aln" "encoder_edges" "(host? host 0 n nil t)" "(host? host 0 n t t)")
+    (list "S162_encoder_edges" "smtp_checked.aln" "encoder_edges" "(or (= n 0) (and (<= n 254) (mailbox? addr 0 n nil)))" "(or (= n 0) (and (<= n 255) (mailbox? addr 0 n nil)))")
+    (list "S163_encoder_edges" "smtp_checked.aln" "encoder_edges" "(or (= n 0) (and (<= n 254) (mailbox? addr 0 n nil)))" "(or (= n 0) (and (<= n 254) (mailbox? addr 0 n t)))")
+    (list "S164_encoder_edges" "smtp_checked.aln" "encoder_edges" "(or (postmaster? addr 0 n) (and (<= n 254) (mailbox? addr 0 n nil)))" "(and (<= n 254) (mailbox? addr 0 n nil))")
+    (list "S165_encoder_edges" "smtp_checked.aln" "encoder_edges" "(or (postmaster? addr 0 n) (and (<= n 254) (mailbox? addr 0 n nil)))" "(or (postmaster? addr 0 n) (and (<= n 254) (mailbox? addr 0 n t)))")
+    (list "S166_encoder_edges" "smtp_checked.aln" "encoder_edges" "(between kind 7 9)" "(between kind 6 9)")
+    (list "S167_encoder_edges" "smtp_checked.aln" "encoder_edges" "((< q 0) q)\n            (t (body-size" "((< q 0) -5)\n            (t (body-size")
+    (list "S168_encoder_edges" "smtp_checked.aln" "encoder_edges" "(between status 200 599)" "(between status 100 599)")
+    (list "S169_encoder_edges" "smtp_checked.aln" "encoder_edges" "(+ total 3)" "(+ total 2)")))
+
+;; Production substitutions for encoder_goldens.
+(def- of-encoder-goldens () -> (list (list str))
+  (list
+    (list "S170_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(+ 64 (mod w 32))" "(+ 96 (mod w 32))")
+    (list "S171_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(put d p 13) (+ p 1) 10)" "(put d p 10) (+ p 1) 10)")
+    (list "S172_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(put d p 13) (+ p 1) 10)" "(put d p 13) (+ p 1) 13)")
+    (list "S173_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(put (put-word d p (name 1) 4)" "(put (put-word d p (name 2) 4)")
+    (list "S174_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(and start (= c 46))" "(= c 46)")
+    (list "S175_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(stuff b d p 0 t (u8-vec-len b))" "(stuff b d p 0 nil (u8-vec-len b))")
+    (list "S176_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(put (if dot (put d p 46) d) x c)" "(put (if dot (put d p 45) d) x c)")
+    (list "S177_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(tens (/ (mod status 100) 10))" "(tens (mod status 10))")
+    (list "S178_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(<= n (- (u8-vec-len d) p))" "t")
+    (list "S179_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(and (> n 0) (>= p 0)" "(and (> n 0) (>= p -1)")
+    (list "S180_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "(put (put a (- s 2) 58) (- s 1) 60)" "(put (put a (- s 2) 58) (- s 1) 40)")
+    (list "S181_encoder_goldens" "smtp_checked.aln" "encoder_goldens" "z 62) (+ z 1))" "z 93) (+ z 1))")))
+
+;; Production substitutions for encoder_accepted.
+(def- of-encoder-accepted () -> (list (list str))
+  (list
+    (list "S182_encoder_accepted" "smtp_checked.aln" "encoder_accepted" "(copy b (put d p (load b i)) (+ p 1) (+ i 1) (- left 1))" "(copy b (put d p (load b i)) (+ p 1) i (- left 1))")
+    (list "S183_encoder_accepted" "smtp_checked.aln" "encoder_accepted" "(put-path d p 4 655 2 addr)" "(put-path d p 4 655 3 addr)")))
+
+;; Production substitutions for line_exact.
+(def- of-line-exact () -> (list (list str))
+  (list
+    (list "S184_line_exact" "smtp_checked.aln" "line_exact" "((not (= (load b (+ q 1)) 10)) -4) (t q)" "(t q)"
+      (refute (list "intro h" "  have x := (h [13,65] 0 2 9 256 0 (by decide +kernel) (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.2.2.2.2.2 (by decide +kernel)")))
+    (list "S185_line_exact" "smtp_checked.aln" "line_exact" "((= c 10) -4) ((not (= c 13)) -11)" "((not (or (= c 13) (= c 10))) -11)"
+      (refute (list "intro h" "  have x := (h [10,10] 0 2 9 256 0 (by decide +kernel) (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.2.2.2.2.1 (by decide +kernel)")))
+    (list "S186_line_exact" "smtp_checked.aln" "line_exact" "((>= (+ q 1) (+ p n)) short)" "((>= q (+ p n)) short)"
+      (refute (list "intro h" "  have x := (h [13,10] 0 1 9 256 0 (by decide +kernel) (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for row_exact.
+(def- of-row-exact () -> (list (list str))
+  (list
+    (list "S187_row_exact" "smtp_checked.aln" "row_exact" "(utf8? b p q 512))" "t)"
+      (refute (list "intro h" "  have x := (h [195,13,10] 0 3 2 100 1 (by decide +kernel)).mp (by decide +kernel)" "  exact absurd (x.2.2.2.2.2.2.2 (by decide +kernel)) (by decide +kernel)")))
+    (list "S188_row_exact" "smtp_checked.aln" "row_exact" "(if (on? f 2) 128 256)" "128"
+      (refute (list "intro h" "  have x := (h [200,13,10] 0 3 0 100 1 (by decide +kernel)).mp (by decide +kernel)" "  exact absurd (x.2.2.2.2.2.2.1 0 (by decide +kernel) (by decide +kernel)) (by decide +kernel)")))
+    (list "S189_row_exact" "smtp_checked.aln" "row_exact" "(if (< lim 512) lim 512)" "(if (< lim 513) lim 513)"
+      (refute (list "intro h" "  have x := (h (List.replicate 511 97 ++ [13,10]) 0 513 0 513 511 (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for body_line_exact.
+(def- of-body-line-exact () -> (list (list str))
+  (list
+    (list "S190_body_line_exact" "smtp_checked.aln" "body_line_exact" "(not (= (load b s) 46))) -5 q)" "nil) -5 q)"
+      (refute (list "intro h" "  have x := (h [46,97,13,10] 0 4 100 2 (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.1 (by decide +kernel)")))
+    (list "S191_body_line_exact" "smtp_checked.aln" "body_line_exact" "(if (< lim 1000) lim 1000)" "(if (< lim 1001) lim 1001)"
+      (refute (list "intro h" "  have x := (h (List.replicate 999 97 ++ [13,10]) 0 1001 1001 999 (by decide +kernel)).mp (by decide +kernel)" "  exact absurd x.2.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for body_step_sound.
+(def- of-body-step-sound () -> (list (list str))
+  (list
+    (list "S192_body_step_sound" "smtp_checked.aln" "body_step_sound" "(n (+ (field m 5) (- z s)))" "(n (+ (field m 5) (- z p)))"
+      (refute (list "intro h" "  exact (h [46,46,13,10] 0 4 100 99 0 0 0 0 0 0 0 0 (by decide +kernel)).elim (fun x => absurd x.1 (by decide +kernel)) (fun x => absurd x.2.1 (by decide +kernel))")))
+    (list "S193_body_step_sound" "smtp_checked.aln" "body_step_sound" "((> n limit) (store m 0 -8))" ""
+      (refute (list "intro h" "  exact (h [97,13,10] 0 3 100 0 0 0 0 0 0 0 0 0 (by decide +kernel)).elim (fun x => absurd x.1 (by decide +kernel)) (fun x => absurd x.2.2.2.2.2.1 (by decide +kernel))")))))
+
+;; Production substitutions for body_sound.
+(def- of-body-sound () -> (list (list str))
+  (list
+    (list "S194_body_sound" "smtp_checked.aln" "body_sound" "((= (field a 3) 5) a)" "((= (field a 3) 0) a)"
+      (refute (list "intro h" "  exact absurd (h [97,13,10] 0 3 100 9 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel)).1 (by decide +kernel)")))
+    (list "S195_body_sound" "smtp_checked.aln" "body_sound" "(body b q e lim limit a (- left 1))" "(body b (+ q 1) e lim limit a (- left 1))"
+      (refute (list "intro h" "  exact absurd (h [97,13,10,97,46,13,10] 0 7 100 9 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel)).1 (by decide +kernel)")))))
+
+;; Production substitutions for code_exact.
+(def- of-code-exact () -> (list (list str))
+  (list
+    (list "S196_code_exact" "smtp_checked.aln" "code_exact" "(between y 48 53)" "(between y 48 57)"
+      (at-point "(h [50,54,48] 0 260 (by decide +kernel)).mp (by decide +kernel)"))
+    (list "S197_code_exact" "smtp_checked.aln" "code_exact" "(between z 48 57)" "(between z 47 57)"
+      (at-point "(h [50,48,47] 0 199 (by decide +kernel)).mp (by decide +kernel)"))))
+
+;; Production substitutions for reply_step_sound.
+(def- of-reply-step-sound () -> (list (list str))
+  (list
+    (list "S198_reply_step_sound" "smtp_checked.aln" "reply_step_sound" "((and (> want 0) (not (= c want))) (store m 0 -9))" ""
+      (refute (list "intro h" "  have x := h [50,53,48,13,10] 0 5 0 100 220 0 0 0 0 0 0 0 0 (by decide +kernel) (by decide +kernel)" "  exact absurd (x.2.2.2.2.2.2.2.2.2.1 (by decide +kernel)) (by decide +kernel)")))
+    (list "S199_reply_step_sound" "smtp_checked.aln" "reply_step_sound" "(if (= sep 45) 1 0)" "0"
+      (refute (list "intro h" "  have x := h [50,53,48,45,13,10] 0 6 0 100 0 0 0 0 0 0 0 0 0 (by decide +kernel) (by decide +kernel)" "  exact absurd x.2.2.2.2.2.2.2.2.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for reply_sound.
+(def- of-reply-sound () -> (list (list str))
+  (list
+    (list "S200_reply_sound" "smtp_checked.aln" "reply_sound" "(reply b q e f lim (field a 3) a (- left 1))" "(reply b q e f lim 0 a (- left 1))"
+      (refute (list "intro h" "  have x := h [50,53,48,45,13,10,50,50,48,13,10] 0 11 0 100 0 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel) (by decide +kernel)" "  exact absurd (x.2.2.2.2.1 0 (by decide +kernel) (by decide +kernel) (.inl rfl)).1 (by decide +kernel)")))
+    (list "S201_reply_sound" "smtp_checked.aln" "reply_sound" "((= (field a 4) 0) a)" "((>= (field a 4) 0) a)"
+      (refute (list "intro h" "  exact absurd (h [50,53,48,45,13,10] 0 6 0 100 0 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel) (by decide +kernel)).1 (by decide +kernel)")))))
+
+;; Production substitutions for bdat_sound.
+(def- of-bdat-sound () -> (list (list str))
+  (list
+    (list "S202_bdat_sound" "smtp_checked.aln" "bdat_sound" "((= state 2) (store m 0 -12))" ""
+      (at-point "h 2 0 1 9 2 0 0 0 0 0 0 0 0 (by decide +kernel)"))
+    (list "S203_bdat_sound" "smtp_checked.aln" "bdat_sound" "((> size (- e z)) (store m 0 -2))" ""
+      (at-point "h 6 0 1 9 0 0 0 0 0 0 0 0 0 (by decide +kernel)"))
+    (list "S204_bdat_sound" "smtp_checked.aln" "bdat_sound" "((> size (- limit bytes)) (store m 0 -8))" ""
+      (at-point "h 6 0 9 2 0 0 0 0 0 0 0 0 0 (by decide +kernel)"))))
+
+;; Production substitutions for policy_gate.
+(def- of-policy-gate () -> (list (list str))
+  (list
+    (list "S205_policy_gate" "smtp_checked.aln" "policy_gate" "(if (= k 11) (on? f 32)" "(if (= k 11) (on? f 16)"
+      (at-point "h 11 32"))
+    (list "S206_policy_gate" "smtp_checked.aln" "policy_gate" "(6 4) (10 8)" "(6 4) (10 16)"
+      (at-point "h 10 8"))))
+
+;; Production substitutions for command_sound.
+(def- of-command-sound () -> (list (list str))
+  (list
+    (list "S207_command_sound" "smtp_checked.aln" "command_sound" "(and (= k 10) (on? f 16) (< z e))" "nil"
+      (refute (list "intro h" "  have x := h [83,84,65,82,84,84,76,83,13,10,78] 0 11 24 100 0 0 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel)" "  exact absurd (x.2.2.2.2.2.2.2.2.1 (by decide +kernel) (by decide +kernel)) (by decide +kernel)")))
+    (list "S208_command_sound" "smtp_checked.aln" "command_sound" "((refused? k f) (store m 0 -10))" ""
+      (refute (list "intro h" "  have x := h [66,68,65,84,32,48,13,10] 0 8 0 100 0 0 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel)" "  exact absurd x.2.2.2.2.2.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for rollback.
+(def- of-rollback () -> (list (list str))
+  (list
+    (list "S209_rollback" "smtp_checked.aln" "rollback" "(record a q k used first last bytes lines seen)" "(record a q (+ k 1) used first last bytes lines seen)"
+      (at-point "h [-1,0,0,0,0,0,0,0] (by decide +kernel) 0 0 0 0 0 0 0 0 (by decide +kernel)"))
+    (list "S210_rollback" "smtp_checked.aln" "rollback" "(record a q k used first last bytes lines seen)" "(record a q k used first last bytes lines (fxor seen bits))"
+      (at-point "h [-1,0,0,0,0,0,0,8] (by decide +kernel) 0 0 0 0 0 0 0 0 (by decide +kernel)"))))
+
+;; Production substitutions for pipeline_sound.
+(def- of-pipeline-sound () -> (list (list str))
+  (list
+    (list "S211_pipeline_sound" "smtp_checked.aln" "pipeline_sound" "((>= (field m 1) mf) (store m 0 -7))" "((> (field m 1) mf) (store m 0 -7))"
+      (refute (list "intro h" "  have t := h [82,83,69,84,13,10] 0 0 6 0 99 0 9 9 0 0 0 0 0 0 0 0 6 (by decide +kernel) (by decide +kernel)" "  have k (m out : List Int) (p s : Int) (n : Nat) (t : Prefix [82,83,69,84,13,10] 0 6 0 99 0 9 9 p s n m out) : m = [0,0,0,0,0,0,0,0] -> out[1]? = some 0 := by" "    intro eq" "    cases t with" "    | done _ => rw [eq]; rfl" "    | fail _ _ => cases eq; rfl" "    | commit _ cap _ _ _ => cases eq; omega" "  exact absurd (k _ _ _ _ _ t rfl) (by decide +kernel)")))))
+
+;; Production substitutions for arguments_iff.
+(def- of-arguments-iff () -> (list (list str))
+  (list
+    (list "S212_arguments_iff" "smtp_checked.aln" "arguments_iff" "(<= end n)" "t"
+      (at-point "h 0 0 1 0 0 0 0 0"))
+    (list "S213_arguments_iff" "smtp_checked.aln" "arguments_iff" "(>= lim 0) (>= mf 0)" "(>= lim 0) (>= mf -1)"
+      (at-point "h 0 0 0 0 0 (-1) 0 0"))))
+
+;; Production substitutions for invalid_arguments.
+(def- of-invalid-arguments () -> (list (list str))
+  (list
+    (list "S214_invalid_arguments" "smtp_checked.aln" "invalid_arguments" "(record m -1 0 0 0 0 0 0 0)" "(record m -1 0 1 0 0 0 0 0)"
+      (at-point "h [] 0 1 0 0 0 0 0 (by decide +kernel)"))
+    (list "S215_invalid_arguments" "smtp_checked.aln" "invalid_arguments" "(record m -1 0 0 0 0 0 0 0)" "(store m 0 0)"
+      (at-point "h [] 0 1 0 0 0 0 0 (by decide +kernel)"))))
+
+;; Production substitutions for validate_sound.
+(def- of-validate-sound () -> (list (list str))
+  (list
+    (list "S216_validate_sound" "smtp_checked.aln" "validate_sound" "(record m 0 0 0 0 0 0 0 0)" "(record m 0 1 0 0 0 0 0 0)"
+      (refute (list "intro h" "  have t := h [] 0 0 0 0 0 0 0 (by decide +kernel)" "  have k (m out : List Int) (p s : Int) (n : Nat) (t : Prefix [] 0 0 0 0 0 0 0 p s n m out) : m = [0,0,0,0,0,0,0,0] -> out[1]? = some 0 := by" "    intro eq" "    cases t with" "    | done _ => rw [eq]; rfl" "    | fail _ _ => cases eq; rfl" "    | commit _ cap _ _ _ => cases eq; omega" "  exact absurd (k _ _ _ _ _ t rfl) (by decide +kernel)")))))
+
+;; Production substitutions for stream_unbroken.
+(def- of-stream-unbroken () -> (list (list str))
+  (list
+    (list "S217_stream_unbroken" "smtp_checked.aln" "stream_unbroken" "(record m 0 0 0 0 0 0 0 0)" "(record m 0 0 1 0 0 0 0 0)"
+      (refute (list "intro h" "  exact absurd ((h [10] 0 0 0 0 0 0 0 (by decide +kernel) (by decide +kernel) 0 (by decide +kernel) (by decide +kernel)).1 (by decide +kernel)).1 (by decide +kernel)")))))
+
+;; Production substitutions for starttls_ends_stream.
+(def- of-starttls-ends-stream () -> (list (list str))
+  (list
+    (list "S218_starttls_ends_stream" "smtp_checked.aln" "starttls_ends_stream" "end flags max-line max-frames max-data max-reply-lines 0" "end (fxand flags 47) max-line max-frames max-data max-reply-lines 0"
+      (at-point "h (text \"STARTTLS\\r\\nNOOP\\r\\n\") 0 16 24 99 9 9 9 (by decide +kernel) (by decide +kernel)"))))
+
+;; Production substitutions for stream_policy.
+(def- of-stream-policy () -> (list (list str))
+  (list
+    (list "S219_stream_policy" "smtp_checked.aln" "stream_policy" "end flags max-line max-frames max-data max-reply-lines 0" "end (fxor flags 4) max-line max-frames max-data max-reply-lines 0"
+      (at-point "h (text \"BDAT 0\\r\\n\") 0 8 0 99 9 9 9 (by decide +kernel)"))))
+
+;; Production substitutions for stream_totals.
+(def- of-stream-totals () -> (list (list str))
+  (list
+    (list "S220_stream_totals" "smtp_checked.aln" "stream_totals" "end flags max-line max-frames max-data max-reply-lines 0" "end flags max-line (+ max-frames 1) max-data max-reply-lines 0"
+      (at-point "h (text \"NOOP\\r\\n\") 0 6 0 99 0 9 9 (by decide +kernel)"))
+    (list "S221_stream_totals" "smtp_checked.aln" "stream_totals" "end flags max-line max-frames max-data max-reply-lines 0" "end flags max-line max-frames (+ max-data 3) max-reply-lines 0"
+      (at-point "h (text \"DATA\\r\\nx\\r\\n.\\r\\n\") 0 12 0 99 9 0 9 (by decide +kernel)"))))
+
+;; Production substitutions for ehlo_image.
+(def- of-ehlo-image () -> (list (list str))
+  (list
+    (list "S222_ehlo_image" "smtp_checked.aln" "ehlo_image" "(+ p 4) 32) (+ p 5) 0 n)" "(+ p 4) 9) (+ p 5) 0 n)"
+      (at-point "h [97] [0,0,0,0,0,0,0,0] 0"))
+    (list "S223_ehlo_image" "smtp_checked.aln" "ehlo_image" "(+ n 7)" "(+ n 8)"
+      (at-point "h [97] [0,0,0,0,0,0,0,0] 0"))))
+
+;; Production substitutions for mail_from_image.
+(def- of-mail-from-image () -> (list (list str))
+  (list
+    (list "S224_mail_from_image" "smtp_checked.aln" "mail_from_image" "(put-path d p 3 215533 4 addr)" "(put-path d p 4 215533 4 addr)"
+      (at-point "h [] (List.replicate 14 0) 0"))))
+
+;; Production substitutions for rcpt_to_image.
+(def- of-rcpt-to-image () -> (list (list str))
+  (list
+    (list "S225_rcpt_to_image" "smtp_checked.aln" "rcpt_to_image" "(put-path d p 4 655 2 addr)" "(put-path d p 4 656 2 addr)"
+      (at-point "h [97,64,98] (List.replicate 15 0) 0"))))
+
+;; Production substitutions for simple_cmd_image.
+(def- of-simple-cmd-image () -> (list (list str))
+  (list
+    (list "S226_simple_cmd_image" "smtp_checked.aln" "simple_cmd_image" "((= kind 10) 10)" "((= kind 10) 9)"
+      (at-point "h 10 0 (List.replicate 10 0)"))
+    (list "S227_simple_cmd_image" "smtp_checked.aln" "simple_cmd_image" "(if (= kind 10) 8 4)" "4"
+      (at-point "h 10 0 (List.replicate 10 0)"))))
+
+;; Production substitutions for reply_size_exact.
+(def- of-reply-size-exact () -> (list (list str))
+  (list
+    (list "S228_reply_size_exact" "smtp_checked.aln" "reply_size_exact" "(< (mod status 100) 60)" "(< (mod status 100) 61)"
+      (refute (list "intro h" "  exact absurd ((h 260 []).mp (by decide +kernel)).2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for reply_image.
+(def- of-reply-image () -> (list (list str))
+  (list
+    (list "S229_reply_image" "smtp_checked.aln" "reply_image" "(if last 32 45)" "(if last 45 32)"
+      (at-point "h 250 0 [] (List.replicate 6 0) true"))
+    (list "S230_reply_image" "smtp_checked.aln" "reply_image" "(+ 48 (/ status 100))" "(+ 49 (/ status 100))"
+      (at-point "h 250 0 [] (List.replicate 6 0) true"))))
+
+;; Production substitutions for body_size_sound.
+(def- of-body-size-sound () -> (list (list str))
+  (list
+    (list "S231_body_size_sound" "smtp_checked.aln" "body_size_sound" "(if (= (load b i) 46) (- i 1) i)" "i"
+      (refute (list "intro h" "  cases h [46,13,10] 0 0 3 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) with" "  | intro ls x => exact absurd x.2.2 (by decide +kernel)")))))
+
+;; Production substitutions for data_body_image.
+(def- of-data-body-image () -> (list (list str))
+  (list
+    (list "S232_data_body_image" "smtp_checked.aln" "data_body_image" "46) (+ p (- n 2)))" "46) (+ p (- n 3)))"
+      (at-point "h [] (List.replicate 3 0) 0"))
+    (list "S233_data_body_image" "smtp_checked.aln" "data_body_image" "(+ p (- n 3)) 46)" "(+ p (- n 3)) 45)"
+      (at-point "h [] (List.replicate 3 0) 0"))))
+
+;; Production substitutions for data_round_trip.
+(def- of-data-round-trip () -> (list (list str))
+  (list
+    (list "S234_data_round_trip" "smtp_checked.aln" "data_round_trip" "(body b q e lim limit a (- left 1))" "(body b q e lim (- limit 1) a (- left 1))"
+      (at-point "h [13,10,13,10] (List.replicate 7 0) 0 1000 4 0 0 0 0 0 0 0 0 9 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))))
+
+;; Production substitutions for atext_table.
+(def- of-atext-table () -> (list (list str))
+  (list
+    (list "S235_atext_table" "smtp_checked.aln" "atext_table" "(= c 34) (between c 40 41)" "(= c 35) (between c 40 41)"
+      (at-point "h 34 false"))
+    (list "S236_atext_table" "smtp_checked.aln" "atext_table" "(= c 62)\n" "(= c 61)\n"
+      (at-point "h 62 false"))))
+
+;; Production substitutions for local_part_sound.
+(def- of-local-part-sound () -> (list (list str))
+  (list
+    (list "S237_local_part_sound" "smtp_checked.aln" "local_part_sound" "((and dot (= c 46)) -1)" ""
+      (refute (list "intro h" "  have x := h [97,46,46,98,64] 0 false 4 (by decide +kernel) (by decide +kernel)" "  exact absurd (x.2.2.2.2 2 (by decide +kernel) (by decide +kernel)) (by decide +kernel)")))
+    (list "S238_local_part_sound" "smtp_checked.aln" "local_part_sound" "((= c 64) (if dot -1 p))" "((= c 64) p)"
+      (refute (list "intro h" "  exact absurd (h [97,46,64] 0 false 2 (by decide +kernel) (by decide +kernel)).2.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for path_sound.
+(def- of-path-sound () -> (list (list str))
+  (list
+    (list "S239_path_sound" "smtp_checked.aln" "path_sound" "(= (load b z) 62)" "t"
+      (refute (list "intro h" "  exact absurd (h [60,97,64,98,13,10] 0 5 true false (by decide +kernel) (by decide +kernel)).2.2.2.1 (by decide +kernel)")))
+    (list "S240_path_sound" "smtp_checked.aln" "path_sound" "(if from (= z s) (postmaster? b s z))" "(= z s)"
+      (refute (list "intro h" "  exact absurd ((h [60,62] 0 2 false false (by decide +kernel) (by decide +kernel)).2.2.2.2.2 (by decide +kernel)) (by decide +kernel)")))))
+
+;; Production substitutions for label_table.
+(def- of-label-table () -> (list (list str))
+  (list
+    (list "S241_label_table" "smtp_checked.aln" "label_table" "(>= run 63)" "(>= run 64)"
+      (at-point "h 97 97 63 false"))
+    (list "S242_label_table" "smtp_checked.aln" "label_table" "(or (= run 0) (= prev 45)) -1 0" "(or (= run 0) (= prev 46)) -1 0"
+      (at-point "h 46 45 1 false"))))
+
+;; Production substitutions for domain_sound.
+(def- of-domain-sound () -> (list (list str))
+  (list
+    (list "S243_domain_sound" "smtp_checked.aln" "domain_sound" "(>= (label 46 (load b (- p 1)) run wide) 0)" "t"
+      (refute (list "intro h" "  exact absurd (h [97,45] 0 2 false (by decide +kernel)).2.2.2.2.1 (by decide +kernel)")))))
+
+;; Production substitutions for width_table.
+(def- of-width-table () -> (list (list str))
+  (list
+    (list "S244_width_table" "smtp_checked.aln" "width_table" "(= a 224) 160 128)" "(= a 224) 128 128)"
+      (at-point "h 224 128 128 0"))
+    (list "S245_width_table" "smtp_checked.aln" "width_table" "(= a 237) 159 191)" "(= a 237) 191 191)"
+      (at-point "h 237 160 128 0"))))
+
+;; Production substitutions for parameter_table.
+(def- of-parameter-table () -> (list (list str))
+  (list
+    (list "S246_parameter_table" "smtp_checked.aln" "parameter_table" "(and (= bit 4) (not (on? f 2)))" "(and (= bit 2) (not (on? f 2)))"
+      (at-point "h 4 0 0"))
+    (list "S247_parameter_table" "smtp_checked.aln" "parameter_table" "(or (= bit 0) (on? seen bit))" "(= bit 0)"
+      (at-point "h 1 1 0"))))
+
+;; Join the per-theorem catalogs in order.
+(def- concat ((xs (list (list (list str))))) -> (list (list str))
+  (if (null xs) nil (append (car xs) (concat (cdr xs)))))
+
+;; Keep the mutation order deterministic across job counts.
+(def- smtp-mutants () -> (list (list str))
+  (concat
+    (list (of-line-edges) (of-verb-words) (of-literal-edges) (of-domain-edges) (of-mailbox-edges)
+          (of-parameter-edges) (of-argument-edges) (of-bdat-edges) (of-data-edges) (of-reply-edges)
+          (of-starttls-edges) (of-policy-edges) (of-utf8-edges) (of-budget-edges) (of-length-edges)
+          (of-record-edges) (of-encoder-edges) (of-encoder-goldens) (of-encoder-accepted) (of-line-exact)
+          (of-row-exact) (of-body-line-exact) (of-body-step-sound) (of-body-sound) (of-code-exact)
+          (of-reply-step-sound) (of-reply-sound) (of-bdat-sound) (of-policy-gate) (of-command-sound)
+          (of-rollback) (of-pipeline-sound) (of-arguments-iff) (of-invalid-arguments) (of-validate-sound)
+          (of-stream-unbroken) (of-starttls-ends-stream) (of-stream-policy) (of-stream-totals) (of-ehlo-image)
+          (of-mail-from-image) (of-rcpt-to-image) (of-simple-cmd-image) (of-reply-size-exact) (of-reply-image)
+          (of-body-size-sound) (of-data-body-image) (of-data-round-trip) (of-atext-table)
+          (of-local-part-sound) (of-path-sound) (of-label-table) (of-domain-sound) (of-width-table)
+          (of-parameter-table))))
+
+;; Replace the unique occurrence of `needle` in `haystack`; returns `(nil . haystack)` if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for `mod-name` in `bench/verify/smtp_checked/smtp_roots.txt`.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Return true when `t0` starts a new top-level Lean declaration or boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "set_option ")
+      (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier end index starting at `i`.
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed `[start . end]` span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed `[start . end]` line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Return the pinned expected mutant catalog size (247).
+(def- expected-mutant-count () -> i64 247)
+
+;; Every public companion theorem must be the target of at least one edit (55).
+(def- expected-theorem-count () -> i64 55)
+
+;; Check for duplicate mutant IDs in O(M) via `(map str bool)`.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Check for duplicate `(file, needle, repl)` edit pairs in O(M) via `(map str bool)`.
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 1 m) (cat "\n<<<\n" (cat (nth 3 m) (cat "\n>>>\n" (nth 4 m)))))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Count unique targeted public theorems across `ms` in O(M) via `(map str bool)`.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 2 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem missing from the public theorem index, or `""` if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 2 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Return the first mutant ID whose edit needle fails to match uniquely in `src`, or `""` if all match.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 3 m))
+           (repl (nth 4 m)))
+      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
+        (if ok (find-bad-needle (cdr ms) src) (car m))))))
+
+;; Validate mutant catalog cardinality, uniqueness, public theorem coverage, and unique edit needles.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-n (find-bad-needle ms src)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] smtp mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] smtp mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] smtp mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] smtp mutants: duplicate mutant edit on " dup-e)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] smtp mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] smtp mutants: needle not unique in lib/checked_mods/smtp_checked.aln: " bad-n)) nil))
+      (t t))))
+
+;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to `1..2`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `SMTP_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "SMTP_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+
+;; Return true iff `flag` appears in CLI `args`.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile shared `.olean` files once and verify unmutated `SmtpCheckedProof.lean` compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "SmtpCheckedExtracted.olean")
+                                  "bench/verify/smtp_checked/SmtpCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated SmtpCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+
+;; Name declared by a public or private theorem line, or the empty string.
+(def- theorem-name ((ln str)) -> str
+  (let ((i (cond ((s/starts-with ln "theorem ") 8) ((s/starts-with ln "private theorem ") 16) (t 0))))
+    (if (= i 0) "" (sub ln i (scan-ident-end ln i)))))
+
+;; Split into declarations, last first, each with its lines reversed. Anything but a theorem is unnamed.
+(def- blocks ((xs (list str)) (name str) (cur (list str)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (cond ((or (null xs) (s/starts-with (car xs) "#print axioms ")) (cons (cons name cur) acc))
+        ((thm-boundary-line? (car xs)) (blocks (cdr xs) (theorem-name (car xs)) (list (car xs)) (cons (cons name cur) acc)))
+        (t (blocks (cdr xs) name (cons (car xs) cur) acc))))
+
+;; Bytes that extend a Lean identifier.
+(def- ident-byte? ((c i64)) -> bool
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95) (= c 39)))
+
+;; Whole-identifier occurrence at or after `i`.
+(def- mentions? ((text str) (name str) (i i64)) -> bool
+  (let* ((p (string-find text name i)) (q (+ p (len name))))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (ident-byte? (byte text (- p 1))))) (or (>= q (len text)) (not (ident-byte? (byte text q)))))
+             (mentions? text name (+ p 1))))))
+
+;; Move reversed lines to the front of `acc`, optionally blanked to preserve line numbers.
+(def- lay ((xs (list str)) (keep bool) (acc (list str))) -> (list str)
+  (if (null xs) acc (lay (cdr xs) keep (cons (if keep (car xs) "") acc))))
+
+;; Walk back from the target. Keep definitions and exactly the theorems its proof transitively names, so
+;; a diagnostic on the target line span is neither a cascade nor a failure of an unrelated claim.
+(def- isolate ((bs (list (pair str (list str)))) (target str) (need str) (acc (list str))) -> str
+  (if (null bs) (string-join acc "\n")
+    (let* ((name (car (car bs))) (xs (cdr (car bs))) (hit (equal name target)))
+      (if (and (= (len need) 0) (not hit)) (isolate (cdr bs) target need acc)
+        (let ((keep (or hit (= (len name) 0) (mentions? need name 0))))
+          (isolate (cdr bs) target (if (and keep (> (len name) 0)) (cat need "\n" (string-join xs "\n")) need)
+                   (lay xs keep acc)))))))
+
+;; First colon outside every bracket: the end of the theorem's binders.
+(def- colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
+
+;; Require a separate kernel proof of the negated statement too, quantifiers included. In particular,
+;; a failed tactic or stuck reduction alone can never count as a semantic kill.
+(def- counterexample ((root str) (target str) (proof str) (script str)) -> bool (!fs !try)
+  (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
+         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c))))
+    (and (> e 0)
+         (let ((binders (s/trim (sub proof b c))))
+           (sh/write-atomic (sh/path-join root "Counterexample.lean")
+             (cat (sub proof 0 (+ i 1)) "set_option linter.unusedVariables false in\ntheorem " target " : Not (" (if (= (len binders) 0) "" (cat "forall " binders ", "))
+                  (sub proof (+ c 1) e) ") := by\n  " script "\n") 420)))))
+
+;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script.
+(def- refutation ((m (list str))) -> str (if (= (length m) 6) (nth 5 m) "decide +kernel"))
+
+;; Store an independent module and proof per worker. No shared mutable compiler input.
+(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!fs !try)
+  (or (null ms)
+      (let* ((m (car ms)) (root (sh/path-join dir (car m)))
+             (pin (isolate decls (nth 2 m) "" nil)))
+        (bind ((ok bool) (body str)) (replace-unique src (nth 3 m) (nth 4 m))
+          (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "smtp_checked.aln") body 420)
+               (sh/write-atomic (sh/path-join root "SmtpCheckedProof.lean") pin 420)
+               (counterexample root (nth 2 m) pin (refutation m))
+               (prepare dir (cdr ms) src decls))))))
+
+;; Compile and execute the same unit suite for each edited module, in its own process group so that no
+;; mutant outlives its deadline, and with its binary under the batch directory. Keep all Lean dependencies
+;; on the isolated path, with the mutant's own module first.
+(def- jobs-for ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((label (car (car ms))) (root (sh/path-join dir label))
+           (entry (sh/path-join root "smtp_checked.aln")) (exp (sh/path-join root "expanded.aln"))
+           (ext (sh/path-join root "SmtpCheckedExtracted.lean")) (ol (sh/path-join root "SmtpCheckedExtracted.olean"))
+           (proof (sh/path-join root "SmtpCheckedProof.lean"))
+           (lp (list (cons "LEAN_PATH" (cat root ":" base)) (cons "TMPDIR" root)))
+           (cmd (case phase
+                  (0 (list "/usr/bin/timeout" "-k" "5" "60" "./build/alien" "--lib-dir" root "--file" "tests/stdlib/checked/smtp_checked_test.aln" "--run" "main"))
+                  (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
+                  (2 (list "./build/alien-lean" "--file" exp "--roots" roots "--module" "SmtpCheckedExtracted"
+                           "--typed" "--import-prelude" "--out" ext))
+                  (3 (list lean "-j1" "-R" root "-DwarningAsError=true" "-o" ol ext))
+                  (4 (list lean "-j1" "-DwarningAsError=true" (sh/path-join root "Counterexample.lean")))
+                  (else (list lean "-j1" "-DwarningAsError=true" proof)))))
+      (cons (vec label cmd lp nil 600) (jobs-for dir base (cdr ms) lean roots phase)))))
+
+;; A failed runtime assertion is mandatory. Crashes and setup errors fail closed.
+(def- check-batch ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64))) (phase i64)
+                   (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null ms) (null rs)) (and (null ms) (null rs))
+    (let* ((m (car ms)) (label (car m)) (u (car rs)) (rc (at u 1)) (out (at u 2)) (err (at u 3))
+           (target (nth 2 m)) (span (find-thm-span idx target))
+           (pfx (cat (sh/path-join dir label) "/SmtpCheckedProof.lean:"))
+           (ok (and (equal (at u 0) label)
+                    (case phase
+                      (0 (and (= rc 0) (s/contains out "SMTP_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED"))
+                              (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions))))
+                      (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 6)))
+                      (else (= rc 0))))))
+      (if ok
+        (progn (if (= phase 5) (print-err (cat "[PASS] " label " runtime + Lean KILLED in " target " rc=1")) nil)
+               (check-batch dir (cdr ms) idx phase (cdr rs)))
+        (progn (print-err (cat "[FAIL] " label " phase=" (str phase) " rc=" (str rc) " " out err)) nil)))))
+
+;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded.
+(def- phases ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64)
+              (idx (map str (pair i64 i64))) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (> phase 5)
+      (and (check-batch dir ms idx phase (sh/run-parallel workers (jobs-for dir base ms lean roots phase)))
+           (phases dir base ms lean roots (+ phase 1) idx workers))))
+
+;; Destroy each batch immediately; peak temporary disk use is independent of catalog size.
+(def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
+               (lean str) (roots str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (null ms)
+      (let* ((pair (and (= workers 2) (pairp (cdr ms))))
+             (batch (if pair (list (car ms) (cadr ms)) (list (car ms)))))
+        (and (sh/with-temp-dir "smtp-batch"
+               (lambda ((dir str))
+                 (and (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers))))
+             (batches base (if pair (cddr ms) (cdr ms)) src decls idx lean roots workers)))))
+
+;; Compile a genuine negative control and reject its error outside the pinned span.
+(def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
+  (let ((file (sh/path-join base "Control.lean")))
+    (and (sh/write-atomic file "import SmtpCheckedExtracted\ntheorem smtpNegativeControl : 1 = 2 := by decide +kernel\n" 420)
+         (let* ((z (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base) lean "-j1" file) "")) (pfx (cat file ":")))
+           (and (direct-kill? (at z 0) (at z 1) (at z 2) pfx 2 2)
+                (not (direct-kill? (at z 0) (at z 1) (at z 2) pfx 3 4)))))))
+
+;; Require a passing runtime baseline as well as the unmutated full Lean proof.
+(def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (let* ((proof "bench/verify/smtp_checked/SmtpCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
+         (idx (index-thm-spans lines)) (ms (smtp-mutants)) (src (sh/read-file-or (mp/locate "." "lib/smtp_checked.aln") ""))
+         (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/smtp_checked/smtp_roots.txt" ""))
+                                     "SmtpCheckedExtracted"))
+         (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/smtp_checked_test.aln" "--run" "main") "")))
+    (and (= (at z 0) 0) (s/contains (at z 1) "SMTP_CHECKED_OK ALL_TESTS_PASSED")
+         (> (len roots) 0) (validate-mutant-catalog ms idx src)
+         (sh/with-temp-dir "smtp-control"
+           (lambda ((base str))
+             (and (build-positive-control lean base proof) (negative base lean)
+                  (batches base ms src (blocks lines "" nil nil) idx lean roots workers)))))))
+
+;; The standard gate always runs all 510000 fuzz inputs and the whole catalog.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (controls?)) (progn (print-err "[FAIL] classifier self-controls") 1))
+          ((not (fuzz)) 1) ((has-flag? args "--fuzz-only") 0)
+          ((not (suite (parse-lean-arg args) (parse-jobs-arg args))) (progn (print-err "[FAIL] SMTP mutation gate") 1))
+          (t (progn (let ((n (str (expected-mutant-count))))
+                    (print (cat "[PASS] " n "/" n " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures"))) 0)))))

@@ -3864,6 +3864,9 @@
     (vec "PdfCheckedExtracted" 'extracted-typed "bench/verify/pdf_checked/PdfCheckedExtracted.lean"
          "lib/pdf_checked.aln"
          "@manifest:bench/verify/pdf_checked/pdf_roots.txt")
+    (vec "SmtpCheckedExtracted" 'extracted-typed "bench/verify/smtp_checked/SmtpCheckedExtracted.lean"
+         "lib/checked_mods/smtp_checked.aln"
+         "@manifest:bench/verify/smtp_checked/smtp_roots.txt")
     (vec "ArrowIpcCheckedExtracted" 'extracted-typed "bench/verify/arrow_ipc_checked/ArrowIpcCheckedExtracted.lean"
          "lib/arrow_ipc_checked.aln"
          "@manifest:bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt")
@@ -12463,6 +12466,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict pdf_checked Init-only allowlist")))
          ((null (member "PdfCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import PdfCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "SmtpCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "SmtpCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict smtp_checked Init-only allowlist")))
+         ((null (member "SmtpCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import SmtpCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "ArrowIpcCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
