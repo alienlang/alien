@@ -5,7 +5,7 @@
 (module surface.sexpr
   (export parse-file parse-fragment valid-sexpr-p ast-exact-eq
           sym-ascii-fold sym-needs-bar-p is-num-lit-p encode-sym encode-sym-folded encode-str encode-aln-str
-          node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p
+          node-to-raw-aln snode-has-pragma-comment-p snode-has-interior-comment-p snode-atom-eq-p
           snode-depth collect-snode-syms
           snode-tag snode-val snode-raw snode-start snode-end
           snode-line snode-col snode-lead snode-trail)
@@ -41,12 +41,25 @@
   (def snode-end ((n SNodeRec)) -> i64 (snoderec-end n))
   ;; Returns the 1-based start line number of an SNode.
   (def snode-line ((n SNodeRec)) -> i64 (snoderec-line n))
-  ;; Returns the 1-based start byte column of an SNode.
-  (def snode-col ((n SNodeRec)) -> i64 (snoderec-col n))
+  ;; Returns the 1-based start byte column of an SNode (masks out cached bit-30 desc-has-cmt flag).
+  (def snode-col ((n SNodeRec)) -> i64 (fxand (snoderec-col n) 1073741823))
   ;; Returns the list of leading comment records attached before an SNode.
   (def snode-lead ((n SNodeRec)) -> list (if (fx< (snoderec-start n) -999) (snode-lead n) (snoderec-lead n)))
   ;; Returns the list of trailing comment records attached after an SNode.
   (def snode-trail ((n SNodeRec)) -> list (if (fx< (snoderec-start n) -999) (snode-trail n) (snoderec-trail n)))
+
+  ;; Direct zero-call proof check: true iff SNode `n` is a bare atom whose raw text equals `ep` (or ASCII-case-folded bare sym).
+  (def snode-atom-eq-p ((n SNodeRec) (ep str)) -> bool
+    (let ((st (snoderec-tag n)))
+      (if (or (eq st 'sym) (eq st 'int) (eq st 'f64) (eq st 'str))
+        (let ((raw (snoderec-raw n)))
+          (and (fx> (len raw) 0) (not (equal raw "."))
+               (or (equal raw ep)
+                   (and (eq st 'sym) (fx= (len raw) (len ep)) (not (fx= (byte raw 0) 124))
+                        (not (fx= (byte ep 0) 124))
+                        (equal (snoderec-val n) (sym-ascii-fold ep))
+                        (not (sym-needs-bar-folded-p (snoderec-val n)))))))
+        nil)))
 
   ;; Returns a copy of an SNode with an updated trailing comment list.
   (def- snode-with-trail ((n SNodeRec) (trail list)) -> SNodeRec
@@ -508,6 +521,20 @@
                 (cdr ritems))
           (cons (snode-with-trail hd (list-cat (snode-trail hd) extra)) (cdr ritems))))))
 
+  ;; Returns `1073741824` iff child `c` itself or any descendant of `c` carries a non-blank comment.
+  (def- snode-child-cmt-bit ((c SNodeRec)) -> i64
+    (if (or (not (fx= (fxand (snoderec-col c) 1073741824) 0))
+            (comments-have-nonblank-p (snoderec-lead c))
+            (comments-have-nonblank-p (snoderec-trail c)))
+      1073741824 0))
+
+  ;; Returns `1073741824` iff any SNode in `xs` carries an own or descendant non-blank comment.
+  (def- snode-list-cmt-bit ((xs list)) -> i64
+    (cond
+      ((null xs) 0)
+      ((not (fx= (snode-child-cmt-bit (car xs)) 0)) 1073741824)
+      (t (snode-list-cmt-bit (cdr xs)))))
+
   ;; Wraps an SNode in accumulated reader quote prefixes from innermost out (no compound raw slice copy).
   (def- wrap-prefixes ((node any) (pfx list)) -> any
     (if (null pfx)
@@ -516,7 +543,7 @@
              (qtag (at p 0))
              (qstart (at p 1))
              (qline (at p 2))
-             (qcol (at p 3))
+             (qcol (fxor (at p 3) (snode-child-cmt-bit node)))
              (qlead (at p 4))
              (end (snode-end node))
              (wrapped (make-snode qtag node "" qstart end qline qcol qlead nil)))
@@ -563,25 +590,31 @@
     (let ((is-vec (or (fx= kind 2) (fx= kind 6))))
       (cond
         ((null ritems)
-         (let ((raw (cond
-                      ((null pre-close) (if is-vec "" "()"))
-                      ((comments-have-pragma-p pre-close) "inner-pragma")
-                      ((comments-have-nonblank-p pre-close) "inner-comment")
-                      (is-vec "")
-                      (t "()"))))
-           (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline fcol flead nil)))
+         (let* ((has-ic (and (not (null pre-close)) (comments-have-nonblank-p pre-close)))
+                (raw (cond
+                       ((null pre-close) (if is-vec "" "()"))
+                       ((comments-have-pragma-p pre-close) "inner-pragma")
+                       (has-ic "inner-comment")
+                       (is-vec "")
+                       (t "()"))))
+           (make-snode (if is-vec 'vec 'nil) nil raw fstart end fline
+                       (if has-ic (fxor fcol 1073741824) fcol) flead nil)))
         ((fx= (fxand kind 4) 0)
-         (let ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close))))
-           (make-snode (if is-vec 'vec 'list) (rev-snode-list r2) "" fstart end fline fcol flead nil)))
+         (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
+                (elems (rev-snode-list r2)))
+           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline
+                       (fxor fcol (snode-list-cmt-bit elems)) flead nil)))
         ((and (fx= kind 5) (frame-dot-penult-p ritems))
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
                 (tail (undot-item (car r2)))
-                (pfx-elems (undot-rev (cdr (cdr r2)) nil)))
-           (make-snode 'dotted (cons pfx-elems tail) "" fstart end fline fcol flead nil)))
+                (pfx-elems (undot-rev (cdr (cdr r2)) nil))
+                (cb (fxor (snode-list-cmt-bit pfx-elems) (snode-child-cmt-bit tail))))
+           (make-snode 'dotted (cons pfx-elems tail) "" fstart end fline (fxor fcol cb) flead nil)))
         (t
          (let* ((r2 (if (null pre-close) ritems (attach-pre-close-comments ritems pre-close)))
                 (elems (undot-rev r2 nil)))
-           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline fcol flead nil))))))
+           (make-snode (if is-vec 'vec 'list) elems "" fstart end fline
+                       (fxor fcol (snode-list-cmt-bit elems)) flead nil))))))
 
   ;; Typed parent frame record on the iterative S-expression parser stack (zero untyped vec overhead).
   (struct ParseFrame
@@ -1013,12 +1046,12 @@
           t
           (pragma-walk-loop (push-node-children cur rem))))))
 
-  ;; Checks whether any interior or trailing comment attached inside node contains "@opt-hot" or "lint:".
+  ;; Checks whether any interior or trailing comment attached inside node contains "@opt-hot" or "lint:" (O(1) skip when comment-free).
   (def snode-has-pragma-comment-p ((node any)) -> bool
-    (if (or (empty-has-inner-pragma-p node)
-            (comments-have-pragma-p (snode-trail node)))
-      t
-      (pragma-walk-loop (push-node-children node nil))))
+    (cond
+      ((or (empty-has-inner-pragma-p node) (comments-have-pragma-p (snode-trail node))) t)
+      ((fx= (fxand (snoderec-col node) 1073741824) 0) nil)
+      (t (pragma-walk-loop (push-node-children node nil)))))
 
   ;; Checks whether any comment record in cs is an actual ';' comment (ignoring 'blank line markers).
   (def- comments-have-nonblank-p ((cs list)) -> bool
@@ -1027,23 +1060,9 @@
       ((not (eq (at (car cs) 2) 'blank)) t)
       (t (comments-have-nonblank-p (cdr cs)))))
 
-  ;; Iteratively checks descendant SNodes for any non-blank leading or trailing ';' comments.
-  (def- interior-comment-walk-loop ((stk list)) -> bool
-    (if (null stk)
-      nil
-      (let ((cur (car stk))
-            (rem (cdr stk)))
-        (if (or (empty-has-inner-comment-p cur)
-                (comments-have-nonblank-p (snode-lead cur))
-                (comments-have-nonblank-p (snode-trail cur)))
-          t
-          (interior-comment-walk-loop (push-node-children cur rem))))))
-
-  ;; Returns t iff node or any descendant SNode has a non-blank interior ';' comment.
+  ;; O(1) cached check returning t iff node or any descendant SNode has a non-blank interior ';' comment.
   (def snode-has-interior-comment-p ((node any)) -> bool
-    (if (empty-has-inner-comment-p node)
-      t
-      (interior-comment-walk-loop (push-node-children node nil))))
+    (not (fx= (fxand (snoderec-col node) 1073741824) 0)))
 
   ;; Iterative O(N) worker computing the maximum S-expression nesting depth across an explicit stack of #(node depth).
   (def- snode-depth-loop ((stk list) (best i64)) -> i64
