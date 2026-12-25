@@ -1,7 +1,7 @@
 ;;; lib/dw_gpu_ptx_vec.aln -- Pure-Alien dual-arch (sm_80 / sm_90) PTX emitters for
 ;;; Wave 2 Vector Search: V1 exact (norm2, FP32 split-N L2, FP16 TC L2, BF16 TC Cosine,
 ;;; O(S + K log S) FP64 tournament merge), V2 IVF-PQ (coarse L2, ADC LUT, V2a PQ8 scan,
-;;; V2b OPQ M=64 scan), and V3a CAGRA graph ANN (4096-slot epoch CAS visited set).
+;;; V2b OPQ M=64 scan), and V3a CAGRA graph ANN (8192-slot u32 SMEM CAS visited set).
 ;;; 100% pure (--caps none).
 
 (module dw_gpu_ptx_vec
@@ -9,7 +9,7 @@
     dw-ptx-v1-norm2-f32 dw-ptx-v1-l2-split-f32 dw-ptx-v1-l2-tc-fp16
     dw-ptx-v1-cos-tc-bf16 dw-ptx-v1-topk-merge-f64
     dw-ptx-v2-coarse-l2 dw-ptx-v2-coarse-ip dw-ptx-v2a-adc-lut dw-ptx-v2a-scan-topk dw-ptx-v2b-opq-scan-topk
-    dw-ptx-v3a-cagra-search)
+    dw-ptx-v2-merge-topk dw-ptx-v3a-cagra-search)
 
   ;; Core PTX 8.0 emitter utilities.
   (def- ptx-hdr ((arch sym)) -> (list str)
@@ -117,30 +117,38 @@
   ;; mode: is-f64=t inserts (%rd13, %r13); is-f64=nil inserts packed %rd13 (with dedup & track-exp).
   (def- emit-warp-ins ((lbl str) (is-f64 bool) (dedup bool) (track-exp bool)) -> (list str)
     (let ((aux-new (if is-f64 "%r13" "0")))
-      (flat (list
-              (if dedup
-                (list "mov.b64 {%r28, %r29}, %rd13; setp.eq.u32 %p6, %r28, 0xffffffff" (cat "@%p6 bra " lbl)
-                      "mov.b64 {%r30, %r31}, %rd10; mov.b64 {%r32, %r33}, %rd11" "setp.eq.u32 %p6, %r30, %r28; setp.eq.u32 %p7, %r32, %r28; or.pred %p6, %p6, %p7"
-                      "vote.sync.any.pred %p6, %p6, 0xffffffff" (cat "@%p6 bra " lbl))
-                nil)
-              (if is-f64
-                (flat (list (emit-cmp64 "%p6" "%rd13" "%r13" "%rd10" "%r10" "%p4" "%p5")
-                            (emit-cmp64 "%p7" "%rd13" "%r13" "%rd11" "%r11" "%p4" "%p5")) nil)
-                (list "setp.lt.u64 %p6, %rd13, %rd10; setp.lt.u64 %p7, %rd13, %rd11"))
-              (list "vote.sync.ballot.b32 %r28, %p6, 0xffffffff; vote.sync.ballot.b32 %r29, %p7, 0xffffffff"
-                    "shl.b32 %r30, %r28, 1; shr.u32 %r30, %r30, %r2; and.b32 %r30, %r30, 1; setp.ne.u32 %p8, %r30, 0" "shf.l.clamp.b32 %r31, %r28, %r29, 1; shr.u32 %r31, %r31, %r2; and.b32 %r31, %r31, 1; setp.ne.u32 %p5, %r31, 0")
-              (emit-shfl64-up "%rd14" "%rd10" "%r30" "%r31")
-              (emit-shfl64-up "%rd15" "%rd11" "%r30" "%r31")
-              (emit-shfl64-idx "%rd16" "%rd10" "31" "%r30" "%r31")
-              (list "setp.eq.u32 %p4, %r2, 0; selp.b64 %rd15, %rd16, %rd15, %p4"
-                    "selp.b64 %rd14, %rd14, %rd13, %p8; selp.b64 %rd10, %rd14, %rd10, %p6" "selp.b64 %rd15, %rd15, %rd13, %p5; selp.b64 %rd11, %rd15, %rd11, %p7")
-              (if (or is-f64 track-exp)
-                (list "shfl.sync.up.b32 %r30, %r10, 1, 0, 0xffffffff; shfl.sync.up.b32 %r31, %r11, 1, 0, 0xffffffff"
-                      "shfl.sync.idx.b32 %r32, %r10, 31, 31, 0xffffffff; selp.b32 %r31, %r32, %r31, %p4"
-                      (cat "selp.b32 %r30, %r30, " aux-new ", %p8; selp.b32 %r10, %r30, %r10, %p6")
-                      (cat "selp.b32 %r31, %r31, " aux-new ", %p5; selp.b32 %r11, %r31, %r11, %p7"))
-                nil)
-              (if dedup (list (cat lbl ":")) nil)) nil)))
+      (flat
+        (list
+          (if dedup
+            (list "mov.b64 {%r28, %r29}, %rd13; setp.eq.u32 %p6, %r28, 0xffffffff" (cat "@%p6 bra " lbl)
+                  "mov.b64 {%r30, %r31}, %rd10; mov.b64 {%r32, %r33}, %rd11; setp.eq.u32 %p6, %r30, %r28; setp.eq.u32 %p7, %r32, %r28"
+                  "vote.sync.ballot.b32 %r32, %p6, 0xffffffff; vote.sync.ballot.b32 %r33, %p7, 0xffffffff"
+                  "setp.eq.u32 %p4, %r32, 0; setp.eq.u32 %p5, %r33, 0; selp.b32 %r33, 0xffffffff, %r33, %p5; selp.b32 %r33, %r33, 0, %p4; selp.b32 %r32, 0xffffffff, %r32, %p4")
+            nil)
+          (cond
+            (is-f64
+             (flat (list (emit-cmp64 "%p6" "%rd13" "%r13" "%rd10" "%r10" "%p4" "%p5")
+                         (emit-cmp64 "%p7" "%rd13" "%r13" "%rd11" "%r11" "%p4" "%p5")) nil))
+            (dedup
+             (list "setp.lt.u64 %p6, %rd13, %rd10; setp.lt.u64 %p7, %rd13, %rd11"
+                   "shr.u32 %r32, %r32, %r2; setp.ne.and.u32 %p6, %r32, 0, %p6; shr.u32 %r33, %r33, %r2; setp.ne.and.u32 %p7, %r33, 0, %p7"))
+            (t
+             (list "setp.lt.u64 %p6, %rd13, %rd10; setp.lt.u64 %p7, %rd13, %rd11")))
+          (list "vote.sync.ballot.b32 %r28, %p6, 0xffffffff; vote.sync.ballot.b32 %r29, %p7, 0xffffffff"
+                "shl.b32 %r30, %r28, 1; shr.u32 %r30, %r30, %r2; and.b32 %r30, %r30, 1; setp.ne.u32 %p8, %r30, 0" "shf.l.clamp.b32 %r31, %r28, %r29, 1; shr.u32 %r31, %r31, %r2; and.b32 %r31, %r31, 1; setp.ne.u32 %p5, %r31, 0")
+          (emit-shfl64-up "%rd14" "%rd10" "%r30" "%r31")
+          (emit-shfl64-up "%rd15" "%rd11" "%r30" "%r31")
+          (emit-shfl64-idx "%rd16" "%rd10" "31" "%r30" "%r31")
+          (list "setp.eq.u32 %p4, %r2, 0; selp.b64 %rd15, %rd16, %rd15, %p4"
+                "selp.b64 %rd14, %rd14, %rd13, %p8; selp.b64 %rd10, %rd14, %rd10, %p6" "selp.b64 %rd15, %rd15, %rd13, %p5; selp.b64 %rd11, %rd15, %rd11, %p7")
+          (if (or is-f64 track-exp)
+            (list "shfl.sync.up.b32 %r30, %r10, 1, 0, 0xffffffff; shfl.sync.up.b32 %r31, %r11, 1, 0, 0xffffffff"
+                  "shfl.sync.idx.b32 %r32, %r10, 31, 31, 0xffffffff; selp.b32 %r31, %r32, %r31, %p4"
+                  (cat "selp.b32 %r30, %r30, " aux-new ", %p8; selp.b32 %r10, %r30, %r10, %p6")
+                  (cat "selp.b32 %r31, %r31, " aux-new ", %p5; selp.b32 %r11, %r31, %r11, %p7"))
+            nil)
+          (if dedup (list (cat lbl ":")) nil))
+        nil)))
 
   ;; Cache min(D, 1024) floats of q[q_row] into smem at %r3 + sm-off.
   (def- emit-cache-q ((q-ptr str) (q-row str) (d-reg str) (sm-off i64) (lbl str)) -> (list str)
@@ -502,7 +510,7 @@
         (emit-tm-cmp)
         (list "bra L_tm_b" "L_tm_nk:" "add.u32 %r10, %r10, 1; bra L_tm_k"))))
 
-  ;; 6. V2 Coarse Centroid L2 / IP + Top-nprobe selection (Q x nlist, 1 CTA/query, nprobe <= 64).
+  ;; 6. V2 Coarse Centroid L2 / IP + Top-nprobe selection (Q x nlist, supports 2D split grid (Q, S), nprobe <= 64).
   (def- emit-v2-coarse ((arch sym) (nm str) (is-ip bool)) -> str
     (ptx-entry arch nm
       (flat (list (p-sl "q" nil) (p-sl "cent" nil) (p-sl "out_dist" nil) (p-sl "out_cid" nil)
@@ -511,12 +519,12 @@
         (list ".shared .align 16 .b8 smem[8192]; .reg .pred %p<10>; .reg .u32 %r<36>; .reg .u64 %rd<18>; .reg .f32 %f<32>")
         (emit-tid-init "smem")
         (list "ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_cent]; ld.param.u64 %rd2, [p_out_dist]; ld.param.u64 %rd3, [p_out_cid]"
-              (cat "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_nlist]; ld.param.u32 %r6, [s_d]; ld.param.u32 %r7, [s_nprobe]; mov.u32 %r8, %ctaid.x; setp.ge.u32 %p0, %r8, %r4; @%p0 bra L_done; setp.eq.u32 %p0, %r7, 0; @%p0 bra L_done; min.u32 %r7, %r7, 64; " (if is-ip "setp.eq.u32 %p9, 0, 0" "setp.ne.u32 %p9, 0, 0")))
-        (emit-chk-len2 "p_q_len" "%r4" "%r6") (emit-chk-len2 "p_cent_len" "%r5" "%r6") (emit-chk-len2p "p_out_dist_len" "p_out_cid_len" "%r4" "%r7")
+              (cat "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_nlist]; ld.param.u32 %r6, [s_d]; ld.param.u32 %r7, [s_nprobe]; mov.u32 %r8, %ctaid.x; mov.u32 %r9, %ctaid.y; mov.u32 %r10, %nctaid.y; mul.wide.u32 %rd14, %r4, %r10; setp.gt.u64 %p0, %rd14, 4294967295; @%p0 bra L_done; mad.lo.u32 %r11, %r8, %r10, %r9; setp.ge.u32 %p0, %r8, %r4; @%p0 bra L_done; setp.eq.u32 %p0, %r7, 0; @%p0 bra L_done; min.u32 %r7, %r7, 64; " (if is-ip "setp.eq.u32 %p9, 0, 0" "setp.ne.u32 %p9, 0, 0")))
+        (emit-chk-len2 "p_q_len" "%r4" "%r6") (emit-chk-len2 "p_cent_len" "%r5" "%r6") (emit-chk-len3p "p_out_dist_len" "p_out_cid_len" "%r4" "%r10" "%r7")
         (list "mul.wide.u32 %rd4, %r8, %r6; shl.b64 %rd4, %rd4, 2; add.u64 %rd4, %rd0, %rd4; mov.u64 %rd10, 0xffffffffffffffff; mov.u64 %rd11, 0xffffffffffffffff; mov.u64 %rd12, 0xffffffffffffffff"
               "setp.eq.u32 %p0, %r6, 128; or.b64 %rd14, %rd0, %rd1; and.b64 %rd14, %rd14, 15; setp.eq.u64 %p1, %rd14, 0; and.pred %p0, %p0, %p1; @!%p0 bra L_c_slow"
               "shr.u32 %r19, %r2, 3; and.b32 %r20, %r2, 7; shl.b32 %r21, %r20, 4; cvt.u64.u32 %rd14, %r21; add.u64 %rd14, %rd4, %rd14" "ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14]; ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14 + 128]" "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14 + 256]; ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd14 + 384]"
-              "shl.b32 %r22, %r1, 2" "L_cf_row:" "setp.ge.u32 %p0, %r22, %r5; @%p0 bra L_c_mrg; add.u32 %r18, %r22, %r19; mov.f32 %f0, 0f00000000" "setp.lt.u32 %p0, %r18, %r5; @!%p0 bra L_cf_red; cvt.u64.u32 %rd5, %r18; shl.b64 %rd5, %rd5, 9; add.u64 %rd5, %rd1, %rd5; cvt.u64.u32 %rd14, %r21; add.u64 %rd5, %rd5, %rd14"
+              "shl.b32 %r12, %r9, 5; shl.b32 %r13, %r10, 5; shl.b32 %r22, %r1, 2; add.u32 %r22, %r22, %r12" "L_cf_row:" "setp.ge.u32 %p0, %r22, %r5; @%p0 bra L_c_mrg; add.u32 %r18, %r22, %r19; mov.f32 %f0, 0f00000000" "setp.lt.u32 %p0, %r18, %r5; @!%p0 bra L_cf_red; cvt.u64.u32 %rd5, %r18; shl.b64 %rd5, %rd5, 9; add.u64 %rd5, %rd1, %rd5; cvt.u64.u32 %rd14, %r21; add.u64 %rd5, %rd5, %rd14"
               "ld.global.nc.v4.f32 {%f1, %f2, %f3, %f4}, [%rd5]; ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd5 + 128]" "ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd5 + 256]; ld.global.nc.v4.f32 {%f5, %f6, %f7, %f0}, [%rd5 + 384]"
               (if is-ip "mul.rn.f32 %f0, %f23, %f0; fma.rn.f32 %f0, %f8, %f1, %f0; fma.rn.f32 %f0, %f9, %f2, %f0; fma.rn.f32 %f0, %f10, %f3, %f0" "sub.rn.f32 %f1, %f8, %f1; sub.rn.f32 %f2, %f9, %f2; sub.rn.f32 %f3, %f10, %f3; sub.rn.f32 %f4, %f11, %f4")
               (if is-ip "fma.rn.f32 %f0, %f11, %f4, %f0; fma.rn.f32 %f0, %f12, %f24, %f0; fma.rn.f32 %f0, %f13, %f25, %f0; fma.rn.f32 %f0, %f14, %f26, %f0" "sub.rn.f32 %f24, %f12, %f24; sub.rn.f32 %f25, %f13, %f25; sub.rn.f32 %f26, %f14, %f26; sub.rn.f32 %f27, %f15, %f27")
@@ -528,16 +536,16 @@
               "L_cf_il:" "setp.eq.u32 %p0, %r24, 0; @%p0 bra L_cf_nx; brev.b32 %r25, %r24; clz.b32 %r25, %r25; shl.b32 %r26, 1, %r25; xor.b32 %r24, %r24, %r26")
         (emit-shfl64-idx "%rd13" "%rd17" "%r25" "%r30" "%r31")
         (emit-warp-ins "L_cf_sk" nil nil nil) (emit-refresh-thr "%r7" nil)
-        (list "bra L_cf_il" "L_cf_nx:" "add.u32 %r22, %r22, 32; bra L_cf_row" "L_c_slow:")
+        (list "bra L_cf_il" "L_cf_nx:" "add.u32 %r22, %r22, %r13; bra L_cf_row" "L_c_slow:")
         (emit-cache-q "%rd0" "%r8" "%r6" 0 "L_cq")
-        (list "mov.u32 %r18, %r1" "L_c_row:" "setp.ge.u32 %p0, %r18, %r5; @%p0 bra L_c_mrg; mul.wide.u32 %rd5, %r18, %r6; shl.b64 %rd5, %rd5, 2; add.u64 %rd5, %rd1, %rd5")
+        (list "shl.b32 %r12, %r9, 3; shl.b32 %r13, %r10, 3; add.u32 %r18, %r1, %r12" "L_c_row:" "setp.ge.u32 %p0, %r18, %r5; @%p0 bra L_c_mrg; mul.wide.u32 %rd5, %r18, %r6; shl.b64 %rd5, %rd5, 2; add.u64 %rd5, %rd1, %rd5")
         (emit-warp-l2 "%rd4" "%rd5" "%r6" 0 (if is-ip 'ip 'l2) "L_c")
         (list "mov.b32 %r21, %f0")
         (emit-pack32 "%rd13" "%r21" "%r18" "%p9" "%r28" "%r29" "%p0")
         (list "setp.lt.u64 %p0, %rd13, %rd12; @!%p0 bra L_c_nx")
         (emit-warp-ins "L_c_sk" nil nil nil) (emit-refresh-thr "%r7" nil)
-        (list "L_c_nx:" "add.u32 %r18, %r18, 8; bra L_c_row" "L_c_mrg:")
-        (emit-cta-merge-pk 4096 "%r7" "%r8" "%rd2" "%rd3" nil))))
+        (list "L_c_nx:" "add.u32 %r18, %r18, %r13; bra L_c_row" "L_c_mrg:")
+        (emit-cta-merge-pk 4096 "%r7" "%r11" "%rd2" "%rd3" nil))))
   (def dw-ptx-v2-coarse-l2 ((arch sym)) -> str (emit-v2-coarse arch "dw_ptx_v2_coarse_l2" nil))
   (def dw-ptx-v2-coarse-ip ((arch sym)) -> str (emit-v2-coarse arch "dw_ptx_v2_coarse_ip" t))
 
@@ -575,6 +583,7 @@
                    (str (fxshl k 10)) "]; add.rn.f32 %f0, %f0, %f1"))))))
 
   ;; 8 & 9. Shared IVF-PQ scan body for V2a (L2, is-ip=nil: owns precomp) & V2b (IP, is-ip=t: never adds precomp).
+  ;; Supports 2D split-probe grid (Q, S) with zero ABI change (S=1 identical to single-CTA/query).
   (def- emit-v2-scan ((arch sym) (nm str) (is-ip bool)) -> str
     (ptx-entry arch nm
       (flat (list (p-sl "lut_q" nil) (p-sl "precomp" nil) (p-sl "probe_cids" nil) (p-sl "probe_base" nil)
@@ -585,9 +594,9 @@
         (list ".shared .align 16 .b8 smem[36864]; .reg .pred %p<10>; .reg .u32 %r<36>; .reg .u64 %rd<22>; .reg .f32 %f<16>")
         (emit-tid-init "smem")
         (list (cat "ld.param.u64 %rd0, [p_lut_q]; ld.param.u64 %rd3, [p_probe_cids]; ld.param.u64 %rd4, [p_probe_base]" (if is-ip "" "; ld.param.u64 %rd1, [p_precomp]; ld.param.u64 %rd2, [p_precomp_len]"))
-              "ld.param.u64 %rd5, [p_list_offs]; ld.param.u64 %rd6, [p_codes]; ld.param.u64 %rd7, [p_ids]" "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_m]; ld.param.u32 %r6, [s_nprobe]; ld.param.u32 %r7, [s_k]; ld.param.u32 %r8, [s_desc]; mov.u32 %r9, %ctaid.x"
+              "ld.param.u64 %rd5, [p_list_offs]; ld.param.u64 %rd6, [p_codes]; ld.param.u64 %rd7, [p_ids]" "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_m]; ld.param.u32 %r6, [s_nprobe]; ld.param.u32 %r7, [s_k]; ld.param.u32 %r8, [s_desc]; mov.u32 %r9, %ctaid.x; mov.u32 %r10, %ctaid.y; mov.u32 %r11, %nctaid.y; mul.wide.u32 %rd14, %r4, %r11; setp.gt.u64 %p0, %rd14, 4294967295; @%p0 bra L_done; mad.lo.u32 %r12, %r9, %r11, %r10"
               "setp.ge.u32 %p0, %r9, %r4; @%p0 bra L_done; setp.eq.u32 %p0, %r5, 0; @%p0 bra L_done; setp.eq.u32 %p0, %r7, 0; @%p0 bra L_done; min.u32 %r7, %r7, 64; setp.ne.u32 %p9, %r8, 0; min.u32 %r14, %r5, 32")
-        (emit-chk-len2-256 "p_lut_q_len" "%r4" "%r5") (emit-chk-len2p "p_probe_cids_len" "p_probe_base_len" "%r4" "%r6") (emit-chk-len2p "p_out_dist_len" "p_out_id_len" "%r4" "%r7")
+        (emit-chk-len2-256 "p_lut_q_len" "%r4" "%r5") (emit-chk-len2p "p_probe_cids_len" "p_probe_base_len" "%r4" "%r6") (emit-chk-len3p "p_out_dist_len" "p_out_id_len" "%r4" "%r11" "%r7")
         (list "ld.param.u64 %rd14, [p_ids_len]; ld.param.u64 %rd15, [p_codes_len]; cvt.u64.u32 %rd16, %r5; div.u64 %rd15, %rd15, %rd16; min.u64 %rd14, %rd14, %rd15; min.u64 %rd14, %rd14, 0xffffffff; cvt.u32.u64 %r34, %rd14"
               "ld.param.u64 %rd14, [p_list_offs_len]; setp.lt.u64 %p0, %rd14, 2; sub.u64 %rd15, %rd14, 1; selp.u64 %rd14, 0, %rd15, %p0"
               (if is-ip "min.u64 %rd14, %rd14, 0xffffffff; cvt.u32.u64 %r35, %rd14"
@@ -596,7 +605,7 @@
               (cat "mov.u64 %rd10, 0xffffffffffffffff; mov.u64 %rd11, 0xffffffffffffffff; mov.u64 %rd12, 0xffffffffffffffff" (if is-ip "" "; setp.ne.u64 %p0, %rd2, 0; @%p0 bra L_pq_pr0"))
               "and.b64 %rd14, %rd18, 15; setp.ne.u64 %p0, %rd14, 0; @%p0 bra L_pq_l0s; shl.b32 %r17, %r14, 6; mov.u32 %r16, %r0"
               "L_pq_l0v:" "setp.ge.u32 %p0, %r16, %r17; @%p0 bra L_pq_l0d; shl.b32 %r21, %r16, 4; cvt.u64.u32 %rd14, %r21; add.u64 %rd14, %rd18, %rd14" "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd14]; add.u32 %r21, %r3, %r21; st.shared.v4.f32 [%r21], {%f0, %f1, %f2, %f3}; add.u32 %r16, %r16, 256; bra L_pq_l0v" "L_pq_l0s:" "mov.u32 %r16, 0"
-              "L_pq_l0:" "setp.ge.u32 %p0, %r16, %r14; @%p0 bra L_pq_l0d; shl.b32 %r17, %r16, 8; add.u32 %r17, %r17, %r0; mul.wide.u32 %rd14, %r17, 4; add.u64 %rd14, %rd18, %rd14; ld.global.nc.f32 %f0, [%rd14]" "shl.b32 %r17, %r17, 2; add.u32 %r17, %r3, %r17; st.shared.f32 [%r17], %f0; add.u32 %r16, %r16, 1; bra L_pq_l0" "L_pq_l0d:" "bar.sync 0" "L_pq_pr0:" "mov.u32 %r16, 0"
+              "L_pq_l0:" "setp.ge.u32 %p0, %r16, %r14; @%p0 bra L_pq_l0d; shl.b32 %r17, %r16, 8; add.u32 %r17, %r17, %r0; mul.wide.u32 %rd14, %r17, 4; add.u64 %rd14, %rd18, %rd14; ld.global.nc.f32 %f0, [%rd14]" "shl.b32 %r17, %r17, 2; add.u32 %r17, %r3, %r17; st.shared.f32 [%r17], %f0; add.u32 %r16, %r16, 1; bra L_pq_l0" "L_pq_l0d:" "bar.sync 0" "L_pq_pr0:" "mov.u32 %r16, %r10"
               "L_pq_pr:" "setp.ge.u32 %p0, %r16, %r6; @%p0 bra L_pq_mrg; mul.wide.u32 %rd14, %r9, %r6; cvt.u64.u32 %rd15, %r16; add.u64 %rd14, %rd14, %rd15; shl.b64 %rd14, %rd14, 2"
               "add.u64 %rd15, %rd3, %rd14; ld.global.nc.u32 %r18, [%rd15]; setp.ge.u32 %p0, %r18, %r35; @%p0 bra L_pq_npr; add.u64 %rd15, %rd4, %rd14; ld.global.nc.f32 %f4, [%rd15]"
               "mul.wide.u32 %rd14, %r18, 4; add.u64 %rd15, %rd5, %rd14; ld.global.nc.u32 %r19, [%rd15]; ld.global.nc.u32 %r20, [%rd15 + 4]; min.u32 %r19, %r19, %r34; min.u32 %r20, %r20, %r34; setp.ge.u32 %p0, %r19, %r20; @%p0 bra L_pq_npr")
@@ -620,43 +629,103 @@
         (emit-warp-ins "L_pq_dup" nil t nil)
         (emit-refresh-thr "%r7" nil)
         (list "bra L_pq_il" "L_pq_id:" "add.u32 %r22, %r22, 1; bra L_pq_it" (if is-ip "L_pq_ed:" "L_pq_ed: setp.eq.u64 %p0, %rd2, 0; @%p0 bra L_pq_npr; bar.sync 0")
-              "L_pq_npr:" "add.u32 %r16, %r16, 1; bra L_pq_pr" "L_pq_mrg:" "ld.param.u64 %rd8, [p_out_dist]; ld.param.u64 %rd9, [p_out_id]")
-        (emit-cta-merge-pk 32768 "%r7" "%r9" "%rd8" "%rd9" t))))
+              "L_pq_npr:" "add.u32 %r16, %r16, %r11; bra L_pq_pr" "L_pq_mrg:" "ld.param.u64 %rd8, [p_out_dist]; ld.param.u64 %rd9, [p_out_id]")
+        (emit-cta-merge-pk 32768 "%r7" "%r12" "%rd8" "%rd9" t))))
 
   (def dw-ptx-v2a-scan-topk ((arch sym)) -> str (emit-v2-scan arch "dw_ptx_v2a_scan_topk" nil))
   (def dw-ptx-v2b-opq-scan-topk ((arch sym)) -> str (emit-v2-scan arch "dw_ptx_v2b_opq_scan_topk" t))
 
-  ;; Helpers for V3a CAGRA: bounded MAX_PROBE=16 CAS visited insert, PQ merge, and exact L2 scoring.
-  (def- emit-v3-vis-cas ((nid-reg str) (lbl str)) -> (list str)
-    (list (cat "mov.u32 %r22, 0; mul.lo.u32 %r23, " nid-reg ", 2654435761; shr.u32 %r24, " nid-reg ", 16; xor.b32 %r23, %r23, %r24")
-          (cat "mov.b64 %rd14, {" nid-reg ", %r15}; mov.u32 %r25, 0")
-          (cat lbl "_p:") (cat "setp.ge.u32 %p0, %r25, 16; @%p0 bra " lbl "_d")
-          "add.u32 %r26, %r23, %r25; and.b32 %r26, %r26, 4095; shl.b32 %r26, %r26, 3; add.u32 %r26, %r3, %r26"
-          (cat "ld.shared.u64 %rd15, [%r26]; setp.eq.u64 %p0, %rd15, %rd14; @%p0 bra " lbl "_d")
-          (cat "mov.b64 {%r27, %r28}, %rd15; setp.eq.u32 %p0, %r28, %r15; @%p0 bra " lbl "_n")
-          (cat "atom.shared.cas.b64 %rd16, [%r26], %rd15, %rd14; setp.eq.u64 %p0, %rd16, %rd15; @%p0 mov.u32 %r22, 1; @%p0 bra " lbl "_d")
-          (cat "setp.eq.u64 %p0, %rd16, %rd14; @%p0 bra " lbl "_d")
-          (cat lbl "_n:") (cat "add.u32 %r25, %r25, 1; bra " lbl "_p") (cat lbl "_d:")))
-  (def- emit-v3-pq-merge ((lbl str)) -> (list str)
+  ;; 9b. V2 Split-Grid Top-K Merger: merges [Q, S, K] (f32, u32) -> [Q, K] with exact total-order dedup (K <= 64).
+  (def dw-ptx-v2-merge-topk ((arch sym)) -> str
+    (ptx-entry arch "dw_ptx_v2_merge_topk"
+      (flat (list (p-sl "in_dist" nil) (p-sl "in_id" nil) (p-sl "out_dist" nil) (p-sl "out_id" nil)
+                  (p-sc "u32" "s_q" nil) (p-sc "u32" "s_splits" nil) (p-sc "u32" "s_k" nil) (p-sc "u32" "s_desc" t)) nil)
+      (list
+        (list ".shared .align 16 .b8 smem[4096]; .reg .pred %p<10>; .reg .u32 %r<36>; .reg .u64 %rd<18>; .reg .f32 %f<16>")
+        (emit-tid-init "smem")
+        (list "ld.param.u64 %rd0, [p_in_dist]; ld.param.u64 %rd1, [p_in_id]; ld.param.u64 %rd2, [p_out_dist]; ld.param.u64 %rd3, [p_out_id]"
+              "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_splits]; ld.param.u32 %r6, [s_k]; ld.param.u32 %r7, [s_desc]; mov.u32 %r8, %ctaid.x"
+              "setp.ge.u32 %p0, %r8, %r4; @%p0 bra L_done; setp.eq.u32 %p0, %r6, 0; @%p0 bra L_done; min.u32 %r6, %r6, 64; setp.ne.u32 %p9, %r7, 0"
+              "mul.wide.u32 %rd14, %r5, %r6; setp.gt.u64 %p0, %rd14, 2147483647; @%p0 bra L_done")
+        (emit-chk-len3p "p_in_dist_len" "p_in_id_len" "%r4" "%r5" "%r6") (emit-chk-len2p "p_out_dist_len" "p_out_id_len" "%r4" "%r6")
+        (list "mul.lo.u32 %r14, %r5, %r6; mul.wide.u32 %rd4, %r8, %r14; mov.u64 %rd10, 0xffffffffffffffff; mov.u64 %rd11, 0xffffffffffffffff; mov.u64 %rd12, 0xffffffffffffffff; mov.u32 %r15, 0"
+              "L_v2m_lp:" "setp.ge.u32 %p0, %r15, %r14; @%p0 bra L_v2m_mrg; add.u32 %r16, %r15, %r0; setp.lt.u32 %p0, %r16, %r14; @!%p0 bra L_v2m_nul"
+              "cvt.u64.u32 %rd5, %r16; add.u64 %rd5, %rd4, %rd5; shl.b64 %rd5, %rd5, 2; add.u64 %rd6, %rd0, %rd5; ld.global.nc.u32 %r17, [%rd6]; add.u64 %rd6, %rd1, %rd5; ld.global.nc.u32 %r18, [%rd6]")
+        (emit-pack32 "%rd13" "%r17" "%r18" "%p9" "%r28" "%r29" "%p0")
+        (list "bra L_v2m_bal" "L_v2m_nul:" "mov.u64 %rd13, 0xffffffffffffffff"
+              "L_v2m_bal:" "setp.lt.u64 %p0, %rd13, %rd12; vote.sync.ballot.b32 %r19, %p0, 0xffffffff; mov.u64 %rd17, %rd13"
+              "L_v2m_il:" "setp.eq.u32 %p0, %r19, 0; @%p0 bra L_v2m_nx; brev.b32 %r20, %r19; clz.b32 %r20, %r20; shl.b32 %r21, 1, %r20; xor.b32 %r19, %r19, %r21")
+        (emit-shfl64-idx "%rd13" "%rd17" "%r20" "%r30" "%r31")
+        (emit-warp-ins "L_v2m_dup" nil t nil) (emit-refresh-thr "%r6" nil)
+        (list "bra L_v2m_il" "L_v2m_nx:" "add.u32 %r15, %r15, 256; bra L_v2m_lp" "L_v2m_mrg:")
+        (emit-cta-merge-pk 0 "%r6" "%r8" "%rd2" "%rd3" t))))
+
+  ;; Helpers for V3a CAGRA: 8192-slot u32 SMEM CAS visited set (bounded 32-probe approximate open addressing),
+  ;; threshold-filtered staging append, register-resident warp-0 merge & parent pick, and bit-exact D=128 32-team scorer.
+  (def- emit-v3-vis-cas32 ((nid-reg str) (lbl str)) -> (list str)
+    (list (cat "mov.u32 %r22, 0; mul.lo.u32 %r23, " nid-reg ", 2654435761; shr.u32 %r23, %r23, 19; mov.u32 %r25, 0")
+          (cat lbl "_p:") (cat "setp.ge.u32 %p0, %r25, 32; @%p0 bra " lbl "_d")
+          "add.u32 %r26, %r23, %r25; and.b32 %r26, %r26, 8191; shl.b32 %r26, %r26, 2; add.u32 %r26, %r3, %r26"
+          (cat "atom.shared.cas.b32 %r28, [%r26], 0xffffffff, " nid-reg "; setp.eq.u32 %p0, %r28, 0xffffffff; @%p0 mov.u32 %r22, 1; @%p0 bra " lbl "_d")
+          (cat "setp.eq.u32 %p0, %r28, " nid-reg "; @%p0 bra " lbl "_d")
+          (cat "add.u32 %r25, %r25, 1; bra " lbl "_p") (cat lbl "_d:")))
+  (def- emit-v3-merge-and-pick ((lbl str) (pick? bool)) -> (list str)
     (flat (list
             (list (cat "bar.sync 0; setp.ne.u32 %p0, %r1, 0; @%p0 bra " lbl "_sy")
-                  "shl.b32 %r24, %r2, 3; add.u32 %r24, %r3, %r24; ld.shared.u64 %rd10, [%r24 + 36864]; ld.shared.u64 %rd11, [%r24 + 37120]" "shl.b32 %r25, %r2, 2; add.u32 %r25, %r3, %r25; ld.shared.u32 %r10, [%r25 + 37376]; ld.shared.u32 %r11, [%r25 + 37504]" "ld.shared.u32 %r26, [%r3 + 39716]; min.u32 %r26, %r26, 256; mov.u32 %r27, 0"
-                  (cat lbl "_l:") (cat "setp.ge.u32 %p0, %r27, %r26; @%p0 bra " lbl "_st")
+                  "mov.u32 %r26, 0; setp.eq.u32 %p0, %r2, 0; @%p0 ld.shared.u32 %r26, [%r3 + 37648]; shfl.sync.idx.b32 %r26, %r26, 0, 31, 0xffffffff; min.u32 %r26, %r26, 256; mov.u32 %r27, 0"
+                  (cat lbl "_l:") (cat "setp.ge.u32 %p0, %r27, %r26; @%p0 bra " lbl "_rf")
                   "shl.b32 %r28, %r27, 3; add.u32 %r28, %r3, %r28; ld.shared.u64 %rd13, [%r28 + 37664]")
             (emit-warp-ins (cat lbl "_dup") nil t t)
-            (list (cat "add.u32 %r27, %r27, 1; bra " lbl "_l")
-                  (cat lbl "_st:") "st.shared.u64 [%r24 + 36864], %rd10; st.shared.u64 [%r24 + 37120], %rd11"
-                  "st.shared.u32 [%r25 + 37376], %r10; st.shared.u32 [%r25 + 37504], %r11" (cat lbl "_sy:") "bar.sync 0")) nil))
+            (list (cat "add.u32 %r27, %r27, 1; bra " lbl "_l") (cat lbl "_rf:"))
+            (emit-refresh-thr "%r8" nil)
+            (list "setp.eq.u32 %p0, %r2, 0; @%p0 st.shared.u64 [%r3 + 37640], %rd12; @%p0 st.shared.u32 [%r3 + 37648], 0")
+            (if pick?
+              (list "mov.b64 {%r24, %r25}, %rd10; setp.lt.u32 %p0, %r2, %r8; setp.eq.and.u32 %p0, %r10, 0, %p0; setp.ne.and.u32 %p0, %r24, 0xffffffff, %p0; vote.sync.ballot.b32 %r26, %p0, 0xffffffff"
+                    "mov.b64 {%r25, %r27}, %rd11; add.u32 %r28, %r2, 32; setp.lt.u32 %p1, %r28, %r8; setp.eq.and.u32 %p1, %r11, 0, %p1; setp.ne.and.u32 %p1, %r25, 0xffffffff, %p1; vote.sync.ballot.b32 %r27, %p1, 0xffffffff"
+                    (cat "setp.ne.u32 %p0, %r26, 0; @!%p0 bra " lbl "_hi; brev.b32 %r28, %r26; clz.b32 %r28, %r28; setp.eq.u32 %p1, %r2, %r28; selp.u32 %r10, 1, %r10, %p1; shfl.sync.idx.b32 %r29, %r24, %r28, 31, 0xffffffff; setp.eq.u32 %p1, %r2, 0; @%p1 st.shared.u32 [%r3 + 37632], %r29; @%p1 st.shared.u32 [%r3 + 37636], 1; bra " lbl "_sy")
+                    (cat lbl "_hi:") (cat "setp.ne.u32 %p0, %r27, 0; @!%p0 bra " lbl "_no; brev.b32 %r28, %r27; clz.b32 %r28, %r28; setp.eq.u32 %p1, %r2, %r28; selp.u32 %r11, 1, %r11, %p1; shfl.sync.idx.b32 %r29, %r25, %r28, 31, 0xffffffff; setp.eq.u32 %p1, %r2, 0; @%p1 st.shared.u32 [%r3 + 37632], %r29; @%p1 st.shared.u32 [%r3 + 37636], 1; bra " lbl "_sy")
+                    (cat lbl "_no:") "setp.eq.u32 %p1, %r2, 0; @%p1 st.shared.u32 [%r3 + 37636], 0")
+              nil)
+            (list (cat lbl "_sy:") "bar.sync 0")) nil))
   (def- emit-v3-score-append ((lbl str)) -> (list str)
     (flat (list
             (list "mul.wide.u32 %rd16, %r21, %r6; shl.b64 %rd16, %rd16, 2; add.u64 %rd16, %rd1, %rd16")
             (emit-warp-l2 "%rd7" "%rd16" "%r6" 32768 'l2 lbl)
             (list (cat "setp.ne.u32 %p0, %r2, 0; @%p0 bra " lbl "_d; mov.b32 %r24, %f0"))
             (emit-pack32 "%rd13" "%r24" "%r21" "%p9" "%r28" "%r29" "%p1")
-            (list (cat "atom.shared.add.u32 %r25, [%r3 + 39716], 1; setp.lt.u32 %p0, %r25, 256; @!%p0 bra " lbl "_d")
+            (list (cat "ld.shared.u64 %rd15, [%r3 + 37640]; setp.lt.u64 %p0, %rd13, %rd15; @!%p0 bra " lbl "_d")
+                  (cat "atom.shared.add.u32 %r25, [%r3 + 37648], 1; setp.lt.u32 %p0, %r25, 256; @!%p0 bra " lbl "_d")
+                  "shl.b32 %r25, %r25, 3; add.u32 %r25, %r3, %r25; st.shared.u64 [%r25 + 37664], %rd13" (cat lbl "_d:"))) nil))
+  ;; Bit-exact vectorized D=128 8-thread-team (32 teams/CTA) L2 scorer (reproduces 32-lane bfly(16,8,4,2,1) order).
+  (def- emit-v3-team128-score ((lbl str)) -> (list str)
+    (flat (list
+            (list (cat "and.b32 %r20, %r2, 24; shfl.sync.idx.b32 %r21, %r21, %r20, 31, 0xffffffff; shfl.sync.idx.b32 %r22, %r22, %r20, 31, 0xffffffff; mov.f32 %f0, 0f00000000; mov.f32 %f1, 0f00000000; mov.f32 %f2, 0f00000000; mov.f32 %f3, 0f00000000; setp.eq.u32 %p0, %r22, 0; @%p0 bra " lbl "_red")
+                  "and.b32 %r24, %r2, 7; shl.b32 %r24, %r24, 4; cvt.u64.u32 %rd16, %r21; shl.b64 %rd16, %rd16, 9; add.u64 %rd16, %rd1, %rd16; cvt.u64.u32 %rd15, %r24; add.u64 %rd16, %rd16, %rd15"
+                  "ld.global.nc.v4.f32 {%f0, %f1, %f2, %f3}, [%rd16]; ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd16 + 128]"
+                  "ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd16 + 256]; ld.global.nc.v4.f32 {%f4, %f5, %f6, %f7}, [%rd16 + 384]"
+                  "sub.rn.f32 %f0, %f8, %f0; sub.rn.f32 %f1, %f9, %f1; sub.rn.f32 %f2, %f10, %f2; sub.rn.f32 %f3, %f11, %f3"
+                  "sub.rn.f32 %f24, %f12, %f24; sub.rn.f32 %f25, %f13, %f25; sub.rn.f32 %f26, %f14, %f26; sub.rn.f32 %f27, %f15, %f27"
+                  "sub.rn.f32 %f28, %f16, %f28; sub.rn.f32 %f29, %f17, %f29; sub.rn.f32 %f30, %f18, %f30; sub.rn.f32 %f31, %f19, %f31"
+                  "sub.rn.f32 %f4, %f20, %f4; sub.rn.f32 %f5, %f21, %f5; sub.rn.f32 %f6, %f22, %f6; sub.rn.f32 %f7, %f23, %f7"
+                  "mul.rn.f32 %f0, %f0, %f0; mul.rn.f32 %f1, %f1, %f1; mul.rn.f32 %f2, %f2, %f2; mul.rn.f32 %f3, %f3, %f3"
+                  "fma.rn.f32 %f0, %f24, %f24, %f0; fma.rn.f32 %f1, %f25, %f25, %f1; fma.rn.f32 %f2, %f26, %f26, %f2; fma.rn.f32 %f3, %f27, %f27, %f3"
+                  "fma.rn.f32 %f0, %f28, %f28, %f0; fma.rn.f32 %f1, %f29, %f29, %f1; fma.rn.f32 %f2, %f30, %f30, %f2; fma.rn.f32 %f3, %f31, %f31, %f3"
+                  "fma.rn.f32 %f0, %f4, %f4, %f0; fma.rn.f32 %f1, %f5, %f5, %f1; fma.rn.f32 %f2, %f6, %f6, %f2; fma.rn.f32 %f3, %f7, %f7, %f3"
+                  (cat lbl "_red:")
+                  "shfl.sync.bfly.b32 %f4, %f0, 4, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f4; shfl.sync.bfly.b32 %f4, %f1, 4, 31, 0xffffffff; add.rn.f32 %f1, %f1, %f4"
+                  "shfl.sync.bfly.b32 %f4, %f2, 4, 31, 0xffffffff; add.rn.f32 %f2, %f2, %f4; shfl.sync.bfly.b32 %f4, %f3, 4, 31, 0xffffffff; add.rn.f32 %f3, %f3, %f4"
+                  "shfl.sync.bfly.b32 %f4, %f0, 2, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f4; shfl.sync.bfly.b32 %f4, %f1, 2, 31, 0xffffffff; add.rn.f32 %f1, %f1, %f4"
+                  "shfl.sync.bfly.b32 %f4, %f2, 2, 31, 0xffffffff; add.rn.f32 %f2, %f2, %f4; shfl.sync.bfly.b32 %f4, %f3, 2, 31, 0xffffffff; add.rn.f32 %f3, %f3, %f4"
+                  "shfl.sync.bfly.b32 %f4, %f0, 1, 31, 0xffffffff; add.rn.f32 %f0, %f0, %f4; shfl.sync.bfly.b32 %f4, %f1, 1, 31, 0xffffffff; add.rn.f32 %f1, %f1, %f4"
+                  "shfl.sync.bfly.b32 %f4, %f2, 1, 31, 0xffffffff; add.rn.f32 %f2, %f2, %f4; shfl.sync.bfly.b32 %f4, %f3, 1, 31, 0xffffffff; add.rn.f32 %f3, %f3, %f4"
+                  "add.rn.f32 %f0, %f0, %f2; add.rn.f32 %f1, %f1, %f3; add.rn.f32 %f0, %f0, %f1"
+                  (cat "and.b32 %r24, %r2, 7; setp.eq.u32 %p0, %r24, 0; setp.ne.and.u32 %p0, %r22, 0, %p0; @!%p0 bra " lbl "_d; mov.b32 %r24, %f0"))
+            (emit-pack32 "%rd13" "%r24" "%r21" "%p9" "%r28" "%r29" "%p1")
+            (list (cat "ld.shared.u64 %rd15, [%r3 + 37640]; setp.lt.u64 %p0, %rd13, %rd15; @!%p0 bra " lbl "_d")
+                  (cat "atom.shared.add.u32 %r25, [%r3 + 37648], 1; setp.lt.u32 %p0, %r25, 256; @!%p0 bra " lbl "_d")
                   "shl.b32 %r25, %r25, 3; add.u32 %r25, %r3, %r25; st.shared.u64 [%r25 + 37664], %rd13" (cat lbl "_d:"))) nil))
 
-  ;; 10. V3a CAGRA Graph ANN Search (itopk <= 64, 4096-slot epoch CAS hash table, epoch=0 reserved).
+  ;; 10. V3a CAGRA Graph ANN Search (itopk <= 64, 8192-slot u32 SMEM CAS visited set, 32-team D=128 fast path, register itopk).
   (def dw-ptx-v3a-cagra-search ((arch sym)) -> str
     (ptx-entry arch "dw_ptx_v3a_cagra_search"
       (flat (list (p-sl "q" nil) (p-sl "x" nil) (p-sl "graph" nil) (p-sl "seeds" nil) (p-sl "out_dist" nil) (p-sl "out_id" nil)
@@ -664,35 +733,102 @@
                   (p-sc "u32" "s_deg" nil) (p-sc "u32" "s_itopk" nil) (p-sc "u32" "s_k" nil)
                   (p-sc "u32" "s_max_steps" nil) (p-sc "u32" "s_n_seeds" nil) (p-sc "u32" "s_init_epoch" t)) nil)
       (list
-        (list ".shared .align 16 .b8 smem[39728]; .reg .pred %p<10>; .reg .u32 %r<36>; .reg .u64 %rd<18>; .reg .f32 %f<16>")
+        (list ".shared .align 16 .b8 smem[40256]; .reg .pred %p<10>; .reg .u32 %r<36>; .reg .u64 %rd<18>; .reg .f32 %f<32>")
         (emit-tid-init "smem")
         (list "ld.param.u64 %rd0, [p_q]; ld.param.u64 %rd1, [p_x]; ld.param.u64 %rd2, [p_graph]; ld.param.u64 %rd3, [p_seeds]; ld.param.u64 %rd4, [p_seeds_len]; ld.param.u64 %rd5, [p_out_dist]; ld.param.u64 %rd6, [p_out_id]"
               "ld.param.u32 %r4, [s_q]; ld.param.u32 %r5, [s_n]; ld.param.u32 %r6, [s_d]; ld.param.u32 %r7, [s_deg]; ld.param.u32 %r8, [s_itopk]; ld.param.u32 %r9, [s_k]; ld.param.u32 %r12, [s_max_steps]; ld.param.u32 %r13, [s_n_seeds]; ld.param.u32 %r15, [s_init_epoch]"
               "setp.eq.u32 %p0, %r4, 0; @%p0 bra L_done; setp.eq.u32 %p0, %r9, 0; @%p0 bra L_done; max.u32 %r8, %r8, 1; min.u32 %r8, %r8, 64; min.u32 %r9, %r9, 64; setp.ne.u32 %p9, 0, 0")
         (emit-chk-len2 "p_q_len" "%r4" "%r6") (emit-chk-len2 "p_x_len" "%r5" "%r6") (emit-chk-len2 "p_graph_len" "%r5" "%r7") (emit-chk-len2p "p_out_dist_len" "p_out_id_len" "%r4" "%r9")
-        (list "mov.u32 %r16, %r0" "L_v3_z0:" "setp.ge.u32 %p0, %r16, 4096; @%p0 bra L_v3_z0d; shl.b32 %r17, %r16, 3; add.u32 %r17, %r3, %r17; st.shared.u64 [%r17], 0; add.u32 %r16, %r16, 256; bra L_v3_z0" "L_v3_z0d:" "bar.sync 0; setp.eq.u32 %p0, %r15, 0; selp.u32 %r15, 1, %r15, %p0; mov.u32 %r14, %ctaid.x; mov.u32 %r16, %nctaid.x" "L_v3_q:" "setp.ge.u32 %p0, %r14, %r4; @%p0 bra L_done")
+        (list "setp.eq.u32 %p0, %r6, 128; or.b64 %rd14, %rd0, %rd1; and.b64 %rd14, %rd14, 15; setp.eq.u64 %p1, %rd14, 0; and.pred %p0, %p0, %p1; selp.u32 %r35, 1, 0, %p0"
+              "mov.u32 %r14, %ctaid.x; mov.u32 %r16, %nctaid.x"
+              "L_v3_q:" "setp.ge.u32 %p0, %r14, %r4; @%p0 bra L_done"
+              "mov.u32 %r17, 0xffffffff; shl.b32 %r18, %r0, 4; add.u32 %r18, %r3, %r18"
+              "st.shared.v4.u32 [%r18 + 0], {%r17, %r17, %r17, %r17}; st.shared.v4.u32 [%r18 + 4096], {%r17, %r17, %r17, %r17}"
+              "st.shared.v4.u32 [%r18 + 8192], {%r17, %r17, %r17, %r17}; st.shared.v4.u32 [%r18 + 12288], {%r17, %r17, %r17, %r17}"
+              "st.shared.v4.u32 [%r18 + 16384], {%r17, %r17, %r17, %r17}; st.shared.v4.u32 [%r18 + 20480], {%r17, %r17, %r17, %r17}"
+              "st.shared.v4.u32 [%r18 + 24576], {%r17, %r17, %r17, %r17}; st.shared.v4.u32 [%r18 + 28672], {%r17, %r17, %r17, %r17}"
+              "mov.u64 %rd10, 0xffffffffffffffff; mov.u64 %rd11, 0xffffffffffffffff; mov.u64 %rd12, 0xffffffffffffffff; mov.u32 %r10, 1; mov.u32 %r11, 1"
+              "setp.eq.u32 %p0, %r0, 0; @%p0 st.shared.u64 [%r3 + 37640], 0xffffffffffffffff; @%p0 st.shared.u32 [%r3 + 37648], 0"
+              "mul.wide.u32 %rd7, %r14, %r6; shl.b64 %rd7, %rd7, 2; add.u64 %rd7, %rd0, %rd7"
+              "setp.ne.u32 %p0, %r35, 0; @!%p0 bra L_v3_qslow"
+              "and.b32 %r18, %r2, 7; shl.b32 %r18, %r18, 4; cvt.u64.u32 %rd14, %r18; add.u64 %rd14, %rd7, %rd14"
+              "ld.global.nc.v4.f32 {%f8, %f9, %f10, %f11}, [%rd14]; ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd14 + 128]"
+              "ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd14 + 256]; ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd14 + 384]; bar.sync 0; bra L_v3_qrd"
+              "L_v3_qslow:")
         (emit-cache-q "%rd0" "%r14" "%r6" 32768 "L_v3_cq")
-        (list "mul.wide.u32 %rd7, %r14, %r6; shl.b64 %rd7, %rd7, 2; add.u64 %rd7, %rd0, %rd7; setp.lt.u32 %p0, %r0, 64; @!%p0 bra L_v3_i0"
-              "shl.b32 %r17, %r0, 3; add.u32 %r17, %r3, %r17; st.shared.u64 [%r17 + 36864], 0xffffffffffffffff; shl.b32 %r17, %r0, 2; add.u32 %r17, %r3, %r17; st.shared.u32 [%r17 + 37376], 1"
-              "L_v3_i0:" "setp.eq.u32 %p0, %r0, 0; @%p0 st.shared.u32 [%r3 + 39716], 0; bar.sync 0; mul.wide.u32 %rd14, %r4, %r13; setp.ge.u64 %p0, %rd4, %rd14; mul.wide.u32 %rd9, %r14, %r13; selp.u64 %rd9, %rd9, 0, %p0; cvt.u64.u32 %rd15, %r13; min.u64 %rd15, %rd15, %rd4; cvt.u32.u64 %r34, %rd15; selp.u32 %r34, %r13, %r34, %p0; mov.u32 %r18, %r1"
-              "L_v3_sd:" "setp.ge.u32 %p0, %r18, %r34; @%p0 bra L_v3_sm; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; setp.ne.u32 %p0, %r2, 0; @%p0 bra L_v3_sb"
-              "cvt.u64.u32 %rd14, %r18; add.u64 %rd14, %rd9, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_sb")
-        (emit-v3-vis-cas "%r21" "L_vs")
+        (list "L_v3_qrd:" "mul.wide.u32 %rd14, %r4, %r13; setp.ge.u64 %p0, %rd4, %rd14; mul.wide.u32 %rd9, %r14, %r13; selp.u64 %rd9, %rd9, 0, %p0; cvt.u64.u32 %rd15, %r13; min.u64 %rd15, %rd15, %rd4; cvt.u32.u64 %r34, %rd15; selp.u32 %r34, %r13, %r34, %p0"
+              "setp.ne.u32 %p0, %r35, 0; @!%p0 bra L_v3_sd_s; mov.u32 %r18, 0"
+              "L_v3_sd_f:" "setp.ge.u32 %p0, %r18, %r34; @%p0 bra L_v3_sm; shr.u32 %r19, %r0, 3; add.u32 %r19, %r18, %r19; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; and.b32 %r20, %r2, 7; setp.eq.u32 %p0, %r20, 0; setp.lt.and.u32 %p0, %r19, %r34, %p0; @!%p0 bra L_v3_sbf"
+              "cvt.u64.u32 %rd14, %r19; add.u64 %rd14, %rd9, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_sbf")
+        (emit-v3-vis-cas32 "%r21" "L_vsf")
+        (list "L_v3_sbf:")
+        (emit-v3-team128-score "L_ssf")
+        (list "sub.u32 %r19, %r34, %r18; setp.le.u32 %p0, %r19, 32; @%p0 bra L_v3_x2; add.u32 %r18, %r18, 32; and.b32 %r19, %r18, 255; setp.eq.u32 %p0, %r19, 0; @!%p0 bra L_v3_sd_f")
+        (emit-v3-merge-and-pick "L_mp0f" nil)
+        (list "bra L_v3_sd_f"
+              ;; On large graphs (N >= 1024) when n_seeds < itopk, add 32 deterministic stride-shifted seeds (validate original seed first, widen mod N).
+              "L_v3_x2:" "setp.ge.u32 %p0, %r5, 1024; setp.lt.and.u32 %p0, %r34, %r8, %p0; @!%p0 bra L_v3_sm"
+              "shr.u32 %r19, %r0, 3; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; and.b32 %r20, %r2, 7; setp.eq.u32 %p0, %r20, 0; setp.lt.and.u32 %p0, %r19, %r34, %p0; @!%p0 bra L_v3_x2b"
+              "cvt.u64.u32 %rd14, %r19; add.u64 %rd14, %rd9, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_x2b"
+              "cvt.u64.u32 %rd14, %r21; add.u64 %rd14, %rd14, 100003; cvt.u64.u32 %rd15, %r5; rem.u64 %rd14, %rd14, %rd15; cvt.u32.u64 %r21, %rd14")
+        (emit-v3-vis-cas32 "%r21" "L_vx2")
+        (list "L_v3_x2b:")
+        (emit-v3-team128-score "L_sx2")
+        (list "bra L_v3_sm"
+              "L_v3_sd_s:" "mov.u32 %r18, 0"
+              "L_v3_sd:" "setp.ge.u32 %p0, %r18, %r34; @%p0 bra L_v3_sm; add.u32 %r19, %r18, %r1; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; setp.eq.u32 %p0, %r2, 0; setp.lt.and.u32 %p0, %r19, %r34, %p0; @!%p0 bra L_v3_sb"
+              "cvt.u64.u32 %rd14, %r19; add.u64 %rd14, %rd9, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_sb")
+        (emit-v3-vis-cas32 "%r21" "L_vs")
         (list "L_v3_sb:" "shfl.sync.idx.b32 %r21, %r21, 0, 31, 0xffffffff; shfl.sync.idx.b32 %r22, %r22, 0, 31, 0xffffffff; setp.eq.u32 %p0, %r22, 0; @%p0 bra L_v3_sn")
         (emit-v3-score-append "L_ss")
-        (list "L_v3_sn:" "add.u32 %r18, %r18, 8; bra L_v3_sd" "L_v3_sm:")
-        (emit-v3-pq-merge "L_mp0")
-        (list "mov.u32 %r17, 0" "L_v3_st:" "setp.ge.u32 %p0, %r17, %r12; @%p0 bra L_v3_out; setp.ne.u32 %p0, %r0, 0; @%p0 bra L_v3_fsy; st.shared.u32 [%r3 + 39712], 0; st.shared.u32 [%r3 + 39716], 0; mov.u32 %r18, 0"
-              "L_v3_pf:" "setp.ge.u32 %p0, %r18, %r8; @%p0 bra L_v3_fsy; shl.b32 %r19, %r18, 2; add.u32 %r19, %r3, %r19; ld.shared.u32 %r20, [%r19 + 37376]; setp.ne.u32 %p0, %r20, 0; @%p0 bra L_v3_pfn" "shl.b32 %r20, %r18, 3; add.u32 %r20, %r3, %r20; ld.shared.u64 %rd14, [%r20 + 36864]; mov.b64 {%r21, %r22}, %rd14; setp.eq.u32 %p0, %r21, 0xffffffff; @%p0 bra L_v3_fsy"
-              "st.shared.u32 [%r19 + 37376], 1; st.shared.u32 [%r3 + 37632], %r21; st.shared.u32 [%r3 + 39712], 1; bra L_v3_fsy" "L_v3_pfn:" "add.u32 %r18, %r18, 1; bra L_v3_pf" "L_v3_fsy:" "bar.sync 0; ld.shared.u32 %r18, [%r3 + 39712]; setp.eq.u32 %p0, %r18, 0; @%p0 bra L_v3_out; ld.shared.u32 %r19, [%r3 + 37632]; mul.wide.u32 %rd8, %r19, %r7; shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd2, %rd8; mov.u32 %r18, %r1"
-              "L_v3_nb:" "setp.ge.u32 %p0, %r18, %r7; @%p0 bra L_v3_nm; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; setp.ne.u32 %p0, %r2, 0; @%p0 bra L_v3_nbb" "mul.wide.u32 %rd14, %r18, 4; add.u64 %rd14, %rd8, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_nbb")
-        (emit-v3-vis-cas "%r21" "L_vn")
+        (list "L_v3_sn:" "sub.u32 %r19, %r34, %r18; setp.le.u32 %p0, %r19, 8; @%p0 bra L_v3_sm; add.u32 %r18, %r18, 8; and.b32 %r19, %r18, 255; setp.eq.u32 %p0, %r19, 0; @!%p0 bra L_v3_sd")
+        (emit-v3-merge-and-pick "L_mp0s" nil)
+        (list "bra L_v3_sd" "L_v3_sm:")
+        (emit-v3-merge-and-pick "L_mp0" t)
+        (list "mov.u32 %r17, 0; mov.u32 %r15, 0"
+              "L_v3_st:" "setp.ge.u32 %p0, %r17, %r12; @%p0 bra L_v3_chk2; ld.shared.u32 %r18, [%r3 + 37636]; setp.eq.u32 %p0, %r18, 0; @%p0 bra L_v3_chk2"
+              "ld.shared.u32 %r19, [%r3 + 37632]; mul.wide.u32 %rd8, %r19, %r7; shl.b64 %rd8, %rd8, 2; add.u64 %rd8, %rd2, %rd8"
+              "setp.ne.u32 %p0, %r35, 0; @!%p0 bra L_v3_nb_s; mov.u32 %r18, 0"
+              "L_v3_nb_f:" "setp.ge.u32 %p0, %r18, %r7; @%p0 bra L_v3_nm; shr.u32 %r19, %r0, 3; add.u32 %r19, %r18, %r19; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; and.b32 %r20, %r2, 7; setp.eq.u32 %p0, %r20, 0; setp.lt.and.u32 %p0, %r19, %r7, %p0; @!%p0 bra L_v3_nbf"
+              "mul.wide.u32 %rd14, %r19, 4; add.u64 %rd14, %rd8, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_nbf")
+        (emit-v3-vis-cas32 "%r21" "L_vnf")
+        (list "L_v3_nbf:")
+        (emit-v3-team128-score "L_nsf")
+        (list "sub.u32 %r19, %r7, %r18; setp.le.u32 %p0, %r19, 32; @%p0 bra L_v3_nm; add.u32 %r18, %r18, 32; and.b32 %r19, %r18, 255; setp.eq.u32 %p0, %r19, 0; @!%p0 bra L_v3_nb_f")
+        (emit-v3-merge-and-pick "L_mp1f" nil)
+        (list "bra L_v3_nb_f"
+              "L_v3_nb_s:" "mov.u32 %r18, 0"
+              "L_v3_nb:" "setp.ge.u32 %p0, %r18, %r7; @%p0 bra L_v3_nm; add.u32 %r19, %r18, %r1; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; setp.eq.u32 %p0, %r2, 0; setp.lt.and.u32 %p0, %r19, %r7, %p0; @!%p0 bra L_v3_nbb"
+              "mul.wide.u32 %rd14, %r19, 4; add.u64 %rd14, %rd8, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_nbb")
+        (emit-v3-vis-cas32 "%r21" "L_vn")
         (list "L_v3_nbb:" "shfl.sync.idx.b32 %r21, %r21, 0, 31, 0xffffffff; shfl.sync.idx.b32 %r22, %r22, 0, 31, 0xffffffff; setp.eq.u32 %p0, %r22, 0; @%p0 bra L_v3_nbn")
         (emit-v3-score-append "L_ns")
-        (list "L_v3_nbn:" "add.u32 %r18, %r18, 8; bra L_v3_nb" "L_v3_nm:")
-        (emit-v3-pq-merge "L_mp1")
+        (list "L_v3_nbn:" "sub.u32 %r19, %r7, %r18; setp.le.u32 %p0, %r19, 8; @%p0 bra L_v3_nm; add.u32 %r18, %r18, 8; and.b32 %r19, %r18, 255; setp.eq.u32 %p0, %r19, 0; @!%p0 bra L_v3_nb")
+        (emit-v3-merge-and-pick "L_mp1s" nil)
+        (list "bra L_v3_nb" "L_v3_nm:")
+        (emit-v3-merge-and-pick "L_mp1" t)
         (list "add.u32 %r17, %r17, 1; bra L_v3_st"
-              "L_v3_out:" "setp.lt.u32 %p0, %r0, %r9; @!%p0 bra L_v3_qb; setp.lt.u32 %p1, %r0, %r8; @!%p1 bra L_v3_on; shl.b32 %r17, %r0, 3; add.u32 %r17, %r3, %r17; ld.shared.u64 %rd13, [%r17 + 36864]; bra L_v3_ou" "L_v3_on:" "mov.u64 %rd13, 0xffffffffffffffff" "L_v3_ou:")
+              ;; On large D=128 graphs (N >= 1024), run a 2nd independent descent sharing sm_vis and merge all min(K, itopk) <= 64 candidates.
+              "L_v3_chk2:" "setp.ge.u32 %p0, %r5, 1024; setp.eq.and.u32 %p0, %r15, 0, %p0; setp.ne.and.u32 %p0, %r35, 0, %p0; @!%p0 bra L_v3_mrg2; mov.u32 %r15, 1"
+              "setp.eq.u32 %p0, %r1, 0; shl.b32 %r28, %r2, 3; add.u32 %r28, %r3, %r28; @%p0 st.shared.u64 [%r28 + 39728], %rd10; @%p0 st.shared.u64 [%r28 + 39984], %rd11"
+              "mov.u64 %rd10, 0xffffffffffffffff; mov.u64 %rd11, 0xffffffffffffffff; mov.u64 %rd12, 0xffffffffffffffff; mov.u32 %r10, 1; mov.u32 %r11, 1"
+              "setp.eq.u32 %p0, %r0, 0; @%p0 st.shared.u64 [%r3 + 37640], 0xffffffffffffffff; @%p0 st.shared.u32 [%r3 + 37648], 0; bar.sync 0"
+              "shr.u32 %r19, %r0, 3; mov.u32 %r21, 0xffffffff; mov.u32 %r22, 0; and.b32 %r20, %r2, 7; setp.eq.u32 %p0, %r20, 0; setp.lt.and.u32 %p0, %r19, %r34, %p0; @!%p0 bra L_v3_rsb"
+              "cvt.u64.u32 %rd14, %r19; add.u64 %rd14, %rd9, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd14, %rd3, %rd14; ld.global.nc.u32 %r21, [%rd14]; setp.lt.u32 %p0, %r21, %r5; @!%p0 bra L_v3_rsb"
+              "cvt.u64.u32 %rd14, %r21; add.u64 %rd14, %rd14, 500009; cvt.u64.u32 %rd15, %r5; rem.u64 %rd14, %rd14, %rd15; cvt.u32.u64 %r21, %rd14")
+        (emit-v3-vis-cas32 "%r21" "L_vrs")
+        (list "L_v3_rsb:")
+        (emit-v3-team128-score "L_srs")
+        (emit-v3-merge-and-pick "L_mprs" t)
+        (list "mov.u32 %r17, 0; bra L_v3_st"
+              "L_v3_mrg2:" "setp.eq.u32 %p0, %r15, 0; @%p0 bra L_v3_out; setp.ne.u32 %p0, %r1, 0; @%p0 bra L_v3_out; min.u32 %r26, %r8, %r9; mov.u32 %r27, 0"
+              "L_v3_m2l:" "setp.ge.u32 %p0, %r27, %r26; @%p0 bra L_v3_out; shl.b32 %r28, %r27, 3; add.u32 %r28, %r3, %r28; ld.shared.u64 %rd13, [%r28 + 39728]")
+        (emit-warp-ins "L_v3_m2d" nil t nil)
+        (list "add.u32 %r27, %r27, 1; bra L_v3_m2l"
+              "L_v3_out:" "setp.ne.u32 %p0, %r1, 0; @%p0 bra L_v3_qb; mul.wide.u32 %rd16, %r14, %r9; setp.lt.u32 %p0, %r2, %r9; @!%p0 bra L_v3_ohi; setp.lt.u32 %p1, %r2, %r8; selp.b64 %rd13, %rd10, 0xffffffffffffffff, %p1")
         (emit-unpack32 "%f0" "%r20" "%rd13" "%p9" "%r28" "%r29" "%r30" "%p1")
-        (list "mul.wide.u32 %rd14, %r14, %r9; cvt.u64.u32 %rd15, %r0; add.u64 %rd14, %rd14, %rd15; shl.b64 %rd14, %rd14, 2; add.u64 %rd15, %rd5, %rd14; st.global.f32 [%rd15], %f0; add.u64 %rd15, %rd6, %rd14; st.global.u32 [%rd15], %r20"
-              "L_v3_qb:" "bar.sync 0; add.u32 %r15, %r15, 1; setp.ne.u32 %p0, %r15, 0; @%p0 bra L_v3_nq; mov.u32 %r17, %r0" "L_v3_zw:" "setp.ge.u32 %p0, %r17, 4096; @%p0 bra L_v3_zwd; shl.b32 %r18, %r17, 3; add.u32 %r18, %r3, %r18; st.shared.u64 [%r18], 0; add.u32 %r17, %r17, 256; bra L_v3_zw" "L_v3_zwd:" "bar.sync 0; mov.u32 %r15, 1" "L_v3_nq:" "add.u32 %r14, %r14, %r16; bra L_v3_q")))))
+        (list "cvt.u64.u32 %rd14, %r2; add.u64 %rd14, %rd16, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd15, %rd5, %rd14; st.global.f32 [%rd15], %f0; add.u64 %rd15, %rd6, %rd14; st.global.u32 [%rd15], %r20"
+              "L_v3_ohi:" "add.u32 %r21, %r2, 32; setp.lt.u32 %p0, %r21, %r9; @!%p0 bra L_v3_qb; setp.lt.u32 %p1, %r21, %r8; selp.b64 %rd13, %rd11, 0xffffffffffffffff, %p1")
+        (emit-unpack32 "%f0" "%r20" "%rd13" "%p9" "%r28" "%r29" "%r30" "%p1")
+        (list "cvt.u64.u32 %rd14, %r21; add.u64 %rd14, %rd16, %rd14; shl.b64 %rd14, %rd14, 2; add.u64 %rd15, %rd5, %rd14; st.global.f32 [%rd15], %f0; add.u64 %rd15, %rd6, %rd14; st.global.u32 [%rd15], %r20"
+              "L_v3_qb:" "bar.sync 0; add.u32 %r14, %r14, %r16; bra L_v3_q")))))

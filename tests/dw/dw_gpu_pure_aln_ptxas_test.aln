@@ -98,6 +98,7 @@
     (cons "dw_ptx_v2a_adc_lut" (rvec/dw-ptx-v2a-adc-lut arch))
     (cons "dw_ptx_v2a_scan_topk" (rvec/dw-ptx-v2a-scan-topk arch))
     (cons "dw_ptx_v2b_opq_scan_topk" (rvec/dw-ptx-v2b-opq-scan-topk arch))
+    (cons "dw_ptx_v2_merge_topk" (rvec/dw-ptx-v2-merge-topk arch))
     (cons "dw_ptx_v3a_cagra_search" (rvec/dw-ptx-v3a-cagra-search arch))))
 
 ;; Counts `.entry` declarations across non-comment lines in an emitted PTX module.
