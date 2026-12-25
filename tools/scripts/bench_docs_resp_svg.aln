@@ -164,10 +164,11 @@
     (if (f64-le (resp-est-w txt fs bold) max-w)
       (list txt)
       (let* ((mdot-sep (cat " " (u-mdot) " "))
-             (mpos (resp-best-split-loop txt mdot-sep (len mdot-sep) 0 fs bold -1 0.0)))
+             (sep (if (and (s/contains txt " faster, ") (not (s/contains txt mdot-sep))) ", " mdot-sep))
+             (mpos (resp-best-split-loop txt sep (len sep) 0 fs bold -1 0.0)))
         (if (fx>= mpos 0)
           (let* ((l1 (s/trim (sub txt 0 mpos)))
-                 (l2 (s/trim (sub txt (fx+ mpos (len mdot-sep)) (len txt)))))
+                 (l2 (s/trim (sub txt (fx+ mpos (len sep)) (len txt)))))
             (if (and (f64-le (resp-est-w l1 fs bold) max-w)
                      (f64-le (resp-est-w l2 fs bold) max-w))
               (list l1 l2)
@@ -832,7 +833,7 @@
            (losses (at res 2))
            (ties (at res 3))
            (win-pairs (at res 4))
-           (mdot-sep (cat " " (u-mdot) " "))
+           (sep ", ")
            (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
            (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
            (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
@@ -840,18 +841,18 @@
         ((fx= total 0) nil)
         ((and (fx> wins 0) (fx= losses 0))
          (let ((win-seg (cat (str wins) " of " (str total) " B=8 wins" tie-tag)))
-           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" sep win-seg) win-seg))))
         ((fx> wins 0)
          (cond
            ((fx> losses wins)
             (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
-                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+                           sep "Alien " (str wins) " of " (str total) rtag)))
            ((fx> wins losses)
             (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
-                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))
            (t
             (cons nil (cat "Alien " (str wins) " of " (str total) rtag
-                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
+                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
         ((and (fx= losses 0) (fx> ties 0))
          (cons nil (cat "Parity on " (str ties) " of " (str total) " B=8 cells")))
         (t
@@ -958,7 +959,7 @@
            (losses (at res 2))
            (ties (at res 3))
            (win-pairs (at res 4))
-           (mdot-sep (cat " " (u-mdot) " "))
+           (sep ", ")
            (rstr (if (null win-pairs) "" (ml-fmt-ratio-range-2 (ml-pairs-ratios win-pairs))))
            (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
            (tie-tag (if (fx> ties 0) (cat " (" (str ties) (if (fx= ties 1) " tie)" " ties)")) "")))
@@ -966,18 +967,18 @@
         ((fx= total 0) nil)
         ((and (fx> wins 0) (fx= losses 0))
          (let ((win-seg (cat (str wins) " of " (str total) (if (fx= total 1) " win" " wins") tie-tag)))
-           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" mdot-sep win-seg) win-seg))))
+           (cons t (if (fx> (len rstr) 0) (cat rstr " faster" sep win-seg) win-seg))))
         ((fx> wins 0)
          (cond
            ((fx> losses wins)
             (cons nil (cat "PyTorch faster on " (str losses) " of " (str total) tie-tag
-                           mdot-sep "Alien " (str wins) " of " (str total) rtag)))
+                           sep "Alien " (str wins) " of " (str total) rtag)))
            ((fx> wins losses)
             (cons nil (cat "Alien faster on " (str wins) " of " (str total) rtag
-                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))
+                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))
            (t
             (cons nil (cat "Alien " (str wins) " of " (str total) rtag
-                           mdot-sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
+                           sep "PyTorch " (str losses) " of " (str total) tie-tag)))))
         ((and (fx= losses 0) (fx> ties 0))
          (cons nil (cat "Parity on " (str ties) " of " (str total)
                         (if (fx= total 1) " workload" " workloads"))))

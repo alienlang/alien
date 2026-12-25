@@ -415,21 +415,23 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
     **85.13 / 86.53** vs `107.26 / 103.76 ns`, v4 4-slot BLE **221.74** vs `299.84 / 241.74 ns`, and
     `AOSWL1 v2` **38.73** vs `38.97 / 54.67 ns`, plus a **47.6 KiB** gz9 zero-import Wasm32 lab and
     **203 public / 238 total** Lean 4.36.0 proofs.
-  - AlienNet v3 ([`bench/os_net/results.json`](../bench/os_net/results.json), fail-closed 3-round median
-    pinned runs): **10.02M / 10.09M seg/s** (**11,744.7 MiB/s**) userspace IPv4/TCP ring on pre-accepted
-    `WireRing` slot with live authority refresh, **51.47M msg/s** (**59,879.8 MiB/s**, **1.10x** C11
-    `46.85M`, **1.12x** Rust `45.85M`, **#1**) 1,220 B and **94.81M msg/s** 64 B (**1.42x** Rust `66.87M`,
-    `0.98x` vs C11 `96.91M`, about `0.91x` with the C11 step inlined,
-    `Active WIP (optimization in progress)`) in-broker loopback (`20,000` ops =
-    2,000 x 10 batched), **1.37M ops/s** HTTP/1.1 12-header codec (**11.37x** faster than Go `net/http`,
-    **#1**), **3.92M ops/s** HTTP/1.1 zero-alloc response span parse (**1.33x** faster than C11 `llhttp`,
-    **#1**), **394.3k ops/s** (**6,160.9 MiB/s**) matched HTTP/2 HPACK Huffman + 16K (**1.36x** faster than
-    C11 `nghttp2`, **#1**), **13,938.7 MiB/s** 16 KiB TLS 1.3 record seal (**1.59x** faster than OpenSSL
-    3.5.10 BIO, **#1**), **7,067.2 MiB/s** 16 KiB TLS 1.3 record seal + open (**1.58x** faster than OpenSSL
-    3.5.10 BIO, **#1**), **2.07M ops/s** (**2,365.6 MiB/s**) live QUIC v1 1-RTT 1,200 B (**1.12x** faster
-    than OpenSSL 3.5.10 EVP with exact-token full-packet SHA-256 parity PASS, **#1**), plus **136.5-144.1
-    KiB** gz `T3-Wasm` + JS bridge bundles (`T2-quic-h3` `5.53 MiB`); standalone HTTP/3 + static non-Huffman
-    QPACK `705.0k ops/s` (`11,015.2 MiB/s`, unranked vs `ls-qpack` Huffman+history `399.2k`).
+  - AlienNet v3 ([`bench/os_net/results.json`](../bench/os_net/results.json), fail-closed 3-round median pinned runs; 12 optional rivals including `lwIP`, `smoltcp`, `mbedTLS`, and `rustls` unavailable on capture host):
+    - Userspace IPv4/TCP ring on pre-accepted `WireRing` slot with live authority refresh: **10.02M / 10.09M seg/s** (`64 / 1,220 B`, **11,744.7 MiB/s** at 1,220 B; optional `lwIP` and `smoltcp` unavailable).
+    - In-broker loopback 1,220 B (`20,000` ops = 2,000 x 10 batched): **51.47M msg/s** (**59,879.8 MiB/s**, **#1**):
+      - **1.10x** vs C11 `-O3` (`46.85M msg/s`).
+      - **1.12x** vs Rust `-O3` (`45.85M msg/s`).
+    - In-broker loopback 64 B: **94.81M msg/s**:
+      - **1.42x** vs Rust `-O3` (`66.87M msg/s`).
+      - `0.98x` vs out-of-line C11 `-O3` (`96.91M msg/s`; about `0.91x` with the C11 step inlined, `Active WIP (optimization in progress)`).
+    - Matched HTTP/1.1 12-header codec: **1.37M ops/s** (**11.37x** faster than Go `net/http`, **#1**).
+    - Matched HTTP/1.1 zero-alloc response span parse: **3.92M ops/s** (**1.33x** faster than C11 `llhttp`, **#1**).
+    - Matched HTTP/2 HPACK Huffman and 16 KiB DATA: **394.3k ops/s** (`1.36x` nghttp2). A later toolchain check typically measured `1.25x`. Both predate the single-pass Huffman encoder.
+    - Standalone HTTP/3 + static non-Huffman QPACK: `705.0k ops/s` (`11,015.2 MiB/s`, unranked vs `ls-qpack` Huffman+history `399.2k`).
+    - Matched 16 KiB TLS 1.3 record seal-only: **13,938.7 MiB/s** (**1.59x** faster than OpenSSL `3.5.10` BIO, **#1**).
+    - Matched 16 KiB TLS 1.3 record seal + open: **7,067.2 MiB/s** (**1.58x** faster than OpenSSL `3.5.10` BIO, **#1**).
+    - Matched live QUIC v1 1-RTT 1,200 B: **2.07M ops/s** (**2,365.6 MiB/s**, **1.12x** faster than OpenSSL `3.5.10` EVP with exact-token full-packet SHA-256 parity PASS, **#1**).
+    - `T3-Wasm` + JS bridge bundles: **136.5-144.1 KiB** gzipped (`139,807-147,577 B`).
+    - `T2-quic-h3` native binary: **5.53 MiB** stripped (`5,800,824 B`).
   - Desktop (Native x86-64 **#1** vs matched-source C11 `-O3` on full-frame compose p50/p99 and 1-row L1
     strip p50-only; pinned idle physical core; Wasm32 reports 500-op batch-mean p50 alongside V8 JS per-op
     p50): 100% full-frame composition **88.78 us** native p50 (`103.36 us` p99; **1.48x** faster p50 and
@@ -1197,7 +1199,7 @@ The aggregate uses each suite's selected metric. It does not always compare the 
   - **Resolved (AlienNet v3 HTTP/1.1 span parse, HTTP/2 HPACK Huffman, TLS 1.3 16K seal / seal + open, QUIC
     v1 1-RTT, 1,220 B loopback & 9/9 `#1` AlienNet broker/S2 suite):** Flipped HTTP/1.1 span parse to **#1**
     (**3.92M ops/s**, **1.33x** `llhttp`), HTTP/2 HPACK Huffman + 16 KiB DATA to **#1** (**394.3k ops/s** /
-    **6,160.9 MiB/s**, **1.36x** `nghttp2`), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,938.7
+    **6,160.9 MiB/s**, **1.36x** `nghttp2`; typically `1.25x` in a later check, both before the single-pass Huffman refactor), TLS 1.3 16 KiB record seal / seal + open to **#1** (**13,938.7
     / 7,067.2 MiB/s**, **1.59x / 1.58x** OpenSSL 3.5.10 BIO), QUIC v1 1-RTT 1,200 B to **#1** (**2.07M
     ops/s** / **2,365.6 MiB/s**, **1.12x** OpenSSL 3.5.10 EVP with exact SHA-256 parity), 1,220 B in-broker
     loopback to **#1** (**51.47M msg/s** / **59,879.8 MiB/s** vs C11 `46.85M` [**1.10x**] and Rust `45.85M`
@@ -1257,7 +1259,9 @@ The aggregate uses each suite's selected metric. It does not always compare the 
     - Hopper `sm_90a` remaining **Active WIP (optimization in progress)** cells:
       - [`bench/ml/results_msl_2xh100_sm90a_oss.json`](../bench/ml/results_msl_2xh100_sm90a_oss.json): `0.898x-0.967x` FA3/grouped-GEMM/RMSNorm trailing cells.
       - Core Hopper inference kernels: [`results_h100_fp8_quant_fused.json`](../bench/ml/results_h100_fp8_quant_fused.json) (`quant_rowwise_16384x1024` `0.966x` / `dequant_tensor_4096x4096` `0.985x` vs `torch.compile`), WGMMA `4096^3`/`8192x4096x4096` (`0.851x-0.907x`) and `4096x4096x11008` mm-only (`0.975x`) vs cuBLASLt/`torch.compile`, plus `0.971x-0.987x` trailing cells in `fused_swiglu`/`kv_quant_decode`/`m41_flash_decode`.
-      - [Hopper framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a synthetic fixed-KV forward pass, not live serving. Alien wins all 45 against native PyTorch CUDA Graphs. Against the strongest alternatives, nine ties and 12 losses remain Active WIP.
+      - [Hopper framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a synthetic shared-layer fixed-KV forward pass, not live serving.
+        - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
+        - Strongest compiled or alternative baseline: 28 wins, six ties and 11 losses. All 17 non-wins remain Active WIP under this suite's rule.
     - 4xA100 `http_c32_saturated` ITL p99 (`107.66` vs SGLang `77.79 ms` `0.72x` on 70B; `109.88` vs `75.35 ms` `0.69x` on 235B) trades higher ITL p99 for `25.5x`/`14.9x` better `req_max_itl_p50` and `63x`/`36x` lower p99.9.
   - **Resolved (A100 Split-K Flash-Decoding, [`results_a100_m41_flash_decode.json`](../bench/ml/results/results_a100_m41_flash_decode.json)):**
     - **1.01x-1.88x** faster than PyTorch 2.8 FA2 SDPA CUDA Graph (**1.04x-3.70x** Eager, up to **1,515.8 GB/s** HBM2e) across all **8/8** matched dense shapes, plus **1.05x-1.44x** CG (**1.08x-2.83x** Eager) across all **3/3** paged-KV (`page_size=16`) shapes (`0` PyTorch wins).

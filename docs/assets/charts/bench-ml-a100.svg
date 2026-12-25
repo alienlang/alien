@@ -52,7 +52,7 @@
   <rect x="36.0" y="323.0" width="149.7" height="6.0" rx="2.2" fill="#0f766e"/>
   <rect x="36.0" y="330.5" width="191.7" height="6.0" rx="2.2" fill="#d97706"/>
   <rect x="36.0" y="356.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="213.0" y="370.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.13x–1.37x faster · 36/36 decode wins (0 PT wins)</text>
+  <text x="213.0" y="370.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.13x-1.37x faster, 36/36 decode wins (0 PT wins)</text>
   <rect x="416.0" y="86.0" width="382.0" height="300.0" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="430.0" y="108.0" font-size="12.5" font-weight="700" fill="#1f2328">Prefill Latency, S=512 (ms)</text>
   <text x="430.0" y="123.0" font-size="10" fill="#57606a">Linear scale · W4A16 on own scale · Lower is better</text>
@@ -95,6 +95,6 @@
   <rect x="430.0" y="325.5" width="82.0" height="5.5" rx="2.2" fill="#0f766e"/>
   <rect x="430.0" y="332.5" width="354.0" height="5.5" rx="2.2" fill="#d97706"/>
   <rect x="430.0" y="356.0" width="354.0" height="21" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="607.0" y="370.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.07x–4.32x faster · 24/24 prefill wins</text>
+  <text x="607.0" y="370.0" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">1.07x-4.32x faster, 24/24 prefill wins</text>
   <text x="22" y="406.0" font-size="9.4" fill="#6e7781">Source: bench/ml/results/results_a100_infer.json (31e03f14) · NVIDIA A100-SXM4-80GB · 60-cell Llama-3 sweep (BF16, W8A16, W4A16, F32) · TF32 disabled</text>
 </svg>

@@ -593,7 +593,7 @@
                         (if (mapp e) (valid-nonneg-int (jget-raw e "loc")) nil)))
                     (list "alien" "c" "rust" "go" "node" "erlang" "python")))
            (loc-range (if (>= (length vlocs) 2)
-                        (cat (fmt-int-compact (s/min-i64 vlocs)) (u-ndash)
+                        (cat (fmt-int-compact (s/min-i64 vlocs)) "-"
                              (fmt-int-compact (s/max-i64 vlocs)) " LOC")
                         "Mini-Alien core"))
            (py-ldd (get-compile-ldd results "python" "CPython"))
@@ -611,17 +611,17 @@
            (h (f64->int (f64-ceil (f64+ footer-y 14.0))))
            (title "Compile Time (ms)")
            (desc "Horizontal bar chart of compilation time across all 7 languages (lower is better).")
-           (base-sub (cat "Lower is better " (u-mdot) " Mini-Alien core (" loc-range
-                          ") " (u-mdot) " All 7 languages " (u-mdot) " Alien emits static 0-libc ELF64"))
+           (base-sub (cat "Lower is better / Mini-Alien core (" loc-range
+                          ") / All 7 languages / Alien emits static 0-libc ELF64"))
            (sub-txt (if (null verbal-names)
                       base-sub
                       (let ((vnames (vis-join-names verbal-names))
                             (vcnt (length verbal-names)))
                         (vis-pick-fitting
-                          (list (cat "Lower is better " (u-mdot) " Mini-Alien core (" loc-range ") " (u-mdot) " "
+                          (list (cat "Lower is better / Mini-Alien core (" loc-range ") / "
                                      vnames " as text (gap too large)")
-                                (cat "Lower is better " (u-mdot) " " vnames " as text (gap too large)")
-                                (cat "Lower is better " (u-mdot) " " (str vcnt)
+                                (cat "Lower is better / " vnames " as text (gap too large)")
+                                (cat "Lower is better / " (str vcnt)
                                      (if (= vcnt 1) " row" " rows") " as text (gap too large)"))
                           11.5 776.0))))
            (sub-xml (xesc sub-txt))
