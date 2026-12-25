@@ -1212,6 +1212,23 @@
             (bits->f64 (u64-or (f64->bits r#) sgn#))))
          (t (tanh-k xv#)))))
 
+  ;; Inline zero-FMA binary32 GELU fast path over (-5.65685, 5.65685) (exhaustively proven 0-ULP vs gelu-exact-k).
+  (defmacro gelu-f32-inline (x)
+    `(let ((x# ,x))
+       (if (f64< (f64* x# x#) 32.0)
+         (cond
+           ((f64< x# -0.7071067811865476)
+            (let ((t# (f64* (f64- 0.0 x#) 0.7071067811865476)))
+              (f64* (f64* 0.5 x#) (f64* (erfcx-mid-expr t#) (exp-fast (f64- 0.0 (f64* t# t#)) none)))))
+           ((f64< x# 1.1932426942052126)
+            (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-small (f64* x# 0.7071067811865476)))))
+           ((f64< x# 1.7677669529663689)
+            (f64* (f64* 0.5 x#) (f64+ 1.0 (erf-one-expr (f64* x# 0.7071067811865476)))))
+           (t
+            (let ((v# (f64* x# 0.7071067811865476)))
+              (f64* (f64* 0.5 x#) (f64+ 1.0 (f64- 1.0 (f64* (erfcx-mid-expr v#) (exp-fast (f64- 0.0 (f64* v# v#)) none))))))))
+         (gelu-exact-k x#))))
+
   ;; 2x-unrolled inline SiLU over flat f32-vec src[0..n) directly into dst (zero FMA, 0-ULP exact).
   (def- silu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
@@ -1289,15 +1306,10 @@
   (def- gelu-f32v-loop ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (cond
       ((fx<= (fx+ i 2) n)
-       (let* ((x0 (f32-vec-ref src i)) (x1 (f32-vec-ref src (fx+ i 1)))
-              (y0 (if (and (f64> x0 -0.7071067811865476) (f64< x0 1.19))
-                    (f64* (f64* 0.5 x0) (f64+ 1.0 (erf-small (f64* x0 0.7071067811865476))))
-                    (gelu-exact-k x0)))
-              (y1 (if (and (f64> x1 -0.7071067811865476) (f64< x1 1.19))
-                    (f64* (f64* 0.5 x1) (f64+ 1.0 (erf-small (f64* x1 0.7071067811865476))))
-                    (gelu-exact-k x1))))
+       (let* ((y0 (gelu-f32-inline (f32-vec-ref src i)))
+              (y1 (gelu-f32-inline (f32-vec-ref src (fx+ i 1)))))
          (gelu-f32v-loop src (fx+ i 2) n (f32-vec-set (f32-vec-set dst i y0) (fx+ i 1) y1))))
-      ((fx< i n) (gelu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (gelu-exact-k (f32-vec-ref src i)))))
+      ((fx< i n) (gelu-f32v-loop src (fx+ i 1) n (f32-vec-set dst i (gelu-f32-inline (f32-vec-ref src i)))))
       (t dst)))
   (def- trig-f32v-loop ((src f32-vec) (shift i64) (i i64) (n i64) (dst !f32-vec)) -> f32-vec
     (if (fx>= i n) dst (trig-f32v-loop src shift (fx+ i 1) n (f32-vec-set dst i (trig-k (f32-vec-ref src i) shift)))))

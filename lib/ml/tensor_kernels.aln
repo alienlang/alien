@@ -1343,12 +1343,21 @@
                                         (f32-vec-make n-out 0.0))))
             (if round-f32 out (buf->pvec-loop out 0 n-out (empty-pv ""))))))))
 
-  ;; Finds the NaN-propagating maximum over one row of flat f32-vec xv (ascending BCE loop, borrowed ref).
+  ;; Branch-minimized NaN-propagating max of two f64s (1 compare on hot v > mx path, exact NaN payload order).
+  (defmacro f64-max-nan (mx v)
+    `(let ((mx# ,mx) (v# ,v)) (if (f64> v# mx#) v# (if (f64= v# v#) mx# (if (f64= mx# mx#) v# mx#)))))
+
+  ;; 4x-unrolled NaN-propagating maximum over flat f32-vec xv[base+j..base+d) (exact left-to-right NaN order).
   (def- sm-row-max-f32v ((xv &f32-vec) (base i64) (j i64) (d i64) (mx f64)) -> f64
-    (if (fx>= j d) mx
-      (let ((v (f32-vec-ref xv (fx+ base j))))
-        (sm-row-max-f32v xv base (fx+ j 1) d
-                         (cond ((not (f64= mx mx)) mx) ((not (f64= v v)) v) ((f64> v mx) v) (t mx))))))
+    (cond
+      ((fx<= (fx+ j 4) d)
+       (let* ((o (fx+ base j))
+              (m0 (f64-max-nan mx (f32-vec-ref xv o)))
+              (m1 (f64-max-nan m0 (f32-vec-ref xv (fx+ o 1))))
+              (m2 (f64-max-nan m1 (f32-vec-ref xv (fx+ o 2)))))
+         (sm-row-max-f32v xv base (fx+ j 4) d (f64-max-nan m2 (f32-vec-ref xv (fx+ o 3))))))
+      ((fx< j d) (sm-row-max-f32v xv base (fx+ j 1) d (f64-max-nan mx (f32-vec-ref xv (fx+ base j)))))
+      (t mx)))
 
   ;; Evaluates fused f32 last-axis softmax across rows r..m-1 directly into !f32-vec dst (hoisted exp-tab, 0 ULP diff).
   (def- sm-rows-f32v ((xv f32-vec) (r i64) (m i64) (d i64) (dst !f32-vec)) -> f32-vec
@@ -1358,27 +1367,34 @@
              ((dst1 !f32-vec) (mp/softmax-row-f32v xv base mx d dst)))
         (sm-rows-f32v xv (fx+ r 1) m d dst1))))
 
-  ;; Computes 4 Q.K dot products for p in [q-off..end) with 6 int + 4 f64 register args (zero TLS boxing, 4-wide AVX2 lv3).
+  ;; Computes 4 Q.K dot products for p in [q-off..end) and writes scaled f32 scores directly into sc[j..j+3] (lv3 AVX2, zero boxing).
   (def- sdpa-dot4-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d i64)
-                        (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> (values f64 f64 f64 f64)
+                        (s0 f64) (s1 f64) (s2 f64) (s3 f64)
+                        (scale32 f64) (j i64) (sc !f32-vec)) -> !f32-vec
     (if (fx>= p end)
-      (values s0 s1 s2 s3)
+      (f32-vec-set
+        (f32-vec-set
+          (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))
+          (fx+ j 2) (f64* (f32-round s2) scale32))
+        (fx+ j 3) (f64* (f32-round s3) scale32))
       (let* ((q0 (f32-vec-ref qv p)) (k0 (fx+ p d0)) (k1 (fx+ k0 d)) (k2 (fx+ k1 d)))
         (sdpa-dot4-f32v qv kv (fx+ p 1) end d0 d
                         (f64+ s0 (f64* q0 (f32-vec-ref kv k0)))
                         (f64+ s1 (f64* q0 (f32-vec-ref kv k1)))
                         (f64+ s2 (f64* q0 (f32-vec-ref kv k2)))
-                        (f64+ s3 (f64* q0 (f32-vec-ref kv (fx+ k2 d))))))))
+                        (f64+ s3 (f64* q0 (f32-vec-ref kv (fx+ k2 d))))
+                        scale32 j sc))))
 
-  ;; Computes 2 Q.K dot products for p in [q-off..end) returning unboxed (values s0 s1) (4-wide AVX2 lv3, zero fallbacks).
+  ;; Computes 2 Q.K dot products for p in [q-off..end) and writes scaled f32 scores directly into sc[j..j+1] (lv3 AVX2, zero boxing).
   (def- sdpa-dot2-f32v ((qv f32-vec) (kv f32-vec) (p i64) (end i64) (d0 i64) (d1 i64)
-                        (s0 f64) (s1 f64)) -> (values f64 f64)
+                        (s0 f64) (s1 f64) (scale32 f64) (j i64) (sc !f32-vec)) -> !f32-vec
     (if (fx>= p end)
-      (values s0 s1)
+      (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))
       (let ((q0 (f32-vec-ref qv p)))
         (sdpa-dot2-f32v qv kv (fx+ p 1) end d0 d1
                         (f64+ s0 (f64* q0 (f32-vec-ref kv (fx+ p d0))))
-                        (f64+ s1 (f64* q0 (f32-vec-ref kv (fx+ p d1))))))))
+                        (f64+ s1 (f64* q0 (f32-vec-ref kv (fx+ p d1))))
+                        scale32 j sc))))
 
   ;; Computes 1 Q.K dot product directly from f32-vecs in exact left-to-right f64 order.
   (def- sdpa-dot1-f32v ((qv f32-vec) (kv f32-vec) (q-off i64) (k-off i64) (p i64) (d i64) (acc f64)) -> f64
@@ -1386,26 +1402,17 @@
       (sdpa-dot1-f32v qv kv q-off k-off (fx+ p 1) d
                       (f64+ acc (f64* (f32-vec-ref qv (fx+ q-off p)) (f32-vec-ref kv (fx+ k-off p)))))))
 
-  ;; Computes scaled f32 scores sc[0..lim) for one SDPA query row (4-key lv3 AVX2 dot, zero alloc).
+  ;; Computes scaled f32 scores sc[0..lim) for one SDPA query row (unboxed 4-key lv3 AVX2 dot, zero alloc).
   (def- sdpa-scores-row ((qv f32-vec) (kv f32-vec) (q-off i64) (k-base i64) (j i64) (lim i64)
                          (d i64) (scale32 f64) (sc !f32-vec)) -> !f32-vec
     (cond
       ((fx<= (fx+ j 4) lim)
-       (let ((d0 (fx- (fx+ k-base (fx* j d)) q-off)))
-         (bind (s0 s1 s2 s3) (sdpa-dot4-f32v qv kv q-off (fx+ q-off d) d0 d 0.0 0.0 0.0 0.0)
-           (let (((sc4 !f32-vec)
-                  (f32-vec-set
-                    (f32-vec-set
-                      (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))
-                      (fx+ j 2) (f64* (f32-round s2) scale32))
-                    (fx+ j 3) (f64* (f32-round s3) scale32))))
-             (sdpa-scores-row qv kv q-off k-base (fx+ j 4) lim d scale32 sc4)))))
+       (sdpa-scores-row qv kv q-off k-base (fx+ j 4) lim d scale32
+         (sdpa-dot4-f32v qv kv q-off (fx+ q-off d) (fx- (fx+ k-base (fx* j d)) q-off) d 0.0 0.0 0.0 0.0 scale32 j sc)))
       ((fx<= (fx+ j 2) lim)
-       (let* ((k0 (fx+ k-base (fx* j d))) (d0 (fx- k0 q-off)))
-         (bind (s0 s1) (sdpa-dot2-f32v qv kv q-off (fx+ q-off d) d0 (fx+ d0 d) 0.0 0.0)
-           (let (((sc2 !f32-vec)
-                  (f32-vec-set (f32-vec-set sc j (f64* (f32-round s0) scale32)) (fx+ j 1) (f64* (f32-round s1) scale32))))
-             (sdpa-scores-row qv kv q-off k-base (fx+ j 2) lim d scale32 sc2)))))
+       (let ((d0 (fx- (fx+ k-base (fx* j d)) q-off)))
+         (sdpa-scores-row qv kv q-off k-base (fx+ j 2) lim d scale32
+           (sdpa-dot2-f32v qv kv q-off (fx+ q-off d) d0 (fx+ d0 d) 0.0 0.0 scale32 j sc))))
       ((fx< j lim)
        (let ((r (sdpa-dot1-f32v qv kv q-off (fx+ k-base (fx* j d)) 0 d 0.0)))
          (sdpa-scores-row qv kv q-off k-base (fx+ j 1) lim d scale32 (f32-vec-set sc j (f64* (f32-round r) scale32)))))
@@ -1415,16 +1422,21 @@
   (def- f32v-fill-range ((dst !f32-vec) (j i64) (n i64) (val f64)) -> !f32-vec
     (if (fx>= j n) dst (f32v-fill-range (f32-vec-set dst j val) (fx+ j 1) n val)))
 
-  ;; Transposes one bh K-slice kv[k-base..k-base+sk*d) into padded Kt[d, ld] (ld = sk + 4 when 16|sk else sk).
-  (def- sdpa-tr-k-row ((kv f32-vec) (k-base i64) (j i64) (p i64) (d i64) (ld i64) (kt !f64-vec)) -> !f64-vec
-    (if (fx>= p d) kt
-      (sdpa-tr-k-row kv k-base j (fx+ p 1) d ld
-                     (f64-vec-set kt (fx+ (fx* p ld) j) (f32-vec-ref kv (fx+ k-base (fx+ (fx* j d) p)))))))
+  ;; 4x-unrolled stride-carried K-row transpose kv[kb..kb+d) -> kt[ko, ko+ld, ...] (zero inner imul).
+  (def- sdpa-tr-k-row ((kv f32-vec) (kb i64) (ko i64) (p i64) (d i64) (ld i64) (kt !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ p 4) d)
+       (let* ((k1 (fx+ ko ld)) (k2 (fx+ k1 ld)) (s (fx+ kb p))
+              ((t1 !f64-vec) (f64-vec-set kt ko (f32-vec-ref kv s)))
+              ((t2 !f64-vec) (f64-vec-set t1 k1 (f32-vec-ref kv (fx+ s 1))))
+              ((t3 !f64-vec) (f64-vec-set t2 k2 (f32-vec-ref kv (fx+ s 2)))))
+         (sdpa-tr-k-row kv kb (fx+ k2 (fxshl ld 1)) (fx+ p 4) d ld (f64-vec-set t3 (fx+ k2 ld) (f32-vec-ref kv (fx+ s 3))))))
+      ((fx< p d) (sdpa-tr-k-row kv kb (fx+ ko ld) (fx+ p 1) d ld (f64-vec-set kt ko (f32-vec-ref kv (fx+ kb p)))))
+      (t kt)))
 
   ;; Transpose one head's keys into the shared padded panel.
   (def- sdpa-tr-k-slice ((kv f32-vec) (k-base i64) (j i64) (sk i64) (d i64) (ld i64) (kt !f64-vec)) -> !f64-vec
-    (if (fx>= j sk) kt
-      (sdpa-tr-k-slice kv k-base (fx+ j 1) sk d ld (sdpa-tr-k-row kv k-base j 0 d ld kt))))
+    (if (fx>= j sk) kt (sdpa-tr-k-slice kv k-base (fx+ j 1) sk d ld (sdpa-tr-k-row kv (fx+ k-base (fx* j d)) j 0 d ld kt))))
 
   ;; Accumulates Q[q-off..+d) @ Kt[0..d, 0..lim) in exact sequential p=0..d-1 order via 8-wide AVX-512 axpy4.
   (def- sdpa-qk-axpy-loop ((qv f32-vec) (kt &f64-vec) (q-off i64) (p i64) (d i64) (ld i64) (lim i64)
@@ -1493,13 +1505,13 @@
       (unpack-f32-slice! src v-base (fx+ j 1) sk dv vld
                          (unpack-f32-row! src (fx+ v-base (fx* j dv)) (fx* j vld) 0 dv dst))))
 
-  ;; Exact 4-row x 2-K-step AVX-512/AVX2 microkernel into statically-disjoint L1 acc[0,256,512,768 + j] (all 8 scalars hoisted).
+  ;; Exact 4-row x 2-K-step AVX-512/AVX2 microkernel into 4K-alias-free L1 acc[0,264,528,792 + j] (all 8 scalars hoisted).
   (def- sdpa-r4-axpy2 ((mat &f64-vec) (w0 i64) (w1 i64)
                        (a00 f64) (a01 f64) (a10 f64) (a11 f64) (a20 f64) (a21 f64) (a30 f64) (a31 f64)
                        (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= j tc) acc
       (let* ((b0 (f64-vec-ref mat (fx+ w0 j))) (b1 (f64-vec-ref mat (fx+ w1 j)))
-             (j1 (fx+ j 256)) (j2 (fx+ j 512)) (j3 (fx+ j 768))
+             (j1 (fx+ j 264)) (j2 (fx+ j 528)) (j3 (fx+ j 792))
              (r0 (f64+ (f64+ (f64-vec-ref acc j) (f64* a00 b0)) (f64* a01 b1)))
              (r1 (f64+ (f64+ (f64-vec-ref acc j1) (f64* a10 b0)) (f64* a11 b1)))
              (r2 (f64+ (f64+ (f64-vec-ref acc j2) (f64* a20 b0)) (f64* a21 b1)))
@@ -1507,22 +1519,22 @@
         (sdpa-r4-axpy2 mat w0 w1 a00 a01 a10 a11 a20 a21 a30 a31 (fx+ j 1) tc
                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
 
-  ;; Exact 4-row x 1-K-step odd tail into statically-disjoint L1 acc[0,256,512,768 + j].
+  ;; Exact 4-row x 1-K-step odd tail into 4K-alias-free L1 acc[0,264,528,792 + j].
   (def- sdpa-r4-axpy1 ((mat &f64-vec) (w0 i64) (a0 f64) (a1 f64) (a2 f64) (a3 f64)
                        (j i64) (tc i64) (acc !f64-vec)) -> !f64-vec
     (if (fx>= j tc) acc
       (let* ((bv (f64-vec-ref mat (fx+ w0 j)))
-             (j1 (fx+ j 256)) (j2 (fx+ j 512)) (j3 (fx+ j 768))
+             (j1 (fx+ j 264)) (j2 (fx+ j 528)) (j3 (fx+ j 792))
              (r0 (f64+ (f64-vec-ref acc j) (f64* a0 bv))) (r1 (f64+ (f64-vec-ref acc j1) (f64* a1 bv)))
              (r2 (f64+ (f64-vec-ref acc j2) (f64* a2 bv))) (r3 (f64+ (f64-vec-ref acc j3) (f64* a3 bv))))
         (sdpa-r4-axpy1 mat w0 a0 a1 a2 a3 (fx+ j 1) tc
                        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set acc j r0) j1 r1) j2 r2) j3 r3)))))
 
-  ;; Zeroes 4 active rows [0..tc), [256..256+tc), [512..512+tc), [768..768+tc) of L1 acc.
+  ;; Zeroes 4 active rows [0..tc), [264..264+tc), [528..528+tc), [792..792+tc) of 4K-alias-free L1 acc.
   (def- sdpa-zero4 ((acc !f64-vec) (tc i64)) -> !f64-vec
-    (f64v-zero (f64v-zero (f64v-zero (f64v-zero acc 0 tc) 256 (fx+ 256 tc)) 512 (fx+ 512 tc)) 768 (fx+ 768 tc)))
+    (f64v-zero (f64v-zero (f64v-zero (f64v-zero acc 0 tc) 264 (fx+ 264 tc)) 528 (fx+ 528 tc)) 792 (fx+ 792 tc)))
 
-  ;; Computes 4 query rows Q[q0..q0+4*d) @ Kt[0..d, j0..j0+tc) in exact p=0..d-1 order into acc4[0,256,512,768 + 0..tc).
+  ;; Computes 4 query rows Q[q0..q0+4*d) @ Kt[0..d, j0..j0+tc) in exact p=0..d-1 order into acc4[0,264,528,792 + 0..tc).
   (def- sdpa-qk4-loop ((qv f32-vec) (kt &f64-vec) (q0 i64) (d i64) (kld i64) (j0 i64) (p i64) (tc i64)
                        (acc4 !f64-vec)) -> !f64-vec
     (cond
@@ -1555,9 +1567,9 @@
       (let* ((rem (fx- lim3 j0)) (tc (if (fx> rem 256) 256 rem))
              ((a1 !f64-vec) (sdpa-qk4-loop qv kt q0 d kld j0 0 tc (sdpa-zero4 acc4 tc)))
              ((s1 !f32-vec)
-              (sdpa-pack-sc-off a1 768 (fx+ (fx* 3 sk) j0) 0 tc scale32
-                (sdpa-pack-sc-off a1 512 (fx+ (fxshl sk 1) j0) 0 tc scale32
-                  (sdpa-pack-sc-off a1 256 (fx+ sk j0) 0 tc scale32
+              (sdpa-pack-sc-off a1 792 (fx+ (fx* 3 sk) j0) 0 tc scale32
+                (sdpa-pack-sc-off a1 528 (fx+ (fxshl sk 1) j0) 0 tc scale32
+                  (sdpa-pack-sc-off a1 264 (fx+ sk j0) 0 tc scale32
                     (sdpa-pack-sc-off a1 0 j0 0 tc scale32 sc4))))))
         (sdpa-qk4-panels qv kt q0 d kld sk (fx+ j0 256) lim3 scale32 a1 s1))))
 
@@ -1597,7 +1609,7 @@
   (def- sdpa-sm-ip ((sc4 !f32-vec) (base i64) (mx f64) (lim i64) (st i64)) -> !f32-vec
     (if (fx= st 0) (mp/softmax-inplace-off-f32v sc4 base mx lim) sc4))
 
-  ;; Accumulates 4 rows of probs sc4[0,sk,2sk,3sk + j] @ v64[j*vld..+dv) for shared j in [0..lim0) into acc4[0,256,512,768].
+  ;; Accumulates 4 rows of probs sc4[0,sk,2sk,3sk + j] @ v64[j*vld..+dv) for shared j in [0..lim0) into acc4[0,264,528,792].
   (def- sdpa-pv4-loop ((sc4 &f32-vec) (sk i64) (v64 &f64-vec) (vld i64) (j i64) (lim0 i64) (dv i64)
                        (acc4 !f64-vec)) -> !f64-vec
     (cond
@@ -1657,13 +1669,13 @@
       (if (and (fx= st0 0) (fx= st1 0) (fx= st2 0) (fx= st3 0))
         (let* (((a0 !f64-vec) (sdpa-pv4-loop ps sk v64 vld 0 lim0 dv (sdpa-zero4 acc dv)))
                ((a1 !f64-vec) (if causal-p
-                                (sdpa-pv-diag ps sk3 v64 vld lim0 lim3 768 dv
-                                  (sdpa-pv-diag ps sk2 v64 vld lim0 lim2 512 dv
-                                    (sdpa-pv-diag ps sk v64 vld lim0 lim1 256 dv a0)))
+                                (sdpa-pv-diag ps sk3 v64 vld lim0 lim3 792 dv
+                                  (sdpa-pv-diag ps sk2 v64 vld lim0 lim2 528 dv
+                                    (sdpa-pv-diag ps sk v64 vld lim0 lim1 264 dv a0)))
                                 a0))
-               ((d1 !f32-vec) (sdpa-pack-out4 a1 768 (fx+ o0 (fx* 3 dv)) 0 dv
-                                (sdpa-pack-out4 a1 512 (fx+ o0 (fxshl dv 1)) 0 dv
-                                  (sdpa-pack-out4 a1 256 (fx+ o0 dv) 0 dv (sdpa-pack-out4 a1 0 o0 0 dv dst))))))
+               ((d1 !f32-vec) (sdpa-pack-out4 a1 792 (fx+ o0 (fx* 3 dv)) 0 dv
+                                (sdpa-pack-out4 a1 528 (fx+ o0 (fxshl dv 1)) 0 dv
+                                  (sdpa-pack-out4 a1 264 (fx+ o0 dv) 0 dv (sdpa-pack-out4 a1 0 o0 0 dv dst))))))
           (sdpa-bh-rows qv kv vv kt v64 use-kt kld vld bh bh-cnt (fx+ i 4) sq sk d dv causal-p scale32 zero-neginf v-finite s64 ps a1 d1))
         (let (((d1 !f32-vec)
                (sdpa-fin-1of4 ps sk3 st3 lim3 sk v64 vld dv (fx+ o0 (fx* 3 dv))
@@ -1689,11 +1701,11 @@
        (let* ((q0 (fx* (fx+ (fx* bh sq) i) d)) (lim3 (if causal-p (fx+ i 4) sk)))
          (if (fx<= lim3 256)
            (let* (((a1 !f64-vec) (sdpa-qk4-loop qv kt q0 d kld 0 0 lim3 (sdpa-zero4 acc lim3)))
-                  ((s1 !f32-vec) (sdpa-pack-sc-off a1 768 (fx* 3 sk) 0 lim3 scale32
-                                   (sdpa-pack-sc-off a1 512 (fxshl sk 1) 0 lim3 scale32
-                                     (sdpa-pack-sc-off a1 256 sk 0 lim3 scale32 (sdpa-pack-sc-off a1 0 0 0 lim3 scale32 sc))))))
+                  ((s1 !f32-vec) (sdpa-pack-sc-off a1 792 (fx* 3 sk) 0 lim3 scale32
+                                   (sdpa-pack-sc-off a1 528 (fxshl sk 1) 0 lim3 scale32
+                                     (sdpa-pack-sc-off a1 264 sk 0 lim3 scale32 (sdpa-pack-sc-off a1 0 0 0 lim3 scale32 sc))))))
              (sdpa-bh-4rows-fin qv kv vv kt v64 use-kt kld vld bh bh-cnt i sq sk d dv causal-p scale32 zero-neginf v-finite s64 s1 a1 dst))
-           (let (((s1 !f32-vec) (sdpa-qk4-panels qv kt q0 d kld sk 0 lim3 scale32 (f64-vec-make 1024 0.0) sc)))
+           (let (((s1 !f32-vec) (sdpa-qk4-panels qv kt q0 d kld sk 0 lim3 scale32 (f64-vec-make 1056 0.0) sc)))
              (sdpa-bh-4rows-fin qv kv vv kt v64 use-kt kld vld bh bh-cnt i sq sk d dv causal-p scale32 zero-neginf v-finite s64 s1 acc dst)))))
       (t
        (let* ((q-off (fx* (fx+ (fx* bh sq) i) d))
@@ -1742,7 +1754,7 @@
                ((v64 !f64-vec) (if use-kt (unpack-f32-slice! vv 0 0 sk dv vld (f64-vec-make (fx* sk vld) 0.0)) (f64-vec-make 1 0.0))))
           (sdpa-bh-rows qv kv vv kt v64 use-kt kld vld 0 bh-cnt 0 sq sk d dv causal-p scale32 zero-neginf v-finite
                         (f64-vec-make (if use-kt sk 1) 0.0) (f32-vec-make (if use-kt (fxshl sk 2) sk) 0.0)
-                        (f64-vec-make (if (and use-kt (fx< dv 1024)) 1024 dv) 0.0) (f32-vec-make (fx* (fx* bh-cnt sq) dv) 0.0))))))
+                        (f64-vec-make (if (and use-kt (fx< dv 1056)) 1056 dv) 0.0) (f32-vec-make (fx* (fx* bh-cnt sq) dv) 0.0))))))
 
   ;; Vectorized 8-wide AVX2 flat f32-vec ReLU (exact NaN propagation & -0.0 -> +0.0 parity).
   (def- relu-f32v-go ((src f32-vec) (i i64) (n i64) (dst !f32-vec)) -> f32-vec

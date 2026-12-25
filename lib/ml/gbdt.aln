@@ -189,14 +189,11 @@
            (lo4 (if (f64> val (f64-vec-ref cuts (fx+ base (fx+ lo3 1)))) (fx+ lo3 2) lo3)))
       (if (f64> val (f64-vec-ref cuts (fx+ base lo4))) (fx+ lo4 1) lo4)))
 
-  ;; Binary search for bin index in [0 .. n-cuts] given ascending non-NaN cuts[base .. base+n-cuts).
+  ;; Branchless binary search for bin index in [0 .. n-cuts] given ascending non-NaN cuts[base .. base+n-cuts).
   (def- bsearch-bin ((cuts f64-vec) (base i64) (val f64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi)
-      lo
-      (let ((mid (fxshr (fx+ lo hi) 1)))
-        (if (f64-le val (f64-vec-ref cuts (fx+ base mid)))
-          (bsearch-bin cuts base val lo mid)
-          (bsearch-bin cuts base val (fx+ mid 1) hi)))))
+    (if (fx>= lo hi) lo
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (gt (f64> val (f64-vec-ref cuts (fx+ base mid)))))
+        (bsearch-bin cuts base val (if gt (fx+ mid 1) lo) (if gt hi mid)))))
 
   ;; Quantizes column col over rows [0..n) into !i64-vec (branchless fast path for n-cuts == 63).
   (def- quant-col-rows-63 ((x f64-vec) (cuts f64-vec) (out !i64-vec)
@@ -220,16 +217,16 @@
                               (quant-col-rows x cuts out d n-cuts (fx* col n-cuts) col ob (fx+ ob n)))))
         (quant-cols-loop x cuts o2 n d n-cuts (fx+ col 1)))))
 
-  ;; Quantizes column col over rows [0..n) into compact 1-byte !u8-vec (4-row lockstep interleaved bsearch-63 hides latency).
-  (def- quant-col-rows-u8-63 ((x f64-vec) (cuts f64-vec) (out !u8-vec)
+  ;; Quantizes column col over rows [0..n) into 1-byte !u8-vec (4-row lockstep branchless bsearch for n-cuts in {31,63}).
+  (def- quant-col-rows-u8-63 ((x f64-vec) (cuts f64-vec) (out !u8-vec) (is63 bool)
                               (d i64) (cbase i64) (xoff i64) (ooff i64) (oend i64)) -> !u8-vec
     (cond
       ((fx<= (fx+ ooff 4) oend)
        (let* ((x1 (fx+ xoff d)) (x2 (fx+ x1 d)) (x3 (fx+ x2 d))
               (v0 (f64-vec-ref x xoff)) (v1 (f64-vec-ref x x1)) (v2 (f64-vec-ref x x2)) (v3 (f64-vec-ref x x3))
-              (c31 (f64-vec-ref cuts (fx+ cbase 31)))
-              (a0 (if (f64> v0 c31) 32 0)) (b0 (if (f64> v1 c31) 32 0))
-              (c0 (if (f64> v2 c31) 32 0)) (d0 (if (f64> v3 c31) 32 0))
+              (c31 (if is63 (f64-vec-ref cuts (fx+ cbase 31)) 0.0))
+              (a0 (if (and is63 (f64> v0 c31)) 32 0)) (b0 (if (and is63 (f64> v1 c31)) 32 0))
+              (c0 (if (and is63 (f64> v2 c31)) 32 0)) (d0 (if (and is63 (f64> v3 c31)) 32 0))
               (a1 (if (f64> v0 (f64-vec-ref cuts (fx+ cbase (fx+ a0 15)))) (fx+ a0 16) a0))
               (b1 (if (f64> v1 (f64-vec-ref cuts (fx+ cbase (fx+ b0 15)))) (fx+ b0 16) b0))
               (c1 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase (fx+ c0 15)))) (fx+ c0 16) c0))
@@ -251,9 +248,10 @@
               (c5 (if (f64> v2 (f64-vec-ref cuts (fx+ cbase c4))) (fx+ c4 1) c4))
               (d5 (if (f64> v3 (f64-vec-ref cuts (fx+ cbase d4))) (fx+ d4 1) d4))
               ((o1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set out ooff a5) (fx+ ooff 1) b5) (fx+ ooff 2) c5) (fx+ ooff 3) d5)))
-         (quant-col-rows-u8-63 x cuts o1 d cbase (fx+ x3 d) (fx+ ooff 4) oend)))
+         (quant-col-rows-u8-63 x cuts o1 is63 d cbase (fx+ x3 d) (fx+ ooff 4) oend)))
       ((fx< ooff oend)
-       (quant-col-rows-u8-63 x cuts (u8-vec-set out ooff (bsearch-bin-63 cuts cbase (f64-vec-ref x xoff))) d cbase (fx+ xoff d) (fx+ ooff 1) oend))
+       (let ((bin (if is63 (bsearch-bin-63 cuts cbase (f64-vec-ref x xoff)) (bsearch-bin cuts cbase (f64-vec-ref x xoff) 0 31))))
+         (quant-col-rows-u8-63 x cuts (u8-vec-set out ooff bin) is63 d cbase (fx+ xoff d) (fx+ ooff 1) oend)))
       (t out)))
 
   ;; Quantizes rows [r..n) of column col into compact 1-byte u8-vec out.
@@ -264,12 +262,11 @@
         (quant-col-rows-u8 x cuts (u8-vec-set out ooff bin) d n-cuts cbase (fx+ xoff d) (fx+ ooff 1) oend))))
 
   ;; Loops over feature columns [col..d) filling compact 1-byte u8-vec qmat.
-  (def- quant-cols-u8-loop ((x f64-vec) (cuts f64-vec) (out !u8-vec)
-                            (n i64) (d i64) (n-cuts i64) (col i64)) -> u8-vec
+  (def- quant-cols-u8-loop ((x f64-vec) (cuts f64-vec) (out !u8-vec) (n i64) (d i64) (n-cuts i64) (col i64)) -> u8-vec
     (if (fx>= col d) out
       (let* ((ob (fx* col n))
-             ((o2 !u8-vec) (if (fx= n-cuts 63)
-                             (quant-col-rows-u8-63 x cuts out d (fx* col 63) col ob (fx+ ob n))
+             ((o2 !u8-vec) (if (or (fx= n-cuts 63) (fx= n-cuts 31))
+                             (quant-col-rows-u8-63 x cuts out (fx= n-cuts 63) d (fx* col n-cuts) col ob (fx+ ob n))
                              (quant-col-rows-u8 x cuts out d n-cuts (fx* col n-cuts) col ob (fx+ ob n)))))
         (quant-cols-u8-loop x cuts o2 n d n-cuts (fx+ col 1)))))
 
@@ -1516,20 +1513,24 @@
        (lw-root-fill-rows qmat (i64-vec-set rows rw i) coff bb (fx+ i 1) n lw (fx+ rw 1)))
       (t
        (lw-root-fill-rows qmat (i64-vec-set rows lw i) coff bb (fx+ i 1) n (fx+ lw 1) rw))))
-  ;; Copies right-going rows from rows[p..e) into tmp[0..rc) preserving ascending row order over u8-vec qmat.
+  ;; Copies rows[src..src+rc) into rows[dst..dst+rc) in place (used by single-pass branchless lw-part-single).
+  (def- lw-copy-self ((rows !i64-vec) (src i64) (dst i64) (j i64) (rc i64)) -> !i64-vec
+    (if (fx>= j rc) rows (lw-copy-self (i64-vec-set rows (fx+ dst j) (i64-vec-ref rows (fx+ src j))) src dst (fx+ j 1) rc)))
+  ;; Single-pass branchless partition of rows[s..e) using upper scratch half rows[tbase..tbase+n) (0 mispredicts).
+  (def- lw-part-single ((qmat u8-vec) (rows !i64-vec) (col-off i64) (cut i64) (p i64) (e i64) (lw i64) (tbase i64) (rc i64)) -> !i64-vec
+    (if (fx>= p e) (lw-copy-self rows tbase lw 0 rc)
+      (let* ((r (i64-vec-ref rows p)) (go-r (if (fx> (u8-vec-ref qmat (fx+ col-off r)) cut) 1 0)))
+        (lw-part-single qmat (i64-vec-set (i64-vec-set rows (fx+ tbase rc) r) lw r) col-off cut (fx+ p 1) e (fx+ lw (fx- 1 go-r)) tbase (fx+ rc go-r)))))
+  ;; Branchless right-row gather from rows[p..e) into tmp[0..rc) preserving ascending order (0 mispredicts).
   (def- lw-fill-right ((qmat u8-vec) (rows &i64-vec) (tmp !i64-vec) (col-off i64) (cut i64) (p i64) (e i64) (rc i64)) -> !i64-vec
     (if (fx>= p e) tmp
-      (let ((r (i64-vec-ref rows p)))
-        (if (fx> (u8-vec-ref qmat (fx+ col-off r)) cut)
-          (lw-fill-right qmat rows (i64-vec-set tmp rc r) col-off cut (fx+ p 1) e (fx+ rc 1))
-          (lw-fill-right qmat rows tmp col-off cut (fx+ p 1) e rc)))))
-  ;; Compacts left-going rows of rows[p..e) into rows[s..mid) in place preserving ascending row order over u8-vec qmat.
+      (let* ((r (i64-vec-ref rows p)) (go-r (if (fx> (u8-vec-ref qmat (fx+ col-off r)) cut) 1 0)))
+        (lw-fill-right qmat rows (i64-vec-set tmp rc r) col-off cut (fx+ p 1) e (fx+ rc go-r)))))
+  ;; Branchless left-row compaction of rows[p..e) into rows[s..mid) in place preserving ascending order (0 mispredicts).
   (def- lw-compact-left ((qmat u8-vec) (rows !i64-vec) (col-off i64) (cut i64) (p i64) (e i64) (lw i64)) -> !i64-vec
     (if (fx>= p e) rows
-      (let ((r (i64-vec-ref rows p)))
-        (if (fx> (u8-vec-ref qmat (fx+ col-off r)) cut)
-          (lw-compact-left qmat rows col-off cut (fx+ p 1) e lw)
-          (lw-compact-left qmat (i64-vec-set rows lw r) col-off cut (fx+ p 1) e (fx+ lw 1))))))
+      (let* ((r (i64-vec-ref rows p)) (go-l (if (fx> (u8-vec-ref qmat (fx+ col-off r)) cut) 0 1)))
+        (lw-compact-left qmat (i64-vec-set rows lw r) col-off cut (fx+ p 1) e (fx+ lw go-l)))))
   ;; Copies tmp[0..rc) into rows[dst..dst+rc) in place, preserving ascending row order.
   (def- lw-copy-right-rows ((tmp &i64-vec) (rows !i64-vec) (dst i64) (j i64) (rc i64)) -> !i64-vec
     (if (fx>= j rc) rows (lw-copy-right-rows tmp (i64-vec-set rows (fx+ dst j) (i64-vec-ref tmp j)) dst (fx+ j 1) rc)))
@@ -1654,9 +1655,10 @@
                    (let* ((use-hp (and (lwctx-cache-p ctx) (not ovf-p))) (hsz0 (if use-hp (fx- hsz 1) 0))
                           ((hp0 !i64-vec) (if (and use-hp (fx> hsz0 0))
                                             (lw-hp-down (i64-vec-set hp 0 (i64-vec-ref hp hsz0)) cg-v 0 hsz0) hp))
-                          ((tmp1 !i64-vec) (lw-fill-right qm rows tmp coff bb s e 0))
-                          ((rows1 !i64-vec) (lw-compact-left qm rows coff bb s e s))
-                          ((rows2 !i64-vec) (lw-copy-right-rows tmp1 rows1 mid 0 (fx- e mid)))
+                          (n-tot (lwctx-n ctx)) (in-rows (fx>= (i64-vec-len rows) (fxshl n-tot 1)))
+                          ((tmp1 !i64-vec) (if in-rows tmp (lw-fill-right qm rows tmp coff bb s e 0)))
+                          ((rows2 !i64-vec) (if in-rows (lw-part-single qm rows coff bb s e s n-tot 0)
+                                              (lw-copy-right-rows tmp1 (lw-compact-left qm rows coff bb s e s) mid 0 (fx- e mid))))
                           ((ns1 !i64-vec) (i64-vec-set (i64-vec-set nstart lid s) rid mid))
                           ((ne1 !i64-vec) (i64-vec-set (i64-vec-set nend lid mid) rid e)))
                      (lw-eval-pair-then-grow ctx trees rows2 tmp1 f1 b1 l1 r1 ns1 ne1 ng1 nh1 ci cg-v hp0
@@ -1721,8 +1723,9 @@
               (let ((coff (fx* bf0 n)))
                 (bind ((gl f64) (hl f64) (gr f64) (hr f64) (mid i64)) (lw-stump-totals qmat gv hv coff bb0 0 n 0.0 0.0 0.0 0.0 0)
                   (let* ((cold (fx= (i64-vec-len rows) 0))
-                         ((rows0 !i64-vec) (lw-root-fill-rows qmat (if cold (i64-vec-make n 0) rows) coff bb0 0 n 0 mid))
-                         ((tmp0 !i64-vec) (if cold (i64-vec-make (if (fx> ml 3) n 0) 0) tmp))
+                         (pack-rt (and (fx> ml 3) (fx<= n 16777216)))
+                         ((rows0 !i64-vec) (lw-root-fill-rows qmat (if cold (i64-vec-make (if pack-rt (fxshl n 1) n) 0) rows) coff bb0 0 n 0 mid))
+                         ((tmp0 !i64-vec) (if cold (i64-vec-make (if (and (fx> ml 3) (not pack-rt)) n 0) 0) tmp))
                          ((f0 !i64-vec) (i64-vec-set (i64-vec-make cap -1) 0 bf0))
                          ((b0 !i64-vec) (i64-vec-set (i64-vec-make cap 0) 0 bb0))
                          ((l0 !i64-vec) (i64-vec-set (i64-vec-make cap -1) 0 1))
