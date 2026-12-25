@@ -282,7 +282,7 @@ Multi-leaf systems modules expanded via [`xa-air-rt-s-expand-mod`](../src/air/rt
     reserved namespaces (`rt_`, `_`, `xa_`, `m4b_`, `acr_`, `xfn_`, `xfn:`, `alien_`, `xbx_`, `xjtbl_`,
     `xstr_`, `xglb_`, `xpc_`, `l_xa_`, `main`) plus post-`--sym-prefix` `xa_leafsig_` collisions and
     local-leaf/`.rodata`/`--trap-mode` collisions, rejects combining module-level static storage
-    (`static-buf`/`static-data`/`static-i64`/`static-u32`) with `extern-leaf` or `--emit-leaf-sigs`, and fails
+    (`static-buf`/`static-data`/`static-i64`/`static-u32`/`static-u16`/`static-u8`) with `extern-leaf` or `--emit-leaf-sigs`, and fails
     closed on `--out-elf`, `--out-bin`, `wasm32-none`, hosted `wasm32`, Win64, and direct `--lean --alien-s`
     extraction.
   - **Tier-B opt-in trust boundary (`--verify-ir` + `--allow-extern-leaf`):** Under `--verify-ir`,
@@ -500,7 +500,8 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 
 - `--emit-mir` appends `(sdata-table ("label" "section" size align (flags... (off N) (sym "name"))) ...)` to the MIR
   dump. `alien-ir-verify --strict-unpriv --allow-static-mut [--allow-tls --tls-model local-exec --android-api N]`
-  validates every row (static label namespace, mutable `rw` kind, allowlisted section for its kind, size, alignment,
+  (note that `--allow-static-mut` is the sole opt-in flag covering `static-buf`, `static-data`, and `static-i64`/`u32`/`u16`/`u8` -- there is no `--allow-static-data` or read-only static mode, and `--allow-static-mut` always requires `--strict-unpriv`)
+  validates every row (static label namespace, mutable `rw` kind, single kind tag among `buf`/`data`/`i64`/`u32`/`u16`/`u8`, allowlisted section for its kind, size, alignment,
   and offset consistency, TLS section agreement, the Android API 29 TLS gate, and canonical per-section ordering with
   exact non-overlap arithmetic) and binds every `lea-rip` / `adr-lbl` reference to a declared row (forged or
   undeclared static symbols and static labels used by any other instruction are rejected).
@@ -512,7 +513,9 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   reverse postorder with a deduplicated dirty set, and only loop heads widen (compare-immediate and loop-invariant
   register thresholds, capped per head).
 - Branch edges refine both operands of register-vs-register compares (signed, unsigned, and sign tests), `test`
-  alignment guards, `tbz`/`tbnz #63`, and `subs`; a compare fact dies as soon as either compared register is
+  alignment guards, `tbz`/`tbnz #63`, and `subs`; signed register compares also resolve modular offsets
+  `x = y + k (mod 2^64)` (`|k| < 2^63`) by intersecting existing intervals, tightening both operands, and pruning
+  infeasible always-wrapping or impossible-equality edges; a compare fact dies as soon as either compared register is
   overwritten. Every memory access whose base or index is static-derived (base+displacement, x86-64 SIB, AArch64
   register-indexed and pair forms) must be proven inside `[0, size)` with exact non-wrapping arithmetic (symbolic
   bounds cancel for `slice-sub` views). Atomics need an offset alignment and a row alignment of at least their
@@ -524,7 +527,9 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
   a leaf's x86-64 tail jumps into `call` + scrub + `ret`). A frame that held a static pointer may not have its
   address escape.
 - Functions are summarized bottom-up in Kahn order over the acyclic call graph (live-in registers, clobbers, and
-  caller-frame reads, writes, and escapes over every path). A call or tail call that hands static- or frame-derived
+  caller-frame reads, writes, and escapes over every path; cyclic call graphs are rejected fail-closed whenever
+  `(sdata-table ...)` is present, so recursive functions cannot combine with module statics even under
+  `--allow-bounded-recursion`, while acyclic modules with `--allow-bounded-recursion` still verify). A call or tail call that hands static- or frame-derived
   values to an in-module callee (in registers, outgoing stack slots, or a caller frame the callee reads) re-analyzes
   the callee in exactly that context, memoized per context: the callee's own accesses, escapes, and laundering
   returns are checked against the real rows, its exit values flow back with exact provenance, and an `(attrs isr)`
@@ -535,7 +540,7 @@ tables keep using `const-table` / `const-bytes` in `.rodata`.
 - At compile time the same rules apply transitively: a static-rooted slice (including `slice-sub` views) may not be
   passed into any callee parameter that reaches an `(attrs isr)` leaf or an `at-unchecked` access across the module
   call DAG.
-- `--verify-ir` also passes the staged object to `alien-ir-verify --obj-file`, which independently decodes the
+- `--verify-ir` also passes the staged object to `alien-ir-verify --strict-unpriv --allow-static-mut --air-file <mir> --obj-file <staged.o>` (`--obj-file` requires `--strict-unpriv` with standalone `--air-file` and conflicts with `--verify-elf-mir`, `--image`, and `--ct-check`), which independently decodes the
   ELF64 or Mach-O64 object with every header, table, string, and relocation offset bounds-checked: only allowlisted
   sections with exact flags may appear (no `SHT_REL`/`RELR`/`CREL`, `SHF_EXCLUDE`, extra executable sections, or
   executable `.note.GNU-stack`; Mach-O sections limited to `__TEXT,__text`, `__TEXT,__const`, and declared
@@ -988,9 +993,9 @@ build/alien --lean --alien-s --standalone-leaves --import-prelude \
 
 Typed Alien-S targets host runtime, driver, GPU-plan, and mobile-bridge helpers in pure `.aln`, keeping C reserved for the Stage-0 bootstrapper ([`tools/bootstrap/stage0_vm.c`](../tools/bootstrap/stage0_vm.c)).
 
-- **Module-level state:** `static-buf` / `static-data` / `static-i64` / `static-u32` storage with exclusive
+- **Module-level state:** `static-buf` / `static-data` / `static-i64` / `static-u32` / `static-u16` / `static-u8` storage with exclusive
   static atomics, Local-Exec `:tls` on hosted ELF64 Linux/Android, Wasm32 `wasm-heap-base` /
-  `wasm-memory-size` / opt-in `wasm-memory-grow`, and `alien-ir-verify --allow-static-mut --obj-file` (see
+  `wasm-memory-size` / opt-in `wasm-memory-grow`, and `alien-ir-verify --strict-unpriv --allow-static-mut --air-file <mir> --obj-file <staged.o>` (see
   [Module-Level Static Storage](#module-level-static-storage-tls-and-wasm32-linear-memory)).
 - **Supported in `--alien-s`:** `i64`/`u64`/`usize`/`isize`/`c-ptr` leaves (`i32`/`u32` in `(values T0 T1)` /
   `let-mv` / `struct-layout`), 7..16 flattened ABI words, checked `(slice u8 [mut])` and `(ptr T [mut])`,

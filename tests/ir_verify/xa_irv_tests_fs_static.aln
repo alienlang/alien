@@ -601,11 +601,49 @@
             (xav-sd-x1 "(15 0 'xsd_p') (28 7 7) (6 's' 2) (14 1 7 6) (10 1 64) (6 'ae' 2) (187 0 0 7) (21) (0 2) (163 0 0) (21)" p)
             ok "provably inside [0, "))))
 
+;; Modular-offset resolution (`xav-sd-mod-resolve`) precision & infeasibility regressions:
+;; intersecting existing tighter bounds without widening, tightening `y = x - k` on non-wrapping edges,
+;; and pruning always-wrapping, disjoint-intersection, and impossible-equality edges.
+(def- xav-sd-cases-modres () -> list
+  (let ((ok (xav-sd-ok)) (b (xav-sd-rb)))
+    (list
+      (list "sd-modres-x64-pos"
+            (xav-sd-x1 "(15 0 'xsd_b') (14 1 7 -3) (10 1 10) (5 'a' 'rt_prim_oob') (22 1 7) (6 'ge' 2) (40 2 0 1) (40 6 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "")
+      (list "sd-modres-x64-oob"
+            (xav-sd-x1 "(15 0 'xsd_b') (14 1 7 -3) (10 1 13) (5 'a' 'rt_prim_oob') (22 1 7) (6 'ge' 2) (40 2 0 1) (40 6 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "provably inside [0, ")
+      (list "sd-modres-a64-pos"
+            (xav-sd-a1 "(adr-lbl 2 'xsd_b') (sub-i 1 0 3) (cmp-i 1 10) (bcond 'hi' 'rt_prim_oob') (cmp-r 1 0) (bcond 'ge' 2) (ldr-rb 3 2 1 0) (ldr-rb 4 2 0 0) (movz 2 0 0) (ret) (lbl 2) (movz 2 0 0) (ret)" b)
+            ok "")
+      (list "sd-modres-a64-oob"
+            (xav-sd-a1 "(adr-lbl 2 'xsd_b') (sub-i 1 0 3) (cmp-i 1 13) (bcond 'hi' 'rt_prim_oob') (cmp-r 1 0) (bcond 'ge' 2) (ldr-rb 3 2 1 0) (ldr-rb 4 2 0 0) (movz 2 0 0) (ret) (lbl 2) (movz 2 0 0) (ret)" b)
+            ok "provably inside [0, ")
+      (list "sd-modres-wrap-dead"
+            (xav-sd-x1 "(15 0 'xsd_b') (4 6 9223372036854775800) (22 7 6) (6 'l' 2) (14 1 7 10) (22 1 7) (6 'le' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "")
+      (list "sd-modres-wrap-live"
+            (xav-sd-x1 "(15 0 'xsd_b') (4 6 0) (22 7 6) (6 'l' 2) (14 1 7 10) (22 1 7) (6 'le' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "provably inside [0, ")
+      (list "sd-modres-disj-dead"
+            (xav-sd-x1 "(15 0 'xsd_b') (10 7 20) (6 'l' 2) (14 1 7 -3) (10 1 5) (6 'a' 2) (22 1 7) (6 'ge' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "")
+      (list "sd-modres-disj-live"
+            (xav-sd-x1 "(15 0 'xsd_b') (10 7 18) (6 'l' 2) (14 1 7 -3) (10 1 15) (6 'a' 2) (22 1 7) (6 'ge' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "provably inside [0, ")
+      (list "sd-modres-eq-dead"
+            (xav-sd-x1 "(15 0 'xsd_b') (14 1 7 10) (22 1 7) (6 'ne' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "")
+      (list "sd-modres-eq-zero-live"
+            (xav-sd-x1 "(15 0 'xsd_b') (14 1 7 0) (22 1 7) (6 'ne' 2) (40 0 0 7) (163 0 0) (21) (0 2) (163 0 0) (21)" b)
+            ok "provably inside [0, "))))
+
 ;; Every self-test case `(label dump-text sdf want-substring)` ("" = must pass).
 (def- xav-sd-cases () -> list
   (append (xav-sd-cases-rows) (xav-sd-cases-basic) (xav-sd-cases-cmp) (xav-sd-cases-call) (xav-sd-cases-stack)
           (xav-sd-cases-frame) (xav-sd-cases-fp) (xav-sd-cases-rel) (xav-sd-cases-atomic) (xav-sd-cases-isr)
-          (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)))
+          (xav-sd-cases-r3) (xav-sd-cases-r4) (xav-sd-cases-r5) (xav-sd-cases-r6) (xav-sd-cases-r7)
+          (xav-sd-cases-modres)))
 
 ;; Run every self-test case.
 (def- xav-sd-self-loop ((cs list) (n i64)) -> (pair bool str)

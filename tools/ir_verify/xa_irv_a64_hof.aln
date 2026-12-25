@@ -1342,12 +1342,13 @@
        (not (null (xav-canon-a64-target (nth 1 el)))) (stringp (nth 2 el))
        (or (fx= (len (nth 2 el)) 0) (and (xav-target-apple-a64-p (nth 1 el)) (fx>= (xav-parse-minos-major (nth 2 el)) 1)))))
 
-;; Extract `(canon-triple . minos-str)` from an `xa-air-a64-mir-dump-v2` root carrying `(a64-target ...)`, or nil.
+;; Extract `(canon-triple . minos-str)` from a 6- or 7-element `xa-air-a64-mir-dump-v2` root carrying `(a64-target ...)`, or nil.
 (def xav-a64-dump-target-of (form) -> (? (pair str str))
-  (if (and (pairp form) (fx= (xav-list-len form) 6) (xav-a64-dump-target-elem-p (nth 5 form)))
-    (let* ((el (nth 5 form)) (ct (xav-canon-a64-target (nth 1 el))) (ms (nth 2 el)))
-      (if (and (stringp ct) (stringp ms)) (cons ct ms) nil))
-    nil))
+  (let ((n (if (pairp form) (xav-list-len form) 0)))
+    (if (and (or (fx= n 6) (fx= n 7)) (xav-a64-dump-target-elem-p (nth 5 form)))
+      (let* ((el (nth 5 form)) (ct (xav-canon-a64-target (nth 1 el))) (ms (nth 2 el)))
+        (if (and (stringp ct) (stringp ms)) (cons ct ms) nil))
+      nil)))
 
 ;; Bind dump `(a64-target <dt> <dm>)` against caller `--target`/`--minos` in `rt-tbls`, returning `(values ok msg static-crc32)`.
 ;; Static CRC32 exemption is enabled ONLY when target/minos guarantees Apple ARMv8.1+ CRC32 or `--allow-crc32` is active on `a64-alien-s`.

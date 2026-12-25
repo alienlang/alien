@@ -699,18 +699,31 @@
 ;; Mirror condition code for swapped operands.
 (def- xav-sd-swap-cc ((cc str)) -> str
   (cond ((equal cc "l") "g") ((equal cc "g") "l") ((equal cc "le") "ge") ((equal cc "ge") "le") (t cc)))
-;; When `x` holds the modular form `val(id(y)) + k` (`|k| < 2^63`) and the signed edge `x cc y` excludes a wrap, `x` becomes exact.
-(def- xav-sd-mod-resolve ((st vec) rx ry (cc str)) -> vec
-  (let* ((x (xav-sd-get st rx)) (y (xav-sd-get st ry)) (mf (xav-sd-modf x)))
-    (if (not (and (not (null mf)) (xav-sd-id-p y) (equal (car mf) (at y 3)) (xav-sd-modk-ok-p (cdr mf))
-                  (or (and (< (cdr mf) 0) (or (equal cc "l") (equal cc "le"))) (and (> (cdr mf) 0) (or (equal cc "g") (equal cc "ge"))))))
-      st
-      (let* ((k (cdr mf)) (lo (+ (at y 1) k)) (hi (+ (at y 2) k))
-             (lo1 (if (< lo (xav-sd-min)) (xav-sd-min) lo))
-             (hi1 (if (> hi (xav-sd-max)) (xav-sd-max) hi)))
-        (if (> lo1 hi1)
-          st
-          (xav-sd-put-id st rx (xav-sd-id x) (vec 0 lo1 hi1 (xav-sd-id x) (at x 4) (xav-sd-meet-ub (xav-sd-ub x) (list 1 (at y 3) k)) mf)))))))
+;; When `x` holds the modular form `val(id(y)) + k` (`|k| < 2^63`) and the signed edge `x cc y` excludes a wrap,
+;; intersect `x` with `[y.lo + k, y.hi + k]`, tighten `y` with `[x.lo - k, x.hi - k]`, and return nil when infeasible.
+(def- xav-sd-mod-resolve (st rx ry (cc str)) -> any
+  (if (null st)
+    nil
+    (let* ((x (xav-sd-get st rx)) (y (xav-sd-get st ry)) (mf (xav-sd-modf x)))
+      (cond
+        ((not (and (not (null mf)) (xav-sd-id-p y) (equal (car mf) (at y 3)) (xav-sd-modk-ok-p (cdr mf)))) st)
+        ((and (not (= (cdr mf) 0)) (equal cc "e")) nil)
+        ((not (or (and (< (cdr mf) 0) (or (equal cc "l") (equal cc "le")))
+                  (and (> (cdr mf) 0) (or (equal cc "g") (equal cc "ge")))))
+         st)
+        (t
+         (let* ((k (cdr mf)) (lo (+ (at y 1) k)) (hi (+ (at y 2) k))
+                (lo1 (if (< lo (xav-sd-min)) (xav-sd-min) lo))
+                (hi1 (if (> hi (xav-sd-max)) (xav-sd-max) hi))
+                (alx (xav-sd-almin (at y 4) (xav-sd-lowbit k)))
+                (s1 (if (> lo1 hi1) nil (xav-sd-tighten st rx lo1 hi1 alx (list 1 (at y 3) k)))))
+           (if (null s1)
+             nil
+             (let* ((nx (xav-sd-get s1 rx)) (ylo (- (xav-sd-lo nx) k)) (yhi (- (xav-sd-hi nx) k))
+                    (yl1 (if (< ylo (xav-sd-min)) (xav-sd-min) ylo))
+                    (yh1 (if (> yhi (xav-sd-max)) (xav-sd-max) yhi)))
+               (if (> yl1 yh1) nil
+                 (xav-sd-tighten s1 ry yl1 yh1 (xav-sd-almin (xav-sd-al nx) (xav-sd-lowbit k)) nil))))))))))
 ;; Relational refinement proper (see xav-sd-rel).
 (def- xav-sd-rel1 (st0 ra rb (cc str)) -> any
   (if (null st0) nil (xav-sd-rel2 st0 ra rb cc)))

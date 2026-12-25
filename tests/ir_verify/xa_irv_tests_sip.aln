@@ -109,6 +109,401 @@
         (xav-sip-final-ir-loop comp (cdr cases))
         (cat "final x86-64 IR check, expected " (nth 1 c) ": " out (nth 2 r))))))
 
+;; Little-endian integer packers and minimal 2-PT_LOAD AArch64 freestanding ELF64 builder for `--verify-elf-mir` tests.
+(def- xav-sip-u16 ((v i64)) -> str (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+(def- xav-sip-u32 ((v i64)) -> str (cat (xav-sip-u16 (fxand v 65535)) (xav-sip-u16 (fxand (fxshr v 16) 65535))))
+(def- xav-sip-u64 ((v i64)) -> str (cat (xav-sip-u32 (fxand v 4294967295)) (xav-sip-u32 (fxand (fxshr v 32) 4294967295))))
+(def- xav-sip-zeros-loop ((n i64) (acc list)) -> str
+  (if (fx<= n 0) (bytes-concat acc) (xav-sip-zeros-loop (fx- n 1) (cons (bytes-byte 0) acc))))
+(def- xav-sip-a64-phdr ((pf i64) (off i64) (va i64) (sz i64)) -> str
+  (bytes-concat (list (xav-sip-u32 1) (xav-sip-u32 pf) (xav-sip-u64 off) (xav-sip-u64 va)
+                      (xav-sip-u64 va) (xav-sip-u64 sz) (xav-sip-u64 sz) (xav-sip-u64 4096))))
+(def- xav-sip-a64-shdr ((nm i64) (ty i64) (fl i64) (va i64) (off i64) (sz i64) (lk i64) (inf i64) (al i64) (es i64)) -> str
+  (bytes-concat (list (xav-sip-u32 nm) (xav-sip-u32 ty) (xav-sip-u64 fl) (xav-sip-u64 va) (xav-sip-u64 off)
+                      (xav-sip-u64 sz) (xav-sip-u32 lk) (xav-sip-u32 inf) (xav-sip-u64 al) (xav-sip-u64 es))))
+(def- xav-sip-a64-sym ((noff i64) (info i64) (shndx i64) (val i64) (sz i64)) -> str
+  (bytes-concat (list (xav-sip-u32 noff) (bytes-byte info) (bytes-byte 0) (xav-sip-u16 shndx)
+                      (xav-sip-u64 val) (xav-sip-u64 sz))))
+(def- xav-sip-a64-sym-o ((noff i64) (info i64) (other i64) (shndx i64) (val i64) (sz i64)) -> str
+  (bytes-concat (list (xav-sip-u32 noff) (bytes-byte info) (bytes-byte other) (xav-sip-u16 shndx)
+                      (xav-sip-u64 val) (xav-sip-u64 sz))))
+
+;; Build a 2-PT_LOAD (RX `.text` at 0x42000000, R `.rodata` at 0x42001000) AArch64 freestanding ELF64 fixture.
+(def- xav-sip-a64-mk-elf-ex ((tb str) (rb str) (hoff i64) (hsz i64) (ksz i64) (koff i64)
+                             (oob-sym str) (extra-syms str) (ss-adj i64)) -> str
+  (let* ((tva 1107296256) (rva 1107300352) (tsz (len tb)) (rsz (len rb))
+         (strtab (bytes-concat (list (bytes-byte 0) "helper" (bytes-byte 0) "kmain" (bytes-byte 0)
+                                     "xbx_dr_fs_u_0" (bytes-byte 0) "rogue" (bytes-byte 0)
+                                     "rt_prim_oob" (bytes-byte 0))))
+         (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0)
+                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
+         (syms (bytes-concat (list (xav-sip-a64-sym 0 0 0 0 0) (xav-sip-a64-sym 0 3 1 tva 0)
+                                   (xav-sip-a64-sym 0 3 2 rva 0) oob-sym (xav-sip-a64-sym 14 1 2 rva rsz)
+                                   (xav-sip-a64-sym 1 18 1 (fx+ tva hoff) hsz)
+                                   (xav-sip-a64-sym 8 18 1 (fx+ tva koff) ksz) extra-syms)))
+         (seg-end (fx+ 8192 rsz))
+         (sym-off (fxand (fx+ seg-end 7) -8)) (pad-sym (fx- sym-off seg-end))
+         (str-off (fx+ sym-off (len syms))) (shstr-off (fx+ str-off (len strtab)))
+         (shdr-off (fxand (fx+ (fx+ shstr-off (len shstr)) 7) -8))
+         (pad-sh (fx- shdr-off (fx+ shstr-off (len shstr))))
+         (ehdr (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                   (xav-sip-u64 0) (xav-sip-u16 2) (xav-sip-u16 183) (xav-sip-u32 1)
+                                   (xav-sip-u64 (fx+ tva koff)) (xav-sip-u64 64) (xav-sip-u64 shdr-off) (xav-sip-u32 0)
+                                   (xav-sip-u16 64) (xav-sip-u16 56) (xav-sip-u16 2) (xav-sip-u16 64) (xav-sip-u16 6) (xav-sip-u16 5))))
+         (shdrs (bytes-concat (list (xav-sip-a64-shdr 0 0 0 0 0 0 0 0 0 0)
+                                    (xav-sip-a64-shdr 1 1 6 tva 4096 tsz 0 0 32 0)
+                                    (xav-sip-a64-shdr 7 1 2 rva 8192 rsz 0 0 8 0)
+                                    (xav-sip-a64-shdr 15 2 0 0 sym-off (fx+ (len syms) ss-adj) 4
+                                      (if (fx> (len oob-sym) 0) 5 4) 8 24)
+                                    (xav-sip-a64-shdr 23 3 0 0 str-off (len strtab) 0 0 1 0)
+                                    (xav-sip-a64-shdr 31 3 0 0 shstr-off (len shstr) 0 0 1 0)))))
+    (bytes-concat (list ehdr (xav-sip-a64-phdr 5 4096 tva tsz) (xav-sip-a64-phdr 4 8192 rva rsz)
+                        (xav-sip-zeros-loop (fx- 4096 176) nil) tb (xav-sip-zeros-loop (fx- 4096 tsz) nil)
+                        rb (xav-sip-zeros-loop pad-sym nil) syms strtab shstr (xav-sip-zeros-loop pad-sh nil) shdrs))))
+
+(def- xav-sip-a64-mk-elf ((tb str) (rb str) (hsz i64) (ksz i64) (koff i64) (extra-syms str) (ss-adj i64)) -> str
+  (xav-sip-a64-mk-elf-ex tb rb 0 hsz ksz koff "" extra-syms ss-adj))
+
+;; Build a minimal 2-PT_LOAD x86-64 freestanding ELF64 fixture (RX `.text` at 0x2000000, R `.rodata` at 0x2001000).
+(def- xav-sip-x64-mk-elf ((tb str) (rb str) (extra-syms str)) -> str
+  (let* ((tva 33554432) (rva 33558528) (tsz (len tb)) (rsz (len rb))
+         (strtab (bytes-concat (list (bytes-byte 0) "kmain" (bytes-byte 0)
+                                     "xbx_dr_fs_u_0" (bytes-byte 0) "rogue" (bytes-byte 0))))
+         (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0)
+                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
+         (syms (bytes-concat (list (xav-sip-a64-sym 0 0 0 0 0) (xav-sip-a64-sym 0 3 1 tva 0)
+                                   (xav-sip-a64-sym 0 3 2 rva 0) (xav-sip-a64-sym 7 1 2 rva rsz)
+                                   (xav-sip-a64-sym 1 18 1 tva tsz) extra-syms)))
+         (seg-end (fx+ 8192 rsz))
+         (sym-off (fxand (fx+ seg-end 7) -8)) (pad-sym (fx- sym-off seg-end))
+         (str-off (fx+ sym-off (len syms))) (shstr-off (fx+ str-off (len strtab)))
+         (shdr-off (fxand (fx+ (fx+ shstr-off (len shstr)) 7) -8))
+         (pad-sh (fx- shdr-off (fx+ shstr-off (len shstr))))
+         (ehdr (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                   (xav-sip-u64 0) (xav-sip-u16 2) (xav-sip-u16 62) (xav-sip-u32 1)
+                                   (xav-sip-u64 tva) (xav-sip-u64 64) (xav-sip-u64 shdr-off) (xav-sip-u32 0)
+                                   (xav-sip-u16 64) (xav-sip-u16 56) (xav-sip-u16 2) (xav-sip-u16 64) (xav-sip-u16 6) (xav-sip-u16 5))))
+         (shdrs (bytes-concat (list (xav-sip-a64-shdr 0 0 0 0 0 0 0 0 0 0)
+                                    (xav-sip-a64-shdr 1 1 6 tva 4096 tsz 0 0 16 0)
+                                    (xav-sip-a64-shdr 7 1 2 rva 8192 rsz 0 0 8 0)
+                                    (xav-sip-a64-shdr 15 2 0 0 sym-off (len syms) 4 4 8 24)
+                                    (xav-sip-a64-shdr 23 3 0 0 str-off (len strtab) 0 0 1 0)
+                                    (xav-sip-a64-shdr 31 3 0 0 shstr-off (len shstr) 0 0 1 0)))))
+    (bytes-concat (list ehdr (xav-sip-a64-phdr 5 4096 tva tsz) (xav-sip-a64-phdr 4 8192 rva rsz)
+                        (xav-sip-zeros-loop (fx- 4096 176) nil) tb (xav-sip-zeros-loop (fx- 4096 tsz) nil)
+                        rb (xav-sip-zeros-loop pad-sym nil) syms strtab shstr (xav-sip-zeros-loop pad-sh nil) shdrs))))
+
+;; Build AArch64 freestanding MIR dump with customizable `helper` body, optional `oob-off`, and `.rodata` symbol list.
+(def- xav-sip-a64-fs-dump-h ((h-insts list) (h-calls list) (tgt str) (al i64) (rb str) (tsz i64) (hoff i64) (hsz i64)
+                             (ksz i64) (koff i64) oob-off (ro-syms list)) -> list
+  (let* ((k-insts '((lbl "kmain") (stp-pre 29 30 31 -2) (mov-rr 29 31) (dsb-sy) (isb) (dc-cvac 0)
+                    (mrs-sysreg 1 16642) (msr-sysreg 1 16640) (cbz 0 10) (tbz 0 63 10)
+                    (bl "helper") (lbl 10) (adr-lbl 2 "xbx_dr_fs_u_0") (ldr-b 3 2 0)
+                    (add-r 0 0 3) (ldp-post 29 30 31 2) (ret)))
+         (man (list 'fs-elf-manifest-v1 tgt al "kmain" "kmain" oob-off
+                (list (list "helper" "helper" hoff hsz) (list "kmain" "kmain" koff ksz))
+                (list (len rb) (xav-s3-sha256-hex rb) ro-syms)
+                (list (list 5 1107296256 1107296256 tsz tsz) (list 4 1107300352 1107300352 (len rb) (len rb))))))
+    (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+      (list (list "helper" 0 0 t h-insts nil
+              (list 'ev 1 (list 'csp-v1 0 -1 '(imap) '(def) '(use) (cons 'calls h-calls)) '(air-fn "helper")
+                    '(tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+            (list "kmain" 0 16 t k-insts nil
+              '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls (10 (call "helper") 1))) (air-fn "kmain")
+                   (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls)))))
+      man)))
+
+(def- xav-sip-a64-fs-dump ((dead-p bool) (tgt str) (al i64) (rb str) (tsz i64) (hsz i64) (ksz i64) (koff i64)) -> list
+  (xav-sip-a64-fs-dump-h
+    (if dead-p '((lbl "helper") (add-i 0 0 1) (ret) (lbl 99) (str-x 0 28 0) (ret))
+      '((lbl "helper") (add-i 0 0 1) (ret)))
+    nil tgt al rb tsz 0 hsz ksz koff nil (list (list "xbx_dr_fs_u_0" 0 (len rb)))))
+
+;; Re-encode an AArch64 freestanding MIR dump's leaves via the trusted native encoder for fixture generation.
+(def- xav-sip-a64-enc-text-ex ((comp str) (td str) (tag str) (dump list) (has-oob bool)) -> (values bool str) (!fs !exec)
+  (let* ((fns (xav-mir-dump-strip-ev-fns (nth 4 dump)))
+         (sp (xav-path-join td (cat tag "-sp.aln"))) (lp (xav-path-join td (cat tag "-lv.aln")))
+         (dp (xav-path-join td (cat tag "-dl.aln"))) (ob (xav-path-join td (cat tag "-tx.bin"))))
+    (write-file sp (cat "\"aarch64\" 32 " (if has-oob "t" "nil") " \"bytes\"\n"))
+    (write-file lp (cat (format-sexp (cons "helper" (nth 4 (nth 0 fns)))) "\n"
+                        (format-sexp (cons "kmain" (nth 4 (nth 1 fns)))) "\n"))
+    (write-file dp "(\"xbx_dr_fs_u_0\" . 4096)\n")
+    (bind (ok msg)
+      (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp
+                         "--aln-file-arg" lp "--aln-file-arg" dp "--out-elf" ob) (cat "encode a64 " tag))
+      (if ok (values t (read-file ob)) (values nil msg)))))
+
+(def- xav-sip-a64-enc-text ((comp str) (td str) (tag str) (dump list)) -> (values bool str) (!fs !exec)
+  (xav-sip-a64-enc-text-ex comp td tag dump nil))
+
+;; Test x86-64 duplicate `.rodata` manifest symbol + rogue `STT_OBJECT` rejection alongside positive control.
+(def- xav-sip-test-x64-dupro ((comp str) (td str) (rb str)) -> str (!fs !exec)
+  (let* ((rt-x (xav-rt-with-fs-target (xav-rt-with-cli-target (xav-rt-with-allow-priv-isa (xav-make-rt-tables-opts t)) "x86_64-none")))
+         (insts '((0 "xfn:kmain") (4 0 7) (21)))
+         (sp (xav-path-join td "x64dupro-sp.aln")) (lp (xav-path-join td "x64dupro-lv.aln"))
+         (dp (xav-path-join td "x64dupro-dl.aln")) (ob (xav-path-join td "x64dupro-tx.bin")))
+    (write-file sp "\"x86-64\" 16 nil \"bytes\"\n")
+    (write-file lp (cat (format-sexp (cons "kmain" '((0 "kmain") (4 0 7) (21)))) "\n"))
+    (write-file dp "(\"xbx_dr_fs_u_0\" . 4096)\n")
+    (bind (ok msg)
+      (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp
+                         "--aln-file-arg" lp "--aln-file-arg" dp "--out-elf" ob) "encode x64 dupro")
+      (if (not ok) msg
+        (let* ((tb (read-file ob)) (tsz (len tb)) (rsz (len rb))
+               (mk-d (lambda ((rs list)) -> list
+                       (list 'xa-air-mir-dump "x64-alien-s" nil nil
+                         (list (list "xfn:kmain" 0 0 t insts nil))
+                         (list 'fs-elf-manifest-v1 "x86_64-none" 16 "kmain" "kmain" nil
+                           (list (list "kmain" "kmain" 0 tsz))
+                           (list rsz (xav-s3-sha256-hex rb) rs)
+                           (list (list 5 33554432 33554432 tsz tsz) (list 4 33558528 33558528 rsz rsz))))))
+               (elf-ok (xav-sip-x64-mk-elf tb rb ""))
+               (elf-rog (xav-sip-x64-mk-elf tb rb (xav-sip-a64-sym 21 17 2 33558528 4)))
+               (d-ok (funcall mk-d (list (list "xbx_dr_fs_u_0" 0 rsz))))
+               (d-dup (funcall mk-d (list (list "xbx_dr_fs_u_0" 0 rsz) (list "xbx_dr_fs_u_0" 0 rsz)))))
+          (xav-sip-a64-run-all
+            (list (list "x64-dupro-pos" elf-ok d-ok "")
+                  (list "x64-dupro-neg" elf-rog d-dup "malformed .rodata info"))
+            comp td rt-x))))))
+
+;; Check one AArch64 `--verify-elf-mir` case expects `want` ("" = pass, else substring match).
+(def- xav-sip-a64-chk ((lbl str) (got str) (want str)) -> str
+  (cond
+    ((equal want "")
+     (if (equal got "") "" (cat "a64 elf-mir " lbl " failed: " got)))
+    ((and (not (equal got "")) (fx>= (string-find got want 0) 0)) "")
+    (t (cat "a64 elf-mir " lbl " expected '" want "', got '" got "'"))))
+
+;; Run one AArch64 `--verify-elf-mir` fixture case and match expected diagnostic substring `want` ("" = pass).
+(def- xav-sip-a64-run ((lbl str) (e str) d (comp str) (td str) (rt list) (want str)) -> str (!fs !exec)
+  (xav-sip-a64-chk lbl (xav-elf-bind-form-rt e d comp td rt) want))
+
+;; Run a list of AArch64 `--verify-elf-mir` cases, returning the first failure or "".
+(def- xav-sip-a64-run-all ((cs list) (comp str) (td str) (rt list)) -> str (!fs !exec)
+  (if (null cs) ""
+    (let* ((c (car cs))
+           (err (xav-sip-a64-run (nth 0 c) (nth 1 c) (nth 2 c) comp td rt (nth 3 c))))
+      (if (equal err "") (xav-sip-a64-run-all (cdr cs) comp td rt) err))))
+
+;; Test AArch64 post-trap dead tails, constant-pruned `bcond` dead blocks, and valid `(bl "rt_prim_oob") (brk 0)` pair.
+(def- xav-sip-test-a64-trap-dead ((comp str) (td str) (rb str) (elf str) (rt list)) -> str (!fs !exec)
+  (let* ((ro1 (list (list "xbx_dr_fs_u_0" 0 (len rb))))
+         (d-pt-st (xav-sip-a64-fs-dump-h
+                    '((lbl "helper") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 11) (bl "rt_prim_oob")
+                      (str-x 0 28 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
+                    '((4 (rt trap) 0)) "aarch64-none" 32 rb 96 0 28 64 32 0 ro1))
+         (d-pt-br (xav-sip-a64-fs-dump-h
+                    '((lbl "helper") (stp-pre 29 30 31 -2) (mov-rr 29 31) (cbz 0 11) (bl "rt_prim_oob")
+                      (b 99) (lbl 99) (str-x 0 28 0) (lbl 11) (ldp-post 29 30 31 2) (ret))
+                    '((4 (rt trap) 0)) "aarch64-none" 32 rb 96 0 32 64 32 0 ro1))
+         (d-cpr (xav-sip-a64-fs-dump-h
+                  '((lbl "helper") (movz 1 0 0) (movz 2 1 0) (cmp-r 1 2) (bcond "eq" 99)
+                    (add-i 0 0 1) (ret) (lbl 99) (str-x 0 28 0) (ret))
+                  nil "aarch64-none" 32 rb 96 0 32 64 32 nil ro1))
+         (h-ok '((lbl "helper") (cbz 0 11) (bl "rt_prim_oob") (brk 0) (lbl 11) (add-i 0 0 1) (ret)))
+         (d-tok0 (xav-sip-a64-fs-dump-h h-ok '((2 (rt trap) 0)) "aarch64-none" 32 rb 128 0 20 64 32 96 ro1)))
+    (bind (ok tb-tok) (xav-sip-a64-enc-text-ex comp td "a64trapok" d-tok0 t)
+      (if (not ok) tb-tok
+        (let* ((tsz (len tb-tok)) (oob-off (fx- tsz 4))
+               (d-tok (xav-sip-a64-fs-dump-h h-ok '((2 (rt trap) 0)) "aarch64-none" 32 rb tsz 0 20 64 32 oob-off ro1))
+               (elf-tok (xav-sip-a64-mk-elf-ex tb-tok rb 0 20 64 32
+                          (xav-sip-a64-sym 34 2 1 (fx+ 1107296256 oob-off) 4) "" 0)))
+          (xav-sip-a64-run-all
+            (list
+              (list "post-trap-store" elf d-pt-st "unreachable AArch64 instruction after noreturn trap")
+              (list "post-trap-branch" elf d-pt-br "unreachable AArch64 instruction")
+              (list "const-pruned-bcond" elf d-cpr "unreachable AArch64 instruction")
+              (list "trap-brk0-pos" elf-tok d-tok ""))
+            comp td rt))))))
+
+;; Build a customizable AArch64 ELF64 fixture to test `.symtab`/`.strtab` header invariants (extra section, strtab[0], sh_info, STT_SECTION VA).
+(def- xav-sip-a64-mk-elf-hdr ((tb str) (rb str) (sinfo i64) (sec1-va i64) (str0 i64) (ex-ty i64)) -> str
+  (let* ((tva 1107296256)
+         (rva 1107300352)
+         (tsz (len tb))
+         (rsz (len rb))
+         (strtab (bytes-concat (list (bytes-byte str0) "helper" (bytes-byte 0) "kmain" (bytes-byte 0)
+                                     "xbx_dr_fs_u_0" (bytes-byte 0))))
+         (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0)
+                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
+         (syms (bytes-concat (list (xav-sip-a64-sym 0 0 0 0 0) (xav-sip-a64-sym 0 3 1 sec1-va 0)
+                                   (xav-sip-a64-sym 0 3 2 rva 0) (xav-sip-a64-sym 14 1 2 rva rsz)
+                                   (xav-sip-a64-sym 1 18 1 tva 8) (xav-sip-a64-sym 8 18 1 (fx+ tva 32) 64))))
+         (seg-end (fx+ 8192 rsz))
+         (sym-off (fxand (fx+ seg-end 7) -8))
+         (pad-sym (fx- sym-off seg-end))
+         (str-off (fx+ sym-off (len syms)))
+         (shstr-off (fx+ str-off (len strtab)))
+         (shdr-off (fxand (fx+ (fx+ shstr-off (len shstr)) 7) -8))
+         (pad-sh (fx- shdr-off (fx+ shstr-off (len shstr))))
+         (shnum (if (fx> ex-ty 0) 7 6))
+         (ehdr (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                   (xav-sip-u64 0) (xav-sip-u16 2) (xav-sip-u16 183) (xav-sip-u32 1)
+                                   (xav-sip-u64 (fx+ tva 32)) (xav-sip-u64 64) (xav-sip-u64 shdr-off) (xav-sip-u32 0)
+                                   (xav-sip-u16 64) (xav-sip-u16 56) (xav-sip-u16 2) (xav-sip-u16 64) (xav-sip-u16 shnum) (xav-sip-u16 5)))))
+    (->> (if (fx> ex-ty 0) (xav-sip-a64-shdr 15 ex-ty 0 0 sym-off (len syms) 4 sinfo 8 24) "")
+      (list (xav-sip-a64-shdr 0 0 0 0 0 0 0 0 0 0)
+        (xav-sip-a64-shdr 1 1 6 tva 4096 tsz 0 0 32 0)
+        (xav-sip-a64-shdr 7 1 2 rva 8192 rsz 0 0 8 0)
+        (xav-sip-a64-shdr 15 2 0 0 sym-off (len syms) 4 sinfo 8 24)
+        (xav-sip-a64-shdr 23 3 0 0 str-off (len strtab) 0 0 1 0)
+        (xav-sip-a64-shdr 31 3 0 0 shstr-off (len shstr) 0 0 1 0))
+      bytes-concat
+      (list ehdr
+        (xav-sip-a64-phdr 5 4096 tva tsz)
+        (xav-sip-a64-phdr 4 8192 rva rsz)
+        (xav-sip-zeros-loop (fx- 4096 176) nil)
+        tb
+        (xav-sip-zeros-loop (fx- 4096 tsz) nil)
+        rb
+        (xav-sip-zeros-loop pad-sym nil)
+        syms
+        strtab
+        shstr
+        (xav-sip-zeros-loop pad-sh nil))
+      bytes-concat)))
+
+;; Build a 3-PT_LOAD (RX `.text`, R `.rodata`, RW `.data`) AArch64 ELF placing `xbx_dr_fs_u_0` inside the RW `.data` segment.
+(def- xav-sip-a64-mk-elf-3seg ((tb str) (rb str)) -> str
+  (let* ((tva 1107296256) (rva 1107300352) (dva 1107304448) (tsz (len tb)) (rsz (len rb))
+         (strtab (bytes-concat (list (bytes-byte 0) "helper" (bytes-byte 0) "kmain" (bytes-byte 0)
+                                     "xbx_dr_fs_u_0" (bytes-byte 0))))
+         (shstr (bytes-concat (list (bytes-byte 0) ".text" (bytes-byte 0) ".rodata" (bytes-byte 0) ".data" (bytes-byte 0)
+                                    ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0))))
+         (syms (bytes-concat (list (xav-sip-a64-sym 0 0 0 0 0) (xav-sip-a64-sym 0 3 1 tva 0)
+                                   (xav-sip-a64-sym 0 3 2 rva 0) (xav-sip-a64-sym 0 3 3 dva 0)
+                                   (xav-sip-a64-sym 14 1 3 dva rsz)
+                                   (xav-sip-a64-sym 1 18 1 tva 8) (xav-sip-a64-sym 8 18 1 (fx+ tva 32) 64))))
+         (seg-end (fx+ 12288 rsz))
+         (sym-off (fxand (fx+ seg-end 7) -8)) (pad-sym (fx- sym-off seg-end))
+         (str-off (fx+ sym-off (len syms))) (shstr-off (fx+ str-off (len strtab)))
+         (shdr-off (fxand (fx+ (fx+ shstr-off (len shstr)) 7) -8))
+         (pad-sh (fx- shdr-off (fx+ shstr-off (len shstr))))
+         (ehdr (bytes-concat (list (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (bytes-byte 0)
+                                   (xav-sip-u64 0) (xav-sip-u16 2) (xav-sip-u16 183) (xav-sip-u32 1)
+                                   (xav-sip-u64 (fx+ tva 32)) (xav-sip-u64 64) (xav-sip-u64 shdr-off) (xav-sip-u32 0)
+                                   (xav-sip-u16 64) (xav-sip-u16 56) (xav-sip-u16 3) (xav-sip-u16 64) (xav-sip-u16 7) (xav-sip-u16 6))))
+         (shdrs (bytes-concat (list (xav-sip-a64-shdr 0 0 0 0 0 0 0 0 0 0)
+                                    (xav-sip-a64-shdr 1 1 6 tva 4096 tsz 0 0 32 0)
+                                    (xav-sip-a64-shdr 7 1 2 rva 8192 rsz 0 0 8 0)
+                                    (xav-sip-a64-shdr 15 1 3 dva 12288 rsz 0 0 8 0)
+                                    (xav-sip-a64-shdr 21 2 0 0 sym-off (len syms) 5 5 8 24)
+                                    (xav-sip-a64-shdr 29 3 0 0 str-off (len strtab) 0 0 1 0)
+                                    (xav-sip-a64-shdr 37 3 0 0 shstr-off (len shstr) 0 0 1 0)))))
+    (bytes-concat (list ehdr (xav-sip-a64-phdr 5 4096 tva tsz) (xav-sip-a64-phdr 4 8192 rva rsz)
+                        (xav-sip-a64-phdr 6 12288 dva rsz) (xav-sip-zeros-loop (fx- 4096 232) nil)
+                        tb (xav-sip-zeros-loop (fx- 4096 tsz) nil) rb (xav-sip-zeros-loop (fx- 4096 rsz) nil)
+                        rb (xav-sip-zeros-loop pad-sym nil) syms strtab shstr (xav-sip-zeros-loop pad-sh nil) shdrs))))
+
+;; R3 seal tests: unvisited label-only vs real dead ops, MIR jump-table rejection, 3-seg RW .rodata rejection,
+;; `.symtab`/`.strtab` header invariants, and 7-element AArch64 dump `(a64-target ...)` enforcement.
+(def- xav-sip-test-a64-r3-seal ((comp str) (td str) (rb str) (tb1 str) (elf str) (d-ok list) (rt list)) -> str (!fs !exec)
+  (let* ((ro1 (list (list "xbx_dr_fs_u_0" 0 (len rb))))
+         (d-lbl-ok (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret) (lbl 99)) nil "aarch64-none" 32 rb 96 0 8 64 32 nil ro1))
+         (d-lbl-bad (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret) (lbl 50) (str-x 0 28 0) (ret)) nil "aarch64-none" 32 rb 96 0 16 64 32 nil ro1))
+         (man-ok (nth 5 d-ok))
+         (d7-ok (list (nth 0 d-ok) (nth 1 d-ok) (nth 2 d-ok) (nth 3 d-ok) (nth 4 d-ok) '(a64-target "aarch64-none" "") man-ok))
+         (d7-app (list (nth 0 d-ok) (nth 1 d-ok) (nth 2 d-ok) (nth 3 d-ok) (nth 4 d-ok) '(a64-target "aarch64-apple-none" "") man-ok))
+         (rt-nocli (xav-rt-with-fs-target (xav-rt-with-allow-priv-isa (xav-make-rt-tables-opts t))))
+         (elf-3seg (xav-sip-a64-mk-elf-3seg tb1 rb))
+         (d-3seg (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil (nth 4 d-ok)
+                   (list 'fs-elf-manifest-v1 "aarch64-none" 32 "kmain" "kmain" nil
+                     (list (list "helper" "helper" 0 8) (list "kmain" "kmain" 32 64))
+                     (list (len rb) (xav-s3-sha256-hex rb) (list (list "xbx_dr_fs_u_0" 4096 (len rb))))
+                     (list (list 5 1107296256 1107296256 96 96) (list 4 1107300352 1107300352 (len rb) (len rb))
+                           (list 6 1107304448 1107304448 (len rb) (len rb))))))
+         (d-ro-oob (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret)) nil "aarch64-none" 32 rb 96 0 8 64 32 nil
+                     (list (list "xbx_dr_fs_u_0" 4096 (len rb)))))
+         (jt-h '((lbl "helper") (and-bm 1 0 0 0) (adr-lbl 2 "xjtbl_0") (ldr-rx 3 2 1 1) (br 3)
+                 (lbl ".La0") (movz 0 1 0) (ret) (lbl ".La1") (movz 0 2 0) (ret)))
+         (mk-jt (lambda ((slots list)) -> list
+                  (list 'xa-air-a64-mir-dump-v2 "a64-alien-s" nil nil
+                    (list (list "helper" 0 0 t jt-h (list (cons "xjtbl_0" slots))
+                            '(ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn "helper")
+                                 (tier2-v1 (sig (params i64) (rets i64) legacy) (layout (0 i64 gpr 0)) 0 0 (entry-copy 0 0) (calls))))
+                          (nth 1 (nth 4 d-ok))) man-ok)))
+         (d-jt1 (funcall mk-jt '(".La0" ".La1")))
+         (d-jt2 (funcall mk-jt '(".La1" ".La0")))
+         (e1 (cond
+               ((not (equal (xav-s3-kimg-err elf-3seg) ""))
+                (cat "3-seg ELF fixture rejected by kimg: " (xav-s3-kimg-err elf-3seg)))
+               (t (xav-sip-a64-run-all
+                    (list
+                      (list "lbl-only-unvis-pos" elf d-lbl-ok "")
+                      (list "lbl-then-store-neg" elf d-lbl-bad "unreachable AArch64 instruction")
+                      (list "jtbl-mir-neg" elf d-jt1 "unauthenticated MIR jump tables")
+                      (list "jtbl-swapped-neg" elf d-jt2 "unauthenticated MIR jump tables")
+                      (list "rodata-rw-3seg-neg" elf-3seg d-3seg "PF_R PT_LOAD segment")
+                      (list "rodata-off-oob-neg" elf d-ro-oob "outside hashed R .rodata bounds")
+                      (list "dup-symtab-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 4 1107296256 0 2) d-ok "duplicate SHT_SYMTAB")
+                      (list "dynsym-sec-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 4 1107296256 0 11) d-ok "forbids SHT_DYNSYM")
+                      (list "strtab-nonnul-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 4 1107296256 65 0) d-ok "NUL byte")
+                      (list "shinfo-glob-lo-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 5 1107296256 0 0) d-ok "sh_info")
+                      (list "shinfo-loc-hi-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 3 1107296256 0 0) d-ok "sh_info")
+                      (list "stt-sec-bad-va-neg" (xav-sip-a64-mk-elf-hdr tb1 rb 4 1107296260 0 0) d-ok "STT_SECTION")
+                      (list "dump7-a64-pos" elf d7-ok "")
+                      (list "dump7-apple-cli-neg" elf d7-app "disagrees with manifest/ELF target"))
+                    comp td rt)))))
+    (if (not (equal e1 "")) e1
+      (let ((e2 (xav-sip-a64-run "dump7-apple-nocli-neg" elf d7-app comp td rt-nocli "disagrees with manifest/ELF target")))
+        (if (not (equal e2 "")) e2
+          (bind (ok7 msg7 _af _mf _mi) (xav-verify-dump-form-bound-rt d7-app rt "aarch64" t)
+            (if (and (not ok7) (fx>= (string-find msg7 "does not match requested --target" 0) 0))
+              "" (cat "dump7 standalone target check failed: ok=" (str ok7) " msg=" msg7))))))))
+
+;; End-to-end AArch64 freestanding `--verify-elf-mir --air-file` positive & negative regression suite.
+(def- xav-sip-test-a64-fs-binding ((comp str) (td str)) -> str (!fs !exec)
+  (let* ((rb "AlienA64")
+         (rt0 (xav-rt-with-fs-target (xav-rt-with-cli-target (xav-rt-with-a64-target (xav-rt-with-allow-priv-isa (xav-make-rt-tables-opts t)) "aarch64-none" nil) "aarch64-none")))
+         (d-ok (xav-sip-a64-fs-dump nil "aarch64-none" 32 rb 96 8 64 32))
+         (d-dead (xav-sip-a64-fs-dump t "aarch64-none" 32 rb 96 16 64 32)))
+    (bind (ok1 tb1) (xav-sip-a64-enc-text comp td "a64pos" d-ok)
+      (if (not ok1) tb1
+        (bind (ok2 tb2) (xav-sip-a64-enc-text comp td "a64dead" d-dead)
+          (if (not ok2) tb2
+            (let* ((elf (xav-sip-a64-mk-elf tb1 rb 8 64 32 "" 0))
+                   (elf-dead (xav-sip-a64-mk-elf tb2 rb 16 64 32 "" 0))
+                   (elf-efn (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 18 1 1107296260 4) 0))
+                   (elf-dup (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 1 18 1 1107296256 8) 0))
+                   (elf-bsec (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 18 2 1107300352 4) 0))
+                   (elf-eobj (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 17 2 1107300352 4) 0))
+                   (elf-notype (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 16 1 1107296256 4) 0))
+                   (elf-ifunc (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 26 1 1107296256 4) 0))
+                   (elf-weak (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym 28 34 1 1107296260 4) 0))
+                   (elf-oth (xav-sip-a64-mk-elf tb1 rb 8 64 32 (xav-sip-a64-sym-o 28 18 2 1 1107296260 4) 0))
+                   (elf-bsym (xav-sip-a64-mk-elf tb1 rb 8 64 32 "" -1))
+                   (d-notgt (xav-sip-a64-fs-dump nil "" 32 rb 96 8 64 32))
+                   (d-badal (xav-sip-a64-fs-dump nil "aarch64-none" 1 rb 96 8 64 32))
+                   (d-dupro (xav-sip-a64-fs-dump-h '((lbl "helper") (add-i 0 0 1) (ret)) nil "aarch64-none" 32 rb 96 0 8 64 32 nil
+                              (list (list "xbx_dr_fs_u_0" 0 (len rb)) (list "xbx_dr_fs_u_0" 0 (len rb)))))
+                   (e1 (xav-sip-a64-run-all
+                         (list
+                           (list "pos" elf d-ok "")
+                           (list "tamper-text" (xav-sip-test-flip elf 4096) d-ok "differ from re-encoded verified MIR")
+                           (list "tamper-rodata" (xav-sip-test-flip elf 8192) d-ok "SHA-256 digest disagrees")
+                           (list "dead-code" elf-dead d-dead "unreachable AArch64 instruction")
+                           (list "extra-fn-sym" elf-efn d-ok "extra STT_FUNC")
+                           (list "dup-fn-sym" elf-dup d-ok "duplicate STT_FUNC")
+                           (list "bad-fn-sec" elf-bsec d-ok "not in .text")
+                           (list "extra-obj-sym" elf-eobj d-ok "extra STT_OBJECT")
+                           (list "dup-ro-sym-a64" elf-eobj d-dupro "malformed .rodata info")
+                           (list "extra-notype" elf-notype d-ok "unsupported symbol type 0")
+                           (list "extra-ifunc" elf-ifunc d-ok "unsupported symbol type 10")
+                           (list "weak-fn-sym" elf-weak d-ok "unsupported binding 2")
+                           (list "nonzero-st-other" elf-oth d-ok "non-zero st_other")
+                           (list "bad-symtab-sz" elf-bsym d-ok "missing .symtab")
+                           (list "empty-man-tgt" elf d-notgt "manifest target")
+                           (list "bad-man-align" elf d-badal "leaf-align")
+                           (list "trunc-elf" (sub elf 0 64) d-ok "freestanding ELF header invalid"))
+                         comp td rt0)))
+              (cond
+                ((not (equal e1 "")) e1)
+                (t (let ((e2 (xav-sip-test-a64-trap-dead comp td rb elf rt0)))
+                     (if (not (equal e2 "")) e2
+                       (let ((e3 (xav-sip-test-x64-dupro comp td rb)))
+                         (if (not (equal e3 "")) e3
+                           (xav-sip-test-a64-r3-seal comp td rb tb1 elf d-ok rt0))))))))))))))
+
 ;; Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 (def xav-sip-selftest ((comp str) (td str)) -> str (!fs !exec)
   (let* ((dump (xav-sip-test-dump)) (fns (nth 4 dump))
@@ -118,12 +513,14 @@
          (err-ret (xav-sip-test-mir-err (xav-sip-test-return-dump) "frame pointer passed in rax to <return>"))
          (err-count (xav-sip-test-mir-err (xav-sip-test-count-dump nil) "staged-array count in rdi"))
          (err-final (xav-sip-final-ir-loop comp (xav-sip-final-ir-cases)))
-         (err-parity (xav-sip-verify-ir-parity comp td)))
+         (err-parity (xav-sip-verify-ir-parity comp td))
+         (err-a64 (xav-sip-test-a64-fs-binding comp td)))
     (cond
       ((not (equal err-ret "")) err-ret)
       ((not (equal err-count "")) err-count)
       ((not (equal err-final "")) err-final)
       ((not (equal err-parity "")) err-parity)
+      ((not (equal err-a64 "")) err-a64)
       (t
        (bind (ok-count msg-count _af _mf _mi)
          (xav-verify-air-form-rt (xav-sip-test-count-dump t) (xav-make-rt-tables-opts t))
