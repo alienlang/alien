@@ -1,0 +1,1019 @@
+;;; bench/u64/oracle_check_core.aln -- Pure arbitrary-precision exact-integer oracle core for Alien's 25 u64 ALU
+;;; builtins (compiles with --strict-types --caps none -O2 --verify-ir).
+;;;
+;;; Implements every u64 ALU operation from first principles using exact arbitrary-precision integers (never calling
+;;; any u64* or i64-popcnt/ctz/clz builtin), computes exact S-expression expectations for:
+;;;   1. tests/regress/codegen/u64_alu_test.expected
+;;;   2. bench/u64/u64_wasm_values.aln (61 op + 5 interop + loop-eq vectors)
+;;;   3. bench/u64/results.json (strict RFC 8259 JSON, bit-exact Python round/median/quantiles, ratios, checksums)
+;;; Also provides strict CLI parsing (exit 0 on --help, exit 2 on invalid/duplicate/overflow/dash-leading flags) and
+;;; pure RLIMIT_FSIZE / /proc/self/fdinfo regular-file write-admission parsers.
+
+(module oracle_check_core
+  (import result :as res)
+  (import sjson :as j)
+  (export
+    ;; Exact reference math (independent of u64* builtins)
+    mask64 mod64 p63 p60
+    ref-u64 ref-u64-to-i64 ref-u64-not ref-u64-bswap
+    ref-u64-add ref-u64-sub ref-u64-mul ref-u64-mulhi
+    ref-u64-div ref-u64-rem ref-u64-add-carry ref-u64-sub-borrow
+    ref-u64-and ref-u64-or ref-u64-xor
+    ref-u64-shl ref-u64-shr ref-u64-sar ref-u64-rotl ref-u64-rotr
+    ref-u64-eq ref-u64-lt ref-u64-le ref-u64-gt ref-u64-ge
+    ref-i64-popcnt ref-i64-ctz ref-i64-clz
+    ref-u64-and-bits ref-u64-or-bits ref-u64-xor-bits
+    ;; Expected corpora and checks
+    expected-regress-sexp expected-wasm-values-sexp
+    check-regress-expected check-wasm-values-output check-results-json
+    round-to sort-ms median quartile
+    pass-line
+    ;; CLI parsing
+    Args make-args args-root args-expected args-wasm-values args-results args-alien-eval args-timeout
+    Cli Help Bad Run parse-args usage-text help-text
+    ;; Pure RLIMIT_FSIZE + fdinfo parsers
+    FsizeLimit FsizeUnlimited FsizeBytes FsizeInvalid
+    FdInfo make-fdinfo fdinfo-pos fdinfo-append
+    parse-fsize-limit parse-fdinfo fd-write-admitted)
+
+  (type StrList (list str))
+
+  ;; ---- Constants ----
+
+  ;; 2^64 - 1 = 0xFFFFFFFFFFFFFFFF.
+  (def mask64 () -> int 18446744073709551615)
+
+  ;; 2^64.
+  (def mod64 () -> int 18446744073709551616)
+
+  ;; 2^63.
+  (def p63 () -> int 9223372036854775808)
+
+  ;; 2^60.
+  (def p60 () -> int 1152921504606846976)
+
+  ;; 2^32.
+  (def- p32 () -> int 4294967296)
+
+  ;; Signed 64-bit integer maximum (2^63 - 1).
+  (def- int64-max () -> int 9223372036854775807)
+
+  ;; ---- Arbitrary-precision exact-integer oracle math (zero u64* builtin calls) ----
+
+  ;; Exact 2^e computed by repeated doubling.
+  (def- pow2-loop ((e i64) (acc int)) -> int
+    (if (fx<= e 0) acc (pow2-loop (fx- e 1) (* acc 2))))
+
+  ;; Exact 2^e for e >= 0.
+  (def- pow2 ((e i64)) -> int
+    (pow2-loop e 1))
+
+  ;; Canonical representative of x modulo 2^64 in [0, 2^64 - 1].
+  (def ref-u64 ((x int)) -> int
+    (let ((r (mod x (mod64))))
+      (if (< r 0) (+ r (mod64)) r)))
+
+  ;; Reinterpret x mod 2^64 as signed two's-complement in [-2^63, 2^63 - 1].
+  (def ref-u64-to-i64 ((x int)) -> int
+    (let ((v (ref-u64 x)))
+      (if (>= v (p63)) (- v (mod64)) v)))
+
+  ;; Bitwise NOT of x mod 2^64: (2^64 - 1) - u64(x).
+  (def ref-u64-not ((x int)) -> int
+    (- (mask64) (ref-u64 x)))
+
+  ;; Reverse the 8 little-endian bytes of v in [0, 2^64 - 1].
+  (def- bswap-loop ((v int) (k i64) (acc int)) -> int
+    (if (fx>= k 8)
+      acc
+      (bswap-loop (/ v 256) (fx+ k 1) (+ (* acc 256) (mod v 256)))))
+
+  ;; Byte-swap of x mod 2^64.
+  (def ref-u64-bswap ((x int)) -> int
+    (bswap-loop (ref-u64 x) 0 0))
+
+  ;; Wrapping 64-bit addition: (u64(a) + u64(b)) mod 2^64.
+  (def ref-u64-add ((a int) (b int)) -> int
+    (mod (+ (ref-u64 a) (ref-u64 b)) (mod64)))
+
+  ;; Wrapping 64-bit subtraction: (u64(a) - u64(b)) mod 2^64.
+  (def ref-u64-sub ((a int) (b int)) -> int
+    (ref-u64 (- (ref-u64 a) (ref-u64 b))))
+
+  ;; Wrapping 64-bit multiplication: (u64(a) * u64(b)) mod 2^64.
+  (def ref-u64-mul ((a int) (b int)) -> int
+    (mod (* (ref-u64 a) (ref-u64 b)) (mod64)))
+
+  ;; Upper 64 bits of 64x64 -> 128 unsigned product: floor((u64(a) * u64(b)) / 2^64).
+  (def ref-u64-mulhi ((a int) (b int)) -> int
+    (/ (* (ref-u64 a) (ref-u64 b)) (mod64)))
+
+  ;; Unsigned 64-bit division, failing cleanly with Err on wrapped zero divisor.
+  (def ref-u64-div ((a int) (b int)) -> (res/Result int str)
+    (let ((ub (ref-u64 b)))
+      (if (= ub 0) (res/Err "Division by zero") (res/Ok (/ (ref-u64 a) ub)))))
+
+  ;; Unsigned 64-bit remainder, failing cleanly with Err on wrapped zero divisor.
+  (def ref-u64-rem ((a int) (b int)) -> (res/Result int str)
+    (let ((ub (ref-u64 b)))
+      (if (= ub 0) (res/Err "Division by zero") (res/Ok (mod (ref-u64 a) ub)))))
+
+  ;; Carry out of unsigned 64-bit addition: 1 iff u64(a) + u64(b) >= 2^64, else 0.
+  (def ref-u64-add-carry ((a int) (b int)) -> i64
+    (if (>= (+ (ref-u64 a) (ref-u64 b)) (mod64)) 1 0))
+
+  ;; Borrow out of unsigned 64-bit subtraction: 1 iff u64(a) < u64(b), else 0.
+  (def ref-u64-sub-borrow ((a int) (b int)) -> i64
+    (if (< (ref-u64 a) (ref-u64 b)) 1 0))
+
+  ;; Narrow an exact integer known to lie in [0, 63] to i64 without unsafe casts.
+  (def- narrow-0-63 ((x int) (i i64)) -> i64
+    (if (or (fx>= i 63) (= x i)) i (narrow-0-63 x (fx+ i 1))))
+
+  ;; Shift/rotate amount: u64(k) mod 64 as i64 in [0, 63].
+  (def- shift-amt ((k int)) -> i64
+    (narrow-0-63 (mod (ref-u64 k) 64) 0))
+
+  ;; Exact 1-bit bitwise combination over 64 bits (op: 0=and, 1=or, 2=xor). Pure exact arithmetic.
+  (def- bitop-64 ((a int) (b int) (op i64) (bit i64) (weight int) (acc int)) -> int
+    (if (fx>= bit 64)
+      acc
+      (let* ((ba (mod a 2))
+             (bb (mod b 2))
+             (r (cond
+                  ((fx= op 0) (if (and (= ba 1) (= bb 1)) 1 0))
+                  ((fx= op 1) (if (or (= ba 1) (= bb 1)) 1 0))
+                  (t (if (= ba bb) 0 1)))))
+        (bitop-64 (/ a 2) (/ b 2) op (fx+ bit 1) (* weight 2) (if (fx= r 1) (+ acc weight) acc)))))
+
+  ;; Reference 1-bit exact BigInt AND (used by pure tests to cross-check the 32-bit-limb implementation).
+  (def ref-u64-and-bits ((a int) (b int)) -> int
+    (bitop-64 (ref-u64 a) (ref-u64 b) 0 0 1 0))
+
+  ;; Reference 1-bit exact BigInt OR (used by pure tests to cross-check the 32-bit-limb implementation).
+  (def ref-u64-or-bits ((a int) (b int)) -> int
+    (bitop-64 (ref-u64 a) (ref-u64 b) 1 0 1 0))
+
+  ;; Reference 1-bit exact BigInt XOR (used by pure tests to cross-check the 32-bit-limb implementation).
+  (def ref-u64-xor-bits ((a int) (b int)) -> int
+    (bitop-64 (ref-u64 a) (ref-u64 b) 2 0 1 0))
+
+  ;; Narrow a non-negative exact integer < 2^32 to i64 using 4 base-256 bytes (strict-types safe, no u64 builtins).
+  (def- narrow-byte ((x int) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi)
+      lo
+      (let ((mid (fx/ (fx+ lo hi) 2)))
+        (if (<= x mid) (narrow-byte x lo mid) (narrow-byte x (fx+ mid 1) hi)))))
+
+  ;; Convert an exact integer in [0, 2^32 - 1] to i64 via four exact base-256 digits.
+  (def- exact-u32-to-i64 ((v int)) -> i64
+    (let* ((b0 (narrow-byte (mod v 256) 0 255))
+           (v1 (/ v 256))
+           (b1 (narrow-byte (mod v1 256) 0 255))
+           (v2 (/ v1 256))
+           (b2 (narrow-byte (mod v2 256) 0 255))
+           (b3 (narrow-byte (mod (/ v2 256) 256) 0 255)))
+      (fx+ b0 (fx+ (fx* b1 256) (fx+ (fx* b2 65536) (fx* b3 16777216))))))
+
+  ;; Bitwise AND of u64(a) and u64(b) via exact 32-bit limb decomposition (independent of u64 builtins).
+  (def ref-u64-and ((a int) (b int)) -> int
+    (let* ((ua (ref-u64 a)) (ub (ref-u64 b))
+           (lo (fxand (exact-u32-to-i64 (mod ua (p32))) (exact-u32-to-i64 (mod ub (p32)))))
+           (hi (fxand (exact-u32-to-i64 (/ ua (p32))) (exact-u32-to-i64 (/ ub (p32))))))
+      (+ (* hi (p32)) lo)))
+
+  ;; Bitwise OR of u64(a) and u64(b) via exact 32-bit limb decomposition (independent of u64 builtins).
+  (def ref-u64-or ((a int) (b int)) -> int
+    (let* ((ua (ref-u64 a)) (ub (ref-u64 b))
+           (lo (fxor (exact-u32-to-i64 (mod ua (p32))) (exact-u32-to-i64 (mod ub (p32)))))
+           (hi (fxor (exact-u32-to-i64 (/ ua (p32))) (exact-u32-to-i64 (/ ub (p32))))))
+      (+ (* hi (p32)) lo)))
+
+  ;; Bitwise XOR of u64(a) and u64(b) via exact 32-bit limb decomposition (independent of u64 builtins).
+  (def ref-u64-xor ((a int) (b int)) -> int
+    (let* ((ua (ref-u64 a)) (ub (ref-u64 b))
+           (lo (fxxor (exact-u32-to-i64 (mod ua (p32))) (exact-u32-to-i64 (mod ub (p32)))))
+           (hi (fxxor (exact-u32-to-i64 (/ ua (p32))) (exact-u32-to-i64 (/ ub (p32))))))
+      (+ (* hi (p32)) lo)))
+
+  ;; Logical left shift by u64(k) mod 64, wrapped mod 2^64.
+  (def ref-u64-shl ((a int) (k int)) -> int
+    (mod (* (ref-u64 a) (pow2 (shift-amt k))) (mod64)))
+
+  ;; Logical right shift by u64(k) mod 64.
+  (def ref-u64-shr ((a int) (k int)) -> int
+    (/ (ref-u64 a) (pow2 (shift-amt k))))
+
+  ;; Arithmetic right shift of signed 64-bit a by u64(k) mod 64, returned in [0, 2^64 - 1].
+  (def ref-u64-sar ((a int) (k int)) -> int
+    (ref-u64 (/ (ref-u64-to-i64 a) (pow2 (shift-amt k)))))
+
+  ;; Rotate left by u64(k) mod 64.
+  (def ref-u64-rotl ((a int) (k int)) -> int
+    (let ((s (shift-amt k)) (v (ref-u64 a)))
+      (if (fx= s 0)
+        v
+        (mod (+ (* v (pow2 s)) (/ v (pow2 (fx- 64 s)))) (mod64)))))
+
+  ;; Rotate right by u64(k) mod 64.
+  (def ref-u64-rotr ((a int) (k int)) -> int
+    (let ((s (shift-amt k)) (v (ref-u64 a)))
+      (if (fx= s 0)
+        v
+        (mod (+ (/ v (pow2 s)) (* v (pow2 (fx- 64 s)))) (mod64)))))
+
+  ;; Unsigned 64-bit equality.
+  (def ref-u64-eq ((a int) (b int)) -> bool (= (ref-u64 a) (ref-u64 b)))
+
+  ;; Unsigned 64-bit less-than.
+  (def ref-u64-lt ((a int) (b int)) -> bool (< (ref-u64 a) (ref-u64 b)))
+
+  ;; Unsigned 64-bit less-or-equal.
+  (def ref-u64-le ((a int) (b int)) -> bool (<= (ref-u64 a) (ref-u64 b)))
+
+  ;; Unsigned 64-bit greater-than.
+  (def ref-u64-gt ((a int) (b int)) -> bool (> (ref-u64 a) (ref-u64 b)))
+
+  ;; Unsigned 64-bit greater-or-equal.
+  (def ref-u64-ge ((a int) (b int)) -> bool (>= (ref-u64 a) (ref-u64 b)))
+
+  ;; Population count loop over v in [0, 2^64 - 1].
+  (def- popcnt-loop ((v int) (acc i64)) -> i64
+    (if (= v 0) acc (popcnt-loop (/ v 2) (if (= (mod v 2) 1) (fx+ acc 1) acc))))
+
+  ;; Number of 1 bits in u64(x).
+  (def ref-i64-popcnt ((x int)) -> i64
+    (popcnt-loop (ref-u64 x) 0))
+
+  ;; Count trailing zero bits of positive v.
+  (def- ctz-loop ((v int) (acc i64)) -> i64
+    (if (= (mod v 2) 1) acc (ctz-loop (/ v 2) (fx+ acc 1))))
+
+  ;; Count trailing zero bits of u64(x) (64 for 0).
+  (def ref-i64-ctz ((x int)) -> i64
+    (let ((v (ref-u64 x)))
+      (if (= v 0) 64 (ctz-loop v 0))))
+
+  ;; Bit length of positive v.
+  (def- bitlen-loop ((v int) (acc i64)) -> i64
+    (if (= v 0) acc (bitlen-loop (/ v 2) (fx+ acc 1))))
+
+  ;; Count leading zero bits of u64(x) (64 for 0).
+  (def ref-i64-clz ((x int)) -> i64
+    (let ((v (ref-u64 x)))
+      (if (= v 0) 64 (fx- 64 (bitlen-loop v 0)))))
+
+  ;; Unwrap an exact division/remainder known to have a nonzero divisor.
+  (def- must-int ((r (res/Result int str))) -> int
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; ---- Typed S-expression values and linear serializer ----
+
+  ;; Exact S-expression node matching Python's sexp() output.
+  (data SVal
+    (SBool (b bool))
+    (SInt (n int))
+    (SStr (s str))
+    (SList (xs (list SVal))))
+
+  ;; Append space-separated SVal elements into sb.
+  (def- fmt-slist ((xs (list SVal)) (first bool) (sb !strbuf)) -> !strbuf
+    (if (null xs)
+      sb
+      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 32)))
+             ((sb2 !strbuf) (fmt-sval (car xs) sb1)))
+        (fmt-slist (cdr xs) nil sb2))))
+
+  ;; Append SVal v into sb in linear time.
+  (def- fmt-sval ((v SVal) (sb !strbuf)) -> !strbuf
+    (match v
+      ((SBool b) (strbuf-push-str! sb (if b "t" "nil")))
+      ((SInt n) (strbuf-push-str! sb (str n)))
+      ((SStr s) (strbuf-push-str! sb (j/encode s)))
+      ((SList xs)
+       (let* (((sb1 !strbuf) (strbuf-push-byte! sb 40))
+              ((sb2 !strbuf) (fmt-slist xs t sb1)))
+         (strbuf-push-byte! sb2 41)))))
+
+  ;; Format SVal to canonical Alien S-expression text.
+  (def- sexp ((v SVal)) -> str
+    (let (((sb !strbuf) (strbuf-new 256)))
+      (strbuf-to-str (fmt-sval v sb))))
+
+  ;; ---- Oracle loop computations for u64_alu_test.expected and u64_wasm_values.aln ----
+
+  ;; Reference two-accumulator pair_loop(n, lo, hi).
+  (def- pair-loop ((n i64) (lo int) (hi int)) -> SVal
+    (if (fx<= n 0)
+      (SList (list (SInt lo) (SInt hi)))
+      (let* ((nlo (ref-u64-add lo 11400714819323198485))
+             (nhi (ref-u64-xor hi (ref-u64-rotl nlo 31))))
+        (pair-loop (fx- n 1) nlo nhi))))
+
+  ;; Reference passthru_loop(n, z, a).
+  (def- passthru-loop ((n i64) (z int) (a int)) -> int
+    (if (fx<= n 0) a (passthru-loop (fx- n 1) z (ref-u64-add a z))))
+
+  ;; Reference 128-bit multiply-accumulate mul128_loop(n, a, b, lo, hi).
+  (def- mul128-loop ((n i64) (a int) (b int) (lo int) (hi int)) -> SVal
+    (if (fx<= n 0)
+      (SList (list (SInt lo) (SInt hi)))
+      (let* ((plo (ref-u64-mul a b))
+             (phi (ref-u64-mulhi a b))
+             (nlo (ref-u64-add lo plo))
+             (nhi (ref-u64-add (ref-u64-add hi phi) (ref-u64-add-carry lo plo)))
+             (na (ref-u64-add a 11400714819323198485))
+             (nb (ref-u64-xor b 13787848793156543929)))
+        (mul128-loop (fx- n 1) na nb nlo nhi))))
+
+  ;; One step of gc_raw_ptr_loop on word w with low tag k (1..6).
+  (def- gc-step-word ((w int) (k i64)) -> int
+    (ref-u64-or (ref-u64-and (ref-u64-add w 8) 18446744073709551608) k))
+
+  ;; Tail-recursive gc_raw_ptr_loop(n) tracking 6 raw-pointer-like words and last junk tag.
+  (def- gc-raw-ptr-iter ((i i64) (n i64) (w1 int) (w2 int) (w3 int) (w4 int) (w5 int) (w6 int) (junk str))
+    -> (tuple int int int int int int str)
+    (if (fx>= i n)
+      (vec w1 w2 w3 w4 w5 w6 junk)
+      (gc-raw-ptr-iter (fx+ i 1) n
+        (gc-step-word w1 1) (gc-step-word w2 2) (gc-step-word w3 3)
+        (gc-step-word w4 4) (gc-step-word w5 5) (gc-step-word w6 6)
+        (cat "g" (str (fxand i 15))))))
+
+  ;; Run gc_raw_ptr_loop(n) from its fixed initial 6 words and "init" tag.
+  (def- gc-raw-ptr-loop ((n i64)) -> (tuple int int int int int int str)
+    (gc-raw-ptr-iter 0 n
+      16045690981097603073 16045690981097603074 16045690981097603075
+      16045690981097603076 16045690981097603077 16045690981097603078 "init"))
+
+  ;; Shared 6-element apply vector used by both u64_alu_test.expected and u64_wasm_values.aln.
+  (def- apply-vector () -> SVal
+    (let ((m (mask64)))
+      (SList (list
+        (SInt (ref-u64-add m 2))
+        (SInt (ref-u64-add-carry m 1))
+        (SInt (ref-u64-sub-borrow 0 1))
+        (SInt (ref-u64-mulhi m m))
+        (SInt (ref-u64-rotl 1 63))
+        (SBool (ref-u64-lt 0 m))))))
+
+  ;; Seven-element all-true eq-identity vector.
+  (def- seven-trues () -> SVal
+    (SList (list (SBool t) (SBool t) (SBool t) (SBool t) (SBool t) (SBool t) (SBool t))))
+
+  ;; First 30 elements of the 61-element op vector of bench/u64/u64_wasm_values.aln.
+  (def- op-vector-a ((x int) (y int)) -> (list SVal)
+    (let ((m (mask64)) (md (mod64)) (q63 (p63)) (q60 (p60)))
+      (list
+        (SInt (ref-u64 -1))
+        (SInt (ref-u64 md))
+        (SInt (ref-u64 (- 0 (+ md 5))))
+        (SInt (ref-u64 (+ (* 2 md) 7)))
+        (SInt (ref-u64-to-i64 q63))
+        (SInt (ref-u64-to-i64 m))
+        (SInt (ref-u64-to-i64 (- q63 1)))
+        (SInt (ref-u64-not 0))
+        (SInt (ref-u64-not m))
+        (SInt (ref-u64-bswap 81985529216486895))
+        (SInt (ref-u64-add m 1))
+        (SInt (ref-u64-add q60 q60))
+        (SInt (ref-u64-sub 0 1))
+        (SInt (ref-u64-mul m m))
+        (SInt (ref-u64-mulhi m m))
+        (SInt (ref-u64-mulhi x y))
+        (SInt (ref-u64-mul x y))
+        (SInt (must-int (ref-u64-div m 10)))
+        (SInt (must-int (ref-u64-rem m 10)))
+        (SInt (must-int (ref-u64-div x 17)))
+        (SInt (must-int (ref-u64-rem x 17)))
+        (SInt (ref-u64-add-carry m 1))
+        (SInt (ref-u64-add-carry m 0))
+        (SInt (ref-u64-add-carry q63 q63))
+        (SInt (ref-u64-sub-borrow 0 1))
+        (SInt (ref-u64-sub-borrow 1 1))
+        (SInt (ref-u64-sub-borrow (- q63 1) q63))
+        (SInt (ref-u64-and x y))
+        (SInt (ref-u64-or x y))
+        (SInt (ref-u64-xor x y)))))
+
+  ;; Remaining 31 elements of the 61-element op vector of bench/u64/u64_wasm_values.aln.
+  (def- op-vector-b ((x int)) -> (list SVal)
+    (let ((m (mask64)) (md (mod64)) (q63 (p63)) (kb (+ (mod64) 1)) (p40 (pow2 40)))
+      (list
+        (SInt (ref-u64-shl 1 63))
+        (SInt (ref-u64-shl 1 64))
+        (SInt (ref-u64-shl 1 64))
+        (SInt (ref-u64-shl 1 65))
+        (SInt (ref-u64-shl 1 kb))
+        (SInt (ref-u64-shl 1 -1))
+        (SInt (ref-u64-shr q63 63))
+        (SInt (ref-u64-shr q63 64))
+        (SInt (ref-u64-shr q63 -64))
+        (SInt (ref-u64-sar q63 63))
+        (SInt (ref-u64-sar (- q63 1) 63))
+        (SInt (ref-u64-sar q63 -1))
+        (SInt (ref-u64-rotl x 31))
+        (SInt (ref-u64-rotr (ref-u64-rotl x 31) 31))
+        (SInt (ref-u64-rotr (ref-u64-rotl x 31) 31))
+        (SInt (ref-u64-rotl x 0))
+        (SInt (ref-u64-rotl x 0))
+        (SInt (ref-u64-rotl x 64))
+        (SInt (ref-u64-rotr x 0))
+        (SInt (ref-u64-rotr x -1))
+        (SInt (ref-u64-rotl x 1))
+        (SBool (ref-u64-eq -1 m))
+        (SBool (ref-u64-eq 0 1))
+        (SBool (ref-u64-lt 0 m))
+        (SBool (ref-u64-lt m 0))
+        (SBool (ref-u64-le m m))
+        (SBool (ref-u64-gt m q63))
+        (SBool (ref-u64-ge q63 q63))
+        (SInt (ref-i64-popcnt x))
+        (SInt (ref-i64-ctz p40))
+        (SInt (ref-i64-clz p40)))))
+
+  ;; Full 61-element op vector matching bench/u64/u64_wasm_values.aln.
+  (def- compute-op-vector () -> SVal
+    (let ((x 16045690984833335023) (y 11400714819323198485))
+      (SList (append (op-vector-a x y) (op-vector-b x)))))
+
+  ;; Expected S-expression string for tests/regress/codegen/u64_alu_test.expected.
+  (def expected-regress-sexp () -> str
+    (let* ((z 12345678901234567890)
+           (gcr (gc-raw-ptr-loop 4000))
+           (gc-bools (SList (list
+             (SBool (= (at gcr 0) 16045690981097635073))
+             (SBool (= (at gcr 1) 16045690981097635074))
+             (SBool (= (at gcr 2) 16045690981097635075))
+             (SBool (= (at gcr 3) 16045690981097635076))
+             (SBool (= (at gcr 4) 16045690981097635077))
+             (SBool (= (at gcr 5) 16045690981097635078))
+             (SBool (equal (at gcr 6) "g15"))))))
+      (sexp (SList (list
+        (SBool t)
+        (SBool t)
+        (SList (list
+          (SBool t)
+          (pair-loop 1 1 2)
+          (pair-loop 10 1 2)
+          (SInt (passthru-loop 10 z z))
+          (seven-trues)
+          (mul128-loop 100 1 2 0 0)
+          gc-bools
+          (apply-vector))))))))
+
+  ;; Expected S-expression string for live bench/u64/u64_wasm_values.aln main output.
+  ;; IEEE-754 binary64 encoding of 1.0 is exact (sign=0, exp=1023, frac=0) = 1023 * 2^52 = 4607182418800017408.
+  (def expected-wasm-values-sexp () -> str
+    (let* ((z 12345678901234567890)
+           (bits-one (* 1023 (pow2 52)))
+           (roundtrip-ok (= (/ bits-one (pow2 52)) 1023))
+           (interop (SList (list
+             (SBool roundtrip-ok)
+             (SBool roundtrip-ok)
+             (SInt bits-one)
+             (SInt (ref-u64-to-i64 18446744073709551610))
+             (SInt (mask64)))))
+           (gcr (gc-raw-ptr-loop 400))
+           (gcr-sval (SList (list
+             (SInt (at gcr 0)) (SInt (at gcr 1)) (SInt (at gcr 2))
+             (SInt (at gcr 3)) (SInt (at gcr 4)) (SInt (at gcr 5))
+             (SStr (at gcr 6)))))
+           (loops (SList (list
+             (SBool t)
+             (pair-loop 1 1 2)
+             (pair-loop 10 1 2)
+             (SInt (passthru-loop 10 z z))
+             (seven-trues)
+             (mul128-loop 100 1 2 0 0)
+             gcr-sval
+             (apply-vector)))))
+      (sexp (SList (list (compute-op-vector) interop loops)))))
+
+  ;; Trim leading and trailing ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- ws-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; Trim ASCII whitespace from s[lo..hi).
+  (def- trim-range ((s str) (lo i64) (hi i64)) -> str
+    (cond ((fx>= lo hi) "")
+          ((ws-p (byte s lo)) (trim-range s (fx+ lo 1) hi))
+          ((ws-p (byte s (fx- hi 1))) (trim-range s lo (fx- hi 1)))
+          (t (sub s lo hi))))
+
+  ;; Trim ASCII whitespace on both ends of s.
+  (def- trim ((s str)) -> str
+    (trim-range s 0 (len s)))
+
+  ;; Verify tests/regress/codegen/u64_alu_test.expected content against the independent oracle.
+  (def check-regress-expected ((label str) (text str)) -> (res/Result bool str)
+    (let ((want (expected-regress-sexp)) (got (trim text)))
+      (if (equal got want)
+        (res/Ok t)
+        (res/Err (cat "[FAIL] " label " mismatch:\n  want: " want "\n  got:  " got)))))
+
+  ;; Verify live bench/u64/u64_wasm_values.aln output against the independent oracle.
+  (def check-wasm-values-output ((text str)) -> (res/Result bool str)
+    (let ((want (expected-wasm-values-sexp)) (got (trim text)))
+      (if (equal got want)
+        (res/Ok t)
+        (res/Err (cat "[FAIL] u64_wasm_values.aln oracle mismatch:\n  want: " want "\n  got:  " got)))))
+
+  ;; ---- Bit-exact Python statistics (round, statistics.median, statistics.quantiles) ----
+
+  ;; Exact 2^e as arbitrary-precision integer (no 0..63 shift clamping).
+  (def- pow2-int ((e int) (acc int)) -> int
+    (if (<= e 0) acc (pow2-int (- e 1) (* acc 2))))
+
+  ;; Round finite x >= 0 (plus -0.0 preserving sign bit) to 1/scale units (scale <= 1000), ties to even,
+  ;; bit-exact with Python round().
+  (def round-to ((x f64) (scale i64)) -> f64
+    (if (f64= x 0.0)
+      x
+      (let* ((bits (f64->bits x)) (expo (/ bits 4503599627370496)))
+        (cond
+          ((>= expo 2047) (error "timing statistic is negative or not finite"))
+          ((>= expo 1075) x)
+          ((< expo 1012) 0.0)
+          (t
+           (let* ((num (* scale (+ 4503599627370496 (mod bits 4503599627370496))))
+                  (den (pow2-int (- 1075 expo) 1))
+                  (q (/ num den))
+                  (rem2 (* 2 (mod num den)))
+                  (up (or (> rem2 den) (and (= rem2 den) (= (mod q 2) 1))))
+                  (units (if up (+ q 1) q)))
+             (if (> units 9007199254740992) x (f64/ (f64 units) (f64 scale)))))))))
+
+  ;; Merge two ascending f64 lists in linear time.
+  (def- merge-ms ((xs (list f64)) (ys (list f64)) (acc (list f64))) -> (list f64)
+    (cond
+      ((null xs) (append (reverse acc) ys))
+      ((null ys) (append (reverse acc) xs))
+      ((f64< (car ys) (car xs)) (merge-ms xs (cdr ys) (cons (car ys) acc)))
+      (t (merge-ms (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Merge adjacent sorted runs in pairs.
+  (def- merge-pairs ((runs (list (list f64))) (acc (list (list f64)))) -> (list (list f64))
+    (if (or (null runs) (null (cdr runs)))
+      (append runs acc)
+      (merge-pairs (cdr (cdr runs)) (cons (merge-ms (car runs) (car (cdr runs)) nil) acc))))
+
+  ;; Iteratively merge runs until one sorted list remains: O(n log n).
+  (def- merge-runs ((runs (list (list f64)))) -> (list f64)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-runs (merge-pairs runs nil)))))
+
+  ;; Wrap each element as a singleton ascending run.
+  (def- unit-runs ((xs (list f64)) (acc (list (list f64)))) -> (list (list f64))
+    (if (null xs) acc (unit-runs (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Bottom-up O(n log n) merge sort of f64 samples.
+  (def sort-ms ((xs (list f64))) -> (list f64)
+    (merge-runs (unit-runs xs nil)))
+
+  ;; Median of n >= 1 ascending values.
+  (def median ((xs (list f64)) (n i64)) -> f64
+    (let ((mid (fx/ n 2)))
+      (if (fx= (fxmod n 2) 1)
+        (nth mid xs)
+        (f64/ (f64+ (nth (fx- mid 1) xs) (nth mid xs)) 2.0))))
+
+  ;; Exclusive quartile i (1 or 3) of n >= 2 ascending values matching Python statistics.quantiles(xs, n=4).
+  (def quartile ((xs (list f64)) (n i64) (i i64)) -> f64
+    (let* ((rank (fx* i (fx+ n 1)))
+           (j0 (fx/ rank 4))
+           (j (cond ((fx< j0 1) 1) ((fx> j0 (fx- n 1)) (fx- n 1)) (t j0)))
+           (delta (fx- rank (fx* j 4))))
+      (f64/ (f64+ (f64* (nth (fx- j 1) xs) (f64 (fx- 4 delta))) (f64* (nth j xs) (f64 delta))) 4.0)))
+
+  ;; ---- Strict results.json verification (O(N), zero map-keys abuse) ----
+
+  ;; Erase the static type only at the heterogeneous JSON boundary (same idiom as sjson).
+  (def- (node a b) ((x a)) -> b
+    (let ((i 1)) (vec-ref (vec 0 x) i)))
+
+  ;; True when all elements of a JSON array from i on are binary64-finite.
+  (def- (finite-vec v) ((xs (vec v)) (i i64)) -> bool
+    (or (fx>= i (len xs)) (and (finite-json-p (at xs i)) (finite-vec xs (fx+ i 1)))))
+
+  ;; True when all values of a JSON object are binary64-finite.
+  (def- (finite-map v) ((obj (map str v))) -> bool
+    (map-fold (lambda ((ok bool) (_k str) (x v)) -> bool (and ok (finite-json-p x))) t obj))
+
+  ;; Reject JSON integers outside the finite binary64 range (e.g. 10^350 -> +inf).
+  (def- (finite-json-p a) ((x a)) -> bool
+    (cond ((mapp x) (finite-map (node x)))
+          ((vecp x) (finite-vec (node x) 0))
+          ((and (numberp x) (not (fixnump x))) (let ((f (f64 x))) (f64= (f64- f f) 0.0)))
+          (t t)))
+
+  ;; True when s[i..) consists solely of ASCII decimal digits '0'..'9'.
+  (def- ascii-digits-from ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((b (byte s i)))
+          (and (fx>= b 48) (fx<= b 57) (ascii-digits-from s (fx+ i 1))))))
+
+  ;; True when s is a non-empty ASCII decimal digit string.
+  (def- ascii-digits-p ((s str)) -> bool
+    (and (fx> (len s) 0) (ascii-digits-from s 0)))
+
+  ;; Byte-order comparison for deterministic first-error reporting across map-fold.
+  (def- str-before-p ((a str) (b str) (i i64)) -> bool
+    (cond ((fx>= i (len b)) nil)
+          ((fx>= i (len a)) t)
+          ((fx= (byte a i) (byte b i)) (str-before-p a b (fx+ i 1)))
+          (t (fx< (byte a i) (byte b i)))))
+
+  ;; Extract a finite non-negative binary64 number from a JSON value, or nil for non-numbers/booleans/negative/NaN/Inf.
+  (def- (json-nonneg-f64 a) ((v a)) -> (? f64)
+    (if (or (numberp v) (f64p v))
+      (let ((f (f64 v)))
+        (if (and (not (f64< f 0.0)) (f64< f (f64 "inf"))) f nil))
+      nil))
+
+  ;; Parse a non-empty JSON vector of finite non-negative numbers into a list of f64.
+  (def- (parse-samples-vec v) ((xs (vec v)) (i i64) (acc (list f64))) -> (? (list f64))
+    (if (fx>= i (len xs))
+      (if (null acc) nil (reverse acc))
+      (let ((f (json-nonneg-f64 (at xs i))))
+        (if (null f) nil (parse-samples-vec xs (fx+ i 1) (cons f acc))))))
+
+  ;; Verify one arm record (samples_ms, median_ms, iqr_ms, min_ms, max_ms) and return Ok(recomputed_median) or Err.
+  (def- (check-arm-map v) ((name str) (arm str) (m (map str v))) -> (res/Result f64 str)
+    (let* ((raw-xs (if (has m "samples_ms") (get m "samples_ms") (node nil)))
+           (xs0 (if (vecp raw-xs) (parse-samples-vec (node raw-xs) 0 nil) nil))
+           (s-med (if (has m "median_ms") (json-nonneg-f64 (get m "median_ms")) nil))
+           (s-iqr (if (has m "iqr_ms") (json-nonneg-f64 (get m "iqr_ms")) nil))
+           (s-min (if (has m "min_ms") (json-nonneg-f64 (get m "min_ms")) nil))
+           (s-max (if (has m "max_ms") (json-nonneg-f64 (get m "max_ms")) nil)))
+      (cond
+        ((null xs0) (res/Err (cat "[FAIL] results.json " name "." arm " invalid or empty samples_ms")))
+        ((or (null s-med) (null s-iqr) (null s-min) (null s-max))
+         (res/Err (cat "[FAIL] results.json " name "." arm " missing or invalid summary numbers")))
+        (t
+         (let* ((xs (sort-ms xs0))
+                (n (len xs))
+                (lo (nth 0 xs))
+                (hi (nth (fx- n 1) xs))
+                (med (round-to (median xs n) 1000))
+                (q1 (if (fx>= n 4) (quartile xs n 1) lo))
+                (q3 (if (fx>= n 4) (quartile xs n 3) hi))
+                (iqr (round-to (f64- q3 q1) 1000)))
+           (if (and (f64= s-med med) (f64= s-iqr iqr) (f64= s-min lo) (f64= s-max hi))
+             (res/Ok med)
+             (res/Err (cat "[FAIL] results.json " name "." arm " summary drift: "
+                           "stored=(" (f64->str s-med) ", " (f64->str s-iqr) ", "
+                           (f64->str s-min) ", " (f64->str s-max) "), "
+                           "recomputed=(" (f64->str med) ", " (f64->str iqr) ", "
+                           (f64->str lo) ", " (f64->str hi) ")"))))))))
+
+  ;; Verify one arm JSON value (must be an object).
+  (def- (check-arm a) ((name str) (arm str) (rec a)) -> (res/Result f64 str)
+    (if (not (mapp rec))
+      (res/Err (cat "[FAIL] results.json " name "." arm " is not a JSON object"))
+      (check-arm-map name arm (node rec))))
+
+  ;; Verify all present arms of one benchmark and collect their verified medians.
+  (def- (check-arms-loop v) ((name str) (b (map str v)) (arms StrList) (meds (map str f64)))
+    -> (res/Result (map str f64) str)
+    (if (null arms)
+      (if (fx= (map-len meds) 0)
+        (res/Err (cat "[FAIL] results.json " name " has no recognized benchmark arms"))
+        (res/Ok meds))
+      (let ((arm (car arms)))
+        (if (not (has b arm))
+          (check-arms-loop name b (cdr arms) meds)
+          (match (check-arm name arm (get b arm))
+            ((res/Err e) (res/Err e))
+            ((res/Ok med) (check-arms-loop name b (cdr arms) (put meds arm med))))))))
+
+  ;; Verify one optional ratio/speedup field against two arm medians rounded to 1/scale.
+  (def- (check-ratio-field v) ((name str) (b (map str v)) (meds (map str f64))
+                               (field str) (num-arm str) (den-arm str) (scale i64)) -> (? str)
+    (if (not (has b field))
+      nil
+      (let ((stored (json-nonneg-f64 (get b field)))
+            (num (get-or meds num-arm nil))
+            (den (get-or meds den-arm nil)))
+        (cond
+          ((null stored) (cat "[FAIL] results.json " name "." field " must be a finite non-negative number"))
+          ((or (null num) (null den)) (cat "[FAIL] results.json " name "." field " missing required arm medians"))
+          ((not (f64> den 0.0)) (cat "[FAIL] results.json " name "." field " has zero denominator median"))
+          (t
+           (let ((want (round-to (f64/ num den) scale)))
+             (if (f64= stored want)
+               nil
+               (cat "[FAIL] results.json " name "." field " drift: stored=" (f64->str stored)
+                    ", recomputed=" (f64->str want)))))))))
+
+  ;; Verify one decoded benchmark object in results.json. Returns error message or nil.
+  (def- (check-one-bench-map v) ((name str) (b (map str v))) -> (? str)
+    (let* ((has-ck (has b "checksum"))
+           (ck-raw (if has-ck (get b "checksum") (node nil)))
+           (ck-ok (and (stringp ck-raw) (ascii-digits-p (node ck-raw)))))
+      (match (check-arms-loop name b (list "alien_before" "alien_after" "alien_builtin" "gcc" "clang") (map))
+        ((res/Err e) e)
+        ((res/Ok meds)
+         (cond
+           ((not ck-ok) (cat "[FAIL] results.json " name " invalid checksum"))
+           (t (or (check-ratio-field name b meds "speedup_vs_before" "alien_before" "alien_after" 100)
+                  (check-ratio-field name b meds "ratio_vs_gcc" "alien_after" "gcc" 1000)
+                  (check-ratio-field name b meds "ratio_vs_clang" "alien_after" "clang" 1000))))))))
+
+  ;; Verify one benchmark entry in results.json. Returns error message or nil.
+  (def- (check-one-bench a) ((name str) (raw a)) -> (? str)
+    (if (not (mapp raw))
+      (cat "[FAIL] results.json " name " is not a JSON object")
+      (check-one-bench-map name (node raw))))
+
+  ;; Accumulator keeping the lexicographically smallest failing benchmark name and its error.
+  (struct BenchScan (key (? str)) (err (? str)))
+
+  ;; Verify all benchmarks in a decoded benchmarks object using map-fold (O(N), deterministic first error).
+  (def- (scan-benchmarks v) ((benches (map str v))) -> (? str)
+    (let ((st (map-fold
+                (lambda ((acc BenchScan) (name str) (raw v)) -> BenchScan
+                  (let ((e (check-one-bench name raw)))
+                    (cond
+                      ((null e) acc)
+                      ((or (null (benchscan-key acc)) (str-before-p name (or (benchscan-key acc) "") 0))
+                       (make-benchscan name e))
+                      (t acc))))
+                (make-benchscan nil nil) benches)))
+      (benchscan-err st)))
+
+  ;; Verify the full text of bench/u64/results.json.
+  (def check-results-json ((text str)) -> (res/Result bool str)
+    (let* ((d (j/decode text)) (root (cdr d)))
+      (cond
+        ((not (eq (car d) 'ok)) (res/Err (cat "[FAIL] results.json invalid JSON: " (node root))))
+        ((not (finite-json-p root)) (res/Err "[FAIL] results.json contains an integer outside binary64 range"))
+        ((not (mapp root)) (res/Err "[FAIL] results.json root must be a JSON object"))
+        ((not (has root "benchmarks")) (res/Err "[FAIL] results.json missing 'benchmarks' object"))
+        (t
+         (let ((benches (get root "benchmarks")))
+           (cond
+             ((not (mapp benches)) (res/Err "[FAIL] results.json 'benchmarks' must be a JSON object"))
+             ((fx= (map-len (node benches)) 0) (res/Err "[FAIL] results.json 'benchmarks' object is empty"))
+             (t
+              (let ((e (scan-benchmarks (node benches))))
+                (if (null e) (res/Ok t) (res/Err e))))))))))
+
+  ;; Canonical pass summary line.
+  (def pass-line () -> str
+    (cat "[PASS] u64 Pure-Alien exact-integer oracle: "
+         "tests/regress/codegen/u64_alu_test.expected=EXACT, "
+         "bench/u64/u64_wasm_values.aln (61 op + 5 interop + loops)=EXACT, "
+         "bench/u64/results.json summaries=EXACT"))
+
+  ;; ---- Strict CLI parsing (exit 0 on --help, exit 2 on invalid/duplicate/overflow/dash-leading flags) ----
+
+  ;; Parsed CLI configuration; empty string means auto-discover from repository root.
+  (struct Args
+    (root str)
+    (expected str)
+    (wasm-values str)
+    (results str)
+    (alien-eval str)
+    (timeout i64))
+
+  ;; Result of CLI parsing: help (exit 0), usage error (exit 2), or validated run options.
+  (data Cli (Help) (Bad (msg str)) (Run (args Args)))
+
+  ;; Single-line usage summary.
+  (def usage-text () -> str
+    (cat "usage: oracle_check.aln [-h] [--root DIR] [--expected FILE] [--wasm-values FILE]\n"
+         "                        [--results FILE] [--alien-eval BIN] [--timeout SECS]"))
+
+  ;; Full CLI help text without trailing newline.
+  (def help-text () -> str
+    (cat (usage-text) "\n\n"
+         "Independent Pure-Alien arbitrary-precision exact-integer oracle for Alien's 25 u64 ALU builtins.\n\n"
+         "options:\n"
+         "  -h, --help            show this help message and exit\n"
+         "  --root DIR            repository root (default: auto-detected from script, cwd, or executable)\n"
+         "  --expected FILE       path to tests/regress/codegen/u64_alu_test.expected\n"
+         "  --wasm-values FILE    path to bench/u64/u64_wasm_values.aln\n"
+         "  --results FILE        path to bench/u64/results.json\n"
+         "  --alien-eval BIN      path to build/alien-eval executable\n"
+         "  --timeout SECS        child timeout in seconds, 1..3600 (default: 120)\n\n"
+         "Pass a dash-leading path value as --option=VALUE. Exit status: 0 pass/help, 1 check or I/O error, 2 CLI error."))
+
+  ;; Parse a positive decimal integer in [1, 3600] without overflow; returns -1 on error.
+  (def- parse-timeout-loop ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s))
+      (if (fx>= acc 1) acc -1)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let ((next (fx+ (fx* acc 10) (fx- b 48))))
+            (if (fx> next 3600) -1 (parse-timeout-loop s (fx+ i 1) next)))))))
+
+  ;; Parse --timeout value (strict ASCII decimal in 1..3600, no leading + or -, no overflow).
+  (def- parse-timeout ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (parse-timeout-loop s 0 0)))
+
+  ;; True when option name is a recognized value-taking flag.
+  (def- value-opt-p ((name str)) -> bool
+    (or (equal name "--root")
+        (equal name "--expected")
+        (equal name "--wasm-values")
+        (equal name "--results")
+        (equal name "--alien-eval")
+        (equal name "--timeout")))
+
+  ;; True when a separate value token starts with '-' (rejecting missing values like --root --help or --timeout -1).
+  (def- dash-leading-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 45)))
+
+  ;; Scan argv collecting options in vals (rejecting duplicates, unknown args, empty values, overflow, dash-leading values).
+  (def- scan-args ((args StrList) (vals (map str str))) -> Cli
+    (if (null args)
+      (finish-args vals)
+      (let* ((arg (car args))
+             (rest (cdr args))
+             (eqp (string-find arg "=" 0))
+             (inline (fx>= eqp 0))
+             (raw-name (if inline (sub arg 0 eqp) arg))
+             (inline-val (if inline (sub arg (fx+ eqp 1) (len arg)) ""))
+             (is-help (or (equal raw-name "-h") (equal raw-name "--help"))))
+        (cond
+          (is-help
+           (cond
+             ((has vals "--help") (Bad "option -h/--help is repeated"))
+             (inline (Bad (cat "option " raw-name " does not accept a value")))
+             (t (scan-args rest (put vals "--help" "")))))
+          ((value-opt-p raw-name)
+           (cond
+             ((has vals raw-name) (Bad (cat "option " raw-name " is repeated")))
+             (inline
+              (if (equal inline-val "")
+                (Bad (cat "option " raw-name " must not be empty"))
+                (scan-args rest (put vals raw-name inline-val))))
+             ((or (null rest) (dash-leading-p (car rest)))
+              (Bad (cat "option " raw-name " needs a value")))
+             ((equal (car rest) "")
+              (Bad (cat "option " raw-name " must not be empty")))
+             (t (scan-args (cdr rest) (put vals raw-name (car rest))))))
+          (t (Bad (cat "unexpected argument: " arg)))))))
+
+  ;; Validate collected options. Help never masks an invalid option or invalid --timeout.
+  (def- finish-args ((vals (map str str))) -> Cli
+    (let ((t-str (get-or vals "--timeout" "")))
+      (cond
+        ((and (has vals "--timeout") (fx< (parse-timeout t-str) 0))
+         (Bad (cat "option --timeout needs an integer from 1 to 3600, not '" t-str "'")))
+        ((has vals "--help") (Help))
+        (t
+         (Run (make-args
+                (get-or vals "--root" "")
+                (get-or vals "--expected" "")
+                (get-or vals "--wasm-values" "")
+                (get-or vals "--results" "")
+                (get-or vals "--alien-eval" "")
+                (if (has vals "--timeout") (parse-timeout t-str) 120)))))))
+
+  ;; Parse argv (excluding argv[0]).
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map)))
+
+  ;; ---- Pure RLIMIT_FSIZE and /proc/self/fdinfo/<fd> write-admission parsers ----
+
+  ;; Parsed soft RLIMIT_FSIZE from /proc/self/limits.
+  (data FsizeLimit
+    (FsizeUnlimited)
+    (FsizeBytes (limit int))
+    (FsizeInvalid))
+
+  ;; Parsed pos and O_APPEND bit from /proc/self/fdinfo/<fd>.
+  (struct FdInfo (pos int) (append bool))
+
+  ;; Parse non-negative base-10 integer from s[i..end); returns -1 on empty or non-digit.
+  (def- parse-dec-int ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (parse-dec-int s (fx+ i 1) end (+ (* acc 10) (fx- b 48)))))))
+
+  ;; Parse non-negative base-8 (octal) integer from s[i..end); returns -1 on empty or non-octal digit.
+  (def- parse-oct-int ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 55))
+          -1
+          (parse-oct-int s (fx+ i 1) end (+ (* acc 8) (fx- b 48)))))))
+
+  ;; Skip spaces and tabs from i.
+  (def- skip-hspace ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
+      (skip-hspace s (fx+ i 1) end)
+      i))
+
+  ;; End of non-whitespace token starting at i before end.
+  (def- scan-token ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (ws-p (byte s i))))
+      (scan-token s (fx+ i 1) end)
+      i))
+
+  ;; Find "Max file size" at the start of a line in /proc/self/limits, or -1 if absent.
+  (def- find-fsize-line ((limits str) (from i64)) -> i64
+    (let ((kpos (string-find limits "Max file size" from)))
+      (cond
+        ((fx< kpos 0) -1)
+        ((or (fx= kpos 0) (fx= (byte limits (fx- kpos 1)) 10)) kpos)
+        (t (find-fsize-line limits (fx+ kpos 1))))))
+
+  ;; Parse a non-empty pure ASCII decimal string into a non-negative int, or -1 on error.
+  (def- parse-dec-token ((tok str)) -> int
+    (if (fx= (len tok) 0) -1 (parse-dec-int tok 0 (len tok) 0)))
+
+  ;; Parse the unique, complete '\n'-terminated "Max file size" row of /proc/self/limits.
+  ;; Requires column-0 "Max file size" + hspace + soft ("unlimited" or decimal <= INT64_MAX) + hspace
+  ;; + hard ("unlimited" or finite decimal < 2^64-1) with soft <= hard + hspace + "bytes"
+  ;; + optional trailing hspace + '\n'. Rejects unlimited soft paired with finite hard and finite soft > hard.
+  (def parse-fsize-limit ((limits str)) -> FsizeLimit
+    (let ((kpos (find-fsize-line limits 0)))
+      (if (fx< kpos 0)
+        (FsizeInvalid)
+        (let ((nl (string-find limits "\n" kpos)))
+          (if (or (fx< nl 0) (fx>= (find-fsize-line limits (fx+ nl 1)) 0))
+            (FsizeInvalid)
+            (let* ((sep1 (fx+ kpos 13))
+                   (soft-lo (skip-hspace limits sep1 nl))
+                   (soft-hi (scan-token limits soft-lo nl))
+                   (soft-tok (sub limits soft-lo soft-hi))
+                   (hard-lo (skip-hspace limits soft-hi nl))
+                   (hard-hi (scan-token limits hard-lo nl))
+                   (hard-tok (sub limits hard-lo hard-hi))
+                   (units-lo (skip-hspace limits hard-hi nl))
+                   (units-hi (scan-token limits units-lo nl))
+                   (units-tok (sub limits units-lo units-hi))
+                   (trail (skip-hspace limits units-hi nl))
+                   (hard-unlim (equal hard-tok "unlimited"))
+                   (hard-val (if hard-unlim -1 (parse-dec-token hard-tok)))
+                   (hard-ok (or hard-unlim (and (>= hard-val 0) (< hard-val (mask64))))))
+              (cond
+                ((or (fx<= soft-lo sep1) (equal soft-tok "")) (FsizeInvalid))
+                ((or (fx<= hard-lo soft-hi) (not hard-ok)) (FsizeInvalid))
+                ((or (fx<= units-lo hard-hi) (not (equal units-tok "bytes"))) (FsizeInvalid))
+                ((not (fx= trail nl)) (FsizeInvalid))
+                ((equal soft-tok "unlimited")
+                 (if hard-unlim (FsizeUnlimited) (FsizeInvalid)))
+                (t (let ((lim (parse-dec-token soft-tok)))
+                     (if (and (>= lim 0) (<= lim (int64-max)) (or hard-unlim (<= lim hard-val)))
+                       (FsizeBytes lim)
+                       (FsizeInvalid)))))))))))
+
+  ;; Scan complete '\n'-terminated lines of /proc/self/fdinfo/<fd> for unique "pos:\t" (decimal) and "flags:\t" (octal).
+  ;; Any malformed line starting with "pos:" or "flags:" is rejected fail-closed even if a valid line also appears.
+  (def- scan-fdinfo-lines ((s str) (i i64) (pos-val int) (has-pos bool) (flags-val int) (has-flags bool))
+    -> (? FdInfo)
+    (if (fx>= i (len s))
+      (if (and has-pos has-flags)
+        (make-fdinfo pos-val (not (= (mod (/ flags-val 1024) 2) 0)))
+        nil)
+      (let ((nl (string-find s "\n" i)))
+        (if (fx< nl 0)
+          nil
+          (let ((next (fx+ nl 1)))
+            (cond
+              ((string-eq-at s i "pos:")
+               (let* ((has-tab (and (fx< (fx+ i 4) nl) (fx= (byte s (fx+ i 4)) 9)))
+                      (lo (fx+ i 5))
+                      (v (if (and has-tab (fx> nl lo)) (parse-dec-int s lo nl 0) -1)))
+                 (if (or has-pos (< v 0) (> v (int64-max)))
+                   nil
+                   (scan-fdinfo-lines s next v t flags-val has-flags))))
+              ((string-eq-at s i "flags:")
+               (let* ((has-tab (and (fx< (fx+ i 6) nl) (fx= (byte s (fx+ i 6)) 9)))
+                      (lo (fx+ i 7))
+                      (v (if (and has-tab (fx> nl lo)) (parse-oct-int s lo nl 0) -1)))
+                 (if (or has-flags (< v 0))
+                   nil
+                   (scan-fdinfo-lines s next pos-val has-pos v t))))
+              (t (scan-fdinfo-lines s next pos-val has-pos flags-val has-flags))))))))
+
+  ;; Parse /proc/self/fdinfo/<fd> text into FdInfo(pos, O_APPEND bit 02000), or nil if malformed/incomplete.
+  (def parse-fdinfo ((text str)) -> (? FdInfo)
+    (scan-fdinfo-lines text 0 0 nil 0 nil))
+
+  ;; Decide whether writing nbytes to a regular file of size st-size under parsed limits and fdinfo is admitted
+  ;; without triggering SIGXFSZ. Uses exact arbitrary-precision addition so start + nbytes never overflows.
+  (def fd-write-admitted ((lim FsizeLimit) (info (? FdInfo)) (st-size int) (nbytes i64)) -> bool
+    (cond
+      ((fx<= nbytes 0) t)
+      ((< st-size 0) nil)
+      (t
+       (match lim
+         ((FsizeUnlimited) t)
+         ((FsizeInvalid) nil)
+         ((FsizeBytes cap)
+          (if (null info)
+            nil
+            (let ((start (if (fdinfo-append info) st-size (fdinfo-pos info))))
+              (and (>= start 0) (<= (+ start nbytes) cap))))))))))

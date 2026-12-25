@@ -861,6 +861,7 @@ test: all $(SELFTEST_COMPILER_DEP)
 # Fast, offline-safe cross-pillar suite for `--network=none` containers (typical warm-build target at QUICK_TEST_JOBS=4: ~2-3 min, ~1.5 GiB peak RSS).
 QUICK_TEST_JOBS ?= 4
 test-quick: build/alien-compiler $(SELFTEST_COMPILER_DEP) tools
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/u64 --lib-dir tests/u64 tests/u64/oracle_check_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_quick_tests.aln --jobs $(QUICK_TEST_JOBS)
 
 # Opt-in multi-target smoke gate. Each script reports missing optional host tools as SKIP.

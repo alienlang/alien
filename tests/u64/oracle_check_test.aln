@@ -1,0 +1,1062 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/u64 --lib-dir tests/u64
+;;; tests/u64/oracle_check_test.aln -- Comprehensive hermetic verification suite for bench/u64/oracle_check.aln
+;;; and bench/u64/oracle_check_core.aln.
+;;; Covers:
+;;;   - pure core checks (oracle_check_core_checks.aln) and strict --caps none -O2 --verify-ir builds
+;;;   - live repo execution via both alien-run and compiled ELF
+;;;   - exact CLI errors (exit 2) and --help (exit 0)
+;;;   - planted wrong-answer oracle catches (.expected, u64_wasm_values.aln, results.json, failing/timed-out child)
+;;;   - effective X_OK checks (missing, chmod 600, and chmod 0010 under setpriv cap drop)
+;;;   - unsearchable cwd modes (000, 600, 444) under setpriv cap drop
+;;;   - inherited-pipe background descendant exit (verifying file-backed capture never hangs)
+;;;   - /dev/full, broken pipe, and RLIMIT_FSIZE redirections (>, >>, 1<>, 2>, never exit 153 SIGXFSZ)
+;;; Runs with 100% PASS and 0 skips under both normal execution and unshare -r.
+;;;
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/u64 --lib-dir tests/u64 tests/u64/oracle_check_test.aln
+
+(import oracle_check_core :as core)
+(import oracle_check_core_checks :as checks)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+;; Test environment: repo root, private scratch dir, compiled ELF path, and alien-run command prefix.
+(struct Env (repo str) (dir str) (elf str) (runner StrList))
+
+;; Fail with a labelled error unless ok holds.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "oracle_check_test FAIL [" label "]: failed"))))
+
+;; Fail with detailed diagnostics unless ok holds.
+(def- require-msg ((ok bool) (label str) (detail str)) -> bool
+  (if ok t (error (cat "oracle_check_test FAIL [" label "]: " detail))))
+
+;; True when hay contains needle.
+(def- has-sub ((hay str) (needle str)) -> bool
+  (fx>= (string-find hay needle 0) 0))
+
+;; Run a command with a 60s timeout and C/locale-neutral environment.
+(def- invoke ((cwd str) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd nil
+    (append (list "timeout" "-k" "2" "60" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C") argv) ""))
+
+;; Run a tool command that must succeed.
+(def- tool! ((label str) (argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require-msg (fx= (at r 0) 0) label (cat "rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Build an Alien file with strict types, -O2, and --verify-ir.
+(def- strict-build ((repo str) (extra StrList) (file str) (out str)) -> bool !exec
+  (let ((r (sh/exec-cmd
+             (append (list "timeout" "-k" "2" "120" (sh/path-join repo "build/alien")
+                           "--lib-dir" (sh/path-join repo "lib")
+                           "--lib-dir" (sh/path-join repo "bench/u64")
+                           "--strict-types" "-O2" "--verify-ir")
+                     (append extra (list "--file" file "--bin" out)))
+             "")))
+    (require-msg (fx= (at r 0) 0) (cat "strict build " file) (cat "rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))))
+
+;; Assert exact exit code, stdout, and stderr.
+(def- expect-exact ((label str) (cwd str) (argv StrList) (rc i64) (out str) (err str)) -> bool !exec
+  (let ((r (invoke cwd argv)))
+    (require-msg (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+                 label
+                 (cat "got rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)
+                      "\nwant rc=" (str rc) " out=" out " err=" err))))
+
+;; Assert exit code, empty stdout, and stderr containing needle.
+(def- expect-fail ((label str) (cwd str) (argv StrList) (rc i64) (needle str)) -> bool !exec
+  (let ((r (invoke cwd argv)))
+    (require-msg (and (fx= (at r 0) rc) (equal (at r 1) "") (has-sub (at r 2) needle))
+                 label
+                 (cat "got rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)
+                      "\nwant rc=" (str rc) " needle=" needle))))
+
+;; ---- 1. CLI & Help checks ----
+
+;; Verify all bad CLI forms return exit 2 with exact diagnostic on stderr and empty stdout.
+(def- check-cli-errors ((cwd str) (cmd StrList) (cases (list (pair str StrList)))) -> bool !exec
+  (if (null cases)
+    t
+    (let ((c (car cases)))
+      (expect-exact (cat "cli error " (car c)) cwd (append cmd (cdr c)) 2 ""
+                    (cat (core/usage-text) "\noracle_check.aln: error: " (car c) "\n"))
+      (check-cli-errors cwd cmd (cdr cases)))))
+
+;; Exercise CLI error and help parity on both ELF and alien-run.
+(def- run-cli-suite ((e Env)) -> bool !exec
+  (let ((elf (list (env-elf e)))
+        (runner (env-runner e))
+        (help-out (cat (core/help-text) "\n"))
+        (bad-cases
+          (list
+            (cons "unexpected argument: --bogus" (list "--bogus"))
+            (cons "unexpected argument: pos" (list "pos"))
+            (cons "unexpected argument: --" (list "--" "--help"))
+            (cons "unexpected argument: --bogus" (list "--help" "--bogus"))
+            (cons "option -h/--help is repeated" (list "-h" "--help"))
+            (cons "option --help does not accept a value" (list "--help=1"))
+            (cons "option --root is repeated" (list "--root" "/a" "--root=/b"))
+            (cons "option --root needs a value" (list "--root"))
+            (cons "option --root needs a value" (list "--root" "-dash"))
+            (cons "option --results needs a value" (list "--results" "--help"))
+            (cons "option --results must not be empty" (list "--results="))
+            (cons "option --timeout needs an integer from 1 to 3600, not '0'" (list "--timeout" "0"))
+            (cons "option --timeout needs an integer from 1 to 3600, not '-1'" (list "--timeout=-1"))
+            (cons "option --timeout needs an integer from 1 to 3600, not '3601'" (list "--timeout" "3601"))
+            (cons "option --timeout needs an integer from 1 to 3600, not '999999999999999999999999999'"
+                  (list "--timeout=999999999999999999999999999"))
+            (cons "option --timeout needs an integer from 1 to 3600, not '0'" (list "--timeout=0" "--help")))))
+    (expect-exact "elf --help" "/" (append elf (list "--help")) 0 help-out "")
+    (expect-exact "elf -h" "/" (append elf (list "-h")) 0 help-out "")
+    (expect-exact "runner --help" (env-repo e) (append runner (list "--help")) 0 help-out "")
+    (check-cli-errors "/" elf bad-cases)
+    (check-cli-errors (env-repo e) runner (list (car bad-cases) (nth 6 bad-cases) (nth 14 bad-cases)))))
+
+;; ---- 2. Live repo pass & planted wrong-answer oracle catches ----
+
+;; Replace first occurrence of old in text.
+(def- replace-one ((text str) (old str) (new str)) -> str
+  (let ((p (string-find text old 0)))
+    (require-msg (fx>= p 0) "replace-one" (cat "missing substring: " old))
+    (cat (sub text 0 p) new (sub text (fx+ p (len old)) (len text)))))
+
+;; Run happy path and planted wrong-answer catches for .expected, u64_wasm_values.aln, results.json, and child failures.
+(def- run-oracle-suite ((e Env)) -> bool (!fs !exec)
+  (let* ((repo (env-repo e))
+         (dir (env-dir e))
+         (elf (list (env-elf e)))
+         (pass (cat (core/pass-line) "\n"))
+         (exp-good (sh/path-join repo "tests/regress/codegen/u64_alu_test.expected"))
+         (wasm-good (sh/path-join repo "bench/u64/u64_wasm_values.aln"))
+         (res-good (sh/path-join repo "bench/u64/results.json"))
+         (eval-good (sh/path-join repo "build/alien-eval"))
+         (bad-exp (sh/path-join dir "bad.expected"))
+         (bad-wasm (sh/path-join dir "bad_wasm_values.aln"))
+         (bad-res-med (sh/path-join dir "bad_med.json"))
+         (bad-res-ratio (sh/path-join dir "bad_ratio.json"))
+         (bad-res-dup (sh/path-join dir "bad_dup.json"))
+         (fail-eval (sh/path-join dir "fail_eval.sh"))
+         (slow-eval (sh/path-join dir "slow_eval.sh")))
+    ;; Happy path: ELF from repo, ELF from / with --root, ELF from / with all explicit flags, and alien-run
+    (expect-exact "elf repo pass" repo elf 0 pass "")
+    (expect-exact "elf --root pass" "/" (append elf (list "--root" repo)) 0 pass "")
+    (expect-exact "elf explicit flags pass" "/"
+                  (append elf (list "--expected" exp-good "--wasm-values" wasm-good
+                                    "--results" res-good "--alien-eval" eval-good))
+                  0 pass "")
+    (expect-exact "alien-run pass" repo (env-runner e) 0 pass "")
+    ;; Planted wrong .expected
+    (write-file bad-exp (replace-one (read-file exp-good) "11400714819323198486" "11400714819323198487"))
+    (expect-fail "planted bad .expected" "/" (append elf (list "--root" repo "--expected" bad-exp)) 1 "mismatch")
+    ;; Planted wrong u64_wasm_values.aln
+    (write-file bad-wasm (replace-one (read-file wasm-good) "(u64+ u64max 1)" "(u64+ u64max 2)"))
+    (expect-fail "planted bad u64_wasm_values" "/" (append elf (list "--root" repo "--wasm-values" bad-wasm))
+                 1 "u64_wasm_values.aln oracle mismatch")
+    ;; Planted drifted results.json (median, ratio, duplicate key)
+    (write-file bad-res-med (replace-one (read-file res-good) "\"median_ms\":23.873" "\"median_ms\":23.874"))
+    (expect-fail "planted bad results median" "/" (append elf (list "--root" repo "--results" bad-res-med))
+                 1 "results.json sm64.alien_after summary drift")
+    (write-file bad-res-ratio (replace-one (read-file res-good) "\"ratio_vs_gcc\":0.35" "\"ratio_vs_gcc\":0.351"))
+    (expect-fail "planted bad results ratio" "/" (append elf (list "--root" repo "--results" bad-res-ratio))
+                 1 "results.json sm64.ratio_vs_gcc drift")
+    (write-file bad-res-dup "{\"benchmarks\":{\"a\":{\"checksum\":\"1\",\"checksum\":\"2\"}}}")
+    (expect-fail "planted duplicate JSON key" "/" (append elf (list "--root" repo "--results" bad-res-dup))
+                 1 "results.json invalid JSON")
+    ;; Failing alien-eval child
+    (write-file fail-eval "#!/bin/sh\necho 'boom from child' >&2\nexit 7\n")
+    (tool! "chmod fail-eval" (list "chmod" "700" fail-eval))
+    (expect-fail "failing alien-eval child" "/" (append elf (list "--root" repo "--alien-eval" fail-eval))
+                 1 "boom from child")
+    ;; Timed-out alien-eval child (--timeout 1)
+    (write-file slow-eval "#!/bin/sh\nexec sleep 30\n")
+    (tool! "chmod slow-eval" (list "chmod" "700" slow-eval))
+    (expect-fail "timed-out alien-eval child" "/"
+                 (append elf (list "--root" repo "--alien-eval" slow-eval "--timeout" "1"))
+                 1 "timed out after 1s")
+    ;; Non-regular FIFO input fails closed without blocking
+    (let ((fifo (sh/path-join dir "expected.fifo")))
+      (tool! "mkfifo" (list "mkfifo" fifo))
+      (expect-fail "FIFO --expected fails closed" "/"
+                   (append elf (list "--root" repo "--expected" fifo))
+                   1 "cannot open regular file"))
+    ;; Symlink inputs refused (O_NOFOLLOW on --expected / --results, AT_SYMLINK_NOFOLLOW on --wasm-values)
+    (let ((sym-exp (sh/path-join dir "sym.expected"))
+          (sym-res (sh/path-join dir "sym.results.json"))
+          (sym-wasm (sh/path-join dir "sym.wasm.aln")))
+      (tool! "ln sym-exp" (list "ln" "-s" exp-good sym-exp))
+      (tool! "ln sym-res" (list "ln" "-s" res-good sym-res))
+      (tool! "ln sym-wasm" (list "ln" "-s" wasm-good sym-wasm))
+      (expect-fail "symlink --expected refused" "/"
+                   (append elf (list "--root" repo "--expected" sym-exp))
+                   1 "cannot open regular file")
+      (expect-fail "symlink --results refused" "/"
+                   (append elf (list "--root" repo "--results" sym-res))
+                   1 "cannot open regular file")
+      (expect-fail "symlink --wasm-values refused" "/"
+                   (append elf (list "--root" repo "--wasm-values" sym-wasm))
+                   1 "refusing symlink corpus file"))
+    ;; Bare --alien-eval NAME executes local ./NAME rather than resolving a different binary on PATH
+    (let* ((bare-dir (sh/path-join dir "bare_cwd"))
+           (path-dir (sh/path-join dir "fake_path"))
+           (want-file (sh/path-join dir "bare_want.txt"))
+           (local-bin (sh/path-join bare-dir "alien-eval"))
+           (path-bin (sh/path-join path-dir "alien-eval"))
+           (cur-path (or (sh/getenv "PATH") "/usr/bin:/bin"))
+           (env-path (cat "PATH=" path-dir ":" cur-path)))
+      (sh/mkdir-p bare-dir)
+      (sh/mkdir-p path-dir)
+      (write-file want-file (cat (core/expected-wasm-values-sexp) "\n"))
+      ;; Broken local ./alien-eval + good PATH alien-eval -> MUST execute local broken binary and fail
+      (write-file local-bin "#!/bin/sh\necho 'local broken bare eval' >&2\nexit 9\n")
+      (write-file path-bin (cat "#!/bin/sh\ncat '" want-file "'\nexit 0\n"))
+      (tool! "chmod bare local" (list "chmod" "700" local-bin))
+      (tool! "chmod bare path" (list "chmod" "700" path-bin))
+      (expect-fail "bare --alien-eval broken local vs good PATH" bare-dir
+                   (append (list "env" env-path) (append elf (list "--root" repo "--alien-eval" "alien-eval")))
+                   1 "local broken bare eval")
+      ;; Good local ./alien-eval + broken PATH alien-eval -> MUST execute local good binary and pass
+      (write-file local-bin (cat "#!/bin/sh\ncat '" want-file "'\nexit 0\n"))
+      (write-file path-bin "#!/bin/sh\necho 'wrong path binary' >&2\nexit 11\n")
+      (expect-exact "bare --alien-eval good local vs broken PATH" bare-dir
+                    (append (list "env" env-path) (append elf (list "--root" repo "--alien-eval" "alien-eval")))
+                    0 pass ""))
+    ;; 16 MiB size cap on --expected and child stdout
+    (let ((big-exp (sh/path-join dir "big_16m.expected"))
+          (big-eval (sh/path-join dir "big_stdout_eval.sh")))
+      (tool! "truncate 16MiB+1" (list "truncate" "-s" "16777217" big-exp))
+      (expect-fail "16 MiB cap on --expected" "/"
+                   (append elf (list "--root" repo "--expected" big-exp))
+                   1 "exceeds 16 MiB")
+      (write-file big-eval "#!/bin/sh\ntruncate -s 16777217 /proc/self/fd/1\nexit 0\n")
+      (tool! "chmod big-eval" (list "chmod" "700" big-eval))
+      (expect-fail "16 MiB cap on child stdout" "/"
+                   (append elf (list "--root" repo "--alien-eval" big-eval))
+                   1 "exceeds 16 MiB"))
+    ;; Scratch directory mode 0700 and guaranteed cleanup on both pass and fail
+    (let* ((priv-tmp (sh/path-join dir "priv_tmp"))
+           (mode-file (sh/path-join dir "scratch_mode.txt"))
+           (want-file (sh/path-join dir "priv_want.txt"))
+           (probe-pass (sh/path-join dir "probe_pass.sh"))
+           (probe-fail (sh/path-join dir "probe_fail.sh")))
+      (sh/mkdir-p priv-tmp)
+      (write-file want-file (cat (core/expected-wasm-values-sexp) "\n"))
+      (write-file probe-pass
+        (cat "#!/bin/sh\n"
+             "p=$(readlink \"/proc/$$/fd/1\")\n"
+             "d=$(dirname \"$p\")\n"
+             "printf '%s %s\\n' \"$d\" \"$(stat -c '%a' \"$d\")\" > '" mode-file "'\n"
+             "cat '" want-file "'\n"
+             "exit 0\n"))
+      (write-file probe-fail "#!/bin/sh\necho 'fail cleanup probe' >&2\nexit 5\n")
+      (tool! "chmod probe-pass" (list "chmod" "700" probe-pass))
+      (tool! "chmod probe-fail" (list "chmod" "700" probe-fail))
+      (expect-exact "scratch dir 0700 pass" "/"
+                    (append (list "env" (cat "TMPDIR=" priv-tmp))
+                            (append elf (list "--root" repo "--alien-eval" probe-pass)))
+                    0 pass "")
+      (let ((mtxt (read-file mode-file)))
+        (require-msg (and (has-sub mtxt (cat priv-tmp "/u64_oracle_")) (has-sub mtxt " 700\n"))
+                     "scratch dir mode is 0700" (cat "got=" mtxt)))
+      (require-msg (null (sys-readdir priv-tmp))
+                   "scratch dir cleaned up on pass" "leftover entries in priv_tmp")
+      (expect-fail "scratch dir cleanup on fail" "/"
+                   (append (list "env" (cat "TMPDIR=" priv-tmp))
+                           (append elf (list "--root" repo "--alien-eval" probe-fail)))
+                   1 "fail cleanup probe")
+      (require-msg (null (sys-readdir priv-tmp))
+                   "scratch dir cleaned up on fail" "leftover entries in priv_tmp after fail"))
+    ;; Verify oracle_check.py is deleted and runner has zero sh -c / pgrep / pkill / killall / non-POSIX kill -9 --
+    (require (not (sh/exists-p (sh/path-join repo "bench/u64/oracle_check.py"))) "oracle_check.py deleted")
+    (let ((runner-src (read-file (sh/path-join repo "bench/u64/oracle_check.aln"))))
+      (require (not (has-sub runner-src "sh -c")) "zero sh -c in runner")
+      (require (not (has-sub runner-src "pgrep")) "zero pgrep in runner")
+      (require (not (has-sub runner-src "pkill")) "zero pkill in runner")
+      (require (not (has-sub runner-src "killall")) "zero killall in runner")
+      (require (not (has-sub runner-src "-9 --")) "POSIX kill -s KILL -- (never -9 --) in runner")
+      (require (has-sub runner-src "-s KILL --") "runner uses POSIX kill -s KILL --"))))
+
+;; ---- 3. Effective X_OK checks (0 skips normal & unshare -r) ----
+
+;; Verify missing, chmod 600, and chmod 0010 (with setpriv cap drop) binaries are rejected fail-closed.
+(def- run-xok-suite ((e Env)) -> bool (!fs !exec)
+  (let* ((repo (env-repo e))
+         (dir (env-dir e))
+         (elf (env-elf e))
+         (noexec-600 (sh/path-join dir "noexec_600.sh"))
+         (noexec-010 (sh/path-join dir "noexec_010.sh")))
+    (expect-fail "missing alien-eval" "/"
+                 (list elf "--root" repo "--alien-eval" (sh/path-join dir "does_not_exist"))
+                 1 "missing ")
+    (write-file noexec-600 "#!/bin/sh\nexit 0\n")
+    (tool! "chmod 600" (list "chmod" "600" noexec-600))
+    (expect-fail "chmod 600 alien-eval" "/" (list elf "--root" repo "--alien-eval" noexec-600) 1 "not executable")
+    (write-file noexec-010 "#!/bin/sh\nexit 0\n")
+    (tool! "chmod 010" (list "chmod" "0010" noexec-010))
+    (expect-fail "chmod 0010 alien-eval under setpriv" "/"
+                 (list "setpriv" "--bounding-set" "-dac_override" "--inh-caps" "-dac_override"
+                       "--ambient-caps" "-dac_override" "--"
+                       elf "--root" repo "--alien-eval" noexec-010)
+                 1 "not executable")))
+
+;; ---- 4. Unsearchable cwd (000 / 600 / 444) checks ----
+
+;; Test running oracle_check while cwd has mode (000, 600, or 444) and dac_override/dac_read_search dropped.
+(def- check-unsearchable-mode ((e Env) (mode str) (args StrList)) -> bool (!fs !exec)
+  (let* ((dir (env-dir e))
+         (subd (sh/path-join dir (cat "cwd_" mode)))
+         (script (cat "set -eu\n"
+                      "d=\"$1\"; m=\"$2\"; shift 2\n"
+                      "cd \"$d\"\n"
+                      "chmod \"$m\" \"$d\"\n"
+                      "setpriv --bounding-set -dac_override,-dac_read_search"
+                      " --inh-caps -dac_override,-dac_read_search"
+                      " --ambient-caps -dac_override,-dac_read_search -- \"$@\"\n"))
+         (_mk (sh/mkdir-p subd))
+         (r (unwind-protect
+              (invoke dir (append (list "/bin/sh" "-c" script "sh" subd mode (env-elf e)) args))
+              (sh/exec-cmd (list "chmod" "700" subd) ""))))
+    (require-msg (and (fx= (at r 0) 0) (equal (at r 1) (cat (core/pass-line) "\n")) (equal (at r 2) ""))
+                 (cat "unsearchable cwd " mode)
+                 (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))))
+
+;; Run unsearchable cwd tests for 000, 600, and 444.
+(def- run-cwd-suite ((e Env)) -> bool (!fs !exec)
+  (let ((repo (env-repo e)))
+    (check-unsearchable-mode e "000" (list "--root" repo))
+    (check-unsearchable-mode e "600" (list "--root" repo))
+    (check-unsearchable-mode e "444" (list "--root" repo))
+    (check-unsearchable-mode e "000"
+      (list "--expected" (sh/path-join repo "tests/regress/codegen/u64_alu_test.expected")
+            "--wasm-values" (sh/path-join repo "bench/u64/u64_wasm_values.aln")
+            "--results" (sh/path-join repo "bench/u64/results.json")
+            "--alien-eval" (sh/path-join repo "build/alien-eval")))))
+
+;; ---- 5. Inherited-pipe background descendant, SIGTERM-ignoring timeout, and SHELLOPTS checks ----
+
+;; Read a recorded PID line from pidf (stripping trailing LF), or "" if missing.
+(def- read-pid ((pidf str)) -> str !fs-ro
+  (if (not (sh/file-p pidf))
+    ""
+    (let* ((p (read-file pidf)) (n (len p)))
+      (if (and (fx> n 0) (fx= (byte p (fx- n 1)) 10)) (sub p 0 (fx- n 1)) p))))
+
+;; True when pid is already dead (kill -0 returns non-zero or /proc/<pid>/stat reports zombie state 'Z');
+;; retries briefly if PID 1 is still reaping a dead child.
+(def- pid-dead-p ((pid str) (tries i64)) -> bool !exec
+  (let ((k (sh/exec-cmd (list "/bin/kill" "-0" pid) "")))
+    (cond
+      ((not (fx= (at k 0) 0)) t)
+      ((has-sub (at (sh/exec-cmd (list "cat" (cat "/proc/" pid "/stat")) "") 1) ") Z ") t)
+      ((fx<= tries 0) nil)
+      (t
+       (sh/exec-cmd (list "sleep" "0.05") "")
+       (pid-dead-p pid (fx- tries 1))))))
+
+;; Best-effort safety cleanup for a recorded sleeper PID.
+(def- kill-pid-file ((pidf str)) -> ExecRes (!fs-ro !exec)
+  (let ((pid (read-pid pidf)))
+    (if (fx> (len pid) 0)
+      (sh/exec-cmd (list "/bin/kill" "-9" pid) "")
+      (vec 0 "" ""))))
+
+;; Extract the NUL-delimited argv token immediately following "_" in /proc/<ppid>/cmdline bytes.
+(def- extract-cmdline-nonce ((buf str) (pos i64)) -> str
+  (let ((n (len buf)))
+    (if (fx>= pos n)
+      ""
+      (let* ((z (bytes-find-byte buf pos 0))
+             (end (if (fx< z 0) n z))
+             (tok (sub buf pos end)))
+        (if (equal tok "_")
+          (let* ((nstart (fx+ end 1))
+                 (nz (if (fx< nstart n) (bytes-find-byte buf nstart 0) -1))
+                 (nend (if (fx< nz 0) n nz)))
+            (if (fx< nstart n) (sub buf nstart nend) ""))
+          (extract-cmdline-nonce buf (fx+ end 1)))))))
+
+;; True when s is exactly 24 lowercase hexadecimal ASCII characters.
+(def- hex24-p ((s str) (i i64)) -> bool
+  (cond
+    ((not (fx= (len s) 24)) nil)
+    ((fx>= i 24) t)
+    (t
+     (let ((b (byte s i)))
+       (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+         (hex24-p s (fx+ i 1))
+         nil)))))
+
+;; Verify file-backed capture returns promptly when child forks a long-lived sleeper inheriting fd 1 and fd 2,
+;; asserts sleeper reaping before test cleanup, exercises SIGTERM-ignoring timeouts, and checks SHELLOPTS=monitor.
+(def- run-inherited-pipe-suite ((e Env)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((repo (env-repo e))
+         (dir (env-dir e))
+         (mock (sh/path-join dir "pipe_holder.sh"))
+         (pidf (sh/path-join dir "sleeper.pid"))
+         (want-file (sh/path-join dir "want_wasm.txt"))
+         (_w1 (write-file want-file (cat (core/expected-wasm-values-sexp) "\n")))
+         (_w2 (write-file mock
+                (cat "#!/bin/sh\n"
+                     "sleep 30 &\n"
+                     "printf '%s\\n' \"$!\" > '" pidf "'\n"
+                     "cat '" want-file "'\n"
+                     "exit 0\n")))
+         (_ch (tool! "chmod pipe_holder" (list "chmod" "700" mock)))
+         (r (unwind-protect
+              (let* ((res (sh/exec-in-dir "/" nil
+                            (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                                  (env-elf e) "--root" repo "--alien-eval" mock)
+                            ""))
+                     (spid (read-pid pidf)))
+                (require-msg (fx> (len spid) 0)
+                             "file-backed sleeper PID recorded" "missing sleeper.pid")
+                (require-msg (pid-dead-p spid 3)
+                             "file-backed sleeper already dead before safety cleanup"
+                             (cat "sleeper pid=" spid " still alive"))
+                res)
+              (kill-pid-file pidf))))
+    (require-msg (and (fx= (at r 0) 0) (equal (at r 1) (cat (core/pass-line) "\n")) (equal (at r 2) ""))
+                 "inherited-pipe child returns promptly"
+                 (cat "rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+    ;; Low RLIMIT_FSIZE=4096 + --timeout 1 with 9s sleeper holding stdout (both fast-exit and timeout-exit)
+    (let* ((low-fast (sh/path-join dir "low_fsize_fast.sh"))
+           (low-hang (sh/path-join dir "low_fsize_hang.sh"))
+           (_wf1 (write-file low-fast
+                   (cat "#!/bin/sh\n"
+                        "sleep 9 &\n"
+                        "cat '" want-file "'\n"
+                        "exit 0\n")))
+           (_wf2 (write-file low-hang
+                   (cat "#!/bin/sh\n"
+                        "sleep 9 &\n"
+                        "exec sleep 9\n")))
+           (_c1 (tool! "chmod low-fast" (list "chmod" "700" low-fast)))
+           (_c2 (tool! "chmod low-hang" (list "chmod" "700" low-hang)))
+           (t0 (sys-time-ns))
+           (rf (sh/exec-in-dir "/" nil
+                 (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                       "prlimit" "--fsize=4096" "--"
+                       (env-elf e) "--root" repo "--alien-eval" low-fast "--timeout" "1")
+                 ""))
+           (dt-fast-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+           (t1 (sys-time-ns))
+           (rh (sh/exec-in-dir "/" nil
+                 (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                       "prlimit" "--fsize=4096" "--"
+                       (env-elf e) "--root" repo "--alien-eval" low-hang "--timeout" "1")
+                 ""))
+           (dt-hang-ms (fx/ (fx- (sys-time-ns) t1) 1000000)))
+      (require-msg (and (fx= (at rf 0) 0)
+                        (equal (at rf 1) (cat (core/pass-line) "\n"))
+                        (equal (at rf 2) "")
+                        (fx< dt-fast-ms 3000))
+                   "RLIMIT_FSIZE=4096 fast child with 9s sleeper finishes promptly"
+                   (cat "rc=" (str (at rf 0)) " ms=" (str dt-fast-ms) " out=" (at rf 1) " err=" (at rf 2)))
+      (require-msg (and (fx= (at rh 0) 1)
+                        (equal (at rh 1) "")
+                        (has-sub (at rh 2) "timed out after 1s")
+                        (fx< dt-hang-ms 4000))
+                   "RLIMIT_FSIZE=4096 hanging child with 9s sleeper times out cleanly"
+                   (cat "rc=" (str (at rh 0)) " ms=" (str dt-hang-ms) " out=" (at rh 1) " err=" (at rh 2))))
+    ;; SIGTERM-ignoring child + 9s sleeper on BOTH file-backed and RLIMIT_FSIZE=4096 pipe-backed paths:
+    ;; must escalate via timeout -k 0.5 in < 3s, report "timed out after 1s", and leave 0 live sleepers.
+    ;; Also verifies explicit watchdog classification for self-exit 124, self-SIGKILL 137 (even when parent is
+    ;; SIGSTOPped past timeout!), and SIGTERM-catching child exiting 0.
+    (let* ((ign-file (sh/path-join dir "ign_term_file.sh"))
+           (ign-pipe (sh/path-join dir "ign_term_pipe.sh"))
+           (pid-file (sh/path-join dir "ign_file.pid"))
+           (pid-pipe (sh/path-join dir "ign_pipe.pid"))
+           (catch-term (sh/path-join dir "catch_term_exit0.sh"))
+           (exit124-bin (sh/path-join dir "exit124.sh"))
+           (kill9-fast (sh/path-join dir "kill9_fast.sh"))
+           (kill9-mark-fb (sh/path-join dir "kill9_started_fb"))
+           (kill9-mark-pb (sh/path-join dir "kill9_started_pb"))
+           (kill9-pause-fb (sh/path-join dir "kill9_pause_fb.sh"))
+           (kill9-pause-pb (sh/path-join dir "kill9_pause_pb.sh")))
+      (write-file ign-file
+        (cat "#!/bin/sh\ntrap '' TERM\nsleep 9 &\nprintf '%s\\n' \"$!\" > '" pid-file "'\nexec sleep 9\n"))
+      (write-file ign-pipe
+        (cat "#!/bin/sh\ntrap '' TERM\nsleep 9 &\nprintf '%s\\n' \"$!\" > '" pid-pipe "'\nexec sleep 9\n"))
+      (write-file catch-term "#!/bin/sh\ntrap 'exit 0' TERM\nsleep 9\n")
+      (write-file exit124-bin "#!/bin/sh\nexit 124\n")
+      (write-file kill9-fast "#!/bin/sh\nkill -9 $$\n")
+      (write-file kill9-pause-fb (cat "#!/bin/sh\n: > '" kill9-mark-fb "'\nsleep 0.15\nkill -9 $$\n"))
+      (write-file kill9-pause-pb (cat "#!/bin/sh\n: > '" kill9-mark-pb "'\nsleep 0.15\nkill -9 $$\n"))
+      (tool! "chmod ign-file" (list "chmod" "700" ign-file))
+      (tool! "chmod ign-pipe" (list "chmod" "700" ign-pipe))
+      (tool! "chmod catch-term" (list "chmod" "700" catch-term))
+      (tool! "chmod exit124-bin" (list "chmod" "700" exit124-bin))
+      (tool! "chmod kill9-fast" (list "chmod" "700" kill9-fast))
+      (tool! "chmod kill9-pause-fb" (list "chmod" "700" kill9-pause-fb))
+      (tool! "chmod kill9-pause-pb" (list "chmod" "700" kill9-pause-pb))
+      (unwind-protect
+        (let* ((t0 (sys-time-ns))
+               (ri (sh/exec-in-dir "/" nil
+                     (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                           (env-elf e) "--root" repo "--alien-eval" ign-file "--timeout" "1")
+                     ""))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+               (spid (read-pid pid-file)))
+          (require-msg (and (fx= (at ri 0) 1)
+                            (equal (at ri 1) "")
+                            (has-sub (at ri 2) "timed out after 1s")
+                            (fx< dt-ms 3000))
+                       "file-backed SIGTERM-ignoring child + 9s sleeper escalates < 3s"
+                       (cat "rc=" (str (at ri 0)) " ms=" (str dt-ms) " out=" (at ri 1) " err=" (at ri 2)))
+          (require-msg (and (fx> (len spid) 0) (pid-dead-p spid 3))
+                       "file-backed SIGTERM-ignoring 9s sleeper reaped (0 live sleepers)"
+                       (cat "sleeper pid=" spid " still alive")))
+        (kill-pid-file pid-file))
+      (unwind-protect
+        (let* ((t0 (sys-time-ns))
+               (rp (sh/exec-in-dir "/" nil
+                     (list "timeout" "-k" "2" "5" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                           "prlimit" "--fsize=4096" "--"
+                           (env-elf e) "--root" repo "--alien-eval" ign-pipe "--timeout" "1")
+                     ""))
+               (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+               (spid (read-pid pid-pipe)))
+          (require-msg (and (fx= (at rp 0) 1)
+                            (equal (at rp 1) "")
+                            (has-sub (at rp 2) "timed out after 1s")
+                            (fx< dt-ms 3000))
+                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring child + 9s sleeper escalates < 3s"
+                       (cat "rc=" (str (at rp 0)) " ms=" (str dt-ms) " out=" (at rp 1) " err=" (at rp 2)))
+          (require-msg (and (fx> (len spid) 0) (pid-dead-p spid 3))
+                       "RLIMIT_FSIZE=4096 SIGTERM-ignoring 9s sleeper reaped (0 live sleepers)"
+                       (cat "sleeper pid=" spid " still alive")))
+        (kill-pid-file pid-pipe))
+      ;; Child catching SIGTERM and exiting 0 on timeout must still be classified as timed out (both paths)
+      (expect-fail "file-backed SIGTERM-catching child still timed out" "/"
+                   (list (env-elf e) "--root" repo "--alien-eval" catch-term "--timeout" "1")
+                   1 "timed out after 1s")
+      (expect-fail "pipe-backed SIGTERM-catching child still timed out" "/"
+                   (list "prlimit" "--fsize=4096" "--"
+                         (env-elf e) "--root" repo "--alien-eval" catch-term "--timeout" "1")
+                   1 "timed out after 1s")
+      ;; Child exiting 124 on its own must report failed (exit 124), NEVER timed out (both paths)
+      (let ((r124f (invoke "/" (list (env-elf e) "--root" repo "--alien-eval" exit124-bin "--timeout" "5")))
+            (r124p (invoke "/" (list "prlimit" "--fsize=4096" "--"
+                                     (env-elf e) "--root" repo "--alien-eval" exit124-bin "--timeout" "5"))))
+        (require-msg (and (fx= (at r124f 0) 1)
+                          (equal (at r124f 1) "")
+                          (has-sub (at r124f 2) "failed (exit 124)")
+                          (not (has-sub (at r124f 2) "timed out")))
+                     "file-backed child self-exit 124 reports failed (exit 124) not timed out"
+                     (cat "rc=" (str (at r124f 0)) " out=" (at r124f 1) " err=" (at r124f 2)))
+        (require-msg (and (fx= (at r124p 0) 1)
+                          (equal (at r124p 1) "")
+                          (has-sub (at r124p 2) "failed (exit 124)")
+                          (not (has-sub (at r124p 2) "timed out")))
+                     "pipe-backed child self-exit 124 reports failed (exit 124) not timed out"
+                     (cat "rc=" (str (at r124p 0)) " out=" (at r124p 1) " err=" (at r124p 2))))
+      ;; Child killing itself with kill -9 $$ must report failed (exit 137), NEVER timed out (both paths)
+      (let ((rkf (invoke "/" (list (env-elf e) "--root" repo "--alien-eval" kill9-fast "--timeout" "5")))
+            (rkp (invoke "/" (list "prlimit" "--fsize=4096" "--"
+                                   (env-elf e) "--root" repo "--alien-eval" kill9-fast "--timeout" "5"))))
+        (require-msg (and (fx= (at rkf 0) 1)
+                          (equal (at rkf 1) "")
+                          (has-sub (at rkf 2) "failed (exit 137)")
+                          (not (has-sub (at rkf 2) "timed out")))
+                     "file-backed self-SIGKILL reports exit 137 rather than false timeout"
+                     (cat "rc=" (str (at rkf 0)) " out=" (at rkf 1) " err=" (at rkf 2)))
+        (require-msg (and (fx= (at rkp 0) 1)
+                          (equal (at rkp 1) "")
+                          (has-sub (at rkp 2) "failed (exit 137)")
+                          (not (has-sub (at rkp 2) "timed out")))
+                     "pipe-backed self-SIGKILL reports exit 137 rather than false timeout"
+                     (cat "rc=" (str (at rkp 0)) " out=" (at rkp 1) " err=" (at rkp 2))))
+      ;; Child killing itself with kill -9 $$ under --timeout 1 while oracle ELF is SIGSTOPped for 1.2s
+      ;; (parent wall-clock elapsed > 1s!): explicit completion marker still reports failed (exit 137), NEVER timed out
+      (let* ((stop-driver (cat "set -eu\n"
+                               "mark=$1; shift\n"
+                               "\"$@\" &\n"
+                               "opid=$!\n"
+                               "trap 'kill -CONT \"$opid\" 2>/dev/null || true' EXIT\n"
+                               "i=0\n"
+                               "while [ ! -f \"$mark\" ] && [ \"$i\" -lt 300 ]; do sleep 0.01; i=$((i + 1)); done\n"
+                               "[ -f \"$mark\" ]\n"
+                               "kill -STOP \"$opid\"\n"
+                               "sleep 1.2\n"
+                               "kill -CONT \"$opid\"\n"
+                               "set +e\n"
+                               "wait \"$opid\"\n"
+                               "exit $?\n"))
+             (rsf (invoke "/" (list "/bin/sh" "-c" stop-driver "sh" kill9-mark-fb
+                                    (env-elf e) "--root" repo "--alien-eval" kill9-pause-fb "--timeout" "1")))
+             (rsp (invoke "/" (list "/bin/sh" "-c" stop-driver "sh" kill9-mark-pb
+                                    "prlimit" "--fsize=4096" "--"
+                                    (env-elf e) "--root" repo "--alien-eval" kill9-pause-pb "--timeout" "1"))))
+        (require-msg (and (fx= (at rsf 0) 1)
+                          (equal (at rsf 1) "")
+                          (has-sub (at rsf 2) "failed (exit 137)")
+                          (not (has-sub (at rsf 2) "timed out")))
+                     "file-backed SIGSTOP-paused oracle + self-SIGKILL (>1s elapsed) reports exit 137 not timed out"
+                     (cat "rc=" (str (at rsf 0)) " out=" (at rsf 1) " err=" (at rsf 2)))
+        (require-msg (and (fx= (at rsp 0) 1)
+                          (equal (at rsp 1) "")
+                          (has-sub (at rsp 2) "failed (exit 137)")
+                          (not (has-sub (at rsp 2) "timed out")))
+                     "pipe-backed SIGSTOP-paused oracle + self-SIGKILL (>1s elapsed) reports exit 137 not timed out"
+                     (cat "rc=" (str (at rsp 0)) " out=" (at rsp 1) " err=" (at rsp 2))))
+      ;; Child killing its own process group (kill -9 0, killing inner sh too so no completion marker) with
+      ;; --timeout 30 must report failed (exit 137) in < 3s (NEVER timed out) on BOTH file-backed and pipe-backed paths.
+      (let* ((kill9-pgrp (sh/path-join dir "kill9_pgrp.sh"))
+             (_wk (write-file kill9-pgrp "#!/bin/sh\nkill -9 0\n"))
+             (_ck (tool! "chmod kill9-pgrp" (list "chmod" "700" kill9-pgrp)))
+             (tf0 (sys-time-ns))
+             (rpf (invoke "/" (list (env-elf e) "--root" repo "--alien-eval" kill9-pgrp "--timeout" "30")))
+             (dtf-ms (fx/ (fx- (sys-time-ns) tf0) 1000000))
+             (tp0 (sys-time-ns))
+             (rpp (invoke "/" (list "prlimit" "--fsize=4096" "--"
+                                    (env-elf e) "--root" repo "--alien-eval" kill9-pgrp "--timeout" "30")))
+             (dtp-ms (fx/ (fx- (sys-time-ns) tp0) 1000000)))
+        (require-msg (and (fx= (at rpf 0) 1)
+                          (equal (at rpf 1) "")
+                          (has-sub (at rpf 2) "failed (exit 137)")
+                          (not (has-sub (at rpf 2) "timed out"))
+                          (fx< dtf-ms 3000))
+                     "file-backed kill -9 0 under --timeout 30 reports failed (exit 137) < 3s not timed out"
+                     (cat "rc=" (str (at rpf 0)) " ms=" (str dtf-ms) " out=" (at rpf 1) " err=" (at rpf 2)))
+        (require-msg (and (fx= (at rpp 0) 1)
+                          (equal (at rpp 1) "")
+                          (has-sub (at rpp 2) "failed (exit 137)")
+                          (not (has-sub (at rpp 2) "timed out"))
+                          (fx< dtp-ms 3000))
+                     "pipe-backed kill -9 0 under --timeout 30 reports failed (exit 137) < 3s not timed out"
+                     (cat "rc=" (str (at rpp 0)) " ms=" (str dtp-ms) " out=" (at rpp 1) " err=" (at rpp 2))))
+      ;; Nonce distinctness regression (kills constant-nonce mutant): two successive pipe-backed runs must observe
+      ;; distinct 24-hex nonces in inner sh cmdline, and a forged constant-zero sentinel must not mask a timeout.
+      (let* ((raw1 (sh/path-join dir "nonce_cmd1.bin"))
+             (raw2 (sh/path-join dir "nonce_cmd2.bin"))
+             (np1 (sh/path-join dir "nonce_probe1.sh"))
+             (np2 (sh/path-join dir "nonce_probe2.sh"))
+             (spoof (sh/path-join dir "nonce_spoof.sh"))
+             (_wn1 (write-file np1 (cat "#!/bin/sh\ncat \"/proc/$PPID/cmdline\" > '" raw1 "'\ncat '" want-file "'\nexit 0\n")))
+             (_wn2 (write-file np2 (cat "#!/bin/sh\ncat \"/proc/$PPID/cmdline\" > '" raw2 "'\ncat '" want-file "'\nexit 0\n")))
+             (_wsp (write-file spoof "#!/bin/sh\nprintf '\\n__OC_DONE_000000000000000000000000 0\\n'\nexec sleep 5\n"))
+             (_cn1 (tool! "chmod np1" (list "chmod" "700" np1)))
+             (_cn2 (tool! "chmod np2" (list "chmod" "700" np2)))
+             (_csp (tool! "chmod spoof" (list "chmod" "700" spoof)))
+             (pass (cat (core/pass-line) "\n")))
+        (expect-exact "pipe-backed nonce run 1" "/"
+                      (list "prlimit" "--fsize=4096" "--" (env-elf e) "--root" repo "--alien-eval" np1)
+                      0 pass "")
+        (expect-exact "pipe-backed nonce run 2" "/"
+                      (list "prlimit" "--fsize=4096" "--" (env-elf e) "--root" repo "--alien-eval" np2)
+                      0 pass "")
+        (let ((n1 (extract-cmdline-nonce (read-file raw1) 0))
+              (n2 (extract-cmdline-nonce (read-file raw2) 0)))
+          (require-msg (and (hex24-p n1 0) (hex24-p n2 0) (not (equal n1 n2)))
+                       "two successive pipe-backed runs observe distinct 24-hex nonces"
+                       (cat "n1='" n1 "' n2='" n2 "'")))
+        (expect-fail "pipe-backed forged zero-nonce sentinel cannot mask timeout" "/"
+                     (list "prlimit" "--fsize=4096" "--"
+                           (env-elf e) "--root" repo "--alien-eval" spoof "--timeout" "1")
+                     1 "timed out after 1s"))
+      ;; Detached setsid() stdout-holder regression under --timeout 1 + prlimit --fsize=4096:
+      ;; both primary private-FIFO capture and read-only TMPDIR pure-pipe fallback must report "timed out after 1s"
+      ;; in < 3000ms (while the detached sleep 5 is STILL alive!), and a fast child with detached setsid holder
+      ;; must pass promptly. Cleans up every detached sleep 5 PID afterward so 0 processes leak.
+      (let* ((ds-hang (sh/path-join dir "detached_setsid_hang.sh"))
+             (ds-hang-pid (sh/path-join dir "detached_hang.pid"))
+             (ds-ro (sh/path-join dir "detached_setsid_ro.sh"))
+             (ds-ro-pid (sh/path-join dir "detached_ro.pid"))
+             (ds-fast (sh/path-join dir "detached_setsid_fast.sh"))
+             (ds-fast-pid (sh/path-join dir "detached_fast.pid"))
+             (ro-tmp (sh/path-join dir "ro_tmp"))
+             (_mro (sh/mkdir-p ro-tmp))
+             (_wh (write-file ds-hang
+                    (cat "#!/bin/sh\n"
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-hang-pid "\"; exec sleep 5' >/dev/stdout &\n"
+                         "exec sleep 5\n")))
+             (_wr (write-file ds-ro
+                    (cat "#!/bin/sh\n"
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-ro-pid "\"; exec sleep 5' >/dev/stdout &\n"
+                         "exec sleep 5\n")))
+             (_wf (write-file ds-fast
+                    (cat "#!/bin/sh\n"
+                         "setsid /bin/sh -c 'printf \"%s\\n\" \"$$\" > \"" ds-fast-pid "\"; exec sleep 5' >/dev/stdout &\n"
+                         "i=0; while [ ! -s '" ds-fast-pid "' ] && [ \"$i\" -lt 100 ]; do sleep 0.01; i=$((i + 1)); done\n"
+                         "cat '" want-file "'\n"
+                         "exit 0\n")))
+             (_ch1 (tool! "chmod ds-hang" (list "chmod" "700" ds-hang)))
+             (_ch2 (tool! "chmod ds-ro" (list "chmod" "700" ds-ro)))
+             (_ch3 (tool! "chmod ds-fast" (list "chmod" "700" ds-fast))))
+        (unwind-protect
+          (let* ((t0 (sys-time-ns))
+                 (rd (sh/exec-in-dir "/" nil
+                       (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                             "prlimit" "--fsize=4096" "--"
+                             (env-elf e) "--root" repo "--alien-eval" ds-hang "--timeout" "1")
+                       ""))
+                 (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                 (spid (read-pid ds-hang-pid)))
+            (require-msg (and (fx= (at rd 0) 1)
+                              (equal (at rd 1) "")
+                              (has-sub (at rd 2) "timed out after 1s")
+                              (fx< dt-ms 3000))
+                         "RLIMIT_FSIZE=4096 detached setsid stdout-holder times out in < 3000ms"
+                         (cat "rc=" (str (at rd 0)) " ms=" (str dt-ms) " out=" (at rd 1) " err=" (at rd 2)))
+            (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
+                         "oracle returned BEFORE detached setsid sleep 5 exited (independent of EOF)"
+                         (cat "detached pid=" spid)))
+          (progn
+            (kill-pid-file ds-hang-pid)
+            (let ((spid (read-pid ds-hang-pid)))
+              (if (fx> (len spid) 0)
+                (require-msg (pid-dead-p spid 10) "detached setsid hang sleeper cleaned up" spid)
+                t))))
+        (unwind-protect
+          (let* ((t0 (sys-time-ns))
+                 (rf (sh/exec-in-dir "/" nil
+                       (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                             "prlimit" "--fsize=4096" "--"
+                             (env-elf e) "--root" repo "--alien-eval" ds-fast "--timeout" "1")
+                       ""))
+                 (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                 (spid (read-pid ds-fast-pid)))
+            (require-msg (and (fx= (at rf 0) 0)
+                              (equal (at rf 1) (cat (core/pass-line) "\n"))
+                              (equal (at rf 2) "")
+                              (fx< dt-ms 2500))
+                         "RLIMIT_FSIZE=4096 fast child with detached setsid stdout-holder passes promptly"
+                         (cat "rc=" (str (at rf 0)) " ms=" (str dt-ms) " out=" (at rf 1) " err=" (at rf 2)))
+            (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
+                         "fast oracle returned BEFORE detached setsid sleep 5 exited"
+                         (cat "detached pid=" spid)))
+          (progn
+            (kill-pid-file ds-fast-pid)
+            (let ((spid (read-pid ds-fast-pid)))
+              (if (fx> (len spid) 0)
+                (require-msg (pid-dead-p spid 10) "detached setsid fast sleeper cleaned up" spid)
+                t))))
+        (unwind-protect
+          (progn
+            (tool! "chmod 500 ro-tmp" (list "chmod" "500" ro-tmp))
+            (let* ((t0 (sys-time-ns))
+                   (rr (sh/exec-in-dir "/" nil
+                         (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                               (cat "TMPDIR=" ro-tmp)
+                               "setpriv" "--bounding-set" "-dac_override" "--inh-caps" "-dac_override"
+                               "--ambient-caps" "-dac_override" "--"
+                               "prlimit" "--fsize=4096" "--"
+                               (env-elf e) "--root" repo "--alien-eval" ds-ro "--timeout" "1")
+                         ""))
+                   (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                   (spid (read-pid ds-ro-pid)))
+              (require-msg (and (fx= (at rr 0) 1)
+                                (equal (at rr 1) "")
+                                (has-sub (at rr 2) "timed out after 1s")
+                                (fx< dt-ms 3000))
+                           "read-only TMPDIR pipe-stream fallback + detached setsid stdout-holder times out < 3000ms"
+                           (cat "rc=" (str (at rr 0)) " ms=" (str dt-ms) " out=" (at rr 1) " err=" (at rr 2)))
+              (require-msg (and (fx> (len spid) 0) (not (pid-dead-p spid 0)))
+                           "pipe-stream fallback returned BEFORE detached setsid sleep 5 exited"
+                           (cat "detached pid=" spid))))
+          (progn
+            (sh/exec-cmd (list "chmod" "700" ro-tmp) "")
+            (kill-pid-file ds-ro-pid)
+            (let ((spid (read-pid ds-ro-pid)))
+              (if (fx> (len spid) 0)
+                (require-msg (pid-dead-p spid 10) "detached setsid ro-tmp sleeper cleaned up" spid)
+                t))))))
+    ;; SHELLOPTS=monitor regression: env -u SHELLOPTS -u BASHOPTS keeps both file-backed and pipe-backed runs passing
+    (expect-exact "SHELLOPTS=monitor file-backed pass" "/"
+                  (list "env" "SHELLOPTS=monitor" (env-elf e) "--root" repo)
+                  0 (cat (core/pass-line) "\n") "")
+    (expect-exact "SHELLOPTS=monitor pipe-backed pass" "/"
+                  (list "env" "SHELLOPTS=monitor" "prlimit" "--fsize=4096" "--" (env-elf e) "--root" repo)
+                  0 (cat (core/pass-line) "\n") "")))
+
+;; ---- 6. /dev/full, broken pipe, and RLIMIT_FSIZE redirections (>, >>, 1<>, 2>) ----
+
+;; Check /dev/full and broken pipe on cmd (both default run and --help).
+(def- check-devfull-and-pipe ((label str) (cwd str) (cmd StrList) (err-needle str)) -> bool !exec
+  (let ((full (append (list "sh" "-c" "set -eu; exec \"$@\" >/dev/full" "sh") cmd))
+        (closed (append (list "bash" "-c" "set -eu; exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash") cmd)))
+    (expect-fail (cat label " /dev/full") cwd full 1 err-needle)
+    (expect-fail (cat label " broken pipe") cwd closed 1 err-needle)
+    (expect-fail (cat label " --help /dev/full") cwd (append full (list "--help")) 1 err-needle)
+    (expect-fail (cat label " --help broken pipe") cwd (append closed (list "--help")) 1 err-needle)))
+
+;; Verify RLIMIT_FSIZE redirections (>, >>, 1<>, 2>) never die with SIGXFSZ (153) and honor pos vs O_APPEND.
+;; Returns the number of skipped check groups (0 whenever unshare -rm + tmpfs /proc is available).
+(def- run-io-and-fsize-suite ((e Env)) -> i64 (!io !fs !exec)
+  (let* ((repo (env-repo e))
+         (dir (env-dir e))
+         (elf (env-elf e))
+         (pass (cat (core/pass-line) "\n"))
+         (out-gt (sh/path-join dir "out_gt.txt"))
+         (out-app (sh/path-join dir "out_app.txt"))
+         (out-rw (sh/path-join dir "out_rw.txt"))
+         (out-help (sh/path-join dir "out_help.txt"))
+         (err-cli (sh/path-join dir "err_cli.txt"))
+         (err-fail (sh/path-join dir "err_fail.txt"))
+         (pad100 "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789")
+         (pad200 (cat pad100 pad100)))
+    (check-devfull-and-pipe "elf" "/" (list elf "--root" repo) "cannot write to standard output")
+    (check-devfull-and-pipe "alien-run" repo (env-runner e) "Cannot write to stdout")
+    ;; 1) >out with RLIMIT_FSIZE=10 -> exit 1 (never 153), 0 bytes written
+    (let ((r1 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" >\"$0\"" out-gt elf "--root" repo))))
+      (require-msg (and (fx= (at r1 0) 1) (equal (read-file out-gt) ""))
+                   "RLIMIT_FSIZE >out" (cat "rc=" (str (at r1 0)) " size=" (str (len (read-file out-gt))) " err=" (at r1 2))))
+    ;; 2) >>out with 100B existing and RLIMIT_FSIZE=200 (100 + 196 > 200) -> exit 1 (never 153), file untouched at 100B
+    (write-file out-app pad100)
+    (let ((r2 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=200 -- \"$@\" >>\"$0\"" out-app elf "--root" repo))))
+      (require-msg (and (fx= (at r2 0) 1) (equal (read-file out-app) pad100))
+                   "RLIMIT_FSIZE >>out" (cat "rc=" (str (at r2 0)) " size=" (str (len (read-file out-app))) " err=" (at r2 2))))
+    ;; 3) 1<>out with 200B existing, pos=0 (no O_APPEND), RLIMIT_FSIZE=250 (0 + 196 <= 250) -> exit 0!
+    (write-file out-rw pad200)
+    (let ((r3 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=250 -- \"$@\" 1<>\"$0\"" out-rw elf "--root" repo))))
+      (require-msg (and (fx= (at r3 0) 0) (string-eq-at (read-file out-rw) 0 pass))
+                   "RLIMIT_FSIZE 1<>out" (cat "rc=" (str (at r3 0)) " err=" (at r3 2) " got=" (read-file out-rw))))
+    ;; 4) --help >out with RLIMIT_FSIZE=10 -> exit 1 (never 153), 0 bytes written
+    (let ((r4 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" >\"$0\"" out-help elf "--help"))))
+      (require-msg (and (fx= (at r4 0) 1) (equal (read-file out-help) ""))
+                   "RLIMIT_FSIZE --help >out" (cat "rc=" (str (at r4 0)) " err=" (at r4 2))))
+    ;; 5) 2>err with RLIMIT_FSIZE=10 on CLI error -> exit 2 (never 153), 0 bytes written
+    (let ((r5 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" 2>\"$0\"" err-cli elf "--bogus"))))
+      (require-msg (and (fx= (at r5 0) 2) (equal (read-file err-cli) ""))
+                   "RLIMIT_FSIZE 2>err cli" (cat "rc=" (str (at r5 0)) " size=" (str (len (read-file err-cli))))))
+    ;; 6) 2>err with RLIMIT_FSIZE=10 on oracle error -> exit 1 (never 153), 0 bytes written
+    (let ((r6 (invoke "/" (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" 2>\"$0\""
+                                err-fail elf "--root" repo "--expected" (sh/path-join dir "no_such")))))
+      (require-msg (and (fx= (at r6 0) 1) (equal (read-file err-fail) ""))
+                   "RLIMIT_FSIZE 2>err fail" (cat "rc=" (str (at r6 0)) " size=" (str (len (read-file err-fail))))))
+    ;; 7) Explicit build/alien-run --help >> / > / 2> under RLIMIT_FSIZE (Wave 8R regression: exit 1/2, NEVER 153)
+    (let* ((ar-app (sh/path-join dir "ar_help_app.txt"))
+           (ar-gt (sh/path-join dir "ar_help_gt.txt"))
+           (ar-err (sh/path-join dir "ar_cli_err.txt"))
+           (pad1000 (cat pad200 pad200 pad200 pad200 pad200))
+           (pad4000 (cat pad1000 pad1000 pad1000 pad1000))
+           (_w (write-file ar-app pad4000))
+           (ra1 (invoke repo (append (list "sh" "-c" "exec prlimit --fsize=4096 -- \"$@\" >>\"$0\"" ar-app)
+                                     (append (env-runner e) (list "--help")))))
+           (ra2 (invoke repo (append (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" >\"$0\"" ar-gt)
+                                     (append (env-runner e) (list "--help")))))
+           (ra3 (invoke repo (append (list "sh" "-c" "exec prlimit --fsize=10 -- \"$@\" 2>\"$0\"" ar-err)
+                                     (append (env-runner e) (list "--bogus"))))))
+      (require-msg (and (fx= (at ra1 0) 1) (equal (read-file ar-app) pad4000))
+                   "alien-run --help >> at RLIMIT_FSIZE=4096"
+                   (cat "rc=" (str (at ra1 0)) " size=" (str (len (read-file ar-app))) " err=" (at ra1 2)))
+      (require-msg (and (fx= (at ra2 0) 1) (equal (read-file ar-gt) ""))
+                   "alien-run --help > at RLIMIT_FSIZE=10"
+                   (cat "rc=" (str (at ra2 0)) " size=" (str (len (read-file ar-gt))) " err=" (at ra2 2)))
+      (require-msg (and (fx= (at ra3 0) 2) (equal (read-file ar-err) ""))
+                   "alien-run --bogus 2> at RLIMIT_FSIZE=10"
+                   (cat "rc=" (str (at ra3 0)) " size=" (str (len (read-file ar-err))))))
+    ;; 7b) Signal-killed / SIGTERM-ignoring child with 2>>err under tight RLIMIT_FSIZE must not leak sh/bash job text
+    ;;     outside the RLIMIT_FSIZE guard (existing file stays untouched, exit 1, never SIGXFSZ 153).
+    (let* ((ign-noleak (sh/path-join dir "ign_noleak.sh"))
+           (err-noleak (sh/path-join dir "err_noleak.txt"))
+           (err-noleak-fb (sh/path-join dir "err_noleak_fb.txt")))
+      (write-file ign-noleak "#!/bin/sh\ntrap '' TERM\nexec sleep 9\n")
+      (tool! "chmod ign-noleak" (list "chmod" "700" ign-noleak))
+      (write-file err-noleak pad100)
+      (let ((rl1 (invoke "/" (list "sh" "-c"
+                                   "exec prlimit --fsize=120 -- \"$@\" 2>>\"$0\""
+                                   err-noleak elf "--root" repo "--alien-eval" ign-noleak "--timeout" "1"))))
+        (require-msg (and (fx= (at rl1 0) 1) (equal (read-file err-noleak) pad100))
+                     "RLIMIT_FSIZE=120 2>>err pipe-backed no bash job text leak"
+                     (cat "rc=" (str (at rl1 0)) " size=" (str (len (read-file err-noleak))))))
+      (tool! "truncate err-noleak-fb 69980" (list "truncate" "-s" "69980" err-noleak-fb))
+      (let* ((fb-sha (sha256 (read-file err-noleak-fb)))
+             (rl2 (invoke "/" (list "sh" "-c"
+                                    "exec prlimit --fsize=70000 -- \"$@\" 2>>\"$0\""
+                                    err-noleak-fb elf "--root" repo "--alien-eval" ign-noleak "--timeout" "1")))
+             (fb-after (read-file err-noleak-fb)))
+        (require-msg (and (fx= (at rl2 0) 1)
+                          (fx= (len fb-after) 69980)
+                          (equal (sha256 fb-after) fb-sha))
+                     "RLIMIT_FSIZE=70000 2>>err file-backed no bash job text leak"
+                     (cat "rc=" (str (at rl2 0)) " size=" (str (len fb-after))))))
+    ;; 7c) Invalid LC_ALL=xx_BOGUS and deleted cwd with --fsize=70000 + 69980 B 2>>err (and pipe-backed --fsize=4096
+    ;;     + 4080 B 2>>err) must exit 0 with err completely untouched (zero bash setlocale/getcwd startup warnings).
+    (let* ((err-lc-fb (sh/path-join dir "err_lcall_fb.txt"))
+           (err-lc-pb (sh/path-join dir "err_lcall_pb.txt"))
+           (err-del-fb (sh/path-join dir "err_delcwd_fb.txt"))
+           (err-del-pb (sh/path-join dir "err_delcwd_pb.txt"))
+           (del-dir-fb (sh/path-join dir "del_cwd_fb"))
+           (del-dir-pb (sh/path-join dir "del_cwd_pb")))
+      (tool! "truncate err-lc-fb 69980" (list "truncate" "-s" "69980" err-lc-fb))
+      (tool! "truncate err-lc-pb 4080" (list "truncate" "-s" "4080" err-lc-pb))
+      (tool! "truncate err-del-fb 69980" (list "truncate" "-s" "69980" err-del-fb))
+      (tool! "truncate err-del-pb 4080" (list "truncate" "-s" "4080" err-del-pb))
+      (sh/mkdir-p del-dir-fb)
+      (sh/mkdir-p del-dir-pb)
+      (let* ((sha-lc-fb (sha256 (read-file err-lc-fb)))
+             (sha-lc-pb (sha256 (read-file err-lc-pb)))
+             (sha-del-fb (sha256 (read-file err-del-fb)))
+             (sha-del-pb (sha256 (read-file err-del-pb)))
+             (rlc1 (invoke "/" (list "sh" "-c"
+                                     "exec env LC_ALL=xx_BOGUS prlimit --fsize=70000 -- \"$@\" 2>>\"$0\""
+                                     err-lc-fb elf "--root" repo)))
+             (rlc2 (invoke "/" (list "sh" "-c"
+                                     "exec env LC_ALL=xx_BOGUS prlimit --fsize=4096 -- \"$@\" 2>>\"$0\""
+                                     err-lc-pb elf "--root" repo)))
+             (rdel1 (invoke "/" (list "sh" "-c"
+                                      "set -eu; d=$1; ef=$2; shift 2; cd \"$d\"; rmdir \"$d\"; exec prlimit --fsize=70000 -- \"$@\" 2>>\"$ef\""
+                                      "sh" del-dir-fb err-del-fb elf "--root" repo)))
+             (rdel2 (invoke "/" (list "sh" "-c"
+                                      "set -eu; d=$1; ef=$2; shift 2; cd \"$d\"; rmdir \"$d\"; exec prlimit --fsize=4096 -- \"$@\" 2>>\"$ef\""
+                                      "sh" del-dir-pb err-del-pb elf "--root" repo)))
+             (lc-fb-after (read-file err-lc-fb))
+             (lc-pb-after (read-file err-lc-pb))
+             (del-fb-after (read-file err-del-fb))
+             (del-pb-after (read-file err-del-pb)))
+        (require-msg (and (fx= (at rlc1 0) 0)
+                          (equal (at rlc1 1) pass)
+                          (fx= (len lc-fb-after) 69980)
+                          (equal (sha256 lc-fb-after) sha-lc-fb))
+                     "LC_ALL=xx_BOGUS file-backed --fsize=70000 2>>err untouched"
+                     (cat "rc=" (str (at rlc1 0)) " size=" (str (len lc-fb-after)) " out=" (at rlc1 1)))
+        (require-msg (and (fx= (at rlc2 0) 0)
+                          (equal (at rlc2 1) pass)
+                          (fx= (len lc-pb-after) 4080)
+                          (equal (sha256 lc-pb-after) sha-lc-pb))
+                     "LC_ALL=xx_BOGUS pipe-backed --fsize=4096 2>>err untouched"
+                     (cat "rc=" (str (at rlc2 0)) " size=" (str (len lc-pb-after)) " out=" (at rlc2 1)))
+        (require-msg (and (fx= (at rdel1 0) 0)
+                          (equal (at rdel1 1) pass)
+                          (fx= (len del-fb-after) 69980)
+                          (equal (sha256 del-fb-after) sha-del-fb))
+                     "deleted cwd file-backed --fsize=70000 2>>err untouched"
+                     (cat "rc=" (str (at rdel1 0)) " size=" (str (len del-fb-after)) " out=" (at rdel1 1)))
+        (require-msg (and (fx= (at rdel2 0) 0)
+                          (equal (at rdel2 1) pass)
+                          (fx= (len del-pb-after) 4080)
+                          (equal (sha256 del-pb-after) sha-del-pb))
+                     "deleted cwd pipe-backed --fsize=4096 2>>err untouched"
+                     (cat "rc=" (str (at rdel2 0)) " size=" (str (len del-pb-after)) " out=" (at rdel2 1)))))
+    ;; 8) Unreadable or malformed /proc/self/limits and /proc/self/fdinfo/1 fail closed on regular-file stdout
+    ;;    (0 bytes written). Probe unshare -rm + tmpfs /proc mount once so restricted containers skip cleanly.
+    (let ((probe (invoke "/" (list "unshare" "-rm" "sh" "-c" "mount -t tmpfs tmpfs /proc"))))
+      (if (not (fx= (at probe 0) 0))
+        (progn
+          (print-err "[SKIP] oracle_check_test /proc mount checks: unshare -rm tmpfs /proc unavailable")
+          1)
+        (let* ((proc-out1 (sh/path-join dir "proc_nolimits.txt"))
+               (proc-out2 (sh/path-join dir "proc_nofdinfo.txt"))
+               (proc-out3 (sh/path-join dir "proc_bad_limits_1col.txt"))
+               (proc-out4 (sh/path-join dir "proc_bad_limits_hard.txt"))
+               (proc-out5 (sh/path-join dir "proc_bad_fdinfo_flags.txt"))
+               (proc-out6 (sh/path-join dir "proc_bad_fdinfo_pos.txt"))
+               (proc-out7 (sh/path-join dir "proc_unlim_fin_hard.txt"))
+               (proc-out8 (sh/path-join dir "proc_soft_gt_hard.txt"))
+               (rp1 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      "set -eu; mount -t tmpfs tmpfs /proc; exec \"$@\" >\"$0\""
+                                      proc-out1 elf "--help")))
+               (rp2 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self; "
+                                           "printf 'Max file size             200                  200                  bytes\\n' >/proc/self/limits; "
+                                           "exec \"$@\" >\"$0\"")
+                                      proc-out2 elf "--help")))
+               (rp3 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self; "
+                                           "printf 'Max file size             unlimited\\n' >/proc/self/limits; "
+                                           "exec \"$@\" >\"$0\"")
+                                      proc-out3 elf "--help")))
+               (rp4 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self; "
+                                           "printf 'Max file size  unlimited  garbage  bytes\\n' >/proc/self/limits; "
+                                           "exec \"$@\" >\"$0\"")
+                                      proc-out4 elf "--help")))
+               (rp5 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self/fdinfo; "
+                                           "printf 'Max file size             20000                20000                bytes\\n' >/proc/self/limits; "
+                                           "printf 'flags: 0\\npos:\\t0\\nflags:\\t0100001\\n' >/proc/self/fdinfo/1; "
+                                           "exec \"$@\" >\"$0\"")
+                                      proc-out5 elf "--help")))
+               (rp6 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self/fdinfo; "
+                                           "printf 'Max file size             20000                20000                bytes\\n' >/proc/self/limits; "
+                                           "printf 'pos: 0\\npos:\\t0\\nflags:\\t0100001\\n' >/proc/self/fdinfo/1; "
+                                           "exec \"$@\" >\"$0\"")
+                                      proc-out6 elf "--help")))
+               (rp7 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self/fdinfo; "
+                                           "printf 'Max file size             unlimited            10                   bytes\\n' >/proc/self/limits; "
+                                           "printf 'pos:\\t0\\nflags:\\t0100001\\n' >/proc/self/fdinfo/1; "
+                                           "exec prlimit --fsize=10 -- \"$@\" >\"$0\"")
+                                      proc-out7 elf "--help")))
+               (rp8 (invoke "/" (list "unshare" "-rm" "sh" "-c"
+                                      (cat "set -eu; mount -t tmpfs tmpfs /proc; mkdir -p /proc/self/fdinfo; "
+                                           "printf 'Max file size             4096                 10                   bytes\\n' >/proc/self/limits; "
+                                           "printf 'pos:\\t0\\nflags:\\t0100001\\n' >/proc/self/fdinfo/1; "
+                                           "exec prlimit --fsize=10 -- \"$@\" >\"$0\"")
+                                      proc-out8 elf "--help"))))
+          (require-msg (and (fx= (at rp1 0) 1) (equal (read-file proc-out1) "") (has-sub (at rp1 2) "cannot write to standard output"))
+                       "unreadable /proc/self/limits fails closed"
+                       (cat "rc=" (str (at rp1 0)) " size=" (str (len (read-file proc-out1))) " err=" (at rp1 2)))
+          (require-msg (and (fx= (at rp2 0) 1) (equal (read-file proc-out2) "") (has-sub (at rp2 2) "cannot write to standard output"))
+                       "unreadable /proc/self/fdinfo/1 fails closed"
+                       (cat "rc=" (str (at rp2 0)) " size=" (str (len (read-file proc-out2))) " err=" (at rp2 2)))
+          (require-msg (and (fx= (at rp3 0) 1) (equal (read-file proc-out3) "") (has-sub (at rp3 2) "cannot write to standard output"))
+                       "malformed single-column Max file size row fails closed"
+                       (cat "rc=" (str (at rp3 0)) " size=" (str (len (read-file proc-out3))) " err=" (at rp3 2)))
+          (require-msg (and (fx= (at rp4 0) 1) (equal (read-file proc-out4) "") (has-sub (at rp4 2) "cannot write to standard output"))
+                       "malformed garbage hard-limit Max file size row fails closed"
+                       (cat "rc=" (str (at rp4 0)) " size=" (str (len (read-file proc-out4))) " err=" (at rp4 2)))
+          (require-msg (and (fx= (at rp5 0) 1) (equal (read-file proc-out5) "") (has-sub (at rp5 2) "cannot write to standard output"))
+                       "malformed duplicate flags: row fails closed"
+                       (cat "rc=" (str (at rp5 0)) " size=" (str (len (read-file proc-out5))) " err=" (at rp5 2)))
+          (require-msg (and (fx= (at rp6 0) 1) (equal (read-file proc-out6) "") (has-sub (at rp6 2) "cannot write to standard output"))
+                       "malformed duplicate pos: row fails closed"
+                       (cat "rc=" (str (at rp6 0)) " size=" (str (len (read-file proc-out6))) " err=" (at rp6 2)))
+          (require-msg (and (fx= (at rp7 0) 1) (equal (read-file proc-out7) "") (has-sub (at rp7 2) "cannot write to standard output"))
+                       "impossible unlimited soft with finite hard 10 fails closed under RLIMIT_FSIZE=10"
+                       (cat "rc=" (str (at rp7 0)) " size=" (str (len (read-file proc-out7))) " err=" (at rp7 2)))
+          (require-msg (and (fx= (at rp8 0) 1) (equal (read-file proc-out8) "") (has-sub (at rp8 2) "cannot write to standard output"))
+                       "impossible finite soft 4096 > hard 10 fails closed under RLIMIT_FSIZE=10"
+                       (cat "rc=" (str (at rp8 0)) " size=" (str (len (read-file proc-out8))) " err=" (at rp8 2)))
+          0)))))
+
+;; ---- Entry ----
+
+;; Run all checks in a private scratch directory and clean it up unconditionally.
+(def- exercise ((repo str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((elf (sh/path-join dir "oracle ' check"))
+         (core-bin (sh/path-join dir "core_pure.bin"))
+         (checks-bin (sh/path-join dir "checks_pure.bin"))
+         (runner (list (sh/path-join repo "build/alien-run") "--lib-dir" (sh/path-join repo "lib")
+                       "--lib-dir" (sh/path-join repo "bench/u64")
+                       (sh/path-join repo "bench/u64/oracle_check.aln")))
+         (e (make-env repo dir elf runner)))
+    ;; Strict builds: core & core checks with --caps none, runner with --strict-types -O2 --verify-ir
+    (strict-build repo (list "--caps" "none") (sh/path-join repo "bench/u64/oracle_check_core.aln") core-bin)
+    (strict-build repo (list "--lib-dir" (sh/path-join repo "tests/u64") "--caps" "none")
+                  (sh/path-join repo "tests/u64/oracle_check_core_checks.aln") checks-bin)
+    (strict-build repo nil (sh/path-join repo "bench/u64/oracle_check.aln") elf)
+    (run-cli-suite e)
+    (run-oracle-suite e)
+    (run-xok-suite e)
+    (run-cwd-suite e)
+    (run-inherited-pipe-suite e)
+    (run-io-and-fsize-suite e)))
+
+;; Locate repository root from cwd or ALIEN_SCRIPT_PATH.
+(def- find-repo () -> str (!fs-ro !exec !try)
+  (let* ((cw (sh/cwd))
+         (sc (or (sh/getenv "ALIEN_SCRIPT_PATH") "")))
+    (cond
+      ((and (not (null cw)) (sh/file-p (sh/path-join cw "bench/u64/oracle_check.aln"))) cw)
+      ((and (fx> (len sc) 0) (sh/file-p (sh/path-join (sh/dirname (sh/dirname (sh/dirname sc))) "bench/u64/oracle_check.aln")))
+       (sh/dirname (sh/dirname (sh/dirname sc))))
+      (t (error "oracle_check_test: run from the Alien repository root")))))
+
+;; Entry point: runs pure checks, then all hermetic integration suites (0 skips when /proc mounts are available).
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (checks/run-pure-checks)
+  (let* ((repo (find-repo))
+         (skips (sh/with-temp-dir "u64-oracle-test"
+                  (lambda ((dir str)) -> i64 (exercise repo dir)))))
+    (print (if (fx= skips 0)
+             "U64_ORACLE_CHECK_ALL_PASSED (0 skips)"
+             (cat "U64_ORACLE_CHECK_ALL_PASSED (" (str skips) " skip)"))))
+  0)

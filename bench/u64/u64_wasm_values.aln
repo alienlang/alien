@@ -1,6 +1,6 @@
 ;; Pure (--caps none), Wasm32-safe value parity corpus for all 25 u64 ALU builtins.
 ;; Compiled and executed across x86-64 (-O1/-O2), AArch64 (-O2), Wasm32 (-O1/-O2),
-;; alien-eval, and verified against bench/u64/oracle_check.py and alien-ir-verify --strict-unpriv.
+;; alien-eval, and verified against bench/u64/oracle_check.aln and alien-ir-verify --strict-unpriv.
 
 (def- hide (x) (car (list x)))
 

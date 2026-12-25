@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- The [u64 ALU exact-integer oracle](designs/compiler/alien-u64-design.md) is now pure Alien (`bench/u64/oracle_check_core.aln`
+  with `--caps none` and `bench/u64/oracle_check.aln`) and deletes `bench/u64/oracle_check.py`. It recomputes all 25
+  `u64` builtins from independent arbitrary-precision integers, checks `results.json` summaries and ratios strictly,
+  captures child output through a private `0700` FD-relative directory, and guards regular-file stdout/stderr writes
+  against `RLIMIT_FSIZE` / `SIGXFSZ`.
 - Moved [AlienTouch](touch.md) schema type-expression validation to Typed Alien-S for native and Wasm builds.
   The same leaf now checks sequence depth and named references wherever the C codec walks a descriptor.
 - The [AlienBrowser comparison with WKWebView and Mobile Safari](../bench/browser/README.md#wkwebview-and-mobile-safari-on-a-mac)
