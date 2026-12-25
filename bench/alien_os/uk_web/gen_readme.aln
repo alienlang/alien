@@ -643,7 +643,8 @@
                (f2 (/ npf-f2 aw1-f2)) "x (" (f2 npf-f2) " ms -> " (f2 aw1-f2) " ms, "
                (f2 al-ratio) "x " al-dir " Linux `alienweb-1` at " (f2 al1-f2)
                " ms), and separately reported parked-VM `warm_wake_ms` is " (f2 ww-med) " ms."))
-        "- **Linux true 2-netns L2/L3 `veth` control:** `alienweb-veth-*` and `c-veth-*` run in a separate peer network namespace connected over a 1500-MTU Ethernet `veth0`/`veth1` pair (`10.0.2.1/24` <-> `10.0.2.2/24`) so Linux cannot short-circuit packets through `lo`."
+        ;; Results recorded before `link_mtu` existed ran every link at the default MTU.
+        (cat "- **Linux true 2-netns L2/L3 `veth` control:** `alienweb-veth-*` and `c-veth-*` run in a separate peer network namespace connected over a " (str (get-or w3-doc "link_mtu" "1500")) "-MTU Ethernet `veth0`/`veth1` pair (`10.0.2.1/24` <-> `10.0.2.2/24`) so Linux cannot short-circuit packets through `lo`.")
         ""
         "## Reproducing and testing"
         ""

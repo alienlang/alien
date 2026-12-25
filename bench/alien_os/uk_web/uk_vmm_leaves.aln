@@ -882,7 +882,11 @@
   (return 0))
 
 ;; Scans KVM_GET_SUPPORTED_CPUID entries (40 B each); simd_cap = simd_mode | (cap_xcrs << 2).
-;; Returns want_xcr0 | (rdrand<<16) | (rdseed<<17) | (inv_tsc<<18), or -1 if FXSR/SSE/SSE2 missing.
+;; Returns want_xcr0 | (rdrand<<16) | (rdseed<<17) | (inv_tsc<<18), or -1 if FXSR/SSE/SSE2 missing. With --simd max,
+;; want_xcr0 is SSE (3), plus AVX (7) and AVX-512 (231) when KVM offers all their components, plus PKRU (512) when KVM
+;; offers it; MPX, AMX and later components stay off. On hosts without those that equals the host's own XCR0: KVM runs
+;; XSETBV around each guest entry and exit whenever the two differ, and under nested virtualization each XSETBV is one
+;; more trap to the outer hypervisor. The guest never sets CR4.PKE, so PKRU stays unused.
 (def vmm_cpuid_scan ((ents (slice u8)) (nent i64) (simd_cap i64)) -> i64
   (if (or (< nent 0) (u> (* nent 40) (len ents))) (return -1))
   (let ((sse2 i64 0) (xsave i64 0) (rdrand i64 0) (rdseed i64 0) (inv_tsc i64 0) (xsup i64 0) (i i64 0))
@@ -913,7 +917,10 @@
         (progn
           (set! xcr0 3)
           (if (= (bit-and xsup 7) 7) (set! xcr0 7))
-          (if (and (= smode 2) (= (bit-and xsup 231) 231)) (set! xcr0 231))))
+          (if (= smode 2)
+            (progn
+              (if (= (bit-and xsup 231) 231) (set! xcr0 231))
+              (set! xcr0 (bit-or xcr0 (bit-and xsup 512)))))))
       (return (bit-or xcr0 (bit-or (shl rdrand 16) (bit-or (shl rdseed 17) (shl inv_tsc 18))))))))
 
 ;; Strips CPUID feature bits exceeding xcr0 in-place across nent 40-byte kvm_cpuid_entry2 records.
@@ -1107,7 +1114,8 @@
         (set! p (+ p (bit-and (+ rlen 3) (bit-not 3))))))
     (return 0)))
 
-;; Parses one recv() chunk of NETLINK_ROUTE replies for RTM_GETLINK (want_seq) into out[0..48).
+;; Parses one recv() chunk of NETLINK_ROUTE replies for RTM_GETLINK (want_seq) into out[0..48): ifindex @0, flags @4,
+;; is-tun @8, tun queue attributes @12..28, name @28..44 and MTU @44.
 ;; Returns 1 on RTM_NEWLINK match, 0 if no matching seq in chunk, or negative -errno on NLMSG_ERROR.
 (def vmm_rtnl_parse_link ((msg (slice u8)) (want_seq i64) (out (slice u8 mut))) -> i64
   (if (< (len out) 48) (return -22))
@@ -1142,6 +1150,7 @@
                                 (put! out (+ 28 ci) (at msg (+ (+ p 4) ci)))
                                 (set! ci (+ ci 1)))
                               (put! out (+ 28 pl) 0)))
+                          (if (and (= rty 4) (>= rlen 8)) (put-u32! out 44 (load-u32 msg (+ p 4))))
                           (if (= rty 18)
                             (let ((_ i64 (call-leaf vmm_rtnl_parse_linkinfo msg (+ p 4) (+ p rlen) out)))
                               (set! _ 0)))
@@ -1664,7 +1673,7 @@
                     rx tx arp http conn_open conn_close rst_tx rst_rx drop_csum drop_ip drop_tcp drop_eth http_bad retx
                     halts kicks tx_full cyc_busy polls dup_ack ooo http_404 conn_full kick_skip cyc_http cyc_total
                     batches drop_arp rx_bytes tx_bytes fin_rx timer_scans
-                    tso_segs tx_csum_off rx_csum_off gso_drop spin_hit spin_miss big_full tso_bytes")
+                    tso_segs tx_csum_off rx_csum_off gso_drop spin_hit spin_miss big_full tso_bytes jumbo_tx")
             vals 0)))
 
 (def vmm_line_cal ((out (slice u8 mut)) (pos i64) (vals (slice u8))) -> i64
@@ -1788,17 +1797,17 @@
       (set! i (+ i 1)))
     (return 0)))
 
-;; Formats the exit report into out (at least 32 KiB) using sc (at least 392 B) for each line's values: per queue k a
-;; UK_STATS line (owner vCPU, kick policy, the owner's exit counters on its first queue only, then the guest's 32 + 8
-;; statistics counters at K-H-STATS @256 and K-H-STATS2 @1408 of k's queue region), per vCPU a UK_CAL line (exit
-;; cost calibration words of its first queue) when --calibrate, one UK_MEM line and, for ELF guests, per vCPU a
+;; Formats the exit report into out (at least 32 KiB) using sc (at least 400 B) for each line's values: per queue k a
+;; UK_STATS line (owner vCPU, kick policy, the owner's exit counters on its first queue only, then the guest's 32 + 8 + 1
+;; statistics counters at K-S-RX @256, K-S-TSO @1408 and K-S-JUMBO @1568 of k's queue region), per vCPU a UK_CAL line
+;; (exit cost calibration words of its first queue) when --calibrate, one UK_MEM line and, for ELF guests, per vCPU a
 ;; UK_HEAP line (PAL_META heap shard words, pages printed in KiB, credit words and lazy prefault KiB). cli is the CLI
 ;; block, mem the guest RAM, res its mincore residency vector (bit 0 of each byte: page resident; empty if unknown),
 ;; lay the finalized image layout, ctr 7 u64 per vCPU (MMIO, HLT, port I/O and other exits, halt wakes, lazy
 ;; prefault requested / done bytes), hwm and huge the process peak RSS and anonymous huge page KiB. Returns bytes or -1.
 (def vmm_fmt_stats ((out (slice u8 mut)) (sc (slice u8 mut)) (cli (slice u8)) (mem (slice u8)) (res (slice u8))
                     (lay (slice u8)) (ctr (slice u8)) (hwm i64) (huge i64)) -> i64
-  (if (or (< (len out) 32768) (< (len sc) 392) (< (len cli) 608) (< (len lay) 56) (< (len ctr) 448)) (return -1))
+  (if (or (< (len out) 32768) (< (len sc) 400) (< (len cli) 608) (< (len lay) 56) (< (len ctr) 448)) (return -1))
   (let ((ncpu i64 (load-u64 cli 24))
         (nq i64 (load-u64 cli 32))
         (qgpa i64 (load-u64 lay 24))
@@ -1820,6 +1829,7 @@
               (set! j (+ j 8)))))
         (call-leaf vmm_copy_words sc 72 mem (+ qb 256) 32)
         (call-leaf vmm_copy_words sc 328 mem (+ qb 1408) 8)
+        (put-u64! sc 392 (load-u64 mem (+ qb 1568)))
         (set! p (call-leaf vmm_line_stats out p sc)))
       (set! i (+ i 1)))
     (set! i 0)

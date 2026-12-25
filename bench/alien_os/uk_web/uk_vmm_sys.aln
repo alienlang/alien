@@ -86,7 +86,8 @@ pthread_create TAP
 pthread_create ELF
 pthread_create prepare
 pthread_create vcpu
-sigaction failed")
+sigaction failed
+TAP MTU below 128 is not supported")
 
 ;; Encodes error id (>= 1) and positive errno (0..4095, 0 = no strerror) as a negative return code.
 (def- vmm_err ((id i64) (e i64)) -> i64
@@ -423,7 +424,7 @@ sigaction failed")
 
 (def vmm_sys_print_stats ((out (slice u8 mut)) (pbuf (slice u8 mut)) (sc (slice u8 mut)) (cli (slice u8))
                           (mem (slice u8)) (res (slice u8 mut)) (lay (slice u8)) (counters (slice u8))) -> i64
-  (if (< (len sc) 392) (return (call-leaf vmm_err 63 22)))
+  (if (< (len sc) 400) (return (call-leaf vmm_err 63 22)))
   (let* ((out_addr i64 (load-u64 sc 0))
          (pbuf_addr i64 (load-u64 sc 8))
          (st_path i64 (load-u64 sc 16))
@@ -540,6 +541,21 @@ sigaction failed")
       (if (< rf 0) (return (call-leaf vmm_err 67 (- 0 rf))))
       (return 0))))
 
+;; Sets pinned vCPU vfd's IA32_TSC_AUX (0xc0000103) to the value Linux keeps in that MSR on this host CPU: (node << 12)
+;; | cpu. KVM loads the guest value on KVM_RUN and restores the host value on return to userspace unless both are equal;
+;; under nested virtualization each of those two writes traps to the outer hypervisor. AlienOS never reads the MSR, so
+;; this only makes userspace exits cheaper and a failure is harmless. scr needs >= 32 bytes. Returns the number of MSRs
+;; set (1) or a negative value.
+(def vmm_sys_match_tsc_aux ((vfd i64) (scr (slice u8 mut)) (scr_addr i64)) -> i64
+  (if (or (< vfd 0) (= scr_addr 0) (< (len scr) 32)) (return -22))
+  (put-u64! scr 24 0)
+  (let ((g i64 (linux-syscall 309 (+ scr_addr 24) (+ scr_addr 28) 0)))
+    (if (< g 0) (return g)))
+  (put-u64! scr 0 1)
+  (put-u64! scr 8 0xc0000103)
+  (put-u64! scr 16 (bit-or (load-u32 scr 24) (shl (load-u32 scr 28) 12)))
+  (return (linux-syscall 16 vfd 0x4008ae89 scr_addr)))
+
 ;; Early vCPU bring-up (no guest RAM / ELF dependency): optional pin, KVM_CREATE_VCPU, mmap kvm_run,
 ;; setup_vcpu_sregs, and KVM_GET_TSC_KHZ. Writes out[0..24): {vfd, run_addr, khz}.
 ;; orig[128] (at orig_addr) and scr[1120] (at scr_addr) are distinct caller scratch buffers.
@@ -574,6 +590,7 @@ sigaction failed")
               (let ((_u i64 (linux-syscall 11 run_addr run_size)) (_c i64 (linux-syscall 3 vfd)))
                 (if (= repin 1) (let ((_r i64 (linux-syscall 203 0 128 orig_addr))) (set! _r 0)))
                 (return (call-leaf vmm_err 19 (if (< khz 0) (- 0 khz) 22)))))
+            (if (>= pin_cpu 0) (call-leaf vmm_sys_match_tsc_aux vfd scr scr_addr))
             (put-u64! out 0 vfd)
             (put-u64! out 8 run_addr)
             (put-u64! out 16 khz)
@@ -941,6 +958,8 @@ sigaction failed")
 
 ;; Complete pre-link TAP setup: opens NETLINK_ROUTE socket, resolves TAP, binds abstract claim lock,
 ;; enforces 0 pre-attached active/disabled queues, attaches nqueues TAP queues, and computes link_plan (0/1/2).
+;; Rejects an MTU of 68..127 (Linux allows 68 and up): the guest's smallest MSS is 88, a 128-byte packet. The check
+;; uses the last RTM_GETLINK reply, whose MTU vmm_x_tap_open reports to the guest.
 ;; out[0..32): {rtnl_sock, tap_ifidx, claim_fd, tun_path_addr_in}. li needs >= 48 B, scr needs >= 16800 B.
 ;; Returns link_plan (0/1/2), -2 if stray queues (message written to stderr), or vmm_err.
 (def vmm_sys_tap_open_and_attach ((tap (slice u8)) (nqueues i64) (seq_ctr (slice u8 mut))
@@ -969,11 +988,12 @@ sigaction failed")
       (let ((ar i64 (call-leaf vmm_sys_tap_attach_queues sock tun_path_addr canon ifidx nqueues tfds scr scr_addr)))
         (if (< ar 0) (return (call-leaf vmm_close2_ret cf sock ar))))
       (let* ((rc3 i64 (call-leaf vmm_sys_rtnl_getlink sock seq_ctr ifidx tap li scr scr_addr))
-             (link i64 (if (!= rc3 0) -1 (call-leaf vmm_link_plan li nqueues))))
-        (if (< link 0)
+             (link i64 (if (!= rc3 0) -1 (call-leaf vmm_link_plan li nqueues)))
+             (mtu i64 (load-u32 li 44)))
+        (if (or (< link 0) (and (> mtu 0) (< mtu 128)))
           (progn
             (call-leaf vmm_sys_close_fds tfds nqueues)
-            (return (call-leaf vmm_close2_ret cf sock (call-leaf vmm_err 49 0)))))
+            (return (call-leaf vmm_close2_ret cf sock (call-leaf vmm_err (if (< link 0) 49 80) 0)))))
         (put-u64! out 0 sock)
         (put-u64! out 8 ifidx)
         (put-u64! out 16 cf)
@@ -1670,6 +1690,7 @@ unexpected exit
 (static-buf g_wall_boot 8 :align 8)
 (static-buf g_rtnl_seq 4 :align 4)
 (static-buf g_tap_off 8 :align 8)
+(static-buf g_tap_mtu 8 :align 8)
 (static-buf g_vhost_plan 8192 :align 64)
 (static-buf g_vhost_meta 256 :align 64)
 (static-buf g_vcpu_meta 512 :align 64)
@@ -1791,6 +1812,7 @@ unexpected exit
   (call-leaf vmm_zero_buf g_wall_boot)
   (put-u32! g_rtnl_seq 0 0)
   (put-u64! g_tap_off 0 -1)
+  (put-u64! g_tap_mtu 0 0)
   (call-leaf vmm_zero_buf g_vhost_plan)
   (call-leaf vmm_zero_buf g_vhost_meta)
   (call-leaf vmm_zero_buf g_vcpu_meta)
@@ -2294,6 +2316,9 @@ unexpected exit
     (slice-sub vr g_dev_regs (shl kk 7) 96)
     (slice-sub bp mem bp_off 4096)
     (slice-sub mdata run 40 8)
+    ;; K-BP-LMTU: the TAP role read the TAP's MTU (vmm_x_tap_open), and vmm_x_vhost joined the preparation roles, which
+    ;; cover the TAP role, before this DRIVER_OK completes.
+    (put-u64! bp 632 (load-u64 g_tap_mtu 0))
     (call-leaf vmm_mmio_exit vr bp mdata (load-u64 run 32) 1 g_cli ok)
     (call-leaf vmm_fx_unlock io0 io0_addr dlock)
     (return 0)))

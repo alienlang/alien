@@ -25,6 +25,9 @@
 ;; Server IPv4 address on the 2-netns Linux veth link (the loadgen side is 10.0.2.1/24).
 (def- veth-ip () -> str "10.0.2.2")
 
+;; MTU of the TAP link and of the veth pair: the largest a TUN/TAP device accepts, 65535 - 14 (Linux `lo` uses 65536).
+(def- link-mtu () -> str "65521")
+
 ;; Host header sent by every arm, so request bytes are identical whatever address is dialed.
 (def- host-header () -> str "bench.local:18080")
 
@@ -308,13 +311,17 @@
   nil)
 
 ;; Creates tap0 (10.0.0.1/24), lo, and a peer netns connected via real L2/L3 veth (10.0.2.1/24 <-> 10.0.2.2/24).
+;; tap0 gets what `lo` and `veth` have by default: no qdisc (a TAP starts with fq_codel, whose lock all clients of a
+;; queue share, though a TAP never stops its queues, so that qdisc cannot shape anything). Both links get the same MTU.
 ;; Uses single-process `exec -a uk-web-veth-hold tail -f --pid="$owner" -s 0.25 /dev/null` where `owner` is
 ;; bench-in's PID from `/proc/self/stat` (zero sub-child, unbounded lifetime, instant TERM cleanup, auto-exit on owner death).
 (def- setup-net ((work str)) -> str (!fs-ro !exec !try)
   (run! (list "ip" "link" "set" "lo" "up") 30)
   (run! (list "ip" "tuntap" "add" "dev" "tap0" "mode" "tap" "multi_queue" "vnet_hdr") 30)
   (run! (list "ip" "addr" "add" "10.0.0.1/24" "dev" "tap0") 30)
+  (run! (list "ip" "link" "set" "tap0" "mtu" (link-mtu)) 30)
   (run! (list "ip" "link" "set" "tap0" "up") 30)
+  (run! (list "tc" "qdisc" "replace" "dev" "tap0" "root" "noqueue") 30)
   (let* ((pf (cat work "/veth.pid"))
          (owner (car (s/split-ws (read-file "/proc/self/stat"))))
          (sh-cmd (cat "rm -f \"" pf "\"; "
@@ -324,10 +331,10 @@
                       "NSP=$(cat \"" pf "\"); "
                       "if ! { ip link add veth0 type veth peer name veth1 && "
                       "  ip link set veth1 netns \"$NSP\" && "
-                      "  ip addr add 10.0.2.1/24 dev veth0 && ip link set veth0 up && "
+                      "  ip addr add 10.0.2.1/24 dev veth0 && ip link set veth0 mtu " (link-mtu) " up && "
                       "  nsenter -t \"$NSP\" -n ip link set lo up && "
                       "  nsenter -t \"$NSP\" -n ip addr add 10.0.2.2/24 dev veth1 && "
-                      "  nsenter -t \"$NSP\" -n ip link set veth1 up; }; then "
+                      "  nsenter -t \"$NSP\" -n ip link set veth1 mtu " (link-mtu) " up; }; then "
                       "  kill -TERM \"$NSP\" \"$CP\" 2>/dev/null || true; sleep 0.05; "
                       "  kill -9 \"$NSP\" \"$CP\" 2>/dev/null || true; exit 1; fi; echo \"$NSP\""))
          (tr (xa-try (lambda () (s/trim (run! (list "/bin/sh" "-c" sh-cmd) 30))))))
@@ -601,6 +608,7 @@
             "uk_heap_mmaps" (heap-sum out "mmaps")
             "uk_heap_zeroed_kib" (heap-sum out "zeroed_kib")
             "uk_tso_segs_per_req" (per (uk-sum out "tso_segs") http)
+            "uk_jumbo_tx_per_req" (per (uk-sum out "jumbo_tx") http)
             "uk_vcpu_req_skew" (stat-skew (lines-with out "UK_STATS") "http")
             "uk_boot_ready_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "boot_us") 1000.0))
             "uk_boot_kvm_vm_ms" (if (null rdy) 0.0 (/ (fnum (car rdy) "kvm_vm_us") 1000.0))
@@ -651,7 +659,7 @@
                     "lg_cpu_us_per_req" "srv_hwm_kib" "srv_thp_enabled" "uk_busy_cyc_per_req" "uk_http_cyc_per_req"
                     "uk_kicks_per_req" "uk_halts_per_req" "uk_bufs_per_req" "uk_retx" "uk_tx_full" "uk_drops"
                     "uk_guest_resident_kib" "uk_guest_ram_kib" "uk_anon_huge_kib" "uk_heap_hwm_kib" "uk_heap_mmaps"
-                    "uk_heap_zeroed_kib" "uk_tso_segs_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms"
+                    "uk_heap_zeroed_kib" "uk_tso_segs_per_req" "uk_jumbo_tx_per_req" "uk_vcpu_req_skew" "uk_boot_ready_ms"
                     "uk_boot_kvm_vm_ms" "uk_boot_vcpu_created_ms" "uk_boot_prefault_ms" "uk_boot_guest_kv_ms"
                     "uk_boot_guest_vnet_ms" "uk_boot_guest_net_ms" "uk_boot_guest_app_init_ms"))))
 
@@ -861,7 +869,7 @@
           "go" (version (list (sh/which "go") "version"))
           "node" (if (sh/which "node") (version (list (sh/which "node") "--version")) "n/a")
           "loadavg_before" load0 "loadavg_after" (s/trim (read-file "/proc/loadavg"))
-          "rounds" rounds "quick" (if quick t nil) "vhost_busyloop_us" (busyloop-us)
+          "rounds" rounds "quick" (if quick t nil) "vhost_busyloop_us" (busyloop-us) "link_mtu" (link-mtu)
           "thp_enabled" (thp-policy "enabled") "thp_defrag" (thp-policy "defrag")
           "cpus" (pairs-map (list "server" (string-join sc ",") "vhost" (string-join vc ",")
                                   "loadgen" (string-join lc ","))
@@ -935,9 +943,9 @@
       ((and (pairp args) (equal (car args) "--cpu-mask")) (print (cpu-mask-hex (opt args "--cpu-mask" ""))) 0)
       ((not (and (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")))
        (print "[SKIP] uk_web bench: /dev/kvm, /dev/vhost-net or /dev/net/tun missing") 0)
-      ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "taskset")
-                 (sh/which "nsenter")))
-       (print "[SKIP] uk_web bench: go, gcc, unshare, ip, taskset or nsenter not found") 0)
+      ((not (and (sh/which "go") (sh/which "gcc") (sh/which "unshare") (sh/which "ip") (sh/which "tc")
+                 (sh/which "taskset") (sh/which "nsenter")))
+       (print "[SKIP] uk_web bench: go, gcc, unshare, ip, tc, taskset or nsenter not found") 0)
       ((equal (sh/getenv "UK_WEB_IN_NS") "1") (sh/with-temp-dir "uk-web-bench" bench-in))
       (t
        (let ((r (sh/exec-timeout 14400 (list (cons "UK_WEB_IN_NS" "1"))

@@ -64,7 +64,7 @@
           (put-u64! q (+ c K-CF-IDX) i)
           (put-u64! q (+ c K-CF-NEXT) (load-u16 q bo))
           (put-u16! q bo (+ i 1))
-          (put-u16! q (+ (+ K-CONN-TPL (shl i 6)) 50) 0)
+          (put-u16! q (+ (+ K-CONN-TPL (shl i 6)) K-TPL-FMSS) 0)
           (call-leaf live_set q i 1)
           (cnt! q K-S-OPEN)
           (return c))))
@@ -234,8 +234,9 @@
         (if (and (= sent txlen) (= (bit-and fl K-FL-CLOSEREQ) 0)) (return 0))
         (while (and (< sent txlen) (< inflight wnd) (= finb 0))
           ;; One segment of at most the MSS, or (HOST_TSO4 with a large slot free) one TSO segment of up to
-          ;; K-TSOMAX bytes (gso_size = MSS: a host that forwards it segments it at the MSS; a local receiver,
-          ;; like the benchmark's client, takes it whole).
+          ;; K-TSOMAX bytes. tcp_emit gives that segment gso_size = MSS (a forwarding host segments it there, a local
+          ;; receiver takes it whole), or sends it as one plain frame when tcp_one_frame allows: K-TPL-FMSS must cover
+          ;; it, and tcp_rto_fire lowers that limit to the MSS once a frame was lost.
           (let ((n i64 (- txlen sent))
                 (lim i64 (if (and (!= (bit-and (load-u64 q K-H-FEAT) K-F-TSO4) 0) (> (load-u64 q K-H-BIGN) 0))
                            K-TSOMAX mss)))
@@ -571,7 +572,9 @@
     ;; application has closed: nobody is left to time out a peer that answers probes but never reads. Otherwise
     ;; with nothing in flight the send is retried without counting a loss. Otherwise go-back-N from SND.UNA
     ;; (SND.MAX and the FIN sequence are kept), ssthresh = max(flight / 2, 2 MSS) once per loss episode,
-    ;; cwnd = 1 MSS, exponential backoff, Karn's rule; aborts with RST after K-MAXRETRY tries.
+    ;; cwnd = 1 MSS, exponential backoff, Karn's rule; aborts with RST after K-MAXRETRY tries. A loss also ends
+    ;; unsegmented sends longer than the MSS on this connection (K-TPL-FMSS): a hop with a smaller MTU than both ends
+    ;; drops such DF frames, the guest does not process ICMP "fragmentation needed", and every resend would vanish too.
     (def tcp_rto_fire ((q (slice u8 mut)) (c i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q c K-CS)
@@ -628,6 +631,9 @@
             (put-u64! q (+ c K-CF-SSTH) (if (< half (* 2 mss)) (* 2 mss) half))
             (put-u64! q (+ c K-CF-RECOVER) (load-u64 q (+ c K-CF-SMAX)))
             (set! fl (bit-or fl K-FL-INLOSS))))
+        ;; Only ever lowered, so an invalid template (0) stays invalid.
+        (let ((fo i64 (+ (+ K-CONN-TPL (shl (bit-and (load-u64 q (+ c K-CF-IDX)) 255) 6)) K-TPL-FMSS)))
+          (if (> (load-u16 q fo) mss) (put-u16! q fo mss)))
         (put-u64! q (+ c K-CF-SNXT) una)
         (put-u64! q (+ c K-CF-FLAGS) (bit-and fl (bit-not (bit-or K-FL-FINSENT K-FL-PERSIST))))
         (put-u64! q (+ c K-CF-CWND) mss)
@@ -688,8 +694,8 @@
 
 ;; Handshake and receive helpers.
 (def uk-tcp-rx-src () -> list
-  '(;; Peer MSS from the SYN options at q[o, o+n) (536 when absent), within [K-MINMSS, K-MSS] (a floor like
-    ;; Linux tcp_min_snd_mss, so a tiny offer cannot explode one response into thousands of frames).
+  '(;; Peer MSS from the SYN options at q[o, o+n) (536 when absent), at least K-MINMSS (a floor like Linux
+    ;; tcp_min_snd_mss, so a tiny offer cannot explode one response into thousands of frames).
     (def tcp_opt_mss ((q (slice u8)) (o i64) (n i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (if (or (< o 0) (< n 0) (> n 40) (> (+ o n) K-QLEN)) (return (at q -1)))
@@ -708,10 +714,12 @@
                     (set! mss (bit-or (shl (at q (+ (+ o i) 2)) 8) (at q (+ (+ o i) 3)))))
                   (set! i (+ i ol)))))))
         (if (< mss K-MINMSS) (set! mss K-MINMSS))
-        (if (> mss K-MSS) (set! mss K-MSS))
         (return mss)))
 
-    ;; LISTEN: a SYN for an unknown peer creates a SYN_RCVD record and answers SYN-ACK (MSS option).
+    ;; LISTEN: a SYN for an unknown peer creates a SYN_RCVD record and answers SYN-ACK (MSS option). `fmss`, the largest
+    ;; unsegmented payload, is the peer's offer capped by the link MTU the VMM reports (K-BP-LMTU, 0 = 1500); the MSS
+    ;; proper stays at most K-MSS, so copied segments always fit a 2 KiB TX slot. An MTU below K-MINMSS + 40 = 128 also
+    ;; counts as 1500: the VMM refuses such a TAP, and an MSS below K-MINMSS would trap in tcp_emit.
     (def tcp_listen_syn ((q (slice u8 mut)) (rb i64) (th i64) (doff i64)) -> i64
       (if (< (len q) K-QLEN) (return (at q -1)))
       (win! q rb 2048)
@@ -722,7 +730,11 @@
         (if (< c 0) (return 0))
         (let* ((seq i64 (call-leaf bswap32 (load-u32 q (+ th 4))))
                (iss i64 (call-leaf isn_gen q pip pport))
-               (mss i64 (call-leaf tcp_opt_mss q (+ th 20) (- doff 20)))
+               (lmtu i64 (load-u64 q K-BP-LMTU))
+               (lmss i64 (if (or (< lmtu 128) (> lmtu 65535)) K-MSS (- lmtu 40)))
+               (omss i64 (call-leaf tcp_opt_mss q (+ th 20) (- doff 20)))
+               (fmss i64 (if (> omss lmss) lmss omss))
+               (mss i64 (if (> fmss K-MSS) K-MSS fmss))
                (wnd i64 (call-leaf bswap16 (load-u16 q (+ th 14))))
                (tick i64 (load-u64 q K-H-TICK))
                (now i64 (load-u64 q K-H-NOW)))
@@ -745,6 +757,7 @@
           (put-u64! q (+ c K-CF-RTOCYC) (* K-RTO-SYN-MS tick))
           (put-u64! q (+ c K-CF-RTO) (+ now (* K-RTO-SYN-MS tick)))
           (call-leaf conn_tpl_init q c)
+          (put-u16! q (+ (+ K-CONN-TPL (shl (bit-and (load-u64 q (+ c K-CF-IDX)) 255) 6)) K-TPL-FMSS) fmss)
           (return (call-leaf tcp_emit q c (bit-or (shl (bit-or K-TF-SYN K-TF-ACK) 32) iss) 0 0)))))
 
     ;; Appends in-order payload q[po, po+n) to the circular request ring of `c` (bounded by free space, which is

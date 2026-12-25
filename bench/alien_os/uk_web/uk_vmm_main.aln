@@ -175,7 +175,7 @@ Memory page has hardware error")
 (static-buf g_tap_seq 4 :align 4)
 (static-buf g_tap_out 32 :align 8)
 ;; Line values of the final report (main only).
-(static-buf g_report 392 :align 8)
+(static-buf g_report 400 :align 8)
 
 ;; One (bytes ...) literal per leaf keeps its .rodata address in a register, as strict-unpriv MIR requires.
 (def- vmm_x_put_unknown ((out (slice u8 mut)) (pos i64)) -> i64
@@ -644,6 +644,7 @@ Memory page has hardware error")
       (put-u64! g_scalars 88 (load-u64 g_tap_out 0))
       (put-u64! g_scalars 96 (load-u64 g_tap_out 8))
       (put-u64! g_scalars 104 (load-u64 g_tap_out 16))
+      (put-u64! g_tap_mtu 0 (load-u32 li 44))
       (put-u64! io3 32 link)
       (return 15))))
 

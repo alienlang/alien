@@ -439,6 +439,9 @@
          (check-w7o-poll-any-unit work)
          (check-w7o-poll-next-unit work)
          (check-w7o-pal-poison-reuse-unit work)
+         (check-w7r-one-frame-unit work)
+         (check-w7r-write-shared work)
+         (check-w7r-vmm-unit work)
          (check-local-w4-fallback-guards work)
          (check-vmm-sys-zero-libc work)
          (check-vmm-uapi-static-asserts work)
@@ -982,21 +985,21 @@
            "          (t 0))))\n"
            ";; vmm_fmt_stats: UK_STATS per queue (owner exits on its first queue only), UK_CAL, UK_MEM (mincore count), UK_HEAP.\n"
            "(def t-stats () -> i64 (!io !ffi)\n"
-           "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 392)) (cli (c-calloc 1 608)) (q 131072)\n"
+           "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 400)) (cli (c-calloc 1 608)) (q 131072)\n"
            "         (ml (fx+ q 16777216)) (m (c-calloc 1 ml)) (res (c-calloc 1 3)) (h (c-calloc 1 448))\n"
            "         (lay (c-calloc 1 56))\n"
            "         (_c (progn (w64 cli 24 1) (w64 cli 32 2) (w64 cli 72 1) (w64 cli 288 0) (w64 cli 352 2) (w64 cli 416 0)\n"
            "                    (w64 cli 424 0) (w64 cli 488 2) (w64 cli 544 50)))\n"
-           "         (_m (progn (w64 m (fx+ q 256) 7) (w64 m (fx+ q 1464) 9) (w64 m (fx+ q 8388864) 11) (w64 m (fx+ q 576) 77)\n"
+           "         (_m (progn (w64 m (fx+ q 256) 7) (w64 m (fx+ q 1464) 9) (w64 m (fx+ q 1568) 6) (w64 m (fx+ q 8388864) 11) (w64 m (fx+ q 576) 77)\n"
            "                    (w64 m (fx+ q 584) 88) (w64 m (fx+ q 24) 2500000) (w64 m 69640 10) (w64 m 71704 3)))\n"
            "         (_r (progn (ffi-write-u8 res 0 1) (ffi-write-u8 res 2 3)))\n"
            "         (_h (progn (w64 lay 0 1) (w64 lay 24 q) (w64 lay 32 456) (w64 h 0 1) (w64 h 8 2)\n"
            "                    (w64 h 16 3) (w64 h 24 4) (w64 h 32 5) (w64 h 48 2048)))\n"
-           "         (n (fmt-stats o 32768 sc 392 cli 608 m ml res 3 lay 56 h 448 123 0))\n"
+           "         (n (fmt-stats o 32768 sc 400 cli 608 m ml res 3 lay 56 h 448 123 0))\n"
            "         (s (if (> n 0) (ffi-read-str o n) \"\")))\n"
            "    (cond ((not (starts s (cat \"UK_STATS vcpu=0 dev=0 kick_mode=0 busyloop_us=50 exits_mmio=1 exits_hlt=2\"\n"
            "                                      \" exits_io=3 exits_other=4 wakes=5 rx=7 tx=0 arp=0 \"))) 20)\n"
-           "          ((not (has s (cat \" big_full=0 tso_bytes=9\\nUK_STATS vcpu=0 dev=1 kick_mode=2 busyloop_us=0 exits_mmio=0\"\n"
+           "          ((not (has s (cat \" big_full=0 tso_bytes=9 jumbo_tx=6\\nUK_STATS vcpu=0 dev=1 kick_mode=2 busyloop_us=0 exits_mmio=0\"\n"
            "                            \" exits_hlt=0 exits_io=0 exits_other=0 wakes=0 rx=11 tx=0 \"))) 21)\n"
            "          ((not (has s \"\\nUK_CAL vcpu=0 kexit_cyc=77 uexit_cyc=88 tsc_khz=2500000\\n\")) 22)\n"
            "          ((not (has s (cat \"\\nUK_MEM guest_ram_kib=16512 guest_resident_kib=8 vmm_hwm_kib=123 anon_huge_kib=0\"\n"
@@ -1004,7 +1007,7 @@
            "          ((not (has s (cat \"\\nUK_HEAP vcpu=0 hwm_kib=40 live_kib=0 max_kib=0 mmaps=0 munmaps=0 zeroed_kib=0 cred_peak=0\"\n"
            "                            \" cred_final=0 cred_waits=0 tx_wraps=3 lazy_pf_kib=2\\n\"))) 24)\n"
            "          ((not (ends s \"lazy_pf_kib=2\\n\")) 25)\n"
-           "          ((not (fx= (count-eq s 0 0) 119)) 26)\n"
+           "          ((not (fx= (count-eq s 0 0) 121)) 26)\n"
            "          (t 0))))\n"
            ";; vmm_prefault_step: progress, retry budgets, ENOSYS / other errors and malformed or stalled progress.\n"
            "(def pf-call ((pf i64) (st i64) (g i64) (sz i64) (r i64) (err i64)) -> i64 !ffi\n"
@@ -1838,7 +1841,7 @@
            ";; Verify production vmm_fmt_stats accounts for 5v3q secondary rings 0..1 alongside primary rings 3..4\n"
            ";; and deduplicates helpers_active per physical helper.\n"
            "(def- check-vmm-spsc-stats () -> bool !ffi\n"
-           "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 392)) (cli (c-calloc 1 608))\n"
+           "  (let* ((o (c-calloc 1 32768)) (sc (c-calloc 1 400)) (cli (c-calloc 1 608))\n"
            "         (qgpa 12582912) (ml (fx+ qgpa 25165824)) (m (c-calloc 1 ml))\n"
            "         (res (c-calloc 1 1)) (lay (c-calloc 1 56)) (ctr (c-calloc 1 448))\n"
            "         (_c (progn (ffi-write-u64 cli 24 5) (ffi-write-u64 cli 32 3)\n"
@@ -1853,13 +1856,13 @@
            "         (_r0 (progn (ffi-write-u64 m 10489856 1)\n"
            "                     (ffi-write-u64 m (fx+ 10489856 64) 1)\n"
            "                     (ffi-write-u64 m (fx+ 10489856 128) 0)))\n"
-           "         (n1 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (n1 (fmt-stats o 32768 sc 400 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
            "         (t1 (if (fx> n1 0) (ffi-read-str o n1) \"\"))\n"
            "         ;; Now helper 4 completes 1 job on secondary ring 1 only (primary ring 4 stays 0/0/0) -> helpers_active=2.\n"
            "         (_r1 (progn (ffi-write-u64 m (fx+ 10489856 256) 1)\n"
            "                     (ffi-write-u64 m (fx+ (fx+ 10489856 256) 64) 1)\n"
            "                     (ffi-write-u64 m (fx+ (fx+ 10489856 256) 128) 1)))\n"
-           "         (n2 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (n2 (fmt-stats o 32768 sc 400 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
            "         (t2 (if (fx> n2 0) (ffi-read-str o n2) \"\"))\n"
            "         ;; Checked u64 addition: 4 * (2^62 - 1) succeeds cleanly; 4 * (2^62 + 1) overflows and returns -1.\n"
            "         (_ok4 (progn (ffi-write-u64 m 10489856 4611686018427387903)\n"
@@ -1869,13 +1872,13 @@
            "                      (ffi-write-u64 m (fx+ 10489856 128) 0) (ffi-write-u64 m (fx+ (fx+ 10489856 256) 128) 0)\n"
            "                      (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 3 8)) 128) 0)\n"
            "                      (ffi-write-u64 m (fx+ (fx+ 10489856 (fxshl 4 8)) 128) 0)))\n"
-           "         (n3 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (n3 (fmt-stats o 32768 sc 400 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
            "         (t3 (if (fx> n3 0) (ffi-read-str o n3) \"\"))\n"
            "         (_ov4 (progn (ffi-write-u64 m 10489856 4611686018427387905)\n"
            "                      (ffi-write-u64 m (fx+ 10489856 256) 4611686018427387905)\n"
            "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 3 8)) 4611686018427387905)\n"
            "                      (ffi-write-u64 m (fx+ 10489856 (fxshl 4 8)) 4611686018427387905)))\n"
-           "         (n4 (fmt-stats o 32768 sc 392 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (n4 (fmt-stats o 32768 sc 400 cli 608 m ml res 1 lay 56 ctr 448 0 0))\n"
            "         ;; 6v2q (nh=4 >= nq=2): non-zero dummy values in rings 0..1 must NOT be counted alongside ring 2.\n"
            "         (m6 (c-calloc 1 ml))\n"
            "         (_c6 (progn (ffi-write-u64 cli 24 6) (ffi-write-u64 cli 32 2)\n"
@@ -1886,7 +1889,7 @@
            "                     (ffi-write-u64 m6 (fx+ 10489856 (fxshl 2 8)) 1)\n"
            "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 (fxshl 2 8)) 64) 1)\n"
            "                     (ffi-write-u64 m6 (fx+ (fx+ 10489856 (fxshl 2 8)) 128) 1)))\n"
-           "         (n5 (fmt-stats o 32768 sc 392 cli 608 m6 ml res 1 lay 56 ctr 448 0 0))\n"
+           "         (n5 (fmt-stats o 32768 sc 400 cli 608 m6 ml res 1 lay 56 ctr 448 0 0))\n"
            "         (t5 (if (fx> n5 0) (ffi-read-str o n5) \"\")))\n"
            "    (and (has-sub t1 \"UK_SPSC_STATS spsc_sub=2 spsc_done=1 helpers_active=1\\n\")\n"
            "         (has-sub t2 \"UK_SPSC_STATS spsc_sub=3 spsc_done=2 helpers_active=2\\n\")\n"
@@ -3479,6 +3482,233 @@
            "    (cond ((not (fx= r1 0)) (fx+ 10 r1)) ((not (fx= r2 0)) (fx+ 20 r2))\n"
            "          ((not (fx= r3 0)) (fx+ 30 r3)) ((not (fx= r4 0)) (fx+ 40 r4)) (t 0))))\n")
       (list (cat work "/uk_os.o")))))
+
+;; Wave 7R: a long payload leaves as one plain frame only when the link and the peer's MSS offer carry it whole, it
+;; ends the response (PSH) and no writer waits for ring space; anything else stays GSO at the MSS so the peer ACKs at
+;; once. Checks both the template fast path (zero-copy chain) and the cold copied path, and that a plain frame counts in
+;; jumbo_tx only, never in tso_segs or tso_bytes. A SYN records min(peer MSS, link MTU - 40) while the MSS proper keeps its
+;; 1460-byte cap; link MTUs below 128 count as 1500. A retransmission timeout lowers the unsegmented limit to the MSS for
+;; the rest of the connection, but never marks an invalid template (limit 0) valid.
+(def- check-w7r-one-frame-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7r/one-frame-and-link-mtu"
+    (host-unit-app work "w7r_one_frame_unit"
+      (cat "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c c-free \"free\" ((p i64)) -> void)\n"
+           "(extern-c k-cnew \"conn_new\" ((q i64) (ql i64) (pip i64) (pp i64)) -> i64)\n"
+           "(extern-c k-tpl \"conn_tpl_init\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(extern-c k-emit \"tcp_emit\" ((q i64) (ql i64) (c i64) (sf i64) (doff i64) (plen i64)) -> i64)\n"
+           "(extern-c k-syn \"tcp_listen_syn\" ((q i64) (ql i64) (rb i64) (th i64) (doff i64)) -> i64)\n"
+           "(extern-c k-rto \"tcp_rto_fire\" ((q i64) (ql i64) (c i64)) -> i64)\n"
+           "(def- mk-q ((zc i64)) -> i64 !ffi\n"
+           "  (let ((q (c-calloc 1 8388608)))\n"
+           "    (ffi-write-u64 q 32 369100810) (ffi-write-u64 q 48 12582912) (ffi-write-u64 q 72 19088743)\n"
+           "    (ffi-write-u64 q 176 1000) (ffi-write-u64 q 184 41030) (ffi-write-u64 q 1280 2083)\n"
+           "    (ffi-write-u64 q 1288 128) (ffi-write-u64 q 1512 zc) (ffi-write-u64 q 112 256) (ffi-write-u64 q 144 1)\n"
+           "    (ffi-write-u16 q (fx+ 31232 508) 1)\n"
+           "    q))\n"
+           ";; Emits `plen` bytes; returns gso_type * 65536 + gso_size, or a negative code on any other header damage.\n"
+           "(def- gso ((zc i64) (fmss i64) (tf i64) (fl i64) (plen i64)) -> i64 !ffi\n"
+           "  (let* ((q (mk-q zc)) (c (k-cnew q 8388608 167772161 51234)))\n"
+           "    (ffi-write-u64 q c 2) (ffi-write-u64 q (fx+ c 72) 1460) (ffi-write-u64 q (fx+ c 80) plen)\n"
+           "    (ffi-write-u64 q (fx+ c 120) fl)\n"
+           "    (k-tpl q 8388608 c)\n"
+           "    (if (not (fx= (ffi-read-u16 q 8200242) 1460)) -1\n"
+           "      (progn\n"
+           "        (ffi-write-u16 q 8200242 fmss)\n"
+           "        (let* ((rc (k-emit q 8388608 c (fxor (fxshl tf 32) 7) 0 plen))\n"
+           "               (tb (fx+ q (if (fx= zc 1) 589824 5832704)))\n"
+           "               (r (cond ((not (fx= rc 0)) -2)\n"
+           "                        ((not (and (fx= (ffi-read-u8 tb 0) 1) (fx= (ffi-read-u16 tb 2) 54)\n"
+           "                                   (fx= (ffi-read-u16 tb 6) 34) (fx= (ffi-read-u16 tb 8) 16))) -3)\n"
+           "                        ((not (and (fx= (ffi-read-i64-fx q 1408) (ffi-read-u8 tb 1))\n"
+           "                                   (fx= (ffi-read-i64-fx q 1464) (if (fx= (ffi-read-u8 tb 1) 1) plen 0))\n"
+           "                                   (fx= (ffi-read-i64-fx q 1568) (fx- 1 (ffi-read-u8 tb 1)))\n"
+           "                                   (fx= (ffi-read-i64-fx q 1528) zc))) -4)\n"
+           "                        (t (fx+ (fxshl (ffi-read-u8 tb 1) 16) (ffi-read-u16 tb 4))))))\n"
+           "          (c-free q)\n"
+           "          r)))))\n"
+           ";; SYN with an optional MSS option; returns MSS * 65536 + unsegmented limit.\n"
+           "(def- syn ((lmtu i64) (offer i64)) -> i64 !ffi\n"
+           "  (let* ((q (mk-q 1)) (th 65582))\n"
+           "    (ffi-write-u64 q 632 lmtu) (ffi-write-u32 q 65574 16777226) (ffi-write-u16 q th 8904)\n"
+           "    (if (fx> offer 0)\n"
+           "      (progn (ffi-write-u8 q (fx+ th 20) 2) (ffi-write-u8 q (fx+ th 21) 4)\n"
+           "             (ffi-write-u8 q (fx+ th 22) (fxshr offer 8)) (ffi-write-u8 q (fx+ th 23) (fxand offer 255))))\n"
+           "    (k-syn q 8388608 65536 th (if (fx> offer 0) 24 20))\n"
+           "    (let ((r (fx+ (fxshl (ffi-read-i64-fx q 1114184) 16) (ffi-read-u16 q 8200242)))) (c-free q) r)))\n"
+           ";; 0 when a timeout of a 14070-byte flight turns limit `fmss` into `want` and resends one plain MSS, and the whole\n"
+           ";; page sent again afterwards is one GSO segment.\n"
+           "(def- rto ((fmss i64) (want i64)) -> i64 !ffi\n"
+           "  (let* ((q (mk-q 1)) (c (k-cnew q 8388608 167772161 51234)))\n"
+           "    (ffi-write-u64 q c 2) (ffi-write-u64 q (fx+ c 40) 7) (ffi-write-u64 q (fx+ c 48) 14077)\n"
+           "    (ffi-write-u64 q (fx+ c 64) 65535) (ffi-write-u64 q (fx+ c 72) 1460) (ffi-write-u64 q (fx+ c 80) 14070)\n"
+           "    (ffi-write-u64 q (fx+ c 104) 200000) (ffi-write-u64 q (fx+ c 168) 14077)\n"
+           "    (k-tpl q 8388608 c) (ffi-write-u16 q 8200242 fmss)\n"
+           "    (k-rto q 8388608 c)\n"
+           "    (let* ((lim (ffi-read-u16 q 8200242)) (sent (fx- (ffi-read-i64-fx q (fx+ c 48)) 7))\n"
+           "           (retx (ffi-read-i64-fx q 360)) (g0 (ffi-read-u8 q 589825))\n"
+           "           (rc (k-emit q 8388608 c (fxor (fxshl 24 32) 7) 0 14070))\n"
+           "           (r (cond ((not (fx= lim want)) 1) ((not (and (fx= sent 1460) (fx= retx 1) (fx= g0 0))) 2)\n"
+           "                    ((not (and (fx= rc 0) (fx= (ffi-read-i64-fx q 1408) 1) (fx= (ffi-read-i64-fx q 1568) 0))) 3)\n"
+           "                    (t 0))))\n"
+           "      (c-free q) r)))\n"
+           "(def- ffi-write-u32 ((p i64) (o i64) (v i64)) -> i64 !ffi\n"
+           "  (ffi-write-u16 p o (fxand v 65535)) (ffi-write-u16 p (fx+ o 2) (fxshr v 16)) 0)\n"
+           "(def- mf ((m i64) (f i64)) -> i64 (fx+ (fxshl m 16) f))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((g (fx+ 65536 1460)))\n"
+           "    (cond ((not (fx= (gso 1 65481 24 0 14070) 0)) 10)\n"
+           "          ((not (fx= (gso 1 65481 16 0 14070) g)) 11)\n"
+           "          ((not (fx= (gso 1 65481 24 128 14070) g)) 12)\n"
+           "          ((not (and (fx= (gso 1 8960 24 0 8960) 0) (fx= (gso 1 8960 24 0 8961) g))) 13)\n"
+           "          ((not (fx= (gso 1 1460 24 0 1461) g)) 14)\n"
+           "          ((not (and (fx= (gso 0 65481 24 0 14070) 0) (fx= (gso 0 1460 24 0 14070) g)\n"
+           "                     (fx= (gso 0 65481 24 128 14070) g))) 15)\n"
+           "          ((not (fx= (syn 65521 65481) (mf 1460 65481))) 20)\n"
+           "          ((not (and (fx= (syn 1500 65481) (mf 1460 1460)) (fx= (syn 0 65481) (mf 1460 1460)))) 21)\n"
+           "          ((not (and (fx= (syn 65521 1460) (mf 1460 1460)) (fx= (syn 9000 65495) (mf 1460 8960)))) 22)\n"
+           "          ((not (and (fx= (syn 1280 1460) (mf 1240 1240)) (fx= (syn 65521 40) (mf 88 88))\n"
+           "                     (fx= (syn 65521 0) (mf 536 536)))) 23)\n"
+           "          ((not (and (fx= (syn 68 1460) (mf 1460 1460)) (fx= (syn 100 1460) (mf 1460 1460))\n"
+           "                     (fx= (syn 127 1460) (mf 1460 1460)) (fx= (syn 128 1460) (mf 88 88))\n"
+           "                     (fx= (syn 129 65481) (mf 89 89)))) 24)\n"
+           "          ((not (and (fx= (rto 65481 1460) 0) (fx= (rto 1460 1460) 0))) 30)\n"
+           "          ((not (fx= (rto 0 0) 0)) 31)\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_os.o")))))
+
+;; Wave 7R: `write-shared` copies exactly `(len s)` bytes at every size around its 2 KiB switch, never past them, and
+;; still traps on a body longer than the room although long bodies pass `ffi-write-bytes` a larger capacity. The
+;; objdump gate pins what that capacity is for: the runtime's fast path must leave capacities over 2^28 (0x80000000 as a
+;; fixnum) to rt_ffi_write_bytes_slow, which copies with `rep movsq`, and production must reach it: every function of
+;; uk_alienweb.o that passes 2^28 + 1 (0x80000008) to rt_ffi_write_bytes is a `write-shared` copy, and all six long-body
+;; writes of uk_alienweb.aln must call one of them.
+(def- check-w7r-write-shared ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((od (sh/exec-timeout 60 nil (list "objdump" "-d" "--no-show-raw-insn" (cat work "/uk_alienweb.o")) nil))
+         (dis (if (= (at od 0) 0) (s/split-lines (at od 1)) nil))
+         (fns (fns-passing dis "$0x80000008," "" nil nil))
+         (calls (count-calls dis fns 0))
+         (ok (check-unit "w7r/write-shared-bounds"
+               (host-unit-app work "w7r_write_shared_unit"
+                 (cat "(import uk_alienweb :as uaw)\n"
+                      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+                      "(def- body ((n i64) (i i64) (sb !strbuf)) -> str\n"
+                      "  (if (fx>= i n) (strbuf-to-str sb) (body n (fx+ i 1) (strbuf-push-byte! sb (fx+ 33 (mod (fx* i 7) 89))))))\n"
+                      "(def- copied ((n i64) (slack i64)) -> bool !ffi\n"
+                      "  (let* ((s (body n 0 (strbuf-new 64))) (p (c-calloc 1 32768)) (d (fx+ p 66)))\n"
+                      "    (and (fx= (uaw/write-shared d (fx+ n slack) s) n) (equal (ffi-read-str d n) s)\n"
+                      "         (fx= (ffi-read-u8 p 65) 0) (fx= (ffi-read-u8 d n) 0) (fx= (ffi-read-u8 d (fx+ n 1)) 0))))\n"
+                      "(def- traps ((n i64) (room i64)) -> bool (!ffi !try)\n"
+                      "  (let* ((s (body n 0 (strbuf-new 64))) (p (c-calloc 1 32768))\n"
+                      "         (r (xa-try (lambda () -> i64 (uaw/write-shared p room s)))))\n"
+                      "    (and (not (eq (at r 0) 'ok)) (fx= (ffi-read-u8 p 0) 0))))\n"
+                      "(def- all-sizes ((ns (list i64))) -> bool !ffi\n"
+                      "  (or (null ns) (and (copied (car ns) 0) (copied (car ns) 100) (all-sizes (cdr ns)))))\n"
+                      "(def main () -> i64 (!ffi !try)\n"
+                      "  (cond ((not (all-sizes (list 0 1 7 64 65 2047 2048 2049 2055 14331 16384))) 1)\n"
+                      "        ((not (and (traps 100 99) (traps 2048 2047) (traps 14331 2048) (traps 1 0))) 2)\n"
+                      "        (t 0)))\n")
+                 (list (cat work "/uk_os.o"))))))
+    (and (check "w7r/long-copy-uses-rep-movs"
+                (and (fn-has dis "rt_ffi_write_bytes" "$0x80000000," nil) (fn-has dis "rt_ffi_write_bytes_slow" "rep movsq" nil))
+                "rt_ffi_write_bytes no longer sends capacities over 2^28 to a rep movsq copy")
+         (check "w7r/alienweb-long-bodies-use-write-shared" (and (not (null fns)) (= calls 6))
+                (cat "write-shared copies: " (string-join fns " ") ", calls to them: " (str calls) " (want 6)"))
+         ok)))
+
+;; True when function `sym` of disassembly ls has an instruction containing `pat`.
+(def- fn-has ((ls (list str)) (sym str) (pat str) (in-fn bool)) -> bool
+  (cond ((null ls) nil)
+        ((s/contains (car ls) ">:") (if in-fn nil (fn-has (cdr ls) sym pat (s/contains (car ls) (cat "<" sym ">:")))))
+        ((and in-fn (s/contains (car ls) pat)) t)
+        (t (fn-has (cdr ls) sym pat in-fn))))
+
+;; Functions of disassembly ls (names as "<name>") that load immediate `imm` and then call rt_ffi_write_bytes. `cur` is the
+;; function being read and `hit` whether it has loaded the immediate.
+(def- fns-passing ((ls (list str)) (imm str) (cur str) (hit bool) (acc (list str))) -> (list str)
+  (cond ((null ls) acc)
+        ((s/ends-with (car ls) ">:")
+         (fns-passing (cdr ls) imm (sub (car ls) (string-find (car ls) "<" 0) (- (len (car ls)) 1)) nil acc))
+        ((s/contains (car ls) imm) (fns-passing (cdr ls) imm cur t acc))
+        ((and hit (s/contains (car ls) "<rt_ffi_write_bytes>")) (fns-passing (cdr ls) imm cur nil (cons cur acc)))
+        (t (fns-passing (cdr ls) imm cur hit acc))))
+
+;; Number of call or tail-jump instructions (`call` or `callq`, as binutils versions differ) in disassembly ls whose
+;; target is one of `fns`.
+(def- count-calls ((ls (list str)) (fns (list str)) (n i64)) -> i64
+  (if (null ls) n
+    (count-calls (cdr ls) fns
+                 (if (and (or (s/contains (car ls) "\tcall") (s/contains (car ls) "\tjmp")) (ends-with-any (car ls) fns))
+                   (+ n 1) n))))
+
+;; True when line ln ends with one of xs.
+(def- ends-with-any ((ln str) (xs (list str))) -> bool
+  (and (not (null xs)) (or (s/ends-with ln (car xs)) (ends-with-any ln (cdr xs)))))
+
+;; Wave 7R VMM leaves: --simd max asks for SSE, AVX, AVX-512 (all three components or none) and PKRU as KVM offers them,
+;; so guest and host XCR0 match on hosts with nothing else and KVM skips XSETBV around each entry and exit (MPX and AMX
+;; stay off, narrower modes are unchanged);
+;; RTM_GETLINK replies yield the TAP's MTU. With /dev/kvm, a pinned vCPU's TSC_AUX must equal the host CPU's value.
+(def- check-w7r-vmm-unit ((work str)) -> bool (!fs-ro !fs !exec !io)
+  (check-unit "w7r/xcr0-tsc-aux-and-tap-mtu"
+    (host-unit work "w7r_vmm_unit"
+      (cat "(extern-c alloc \"calloc\" ((n u64) (sz u64)) -> i64)\n"
+           "(extern-c c-open \"open\" ((p i64) (fl i32) (m i32)) -> i32)\n"
+           "(extern-c c-close \"close\" ((fd i32)) -> i32)\n"
+           "(extern-c c-sched-cpu \"sched_getcpu\" () -> i32)\n"
+           "(extern-c c-getcpu \"getcpu\" ((c i64) (n i64)) -> i32)\n"
+           "(extern-c scan \"vmm_cpuid_scan\" ((e i64) (el i64) (n i64) (m i64)) -> i64)\n"
+           "(extern-c strip \"vmm_cpuid_strip\" ((e i64) (el i64) (n i64) (x i64)) -> i64)\n"
+           "(extern-c link \"vmm_rtnl_parse_link\" ((m i64) (ml i64) (seq i64) (o i64) (ol i64)) -> i64)\n"
+           "(extern-c ioc \"vmm_sys_ioctl\" ((fd i64) (req i64) (arg i64)) -> i64)\n"
+           "(extern-c pin \"vmm_sys_pin_cpu\" ((c i64) (o i64) (ol i64) (oa i64) (w i64) (wl i64) (wa i64)) -> i64)\n"
+           "(extern-c aux \"vmm_sys_match_tsc_aux\" ((fd i64) (s i64) (sl i64) (sa i64)) -> i64)\n"
+           "(def- w32 ((p i64) (o i64) (v i64)) -> i64 !ffi\n"
+           "  (ffi-write-u16 p o (fxand v 65535)) (ffi-write-u16 p (fx+ o 2) (fxshr v 16)) 0)\n"
+           ";; want_xcr0 for a host offering `xsup`, and leaf 0xD / leaf 7 AVX-512F after the strip pass.\n"
+           "(def- xcr ((xsup i64) (mode i64)) -> i64 !ffi\n"
+           "  (let ((e (alloc 3 40)))\n"
+           "    (w32 e 0 1) (w32 e 20 67108864) (w32 e 24 117440512)\n"
+           "    (w32 e 40 7) (w32 e 56 65568)\n"
+           "    (w32 e 80 13) (w32 e 92 xsup)\n"
+           "    (let ((x (fxand (scan e 120 3 (fx+ 4 mode)) 65535)))\n"
+           "      (strip e 120 3 x)\n"
+           "      (if (and (fx= (ffi-read-u32 e 92) (fxand xsup x))\n"
+           "               (fx= (ffi-read-u32 e 56) (if (fx= (fxand x 231) 231) 65568 (if (fx= (fxand x 7) 7) 32 0))))\n"
+           "        x -1))))\n"
+           ";; RTM_NEWLINK reply: name \"tap0\", then IFLA_MTU unless mtu = 0. Returns the parsed MTU, or -1.\n"
+           "(def- tap-mtu ((mtu i64)) -> i64 !ffi\n"
+           "  (let* ((m (alloc 1 64)) (o (alloc 1 48)) (n (if (fx= mtu 0) 44 52)))\n"
+           "    (w32 m 0 n) (ffi-write-u16 m 4 16) (w32 m 8 9) (w32 m 20 3)\n"
+           "    (ffi-write-u16 m 32 9) (ffi-write-u16 m 34 3) (w32 m 36 812671348)\n"
+           "    (if (fx> mtu 0) (progn (ffi-write-u16 m 44 8) (ffi-write-u16 m 46 4) (w32 m 48 mtu)))\n"
+           "    (if (and (fx= (link m n 9 o 48) 1) (fx= (ffi-read-u32 o 0) 3) (fx= (ffi-read-u32 o 28) 812671348))\n"
+           "      (ffi-read-u32 o 44) -1)))\n"
+           "(def- mk-path ((s str) (p i64) (i i64)) -> i64 !ffi\n"
+           "  (if (fx>= i (len s)) p (progn (ffi-write-u8 p i (byte s i)) (mk-path s p (fx+ i 1)))))\n"
+           "(def- tsc-aux () -> i64 !ffi\n"
+           "  (let ((k (c-open (mk-path \"/dev/kvm\" (alloc 1 16) 0) 524290 0)))\n"
+           "    (if (fx< k 0) 0\n"
+           "      (let* ((vm (ioc k 44545 0)) (v (ioc vm 44609 0)) (b (alloc 1 256)) (s (alloc 1 128)) (r (alloc 1 32))\n"
+           "             (p (pin (c-sched-cpu) b 128 b (fx+ b 128) 128 (fx+ b 128)))\n"
+           "             (a (aux v s 128 s))\n"
+           "             (_g (progn (c-getcpu r (fx+ r 4)) (ffi-write-u64 s 0 1) (ffi-write-u64 s 16 0)\n"
+           "                        (w32 s 8 259) (ffi-write-u16 s 10 49152)))\n"
+           "             (got (ioc v 3221794440 s)))\n"
+           "        (c-close v) (c-close vm) (c-close k)\n"
+           "        (cond ((or (fx< v 0) (fx< p 0)) 1) ((not (fx= a 1)) 2) ((not (fx= got 1)) 3)\n"
+           "              ((not (fx= (ffi-read-i64-fx s 16) (fx+ (ffi-read-u32 r 0) (fxshl (ffi-read-u32 r 4) 12)))) 4)\n"
+           "              (t 0))))))\n"
+           "(def main () -> i64 !ffi\n"
+           "  (let ((k (tsc-aux)))\n"
+           "    (cond ((not (and (fx= (xcr 743 2) 743) (fx= (xcr 231 2) 231) (fx= (xcr 393959 2) 743) (fx= (xcr 767 2) 743))) 1)\n"
+           "          ((not (and (fx= (xcr 7 2) 7) (fx= (xcr 519 2) 519) (fx= (xcr 3 2) 3) (fx= (xcr 515 2) 515))) 2)\n"
+           "          ((not (and (fx= (xcr 711 2) 519) (fx= (xcr 199 2) 7) (fx= (xcr 543 2) 519) (fx= (xcr 512 2) 0))) 4)\n"
+           "          ((not (and (fx= (xcr 743 1) 7) (fx= (xcr 519 1) 7) (fx= (xcr 743 0) 0) (fx= (xcr 519 0) 0))) 5)\n"
+           "          ((not (and (fx= (tap-mtu 65521) 65521) (fx= (tap-mtu 1500) 1500) (fx= (tap-mtu 0) 0))) 3)\n"
+           "          ((not (fx= k 0)) (fx+ 10 k))\n"
+           "          (t 0))))\n")
+      (list (cat work "/uk_vmm_leaves.o")))))
 
 ;; Production-linked unit test (`uk_os.o` + `uk_alienweb.aln`) verifying `try-local-w4-fast` / `try-local-w4-fast-fn`:
 ;; (1) TX backpressure (< 14000 B free) skips rendering completely (`status == 0`, `render-calls == 0`, Opus L5),
@@ -5211,6 +5441,174 @@
          (spsc-ok "w6/spsc-3v1q-halt-w4-latency" ls "3v1qh" 3 1 "lin3h" 30 1000)
          (check "w6/spsc-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
 
+;; Wave 7R live link-MTU suite, W4 against Linux in shared-core halt mode and dedicated-vhost poll mode. On a jumbo TAP
+;; (65521, no qdisc) every page is one frame and the client's ACK rides on its next request, so the guest receives about
+;; one frame per page; the same VM on a 1500-byte TAP receives the request plus a pure ACK. Jumbo pages count in jumbo_tx
+;; and leave tso_segs and tso_bytes at 0; at MTU 1500 it is the other way round. A page longer than the TX
+;; ring, fetched five times on one connection, must not wait for a delayed ACK (40 ms): best of five under 50 ms (17 ms
+;; measured, 60 ms with every frame unsegmented).
+(def- w7r-live-script () -> str
+  (cat "set -u; ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr && "
+       "ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 up || exit 9; R=0; "
+       "VMM=$1; ELF=$2; LG=$3; LIN=$4; PFX=$5; PIPE=$6; "
+       "CPU=$(awk '/^Cpus_allowed_list/{split($2,a,/[-,]/); print a[1]}' /proc/self/status); "
+       "ALIEN_ACR_WORKERS=2 \"$LIN\" -- http 18081 > \"$PFX.lin\" 2>&1 & LP=$!; i=0; "
+       "while ! grep -q READY \"$PFX.lin\" 2>/dev/null; do "
+       "  i=$((i+1)); [ $i -gt 400 ] && { kill $LP 2>/dev/null; echo NO_READY_LIN; exit 8; }; sleep 0.025; done; "
+       "LOADGEN_HOST=127.0.0.1 \"$LG\" w4 18081 8 60 > \"$PFX.lin.lg\" 2>&1 || R=1; "
+       "kill $LP 2>/dev/null; wait $LP 2>/dev/null || true; sed 's/^/LG_lin_/' \"$PFX.lin.lg\"; "
+       "run_mtu() { TAG=$1; MTU=$2; shift 2; ip link set tap0 mtu \"$MTU\" || R=1; ip neigh flush dev tap0; "
+       "  \"$VMM\" --kernel \"$ELF\" --tap tap0 --ip 10.0.0.22 --port 18080 --app-mode http \"$@\" > \"$PFX.$TAG\" 2>&1 & VP=$!; "
+       "  i=0; while ! grep -q 'UK_READY vcpu=0' \"$PFX.$TAG\" 2>/dev/null; do "
+       "    i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done; "
+       "  LOADGEN_HOST=10.0.0.22 \"$LG\" w4 18080 8 60 > \"$PFX.$TAG.lg\" 2>&1 || R=1; "
+       "  sleep 0.1; kill $VP; wait $VP || R=1; "
+       "  sed \"s/^/MTU_${TAG}_/\" \"$PFX.$TAG\"; sed \"s/^/LG_${TAG}_/\" \"$PFX.$TAG.lg\"; }; "
+       "run_mtu std 1500 --cpus 1 --mode poll; "
+       "tc qdisc replace dev tap0 root noqueue || R=1; echo \"QDISC_TAP0 $(tc qdisc show dev tap0)\"; "
+       "run_mtu poll 65521 --cpus 1 --mode poll; "
+       "run_mtu halt 65521 --cpus 1 --mode halt --pin \"$CPU\" --vhost-pin \"$CPU\"; "
+       "\"$VMM\" --kernel \"$ELF\" --cpus 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode poll --app-mode http "
+       "  > \"$PFX.big\" 2>&1 & VP=$!; i=0; while ! grep -q 'UK_READY vcpu=0' \"$PFX.big\" 2>/dev/null; do "
+       "  i=$((i+1)); [ $i -gt 400 ] && { kill $VP; echo NO_READY_big; exit 8; }; sleep 0.025; done; "
+       "B=http://10.0.0.22:18080/table/100000000; "
+       "for n in 1 2 3 4 5; do T0=$(date +%s%N); "
+       "  curl -fsS --http1.1 http://10.0.0.22:18080/table/1 $B $B $B $B $B > \"$PFX.bigout\" || R=1; "
+       "  echo \"BIGMS_$n ms=$((($(date +%s%N) - T0) / 1000000)) bytes=$(wc -c < \"$PFX.bigout\" | tr -d ' ')\"; done; "
+       "\"$PIPE\" \"$PFX.pipe\" || { echo PIPE_FAIL; R=1; }; "
+       "kill $VP; wait $VP || R=1; exit $R"))
+
+;; Smallest `ms=` over lines ls, starting from m.
+(def- min-ms ((ls (list str)) (m i64)) -> i64
+  (if (null ls) m (min-ms (cdr ls) (let ((v (field-int (car ls) "ms"))) (if (and (>= v 0) (< v m)) v m)))))
+
+;; Checks one W4 load of the Wave 7R live suite: Linux's checksums, `lo-pct`..`hi-pct` received frames per 100 pages, and
+;; every page sent as GSO segments, or with `jumbo` every page as one plain frame and no GSO at all.
+(def- w7r-mtu-ok ((name str) (ls (list str)) (tag str) (jumbo bool) (lo-pct i64) (hi-pct i64)) -> bool !io
+  (let* ((st (filter-s ls (cat "MTU_" tag "_") "UK_STATS "))
+         (lg (filter-s ls (cat "LG_" tag "_") "mode=w4"))
+         (ref (filter-s ls "LG_lin_" "mode=w4"))
+         (http (stat-sum st "http" 0))
+         (rx (stat-sum st "rx" 0))
+         (o-uk (if (null lg) "" (field-str (car lg) "ordered_checksum")))
+         (o-rf (if (null ref) "" (field-str (car ref) "ordered_checksum"))))
+    (check name
+           (and (= (length st) 1) (> (len o-uk) 0) (equal o-uk o-rf) (>= http 480)
+                (>= (* 100 rx) (* lo-pct http)) (<= (* 100 rx) (* hi-pct http))
+                (>= (stat-sum st (if jumbo "jumbo_tx" "tso_segs") 0) 480) (= (stat-sum st (if jumbo "tso_segs" "jumbo_tx") 0) 0)
+                (if jumbo (= (stat-sum st "tso_bytes" 0) 0) (>= (stat-sum st "tso_bytes" 0) (* 480 14070)))
+                (= (stat-sum st "retx" 0) 0) (= (stat-sum st "drop_ip" 0) 0)
+                (= (stat-sum st "drop_tcp" 0) 0) (= (stat-sum st "tx_full" 0) 0))
+           (cat "rx=" (str rx) " http=" (str http) " csum=" o-uk "/" o-rf " retx=" (str (stat-sum st "retx" 0))
+                " tso=" (str (stat-sum st "tso_segs" 0)) " tso_bytes=" (str (stat-sum st "tso_bytes" 0))
+                " jumbo_tx=" (str (stat-sum st "jumbo_tx" 0))))))
+
+;; Verify the Wave 7R live link-MTU suite.
+(def- check-w7r-live ((r any)) -> bool !io
+  (let* ((ls (s/split-lines (cat (at r 2) (at r 3))))
+         (bg (filter-s ls "BIGMS_" "ms="))
+         (ms (min-ms bg 1000000)))
+    (and (w7r-mtu-ok "w7r/mtu1500-poll-w4" ls "std" nil 170 250)
+         (check "w7r/tap-noqueue-installed"
+                (= (length (filter-s ls "QDISC_TAP0 " "qdisc noqueue ")) 1)
+                (string-join (filter-s ls "QDISC_TAP0" "") " "))
+         (w7r-mtu-ok "w7r/jumbo-poll-w4-no-pure-ack" ls "poll" t 95 135)
+         (w7r-mtu-ok "w7r/jumbo-halt-w4-no-pure-ack" ls "halt" t 95 135)
+         (check "w7r/jumbo-long-body-no-delayed-ack-stall"
+                (and (= (length bg) 5) (< ms 50) (> (field-int (car bg) "bytes") 90000))
+                (string-join bg " "))
+         (check "w7r/live-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
+
+;; Wave 7R live path suite: a client in its own network namespace reaches the guest through this namespace, which
+;; forwards between the TAP and a veth pair, so the kernel's FragFails counter counts every guest packet (or GSO segment)
+;; that exceeds the next hop's MTU.
+;; (1) PMTU black hole: TAP and client at MTU 65521, the router's veth at 1500. The first page leaves as one 14 KB DF frame
+;;     and is dropped; one timeout later the connection sends GSO at the MSS for good (one FragFails, one jumbo frame).
+;; (2) TAP MTU 68, 100 and 127: uk_vmm refuses before the guest sends a frame and leaves the link up. MTU 128 works: with
+;;     the next hop at 128 too, zero FragFails proves that no packet was longer.
+;; (3) A flat guest reads IA32_TSC_AUX (mov ecx, 0xc0000103; rdmsr; or eax, 1 << 30; mov dx, 0xea; out dx, eax; hlt) on
+;;     the last allowed CPU: the fatal-event value must be that CPU's (node << 12) | cpu.
+(def- w7r-path-script () -> str
+  (cat "set -u; VMM=$1; ELF=$2; LIN=$3; PFX=$4; HP=; VP=; LP=; R=0\n"
+       "trap 'kill $HP $VP $LP 2>/dev/null' EXIT\n"
+       "ip link set lo up && ip tuntap add dev tap0 mode tap multi_queue vnet_hdr &&\n"
+       "  ip addr add 10.0.0.1/24 dev tap0 && ip link set tap0 mtu 65521 up || exit 9\n"
+       "unshare -n sleep 280 & HP=$!; i=0\n"
+       "while [ \"$(readlink /proc/$HP/ns/net)\" = \"$(readlink /proc/self/ns/net)\" ]; do\n"
+       "  i=$((i+1)); [ $i -gt 400 ] && exit 9; sleep 0.025; done\n"
+       "C=\"nsenter -t $HP -n\"\n"
+       "{ echo 1 > /proc/sys/net/ipv4/ip_forward && ip link add vr type veth peer name vc &&\n"
+       "  ip link set vc netns \"$HP\" && ip addr add 10.0.1.1/24 dev vr && ip link set vr mtu 1500 up &&\n"
+       "  $C ip link set lo up && $C ip addr add 10.0.1.2/24 dev vc && $C ip link set vc mtu 65521 up &&\n"
+       "  $C ip route add default via 10.0.1.1; } || exit 9\n"
+       "ALIEN_ACR_WORKERS=2 \"$LIN\" -- http 18081 > \"$PFX.lin\" 2>&1 & LP=$!; i=0\n"
+       "while ! curl -fsS -o \"$PFX.ref\" http://127.0.0.1:18081/table/1 2>/dev/null; do\n"
+       "  i=$((i+1)); [ $i -gt 400 ] && { echo NO_READY_lin; exit 8; }; sleep 0.025; done\n"
+       "frags() { awk '/^Ip:/{if(n++){for(i in h)if(h[i]==\"FragFails\")print $i}else split($0,h)}' /proc/net/snmp; }\n"
+       "taprx() { tr ':' ' ' < /proc/net/dev | awk '$1==\"tap0\"{print $3}'; }\n"
+       "A=\"--cpus 1 --tap tap0 --ip 10.0.0.22 --port 18080 --mode poll\"\n"
+       "path() { TAG=$1; F0=$(frags); U=http://10.0.0.22:18080/table/1; O=\"$PFX.$TAG\"\n"
+       "  \"$VMM\" --kernel \"$ELF\" $A --app-mode http > \"$O\" 2>&1 & VP=$!\n"
+       "  i=0; while ! grep -q 'UK_READY vcpu=0' \"$O\" 2>/dev/null; do\n"
+       "    i=$((i+1)); [ $i -gt 400 ] && { echo NO_READY_$TAG; R=1; return; }; sleep 0.025; done\n"
+       "  T0=$(date +%s%N)\n"
+       "  $C curl -fsS --http1.1 --max-time 30 $U -o \"$O.1\" $U -o \"$O.2\" $U -o \"$O.3\" || R=1\n"
+       "  MS=$((($(date +%s%N) - T0) / 1000000)); SAME=0\n"
+       "  for n in 1 2 3; do cmp -s \"$PFX.ref\" \"$O.$n\" && SAME=$((SAME+1)); done\n"
+       "  sleep 0.1; kill $VP; wait $VP; RC=$?; VP=\n"
+       "  echo \"PATH_$TAG rc=$RC same=$SAME ms=$MS frags=$(($(frags) - F0))\"; sed \"s/^/PS_${TAG}_/\" \"$O\"; }\n"
+       "path hop1500\n"
+       "for M in 68 100 127; do ip link set tap0 mtu $M || R=1; X0=$(taprx); O=\"$PFX.small\"\n"
+       "  timeout 20 \"$VMM\" --kernel \"$ELF\" $A --app-mode http > \"$O\" 2>&1; RC=$?\n"
+       "  MSG=0; grep -qx 'uk_vmm: TAP MTU below 128 is not supported' \"$O\" && MSG=1\n"
+       "  UP=0; ip -o link show tap0 | grep -qE '<([^>]*,)?UP(,|>)' && UP=1\n"
+       "  echo \"SMALLMTU_$M rc=$RC msg=$MSG ready=$(grep -c UK_READY \"$O\") frames=$(($(taprx) - X0)) up=$UP\"; done\n"
+       "ip link set tap0 mtu 128 && ip link set vr mtu 128 &&\n"
+       "  $C ip route replace default via 10.0.1.1 mtu 128 advmss 1460 || R=1\n"
+       "path tap128\n"
+       "CPU=$(awk '/^Cpus_allowed_list/{n=split($2,a,/[-,]/); print a[n]}' /proc/self/status)\n"
+       "ND=$(ls -d /sys/devices/system/cpu/cpu$CPU/node* | sed 's/.*node//')\n"
+       "printf '\\271\\003\\001\\000\\300\\017\\062\\015\\000\\000\\000\\100\\146\\272\\352\\000\\357\\364' > \"$PFX.flat\"\n"
+       "ip link set tap0 mtu 1500 || R=1\n"
+       "timeout 20 \"$VMM\" --kernel \"$PFX.flat\" --entry-off 0 $A --pin \"$CPU\" > \"$PFX.aux\" 2>&1; RC=$?\n"
+       "WANT=$(printf '%x' $((1073741824 + ${ND:-0} * 4096 + CPU)))\n"
+       "HIT=0; grep -q \"guest fatal event 0x$WANT\\$\" \"$PFX.aux\" && HIT=1\n"
+       "echo \"TSCAUX rc=$RC hit=$HIT cpu=$CPU want=$WANT $(head -c 200 \"$PFX.aux\" | tr '\\n' ' ')\"; exit $R\n"))
+
+;; True when the refused boot at TAP MTU `m` printed the error, never got ready, sent nothing and left the TAP up.
+(def- small-mtu-refused ((ls (list str)) (m str)) -> bool
+  (let ((l (filter-s ls (cat "SMALLMTU_" m " ") "rc=")))
+    (and (= (length l) 1) (= (field-int (car l) "rc") 1) (= (field-int (car l) "msg") 1) (= (field-int (car l) "ready") 0)
+         (= (field-int (car l) "frames") 0) (= (field-int (car l) "up") 1))))
+
+;; Checks one three-page run of the path suite: exact bodies, clean exit, `drops` packets over the next hop's MTU, that many
+;; jumbo frames and between `drops` and `max-retx` timeouts, with everything else sent as GSO segments.
+(def- path-ok ((name str) (ls (list str)) (tag str) (drops i64) (max-retx i64)) -> bool !io
+  (let* ((p (filter-s ls (cat "PATH_" tag " ") "same="))
+         (st (filter-s ls (cat "PS_" tag "_") "UK_STATS "))
+         (retx (stat-sum st "retx" 0)))
+    (check name
+           (and (= (length p) 1) (= (length st) 1) (= (field-int (car p) "rc") 0) (= (field-int (car p) "same") 3)
+                (= (field-int (car p) "frags") drops) (= (stat-sum st "jumbo_tx" 0) drops)
+                (>= retx drops) (<= retx max-retx) (< (field-int (car p) "ms") 5000)
+                (= (stat-sum st "http" 0) 3) (= (stat-sum st "conn_open" 0) 1) (>= (stat-sum st "tso_segs" 0) 3))
+           (cat (string-join p " ") " retx=" (str retx) " jumbo_tx=" (str (stat-sum st "jumbo_tx" 0))
+                " tso=" (str (stat-sum st "tso_segs" 0)) " conns=" (str (stat-sum st "conn_open" 0))))))
+
+;; Verify the Wave 7R live path suite.
+(def- check-w7r-path ((r any)) -> bool !io
+  (let* ((ls (s/split-lines (cat (at r 2) (at r 3))))
+         (aux (filter-s ls "TSCAUX " "hit=")))
+    (and (path-ok "w7r/pmtu-black-hole-recovers-after-one-rto" ls "hop1500" 1 2)
+         (check "w7r/tap-mtu-68-100-127-refused"
+                (and (small-mtu-refused ls "68") (small-mtu-refused ls "100") (small-mtu-refused ls "127"))
+                (string-join (filter-s ls "SMALLMTU_" "rc=") " "))
+         (path-ok "w7r/tap-mtu-128-no-oversized-packet" ls "tap128" 0 0)
+         (check "w7r/pinned-vcpu-tsc-aux-live"
+                (and (= (length aux) 1) (= (field-int (car aux) "rc") 3) (= (field-int (car aux) "hit") 1))
+                (string-join aux " "))
+         (check "w7r/path-suite-rc" (= (at r 1) 0) (cat "rc=" (str (at r 1)) " " (at r 3))))))
+
 ;; Wave 7H live KVM regression gate:
 ;; (1) TAP restore_link on failed multi-queue boot: UP 2-queue TAP is taken DOWN by tap_th before a 22-byte flat
 ;;     guest triggers 32-bit OUT to K-EVPORT (0xea) with K-EV-FATAL (0x200 -> rc=3, "guest fatal event 0x200")
@@ -5261,7 +5659,7 @@
                 (cat "brc=" (str brc) " up1=" (str bu1) " up2=" (str bu2)
                      " s0=" (str s0) " s1=" (str s1) " " out)))))
 
-;; Build everything, run static & unit gates, then run all 11 isolated KVM suites in parallel.
+;; Build everything, run static & unit gates, then run all 13 isolated KVM suites, four at a time.
 ;; Hex `--cpu-mask` the bench script's pure-Alien converter prints for CPU list cl: (rc stdout stderr).
 (def- mask-of ((cl str)) -> any (!fs-ro !exec)
   (sh/exec-timeout 60 nil (list "build/alien-run" "--lib-dir" "lib" "bench/alien_os/uk_web/run_uk_web_bench.aln"
@@ -5413,6 +5811,15 @@
                             (vec "w7-overload" (list "unshare" "-n" "/bin/sh" "-c" (aw-overload-script) "sh"
                                                      (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
                                                      (cat work "/uk_http_probe") (cat work "/w7-overload"))
+                                 nil nil 300)
+                            (vec "w7r-live" (list "unshare" "-n" "/bin/sh" "-c" (w7r-live-script) "sh"
+                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/loadgen") (cat work "/bench_web_alien")
+                                                  (cat work "/w7r-live") (cat work "/pipe_slow"))
+                                 nil nil 300)
+                            (vec "w7r-path" (list "unshare" "-n" "/bin/sh" "-c" (w7r-path-script) "sh"
+                                                  (cat work "/uk_vmm") (cat work "/uk_alienweb.elf")
+                                                  (cat work "/bench_web_alien") (cat work "/w7r-path"))
                                  nil nil 300)))
                 (rs (sh/run-parallel 4 jobs)))
            (and (suites-ok (list (nth 0 rs) (nth 1 rs) (nth 2 rs) (nth 3 rs) (nth 4 rs)) specs)
@@ -5420,6 +5827,8 @@
                 (check-w4-burst (nth 8 rs))
                 (check-w6-spsc (nth 9 rs))
                 (check-w7-overload (nth 10 rs))
+                (check-w7r-live (nth 11 rs))
+                (check-w7r-path (nth 12 rs))
                 (check-w7h-vmm-live work))))))
 
 ;; Replace the first numeric literal after `key` (starting at `from`) in JSON text `raw` with `val-s`.
@@ -5637,13 +6046,14 @@
          (require (and (pairp args) (equal (car args) "--require-kvm")))
          (have-host (and (sh/which "gcc") (sh/which "readelf") (sh/which "nm") (sh/which "objdump")))
          (have-kvm (and have-host (sh/exists-p "/dev/kvm") (sh/exists-p "/dev/vhost-net") (sh/exists-p "/dev/net/tun")
-                        (sh/which "go") (sh/which "unshare") (sh/which "ip"))))
+                        (sh/which "go") (sh/which "unshare") (sh/which "nsenter") (sh/which "ip") (sh/which "tc")
+                        (sh/which "curl"))))
     (cond
       ((not (or (equal (sh/getenv "UK_WEB_IN_NS") "1") (run-a64-alienweb))) 1)
       ((not have-kvm)
        (let ((kf-ok (if have-host (sh/with-temp-dir "uk-web-unit" run-kvm-free-only)
                       (progn (print "[SKIP] uk_web KVM-free unit suite: gcc/binutils unavailable") t))))
-         (print "[SKIP] uk_web live KVM suites: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, unshare, or ip unavailable")
+         (print "[SKIP] uk_web live KVM suites: /dev/kvm, /dev/vhost-net, /dev/net/tun, go, unshare, nsenter, ip, tc, or curl unavailable")
          (if (or require (not kf-ok)) 1 0)))
       ((equal (sh/getenv "UK_WEB_IN_NS") "1") (verdict (sh/with-temp-dir "uk-web-test" run-all)))
       (t
