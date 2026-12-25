@@ -1,0 +1,1226 @@
+;;; bench/ml/llm/gpt_oss_tokenize_core.aln -- Pure (--caps none) Harmony BPE tokenizer core for gpt-oss models.
+;;;
+;;; Implements:
+;;;   - Strict CLI argument and path validation (invalid flags/values fail before --help; paths reject control bytes,
+;;;     invalid UTF-8, trailing '/', and '.' / '..' leaves before touching the filesystem).
+;;;   - Strict full-row /proc/self/limits and single-pass /proc/self/fdinfo/<fd> parsers for RLIMIT_FSIZE guards.
+;;;   - Strict HuggingFace tokenizer.json loader (model.vocab, model.merges in "a b" or ["a", "b"] form, added_tokens,
+;;;     and bijective GPT-2 byte <-> Unicode alphabet).
+;;;   - Strictly linear O(N) OpenAI Harmony (o200k_base) full-Unicode pre-tokenizer via lib/bpe_pretok (Unicode 16.0.0
+;;;     General_Category L/Lu/Lt/Lm/Lo/M/Ll/N, all 25 Unicode White_Space code points, case-insensitive contractions
+;;;     including U+017F, \p{N}{1,3}, punctuation with trailing [\r\n/]*, and whitespace rules).
+;;;     Note on Python parity: implements the authoritative OpenAI Harmony Unicode regex (`regex` branch) across all
+;;;     Unicode scalars. Compared to Python's stdlib `re` fallback, it differs not only on non-ASCII letters/marks/digits
+;;;     (accented Latin, CJK, Cyrillic, Arabic digits) and emoji variation/keycap marks such as U+FE0F (General_Category
+;;;     Mn, matched by \p{M}), but also on ASCII control bytes 0x1C-0x1F (treated as \s by Python `re`, but not Unicode
+;;;     White_Space in `regex`/o200k_base).
+;;;   - O(N log N) doubly-linked-list + min-heap BPE merge engine with same-rank left-to-right batch draining (exact
+;;;     parity even on non-monotonic merge tables) and bounded piece memoization cache.
+;;;   - Exact encode (--harmony, --reasoning low|medium|high, \n escapes) and decode (verbatim specials, Unicode 3.9
+;;;     maximal-subpart U+FFFD replacement matching Python errors="replace").
+;;;
+;;; Compiles cleanly with: --lib-dir lib --caps none --strict-types -O2 --verify-ir
+
+(module gpt_oss_tokenize_core
+  (export StrList Cli Help Bad Encode Decode script-name help-text
+          validate-path split-output-path parse-args
+          parse-fsize-limit parse-fdinfo limit-admits output-admits
+          bytes-to-unicode-cp unicode-cp-to-byte bytes-to-gpt2-unicode gpt2-unicode-to-bytes
+          Tokenizer load-tokenizer pretokenize-harmony format-harmony unescape-newlines
+          encode-text decode-ids encode-file-content decode-file-content)
+  (import result :as res)
+  (import sjson :as sj)
+  (import unicode_utf8 :as u)
+  (import unicode_data_prop :as prop)
+  (import bpe_pretok :as pre)
+  (import bpe_special :as spec)
+
+  (type StrList (list str))
+
+  ;; Narrow a dynamically inspected JSON value after checking its runtime tag predicate.
+  (def- (narrow a b) ((x a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Script filename used in CLI usage and error diagnostics.
+  (def script-name () -> str
+    "gpt_oss_tokenize.aln")
+
+  ;; Usage and option summary printed for --help / -h.
+  (def help-text () -> str
+    (cat "usage: " (script-name) " encode <tok.json> <in.txt> <out.txt> [--harmony] [--reasoning low|medium|high]\n"
+         "       " (script-name) " decode <tok.json> <ids.txt>\n"
+         "       " (script-name) " --help\n\n"
+         "Dependency-free Harmony (o200k_base) BPE tokenizer for gpt-oss models.\n\n"
+         "  encode  one prompt per line (\\n escapes allowed; blank lines skipped) -> comma-separated IDs per line\n"
+         "          --harmony wraps each prompt in the Harmony chat template (date 2026-12-05)\n"
+         "          --reasoning low|medium|high sets the Harmony reasoning level (default: low)\n"
+         "  decode  one comma-separated ID list per line -> UTF-8 decoded text (specials verbatim, U+FFFD replace)\n\n"
+         "exit status: 0 success; 1 I/O, JSON, UTF-8, or ID error; 2 invalid arguments or paths\n"))
+
+  ;; Parsed CLI command outcome.
+  (data Cli
+    (Help)
+    (Bad (msg str))
+    (Encode (tok str) (in-path str) (out-path str) (harmony bool) (reasoning str))
+    (Decode (tok str) (ids-path str)))
+
+  ;; ---- Strict Path Validation ----
+
+  ;; True when s contains any ASCII control byte (0x00..0x1F or 0x7F).
+  (def- has-ctrl-byte? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-byte? s (fx+ i 1) n)))))
+
+  ;; Returns index of the last '/' byte in s[0..n), or -1 if s has no '/'.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Validates a file path before any filesystem walk: non-empty, no control bytes, valid UTF-8, no trailing '/', no '.'/'..' leaf.
+  (def validate-path ((label str) (p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err (cat label " path must not be empty")))
+        ((has-ctrl-byte? p 0 n) (res/Err (cat label " path contains control bytes")))
+        ((fx< (u/valid-to p 0 n) n) (res/Err (cat label " path is not valid UTF-8")))
+        ((fx= (byte p (fx- n 1)) 47) (res/Err (cat label " path must not end with '/'")))
+        (t
+         (let* ((sl (last-slash p (fx- n 1)))
+                (leaf (if (fx< sl 0) p (sub p (fx+ sl 1) n))))
+           (if (or (equal leaf ".") (equal leaf ".."))
+             (res/Err (cat label " path leaf must not be '.' or '..'"))
+             (res/Ok p)))))))
+
+  ;; Splits s[i..end) on '/' into non-empty path segments, skipping redundant '.' directory components.
+  (def- split-dir-segs ((s str) (i i64) (end i64) (acc StrList)) -> StrList
+    (if (fx>= i end)
+      (reverse acc)
+      (let* ((sl (bytes-find-byte-in s i end 47))
+             (next (if (fx< sl 0) end sl))
+             (seg (sub s i next))
+             (nacc (if (or (fx= next i) (equal seg ".")) acc (cons seg acc))))
+        (split-dir-segs s (if (fx< sl 0) end (fx+ sl 1)) end nacc))))
+
+  ;; Splits a validated output path into (is-abs, parent-dir-segments, leaf-name).
+  (def split-output-path ((p str)) -> (tuple bool StrList str)
+    (let* ((n (len p))
+           (is-abs (and (fx> n 0) (fx= (byte p 0) 47)))
+           (sl (last-slash p (fx- n 1))))
+      (if (fx< sl 0)
+        (vec nil nil p)
+        (vec is-abs (split-dir-segs p (if is-abs 1 0) sl nil) (sub p (fx+ sl 1) n)))))
+
+  ;; ---- Strict CLI Parser ----
+
+  ;; True when r is one of the valid Harmony reasoning levels.
+  (def- valid-reasoning? ((r str)) -> bool
+    (or (equal r "low") (equal r "medium") (equal r "high")))
+
+  ;; Validates every supplied positional path in order before checking --help or missing-arg errors.
+  (def- validate-pos-paths ((labels StrList) (pos StrList)) -> (? str)
+    (if (or (null labels) (null pos))
+      nil
+      (match (validate-path (car labels) (car pos))
+        ((res/Err e) e)
+        ((res/Ok _) (validate-pos-paths (cdr labels) (cdr pos))))))
+
+  ;; Finalizes encode arguments after flag scanning: validates extra args and provided paths before --help.
+  (def- finish-encode ((pos StrList) (harmony bool) (reasoning str) (wants-help bool)) -> Cli
+    (let ((cnt (length pos))
+          (path-err (validate-pos-paths (list "tokenizer" "input" "output") pos)))
+      (cond
+        ((fx> cnt 3) (Bad (cat "unexpected extra argument " (format-sexp (nth 3 pos)))))
+        ((not (null path-err)) (Bad path-err))
+        (wants-help (Help))
+        ((fx< cnt 3) (Bad "encode requires <tok.json> <in.txt> <out.txt>"))
+        (t (Encode (nth 0 pos) (nth 1 pos) (nth 2 pos) harmony reasoning)))))
+
+  ;; Scans encode options and positionals; invalid flags/values fail before --help.
+  (def- scan-encode ((args StrList) (pos StrList) (harmony bool) (seen-r bool) (reasoning str)
+                     (wants-help bool) (end-opts bool)) -> Cli
+    (if (null args)
+      (finish-encode (reverse pos) harmony reasoning wants-help)
+      (let ((arg (car args)) (rest (cdr args)))
+        (cond
+          (end-opts (scan-encode rest (cons arg pos) harmony seen-r reasoning wants-help t))
+          ((equal arg "--") (scan-encode rest pos harmony seen-r reasoning wants-help t))
+          ((or (equal arg "--help") (equal arg "-h"))
+           (scan-encode rest pos harmony seen-r reasoning t nil))
+          ((equal arg "--harmony")
+           (if harmony
+             (Bad "repeated option --harmony")
+             (scan-encode rest pos t seen-r reasoning wants-help nil)))
+          ((equal arg "--reasoning")
+           (cond
+             (seen-r (Bad "repeated option --reasoning"))
+             ((null rest) (Bad "missing value for --reasoning"))
+             ((not (valid-reasoning? (car rest)))
+              (Bad (cat "invalid --reasoning value " (format-sexp (car rest)) " (expected low|medium|high)")))
+             (t (scan-encode (cdr rest) pos harmony t (car rest) wants-help nil))))
+          ((string-eq-at arg 0 "--reasoning=")
+           (let ((val (sub arg 12 (len arg))))
+             (cond
+               (seen-r (Bad "repeated option --reasoning"))
+               ((not (valid-reasoning? val))
+                (Bad (cat "invalid --reasoning value " (format-sexp val) " (expected low|medium|high)")))
+               (t (scan-encode rest pos harmony t val wants-help nil)))))
+          ((and (fx> (len arg) 1) (fx= (byte arg 0) 45))
+           (Bad (cat "unknown option " (format-sexp arg))))
+          (t (scan-encode rest (cons arg pos) harmony seen-r reasoning wants-help nil))))))
+
+  ;; Finalizes decode arguments after flag scanning: validates extra args and provided paths before --help.
+  (def- finish-decode ((pos StrList) (wants-help bool)) -> Cli
+    (let ((cnt (length pos))
+          (path-err (validate-pos-paths (list "tokenizer" "ids") pos)))
+      (cond
+        ((fx> cnt 2) (Bad (cat "unexpected extra argument " (format-sexp (nth 2 pos)))))
+        ((not (null path-err)) (Bad path-err))
+        (wants-help (Help))
+        ((fx< cnt 2) (Bad "decode requires <tok.json> <ids.txt>"))
+        (t (Decode (nth 0 pos) (nth 1 pos))))))
+
+  ;; Scans decode options and positionals; invalid flags fail before --help.
+  (def- scan-decode ((args StrList) (pos StrList) (wants-help bool) (end-opts bool)) -> Cli
+    (if (null args)
+      (finish-decode (reverse pos) wants-help)
+      (let ((arg (car args)) (rest (cdr args)))
+        (cond
+          (end-opts (scan-decode rest (cons arg pos) wants-help t))
+          ((equal arg "--") (scan-decode rest pos wants-help t))
+          ((or (equal arg "--help") (equal arg "-h")) (scan-decode rest pos t nil))
+          ((and (fx> (len arg) 1) (fx= (byte arg 0) 45))
+           (Bad (cat "unknown option for decode " (format-sexp arg))))
+          (t (scan-decode rest (cons arg pos) wants-help nil))))))
+
+  ;; Scans top-level arguments when --help/-h appears before any subcommand.
+  (def- scan-top-help ((args StrList)) -> Cli
+    (if (null args)
+      (Help)
+      (let ((a (car args)))
+        (if (or (equal a "--help") (equal a "-h"))
+          (scan-top-help (cdr args))
+          (Bad (cat "unknown argument " (format-sexp a)))))))
+
+  ;; Parses argv after the program name; invalid flags/subcommands/values fail before --help.
+  (def parse-args ((args StrList)) -> Cli
+    (if (null args)
+      (Bad "missing mode (expected encode or decode)")
+      (let ((first (car args)) (rest (cdr args)))
+        (cond
+          ((or (equal first "--help") (equal first "-h")) (scan-top-help rest))
+          ((equal first "encode") (scan-encode rest nil nil nil "low" nil nil))
+          ((equal first "decode") (scan-decode rest nil nil nil))
+          ((and (fx> (len first) 0) (fx= (byte first 0) 45))
+           (Bad (cat "unknown option " (format-sexp first))))
+          (t (Bad (cat "unknown mode " (format-sexp first) " (expected encode or decode)")))))))
+
+  ;; ---- Strict /proc/self/limits and /proc/self/fdinfo/<fd> Parsers ----
+
+  ;; True for horizontal whitespace (ASCII space or tab).
+  (def- hspace? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Advances past ASCII spaces and tabs within s[i..end).
+  (def- skip-hspace ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (hspace? (byte s i))) (skip-hspace s (fx+ i 1) end) i))
+
+  ;; Advances past non-hspace bytes within s[i..end).
+  (def- skip-token ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (hspace? (byte s i)))) (skip-token s (fx+ i 1) end) i))
+
+  ;; Parses strict non-empty base-10 ASCII digits in s[i..end) as an exact arbitrary-precision int, or -1 on error.
+  (def- parse-dec-int-loop ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (parse-dec-int-loop s (fx+ i 1) end (+ (* acc 10) d))))))
+
+  ;; Parses a bounded unsigned decimal integer (1..max-digits ASCII digits) <= limit, or -1 on error.
+  (def- parse-dec-bounded ((s str) (i i64) (end i64) (max-digits i64) (limit int)) -> int
+    (let ((w (fx- end i)))
+      (if (or (fx<= w 0) (fx> w max-digits))
+        -1
+        (let ((v (parse-dec-int-loop s i end 0)))
+          (if (or (< v 0) (> v limit)) -1 v)))))
+
+  ;; Parses strict non-empty octal ASCII digits in s[i..end) up to 037777777777 (4294967295), or -1 on error.
+  (def- parse-oct-u32-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 7))
+          -1
+          (let ((next (fx+ (fx* acc 8) d)))
+            (if (fx> next 4294967295) -1 (parse-oct-u32-loop s (fx+ i 1) end next)))))))
+
+  ;; Parses a bounded unsigned octal u32 (1..32 octal digits, value <= 037777777777), or -1 on error.
+  (def- parse-oct-u32 ((s str) (i i64) (end i64)) -> i64
+    (let ((w (fx- end i)))
+      (if (or (fx<= w 0) (fx> w 32)) -1 (parse-oct-u32-loop s i end 0))))
+
+  ;; Parses one col-0 "Max file size" row in s[ls..le): returns Ok (-1 for unlimited, else 0..INT64_MAX) or Err.
+  (def- parse-fsize-row ((s str) (ls i64) (le i64)) -> (res/Result int str)
+    (let* ((after-lbl (fx+ ls 13))
+           (s0 (skip-hspace s after-lbl le)))
+      (if (or (fx<= s0 after-lbl) (fx>= s0 le))
+        (res/Err "limits: missing horizontal whitespace after Max file size")
+        (let* ((s1 (skip-token s s0 le))
+               (soft-tok (sub s s0 s1))
+               (soft-unlim (equal soft-tok "unlimited"))
+               (soft-val (if soft-unlim -1 (parse-dec-bounded s s0 s1 19 9223372036854775807)))
+               (h0 (skip-hspace s s1 le)))
+          (cond
+            ((and (not soft-unlim) (< soft-val 0))
+             (res/Err "limits: invalid or out-of-range soft RLIMIT_FSIZE"))
+            ((or (fx<= h0 s1) (fx>= h0 le))
+             (res/Err "limits: missing hard RLIMIT_FSIZE"))
+            (t
+             (let* ((h1 (skip-token s h0 le))
+                    (hard-tok (sub s h0 h1))
+                    (hard-unlim (equal hard-tok "unlimited"))
+                    (hard-val (if hard-unlim -1 (parse-dec-bounded s h0 h1 20 18446744073709551614)))
+                    (u0 (skip-hspace s h1 le)))
+               (cond
+                 ((and (not hard-unlim) (< hard-val 0))
+                  (res/Err "limits: invalid or out-of-range hard RLIMIT_FSIZE"))
+                 ((and soft-unlim (not hard-unlim))
+                  (res/Err "limits: unlimited soft limit with finite hard limit"))
+                 ((and (not soft-unlim) (not hard-unlim) (> soft-val hard-val))
+                  (res/Err "limits: soft limit exceeds hard limit"))
+                 ((or (fx<= u0 h1) (fx>= u0 le))
+                  (res/Err "limits: missing units column"))
+                 (t
+                  (let* ((u1 (skip-token s u0 le))
+                         (tail (skip-hspace s u1 le)))
+                    (cond
+                      ((not (and (fx= (fx- u1 u0) 5) (string-eq-at s u0 "bytes")))
+                       (res/Err "limits: expected exact 'bytes' units"))
+                      ((not (fx= tail le))
+                       (res/Err "limits: trailing garbage after 'bytes'"))
+                      (t (res/Ok soft-val)))))))))))))
+
+  ;; Single-pass line scanner over /proc/self/limits checking every line for duplicates and indented duplicates.
+  (def- scan-limits ((s str) (i i64) (n i64) (found bool) (soft int)) -> (res/Result int str)
+    (if (fx>= i n)
+      (if found (res/Ok soft) (res/Err "limits: missing Max file size row"))
+      (let ((nl (bytes-find-byte-in s i n 10)))
+        (if (fx< nl 0)
+          (res/Err "limits: unterminated final line")
+          (let ((ws (skip-hspace s i nl)))
+            (cond
+              ((and (fx> ws i) (fx<= (fx+ ws 13) nl) (string-eq-at s ws "Max file size"))
+               (res/Err "limits: indented Max file size row"))
+              ((and (fx<= (fx+ i 13) nl) (string-eq-at s i "Max file size"))
+               (if found
+                 (res/Err "limits: duplicate Max file size row")
+                 (match (parse-fsize-row s i nl)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok v) (scan-limits s (fx+ nl 1) n t v)))))
+              (t (scan-limits s (fx+ nl 1) n found soft))))))))
+
+  ;; Strictly parses /proc/self/limits and returns Ok (-1 for unlimited, else 0..INT64_MAX) or Err.
+  (def parse-fsize-limit ((limits str)) -> (res/Result int str)
+    (let ((n (len limits)))
+      (cond
+        ((fx= n 0) (res/Err "limits: empty file"))
+        ((fx>= (bytes-find-byte limits 0 13) 0) (res/Err "limits: CR byte rejected"))
+        ((not (fx= (byte limits (fx- n 1)) 10)) (res/Err "limits: missing trailing newline"))
+        (t (scan-limits limits 0 n nil -1)))))
+
+  ;; Single-pass scanner over /proc/self/fdinfo/<fd> enforcing exact-once pos:\t<dec> and flags:\t<oct>.
+  (def- scan-fdinfo ((s str) (i i64) (n i64) (seen-pos bool) (pos int)
+                     (seen-flags bool) (flags i64)) -> (res/Result (pair int bool) str)
+    (if (fx>= i n)
+      (if (and seen-pos seen-flags)
+        (res/Ok (cons pos (not (fx= (fxand flags 1024) 0))))
+        (res/Err "fdinfo: missing pos or flags record"))
+      (let ((nl (bytes-find-byte-in s i n 10)))
+        (if (fx< nl 0)
+          (res/Err "fdinfo: unterminated final line")
+          (let ((ws (skip-hspace s i nl)))
+            (cond
+              ((and (fx> ws i)
+                    (or (and (fx<= (fx+ ws 4) nl) (string-eq-at s ws "pos:"))
+                        (and (fx<= (fx+ ws 6) nl) (string-eq-at s ws "flags:"))))
+               (res/Err "fdinfo: indented pos or flags record"))
+              ((and (fx<= (fx+ i 4) nl) (string-eq-at s i "pos:"))
+               (cond
+                 (seen-pos (res/Err "fdinfo: duplicate pos record"))
+                 ((or (fx>= (fx+ i 4) nl) (not (fx= (byte s (fx+ i 4)) 9)))
+                  (res/Err "fdinfo: malformed pos delimiter (expected tab)"))
+                 (t
+                  (let ((v (parse-dec-bounded s (fx+ i 5) nl 19 9223372036854775807)))
+                    (if (< v 0)
+                      (res/Err "fdinfo: invalid pos value")
+                      (scan-fdinfo s (fx+ nl 1) n t v seen-flags flags))))))
+              ((and (fx<= (fx+ i 6) nl) (string-eq-at s i "flags:"))
+               (cond
+                 (seen-flags (res/Err "fdinfo: duplicate flags record"))
+                 ((or (fx>= (fx+ i 6) nl) (not (fx= (byte s (fx+ i 6)) 9)))
+                  (res/Err "fdinfo: malformed flags delimiter (expected tab)"))
+                 (t
+                  (let ((v (parse-oct-u32 s (fx+ i 7) nl)))
+                    (if (fx< v 0)
+                      (res/Err "fdinfo: invalid flags value")
+                      (scan-fdinfo s (fx+ nl 1) n seen-pos pos t v))))))
+              (t (scan-fdinfo s (fx+ nl 1) n seen-pos pos seen-flags flags))))))))
+
+  ;; Strictly parses /proc/self/fdinfo/<fd> in one pass, returning Ok (pos . is-append) or Err.
+  (def parse-fdinfo ((info str)) -> (res/Result (pair int bool) str)
+    (let ((n (len info)))
+      (cond
+        ((fx= n 0) (res/Err "fdinfo: empty file"))
+        ((fx>= (bytes-find-byte info 0 13) 0) (res/Err "fdinfo: CR byte rejected"))
+        ((not (fx= (byte info (fx- n 1)) 10)) (res/Err "fdinfo: missing trailing newline"))
+        (t (scan-fdinfo info 0 n nil 0 nil 0)))))
+
+  ;; True when /proc/self/limits admits a brand-new file of size bytes starting at offset 0.
+  (def limit-admits ((limits str) (size int)) -> bool
+    (and (>= size 0)
+         (match (parse-fsize-limit limits)
+           ((res/Err _e) nil)
+           ((res/Ok soft) (or (< soft 0) (<= size soft))))))
+
+  ;; True when /proc/self/limits + /proc/self/fdinfo/<fd> admit writing count bytes to an open file of file-size bytes.
+  (def output-admits ((limits str) (info str) (file-size int) (count int)) -> bool
+    (and (>= file-size 0)
+         (>= count 0)
+         (match (parse-fsize-limit limits)
+           ((res/Err _e) nil)
+           ((res/Ok soft)
+            (match (parse-fdinfo info)
+              ((res/Err _e) nil)
+              ((res/Ok pf)
+               (or (< soft 0)
+                   (= count 0)
+                   (<= (+ (if (cdr pf) file-size (car pf)) count) soft))))))))
+
+  ;; ---- GPT-2 / OpenAI Byte <-> Unicode Bijection ----
+
+  ;; True when byte b maps to itself in the GPT-2 byte-level BPE Unicode alphabet.
+  (def- identity-byte? ((b i64)) -> bool
+    (or (and (fx>= b 33) (fx<= b 126)) (and (fx>= b 161) (fx<= b 172)) (and (fx>= b 174) (fx<= b 255))))
+
+  ;; Maps a single raw byte (0..255) to its bijective GPT-2 Unicode code point, or -1 if out of range.
+  (def bytes-to-unicode-cp ((b i64)) -> i64
+    (cond
+      ((or (fx< b 0) (fx> b 255)) -1)
+      ((identity-byte? b) b)
+      ((fx<= b 32) (fx+ b 256))
+      ((fx<= b 160) (fx+ b 162))
+      (t 323)))
+
+  ;; Inverts bytes-to-unicode-cp, returning 0..255 or -1 for any scalar outside the 256-char alphabet.
+  (def unicode-cp-to-byte ((cp i64)) -> i64
+    (cond
+      ((identity-byte? cp) cp)
+      ((and (fx>= cp 256) (fx<= cp 288)) (fx- cp 256))
+      ((and (fx>= cp 289) (fx<= cp 322)) (fx- cp 162))
+      ((fx= cp 323) 173)
+      (t -1)))
+
+  ;; Encodes arbitrary bytes into GPT-2's bijective Unicode alphabet.
+  (def bytes-to-gpt2-unicode ((s str)) -> (res/Result str str)
+    (pre/bytes-to-gpt2-unicode s))
+
+  ;; Decodes a GPT-2 Unicode alphabet string back to raw bytes, failing on any foreign scalar or invalid UTF-8.
+  (def gpt2-unicode-to-bytes ((s str)) -> (res/Result str str)
+    (pre/gpt2-unicode-to-bytes s))
+
+  ;; ---- Tokenizer Data Structure & HuggingFace tokenizer.json Loader ----
+
+  ;; Compiled Harmony BPE tokenizer tables:
+  ;;   sym-to-vid    : dense symbol ID (0..255 = single bytes, 256..S-1 = merged symbols) -> vocab token ID or -1
+  ;;   rules         : (sym_a << 24) | sym_b -> (rank << 24) | sym_ab
+  ;;   special-count : number of special tokens (> 0 enables reverse Aho-Corasick scan)
+  ;;   special-mach  : reverse Aho-Corasick automaton mapping longest literal special -> dense special index
+  ;;   special-ids   : dense special index -> 64-bit special token ID
+  ;;   inv-vocab     : token ID -> raw decoded bytes for valid GPT-2 alphabet vocab entries
+  ;;   inv-vocab-bad : token ID -> t for vocab entries containing characters outside the GPT-2 byte alphabet
+  ;;   inv-special   : token ID -> verbatim literal string for special tokens (takes precedence over inv-vocab)
+  (struct Tokenizer
+    (sym-to-vid i64-vec)
+    (rules (map i64 i64))
+    (special-count i64)
+    (special-mach spec/Machine)
+    (special-ids i64-vec)
+    (inv-vocab (map i64 str))
+    (inv-vocab-bad (map i64 bool))
+    (inv-special (map i64 str)))
+
+  ;; Builds initial symbol interning map for the 256 raw single-byte symbols (0..255).
+  (def- init-byte-syms ((b i64) (m (map str i64))) -> (map str i64)
+    (if (fx>= b 256)
+      m
+      (init-byte-syms (fx+ b 1) (put m (bytes-byte b) b))))
+
+  ;; ---- JSON File-Order Key Scanner (Preserves Python Insertion Order on Duplicate Vocab IDs) ----
+
+  ;; Advances past RFC 8259 JSON whitespace (space, tab, LF, CR) in s[i..n).
+  (def- skip-json-ws ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      n
+      (let ((b (byte s i)))
+        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          (skip-json-ws s (fx+ i 1) n)
+          i))))
+
+  ;; Scans from just after an opening '"' to the index immediately past its closing '"', or -1 if invalid.
+  (def- scan-json-str-end ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (fx+ i 1))
+          ((fx= b 92) (if (fx< (fx+ i 1) n) (scan-json-str-end s (fx+ i 2) n) -1))
+          (t (scan-json-str-end s (fx+ i 1) n))))))
+
+  ;; Decodes a validated JSON string literal s[i..j) (including quotes), slicing directly when unescaped.
+  (def- decode-json-key ((s str) (i i64) (j i64)) -> (res/Result str str)
+    (if (fx< (bytes-find-byte-in s (fx+ i 1) (fx- j 1) 92) 0)
+      (res/Ok (sub s (fx+ i 1) (fx- j 1)))
+      (let ((dec (sj/decode (sub s i j))))
+        (if (and (eq (car dec) 'ok) (stringp (cdr dec)))
+          (res/Ok (narrow (cdr dec)))
+          (res/Err "tokenizer.json: malformed escaped object key")))))
+
+  ;; Skips a balanced JSON object or array using a depth counter (O(1) stack).
+  (def- skip-json-compound ((s str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx= depth 0) i)
+      ((or (fx< i 0) (fx>= i n)) -1)
+      (t
+       (let ((b (byte s i)))
+         (cond
+           ((fx= b 34) (skip-json-compound s (scan-json-str-end s (fx+ i 1) n) n depth))
+           ((or (fx= b 123) (fx= b 91)) (skip-json-compound s (fx+ i 1) n (fx+ depth 1)))
+           ((or (fx= b 125) (fx= b 93)) (skip-json-compound s (fx+ i 1) n (fx- depth 1)))
+           (t (skip-json-compound s (fx+ i 1) n depth)))))))
+
+  ;; Skips a JSON primitive token (number, true, false, null) up to its delimiter.
+  (def- skip-json-prim ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      i
+      (let ((b (byte s i)))
+        (if (or (fx= b 44) (fx= b 93) (fx= b 125) (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13))
+          i
+          (skip-json-prim s (fx+ i 1) n)))))
+
+  ;; Advances past one validated JSON value starting at s[i..n), or returns -1 on error.
+  (def- skip-json-val ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 34) (scan-json-str-end s (fx+ i 1) n))
+          ((or (fx= b 123) (fx= b 91)) (skip-json-compound s (fx+ i 1) n 1))
+          (t (skip-json-prim s i n))))))
+
+  ;; Locates the value start index of field target inside a JSON object, or -1 if absent.
+  (def- find-obj-field-loop ((s str) (i i64) (n i64) (target str)) -> i64
+    (let ((j (skip-json-ws s i n)))
+      (cond
+        ((or (fx>= j n) (fx= (byte s j) 125)) -1)
+        ((not (fx= (byte s j) 34)) -1)
+        (t
+         (let ((ke (scan-json-str-end s (fx+ j 1) n)))
+           (if (fx< ke 0)
+             -1
+             (let ((col (skip-json-ws s ke n)))
+               (if (or (fx>= col n) (not (fx= (byte s col) 58)))
+                 -1
+                 (let ((vi (skip-json-ws s (fx+ col 1) n)))
+                   (match (decode-json-key s j ke)
+                     ((res/Err _e) -1)
+                     ((res/Ok k)
+                      (if (equal k target)
+                        vi
+                        (let ((ve (skip-json-val s vi n)))
+                          (if (fx< ve 0)
+                            -1
+                            (let ((nx (skip-json-ws s ve n)))
+                              (if (and (fx< nx n) (fx= (byte s nx) 44))
+                                (find-obj-field-loop s (fx+ nx 1) n target)
+                                -1))))))))))))))))
+
+  ;; Collects all keys of a validated JSON object in exact file insertion order.
+  (def- collect-obj-keys-loop ((s str) (i i64) (n i64) (acc StrList)) -> (res/Result StrList str)
+    (let ((j (skip-json-ws s i n)))
+      (cond
+        ((fx>= j n) (res/Err "tokenizer.json: unterminated model.vocab object"))
+        ((fx= (byte s j) 125) (res/Ok (reverse acc)))
+        ((not (fx= (byte s j) 34)) (res/Err "tokenizer.json: expected string key in model.vocab"))
+        (t
+         (let ((ke (scan-json-str-end s (fx+ j 1) n)))
+           (if (fx< ke 0)
+             (res/Err "tokenizer.json: unterminated key in model.vocab")
+             (let ((col (skip-json-ws s ke n)))
+               (if (or (fx>= col n) (not (fx= (byte s col) 58)))
+                 (res/Err "tokenizer.json: missing ':' in model.vocab")
+                 (let* ((vi (skip-json-ws s (fx+ col 1) n))
+                        (ve (skip-json-val s vi n)))
+                   (if (fx< ve 0)
+                     (res/Err "tokenizer.json: malformed value in model.vocab")
+                     (match (decode-json-key s j ke)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok k)
+                        (let ((nx (skip-json-ws s ve n)))
+                          (cond
+                            ((fx>= nx n) (res/Err "tokenizer.json: unterminated model.vocab object"))
+                            ((fx= (byte s nx) 44) (collect-obj-keys-loop s (fx+ nx 1) n (cons k acc)))
+                            ((fx= (byte s nx) 125) (res/Ok (reverse (cons k acc))))
+                            (t (res/Err "tokenizer.json: unexpected token in model.vocab"))))))))))))))))
+
+  ;; Extracts model.vocab keys in exact JSON file insertion order from validated tokenizer.json text.
+  (def- extract-vocab-keys ((raw str)) -> (res/Result StrList str)
+    (let* ((n (len raw))
+           (r0 (skip-json-ws raw 0 n)))
+      (if (or (fx>= r0 n) (not (fx= (byte raw r0) 123)))
+        (res/Err "tokenizer.json: root must be a JSON object")
+        (let ((m0 (find-obj-field-loop raw (fx+ r0 1) n "model")))
+          (if (or (fx< m0 0) (fx>= m0 n) (not (fx= (byte raw m0) 123)))
+            (res/Err "tokenizer.json: missing model object")
+            (let ((v0 (find-obj-field-loop raw (fx+ m0 1) n "vocab")))
+              (if (or (fx< v0 0) (fx>= v0 n) (not (fx= (byte raw v0) 123)))
+                (res/Err "tokenizer.json: missing model.vocab object")
+                (collect-obj-keys-loop raw (fx+ v0 1) n nil))))))))
+
+  ;; Builds the reverse map for valid/invalid vocab entries in file insertion order (last entry wins on duplicate IDs).
+  (def- (parse-vocab-loop jv) ((vm (map str jv)) (ks StrList) (inv (!map i64 str))
+                               (bad (!map i64 bool)) (b2id (!map str i64)))
+    -> (res/Result (tuple (map i64 str) (map i64 bool) (map str i64)) str)
+    (if (null ks)
+      (res/Ok (vec inv bad b2id))
+      (let* ((k (car ks))
+             (rv (get vm k)))
+        (cond
+          ((fx= (len k) 0) (res/Err "tokenizer.json: empty key in model.vocab"))
+          ((not (fixnump rv)) (res/Err "tokenizer.json: non-integer ID in model.vocab"))
+          (t
+           (let (((id i64) (narrow rv)))
+             (if (fx< id 0)
+               (res/Err "tokenizer.json: negative ID in model.vocab")
+               (match (pre/gpt2-unicode-to-bytes k)
+                 ((res/Ok raw)
+                  (parse-vocab-loop vm (cdr ks) (put inv id raw) (put bad id nil) (put b2id raw id)))
+                 ((res/Err _e)
+                  (parse-vocab-loop vm (cdr ks) inv (put bad id t) b2id))))))))))
+
+  ;; Extracts (left, right) merge strings from either "a b" string form or ["a", "b"] array form.
+  (def- (extract-merge-pair jv) ((entry jv)) -> (res/Result (pair str str) str)
+    (cond
+      ((stringp entry)
+       (let* (((s str) (narrow entry))
+              (n (len s))
+              (sp (bytes-find-byte-in s 0 n 32)))
+         (if (or (fx<= sp 0) (fx>= (fx+ sp 1) n))
+           (res/Err "tokenizer.json: malformed string merge entry")
+           (res/Ok (cons (sub s 0 sp) (sub s (fx+ sp 1) n))))))
+      ((vecp entry)
+       (let (((v (vec jv)) (narrow entry)))
+         (if (not (fx= (len v) 2))
+           (res/Err "tokenizer.json: array merge entry must have length 2")
+           (let ((a (at v 0)) (b (at v 1)))
+             (if (and (stringp a) (stringp b))
+               (let (((sa str) (narrow a)) ((sb str) (narrow b)))
+                 (if (or (fx= (len sa) 0) (fx= (len sb) 0))
+                   (res/Err "tokenizer.json: empty token in array merge entry")
+                   (res/Ok (cons sa sb))))
+               (res/Err "tokenizer.json: array merge elements must be strings"))))))
+      (t (res/Err "tokenizer.json: merge entry must be string or 2-string array"))))
+
+  ;; Interns raw byte string s into syms, returning (sym-id, updated-syms, next-sym).
+  (def- intern-sym ((s str) (syms (map str i64)) (nxt i64)) -> (values i64 (map str i64) i64)
+    (let ((hit (get-or syms s -1)))
+      (if (fx>= hit 0)
+        (values hit syms nxt)
+        (values nxt (put syms s nxt) (fx+ nxt 1)))))
+
+  ;; Parses model.merges into compact pair-rank rules and dense symbol IDs.
+  (def- (parse-merges-loop jv) ((ms (vec jv)) (i i64) (n i64) (syms (map str i64)) (nxt i64)
+                                (rules (!map i64 i64)))
+    -> (res/Result (tuple (map str i64) i64 (map i64 i64)) str)
+    (cond
+      ((fx>= i n) (res/Ok (vec syms nxt rules)))
+      ((fx>= i 16777216) (res/Err "tokenizer.json: merge count exceeds limit"))
+      (t
+       (match (extract-merge-pair (at ms i))
+         ((res/Err e) (res/Err e))
+         ((res/Ok ab)
+          (match (pre/gpt2-unicode-to-bytes (car ab))
+            ((res/Err _e) (res/Err "tokenizer.json: merge left token outside GPT-2 byte alphabet"))
+            ((res/Ok ra)
+             (match (pre/gpt2-unicode-to-bytes (cdr ab))
+               ((res/Err _e) (res/Err "tokenizer.json: merge right token outside GPT-2 byte alphabet"))
+               ((res/Ok rb)
+                (bind ((sa i64) (s1 (map str i64)) (n1 i64)) (intern-sym ra syms nxt)
+                  (bind ((sb i64) (s2 (map str i64)) (n2 i64)) (intern-sym rb s1 n1)
+                    (bind ((sab i64) (s3 (map str i64)) (n3 i64)) (intern-sym (cat ra rb) s2 n2)
+                      (if (fx>= n3 16777216)
+                        (res/Err "tokenizer.json: symbol count exceeds limit")
+                        (let ((pk (fxor (fxshl sa 24) sb))
+                              (rv (fxor (fxshl i 24) sab)))
+                          (parse-merges-loop ms (fx+ i 1) n s3 n3 (put rules pk rv))))))))))))))))
+
+  ;; Populates sym-to-vid[sym_id] = vocab_id for every interned byte-sequence symbol present in model.vocab.
+  (def- fill-sym-vids ((ks StrList) (syms (map str i64)) (b2id (map str i64)) (dst !i64-vec)) -> i64-vec
+    (if (null ks)
+      dst
+      (let* ((k (car ks))
+             (sid (get-or syms k -1))
+             (vid (get-or b2id k -1)))
+        (fill-sym-vids (cdr ks) syms b2id
+          (if (and (fx>= sid 0) (fx>= vid 0)) (i64-vec-set dst sid vid) dst)))))
+
+  ;; Parses added_tokens into (content -> latest id) and unique keys in exact first-insertion order (matching Python dict).
+  (def- (parse-added-loop jv) ((rows (vec jv)) (i i64) (n i64) (sp (!map str i64)) (order StrList))
+    -> (res/Result (pair (map str i64) StrList) str)
+    (if (fx>= i n)
+      (res/Ok (cons sp (reverse order)))
+      (let ((raw (at rows i)))
+        (if (not (mapp raw))
+          (res/Err "tokenizer.json: added_tokens entry must be an object")
+          (let* (((obj (map str jv)) (narrow raw))
+                 (content (get obj "content"))
+                 (id-raw (get obj "id")))
+            (cond
+              ((not (stringp content)) (res/Err "tokenizer.json: added_tokens entry missing string content"))
+              ((not (fixnump id-raw)) (res/Err "tokenizer.json: added_tokens entry missing integer id"))
+              (t
+               (let (((cs str) (narrow content)) ((cid i64) (narrow id-raw)))
+                 (cond
+                   ((or (fx= (len cs) 0) (fx> (len cs) 2047))
+                    (res/Err "tokenizer.json: added_tokens content length must be 1..2047"))
+                   ((fx< cid 0) (res/Err "tokenizer.json: added_tokens id must be non-negative"))
+                   (t
+                    (let ((norder (if (has sp cs) order (cons cs order))))
+                      (parse-added-loop rows (fx+ i 1) n (put sp cs cid) norder))))))))))))
+
+  ;; Builds dense special index bindings, reverse inv-special map, and special-ids table in file insertion order.
+  (def- build-special-tables ((ks StrList) (sp (map str i64)) (idx i64)
+                              (pairs (list (pair str i64))) (inv (!map i64 str)) (ids !i64-vec))
+    -> (tuple (list (pair str i64)) (map i64 str) i64-vec)
+    (if (null ks)
+      (vec pairs inv ids)
+      (let* ((k (car ks))
+             (cid (get-or sp k 0)))
+        (build-special-tables (cdr ks) sp (fx+ idx 1)
+          (cons (cons k idx) pairs)
+          (put inv cid k)
+          (i64-vec-set ids idx cid)))))
+
+  ;; Validates parsed root JSON object and constructs the compiled Harmony Tokenizer in exact file order.
+  (def- (build-tokenizer-from-root jv) ((raw str) (root (map str jv))) -> (res/Result Tokenizer str)
+    (let ((model-raw (get root "model"))
+          (added-raw (get root "added_tokens")))
+      (cond
+        ((not (mapp model-raw)) (res/Err "tokenizer.json: missing model object"))
+        ((not (vecp added-raw)) (res/Err "tokenizer.json: missing added_tokens array"))
+        (t
+         (let* (((model (map str jv)) (narrow model-raw))
+                (vocab-raw (get model "vocab"))
+                (merges-raw (get model "merges")))
+           (cond
+             ((not (mapp vocab-raw)) (res/Err "tokenizer.json: missing model.vocab object"))
+             ((not (vecp merges-raw)) (res/Err "tokenizer.json: missing model.merges array"))
+             (t
+              (let (((vm (map str jv)) (narrow vocab-raw))
+                    ((ms (vec jv)) (narrow merges-raw))
+                    ((ar (vec jv)) (narrow added-raw)))
+                (match (extract-vocab-keys raw)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok vkeys)
+                   (if (not (fx= (length vkeys) (map-len vm)))
+                     (res/Err "tokenizer.json: model.vocab key count mismatch")
+                     (match (parse-vocab-loop vm vkeys (map) (map) (map))
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok vres)
+                        (let ((inv-v (at vres 0)) (bad-v (at vres 1)) (b2id (at vres 2)))
+                          (match (parse-merges-loop ms 0 (len ms) (init-byte-syms 0 (map)) 256 (map))
+                            ((res/Err e) (res/Err e))
+                            ((res/Ok mres)
+                             (let ((syms (at mres 0)) (nsyms (at mres 1)) (rules (at mres 2)))
+                               (match (parse-added-loop ar 0 (len ar) (map) nil)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok sp-res)
+                                  (let* ((sp-map (car sp-res))
+                                         (skeys (cdr sp-res))
+                                         (scnt (length skeys)))
+                                    (if (fx>= scnt 1048576)
+                                      (res/Err "tokenizer.json: added_tokens count exceeds limit")
+                                      (let* ((st (build-special-tables skeys sp-map 0 nil (map) (i64-vec-make scnt 0)))
+                                             (mach (spec/build (at st 0)))
+                                             (s2v (fill-sym-vids (map-keys syms) syms b2id (i64-vec-make nsyms -1))))
+                                        (res/Ok (make-tokenizer s2v rules scnt mach (at st 2) inv-v bad-v (at st 1)))))))))))))))))))))))))
+
+  ;; Strictly parses a HuggingFace tokenizer.json string and builds the Harmony BPE Tokenizer.
+  (def load-tokenizer ((raw str)) -> (res/Result Tokenizer str)
+    (let ((n (len raw)))
+      (if (fx< (u/valid-to raw 0 n) n)
+        (res/Err "tokenizer.json: invalid UTF-8")
+        (let ((dec (sj/decode raw)))
+          (if (not (eq (car dec) 'ok))
+            (res/Err (cat "tokenizer.json: " (str (cdr dec))))
+            (let ((root (cdr dec)))
+              (if (not (mapp root))
+                (res/Err "tokenizer.json: root must be a JSON object")
+                (build-tokenizer-from-root raw (narrow root)))))))))
+
+  ;; ---- Pre-tokenizer & Harmony Chat Formatting ----
+
+  ;; Splits s into Harmony (o200k_base) pre-token byte spans in strictly linear O(N) time.
+  (def pretokenize-harmony ((s str)) -> (list (pair i64 i64))
+    (pre/pretokenize (pre/O200k) s))
+
+  ;; Formats a user prompt in the exact OpenAI Harmony chat template (date 2026-12-05).
+  (def format-harmony ((user-prompt str) (reasoning str)) -> str
+    (cat "<|start|>system<|message|>"
+         "You are ChatGPT, a large language model trained by OpenAI.\n"
+         "Knowledge cutoff: 2024-06\n"
+         "Current date: 2026-12-05\n\n"
+         "Reasoning: " reasoning "\n\n"
+         "# Valid channels: analysis, commentary, final. Channel must be included for every message."
+         "<|end|>"
+         "<|start|>user<|message|>" user-prompt "<|end|>"
+         "<|start|>assistant"))
+
+  ;; Replaces every literal two-byte sequence \n (0x5C 0x6E) with a newline byte (0x0A), matching Python str.replace.
+  (def- unescape-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (if (and (fx= b 92) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 110))
+          (unescape-loop s (fx+ i 2) n (strbuf-push-byte! out 10))
+          (unescape-loop s (fx+ i 1) n (strbuf-push-byte! out b))))))
+
+  ;; Expands \n escapes in a prompt line.
+  (def unescape-newlines ((s str)) -> str
+    (if (fx< (bytes-find-byte s 0 92) 0)
+      s
+      (unescape-loop s 0 (len s) (strbuf-new (len s)))))
+
+  ;; ---- O(N log N) BPE Merge Engine with Same-Rank Batch Draining ----
+
+  ;; Restores min-heap property upward from 1-based slot i.
+  (def- heap-sift-up ((h !i64-vec) (i i64) (key i64)) -> !i64-vec
+    (if (fx= i 1)
+      (i64-vec-set h 1 key)
+      (let* ((p (fxshr i 1)) (v (i64-vec-ref h p)))
+        (if (fx<= v key)
+          (i64-vec-set h i key)
+          (heap-sift-up (i64-vec-set h i v) p key)))))
+
+  ;; Restores min-heap property downward from 1-based slot i across live size n.
+  (def- heap-sift-down ((h !i64-vec) (i i64) (n i64) (key i64)) -> !i64-vec
+    (let* ((a (fxshl i 1)) (b (fx+ a 1)))
+      (if (fx> a n)
+        (i64-vec-set h i key)
+        (let* ((x (i64-vec-ref h a))
+               (y (if (fx<= b n) (i64-vec-ref h b) x))
+               (j (if (fx< y x) b a))
+               (v (if (fx< y x) y x)))
+          (if (fx>= v key)
+            (i64-vec-set h i key)
+            (heap-sift-down (i64-vec-set h i v) j n key))))))
+
+  ;; Pushes packed (rank << 26) | pos into the min-heap when rank >= 0.
+  (def- heap-push ((h !i64-vec) (rank i64) (pos i64)) -> !i64-vec
+    (if (fx< rank 0)
+      h
+      (let* ((next (fx+ (i64-vec-ref h 0) 1))
+             ((h1 !i64-vec) (i64-vec-set h 0 next)))
+        (heap-sift-up h1 next (fxor (fxshl rank 26) pos)))))
+
+  ;; Initializes doubly-linked list nodes[3*i .. 3*i+2] = (prev, next, byte) for s[off..off+n).
+  (def- init-nodes ((s str) (off i64) (n i64) (i i64) (nodes !i32-vec)) -> !i32-vec
+    (if (fx>= i n)
+      nodes
+      (let* ((lane (fx* i 3))
+             (j (fx+ i 1))
+             ((a !i32-vec) (i32-vec-set nodes lane (fx- i 1)))
+             ((b !i32-vec) (i32-vec-set a (fx+ lane 1) (if (fx= j n) -1 j)))
+             ((c !i32-vec) (i32-vec-set b (fx+ lane 2) (byte s (fx+ off i)))))
+        (init-nodes s off n j c))))
+
+  ;; Seeds initial adjacent byte pairs from s[off..off+n) that exist in rules.
+  (def- seed-heap ((rules (map i64 i64)) (s str) (off i64) (n i64) (i i64) (h !i64-vec)) -> !i64-vec
+    (if (fx>= (fx+ i 1) n)
+      h
+      (let* ((a (byte s (fx+ off i)))
+             (b (byte s (fx+ off (fx+ i 1))))
+             (rv (get-or rules (fxor (fxshl a 24) b) -1)))
+        (seed-heap rules s off n (fx+ i 1) (if (fx< rv 0) h (heap-push h (fxshr rv 24) i))))))
+
+  ;; Looks up the merge rank of live adjacent pair (p, next[p]), or -1 if unmergeable.
+  (def- pair-rank ((rules (map i64 i64)) (nodes &i32-vec) (p i64)) -> i64
+    (if (fx< p 0)
+      -1
+      (let* ((lp (fx* p 3)) (nxt (i32-vec-ref nodes (fx+ lp 1))))
+        (if (fx< nxt 0)
+          -1
+          (let* ((sa (i32-vec-ref nodes (fx+ lp 2)))
+                 (sb (i32-vec-ref nodes (fx+ (fx* nxt 3) 2)))
+                 (rv (get-or rules (fxor (fxshl sa 24) sb) -1)))
+            (if (fx< rv 0) -1 (fxshr rv 24)))))))
+
+  ;; Splices nxt out of the doubly-linked list into left node p with merged symbol ms.
+  (def- splice-node ((nodes !i32-vec) (p i64) (nxt i64) (ms i64)) -> !i32-vec
+    (let* ((lp (fx* p 3))
+           (ln (fx* nxt 3))
+           (after (i32-vec-ref nodes (fx+ ln 1)))
+           ((a !i32-vec) (i32-vec-set nodes (fx+ lp 1) after))
+           ((b !i32-vec) (i32-vec-set a (fx+ lp 2) ms))
+           ((c !i32-vec) (i32-vec-set b (fx+ ln 1) -2)))
+      (if (fx< after 0) c (i32-vec-set c (fx* after 3) p))))
+
+  ;; Enqueues newly formed neighbor pairs for every merged node in touched (stored in descending pos order).
+  (def- reseed-touched ((rules (map i64 i64)) (nodes &i32-vec) (touched (list i64)) (h !i64-vec)) -> !i64-vec
+    (if (null touched)
+      h
+      (let* ((p (car touched))
+             (rest (cdr touched))
+             (prev (i32-vec-ref nodes (fx* p 3)))
+             (skip-prev (and (not (null rest)) (fx= prev (car rest))))
+             ((h1 !i64-vec) (if skip-prev h (heap-push h (pair-rank rules nodes prev) prev)))
+             ((h2 !i64-vec) (heap-push h1 (pair-rank rules nodes p) p)))
+        (reseed-touched rules nodes rest h2))))
+
+  ;; Main O(N log N) BPE merge loop draining one rank batch per iteration for exact Python parity.
+  ;; When best-rank < 0, starts the next rank batch from heap root; otherwise drains all entries of best-rank
+  ;; in ascending pos order, then reseeds touched neighbors and repeats.
+  (def- bpe-merge-loop ((rules (map i64 i64)) (best-rank i64) (touched (list i64))
+                        (nodes !i32-vec) (h !i64-vec)) -> i32-vec
+    (let ((sz (i64-vec-ref h 0)))
+      (cond
+        ((fx< best-rank 0)
+         (if (fx= sz 0)
+           nodes
+           (bpe-merge-loop rules (fxshr (i64-vec-ref h 1) 26) nil nodes h)))
+        ((or (fx= sz 0) (not (fx= (fxshr (i64-vec-ref h 1) 26) best-rank)))
+         (let (((h1 !i64-vec) (reseed-touched rules nodes touched h)))
+           (bpe-merge-loop rules -1 nil nodes h1)))
+        (t
+         (let* ((key (i64-vec-ref h 1))
+                (p (fxand key 67108863))
+                (left (fx- sz 1))
+                (last (i64-vec-ref h sz))
+                ((h1 !i64-vec) (if (fx= left 0) h (heap-sift-down h 1 left last)))
+                ((h2 !i64-vec) (i64-vec-set h1 0 left))
+                (lp (fx* p 3))
+                (nxt (i32-vec-ref nodes (fx+ lp 1))))
+           (if (fx< nxt 0)
+             (bpe-merge-loop rules best-rank touched nodes h2)
+             (let* ((sa (i32-vec-ref nodes (fx+ lp 2)))
+                    (sb (i32-vec-ref nodes (fx+ (fx* nxt 3) 2)))
+                    (rv (get-or rules (fxor (fxshl sa 24) sb) -1)))
+               (if (and (fx>= rv 0) (fx= (fxshr rv 24) best-rank))
+                 (bpe-merge-loop rules best-rank (cons p touched)
+                   (splice-node nodes p nxt (fxand rv 16777215)) h2)
+                 (bpe-merge-loop rules best-rank touched nodes h2)))))))))
+
+  ;; Walks surviving linked-list nodes and packs 64-bit vocab IDs into an 8-byte-per-ID string buffer.
+  (def- emit-merged-ids ((s2v i64-vec) (nodes i32-vec) (p i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx< p 0)
+      (res/Ok (strbuf-to-str out))
+      (let* ((lp (fx* p 3))
+             (sid (i32-vec-ref nodes (fx+ lp 2)))
+             (vid (i64-vec-ref s2v sid)))
+        (if (fx< vid 0)
+          (res/Err "gpt_oss_tokenize: merged token missing from vocabulary")
+          (emit-merged-ids s2v nodes (i32-vec-ref nodes (fx+ lp 1)) (strbuf-push-u64! out vid))))))
+
+  ;; Encodes one pre-token byte slice s[off..end) into packed 8-byte little-endian i64 token IDs.
+  (def- bpe-piece-packed ((tok Tokenizer) (s str) (off i64) (end i64)) -> (res/Result str str)
+    (let ((n (fx- end off)))
+      (cond
+        ((fx<= n 0) (res/Ok ""))
+        ((fx= n 1)
+         (let ((vid (i64-vec-ref (tokenizer-sym-to-vid tok) (byte s off))))
+           (if (fx< vid 0)
+             (res/Err "gpt_oss_tokenize: single-byte token missing from vocabulary")
+             (res/Ok (bytes-u64 vid)))))
+        (t
+         (let* ((rules (tokenizer-rules tok))
+                ((nodes !i32-vec) (init-nodes s off n 0 (i32-vec-make (fx* 3 n) -1)))
+                ((heap !i64-vec) (seed-heap rules s off n 0 (i64-vec-make (fx+ (fx* 3 n) 2) 0)))
+                (done (bpe-merge-loop rules -1 nil nodes heap)))
+           (emit-merged-ids (tokenizer-sym-to-vid tok) done 0 (strbuf-new (if (fx< n 64) (fx* 8 n) 256))))))))
+
+  ;; Appends packed 8-byte little-endian i64 IDs from packed[i..n) into reversed list acc.
+  (def- unpack-ids-rev ((packed str) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n)
+      acc
+      (unpack-ids-rev packed (fx+ i 8) n (cons (bytes-i64-at packed i) acc))))
+
+  ;; Encodes a plain (special-free) span s[i..end) using Harmony pre-tokenization and bounded piece cache.
+  (def- encode-plain-span ((tok Tokenizer) (s str) (i i64) (end i64)
+                           (memo (map str str)) (acc (list i64)))
+    -> (values (res/Result (list i64) str) (map str str))
+    (if (fx>= i end)
+      (values (res/Ok acc) memo)
+      (let* ((j (pre/next-piece (pre/O200k) s i end))
+             (w (fx- j i)))
+        (if (fx= w 1)
+          (let ((vid (i64-vec-ref (tokenizer-sym-to-vid tok) (byte s i))))
+            (if (fx< vid 0)
+              (values (res/Err "gpt_oss_tokenize: single-byte token missing from vocabulary") memo)
+              (encode-plain-span tok s j end memo (cons vid acc))))
+          (let* ((cacheable (fx<= w 256))
+                 (key (if cacheable (sub s i j) ""))
+                 (hit (if cacheable (get-or memo key "") "")))
+            (if (fx> (len hit) 0)
+              (encode-plain-span tok s j end memo (unpack-ids-rev hit 0 (len hit) acc))
+              (match (bpe-piece-packed tok s i j)
+                ((res/Err e) (values (res/Err e) memo))
+                ((res/Ok packed)
+                 (let ((nm (if (and cacheable (fx< (map-len memo) 65536)) (put memo key packed) memo)))
+                   (encode-plain-span tok s j end nm (unpack-ids-rev packed 0 (len packed) acc)))))))))))
+
+  ;; Finds the first non-zero special match entry in matches[i..n), or n if none.
+  (def- next-special-pos ((matches i32-vec) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (fx> (i32-vec-ref matches i) 0)) i (next-special-pos matches (fx+ i 1) n)))
+
+  ;; Alternates plain spans and longest-first special tokens across s[i..n).
+  (def- encode-with-matches ((tok Tokenizer) (s str) (i i64) (n i64) (matches i32-vec)
+                             (memo (map str str)) (acc (list i64)))
+    -> (values (res/Result (list i64) str) (map str str))
+    (let ((j (next-special-pos matches i n)))
+      (bind ((r (res/Result (list i64) str)) (m1 (map str str)))
+        (encode-plain-span tok s i j memo acc)
+        (match r
+          ((res/Err e) (values (res/Err e) m1))
+          ((res/Ok acc1)
+           (if (fx>= j n)
+             (values (res/Ok acc1) m1)
+             (let* ((code (i32-vec-ref matches j))
+                    (sz (spec/code-size code))
+                    (sidx (spec/code-id code))
+                    (sid (i64-vec-ref (tokenizer-special-ids tok) sidx)))
+               (encode-with-matches tok s (fx+ j sz) n matches m1 (cons sid acc1)))))))))
+
+  ;; Encodes one UTF-8 text string with a caller-threaded piece cache, returning (Result ids, updated cache).
+  (def- encode-text-cached ((tok Tokenizer) (text str) (memo (map str str)))
+    -> (values (res/Result (list i64) str) (map str str))
+    (let ((n (len text)))
+      (cond
+        ((fx= n 0) (values (res/Ok nil) memo))
+        ((fx= (tokenizer-special-count tok) 0)
+         (bind ((r (res/Result (list i64) str)) (m1 (map str str)))
+           (encode-plain-span tok text 0 n memo nil)
+           (match r
+             ((res/Err e) (values (res/Err e) m1))
+             ((res/Ok rev-ids) (values (res/Ok (reverse rev-ids)) m1)))))
+        (t
+         (match (spec/scan (tokenizer-special-mach tok) text (u8-vec-make 0 0) nil)
+           ((res/Err e) (values (res/Err e) memo))
+           ((res/Ok matches)
+            (if (fx= (i32-vec-len matches) 0)
+              (bind ((r (res/Result (list i64) str)) (m1 (map str str)))
+                (encode-plain-span tok text 0 n memo nil)
+                (match r
+                  ((res/Err e) (values (res/Err e) m1))
+                  ((res/Ok rev-ids) (values (res/Ok (reverse rev-ids)) m1))))
+              (bind ((r (res/Result (list i64) str)) (m1 (map str str)))
+                (encode-with-matches tok text 0 n matches memo nil)
+                (match r
+                  ((res/Err e) (values (res/Err e) m1))
+                  ((res/Ok rev-ids) (values (res/Ok (reverse rev-ids)) m1)))))))))))
+
+  ;; Encodes a single UTF-8 string into Harmony BPE token IDs (with special tokens matched longest-first).
+  (def encode-text ((tok Tokenizer) (text str)) -> (res/Result (list i64) str)
+    (if (fx< (u/valid-to text 0 (len text)) (len text))
+      (res/Err "gpt_oss_tokenize: input text is not valid UTF-8")
+      (bind ((r (res/Result (list i64) str)) (_m (map str str)))
+        (encode-text-cached tok text (map))
+        r)))
+
+  ;; ---- Decode Engine ----
+
+  ;; Decodes token IDs with inv-special taking precedence over inv-vocab and UTF-8 flushing around specials.
+  (def- decode-ids-loop ((tok Tokenizer) (ids (list i64)) (buf !strbuf) (out !strbuf)) -> (res/Result str str)
+    (if (null ids)
+      (if (fx= (strbuf-len buf) 0)
+        (res/Ok (strbuf-to-str out))
+        (match (u/sanitize (strbuf-to-str buf))
+          ((res/Err e) (res/Err e))
+          ((res/Ok clean) (res/Ok (strbuf-to-str (strbuf-push-str! out clean))))))
+      (let* ((tid (car ids))
+             (rest (cdr ids))
+             (isp (tokenizer-inv-special tok)))
+        (cond
+          ((has isp tid)
+           (let ((lit (get-or isp tid "")))
+             (if (fx= (strbuf-len buf) 0)
+               (decode-ids-loop tok rest buf (strbuf-push-str! out lit))
+               (match (u/sanitize (strbuf-to-str buf))
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok clean)
+                  (decode-ids-loop tok rest (strbuf-new 64)
+                    (strbuf-push-str! (strbuf-push-str! out clean) lit)))))))
+          ((get-or (tokenizer-inv-vocab-bad tok) tid nil)
+           (res/Err (cat "gpt_oss_tokenize: token ID " (str tid) " contains non-GPT-2 alphabet character")))
+          ((has (tokenizer-inv-vocab tok) tid)
+           (decode-ids-loop tok rest (strbuf-push-str! buf (get-or (tokenizer-inv-vocab tok) tid "")) out))
+          (t (decode-ids-loop tok rest buf out))))))
+
+  ;; Decodes a list of token IDs into a UTF-8 string (special tokens verbatim, ill-formed UTF-8 replaced by U+FFFD).
+  (def decode-ids ((tok Tokenizer) (ids (list i64))) -> (res/Result str str)
+    (decode-ids-loop tok ids (strbuf-new 64) (strbuf-new 64)))
+
+  ;; ---- File-Level Encode & Decode (Python Universal-Newline & Format Parity) ----
+
+  ;; Finds the next line boundary (\n, \r\n, or \r) in s[i..n), returning (line-end, next-start).
+  (def- next-line-bounds ((s str) (i i64) (n i64)) -> (values i64 i64)
+    (if (fx>= i n)
+      (values n n)
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 10) (values i (fx+ i 1)))
+          ((fx= b 13)
+           (if (and (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 10))
+             (values i (fx+ i 2))
+             (values i (fx+ i 1))))
+          (t (next-line-bounds s (fx+ i 1) n))))))
+
+  ;; Appends comma-separated decimal token IDs into out.
+  (def- push-csv-ids ((ids (list i64)) (first bool) (out !strbuf)) -> !strbuf
+    (if (null ids)
+      out
+      (let* (((o1 !strbuf) (if first out (strbuf-push-byte! out 44)))
+             ((o2 !strbuf) (strbuf-push-str! o1 (str (car ids)))))
+        (push-csv-ids (cdr ids) nil o2))))
+
+  ;; Encodes all non-empty lines of prompts text into comma-separated ID lines terminated by '\n'.
+  (def- encode-lines-loop ((tok Tokenizer) (raw str) (i i64) (n i64) (harmony bool) (reasoning str)
+                           (memo (map str str)) (any bool) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str (strbuf-push-byte! out 10)))
+      (bind ((le i64) (next i64)) (next-line-bounds raw i n)
+        (if (fx= le i)
+          (encode-lines-loop tok raw next n harmony reasoning memo any out)
+          (let* ((line (unescape-newlines (sub raw i le)))
+                 (txt (if harmony (format-harmony line reasoning) line)))
+            (bind ((r (res/Result (list i64) str)) (m1 (map str str)))
+              (encode-text-cached tok txt memo)
+              (match r
+                ((res/Err e) (res/Err e))
+                ((res/Ok ids)
+                 (let* (((o1 !strbuf) (if any (strbuf-push-byte! out 10) out))
+                        ((o2 !strbuf) (push-csv-ids ids t o1)))
+                   (encode-lines-loop tok raw next n harmony reasoning m1 t o2))))))))))
+
+  ;; Encodes an entire prompts file string (validating UTF-8) with exact gpt_oss_tokenize.py parity.
+  (def encode-file-content ((tok Tokenizer) (raw str) (harmony bool) (reasoning str)) -> (res/Result str str)
+    (cond
+      ((not (valid-reasoning? reasoning)) (res/Err (cat "invalid reasoning level: " reasoning)))
+      ((fx< (u/valid-to raw 0 (len raw)) (len raw)) (res/Err "input prompts file is not valid UTF-8"))
+      (t (encode-lines-loop tok raw 0 (len raw) harmony reasoning (map) nil (strbuf-new 256)))))
+
+  ;; True when Unicode scalar cp is whitespace per Python str.strip() (ASCII ws, 0x1C..0x1F, U+0085, Zl/Zp/Zs).
+  (def- strip-ws-cp? ((cp i64)) -> bool
+    (cond
+      ((fx< cp 128)
+       (or (fx= cp 32) (and (fx>= cp 9) (fx<= cp 13)) (and (fx>= cp 28) (fx<= cp 31))))
+      ((fx= cp 133) t)
+      (t (fx>= (prop/gc-of cp) 27))))
+
+  ;; Advances past leading Unicode whitespace in valid UTF-8 slice s[i..end).
+  (def- lstrip-ws ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end)
+      end
+      (let ((d (u/dec s i end)))
+        (if (and (fx>= d 0) (strip-ws-cp? (fxshr d 3)))
+          (lstrip-ws s (fx+ i (fxand d 7)) end)
+          i))))
+
+  ;; Retreats past trailing Unicode whitespace in valid UTF-8 slice s[start..end).
+  (def- rstrip-ws ((s str) (start i64) (end i64)) -> i64
+    (if (fx<= end start)
+      start
+      (let* ((prev (u/prev-start s end))
+             (d (u/dec s prev end)))
+        (if (and (fx>= d 0) (strip-ws-cp? (fxshr d 3)))
+          (rstrip-ws s start prev)
+          end))))
+
+  ;; Parses strict base-10 non-negative i64 fixnum digits in s[i..end) up to 2^60 - 1, or -1 on error/overflow.
+  (def- parse-dec-i64-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (cond
+          ((or (fx< d 0) (fx> d 9)) -1)
+          ((or (fx> acc 115292150460684697)
+               (and (fx= acc 115292150460684697) (fx> d 5))) -1)
+          (t (parse-dec-i64-loop s (fx+ i 1) end (fx+ (fx* acc 10) d)))))))
+
+  ;; Skips leading ASCII '0' digits in s[i..end) while preserving the final digit so "0" / "+000" stay non-empty.
+  (def- skip-leading-zeros ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< (fx+ i 1) end) (fx= (byte s i) 48))
+      (skip-leading-zeros s (fx+ i 1) end)
+      i))
+
+  ;; Accepted decode token ID grammar (after stripping surrounding Unicode whitespace):
+  ;;   [ "+" ] [0-9]+  representing a non-negative integer in 0 .. 1152921504606846975 (2^60 - 1).
+  ;; Rejects negative IDs ("-1"), bare/repeated signs ("+", "++1", "+-1"), internal spaces ("+ 65"),
+  ;; underscores ("1_0"), non-ASCII digits, empty tokens, and values >= 2^60.
+  ;; Unassigned valid IDs absent from both inv-special and inv-vocab are ignored in decode-ids
+  ;; (matching gpt_oss_tokenize.py), while vocab IDs with non-GPT-2 characters fail closed.
+  (def- parse-token-id ((s str) (i i64) (end i64)) -> (res/Result i64 str)
+    (if (fx>= i end)
+      (res/Err (cat "invalid token ID: " (format-sexp (sub s i end))))
+      (let ((d0 (if (fx= (byte s i) 43) (fx+ i 1) i)))
+        (if (fx>= d0 end)
+          (res/Err (cat "invalid token ID: " (format-sexp (sub s i end))))
+          (let* ((d1 (skip-leading-zeros s d0 end))
+                 (w (fx- end d1)))
+            (if (or (fx<= w 0) (fx> w 19))
+              (res/Err (cat "invalid token ID: " (format-sexp (sub s i end))))
+              (let ((v (parse-dec-i64-loop s d1 end 0)))
+                (if (fx< v 0)
+                  (res/Err (cat "invalid token ID: " (format-sexp (sub s i end))))
+                  (res/Ok v)))))))))
+
+  ;; Parses comma-separated IDs from s[i..end), ignoring whitespace-only segments.
+  (def- parse-csv-ids ((s str) (i i64) (end i64) (acc (list i64))) -> (res/Result (list i64) str)
+    (if (fx>= i end)
+      (res/Ok (reverse acc))
+      (let* ((comma (bytes-find-byte-in s i end 44))
+             (seg-end (if (fx< comma 0) end comma))
+             (a (lstrip-ws s i seg-end))
+             (b (rstrip-ws s a seg-end))
+             (next (if (fx< comma 0) end (fx+ comma 1))))
+        (if (fx>= a b)
+          (parse-csv-ids s next end acc)
+          (match (parse-token-id s a b)
+            ((res/Err e) (res/Err e))
+            ((res/Ok id) (parse-csv-ids s next end (cons id acc))))))))
+
+  ;; Decodes all lines of an ids.txt file string into decoded UTF-8 lines terminated by '\n'.
+  (def- decode-lines-loop ((tok Tokenizer) (raw str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str out))
+      (bind ((le i64) (next i64)) (next-line-bounds raw i n)
+        (let* ((a (lstrip-ws raw i le))
+               (b (rstrip-ws raw a le)))
+          (if (fx>= a b)
+            (decode-lines-loop tok raw next n (strbuf-push-byte! out 10))
+            (match (parse-csv-ids raw a b nil)
+              ((res/Err e) (res/Err e))
+              ((res/Ok ids)
+               (match (decode-ids tok ids)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok txt)
+                  (decode-lines-loop tok raw next n (strbuf-push-byte! (strbuf-push-str! out txt) 10)))))))))))
+
+  ;; Decodes an entire IDs file string (validating UTF-8 and strict non-negative integer IDs).
+  (def decode-file-content ((tok Tokenizer) (raw str)) -> (res/Result str str)
+    (if (fx< (u/valid-to raw 0 (len raw)) (len raw))
+      (res/Err "input ids file is not valid UTF-8")
+      (decode-lines-loop tok raw 0 (len raw) (strbuf-new 256)))))

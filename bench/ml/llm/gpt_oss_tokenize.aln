@@ -1,0 +1,385 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/llm/gpt_oss_tokenize.aln -- Hardened pure-Alien Harmony BPE tokenizer CLI for gpt-oss models.
+;;;
+;;; Replaces bench/ml/llm/gpt_oss_tokenize.py with a zero-fork, syscall-native runner (!io !fs !fs-ro !try; no !exec,
+;;; no sh/cwd, no sh/with-temp-dir). Works even when ancestors of the current working directory have mode 000/600/444.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/llm bench/ml/llm/gpt_oss_tokenize.aln \
+;;;     encode <tok.json> <in.txt> <out.txt> [--harmony] [--reasoning low|medium|high]
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/llm bench/ml/llm/gpt_oss_tokenize.aln \
+;;;     decode <tok.json> <ids.txt>
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/llm bench/ml/llm/gpt_oss_tokenize.aln --help
+;;;
+;;; Single-writer trusted output directory contract for `encode <out.txt>`:
+;;;   - Ancestor directories are walked linearly via fd-openat (O_DIRECTORY|O_NOFOLLOW = 576) with no symlink traversal
+;;;     and no lexical collapse of '..'. Every ancestor directory must be readable and searchable.
+;;;   - The destination leaf must be absent (ENOENT) or an existing regular file (not a symlink, FIFO, or directory).
+;;;   - Alien's FD runtime has no fd-fchmod builtin; temporary sibling files are created atomically with
+;;;     O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW (78) at mode 0644 (420, masked by umask so umask 0 -> 0644, never world-writable),
+;;;     verified by readback, synced with fd-fdatasync + fd-fsync, identity-checked by (dev, ino), published via
+;;;     fd-renameat2, and followed by fd-fsync on the parent directory descriptor.
+;;;   - renameat2 operates on directory entry names, so the output directory must be trusted (single writer, no hostile
+;;;     concurrent renamer swapping the temp name after the final (dev, ino) check).
+(import gpt_oss_tokenize_core :as core)
+(import result :as res)
+(import result_io :as rio)
+
+(type StrList (list str))
+
+;; Maximum input file size accepted by read-open-input (60 MiB, leaving headroom below Alien's 64 MiB string cap).
+(def- max-input-bytes () -> i64
+  62914560)
+
+;; Original open state of stdout (fd 1) and stderr (fd 2) captured before pinning closed stdio descriptors.
+(struct Stdio (out-open bool) (err-open bool))
+
+;; True when stat mode bits describe a regular file (S_IFREG = 0100000 = 32768).
+(def- regular-mode? ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True when path under dirfd (without following symlinks) is a regular file, or ENOENT when allow-missing is t.
+(def- replaceable-p ((dir i64) (leaf str) (allow-missing bool)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir leaf 1)))
+    (if (vecp st) (regular-mode? (at st 3)) (and allow-missing (equal st -2)))))
+
+;; ---- Closed-Stdio Guard ----
+
+;; Pins one closed stdio descriptor (0, 1, or 2) with /dev/null so internal file opens can never alias fds 0..2.
+(def- pin-stdio-fd ((want-fd i64) (was-open bool) (oflags i64)) -> bool !fs
+  (if was-open
+    t
+    (let ((fd (fd-open "/dev/null" oflags 0)))
+      (fx= fd want-fd))))
+
+;; Captures initial stdio open states before any file open, and pins any closed fd among 0..2 to /dev/null.
+(def- init-stdio () -> (? Stdio) (!fs !fs-ro)
+  (let* ((f0 (vecp (fd-fstat 0)))
+         (f1 (vecp (fd-fstat 1)))
+         (f2 (vecp (fd-fstat 2))))
+    (if (and (pin-stdio-fd 0 f0 0) (pin-stdio-fd 1 f1 1) (pin-stdio-fd 2 f2 1))
+      (make-stdio f1 f2)
+      nil)))
+
+;; ---- RLIMIT_FSIZE-Guarded Output ----
+
+;; Checks whether /proc/self/limits admits a brand-new output file of size bytes, always failing closed when unreadable.
+(def- limit-fits-new? ((size i64)) -> (res/Result bool str) (!fs-ro !try)
+  (match (rio/try-read-file "/proc/self/limits")
+    ((res/Ok limits)
+     (match (core/parse-fsize-limit limits)
+       ((res/Err e) (res/Err (cat "cannot validate RLIMIT_FSIZE: " e)))
+       ((res/Ok soft)
+        (if (or (< soft 0) (<= size soft))
+          (res/Ok t)
+          (res/Err "output exceeds RLIMIT_FSIZE")))))
+    ((res/Err _e) (res/Err "cannot read /proc/self/limits"))))
+
+;; True unless writing size bytes to stdout/stderr fd would exceed RLIMIT_FSIZE (preventing fatal SIGXFSZ 153).
+;; Always fails closed when /proc/self/limits or /proc/self/fdinfo/<fd> is unreadable.
+(def- fd-write-admits? ((fd i64) (size i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-mode? (at st 3))) t)
+      (t
+       (match (rio/try-read-file "/proc/self/limits")
+         ((res/Ok limits)
+          (match (rio/try-read-file (cat "/proc/self/fdinfo/" (str fd)))
+            ((res/Ok info) (core/output-admits limits info (at st 4) size))
+            ((res/Err _e) nil)))
+         ((res/Err _e) nil))))))
+
+;; Writes all bytes of text[off..n) to fd in a loop, returning nil on partial-0 or syscall error.
+(def- write-all-fd ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))
+      ((res/Err _e) nil)
+      ((res/Ok w) (if (fx<= w 0) nil (write-all-fd fd text (fx+ off w) n))))))
+
+;; Writes text to stdout (1) or stderr (2) after checking initial open state and RLIMIT_FSIZE.
+(def- emit-fd ((st Stdio) (fd i64) (text str)) -> bool (!io !fs !fs-ro !try)
+  (let ((open? (if (fx= fd 1) (stdio-out-open st) (stdio-err-open st))))
+    (cond
+      ((not open?) nil)
+      ((equal text "") t)
+      ((not (fd-write-admits? fd (len text))) nil)
+      (t (write-all-fd fd text 0 (len text))))))
+
+;; Emits a formatted diagnostic line to stderr (if originally open and writable).
+(def- complain ((st Stdio) (msg str)) -> bool (!io !fs !fs-ro !try)
+  (emit-fd st 2 (cat (core/script-name) ": error: " msg "\n")))
+
+;; ---- Safe Input Reading (O_NOFOLLOW | O_NONBLOCK | REGONLY = 448) ----
+
+;; Opens a regular non-symlink input file without blocking on FIFOs or following leaf symlinks.
+(def- open-reg-input ((label str) (path str)) -> (res/Result i64 str) !fs
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "cannot open regular non-symlink " label " file " path " (errno " (str (fx- 0 fd)) ")"))
+      (res/Ok fd))))
+
+;; Reads an already-open regular input descriptor with size cap and +1 growth probe via fd-pread.
+(def- read-open-input ((fd i64) (label str) (path str)) -> (res/Result str str) (!fs-ro !try)
+  (let ((r (rio/try-result
+             (lambda () -> (res/Result str str)
+               (let ((sz (fd-size fd)))
+                 (cond
+                   ((or (not (fixnump sz)) (fx< sz 0))
+                    (res/Err (cat "cannot stat " label " file " path)))
+                   ((fx> sz (max-input-bytes))
+                    (res/Err (cat label " file exceeds 60 MiB cap: " path)))
+                   (t
+                    (let ((text (fd-pread fd (fx+ sz 1) 0)))
+                      (if (and (stringp text) (fx= (len text) sz))
+                        (res/Ok text)
+                        (res/Err (cat "short or concurrent read on " label " file " path)))))))))))
+    (match r
+      ((res/Err e) (res/Err (cat "read failed on " label " file " path ": " e)))
+      ((res/Ok inner) inner))))
+
+;; ---- Linear FD-Relative Parent Walk & Atomic 0644 Output Publication ----
+
+;; Hexadecimal nibble alphabet for CSPRNG temp filename generation (zero !exec).
+(def- hex-digit ((v i64)) -> i64
+  (if (fx< v 10) (fx+ 48 v) (fx+ 87 v)))
+
+;; Formats raw bytes into lowercase hex without invoking external tools.
+(def- bytes-to-hex-loop ((raw str) (i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str out)
+    (let* ((b (byte raw i))
+           ((o1 !strbuf) (strbuf-push-byte! out (hex-digit (fxshr b 4))))
+           ((o2 !strbuf) (strbuf-push-byte! o1 (hex-digit (fxand b 15)))))
+      (bytes-to-hex-loop raw (fx+ i 1) n o2))))
+
+;; Generates a 24-hex-char CSPRNG suffix using sys-random-bytes (zero !exec).
+(def- rand-hex-12 () -> str !fs-ro
+  (let ((raw (sys-random-bytes 12)))
+    (bytes-to-hex-loop raw 0 (len raw) (strbuf-new 24))))
+
+;; Walks parent directory segments linearly with O_DIRECTORY|O_NOFOLLOW (576), consuming cur.
+(def- walk-parent-dirs ((cur i64) (segs StrList)) -> i64 !fs
+  (cond
+    ((fx< cur 0) cur)
+    ((null segs) cur)
+    (t
+     (let ((next (fd-openat cur (car segs) 576 0)))
+       (fd-close cur)
+       (walk-parent-dirs next (cdr segs))))))
+
+;; Opens the output parent directory descriptor linearly without touching getcwd or following symlinks.
+(def- open-output-parent ((is-abs bool) (segs StrList) (out-path str)) -> (res/Result i64 str) !fs
+  (let* ((root (fd-open (if is-abs "/" ".") 576 0))
+         (dfd (walk-parent-dirs root segs)))
+    (if (fx< dfd 0)
+      (res/Err (cat "cannot open output parent directory for " out-path " (errno " (str (fx- 0 dfd)) ")"))
+      (res/Ok dfd))))
+
+;; True when directory entry name under dir still points to the exact (dev, ino) of open regular descriptor fd.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd))
+        (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (regular-mode? (at st 3))
+         (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Bounded readback chunk size (1 MiB): every output file of any size (including > 60 MiB) is verified byte-for-byte.
+(def- readback-chunk-bytes () -> i64
+  1048576)
+
+;; Verifies tmp-fd[off..n) byte-for-byte against text[off..n) in bounded chunks; probes +1 byte on the final chunk.
+(def- verify-temp-readback-loop ((tmp-fd i64) (text str) (off i64) (n i64) (chunk i64))
+  -> (res/Result bool str) (!fs-ro !try)
+  (let* ((rem (fx- n off))
+         (last? (fx<= rem chunk))
+         (want (if last? rem chunk))
+         (req (if last? (fx+ rem 1) want))
+         (rb (fd-pread tmp-fd req off)))
+    (if (and (stringp rb) (fx= (len rb) want) (string-eq-at text off rb))
+      (if last?
+        (res/Ok t)
+        (verify-temp-readback-loop tmp-fd text (fx+ off want) n chunk))
+      (res/Err "temp file readback verification failed"))))
+
+;; Verifies the entire written temp file byte-for-byte in bounded chunks via fd-pread before committing renameat2.
+(def- verify-temp-readback ((tmp-fd i64) (text str)) -> (res/Result bool str) (!fs-ro !try)
+  (let ((r (rio/try-result
+             (lambda () -> (res/Result bool str)
+               (let ((n (len text)))
+                 (if (fx= n 0)
+                   (let ((rb (fd-pread tmp-fd 1 0)))
+                     (if (and (stringp rb) (fx= (len rb) 0) (equal (fd-size tmp-fd) 0))
+                       (res/Ok t)
+                       (res/Err "temp file readback size mismatch")))
+                   (verify-temp-readback-loop tmp-fd text 0 n (readback-chunk-bytes))))))))
+    (match r
+      ((res/Err e) (res/Err (cat "temp file readback failed: " e)))
+      ((res/Ok inner) inner))))
+
+;; Writes encoded text to tmp-fd, syncs data+metadata, verifies readback and identity, and atomically renames to leaf.
+(def- stage-and-rename ((dir-fd i64) (tmp str) (tmp-fd i64) (leaf str) (out-path str) (text str))
+  -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (limit-fits-new? (len text))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (let ((wn (fd-pwrite tmp-fd text 0)))
+       (cond
+         ((not (fx= wn (len text)))
+          (res/Err (cat "cannot write temporary output file for " out-path)))
+         ((not (fx= (fd-fdatasync tmp-fd) 0))
+          (res/Err (cat "fdatasync failed for " out-path)))
+         ((not (fx= (fd-fsync tmp-fd) 0))
+          (res/Err (cat "fsync failed for " out-path)))
+         (t
+          (match (verify-temp-readback tmp-fd text)
+            ((res/Err e) (res/Err e))
+            ((res/Ok _)
+             (cond
+               ((not (replaceable-p dir-fd leaf t))
+                (res/Err (cat "output destination is not a regular file: " out-path)))
+               ((not (same-file-p dir-fd tmp tmp-fd))
+                (res/Err (cat "temporary output file was replaced before rename: " out-path)))
+               (t
+                (let ((rc (fd-renameat2 dir-fd tmp dir-fd leaf 0)))
+                  (if (fx= rc 0)
+                    (res/Ok t)
+                    (res/Err (cat "renameat2 failed for " out-path " (errno " (str (fx- 0 rc)) ")"))))))))))))))
+
+;; Unlinks tmp only when dir-fd/tmp still matches the exact (dev, ino) of tmp-fd (no-op after renameat2 or swap).
+(def- cleanup-temp-file ((dir-fd i64) (tmp str) (tmp-fd i64)) -> i64 (!fs !fs-ro)
+  (if (same-file-p dir-fd tmp tmp-fd) (fd-unlinkat dir-fd tmp 0) 0))
+
+;; Preflights output dir writability by creating exclusive temp file BEFORE reading/tokenizing, with unwind-protect cleanup.
+(def- encode-and-publish ((tok-fd i64) (tok-path str) (in-fd i64) (in-path str)
+                          (dir-fd i64) (leaf str) (out-path str) (harmony bool) (reasoning str))
+  -> (res/Result bool str) (!fs !fs-ro !try)
+  (if (not (replaceable-p dir-fd leaf t))
+    (res/Err (cat "output destination is not a regular non-symlink file: " out-path))
+    (let* ((tmp (cat ".gpt_oss_tok." (rand-hex-12)))
+           (tmp-fd (fd-openat dir-fd tmp 78 420)))
+      (if (fx< tmp-fd 0)
+        (res/Err (cat "cannot create temporary file in output directory for " out-path " (errno " (str (fx- 0 tmp-fd)) ")"))
+        (unwind-protect
+          (match (rio/try-result
+                   (lambda () -> (res/Result bool str)
+                     (match (read-open-input tok-fd "tokenizer" tok-path)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok tok-raw)
+                        (match (read-open-input in-fd "input" in-path)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok in-raw)
+                           (match (core/load-tokenizer tok-raw)
+                             ((res/Err e) (res/Err e))
+                             ((res/Ok tok)
+                              (match (core/encode-file-content tok in-raw harmony reasoning)
+                                ((res/Err e) (res/Err e))
+                                ((res/Ok out-text)
+                                 (match (stage-and-rename dir-fd tmp tmp-fd leaf out-path out-text)
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok _)
+                                    (if (fx= (fd-fsync dir-fd) 0)
+                                      (res/Ok t)
+                                      (res/Err (cat "directory fsync failed after publish for " out-path)))))))))))))))
+            ((res/Err exc) (res/Err exc))
+            ((res/Ok inner) inner))
+          (unwind-protect
+            (cleanup-temp-file dir-fd tmp tmp-fd)
+            (fd-close tmp-fd)))))))
+
+;; Inner implementation of `encode` returning Result so outer run-encode catches any unexpected exception cleanly.
+(def- run-encode-inner ((tok-path str) (in-path str) (out-path str) (harmony bool) (reasoning str))
+  -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (open-reg-input "tokenizer" tok-path)
+    ((res/Err e) (res/Err e))
+    ((res/Ok tok-fd)
+     (unwind-protect
+       (match (open-reg-input "input" in-path)
+         ((res/Err e) (res/Err e))
+         ((res/Ok in-fd)
+          (unwind-protect
+            (let* ((parts (core/split-output-path out-path))
+                   (is-abs (at parts 0))
+                   (segs (at parts 1))
+                   (leaf (at parts 2)))
+              (match (open-output-parent is-abs segs out-path)
+                ((res/Err e) (res/Err e))
+                ((res/Ok dir-fd)
+                 (unwind-protect
+                   (encode-and-publish tok-fd tok-path in-fd in-path dir-fd leaf out-path harmony reasoning)
+                   (fd-close dir-fd)))))
+            (fd-close in-fd))))
+       (fd-close tok-fd)))))
+
+;; Executes the `encode` subcommand under an exception guard respecting RLIMIT_FSIZE on stderr.
+(def- run-encode ((st Stdio) (tok-path str) (in-path str) (out-path str) (harmony bool) (reasoning str))
+  -> i64 (!io !fs !fs-ro !try)
+  (match (rio/try-result
+           (lambda () -> (res/Result bool str)
+             (run-encode-inner tok-path in-path out-path harmony reasoning)))
+    ((res/Err exc) (complain st exc) 1)
+    ((res/Ok inner)
+     (match inner
+       ((res/Ok _) 0)
+       ((res/Err e) (complain st e) 1)))))
+
+;; Inner implementation of `decode` returning Result so outer run-decode catches any unexpected exception cleanly.
+(def- run-decode-inner ((st Stdio) (tok-path str) (ids-path str)) -> (res/Result bool str) (!io !fs !fs-ro !try)
+  (if (not (stdio-out-open st))
+    (res/Err "standard output is closed")
+    (match (open-reg-input "tokenizer" tok-path)
+      ((res/Err e) (res/Err e))
+      ((res/Ok tok-fd)
+       (unwind-protect
+         (match (open-reg-input "ids" ids-path)
+           ((res/Err e) (res/Err e))
+           ((res/Ok ids-fd)
+            (unwind-protect
+              (match (read-open-input tok-fd "tokenizer" tok-path)
+                ((res/Err e) (res/Err e))
+                ((res/Ok tok-raw)
+                 (match (read-open-input ids-fd "ids" ids-path)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok ids-raw)
+                    (match (core/load-tokenizer tok-raw)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok tok)
+                       (match (core/decode-file-content tok ids-raw)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok out-text)
+                          (if (emit-fd st 1 out-text)
+                            (res/Ok t)
+                            (res/Err "cannot write to standard output"))))))))))
+              (fd-close ids-fd))))
+         (fd-close tok-fd))))))
+
+;; Executes the `decode` subcommand under an exception guard respecting RLIMIT_FSIZE on stderr (never raw LispError or 153).
+(def- run-decode ((st Stdio) (tok-path str) (ids-path str)) -> i64 (!io !fs !fs-ro !try)
+  (match (rio/try-result
+           (lambda () -> (res/Result bool str)
+             (run-decode-inner st tok-path ids-path)))
+    ((res/Err exc) (complain st exc) 1)
+    ((res/Ok inner)
+     (match inner
+       ((res/Ok _) 0)
+       ((res/Err e) (complain st e) 1)))))
+
+;; Entry point: pin closed stdio descriptors, parse CLI strictly, and run encode/decode/--help.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let ((st (init-stdio)))
+    (if (null st)
+      1
+      (match (core/parse-args (cdr (sys-argv)))
+        ((core/Bad msg)
+         (complain st (cat msg "; see --help"))
+         2)
+        ((core/Help)
+          (cond
+            ((not (stdio-out-open st))
+             (progn (complain st "standard output is closed") 1))
+            ((emit-fd st 1 (core/help-text)) 0)
+            (t (progn (complain st "cannot write to standard output") 1))))
+        ((core/Encode tok-path in-path out-path harmony reasoning)
+         (run-encode st tok-path in-path out-path harmony reasoning))
+        ((core/Decode tok-path ids-path)
+         (run-decode st tok-path ids-path))))))

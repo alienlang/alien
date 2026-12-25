@@ -6,6 +6,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Ported the [gpt-oss Harmony BPE tokenizer](../bench/ml/llm/gpt_oss_tokenize.aln) from Python to pure Alien with a
+  `--caps none` full-Unicode `o200k_base` core, `O(N log N)` batch-rank BPE merge engine, closed-stdio pinning,
+  `RLIMIT_FSIZE`-guarded I/O, and atomic `0644` output publication.
 - Fixed slow [actor](acr.md) fan-out at 8 threads on AArch64 with 128-byte spacing of hot state, `isb` spin pauses, and lock-free spawns (follow-up native AArch64 tuning should re-measure the `1024`/`2048` spin limits in `rt_spin_lock`, `rt_acr_pool_lock`, and `xa-acr-links-worker-spin` calibrated for `yield` once running with `isb`).
 - FlashAttention backward launch ordering and argument packing, FP8 post-epilogue packing, and transformer tensor-reference decoding now run in freestanding Typed Alien-S leaves. CUDA driver calls and capture error handling remain in the host adapter.
 - Source faults now break the proofs of 764 of 766 public theorems in the proof modules of 23
