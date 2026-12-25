@@ -390,11 +390,9 @@
           (if f32p (f64->f32-bits x)
             (let ((u (f64->bits x)))
               (if (u64= u 0) 0
-                (let* ((s0 (u64->i64 (u64-shr u 63)))
-                       (e0 (u64->i64 (u64-and (u64-shr u 52) 2047)))
-                       (f0 (u64->i64 (u64-and u 4503599627370495)))
-                       (sb (if (fixnump s0) s0 0)) (ex (if (fixnump e0) (fx- e0 1022) 0)) (fr (if (fixnump f0) f0 0)))
-                  (fxor (fxshl sb 59) (fxor (fxshl ex 52) fr)))))))
+                (let ((p (u64->i64 (u64-or (u64-shl (u64-shr u 63) 59)
+                                     (u64- (u64-and u 9223372036854775807) 4602678819172646912)))))
+                  (if (fixnump p) p 0))))))
         (let* ((neg (and sg (fx>= hi 2147483648)))
                (u0 (u64-or lo (u64-shl hi 32)))
                (au (if neg (u64- 0 u0) u0))
@@ -634,29 +632,21 @@
     (if (fx>= a end) sb
       (mem-read-bytes! (strbuf-push-byte! sb (mem-byte (i32-vec-ref mem (fxshr a 2)) a)) mem (fx+ a 1) end)))
 
-  ;; Reads bytes [addr, addr+n) directly from linear memory into a single !strbuf (zero sub-copy even when unaligned!).
-  (def mem-read-str ((mem i32-vec) (addr i64) (n i64)) -> str
-    (if (fx= n 0) ""
-      (let* ((end (fx+ addr n))
-             (lead (fxand (fx- 4 (fxand addr 3)) 3))
-             (a1 (if (fx< lead n) (fx+ addr lead) end))
-             (w0 (fxshr a1 2))
-             (w1 (fxshr end 2))
-             (a2 (if (fx> w1 w0) (fxshl w1 2) a1))
-             ((sb0 !strbuf) (mem-read-bytes! (strbuf-new n) mem addr a1))
-             ((sb1 !strbuf) (if (fx> w1 w0) (mem-read-lanes-sb! sb0 mem w0 w1) sb0)))
-        (strbuf-to-str (mem-read-bytes! sb1 mem a2 end)))))
+  ;; Pushes i32 words mem[w..w1) directly into sb as little-endian bytes (single allocation, unbounded length).
+  (def- mem-read-words! ((sb !strbuf) (mem i32-vec) (w i64) (w1 i64)) -> !strbuf
+    (if (fx>= w w1) sb (mem-read-words! (strbuf-push-u32! sb (fxand (i32-vec-ref mem w) 4294967295)) mem (fx+ w 1) w1)))
 
-  ;; Appends little-endian 32-bit lanes [i..end) into !strbuf (2-lane u64 fast path halves strbuf push overhead).
-  (def- mem-read-lanes-sb! ((sb !strbuf) (mem i32-vec) (i i64) (end i64)) -> !strbuf
+  ;; Reads bytes [addr, addr+n) from linear memory: direct bytes-from-tvec when aligned and <= 64 MiB, else single-strbuf.
+  (def mem-read-str ((mem i32-vec) (addr i64) (n i64)) -> str
     (cond
-      ((fx<= (fx+ i 2) end)
-       (let ((lo (fxand (i32-vec-ref mem i) 4294967295))
-             (hi (fxand (i32-vec-ref mem (fx+ i 1)) 4294967295)))
-         (mem-read-lanes-sb! (strbuf-push-u64! sb (u64-or lo (u64-shl hi 32))) mem (fx+ i 2) end)))
-      ((fx< i end)
-       (mem-read-lanes-sb! (strbuf-push-u32! sb (fxand (i32-vec-ref mem i) 4294967295)) mem (fx+ i 1) end))
-      (t sb)))
+      ((fx= n 0) "")
+      ((and (fx= (fxand addr 3) 0) (fx= (fxand n 3) 0) (fx<= n 67108864)) (bytes-from-tvec mem (fxshr addr 2) (fxshr n 2)))
+      (t (let* ((end (fx+ addr n)) (lead (fxand (fx- 4 (fxand addr 3)) 3))
+                (a1 (if (fx< lead n) (fx+ addr lead) end)) (w0 (fxshr a1 2)) (w1 (fxshr end 2))
+                (a2 (if (fx> w1 w0) (fxshl w1 2) a1))
+                ((sb0 !strbuf) (mem-read-bytes! (strbuf-new n) mem addr a1))
+                ((sb1 !strbuf) (if (fx> w1 w0) (mem-read-words! sb0 mem w0 w1) sb0)))
+           (strbuf-to-str (mem-read-bytes! sb1 mem a2 end))))))
 
   ;; Unsigned u32 field of width w bytes at byte shift sh of lanes l0 (and l1 when it crosses).
   (def rd-lanes ((l0 i64) (l1 i64) (sh i64) (w i64)) -> i64
@@ -690,7 +680,14 @@
     (if (fx>= i nw) mem
       (copy-words-canon (i32-vec-set mem (fx+ di i) (i32-vec-ref mem (fx+ si i))) di si (fx+ i 1) nw)))
 
-  ;; Copies n bytes from s to d upward (SIMD-vectorized canonical word loop once 4-byte aligned, peels 1..3 leading bytes).
+  ;; Unaligned 4-byte/iter shifted word copy inside !i32-vec (d 4-byte aligned, s%4 = sh in 1..3, di <= si or disjoint).
+  (def- copy-words-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (prev i64) (nw i64)) -> !i32-vec
+    (if (fx<= nw 0) mem
+      (let* ((cur (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
+             (w (s32 (fxand (fxor (fxshr prev bsh) (fxshl cur (fx- 32 bsh))) 4294967295))))
+        (copy-words-shift (i32-vec-set mem di w) (fx+ di 1) (fx+ si 1) bsh cur (fx- nw 1)))))
+
+  ;; Copies n bytes from s to d upward (SIMD word loop when co-aligned; shifted word loop when d%4==0 & s%4!=0).
   (def copy-up ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
@@ -698,15 +695,20 @@
        (let* ((nw (fxshr n 2)) (rem (fxand n 3))
               ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
          (if (fx= rem 0) m1 (copy-up m1 (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
+      ((and (fx>= n 8) (fx= (fxand d 3) 0))
+       (let* ((nw (fxshr (fx- n 4) 2)) (adv (fxshl nw 2)) (si (fxshr s 2))
+              (prev (fxand (i32-vec-ref mem si) 4294967295))
+              ((m1 !i32-vec) (copy-words-shift mem (fxshr d 2) si (fxshl (fxand s 3) 3) prev nw)))
+         (copy-up m1 (fx+ d adv) (fx+ s adv) (fx- n adv))))
       (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s))
                 (l (i32-vec-ref mem (fxshr d 2))))
            (copy-up (put mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
-  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates aligned >=16B non-overlapping copies to SIMD copy-up!).
+  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates >=16B non-overlapping copies to fast copy-up!).
   (def copy-down ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
-      ((and (fx>= d (fx+ s n)) (fx>= n 16) (fx= (fxand d 3) (fxand s 3)))
+      ((and (fx>= d (fx+ s n)) (fx>= n 16))
        (copy-up mem d s n))
       ((and (fx>= n 16) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
        (let* ((si (fxshr (fx- (fx+ s n) 16) 2)) (di (fxshr (fx- (fx+ d n) 16) 2))

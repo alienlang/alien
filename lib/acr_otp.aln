@@ -37,6 +37,11 @@
     (let ((_s (self)))
       (if (eq p _s) t (pidp p))))
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to (call.rt (sym rt_acr_try_send) p m); stock fallback catches send errors.
+  (def- (__acr_rt_try_send m) ((p (pid m)) (msg m)) -> bool (!actors !try)
+    (let ((r (xa-try (lambda () -> bool (progn (send p msg) t)))))
+      (and (vecp r) (eq (at r 0) 'ok))))
+
   ;; Cancel an active remote monitor by reference to avoid stale down messages.
   (def- otp-demonitor ((ref i64)) -> bool !actors
     (__acr_rt_demonitor ref))
@@ -823,18 +828,12 @@
   (def- ps-topic-keys ((ts (map sym bool))) -> (list sym)
     (map-fold (lambda ((acc (list sym)) (k sym) (_v bool)) -> (list sym) (cons k acc)) nil ts))
 
-  ;; Deliver one event, dropping it for a subscriber whose mailbox is full: a send that raises
-  ;; (ALIEN_ACR_MAX_MBOX back-pressure) must never crash the broker shared by every subscriber.
-  (def- (ps-try-send q) ((sub (pid (PubSubSubMsg q))) (msg (PubSubSubMsg q))) -> bool (!actors !try)
-    (let ((r (xa-try (lambda () -> bool (progn (send sub msg) t)))))
-      (and (vecp r) (eq (at r 0) 'ok))))
-
-  ;; Send a pre-allocated PsEvent to each subscriber pid in ks (single PsEvent allocation for all K subscribers).
+  ;; Send a pre-allocated PsEvent to each subscriber pid in ks via non-raising rt_acr_try_send (stock fallback uses !try).
   (def- (ps-fanout q) ((ks (list (pid (PubSubSubMsg q)))) (ev (PubSubSubMsg q))) -> bool (!actors !try)
     (if (null ks)
       t
       (progn
-        (ps-try-send (car ks) ev)
+        (__acr_rt_try_send (car ks) ev)
         (ps-fanout (cdr ks) ev))))
 
   ;; Collect subscriber pids from a topic map in O(K) without sorting (avoids map-keys O(K log K) sort on PsPublish).
@@ -856,11 +855,10 @@
 
   ;; Give a stopping caller time to drain its mailbox before dropping an undeliverable acknowledgment.
   (def- ps-ack-stop ((to (pid PubSubReply)) (reply PubSubReply) (retries i64)) -> bool (!actors !try)
-    (let ((r (xa-try (lambda () (send to reply)))))
-      (cond
-        ((eq (at r 0) 'ok) t)
-        ((fx<= retries 0) nil)
-        (t (recv-match ((:after 10) (ps-ack-stop to reply (fx- retries 1))))))))
+    (cond
+      ((__acr_rt_try_send to reply) t)
+      ((fx<= retries 0) nil)
+      (t (recv-match ((:after 10) (ps-ack-stop to reply (fx- retries 1)))))))
 
   ;; Pub-sub monitor bookkeeping without spawning an actor: a local subscriber (monitor ref 0) stays in the
   ;; monitored set after leaving its last topic, and a subscriber still in another topic keeps its local or remote entry.
@@ -964,8 +962,8 @@
       (_
        (ps-loop topics tlists sub-topics monitored))))
 
-  ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; it needs
-  ;; !try because fanout drops (rather than crashes on) events for subscribers whose mailbox is full.
+  ;; Start a pub-sub actor managing topic subscriptions with automatic dead-subscriber eviction; under --acr fanout uses
+  ;; non-raising rt_acr_try_send, while stock runtime uses the !try fallback to drop undeliverable events cleanly.
   (def (pubsub-start q) () -> (pid (PubSubCmd q)) (!actors !try)
     (spawn (lambda () (ps-loop (map) (map) (map) (map))) nil))
 

@@ -135,20 +135,17 @@
              (bkt (meta-bkt (wref w off))))
         (i64-vec-set w off (pack-meta bkt new-ht)))))
 
-  ;; Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (handles exp <= cur & 61-bit delta overflow).
+  ;; Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow branchlessly via i64-clz.
   (def- bucket-for ((cur i64) (exp i64)) -> i64
     (cond
       ((fx<= exp cur) (fxand (fx+ cur 1) 31))
       ((and (fx< cur 0) (fx> exp (fx+ 1152921504606846975 cur))) (w-bkt-ovf))
       (t
        (let ((d (fx- exp cur)))
-         (cond
-           ((fx< d 32) (fxand exp 31))
-           ((fx< d 1024) (fx+ 32 (fxand (fxshr exp 5) 31)))
-           ((fx< d 32768) (fx+ 64 (fxand (fxshr exp 10) 31)))
-           ((fx< d 1048576) (fx+ 96 (fxand (fxshr exp 15) 31)))
-           ((fx< d 33554432) (fx+ 128 (fxand (fxshr exp 20) 31)))
-           (t (w-bkt-ovf)))))))
+         (if (fx>= d 33554432)
+           (w-bkt-ovf)
+           (let ((lvl (fxshr (fx* (fx- 63 (i64-clz d)) 52) 8)))
+             (fxor (fxshl lvl 5) (fxand (fxshr exp (fx* lvl 5)) 31))))))))
 
   ;; Copy n words from src into dst in place (4x-unrolled, dst param 0 for __pwf, high-offset-first BCE + unboxed wref).
   (def- copy-words ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -217,17 +214,6 @@
                                 w1)))
           (i64-vec-set w2 (fx+ nb 3) (pack-meta (w-bkt-none) (meta-ht meta)))))))
 
-  ;; Allocate a node id from the freelist or pool bump pointer, storing the id in W-RET0 (high-offset-first BCE).
-  (def- wheel-alloc-node ((w !i64-vec)) -> !i64-vec
-    (let ((fh (wref w (w-off-free))))
-      (if (fx>= fh 0)
-        (let ((nf (wref w (fx+ (node-base fh) 2))))
-          (i64-vec-set (i64-vec-set w (w-off-ret0) fh) (w-off-free) nf))
-        (let* ((plen (wref w (w-off-plen)))
-               (pcap (wref w (w-off-pcap)))
-               ((w1 !i64-vec) (if (fx>= plen pcap) (wheel-grow w) w)))
-          (i64-vec-set (i64-vec-set w1 (w-off-ret0) plen) (w-off-plen) (fx+ plen 1))))))
-
   ;; Push detached node nid onto the freelist (high-offset-first BCE).
   (def- wheel-free-node ((w !i64-vec) (nid i64)) -> !i64-vec
     (let* ((fh (wref w (w-off-free)))
@@ -252,13 +238,18 @@
       (i64-vec-set (i64-vec-set w2 (fx+ nb 3) (pack-meta (w-bkt-none) (meta-ht meta)))
                    (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))))
 
-  ;; Shared new-node allocation + bucket link + live increment helper (deduplicates wheel-schedule branches).
+  ;; Allocate a node id from freelist or bump pointer, link into bkt, increment live, and store nid in W-RET0 (0 ret0 reload!).
   (def- wheel-alloc-link ((w !i64-vec) (bkt i64) (ht i64) (exp i64)) -> !i64-vec
-    (let* (((w1 !i64-vec) (wheel-alloc-node w))
-           (nid (wref w1 (w-off-ret0)))
+    (let* ((fh (wref w (w-off-free)))
+           (nid (if (fx>= fh 0) fh (wref w (w-off-plen))))
+           ((w1 !i64-vec)
+             (if (fx>= fh 0)
+               (i64-vec-set w (w-off-free) (wref w (fx+ (node-base fh) 2)))
+               (let (((w0 !i64-vec) (if (fx>= nid (wref w (w-off-pcap))) (wheel-grow w) w)))
+                 (i64-vec-set w0 (w-off-plen) (fx+ nid 1)))))
            ((w2 !i64-vec) (wheel-link w1 nid bkt ht exp))
            (live (wref w2 (w-off-live))))
-      (i64-vec-set w2 (w-off-live) (fx+ live 1))))
+      (i64-vec-set (i64-vec-set w2 (w-off-ret0) nid) (w-off-live) (fx+ live 1))))
 
   ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (fast path for new old-nid < 0 & same-bucket).
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec

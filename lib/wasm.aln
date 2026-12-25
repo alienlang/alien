@@ -881,10 +881,10 @@
   (defmacro mem-to-hot (pc st sp mem fuel)
     `(let* ((pc# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem) ((st# !i32-vec) ,st))
        (run-loop st# ,(sym "px") code frames tab0 maxd pc# sp# fp mem# msz fl# depth)))
-  ;; Continues after a scalar store: skips hot-mem-step! in 1 compare when next op >= 240 (241..255 run in run-hot__pwf!).
+  ;; Continues after a scalar store in store-active mode (hot-mem-step!/hot-mem-ext!), exiting directly on fused ops 240..254.
   (defmacro store-at (pc sp mem fuel)
-    `(let* ((pc0# ,pc) (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem)
-            (pc# (if (fx>= (cref code pc0#) 240) pc0# (fx- -2 pc0#))))
+    `(let* ((pc0# ,pc) (nx# (cref code pc0#)) (pc# (if (and (fx>= nx# 240) (fx< nx# 255)) pc0# (fx- -2 pc0#)))
+            (sp# ,sp) (fl# ,fuel) ((mem# !i32-vec) ,mem))
        (run-loop st1 ,(sym "px") code frames tab0 maxd pc# sp# fp1 mem# msz fl# depth1)))
 
   ;; Binds names to the top value-stack slots in order as u32 values from !i32-vec st.
