@@ -1527,7 +1527,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command -v swift && command -v xcodebuild && command -v libtool
+          command -v swift
+          command -v xcodebuild
+          command -v libtool
           export PATH="$PWD/build:$PATH"
           pkg=build/swift-smoke
           ./tools/scripts/build-xcframework.aln --file ci-artifacts/lib.aln --name AlienSmoke \
@@ -1549,22 +1551,44 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          command -v xcrun && command -v xcodebuild
+          command -v xcrun
+          command -v xcodebuild
           if ! xcrun -sdk macosx metal --version; then
             xcodebuild -downloadComponent MetalToolchain
           fi
           xcrun -sdk macosx metal --version
-          build/alien-run --lib-dir lib ext/ml/kernels/emit_shaders_cli.aln --out-dir build --only metal-msl
-          build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+          phys_pwd=$(pwd -P)
+          export PATH="$phys_pwd/build:$PATH"
+          diag_alien_run_err() {
+            local rc=$?
+            set +x
+            echo "DIAG: alien-run failed (rc=$rc) phys_pwd=$phys_pwd pwd=$(pwd -P)" >&2
+            ls -ld -- "$phys_pwd/build" "$phys_pwd/build/alien-run" >&2 || true
+            local sh_rc=0
+            # shellcheck disable=SC2016
+            if /usr/bin/env -u SHELLOPTS -u BASHOPTS /bin/sh -c '[ -x "$1" ]' _ "$phys_pwd/build/alien-run"; then
+              echo "DIAG: sh [ -x ] ok" >&2
+            else
+              sh_rc=$?
+              echo "DIAG: sh [ -x ] failed (rc=$sh_rc)" >&2
+            fi
+            return "$rc"
+          }
+          trap diag_alien_run_err ERR
+          set -x
+          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/emit_shaders_cli.aln --out-dir build --only metal-msl
+          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
             --src ext/ml/kernels/w5a_metal_dw_recsys_leaves.aln --quoted-def xa-w5a-metal-dw-recsys-leaves-src \
             --visibility hidden --platform macos --minos 14.0 --out build/w5a_metal_dw_recsys_leaves.o --alien build/alien --verifier build/alien-ir-verify
-          build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
             --src ext/ml/kernels/rt_neon_leaves.aln --quoted-def auto \
             --target aarch64-none --format macho64 --visibility hidden --platform macos --minos 14.0 \
             --out build/rt_neon_leaves.o --alien build/alien --verifier build/alien-ir-verify
-          build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
+          "$phys_pwd/build/alien-run" --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --repo . \
             --src ext/ml/kernels/rt_vk_metal_leaves.aln --quoted-def auto \
             --visibility hidden --platform macos --minos 14.0 --out build/rt_vk_metal_leaves.o --alien build/alien --verifier build/alien-ir-verify
+          set +x
+          trap - ERR
           xcrun -sdk macosx clang -arch arm64 -march=armv8.2-a+dotprod -fobjc-arc -O2 \
             -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror -DALIEN_ML_HAVE_GENERATED_MSL -DALIEN_ML_HAVE_W5A_LEAVES -DALIEN_ML_HAVE_NEON_GEMM_LEAVES \
             -DALIEN_ML_HAVE_C1_METAL_LEAVES -I. -Iext/ml -Ibuild \
