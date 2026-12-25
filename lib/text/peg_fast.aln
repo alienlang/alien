@@ -1656,7 +1656,7 @@
       (vec-set np idx nd)))
 
   ;; Extracts children kpool[kbase..kbase+nkids) for nkids >= 3 into a fresh immutable child vector (inline up to 8 kids).
-  (def- take-kids-3p ((kp (&vec syn/PegNode)) (kbase i64) (nkids i64) (emp (vec syn/PegNode))) -> (vec syn/PegNode)
+  (def- take-kids-3p ((kp (&vec syn/PegNode)) (kbase i64) (nkids i64)) -> (vec syn/PegNode)
     (case nkids
       (3 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2))))
       (4 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3))))
@@ -1664,7 +1664,7 @@
       (6 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5))))
       (7 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6))))
       (8 (vec (vec-ref kp kbase) (vec-ref kp (fx+ kbase 1)) (vec-ref kp (fx+ kbase 2)) (vec-ref kp (fx+ kbase 3)) (vec-ref kp (fx+ kbase 4)) (vec-ref kp (fx+ kbase 5)) (vec-ref kp (fx+ kbase 6)) (vec-ref kp (fx+ kbase 7))))
-      (else (copy-node-slice (vec-make nkids (syn/make-pegnode "" 0 0 "" emp)) 0 kp kbase nkids))))
+      (else (vec-sub kp kbase (fx+ kbase nkids)))))
 
   ;; Inline kpool write macro avoiding helper call overhead on every AST node.
   (defmacro kput! (kp idx nd emp)
@@ -1674,7 +1674,7 @@
   (defmacro take-kids! (kp kbase nkids emp)
     `(let ((tk-b ,kbase) (tk-n ,nkids))
        (cond ((fx= tk-n 0) ,emp) ((fx= tk-n 2) (vec (vec-ref ,kp tk-b) (vec-ref ,kp (fx+ tk-b 1))))
-             ((fx= tk-n 1) (vec (vec-ref ,kp tk-b))) (t (take-kids-3p ,kp tk-b tk-n ,emp)))))
+             ((fx= tk-n 1) (vec (vec-ref ,kp tk-b))) (t (take-kids-3p ,kp tk-b tk-n)))))
 
   ;; Direct-mapped 4096-entry write-once 16B-aligned AoS intern table probe (k0 at 2*h, w1 at 2*h+1; 1 cache line & 1 4K page!).
   (def- intern-probe-slow ((inp str) (a i64) (span i64) (sck !i64-vec) (sc (&vec str))) -> !i64-vec
@@ -1805,11 +1805,11 @@
              (if (fx>= open-d max-d) (r/Err "limit: max-ast-depth exceeded")
                (let* ((a (fxand ev 134217727)) (span (fxand (fxshr ev 27) 65535))
                       (rnm (vec-ref cnames (fxshr ev 43))) (h0 (intern-hit-in-fb! inp inplen a span sck intern-hit-long)))
-                 (if (fx>= h0 0)
-                   (build-leaf-nolr (kput! kpool kdep (syn/make-pegnode rnm a (fx+ a span) (vec-ref sc h0) emp) emp)
+                 (if (fx>= h0 -2)
+                   (build-leaf-nolr (kput! kpool kdep (syn/make-pegnode rnm a (fx+ a span) (leaf-txt-fast! inp a span h0 sc) emp) emp)
                      cnames emp cap inp cd nx (fx+ fk 1) fstk sck sc (fx+ dn 1))
-                   (let* (((sck1 !i64-vec) (if (fx>= h0 -2) sck (intern-probe-slow inp a span sck sc)))
-                          (pr (if (fx>= h0 -2) h0 (i64-vec-ref sck1 12288))) (txt (leaf-txt-fast! inp a span pr sc))
+                   (let* (((sck1 !i64-vec) (intern-probe-slow inp a span sck sc))
+                          (pr (i64-vec-ref sck1 12288)) (txt (leaf-txt-fast! inp a span pr sc))
                           ((sc2 (!vec str)) (if (fx< pr -10) (vec-set sc (fx- -11 pr) txt) sc)))
                      (build-leaf-nolr (kput! kpool kdep (syn/make-pegnode rnm a (fx+ a span) txt emp) emp)
                        cnames emp cap inp cd nx (fx+ fk 1) fstk sck1 sc2 (fx+ dn 1)))))))
@@ -1875,8 +1875,8 @@
              (if (fx>= open-d max-d) (r/Err "limit: max-ast-depth exceeded")
                (let* ((a (fxand ev 134217727)) (span (fxand (fxshr ev 27) 65535))
                       (rnm (vec-ref cnames (fxshr ev 43))) (h0 (intern-hit-in-fb! inp inplen a span sck intern-hit-cold)))
-                 (if (fx>= h0 0)
-                   (let ((nd (syn/make-pegnode rnm a (fx+ a span) (vec-ref sc h0) emp)))
+                 (if (fx>= h0 -2)
+                   (let ((nd (syn/make-pegnode rnm a (fx+ a span) (leaf-txt-fast! inp a span h0 sc) emp)))
                      (if (fx< nx clen)
                        (let ((wev (i64-vec-ref cap nx)))
                          (cond
@@ -1899,9 +1899,9 @@
                               (if (not (fx= (fxshr w2 57) 3))
                                 (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))
                                 (let* ((a1 (fxand wev 134217727)) (sp1 (fxand (fxshr wev 27) 65535)) (h1 (intern-hit-in-fb! inp inplen a1 sp1 sck intern-hit-cold)))
-                                  (if (fx< h1 0)
+                                  (if (fx< h1 -2)
                                     (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))
-                                    (let* ((nd1 (syn/make-pegnode (vec-ref cnames (fxshr wev 43)) a1 (fx+ a1 sp1) (vec-ref sc h1) emp))
+                                    (let* ((nd1 (syn/make-pegnode (vec-ref cnames (fxshr wev 43)) a1 (fx+ a1 sp1) (leaf-txt-fast! inp a1 sp1 h1 sc) emp))
                                            (sp2 (fxand w2 134217727))
                                            (wnd (syn/make-pegnode (vec-ref cnames (fxand (fxshr w2 43) 16383)) sp2 (fx+ sp2 (fxand (fxshr w2 27) 65535)) "" (vec nd nd1))))
                                       (if (and (fx>= kdep 1) (fx< (fx+ idx 3) clen))
@@ -1915,8 +1915,8 @@
                                         (build-leaf-lr (kput! kpool kdep wnd emp) cnames emp cap inp cd (fx+ idx 3) (fx+ fk 1) fstk (hput! hpool kdep 2) sck sc (fx+ dn 3)))))))))
                            (t (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1)))))
                        (build-leaf-lr (kput! kpool kdep nd emp) cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck sc (fx+ dn 1))))
-                   (let* (((sck1 !i64-vec) (if (fx>= h0 -2) sck (intern-probe-slow inp a span sck sc)))
-                          (pr (if (fx>= h0 -2) h0 (i64-vec-ref sck1 12288))) (txt (leaf-txt-fast! inp a span pr sc))
+                   (let* (((sck1 !i64-vec) (intern-probe-slow inp a span sck sc))
+                          (pr (i64-vec-ref sck1 12288)) (txt (leaf-txt-fast! inp a span pr sc))
                           ((sc2 (!vec str)) (if (fx< pr -10) (vec-set sc (fx- -11 pr) txt) sc)))
                      (build-leaf-lr (kput! kpool kdep (syn/make-pegnode rnm a (fx+ a span) txt emp) emp)
                        cnames emp cap inp cd nx (fx+ fk 1) fstk (hput! hpool kdep 1) sck1 sc2 (fx+ dn 1)))))))
