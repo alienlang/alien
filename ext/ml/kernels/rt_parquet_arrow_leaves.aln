@@ -9,7 +9,7 @@
 ;;; and RPC verb classification.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
 
-;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_parquet_ops.h.
+;; The C header pins the shared schema, message, view and projection records. CSR uses a 12-word request.
 (def xa-pqa-layout-src ()
   '(
     ;; Column schema descriptor using offsets into metadata buffer (96 bytes; mirrors PqColDesc).
@@ -602,8 +602,7 @@
     (def- pqa_bucket ((h i64) (buckets i64)) -> i64
       (if (= buckets 0) (return h))
       (if (= (bit-and buckets (- buckets 1)) 0) (return (bit-and h (- buckets 1))))
-      (let ((q i64 (call-leaf w3_udiv64 h buckets)))
-        (return (- h (* q buckets)))))
+      (return (urem h buckets)))
 
     ;; MurmurHash3-32 32-bit key mixer matching rt_featprep_ops.h bit-for-bit.
     (def- pqa_m32_key ((x i64)) -> i64
@@ -742,7 +741,8 @@
           (if (u< (len list_buf) need) (return 0))
           (let ((prev i64 first) (i i64 0))
             (while (<= i n)
-              (let ((k i64 (call-leaf pqa_le list_buf (* (+ start i) lw) lw)))
+              (let* ((at_off i64 (* (+ start i) lw))
+                     (k i64 (if (= lw 4) (load-u32 list_buf at_off) (load-u64 list_buf at_off))))
                 (if (or (u< k prev) (u> k last)) (return 0))
                 (put-u64! out_offs (shl i 3) (- k first))
                 (set! prev k))
@@ -765,7 +765,7 @@
           (if (or (u< (len data_buf) (* last w)) (u< (len out_vals) (shl cnt 3))) (return 0))
           (let ((i i64 first))
             (while (< i last)
-              (let* ((raw i64 (call-leaf pqa_le data_buf (* i w) w))
+              (let* ((raw i64 (if (= w 4) (load-u32 data_buf (* i 4)) (load-u64 data_buf (* i 8))))
                      (id i64 (if (= w 4) (call-leaf w3_sext32 raw) raw))
                      (out_v i64 id))
                 (if (= mode 5)
@@ -817,22 +817,136 @@
 
 ;; Projection token parser, hex path decoder, row-group binary search, and RPC verb classifier.
 (def xa-pqa-proj-b-src ()
+  (append (xa-pqa-tokens) (xa-pqa-batches) (xa-pqa-csr)))
+
+;; CSR range and emission share one request: PqaOffReq, then PqaIntProjReq.
+(def- xa-pqa-csr ()
+  '(
+    ;; Validate all endpoints before tensor allocation. Width zero denotes a byte column.
+    (def pqa_csr_plan ((ls (slice u8)) (io (slice u8 mut)) (count i64) (bytes i64) (sw i64) (str_len i64)) -> i64
+      (if (or (slice-null? io) (and (slice-null? ls) (!= (len ls) 0))
+              (< (len io) 96) (< (len ls) 0) (< bytes 0) (< str_len 0) (< count 0)) (return -1))
+      (let* ((lw i64 (field-get PqaOffReq lw io 0)) (start i64 (field-get PqaOffReq start io 0))
+             (n i64 (field-get PqaOffReq n io 0)) (w i64 (field-get PqaIntProjReq w io 40))
+             (a i64 start) (b i64 (+ start n)))
+        (if (or (< start 0) (< n 0) (< b 0)) (return -1))
+        (if (!= lw 0)
+          (progn
+            (if (or (and (!= lw 4) (!= lw 8)) (>= b (udiv (len ls) lw))) (return -1))
+            (set! a (if (= lw 4) (load-u32 ls (* a 4)) (load-u64 ls (* a 8))))
+            (set! b (if (= lw 4) (load-u32 ls (* b 4)) (load-u64 ls (* b 8))))))
+        (if (or (u> a b) (u> b count)) (return -1))
+        (if (= w 0)
+          (if (and (!= a b) (or (and (!= sw 4) (!= sw 8)) (>= b (udiv str_len sw)))) (return -1))
+          (if (or (and (!= w 4) (!= w 8)) (> b (udiv bytes w))) (return -1)))
+        (field-put! PqaOffReq first io 0 a) (field-put! PqaOffReq last io 0 b)
+        (field-put! PqaIntProjReq first io 40 a) (field-put! PqaIntProjReq last io 40 b)
+        (return (- b a))))
+
+    ;; Check each string interval before hashing the borrowed subrange, including empty strings.
+    (def pqa_csr_bytes ((data (slice u8)) (strs (slice u8)) (sw i64) (req (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? req) (slice-null? strs) (slice-null? out) (and (slice-null? data) (!= (len data) 0))
+              (< (len req) 56) (< (len strs) 0) (< (len data) 0) (< (len out) 0) (and (!= sw 4) (!= sw 8))) (return 0))
+      (let* ((a i64 (field-get PqaIntProjReq first req 0)) (b i64 (field-get PqaIntProjReq last req 0))
+             (alg i64 (field-get PqaIntProjReq alg req 0)) (seed i64 (field-get PqaIntProjReq seed req 0))
+             (buckets i64 (field-get PqaIntProjReq buckets req 0)) (i i64 a))
+        (if (or (u> a b) (u>= b (udiv (len strs) sw)) (> (- b a) (shr (len out) 3))) (return 0))
+        (let ((lo i64 (if (= sw 4) (load-u32 strs (* a 4)) (load-u64 strs (* a 8)))))
+          (while (< i b)
+            (let ((hi i64 (if (= sw 4) (load-u32 strs (* (+ i 1) 4)) (load-u64 strs (* (+ i 1) 8)))))
+              (if (or (u< hi lo) (u> hi (len data))) (return 0))
+              (slice-sub value data lo (- hi lo))
+              (put-u64! out (* (- i a) 8) (call-leaf pqa_as_hash_bytes_bucket value alg seed buckets))
+              (set! lo hi))
+            (set! i (+ i 1))))
+        (return 1)))))
+
+;; Compact groups and schema descriptors stay in their wire-leaf layouts for the reader lifetime.
+(def- xa-pqa-batches ()
+  '(
+    ;; Plan one batch from 32-byte footer groups, counting duplicate dense projections but
+    ;; only distinct wide caches. Return the group index, or -1 before indexing a bad range.
+    (def pqa_batch_plan ((groups (slice u8)) (cols (slice u8)) (proj (slice u8)) (row i64) (want i64)
+                         (arrow i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? groups) (slice-null? cols) (slice-null? proj) (slice-null? out)
+              (<= (len groups) 0) (> (len groups) 2097152) (<= (len cols) 0) (> (len cols) 6144)
+              (<= (len proj) 0) (> (len proj) 6656) (< (len out) 40) (< row 0) (<= want 0) (> want 1048576))
+        (return -1))
+      (let* ((ng i64 (shr (len groups) 5)) (nc i64 (udiv (len cols) (sizeof PqaColDesc)))
+             (ix i64 (call-leaf pqa_lower_bound groups ng row 32))
+             (dense i64 0) (wide i64 0) (seen i64 0) (p i64 0))
+        (if (>= ix ng) (return -1))
+        (let* ((base i64 (shl ix 5)) (off i64 (- row (load-u64 groups base)))
+               (rows i64 (load-u64 groups (+ base 8))) (left i64 (- rows off))
+               (window i64 (- 65536 (bit-and off 65535))))
+          (if (or (u< row (load-u64 groups base)) (u> rows (- 9223372036854775807 (load-u64 groups base)))
+                  (u>= off rows)) (return -1))
+          (if (and (= arrow 0) (> left window)) (set! left window))
+          (put-u64! out 0 off) (put-u64! out 8 left) (put-u64! out 16 (if (< left want) left want)))
+        (while (< p (len proj))
+          (if (< (- (len proj) p) (sizeof PqaProjOut)) (return -1))
+          (let* ((i i64 (field-get PqaProjOut col proj p)) (mode i64 (field-get PqaProjOut mode proj p)))
+            (if (u>= i nc) (return -1))
+            (if (or (= mode 1) (= mode 2)) (set! dense (+ dense 1)))
+            (let ((bit i64 (shl 1 i)) (c i64 (* i (sizeof PqaColDesc))))
+              (if (and (= (bit-and seen bit) 0) (or (!= (field-get PqaColDesc list_w cols c) 0)
+                                                    (= (field-get PqaColDesc type_id cols c) 5)))
+                (set! wide (+ wide 1)))
+              (set! seen (bit-or seen bit))))
+          (set! p (+ p (sizeof PqaProjOut))))
+        (put-u64! out 24 dense)
+        ;; At most 64 distinct columns: the smallest share is 1 MiB.
+        (put-u64! out 32 (if (<= wide 8) 8388608 (udiv 67108864 wide)))
+        (return ix)))
+
+    ;; Marshal the validated record and schema directly into the existing views verifier.
+    (def pqa_record_views ((hdr (slice u8)) (body (slice u8)) (cols (slice u8)) (msg (slice u8))
+                           (io (slice u8 mut))) -> i64
+      (if (or (slice-null? hdr) (slice-null? cols) (slice-null? msg) (slice-null? io)
+              (and (slice-null? body) (!= (len body) 0))
+              (< (len io) 6208) (< (len msg) 80) (< (len cols) 0) (> (len cols) 6144)) (return 1))
+      (let ((nc i64 (udiv (len cols) (sizeof PqaColDesc))) (i i64 0))
+        (slice-memmove! io 0 msg (offsetof PqaMsgOut nodes_off) 32)
+        (field-put! PqaViewsReq ncols io 0 nc)
+        (field-put! PqaViewsReq g_rows io 0 (field-get PqaMsgOut rows msg 0))
+        (while (< i nc)
+          (let ((c i64 (* i (sizeof PqaColDesc))) (o i64 (+ 64 (* i (sizeof PqaColMini)))))
+            (field-put! PqaColMini type_id io o (field-get PqaColDesc type_id cols c))
+            (field-put! PqaColMini list_w io o (field-get PqaColDesc list_w cols c))
+            (field-put! PqaColMini depth io o (field-get PqaColDesc depth cols c))
+            (field-put! PqaColMini arrow_null io o (field-get PqaColDesc arrow_null cols c))
+            (field-put! PqaColMini bits io o (field-get PqaColDesc bits cols c)))
+          (set! i (+ i 1)))
+        (return (call-leaf pqa_as_arrow_validate_views hdr body io))))))
+
+;; Shared token grammar for compact metadata and full schema descriptors.
+(def- xa-pqa-tokens ()
   '(
 
     ;; Parses and validates one projection token "col,mode[,params]" into PqaProjOut (104 B).
     ;; col_meta holds ncols * 8 B: u32 type_id, u32 list_w. Returns 0 PQ_OK, 1 PQ_INVALID, or 6 PQ_TYPE.
     (def pqa_as_parse_projection ((tok (slice u8)) (col_meta (slice u8)) (out (slice u8 mut))) -> i64
+      (return (call-leaf pqa_project tok col_meta out 8 0)))
+
+    ;; Direct descriptor view avoids a second schema table in the reader.
+    (def pqa_project_column ((tok (slice u8)) (cols (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? tok) (slice-null? cols) (slice-null? out)) (return 1))
+      (return (call-leaf pqa_project tok cols out (sizeof PqaColDesc) (offsetof PqaColDesc type_id))))
+
+    ;; The two supported strides both leave eight readable bytes at base.
+    (def- pqa_project ((tok (slice u8)) (col_meta (slice u8)) (out (slice u8 mut)) (stride i64) (base i64)) -> i64
       (if (or (< (len tok) 0) (< (len col_meta) 0) (< (len out) (sizeof PqaProjOut))) (return 1))
       (field-put! PqaProjOut status out 0 1)
-      (let* ((n i64 (len tok)) (ncols i64 (shr (len col_meta) 3))
+      (let* ((n i64 (len tok)) (ncols i64 (udiv (len col_meta) stride))
              (c0 i64 (call-leaf pqa_next_comma tok 0)))
         (if (>= c0 n) (return 1))
         (put-u64! out 0 8)
         (if (= (call-leaf pqa_parse_u64 tok 0 c0 out) 0) (return 1))
         (let ((col i64 (field-get PqaProjOut col out 0)))
           (if (u>= col ncols) (return 1))
-          (let* ((cty i64 (load-u32 col_meta (shl col 3)))
-                 (clw i64 (load-u32 col_meta (+ (shl col 3) 4)))
+          (let* ((off i64 (+ base (* col stride)))
+                 (cty i64 (load-u32 col_meta off))
+                 (clw i64 (load-u32 col_meta (+ off 4)))
                  (m0 i64 (+ c0 1)) (m1 i64 (call-leaf pqa_next_comma tok m0))
                  (mlen i64 (- m1 m0)) (mode i64 -1) (alg i64 0))
             (if (= cty 0) (progn (field-put! PqaProjOut status out 0 6) (return 6)))
@@ -915,13 +1029,18 @@
             (put! out nb 0)
             (return nb)))))
 
-    ;; Binary-searches PqGroup[ngroups] (40 B stride: u64 row at +0, u64 rows at +8) for row. Returns group index.
+    ;; Compatibility entry for 40-byte group records (u64 row at +0, u64 rows at +8). The reader's
+    ;; 32-byte PqGroup goes through pqa_batch_plan. Returns the group index.
     (def pqa_as_find_group ((groups (slice u8)) (ngroups i64) (row i64)) -> i64
       (if (or (<= ngroups 0) (u> ngroups 230584300921369395) (< (len groups) (* ngroups 40))) (return 0))
+      (return (call-leaf pqa_lower_bound groups ngroups row 40)))
+
+    ;; Skip empty groups and find the first exclusive end greater than row.
+    (def- pqa_lower_bound ((groups (slice u8)) (ngroups i64) (row i64) (stride i64)) -> i64
       (let ((lo i64 0) (hi i64 ngroups))
         (while (< lo hi)
           (let* ((mid i64 (+ lo (shr (- hi lo) 1)))
-                 (off i64 (* mid 40))
+                 (off i64 (* mid stride))
                  (g_end i64 (+ (load-u64 groups off) (load-u64 groups (+ off 8)))))
             (if (u<= g_end row) (set! lo (+ mid 1)) (set! hi mid))))
         (return lo)))

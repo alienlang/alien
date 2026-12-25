@@ -7,6 +7,12 @@
 
 ;; Returns the Typed Alien-S module forms for Wave 5A CUDA kernel & plan leaves.
 (def xa-w5a-cuda-plan-leaves-src ()
+  (append (xa-w5a-layouts) (xa-w5a-slots) (xa-w5a-matrix) (xa-w5a-quant)
+          (xa-w5a-rotations) (xa-w5a-gaps) (xa-w5a-packing) (xa-w5a-sweep)
+          (xa-w5a-spans) (xa-w5a-adamw) (xa-w5a-intervals) (xa-w5a-blocks)))
+
+;; Pin descriptor layouts and share unsigned range checks between matrix planners.
+(def- xa-w5a-layouts ()
   '(
     ;; Generic 8-byte u64, 4-byte u32, and 1-byte u8 views for slice indexing.
     (struct-layout W5aU64 (v u64))
@@ -120,7 +126,11 @@
             (if (or (< snum 0) (u< snum need)) (return 0))
             (if (and (!= req_align16 0) (!= (bit-and sptr 15) 0)) (return 0))
             (return 1)))))
+))
 
+;; Validate slot spans and compute the two LT_GEMM workspace alternatives.
+(def- xa-w5a-slots ()
+  '(
     ;; Validates W4T expert stack (rows x cols per expert) + ids/offs/pairs slots.
     ;; kind=0 (GU): rows=2*I, cols=D, o_idx=4; kind=1 (DN): rows=D, cols=I, o_idx=5.
     (def- w5a_cp_mw_dims_ok ((req (slice u8)) (slots (slice u8)) (kind i64)) -> i64
@@ -181,11 +191,64 @@
     ;;   dn_n8 rows/block = 512 (2^9), dn_n32 rows/block = 256 (2^8)
     ;; -----------------------------------------------------------------------
 
-    ;; Unified validator/planner for DSTC_MOE_GU (kind=0), DSTC_MOE_DN (kind=1), DSTC_ROUTE (kind=2).
+    ;; LT_GEMM matrix workspace request (kind 3): W7 has validated the five 48-byte
+    ;; RtPoSlotMeta operands. Keep the old 64-byte MoE request and its errors distinct.
+    (struct-layout W5aLtReq (kind i64) (ep i64) (odt i64) (m i64) (n i64)
+      (warm i64) (ta i64) (tb i64) (classic_need u64))
+    (struct-layout W5aLtPlan (bias_len i64) (lt_need i64) (classic_need u64)
+      (bgrad u32) (bias_m u32) (dry u32) (cast_bias u32) (cast_out u32)
+      (convert u32) (preload u32) (row_sum u32) (allow_lt u32) (legacy_bias_ok u32))
+
+    ;; Plan fused casts, the capture warm-up bias substitute and the classic reduction axis.
+    ;; A negative Lt size is deferred: an unavailable/memoized route must still fall back.
+    (def- w5a_cp_lt_workspace ((req (slice u8)) (sl (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (!= (len req) (sizeof W5aLtReq)) (!= (len sl) 240) (slice-null? sl)) (return -1))
+      (let* ((ep i64 (field-get W5aLtReq ep req 0)) (odt i64 (field-get W5aLtReq odt req 0))
+             (m i64 (field-get W5aLtReq m req 0)) (n i64 (field-get W5aLtReq n req 0))
+             (classic i64 (field-get W5aLtReq classic_need req 0))
+             (dt i64 (load-u64 sl 8)) (hb i64 (bit-and (load-u64 sl 96) 1))
+             (bd i64 (load-u64 sl 104)) (bp i64 (load-u64 sl 120))
+             (hc i64 (bit-and (load-u64 sl 144) 1)) (cd i64 (load-u64 sl 152))
+             (bg i64 (if (or (= ep 256) (= ep 512) (= ep 152) (= ep 208)) 1 0))
+             (a i64 (if (= ep 512) 1 0)) (bl i64 (if (= a 1) m n))
+             (dry i64 (if (and (= bg 1) (!= (field-get W5aLtReq warm req 0) 0)) 1 0))
+             (bc i64 (if (and (!= hb 0) (!= bd dt)) 1 0)) (oc i64 (if (!= odt dt) 1 0))
+             (tmp i64 (bit-or bc (bit-and dry hb))) (sz i64 (if (= dt 0) 4 2)))
+        (if (or (<= m 0) (<= n 0) (> m 2147483647) (> n 2147483647) (u> classic 68719476736)
+                (u> (field-get W5aLtReq ta req 0) 1) (u> (field-get W5aLtReq tb req 0) 1)
+                (u> (field-get W5aLtReq warm req 0) 1) (and (!= dt 0) (!= dt 7) (!= dt 8))) (return -1))
+        (let* ((bias i64 (if (= tmp 0) 0 (bit-and (+ (* bl sz) 255) -256)))
+               (dst i64 (if (= oc 0) 0 (* (* m n) sz)))
+               (need i64 (if (u> dst 68719476736) -1 (+ bias (bit-and (+ dst 255) -256)))))
+          (field-put! W5aLtPlan bias_len out 0 bl)
+          (field-put! W5aLtPlan lt_need out 0 need)
+          (field-put! W5aLtPlan classic_need out 0 (+ classic (if (= dry 0) 0 (bit-and (+ (* bl 4) 255) -256))))
+          (field-put! W5aLtPlan bgrad out 0 bg)
+          (field-put! W5aLtPlan bias_m out 0 a)
+          (field-put! W5aLtPlan dry out 0 dry)
+          (field-put! W5aLtPlan cast_bias out 0 tmp)
+          (field-put! W5aLtPlan cast_out out 0 oc)
+          (field-put! W5aLtPlan convert out 0 (bit-or bc oc))
+          (field-put! W5aLtPlan preload out 0
+            (if (or (!= dt 0) (!= odt 0) (and (!= hb 0) (!= bd 0)) (and (!= hc 0) (!= cd 0))) 1 0))
+          (field-put! W5aLtPlan row_sum out 0
+            (if (= a 1) (if (= (field-get W5aLtReq ta req 0) 0) 1 0) (field-get W5aLtReq tb req 0)))
+          (field-put! W5aLtPlan allow_lt out 0
+            (if (or (and (!= hc 0) (!= cd dt)) (and (or (= ep 256) (= ep 512)) (!= bc 0))
+                    (and (!= bg 0) (!= hb 0) (= bd dt) (!= (bit-and bp 255) 0))) 0 1))
+          (field-put! W5aLtPlan legacy_bias_ok out 0 (if (and (!= bc 0) (!= (bit-and bp 15) 0)) 0 1))
+          (return 0))))
+))
+
+;; Dispatch matrix workspace requests by operation and operand layout.
+(def- xa-w5a-matrix ()
+  '(
+    ;; Unified matrix planner for DSTC_MOE_GU (0), DSTC_MOE_DN (1), DSTC_ROUTE (2) and LT_GEMM (3).
     ;; Returns 0 on success or negative error code (-1 dim, -2 slot/align, -3 alias).
     (def w5a_cp_mw_plan ((req (slice u8)) (slots (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) 64) (< (len out) 64)) (return -1))
+      (if (or (< (len req) 64) (< (len out) 64) (slice-null? req) (slice-null? out)) (return -1))
       (let ((kind i64 (field-get W5aMwReq kind req 0)))
+        (if (= kind 3) (return (call-leaf w5a_cp_lt_workspace req slots out)))
         (if (= kind 0)
           (let ((t_dim i64 (field-get W5aMwReq d0 req 0))
                 (i_dim i64 (field-get W5aMwReq d1 req 0))
@@ -285,7 +348,11 @@
                 (field-put! W5aMwOut gx out 0 t_dim)
                 (return 0)))))
         (return -1)))
+))
 
+;; Check quantized MoE operands and prepare aligned arena items.
+(def- xa-w5a-quant ()
+  '(
     ;; -----------------------------------------------------------------------
     ;; 2. q3_bf16_dispatch.h leaves
     ;; -----------------------------------------------------------------------
@@ -393,7 +460,11 @@
         (field-put! W5aAvlNode height buf uo (+ (if (> hl hr) hl hr) 1))
         (field-put! W5aAvlNode max_sz buf uo mx)
         (return 0)))
+))
 
+;; Maintain the balanced free-gap tree and its subtree maxima.
+(def- xa-w5a-rotations ()
+  '(
     ;; Right-rotates AVL subtree rooted at y, returning new root x.
     (def- w5a_cp_avl_rot_r ((buf (slice u8 mut)) (nbase i64) (y i64)) -> i64
       (let* ((yo i64 (+ nbase (* (- y 1) 40)))
@@ -532,7 +603,11 @@
                 (return 0)))
             (set! cur (if (u< old_off coff) (field-get W5aAvlNode left buf co) (field-get W5aAvlNode right buf co)))))
         (return 0)))
+))
 
+;; Coalesce released intervals and track pending expirations in a min-heap.
+(def- xa-w5a-gaps ()
+  '(
     ;; Finds the lowest-offset free gap in AVL tree root with sz >= need in O(log n), or 0 if none.
     (def- w5a_cp_avl_first_fit ((buf (slice u8 mut)) (nbase i64) (root i64) (need i64)) -> i64
       (if (= root 0) (return 0))
@@ -657,7 +732,94 @@
               (set! pos sm)))
           (field-put! W5aU32 v buf (+ hbase (shl pos 2)) last)
           (return top))))
+))
 
+;; Use bounded best-fit packing for small plans.
+(def- xa-w5a-packing ()
+  '(
+    ;; Largest-first greedy best-fit over offset-sorted placed blocks, limited to 256 items.
+    (def- w5a_cp_pack_small ((io (slice u8 mut)) (buf (slice u8 mut)) (offs (slice u8 mut))
+                              (n i64) (align i64) (redzone i64) (max_b i64) (oh_pad i64)) -> i64
+      (let ((umax i64 -1))
+        (let ((lbase i64 (shl n 5)) (nc i64 0) (raw_sum i64 0) (total i64 0) (i i64 0))
+          (while (< i n)
+            (field-put! W5aU64 v offs (shl i 3) umax)
+            (let* ((item_o i64 (shl i 5))
+                   (nb i64 (field-get W5aArenaItem nbytes buf item_o))
+                   (fl i64 (field-get W5aArenaItem flags buf item_o)))
+              (if (and (!= (bit-and fl 1) 0) (!= nb 0))
+                (let* ((nel i64 (field-get W5aArenaItem numel buf item_o))
+                       (sz i64 (call-leaf w5a_cp_item_sz nb nel fl align redzone oh_pad)))
+                  (if (= sz 0) (return 0))
+                  (field-put! W5aArenaItem nbytes buf item_o sz)
+                  (field-put! W5aArenaItem flags buf item_o 2)
+                  (let ((rs2 i64 (+ raw_sum sz)))
+                    (set! raw_sum (if (u< rs2 raw_sum) umax rs2)))
+                  (set! nc (+ nc 1)))
+                (field-put! W5aArenaItem flags buf item_o 0)))
+            (set! i (+ i 1)))
+          (let ((np i64 0))
+            (while (< np nc)
+              (let ((best_i i64 -1) (best_sz i64 0) (k i64 0))
+                (while (< k n)
+                  (let ((ko i64 (shl k 5)))
+                    (if (= (field-get W5aArenaItem flags buf ko) 2)
+                      (let ((ksz i64 (field-get W5aArenaItem nbytes buf ko)))
+                        (if (or (< best_i 0) (u> ksz best_sz))
+                          (let ()
+                            (set! best_i k)
+                            (set! best_sz ksz))))))
+                  (set! k (+ k 1)))
+                (let* ((bo i64 (shl best_i 5))
+                       (s i64 best_i)
+                       (e i64 (field-get W5aArenaItem last_use buf bo))
+                       (sz i64 best_sz)
+                       (prev_end i64 redzone)
+                       (has_best i64 0)
+                       (best_off i64 0)
+                       (best_gap i64 umax)
+                       (pi i64 0))
+                  (field-put! W5aArenaItem flags buf bo 0)
+                  (while (< pi np)
+                    (let* ((po i64 (+ lbase (shl pi 5)))
+                           (ps i64 (field-get W5aArenaPlaced start_idx buf po))
+                           (pe i64 (field-get W5aArenaPlaced end_idx buf po)))
+                      (if (and (<= ps e) (<= s pe))
+                        (let* ((poff i64 (field-get W5aArenaPlaced offset buf po))
+                               (pend i64 (+ poff (field-get W5aArenaPlaced size buf po))))
+                          (if (u>= poff prev_end)
+                            (let ((gap i64 (- poff prev_end)))
+                              (if (and (u>= gap sz) (u< gap best_gap))
+                                (let ()
+                                  (set! best_gap gap)
+                                  (set! best_off prev_end)
+                                  (set! has_best 1)))))
+                          (if (u> pend prev_end) (set! prev_end pend)))))
+                    (set! pi (+ pi 1)))
+                  (let* ((chosen i64 (if (!= has_best 0) best_off prev_end))
+                         (bend i64 (+ chosen sz))
+                         (ins i64 np))
+                    (if (or (u< bend chosen) (u> bend max_b)) (return 0))
+                    (if (u> bend total) (set! total bend))
+                    (field-put! W5aU64 v offs (shl s 3) chosen)
+                    (while (and (> ins 0)
+                                (u> (field-get W5aArenaPlaced offset buf (+ lbase (shl (- ins 1) 5))) chosen))
+                      (call-leaf w5a_cp_placed_copy buf (+ lbase (shl ins 5)) (+ lbase (shl (- ins 1) 5)))
+                      (set! ins (- ins 1)))
+                    (let ((dst i64 (+ lbase (shl ins 5))))
+                      (field-put! W5aArenaPlaced offset buf dst chosen)
+                      (field-put! W5aArenaPlaced size buf dst sz)
+                      (field-put! W5aArenaPlaced start_idx buf dst s)
+                      (field-put! W5aArenaPlaced end_idx buf dst e))
+                    (set! np (+ np 1)))))))
+          (field-put! W5aArenaIo total io 0 total)
+          (field-put! W5aArenaIo raw_sum io 0 raw_sum)
+          (field-put! W5aArenaIo slots io 0 nc)
+          (return 1))))))
+
+;; Choose the bounded packer or the logarithmic free-gap sweep.
+(def- xa-w5a-sweep ()
+  '(
     ;; Interval packer for CPU (64B + optional ASan redzone) and CUDA (256B + odd-numel f16/bf16 +2B pad) compiled-plan
     ;; scratch arenas. Small/medium plans (n <= 256) pack in descending-size order for tightest best-fit placement;
     ;; large plans (n > 256) run an exact O(n log n) worst-case sweep using an expiry min-heap + size-augmented AVL
@@ -679,82 +841,7 @@
         (if (or (!= (umulh n 64) 0) (< (* n 64) 0)) (return 0))
         (if (or (< (len buf) (* n 64)) (< (len offs) (shl n 3))) (return 0))
         (if (<= n 256)
-          ;; Small/medium plans (n <= 256): largest-first greedy best-fit over offset-sorted placed blocks.
-          (let ((lbase i64 (shl n 5)) (nc i64 0) (raw_sum i64 0) (total i64 0) (i i64 0))
-            (while (< i n)
-              (field-put! W5aU64 v offs (shl i 3) umax)
-              (let* ((item_o i64 (shl i 5))
-                     (nb i64 (field-get W5aArenaItem nbytes buf item_o))
-                     (fl i64 (field-get W5aArenaItem flags buf item_o)))
-                (if (and (!= (bit-and fl 1) 0) (!= nb 0))
-                  (let* ((nel i64 (field-get W5aArenaItem numel buf item_o))
-                         (sz i64 (call-leaf w5a_cp_item_sz nb nel fl align redzone oh_pad)))
-                    (if (= sz 0) (return 0))
-                    (field-put! W5aArenaItem nbytes buf item_o sz)
-                    (field-put! W5aArenaItem flags buf item_o 2)
-                    (let ((rs2 i64 (+ raw_sum sz)))
-                      (set! raw_sum (if (u< rs2 raw_sum) umax rs2)))
-                    (set! nc (+ nc 1)))
-                  (field-put! W5aArenaItem flags buf item_o 0)))
-              (set! i (+ i 1)))
-            (let ((np i64 0))
-              (while (< np nc)
-                (let ((best_i i64 -1) (best_sz i64 0) (k i64 0))
-                  (while (< k n)
-                    (let ((ko i64 (shl k 5)))
-                      (if (= (field-get W5aArenaItem flags buf ko) 2)
-                        (let ((ksz i64 (field-get W5aArenaItem nbytes buf ko)))
-                          (if (or (< best_i 0) (u> ksz best_sz))
-                            (let ()
-                              (set! best_i k)
-                              (set! best_sz ksz))))))
-                    (set! k (+ k 1)))
-                  (let* ((bo i64 (shl best_i 5))
-                         (s i64 best_i)
-                         (e i64 (field-get W5aArenaItem last_use buf bo))
-                         (sz i64 best_sz)
-                         (prev_end i64 redzone)
-                         (has_best i64 0)
-                         (best_off i64 0)
-                         (best_gap i64 umax)
-                         (pi i64 0))
-                    (field-put! W5aArenaItem flags buf bo 0)
-                    (while (< pi np)
-                      (let* ((po i64 (+ lbase (shl pi 5)))
-                             (ps i64 (field-get W5aArenaPlaced start_idx buf po))
-                             (pe i64 (field-get W5aArenaPlaced end_idx buf po)))
-                        (if (and (<= ps e) (<= s pe))
-                          (let* ((poff i64 (field-get W5aArenaPlaced offset buf po))
-                                 (pend i64 (+ poff (field-get W5aArenaPlaced size buf po))))
-                            (if (u>= poff prev_end)
-                              (let ((gap i64 (- poff prev_end)))
-                                (if (and (u>= gap sz) (u< gap best_gap))
-                                  (let ()
-                                    (set! best_gap gap)
-                                    (set! best_off prev_end)
-                                    (set! has_best 1)))))
-                            (if (u> pend prev_end) (set! prev_end pend)))))
-                      (set! pi (+ pi 1)))
-                    (let* ((chosen i64 (if (!= has_best 0) best_off prev_end))
-                           (bend i64 (+ chosen sz))
-                           (ins i64 np))
-                      (if (or (u< bend chosen) (u> bend max_b)) (return 0))
-                      (if (u> bend total) (set! total bend))
-                      (field-put! W5aU64 v offs (shl s 3) chosen)
-                      (while (and (> ins 0)
-                                  (u> (field-get W5aArenaPlaced offset buf (+ lbase (shl (- ins 1) 5))) chosen))
-                        (call-leaf w5a_cp_placed_copy buf (+ lbase (shl ins 5)) (+ lbase (shl (- ins 1) 5)))
-                        (set! ins (- ins 1)))
-                      (let ((dst i64 (+ lbase (shl ins 5))))
-                        (field-put! W5aArenaPlaced offset buf dst chosen)
-                        (field-put! W5aArenaPlaced size buf dst sz)
-                        (field-put! W5aArenaPlaced start_idx buf dst s)
-                        (field-put! W5aArenaPlaced end_idx buf dst e))
-                      (set! np (+ np 1)))))))
-            (field-put! W5aArenaIo total io 0 total)
-            (field-put! W5aArenaIo raw_sum io 0 raw_sum)
-            (field-put! W5aArenaIo slots io 0 nc)
-            (return 1)))
+          (return (call-leaf w5a_cp_pack_small io buf offs n align redzone max_b oh_pad)))
         ;; Large plans (n > 256): O(n log n) worst-case sweep (expiry min-heap + size-augmented AVL free-gap tree).
         ;; buf[n*64] layout: [0..n*16) W5aCompactItem[n] | [n*16..n*56) W5aAvlNode[n] | [n*56..n*60) heap[n] |
         ;; [sbase..sbase+552) with 8B-aligned sbase = ((n*60+7)&~7): iterative AVL path stack (512 B) + 40 B state
@@ -829,7 +916,11 @@
           (field-put! W5aArenaIo raw_sum io 0 raw_sum)
           (field-put! W5aArenaIo slots io 0 nc)
           (return 1))))
+))
 
+;; Sort operand spans to reject overlapping writes in one scan.
+(def- xa-w5a-spans ()
+  '(
     ;; Comparator for W5aSpan heapsort: base ASC, end ASC, write-before-read.
     (def- w5a_cp_span_after ((sp (slice u8)) (a i64) (b i64)) -> i64
       (let* ((oa i64 (* a 24)) (ob i64 (* b 24))
@@ -895,7 +986,11 @@
             (if (and (!= w 0) (u> e max_w)) (set! max_w e)))
           (set! i (+ i 1))))
       (return 1))
+))
 
+;; Pack AdamW tensor metadata and grid dimensions for one launch.
+(def- xa-w5a-adamw ()
+  '(
     ;; Multi-tensor AdamW / BF16 AMP AdamW descriptor sizing (len(desc)==0) and population (len(desc)>0).
     ;; Returns 0 on success, -1 on bad args / tensor too large, -2 on CTA grid limit exceeded.
     (def w5a_cp_adamw_desc ((io (slice u8 mut)) (ins (slice u8)) (desc (slice u8 mut))) -> i64
@@ -981,7 +1076,11 @@
                   (if (!= dummy 0)
                     (field-put! W5aU64 v desc blk_off (shl k 32))))
                 (return 0)))))))
+))
 
+;; Merge device intervals and select eligible atomic embedding updates.
+(def- xa-w5a-intervals ()
+  '(
     ;; Swaps two W5aIv entries at indices a and b.
     (def- w5a_cp_iv_swap ((iv (slice u8 mut)) (a i64) (b i64)) -> i64
       (let* ((oa i64 (shl a 4)) (ob i64 (shl b 4))
@@ -1103,7 +1202,11 @@
         (return (if (and (> blocks 0) (>= bags 2)
                          (or (!= large_v 0) (!= large_l 0) (>= bags 32)))
                   1 0))))
+))
 
+;; Form per-table launch indices, stochastic rounding keys and mutation masks.
+(def- xa-w5a-blocks ()
+  '(
     ;; Counts or packs the block/prefix table: 0 forward, 1 strict backward, 2 atomic backward O(K) prefix sum.
     ;; Mode 2 writes K+1 u64 entries pfx[0..K] when blk len > 0; a zero-length blk counts only (<= INT32_MAX).
     (def w5a_cp_emb_blk ((desc (slice u8)) (k i64) (mode i64) (blk (slice u8 mut))) -> i64

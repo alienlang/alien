@@ -8,7 +8,7 @@
 ;;; PageHeader V1/V2/Dictionary/Index parsing.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
 
-;; Shared flat C-ABI struct layouts pinned with _Static_assert in ext/ml/rt_parquet_ops.h.
+;; The C header pins shared metadata and page fields. Run cursors are private to the decoder.
 (def xa-pqw-layout-src ()
   '(
     ;; Hybrid RLE / bit-pack run state (72 bytes). flags: bit0=bits, bit1=bad.
@@ -186,6 +186,10 @@
 
 ;; Parquet hybrid RLE/bit-pack run decoder & bulk definition-level scanner.
 (def xa-pqw-rle-src ()
+  (append (xa-pqw-levels) (xa-pqw-present-count)))
+
+;; Level and dictionary id cursors share the hybrid run reader.
+(def- xa-pqw-levels ()
   '(
     ;; Initializes PqRunState for V1/V2 repetition or definition levels; updates req.cur_pos/bad_in.
     ;; Returns 1 ok or 0 bad (fail-closed on arbitrary unsigned max_lv).
@@ -314,18 +318,41 @@
       (let* ((n i64 (field-get PqDefScanIO n_vals io 0))
              (max_d i64 (field-get PqDefScanIO max_def io 0))
              (rej i64 (field-get PqDefScanIO reject_null io 0))
-             (pres i64 0)
-             (i i64 0))
-        (if (or (< n 0) (u> n 8388608)) (return 1))
-        (while (< i n)
-          (let ((dl i64 (call-leaf pq_as_run_next st src)))
-            (if (or (!= (bit-and (field-get PqRunState flags st 0) 2) 0) (u> dl max_d)) (return 1))
-            (if (and (!= rej 0) (u< dl max_d)) (return 9))
-            (if (= dl max_d) (set! pres (+ pres 1))))
-          (set! i (+ i 1)))
-        (if (= (call-leaf pq_as_run_end st) 0) (return 1))
+             (pres i64 (call-leaf pqw_present st src n max_d rej)))
+        (if (< pres 0) (return (- 0 pres)))
         (field-put! PqDefScanIO out_present io 0 pres)
         (return 0)))))
+
+;; Count validated definitions without allocating a second request record per page.
+(def- xa-pqw-present-count ()
+  '(
+    ;; Consume repeated runs in bulk after validating their first value. Negative results are -PqStatus.
+    (def- pqw_present ((st (slice u8 mut)) (src (slice u8)) (n i64) (max_d i64) (rej i64)) -> i64
+      (if (u> n 8388608) (return -1))
+      (let ((pres i64 0) (i i64 0))
+        (while (< i n)
+          (let* ((dl i64 (call-leaf pq_as_run_next st src)) (fl i64 (field-get PqRunState flags st 0))
+                 (left i64 (field-get PqRunState left st 0)) (rem i64 (field-get PqRunState remaining st 0)))
+            (if (or (!= (bit-and fl 2) 0) (u> dl max_d)) (return -1))
+            (if (and (!= rej 0) (u< dl max_d)) (return -9))
+            (set! i (+ i 1))
+            (if (= dl max_d) (set! pres (+ pres 1)))
+            (if (and (= (bit-and fl 1) 0) (!= left 0) (u<= left rem) (u<= left (- n i)))
+              (progn
+                (field-put! PqRunState left st 0 0)
+                (field-put! PqRunState remaining st 0 (- rem left))
+                (set! i (+ i left))
+                (if (= dl max_d) (set! pres (+ pres left)))))))
+        (return (if (= (call-leaf pq_as_run_end st) 0) -1 pres))))
+
+    ;; Writers store an all-present column as one repeated run. Prove that in constant time, so a
+    ;; bad first value on a page with long packed levels is still rejected without scanning them.
+    (def- pqw_one_run ((st (slice u8 mut)) (src (slice u8)) (n i64) (v i64)) -> i64
+      (let ((dl i64 (call-leaf pq_as_run_next st src)) (left i64 (field-get PqRunState left st 0)))
+        (if (or (!= (field-get PqRunState flags st 0) 0) (!= dl v) (!= left (- n 1))) (return 0))
+        (field-put! PqRunState remaining st 0 (- (field-get PqRunState remaining st 0) left))
+        (field-put! PqRunState left st 0 0)
+        (return (call-leaf pq_as_run_end st))))))
 
 ;; Iterative Thrift Compact Protocol primitive readers (varint, zigzag, field, count, int, binary).
 (def xa-pqw-thrift-a-src ()
@@ -1037,8 +1064,431 @@
             (field-put! PqChunkOut status io 136 0)
             (return 0)))))))
 
-;; Parquet PageHeader V1/V2/Dict/Index Thrift parser.
+;; Reuse the Thrift scratch after validating the header. The three run cursors at
+;; 320, 392 and 464 survive output growth without retaining pointers into C buffers.
+;; After start-up, bytes 536..704 hold up to seven copies the caller runs with host memcpy after
+;; each return, and 704 their count.
+(def- xa-pqw-page-init ()
+  '(
+    (struct-layout PqwWindow
+      (type_id u64) (lists u64) (max_def u64) (empty u64) (has_dict u64)
+      (limit u64) (begin u64) (need u64) (stop u64) (prefetch u64)
+      (rows u64) (in_list u64) (total u64) (data_n u64) (str_n u64) (list_n u64)
+      (src_off u64) (src_n u64) (phase u64) (cell u64) (cursor u64) (written u64)
+      (first u64) (kept u64) (base_rows u64) (pending u64) (indexed u64) (width u64))
+
+    (struct-layout PqwCopy (dst u64) (src u64) (n u64))
+
+    ;; Initialize level and id streams once. Contiguous fixed-width values request one host
+    ;; memcpy (-3). Optional strings in one present run take the caller's required-column path (-4).
+    ;; Optional dictionary pages with no nulls drop their levels here. Otherwise the cell loop
+    ;; reads each level, so errors retain their page order.
+    (def- pqw_start ((io (slice u8 mut)) (levels (slice u8)) (vals (slice u8))) -> i64
+      (let* ((fl i64 (field-get PqPageOut flags io 0)) (v2 i64 (bit-and fl 4))
+             (n i64 (field-get PqPageOut n io 0)) (enc i64 (field-get PqPageOut enc io 0))
+             (ty i64 (field-get PqwWindow type_id io 96))
+             (w i64 (if (= ty 5) 0 (if (or (= ty 1) (= ty 3)) 4 8)))
+             (ls i64 (field-get PqwWindow lists io 96)) (md i64 (field-get PqwWindow max_def io 96))
+             (rows i64 (field-get PqwWindow rows io 96)) (lim i64 (field-get PqwWindow limit io 96))
+             (pos i64 0) (present i64 n) (bulk i64 0))
+        (if (or (u> n 8388608) (u> rows lim) (< ty 1) (> ty 5)) (return 1))
+        ;; A fresh request may reuse the previous page's scratch bytes.
+        (put-u64! io 704 0)
+        (field-put! PqwWindow cell io 96 0)
+        (field-put! PqwWindow written io 96 0)
+        (field-put! PqwWindow first io 96 0)
+        (field-put! PqwWindow kept io 96 0)
+        (field-put! PqwWindow indexed io 96 0)
+        (field-put! PqwWindow pending io 96 0)
+        (field-put! PqwWindow width io 96 w)
+        (field-put! PqwWindow base_rows io 96 rows)
+        (field-put! PqwWindow phase io 96 1)
+        (if (!= (bit-and fl 8) 0) (return 1))
+        (if (and (= v2 0) (or (and (!= ls 0) (!= (field-get PqPageOut rep io 0) 3))
+                               (and (!= md 0) (!= (field-get PqPageOut def io 0) 3)))) (return 8))
+        (slice-sub rep io 320 72)
+        (slice-sub defn io 392 72)
+        (local-buf req 48)
+        (field-put! PqLevelsReq cur_end req 0 (len levels))
+        (field-put! PqLevelsReq max_lv req 0 ls)
+        (field-put! PqLevelsReq n_vals req 0 n)
+        (field-put! PqLevelsReq is_v2 req 0 v2)
+        (field-put! PqLevelsReq v2_bytes req 0 (field-get PqPageOut rep io 0))
+        (if (= (call-leaf pq_as_run_init rep levels req) 0) (return 1))
+        (field-put! PqLevelsReq max_lv req 0 md)
+        (field-put! PqLevelsReq v2_bytes req 0 (field-get PqPageOut def io 0))
+        (if (= (call-leaf pq_as_run_init defn levels req) 0) (return 1))
+        (set! pos (field-get PqLevelsReq cur_pos req 0))
+        (if (!= v2 0) (progn (if (!= pos (len levels)) (return 1)) (set! pos 0)))
+        (if (u> pos (len vals)) (return 1))
+        (if (and (!= enc 0) (!= enc 2) (!= enc 8)) (return 8))
+        (if (and (!= enc 0) (= (field-get PqwWindow has_dict io 96) 0)) (return 1))
+        (let ((flat i64 (if (and (= enc 0) (!= w 0) (= ls 0)) 1 0)))
+          (if (and (!= md 0) (or (= ls 0) (!= enc 0)))
+            (progn
+              (slice-sub scan io 536 72)
+              (slice-memcpy! scan 0 defn 0 72)
+              (if (and (= flat 0) (= enc 0))
+                (set! bulk (call-leaf pqw_one_run scan levels n md))
+                (set! present (call-leaf pqw_present scan levels n md flat)))
+              (if (< present 0) (return (- 0 present)))
+              (if (and (!= enc 0) (= ls 0) (= present n))
+                (progn
+                  (slice-memcpy! defn 0 scan 0 72)
+                  (field-put! PqwWindow empty io 96 (if (u> (field-get PqwWindow empty io 96) md) 1 0))
+                  (field-put! PqwWindow max_def io 96 0)))))
+          (if (!= flat 0)
+            (let* ((lo i64 (field-get PqwWindow begin io 96)) (hi i64 (field-get PqwWindow stop io 96))
+                   (a i64 (if (u> lo rows) lo rows)) (b i64 (if (u< hi (+ rows n)) hi (+ rows n))))
+              (if (or (!= (- (len vals) pos) (* n w)) (u> n (- lim rows))
+                      (and (!= v2 0) (or (!= (field-get PqPageOut nulls io 0) 0)
+                                          (!= (field-get PqPageOut rows io 0) n)))) (return 1))
+              (field-put! PqwWindow rows io 96 (+ rows n))
+              (if (u>= a b) (return 2))
+              (field-put! PqwWindow total io 96 (+ (field-get PqwWindow total io 96) (- b a)))
+              (field-put! PqwWindow src_off io 96 (+ pos (* (- a rows) w)))
+              (field-put! PqwWindow src_n io 96 (* (- b a) w))
+              (return -3))))
+        (if (and (!= v2 0) (or (< (field-get PqPageOut nulls io 0) 0) (< (field-get PqPageOut rows io 0) 0)))
+          (return 1))
+        (if (!= enc 0)
+          (let ((bits i64 (if (< pos (len vals)) (at vals pos) 0)))
+            (if (< pos (len vals)) (set! pos (+ pos 1)))
+            (if (or (> bits 32) (and (!= present 0) (>= pos (len vals)))) (return 1))
+            (field-put! PqwWindow indexed io 96 1)
+            (field-put! PqRunState flags io 464 0)
+            (field-put! PqRunState left io 464 0)
+            (field-put! PqRunState pos io 464 pos)
+            (field-put! PqRunState end io 464 (len vals))
+            (field-put! PqRunState remaining io 464 present)
+            (field-put! PqRunState width io 464 bits)))
+        (field-put! PqwWindow cursor io 96 pos)
+        (return (if (!= bulk 0) -4 0))))))
+
+;; Dictionary pages without lists or nulls are common enough to skip the general cell loop.
+(def- xa-pqw-page-gather ()
+  '(
+    ;; Gather dictionary values when no levels remain. pq_as_run_next validates each run and reads
+    ;; its first id; the rest of a repeated or packed run is read in place while a whole word fits.
+    ;; Returns 0 after the last id, 1 on bad input, or -1 or -5 with the pqw_decode_page meaning.
+    (def- pqw_gather ((io (slice u8 mut)) (vals (slice u8)) (dd (slice u8)) (ds (slice u8))
+                      (data (slice u8 mut)) (strs (slice u8 mut))) -> i64
+      (slice-sub ids io 464 72)
+      (let* ((n i64 (field-get PqPageOut n io 0)) (w i64 (field-get PqwWindow width io 96))
+             (count i64 (if (= w 0) (if (< (len ds) 8) 0 (- (shr (len ds) 3) 1)) (udiv (len dd) w)))
+             (base i64 (field-get PqwWindow cell io 96)) (i i64 base) (rows i64 (field-get PqwWindow rows io 96))
+             (lo i64 (field-get PqwWindow begin io 96)) (hi i64 (field-get PqwWindow stop io 96))
+             (room i64 (- (field-get PqwWindow limit io 96) rows)) (m i64 (if (u< room (- n i)) (+ i room) n))
+             (dn i64 (field-get PqwWindow data_n io 96)) (kept i64 0) (rc i64 0)
+             (sn i64 (field-get PqwWindow str_n io 96)) (nc i64 0) (need i64 (field-get PqwWindow need io 96))
+             (cutoff i64 (field-get PqwWindow prefetch io 96))
+             (width i64 (field-get PqRunState width ids 0)) (mask i64 (- (shl 1 width) 1)))
+        (while (and (< i m) (= rc 0))
+          (let* ((key i64 (call-leaf pq_as_run_next ids vals)) (fl i64 (field-get PqRunState flags ids 0))
+                 (left i64 (field-get PqRunState left ids 0)) (rem i64 (field-get PqRunState remaining ids 0))
+                 (at_id i64 (field-get PqRunState bit_pos ids 0)) (src i64 (field-get PqRunState p_off ids 0))
+                 (size i64 (field-get PqRunState p_len ids 0)) (packed i64 (if (and (= fl 1) (!= width 0)) 1 0))
+                 (more i64 (- (- m i) 1)) (bit i64 (* at_id width)) (j i64 0))
+            (if (or (u> fl 1) (and (!= packed 0) (or (u> src (len vals)) (u> size (- (len vals) src))))) (return 1))
+            (if (u< left more) (set! more left))
+            (if (u< rem more) (set! more rem))
+            (if (!= packed 0)
+              ;; Every in-place id starts at least eight bytes before the end of the packed run.
+              (let ((fit i64 (if (< size 8) 0 (udiv (+ (shl (- size 8) 3) (+ width 7)) width))))
+                (if (u<= fit at_id) (set! more 0) (if (u< (- fit at_id) more) (set! more (- fit at_id))))))
+            (while (<= j more)
+              (if (and (!= j 0) (!= packed 0))
+                (progn (set! key (bit-and (shr (load-u64 vals (+ src (shr bit 3))) (bit-and bit 7)) mask))
+                       (set! bit (+ bit width))))
+              (if (u>= key count) (return 1))
+              (let* ((row i64 (+ rows (- i base))) (a i64 (if (= w 0) (load-u64 ds (shl key 3)) (* key w)))
+                     (b i64 (if (= w 0) (load-u64 ds (+ (shl key 3) 8)) (+ a w))) (sz i64 (- b a)))
+                (if (or (u> a b) (u> b (len dd))) (return 1))
+                (set! i (+ i 1))
+                (set! j (+ j 1))
+                (if (and (= w 0) (u>= row lo) (u< row hi) (u>= row need) (u>= (+ dn sn) cutoff)) (set! hi row))
+                (if (and (u>= row lo) (u< row hi))
+                  (progn
+                    (set! kept (+ kept 1))
+                    (if (or (> sz (- (len data) dn)) (and (= w 0) (< (- (len strs) sn) 8)))
+                      (progn (field-put! PqwWindow src_off io 96 a) (field-put! PqwWindow src_n io 96 sz)
+                             (set! rc -1) (break)))
+                    (if (= w 4) (put-u32! data dn (load-u32 dd a))
+                      (if (= w 8) (put-u64! data dn (load-u64 dd a))
+                        (if (<= sz 64) (call-leaf pqw_copy data dn dd a sz)
+                          (let ((c i64 (+ 536 (* nc (sizeof PqwCopy)))))
+                            (field-put! PqwCopy dst io c dn) (field-put! PqwCopy src io c a)
+                            (field-put! PqwCopy n io c sz)
+                            (set! nc (+ nc 1))))))
+                    (set! dn (+ dn sz))
+                    (if (= w 0) (progn (put-u64! strs sn dn) (set! sn (+ sn 8))))
+                    (if (= nc 7) (progn (set! rc -5) (break)))))))
+            ;; The first id was already charged by pq_as_run_next.
+            (field-put! PqRunState left ids 0 (- left (- j 1)))
+            (field-put! PqRunState remaining ids 0 (- rem (- j 1)))
+            (field-put! PqRunState bit_pos ids 0 (+ at_id (- j 1)))))
+        (if (and (= rc 0) (!= m n)) (return 1))
+        (if (!= i base) (field-put! PqwWindow in_list io 96 (if (= (field-get PqwWindow empty io 96) 0) 1 0)))
+        (field-put! PqwWindow cell io 96 i)
+        (field-put! PqwWindow rows io 96 (+ rows (- i base)))
+        (field-put! PqwWindow written io 96 (+ (field-get PqwWindow written io 96) (- i base)))
+        (field-put! PqwWindow kept io 96 (+ (field-get PqwWindow kept io 96) kept))
+        (field-put! PqwWindow total io 96 (+ (field-get PqwWindow total io 96) kept))
+        (field-put! PqwWindow stop io 96 hi)
+        (field-put! PqwWindow data_n io 96 dn)
+        (field-put! PqwWindow str_n io 96 sn)
+        (put-u64! io 704 nc)
+        (return rc)))))
+
+;; Finish page accounting before committing the decoder position to the caller.
+(def- xa-pqw-page-finish ()
+  '(
+    ;; Check row and null counts, padding and exact exhaustion even beyond the requested window.
+    (def- pqw_finish ((io (slice u8 mut)) (vals (slice u8))) -> i64
+      (let* ((n i64 (field-get PqPageOut n io 0)) (fl i64 (field-get PqPageOut flags io 0))
+             (wr i64 (field-get PqwWindow written io 96)) (w i64 (field-get PqwWindow width io 96))
+             (pos i64 (field-get PqwWindow cursor io 96)) (kept i64 (field-get PqwWindow kept io 96)))
+        (if (and (!= (bit-and fl 4) 0)
+                 (or (!= (field-get PqPageOut rows io 0) (- (field-get PqwWindow rows io 96)
+                                                            (field-get PqwWindow base_rows io 96)))
+                     (!= (field-get PqPageOut nulls io 0) (- n wr)))) (return 1))
+        (slice-sub rep io 320 72)
+        (slice-sub defn io 392 72)
+        (slice-sub ids io 464 72)
+        (if (or (= (call-leaf pq_as_run_end rep) 0) (= (call-leaf pq_as_run_end defn) 0)) (return 1))
+        (if (!= (field-get PqwWindow indexed io 96) 0) (return (if (= (call-leaf pq_as_run_end ids) 0) 1 0)))
+        (if (!= (- (len vals) pos) (* wr w)) (return 1))
+        (if (or (= kept 0) (= w 0)) (return 0))
+        (field-put! PqwWindow src_off io 96 (+ pos (* w (field-get PqwWindow first io 96))))
+        (field-put! PqwWindow src_n io 96 (* w kept))
+        (return -3)))
+
+    ;; Level widths are one or two bits. Decode a short RLE run directly or fall
+    ;; through to the generic decoder for multi-byte tags and packed payloads.
+    (def- pqw_level ((st (slice u8 mut)) (src (slice u8))) -> i64
+      (let ((left i64 (field-get PqRunState left st 0)) (rem i64 (field-get PqRunState remaining st 0))
+            (pos i64 (field-get PqRunState pos st 0)) (end i64 (field-get PqRunState end st 0)))
+        (if (and (!= rem 0) (= (field-get PqRunState flags st 0) 0))
+          (progn
+            (if (!= left 0)
+              (progn
+                (field-put! PqRunState remaining st 0 (- rem 1))
+                (field-put! PqRunState left st 0 (- left 1))
+                (return (field-get PqRunState repeated st 0))))
+            (if (and (u<= end (len src)) (u< pos end) (>= (- end pos) 2))
+              (let* ((pair i64 (load-u16 src pos)) (tag i64 (bit-and pair 255))
+                     (run i64 (shr tag 1)) (value i64 (shr pair 8)))
+                (if (and (= (bit-and tag 129) 0) (> run 0) (u<= run rem))
+                  (progn
+                    (field-put! PqRunState pos st 0 (+ pos 2))
+                    (field-put! PqRunState remaining st 0 (- rem 1))
+                    (field-put! PqRunState left st 0 (- run 1))
+                    (field-put! PqRunState repeated st 0 value)
+                    (return value)))))))
+        (let ((v i64 (call-leaf pq_as_run_next st src)))
+          (return (if (!= (bit-and (field-get PqRunState flags st 0) 2) 0) -1 v)))))
+
+    ;; Return the validated byte range for a dictionary id or length-prefixed plain value.
+    (def- pqw_value_range ((io (slice u8 mut)) (vals (slice u8)) (dd (slice u8)) (ds (slice u8))) -> i64
+      (let ((a i64 0) (b i64 0) (w i64 (field-get PqwWindow width io 96)))
+        (if (!= (field-get PqwWindow indexed io 96) 0)
+          (progn
+            (slice-sub ids io 464 72)
+            ;; Already validated repeated ids need no further tag or payload reads.
+            (let* ((left i64 (field-get PqRunState left ids 0)) (rem i64 (field-get PqRunState remaining ids 0))
+                   (key i64 0))
+              (if (and (!= left 0) (!= rem 0) (= (field-get PqRunState flags ids 0) 0))
+                (progn
+                  (set! key (field-get PqRunState repeated ids 0))
+                  (field-put! PqRunState left ids 0 (- left 1))
+                  (field-put! PqRunState remaining ids 0 (- rem 1)))
+                (set! key (call-leaf pq_as_run_next ids vals)))
+              (if (or (!= (bit-and (field-get PqRunState flags ids 0) 2) 0) (u> key 4294967295)) (return 0))
+              (if (= w 0)
+                (progn
+                  (if (>= (+ key 1) (shr (len ds) 3)) (return 0))
+                  (set! a (load-u64 ds (shl key 3)))
+                  (set! b (load-u64 ds (shl (+ key 1) 3))))
+                (progn (set! a (* key w)) (set! b (+ a w))))
+              (if (or (u> a b) (u> b (len dd))) (return 0))))
+          (let ((pos i64 (field-get PqwWindow cursor io 96)))
+            (if (or (u> pos (len vals)) (< (- (len vals) pos) 4)) (return 0))
+            (set! a (+ pos 4))
+            (set! b (+ a (load-u32 vals pos)))
+            (if (u> b (len vals)) (return 0))
+            (field-put! PqwWindow cursor io 96 b)))
+        (field-put! PqwWindow src_off io 96 a)
+        (field-put! PqwWindow src_n io 96 (- b a))
+        (return 1)))))
+
+;; Decode a page in one pass; yield only for allocation and bulk copies.
+(def- xa-pqw-page-decode ()
+  '(
+    ;; Copy a short value between distinct buffers. An overlapping last word avoids a byte tail.
+    (def- pqw_copy ((dst (slice u8 mut)) (d i64) (src (slice u8)) (a i64) (n i64)) -> i64
+      (if (< n 8) (progn (slice-memmove! dst d src a n) (return n)))
+      (let ((i i64 0) (last i64 (- n 8)))
+        (while (< i last)
+          (put-u64! dst (+ d i) (load-u64 src (+ a i)))
+          (set! i (+ i 8)))
+        (put-u64! dst (+ d last) (load-u64 src (+ a last)))
+        (return n)))
+
+    ;; PqStatus or -1 append value, -2 append list offset, -3 final contiguous copy, -4 plain
+    ;; strings from cursor on, -5 copy batch full. Host memcpy outruns a GPR copy above 64 bytes.
+    ;; The header and window are private to one page; re-entry follows a successful append only.
+    (def pqw_decode_page ((io (slice u8 mut)) (levels (slice u8)) (vals (slice u8))
+                          (dd (slice u8)) (ds (slice u8)) (data (slice u8 mut))
+                          (strs (slice u8 mut)) (lists (slice u8 mut))) -> i64
+      (if (or (slice-null? io) (< (len io) 712) (< (len levels) 0) (< (len vals) 0) (< (len dd) 0) (< (len ds) 0)
+              (< (len data) 0) (< (len strs) 0) (< (len lists) 0)
+              (and (slice-null? levels) (!= (len levels) 0)) (and (slice-null? vals) (!= (len vals) 0))
+              (and (slice-null? dd) (!= (len dd) 0)) (and (slice-null? ds) (!= (len ds) 0))
+              (and (slice-null? data) (!= (len data) 0)) (and (slice-null? strs) (!= (len strs) 0))
+              (and (slice-null? lists) (!= (len lists) 0)) (u> (field-get PqwWindow phase io 96) 2)) (return 1))
+      (if (= (field-get PqwWindow phase io 96) 0)
+        (let ((rc i64 (call-leaf pqw_start io levels vals)))
+          (if (!= rc 0) (return (if (= rc 2) 0 rc)))))
+      (slice-sub rep io 320 72)
+      (slice-sub defn io 392 72)
+      (let* ((n i64 (field-get PqPageOut n io 0)) (fl i64 (field-get PqPageOut flags io 0))
+             (ls i64 (field-get PqwWindow lists io 96))
+             (md i64 (field-get PqwWindow max_def io 96)) (empty i64 (field-get PqwWindow empty io 96))
+             (w i64 (field-get PqwWindow width io 96)) (idx i64 (field-get PqwWindow indexed io 96))
+             (fixed i64 (if (and (= idx 0) (!= w 0)) 1 0))
+             (i i64 (field-get PqwWindow cell io 96)) (rows i64 (field-get PqwWindow rows io 96))
+             (lo i64 (field-get PqwWindow begin io 96)) (hi i64 (field-get PqwWindow stop io 96))
+             (keep i64 (if (and (u> rows lo) (u<= rows hi)) 1 0))
+             (dn i64 (field-get PqwWindow data_n io 96)) (sn i64 (field-get PqwWindow str_n io 96))
+             (ln i64 (field-get PqwWindow list_n io 96)) (rc i64 0) (nc i64 0))
+        ;; Bound even a forged continuation before the signed induction and final byte products.
+        (let ((wr i64 (field-get PqwWindow written io 96)) (kept i64 (field-get PqwWindow kept io 96)))
+          (if (or (u> dn (len data)) (u> sn (len strs)) (u> ln (len lists)) (u> n 8388608)
+                  (u> i n) (u> wr i) (u> kept wr) (u> (field-get PqwWindow first io 96) (- wr kept))
+                  (u> (field-get PqwWindow cursor io 96) (len vals)) (u> idx 1)
+                  (u> rows (field-get PqwWindow limit io 96)) (u> ls 1) (u> md 3)
+                  (and (!= w 0) (!= w 4) (!= w 8))) (return 1)))
+        (if (and (= idx 1) (= ls 0) (= md 0))
+          (progn
+            (set! rc (call-leaf pqw_gather io vals dd ds data strs))
+            (return (if (= rc 0) (call-leaf pqw_finish io vals) rc))))
+        (while (< i n)
+          (let ((dl i64 (field-get PqwWindow pending io 96)))
+              (if (= (field-get PqwWindow phase io 96) 2)
+                (field-put! PqwWindow phase io 96 1)
+                (let ((rl i64 (if (= ls 0) 0 (call-leaf pqw_level rep levels))))
+                  (set! dl (if (= md 0) 0 (call-leaf pqw_level defn levels)))
+                  (if (or (u> rl 1) (u> dl md)
+                          (!= (bit-and (bit-or (field-get PqRunState flags rep 0)
+                                               (field-get PqRunState flags defn 0)) 2) 0)) (return 1))
+                  (if (= rl 0)
+                    (progn
+                      (if (u>= rows (field-get PqwWindow limit io 96)) (return 1))
+                      (set! keep (if (and (u>= rows lo) (u< rows hi)) 1 0))
+                      (if (and (!= keep 0) (or (!= ls 0) (= w 0)) (u>= rows (field-get PqwWindow need io 96))
+                               (u>= (+ (+ dn sn) (+ ln (if (= fixed 0) 0 (* w (field-get PqwWindow kept io 96)))))
+                                    (field-get PqwWindow prefetch io 96)))
+                        (progn (set! hi rows) (set! keep 0)))
+                      (set! rows (+ rows 1))
+                      (field-put! PqwWindow in_list io 96 (if (u>= dl empty) 1 0))
+                      (if (and (!= ls 0) (!= keep 0))
+                        (progn
+                          (if (< (- (len lists) ln) 8)
+                            (progn (field-put! PqwWindow pending io 96 dl)
+                                   (field-put! PqwWindow phase io 96 2) (set! rc -2) (break)))
+                          (put-u64! lists ln (field-get PqwWindow total io 96))
+                          (set! ln (+ ln 8)))))
+                    (if (or (= rows 0) (= (field-get PqwWindow in_list io 96) 0) (u< dl empty)
+                            (and (!= (bit-and fl 4) 0) (= i 0))) (return 1)))))
+              (if (!= dl md)
+                (if (and (!= ls 0) (u< dl empty)) (progn (set! i (+ i 1)) (continue)) (return 9))))
+          (set! i (+ i 1))
+          (if (!= keep 0)
+            (progn
+              (if (and (!= fixed 0) (= (field-get PqwWindow kept io 96) 0))
+                (field-put! PqwWindow first io 96 (field-get PqwWindow written io 96)))
+              (field-put! PqwWindow kept io 96 (+ (field-get PqwWindow kept io 96) 1))
+              (field-put! PqwWindow total io 96 (+ (field-get PqwWindow total io 96) 1))))
+          (field-put! PqwWindow written io 96 (+ (field-get PqwWindow written io 96) 1))
+          (if (!= fixed 0) (continue))
+          (if (= (call-leaf pqw_value_range io vals dd ds) 0) (return 1))
+          (if (!= keep 0)
+            (let ((a i64 (field-get PqwWindow src_off io 96)) (sz i64 (field-get PqwWindow src_n io 96)))
+              (if (or (> sz (- (len data) dn)) (and (= w 0) (< (- (len strs) sn) 8)))
+                (progn (set! rc -1) (break)))
+              (if (> sz 64)
+                (let ((c i64 (+ 536 (* nc (sizeof PqwCopy)))))
+                  (field-put! PqwCopy dst io c dn) (field-put! PqwCopy src io c a) (field-put! PqwCopy n io c sz)
+                  (set! nc (+ nc 1)))
+                (if (= idx 0) (call-leaf pqw_copy data dn vals a sz)
+                  (if (= w 4) (put-u32! data dn (load-u32 dd a))
+                    (if (= w 8) (put-u64! data dn (load-u64 dd a)) (call-leaf pqw_copy data dn dd a sz)))))
+              (set! dn (+ dn sz))
+              (if (= w 0) (progn (put-u64! strs sn dn) (set! sn (+ sn 8))))
+              (if (= nc 7) (progn (set! rc -5) (break))))))
+        (put-u64! io 704 nc)
+        (field-put! PqwWindow cell io 96 i)
+        (field-put! PqwWindow rows io 96 rows)
+        (field-put! PqwWindow stop io 96 hi)
+        (field-put! PqwWindow data_n io 96 dn)
+        (field-put! PqwWindow str_n io 96 sn)
+        (field-put! PqwWindow list_n io 96 ln)
+        (if (!= rc 0) (return rc))
+        (return (call-leaf pqw_finish io vals))))))
+
+;; A validated header cannot authorize a read past the current column chunk.
+(def- xa-pqw-envelope ()
+  '(
+    ;; Return bytes needed, zero to grow the input prefix, or negative PqStatus.
+    (def pqw_page_extent ((src (slice u8)) (available i64) (io (slice u8 mut))) -> i64
+      (if (or (slice-null? src) (slice-null? io) (<= available 0) (u> (len src) available) (< (len io) 712)) (return -1))
+      (if (= (call-leaf pq_as_parse_page_hdr src io) 0)
+        (return (if (= (len src) available) -1 (if (>= (len src) 67108864) -12 0))))
+      (let ((head i64 (field-get PqPageOut head_len io 0)) (cp i64 (field-get PqPageOut compressed io 0)))
+        (if (u> cp (- available head)) (return -1))
+        (if (or (> cp 67108864) (> (field-get PqPageOut raw io 0) 67108864)
+                (> (field-get PqPageOut n io 0) 8388608)) (return -13))
+        (return (+ head cp))))
+
+    ;; Check CRC before interpreting kind/encoding, including skipped index pages.
+    ;; Return a level-prefix length plus bit 32 when the values need decompression.
+    (def pqw_page_body ((body (slice u8)) (io (slice u8)) (chunk (slice u8)) (at_pos i64)
+                        (used i64) (has_data i64) (has_dict i64) (reload_end i64)) -> i64
+      (if (or (slice-null? io) (slice-null? chunk) (and (slice-null? body) (!= (len body) 0))
+              (< (len io) 96) (< (len chunk) 64) (u> (len body) 67108864)) (return -1))
+      (let* ((fl i64 (field-get PqPageOut flags io 0)) (dict i64 (bit-and fl 8)) (v2 i64 (bit-and fl 4))
+             (n i64 (field-get PqPageOut n io 0)) (enc i64 (field-get PqPageOut enc io 0))
+             (raw i64 (field-get PqPageOut raw io 0)) (lev i64 0)
+             (data i64 (field-get PqChunkOut data_off chunk 0)) (d i64 (field-get PqChunkOut dict_off chunk 0))
+             (cells i64 (field-get PqChunkOut cells chunk 0)))
+        (if (and (!= (bit-and fl 1) 0) (!= (call-leaf pq_as_crc32 body) (field-get PqPageOut crc io 0))) (return -1))
+        (if (and (!= reload_end 0) (or (= dict 0) (!= reload_end (+ at_pos (+ (field-get PqPageOut head_len io 0)
+                                                                              (len body)))))) (return -1))
+        (if (= (field-get PqPageOut kind io 0) 1) (return 0))
+        (if (or (u> raw 67108864) (u> n 8388608) (< enc 0)) (return -1))
+        (if (!= dict 0)
+          (progn
+            (if (or (!= has_dict 0) (!= has_data 0) (!= at_pos (if (< d 0) data d))) (return -1))
+            (if (and (!= enc 0) (!= enc 2)) (return -8)))
+          (let ((inline_dict i64 (if (and (!= has_dict 0) (or (< d 0) (= d data))) 1 0)))
+            (if (or (u< at_pos data) (and (= has_data 0) (= inline_dict 0) (!= at_pos data))
+                    (and (>= d 0) (= has_dict 0)) (< cells 0) (u> used cells) (u> n (- cells used))) (return -1))))
+        (if (!= v2 0)
+          (let ((rep i64 (field-get PqPageOut rep io 0)) (defn i64 (field-get PqPageOut def io 0)))
+            (if (or (u> rep (len body)) (u> defn (- (len body) rep))) (return -1))
+            (set! lev (+ rep defn))
+            (if (> lev raw) (return -1))))
+        (if (and (= (field-get PqChunkOut codec chunk 0) 1) (or (= v2 0) (!= (bit-and fl 16) 0)))
+          (return (if (and (= lev raw) (= lev (len body))) lev (bit-or lev 4294967296))))
+        (return (if (= (len body) raw) lev -1))))))
+
+;; Assemble header parsing and bounded, allocation-free window decoding.
 (def xa-pqw-page-src ()
+  (append (xa-pqw-header) (xa-pqw-envelope) (xa-pqw-page-init)
+          (xa-pqw-page-finish) (xa-pqw-page-gather) (xa-pqw-page-decode)))
+
+;; Parquet PageHeader V1/V2/Dict/Index Thrift parser.
+(def- xa-pqw-header ()
   '(
     ;; Parses inner DataPageHeader (kind=0), DictionaryPageHeader (kind=2), or DataPageHeaderV2 (kind=3).
     ;; kind_base = (kind<<16)|base.
