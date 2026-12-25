@@ -58,7 +58,7 @@
       nil
       (let ((vs (sx/snode-val node)))
         (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
-          (let ((h (sx/sym-ascii-fold (sx/snode-val (car vs)))))
+          (let ((h (sx/snode-val (car vs))))
             (or (equal h "def") (equal h "def-") (equal h "struct") (equal h "data")
                 (equal h "newtype") (equal h "type") (equal h "trait") (equal h "impl")
                 (equal h "module") (equal h "extern-c") (equal h "export-c")))
@@ -148,7 +148,7 @@
                       (fx= (char-code-at (sx/snode-val kin) 0) 58))
                (let* ((korig (sx/snode-val kin))
                       (kstr (ph/print-kw korig))
-                      (kfold (sx/sym-ascii-fold korig)))
+                      (kfold korig))
                  (if (or (null kstr) (get seen kfold))
                    nil
                    (let ((vs (print-expr vnode indent 0)))
@@ -600,9 +600,7 @@
                   (as (print-expr-list args indent nil)))
               (if (and fs as) (ph/rope-cat4 fs "(" as ")") nil))
             nil)
-          (let* ((orig (sx/snode-val hd))
-                 (h (sx/sym-ascii-fold orig))
-                 (hn (len h)))
+          (let* ((orig (sx/snode-val hd)) (h orig) (hn (string-length h)))
             (if (fx= hn 0)
               (print-call-expr orig args indent)
               (let ((is1 (and (pairp args) (null (cdr args))))
@@ -960,7 +958,7 @@
       ""
       (let ((vs (sx/snode-val node)))
         (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
-          (sx/sym-ascii-fold (sx/snode-val (car vs)))
+          (sx/snode-val (car vs))
           ""))))
 
   ;; Prints a single impl body item ((def ...) or (type Name T)) as a rope, or nil if non-canonical.
@@ -1106,7 +1104,7 @@
       (let ((vs (sx/snode-val node)))
         (if (or (null vs) (not (eq (sx/snode-tag (car vs)) 'sym)))
           (print-expr node indent 0)
-          (let* ((h (sx/sym-ascii-fold (sx/snode-val (car vs))))
+          (let* ((h (sx/snode-val (car vs)))
                  (args (cdr vs))
                  (inner (ph/inc-indent indent))
                  (ind (ph/print-spaces indent)))

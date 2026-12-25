@@ -129,10 +129,9 @@
   (def rope-short-single-line-p ((r any) (limit i64)) -> bool
     (rope-short-cur r nil 0 limit))
 
-  ;; Returns t iff node is a 'sym SNode whose ASCII-folded value equals target.
+  ;; Returns t iff node is a 'sym SNode whose ASCII-folded value equals target (`snode-val` is already folded by sexpr).
   (def sym-folded-eq-p ((node any) (target str)) -> bool
-    (and (eq (sx/snode-tag node) 'sym)
-         (equal (sx/sym-ascii-fold (sx/snode-val node)) target)))
+    (and (eq (sx/snode-tag node) 'sym) (equal (sx/snode-val node) target)))
 
   ;; Returns t iff node is a quote form (either 'quote tag or 2-element (quote x) list).
   (def is-quote-node-p ((node any)) -> bool
@@ -441,7 +440,7 @@
       nil
       (let ((vs (sx/snode-val node)))
         (if (and (pairp vs) (eq (sx/snode-tag (car vs)) 'sym))
-          (let ((h (sx/sym-ascii-fold (sx/snode-val (car vs)))))
+          (let ((h (sx/snode-val (car vs))))
             (or (equal h ">") (equal h ">=") (equal h "<") (equal h "<=")
                 (equal h "=") (equal h "equal") (equal h "and") (equal h "or") (equal h "not")
                 (equal h "fx>") (equal h "fx>=") (equal h "fx<") (equal h "fx<=") (equal h "fx=")))
@@ -541,8 +540,7 @@
                    (ps (funcall expr-fn (car args))))
                (if (and bs ps) (cat "(" bs " where " ps ")") nil)))
             (t nil))
-          (let* ((orig (sx/snode-val hd))
-                 (h (sx/sym-ascii-fold orig)))
+          (let* ((orig (sx/snode-val hd)) (h orig))
             (cond
               ((equal h "?")
                (if (fx= nargs 1)
@@ -578,7 +576,7 @@
                    (if (or (eq itag 'sym)
                            (and (eq itag 'list) (pairp (sx/snode-val inner))
                                 (eq (sx/snode-tag (car (sx/snode-val inner))) 'sym)
-                                (let ((ih (sx/sym-ascii-fold (sx/snode-val (car (sx/snode-val inner))))))
+                                (let ((ih (sx/snode-val (car (sx/snode-val inner)))))
                                   (and (not (equal ih "?")) (not (equal ih "or"))
                                        (not (equal ih "fn")) (not (equal ih "dyn"))))))
                      (let ((s (print-type-with inner t nil expr-fn)))
@@ -636,15 +634,14 @@
         (let ((c0 (char-code-at val 0)))
           (cond
             ((fx= c0 33)
-             (let* ((rest (sub val 1 n))
-                    (frest (sx/sym-ascii-fold rest)))
-               (if (valid-unique-bare-p frest) (cat "!" (print-ident-no-qual rest)) nil)))
+             (let ((rest (sub val 1 n)))
+               (if (valid-unique-bare-p rest) (cat "!" (print-ident-no-qual rest)) nil)))
             ((fx= c0 38)
              (let ((rest (sub val 1 n)))
                (if (and (fx> (len rest) 0) (not (fx= (char-code-at rest 0) 38)))
                  (cat "&" (print-ident-no-qual rest))
                  nil)))
-            ((equal (sx/sym-ascii-fold val) "fn") "fn")
+            ((equal val "fn") "fn")
             (t (print-ident val)))))))
 
   ;; Prints any Alien type SNode with optional return-refinement flag and predicate expression printer.
@@ -708,8 +705,7 @@
   (def- print-list-pattern ((vs list)) -> (? str)
     (if (or (null vs) (not (eq (sx/snode-tag (car vs)) 'sym)))
       nil
-      (let* ((orig (sx/snode-val (car vs)))
-             (h (sx/sym-ascii-fold orig))
+      (let* ((orig (sx/snode-val (car vs))) (h orig)
              (args (cdr vs))
              (nargs (len args)))
         (cond
@@ -750,7 +746,7 @@
            (if (eq (sx/snode-tag inner) 'sym)
              (let ((sv (sx/snode-val inner)))
                (cond
-                 ((equal (sx/sym-ascii-fold sv) "t") "true")
+                 ((equal sv "t") "true")
                  ((and (fx> (len sv) 1) (fx= (char-code-at sv 0) 58)) (print-kw sv))
                  (t (cat "'" (print-ident-no-qual sv)))))
              nil)))
@@ -763,11 +759,10 @@
          (let ((ss (print-datum-list val nil)))
            (if ss (cat "#[" ss "]") nil)))
         ((eq tag 'sym)
-         (let ((fv (sx/sym-ascii-fold val)))
-           (cond
-             ((equal val "_") "_")
-             ((equal fv "t") "t")
-             (t (print-ident val)))))
+         (cond
+           ((equal val "_") "_")
+           ((equal val "t") "t")
+           (t (print-ident val))))
         ((eq tag 'list) (print-list-pattern val))
         (t nil))))
 
@@ -809,14 +804,14 @@
         ((eq tag 'int) val)
         ((eq tag 'str) (sx/encode-str val))
         ((eq tag 'sym)
-         (if (and (fx> (len val) 1) (fx= (char-code-at val 0) 58))
-           (print-kw val)
-           (let ((fv (sx/sym-ascii-fold val)))
-             (if (and (not in-list)
-                      (or (equal fv "t") (equal fv "else") (equal fv "true")
-                          (equal fv "false") (equal fv "nil")))
-               nil
-               (print-ident val)))))
+         (cond
+           ((and (fx> (len val) 1) (fx= (char-code-at val 0) 58))
+            (print-kw val))
+           ((and (not in-list)
+                 (or (equal val "t") (equal val "else") (equal val "true")
+                     (equal val "false") (equal val "nil")))
+            nil)
+           (t (print-ident val))))
         (t nil))))
 
   ;; Prints a non-empty list of case key atoms '(k1, k2, ...)'.

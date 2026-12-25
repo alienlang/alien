@@ -198,7 +198,7 @@
 
   ;; Folds ASCII uppercase A-Z to lowercase a-z with zero-alloc inline 0..7B pure-fixnum and 8B SWAR fast paths.
   (def sym-ascii-fold ((s str)) -> str
-    (let ((n (len s)))
+    (let ((n (string-length s)))
       (cond
         ((fx= n 0) s)
         ((fx<= n 3)
