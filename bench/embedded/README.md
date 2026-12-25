@@ -38,13 +38,28 @@ Measured across 7 rotated rounds with bit-for-bit checksum parity verified on ev
   - `wasm_crc8_pack_verify` (`#1`): Alien `-O2` **24.2 ms** (**1.26x** Clang `-O3` `30.5 ms`, **1.32x** Clang `-Oz` `32.0 ms`); 1-page `--wasm-embedded` **24.2 ms** (**1.26x** `-O3`, **1.32x** `-Oz`).
   - `wasm_interlock_step` (`#1`): Alien `-O2` **19.8 ms** (**1.08x** Clang `-O3` `21.3 ms`, **1.09x** Clang `-Oz` `21.5 ms`); 1-page `--wasm-embedded` **19.7 ms** (**1.08x** `-O3`, **1.10x** `-Oz`).
   - `wasm_power_duty_admit` (**measured 61-bit/ABI guard ceiling**): Alien `-O2` **10.5 ms** (`0.97x` Clang `-O3` `10.2 ms`, `0.96x` Clang `-Oz` `10.1 ms`); 1-page `--wasm-embedded` **10.5 ms**.
-    - Disassembly verification (`node --print-wasm-code`): V8 TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64 instructions for `-O2` speed and `48 + 49 = 97` for 1-page `--wasm-embedded` (confirming the 5x signed 61-bit fixnum range checks, `$g_leaf_err` load/clear for `alien_last_error()`, both cold overflow trap blocks, and the scalar bodies are present) vs Clang `-O3`'s `30 + 25 = 55` unchecked x86-64 instructions. The end-to-end measured deltas are `+0.33 ns/pair` (`-O2` vs `-O3`; `+0.44 ns/pair` vs `-Oz`) and `+0.27 ns/pair` (1-page `--wasm-embedded` vs `-O3`; `+0.38 ns/pair` vs `-Oz`) across 2 JS-to-Wasm calls (the individual timing cost of the guards is not separately isolated); `bench_wasm.mjs` and `gen_charts.aln` both enforce the exact same row eligibility (`wasm_power_duty_admit`) and `<= 1.08x` slowdown gate so any larger regression is flagged as `WIP`.
+    - Disassembly verification (`node --print-wasm-code`): V8 TurboFan compiles Alien's pair to `47 + 50 = 97` x86-64 instructions for `-O2` speed and `48 + 49 = 97` for 1-page `--wasm-embedded` (confirming the 5x signed 61-bit fixnum range checks, `$g_leaf_err` load/clear for `alien_last_error()`, both cold overflow trap blocks, and the scalar bodies are present) vs Clang `-O3`'s `30 + 25 = 55` unchecked x86-64 instructions. The end-to-end measured deltas are `+0.33 ns/pair` (`-O2` vs `-O3`; `+0.44 ns/pair` vs `-Oz`) and `+0.27 ns/pair` (1-page `--wasm-embedded` vs `-O3`; `+0.38 ns/pair` vs `-Oz`) across 2 JS-to-Wasm calls (the individual timing cost of the guards is not separately isolated); `embedded_wasm_report.aln` and `gen_charts.aln` both enforce the exact same row eligibility (`wasm_power_duty_admit`) and `<= 1.08x` slowdown gate so any larger regression is flagged as `WIP`.
 
 ## Reproduce
 
 - Run the full native + Wasm32 benchmark suite and regenerate `bench/embedded/results.json` and the four Light/Dark SVGs:
   `./build/alien-run bench/embedded/run.aln`
+- Check and time the Wasm32 modules in `<work_dir>` alone, on Node, Bun or another engine binary (see [Wasm32 benchmark](#wasm32-benchmark)):
+  `./build/alien-run --lib-dir lib bench/embedded/bench_wasm.aln [--engine node|bun|PATH] <work_dir>`
+- Test the Wasm32 benchmark itself:
+  `./build/alien-run --lib-dir lib tests/multi_target/embedded_bench_wasm_test.aln`
 - Verify the four SVG cards match `bench/embedded/results.json` with zero drift:
   `./build/alien-run bench/embedded/gen_charts.aln --root . --check`
 - Verify all repository benchmark SVGs including the embedded cards:
   `./build/alien-run tools/scripts/update-bench-docs.aln --check`
+
+## Wasm32 benchmark
+
+`bench_wasm.aln` prints one JSON report, the `wasm32` part of `results.json`. `run.aln` runs the same code.
+
+- **Input:** `<work_dir>` holds the 42 `.wasm` files that [`embedded_wasm_kit.aln`](embedded_wasm_kit.aln) builds: six Alien and four clang builds of each example module, and one clang module per optimization level with all timed kernels. Every file must be a regular file, not a symbolic link, of at most 16 MiB.
+- **Checks first:** a first engine process measures every module and calls every kernel in all 42 modules with fixed arguments. Each build must return the known results, and `dsp_ema_step` must trap in Alien builds on the first argument over 61 bits. Every build except the `-O2` speed build and the timed clang modules must have exactly one page that cannot grow.
+- **Then timing:** a second process runs the four timed builds interleaved for seven rounds. Every run must return the known checksum, and a sum that does not fit into a signed 64-bit integer is an error. The report is refused when a median is over the 300-second limit of a job, or when a median or ratio rounds to 0, which `gen_charts.aln` would refuse too.
+- **Bun:** `engine` shows the Node.js version that Bun reports as its own `process.version`, and gzip sizes come from the engine's zlib, so they can differ by a few bytes.
+- **Exit status:** 0 on success, 1 on a failed check, 2 on a bad command line. The value of `--engine` may not start with a minus; write `./-name` for such a file. `--self-test` runs the controls of the pure modules, which also run before every `bench_wasm.aln` benchmark.
+- **Files:** [`embedded_wasm_input.aln`](embedded_wasm_input.aln) (command line), [`embedded_wasm_object.aln`](embedded_wasm_object.aln) (module sections), [`embedded_wasm_plan.aln`](embedded_wasm_plan.aln) (engine jobs and exact checks), [`embedded_wasm_report.aln`](embedded_wasm_report.aln) (statistics and JSON) and [`embedded_wasm_selftest.aln`](embedded_wasm_selftest.aln) are pure (`--caps none`). [`embedded_wasm_run.aln`](embedded_wasm_run.aln) holds the effects. [`bench_wasm.mjs`](bench_wasm.mjs) is the only JavaScript. It runs one job on V8 or JavaScriptCore and writes raw words.

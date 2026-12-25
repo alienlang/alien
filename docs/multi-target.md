@@ -1226,7 +1226,8 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
 emitted modules instruction by instruction and verifies every variant in Node and Bun;
 [`tests/multi_target/wasm32/wasm_embedded_example_test.aln`](../tests/multi_target/wasm32/wasm_embedded_example_test.aln),
 [`tests/multi_target/wasm32/embedded_maturity_security_test.aln`](../tests/multi_target/wasm32/embedded_maturity_security_test.aln),
-and
+[`tests/multi_target/embedded_bench_wasm_test.aln`](../tests/multi_target/embedded_bench_wasm_test.aln) (the Wasm32
+benchmark's own checks), and
 [`tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln`](../tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln)
 verify the 4-module zero-drift embedded safety-critical kit
 ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)), 1-page (`64 KiB`) Wasm32 execution,

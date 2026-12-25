@@ -11,7 +11,8 @@
 
 (import sh :as sh)
 (import str :as s)
-(import sjson :as j)
+(import embedded_wasm_kit :as kit)
+(import embedded_wasm_run :as wr)
 
 (def- run-ok ((argv (list str))) -> str (!io !exec)
   (let ((r (sys-exec argv "")))
@@ -53,20 +54,12 @@
   (let* ((out (s/trim (run-ok (list "nm" "-u" obj)))))
     (if (fx= (len out) 0) 0 (len (s/split-lines out)))))
 
-(def- compile-embedded-mod ((alien str) (work str) (name str) (pfx str)) -> str (!io !exec)
+(def- compile-native-mod ((alien str) (work str) (name str) (pfx str)) -> str (!io !exec)
   (let* ((src (cat "examples/wasm_embedded/" name ".aln"))
          (x64-o (cat work "/alien_fs_" name ".o"))
-         (a64-o (cat work "/alien_a64_" name ".o"))
-         (emb-w (cat work "/alien_emb_" name ".wasm"))
-         (os1-w (cat work "/alien_os1_" name ".wasm"))
-         (min-w (cat work "/alien_min_" name ".wasm"))
-         (fst-w (cat work "/alien_fast_" name ".wasm")))
+         (a64-o (cat work "/alien_a64_" name ".o")))
     (run-ok (list alien "--target" "x86-64-linux" "--lib" "--freestanding" "-O2" "--lib-prefix" pfx "--file" src "--out-obj" x64-o))
     (run-ok (list alien "--target" "aarch64-linux" "--lib" "--freestanding" "-O2" "--lib-prefix" pfx "--file" src "--out-obj" a64-o))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" src "--out-obj" emb-w))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" src "--out-obj" os1-w))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" src "--out-obj" min-w))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-strip" "-O2" "--verify-ir" "--file" src "--out-obj" fst-w))
     (let ((x64-tb (obj-text-bytes x64-o))
           (x64-u (obj-undef-count x64-o))
           (a64-tb (obj-text-bytes a64-o))
@@ -84,85 +77,6 @@
 
 (def- json-escape ((x str)) -> str
   (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\""))
-
-;; Compile one benchmark-only per-kernel Clang Wasm32 module exporting only the specified C benchmark functions.
-(def- compile-clang-wasm-mod ((work str) (src str) (out-stem str) (opt str) (fixed1 bool) (exports (list str))) -> str (!io !exec)
-  (let* ((out (cat work "/" out-stem "_" opt ".wasm"))
-         (mem-flags (if fixed1
-                      '("-Wl,-z,stack-size=4096" "-Wl,--initial-memory=65536" "-Wl,--max-memory=65536")
-                      nil))
-         (base (append (list "clang" "--target=wasm32-unknown-unknown" (cat "-" opt) "-nostdlib" "-Wl,--no-entry" "-Wl,--strip-all") mem-flags))
-         (cmd (append (append base exports) (list src "-o" out))))
-    (run-ok cmd)))
-
-;; Write and compile matched per-kernel Alien 1-page MCU Wasm32 modules exporting only each module's timed kernel(s).
-(def- compile-alien-per-kernel-wasm ((alien str) (work str)) -> i64 (!io !fs !exec)
-  (let* ((k-dsp (cat work "/k_dsp_signal.aln"))
-         (k-fsm (cat work "/k_interlock_fsm.aln"))
-         (k-crc (cat work "/k_crc8_frame.aln"))
-         (k-pwr (cat work "/k_power_budget.aln"))
-         (_ (write-file k-dsp
-              (cat "(def- ring-loop ((i i64) (n i64) (acc i64)) -> i64\n"
-                   "  (if (fx>= i n) acc\n"
-                   "    (let* ((sample (fxand (fx+ (fx* i 37) 13) 1023))\n"
-                   "           (next (fxand (fx+ (fx* acc 31) sample) 1073741823)))\n"
-                   "      (ring-loop (fx+ i 1) n next))))\n"
-                   "(def dsp-ring-fold ((seed i64) (n i64)) -> i64 (ring-loop 0 n seed))\n"
-                   "(export-c \"dsp_ring_fold\" dsp-ring-fold ((seed i64) (n i64)) -> i64)\n")))
-         (_ (write-file k-fsm
-              (cat "(def interlock-pack ((ind i64) (sens i64) (therm i64) (flt i64) (tok i64)) -> i64\n"
-                   "  (fxor (fxand ind 1) (fxor (fxshl (fxand sens 1) 1) (fxor (fxshl (fxand therm 1) 2)\n"
-                   "    (fxor (fxshl (fxand flt 1) 3) (fxshl (fxand tok 1) 4))))))\n"
-                   "(def interlock-step ((st i64) (act i64)) -> i64\n"
-                   "  (let ((ind (fxand st 1)) (sens (fxand (fxshr st 1) 1)) (therm (fxand (fxshr st 2) 1))\n"
-                   "        (flt (fxand (fxshr st 3) 1)) (tok (fxand (fxshr st 4) 1)))\n"
-                   "    (cond\n"
-                   "      ((fx= act 0) (if (fx= flt 1) (interlock-pack ind sens therm flt tok) (interlock-pack 1 sens therm flt tok)))\n"
-                   "      ((fx= act 1) (interlock-pack 0 0 therm flt tok))\n"
-                   "      ((fx= act 2) (cond ((or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok))\n"
-                   "                         ((fx= tok 1) (interlock-pack ind 1 therm flt 0))\n"
-                   "                         (t (interlock-pack ind 0 therm flt tok))))\n"
-                   "      ((fx= act 3) (if (or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok) (interlock-pack ind 1 therm flt tok)))\n"
-                   "      ((fx= act 4) (interlock-pack ind 0 therm flt tok))\n"
-                   "      ((fx= act 5) (if (or (fx= flt 1) (fx= therm 1)) (interlock-pack ind sens therm flt 0) (interlock-pack ind sens therm flt 1)))\n"
-                   "      ((fx= act 6) (interlock-pack ind 0 1 flt 0))\n"
-                   "      ((fx= act 7) (interlock-pack 0 0 therm 1 0))\n"
-                   "      ((fx= act 8) (interlock-pack ind 0 0 0 0))\n"
-                   "      (t (interlock-pack ind 0 therm flt 0)))))\n"
-                   "(export-c \"interlock_step\" interlock-step ((st i64) (act i64)) -> i64)\n")))
-         (_ (write-file k-crc
-              (cat "(def- crc8-bit ((c i64)) -> i64\n"
-                   "  (if (fx= (fxand c 128) 0) (fxand (fxshl c 1) 255) (fxand (fxxor (fxshl c 1) 7) 255)))\n"
-                   "(def- crc8-byte ((crc i64) (b i64)) -> i64\n"
-                   "  (let* ((c0 (fxxor (fxand crc 255) (fxand b 255))) (c1 (crc8-bit c0)) (c2 (crc8-bit c1)) (c3 (crc8-bit c2))\n"
-                   "         (c4 (crc8-bit c3)) (c5 (crc8-bit c4)) (c6 (crc8-bit c5)) (c7 (crc8-bit c6))) (crc8-bit c7)))\n"
-                   "(def- crc8-hdr24 ((b0 i64) (b1 i64) (b2 i64)) -> i64 (crc8-byte (crc8-byte (crc8-byte 0 b0) b1) b2))\n"
-                   "(def frame-pack-hdr ((msg-type i64) (seq i64) (plen i64)) -> i64\n"
-                   "  (let* ((b0 (fxand msg-type 255)) (b1 (fxand seq 255)) (b2 (fxand plen 255)) (crc (crc8-hdr24 b0 b1 b2)))\n"
-                   "    (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl crc 24))))))\n"
-                   "(def frame-verify-hdr ((hdr i64)) -> i64\n"
-                   "  (let* ((b0 (fxand hdr 255)) (b1 (fxand (fxshr hdr 8) 255)) (b2 (fxand (fxshr hdr 16) 255))\n"
-                   "         (got (fxand (fxshr hdr 24) 255)) (want (crc8-hdr24 b0 b1 b2))) (if (fx= got want) 1 0)))\n"
-                   "(export-c \"frame_pack_hdr\" frame-pack-hdr ((msg_type i64) (seq i64) (plen i64)) -> i64)\n"
-                   "(export-c \"frame_verify_hdr\" frame-verify-hdr ((hdr i64)) -> i64)\n")))
-         (_ (write-file k-pwr
-              (cat "(def power-duty-limit ((temp-c i64) (peak-mw i64)) -> i64\n"
-                   "  (let* ((t-duty (cond ((fx>= temp-c 85) 0) ((fx<= temp-c 55) 1000) (t (fx* (fx- 85 temp-c) 33))))\n"
-                   "         (p-duty (cond ((fx>= peak-mw 3000) 0) ((fx<= peak-mw 1000) 1000) (t (fxshr (fx- 3000 peak-mw) 1)))))\n"
-                   "    (if (fx< t-duty p-duty) t-duty p-duty)))\n"
-                   "(def power-budget-admit ((used-mw i64) (req-mw i64) (cap-mw i64)) -> i64\n"
-                   "  (if (and (fx>= used-mw 0) (fx>= req-mw 0) (fx>= cap-mw 0) (fx<= used-mw cap-mw) (fx<= req-mw (fx- cap-mw used-mw))) 1 0))\n"
-                   "(export-c \"power_duty_limit\" power-duty-limit ((temp_c i64) (peak_mw i64)) -> i64)\n"
-                   "(export-c \"power_budget_admit\" power-budget-admit ((used_mw i64) (req_mw i64) (cap_mw i64)) -> i64)\n"))))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" k-dsp "--out-obj" (cat work "/alien_kern_dsp_signal.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" k-fsm "--out-obj" (cat work "/alien_kern_interlock_fsm.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" k-crc "--out-obj" (cat work "/alien_kern_crc8_frame.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-max-pages" "1" "-O2" "--verify-ir" "--file" k-pwr "--out-obj" (cat work "/alien_kern_power_budget.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" k-dsp "--out-obj" (cat work "/alien_kern_min_dsp_signal.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" k-fsm "--out-obj" (cat work "/alien_kern_min_interlock_fsm.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" k-crc "--out-obj" (cat work "/alien_kern_min_crc8_frame.wasm")))
-    (run-ok (list alien "--target" "wasm32-unknown-unknown" "--lib" "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os" "--verify-ir" "--file" k-pwr "--out-obj" (cat work "/alien_kern_min_power_budget.wasm")))
-    0))
 
 ;; Discover `rustc` via PATH or `$HOME/.cargo/bin/rustc` (portable across rootless rustup installs).
 (def- find-rustc () -> str (!fs-ro !exec)
@@ -184,10 +98,10 @@
          (node-v (first-line (run-ok '("node" "--version"))))
          (commit (first-line (run-ok '("git" "rev-parse" "--short" "HEAD"))))
          (cpu (first-line (run-ok '("uname" "-m"))))
-         (m1 (compile-embedded-mod alien work "dsp_signal" "dsp_"))
-         (m2 (compile-embedded-mod alien work "interlock_fsm" "il_"))
-         (m3 (compile-embedded-mod alien work "crc8_frame" "crc_"))
-         (m4 (compile-embedded-mod alien work "power_budget" "pw_"))
+         (m1 (compile-native-mod alien work "dsp_signal" "dsp_"))
+         (m2 (compile-native-mod alien work "interlock_fsm" "il_"))
+         (m3 (compile-native-mod alien work "crc8_frame" "crc_"))
+         (m4 (compile-native-mod alien work "power_budget" "pw_"))
          (c-o (cat work "/c_kernels.o"))
          (r-o (cat work "/rs_kernels.o"))
          (bin (cat work "/bench_native"))
@@ -200,28 +114,8 @@
                       (cat work "/alien_fs_power_budget.o")
                       c-o r-o "-lm" "-o" bin)))
          (native-json (s/trim (run-ok (list bin))))
-         (_ (run-ok (list "clang" "--target=wasm32-unknown-unknown" "-O3" "-nostdlib" "-Wl,--no-entry" "-Wl,--export-all" "-Wl,--strip-all"
-                      "bench/embedded/c_kernels.c" "-o" (cat work "/c_kernels_O3.wasm"))))
-         (_ (run-ok (list "clang" "--target=wasm32-unknown-unknown" "-Oz" "-nostdlib" "-Wl,--no-entry" "-Wl,--export-all" "-Wl,--strip-all"
-                      "bench/embedded/c_kernels.c" "-o" (cat work "/c_kernels_Oz.wasm"))))
-         (_ (compile-alien-per-kernel-wasm alien work))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_dsp_signal" "O3" t '("-Wl,--export=c_dsp_ring_fold")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_dsp_signal" "Oz" t '("-Wl,--export=c_dsp_ring_fold")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_interlock_fsm" "O3" t '("-Wl,--export=c_interlock_step")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_interlock_fsm" "Oz" t '("-Wl,--export=c_interlock_step")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_crc8_frame" "O3" t '("-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_crc8_frame" "Oz" t '("-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_power_budget" "O3" t '("-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_kernels.c" "c_power_budget" "Oz" t '("-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_dsp_signal" "O3" t '("-Wl,--export=c_dsp_ema_step" "-Wl,--export=c_dsp_ring_fold" "-Wl,--export=c_dsp_clamp")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_dsp_signal" "Oz" t '("-Wl,--export=c_dsp_ema_step" "-Wl,--export=c_dsp_ring_fold" "-Wl,--export=c_dsp_clamp")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_interlock_fsm" "O3" t '("-Wl,--export=c_interlock_pack" "-Wl,--export=c_interlock_step" "-Wl,--export=c_interlock_is_safe" "-Wl,--export=c_interlock_sweep_two")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_interlock_fsm" "Oz" t '("-Wl,--export=c_interlock_pack" "-Wl,--export=c_interlock_step" "-Wl,--export=c_interlock_is_safe" "-Wl,--export=c_interlock_sweep_two")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_crc8_frame" "O3" t '("-Wl,--export=c_crc8_byte" "-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr" "-Wl,--export=c_replay_window_accept")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_crc8_frame" "Oz" t '("-Wl,--export=c_crc8_byte" "-Wl,--export=c_frame_pack_hdr" "-Wl,--export=c_frame_verify_hdr" "-Wl,--export=c_replay_window_accept")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_power_budget" "O3" t '("-Wl,--export=c_power_ewma_step" "-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
-         (_ (compile-clang-wasm-mod work "bench/embedded/c_fullkit.c" "cfk_power_budget" "Oz" t '("-Wl,--export=c_power_ewma_step" "-Wl,--export=c_power_duty_limit" "-Wl,--export=c_power_budget_admit")))
-         (wasm-json (s/trim (run-ok (list "node" "bench/embedded/bench_wasm.mjs" work))))
+         (_ (kit/build-kit "." alien work))
+         (wasm-json (wr/bench (wr/find-engine "node") (wr/bridge-file) work))
          (full-json (cat "{\n"
                          "  \"schema\": \"alien-embedded-bench/1\",\n"
                          "  \"commit\": \"" (json-escape commit) "\",\n"
@@ -250,7 +144,7 @@
          (rustc (find-rustc)))
     (if (not (has-wasm-ld-p))
       (progn (print "[SKIP] bench/embedded/run.aln: wasm-ld not found on PATH") 0)
-      (let* ((work (s/trim (run-ok '("mktemp" "-d" "/tmp/alien-bench-emb.XXXXXX"))))
+      (let* ((work (or (sh/mktemp-dir "alien-bench-emb") (error "cannot create a temporary directory")))
              (res (xa-try (lambda () (run-bench-in-work alien rustc work)))))
         (sh/rm-rf work)
         (if (equal (at res 0) 'ok) (at res 1) (error (str (at res 1))))))))

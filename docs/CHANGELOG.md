@@ -41,6 +41,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Moved the [desktop audio DSP benchmark](../bench/alien_os/README.md#desktop-audio-dsp-benchmark) from JavaScript
   to Alien. A bridge of 180 lines remains for V8, AudioWorklet and Chromium.
 
+- Moved the [embedded Wasm32 benchmark](../bench/embedded/README.md#wasm32-benchmark) from JavaScript to Alien.
+  A bridge of 80 lines remains for V8 and JavaScriptCore.
+
 - Moved the [AlienFSM](../bench/verify/fsm/verify_lean.aln), [AlienTrain-GPU](../bench/verify/train/verify_lean.aln) and
   [AlienDW-GPU](../bench/verify/dw_gpu/verify_lean.aln) Lean proof gates from Bash and Python to Alien. All three now
   compile the exact text they checked, replay it through the kernel with `leanchecker` and audit every compiled constant.

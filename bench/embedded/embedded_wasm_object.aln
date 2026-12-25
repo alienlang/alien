@@ -1,0 +1,79 @@
+;;; bench/embedded/embedded_wasm_object.aln -- Section facts of a Wasm module for bench_wasm.aln.
+;;; Pure (--caps none). Reads only what the footprint checks need. The engine validates everything else.
+
+(module embedded_wasm_object
+  (export Shape shape-bytes shape-imports shape-memories shape-min shape-max shape-tags shape-globals shape-data
+          parse-shape)
+  (import macros)
+  (import result)
+
+  ;; File size, import count, memory count with the page limits of the first memory (-1 when absent), and whether the
+  ;; module has a tag, global or data section.
+  (struct Shape (bytes i64) (imports i64) (memories i64) (min i64) (max i64) (tags bool) (globals bool) (data bool))
+
+  ;; Section ids in the order that the format requires. Custom sections (0) may stand anywhere.
+  (def- section-order () -> (list i64) (list 1 2 3 4 5 13 6 7 8 9 12 10 11))
+
+  ;; Ids that may follow section id, or nil when id is not in order.
+  (def- order-after ((id i64) (order (list i64))) -> (? (list i64))
+    (cond ((null order) nil) ((fx= (car order) id) (cons 0 (cdr order))) (t (order-after id (cdr order)))))
+
+  ;; Unsigned LEB128 number of at most 32 bits at pos, before end, with the position after it.
+  (def- uleb ((text str) (pos i64) (end i64)) -> (Result (pair i64 i64) str) (uleb-from text pos end 0 0))
+
+  ;; Add the 7-bit groups from pos on, starting at bit shift, to acc.
+  (def- uleb-from ((text str) (pos i64) (end i64) (shift i64) (acc i64)) -> (Result (pair i64 i64) str)
+    (if (fx>= pos end)
+      (Err "truncated number")
+      (let ((b (byte text pos)))
+        (cond
+          ((and (fx= shift 28) (fx> b 15)) (Err "number over 32 bits"))
+          ((fx< b 128) (Ok (cons (fx+ acc (fxshl b shift)) (fx+ pos 1))))
+          (t (uleb-from text (fx+ pos 1) end (fx+ shift 7) (fx+ acc (fxshl (fxand b 127) shift))))))))
+
+  ;; Add the memory section [pos, end) to shape. Shared and 64-bit memories are refused.
+  (def- with-memory ((shape Shape) (text str) (pos i64) (end i64)) -> (Result Shape str)
+    (let-result ((count (uleb text pos end)))
+      (cond
+        ((fx= (car count) 0) (Ok shape))
+        ((not (fx= (car count) 1)) (Err (cat (str (car count)) " memories")))
+        ((fx>= (cdr count) end) (Err "truncated memory section"))
+        ((fx> (byte text (cdr count)) 1) (Err "unsupported memory type"))
+        (t (let-result ((low (uleb text (fx+ (cdr count) 1) end))
+                        (high (if (fx= (byte text (cdr count)) 1) (uleb text (cdr low) end) (Ok (cons -1 (cdr low))))))
+             (if (fx= (cdr high) end)
+               (Ok (shape-with-max (shape-with-min (shape-with-memories shape 1) (car low)) (car high)))
+               (Err "trailing bytes in the memory section")))))))
+
+  ;; Add the section id with the body [pos, end) to shape.
+  (def- with-section ((shape Shape) (id i64) (text str) (pos i64) (end i64)) -> (Result Shape str)
+    (cond
+      ((fx= id 2) (let-result ((count (uleb text pos end))) (Ok (shape-with-imports shape (car count)))))
+      ((fx= id 5) (with-memory shape text pos end))
+      ((fx= id 6) (Ok (shape-with-globals shape t)))
+      ((fx= id 11) (Ok (shape-with-data shape t)))
+      ((fx= id 13) (Ok (shape-with-tags shape t)))
+      (t (Ok shape))))
+
+  ;; Read the sections from pos on. order holds the ids that may still follow.
+  (def- sections ((text str) (pos i64) (order (list i64)) (shape Shape)) -> (Result Shape str)
+    (if (fx= pos (len text))
+      (Ok shape)
+      (let* ((id (byte text pos)) (next (if (fx= id 0) order (order-after id order))))
+        (if (null next)
+          (Err (cat "unknown, repeated or misplaced section " (str id)))
+          (match (uleb text (fx+ pos 1) (len text))
+            ((Err e) (Err e))
+            ((Ok size)
+             (let ((end (fx+ (cdr size) (car size))))
+               (if (fx> end (len text))
+                 (Err (cat "truncated section " (str id)))
+                 (match (with-section shape id text (cdr size) end)
+                   ((Err e) (Err e))
+                   ((Ok grown) (sections text end next grown)))))))))))
+
+  ;; Facts about the binary module text.
+  (def parse-shape ((text str)) -> (Result Shape str)
+    (if (and (fx>= (len text) 8) (fx= (bytes-u32-at text 0) 1836278016) (fx= (bytes-u32-at text 4) 1))
+      (sections text 8 (cons 0 (section-order)) (make-shape (len text) 0 0 -1 -1 nil nil nil))
+      (Err "no Wasm magic number and version 1"))))

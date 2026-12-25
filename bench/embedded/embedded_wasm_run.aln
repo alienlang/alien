@@ -1,0 +1,109 @@
+;;; bench/embedded/embedded_wasm_run.aln -- Run the Wasm checks and benchmarks on one JavaScript engine.
+;;; The effects behind bench_wasm.aln and run.aln: read the modules, copy them to a private directory, start the engine
+;;; on bench_wasm.mjs there, and read its raw results. Checks and reports are in the pure modules.
+
+(module embedded_wasm_run
+  (export bench bridge-file find-engine)
+  (import result :as res)
+  (import sh :as sh)
+  (import embedded_wasm_input :as in)
+  (import embedded_wasm_object :as obj)
+  (import embedded_wasm_plan :as plan)
+  (import embedded_wasm_report :as rep)
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Bridge in the checkout.
+  (def bridge-file () -> str "bench/embedded/bench_wasm.mjs")
+
+  ;; Largest file that is read, 16 MiB.
+  (def- size-limit () -> i64 16777216)
+
+  ;; Unwrap a checked value or raise its error.
+  (def- (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Raise an error text, if any.
+  (def- must ((e (? str))) -> bool (if (null e) t (error e)))
+
+  ;; Size of a regular file. Links, devices and FIFOs are refused before any read, which might never end.
+  (def- regular-size ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path)))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+        (nth 0 st)
+        (error (cat "missing or not a regular file: " path)))))
+
+  ;; Read a regular file. The open flags are NOFOLLOW, NONBLOCK and REGONLY, in case it was replaced since the check.
+  (def- read-regular ((path str)) -> str (!fs !fs-ro)
+    (let ((size (regular-size path)))
+      (if (fx> size (size-limit)) (error (cat "file over " (str (size-limit)) " bytes: " path)))
+      (let* ((fd (fd-open path 448 0)) (text (if (fx< fd 0) "" (fd-pread fd (fx+ size 1) 0))))
+        (if (fx>= fd 0) (fd-close fd))
+        (if (and (fx>= fd 0) (fx= (len text) size)) text (error (cat "cannot read " (str size) " bytes of " path))))))
+
+  ;; Copy each file from one directory to another and return their texts.
+  (def- copy-all ((from str) (to str) (files (list str))) -> (list str) (!fs !fs-ro)
+    (if (null files)
+      nil
+      (let ((text (read-regular (sh/path-join from (car files)))))
+        (write-file (sh/path-join to (car files)) text)
+        (cons text (copy-all from to (cdr files))))))
+
+  ;; Section facts of the files from number m on. Raises when one breaks the rules of its build.
+  (def- shapes-of ((m i64) (files (list str)) (texts (list str))) -> (list obj/Shape)
+    (if (or (null files) (null texts))
+      nil
+      (let ((shape (need (res/result-map-err (obj/parse-shape (car texts))
+                           (lambda ((e str)) -> str (cat (car files) ": " e))))))
+        (must (plan/shape-error m (car files) shape))
+        (cons shape (shapes-of (fx+ m 1) (cdr files) (cdr texts))))))
+
+  ;; Text without trailing spaces and line breaks.
+  (def- trimmed ((s str) (n i64)) -> str
+    (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (trimmed s (fx- n 1)) (sub s 0 n)))
+
+  ;; Run one job in dir under the time limit. Returns the engine version and the result, which has size bytes.
+  ;; --foreground keeps the engine in this process group, so Ctrl-C ends it too.
+  (def- run-job ((engine str) (dir str) (text str) (size i64)) -> (pair str str) (!io !fs !fs-ro !exec)
+    (let* ((_w (write-file (sh/path-join dir "job.json") text))
+           (limit (str (plan/time-limit)))
+           ((env EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)))
+           (r (sh/exec-in-dir dir env
+                (list "timeout" "--foreground" "-k" "5" "--" limit engine "bench_wasm.mjs" "job.json" "result.bin") ""))
+           (notes (trimmed (at r 2) (len (at r 2))))
+           (result (sh/path-join dir "result.bin")))
+      (cond
+        ((fx= (at r 0) 124) (error (cat "timed out after " limit " s: " engine)))
+        ((not (fx= (at r 0) 0)) (error (cat "exit " (str (at r 0)) " from " engine "\n" notes)))
+        (t (let ((version (need (in/parse-version (at r 1)))))
+             (if (not (equal notes "")) (print-err notes))
+             (must (plan/size-error (regular-size result) size))
+             (cons version (read-regular result)))))))
+
+  ;; Check all modules in one engine process, then run the benchmarks in a second one. dir is private and empty.
+  (def- bench-in ((dir str) (engine str) (bridge str) (work str)) -> str (!io !fs !fs-ro !exec)
+    (let* ((files (plan/module-files))
+           (_b (write-file (sh/path-join dir "bench_wasm.mjs") (read-regular bridge)))
+           (shapes (shapes-of 0 files (copy-all work dir files)))
+           (parity (run-job engine dir (plan/parity-job) (plan/parity-size)))
+           (_p (must (plan/check-parity (cdr parity))))
+           (timing (run-job engine dir (plan/timing-job) (plan/timing-size)))
+           (_t (must (plan/check-results (cdr timing) 0 (plan/benches)))))
+      (need (rep/report (car timing) shapes (cdr parity) (cdr timing)))))
+
+  ;; Benchmark report as JSON text for the modules in work. engine is an absolute path. Raises on any failed check.
+  (def bench ((engine str) (bridge str) (work str)) -> str (!io !fs !fs-ro !exec !try)
+    (sh/with-temp-dir "embedded_wasm"
+      (lambda ((dir str)) -> str
+        (let ((full (sh/abs-path dir)))
+          (if (null full)
+            (error "cannot resolve the temporary directory")
+            (bench-in full engine bridge work))))))
+
+  ;; Absolute path of an engine given as a path or as a name on PATH.
+  (def find-engine ((name str)) -> str (!fs-ro !exec)
+    (let ((path (if (fx< (string-find name "/" 0) 0) (sh/which name) (sh/abs-path name))))
+      (if (or (null path) (not (sh/file-p path)) (not (sh/exec-p path)))
+        (error (cat "engine not found: " name))
+        path))))

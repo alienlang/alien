@@ -30,5 +30,7 @@ Four freestanding, zero-allocation, zero-GC embedded modules compiled from singl
   `build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln`
 - Run the hostile 64-bit boundary fuzz (host Linux native ELF `--lib` + Wasm32) and `--gc-max-heap` / `ALIEN_MAX_HEAP` fail-closed OOM security gate (Linux x86-64 and AArch64):
   `build/alien-run --lib-dir lib tests/multi_target/wasm32/embedded_maturity_security_test.aln`
+- Run the [Wasm32 benchmark](../../bench/embedded/README.md#wasm32-benchmark)'s regression suite (exact results of every export, report parity on Node and Bun, planted faults):
+  `build/alien-run --lib-dir lib tests/multi_target/embedded_bench_wasm_test.aln`
 - Run the zero-drift `alien-lean` extraction check + Lean 4 kernel proof gate (24 public theorems across `InterlockFsm.lean` and `EmbeddedKitProofs.lean`, `-DwarningAsError=true` across all 7 modules, audited by `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard axioms only) + SHA-256 tamper gate:
   `make verify-interlock`
