@@ -1856,6 +1856,7 @@
       (xrt-cmd-job "w4k-avx2-mem-vbcast-parity" "" (xrt-aln-script repo "tests/multi_target/w4k_avx2_mem_vbcast_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "sweep33-compiler-bigo-scaling" "" (xrt-aln-script repo "tests/multi_target/sweep33_compiler_bigo_scaling_test.aln" nil) env wd 180)
       (xrt-cmd-job "unboxed-u64-hash" "" (xrt-aln-script repo "tests/multi_target/unboxed_u64_hash_test.aln" nil) env wd 180)
+      (xrt-cmd-job "compiler-fast-xao" "" (xrt-aln-script repo "tests/multi_target/compiler_fast_xao_test.aln" nil) env wd 1200)
       (xrt-cmd-job "stdlib-xao10-xis" "" (xrt-aln-script repo "tests/multi_target/stdlib_xao10_xis_test.aln" nil) env wd 600)
       (xrt-cmd-job "dense-airl-parity" "" (xrt-aln-script repo "tests/multi_target/dense_airl_parity_test.aln" nil) env wd 600)
       (xrt-cmd-job "extern-c-gt16-params" "" (xrt-aln-script repo "tests/multi_target/extern_c_gt16_params_test.aln" nil) env wd 300)

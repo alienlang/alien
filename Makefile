@@ -334,7 +334,9 @@ stdlib-cache: build/alien-compiler build/alien build/alien-link
 	(umask 077; mkdir -p -- "$(STDLIB_CACHE_DIR)") && chmod 0700 -- "$(STDLIB_CACHE_DIR)"; \
 	build/alien-link --prebuild-stdlib --stdlib-cache "$(STDLIB_CACHE_DIR)" --stdlib-root lib --compiler "$(COMPILER)" --cli-bin build/alien -O2 --workers "$(XAO_WORKERS)"
 
-# Incremental per-module .xao dev build of the compiler (cross-file macros + .xao cache)
+# Incremental per-module .xao dev build of the compiler (cross-file macros + .xao cache). COMPILER_MODULES form one
+# package, so each unit compiles from a build/.compiler-fast copy whose column-0 `(def- ` heads are public. The path is
+# stable because .xao object ids hash it. compiler_fast_xao_test.aln rejects a copy that changes anything else.
 compiler-fast: build/alien-compiler-fast
 
 build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
@@ -355,7 +357,12 @@ build/alien-compiler-fast: $(COMPILER_MODULES) | build build/alien-link
 	else \
 		xao_dir="$$stage/.xao_cache"; \
 	fi; \
-	for m in $(COMPILER_MODULES); do printf '%s/%s\n' "$(CURDIR)" "$$m"; done > "$$stage/compiler.manifest"; \
+	for m in $(COMPILER_MODULES); do \
+		unit="build/.compiler-fast/$$m"; mkdir -p -- "$${unit%/*}"; tmp=$$(mktemp "$$unit.XXXXXX"); \
+		sed 's/^(def- /(def /' "$$m" > "$$tmp"; \
+		if cmp -s "$$tmp" "$$unit"; then rm -f -- "$$tmp"; else mv -f -- "$$tmp" "$$unit"; fi; \
+		tmp=""; printf '%s/%s\n' "$(CURDIR)" "$$unit"; \
+	done > "$$stage/compiler.manifest"; \
 	build/alien-link --manifest "$$stage/compiler.manifest" --out-elf "$$stage/alien-compiler-fast" --compiler "$(BOOTSTRAP_BIN)" --cache-dir "$$xao_dir" --workers "$(XAO_WORKERS)"; \
 	tmp=$$(mktemp build/.cfast.XXXXXX); \
 	cp -p -- "$$stage/alien-compiler-fast" "$$tmp" && chmod -- 0755 "$$tmp" && mv -f -- "$$tmp" "$@"; \
