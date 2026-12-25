@@ -26,7 +26,19 @@
       (const-kills f thm
         (list "DBM-U60-MAX 1152921504606846975 1152921504606846974" "DBM-I61-MAX 1152921504606846975 1152921504606846974") nil)
       (list (lm/kill "dbm_i61_min" f thm "(- -1152921504606846975 1)" "(- -1152921504606846975 0)" (lm/closed))
-            (negative-case)))))
+            (negative-case)
+            (lm/renamed "unsigned_endpoint"
+              (lm/kill "dbm_u60_valid_p" f "dbm_u60_boundary_edges"
+                "(fx<= n (DBM-U60-MAX))" "(fx< n (DBM-U60-MAX))" (lm/closed)))
+            (bridge-case)))))
+
+;; Ordinary edits move the checked and the typed emission together. A limit one past the fixnum range separates them:
+;; the checked comparison stops with an error, which reads as true, and the typed one wraps the limit to a negative number.
+(def- bridge-case () -> lm/LeanCase
+  (lm/renamed "overflow"
+    (lm/kill "dbm_u60_max" "lib/db_mobile/scalar.aln" "dbm_u60_valid_p_aval_bridge"
+      "(def DBM-U60-MAX () -> i64 1152921504606846975)" "(def DBM-U60-MAX () -> i64 (+ 1152921504606846975 1))"
+      "exact absurd (h 0 (by fx)) (by decide +kernel)")))
 
 ;; The package's required control: admit a negative value.
 (def- negative-case () -> lm/LeanCase
@@ -68,6 +80,49 @@
       (lm/kill "live_reg_join" f "live_reg_join_delete_dominant"
         "(fx>= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b)))"
         "(fx<= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b)))" (absurd "0 0" 2 ".1" "ev")))))
+
+;; Equal versions must preserve the record. With unequal versions, dropping the newer record on only one
+;; branch distinguishes the two operand orders, and returning the bottom record changes the grouping law.
+(def- join-laws () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/registers.aln") (root "live_reg_join"))
+    (list
+      (lm/renamed "join_order"
+        (lm/kill root f "live_reg_join_comm" "((fx> vc 0) a)\n        ((fx< vc 0) b)"
+          "((fx> vc 0) b)\n        ((fx< vc 0) b)"
+          "exact absurd (h 1 0 0 0 .livealive .livealive (by fx) (by fx) (by fx) (by fx)) (by ev)"))
+      (lm/renamed "join_self"
+        (lm/kill root f "live_reg_join_idem"
+          "((fx>= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b))) a)"
+          "((fx>= (liveness-rank (livereg-state a)) (liveness-rank (livereg-state b))) (livereg-bottom))"
+          "exact absurd (h 1 0 .livealive (by fx) (by fx)) (by ev)"))
+      (lm/renamed "join_grouping"
+        (lm/kill root f "live_reg_join_assoc" "((fx> vc 0) a)\n        ((fx< vc 0) b)"
+          "((fx> vc 0) a)\n        ((fx< vc 0) (livereg-bottom))"
+          (cat "have e := h 2 0 1 0 3 0 .livealive .livealive .livealive "
+               "(by fx) (by fx) (by fx) (by fx) (by fx) (by fx)\n"
+               "  have ab : live_reg_join (mkLiveRegAVal 2 0 .livealive) (mkLiveRegAVal 1 0 .livealive) =\n"
+               "      mkLiveRegAVal 2 0 .livealive := by ev\n"
+               "  have bc : live_reg_join (mkLiveRegAVal 1 0 .livealive) (mkLiveRegAVal 3 0 .livealive) =\n"
+               "      livereg_bottom := by ev\n"
+               "  rw [ab, bc] at e\n  exact absurd e (by ev)"))))))
+
+;; Break each algebraic law independently, including an input bit lost by both compositions of the key mixer.
+(def- digest-laws () -> (list lm/LeanCase)
+  (let ((f "lib/db_mobile/registers.aln") (low "(fxxor (rowdigest-lo60 a) (rowdigest-lo60 b))"))
+    (list
+      (lm/renamed "xor_order"
+        (lm/kill "digest_xor" f "digest_xor_comm" low "(fx- (rowdigest-lo60 a) (rowdigest-lo60 b))"
+          "exact absurd (h 0 1 0 0 (by fx) (by fx) (by fx) (by fx)) (by ev)"))
+      (lm/renamed "xor_grouping"
+        (lm/kill "digest_xor" f "digest_xor_assoc" low "(fx- (rowdigest-lo60 b) (rowdigest-lo60 a))"
+          "exact absurd (h 0 1 0 0 0 0 (by fx) (by fx) (by fx) (by fx) (by fx) (by fx)) (by ev)"))
+      (lm/renamed "xor_identity"
+        (lm/kill "digest_xor" f "digest_xor_zero_ident" low "(fxand (rowdigest-lo60 a) (rowdigest-lo60 b))"
+          "exact absurd (h 0 1 (by fx) (by fx)).1 (by ev)"))
+      (lm/renamed "mixed_key_lost_bit"
+        (lm/kill "mul_mod_2p61" f "mul_mod_2p61_shipped_bijection"
+          "(a0 (fxand lo30 1048575))" "(a0 (fxand lo30 1048574))"
+          "exact absurd (congrArg Mixedkey.lo30 (h 0 1 (by decide) (by decide)).1) (by decide +kernel)")))))
 
 ;; Row digests and the 61-bit mixed key.
 (def- digest-cases () -> (list lm/LeanCase)
@@ -186,7 +241,8 @@
     (list "lib/db_mobile/scalar.aln" "lib/db_mobile/registers.aln" "lib/db_mobile/sync_tree.aln" "lib/db_mobile/log.aln"
           "lib/db_mobile/proto.aln" "lib/db_mobile/admit.aln" "lib/db_mobile/sync.aln")
     (reviewed-roots)
-    (append (scalar-cases) (clock-cases) (register-cases) (digest-cases) (log-cases) (proto-cases) (admit-cases) (sync-cases))
+    (append (scalar-cases) (clock-cases) (register-cases) (join-laws) (digest-cases) (digest-laws) (log-cases) (proto-cases)
+            (admit-cases) (sync-cases))
     (control-cases)))
 
 ;; CLI entrypoint.

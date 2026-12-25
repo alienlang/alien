@@ -5,6 +5,8 @@
 ;;; statement. A broken proof without that refutation is INVALID, never KILLED. Generated Lean is never edited.
 ;;; The refutation is only compiled where its script runs. A separate Audit.lean, which runs no script, then reads the
 ;;; compiled module as data, replays it through the kernel, and alone reports the statement and its axioms.
+;;; Extracted recursion takes fuel and gives a fixed answer when it runs out, which the compiled code never does. So the
+;;; refutation of a mutant is checked over definitions that answer an unknown value there.
 ;;; Callers choose an edit and a tactic script only: the Lean goal and the required outcome follow from a closed case
 ;;; kind, and the case constructor is private, so no caller can earn KILLED by proving some other statement.
 
@@ -13,10 +15,10 @@
   (import str :as s)
   (import verify_mutants :as vm)
   (export LeanSuite make-LeanSuite LeanCase kill const-kill closed renamed preserved refactor-invalid unrelated-goal
-          no-op run-suite)
+          fuel-only no-op run-suite)
 
   ;; Closed set of case kinds. Semantic mutants are SemanticKill; the others are controls of the gate itself.
-  (data CaseKind (SemanticKill) (PreservedClaim) (RefactorInvalid) (UnrelatedGoal) (NoOpEdit))
+  (data CaseKind (SemanticKill) (PreservedClaim) (RefactorInvalid) (UnrelatedGoal) (FuelOnly) (NoOpEdit))
   ;; Production modules, checker and generator commands and frozen Lean files of one extracted-proof family. `manifest`
   ;; names the run_verify.aln definition that lists its extraction roots; `sources` and `roots` are the reviewed copies.
   (struct LeanSuite (name str) (dir str) (ext-mod str) (proof-mod str) (contract str) (checker (list str))
@@ -59,6 +61,10 @@
   ;; Control over a real mutant whose script proves only the unrelated goal `True`: it must not count as a kill.
   (def unrelated-goal ((id str) (lc LeanCase)) -> LeanCase (relabel id lc (UnrelatedGoal) "exact True.intro"))
 
+  ;; Control over an edit after which the shipped code never returns. The claim is false of the extraction only through the
+  ;; answer of exhausted fuel: the script refutes it there, and must be rejected once that answer is unknown.
+  (def fuel-only ((id str) (lc LeanCase)) -> LeanCase (relabel id lc (FuelOnly) (LeanCase-script lc)))
+
   ;; Edit that must leave the extraction byte-identical and therefore never reach Lean.
   (def no-op ((id str) (file str) (thm str) (needle str) (repl str)) -> LeanCase
     (make-LeanCase (NoOpEdit) (vm/make-file-mutant id file thm needle repl) "" "intro h"))
@@ -76,6 +82,7 @@
       ((PreservedClaim) "PRESERVED")
       ((RefactorInvalid) "REFACTOR_INVALID")
       ((UnrelatedGoal) "UNRELATED_REJECTED")
+      ((FuelOnly) "FUEL_ONLY")
       ((NoOpEdit) "NO-OP")))
 
   ;; Name of the Lean theorem that a case of this kind must state.
@@ -299,7 +306,7 @@
 
   ;; Single-threaded warnings-as-errors Lean invocation; `path` is the module search path.
   (def- lean-spec ((ctx Ctx) (id str) (path str) (args (list str))) -> any
-    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-DwarningAsError=true") args)
+    (vec id (append (list (Ctx-lean ctx) "--threads=1" "-M" "12000" "-DwarningAsError=true") args)
          (list (cons "LEAN_PATH" path)) nil 300))
 
   ;; Require the shipped checker to call the committed extraction stale for the mutated source.
@@ -309,7 +316,9 @@
             ((s/contains (cat (at res 2) (at res 3)) want) r)
             (t (settle r "INVALID" (cat "checker failed for another reason: " (brief (at res 2) (at res 3))))))))
 
-  ;; Require regeneration to change the named definition while keeping every declaration header.
+  ;; Require regeneration to change the named definition while keeping every declaration header. An edit that makes a
+  ;; recursion over a list endless gives its native copy a fuel argument, so this rule refuses a mutant like that before the
+  ;; sealed extraction could. The fuel control skips the rule, to show that the seal refuses it on its own.
   (def- judge-regen ((ctx Ctx) (r Run) (res JobResult)) -> Run (!fs-ro !try)
     (let* ((name (LeanCase-def-name (Run-lc r)))
            (new (sh/read-file-or (sh/path-join (Run-dir r) (ext-rel (Ctx-suite ctx))) ""))
@@ -317,7 +326,7 @@
       (cond ((not (fx= (at res 1) 0)) (settle r "INVALID" (cat "re-extraction failed: " (brief (at res 2) (at res 3)))))
             ((or (equal old-def "") (equal old-def (def-block new name)))
              (settle r "INVALID" (cat "generated definition unchanged: " name)))
-            ((pairp (vm/diff-extracted-sigs (Ctx-sigs ctx) (vm/extract-lean-def-sigs new)))
+            ((and (not (fuel-only? r)) (pairp (vm/diff-extracted-sigs (Ctx-sigs ctx) (vm/extract-lean-def-sigs new))))
              (settle r "INVALID" "generated declaration headers changed"))
             (t r))))
 
@@ -332,7 +341,7 @@
            (full (cat (LeanSuite-proof-mod (Ctx-suite ctx)) "." thm)))
       (bind ((ok bool) (axioms (map str (list str)))) (vm/parse-axioms-output (at res 2))
         (cond ((fx= (at res 1) 0) (settle r "SURVIVED" (cat "frozen proof accepts the mutant: " thm)))
-              ((or (not (fx= (at res 1) 1)) (s/contains (at res 2) "(deterministic) timeout"))
+              ((or (not (fx= (at res 1) 1)) (s/contains (at res 2) "(deterministic) timeout") (s/contains (at res 2) "excessive memory"))
                (settle r "INVALID" (cat "Lean did not finish: " note)))
               ((and ok (or (member "sorryAx" (get-or axioms full nil)) (member full (get-or axioms full nil)))) r)
               (t (settle r "INVALID" (cat "frozen proof broke, but not for " thm ": " note)))))))
@@ -348,7 +357,8 @@
                (len (s/split-lines (refute-source ctx (Run-lc r)))) res))
 
   ;; Judge the compiled refutation. Success only admits a case to the audit. The two rejection controls get their outcome
-  ;; here and nowhere else, after every earlier stage has succeeded, and only from proof error `hit`.
+  ;; here and nowhere else, after every earlier stage has succeeded, and only from proof error `hit`. The fuel control needs
+  ;; that error too, and then an audited refutation over the extraction as it is.
   (def- judge-refute ((r Run) (res JobResult) (hit str)) -> Run
     (let* ((kind (LeanCase-kind (Run-lc r))) (thm (case-thm (Run-lc r))) (built (fx= (at res 1) 0))
            (refused (not (equal hit ""))) (want (expected kind)) (note (brief (at res 2) (at res 3))))
@@ -361,6 +371,8 @@
         ((UnrelatedGoal)
          (if refused (settle r want (cat "a proof of True does not refute " thm))
            (settle r "INVALID" (cat "unrelated proof was not rejected: " note))))
+        ((FuelOnly)
+         (if refused r (settle r "INVALID" (cat "refutation from exhausted fuel was not rejected: " note))))
         ((NoOpEdit) (settle r "INVALID" "a no-op edit reached Lean")))))
 
   ;; True when every name is a standard Lean axiom.
@@ -415,12 +427,38 @@
                         (t r))
                   acc))))))
 
+  ;; Exhausted recursion of a mutant answers an unknown function of its own arguments: evaluation is stuck there, and what
+  ;; is refuted for any such answer is refuted for the shipped code. Controls that must keep or restore a claim use the
+  ;; extraction as it is, because there a refutation has more to work with.
+  (def- sealed-dir ((r Run)) -> str (sh/path-join (Run-dir r) "sealed"))
+  (def- fuel-only? ((r Run)) -> bool (match (LeanCase-kind (Run-lc r)) ((FuelOnly) t) (_ nil)))
+  (def- seals? ((ctx Ctx) (r Run)) -> bool
+    (and (s/contains (Ctx-ext ctx) "\n  match fuel with\n") (match (LeanCase-kind (Run-lc r)) ((SemanticKill) t) ((FuelOnly) t) (_ nil))))
+  ;; Write the sealed extraction of every live mutant when the extraction has such recursion. An edit that brings the first
+  ;; one, or that cannot be sealed, is INVALID.
+  (def- seal-runs ((ctx Ctx) (rs (list Run)) (acc (list Run))) -> (list Run) (!fs !fs-ro !try)
+    (if (null rs) (reverse acc)
+      (let* ((r (car rs)) (old (if (live? r) (sh/read-file-or (sh/path-join (Run-dir r) (ext-rel (Ctx-suite ctx))) "") ""))
+             (new (if (live? r) (vm/seal-lean-fuel old) "")) (file (sh/path-join (sealed-dir r) (cat (LeanSuite-ext-mod (Ctx-suite ctx)) ".lean"))))
+        (seal-runs ctx (cdr rs)
+          (cons (cond ((not (live? r)) r)
+                      ((equal new "") (settle r "INVALID" "cannot seal the fuel of the mutated extraction"))
+                      ((not (seals? ctx r))
+                       (if (or (equal new old) (s/contains (Ctx-ext ctx) "\n  match fuel with\n")) r
+                         (settle r "INVALID" "the edit adds recursion to an extraction that had none")))
+                      ((and (not (equal new old)) (sh/mkdir-p (sealed-dir r)) (sh/write-atomic file new 420)) r)
+                      (t (settle r "INVALID" "cannot write the sealed extraction")))
+                acc)))))
+  ;; A stage that a case does not need.
+  (def- idle-spec ((id str)) -> any (vec id (list "true") nil nil 10))
+
   ;; Drive every case through the ordered stages; each stage sees only the still-live cases.
   (def- run-cases ((ctx Ctx) (cases (list LeanCase))) -> (list Run) (!io !fs !fs-ro !exec !actors !try)
     (let* ((suite (Ctx-suite ctx)) (jobs (Ctx-jobs ctx)) (em (LeanSuite-ext-mod suite))
            (base (sh/path-join (Ctx-tmp ctx) "olean"))
            (out (lambda ((r Run)) -> str (sh/path-join (Run-dir r) "olean")))
            (path (lambda ((r Run)) -> str (cat (funcall out r) ":" base)))
+           (sealed (lambda ((r Run)) -> str (if (seals? ctx r) (cat (sealed-dir r) ":" (funcall path r)) (funcall path r))))
            (r0 (stage-snapshots ctx cases nil))
            (r1 (run-stage jobs (lambda ((r Run)) (script-spec ctx (run-id r) (Run-dir r) (LeanSuite-checker suite)))
                           (lambda ((r Run) (res JobResult)) -> Run (judge-stale ctx r res)) r0))
@@ -434,21 +472,33 @@
            (r4 (run-stage jobs (lambda ((r Run))
                                  (lean-spec ctx (run-id r) (funcall path r) (list (sh/path-join (Ctx-root ctx) (proof-rel suite)))))
                           (lambda ((r Run) (res JobResult)) -> Run (judge-proof ctx r res)) r3))
-           (r5 (run-stage jobs (lambda ((r Run))
-                                 (lean-spec ctx (run-id r) (funcall path r)
-                                   (list "-R" (funcall out r) "-o" (sh/path-join (funcall out r) "Refute.olean")
-                                         (sh/path-join (funcall out r) "Refute.lean"))))
-                          (lambda ((r Run) (res JobResult)) -> Run (judge-refute r res (refute-hit ctx r res))) r4)))
+           (refute (lambda ((r Run) (where str))
+                     (lean-spec ctx (run-id r) where
+                       (list "-R" (funcall out r) "-o" (sh/path-join (funcall out r) "Refute.olean")
+                             (sh/path-join (funcall out r) "Refute.lean")))))
+           (r5a (run-stage jobs (lambda ((r Run))
+                                  (if (seals? ctx r)
+                                    (lean-spec ctx (run-id r) base
+                                      (list "-R" (sealed-dir r) "-o" (sh/path-join (sealed-dir r) (cat em ".olean"))
+                                            (sh/path-join (sealed-dir r) (cat em ".lean"))))
+                                    (idle-spec (run-id r))))
+                           (lambda ((r Run) (res JobResult)) -> Run (judge-ok "sealed extraction" r res)) (seal-runs ctx r4 nil)))
+           (r5 (run-stage jobs (lambda ((r Run)) (funcall refute r (funcall sealed r)))
+                          (lambda ((r Run) (res JobResult)) -> Run (judge-refute r res (refute-hit ctx r res))) r5a)))
       (run-stage jobs (lambda ((r Run))
-                        (lean-spec ctx (run-id r) (funcall path r) (list (sh/path-join (funcall out r) "Audit.lean"))))
-                 (lambda ((r Run) (res JobResult)) -> Run (judge-audit r res)) r5)))
+                        (lean-spec ctx (run-id r) (if (fuel-only? r) (funcall path r) (funcall sealed r))
+                          (list (sh/path-join (funcall out r) "Audit.lean"))))
+                 (lambda ((r Run) (res JobResult)) -> Run (judge-audit r res))
+        (run-stage jobs (lambda ((r Run)) (if (fuel-only? r) (funcall refute r (funcall path r)) (idle-spec (run-id r))))
+                        (lambda ((r Run) (res JobResult)) -> Run (judge-ok "refutation from exhausted fuel" r res)) r5))))
 
   ;; Copy the production library, checkers and committed Lean files into the disposable base snapshot.
   (def- copy-base ((root str) (tmp str) (suite LeanSuite)) -> bool (!fs !exec)
     (let* ((script (cat "set -e; cd \"$1\"; mkdir -p \"$2/base/lib\" \"$2/base/bench/verify\" \"$2/case\" \"$2/olean\"; "
                         "cp lib/*.aln \"$2/base/lib/\"; cp -R lib/db lib/db_mobile lib/devtools lib/TOPIC-FOLDERS \"$2/base/lib/\"; "
                         "for d in lib/*_mods; do if [ -d \"$d\" ]; then cp -R \"$d\" \"$2/base/lib/\"; fi; done; "
-                        "cp bench/verify/*.aln bench/verify/Alien*.lean \"$2/base/bench/verify/\"; "
+                        "cp bench/verify/*.aln bench/verify/Alien*.lean bench/verify/proof_value.lock "
+                        "\"$2/base/bench/verify/\"; "
                         "cp -R \"bench/verify/$3\" \"$2/base/bench/verify/\"; ln -s \"$1/build\" \"$2/base/build\""))
            (r (sh/exec-cmd (list "/bin/sh" "-c" script "_" root tmp (LeanSuite-dir suite)) "")))
       (fx= (at r 0) 0)))
@@ -467,7 +517,7 @@
   ;; Lean compile step producing `<mod>.olean` in the base search path.
   (def- olean-step ((ctx Ctx) (dir str) (mod str)) -> any
     (let ((base (sh/path-join (Ctx-tmp ctx) "olean")))
-      (cons mod (vec mod (list (Ctx-lean ctx) "-DwarningAsError=true" "-R" dir "-o" (sh/path-join base (cat mod ".olean"))
+      (cons mod (vec mod (list (Ctx-lean ctx) "-M" "12000" "-DwarningAsError=true" "-R" dir "-o" (sh/path-join base (cat mod ".olean"))
                                (sh/path-join dir (cat mod ".lean")))
                      (list (cons "LEAN_PATH" (cat base ":" (sh/path-join (Ctx-tmp ctx) "clean")))) nil 300))))
 
@@ -745,6 +795,8 @@
            (funcall chk "kill goal" (equal (verdict-goal (SemanticKill)) "Not FrozenClaim"))
            (funcall chk "rejected refactor" (equal (refute-of lc (RefactorInvalid) 1 "error") "REFACTOR_INVALID"))
            (funcall chk "refuted refactor" (equal (refute-of lc (RefactorInvalid) 0 "") "INVALID"))
+           (funcall chk "accepted fuel" (equal (refute-of lc (FuelOnly) 0 "") "INVALID"))
+           (funcall chk "rejected fuel is no verdict" (equal (refute-of lc (FuelOnly) 1 "error") ""))
            (funcall chk "audited refactor" (equal (audit-of lc (RefactorInvalid) 0 clean) "INVALID"))
            (funcall chk "proof error" (not (equal (funcall hit 1 "6:4: error: Type mismatch") "")))
            (funcall chk "error outside the proof" (equal (funcall hit 1 "2:0: error: Type mismatch") ""))

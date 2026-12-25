@@ -6,6 +6,100 @@
 ;;; in bench/verify/db/AlienDbExtractedContract.txt over definitions regenerated from the edited production source.
 
 (import lean_mutant_helpers :as lm)
+(import str :as s)
+
+;; A root can support several conclusions. Give each additional edit its own claim name and concrete contradiction.
+(def- law ((file str) (root str) (name str) (before str) (after str) (script str)) -> lm/LeanCase
+  (lm/renamed name (lm/kill root file name before after script)))
+
+;; Admit each fixnum and side condition independently, then refute the indicated projection of the result.
+(def- at-input ((args str) (bounds i64) (premises i64) (proj str)) -> str
+  (cat "exact absurd (h " args (s/repeat " (by fx)" bounds) (s/repeat " (by decide)" premises) ")" proj " (by ev)"))
+
+;; The zero-chunk case and the total ciphertext length use different endpoints of the same production calculation.
+(def- frame-laws () -> (list lm/LeanCase)
+  (let ((f "lib/db/backup_enc.aln") (w "lib/db/embed_wasm_wal.aln") (valid "valid_length_p"))
+    (list
+      (law f "u32_valid_p" "backup_u32_boundary_edges" "(fx< v 4294967296)" "(fx< v 4294967295)" (lm/closed))
+      (law f "backup_cipher_aes256_gcm_siv" "backup_suites_distinct_and_valid"
+        "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 2)" "BACKUP-CIPHER-AES256-GCM-SIV () -> i64 1)" (lm/closed))
+      (law f "compute_chunk_count" "backup_chunk_count_zero_is_one"
+        "(if (fx= plaintext-len 0)\n      1" "(if (fx= plaintext-len 0)\n      0" (at-input "1" 1 0 ""))
+      (law f "compute_chunk_count" "backup_total_ciphertext_no_fix61_overflow"
+        "(fx+ (fx/ (fx- plaintext-len 1) chunk-size) 1)" "(fx+ (fx/ (fx- plaintext-len 1) chunk-size) 2)"
+        (at-input "1 1" 0 4 ".1"))
+      (law w "u32_p" "wasm_wal_u32_agrees_with_backup_u32"
+        "(fx<= n 4294967295)" "(fx< n 4294967295)" (at-input "4294967295" 1 0 ""))
+      (law w valid "wasm_wal_valid_length_rejects_zero"
+        "((fx= op 1) (fx>= n 22))" "((fx= op 1) (fx>= n 0))" (at-input "1" 1 0 ""))
+      (law w valid "wasm_wal_valid_length_rejects_oversized"
+        "(fx<= n (WAL-MAX-BYTES))" "(fx<= n (fx+ (WAL-MAX-BYTES) 1))" (at-input "1 16777217" 2 1 ""))
+      (law w valid "wasm_wal_valid_length_rejects_unknown_op"
+        "((fx= op 3) (fx>= n 4)) (t nil)" "((fx= op 3) (fx>= n 4)) ((fx= op 4) t) (t nil)" (at-input "4 4" 2 3 ""))
+      (law w valid "wasm_wal_frame_size_no_i61_overflow"
+        "((fx= op 3) (fx>= n 4))" "((fx= op 3) (fx>= n 3))" (at-input "3 3" 2 1 ".1")))))
+
+;; A lost slot field makes different valid layouts collide; a shorter stride overlaps adjacent subscriptions.
+(def- storage-laws () -> (list lm/LeanCase)
+  (let ((p "lib/db/pager_wb.aln") (r "lib/db/embed_reactive_core.aln") (a "lib/db/embed_wasm_accounts.aln"))
+    (list
+      (law "lib/db/types.aln" "db_i61_valid_p" "db_u60_implies_i61"
+        "(<= n (DB-I61-MAX))" "(< n (DB-I61-MAX))" (at-input "1152921504606846975" 0 1 ""))
+      (law p "layout_word" "pager_layout_word_bitfields_roundtrip"
+        "(fx* 4096 65536)" "(fx* 4095 65536)" (at-input "0 0" 0 3 ""))
+      (law p "layout_word" "pager_layout_word_injective"
+        "(fx* start 4294967296)" "(fx* start 0)" (at-input "0 1 1 0" 0 7 ""))
+      (law r "sub_offset" "reactive_sub_offset_bounds_and_disjoint"
+        "(fx* (fx- id 1) 88)" "(fx* (fx- id 1) 80)" (at-input "1 2" 0 2 ""))
+      (law r "join_sum" "reactive_join_sum_split_roundtrip"
+        "(+ hi (if (< lo 0) 1 0))" "(+ hi (if (< lo 0) 2 0))" (at-input "9223372036854775808" 0 2 ".2.2"))
+      (law r "join_sum" "reactive_join_sum_injective"
+        "(* (+ hi (if (< lo 0) 1 0)) 18446744073709551616)" "(* (+ hi (if (< lo 0) 1 0)) 1)"
+        (at-input "0 1 1 0" 4 1 ""))
+      (law a "valid_rows_p" "wasm_valid_rows_staging_byte_bound"
+        "(and (> n 0) (<= n (max-rows)))" "(and (>= n 0) (<= n (max-rows)))" (at-input "0" 0 1 ""))
+      (law a "valid_rows_p" "wasm_valid_rows_rejects_nonpositive_and_overflow"
+        "(<= n (max-rows))" "(<= n (+ (max-rows) 1))" (at-input "200001" 0 1 ""))
+      (law "lib/db/pager_inline.aln" "inl_count" "pager_inl_count_monotone"
+        "(if (fx<= ln 6) 1" "(if (fx<= ln 6) 3" (at-input "6 7" 0 3 "")))))
+
+;; Exercise both directions of overlap, with a shared endpoint as an explicit key witness.
+(def- interval-laws () -> (list lm/LeanCase)
+  (let ((a "lib/db/dw_dist_htap.aln") (f "lib/db/acr_dist_alnr.aln") (q "lib/db/sql_render.aln"))
+    (list
+      (law a "ranges_overlap_p" "htap_ranges_overlap_symm"
+        "(fx<= (shardrange-pk-min b) (shardrange-pk-max a))"
+        "(fx< (shardrange-pk-min b) (shardrange-pk-max a))" (at-input "0 0 1 1 1 2" 6 0 ""))
+      (law a "ranges_overlap_p" "htap_ranges_overlap_witness_iff"
+        "(fx<= (shardrange-pk-min a) (shardrange-pk-max b))"
+        "(fx> (shardrange-pk-min a) (shardrange-pk-max b))"
+        (cat "have e := (h 0 1 1 1 1 1" (s/repeat " (by fx)" 6) " (by decide) (by decide)).mpr\n"
+             "  exact absurd (e (Exists.intro 1 (And.intro (by fx) (And.intro (by ev) (by ev))))) (by ev)"))
+      (law f "in_p" "alnr_in_p_empty_interval" "(fx<= lo rk)" "(fx<= rk lo)" (at-input "0 1 0" 3 1 ""))
+      (law f "in_p" "alnr_in_p_disjoint_adjacent" "(fx<= rk hi)" "(fx<= rk (fx+ hi 1))"
+        (at-input "1 0 0 1 1" 5 1 ""))
+      (law f "in_p" "alnr_in_p_partition_cover" "(fx<= lo rk)" "(fx< lo rk)" (at-input "1 0 0 1" 5 1 ""))
+      (law q "ident_cont_p" "sql_ident_start_subset_cont" "(fx>= b 48)" "(fx> b 48)" (at-input "48" 1 0 ""))
+      (law q "ident_cont_p" "sql_ident_cont_printable_ascii_only"
+        "(fx>= b 48)" "(fx>= b 47)" (at-input "47" 1 1 ""))
+      (law q "ident_cont_p" "sql_ident_cont_excludes_sqli_metachars"
+        "(fx<= b 57)" "(fx<= b 59)" (at-input "59" 1 1 "")))))
+
+;; Split and merge postconditions are checked on their actual returned vectors, not on the route predicate alone.
+(def- move-laws () -> (list lm/LeanCase)
+  (let ((f "lib/db/acr_dist_alnr.aln") (m "move_ranges"))
+    (list
+      (law f m "alnr_move_ranges_rejects_inverted"
+        "(or (fx> lo hi) (fx< lo slo) (fx> hi shi))" "(or (fx< lo slo) (fx> hi shi))"
+        (at-input "1 1 1 2 1 0 2 2 1 0 1 0 1 0" 2 1 ""))
+      (law f m "alnr_move_ranges_rejects_wraparound_merge"
+        "(and (fx< dhi lo) (fx= (fx+ dhi 1) lo))" "(fx= (fx+ dhi 1) lo)"
+        (at-input "1 1 1 0 2 2 3 1 0 0" 2 2 ""))
+      (law f m "alnr_move_ranges_suffix_split_conserves_keyspace"
+        "(cons slo (fx- lo 1))" "(cons slo lo)" (at-input "1 1 0 10 1 0 2 2 1 0 1 0 5" 6 2 ".1"))
+      (law f m "alnr_move_ranges_right_merge_conserves_keyspace"
+        "(fx= (fx+ hi 1) dlo)) (cons lo dhi)" "(fx= (fx+ hi 1) dlo)) (cons dlo dhi)"
+        (at-input "1 1 0 1 1 0 2 2 2 3 1 0" 4 2 ".1")))))
 
 ;; Encrypted backup header, suite, chunk-size and chunk-count roots.
 (def- backup-cases () -> (list lm/LeanCase)
@@ -216,6 +310,10 @@
         "(and (fx>= v 0)  ; control\n         (fx< v 4294967296))")
       refactor
       (lm/unrelated-goal "unrelated-goal-is-not-a-kill" (u32-endpoint-case))
+      (lm/fuel-only "exhausted-fuel-is-not-a-kill"
+        (lm/kill "route_gid" "lib/db/acr_dist_alnr.aln" "alnr_route_gid_spec" "(route-gid (cdr rs) gid)" "(route-gid rs gid)"
+          (cat "exact absurd (h [(5, 1, 0, 1, 1, 0), (3, 2, 2, 3, 1, 0)] 3 3 (by fx) (by decide)\n"
+               "    (by simp [inFix61, aFxHalf])) (by ev)")))
       (lm/preserved "equivalent-bound-keeps-claim" refactor
         (cat "intro v hv\n  simp only [u32_valid_p_typed, Bool.and_eq_true, decide_eq_true_eq,\n"
              "    aFxWrap_of_bounds hv.1 hv.2, show aFxWrap 0 = 0 from rfl, show aFxWrap 4294967295 = 4294967295 from rfl]\n"
@@ -245,7 +343,8 @@
           "lib/db/embed_wasm_accounts.aln" "lib/db/acr_dist_alnr.aln" "lib/db/sql_render.aln" "lib/db/pager_inline.aln")
     (reviewed-roots)
     (append (backup-cases) (append (wal-cases) (append (types-pager-cases) (append (vacuum-cases) (append (shard-cases)
-      (append (reactive-cases) (append (routing-cases) (text-inline-cases))))))))
+      (append (reactive-cases) (append (routing-cases) (append (text-inline-cases)
+        (append (frame-laws) (append (storage-laws) (append (interval-laws) (move-laws))))))))))))
     (control-cases)))
 
 ;; CLI entrypoint.
