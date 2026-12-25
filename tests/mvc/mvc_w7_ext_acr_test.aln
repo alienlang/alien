@@ -1321,6 +1321,156 @@
     (chk "b-m2 live gate stopped cleanly" stopped)
     t))
 
+;; Start a one-shard MVC rate gate with the given slot count and call timeout for the B-M2 kill tests.
+(def- bm2-gate ((slots i64) (tmo i64)) -> mrl/MvcRateGateHandle (!io !actors !fs-ro !try)
+  (let ((salt "0123456789abcdef0123456789abcdef"))
+    (match (mrl/mvc-rate-gate-start-handle
+             (mrl/make-mvcratecfg (list (rlc/make-ratepolicy "p1" 500 60000 500 1 32)) (rlc/make-ratetablecfg 50 16 8 16 salt)
+               (rlc/rate-key-cfg-default) (list (wrl/make-rateroute "/x" "p1" "p1")) 1 slots tmo salt))
+      ((res/Ok h) h)
+      ((res/Err e) (error e)))))
+
+;; Stop a B-M2 gate and check that it exits cleanly.
+(def- bm2-stop ((h mrl/MvcRateGateHandle)) -> bool (!io !actors !try)
+  (chk "b-m2 live gate stopped cleanly"
+    (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
+
+;; Poll every 10 ms until the gate reports 0 active binds. A leaked permit never drains, so running out of tries is a leak.
+(def- bm2-drained-p ((h mrl/MvcRateGateHandle) (tries i64)) -> bool (!io !actors !try)
+  (cond
+    ((fx= (car (mrl/mvc-rate-test-gate-active-stats h)) 0) t)
+    ((fx<= tries 0) nil)
+    (t (sleep-ms 10) (bm2-drained-p h (fx- tries 1)))))
+
+;; True iff the gate reports exactly n active binds right now.
+(def- bm2-active-p ((h mrl/MvcRateGateHandle) (n i64)) -> bool (!io !actors !try)
+  (fx= (car (mrl/mvc-rate-test-gate-active-stats h)) n))
+
+;; Poll every 5 ms until actor (role, idx) is dead.
+(def- bm2-dead-p ((h mrl/MvcRateGateHandle) (role sym) (idx i64) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((not (mrl/mvc-rate-test-actor-alive-p h role idx)) t)
+    ((fx<= tries 0) nil)
+    (t (sleep-ms 5) (bm2-dead-p h role idx (fx- tries 1)))))
+
+;; Kill the supervisor and wait for its death, so no MvcRateDown can arrive any more.
+(def- bm2-kill-sup ((h mrl/MvcRateGateHandle)) -> bool (!io !actors)
+  (mrl/mvc-rate-test-kill-supervisor! h)
+  (bm2-dead-p h 'sup 0 200))
+
+;; Ask gate for a permit without calling the slot, returning its bind-id or 0 when denied.
+(def- bm2-ask ((h mrl/MvcRateGateHandle) (ref i64)) -> i64 (!io !actors)
+  (let (((me (pid app/MvcRateReply)) (self)))
+    (send (mrl/mvc-rate-gate-pid h) (app/MvcRateAsk ref (fx+ (net/acr-monotonic-ns) 500000000) me))
+    (recv-match
+      ((app/MvcRateBound r b _ _ _) :when (fx= r ref) b)
+      ((app/MvcRateDenied r) :when (fx= r ref) 0)
+      ((:after 1000) -1))))
+
+;; Kill one half of a bound single slot through the real gate (optionally after its supervisor died, so no MvcRateDown can
+;; arrive): the permit must drain, and a delayed MvcRateFree must not put the retired slot back into service.
+(def- bm2-live-bound-kill ((role sym) (kill-sup bool)) -> bool (!io !actors !fs-ro !try)
+  (let* ((h (bm2-gate 1 250))
+         (tag (cat "b-m2 bound kill " (str role) (if kill-sup " without supervisor: " ": ")))
+         (sup-ok (or (not kill-sup) (bm2-kill-sup h)))
+         (b (bm2-ask h 71))
+         (_kill (if (eq role 'slot-ctl) (mrl/mvc-rate-test-kill-slot-ctl! h 0) (mrl/mvc-rate-test-kill-slot-call! h 0))))
+    (chk (cat tag "slot bound, then half dead") (and sup-ok (fx> b 0) (bm2-dead-p h role 0 200)))
+    (chk (cat tag "0 leaked active permits") (bm2-drained-p h 200))
+    (send (mrl/mvc-rate-gate-pid h) (app/MvcRateFree 0 b))
+    (chk (cat tag "delayed free does not requeue retired slot") (fx= (bm2-ask h 72) 0))
+    (chk (cat tag "still 0 active permits") (bm2-drained-p h 0))
+    (bm2-stop h)))
+
+;; Bind 3 slots, then retire slot 1 via MvcRateDown (or via the MvcRateQuery reaper once the supervisor is dead): the other
+;; 2 permits must survive the retirement, a duplicate MvcRateDown and a stale MvcRateFree, and stay releasable.
+(def- bm2-multi-slot-preserved ((kill-sup bool)) -> bool (!io !actors !try)
+  (let* ((h (mrl/mvc-rate-test-parked-gate 3)) (gate (mrl/mvc-rate-gate-pid h))
+         (tag (if kill-sup "b-m2 3 slots without supervisor: " "b-m2 3 slots: "))
+         (b0 (bm2-ask h 81)) (b1 (bm2-ask h 82)) (b2 (bm2-ask h 83)))
+    (chk (cat tag "all bound") (and (fx> b0 0) (fx> b1 b0) (fx> b2 b1) (bm2-active-p h 3)))
+    (chk (cat tag "supervisor state") (or (not kill-sup) (bm2-kill-sup h)))
+    (mrl/mvc-rate-test-kill-slot-ctl! h 1)
+    (chk (cat tag "slot-ctl 1 dead") (bm2-dead-p h 'slot-ctl 1 200))
+    (if kill-sup t (send gate (app/MvcRateDown 'slot 1)))
+    (chk (cat tag "retiring slot 1 keeps the other 2 permits") (bm2-active-p h 2))
+    (send gate (app/MvcRateDown 'slot 1))
+    (chk (cat tag "duplicate down keeps the other 2 permits") (bm2-active-p h 2))
+    (send gate (app/MvcRateFree 1 b1))
+    (chk (cat tag "stale free keeps the other 2 permits") (bm2-active-p h 2))
+    (send gate (app/MvcRateFree 0 b0))
+    (chk (cat tag "slot 0 still held its own bind") (bm2-active-p h 1))
+    (send gate (app/MvcRateFree 2 b2))
+    (chk (cat tag "slot 2 still held its own bind") (bm2-active-p h 0))
+    (chk (cat tag "both healthy slots bind again") (and (fx> (bm2-ask h 84) 0) (fx> (bm2-ask h 85) 0)))
+    (chk (cat tag "retired slot 1 stays out of service") (and (fx= (bm2-ask h 86) 0) (bm2-active-p h 2)))
+    (bm2-stop h)))
+
+;; With the supervisor dead, MvcRateQuery must keep a healthy bind until it expires, and the slot must then serve again.
+;; A count read after the 250 ms bind may already have expired proves nothing, so that round is retried on a fresh gate.
+(def- bm2-dead-sup-healthy-slot ((tries i64)) -> bool (!io !actors !fs-ro !try)
+  (let* ((h (bm2-gate 1 250))
+         (sup-ok (bm2-kill-sup h))
+         (t0 (net/acr-monotonic-ns))
+         (b (bm2-ask h 91))
+         (kept (bm2-active-p h 1))
+         (in-time (fx< (net/acr-monotonic-ns) (fx+ t0 250000000))))
+    (if (and (not in-time) (fx> tries 0))
+      (progn (bm2-stop h) (bm2-dead-sup-healthy-slot (fx- tries 1)))
+      (progn
+        (chk "b-m2 dead supervisor: healthy slot bound" (and sup-ok in-time (fx> b 0)))
+        (chk "b-m2 dead supervisor: query keeps the healthy active permit" kept)
+        (chk "b-m2 dead supervisor: expired bind drains to 0 active" (bm2-drained-p h 200))
+        (chk "b-m2 dead supervisor: healthy slot binds again" (fx> (bm2-ask h 92) b))
+        (chk "b-m2 dead supervisor: second bind drains to 0 active" (bm2-drained-p h 200))
+        (bm2-stop h)))))
+
+;; Spawn n parked callers. Each waits for its go message, sends 5 back-to-back calls and reports completion to done.
+(def- bm2-spawn-callers ((gate (pid app/MvcRateMsg)) (done (pid bool)) (n i64) (acc (list (pid sym)))) -> (list (pid sym))
+    (!io !actors !try)
+  (if (fx<= n 0)
+    acc
+    (let (((p (pid sym)) (spawn (lambda () -> bool
+                                  (progn (recv-match ('go t) ((:after 5000) nil))
+                                         (mvc-rl-single-slot-burst gate 0 5 0)
+                                         (send done t)
+                                         t)) nil)))
+      (bm2-spawn-callers gate done (fx- n 1) (cons p acc)))))
+
+;; Release every parked caller.
+(def- bm2-go ((ps (list (pid sym)))) -> bool !actors
+  (if (null ps) t (progn (send (car ps) 'go) (bm2-go (cdr ps)))))
+
+;; Count leaking rounds: each round kills slot-ctl 0 asynchronously and bursts at once, racing its death against the bind.
+(def- bm2-stress-leaks ((rounds i64) (leaks i64)) -> i64 (!io !actors !fs-ro !try)
+  (if (fx<= rounds 0)
+    leaks
+    (let* ((h (bm2-gate 2 50))
+           ((done (pid bool)) (self))
+           (callers (bm2-spawn-callers (mrl/mvc-rate-gate-pid h) done 8 nil))
+           (_kill (mrl/mvc-rate-test-kill-slot-ctl! h 0))
+           (_go (bm2-go callers))
+           (_burst (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 5 0)))
+      (chk "b-m2 stress callers all returned" (collect-bools 8 t))
+      (let ((ok (bm2-drained-p h 50)))
+        (bm2-stop h)
+        (bm2-stress-leaks (fx- rounds 1) (if ok leaks (fx+ leaks 1)))))))
+
+;; B-M2 regression: slot or supervisor death must release only the dead slot's permit, never requeue a retired slot and
+;; keep every healthy slot in service.
+(def- test-bm2-no-permit-leak () -> bool (!io !actors !fs-ro !try)
+  (chk "b-m2 deterministic slot-ctl down releases permit" (mrl/mvc-rate-test-down-no-leak t))
+  (chk "b-m2 deterministic slot-call down releases permit" (mrl/mvc-rate-test-down-no-leak nil))
+  (bm2-live-bound-kill 'slot-ctl nil)
+  (bm2-live-bound-kill 'slot-call nil)
+  (bm2-live-bound-kill 'slot-ctl t)
+  (bm2-live-bound-kill 'slot-call t)
+  (bm2-multi-slot-preserved nil)
+  (bm2-multi-slot-preserved t)
+  (bm2-dead-sup-healthy-slot 20)
+  (let ((leaks (bm2-stress-leaks 40 0)))
+    (chk (cat "b-m2 live slot-ctl kill race leaked active permits in " (str leaks) " of 40 rounds") (fx= leaks 0))))
+
 ;; B2-M8 test controller: mints real framework-sealed cookies for (uid, ep, sid) and reports authenticated uid.
 (ctrl/defcontroller B2M8Ctrl ((_svc app/MvcServices))
   (:action mint ((ctx mvc/MvcCtx)) -> mvc/MvcResp
@@ -1542,6 +1692,7 @@
   (test-m2-m3-rate-gate-and-bind-info)
   (test-rate-gate-single-slot-back-to-back)
   (test-bm2-bind-fail-no-leak)
+  (test-bm2-no-permit-leak)
   (test-b2-m8-wave7-rate-gate)
   (test-b2-m8-legacy-rate-limiter)
   (test-b2-m8-pre-verify-reuse)
