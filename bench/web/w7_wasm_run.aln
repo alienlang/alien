@@ -1,0 +1,155 @@
+;;; bench/web/w7_wasm_run.aln -- Run the W7 benchmark: wasm32-web RPC against the Alien server vs. JSON on Node.js.
+;;; The effects behind bench_w7_wasm.aln and run_extended_bench.aln: build the Wasm client and the Alien server, start a
+;;; fresh server per arm and run, have one Node.js process send the requests of both arms, and read its samples and the
+;;; server's peak memory. The checks and the report are in the pure modules w7_wasm_data and w7_wasm_report.
+
+(module w7_wasm_run
+  (export bench script-file)
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+  (import web_bench_common :as wb)
+  (import w7_wasm_data :as data)
+  (import w7_wasm_report :as rep)
+
+  (type StrList (list str))
+
+  ;; Checkout, Node.js program, timeout(1), private directory and number of runs.
+  (struct Ctx (root str) (node str) (timeout str) (work str) (runs i64))
+
+  ;; Node.js program with the JSON server and the client of both arms.
+  (def script-file () -> str "bench/web/bench_w7_wasm.mjs")
+
+  ;; Unwrap a checked value or raise its error.
+  (def- (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Path of a file in the checkout.
+  (def- src ((c Ctx) (name str)) -> str (cat (ctx-root c) "/" name))
+
+  ;; Path of a file in the private directory.
+  (def- out ((c Ctx) (name str)) -> str (cat (ctx-work c) "/" name))
+
+  ;; ---- Files ----
+
+  ;; Size of a regular file. Links, devices and FIFOs are refused before any read, which might never end.
+  (def- regular-size ((path str)) -> i64 !fs-ro
+    (let ((st (sys-lstat path)))
+      (if (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768))
+        (nth 0 st)
+        (error (cat "missing or not a regular file: " path)))))
+
+  ;; Read a regular file of exactly size bytes. The open flags are NOFOLLOW, NONBLOCK and REGONLY, in case it was
+  ;; replaced since the check.
+  (def- read-exactly ((path str) (size i64)) -> str (!fs !fs-ro)
+    (let ((found (regular-size path)))
+      (if (not (fx= found size)) (error (cat path " has " (str found) " bytes, want " (str size))))
+      (let* ((fd (fd-open path 448 0)) (text (if (fx< fd 0) "" (fd-pread fd (fx+ size 1) 0))))
+        (if (fx>= fd 0) (fd-close fd))
+        (if (fx= (len text) size) text (error (cat "cannot read " (str size) " bytes of " path))))))
+
+  ;; ---- Builds ----
+
+  ;; Bounded argv under timeout -k 5 <secs>.
+  (def- timed ((c Ctx) (secs i64) (argv StrList)) -> StrList
+    (wb/bounded nil (append (list (ctx-timeout c) "-k" "5" (str secs)) argv)))
+
+  ;; Run the compiler in the checkout root, because its package lookups use relative paths.
+  (def- compile! ((c Ctx) (label str) (args StrList)) -> bool (!fs-ro !exec)
+    (let ((r (wb/run-job (ctx-work c)
+               (timed c 300 (append (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "compile" (ctx-root c)
+                                          (src c "build/alien") "--lib-dir" "lib")
+                                    args)))))
+      (or (fx= (at r 0) 0)
+          (error (cat label " compile failed (rc=" (str (at r 0)) "):\n" (at r 1) "\n" (at r 2))))))
+
+  ;; Require the programs and inputs, and print what will run.
+  (def- preflight ((c Ctx) (names StrList)) -> bool (!io !fs-ro !exec)
+    (cond
+      ((not (null names))
+       (if (sh/file-p (src c (car names)))
+         (preflight c (cdr names))
+         (error (cat "preflight: " (car names) " not found"))))
+      ((not (and (sh/file-p (ctx-node c)) (sh/exec-p (ctx-node c)) (sh/exec-p (src c "build/alien"))))
+       (error (cat "preflight: " (ctx-node c) " or build/alien not found or not executable")))
+      (t
+       (let ((r (wb/run-job (ctx-work c) (timed c 60 (list (ctx-node c) "--version")))))
+         (if (not (fx= (at r 0) 0)) (error (cat "preflight: exit " (str (at r 0)) " from " (ctx-node c) "\n" (at r 2))))
+         (print-err (cat "[preflight] node=" (ctx-node c) " " (need (data/parse-version (at r 1))) " root=" (ctx-root c)
+                         " work=" (ctx-work c) " runs=" (str (ctx-runs c))))
+         t))))
+
+  ;; ---- Runs ----
+
+  ;; Peak memory of a server in KiB. It must still run as one process, so that nothing it started is left out.
+  (def- server-hwm ((s wb/Server)) -> i64 (!fs-ro !try)
+    (let* ((pid (str (wb/server-pid s)))
+           (status (res/result-unwrap-or (rio/try-read-file (cat "/proc/" pid "/status")) "")))
+      (match (data/parse-hwm status)
+        ((res/Err _) (error (cat "VmHWM not found for server pid=" pid)))
+        ((res/Ok kib)
+         (if (fx= (len (wb/proc-tree (wb/server-root s))) 1)
+           kib
+           (error (cat "server pid=" pid " has child processes")))))))
+
+  ;; Argv of the server of one arm. One scheduler worker matches the single JavaScript thread of Node.js.
+  (def- server-argv ((c Ctx) (kind str)) -> StrList
+    (wb/bounded (list "ALIEN_ACR_WORKERS=1")
+      (if (equal kind "wasm") (list (out c "wasm_rpc_srv")) (list (ctx-node c) (src c (script-file)) "serve"))))
+
+  ;; Measure one arm with a fresh server. The samples of the arm before are removed first and can never count twice.
+  (def- run-arm ((c Ctx) (client wb/Server) (run i64) (inputs (list i64)) (kind str)) -> rep/Arm
+      (!io !fs !fs-ro !exec !try !actors)
+    (wb/with-server! (ctx-work c) (cat kind " server") 300 1100 (server-argv c kind)
+      (lambda ((s wb/Server) (ready StrList)) -> rep/Arm
+        (let* ((job (data/job-line kind (car ready) (need (data/parse-hash kind ready))))
+               (file (out c "samples.bin"))
+               (_r (if (null (sys-lstat file)) nil (sys-unlink file)))
+               (_j (or (equal (wb/ask-client! client job) "DONE")
+                       (error (cat "client failed on the " kind " arm"))))
+               (hwm (server-hwm s))
+               (arm (rep/arm-of (need (data/parse-samples (read-exactly file (data/samples-size)) inputs)) hwm)))
+          (print-err (rep/progress-line run (ctx-runs c) kind arm))
+          arm))))
+
+  ;; Publish each batch without opening a pre-existing link or FIFO. Check the first batch before starting Node.
+  (def- prepare-inputs ((c Ctx) (run i64)) -> (list i64) (!fs !fs-ro !try)
+    (let* ((path (out c "inputs.bin")) (inputs (data/inputs-for-run run)) (bytes (data/inputs-bytes inputs)))
+      (if (not (null (sys-lstat path))) (regular-size path))
+      (if (and (sh/write-atomic path bytes 384) (fx= (regular-size path) (len bytes)))
+        inputs
+        (error (cat "cannot prepare " path)))))
+
+  ;; Measure both arms of the runs from number run on. The arm that goes first alternates, so that neither one always
+  ;; benefits from cache or thermal effects.
+  (def- run-rounds ((c Ctx) (client wb/Server) (run i64) (inputs (list i64))) -> (list rep/Round) (!io !fs !fs-ro !exec !try !actors)
+    (let* ((json-first (fx= (fxmod run 2) 1))
+           (one (run-arm c client run inputs (if json-first "json" "wasm")))
+           (two (run-arm c client run inputs (if json-first "wasm" "json")))
+           (next (fx+ run 1)))
+      (cons (if json-first (rep/make-round two one) (rep/make-round one two))
+            (if (fx>= next (ctx-runs c)) nil (run-rounds c client next (prepare-inputs c next))))))
+
+  ;; Build both programs, then measure with one client process, whose code is as warm for one arm as for the other.
+  (def- bench-in ((c Ctx)) -> str (!io !fs !fs-ro !exec !try !actors)
+    (progn
+      (preflight c (list "build/alien" "tests/web/wasm_rpc_srv.aln" "lib/web/wasm_rpc.aln" "lib/web/wasm_bridge.mjs"
+                         (script-file)))
+      (compile! c "native Alien server" (list "--acr" "--strict-types" "-O2" "--file" "tests/web/wasm_rpc_srv.aln"
+                                              "--out-elf" (out c "wasm_rpc_srv")))
+      (compile! c "wasm32-web client" (list "--target" "wasm32-web" "--file" "lib/web/wasm_rpc.aln"
+                                            "--out-obj" (out c "client.wasm")))
+      (let ((wasm (regular-size (out c "client.wasm"))) (inputs (prepare-inputs c 0)))
+        (wb/with-client! (ctx-work c)
+          (timed c (fx/ (data/max-ms) 1000) (list (ctx-node c) (src c (script-file)) "drive" (ctx-work c)))
+          (lambda ((client wb/Server)) -> str
+            (let* ((hello (need (data/parse-greeting (wb/ask-client! client ""))))
+                   (sizes (rep/make-sizes wasm (data/greeting-gzip hello)
+                            (regular-size (src c "lib/web/wasm_bridge.mjs")) (regular-size (out c "wasm_rpc_srv")))))
+              (need (rep/report sizes (run-rounds c client 0 inputs)))))))))
+
+  ;; Run the benchmark and return its report. root is the absolute checkout path and work a directory of
+  ;; web_bench_common's with-scratch, whose watchdog stops every process if this one is killed.
+  (def bench ((root str) (node str) (work str) (runs i64)) -> str (!io !fs !fs-ro !exec !try !actors)
+    (let ((timeout (wb/find-on-path "timeout")))
+      (if (null timeout) (error "preflight: timeout not found") (bench-in (make-ctx root node timeout work runs))))))

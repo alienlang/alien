@@ -5,6 +5,7 @@
 ;;; Usage: build/alien-run --lib-dir lib bench/web/run_extended_bench.aln [--help]
 (import sh :as sh)
 (import web_bench_common :as wb)
+(import w7_wasm_run :as w7)
 
 (type StrList (list str))
 ;; Valid sample lines per arm label, newest first.
@@ -27,12 +28,9 @@
 ;; One two-arm workload: label prefix, report title, expected operations, client time limit and both arms.
 (struct Duel (tag str) (title str) (total i64) (secs i64) (alien Side) (go Side))
 
-;; Prefix for every child: matched worker counts, C locale, private files and a soft 8 GiB address-space limit,
-;; so a runaway compiler or fan-out actor fails instead of exhausting the host.
+;; Bounded child with matched worker counts.
 (def- bounded ((argv StrList)) -> StrList
-  (append (list "/usr/bin/env" "LC_ALL=C" "GOMAXPROCS=4" "ALIEN_ACR_WORKERS=4" "/bin/sh" "-c"
-                "umask 077 && ulimit -S -v 8388608 && exec \"$@\"" "_")
-          argv))
+  (wb/bounded (list "GOMAXPROCS=4" "ALIEN_ACR_WORKERS=4") argv))
 
 ;; Bounded argv under timeout -k 5 <secs>.
 (def- timed ((c Ctx) (secs i64) (argv StrList)) -> StrList
@@ -157,16 +155,14 @@
     (run-duel c (w5 c 5000))
     (run-duel c (w6 c))))
 
-;; Run the parts whose rival is installed. W7 is a self-contained Node.js harness that manages its own servers and
-;; prints Markdown tables, which become nested bullets like the rest of this report.
+;; Run the parts whose rival is installed. The Markdown tables of the W7 report become nested bullets like the rest of
+;; this report.
 (def- run-all ((c Ctx)) -> i64 (!io !fs !exec !try !actors)
   (progn
     (print (cat "## Extended AlienWeb benchmarks (median of " (str (ctx-runs c)) " runs)"))
     (if (sh/exec-p "/usr/bin/go") (run-go-duels c) (print "[SKIP] W2/W5/W6: /usr/bin/go not found"))
     (if (sh/exec-p "/usr/bin/node")
-      (wb/run-filtered (ctx-work c) "W7"
-        (bounded (list "/usr/bin/node" "bench/web/bench_w7_wasm.mjs" (ctx-work c) (str (ctx-runs c))))
-        (lambda ((out str)) -> str (wb/table-bullets out)))
+      (print (wb/table-bullets (w7/bench (or (sh/cwd) "") "/usr/bin/node" (ctx-work c) (ctx-runs c))))
       (print "[SKIP] W7: /usr/bin/node not found"))
     0))
 

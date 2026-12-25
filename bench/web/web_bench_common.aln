@@ -1,10 +1,10 @@
-;;; bench/web/web_bench_common.aln -- Shared helpers of the three AlienWeb benchmark runners
-;;; (run_web_bench.aln, run_stacks_bench.aln, run_extended_bench.aln):
+;;; bench/web/web_bench_common.aln -- Shared helpers of the AlienWeb benchmark runners
+;;; (run_web_bench.aln, run_stacks_bench.aln, run_extended_bench.aln, bench_w7_wasm.aln):
 ;;;   - pure sample parsing, medians, checksum groups and option parsing
 ;;;   - PATH tool discovery, checked commands and private scratch directories
 ;;;   - server lifecycle: spawn in a fresh session, wait for "READY <port>", sample VmHWM, stop the whole tree
-;;;   - a detached watchdog that waits for a signal to kill the runner or its launcher, then stops everything the run
-;;;     started (servers, load generators, compilers, tool probes) and removes the scratch directory
+;;;   - a detached watchdog that makes the scratch directory and waits for a signal to kill the runner or its launcher,
+;;;     then stops everything the run started (servers, clients, compilers, tool probes) and removes the directory
 ;;; A process is always identified by pid AND start time, so a recycled pid is never signalled. Trees come from
 ;;; /proc/<pid>/stat (parent and session ids): /proc/<pid>/task/<tid>/children needs CONFIG_PROC_CHILDREN, which many
 ;;; kernels leave out, and a missing file there would look like "no children".
@@ -18,11 +18,12 @@
   (export tokens starts-with has-item find-from field sample-checksum decimal-p hex-p median-line median-value fmt-ratio3 table-bullets
           parse-stat proc-pid proc-start proc-sid proc-ppid proc-dead proc-get proc-tree signal! stop-tree! tree-hwm-kb
           env-or env-count env-flag env-names time-limit find-on-path find-tool find-node alien-argv nap
-          run-job run-checked run-logged run-filtered
+          bounded run-job run-checked run-logged run-filtered
           Proc make-proc Server server-pid server-root spawn-server! wait-ready! stop-server! with-server!
+          with-client! ask-client!
           Workload workload-mode workload-title workload-clients workload-reqs core-workloads parse-workloads
           Arm make-arm arm-label http-arm raw-arm Suite make-suite run-suites
-          usage-error-p with-scratch bench-main)
+          usage-error-p user-args with-scratch with-scratch-in watchdog-main bench-main)
 
   (type StrList (list str))
   ;; Workload mode or checksum group -> checksum that every later sample must repeat.
@@ -400,6 +401,13 @@
         ((fx>= (bytes-find-byte v 0 47) 0) v)
         (t (let ((hit (find-on-path v))) (if (null hit) v hit))))))
 
+  ;; Prefix for a child: C locale, further NAME=value settings, private files and a soft 8 GiB address-space limit, so a
+  ;; runaway compiler or fan-out actor fails instead of exhausting the host.
+  (def bounded ((settings StrList) (argv StrList)) -> StrList
+    (append (list "/usr/bin/env" "LC_ALL=C")
+      (append settings
+        (append (list "/bin/sh" "-c" "umask 077 && ulimit -S -v 8388608 && exec \"$@\"" "_") argv))))
+
   ;; Prefix that gives argv its own session (when setsid is installed) without changing its pid.
   (def- in-session ((argv StrList)) -> StrList (!fs-ro !exec)
     (let ((setsid (sh/sys-which "setsid")))
@@ -479,12 +487,12 @@
   (def server-pid ((s Server)) -> i64
     (proc-pid (server-root s)))
 
-  ;; Start argv with stdin from /dev/null and output to log. The child waits for "go" until its identity is in record,
-  ;; and exits if the runner dies first, so the watchdog can always find a server that started. Every step execs, so the pid
-  ;; stays the same.
-  (def- spawn-recorded! ((work str) (record str) (log str) (argv StrList)) -> Server (!fs !exec !try)
-    (let* ((h (proc-spawn (append (list "/bin/sh" "-c" (cat (mark-env) "shift; echo $$; read -r go "
-                                                            "&& exec \"$@\" </dev/null >\"$0\" 2>&1") log work)
+  ;; Start argv with the shell redirections in streams, where $0 is log. The child waits for "go" until its identity is in
+  ;; record, and exits if the runner dies first, so the watchdog can always find a server that started. Every step execs,
+  ;; so the pid stays the same.
+  (def- spawn-recorded! ((work str) (record str) (log str) (streams str) (argv StrList)) -> Server (!fs !exec !try)
+    (let* ((h (proc-spawn (append (list "/bin/sh" "-c" (cat (mark-env) "shift; echo $$; read -r go && exec \"$@\" " streams)
+                                        log work)
                             (in-session argv))))
            (line (proc-read-line h))
            (root (if (or (null line) (not (digits-p line))) nil (proc-get (int line)))))
@@ -496,9 +504,9 @@
           (proc-write h "go\n")
           (make-server h root log record)))))
 
-  ;; Start a server recorded in <work>/server.pid.
+  ;; Start a server recorded in <work>/server.pid, with stdin from /dev/null and output to log.
   (def spawn-server! ((work str) (log str) (argv StrList)) -> Server (!fs !exec !try)
-    (spawn-recorded! work (cat work "/server.pid") log argv))
+    (spawn-recorded! work (cat work "/server.pid") log "</dev/null >\"$0\" 2>&1" argv))
 
   ;; First complete "READY ..." line of a log, or nil (a line still being written has no newline yet).
   (def- ready-line ((text str)) -> (? str)
@@ -526,16 +534,33 @@
       (sys-unlink (server-record s))
       t))
 
-  ;; Start a server, pass it and its READY words to body, and always stop it. If body or the start fails, print the
-  ;; server log to stderr and raise the same message again.
-  (def (with-server! a !e) ((work str) (label str) (tries i64) (grace-ms i64) (argv StrList)
-                            (body (fn (Server StrList) a !e))) -> a (!io !fs !exec !try !actors !e)
-    (let* ((s (spawn-server! work (cat work "/server.log") argv))
-           (r (rio/try-result (lambda () -> a (body s (wait-ready! label s tries))))))
+  ;; Run body and always stop the process s. If body fails, print the log of s to stderr and raise the same message again.
+  (def- (stopping! a !e) ((s Server) (grace-ms i64) (body (fn () a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let ((r (rio/try-result body)))
       (stop-server! s grace-ms)
       (match r
         ((res/Ok v) v)
         ((res/Err e) (echo "" (read-or-empty (server-log s))) (error e)))))
+
+  ;; Start a server, pass it and its READY words to body, and always stop it, even if it does not start.
+  (def (with-server! a !e) ((work str) (label str) (tries i64) (grace-ms i64) (argv StrList)
+                            (body (fn (Server StrList) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let ((s (spawn-server! work (cat work "/server.log") argv)))
+      (stopping! s grace-ms (lambda () -> a (body s (wait-ready! label s tries))))))
+
+  ;; Start a client that answers lines on its stdin with lines on its stdout and outlives many servers, pass it to body,
+  ;; and always stop it.
+  (def (with-client! a !e) ((work str) (argv StrList) (body (fn (Server) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let* ((log (cat work "/client.log"))
+           (s (spawn-recorded! work (cat work "/client.pid") log "2>\"$0\"" argv)))
+      (stopping! s 0 (lambda () -> a (body s)))))
+
+  ;; Send text to a client and return its next line, or nil when it has exited. Empty text only waits for a line.
+  (def ask-client! ((s Server) (text str)) -> (? str) (!exec !try)
+    (match (rio/try-result (lambda () -> (? str)
+             (progn (if (equal text "") nil (proc-write (server-handle s) text)) (proc-read-line (server-handle s)))))
+      ((res/Ok line) line)
+      ((res/Err _e) nil)))
 
   ;; ---------------------------------------------------------------------------
   ;; Core workloads (W1, W3, W4, W8a) shared by run_web_bench and run_stacks_bench
@@ -696,39 +721,51 @@
   ;; take CPU time from the benchmarks, so clean-up! looks for what is left only after a watched process has died. The
   ;; runner stops the watchdog itself on every normal path, so the cleanup only runs after a fatal signal to the runner,
   ;; its launcher, or the outer runner that started it in the checkout root.
-  (def- watch ((runner Proc) (watched Procs) (work str)) -> i64 (!fs !exec !try !actors)
+  (def- watch ((runner Proc) (watched Procs) (work str) (id (pair int int))) -> i64 (!fs !exec !try !actors)
     (if (all-alive-p watched)
-      (progn (nap 100) (watch runner watched work))
-      (clean-up! runner work)))
+      (progn (nap 100) (watch runner watched work id))
+      (clean-up! runner work id)))
 
   ;; Processes that inherited <work> from a job or server. This finds even a daemon that left its parent and session;
   ;; work is a private mktemp name, so nothing outside this run can match.
   (def- tagged ((rows Procs) (tag str) (acc Procs)) -> Procs (!fs-ro !try)
     (if (null rows)
       acc
-      (let ((env (read-or-empty (cat "/proc/" (str (proc-pid (car rows))) "/environ"))))
+      (let ((env (cat (sub (bytes-u32 0) 0 1) (read-or-empty (cat "/proc/" (str (proc-pid (car rows))) "/environ")))))
         (tagged (cdr rows) tag (if (fx< (string-find env tag 0) 0) acc (cons (car rows) acc))))))
 
   (def- stop-tagged! ((work str) (tries i64)) -> bool (!fs-ro !exec !try !actors)
-    (let ((ps (tagged (proc-rows (sys-readdir "/proc") (proc-pid (self-proc)) nil) (cat "ALIEN_WEB_BENCH_WORK=" work) nil)))
+    (let* ((nul (sub (bytes-u32 0) 0 1))
+           (ps (tagged (proc-rows (sys-readdir "/proc") (proc-pid (self-proc)) nil)
+                       (cat nul "ALIEN_WEB_BENCH_WORK=" work nul) nil)))
       (if (or (null ps) (fx<= tries 0)) t (progn (stop-procs! ps 500) (stop-tagged! work (fx- tries 1))))))
 
+  ;; True while work is still the directory with this identity, not a replacement or a symlink.
+  (def- same-dir-p ((work str) (id (pair int int))) -> bool !fs-ro
+    (equal (directory-id work) id))
+
+  ;; Content of a record in our own scratch directory. A replacement could name processes that are not ours.
+  (def- own-record ((work str) (id (pair int int)) (name str)) -> str (!fs-ro !try)
+    (if (same-dir-p work id) (read-or-empty (cat work "/" name)) ""))
+
   ;; Close jobs/ first so no job can start any more, then stop the runner so it cannot start another server, and only
-  ;; then read both records. Their process trees are what is left, apart from daemons that only the tag finds.
-  (def- clean-up! ((runner Proc) (work str)) -> i64 (!fs !exec !try !actors)
-    (let ((closed (cat work "/jobs.closed")))
-      (rio/try-result (lambda () -> bool (progn (sys-rename (cat work "/jobs") closed) t)))
+  ;; then read the records. Their process trees are what is left, apart from daemons that only the tag finds. If the
+  ;; scratch directory was replaced, leave the replacement alone and stop the processes by their tag.
+  (def- clean-up! ((runner Proc) (work str) (id (pair int int))) -> i64 (!fs !exec !try !actors)
+    (progn
+      (if (same-dir-p work id)
+        (rio/try-result (lambda () -> bool (progn (sys-rename (cat work "/jobs") (cat work "/jobs.closed")) t))))
       (signal! "KILL" (list runner))
       (wait-gone (list runner) 5000)
-      (let ((server (words-procs (tokens (read-or-empty (cat work "/server.pid")) " \n") nil))
-            (job (parse-stat (read-or-empty (cat closed "/job.pid")))))
-        (stop-procs! (if (null job) server (cons job server)) 500)
+      (let ((server (words-procs (tokens (own-record work id "server.pid") " \n") nil))
+            (client (words-procs (tokens (own-record work id "client.pid") " \n") nil))
+            (job (parse-stat (own-record work id "jobs.closed/job.pid"))))
+        (stop-procs! (append (if (null job) nil (list job)) (append client server)) 500)
         (stop-tagged! work 10)
-        (sh/rm-rf work)
-        0)))
+        (if (and (same-dir-p work id) (sh/rm-rf work)) 0 1))))
 
   ;; Arguments after the "--" that separates them from the runtime's own options.
-  (def- user-args () -> StrList !io
+  (def user-args () -> StrList !io
     (let ((raw (cdr (sys-argv))))
       (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw)))
 
@@ -742,28 +779,105 @@
         (let ((parent (if (equal (env-or "ALIEN_SCRIPT_PATH" "") "") nil (proc-get (proc-ppid (self-proc))))))
           (if (null parent) nil (list parent))))))
 
-  ;; Start the watchdog in its own session so a terminal or timeout(1) signal to our process group misses it. It has its
-  ;; own record file, because server.pid must only ever name a server, and no TMPDIR, because sh/rm-rf refuses to remove
-  ;; the directory TMPDIR names.
-  (def- start-watchdog! ((work str)) -> Server (!io !fs !exec !try)
-    (let ((exe (sys-readlink "/proc/self/exe")))
-      (if (null exe)
-        (error "FAIL: cannot resolve /proc/self/exe")
-        (spawn-recorded! work (cat work "/watchdog.pid") "/dev/null"
-          (append (list "/usr/bin/env" "-u" "TMPDIR" exe "--" "--watchdog" work) (procs-words (cons (self-proc) (outer-procs))))))))
+  ;; The handshake sends a single line. Check both the caller's spelling and the absolute path, including cwd.
+  (def- single-line-p ((path str)) -> bool (fx< (bytes-find-byte path 0 10) 0))
+
+  ;; Expected parent, without collapsing .. across symlinks. Reject a newline even in an overridden TMPDIR.
+  (def- scratch-parent ((parent str) (tmp (? str))) -> (? str) (!fs-ro !exec)
+    (let* ((env (env-or "TMPDIR" "/tmp"))
+           (base (if (equal parent "") (or tmp env) parent))
+           (dir (sh/path-join (sh/cwd) base)))
+      (if (and (single-line-p env) (single-line-p dir) (starts-with dir "/")) dir nil)))
+
+  ;; Like sys-lstat, but fd-fstatat with NOFOLLOW also returns the device and inode. Never accept a symlink.
+  (def- directory-id ((path str)) -> (? (pair int int)) !fs-ro
+    (let ((st (fd-fstatat -100 path 1)))
+      (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)) (cons (at st 0) (at st 1)) nil)))
+
+  ;; Only a direct mktemp child of the requested parent may be used or removed.
+  (def- scratch-id ((work str) (base str) (prefix str)) -> (? (pair int int)) !fs-ro
+    (let ((leaf (sh/basename work)))
+      (if (and (single-line-p work) (starts-with leaf (cat prefix ".")) (fx= (len leaf) (fx+ (len prefix) 7))
+               (all-in-p leaf (fx+ (len prefix) 1) "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+               (equal (sh/dirname work) (sh/dirname (sh/path-join base leaf))))
+        (directory-id work) nil)))
+
+  ;; The jobs directory is required at handoff, but it can change during the run.
+  (struct Guard (dog Server) (work str) (base str) (id (pair int int)))
+
+  ;; Start the watchdog and return it with the scratch directory it made. It has its own session, so a terminal or
+  ;; timeout(1) signal to our process group misses it. The directory exists only once a watchdog guards it. tmp replaces
+  ;; TMPDIR when it is not nil. SIGPIPE is ignored, because the runner can die before it reads the path.
+  (def- start-watchdog! ((parent str) (tmp (? str)) (prefix str)) -> Guard (!io !fs !exec !try !actors)
+    (let* ((base (or (scratch-parent parent tmp) (error "FAIL: invalid scratch parent or TMPDIR")))
+           (exe (or (sys-readlink "/proc/self/exe") (error "FAIL: cannot resolve /proc/self/exe")))
+           (h (proc-spawn (append (list "/bin/sh" "-c" "trap '' PIPE; echo $$; exec \"$@\" 2>/dev/null" "watchdog")
+                (in-session (append (cons "/usr/bin/env" (if (null tmp) nil (list (cat "TMPDIR=" tmp))))
+                              (append (list exe "--" "--watchdog" parent prefix) (procs-words (cons (self-proc) (outer-procs)))))))))
+           (line (proc-read-line h))
+           (root (if (or (null line) (not (digits-p line))) nil (proc-get (int line))))
+           (work (or (proc-read-line h) ""))
+           (id (scratch-id work base prefix)))
+      (if (or (null root) (null id) (null (directory-id (cat work "/jobs"))))
+        (progn
+          (if (not (null root)) (stop-tree! root 0))
+          (proc-wait h)
+          (error "FAIL: cannot create a scratch directory (check WORK_DIR and TMPDIR)"))
+        (make-guard (make-server h root "" "") work base id))))
+
+  ;; Run body in the directory of a new watchdog and remove it on every path, the watchdog last.
+  (def- (guarded a !e) ((parent str) (tmp (? str)) (prefix str) (body (fn (str) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (let* ((got (start-watchdog! parent tmp prefix))
+           (work (guard-work got))
+           (dog (guard-dog got))
+           (r (rio/try-result (lambda () -> a (body work))))
+           (swept (rio/try-result (lambda () -> bool (stop-tagged! work 10))))
+           ;; The watchdog already checked removal under the explicit parent. The caller's TMPDIR may be inaccessible.
+           (removed (rio/try-result (lambda () -> bool
+                      (and (equal (scratch-id work (guard-base got) prefix) (guard-id got))
+                           (if (null tmp) (sh/rm-rf work) (fx= (car (sys-exec (list "/bin/rm" "-rf" "--" work) "")) 0))))))
+           (stopped (rio/try-result (lambda () -> i64
+                      (progn (stop-tree! (server-root dog) 0) (proc-wait (server-handle dog)))))))
+      (match r
+        ((res/Err e) (error e))
+        ((res/Ok v)
+         (if (not (res/result-unwrap-or removed nil)) (error (cat "FAIL: cannot remove scratch directory " work)))
+         (match swept ((res/Err e) (error e)) ((res/Ok _) t))
+         (match stopped ((res/Err e) (error e)) ((res/Ok _) v))))))
 
   ;; Run body in a private scratch directory below WORK_DIR (else TMPDIR, else /tmp) and remove it on every path.
   (def (with-scratch a !e) ((prefix str) (body (fn (str) a !e))) -> a (!io !fs !exec !try !actors !e)
-    (let ((got (sh/resolve-scratch-dir (sh/getenv "WORK_DIR") prefix)))
+    (guarded (env-or "WORK_DIR" "") nil prefix body))
+
+  ;; The same below an existing directory, which may be TMPDIR or /tmp itself.
+  (def (with-scratch-in a !e) ((parent str) (prefix str) (body (fn (str) a !e))) -> a (!io !fs !exec !try !actors !e)
+    (guarded "" (sh/path-join (sh/cwd) parent) prefix body))
+
+  ;; Absolute path of a new private directory with an empty jobs/ in it, or nil.
+  (def- make-scratch ((parent str) (prefix str)) -> (? str) (!fs !exec)
+    (let* ((base (scratch-parent parent nil))
+           (got (if (null base) nil (sh/resolve-scratch-dir parent prefix))))
       (if (null got)
-        (error "FAIL: cannot create a scratch directory (check WORK_DIR and TMPDIR)")
-        (let* ((work (if (starts-with (car got) "/") (car got) (sh/path-join (sh/cwd) (car got))))
-               (_j (sys-mkdir (cat work "/jobs")))
-               (dog (start-watchdog! work))
-               (r (rio/try-result (lambda () -> a (body work)))))
-          (stop-server! dog 0)
-          (sh/rm-rf work)
-          (match r ((res/Ok v) v) ((res/Err e) (error e)))))))
+        nil
+        (let ((work (sh/path-join (sh/cwd) (car got))))
+          (if (and (sh/rm-rf-allowed-p work) (sys-mkdir (cat work "/jobs")))
+            work
+            (progn (sys-exec (list "/bin/rmdir" "--" work) "") nil))))))
+
+  ;; Run the watchdog when args are those of start-watchdog! and return its exit status, else nil.
+  (def watchdog-main ((args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+    (if (not (and (fx>= (len args) 5) (equal (car args) "--watchdog")))
+      nil
+      (let* ((watched (words-procs (cddr (cdr args)) nil))
+             (work (if (null watched) nil (make-scratch (cadr args) (nth 2 args))))
+             ;; Open it as a directory with NOFOLLOW until exit: a removed directory then keeps its inode number, so no
+             ;; replacement can get the same identity.
+             (held (if (null work) -1 (fd-open work 576 0)))
+             (id (if (or (null work) (fx< held 0)) nil (directory-id work))))
+        (if (or (null watched) (null work) (null id))
+          2
+          (progn (rio/try-result (lambda () -> bool (progn (print work) t)))
+                 (watch (car watched) watched work id))))))
 
   ;; Checkout root at or above dir, or nil. Ends at "/" or, for a relative dir, at ".".
   (def- find-root ((dir str)) -> (? str) !fs-ro
@@ -808,18 +922,17 @@
              (echo (at r 1) (at r 2))
              (at r 0))))))
 
-  ;; Entry point of all three runners: handles --help, rejects other arguments, prints failures to stderr, and maps
+  ;; Entry point of the three runners without arguments: handles --help, rejects other arguments, prints failures to stderr, and maps
   ;; usage errors to exit status 2 and all other failures to 1. --at-root and --watchdog are internal.
   (def (bench-main !e) ((usage str) (body (fn () i64 !e))) -> i64 (!io !fs !exec !try !actors !e)
     (let* ((args (user-args))
+           (dog (watchdog-main args))
            (again (and (not (null args)) (equal (car args) "--at-root") (not (null (words-procs (cdr args) nil))))))
       (cond
+        ((not (null dog)) dog)
         ((or (null args) again)
          (match (rio/try-result (lambda () -> i64 (at-root again body)))
            ((res/Ok rc) rc)
            ((res/Err e) (print-err e) (if (usage-error-p e) 2 1))))
-        ((and (fx>= (len args) 4) (equal (car args) "--watchdog"))
-         (let ((watched (words-procs (cddr args) nil)))
-           (if (null watched) 2 (watch (car watched) watched (cadr args)))))
         ((has-item (car args) (list "-h" "--help")) (print usage) 0)
         (t (print-err (cat "usage: unknown argument " (car args) "\n" usage)) 2)))))

@@ -1,0 +1,1259 @@
+#!/usr/bin/env alien-run
+;;; tests/web/bench_w7_wasm_test.aln -- Regression suite for the W7 benchmark, bench/web/bench_w7_wasm.aln.
+;;;
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/web tests/web/bench_w7_wasm_test.aln
+;;;
+;;; Compiles every module with strict types and IR verification, the pure ones under --caps none. Compares inputs,
+;;; checksums, percentiles, medians, number text and whole reports with an independent JavaScript calculation, and
+;;; checks refusals of malformed input. Tests both roles of bench_w7_wasm.mjs alone. Then runs the benchmark live:
+;;; three runs through alien-run with a real build, and five runs of the compiled program in a stand-in checkout whose
+;;; compiler hands out the same programs. There it starts from several directories, locales and temporary directories,
+;;; plants faults in both servers, the client and its samples, and kills the runner and its launcher in every stage.
+;;; Each run must leave no process and no file. Needs Node.js, and strace for the check of writes to /tmp.
+
+(import crypto :only (sha256-hex))
+(import result :as res)
+(import sh :as sh)
+(import web_bench_common :as wb)
+(import w7_wasm_data :as data)
+(import w7_wasm_report :as rep)
+
+(type StrList (list str))
+;; Exit status, stdout and stderr.
+(type Out (tuple i64 str str))
+;; Environment changes for a child: a value, or nil to unset.
+(type EnvPairs (list (pair str (? str))))
+;; Texts to replace in a program: old and new.
+(type Edits (list (pair str str)))
+
+;; Checkout, Node.js program, private work directory and stand-in checkout.
+(struct Ctx (root str) (node str) (dir str) (home str))
+
+;; ---- Helpers ----
+
+;; Report a failed condition and return it.
+(def- chk ((ok bool) (msg str)) -> bool !io
+  (if ok t (progn (print-err (cat "[FAIL] bench_w7_wasm_test: " msg)) nil)))
+
+;; Print a passing line.
+(def- pass ((msg str)) -> bool !io (progn (print (cat "[PASS] bench_w7_wasm_test: " msg)) t))
+
+;; Print a skipped check.
+(def- skip ((msg str)) -> bool !io (progn (print (cat "[SKIP] bench_w7_wasm_test: " msg)) t))
+
+;; True when s contains needle.
+(def- has-text ((s str) (needle str)) -> bool (fx>= (string-find s needle 0) 0))
+
+;; Replace the only occurrence of each old text in s.
+(def- edited ((s str) (edits Edits)) -> str
+  (if (null edits)
+    s
+    (let* ((old (car (car edits))) (hit (string-find s old 0)) (after (fx+ hit (len old))))
+      (if (or (fx< hit 0) (fx>= (string-find s old after) 0))
+        (error (cat "program must hold this text once: " old))
+        (edited (cat (sub s 0 hit) (cdr (car edits)) (sub s after (len s))) (cdr edits))))))
+
+;; Lines of text, empty ones included.
+(def- lines-of ((text str) (pos i64)) -> StrList
+  (let ((end (string-find text "\n" pos)))
+    (if (fx< end 0) (list (sub text pos (len text))) (cons (sub text pos end) (lines-of text (fx+ end 1))))))
+
+;; First line in which two lists differ, numbered from n, or nil.
+(def- difference ((xs StrList) (ys StrList) (n i64)) -> (? str)
+  (cond
+    ((and (null xs) (null ys)) nil)
+    ((and (not (null xs)) (not (null ys)) (equal (car xs) (car ys))) (difference (cdr xs) (cdr ys) (fx+ n 1)))
+    (t (cat "line " (str n) " is '" (if (null xs) "" (car xs)) "', want '" (if (null ys) "" (car ys)) "'"))))
+
+;; Require equal texts. A failure names the first line that differs.
+(def- same-lines ((label str) (got str) (want str)) -> bool !io
+  (let ((wrong (difference (lines-of got 0) (lines-of want 0) 1)))
+    (chk (null wrong) (cat label ": " (or wrong "")))))
+
+;; Path of a file in the checkout.
+(def- src ((c Ctx) (name str)) -> str (cat (ctx-root c) "/" name))
+
+;; Path of a file in the work directory.
+(def- work ((c Ctx) (name str)) -> str (cat (ctx-dir c) "/" name))
+
+;; Path of a file in the stand-in checkout.
+(def- home ((c Ctx) (name str)) -> str (cat (ctx-home c) "/" name))
+
+;; Run a Node.js program text for at most a minute.
+(def- node-eval ((c Ctx) (program str) (args StrList)) -> Out (!fs-ro !exec)
+  (sh/exec-timeout 60 nil (append (list (ctx-node c) "-e" program) args) ""))
+
+;; Run shell commands in a directory, with $1 and later taken from args.
+(def- shell ((dir str) (script str) (args StrList)) -> Out !exec
+  (sh/exec-in-dir dir nil (append (list "sh" "-ec" script "sh") args) ""))
+
+;; Shell commands that must succeed.
+(def- shell-ok ((dir str) (script str) (args StrList)) -> bool !exec
+  (let ((r (shell dir script args))) (or (fx= (at r 0) 0) (error (cat "setup failed: " script "\n" (at r 2))))))
+
+;; Write an executable shell script.
+(def- write-script ((path str) (body str)) -> bool (!fs !exec)
+  (progn (write-file path (cat "#!/bin/sh\n" body "\n")) (or (sh/chmod 493 path) (error (cat "chmod " path)))))
+
+;; ---- Compile gates ----
+
+;; Compile the source at an absolute path.
+(def- compiled ((c Ctx) (path str) (flags StrList)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 200 nil
+             (append (list (src c "build/alien") "--lib-dir" (src c "lib") "--lib-dir" (src c "bench/web") "--file" path)
+                     flags) "")))
+    (chk (fx= (at r 0) 0) (cat path " " (string-join flags " ") ": " (at r 1) (at r 2)))))
+
+;; Compile one source of the checkout with strict types, -O2 and IR verification.
+(def- strict-build ((c Ctx) (path str) (extra StrList)) -> bool (!io !fs-ro !exec)
+  (compiled c (src c path) (append (list "--strict-types" "-O2" "--verify-ir") extra)))
+
+;; Compile all modules and this suite. The benchmark goes into the stand-in checkout.
+(def- check-builds ((c Ctx)) -> bool (!io !fs-ro !exec)
+  (let ((object (list "--lib" "--out-obj" (work c "module.o"))))
+    (and (strict-build c "bench/web/w7_wasm_data.aln" (append (list "--caps" "none") object))
+         (strict-build c "bench/web/w7_wasm_report.aln" (append (list "--caps" "none") object))
+         (strict-build c "bench/web/w7_wasm_run.aln" object)
+         (strict-build c "bench/web/web_bench_common.aln" object)
+         (strict-build c "bench/web/run_extended_bench.aln" (list "--out-elf" (work c "extended")))
+         (strict-build c "bench/web/bench_w7_wasm.aln" (list "--out-elf" (home c "build/bench_w7_wasm")))
+         (strict-build c "tests/web/bench_w7_wasm_test.aln" (list "--out-elf" (work c "suite")))
+         (pass "all modules compile with --strict-types -O2 --verify-ir, pure ones with --caps none"))))
+
+;; ---- Pure modules against JavaScript ----
+
+;; Node.js program that calculates everything independently. It writes 4,000 samples of 1 to 40 numbers to sets.bin
+;; and the client results of five runs to <run>-<arm>.bin in a directory, and prints the inputs of 40 runs, the
+;; statistics of each sample, and the progress lines and report of the five runs. The formulas, the generator and the
+;; report text are those of the JavaScript program that bench_w7_wasm.aln replaced.
+(def- oracle () -> str
+  (string-join
+    (list "const fs = require('fs'), crypto = require('crypto'), dir = process.argv[1], TOTAL = 3200;"
+          "const SAFE_MAX = 384307168202282325n;"
+          "const percentileOfSorted = (sorted, p) =>"
+          "  sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1))];"
+          "const medianOf = (values) => {"
+          "  const s = [...values].sort((a, b) => a - b), mid = Math.floor(s.length / 2);"
+          "  return s.length % 2 ? s[mid] : (s[mid - 1] + s[mid]) / 2;"
+          "};"
+          "const fmt = (n, digits = 3) => Number(n).toFixed(digits);"
+          "function inputsForRun(runIndex) {"
+          "  const edges = [0n, 1n, -1n, 42n, -123456n, 384307168202282320n, -384307168202282320n,"
+          "    SAFE_MAX, -SAFE_MAX, 123456789012345678n, -98765432109876543n];"
+          "  let state = (0x9e3779b97f4a7c15n ^ BigInt(runIndex + 1) * 0x100000001b3n) & ((1n << 64n) - 1n);"
+          "  const span = 2n * SAFE_MAX + 1n, out = new Array(TOTAL);"
+          "  for (let i = 0; i < TOTAL; i++) {"
+          "    state = (state * 6364136223846793005n + 1442695040888963407n) & ((1n << 64n) - 1n);"
+          "    out[i] = (state % span) - SAFE_MAX;"
+          "    if (i % 256 === 0) out[i] = edges[(i / 256) % edges.length];"
+          "  }"
+          "  return out;"
+          "}"
+          "function checksumOf(results) {"
+          "  const hash = crypto.createHash('sha256').update(results.join('\\n'), 'utf8').digest('hex');"
+          "  return { hash, sum: results.reduce((a, r) => a + BigInt(r), 0n).toString() };"
+          "}"
+          "const lines = [];"
+          "for (let run = 0; run < 40; run++) {"
+          "  const xs = inputsForRun(run), { hash, sum } = checksumOf(xs.map((x) => (x * 3n).toString()));"
+          "  const bytes = crypto.createHash('sha256').update(BigInt64Array.from(xs)).digest('hex');"
+          "  lines.push(`inputs ${run} ${bytes} ${hash} ${sum}`);"
+          "}"
+          "let seed = 20261225;"
+          "const next = () => (seed = seed * 48271 % 2147483647) / 2147483647;"
+          "const kinds = [() => 100 + 5000 * next() ** 4, () => Math.floor(40 * next()) / 8, () => 0,"
+          "  () => Math.floor(2e6 * next()) / 2000, () => 2 ** (130 * next() - 62) * (1 + next()),"
+          "  () => Math.floor(9e6 * next()) + 0.5, () => 1e20 * next(), () => 2e4 / 3 + next()];"
+          "const sets = Array.from({ length: 4000 }, (_, i) => Array.from({ length: 1 + i % 40 }, kinds[i % 8]));"
+          "fs.writeFileSync(`${dir}/sets.bin`, Float64Array.from(sets.flat()));"
+          "const bits = (x) => new BigUint64Array(Float64Array.of(x).buffer)[0];"
+          "for (const set of sets) {"
+          "  const s = [...set].sort((a, b) => a - b), p = (q) => percentileOfSorted(s, q);"
+          "  lines.push([fmt(p(50), 0), fmt(p(95), 1), fmt(p(99), 0), fmt(medianOf(set), 2), fmt(set[0]),"
+          "    bits(p(50)), bits(p(95)), bits(p(99)), bits(medianOf(set))].join(' '));"
+          "}"
+          "const runs = 5, wasmRuns = [], jsonRuns = [];"
+          "for (let run = 0; run < runs; run++) {"
+          "  for (const [arm, list] of [['wasm', wasmRuns], ['json', jsonRuns]]) {"
+          "    const ms = 40 + 300 * next(), lat = Array.from({ length: TOTAL }, () => 1000 * ms * next() ** 9);"
+          "    const results = inputsForRun(run).map((x) => (x * 3n).toString());"
+          "    const words = [Float64Array.of(ms, ...lat), BigInt64Array.from(results, BigInt)];"
+          "    fs.writeFileSync(`${dir}/${run}-${arm}.bin`, Buffer.concat(words.map((w) => Buffer.from(w.buffer))));"
+          "    const s = [...lat].sort((a, b) => a - b), hwmKiB = arm === 'wasm' ? 5000 + 7 * run : 90000 - 11 * run;"
+          "    const b = { throughput: TOTAL / (ms / 1000), p50: percentileOfSorted(s, 50),"
+          "      p99: percentileOfSorted(s, 99), results, checksum: checksumOf(results), hwmKiB };"
+          "    list.push(b);"
+          "    lines.push(`[run ${run + 1}/${runs}] ${arm} ${fmt(b.throughput, 1)} req/s p50=${fmt(b.p50, 0)}us `"
+          "      + `p99=${fmt(b.p99, 0)}us hwm=${b.hwmKiB}KiB checksum=${b.checksum.hash}`);"
+          "  }"
+          "}"
+          "const summarize = (rs) => Object.fromEntries(['throughput', 'p50', 'p99', 'hwmKiB']"
+          "  .map((key) => [key, medianOf(rs.map((r) => r[key]))]));"
+          "const wasmMed = summarize(wasmRuns), jsonMed = summarize(jsonRuns), verified = runs * TOTAL;"
+          "const perRun = wasmRuns.map((w, i) => [['Wasm ALNR bridge', w], ['Node JSON', jsonRuns[i]]].map(([arm, r]) =>"
+          "  `| ${i + 1} | ${arm} | ${fmt(r.throughput, 1)} | ${fmt(r.p50, 0)} | ${fmt(r.p99, 0)} | ${fmt(r.hwmKiB, 0)}`"
+          "  + ` | ${r.checksum.hash} | ${r.checksum.sum} |`).join('\\n')).join('\\n');"
+          "const median = (arm, m) => `| ${arm} | ${fmt(m.throughput, 1)} | ${fmt(m.p50, 0)} | ${fmt(m.p99, 0)} | `"
+          "  + `${fmt(m.hwmKiB, 0)} | ${verified} |`;"
+          "console.log([...lines, '### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON', '',"
+          "  'Live end-to-end triple RPCs with 16 concurrent calls and one server request worker per arm. '"
+          "  + `${TOTAL} requests per run, median of ${runs} runs. Every answer verified exactly against input * 3 `"
+          "  + `as a decimal string. Inputs are 61-bit BigInts with |input| <= ${SAFE_MAX} so every triple stays in `"
+          "  + 'the signed 61-bit range.', '',"
+          "  '#### Sizes', '', '| Artifact | Bytes |', '| --- | ---: |',"
+          "  '| wasm32-web client .wasm (`lib/web/wasm_rpc.aln`) | 101 |', '| wasm32-web client .wasm.gz | 102 |',"
+          "  '| wasm bridge (`lib/web/wasm_bridge.mjs`) | 103 |',"
+          "  '| Native ACR server ELF (`tests/web/wasm_rpc_srv.aln`, --acr -O2) | 104 |', '',"
+          "  '#### Results (median)', '',"
+          "  '| Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) | Verified |',"
+          "  '| --- | ---: | ---: | ---: | ---: | ---: |',"
+          "  median('Wasm ALNR bridge (HTTP/1.1 keep-alive) + Alien ACR server', wasmMed),"
+          "  median('Node JSON (HTTP/1.1 keep-alive, decimal strings) + local Node HTTP server', jsonMed), '',"
+          "  `Speedup (wasm throughput / JSON throughput): **${fmt(wasmMed.throughput / jsonMed.throughput, 2)}x**`, '',"
+          "  '#### Per-run samples', '',"
+          "  '| Run | Arm | Throughput (req/s) | p50 (us) | p99 (us) | Server peak VmHWM (KiB) '"
+          "  + '| Checksum (SHA-256, input order) | Result sum |',"
+          "  '| ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |', perRun, '',"
+          "  '#### Raw samples (run 1, first 5 inputs, identical for both arms)', '',"
+          "  ...inputsForRun(0).slice(0, 5).map((input, i) => `- ${input} -> ${wasmRuns[0].results[i]}`), '',"
+          "  `[PASS] W7: ${verified} verified requests per arm, ${runs} runs, checksums agree on every run.`,"
+          "].join('\\n'));")
+    "\n"))
+
+;; Three times each number.
+(def- triples ((xs (list i64))) -> (list i64) (if (null xs) nil (cons (fx* 3 (car xs)) (triples (cdr xs)))))
+
+;; Little-endian words after sb: doubles, then integers.
+(def- packed ((xs (list f64)) (ys (list int)) (sb !strbuf)) -> str
+  (cond
+    ((not (null xs)) (packed (cdr xs) ys (strbuf-push-f64! sb (car xs))))
+    ((not (null ys)) (packed nil (cdr ys) (strbuf-push-u64! sb (car ys))))
+    (t (strbuf-to-str sb))))
+
+;; n copies of x before xs.
+(def- copies ((n i64) (x f64) (xs (list f64))) -> (list f64) (if (fx= n 0) xs (copies (fx- n 1) x (cons x xs))))
+
+;; Unwrap a checked value or raise its error.
+(def- (need a) ((r (res/Result a str))) -> a (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Digest lines of the inputs of run number run and later, up to 39.
+(def- input-lines ((run i64)) -> StrList
+  (if (fx= run 40)
+    nil
+    (let* ((inputs (data/inputs-for-run run)) (bytes (data/inputs-bytes inputs))
+           (samples (packed (cons 9.0 (copies (data/total) 1.0 nil)) (triples inputs) (strbuf-new 60000)))
+           (arm (rep/arm-of (need (data/parse-samples samples inputs)) 1)))
+      (cons (cat "inputs " (str run) " " (sha256-hex bytes) " " (rep/arm-hash arm) " " (rep/arm-sum arm))
+            (input-lines (fx+ run 1))))))
+
+;; The n doubles at pos.
+(def- doubles ((text str) (pos i64) (n i64)) -> (list f64)
+  (if (fx= n 0) nil (cons (bytes-f64-at text pos) (doubles text (fx+ pos 8) (fx- n 1)))))
+
+;; Statistics lines of the samples from number i on, whose numbers start at pos, onto acc.
+(def- set-lines ((text str) (pos i64) (i i64) (acc StrList)) -> StrList
+  (if (fx= pos (len text))
+    (reverse acc)
+    (let* ((n (fx+ 1 (fxmod i 40))) (xs (doubles text pos n)))
+      (set-lines text (fx+ pos (fx* 8 n)) (fx+ i 1)
+        (cons (string-join (list (rep/fixed-text (rep/percentile xs 50.0) 0) (rep/fixed-text (rep/percentile xs 95.0) 1)
+                                 (rep/fixed-text (rep/percentile xs 99.0) 0) (rep/fixed-text (rep/median xs) 2)
+                                 (rep/fixed-text (car xs) 3) (str (f64->bits (rep/percentile xs 50.0)))
+                                 (str (f64->bits (rep/percentile xs 95.0))) (str (f64->bits (rep/percentile xs 99.0)))
+                                 (str (f64->bits (rep/median xs)))) " ")
+              acc)))))
+
+;; Statistics of one of the oracle's client results.
+(def- arm-from ((c Ctx) (run i64) (kind str) (hwm i64)) -> rep/Arm !fs-ro
+  (rep/arm-of (need (data/parse-samples (read-file (work c (cat "oracle/" (str run) "-" kind ".bin")))
+                                        (data/inputs-for-run run))) hwm))
+
+;; The oracle's five runs from number run on.
+(def- rounds-from ((c Ctx) (run i64)) -> (list rep/Round) !fs-ro
+  (if (fx= run 5)
+    nil
+    (cons (rep/make-round (arm-from c run "wasm" (fx+ 5000 (fx* 7 run))) (arm-from c run "json" (fx- 90000 (fx* 11 run))))
+          (rounds-from c (fx+ run 1)))))
+
+;; Progress lines of runs from number run on.
+(def- progress-lines ((run i64) (rounds (list rep/Round))) -> StrList
+  (if (null rounds)
+    nil
+    (cons (rep/progress-line run 5 "wasm" (rep/round-wasm (car rounds)))
+          (cons (rep/progress-line run 5 "json" (rep/round-json (car rounds))) (progress-lines (fx+ run 1) (cdr rounds))))))
+
+;; Inputs, checksums, statistics, number text and the report equal those of JavaScript.
+(def- check-oracle ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (work c "oracle"))
+         (_d (sys-mkdir dir))
+         (o (node-eval c (oracle) (list dir)))
+         (_o (or (fx= (at o 0) 0) (error (cat "oracle: " (at o 2)))))
+         (sets (read-file (cat dir "/sets.bin")))
+         (rounds (rounds-from c 0))
+         (text (need (rep/report (rep/make-sizes 101 102 103 104) rounds)))
+         (got (append (input-lines 0) (append (set-lines sets 0 0 nil) (append (progress-lines 0 rounds) (list text ""))))))
+    (and (same-lines "JavaScript calculation" (string-join got "\n") (at o 1))
+         (pass "inputs of 40 runs, statistics of 4,000 samples and a report equal JavaScript's"))))
+
+;; ---- Refusals of the pure modules ----
+
+;; Result or error as text.
+(def- text-of ((r (res/Result str str))) -> str (match r ((res/Ok v) (cat "ok " v)) ((res/Err e) e)))
+
+;; Command line in words, or the error.
+(def- mode-text ((args StrList)) -> str
+  (match (data/parse-args args)
+    ((res/Err e) e)
+    ((res/Ok mode) (match mode ((data/Help) "help") ((data/Bench parent runs) (cat "ok " parent " " (str runs)))))))
+
+;; Greeting in words, or the error.
+(def- greeting-text ((line (? str))) -> str
+  (match (data/parse-greeting line)
+    ((res/Err e) e)
+    ((res/Ok g) (cat "ok " (data/greeting-version g) " " (str (data/greeting-gzip g))))))
+
+;; Peak memory in words, or the error.
+(def- hwm-text ((status str)) -> str (match (data/parse-hwm status) ((res/Err e) e) ((res/Ok n) (cat "ok " (str n)))))
+
+;; Samples of run 0 with the given elapsed time, all latencies and first answer, or their error.
+(def- samples-text ((ms f64) (us f64) (first int) (extra str)) -> str
+  (let* ((inputs (data/inputs-for-run 0))
+         (bytes (packed (cons ms (copies (data/total) us nil)) (cons first (cdr (triples inputs))) (strbuf-new 60000))))
+    (match (data/parse-samples (cat bytes extra) inputs)
+      ((res/Err e) e)
+      ((res/Ok s) (cat "ok " (rep/fixed-text (data/samples-elapsed s) 1) " " (str (len (data/samples-latencies s))))))))
+
+;; Out-of-range triples must fail even if the client supplies the wrapped signed 61-bit value.
+(def- overflow-text ((input i64) (wrapped i64)) -> str
+  (let* ((rest (cdr (data/inputs-for-run 0)))
+         (bytes (packed (cons 9.0 (copies (data/total) 1.0 nil)) (cons wrapped (triples rest)) (strbuf-new 60000))))
+    (match (data/parse-samples bytes (cons input rest)) ((res/Err e) e) ((res/Ok _) "accepted overflow"))))
+
+;; Report error for one round whose arms are from two runs.
+(def- mixed-text () -> str
+  (let ((arm (lambda ((run i64)) -> rep/Arm
+               (rep/arm-of (need (data/parse-samples
+                                   (packed (cons 9.0 (copies (data/total) 1.0 nil)) (triples (data/inputs-for-run run))
+                                           (strbuf-new 60000))
+                                   (data/inputs-for-run run))) 1)))
+        (sizes (rep/make-sizes 1 1 1 1)))
+    (text-of (rep/report sizes (list (rep/make-round (arm 0) (arm 0)) (rep/make-round (arm 0) (arm 1)))))))
+
+;; Require the wanted text for each pair of a got and a wanted text.
+(def- expect-all ((label str) (cases (list (pair str str)))) -> bool !io
+  (or (null cases)
+      (and (chk (equal (car (car cases)) (cdr (car cases)))
+                (cat label ": got '" (car (car cases)) "', want '" (cdr (car cases)) "'"))
+           (expect-all label (cdr cases)))))
+
+;; Malformed command lines, READY lines, memory reports and samples are errors.
+(def- check-refusals () -> bool !io
+  (let* ((no-start "the Node.js client did not start")
+         (no-version "Node.js printed something other than its version")
+         (no-time "elapsed time is not a number of milliseconds from 1 to the time limit")
+         (range "triple outside signed 61-bit range")
+         (no-latency "latency 3199 is not a time within the run")
+         (no-ready " server printed a malformed READY line")
+         (infinite (f64/ 1.0 0.0)) (nan (f64- infinite infinite)))
+    (and
+      (expect-all "command line"
+        (list (cons (mode-text (list "a b" "3")) "ok a b 3") (cons (mode-text (list "d" "5")) "ok d 5")
+              (cons (mode-text (list "--help")) "help") (cons (mode-text (list "-h")) "help")
+              (cons (mode-text nil) "want 2 arguments, got 0") (cons (mode-text (list "d")) "want 2 arguments, got 1")
+              (cons (mode-text (list "d" "3" "3")) "want 2 arguments, got 3")
+              (cons (mode-text (list "" "3")) "empty <parent-dir>")
+              (cons (mode-text (list "d" "4")) "runs must be 3 or 5, got '4'")
+              (cons (mode-text (list "d" "03")) "runs must be 3 or 5, got '03'")
+              (cons (mode-text (list "d" "3 ")) "runs must be 3 or 5, got '3 '")))
+      (expect-all "version"
+        (list (cons (text-of (data/parse-version "v24.19.0\n")) "ok v24.19.0")
+              (cons (text-of (data/parse-version "v25.0.0-nightly1a")) "ok v25.0.0-nightly1a")
+              (cons (text-of (data/parse-version "")) no-version) (cons (text-of (data/parse-version "\n")) no-version)
+              (cons (text-of (data/parse-version "24.19.0\n")) no-version)
+              (cons (text-of (data/parse-version "v24\nv25\n")) no-version)
+              (cons (text-of (data/parse-version (cat "v" (rep/fixed-text 1.0e20 20) (rep/fixed-text 1.0e20 20))))
+                    no-version)))
+      (expect-all "greeting"
+        (list (cons (greeting-text "READY v24.19.0 9024") "ok v24.19.0 9024") (cons (greeting-text nil) no-start)
+              (cons (greeting-text "") no-start) (cons (greeting-text "READY v24.19.0") no-start)
+              (cons (greeting-text "READY v24.19.0 0") no-start) (cons (greeting-text "READY v24.19.0 -1") no-start)
+              (cons (greeting-text "READY v24.19.0 9 9") no-start) (cons (greeting-text "READY v24.19.0 9e3") no-start)
+              (cons (greeting-text "READY v24.19.0 1234567890123456") no-start)
+              (cons (greeting-text "ready v24.19.0 9") no-start) (cons (greeting-text "READY v 9") no-version)
+              (cons (greeting-text "READY v1\" 9") no-version)))
+      (expect-all "READY"
+        (list (cons (text-of (data/parse-hash "json" (list "80"))) "ok 0")
+              (cons (text-of (data/parse-hash "wasm" (list "80" "1234567890123456789"))) "ok 1234567890123456789")
+              (cons (text-of (data/parse-hash "json" (list "80" "1"))) (cat "json" no-ready))
+              (cons (text-of (data/parse-hash "wasm" (list "80"))) (cat "wasm" no-ready))
+              (cons (text-of (data/parse-hash "wasm" (list "80" "1" "2"))) (cat "wasm" no-ready))
+              (cons (text-of (data/parse-hash "wasm" (list "80" "1\r"))) (cat "wasm" no-ready))
+              (cons (text-of (data/parse-hash "wasm" (list "80" "ab"))) (cat "wasm" no-ready))
+              (cons (text-of (data/parse-hash "other" (list "80"))) (cat "other" no-ready))))
+      (expect-all "VmHWM"
+        (list (cons (hwm-text "Name:\tx\nVmHWM:\t    5740 kB\nVmRSS:\t 1 kB\n") "ok 5740")
+              (cons (hwm-text "VmHWM: 1 kB\n") "ok 1") (cons (hwm-text "") "no VmHWM")
+              (cons (hwm-text "Name:\tx\nState:\tZ (zombie)\nThreads:\t1\n") "no VmHWM")
+              (cons (hwm-text "VmHWM:\t0 kB\n") "no VmHWM") (cons (hwm-text "VmHWM:\t kB\n") "no VmHWM")
+              (cons (hwm-text "VmHWM:\t-5 kB\n") "no VmHWM") (cons (hwm-text "VmHWM:\t5 MB\n") "no VmHWM")
+              (cons (hwm-text "VmHWM:\t5 kB") "no VmHWM") (cons (hwm-text "VmHWM:\t1\nVmRSS:\t2 kB\n") "no VmHWM")
+              (cons (hwm-text "Name:\tVmHWM:\t5 kB\n") "no VmHWM")
+              (cons (hwm-text "VmHWM:\t1234567890123456 kB\n") "no VmHWM")))
+      (expect-all "samples"
+        (list (cons (overflow-text 1152921504606846975 1152921504606846973) range)
+              (cons (overflow-text -1152921504606846976 -1152921504606846976) range)
+              (cons (overflow-text 384307168202282326 -1152921504606846974) range)
+              (cons (overflow-text -384307168202282326 1152921504606846974) range)
+              (cons (samples-text 9.0 1.0 0 "") "ok 9.0 3200") (cons (samples-text 9.0 0.0 0 "") "ok 9.0 3200")
+              (cons (samples-text 600000.0 600000001.0 0 "") "ok 600000.0 3200")
+              (cons (samples-text 9.0 9001.0 0 "") "ok 9.0 3200") (cons (samples-text 9.0 9001.1 0 "") no-latency)
+              (cons (samples-text 9.0 -0.1 0 "") no-latency) (cons (samples-text 9.0 nan 0 "") no-latency)
+              (cons (samples-text 9.0 infinite 0 "") no-latency) (cons (samples-text 0.0 0.0 0 "") no-time)
+              (cons (samples-text 0.5 0.0 0 "") no-time) (cons (samples-text -9.0 0.0 0 "") no-time)
+              (cons (samples-text nan 0.0 0 "") no-time) (cons (samples-text infinite 0.0 0 "") no-time)
+              (cons (samples-text 600000.5 0.0 0 "") no-time)
+              (cons (samples-text 9.0 1.0 1 "") "wrong answer: input=0 expected=0 got=1")
+              (cons (samples-text 9.0 1.0 4611686018427387904 "")
+                    "wrong answer: input=0 expected=0 got=4611686018427387904")
+              (cons (samples-text 9.0 1.0 0 " ") "samples have 51209 bytes, want 51208")
+              (cons (match (data/parse-samples "" (data/inputs-for-run 0)) ((res/Err e) e) ((res/Ok _) "ok"))
+                    "samples have 0 bytes, want 51208")))
+      (expect-all "report"
+        (list (cons (mixed-text) "run 2 checksum mismatch")
+              (cons (text-of (rep/report (rep/make-sizes 1 1 1 1) nil)) "no runs")))
+      (pass "malformed command lines, READY lines, memory reports and samples are refused"))))
+
+;; ---- bench_w7_wasm.mjs alone ----
+
+;; True when text has at most 167 lines of at most 120 columns and ends with a newline.
+(def- short-p ((lines StrList) (n i64)) -> bool !io
+  (cond
+    ((null (cdr lines)) (chk (and (equal (car lines) "") (fx<= n 167)) (cat "bench_w7_wasm.mjs has " (str n) " lines")))
+    ((fx> (len (car lines)) 120) (chk nil (cat "bench_w7_wasm.mjs: line over 120 columns: " (car lines))))
+    (t (short-p (cdr lines) (fx+ n 1)))))
+
+;; True when text has none of the words.
+(def- lacks-all ((text str) (words StrList)) -> bool !io
+  (or (null words)
+      (and (chk (not (has-text text (car words))) (cat "bench_w7_wasm.mjs must leave '" (car words) "' to Alien"))
+           (lacks-all text (cdr words)))))
+
+;; Require that every argument list is refused, before any output.
+(def- refuse-args ((c Ctx) (lists StrList)) -> bool (!io !exec)
+  (or (null lists)
+      (let ((r (shell (ctx-dir c) (cat "timeout 60 \"$1\" \"$2\" " (car lists) " </dev/null")
+                 (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs")))))
+        (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] want the arguments"))
+                  (cat "bench_w7_wasm.mjs ran with the arguments '" (car lists) "': " (at r 1) (at r 2)))
+             (refuse-args c (cdr lists))))))
+
+;; A job line. Each value is JSON text.
+(def- job-text ((arm str) (port str) (schema str) (warmup str)) -> str
+  (cat "{\"arm\":" arm ",\"port\":" port ",\"schema\":" schema ",\"warmup\":" warmup "}"))
+
+;; Require that the client refuses every job without an answer or samples.
+(def- refuse-jobs ((c Ctx) (jobs StrList)) -> bool (!io !fs-ro !exec)
+  (or (null jobs)
+      (let ((r (shell (work c "client") "rm -f samples.bin; printf '%s\\n' \"$3\" | timeout 60 \"$1\" \"$2\" drive ."
+                 (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs") (car jobs)))))
+        (and (chk (and (fx= (at r 0) 1) (string-eq-at (at r 1) 0 "READY v") (not (has-text (at r 1) "DONE"))
+                       (null (sys-lstat (work c "client/samples.bin"))))
+                  (cat "client accepted the job " (car jobs) ": " (at r 1) (at r 2)))
+             (refuse-jobs c (cdr jobs))))))
+
+;; Jobs with one wrong value each. No server listens on port 1.
+(def- bad-jobs () -> StrList
+  (let ((j "\"json\"") (w "\"wasm\"") (one "\"1\""))
+    (list "" "null" "7" "{}" "{\"arm\":\"json\"" (job-text j "1" one "16") (job-text w "1" one "16")
+          (job-text "\"toString\"" "1" one "16") (job-text "\"__proto__\"" "1" one "16")
+          (job-text "[\"json\"]" "1" one "16") (job-text "null" "1" one "16") (job-text j "\"1\"" one "16")
+          (job-text j "0" one "16") (job-text j "65536" one "16") (job-text j "1.5" one "16") (job-text j "1e999" one "16")
+          (job-text j "-1" one "16") (job-text w "1" "1" "16") (job-text w "1" "null" "16")
+          (job-text w "1" "\"1\\r\\nX: y\"" "16") (job-text w "1" "\"\"" "16") (job-text w "1" "[\"1\"]" "16")
+          (job-text j "1" one "0") (job-text j "1" one "33") (job-text j "1" one "\"16\"") (job-text j "1" one "null"))))
+
+;; Node.js program that starts the JSON server given as an argument, sends requests and checks each answer, then
+;; requires that SIGTERM ends it with status 0.
+(def- server-check () -> str
+  (string-join
+    (list "const { spawn } = require('child_process');"
+          "const { once } = require('events');"
+          "const child = spawn(process.execPath, [process.argv[1], 'serve'], { timeout: 20000, killSignal: 'SIGKILL' });"
+          "child.stderr.resume();"
+          "const exited = once(child, 'exit');"
+          "const path = '/aln-rpc/alien.demo.v1.Math/triple', big = (2n ** 60n - 1n) / 3n;"
+          "const bad = (code, message) => JSON.stringify({ code, message });"
+          "const text = 'value must be a decimal string', range = 'triple outside signed 61-bit range';"
+          "const cases = [['{\"value\":\"0\"}', 200, '{\"result\":\"0\"}'],"
+          "  ['{\"value\":\"9007199254740993\"}', 200, '{\"result\":\"27021597764222979\"}'],"
+          "  [`{\"value\":\"${big}\"}`, 200, `{\"result\":\"${big * 3n}\"}`],"
+          "  [`{\"value\":\"${-big}\"}`, 200, `{\"result\":\"${-big * 3n}\"}`],"
+          "  [`{\"value\":\"${big + 1n}\"}`, 400, bad(3, range)], [`{\"value\":\"${-big - 1n}\"}`, 400, bad(3, range)],"
+          "  [`{\"value\":\"${2n ** 64n}\"}`, 400, bad(3, range)], ['{\"value\":7}', 400, bad(3, text)],"
+          "  ['{\"value\":\"0x1\"}', 400, bad(3, text)], ['{\"value\":\"\"}', 400, bad(3, text)],"
+          "  ['{\"value\":[\"1\"]}', 400, bad(3, text)], ['null', 400, bad(3, text)], ['[]', 400, bad(3, text)],"
+          "  ['{', 400, bad(3, 'invalid JSON')], ['', 400, bad(3, 'invalid JSON')],"
+          "  [' '.repeat(1048577), 413, bad(8, 'body too large')]];"
+          "async function check() {"
+          "  const [data] = await Promise.race([once(child.stdout, 'data'), exited]);"
+          "  const url = `http://127.0.0.1:${/^READY ([0-9]+)\\n$/.exec(data)[1]}`;"
+          "  for (const [body, status, want] of cases) {"
+          "    const r = await fetch(url + path, { method: 'POST', body }), got = await r.text();"
+          "    if (r.status !== status || got !== want) throw new Error(`${body.slice(0, 60)}: ${r.status} ${got}`);"
+          "  }"
+          "  const statuses = [(await fetch(url + path)).status, (await fetch(url, { method: 'POST' })).status];"
+          "  if (statuses.join() !== '404,404') throw new Error(`other requests: ${statuses}`);"
+          "}"
+          "(async () => {"
+          "  try { await check(); child.kill('SIGTERM'); await exited; }"
+          "  finally { child.kill('SIGKILL'); await exited; }"
+          "  const [code, signal] = await exited;"
+          "  console.log(`${cases.length} answers, exit ${code} ${signal}`);"
+          "})().catch((e) => { console.error(e); process.exitCode = 1; });")
+    "\n"))
+
+;; Node.js program that answers the client given as an argument with a valid head just below 64 KiB. Content-Type holds
+;; one long run of blanks, which is inside the field and then, after the split at ';', at the end of the type.
+;; Content-Length has blanks around it. All 48 requests must be answered quickly: with a quadratic trim one head alone
+;; took over two seconds.
+(def- long-head-check () -> str
+  (string-join
+    (list "const { spawn } = require('child_process'), fs = require('fs'), [script, dir] = process.argv.slice(1);"
+          "const reply = (body) => {"
+          "  const first = 'HTTP/1.1 200 OK\\r\\nContent-Type: \\t application/json';"
+          "  const last = `;v=1 \\t\\r\\nContent-Length:\\t ${body.length} \\t`;"
+          "  const head = first + ' \\t'.repeat(40000).slice(0, 65535 - first.length - last.length) + last;"
+          "  if (head.length !== 65535) throw new Error(`head has ${head.length} bytes`);"
+          "  return `${head}\\r\\n\\r\\n${body}`;"
+          "};"
+          "let seen = 0;"
+          "const server = require('net').createServer((sock) => {"
+          "  let text = '';"
+          "  sock.on('error', () => {});"
+          "  sock.on('data', (chunk) => {"
+          "    const call = /\\r\\n\\r\\n\\{\"value\":\"(-?[0-9]+)\"\\}$/.exec(text += chunk);"
+          "    if (!call) return;"
+          "    text = '';"
+          "    seen++;"
+          "    sock.write(reply(JSON.stringify({ result: (BigInt(call[1]) * 3n).toString() })));"
+          "  });"
+          "});"
+          "server.listen(0, '127.0.0.1', () => {"
+          "  const child = spawn(process.execPath, [script, 'drive', dir],"
+          "    { stdio: ['pipe', 'pipe', 'inherit'], timeout: 20000, killSignal: 'SIGKILL' });"
+          "  let out = '';"
+          "  child.stdout.on('data', (chunk) => { out += chunk; });"
+          "  child.stdin.end(JSON.stringify({ arm: 'json', port: server.address().port, schema: '1', warmup: 16 }) + '\\n');"
+          "  child.on('close', (code, signal) => {"
+          "    server.close();"
+          "    const ms = out.endsWith('\\nDONE\\n') ? fs.readFileSync(`${dir}/samples.bin`).readDoubleLE(0) : NaN;"
+          "    console.log(`${seen} answers, exit ${code} ${signal}, ${ms < 2000 ? 'fast' : `slow: ${ms} ms`}`);"
+          "  });"
+          "});")
+    "\n"))
+
+;; Node.js program that answers the client given as an argument with heads of 65,535 to 65,537 bytes. The first write ends
+;; after 0 to 4 bytes of the blank line that ends the head. The rest follows after a pause, so the client sees the head
+;; alone first. Heads up to 64 KiB must be accepted at every split. For a longer head, and for one without any CR, the
+;; rest never comes: the client must refuse the first write at once, not wait for more bytes or for its deadline.
+(def- split-head-check () -> str
+  (string-join
+    (list "const { spawn } = require('child_process'), [script, dir] = process.argv.slice(1), LIMIT = 65536;"
+          "const answer = (size, split, body) => {"
+          "  if (split < 0) return ['x'.repeat(size), ''];"
+          "  const fields = `HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\nContent-Length: ${body.length}\\r\\nX-Pad: `;"
+          "  const text = `${fields.padEnd(size, 'a')}\\r\\n\\r\\n${body}`;"
+          "  if (text.indexOf('\\r\\n\\r\\n') !== size) throw new Error('wrong head size');"
+          "  return [text.slice(0, size + split), text.slice(size + split)];"
+          "};"
+          "const run = (size, split) => new Promise((resolve) => {"
+          "  let seen = 0, out = '', err = '';"
+          "  const server = require('net').createServer((sock) => {"
+          "    let text = '';"
+          "    sock.setNoDelay(true);"
+          "    sock.on('error', () => {});"
+          "    sock.on('data', (chunk) => {"
+          "      const call = /\\r\\n\\r\\n\\{\"value\":\"(-?[0-9]+)\"\\}$/.exec(text += chunk);"
+          "      if (!call) return;"
+          "      text = '';"
+          "      seen++;"
+          "      const [first, rest] = answer(size, split, JSON.stringify({ result: (BigInt(call[1]) * 3n).toString() }));"
+          "      sock.write(first);"
+          "      if (size <= LIMIT) setTimeout(() => sock.write(rest), 50);"
+          "    });"
+          "  });"
+          "  server.listen(0, '127.0.0.1', () => {"
+          "    const child = spawn(process.execPath, [script, 'drive', dir], { timeout: 8000, killSignal: 'SIGKILL' });"
+          "    child.stdout.on('data', (chunk) => { out += chunk; });"
+          "    child.stderr.on('data', (chunk) => { err += chunk; });"
+          "    child.stdin.end(JSON.stringify({ arm: 'json', port: server.address().port, schema: '1', warmup: 16 }) + '\\n');"
+          "    child.on('close', (code, signal) => {"
+          "      server.close();"
+          "      const refused = err.includes('[FAIL] JSON baseline response header exceeds 64 KiB');"
+          "      const ok = size <= LIMIT ? code === 0 && seen === 48 && out.endsWith('\\nDONE\\n')"
+          "        : code === 1 && refused && !out.includes('DONE');"
+          "      resolve(ok ? '' : `${size} bytes, split ${split}: ${seen} calls, exit ${code} ${signal}${refused ? ', refused' : ''}`);"
+          "    });"
+          "  });"
+          "});"
+          "(async () => {"
+          "  const bad = [];"
+          "  let cases = 0;"
+          "  for (const size of [LIMIT - 1, LIMIT, LIMIT + 1]) {"
+          "    for (let split = size > LIMIT ? -1 : 0; split <= 4; split++, cases++) bad.push(await run(size, split));"
+          "  }"
+          "  console.log([`${cases} cases`, ...bad.filter(Boolean)].join('; '));"
+          "})();")
+    "\n"))
+
+;; A real job must fail before the connection attempt. In particular a FIFO must not wait for a writer.
+(def- drive-error ((c Ctx) (want str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-timeout 5 nil (list (ctx-node c) (src c "bench/web/bench_w7_wasm.mjs") "drive" (work c "client"))
+             (cat (job-text "\"json\"" "1" "\"1\"" "1") "\n"))))
+    (chk (and (fx= (at r 0) 1) (has-text (at r 2) want) (not (has-text (at r 1) "DONE")))
+         (cat "drive: expected " want ", got " (str (at r 0)) " " (at r 2)))))
+
+;; A link points to a valid file, so following it would reach the connection attempt.
+(def- irregular-files ((c Ctx) (name str)) -> bool (!io !fs-ro !exec)
+  (let ((dir (work c "client")) (args (list name)))
+    (and (shell-ok dir "mv \"$1\" real; ln -s real \"$1\"" args) (drive-error c "ELOOP")
+         (shell-ok dir "rm \"$1\"; mkfifo \"$1\"" args) (drive-error c "not a regular file:")
+         (shell-ok dir "rm \"$1\"; mv real \"$1\"" args))))
+
+;; Validate the input domain before opening either pool, independently of server-side checks.
+(def- bad-inputs ((c Ctx) (xs (list i64))) -> bool (!io !fs !fs-ro !exec)
+  (if (null xs) t
+    (progn
+      (write-file (work c "client/inputs.bin") (data/inputs-bytes (list (car xs))))
+      (and (drive-error c "[FAIL] triple outside signed 61-bit range") (bad-inputs c (cdr xs))))))
+
+;; The JavaScript stays small, has no benchmark logic, and refuses bad arguments, jobs and requests.
+(def- check-script ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((path (src c "bench/web/bench_w7_wasm.mjs"))
+         (text (read-file path))
+         (parsed (sh/exec-timeout 60 nil (list (ctx-node c) "--check" path) ""))
+         (served (node-eval c (server-check) (list path))))
+    (shell-ok (ctx-dir c) "mkdir client; cp \"$1\" client/client.wasm" (list (home c "build/kit/client.wasm")))
+    (write-file (work c "client/inputs.bin") (packed nil (copies-of 32 7) (strbuf-new 256)))
+    (and (short-p (lines-of text 0) 0)
+         (lacks-all text (list "spawn" "child_process" "VmHWM" "/proc" ".sort(" "toFixed" "Math." "median" "percentile"
+                               "createHash" "sha256" "process.env" "mkdtemp" "| ---" "build/alien"))
+         (chk (fx= (at parsed 0) 0) (cat "node --check: " (at parsed 2)))
+         (chk (and (fx= (at served 0) 0) (equal (at served 1) "16 answers, exit 0 null\n")) (cat "JSON server: " (at served 1) (at served 2)))
+         (refuse-args c (list "" "serve x" "drive" "drive . x" "toString" "__proto__" "--serve-json" "'' ." ". 3"))
+         (refuse-jobs c (bad-jobs))
+         (let ((r (node-eval c (long-head-check) (list path (work c "client")))))
+           (chk (and (fx= (at r 0) 0) (equal (at r 1) "48 answers, exit 0 null, fast\n"))
+                (cat "long run of blanks in a header: " (at r 1) (at r 2))))
+         (let ((r (node-eval c (split-head-check) (list path (work c "client")))))
+           (chk (and (fx= (at r 0) 0) (equal (at r 1) "16 cases\n")) (cat "split header: " (at r 1) (at r 2))))
+         (irregular-files c "client.wasm") (irregular-files c "inputs.bin")
+         (bad-inputs c (list 1152921504606846975 -1152921504606846976 384307168202282326 -384307168202282326))
+         (progn (shell-ok (work c "client") "truncate -s 250 inputs.bin" nil)
+                (refuse-jobs c (list (job-text "\"json\"" "1" "\"1\"" "16"))))
+         (pass "bench_w7_wasm.mjs is small, reads long and split headers and refuses bad arguments, jobs and requests"))))
+
+;; n copies of x.
+(def- copies-of ((n i64) (x int)) -> (list int) (if (fx= n 0) nil (cons x (copies-of (fx- n 1) x))))
+
+;; ---- Live runs ----
+
+;; Environment of a run: scratch files below tmp and no settings from the caller.
+(def- run-env ((c Ctx) (tmp str)) -> EnvPairs
+  (list (cons "NODE_BIN" (ctx-node c)) (cons "TMPDIR" tmp) (cons "ALIEN_SCRIPT_PATH" nil) (cons "WORK_DIR" nil)
+        (cons "RUNS" nil)))
+
+;; New empty directory in the work directory.
+(def- fresh ((c Ctx) (name str)) -> str !fs
+  (let ((dir (work c name))) (sys-mkdir dir) dir))
+
+;; True when the environment of a process says that it belongs to the run with the temporary directory tmp.
+(def- member-p ((pid str) (tmp str)) -> bool (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file (cat "/proc/" pid "/environ"))))))
+    (if (eq (at r 0) 'ok)
+      (let* ((nul (sub (bytes-u32 0) 0 1)) (env (cat nul (at r 1) nul))
+             (hit (string-find env (cat nul "TMPDIR=" tmp) 0)) (end (fx+ hit (fx+ 8 (len tmp)))))
+        (and (fx>= hit 0) (or (fx= (byte env end) 0) (fx= (byte env end) 47))))
+      nil)))
+
+;; Number of processes of that run. Every child inherits TMPDIR or gets a directory below it.
+(def- members ((names StrList) (tmp str) (n i64)) -> i64 (!fs-ro !try)
+  (if (null names) n (members (cdr names) tmp (if (member-p (car names) tmp) (fx+ n 1) n))))
+
+;; Names in a directory.
+(def- entries ((dir str)) -> StrList !fs-ro
+  (let ((r (sys-readdir-result dir))) (if (fixnump r) (error (cat "cannot list " dir)) r)))
+
+;; True once the run with the temporary directory tmp has left no process and no file. A killed run is cleaned up by
+;; its watchdog, so this waits.
+(def- clean-p ((tmp str) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond
+    ((and (null (entries tmp)) (fx= (members (sys-readdir "/proc") tmp 0) 0)) t)
+    ((fx<= tries 0) nil)
+    (t (wb/nap 50) (clean-p tmp (fx- tries 1)))))
+
+;; Run the compiled benchmark of the stand-in checkout in a directory. more overrides the environment.
+(def- run-in ((c Ctx) (elf str) (dir str) (tmp str) (more EnvPairs) (args StrList)) -> Out !exec
+  (sh/exec-in-dir dir (append (run-env c tmp) more) (append (list "timeout" "-k" "5" "240" elf) args) ""))
+
+;; Compiled benchmark in the stand-in checkout.
+(def- elf ((c Ctx)) -> str (home c "build/bench_w7_wasm"))
+
+;; Checksum and sum of the answers in each of the five runs, as the replaced program printed them.
+(def- known () -> StrList
+  (list "323895e3acb8aa6f934555742f12297501c3a02387f6334f78b8277930fc6a47 | 39242898607590043299 |"
+        "c94ef29be5649bec1ee248d640eb8bc536b8f0c1b3d8b8e68f55c0e86b7a8633 | 37589850012847519389 |"
+        "878c89daccf5e590d3f84db1d49b79076373343dda7f158622cb797b1de551d6 | -31438195926177074799 |"))
+
+;; True when a table row has plausible measurements: rate, p50 <= p99 and memory between the limits.
+(def- plausible-p ((row str) (low f64) (high f64)) -> bool
+  (let* ((cells (wb/tokens row "|")) (cell (lambda ((i i64)) -> str (string-join (wb/tokens (nth i cells) " ") "")))
+         (rate (cell 2)) (p50 (cell 3)) (p99 (cell 4)) (hwm (cell 5)))
+    (and (wb/decimal-p rate) (wb/decimal-p p50) (wb/decimal-p p99) (wb/decimal-p hwm)
+         (f64> (f64 rate) 10.0) (f64> (f64 p50) 5.0) (not (f64< (f64 p99) (f64 p50)))
+         (f64> (f64 hwm) low) (f64< (f64 hwm) high))))
+
+;; Check the per-run rows from run number run on: labels, order, plausible numbers and the known checksums.
+(def- rows-ok ((lines StrList) (run i64) (runs i64) (sums StrList)) -> bool !io
+  (if (fx> run runs)
+    (chk (equal (car lines) "") "rows after the last run")
+    (let ((wasm (car lines)) (json (cadr lines)) (sum (if (null sums) "" (car sums))))
+      (and (chk (and (string-eq-at wasm 0 (cat "| " (str run) " | Wasm ALNR bridge | ")) (has-text wasm sum)
+                     (plausible-p wasm 1000.0 60000.0)) (cat "bad row: " wasm))
+           (chk (and (string-eq-at json 0 (cat "| " (str run) " | Node JSON | ")) (has-text json sum)
+                     (plausible-p json 20000.0 1000000.0)) (cat "bad row: " json))
+           (rows-ok (cddr lines) (fx+ run 1) runs (if (null sums) nil (cdr sums)))))))
+
+;; Lines after the first one that is head, or nil.
+(def- after ((lines StrList) (head str)) -> StrList
+  (cond ((null lines) nil) ((equal (car lines) head) (cdr lines)) (t (after (cdr lines) head))))
+
+;; Require exit 0, a complete report of real measurements, and nothing left in tmp.
+(def- expect-report ((label str) (r Out) (runs i64) (tmp str)) -> bool (!io !fs-ro !try !actors)
+  (let* ((lines (lines-of (at r 1) 0))
+         (rows (after lines "| ---: | --- | ---: | ---: | ---: | ---: | --- | ---: |")))
+    (and (chk (fx= (at r 0) 0) (cat label ": exit " (str (at r 0)) "\n" (at r 1) (at r 2)))
+         (chk (and (equal (car lines) "### W7: wasm32-web Browser RPC (ALNR BigInt) vs Node JSON") (not (null rows))
+                   (has-text (at r 1) "\nSpeedup (wasm throughput / JSON throughput): **")
+                   (has-text (at r 1) "\n- -151442991205102439 -> -454328973615307317\n"))
+              (cat label ": incomplete report: " (at r 1)))
+         (rows-ok rows 1 runs (known))
+         (chk (has-text (at r 1) (cat "\n[PASS] W7: " (str (fx* runs 3200)) " verified requests per arm, " (str runs)
+                                      " runs, checksums agree on every run.\n")) (cat label ": no final line"))
+         (chk (clean-p tmp 40) (cat label ": left files or processes in " tmp)))))
+
+;; Make the stand-in checkout: links to the library, copies of the benchmark, and a compiler that copies the programs of
+;; build/kit, which come from the real one. kit/wrong answers twice its input.
+(def- make-home ((c Ctx)) -> bool (!io !fs !fs-ro !exec)
+  (let ((server (list "--acr" "--strict-types" "-O2" "--out-elf")))
+    (shell-ok (ctx-dir c)
+      (cat "mkdir -p \"$2/build/kit\" \"$2/bench/web/deep\" \"$2/tests/web\"\nln -s \"$1/lib\" \"$2/lib\"\n"
+           "cp \"$1/tests/web/wasm_rpc_srv.aln\" \"$2/tests/web/\"\n"
+           "cp \"$1/bench/web/bench_w7_wasm.aln\" \"$1/bench/web/bench_w7_wasm.mjs\" \"$2/bench/web/\"")
+      (list (ctx-root c) (ctx-home c)))
+    (write-file (work c "wrong.aln")
+      (edited (read-file (src c "tests/web/wasm_rpc_srv.aln")) (list (cons "(bytes-u64 (fx* v 3))" "(bytes-u64 (fx* v 2))"))))
+    (write-script (home c "build/alien")
+      (cat "kit=${0%/*}/kit\nwhile [ $# -gt 1 ]; do\n  case $1 in\n    --out-elf) cp \"$kit/server\" \"$2\"; exit;;\n"
+           "    --out-obj) cp \"$kit/client.wasm\" \"$2\"; exit;;\n  esac\n  shift\ndone\nexit 9"))
+    (and (compiled c (src c "lib/web/wasm_rpc.aln")
+           (list "--target" "wasm32-web" "--out-obj" (home c "build/kit/client.wasm")))
+         (compiled c (src c "tests/web/wasm_rpc_srv.aln") (append server (list (home c "build/kit/server"))))
+         (compiled c (work c "wrong.aln") (append server (list (home c "build/kit/wrong")))))))
+
+;; Root can write through mode 0555, including in a user namespace.
+(def- root-p () -> bool !exec (equal (at (sh/exec-cmd (list "id" "-u") "") 1) "0\n"))
+
+;; No invalid path may start a benchmark or leave a watchdog waiting for its caller.
+(def- check-paths ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((prefix (fresh c "prefix")) (bad (fresh c "prefix\nsuffix")) (keep (cat prefix "/keep.me"))
+         (dir (fresh c "empty")) (loop (work c "loop")) (locked (fresh c "locked"))
+         (blocked (cat locked "/tmp")) (readonly (fresh c "readonly"))
+         (short (lambda ((tmp str) (parent str)) -> Out
+                  (sh/exec-timeout 5 (run-env c tmp) (list (elf c) parent "3") ""))))
+    (sys-mkdir (cat prefix "/jobs"))
+    (write-file keep "unchanged")
+    (shell-ok (ctx-dir c) "ln -s loop loop; mkdir locked/tmp; chmod 000 locked" nil)
+    (let* ((arg (short dir bad)) (env (short bad dir))
+           (ext (sh/exec-timeout 5 (run-env c bad) (list (work c "extended")) ""))
+           (wd (sh/exec-timeout 5 (append (run-env c dir) (list (cons "WORK_DIR" bad))) (list (work c "extended")) ""))
+           (ro (if (root-p) nil (progn (sh/chmod 365 readonly) (short dir readonly))))
+           (a (run-in c (elf c) "/" loop nil (list dir "3")))
+           (b (run-in c (elf c) "/" blocked nil (list dir "3"))))
+      (sh/chmod 448 locked)
+      (sh/chmod 448 readonly)
+      (and (chk (and (fx= (at arg 0) 2) (has-text (at arg 2) "newline in <parent-dir>")) (at arg 2))
+           (chk (and (fx= (at env 0) 1) (fx= (at ext 0) 1) (has-text (at env 2) "invalid scratch parent")
+                     (has-text (at ext 2) "invalid scratch parent")) (cat (at env 2) (at ext 2)))
+           (chk (and (fx= (at wd 0) 1) (has-text (at wd 2) "invalid scratch parent") (clean-p dir 0))
+                (cat "newline in WORK_DIR: " (at wd 2)))
+           (chk (and (sh/dir-p (cat prefix "/jobs")) (equal (read-file keep) "unchanged") (clean-p bad 0))
+                "newline path damaged its prefix or leaked scratch")
+           (or (null ro)
+               (chk (and (fx= (at ro 0) 1) (has-text (at ro 2) "cannot create a scratch directory") (clean-p readonly 0))
+                    (cat "unwritable parent: " (at ro 2))))
+           (expect-report "loop in TMPDIR" a 3 dir) (expect-report "inaccessible TMPDIR" b 3 dir)
+           (pass "newline, unwritable parent and broken TMPDIR do not hang, delete siblings or leak")))))
+
+;; The benchmark runs with the real compiler, and from any directory, locale and temporary directory.
+(def- check-live ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((live (fresh c "live")) (spaced (fresh c "a b")) (apostrophe (fresh c "it's")) (plain (fresh c "plain"))
+         (other (work c "elsewhere/bench/web/other.aln")) (out (fresh c "outside")) (copy (work c "copy")))
+    (shell-ok (ctx-dir c) "mkdir -p elsewhere/bench/web; : >elsewhere/bench/web/other.aln; cp \"$1\" copy; ln -s live alias" (list (elf c)))
+    (and
+      (let ((r (sh/exec-in-dir (src c "bench")
+                 (append (run-env c plain) (list (cons "NODE_BIN" "node") (cons "LC_ALL" "en_DK.utf8")))
+                 (list "timeout" "-k" "5" "240" "../build/alien-run" "--no-cache" "--lib-dir" "../lib" "web/bench_w7_wasm.aln"
+                       (work c "alias") "3") "")))
+        (and (expect-report "real compiler, NODE_BIN=node, en_DK.utf8 and symlinked parent" r 3 live)
+             (chk (and (has-text (at r 2) (cat " work=" live "/w7.")) (clean-p plain 40)) "runner ignored its parent")))
+      (expect-report "five runs from /" (run-in c (elf c) "/" plain nil (list plain "5")) 5 plain)
+      (expect-report "checkout root, German locale, space in TMPDIR"
+        (run-in c (elf c) (ctx-home c) spaced (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "de")) (list spaced "3"))
+        3 spaced)
+      (expect-report "directory below the root, apostrophe in TMPDIR, relative directory"
+        (run-in c (elf c) (home c "bench/web/deep") apostrophe (list (cons "ALIEN_SCRIPT_PATH" other))
+          (list "../../../../it's" "3")) 3 apostrophe)
+      (expect-report "copy outside of a checkout with a script path"
+        (run-in c copy "/" plain (list (cons "ALIEN_SCRIPT_PATH" (home c "bench/web/bench_w7_wasm.aln"))) (list plain "3"))
+        3 plain)
+      (let ((r (run-in c copy (if (fx= (at (shell out "test -e /bench/web" nil) 0) 0) out "/") out nil (list out "3"))))
+        (chk (and (fx= (at r 0) 1) (has-text (at r 2) "no Alien checkout around") (clean-p out 40))
+             (cat "copy outside of a checkout: " (at r 1) (at r 2))))
+      (pass "3 and 5 live runs, from any directory, locale and TMPDIR, print the known checksums and leave nothing"))))
+
+;; Command lines that are refused before any work, with the exit status and the error text.
+(def- check-usage ((c Ctx) (cases (list (pair StrList str)))) -> bool (!io !exec)
+  (or (null cases)
+      (let ((r (run-in c (elf c) (ctx-home c) (ctx-dir c) nil (car (car cases)))))
+        (and (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (has-text (at r 2) (cdr (car cases))))
+                  (cat "arguments '" (string-join (car (car cases)) " ") "': exit " (str (at r 0)) " " (at r 1) (at r 2)))
+             (check-usage c (cdr cases))))))
+
+;; Wrong command lines and their errors.
+(def- bad-lines ((c Ctx)) -> (list (pair StrList str))
+  (let ((usage "Usage: build/alien-run --lib-dir lib bench/web/bench_w7_wasm.aln <parent-dir> <3|5>")
+        (no-dir "<parent-dir> must be an existing directory: "))
+    (list (cons nil usage) (cons (list "x") usage) (cons (list "x" "4") usage) (cons (list "x" "3" "3") usage)
+          (cons (list "" "3") usage) (cons (list "--watchdog" "x") usage) (cons (list (work c "none") "3") no-dir)
+          (cons (list (work c "wrong.aln") "3") no-dir))))
+
+;; mktemp creates work with mkdir; the watchdog uses mkdirat for jobs. Reproduce an exhausted inode quota.
+(def- check-no-inodes ((c Ctx) (strace str) (tmp str)) -> bool (!io !fs-ro !exec !try !actors)
+  (let* ((trace (work c "mkdir.trace"))
+         (r (sh/exec-timeout 5 (run-env c tmp)
+              (list strace "-f" "-qq" "-s" "4096" "-e" "trace=mkdirat" "-e" "inject=mkdirat:error=ENOSPC" "-o" trace
+                    (elf c) tmp "3") "")))
+    (chk (and (fx= (at r 0) 1) (has-text (at r 2) "cannot create a scratch directory")
+              (has-text (read-file trace) "/jobs\"") (clean-p tmp 0)) (cat "jobs mkdir failure: " (at r 2)))))
+
+;; A run writes nothing to /tmp when TMPDIR is elsewhere.
+(def- check-tmp ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((strace (sh/which "strace")) (tmp (fresh c "traced")))
+    (cond
+      ((null strace) (skip "writes to /tmp: strace not found"))
+      ((string-eq-at (ctx-dir c) 0 "/tmp/") (skip "writes to /tmp: this suite's own TMPDIR is there"))
+      (t
+       (let* ((r (sh/exec-in-dir "/" (run-env c tmp)
+                   (list "timeout" "-k" "5" "240" strace "-f" "-qq" "-s" "300" "-e" "trace=%file" "-o" (work c "trace") (elf c)
+                         tmp "3") ""))
+              (g (shell (ctx-dir c)
+                   (cat "grep -c 'samples.bin' trace\ngrep -E '\"/(var/)?tmp[/\"]' trace | grep -E 'O_WRONLY|O_RDWR|O_CREAT|"
+                        "^[0-9]+ +(mkdir|rename|unlink|rmdir|link|symlink|mknod|creat|chmod)' || :") nil)))
+         (and (expect-report "traced run" r 3 tmp)
+              (check-no-inodes c strace tmp)
+              (chk (and (fx= (len (lines-of (at g 1) 0)) 2) (not (equal (at g 1) "0\n")))
+                   (cat "writes to /tmp: " (at g 1) (at g 2)))
+              (pass "a run writes nothing to /tmp when TMPDIR is elsewhere")))))))
+
+;; ---- Faults ----
+
+;; One planted fault: shell commands in the stand-in checkout, edits of its bench_w7_wasm.mjs, and the error text that
+;; the run must give.
+(struct Fault (setup str) (edits Edits) (want str))
+
+;; Fault that runs shell commands in the private directory after the client wrote its samples.
+(def- spoiled ((commands str) (want str)) -> Fault
+  (make-fault ""
+    (list (cons "    console.log('DONE');"
+                (cat "    (await import('node:child_process')).execFileSync('sh', ['-ec', `" commands "`], { cwd: dir });\n"
+                     "    console.log('DONE');"))) want))
+
+;; Shell command that writes a 64-bit word with the given last two bytes and zeros over word number i of the samples.
+(def- poke ((i i64) (tail str)) -> str
+  (cat "printf '" (string-join (list "" "" "" "" "" "" "") "\\\\000") tail "' | dd of=samples.bin bs=8 seek=" (str i)
+       " conv=notrunc 2>/dev/null"))
+
+;; Fault with one edit of the JavaScript.
+(def- changed ((old str) (new str) (want str)) -> Fault (make-fault "" (list (cons old new)) want))
+
+;; Plant an irregular file before the runner launches Node. The native build must still succeed.
+(def- bad-build ((commands str)) -> Fault
+  (make-fault (cat "printf '#!/bin/sh\\nset -eu\\nwhile [ $# -gt 1 ]; do case $1 in "
+                   "--out-elf) exec cp \"$PWD/build/kit/server\" \"$2\";; --out-obj) " commands
+                   "; exit;; esac; shift; done; exit 9\\n' >build/alien")
+              nil "missing or not a regular file:"))
+
+;; Faults of the builds and the Alien server.
+(def- kit-faults () -> (list Fault)
+  (let ((serve (lambda ((commands str)) -> str (cat "printf '#!/bin/sh\\n" commands "\\n' >build/kit/server; chmod 755 build/kit/server"))))
+    (list
+      (make-fault (funcall serve (cat "setsid sh -c \"echo \\$\\$ >detached.pid; exec sleep 300\" & "
+                                     "while [ ! -s detached.pid ]; do sleep .01; done; exit 3"))
+                  nil "FAIL [wasm server]: failed to start")
+      (bad-build "mkfifo \"$2\"") (bad-build "ln -s \"$PWD/build/kit/client.wasm\" \"$2\"")
+      (bad-build "cp \"$PWD/build/kit/client.wasm\" \"$2\"; mkfifo \"$TMPDIR/inputs.bin\"")
+      (bad-build "cp \"$PWD/build/kit/client.wasm\" \"$2\"; ln -s client.wasm \"$TMPDIR/inputs.bin\"")
+      (make-fault "rm build/kit/server" nil "native Alien server compile failed (rc=1):")
+      (make-fault "rm build/kit/client.wasm" nil "wasm32-web client compile failed (rc=1):")
+      (make-fault "echo x >build/kit/client.wasm" nil "alien-web-wasm: invalid WebAssembly module")
+      (make-fault "rm build/alien" nil "preflight: build/alien not found")
+      (make-fault "chmod 644 build/alien" nil "or build/alien not found or not executable")
+      (make-fault "rm tests/web/wasm_rpc_srv.aln" nil "preflight: tests/web/wasm_rpc_srv.aln not found")
+      (make-fault (funcall serve "echo died early >&2; exit 3") nil "died early\n[FAIL] bench_w7_wasm: FAIL [wasm server]: failed to start")
+      (make-fault (funcall serve "echo READY 1; exec sleep 300") nil "wasm server printed a malformed READY line")
+      (make-fault (funcall serve "echo READY 1 abc; exec sleep 300") nil "wasm server printed a malformed READY line")
+      (make-fault (funcall serve "echo READY 0 1; exec sleep 300") nil "FAIL [wasm server]: malformed READY 0 1")
+      (make-fault (funcall serve "echo READY 1 1; exec sleep 300") nil "connect ECONNREFUSED 127.0.0.1:1"))))
+
+;; Bypass Node's header normalization, retaining an otherwise correct response and body.
+(def- bad-head ((first str) (want str)) -> Fault
+  (changed "    res.end(body);"
+    (cat "    res.socket.write(`" first "\\r\\nContent-Type: application/json\\r\\nContent-Length: ${body.length}\\r\\n\\r\\n${body}`);")
+    (cat "JSON baseline " want)))
+
+;; Faults of the JSON server and the client.
+(def- script-faults () -> (list Fault)
+  (let ((count "(globalThis.seen = (globalThis.seen ?? 0) + 1)") (ready "`READY ${server.address().port}`")
+        (no-start "the Node.js client did not start") (failed "client failed on the wasm arm"))
+    (list
+      (bad-head "NOTHTTP 200 OK" "HTTP 200: bad status line")
+      (bad-head "HTTP/1.1 200" "HTTP 200: bad status line")
+      (bad-head "HTTP/1.1 200 O\\x7fK" "HTTP 200: bad status line")
+      (bad-head "HTTP/1.1 200 OK\\r\\nX-Bad: abc\\x00hidden" "invalid header")
+      ;; Use just one length field, so a duplicate cannot explain the rejection.
+      (changed "    res.end(body);"
+               (cat "    res.socket.write(`HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+                    "Content-Length:\\x0b${body.length}\\r\\n\\r\\n${body}`);") "JSON baseline invalid header")
+      (bad-head "HTTP/1.1 200 OK\\r\\nbroken" "invalid header")
+      (bad-head "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain" "HTTP 200 with content-type duplicate")
+      (bad-head "HTTP/1.1 200 OK\\r\\nContent-Length: 5" "invalid content-length")
+      (bad-head "HTTP/1.1 200 OK\\r\\nTransfer-Encoding: chunked" "unexpected transfer-encoding")
+      (changed "BigInt(raw) * 3n;" "BigInt(raw) * 3n + 1n;" "[FAIL] wrong answer: input=")
+      (changed "const chunks = [];" (cat "if (" count " > 1000) process.exit(0);\n    const chunks = [];")
+               "client failed on the json arm")
+      (changed "  const refuse =" "  process.exit(3);\n  const refuse =" "FAIL [json server]: failed to start")
+      (changed ready "`READY ${server.address().port} 7`" "json server printed a malformed READY line")
+      (changed ready "'READY x'" "FAIL [json server]: malformed READY x")
+      (make-fault ""
+        (list (cons "    res.end(body);" (cat "    res.end(body, () => { if (" count " === 3456) process.exit(0); });"))
+              (cons "    console.log('DONE');" "    await new Promise((r) => setTimeout(r, 500));\n    console.log('DONE');"))
+        "VmHWM not found for server pid=")
+      (changed "  process.on('SIGINT', shutdown);" "  (await import('node:child_process')).spawn('sleep', ['300']);" " has child processes")
+      (changed "'content-type': 'application/json', 'content-l" "'content-type': 'text/plain', 'content-l"
+               "HTTP 200 with content-type text/plain")
+      (changed "res.writeHead(status," "res.writeHead(status + 1," "JSON baseline HTTP 201")
+      (changed "{ result: result.toString() }" "{ result: Number(result) }" "result is not a decimal string")
+      (changed "    res.end(body);"
+               (cat "    res.socket.write(`HTTP/1.1 200 OK\\r\\nContent-Type: application/json\\r\\n"
+                    "Content-Length: ${body.length}\\r\\n\\r\\n${body}x`);") "JSON baseline unsolicited")
+      (changed "'content-length': body.byteLength" "'content-length': 1048577" "JSON baseline invalid content-length 1048577")
+      (changed "`READY ${process.version}" "`READY 24" no-start)
+      (changed "gzipSync(wasm).length" "0" no-start)
+      (changed "  const wasm = readFile" "  process.exit(3);\n  const wasm = readFile" no-start)
+      (changed "console.log('DONE')" "console.log('DONE ')" failed)
+      (changed "console.log('DONE')" "process.exit(0)" failed)
+      (changed "    writeFileSync(" "    if (arm === 'wasm') writeFileSync(" "missing or not a regular file: ")
+      (changed "BigInt64Array.from(answers, BigInt)" "BigInt64Array.from(answers, (x, i) => BigInt(x) + BigInt(i === 3199))"
+               "wrong answer: input=")
+      (changed "BigInt64Array.from(answers, BigInt)" "BigInt64Array.from(answers, (x, i) => (i === 1 ? 2n ** 62n : BigInt(x)))"
+               "got=4611686018427387904"))))
+
+;; Faults of the samples file.
+(def- file-faults () -> (list Fault)
+  (let ((irregular "missing or not a regular file: ") (time "elapsed time is not a number of milliseconds") (latency " is not a time within the run"))
+    (list
+      (spoiled "rm samples.bin" irregular) (spoiled "rm samples.bin; mkfifo samples.bin" irregular)
+      (spoiled "rm samples.bin; ln -s /dev/zero samples.bin" irregular) (spoiled "rm samples.bin; mkdir samples.bin" irregular)
+      (spoiled "mv samples.bin real; ln -s real samples.bin" irregular)
+      (spoiled ": >samples.bin" "samples.bin has 0 bytes, want 51208")
+      (spoiled "truncate -s 51200 samples.bin" "samples.bin has 51200 bytes, want 51208")
+      (spoiled "truncate -s 4G samples.bin" "samples.bin has 4294967296 bytes, want 51208")
+      (spoiled (poke 0 "\\\\360\\\\177") time) (spoiled (poke 0 "\\\\370\\\\177") time)
+      (spoiled (poke 0 "\\\\000\\\\000") time) (spoiled (poke 0 "\\\\360\\\\277") time)
+      (spoiled (poke 1 "\\\\360\\\\177") (cat "latency 0" latency))
+      (spoiled (poke 7 "\\\\370\\\\177") (cat "latency 6" latency))
+      (spoiled (poke 3200 "\\\\360\\\\277") (cat "latency 3199" latency))
+      (spoiled (poke 9 "\\\\360\\\\103") (cat "latency 8" latency)))))
+
+;; Set up the stand-in checkout again with commands and edits.
+(def- plant ((c Ctx) (setup str) (edits Edits)) -> bool (!fs !fs-ro !exec)
+  (progn
+    (shell-ok (ctx-dir c) (cat "rm -rf fault\ncp -a \"$1\" fault\ncd fault\n" setup) (list (ctx-home c)))
+    (write-file (work c "fault/bench/web/bench_w7_wasm.mjs") (edited (read-file (src c "bench/web/bench_w7_wasm.mjs")) edits))
+    t))
+
+;; Any lane can fail first. Check the actual mismatch rather than assuming a particular input won the race.
+(def- wrong-p ((err str)) -> bool
+  (let* ((line (or (wb/find-from "Error: [FAIL] wrong answer: input=" (wb/tokens err "\n")) ""))
+         (input (wb/field line "input")) (want (wb/field line "expected")) (got (wb/field line "got")))
+    (and (not (equal input "")) (not (equal got "")) (equal want (str (* 3 (int input)))) (not (equal want got)))))
+
+;; Repeat the genuine wrong-server fault without recompiling the kit or relying on response order.
+(def- wrong-runs ((c Ctx) (tmp str) (left i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (if (fx= left 0)
+    (pass "kit/wrong: 20 consecutive lane-independent mismatches")
+    (let ((r (run-in c (work c "fault/build/bench_w7_wasm") (work c "fault") tmp nil (list tmp "3"))))
+      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (wrong-p (at r 2)) (clean-p tmp 40))
+                (cat "wrong answer: " (at r 1) (at r 2)))
+           (wrong-runs c tmp (fx- left 1))))))
+
+;; Require that each fault fails with exit 1 and its error, prints no report and leaves nothing.
+(def- run-faults ((c Ctx) (tmp str) (faults (list Fault)) (n i64)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (if (null faults)
+    (pass (cat (str n) " planted faults are refused and leave nothing"))
+    (let* ((f (car faults)) (_p (plant c (fault-setup f) (fault-edits f)))
+           (r (sh/exec-in-dir (work c "fault") (run-env c tmp)
+                (list "timeout" "-k" "2" "15" (work c "fault/build/bench_w7_wasm") tmp "3") "")))
+      (and (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[FAIL] bench_w7_wasm: ")
+                     (has-text (at r 2) (fault-want f)))
+                (cat "fault wanted '" (fault-want f) "', got exit " (str (at r 0)) ": " (at r 1) (at r 2)))
+           (chk (clean-p tmp 40) (cat "fault '" (fault-want f) "' left files or processes"))
+           (or (not (has-text (fault-setup f) "detached.pid"))
+               (let ((pid (int (car (wb/tokens (read-file (work c "fault/detached.pid")) "\n")))))
+                 (chk (null (wb/proc-get pid)) "detached server child still present")))
+           (run-faults c tmp (cdr faults) (fx+ n 1))))))
+
+;; A synthetic clock advances once per read. Each arm has two reads per request plus the timed pair.
+;; The elapsed interval must include all timed requests, but none of the 256 warmup requests.
+(def- check-clock ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tmp (fresh c "clock"))
+         (clock "let ticks = 0; const performance = { now: () => ++ticks };\nasync function drive(dir) {")
+         (check (cat "    if (ticks !== 2 * (256 + 3200) + 2 || parts[0][0] !== 6401) fail('wrong timing window');\n"
+                     "    ticks = 0;\n    console.log('DONE');"))
+         (_p (plant c "" (list (cons "async function drive(dir) {" clock) (cons "    console.log('DONE');" check))))
+         (r (run-in c (work c "fault/build/bench_w7_wasm") (work c "fault") tmp nil (list tmp "3")))
+         (lines (wb/tokens (at r 2) "\n")))
+    (and (expect-report "deterministic clock" r 3 tmp)
+         (chk (and (fx= (len lines) 7) (wb/starts-with (nth 1 lines) "[run 1/3] wasm ")
+                   (wb/starts-with (nth 2 lines) "[run 1/3] json ") (wb/starts-with (nth 3 lines) "[run 2/3] json ")
+                   (wb/starts-with (nth 4 lines) "[run 2/3] wasm ") (wb/starts-with (nth 5 lines) "[run 3/3] wasm ")
+                   (wb/starts-with (nth 6 lines) "[run 3/3] json ")) (cat "arm order: " (at r 2)))
+         (pass "both arms alternate and time 3200 requests after 256 warmups"))))
+
+;; Programs that NODE_BIN must not name, and a JSON server that only SIGKILL stops, which is no error.
+(def- check-node-bin ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tmp (fresh c "node bin")) (_p (plant c "" (list (cons "process.on('SIGTERM', shutdown);" "process.on('SIGTERM', () => {});"))))
+         (run-with (lambda ((node str)) -> Out (run-in c (elf c) "/" tmp (list (cons "NODE_BIN" node)) (list tmp "3"))))
+         (none (run-with "/nonexistent/node")) (dir (run-with "/")) (other (run-with "/bin/echo")) (bad (run-with "/bin/false")))
+    (and (chk (and (fx= (at none 0) 1) (has-text (at none 2) "preflight: /nonexistent/node or build/alien")) (at none 2))
+         (chk (and (fx= (at dir 0) 1) (has-text (at dir 2) "preflight: / or build/alien")) (at dir 2))
+         (chk (and (fx= (at other 0) 1) (has-text (at other 2) "something other than its version")) (at other 2))
+         (chk (and (fx= (at bad 0) 1) (has-text (at bad 2) "preflight: exit 1 from /bin/false")) (at bad 2))
+         (chk (clean-p tmp 40) "a bad NODE_BIN left files or processes")
+         (expect-report "server that ignores SIGTERM"
+           (run-in c (work c "fault/build/bench_w7_wasm") "/" tmp nil (list tmp "3")) 3 tmp)
+         (pass "a bad NODE_BIN is refused and a server that ignores SIGTERM is killed"))))
+
+;; Run a wrapper only at preflight. Other Node invocations go straight to the real binary.
+(def- wrapped ((c Ctx) (tmp str) (commands str)) -> Out (!fs !exec)
+  (let ((wrapper (work c "node-wrapper")))
+    (write-script wrapper (cat "set -eu\nif [ \"$1\" = --version ]; then\n" commands "\nfi\nexec \"$REAL_NODE\" \"$@\""))
+    (run-in c (elf c) (ctx-home c) tmp (list (cons "NODE_BIN" wrapper) (cons "REAL_NODE" (ctx-node c))) (list tmp "3"))))
+
+;; An unwritable parent blocks only the final rmdir. Restore permissions before checking the diagnostic.
+(def- check-removal ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (if (root-p) t
+    (let* ((tmp (fresh c "no-remove")) (r (wrapped c tmp "chmod 555 \"${TMPDIR%/*}\"")))
+      (shell-ok tmp "chmod 755 .; rm -rf -- w7.*" nil)
+      (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "[run 3/3] json ")
+                (has-text (at r 2) (cat "cannot remove scratch directory " tmp "/w7.")) (clean-p tmp 0))
+           (cat "removal after a successful run: " (at r 2))))))
+
+;; A detached grandchild must not survive success. Changing jobs/ must not prevent cleanup, but replacing the
+;; whole directory must prevent deletion, even when the replacement has a jobs/ of its own.
+(def- check-teardown ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tmp (fresh c "teardown"))
+         (ok (wrapped c tmp (cat "setsid sh -ec 'sleep 300 & echo $! >\"$1\"' sh \"$0.pid\" </dev/null >/dev/null 2>&1\n"
+                                 "read -r pid <\"$0.pid\"; kill -0 \"$pid\"")))
+         (pid (int (pid-of (car (wb/tokens (read-file (work c "node-wrapper.pid")) "\n")))))
+         (failed (lambda ((r Out)) -> bool
+                   (chk (and (fx= (at r 0) 1) (equal (at r 1) "") (has-text (at r 2) "preflight: exit 5 from ")
+                             (not (has-text (at r 2) "cannot remove scratch directory"))) (at r 2)))))
+    (and (expect-report "detached child" ok 3 tmp)
+         (chk (null (wb/proc-get pid)) "detached preflight child survived success")
+         (failed (wrapped c tmp "mv \"$TMPDIR/jobs\" \"$TMPDIR/old.jobs\"; exit 5"))
+         (chk (clean-p tmp 0) "renamed jobs directory prevented cleanup")
+         (failed (wrapped c tmp "mv \"$TMPDIR\" \"$TMPDIR.old\"; mkdir -p \"$TMPDIR/jobs\"; exit 5"))
+         (shell-ok tmp "set -- w7.??????; test -d \"$1/jobs\"; test -d \"$1.old/jobs\"; rm -rf -- \"$1\" \"$1.old\"" nil)
+         (chk (clean-p tmp 0) "replaced directory left processes")
+         (check-removal c)
+         (pass "teardown sweeps detached children, checks directory identity and preserves the first error"))))
+
+;; ---- Killed runs ----
+
+;; Pid of a child from its first line, or an error. kill treats 0 and negative numbers as process groups.
+(def- pid-of ((line (? str))) -> str
+  (let ((text (or line "")))
+    (if (and (wb/decimal-p text) (fx< (bytes-find-byte text 0 46) 0) (fx< (len text) 10) (fx> (int text) 1))
+      text
+      (error (cat "not a pid: " text)))))
+
+;; Send a signal to one process.
+(def- send-signal ((sig str) (pid str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "kill -s \"$1\" \"$2\"" "_" sig pid) "") 0) 0))
+
+;; First name in dir that begins with prefix, or nil.
+(def- entry-from ((dir str) (prefix str)) -> (? str) !fs-ro (wb/find-from prefix (entries dir)))
+
+;; Wait until the run in tmp has made the file held in its private directory.
+(def- held-p ((tmp str) (tries i64)) -> bool (!fs-ro !actors)
+  (let ((dir (entry-from tmp "w7.")))
+    (cond
+      ((and (not (null dir)) (not (null (sys-lstat (cat tmp "/" dir "/held"))))) t)
+      ((fx<= tries 0) nil)
+      (t (wb/nap 20) (held-p tmp (fx- tries 1))))))
+
+;; Start the planted benchmark, wait until it is held, or for delay-ms if that is not negative, and signal the runner
+;; or its launcher, alien-run. Everything must be gone within ten seconds.
+(def- kill-run ((c Ctx) (tmp str) (label str) (launcher bool) (sig str) (delay-ms i64)) -> bool
+    (!io !fs-ro !exec !try !actors)
+  (let* ((argv (if launcher
+                 (list (src c "build/alien-run") "--lib-dir" (src c "lib") "--lib-dir" (src c "bench/web")
+                       (work c "fault/bench/web/bench_w7_wasm.aln"))
+                 (list (work c "fault/build/bench_w7_wasm"))))
+         (h (proc-spawn (append (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_PATH" (cat "TMPDIR=" tmp) (cat "NODE_BIN=" (ctx-node c))
+                                      "/bin/sh" "-c" "cd \"$0\" && echo $$ && exec \"$@\" >/dev/null 2>&1" (work c "fault"))
+                                (append argv (list tmp "3")))))
+         (pid (pid-of (proc-read-line h)))
+         (held (if (fx< delay-ms 0) (held-p tmp 3000) (wb/nap delay-ms)))
+         (busy (members (sys-readdir "/proc") tmp 0))
+         (sent (send-signal sig pid))
+         (status (proc-wait h))
+         (clean (clean-p tmp 200)))
+    (chk (and held sent clean (fx> status 128) (or (fx>= delay-ms 0) (fx>= busy 3)))
+         (cat "SIG" sig " to " (if launcher "alien-run" "the runner") " " label ": held " (if held "yes" "no") ", status "
+              (str status) ", " (str busy) " processes, " (if clean "clean" "left files or processes")))))
+
+;; Kill a run at 25 moments of its first 120 ms, when it makes its directory and starts its first children.
+(def- kill-early ((c Ctx) (tmp str) (i i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (or (fx= i 25)
+      (and (kill-run c tmp (cat "after " (str (fx* 5 i)) " ms") nil (if (fx= (fxand i 1) 0) "KILL" "TERM") (fx* 5 i))
+           (kill-early c tmp (fx+ i 1)))))
+
+;; True once no process of the run with the temporary directory tmp is left, its watchdog included.
+(def- quiet-p ((tmp str) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond
+    ((fx= (members (sys-readdir "/proc") tmp 0) 0) t)
+    ((fx<= tries 0) nil)
+    (t (wb/nap 50) (quiet-p tmp (fx- tries 1)))))
+
+;; Wait until a file exists.
+(def- file-p ((path str) (tries i64)) -> bool (!fs-ro !actors)
+  (cond ((not (null (sys-lstat path))) t) ((fx<= tries 0) nil) (t (wb/nap 20) (file-p path (fx- tries 1)))))
+
+;; Pid in a file that a wrapper wrote.
+(def- pid-in ((path str)) -> str !fs-ro (pid-of (car (wb/tokens (read-file path) " \n"))))
+
+;; Replace the scratch directory of a run by commands, which see it as $TMPDIR, and kill the runner. The watchdog must
+;; still stop the detached child of the run, but leave the replacement and all it names alone: its server.pid holds a
+;; process that does not belong to the run. want holds shell checks of what is left, with the scratch path in $1.
+(def- kill-replaced ((c Ctx) (label str) (sig str) (commands str) (want str)) -> bool
+    (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tmp (fresh c (cat "replaced " label " " sig))) (wrapper (work c "replacing-node")) (ready (cat wrapper ".ready"))
+         (_w (write-script wrapper
+               (cat "set -eu\nrm -f \"$0\".*\n"
+                    "(setsid sh -c 'echo $$ >\"$1\"; exec sleep 300' sh \"$0.child\" </dev/null >/dev/null 2>&1 &)\n"
+                    "(env -u TMPDIR -u ALIEN_WEB_BENCH_WORK setsid sh -c 'cut -d \" \" -f 1,22 /proc/$$/stat >\"$1\"; exec sleep 300'"
+                    " sh \"$0.other\" </dev/null >/dev/null 2>&1 &)\n"
+                    "while [ ! -s \"$0.child\" ] || [ ! -s \"$0.other\" ]; do sleep .01; done\n"
+                    "mv \"$TMPDIR\" \"$TMPDIR.old\"\nmkdir -p \"$TMPDIR.new/jobs\"\necho keep >\"$TMPDIR.new/jobs/sentinel\"\n"
+                    "cp \"$0.other\" \"$TMPDIR.new/server.pid\"\n" commands "\n: >\"$0.ready\"\nexec sleep 300")))
+         (_r (shell-ok (ctx-dir c) "rm -f -- \"$1\"" (list ready)))
+         (h (proc-spawn (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_PATH" (cat "TMPDIR=" tmp) (cat "NODE_BIN=" wrapper)
+                              "/bin/sh" "-c" "cd \"$0\" && echo $$ && exec \"$@\" >/dev/null 2>&1" (ctx-home c) (elf c) tmp "3")))
+         (pid (pid-of (proc-read-line h)))
+         (held (file-p ready 1000))
+         (child (if held (pid-in (cat wrapper ".child")) "none")) (other (if held (pid-in (cat wrapper ".other")) "none"))
+         (alive (and held (not (null (wb/proc-get (int child))))))
+         (sent (send-signal sig pid))
+         (status (proc-wait h))
+         (quiet (quiet-p tmp 200))
+         (spared (and held (not (null (wb/proc-get (int other))))))
+         (_k (and held (send-signal "KILL" other)))
+         (left (shell tmp (cat "set -- w7.??????\n" want "\ntest ! -e \"$1/jobs.closed\"\ntest \"$(cat \"$1/jobs/sentinel\")\" = keep\n"
+                               "test -s \"$1/server.pid\"\ntest -d \"$1.old/jobs\"") nil)))
+    (chk (and alive sent (fx> status 128) quiet (null (wb/proc-get (int child))) spared (fx= (at left 0) 0))
+         (cat "SIG" sig " after the scratch directory became a " label ": child " (if alive "started" "missing") ", status "
+              (str status) ", " (if quiet "no process left" "processes left") ", other process " (if spared "spared" "killed")
+              ", replacement " (if (fx= (at left 0) 0) "kept" "changed")))))
+
+;; A fatal signal must not make the watchdog change or remove what replaced the scratch directory.
+(def- check-replaced ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let ((both (lambda ((label str) (commands str) (want str)) -> bool
+                (and (kill-replaced c label "TERM" commands want) (kill-replaced c label "KILL" commands want)))))
+    (and (both "directory" "mv \"$TMPDIR.new\" \"$TMPDIR\"" "test -d \"$1\"; test ! -L \"$1\"")
+         (both "symlink" "ln -s \"$TMPDIR.new\" \"$TMPDIR\"" "test -L \"$1\"; test -d \"$1.new/jobs\"")
+         (pass "SIGTERM and SIGKILL after a replaced scratch directory stop the run and spare the replacement"))))
+
+;; Kill runs in a build, while each arm is connected, and in the first milliseconds.
+(def- check-kills ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (let* ((tmp (fresh c "killed"))
+         (kill-all (lambda ((stage str)) -> bool
+                     (and (kill-run c tmp stage nil "KILL" -1) (kill-run c tmp stage nil "TERM" -1)
+                          (kill-run c tmp stage nil "INT" -1) (kill-run c tmp stage t "KILL" -1)
+                          (kill-run c tmp stage t "TERM" -1))))
+         (hold (lambda ((arm str)) -> Edits
+                 (list (cons "    const latencies = "
+                             (cat "    if (arm === '" arm "') {\n      writeFileSync(`${dir}/held`, '');\n"
+                                  "      await new Promise((r) => setTimeout(r, 300000));\n    }\n    const latencies = "))))))
+    (and (progn (plant c "printf '#!/bin/sh\\n: >\"$TMPDIR/held\"\\nsleep 300 &\\nsleep 300\\n' >build/alien" nil)
+                (kill-all "in a build"))
+         (progn (plant c "" (hold "wasm")) (kill-all "in the wasm arm"))
+         (progn (plant c "" (hold "json")) (kill-all "in the json arm"))
+         (kill-early c tmp 0)
+         (pass "SIGKILL, SIGTERM and SIGINT to the runner or alien-run leave no process and no file"))))
+
+;; ---- Entry point ----
+
+;; Run everything in the work directory.
+(def- suite ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try !actors)
+  (and (make-home c)
+       (check-builds c)
+       (check-refusals)
+       (if (equal (ctx-node c) "")
+         (skip "JavaScript comparison, live runs, faults and kills: node not found")
+         (and (check-oracle c)
+              (check-script c)
+              (check-usage c (bad-lines c))
+              (check-live c)
+              (check-paths c)
+              (check-tmp c)
+              (plant c "cp build/kit/wrong build/kit/server" nil)
+              (wrong-runs c (fresh c "wrong-runs") 20)
+              (run-faults c (fresh c "faults") (append (kit-faults) (append (script-faults) (file-faults))) 0)
+              (check-clock c)
+              (check-node-bin c)
+              (check-teardown c)
+              (check-replaced c)
+              (check-kills c)))))
+
+;; Nearest checkout at or above dir, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond
+    ((sh/file-p (sh/path-join dir "tests/web/bench_w7_wasm_test.aln")) dir)
+    ((equal (sh/dirname dir) dir) nil)
+    (t (climb (sh/dirname dir)))))
+
+;; Exit status 0 when every check passes. Without Node.js only the compiled code is tested.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((root (or (climb (sh/dirname (or (sh/getenv "ALIEN_SCRIPT_PATH") "/"))) (climb (or (sh/cwd) "/"))))
+        (node (wb/env-or "NODE_BIN" (if (sh/exec-p "/usr/bin/node") "/usr/bin/node" (or (sh/which "node") "")))))
+    (cond
+      ((null root) (progn (print-err "[FAIL] bench_w7_wasm_test: run from the Alien checkout") 1))
+      (t
+       (let ((ok (sh/with-temp-dir "bench-w7-test"
+                   (lambda ((tmp str)) -> bool
+                     (let ((dir (or (sh/realpath-existing tmp) tmp)))
+                       (suite (make-ctx root node dir (cat dir "/it's a checkout"))))))))
+         (if ok (progn (print "PASS bench_w7_wasm_test") 0) 1))))))
