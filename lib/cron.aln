@@ -1142,40 +1142,44 @@
     (if (fx= start-len 0) (strbuf-clear! out)
       (let ((snap (strbuf-to-str out)))
         (strbuf-push-slice! (strbuf-new (fx+ start-len 16)) snap 0 start-len))))
-  ;; 4-register SWAR 2-lane u64 emitter for constant-stride arithmetic timestamp runs (8 u32s/iter, zero spills!).
+  ;; Inline 4-word and 8-word u64 strbuf push chains (identical machine code, compact source).
+  (defmacro push-u64-4! (o a b c d)
+    `(strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! ,o ,a) ,b) ,c) ,d))
+  (defmacro push-u64-8! (o a b c d e f g h)
+    `(push-u64-4! (push-u64-4! ,o ,a ,b ,c ,d) ,e ,f ,g ,h))
+  ;; 4-register SWAR 2-lane u64 emitter for constant-stride arithmetic timestamp runs (16/4/2 u32s/iter, zero spills!).
   (def- emit-const-stride! ((out !strbuf) (t0 i64) (step i64) (left i64)) -> !strbuf
     (cond
-      ((fx>= left 8)
-       (let* ((p0 (u64-or t0 (u64-shl (fx+ t0 step) 32)))
-              (s2 (fxshl step 1)) (dp (u64-or s2 (u64-shl s2 32)))
-              (p1 (u64+ p0 dp)) (p2 (u64+ p1 dp)) (p3 (u64+ p2 dp))
-              ((o4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! out p0) p1) p2) p3)))
-         (emit-const-stride! o4 (fx+ t0 (fxshl step 3)) step (fx- left 8))))
+      ((fx>= left 16)
+       (let* ((p0 (u64-or t0 (u64-shl (fx+ t0 step) 32))) (s2 (fxshl step 1)) (dp (u64-or s2 (u64-shl s2 32)))
+              (p1 (u64+ p0 dp)) (p2 (u64+ p1 dp)) (p3 (u64+ p2 dp)) (p4 (u64+ p3 dp)) (p5 (u64+ p4 dp)) (p6 (u64+ p5 dp)))
+         (emit-const-stride! (push-u64-8! out p0 p1 p2 p3 p4 p5 p6 (u64+ p6 dp)) (fx+ t0 (fxshl step 4)) step (fx- left 16))))
+      ((fx>= left 4)
+       (let* ((p0 (u64-or t0 (u64-shl (fx+ t0 step) 32))) (s2 (fxshl step 1)))
+         (emit-const-stride! (strbuf-push-u64! (strbuf-push-u64! out p0) (u64+ p0 (u64-or s2 (u64-shl s2 32))))
+                             (fx+ t0 (fxshl step 2)) step (fx- left 4))))
       ((fx>= left 2)
-       (emit-const-stride! (strbuf-push-u64! out (u64-or t0 (u64-shl (fx+ t0 step) 32)))
-                           (fx+ t0 (fxshl step 1)) step (fx- left 2)))
+       (emit-const-stride! (strbuf-push-u64! out (u64-or t0 (u64-shl (fx+ t0 step) 32))) (fx+ t0 (fxshl step 1)) step (fx- left 2)))
       ((fx= left 1) (strbuf-push-u32! out t0))
       (t out)))
   ;; Multi-day constant-stride emitter for single-weekday (bstep=604800) schedules with uniform within-day step.
   (def- emit-day-stride-loop! ((out !strbuf) (base i64) (s0 i64) (step i64) (dcnt i64) (left i64)) -> !strbuf
     (if (fx<= left 0) out
-      (let* ((cnt (if (fx< dcnt left) dcnt left))
-             ((o1 !strbuf) (emit-const-stride! out (fx+ base s0) step cnt)))
+      (let* ((cnt (if (fx< dcnt left) dcnt left)) ((o1 !strbuf) (emit-const-stride! out (fx+ base s0) step cnt)))
         (emit-day-stride-loop! o1 (fx+ base 604800) s0 step dcnt (fx- left cnt)))))
-  ;; 6-register zero-vec emitter for 4-offset constant-stride batches using pre-packed 49-bit d01/d23 (zero unpack, zero spills!).
+  ;; 6-register zero-vec emitter for 4-offset constant-stride batches using pre-packed 49-bit d01/d23 (16 u32s/iter!).
   (def- weekly-emit-v4-stride! ((out !strbuf) (d01 i64) (d23 i64) (base i64) (bstep i64) (left i64)) -> !strbuf
     (cond
-      ((fx>= left 8)
+      ((fx>= left 16)
        (let* ((b2 (u64-or base (u64-shl base 32))) (dp (u64-or bstep (u64-shl bstep 32)))
-              (p01 (u64+ b2 d01)) (p23 (u64+ b2 d23)) (a1 (u64+ p01 dp)) (b1 (u64+ p23 dp))
-              ((o4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! out p01) p23) a1) b1)))
-         (weekly-emit-v4-stride! o4 d01 d23 (fx+ base (fxshl bstep 1)) bstep (fx- left 8))))
+              (p0 (u64+ b2 d01)) (q0 (u64+ b2 d23)) (p1 (u64+ p0 dp)) (q1 (u64+ q0 dp))
+              (p2 (u64+ p1 dp)) (q2 (u64+ q1 dp)) (p3 (u64+ p2 dp)) (q3 (u64+ q2 dp)))
+         (weekly-emit-v4-stride! (push-u64-8! out p0 q0 p1 q1 p2 q2 p3 q3) d01 d23 (fx+ base (fxshl bstep 2)) bstep (fx- left 16))))
       ((fx>= left 4)
        (let ((b2 (u64-or base (u64-shl base 32))))
          (weekly-emit-v4-stride! (strbuf-push-u64! (strbuf-push-u64! out (u64+ b2 d01)) (u64+ b2 d23))
                                  d01 d23 (fx+ base bstep) bstep (fx- left 4))))
-      ((fx= left 3)
-       (strbuf-push-u32! (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) d01)) (fx+ base (fxand d23 4294967295))))
+      ((fx= left 3) (strbuf-push-u32! (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) d01)) (fx+ base (fxand d23 4294967295))))
       ((fx= left 2) (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) d01)))
       ((fx= left 1) (strbuf-push-u32! out (fx+ base (fxand d01 4294967295))))
       (t out)))
@@ -1198,35 +1202,45 @@
     (if (fx>= j np) vp
       (let ((k (fxshl j 1)))
         (pack-daily-pairs v (fx+ j 1) np (i64-vec-set vp j (fxor (i32-vec-ref v k) (fxshl (i32-vec-ref v (fx+ k 1)) 32)))))))
-  ;; Inline 4-pair / 2-pair (32B / 16B) zero-spill SWAR emitter for vp[j..np) (1 load + 1 add per 2 timestamps).
-  (def- weekly-day-pairs! ((out !strbuf) (vp i64-vec) (base i64) (j i64) (np i64)) -> !strbuf
-    (let ((b2 (u64-or base (u64-shl base 32))))
+  ;; Inline end-of-day weekday advance for weekly-emit-pairs-lp! (zero duplicate code, O(1) constant-step for daily/single-weekday).
+  (defmacro cron-next-day! (out vp wwd base rem)
+    `(if (fx<= ,rem 0) ,out
+       (let* ((cd--w (fxshr ,wwd 15)) (cd--wd (fxand ,wwd 7))
+              (cd--st (cond ((fx= cd--w 127) 1) ((fx= (fxand cd--w (fx- cd--w 1)) 0) 7) (t (next-wday-step cd--w cd--wd))))
+              (cd--nw (if (fx= cd--st 7) cd--wd (let ((cd--t (fx+ cd--wd cd--st))) (if (fx>= cd--t 7) (fx- cd--t 7) cd--t)))))
+         (weekly-emit-pairs-lp! ,out ,vp (fxor (fxand ,wwd -8) cd--nw) (fx+ ,base (fx* cd--st 86400)) 0 ,rem))))
+  ;; Fused single-frame multi-day SWAR pair emitter (zero per-day call/wr_slow/loop-ver; 2-day burst for np=3/4 constant-stride!).
+  (def- weekly-emit-pairs-lp! ((out !strbuf) (vp i64-vec) (wwd i64) (base i64) (j i64) (left i64)) -> !strbuf
+    (let ((np (fxand (fxshr wwd 3) 4095)))
       (cond
-        ((fx<= (fx+ j 4) np)
-         (let* ((p0 (u64+ b2 (i64-vec-ref vp j))) (p1 (u64+ b2 (i64-vec-ref vp (fx+ j 1))))
-                (p2 (u64+ b2 (i64-vec-ref vp (fx+ j 2)))) (p3 (u64+ b2 (i64-vec-ref vp (fx+ j 3))))
-                ((o4 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! out p0) p1) p2) p3)))
-           (weekly-day-pairs! o4 vp base (fx+ j 4) np)))
-        ((fx<= (fx+ j 2) np)
-         (let ((p0 (u64+ b2 (i64-vec-ref vp j))) (p1 (u64+ b2 (i64-vec-ref vp (fx+ j 1)))))
-           (weekly-day-pairs! (strbuf-push-u64! (strbuf-push-u64! out p0) p1) vp base (fx+ j 2) np)))
-        ((fx< j np) (strbuf-push-u64! out (u64+ b2 (i64-vec-ref vp j))))
-        (t out))))
-  ;; Full-day outer emitter using pre-packed offset pairs vp (zero 2x i32-vec-ref, zero per-pair shift/OR, coalesced 32B bursts!).
-  (def- weekly-emit-pairs! ((out !strbuf) (vp i64-vec) (wwd i64) (base i64) (left i64)) -> !strbuf
-    (if (fx<= left 0) out
-      (let* ((np (fxand (fxshr wwd 3) 4095)) (vlen (fxshl np 1))
-             (cnt (if (fx< vlen left) vlen left))
-             (fp (fxshr cnt 1))
-             ((o1 !strbuf) (if (fx> fp 0) (weekly-day-pairs! out vp base 0 fp) out))
-             ((o2 !strbuf) (if (fx= (fxand cnt 1) 1)
-                             (strbuf-push-u32! o1 (fx+ base (fxand (i64-vec-ref vp fp) 4294967295))) o1))
-             (rem (fx- left cnt)))
-        (if (fx<= rem 0) o2
-          (let* ((w (fxshr wwd 15)) (wd (fxand wwd 7))
-                 (step (if (fx= w 127) 1 (next-wday-step w wd)))
-                 (nwd (let ((t0 (fx+ wd step))) (if (fx>= t0 7) (fx- t0 7) t0))))
-            (weekly-emit-pairs! o2 vp (fxor (fxand wwd -8) nwd) (fx+ base (fx* step 86400)) rem))))))
+        ((fx<= left 0) out)
+        ((and (fx= j 0) (fx= np 3) (fx>= left 6))
+         (let* ((b2 (u64-or base (u64-shl base 32))) (w (fxshr wwd 15))
+                (p0 (u64+ b2 (i64-vec-ref vp 0))) (p1 (u64+ b2 (i64-vec-ref vp 1))) (p2 (u64+ b2 (i64-vec-ref vp 2))))
+           (if (and (fx>= left 12) (or (fx= w 127) (fx= (fxand w (fx- w 1)) 0)))
+             (let* ((bs (if (fx= w 127) 86400 604800)) (dp (u64-or bs (u64-shl bs 32)))
+                    ((o6 !strbuf) (strbuf-push-u64! (strbuf-push-u64! (push-u64-4! out p0 p1 p2 (u64+ p0 dp)) (u64+ p1 dp)) (u64+ p2 dp))))
+               (weekly-emit-pairs-lp! o6 vp wwd (fx+ base (fxshl bs 1)) 0 (fx- left 12)))
+             (cron-next-day! (strbuf-push-u64! (strbuf-push-u64! (strbuf-push-u64! out p0) p1) p2) vp wwd base (fx- left 6)))))
+        ((and (fx<= (fx+ j 4) np) (fx>= left 8))
+         (let* ((b2 (u64-or base (u64-shl base 32))) (w (fxshr wwd 15))
+                (p0 (u64+ b2 (i64-vec-ref vp j))) (p1 (u64+ b2 (i64-vec-ref vp (fx+ j 1))))
+                (p2 (u64+ b2 (i64-vec-ref vp (fx+ j 2)))) (p3 (u64+ b2 (i64-vec-ref vp (fx+ j 3)))))
+           (if (and (fx= j 0) (fx= np 4) (fx>= left 16) (or (fx= w 127) (fx= (fxand w (fx- w 1)) 0)))
+             (let* ((bs (if (fx= w 127) 86400 604800)) (dp (u64-or bs (u64-shl bs 32))))
+               (weekly-emit-pairs-lp! (push-u64-8! out p0 p1 p2 p3 (u64+ p0 dp) (u64+ p1 dp) (u64+ p2 dp) (u64+ p3 dp))
+                                      vp wwd (fx+ base (fxshl bs 1)) 0 (fx- left 16)))
+             (let (((o4 !strbuf) (push-u64-4! out p0 p1 p2 p3)))
+               (if (fx< (fx+ j 4) np) (weekly-emit-pairs-lp! o4 vp wwd base (fx+ j 4) (fx- left 8))
+                 (cron-next-day! o4 vp wwd base (fx- left 8)))))))
+        ((and (fx<= (fx+ j 2) np) (fx>= left 4))
+         (let* ((b2 (u64-or base (u64-shl base 32)))
+                ((o2 !strbuf) (strbuf-push-u64! (strbuf-push-u64! out (u64+ b2 (i64-vec-ref vp j))) (u64+ b2 (i64-vec-ref vp (fx+ j 1))))))
+           (if (fx< (fx+ j 2) np) (weekly-emit-pairs-lp! o2 vp wwd base (fx+ j 2) (fx- left 4)) (cron-next-day! o2 vp wwd base (fx- left 4)))))
+        ((and (fx< j np) (fx>= left 2))
+         (let (((o1 !strbuf) (strbuf-push-u64! out (u64+ (u64-or base (u64-shl base 32)) (i64-vec-ref vp j)))))
+           (if (fx< (fx+ j 1) np) (weekly-emit-pairs-lp! o1 vp wwd base (fx+ j 1) (fx- left 2)) (cron-next-day! o1 vp wwd base (fx- left 2)))))
+        (t (strbuf-push-u32! out (fx+ base (fxand (i64-vec-ref vp j) 4294967295)))))))
   ;; Compact 2x-unrolled inner day-slice emitter over v[i..lim) (used for partial first day & odd-vlen schedules).
   (def- weekly-day-u32! ((out !strbuf) (v i32-vec) (base i64) (i i64) (lim i64)) -> !strbuf
     (cond
@@ -1313,8 +1327,8 @@
                             (let* ((np (fxshr vlen 1)) (vp (pack-daily-pairs v 0 np (i64-vec-make np 0)))
                                    (step (if (fx= w 127) 1 (next-wday-step w wd0)))
                                    (nwd (let ((t0 (fx+ wd0 step))) (if (fx>= t0 7) (fx- t0 7) t0))))
-                              (weekly-emit-pairs! o1 vp (fxor (fxshl w 15) (fxor (fxshl np 3) nwd))
-                                                  (fx+ base0 (fx* step 86400)) rem)))))
+                              (weekly-emit-pairs-lp! o1 vp (fxor (fxshl w 15) (fxor (fxshl np 3) nwd))
+                                                     (fx+ base0 (fx* step 86400)) 0 rem)))))
                        (t (weekly-emit-u32-fast! out v (fxor (fxshl w 16) (fxor (fxshl vlen 3) wd0)) base0 istart k)))))))
             (match (collect r (fx+ s 1) (cron-max-time) k nil 0 (list-budget) nil "cron")
               ((res/Err _) out) ((res/Ok xs) (push-list-u32! out xs start-len))))))))
@@ -1925,25 +1939,18 @@
                  (if (fx= l -2) (res/Err "rrule: COUNT expansion exceeded the search budget") (res/Ok (sched-with-last r l))))))))
   ;; Frequency name of a rule.
   (def (rrule-freq a) ((x a)) -> (res/Result str str)
-    (if (rrule? x)
-      (res/Ok (case (sched-freq (cast x)) (0 "YEARLY") (1 "MONTHLY") (2 "WEEKLY") (3 "DAILY") (4 "HOURLY") (5 "MINUTELY") (else "SECONDLY")))
-      (res/Err "rrule: not an RRule")))
+    (if (rrule? x) (res/Ok (case (sched-freq (cast x)) (0 "YEARLY") (1 "MONTHLY") (2 "WEEKLY") (3 "DAILY") (4 "HOURLY") (5 "MINUTELY") (else "SECONDLY"))) (res/Err "rrule: not an RRule")))
   ;; INTERVAL of a rule.
-  (def (rrule-interval a) ((x a)) -> (res/Result i64 str)
-    (if (rrule? x) (res/Ok (sched-ivl (cast x))) (res/Err "rrule: not an RRule")))
+  (def (rrule-interval a) ((x a)) -> (res/Result i64 str) (if (rrule? x) (res/Ok (sched-ivl (cast x))) (res/Err "rrule: not an RRule")))
   ;; COUNT of a rule, 0 when absent.
-  (def (rrule-count a) ((x a)) -> (res/Result i64 str)
-    (if (rrule? x) (res/Ok (sched-cnt (cast x))) (res/Err "rrule: not an RRule")))
+  (def (rrule-count a) ((x a)) -> (res/Result i64 str) (if (rrule? x) (res/Ok (sched-cnt (cast x))) (res/Err "rrule: not an RRule")))
   ;; UNTIL of a rule in Unix seconds, -1 when absent.
-  (def (rrule-until a) ((x a)) -> (res/Result i64 str)
-    (if (rrule? x) (res/Ok (sched-unt (cast x))) (res/Err "rrule: not an RRule")))
+  (def (rrule-until a) ((x a)) -> (res/Result i64 str) (if (rrule? x) (res/Ok (sched-unt (cast x))) (res/Err "rrule: not an RRule")))
   ;; DTSTART of a rule in Unix seconds.
-  (def (rrule-dtstart a) ((x a)) -> (res/Result i64 str)
-    (if (rrule? x) (res/Ok (sched-dts (cast x))) (res/Err "rrule: not an RRule")))
+  (def (rrule-dtstart a) ((x a)) -> (res/Result i64 str) (if (rrule? x) (res/Ok (sched-dts (cast x))) (res/Err "rrule: not an RRule")))
   ;; WKST of a rule as a two-letter day name.
   (def (rrule-wkst a) ((x a)) -> (res/Result str str)
-    (if (rrule? x) (let ((w (sched-wkst (cast x)))) (res/Ok (sub "SUMOTUWETHFRSA" (fx* w 2) (fx+ (fx* w 2) 2))))
-      (res/Err "rrule: not an RRule")))
+    (if (rrule? x) (let ((w (sched-wkst (cast x)))) (res/Ok (sub "SUMOTUWETHFRSA" (fx* w 2) (fx+ (fx* w 2) 2)))) (res/Err "rrule: not an RRule")))
   ;; True when t is an occurrence of the rule (a bounded test of t or of t's BYSETPOS period).
   (def (rrule-matches? a b) ((x a) (t0 b)) -> (res/Result bool str)
     (let ((c (tval t0)))
