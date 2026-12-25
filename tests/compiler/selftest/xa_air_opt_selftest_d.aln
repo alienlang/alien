@@ -1730,7 +1730,7 @@
                               (append (xa-air-opt-w4p3-a64-budget-selftest)
                                 (append (xa-air-opt-w9-cwclo-funcall-selftest)
                                   (append (xa-air-opt-w8-r2j-cfg-parity-selftest)
-                                    (xa-air-opt-w4n-bitop-selftest)))))))))))))))))))
+                                    (append (xa-air-opt-w4n-bitop-selftest) (xa-air-opt-w4qc-late-range-selftest))))))))))))))))))))
 
 ;; Determinism self-check entry: compare sequential vs forced-parallel AIR-H, fused H->L, and AIR-L passes.
 (def xa-air-opt-par-det-check-str (src)
@@ -12081,3 +12081,241 @@
         (append (xa-air-opt-w4n-cn1-checks xa-air-opt-bitop-fold-fn "w4n-bitop")
           (append (xa-air-opt-w4n-cn1-checks xa-air-opt-r2-and-zext-fn "w4n-andz")
             (append (xa-air-opt-w4n-bitop-st-d) (xa-air-opt-w4n-bitop-st-e))))))))
+
+;; Append to `acc` a chain of blocks `z<i> .. z<n>` before the block `e0`, so that a function has a chosen number of blocks.
+(def- xa-air-w4qc-pad ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) (cat acc "(block z" (str i) " () (jump e0)) ")
+    (xa-air-w4qc-pad (fx+ i 1) n (cat acc "(block z" (str i) " () (jump z" (str (fx+ i 1)) ")) "))))
+
+;; Parse a function of `y` with the attributes `at` and `pad` spare blocks which defines `x` by `def` and runs `body` from `e0`, after
+;; the edits `subs` of its whole text.
+(def- xa-air-w4qc-fn ((at str) (def str) (body str) (pad i64) subs)
+  (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-air-r3w64-subs
+    (cat "(air-module w4qc (func f ((y i64)) -> (i64) (attrs (effects read trap) " at ") (block e ((y i64)) " def " (jump z0)) "
+      (xa-air-w4qc-pad 0 pad "") body "))") subs))))))
+
+;; Return a range check of `x` against `lo` and `hi` from block `b`: 10 if it passes, else 20 through a cold `ptw_*` block, to `to`.
+(def- xa-air-w4qc-chk ((b str) (lo str) (hi str) (to str)) -> str
+  (cat "(block " b " () (= (" b "g b1) (l.ge x (i " lo "))) (br " b "g " b "m ptw_" b ")) "
+    "(block " b "m () (= (" b "l b1) (l.le x (i " hi "))) (br " b "l " b "k ptw_" b ")) "
+    "(block " b "k () (= (" b "t i32) (l.trunc (type i32) x)) (= (" b "s i64) (l.sext (type i64) " b "t)) (jump " to " (i 10) " b "s)) "
+    "(block ptw_" b " () (attrs cold) (jump " to " (i 20) (i 0))) "))
+
+;; Return two checks of `x`, the second one behind the join of the first with its cold arm, which return 100 * first + second + `x`.
+(def- xa-air-w4qc-two ((lo str) (hi str)) -> str
+  (cat (xa-air-w4qc-chk "e0" lo hi "j") "(block j ((p i64) (v i64)) (= (q i64) (l.mul p (i 100))) (jump h0)) "
+    (xa-air-w4qc-chk "h0" lo hi "o") "(block o ((r i64) (w i64)) (= (a i64) (l.add q r)) (= (b i64) (l.add a w)) (ret b))"))
+
+;; Return the value of the operand `o`, a signed 64-bit integer.
+(def- xa-air-w4qc-val (o env) (if (eq (xa-air-v-op-tag o) 'var) (get env (xa-air-v-op-arg1 o)) (xa-air-v-op-arg1 o)))
+
+;; Return `n` wrapped to a signed integer of the modulus `m`.
+(def- xa-air-w4qc-wrap (n m) (- (mod (+ n (/ m 2)) m) (/ m 2)))
+
+;; Return 1 when `a` and `b` as unsigned 64-bit integers satisfy the opcode `op`, `l.ult`, `l.uge` or `l.ule`, else 0.
+(def- xa-air-w4qc-ucmp ((op str) a b)
+  (let ((x (mod a 18446744073709551616)) (y (mod b 18446744073709551616)))
+    (if (cond ((equal op "l.ult") (< x y)) ((equal op "l.uge") (>= x y)) (t (<= x y))) 1 0)))
+
+;; Wrap integer `v` to the destination type `ty` of an ALU instruction (`i8`/`i16`/`i32` unsigned low bits, `i64` signed).
+(def- xa-air-w4qc-alu-wrap (v (ty str))
+  (cond ((equal ty "i8") (mod v 256)) ((equal ty "i16") (mod v 65536)) ((equal ty "i32") (mod v 4294967296))
+        (t (xa-air-w4qc-wrap v 18446744073709551616))))
+
+;; Evaluate the instructions `i..n` of `iv` on signed 64-bit integers into `env`. A truncation wraps to `i16` or `i32`, a load yields
+;; its `mem`, `l.add`/`l.sub` wrap to their destination width, and any other opcode nil.
+(def- xa-air-w4qc-ev-is ((iv vec) (i i64) (n i64) env)
+  (if (fx>= i n) env
+    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins)) (cv (or (equal op "l.trunc") (equal op "l.sext")))
+           (ds (xa-air-inst-dsts ins)) (dty (if (pairp ds) (str (xa-air-v-param-type (car ds))) "i64"))
+           (a (xa-air-w4qc-val (nth (if cv 1 0) as) env)) (b (if cv nil (xa-air-w4qc-val (nth 1 as) env)))
+           (r (cond ((equal op "l.ge") (if (>= a b) 1 0)) ((equal op "l.le") (if (<= a b) 1 0)) ((equal op "l.eq") (if (= a b) 1 0))
+                    ((equal op "l.lt") (if (< a b) 1 0)) ((equal op "l.gt") (if (> a b) 1 0))
+                    ((or (equal op "l.ult") (equal op "l.uge") (equal op "l.ule")) (xa-air-w4qc-ucmp op a b)) ((equal op "l.load") (get env "mem"))
+                    ((equal op "l.trunc") (xa-air-w4qc-wrap a (if (equal (str (xa-air-v-op-arg1 (car as))) "i16") 65536 4294967296))) ((equal op "l.sext") a) ((equal op "l.and") (mod a (+ b 1)))
+                    ((equal op "l.add") (xa-air-w4qc-alu-wrap (+ a b) dty)) ((equal op "l.sub") (xa-air-w4qc-alu-wrap (- a b) dty))
+                    ((equal op "l.mul") (xa-air-w4qc-wrap (* a b) 18446744073709551616)) (t nil))))
+      (xa-air-w4qc-ev-is iv (fx+ i 1) n (put env (xa-air-sroa-dst1 ins) r)))))
+
+;; Bind the block parameters `ps` to the values of `as` under `env` in `acc`.
+(def- xa-air-w4qc-bind (ps as env acc)
+  (if (null ps) acc (xa-air-w4qc-bind (cdr ps) (cdr as) env (put acc (car (car ps)) (xa-air-w4qc-val (car as) env)))))
+
+;; Run `fn` from its block `b` with `env` and return its result, or nil after `fuel` blocks.
+(def- xa-air-w4qc-ev (fn (b i64) env (fuel i64))
+  (let* ((bs (xa-air-fn-blocks fn)) (iv (xa-air-blk-insts (vec-ref bs b))) (e1 (xa-air-w4qc-ev-is iv 0 (vec-len iv) env)) (tm (xa-air-blk-term (vec-ref bs b)))
+         (op (str (xa-air-term-op tm))) (as (xa-air-term-args tm)) (to (cond ((equal op "jump") (car as)) ((equal op "br") (if (= (xa-air-w4qc-val (car as) e1) 0) (nth 2 as) (nth 1 as))) (t nil))))
+    (cond ((equal op "ret") (xa-air-w4qc-val (car as) e1)) ((or (null to) (fx<= fuel 0)) nil)
+          (t (let ((ti (get (xa-air-fn-blkidx fn) (xa-air-v-op-arg1 to))))
+               (xa-air-w4qc-ev fn ti (xa-air-w4qc-bind (xa-air-blk-params (vec-ref bs ti)) (xa-air-v-op-arg2 to) e1 e1) (fx- fuel 1)))))))
+
+;; True when `f0` and `f1` return the same for every `y` of `ys`: 1010 + y in the range of `i32`, else 2020.
+(def- xa-air-w4qc-same-p (f0 f1 ys) -> bool
+  (or (null ys)
+      (let* ((y (car ys)) (env (put (map) "y" y)) (w (if (and (>= y -2147483648) (<= y 2147483647)) (+ 1010 y) 2020)))
+        (and (equal (xa-air-w4qc-ev f0 0 env 99) w) (equal (xa-air-w4qc-ev f1 0 env 99) w) (xa-air-w4qc-same-p f0 f1 (cdr ys))))))
+
+;; Return the number of occurrences of `x` in `s` from `i` on, plus `n`.
+(def- xa-air-w4qc-cnt ((s str) (x str) (i i64) (n i64)) -> i64
+  (let ((j (string-find s x i))) (if (fx< j 0) n (xa-air-w4qc-cnt s x (fx+ j 1) (fx+ n 1)))))
+
+;; Return `(pairs fused)` after the final `-O2` polish of `f0`: its `l.ge` tests and its fused checks, or nil if it does not verify.
+(def- xa-air-w4qc-counts (f0)
+  (let* ((f1 (xa-air-opt-o2-final-polish-fn f0)) (s (xa-air-print-fn f1)) (ok (lambda (f) (car (xa-air-verify-mod (xa-air-mk-mod "w4qc" nil (list f) nil))))))
+    (if (and (funcall ok f0) (funcall ok f1)) (list (xa-air-w4qc-cnt s "(l.ge " 0 0) (xa-air-w4qc-cnt s "= (_r5rc_" 0 0)) nil)))
+
+;; Return the function with one single range check of `x`, defined by `def`, whose text is edited by `subs`. It returns 10 + `x` or 20.
+(def- xa-air-w4qc-one ((at str) (def str) subs)
+  (xa-air-w4qc-fn at def (cat (xa-air-w4qc-chk "e0" "-2147483648" "2147483647" "o") "(block o ((r i64) (w i64)) (= (a i64) (l.add r w)) (ret a))") 0 subs))
+
+;; Compare the counts for the function with one check whose text is edited by `subs`, with the attributes `at`, with `want`.
+(def- xa-air-w4qc-one-p ((at str) subs want) -> bool (equal (xa-air-w4qc-counts (xa-air-w4qc-one at "(= (x i64) (l.add y (i 0)))" subs)) want))
+
+;; Values around each end of i32 and at the ends of the ranges of 32, 33 and 64 bits.
+(def- xa-air-w4qc-ys ()
+  (list -2147483649 -2147483648 -2147483647 -1 0 1 2147483646 2147483647 2147483648 4294967295 4294967296 -4294967296 6442450943 -9223372036854775808 9223372036854775807))
+
+;; True when `f0` and `f1` return the same integer for every `y` of `ys`.
+(def- xa-air-w4qc-eq-p (f0 f1 ys) -> bool
+  (or (null ys)
+      (let* ((env (put (map) "y" (car ys))) (v (xa-air-w4qc-ev f0 0 env 99)))
+        (and (not (null v)) (equal v (xa-air-w4qc-ev f1 0 env 99)) (xa-air-w4qc-eq-p f0 f1 (cdr ys))))))
+
+;; True when the polish of a check of another form, made by `subs`, fuses nothing, keeps the text `keep` and returns the same.
+(def- xa-air-w4qc-other-p ((def str) subs (keep str)) -> bool
+  (let* ((f0 (xa-air-w4qc-one "loop-opt" def subs)) (c (xa-air-w4qc-counts f0)) (f1 (xa-air-opt-o2-final-polish-fn f0)))
+    (and (pairp c) (fx= (nth 1 c) 0) (fx>= (string-find (xa-air-print-fn f1) keep 0) 0) (xa-air-w4qc-eq-p f0 f1 (xa-air-w4qc-ys)))))
+
+;; Return `(pairs fused result)` for a check of the word `mem` loaded from `y`, of the type `ty`, at the offset `off`.
+(def- xa-air-w4qc-load ((ty str) (off str) mem)
+  (let ((f0 (xa-air-w4qc-one "loop-opt" (cat "(= (x i64) (l.load (type i64) y (i " off ")))") (list (cons "((y i64))" (cat "((y " ty "))"))))))
+    (append (xa-air-w4qc-counts f0) (list (xa-air-w4qc-ev (xa-air-opt-o2-final-polish-fn f0) 0 (put (put (map) "y" 0) "mem" mem) 99)))))
+
+;; Return `(pairs fused kept)` for a function with one check of `y`, and before it the compare `cmp` of `m` in 0..255, which always
+;; holds, with the attribute `at`. The last item tells whether that compare is still there.
+(def- xa-air-w4qc-mix ((cmp str) (at str))
+  (let ((f0 (xa-air-w4qc-one "loop-opt"
+              (cat "(= (x i64) (l.add y (i 0))) (= (m i64) (l.and y (i 255))) (= (mt i32) (l.trunc (type i32) m)) (= (ms i64) (l.sext (type i64) mt)) (= (vc b1) " cmp at ") (= (vz i64) (l.zext (type i64) vc))")
+              '(("(l.add r w)" . "(l.add r vz)")))))
+    (append (xa-air-w4qc-counts f0) (list (fx>= (string-find (xa-air-print-fn (xa-air-opt-o2-final-polish-fn f0)) (cat cmp at) 0) 0)))))
+
+;; Provable compares beside a check which fuses: only pure ones may be dropped, whichever form they have.
+(def- xa-air-w4qc-mix-st ((ats (list str)) acc)
+  (let ((ge "(l.ge m (i -2147483648))") (le "(l.le m (i 2147483647))") (eq-s "(l.eq ms m)"))
+    (if (null ats)
+      (append (list (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix ge "") '(0 1 nil)) "w4qc-mix-pure-ge") (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix le "") '(0 1 nil)) "w4qc-mix-pure-le")
+                    (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix eq-s "") '(0 1 nil)) "w4qc-mix-pure-eq")) acc)
+      (let ((a (cat " " (car ats))))
+        (xa-air-w4qc-mix-st (cdr ats)
+          (append (list (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix ge a) '(1 1 t)) (cat "w4qc-mix-ge" a)) (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix le a) '(0 1 t)) (cat "w4qc-mix-le" a))
+                        (xa-air-opt-licm-st-check (equal (xa-air-w4qc-mix eq-s a) '(0 1 t)) (cat "w4qc-mix-eq" a))) acc))))))
+
+;; Return `(pairs fused)` after the early pass `r5` of a loop with one range check, for a function with the attributes `at`. At each level
+;; with loop passes this pass fuses, also where the late fusion is off, since the fused check is smaller.
+(def- xa-air-w4qc-early ((at str))
+  (let* ((f0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+               (cat "(air-module w4qc (func f ((y i64) (n i64)) -> (i64) (attrs (effects read trap div) " at ") (block e ((y i64) (n i64)) (jump h (i 0) y)) "
+                 "(block h ((i i64) (x i64)) (attrs loop-header) (= (g b1) (l.ge x (i -2147483648))) (br g m bad)) "
+                 "(block m () (= (l b1) (l.le x (i 2147483647))) (br l k bad)) "
+                 "(block k () (= (w i32) (l.trunc (type i32) x)) (= (s i64) (l.sext (type i64) w)) (= (x1 i64) (l.mul s (i 3))) (= (i1 i64) (l.add i (i 1))) (= (c b1) (l.lt i1 n)) (br c (h i1 x1) (d s))) "
+                 "(block d ((r i64)) (ret r)) (block bad () (ret (i -1)))))"))))))
+         (f1 (xa-air-opt-r5-post-fn f0)) (s (xa-air-print-fn f1)))
+    (if (car (xa-air-verify-mod (xa-air-mk-mod "w4qc" nil (list f1) nil))) (list (xa-air-w4qc-cnt s "(l.ge x (i -2147483648))" 0 0) (xa-air-w4qc-cnt s "= (_r5rc_" 0 0)) nil)))
+
+;; Append to `acc` definitions of `_r5rt_<i>`, `_r5rs_<i>` and `_r5rc_<i>` in turn, one for each `i` up to `n`, each of which adds 1 to
+;; the last one.
+(def- xa-air-w4qc-names ((i i64) (n i64) (last str) (acc str)) -> str
+  (if (fx>= i n) acc
+    (let ((nm (cat (nth (fxmod i 3) (list "_r5rt_" "_r5rs_" "_r5rc_")) (str i)))) (xa-air-w4qc-names (fx+ i 1) n nm (cat acc " (= (" nm " i64) (l.add " last " (i 1)))")))))
+
+;; True when both checks of a function in which the first 40 numbers of the new names are in use fuse with the numbers 40 and 41. The
+;; value `x` depends on all names in use, so that they stay.
+(def- xa-air-w4qc-names-p () -> bool
+  (let* ((f0 (xa-air-w4qc-fn "loop-opt" (cat (xa-air-w4qc-names 0 40 "y" "") " (= (x i64) (l.add _r5rt_39 (i -40)))") (xa-air-w4qc-two "-2147483648" "2147483647") 0 nil))
+         (f1 (xa-air-opt-r5-i32-range-fuse-only-fn f0)) (s (xa-air-print-fn f1)) (has-p (lambda (x) (fx= (xa-air-w4qc-cnt s x 0 0) 1))))
+    (and (car (xa-air-verify-mod (xa-air-mk-mod "w4qc" nil (list f1) nil))) (fx= (xa-air-w4qc-cnt s " b1) (l.eq _r5rs_" 0 0) 2) (xa-air-w4qc-eq-p f0 f1 (xa-air-w4qc-ys))
+         (funcall has-p "= (_r5rt_36 i64)") (funcall has-p "= (_r5rs_37 i64)") (funcall has-p "= (_r5rc_38 i64)")
+         (funcall has-p "= (_r5rt_40 i32)") (funcall has-p "= (_r5rs_40 i64)") (funcall has-p "= (_r5rc_40 b1)")
+         (funcall has-p "= (_r5rt_41 i32)") (funcall has-p "= (_r5rs_41 i64)") (funcall has-p "= (_r5rc_41 b1)"))))
+
+;; Shapes which the late fusion must leave alone: effects on or between the compares, other types, other forms and other targets.
+(def- xa-air-w4qc-shape-st ()
+  (let* ((c xa-air-opt-licm-st-check) (one (lambda (subs) (xa-air-w4qc-one-p "loop-opt" subs '(1 0)))) (idef "(= (x i64) (l.add y (i 0)))")
+         (low (lambda (at) (funcall one (list (cons "(i -2147483648))" (cat "(i -2147483648)) " at)))))) (high (lambda (at) (funcall one (list (cons "(i 2147483647))" (cat "(i 2147483647)) " at))))))
+         (msubs (lambda (ins) (list (cons "(= (e0l b1)" (cat ins " (= (e0l b1)")) (cons "((y i64))" "((y i64) (q ptr))") (cons "(effects read trap)" "(effects read write trap div)"))))
+         (mid (lambda (ins) (funcall one (funcall msubs ins))))
+         (kept (lambda (ins) (and (funcall mid ins) (fx= (xa-air-w4qc-cnt (xa-air-print-fn (xa-air-opt-o2-final-polish-fn (xa-air-w4qc-one "loop-opt" idef (funcall msubs ins)))) ins 0 0) 1))))
+         (narrow (lambda (ty) (xa-air-w4qc-other-p (cat "(= (x " ty ") (l.trunc (type " ty ") y))") '(("(= (e0t i32) (l.trunc (type i32) x)) (= (e0s i64) (l.sext (type i64) e0t))" . "(= (e0s i64) (l.sext (type i64) x))")) "(l.ge x (i -2147483648))"))))
+    (list (c (funcall low "(attr volatile t)") "w4qc-volatile-low") (c (funcall high "(attr volatile t)") "w4qc-volatile-high")
+      (c (funcall low "(eff trap)") "w4qc-eff-low") (c (funcall high "(eff trap)") "w4qc-eff-high") (c (funcall low "(attr effects 1)") "w4qc-effects-low") (c (funcall high "(attr effects 1)") "w4qc-effects-high")
+      (c (funcall one '(("(l.le x " . "(l.le y "))) "w4qc-other-value") (c (funcall narrow "i32") "w4qc-i32") (c (funcall narrow "i16") "w4qc-i16")
+      (c (funcall mid "(= (n i64) (l.sdiv y (i 3)))") "w4qc-division-between-checks") (c (funcall kept "(= (n i64) (l.sdiv (i 3) y))") "w4qc-trapping-division-between-checks")
+      (c (funcall kept "(l.store (type i64) q (i 0) y)") "w4qc-store-between-checks") (c (funcall kept "(= (n i64) (call (sym f) y q))") "w4qc-call-between-checks")
+      (c (funcall one '(("(br e0l e0k ptw_e0)) " . "(br e0l e0k ptw_e2)) (block ptw_e2 () (attrs cold) (jump o (i 30) (i 0))) "))) "w4qc-other-failure")
+      (c (funcall one '(("(= (e0t i32)" . "(= (u i64) (l.zext (type i64) e0l)) (= (e0t i32)") ("(jump o (i 10) e0s)" . "(jump o u e0s)"))) "w4qc-condition-reused")
+      (c (xa-air-w4qc-other-p idef '(("(l.ge x (i -2147483648))" . "(l.uge x (i -2147483648))")) "(l.uge x (i -2147483648))") "w4qc-uge")
+      (c (xa-air-w4qc-other-p idef '(("(l.le x (i 2147483647))" . "(l.ule x (i 2147483647))")) "(l.ule x (i 2147483647))") "w4qc-ule")
+      (c (xa-air-w4qc-other-p idef '(("(l.ge x (i -2147483648))" . "(l.ge (i -2147483648) x)")) "(l.ge (i -2147483648) x)") "w4qc-swapped-low")
+      (c (xa-air-w4qc-other-p idef '(("(l.le x (i 2147483647))" . "(l.le (i 2147483647) x)")) "(l.le (i 2147483647) x)") "w4qc-swapped-high")
+      (c (xa-air-w4qc-other-p idef '(("(l.ge x (i -2147483648))" . "(l.lt x (i -2147483648))") ("(br e0g e0m ptw_e0)" . "(br e0g ptw_e0 e0m)")) "(l.lt x (i -2147483648))") "w4qc-negated-low")
+      (c (xa-air-w4qc-other-p idef '(("(l.le x (i 2147483647))" . "(l.gt x (i 2147483647))") ("(br e0l e0k ptw_e0)" . "(br e0l ptw_e0 e0k)")) "(l.gt x (i 2147483647))") "w4qc-negated-high"))))
+
+;; Checks of a loaded word: it is a length, and so always in the range of i32, only at the length offset of a tagged `val`. Any other
+;; word may be 2^31, which must fail.
+(def- xa-air-w4qc-load-st ()
+  (let ((c xa-air-opt-licm-st-check))
+    (list (c (equal (xa-air-w4qc-load "ptr ((kind u8-vec))" "3" 2147483648) '(0 1 20)) "w4qc-raw-ptr-is-no-vector") (c (equal (xa-air-w4qc-load "ptr ((kind string))" "6" 2147483648) '(0 1 20)) "w4qc-raw-ptr-is-no-string")
+      (c (equal (xa-air-w4qc-load "val ((kind u8-vec))" "11" 2147483648) '(0 1 20)) "w4qc-element-is-no-length")
+      (c (equal (xa-air-w4qc-load "val ((kind u8-vec))" "3" 1000) '(0 0 1010)) "w4qc-vector-length") (c (equal (xa-air-w4qc-load "val ((kind string))" "6" 1000) '(0 0 1010)) "w4qc-string-length"))))
+
+;; Check narrow-vs-wide destination width on `l.add`/`l.sub` under `l.ult w, 8`: only `i64` proves `x` fits in `i32`.
+(def- xa-air-w4qc-wrap-p ((ty str) (op str) (k str) want-c probe want-v) -> bool
+  (let* ((f0 (car (xa-air-mod-funcs (cdr (xa-air-parse-str
+               (cat "(air-module w4qc (func f ((y i64)) -> (i64) (attrs (effects read trap) loop-opt) "
+                 "(block e ((y i64)) (= (x i64) (l.add y (i 0))) (= (w " ty ") (" op " x (i " k "))) (= (c b1) (l.ult w (i 8))) (br c e0 out)) "
+                 (xa-air-w4qc-chk "e0" "-2147483648" "2147483647" "o")
+                 "(block o ((r i64) (w2 i64)) (= (a i64) (l.add r w2)) (ret a)) (block out () (ret (i -1)))))"))))))
+         (f1 (xa-air-opt-o2-final-polish-fn f0)) (ys (cons 4294967298 (xa-air-w4qc-ys))))
+    (and (equal (xa-air-w4qc-counts f0) want-c) (equal (xa-air-w4qc-ev f0 0 (put (map) "y" probe) 99) want-v)
+         (equal (xa-air-w4qc-ev f1 0 (put (map) "y" probe) 99) want-v) (xa-air-w4qc-eq-p f0 f1 ys))))
+
+;; Narrow `i32`/`i16`/`i8` `l.add`/`l.sub` wrap before `l.ult w, 8`, so `x` must keep its check; `i64` control still elides.
+(def- xa-air-w4qc-wrap-st ()
+  (let ((c xa-air-opt-licm-st-check))
+    (list (c (xa-air-w4qc-wrap-p "i32" "l.add" "1" '(0 1) 4294967296 20) "w4qc-narrow-add-i32")
+          (c (xa-air-w4qc-wrap-p "i16" "l.add" "1" '(0 1) 4294967296 20) "w4qc-narrow-add-i16")
+          (c (xa-air-w4qc-wrap-p "i8" "l.add" "1" '(0 1) 4294967296 20) "w4qc-narrow-add-i8")
+          (c (xa-air-w4qc-wrap-p "i32" "l.sub" "1" '(0 1) 4294967298 20) "w4qc-narrow-sub-i32")
+          (c (xa-air-w4qc-wrap-p "i32" "l.add" "8" '(0 1) 4294967295 20) "w4qc-narrow-add-lim-i32")
+          (c (xa-air-w4qc-wrap-p "i64" "l.add" "1" '(0 0) 5 15) "w4qc-wide-add-i64"))))
+
+;; Early R5 fusion runs DCE when it fuses (removing an unrelated dead def), and leaves a use-rejected candidate untouched.
+(def- xa-air-w4qc-early-dce-st ()
+  (let* ((c xa-air-opt-licm-st-check) (ddef "(= (dead_v i64) (l.add y (i 77))) (= (x i64) (l.add y (i 0)))")
+         (f0 (xa-air-w4qc-one "loop-opt" ddef nil)) (f1 (xa-air-opt-r5-i32-range-fuse-only-fn f0)) (s1 (xa-air-print-fn f1))
+         (r0 (xa-air-w4qc-one "loop-opt" ddef '(("(= (e0t i32)" . "(= (u i64) (l.zext (type i64) e0l)) (= (e0t i32)") ("(jump o (i 10) e0s)" . "(jump o u e0s)"))))
+         (r1 (xa-air-opt-r5-i32-range-fuse-only-fn r0)) (rs0 (xa-air-print-fn r0)) (rs1 (xa-air-print-fn r1)))
+    (list (c (and (car (xa-air-verify-mod (xa-air-mk-mod "w4qc" nil (list f1) nil))) (fx= (xa-air-w4qc-cnt s1 "(l.ge " 0 0) 0)
+                  (fx= (xa-air-w4qc-cnt s1 "= (_r5rc_" 0 0) 1) (fx= (xa-air-w4qc-cnt s1 "dead_v" 0 0) 0) (xa-air-w4qc-eq-p f0 f1 (xa-air-w4qc-ys)))
+             "w4qc-early-dce-fused")
+          (c (and (not (null (xa-air-r5rf-cands r0))) (eq r1 r0) (equal rs1 rs0) (fx= (xa-air-w4qc-cnt rs1 "dead_v" 0 0) 1))
+             "w4qc-early-dce-rejected"))))
+
+;; Late fusion of `i32` range checks behind outlined cold rejoins: exact at each boundary, off outside of plain `-O2`, and strict on shape.
+(def xa-air-opt-w4qc-late-range-selftest ()
+  (let* ((o2 "loop-opt") (c xa-air-opt-licm-st-check) (idef "(= (x i64) (l.add y (i 0)))") (mdef "(= (x i64) (l.and y (i 255)))")
+         (two (lambda (at d lo hi pad) (xa-air-w4qc-fn at d (xa-air-w4qc-two lo hi) pad nil))) (f0 (funcall two o2 idef "-2147483648" "2147483647" 0))
+         (n2 (lambda (at d lo hi pad) (xa-air-w4qc-counts (funcall two at d lo hi pad)))) (std (lambda (at) (funcall n2 at idef "-2147483648" "2147483647" 0)))
+         (early (lambda (at want) (c (equal (xa-air-w4qc-early at) want) (cat "w4qc-early " at)))))
+    (xa-air-opt-licm-st-fails
+      (append (append (xa-air-w4qc-shape-st) (append (xa-air-w4qc-load-st) (append (xa-air-w4qc-wrap-st) (append (xa-air-w4qc-early-dce-st) (xa-air-w4qc-mix-st (list "(attr volatile t)" "(attr effects 1)" "(eff trap)") nil)))))
+       (list (c (equal (funcall std o2) '(0 2)) "w4qc-two-checks-across-cold-rejoin") (c (equal (funcall std "loop-opt tgt-a64") '(0 2)) "w4qc-a64") (c (equal (funcall std "loop-opt tgt-wasm") '(0 2)) "w4qc-wasm")
+            (c (xa-air-w4qc-same-p f0 (xa-air-opt-o2-final-polish-fn f0) (xa-air-w4qc-ys)) "w4qc-boundaries")
+            (c (equal (funcall n2 o2 mdef "-2147483648" "2147483647" 0) '(0 0)) "w4qc-elide-provable") (c (equal (funcall n2 o2 mdef "-2147483648" "2147483647" 64) '(0 2)) "w4qc-only-fuse-over-64-blocks")
+            (c (equal (funcall n2 o2 idef "-2147483649" "2147483647" 0) '(2 0)) "w4qc-low-bound") (c (equal (funcall n2 o2 idef "-2147483648" "2147483646" 0) '(2 0)) "w4qc-high-bound")
+            (c (equal (funcall std "") '(2 0)) "w4qc-o1") (c (equal (funcall std "loop-opt opt-size") '(2 0)) "w4qc-os") (c (equal (funcall std "loop-opt tgt-wasm wasm-compact") '(2 0)) "w4qc-wasm-compact")
+            (c (equal (funcall std "loop-opt tgt-wasm wasm-compact-mod") '(2 0)) "w4qc-wasm-compact-mod") (c (equal (funcall std "loop-opt ptw-wrap") '(2 0)) "w4qc-ptw-wrap")
+            (funcall early "loop-opt" '(0 1)) (funcall early "loop-opt tgt-wasm" '(0 1)) (funcall early "loop-opt opt-size" '(0 1)) (funcall early "loop-opt opt-size tgt-wasm" '(0 1))
+            (funcall early "loop-opt tgt-wasm wasm-compact" '(0 1)) (funcall early "loop-opt tgt-wasm wasm-compact-mod" '(0 1)) (funcall early "opt-size" '(1 0)) (funcall early "" '(1 0))
+            (c (xa-air-w4qc-one-p o2 nil '(0 1)) "w4qc-one-check") (c (xa-air-w4qc-names-p) "w4qc-used-names")))
+      nil)))
