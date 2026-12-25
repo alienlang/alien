@@ -1834,8 +1834,11 @@
   (case op
     ((ldr-rx) (cons 'ldur-x (if (fx= sbit 0) 0 3)))
     ((ldr-rw) (cons 'ldur-w (if (fx= sbit 0) 0 2)))
+    ((ldrsw-rx) (cons 'ldursw-x (if (fx= sbit 0) 0 2)))
     ((ldr-rh) (cons 'ldur-h (if (fx= sbit 0) 0 1)))
+    ((ldrsh-rx) (cons 'ldursh-x (if (fx= sbit 0) 0 1)))
     ((ldr-rb) (cons 'ldur-b 0))
+    ((ldrsb-rx) (cons 'ldursb-x 0))
     ((ldr-rd) (cons 'ldur-d (if (fx= sbit 0) 0 3)))
     ((ldr-rs) (cons 'ldur-s (if (fx= sbit 0) 0 2)))
     ((str-rx) (cons 'stur-x (if (fx= sbit 0) 0 3)))
@@ -1846,13 +1849,13 @@
     ((str-rs) (cons 'stur-s (if (fx= sbit 0) 0 2)))
     (else nil)))
 
-;; True when `op` is a GPR-writing indexed load (`ldr-r{x,w,h,b}`).
+;; True when `op` is a GPR-writing indexed load (`ldr-r{x,w,h,b}` / `ldrsw-rx` / `ldrsh-rx` / `ldrsb-rx`).
 (def- xa-air-sbce-a64-rx-gld-p (op) -> bool
-  (case op ((ldr-rx ldr-rw ldr-rh ldr-rb) t) (else nil)))
+  (case op ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx) t) (else nil)))
 
-;; True when `op` is a GPR-operand indexed load or store (`ldr-r{x,w,h,b}` or `str-r{x,w,h,b}`).
+;; True when `op` is a GPR-operand indexed load or store (`ldr*` or `str-r{x,w,h,b}`).
 (def- xa-air-sbce-a64-rx-gpr-p (op) -> bool
-  (case op ((ldr-rx ldr-rw ldr-rh ldr-rb str-rx str-rw str-rh str-rb) t) (else nil)))
+  (case op ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb) t) (else nil)))
 
 ;; True when AArch64 MIR opcode `op` is a control-flow, label, call, or address-taking barrier.
 (def- xa-air-sbce-a64-cf-op-p (op) -> bool
@@ -1917,8 +1920,8 @@
            (lb (if (fx= u 536870911) 536870911 (fxor u (fxand live (fxxor d 536870911))))))
       (xa-air-sbce-a64-blk-live (cdr rev-blk) lb tc-m (cons ins fwd) (cons live lms)))))
 
-;; Collect bounded (`steps <= 64`) `rx` cluster run `(cnt rev-out tail-xs tail-lms)` ending at `x16`-dead, deleting each `add-i 16` in-place.
-(def- xa-air-sbce-a64-rx-run (xs lms (bg i64) (ig i64) (sh i64) (cnt i64) (gap i64) (steps i64) rev-out best)
+;; Collect bounded (`steps <= 64`) `rx` cluster run `(cnt rev-out tail-xs tail-lms has-sw)` ending at `x16`-dead, deleting each `add-i 16` in-place.
+(def- xa-air-sbce-a64-rx-run (xs lms (bg i64) (ig i64) (sh i64) (cnt i64) (gap i64) (steps i64) has-sw rev-out best)
   (if (or (null xs) (fx<= gap 0) (fx<= steps 0)) best
     (let* ((i0 (car xs)) (rest (cdr xs)) (rlms (cdr lms))
            (pr (if (pairp rest) (xa-air-sbce-a64-rx-pair i0 (car rest)) nil)))
@@ -1926,11 +1929,12 @@
         (let* ((uop (nth 0 pr)) (r (nth 1 pr)) (d (nth 5 pr)) (gld (nth 6 pr))
                (nrev (cons (list uop r 16 d) rev-out))
                (ncnt (fx+ cnt 1))
+               (nsw (or has-sw (eq uop 'ldursw-x)))
                (dead-p (and (pairp rlms) (fx= (fxand (car rlms) 65536) 0)))
-               (nbest (if dead-p (list ncnt nrev (cdr rest) (cdr rlms)) best)))
+               (nbest (if dead-p (list ncnt nrev (cdr rest) (cdr rlms) nsw) best)))
           (if (or (not dead-p) (and gld (or (fx= r bg) (fx= r ig))))
             nbest
-            (xa-air-sbce-a64-rx-run (cdr rest) (cdr rlms) bg ig sh ncnt 24 (fx- steps 2) nrev nbest)))
+            (xa-air-sbce-a64-rx-run (cdr rest) (cdr rlms) bg ig sh ncnt 24 (fx- steps 2) nsw nrev nbest)))
         (let* ((op (car i0))
                (ud (if (xa-air-sbce-a64-cf-op-p op) 536870911 (xa-be-a64-peep-live-ud i0 477630463 477626369 nil)))
                (u (fxand ud 536870911))
@@ -1938,7 +1942,7 @@
                (bmask (fxor (xa-be-a64-peep-gbit bg) (xa-be-a64-peep-gbit ig))))
           (if (or (fx= u 536870911) (not (fx= (fxand (fxor u d) 65536) 0)) (not (fx= (fxand d bmask) 0)))
             best
-            (xa-air-sbce-a64-rx-run rest rlms bg ig sh cnt (fx- gap 1) (fx- steps 1) (cons i0 rev-out) best)))))))
+            (xa-air-sbce-a64-rx-run rest rlms bg ig sh cnt (fx- gap 1) (fx- steps 1) has-sw (cons i0 rev-out) best)))))))
 
 ;; Collect bounded (`steps <= 64`) `rq` cluster run `(del-cnt rev-out tail-xs tail-lms)` deleting dead `add-i` pairs in-place (guarantees strict -4B/pair!).
 (def- xa-air-sbce-a64-rq-run (xs lms (bg i64) (xsc i64) (dcnt i64) (gap i64) (steps i64) rev-out best)
@@ -1981,8 +1985,9 @@
       (cond
         ((not (null rxp))
          (let* ((bg (nth 2 rxp)) (ig (nth 3 rxp)) (sh (nth 4 rxp))
-                (run (xa-air-sbce-a64-rx-run xs lms bg ig sh 0 24 64 nil nil)))
-           (if (and (not (null run)) (fx>= (nth 0 run) 2))
+                (run (xa-air-sbce-a64-rx-run xs lms bg ig sh 0 24 64 nil nil nil))
+                (min-c (if (and (not (null run)) (fx> sh 0) (nth 4 run)) 3 2)))
+           (if (and (not (null run)) (fx>= (nth 0 run) min-c))
              (let ((bp (if (fx= sh 0) (list 'add-r 16 bg ig) (list 'add-r-lsl 16 bg ig sh))))
                (xa-air-sbce-a64-bp-blk (nth 2 run) (nth 3 run) (xa-append-fast (nth 1 run) (cons bp acc)) t))
              (xa-air-sbce-a64-bp-blk rest rlms (cons i0 acc) chg))))

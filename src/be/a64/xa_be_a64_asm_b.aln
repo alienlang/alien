@@ -1980,7 +1980,7 @@
        (fx= (at lbl 0) 114)
        (fx= (at lbl 1) 116)
        (xa-set-has lbl
-         " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth ")))
+         " rt_sb_stack_err rt_sandbox_fuel_err rt_err_type rt_err_match_arity rt_err_match_fail rt_err_val rt_err_pair rt_err_not_num rt_err_i64_val rt_err_i32_rng rt_err_u8_rng rt_prim_oob rt_div_zero rt_err_arity rt_err_i64raw_ovf rt_sb_cap_err rt_gc_oom rt_err_catch_depth ")))
 
 ;; Return exact GPR argument bitmask (`0`, `1`, `3`, or `7`) for fixed-arity runtime helpers, or `-1` if unknown.
 (def- xa-be-a64-peep-rt-arity-mask (lbl)

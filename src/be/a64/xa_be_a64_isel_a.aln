@@ -1856,7 +1856,7 @@
            (xa-be-a64-split-call-args (cdr args) (fx+ gidx 1) fidx (fx+ eidx 1) vmap valtbl loc-map
              reg-pairs imm-regs (xa-cl3 eidx 'gpr op extras))))))))
 
-;; Store each overflow call argument (>8 GPR / >8 FPR) directly into `[x28 + 512 + 8*eidx]` via `xzr`, live regs, or `x16`.
+;; Spill overflow call arguments into `[x28 + 512 + 8*eidx]`, reusing `x16` across equal immediate runs.
 (def- xa-be-a64-store-extra-call-args-loop (extras last-c loc-map vmap fr data-map st)
   (if (null extras)
     st
@@ -1868,6 +1868,7 @@
                    (error (cat "A64 call extra-args overflow at slot " (str eidx)))))
            (op (nth 2 it))
            (off (fx+ 512 (fx* 8 eidx)))
+           (dir-p (xa-be-a64-off-direct-p off (if (eq rk 'simd) 16 8)))
            (tag (xa-air-v-op-tag op)))
       (cond
         ((or (eq rk 'simd) (eq rk 'fp))
@@ -1879,15 +1880,15 @@
                        (->> st
                          (xa-be-a64-load-op-fpr op 30 loc-map vmap fr data-map)
                          (xa-be-a64-emit-store-off wk 30 28 off 17)))))
-           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (fx>= fid 0) last-c nil) loc-map vmap fr data-map st1)))
+           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (and (fx>= fid 0) dir-p) last-c nil) loc-map vmap fr data-map st1)))
         ((and (eq tag 'imm-i) (equal (xa-air-v-op-arg1 op) 0))
-         (xa-be-a64-store-extra-call-args-loop (cdr extras) last-c loc-map vmap fr data-map
+         (xa-be-a64-store-extra-call-args-loop (cdr extras) (if dir-p last-c nil) loc-map vmap fr data-map
            (xa-be-a64-emit-store-off 'x 31 28 off 17 st)))
         ((eq tag 'imm-i)
          (let ((iv (xa-air-v-op-arg1 op)))
            (->> (if (equal last-c iv) st (xa-be-a64-load-const-reg op 16 nil data-map st))
              (xa-be-a64-emit-store-off 'x 16 28 off 17)
-             (xa-be-a64-store-extra-call-args-loop (cdr extras) iv loc-map vmap fr data-map))))
+             (xa-be-a64-store-extra-call-args-loop (cdr extras) (if dir-p iv nil) loc-map vmap fr data-map))))
         ((eq tag 'var)
          (let* ((xl (xa-be-a64-vreg-loc (xa-air-v-op-arg1 op) loc-map vmap fr))
                 (gid (if (and (pairp xl) (eq (car xl) 'gpr) (not (fx= (cdr xl) 16)) (not (fx= (cdr xl) 17)))
@@ -1895,14 +1896,14 @@
                 (st1 (if (fx>= gid 0)
                        (xa-be-a64-emit-store-off 'x gid 28 off 17 st)
                        (->> st (xa-be-a64-load-gpr xl 16) (xa-be-a64-emit-store-off 'x 16 28 off 17)))))
-           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (fx>= gid 0) last-c nil) loc-map vmap fr data-map st1)))
+           (xa-be-a64-store-extra-call-args-loop (cdr extras) (if (and (fx>= gid 0) dir-p) last-c nil) loc-map vmap fr data-map st1)))
         (t
          (let ((st1 (->> st
                       (xa-be-a64-load-op-gpr op 16 loc-map vmap fr nil data-map)
                       (xa-be-a64-emit-store-off 'x 16 28 off 17))))
            (xa-be-a64-store-extra-call-args-loop (cdr extras) nil loc-map vmap fr data-map st1)))))))
 
-;; Spill overflow call arguments into `[x28 + 512..]` and store the qword count in `[x28 + 200]`.
+;; Spill overflow call arguments into `[x28 + 512..]` and store count in `[x28 + 200]`.
 (def- xa-be-a64-store-extra-call-args (extras n-qwords loc-map vmap fr data-map st)
   (if (null extras)
     st
@@ -2347,6 +2348,29 @@
                   (xa-be-a64-e2 'lbl ldone)))))
     (if dst-x0-p st2 (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st2))))
 
+;; Inline AArch64 call-free nursery-window probe for `call.rt rt_w1d_in_nursery(obj) -> i64`:
+;; compares `x0` against `[x28+16]` (`nursery-start`), `[x28+24]` (`nursery-end`) via `ldp`, and `[x28+65488]` (`arena-base`).
+(def- xa-be-a64-emit-in-nursery-fast (dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st)
+  (let* ((st0 (xa-be-a64-emit-fixed-args-setup cargs nil valtbl loc-map vmap fr data-map st))
+         (lno-r (xa-be-a64-new-lbl ".La_inn_n_" st0)) (lno (car lno-r))
+         (ldn-r (xa-be-a64-new-lbl ".La_inn_d_" (cdr lno-r))) (ldn (car ldn-r))
+         (st1 (->> (cdr ldn-r)
+                (xa-be-a64-e5 'ldp-off 16 17 28 2)
+                (xa-be-a64-e3 'cmp-r 0 16)
+                (xa-be-a64-e3 'bcond "cc" lno)
+                (xa-be-a64-e3 'cmp-r 0 17)
+                (xa-be-a64-e3 'bcond "cs" lno)
+                (xa-be-a64-e4 'add-i12 16 28 15)
+                (xa-be-a64-e4 'ldr-x 16 16 4048)
+                (xa-be-a64-e3 'cmp-r 0 16)
+                (xa-be-a64-e3 'bcond "cc" lno)
+                (xa-be-a64-e4 'movz 0 1 0)
+                (xa-be-a64-e2 'b ldn)
+                (xa-be-a64-e2 'lbl lno)
+                (xa-be-a64-e4 'movz 0 0 0)
+                (xa-be-a64-e2 'lbl ldn))))
+    (xa-be-a64-emit-recv-results-ex dsts loc-map vmap fr use-cnt-m st1)))
+
 ;; Inline AArch64 NEON 64-byte fast path for `call.rt rt_w1f_u8_copy_fast(x0=dst, x1=src, x2=len)`:
 ;; executes 2x32B `ldp-q`/`stp-q` pairs on `len == 64` (zero `bl`/`ret`) with local inline fallback for other lengths.
 (def- xa-be-a64-emit-u8-copy-fast64 (cargs loc-map vmap fr valtbl data-map st)
@@ -2398,6 +2422,10 @@
               (and (pairp dl) (eq (car dl) 'gpr)))
             (not (xa-cmod-sandbox-p (nth 2 st))))
        (xa-be-a64-emit-vec-make-fast dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
+      ((and fast-p (not need-mv-p) (xa-cmod-o2-p (nth 2 st)) (not (xa-cmod-opt-size-p (nth 2 st)))
+            (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1)
+            (equal rt-name "rt_w1d_in_nursery"))
+       (xa-be-a64-emit-in-nursery-fast dsts cargs loc-map vmap fr valtbl data-map use-cnt-m st0))
       ((and fast-p vw-ok-p (not need-mv-p) (xa-cmod-o2-p (nth 2 st)) (not (xa-cmod-opt-size-p (nth 2 st)))
             (fx= (xa-list-len cargs) 1) (fx= (xa-list-len dsts) 1)
             (equal rt-name "rt_w1d_vec_writable"))

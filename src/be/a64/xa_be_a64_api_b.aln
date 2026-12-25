@@ -560,10 +560,11 @@
         (t nil)))))
 
 ;; Partition `rest` into hot items (ordinary insns + `'epi-term` stripped epilogues + `'cold-blk` specs),
-;; returning `(list ok-p items-rev n-cold any-cold-fp)` or `(list nil nil 0 nil)`.
-(def- xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp acc)
+;; returning `(list ok-p items-rev n-cold any-cold-fp)` or `(list nil nil 0 nil)`. Also accepts trap-only
+;; framed leaves (`n-cold == 0 && has-trap`, e.g. `i32-vec`/`u8-vec` helpers with only noreturn traps).
+(def- xa-be-a64-ccsw-partition (xs prev-term n-cold any-fp has-trap acc)
   (if (null xs)
-    (list (and (fx>= n-cold 1) (fx<= n-cold 12)) (reverse acc) n-cold any-fp)
+    (list (or (and (fx>= n-cold 1) (fx<= n-cold 12)) (and (fx= n-cold 0) has-trap)) (reverse acc) n-cold any-fp)
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
       (cond
         ((not (xa-be-a64-rcs-known-op-p op)) (list nil nil 0 nil))
@@ -577,17 +578,18 @@
                (xa-be-a64-ccsw-partition (if is-trap (nth 4 cb) (nth 7 cb)) t
                  (if is-trap n-cold (fx+ n-cold 1))
                  (or any-fp (and (not is-trap) (nth 6 cb)))
+                 (or has-trap is-trap)
                  (cons cb acc)))
-             (xa-be-a64-ccsw-partition r1 nil n-cold any-fp (cons ins acc)))))
+             (xa-be-a64-ccsw-partition r1 nil n-cold any-fp has-trap (cons ins acc)))))
         ((eq op 'bl) (list nil nil 0 nil))
         ((xa-be-a64-rcs-uses-fp-sp-lr-p ins)
          (let ((ep (xa-be-a64-ccsw-match-hot-epi xs 0)))
            (if (null ep)
              (list nil nil 0 nil)
-             (xa-be-a64-ccsw-partition (cdr ep) t n-cold any-fp (cons (car ep) acc)))))
+             (xa-be-a64-ccsw-partition (cdr ep) t n-cold any-fp has-trap (cons (car ep) acc)))))
         (t
          (let ((pt (or (eq op 'b) (eq op 'b-far) (eq op 'ret) (eq op 'brk))))
-           (xa-be-a64-ccsw-partition r1 pt n-cold any-fp (cons ins acc))))))))
+           (xa-be-a64-ccsw-partition r1 pt n-cold any-fp has-trap (cons ins acc))))))))
 
 ;; Return the exact argument GPR bitmask for known cold slow-path runtime helpers, defaulting conservatively to 255 (`x0..x7`).
 (def- xa-be-a64-ccsw-rt-arg-mask (lbl)
@@ -829,16 +831,29 @@
 (def- xa-be-a64-ccsw-bl (cb k)
   (let ((o (if (fx> (xa-list-len cb) k) (nth k cb) nil))) (if (pairp o) o (list 'bl (nth 3 cb)))))
 
+;; Emit one cold noreturn `'trap` stub with a GC-safe counted header matching the function's bridge slot count `trap-n`.
+(def- xa-be-a64-ccsw-emit-trap (it (trap-n i64) remap-m acc)
+  (let* ((fsz (xa-be-a64-align-up (fx+ 8 (fx* 8 trap-n)) 16))
+         (a0 (xa-cl4 'sub-i 31 31 fsz (cons '(mov-rr 29 31)
+                 (cons '(stp-pre 29 30 31 -2) (xa-cl2 'lbl (nth 1 it) acc))))))
+    (->>
+      (if (fx> trap-n 0)
+        (xa-be-a64-ccsw-emit-nils trap-n (fx* -8 (fx+ trap-n 1))
+          (cons '(movz 16 7 0) (cons '(stur-x 16 29 -8) (xa-cl4 'movz 16 trap-n 0 a0))))
+        (cons '(stur-x 31 29 -8) a0))
+      (xa-be-a64-ccsw-subst-list (nth 2 it) remap-m)
+      (cons (xa-be-a64-ccsw-bl it 5))
+      (cons '(brk 0)))))
+
 ;; Emit all partitioned hot items and cold bridges onto reversed accumulator `acc`.
-(def- xa-be-a64-ccsw-emit-items (items fr pro any-fp cs-gc cs-raw remap-m cold-live-m acc)
+(def- xa-be-a64-ccsw-emit-items (items fr pro any-fp (trap-n i64) cs-gc cs-raw remap-m cold-live-m acc)
   (if (null items)
     (reverse acc)
     (let* ((it (car items)) (tag (car it)))
       (cond
         ((eq tag 'trap)
-         (let* ((a0 (xa-be-a64-ccsw-subst-list (nth 2 it) remap-m (xa-cl2 'lbl (nth 1 it) acc)))
-                (a1 (cons '(brk 0) (cons (xa-be-a64-ccsw-bl it 5) (cons '(mov-rr 29 31) (cons '(stp-pre 29 30 31 -2) a0))))))
-           (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a1)))
+         (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp trap-n cs-gc cs-raw remap-m cold-live-m
+           (xa-be-a64-ccsw-emit-trap it trap-n remap-m acc)))
         ((eq tag 'cold)
          (if any-fp
            ;; Case B (zero cs-used, cold rt_alloc spills): reuse original prologue `pro` verbatim!
@@ -847,12 +862,12 @@
                   (a2 (cons (xa-be-a64-ccsw-bl it 8) a1))
                   (a3 (xa-rev-prepend (nth 4 it) a2))
                   (a4 (xa-be-a64-ccsw-emit-term (nth 5 it) remap-m (cons '(ldp-post 29 30 31 2) (cons '(mov-rr 31 29) a3)))))
-             (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a4))
+             (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp trap-n cs-gc cs-raw remap-m cold-live-m a4))
            (let ((a1 (xa-be-a64-ccsw-emit-bridge-a it fr cs-gc cs-raw remap-m (get cold-live-m (nth 1 it)) acc)))
-             (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m a1))))
+             (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp trap-n cs-gc cs-raw remap-m cold-live-m a1))))
         (t
          (let ((rw (if (fx= (map-len remap-m) 0) it (xa-be-a64-rcs-subst-ins it remap-m))))
-           (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp cs-gc cs-raw remap-m cold-live-m
+           (xa-be-a64-ccsw-emit-items (cdr items) fr pro any-fp trap-n cs-gc cs-raw remap-m cold-live-m
              (if (eq rw 'drop) acc (cons rw acc)))))))))
 
 ;; True when the hot-path instructions of partitioned `items` (skipping `'cold` and `'trap` stubs) contain a backward branch to an earlier local label.
@@ -894,7 +909,7 @@
         (let* ((pre-pro (nth 0 sp))
                (pro (nth 1 sp))
                (rest (nth 2 sp))
-               (part (xa-be-a64-ccsw-partition rest nil 0 nil nil))
+               (part (xa-be-a64-ccsw-partition rest nil 0 nil nil nil))
                (multi-ok (and (nth 0 part) (let ((nc (nth 2 part)))
                                              (or (fx<= nc 1) (xa-be-a64-ccsw-has-loop-p (nth 1 part) (map)) (and (fx<= nc 3) (not (nth 3 part)) (xa-be-a64-ccsw-has-pvec-wr-p (nth 1 part)))))))
                (ue1617 (if multi-ok
@@ -904,6 +919,7 @@
             ir
             (let* ((items (nth 1 part))
                    (any-fp (nth 3 part))
+                   (trap-n (if (and (fx> (nth 2 part) 0) (xa-be-a64-fr-counted-p fr)) (xa-be-a64-fr-n-tot fr) 0))
                    (all-mask (xa-be-a64-ccsw-items-mask items call-use-m 0))
                    (cs-used (xa-be-a64-ccsw-cs-list all-mask 19 nil)))
               (cond
@@ -911,7 +927,7 @@
                 ((null cs-used)
                  ;; Zero callee-saved regs (Case B or zero-cs Case A): emit pre-pro + frameless hot + bridged cold!
                  (let ((res (xa-append-fast pre-pro
-                              (xa-be-a64-ccsw-emit-items items fr pro any-fp nil nil (map) (map) nil))))
+                              (xa-be-a64-ccsw-emit-items items fr pro any-fp trap-n nil nil (map) (map) nil))))
                    (if (and (xa-cmod-opt-size-p cmod)
                             (fx> (xa-be-a64-sw-insn-cnt res 0) (xa-be-a64-sw-insn-cnt ir 0)))
                      ir res)))
@@ -935,7 +951,7 @@
                        (if (null cold-live-m)
                          ir
                          (let ((res (xa-append-fast pre-pro
-                                      (xa-be-a64-ccsw-emit-items items fr pro nil cs-gc cs-raw remap-m cold-live-m nil))))
+                                      (xa-be-a64-ccsw-emit-items items fr pro nil trap-n cs-gc cs-raw remap-m cold-live-m nil))))
                            (if (and (xa-cmod-opt-size-p cmod)
                                     (fx> (xa-be-a64-sw-insn-cnt res 0) (xa-be-a64-sw-insn-cnt ir 0)))
                              ir res)))))))))))))))
@@ -2050,13 +2066,13 @@
          t
          (xa-be-a64-has-ladr-p (cdr xs)))))))
 
-;; Zero-alloc gate checking whether `xs` has any `(add-i/sub-i 16 ...); (ldr/str-r* _ 16 ...)` pair for base hoisting.
+;; Zero-alloc gate checking whether `xs` has any `(add-i/sub-i/add-i12/sub-i12 16 ...); (ldr/str-r* _ 16 ...)` pair for base hoisting.
 (def- xa-be-a64-has-add16-regoff-p (xs)
   (cond
     ((or (null xs) (null (cdr xs))) nil)
     (t
      (let* ((ins (car xs)) (op (car ins)))
-       (if (and (or (eq op 'add-i) (eq op 'sub-i)) (equal (nth 1 ins) 16)
+       (if (and (or (eq op 'add-i) (eq op 'sub-i) (eq op 'add-i12) (eq op 'sub-i12)) (equal (nth 1 ins) 16)
                 (let ((nx (cadr xs)))
                   (and (xa-be-a64-lh-regoff-op-p (car nx)) (equal (nth 2 nx) 16))))
          t
@@ -2318,6 +2334,13 @@
 (def- xa-be-a64-peep-strip-ft-b (xs)
   (if (xa-be-a64-peep-has-ft-b-p xs) (xa-be-a64-peep-strip-ft-b-loop xs nil) xs))
 
+;; Post-emission structural verification respecting trap-only frameless `ccsw` conversion (0-slot `[x29-8]` trap bridge).
+(def- xa-be-a64-chk-post-ccsw (ir-list fr ccsw-fl-p noguard-p check-p)
+  (if (not check-p) (cons t nil)
+    (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr)
+      (if ccsw-fl-p 0 (xa-be-a64-fr-n-tot fr)) noguard-p
+      (if (or (xa-be-a64-fr-frameless-p fr) ccsw-fl-p) 0 (fx+ (xa-be-a64-fr-tot-below fr) 16)))))
+
 ;; Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 (def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra ev-p)
   (let* ((pgo (xa-cmod-pgo cmod))
@@ -2411,7 +2434,8 @@
              (ir-pre0 (if isr-p (car em) (xa-be-a64-peep-pre (car em))))
              (ir-pre (if (and (not isr-p) (not leaf-clone-p) (xa-air-o2-only-fn-p air-l-fn)
                               (not (and no-tc-p (mapp (xa-be-a64-fr-alloca-map fr)) (fx> (map-len (xa-be-a64-fr-alloca-map fr)) 0))))
-                       (xa-air-sbce-a64-base-ptr-ir-ex ir-pre0 single-ret-p raw-mv-p) ir-pre0))
+                       (xa-be-a64-pp-reuse-x16-and-sxtw (xa-air-sbce-a64-base-ptr-ir-ex ir-pre0 single-ret-p raw-mv-p))
+                       ir-pre0))
              (no-stk16-p (and (mapp data-map) (has data-map 'xa-leaf-no-stk16-fwd)))
              (gc-floor (if (xa-be-a64-fr-counted-p fr) (fx- -8 (fx* 8 (xa-be-a64-fr-n-tot fr))) -8))
              (ir-peep (if isr-p ir-pre (xa-be-a64-peephole-core-sv-bp3 ir-pre safe-slot-min has-sw call-use-m sv-m raw-mv-p bp-lbls no-stk16-p gc-floor)))
@@ -2433,23 +2457,16 @@
              (ir-pp (if (or isr-p leaf-cabi-p) ir-relo
                       (xa-be-a64-strip-sv-nomv (xa-be-a64-post-peep-fn ir-relo air-l-fn call-use-m single-ret-p raw-mv-p safe-slot-min (or has-vol isr-p)) air-l-fn)))
              (new-cmod (cdr sw-res))
-             (n-gc-slots (xa-be-a64-fr-n-tot fr))
-             (tot-bytes (xa-be-a64-fr-tot-below fr))
+             (ccsw-fl-p (and (not (eq ir-ccsw ir-trim)) (not (xa-be-a64-ir-uses-neg-fp-slot-p ir-ccsw))))
              (ir-list0 (if (or isr-p leaf-cabi-p (xa-be-a64-fr-frameless-p fr)) ir-pp
                          (xa-be-a64-compact-raw-frame-fn ir-pp air-l-fn no-tc-p noguard-p (xa-be-a64-fr-counted-p fr) has-fp ipra-lbl-m)))
-             (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
-                        ir-list0
-                        (xa-be-a64-dedup-trap-stubs ir-list0)))
-             (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn)))
-                       ir-dts0
+             (ir-dts0 (if (or isr-p leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks)) ir-list0 (xa-be-a64-dedup-trap-stubs ir-list0)))
+             (ir-dts (if (or isr-p (not (xa-be-a64-post-diet-p cmod1 air-l-fn))) ir-dts0
                        (xa-be-a64-post-diet-ex ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
                          (or leaf-cabi-p ev-p (xa-air-dt-unsafe-p blks 0 nblks))
-                         leaf-cabi-p safe-slot-min call-use-m raw-mv-p (xa-be-a64-fr-counted-p fr) gc-floor)))
+                         leaf-cabi-p safe-slot-min call-use-m raw-mv-p (and (xa-be-a64-fr-counted-p fr) (not ccsw-fl-p)) gc-floor)))
              (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
-             (min-guard (if (xa-be-a64-fr-frameless-p fr) 0 (fx+ tot-bytes 16)))
-             (chk (if check-p
-                    (xa-be-a64-check-ir-full ir-list (xa-be-a64-fr-counted-p fr) n-gc-slots noguard-p min-guard)
-                    (cons t nil)))
+             (chk (xa-be-a64-chk-post-ccsw ir-list fr ccsw-fl-p noguard-p check-p))
              (dfin (xa-dws-a64-finish-fn ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn loc-map vmap fr
                      (not (eq ir-rcs ir-tco)) (not (eq ir-list ir-pp)) new-cmod ev-p)))
         (if (null (car chk))
@@ -2457,12 +2474,10 @@
                         (cat fname (cat ": " (xa-be-a64-join-errs (cdr chk))))))
           (xa-air-ok
             (xa-be-a64-ev-payload ev-p (car dfin) (cdr dfin)
-              (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))
-                (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
-                  (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)
-                  on-ev)
-                (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
-                  (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)))
+              (let ((h (if leaf-cabi-p (xa-be-a64-leaf-param-homes air-l-fn leaf-plan loc-map vmap fr use-cnt-m) nil)))
+                (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p))))
+                  (list n-vregs (xa-be-a64-fr-n-tot fr) (xa-be-a64-fr-tot-below fr) (xa-air-ra-res-mode ra-res) h on-ev)
+                  (list n-vregs (xa-be-a64-fr-n-tot fr) (xa-be-a64-fr-tot-below fr) (xa-air-ra-res-mode ra-res) h)))
               (vec air-l-fn mfn ra-res emit-ord fn-lbl-map (car emr) (car em) vmap loc-map blk-lbl-map
                 (xa-be-a64-own-chain ev-p (if ev-p (cdr (xa-be-a64-ev-split (car emr) -1 -1 nil nil nil nil)) nil)
                   (list (car em) ir-pre ir-peep ir-tco ir-rcs ir-dss ir-trim ir-ccsw (car sw-res) ir-scm ir-thr ir-post

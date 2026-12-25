@@ -1207,7 +1207,7 @@
          (s3 (if in-dst s2 (xa-be-a64-v-put dst rc fr s2))))
     (if borrow (->> s3 (xa-be-a64-e4 'ldr-q rc 31 0) (xa-be-a64-e4 'add-i 31 31 16)) s3)))
 
-;; Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else baseline NEON.
+;; Lower signed byte or halfword dots: uses ARMv8.2-A `sdot` when `+dotprod` is enabled, else zero-spill baseline NEON in `v30`/`v31`.
 (def- xa-be-a64-emit-vsdot (dst args valtbl loc-map vmap fr data-map st)
   (let* ((acc (car args)) (a (nth 1 args)) (b (nth 2 args))
          (byte-p (equal (nth 0 (xa-be-x64-vec-info (xa-air-v-op-type a valtbl))) "i8")))
@@ -1215,17 +1215,25 @@
       (xa-be-a64-emit-vsdot-dp dst acc a b loc-map vmap fr data-map st)
       (let* ((pa (xa-be-a64-v-src a 30 loc-map vmap fr data-map st))
              (pb (xa-be-a64-v-src b 31 loc-map vmap fr data-map (cdr pa)))
+             (ra (car pa)) (rb (car pb))
              (rd (xa-be-a64-v-dst-reg dst 30))
-             (avoid (list rd (car pa) (car pb) (xa-be-a64-op-fpr-reg acc loc-map vmap fr)))
-             (r0 (xa-be-a64-pick-fpr-temp avoid))
-             (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
-             (s0 (->> (cdr pb) (xa-be-a64-e4 'sub-i 31 31 32) (xa-be-a64-e5 'stp-q-off r0 r1 31 0)))
-             (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 (car pa) (car pb) s0))
-             (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
-        (->> (cdr pc)
-          (xa-be-a64-e5 'v-add 's4 rd r0 (car pc)) (xa-be-a64-e5 'ldp-q-off r0 r1 31 0)
-          (xa-be-a64-e4 'add-i 31 31 32)
-          (xa-be-a64-v-put dst rd fr))))))
+             (fast-p (and (not (fx= ra 30)) (not (fx= rb 30)) (not (fx= ra 31)) (not (fx= rb 31)))))
+        (if fast-p
+          (let* ((s1 (xa-be-a64-vsdot-partials byte-p 30 31 ra rb (cdr pb)))
+                 (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
+            (->> (cdr pc)
+              (xa-be-a64-e5 'v-add 's4 rd 30 (car pc))
+              (xa-be-a64-v-put dst rd fr)))
+          (let* ((avoid (list rd ra rb (xa-be-a64-op-fpr-reg acc loc-map vmap fr)))
+                 (r0 (xa-be-a64-pick-fpr-temp avoid))
+                 (r1 (xa-be-a64-pick-fpr-temp (cons r0 avoid)))
+                 (s0 (->> (cdr pb) (xa-be-a64-e4 'sub-i 31 31 32) (xa-be-a64-e5 'stp-q-off r0 r1 31 0)))
+                 (s1 (xa-be-a64-vsdot-partials byte-p r0 r1 ra rb s0))
+                 (pc (xa-be-a64-v-src acc 31 loc-map vmap fr data-map s1)))
+            (->> (cdr pc)
+              (xa-be-a64-e5 'v-add 's4 rd r0 (car pc)) (xa-be-a64-e5 'ldp-q-off r0 r1 31 0)
+              (xa-be-a64-e4 'add-i 31 31 32)
+              (xa-be-a64-v-put dst rd fr))))))))
 
 ;; Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 ;; c's value: in place when the result shares c's register, else in the result register when it aliases neither
