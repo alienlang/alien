@@ -1,5 +1,6 @@
-;;; AMBC v1 load-time checks. The loader supplies bounded sections after checking the AMBC digest
-;;; and handles the schema, UTF-8 and string ranges. Mirrored wire facts are pinned in am_vm.c.
+;;; AMBC v1 load-time checks and pure i59 VM arithmetic leaves (am_vm_s_consts, am_vm_s_verify,
+;;; am_vm_s_arith). The loader supplies bounded sections after checking the AMBC digest and handles
+;;; the schema, UTF-8 and string ranges. Mirrored wire and VM constants are pinned in am_vm.c.
 
 ;; Read the tag with its three reserved zero bytes. Compare indices and immediates unsigned
 ;; so negative payloads cannot alias valid ones. Bias i59 by 2^58 before the range test.
@@ -88,3 +89,45 @@
         (if (and (!= op 21) (!= op 24) (!= op 25) (!= op 26)) (return -22)))
       (set! i (+ i 12)))
     (return (if (= pc words) 0 -22))))
+
+;; Evaluate one pure i59 arithmetic, shift, bitwise or ordered-comparison opcode (6..16, 18..19).
+;; Validates both operands as in-range i59 fixnums and writes *out only on AM_OK (0).
+(def am_vm_s_arith ((op i64) (x u64) (y u64) (out (ptr u64 mut))) -> i64
+  (let ((a i64 (sar (shl x 2) 5))
+        (b i64 (sar (shl y 2) 5))
+        (r i64 0))
+    (if (or (ptr-null? out) (!= (shl a 3) x) (!= (shl b 3) y))
+      (return -1))
+    (cond
+      ((= op 6) (set! r (+ a b)))
+      ((= op 18) (ptr-put-u64! out 0 (if (< a b) 17 9)) (return 0))
+      ((= op 7) (set! r (- a b)))
+      ((= op 19) (ptr-put-u64! out 0 (if (<= a b) 17 9)) (return 0))
+      ((u<= (- op 8) 2)
+       (let ((prod i64 (* a b)) (num i64 a) (den i64 b))
+         (if (= op 8)
+           (progn (set! num prod) (set! den (if (= a 0) 1 a)))
+           (if (= b 0) (return -3)))
+         (let ((q i64 (/ num den)))
+           (if (= op 8)
+             (progn (if (and (!= a 0) (!= q b)) (return -2)) (set! r prod))
+             (set! r (if (= op 9) q (- a (* q b))))))))
+      ((u<= (- op 11) 2)
+       (if (u> b 58) (return -4))
+       (let ((k i64 (+ b 5)))
+         (if (= op 11)
+           (progn
+             (if (!= (sar (shl a k) k) a) (return -2))
+             (set! r (shl a b)))
+           (set! r
+             (cond
+               ((= op 12) (sar a b))
+               ((= b 0) a)
+               (t (shr (shl a 5) k)))))))
+      ((= op 14) (set! r (bit-and a b)))
+      ((= op 15) (set! r (bit-or a b)))
+      ((= op 16) (set! r (bit-xor a b)))
+      (t (return -1)))
+    (if (!= (sar (shl r 5) 5) r) (return -2))
+    (ptr-put-u64! out 0 (shl r 3))
+    (return 0)))

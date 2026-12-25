@@ -6,6 +6,24 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Moved the 13 pure 59-bit integer arithmetic, shift, bitwise and ordered-comparison VM opcodes (`vm_arith`)
+  out of `ext/touch/core/am_vm.c` into the hidden Typed Alien-S leaf `am_vm_s_arith` in
+  `ext/touch/core/am_vm_leaf_s.aln` (`size.ext_touch.loc` `-26` LOC, `-1,135` C bytes; unrelated Pure Alien
+  app rows do not link `am_vm.c` and are excluded). Representative linked whole-artifact sizes (`before -> after`):
+  x86-64 `libalien_touch_jni.so` (Clang 21 + `ld.lld` stripped `-Os` `248,648 -> 248,232 B` `-416 B`, `-O2`
+  `291,408 -> 290,944 B` `-464 B`; Clang 23 + GNU `ld.bfd` stripped `0 B` at `-Os` `251,776 B` and `-O2`
+  `296,824 B` with `.text` `-430/-332 B`, unstripped `+40 B` strictly from non-allocated `.symtab`/`.strtab`
+  metadata `24+14+2` for hidden `am_vm_s_arith`, not a section-transfer waiver); AArch64 freestanding core
+  proxy `libam_core_{rel,dev,aot}.so` (`aarch64-linux-android29`, Clang 21 + `ld.lld` stripped, 4K/16K: `-Os`
+  rel `114,688 -> 114,432 B` `-256 B`, dev `135,360 -> 135,104 B` `-256 B`, AOT `105,920 B` `0 B`; `-O2` rel
+  `141,568 -> 141,376 B` `-192 B`, dev `166,656 -> 166,464 B` `-192 B`, AOT `130,496 B` `0 B`; proxy only,
+  with true Android NDK APK and Apple/iOS final links honestly skipped on Linux); Wasm32 (Clang 21 + `wasm-ld`
+  raw/gz9): release `87,172/42,613 -> 86,761/42,551 B` (`-411/-62 B`), dev `107,557/51,762 -> 107,147/51,734 B`
+  (`-410/-28 B`), AOT `62,474/30,322 B` unchanged, `0 B` leaf shadow stack. Single-`cond` dispatch with direct
+  `&r[a]` writes cuts x86-64 Callgrind `am_vm_invoke` instructions by `9.1%-33.6%` on the hot
+  `CMP_LT/JMP_IF_FALSE/ADD/JMP` loop (not app-wide), while an all-13-op mixed loop is `-7.5%` at Clang 23 `-Os`,
+  `-1.6%` at GCC 11 `-O2`, and `~2-3%` higher at Clang 23 `-O2` depending on operand mix (`+2.1%` builder,
+  `+3.1%` independent). Backed by 8-target audits, C11 oracle fuzzing and 85 exact-exit leaf mutants.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes

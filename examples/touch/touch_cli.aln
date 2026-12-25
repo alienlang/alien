@@ -1628,8 +1628,8 @@
                              "in Other Linker Flags. For non-AOT-only AMBC builds (removing `ALIEN_TOUCH_AOT_ONLY`), "
                              "also compile `ext/touch/core/am_vm_leaf_s.aln` (`--alien-s --hidden --target "
                              "aarch64-apple-ios --minos 15.0 -O2 --verify-ir`), link `am_vm_leaf_s_ios_arm64.o`, "
-                             "and pass `-unexported_symbol _am_vm_s_consts -unexported_symbol _am_vm_s_verify` "
-                             "to `ld -r`.\n"
+                             "and pass `-unexported_symbol _am_vm_s_consts -unexported_symbol _am_vm_s_verify "
+                             "-unexported_symbol _am_vm_s_arith` to `ld -r`.\n"
                              "3. Register `am_aot` via `AMUIKitViewController` and optional `AMSwiftUIBridge.register(...)`.\n"))
                  (rt-dir (cat art-dir "/alien_touch_runtime"))
                  (alien (if (sh/file-p "build/alien") "build/alien" "alien"))
