@@ -4,7 +4,7 @@
 (module html5_ent
   (export html-entity-match html-numeric-ref html-push-utf8 html-decode-refs html-ref-needs-decode?
           html-decode-refs-i64 html-ref-needs-decode-i64? html-decode-into-buf html-decode-into-u8 html-decode-into-u8-fast
-          html-decode-until-lt html-decode-until-lt-fast html-decode-until-lt-cold html-decode-until-lt-resume html-decode-esc-into-buf)
+          html-decode-until-lt html-decode-until-lt-fast html-decode-until-lt-cold html-decode-until-lt-resume html-decode-esc-into-buf ent-eq?)
 
   ;; First half of the packed named-reference table (names AElig through the midpoint, sorted by bytes).
   (def- ent-src-1 () -> str
@@ -426,26 +426,29 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Non-acyclic single-byte read wrapper keeping cold table/entity lookups compact.
   (def- b-at ((s str) (i i64)) -> i64 (if (fx< (len s) 0) (b-at s i) (byte s i)))
 
-  ;; Read one 7-bit LEB128 varint at `tb[p..)`, returning packed `(next-p << 24) | val`.
-  (def- read-var ((tb str) (p i64) (sh i64) (acc i64)) -> i64
-    (let* ((b (b-at tb p)) (v (fxor acc (fxshl (fxand b 127) sh))))
-      (if (fx< b 128) (fxor (fxshl (fx+ p 1) 24) v) (read-var tb (fx+ p 1) (fx+ sh 7) v))))
+  ;; Walk `left + 1` varint deltas from `tb[p..)` (`sh` = bit offset inside the current varint), returning cumulative `cp1`.
+  ;; Runs of seven one-byte deltas are summed in one step.
+  (def- sum-var ((tb str) (p i64) (left i64) (sh i64) (acc i64)) -> i64
+    (let ((w (if (and (fx= sh 0) (fx>= left 7) (fx<= (fx+ p 7) (len tb))) (bytes-u56-at tb p) 128)))
+      (if (fx= (fxand w 36170086419038336) 0)
+        (let* ((e (fx+ (fxand w 71777214294589695) (fxand (fxshr w 8) 71777214294589695))) (f (fx+ e (fxshr e 32))))
+          (sum-var tb (fx+ p 7) (fx- left 7) 0 (fx+ acc (fxand (fx+ f (fxshr f 16)) 65535))))
+        (let* ((b (b-at tb p)) (acc1 (fx+ acc (fxshl (fxand b 127) sh))))
+          (cond ((fx>= b 128) (sum-var tb (fx+ p 1) left (fx+ sh 7) acc1))
+                ((fx<= left 0) acc1)
+                (t (sum-var tb (fx+ p 1) (fx- left 1) 0 acc1)))))))
 
-  ;; Walk `left + 1` varint deltas from `tb[p..)`, returning cumulative `cp1`.
-  (def- sum-var ((tb str) (p i64) (left i64) (acc i64)) -> i64
-    (let* ((rv (read-var tb p 0 0)) (nx (fxshr rv 24)) (acc1 (fx+ acc (fxand rv 16777215))))
-      (if (fx<= left 0) acc1 (sum-var tb nx (fx- left 1) acc1))))
+  ;; Offset just past `left` varints from `tb[p..)`.
+  (def- skip-var ((tb str) (p i64) (left i64)) -> i64
+    (if (fx<= left 0) p (skip-var tb (fx+ p 1) (if (fx< (b-at tb p) 128) (fx- left 1) left))))
 
   ;; Decode 2-cp pair entity at 0-based pair index `rem` starting at `tb[p..)` across the 8 `cp2` groups.
-  (def- pair-cps ((tb str) (p i64) (rem i64) (g i64) (skip i64)) -> i64
-    (cond
-      ((fx> skip 0) (pair-cps tb (fxshr (read-var tb p 0 0) 24) rem g (fx- skip 1)))
-      (t (let ((cnt (b-at tb (fx+ 12 g))))
-           (if (fx>= rem cnt)
-             (pair-cps tb p (fx- rem cnt) (fx+ g 1) cnt)
-             (let ((cp1 (sum-var tb p rem 0))
-                   (cp2 (case g ((0) 106) ((1) 817) ((2) 819) ((3) 824) ((4) 8202) ((5) 8402) ((6) 8421) (else 65024))))
-               (fxor cp1 (fxshl cp2 21))))))))
+  (def- pair-cps ((tb str) (p i64) (rem i64) (g i64)) -> i64
+    (let ((cnt (b-at tb (fx+ 12 g))))
+      (if (fx>= rem cnt)
+        (pair-cps tb (skip-var tb p cnt) (fx- rem cnt) (fx+ g 1))
+        (fxor (sum-var tb p rem 0 0)
+              (fxshl (case g ((0) 106) ((1) 817) ((2) 819) ((3) 824) ((4) 8202) ((5) 8402) ((6) 8421) (else 65024)) 21)))))
 
   ;; Return `k`-th `|`-delimited span `(start << 16) | len` in `ent-tok-dict` (`0`-based).
   (def- ent-dict-span ((dict str) (i i64) (k i64)) -> i64
@@ -461,19 +464,23 @@ zscr:1D4CF zwj:200D zwnj:200C")
           (let* ((d (ent-tok-dict)) (sp (ent-dict-span d 0 (fx- b 1))) (di (fxshr sp 16)) (dl (fxand sp 65535)))
             (and (fx<= (fx+ k dl) ln) (ent-eq? d di s (fx+ i k) dl 0) (ent-eq-tok? tb (fx+ off 1) end s i ln (fx+ k dl))))))))
 
-  ;; Zero-alloc name search in `tb[pos..hi)` (`fixed?=t`: stride `r`, else space-delimited) matching `(fc0, s[i+1..i+r))`, returning 0-based ordinal or `-1`.
-  (def- find-ent-idx ((tb str) (pos i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (fc0 i64) (fixed? bool)) -> i64
+  ;; Zero-alloc search among the space-delimited token-encoded names `tb[pos..hi)` for first byte `c0` followed by
+  ;; `s[i+1..i+r)`, returning its 0-based ordinal or `-1`.
+  (def- find-ent-idx ((tb str) (pos i64) (hi i64) (idx i64) (s str) (i i64) (r i64) (c0 i64)) -> i64
     (if (fx>= pos hi) -1
-      (let* ((e1 (if fixed? (fx+ pos r) (let ((e (bytes-find-byte-in tb pos hi 32))) (if (fx< e 0) hi e))))
-             (nx (if fixed? e1 (fx+ e1 1))))
-        (if (and (fx= (b-at tb pos) fc0)
-                 (if fixed? (ent-eq? tb (fx+ pos 1) s (fx+ i 1) (fx- r 1) 0)
-                   (ent-eq-tok? tb (fx+ pos 1) e1 s (fx+ i 1) (fx- r 1) 0)))
-          idx
-          (find-ent-idx tb nx hi (fx+ idx 1) s i r fc0 fixed?)))))
+      (let ((e (bytes-find-byte-in tb pos hi 32)))
+        (if (and (fx= (b-at tb pos) c0) (ent-eq-tok? tb (fx+ pos 1) e s (fx+ i 1) (fx- r 1) 0)) idx
+          (find-ent-idx tb (fx+ e 1) hi (fx+ idx 1) s i r c0)))))
+
+  ;; Zero-alloc search among the verbatim names of stride `r` in `tb[pos..hi)` whose first two bytes are `k2`, returning the
+  ;; offset of the one equal to `s[i..i+r)` or `-1`.
+  (def- find-fixed ((tb str) (pos i64) (hi i64) (s str) (i i64) (r i64) (k2 i64)) -> i64
+    (cond ((fx>= pos hi) -1)
+          ((and (fx= (bytes-u16-at tb pos) k2) (ent-eq? tb pos s i r 2)) pos)
+          (t (find-fixed tb (fx+ pos r) hi s i r k2))))
 
   ;; True when record name at `tb[off..off+ln)` equals `s[i..i+ln)`.
-  (def- ent-eq? ((tb str) (off i64) (s str) (i i64) (ln i64) (k i64)) -> bool
+  (def ent-eq? ((tb str) (off i64) (s str) (i i64) (ln i64) (k i64)) -> bool
     (cond ((fx>= k ln) t)
           ((fx= (b-at tb (fx+ off k)) (b-at s (fx+ i k))) (ent-eq? tb off s i ln (fx+ k 1)))
           (t nil)))
@@ -499,7 +506,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
   ;; Returns packed `cp1 | (bln << 42)` (`0` when unmatched).
   (def- legacy-scan ((tb str) (off i64) (hi i64) (idx i64) (s str) (i i64) (maxln i64) (bidx i64) (bln i64)) -> i64
     (if (fx>= off hi)
-      (if (fx< bidx 0) 0 (fxor (sum-var tb (u16-at tb 4) bidx 0) (fxshl bln 42)))
+      (if (fx< bidx 0) 0 (fxor (sum-var tb (u16-at tb 4) bidx 0 0) (fxshl bln 42)))
       (let* ((e (bytes-find-byte-in tb off hi 32)) (rl (fx- e off)))
         (if (and (fx> rl bln) (fx<= rl maxln) (ent-eq? tb off s i rl 0))
           (legacy-scan tb (fx+ e 1) hi (fx+ idx 1) s i maxln idx rl)
@@ -533,23 +540,22 @@ zscr:1D4CF zwj:200D zwnj:200C")
                     (t 0))))
       (if (fx= b 0) 0 (fx+ (if (fx< c0 97) b (fx- b 6)) c0))))
 
-  ;; Lookup exact semicolon-terminated named reference `s[i..i+r)` in fixed-stride length-bucketed `tb` (zero heap allocations).
+  ;; Zero-alloc lookup of the exact semicolon-terminated named reference `s[i..i+r)`: length bucket, astral math pattern,
+  ;; legacy names, Upper/Lower-folded pairs, then two-scalar names.
   (def- lookup-semi ((tb str) (s str) (i i64) (r i64) (c0 i64)) -> i64
-    (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2)))
-           (k1 (find-ent-idx tb (u16-at tb bo) (u16-at tb (fx+ bo 4)) 0 s i r c0 (fx< bk 7))))
-      (if (fx>= k1 0) (sum-var tb (u16-at tb (fx+ bo 2)) k1 0)
-        (let ((am (if (or (fx= r 3) (fx= r 4)) (astral-math-ref s i r c0) 0)))
-          (if (fx> am 0) am
-            (let* ((le (u16-at tb 0)) (ue (u16-at tb 2))
-                   (kl (if (and (fx<= r 6) (leg-c0? c0)) (find-ent-idx tb 56 le 0 s i r c0 nil) -1)))
-              (if (fx>= kl 0) (sum-var tb (u16-at tb 4) kl 0)
-                (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
-                       (ku (if (and (fx<= r 7) (not (fx= uc0 81))) (find-ent-idx tb le ue 0 s i r uc0 nil) -1)))
-                  (if (fx>= ku 0)
-                    (let ((c (sum-var tb (u16-at tb 6) ku 0)))
-                      (if (fx>= c0 97) (fx+ c (if (fx< c 512) 1 32)) c))
-                    (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (u16-at tb 52) (u16-at tb 4) 0 s i r c0 nil) -1)))
-                      (if (fx>= kp 0) (pair-cps tb (u16-at tb 10) kp 0 0) 0)))))))))))
+    (let* ((bk (if (fx> r 8) 7 (fx- r 2))) (bo (fx+ 20 (fxshl bk 2))) (b0 (u16-at tb bo)) (b1 (u16-at tb (fx+ bo 4)))
+           (k1 (if (fx= bk 7) (find-ent-idx tb b0 b1 0 s i r c0)
+                 (let ((p (find-fixed tb b0 b1 s i r (u16-at s i)))) (if (fx< p 0) p (fx/ (fx- p b0) r)))))
+           (am (if (fx>= k1 0) (sum-var tb (u16-at tb (fx+ bo 2)) k1 0 0) (astral-math-ref s i r c0))))
+      (if (fx> am 0) am
+        (let* ((le (u16-at tb 0)) (kl (if (and (fx<= r 6) (leg-c0? c0)) (find-ent-idx tb 56 le 0 s i r c0) -1)))
+          (if (fx>= kl 0) (sum-var tb (u16-at tb 4) kl 0 0)
+            (let* ((uc0 (if (fx>= c0 97) (fx- c0 32) c0))
+                   (ku (if (and (fx<= r 7) (not (fx= uc0 81))) (find-ent-idx tb le (u16-at tb 2) 0 s i r uc0) -1)))
+              (if (fx>= ku 0)
+                (let ((c (sum-var tb (u16-at tb 6) ku 0 0))) (if (fx= c0 uc0) c (fx+ c (if (fx< c 512) 1 32))))
+                (let ((kp (if (and (fx>= r 3) (c0-in-mask? 167819874934784 c0)) (find-ent-idx tb (u16-at tb 52) (u16-at tb 4) 0 s i r c0) -1)))
+                  (if (fx>= kp 0) (pair-cps tb (u16-at tb 10) kp 0) 0)))))))))
 
   ;; html-entity-match on an in-range s[i..n), packed as `cp1 | (cp2 << 21) | (consumed << 42)`.
   (def- entity-match ((s str) (i i64) (n i64)) -> i64
@@ -684,36 +690,27 @@ zscr:1D4CF zwj:200D zwnj:200C")
     (let (((sb1 !strbuf) (push-utf8 sb c1)))
       (if (fx= c2 0) sb1 (push-utf8 sb1 c2))))
 
-  ;; Classifies the reference at the `&` at k, returning `(cps . next)` where `cps = -1` for a literal `&`
-  ;; else `cp1 | (cp2 << 21)`.
-  (def- ref-end ((s str) (k i64) (b i64) (attr bool)) -> (pair i64 i64)
-    (let ((c (if (fx< (fx+ k 1) b) (b-at s (fx+ k 1)) -1)))
-      (cond
-        ((fx= c 35)
-         (let* ((nr (numeric-ref s (fx+ k 2) b)) (used (fxand nr 4294967295)))
-           (if (fx= used 0) (cons -1 (fx+ k 1)) (cons (fxshr nr 32) (fx+ (fx+ k 2) used)))))
-        ((alnum? c)
-         (let* ((er (entity-match s (fx+ k 1) b)) (used (fxshr er 42)) (nx (fx+ (fx+ k 1) used)))
-           (cond
-             ((fx= used 0) (cons -1 (fx+ k 1)))
-             ((and attr (not (fx= (b-at s (fx- nx 1)) 59)) (fx< nx b)
-                   (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d))))
-              (cons -1 (fx+ k 1)))
-             (t (cons (fxand er 4398046511103) nx)))))
-        (t (cons -1 (fx+ k 1))))))
+  ;; Named reference at the `&` at k packed as in entity-match, or 0 for a literal `&` (attribute rules when attr holds).
+  (def- name-ref ((s str) (k i64) (b i64) (attr bool)) -> i64
+    (let* ((p (fx+ k 1)) (er (if (and (fx< p b) (alnum? (b-at s p))) (entity-match s p b) 0)) (nx (fx+ p (fxshr er 42))))
+      (if (and attr (fx> er 0) (fx< nx b) (not (fx= (b-at s (fx- nx 1)) 59))
+               (let ((d (b-at s nx))) (or (fx= d 61) (alnum? d)))) 0 er)))
 
   ;; Copies s[i..b) into sb decoding references and replacing NUL with U+FFFD.
   (def- decode-loop ((s str) (i i64) (b i64) (attr bool) (sb !strbuf)) -> !strbuf
     (if (fx>= i b) sb
-      (let* ((j (special-end s i b))
+      (let* ((j (special-end s i b)) (p (fx+ j 1))
              ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
         (cond
           ((fx>= j b) sb1)
-          ((fx= (b-at s j) 0) (decode-loop s (fx+ j 1) b attr (push-utf8 sb1 65533)))
-          (t (let* ((rp (ref-end s j b attr)) (cps (car rp)) (nx (cdr rp)))
-               (if (fx< cps 0)
-                 (decode-loop s nx b attr (strbuf-push-byte! sb1 38))
-                 (decode-loop s nx b attr (push-pair sb1 (fxand cps 2097151) (fxshr cps 21))))))))))
+          ((fx= (b-at s j) 0) (decode-loop s p b attr (push-utf8 sb1 65533)))
+          ((and (fx< p b) (fx= (b-at s p) 35))
+           (let* ((nr (numeric-ref s (fx+ p 1) b)) (used (fxand nr 4294967295)))
+             (if (fx= used 0) (decode-loop s p b attr (strbuf-push-byte! sb1 38))
+               (decode-loop s (fx+ (fx+ p 1) used) b attr (push-utf8 sb1 (fxshr nr 32))))))
+          (t (let ((er (name-ref s j b attr)))
+               (if (fx= er 0) (decode-loop s p b attr (strbuf-push-byte! sb1 38))
+                 (decode-loop s (fx+ p (fxshr er 42)) b attr (push-pair sb1 (fxand er 2097151) (fxand (fxshr er 21) 2097151))))))))))
 
   ;; Decodes character references in s[a..b) for i64 bounds clamped to s (avoids polymorphic BigInt compare).
   (def html-decode-refs-i64 ((s str) (a i64) (b i64) (attr bool)) -> str
@@ -734,7 +731,7 @@ zscr:1D4CF zwj:200D zwnj:200C")
       (go go (- (len w) 1) 0)))
 
   ;; Fast single-word decoder for the 14 most frequent semicolon-terminated entities at j (just at `&`),
-  ;; returning packed (consumed << 24) | cp, or 0 to fall back to ref-end.
+  ;; returning packed (consumed << 24) | cp, or 0 to fall back to name-ref.
   (def- fast-ent-pack ((s str) (j i64) (b i64)) -> i64
     (let ((p (fx+ j 1))
           (rem (fx- b (fx+ j 1))))
@@ -951,16 +948,17 @@ zscr:1D4CF zwj:200D zwnj:200C")
       (if (fx= (b-at s p) 35)
         (let* ((nr (numeric-ref s (fx+ j 2) b)) (used (fxand nr 4294967295)))
           (if (fx= used 0) (fxshl p 22) (fxor (fxshl (fx+ (fx+ j 2) used) 22) (fx+ (fxshr nr 32) 1))))
-        (let* ((rp (ref-end s j b attr)) (cps (car rp)) (nx (cdr rp)))
-          (if (and (fx>= cps 0) (not (fx= (fxshr cps 21) 0))) -1 (fxor (fxshl nx 22) (if (fx< cps 0) 0 (fx+ (fxand cps 2097151) 1))))))))
+        (let ((er (name-ref s j b attr)))
+          (cond ((fx= er 0) (fxshl p 22)) ((fx> (fxand (fxshr er 21) 2097151) 0) -1)
+                (t (fxor (fxshl (fx+ p (fxshr er 42)) 22) (fx+ (fxand er 2097151) 1))))))))
 
   ;; Handles the 92 two-codepoint named references without bringing `bind` into hot decode-buf-loop.
   (def- ent-cold-pair-push ((sb !strbuf) (s str) (j i64) (b i64) (attr bool)) -> !strbuf
-    (let ((cps (car (ref-end s j b attr)))) (push-pair sb (fxand cps 2097151) (fxshr cps 21))))
+    (let ((er (name-ref s j b attr))) (push-pair sb (fxand er 2097151) (fxand (fxshr er 21) 2097151))))
 
   ;; Returns next offset after a two-codepoint named reference.
   (def- ent-cold-pair-nx ((s str) (j i64) (b i64) (attr bool)) -> i64
-    (cdr (ref-end s j b attr)))
+    (fx+ (fx+ j 1) (fxshr (name-ref s j b attr) 42)))
 
   ;; Fast numeric character reference decoder for `&#...;` returning `(advance << 32) | utf8_le_bytes`, or 0 for fallback.
   (def- fast-num-utf8 ((s str) (j i64) (b i64)) -> i64
@@ -1606,8 +1604,8 @@ zscr:1D4CF zwj:200D zwnj:200C")
               (let ((pk (fast-ent-pack! s j b)))
                 (if (fx> pk 0)
                   (html-decode-esc-into-buf (push-esc-cp! sb1 (fxand pk 16777215) attr?) s (fx+ j (fxshr pk 24)) b -1 attr? esc-mode cap)
-                  (let* ((rp (ref-end s j b attr?)) (cps (car rp)) (nx (cdr rp)))
-                    (if (fx< cps 0)
+                  (let* ((er (name-ref s j b attr?)) (nx (fx+ (fx+ j 1) (fxshr er 42))))
+                    (if (fx= er 0)
                       (html-decode-esc-into-buf (strbuf-push-str! sb1 "&amp;") s nx b -1 attr? esc-mode cap)
-                      (let* ((cp2 (fxshr cps 21)) ((sb2 !strbuf) (push-esc-cp! sb1 (fxand cps 2097151) attr?)))
+                      (let* ((cp2 (fxand (fxshr er 21) 2097151)) ((sb2 !strbuf) (push-esc-cp! sb1 (fxand er 2097151) attr?)))
                         (html-decode-esc-into-buf (if (fx= cp2 0) sb2 (push-esc-cp! sb2 cp2 attr?)) s nx b -1 attr? esc-mode cap)))))))))))))
