@@ -404,7 +404,9 @@
            (if (null nv) nil (st/fresh-tpm-dev nv has-seed seed tamper)))))))
 
   ;; Execute one queued vTPM CRB request with atomic 3-barrier persistence and M1 session rollback.
-  (def tpm-handle-request ((dev st/TpmDev) (cmd str) (path str) (tmp-path str) (dir-fd i64) (inj-dirsync i64))
+  ;; Test-only sync-stall-ms delays just the first commit of a blank TPM, like a cold filesystem fsync.
+  (def tpm-handle-request ((dev st/TpmDev) (cmd str) (path str) (tmp-path str) (dir-fd i64)
+                           (inj-dirsync i64) (sync-stall-ms i64))
     -> TpmReqRes !ffi
     (let* ((res (exec-cmd dev (st/TpmDev-durable-nv dev) cmd))
            (rsp0 (ops/CmdRes-rsp res))
@@ -430,6 +432,7 @@
                              (st/TpmDev-with-sessions dev1 (st/TpmDev-sessions dev)))
              (progn
                (ffi-write-bytes buf blen blob)
+               (if (and (fx> sync-stall-ms 0) (fx= (st/TpmNvState-durable-seq nv1) 0)) (host/host-stall-ms sync-stall-ms) 0)
                (let ((prc (host/host-atomic-write tmp-path path dir-fd buf blen inj-dirsync)))
                  (ffi-zeroize! buf blen)
                  (ffi-free-buf buf blen)

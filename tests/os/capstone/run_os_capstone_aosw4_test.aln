@@ -18,7 +18,7 @@
 (import os.whole_audit_v4 :as v4)
 (import os_kvm_test_helpers :only (report kvm-available-p))
 (import os_test_util :only (find-work has-sub parse-kv-after tally w3-common-args))
-(import os_test_io :only (all-files-p rm-state))
+(import os_test_io :only (all-files-p rm-state with-kvm-work-dir))
 (import os_test_text :only (audit-dig-of))
 (import os_test_check :only (make-blank-r3-disk))
 
@@ -301,4 +301,4 @@
               (if (not (equal explicit-work "")) (run-offline-suite explicit-work)
                 (sh/with-temp-dir "alien_os_capstone_aosw4" (lambda ((work str)) (run-offline-suite work))))))
       ((not (equal explicit-work "")) (run-live-suite explicit-work))
-      (t (sh/with-temp-dir "alien_os_capstone_aosw4" (lambda ((work str)) (run-live-suite work)))))))
+      (t (with-kvm-work-dir "alien_os_capstone_aosw4" (lambda ((work str)) (run-live-suite work)))))))

@@ -1,0 +1,48 @@
+;;; tests/os/capstone/os_crb_budget_probe.aln -- Pure-Alien FFI probe pinning ktpm2_crb_step's per-op command budget.
+;;; Built with `alien --strict-types --out-obj` and linked against the production TPM leaf object. It drives
+;;; the leaf with a synthetic clock, so the 10 s and 1 s budgets are checked to the nanosecond without waiting.
+
+(extern-c c-crb-step "ktpm2_crb_step" ((r c-ptr) (rl u64) (io c-ptr) (il u64) (now i64)) -> i64)
+
+;; Advances one CRB transaction over regs[4096] and io[8160], now ns after a nonzero start time.
+(def- step ((rg int) (io int) (now int)) -> int !ffi
+  (c-crb-step rg 4096 io 8160 (+ 7000000000 now)))
+
+;; Prepares an idle device and one 12-byte command for op, then starts it at time 0; t when the leaf set CTRL_START.
+(def- start-cmd ((rg int) (io int) (op i64)) -> bool !ffi
+  (ffi-memset rg 0 4096)
+  (ffi-memset io 0 8160)
+  (ffi-write-i64 io 7936 2) (ffi-write-i64 io 7944 1) (ffi-write-i64 io 7960 12)
+  (ffi-write-i64 io 8000 (fxor op 256))
+  (and (= (step rg io 0) 16) (= (ffi-read-i32 rg 76) 1)))
+
+;; Completes the command with a 10-byte success response and clears CTRL_START.
+(def- complete-cmd ((rg int)) -> bool !ffi
+  (ffi-write-u8 rg 128 128) (ffi-write-u8 rg 129 1) (ffi-write-u8 rg 133 10)
+  (ffi-write-i32 rg 76 0)
+  t)
+
+;; For one op with budget b: still waiting at b, faulted with goIdle at b + 1, and a completed reply always accepted.
+(def- op-ok ((rg int) (io int) (op i64) (b int)) -> bool !ffi
+  (and (start-cmd rg io op)
+       (= (step rg io b) 16) (= (ffi-read-i32 rg 64) 0)
+       (complete-cmd rg) (= (step rg io b) 0) (= (ffi-read-u8 io 3968) 128) (= (ffi-read-i64 io 7976) 10)
+       (start-cmd rg io op)
+       (= (step rg io (+ b 1)) 1) (= (ffi-read-i32 rg 64) 2)
+       (progn (ffi-write-i32 rg 68 2) (= (step rg io (+ b 2)) -119))
+       (start-cmd rg io op)
+       (complete-cmd rg) (= (step rg io (+ b 1)) 0)))
+
+;; Checks ops op..4 and returns the first failing op, or -1.
+(def- first-bad ((rg int) (io int) (op i64)) -> i64 !ffi
+  (cond
+    ((fx> op 4) -1)
+    ((op-ok rg io op (if (fx= op 0) 10000000000 1000000000)) (first-bad rg io (fx+ op 1)))
+    (t op)))
+
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((rg (ffi-alloc-buf 4096)) (io (ffi-alloc-buf 8160)) (bad (first-bad rg io 0)))
+    (ffi-free-buf rg 4096)
+    (ffi-free-buf io 8160)
+    (print (if (fx< bad 0) "CRB_BUDGET_OK ops=5" (cat "CRB_BUDGET_FAIL op=" (str bad))))
+    (if (fx< bad 0) 0 1)))

@@ -3601,7 +3601,7 @@ See [`lib/SCRIPTING.md`](../lib/SCRIPTING.md) for the complete API, capability t
 - **`sh`:**
   - **File:** [`lib/sh.aln`](../lib/sh.aln)
   - **Capabilities (max):** `pure` + `!io !fs-ro !fs !exec !actors !try`
-  - **Key Exports & Role:** Pure path helpers (`dirname`, `basename`, `path-join`), zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` atomic writes (`write-atomic`), env/temp/copy/chmod/tool discovery (`getenv*`, `which`, `nproc`, `find-*`, `mktemp-*`, `with-temp-dir`), and process execution / parallel actor waves (`exec-*`, `run-parallel`).
+  - **Key Exports & Role:** Pure path helpers (`dirname`, `basename`, `path-join`), zero-fork `!fs-ro` queries (`cwd`, `abs-path`, `symlink-p`, `exists-p`, `file-p`, `dir-p`, `exec-p`, `file-size`, `rand-hex`), `!fs !try` atomic writes (`write-atomic`), env/temp/copy/chmod/tool discovery (`getenv*`, `which`, `nproc`, `find-*`, `mktemp-*`, `with-temp-dir`, `with-temp-dir-in`), and process execution / parallel actor waves (`exec-*`, `run-parallel`).
 - **`bench`:**
   - **File:** [`lib/bench.aln`](../lib/bench.aln)
   - **Capabilities (max):** `pure` + `!io !fs !exec`

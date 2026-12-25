@@ -4936,7 +4936,7 @@ test-os-capstone-aosw4: build/alien build/alien-compiler build/alien-ir-verify b
 
 test-os-capstone-dyn-pkg: build/alien build/alien-compiler build/alien-ir-verify build/alien-run build/alien-pkg
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	./build/alien-run --lib-dir lib tests/os/capstone/run_os_capstone_dyn_pkg_test.aln --require-kvm
+	./build/alien-run --lib-dir lib --lib-dir tests/os tests/os/capstone/run_os_capstone_dyn_pkg_test.aln --require-kvm
 
 # Pure Typed Alien-S web unikernel: --verify-ir build, then live /dev/kvm + vhost-net raw-frame wire conformance
 # (1 and 4 vCPUs, poll and halt) inside a private user + network namespace (needs /dev/kvm, /dev/vhost-net, go).

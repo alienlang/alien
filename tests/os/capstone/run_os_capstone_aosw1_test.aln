@@ -10,7 +10,7 @@
 (import str :as s)
 (import os_kvm_test_helpers :only (report kvm-available-p))
 (import os_test_util :only (find-work has-sub parse-kv parse-kv-after tally w3-common-args))
-(import os_test_io :only (all-files-p rm-state))
+(import os_test_io :only (all-files-p rm-state with-kvm-work-dir))
 (import os_test_text :only (audit-codes bind-hex))
 (import os_test_check :only (make-blank-r3-disk))
 
@@ -409,7 +409,7 @@
       (print (cat "CAPSTONE-AOSW1 SUMMARY: pass=" (str npass) " fail=" (str nfail) " skip=" (str nskip)))
       (if (fx= nfail 0) 0 1))))
 
-;; Entrypoint: parse [--require-kvm] [WORKDIR]; defaults to a fresh auto-cleaned sh/with-temp-dir when WORKDIR is omitted.
+;; Entrypoint: parse [--require-kvm] [WORKDIR]; defaults to a fresh auto-cleaned with-kvm-work-dir when WORKDIR is omitted.
 (def xa-cli-main () -> i64 (!fs !fs-ro !io !exec !try)
   (let* ((args (cdr (sys-argv)))
          (req-kvm (not (null (member "--require-kvm" args))))
@@ -424,4 +424,4 @@
        (progn (sh/exec-timeout 10 nil (list "mkdir" "-p" explicit-work) "")
               (run-suite explicit-work)))
       (t
-       (sh/with-temp-dir "alien_os_capstone_aosw1" (lambda ((work str)) (run-suite work)))))))
+       (with-kvm-work-dir "alien_os_capstone_aosw1" (lambda ((work str)) (run-suite work)))))))
