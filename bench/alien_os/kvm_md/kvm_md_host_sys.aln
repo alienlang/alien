@@ -1,0 +1,969 @@
+;;; Typed Alien-S host of the K3 benchmark, part 4 of 6: output, exits, watchdog, files, guest page tables, KVM setup
+;;; and KVM_RUN.
+;;;
+;;; x is the arena of the calling thread, io always the main thread's. fail, die, probe_fail and quit end the process: a
+;;; call to them in statement position never comes back. Only the owning thread touches a kvm_run page. The SIGALRM
+;;; handler and the other thread never do, so unmapping it cannot race with them.
+
+;; ---- Output and exits ----
+
+;; Host address of offset off in the arena of x.
+(def- here ((x (slice u8)) (off i64)) -> i64 (return (+ (field-get K3 addr x 0) off)))
+
+;; Positive errno of raw system call result r, or 0 for success.
+(def- err ((r i64)) -> i64 (return (if (and (< r 0) (>= r -4095)) (- 0 r) 0)))
+
+;; Writes the text line of x to fd and empties it. Returns 0 or the errno.
+(def- flush ((x (slice u8 mut)) (fd i64)) -> i64
+  (let ((done i64 0) (n i64 (field-get K3 pos x 0)))
+    (field-put! K3 pos x 0 0)
+    (while (< done n)
+      (let ((r i64 (linux-syscall SYS_write fd (call-leaf here x (+ $line done)) (- n done))))
+        (if (= r (- 0 EINTR)) (continue))
+        (if (<= r 0) (return (if (= r 0) EIO (call-leaf err r))))
+        (set! done (+ done r))))
+    (return 0)))
+
+(def- say ((x (slice u8 mut)) (id i64)) -> i64 (return (call-leaf fmt x id 0 0 0 0 0 0)))
+(def- say2 ((x (slice u8 mut)) (id i64) (a i64) (b i64)) -> i64 (return (call-leaf fmt x id a b 0 0 0 0)))
+
+;; Prints template id with a and b on stdout. Like buffered stdio, it does not report a write error.
+(def- out ((x (slice u8 mut)) (id i64) (a i64) (b i64)) -> i64
+  (call-leaf fmt x id a b 0 0 0 0)
+  (call-leaf flush x 1)
+  (return 0))
+
+(def- exit_now ((code i64)) -> i64
+  (while (= 1 1)
+    (let ((_e i64 (linux-syscall SYS_exit_group code))) (set! _e 0)))
+  (return 0))
+
+;; Unmaps the n bytes at addr unless n is 0.
+(def- unmap ((addr i64) (n i64)) -> i64
+  (return (if (> n 0) (linux-syscall SYS_munmap addr n) 0)))
+
+;; Forgets the mapping whose {address, length} fields are at offset off, then unmaps it.
+(def- release ((io (slice u8 mut)) (off i64)) -> i64
+  (let ((addr i64 (load-u64 io off)) (n i64 (load-u64 io (+ off 8))))
+    (put-u64! io off 0)
+    (put-u64! io (+ off 8) 0)
+    (return (call-leaf unmap addr n))))
+
+(def- close_fd ((fd i64)) -> i64 (return (if (>= fd 0) (linux-syscall SYS_close fd) 0)))
+
+;; Forgets the descriptor in the field at offset off, then closes it.
+(def- close_field ((io (slice u8 mut)) (off i64)) -> i64
+  (let ((fd i64 (load-u64 io off)))
+    (put-u64! io off -1)
+    (return (call-leaf close_fd fd))))
+
+;; Closes a complete or half-open VM: kvm_run pages and vCPUs, VM, guest RAM, /dev/kvm. Idempotent.
+(def- close_vm ((io (slice u8 mut))) -> i64
+  (call-leaf release io (offsetof K3 run0))
+  (call-leaf close_field io (offsetof K3 fd))
+  (call-leaf release io (offsetof K3 run1))
+  (call-leaf close_field io (offsetof K3 vcpu1))
+  (call-leaf close_field io (offsetof K3 vm))
+  (call-leaf release io (offsetof K3 ram))
+  (call-leaf close_field io (offsetof K3 kvm))
+  (return 0))
+
+;; Loads the interval timer record at offset rec with ns > 0 nanoseconds (rounded up; 0 stops the timer) and starts it.
+(def- set_timer ((io (slice u8 mut)) (rec i64) (ns i64)) -> i64
+  (let ((us i64 (if (> ns 0) (+ (udiv ns 1000) 1) 0)))
+    (field-put! Itimer every_sec io rec 0)
+    (field-put! Itimer every_usec io rec 0)
+    (field-put! Itimer sec io rec (udiv us 1000000))
+    (field-put! Itimer usec io rec (urem us 1000000))
+    (return (linux-syscall SYS_setitimer ITIMER_REAL (call-leaf here io rec) 0))))
+
+;; Stops the watchdog. A SIGALRM that is already pending finds no deadline and is ignored.
+(def- disarm ((io (slice u8 mut))) -> i64
+  (atomic-store-rel-u64! io (offsetof K3 deadline) 0)
+  (return (call-leaf set_timer io (offsetof K3 timer) 0)))
+
+;; Asks vCPU 1's thread to leave and waits up to 3 s for it. Returns 1 once it no longer uses the VM, else 0. SIGUSR1
+;; is blocked outside KVM_RUN, so that one kick is enough; the retries cover a kernel without KVM_SET_SIGNAL_MASK.
+(def- stop_peer ((io (slice u8 mut))) -> i64
+  (let ((tries i64 0) (ts i64 (offsetof K3 tick)))
+    (if (= (field-get K3 peer_on io 0) 0) (return 1))
+    (let ((_h i64 (atomic-xchg-u32! io (offsetof K3 hand) 3))) (set! _h 0))
+    (let ((_w i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 hand)) $futex-wake 1))) (set! _w 0))
+    (field-put! TimeRec sec io ts 0)
+    (field-put! TimeRec nsec io ts 50000000)
+    (while (and (= (atomic-load-acq-u32 io (offsetof K3 gone)) 0) (< tries 60))
+      (let ((tid i64 (atomic-load-acq-u64 io (offsetof K3 peer_tid))))
+        (if (!= tid 0)
+          (let ((_k i64 (linux-syscall SYS_tgkill (linux-syscall SYS_getpid) tid SIGUSR1))) (set! _k 0))))
+      (let ((_f i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 gone)) $futex-wait 0
+                                   (call-leaf here io ts))))
+        (set! _f 0))
+      (set! tries (+ tries 1)))
+    (return (atomic-load-acq-u32 io (offsetof K3 gone)))))
+
+;; Tears everything down: watchdog, vCPU 1's thread, VM, host twin, image. A vCPU 1 thread that does not stop keeps its
+;; mappings; the kernel reclaims them at the exit that follows.
+(def- cleanup ((io (slice u8 mut))) -> i64
+  (call-leaf disarm io)
+  (if (= (call-leaf stop_peer io) 0) (return 0))
+  (field-put! K3 peer_on io 0 0)
+  (call-leaf close_vm io)
+  (call-leaf release io (offsetof K3 sip))
+  (call-leaf release io (offsetof K3 img))
+  (return 0))
+
+;; Exits with code. Only the main thread of the VMM tears down; vCPU 1's thread, a helper thread of a Linux arm and a
+;; forked child leave that to the kernel.
+(def- quit ((x (slice u8 mut)) (code i64)) -> i64
+  (if (and (= (field-get K3 peer x 0) 0) (= (linux-syscall SYS_gettid) (field-get K3 tid x 0))) (call-leaf cleanup x))
+  (return (call-leaf exit_now code)))
+
+;; Prints the text line of x on stderr and exits with code.
+(def- end ((x (slice u8 mut)) (code i64)) -> i64
+  (call-leaf flush x 2)
+  (return (call-leaf quit x code)))
+
+;; Exits with 1 and message id.
+(def- fail ((x (slice u8 mut)) (id i64)) -> i64
+  (call-leaf say2 x (msg "kvm_md_bench: %s\n") id 0)
+  (return (call-leaf end x 1)))
+
+;; Exits with 1, message id and the text of errno e.
+(def- die ((x (slice u8 mut)) (id i64) (e i64)) -> i64
+  (call-leaf say2 x (msg "kvm_md_bench: %s: %e\n") id e)
+  (return (call-leaf end x 1)))
+
+;; die for the C code of the Linux arms.
+(def k3_die ((x (slice u8 mut)) (what (slice u8)) (e i64)) -> i64
+  (call-leaf say x (msg "kvm_md_bench: "))
+  (call-leaf put_bytes x what 0 (len what))
+  (call-leaf say2 x (msg ": %e\n") e 0)
+  (return (call-leaf end x 1)))
+
+;; Exits with 1 and message id when raw system call result r is an error; returns r.
+(def- must ((x (slice u8 mut)) (r i64) (id i64)) -> i64
+  (let ((e i64 (call-leaf err r)))
+    (if (!= e 0) (call-leaf die x id e))
+    (return r)))
+
+;; Reports that probe id failed and exits with 1. The probe and witness modes add which mode that was.
+(def- probe_fail ((io (slice u8 mut)) (id i64)) -> i64
+  (let ((mode i64 (field-get K3 mode io 0)))
+    (call-leaf say2 io (msg "kvm_md_bench: probe %s failed\n") id 0)
+    (if (= mode $m-probe) (call-leaf fail io (msg "probe witness checks failed")))
+    (if (= mode $m-witness) (call-leaf fail io (msg "witness checks failed")))
+    (return (call-leaf end io 1))))
+
+;; ---- Clocks and watchdog ----
+
+;; Time of clock clk in nanoseconds through the timespec at offset ts, or the raw error (negative).
+(def- clock_ns ((x (slice u8 mut)) (clk i64) (ts i64)) -> i64
+  (let ((r i64 (linux-syscall SYS_clock_gettime clk (call-leaf here x ts))))
+    (if (!= r 0) (return r))
+    (return (+ (* (field-get TimeRec sec x ts) 1000000000) (field-get TimeRec nsec x ts)))))
+
+;; CLOCK_MONOTONIC_RAW, the clock of all measurements, in nanoseconds.
+(def- now_ns ((x (slice u8 mut))) -> i64
+  (return (call-leaf must x (call-leaf clock_ns x CLOCK_MONOTONIC_RAW (offsetof K3 now)) (msg "clock_gettime"))))
+
+(def- monotonic ((io (slice u8 mut))) -> i64
+  (return (call-leaf must io (call-leaf clock_ns io CLOCK_MONOTONIC (offsetof K3 now)) (msg "clock_gettime"))))
+
+;; Changes the thread's signal mask by the signals in bits. Returns the raw result.
+(def- sigmask ((x (slice u8 mut)) (how i64) (bits i64)) -> i64
+  (field-put! K3 sigset x 0 bits)
+  (return (linux-syscall SYS_rt_sigprocmask how (call-leaf here x (offsetof K3 sigset)) 0 $sigset-size)))
+
+;; Reports the timeout from the main program. SIGALRM is blocked first, so that the handler cannot report it as well.
+(def- timed_out ((io (slice u8 mut))) -> i64
+  (call-leaf sigmask io SIG_BLOCK $sigalrm-bit)
+  (field-put! K3 pos io 0 0)
+  (call-leaf say io (msg "kvm_md_bench: guest run timed out\n"))
+  (call-leaf flush io 2)
+  (return (call-leaf exit_now 124)))
+
+;; CLOCK_MONOTONIC now. Ends the process when the running deadline has passed: SIGALRM may be late or lost, so everything
+;; that replaces or clears a deadline and every sample goes through here.
+(def- on_time ((io (slice u8 mut))) -> i64
+  (let ((now i64 (call-leaf monotonic io)) (dl i64 (atomic-load-acq-u64 io (offsetof K3 deadline))))
+    (if (and (!= dl 0) (>= now dl)) (call-leaf timed_out io))
+    (return now)))
+
+;; Arms the watchdog for the earlier of secs seconds from now (0 for no such limit) and the --timeout deadline.
+(def- arm ((io (slice u8 mut)) (secs i64)) -> i64
+  (let* ((limit i64 (field-get K3 limit io 0)) (now i64 (call-leaf on_time io)) (own i64 (+ now (* secs 1000000000)))
+         (dl i64 (if (and (> secs 0) (or (= limit 0) (< own limit))) own limit)))
+    (if (= dl 0) (return (call-leaf must io (call-leaf disarm io) (msg "setitimer"))))
+    (if (>= now dl) (call-leaf timed_out io))
+    (atomic-store-rel-u64! io (offsetof K3 deadline) dl)
+    (return (call-leaf must io (call-leaf set_timer io (offsetof K3 timer) (- dl now)) (msg "setitimer")))))
+
+;; Before success is reported: a passed deadline still counts, afterwards the watchdog is off.
+(def- settle ((io (slice u8 mut))) -> i64
+  (call-leaf on_time io)
+  (return (call-leaf must io (call-leaf disarm io) (msg "setitimer"))))
+
+;; Writes the n bytes at offset at_off of the arena and exits with code. For the signal handler, which must not use the
+;; text line of the code it interrupted.
+(def- alarm_exit ((io (slice u8 mut)) (at_off i64) (n i64) (code i64)) -> i64
+  (let ((_w i64 (linux-syscall SYS_write 2 (call-leaf here io at_off) n))) (set! _w 0))
+  (return (call-leaf exit_now code)))
+
+;; SIGALRM handler. A stuck vCPU, floor loop or peer must end the process with 124 and never emit a sample. Without a
+;; deadline the signal is not from the watchdog and is ignored; before the deadline the timer continues. A failing clock
+;; is a host error, not a timeout.
+(def k3_alarm ((io (slice u8 mut))) -> i64
+  (let ((dl i64 (atomic-load-acq-u64 io (offsetof K3 deadline))))
+    (if (= dl 0) (return 0))
+    (let ((now i64 (call-leaf clock_ns io CLOCK_MONOTONIC (offsetof K3 al_now))))
+      (if (< now 0) (call-leaf alarm_exit io (+ $alarm 64) 35 1))
+      (if (>= now dl) (call-leaf alarm_exit io $alarm 34 124))
+      (if (!= (call-leaf set_timer io (offsetof K3 al_timer) (- dl now)) 0)
+        (call-leaf alarm_exit io (+ $alarm 64) 35 1)))
+    (return 0)))
+
+;; Stores the handler's two messages in 64-byte slots at $alarm.
+(def- alarm_texts ((io (slice u8 mut))) -> i64
+  (call-leaf say io (msg "kvm_md_bench: guest run timed out\n"))
+  (slice-memcpy! io $alarm io $line 34)
+  (field-put! K3 pos io 0 0)
+  (call-leaf say io (msg "kvm_md_bench: watchdog clock error\n"))
+  (slice-memcpy! io (+ $alarm 64) io $line 35)
+  (field-put! K3 pos io 0 0)
+  (return 0))
+
+;; Pins the calling thread to cpu.
+(def- pin ((x (slice u8 mut)) (cpu i64)) -> i64
+  (let ((o i64 (offsetof K3 cpus)))
+    (slice-memset! x o 0 128)
+    (put! x (+ o (shr cpu 3)) (shl 1 (bit-and cpu 7)))
+    (return (call-leaf must x (linux-syscall SYS_sched_setaffinity 0 128 (call-leaf here x o))
+                            (msg "sched_setaffinity")))))
+
+(def k3_pin ((x (slice u8 mut)) (cpu i64)) -> i64 (return (call-leaf pin x cpu)))
+
+;; ---- Files and mappings ----
+
+;; Copies text id with a terminating NUL to the path buffer and returns its address.
+(def- path_of ((io (slice u8 mut)) (id i64)) -> i64
+  (let ((n i64 (bit-and id 4095)))
+    (slice-memcpy! io $path K3_TEXT (shr id 12) n)
+    (put! io (+ $path n) 0)
+    (return (call-leaf here io $path))))
+
+;; File type bits (S_IFMT) of fd, with its other attributes in the stat record; -1 on an error.
+(def- file_type ((io (slice u8 mut)) (fd i64)) -> i64
+  (if (< (linux-syscall SYS_fstat fd (call-leaf here io (offsetof K3 stat))) 0) (return -1))
+  (return (bit-and (field-get FileStat mode io (offsetof K3 stat)) S_IFMT)))
+
+(def- file_end ((fd i64) (id i64)) -> i64
+  (call-leaf close_fd fd)
+  (return (- 0 id)))
+
+;; Reads the whole regular file at address path, min..max bytes, to host address to. Returns its size, or the negated
+;; id of the reason. O_NONBLOCK makes a FIFO fail the type check instead of blocking.
+(def- read_file ((io (slice u8 mut)) (path i64) (min i64) (max i64) (to i64)) -> i64
+  (let ((fd i64 (linux-syscall SYS_openat AT_FDCWD path $open-file 0)) (done i64 0) (r i64 1))
+    (if (< fd 0) (return (- 0 (msg "cannot open file"))))
+    (let* ((type i64 (call-leaf file_type io fd)) (size i64 (field-get FileStat size io (offsetof K3 stat))))
+      (if (or (!= type S_IFREG) (< size min) (> size max))
+        (return (call-leaf file_end fd (msg "not a regular file of a plausible size"))))
+      (while (and (< done size) (!= r 0))
+        (set! r (linux-syscall SYS_read fd (+ to done) (- size done)))
+        (if (= r (- 0 EINTR)) (continue))
+        (if (< r 0) (return (call-leaf file_end fd (msg "read error on file"))))
+        (set! done (+ done r)))
+      ;; Another byte after the announced size means that the file grew during the read.
+      (set! r (- 0 EINTR))
+      (while (= r (- 0 EINTR))
+        (set! r (linux-syscall SYS_read fd (call-leaf here io (offsetof K3 eof_byte)) 1)))
+      (if (or (!= done size) (!= r 0)) (return (call-leaf file_end fd (msg "short or concurrent-growth read on file"))))
+      (call-leaf close_fd fd)
+      (return size))))
+
+;; Maps n bytes with the flags of mmap and returns the raw result.
+(def- map ((n i64) (flags i64) (fd i64)) -> i64
+  (return (linux-syscall SYS_mmap 0 n $prot-rw flags fd 0)))
+
+;; ---- Loader: everything is validated before /dev/kvm is opened ----
+
+(def- bad_image ((io (slice u8 mut)) (id i64)) -> i64
+  (call-leaf say2 io (msg "kvm_md_bench: cannot load ELF64 guest kernel: %s\n") id 0)
+  (return (call-leaf end io 1)))
+
+;; Host address range [addr, addr + n) as an offset into the mapped executable, or -1 when it does not lie there.
+(def- exe_offset ((io (slice u8)) (addr i64) (n i64)) -> i64
+  (let ((base i64 (field-get K3 exe io 0)))
+    (if (= (call-leaf extent addr n base (+ base (field-get K3 exe_n io 0))) 0) (return -1))
+    (return (- addr base))))
+
+;; Brings the kernel file into img: the --kernel file, or the copy linked into this executable. Returns its size.
+(def- load_kernel ((io (slice u8 mut)) (img (slice u8 mut)) (exe (slice u8))) -> i64
+  (if (!= (field-get K3 kernel io 0) 0)
+    (let ((n i64 (call-leaf read_file io (field-get K3 kernel io 0) (sizeof Ehdr) (- G_AOS_HI G_AOS)
+                                      (field-get K3 img io 0))))
+      (if (< n 0) (call-leaf bad_image io (- 0 n)))
+      (return n)))
+  (let* ((n i64 (field-get K3 emb_elf_n io 0)) (o i64 (call-leaf exe_offset io (field-get K3 emb_elf io 0) n)))
+    (if (= n 0)
+      (call-leaf bad_image io (msg "no kernel image specified and binary was built without embedded AOS image")))
+    (if (or (< o 0) (< n 0) (> n (len img)) (!= (field-get K3 emb_lay_n io 0) (sizeof AosLayout)))
+      (call-leaf bad_image io (msg "embedded guest ELF or layout metadata size mismatch")))
+    (slice-memcpy! img 0 exe o n)
+    (return n)))
+
+;; Brings the offsets table to the scratch area: the --offsets file or the linked copy. Returns its size.
+(def- load_offsets ((io (slice u8 mut)) (exe (slice u8))) -> i64
+  (if (!= (field-get K3 offsets io 0) 0)
+    (let ((n i64 (call-leaf read_file io (field-get K3 offsets io 0) 8 $scratch-n (call-leaf here io $scratch))))
+      (if (< n 0) (call-leaf bad_image io (- 0 n)))
+      (return n)))
+  (let* ((n i64 (field-get K3 emb_off_n io 0)) (o i64 (call-leaf exe_offset io (field-get K3 emb_off io 0) n)))
+    (if (= n 0) (call-leaf bad_image io (msg "no offsets file specified")))
+    (if (or (< o 0) (< n 0) (> n $scratch-n)) (call-leaf bad_image io (msg "embedded offsets table is empty")))
+    (slice-memcpy! io $scratch exe o n)
+    (return n)))
+
+;; Brings the layout metadata to $lay: the --layout file, else the linked copy unless --kernel was given without one.
+;; Returns 1, or 0 when there is none to check.
+(def- load_layout ((io (slice u8 mut)) (exe (slice u8))) -> i64
+  (if (!= (field-get K3 layout io 0) 0)
+    (progn
+      (if (< (call-leaf read_file io (field-get K3 layout io 0) (sizeof AosLayout) (sizeof AosLayout)
+                                  (call-leaf here io $lay)) 0)
+        (call-leaf bad_image io (msg "invalid guest layout metadata header or size")))
+      (return 1)))
+  (if (!= (field-get K3 kernel io 0) 0) (return 0))
+  (let ((o i64 (call-leaf exe_offset io (field-get K3 emb_lay io 0) (sizeof AosLayout))))
+    (if (< o 0) (call-leaf bad_image io (msg "embedded guest ELF or layout metadata size mismatch")))
+    (slice-memcpy! io $lay exe o (sizeof AosLayout))
+    (return 1)))
+
+;; Stops unless the layout metadata names exactly the loaded image: its geometry, trap offset and digests.
+(def- check_layout ((io (slice u8 mut)) (size i64)) -> i64
+  (slice-sub want io $seen (sizeof AosLayout))
+  (field-put! AosLayout magic want 0 KMD_LAYOUT_MAGIC)
+  (field-put! AosLayout version want 0 KMD_LAYOUT_VERSION)
+  (field-put! AosLayout entry want 0 (field-get K3 entry io 0))
+  (field-put! AosLayout rx_lo want 0 (field-get K3 rx_lo io 0))
+  (field-put! AosLayout rx_filesz want 0 size)
+  (field-put! AosLayout rx_pg_hi want 0 (field-get K3 rx_pg_hi io 0))
+  (field-put! AosLayout rw_lo want 0 (field-get K3 rw_lo io 0))
+  (field-put! AosLayout file_size want 0 (field-get K3 file_size io 0))
+  (field-put! AosLayout trap_off want 0 (field-get K3 trap_off io 0))
+  (field-put! AosLayout fn_count want 0 KMD_ROUTINES_COUNT)
+  (field-put! AosLayout elf_hash want 0 (field-get K3 elf_hash io 0))
+  (field-put! AosLayout offsets_hash want 0 (field-get K3 offsets_hash io 0))
+  (slice-sub have io $lay (sizeof AosLayout))
+  (if (= (call-leaf k3_layout_ok have want) 0)
+    (call-leaf bad_image io (msg "invalid guest layout metadata header or parity mismatch")))
+  (return 0))
+
+;; Validates the kernel image, its handler offsets and its layout metadata, records them, and seals the image RX. The
+;; Alien-S handler table holds host addresses (for direct calls).
+(def- load_image ((io (slice u8 mut)) (img (slice u8 mut)) (exe (slice u8))) -> i64
+  (let ((n i64 (call-leaf load_kernel io img exe)) (base i64 (field-get K3 img io 0)))
+    (slice-sub elf img 0 n)
+    (slice-sub spans io $spans 3584)
+    (let ((id i64 (call-leaf elf_validate elf spans)))
+      (if (!= id 0) (call-leaf bad_image io id)))
+    (let* ((x i64 (if (= (field-get Span flags spans 0) $pf-rx) 0 (sizeof Span))) (w i64 (- (sizeof Span) x))
+           (size i64 (- (field-get Span file_hi spans x) (field-get Span lo spans x)))
+           (off_n i64 (call-leaf load_offsets io exe)) (has_layout i64 (call-leaf load_layout io exe)))
+      (field-put! K3 file_size io 0 n)
+      (field-put! K3 entry io 0 (field-get Ehdr entry img 0))
+      (field-put! K3 rx_lo io 0 (field-get Span lo spans x))
+      (field-put! K3 rx_pg_hi io 0 (field-get Span pg_hi spans x))
+      (field-put! K3 rw_lo io 0 (field-get Span lo spans w))
+      (field-put! K3 elf_hash io 0 (call-leaf k3_fnv elf $fnv-basis))
+      (slice-sub table io $scratch off_n)
+      (field-put! K3 offsets_hash io 0 (call-leaf k3_fnv table $fnv-basis))
+      (field-put! K3 trap_off io 0 (call-leaf offsets_parse io off_n (- (field-get K3 entry io 0) G_IMG_LO) size base))
+      (if (< (field-get K3 trap_off io 0) 0) (call-leaf bad_image io (msg "invalid Alien-S handler offsets")))
+      (if (!= has_layout 0) (call-leaf check_layout io size))
+      (call-leaf must io (linux-syscall SYS_mprotect base (len img) $prot-rx) (msg "mprotect Alien-S image"))
+      (call-leaf unmap (+ base n) (- (len img) n))
+      (field-put! K3 img_n io 0 size))
+    (return 0)))
+
+;; ---- Guest page tables, descriptor tables and image ----
+
+;; 1 for the unmapped low guard page of a kernel stack or IST stack, else 0.
+(def- stack_guard ((pa i64)) -> i64
+  (let ((d i64 (- (if (> pa G_IST0) G_IST1 G_IST0) pa)))
+    (return (if (and (u<= d (* 3 G_IST_STRIDE)) (= (urem d G_IST_STRIDE) 0)) 1 0))))
+
+;; Fills page table pt for the 2 MiB from base: RW, NX and global, except for NULL, stack guards, the image window
+;; (still empty) and the read-only alias of the two shared user code pages.
+(def- fill_pt ((m (slice u8 mut)) (pt i64) (base i64)) -> i64
+  (let ((off i64 0))
+    (while (< off 0x200000)
+      (let ((pa i64 (+ base off)))
+        (if (and (!= pa 0) (= (call-leaf stack_guard pa) 0) (or (< pa G_IMG_LO) (>= pa G_AOS_HI)))
+          (put-u64! m (+ pt (shr off 9)) (bit-or pa (if (or (= pa G_POOL) (= pa $f-code1)) $k-ro $k-rw)))))
+      (set! off (+ off 4096)))
+    (return 0)))
+
+;; Supervisor identity map of guest RAM: 4 KiB pages up to G_AOS_HI and for the first 2 MiB of the pool, 2 MiB pages
+;; elsewhere, and the uncached virtio and LAPIC windows.
+(def- guest_paging ((m (slice u8 mut))) -> i64
+  (let ((i i64 0))
+    (slice-memset! m G_PML4_BOOT 0 16384)
+    (slice-memset! m G_KPT 0 (* (+ $low-pts 1) 4096))
+    (while (< i (shr G_MEM_SIZE 21))
+      (let ((pt i64 (if (= i (shr G_POOL 21)) $pool-pt (+ G_KPT (shl i 12)))) (base i64 (shl i 21)))
+        (if (or (< i $low-pts) (= i (shr G_POOL 21)))
+          (progn
+            (put-u64! m (+ G_KPD (shl i 3)) (bit-or pt $pte-pw))
+            (call-leaf fill_pt m pt base))
+          (put-u64! m (+ G_KPD (shl i 3)) (bit-or base (bit-or $k-rw $pte-ps)))))
+      (set! i (+ i 1)))
+    (put-u64! m (+ G_HIPD (shl (bit-and (shr G_VIRTIO 21) 511) 3)) (bit-or G_VIRTIO $k-mmio))
+    (put-u64! m (+ G_HIPD (shl (bit-and (shr G_LAPIC 21) 511) 3)) (bit-or G_LAPIC $k-mmio))
+    (put-u64! m G_PML4_BOOT (bit-or G_PDPT_BOOT $pte-pw))
+    (put-u64! m G_PDPT_BOOT (bit-or G_KPD $pte-pw))
+    (put-u64! m (+ G_PDPT_BOOT 24) (bit-or G_HIPD $pte-pw))
+    (return 0)))
+
+;; Interrupt stack of vector v: 1 for NMI, 2 for #DF, 3 for #MC, else 0.
+(def- ist_of ((v i64)) -> i64 (return (cond ((= v 2) 1) ((= v 8) 2) ((= v 18) 3) (t 0))))
+
+;; Writes the 64-bit interrupt gate for vector v with handler h into the IDT at idt.
+(def- set_gate ((m (slice u8 mut)) (idt i64) (v i64) (h i64)) -> i64
+  (let ((o i64 (+ idt (shl v 4))))
+    (put-u64! m o (bit-or (bit-or (bit-and h 0xffff) 0x8e0000080000)
+                          (bit-or (shl (call-leaf ist_of v) 32) (shl (bit-and (shr h 16) 0xffff) 48))))
+    (put-u64! m (+ o 8) (shr h 32))
+    (return 0)))
+
+;; Address of the stub in field off of the Sym record.
+(def- stub ((io (slice u8)) (off i64)) -> i64 (return (load-u64 io (+ (offsetof K3 stubs) off))))
+
+;; Entry point of exception vector v on vCPU c, from the tables in this executable.
+(def- exc_vector ((io (slice u8)) (exe (slice u8)) (c i64) (v i64)) -> i64
+  (let ((tab i64 (call-leaf stub io (if (= c 0) (offsetof Sym kmd_exc_vectors0) (offsetof Sym kmd_exc_vectors1)))))
+    (return (load-u64 exe (+ (- tab (field-get K3 exe io 0)) (shl v 3))))))
+
+;; GDT, TSS and IDT of vCPU c. The compatibility-mode code segment that STAR's base index names stays absent.
+(def- cpu_tables ((io (slice u8)) (m (slice u8 mut)) (exe (slice u8)) (c i64)) -> i64
+  (let ((gdt i64 (if (= c 0) G_GDT0 G_GDT1)) (tss i64 (if (= c 0) G_TSS0 G_TSS1)) (idt i64 (if (= c 0) G_IDT0 G_IDT1))
+        (ist i64 (if (= c 0) G_IST0 G_IST1)) (v i64 0)
+        (spurious i64 (call-leaf stub io (if (= c 0) (offsetof Sym kmd_spurious0) (offsetof Sym kmd_spurious1)))))
+    (put-u64! m (+ gdt 8) 0x00af9b000000ffff)
+    (put-u64! m (+ gdt 16) 0x00cf93000000ffff)
+    (put-u64! m (+ gdt 24) 0)
+    (put-u64! m (+ gdt 32) 0x00cff3000000ffff)
+    (put-u64! m (+ gdt 40) 0x00affb000000ffff)
+    (put-u64! m (+ gdt 48) (bit-or (bit-or 103 (shl tss 16)) 0x890000000000))
+    (put-u64! m (+ gdt 56) 0)
+    (put-u64! m (+ tss 4) (if (= c 0) G_KSTACK0 G_KSTACK1))
+    (put-u64! m (+ tss 36) ist)
+    (put-u64! m (+ tss 44) (- ist G_IST_STRIDE))
+    (put-u64! m (+ tss 52) (- ist (* 2 G_IST_STRIDE)))
+    (put-u16! m (+ tss 102) 104)
+    (while (< v 256)
+      (call-leaf set_gate m idt v (if (< v 32) (call-leaf exc_vector io exe c v) spurious))
+      (set! v (+ v 1)))
+    (put! m (+ idt 53) 0xee)  ; Ring 3 may raise #BP
+    (if (= c 1)
+      (progn
+        (call-leaf set_gate m idt IPI_TLB (call-leaf stub io (offsetof Sym kmd_irq40_1)))
+        (call-leaf set_gate m idt IPI_SMP (call-leaf stub io (offsetof Sym kmd_irq41_1)))))
+    (return 0)))
+
+;; Maps the image pages of [addr, addr + n). Returns -1 for a range outside the image window, or when a page is mapped
+;; already: even byte-disjoint segments must not share a page.
+(def- map_image ((m (slice u8 mut)) (addr i64) (n i64) (flags i64)) -> i64
+  (if (or (= n 0) (= (call-leaf extent addr n G_IMG_LO G_AOS_HI) 0)) (return -1))
+  (let ((page i64 (bit-and addr -4096)))
+    (while (< page (+ addr n))
+      (let ((slot i64 (+ G_KPT (shr page 9))))
+        (if (!= (load-u64 m slot) 0) (return -1))
+        (put-u64! m slot (bit-or page flags)))
+      (set! page (+ page 4096)))
+    (return 0)))
+
+;; 1 when n bytes at addr lie in the executable's window on a present, executable, read-only guest page, else 0.
+(def- runs_in_guest ((m (slice u8)) (addr i64) (n i64)) -> i64
+  (if (= (call-leaf extent addr n G_IMG_LO G_IMG_HI) 0) (return 0))
+  (return (if (= (bit-and (load-u64 m (+ G_KPT (shl (shr addr 12) 3))) $pte-wnxp) 1) 1 0)))
+
+;; Claims the pages of [va, va + n) in the page map seen. Returns -1 when another segment has one, even an unmapped one.
+(def- claim_pages ((seen (slice u8 mut)) (va i64) (n i64)) -> i64
+  (let ((page i64 (bit-and va -4096)))
+    (while (< page (+ va n))
+      (let ((idx i64 (shr (- page G_IMG_LO) 12)))
+        (if (!= (at seen idx) 0) (return -1))
+        (put! seen idx 1))
+      (set! page (+ page 4096)))
+    (return 0)))
+
+;; Maps the PT_LOAD at offset o of the executable's headers into the guest at its own address, and copies it. Writable
+;; segments stay unmapped, so that a stray reference of a stub or C handler to host data faults in Ring 0. Returns 1 for
+;; the segment with the ELF header, 0 for another, -1 for an unacceptable one.
+(def- exe_segment ((m (slice u8 mut)) (exe (slice u8)) (seen (slice u8 mut)) (o i64) (file_bytes i64)) -> i64
+  (let ((va i64 (field-get Phdr vaddr exe o)) (n i64 (field-get Phdr memsz exe o))
+        (flags i64 (field-get Phdr flags exe o))
+        (first i64 (if (= (field-get Phdr offset exe o) 0) 1 0)))
+    (if (or (= (call-leaf elf_load_ok exe o file_bytes G_IMG_LO G_IMG_HI) 0) (= n 0)) (return -1))
+    (if (and (= first 1) (!= va G_IMG_LO)) (return -1))
+    (if (!= (call-leaf claim_pages seen va n) 0) (return -1))
+    (if (= (bit-and flags 2) 0)
+      (progn
+        (if (!= (call-leaf map_image m va n (if (!= (bit-and flags 1) 0) $k-rx $k-ro)) 0) (return -1))
+        (slice-memcpy! m va exe (- va G_IMG_LO) (field-get Phdr filesz exe o))))
+    (return first)))
+
+;; Checks that every C handler, Ring-0 entry point and exception stub lies in executable guest pages.
+(def- entries_ok ((io (slice u8)) (m (slice u8)) (exe (slice u8))) -> i64
+  (let ((i i64 0))
+    (while (< i 13)
+      (if (= (call-leaf runs_in_guest m (load-u64 io (+ (offsetof K3 fns_c) (shl i 3))) 1) 0) (return 0))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 17)
+      (if (= (call-leaf runs_in_guest m (call-leaf stub io (shl i 3)) 1) 0) (return 0))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i 32)
+      (if (or (= (call-leaf runs_in_guest m (call-leaf exc_vector io exe 0 i) 4) 0)
+              (= (call-leaf runs_in_guest m (call-leaf exc_vector io exe 1 i) 4) 0))
+        (return 0))
+      (set! i (+ i 1)))
+    (return 1)))
+
+;; Maps this executable (its stubs and the C kernel run in Ring 0 at their host addresses) and the Alien-S image.
+;; Returns 0, or -1 for overlapping or unacceptable segments.
+(def- guest_image ((io (slice u8 mut)) (m (slice u8 mut)) (img (slice u8)) (exe (slice u8))) -> i64
+  (slice-sub seen io $seen 1024)
+  (slice-memset! seen 0 0 1024)
+  (let ((st i64 (offsetof K3 stat)) (i i64 0) (first i64 0))
+    (if (!= (linux-syscall SYS_stat (call-leaf path_of io (msg "/proc/self/exe")) (call-leaf here io st)) 0)
+      (return -1))
+    (let ((size i64 (field-get FileStat size io st)))
+      (if (or (< size 4096) (= (call-leaf elf_header_ok exe 4096 1) 0)) (return -1))
+      (while (< i (field-get Ehdr phnum exe 0))
+        (let ((o i64 (+ (field-get Ehdr phoff exe 0) (* i (sizeof Phdr)))))
+          (if (= (field-get Phdr type exe o) PT_LOAD)
+            (let ((rc i64 (call-leaf exe_segment m exe seen o size)))
+              (if (< rc 0) (return -1))
+              (set! first (bit-or first rc)))))
+        (set! i (+ i 1))))
+    (if (or (= first 0) (= (call-leaf entries_ok io m exe) 0)) (return -1))
+    (slice-memcpy! m G_AOS img 0 (len img))
+    (return (call-leaf map_image m G_AOS (len img) $k-rx))))
+
+;; ---- KVM ----
+
+(def- on_kvm ((io (slice u8)) (req i64) (arg i64)) -> i64
+  (return (linux-syscall SYS_ioctl (field-get K3 kvm io 0) req arg)))
+
+(def- on_vm ((io (slice u8)) (req i64) (arg i64)) -> i64
+  (return (linux-syscall SYS_ioctl (field-get K3 vm io 0) req arg)))
+
+;; ioctl req on vCPU descriptor fd with the record at offset rec of x; exits with message id on an error.
+(def- on_vcpu ((x (slice u8 mut)) (fd i64) (req i64) (rec i64) (id i64)) -> i64
+  (return (call-leaf must x (linux-syscall SYS_ioctl fd req (call-leaf here x rec)) id)))
+
+;; Descriptor of vCPU c.
+(def- vcpu_fd ((io (slice u8)) (c i64)) -> i64
+  (return (if (= c 0) (field-get K3 fd io 0) (field-get K3 vcpu1 io 0))))
+
+;; Fills the struct kvm_segment at o with a flat present 4 GiB ring-0 segment of type 11 (64-bit code) or 3 (data).
+(def- set_segment ((io (slice u8 mut)) (o i64) (selector i64) (type i64)) -> i64
+  (slice-memset! io o 0 (sizeof KvmSegment))
+  (field-put! KvmSegment limit io o 0xffffffff)
+  (field-put! KvmSegment selector io o selector)
+  (field-put! KvmSegment type io o type)
+  (field-put! KvmSegment present io o 1)
+  (field-put! KvmSegment s io o 1)
+  (field-put! KvmSegment g io o 1)
+  (if (= type 11) (field-put! KvmSegment l io o 1) (field-put! KvmSegment db io o 1))
+  (return 0))
+
+;; CR4 of a guest run: $cr4, UMIP when the CPU has it, and PCIDE on request.
+(def- cr4_of ((io (slice u8)) (pcid i64)) -> i64
+  (return (bit-or $cr4 (bit-or (if (= (field-get K3 umip io 0) 0) 0 KMD_CR4_UMIP) (if (= pcid 0) 0 X86_CR4_PCIDE)))))
+
+;; 1 when the SREGS record holds the required CR0 and EFER bits and exactly the CR4 of the run, else 0.
+(def- paging_ok ((io (slice u8)) (pcid i64)) -> i64
+  (let ((s i64 (offsetof K3 sregs)))
+    (return
+      (if (and (= (bit-and (field-get KvmSregs cr0 io s) $cr0) $cr0)
+               (= (field-get KvmSregs cr4 io s) (call-leaf cr4_of io pcid))
+               (= (bit-and (field-get KvmSregs efer io s) $efer) $efer))
+        1 0))))
+
+;; Puts vCPU c into 64-bit Ring 0 on the boot page tables. CR0.TS keeps vector state from being shared.
+(def- vcpu_sregs ((io (slice u8 mut)) (c i64) (pcid i64)) -> i64
+  (let ((s i64 (offsetof K3 sregs)) (fd i64 (call-leaf vcpu_fd io c))
+        (tr i64 (+ (offsetof K3 sregs) (offsetof KvmSregs tr)))
+        (i i64 1))
+    (call-leaf on_vcpu io fd KVM_GET_SREGS s (msg "KVM_GET_SREGS"))
+    (call-leaf set_segment io (+ s (offsetof KvmSregs cs)) 0x08 11)
+    ;; DS, ES, FS, GS and SS follow CS.
+    (while (<= i 5)
+      (call-leaf set_segment io (+ s (* i (sizeof KvmSegment))) 0x10 3)
+      (set! i (+ i 1)))
+    (slice-memset! io tr 0 (sizeof KvmSegment))
+    (field-put! KvmSegment base io tr (if (= c 0) G_TSS0 G_TSS1))
+    (field-put! KvmSegment limit io tr 103)
+    (field-put! KvmSegment selector io tr 0x30)
+    (field-put! KvmSegment type io tr 11)
+    (field-put! KvmSegment present io tr 1)
+    (field-put! KvmSregs gdt_base io s (if (= c 0) G_GDT0 G_GDT1))
+    (put-u16! io (+ s (offsetof KvmSregs gdt_limit)) 63)
+    (field-put! KvmSregs idt_base io s (if (= c 0) G_IDT0 G_IDT1))
+    (put-u16! io (+ s (offsetof KvmSregs idt_limit)) 4095)
+    (field-put! KvmSregs cr3 io s G_PML4_BOOT)
+    (field-put! KvmSregs cr4 io s (call-leaf cr4_of io pcid))
+    (field-put! KvmSregs cr0 io s $cr0)
+    (field-put! KvmSregs efer io s $efer)
+    (call-leaf on_vcpu io fd KVM_SET_SREGS s (msg "KVM vCPU paging state"))
+    (call-leaf on_vcpu io fd KVM_GET_SREGS s (msg "KVM vCPU paging state"))
+    (if (= (call-leaf paging_ok io pcid) 0)
+      (call-leaf fail io (msg "KVM did not install the required paging protections")))
+    (return 0)))
+
+;; Puts MSR number at and value v into entry i of the MSR record.
+(def- msr_entry ((io (slice u8 mut)) (i i64) (at_msr i64) (v i64)) -> i64
+  (let ((o i64 (+ (+ (offsetof K3 msrs) (offsetof KvmMsrs at0)) (shl i 4))))
+    (put-u64! io o at_msr)
+    (put-u64! io (+ o 8) v)
+    (return 0)))
+
+(def- set_msr ((io (slice u8 mut)) (fd i64) (at_msr i64) (v i64)) -> i64
+  (field-put! KvmMsrs count io (offsetof K3 msrs) 1)
+  (call-leaf msr_entry io 0 at_msr v)
+  (let ((r i64 (linux-syscall SYS_ioctl fd KVM_SET_MSRS (call-leaf here io (offsetof K3 msrs)))))
+    (if (!= r 1) (call-leaf die io (msg "KVM_SET_MSRS") (call-leaf err r)))
+    (return 0)))
+
+;; Attests CR0, CR4, EFER, the IDT, CS and SS of vCPU c, and all seven SYSCALL and SYSENTER MSRs, into poisoned slots.
+(def- attest_vcpu ((io (slice u8 mut)) (c i64) (pcid i64)) -> i64
+  (let ((s i64 (offsetof K3 sregs)) (m i64 (offsetof K3 msrs)) (fd i64 (call-leaf vcpu_fd io c)) (i i64 0))
+    (slice-memset! io s 0 (sizeof KvmSregs))
+    (call-leaf on_vcpu io fd KVM_GET_SREGS s (msg "KVM_GET_SREGS"))
+    (if (or (= (call-leaf paging_ok io pcid) 0) (!= (field-get KvmSregs idt_base io s) (if (= c 0) G_IDT0 G_IDT1))
+            (!= (load-u16 io (+ s (offsetof KvmSregs idt_limit))) 4095)
+            (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs cs))) 0x08)
+            (!= (field-get KvmSegment selector io (+ s (offsetof KvmSregs ss))) 0x10))
+      (call-leaf fail io (msg "vCPU SREGS attestation mismatch")))
+    (field-put! KvmMsrs count io m 7)
+    (while (< i 7)
+      (call-leaf msr_entry io i (if (< i 4) (+ KMD_MSR_STAR i) (+ (- KMD_MSR_SYSENTER_CS 4) i)) -1)
+      (set! i (+ i 1)))
+    (if (!= (linux-syscall SYS_ioctl fd KVM_GET_MSRS (call-leaf here io m)) 7)
+      (call-leaf fail io (msg "KVM_GET_MSRS returned incomplete SYSCALL/SYSENTER MSR set")))
+    (if (or (!= (field-get KvmMsrs val0 io m) $star)
+            (!= (field-get KvmMsrs val1 io m)
+                (call-leaf stub io (if (= c 0) (offsetof Sym kmd_sc0) (offsetof Sym kmd_sc1))))
+            (!= (field-get KvmMsrs val2 io m) (call-leaf stub io (offsetof Sym kmd_compat_reject)))
+            (!= (field-get KvmMsrs val3 io m) SFMASK) (!= (field-get KvmMsrs val4 io m) 0)
+            (!= (field-get KvmMsrs val5 io m) 0) (!= (field-get KvmMsrs val6 io m) 0))
+      (call-leaf fail io (msg "vCPU SYSCALL/SYSENTER MSR attestation mismatch")))
+    (return 0)))
+
+;; Maps the kvm_run page of vCPU c. The mapping belongs to the thread that runs the vCPU.
+(def- map_run ((io (slice u8 mut)) (c i64) (fd i64)) -> i64
+  (let ((n i64 (call-leaf must io (call-leaf on_kvm io KVM_GET_VCPU_MMAP_SIZE 0) (msg "KVM_GET_VCPU_MMAP_SIZE"))))
+    (if (< n $run-size) (call-leaf fail io (msg "KVM_GET_VCPU_MMAP_SIZE: kvm_run mapping too small")))
+    (let ((p i64 (call-leaf must io (call-leaf map n MAP_SHARED fd) (msg "mmap kvm_run"))))
+      (if (= c 0)
+        (progn (field-put! K3 run0 io 0 p) (field-put! K3 run0_n io 0 n))
+        (progn (field-put! K3 run1 io 0 p) (field-put! K3 run1_n io 0 n))))
+    (return 0)))
+
+;; Creates vCPU c with the guest CPUID, long mode, XCR0, SYSCALL and SYSENTER MSRs, and an enabled xAPIC; vCPU 0 latches
+;; vCPU 1 as its IPI destination. Returns 0, or -1 when KVM refuses the vCPU. Its descriptor is recorded before anything
+;; else can fail, so that cleanup always closes it.
+(def- vcpu_setup ((io (slice u8 mut)) (c i64)) -> i64
+  (let ((fd i64 (call-leaf on_vm io KVM_CREATE_VCPU c)) (x i64 $lapic))
+    (if (< fd 0)
+      (progn (field-put! K3 reason io 0 (msg "KVM_CREATE_VCPU failed")) (return -1)))
+    (if (= c 0) (field-put! K3 fd io 0 fd) (field-put! K3 vcpu1 io 0 fd))
+    (call-leaf map_run io c fd)
+    (call-leaf on_vcpu io fd KVM_SET_CPUID2 $cpuid (msg "KVM_SET_CPUID2"))
+    (call-leaf vcpu_sregs io c 0)
+    ;; struct kvm_xcrs: one register, XCR0.
+    (slice-memset! io x 0 392)
+    (put-u32! io x 1)
+    (put-u64! io (+ x 16) (field-get K3 xcr0 io 0))
+    (call-leaf on_vcpu io fd KVM_SET_XCRS x (msg "KVM_SET_XCRS"))
+    (call-leaf set_msr io fd KMD_MSR_STAR $star)
+    (call-leaf set_msr io fd KMD_MSR_LSTAR (call-leaf stub io (if (= c 0) (offsetof Sym kmd_sc0)
+                                                                (offsetof Sym kmd_sc1))))
+    (call-leaf set_msr io fd KMD_MSR_CSTAR (call-leaf stub io (offsetof Sym kmd_compat_reject)))
+    (call-leaf set_msr io fd KMD_MSR_FMASK SFMASK)
+    (call-leaf set_msr io fd KMD_MSR_SYSENTER_CS 0)
+    (call-leaf set_msr io fd KMD_MSR_SYSENTER_ESP 0)
+    (call-leaf set_msr io fd KMD_MSR_SYSENTER_EIP 0)
+    (call-leaf on_vcpu io fd KVM_GET_LAPIC x (msg "KVM_GET_LAPIC"))
+    (put-u32! io (+ x 0xf0) 0x1ff)
+    (put-u32! io (+ x 0x310) (if (= c 0) 0x1000000 0))
+    (call-leaf on_vcpu io fd KVM_SET_LAPIC x (msg "KVM_SET_LAPIC"))
+    (if (= c 1)
+      (progn
+        (put-u32! io x KVM_MP_STATE_RUNNABLE)
+        (call-leaf on_vcpu io fd KVM_SET_MP_STATE x (msg "KVM_SET_MP_STATE"))))
+    (return 0)))
+
+;; Opens SIGUSR1 only while the vCPU of x runs, so that a kick cannot get lost between a check and KVM_RUN.
+(def- vcpu_sigmask ((x (slice u8 mut))) -> i64
+  (let ((set i64 (offsetof K3 sigset)) (sm i64 (offsetof K3 sigmask)))
+    (call-leaf must x (linux-syscall SYS_rt_sigprocmask SIG_SETMASK 0 (call-leaf here x set) $sigset-size)
+               (msg "pthread_sigmask query"))
+    (field-put! KvmSigmask size x sm 8)
+    (put-u64! x (+ sm (offsetof KvmSigmask lo)) (bit-and (load-u64 x set) (bit-not $sigusr1-bit)))
+    (let ((r i64 (linux-syscall SYS_ioctl (field-get K3 fd x 0) KVM_SET_SIGNAL_MASK (call-leaf here x sm))))
+      (if (= r 0) (return 0))
+      (call-leaf say2 x (msg "kvm_md_bench: KVM_SET_SIGNAL_MASK failed (%e); falling back to SIG_UNBLOCK\n")
+                 (call-leaf err r) 0)
+      (call-leaf flush x 2))
+    (return (call-leaf must x (call-leaf sigmask x SIG_UNBLOCK $sigusr1-bit) (msg "pthread_sigmask SIG_UNBLOCK")))))
+
+;; ---- Opening the VM ----
+
+;; Records why there is no guest, with errno e; the caller then goes on without KVM.
+(def- no_guest ((io (slice u8 mut)) (id i64) (e i64)) -> i64
+  (field-put! K3 reason io 0 id)
+  (field-put! K3 open_errno io 0 e)
+  (return -1))
+
+;; 1 when errno e of KVM_CREATE_VM (dev 0) or of opening the device (dev 1) means that this host has no usable KVM.
+(def- unavailable ((e i64) (dev i64)) -> i64
+  (if (or (= e ENODEV) (= e ENXIO) (= e EACCES) (= e EPERM)) (return 1))
+  (return (if (and (= dev 1) (or (= e ENOENT) (= e EISDIR) (= e ENOTDIR))) 1 0)))
+
+;; Opens the KVM device (O_NONBLOCK and O_NOCTTY for a FIFO or terminal in its place) and checks API and irqchip.
+(def- open_device ((io (slice u8 mut))) -> i64
+  (let ((dev i64 (field-get K3 kvm_dev io 0)))
+    (if (= dev 0) (set! dev (call-leaf path_of io (msg "/dev/kvm"))))
+    (let* ((fd i64 (linux-syscall SYS_openat AT_FDCWD dev $open-kvm 0)) (e i64 (call-leaf err fd)))
+      (if (!= (call-leaf unavailable e 1) 0) (return (call-leaf no_guest io (msg "/dev/kvm not available") e)))
+      (field-put! K3 kvm io 0 (call-leaf must io fd (msg "open /dev/kvm")))
+      (if (!= (call-leaf file_type io fd) S_IFCHR)
+        (return (call-leaf no_guest io (msg "KVM device is not a character device") 0)))))
+  (let* ((api i64 (call-leaf on_kvm io KVM_GET_API_VERSION 0)) (e i64 (call-leaf err api)))
+    (if (or (= e ENOTTY) (= e EINVAL)) (return (call-leaf no_guest io (msg "KVM_GET_API_VERSION unavailable") e)))
+    (call-leaf must io api (msg "KVM_GET_API_VERSION"))
+    (if (!= api KVM_API_VERSION) (return (call-leaf no_guest io (msg "KVM API version != 12") 0))))
+  (if (<= (call-leaf on_kvm io KVM_CHECK_EXTENSION KVM_CAP_IRQCHIP) 0)
+    (return (call-leaf no_guest io (msg "KVM_CAP_IRQCHIP unavailable") 0)))
+  (return 0))
+
+;; Reads the host-supported CPUID, retrying with a larger table only on E2BIG.
+(def- read_cpuid ((io (slice u8 mut))) -> i64
+  (let ((n i64 128) (r i64 (- 0 E2BIG)))
+    (while (and (= r (- 0 E2BIG)) (<= n 4096))
+      (put-u64! io $cpuid n)
+      (set! r (call-leaf on_kvm io KVM_GET_SUPPORTED_CPUID (call-leaf here io $cpuid)))
+      (set! n (shl n 1)))
+    (if (= r (- 0 E2BIG)) (call-leaf fail io (msg "KVM_GET_SUPPORTED_CPUID exceeds 4096 entries")))
+    (call-leaf must io r (msg "KVM_GET_SUPPORTED_CPUID"))
+    (return 0)))
+
+;; Records what CPUID entry o (subleaf 0) says, after KMD_NO_PCID (env bit 9) hid PCID. Returns 1 for long mode, NX and
+;; SYSCALL, 2 for XSAVE, else 0.
+(def- cpuid_entry ((io (slice u8 mut)) (o i64)) -> i64
+  (let ((leaf i64 (field-get Cpuid leaf io o)) (ebx i64 (field-get Cpuid ebx io o))
+        (ecx i64 (field-get Cpuid ecx io o)))
+    (cond
+      ((= leaf 1)
+       (if (!= (bit-and (field-get K3 env io 0) 0x200) 0) (set! ecx (bit-and ecx 0xfffdffff)))
+       (field-put! Cpuid ecx io o ecx)
+       (field-put! K3 pcid io 0 (bit-and (shr ecx 17) 1))
+       (return (bit-and (shr ecx 25) 2)))
+      ((= leaf 7)
+       (field-put! K3 smep io 0 (bit-and (shr ebx 7) 1))
+       (field-put! K3 smap io 0 (bit-and (shr ebx 20) 1))
+       (field-put! K3 umip io 0 (bit-and (shr ecx 2) 1)))
+      ((= leaf 0xd) (field-put! K3 xcr0 io 0 (bit-and (field-get Cpuid eax io o) 0xe7)))
+      ((= leaf 0x80000001)
+       (return (if (= (bit-and (field-get Cpuid edx io o) 0x20100800) 0x20100800) 1 0))))
+    (return 0)))
+
+;; Reads the guest's CPU features from the CPUID table, before any IDT gate with clac exists. INVPCID is hidden without
+;; PCID and by KMD_NO_INVPCID (env bit 10). Returns 1 when the guest can run, else 0.
+(def- cpu_features ((io (slice u8 mut))) -> i64
+  (let ((n i64 (load-u32 io $cpuid)) (i i64 0) (got i64 0))
+    (if (> n 4096) (return 0))
+    (while (< i n)
+      (let ((o i64 (+ (+ $cpuid 8) (* i (sizeof Cpuid)))))
+        (if (= (field-get Cpuid subleaf io o) 0) (set! got (bit-or got (call-leaf cpuid_entry io o)))))
+      (set! i (+ i 1)))
+    (set! i 0)
+    (while (< i n)
+      (let* ((o i64 (+ (+ $cpuid 8) (* i (sizeof Cpuid)))) (ebx i64 (field-get Cpuid ebx io o)))
+        (if (and (= (field-get Cpuid leaf io o) 7) (= (field-get Cpuid subleaf io o) 0))
+          (progn
+            (if (or (= (field-get K3 pcid io 0) 0) (!= (bit-and (field-get K3 env io 0) 0x400) 0))
+              (set! ebx (bit-and ebx 0xfffffbff)))
+            (field-put! Cpuid ebx io o ebx)
+            (field-put! K3 invpcid io 0 (bit-and (shr ebx 10) 1)))))
+      (set! i (+ i 1)))
+    (return
+      (if (and (= got 3) (!= (field-get K3 smep io 0) 0) (!= (field-get K3 smap io 0) 0)
+               (= (bit-and (field-get K3 xcr0 io 0) 3) 3))
+        1 0))))
+
+;; First half of opening the guest: checks this build, the device and the CPU, creates the VM and maps its RAM. Returns
+;; 0, or -1 with the reason why there is no guest.
+(def- open_vm ((io (slice u8 mut))) -> i64
+  (if (!= (field-get K3 sanitized io 0) 0)
+    (return (call-leaf no_guest io (msg "sanitizer build (Ring-0 code cannot call the sanitizer runtime)") 0)))
+  (if (= (call-leaf extent (call-leaf stub io (offsetof Sym kmd_kstart0)) 1 G_IMG_LO G_IMG_HI) 0)
+    (return (call-leaf no_guest io (msg "executable not linked -no-pie at 0x400000") 0)))
+  (if (> (- (call-leaf stub io (offsetof Sym user_stop)) (call-leaf stub io (offsetof Sym user_start))) 8192)
+    (return (call-leaf no_guest io (msg "user code exceeds 2 pages") 0)))
+  (if (!= (call-leaf open_device io) 0) (return -1))
+  (call-leaf read_cpuid io)
+  (if (= (call-leaf cpu_features io) 0)
+    (return (call-leaf no_guest io (msg "guest CPUID lacks long mode/SYSCALL/NX/SMEP/SMAP/XSAVE") 0)))
+  (let* ((vm i64 (call-leaf on_kvm io KVM_CREATE_VM 0)) (e i64 (call-leaf err vm)))
+    (if (!= (call-leaf unavailable e 0) 0) (return (call-leaf no_guest io (msg "KVM_CREATE_VM failed") e)))
+    (field-put! K3 vm io 0 (call-leaf must io vm (msg "KVM_CREATE_VM"))))
+  (field-put! K3 ram io 0 (call-leaf must io (call-leaf map G_MEM_SIZE $map-ram -1) (msg "mmap guest memory")))
+  (field-put! K3 ram_n io 0 G_MEM_SIZE)
+  (return 0))
+
+;; Second half: registers RAM, builds the guest's tables and image, and creates the vCPUs.
+(def- build_vm ((io (slice u8 mut)) (ram (slice u8 mut)) (img (slice u8)) (exe (slice u8))) -> i64
+  (let ((r i64 (offsetof K3 region)) (c i64 0))
+    (field-put! KvmRegion size io r G_MEM_SIZE)
+    (field-put! KvmRegion addr io r (field-get K3 ram io 0))
+    (call-leaf must io (call-leaf on_vm io KVM_SET_USER_MEMORY_REGION (call-leaf here io r))
+                    (msg "KVM_SET_USER_MEMORY_REGION"))
+    (if (!= (call-leaf on_vm io KVM_CREATE_IRQCHIP 0) 0)
+      (return (call-leaf no_guest io (msg "KVM_CREATE_IRQCHIP failed") 0)))
+    (call-leaf guest_paging ram)
+    (call-leaf cpu_tables io ram exe 0)
+    (call-leaf cpu_tables io ram exe 1)
+    (if (!= (call-leaf guest_image io ram img exe) 0)
+      (call-leaf fail io (msg "invalid or overlapping guest image segments")))
+    (while (< c (- 2 (field-get K3 single io 0)))
+      (if (!= (call-leaf vcpu_setup io c) 0) (return -1))
+      (set! c (+ c 1)))
+    (call-leaf vcpu_sigmask io)
+    (let ((khz i64 (linux-syscall SYS_ioctl (field-get K3 fd io 0) KVM_GET_TSC_KHZ 0)))
+      (field-put! K3 tsc_khz io 0 (if (> khz 0) khz 0)))
+    (return 0)))
+
+;; ---- KVM_RUN ----
+
+;; Starts the vCPU of x at rip with two arguments.
+(def- vcpu_start ((x (slice u8 mut)) (rip i64) (rdi i64) (rsi i64)) -> i64
+  (let ((r i64 (offsetof K3 regs)))
+    (slice-memset! x r 0 (sizeof KvmRegs))
+    (field-put! KvmRegs rip x r rip)
+    (field-put! KvmRegs rflags x r X86_EFLAGS_FIXED)
+    (field-put! KvmRegs rdi x r rdi)
+    (field-put! KvmRegs rsi x r rsi)
+    (return (call-leaf on_vcpu x (field-get K3 fd x 0) KVM_SET_REGS r (msg "KVM_SET_REGS")))))
+
+;; One KVM_RUN of the vCPU of x. Returns 1 after a guest exit, 0 when a signal interrupted it; a kick is consumed.
+(def- vcpu_enter ((x (slice u8 mut))) -> i64
+  (let ((r i64 (linux-syscall SYS_ioctl (field-get K3 fd x 0) KVM_RUN 0)))
+    (if (>= r 0) (return 1))
+    (if (= r (- 0 EINTR))
+      (progn
+        (field-put! K3 kicks x 0 $sigusr1-bit)
+        (let ((_k i64 (linux-syscall SYS_rt_sigtimedwait (call-leaf here x (offsetof K3 kicks)) 0
+                                     (call-leaf here x (offsetof K3 zero)) $sigset-size)))
+          (set! _k 0))
+        (return 0)))
+    (if (!= r (- 0 EAGAIN)) (call-leaf die x (msg "KVM_RUN") (call-leaf err r)))
+    (return 0)))
+
+;; Reason why the KVM_EXIT_IO in run is refused, or 0: the port policy, then the payload bounds in the mapping.
+(def- io_refusal ((run (slice u8))) -> i64
+  (let* ((size i64 (field-get KvmRun io_size run 0)) (count i64 (field-get KvmRun io_count run 0))
+         (rule i64 (call-leaf k3_io_policy (field-get KvmRun io_port run 0) (field-get KvmRun io_dir run 0) size
+                                           count)))
+    (return
+      (cond
+        ((= rule 1) (msg "access to an unmodeled I/O port"))
+        ((= rule 2) (msg "disallowed I/O port direction"))
+        ((= rule 3) (msg "disallowed I/O access width or count"))
+        ((= (call-leaf k3_io_payload_ok (len run) (field-get KvmRun io_offset run 0) size count) 0)
+         (msg "kvm_run I/O payload out of bounds"))
+        (t 0)))))
+
+;; Checks the exit of vCPU c that is not a served MMIO access: it must be the modeled OUT, and its byte must be AL. Then
+;; takes the registers and the guest's exception record.
+(def- take_exit ((x (slice u8 mut)) (ram (slice u8)) (run (slice u8)) (c i64)) -> i64
+  (let ((reason i64 (field-get KvmRun exit_reason run 0)) (r i64 (offsetof K3 regs)))
+    (if (= reason KVM_EXIT_IO)
+      (let ((id i64 (call-leaf io_refusal run)))
+        (if (!= id 0) (call-leaf fail x id))))
+    (call-leaf on_vcpu x (field-get K3 fd x 0) KVM_GET_REGS r (msg "KVM_GET_REGS"))
+    (if (!= reason KVM_EXIT_IO)
+      (progn
+        (call-leaf fmt x (msg "kvm_md_bench: vCPU %d unexpected exit %u at rip %x\n") c reason
+                       (field-get KvmRegs rip x r) 0 0 0)
+        (call-leaf end x 1)))
+    (if (!= (at run (field-get KvmRun io_offset run 0)) (bit-and (field-get KvmRegs rax x r) 255))
+      (progn
+        (call-leaf say2 x (msg "kvm_md_bench: inconsistent exit port payload from vCPU %d\n") c 0)
+        (call-leaf end x 1)))
+    (slice-memcpy! x (offsetof K3 exc) ram (+ (if (= c 0) G_PCPU0 G_PCPU1) PC_EXC) 64)
+    (return 0)))
+
+(def- bad_mmio ((x (slice u8 mut)) (run (slice u8)) (c i64)) -> i64
+  (call-leaf say2 x (msg "kvm_md_bench: unexpected MMIO on vCPU %d at %x\n") c (field-get KvmMmio gpa run 0))
+  (return (call-leaf end x 1)))
+
+;; Runs vCPU 0 until it reports through the exit port, serving the virtio device on the way.
+(def- run_main ((io (slice u8 mut)) (ram (slice u8 mut)) (run (slice u8 mut))) -> i64
+  (while (= 1 1)
+    (if (!= (call-leaf vcpu_enter io) 0)
+      (progn
+        (if (!= (field-get KvmRun exit_reason run 0) KVM_EXIT_MMIO) (return (call-leaf take_exit io ram run 0)))
+        (if (u>= (- (field-get KvmMmio gpa run 0) G_VIRTIO) LEN_VIRTIO) (call-leaf bad_mmio io run 0))
+        (call-leaf vio_mmio io ram run))))
+  (return 0))
+
+;; Runs vCPU 1 until it reports through the exit port. Returns 1 then, or 0 when the main thread wants the thread to
+;; stop. vCPU 1 owns no device.
+(def- run_peer ((io (slice u8)) (pio (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (while (!= (atomic-load-acq-u32 io (offsetof K3 hand)) 3)
+    (if (!= (call-leaf vcpu_enter pio) 0)
+      (progn
+        (if (= (field-get KvmRun exit_reason run 0) KVM_EXIT_MMIO) (call-leaf bad_mmio pio run 1))
+        (call-leaf take_exit pio ram run 1)
+        (return 1))))
+  (return 0))
+
+;; Body of vCPU 1's thread, pinned to its own CPU: serves one run at a time until it is told to quit.
+(def k3_peer ((io (slice u8 mut)) (pio (slice u8 mut)) (ram (slice u8)) (run (slice u8))) -> i64
+  (atomic-store-rel-u64! io (offsetof K3 peer_tid) (linux-syscall SYS_gettid))
+  (call-leaf pin pio (field-get K3 cpu1 io 0))
+  (field-put! K3 fd pio 0 (field-get K3 vcpu1 io 0))
+  (call-leaf vcpu_sigmask pio)
+  (let ((h i64 (atomic-load-acq-u32 io (offsetof K3 hand))))
+    (while (!= h 3)
+      (if (= h 1)
+        (progn
+          (call-leaf vcpu_start pio (field-get K3 job_rip io 0) (field-get K3 job_rdi io 0) 0)
+          (if (!= (call-leaf run_peer io pio ram run) 0)
+            (let ((_d i64 (atomic-cas-u32! io (offsetof K3 hand) 1 2)))
+              (set! _d (linux-syscall SYS_futex (call-leaf here io (offsetof K3 hand)) $futex-wake 1)))))
+        (let ((_f i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 hand)) $futex-wait h 0))) (set! _f 0)))
+      (set! h (atomic-load-acq-u32 io (offsetof K3 hand)))))
+  (atomic-store-rel-u32! io (offsetof K3 gone) 1)
+  (let ((_w i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 gone)) $futex-wake 1))) (set! _w 0))
+  (return 0))
+
+;; Hands one run to vCPU 1's thread.
+(def- peer_launch ((io (slice u8 mut)) (rip i64) (rdi i64)) -> i64
+  (field-put! K3 job_rip io 0 rip)
+  (field-put! K3 job_rdi io 0 rdi)
+  (atomic-store-rel-u32! io (offsetof K3 hand) 1)
+  (let ((_w i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 hand)) $futex-wake 1))) (set! _w 0))
+  (return 0))
+
+;; Waits until vCPU 1's thread has finished its run.
+(def- peer_wait ((io (slice u8 mut))) -> i64
+  (while (= (atomic-load-acq-u32 io (offsetof K3 hand)) 1)
+    (let ((_f i64 (linux-syscall SYS_futex (call-leaf here io (offsetof K3 hand)) $futex-wait 1 0))) (set! _f 0)))
+  (return 0))

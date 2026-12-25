@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS multi-domain /dev/kvm hardware-MMU microkernel benchmark driver (Linux x86-64; run from the repo root).
 ;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]
-;;; Builds the Typed Alien-S kernel image and the C VMM (kvm_md/) in WORK, runs ALIEN_KVM_MD_PROCS (default 3)
+;;; Builds the Typed Alien-S kernel image and the VMM (kvm_md/) in WORK, runs ALIEN_KVM_MD_PROCS (default 3)
 ;;; independent VMM processes (vCPU 0 and the host Linux arms on CPU0, vCPU 1 and cross-core peers on CPU1),
 ;;; runs the AlienOS Layer-2 ACR actor arms on the same CPUs, checks that every arm of a workload agrees on its
 ;;; checksum, prints the tables and optionally writes OUT_JSON and OUT_SVG. Without /dev/kvm (or with
@@ -86,13 +86,11 @@
       (error "could not emit the Alien-S kernel image"))
     elf))
 
-;; Compiles the VMM, the Ring-0 stubs, the C kernel twin and the Linux arms with gcc -O3.
-(def- build-vmm ((work str) (gcc str)) -> str (!fs-ro !exec !io)
-  (let ((vmm (cat work "/kvm_md_bench"))
-        (d "bench/alien_os/kvm_md/"))
-    (run 300 (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector" "-pthread"
-                   (cat d "kvm_md_bench.c") (cat d "kvm_md_linux.c") (cat d "kvm_md_stubs.S") "-o" vmm))
-    vmm))
+;; Builds the VMM: its Typed Alien-S host (verified before it is linked), the Ring-0 stubs, the C kernel twin and the
+;; Linux arms (gcc -O3).
+(def- build-vmm ((work str)) -> str (!fs-ro !exec !io)
+  (run 900 (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/kvm_md/kvm_md_build.aln" "--vmm-only" work))
+  (cat work "/kvm_md_bench"))
 
 ;; Builds the Layer-2 ACR actor workloads (bench/alien_os/actors.aln), or nil with a [SKIP] line.
 (def- build-acr ((work str)) -> (? str) (!fs-ro !exec !io)
@@ -532,7 +530,7 @@
 ;; Builds everything, runs the VMM processes and the ACR arms, checks and reports; returns the exit code.
 (def- benchmark ((work str) (rounds i64) (iters i64) (cpu0 i64) (cpu1 i64) (out (? str)) (svg (? str))) -> i64
   (!fs-ro !fs !exec !io !try)
-  (let* ((vmm (build-vmm work (or (sh/which "gcc") "gcc")))
+  (let* ((vmm (build-vmm work))
          (aos (build-aos work))
          (acr (build-acr work))
          (taskset (sh/which "taskset"))

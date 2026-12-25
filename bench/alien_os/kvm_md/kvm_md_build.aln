@@ -1,6 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; Build the verified AlienOS K3 multi-domain kernel image and standalone KVM VMM.
-;;; Usage: kvm_md_build.aln ABS_SCRATCH_WORKDIR | kvm_md_build.aln --check-mir WORKDIR [VERIFIER]
+;;; Usage: kvm_md_build.aln ABS_SCRATCH_WORKDIR | kvm_md_build.aln --vmm-only ABS_SCRATCH_WORKDIR
+;;;        | kvm_md_build.aln --check-mir WORKDIR [VERIFIER]
 (import elf :as elf)
 (import sh :as sh)
 (import str :as s)
@@ -9,8 +10,9 @@
 ;; Every file written into the scratch build directory so failed or reused builds leave no stale outputs.
 (def- k3-outputs () -> (list str)
   (list "kmd_emit.aln" "kmd_emit" "aos.elf" "aos.elf.x64.mir" "aos.elf.a64.mir"
-        "aos.elf.map" "aos.elf.S" "aos_leaves.o" "offsets.txt" "aos_layout.bin"
-        "kvm_md_embedded.S" "kvm_md_bench"))
+        "aos.elf.map" "aos.elf.S" "aos_leaves.o" "offsets.txt" "aos_layout.bin" "kvm_md_embedded.S" "kvm_md_host.aln"
+        "kvm_md_host.o" "kvm_md_host.mir" "kvm_md_host_abi.h" "kvm_md_host_gen.h" "kvm_md_shim.o" "kvm_md_stubs.o"
+        "kvm_md_layout.ld" "kvm_md_bench"))
 
 ;; Exact sorted inventory of the 20 Verified-MIR K3 leaves emitted for both x86-64 and AArch64.
 (def- expected-leaves () -> (list str)
@@ -264,8 +266,139 @@
          (mir-gate work verifier)
          (verify-and-emit-layout work))))
 
+;; The Typed Alien-S host modules in concatenation order.
+(def- host-modules () -> (list str) (list "abi" "leaves" "virtio" "sys" "guest" "main"))
+
+;; Parse the host modules into one list of forms.
+(def- host-forms ((src str) (names (list str))) -> list !fs-ro
+  (if (null names) nil
+    (append (parse-lisp (read-file (cat src "/kvm_md_host_" (car names) ".aln"))) (host-forms src (cdr names)))))
+
+;; Collect the (const NAME value ["C expression"]) declarations as name -> value, rejecting duplicates.
+(def- const-map ((forms list) (acc map)) -> map
+  (cond
+    ((null forms) acc)
+    ((not (eq (car (car forms)) 'const)) (const-map (cdr forms) acc))
+    ((has acc (str (cadr (car forms)))) (error (cat "duplicate K3 host constant: " (str (cadr (car forms))))))
+    (t (const-map (cdr forms) (put acc (str (cadr (car forms))) (nth 2 (car forms)))))))
+
+;; Joined strings of a (msg "text" ...) form, or nil for any other x.
+(def- msg-text (x) -> (? str)
+  (if (and (pairp x) (eq (car x) 'msg) (pairp (cdr x)) (all-strings-p (cdr x))) (bytes-concat (cdr x)) nil))
+
+(def- all-strings-p (xs) -> bool
+  (if (null xs) t (and (pairp xs) (stringp (car xs)) (all-strings-p (cdr xs)))))
+
+;; Collect the distinct (msg ...) texts of form x in reverse order of appearance.
+(def- msg-texts (x (acc (list str))) -> (list str)
+  (let ((text (msg-text x)))
+    (cond
+      (text (if (member text acc) acc (cons text acc)))
+      ((pairp x) (msg-texts (cdr x) (msg-texts (car x) acc)))
+      (t acc))))
+
+;; Assign each text its id: offset in the joined table << 12 | length.
+(def- msg-ids ((texts (list str)) (off i64) (acc map)) -> map
+  (cond
+    ((null texts) acc)
+    ((fx>= (len (car texts)) 4096) (error "K3 host message exceeds 4095 bytes"))
+    (t
+     (msg-ids (cdr texts) (fx+ off (len (car texts)))
+       (put acc (car texts) (fx+ (fxshl off 12) (len (car texts))))))))
+
+;; Replace constants by their values and (msg ...) by its id everywhere in form x.
+(def- expand-form (x (consts map) (ids map)) -> any
+  (let ((text (msg-text x)))
+    (cond
+      (text (get-or ids text 0))
+      ((symbolp x) (get-or consts (str x) x))
+      ((pairp x) (cons (expand-form (car x) consts ids) (expand-form (cdr x) consts ids)))
+      (t x))))
+
+;; Print the expanded declarations and leaves, one form per line, without the const declarations.
+(def- expanded-source ((forms list) (consts map) (ids map) (acc (list str))) -> str
+  (cond
+    ((null forms) (bytes-concat (reverse acc)))
+    ((eq (car (car forms)) 'const) (expanded-source (cdr forms) consts ids acc))
+    (t (expanded-source (cdr forms) consts ids (cons (cat (str (expand-form (car forms) consts ids)) "\n") acc)))))
+
+;; C macros for the (const OP_* value) and (const ARENA_* value) lines of a module, which kvm_md_bench.c shares. The
+;; reader folds case, so that the names come from the text.
+(def- c-defines ((lines (list str))) -> str
+  (if (null lines) ""
+    (let* ((ln (car lines)) (w (s/split-ws ln)))
+      (cat (if (or (s/starts-with ln "(const OP_") (s/starts-with ln "(const ARENA_"))
+             (cat "#define " (cadr w) " (" (nth 2 w) "\n") "")
+           (c-defines (cdr lines))))))
+
+;; Fields of the struct-layout `name`.
+(def- layout-fields ((forms list) (name sym)) -> list
+  (cond
+    ((null forms) (error (cat "missing K3 host layout: " (str name))))
+    ((and (eq (car (car forms)) 'struct-layout) (eq (cadr (car forms)) name)) (cddr (car forms)))
+    (t (layout-fields (cdr forms) name))))
+
+;; Print every field name between two texts.
+(def- each-field ((fields list) (before str) (after str)) -> str
+  (if (null fields) "" (cat before (str (car (car fields))) after (each-field (cdr fields) before after))))
+
+;; Header with what kvm_md_bench.c takes from the host modules, and with the addresses of the embedded image if any.
+(def- gen-header ((forms list) (abi str) (embed bool)) -> str
+  (cat "/* Generated by kvm_md_build.aln. */\n#include <stdint.h>\n" (c-defines (s/split-lines abi))
+       "#define user_start __start_guest_user\n#define user_stop __stop_guest_user\n"
+       (each-field (layout-fields forms 'sym) "extern const char " "[];\n")
+       "#define KMD_STUBS" (each-field (layout-fields forms 'sym) " \\\n    ADDR(" "),") "\n"
+       (if (not embed) "#define KMD_EMBEDDED(k) ((void)(k))\n"
+         (cat "extern const uint8_t kmd_embedded_aos_start[], kmd_embedded_aos_end[], kmd_embedded_offsets_start[],\n"
+              "    kmd_embedded_offsets_end[], kmd_embedded_layout[], kmd_embedded_layout_end[];\n"
+              "#define KMD_EMBEDDED(k) \\\n"
+              "    ((k)->emb_elf = ADDR(kmd_embedded_aos_start), \\\n"
+              "     (k)->emb_elf_n = kmd_embedded_aos_end - kmd_embedded_aos_start, \\\n"
+              "     (k)->emb_off = ADDR(kmd_embedded_offsets_start), \\\n"
+              "     (k)->emb_off_n = kmd_embedded_offsets_end - kmd_embedded_offsets_start, \\\n"
+              "     (k)->emb_lay = ADDR(kmd_embedded_layout), \\\n"
+              "     (k)->emb_lay_n = kmd_embedded_layout_end - kmd_embedded_layout)\n"))))
+
+;; Text as a string literal.
+(def- quoted ((text str)) -> str
+  (let ((s (str (list text)))) (sub s 1 (fx- (len s) 1))))
+
+;; Expand and join the host modules, compile them, and verify the emitted MIR and object once more on their own.
+(def- host-object ((work str) (src str) (verifier str) (embed bool)) -> bool (!fs-ro !fs !exec !io)
+  (let* ((forms (host-forms src (host-modules)))
+         (texts (reverse (msg-texts forms nil)))
+         (flags (list "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut")))
+    (write-file (cat work "/kvm_md_host.aln")
+      (cat "(const-bytes K3_TEXT " (quoted (bytes-concat texts)) ")\n"
+           (expanded-source forms (const-map forms (map)) (msg-ids texts 0 (map)) nil)))
+    (write-file (cat work "/kvm_md_host_gen.h") (gen-header forms (read-file (cat src "/kvm_md_host_abi.aln")) embed))
+    (and (run-ok work (append (list (sh/realpath-existing "./build/alien") "--alien-s" "-O2" "--verify-ir") flags
+                        (list "--file" "kvm_md_host.aln" "--out-obj" "kvm_md_host.o" "--emit-mir" "kvm_md_host.mir"
+                              "--emit-header" "kvm_md_host_abi.h" "--emit-struct-defs")))
+         (run-ok work (append (list verifier "--strict-unpriv") flags
+                        (list "--air-file" "kvm_md_host.mir" "--obj-file" "kvm_md_host.o"))))))
+
+;; Linker script that puts the guest stubs at a fixed virtual address, that of the former C VMM: the IPC timing without
+;; PCID depends on it, so the size of the code around the stubs must not move them. The host object follows them.
+(def- layout-script () -> str
+  (cat "SECTIONS\n{\n  .text.kmd 0x415140 : { *kvm_md_stubs.o(.text) *kvm_md_host.o(.text) }\n}\n"
+       "INSERT AFTER .text;\n"
+       "ASSERT(kmd_sc0 == 0x415200, \"K3 guest stubs are not at their fixed address\")\n"))
+
+;; Link the VMM: host object, C rival with its process boundary (without vector registers, which the guest traps), Linux
+;; arms, guest stubs and extra assembly.
+(def- link-vmm ((work str) (src str) (gcc str) (extra (list str))) -> bool (!fs-ro !fs !exec !io)
+  (let ((cc (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie" "-fno-stack-protector" "-pthread")))
+    (write-file (cat work "/kvm_md_layout.ld") (layout-script))
+    (and (run-ok work (append cc (list "-mgeneral-regs-only" "-fno-ipa-cp" "-I" "." "-I" src "-c"
+                                       (cat src "/kvm_md_bench.c") "-o" "kvm_md_shim.o")))
+         (run-ok work (append cc (list "-I" src "-c" (cat src "/kvm_md_stubs.S") "-o" "kvm_md_stubs.o")))
+         (run-ok work (append cc (list "-I" src "-Wl,-T,kvm_md_layout.ld" "kvm_md_shim.o" (cat src "/kvm_md_linux.c")
+                                       "kvm_md_stubs.o" "kvm_md_host.o")
+                              extra (list "-o" "kvm_md_bench"))))))
+
 ;; Assemble aos.elf.S, embed aos.elf + offsets.txt + aos_layout.bin into host .rodata, and build kvm_md_bench.
-(def- host ((work str) (src str) (gcc str)) -> bool (!fs-ro !fs !exec !io)
+(def- host ((work str) (src str) (gcc str) (verifier str)) -> bool (!fs-ro !fs !exec !io)
   (write-file (cat work "/kvm_md_embedded.S")
     (cat ".section .rodata.kmd_aos,\"a\",@progbits\n.balign 16\n"
          ".globl kmd_embedded_aos_start, kmd_embedded_aos_end\n"
@@ -276,10 +409,8 @@
          ".balign 8\nkmd_embedded_layout:\n.incbin \"aos_layout.bin\"\nkmd_embedded_layout_end:\n"
          ".section .note.GNU-stack,\"\",@progbits\n"))
   (and (run-ok work (list gcc "-m64" "-c" "aos.elf.S" "-o" "aos_leaves.o"))
-       (run-ok work (list gcc "-std=gnu11" "-O3" "-Wall" "-Wextra" "-Werror" "-no-pie"
-                          "-fno-stack-protector" "-pthread" "-DKMD_HAVE_EMBEDDED_AOS=1"
-                          "-I" src (cat src "/kvm_md_bench.c") (cat src "/kvm_md_linux.c")
-                          (cat src "/kvm_md_stubs.S") "kvm_md_embedded.S" "-o" "kvm_md_bench"))))
+       (host-object work src verifier t)
+       (link-vmm work src gcc (list "kvm_md_embedded.S"))))
 
 ;; Resolve a work directory argument to an absolute path.
 (def- abs-work ((path str)) -> str !fs-ro
@@ -297,16 +428,37 @@
        (print-err "[SKIP] K3 KVM build: gcc or alien-compiler not found") 2)
       ((not (and verifier (sh/exec-p verifier)))
        (print-err "FAIL: MIR gate: K3 KVM build requires executable ./build/alien-ir-verify") 1)
-      ((and (emitter work compiler verifier src) (host work src gcc)) 0)
+      ((and (emitter work compiler verifier src) (host work src gcc verifier)) 0)
       (t (rm-stale work (k3-outputs) t) 1))))
 
-;; Dispatch either gate-only --check-mir WORKDIR [VERIFIER] or a full gated scratch build.
+;; Build only the VMM without an embedded image (for run_kvm_md_bench.aln, which emits the image itself).
+(def- build-vmm-only ((work str)) -> i64 (!fs-ro !fs !exec !io)
+  (let ((gcc (sh/which "gcc")) (src (sh/realpath-existing "bench/alien_os/kvm_md"))
+        (verifier (sh/realpath-existing "./build/alien-ir-verify"))
+        (names (list "kvm_md_host.aln" "kvm_md_host.o" "kvm_md_host.mir" "kvm_md_host_abi.h" "kvm_md_host_gen.h"
+                     "kvm_md_shim.o" "kvm_md_stubs.o" "kvm_md_layout.ld" "kvm_md_bench")))
+    (cond
+      ((not (rm-stale work names t)) 1)
+      ((not (and gcc src)) (print-err "[SKIP] K3 VMM build: gcc not found") 2)
+      ((not (and verifier (sh/exec-p verifier)))
+       (print-err "FAIL: K3 VMM build requires executable ./build/alien-ir-verify") 1)
+      ((and (host-object work src verifier nil) (link-vmm work src gcc nil)) 0)
+      (t (rm-stale work names t) 1))))
+
+;; An existing absolute directory other than the root.
+(def- work-dir-p ((path str)) -> bool !fs-ro
+  (and (s/starts-with path "/") (not (equal path "/")) (sh/dir-p path)))
+
+;; Dispatch the gate-only --check-mir WORKDIR [VERIFIER], a --vmm-only build or a full gated scratch build.
 (def xa-cli-main () -> i64 (!fs-ro !fs !exec !io)
   (let* ((args (cdr (sys-argv))) (n (length args)))
     (cond
       ((and (or (fx= n 2) (fx= n 3)) (equal (car args) "--check-mir"))
        (let ((v (if (fx= n 3) (nth 2 args) (or (sh/realpath-existing "./build/alien-ir-verify") ""))))
          (if (mir-gate (abs-work (cadr args)) v) 0 1)))
-      ((not (and (fx= n 1) (s/starts-with (car args) "/") (not (equal (car args) "/")) (sh/dir-p (car args))))
-       (print-err "usage from repo root: kvm_md_build.aln ABS_SCRATCH_WORKDIR | kvm_md_build.aln --check-mir WORKDIR [VERIFIER]") 2)
+      ((and (fx= n 2) (equal (car args) "--vmm-only") (work-dir-p (cadr args))) (build-vmm-only (cadr args)))
+      ((not (and (fx= n 1) (work-dir-p (car args))))
+       (print-err (cat "usage from repo root: kvm_md_build.aln [--vmm-only] ABS_SCRATCH_WORKDIR | "
+                       "kvm_md_build.aln --check-mir WORKDIR [VERIFIER]"))
+       2)
       (t (build-clean (car args))))))

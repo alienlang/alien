@@ -1,4 +1,4 @@
-/* Host-side declarations shared by the VMM (kvm_md_bench.c) and the host Linux arms (kvm_md_linux.c). */
+/* C declarations shared by the VMM's process boundary (kvm_md_bench.c) and the host Linux arms (kvm_md_linux.c). */
 #ifndef KVM_MD_HOST_H
 #define KVM_MD_HOST_H
 #include <stdint.h>
