@@ -2814,19 +2814,19 @@
            (let ((r (nth 1 ins)))
              (xa-be-a64-sprel-safe-p r1 sp-d (or has-cand (and (fx>= r 23) (fx<= r 25) (equal (nth (if (eq op 'ldp-off) 3 2) ins) 29)))))))
         (else (if (xa-be-a64-sprel-writes-29-31-p ins) nil (xa-be-a64-sprel-safe-p r1 sp-d has-cand)))))))
-;; Map a load/store opcode to `(list scaled-op scale gpr-load-p)` for SP-relative rewrite, or nil.
-(def- xa-be-a64-sprel-mem-info (op)
+;; Map a load/store opcode to `(list scaled-op scale gpr-load-p unscaled-op)` for offset folding, or nil.
+(def xa-be-a64-sprel-mem-info (op)
   (case op
-    ((ldr-x ldur-x) '(ldr-x 8 t)) ((str-x stur-x) '(str-x 8 nil))
-    ((ldr-d ldur-d) '(ldr-d 8 nil)) ((str-d stur-d) '(str-d 8 nil))
-    ((ldr-w ldur-w) '(ldr-w 4 t)) ((str-w stur-w) '(str-w 4 nil))
-    ((ldrsw-x ldursw-x) '(ldrsw-x 4 t))
-    ((ldr-s ldur-s) '(ldr-s 4 nil)) ((str-s stur-s) '(str-s 4 nil))
-    ((ldr-h ldur-h) '(ldr-h 2 t)) ((str-h stur-h) '(str-h 2 nil))
-    ((ldrsh-x ldursh-x) '(ldrsh-x 2 t))
-    ((ldr-b ldur-b) '(ldr-b 1 t)) ((str-b stur-b) '(str-b 1 nil))
-    ((ldrsb-x ldursb-x) '(ldrsb-x 1 t))
-    ((ldr-q ldur-q) '(ldr-q 16 nil)) ((str-q stur-q) '(str-q 16 nil))
+    ((ldr-x ldur-x) '(ldr-x 8 t ldur-x)) ((str-x stur-x) '(str-x 8 nil stur-x))
+    ((ldr-d ldur-d) '(ldr-d 8 nil ldur-d)) ((str-d stur-d) '(str-d 8 nil stur-d))
+    ((ldr-w ldur-w) '(ldr-w 4 t ldur-w)) ((str-w stur-w) '(str-w 4 nil stur-w))
+    ((ldrsw-x ldursw-x) '(ldrsw-x 4 t ldursw-x))
+    ((ldr-s ldur-s) '(ldr-s 4 nil ldur-s)) ((str-s stur-s) '(str-s 4 nil stur-s))
+    ((ldr-h ldur-h) '(ldr-h 2 t ldur-h)) ((str-h stur-h) '(str-h 2 nil stur-h))
+    ((ldrsh-x ldursh-x) '(ldrsh-x 2 t ldursh-x))
+    ((ldr-b ldur-b) '(ldr-b 1 t ldur-b)) ((str-b stur-b) '(str-b 1 nil stur-b))
+    ((ldrsb-x ldursb-x) '(ldrsb-x 1 t ldursb-x))
+    ((ldr-q ldur-q) '(ldr-q 16 nil ldur-q)) ((str-q stur-q) '(str-q 16 nil stur-q))
     (else nil)))
 ;; O(N) check returning `(cons reads16 reads17)`: bit is `t` if `x16` or `x17` can be read after any `(lbl ...)`
 ;; before being overwritten in that block (so `(not reads17)` proves `x17` is dead at every branch/label).
@@ -2843,27 +2843,29 @@
                 (nk16 (or k16 (xa-be-a64-peep-kills-gpr-p ins 16)))
                 (nk17 (or k17 (xa-be-a64-peep-kills-gpr-p ins 17))))
            (xa-be-a64-sprel-lbl-reads (cdr xs) t nk16 nk17 nr16 nr17)))))))
-;; True when scratch register `d` (`16` or `17`) is proven dead across `xs`, using `lbl-dead-p` (no label reads `d`)
-;; to treat branches and labels as dead exits.
-(def- xa-be-a64-sprel-dead-p (xs d lbl-dead-p fuel)
+;; True when scratch register `d` (`16` or `17`) is proven dead across `xs`, using `lbl-dead-p` at labels/branches
+;; and stepping across fallthrough blocks of `bvec[bid..nb)` when `bvec` is non-nil.
+(def xa-be-a64-sprel-dead-p (xs d lbl-dead-p fuel bvec bid nb)
   (cond
-    ((null xs) t)
     ((fx<= fuel 0) nil)
+    ((null xs)
+     (cond
+       ((null bvec) t)
+       ((and (nth 2 (vec-ref bvec bid)) (fx< (fx+ bid 1) nb))
+        (xa-be-a64-sprel-dead-p (nth 0 (vec-ref bvec (fx+ bid 1))) d lbl-dead-p fuel bvec (fx+ bid 1) nb))
+       (t nil)))
     (t
      (let* ((ins (car xs)) (op (car ins)))
        (cond
          ((xa-be-a64-peep-kills-gpr-p ins d) t)
          ((or (eq op 'bl) (eq op 'ret) (eq op 'brk)) t)
          ((or (eq op 'lbl) (eq op 'b) (eq op 'b-far)) lbl-dead-p)
-         ((eq op 'br) nil)
-         ((or (eq op 'bcond) (eq op 'bcond-far) (eq op 'cbz) (eq op 'cbz-far)
-              (eq op 'cbnz) (eq op 'cbnz-far) (eq op 'tbz) (eq op 'tbz-far)
-              (eq op 'tbnz) (eq op 'tbnz-far))
-          (if (and lbl-dead-p (xa-be-a64-peep-not-reads-gpr-p ins d))
-            (xa-be-a64-sprel-dead-p (cdr xs) d lbl-dead-p (fx- fuel 1))
-            nil))
-         ((xa-be-a64-peep-not-reads-gpr-p ins d)
-          (xa-be-a64-sprel-dead-p (cdr xs) d lbl-dead-p (fx- fuel 1)))
+         ((or (xa-be-a64-peep-not-reads-gpr-p ins d)
+              (and lbl-dead-p
+                   (or (eq op 'bcond) (eq op 'bcond-far)
+                       (and (case op ((cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far) t) (else nil))
+                            (not (equal (nth 1 ins) d))))))
+          (xa-be-a64-sprel-dead-p (cdr xs) d lbl-dead-p (fx- fuel 1) bvec bid nb))
          (t nil))))))
 ;; Try folding the 6-instruction emergency-push store bracket
 ;; `(sub-i 31 31 16); (str-x s 31 0); (sub-i|sub-i12 s 29 imm); (str/stur rt s lo); (ldr-x s 31 0); (add-i 31 31 16)`
@@ -2906,7 +2908,7 @@
                            ((and (nth 2 mi) (equal rt areg)) t)
                            ((or (equal areg 16) (equal areg 17))
                             (xa-be-a64-sprel-dead-p rest areg
-                              (not (if (equal areg 16) (car lr) (cdr lr))) 12))
+                              (not (if (equal areg 16) (car lr) (cdr lr))) 12 nil 0 0))
                            (t nil))))
             (if (and dead-p (fx< off 0) (fx>= sp-off 0) (fx<= sp-off (fx* 4095 sc)) (fx= (fxmod sp-off sc) 0))
               (list (nth 0 mi) rt 31 sp-off)

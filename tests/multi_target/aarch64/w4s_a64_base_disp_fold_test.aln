@@ -1,0 +1,253 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wave-4S: verify AArch64 available-base displacement folding (-O2 and -Os) with --verify-ir,
+;;; objdump machine-code checks, and optional qemu-aarch64 / native x86-64 parity.
+;;; Usage: [ALIEN=...] ./tests/multi_target/aarch64/w4s_a64_base_disp_fold_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path rd-u16 rd-u32 rd-u64 run-cmd))
+
+;; Fail closed when an invariant or encoding check does not hold.
+(def- assert-ok ((ok bool) (msg str)) -> nil
+  (if ok nil (error msg)))
+
+;; Run an external command and return stdout or fail with stderr/output.
+(def- must-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat label " failed: " (cdr r))))))
+
+;; Append unique `sh/safe-exe-p`-vetted paths from `xs` onto reversed accumulator `acc` (tail-recursive).
+(def- push-safe-uniq ((xs (list any)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (push-safe-uniq (cdr xs)
+        (if (and (stringp x) (fx> (len x) 0) (null (member x acc)) (sh/safe-exe-p x))
+          (cons x acc)
+          acc)))))
+
+;; Collect `sh/safe-exe-p`-vetted `dir/name` hits across absolute PATH directories into reversed accumulator `acc`.
+(def- path-hits-for ((dirs (list str)) (name str) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null dirs)
+    acc
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((p (sh/path-join d name)))
+          (path-hits-for (cdr dirs) name
+            (if (and (null (member p acc)) (sh/file-p p) (sys-eaccess-x p) (sh/safe-exe-p p))
+              (cons p acc)
+              acc)))
+        (path-hits-for (cdr dirs) name acc)))))
+
+;; Collect unique `sh/safe-exe-p`-vetted disassembler candidates: `sh/which` first, then PATH fallback.
+(def- tool-cands-loop ((names (list str)) (dirs (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (->> (push-safe-uniq (list (sh/which nm)) acc)
+        (path-hits-for dirs nm)
+        (tool-cands-loop (cdr names) dirs)))))
+
+;; Probe vetted candidate disassemblers by running `-d` on `obj`, returning the first AArch64-capable tool, or "".
+(def- probe-objdump-loop ((cands (list str)) (obj str)) -> str (!fs-ro !exec)
+  (if (null cands)
+    ""
+    (let ((cand (car cands)))
+      (if (and (fx> (len cand) 0) (sh/safe-exe-p cand))
+        (let ((r (run-cmd (list cand "-d" obj))))
+          (if (and (car r) (not (s/contains (cdr r) "UNKNOWN!"))
+                   (or (s/contains (cdr r) "\tldur\t") (s/contains (cdr r) "\tldr\t")))
+            cand
+            (probe-objdump-loop (cdr cands) obj)))
+        (probe-objdump-loop (cdr cands) obj)))))
+
+;; Locate an AArch64-capable disassembler from `sh/safe-exe-p`-vetted OBJDUMP override, sh/which, or PATH entries.
+(def- find-objdump ((obj str)) -> str (!fs-ro !exec)
+  (let* ((path-env (sh/getenv "PATH"))
+         (dirs (if (and (stringp path-env) (fx> (len path-env) 0)) (s/split-char path-env 58) nil))
+         (ov (sh/getenv "OBJDUMP"))
+         (ov-acc (cond
+                   ((or (null ov) (not (stringp ov)) (fx= (len ov) 0)) nil)
+                   ((s/contains ov "/") (if (sh/safe-exe-p ov) (list ov) nil))
+                   (t (path-hits-for dirs ov (push-safe-uniq (list (sh/which ov)) nil)))))
+         (cands (tool-cands-loop (list "llvm-objdump" "aarch64-linux-gnu-objdump" "objdump") dirs ov-acc)))
+    (probe-objdump-loop cands obj)))
+
+;; Scan 4-byte aligned AArch64 instruction words in ELF `.o` bytes `[off, lim)` counting:
+;; (list add-x17-4 sub-x17-32 ldur-s-x17-neg ldur-or-ldp-d-x17-neg).
+(def- scan-a64-words ((bs str) (off i64) (lim i64) (a4 i64) (s32 i64) (lsn i64) (ldn i64)) -> (list i64)
+  (if (fx> (fx+ off 4) lim)
+    (list a4 s32 lsn ldn)
+    (let* ((w (bytes-u32-at bs off))
+           (m (fxand w 4293922784))
+           (mp (fxand w 4292871136)))
+      (scan-a64-words bs (fx+ off 4) lim
+        (if (fx= w 2432700977) (fx+ a4 1) a4)
+        (if (fx= w 3506471473) (fx+ s32 1) s32)
+        (if (fx= m 3159360032) (fx+ lsn 1) lsn)
+        (if (or (fx= m 4233101856) (fx= mp 1835008544)) (fx+ ldn 1) ldn)))))
+
+;; Iterate ELF64 section headers `[i, shnum)` and scan only SHT_PROGBITS (1) + SHF_EXECINSTR (4) sections.
+(def- scan-elf-exec-secs ((bs str) (tag str) (shoff i64) (shent i64) (shnum i64) (i i64)
+                          (a4 i64) (s32 i64) (lsn i64) (ldn i64) (scanned i64)) -> (list i64)
+  (if (fx>= i shnum)
+    (list a4 s32 lsn ldn scanned)
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (ty (rd-u32 bs (fx+ sh 4)))
+           (exec-p (not (u64= (u64-and (bytes-u64-at bs (fx+ sh 8)) 4) 0))))
+      (if (and (fx= ty 1) exec-p)
+        (let* ((n (len bs))
+               (off (rd-u64 bs (fx+ sh 24)))
+               (sz (rd-u64 bs (fx+ sh 32))))
+          (assert-ok (and (>= off 0) (>= sz 0) (<= off n) (<= (+ off sz) n))
+            (cat tag ": ELF executable section out of bounds"))
+          (let ((cs (scan-a64-words bs off (fx+ off sz) a4 s32 lsn ldn)))
+            (scan-elf-exec-secs bs tag shoff shent shnum (fx+ i 1)
+              (nth 0 cs) (nth 1 cs) (nth 2 cs) (nth 3 cs) (fx+ scanned sz))))
+        (scan-elf-exec-secs bs tag shoff shent shnum (fx+ i 1) a4 s32 lsn ldn scanned)))))
+
+;; Unconditionally verify raw AArch64 encodings in ELF64 executable code sections (works with zero external disassembler).
+(def- check-obj-words ((obj str) (tag str)) -> nil !fs-ro
+  (let* ((bs (read-file obj))
+         (n (len bs)))
+    (assert-ok (and (fx>= n 64)
+                    (fx= (byte bs 0) 127) (fx= (byte bs 1) 69)
+                    (fx= (byte bs 2) 76) (fx= (byte bs 3) 70)
+                    (fx= (byte bs 4) 2) (fx= (byte bs 5) 1))
+      (cat tag ": invalid ELF64 little-endian header"))
+    (let ((shoff (rd-u64 bs 40))
+          (shent (rd-u16 bs 58))
+          (shnum (rd-u16 bs 60)))
+      (assert-ok (and (fx>= shent 64) (fx> shnum 0)
+                      (>= shoff 0) (<= shoff n) (<= (+ shoff (* shnum shent)) n))
+        (cat tag ": invalid ELF64 section header table"))
+      (let* ((cs (scan-elf-exec-secs bs tag shoff shent shnum 0 0 0 0 0 0))
+             (a4 (nth 0 cs)) (s32 (nth 1 cs)) (lsn (nth 2 cs)) (ldn (nth 3 cs)) (scanned (nth 4 cs)))
+        (assert-ok (fx> scanned 0) (cat tag ": ELF contains no executable SHT_PROGBITS section"))
+        (assert-ok (fx= a4 0) (cat tag ": raw encoding found add x17, x17, #4 count=" (str a4)))
+        (assert-ok (fx= s32 0) (cat tag ": raw encoding found sub x17, x17, #32 count=" (str s32)))
+        (assert-ok (fx>= lsn 6) (cat tag ": raw encoding expected >= 6 ldur sN,[x17,#-off], got " (str lsn)))
+        (assert-ok (fx>= ldn 2) (cat tag ": raw encoding expected >= 2 ldur/ldp d,[x17,#-off], got " (str ldn)))))))
+
+;; Return t when ASCII byte `b` is a valid immediate terminator (whitespace or comment start, never alphanumeric or ',').
+(def- imm-boundary-byte-p ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 47) (fx= b 59)))
+
+;; Return t when `ln` contains `pat` at or after `pos` followed by end-of-string or a valid immediate terminator.
+(def- has-anchored-imm-from ((ln str) (pat str) (pos i64)) -> bool
+  (let ((i (string-find ln pat pos)))
+    (if (fx< i 0)
+      nil
+      (let ((end (fx+ i (len pat))))
+        (if (or (fx>= end (len ln)) (imm-boundary-byte-p (byte ln end)))
+          t
+          (has-anchored-imm-from ln pat (fx+ i 1)))))))
+
+;; Count lines containing `pat` followed by end-of-line or a valid immediate terminator (tail-recursive).
+(def- count-anchored ((ls (list str)) (pat str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (count-anchored (cdr ls) pat (if (has-anchored-imm-from (car ls) pat 0) (fx+ acc 1) acc))))
+
+;; Count lines containing both `p1` and `p2` (tail-recursive).
+(def- count-both ((ls (list str)) (p1 str) (p2 str) (acc i64)) -> i64
+  (if (null ls) acc
+    (let ((ln (car ls)))
+      (count-both (cdr ls) p1 p2 (if (and (s/contains ln p1) (s/contains ln p2)) (fx+ acc 1) acc)))))
+
+;; Synthetic workload exercising high-offset (>16 KiB) f32-vec multi-field loads and >256 B f64-vec loads.
+(def- test-src () -> str
+  (cat
+    "(def- init-f32 ((v !f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+    "  (if (fx>= i n) v (init-f32 (f32-vec-set v i (f64 (fxand i 63))) (fx+ i 1) n)))\n"
+    "(def- init-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (init-f64 (f64-vec-set v i (f64 (fx+ (fxand i 31) 1))) (fx+ i 1) n)))\n"
+    "(def sum-hi-f32 ((v &f32-vec) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((a (f32-vec-ref v 120008)) (b (f32-vec-ref v 120000))\n"
+    "           (c (f32-vec-ref v 120001)) (d (f32-vec-ref v 120002))\n"
+    "           (e (f32-vec-ref v 120003)) (f (f32-vec-ref v 120004))\n"
+    "           (g (f32-vec-ref v 120005)) (h (f32-vec-ref v 120006))\n"
+    "           (k (f32-vec-ref v 120007)))\n"
+    "      (sum-hi-f32 v (fx- n 1) (f64+ acc (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g (f64+ h k)))))))))\n"
+    "(def sum-mid-f64 ((v &f64-vec) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((a (f64-vec-ref v 40)) (b (f64-vec-ref v 36))\n"
+    "           (c (f64-vec-ref v 37)) (d (f64-vec-ref v 38)) (e (f64-vec-ref v 39)))\n"
+    "      (sum-mid-f64 v (fx- n 1) (f64+ acc (f64+ a (f64+ (f64+ b c) (f64+ d e))))))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* (((vf !f32-vec) (init-f32 (f32-vec-make 120016 0.0) 0 120016))\n"
+    "         ((vd !f64-vec) (init-f64 (f64-vec-make 64 0.0) 0 64))\n"
+    "         (s1 (sum-hi-f32 vf 10 0.0))\n"
+    "         (s2 (sum-mid-f64 vd 10 0.0)))\n"
+    "    (print (cat (str (int s1)) \":\" (str (int s2))))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Verify anchored immediate matcher rejects longer immediates (#0x40, #40, #0x200, #320) and shifted forms (, lsl #12).
+(def- check-anchored-matcher () -> nil
+  (assert-ok (has-anchored-imm-from "\tadd\tx17, x17, #0x4" "\tadd\tx17, x17, #0x4" 0) "anchored #0x4 eol")
+  (assert-ok (has-anchored-imm-from "\tadd\tx17, x17, #0x4 // #4" "\tadd\tx17, x17, #0x4" 0) "anchored #0x4 comment")
+  (assert-ok (not (has-anchored-imm-from "\tadd\tx17, x17, #0x40" "\tadd\tx17, x17, #0x4" 0)) "reject #0x40")
+  (assert-ok (not (has-anchored-imm-from "\tadd\tx17, x17, #40" "\tadd\tx17, x17, #4" 0)) "reject #40")
+  (assert-ok (not (has-anchored-imm-from "\tsub\tx17, x17, #0x200" "\tsub\tx17, x17, #0x20" 0)) "reject #0x200")
+  (assert-ok (not (has-anchored-imm-from "\tsub\tx17, x17, #320" "\tsub\tx17, x17, #32" 0)) "reject #320")
+  (assert-ok (not (has-anchored-imm-from "\tadd\tx17, x17, #0x4, lsl #12" "\tadd\tx17, x17, #0x4" 0)) "reject #0x4 lsl")
+  (assert-ok (not (has-anchored-imm-from "\tadd\tx17, x17, #4, lsl #12" "\tadd\tx17, x17, #4" 0)) "reject #4 lsl")
+  (assert-ok (not (has-anchored-imm-from "\tsub\tx17, x17, #0x20, lsl #12" "\tsub\tx17, x17, #0x20" 0)) "reject #0x20 lsl")
+  (assert-ok (not (has-anchored-imm-from "\tsub\tx17, x17, #32, lsl #12" "\tsub\tx17, x17, #32" 0)) "reject #32 lsl"))
+
+;; Verify AArch64 object disassembly shows folded [x17, #off] loads and zero x17 step-by-4 chains.
+(def- check-disasm ((od str) (obj str) (tag str)) -> nil !exec
+  (let* ((dis (must-run (cat "objdump " tag) (list od "-d" obj)))
+         (ls (s/split-lines dis))
+         (step4 (fx+ (count-anchored ls "\tadd\tx17, x17, #0x4" 0)
+                     (count-anchored ls "\tadd\tx17, x17, #4" 0)))
+         (sub32 (fx+ (count-anchored ls "\tsub\tx17, x17, #0x20" 0)
+                     (count-anchored ls "\tsub\tx17, x17, #32" 0)))
+         (ldur-neg (count-both ls "\tldur\ts" "[x17, #-" 0))
+         (ld-d-neg (fx+ (count-both ls "\tldur\td" "[x17, #-" 0) (count-both ls "\tldp\td" "[x17, #-" 0))))
+    (assert-ok (fx= step4 0) (cat tag ": unexpected add x17, x17, #0x4 count=" (str step4)))
+    (assert-ok (fx= sub32 0) (cat tag ": unexpected sub x17, x17, #0x20 count=" (str sub32)))
+    (assert-ok (fx>= ldur-neg 6) (cat tag ": expected >= 6 folded ldur sN, [x17, #-off], got " (str ldur-neg)))
+    (assert-ok (fx>= ld-d-neg 2) (cat tag ": expected >= 2 folded ldur/ldp d, [x17, #-off], got " (str ld-d-neg)))))
+
+;; Entry point: compile -O2/-Os AArch64 objects with --verify-ir, check machine code, and run qemu if available.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien"))
+         (wd (if (pairp args) (car args) (join-path (env-or "TMPDIR" "/tmp") (cat "w4s_a64_" (str (sys-time-ns))))))
+         (_ (if (not (sys-eaccess-x wd)) (sys-mkdir wd) nil))
+         (src (join-path wd "w4s_fold.aln"))
+         (o2-obj (join-path wd "w4s_o2.o"))
+         (os-obj (join-path wd "w4s_os.o"))
+         (a64-bin (join-path wd "w4s_a64"))
+         (host-bin (join-path wd "w4s_host"))
+         (qemu (sh/find-qemu-aarch64)))
+    (write-file src (test-src))
+    (must-run "a64 -O2 --verify-ir --out-obj"
+      (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2-obj))
+    (must-run "a64 -Os --verify-ir --out-obj"
+      (list alien "--target" "aarch64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" os-obj))
+    (must-run "a64 -O2 --verify-ir --bin"
+      (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" a64-bin))
+    (must-run "host -O2 --bin"
+      (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" host-bin))
+    (let* ((host-out (s/trim (must-run "host run" (list host-bin))))
+           (od (find-objdump o2-obj))
+           (dis-tag (if (not (equal od "")) "disasm=ok" "disasm=skipped")))
+      (assert-ok (equal host-out "360:350") (cat "unexpected host output: " host-out))
+      (check-anchored-matcher)
+      (check-obj-words o2-obj "a64-O2")
+      (check-obj-words os-obj "a64-Os")
+      (if (not (equal od ""))
+        (progn (check-disasm od o2-obj "a64-O2") (check-disasm od os-obj "a64-Os"))
+        (print "[SKIP] disasm check: AArch64 objdump/llvm-objdump not found"))
+      (if (stringp qemu)
+        (let ((a64-out (s/trim (must-run "qemu-aarch64 run" (list qemu a64-bin)))))
+          (assert-ok (equal a64-out host-out) (cat "qemu parity mismatch: " a64-out " vs " host-out))
+          (print (cat "OK w4s_a64_base_disp_fold_test (verify-ir=O2+Os, words=ok, " dis-tag ", qemu=ok)")))
+        (progn
+          (print "[SKIP] qemu-aarch64 runtime execution: qemu-aarch64 not found")
+          (print (cat "OK w4s_a64_base_disp_fold_test (verify-ir=O2+Os, words=ok, " dis-tag ", qemu=skipped)")))))
+    0))

@@ -2008,7 +2008,7 @@
       ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
      (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
     ((str-w stur-w str-b stur-b str-h stur-h
-      cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
+      cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr
       stlr-x stlr-w stlr-h stlr-b)
      (fxor (xa-be-a64-peep-gbit (cadr ins)) (xa-be-a64-peep-gbit (nth 2 ins))))
     ((b-far bcond-far brk nop
@@ -2043,7 +2043,7 @@
                 (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
          29)))
     (adr-str-x (fxor (xa-be-a64-peep-gbit (cadr ins)) (fxshl (xa-be-a64-peep-gbit (nth 2 ins)) 29)))
-    ((cmp-sp fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
+    ((fmov-dx fmov-sx scvtf-dx ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
      (xa-be-a64-peep-gbit (nth 2 ins)))
     ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq)
      (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))))
