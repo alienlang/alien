@@ -83,6 +83,7 @@
         (print (cat "resident growth KiB=" (str growth)))
         (cond
           ((equal mode "wide") (require (fx>= growth 16384) "explicit 256 KiB nursery did not grow"))
+          ((equal mode "base128") (require (fx< growth 30720) ">16 KiB in-slot nursery failed to reclaim on growth"))
           (sparse (require (fx>= growth 1280) "automatic nursery did not grow for a small population"))
           ((equal mode "odd") (require (fx< growth 10000) "non-power-of-two nursery grew too far"))
           (t (require (fx< growth 16384) "small allocations retained too much resident memory")))))

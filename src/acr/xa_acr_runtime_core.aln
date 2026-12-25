@@ -969,8 +969,9 @@ used))->()(attrs noguard)(if(or(== p 0)(<= sz 0))(ret))($x16(== sz(call\"rt_acr_
 \"rt_acr_cap_release\"p sz)($x8(b(call\"rt_acr_old_bucket\"sz)cap(if(>= b 0)(call\"rt_acr_old_pool_cap\")0
 ))(if(and(>= b 0)(> cap 0))($x12(call\"rt_acr_old_pool_reserve\"sz cap)($x8(zlen0(if(or(< used 0)(u> used
 sz))sz(and(+ used 7)-8))zlen(if(u> zlen0 sz)sz zlen0)mslot(call\"rt_acr_mag_slot\"(+ 127792(shl b 4)))wcap
-(if(== b 0)2 1))($x12 mslot(let((cnt i64($x6 mslot 8)))($x11(< cnt wcap)(if(> zlen 0)(memset(i64->ptr p)(
-trunc i8 0)zlen))($x45 p 0($x6 mslot 0))($x3(i64->ptr mslot)0 p 8(+ cnt 1))(ret))))(if(> zlen 0)(call-void
+(if(== b 0)3 1))($x12 mslot(let((cnt i64($x6 mslot 8)))($x11(< cnt wcap)(if(> zlen 0)(memset(i64->ptr p)(
+trunc i8 0)zlen))($x45 p 0($x6 mslot 0))($x3(i64->ptr mslot)0 p 8(+ cnt 1))(if(== cnt(if(== b 0)1 0))(xadd
+i64(i64->ptr(+(sym-addr\"acr_old_bkt_act\")(shl b 3)))0 1))(ret))))(if(> zlen 0)(call-void
 \"rt_acr_old_zero\"p sz zlen))($x8(lk(sym-addr\"acr_old_pool_lock\")fp(+(sym-addr\"acr_old_pool_free\")(
 shl b 3))cp(+(sym-addr\"acr_old_pool_cnt\")(shl b 3)))(if(!=(xchg i64(i64->ptr lk)0 1)0)(call-void
 \"rt_spin_lock\"lk))($x45 p 0($x6 fp 0))($x45 fp 0 p)($x45 cp 0(+($x6 cp 0)1))($x48 lk 0 0))(if(u>(

@@ -356,7 +356,7 @@ Everything else (actors, [`par-let`](api-reference.md#zero-capability-pure-concu
 Read-only borrows of outer `!T` owners and `&T` parameters inside pure `par-let` rely on the following runtime invariants of the stock `rt_b_par_run` pool path ([`src/air/rt/xa_air_rt_w2_par_pool.aln`](../src/air/rt/xa_air_rt_w2_par_pool.aln)) and FBIP routines (`src/xa_air_rt_w1_sys.aln`):
 
 - **I1 (Caller-heap quiescence)**: From `rt_w2p_pool_enter_steal` to `rt_w2p_pool_exit_steal`, the caller allocates only on its steal scratch heap and runs no GC of its own heap; workers allocate and collect only on their own scratch heaps, leaving pointers into the caller's heap untouched.
-- **I2 (Join completeness)**: Every task finishes, and on nested L1 jobs every helper leaves (`rt_pool_l0_done`, `rt_pool_l1_done`, `rt_pool_l1_helpers`), before `exit_steal` returns.
+- **I2 (Join completeness)**: Every task finishes, and on nested L1 jobs every helper leaves (`rt_pool_hot` words `+384`, `+768`, `+896`), before `exit_steal` returns.
 - **I3 (Happens-before)**: `store-rel` / `load-acq` on the job and done words order every caller write before worker reads and every worker read before the caller's post-join writes.
 - **I4 (No copy, freeze, or pin of inputs)**: Thunks are passed by pointer (`kind 1`) and only outputs are packed; `rt_w2p_enter_multicore` promotes symbols and JIT constants only and updates roots if its one-time major GC promotes a young borrowed `!T`.
 - **I5 (FBIP after the join)**: Every `rt_fbip_*` routine re-checks the object's heap region after the join (nursery/arena in place; non-permanent old space outside arenas in place with the generational write barrier; otherwise copy).

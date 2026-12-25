@@ -68,19 +68,20 @@
 ;;;     rt_pool_lock          (8B, init 0)
 ;;;     rt_pool_inited        (8B, init 0)
 ;;;     rt_pool_nworkers      (8B, init 0; capped <= 15 <= 255 so worker arg packs wid[0..7] | init_gen[8..63])
-;;;     rt_pool_wake_seq      (8B, init 0; low 32b futex seq counter, high 32b parked sleeper count)
-;;;     rt_pool_l0_lock       (8B, init 0)
-;;;     rt_pool_l0_job        (8B, init 0; [job+16] == -1 enables sticky 1:1 worker affinity when 0 < jn <= nw + 1)
-;;;     rt_pool_l0_gen        (8B, init 0)
-;;;     rt_pool_l0_done       (64B dedicated cache-line-isolated .bss slot, init 0; low 30b completed worker count, bit 30 = main futex-waiter flag)
+;;;     rt_pool_hot           (8B, init 0; address of the 1 KiB hot block at TC+129024 of worker 1, a page-aligned zeroed mapping that
+;;;                            lives as long as the pool; TC+129024..130048 has no other user and ACR images have no pool workers.
+;;;                            Set before any worker starts, so valid whenever rt_pool_nworkers > 0 (0 if the first spawn fails). Offsets, 128B lines:
+;;;                            +0 what main writes together per wave, so it moves as one line: +0 L0 lock, +8 main's consecutive L0
+;;;                            spin-miss count (lock holder only: 0 after a hit, else >= 2 cuts the next L0 spin to 64 except on probe
+;;;                            waves 2/4/8/16 and every 32nd), +16 L0 generation, +24 L0 job ([job+16] < 0 enables 1:1 worker affinity)
+;;;                            +384 L0 done (low 30b completed worker count, bit 30 = main futex-waiter flag)
+;;;                            +512 wake futex (low 32b seq counter, high 32b parked sleepers); +640 L1 job; +768 L1 done; +896 L1 helpers)
 ;;;     rt_pool_l0_scratch    (8B, init 0)
 ;;;     rt_pool_l0_inline_job (2112B, init 0; 64B hdr + 128 in + 128 out qwords)
 ;;;     rt_pool_l1_lock       (8B, init 0)
-;;;     rt_pool_l1_job        (8B, init 0)
-;;;     rt_pool_l1_done       (8B, init 0)
-;;;     rt_pool_l1_helpers    (8B, init 0)
 ;;;     rt_pool_l1_inline_job (320B, init 0; 64B hdr + 16 in + 16 out qwords)
-;;;     rt_pool_fut_lock      (8B, init 0)
+;;;     rt_pool_fut_lock      (8B, init 0; static because futures take it before any pool exists; the four futures words are
+;;;                            laid out among cold globals, off the line that holds rt_pool_nworkers and rt_pool_hot)
 ;;;     rt_pool_fut_ring      (8B, init 0)
 ;;;     rt_pool_fut_head      (8B, init 0)
 ;;;     rt_pool_fut_tail      (8B, init 0)

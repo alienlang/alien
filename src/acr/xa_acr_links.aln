@@ -1086,12 +1086,12 @@ i64(i64->ptr(sym-addr\"acr_nur_pool_bytes\"))0(- 0 sz))(xadd i64(i64->ptr(+(sym-
 shl b 3)))0 1)(ret hd)))($x48 lk 0 0))))(xadd i64(i64->ptr(+(sym-addr\"acr_nur_bkt_act\")(shl b 3)))0 1))(
 ret(sys mmap 0 sz 3 34 -1 0))))(routine\"rt_acr_nur_free\"(($x7 p sz))->()(attrs noguard)(if(or(== p 0)(<=
 sz 0))(ret))($x8(b(call\"rt_acr_nur_bucket\"sz)cap(if(>= b 0)(call\"rt_acr_nur_pool_cap\")0))(if(and(>= b
-0)(> cap 0))($x9(mslot(call\"rt_acr_mag_slot\"(+ 130176(shl b 4)))wcap(if(== b 0)2 1))(if(!= mslot 0)(let(
+0)(> cap 0))($x9(mslot(call\"rt_acr_mag_slot\"(+ 130176(shl b 4)))wcap(if(<= b 1)3 1))(if(!= mslot 0)(let(
 (cnt i64($x6 mslot 8)))(if(< cnt wcap)(progn($x45 p 0($x6 mslot 0))($x3(i64->ptr mslot)0 p 8(+ cnt 1))(if(
 == cnt(if(== b 0)1 0))(xadd i64(i64->ptr(+(sym-addr\"acr_nur_bkt_act\")(shl b 3)))0 1))(ret)))))($x12(call
 \"rt_acr_nur_pool_reserve\"sz cap)($x8(lk(sym-addr\"acr_nur_pool_lock\")fp(+(sym-addr\"acr_nur_pool_free\"
 )(shl b 3))cp(+(sym-addr\"acr_nur_pool_cnt\")(shl b 3)))(if(u>(load-acq i64(i64->ptr(sym-addr
-\"acr_nur_pool_bytes\"))0)1048576)(let((pg i64(call\"rt_acr_pagesz\")))(if(and(>= pg 4096)(u< pg sz))(
+\"acr_nur_pool_bytes\"))0)2097152)(let((pg i64(call\"rt_acr_pagesz\")))(if(and(>= pg 4096)(u< pg sz))(
 call-void\"rt_acr_madvise_inward\"(+ p pg)(+ p sz)))))(if(!=(xchg i64(i64->ptr lk)0 1)0)(call-void
 \"rt_spin_lock\"lk))($x45 p 0($x6 fp 0))($x45 fp 0 p)($x45 cp 0(+($x6 cp 0)1))($x48 lk 0 0)(xadd i64(
 i64->ptr(+(sym-addr\"acr_nur_bkt_act\")(shl b 3)))0 1)(ret)))))(sys-void munmap p sz)(ret)))"))
