@@ -4,8 +4,7 @@
 ;;; (null-p, key, comparison, rowid conversion and affinity) and the binder never depends on this module.
 
 (module store.sql_store
-  (export Column Index IntUniqIndex ColChunk make-colchunk colchunk-icols colchunk-fcols colchunk-scols colchunk-nlen
-          ColBank make-colbank colbank-kinds colbank-chunks colbank-nlen
+  (export Column Index IntUniqIndex
           ColMat colmat-cb colmat-mk-i colmat-mk-r colmat-mk-t colmat-dels RowStore rowstore-blocks rowstore-tail rowstore-cm rs-len rs-ref rs-ref-mask rs-ensure-rows table-colbank table-colbank-dels
           Table Schema table-names table-name-of
           table-cols table-rows table-indexes table-meta table-sorted-ok?
@@ -35,15 +34,9 @@
     (Index (name str) (cols (list i64)) (unique bool) (auto bool) (entries (map (list v) (list i64))))
     (IntUniqIndex (name str) (col i64) (auto bool) (lo i64) (hi i64) (nholes i64) (entries (map i64 i64))))
 
-  ;; One immutable 512-row typed columnar chunk (512 * 8B = 4 KB/col -> L1d resident, ~1 us O(1) persistent updates!).
-  (struct ColChunk (icols (vec i64-vec)) (fcols (vec f64-vec)) (scols (vec (vec str))) (nlen i64))
-
-  ;; Persistent 512-row chunked unboxed columnar store (kinds[k]: 1=i64, 2=f64, 3=str; O(1) writes & zero-boxing scans).
-  (struct ColBank (kinds i32-vec) (chunks (pvec ColChunk)) (nlen i64))
-
-  ;; Typed value converter paired with chunked ColBank + optional per-chunk deletion bitmap (dels=nil -> 0 overhead!).
+  ;; Typed value converter paired with chunked ColBank + optional deletion bitmap + cached dict probe table (dcw/dsd).
   (struct (ColMat v) (cb ColBank) (mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v))
-          (ext (fn (v) (values i64 i64 f64 str))) (dflt v) (dels (? (pvec (? u8-vec)))))
+          (ext (fn (v) (values i64 i64 f64 str))) (dflt v) (dels (? (pvec (? u8-vec)))) (dcw i64-vec) (dsd (vec str)))
 
   ;; True when global slot in ColMat cm is marked deleted in its chunk bitmap.
   (def- (cm-slot-del? v) ((cm (ColMat v)) (slot i64)) -> bool
@@ -89,30 +82,29 @@
     (rowstore-nlen rs))
 
   ;; Materializes one boxed row vector from ColChunk ch at chunk-local offset off (mask<0 boxes all; mask>=0 skips 0-bit cols).
-  (def- (cm-row-fill v) ((cm (ColMat v)) (ks i32-vec) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str)))
-                         (mask i64) (off i64) (k i64) (nc i64) (dst (!vec v))) -> (vec v)
+  (def- (cm-row-fill v) ((cm (ColMat v)) (ks i32-vec) (ch ColChunk) (mask i64) (off i64) (k i64) (nc i64) (dst (!vec v))) -> (vec v)
     (cond
       ((fx>= k nc) dst)
-      ((and (fx>= mask 0) (fx= (fxand mask (fxshl 1 k)) 0)) (cm-row-fill cm ks ic fc sc mask off (fx+ k 1) nc dst))
+      ((and (fx>= mask 0) (fx= (fxand mask (fxshl 1 k)) 0)) (cm-row-fill cm ks ch mask off (fx+ k 1) nc dst))
       (t (let* ((kd (i32-vec-ref ks k))
-                (val (cond ((fx= kd 1) (funcall (colmat-mk-i cm) (i64-vec-ref (at ic k) off)))
-                           ((fx= kd 2) (funcall (colmat-mk-r cm) (f64-vec-ref (at fc k) off)))
-                           (t (funcall (colmat-mk-t cm) (at (at sc k) off))))))
-           (cm-row-fill cm ks ic fc sc mask off (fx+ k 1) nc (vec-set dst k val))))))
+                (val (cond ((fx= kd 1) (funcall (colmat-mk-i cm) (i64-vec-ref (at (colchunk-icols ch) k) off)))
+                           ((fx= kd 2) (funcall (colmat-mk-r cm) (f64-vec-ref (at (colchunk-fcols ch) k) off)))
+                           (t (funcall (colmat-mk-t cm) (colchunk-str-at ch k off))))))
+           (cm-row-fill cm ks ch mask off (fx+ k 1) nc (vec-set dst k val))))))
 
   ;; Builds boxed row vector at global slot from chunked ColMat cm (mask<0 boxes all; mask>=0 skips 0-bit cols; deleted -> (vec)!).
   (def- (cm-row-at-m v) ((cm (ColMat v)) (slot i64) (mask i64)) -> (vec v)
     (if (cm-slot-del? cm slot) (vec)
       (let* ((cb (colmat-cb cm)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks))
              (ch (pvec-ref (colbank-chunks cb) (fxshr slot 9))) (off (fxand slot 511))
-             (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch)))
+             (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)))
         (if (and (fx= nc 6) (fx= (i32-vec-ref ks 0) 1) (fx= (i32-vec-ref ks 1) 1) (fx= (i32-vec-ref ks 2) 1)
                  (fx= (i32-vec-ref ks 3) 1) (fx= (i32-vec-ref ks 4) 2) (fx= (i32-vec-ref ks 5) 3))
           (let ((mki (colmat-mk-i cm)) (mkr (colmat-mk-r cm)) (mkt (colmat-mk-t cm)) (dflt (colmat-dflt cm)) (m6 (if (fx< mask 0) 63 mask)))
             (vec (if (fx= (fxand m6 1) 0) dflt (funcall mki (i64-vec-ref (at ic 0) off))) (if (fx= (fxand m6 2) 0) dflt (funcall mki (i64-vec-ref (at ic 1) off)))
                  (if (fx= (fxand m6 4) 0) dflt (funcall mki (i64-vec-ref (at ic 2) off))) (if (fx= (fxand m6 8) 0) dflt (funcall mki (i64-vec-ref (at ic 3) off)))
-                 (if (fx= (fxand m6 16) 0) dflt (funcall mkr (f64-vec-ref (at fc 4) off))) (if (fx= (fxand m6 32) 0) dflt (funcall mkt (at (at sc 5) off)))))
-          (cm-row-fill cm ks ic fc sc mask off 0 nc (vec-make nc (colmat-dflt cm)))))))
+                 (if (fx= (fxand m6 16) 0) dflt (funcall mkr (f64-vec-ref (at fc 4) off))) (if (fx= (fxand m6 32) 0) dflt (funcall mkt (colchunk-str-at ch 5 off)))))
+          (cm-row-fill cm ks ch mask off 0 nc (vec-make nc (colmat-dflt cm)))))))
   (def- (cm-row-at v) ((cm (ColMat v)) (slot i64)) -> (vec v) (cm-row-at-m cm slot -1))
 
   ;; True when row has length nc and every column matches kinds[k] (non-NULL finite f64 / exact fixnum i64 / text).
@@ -121,32 +113,41 @@
       (bind (kd _iv _fv _sv) (funcall ext (at row k))
         (if (fx= kd (i32-vec-ref ks k)) (cm-row-fits? ext ks row (fx+ k 1) nc) nil))))
 
-  ;; Copies i64-vec[0..n) or f64-vec[0..n) or generic (vec a)[0..n) into a fresh !vec.
-  (def- cb-copy-i64 ((src i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
-    (if (fx>= i n) dst (cb-copy-i64 src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
-  (def- cb-copy-f64 ((src f64-vec) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
-    (if (fx>= i n) dst (cb-copy-f64 src (fx+ i 1) n (f64-vec-set dst i (f64-vec-ref src i)))))
+  ;; Copies generic (vec a)[0..n) into a fresh !vec.
   (def- (clone-svec a) ((src (vec a)) (i i64) (n i64) (dst (!vec a))) -> (!vec a)
     (if (fx>= i n) dst (clone-svec src (fx+ i 1) n (vec-set dst i (at src i)))))
 
-  ;; Persistently updates offset off in ColChunk ch (shares unchanged column vectors with zero copy!).
-  (def- (cm-chunk-set-lp v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (row (vec v)) (off i64) (n i64)
-                             (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))) -> ColChunk
-    (if (fx>= k nc) (make-colchunk ic fc sc n)
+  ;; Persistently updates offset off in ColChunk ch (shares unchanged column vectors with zero copy; preserves dicts!).
+  (def- (cm-chunk-set-lp v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (ch ColChunk) (row (vec v)) (off i64) (n i64)
+                             (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))
+                             (dc (!vec u8-vec)) (dt (!vec (vec str)))) -> ColChunk
+    (if (fx>= k nc) (make-colchunk ic fc sc dc dt n)
       (bind (kd iv fv sv) (funcall ext (at row k))
         (cond
           ((fx= kd 1)
            (let ((old (vec-ref ic k)))
-             (cm-chunk-set-lp ext ks row off n (fx+ k 1) nc
-               (if (fx= (i64-vec-ref old off) iv) ic (vec-set ic k (i64-vec-set (cb-copy-i64 old 0 n (i64-vec-make n 0)) off iv))) fc sc)))
+             (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc
+               (if (fx= (i64-vec-ref old off) iv) ic (vec-set ic k (i64-vec-set (cb-copy-i64 old 0 n (i64-vec-make n 0)) off iv))) fc sc dc dt)))
           ((fx= kd 2)
            (let ((old (vec-ref fc k)))
-             (cm-chunk-set-lp ext ks row off n (fx+ k 1) nc ic
+             (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic
                (if (and (f64= (f64-vec-ref old off) fv) (= (f64->bits (f64-vec-ref old off)) (f64->bits fv)))
-                 fc (vec-set fc k (f64-vec-set (cb-copy-f64 old 0 n (f64-vec-make n 0.0)) off fv))) sc)))
-          (t (let ((old (vec-ref sc k)))
-               (cm-chunk-set-lp ext ks row off n (fx+ k 1) nc ic fc
-                 (if (equal (at old off) sv) sc (vec-set sc k (put old off sv))))))))))
+                 fc (vec-set fc k (f64-vec-set (cb-copy-f64 old 0 n (f64-vec-make n 0.0)) off fv))) sc dc dt)))
+          (t (let* ((d0 (vec-ref dt k)) (nd (vec-len d0)))
+               (if (fx> nd 0)
+                 (let* ((odc (vec-ref dc k)) (cur (u8-vec-ref odc off)))
+                   (if (equal (at d0 cur) sv)
+                     (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic fc sc dc dt)
+                     (let ((id (cb-dict-find d0 sv 0 nd)))
+                       (cond
+                         ((fx>= id 0)
+                          (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic fc sc (vec-set dc k (u8-vec-set (cb-u8-copy (u8-vec-make n 0) 0 odc n) off id)) dt))
+                         ((fx< nd 255)
+                          (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic fc sc (vec-set dc k (u8-vec-set (cb-u8-copy (u8-vec-make n 0) 0 odc n) off nd)) (vec-set dt k (cb-dict-append d0 sv))))
+                         (t (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic fc (vec-set sc k (put (colchunk-scol-mat ch k) off sv)) (vec-set dc k (u8-vec-make 0 0)) (vec-set dt k (vec))))))))
+                 (let ((old (vec-ref sc k)))
+                   (cm-chunk-set-lp ext ks ch row off n (fx+ k 1) nc ic fc
+                     (if (equal (at old off) sv) sc (vec-set sc k (put old off sv))) dc dt)))))))))
 
   ;; Fills one column k from slice buf[off..off+m) into dst starting at index base.
   (def- (cm-buf-i v) ((ext (fn (v) (values i64 i64 f64 str))) (buf (vec (vec v))) (off i64) (j i64) (m i64) (base i64) (k i64) (dst !i64-vec)) -> i64-vec
@@ -160,7 +161,7 @@
   (def- (cm-append-buf v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (old ColChunk) (rem0 i64) (buf (vec (vec v))) (off i64) (m i64)
                            (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))) -> ColChunk
     (let ((tot (fx+ rem0 m)))
-      (if (fx>= k nc) (make-colchunk ic fc sc tot)
+      (if (fx>= k nc) (make-colchunk ic fc sc (vec-make nc (u8-vec-make 0 0)) (vec-make nc (vec)) tot)
         (let ((kd (i32-vec-ref ks k)))
           (cond
             ((fx= kd 1)
@@ -169,7 +170,7 @@
             ((fx= kd 2)
              (let (((d0 !f64-vec) (if (fx> rem0 0) (cb-copy-f64 (at (colchunk-fcols old) k) 0 rem0 (f64-vec-make tot 0.0)) (f64-vec-make tot 0.0))))
                (cm-append-buf ext ks old rem0 buf off m (fx+ k 1) nc ic (vec-set fc k (cm-buf-f ext buf off 0 m rem0 k d0)) sc)))
-            (t (let (((d0 (!vec str)) (if (fx> rem0 0) (clone-svec (at (colchunk-scols old) k) 0 rem0 (vec-make tot "")) (vec-make tot ""))))
+            (t (let (((d0 (!vec str)) (if (fx> rem0 0) (clone-svec (colchunk-scol-mat old k) 0 rem0 (vec-make tot "")) (vec-make tot ""))))
                  (cm-append-buf ext ks old rem0 buf off m (fx+ k 1) nc ic fc (vec-set sc k (cm-buf-s ext buf off 0 m rem0 k d0))))))))))
 
   ;; Flushes 1..64 buffered tail rows into 512-row ColBank chunks in one shot (O(1) when empty, ~2 us for 64 rows!).
@@ -179,12 +180,12 @@
         (let* ((cb (colmat-cb cm)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks)) (ext (colmat-ext cm))
                (chs (colbank-chunks cb)) (cbn (colbank-nlen cb)) (rem (fxand cbn 511))
                (n1 (if (fx> rem 0) (let ((rm (fx- 512 rem))) (if (fx< tn rm) tn rm)) tn))
-               (old (if (fx> rem 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (make-colchunk (vec) (vec) (vec) 0)))
+               (old (if (fx> rem 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (colchunk-empty)))
                (c1 (cm-append-buf ext ks old rem tl 0 n1 0 nc (vec-make nc (i64-vec-make 0 0)) (vec-make nc (f64-vec-make 0 0.0)) (vec-make nc (vec))))
                (chs1 (if (fx> rem 0) (pvec-set chs (fx- (pvec-len chs) 1) c1) (pvec-push chs c1)))
                (rem2 (fx- tn n1))
                (chs2 (if (fx> rem2 0)
-                       (pvec-push chs1 (cm-append-buf ext ks (make-colchunk (vec) (vec) (vec) 0) 0 tl n1 rem2 0 nc (vec-make nc (i64-vec-make 0 0)) (vec-make nc (f64-vec-make 0 0.0)) (vec-make nc (vec))))
+                       (pvec-push chs1 (cm-append-buf ext ks (colchunk-empty) 0 tl n1 rem2 0 nc (vec-make nc (i64-vec-make 0 0)) (vec-make nc (f64-vec-make 0 0.0)) (vec-make nc (vec))))
                        chs1)))
           (colmat-with-dels (colmat-with-cb cm (make-colbank ks chs2 (fx+ cbn tn))) (cm-dels-pad (colmat-dels cm) (pvec-len chs2)))))))
 
@@ -230,10 +231,12 @@
               (if (fx>= slot cbn)
                 (make-rowstore (pvec-empty) (put tl (fx- slot cbn) row) nl cm)
                 (let* ((ci (fxshr slot 9)) (off (fxand slot 511)) (chs (colbank-chunks cb)) (ch (pvec-ref chs ci))
-                       (ch1 (cm-chunk-set-lp ext ks row off (colchunk-nlen ch) 0 nc
+                       (ch1 (cm-chunk-set-lp ext ks ch row off (colchunk-nlen ch) 0 nc
                               (clone-svec (colchunk-icols ch) 0 nc (vec-make nc (i64-vec-make 0 0)))
                               (clone-svec (colchunk-fcols ch) 0 nc (vec-make nc (f64-vec-make 0 0.0)))
-                              (clone-svec (colchunk-scols ch) 0 nc (vec-make nc (vec)))))
+                              (clone-svec (colchunk-scols ch) 0 nc (vec-make nc (vec)))
+                              (clone-svec (colchunk-dcols ch) 0 nc (vec-make nc (u8-vec-make 0 0)))
+                              (clone-svec (colchunk-dicts ch) 0 nc (vec-make nc (vec)))))
                        (cm1 (colmat-with-cb cm (make-colbank ks (pvec-set chs ci ch1) cbn))))
                   (make-rowstore (pvec-empty) tl nl (cm-set-del cm1 slot 0))))
               (rs-set (rs-ensure-rows rs0) slot row))))
@@ -510,7 +513,7 @@
       (let* ((ch (pvec-ref chs ci)) (du (if (null dels) nil (pvec-ref dels ci)))
              (iv (if (fx= kd 1) (at (colchunk-icols ch) col) (i64-vec-make 0 0)))
              (fv (if (fx= kd 2) (at (colchunk-fcols ch) col) (f64-vec-make 0 0.0)))
-             (sv (if (fx= kd 3) (at (colchunk-scols ch) col) (vec))))
+             (sv (if (fx= kd 3) (colchunk-scol-mat ch col) (vec))))
         (cm-idx-build-chs null-p key kd col uq mki mkr mkt chs dels (fx+ ci 1) nch tb ix
           (cm-idx-build-ch null-p key kd col uq mki mkr mkt iv fv sv du (fxshl ci 9) 0 (colchunk-nlen ch) tb ix ents)))))
 
@@ -721,16 +724,35 @@
   (def- (cm-updl-s v) ((ext (fn (v) (values i64 i64 f64 str))) (us (list (pair i64 (vec v)))) (k i64) (dst (!vec str))) -> (vec str)
     (if (null us) dst (bind (_kd _iv _fv sv) (funcall ext (at (cdr (car us)) k)) (cm-updl-s ext (cdr us) k (vec-set dst (car (car us)) sv)))))
 
-  ;; Rebuilds one ColChunk once for a batch of (off . row) updates targeting the same 512-row chunk.
-  (def- (cm-upd-chunk v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (ch ColChunk) (us (list (pair i64 (vec v))))
-                          (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))) -> ColChunk
+  ;; Applies a list of (off . row) string updates onto a dict-encoded u8-vec + dict (returns ok=nil if >255 distinct strings).
+  (def- (cm-updl-d v) ((ext (fn (v) (values i64 i64 f64 str))) (us (list (pair i64 (vec v)))) (k i64) (dt (vec str)) (dst !u8-vec)) -> (values bool (vec str) u8-vec)
+    (if (null us) (values t dt dst)
+      (bind (_kd _iv _fv sv) (funcall ext (at (cdr (car us)) k))
+        (let* ((nd (vec-len dt)) (id (cb-dict-find dt sv 0 nd)))
+          (cond
+            ((fx>= id 0) (cm-updl-d ext (cdr us) k dt (u8-vec-set dst (car (car us)) id)))
+            ((fx< nd 255) (cm-updl-d ext (cdr us) k (cb-dict-append dt sv) (u8-vec-set dst (car (car us)) nd)))
+            (t (values nil dt dst)))))))
+
+  ;; Rebuilds one ColChunk once for a batch of (off . row) updates targeting the same 512-row chunk (preserves dicts!).
+  (def- (cm-upd-chunk-lp v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (ch ColChunk) (us (list (pair i64 (vec v))))
+                             (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))
+                             (dc (!vec u8-vec)) (dt (!vec (vec str)))) -> ColChunk
     (let ((n (colchunk-nlen ch)))
-      (if (fx>= k nc) (make-colchunk ic fc sc n)
+      (if (fx>= k nc) (make-colchunk ic fc sc dc dt n)
         (let ((kd (i32-vec-ref ks k)))
           (cond
-            ((fx= kd 1) (cm-upd-chunk ext ks ch us (fx+ k 1) nc (vec-set ic k (cm-updl-i ext us k (cb-copy-i64 (at (colchunk-icols ch) k) 0 n (i64-vec-make n 0)))) fc sc))
-            ((fx= kd 2) (cm-upd-chunk ext ks ch us (fx+ k 1) nc ic (vec-set fc k (cm-updl-f ext us k (cb-copy-f64 (at (colchunk-fcols ch) k) 0 n (f64-vec-make n 0.0)))) sc))
-            (t (cm-upd-chunk ext ks ch us (fx+ k 1) nc ic fc (vec-set sc k (cm-updl-s ext us k (clone-svec (at (colchunk-scols ch) k) 0 n (vec-make n "")))))))))))
+            ((fx= kd 1) (cm-upd-chunk-lp ext ks ch us (fx+ k 1) nc (vec-set ic k (cm-updl-i ext us k (cb-copy-i64 (at (colchunk-icols ch) k) 0 n (i64-vec-make n 0)))) fc sc dc dt))
+            ((fx= kd 2) (cm-upd-chunk-lp ext ks ch us (fx+ k 1) nc ic (vec-set fc k (cm-updl-f ext us k (cb-copy-f64 (at (colchunk-fcols ch) k) 0 n (f64-vec-make n 0.0)))) sc dc dt))
+            (t (let ((d0 (at (colchunk-dicts ch) k)))
+                 (if (fx> (vec-len d0) 0)
+                   (bind (ok d1 dc1) (cm-updl-d ext us k d0 (cb-u8-copy (u8-vec-make n 0) 0 (at (colchunk-dcols ch) k) n))
+                     (if ok (cm-upd-chunk-lp ext ks ch us (fx+ k 1) nc ic fc sc (vec-set dc k dc1) (vec-set dt k d1))
+                       (cm-upd-chunk-lp ext ks ch us (fx+ k 1) nc ic fc (vec-set sc k (cm-updl-s ext us k (clone-svec (colchunk-scol-mat ch k) 0 n (vec-make n "")))) dc dt)))
+                   (cm-upd-chunk-lp ext ks ch us (fx+ k 1) nc ic fc (vec-set sc k (cm-updl-s ext us k (clone-svec (at (colchunk-scols ch) k) 0 n (vec-make n "")))) dc dt)))))))))
+  (def- (cm-upd-chunk v) ((ext (fn (v) (values i64 i64 f64 str))) (ks i32-vec) (ch ColChunk) (us (list (pair i64 (vec v))))
+                          (k i64) (nc i64) (ic (!vec i64-vec)) (fc (!vec f64-vec)) (sc (!vec (vec str)))) -> ColChunk
+    (cm-upd-chunk-lp ext ks ch us k nc ic fc sc (vec-make nc (u8-vec-make 0 0)) (vec-make nc (vec))))
 
   ;; Chunk-buffered ColBank batch insert for single-IntUniqIndex tables (flushes 1 ColChunk per 512 rows; stays columnar!).
   (def- (cm-batch-ipk v n) ((null-p (fn (v) bool)) (key (fn (v) v)) (int-p (fn (v) bool)) (to-int (fn (v) n)) (n-val (fn (n) i64))
@@ -775,7 +797,7 @@
               (if (fx= (fx+ rem0 nb) 512)
                 (let ((chs1 (funcall flush chs b1 nb (fx+ nlen 1))))
                   (cm-batch-ipk null-p key int-p to-int n-val make-n int-val tname cols nn ipk ixn auto meta cm ks nc
-                                chs1 (make-colchunk (vec) (vec) (vec) 0) 0 (vec-make 512 (vec)) 0
+                                chs1 (colchunk-empty) 0 (vec-make 512 (vec)) 0
                                 (fx+ nlen 1) (fx+ live 1) (if gt vn maxid) (and sorted gt) lo (if seq-ok iv hi) nh1 ents1 (cdr pending)))
                 (cm-batch-ipk null-p key int-p to-int n-val make-n int-val tname cols nn ipk ixn auto meta cm ks nc
                               chs old-t rem0 b1 nb
@@ -803,7 +825,7 @@
                     ((pairp (cdr pending))
                      (let* ((cm1 (cm-flush-tail cm (rowstore-tail rows))) (cb (colmat-cb cm1)) (ks (colbank-kinds cb)) (nc (i32-vec-len ks))
                             (chs (colbank-chunks cb)) (nl (rowstore-nlen rows)) (rem0 (fxand nl 511))
-                            (old-t (if (fx> rem0 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (make-colchunk (vec) (vec) (vec) 0))))
+                            (old-t (if (fx> rem0 0) (pvec-ref chs (fx- (pvec-len chs) 1)) (colchunk-empty))))
                        (cm-batch-ipk null-p key int-p to-int n-val make-n int-val name cols nn ipk ixn auto meta cm1 ks nc
                                      chs old-t rem0 (vec-make 512 (vec)) 0 nl live curmax sorted lo hi nh ents pending)))
                     (t (table-insert-batch-slow null-p key int-p to-int n-val make-n int-val tb pending))))
@@ -974,6 +996,7 @@
           (if (fx= (fxand ,mask 8) 0) ,dflt (funcall ,mk-i (i64-vec-ref ,c3 ,j)))
           (if (fx= (fxand ,mask 16) 0) ,dflt (funcall ,mk-r (f64-vec-ref ,c4 ,j)))
           (if (fx= (fxand ,mask 32) 0) ,dflt (funcall ,mk-t (at ,c5 ,j)))))
+  ;; Scans ColBank chunks backwards boxing ONLY mask columns (honors ColMat.dels & dict-encoded dcols!).
   (def- (cm-ch6-all v) ((mk-i (fn (i64) v)) (mk-r (fn (f64) v)) (mk-t (fn (str) v))
                         (c0 i64-vec) (c1 i64-vec) (c2 i64-vec) (c3 i64-vec) (c4 f64-vec) (c5 (vec str)) (j i64) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< j 0) acc
@@ -988,21 +1011,22 @@
     (if (fx< j 0) acc
       (cm-ch6-rows-d mk-i mk-r mk-t dflt mask c0 c1 c2 c3 c4 c5 du (fx- j 1)
         (if (fx= (u8-vec-ref du j) 0) (cons (cm-mk-r6 mk-i mk-r mk-t dflt mask c0 c1 c2 c3 c4 c5 j) acc) acc))))
-  (def- (cm-ch-rows-gen v) ((cm (ColMat v)) (ks i32-vec) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str)))
+  (def- (cm-ch-rows-gen v) ((cm (ColMat v)) (ks i32-vec) (ch ColChunk)
                             (du (? u8-vec)) (mask i64) (nc i64) (j i64) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< j 0) acc
-      (cm-ch-rows-gen cm ks ic fc sc du mask nc (fx- j 1)
-        (if (and (not (null du)) (not (fx= (u8-vec-ref du j) 0))) acc (cons (cm-row-fill cm ks ic fc sc mask j 0 nc (vec-make nc (colmat-dflt cm))) acc)))))
+      (cm-ch-rows-gen cm ks ch du mask nc (fx- j 1)
+        (if (and (not (null du)) (not (fx= (u8-vec-ref du j) 0))) acc (cons (cm-row-fill cm ks ch mask j 0 nc (vec-make nc (colmat-dflt cm))) acc)))))
   (def- (cm-chs-rows v) ((cm (ColMat v)) (ks i32-vec) (nc i64) (is6 bool) (mask i64) (chs (pvec ColChunk)) (dels (? (pvec (? u8-vec)))) (ci i64) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< ci 0) acc
-      (let* ((ch (pvec-ref chs ci)) (m (fx- (colchunk-nlen ch) 1)) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch))
-             (m6 (if (fx< mask 0) 63 mask)) (du (if (null dels) nil (pvec-ref dels ci))))
+      (let* ((ch (pvec-ref chs ci)) (m (fx- (colchunk-nlen ch) 1)) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch))
+             (m6 (if (fx< mask 0) 63 mask)) (du (if (null dels) nil (pvec-ref dels ci)))
+             (c5 (if (and is6 (not (fx= (fxand m6 32) 0))) (colchunk-scol-mat ch 5) (vec))))
         (cm-chs-rows cm ks nc is6 mask chs dels (fx- ci 1)
           (cond
-            ((and is6 (null du) (fx= m6 63)) (cm-ch6-all (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) (at sc 5) m acc))
-            ((and is6 (null du)) (cm-ch6-rows (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) m6 (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) (at sc 5) m acc))
-            ((and is6 (not (null du))) (cm-ch6-rows-d (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) m6 (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) (at sc 5) du m acc))
-            (t (cm-ch-rows-gen cm ks ic fc sc du mask nc m acc)))))))
+            ((and is6 (null du) (fx= m6 63)) (cm-ch6-all (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) c5 m acc))
+            ((and is6 (null du)) (cm-ch6-rows (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) m6 (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) c5 m acc))
+            ((and is6 (not (null du))) (cm-ch6-rows-d (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) m6 (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) c5 du m acc))
+            (t (cm-ch-rows-gen cm ks ch du mask nc m acc)))))))
 
   ;; Live rows of a table scanned directly in slot order (boxes ONLY columns set in mask on ColBank; honors ColMat.dels!).
   (def- (live-rows-direct v) ((rows0 (RowStore v)) (no-del bool) (mask i64)) -> (list (vec v))
@@ -1023,21 +1047,22 @@
        (cm-ch6-filt mk-i mk-r mk-t dflt mask c0 c1 c2 c3 c4 c5 du (fx- j 1) pred acc))
       (t (let ((r (cm-mk-r6 mk-i mk-r mk-t dflt mask c0 c1 c2 c3 c4 c5 j)))
            (cm-ch6-filt mk-i mk-r mk-t dflt mask c0 c1 c2 c3 c4 c5 du (fx- j 1) pred (if (funcall pred r) (cons r acc) acc))))))
-  (def- (cm-ch-filt-gen v) ((cm (ColMat v)) (ks i32-vec) (ic (vec i64-vec)) (fc (vec f64-vec)) (sc (vec (vec str)))
+  (def- (cm-ch-filt-gen v) ((cm (ColMat v)) (ks i32-vec) (ch ColChunk)
                             (du (? u8-vec)) (mask i64) (nc i64) (j i64) (pred (fn ((vec v)) bool)) (acc (list (vec v)))) -> (list (vec v))
     (cond
       ((fx< j 0) acc)
       ((and (not (null du)) (not (fx= (u8-vec-ref du j) 0)))
-       (cm-ch-filt-gen cm ks ic fc sc du mask nc (fx- j 1) pred acc))
-      (t (let ((r (cm-row-fill cm ks ic fc sc mask j 0 nc (vec-make nc (colmat-dflt cm)))))
-           (cm-ch-filt-gen cm ks ic fc sc du mask nc (fx- j 1) pred (if (funcall pred r) (cons r acc) acc))))))
+       (cm-ch-filt-gen cm ks ch du mask nc (fx- j 1) pred acc))
+      (t (let ((r (cm-row-fill cm ks ch mask j 0 nc (vec-make nc (colmat-dflt cm)))))
+           (cm-ch-filt-gen cm ks ch du mask nc (fx- j 1) pred (if (funcall pred r) (cons r acc) acc))))))
   (def- (cm-chs-filt v) ((cm (ColMat v)) (ks i32-vec) (nc i64) (is6 bool) (mask i64) (chs (pvec ColChunk)) (dels (? (pvec (? u8-vec)))) (ci i64) (pred (fn ((vec v)) bool)) (acc (list (vec v)))) -> (list (vec v))
     (if (fx< ci 0) acc
-      (let* ((ch (pvec-ref chs ci)) (m (fx- (colchunk-nlen ch) 1)) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch)) (sc (colchunk-scols ch))
-             (du (if (null dels) nil (pvec-ref dels ci))))
+      (let* ((ch (pvec-ref chs ci)) (m (fx- (colchunk-nlen ch) 1)) (ic (colchunk-icols ch)) (fc (colchunk-fcols ch))
+             (m6 (if (fx< mask 0) 63 mask)) (du (if (null dels) nil (pvec-ref dels ci)))
+             (c5 (if (and is6 (not (fx= (fxand m6 32) 0))) (colchunk-scol-mat ch 5) (vec))))
         (cm-chs-filt cm ks nc is6 mask chs dels (fx- ci 1) pred
-          (if is6 (cm-ch6-filt (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) (if (fx< mask 0) 63 mask) (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) (at sc 5) du m pred acc)
-            (cm-ch-filt-gen cm ks ic fc sc du mask nc m pred acc))))))
+          (if is6 (cm-ch6-filt (colmat-mk-i cm) (colmat-mk-r cm) (colmat-mk-t cm) (colmat-dflt cm) m6 (at ic 0) (at ic 1) (at ic 2) (at ic 3) (at fc 4) c5 du m pred acc)
+            (cm-ch-filt-gen cm ks ch du mask nc m pred acc))))))
 
   ;; Scans one flat block backwards from j down to 0, consing live rows passing pred onto acc.
   (def- (blk-rows-filter v) ((blk (vec (vec v))) (j i64) (no-del bool) (pred (fn ((vec v)) bool)) (acc (list (vec v)))) -> (list (vec v))
@@ -1679,155 +1704,23 @@
                                         (let ((tb3 (table-insert-batch-ex null-p key int-p to-int n-val make-n int-val tb rows t)))
                                           (values t (schema-put sc tb3) cnt nxt icache (car scv2) (cdr scv2))))))))))))))))))))))
 
-  ;; Slices pvec[0..k) for rare partial-coalesce rollback (runs only when a later coalesced statement bails mid-tuple).
-  (def- (fi-pvec-take v) ((pv (pvec v)) (i i64) (k i64) (acc (pvec v))) -> (pvec v)
-    (if (fx>= i k) acc (fi-pvec-take pv (fx+ i 1) k (pvec-push acc (pvec-ref pv i)))))
-
-  ;; Inline comma + u5-integer scanner returning packed (val<<24)|nxt or -1.
-  (defmacro cb-u5-comma (s p n)
-    `(let ((_p ,p))
-       (if (or (fx>= _p ,n) (not (fx= (byte ,s _p) 44))) -1
-         (let* ((_q (fx+ _p 1)) (_p0 (if (and (fx< _q ,n) (fx> (byte ,s _q) 32)) _q (fi-ws ,s _q ,n))))
-           (if (fx>= _p0 ,n) -1 (fi-scan-u5 ,s _p0 ,n))))))
-
-  ;; Inline comma + dec2-real scanner returning packed (mant<<26)|(fd<<24)|nxt or -1.
-  (defmacro cb-dec2-comma (s p n)
-    `(let ((_p ,p))
-       (if (or (fx>= _p ,n) (not (fx= (byte ,s _p) 44))) -1
-         (let* ((_q (fx+ _p 1)) (_p0 (if (and (fx< _q ,n) (fx> (byte ,s _q) 32)) _q (fi-ws ,s _q ,n))))
-           (if (fx>= _p0 ,n) -1 (fi-scan-dec2 ,s _p0 ,n))))))
-
-  ;; Packs one 6-col (INT,INT,INT,INT,REAL,TEXT) ColChunk of length m (<= 512).
-  (def- cb-mk-ch6 ((c0 i64-vec) (c1 i64-vec) (c2 i64-vec) (c3 i64-vec) (c4 f64-vec) (c5 (vec str)) (m i64)) -> ColChunk
-    (let ((ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)) (es (vec)))
-      (make-colchunk (vec c0 c1 c2 c3 ei ei) (vec ef ef ef ef c4 ef) (vec es es es es es c5) m)))
-
-  ;; Packs one 4-col ColChunk of length m (<= 512): is-real=nil -> (I,T,I,I), is-real=t -> (I,T,R,R).
-  (def- cb-mk-ch4 ((is-real bool) (c0 i64-vec) (c1 (vec str)) (c2i i64-vec) (c3i i64-vec) (c2f f64-vec) (c3f f64-vec) (m i64)) -> ColChunk
-    (let ((ei (i64-vec-make 0 0)) (ef (f64-vec-make 0 0.0)) (es (vec)))
-      (make-colchunk (if is-real (vec c0 ei ei ei) (vec c0 ei c2i c3i))
-                     (if is-real (vec ef ef c2f c3f) (vec ef ef ef ef)) (vec es c1 es es) m)))
-
-  ;; Trims chunk list + current trailing chunk to exact committed row count ghi (handles partial-coalesce rollback cleanly!).
-  (def- cb-trim-bank ((ks i32-vec) (chs (pvec ColChunk)) (cur ColChunk) (cur-ci i64) (ghi i64)) -> ColBank
-    (let* ((full (fxshr ghi 9)) (rem (fxand ghi 511)) (nc (pvec-len chs))
-           (chs2 (if (fx= nc full) chs (fi-pvec-take chs 0 full (pvec-empty))))
-           (src (if (fx= full cur-ci) cur (pvec-ref chs full))))
-      (if (fx= rem 0) (make-colbank ks chs2 ghi)
-        (let ((tail (if (fx= (colchunk-nlen src) rem) src (make-colchunk (colchunk-icols src) (colchunk-fcols src) (colchunk-scols src) rem))))
-          (make-colbank ks (pvec-push chs2 tail) ghi)))))
-
-  ;; Returns canonical kinds i32-vec for cb-shape (6=IIIRT, 41=ITII, 42=ITRR).
-  (def- cb-shape-kinds ((shape i64)) -> i32-vec
-    (cond
-      ((fx= shape 6) (i32-vec-set (i32-vec-set (i32-vec-make 6 1) 4 2) 5 3))
-      ((fx= shape 41) (i32-vec-set (i32-vec-make 4 1) 1 3))
-      (t (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make 4 1) 1 3) 2 2) 3 2))))
-
-  ;; True when existing ColBank kinds match cb-shape (enables direct multi-batch append onto loaded ColBank!).
-  (def- cb-kinds-match? ((ks i32-vec) (shape i64)) -> bool
-    (cond
-      ((fx= shape 6)
-       (and (fx= (i32-vec-len ks) 6) (fx= (i32-vec-ref ks 0) 1) (fx= (i32-vec-ref ks 1) 1) (fx= (i32-vec-ref ks 2) 1)
-            (fx= (i32-vec-ref ks 3) 1) (fx= (i32-vec-ref ks 4) 2) (fx= (i32-vec-ref ks 5) 3)))
-      ((fx= shape 41)
-       (and (fx= (i32-vec-len ks) 4) (fx= (i32-vec-ref ks 0) 1) (fx= (i32-vec-ref ks 1) 3) (fx= (i32-vec-ref ks 2) 1) (fx= (i32-vec-ref ks 3) 1)))
-      (t (and (fx= (i32-vec-len ks) 4) (fx= (i32-vec-ref ks 0) 1) (fx= (i32-vec-ref ks 1) 3) (fx= (i32-vec-ref ks 2) 2) (fx= (i32-vec-ref ks 3) 2)))))
-
-  ;; Seeds one 512-row !i64-vec / !f64-vec / (!vec str) buffer from an optional trailing partial chunk tc[0..rem0).
-  (def- cb-seed-i ((has-t bool) (tc ColChunk) (k i64) (rem0 i64)) -> !i64-vec
-    (if has-t (cb-copy-i64 (at (colchunk-icols tc) k) 0 rem0 (i64-vec-make 512 0)) (i64-vec-make 512 0)))
-  (def- cb-seed-f ((has-t bool) (tc ColChunk) (k i64) (rem0 i64)) -> !f64-vec
-    (if has-t (cb-copy-f64 (at (colchunk-fcols tc) k) 0 rem0 (f64-vec-make 512 0.0)) (f64-vec-make 512 0.0)))
-  (def- cb-seed-s ((has-t bool) (tc ColChunk) (k i64) (rem0 i64)) -> (!vec str)
-    (if has-t (clone-svec (at (colchunk-scols tc) k) 0 rem0 (vec-make 512 "")) (vec-make 512 "")))
-
-  ;; Stores chunk ch at index ci = (iv-1)>>9 in O(1) via pvec-set (replaces trailing partial chunk) or pvec-push!
-  (def- cb-put-ch ((chs (pvec ColChunk)) (iv i64) (ch ColChunk)) -> (pvec ColChunk)
-    (let ((ci (fxshr (fx- iv 1) 9))) (if (fx< ci (pvec-len chs)) (pvec-set chs ci ch) (pvec-push chs ch))))
-
-  ;; Shared tuple-boundary dispatch macro for cb-ins-6iiirt and cb-ins-4 (O(1) chunk store, zero fi-pvec-take rebuild!).
-  (defmacro cb-ins-next (shape s n p-end tname tn chs boff iv scnt ghi gnxt gcnts sc mk-fn mk-pfx vec-args step-fn full-args cont-args)
-    `(let* ((_j0 (fx+ ,p-end 1)) (_j (if (and (fx< _j0 ,n) (fx> (byte ,s _j0) 32)) _j0 (fi-ws ,s _j0 ,n)))
-            (_full (fx= ,boff 511)) (_sc1 (fx+ ,scnt 1)))
-       (cond
-         ((and (fx< _j ,n) (fx= (byte ,s _j) 44))
-          (let* ((_j1 (fx+ _j 1)) (_j2 (if (and (fx< _j1 ,n) (fx> (byte ,s _j1) 32)) _j1 (fi-ws ,s _j1 ,n))))
-            (if (and (fx< _j2 ,n) (fx= (byte ,s _j2) 40))
-              (if _full (,step-fn ,@full-args (fx+ _j2 1) ,tname ,tn maxr (cb-put-ch ,chs ,iv (,mk-fn ,@mk-pfx ,@vec-args 512)) 0 ,iv _sc1 ,ghi ,gnxt ,gcnts ,sc ,@cont-args)
-                (,step-fn ,@full-args (fx+ _j2 1) ,tname ,tn maxr ,chs (fx+ ,boff 1) ,iv _sc1 ,ghi ,gnxt ,gcnts ,sc ,@vec-args))
-              (values (cb-trim-bank (cb-shape-kinds ,shape) ,chs (,mk-fn ,@mk-pfx ,@vec-args (fx+ ,boff 1)) (fxshr (fx- ,iv 1) 9) ,ghi) ,ghi ,gnxt ,gcnts ,sc))))
-         ((or (fx>= _j ,n) (fx= (byte ,s _j) 59))
-          (let* ((_nxt (if (fx< _j ,n) (fx+ _j 1) ,n)) (_gc1 (cons _sc1 ,gcnts))
-                 (_ni (if (fx< _nxt ,n) (fi-next-same-ins ,s _nxt ,n ,tname ,tn) -1)))
-            (cond
-              ((fx>= _ni 0)
-               (if _full (,step-fn ,@full-args _ni ,tname ,tn maxr (cb-put-ch ,chs ,iv (,mk-fn ,@mk-pfx ,@vec-args 512)) 0 ,iv 0 ,iv _nxt _gc1 ,sc ,@cont-args)
-                 (,step-fn ,@full-args _ni ,tname ,tn maxr ,chs (fx+ ,boff 1) ,iv 0 ,iv _nxt _gc1 ,sc ,@vec-args)))
-              (_full (values (make-colbank (cb-shape-kinds ,shape) (cb-put-ch ,chs ,iv (,mk-fn ,@mk-pfx ,@vec-args 512)) ,iv) ,iv _nxt _gc1 ,sc))
-              (t (values (make-colbank (cb-shape-kinds ,shape) (cb-put-ch ,chs ,iv (,mk-fn ,@mk-pfx ,@vec-args (fx+ ,boff 1))) ,iv) ,iv _nxt _gc1 ,sc)))))
-         (t (values (cb-trim-bank (cb-shape-kinds ,shape) ,chs (,mk-fn ,@mk-pfx ,@vec-args (fx+ ,boff 1)) (fxshr (fx- ,iv 1) 9) ,ghi) ,ghi ,gnxt ,gcnts ,sc)))))
-
-  ;; Zero-boxing 6-col (INT,INT,INT,INT,REAL,TEXT) direct INSERT scanner flushing 512-row ColChunks (zero divsd on 0.00..1.00!).
-  (def- cb-ins-6iiirt ((htbl f64-vec) (s str) (n i64) (i i64) (tname str) (tn i64) (maxr i64)
-                       (chs (pvec ColChunk)) (boff i64) (hi i64) (scnt i64) (ghi i64) (gnxt i64) (gcnts (list i64)) (sc (vec str))
-                       (c0 !i64-vec) (c1 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (c4 !f64-vec) (c5 (!vec str)))
-                      -> (values ColBank i64 i64 (list i64) (vec str))
-    (let* ((pk0 (fi-scan-u5 s i n)) (iv0 (fxshr pk0 24))
-           (pk1 (if (or (fx< pk0 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 maxr)) -1 (cb-u5-comma s (fxand pk0 16777215) n)))
-           (pk2 (if (fx< pk1 0) -1 (cb-u5-comma s (fxand pk1 16777215) n)))
-           (pk3 (if (fx< pk2 0) -1 (cb-u5-comma s (fxand pk2 16777215) n)))
-           (pk4 (if (fx< pk3 0) -1 (cb-dec2-comma s (fxand pk3 16777215) n))))
-      (if (fx< pk4 0)
-        (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6 c0 c1 c2 c3 c4 c5 boff) (fxshr hi 9) ghi) ghi gnxt gcnts sc)
-        (bind (p6 str5 sc1) (cb-scan-str s (fxand pk4 16777215) n sc)
-          (if (or (fx< p6 0) (fx>= p6 n) (not (fx= (byte s p6) 41)))
-            (values (cb-trim-bank (cb-shape-kinds 6) chs (cb-mk-ch6 c0 c1 c2 c3 c4 c5 boff) (fxshr hi 9) ghi) ghi gnxt gcnts sc1)
-            (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((nc1 !i64-vec) (i64-vec-set c1 boff (fxshr pk1 24)))
-                   ((nc2 !i64-vec) (i64-vec-set c2 boff (fxshr pk2 24))) ((nc3 !i64-vec) (i64-vec-set c3 boff (fxshr pk3 24)))
-                   ((nc4 !f64-vec) (f64-vec-set c4 boff (fi-dec2-f64 pk4 htbl))) ((nc5 (!vec str)) (vec-set c5 boff str5)))
-              (cb-ins-next 6 s n p6 tname tn chs boff iv0 scnt ghi gnxt gcnts sc1 cb-mk-ch6 () (nc0 nc1 nc2 nc3 nc4 nc5)
-                cb-ins-6iiirt (htbl s n) ((i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (i64-vec-make 512 0) (f64-vec-make 512 0.0) (vec-make 512 "")))))))))
-
-  ;; Zero-boxing 4-col direct INSERT scanner flushing 512-row ColChunks: is-real=nil -> (I,T,I,I), is-real=t -> (I,T,R,R).
-  (def- cb-ins-4 ((htbl f64-vec) (is-real bool) (s str) (n i64) (i i64) (tname str) (tn i64) (maxr i64)
-                  (chs (pvec ColChunk)) (boff i64) (hi i64) (scnt i64) (ghi i64) (gnxt i64) (gcnts (list i64)) (sc (vec str))
-                  (c0 !i64-vec) (c1 (!vec str)) (c2i !i64-vec) (c3i !i64-vec) (c2f !f64-vec) (c3f !f64-vec))
-                 -> (values ColBank i64 i64 (list i64) (vec str))
-    (let* ((pk0 (fi-scan-u5 s i n)) (iv0 (fxshr pk0 24)))
-      (if (or (fx< pk0 0) (not (fx= iv0 (fx+ hi 1))) (fx> iv0 maxr))
-        (values (cb-trim-bank (cb-shape-kinds (if is-real 42 41)) chs (cb-mk-ch4 is-real c0 c1 c2i c3i c2f c3f boff) (fxshr hi 9) ghi) ghi gnxt gcnts sc)
-        (bind (p2 str1 sc1) (cb-scan-str s (fxand pk0 16777215) n sc)
-          (let* ((pk2 (cond ((fx< p2 0) -1) (is-real (cb-dec2-comma s p2 n)) (t (cb-u5-comma s p2 n))))
-                 (pk3 (cond ((fx< pk2 0) -1) (is-real (cb-dec2-comma s (fxand pk2 16777215) n)) (t (cb-u5-comma s (fxand pk2 16777215) n))))
-                 (p4 (if (fx< pk3 0) -1 (fxand pk3 16777215))))
-            (if (or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
-              (values (cb-trim-bank (cb-shape-kinds (if is-real 42 41)) chs (cb-mk-ch4 is-real c0 c1 c2i c3i c2f c3f boff) (fxshr hi 9) ghi) ghi gnxt gcnts sc1)
-              (let* (((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((nc1 (!vec str)) (vec-set c1 boff str1))
-                     ((nc2i !i64-vec) (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))))
-                     ((nc3i !i64-vec) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24))))
-                     ((nc2f !f64-vec) (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f))
-                     ((nc3f !f64-vec) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))
-                (cb-ins-next (if is-real 42 41) s n p4 tname tn chs boff iv0 scnt ghi gnxt gcnts sc1 cb-mk-ch4 (is-real) (nc0 nc1 nc2i nc3i nc2f nc3f)
-                  cb-ins-4 (htbl is-real s n) ((i64-vec-make 512 0) (vec-make 512 "") (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0))
-                                          (if is-real (i64-vec-make 0 0) (i64-vec-make 512 0)) (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0))
-                                          (if is-real (f64-vec-make 512 0.0) (f64-vec-make 0 0.0)))))))))))
-
   ;; Populates 0.00..1.00 boxed reals for make-bulk-cache.
   (def- (fill-real-at v) ((k i64) (off i64) (mk-real (fn (f64) v)) (dst (!vec v))) -> (vec v)
     (if (fx> k 100) dst
       (fill-real-at (fx+ k 1) off mk-real (vec-set dst (fx+ off k) (funcall mk-real (if (fx= k 0) 0.0 (f64/ (f64 k) 100.0)))))))
 
-  ;; Finalizes a chunked ColBank-backed Table at exact committed row count ghi (zero eager boxed-cache alloc at INSERT!).
-  (def- (cb-finish-table v n) ((tb (Table v n)) (cb ColBank) (ghi i64) (make-n (fn (i64) n))
+  ;; Finalizes a chunked ColBank-backed Table at exact committed row count ghi, caching dict probe table dcw for later statements!
+  (def- (cb-finish-table v n) ((tb (Table v n)) (cb ColBank) (ghi i64) (scol-ix i64) (dcw i64-vec) (make-n (fn (i64) n))
                                (mk-int (fn (i64) v)) (mk-real (fn (f64) v)) (mk-text (fn (str) v))
                                (ext (fn (v) (values i64 i64 f64 str))) (dflt v)) -> (Table v n)
     (match tb
       ((Table name cols _rows _live ipk _maxid _maxok _sorted ixs meta)
        (match (car ixs)
          ((IntUniqIndex ixn _col auto _lo _hi _nh ents)
-          (Table name cols (make-rowstore (pvec-empty) (vec) ghi (make-colmat cb mk-int mk-real mk-text ext dflt nil))
-                 ghi ipk (funcall make-n ghi) t t (list (IntUniqIndex ixn ipk auto 1 ghi 0 ents)) meta))
+          (let* ((chs (colbank-chunks cb)) (nc (pvec-len chs))
+                 (dsd (if (and (fx> nc 0) (fx= (i64-vec-len dcw) 2240)) (at (colchunk-dicts (pvec-ref chs (fx- nc 1))) scol-ix) (vec))))
+            (Table name cols (make-rowstore (pvec-empty) (vec) ghi (make-colmat cb mk-int mk-real mk-text ext dflt nil dcw dsd))
+                   ghi ipk (funcall make-n ghi) t t (list (IntUniqIndex ixn ipk auto 1 ghi 0 ents)) meta)))
          (_ tb)))))
 
   ;; Coalescing zero-token direct INSERT INTO tbl VALUES (...); fast path (512-row chunked ColBank on both initial & append batches!).
@@ -1893,26 +1786,51 @@
                                    (bulk-ok (or (fx>= (fx- send i4) 1024) (and (fx< send n) (fx>= (fi-next-same-ins src (fx+ send 1) n tname tn) 0)))))
                               (cond
                                 ((and (fx> cb-shape 0) bulk-ok (or (fx= hi0 0) (and (not (null cm0)) (cb-kinds-match? (colbank-kinds (colmat-cb cm0)) cb-shape))))
-                                 (let* ((full0 (fxshr hi0 9)) (rem0 (fxand hi0 511))
+                                 (let* ((full0 (fxshr hi0 9)) (rem0 (fxand hi0 511)) (scol-ix (if (fx= cb-shape 6) 5 1))
                                         (ochs (if (null cm0) (pvec-empty) (colbank-chunks (colmat-cb (cm-flush-tail cm0 (rowstore-tail rows0))))))
-                                        (has-t (fx> rem0 0))
-                                        (tc (if has-t (pvec-ref ochs full0) (make-colchunk (vec) (vec) (vec) 0)))
-                                        (htbl (if (or (fx= cb-shape 6) (fx= cb-shape 42)) (fi-make-htbl) (f64-vec-make 0 0.0))))
-                                   (bind (cb1 ghi gnxt gcnts _sc1)
-                                         (cond
-                                           ((fx= cb-shape 6)
-                                            (cb-ins-6iiirt htbl src n (fx+ i4 1) tname tn maxr ochs rem0 hi0 0 hi0 pos nil (vec-make 64 "")
-                                              (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                              (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-s has-t tc 5 rem0)))
-                                           ((fx= cb-shape 41)
-                                            (cb-ins-4 htbl nil src n (fx+ i4 1) tname tn maxr ochs rem0 hi0 0 hi0 pos nil (vec-make 64 "")
-                                              (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
-                                              (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
-                                           (t (cb-ins-4 htbl t src n (fx+ i4 1) tname tn maxr ochs rem0 hi0 0 hi0 pos nil (vec-make 64 "")
-                                                (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
-                                                (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0))))
+                                        (has-t (fx> rem0 0)) (tc (if has-t (pvec-ref ochs full0) (colchunk-empty)))
+                                        (sd0 (cond ((fx= hi0 0) (vec)) (has-t (at (colchunk-dicts tc) scol-ix)) (t (at (colchunk-dicts (pvec-ref ochs (fx- full0 1))) scol-ix))))
+                                        (dict-ok (or (fx= hi0 0) (fx> (vec-len sd0) 0)))
+                                        (rcw0 (if (or (not dict-ok) (null cm0)) (i64-vec-make 0 0)
+                                                (let ((w0 (colmat-dcw cm0)))
+                                                  (if (and (fx= (i64-vec-len w0) 2240) (eq (colmat-dsd cm0) sd0)) w0 (i64-vec-make 0 0)))))
+                                        (hit-cw (fx= (i64-vec-len rcw0) 2240))
+                                        (htbl (if (or (fx= cb-shape 6) (fx= cb-shape 42)) (fi-make-htbl) (f64-vec-make 0 0.0)))
+                                        (ctx0 (make-cbinsctx tname tn maxr ochs hi0 hi0 pos nil sd0 rcw0)))
+                                   (bind (cb1 ghi gnxt gcnts cw-out)
+                                         (if dict-ok
+                                           (let (((cw0 !i64-vec)
+                                                  (cond
+                                                    (hit-cw (i64-vec-make 0 0))
+                                                    ((fx> (vec-len sd0) 0) (cb-dict-seed-cw sd0 0 (vec-len sd0) (i64-vec-make 2240 0)))
+                                                    (t (i64-vec-make 2240 0)))))
+                                             (cond
+                                               ((fx= cb-shape 6)
+                                                (cb-ins-6d ctx0 htbl cw0 src n (fx+ i4 1) rem0 hi0
+                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-d has-t tc 5 rem0)))
+                                               ((fx= cb-shape 41)
+                                                (cb-ins-4d ctx0 htbl nil cw0 src n (fx+ i4 1) rem0 hi0
+                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                                               (t (cb-ins-4d ctx0 htbl t cw0 src n (fx+ i4 1) rem0 hi0
+                                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-d has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0)))))
+                                           (let ((sc-r (vec-make 64 "")))
+                                             (cond
+                                               ((fx= cb-shape 6)
+                                                (cb-ins-6r ctx0 htbl sc-r src n (fx+ i4 1) rem0 hi0
+                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-i has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                                  (cb-seed-i has-t tc 3 rem0) (cb-seed-f has-t tc 4 rem0) (cb-seed-s has-t tc 5 rem0)))
+                                               ((fx= cb-shape 41)
+                                                (cb-ins-4r ctx0 htbl nil sc-r src n (fx+ i4 1) rem0 hi0
+                                                  (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (cb-seed-i has-t tc 2 rem0)
+                                                  (cb-seed-i has-t tc 3 rem0) (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+                                               (t (cb-ins-4r ctx0 htbl t sc-r src n (fx+ i4 1) rem0 hi0
+                                                    (cb-seed-i has-t tc 0 rem0) (cb-seed-s has-t tc 1 rem0) (i64-vec-make 0 0) (i64-vec-make 0 0)
+                                                    (cb-seed-f has-t tc 2 rem0) (cb-seed-f has-t tc 3 rem0))))))
                                      (if (pairp gcnts)
-                                       (let ((tb2 (cb-finish-table tb cb1 ghi make-n mk-int mk-real mk-text ext dflt)))
+                                       (let ((tb2 (cb-finish-table tb cb1 ghi scol-ix cw-out make-n mk-int mk-real mk-text ext dflt)))
                                          (values t (schema-put sc tb2) gcnts gnxt icache sc0 vc0))
                                        (let (((ic0 (vec v)) (if (and (fx= (vec-len icache) 0) (fx> n 65536)) (make-bulk-cache mk-int mk-real dflt) icache)))
                                          (bind (ok sc2 cnt nxt ic2 sc2c vc2c)
