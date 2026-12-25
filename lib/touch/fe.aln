@@ -44,21 +44,10 @@
 
   ;; Static type representation for MIR-Mob and AMSD v1 schema checking.
   (data MirType
-    (MTNil)
-    (MTBool)
-    (MTI59)
-    (MTStr)
-    (MTList (elem MirType))
-    (MTVec (elem MirType))
-    (MTPair (fst MirType) (snd MirType))
-    (MTRef (type-idx i64) (name str))
-    (MTVNode)
-    (MTStyle)
-    (MTEffect)
-    (MTEvent)
-    (MTAmstVal)
-    (MTViewTree)
-    (MTAny))
+    (MTNil) (MTBool) (MTI59) (MTStr)
+    (MTList (elem MirType)) (MTVec (elem MirType))
+    (MTPair (fst MirType) (snd MirType)) (MTRef (type-idx i64) (name str))
+    (MTVNode) (MTStyle) (MTEffect) (MTEvent) (MTAmstVal) (MTViewTree) (MTAny))
 
   ;; Named field belonging to a user struct or ADT constructor.
   (struct MirField (name str) (ty MirType))
@@ -111,32 +100,14 @@
     (ty MirType))
 
   ;; Compiled top-level function in MIR-Mob.
-  (struct MirFn
-    (name str)
-    (fn-idx i64)
-    (is-private bool)
-    (params (list MirParam))
-    (ret-ty MirType)
-    (body MirExpr))
+  (struct MirFn (name str) (fn-idx i64) (is-private bool) (params (list MirParam)) (ret-ty MirType) (body MirExpr))
 
   ;; Complete checked MIR-Mob module ready for bytecode or C11 AOT emission.
-  (struct MirMod
-    (cap-mask i64)
-    (types (list MirTypeDef))
-    (state-type MirType)
-    (schema-desc str)
-    (schema-hash-bytes str)
-    (fns (list MirFn))
-    (entry-init i64)
-    (entry-update i64)
-    (entry-view i64)
-    (entry-migrate i64)
-    (entry-render-row i64))
+  (struct MirMod (cap-mask i64) (types (list MirTypeDef)) (state-type MirType) (schema-desc str) (schema-hash-bytes str)
+                 (fns (list MirFn)) (entry-init i64) (entry-update i64) (entry-view i64) (entry-migrate i64) (entry-render-row i64))
 
   ;; Fail-closed frontend compilation result carrying either a MirMod or error code and message.
-  (data FeResult
-    (FeOk (mir MirMod))
-    (FeErr (code i64) (msg str)))
+  (data FeResult (FeOk (mir MirMod)) (FeErr (code i64) (msg str)))
 
   ;; Return true iff r is a successful FeOk result.
   (def fe-ok? ((r FeResult)) -> bool (match r ((FeOk _) t) ((FeErr _ _) nil)))
@@ -1653,7 +1624,7 @@
     (match e
       ((sx/SSym nm) (if (and (pairp locals) (or (eq nm (car locals)) (sx/str-in-list? nm locals))) (MEVar nm) nil))
       ((sx/SInt v) (if (and (fx>= v -288230376151711744) (fx<= v 288230376151711743)) (MEInt v) nil))
-      ((sx/SStr s) (if (c/utf8-valid? s) (MEStr s) nil))
+      ((sx/SStr s) (if (or (fx= (bytes-find-non-ascii s 0) (len s)) (c/utf8-valid? s)) (MEStr s) nil))
       (_ nil)))
 
   ;; Lower a list of leaf SExprs (e.g. 17/18-arg make-style) directly into (values source-order-mir count), or (values nil -1) on non-leaf.
@@ -1789,10 +1760,9 @@
 
   ;; Collect parameter names into initial local scope list (zero reverse for 0..1 params).
   (def- param-names ((ps (list MirParam)) (acc (list str))) -> (list str)
-    (cond
-      ((null ps) (reverse acc))
-      ((and (null acc) (null (cdr ps))) (list (mirparam-name (car ps))))
-      (t (param-names (cdr ps) (cons (mirparam-name (car ps)) acc)))))
+    (cond ((null ps) (reverse acc))
+          ((and (null acc) (null (cdr ps))) (list (mirparam-name (car ps))))
+          (t (param-names (cdr ps) (cons (mirparam-name (car ps)) acc)))))
 
   ;; Lower one checked header and body with the same lexical and tail rules on both paths.
   (def- lower-fn ((sg FnSig) (env FeEnv)) -> (res/Result MirFn (pair i64 str))
@@ -1812,52 +1782,32 @@
     (match a
       ((MTNil) (match b ((MTNil) t) (_ nil))) ((MTBool) (match b ((MTBool) t) (_ nil)))
       ((MTI59) (match b ((MTI59) t) (_ nil))) ((MTStr) (match b ((MTStr) t) (_ nil)))
-      ((MTVNode) (match b ((MTVNode) t) (_ nil))) ((MTRef ia _) (match b ((MTRef ib _) (fx= ia ib)) (_ nil)))
-      (_ nil)))
+      ((MTVNode) (match b ((MTVNode) t) (_ nil))) ((MTRef ia _) (match b ((MTRef ib _) (fx= ia ib)) (_ nil))) (_ nil)))
 
   ;; Infer root State type from init's lowered body when not annotated or named State.
   (def- infer-expr-type ((e MirExpr) (types (list MirTypeDef))) -> MirType
     (match e
-      ((MENil) (MTNil))
-      ((MEBool _) (MTBool))
-      ((MEInt _) (MTI59))
-      ((MEStr _) (MTStr))
-      ((MEMkStruct tidx _ _)
-       (match (find-typedef-idx types tidx)
-         ((res/Some td) (MTRef tidx (mirtypedef-name td)))
-         ((res/None) (MTAny))))
+      ((MENil) (MTNil)) ((MEBool _) (MTBool)) ((MEInt _) (MTI59)) ((MEStr _) (MTStr)) ((MEMkVNode _ _ _ _ _ _ _) (MTVNode))
+      ((MEMkStruct tidx _ _) (match (find-typedef-idx types tidx) ((res/Some td) (MTRef tidx (mirtypedef-name td))) ((res/None) (MTAny))))
       ((MELet _ body) (infer-expr-type body types))
-      ((MEIf _ te ee)
-       (let ((t1 (infer-expr-type te types))
-             (t2 (infer-expr-type ee types)))
-         (if (mirtype-same? t1 t2) t1 (MTAny))))
+      ((MEIf _ te ee) (let ((t1 (infer-expr-type te types)) (t2 (infer-expr-type ee types))) (if (mirtype-same? t1 t2) t1 (MTAny))))
       ((MEProgn es) (if (null es) (MTNil) (infer-expr-type (car (reverse es)) types)))
-      ((MEBinOp op _ _)
-       (if (sx/str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
-      ((MEStrOp op _)
-       (cond
-         ((or (equal op "byte-len") (equal op "codepoints")) (MTI59))
-         ((equal op "eq") (MTBool))
-         (t (MTStr))))
-      ((MEMkVNode _ _ _ _ _ _ _) (MTVNode))
+      ((MEBinOp op _ _) (if (sx/str-in-list? op (list "=" "<" "<=" ">" ">=")) (MTBool) (MTI59)))
+      ((MEStrOp op _) (cond ((or (equal op "byte-len") (equal op "codepoints")) (MTI59)) ((equal op "eq") (MTBool)) (t (MTStr))))
       (_ (MTAny))))
 
   ;; Resolve the root State MirType from State type def, init return annotation, or init body.
   (def- resolve-state-type ((types (list MirTypeDef)) (init-fn MirFn)) -> MirType
     (let ((rty (mirfn-ret-ty init-fn)))
       (match rty
-        ((MTAny)
-         (match (find-typedef types "State")
-           ((res/Some td) (MTRef (mirtypedef-type-idx td) "State"))
-           ((res/None) (infer-expr-type (mirfn-body init-fn) types))))
+        ((MTAny) (match (find-typedef types "State")
+                   ((res/Some td) (MTRef (mirtypedef-type-idx td) "State"))
+                   ((res/None) (infer-expr-type (mirfn-body init-fn) types))))
         (_ rty))))
 
   ;; Find MirFn by index in list.
   (def- find-mirfn-idx ((fns (list MirFn)) (idx i64)) -> (res/Option MirFn)
-    (cond
-      ((null fns) (res/None))
-      ((fx= (mirfn-fn-idx (car fns)) idx) (res/Some (car fns)))
-      (t (find-mirfn-idx (cdr fns) idx))))
+    (cond ((null fns) (res/None)) ((fx= (mirfn-fn-idx (car fns)) idx) (res/Some (car fns))) (t (find-mirfn-idx (cdr fns) idx))))
 
   ;; Validate required and optional entrypoint signatures and return indices.
   (def- validate-entrypoints ((env FeEnv) (fns (list MirFn))) -> FeResult
@@ -1867,62 +1817,39 @@
           (o-mig (find-env-fn env "migrate"))
           (o-rrow (find-env-fn env "render-row")))
       (cond
-        ((res/none-p o-init)
-         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: init/0"))
-        ((res/none-p o-upd)
-         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: update/2"))
-        ((res/none-p o-view)
-         (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: view/1"))
+        ((res/none-p o-init) (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: init/0"))
+        ((res/none-p o-upd) (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: update/2"))
+        ((res/none-p o-view) (FeErr (p/AM-ERR-INVALID) "missing required entrypoint: view/1"))
         (t
-         (let ((fi (res/some-val o-init))
-               (fu (res/some-val o-upd))
-               (fv (res/some-val o-view)))
+         (let ((fi (res/some-val o-init)) (fu (res/some-val o-upd)) (fv (res/some-val o-view)))
            (cond
-             ((not (fx= (len (fnsig-params fi)) 0))
-              (FeErr (p/AM-ERR-INVALID) "init must have arity 0"))
-             ((not (fx= (len (fnsig-params fu)) 2))
-              (FeErr (p/AM-ERR-INVALID) "update must have arity 2"))
-             ((not (fx= (len (fnsig-params fv)) 1))
-              (FeErr (p/AM-ERR-INVALID) "view must have arity 1"))
-             ((and (res/some-p o-mig) (not (fx= (len (fnsig-params (res/some-val o-mig))) 2)))
-              (FeErr (p/AM-ERR-INVALID) "migrate must have arity 2"))
-             ((and (res/some-p o-rrow) (not (fx= (len (fnsig-params (res/some-val o-rrow))) 3)))
-              (FeErr (p/AM-ERR-INVALID) "render-row must have arity 3"))
+             ((not (fx= (len (fnsig-params fi)) 0)) (FeErr (p/AM-ERR-INVALID) "init must have arity 0"))
+             ((not (fx= (len (fnsig-params fu)) 2)) (FeErr (p/AM-ERR-INVALID) "update must have arity 2"))
+             ((not (fx= (len (fnsig-params fv)) 1)) (FeErr (p/AM-ERR-INVALID) "view must have arity 1"))
+             ((and (res/some-p o-mig) (not (fx= (len (fnsig-params (res/some-val o-mig))) 2))) (FeErr (p/AM-ERR-INVALID) "migrate must have arity 2"))
+             ((and (res/some-p o-rrow) (not (fx= (len (fnsig-params (res/some-val o-rrow))) 3))) (FeErr (p/AM-ERR-INVALID) "render-row must have arity 3"))
              (t
-              (let* ((e-init (fnsig-fn-idx fi))
-                     (e-upd (fnsig-fn-idx fu))
-                     (e-view (fnsig-fn-idx fv))
-                     (e-mig (match o-mig
-                              ((res/None) (p/AM-BC-ENTRY-ABSENT))
-                              ((res/Some fm) (fnsig-fn-idx fm))))
-                     (e-rrow (match o-rrow
-                               ((res/None) (p/AM-BC-ENTRY-ABSENT))
-                               ((res/Some fr) (fnsig-fn-idx fr))))
-                     (init-mf (res/some-val (find-mirfn-idx fns e-init)))
-                     (st-ty (resolve-state-type (feenv-types env) init-mf)))
+              (let* ((e-init (fnsig-fn-idx fi)) (e-upd (fnsig-fn-idx fu)) (e-view (fnsig-fn-idx fv))
+                     (e-mig (match o-mig ((res/None) (p/AM-BC-ENTRY-ABSENT)) ((res/Some fm) (fnsig-fn-idx fm))))
+                     (e-rrow (match o-rrow ((res/None) (p/AM-BC-ENTRY-ABSENT)) ((res/Some fr) (fnsig-fn-idx fr))))
+                     (st-ty (resolve-state-type (feenv-types env) (res/some-val (find-mirfn-idx fns e-init)))))
                 (match (build-schema-desc (feenv-types env) st-ty)
                   ((res/Err msg) (FeErr (p/AM-ERR-SCHEMA-MISMATCH) msg))
                   ((res/Ok desc)
-                   (let ((h8 (sub (sha256 desc) 0 8)))
-                     (FeOk (make-mirmod (feenv-cap-mask env) (feenv-types env) st-ty
-                                        desc h8 fns e-init e-upd e-view e-mig e-rrow)))))))))))))
+                   (FeOk (make-mirmod (feenv-cap-mask env) (feenv-types env) st-ty desc (sub (sha256 desc) 0 8)
+                                      fns e-init e-upd e-view e-mig e-rrow))))))))))))
 
   ;; Identify both accepted declaration heads in the expanded reader output.
   (def- def-head ((form sx/SExpr)) -> str
     (match form
-      ((sx/SList items)
-       (if (null items) ""
-         (match (car items)
-           ((sx/SSym hd) (if (or (equal hd "def") (equal hd "def-")) hd ""))
-           (_ ""))))
+      ((sx/SList items) (if (null items) "" (match (car items) ((sx/SSym hd) (if (or (equal hd "def") (equal hd "def-")) hd "")) (_ ""))))
       (_ "")))
 
   ;; Associate reader positions with the same dense indices allocated by pass 1.
   (def- index-forms ((forms (list sx/SExpr)) (pos i64) (fn-idx i64) (idx (map i64 i64))) -> (map i64 i64)
-    (cond
-      ((null forms) idx)
-      ((equal (def-head (car forms)) "") (index-forms (cdr forms) (fx+ pos 1) fn-idx idx))
-      (t (index-forms (cdr forms) (fx+ pos 1) (fx+ fn-idx 1) (put idx pos fn-idx)))))
+    (cond ((null forms) idx)
+          ((equal (def-head (car forms)) "") (index-forms (cdr forms) (fx+ pos 1) fn-idx idx))
+          (t (index-forms (cdr forms) (fx+ pos 1) (fx+ fn-idx 1) (put idx pos fn-idx)))))
 
   ;; Parse, validate and lower source, retaining the declarations for incremental edits.
   (def fe-compile-env ((src str)) -> (res/Result (pair FeEnv MirMod) (pair i64 str))
@@ -1963,11 +1890,55 @@
             (match (lower-fn sg env) ((res/Ok fn) (res/Ok fn)) ((res/Err ep) (res/Err (cdr ep))))
             (res/Err "function signature changed")))))))
 
-  ;; Lower a pre-parsed single body SExpr for cached function slot (fn-name, idx), or nil on slot mismatch/error.
+  ;; Zero-frame sequential let* / 1-binding let drainer for fe-lower-parsed-body (bypasses 20.7 KiB lower-loop + lower-eval!).
+  (def- drain-let-fast ((bs (list sx/SExpr)) (body sx/SExpr) (locals (list str)) (env FeEnv)
+                        (acc (list MirBind))) -> (? MirExpr)
+    (if (null bs)
+      (let ((bm (try-lower-fast-d body locals env 6 t))) (if (null bm) nil (MELet (reverse acc) bm)))
+      (match (car bs)
+        ((sx/SList pr)
+         (if (and (pairp pr) (pairp (cdr pr)) (null (cdr (cdr pr))))
+           (match (car pr)
+             ((sx/SSym vnm)
+              (let ((ok-id (if (and (fx= (len vnm) 1) (let ((b0 (byte vnm 0))) (and (fx>= b0 97) (fx<= b0 122)))) t
+                             (res/none-p (sx/check-user-ident "let* binding" vnm)))))
+                (if (not ok-id) nil
+                  (let ((fm (try-lower-fast-d (car (cdr pr)) locals env 6 nil)))
+                    (if (null fm) nil (drain-let-fast (cdr bs) body (cons vnm locals) env (cons (make-mirbind vnm fm) acc)))))))
+             (_ nil))
+           nil))
+        (_ nil))))
+
+  ;; Fast body lowerer bypassing lower-loop + lower-eval for top-level let*, 1-binding let, and direct fast expressions.
+  (def- try-lower-body-fast ((body sx/SExpr) (locals (list str)) (env FeEnv)) -> (? MirExpr)
+    (match body
+      ((sx/SList items)
+       (if (and (pairp items) (pairp (cdr items)) (pairp (cdr (cdr items))) (null (cdr (cdr (cdr items)))))
+         (match (car items)
+           ((sx/SSym hd)
+            (let ((bs0 (car (cdr items))) (be (car (cdr (cdr items)))))
+              (cond
+                ((and (fx= (len hd) 4) (equal hd "let*"))
+                 (match bs0 ((sx/SList bs) (drain-let-fast bs be locals env nil)) (_ nil)))
+                ((and (fx= (len hd) 3) (equal hd "let"))
+                 (match bs0 ((sx/SList bs) (if (and (pairp bs) (null (cdr bs))) (drain-let-fast bs be locals env nil) nil)) (_ nil)))
+                (t (try-lower-fast-d body locals env 6 t)))))
+           (_ nil))
+         (try-lower-fast-d body locals env 6 t)))
+      (_ (try-lower-fast-d body locals env 6 t))))
+
+  ;; Lower a pre-parsed single body SExpr for cached function slot (fn-name, idx), or nil on slot mismatch/error (zero Some/Ok/FnSig alloc).
   (def fe-lower-parsed-body ((body sx/SExpr) (fn-name str) (env FeEnv) (idx i64)) -> (? MirFn)
-    (match (find-env-fn env fn-name)
-      ((res/Some old) (if (fx= (fnsig-fn-idx old) idx) (match (lower-fn (fnsig-with-body-sexpr old body) env) ((res/Ok mf) mf) ((res/Err _) nil)) nil))
-      ((res/None) nil)))
+    (let ((old (get-or (feenv-fn-index env) fn-name nil)))
+      (if (and (not (null old)) (fx= (fnsig-fn-idx old) idx))
+        (let* ((ps (fnsig-params old)) (locs (param-names ps nil))
+               (fn-env (if (equal (feenv-current-fn env) fn-name) env (feenv-with-current-fn env fn-name)))
+               (fast (try-lower-body-fast body locs fn-env)))
+          (if (not (null fast))
+            (make-mirfn fn-name idx (fnsig-is-private old) ps (fnsig-ret-ty old) fast)
+            (match (lower-expr body fn-env locs t)
+              ((ExOk body-me) (make-mirfn fn-name idx (fnsig-is-private old) ps (fnsig-ret-ty old) body-me)) ((ExErr _ _) nil))))
+        nil)))
 
   ;; Fast body-only lowering when raw preserves the cached `(def[-] name params -> ret-ty` header prefix byte-for-byte.
   (def fe-lower-cached-body ((raw str) (hdr str) (fn-name str) (env FeEnv) (idx i64)) -> (res/Result MirFn str)
