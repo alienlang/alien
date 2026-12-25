@@ -57,16 +57,15 @@
     (let ((cur-cap (fx- (u8-vec-len dst) 384)))
       (if (fx<= need cur-cap)
         dst
-        (let* ((d2 (fxshl cur-cap 1))
+        (let* ((d2 (if (fx>= cur-cap 4194304) (fx+ cur-cap (fxshr cur-cap 1)) (fxshl cur-cap 1)))
                (est (if (and (fx>= o 65536) (fx>= consumed 1024) (fx> blen consumed)
                              (fx<= o 67108864) (fx<= blen 67108864))
                       (let ((raw (fx/ (fx* o blen) consumed)))
                         (b/min-size 16777216 (fx+ raw (fx+ (fxshr raw 3) 8192))))
                       0))
-               (nc0 (if (fx> need d2) need d2))
-               (nc1 (if (fx> est nc0) est nc0))
-               (nc (if (fx> nc1 cap) cap nc1))
-               ((nb !u8-vec) (u8-vec-make (fx+ nc 384) 0)))
+               (nc0 (if (fx> need d2) need d2)) (nc1 (if (fx> est nc0) est nc0))
+               (nc2 (if (and (fx<= need 12582400) (fx> nc1 12582400)) 12582400 nc1))
+               ((nb !u8-vec) (u8-vec-make (fx+ (if (fx> nc2 cap) cap nc2) 384) 0)))
           (if (fx= o 0) nb (u8-vec-copy nb 0 dst 0 o))))))
 
   ;; Compact zero-alloc token-header sampler walking up to 32 KiB compressed or 128 KiB output to predict decompressed size.
@@ -92,20 +91,21 @@
                (est-lz4-walk s np lim end (fx+ out (fx+ lits (fx+ 4 ml)))))))))))
 
   ;; Estimates initial logical output buffer size from sampled <= 32 KiB / 128 KiB ratio to eliminate reallocs and over-zeroing.
-  (def- est-lz4-init ((s str) (start i64) (end i64) (cap i64)) -> i64
+  (def- est-lz4-init ((s str) (start i64) (end i64) (tot-in i64) (cap i64)) -> i64
     (let ((sn (fx- end start)))
-      (if (fx<= sn 4096)
-        (b/min-size cap (fx+ 64 (fx* sn 3)))
+      (if (fx<= tot-in 4096)
+        (b/min-size cap (fx+ 64 (fx* tot-in 3)))
         (bind ((p1 i64) (o1 i64)) (est-lz4-walk s start (b/min-size end (fx+ start 32768)) end 0)
           (let ((c1 (fx- p1 start)))
             (cond
-              ((fx>= p1 end) (b/min-size cap (fx+ o1 64)))
-              ((fx<= c1 64) (b/min-size cap (b/min-size 16777216 (fx+ 64 (fx* sn 3)))))
-              (t (let* ((est (fx/ (fx* (b/min-size o1 16777216) (b/min-size sn 67108864)) c1))
-                        (pad (if (fx>= o1 (fx* c1 3))
-                               (fx+ est (fx+ (fxshr est 3) 4096))
-                               (fx+ est (fx+ (fxshr est 2) (fx+ (fxshr est 3) 16384))))))
-                   (b/min-size cap (b/min-size 16777216 (if (fx< pad sn) sn pad)))))))))))
+              ((and (fx>= p1 end) (fx= tot-in sn)) (b/min-size cap (fx+ o1 64)))
+              ((fx<= c1 64) (b/min-size cap (b/min-size 16777216 (fx+ 64 (fx* tot-in 3)))))
+              (t (let* ((est (fx/ (fx* (b/min-size o1 16777216) (b/min-size tot-in 67108864)) c1))
+                        (pad0 (if (fx>= o1 (fx* c1 3))
+                                (fx+ est (fx+ (fxshr est 4) 8192))
+                                (fx+ est (fx+ (fxshr est 2) (fx+ (fxshr est 3) 16384)))))
+                        (pad (if (and (fx<= est 12582400) (fx> pad0 12582400)) 12582400 pad0)))
+                   (b/min-size cap (b/min-size 16777216 (if (fx< pad tot-in) tot-in pad)))))))))))
 
   ;; Copies exact slice s[p..end) into affine !u8-vec dst at offset o: bulk u8-vec-copy-str for >= 256 B, u64/u8 below.
   (def- copy-str-u8! ((dst !u8-vec) (o i64) (s str) (p i64) (end i64)) -> !u8-vec
@@ -273,7 +273,9 @@
                          (fx+ 384 (b/min-size (header-declared hd) (b/min-size 16777216 (fxshl (fx- (len s) q) 6))))
                          0))
                       ((and (fx= o 0) (fx> n 64))
-                       (u8-vec-make (fx+ 384 (est-lz4-init s q r bcap)) 0))
+                       (let ((multi (and (fx<= (fx+ next 4) (len s)) (not (fx= (bytes-u32-at s next) 0)))))
+                         (u8-vec-make (fx+ 384 (est-lz4-init s q r (if multi (b/min-size (fx- (len s) q) (fx* n 4)) n)
+                                                             (if multi (header-cap hd) bcap))) 0)))
                       (t dst)))
                   (state (if reserve (make-header flags max (header-declared hd) (header-cap hd) (header-message hd) nil) hd))
                   (fl (if (fx> (fxand flags 32) 0) o 0))
@@ -294,7 +296,7 @@
                                (if (fx= (fx+ q count) sn) (res/Ok (sub s q sn)) nil)))))
                   nil)))
       (if (not (null fast)) fast
-        (let* ((init (est-lz4-init s 0 sn cap))
+        (let* ((init (est-lz4-init s 0 sn sn cap))
                ((res-buf !u8-vec) (decode-u8-block s 0 0 sn 0 0 cap cap -1 (u8-vec-make (fx+ init 384) 0)))
                (status (u8-vec-u32-at res-buf (fx- (u8-vec-len res-buf) 4))))
           (if (fx>= status 2147483648)
@@ -335,7 +337,7 @@
                            ((dm0 !u8-vec) (u8-vec-copy dlit pos dlit src 8))
                            ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8))
                            ((dmatch !u8-vec) (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
-                      (decode-u8-fast s (fx+ r 2) end88 dmatch (fx+ pos (fx+ low 4)) buf-lim floor))))))
+                      (decode-u8-fast s (fx+ p (fx+ lits 4)) end88 dmatch (fx+ o (fx+ lits (fx+ low 4))) buf-lim floor))))))
             (let* ((r (fx+ p (fx+ hi 1))) (pos (fx+ o hi)) (dist (bytes-u16-at s r)) (src (fx- pos dist)))
               (if (or (fx= dist 0) (fx< src floor) (fx> src buf-lim) (fx> pos buf-lim))
                 (exit-fast dst p o 0)
@@ -352,8 +354,8 @@
                                      ((dm1 !u8-vec) (u8-vec-copy dm0 (fx+ pos 8) dm0 (fx+ src 8) 8)))
                                 (if (fx<= low 12) dm1 (u8-vec-copy dm1 (fx+ pos 16) dm1 (fx+ src 16) 4))))
                              (t (copy-lz4-tiny dlit pos src dist)))))
-                      (decode-u8-fast s (fx+ r 2) end88 dmatch (fx+ pos (fx+ low 4)) buf-lim floor))
-                    (let* ((m (fx+ p (fx+ hi 3))) (extra (byte s m)) (mlen (fx+ 19 extra)) (on (fx+ pos mlen)))
+                      (decode-u8-fast s (fx+ p (fx+ hi 3)) end88 dmatch (fx+ o (fx+ hi (fx+ low 4))) buf-lim floor))
+                    (let* ((m (fx+ p (fx+ hi 3))) (extra (byte s m)) (mlen (fx+ 19 extra)) (on (fx+ o (fx+ hi mlen))))
                       (if (or (fx> mlen 256) (fx> on buf-lim)
                               (fx< dist 16)
                               (and (fx< dist 32) (fx> mlen 32))
@@ -368,7 +370,7 @@
                                  (t
                                   (let (((dm0 !u8-vec) (u8-vec-copy dlit pos dlit src 16)))
                                     (u8-vec-copy dm0 (fx+ pos 16) dm0 (fx+ src 16) 16))))))
-                          (decode-u8-fast s (fx+ m 1) end88 dmatch on buf-lim floor)))))))))))))
+                          (decode-u8-fast s (fx+ p (fx+ hi 4)) end88 dmatch on buf-lim floor)))))))))))))
 
   ;; Non-recursive entry wrapper proving full non-negative/upper SSA ipa-ub bounds on s (end88 <= len-88) and dst (slim <= len-384).
   (def- enter-decode-fast! ((s str) (p i64) (end88 i64) (dst !u8-vec) (o i64) (slim i64) (floor i64)) -> !u8-vec

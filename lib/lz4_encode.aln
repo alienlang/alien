@@ -85,7 +85,7 @@
        (copy-lits! (u8-vec-set buf op (byte s p)) (fx+ op 1) s (fx+ p 1) end))
       (t buf)))
 
-  ;; Emits the mandatory final literal-only sequence; overflow tails allocate exact tot bytes at offset 0 (0 sub, 0 memmove!).
+  ;; Emits the mandatory final literal-only sequence; overflow tails use !strbuf (0 zero-fill, 0 sub copy, 0 memmove!).
   (def- emit-final ((s str) (anchor i64) (op i64) (buf !u8-vec)) -> (res/Result str str)
     (let* ((n (fx- (len s) anchor))
            (ex (ext-size n))
@@ -94,19 +94,17 @@
            (cur (fx- (u8-vec-len buf) 16576)))
       (cond
         ((fx> tot 67108864) (res/Err (b/limit-message 67108864)))
-        ((and (fx= out-op 0) (fx= anchor 0) (fx>= n 256))
-         (let* ((hlen (fx+ 1 ex))
-                ((h0 !u8-vec) (u8-vec-set (u8-vec-make hlen 0) 0 (fxshl (b/min-size n 15) 4)))
-                ((h1 !u8-vec) (if (fx< n 15) h0 (write-ext! h0 1 (fx- n 15)))))
-           (res/Ok (cat (freeze-u8! h1 hlen) s))))
+        ((fx> tot cur)
+         (let* (((sb0 !strbuf) (strbuf-new tot))
+                ((sb1 !strbuf) (if (fx= out-op 0) sb0 (strbuf-push-str! sb0 (bytes-from-tvec buf 16448 out-op))))
+                ((sb2 !strbuf) (strbuf-push-byte! sb1 (fxshl (b/min-size n 15) 4)))
+                ((sb3 !strbuf) (if (fx< n 15) sb2 (strbuf-push-str! sb2 (freeze-u8! (write-ext! (u8-vec-make ex 0) 0 (fx- n 15)) ex)))))
+           (res/Ok (strbuf-to-str (if (fx= n 0) sb3 (strbuf-push-slice! sb3 s anchor (len s)))))))
         (t
-         (let* ((over (fx> tot cur))
-                (wp (if over out-op op))
-                ((b0 !u8-vec) (if over (if (fx= out-op 0) (u8-vec-make tot 0) (u8-vec-copy (u8-vec-make tot 0) 0 buf 16448 out-op)) buf))
-                ((b1 !u8-vec) (u8-vec-set b0 wp (fxshl (b/min-size n 15) 4)))
-                ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ wp 1) (fx- n 15))))
-                ((b3 !u8-vec) (copy-lits! b2 (fx+ wp (fx+ 1 ex)) s anchor (len s))))
-           (res/Ok (freeze-u8! (if over b3 (u8-vec-copy b3 0 b3 16448 tot)) tot)))))))
+         (let* (((b1 !u8-vec) (u8-vec-set buf op (fxshl (b/min-size n 15) 4)))
+                ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ op 1) (fx- n 15))))
+                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s))))
+           (res/Ok (freeze-u8! (u8-vec-copy b3 0 b3 16448 tot) tot)))))))
 
   ;; Stores (ip, anchor, op, d) in the fixed 16-byte trailer buf[16384..16400) on exit from leaf scan-fast!.
   (def- exit-enc! ((buf !u8-vec) (ip i64) (anchor i64) (op i64) (d i64)) -> !u8-vec
