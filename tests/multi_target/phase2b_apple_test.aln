@@ -405,6 +405,23 @@
 (def p2b-dis-chunks ((dis str)) -> (list any)
   (p2b-chunks (s/split-lines dis) "" nil nil))
 
+;; Concatenated body of a function-local chunk window (1 start chunk + up to `rem - 1` non-prologue continuation chunks).
+(def- p2b-fn-win ((chunks (list any)) (rem i64) (acc (list str))) -> str
+  (if (or (null chunks) (fx<= rem 0))
+    (string-join (reverse acc) "\n")
+    (let ((b (cdr (car chunks))))
+      (if (and (not (null acc)) (has-substr-p b "\tstp\tx29, x30"))
+        (string-join (reverse acc) "\n")
+        (p2b-fn-win (cdr chunks) (fx- rem 1) (cons b acc))))))
+
+;; First function-local chunk window (capped at 6 basic-block chunks, never crossing a new `stp x29, x30` prologue)
+;; containing every needle in `needles`, or "".
+(def- p2b-fn-with ((chunks (list any)) (needles (list str))) -> str
+  (if (null chunks)
+    ""
+    (let ((comb (p2b-fn-win chunks 6 nil)))
+      (if (p2b-all-p comb needles) comb (p2b-fn-with (cdr chunks) needles)))))
+
 ;; Body of the first chunk containing every needle, or "" when none does.
 ;; Concatenated body of the first adjacent chunk pair containing every needle in needles, or "".
 (def- p2b-pair-with ((chunks (list any)) (needles (list str))) -> str
@@ -435,11 +452,45 @@
     ((has-substr-p (cdr (car chunks)) needle) (p2b-chunks-with (cdr chunks) needle (cons (cdr (car chunks)) acc)))
     (t (p2b-chunks-with (cdr chunks) needle acc))))
 
-;; Instruction lines of a body (relocation annotations and blank lines dropped).
+;; True when `sym` is a clean single non-section symbol name (no spaces/tabs/addends/brackets and not Mach-O `__*` or `.*`).
+(def- p2b-clean-reloc-sym-p ((sym str)) -> bool
+  (and (fx> (len sym) 0)
+       (not (has-substr-p sym " ")) (not (has-substr-p sym "\t"))
+       (not (has-substr-p sym "+")) (not (has-substr-p sym "-"))
+       (not (has-substr-p sym "<")) (not (has-substr-p sym ">"))
+       (not (s/starts-with sym "__")) (not (s/starts-with sym "."))))
+
+;; If `ins` is an `adrp` followed immediately by a single exact-PC `ARM64_RELOC_PAGE21 <sym>` (and no second reloc at the
+;; same PC such as `ARM64_RELOC_ADDEND`), resolve `<sym>` authoritatively (replacing a misleading 4 KiB page-base
+;; `<placeholder>`, or appending `<sym>` when `ins` had no placeholder) while failing closed on missing/extra/section relocs.
+(def- p2b-resolve-adrp-reloc ((ins str) (rest (list str))) -> str
+  (if (or (not (has-substr-p ins "\tadrp\t")) (null rest))
+    ins
+    (let* ((rl (car rest))
+           (idx (string-find rl "ARM64_RELOC_PAGE21" 0)))
+      (if (fx< idx 0)
+        ins
+        (let* ((pc1 (p2b-ins-pc ins))
+               (pc2 (p2b-ins-pc rl))
+               (has-extra (and (not (null (cdr rest)))
+                               (has-substr-p (car (cdr rest)) "ARM64_RELOC")
+                               (equal (p2b-ins-pc (car (cdr rest))) pc1)))
+               (sym (s/trim (sub rl (fx+ idx 18) (len rl)))))
+          (if (or (fx= (len pc1) 0) (not (equal pc1 pc2)) has-extra (not (p2b-clean-reloc-sym-p sym)))
+            ins
+            (let* ((tln (p2b-strip-cmt ins))
+                   (n (len tln))
+                   (lt (if (and (fx>= n 3) (fx= (byte tln (fx- n 1)) 62)) (string-find tln "<" 0) -1)))
+              (if (fx< lt 0)
+                (cat tln " <" sym ">")
+                (cat (sub tln 0 lt) "<" sym ">")))))))))
+
+;; Instruction lines of a body (relocation annotations and blank lines dropped; relocated `adrp` targets resolved).
 (def p2b-insns ((ls (list str)) (acc (list str))) -> (list str)
   (cond
     ((null ls) (reverse acc))
-    ((and (has-substr-p (car ls) "\t") (not (has-substr-p (car ls) "ARM64_RELOC"))) (p2b-insns (cdr ls) (cons (car ls) acc)))
+    ((and (has-substr-p (car ls) "\t") (not (has-substr-p (car ls) "ARM64_RELOC")))
+     (p2b-insns (cdr ls) (cons (p2b-resolve-adrp-reloc (car ls) (cdr ls)) acc)))
     (t (p2b-insns (cdr ls) acc))))
 
 ;; True when some line is an `sxtw xN, w0` sign extension of a 32-bit C int result.
@@ -1011,6 +1062,34 @@
                                    (p2b-alias-callers-ok-p chunks (car al) al-m al-pcs fb-m fb-pcs lbl->dw 0)))))))))
          (and pk-ok pf-ok ot-ok))))))
 
+;; Positive and fail-closed negative fixtures for Mach-O `adrp` PAGE21 relocation resolution and C3 prologue boundary.
+(def- p2b-h1-adrp-neg-ok-p ((dw-ok any)) -> bool
+  (let* ((pf-ch (cons "pf0" " 30000:\tmov\tx0, #-0x1\n 30004:\tret\n"))
+         (dw-pf (put (put dw-ok "pf0" "rt_w1s_old_pf_step") "other" "rt_w2p_enter_multicore"))
+         (ok-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\tl_xa_1197\n 307ac:\tret\n"))
+         (unrel-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n 307ac:\tret\n"))
+         (self-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\tpf0\n 307ac:\tret\n"))
+         (unann-self (cons "other" " 307a8:\tadrp\tx8, 0x30000\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\tpf0\n 307ac:\tret\n"))
+         (badpc-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307ac:  ARM64_RELOC_PAGE21\tl_xa_1197\n 307ac:\tret\n"))
+         (addend-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\tl_xa_1197\n\t\t00000000000307a8:  ARM64_RELOC_ADDEND\t0x10\n 307ac:\tret\n"))
+         (sect-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\t__TEXT\n 307ac:\tret\n"))
+         (lsect-adrp (cons "other" " 307a8:\tadrp\tx8, 0x30000 <pf0>\n\t\t00000000000307a8:  ARM64_RELOC_PAGE21\t__text\n 307ac:\tret\n"))
+         (c3-same (list (cons "f0" " 10:\tstp\tx29, x30, [sp, #-0x10]!\n 14:\tand\tx0, x1, #0x7f\n")
+                        (cons "f1" " 18:\tstr\txzr, [x28, #0xe0]\n")
+                        (cons "f2" " 1c:\tmovk\tx16, #0x25c1, lsl #16\n")))
+         (c3-cross (list (cons "f0" " 10:\tstp\tx29, x30, [sp, #-0x10]!\n 14:\tand\tx0, x1, #0x7f\n")
+                         (cons "f1" " 20:\tstp\tx29, x30, [sp, #-0x10]!\n 24:\tmovk\tx16, #0x25c1, lsl #16\n"))))
+    (and (p2b-unref-p (list pf-ch ok-adrp) (list "pf0") dw-pf)
+         (not (p2b-unref-p (list pf-ch unrel-adrp) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch self-adrp) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch unann-self) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch badpc-adrp) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch addend-adrp) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch sect-adrp) (list "pf0") dw-pf))
+         (not (p2b-unref-p (list pf-ch lsect-adrp) (list "pf0") dw-pf))
+         (fx> (len (p2b-fn-with c3-same (list "#0x7f\n" "#0x25c1, lsl #16"))) 0)
+         (equal (p2b-fn-with c3-cross (list "#0x7f\n" "#0x25c1, lsl #16")) ""))))
+
 ;; Positive and fail-closed negative unit fixtures for audit H1 (`p2b-unref-p` + DWARF parser).
 (def- p2b-h1-neg-ok-p () -> bool
   (let* ((dw-ok (put (put (put (put (map) "st0" "rt_ret_neg1") "al0" "rt_w1s_env_max_heap")
@@ -1190,7 +1269,8 @@
                 (not (p2b-unref-p (list pf-ch (cons "pf1" " 508:\tmov\tx0, #-0x1\n 50c:\tret\n"))
                        (list "pf0" "pf1") (put dw-pf "pf1" "rt_w1s_old_pf_step")))
                 (not (p2b-unref-p (list pf-ch (cons "gc0" " 600:\tbl\t0x0 <_pthread_create>\n 604:\tbl\t0x500 <pf0>\n 608:\tret\n"))
-                       (list "pf0") dw-pf)))))))
+                       (list "pf0") dw-pf))
+                (p2b-h1-adrp-neg-ok-p dw-ok))))))
 
 ;; True when every body contains needle (and there is at least one body).
 (def p2b-every-has-p ((bodies (list str)) (needle str)) -> bool
@@ -2163,8 +2243,7 @@
            (s4 (tally3-check s3 "audit C2: Apple pthread trampoline prep stores TC+70072 = 1 (runtime-owned TC)"
                  (and b-ilib (has-substr-p prep "#0x11, lsl #12") (has-substr-p prep "#0x1b8]"))))
            ;; C3: the Linux futex bridge handles FUTEX_WAIT_BITSET (9) and FUTEX_WAKE_BITSET (10) on Apple.
-           (futex0 (p2b-chunk-with c-racr (list "#0x7f\n" "#0x25c1, lsl #16")))
-           (futex (if (fx> (len futex0) 0) futex0 (p2b-pair-with c-racr (list "#0x7f\n" "#0x25c1, lsl #16"))))
+           (futex (p2b-fn-with c-racr (list "#0x7f\n" "#0x25c1, lsl #16")))
            (s5 (tally3-check s4 "audit C3: Apple futex bridge decodes op & 0x7f cmds 9 (WAIT_BITSET) and 10 (WAKE_BITSET)"
                  (and b-racr
                       (or (has-substr-p futex ", #0x9\n") (has-substr-p futex ", #0x9,"))
