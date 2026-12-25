@@ -305,19 +305,27 @@ active log every 4 minutes. `flush()` does not reset the eviction clock. The tim
 `{ kind: 'all', limit: 0n }` requests unpaged output up to `maxRows`. Cursor and offset pages reject a zero limit.
 The default query heap is 4 MiB. A query can exceed its budget even when it returns just one row.
 
-- Each encoded row is limited to 1 MiB, even with several unbounded text or byte columns. A resident range caps
-  its whole-row estimate at that limit. An explicit projection charges each selected column for the page, including
-  repeated columns. Sorting keys also reserves space for the delta map, even for a small page.
-- After a checkpoint and reopen, primary-key lookups and ranges reserve 256 bytes per candidate for row overhead.
-  Before decoding a segment row, the reader charges its actual byte length from the verified row offsets, not the
-  sum of the column limits. A short title still costs only its stored size to decode, even with `maxBytes: 65536n`.
-  An unfiltered range in primary-key order can stop after the requested prefix and one lookahead if the row cap
-  permits. Offsets, filters and sorts can require more rows. An explicit projection is charged separately.
+- Queries charge the encoded size of each row they visit, not the sum of its column limits. Rows cost the same in
+  memory, after `maintainCheckpoint()` and after a reopen. A 10-byte title costs its stored size even with
+  `maxBytes: 1000000n`. Each candidate also reserves 256 bytes of row overhead.
+- An unfiltered range in primary-key order stops after the requested page and one lookahead if the row cap permits.
+  Offsets, filters and sorts can visit more rows, and every visited row counts even if it is filtered out or only a
+  narrow column is projected.
+- An explicit projection adds the encoded size of each projected row, including repeated columns, with a minimum of
+  16 bytes per cell.
+- If every row is still in memory, a range probes each key directly when it spans no more keys than the table has rows
+  and no more than `maxRows + 1`. That is `maxRows` plus one key to detect overflow: a result still cannot exceed
+  `maxRows`. Direct probing charges 16 units of `maxWork` for every absent key beyond the rows it reserved. A wider
+  range sorts all in-memory keys, and so does any range on a reopened table with new writes. Sorting reserves
+  96 bytes per key, even for a small page.
 - A scan (`AccScan`) budgets the entire table, not just the page. It checks `maxRows` against the live row count
   and reserves the segment's full data span before materializing rows, including those hidden by updates or deletes.
+  Each stored row and each delete marker also costs 16 units of `maxWork`, even if no row is left.
+- Filters, sorts, groups and `MIN`/`MAX` on text or bytes still reserve comparison work from the declared `maxBytes`.
+  Keep that limit realistic for columns you compare.
 
 On `limit-exceeded` (status `205`), try a narrower primary-key range. Projecting fewer columns reduces output
-charges but does not reduce the cost of decoding segment rows.
+charges but does not reduce the cost of visiting rows.
 
 **Batch deletes are strict, not idempotent.** [`db.write(ops)`](../ext/db_mobile/web/index.d.ts) applies operations
 in order. Each `{ kind: 'delete', tableId, pk }` must find a row after accounting for earlier operations in the batch.

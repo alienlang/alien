@@ -23,6 +23,11 @@
 (def- (err-code a) ((r (res/Result a en/EngErr))) -> i64
   (match r ((res/Ok _) 0) ((res/Err e) (en/eng-err-code e))))
 
+;; A table with no segment holds every row in its overlay. Check the O(1) overlay row count against both.
+(def- overlay-count-p ((ts en/TableSnap)) -> bool
+  (and (null (en/tablesnap-seg-view ts)) (fx= (en/tablesnap-delta-count ts) (en/tablesnap-row-count ts))
+       (fx= (en/tablesnap-delta-count ts) (map-len (en/tablesnap-all-delta-rows ts)))))
+
 ;; Repeat byte ch n times (100% tail-recursive).
 (def- rep-b ((ch i64) (n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (rep-b ch (fx- n 1) (strbuf-push-byte! sb ch))))
@@ -676,6 +681,7 @@
                                        ((res/Err _) nil)
                                        ((res/Ok fm)
                                         (and (en/engine-rebuild-fence-pending fm)
+                                             (overlay-count-p (get (en/dbsnap-tables (en/engine-pub-snap fm)) 1))
                                              (match (en/eng-finish-open-phase fm)
                                                ((res/Err _) nil)
                                                ((res/Ok fenced)
@@ -1614,7 +1620,7 @@
            (match (en/tablesnap-rows-checked ts)
              ((res/Err _) nil)
              ((res/Ok rmap)
-              (if (and (fx= (en/tablesnap-chunk-heap-bytes ts) (exact-ts-chunk-bytes ts))
+              (if (and (fx= (en/tablesnap-chunk-heap-bytes ts) (exact-ts-chunk-bytes ts)) (overlay-count-p ts)
                        (diff-check-range ts rmap -10 256))
                 (rand-diff-loop e1 (fx+ step 1) n s1)
                 nil)))))))))
@@ -1703,6 +1709,11 @@
                         (match (en/eng-get-row e1 2 10)
                           ((res/Ok r) (and (not (null r)) (equal r (mk-row2 10 "b"))))
                           (_ nil))
+                        ;; The heap ledger grows by each table's own rows, not by the running total of both tables.
+                        (let ((tbls (en/dbsnap-tables (en/engine-pub-snap e1))))
+                          (fx= (fx- (ad/heapledger-live-bytes (en/engine-heap-ledger e1))
+                                    (ad/heapledger-live-bytes (en/engine-heap-ledger (en/createresult-engine cr))))
+                               (fx+ (en/tablesnap-delta-bytes (get tbls 1)) (en/tablesnap-delta-bytes (get tbls 2)))))
                         (rand-diff-loop e1 0 40 424242))))))))
       ;; 4. Chunk-direct Disjoint Storage Invariant: sparse -> dense promotion, out-of-order revisits, negative PKs,
       ;;    and absent-PK delete preserving PackedChunk with zero superseded bytes:

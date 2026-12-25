@@ -39,7 +39,7 @@
     `(entry "tables" (ref ,schema)))
 
   ;; Reopen a fixture through the SDK without allowing read-only fallback.
-  (def open-writable ((name str) (profile str) (host str)) -> (list any)
+  (def open-writable ((name any) (profile str) (host str)) -> (list any)
     (await-db "AlienDBMobile" "open" name `(entry "profile" ,profile)
       '(entry "requireWritable" (true)) (host-option host)))
 

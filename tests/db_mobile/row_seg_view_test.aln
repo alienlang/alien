@@ -135,7 +135,7 @@
 
 ;; Commit one write batch in full durability mode on eng.
 (def- commit-ops ((eng en/Engine) (ops (list cd/WriteOp))) -> (res/Result en/Engine en/EngErr)
-  (match (en/eng-stage-write eng ops 4000000)
+  (match (en/eng-stage-write eng ops 268435456)
     ((res/Err e) (res/Err e))
     ((res/Ok sr)
      (let ((lsn (en/stageresult-lsn sr)))
@@ -359,8 +359,10 @@
          (segment-page-p snap sid (qr/PageOffset sid 2 1) all nil 1332 98 t)
          (segment-page-p snap sid one (qr/QPredGt 0 (dbt/DbInt 99)) nil 1633 100 nil)
          (segment-page-p snap sid one all (list (qr/make-sortkey 0 t nil)) 1633 100 t)
-         ;; A scan still materializes the 95 hidden rows. Five live rows alone would fit.
-         (match (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 5000 10))
+         ;; A scan still materializes the 95 hidden rows: 128 + 5 keys * 96 + 100 * (256 + 45).
+         (match (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30708 10))
+           ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) 30708) (fx= (qr/qryresult-next-pk r) 96))) (_ nil))
+         (match (qr/qry-exec snap sid 1 (qr/AccScan) all nil nil one (qr/make-qrybudget 5000 30707 10))
            ((res/Err (qr/QryWorkLimit)) t) (_ nil))
          (match (qr/qry-exec snap sid 1 acc all nil nil one (qr/make-qrybudget 5000 729 10))
            ((res/Err (qr/QryWorkLimit)) t) (_ nil))
@@ -373,7 +375,9 @@
     (if (null e) nil
       (let* ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 1))
              (sid (qr/make-snapid 1 (en/engine-published-lsn e))) (acc (qr/AccPkRange 2175 5000))
-             (heap (fx+ (fx* 2048 96) (fx+ 128 (fx* 2 816)))) (page (qr/PageAll 0)) (cols (list 0 1 2 3 4)))
+             ;; Two probes, one 45 B row and five 16 B projected cells.
+             (heap (fx+ (fx* 2048 96) (fx+ 128 (fx+ (fx* 2 256) (fx+ 45 80)))))
+             (page (qr/PageAll 0)) (cols (list 0 1 2 3 4)))
         (and (equal overlay (not (null (en/tablesnap-seg-view ts))))
              (fx= (map-len (en/tablesnap-delta-chunks ts)) 32)
              (match (qr/qry-exec snap sid 1 acc (qr/QPredTrue) nil cols page (qr/make-qrybudget 1000000 heap 1))
@@ -725,7 +729,7 @@
   (let* ((sid (qr/make-snapid 1 1)) (max-pk (dbt/DB-I61-MAX)) (acc (qr/AccPkRange 1 max-pk))
          (all (qr/QPredTrue)) (one (qr/PageAll 1)) (pk (list 0)) (bud (qr/qry-default-budget))
          (row (fx+ 272 width)) (heap (fx+ 128 (fx* 2 row))) (projected (fx+ heap 16))
-         (repeat-h (fx+ (fx+ 128 row) (fx* 2 width))))
+         (repeat-h (fx+ (fx+ 140 row) (fx* 2 width))))
     (and (match (qr/qry-exec snap sid 2 acc all nil nil one bud)
            ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) heap) (qr/qryresult-has-more r)
                             (match (vec-ref (dbt/dbrow-vals (car (qr/qryresult-rows r))) 1)
@@ -735,7 +739,7 @@
                             (fx= (vec-len (dbt/dbrow-vals (car (qr/qryresult-rows r)))) 1))) (_ nil))
          (match (qr/qry-exec snap sid 2 acc all nil pk one (qr/make-qrybudget 1000000 (fx- projected 1) 64))
            ((res/Err (qr/QryWorkLimit)) t) (_ nil))
-         ;; A point probe also meters the span. Repeating the text column costs more than a full row.
+         ;; A point probe also meters the span. Repeating the text column costs a second encoded row of both cells.
          (match (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil pk one (qr/make-qrybudget 10000 (fx+ 143 row) 1))
            ((res/Err (qr/QryWorkLimit)) t) (_ nil))
          (match (qr/qry-exec snap sid 2 (qr/AccPk 1) all nil (list 1 1) one (qr/make-qrybudget 10000 repeat-h 1))
@@ -794,7 +798,7 @@
            (vs (cond ((fx= n 2) (vec id x)) ((fx= n 3) (vec id x x)) (t (vec id x x x x)))))
       (tiny-ops n (fx- pk 1) (cons (cd/OpPut 2 (dbt/make-dbrow pk vs)) acc)))))
 
-;; Check page contents and continuation, not just status 0.
+;; Check page contents and continuation under the default budget, not just status 0.
 (def- tiny-page ((snap en/DbSnap) (acc qr/AccessPath) (cols (list i64)) (lim i64) (more bool)) -> bool
   (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc (qr/QPredTrue) nil cols (qr/PageAll lim) (qr/qry-default-budget))
     ((res/Err _) nil)
@@ -804,7 +808,7 @@
             (equal (dbt/dbrow-vals (car rows)) (if (cdr cols) (vec (dbt/DbInt 1) (dbt/DbText "x"))
                                                   (vec (dbt/DbInt 1)))))))))
 
-;; A full resident row is bounded by 1 MiB, not four independent 1 MiB column maxima.
+;; Four unbounded columns still cost only the 35 stored bytes of the row.
 (def- tiny-queries ((snap en/DbSnap) (n i64)) -> bool
   (let ((range (qr/AccPkRange 1 200)) (id (list 0)))
     (cond ((fx= n 2) (tiny-page snap range id 100 t))
@@ -812,28 +816,259 @@
           (t (and (tiny-page snap (qr/AccPk 1) id 1 nil) (tiny-page snap (qr/AccPkRange 1 1) id 1 nil)
                   (tiny-page snap (qr/AccScan) id 50 nil)
                   (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccPk 1) (qr/QPredTrue) nil nil
-                                      (qr/PageAll 1) (qr/make-qrybudget 10000 1048960 1))
+                                      (qr/PageAll 1) (qr/make-qrybudget 10000 419 1))
                     ((res/Ok r) (fx= (len (qr/qryresult-rows r)) 1)) (_ nil)))))))
+
+;; Commit n rows of table 2 with a width-byte text in batches that fit one log frame.
+(def- fill-rows ((eng en/Engine) (n i64) (text str) (batch i64) (acc (list cd/WriteOp))) -> (? en/Engine)
+  (if (fx= n 0) (if (null acc) eng (commit-ops-opt eng acc))
+    (let ((ops (cons (cd/OpPut 2 (mk-row2 n text)) acc)))
+      (if (fx< (len ops) batch) (fill-rows eng (fx- n 1) text batch ops)
+        (let ((e (commit-ops-opt eng ops))) (if (null e) nil (fill-rows e (fx- n 1) text batch nil)))))))
+
+;; Return the same rows as three engines: in memory, after a published checkpoint, and reopened from its segment.
+(def- lifecycle ((cr en/CreateResult) (live (? en/Engine))) -> (list en/Engine)
+  (if (null live) nil
+    (match (en/eng-ckpt-start live 1 268435456)
+      ((res/Err _) nil)
+      ((res/Ok ck)
+       (match (en/eng-ckpt-seg-written (en/ckptstartresult-engine ck))
+         ((res/Err _) nil)
+         ((res/Ok written)
+          (match (en/eng-on-manifest-published written (en/ckptstartresult-manifest-gen ck))
+            ((res/Err _) nil)
+            ((res/Ok mp)
+             (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
+                      (en/engine-listed-logs live) (en/engine-listed-segs live) (en/engine-log-sizes live) 1 0 0 1 nil)
+               ((res/Err _) nil)
+               ((res/Ok ro)
+                (match (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck))
+                  ((res/Err _) nil)
+                  ((res/Ok loaded)
+                   (match (en/eng-finish-open-phase loaded)
+                     ((res/Ok ready) (list live (en/manifestpubresult-engine mp) ready)) (_ nil))))))))))))))
+
+;; Run the tiny-page queries on every engine of one lifecycle.
+(def- tiny-all ((es (list en/Engine)) (n i64)) -> bool
+  (or (null es) (and (tiny-queries (en/engine-pub-snap (car es)) n) (tiny-all (cdr es) n))))
 
 ;; Checkpoint the committed rows, recover the segment into a fresh engine, then repeat the same queries.
 (def- tiny-reopen-ok ((n i64)) -> bool
   (match (en/eng-create (list (tiny-table n)) 1 2 2 8388608 524288 1 "SALT0001")
     ((res/Err _) nil)
     ((res/Ok cr)
-     (let ((e (commit-ops-opt (en/createresult-engine cr) (tiny-ops n (if (fx= n 2) 200 50) nil))))
-       (and e (tiny-queries (en/engine-pub-snap e) n)
-            (match (en/eng-ckpt-start e 1 4000000)
-              ((res/Err _) nil)
-              ((res/Ok ck)
-               (match (en/eng-open-for-recovery (en/createresult-genesis-bytes cr) 0 1 "SALT0001"
-                        (en/engine-listed-logs e) (en/engine-listed-segs e) (en/engine-log-sizes e) 1 0 0 1 nil)
-                 ((res/Err _) nil)
-                 ((res/Ok ro)
-                  (match (en/eng-load-row-segment ro (en/ckptstartresult-seg-bytes ck))
-                    ((res/Err _) nil)
-                    ((res/Ok loaded)
-                     (match (en/eng-finish-open-phase loaded)
-                       ((res/Ok ready) (tiny-queries (en/engine-pub-snap ready) n)) (_ nil)))))))))))))
+     (let ((es (lifecycle cr (commit-ops-opt (en/createresult-engine cr) (tiny-ops n (if (fx= n 2) 200 50) nil)))))
+       (and (fx= (len es) 3) (tiny-all es n))))))
+
+;; The query succeeds with exactly heap bytes and n rows ending at key last, and fails with one byte less.
+(def- exact-p ((snap en/DbSnap) (acc qr/AccessPath) (pred qr/QPred) (sorts (list qr/SortKey)) (cols (list i64))
+               (page qr/PageSpec) (heap i64) (n i64) (last i64)) -> bool
+  (let ((sid (qr/make-snapid 1 1)))
+    (and (match (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 heap 3000))
+           ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (len (qr/qryresult-rows r)) n)
+                            (fx= (qr/qryresult-next-pk r) last)))
+           (_ nil))
+         (match (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 (fx- heap 1) 3000))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         ;; Under the default 4 MiB, tiny rows always pass and genuinely wide tables always fail.
+         (match (qr/qry-exec snap sid 2 acc pred sorts cols page (qr/make-qrybudget 10000000 4194304 3000))
+           ((res/Err (qr/QryWorkLimit)) (fx> heap 4194304)) ((res/Ok _) (fx<= heap 4194304)) (_ nil)))))
+
+;; Ceiling of log2(n), counting up from k.
+(def- clog2 ((n i64) (k i64)) -> i64 (if (fx>= (fxshl 1 k) n) k (clog2 n (fx+ k 1))))
+
+;; The plain query charges exactly heap bytes and work units for these keys, and fails with one less of either.
+(def- cost-p ((snap en/DbSnap) (acc qr/AccessPath) (page qr/PageSpec) (heap i64) (work i64) (pks (list i64))
+              (more bool)) -> bool
+  (let ((sid (qr/make-snapid 1 1)) (all (qr/QPredTrue)))
+    (and (match (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget work heap 10000))
+           ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) heap) (fx= (qr/qryresult-work-charged r) work)
+                            (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) pks)
+                            (equal (qr/qryresult-has-more r) more)))
+           (_ nil))
+         (match (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget work (fx- heap 1) 10000))
+           ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         (or (fx= work 1)
+             (match (qr/qry-exec snap sid 2 acc all nil nil page (qr/make-qrybudget (fx- work 1) heap 10000))
+               ((res/Err (qr/QryWorkLimit)) t) (_ nil))))))
+
+;; An unpaged query over every row charges exactly this work.
+(def- work-p ((snap en/DbSnap) (acc qr/AccessPath) (work i64)) -> bool
+  (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 acc (qr/QPredTrue) nil nil (qr/PageAll 0)
+                      (qr/make-qrybudget 10000000 134217728 10000))
+    ((res/Ok r) (fx= (qr/qryresult-work-charged r) work)) (_ nil)))
+
+;; Pages over keys 1..n of rows costing 256 + row bytes reserve and visit only the page and its lookahead: 17 work each.
+(def- page-costs-ok ((snap en/DbSnap) (n i64) (row i64)) -> bool
+  (let ((range (qr/AccPkRange 1 n)) (sid (qr/make-snapid 1 1)) (unit (fx+ 256 row)))
+    (and (cost-p snap range (qr/PageAll 1) (fx+ 128 (fx* 2 unit)) 34 (list 1) t)
+         (cost-p snap range (qr/PagePkCursor t 5 5) (fx+ 128 (fx* 6 unit)) 102 (list 6 7 8 9 10) t)
+         ;; A cursor on the first key of the range must seek past it, or the page loses its lookahead.
+         (cost-p snap range (qr/PagePkCursor t 1 1) (fx+ 128 (fx* 2 unit)) 34 (list 2) t)
+         (cost-p snap range (qr/PagePkCursor t (fx- n 1) 1) (fx+ 128 unit) 17 (list n) nil)
+         (cost-p snap range (qr/PageOffset sid 3 2) (fx+ 128 (fx* 6 unit)) 102 (list 4 5) t))))
+
+;; Every lifecycle state must charge n rows of 16 + width encoded bytes identically on every access path.
+(def- stored-width-ok ((snap en/DbSnap) (n i64) (width i64)) -> bool
+  (let* ((range (qr/AccPkRange 1 n)) (all (qr/QPredTrue)) (page (qr/PageAll 0)) (row (fx+ 16 width))
+         (pair-h (fx+ 12 (fx* 2 width))) (rows-h (fx+ 128 (fx* n (fx+ 256 row)))) (scan-h (fx+ rows-h (fx* n 96)))
+         (sid (qr/make-snapid 1 1)) (count (list (qr/AggCountStar))) (tail (qr/QPredGt 0 (dbt/DbInt (fx- n 1))))
+         (low (qr/make-qrybudget 10000000 (fx+ rows-h 95) 3000)))
+    (and (page-costs-ok snap n row)
+         (exact-p snap range all nil nil page rows-h n n)
+         ;; Unpaged ranges cost 17 work per row. Scans cost 1 to filter, 16 to materialize and the rest to sort keys.
+         (work-p snap range (fx* n 17))
+         (work-p snap (qr/AccScan) (fx* n (fx+ 17 (fx* 16 (fx+ 2 (clog2 n 0))))))
+         (exact-p snap (qr/AccScan) all nil nil page scan-h n n)
+         ;; Filtered, sorted and one-row pages still pay for every visited row, plus 16 B for a projected key.
+         (exact-p snap (qr/AccScan) tail nil (list 0) (qr/PageAll 1) (fx+ scan-h 16) 1 n)
+         (exact-p snap range tail nil (list 0) (qr/PageAll 1) (fx+ rows-h 16) 1 n)
+         (exact-p snap range all (list (qr/make-sortkey 0 t nil)) nil (qr/PageAll 1) rows-h 1 n)
+         ;; Repeated cells charge their stored text twice. A point read charges one row.
+         (exact-p snap range all nil (list 1 1) page (fx+ rows-h (fx* n (if (fx> pair-h 32) pair-h 32))) n n)
+         (exact-p snap (qr/AccPk n) all nil nil page (fx+ 384 row) 1 n)
+         (exact-p snap (qr/AccPk (fx+ n 1)) all nil nil page 384 0 0)
+         ;; The aggregate result adds 96 B per operation.
+         (match (qr/qry-exec-agg snap sid 2 range all count (qr/make-qrybudget 10000000 (fx+ rows-h 96) 3000))
+           ((res/Ok r) (and (fx= (qr/aggresult-heap-charged r) (fx+ rows-h 96))
+                            (equal (qr/aggresult-values r) (list (dbt/DbInt n))))) (_ nil))
+         (match (qr/qry-exec-agg snap sid 2 range all count low) ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+         ;; One page still fits the default budget, whatever the table holds.
+         (match (qr/qry-exec snap sid 2 range all nil nil (qr/PagePkCursor t 5 5) (qr/qry-default-budget))
+           ((res/Ok r) (and (i64-list-eq (rows-pks (qr/qryresult-rows r) nil) (list 6 7 8 9 10))
+                            (qr/qryresult-has-more r))) (_ nil)))))
+
+;; Sum the encoded payload of rmap's rows.
+(def- payload-sum ((ks (list i64)) (rmap (map i64 dbt/DbRow)) (acc i64)) -> i64
+  (if (null ks) acc (payload-sum (cdr ks) rmap (fx+ acc (rsv/row-vals-enc-size (get rmap (car ks)))))))
+
+;; The O(1) overlay row count, payload and live bytes of table 2 match a full enumeration.
+(def- ledger-ok ((e en/Engine)) -> bool
+  (let* ((snap (en/engine-pub-snap e)) (ts (get (en/dbsnap-tables snap) 2)) (rows (en/tablesnap-all-delta-rows ts)))
+    (and (fx= (en/tablesnap-delta-count ts) (map-len rows))
+         (fx= (en/tablesnap-delta-payload ts) (payload-sum (map-keys rows) rows 0))
+         (match (en/tablesnap-rows-checked ts)
+           ((res/Ok all) (fx= (map-len all) (en/tablesnap-row-count ts))) (_ nil)))))
+
+;; Commit each batch in turn and check the ledger after every one.
+(def- ledger-steps ((e en/Engine) (steps (list (list cd/WriteOp)))) -> bool
+  (or (null steps)
+      (let ((e1 (commit-ops-opt e (car steps)))) (and e1 (ledger-ok e1) (ledger-steps e1 (cdr steps))))))
+
+;; Puts of keys lo..hi.
+(def- put-range ((lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> lo hi) (reverse acc) (put-range (fx+ lo 1) hi (cons (cd/OpPut 2 (mk-row2 lo "overlay")) acc))))
+
+;; Deletes of keys lo..hi.
+(def- del-range ((lo i64) (hi i64) (acc (list cd/WriteOp))) -> (list cd/WriteOp)
+  (if (fx> lo hi) (reverse acc) (del-range (fx+ lo 1) hi (cons (cd/OpDel 2 lo) acc))))
+
+;; Update and delete segment rows, insert dense and sparse overlay rows, delete both, then restore deleted keys.
+(def- overlay-ledger-ok ((e en/Engine)) -> bool
+  (and (ledger-ok e)
+       (ledger-steps e (list (put-range 1 70 nil) (del-range 60 130 nil) (put-range 1000 1100 nil)
+                             (list (cd/OpPut 2 (mk-row2 -9 "neg")) (cd/OpPut 2 (mk-row2 5000 "far")) (cd/OpDel 2 5000)
+                                   (cd/OpPut 2 (mk-row2 -9 "again")) (cd/OpDel 2 9999))
+                             (del-range 1000 1063 nil) (put-range 60 130 nil) (del-range -9 1100 nil)))))
+
+;; Reopened rows 1..200 hold 10 B. Grow row 7 to 20 B, delete 8 and insert 201 and 202 in the overlay.
+(def- overlay-width-ok ((reopened en/Engine)) -> bool
+  (let ((e (commit-ops-opt reopened
+             (list (cd/OpPut 2 (mk-row2 7 "twenty-byte-payload!")) (cd/OpDel 2 8)
+                   (cd/OpPut 2 (mk-row2 201 "0123456789")) (cd/OpPut 2 (mk-row2 202 "0123456789"))))))
+    (if (null e) nil
+      (let ((snap (en/engine-pub-snap e)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
+        (and (ledger-ok e)
+             (exact-p snap (qr/AccPk 7) all nil nil page (fx+ 384 36) 1 7)
+             (exact-p snap (qr/AccPk 8) all nil nil page 384 0 0)
+             ;; Three overlay keys, then 52 rows. The upper key excludes 202 after the segment is exhausted.
+             (exact-p snap (qr/AccPkRange 150 201) all nil nil page (fx+ 416 (fx* 52 (fx+ 256 26))) 52 201)
+             (exact-p snap (qr/AccPkRange 201 201) all nil nil page (fx+ 416 (fx+ 256 26)) 1 201)
+             (exact-p snap (qr/AccPkRange 6 9) all nil nil page (fx+ 416 (fx+ (fx* 4 256) (fx+ 36 (fx* 2 26)))) 3 9)
+             ;; A scan reserves all 200 physical rows and its three overlay rows, then 201 live rows.
+             (exact-p snap (qr/AccScan) all nil nil page
+                      (fx+ (fx+ 128 (fx* 201 (fx+ 96 256))) (fx+ (fx* 200 26) (fx+ 36 (fx* 2 26)))) 201 202))))))
+
+;; Check all three states. Only the reopened one has a segment to overlay.
+(def- stored-all ((es (list en/Engine)) (n i64) (width i64)) -> bool
+  (or (null es)
+      (and (stored-width-ok (en/engine-pub-snap (car es)) n width)
+           (or (cdr es) (not (fx= width 10)) (and (overlay-width-ok (car es)) (overlay-ledger-ok (car es))))
+           (stored-all (cdr es) n width))))
+
+;; Declare bound bytes, store width bytes and compare the charges in memory, or also after a checkpoint and reopen.
+(def- lifecycle-ok ((bound i64) (n i64) (width i64) (batch i64) (reopen bool)) -> bool
+  (match (en/eng-create (list (mk-tbl2 bound)) 1 2 2 134217728 524288 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let ((live (fill-rows (en/createresult-engine cr) n (rep-str-loop "x" width "") batch nil)))
+       (cond ((null live) nil)
+             (reopen (let ((es (lifecycle cr live))) (and (fx= (len es) 3) (stored-all es n width))))
+             (t (stored-width-ok (en/engine-pub-snap live) n width)))))))
+
+;; Two 900 kB rows and 9,998 ten-byte rows. Under the default budget, a one-row page visits only the first two.
+(def- wide-first-all ((es (list en/Engine))) -> bool
+  (or (null es)
+      (let ((snap (en/engine-pub-snap (car es))) (range (qr/AccPkRange 1 10000)))
+        (and (cost-p snap range (qr/PageAll 1) 1800672 34 (list 1) t)
+             (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 range (qr/QPredTrue) nil nil (qr/PageAll 1)
+                                 (qr/qry-default-budget))
+               ((res/Ok r) (fx= (qr/qryresult-heap-charged r) 1800672)) (_ nil))
+             (wide-first-all (cdr es))))))
+
+;; With all 10,000 segment rows deleted, a scan still pays 16 work for each hidden row and each tombstone.
+(def- dead-scan-ok ((reopened en/Engine)) -> bool
+  (let ((e (commit-ops-opt reopened (del-range 1 10000 nil))))
+    (if (null e) nil
+      (let ((snap (en/engine-pub-snap e)) (sid (qr/make-snapid 1 1)) (all (qr/QPredTrue)) (page (qr/PageAll 0)))
+        (and (ledger-ok e)
+             (match (qr/qry-exec snap sid 2 (qr/AccScan) all nil nil page (qr/make-qrybudget 1 134217728 1))
+               ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+             (match (qr/qry-exec-agg snap sid 2 (qr/AccScan) all (list (qr/AggCountStar))
+                                     (qr/make-qrybudget 319999 134217728 1))
+               ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+             ;; 128 + 10,000 * 256 + 2 * 900,016 + 9,998 * 26 bytes of decoded segment rows.
+             (cost-p snap (qr/AccScan) page 4620108 320000 nil nil)
+             ;; Bad bounds are reported even when the budget could not pay for the table.
+             (match (qr/qry-exec snap sid 2 (qr/AccPkRange 2 1) all nil nil page (qr/make-qrybudget 1 1 1))
+               ((res/Err (qr/QryBadArg)) t) (_ nil)))))))
+
+;; Run both 10,000-row checks on one lifecycle.
+(def- wide-first-ok () -> bool
+  (match (en/eng-create (list (mk-tbl2 1000000)) 1 2 2 134217728 524288 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let* ((text (rep-str-loop "x" 900000 ""))
+            (e (commit-ops-opt (en/createresult-engine cr)
+                 (list (cd/OpPut 2 (mk-row2 1 text)) (cd/OpPut 2 (mk-row2 2 text)))))
+            (es (if (null e) nil (lifecycle cr (fill-from e 10000 2 nil)))))
+       (and (fx= (len es) 3) (wide-first-all es) (dead-scan-ok (car (cdr (cdr es)))))))))
+
+;; Commit ten-byte rows for keys n down to lo + 1 in batches of 1,000.
+(def- fill-from ((e en/Engine) (n i64) (lo i64) (acc (list cd/WriteOp))) -> (? en/Engine)
+  (cond ((fx= n lo) (commit-ops-opt e acc))
+        ((fx< (len acc) 1000) (fill-from e (fx- n 1) lo (cons (cd/OpPut 2 (mk-row2 n "0123456789")) acc)))
+        (t (let ((e1 (commit-ops-opt e acc))) (if (null e1) nil (fill-from e1 n lo nil))))))
+
+;; Keys 1 and 201..400 leave a gap. In memory, a page pays 16 work for every absent key beyond its reserved rows.
+;; A segment index skips the gap. An unpaged range reserves its whole span, so all states charge it alike.
+(def- sparse-all ((es (list en/Engine))) -> bool
+  (or (null es)
+      (let ((snap (en/engine-pub-snap (car es))) (one (qr/PageAll 1)) (gap (qr/AccPkRange 1 200)) (live (cdr es)))
+        (and (cost-p snap gap one 666 (if live 3202 34) (list 1) nil)
+             (cost-p snap (qr/AccPkRange 2 200) one 640 (if live 3186 34) nil nil)
+             (cost-p snap (qr/AccPkRange 150 300) one 692 (if live 850 34) (list 201) t)
+             (cost-p snap gap (qr/PageAll 0) 51354 3400 (list 1) nil)
+             (sparse-all live)))))
+
+;; Build the sparse table and check every state.
+(def- sparse-ok () -> bool
+  (match (en/eng-create (list (mk-tbl2 64)) 1 2 2 8388608 524288 1 "SALT0001")
+    ((res/Err _) nil)
+    ((res/Ok cr)
+     (let ((es (lifecycle cr (fill-from (en/createresult-engine cr) 400 200
+                                        (list (cd/OpPut 2 (mk-row2 1 "0123456789")))))))
+       (and (fx= (len es) 3) (sparse-all es))))))
 
 ;; Return 0 when all RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
@@ -853,4 +1088,9 @@
     ((not (tiny-reopen-ok 2)) 13)
     ((not (tiny-reopen-ok 3)) 14)
     ((not (tiny-reopen-ok 5)) 15)
+    ((not (and (lifecycle-ok 100000 200 10 200 t) (lifecycle-ok 1000000 200 10 200 t))) 16)
+    ((not (and (lifecycle-ok 4900 3000 4900 500 nil) (lifecycle-ok 4900 900 4900 450 t))) 17)
+    ((not (lifecycle-ok 1000000 64 66560 16 t)) 18)
+    ((not (sparse-ok)) 19)
+    ((not (wide-first-ok)) 20)
     (t 0)))

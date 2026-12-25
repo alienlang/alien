@@ -5,7 +5,7 @@
 ;;;   AccScan (enforces rc <= max-rows -> QryWorkLimit, precharges map-keys + O(n)/O(n log n) sort).
 ;;; - Predicates: exact Kleene 3-valued NULL logic (1=true, 0=false, -1=unknown) matching db.aql, total cross-type
 ;;;   ordering, depth <= 8, In <= 1024, literal-validation work precharged BEFORE utf8-valid-p even on empty tables.
-;;; - Clamp whole resident rows to MAX-ROW-BYTES. Segment readers meter actual encoded spans before decoding.
+;;; - Heap: every visited resident, overlay or segment row charges its encoded size, never its declared maximum.
 ;;; - Sorting & pagination: O(n log n) tail-recursive bottom-up merge sort (PK tie-break charged & applied;
 ;;;   desc=t with nulls-last=nil puts NULLs first as a documented extension beyond plain db.aql), bounded projection
 ;;;   (<= val/MAX-COLS with fixed + per-row work charged), PagePkCursor (empty or single PK-asc sort), & SnapId offset.
@@ -238,25 +238,12 @@
       (if (or (null col) (fx< idx 0) (fx>= idx (vec-len lims)))
         (val/MAX-ROW-BYTES) (value-width col (vec-ref lims idx)))))
 
-  ;; Validated schemas bound each width to 1 MiB and projections to 256 columns, so their sum fits in 29 bits.
-  (def- check-proj ((mt val/MobileTable) (cs (list i64)) (ncols i64) (cnt i64) (w-acc i64))
-      -> (res/Result (pair i64 i64) QryErr)
+  ;; Validate projected column indices and return their count. Cells are charged by actual size on output.
+  (def- check-proj ((cs (list i64)) (ncols i64) (cnt i64)) -> (res/Result i64 QryErr)
     (cond
-      ((null cs) (res/Ok (cons w-acc cnt)))
+      ((null cs) (res/Ok cnt))
       ((or (fx>= cnt (QRY-MAX-PROJ-COLS)) (fx< (car cs) 0) (fx>= (car cs) ncols)) (qr-err (QryBadPlan)))
-      (t (check-proj mt (cdr cs) ncols (fx+ cnt 1) (fx+ w-acc (col-width mt (car cs)))))))
-
-  ;; check-row-loop caps the entire encoded row, even with several unbounded text or bytes columns.
-  (def- sum-widths ((mt val/MobileTable) (cols (list dbt/ColDef)) (i i64) (acc i64)) -> i64
-    (cond ((fx>= acc (val/MAX-ROW-BYTES)) (val/MAX-ROW-BYTES))
-          ((null cols) acc)
-          (t (let ((w (value-width (car cols) (vec-ref (val/mobiletable-limits mt) i))))
-               (sum-widths mt (cdr cols) (fx+ i 1) (fx+ acc w))))))
-
-  ;; Segment payloads are charged separately from output vectors and aggregate cells.
-  (def- resident-width ((ts en/TableSnap)) -> i64
-    (let ((mt (en/tablesnap-table ts)))
-      (if (en/tablesnap-seg-view ts) 0 (sum-widths mt (dbt/tableschema-cols (val/mobiletable-schema mt)) 0 0))))
+      (t (check-proj (cdr cs) ncols (fx+ cnt 1)))))
 
   ;; O(1) literal validation work cost (charges string byte length BEFORE scanning with utf8-valid-p!).
   (def- literal-work ((v dbt/DbVal)) -> i64
@@ -420,17 +407,6 @@
       ;; Both hi < 0 and lo <= hi < 0, so (hi - lo) cannot overflow i61!
       (t (let ((d (fx- hi lo))) (if (fx< d max-span) (fx+ d 1) -1)))))
 
-  ;; Direct O(span) PK-range probe across disjoint (delta, chunks) without calling `map-keys` (100% tail-recursive).
-  ;; Enforces <= cap matching rows (failing QryWorkLimit on overflow per section 6.2).
-  (def- direct-range-loop ((delta (map i64 dbt/DbRow)) (chunks (map i64 (vec (? dbt/DbRow))))
-                           (cur i64) (hi i64) (cap i64) (seen i64) (pred QPred) (is-true bool)
-                           (acc (list dbt/DbRow))) -> (res/Result (list dbt/DbRow) QryErr)
-    (let ((r (cd/delta-lookup delta chunks cur)))
-      (if (and r (fx>= seen cap)) (qr-err (QryWorkLimit))
-        (let ((acc1 (if (and r (or is-true (fx= (eval-pred3 pred r) 1))) (cons r acc) acc)))
-          (if (fx= cur hi) (res/Ok (reverse acc1))
-            (direct-range-loop delta chunks (fx+ cur 1) hi cap (if r (fx+ seen 1) seen) pred is-true acc1))))))
-
   ;; Filter candidate PKs through Kleene 3VL predicate p (keeping ONLY rows where eval-pred3 == 1, tail-rec).
   (def- filter-pks-loop ((pks (list i64)) (rmap (map i64 dbt/DbRow)) (p QPred) (acc (list dbt/DbRow)))
       -> (list dbt/DbRow)
@@ -446,19 +422,18 @@
       (let ((r (car rs)))
         (filter-rows-loop (cdr rs) p (if (fx= (eval-pred3 p r) 1) (cons r acc) acc)))))
 
-  ;; Charge every candidate's work and list storage. Only projected payloads are page-bound (0 = unlimited).
-  ;; At most 2^31-1 rows x 256 projected MiB (or 65 aggregate cells) plus fixed charges fit in u60.
+  ;; Charge every candidate's work and list storage before reading rows. Payloads are metered as they are visited.
+  ;; At most 2^31-1 rows x 65 aggregate cells of 1 MiB plus fixed charges fit in u60.
   (def- chk-sbud ((keys-n i64) (est-n i64) (per-w i64) (sort-w i64) (extra-w-fixed i64)
-                   (per-h i64) (lim i64) (extra-h-fixed i64) (b QryBudget)) -> (? (pair i64 i64))
+                   (per-h i64) (extra-h-fixed i64) (b QryBudget)) -> (? (pair i64 i64))
     (let* ((keys-w (fx* keys-n (fx* (ceil-log2 keys-n 2) (QRY-MIN-COL-WIDTH))))
            ;; 256 predicate leaves x 1024 comparisons plus 32 sort passes still fit before row multiplication.
            (row-w (fx+ per-w (fx* (ceil-log2 est-n 1) sort-w)))
            (tot-w (cd/add-u60 (cd/mul-u60 est-n row-w) (cd/add-u60 keys-w extra-w-fixed)))
            ;; 24 B cons + 40 B sort scratch + 32 B HAMT per key. Dense chunks rebuild the whole delta map.
            (keys-h (fx* keys-n 96))
-           (rows-h (fx* est-n (QRY-ROW-OVERHEAD-HEAP)))
-           (out-n (if (and (fx> lim 0) (fx< lim est-n)) lim est-n))
-           (tot-h (fx+ (fx+ keys-h rows-h) (fx+ extra-h-fixed (fx* out-n per-h)))))
+           (rows-h (fx* est-n (fx+ (QRY-ROW-OVERHEAD-HEAP) per-h)))
+           (tot-h (fx+ (fx+ keys-h rows-h) extra-h-fixed)))
       (if (or (fx< tot-w 0) (fx> tot-w (qrybudget-max-work b)) (fx> tot-h (qrybudget-max-heap b)))
         nil
         (cons tot-w tot-h))))
@@ -466,11 +441,14 @@
   ;; Normalize bounds once. Only a point lookup bypasses sorting the overlay keys on segment reads.
   (def- access-bounds ((acc AccessPath)) -> (values i64 i64 bool bool)
     (match acc ((AccPk pk) (values pk pk t nil)) ((AccPkRange lo hi) (values lo hi nil nil))
-               ((AccScan) (values 0 0 nil t))))
+               ((AccScan) (values (dbt/DB-I61-MIN) (dbt/DB-I61-MAX) nil t))))
 
-  ;; Share admission across all access paths, then charge the exact segment spans against the remaining heap.
+  ;; Reversed bounds fail before budgeted predicate validation, so a small maxWork cannot mask QryBadArg.
+  (def- reversed-p ((acc AccessPath)) -> bool (match acc ((AccPkRange lo hi) (if (fx> lo hi) t nil)) (_ nil)))
+
+  ;; Share admission across all access paths, then charge each visited row's encoded size against the remaining heap.
   (def- run-access-and-filter ((ts en/TableSnap) (acc AccessPath) (pred QPred) (pred-w i64) (sort-w i64)
-                               (proj-w i64) (extra-w-fixed i64) (lim i64) (off i64) (after (? i64))
+                               (per-h i64) (extra-w-fixed i64) (lim i64) (off i64) (after (? i64))
                                (extra-h-fixed i64) (b QryBudget) (vc vv/VerifiedCache))
       -> (vv/VblkResult (res/Result (pair (list dbt/DbRow) (pair i64 i64)) QryErr))
     (bind (start hi point scan) (access-bounds acc)
@@ -478,27 +456,34 @@
            (tid (dbt/tableschema-id (val/mobiletable-schema (en/tablesnap-table ts))))
            (delta (en/tablesnap-delta-rows ts)) (chunks (en/tablesnap-delta-chunks ts))
            (tombs (en/tablesnap-tombstones ts)) (cap (qrybudget-max-rows b))
-           ;; Seek past a cursor only when the original range cannot overflow max-rows. If exhausted,
-           ;; pagination drops the last key without incrementing the largest signed PK.
-           (lo (if (and sv (not (null after)) (fx>= after start) (fx<= rc cap))
-                 (if (fx>= after hi) hi (fx+ after 1)) start))
+           ;; A narrow range bounds its own matches, even in a table with more than max-rows rows.
+           (width (narrow-span-or-neg start hi cap))
+           (most (if (and (fx> width 0) (fx< width rc)) width rc))
+           ;; Seek past a cursor or stop at a page only when the original range cannot overflow max-rows. If
+           ;; exhausted, pagination drops the last key without incrementing the largest signed PK.
+           (fits (and (not scan) (fx<= most cap)))
+           (lo (if (and fits (not (null after)) (fx>= after start)) (if (fx>= after hi) hi (fx+ after 1)) start))
            (all (match pred ((QPredTrue) t) (_ nil)))
-           (probe-n (cond (scan rc) (point 1) ((fx> rc cap) (fx+ cap 1))
-                          ;; The offset increases the decoded prefix but never the number of output vectors.
-                          ((and sv all (fx= sort-w 0) (fx> lim 0) (fx< off (fx- rc lim)))
-                           (fx+ off (fx+ lim 1))) (t rc)))
-           (span (if scan -1 (narrow-span-or-neg lo hi probe-n)))
+           (full-n (if (fx> most cap) (fx+ cap 1) most))
+           ;; The offset increases the visited prefix but never the number of output vectors.
+           (probe-n (if (and fits all (fx= sort-w 0) (fx> lim 0) (fx< off (fx- most lim)))
+                      (fx+ off (fx+ lim 1)) full-n))
+           (span (narrow-span-or-neg lo hi (if sv probe-n full-n)))
+           ;; Reserve only the rows a page can retain. A resident range also meters the absent keys it probes.
+           (est-n (if (and (fx> span 0) (fx< span probe-n)) span probe-n))
            (direct (if sv (and point (or (has tombs lo) (cd/delta-has delta chunks lo)))
                      (fx> span 0)))
-           (keys (cond ((or direct point (fx> start hi)) 0) ((or scan (null sv)) rc)
-                       (t (fx+ (map-len delta) (cd/count-chunks-rows chunks)))))
+           ;; Every path that materializes the overlay sorts its keys, and a scan also sorts the segment's.
+           (keys (cond (scan rc) ((or direct point) 0) (t (en/tablesnap-delta-count ts))))
            (row-w (if (or scan (and (null sv) (not direct))) pred-w (fx+ pred-w (QRY-MIN-COL-WIDTH))))
-           (fixed (if (and scan sv) (fx+ extra-h-fixed (scan-decode-heap (rsv/row-seg-find-table sv tid) rc))
-                    extra-h-fixed))
-           (chg (chk-sbud keys (if (fx> span 0) span probe-n) row-w (if point 0 sort-w) extra-w-fixed
-                          proj-w (if scan 0 lim) fixed b)))
+           ;; A scan pays for every physical row, overlay row and tombstone, even if none is live or fits max-rows.
+           (td (if (and scan sv) (rsv/row-seg-find-table sv tid) nil))
+           (phys (if (null td) 0 (rsv/rowsegtabledir-nrows td)))
+           (scan-n (if scan (fx+ (fx+ phys (en/tablesnap-delta-count ts)) (map-len tombs)) 0))
+           (chg (chk-sbud keys est-n row-w (if point 0 sort-w)
+                          (cd/add-u60 extra-w-fixed (fx* scan-n (QRY-MIN-COL-WIDTH))) per-h
+                          (if scan (fx+ extra-h-fixed (scan-heap ts td phys)) extra-h-fixed) b)))
       (cond
-        ((fx> start hi) (qerr vc (QryBadArg)))
         ((or (null chg) (and scan (fx> rc cap))) (qerr vc (QryWorkLimit)))
         (scan (let ((rm (en/tablesnap-rows-checked-vcache ts vc)))
                 (match (vv/vblkresult-val rm)
@@ -506,29 +491,30 @@
                   ((res/Ok rmap)
                    (vv/make-vblkresult (vv/vblkresult-vcache rm) (vv/vblkresult-dirty rm) nil
                      (res/Ok (cons (filter-pks-loop (map-keys rmap) rmap pred nil) chg)))))))
-        (direct (with-query rs vc (direct-range-loop delta chunks lo hi cap 0 pred all nil)
-                  (vv/make-vblkresult vc nil nil (res/Ok (cons rs chg)))))
         (t
          (let* ((max-skips (fx/ (fx- (qrybudget-max-work b) (car chg)) (QRY-MIN-COL-WIDTH)))
                 (left (fx- (qrybudget-max-heap b) (cdr chg)))
-                (rr (rsv/row-seg-range-metered-vcache sv tid (if point (map) (en/tablesnap-all-delta-rows ts))
-                      tombs lo hi probe-n max-skips left vc)))
+                (rr (if direct
+                      (vv/make-vblkresult vc nil nil
+                        (res/Ok (rsv/delta-range-metered delta chunks lo span probe-n max-skips 0 left nil)))
+                      (rsv/row-seg-range-metered-vcache sv tid (if point (map) (en/tablesnap-all-delta-rows ts))
+                        tombs lo hi probe-n max-skips left vc))))
            (match (vv/vblkresult-val rr)
              ((res/Err _) (qfwd rr (QryBadPayload)))
              ((res/Ok pr)
               (let ((rs (car pr)) (skips (car (cdr pr))) (rem (cdr (cdr pr))))
-                (if (or (fx< skips 0) (fx> (len rs) cap)) (qfwd rr (QryWorkLimit))
+                (if (or (fx< skips 0) (fx< rem 0) (fx> (len rs) cap)) (qfwd rr (QryWorkLimit))
                   (vv/make-vblkresult (vv/vblkresult-vcache rr) (vv/vblkresult-dirty rr) nil
-                    (res/Ok (cons (filter-rows-loop rs pred nil)
+                    (res/Ok (cons (if all rs (filter-rows-loop rs pred nil))
                               (cons (fx+ (car chg) (fx* skips (QRY-MIN-COL-WIDTH)))
                                     (fx- (qrybudget-max-heap b) rem)))))))))))))))
 
-  ;; Materialization precedes the overlay. Cover all physical spans and top up the live-row reservation
+  ;; Materialization precedes the overlay. Cover its rows and all physical spans, and top up the live-row reservation
   ;; when deletes leave fewer live rows than physical rows. Never charge the same row overhead twice.
-  (def- scan-decode-heap ((td (? rsv/RowSegTableDir)) (live i64)) -> i64
-    (if (null td) 0
-      (let ((extra (fx- (rsv/rowsegtabledir-nrows td) live)))
-        (fx+ (fx- (rsv/rowsegtabledir-data-end td) (rsv/rowsegtabledir-data-start td))
+  (def- scan-heap ((ts en/TableSnap) (td (? rsv/RowSegTableDir)) (phys i64)) -> i64
+    (let ((pay (en/tablesnap-delta-payload ts)) (extra (fx- phys (en/tablesnap-row-count ts))))
+      (if (null td) pay
+        (fx+ (fx+ pay (fx- (rsv/rowsegtabledir-data-end td) (rsv/rowsegtabledir-data-start td)))
              (if (fx> extra 0) (fx* extra (QRY-ROW-OVERHEAD-HEAP)) 0)))))
 
   ;; ---------------------------------------------------------------------------
@@ -598,15 +584,19 @@
           ((and (not (null after)) (fx<= (dbt/dbrow-pk (car rs)) after)) (page-start (cdr rs) 0 after))
           (t rs)))
 
-  ;; Project while taking the page. Keep the lookahead out of the projection vector and avoid a second row list.
-  (def- take-page ((rs (list dbt/DbRow)) (lim i64) (cs (list i64)) (n i64) (chg (pair i64 i64))
-                   (last-pk i64) (acc (list dbt/DbRow))) -> QryResult
-    (if (or (null rs) (fx= lim 0))
-      (make-qryresult (reverse acc) (not (null rs)) last-pk (car chg) (cdr chg))
-      (let* ((r (car rs)) (pk (dbt/dbrow-pk r))
-             (out (if (null cs) r
-                    (dbt/make-dbrow pk (proj-vals-loop (dbt/dbrow-vals r) cs 0 (vec-make n (dbt/DbNull)))))))
-        (take-page (cdr rs) (fx- lim 1) cs n chg pk (cons out acc)))))
+  ;; Project while taking the page, or return nil once projected rows exceed the heap budget. Each charges its encoded
+  ;; size, at least 16 B per cell. Unprojected rows were charged when visited, and the lookahead is never projected.
+  (def- take-page ((rs (list dbt/DbRow)) (lim i64) (cs (list i64)) (n i64) (work i64) (heap i64) (max-h i64)
+                   (last-pk i64) (acc (list dbt/DbRow))) -> (? QryResult)
+    (cond
+      ((fx> heap max-h) nil)
+      ((or (null rs) (fx= lim 0)) (make-qryresult (reverse acc) (not (null rs)) last-pk work heap))
+      (t (let* ((r (car rs)) (pk (dbt/dbrow-pk r))
+                (out (if (null cs) r
+                       (dbt/make-dbrow pk (proj-vals-loop (dbt/dbrow-vals r) cs 0 (vec-make n (dbt/DbNull))))))
+                (enc (if (null cs) 0 (rsv/row-vals-enc-size out))) (floor (fx* n (QRY-MIN-COL-WIDTH))))
+           (take-page (cdr rs) (fx- lim 1) cs n work (fx+ heap (if (fx> enc floor) enc floor)) max-h pk
+                      (cons out acc))))))
 
   ;; Validate and normalize the page once for both admission and output. Only PageAll accepts zero.
   (def- page-bounds ((page PageSpec) (sorts (list SortKey)) (pk-idx i64) (sid SnapId))
@@ -633,22 +623,21 @@
          (let* ((ts (get tbls tid)) (mt (en/tablesnap-table ts)) (pk-idx (en/tablesnap-pk-idx ts))
                 (ncols (vec-len (val/mobiletable-col-ids mt))) (max-w (qrybudget-max-work budget)))
            (bind (lim off after eff-sorts pg-err) (page-bounds page sorts pk-idx sid)
-             (if pg-err (qerr vc pg-err)
+             (if (or pg-err (reversed-p acc)) (qerr vc (if pg-err pg-err (QryBadArg)))
                (with-query pr-pred vc (check-pred pred mt ncols 0 0 max-w)
                  (with-query sort-w vc (check-sorts eff-sorts mt ncols 0 0)
-                   (with-query pr-proj vc (check-proj mt proj ncols 0 0)
-                     ;; Repeated projection columns are not limited by the stored row width.
-                     (let* ((row-h (if (null proj) (resident-width ts) (car pr-proj)))
-                            (proj-cnt (cdr pr-proj))
-                            (proj-row-w (fx* proj-cnt (QRY-MIN-COL-WIDTH)))
-                            (fixed-w (cd/add-u60 (cdr pr-pred) proj-row-w))
-                            (raf (run-access-and-filter ts acc pred (fx+ (car pr-pred) proj-row-w) sort-w row-h
-                                   fixed-w lim off after (QRY-RESULT-WRAPPER-HEAP) budget vc)))
+                   (with-query proj-cnt vc (check-proj proj ncols 0)
+                     (let* ((proj-row-w (fx* proj-cnt (QRY-MIN-COL-WIDTH)))
+                            (raf (run-access-and-filter ts acc pred (fx+ (car pr-pred) proj-row-w) sort-w 0
+                                   (cd/add-u60 (cdr pr-pred) proj-row-w) lim off after
+                                   (QRY-RESULT-WRAPPER-HEAP) budget vc)))
                        (with-query-result af raf
-                         (let ((rs (page-start (sort-rows (car af) eff-sorts) off after))
-                               (n (if (fx= lim 0) (qrybudget-max-rows budget) lim)))
-                           (vv/make-vblkresult (vv/vblkresult-vcache raf) (vv/vblkresult-dirty raf) nil
-                             (res/Ok (take-page rs n proj proj-cnt (cdr af) 0 nil))))))))))))))))
+                         (let* ((rs (page-start (sort-rows (car af) eff-sorts) off after))
+                                (r (take-page rs (if (fx= lim 0) (qrybudget-max-rows budget) lim) proj proj-cnt
+                                     (car (cdr af)) (cdr (cdr af)) (qrybudget-max-heap budget) 0 nil)))
+                           (if (null r) (qfwd raf (QryWorkLimit))
+                             (vv/make-vblkresult (vv/vblkresult-vcache raf) (vv/vblkresult-dirty raf) nil
+                               (res/Ok r))))))))))))))))
 
   ;; Execute a budgeted single-table row query on snapshot snap with incarnation sid, threading VerifiedCache.
   (def qry-exec-vcache ((snap en/DbSnap) (sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (sorts (list SortKey))
@@ -808,11 +797,9 @@
                       (per-h (if has-g (fx+ (fx+ g-w (QRY-AGG-CELL-HEAP)) out-h) 0))
                       (sort-w (if has-g (fx+ g-w (QRY-MIN-COL-WIDTH)) 0))
                       (ops-fixed-w (fx* (len ops) (QRY-MIN-COL-WIDTH))))
-                 (with-query pr-pred vc (check-pred pred mt ncols 0 0 max-w)
-                   (let ((fixed-w (cd/add-u60 ops-fixed-w (cdr pr-pred)))
-                         (row-h (fx+ per-h (resident-width ts))))
-                     (run-access-and-filter ts acc pred (fx+ (car pr-pred) per-w) sort-w row-h fixed-w
-                                            0 0 nil out-h budget vc)))))))))))
+                 (with-query pr-pred vc (if (reversed-p acc) (qr-err (QryBadArg)) (check-pred pred mt ncols 0 0 max-w))
+                   (run-access-and-filter ts acc pred (fx+ (car pr-pred) per-w) sort-w per-h
+                                          (cd/add-u60 ops-fixed-w (cdr pr-pred)) 0 0 nil out-h budget vc))))))))))
 
   ;; Execute ungrouped aggregates on snapshot snap threading VerifiedCache.
   (def qry-exec-agg-vcache ((snap en/DbSnap) (_sid SnapId) (tid i64) (acc AccessPath) (pred QPred) (ops (list AggOp))

@@ -287,9 +287,17 @@
                                      (list 0) (qr/PageAll 0) (qr/make-qrybudget 60 10000 10))) 5)
                    (fx= (err-code (qr/qry-exec snap sid 3 (qr/AccPk 1) (qr/QPredEq 3 (dbt/DbText "ab")) nil
                                      (list 0) (qr/PageAll 0) (qr/make-qrybudget 70 10000 10))) 0)
-                   ;; AccPk heap limit fails QryWorkLimit (5) per section 6.2 (proj col 4 = 1024+256+64=1344 > 500):
+                   ;; AccPk row 1 charges 128 + 256 + its 42 encoded bytes + a 16 B cell for "w1", not the 1 KiB limit:
                    (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil
-                                     (list 4) (qr/PageAll 0) (qr/make-qrybudget 100000 500 10))) 5)
+                                     (list 4) (qr/PageAll 0) (qr/make-qrybudget 100000 441 10))) 5)
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccPk 1) (qr/QPredTrue) nil
+                                     (list 4) (qr/PageAll 0) (qr/make-qrybudget 100000 442 10))) 0)
+                   ;; A synced table's scan excludes live-heap and cell register overhead: 128 + 6 * 352 + 225 B.
+                   (fx= (err-code (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                                     (qr/make-qrybudget 100000 2464 10))) 5)
+                   (match (qr/qry-exec snap sid 1 (qr/AccScan) (qr/QPredTrue) nil nil (qr/PageAll 0)
+                            (qr/make-qrybudget 100000 2465 10))
+                     ((res/Ok r1) (fx= (qr/qryresult-heap-charged r1) 2465)) (_ nil))
                    ;; Unconstrained local col 1 on table 2 charges 1 MiB -> fails max-work=500000 (5):
                    (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPk 1) (qr/QPredEq 1 (dbt/DbText "x")) nil
                                      (list 0) (qr/PageAll 0) (qr/make-qrybudget 500000 10000000 10))) 5)
@@ -307,7 +315,7 @@
                             (list 0) (qr/PageAll 0) (qr/make-qrybudget 40000 20000 1))
                      ((res/Ok rw) (and (null (qr/qryresult-rows rw)) (fx>= (qr/qryresult-work-charged rw) 32000)))
                      ((res/Err _) nil))
-                   ;; Wide range with cap=5: 200*96 for keys + 6*272 for probes + 128 for the result.
+                   ;; Wide range with cap=5: 200*96 for keys + 6*256 for probes + 128 for the result.
                    ;; The first budget rejects at admission, the second on actual range overflow.
                    (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 1000) (qr/QPredTrue) nil
                                      (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 20000 5))) 5)
@@ -527,7 +535,7 @@
                    (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
                                      (list (qr/AggMin 4)) (qr/make-qrybudget 2000 1000000 100))) 5))))))
 
-;; A wide range sorts 200 keys and retains row references, but only the page carries projected payloads.
+;; A wide range sorts 200 keys, then visits only the page and its lookahead.
 (def- range-page-ok ((snap en/DbSnap) (text str) (heap i64) (budget qr/QryBudget)) -> bool
   (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccPkRange 1 201) (qr/QPredTrue) nil nil (qr/PageAll 1) budget)
     ((res/Err _) nil)
@@ -537,6 +545,7 @@
             (fx= (len rs) 1) (fx= (dbt/dbrow-pk (car rs)) 1)
             (match (vec-ref (dbt/dbrow-vals (car rs)) 1) ((dbt/DbText s) (equal s text)) (_ nil)))))))
 
+;; Row 1 holds width bytes and the other 199 hold one. Each row charges what it stores, not the declared width.
 ;; The dense HAMT costs 32 B per key on top of 64 B for sorting. Direct probes need neither.
 (def- range-width-ok ((width i64)) -> bool
   (let ((mt (mk-tbl-local (val/col-limit-bytes width))))
@@ -547,25 +556,40 @@
               (ops (cons (cd/OpPut 2 (mk-row2 1 (dbt/DbText text))) (mk-many-puts 2 200 nil)))
               (snap (en/engine-pub-snap (commit-ops (en/createresult-engine cr) ops)))
               (sid (qr/make-snapid 1 1)) (acc (qr/AccPkRange 1 201)) (pred (qr/QPredTrue))
-              (heap (fx+ (fx+ 128 (fx* 200 (fx+ 96 256))) (fx+ 16 width)))
+              (heap (fx+ (fx+ 128 (fx+ (fx* 200 96) (fx* 2 256))) (fx+ (fx+ 16 width) 17)))
+              (full (fx+ (fx+ 128 (fx* 200 (fx+ 96 256))) (fx+ (fx+ 16 width) (fx* 199 17))))
               (tight (qr/make-qrybudget 1000000 (fx- heap 1) 200)))
          (and (range-page-ok snap text heap (qr/qry-default-budget))
               (range-page-ok snap text heap (qr/make-qrybudget 1000000 heap 200))
               (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1) tight)) 5)
+              ;; Seek past the cursor. The wide first row is never visited.
               (match (qr/qry-exec snap sid 2 (qr/AccPkRange 1 200) pred nil nil (qr/PagePkCursor t 198 1)
                                   (qr/qry-default-budget))
-                ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) (fx- heap 19200)) (qr/qryresult-has-more r)
+                ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) 674) (qr/qryresult-has-more r)
                                  (i64-list-eq-p (row-pks (qr/qryresult-rows r) nil) (list 199))))
                 (_ nil))
+              ;; A range narrower than max-rows can page in a larger table, but a wider one still overflows.
+              (match (qr/qry-exec snap sid 2 (qr/AccPkRange 1 5) pred nil nil (qr/PagePkCursor t 2 1)
+                                  (qr/make-qrybudget 10000 930 5))
+                ((res/Ok r) (fx= (qr/qryresult-next-pk r) 3)) (_ nil))
+              (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 6) pred nil nil (qr/PageAll 1)
+                                           (qr/make-qrybudget 1000000 4194304 5))) 5)
+              ;; A direct probe can end at the largest signed PK.
+              (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange (fx- (dbt/DB-I61-MAX) 1) (dbt/DB-I61-MAX)) pred
+                                           nil nil (qr/PageAll 0) (qr/make-qrybudget 10000 640 5))) 0)
               (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1)
                                            (qr/make-qrybudget 32000 heap 200))) 5)
               (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1)
                                            (qr/make-qrybudget 1000000 heap 1))) 5)
-              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 0) (qr/qry-default-budget)))
-                   (if (fx<= width 20602) 0 5))
-              ;; Even a one-row scan page must charge all 200 rows. A page-bound mutant accepts 20603.
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 0)
+                                           (qr/make-qrybudget 1000000 full 200))) 0)
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 0)
+                                           (qr/make-qrybudget 1000000 (fx- full 1) 200))) 5)
+              ;; Even a one-row scan page must charge all 200 rows.
               (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccScan) pred nil nil (qr/PageAll 1)
-                                           (qr/qry-default-budget))) (if (fx<= width 20602) 0 5))
+                                           (qr/make-qrybudget 1000000 full 200))) 0)
+              (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccScan) pred nil nil (qr/PageAll 1)
+                                           (qr/make-qrybudget 1000000 (fx- full 1) 200))) 5)
               ;; Grouping by id adds 16 + 96 + 224 per candidate, in addition to the fixed 224 B result.
               (match (qr/qry-exec-group snap sid 2 (qr/AccPk 1) pred 0 (list (qr/AggCountStar))
                                         (qr/make-qrybudget 10000 (fx+ width 832) 1))
@@ -576,14 +600,23 @@
               (match (val/validate-row mt (mk-row2 1 (dbt/DbText (cat text "x"))))
                 ((res/Err (val/ValRowLimit)) t) (_ nil))))))))
 
+;; Row, ungrouped and grouped queries with a literal predicate and maxWork = 1 all fail with the same code.
+(def- literal-range-codes-p ((snap en/DbSnap) (lo i64) (hi i64) (code i64)) -> bool
+  (let ((sid (qr/make-snapid 99 1)) (acc (qr/AccPkRange lo hi)) (pred (qr/QPredEq 1 (dbt/DbText "x")))
+        (tiny (qr/make-qrybudget 1 1000000 100)) (ops (list (qr/AggCountStar))))
+    (and (chk "row query" (fx= (err-code (qr/qry-exec snap sid 1 acc pred nil nil (qr/PageAll 0) tiny)) code))
+         (chk "ungrouped aggregate" (fx= (err-code (qr/qry-exec-agg snap sid 1 acc pred ops tiny)) code))
+         (chk "grouped aggregate" (fx= (err-code (qr/qry-exec-group snap sid 1 acc pred 1 ops tiny)) code)))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
     (cond
       ((null snap) 99)
       ((not (g-access-3vl-and-budgets snap)) 1)
+      ;; Reversed bounds are QryBadArg (1) before the literal can exhaust the budget (5), as it does in order.
+      ((not (and (literal-range-codes-p snap 2 1 1) (literal-range-codes-p snap 1 2 5))) 5)
       ((not (g-sort-proj-page snap)) 2)
       ((not (g-aggregates-oracle-and-budgets snap)) 3)
-      ((not (and (range-width-ok 20602) (range-width-ok 20603) (range-width-ok 20635)
-                 (range-width-ok 32768) (range-width-ok 65536))) 4)
+      ((not (and (range-width-ok 1) (range-width-ok 20635) (range-width-ok 65536))) 4)
       (t 0))))
