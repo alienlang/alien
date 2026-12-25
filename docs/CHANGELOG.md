@@ -14,6 +14,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   - Pool and large vectors: a failed pool start releases its lock, and a vector lent to a pool task is
     never updated in place.
 
+- Fixed the [AlienTouch](touch.md) Wasm engine build with Clang 17 and with Ubuntu 24.04's Clang 18. Its stack audit
+  stopped with `changed linked recursion witness: conf_val` because it knew only the Clang 21 and 23 code shapes. The
+  depth guards and measured stack are the same on all four compilers, and a mix of shapes still fails.
+
 - Moved the [audio_rt Wasm benchmark](../bench/audio_rt/README.md#wasm-benchmark) from JavaScript to Alien. A bridge
   of 80 lines remains for V8 and JavaScriptCore.
 
