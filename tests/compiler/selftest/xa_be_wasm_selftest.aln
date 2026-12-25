@@ -902,6 +902,64 @@
                                             'rej sh-rej 'ok sh-ok 'irv irv-bad 'extra extra-ok))))
              1))))
 
+;; Check every cold-spill `call.rt` helper `nms` against `xa-be-wasm-cold-spill-call-p`, `xa-be-wasm-ssync-step`,
+;; and `xa-be-wasm-rskip-plan` (must never be treated as an unconditional spill or unconditional reload).
+(def- xa-be-wasm-st-cold-spill-loop (nms sl-sh s-init ac-sp)
+  (if (null nms)
+    t
+    (let* ((nm (car nms))
+           (ins (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym nm)) nil nil nil))
+           (mk (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_f32_vec_make")) nil nil nil))
+           (s1 (xa-be-wasm-ssync-step ins 5 s-init ac-sp sl-sh))
+           (blks (vec (xa-air-mk-blk 0 "b0" nil (vec mk ins) nil nil)))
+           (ac (put (put (map) 0 (list "a")) 1 (list "a")))
+           (ss (put (put (map) 0 (put (map) "a" t)) 1 (put (map) "a" t)))
+           (rs (xa-be-wasm-rskip-plan blks 1 ac ss)))
+      (if (and (xa-be-wasm-cold-spill-call-p ins nil)
+               (null (get s1 "v0"))
+               (null (get s1 "v1"))
+               (not (null (get s1 "v2")))
+               (null (get rs 0)))
+        (xa-be-wasm-st-cold-spill-loop (cdr nms) sl-sh s-init ac-sp)
+        nil))))
+
+;; Check every non-allocating inlined `call.rt` helper `nms` is proven no-GC by `xa-be-wasm-rt-nogc-p`.
+(def- xa-be-wasm-st-nogc-inline-loop (nms)
+  (cond
+    ((null nms) t)
+    ((xa-be-wasm-rt-nogc-p (car nms)) (xa-be-wasm-st-nogc-inline-loop (cdr nms)))
+    (t nil)))
+
+;; Pin completeness of Wasm32's cold-spill and nogc-inline `call.rt` tables (guards against P0 omitted reloads/spills).
+(def- xa-be-wasm-st-cold-spill-table-ok-p (sl-sh s-init ac-sp)
+  (let* ((cold-nms
+           '("rt_ffi_i64_to_val" "rt_ffi_u64_to_val" "rt_ffi_box_f64"
+             "rt_ffi_atomic_load_acq_i64" "rt_ffi_atomic_cas_i64" "rt_ffi_atomic_xadd_i64"
+             "rt_b_cons" "rt_b_vec_make"
+             "rt_alloc_vec1_wasm" "rt_alloc_vec2_wasm" "rt_alloc_vec3_wasm" "rt_alloc_vec4_wasm"
+             "rt_alloc_vec5_wasm" "rt_alloc_vec6_wasm" "rt_alloc_vec7_wasm" "rt_alloc_vec8_wasm"
+             "rt_b_i64_vec_ref" "rt_fbip_f64_vec_set" "rt_fbip_f32_vec_set"
+             "rt_fbip_i32_vec_set" "rt_fbip_u8_vec_set" "rt_fbip_i64_vec_set"))
+         (nogc-nms
+           '("rt_wasm_memory_size" "rt_w1d_vec_writable" "rt_w1d_in_nursery"
+             "rt_wasm_chk_pair" "rt_wasm_chk_int" "rt_wasm_chk_i64" "rt_wasm_chk_tag2"
+             "rt_ffi_val_to_bool" "rt_ffi_val_to_i64" "rt_ffi_val_to_u64"
+             "rt_ffi_val_to_i32" "rt_ffi_val_to_u32" "rt_ffi_val_to_f64"
+             "rt_ffi_atomic_load_acq_u32" "rt_ffi_atomic_store_rel_u32"
+             "rt_ffi_atomic_cas_u32" "rt_ffi_atomic_xadd_u32" "rt_ffi_atomic_store_rel_i64"
+             "rt_b_i32_vec_ref" "rt_b_u8_vec_ref"))
+         (uncond-ins (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_append")) nil nil nil))
+         (mk (xa-air-mk-inst nil "call.rt" (list (list 'imm-sym "rt_b_f32_vec_make")) nil nil nil))
+         (blks (vec (xa-air-mk-blk 0 "b0" nil (vec mk uncond-ins) nil nil)))
+         (ac (put (put (map) 0 (list "a")) 1 (list "a")))
+         (ss (put (put (map) 0 (put (map) "a" t)) 1 (put (map) "a" t)))
+         (rs-uncond (xa-be-wasm-rskip-plan blks 1 ac ss)))
+    (and (xa-be-wasm-st-cold-spill-loop cold-nms sl-sh s-init ac-sp)
+         (xa-be-wasm-st-nogc-inline-loop nogc-nms)
+         (not (xa-be-wasm-cold-spill-call-p uncond-ins nil))
+         (not (null (get rs-uncond 0)))
+         (not (null (get (get rs-uncond 0) "a"))))))
+
 ;; CLI self-test (`--call xa-be-wasm-slot-compact-selftest-cli`) verifying shadow-slot interference coloring,
 ;; same-slot `ssync` invalidation, `--wasm-stack-size` bounds, and XIF1 `raw-f64-v2`/`raw-mv` `abi-entry` parity.
 (def xa-be-wasm-slot-compact-selftest-cli () !io
@@ -957,7 +1015,8 @@
                   (xa-xif-abi-entry-valid-p e-mv)
                   (not (xa-xif-abi-entry-valid-p e-bad))
                   (not (xa-xif-abi-entry-valid-p e-bad-mv))
-                  (not (xa-xif-abi-entry-valid-p e-bad-v2)))))
+                  (not (xa-xif-abi-entry-valid-p e-bad-v2))
+                  (xa-be-wasm-st-cold-spill-table-ok-p sl-sh s-init ac-sp))))
     (if ok
       (progn (print "[PASS] Wasm32 slot compaction (10->1, 4->4), ssync kill, stack-kib & XIF1 raw-f64-v2/raw-mv") 0)
       (progn (print "[FAIL] xa-be-wasm-slot-compact-selftest-cli failed") 1))))

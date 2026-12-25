@@ -11,7 +11,6 @@
 (import xa_run_tests_lib :as exp-manifest)
 
 ;;; ---- Type Aliases ----
-
 ;; List of string tokens (argv, lines, file paths, tool names).
 (type xrt-str-list (list str))
 ;; Fixed-arity command result triple #(rc stdout stderr).
@@ -36,7 +35,6 @@
 (type xrt-cfg (map str any))
 
 ;;; ---- Section 1: Low-Level I/O, Output, Path & Environment Helpers ----
-
 ;; Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 (def xrt-as-cmd-res ((r (vec any))) -> xrt-cmd-res
   (vec (at r 0) (at r 1) (at r 2)))
@@ -1762,8 +1760,7 @@
 
 ;; Add the library compression gates after the regular test wave.
 (def xrt-compression-jobs (cfg)
-  (let* ((repo (get cfg "repo"))
-         (wd (if (get cfg "need-cd") repo nil))
+  (let* ((repo (get cfg "repo")) (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
     (xrt-lib-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
 
@@ -1785,6 +1782,7 @@
       (xrt-cmd-job "wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_codegen_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-simd-2x128" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_2x128_test.aln" nil) env wd 300)
       (xrt-cmd-job "wasm32-simd-f64-f32-compact" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_simd_f64_f32_compact_test.aln" nil) env wd 300)
+      (xrt-cmd-job "wasm32-fbip-gc-safepoint" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_fbip_gc_safepoint_test.aln" nil) env wd 180)
       (xrt-cmd-job "native-elf-diet" "" (xrt-aln-script repo "tests/multi_target/lib_objects/native_elf_diet_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln" nil) env wd 180)

@@ -953,7 +953,7 @@
   (and (equal (str (xa-air-inst-op ins)) "call.rt")
        (let ((cn (xa-air-v-callee-name (xa-air-inst-args ins))))
          (and (stringp cn)
-              (xa-set-has cn " rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_ffi_atomic_load_acq_i64 rt_ffi_atomic_cas_i64 rt_ffi_atomic_xadd_i64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
+              (xa-set-has cn " rt_ffi_i64_to_val rt_ffi_u64_to_val rt_ffi_box_f64 rt_ffi_atomic_load_acq_i64 rt_ffi_atomic_cas_i64 rt_ffi_atomic_xadd_i64 rt_b_cons rt_b_vec_make rt_alloc_vec1_wasm rt_alloc_vec2_wasm rt_alloc_vec3_wasm rt_alloc_vec4_wasm rt_alloc_vec5_wasm rt_alloc_vec6_wasm rt_alloc_vec7_wasm rt_alloc_vec8_wasm rt_b_i64_vec_ref rt_fbip_f64_vec_set rt_fbip_f32_vec_set rt_fbip_i32_vec_set rt_fbip_u8_vec_set rt_fbip_i64_vec_set ")))))
 
 ;; Build `slot -> list-of-synced-names` index for sync set `s` once at block entry in O(|s|).
 (def- xa-be-wasm-ssync-seed-own (s slots)

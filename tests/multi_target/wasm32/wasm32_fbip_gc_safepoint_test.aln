@@ -1,0 +1,310 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; Wasm32 P0 GC-rooting regression test for `xa-be-wasm-cold-spill-call-p` (`rt_fbip_f32_vec_set` + sisters).
+;;; Pins: (1) 100/100 distinct deterministic seeds (64 iters) on Wasm32 compact no-tail-call vs x86-64;
+;;; 10 seeds (932711 + all 9 BASE-crashing seeds, 512 iters) on Wasm32 compact no-tail-call & tail-call vs x86-64;
+;;; seed 932711 (1000 iters) on Wasm32 compact no-tail-call vs x86-64; and 5 seeds (932711 + 4 BASE-crashing) on
+;;; Wasm32 embedded 64 KiB GC (256 iters) vs x86-64 and live AArch64 parity (64 iters, when `qemu-aarch64` exists);
+;;; (2) GC-relocation stress across all 5 typed-vector FBIP setters (`f64`/`f32`/`i32`/`u8`/`i64`) and cold-spill
+;;; allocating helpers (`cons`, `vec-make`, `i64-vec-ref` on out-of-fixnum `>= 2^60` lanes with `--emit-air-l` pin)
+;;; across Wasm32 `-O1`, `-O2`, compact, embedded, x86-64, and AArch64.
+(import sh :as sh)
+(import str :as s)
+
+;; Reproducer fixture: exact P0 `f32-vec-set` GC-pressure shape reading `<iters>\n<seed1>\n...` from stdin.
+(def- quant-repro-src () -> str
+  (cat
+    "(import result :as r)\n"
+    "(import db.vector_quant :as q)\n"
+    "(import db.vector :as v)\n"
+    "(def- rng ((s i64)) -> i64 (fxand (fx+ (fx* s 1664525) 1013904223) 1073741823))\n"
+    "(def- h ((s str)) -> i64 (bytes-crc32c s 0 (len s)))\n"
+    "(def- mix ((a i64) (v i64)) -> i64 (fxand (fx+ (fx* 65599 a) v) 4294967295))\n"
+    "(def- vecb ((v i64-vec)) -> str (bytes-from-tvec v 0 (i64-vec-len v)))\n"
+    "(def- quant ((seed i64)) -> i64\n"
+    "  (let* ((n (fx+ 1 (fxmod seed 35))) (m (fx+ 1 (fxmod (rng seed) n)))\n"
+    "         (a (f32-vec-make n 1.0)) (b (f32-vec-make n -0.5)) (bad (f32-vec-make 0 0.0))\n"
+    "         (vs (vec a b (f32-vec-make n 0.0) (f32-vec-set (f32-vec-make n 0.0) 0 -2.0)))\n"
+    "         (ids (i64-vec-make 0 0)) (qs (vec bad a b bad b a))\n"
+    "         (metric (case (fxmod seed 3) (0 (v/VecDistL2)) (1 (v/VecDistIP)) (else (v/VecDistCosine))))\n"
+    "         (ix (q/bq1-build metric n ids vs (fx+ 1 (fxmod seed 3)) 2 4))\n"
+    "         (iy (q/pq8-build metric n m ids vs 1 (fxmod seed 4)))\n"
+    "         (x (q/bq1-encode ix)) (y (q/pq8-encode iy))\n"
+    "         (yb (match (q/pq8-decode y) ((r/Ok q0) (h (vecb (q/pq8-search-batch q0 qs 3)))) ((r/Err _) (error \"PQ\")))))\n"
+    "    (mix (mix (h x) (h y)) (mix yb 0))))\n"
+    "(def- iterate ((i i64) (seed i64) (a i64)) -> i64\n"
+    "  (if (fx<= i 0) a (iterate (fx- i 1) (rng seed) (mix a (quant seed)))))\n"
+    "(def- parse-i64 ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((c (at s i)))\n"
+    "      (if (and (fx>= c 48) (fx<= c 57))\n"
+    "        (parse-i64 s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)))\n"
+    "        acc))))\n"
+    "(def- run-stdin ((iters i64)) -> i64 (!io)\n"
+    "  (let ((ln (read-line)))\n"
+    "    (if (or (null ln) (fx= (len ln) 0))\n"
+    "      0\n"
+    "      (progn (print (str (iterate iters (parse-i64 ln 0 (len ln) 0) 0))) (run-stdin iters)))))\n"
+    "(def xa-cli-main () -> i64 (!io)\n"
+    "  (let* ((l0 (read-line))\n"
+    "         (iters (if (or (null l0) (fx= (len l0) 0)) 256 (parse-i64 l0 0 (len l0) 0))))\n"
+    "    (run-stdin iters)))\n"))
+
+;; Sister stress fixture: exercises all 5 typed-vector FBIP setters + cons + vec-make + i64-vec-ref
+;; (including out-of-fixnum `>= 2^60` lanes with live heap values across the read) under GC pressure.
+(def- sister-stress-src () -> str
+  (cat
+    "(def- rng ((s i64)) -> i64 (fxand (fx+ (fx* s 1664525) 1013904223) 1073741823))\n"
+    "(def- mix ((a i64) (v i64)) -> i64 (fxand (fx+ (fx* 65599 a) v) 4294967295))\n"
+    "(def- step ((seed i64)) -> i64\n"
+    "  (let* ((n (fx+ 4 (fxmod seed 41)))\n"
+    "         (big 1152921504606846976)\n"
+    "         (big-neg -1152921504606846977)\n"
+    "         (big-hi (u64+ big 999))\n"
+    "         (fa (f64-vec-make n 1.5)) (fb (f64-vec-make n -2.5))\n"
+    "         (fv (vec fa fb (f64-vec-make n 0.0) (f64-vec-set (f64-vec-make n 0.0) 0 -6.0)))\n"
+    "         (sa (f32-vec-make n 1.25)) (sb (f32-vec-make n -0.75))\n"
+    "         (sv (vec sa sb (f32-vec-make n 0.0) (f32-vec-set (f32-vec-make n 0.0) 0 -2.0)))\n"
+    "         (ia (i32-vec-make n 11)) (ib (i32-vec-make n -22))\n"
+    "         (iv (vec ia ib (i32-vec-make n 0) (i32-vec-set (i32-vec-make n 0) 0 33)))\n"
+    "         (ua (u8-vec-make n 44)) (ub (u8-vec-make n 55))\n"
+    "         (uv (vec ua ub (u8-vec-make n 0) (u8-vec-set (u8-vec-make n 0) 0 66)))\n"
+    "         (la (i64-vec-make n big)) (lb (i64-vec-make n big-neg))\n"
+    "         (lv (vec la lb (i64-vec-make n 0) (i64-vec-set (i64-vec-make n 0) 0 big-hi)))\n"
+    "         (vm (vec-make (fx+ 1 (fxmod seed 16)) (cons fa sa)))\n"
+    "         (pr (cons (vec sa sb ia ua la) (vec fb sb ib ub lb)))\n"
+    "         (b0 (i64-vec-ref (at lv 0) 0))\n"
+    "         (b3 (i64-vec-ref (at lv 3) 0))\n"
+    "         (bp (i64-vec-ref (at (car pr) 4) 0))\n"
+    "         (chk (and (= (f64-vec-ref (at fv 0) 0) 1.5) (= (f64-vec-ref (at fv 3) 0) -6.0)\n"
+    "                   (= (f32-vec-ref (at sv 0) 0) 1.25) (= (f32-vec-ref (at sv 3) 0) -2.0)\n"
+    "                   (fx= (i32-vec-ref (at iv 0) 0) 11) (fx= (i32-vec-ref (at iv 3) 0) 33)\n"
+    "                   (fx= (u8-vec-ref (at uv 0) 0) 44) (fx= (u8-vec-ref (at uv 3) 0) 66)\n"
+    "                   (= b0 big) (= b3 big-hi) (= bp big)\n"
+    "                   (fx= (f32-vec-len (cdr (at vm 0))) n)\n"
+    "                   (= (i64-vec-ref (at (cdr pr) 4) 0) big-neg))))\n"
+    "    (if chk (fx+ n (fx+ (len vm) (i64-vec-len lb))) (error \"sister fbip gc corruption\"))))\n"
+    "(def- loop-s ((i i64) (seed i64) (acc i64)) -> i64\n"
+    "  (if (fx<= i 0) acc (loop-s (fx- i 1) (rng seed) (mix acc (step seed)))))\n"
+    "(def xa-cli-main () -> i64 (!io)\n"
+    "  (print (str (loop-s 3000 932711 0)))\n"
+    "  0)\n"))
+
+;; Node WASI batch runner: fresh WASI instance per seed with in-memory stdin `<iters>\n<seed>\n`.
+(def- wasi-batch-js () -> str
+  (cat
+    "const fs = require('node:fs');\n"
+    "const [wasmPath, iters, ...seeds] = process.argv.slice(2);\n"
+    "const mod = new WebAssembly.Module(fs.readFileSync(wasmPath));\n"
+    "for (const seed of seeds) {\n"
+    "  const inp = Buffer.from(iters + '\\n' + seed + '\\n', 'utf8');\n"
+    "  let pos = 0, inst;\n"
+    "  const u8 = () => new Uint8Array(inst.exports.memory.buffer);\n"
+    "  const dv = () => new DataView(inst.exports.memory.buffer);\n"
+    "  const wasi = {\n"
+    "    fd_read(fd, iov, n, nr) {\n"
+    "      if (fd !== 0) { dv().setUint32(nr, 0, true); return 0; }\n"
+    "      let tot = 0;\n"
+    "      for (let i = 0; i < n && pos < inp.length; i++, iov += 8) {\n"
+    "        const p = dv().getUint32(iov, true), l = dv().getUint32(iov + 4, true);\n"
+    "        const k = Math.min(l, inp.length - pos);\n"
+    "        u8().set(inp.subarray(pos, pos + k), p); pos += k; tot += k;\n"
+    "      }\n"
+    "      dv().setUint32(nr, tot, true); return 0;\n"
+    "    },\n"
+    "    fd_write(fd, iov, n, nw) {\n"
+    "      let tot = 0;\n"
+    "      for (let i = 0; i < n; i++, iov += 8) {\n"
+    "        const p = dv().getUint32(iov, true), l = dv().getUint32(iov + 4, true);\n"
+    "        fs.writeSync(fd === 2 ? 2 : 1, u8().subarray(p, p + l)); tot += l;\n"
+    "      }\n"
+    "      dv().setUint32(nw, tot, true); return 0;\n"
+    "    },\n"
+    "    clock_time_get(id, prec, out) { dv().setBigUint64(out, 1000000000n, true); return 0; },\n"
+    "    random_get(p, l) { u8().fill(0, p, p + l); return 0; },\n"
+    "    proc_exit(c) { throw Object.assign(new Error('proc_exit'), { wasiCode: c }); }\n"
+    "  };\n"
+    "  inst = new WebAssembly.Instance(mod, { wasi_snapshot_preview1: wasi });\n"
+    "  let rc = 0;\n"
+    "  try { inst.exports._start(); } catch (e) { if (e.wasiCode === undefined) throw e; rc = e.wasiCode; }\n"
+    "  const e = inst.exports, lp = e.alien_last_error ? e.alien_last_error() : 0;\n"
+    "  if (lp) {\n"
+    "    const m = u8();\n"
+    "    console.error('alien_last_error(seed=' + seed + '): ' + new TextDecoder().decode(m.subarray(lp, m.indexOf(0, lp))));\n"
+    "    process.exit(2);\n"
+    "  }\n"
+    "  if (rc !== 0) { console.error('WASI_RC=' + rc + ' seed=' + seed); process.exit(rc); }\n"
+    "}\n"))
+
+;; Execute command with stdin `inp` and fail closed on non-zero exit status, returning trimmed stdout.
+(def- run-ok ((label str) (argv (list str)) (inp str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd argv inp)))
+    (if (fx= (at r 0) 0)
+      (s/rstrip-nl (at r 1))
+      (error (cat label " failed (rc=" (str (at r 0)) "): " (at r 1) (at r 2))))))
+
+;; Build stdin payload `<iters>\n<seed1>\n<seed2>\n...` for native binaries.
+(def- make-stdin ((iters str) (seeds (list str))) -> str (cat iters "\n" (string-join seeds "\n") "\n"))
+
+;; Build `k` deterministic LCG seeds starting from `s`.
+(def- gen-extra-seeds ((k i64) (s i64) (acc (list str))) -> (list str)
+  (if (fx<= k 0)
+    (reverse acc)
+    (let ((s1 (fxand (fx+ (fx* s 1664525) 1013904223) 1073741823)))
+      (gen-extra-seeds (fx- k 1) s1 (cons (str (fx+ 1 s1)) acc)))))
+
+;; Seed 932711 plus all 9 BASE-crashing seeds from the P0 report (10 seeds total).
+(def- seeds-base-fail () -> (list str)
+  '("932711" "42" "1234" "123456" "271828" "999983" "17" "422798623" "1070262265" "96429713"))
+
+;; Complete 100-seed matrix (25 artifact seeds + 75 deterministic LCG seeds).
+(def- seeds-100 () -> (list str)
+  (append
+    '("932711" "1" "7" "42" "1234" "5555" "77777" "123456" "314159" "271828"
+      "602214" "999983" "555555" "860017" "17" "957111357" "422798623" "1000791038"
+      "1070262265" "1069253160" "956129624" "804342504" "96429713" "277821348" "819735014")
+    (gen-extra-seeds 75 20261225 nil)))
+
+;; Return `t` iff every string in `xs` is non-empty.
+(def- all-nonempty-p ((xs (list str))) -> bool
+  (cond
+    ((null xs) t)
+    ((fx= (len (car xs)) 0) nil)
+    (t (all-nonempty-p (cdr xs)))))
+
+;; Assert non-empty exact expected digest line count (`want-lines`) and exact equality of two digest strings.
+(def- assert-eq ((label str) (got str) (want str) (want-lines i64)) -> i64 (!io)
+  (let* ((gl (if (fx= (len got) 0) nil (s/split-lines got)))
+         (wl (if (fx= (len want) 0) nil (s/split-lines want))))
+    (cond
+      ((or (fx= (len got) 0) (not (fx= (len gl) want-lines)) (not (all-nonempty-p gl)))
+       (error (cat "[FAIL] " label ": expected " (str want-lines) " non-empty digest lines, got " (str (len gl)))))
+      ((or (fx= (len want) 0) (not (fx= (len wl) want-lines)) (not (all-nonempty-p wl)))
+       (error (cat "[FAIL] " label ": expected " (str want-lines) " non-empty reference lines, got " (str (len wl)))))
+      ((equal got want) (progn (print (cat "[PASS] " label)) 0))
+      (t
+       (error (cat "[FAIL] " label ": mismatch\n  got =" (sub got 0 (if (fx> (len got) 120) 120 (len got)))
+                   "\n  want=" (sub want 0 (if (fx> (len want) 120) 120 (len want)))))))))
+
+;; Locate `qemu-aarch64` via `QEMU_AARCH64`, `sh/sys-which`, or `PATH` (`command -v`).
+(def- find-qemu () -> (? str) (!io !fs-ro !exec)
+  (let ((envq (sh/getenv "QEMU_AARCH64")))
+    (cond
+      ((and (not (null envq)) (fx> (len envq) 0) (sh/exec-p envq)) envq)
+      ((not (null (sh/sys-which "qemu-aarch64"))) (sh/sys-which "qemu-aarch64"))
+      (t
+       (let* ((r (sh/exec-cmd '("/bin/sh" "-c" "command -v qemu-aarch64 2>/dev/null || true") ""))
+              (p (s/rstrip-nl (at r 1))))
+         (if (and (fx= (at r 0) 0) (fx> (len p) 0) (sh/exec-p p)) p nil))))))
+
+;; Run Part 1: 100/100 Wasm32 seeds + 10x512 BASE-failing matrix + x86-64 + AArch64 parity on P0 `f32-vec-set` repro.
+(def- run-p0-repro-gate ((dir str) (node str) (js str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/quant_repro.aln"))
+         (w-notc (cat dir "/quant_notc.wasm"))
+         (w-tc (cat dir "/quant_tc.wasm"))
+         (w-emb (cat dir "/quant_emb.wasm"))
+         (b-x64 (cat dir "/quant_x64"))
+         (b-a64 (cat dir "/quant_a64"))
+         (s10 (seeds-base-fail))
+         (s100 (seeds-100))
+         (s5 '("932711" "42" "1234" "123456" "999983")))
+    (write-file src (quant-repro-src))
+    (run-ok "build wasm compact no-tc"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--wasm-compact" "--wasm-no-tail-call" "--lib-dir" "lib" "--file" src "--out-obj" w-notc) "")
+    (run-ok "build wasm compact tc"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--wasm-compact" "--lib-dir" "lib" "--file" src "--out-obj" w-tc) "")
+    (run-ok "build wasm embedded"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--wasm-embedded" "--gc-size" "65536" "--lib-dir" "lib" "--file" src "--out-obj" w-emb) "")
+    (run-ok "build x64"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--lib-dir" "lib" "--file" src "--out-elf" b-x64) "")
+    (run-ok "build a64"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "aarch64-linux"
+            "--lib-dir" "lib" "--file" src "--out-elf" b-a64) "")
+    (let* ((out-notc100 (run-ok "wasm compact no-tc 100 seeds" (append (list node js w-notc "64") s100) ""))
+           (out-x64-100 (run-ok "x64 100 seeds" (list b-x64) (make-stdin "64" s100)))
+           (out-notc10 (run-ok "wasm compact no-tc 10x512" (append (list node js w-notc "512") s10) ""))
+           (out-tc10 (run-ok "wasm compact tc 10x512" (append (list node js w-tc "512") s10) ""))
+           (out-x64-10 (run-ok "x64 10x512" (list b-x64) (make-stdin "512" s10)))
+           (out-notc-long (run-ok "wasm compact no-tc 932711x1000" (list node js w-notc "1000" "932711") ""))
+           (out-x64-long (run-ok "x64 932711x1000" (list b-x64) "1000\n932711\n"))
+           (out-emb5 (run-ok "wasm embedded 5x256" (append (list node js w-emb "256") s5) ""))
+           (out-x64-5 (run-ok "x64 5x256" (list b-x64) (make-stdin "256" s5)))
+           (qemu (find-qemu)))
+      (assert-eq "wasm32 compact no-tc == x64 (100/100 distinct seeds x 64 iters)" out-notc100 out-x64-100 100)
+      (assert-eq "wasm32 compact no-tc == x64 (10 seeds: 932711 + 9 BASE-crashing x 512 iters)" out-notc10 out-x64-10 10)
+      (assert-eq "wasm32 compact tc == x64 (10 seeds: 932711 + 9 BASE-crashing x 512 iters)" out-tc10 out-x64-10 10)
+      (assert-eq "wasm32 compact no-tc == x64 (seed 932711 x 1000 iters)" out-notc-long out-x64-long 1)
+      (assert-eq "wasm32 embedded 64KiB GC == x64 (5 seeds: 932711 + 4 BASE-crashing x 256 iters)" out-emb5 out-x64-5 5)
+      (if (null qemu)
+        (progn (print "[SKIP] qemu-aarch64 not found for live AArch64 parity") 0)
+        (let* ((out-a64-5 (run-ok "a64 5x64" (list qemu b-a64) (make-stdin "64" s5)))
+               (out-x64-5b (run-ok "x64 5x64" (list b-x64) (make-stdin "64" s5)))
+               (out-w-5b (run-ok "wasm compact no-tc 5x64" (append (list node js w-notc "64") s5) "")))
+          (assert-eq "aarch64 -O2 == x64 (5 seeds: 932711 + 4 BASE-crashing x 64 iters)" out-a64-5 out-x64-5b 5)
+          (assert-eq "wasm32 compact no-tc == aarch64 (5 seeds: 932711 + 4 BASE-crashing x 64 iters)" out-w-5b out-a64-5 5))))))
+
+;; Run Part 2: Sister FBIP setters (`f64`/`f32`/`i32`/`u8`/`i64`) + `cons`/`vec-make`/`i64-vec-ref` across all targets.
+(def- run-sister-gate ((dir str) (node str) (js str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((src (cat dir "/sister_stress.aln"))
+         (w-o1 (cat dir "/sister_o1.wasm"))
+         (w-o2 (cat dir "/sister_o2.wasm"))
+         (w-cmp (cat dir "/sister_cmp.wasm"))
+         (w-emb (cat dir "/sister_emb.wasm"))
+         (b-x64 (cat dir "/sister_x64"))
+         (b-a64 (cat dir "/sister_a64")))
+    (write-file src (sister-stress-src))
+    (let ((airl (run-ok "emit sister air-l -O2"
+                  (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--emit-air-l" "--file" src) "")))
+      (if (s/contains airl "rt_b_i64_vec_ref")
+        (print "[PASS] sister -O2 --emit-air-l retains rt_b_i64_vec_ref")
+        (error "[FAIL] sister -O2 --emit-air-l missing rt_b_i64_vec_ref")))
+    (run-ok "build sister wasm -O1"
+      (list "./build/alien" "-O1" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--gc-size" "65536" "--file" src "--out-obj" w-o1) "")
+    (run-ok "build sister wasm -O2"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--gc-size" "65536" "--file" src "--out-obj" w-o2) "")
+    (run-ok "build sister wasm compact"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--wasm-compact" "--wasm-no-tail-call" "--gc-size" "65536" "--file" src "--out-obj" w-cmp) "")
+    (run-ok "build sister wasm embedded"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "wasm32-wasip1"
+            "--wasm-embedded" "--gc-size" "65536" "--file" src "--out-obj" w-emb) "")
+    (run-ok "build sister x64"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--file" src "--out-elf" b-x64) "")
+    (run-ok "build sister a64"
+      (list "./build/alien" "-O2" "--caps" "io" "--strict-types" "--target" "aarch64-linux"
+            "--file" src "--out-elf" b-a64) "")
+    (let* ((dx64 (run-ok "run sister x64" (list b-x64) ""))
+           (dwo1 (run-ok "run sister wasm -O1" (list node js w-o1 "0" "0") ""))
+           (dwo2 (run-ok "run sister wasm -O2" (list node js w-o2 "0" "0") ""))
+           (dwcmp (run-ok "run sister wasm compact" (list node js w-cmp "0" "0") ""))
+           (dwemb (run-ok "run sister wasm embedded" (list node js w-emb "0" "0") ""))
+           (qemu (find-qemu)))
+      (assert-eq "sister fbip+cold-spill wasm32 -O1 == x64" dwo1 dx64 1)
+      (assert-eq "sister fbip+cold-spill wasm32 -O2 == x64" dwo2 dx64 1)
+      (assert-eq "sister fbip+cold-spill wasm32 compact == x64" dwcmp dx64 1)
+      (assert-eq "sister fbip+cold-spill wasm32 embedded == x64" dwemb dx64 1)
+      (if (null qemu)
+        (progn (print "[SKIP] qemu-aarch64 not found for sister AArch64 parity") 0)
+        (let ((da64 (run-ok "run sister a64" (list qemu b-a64) "")))
+          (assert-eq "sister fbip+cold-spill aarch64 == x64 == wasm32" da64 dx64 1))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((node (sh/sys-which "node")))
+    (if (null node)
+      (error "wasm32_fbip_gc_safepoint_test requires node")
+      (let* ((dir (run-ok "mktemp" (list "mktemp" "-d" "/tmp/alien-wasm32-fbip-gc.XXXXXX") ""))
+             (js (cat dir "/wasi_batch.cjs"))
+             (res (xa-try (lambda ()
+                            (write-file js (wasi-batch-js))
+                            (run-p0-repro-gate dir node js)
+                            (run-sister-gate dir node js)))))
+        (sh/exec-cmd (list "rm" "-rf" dir) "")
+        (if (eq (at res 0) 'ok)
+          (progn
+            (print "[PASS] wasm32_fbip_gc_safepoint_test: all 100/100 P0 seeds + sister FBIP GC parity passed")
+            0)
+          (error (str (at res 1))))))))
