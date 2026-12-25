@@ -108,25 +108,25 @@
   ;; Zero-allocation exact range comparison and fast 31-bit inline hashing
   ;; ---------------------------------------------------------------------------
 
-  ;; @opt-hot Compares s1[i..lim) against s2[j..) in 8-byte u64 strides (caller ensures lim + 8 <= len).
-  (def- range-eq-u64 ((s1 str) (i i64) (s2 str) (j i64) (lim i64)) -> bool
+  ;; @opt-hot Pure ro-fn 7-byte u56 range comparator (rt_b_bytes_u56_at preserves PWF in intern-a/b-fast!).
+  (def- range-eq-u56 ((s1 str) (i i64) (s2 str) (j i64) (lim i64)) -> bool
     (cond
       ((fx>= i lim) t)
-      ((u64= (bytes-u64-at s1 i) (bytes-u64-at s2 j)) (range-eq-u64 s1 (fx+ i 8) s2 (fx+ j 8) lim))
+      ((fx= (bytes-u56-at s1 i) (bytes-u56-at s2 j)) (range-eq-u56 s1 (fx+ i 7) s2 (fx+ j 7) lim))
       (t nil)))
 
-  ;; True when s1[p1..p1+w) equals s2[p2..p2+w) byte for byte, with zero allocations, 8B u64 strides, and full NUL safety.
+  ;; Pure ro-fn zero-allocation exact range comparator (bytes-u56-at preserves PWF in intern-a/b-fast, full NUL safety).
   (def- range-eq? ((s1 str) (p1 i64) (s2 str) (p2 i64) (w i64)) -> bool
     (cond
-      ((fx>= w 8)
-       (and (u64= (bytes-u64-at s1 p1) (bytes-u64-at s2 p2))
-            (u64= (bytes-u64-at s1 (fx- (fx+ p1 w) 8)) (bytes-u64-at s2 (fx- (fx+ p2 w) 8)))
-            (or (fx<= w 16)
-                (and (u64= (bytes-u64-at s1 (fx+ p1 8)) (bytes-u64-at s2 (fx+ p2 8)))
-                     (or (fx<= w 24)
-                         (and (u64= (bytes-u64-at s1 (fx- (fx+ p1 w) 16)) (bytes-u64-at s2 (fx- (fx+ p2 w) 16)))
-                              (or (fx<= w 32)
-                                  (range-eq-u64 s1 (fx+ p1 16) s2 (fx+ p2 16) (fx- (fx+ p1 w) 16)))))))))
+      ((fx>= w 7)
+       (and (fx= (bytes-u56-at s1 p1) (bytes-u56-at s2 p2))
+            (fx= (bytes-u56-at s1 (fx- (fx+ p1 w) 7)) (bytes-u56-at s2 (fx- (fx+ p2 w) 7)))
+            (or (fx<= w 14)
+                (and (fx= (bytes-u56-at s1 (fx+ p1 7)) (bytes-u56-at s2 (fx+ p2 7)))
+                     (or (fx<= w 21)
+                         (and (fx= (bytes-u56-at s1 (fx- (fx+ p1 w) 14)) (bytes-u56-at s2 (fx- (fx+ p2 w) 14)))
+                              (or (fx<= w 28)
+                                  (range-eq-u56 s1 (fx+ p1 14) s2 (fx+ p2 14) (fx- (fx+ p1 w) 14)))))))))
       ((fx>= w 4)
        (and (fx= (bytes-u32-at s1 p1) (bytes-u32-at s2 p2))
             (fx= (bytes-u32-at s1 (fx- (fx+ p1 w) 4)) (bytes-u32-at s2 (fx- (fx+ p2 w) 4)))))
@@ -147,18 +147,21 @@
            (v (u64->i64 (u64-shr h1 33))))
       (if (fixnump v) v 0)))
 
-  ;; Pure read-only 2x-unrolled 16-byte stride u64 hash loop for lines > 48 B (preserves PWF in intern-a/b-fast).
-  (def- hash-long-loop ((s str) (p i64) (lim i64) (h int)) -> int
+  ;; Pure read-only 2-lane ILP 16-byte stride u64 hash loop for lines > 48 B (independent diffused lanes, zero gaps!).
+  (def- hash-long-loop ((s str) (p i64) (lim i64) (h0 int) (h1 int)) -> int
     (cond
       ((fx<= (fx+ p 16) lim)
-       (hash-long-loop s (fx+ p 16) lim (mix-u64 (mix-u64 h (bytes-u64-at s p)) (bytes-u64-at s (fx+ p 8)))))
-      ((fx< p lim) (hash-long-loop s (fx+ p 8) lim (mix-u64 h (bytes-u64-at s p))))
-      (t h)))
+       (let ((q1 (u64* (u64-xor h1 (bytes-u64-at s (fx+ p 8))) 14029467366897019727)))
+         (hash-long-loop s (fx+ p 16) lim (mix-u64 h0 (bytes-u64-at s p)) (u64-xor q1 (u64-shr q1 32)))))
+      ((fx< p lim) (hash-long-loop s (fx+ p 8) lim (mix-u64 h0 (bytes-u64-at s p)) h1))
+      (t (u64-xor h0 h1))))
 
-  ;; Fast 31-bit u64 hash fallback for lines shorter than 8 B or longer than 32 B (2-lane ILP on 33..48 B).
+  ;; Fast 31-bit u64 hash fallback for lines shorter than 8 B or longer than 32 B (2-lane ILP on 33..48 B & >48 B).
   (def- hash-other ((s str) (p i64) (w i64)) -> i64
     (cond
-      ((fx> w 48) (let ((e (fx+ p w))) (fin-u64 (mix-u64 (hash-long-loop s p (fx- e 8) (fx+ w 1)) (bytes-u64-at s (fx- e 8))))))
+      ((fx> w 48)
+       (let ((e (fx+ p w)))
+         (fin-u64 (mix-u64 (hash-long-loop s p (fx- e 8) (fx+ w 1) (fx+ w 517992356483033997)) (bytes-u64-at s (fx- e 8))))))
       ((fx>= w 33)
        (let* ((e (fx+ p w))
               (a (u64+ (u64+ (u64* (u64-xor (bytes-u64-at s p) w) 11400714819323198485) (u64* (bytes-u64-at s (fx+ p 8)) 14029467366897019727)) (bytes-u64-at s (fx+ p 16))))
@@ -214,21 +217,19 @@
   ;; Longest linear-probe chain the fast interner walks before falling back to the HAMT interner.
   (def- probe-cap () -> i64 64)
 
-  ;; Probes ht for side-a line i at a[pa..pa+wa) with hash h; returns slot index (empty or matching), or -1 once
-  ;; left probes are spent (crafted colliding lines must not make interning quadratic).
-  (def- probe-a ((a str) (oa i32-vec) (pa i64) (wa i64) (h i64) (ht &i32-vec) (mask i64) (slot i64) (left i64)) -> i64
-    (let* ((off (fxshl slot 1))
-           (ref (i32-vec-ref ht off)))
+  ;; 6-GP-param zero-TLS ro-fn probe for side-a (pw = pa|(wa<<28), sl = slot|(left<<28); preserves PWF in intern-a-fast!).
+  (def- probe-a ((a str) (oa i32-vec) (ht &i32-vec) (h i64) (pw i64) (sl i64)) -> i64
+    (let* ((slot (fxand sl 268435455)) (left (fxshr sl 28)) (pa (fxand pw 268435455)) (wa (fxshr pw 28))
+           (off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
       (cond
         ((fx= ref 0) slot)
         ((and (fx= (i32-vec-ref ht (fx+ off 1)) h)
-              (let* ((pos (fx- ref 1))
-                     (p0 (i32-vec-ref oa pos))
-                     (w0 (fx- (i32-vec-ref oa (fx+ pos 1)) p0)))
+              (let* ((pos (fx- ref 1)) (p0 (i32-vec-ref oa pos)) (w0 (fx- (i32-vec-ref oa (fx+ pos 1)) p0)))
                 (and (fx= w0 wa) (range-eq? a p0 a pa wa))))
          slot)
         ((fx<= left 0) -1)
-        (t (probe-a a oa pa wa h ht mask (fxand (fx+ slot 1) mask) (fx- left 1))))))
+        (t (let ((mask (fx- (fxshr (i32-vec-len ht) 1) 1)))
+             (probe-a a oa ht h pw (fxor (fxand (fx+ slot 1) mask) (fxshl (fx- left 1) 28))))))))
 
   ;; True when table entry ref (>0 in a, <0 in b) matches b[pb..pb+wb) byte for byte.
   (def- ref-matches-b? ((a str) (oa i32-vec) (b str) (ob &i32-vec) (ref i64) (pb i64) (wb i64)) -> bool
@@ -302,7 +303,7 @@
                      (and (fx= (fx- (i32-vec-ref oa (fx+ pos 1)) p0) wa) (range-eq? a p0 a pa wa))))
               (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- r0 1))) ht a oa na (fx+ i 1) ea next sb))
              (t
-              (let ((slot (probe-a a oa pa wa h ht mask (fxand (fx+ s0 1) mask) (fx- (probe-cap) 1))))
+              (let ((slot (probe-a a oa ht h (fxor pa (fxshl wa 28)) (fxor (fxand (fx+ s0 1) mask) (fxshl (fx- (probe-cap) 1) 28)))))
                 (if (fx< slot 0)
                   (i32-vec-set ids 0 -1)
                   (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
@@ -465,59 +466,39 @@
     (cond
       ((fx> acc cap) acc)
       ((fx>= k e) (fx+ acc (span-bytes oa na anl p0 e0)))
-      (t
-       (let* ((b4 (fxshl k 2))
-              (x0 (i32-vec-ref chs b4))
-              (x1 (i32-vec-ref chs (fx+ b4 1)))
-              (y0 (i32-vec-ref chs (fx+ b4 2)))
-              (y1 (i32-vec-ref chs (fx+ b4 3)))
-              (n1 (fx+ acc (span-bytes oa na anl p0 x0)))
-              (n2 (fx+ n1 (span-bytes oa na anl x0 x1)))
-              (n3 (fx+ n2 (span-bytes ob nb bnl y0 y1))))
-         (body-bytes oa na anl ob nb bnl chs (fx+ k 1) e x1 e0 n3 cap)))))
+      (t (let* ((b4 (fxshl k 2)) (x0 (i32-vec-ref chs b4)) (x1 (i32-vec-ref chs (fx+ b4 1)))
+                (y0 (i32-vec-ref chs (fx+ b4 2))) (y1 (i32-vec-ref chs (fx+ b4 3)))
+                (n1 (fx+ acc (span-bytes oa na anl p0 x0)))
+                (n2 (fx+ n1 (span-bytes oa na anl x0 x1)))
+                (n3 (fx+ n2 (span-bytes ob nb bnl y0 y1))))
+           (body-bytes oa na anl ob nb bnl chs (fx+ k 1) e x1 e0 n3 cap)))))
 
   ;; Exact rendered byte size of all hunk groups [g..nch), clamped past cap.
   (def- groups-bytes ((oa i32-vec) (na i64) (anl bool) (ob i32-vec) (nb i64) (bnl bool)
                       (chs i32-vec) (g i64) (nch i64) (ctx i64) (gap i64) (acc i64) (cap i64)) -> i64
-    (if (or (fx>= g nch) (fx> acc cap))
-      acc
-      (let* ((e (group-end chs (fx+ g 1) nch gap))
-             (fg (fxshl g 2))
-             (lg (fxshl (fx- e 1) 2))
-             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0))
-             (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
-             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na))
-             (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
-             (oc (fx- e0 s0))
-             (nc (fx- e1 s1))
-             (os (if (fx= oc 0) s0 (fx+ s0 1)))
-             (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+    (if (or (fx>= g nch) (fx> acc cap)) acc
+      (let* ((e (group-end chs (fx+ g 1) nch gap)) (fg (fxshl g 2)) (lg (fxshl (fx- e 1) 2))
+             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0)) (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
+             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na)) (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
+             (oc (fx- e0 s0)) (nc (fx- e1 s1)) (os (if (fx= oc 0) s0 (fx+ s0 1))) (ns (if (fx= nc 0) s1 (fx+ s1 1)))
              (n0 (fx+ acc (fx+ 10 (fx+ (range-len os oc) (range-len ns nc)))))
              (n1 (body-bytes oa na anl ob nb bnl chs g e s0 e0 n0 cap)))
         (groups-bytes oa na anl ob nb bnl chs e nch ctx gap n1 cap))))
 
   ;; @opt-hot Appends lines [i..e) from s using offs with prefix byte pfx and optional trailing no-newline marker.
   (def- emit-span ((sb !strbuf) (s str) (offs i32-vec) (n i64) (ends-nl bool) (i i64) (e i64) (pfx i64)) -> !strbuf
-    (if (fx>= i e)
-      sb
-      (let* ((lo (i32-vec-ref offs i))
-             (hi (i32-vec-ref offs (fx+ i 1)))
+    (if (fx>= i e) sb
+      (let* ((lo (i32-vec-ref offs i)) (hi (i32-vec-ref offs (fx+ i 1)))
              ((s1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb pfx) s lo hi))
-             ((s2 !strbuf) (if (and (fx= i (fx- n 1)) (not ends-nl))
-                             (strbuf-push-str! s1 "\n\\ No newline at end of file\n")
-                             s1)))
+             ((s2 !strbuf) (if (and (fx= i (fx- n 1)) (not ends-nl)) (strbuf-push-str! s1 "\n\\ No newline at end of file\n") s1)))
         (emit-span s2 s offs n ends-nl (fx+ i 1) e pfx))))
 
   ;; Emits one hunk body for change boxes [k..e) inside [p0..e0) directly via zero-copy slices.
   (def- emit-body ((sb !strbuf) (a str) (oa i32-vec) (na i64) (anl bool) (b str) (ob i32-vec) (nb i64) (bnl bool)
                    (chs i32-vec) (k i64) (e i64) (p0 i64) (e0 i64)) -> !strbuf
-    (if (fx>= k e)
-      (emit-span sb a oa na anl p0 e0 32)
-      (let* ((b4 (fxshl k 2))
-             (x0 (i32-vec-ref chs b4))
-             (x1 (i32-vec-ref chs (fx+ b4 1)))
-             (y0 (i32-vec-ref chs (fx+ b4 2)))
-             (y1 (i32-vec-ref chs (fx+ b4 3)))
+    (if (fx>= k e) (emit-span sb a oa na anl p0 e0 32)
+      (let* ((b4 (fxshl k 2)) (x0 (i32-vec-ref chs b4)) (x1 (i32-vec-ref chs (fx+ b4 1)))
+             (y0 (i32-vec-ref chs (fx+ b4 2))) (y1 (i32-vec-ref chs (fx+ b4 3)))
              ((s1 !strbuf) (emit-span sb a oa na anl p0 x0 32))
              ((s2 !strbuf) (emit-span s1 a oa na anl x0 x1 45))
              ((s3 !strbuf) (emit-span s2 b ob nb bnl y0 y1 43)))
@@ -526,49 +507,32 @@
   ;; Emits all hunk groups [g..nch) directly into pre-sized sb.
   (def- emit-groups ((sb !strbuf) (a str) (oa i32-vec) (na i64) (anl bool) (b str) (ob i32-vec) (nb i64) (bnl bool)
                      (chs i32-vec) (g i64) (nch i64) (ctx i64) (gap i64)) -> !strbuf
-    (if (fx>= g nch)
-      sb
-      (let* ((e (group-end chs (fx+ g 1) nch gap))
-             (fg (fxshl g 2))
-             (lg (fxshl (fx- e 1) 2))
-             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0))
-             (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
-             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na))
-             (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
-             (oc (fx- e0 s0))
-             (nc (fx- e1 s1))
-             (os (if (fx= oc 0) s0 (fx+ s0 1)))
-             (ns (if (fx= nc 0) s1 (fx+ s1 1)))
-             ((s1b !strbuf) (strbuf-push-str! sb "@@ -"))
-             ((s2b !strbuf) (push-range s1b os oc))
-             ((s3b !strbuf) (strbuf-push-str! s2b " +"))
-             ((s4b !strbuf) (push-range s3b ns nc))
-             ((s5b !strbuf) (strbuf-push-str! s4b " @@\n")))
-        (emit-groups (emit-body s5b a oa na anl b ob nb bnl chs g e s0 e0)
+    (if (fx>= g nch) sb
+      (let* ((e (group-end chs (fx+ g 1) nch gap)) (fg (fxshl g 2)) (lg (fxshl (fx- e 1) 2))
+             (s0 (imax (fx- (i32-vec-ref chs fg) ctx) 0)) (s1 (imax (fx- (i32-vec-ref chs (fx+ fg 2)) ctx) 0))
+             (e0 (imin (fx+ (i32-vec-ref chs (fx+ lg 1)) ctx) na)) (e1 (imin (fx+ (i32-vec-ref chs (fx+ lg 3)) ctx) nb))
+             (oc (fx- e0 s0)) (nc (fx- e1 s1)) (os (if (fx= oc 0) s0 (fx+ s0 1))) (ns (if (fx= nc 0) s1 (fx+ s1 1)))
+             ((s1b !strbuf) (strbuf-push-str! (push-range (strbuf-push-str! sb "@@ -") os oc) " +"))
+             ((s2b !strbuf) (strbuf-push-str! (push-range s1b ns nc) " @@\n")))
+        (emit-groups (emit-body s2b a oa na anl b ob nb bnl chs g e s0 e0)
                      a oa na anl b ob nb bnl chs e nch ctx gap))))
 
   ;; Renders shifted marks m2 directly into a unified diff string using zero-copy slices of a and b.
   (def- render-fast ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64) (m2 u8-vec)
                      (ctx i64) (cap i64) (old-label str) (new-label str)) -> (res/Result str str)
-    (bind ((chs i32-vec) (nch i64))
-          (marks-to-chs m2 na nb 0 0 (i32-vec-make 256 0) 0)
-      (if (fx= nch 0)
-        (res/Ok "")
-        (let* ((c (imin (imax ctx 0) 1073741824))
-               (gap (fx+ (fxshl c 1) 1))
+    (bind ((chs i32-vec) (nch i64)) (marks-to-chs m2 na nb 0 0 (i32-vec-make 256 0) 0)
+      (if (fx= nch 0) (res/Ok "")
+        (let* ((c (imin (imax ctx 0) 1073741824)) (gap (fx+ (fxshl c 1) 1))
                (anl (and (fx> na 0) (fx= (byte a (fx- (len a) 1)) 10)))
                (bnl (and (fx> nb 0) (fx= (byte b (fx- (len b) 1)) 10)))
                (hdr (fx+ 10 (fx+ (len old-label) (len new-label))))
                (n (groups-bytes oa na anl ob nb bnl chs 0 nch c gap hdr cap)))
-          (if (fx> n cap)
-            (res/Err "diff: output exceeds max-output-bytes")
+          (if (fx> n cap) (res/Err "diff: output exceeds max-output-bytes")
             (let* (((sb0 !strbuf) (strbuf-new (fx+ n 1)))
                    ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb0 "--- ") old-label) 10))
                    ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb1 "+++ ") new-label) 10))
                    ((sb3 !strbuf) (emit-groups sb2 a oa na anl b ob nb bnl chs 0 nch c gap)))
-              (if (fx= (strbuf-len sb3) n)
-                (res/Ok (strbuf-to-str sb3))
-                (res/Err "diff: internal error"))))))))
+              (if (fx= (strbuf-len sb3) n) (res/Ok (strbuf-to-str sb3)) (res/Err "diff: internal error"))))))))
 
   ;; True when header label s contains an LF byte that would corrupt unified headers (CR stays legal, as in diff.aln).
   (def- bad-label? ((s str)) -> bool

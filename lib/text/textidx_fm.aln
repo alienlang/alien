@@ -231,7 +231,7 @@
                      (b2 (u8-vec-ref x (fx- p2 1))) (b3 (u8-vec-ref x (fx- p3 1)))
                      (s0 (i32-vec-ref lanes (fx+ b0 1))) (s1 (i32-vec-ref lanes (fx+ b1 1)))
                      (s2 (i32-vec-ref lanes (fx+ b2 1))) (s3 (i32-vec-ref lanes (fx+ b3 1))))
-                (fill-bwt-2x (put (put (put (put bwt (fx+ i 1) s0) (fx+ i 2) s1) (fx+ i 3) s2) (fx+ i 4) s3)
+                (fill-bwt-2x (u8-vec-set-u32 bwt (fx+ i 1) (fxor s0 (fxor (fxshl s1 8) (fxor (fxshl s2 16) (fxshl s3 24)))))
                   x sa lanes (fx+ i 4) primary)))
              ((fx= p0 0) (fill-bwt-2x bwt x sa lanes (fx+ i 1) (fx+ i 1)))
              (t
