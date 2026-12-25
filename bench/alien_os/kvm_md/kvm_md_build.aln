@@ -34,7 +34,7 @@
   (if (fx= n 0) (null value) (and (pairp value) (list-size-p (cdr value) (fx- n 1)))))
 
 ;; Extract sorted unique function names from parsed MIR dump entries, rejecting wrong prefixes or duplicates.
-(def- mir-names ((entries any) (prefix str) (acc (list str))) -> (list str)
+(def- mir-names ((entries any) (prefix str) (seen (!map str bool)) (acc (list str))) -> (list str)
   (cond
     ((null entries) (s/sort-strings acc))
     ((not (pairp entries)) nil)
@@ -42,8 +42,8 @@
      (let ((entry (car entries)))
        (if (and (pairp entry) (stringp (car entry)) (s/starts-with (car entry) prefix))
          (let ((name (sub (car entry) (len prefix) (len (car entry)))))
-           (if (or (equal name "") (member name acc)) nil
-             (mir-names (cdr entries) prefix (cons name acc))))
+           (if (or (equal name "") (has seen name)) nil
+             (mir-names (cdr entries) prefix (put seen name t) (cons name acc))))
          nil)))))
 
 ;; Parse a single MIR dump file and return its sorted function names, or nil on malformed structure.
@@ -55,7 +55,7 @@
       (if (and (eq (at parsed 0) 'ok) (pairp form) (null (cdr forms))
                (if x64 (eq (car form) 'xa-air-mir-dump) (member (car form) '(xa-air-a64-mir-dump xa-air-a64-mir-dump-v2)))
                (list-size-p form 5))
-        (mir-names (nth 4 form) (if x64 "xfn_" "") nil)
+        (mir-names (nth 4 form) (if x64 "xfn_" "") (make-map) nil)
         nil))))
 
 ;; Collect trimmed lines starting with prefix and strip the prefix from each hit.
@@ -289,13 +289,24 @@
 (def- all-strings-p (xs) -> bool
   (if (null xs) t (and (pairp xs) (stringp (car xs)) (all-strings-p (cdr xs)))))
 
-;; Collect the distinct (msg ...) texts of form x in reverse order of appearance.
+;; Collect the (msg ...) texts of form x, repeats included, in reverse order of appearance.
 (def- msg-texts (x (acc (list str))) -> (list str)
   (let ((text (msg-text x)))
     (cond
-      (text (if (member text acc) acc (cons text acc)))
+      (text (cons text acc))
       ((pairp x) (msg-texts (cdr x) (msg-texts (car x) acc)))
       (t acc))))
+
+;; Keep the first appearance of each text, in order.
+(def- distinct-texts ((texts (list str)) (seen (!map str bool)) (acc (list str))) -> (list str)
+  (cond
+    ((null texts) (reverse acc))
+    ((has seen (car texts)) (distinct-texts (cdr texts) seen acc))
+    (t (distinct-texts (cdr texts) (put seen (car texts) t) (cons (car texts) acc)))))
+
+;; The texts of K3_TEXT: each distinct (msg ...) text of the host modules once, in order of first appearance.
+(def- host-texts ((forms list)) -> (list str)
+  (distinct-texts (reverse (msg-texts forms nil)) (make-map) nil))
 
 ;; Assign each text its id: offset in the joined table << 12 | length.
 (def- msg-ids ((texts (list str)) (off i64) (acc map)) -> map
@@ -366,7 +377,7 @@
 ;; Expand and join the host modules, compile them, and verify the emitted MIR and object once more on their own.
 (def- host-object ((work str) (src str) (verifier str) (embed bool)) -> bool (!fs-ro !fs !exec !io)
   (let* ((forms (host-forms src (host-modules)))
-         (texts (reverse (msg-texts forms nil)))
+         (texts (host-texts forms))
          (flags (list "--target" "x86-64-linux" "--allow-syscall" "--allow-static-mut")))
     (write-file (cat work "/kvm_md_host.aln")
       (cat "(const-bytes K3_TEXT " (quoted (bytes-concat texts)) ")\n"
