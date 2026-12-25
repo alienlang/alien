@@ -1,6 +1,6 @@
 ;;; lib/deflate_inf.aln -- Pure-Alien 0-BCE adaptive 10/12-bit fused match+distance DEFLATE inflate kernel (RFC 1951)
 ;;; 100% pure (--caps none --strict-types), strictly self-tail-recursive (O(1) stack on Wasm32).
-;;; Uses one fixed-size (&i32-vec 7168) table (zero tab.len checks in hot loops) with 3 adaptive RFC 1951 regimes:
+;;; Uses one fixed-size (&i32-vec 8192) table (zero tab.len checks in hot loops) with 3 adaptive RFC 1951 regimes:
 ;;;   mode 0 (general):    12-bit primary [0..4096), 2x-unrolled branchless unified literal+match (1x 32B ymm, ln<=min(31,dist))
 ;;;   mode 1 (long-match): 10-bit primary [0..1024), 0-and shrx w>>e td<=22 loop with direct 64B zmm (144B/192B/256B) copies
 ;;;   mode 2 (short-dist): 10-bit primary [0..1024), 4x-faster table build + zero-spill lit-burst + 4B/8B short-dist match
@@ -66,21 +66,18 @@
       (let ((cd (fxshl (fx+ code (if (fx= l 1) 0 (i32-vec-ref c (fx- l 1)))) 1)))
         (hc-next! c (i32-vec-set tab (fx+ 7136 l) cd) (fx+ l 1) cd))))
 
-  ;; Fill a strided Huffman code with one signed entry, stopping before the scratch area.
+  ;; Fill a strided Huffman code with one signed entry, stopping before the scratch area. Masks are no-ops
+  ;; (k < lim <= 7136, 1 <= step <= 8192) and drop bounds checks on a burst's strided stores (8192 entries).
   (def- fill-i32! ((tab !i32-vec) (k i64) (step i64) (lim i64) (e i64)) -> !i32-vec
-    (let* ((s2 (fxshl step 1)) (s3 (fx+ step s2)) (s4 (fxshl step 2)) (s7 (fx+ s4 s3)))
+    (let* ((s2 (fxshl step 1)) (s3 (fx+ step s2)))
       (cond
-        ((or (fx< (i32-vec-len tab) 7168) (fx< k 0) (fx>= k lim) (fx> lim 7136)) tab)
+        ((or (fx< (i32-vec-len tab) 8192) (fx< k 0) (fx>= k lim) (fx> lim 7136)) tab)
         ((or (fx< e -2147483648) (fx> e 2147483647)) (error "deflate_inf: invalid table entry"))
-        ((and (fx> step 0) (fx< (fx+ k s7) lim))
-         (let* (((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab k e) (fx+ k step) e) (fx+ k s2) e) (fx+ k s3) e))
-                (k4 (fx+ k s4))
-                ((t2 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set t1 k4 e) (fx+ k4 step) e) (fx+ k4 s2) e) (fx+ k4 s3) e)))
-           (fill-i32! t2 (fx+ k (fxshl step 3)) step lim e)))
-        ((and (fx> step 0) (fx< (fx+ k s3) lim))
-         (let (((t1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab k e) (fx+ k step) e) (fx+ k s2) e) (fx+ k s3) e)))
-           (fill-i32! t1 (fx+ k s4) step lim e)))
-        (t (fill-i32! (i32-vec-set tab k e) (fx+ k step) step lim e)))))
+        ((fx< (fx+ k s3) lim)
+         (fill-i32! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set tab k e) (fxand (fx+ k step) 8191) e)
+                                              (fxand (fx+ k s2) 8191) e) (fxand (fx+ k s3) 8191) e)
+                    (fxand (fx+ k (fxshl step 2)) 16383) step lim e))
+        (t (fill-i32! (i32-vec-set tab k e) (fxand (fx+ k step) 16383) step lim e)))))
 
   ;; Extend a periodic prefix forward in eight-entry groups. Both table sizes and periods are multiples of 64.
   (def- copy-i32! ((tab !i32-vec) (dst i64) (src i64) (cnt i64)) -> !i32-vec
@@ -349,7 +346,7 @@
            (has-long-d (fx> maxl-d 10))
            (has-hi-d (fx> maxl-d 8))
            (dsz (dt-sz cd))
-           ((t0 !i32-vec) (if (fx< (i32-vec-len tab) 7168) (i32-vec-make 7168 0) tab))
+           ((t0 !i32-vec) (if (fx< (i32-vec-len tab) 8192) (i32-vec-make 8192 0) tab))
            ((u0 !i32-vec) (if (or (not (fx= cd-left 0)) has-long-d (fx= maxl-d 0))
                             (fill-i32! t0 5120 1 (fx+ 5120 dsz) 0) t0))
            ((u0a !i32-vec) (rec-dist! lens nlen 0 (imin ndist 30)

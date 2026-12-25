@@ -3082,7 +3082,7 @@
          (m0-lens (u8-vec-fill (u8-vec-fill (u8-vec-make 320 0) 0 256 8) 256 32 5))
          (m0-cl (i32-vec-set (i32-vec-make 16 0) 8 256))
          (m0-cd (i32-vec-set (i32-vec-make 16 0) 5 32))
-         ((m0-tab !i32-vec) (dinf/fused-build-tab! m0-lens 256 32 m0-cl m0-cd 0 0 (i32-vec-make 7168 0)))
+         ((m0-tab !i32-vec) (dinf/fused-build-tab! m0-lens 256 32 m0-cl m0-cd 0 0 (i32-vec-make 8192 0)))
          (ok-m0-sel (fx= (fxand (fxshr (i32-vec-ref m0-tab 7133) 2) 3) 0))
          (mixed (mk-short-dist-buf 0 4096 42 (strbuf-new 32768)))
          (c-mix-r (z/deflate-compress-level mixed 6))
@@ -3237,6 +3237,20 @@
         (ml-sweep-m base (fx+ m 1) mx)
         nil))))
 
+;; Checks dh/match-len-258 against ml-ref for every start k in ks (k <= 194, b + 258 <= len(s)).
+(def- ml-check-258 ((s str) (b i64) (ks (list i64))) -> bool
+  (or (null ks)
+      (and (fx= (dh/match-len-258 s 0 b (car ks)) (ml-ref s 0 b (car ks) 258)) (ml-check-258 s b (cdr ks)))))
+
+;; Sweeps mismatch offset m in 0..258 across the 64-byte windows, their partial last step, and the exact end of s.
+(def- ml-sweep-258 ((base str) (m i64)) -> bool
+  (or (fx> m 258)
+      (let ((s (if (fx< m 258) (cat base (cat (sub base 0 m) (cat "Z" (sub base (fx+ m 1) 258)))) (cat base base))))
+        (and (ml-check-ks s 0 258 258 (list 0 1 8 12 36 52 64 129 193 194 195 250 258))
+             (ml-check-ks s 0 258 200 (list 0 8 135 136 137 199))
+             (ml-check-258 s 258 (list 0 8 32 48 63 64 65 130 194))
+             (ml-sweep-258 base (fx+ m 1))))))
+
 ;; Sweeps every cap mx in 0..80 on identical strings across short, word-boundary, and k>=mx offsets.
 (def- ml-sweep-mx ((s str) (b i64) (mx i64)) -> bool
   (cond
@@ -3262,7 +3276,21 @@
     ((ml-eof-case (car ws)) (ml-sweep-eof (cdr ws)))
     (t nil)))
 
-;; Regression checks for dh/match-len 8B fast path + 4-param 32B/8B/1B match-len-rem scanner.
+;; True when 64-byte windows differing only by byte x vs y at offset m match exactly m bytes, in both orders.
+(def- ml-msb-64? ((m i64) (x i64) (y i64)) -> bool
+  (let* ((z (rep (bytes-byte 0) 64))
+         (a (cat (sub z 0 m) (bytes-byte x) (sub z (fx+ m 1) 64)))
+         (b (cat (sub z 0 m) (bytes-byte y) (sub z (fx+ m 1) 64))))
+    (and (fx= (dh/match-len (cat a b) 0 64 0 64) m) (fx= (dh/match-len (cat b a) 0 64 0 64) m))))
+
+;; Checks dh/match-len on period-d overlaps: the full 258 cap, then a mismatch at byte 200 (length 200 - d).
+(def- ml-overlap? ((d i64)) -> bool
+  (let* ((per (rep (sub "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" 0 d) 200))
+         (cut (cat (sub per 0 200) "!" (sub per 0 200))))
+    (and (fx= (dh/match-len (sub per 0 400) 0 d 0 258) 258)
+         (fx= (dh/match-len cut 0 d 0 258) (fx- 200 d)))))
+
+;; Regression checks for dh/match-len 64-byte window scanner and bytewise tail.
 (def- t-match-len-regress ((tl Tally)) -> Tally
   (let* ((base (rep "abcdefgh01234567" 6))
          (dup (cat base base))
@@ -3288,7 +3316,10 @@
                      (fx= (dh/match-len hi-s 0 16 8 16) 15)
                      (fx= (dh/match-len hi-s 16 0 8 16) 15)
                      (fx= (dh/match-len hi-s2 0 24 0 24) 15)
-                     (fx= (dh/match-len hi-s2 24 0 0 24) 15)))
+                     (fx= (dh/match-len hi-s2 24 0 0 24) 15)
+                     (ml-msb-64? 7 0 128) (ml-msb-64? 7 127 255)
+                     (ml-msb-64? 15 0 128) (ml-msb-64? 15 127 255)
+                     (ml-msb-64? 63 0 128) (ml-msb-64? 63 127 255)))
          (ok-kwrap (and (fx= (dh/match-len s40 0 33 1152921504606846943 1) 1)
                         (fx= (dh/match-len s40 0 32 1152921504606846936 4) 4)
                         (fx= (dh/match-len s40 0 10 1152921504606846970 20) 20)))
@@ -3304,10 +3335,13 @@
       (check "match-len mismatch sweep 0..80 (mx=39/40/41)" (and ok-m39 ok-m40 ok-m41))
       (check "match-len mismatch sweep 0..80 (mx=7/8)" (and ok-m7 ok-m8))
       (check "match-len cap sweep mx=0..80 + k>=mx" ok-mx)
+      (check "match-len 64-byte window sweep 0..258" (ml-sweep-258 (sub (rep "abcdefgh01234567xyz" 14) 0 258) 0))
       (check "match-len exact EOF & reversed a>b sweep" ok-eof)
       (check "match-len high-bit MSB mismatch both orders" ok-hi)
       (check "match-len large k>=mx fixnum wrap guard" ok-kwrap)
-      (check "match-len overlapping RLE up to 258..298B" ok-ov))))
+      (check "match-len overlapping RLE up to 258..298B" ok-ov)
+      (check "match-len overlap distances 2/7/8/63/64"
+             (and (ml-overlap? 2) (ml-overlap? 7) (ml-overlap? 8) (ml-overlap? 63) (ml-overlap? 64))))))
 
 ;; Wave-5 inflate regressions: Mode-0 0-and-tot ln=59..66/193..258 & dist=1/4/8/16 inline overlaps,
 ;; Mode-1 3x64B zmm dist=64 & ln=193..258, Mode-2 fill-lit10! & w5f-overlapped-e5 bursts.
@@ -3750,6 +3784,7 @@
   (let* (((l3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 259 0) 256 1) 65 13) 257 1) 258 1))
          ((cl3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make 16 0) 1 1) 13 1))
          ((cd !i32-vec) (i32-vec-set (i32-vec-make 16 0) 1 2))
+         ;; Deliberately undersized (7168 < 8192) so fused-build-tab! takes its reallocation path.
          ((tab !i32-vec) (dinf/fused-build-tab! l3 257 2 cl3 cd 100 0 (i32-vec-make 7168 0)))
          (src (cat (bytes-byte 1) (bytes-byte 16) (bytes-byte 0) (bytes-byte 0)))
          ((out !u8-vec) (u8-vec-make 512 0))
