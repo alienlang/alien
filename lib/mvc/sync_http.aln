@@ -1,0 +1,395 @@
+;;; Pure HTTP delta sync. Authenticate and authorize the actor/device before dispatch:
+;;; wire IDs are not credentials. Scope state, seen IDs and ascending deltas to that
+;;; principal, and persist state, seen IDs, sequence and new deltas together.
+
+(module mvc.sync_http
+  (import result :as res)
+  (import json :as json)
+  (import macros :only (let-result))
+  (import mvc.sync :as msync)
+  (import web.types :as wt)
+  (export
+    SYNC-HTTP-MAX-BATCH SYNC-HTTP-MAX-BODY-BYTES
+    SYNC-HTTP-DEFAULT-PULL-LIMIT SYNC-HTTP-MAX-PULL-LIMIT SYNC-HTTP-MAX-PULL-BYTES
+    SyncHttpErr SyncHttpBadRequest SyncHttpTooLarge SyncHttpUnprocessable
+    sync-http-err-status sync-http-err-msg
+    SyncPushOp make-syncpushop syncpushop-p syncpushop-op-id syncpushop-kind
+    syncpushop-target syncpushop-value syncpushop-payload
+    SyncPushReq make-syncpushreq syncpushreq-p syncpushreq-device-id
+    syncpushreq-actor-id syncpushreq-ops
+    SyncPushRejected make-syncpushrejected syncpushrejected-p
+    syncpushrejected-op-id syncpushrejected-reason
+    SyncPullDelta make-syncpulldelta syncpulldelta-p syncpulldelta-seq
+    syncpulldelta-op-id syncpulldelta-kind syncpulldelta-target
+    syncpulldelta-value syncpulldelta-payload
+    SyncPushOutcome make-syncpushoutcome syncpushoutcome-p syncpushoutcome-state
+    syncpushoutcome-seen-ops syncpushoutcome-server-seq syncpushoutcome-acked
+    syncpushoutcome-replayed syncpushoutcome-rejected syncpushoutcome-deltas
+    SyncPullQuery make-syncpullquery syncpullquery-p
+    syncpullquery-actor-id syncpullquery-since-seq syncpullquery-limit
+    SyncPullPage make-syncpullpage syncpullpage-p syncpullpage-server-seq
+    syncpullpage-deltas syncpullpage-has-more syncpullpage-next-seq
+    sync-http-parse-push sync-http-exec-push sync-http-exec-push-atomic
+    sync-http-parse-pull-query sync-http-slice-deltas
+    sync-http-push-resp-json sync-http-pull-resp-json sync-http-err-json
+    sync-http-handle-push sync-http-handle-pull)
+
+  ;; Maximum operations permitted in one POST /sync/push batch.
+  (def SYNC-HTTP-MAX-BATCH () -> i64 64)
+  ;; Hard byte ceiling on a single POST /sync/push JSON request body (256 KiB).
+  (def SYNC-HTTP-MAX-BODY-BYTES () -> i64 262144)
+  ;; Default maximum deltas returned per GET /sync/pull page.
+  (def SYNC-HTTP-DEFAULT-PULL-LIMIT () -> i64 100)
+  ;; Hard maximum deltas returned per GET /sync/pull page.
+  (def SYNC-HTTP-MAX-PULL-LIMIT () -> i64 500)
+  ;; Leave 16 KiB for HTTP framing under the default 256 KiB wire ceiling.
+  (def SYNC-HTTP-MAX-PULL-BYTES () -> i64 245760)
+
+  ;; Typed HTTP validation errors mapped cleanly to RFC 9110 status codes.
+  (data SyncHttpErr
+    (SyncHttpBadRequest (msg str))
+    (SyncHttpTooLarge (msg str))
+    (SyncHttpUnprocessable (msg str)))
+
+  ;; Map SyncHttpErr to its HTTP status code (400, 413, or 422).
+  (def sync-http-err-status ((e SyncHttpErr)) -> i64
+    (match e
+      ((SyncHttpBadRequest _) 400)
+      ((SyncHttpTooLarge _) 413)
+      ((SyncHttpUnprocessable _) 422)))
+
+  ;; Extract concise error text from a SyncHttpErr.
+  (def sync-http-err-msg ((e SyncHttpErr)) -> str
+    (match e
+      ((SyncHttpBadRequest m) m)
+      ((SyncHttpTooLarge m) m)
+      ((SyncHttpUnprocessable m) m)))
+
+  ;; One decoded operation inside a POST /sync/push batch.
+  (struct SyncPushOp (op-id str) (kind str) (target str) (value i64) (payload str))
+
+  ;; Validated POST /sync/push request envelope.
+  (struct SyncPushReq (device-id str) (actor-id i64) (ops (list SyncPushOp)))
+
+  ;; One rejected operation with its op_id and rejection reason.
+  (struct SyncPushRejected (op-id str) (reason str))
+
+  ;; Authoritative server-sequenced delta returned by GET /sync/pull.
+  (struct SyncPullDelta (seq i64) (op-id str) (kind str) (target str) (value i64) (payload str))
+
+  ;; Result of executing an idempotent batch push against state s.
+  (struct (SyncPushOutcome s)
+    (state s) (seen-ops (map str str)) (server-seq i64)
+    (acked (list str)) (replayed (list str)) (rejected (list SyncPushRejected)) (deltas (list SyncPullDelta)))
+
+  ;; Validated GET /sync/pull query parameters.
+  (struct SyncPullQuery (actor-id i64) (since-seq i64) (limit i64))
+
+  ;; Paginated delta response slice for GET /sync/pull.
+  (struct SyncPullPage (server-seq i64) (deltas (list SyncPullDelta)) (has-more bool) (next-seq i64))
+
+  ;; Validate printable ASCII device identifier (1..64 bytes, no control bytes).
+  (def- device-id-ok-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      t
+      (let ((b (byte s i)))
+        (if (or (fx< b 33) (fx> b 126)) nil (device-id-ok-loop s (fx+ i 1) n)))))
+
+  ;; Return true iff device-id is 1..64 visible ASCII bytes.
+  (def- valid-device-id? ((s str)) -> bool
+    (let ((n (len s))) (and (fx>= n 1) (fx<= n 64) (device-id-ok-loop s 0 n))))
+
+  ;; Decode and validate one JSON object element from the ops array.
+  (def- (parse-push-op v) ((obj v)) -> (res/Result SyncPushOp SyncHttpErr)
+    (if (not (mapp obj))
+      (res/Err (SyncHttpBadRequest "sync_http: each op must be a JSON object"))
+      (let ((oid (json/get-str obj "op_id" ""))
+            (kind (json/get-str obj "kind" ""))
+            (tgt (json/get-str obj "target" ""))
+            (val (json/get-int obj "value" 0))
+            (pay (json/get-str obj "payload" "")))
+        (cond
+          ((not (msync/sync-idem-key-valid-p oid))
+           (res/Err (SyncHttpUnprocessable "sync_http: invalid op_id (must match [A-Za-z0-9._-]{8,64})")))
+          ((or (fx= (len kind) 0) (fx> (len kind) 32))
+           (res/Err (SyncHttpUnprocessable "sync_http: op kind must be 1..32 bytes")))
+          ((or (and (has obj "target") (not (stringp (get obj "target"))))
+               (and (has obj "payload") (not (stringp (get obj "payload")))))
+           (res/Err (SyncHttpUnprocessable "sync_http: target and payload must be strings")))
+          ((and (has obj "value") (not (and (fixnump (get obj "value"))
+                                            (fx>= val -1152921504606846976) (fx<= val 1152921504606846975))))
+           (res/Err (SyncHttpUnprocessable "sync_http: value must be a signed 61-bit integer")))
+          ((fx> (len tgt) 128)
+           (res/Err (SyncHttpUnprocessable "sync_http: op target exceeds 128 bytes")))
+          ((fx> (len pay) (msync/SYNC-MAX-PAYLOAD-BYTES))
+           (res/Err (SyncHttpTooLarge "sync_http: op payload exceeds 64 KiB ceiling")))
+          ;; Even one heavily escaped delta must fit, including worst-case escaped metadata.
+          ((fx< (json/json-escaped-slice-rem pay 0 (len pay) (fx- (SYNC-HTTP-MAX-PULL-BYTES) 2048)) 0)
+           (res/Err (SyncHttpTooLarge "sync_http: escaped payload cannot fit a pull page")))
+          (t (res/Ok (make-syncpushop oid kind tgt val pay)))))))
+
+  ;; Finish the request directly once every operation has validated, preserving request order.
+  (def- (parse-ops-loop v) ((arr (vec v)) (i i64) (dev str) (aid i64) (acc (list SyncPushOp)))
+      -> (res/Result SyncPushReq SyncHttpErr)
+    (if (fx>= i (len arr))
+      (res/Ok (make-syncpushreq dev aid (reverse acc)))
+      (match (parse-push-op (at arr i))
+        ((res/Err e) (res/Err e))
+        ((res/Ok op) (parse-ops-loop arr (fx+ i 1) dev aid (cons op acc))))))
+
+  ;; Validate the envelope before decoding any operations. The JSON root must be an object.
+  (def- (parse-envelope v) ((obj (map str v))) -> (res/Result SyncPushReq SyncHttpErr)
+    (let ((dev (json/get-str obj "device_id" "")) (aid (json/get-int obj "actor_id" -1)))
+      (cond
+        ((not (valid-device-id? dev))
+         (res/Err (SyncHttpUnprocessable "sync_http: invalid or missing device_id")))
+        ((or (not (fixnump (get obj "actor_id"))) (fx< aid 0) (fx> aid (msync/SYNC-MAX-SEQ)))
+         (res/Err (SyncHttpUnprocessable "sync_http: invalid actor_id")))
+        ((not (has obj "ops")) (res/Err (SyncHttpBadRequest "sync_http: missing ops array")))
+        (t
+         (let ((arr (get obj "ops")))
+           (cond
+             ((not (vecp arr)) (res/Err (SyncHttpBadRequest "sync_http: ops must be a JSON array")))
+             ((fx> (len arr) (SYNC-HTTP-MAX-BATCH)) (res/Err (SyncHttpTooLarge "sync_http: batch exceeds 64 ops")))
+             (t (parse-ops-loop arr 0 dev aid nil))))))))
+
+  ;; Strictly parse and validate a POST /sync/push JSON request body.
+  (def sync-http-parse-push ((raw-body str)) -> (res/Result SyncPushReq SyncHttpErr)
+    (cond
+      ((fx> (len raw-body) (SYNC-HTTP-MAX-BODY-BYTES))
+       (res/Err (SyncHttpTooLarge "sync_http: push body exceeds 256 KiB")))
+      ((fx< (len raw-body) 2)
+       (res/Err (SyncHttpBadRequest "sync_http: empty push body")))
+      ((not (msync/sync-no-escaped-nul-p raw-body))
+       (res/Err (SyncHttpBadRequest "sync_http: invalid UTF-8 or NUL in body")))
+      ((not (msync/sync-json-depth-ok-p raw-body (msync/SYNC-MAX-JSON-DEPTH)))
+       (res/Err (SyncHttpBadRequest "sync_http: JSON depth exceeds 16 or unbalanced")))
+      (t
+       (let ((pr (json/parse-unique raw-body)))
+         (cond
+           ((not (car pr))
+            (res/Err (SyncHttpBadRequest "sync_http: malformed JSON body")))
+           ((not (mapp (cdr pr)))
+            (res/Err (SyncHttpBadRequest "sync_http: body must be a JSON object")))
+           (t (parse-envelope (cdr pr))))))))
+
+  ;; Lengths delimit arbitrary strings; the decimal value ends at ':' and payload consumes the rest.
+  (def- fingerprint ((op SyncPushOp)) -> str
+    (let ((k (syncpushop-kind op)) (target (syncpushop-target op)))
+      (cat (str (len k)) ":" k (str (len target)) ":" target (str (syncpushop-value op)) ":" (syncpushop-payload op))))
+
+  ;; Step through ops sequentially, deduplicating against both prior and newly accepted operations.
+  (def- (exec-push-loop s) ((ops (list SyncPushOp)) (st s) (seen (map str str)) (seq i64)
+                            (apply-fn (fn (s SyncPushOp i64) (res/Result s str)))
+                            (acked (list str)) (replayed (list str))
+                            (rejected (list SyncPushRejected)) (deltas (list SyncPullDelta))) -> (SyncPushOutcome s)
+    (if (null ops)
+      (make-syncpushoutcome st seen seq (reverse acked) (reverse replayed) (reverse rejected) (reverse deltas))
+      (let* ((op (car ops))
+             (oid (syncpushop-op-id op)) (fp (fingerprint op)) (prior (get seen oid)))
+        (cond
+          ((and prior (not (equal prior fp)))
+           (exec-push-loop (cdr ops) st seen seq apply-fn acked replayed
+                           (cons (make-syncpushrejected oid "op_id content conflict") rejected) deltas))
+          (prior
+           (exec-push-loop (cdr ops) st seen seq apply-fn acked (cons oid replayed) rejected deltas))
+          ((fx>= seq (msync/SYNC-MAX-SEQ))
+           (exec-push-loop (cdr ops) st seen seq apply-fn acked replayed
+                           (cons (make-syncpushrejected oid "server_seq ceiling reached") rejected) deltas))
+          (t
+           (let ((nxt-seq (fx+ seq 1)))
+             (match (apply-fn st op nxt-seq)
+               ((res/Err reason)
+                (exec-push-loop (cdr ops) st seen seq apply-fn acked replayed
+                                (cons (make-syncpushrejected oid reason) rejected) deltas))
+               ((res/Ok st1)
+                (let ((d (make-syncpulldelta nxt-seq oid (syncpushop-kind op)
+                                             (syncpushop-target op) (syncpushop-value op)
+                                             (syncpushop-payload op))))
+                  (exec-push-loop (cdr ops) st1 (put seen oid fp) nxt-seq apply-fn
+                                  (cons oid acked) replayed rejected (cons d deltas)))))))))))
+
+  ;; Execute an idempotent batch push: unseen valid ops apply once and advance server_seq;
+  ;; exact retries replay, while conflicting reuse rejects without overwriting the original.
+  (def (sync-http-exec-push s) ((req SyncPushReq) (st s) (seen (map str str)) (server-seq i64)
+                                (apply-fn (fn (s SyncPushOp i64) (res/Result s str))))
+      -> (SyncPushOutcome s)
+    (exec-push-loop (syncpushreq-ops req) st seen server-seq apply-fn nil nil nil nil))
+
+  ;; Discard the proposed outcome on any rejection. The reducer must be pure and state immutable.
+  (def (sync-http-exec-push-atomic s) ((req SyncPushReq) (st s) (seen (map str str)) (server-seq i64)
+                                       (apply-fn (fn (s SyncPushOp i64) (res/Result s str))))
+      -> (res/Result (SyncPushOutcome s) SyncHttpErr)
+    (let ((out (sync-http-exec-push req st seen server-seq apply-fn)))
+      (if (null (syncpushoutcome-rejected out))
+        (res/Ok out)
+        (let ((first-rej (car (syncpushoutcome-rejected out))))
+          (res/Err (SyncHttpUnprocessable
+                     (cat "sync_http: atomic batch rejected at op " (syncpushrejected-op-id first-rej)
+                          ": " (syncpushrejected-reason first-rej))))))))
+
+  ;; Parse a non-negative integer from s[i..n), or -1 on invalid digit/overflow.
+  (def- parse-nonneg-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57))
+          -1
+          (let ((d (fx- b 48)))
+            (if (fx> acc (fx/ (fx- (msync/SYNC-MAX-SEQ) d) 10))
+              -1
+              (parse-nonneg-loop s (fx+ i 1) n (fx+ (fx* acc 10) d))))))))
+
+  ;; Parse non-empty non-negative decimal integer string, or -1 if invalid.
+  (def- parse-nonneg ((s str)) -> i64
+    (if (fx= (len s) 0) -1 (parse-nonneg-loop s 0 (len s) 0)))
+
+  ;; Negative sentinels distinguish absent fields from explicit zeroes until the entire query is checked.
+  (def- pull-query-loop ((q str) (pos i64) (n i64) (aid i64) (sseq i64) (lim i64))
+      -> (res/Result SyncPullQuery SyncHttpErr)
+    (if (fx>= pos n)
+      (res/Ok (make-syncpullquery (if (fx< aid 0) 0 aid) (if (fx< sseq 0) 0 sseq)
+                                  (if (fx< lim 0) (SYNC-HTTP-DEFAULT-PULL-LIMIT) lim)))
+      (let* ((amp (bytes-find-byte q pos 38))
+             (end (if (fx< amp 0) n amp))
+             (part (sub q pos end))
+             (eqp (bytes-find-byte part 0 61))
+             (nxt (fx+ end 1))
+             (k (if (fx< eqp 0) part (sub part 0 eqp)))
+             (pv (if (fx< eqp 0) -1 (parse-nonneg (sub part (fx+ eqp 1) (len part))))))
+        (cond
+          ((equal k "actor_id")
+           (if (or (fx>= aid 0) (fx< pv 0)) (res/Err (SyncHttpBadRequest "sync_http: invalid or duplicate actor_id"))
+             (pull-query-loop q nxt n pv sseq lim)))
+          ((equal k "since_seq")
+           (if (or (fx>= sseq 0) (fx< pv 0)) (res/Err (SyncHttpBadRequest "sync_http: invalid or duplicate since_seq"))
+             (pull-query-loop q nxt n aid pv lim)))
+          ((equal k "limit")
+           (if (or (fx>= lim 0) (fx< pv 1) (fx> pv (SYNC-HTTP-MAX-PULL-LIMIT)))
+             (res/Err (SyncHttpBadRequest "sync_http: invalid or duplicate limit"))
+             (pull-query-loop q nxt n aid sseq pv)))
+          (t (pull-query-loop q nxt n aid sseq lim))))))
+
+  ;; Parse raw query string for GET /sync/pull (?actor_id=1&since_seq=0&limit=100).
+  (def sync-http-parse-pull-query ((raw-query str)) -> (res/Result SyncPullQuery SyncHttpErr)
+    (let ((n (len raw-query)))
+      (if (fx> n 4096) (res/Err (SyncHttpBadRequest "sync_http: query exceeds 4096 bytes"))
+        (pull-query-loop raw-query (if (and (fx> n 0) (fx= (byte raw-query 0) 63)) 1 0) n -1 -1 -1))))
+
+  ;; Upper bound in strictly ascending history. Sequence gaps need no special handling.
+  (def- first-after ((ds (pvec SyncPullDelta)) (since i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fx+ lo (fx/ (fx- hi lo) 2))))
+        (if (fx<= (syncpulldelta-seq (pvec-ref ds mid)) since)
+          (first-after ds since (fx+ mid 1) hi) (first-after ds since lo mid)))))
+
+  ;; Use the same encoder to measure and emit each delta, including JSON escapes.
+  (def- delta-json ((d SyncPullDelta)) -> str
+    (cat "{\"seq\":" (str (syncpulldelta-seq d)) ",\"op_id\":" (json/quote-str (syncpulldelta-op-id d))
+         ",\"kind\":" (json/quote-str (syncpulldelta-kind d)) ",\"target\":" (json/quote-str (syncpulldelta-target d))
+         ",\"value\":" (str (syncpulldelta-value d)) ",\"payload\":" (json/quote-str (syncpulldelta-payload d)) "}"))
+
+  ;; next_seq tracks the last included delta, not the high-water mark.
+  (def- pull-prefix ((seq i64) (cursor i64) (more bool)) -> str
+    (cat "{\"ok\":true,\"server_seq\":" (str seq) ",\"next_seq\":" (str cursor)
+         ",\"has_more\":" (if more "true" "false") ",\"deltas\":["))
+
+  ;; Charge commas, the exact candidate prefix and encoded bytes before advancing the cursor.
+  ;; An unpageable first delta is an error: a partial page must always advance the cursor.
+  (def- slice-deltas-loop ((ds (pvec SyncPullDelta)) (i i64) (lim i64) (seq i64) (cursor i64)
+                           (room i64) (acc (list SyncPullDelta))) -> (res/Result SyncPullPage SyncHttpErr)
+    (if (or (fx>= i (pvec-len ds)) (fx<= lim 0))
+      (res/Ok (make-syncpullpage seq (reverse acc) (fx< i (pvec-len ds)) cursor))
+      (let* ((d (pvec-ref ds i)) (next (syncpulldelta-seq d)) (j (fx+ i 1))
+             (left (fx- (fx- room (if (null acc) 0 1)) (len (delta-json d)))))
+        (cond
+          ((fx>= left (len (pull-prefix seq next (fx< j (pvec-len ds)))))
+           (slice-deltas-loop ds j (fx- lim 1) seq next left (cons d acc)))
+          ((null acc) (res/Err (SyncHttpTooLarge "sync_http: delta_too_large for pull page")))
+          (t (res/Ok (make-syncpullpage seq (reverse acc) t cursor)))))))
+
+  ;; Slice strictly ascending indexed history after the cursor. extra-bytes is the length of the
+  ;; extra-fields-json later passed to sync-http-pull-resp-json (0 if empty). It shares the 245,760-byte
+  ;; body budget, so keep it within 800 bytes to page every delta that sync-http-parse-push accepts.
+  ;; An Ok page with has-more always holds a delta and advances next-seq past since-seq.
+  (def sync-http-slice-deltas ((ds (pvec SyncPullDelta)) (server-seq i64) (q SyncPullQuery) (extra-bytes i64))
+      -> (res/Result SyncPullPage SyncHttpErr)
+    (let ((since (syncpullquery-since-seq q)) (lim (syncpullquery-limit q))
+          (room (fx- (fx- (SYNC-HTTP-MAX-PULL-BYTES) 2) extra-bytes)))
+      (cond
+        ((or (fx< lim 1) (fx< extra-bytes 0))
+         (res/Err (SyncHttpBadRequest "sync_http: invalid limit or extra_bytes")))
+        ((fx< room (len (pull-prefix server-seq since nil)))
+         (res/Err (SyncHttpTooLarge "sync_http: extra fields cannot fit pull page")))
+        (t (slice-deltas-loop ds (first-after ds since 0 (pvec-len ds)) lim server-seq since room nil)))))
+
+  ;; Append a JSON array of quoted strings into sb.
+  (def- push-str-arr! ((sb !strbuf) (xs (list str)) (first bool)) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! sb 93)
+      (push-str-arr!
+        (json/strbuf-push-json-str! (if first sb (strbuf-push-byte! sb 44)) (car xs))
+        (cdr xs) nil)))
+
+  ;; Append a JSON array of rejected op objects into sb.
+  (def- push-rej-arr! ((sb !strbuf) (xs (list SyncPushRejected)) (first bool)) -> !strbuf
+    (if (null xs)
+      (strbuf-push-byte! sb 93)
+      (let* ((r (car xs))
+             ((s0 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
+             ((s1 !strbuf) (strbuf-push-str! s0 "{\"op_id\":"))
+             ((s2 !strbuf) (json/strbuf-push-json-str! s1 (syncpushrejected-op-id r)))
+             ((s3 !strbuf) (strbuf-push-str! s2 ",\"reason\":"))
+             ((s4 !strbuf) (json/strbuf-push-json-str! s3 (syncpushrejected-reason r))))
+        (push-rej-arr! (strbuf-push-byte! s4 125) (cdr xs) nil))))
+
+  ;; Append the page in order without rebuilding previous entries.
+  (def- push-delta-arr! ((sb !strbuf) (xs (list SyncPullDelta)) (first bool)) -> !strbuf
+    (if (null xs) (strbuf-push-byte! sb 93)
+      (push-delta-arr! (strbuf-push-str! (if first sb (strbuf-push-byte! sb 44)) (delta-json (car xs)))
+                       (cdr xs) nil)))
+
+  ;; Only append trusted, pre-encoded fields (empty or comma-prefixed, no duplicate keys).
+  (def- finish-response ((sb !strbuf) (extra-fields-json str)) -> str
+    (strbuf-to-str (strbuf-push-byte! (strbuf-push-str! sb extra-fields-json) 125)))
+
+  ;; Serialize a push outcome with optional trusted extra fields.
+  (def (sync-http-push-resp-json s) ((out (SyncPushOutcome s)) (extra-fields-json str)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"ok\":true,\"server_seq\":"))
+           ((sb1 !strbuf) (json/strbuf-push-json-i64! sb0 (syncpushoutcome-server-seq out)))
+           ((sb2 !strbuf) (push-str-arr! (strbuf-push-str! sb1 ",\"acked\":[") (syncpushoutcome-acked out) t))
+           ((sb3 !strbuf) (push-str-arr! (strbuf-push-str! sb2 ",\"replayed\":[") (syncpushoutcome-replayed out) t))
+           ((sb4 !strbuf) (push-rej-arr! (strbuf-push-str! sb3 ",\"rejected\":[") (syncpushoutcome-rejected out) t)))
+      (finish-response sb4 extra-fields-json)))
+
+  ;; Serialize a pull page with optional trusted extra fields, whose length the slicer must have reserved.
+  (def sync-http-pull-resp-json ((page SyncPullPage) (extra-fields-json str)) -> str
+    (let ((prefix (pull-prefix (syncpullpage-server-seq page) (syncpullpage-next-seq page) (syncpullpage-has-more page))))
+      (finish-response (push-delta-arr! (strbuf-push-str! (strbuf-new 256) prefix) (syncpullpage-deltas page) t)
+                       extra-fields-json)))
+
+  ;; Serialize a SyncHttpErr into canonical JSON error envelope.
+  (def sync-http-err-json ((e SyncHttpErr)) -> str
+    (let* (((sb0 !strbuf) (strbuf-push-str! (strbuf-new 128) "{\"ok\":false,\"error\":"))
+           ((sb1 !strbuf) (json/strbuf-push-json-str! sb0 (sync-http-err-msg e))))
+      (strbuf-to-str (strbuf-push-byte! sb1 125))))
+
+  ;; End-to-end pure POST /sync/push handler returning (outcome-or-nil . WebResp).
+  (def (sync-http-handle-push s) ((raw-body str) (st s) (seen (map str str)) (server-seq i64)
+                                  (apply-fn (fn (s SyncPushOp i64) (res/Result s str)))
+                                  (extra-fn (fn (s) str)))
+      -> (pair (? (SyncPushOutcome s)) wt/WebResp)
+    (match (sync-http-parse-push raw-body)
+      ((res/Err e) (cons nil (wt/resp-json (sync-http-err-status e) (sync-http-err-json e))))
+      ((res/Ok req)
+       (let* ((out (sync-http-exec-push req st seen server-seq apply-fn))
+              (extra (extra-fn (syncpushoutcome-state out))))
+         (cons out (wt/resp-json 200 (sync-http-push-resp-json out extra)))))))
+
+  ;; End-to-end pure GET /sync/pull handler. The checked slicer maps every unpageable response to 413.
+  (def sync-http-handle-pull ((raw-query str) (all-deltas (pvec SyncPullDelta))
+                              (server-seq i64) (extra-fields-json str)) -> wt/WebResp
+    (match (let-result ((q (sync-http-parse-pull-query raw-query)))
+             (sync-http-slice-deltas all-deltas server-seq q (len extra-fields-json)))
+      ((res/Err e) (wt/resp-json (sync-http-err-status e) (sync-http-err-json e)))
+      ((res/Ok page) (wt/resp-json 200 (sync-http-pull-resp-json page extra-fields-json))))))

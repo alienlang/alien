@@ -329,6 +329,8 @@
   (let* ((pure-o2 (list
                     (mk-suite-job env "mvc_p1a_test.aln" "-O2")
                     (mk-suite-job env "mvc_core_test.aln" "-O2")
+                    (mk-suite-job env "sync_http_test.aln" "-O2")
+                    (mk-gc-job env "sync_http_test.aln")
                     (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O2")
@@ -350,6 +352,7 @@
                     (list
                       (mk-suite-job env "mvc_p1a_test.aln" "-O1")
                       (mk-suite-job env "mvc_core_test.aln" "-O1")
+                      (mk-suite-job env "sync_http_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_telemetry_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w6_transport_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w7_openapi_pure_test.aln" "-O1")
@@ -363,13 +366,14 @@
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
                         (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
          (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
-         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core"
+         (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "sync_http" "privacy" "openapi" "ext_core" "admin_core"
                                                     "live_core" "live_diff" "auth_cbor" "auth_core" "auth_mfa_core" "auth_oidc") nil)
                         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
                                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                                       "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
          (acr-o2 (list
                    (mk-acr-job env dir "mvc_p2a_test" "-O2" nil)
+                   (mk-acr-job env dir "sync_http_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_stream_test" "-O2" nil)
                    (mk-alien-job env "mvc_stream_test main-mbox --acr -O2 (ALIEN_ACR_MAX_MBOX=256)" 'ret42 "42"
                      (list (cons "ALIEN_ACR_MAX_MBOX" "256"))

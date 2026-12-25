@@ -1,9 +1,6 @@
-;;; lib/mvc/admin_core.aln -- AlienMVC pure admin console core: registry, projection, write planning and cursors
-;;; 100% pure (--caps none --strict-types, wasm32). Validates the defadmin registry against defschema metadata
-;;; (secret, pk and tenant columns never editable, mutations only on sequence-pk tables, search only on ordered
-;;; indexes of :global tables), projects rows to non-secret allowlisted cells, filters submitted fields strictly to
-;;; the :edit allowlist, renders fixed public error texts and names-only diff summaries, plans the conditional write
-;;; in the fixed 403, 404, 405, 428, 400, 412, no-op, batch order, and computes tenant-first keyset reads.
+;;; Pure admin registry checks, allowlisted projections, tenant-first reads and conditional writes.
+;;; Validate table policies against schema metadata at boot. Keep write decisions in the order
+;;; 403, 404, 405, 428, 400, 412, no-op, batch so earlier failures never disclose later checks.
 
 (module mvc.admin_core
   (export
@@ -14,33 +11,31 @@
     AdminTable admintable-p admintable-spec admintable-schema admintable-ver-idx admintable-tenant-idx
     admintable-tenant-index admintable-list-proj admintable-show-proj admintable-edit-proj admintable-search
     admintable-mutable admintable-name admintable-table-id
-    AdminRegistry adminregistry-p adminregistry-role adminregistry-audit-tid adminregistry-tables
-    adminregistry-ep-tid adminregistry-ep-epoch-idx adminregistry-ep-role-idx
+    AdminRegistry adminregistry-p adminregistry-role adminregistry-audit-tid adminregistry-tables adminregistry-ep-tid
+    adminregistry-ep-epoch-idx adminregistry-ep-role-idx
     AdminAuditEntry make-adminauditentry adminauditentry-p adminauditentry-id adminauditentry-actor-uid
     adminauditentry-scope-kind adminauditentry-tenant-id adminauditentry-action adminauditentry-table-id
     adminauditentry-target-pk adminauditentry-at-unix adminauditentry-summary
     AdminPin make-adminpin adminpin-p adminpin-table-id adminpin-pk adminpin-expected-ver adminpin-owner-col-idx
     adminpin-owner-val
-    AdminOp AdmAssert AdmPut AdmDel
-    AdminWritePlan adminwriteplan-p adminwriteplan-pre adminwriteplan-pins adminwriteplan-ops adminwriteplan-new-tag
-    adminwriteplan-summary adminwriteplan-audit
-    AdminActor make-adminactor adminactor-uid adminactor-role adminactor-epoch adminactor-verified
-    AdminStepUp StepUpNone StepUpRefused StepUpPins
-    AdminEdit AdminEditRow AdminEditErrors AdminEditBad
-    AdminMutReq make-adminmutreq adminmutreq-kind adminmutreq-pk adminmutreq-row adminmutreq-body
-    AdminPlanOut AdminStop AdminInvalid AdminNoop AdminWrite AdminCheck AdminCheckStop AdminCheckGo
-    AdminRead ReadPkAfter ReadIdxFirst ReadIdxAfter
-    AdminPage adminpage-rows adminpage-count adminpage-bytes adminpage-last-pk adminpage-scan-pk adminpage-cut adminpage-done
-    ADMIN-PAGE-MAX ADMIN-PAGE-DEFAULT ADMIN-PAGE-MAX-BYTES ADMIN-SUBPAGE-ROWS ADMIN-CELL-MAX-BYTES
-    ADMIN-UNIQUE-PREFIX admin-status-text
-    admin-registry-validate admin-schema-mismatch admin-table-find admin-epoch-cols
-    admin-gate admin-scope-ok-p admin-scope-valid-p admin-cell-text admin-project-row admin-project-full admin-framework-field-p
-    admin-filter-params admin-error-text admin-errors-fixed admin-changed-cols admin-summary admin-row-tag
-    admin-row-ver admin-row-tenant admin-in-scope-p admin-if-match admin-plan-check admin-plan-finish admin-plan-write admin-repo-err-status
-    admin-plan-add-pre
-    admin-page-limit admin-parse-cursor admin-list-read admin-search-read admin-audit-read admin-read-limit
-    admin-page-empty admin-page-step admin-page-more-p admin-page-next
-    admin-audit-schema admin-audit-index-name admin-audit-row admin-audit-decode admin-audit-cells mvc__admin-edit)
+    AdminOp AdmAssert AdmPut AdmDel AdminWritePlan adminwriteplan-p adminwriteplan-pre adminwriteplan-pins
+    adminwriteplan-ops adminwriteplan-new-tag adminwriteplan-summary adminwriteplan-audit
+    AdminActor make-adminactor adminactor-uid adminactor-role adminactor-epoch adminactor-verified AdminStepUp
+    StepUpNone StepUpRefused StepUpPins
+    AdminEdit AdminEditRow AdminEditErrors AdminEditBad AdminMutReq make-adminmutreq adminmutreq-kind adminmutreq-pk
+    adminmutreq-row adminmutreq-body
+    AdminPlanOut AdminStop AdminInvalid AdminNoop AdminWrite AdminCheck AdminCheckStop AdminCheckGo AdminRead
+    ReadPkAfter ReadIdxFirst ReadIdxAfter
+    AdminPage adminpage-rows adminpage-count adminpage-bytes adminpage-last-pk adminpage-scan-pk adminpage-cut
+    adminpage-done ADMIN-PAGE-MAX ADMIN-PAGE-DEFAULT ADMIN-PAGE-MAX-BYTES ADMIN-SUBPAGE-ROWS ADMIN-CELL-MAX-BYTES
+    ADMIN-UNIQUE-PREFIX admin-status-text admin-registry-validate admin-schema-mismatch admin-table-find
+    admin-epoch-cols admin-gate admin-scope-ok-p admin-scope-valid-p admin-cell-text admin-project-row
+    admin-project-full admin-framework-field-p admin-filter-params admin-error-text admin-errors-fixed
+    admin-changed-cols admin-summary admin-row-tag admin-row-ver admin-row-tenant admin-in-scope-p admin-if-match
+    admin-plan-check admin-plan-finish admin-plan-write admin-repo-err-status admin-plan-add-pre admin-page-limit
+    admin-parse-cursor admin-list-read admin-search-read admin-audit-read admin-read-limit admin-page-empty
+    admin-page-step admin-page-more-p admin-page-next admin-audit-schema admin-audit-index-name admin-audit-row
+    admin-audit-decode admin-audit-cells mvc__admin-edit)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -49,79 +44,57 @@
   (import db.types :as dbt)
   (import web.http_cond :as hc)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Types and limits
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Types and limits ==
   ;; Operator scope of one request: one tenant (id >= 1), every tenant, or none (403). No sentinel values.
   (data TenantScope (TenantOnly (id i64)) (TenantGlobal) (TenantNone))
-
   ;; Static defadmin declaration of one table plus its defschema metadata (tenant-col "" on :global tables).
   (struct AdminTableSpec
     (name str) (table-id i64) (list-cols (list str)) (search-cols (list str)) (edit-cols (list str))
     (tenant-col str) (global bool) (pk-auto bool)
     (fields (list core/ApiFieldMeta)) (secrets (list str)) (uniques (list str)))
-
   ;; A validated table: resolved column indices, the allowlisted projections and the search indexes.
   (struct AdminTable
     (spec AdminTableSpec) (schema dbt/TableSchema) (ver-idx i64) (tenant-idx i64) (tenant-index str)
     (list-proj (list (pair str i64))) (show-proj (list (pair str i64))) (edit-proj (list (pair str i64)))
     (search (list (pair str str))) (mutable bool))
-
   ;; Validated registry: required role, audit table, tables and the framework user-epoch table columns.
   (struct AdminRegistry (role sym) (audit-tid i64) (tables (list AdminTable)) (ep-tid i64) (ep-epoch-idx i64)
     (ep-role-idx i64))
-
   ;; One append-only audit record; summary holds changed column names only (or "delete"), never values.
   (struct AdminAuditEntry (id i64) (actor-uid i64) (scope-kind str) (tenant-id i64) (action str) (table-id i64)
     (target-pk i64) (at-unix i64) (summary str))
-
   ;; Repository precondition in pure form (mapped one-to-one onto mvc.model RowPrecondition by mvc.admin).
   (struct AdminPin (table-id i64) (pk i64) (expected-ver i64) (owner-col-idx i64) (owner-val dbt/DbVal))
-
   ;; Planned write op in batch order: Writer expiry assertions, the change, then the audit append.
   (data AdminOp
-    (AdmAssert (table-id i64) (pk i64) (col-idx i64))
-    (AdmPut (table-id i64) (row dbt/DbRow) (alloc i64))
+    (AdmAssert (table-id i64) (pk i64) (col-idx i64)) (AdmPut (table-id i64) (row dbt/DbRow) (alloc i64))
     (AdmDel (table-id i64) (pk i64)))
-
   ;; The atomic batch: operator and step-up preconditions (pre), the target row pins and the ordered ops.
   (struct AdminWritePlan (pre (list AdminPin)) (pins (list AdminPin)) (ops (list AdminOp)) (new-tag str)
     (summary str) (audit AdminAuditEntry))
-
   ;; The verified requester (uid 0 when anonymous); verified means an epoch-checked session.
   (struct AdminActor (uid i64) (role sym) (epoch i64) (verified bool))
-
   ;; Step-up outcome: not configured, refused (403), or the evidence pins and Writer expiry assertions.
   (data AdminStepUp (StepUpNone) (StepUpRefused) (StepUpPins (pre (list AdminPin)) (asserts (list AdminOp))))
-
   ;; Outcome of the typed :edit-only changeset: the candidate row, its validation errors, or a decode failure.
   (data AdminEdit (AdminEditRow (row dbt/DbRow)) (AdminEditErrors (errs (list core/FieldErr))) (AdminEditBad (why str)))
-
   ;; One mutation request: kind 'update or 'delete, target pk, the authoritative row read, If-Match lines, body.
   (struct AdminMutReq (kind sym) (pk i64) (row (? dbt/DbRow)) (if-hdr (list str)) (body core/RawParams) (now-unix i64))
-
   ;; Pre-validation planner outcome: a fixed status, or the authoritative row and the :edit-filtered fields.
   (data AdminCheck (AdminCheckStop (status i64) (text str)) (AdminCheckGo (row dbt/DbRow) (fields core/RawParams)))
-
   ;; Planner outcome: a fixed status, fixed validation texts (422), an unaudited no-op, or the write batch.
   (data AdminPlanOut
-    (AdminStop (status i64) (text str))
-    (AdminInvalid (errors (list (pair str str))))
-    (AdminNoop (tag str))
+    (AdminStop (status i64) (text str)) (AdminInvalid (errors (list (pair str str)))) (AdminNoop (tag str))
     (AdminWrite (plan AdminWritePlan)))
-
   ;; Bounded keyset read in pure form (mapped onto SubPkScanAsc, SubIndexRangeAsc, SubIndexRangeAfter).
   (data AdminRead
     (ReadPkAfter (table-id i64) (after i64) (limit i64))
     (ReadIdxFirst (table-id i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (limit i64))
     (ReadIdxAfter (table-id i64) (idx str) (lo dbt/DbVal) (hi dbt/DbVal) (after-val dbt/DbVal) (after i64) (limit i64)))
-
   ;; Page under construction: projected rows (reversed), count, projected bytes, last returned pk, last read pk (the
   ;; next sub-page starts after it), whether a sub-page was cut by the limit or byte cap, and range exhaustion.
   (struct AdminPage (rows (list (list (pair str str)))) (count i64) (bytes i64) (last-pk i64) (scan-pk i64) (cut bool)
     (done bool))
-
   ;; Largest page size.
   (def ADMIN-PAGE-MAX () -> i64 100)
   ;; Default page size.
@@ -142,10 +115,7 @@
       (412 "precondition failed") (422 "validation failed") (428 "precondition required") (503 "unavailable")
       (else "internal error")))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Registry validation (boot, fail closed)
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Registry validation (boot, fail closed) ==
   ;; First repeated string of xs, or "".
   (def- first-dup ((xs (list str))) -> str
     (cond ((null xs) "") ((_cu/str-in-p (cdr xs) (car xs)) (car xs)) (t (first-dup (cdr xs)))))
@@ -279,7 +249,7 @@
     (let* ((cols (dbt/tableschema-cols ep)) (ei (col-idx cols "epoch" 0)) (ri (col-idx cols "role" 0)))
       (if (and (fx> ei 0) (fx> ri 0) (eq (col-type cols "epoch") 'i64) (eq (col-type cols "role") 'str)) (cons ei ri) nil)))
 
-  ;; Boot-time registry validation: Err unless every table passes the §5.9 rules, names and ids are distinct, the
+  ;; Boot-time registry validation: Err unless every table passes the section 5.9 rules, names and ids are distinct, the
   ;; audit id is a non-system id not used by any table, and the user-epoch table carries epoch and role columns.
   (def admin-registry-validate ((role sym) (audit-tid i64) (specs (list AdminTableSpec)) (schemas (list dbt/TableSchema))
                                 (ep dbt/TableSchema)) -> (res/Result AdminRegistry str)
@@ -333,14 +303,10 @@
 
   ;; Route name of a validated table.
   (def admintable-name ((t0 AdminTable)) -> str (admintablespec-name (admintable-spec t0)))
-
   ;; Table id of a validated table.
   (def admintable-table-id ((t0 AdminTable)) -> i64 (admintablespec-table-id (admintable-spec t0)))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Gate, projection, input filtering, fixed errors and summaries
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 3. Gate, projection, input filtering, fixed errors and summaries ==
   ;; Step 1: an epoch-checked session of a user whose live role is the registry role.
   (def admin-gate ((reg AdminRegistry) (a AdminActor)) -> bool
     (and (fx> (adminactor-uid a) 0) (adminactor-verified a) (eq (adminactor-role a) (adminregistry-role reg))))
@@ -384,8 +350,7 @@
     (project-loop proj (dbt/dbrow-vals row) t nil))
 
   ;; True for the framework fields exempt from the unknown-field rule (_csrf, _method, _if_match).
-  (def admin-framework-field-p ((k str)) -> bool
-    (or (equal k "_csrf") (equal k "_method") (equal k "_if_match")))
+  (def admin-framework-field-p ((k str)) -> bool (or (equal k "_csrf") (equal k "_method") (equal k "_if_match")))
 
   ;; Strictly filter submitted fields to the :edit allowlist (allow-edit nil for deletes): framework fields are
   ;; dropped, any other key or a repeated :edit key is Err (400 with a fixed body).
@@ -453,10 +418,7 @@
   ;; Redacted audit summary: the comma-joined column names.
   (def admin-summary ((names (list str))) -> str (string-join names ","))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Validators, scope membership and the conditional write planner
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 4. Validators, scope membership and the conditional write planner ==
   ;; row-ver of row (-1 when malformed).
   (def admin-row-ver ((t0 AdminTable) (row dbt/DbRow)) -> i64
     (let ((vs (dbt/dbrow-vals row)) (i (admintable-ver-idx t0)))
@@ -609,10 +571,7 @@
         ((core/RepoErrFenced _) 503)
         (_ 500))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Pagination: limits, cursors, keyset reads and bounded projected pages
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 5. Pagination: limits, cursors, keyset reads and bounded projected pages ==
   ;; Page size from ?limit: absent gives the default; 1..100 otherwise; anything else nil (400).
   (def admin-page-limit ((q (? str))) -> (? i64)
     (if (null q) (ADMIN-PAGE-DEFAULT)
@@ -683,10 +642,7 @@
   (def admin-page-next ((p AdminPage)) -> (? i64)
     (if (and (fx> (adminpage-count p) 0) (or (adminpage-cut p) (not (adminpage-done p)))) (adminpage-last-pk p) nil))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 6. Append-only audit table
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 6. Append-only audit table ==
   ;; Name of the audit table's ordered tenant-id index ((tenant-id, id) order).
   (def admin-audit-index-name () -> str "aw_admin_audit_tenant")
 
@@ -709,7 +665,6 @@
 
   ;; Integer cell i of vs (0 when absent or mistyped).
   (def- vi ((vs (vec dbt/DbVal)) (i i64)) -> i64 (if (fx< i (len vs)) (match (at vs i) ((dbt/DbInt n) n) (_ 0)) 0))
-
   ;; Text cell i of vs ("" when absent or mistyped).
   (def- vt ((vs (vec dbt/DbVal)) (i i64)) -> str (if (fx< i (len vs)) (match (at vs i) ((dbt/DbText s) s) (_ "")) ""))
 

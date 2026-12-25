@@ -1,8 +1,5 @@
-;;; lib/mvc/universal.aln -- Universal AlienMVC pure core: targets, capability attenuation & explicit
-;;; touch cap translation, fail-closed effect gating, canonical cross-platform routing (Web single-decode
-;;; preflight, AlienTouch deep-link lowering, AlienOS app:// authority binding), before-action guard runner,
-;;; and compile-time flat :keyword App View DSL (defui-view / ui-node) lowering to touch.ui/VNode.
-;;; 100% pure (--caps none --strict-types), zero !dyn, Wave R0 compliant.
+;;; Shared MVC routing, capability checks and view lowering. Normalize paths per target:
+;;; single-decode web paths, lower touch deep links and bind app:// authorities on AlienOS.
 
 (module mvc.universal
   (export
@@ -37,26 +34,17 @@
   (import touch.dsl :as dsl)
   (import touch.codec :as cod)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Unified Integer Ceiling, Targets, Capabilities & Effect Gating
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Unified Integer Ceiling, Targets, Capabilities & Effect Gating ==
   ;; Cross-platform exact integer ceiling: 2^52 - 1 (matches os.sys/os-ctr-max, JS safe int, AlienTouch I_MOB).
   (def UNIVERSAL-MAX-ID () -> i64 4503599627370495)
-
   ;; Target bitmask flags.
   (def TARGET-WEB () -> i64 1)
   (def TARGET-TOUCH () -> i64 2)
   (def TARGET-DESKTOP () -> i64 4)
   (def TARGET-ALIENOS () -> i64 8)
   (def TARGET-ALL () -> i64 15)
-
   ;; Execution target discriminator.
-  (data MvcTarget
-    (TargetWeb)
-    (TargetTouch)
-    (TargetDesktop)
-    (TargetAlienOs))
+  (data MvcTarget (TargetWeb) (TargetTouch) (TargetDesktop) (TargetAlienOs))
 
   ;; Convert MvcTarget to its single-bit mask.
   (def target-bit ((t MvcTarget)) -> i64
@@ -79,16 +67,13 @@
   (def CAP-TIMER () -> i64 256)
   (def CAP-CONSOLE () -> i64 512)
   (def CAP-ALL-MASK () -> i64 1023)
-
   ;; Pure defense-in-depth capability policy set (authoritative enforcement lives at each host boundary).
   (struct AppCapSet
     (mask i64))
 
-  (def cap-set-empty () -> AppCapSet
-    (make-appcapset 0))
+  (def cap-set-empty () -> AppCapSet (make-appcapset 0))
 
-  (def cap-set-of ((bits i64)) -> AppCapSet
-    (make-appcapset (fxand bits (CAP-ALL-MASK))))
+  (def cap-set-of ((bits i64)) -> AppCapSet (make-appcapset (fxand bits (CAP-ALL-MASK))))
 
   ;; True iff every bit of req is granted in caps.
   (def cap-allowed-p ((caps AppCapSet) (req i64)) -> bool
@@ -115,15 +100,9 @@
 
   ;; Declarative cross-platform side-effect request returned by pure controllers.
   (data MvcEffect
-    (EffPersist (key str) (payload-json str))
-    (EffSyncPush (channel str) (delta-json str))
-    (EffNavigate (path str))
-    (EffTimer (timer-id i64) (delay-ms i64))
-    (EffHaptic (style i64))
-    (EffShare (title str) (text str) (url str))
-    (EffClipboard (text str))
-    (EffOpenUrl (url str))
-    (EffConsole (line str)))
+    (EffPersist (key str) (payload-json str)) (EffSyncPush (channel str) (delta-json str)) (EffNavigate (path str))
+    (EffTimer (timer-id i64) (delay-ms i64)) (EffHaptic (style i64)) (EffShare (title str) (text str) (url str))
+    (EffClipboard (text str)) (EffOpenUrl (url str)) (EffConsole (line str)))
 
   ;; Required logical capability bit for one MvcEffect.
   (def effect-required-cap ((eff MvcEffect)) -> i64
@@ -138,10 +117,7 @@
       ((EffOpenUrl _) (CAP-OPEN-URL))
       ((EffConsole _) (CAP-CONSOLE))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Strict URL & Path Hygiene Validators
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Strict URL & Path Hygiene Validators ==
   (def- ascii-lower-p ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
   (def- ascii-upper-p ((b i64)) -> bool (and (fx>= b 65) (fx<= b 90)))
   (def- ascii-digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
@@ -210,7 +186,7 @@
           ((url-pqf-byte-p b) (url-pqf-ok-p s (fx+ i 1) n))
           (t nil)))))
 
-  ;; Strict https:// LDH-host URL validator matching docs/ALIEN-UI-DESIGN.md §2.2.E.4.
+  ;; Strict https:// LDH-host URL validator matching docs/ALIEN-UI-DESIGN.md section 2.2.E.4.
   (def universal-https-url-ok-p ((url str)) -> bool
     (let ((n (len url)))
       (if (or (fx< n 12) (fx> n 2048)
@@ -225,8 +201,7 @@
                (url-pqf-ok-p url aend n))))))
 
   ;; True iff s has no NUL (0x00) bytes and is valid UTF-8.
-  (def- no-nul-utf8-p ((s str)) -> bool
-    (and (fx< (bytes-find-byte s 0 0) 0) (scan/valid-utf8-p s)))
+  (def- no-nul-utf8-p ((s str)) -> bool (and (fx< (bytes-find-byte s 0 0) 0) (scan/valid-utf8-p s)))
 
   ;; True iff s matches ^[a-z0-9._-]{1,64}$ (safe persistence key / channel).
   (def- safe-key-loop ((s str) (i i64) (n i64) (colon bool)) -> bool
@@ -279,33 +254,15 @@
       -> (pair (list MvcEffect) (list MvcEffect))
     (gate-eff-loop caps es nil nil))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Canonical Cross-Platform Routing
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 3. Canonical Cross-Platform Routing ==
   ;; Canonical route segment AST (lowered per target with zero syntax drift).
-  (data RouteSeg
-    (LitSeg (lit str))
-    (ParamStr (name str))
-    (ParamI64 (name str)))
-
+  (data RouteSeg (LitSeg (lit str)) (ParamStr (name str)) (ParamI64 (name str)))
   ;; Canonical route entry shared across Web, AlienTouch, Desktop, and AlienOS.
   (struct UniversalRoute
-    (name str)
-    (method str)
-    (segs (list RouteSeg))
-    (handler-name str)
-    (auth-mode sym)
-    (format sym)
-    (screen-id i64)
-    (pres-kind i64)
-    (title str)
-    (target-mask i64))
-
+    (name str) (method str) (segs (list RouteSeg)) (handler-name str) (auth-mode sym) (format sym) (screen-id i64)
+    (pres-kind i64) (title str) (target-mask i64))
   ;; Result of matching one path against a UniversalRoute table.
-  (struct UniversalMatch
-    (route UniversalRoute)
-    (params (map str str)))
+  (struct UniversalMatch (route UniversalRoute) (params (map str str)))
 
   ;; Strict cross-platform non-negative ID parser: [0, 2^52 - 1], no "+", no leading zero beyond "0".
   (def universal-parse-id ((s str)) -> (? i64)
@@ -573,45 +530,24 @@
 
   ;; Sentinel registration index strictly greater than any valid route index.
   (def- UNIV-IDX-INF () -> i64 1152921504606846975)
-
   ;; Terminal leaf recording the first-registered UniversalRoute for a structural trie path.
-  (struct UnivTrieLeaf
-    (idx i64)
-    (route UniversalRoute)
-    (param-names (list str)))
-
+  (struct UnivTrieLeaf (idx i64) (route UniversalRoute) (param-names (list str)))
   ;; Prefix trie node carrying subtree min-idx for O(S) branch-and-bound first-match lookup.
   (struct UnivTrieNode
-    (min-idx i64)
-    (leaf (? UnivTrieLeaf))
-    (statics (map str UnivTrieNode))
-    (param-i64 (? UnivTrieNode))
+    (min-idx i64) (leaf (? UnivTrieLeaf)) (statics (map str UnivTrieNode)) (param-i64 (? UnivTrieNode))
     (param-str (? UnivTrieNode)))
-
   ;; Precompiled per-target, per-method prefix trie table for O(S) UniversalRoute matching.
   ;; Raw constructor make-universalroutetable is unexported so trie invariants stay sealed.
   (struct UniversalRouteTable
-    (web (map str UnivTrieNode))
-    (touch (map str UnivTrieNode))
-    (desktop (map str UnivTrieNode))
+    (web (map str UnivTrieNode)) (touch (map str UnivTrieNode)) (desktop (map str UnivTrieNode))
     (alienos (map str UnivTrieNode)))
-
   ;; Zipper step for O(1)-stack tail-recursive UnivTrieNode insertion.
   (data UnivInsStep
-    (UiLit (parent UnivTrieNode) (lit str))
-    (UiI64 (parent UnivTrieNode))
-    (UiStr (parent UnivTrieNode)))
-
+    (UiLit (parent UnivTrieNode) (lit str)) (UiI64 (parent UnivTrieNode)) (UiStr (parent UnivTrieNode)))
   ;; Worklist frame for O(1)-stack tail-recursive branch-and-bound UnivTrieNode search.
-  (struct UnivSearchFrame
-    (node UnivTrieNode)
-    (segs (list str))
-    (caps (list str)))
-
+  (struct UnivSearchFrame (node UnivTrieNode) (segs (list str)) (caps (list str)))
   ;; Empty UnivTrieNode.
-  (def- univ-trie-empty () -> UnivTrieNode
-    (make-univtrienode (UNIV-IDX-INF) nil (map) nil nil))
-
+  (def- univ-trie-empty () -> UnivTrieNode (make-univtrienode (UNIV-IDX-INF) nil (map) nil nil))
   ;; Minimum of two fixnums.
   (def- univ-min2 ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
 
@@ -860,10 +796,7 @@
          ((res/Err e) (u-err e))
          ((res/Ok clean) (res/Ok clean))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Generic Effect-Polymorphic Before-Action Guard Runner
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 4. Generic Effect-Polymorphic Before-Action Guard Runner ==
   ;; Run sequential before-action guards fail-closed; first BeforeHalt skips remaining guards and action.
   (def (mvc-run-guards ctx resp !e) ((guards (list (fn (ctx) (core/BeforeOutcome ctx resp) !e)))
                                      (c ctx)
@@ -874,10 +807,7 @@
         ((core/BeforeHalt r) r)
         ((core/BeforeContinue c1) (mvc-run-guards (cdr guards) c1 action)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 5. Compile-Time Unified Flat :keyword App View DSL (defui-view / ui-node)
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 5. Compile-Time Unified Flat :keyword App View DSL (defui-view / ui-node) ==
   ;; Non-acyclic, ret-sroa-opaque VNode builder backing mvc__ui-node (eliminates .lambda clone).
   (def- mvc-ui-node-impl ((kind i64) (key i64) (st ui/Style) (pi (list ui/PropI32))
                           (ps (list ui/PropStr)) (bs (list ui/EventBind))
@@ -912,8 +842,7 @@
   (def mvc__ui-zero-box ((key i64)) -> ui/VNode
     (ui/v-box key (ui/style-with-flex (ui/style-with-size (ui/default-style) 0 0) 0 0 0) nil))
 
-  (def- ui-kw? (x)
-    (and (symbolp x) (> (len (str x)) 1) (= (byte (str x) 0) 58)))
+  (def- ui-kw? (x) (and (symbolp x) (> (len (str x)) 1) (= (byte (str x) 0) 58)))
 
   (def- ui-tag-kind (kw)
     (cond

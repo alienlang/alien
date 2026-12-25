@@ -1,35 +1,27 @@
-;;; lib/mvc/sync.aln -- Universal AlienMVC authenticated model-delta sync protocol (mvc-delta-v1),
-;;; strict JSON/SSE wire codec, 3-state generation-qualified client SyncCursor (planned Lean M8),
-;;; principal-bound target-budgeted SyncOutbox, and universal client-session-gen callback fencing.
-;;; 100% pure (--caps none --strict-types), zero !dyn, Wave R0 compliant.
+;;; mvc-delta-v1 JSON/SSE codec, generation-qualified cursor and principal-bound offline outbox.
+;;; Check session generations before applying callbacks to prevent cross-session replay.
 
 (module mvc.sync
   (export
-    SYNC-MAX-SEQ SYNC-MAX-PAYLOAD-BYTES SYNC-MAX-FRAME-BYTES SYNC-MAX-JSON-DEPTH
-    SYNC-OUTBOX-MAX-COUNT SYNC-OUTBOX-MAX-BYTES OS-OUTBOX-MAX-COUNT OS-OUTBOX-MAX-BYTES SYNC-REJECTED-MAX
-    sync-watermark-key sync-channel-valid-p sync-model-valid-p sync-idem-key-valid-p
-    sync-json-depth-ok-p sync-no-escaped-nul-p sync-mutation-body-hash
-    SyncDelta syncdelta-p syncdelta-channel syncdelta-seq syncdelta-db-gen syncdelta-model
-    syncdelta-op syncdelta-pk syncdelta-actor-id syncdelta-payload-json
-    sync-delta-make sync-op-name sync-op-parse
-    SyncWireEvent SyncWireDelta SyncWireResync SyncWireRevoked SyncWireKeepalive SyncWireInvalid
-    sync-delta->sse sync-resync->sse sync-revoked->sse sync-keepalive->sse
-    sync-parse-sse-frame sync-parse-legacy-touch-op
-    SyncState SyncLive SyncNeedsResync SyncRevoked
-    SyncCursor synccursor-p synccursor-channel synccursor-last-seq synccursor-db-gen synccursor-state
-    sync-cursor-unhydrated sync-cursor-init sync-cursor-advance
+    SYNC-MAX-SEQ SYNC-MAX-PAYLOAD-BYTES SYNC-MAX-FRAME-BYTES SYNC-MAX-JSON-DEPTH SYNC-OUTBOX-MAX-COUNT
+    SYNC-OUTBOX-MAX-BYTES OS-OUTBOX-MAX-COUNT OS-OUTBOX-MAX-BYTES SYNC-REJECTED-MAX sync-watermark-key
+    sync-channel-valid-p sync-model-valid-p sync-idem-key-valid-p sync-json-depth-ok-p sync-no-escaped-nul-p
+    sync-mutation-body-hash
+    SyncDelta syncdelta-p syncdelta-channel syncdelta-seq syncdelta-db-gen syncdelta-model syncdelta-op syncdelta-pk
+    syncdelta-actor-id syncdelta-payload-json sync-delta-make sync-op-name sync-op-parse
+    SyncWireEvent SyncWireDelta SyncWireResync SyncWireRevoked SyncWireKeepalive SyncWireInvalid sync-delta->sse
+    sync-resync->sse sync-revoked->sse sync-keepalive->sse sync-parse-sse-frame sync-parse-legacy-touch-op
+    SyncState SyncLive SyncNeedsResync SyncRevoked SyncCursor synccursor-p synccursor-channel synccursor-last-seq
+    synccursor-db-gen synccursor-state sync-cursor-unhydrated sync-cursor-init sync-cursor-advance
     sync-cursor-apply-snapshot sync-cursor-reauthorize
-    PendingMutation make-pendingmutation pendingmutation-p
-    pendingmutation-principal-id pendingmutation-session-gen pendingmutation-idem-key
-    pendingmutation-body-hash pendingmutation-model pendingmutation-op pendingmutation-pk
+    PendingMutation make-pendingmutation pendingmutation-p pendingmutation-principal-id pendingmutation-session-gen
+    pendingmutation-idem-key pendingmutation-body-hash pendingmutation-model pendingmutation-op pendingmutation-pk
     pendingmutation-expected-ver pendingmutation-payload-json pendingmutation-created-at
-    RejectedMutation make-rejectedmutation rejectedmutation-p
-    rejectedmutation-idem-key rejectedmutation-status rejectedmutation-reason
-    SyncOutbox syncoutbox-p syncoutbox-principal-id syncoutbox-session-gen
-    syncoutbox-max-count syncoutbox-max-bytes syncoutbox-cur-bytes
-    syncoutbox-pending syncoutbox-rejected
-    sync-outbox-new sync-outbox-new-os sync-outbox-enqueue sync-outbox-ack
-    sync-outbox-quarantine sync-outbox-purge sync-callback-valid-p sync-client-revoke-atomic)
+    RejectedMutation make-rejectedmutation rejectedmutation-p rejectedmutation-idem-key rejectedmutation-status
+    rejectedmutation-reason
+    SyncOutbox syncoutbox-p syncoutbox-principal-id syncoutbox-session-gen syncoutbox-max-count syncoutbox-max-bytes
+    syncoutbox-cur-bytes syncoutbox-pending syncoutbox-rejected sync-outbox-new sync-outbox-new-os sync-outbox-enqueue
+    sync-outbox-ack sync-outbox-quarantine sync-outbox-purge sync-callback-valid-p sync-client-revoke-atomic)
 
   (import result :as res)
   (import json :as json)
@@ -38,10 +30,7 @@
   (import mvc.core :as core)
   (import touch.mvc :as touchmvc)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Frozen Protocol Limits & Identifiers
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Frozen Protocol Limits & Identifiers ==
   ;; Unified cross-platform exact integer ceiling: 2^52 - 1 (exact in AlienOS, JS, AlienTouch I_MOB, Web).
   (def SYNC-MAX-SEQ () -> i64 4503599627370495)
   (def SYNC-MAX-PAYLOAD-BYTES () -> i64 65536)
@@ -62,9 +51,7 @@
         (t r))))
 
   ;; Structurally disjoint watermark keyspace (contains '/', which HTML stream-channel-valid-p rejects).
-  (def sync-watermark-key ((channel str)) -> str
-    (cat "v1/sync/" channel))
-
+  (def sync-watermark-key ((channel str)) -> str (cat "v1/sync/" channel))
   ;; True iff byte b is ASCII lowercase [a-z].
   (def- lower-p ((b i64)) -> bool (and (fx>= b 97) (fx<= b 122)))
   ;; True iff byte b is ASCII uppercase [A-Z].
@@ -116,8 +103,7 @@
           ((fx= b 34) (no-esc-nul-loop s (fx+ i 1) n nil nil))
           (t (no-esc-nul-loop s (fx+ i 1) n t nil))))))
 
-  (def sync-no-escaped-nul-p ((s str)) -> bool
-    (and (scan/valid-utf8-p s) (no-esc-nul-loop s 0 (len s) nil nil)))
+  (def sync-no-escaped-nul-p ((s str)) -> bool (and (scan/valid-utf8-p s) (no-esc-nul-loop s 0 (len s) nil nil)))
 
   ;; Pre-scan JSON container nesting depth <= max-depth before calling json/parse-unique.
   (def- json-depth-loop ((s str) (i i64) (n i64) (in-str bool) (esc bool) (depth i64) (max-d i64)) -> bool
@@ -139,8 +125,7 @@
            (if (fx<= depth 0) nil (json-depth-loop s (fx+ i 1) n nil nil (fx- depth 1) max-d)))
           (t (json-depth-loop s (fx+ i 1) n nil nil depth max-d))))))
 
-  (def sync-json-depth-ok-p ((s str) (max-d i64)) -> bool
-    (json-depth-loop s 0 (len s) nil nil 0 max-d))
+  (def sync-json-depth-ok-p ((s str) (max-d i64)) -> bool (json-depth-loop s 0 (len s) nil nil 0 max-d))
 
   ;; Canonicalize a validated JSON object string into compact single-line JSON (non-acyclic, 1 copy).
   (def- validate-compact-json-obj ((raw str) (max-bytes i64)) -> (res/Result str str)
@@ -174,20 +159,10 @@
          ((res/Ok compact)
           (res/Ok (sha256 (cat model "|" op-s "|" (str pk) "|" (str expected-ver) "|" compact))))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Authoritative Set-State SyncDelta & Wire Codec (mvc-delta-v1)
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Authoritative Set-State SyncDelta & Wire Codec (mvc-delta-v1) ==
   ;; Validated authoritative model delta (constructor make-syncdelta intentionally unexported).
   (struct SyncDelta
-    (channel str)
-    (seq i64)
-    (db-gen i64)
-    (model str)
-    (op sym)
-    (pk i64)
-    (actor-id i64)
-    (payload-json str))
+    (channel str) (seq i64) (db-gen i64) (model str) (op sym) (pk i64) (actor-id i64) (payload-json str))
 
   ;; Map canonical sync op symbol to its wire name.
   (def sync-op-name ((op sym)) -> (res/Result str str)
@@ -232,11 +207,8 @@
 
   ;; Parsed downstream wire event on mvc-delta-v1 SSE stream.
   (data SyncWireEvent
-    (SyncWireDelta (delta SyncDelta))
-    (SyncWireResync (channel str) (min-gen i64) (min-seq i64))
-    (SyncWireRevoked (reason str))
-    (SyncWireKeepalive)
-    (SyncWireInvalid (reason str)))
+    (SyncWireDelta (delta SyncDelta)) (SyncWireResync (channel str) (min-gen i64) (min-seq i64))
+    (SyncWireRevoked (reason str)) (SyncWireKeepalive) (SyncWireInvalid (reason str)))
 
   ;; Shared non-acyclic, ret-sroa-opaque SyncWireInvalid constructor (1 copy across SSE/delta parsers).
   (def- wire-inv ((msg str)) -> SyncWireEvent
@@ -291,17 +263,9 @@
          (split-sse-lines src (fx+ i 1) n (fx+ i 1) (cons (sub src st end) acc))))
       (t (split-sse-lines src (fx+ i 1) n st acc))))
 
-  (def- trim-lead-sp ((s str)) -> str
-    (if (and (fx> (len s) 0) (fx= (byte s 0) 32)) (sub s 1 (len s)) s))
+  (def- trim-lead-sp ((s str)) -> str (if (and (fx> (len s) 0) (fx= (byte s 0) 32)) (sub s 1 (len s)) s))
 
-  (struct SseFrameAcc
-    (ev str)
-    (ev-cnt i64)
-    (id str)
-    (id-cnt i64)
-    (data-lines (list str))
-    (cmt bool)
-    (bad bool))
+  (struct SseFrameAcc (ev str) (ev-cnt i64) (id str) (id-cnt i64) (data-lines (list str)) (cmt bool) (bad bool))
 
   ;; Shared non-acyclic SseFrameAcc builder (1 copy across scan-sse-frame arms).
   (def- mk-sse-acc ((ev str) (ev-cnt i64) (id str) (id-cnt i64)
@@ -430,27 +394,14 @@
                         (t (wire-inv (cat "unknown SSE event: " ev)))))))))))))))
 
   ;; Distinct legacy adapter delegating to touch.mvc HTML mvc-op parser (never conflated with mvc-delta-v1).
-  (def sync-parse-legacy-touch-op ((raw str)) -> touchmvc/TouchSyncEvent
-    (touchmvc/parse-mvc-sse-frame raw))
+  (def sync-parse-legacy-touch-op ((raw str)) -> touchmvc/TouchSyncEvent (touchmvc/parse-mvc-sse-frame raw))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Three-State Generation-Qualified SyncCursor (Planned Lean M8)
-  ;; ---------------------------------------------------------------------------
+  ;; == 3. Three-state generation-qualified cursor ==
+  (data SyncState (SyncLive) (SyncNeedsResync (target-gen i64) (min-seq i64)) (SyncRevoked))
 
-  (data SyncState
-    (SyncLive)
-    (SyncNeedsResync (target-gen i64) (min-seq i64))
-    (SyncRevoked))
-
-  (struct SyncCursor
-    (channel str)
-    (last-seq i64)
-    (db-gen i64)
-    (state SyncState))
-
+  (struct SyncCursor (channel str) (last-seq i64) (db-gen i64) (state SyncState))
   ;; Initial unhydrated cursor: must install an authenticated snapshot before applying deltas.
-  (def sync-cursor-unhydrated ((channel str)) -> SyncCursor
-    (make-synccursor channel 0 0 (SyncNeedsResync 0 0)))
+  (def sync-cursor-unhydrated ((channel str)) -> SyncCursor (make-synccursor channel 0 0 (SyncNeedsResync 0 0)))
 
   ;; Hydrated live cursor initialized from an authenticated snapshot at (db-gen, snap-seq).
   (def sync-cursor-init ((channel str) (db-gen i64) (snap-seq i64)) -> (res/Result SyncCursor str)
@@ -556,43 +507,20 @@
         ((and (fx= db-gen dg) (fx< snap-seq ls)) (sync-err "sync-reauth: sequence regression"))
         (t (res/Ok (make-synccursor ch snap-seq db-gen (SyncLive)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Principal-Bound Offline SyncOutbox & Universal client-session-gen Fencing
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 4. Principal-Bound Offline SyncOutbox & Universal client-session-gen Fencing ==
   ;; Pending offline mutation retaining expected-ver so retries match body-hash & CAS precondition.
   (struct PendingMutation
-    (principal-id i64)
-    (session-gen i64)
-    (idem-key str)
-    (body-hash str)
-    (model str)
-    (op sym)
-    (pk i64)
-    (expected-ver i64)
-    (payload-json str)
-    (created-at i64))
-
+    (principal-id i64) (session-gen i64) (idem-key str) (body-hash str) (model str) (op sym) (pk i64)
+    (expected-ver i64) (payload-json str) (created-at i64))
   ;; Permanently rejected mutation quarantined out of pending to prevent head-of-line blocking.
-  (struct RejectedMutation
-    (idem-key str)
-    (status i64)
-    (reason str))
-
+  (struct RejectedMutation (idem-key str) (status i64) (reason str))
   ;; Bounded, principal-scoped offline mutation queue with local monotonic session-gen.
   ;; Bounded FIFO outbox backed by a generation-tagged Okasaki two-list queue + idem-key index.
   ;; make-syncoutbox is intentionally unexported so queue invariants stay sealed.
   (struct SyncOutbox
-    (principal-id i64)
-    (session-gen i64)
-    (max-count i64)
-    (max-bytes i64)
-    (cur-bytes i64)
-    (pending-front (list (pair i64 PendingMutation)))
-    (pending-back (list (pair i64 PendingMutation)))
-    (pending-qlen i64)
-    (next-gen i64)
-    (pending-map (map str (pair i64 PendingMutation)))
+    (principal-id i64) (session-gen i64) (max-count i64) (max-bytes i64) (cur-bytes i64)
+    (pending-front (list (pair i64 PendingMutation))) (pending-back (list (pair i64 PendingMutation)))
+    (pending-qlen i64) (next-gen i64) (pending-map (map str (pair i64 PendingMutation)))
     (rejected (list RejectedMutation)))
 
   ;; True iff a queued (gen . mutation) entry is still live in pm.

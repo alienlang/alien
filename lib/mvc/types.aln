@@ -1,7 +1,5 @@
-;;; lib/mvc/types.aln -- AlienMVC pure web-layer ADTs
-;;; 100% pure (--caps none --strict-types). Request entropy, flash and session state, authenticated user, route
-;;; policy, the controller context and response, typed stream operations carrying only opaque materialized
-;;; SafeHtmlFragments (validated by stream-op-make), and the MVC instance of the generic BeforeOutcome.
+;;; Pure web request, controller and response types. Stream operations carry only validated,
+;;; materialized SafeHtmlFragments so they can cross actor boundaries.
 
 (module mvc.types
   (export
@@ -30,22 +28,13 @@
   (import web.mw :as mw)
   (import crypto :as crypto)
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Entropy, flash, session & user
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Entropy, flash, session & user ==
   ;; Raw SID bytes whose base64url encoding is needed only when starting or rotating a session.
   (struct SidEntropy (bytes str))
-
   ;; Per-request CSPRNG material: a checked public CSP nonce, independent SID randomness and a 32-byte CSRF mask.
-  (struct MvcEntropy
-    (csp-proof mw/CspNonce)
-    (sid-entropy (or str SidEntropy))
-    (csrf-mask32 str))
-
+  (struct MvcEntropy (csp-proof mw/CspNonce) (sid-entropy (or str SidEntropy)) (csrf-mask32 str))
   ;; Return the nonce text used in the view and in the response policy.
-  (def mvcentropy-csp-nonce ((e MvcEntropy)) -> str
-    (mw/cspnonce-text (mvcentropy-csp-proof e)))
+  (def mvcentropy-csp-nonce ((e MvcEntropy)) -> str (mw/cspnonce-text (mvcentropy-csp-proof e)))
 
   ;; Encode freshly drawn SID bytes only on access; keep caller-supplied SID text unchanged.
   (def mvcentropy-sid-rand ((e MvcEntropy)) -> str
@@ -69,10 +58,7 @@
           (res/Ok (make-mvcentropy nonce (make-sidentropy (sub raw 16 32)) (sub raw 32 64)))))))
 
   ;; One-shot flash message carried across a redirect.
-  (data Flash
-    (FlashNone)
-    (FlashNotice (msg str))
-    (FlashAlert (msg str)))
+  (data Flash (FlashNone) (FlashNotice (msg str)) (FlashAlert (msg str)))
 
   ;; Message text of a flash ("" for none).
   (def flash-message ((f Flash)) -> str
@@ -83,33 +69,18 @@
 
   ;; Decoded session cookie: session id, user id (0 = anonymous), session epoch, immutable absolute expiry,
   ;; pending flash and whether the cookie must be resealed.
-  (struct SessionData
-    (sid str)
-    (uid i64)
-    (epoch i64)
-    (abs-exp i64)
-    (flash Flash)
-    (dirty bool))
+  (struct SessionData (sid str) (uid i64) (epoch i64) (abs-exp i64) (flash Flash) (dirty bool))
 
   ;; Fresh anonymous pre-login session (uid 0, epoch 0) that must be sealed.
   (def session-anonymous ((sid str) (abs-exp i64)) -> SessionData
     (make-sessiondata sid 0 0 abs-exp (FlashNone) t))
 
   ;; Authenticated user with the live role and session epoch loaded from the database.
-  (struct AuthUser
-    (id i64)
-    (role sym)
-    (epoch i64))
+  (struct AuthUser (id i64) (role sym) (epoch i64))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Route policy, context & response
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Route policy, context & response ==
   ;; Per-route policy resolved by the router before any action runs.
-  (struct RoutePolicy
-    (route-id i64)
-    (auth-mode sym)
-    (default-format sym))
+  (struct RoutePolicy (route-id i64) (auth-mode sym) (default-format sym))
 
   ;; Validated RoutePolicy: auth-mode 'session or 'bearer, default-format 'html or 'json.
   (def route-policy-make ((route-id i64) (auth-mode sym) (default-format sym)) -> (res/Result RoutePolicy str)
@@ -121,21 +92,11 @@
   ;; Controller context: the request, shell environment and entropy, matched policy, effective method, three
   ;; separate parameter namespaces (path, query, body), session, authenticated user and the viewer's CSRF token.
   (struct MvcCtx
-    (req wt/WebReq)
-    (env wt/ReqEnv)
-    (entropy MvcEntropy)
-    (policy RoutePolicy)
-    (effective-method str)
-    (path-params (map str str))
-    (query-params core/RawParams)
-    (body-params core/RawParams)
-    (session SessionData)
-    (user (? AuthUser))
-    (csrf-state (or str mw/CsrfVerified)))
-
+    (req wt/WebReq) (env wt/ReqEnv) (entropy MvcEntropy) (policy RoutePolicy) (effective-method str)
+    (path-params (map str str)) (query-params core/RawParams) (body-params core/RawParams) (session SessionData)
+    (user (? AuthUser)) (csrf-state (or str mw/CsrfVerified)))
   ;; Replace the CSRF state with exact caller-supplied text, including an explicit clear on rotation.
-  (def mvcctx-with-csrf-token ((ctx MvcCtx) (token str)) -> MvcCtx
-    (mvcctx-with-csrf-state ctx token))
+  (def mvcctx-with-csrf-token ((ctx MvcCtx) (token str)) -> MvcCtx (mvcctx-with-csrf-state ctx token))
 
   ;; Record the verified MAC for lazy remasking at the point of rendering.
   (def mvcctx-with-verified-csrf ((ctx MvcCtx) (verified mw/CsrfVerified)) -> MvcCtx
@@ -153,54 +114,26 @@
 
   ;; Token to render for the current context's session, including after explicit SID rotation.
   (def ctx-csrf ((ctx MvcCtx)) -> str (mvcctx-csrf-token ctx))
-
   ;; Route path parameter (path namespace only).
-  (def ctx-path-param ((ctx MvcCtx) (k str)) -> (? str)
-    (get (mvcctx-path-params ctx) k))
-
+  (def ctx-path-param ((ctx MvcCtx) (k str)) -> (? str) (get (mvcctx-path-params ctx) k))
   ;; Controller response: the web response, the session to seal (nil = unchanged) and the flash to carry.
-  (struct MvcResp
-    (web wt/WebResp)
-    (session-out (? SessionData))
-    (flash-out Flash))
-
+  (struct MvcResp (web wt/WebResp) (session-out (? SessionData)) (flash-out Flash))
   ;; MvcResp leaving the session untouched.
-  (def mvc-resp-of ((w wt/WebResp)) -> MvcResp
-    (make-mvcresp w nil (FlashNone)))
-
+  (def mvc-resp-of ((w wt/WebResp)) -> MvcResp (make-mvcresp w nil (FlashNone)))
   ;; MVC instance of the generic before-action outcome shared with touch.
   (type MvcBeforeOutcome (core/BeforeOutcome MvcCtx MvcResp))
-
   ;; Continue the before-action chain with ctx.
-  (def mvc-continue ((ctx MvcCtx)) -> MvcBeforeOutcome
-    (core/BeforeContinue ctx))
-
+  (def mvc-continue ((ctx MvcCtx)) -> MvcBeforeOutcome (core/BeforeContinue ctx))
   ;; Halt the before-action chain with r (the action never runs).
-  (def mvc-halt ((r MvcResp)) -> MvcBeforeOutcome
-    (core/BeforeHalt r))
+  (def mvc-halt ((r MvcResp)) -> MvcBeforeOutcome (core/BeforeHalt r))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Typed stream operations
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 3. Typed stream operations ==
   ;; DOM patch applied inside #aw-live-root. StreamSetAttrs ("attrs") is AlienLive-only: lv: channels on a
   ;; live-ns broker, never sent to /mvc/stream.js.
-  (data StreamAction
-    (StreamAppend)
-    (StreamPrepend)
-    (StreamReplace)
-    (StreamUpdate)
-    (StreamRemove)
-    (StreamSetAttrs))
-
+  (data StreamAction (StreamAppend) (StreamPrepend) (StreamReplace) (StreamUpdate) (StreamRemove) (StreamSetAttrs))
   ;; Validated stream patch: channel, contiguous per-channel sequence, action, "u-" target id and the opaque
   ;; materialized fragment (zero closures, so ACR send-safe). Minted only by stream-op-make.
-  (struct StreamOp
-    (channel str)
-    (seq i64)
-    (action StreamAction)
-    (target-id str)
-    (frag (? html/SafeHtmlFragment)))
+  (struct StreamOp (channel str) (seq i64) (action StreamAction) (target-id str) (frag (? html/SafeHtmlFragment)))
 
   ;; True iff every byte of s[i..n) is [a-z0-9_-] (plus ':' when colon is true).
   (def- name-bytes-p ((s str) (i i64) (n i64) (colon bool)) -> bool

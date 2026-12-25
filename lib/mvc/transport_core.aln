@@ -1,75 +1,49 @@
-;;; lib/mvc/transport_core.aln -- Pure transport configuration, origin/port validation, peer IP & drain types
-;;; Compile with: build/alien --caps none --strict-types --lib-dir lib ...
-;;; Strictly pure (--caps none): imports ONLY result, cidr, webauth, and web.types
-;;; (ZERO web.proxy, ZERO web.unified, ZERO mvc.model, ZERO acr_* imports).
+;;; MVC transport validation and drain policy. Keep origin, port and peer checks independent
+;;; of the proxy, server and actor runtime.
 
 (module mvc.transport_core
   (export
-    MVC-DEFAULT-DRAIN-GRACE-MS MVC-MAX-DRAIN-GRACE-MS MVC-TEARDOWN-BUDGET-MS
-    MVC-H1-MAX-NONCE-SLOT MVC-UNIFIED-NONCE-SLOT MVC-DIRECT-NONCE-SLOT
-    MVC-NONCE-SEQ-LIMIT MVC-NONCE-BLOCK-SIZE
-    MvcShutdownTrigger ShutdownNone ShutdownFlagFile
-    ShutdownOutcome ShutdownGraceful ShutdownDeadlineExpired
-    mvc-validate-drain-grace mvc-validate-shutdown-trigger
-    mvc-validate-unified-origin-port mvc-strip-peer-port
-    mvc-peer-is-loopback-p mvc-origin-is-loopback-http-p mvc-origin-https-p mvc-session-cookie-name-for-origin
-    mvc-has-forwarding-headers-p)
+    MVC-DEFAULT-DRAIN-GRACE-MS MVC-MAX-DRAIN-GRACE-MS MVC-TEARDOWN-BUDGET-MS MVC-H1-MAX-NONCE-SLOT
+    MVC-UNIFIED-NONCE-SLOT MVC-DIRECT-NONCE-SLOT MVC-NONCE-SEQ-LIMIT MVC-NONCE-BLOCK-SIZE
+    MvcShutdownTrigger
+    ShutdownNone ShutdownFlagFile ShutdownOutcome ShutdownGraceful ShutdownDeadlineExpired mvc-validate-drain-grace
+    mvc-validate-shutdown-trigger mvc-validate-unified-origin-port mvc-strip-peer-port mvc-peer-is-loopback-p
+    mvc-origin-is-loopback-http-p mvc-origin-https-p mvc-session-cookie-name-for-origin mvc-has-forwarding-headers-p)
 
   (import result :as res)
   (import cidr :as cidr)
   (import webauth :as wa)
   (import web.types :as wt)
-
   ;; Match the MVC runtime's TLS decision for the effective origin.
-  (def mvc-origin-https-p ((origin str)) -> bool
-    (string-eq-at origin 0 "https://"))
+  (def mvc-origin-https-p ((origin str)) -> bool (string-eq-at origin 0 "https://"))
 
   ;; Return the actual cookie wire name, not the base name configured in CookieCfg.
   (def mvc-session-cookie-name-for-origin ((origin str)) -> str
     (if (mvc-origin-https-p origin) "__Host-sid" "sid"))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 1. Timing, Nonce Slot & Shutdown Constants / ADTs
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 1. Timing, Nonce Slot & Shutdown Constants / ADTs ==
   ;; Default graceful handler admission drain grace period in milliseconds (15 s).
   (def MVC-DEFAULT-DRAIN-GRACE-MS () -> i64 15000)
-
   ;; Maximum permitted graceful handler admission drain grace period in milliseconds (5 min).
   (def MVC-MAX-DRAIN-GRACE-MS () -> i64 300000)
-
   ;; Shared Phase B monotonic teardown budget ceiling in milliseconds (28.0 s).
   (def MVC-TEARDOWN-BUDGET-MS () -> i64 28000)
-
   ;; Maximum AEAD nonce worker slot usable by plain H1 acceptors (15 + 16 * 999 = 15999).
   (def MVC-H1-MAX-NONCE-SLOT () -> i64 15999)
-
   ;; Dedicated AEAD nonce slot owned exclusively by unified transport shard issuers.
   (def MVC-UNIFIED-NONCE-SLOT () -> i64 65534)
-
   ;; Dedicated AEAD nonce slot owned exclusively by direct in-process mvc-dispatch.
   (def MVC-DIRECT-NONCE-SLOT () -> i64 65535)
-
   ;; Hard per-slot sequence ceiling (2^40, fitting comfortably inside the 48-bit wire field).
   (def MVC-NONCE-SEQ-LIMIT () -> i64 1099511627776)
-
   ;; Disjoint sequence range count granted by GateCmd to each unified nonce shard actor.
   (def MVC-NONCE-BLOCK-SIZE () -> i64 4096)
-
   ;; Supported asynchronous shutdown triggers for unified MVC servers.
-  (data MvcShutdownTrigger
-    (ShutdownNone)
-    (ShutdownFlagFile (path str) (poll-ms i64)))
-
+  (data MvcShutdownTrigger (ShutdownNone) (ShutdownFlagFile (path str) (poll-ms i64)))
   ;; Explicit two-phase shutdown outcome distinguishing confirmed clean stop from bounded timeout.
-  (data ShutdownOutcome
-    (ShutdownGraceful)
-    (ShutdownDeadlineExpired))
+  (data ShutdownOutcome (ShutdownGraceful) (ShutdownDeadlineExpired))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 2. Drain Grace & Shutdown Trigger Validation
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 2. Drain Grace & Shutdown Trigger Validation ==
   ;; Validate graceful drain grace window (0 <= grace-ms <= MVC-MAX-DRAIN-GRACE-MS).
   (def mvc-validate-drain-grace ((grace-ms i64)) -> (res/Result i64 str)
     (cond
@@ -112,13 +86,9 @@
             (res/Err "transport: shutdown flag poll-ms must be in 10..60000"))
            (t (res/Ok t)))))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 3. Strict Canonical Origin, Host & Port Validation
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 3. Strict Canonical Origin, Host & Port Validation ==
   ;; Return t when byte b is lowercase ASCII letter or digit.
-  (def- lower-alnum-p ((b i64)) -> bool
-    (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122))))
+  (def- lower-alnum-p ((b i64)) -> bool (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122))))
 
   ;; Return t when s[i..hi) contains only lowercase RFC 1123 DNS label bytes ([a-z0-9-]).
   (def- dns-label-bytes-p ((s str) (i i64) (hi i64)) -> bool
@@ -235,10 +205,7 @@
          (res/Err "transport: port == 0 is forbidden in production (test-only loopback override requires empty origin)")))
       (t (validate-concrete-origin origin u-port (or en-tls en-h3)))))
 
-  ;; ---------------------------------------------------------------------------
-  ;; 4. Unified Peer-IP Parsing, Loopback & Forwarding-Header Detection
-  ;; ---------------------------------------------------------------------------
-
+  ;; == 4. Unified Peer-IP Parsing, Loopback & Forwarding-Header Detection ==
   ;; Parse a strict port slice s[lo..hi) in 1..65535 without leading zeros.
   (def- valid-port-slice-p ((s str) (lo i64) (hi i64)) -> bool
     (let ((n (fx- hi lo)))
@@ -326,5 +293,4 @@
           (has-fwd-loop (cdr hs))))))
 
   ;; True iff any header on req is x-forwarded-* (any suffix), forwarded, x-real-ip, or via.
-  (def mvc-has-forwarding-headers-p ((req wt/WebReq)) -> bool
-    (has-fwd-loop (wt/webreq-headers req))))
+  (def mvc-has-forwarding-headers-p ((req wt/WebReq)) -> bool (has-fwd-loop (wt/webreq-headers req))))
