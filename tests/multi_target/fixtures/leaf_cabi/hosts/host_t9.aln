@@ -1,0 +1,28 @@
+;;; Test #9 full replay: check the emitted R11 u64 division/remainder bodies, not source-level arithmetic.
+(extern-c fast-div "lf_fast_sdivu" ((a u64) (b u64)) -> u64)
+(extern-c fast-rem "lf_fast_sremu" ((a u64) (b u64)) -> u64)
+
+;; Compare the exact two's-complement words and distinguish quotient from remainder failures.
+(def- check-cases (rows i) (!ffi)
+  (if (null rows)
+    0
+    (let* ((row (car rows)) (a (nth 0 row)) (b (nth 1 row)))
+      (cond
+        ((not (= (fast-div a b) (nth 2 row))) (fx+ 10 i))
+        ((not (= (fast-rem a b) (nth 3 row))) (fx+ 30 i))
+        (t (check-cases (cdr rows) (fx+ i 1)))))))
+
+;; Cover signed overflow, truncation, and the zero-divisor bailout to the sentinel slow body.
+(def main () -> i64 (!io !ffi)
+  (let* ((rows (list (list 9223372036854775808 18446744073709551615 9223372036854775808 0) ; INT64_MIN / -1
+                     (list 7 2 3 1)
+                     (list 18446744073709551609 2 18446744073709551613 18446744073709551615) ; -7 / 2
+                     (list 100 18446744073709551613 18446744073709551583 1) ; 100 / -3
+                     (list 9223372036854775808 1 9223372036854775808 0)
+                     (list 9223372036854775807 18446744073709551615 9223372036854775809 0)
+                     (list 9223372036854775808 2 13835058055282163712 0)))
+         (rc (check-cases rows 0)))
+    (cond
+      ((not (fx= rc 0)) rc)
+      ((or (not (= (fast-div 5 0) 3735928559)) (not (= (fast-rem 5 0) 3735928559))) 50)
+      (t (print "T9R_OK") 0))))

@@ -1,0 +1,46 @@
+;;; Test #7b: compare the non-strict i64 exports against their forced-slow entries.
+(import cabi_host_util :as u)
+
+(extern-c nar-id "nar_id" ((x i64)) -> i64)
+(extern-c nar-ret "nar_ret" ((x i64)) -> i64)
+(extern-c nar-add "nar_add" ((x i64)) -> i64)
+(extern-c slow-id "lf_slow_nar_id" ((x i64)) -> i64)
+(extern-c slow-ret "lf_slow_nar_ret" ((x i64)) -> i64)
+(extern-c slow-add "lf_slow_nar_add" ((x i64)) -> i64)
+
+;; Snapshot the error before the next call overwrites the library's last-error buffer.
+(def- error-text () (!ffi)
+  (let ((p (u/cabi-err)))
+    (if (= p 0) nil (ffi-read-cstr p 4096))))
+
+;; Call in sequence: compare both return values and exact error presence/text.
+(defmacro check-parity (name fast-call slow-call x)
+  `(let* ((got# ,fast-call) (err# (error-text)) (want# ,slow-call))
+     (u/cabi-chk-eq got# want# (cat ,name " value at " (str ,x)))
+     (u/cabi-chk (equal err# (error-text)) (cat ,name " error at " (str ,x)))))
+
+;; Exercise each ABI entry on both sides of the tagged boundary and at both i64 extremes.
+(def- check-cases (xs) (!io !ffi)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (check-parity "nar_id" (nar-id x) (slow-id x) x)
+      (check-parity "nar_ret" (nar-ret x) (slow-ret x) x)
+      (check-parity "nar_add" (nar-add x) (slow-add x) x)
+      (check-cases (cdr xs)))))
+
+;; GDB's id60 scenario must call nar_id only once; the parity arm also checks both boundary expectations.
+(def main () -> i64 (!io !ffi)
+  (let ((argv (sys-argv)))
+    (u/cabi-chk-eq (u/cabi-init) 0 "init")
+    (if (and (fx> (len argv) 1) (equal (nth 1 argv) "id60"))
+      (progn
+        (u/cabi-chk (and (= (nar-id 1152921504606846976) -9) (not (= (u/cabi-err) 0))) "id60 must bail")
+        (print "SC_OK"))
+      (progn
+        (check-cases (list 0 5 -5 1152921504606846975 -1152921504606846976 1152921504606846976 -1152921504606846977
+                           9223372036854775807 -9223372036854775808))
+        (u/cabi-chk (and (= (nar-id 1152921504606846976) -9) (not (= (u/cabi-err) 0))) "id60 must bail")
+        (u/cabi-chk (and (= (nar-add 1152921504606846975) 1152921504606846976) (= (u/cabi-err) 0)) "add at max fixnum")
+        (print "NS_OK")))
+    0))
