@@ -477,26 +477,50 @@
               (if (!= dummy 0) (put-u64! desc_out (shl (+ 8 tw) 3) (shl k 32)))
               (return 1))))))
 
+    ;; Expand newly seen RtOptimStateReg snapshots in place. A continuation must
+    ;; preserve the prior chunk's pending rounds and step bounds, even at 2^24.
+    (def- w6v_begin_states ((states (slice u8 mut)) (first i64) (n i64)) -> i64
+      (if (or (< first 0) (> first n) (> n 64) (< (len states) (shl n 6))) (return 0))
+      (let ((j i64 first))
+        (while (< j n)
+          (let* ((so i64 (shl j 6)) (nr i64 (load-u64 states (+ so 8)))
+                 (ar i64 (load-u64 states (+ so 16))) (ub i64 (load-u64 states (+ so 24)))
+                 (pend i64 (at states (+ so 32))) (exact i64 (at states (+ so 33))))
+            (field-put! W6vOptimState pend states so pend)
+            (field-put! W6vOptimState exact states so exact)
+            (put-u64! states (+ so 8) 0)
+            (field-put! W6vOptimState nr states so nr)
+            (field-put! W6vOptimState ar states so ar)
+            (field-put! W6vOptimState step_ub states so ub)
+            (field-put! W6vOptimState sb0 states so ub)
+            (field-put! W6vOptimState smin states so ub)
+            (field-put! W6vOptimState smax states so ub))
+          (set! j (+ j 1))))
+      (return 1))
+
     ;; Multi-state optimizer round & 2^24 float32 step-ceiling state machine (allocation-free chunked).
     ;; hdr_io (>= 48 B): [0]=n_steps(in), [8]=n_states(in),
-    ;;   [16]=mode_flags(in: bit0=commit, bit1=cont_chunk, bit2=no_finalize),
-    ;;   [24]=err_kind(out:1=round,2=ceil), [32]=refresh_idx(out), [40]=pad.
+    ;;   [16]=mode_flags(in: bit0=commit, bit1=cont_chunk, bit2=no_finalize, bit3=raw plan snapshots),
+    ;;   [24]=err_kind(out:1=round,2=ceil), [32]=refresh_idx(out), [40]=first new snapshot in raw mode.
+    ;; Raw mode takes the op kind instead of is_gnorm and derives the Muon no-step flag.
     ;; Step flags bit 8 (no_step, MUON_GNS_MULTI_STEP): the op never reads or advances the f32 step counter, so it
     ;; skips the 2^24 ceiling checks and the step bounds and only consumes the norm round (USE_NORM, no NO_ADVANCE).
     ;; Returns 1 ok, 0 hard error, -1 uncertain ceiling -> eager, -2 need host step refresh on states[refresh_idx].
     (def w6v_optim_rounds_step ((steps (slice u8)) (states (slice u8 mut))
                                 (hdr_io (slice u8 mut))) -> i64
       (let ((sn i64 (len steps)) (stn i64 (len states)) (hn i64 (len hdr_io)))
-        (if (or (< sn 0) (< stn 0) (< hn 48)) (return 0))
+        (if (or (< sn 0) (< stn 0) (< hn 48) (slice-null? hdr_io)
+                (and (> sn 0) (slice-null? steps)) (and (> stn 0) (slice-null? states))) (return 0))
         (let* ((n_steps i64 (load-u64 hdr_io 0)) (n_st i64 (load-u64 hdr_io 8))
                (mf i64 (load-u64 hdr_io 16))
                (commit i64 (bit-and mf 1)) (cont i64 (bit-and (shr mf 1) 1))
-               (no_fin i64 (bit-and (shr mf 2) 1)))
+               (no_fin i64 (bit-and (shr mf 2) 1)) (raw i64 (bit-and mf 8)))
           (if (or (< n_steps 0) (> n_steps 16384) (< n_st 0) (> n_st 1024)
                   (> n_steps (shr sn 4)) (> n_st (shr stn 6)))
             (return 0))
           (put-u64! hdr_io 24 0) (put-u64! hdr_io 32 0)
-          (if (= cont 0)
+          (if (and (!= raw 0) (= (call-leaf w6v_begin_states states (load-u64 hdr_io 40) n_st) 0)) (return 0))
+          (if (and (= raw 0) (= cont 0))
             (let ((j i64 0))
               (while (< j n_st)
                 (let* ((so i64 (shl j 6)) (ub i64 (field-get W6vOptimState step_ub states so)))
@@ -508,8 +532,9 @@
           (let ((need_eager i64 0) (oi i64 0))
             (while (< oi n_steps)
               (let* ((po i64 (shl oi 4))
-                     (is_gn i64 (field-get W6vOptimStep is_gnorm steps po))
-                     (fl i64 (field-get W6vOptimStep flags steps po))
+                     (kind i64 (field-get W6vOptimStep is_gnorm steps po))
+                     (is_gn i64 (if (= raw 0) kind (if (= kind 52) 1 0)))
+                     (fl i64 (bit-or (field-get W6vOptimStep flags steps po) (if (and (!= raw 0) (= kind 57)) 256 0)))
                      (idx i64 (field-get W6vOptimStep state_idx steps po)))
                 (if (or (< idx 0) (>= idx n_st)) (return 0))
                 (let ((so i64 (shl idx 6)))

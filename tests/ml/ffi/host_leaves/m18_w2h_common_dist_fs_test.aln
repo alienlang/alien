@@ -63,11 +63,37 @@
       "(def- read-str ((p int) (n i64)) -> str !ffi (read-str-loop p 0 n nil))")
     "\n"))
 
+;; Exercise the stamp-before-reject contract of resident references.
+(def- slot-cases () -> str
+  (string-join
+    (list
+      "(extern-c live \"cmn_as_live_slot\" ((s c-ptr) (n i64) (h i64) (ep i64) (tensor i64)) -> i64)"
+      "(extern-c refs \"cmn_as_refs_live\" ((s c-ptr) (n i64) (r c-ptr) (rn i64) (ep i64)) -> i64)"
+      ";; A stale generation cannot stamp a recycled slot or any following live reference."
+      "(def- resident-slots! () -> bool (!io !ffi)"
+      "  (let ((b (c-calloc 1 128)) (s (c-calloc 32768 224)))"
+      "    (ffi-write-u8 s 224 1) (ffi-write-i64 s 232 1) (ffi-write-u8 s 272 1)"
+      "    (chk! \"peek\" (= (live s 448 32769 0 1) 1))"
+      "    (chk! \"short, stale or invalid\" (and (= (live s 447 32769 8 1) 0) (= (live s 448 65537 8 1) 0)"
+      "       (= (live s 448 1 8 0) 0) (= (live s 448 32768 8 0) 0) (= (ffi-read-i64-fx s 384) 0)))"
+      "    (ffi-write-u8 s 280 1) (chk! \"state\" (= (live s 448 32769 9 0) 1))"
+      "    (chk! \"reject tensor after stamp\" (and (= (live s 448 32769 10 1) 0) (= (ffi-read-i64-fx s 384) 10)))"
+      "    (ffi-write-u8 b 0 3) (ffi-write-i64 b 8 32769)"
+      "    (chk! \"reject optimizer ref\" (and (= (refs s 7340032 b 16 12) 0) (= (ffi-read-i64-fx s 384) 12)))"
+      "    (ffi-write-u8 s 280 0)"
+      "    (chk! \"short table or bad stride\" (and (= (refs s 7340031 b 16 13) 0) (= (refs s 7340032 b 15 13) 0) (= (refs s 7340032 b -16 13) 0)))"
+      "    (ffi-write-i64 b 8 65537) (ffi-write-u8 b 16 3) (ffi-write-i64 b 24 32769)"
+      "    (chk! \"stale stops scan\" (and (= (refs s 7340032 b 32 14) 0) (= (ffi-read-i64-fx s 384) 12)))"
+      "    (ffi-write-u8 b 0 1) (chk! \"multi ref\" (and (= (refs s 7340032 b 32 15) 1) (= (ffi-read-i64-fx s 384) 15)))"
+      "    (c-free b) (c-free s) t))")
+    "\n"))
+
 ;; Direct C-ABI tests for rt_common_leaves.aln (incl. SHA-256 pos=64, table CRC32, PNG, bulk lowp).
 (def- driver-common-src () -> str
   (string-join
     (list
       "(def- test-common! () -> bool (!io !ffi)"
+      "  (resident-slots!)"
       "  (let ((b (c-calloc 1 256)) (o (c-calloc 1 256)) (ctx (c-calloc 1 112)) (w (c-calloc 1 256))"
       "        (tab (c-calloc 1 1024)) (cfg (c-calloc 1 1040)) (png (c-calloc 1 128)))"
       "    (chk! \"dt bf16==2\" (fx= (cmn-dt-sz 8) 2))"
@@ -294,6 +320,10 @@
       "#include \"ext/ml/alien_ml_rt.c\""
       "#undef main"
       "#include <assert.h>"
+      "static CUresult plan_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+      "static CUresult plan_read(void *p, CUdeviceptr d, size_t n) {"
+      "  (void)d; assert(n==sizeof(RtOptimStateImg)); RtOptimStateImg img={.step=16777216.0f};"
+      "  memcpy(p,&img,n); return CUDA_SUCCESS; }"
       "static uint32_t ref_f16_to_f32_bits(uint16_t h) {"
       "  uint32_t s = ((uint32_t)h & 0x8000u) << 16, e = ((uint32_t)h >> 10) & 0x1fu, m = (uint32_t)h & 0x03ffu;"
       "  if (e == 0x1fu) return s | (m ? (0x7fc00000u | (m << 13)) : 0x7f800000u);"
@@ -360,6 +390,40 @@
       "    assert(dws.out_watch_mask == 0 && dws.out_err_mask == 0); }"
       "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
       "  char ec[64] = {0}, eb[256] = {0};"
+      "  /* Check the complete scalar ABI, including the unused bytes after a narrow store. */"
+      "  const char *tok[]={\"0x7fc00001\",\"0x0000000000000001\",\"-2147483648\",\"4294967295\",\"-1\","
+      "    \"18446744073709551615\",\"-2\",\"0xffff\",\"0x8000\",\"255\"};"
+      "  const uint64_t want[]={0x7fc00001,1,2147483648ULL,UINT32_MAX,UINT64_MAX,UINT64_MAX,1,65535,32768,255};"
+      "  AlienArg a; uint64_t raw;"
+      "  for (int i=0;i<10;++i) { memset(&a,0xff,sizeof a); assert(rt_parse_scalar_val((RtDtype)i,tok[i],&a));"
+      "    memcpy(&raw,&a.val,8); assert(raw==want[i]); }"
+      "  assert(!rt_parse_scalar_val(DT_I32,\"-2147483649\",&a)); memcpy(&raw,&a.val,8); assert(!raw);"
+      "  /* Use real registry and plan structs: a new state in chunk two must not reset chunk one. */"
+      "  RtOptimCtx *cx = calloc(1, sizeof(*cx)); RtCompiledPlan *pl = calloc(1, sizeof(*pl)); assert(cx && pl);"
+      "  st->is_cuda = true; st->cu.optim_ctx = cx; RtPlanOptimTxn tx; RtPlanOp ops[66] = {0}; int idx[66];"
+      "  struct RtPlanAdamwMulti am[3] = {0}; pl->ops = ops; pl->optim_ops = idx; pl->n_optim_ops = 66;"
+      "  for (int i=0; i<3; ++i) am[i].state_ref = (RtPlanRef){REF_HANDLE, 0, 32769u+i};"
+      "  for (int i=0; i<2; ++i) { st->slots[1+i] = (RtSlot){.in_use=true,.is_cuda=true,.gen=1,.dtype=DT_F32,.numel=64};"
+      "    cx->states[63-i] = (RtOptimStateReg){.h=32769u+i,.step_ub=7,.step_exact=true}; }"
+      "  for (int i=0; i<66; ++i) { idx[i]=i; ops[i].kind=POP_ADAMW_MULTI; ops[i].adamw_multi=&am[i==64]; }"
+      "  assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==1 && tx.nsh==2);"
+      "  assert(cx->states[63].step_ub==7); rt_plan_optim_rounds_apply(&tx);"
+      "  assert(cx->states[63].step_ub==72 && cx->states[62].step_ub==8);"
+      "  am[0].flags=RT_OPTIM_F_USE_NORM; ops[65].adamw_multi=&am[2];"
+      "  assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb) && !strcmp(ec,\"ERR_STALE_HANDLE\"));"
+      "  ops[65].adamw_multi=&am[0]; assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb));"
+      "  assert(!strcmp(eb,\"USE_NORM requires a fresh finalized GRAD_NORM_MULTI\"));"
+      "  /* A sync advances the epoch. A ceiling error on retry must not restamp chunk two. */"
+      "  st->cu.cuStreamSynchronize=plan_sync; st->cu.cuMemcpyDtoH_v2=plan_read; st->comp_epoch=17;"
+      "  cx->states[63].step_ub=16777216; cx->states[63].step_exact=false; am[0].flags=0;"
+      "  assert(!rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb));"
+      "  assert(!strcmp(eb,\"optimizer step counter reached 2^24 float32 ceiling\") && st->cuda_syncs==1);"
+      "  assert(st->slots[1].last_use_epoch==18 && st->slots[2].last_use_epoch==17);"
+      "  for (int i=0;i<64;++i) ops[i].kind=POP_GRAD_NORM_MULTI;"
+      "  am[0].flags=RT_OPTIM_F_USE_NORM; assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==-1);"
+      "  ops[65].kind=POP_MUON_GNS_MULTI; assert(rt_plan_optim_rounds_prepare(st,pl,&tx,ec,eb,sizeof eb)==1);"
+      "  assert(tx.states[0].nr==64 && tx.states[0].ar==64 && tx.states[0].step_ub==16777216);"
+      "  free(cx); free(pl); memset(st,0,sizeof(*st)); ec[0]=eb[0]=0;"
       "  assert(rt_dist_init(st, 0, 0, 1, \"tcp\", \"127.0.0.1\", 0, \"w2h_tok\", 2000, ec, eb, sizeof(eb)));"
       "  assert(rt_dist_destroy(st, 0, ec, eb, sizeof(eb)));"
       "  free(st);"
@@ -577,7 +641,7 @@
                               (_n4 (wa/audit-fail-closed-hdr! (str cc) tmp "ext/ml/rt_dist_graph.h" "ALIEN_ML_HAVE_W2H_LEAVES" nil))
                               (_okn (print "[OK] Negative #error fail-closed verified on all 4 W2H headers"))
                               (_dc (wa/run-direct-cabi! (str cc) tmp "w2h_drv"
-                                                        (cat (driver-preamble) "\n" (driver-common-src) "\n" (ring-abi-cases) "\n"
+                                                        (cat (driver-preamble) "\n" (slot-cases) "\n" (driver-common-src) "\n" (ring-abi-cases) "\n"
                                                              (dma-abi-cases) "\n" (driver-dist-dma-dg-src) "\n")
                                                         objs "W2H_DIRECT_CABI_OK"))
                               (_ub (run-ubsan-host! tmp objs))
