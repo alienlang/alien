@@ -1894,6 +1894,7 @@
       (xrt-cmd-job "lib-dir-search-order" "" (xrt-aln-script repo "tests/tooling/lib_dir_search_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "cli-libdir-checkonly" "" (xrt-aln-script repo "tests/multi_target/cli_libdir_checkonly_test.aln" nil) env-s wd nil)
       (xrt-cmd-job "module-limit" "" (xrt-aln-script repo "tests/multi_target/module_limit_test.aln" nil) env-s wd 120)
+      (xrt-cmd-job "warm-cache" "" (xrt-aln-script repo "tests/tooling/warm_cache_test.aln" nil) env-s wd nil)
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap" "" (vec repo need-cd script-path "wire" "x86-64"))
       (xrt-mk-job 'tcp-check "tcp-wire-and-mailbox-cap (aarch64)" "" (vec repo need-cd script-path "wire" "aarch64"))
       (xrt-mk-job 'tcp-check "tcp-handshake-negative-auth" "" (vec repo need-cd script-path "auth" "x86-64"))
