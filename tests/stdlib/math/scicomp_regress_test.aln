@@ -3146,6 +3146,71 @@
             (f64-vec-bits-eq? y1 ref 0 n)
             (f64-vec-bits-eq? y8 ref 0 n))))))
 
+;; Sets d[i + j*step] = v for j in [0, cnt) to forge periodic interior rows that only row1 can reject.
+(def- patch-f64-stride ((d !f64-vec) (i i64) (step i64) (cnt i64) (v f64)) -> !f64-vec
+  (if (fx<= cnt 0) d (patch-f64-stride (f64-vec-set d i v) (fx+ i step) step (fx- cnt 1) v)))
+
+;; Adds delta to v[i + j*step] for j in [0, cnt) to forge periodic interior rows that only row1 can reject.
+(def- patch-i32-stride ((v !i32-vec) (i i64) (step i64) (cnt i64) (delta i64)) -> !i32-vec
+  (if (fx<= cnt 0) v
+    (patch-i32-stride (i32-vec-set v i (fx+ (i32-vec-ref v i) delta)) (fx+ i step) step (fx- cnt 1) delta)))
+
+;; Verifies r-st==1 multi-chunk (na > 256) parity/forgeries on 32x270 (row1 na=1335, edge na=1068), 4x18 min grid, and 200x200.
+(def- spmv-wide-r1-ok? () -> bool
+  (match (sp/csr-poisson-2d 32 270)
+    ((res/Err _) nil)
+    ((res/Ok a)
+     (match (sp/csr-poisson-2d 4 18)
+       ((res/Err _) nil)
+       ((res/Ok amin)
+        (match (sp/csr-poisson-2d 200 200)
+          ((res/Err _) nil)
+          ((res/Ok a200)
+           (let* ((n (sp/csrmatrix-nrows a))
+                  (nnz (sp/csr-nnz a))
+                  (ap (sp/csrmatrix-indptr a))
+                  (ai (sp/csrmatrix-indices a))
+                  (ad (sp/csrmatrix-data a))
+                  (x (spmv-signed-x (f64-vec-make n 0.0) 0 n))
+                  (k1 (i32-vec-ref ap 271))
+                  ;; Periodic interior forgeries (all 30 interior rows, stride 1348/270) isolate row1 verification:
+                  ;; row1 ai final chunk [1280, 1335), row1 ad last scalar-tail lane k1+1339, row1 last ap[538]
+                  (m-r1-ai (sp/make-csrmatrix n n ap
+                             (patch-i32-stride (i32-vec-add ai (i32-vec-make nnz 0)) (fx+ k1 1309) 1348 30 -1) ad))
+                  (m-r1-ad (sp/make-csrmatrix n n ap ai
+                             (patch-f64-stride (f64-vec-add ad (f64-vec-make nnz 0.0)) (fx+ k1 1339) 1348 30 9.25)))
+                  (m-r1-ap (sp/make-csrmatrix n n
+                             (patch-i32-stride (i32-vec-add ap (i32-vec-make (fx+ n 1) 0)) 538 270 30 1) ai ad))
+                  ;; Forged top-edge ai in final chunk (3 + 1030 = 1033 in [1024, 1068); must fail closed)
+                  (m-ed-ai (sp/make-csrmatrix n n ap (i32-vec-set (i32-vec-add ai (i32-vec-make nnz 0)) 1033 999999) ad))
+                  ;; Forged top-edge ad inside scalar tail only (3 + 4 + 1064 = 1071, outside [0, 1064))
+                  (m-ed-ad (sp/make-csrmatrix n n ap ai (f64-vec-set (f64-vec-add ad (f64-vec-make nnz 0.0)) 1071 7.75)))
+                  ;; Forged last top-edge ap[w-2] (+1/-1) and last bottom-edge ap[nr-2] (+1/-1)
+                  (ap-top-p (i32-vec-set (i32-vec-add ap (i32-vec-make (fx+ n 1) 0)) 268 (fx+ (i32-vec-ref ap 268) 1)))
+                  (ap-top-m (i32-vec-set (i32-vec-add ap (i32-vec-make (fx+ n 1) 0)) 268 (fx- (i32-vec-ref ap 268) 1)))
+                  (ap-bot-p (i32-vec-set (i32-vec-add ap (i32-vec-make (fx+ n 1) 0)) (fx- n 2) (fx+ (i32-vec-ref ap (fx- n 2)) 1)))
+                  (ap-bot-m (i32-vec-set (i32-vec-add ap (i32-vec-make (fx+ n 1) 0)) (fx- n 2) (fx- (i32-vec-ref ap (fx- n 2)) 1)))
+                  (m-top-ap-p (sp/make-csrmatrix n n ap-top-p ai ad))
+                  (m-top-ap-m (sp/make-csrmatrix n n ap-top-m ai ad))
+                  (m-bot-ap-p (sp/make-csrmatrix n n ap-bot-p ai ad))
+                  (m-bot-ap-m (sp/make-csrmatrix n n ap-bot-m ai ad))
+                  (nmin (sp/csrmatrix-nrows amin))
+                  (xmin (spmv-signed-x (f64-vec-make nmin 0.0) 0 nmin))
+                  (n200 (sp/csrmatrix-nrows a200))
+                  (x200 (spmv-signed-x (f64-vec-make n200 0.0) 0 n200)))
+             (and (spmv-both-bit-eq? a x)
+                  (spmv-both-bit-eq? m-r1-ai x)
+                  (spmv-both-bit-eq? m-r1-ad x)
+                  (spmv-both-bit-eq? m-r1-ap x)
+                  (not (fx= (f64-vec-len (sp/csr-spmv-par-into m-ed-ai x (f64-vec-make n 0.0))) n))
+                  (spmv-both-bit-eq? m-ed-ad x)
+                  (spmv-both-bit-eq? m-top-ap-p x)
+                  (spmv-both-bit-eq? m-top-ap-m x)
+                  (spmv-both-bit-eq? m-bot-ap-p x)
+                  (spmv-both-bit-eq? m-bot-ap-m x)
+                  (spmv-both-bit-eq? amin xmin)
+                  (spmv-both-bit-eq? a200 x200))))))))))
+
 ;; Verifies run-par8-dispatch zero-alloc verification, grid2d-edge-ok?, stencil5-neg1, tot=gcnt+3 clamping (h=5),
 ;; signed-zero IEEE-754 bit-exactness, forged top/bottom/interior edge fallback, and x-slice-safe? extreme/NaN bounds.
 (def reg-spmv-grid2d-par8-edge () -> bool
@@ -3194,7 +3259,8 @@
                (x-ovf (f64-vec-set (f64-vec-make n 1.0) 100 1.0e308))
                ;; x-slice-safe? NaN in last worker slice (must fail closed)
                (x-nan (f64-vec-set (f64-vec-make n 1.0) (fx- n 1) (f64/ 0.0 0.0))))
-          (and (spmv-both-bit-eq? a xs)
+          (and (spmv-wide-r1-ok?)
+               (spmv-both-bit-eq? a xs)
                (spmv-both-bit-eq? m-v2 xs)
                (spmv-both-bit-eq? m-top xs)
                (spmv-both-bit-eq? m-c0 (f64-vec-set xs 0 1.5))

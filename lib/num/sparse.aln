@@ -294,33 +294,34 @@
            (f64+ acc (f64+ (f64+ (f64* d1 d1) (f64* d2 d2)) (f64+ (f64* d3 d3) (f64* d4 d4)))))))))
 
   ;; Recursive 5-way L2-tiled zero-store block-induction f64 periodic verifier: returns 0.0 iff all gd steps match.
-  ;; Picks a 5^k-1 tile (624 when stride < 700, else 24) and threads acc so tiling and remainder execute in O(1) stack.
-  (def- ad-verify-rec ((ad &f64-vec) (base i64) (stride i64) (gd i64) (acc f64)) -> f64
+  ;; When cnt > 0 (gd=1 contiguous r-st==1 mode), compares cnt consecutive elements shifted by stride in one pass.
+  (def- ad-verify-rec ((ad &f64-vec) (base i64) (stride i64) (gd i64) (cnt i64) (acc f64)) -> f64
     (let ((tile (if (fx< stride 700) 624 24)))
       (cond
         ((fx<= gd 0) acc)
         ((and (fx> gd (fx+ tile 5)) (fx> (fx* gd stride) 65536))
-         (ad-verify-rec ad (fx+ base (fx* tile stride)) stride (fx- gd tile)
-                        (ad-verify-rec ad base stride tile acc)))
+         (ad-verify-rec ad (fx+ base (fx* tile stride)) stride (fx- gd tile) 0
+                        (ad-verify-rec ad base stride tile 0 acc)))
         ((fx< gd 4)
-         (let* ((p1 (fx+ base stride))
+         (let* ((ln (if (fx> cnt 0) cnt stride))
+                (p1 (fx+ base stride))
                 (p2 (if (fx>= gd 2) (fx+ p1 stride) base))
                 (p3 (if (fx>= gd 3) (fx+ p2 stride) base))
-                (n8 (fxand stride -8))
+                (n8 (fxand ln -8))
                 (s0 (ad-ref4-loop ad base p1 p2 p3 base 0 n8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0)))
-           (f64+ acc (ad-ref4-tail ad base p1 p2 p3 base n8 stride s0))))
+           (f64+ acc (ad-ref4-tail ad base p1 p2 p3 base n8 ln s0))))
         (t
          (let* ((q (fx/ (fx+ gd 1) 5))
                 (done (fx- (fx* 5 q) 1))
                 (rem (fx- gd done))
                 (blen (fx* q stride))
                 (n8 (fxand blen -8))
-                (s0 (if (fx> q 1) (ad-verify-rec ad base stride (fx- q 1) acc) acc))
+                (s0 (if (fx> q 1) (ad-verify-rec ad base stride (fx- q 1) 0 acc) acc))
                 (p1 (fx+ base blen)) (p2 (fx+ p1 blen)) (p3 (fx+ p2 blen)) (p4 (fx+ p3 blen))
                 (s1 (ad-ref4-loop ad base p1 p2 p3 p4 0 n8 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
                 (s2 (f64+ s0 (ad-ref4-tail ad base p1 p2 p3 p4 n8 blen s1))))
            (if (fx> rem 0)
-             (ad-verify-rec ad (fx+ base (fx* done stride)) stride rem s2)
+             (ad-verify-rec ad (fx+ base (fx* done stride)) stride rem 0 s2)
              s2))))))
 
   ;; True when |v| is strictly inside (1e-50, 1e90), guaranteeing (a - v)^2 never underflows to 0.0 for any a != v
@@ -550,17 +551,25 @@
       (f64+ (f64+ (f64+ (f64+ 0.0 (f64* a0 (f64-vec-ref x i0))) (f64* a1 (f64-vec-ref x i1)))
                   (f64* a2 (f64-vec-ref x i2))) (f64* a3 (f64-vec-ref x i3)))))
 
-  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad using recursive 5-way block induction:
-  ;; reuses one fresh 256-lane L1 tmp across ap and ai with a single i32-or-all reduction.
+  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad: uses single-pass contiguous checks when r-st==1
+  ;; (row1-ok?, edge-ok?) and 5-way block induction on interior slices, sharing one 256-lane L1 tmp (1 KiB).
   (def- grid2d-verify-slice ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
                              (r-st i64) (ap-st i64) (ai-st i64) (ad-st i64)
                              (r0 i64) (k0 i64) (gd i64) (tag str)) -> i64
     (if (fx< (len tag) 0)
       (grid2d-verify-slice ap ai ad r-st ap-st ai-st ad-st r0 k0 gd tag)
-      (let* (((t1 !i32-vec) (i32-verify-rec (i32-vec-make 256 0) ap r0 r-st ap-st gd 256))
-             ((t2 !i32-vec) (i32-verify-rec t1 ai k0 ad-st ai-st gd 256))
-             (o (i32-or-all t2 0 256 0))
-             (d (ad-verify-rec ad k0 ad-st gd 0.0)))
+      (let* ((fast (and (fx= r-st 1) (fx> gd 0) (fx> ad-st 0)))
+             (na (if fast (fx* gd ad-st) 0))
+             (csz (if (and fast (fx< na 256)) na 256))
+             ((t0 !i32-vec) (i32-vec-make csz 0))
+             ((t2 !i32-vec)
+              (if fast
+                (i32-sub-chunks (i32-sub-chunks t0 ap r0 (fx+ r0 1) ap-st gd csz)
+                                ai k0 (fx+ k0 ad-st) ai-st na csz)
+                (i32-verify-rec (i32-verify-rec t0 ap r0 r-st ap-st gd 256)
+                                ai k0 ad-st ai-st gd 256)))
+             (o (i32-or-all t2 0 csz 0))
+             (d (ad-verify-rec ad k0 ad-st (if fast 1 gd) na 0.0)))
         (if (and (fx= o 0) (f64= d 0.0)) 0 1))))
 
   ;; Non-acyclic 4-entry row matcher verifying columns c0..c3 and values u0..u3 (1 Wasm32 copy across 3 calls).
