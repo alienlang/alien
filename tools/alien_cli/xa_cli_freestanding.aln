@@ -54,6 +54,7 @@
     (print "")
     (print "Freestanding / Native Typed Alien-S (--target *-none or --alien-s --out-obj) & --lean --alien-s:")
     (print "  --alien-s                 Typed Alien-S mode (implied on *-none; enables native .o on Apple/Android/Linux; selects Alien-S in --lean)")
+    (print "                            also implied when --file ends in .als and --out-obj, --out-bin or --lean is given")
     (print "  --quoted-def <d1,d2,...>  Extract Typed Alien-S forms from 0-arg quoted defs in --file (repeatable)")
     (print "  --out-bin <path>          Emit flat position-independent machine code bytes")
     (print "  --emit-symmap <path>      Emit deterministic symbol/layout/reloc/SHA-256 manifest (.json for JSON)")
@@ -127,6 +128,18 @@
     ((equal k "hidden") "--hidden")
     ((equal k "tls-model") "--tls-model")
     (t (xac-flag-for-key opts k))))
+
+;; True when p names a Typed Alien-S source: an exact `.als` extension after a nonempty stem, so `.als` and `d/.als` are not.
+(def- xac-als-path-p ((p any)) -> bool
+  (and (stringp p) (fx> (len p) 4) (string-eq-at p (fx- (len p) 4) ".als") (not (fx= (at p (fx- (len p) 5)) 47))))
+
+;; A `.als` --file implies --alien-s wherever that mode exists without a *-none target: --lean, --out-obj and --out-bin.
+;; Every other mode treats `.als` exactly like `.aln`, and an explicit --alien-s works with either extension.
+(def xac-als-opts ((opts xac-Opts)) -> xac-Opts
+  (if (and (xac-als-path-p (get opts "file"))
+           (or (get opts "lean") (get opts "out-obj") (get opts "out-bin")))
+    (put opts "alien-s" t)
+    opts))
 
 ;; True when CLI options select Typed Alien-S native compilation (`*-none` target or `--alien-s` without `--lean`).
 (def xac-alien-s-compile-p ((opts xac-Opts)) -> bool

@@ -806,10 +806,10 @@
         (t (splice-c-lines-loop txt (fx+ i 1) n (strbuf-push-byte! sb b)))))))
 
 ;; Check whether a source file contains `tok` in live code (whole-identifier match).
-;; For `.aln` files, strips `;` comments while keeping AIR label strings; for C/H files,
+;; For `.aln`/`.als` files, strips `;` comments while keeping AIR label strings; for C/H files,
 ;; applies ISO C11 trigraph decoding and line splicing then strips comments, char literals, and string literals.
 (def- source-has-live-token-p ((path str) (txt str) (tok str)) -> bool
-  (if (s/ends-with path ".aln")
+  (if (or (s/ends-with path ".aln") (s/ends-with path ".als"))
     (let ((code (strip-aln-comments-loop txt 0 (len txt) nil nil (strbuf-new (len txt)))))
       (has-sym-word-loop code tok 0 (len code) (len tok)))
     (let* ((decoded (decode-c-trigraphs-loop txt 0 (len txt) (strbuf-new (len txt))))

@@ -13,7 +13,8 @@
 ;;; 16 MiB); clients that spawn servers over socketpairs (VS Code, Neovim) should launch
 ;;; `sh -c 'cat | exec "$0"' <binary>`.
 ;;; Diagnostics come from the in-process reader and from `alien --json --emit-air` (an unsaved buffer is checked
-;;; as a copy in a private temporary directory); formatting runs alien-fmt. Exit codes: 0 after shutdown and exit,
+;;; as a copy in a private temporary directory). A `.als` document is Typed Alien-S, so it is checked with --alien-s and
+;;; is clean when any supported target accepts it. Formatting runs alien-fmt. Exit codes: 0 after shutdown and exit,
 ;;; 1 otherwise, 2 usage error.
 
 (import devtools.lsp :as lsp)
@@ -188,12 +189,110 @@
 (def- with-srv ((run Run) (srv lsp/Server)) -> Run
   (make-run srv (run-tmp run) (run-code run) (run-seq run)))
 
-;; Safe file name for a temporary copy: the document's base name when it is a plain .aln name.
+;; True when the base name of p is a nonempty stem followed by the four-byte extension ext (so `d/.als` has none).
+(def- ext-p ((p str) (ext str)) -> bool
+  (and (> (len p) 4) (equal (sub p (- (len p) 4) (len p)) ext) (not (= (byte p (- (len p) 5)) 47))))
+
+;; Safe file name for a temporary copy: the document's base name when it is a plain .aln or .als name.
 (def- copy-name ((p str)) -> str
   (let ((b (if (> (len p) 0) (sh/basename p) "")))
-    (if (and (> (len b) 4) (equal (sub b (- (len b) 4) (len b)) ".aln") (lsp/module-rel-path (sub b 0 (- (len b) 4))))
-      b
-      "buffer.aln")))
+    (cond
+      ((and (or (ext-p b ".aln") (ext-p b ".als")) (lsp/module-rel-path (sub b 0 (- (len b) 4)))) b)
+      ((ext-p b ".als") "buffer.als")
+      (t "buffer.aln"))))
+
+;; Typed Alien-S check commands, one per target. Every opt-in feature the target has is allowed: the server cannot know
+;; the build's flags, and a missing flag is not an error in the document.
+(def- als-argvs ((alien str) (file str) (obj str)) -> (list (list str))
+  (let ((argv (lambda ((tgt str) (allow (list str))) -> (list str)
+                (append (list alien "--json" "--alien-s" "--file" file "--out-obj" obj "--target" tgt "--allow-fp-simd"
+                              "--allow-static-mut" "--allow-bounded-recursion") allow))))
+    (list (funcall argv "x86-64-linux" (list "--allow-crc32" "--allow-syscall" "--allow-tls"))
+          (funcall argv "x86-64-none" (list "--allow-crc32" "--allow-syscall" "--allow-priv-isa"))
+          (funcall argv "aarch64-linux" (list "--allow-crc32" "--allow-syscall" "--allow-tls"))
+          (funcall argv "aarch64-none" (list "--allow-crc32" "--allow-syscall" "--allow-priv-isa"))
+          (funcall argv "wasm32-none" (list "--allow-wasm-grow" "--allow-wasm-atomics")))))
+
+;; Result of the first command that succeeds, else of the first command (first is nil until one has run).
+(def- first-ok ((cmds (list (list str))) (first any)) -> any !exec
+  (if (null cmds)
+    first
+    (let ((r (sh/exec-timeout 20 nil (car cmds) "")))
+      (if (= (at r 0) 0) r (first-ok (cdr cmds) (if (null first) r first))))))
+
+;; True when xs is a proper list.
+(def- proper-list-p ((xs any)) -> bool
+  (cond ((null xs) t) ((pairp xs) (proper-list-p (cdr xs))) (t nil)))
+
+;; True when ps is a proper list of typed leaf parameter pairs `((sym type) ...)`.
+(def- leaf-params-p ((ps any)) -> bool
+  (cond
+    ((null ps) t)
+    ((not (pairp ps)) nil)
+    (t
+     (let ((p (car ps)))
+       (and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p)) (null (cddr p))
+            (leaf-params-p (cdr ps)))))))
+
+;; True when f has the structural shape of a Typed Alien-S leaf `(def|def- sym (params) -> ret body...)`.
+(def- leaf-def-p ((f any)) -> bool
+  (and (proper-list-p f) (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-))
+       (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+       (pairp (cddr f)) (leaf-params-p (car (cddr f)))
+       (let ((rest (cdr (cddr f))))
+         (and (pairp rest) (eq (car rest) '->)
+              (pairp (cdr rest)) (not (null (cadr rest)))
+              (pairp (cddr rest))))))
+
+;; True when a list of forms holds a structurally valid leaf definition.
+(def- has-leaf-def-loop ((fs any)) -> bool
+  (and (pairp fs) (or (leaf-def-p (car fs)) (has-leaf-def-loop (cdr fs)))))
+
+;; True when fs is a proper list holding a structurally valid leaf definition.
+(def- has-leaf-def-p ((fs any)) -> bool
+  (and (proper-list-p fs) (has-leaf-def-loop fs)))
+
+;; Last element of a list, or nil.
+(def- last-of ((xs any)) -> any
+  (cond ((not (pairp xs)) nil) ((pairp (cdr xs)) (last-of (cdr xs))) (t (car xs))))
+
+;; True when some form, at top level or in a module, is `(def name () '(... (def <sym> (<params>) -> <ret> ...) ...))`.
+(def- quoted-defs-p ((fs any)) -> bool
+  (if (not (pairp fs))
+    nil
+    (let* ((f (car fs)) (h (if (pairp f) (car f) nil)) (body (last-of f)))
+      (cond
+        ((and (eq h 'module) (pairp (cdr f))) (quoted-defs-p (append (cddr f) (cdr fs))))
+        ((and (proper-list-p f) (or (eq h 'def) (eq h 'def-))
+              (pairp (cdr f)) (symbolp (cadr f)) (not (null (cadr f)))
+              (pairp (cddr f)) (null (car (cddr f))) (pairp (cdr (cddr f)))
+              (pairp body) (eq (car body) 'quote) (pairp (cdr body)) (null (cddr body))
+              (has-leaf-def-p (cadr body))) t)
+        (t (quoted-defs-p (cdr fs)))))))
+
+;; True when file parses and holds a quoted leaf def.
+(def- quoted-wrapper-p ((file str)) -> bool (!fs-ro !try)
+  (let ((r (try-parse-lisp (sh/read-file-or file ""))))
+    (and (eq (at r 0) 'ok) (quoted-defs-p (at r 1)))))
+
+;; Failed check result for a `.als` file that has no scratch directory for its throwaway object.
+(def- no-scratch () -> any
+  (vec 1 "{\"ok\":false,\"stage\":\"compile\",\"kind\":\"io_error\",\"fn\":\"\",\"error\":\"alien-lsp: cannot create a scratch directory to check this .als file\",\"rc\":1}" ""))
+
+;; Failed check result for a `.als` file when no `alien` compiler is discoverable.
+(def- no-compiler () -> any
+  (vec 1 "{\"ok\":false,\"stage\":\"compile\",\"kind\":\"check_unavailable\",\"fn\":\"\",\"error\":\"alien-lsp: alien compiler not found to check this .als file\",\"rc\":1}" ""))
+
+;; Compiler check of file as #(rc out err): `.als` through --alien-s with a throwaway object in scratch directory dir, an
+;; error when there is none. Everything else goes through the regular check, and so does a `.als` file with no leaf of its
+;; own whose leaves sit in quoted hosted defs (--quoted-def).
+(def- check-file ((env Env) (lib str) (file str) (dir str) (strict bool) (caps str)) -> any (!fs-ro !exec !try)
+  (let* ((als (ext-p file ".als"))
+         (r (cond ((not als) nil) ((= (len dir) 0) (no-scratch))
+                  (t (first-ok (als-argvs (env-alien env) file (sh/path-join dir "check.o")) nil)))))
+    (if (or (not als) (and (not (= (at r 0) 0)) (contains (at r 1) "module contains zero leaf definitions") (quoted-wrapper-p file)))
+      (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) lib file strict caps) "")
+      r)))
 
 ;; True when every ancestor directory of absolute path p is a real non-symlink directory (no "." or "..").
 (def- parent-ok-p ((p str)) -> bool (!fs-ro !try)
@@ -209,14 +308,17 @@
 ;; Runs the compiler check of a document: its own file when the buffer matches disk, else a copy in a fresh scratch
 ;; directory that is removed as soon as the check ends.
 (def- run-check ((env Env) (run Run) (uri str) (ver i64) (p str) (text str)) -> Run (!io !fs !exec !try)
-  (let* ((disk (same-on-disk p text))
-         (dir (if disk "" (call-dir run)))
+  (let* ((als (ext-p p ".als"))
+         (has-alien (> (len (env-alien env)) 0))
+         (disk (and has-alien (same-on-disk p text)))
+         (dir (if (or (not has-alien) (and disk (not als))) "" (call-dir run)))
          (file (cond (disk p) ((> (len dir) 0) (sh/path-join dir (copy-name p))) (t "")))
-         (wrote (or disk (and (> (len file) 0) (sh/write-atomic file text 384))))
+         (wrote (and has-alien (or disk (and (> (len file) 0) (sh/write-atomic file text 384)))))
          (srv (run-srv run))
-         (res (if (and wrote (> (len (env-alien env)) 0))
-                (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) (lsp/server-lib srv) file (lsp/server-strict srv) (lsp/server-caps srv)) "")
-                nil))
+         (res (cond ((not has-alien) (if als (no-compiler) nil))
+                    (wrote (check-file env (lsp/server-lib srv) file dir (lsp/server-strict srv) (lsp/server-caps srv)))
+                    (als (no-scratch))
+                    (t nil)))
          (_d (drop-dir dir)))
     (if (null res)
       (next-seq run)
@@ -306,6 +408,13 @@
         (warn (cat "command failed: " (fail-text res)))
         (match cmd
           ((lsp/CLoad m _ _) (with-srv run (lsp/server-missing-module (run-srv run) m)))
+          ((lsp/CCheck uri ver p _)
+           (if (ext-p p ".als")
+             (let ((o (lsp/server-check-done (run-srv run) uri ver t 1
+                        "{\"ok\":false,\"stage\":\"compile\",\"kind\":\"check_unavailable\",\"fn\":\"\",\"error\":\"alien-lsp: internal error checking .als file\",\"rc\":1}" "")))
+               (send-all (lsp/out-msgs o))
+               (with-srv run (lsp/out-srv o)))
+             run))
           ((lsp/CFmt id _ _ _) (progn (emit (lsp/error-response id -32803 (cat "formatting failed: " (fail-text res)))) run))
           (_ run))))))
 
@@ -346,6 +455,27 @@
   (let ((r (xa-try (lambda () (lsp/request-id body)))))
     (if (eq (at r 0) 'ok) (at r 1) (lsp/JNull))))
 
+;; True when msg is a premature empty publishDiagnostics notification for a `.als` document with a pending CCheck in cmds.
+(def- als-pending-msg-p ((msg str) (cmds (list lsp/Cmd))) -> bool
+  (cond
+    ((null cmds) nil)
+    (t
+     (match (car cmds)
+       ((lsp/CCheck uri ver p _)
+        (if (and (ext-p p ".als")
+                 (contains msg "\"method\":\"textDocument/publishDiagnostics\"")
+                 (contains msg (cat "\"uri\":" (lsp/json-quote uri) ",\"version\":" (str ver) ",\"diagnostics\":[]")))
+          t
+          (als-pending-msg-p msg (cdr cmds))))
+       (_ (als-pending-msg-p msg (cdr cmds)))))))
+
+;; Drops premature empty publishDiagnostics notifications for `.als` documents whose compiler check is queued in cmds.
+(def- filter-out-msgs ((msgs (list str)) (cmds (list lsp/Cmd)) (acc (list str))) -> (list str)
+  (if (null msgs)
+    (reverse acc)
+    (let ((m (car msgs)))
+      (filter-out-msgs (cdr msgs) cmds (if (als-pending-msg-p m cmds) acc (cons m acc))))))
+
 ;; Handles one message body: the pure step under a fault boundary, then its messages and commands; initialization
 ;; follow-up and every command run under their own fault boundaries.
 (def- process ((env Env) (run Run) (body str)) -> Run (!io !fs !exec !try)
@@ -362,7 +492,7 @@
                      ((null ai) srv2)
                      ((eq (at ai 0) 'ok) (at ai 1))
                      (t (progn (warn (cat "initialization follow-up failed: " (fail-text ai))) srv2)))))
-        (send-all (lsp/out-msgs o))
+        (send-all (filter-out-msgs (lsp/out-msgs o) (lsp/out-cmds o) nil))
         (run-cmds env (with-srv run srv3) (lsp/out-cmds o))))))
 
 ;; Status when input ends without an exit notification.
@@ -428,13 +558,17 @@
     (if (not (stringp text))
       (progn (warn (cat "cannot read " p)) 1)
       (let* ((ap (let ((a (abs-or-empty p))) (if (> (len a) 0) a p)))
+             (als (ext-p ap ".als"))
+             (has-alien (> (len (env-alien env)) 0))
              (lib (if (> (len (env-repo env)) 0) (sh/path-join (env-repo env) "lib") ""))
-             (res (if (> (len (env-alien env)) 0)
-                    (sh/exec-timeout 60 nil (lsp/check-argv (env-alien env) lib ap nil "") "")
-                    (vec 0 "" "")))
+             (dir (if (and als has-alien) (make-tmp) ""))
+             (res (cond (has-alien (check-file env lib ap dir nil ""))
+                        (als (no-compiler))
+                        (t (vec 0 "" ""))))
+             (_d (drop-dir dir))
              (diags (lsp/compiler-diag-json text nil (at res 0) (at res 1) (at res 2))))
         (print (cat "{\"index\":" (lsp/oneshot-json (lsp/path-to-uri ap) text) ",\"diagnostics\":" diags "}"))
-        0))))
+        (if (and als (or (not has-alien) (= (len dir) 0))) 1 0)))))
 
 ;; Usage text.
 (def- usage () -> str
@@ -532,6 +666,72 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
         (sh/rm-rf tmp)
         t7))))
 
+;; Checks one `.als` text through check-file: rc and combined output.
+(def- als-case ((env Env) (dir str) (text str)) -> (pair i64 str) (!fs !exec !try)
+  (let* ((f (sh/path-join dir (copy-name "/x/leaf.als"))) (_w (write-file f text)) (r (check-file env "" f dir nil "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Minimal stdio session that opens one document, shuts down and exits.
+(def- open-only-session ((uri str) (text str)) -> str
+  (cat (req 1 "initialize" "{\"capabilities\":{},\"rootUri\":null}")
+       (note "initialized" "{}")
+       (note "textDocument/didOpen" (cat "{\"textDocument\":{\"uri\":" (lsp/json-quote uri) ",\"languageId\":\"alien\",\"version\":1,\"text\":" (lsp/json-quote text) "}}"))
+       (req 2 "shutdown" "null")
+       (note "exit" "{}")))
+
+;; Live subprocess checks for `.als` fail-closed behavior: missing compiler (oneshot + stdio) and no premature diagnostics:[].
+(def- als-live-checks ((dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let* ((bin (abs-or-empty (car (sys-argv))))
+         (iso (sh/path-join dir "lsp-bin"))
+         (leaf (sh/path-join dir "ok.als"))
+         (bad-src "(def f ((a i64)) -> i64\n  (return (+ a (cons 1 2))))\n")
+         (_w (write-file leaf "(def f ((a i64)) -> i64\n  (return (+ a 1)))\n"))
+         (_cp (sys-exec (list "/bin/cp" bin iso) ""))
+         (m-one (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "cd \"$1\" && env -i PATH=/usr/bin:/bin \"$2\" --oneshot-index \"$3\"" "_" dir iso leaf) ""))
+         (t1 (check tally (and (= (at m-one 0) 1) (contains (at m-one 1) "check_unavailable") (not (contains (at m-one 1) "\"diagnostics\":[]")))
+                    ".als --oneshot-index without compiler emits check_unavailable and exits 1"
+                    (cat "rc=" (str (at m-one 0)) " out=" (at m-one 1) " err=" (at m-one 2))))
+         (m-std (sh/exec-timeout 30 nil (list "/bin/sh" "-c" "cd \"$1\" && env -i PATH=/usr/bin:/bin \"$2\" --stdio" "_" dir iso)
+                  (open-only-session (cat "file://" leaf) "(def f ((a i64)) -> i64\n  (return (+ a 1)))\n")))
+         (t2 (check t1 (and (= (at m-std 0) 0) (contains (at m-std 1) "check_unavailable") (not (contains (at m-std 1) "\"diagnostics\":[]")))
+                    ".als stdio without compiler emits check_unavailable and no empty diagnostics:[]"
+                    (cat "rc=" (str (at m-std 0)) " out=" (sub (at m-std 1) 0 (min2 400 (len (at m-std 1)))))))
+         (nopre (sh/exec-timeout 60 nil (list bin "--stdio")
+                  (open-only-session (cat "file://" (sh/path-join dir "bad.als")) bad-src)))
+         (t3 (check t2 (and (= (at nopre 0) 0) (contains (at nopre 1) "Alien-S: ") (not (contains (at nopre 1) "\"diagnostics\":[]")))
+                    ".als stdio publishes no premature empty diagnostics:[] before Typed Alien-S check"
+                    (cat "rc=" (str (at nopre 0)) " out=" (sub (at nopre 1) 0 (min2 400 (len (at nopre 1))))))))
+    t3))
+
+;; `.als` documents: name handling, a clean leaf, a rejected leaf, an AArch64-only leaf, quoted-def validation and fail-closed checks.
+(def- als-checks ((env Env) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec !try)
+  (let ((t1 (check tally (and (equal (copy-name "/d/a.als") "a.als") (equal (copy-name "/d/a-b c.als") "buffer.als")
+                              (equal (copy-name "/d/a.aln") "a.aln") (equal (copy-name "/d/.als") "buffer.aln")
+                              (not (ext-p "/d/.als" ".als")) (not (ext-p ".als" ".als")))
+                   "temporary copies keep the .als extension" ""))
+        (dir (make-tmp)))
+    (if (or (= (len (env-alien env)) 0) (= (len dir) 0))
+      (progn (print "[SKIP] .als diagnostics: alien CLI or scratch directory not found") t1)
+      (let* ((ok (als-case env dir "(def f ((a i64)) -> i64\n  (return (+ a 1)))\n"))
+             (bad (als-case env dir "(def f ((a i64)) -> i64\n  (return (+ a (cons 1 2))))\n"))
+             (a64 (als-case env dir "(def f () -> i64\n  (return (a64-mrs CNTVCT_EL0)))\n"))
+             (quo (als-case env dir "(def leaves-src ()\n  '((def f ((a i64)) -> i64\n      (return a))))\n"))
+             (t2 (check t1 (= (car ok) 0) ".als leaf is clean" (cdr ok)))
+             (t3 (check t2 (and (not (= (car bad) 0)) (contains (cdr bad) "Alien-S: ")) ".als leaf error is a Typed Alien-S diagnostic" (cdr bad)))
+             (t4 (check t3 (= (car a64) 0) ".als leaf for another target is clean" (cdr a64)))
+             (t5 (check t4 (= (car quo) 0) ".als quoted-def wrapper uses the hosted check" (cdr quo)))
+             (hos (als-case env dir "(def f () 42)\n"))
+             (t6 (check t5 (and (not (= (car hos) 0)) (contains (cdr hos) "zero leaf definitions")) ".als file without a leaf is an error" (cdr hos)))
+             (dat (als-case env dir "(def table () '((a 1) (b 2)))\n"))
+             (t7 (check t6 (not (= (car dat) 0)) ".als file with quoted data only is an error" (cdr dat)))
+             (qbad (als-case env dir "(def table () '((def)))\n"))
+             (t8 (check t7 (and (not (= (car qbad) 0)) (contains (cdr qbad) "zero leaf definitions")) ".als file with bare quoted (def) is an error" (cdr qbad)))
+             (nod (check-file env "" (sh/path-join dir "leaf.als") "" nil ""))
+             (t9 (check t8 (and (= (at nod 0) 1) (contains (at nod 1) "cannot create a scratch directory")) ".als check without a scratch directory is an error" ""))
+             (t10 (als-live-checks dir t9)))
+        (drop-dir dir)
+        t10))))
+
 ;; Self-test entry: pure session, then a live stdio session (compiler diagnostics, formatting) against this binary.
 (def- self-test ((env Env)) -> i64 (!io !fs !exec !try)
   (let* ((o (lsp/session-run (lsp/server-new) (demo-session "file:///tmp/alien-lsp-demo.aln" (demo-text))))
@@ -541,7 +741,7 @@ Environment: ALIEN_BIN, ALIEN_FMT (tool paths), ALIEN_LSP_REPO (repository with 
          (t2 (check t1 (contains all "Returns x.") "pure session: hover shows the docblock" ""))
          (t3 (check t2 (contains all "\"id\":7,\"result\":null") "pure session: shutdown" ""))
          (t4 (live-checks env t3))
-         (t5 (symlink-ancestor-checks t4)))
+         (t5 (als-checks env (symlink-ancestor-checks t4))))
     (print (cat "alien-lsp self-test: " (str (car t5)) " passed, " (str (cdr t5)) " failed"))
     (if (= (cdr t5) 0) 0 1)))
 

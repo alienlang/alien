@@ -4,12 +4,16 @@
 (module xa_run_tests_lib
   (import sh :as sh)
   (import str :as s)
-  (export XrtLibJobSpec xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
+  (export XrtLibJobSpec xrt-sfx-p xrt-entry-kind xrt-lstat-kind-p xrt-resolve-regress-fixture
           xrt-fmt-check-tool-files xrt-fmt-check-bench-files xrt-fmt-check-test-files
           xrt-wave1-lib-jobs xrt-compression-manifest)
 
   ;; A command label, repository-relative script path, and ordered script arguments.
   (type XrtLibJobSpec (tuple str str (list str)))
+
+  ;; True when name ends in sfx. The source suffix `.aln` also accepts `.als` (Typed Alien-S).
+  (def xrt-sfx-p ((name str) (sfx str)) -> bool
+    (or (s/ends-with name sfx) (and (equal sfx ".aln") (s/ends-with name ".als"))))
 
   ;; Report the path for both a vanished entry and a failed lookup (e.g. a readable but unsearchable directory).
   (def xrt-entry-kind (path) (!fs-ro !try)
@@ -28,7 +32,7 @@
           (let* ((rel (sh/path-join dir name)) (kind (xrt-entry-kind (sh/path-join repo rel))))
             (cond
               ((fx= kind 16384) (xrt-tool-shard-files-loop repo dir rest (cons rel dirs) work acc))
-              ((and (fx= kind 32768) (s/starts-with name "xa_") (s/ends-with name ".aln"))
+              ((and (fx= kind 32768) (s/starts-with name "xa_") (xrt-sfx-p name ".aln"))
                (xrt-tool-shard-files-loop repo dir rest dirs work (cons rel acc)))
               (t (xrt-tool-shard-files-loop repo dir rest dirs work acc))))))))
 
@@ -39,7 +43,7 @@
         (if (numberp entries) (error (cat "cannot read " dir " (errno " (str entries) ")"))
           (xrt-tool-shard-files-loop repo dir (s/sort-strings entries) nil (cdr work) acc)))))
 
-  ;; Include top-level xa_*.aln files and nested shards through the same checked traversal.
+  ;; Include top-level xa_*.aln and xa_*.als files and nested shards through the same checked traversal.
   (def xrt-fmt-check-tool-files (repo) (!fs-ro !try)
     (if (fx= (xrt-entry-kind (sh/path-join repo "tools")) 16384)
       (xrt-tool-dirs repo (list "tools") nil)
@@ -138,6 +142,7 @@
       "tests/multi_target/lib_objects/m8_xao_wasm_stack_warn_test.aln" "tests/multi_target/aarch64/p9_a64_lib_simd_ffi_test.aln"
       "tests/multi_target/wasm32/p9_wasm_frame_f64_acr_obj_test.aln"
       "tests/compiler/loops/m8_simd_copy_bce_a64_test.aln"
+      "tests/multi_target/alien_s_als_tooling_test.aln"
       "tests/alien_s/run_alien_s_selftest.aln" "tests/alien_s/run_alien_s_num_selftest.aln"
       "tests/alien_s/run_alien_s_s2_mmio_test.aln" "tests/alien_s/alien_s_s2_mmio_test.aln"
       "tests/alien_s/run_alien_s_s2_atomics_test.aln" "tests/alien_s/alien_s_s2_atomics_selftest.aln"

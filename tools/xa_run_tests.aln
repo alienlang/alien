@@ -170,7 +170,7 @@
   (if (null entries) (s/sort-strings acc)
     (let* ((nm (car entries))
            (ok (and (fx> (len nm) 0) (not (fx= (at nm 0) 46)) (or (fx= (len pfx) 0) (s/starts-with nm pfx))
-                    (or (fx= (len sfx) 0) (s/ends-with nm sfx)) (or (null excl) (not (equal nm excl)))
+                    (or (fx= (len sfx) 0) (exp-manifest/xrt-sfx-p nm sfx)) (or (null excl) (not (equal nm excl)))
                     (fx= (exp-manifest/xrt-entry-kind (sh/path-join abs-dir nm)) 32768))))
       (xrt-filter-dir-files abs-dir rel-dir (cdr entries) pfx sfx excl (if ok (cons (sh/path-join rel-dir nm) acc) acc)))))
 
@@ -184,7 +184,7 @@
             (let ((k (fxand (nth 2 (at r 1)) 61440)))
               (cond ((fx= k 40960) (error (cat "xrt-src-files: symlink forbidden under src/: " rel-p)))
                     ((fx= k 16384) (xrt-src-files-step abs-d rel-d (cdr entries) excl (cons (cons abs-p rel-p) work) acc))
-                    ((and (fx= k 32768) (s/ends-with nm ".aln") (not (and (equal rel-d "src") (not (null excl)) (equal nm excl))))
+                    ((and (fx= k 32768) (exp-manifest/xrt-sfx-p nm ".aln") (not (and (equal rel-d "src") (not (null excl)) (equal nm excl))))
                      (xrt-src-files-step abs-d rel-d (cdr entries) excl work (cons rel-p acc)))
                     (t (xrt-src-files-step abs-d rel-d (cdr entries) excl work acc))))))))))
 
@@ -195,7 +195,7 @@
       (if (numberp es) (error (cat "xrt-src-files: cannot read dir " (car cur) " (errno " (str es) ")"))
         (xrt-src-files-step (car cur) (cdr cur) es excl (cdr work) acc)))))
 
-;; List sorted repo-relative `.aln` modules recursively under `repo-root/src` (fail-closed on unreadable dirs/symlinks).
+;; List sorted repo-relative `.aln`/`.als` modules recursively under `repo-root/src` (fail-closed on unreadable dirs/symlinks).
 (def xrt-src-files (repo-root) (!fs-ro !try)
   (let ((abs-dir (sh/path-join repo-root "src")))
     (if (not (exp-manifest/xrt-lstat-kind-p abs-dir 16384)) (error (cat "xrt-src-files: missing, symlink, or non-dir: " abs-dir))
@@ -1071,7 +1071,7 @@
 (def- xrt-validate-stub-mods (mods)
   (if (null mods) t
     (let ((m (car mods)))
-      (and (stringp m) (s/starts-with m "src/") (s/ends-with m ".aln") (fx> (len m) 8)
+      (and (stringp m) (s/starts-with m "src/") (exp-manifest/xrt-sfx-p m ".aln") (fx> (len m) 8)
            (xrt-stub-chars-ok-p m 0 (len m)) (not (s/contains m "..")) (not (s/contains m "//"))
            (not (s/contains m "/.")) (not (s/ends-with m "/.aln")) (xrt-validate-stub-mods (cdr mods))))))
 

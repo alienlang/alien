@@ -80,9 +80,9 @@
        (suite-flags-ok-p (cdr (cdr flags))))
       (t nil)))
 
-  ;; True iff filename is a runnable suite (a *_test.aln file whose name contains the filter).
+  ;; True iff filename is a runnable suite (a *_test.aln or *_test.als file whose name contains the filter).
   (def- runnable-p ((name str) (filt str)) -> bool
-    (and (s/ends-with name "_test.aln") (or (equal filt "") (s/contains name filt))))
+    (and (or (s/ends-with name "_test.aln") (s/ends-with name "_test.als")) (or (equal filt "") (s/contains name filt))))
 
   ;; Filter and sort the runnable suite filenames.
   (def- collect-files ((names (list str)) (filt str) (acc (list str))) -> (list str)

@@ -47,6 +47,31 @@ Alien separates high-level application code from low-level runtime, bare-metal, 
 - **Alien-S-GPU ([`lib/ml/gpu_ir.aln`](../lib/ml/gpu_ir.aln), [`lib/ml/defkernel.aln`](../lib/ml/defkernel.aln)):**
   - Pure (`--caps none`) GPU kernel IR compiling to PTX, Metal, Vulkan, and C11 with static 32-bank shared-memory verification and 0-spill `ptxas` gating.
 
+### Source Files: `.aln` and `.als`
+
+Typed Alien-S source may use either extension. `.als` names the dialect in the file name; `.aln` keeps working unchanged
+and needs an explicit flag. No existing file has to be renamed.
+
+- **`.als` implies `--alien-s`** in `build/alien` when `--out-obj`, `--out-bin` or `--lean` is given, and in
+  `build/alien-lean`. Passing `--alien-s` as well is allowed. A `*-none` target selects it for native compilation of
+  either extension; `--lean` on a `.aln` file still needs `--alien-s`.
+- **`.aln` never implies it.** Pass `--alien-s` or a `*-none` target, as before.
+- **Every other mode treats both alike:** `--run`, `--out-elf` on a hosted target, `--xao-cache`, `--fmt`, `--render`,
+  `alien-run`, `alien-fmt`, `alien-render`, `alien-verify`, `alien-ir-verify` and `alien-opt` read the file as they would
+  a `.aln` file. A Typed Alien-S leaf given to a hosted mode therefore fails as it does today.
+- **Hosted-only flags fail:** `--file leaf.als --lib --out-obj leaf.o` is an error, not a silent switch to hosted mode.
+- **Editors:** `alien-lsp` checks a `.als` document with `--alien-s` and reports it clean when any supported target accepts
+  it. A `.als` file that only wraps leaves in quoted hosted defs (`--quoted-def`) gets the regular check.
+- **Repository gates:** the size ratchet, module lists, doc link sync and LOC counters treat `.als` as Alien source with
+  the `.aln` limits. Phase 0 rejects a `foo.aln` beside a `foo.als` under `src/`, `tools/` or `lib/`.
+
+[`alien_s_als_tooling_test.aln`](../tests/multi_target/alien_s_als_tooling_test.aln) compares both extensions through every tool.
+
+```bash
+build/alien --file leaf.als --out-obj leaf.o --verify-ir
+build/alien --file leaf.aln --alien-s --out-obj leaf.o --verify-ir   # the same object
+```
+
 ---
 
 ## Types, Borrowed Slices, and Calling ABI

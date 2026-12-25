@@ -838,7 +838,7 @@
             r2
             (rs-ensure-lang-dirs-loop out-dir (cdr langs) all-p)))))))
 
-;; Collects regular non-symlink .aln source entries matching prefix/exclusion rules from one directory.
+;; Collects regular non-symlink .aln/.als source entries matching prefix/exclusion rules from one directory.
 (def rs-discover-dir-loop (dir prefix exclude entries acc) (!fs-ro !try)
   (if (null entries)
     acc
@@ -847,13 +847,20 @@
                (not (equal ent ".."))
                (or (not (s/starts-with ent ".")) (equal dir "src") (s/starts-with dir "src/"))
                (s/starts-with ent prefix)
-               (s/ends-with ent ".aln")
+               (or (s/ends-with ent ".aln") (s/ends-with ent ".als"))
                (or (null exclude) (not (equal ent exclude))))
         (let ((rel (cat dir "/" ent)))
           (if (rs-lstat-reg-p rel)
             (rs-discover-dir-loop dir prefix exclude (cdr entries) (cons rel acc))
             (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))
         (rs-discover-dir-loop dir prefix exclude (cdr entries) acc)))))
+
+;; First stem that sources hold as both `.aln` and `.als`, or nil. Both would render to the same output path.
+(def- rs-dup-stem (sources seen)
+  (if (null sources)
+    nil
+    (let ((stem (sub (car sources) 0 (fx- (len (car sources)) 4))))
+      (if (has seen stem) stem (rs-dup-stem (cdr sources) (put seen stem t))))))
 
 ;; Finds next '/' (47) byte at or after i in s[0..n), or n if none.
 (def rs-find-slash (s i n)
@@ -1476,8 +1483,8 @@
                (fx> (len ent) nsuf)
                (s/ends-with ent suffix))
         (let* ((stem (sub ent 0 (fx- (len ent) nsuf)))
-               (orig (cat sub-dir "/" stem ".aln")))
-          (if (not (has sources-set orig))
+               (orig (cat sub-dir "/" stem ".al")))
+          (if (not (or (has sources-set (cat orig "n")) (has sources-set (cat orig "s"))))
             (let ((full (sh/path-join sdir ent)))
               (if (rs-lstat-reg-p full) (sys-unlink full) nil))
             nil)
@@ -1665,9 +1672,13 @@
                     (equal (path/normalize-lexical out-dir-raw) (path/normalize-lexical "docs/rendered")))
                (rs-die "refusing --all into docs/rendered (pass --out-dir /tmp/... to keep docs/rendered lean)"))
               (t
-               (let ((sources (rs-discover-sources (get opts "all")))
-                     (derived-root (if (get opts "no-derived-cache") nil (rs-derived-cache-root env-map))))
-                 (if (null sources)
+               (let* ((sources (rs-discover-sources (get opts "all")))
+                      (dup (rs-dup-stem sources (map)))
+                      (derived-root (if (get opts "no-derived-cache") nil (rs-derived-cache-root env-map))))
+                 (cond
+                   ((not (null dup))
+                    (rs-die (cat "both " dup ".aln and " dup ".als exist and would render to the same output")))
+                   ((null sources)
                    (if (and (get opts "prune") (rs-lstat-dir-p (path/strip-trailing-slash out-dir-raw)))
                      (progn
                        (rs-prune-stale (path/strip-trailing-slash out-dir-raw) (path/strip-trailing-slash stamp-dir-raw)
@@ -1677,7 +1688,7 @@
                                      (if (fx= (length (cdr langs-res)) 1) " lang)" " langs)")))
                          nil)
                        0)
-                     (rs-die "no renderable sources found; run from the repository root"))
-                   (rs-run-pipeline jobs (cdr langs-res) sources out-dir-raw stamp-dir-raw render-bin
+                     (rs-die "no renderable sources found; run from the repository root")))
+                   (t (rs-run-pipeline jobs (cdr langs-res) sources out-dir-raw stamp-dir-raw render-bin
                                     (get opts "force") (get opts "prune") (get opts "quiet")
-                                    derived-root (get opts "all"))))))))))))
+                                    derived-root (get opts "all")))))))))))))

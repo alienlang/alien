@@ -838,7 +838,7 @@ It stays resident in every process, setting the startup time and memory floor of
 - **Prefault helpers**: only a compiler-sized x86-64 DAG (64Ki unpacked cells or more, [`xa-qs-prefault-p`](../src/xa_comp_mod_m4b.aln#L19)) starts the background helpers that prefault the `.bss` cell buffer and first nursery. Smaller tools and AArch64/Mach-O builds unpack lazily without starting a helper process.
 - **Budget**: `alien-test` Phase 0 runs the allocation-free
   `build/alien-compiler --gc-stats --call xa-qs-min-cells` and fails when its `ALLOC_BYTES` exceeds
-  [`xat-phase0-init-prefix-budget`](../tools/self_test/xa_st_phase0.aln#L2168) (1.5 MiB) on Linux x86-64 and
+  [`xat-phase0-init-prefix-budget`](../tools/self_test/xa_st_phase0.aln#L2196) (1.5 MiB) on Linux x86-64 and
   Linux AArch64 hosts (Mach-O 64 compiler builds pack static quote DAGs the same way, while Phase 0's ELF
   `_start` `--gc-stats` probe runs on Linux ELF hosts). Measure trivial-run memory with
   `ALIEN_NO_PREFAULT=1`, which keeps the background prefault helpers out of the peak RSS.
@@ -1914,7 +1914,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   registers a call clobbers (but `x16`/`x17`, which come back dead) come back untracked, so a frame address
   can still cross a call or return in a register.
 - **`alien-ir-verify` compiler<->verifier parity, AArch64 `raw-mv` `cd-m`, and Wasm32 `--verify-ir`**:
-  - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2048)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
+  - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2075)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L887) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
   - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2575) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.

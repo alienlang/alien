@@ -2,15 +2,34 @@
 ;; Mode 1: --assemble <dir> (40 modular .aln files -> xa_compiler_all.aln)
 ;; ---------------------------------------------------------------------------
 
+;; Resolve one compiler module path under dir, honoring either .aln or .als and failing closed if both exist.
+(def- xac-resolve-mod-path ((dir str) (mfile str)) -> (xac-Result str) (!fs-ro !try)
+  (let ((has-ext (and (fx> (len mfile) 4)
+                      (or (xac-str-ends-with-p mfile ".aln") (xac-str-ends-with-p mfile ".als"))
+                      (not (fx= (at mfile (fx- (len mfile) 5)) 47)))))
+    (if (not has-ext)
+      (let ((p (xac-path-join dir mfile)))
+        (if (xac-regular-file-p p) (cons t p) (cons nil (cat "missing compiler module: " p))))
+      (let* ((stem (sub mfile 0 (fx- (len mfile) 4)))
+             (p-aln (xac-path-join dir (cat stem ".aln")))
+             (p-als (xac-path-join dir (cat stem ".als")))
+             (st-aln (xac-try-stat p-aln))
+             (st-als (xac-try-stat p-als)))
+        (cond
+          ((and (not (null st-aln)) (not (null st-als)))
+           (cons nil (cat "ambiguous compiler module (both .aln and .als exist): " stem)))
+          ((xac-regular-file-p p-aln) (cons t p-aln))
+          ((xac-regular-file-p p-als) (cons t p-als))
+          (t (cons nil (cat "missing compiler module: " (xac-path-join dir mfile)))))))))
+
 ;; Read all compiler module files in order, inserting newline separators and verifying each exists.
 (def xac-read-modules-loop ((dir str) (mods xac-StrList) (first bool) (acc-rev xac-StrList)) -> (xac-Result any) (!fs-ro !try)
   (if (null mods)
     (cons t (reverse acc-rev))
-    (let* ((mfile (car mods))
-           (mpath (xac-path-join dir mfile)))
-      (if (not (xac-regular-file-p mpath))
-        (cons nil (cat "missing compiler module: " mpath))
-        (let* ((txt (read-file mpath))
+    (let ((mr (xac-resolve-mod-path dir (car mods))))
+      (if (not (car mr))
+        mr
+        (let* ((txt (read-file (cdr mr)))
                (acc1 (if first acc-rev (cons "\n" acc-rev)))
                (acc2 (cons txt acc1))
                (rem (cdr mods)))
@@ -535,10 +554,10 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 ;; rename(2)d over .gitattributes, so a symlink/hardlink swapped in at .gitattributes is
 ;; replaced, never written through.  Preserves the original mode; refuses a read-only file.
 ;; Returns the sys-exec result (rc out err); rc 0 = success.
-(def xac-ensure-gitattributes ((attr-line str)) -> (list any) !exec
-  (let ((ex (sys-exec (list "/bin/sh" "-c"
-                            (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "if [ -L .gitattributes ]; then exit 1; fi; if [ -e .gitattributes ] && grep -qxF -- \"$1\" .gitattributes 2>/dev/null; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; printf '%s\\n' \"$1\" >> \"$t\" && { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod -- 644 \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }")
-                            "_" attr-line)
+(def xac-ensure-gitattributes ((attr-lines xac-StrList)) -> (list any) !exec
+  (let ((ex (sys-exec (append (list "/bin/sh" "-c"
+                            (cat "PATH=/usr/bin:/bin; " (xac-sh-portable-fns) "if [ -L .gitattributes ]; then exit 1; fi; miss=0; for l in \"$@\"; do grep -qxF -- \"$l\" .gitattributes 2>/dev/null || miss=1; done; if [ $miss = 0 ]; then exit 0; fi; if [ -e .gitattributes ] && [ ! -w .gitattributes ]; then echo \".gitattributes is not writable\" >&2; exit 1; fi; t=$(mktemp ./.gitattributes.XXXXXX) || exit 1; if [ -f .gitattributes ]; then cat .gitattributes > \"$t\" || { rm -f \"$t\"; exit 1; }; if [ -s \"$t\" ] && [ \"$(tail -c 1 \"$t\" | od -An -tx1 | tr -d ' ')\" != 0a ]; then printf '\\n' >> \"$t\"; fi; fi; for l in \"$@\"; do grep -qxF -- \"$l\" \"$t\" || printf '%s\\n' \"$l\" >> \"$t\" || { rm -f \"$t\"; exit 1; }; done; { if [ -f .gitattributes ]; then cp_mode .gitattributes \"$t\"; else chmod -- 644 \"$t\"; fi; } && mv_t \"$t\" .gitattributes || { rm -f \"$t\"; exit 1; }")
+                            "_") attr-lines)
                       "")))
     ex))
 
@@ -557,6 +576,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
            (lang (get opts "setup-git-diff"))
            (textconv (cat (xac-sh-quote render-bin) " --lang " (xac-sh-quote lang) " --file"))
            (attr-line "*.aln diff=alien")
+           (attr-als "*.als diff=alien")
            (dry (not (null (get opts "dry-run")))))
       (cond
         ((or (null render-bin) (not (xac-abs-path-p render-bin)))
@@ -579,14 +599,16 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
                    ",\"config_key\":\"diff.alien.textconv\""
                    ",\"textconv\":" (xac-json-str textconv)
                    ",\"attr\":" (xac-json-str attr-line)
+                   ",\"attr_als\":" (xac-json-str attr-als)
                    ",\"ms\":" ms
                    "}")))
              (progn
                (print (cat "Would run: git config diff.alien.textconv \"" textconv "\""))
-               (print (cat "Would ensure .gitattributes contains: " attr-line))))
+               (print (cat "Would ensure .gitattributes contains: " attr-line))
+               (print (cat "Would ensure .gitattributes contains: " attr-als))))
            0))
         (t
-         (let ((ga (xac-ensure-gitattributes attr-line)))
+         (let ((ga (xac-ensure-gitattributes (list attr-line attr-als))))
            (if (not (fx= (nth 0 ga) 0))
              (xac-err-opts opts "setup-git-diff"
                (xac-pick-err-msg (nth 1 ga) (nth 2 ga) "failed to update .gitattributes") 1 t0)
@@ -608,11 +630,13 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
                            ",\"config_key\":\"diff.alien.textconv\""
                            ",\"textconv\":" (xac-json-str textconv)
                            ",\"attr\":" (xac-json-str attr-line)
+                           ",\"attr_als\":" (xac-json-str attr-als)
                            ",\"ms\":" ms
                            "}")))
                      (progn
                        (print (cat "Configured git diff.alien.textconv -> " textconv))
-                       (print (cat "Ensured .gitattributes contains: " attr-line))))
+                       (print (cat "Ensured .gitattributes contains: " attr-line))
+                       (print (cat "Ensured .gitattributes contains: " attr-als))))
                    0))))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -743,7 +767,7 @@ $me\" ] || exit 2; exit 0; fi; exit 1"))
 ;; A packaged Linux CLI follows its own ELF machine, not uname (which may describe a QEMU host).
 ;; Use the normal repeatable root representation so existing validation and precedence still apply.
 (def- xac-host-opts ((parsed xac-Opts) (dir str)) -> xac-Opts (!fs-ro !exec !try)
-  (let* ((opts (xac-host-darwin-opts parsed))
+  (let* ((opts (xac-host-darwin-opts (xac-als-opts parsed)))
          (source (xac-source-build-p opts))
          (modules (and (or (get opts "file") (get opts "jit-aln")) (not (get opts "lib-dir"))
                        (not (get opts "fmt")) (not (get opts "alien-s")) (not (xac-freestanding-target-p opts))))

@@ -371,6 +371,14 @@
           ((r/Err _x) e))
         e))))
 
+;; True when path names an Alien source file (.aln or .als) with a nonempty basename stem (rejecting bare .aln/.als or dir/.als).
+(def- alien-source-p ((path str)) -> bool
+  (let ((n (len path)))
+    (and (fx> n 4)
+         (not (fx= (at path (fx- n 5)) 47))
+         (or (string-eq-at path (fx- n 4) ".aln")
+             (string-eq-at path (fx- n 4) ".als")))))
+
 ;; Profiles a built or given binary (sampling with perf when it is set) and prints the report; tmp is a private
 ;; scratch directory. A --save file is written before the SVG, so a failed save never leaves a new SVG behind.
 (def- run-profiled ((o prof/Opts) (bin str) (label str) (tmp str) (perf (? str))) -> i64 (!io !fs !exec !try)
@@ -396,7 +404,7 @@
     (match pres
       ((r/Err e)
        (die o (cat label " exited " (str rc) " after " (str wall-ms) " ms without a usable profile: " e
-                   (if (and (not (stringp perf)) (not (prof/ends-with-aln label))) " (build it with: alien --profile-json --file PROG.aln --bin PROG)" ""))
+                   (if (and (not (stringp perf)) (not (alien-source-p label))) " (build it with: alien --profile-json --file PROG.aln --bin PROG)" ""))
          1))
       ((r/Ok p0)
        (let* ((p (if (stringp perf) (prof/profile-with-gc p0 (prof/parse-gc-stats prof-text)) p0))
@@ -424,14 +432,14 @@
                   (if (fx> (len save) 0) (say o (cat "saved profile to " save)) nil)
                   0))))))))))
 
-;; Builds PROG.aln (or resolves a prebuilt instrumented binary) inside tmp and profiles it.
+;; Builds PROG.aln/.als (or resolves a prebuilt instrumented binary) inside tmp and profiles it.
 (def- run-in-tmp ((o prof/Opts) (tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((prog (car (prof/opts-prog o)))
          (perf (if (prof/opts-perf o) (find-perf) nil)))
     (if (and (prof/opts-perf o) (null perf))
       (print-err "[SKIP] --perf sampler: perf not found; using --profile-json instrumentation")
       nil)
-    (if (prof/ends-with-aln prog)
+    (if (alien-source-p prog)
       (let* ((root (repo-root))
              (alien (find-alien root))
              (bin (sh/path-join tmp "prof_bin")))

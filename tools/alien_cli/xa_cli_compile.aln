@@ -182,9 +182,17 @@
     ((fx> cnt 0) (cons acc i))
     (t nil)))
 
-;; Parse the first `<path>.aln:<line>[:<col>]` span from `err`, returning `(vec path line col)` or `nil`.
+;; Index of the first `.aln:` or `.als:` at or after `from` in `err`, or -1.
+(def- xac-diag-src-hit ((err str) (from i64)) -> i64
+  (let ((hit (string-find err ".al" from)))
+    (cond
+      ((or (fx< hit 0) (fx>= (fx+ hit 4) (len err))) -1)
+      ((and (or (fx= (at err (fx+ hit 3)) 110) (fx= (at err (fx+ hit 3)) 115)) (fx= (at err (fx+ hit 4)) 58)) hit)
+      (t (xac-diag-src-hit err (fx+ hit 3))))))
+
+;; Parse the first `<path>.aln:<line>[:<col>]` (or `.als`) span from `err`, returning `(vec path line col)` or `nil`.
 (def- xac-diag-parse-span ((err str) (from i64)) -> any
-  (let ((hit (string-find err ".aln:" from)))
+  (let ((hit (xac-diag-src-hit err from)))
     (if (fx< hit 0)
       nil
       (let* ((n (len err))
@@ -970,12 +978,13 @@
 ;; True iff filename `n` is a compiler runtime source file for `-g` DWARF line info.
 (def- xac-debug-rt-name-p ((n any) (acr-p bool)) -> bool
   (and (stringp n)
-       (xac-str-ends-with-p n ".aln")
-       (or (equal n "xa_comp_mod.aln")
-           (xac-starts-with-p n "xa_comp_mod_")
-           (equal n "xa_stdlib_embed.aln")
-           (and acr-p (xac-starts-with-p n "xa_acr_") (not (equal n "xa_acr_pass.aln")))
-           (and (xac-starts-with-p n "xa_air_rt") (fx< (string-find n "_tmpl" 0) 0)))))
+       (or (xac-str-ends-with-p n ".aln") (xac-str-ends-with-p n ".als"))
+       (let ((stem (sub n 0 (fx- (len n) 4))))
+         (or (equal stem "xa_comp_mod")
+             (xac-starts-with-p stem "xa_comp_mod_")
+             (equal stem "xa_stdlib_embed")
+             (and acr-p (xac-starts-with-p stem "xa_acr_") (not (equal stem "xa_acr_pass")))
+             (and (xac-starts-with-p stem "xa_air_rt") (fx< (string-find stem "_tmpl" 0) 0))))))
 
 ;; Partition entries of directory `dir` into matching runtime source paths and non-symlink subdirectories.
 (def- xac-debug-rt-ls ((dir str) (ents any) (acr-p bool) (files xac-StrList) (dirs xac-StrList)) -> (pair xac-StrList xac-StrList) (!fs-ro !try)

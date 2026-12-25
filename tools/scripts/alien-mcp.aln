@@ -665,7 +665,7 @@
                   ((= (fxand (nth 2 (at st-r 1)) 61440) 16384) (cons t cand))
                   (t (cons nil "daemon_dir exists and is not a directory")))))))))))
 
-;; Only rewrite regular .aln files: the S-expression formatter can change string data in Alien-H (.alh).
+;; Only rewrite regular .aln/.als files: the S-expression formatter can change string data in Alien-H (.alh).
 (def- check-fmt-inplace-allowed ((env Env) (raw-p str) (cand str)) -> (? str) (!fs-ro !exec !try)
   (let* ((rc (resolve-candidate env raw-p))
          (lex (if (car rc) (cdr rc) raw-p))
@@ -677,8 +677,8 @@
            (and (> (len repo) 0)
                 (or (under-protected-dir-p lex repo vcs-dirs) (under-protected-dir-p cand repo vcs-dirs))))
        "fmt in_place refuses VCS or build paths")
-      ((not (s/ends-with lc ".aln"))
-       "fmt in_place requires a canonical .aln source file")
+      ((not (or (s/ends-with lc ".aln") (s/ends-with lc ".als")))
+       "fmt in_place requires a canonical .aln source file (or .als)")
       (t
        (let ((st-r (xa-try (lambda () (sys-lstat cand)))))
          (cond
