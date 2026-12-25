@@ -125,7 +125,7 @@ IEEE-754 `f64` prices/discounts and `i32` epoch-day dates with unfused rounding 
 
 ## 6. Formal Verification Plan (Lean 4, `bench/verify/dw_gpu/`, `0 sorry`)
 
-Pure Lean 4 (`Init`-only, `-DwarningAsError=true`, `0 sorry`, `0 native_decide`, elaborated `.olean` `Environment` audit permitting only `propext`, `Classical.choice`, `Quot.sound`) run by [`bench/verify/dw_gpu/verify_lean.sh`](../../../bench/verify/dw_gpu/verify_lean.sh) and cross-checked with `diff_planner_check.lean` / `dw_lean_correspondence_test`:
+Pure Lean 4 (`Init`-only, `-DwarningAsError=true`, `0 sorry`, `0 native_decide`, elaborated `.olean` `Environment` audit permitting only `propext`, `Classical.choice`, `Quot.sound`) run by [`bench/verify/dw_gpu/verify_lean.aln`](../../../bench/verify/dw_gpu/verify_lean.aln) and cross-checked with `diff_planner_check.lean` / `dw_lean_correspondence_test`:
 
 - [`bench/verify/dw_gpu/DwArenaProofs.lean`](../../../bench/verify/dw_gpu/DwArenaProofs.lean): `alignUp256` alignment/monotonicity, overflow-free `u64` carving across `R0..R4`, and grid-to-slice bounds.
 - [`bench/verify/dw_gpu/DwRelSemanticsProofs.lean`](../../../bench/verify/dw_gpu/DwRelSemanticsProofs.lean): Kleene 3VL soundness, unchanged-`cur` warp-32 lookback safety, overflow-free Dense Tier 1 slot bounds, `LEFT_OUTER` `DW_NULL_ROW` validity.
@@ -142,7 +142,7 @@ Pure Lean 4 (`Init`-only, `-DwarningAsError=true`, `0 sorry`, `0 native_decide`,
 - **Gate M (`compute-sanitizer` 0/0/0/0 + Split-Alloc + TSan):** `memcheck`/`racecheck`/`initcheck`/`synccheck` `0/0/0/0` across boundary sizes (`N = 0,1,31,32,33,63,64,65,1023,1024,1025`, odd `D`, `K > N`, `UINT32/64_MAX`, `INT64_MIN/MAX`) in single-slab and split-alloc modes, plus concurrent FFI/destroy TSan stress.
 - **Gate Z (Zero Runtime Alloc):** CUPTI (`dropped == 0`) + `LD_PRELOAD` with positive control.
 - **Gate A (CPU Oracle Parity & Recall):** Dedicated C11 CPU oracle certifying Filter, Radix Sort (all float/nullable modes), Hash Join, Group-By, TPC-H Q6/Q1/Q9 (nonfinite-first + `8*N*eps64*ref_abs_sum + 1e-12`), Exact Top-K (`FP32` `max_delta = 0`, quantized `FP16`/`BF16` `recall@10 >= 0.999`, nonfinite upload rejection), and IVF-PQ/Graph ANN recall on pinned datasets.
-- **Gate P (Lean 4 Proofs):** All 5 Lean modules (exact 78/78 source-declared public theorem bijection + complete elaborated-environment axiom audit) + planner correspondence test pass `verify_lean.sh`.
+- **Gate P (Lean 4 Proofs):** All 5 Lean modules (exact 78/78 source-declared public theorem bijection + complete elaborated-environment axiom audit) + planner correspondence test pass `verify_lean.aln`.
 - **Gate R (3-LLM Audit & OSS Hygiene):** `3/3 APPROVE (0C/0H/0M)`, `STRICT_IP_HITS = 0`, zero em dashes/tables, zero edits to `src/`/`lib/`/`README.md`.
 
 ### 7.2 Gate B: Paired Interleaved A-B-B-A Benchmark Suite (BOTH A100 and H100)

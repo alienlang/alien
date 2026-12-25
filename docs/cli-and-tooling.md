@@ -233,7 +233,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     to `1,468` LOC, `2.12x` bytes, `1.54x` amortizing `1,436` shared support LOC across 3 suites;
     see [`bench/verify/typed_pilot/README.md`](../bench/verify/typed_pilot/README.md)).
   - `verify-provenance` runs [`bench/verify/check-lean-pins.aln`](../bench/verify/check-lean-pins.aln) `--all --require-lean`, [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../tests/tooling/lean_provenance_test.aln).
-  - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh) auditing exact 78/78 public theorem bijection and all elaborated Init-only Lean theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
+  - `verify-dw-gpu` runs `make -C ext/ml/dw_gpu all` (350-line modularity gate, C11 header check, 3-way C11/Pure-Alien/Lean planner whitebox test, `test_dw_gpu_aln.aln`, Pure-Alien FFI ELF link/smoke check, and [`bench/verify/dw_gpu/verify_lean.aln`](../bench/verify/dw_gpu/verify_lean.aln) auditing exact 78/78 public theorem bijection and all elaborated Init-only Lean theorems with `0 sorry`, `0 native_decide`, and `0` custom axioms).
   - `verify-asn1-checked` and `verify-quic-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 115 total theorems covering
@@ -764,7 +764,10 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     `24/24` `RM` mutants + `scale_dbl{15,30,60}_pos` + `scale_seed_65521_pos`; `0 sorry`, `0` custom axioms)
     plus `./build/alien-ir-verify --validator-tests` (and `--check-alloc-pair` / `--check-reshape-pair`
     split-input CLI with witness synthesis).
-  - `verify-fsm` runs [`bench/verify/fsm/verify_lean.sh`](../bench/verify/fsm/verify_lean.sh) on the 4 AlienFSM Lean 4.36.0 proof modules (`bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean`; 35 public / 44 total theorems, `0 sorry` (zero skipped proof steps inside Lean), `0` custom axioms).
+  - `verify-fsm` runs [`bench/verify/fsm/verify_lean.aln`](../bench/verify/fsm/verify_lean.aln) on the 4 AlienFSM Lean 4.36.0 proof modules (`bench/verify/fsm/AlienFSM/{Spec,Bitmask,RollbackSpeculative,Audit}.lean`; 35 public / 44 total theorems, `0 sorry` (zero skipped proof steps inside Lean), `0` custom axioms), then
+    [`tests/tooling/verify_lean_gate_test.aln`](../tests/tooling/verify_lean_gate_test.aln), which plants faults in scratch
+    copies of the AlienFSM, AlienTrain-GPU and AlienDW-GPU proofs. All three gates share
+    [`bench/verify/lean_gate.aln`](../bench/verify/lean_gate.aln).
 - **`make verify-domains` / `verify-web-core` / `verify-db` / `verify-db-mobile` / `verify-media` / `verify-dw` / `verify-browser` / `verify-touch` / `verify-contracts`:**
   - Parallel single-file Lean 4.36.0 domain batch (`VERIFY_JOBS=16`) or individual domain gates (all run automatically under `make verify`):
   - Web: [`bench/verify/web/AlienWebSafety.lean`](../bench/verify/web/AlienWebSafety.lean), `AlienWebWave6Safety.lean`, `AlienWebWave7Safety.lean`, `AlienWebWave75Safety.lean`, `AlienWebWave8Safety.lean`.

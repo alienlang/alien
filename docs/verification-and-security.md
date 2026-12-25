@@ -1213,7 +1213,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 35
   - **Total Theorems:** 44
   - **Make Target / Notes:** `make verify-fsm` (also run by `make verify` and `make check`; calls
-    `./bench/verify/fsm/verify_lean.sh`, Init-only Lean 4.36.0 proofs over the unified byte-level DPDA,
+    `bench/verify/fsm/verify_lean.aln`, Init-only Lean 4.36.0 proofs over the unified byte-level DPDA,
     `O(1)` `stack_eof_ok` EOF closure, `maxDepth + pMax + 1` per-byte fuel sufficiency, 8-state RFC 3629
     UTF-8 byte DFA soundness/completeness/split-token composition, packed 64-bit bitmask indexing,
     `VocabTrie` bulk self-loop certificates, two-tier adaptive bitmask soundness/completeness,
@@ -1255,7 +1255,7 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 77
   - **Total Theorems:** 77
   - **Make Target / Notes:** `make verify-train` (also run by `make verify`; calls
-    `run_verify.aln --verify-acr-file` on all 3 files plus `./bench/verify/train/verify_lean.sh`, proving
+    `run_verify.aln --verify-acr-file` on all 3 files plus `bench/verify/train/verify_lean.aln`, proving
     256-byte static slab alignment, non-overlapping disjointness, exact admission-bound soundness, LoRA/GRPO
     token-count & clipping bounds, optional Hopper FP8 4-region static slab extension soundness, and
     byte-exact `rfl` parity of all 13 BF16 and 17 FP8 top-level `(off, sz)` regions across `W1_1B_none`,
@@ -3835,8 +3835,8 @@ promotion into `.github/workflows/multi-target.yml`).
   - **Public Theorems:** 78
   - **Total Theorems:** 78
   - **Make Target / Notes:** `make verify-dw-gpu` (also run by `make verify`;
-    [`bench/verify/dw_gpu/verify_lean.sh`](../bench/verify/dw_gpu/verify_lean.sh),
-    `make -C ext/ml/dw_gpu all`; Init-only Lean 4.37.1 mathematical specification proofs audited directly
+    [`bench/verify/dw_gpu/verify_lean.aln`](../bench/verify/dw_gpu/verify_lean.aln),
+    `make -C ext/ml/dw_gpu all`; Init-only Lean 4 mathematical specification proofs audited directly
     from the elaborated Lean `Environment` over all compiled `.olean` modules: closed-form 256-byte static
     slab alignment and disjointness across `R0..R4`, executable 3-way C / Pure-Alien / Lean planner
     differential parity via `diff_planner_check` + `test_dw_host_whitebox` + `test_dw_gpu_aln.aln`, Kleene

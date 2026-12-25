@@ -1,0 +1,15 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/dw_gpu/verify_lean.aln -- Lean 4 gate for the AlienDW-GPU arena, relational and vector search proofs
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/dw_gpu/verify_lean.aln [--lean FILE] [--root DIR]
+;;; LEAN_BIN also names the Lean binary. See bench/verify/lean_gate.aln for the checks and exit statuses.
+
+(import lean_gate :as lg)
+
+;; Run the gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lg/run-gate
+    (lg/make-Suite "AlienDW-GPU" "bench/verify/dw_gpu"
+                   '("DwArenaProofs" "DwRelSemanticsProofs" "DwRadixBoundsProofs" "DwHashJoinProofs" "DwPqQuantProofs"
+                     "diff_planner_check")
+                   "" 78 0 nil nil)
+    (cdr (sys-argv))))

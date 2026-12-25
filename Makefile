@@ -4089,15 +4089,15 @@ verify-tv-validators: build/alien-compiler build/alien build/alien-run build/ali
 FSM_LEAN_FILES := bench/verify/fsm/AlienFSM/Spec.lean bench/verify/fsm/AlienFSM/Bitmask.lean \
 	bench/verify/fsm/AlienFSM/RollbackSpeculative.lean bench/verify/fsm/AlienFSM/Audit.lean
 
-# Verify AlienFSM Lean 4.36.0 formal proofs (15 headline theorems, 35 public / 44 total, 0 sorry, 0 custom axioms, 0 native_decide).
-verify-fsm:
-	@set -eu; \
-	LEAN_BIN="$$(command -v lean || true)"; \
-	[ -n "$$LEAN_BIN" ] || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	for req in $(FSM_LEAN_FILES) bench/verify/fsm/verify_lean.sh; do \
+# Verify AlienFSM Lean 4.36.0 formal proofs (15 headline theorems, 35 public / 44 total, 0 sorry, 0 custom axioms, 0 native_decide),
+# then test the gate that it shares with verify-train and verify-dw-gpu.
+verify-fsm: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+	for req in $(FSM_LEAN_FILES); do \
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
-	LEAN_BIN="$$LEAN_BIN" ./bench/verify/fsm/verify_lean.sh
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/fsm/verify_lean.aln; \
+	build/alien-run --lib-dir lib --lib-dir bench/verify tests/tooling/verify_lean_gate_test.aln --require-lean
 
 # Verify AlienDB safety proofs (10 contract proofs + model proofs + live alien-lean extracted-code proofs).
 verify-db: build/alien-compiler build/alien build/alien-lean build/alien-verify build/alien-run
@@ -5205,7 +5205,7 @@ verify-train: build/alien-compiler build/alien build/alien-run build/alien-ir-ve
 	for f in bench/verify/train/TrainArenaProofs.lean bench/verify/train/TrainLoraGrpoProofs.lean bench/verify/train/diff_planner_check.lean; do \
 	  build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file "$$f"; \
 	done; \
-	./bench/verify/train/verify_lean.sh
+	build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/train/verify_lean.aln
 
 # Verify AlienVLM Init-only Lean 4 arena, geometry/bijection/M-RoPE/allocator proofs,
 # and live 3-way Lean <-> Pure-Alien <-> C11 conformance bridge (zero .sh scripts).

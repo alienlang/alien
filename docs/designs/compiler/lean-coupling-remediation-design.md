@@ -1217,7 +1217,7 @@ comparison, not the old theorems or an import solely for `Audit`.
 
 **DELETE** (25 lines). Anchor: `#print axioms` at line 11.
 
-- Target: `bench/verify/fsm/verify_lean.sh`.
+- Target: `bench/verify/fsm/verify_lean.aln`.
 - Existing check: `ext/ml/fsm/tests/test_smoke.aln`.
 - This import-only audit is infrastructure, not a production target. Smoke tests exercise the matcher, not
   axioms. First add a Pure Alien completeness test rejecting a missing theorem or unauthorized private axiom.
@@ -1652,7 +1652,7 @@ For every group:
   Preserve host tests and any independent external ABI runner.
 - **37:** replace `verify-dw` checks and remove only `DwOptProofs` from `VERIFY_DOMAIN_FILES`.
   Require `test-dw` parity under the same aggregate route. Refresh `README.md:1280,1335`.
-- **38-43:** replace `verify-dw-gpu` and `bench/verify/dw_gpu/verify_lean.sh` together;
+- **38-43:** replace `verify-dw-gpu` and `bench/verify/dw_gpu/verify_lean.aln` together;
   remove generated import lists, preset comparisons and module audit names only after moving
   the live assertions to `test-ml-dw-gpu`. Retire the planner driver before its imports.
 - **44-47:** freeze all 15 qualified `#print axioms` references in `bench/verify/fsm/AlienFSM/Audit.lean:11-25`
@@ -1660,7 +1660,7 @@ For every group:
   if necessary; migrate the audit and retire superseded names with reviewed mappings atomically in C3. Compare
   full names and axiom sets, including negative missing-name and equal-count substitution tests. Only then
   remove `AlienFSM/Audit.lean` from `FSM_LEAN_FILES` and change the final
-  `bench/verify/fsm/verify_lean.sh:21` invocation to the replacement audit. Keep `verify-fsm`
+  `AlienFSM.Audit` module of `bench/verify/fsm/verify_lean.aln` to the replacement audit. Keep `verify-fsm`
   checking 46 with the minimal definitions from 45 and 47. Require both exhaustive layout tests and
   verify the exact surviving declaration set, not a minimum count.
 - **48, 50-53, 74-75:** trim both `verify-ml` loops and
@@ -1683,7 +1683,7 @@ For every group:
   and `verify-aliennet`. Rebuild from clean outputs and repeat with one bridge deliberately missing.
 - **69, 72:** narrow the parallel `verify-otel` list to 70 and 71 and require `test-otel` with both exhaustive
   controls. Preserve the runtime and compiler suites. Refresh telemetry and CLI totals.
-- **76-78:** replace `verify-train` and `bench/verify/train/verify_lean.sh` including its
+- **76-78:** replace `verify-train` and `bench/verify/train/verify_lean.aln` including its
   generated audit and count, retaining the exact region assertions under `test-ml-train`.
 - **79:** remove the DAG from `VAULT_LEAN_FILES`, R5075 and
   `bench/verify/check-lean-extraction.aln:2194`. Remove its import, open, theorem and audit

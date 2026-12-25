@@ -1,0 +1,22 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; bench/verify/fsm/verify_lean.aln -- Lean 4.36.0 gate for the AlienFSM constrained decoding proofs
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/fsm/verify_lean.aln [--lean FILE] [--root DIR]
+;;; LEAN_BIN also names the Lean binary. See bench/verify/lean_gate.aln for the checks and exit statuses.
+
+(import lean_gate :as lg)
+
+;; Theorems whose axioms AlienFSM/Audit.lean must report.
+(def- headline () -> (list str)
+  '("AlienFSM.canAcceptEof_eq_stackEofOk" "AlienFSM.stepByte_fuel_sufficient" "AlienFSM.utf8_dfa_sound_complete"
+    "AlienFSM.utf8_split_token_composition" "AlienFSM.Bitmask.getBit_setBit" "AlienFSM.bulk_self_loop_certificate"
+    "AlienFSM.mask_soundness" "AlienFSM.accepted_seq_sound" "AlienFSM.mask_completeness"
+    "AlienFSM.delta_cache_insert_lookup_equiv" "AlienFSM.low_water_rollback_exact" "AlienFSM.failed_accept_zero_mutation"
+    "AlienFSM.pruned_subtree_soundness" "AlienFSM.speculative_tree_equivalence" "AlienFSM.commit_tree_path_equiv"))
+
+;; Run the gate.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (lg/run-gate
+    (lg/make-Suite "AlienFSM" "bench/verify/fsm"
+                   '("AlienFSM.Spec" "AlienFSM.Bitmask" "AlienFSM.RollbackSpeculative" "AlienFSM.Audit")
+                   "4.36.0" 35 9 (headline) nil)
+    (cdr (sys-argv))))

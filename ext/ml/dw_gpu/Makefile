@@ -112,7 +112,7 @@ spill-gate: $(PTX_ALN) emit_dw_gpu_ptx.aln
 	echo "[PASS] Spill gate: 76/76 kernel-arch builds verified (0 stack, 0 spill stores, 0 spill loads, 0 warnings across 38 Pure-Alien kernels on sm_80 & sm_90a)"
 
 lean-gate:
-	../../../bench/verify/dw_gpu/verify_lean.sh
+	"$(ALIEN_RUN)" --lib-dir "$(ALIEN_LIB_DIR)" --lib-dir ../../../bench/verify ../../../bench/verify/dw_gpu/verify_lean.aln
 
 build/dw_engine.o: $(ENGINE_ALN) $(PTX_ALN) $(ALIEN) Makefile
 	@mkdir -p build
