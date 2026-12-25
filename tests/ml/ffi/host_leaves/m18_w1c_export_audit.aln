@@ -1,0 +1,246 @@
+;;; tests/ml/ffi/host_leaves/m18_w1c_export_audit.aln -- W1C Mach-O audit and shared ELF/Mach-O export checks.
+
+;; Keep the symbol census independent of the definition check so visibility failures stay diagnostic.
+(module m18_w1c_export_audit
+  (import macho :as mo)
+  (import result :as r)
+  (import sh :as sh)
+  (import str :as s)
+  (export exact-exports-p expect-true verify-elf-text! verify-macho-leaf! write-macho-audit-wrapper!)
+
+  ;; Asserts cond is true, raising a clear failure message with detail otherwise.
+  (def expect-true ((label str) (ok bool) (detail str)) -> bool !io
+    (if ok
+      (progn (print (cat "  [PASS] " label)) t)
+      (error (cat "FAIL [" label "]: " detail))))
+
+  ;; The original eight C differentials plus four direct Pure Alien C-ABI tests.
+  (def- leaf-exports () -> (list str)
+    (list "mlops_copy_strided_plan" "mlops_csr_validate" "mlops_kv_slot_hash" "mlops_kv_validate_copies"
+          "mlops_kv_validate_slots_small" "mlops_kv_validate_slots_bitset" "mlops_kv_validate_slots_hash" "mlops_paged_attn_validate"
+          "mlops_argsort_single" "mlops_argsort" "mlops_unique_count" "mlops_unique_emit"))
+
+  ;; Compare whole names with multiplicity: mlops_argsort is a prefix of mlops_argsort_single.
+  (def exact-exports-p ((names (list str))) -> bool
+    (and (fx= (len names) 12) (equal (s/sort-strings names) (s/sort-strings (leaf-exports)))))
+
+  ;; readelf distinguishes functions from other globals. Check section type separately with nm:
+  ;; a named GLOBAL HIDDEN FUNC can still denote an absolute value rather than executable code.
+  (def- elf-text-names ((lines (list str)) (acc (list str))) -> (list str)
+    (if (null lines) acc
+      (let ((ws (s/split-ws (s/trim (car lines)))))
+        (cond
+          ((null ws) (elf-text-names (cdr lines) acc))
+          ((and (fx= (len ws) 3) (equal (nth 1 ws) "T")) (elf-text-names (cdr lines) (cons (nth 2 ws) acc)))
+          (t nil)))))
+
+  ;; A private text export changed to an ABS symbol must invalidate the same name census.
+  (def verify-elf-text! ((obj str)) -> bool (!io !exec)
+    (let* ((nm (sh/exec-cmd (list "nm" "-g" "--defined-only" obj) ""))
+           (lines (s/split-lines (s/trim (at nm 1))))
+           (names (elf-text-names lines nil)))
+      (expect-true "ELF: all 12 W1C exports are strong text definitions"
+                   (and (fx= (at nm 0) 0) (exact-exports-p names)) (cat (at nm 1) (at nm 2)))
+      (let* ((ws (s/split-ws (car lines))) (abs (cat (car ws) " A " (nth 2 ws))))
+        (expect-true "ELF: same-name ABS substitution rejected"
+                     (not (exact-exports-p (elf-text-names (cons abs (cdr lines)) nil))) abs))))
+
+  ;; Parse every control as a real little-endian arm64 object. A parse error must not pass a negative control.
+  (def- parse-leaf ((b str)) -> mo/MachoFile
+    (match (mo/macho-parse b)
+      ((r/Err msg) (error msg))
+      ((r/Ok mf)
+       (let ((hd (mo/machofile-header mf)))
+         (if (and (not (mo/machoheader-be hd)) (fx= (mo/machoheader-cputype hd) 16777228) (fx= (mo/machoheader-filetype hd) 1))
+           mf (error "expected little-endian arm64 MH_OBJECT"))))))
+
+  ;; n_sect is one-based across all LC_SEGMENT_64 commands, not relative to a particular segment.
+  (def- section-at ((segs (vec mo/MachoSegment64)) (i i64) (ord i64)) -> (? mo/MachoSection64)
+    (if (or (fx<= ord 0) (fx>= i (len segs))) nil
+      (let ((secs (mo/machosegment64-sections (at segs i))))
+        (if (fx<= ord (len secs)) (at secs (fx- ord 1))
+          (section-at segs (fx+ i 1) (fx- ord (len secs)))))))
+
+  ;; Require N_PEXT | N_SECT | N_EXT and an address inside file-backed, regular __TEXT,__text.
+  ;; MH_OBJECT segment commands can be unnamed, so use the names in the referenced section_64.
+  (def- private-text-p ((segs (vec mo/MachoSegment64)) (sym mo/MachoSym)) -> bool
+    (and (fx= (mo/machosym-n-type sym) 31)
+         (fx= (fxand (mo/machosym-n-desc sym) 128) 0)
+         (let ((sc (section-at segs 0 (mo/machosym-n-sect sym)))
+               (v (mo/machosym-n-value sym)))
+           (and (not (null sc))
+                (equal (mo/machosection64-segname sc) "__TEXT")
+                (equal (mo/machosection64-sectname sc) "__text")
+                (fx= (fxand (mo/machosection64-flags sc) 255) 0)
+                (fx> (mo/machosection64-offset sc) 0)
+                (>= v (mo/machosection64-addr sc))
+                (< (- v (mo/machosection64-addr sc)) (mo/machosection64-size sc))))))
+
+  ;; Preserve the exact external multiset and the original undefined/visible/total counts even for
+  ;; visible ABS and SECT mutations. Count genuine private text definitions separately.
+  (def- macho-sym-stats ((segs (vec mo/MachoSegment64)) (syms (vec mo/MachoSym)) (i i64)
+                         (und i64) (vis i64) (names (list str)) (text i64)) -> (? (list i64))
+    (if (fx>= i (len syms))
+      (if (exact-exports-p names) (list und vis (len names) text) nil)
+      (let* ((sym (at syms i))
+             (ty (mo/machosym-n-type sym))
+             (stab (not (fx= (fxand ty 224) 0)))
+             (ext (and (not stab) (not (fx= (fxand ty 1) 0))))
+             (pext (not (fx= (fxand ty 16) 0)))
+             (name (mo/machosym-name sym)))
+        (macho-sym-stats segs syms (fx+ i 1)
+                         (if (and (not stab) (fx= (fxand ty 14) 0)) (fx+ und 1) und)
+                         (if (and ext (not pext)) (fx+ vis 1) vis)
+                         (if ext (cons (if (s/starts-with name "_") (sub name 1 (len name)) "") names) names)
+                         (if (and ext (private-text-p segs sym)) (fx+ text 1) text)))))
+
+  ;; Audit the entire parsed table; an inexact name census cannot yield passing counts.
+  (def- macho-audit ((mf mo/MachoFile)) -> (? (list i64))
+    (macho-sym-stats (mo/machofile-segments mf) (mo/machofile-syms mf) 0 0 0 nil 0))
+
+  ;; One acceptance predicate for the real leaf and its negative controls.
+  (def- clean-macho-p ((stats (? (list i64)))) -> bool
+    (equal stats (list 0 0 12 12)))
+
+  ;; lib/macho validates the nlist_64 span. Read symoff only to locate the bytes to mutate.
+  (def- symtab-offset ((b str) (cmds (vec mo/MachoLoadCmd)) (i i64)) -> i64
+    (cond
+      ((fx>= i (len cmds)) (error "missing LC_SYMTAB"))
+      ((fx= (mo/macholoadcmd-cmd (at cmds i)) 2) (bytes-u32-at b (fx+ (mo/macholoadcmd-offset (at cmds i)) 8)))
+      (t (symtab-offset b cmds (fx+ i 1)))))
+
+  ;; Locate the first private external definition in the clean object, skipping local symbols.
+  (def- first-pext-offset ((syms (vec mo/MachoSym)) (base i64) (i i64)) -> i64
+    (cond
+      ((fx>= i (len syms)) (error "no 0x1f nlist_64 symbol found"))
+      ((fx= (mo/machosym-n-type (at syms i)) 31) (fx+ base (fx* i 16)))
+      (t (first-pext-offset syms base (fx+ i 1)))))
+
+  ;; Replace only the selected nlist_64 fields, retaining its original name and all other symbols.
+  (def- patch-symbol ((b str) (e i64) (ty i64) (sect i64) (desc i64) (value int)) -> str
+    (bytes-concat (list (sub b 0 (fx+ e 4)) (bytes-byte ty) (bytes-byte sect)
+                        (bytes-byte desc) (bytes-byte (fxshr desc 8)) (bytes-u64 value)
+                        (sub b (fx+ e 16) (len b)))))
+
+  ;; Find a real non-text section, so the non-text case cannot silently become another invalid ordinal.
+  (def- const-location ((segs (vec mo/MachoSegment64)) (ord i64)) -> (pair i64 int)
+    (let ((sc (section-at segs 0 ord)))
+      (cond
+        ((or (null sc) (fx> ord 255)) (error "missing addressable __TEXT,__const control section"))
+        ((and (equal (mo/machosection64-segname sc) "__TEXT") (equal (mo/machosection64-sectname sc) "__const")
+              (> (mo/machosection64-size sc) 0)) (cons ord (mo/machosection64-addr sc)))
+        (t (const-location segs (fx+ ord 1))))))
+
+  ;; Pin exactly one lost text definition, never a parser failure, changed name or visibility leak.
+  (def- reject-hidden! ((label str) (b str)) -> bool !io
+    (let ((stats (macho-audit (parse-leaf b))))
+      (expect-true (cat "in-process macho-audit rejects " label)
+                   (and (equal stats (list 0 0 12 11)) (not (clean-macho-p stats))) (str stats))))
+
+  ;; Vary kind and ordinal independently. Give the non-text definition a valid address in __const.
+  (def- verify-hidden-controls! ((b str) (e i64) (segs (vec mo/MachoSegment64))) -> bool !io
+    (let ((loc (const-location segs 1))
+          (value (bytes-u64-at b (fx+ e 8)))
+          (sect (byte b (fx+ e 5))))
+      (reject-hidden! "private weak text definition" (patch-symbol b e 31 sect 128 value))
+      (reject-hidden! "private ABS" (patch-symbol b e 19 0 0 0))
+      (reject-hidden! "private ABS with text ordinal" (patch-symbol b e 19 sect 0 value))
+      (reject-hidden! "private SECT with section zero" (patch-symbol b e 31 0 0 value))
+      (expect-true "section 255 is out of range" (null (section-at segs 0 255)) "unexpected section count")
+      (reject-hidden! "private SECT with invalid section" (patch-symbol b e 31 255 0 value))
+      (reject-hidden! "private SECT with non-text ordinal" (patch-symbol b e 31 (car loc) 0 value))
+      (reject-hidden! "private SECT in __TEXT,__const" (patch-symbol b e 31 (car loc) 0 (cdr loc)))
+      (reject-hidden! "private text SECT with out-of-section value" (patch-symbol b e 31 sect 0 (cdr loc)))))
+
+  ;; Writes a wrapper tool under bin-dir that runs real-tool on mutated-obj when invoked with audit-flag, else delegates unchanged.
+  (def write-macho-audit-wrapper! ((bin-dir str) (tool-name str) (real-tool str) (audit-flag str) (mutated-obj str)) -> bool (!fs !exec)
+    (let* ((_mk (sh/mkdir-p bin-dir))
+           (wrap (sh/path-join bin-dir tool-name))
+           (body (cat "#!/bin/sh\nif [ \"${1:-}\" = \"" audit-flag "\" ]; then exec \"" real-tool "\" \"" audit-flag "\" \"" mutated-obj "\"; fi\nexec \"" real-tool "\" \"$@\"\n"))
+           (_w (write-file wrap body)))
+      (sh/chmod "0755" wrap)))
+
+  ;; Runs one live Makefile ml-cpu-leaves negative control for aarch64-apple-darwin with a mutated Mach-O object and verifies the Make audit
+  ;; rejects it and publishes neither rt_ops_plan_leaves.o nor rt_ops_plan_leaves.o.sha256.
+  (def- run-macho-make-neg! ((label str) (rdir str) (tag str) (tool-name str) (real-tool str) (audit-flag str)
+                             (mutated-obj str) (cur-path str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((bdir (sh/path-join rdir (cat "bin_" tag)))
+           (odir (sh/path-join rdir (cat "mk_" tag)))
+           (_wr (write-macho-audit-wrapper! bdir tool-name real-tool audit-flag mutated-obj))
+           (r (sh/exec-env (list (cons "PATH" (cat bdir ":" cur-path)))
+                           (list "make" "-o" "build/alien" "-o" "build/alien-ir-verify"
+                                 (cat "ML_RT_BUILD=" odir) "ML_LEAF_TARGET=aarch64-apple-darwin" "ml-cpu-leaves") ""))
+           (out-o (sh/path-join odir "rt_ops_plan_leaves.o"))
+           (out-sha (sh/path-join odir "rt_ops_plan_leaves.o.sha256"))
+           (msg (cat (at r 1) "\n" (at r 2))))
+      (expect-true (cat "Make Mach-O audit rejects " label " and publishes neither .o nor .o.sha256")
+                   (and (not (fx= (at r 0) 0))
+                        (s/contains msg "non-hidden")
+                        (s/contains msg "_mlops_")
+                        (not (sh/exists-p out-o))
+                        (not (sh/exists-p out-sha)))
+                   (cat "rc=" (str (at r 0)) " o=" (str (sh/exists-p out-o)) " sha=" (str (sh/exists-p out-sha)) " " msg))))
+
+  ;; True iff GNU objdump at tool reports Mach-O target support in `objdump -i` (Sol R8 L2).
+  (def- objdump-supports-macho-p ((tool str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list tool "-i") "")))
+      (if (not (fx= (at r 0) 0))
+        nil
+        (let ((out (cat (at r 1) "\n" (at r 2))))
+          (or (s/contains out "mach-o") (s/contains out "Mach-O"))))))
+
+  ;; Negative controls for the Mach-O visibility audit (Sol R7 L1, Sol R8 L2): mutates one symbol of the real
+  ;; aarch64-apple-darwin leaf into a visible weak ABS definition (n_type=0x03, n_sect=0, n_desc=0x0080 -> GNU objdump
+  ;; "g 03 ABS") and into a visible SECT definition (n_type=0x0f -> "g 0f SECT"), leaving the other 11 symbols hidden SECT
+  ;; (0x1f), and verifies BOTH the in-process macho-audit and the live Makefile ml-cpu-leaves audit reject both while
+  ;; accepting the clean object (probing `objdump -i` on non-Darwin hosts so hosts without Mach-O objdump emit [SKIP]).
+  (def- verify-macho-abs-make-audit! ((dir str) (b str) (e i64)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((rdir (sh/realpath dir))
+           (value (bytes-u64-at b (fx+ e 8)))
+           (abs-bytes (patch-symbol b e 3 0 128 value))
+           (sect-bytes (patch-symbol b e 15 (byte b (fx+ e 5)) 0 value))
+           (abs-obj (sh/path-join rdir "macho_weak_abs_probe.o"))
+           (sect-obj (sh/path-join rdir "macho_vis_sect_probe.o"))
+           (_wa (write-file abs-obj abs-bytes))
+           (_ws (write-file sect-obj sect-bytes))
+           (am (macho-audit (parse-leaf abs-bytes)))
+           (sm (macho-audit (parse-leaf sect-bytes)))
+           (_1 (expect-true "in-process macho-audit flags visible weak ABS symbol (n_type=0x03, n_desc=0x0080)"
+                            (and (not (null am)) (fx= (nth 0 am) 0) (fx= (nth 1 am) 1) (fx= (nth 2 am) 12)) (str am)))
+           (_2 (expect-true "in-process macho-audit flags visible SECT symbol (n_type=0x0f)"
+                            (and (not (null sm)) (fx= (nth 0 sm) 0) (fx= (nth 1 sm) 1) (fx= (nth 2 sm) 12)) (str sm)))
+           (un (sh/exec-cmd (list "uname" "-s") ""))
+           (is-darwin (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
+           (tool-name (if is-darwin "nm" "objdump"))
+           (audit-flag (if is-darwin "-m" "-t"))
+           (tr (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " tool-name " 2>/dev/null")) ""))
+           (real-tool (if (fx= (at tr 0) 0) (s/trim (at tr 1)) ""))
+           (mk (sh/which "make")))
+      (cond
+        ((or (null mk) (fx= (len real-tool) 0))
+         (progn (print (cat "  [SKIP] live Make Mach-O ABS/SECT negative control needs make and " tool-name)) t))
+        ((and (not is-darwin) (not (objdump-supports-macho-p real-tool)))
+         (progn (print (cat "  [SKIP] live Make Mach-O ABS/SECT negative control: " real-tool " lacks Mach-O target support (objdump -i)")) t))
+        (t
+         (let* ((cur-path (or (sh/getenv "PATH") "/usr/local/bin:/usr/bin:/bin"))
+                (ok-dir (sh/path-join rdir "mk_ok"))
+                (rok (sh/exec-cmd (list "make" "-o" "build/alien" "-o" "build/alien-ir-verify"
+                                        (cat "ML_RT_BUILD=" ok-dir) "ML_LEAF_TARGET=aarch64-apple-darwin" "ml-cpu-leaves") ""))
+                (_3 (expect-true "Make Mach-O audit accepts clean aarch64-apple-darwin leaf and publishes .o + .o.sha256"
+                                 (and (fx= (at rok 0) 0)
+                                      (sh/file-p (sh/path-join ok-dir "rt_ops_plan_leaves.o"))
+                                      (sh/file-p (sh/path-join ok-dir "rt_ops_plan_leaves.o.sha256")))
+                                 (cat "rc=" (str (at rok 0)) " " (at rok 1) " " (at rok 2)))))
+           (run-macho-make-neg! "visible weak ABS (g 03 ABS 00 0080)" rdir "abs" tool-name real-tool audit-flag abs-obj cur-path)
+           (run-macho-make-neg! "visible SECT (g 0f SECT)" rdir "sect" tool-name real-tool audit-flag sect-obj cur-path))))))
+
+  ;; Audit the clean object and all in-process mutations before any host-dependent live Make checks.
+  (def verify-macho-leaf! ((dir str) (tgt str) (b str)) -> bool (!io !fs !fs-ro !exec)
+    (let* ((mf (parse-leaf b))
+           (stats (macho-audit mf)))
+      (expect-true (cat "rt_ops_plan_leaves " tgt ": 0 undefined, all 12 mlops_ globals N_PEXT (hidden) N_SECT in __TEXT,__text")
+                   (clean-macho-p stats) (str stats))
+      (let* ((base (symtab-offset b (mo/machofile-load-cmds mf) 0))
+             (e (first-pext-offset (mo/machofile-syms mf) base 0)))
+        (verify-hidden-controls! b e (mo/machofile-segments mf))
+        (verify-macho-abs-make-audit! dir b e)))))

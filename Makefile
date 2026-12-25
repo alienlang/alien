@@ -2089,7 +2089,7 @@ $(ML_W11_DIST_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_dist_graph_leaves.aln
 $(ML_W11_FP8_KV_GRAPH_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w11_fp8_kv_graph_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,auto)
 
-# Freestanding zero-UND Typed Alien-S W1C CPU planning/validation leaf for ext/ml/rt_ops.h (rt_ops_plan_leaves). The object
+# Freestanding zero-UND Typed Alien-S W1C CPU plans, validators and ordering for ext/ml/rt_ops.h. The object
 # is staged in a private mktemp file and must have no undefined symbols and only hidden global or weak definitions. The
 # inspector follows the object's own magic, not the host: readelf for ELF (STV_HIDDEN), nm -m on Darwin or GNU objdump -t
 # elsewhere for Mach-O (private external N_PEXT on every defined external symbol, including SECT, ABS, INDR, PBUD, COM); an

@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/host_leaves/m18_w1c_rt_ops_fs_test.aln -- W1C rt_ops.h planning/validation leaf suite: 0-UND + hidden-visibility audit of
 ;;; ext/ml/kernels/rt_ops_plan_leaves.aln (x86-64, AArch64 ELF64, Mach-O 64), a direct C-ABI harness under trapping UBSan and
-;;; FP traps that pins the R3 / Neon M2 / Neon M3 regressions and runs 133k-case differentials of all 8 exports against the
+;;; FP traps that pins the R3 / Neon M2 / Neon M3 regressions and runs 133k-case differentials of the original 8 exports against the
 ;;; origin/main C checks, live-daemon pins through every retired path (plus signed i32 DIV truncation and i32/u32 -> bf16
 ;;; single rounding on the restored C loops), the runtime_build CPU leaf cache negative controls, and the static
 ;;; caller-wiring guard (every harness that links the ML runtime links the W1C leaf), plus the R4 pins: the daemon fingerprint
@@ -11,23 +11,13 @@
 (import str :as s)
 (import ml.runtime :as rt)
 (import ml.runtime_build :as rb)
-
-;; Asserts cond is true, raising a clear failure message with detail otherwise.
-(def- expect-true ((label str) (ok bool) (detail str)) -> bool !io
-  (if ok
-    (progn (print (cat "  [PASS] " label)) t)
-    (error (cat "FAIL [" label "]: " detail))))
+(import m18_w1c_export_audit :only (exact-exports-p expect-true verify-elf-text! verify-macho-leaf! write-macho-audit-wrapper!))
 
 ;; Exact compiler flags of the W1C leaf (the Makefile's ML_CPU_LEAF_FLAGS and runtime_build's cpu-leaf-compile-flags).
 (def- leaf-flags () -> (list str)
   (list "--alien-s" "--hidden" "--allow-fp-simd" "-O2" "--verify-ir"))
 
-;; The 8 exports of the leaf, each tested 1:1 by the C harness.
-(def- leaf-exports () -> (list str)
-  (list "mlops_copy_strided_plan" "mlops_csr_validate" "mlops_kv_slot_hash" "mlops_kv_validate_copies"
-        "mlops_kv_validate_slots_small" "mlops_kv_validate_slots_bitset" "mlops_kv_validate_slots_hash" "mlops_paged_attn_validate"))
-
-;; Builds the leaf for the host with the exact leaf flags and verifies 0 UND, all 8 exports present and STV_HIDDEN.
+;; Builds the leaf for the host with the exact leaf flags and verifies 0 UND, all 12 exports present and STV_HIDDEN.
 (def- compile-and-audit-leaf! ((alien str) (obj str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((cr (sh/exec-cmd (append (cons alien (leaf-flags)) (list "--target" "x86-64-linux" "--file" "ext/ml/kernels/rt_ops_plan_leaves.aln"
                                                                   "--out-obj" obj)) ""))
@@ -37,9 +27,10 @@
          (re (sh/exec-cmd (list "readelf" "-sW" obj) ""))
          (lines (s/split-lines (at re 1)))
          (bad (elf-visible-mlops lines nil))
-         (cnt (elf-count-mlops lines 0)))
-    (expect-true "rt_ops_plan_leaves: exactly the 8 mlops_ exports, all STV_HIDDEN"
-                 (and (fx= (at re 0) 0) (null bad) (fx= cnt 8) (all-exports-p (at re 1) (leaf-exports))) (cat "count=" (str cnt) " " (string-join bad "\n")))
+         (names (elf-exports lines nil)))
+    (expect-true "rt_ops_plan_leaves: exactly the 12 mlops_ exports, all STV_HIDDEN"
+                 (and (fx= (at re 0) 0) (null bad) (exact-exports-p names)) (cat (str names) " " (string-join bad "\n")))
+    (verify-elf-text! obj)
     (verify-weak-default-flagged! obj)))
 
 ;; Negative control of the ELF visibility audit (Sol R6 L1, Sol R8 L1, Opus R8 L1): a copy of the leaf with one extra WEAK
@@ -82,14 +73,7 @@
                             (not (sh/exists-p out-sha)))
                        (cat "rc=" (str (at r 0)) " o=" (str (sh/exists-p out-o)) " sha=" (str (sh/exists-p out-sha)) " " msg)))))))
 
-;; True when every export name occurs in the symbol listing text.
-(def- all-exports-p ((text str) (names (list str))) -> bool
-  (cond
-    ((null names) t)
-    ((fx< (string-find text (car names) 0) 0) nil)
-    (t (all-exports-p text (cdr names)))))
-
-;; C11 harness part 1: the 8 leaf declarations, a deterministic RNG, and reference oracles transcribing the origin/main C checks.
+;; C11 harness part 1: the original 8 declarations, a deterministic RNG, and reference oracles transcribing the origin/main C checks.
 (def- harness-decls-and-oracles () -> str
   (cat
        "#define _GNU_SOURCE\n"
@@ -305,7 +289,7 @@
        "}\n"
        "\n"))
 
-;; C11 harness part 3: randomized differentials of every export against the oracles, under FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO traps.
+;; C11 harness part 3: randomized differentials of the original eight exports under FE_INVALID/FE_OVERFLOW/FE_DIVBYZERO traps.
 (def- harness-differentials () -> str
   (cat
        "/* ---- Randomized differentials against the reference oracles ---- */\n"
@@ -503,7 +487,7 @@
        "}\n"))
 
 ;; Compiles the C11 harness against the leaf object under trapping UBSan (clang) or UBSan (gcc) and runs it.
-(def- run-direct-cabi-ubsan! ((dir str) (obj str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-direct-cabi-ubsan! ((alien str) (dir str) (obj str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((cfile (sh/path-join dir "w1c_harness.c"))
          (exe (sh/path-join dir "w1c_harness"))
          (_w (write-file cfile (cat (harness-decls-and-oracles) (harness-fixed-regressions) (harness-collisions) (harness-differentials))))
@@ -518,8 +502,18 @@
          (_1 (expect-true (cat "compile C-ABI harness (" cc " + trapping UBSan)") (fx= (at cr 0) 0) (cat (at cr 1) " " (at cr 2))))
          (rr (sh/exec-cmd (list exe "133000") ""))
          (_p (if (fx> (len (s/trim (at rr 1))) 0) (print (s/trim (at rr 1))) nil)))
-    (expect-true "C-ABI harness: fixed regressions + 133k-case differentials of all 8 exports, 0 failures, no UBSan/FP trap"
-                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) " 0 failures")) (cat "rc=" (str (at rr 0)) " " (at rr 2)))))
+    (expect-true "C-ABI harness: fixed regressions + 133k-case differentials of the original 8 exports, 0 failures, no UBSan/FP trap"
+                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) " 0 failures")) (cat "rc=" (str (at rr 0)) " " (at rr 2)))
+    (run-order-cabi! alien cc dir obj)))
+
+;; Link the hosted driver directly to the same audited object, not a second copy of the leaves.
+(def- run-order-cabi! ((alien str) (cc str) (dir str) (obj str)) -> bool (!io !exec)
+  (let ((drv (sh/path-join dir "w1c_order.o")) (exe (sh/path-join dir "w1c_order")))
+    (run-ok! "compile W1C driver" (list alien "--target" "x86-64-linux" "-O2" "--lib-dir" "lib"
+                                        "--file" "tests/ml/ffi/host_leaves/m18_w1c_rt_ops_cabi.aln" "--out-obj" drv))
+    (run-ok! "link W1C driver" (list cc "-O2" drv obj "-lpthread" "-ldl" "-lm" "-o" exe))
+    (let ((out (run-ok! "run W1C driver" (list exe))))
+      (expect-true "Pure Alien: argsort and unique_consecutive" (s/contains out "W1C_ORDER_CABI_OK") out))))
 
 ;; Live COPY_STRIDED with a full-width in_off of 2^60: shape [0] returns an empty buffer, shape [1] fails with OOB (never BAD_ARG).
 (def- test-daemon-copy-strided-offsets! (ts) -> bool (!io !fs-ro !net !try)
@@ -722,6 +716,34 @@
                         (s/contains out "hash_fail=OOM\n") (s/contains out "hash=BAD_ARGS\n"))
                    (cat "rc=" (str (at rr 0)) " " out " " (at rr 2))))))
 
+;; Compare raw bytes to retain zero signs, NaN payloads and full-width indices. The invalid
+;; shape must not publish a handle; the session-wide leak check below runs after all cases.
+(def- live-order! (ts (dt str) (n i64) (payload str) (asc (list i64)) (desc (list i64)) (runs str)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((up (rt/rt-upload-bytes ts dt n payload))
+         (_u (expect-true "ordering upload" (eq (car up) 'ok) (str up)))
+         (h (cdr up)) (bad (rt/rt-argsort ts h 1 (fx+ n 1) 1 nil))
+         (_b (expect-true "oversized axis" (and (eq (car bad) 'err) (s/contains (str (cdr bad)) "BAD_ARG")) (str bad)))
+         (a (rt/rt-argsort ts h 1 n 1 nil)) (d (rt/rt-argsort ts h 1 n 1 t)) (u (rt/rt-unique-consecutive ts h))
+         (_ok (expect-true (cat "live ordering " dt " n=" (str n)) (and (eq (car a) 'ok) (eq (car d) 'ok) (eq (car u) 'ok))
+                           (str (list a d u))))
+         (ra (rt/rt-download-bytes ts (cdr a))) (rd (rt/rt-download-bytes ts (cdr d))) (ru (rt/rt-download-bytes ts (cdr u))))
+    (rt/rt-free ts (cdr a)) (rt/rt-free ts (cdr d)) (rt/rt-free ts (cdr u)) (rt/rt-free ts h)
+    (expect-true "stable ascending" (equal ra (cons 'ok (bytes-from-tvec (i64-vec-from-list asc) 0 n))) (str asc))
+    (expect-true "stable descending" (equal rd (cons 'ok (bytes-from-tvec (i64-vec-from-list desc) 0 n))) (str desc))
+    (expect-true "unique consecutive bytes" (equal ru (cons 'ok runs)) dt)))
+
+;; The first two float words compare equal but the first sign survives; adjacent NaNs are separate runs.
+(def- test-live-order! (ts) -> bool (!io !fs !fs-ro !net !try)
+  (let ((raw (bytes-from-tvec (i32-vec-from-list (list -2147483648 0 2143289345 2139095043 1065353216 1065353216)) 0 6))
+        (want (bytes-from-tvec (i32-vec-from-list (list -2147483648 2143289345 2139095043 1065353216)) 0 4))
+        (one (bytes-u64 4607182418800017408)) (pair (bytes-from-tvec (i32-vec-from-list (list 7 -2)) 0 2))
+        (wide (bytes-from-tvec (i64-vec-from-list (list 9007199254740993 9007199254740993 9007199254740992)) 0 3)))
+    (live-order! ts "f32" 0 "" nil nil "")
+    (live-order! ts "f64" 1 one (list 0) (list 0) one)
+    (live-order! ts "i32" 2 pair (list 1 0) (list 0 1) pair)
+    (live-order! ts "i64" 3 wide (list 2 0 1) (list 0 1 2) (cat (sub wide 0 8) (sub wide 16 24)))
+    (live-order! ts "f32" 6 raw (list 0 1 4 5 2 3) (list 2 3 4 5 0 1) want)))
+
 ;; Tests live daemon execution through every retired path via rt-build-daemon, building into dir (never the packed
 ;; ext/ml/build/alien-ml-rt).
 (def- test-live-daemon! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
@@ -733,6 +755,7 @@
          (_m1 (test-daemon-copy-strided-offsets! ts))
          (_m2 (test-daemon-c-loop-pins! ts))
          (_m3 (test-daemon-validators! ts))
+         (_m4 (test-live-order! ts))
          (info (cdr (rt/rt-info ts)))
          (_3 (expect-true "live daemon zero leaked handles" (equal (get-or info "active_handles" "?") "0") (str info)))
          (_st (rt/rt-stop ts)))
@@ -761,153 +784,20 @@
                      (not (equal (nth 5 ws) "HIDDEN")))))
       (elf-visible-mlops (cdr lines) (if bad (cons l acc) acc)))))
 
-;; Number of readelf -sW lines defining a GLOBAL mlops_ symbol.
-(def- elf-count-mlops ((lines (list str)) (n i64)) -> i64
-  (if (null lines)
-    n
-    (let* ((l (car lines)) (ws (s/split-ws (s/trim l)))
-           (hit (and (s/contains l "mlops_") (fx>= (len ws) 8) (equal (nth 4 ws) "GLOBAL") (not (equal (nth 6 ws) "UND")))))
-      (elf-count-mlops (cdr lines) (if hit (fx+ n 1) n)))))
-
-;; Little-endian u32 of bytes b at off.
-(def- rd-u32 ((b str) (off i64)) -> i64
-  (fxor (byte b off) (fxor (fxshl (byte b (fx+ off 1)) 8) (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))))
-
-;; Finds LC_SYMTAB (cmd 2) among the load commands of a 64-bit Mach-O object: (symoff nsyms stroff), or nil.
-(def- macho-symtab ((b str) (off i64) (rem i64)) -> (? (list i64))
-  (if (or (fx<= rem 0) (fx> (fx+ off 24) (len b)))
-    nil
-    (let ((cmd (rd-u32 b off)) (size (rd-u32 b (fx+ off 4))))
+;; Defined global names from readelf -sW. A weak definition cannot substitute for a strong export.
+(def- elf-exports ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines) acc
+    (let ((ws (s/split-ws (s/trim (car lines)))))
       (cond
-        ((fx< size 8) nil)
-        ((fx= cmd 2) (list (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12)) (rd-u32 b (fx+ off 16))))
-        (t (macho-symtab b (fx+ off size) (fx- rem 1)))))))
+        ((or (fx< (len ws) 8) (equal (nth 6 ws) "UND")) (elf-exports (cdr lines) acc))
+        ((equal (nth 4 ws) "GLOBAL")
+         (if (equal (nth 3 ws) "FUNC") (elf-exports (cdr lines) (cons (nth 7 ws) acc))
+           (error (cat "non-function W1C definition: " (car lines)))))
+        ((equal (nth 4 ws) "WEAK") (error (cat "unexpected weak W1C definition: " (car lines))))
+        (t (elf-exports (cdr lines) acc))))))
 
-;; Walks the nlist_64 entries: (undefined . (visible . mlops-globals)) counts, where visible = non-STAB N_EXT without N_PEXT.
-(def- macho-sym-stats ((b str) (symoff i64) (stroff i64) (i i64) (n i64) (und i64) (vis i64) (cnt i64)) -> (list i64)
-  (if (or (fx>= i n) (fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len b)))
-    (list und vis cnt)
-    (let* ((e (fx+ symoff (fx* i 16)))
-           (ty (byte b (fx+ e 4)))
-           (stab (not (fx= (fxand ty 224) 0)))
-           (ext (and (not stab) (not (fx= (fxand ty 1) 0))))
-           (pext (not (fx= (fxand ty 16) 0)))
-           (nm-off (fx+ stroff (rd-u32 b e)))
-           (z (bytes-find-byte b nm-off 0))
-           (name (if (and (fx< nm-off (len b)) (fx> z nm-off)) (sub b nm-off z) "")))
-      (macho-sym-stats b symoff stroff (fx+ i 1) n
-                       (if (and (not stab) (fx= (fxand ty 14) 0)) (fx+ und 1) und)
-                       (if (and ext (not pext)) (fx+ vis 1) vis)
-                       (if (and ext (s/starts-with name "_mlops_")) (fx+ cnt 1) cnt)))))
-
-;; Parses a Mach-O 64 object in-process (host binutils may lack Mach-O): (undefined visible-ext mlops-globals), or nil.
-(def- macho-audit ((b str)) -> (? (list i64))
-  (let ((st (if (fx>= (len b) 32) (macho-symtab b 32 (rd-u32 b 16)) nil)))
-    (if (null st) nil (macho-sym-stats b (nth 0 st) (nth 2 st) 0 (nth 1 st) 0 0 0))))
-
-;; Byte offset of the first nlist_64 entry with n_type == 0x1f (N_PEXT | N_SECT | N_EXT), or -1.
-(def- macho-first-pext-off ((b str) (symoff i64) (i i64) (n i64)) -> i64
-  (cond
-    ((or (fx>= i n) (fx> (fx+ symoff (fx* (fx+ i 1) 16)) (len b))) -1)
-    ((fx= (byte b (fx+ symoff (fx+ (fx* i 16) 4))) 31) (fx+ symoff (fx* i 16)))
-    (t (macho-first-pext-off b symoff (fx+ i 1) n))))
-
-;; Returns a copy of Mach-O 64 object b with its first 0x1f symbol patched to (n-type, n-sect, n-desc), leaving all other symbols intact.
-(def- macho-patch-first-pext ((b str) (n-type i64) (n-sect i64) (n-desc i64)) -> str
-  (let* ((st (if (fx>= (len b) 32) (macho-symtab b 32 (rd-u32 b 16)) nil))
-         (e (if (null st) -1 (macho-first-pext-off b (nth 0 st) 0 (nth 1 st)))))
-    (if (fx< e 0)
-      (error "macho-patch-first-pext: no 0x1f nlist_64 symbol found")
-      (bytes-concat (list (sub b 0 (fx+ e 4))
-                          (bytes-byte (fxand n-type 255))
-                          (bytes-byte (fxand n-sect 255))
-                          (bytes-byte (fxand n-desc 255))
-                          (bytes-byte (fxand (fxshr n-desc 8) 255))
-                          (sub b (fx+ e 8) (len b)))))))
-
-;; Writes a wrapper tool under bin-dir that runs real-tool on mutated-obj when invoked with audit-flag, else delegates unchanged.
-(def- write-macho-audit-wrapper! ((bin-dir str) (tool-name str) (real-tool str) (audit-flag str) (mutated-obj str)) -> bool (!fs !exec)
-  (let* ((_mk (sh/mkdir-p bin-dir))
-         (wrap (sh/path-join bin-dir tool-name))
-         (body (cat "#!/bin/sh\nif [ \"${1:-}\" = \"" audit-flag "\" ]; then exec \"" real-tool "\" \"" audit-flag "\" \"" mutated-obj "\"; fi\nexec \"" real-tool "\" \"$@\"\n"))
-         (_w (write-file wrap body)))
-    (sh/chmod "0755" wrap)))
-
-;; Runs one live Makefile ml-cpu-leaves negative control for aarch64-apple-darwin with a mutated Mach-O object and verifies the Make audit
-;; rejects it and publishes neither rt_ops_plan_leaves.o nor rt_ops_plan_leaves.o.sha256.
-(def- run-macho-make-neg! ((label str) (rdir str) (tag str) (tool-name str) (real-tool str) (audit-flag str)
-                           (mutated-obj str) (cur-path str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((bdir (sh/path-join rdir (cat "bin_" tag)))
-         (odir (sh/path-join rdir (cat "mk_" tag)))
-         (_wr (write-macho-audit-wrapper! bdir tool-name real-tool audit-flag mutated-obj))
-         (r (sh/exec-env (list (cons "PATH" (cat bdir ":" cur-path)))
-                         (list "make" "-o" "build/alien" "-o" "build/alien-ir-verify"
-                               (cat "ML_RT_BUILD=" odir) "ML_LEAF_TARGET=aarch64-apple-darwin" "ml-cpu-leaves") ""))
-         (out-o (sh/path-join odir "rt_ops_plan_leaves.o"))
-         (out-sha (sh/path-join odir "rt_ops_plan_leaves.o.sha256"))
-         (msg (cat (at r 1) "\n" (at r 2))))
-    (expect-true (cat "Make Mach-O audit rejects " label " and publishes neither .o nor .o.sha256")
-                 (and (not (fx= (at r 0) 0))
-                      (s/contains msg "non-hidden")
-                      (s/contains msg "_mlops_")
-                      (not (sh/exists-p out-o))
-                      (not (sh/exists-p out-sha)))
-                 (cat "rc=" (str (at r 0)) " o=" (str (sh/exists-p out-o)) " sha=" (str (sh/exists-p out-sha)) " " msg))))
-
-;; True iff GNU objdump at tool reports Mach-O target support in `objdump -i` (Sol R8 L2).
-(def- objdump-supports-macho-p ((tool str)) -> bool !exec
-  (let ((r (sh/exec-cmd (list tool "-i") "")))
-    (if (not (fx= (at r 0) 0))
-      nil
-      (let ((out (cat (at r 1) "\n" (at r 2))))
-        (or (s/contains out "mach-o") (s/contains out "Mach-O"))))))
-
-;; Negative controls for the Mach-O visibility audit (Sol R7 L1, Sol R8 L2): mutates one symbol of the real
-;; aarch64-apple-darwin leaf into a visible weak ABS definition (n_type=0x03, n_sect=0, n_desc=0x0080 -> GNU objdump
-;; "g 03 ABS") and into a visible SECT definition (n_type=0x0f -> "g 0f SECT"), leaving the other 7 symbols hidden SECT
-;; (0x1f), and verifies BOTH the in-process macho-audit and the live Makefile ml-cpu-leaves audit reject both while
-;; accepting the clean object (probing `objdump -i` on non-Darwin hosts so hosts without Mach-O objdump emit [SKIP]).
-(def- verify-macho-abs-make-audit! ((dir str) (b str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((rdir (sh/realpath dir))
-         (abs-bytes (macho-patch-first-pext b 3 0 128))
-         (sect-bytes (macho-patch-first-pext b 15 1 0))
-         (abs-obj (sh/path-join rdir "macho_weak_abs_probe.o"))
-         (sect-obj (sh/path-join rdir "macho_vis_sect_probe.o"))
-         (_wa (write-file abs-obj abs-bytes))
-         (_ws (write-file sect-obj sect-bytes))
-         (am (macho-audit abs-bytes))
-         (sm (macho-audit sect-bytes))
-         (_1 (expect-true "in-process macho-audit flags visible weak ABS symbol (n_type=0x03, n_desc=0x0080)"
-                          (and (not (null am)) (fx= (nth 0 am) 0) (fx= (nth 1 am) 1) (fx= (nth 2 am) 8)) (str am)))
-         (_2 (expect-true "in-process macho-audit flags visible SECT symbol (n_type=0x0f)"
-                          (and (not (null sm)) (fx= (nth 0 sm) 0) (fx= (nth 1 sm) 1) (fx= (nth 2 sm) 8)) (str sm)))
-         (un (sh/exec-cmd (list "uname" "-s") ""))
-         (is-darwin (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
-         (tool-name (if is-darwin "nm" "objdump"))
-         (audit-flag (if is-darwin "-m" "-t"))
-         (tr (sh/exec-cmd (list "/bin/sh" "-c" (cat "command -v " tool-name " 2>/dev/null")) ""))
-         (real-tool (if (fx= (at tr 0) 0) (s/trim (at tr 1)) ""))
-         (mk (sh/which "make")))
-    (cond
-      ((or (null mk) (fx= (len real-tool) 0))
-       (progn (print (cat "  [SKIP] live Make Mach-O ABS/SECT negative control needs make and " tool-name)) t))
-      ((and (not is-darwin) (not (objdump-supports-macho-p real-tool)))
-       (progn (print (cat "  [SKIP] live Make Mach-O ABS/SECT negative control: " real-tool " lacks Mach-O target support (objdump -i)")) t))
-      (t
-       (let* ((cur-path (or (sh/getenv "PATH") "/usr/local/bin:/usr/bin:/bin"))
-              (ok-dir (sh/path-join rdir "mk_ok"))
-              (rok (sh/exec-cmd (list "make" "-o" "build/alien" "-o" "build/alien-ir-verify"
-                                      (cat "ML_RT_BUILD=" ok-dir) "ML_LEAF_TARGET=aarch64-apple-darwin" "ml-cpu-leaves") ""))
-              (_3 (expect-true "Make Mach-O audit accepts clean aarch64-apple-darwin leaf and publishes .o + .o.sha256"
-                               (and (fx= (at rok 0) 0)
-                                    (sh/file-p (sh/path-join ok-dir "rt_ops_plan_leaves.o"))
-                                    (sh/file-p (sh/path-join ok-dir "rt_ops_plan_leaves.o.sha256")))
-                               (cat "rc=" (str (at rok 0)) " " (at rok 1) " " (at rok 2)))))
-         (run-macho-make-neg! "visible weak ABS (g 03 ABS 00 0080)" rdir "abs" tool-name real-tool audit-flag abs-obj cur-path)
-         (run-macho-make-neg! "visible SECT (g 0f SECT)" rdir "sect" tool-name real-tool audit-flag sect-obj cur-path))))))
-
-;; Cross-compiles the leaf for tgt with the exact leaf flags, then checks the object header, 0 undefined symbols and that all 8
-;; mlops_ globals are hidden (ELF STV_HIDDEN via nm/readelf, Mach-O N_PEXT via an in-process nlist_64 walk + live Make ABS/SECT negative controls).
+;; Cross-compiles the leaf for tgt with the exact leaf flags, then checks the object header, 0 undefined symbols and that all 12
+;; mlops_ globals are hidden (ELF STV_HIDDEN via nm/readelf, Mach-O private text definitions via lib/macho plus live Make controls).
 (def- verify-a64-leaf! ((alien str) (dir str) (tgt str)) -> bool (!io !fs !fs-ro !exec)
   (let* ((macho (s/contains tgt "apple"))
          (obj (sh/path-join dir (cat "rt_ops_plan_leaves_" tgt ".o")))
@@ -916,18 +806,16 @@
          (b (read-file obj))
          (_2 (expect-true (cat "rt_ops_plan_leaves " tgt ": " (if macho "arm64 Mach-O 64" "AArch64 ELF64") " object header") (a64-obj-magic-p b macho) obj)))
     (if macho
-      (let ((m (macho-audit b)))
-        (expect-true (cat "rt_ops_plan_leaves " tgt ": 0 undefined, all 8 mlops_ globals N_PEXT (hidden)")
-                     (and (not (null m)) (fx= (nth 0 m) 0) (fx= (nth 1 m) 0) (fx= (nth 2 m) 8)) (str m))
-        (verify-macho-abs-make-audit! dir b))
+      (verify-macho-leaf! dir tgt b)
       (let* ((nu (sh/exec-cmd (list "nm" "-u" obj) ""))
              (_3 (expect-true (cat "rt_ops_plan_leaves " tgt ": nm -u is empty") (and (fx= (at nu 0) 0) (fx= (len (s/trim (at nu 1))) 0)) (cat (at nu 1) (at nu 2))))
              (sy (sh/exec-cmd (list "readelf" "-sW" obj) ""))
              (lines (s/split-lines (at sy 1)))
              (bad (elf-visible-mlops lines nil))
-             (cnt (elf-count-mlops lines 0)))
-        (expect-true (cat "rt_ops_plan_leaves " tgt ": all 8 mlops_ globals STV_HIDDEN")
-                     (and (fx= (at sy 0) 0) (null bad) (fx= cnt 8)) (cat "count=" (str cnt) " " (string-join bad "\n")))))))
+             (names (elf-exports lines nil)))
+        (verify-elf-text! obj)
+        (expect-true (cat "rt_ops_plan_leaves " tgt ": all 12 mlops_ globals STV_HIDDEN")
+                     (and (fx= (at sy 0) 0) (null bad) (exact-exports-p names)) (cat (str names) " " (string-join bad "\n")))))))
 
 ;; Builds and audits the leaf for aarch64-linux (ELF64) and aarch64-apple-darwin (Mach-O 64).
 (def- verify-a64-cross! ((alien str) (dir str)) -> bool (!io !fs !fs-ro !exec)
@@ -1581,7 +1469,7 @@
          (res (xa-try (lambda () -> bool
                         (let* ((obj (sh/path-join dir "rt_ops_plan_leaves.o"))
                                (_c1 (compile-and-audit-leaf! alien obj))
-                               (_c2 (run-direct-cabi-ubsan! dir obj))
+                               (_c2 (run-direct-cabi-ubsan! alien dir obj))
                                (_c3 (test-live-daemon! dir))
                                (_c3b (test-kv-scratch-oom! dir))
                                (_c4 (verify-a64-cross! alien dir))
