@@ -95,11 +95,14 @@
             (put-u64! kio 0 (if (= did 40) 0 1)) (put-u64! kio 8 slot) (put-u64! kio 16 gen)
             (put-u64! kio 24 0) (put-u64! kio 32 0) (put-u64! kio 40 0)
             (put-u64! kio 160 7) (return (call-leaf aos_a64_k_act kio 4 3 0 0))))
-        (let ((_u i64 (call-leaf aos_a64_unlock ks 0)))
-          (return (call-leaf aos_a64_k_done kio (bit-or (shl slot 52) gen) 0 0)))))
+        (put-u64! kio 160 7) (set! fsm 7)))
+    ;; The new domain is runnable. Release the lock, then wake the other CPUs: a sleeping one must claim it.
     (if (= fsm 7)
       (let ((_u i64 (call-leaf aos_a64_unlock ks 0)))
-        (return (call-leaf aos_a64_k_done kio (bit-or (shl (load-u64 kio 2248) 52) (load-u64 kio 2272)) 0 0))))
+        (put-u64! kio 2312 (bit-or (shl (load-u64 kio 2248) 52) (load-u64 kio 2272)))
+        (put-u64! kio 160 8)
+        (return (call-leaf aos_a64_k_act kio 6 2 (bit-xor 15 (shl 1 (bit-and (load-u64 kio 144) 3))) 0))))
+    (if (= fsm 8) (return (call-leaf aos_a64_k_done kio (load-u64 kio 2312) 0 0)))
     (let ((_u i64 (call-leaf aos_a64_unlock ks 0)))
       (return (call-leaf aos_a64_k_done kio (load-u64 kio 2312) 0 0)))))
 

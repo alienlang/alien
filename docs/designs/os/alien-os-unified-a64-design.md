@@ -51,16 +51,19 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
 
     ```sh
     qemu-system-aarch64 -M virt-8.2,gic-version=3 -cpu max -smp 4 -m 256M -nographic \
-      -global virtio-mmio.force-legacy=false -kernel unified_a64.elf \
-      -device loader,file=boot_info_a64.bin,addr=0x40006200,force-raw=on \
-      -add-fd set=1,fd=3 -drive file=/dev/fdset/1,if=none,id=d2,format=raw,cache=writethrough,aio=threads \
-      -device virtio-blk-device,drive=d2 -netdev user,id=n0 -device virtio-net-device,netdev=n0 \
+      -global virtio-mmio.force-legacy=false -kernel unified_a64_full.elf \
+      -device loader,file=boot_info_a64.bin,addr=0x43fff000,force-raw=on \
       -drive if=none,id=d0,format=raw,cache=writethrough,aio=threads,file=capstone_a64_disk.img \
-      -device virtio-blk-device,drive=d0
+      -device virtio-blk-device,drive=d0,bus=virtio-mmio-bus.0 \
+      -netdev user,id=n0 -device virtio-net-device,netdev=n0,bus=virtio-mmio-bus.1 \
+      -add-fd set=1,fd=3 -drive file=/dev/fdset/1,if=none,id=d2,format=raw,cache=writethrough,aio=threads \
+      -device virtio-blk-device,drive=d2,bus=virtio-mmio-bus.2
     ```
 
-    The 3 VirtIO-MMIO devices are attached in deterministic reverse order for QEMU `virt-8.2` slot allocation (`slot 0 = d0`, `slot 1 = n0`, `slot 2 = d2`), with `d2` bound directly to the locked FD rather than reopened by pathname.
-  - **Local KVM-arm64 Qualification Profile**: identical pinned `-M virt-8.2,gic-version=3` reverse-order device/loader topology with `-accel kvm -cpu host`, `-global virtio-mmio.force-legacy=false`, and `cache=writethrough,aio=threads` (local-only since GitHub `ubuntu-24.04-arm` runners lack `/dev/kvm`; fails closed under `--require-a64-kvm` and never reports PASS without observed guest completion markers).
+    The 3 VirtIO-MMIO devices are pinned explicitly to `virtio-mmio-bus.0` (`d0`), `virtio-mmio-bus.1` (`n0`), and
+    `virtio-mmio-bus.2` (`d2`) because unpinned `-device` entries allocate from the top bus slot down (`31, 30, 29`),
+    with `d2` bound directly to the locked FD rather than reopened by pathname.
+  - **Local KVM-arm64 Qualification Profile**: identical pinned `-M virt-8.2,gic-version=3` explicit `virtio-mmio-bus.0/.1/.2` device/loader topology with `-accel kvm -cpu host`, `-global virtio-mmio.force-legacy=false`, and `cache=writethrough,aio=threads` (local-only since GitHub `ubuntu-24.04-arm` runners lack `/dev/kvm`; fails closed under `--require-a64-kvm` and never reports PASS without observed guest completion markers).
     Out-of-process / `vhost` / `iothread` VirtIO backends are explicitly forbidden under `CAPSTONE-A64-V1`.
   - **Honest Qualification Target**: this topology is a **qualification target** (not a pre-certified universal claim) until W2/W3 executes the qualification gates on a specific host QEMU build and KVM kernel.
     The gates are `A64-T7`/`A64-T9` on QEMU TCG and `A64-T8` with `--require-a64-kvm` on local KVM, verifying exact published launcher command topology, per-role live IRQ delivery, and permanent DMA aperture quarantine on reset/death.
@@ -158,7 +161,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
     - `A64-T9` verifies permanent quarantine, zero aperture reuse, and canary immutability in **adjacent non-quarantined memory outside the retired aperture** on both reset and timeout.
   - **GICv3 SPIs**: `GICD_IROUTER` + per-domain INTID ownership table (`INTID 48/49/50`); EL1 acknowledges via `ICC_IAR1_EL1` and deactivates via `ICC_EOIR1_EL1` (`EOImode = 0`), ignores spurious IRQ `1023`, and rejects cross-domain INTID ack with `AOS_EPERM`.
 - **Stage R Trusted Inputs, Complete `AOSFLR1` Dual-Mirror Commit Protocol & Observable Space-3 Recovery**:
-  - **Trusted Boot Info & Authenticated ELF Snapshots**: Launcher loads read-only `G_A64_BOOT_INFO` at GPA `0x40006200` containing host-computed `kernel_sha256` and boot flags. Subsequent domain spawns load from kernel-held non-DMA ELF snapshots (`g_snaps`) authenticated against the `AOSB1` Merkle root before spawn via `SYS_DOMAIN_SPAWN_CERT (25)`.
+  - **Trusted Boot Info & Authenticated ELF Snapshots**: Launcher loads read-only `G_A64_BOOT_INFO` at GPA `0x43fff000` (`A64_BOOT_INFO_GPA`) containing host-computed `kernel_sha256` and boot flags. Subsequent domain spawns load from kernel-held non-DMA ELF snapshots (`g_snaps`) authenticated against the `AOSB1` Merkle root before spawn via `SYS_DOMAIN_SPAWN_CERT (25)`.
   - **Complete `AOSFLR1` Dual-Mirror Commit Protocol (`slot 2`)**: persisted inside dedicated kernel-only VirtIO-Blk `slot 2` (`0x0a000400`, negotiating `VIRTIO_BLK_F_FLUSH` with QEMU `cache=writethrough,aio=threads` honoring `fdatasync`).
     - **FD-Bound Same-Inode Exclusion**: the host launcher opens `floor_a64.img` (`O_RDWR | O_NOFOLLOW`), takes exclusive `flock(LOCK_EX | LOCK_NB)` on that exact open descriptor (`fd=3`), and passes `-add-fd set=1,fd=3 -drive file=/dev/fdset/1,if=none,id=d2,format=raw,cache=writethrough,aio=threads` to QEMU.
       This guarantees **same-inode single-writer exclusion** (including across hard-link aliases) and that the running QEMU never switches to a different inode if the pathname is replaced.
@@ -225,6 +228,7 @@ To guarantee real AArch64 machine-code execution on x86-64 developer/CI hosts AN
   - `NEG-2`: bad `AOSB1` bundle Merkle root and malformed `EM_AARCH64` ELF rejected BEFORE `init` publication with **zero domains spawned**.
   - A well-formed unauthenticated AArch64 ELF CANNOT be spawned via legacy `SYS_DOMAIN_SPAWN (9)` or `SYS_DOMAIN_SPAWN_ELF (18)` (both return `AOS_ENOSYS` under `G_A64_BOOT_INFO_FLAG_CAPSTONE`).
   - `tools/os_capstone_pack.aln --arch aarch64` rejects BOTH **pure all-x64** and **mixed x64/a64** bundles with zero signed output emitted on either rejection.
+- **`A64-LIVE-BOOT` (Live 4-CPU SMP QEMU Boot & Signed EL0 Readiness Gate)**: Boots `unified_a64_full.elf` live on `qemu-system-aarch64 -M virt-8.2,gic-version=3 -smp 4` with `AOSBI1` at `0x43fff000`, dual-mirror `AOSFLR1` floor, and pinned `virtio-mmio-bus.0/.1/.2`, asserting exact PL011 UART markers for `BOOT rc=0`, `SMP up=3`, `CPU on=1..3`, `READY` for all four signed EL0 services (`2/40/3/46`), zero EL1 faults, and zero PL011 `disabled UART` guest errors.
 - **`A64-T5` (`UXN` / `PXN` / `PAN` / FP Trap / Privilege & Register Preservation)**: Verifies EL0 execute on writable page (`UXN`), EL0 access to `TTBR1_EL1` (Translation/Permission Fault), EL1 stray EL0 dereference (`PAN` firing) and `PAN` re-assertion across user-copy fault/IRQ cleanup, and EL0 FP/SIMD trap (`CPACR_EL1.FPEN = 0b00`, `AOS_HW_FP = 0`).
   It further verifies EL0 privileged `MSR` / `CNTVCT_EL0` trap, live EL0 register preservation across IRQ/preemption (`X0..X30, SP_EL0, ELR_EL1, SPSR_EL1`), unaligned `SP`, invalid `X8 >= SYS_COUNT` / `SVC #1`, and SError handling.
 - **`A64-T6` (W2: BBM, ASID Reuse & Split SMP Cuts A & B)**: `-smp 4` tests verify BOTH Cut A and Cut B, plus `AOS_ERR_MOVED` tombstone fault.

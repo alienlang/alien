@@ -260,6 +260,7 @@
 (def- check-high-half (e a64) -> bool !fs-ro
   (let* ((v3 (gic/GICR-STRIDE-128K)) (v4 (gic/GICR-STRIDE-256K))
          (region (* (get e ':cpus) v4)) (init (get a64 "a64_gicv3_init"))
+         (init-cpu (get a64 "a64_gicv3_init_cpu"))
          (dist '("movz x1, #0x0800, lsl #16" "movk x1, #0xffff, lsl #48" "mov x2, #4096"))
          (redist (list "movz x1, #0x080a, lsl #16" "movk x1, #0xffff, lsl #48"
                        (cat "movz x2, #0x" (s/bytes-to-hex (bytes-byte (/ region 65536))) ", lsl #16")
@@ -273,9 +274,15 @@
       '((xa-a64-hal-unpriv-gic-src (stride i64 (if (!= (bit-and typer_lo :vlpis) 0) :v4 :v3))
           (<= (+ frame :v3) (len gicr)) (> (+ frame stride) (len gicr)))))
     (need (and (sequence-p init dist) (sequence-p (get a64 "a64_gicv3_bind_spi") dist)
-               (sequence-p init redist) (sequence-p (get a64 "a64_virtio_mmio_ptr")
-                                         '("mov x9, #0xffff000000000000" "orr x0, x0, x9")))
-          "GICD/GICR high-half addresses or VLPIS window")))
+               (sequence-p init-cpu redist)
+               (sequence-p init '("bl a64_gicv3_init_cpu"))
+               (sequence-p (get a64 "a64_secondary_main") '("bl a64_gicv3_init_cpu"))
+               (sequence-p (get a64 "a64_uart_log")
+                           '("movz x0, #0x0900, lsl #16" "movk x0, #0xffff, lsl #48" "mov x1, #4096"
+                             "b a64_uart_log_event"))
+               (sequence-p (get a64 "a64_virtio_mmio_ptr")
+                           '("mov x9, #0xffff000000000000" "orr x0, x0, x9")))
+          "GICD/GICR/UART high-half addresses or VLPIS window")))
 
 ;; Bind the physical boot page, trap return slots and stack slice lengths to the emitted calls.
 (def- check-wrappers (e a64) -> bool
@@ -292,9 +299,24 @@
     (need (sequence-p stage (list "add x2, x2, :lo12:g_s1" "add x2, x2, #12288"
                                   (cat "add x2, x2, #" (str (- (get e ':s1.scratch) 12288)))
                                   "mov x3, #8192")) "Stage-1 scratch slice")
-    (check-uses (get a64 "a64_handle_el0_sync") "trap frame"
-      (list "ldr x1, [x19]" (cat "str x9, [x19, #" (str (get e ':trap.elr)) "]")
-            (cat "str x9, [x19, #" (str (get e ':trap.spsr)) "]")))
+    (let ((slot-ld (if (= (get e ':pc.slot) 0) "ldr w11, [x11]"
+                     (cat "ldr w11, [x11, #" (str (get e ':pc.slot)) "]")))
+          (x8-ld (cat "ldr x10, [x19, #" (str (+ (get e ':trap.x) 64)) "]")))
+      (check-uses (get a64 "a64_handle_el0_sync") "trap frame"
+        (list "ldr x1, [x19]" x8-ld slot-ld
+              (cat "cmp x10, #" (str (get e ':cpus)))
+              (cat "mov x12, #" (str (get e ':pc)))
+              (cat "cmp w11, #" (str (get e ':nd)))
+              (cat "mov x13, #" (str (get e ':dom)))
+              (cat "ldr w1, [x12, #" (str (get e ':dom.id)) "]")
+              (cat "str x9, [x19, #" (str (get e ':trap.elr)) "]")
+              (cat "str x9, [x19, #" (str (get e ':trap.spsr)) "]")))
+      (need (sequence-p (get a64 "a64_handle_el0_sync")
+              (list x8-ld "cmp x10, #26" "b.ne 2f" "cmp x0, #1" "b.ne 2f"))
+            "SVC 26 first-transition READY log guard")
+      (need (sequence-p (get a64 "a64_el1_fatal_fault")
+              (list "bl aos_a64_k_leaf3" "cbnz x0, 1f" "mov x0, #4"))
+            "EL1 fatal fault first-entry UART log guard"))
     (check-uses (get a64 "a64_kern_run") "kernel stack"
       (list (cat "mov x1, #" (str (get e ':kio))) (cat "cmp x9, #" (str (get e ':cpus)))))
     (check-uses (get a64 "a64_vio_run") "VirtIO stack" (list (cat "mov x1, #" (str (get e ':vio-io)))))
