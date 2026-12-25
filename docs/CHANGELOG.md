@@ -168,6 +168,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The [AlienServe invariant checks](ml-serve.md) for the radix KV cache and speculative sampling are now pure Alien and
   need no Python or NumPy. They check the cache after every operation instead of every 100th.
 
+- Mobile ML tests now decode Wasm binaries directly to avoid runaway LLVM 18 output on Ubuntu 24.04.
+  They also reject unsafe AArch64 helper calls and invalid file sizes without raising footprint limits.
+
 - Fixed GCC -O3 warnings in the [AlienTouch](touch.md) iOS reconciler and split its leaf tests from UIKit parity checks.
 
 - The [proof provenance gate](agents/proof-authoring.md) now lets a grandfathered Lean proof move to a new path when its

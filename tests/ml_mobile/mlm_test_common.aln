@@ -7,11 +7,13 @@
   (import devtools.mod_path :as mp)
   (import sh :as sh)
   (import str :as s)
+  (import wasm_bin :as wb)
   (export inputs-from input-from
           skip-mark fails-of skips-of skip
           mk-assigns mk-flags prod-flags base-flags
           host-os-arch host-alien-target host-link-libs host-isa host-isa-feat host-dotprod host-i8mm native-tiers
-          opt-list find-lld find-wasm-clang find-wasm-ld wasm-compile-objs build-open-native-pair
+          opt-list find-lld find-wasm-clang find-wasm-ld wasm-ld-has-flag-p wasm-ld-no-stack-first-flags
+          wasm-compile-objs build-open-native-pair
           build-fs-core-pair fs-core-objs build-e10-leaves build-e10-leaves-pfx
           e10-prof-objs e10-shipping-objs e10-member-names fs-member-names fp-link-a64 fp-link-wasm
           build-metal-native-obj build-metal-e3-obj build-metal-apple-e3-obj open-native-objs
@@ -19,7 +21,8 @@
           wt-obj runtime-leaves text-native-objs nolibc-objs wasm-mem-obj
           strip-index first-diff at-list compare-verdicts
           canary-run mutate-source mutant-outcome memory-cap
-          check-header-constants wasm-mem-grow-count)
+          check-header-constants wasm-mem-grow-count wasm-opcode-counts
+          skip-u32s rd-valtype2 skip-locals skip-memarg skip-fc-imm skip-fd-imm skip-core-imm)
 
   ;; The files of input group g from a suite's suite-inputs table; an unknown group is an error.
   (def inputs-from ((g str) (t0 (list (pair str (list str))))) -> (list str)
@@ -194,6 +197,15 @@
   ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
   (def find-wasm-ld () -> (? str) (!fs-ro !exec) (linker "WASM_LD" "wasm-ld"))
 
+  ;; Probe the selected linker, not an assumed LLVM version or a different driver on PATH.
+  (def wasm-ld-has-flag-p ((wld str) (flag str)) -> bool !exec
+    (let ((r (sh/exec-cmd (list wld "--help") "")))
+      (s/contains (cat (at r 1) (at r 2)) flag)))
+
+  ;; Keep the stack after data above the shared heap. Older wasm-ld defaults to this and rejects the flag.
+  (def wasm-ld-no-stack-first-flags ((wld str)) -> (list str) !exec
+    (if (wasm-ld-has-flag-p wld "--no-stack-first") (list "--no-stack-first") nil))
+
   ;; Compile each C source for wasm32-unknown-unknown into dir using prefix for object names; returns
   ;; (objects . first failing result or nil).
   (def wasm-compile-objs ((cl str) (srcs (list str)) (dir str) (prefix str)) -> (pair (list str) (? (vec any))) (!io
@@ -328,127 +340,198 @@
         ((and (fx>= c 97) (fx<= c 102)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87)) (fx+ n 1)))
         (t (if (fx= n 0) -1 acc)))))
 
-  ;; ---- Static WebAssembly decode (Section 7.5 single-memory.grow audit, no external disassembler) ----
+  ;; ---- Wasm 2.0 instruction readers shared with the per-function SIMD and size auditor ----
 
-  ;; Position after the LEB128 number at i (signed or unsigned, at most 10 bytes), or -1 when it runs past n.
-  (def- leb-skip ((b str) (i i64) (n i64) (k i64)) -> i64
-    (cond ((or (fx>= i n) (fx>= k 10)) -1)
-          ((fx= (fxand (byte b i) 128) 0) (fx+ i 1))
-          (t (leb-skip b (fx+ i 1) n (fx+ k 1)))))
-
-  ;; The unsigned LEB128 value at i below 2^35 as (next position . value), next -1 when malformed.
-  (def- leb-u ((b str) (i i64) (n i64) (sh0 i64) (acc i64)) -> (pair i64 i64)
-    (if (or (fx>= i n) (fx> sh0 28))
-      (cons -1 0)
-      (let* ((c (byte b i)) (v (fxor acc (fxshl (fxand c 127) sh0))))
-        (if (fx= (fxand c 128) 0) (cons (fx+ i 1) v) (leb-u b (fx+ i 1) n (fx+ sh0 7) v)))))
-
-  ;; Position after k bytes at i, or -1 past n.
-  (def- bytes-skip ((i i64) (k i64) (n i64)) -> i64 (if (or (fx< i 0) (fx> (fx+ i k) n)) -1 (fx+ i k)))
-
-  ;; Position after two LEB128 numbers, or -1.
-  (def- leb2-skip ((b str) (i i64) (n i64)) -> i64 (let ((j (leb-skip b i n 0))) (if (fx< j 0) -1 (leb-skip b j n 0))))
-
-  ;; Position after a memarg (alignment whose bit 6 flags a memory index, the index, then the offset), or -1.
-  (def- memarg-skip ((b str) (i i64) (n i64)) -> i64
-    (let ((a (leb-u b i n 0 0)))
-      (cond ((fx< (car a) 0) -1)
-            ((fx= (fxand (cdr a) 64) 0) (leb-skip b (car a) n 0))
-            (t (leb2-skip b (car a) n)))))
-
-  ;; Position after a block type (0x40, a one-byte value type or a non-negative s33 type index), or -1.
-  (def- blocktype-skip ((b str) (i i64) (n i64)) -> i64
-    (cond ((fx>= i n) -1)
-          ((or (fx< (byte b i) 65) (and (fx>= (byte b i) 111) (fx<= (byte b i) 127))) (fx+ i 1))
-          ((fx>= (byte b i) 128) (leb-skip b i n 0))
-          (t -1)))
-
-  ;; Position after a br_table (label vector and default label), or -1.
-  (def- br-table-skip ((b str) (i i64) (n i64)) -> i64
-    (let ((c (leb-u b i n 0 0))) (if (fx< (car c) 0) -1 (lebs-skip b (car c) n (fx+ (cdr c) 1)))))
-
-  ;; Position after k LEB128 numbers, or -1.
-  (def- lebs-skip ((b str) (i i64) (n i64) (k i64)) -> i64
-    (cond ((fx< i 0) -1) ((fx<= k 0) i) (t (lebs-skip b (leb-skip b i n 0) n (fx- k 1)))))
-
-  ;; Position after a typed select's value-type vector, or -1.
-  (def- select-t-skip ((b str) (i i64) (n i64)) -> i64
-    (let ((c (leb-u b i n 0 0))) (if (fx< (car c) 0) -1 (bytes-skip (car c) (cdr c) n))))
-
-  ;; Position after a 0xFC-prefixed instruction (saturating truncation, bulk memory and table ops), or -1.
-  (def- fc-skip ((b str) (i i64) (n i64)) -> i64
-    (let* ((c (leb-u b i n 0 0)) (j (car c)) (k (cdr c)))
-      (cond ((fx< j 0) -1)
-            ((fx<= k 7) j)
-            ((or (fx= k 8) (fx= k 10) (fx= k 12) (fx= k 14)) (leb2-skip b j n))
-            ((fx<= k 17) (leb-skip b j n 0))
-            (t -1))))
-
-  ;; Position after a 0xFD-prefixed SIMD128 or relaxed-SIMD instruction (memargs, 16-byte constants and shuffles,
-  ;; lane indices), or -1 for an opcode above the relaxed-SIMD range.
-  (def- fd-skip ((b str) (i i64) (n i64)) -> i64
-    (let* ((c (leb-u b i n 0 0)) (j (car c)) (k (cdr c)))
-      (cond ((fx< j 0) -1)
-            ((or (fx<= k 11) (fx= k 92) (fx= k 93)) (memarg-skip b j n))
-            ((or (fx= k 12) (fx= k 13)) (bytes-skip j 16 n))
-            ((and (fx>= k 21) (fx<= k 34)) (bytes-skip j 1 n))
-            ((and (fx>= k 84) (fx<= k 91)) (bytes-skip (memarg-skip b j n) 1 n))
-            ((fx<= k 275) j)
-            (t -1))))
-
-  ;; Position after the instruction at i (core, sign-extension, reference-type, tail-call, 0xFC and 0xFD encodings),
-  ;; or -1 for any other opcode or a truncation.
-  (def- insn-skip ((b str) (i i64) (n i64)) -> i64
-    (let ((op (byte b i)) (j (fx+ i 1)))
-      (cond
-        ((or (fx<= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27) (fx= op 209) (and (fx>= op 69) (fx<=
-            op 196))) j)
-        ((and (fx>= op 2) (fx<= op 4)) (blocktype-skip b j n))
-        ((or (fx= op 12) (fx= op 13) (fx= op 16) (fx= op 18) (and (fx>= op 32) (fx<= op 38)) (and (fx>= op 63) (fx<= op
-            66)) (fx= op 210))
-         (leb-skip b j n 0))
-        ((or (fx= op 17) (fx= op 19)) (leb2-skip b j n))
-        ((fx= op 14) (br-table-skip b j n))
-        ((fx= op 28) (select-t-skip b j n))
-        ((and (fx>= op 40) (fx<= op 62)) (memarg-skip b j n))
-        ((fx= op 67) (bytes-skip j 4 n))
-        ((fx= op 68) (bytes-skip j 8 n))
-        ((fx= op 208) (bytes-skip j 1 n))
-        ((fx= op 252) (fc-skip b j n))
-        ((fx= op 253) (fd-skip b j n))
-        (t -1))))
-
-  ;; memory.grow (0x40) count of the instructions in [i, end), or -1 when one does not decode or overruns end.
-  (def- body-grows ((b str) (i i64) (end i64) (acc i64)) -> i64
-    (if (fx>= i end)
-      (if (fx= i end) acc -1)
-      (let ((j (insn-skip b i end))) (if (fx< j 0) -1 (body-grows b j end (fx+ acc (if (fx= (byte b i) 64) 1 0)))))))
-
-  ;; Position after k local declarations (count and value type each), or -1.
-  (def- locals-skip ((b str) (i i64) (n i64) (k i64)) -> i64
-    (cond ((fx< i 0) -1) ((fx<= k 0) i) (t (locals-skip b (bytes-skip (leb-skip b i n 0) 1 n) n (fx- k 1)))))
-
-  ;; memory.grow count of k function bodies from i that must end exactly at n, or -1.
-  (def- funcs-grows ((b str) (i i64) (n i64) (k i64) (acc i64)) -> i64
+  ;; Skip k unsigned LEB128 u32 values starting at p; returns next offset or negative error code.
+  (def skip-u32s ((bs str) (p i64) (end i64) (k i64)) -> i64
     (if (fx<= k 0)
-      (if (fx= i n) acc -1)
-      (let* ((sz (leb-u b i n 0 0)) (bend (fx+ (car sz) (cdr sz))))
-        (if (or (fx< (car sz) 0) (fx> bend n))
-          -1
-          (let* ((lc (leb-u b (car sz) bend 0 0)) (p (if (fx< (car lc) 0) -1 (locals-skip b (car lc) bend (cdr lc))))
-                 (g (if (fx< p 0) -1 (body-grows b p bend 0))))
-            (if (fx< g 0) -1 (funcs-grows b bend n (fx- k 1) (fx+ acc g))))))))
+      p
+      (bind ((_ i64) (q i64)) (wb/rd-u32 bs p end)
+        (if (fx< q 0) q (skip-u32s bs q end (fx- k 1))))))
 
-  ;; memory.grow count over the code sections of the sections from i, or -1 when a section does not decode.
-  (def- sections-grows ((b str) (i i64) (n i64) (acc i64)) -> i64
-    (if (fx>= i n)
-      acc
-      (let* ((sz (leb-u b (fx+ i 1) n 0 0)) (end (fx+ (car sz) (cdr sz))))
-        (cond ((or (fx< (car sz) 0) (fx> end n)) -1)
-              ((fx= (byte b i) 10)
-               (let* ((c (leb-u b (car sz) end 0 0)) (g (if (fx< (car c) 0) -1 (funcs-grows b (car c) end (cdr c) 0))))
-                 (if (fx< g 0) -1 (sections-grows b end n (fx+ acc g)))))
-              (t (sections-grows b end n acc))))))
+  ;; Read one WebAssembly 2.0 value type (numeric, v128, funcref 0x70, or externref 0x6f).
+  (def rd-valtype2 ((bs str) (p i64) (end i64)) -> (values i64 i64)
+    (if (fx>= p end)
+      (values 0 -1)
+      (let ((b (byte bs p)))
+        (if (or (fx= b 112) (fx= b 111)) (values b (fx+ p 1)) (wb/rd-valtype bs p end)))))
+
+  ;; Skip local declarations, checking each type and the sum before advancing to instructions.
+  (def skip-locals ((bs str) (p i64) (end i64) (rem i64) (tot i64)) -> i64
+    (if (fx<= rem 0)
+      p
+      (bind ((c i64) (p1 i64)) (wb/rd-u32 bs p end)
+        (let ((tot2 (fx+ tot c)))
+          (if (or (fx< p1 0) (fx> tot2 4294967295))
+            -1
+            (bind ((_vt i64) (p2 i64)) (rd-valtype2 bs p1 end)
+              (if (fx< p2 0) p2 (skip-locals bs p2 end (fx- rem 1) tot2))))))))
+
+  ;; Read single-memory memarg (align, offset) enforcing natural alignment <= max-align.
+  (def skip-memarg ((bs str) (p i64) (end i64) (max-align i64)) -> i64
+    (bind ((al i64) (p1 i64)) (wb/rd-u32 bs p end)
+      (if (or (fx< p1 0) (fx> al max-align))
+        -1
+        (bind ((_off i64) (p2 i64)) (wb/rd-u32 bs p1 end) p2))))
+
+  ;; Maximum log2 natural alignment for core load/store opcodes 0x28..0x3e (40..62).
+  (def- core-mem-max-align ((op i64)) -> i64
+    (case op
+      ((44 45 48 49 58 60) 0)
+      ((46 47 50 51 59 61) 1)
+      ((40 42 52 53 54 56 62) 2)
+      (else 3)))
+
+  ;; Maximum log2 natural alignment for SIMD128 load/store sub-opcodes (0..11, 84..93).
+  (def- simd-mem-max-align ((sub i64)) -> i64
+    (case sub
+      ((7 84 88) 0)
+      ((8 85 89) 1)
+      ((9 86 90 92) 2)
+      ((0 11) 4)
+      (else 3)))
+
+  ;; Lane count upper bound for SIMD128 extract/replace/load_lane/store_lane sub-opcodes.
+  (def- simd-lane-limit ((sub i64)) -> i64
+    (case sub
+      ((21 22 23 84 88) 16)
+      ((24 25 26 85 89) 8)
+      ((27 28 31 32 86 90) 4)
+      (else 2)))
+
+  ;; Validate all rem immediate lane indices of i8x16.shuffle (each must be < 32).
+  (def- check-shuffle-lanes ((bs str) (p i64) (end i64) (rem i64)) -> i64
+    (cond
+      ((fx<= rem 0) p)
+      ((or (fx>= p end) (fx>= (byte bs p) 32)) -1)
+      (t (check-shuffle-lanes bs (fx+ p 1) end (fx- rem 1)))))
+
+  ;; Only memory zero exists in this profile. Accept padded u32 encodings in relocatable objects.
+  (def- skip-memory ((bs str) (p i64) (end i64)) -> i64
+    (if (fx< p 0) -1 (bind ((idx i64) (q i64)) (wb/rd-u32 bs p end) (if (fx= idx 0) q -1))))
+
+  ;; Advance past one 0xfc bulk-memory / saturating-truncation immediate sequence.
+  (def skip-fc-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
+    (case sub
+      ((0 1 2 3 4 5 6 7) p)
+      (8 (skip-memory bs (skip-u32s bs p end 1) end))
+      (10 (skip-memory bs (skip-memory bs p end) end))
+      (11 (skip-memory bs p end))
+      ((12 14) (skip-u32s bs p end 2))
+      ((9 13 15 16 17) (skip-u32s bs p end 1))
+      (else -1)))
+
+  ;; Reject holes in SIMD128; relaxed SIMD occupies exactly 0x100..0x113.
+  (def- valid-simd-sub-p ((sub i64)) -> bool
+    (and (fx>= sub 0) (fx<= sub 275)
+         (not (or (fx= sub 154) (fx= sub 162) (fx= sub 165) (fx= sub 166)
+                  (fx= sub 175) (fx= sub 176) (and (fx>= sub 178) (fx<= sub 180))
+                  (fx= sub 187) (fx= sub 194) (fx= sub 197) (fx= sub 198)
+                  (fx= sub 207) (fx= sub 208) (and (fx>= sub 210) (fx<= sub 212))
+                  (fx= sub 226) (fx= sub 238)))))
+
+  ;; Advance past one 0xfd immediate sequence; reject unassigned opcodes, bad alignment and out-of-range lanes.
+  (def skip-fd-imm ((bs str) (p i64) (end i64) (sub i64)) -> i64
+    (cond
+      ((not (valid-simd-sub-p sub)) -1)
+      ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93)) (skip-memarg bs p end (simd-mem-max-align sub)))
+      ((fx= sub 12) (if (fx> 16 (fx- end p)) -1 (fx+ p 16)))
+      ((fx= sub 13) (if (fx> 16 (fx- end p)) -1 (check-shuffle-lanes bs p end 16)))
+      ((and (fx>= sub 21) (fx<= sub 34))
+       (if (or (fx>= p end) (fx>= (byte bs p) (simd-lane-limit sub))) -1 (fx+ p 1)))
+      ((and (fx>= sub 84) (fx<= sub 91))
+       (let ((p1 (skip-memarg bs p end (simd-mem-max-align sub))))
+         (if (or (fx< p1 0) (fx>= p1 end) (fx>= (byte bs p1) (simd-lane-limit sub))) -1 (fx+ p1 1))))
+      (t p)))
+
+  ;; Advance past one core instruction's immediates. Only known no-immediate instructions can return p.
+  (def skip-core-imm ((bs str) (op i64) (p i64) (end i64)) -> i64
+    (cond
+      ((or (fx= op 0) (fx= op 1) (fx= op 5) (fx= op 11) (fx= op 15) (fx= op 26) (fx= op 27)
+           (fx= op 209) (and (fx>= op 69) (fx<= op 196))) p)
+      ((and (fx>= op 2) (fx<= op 4))
+       (bind ((_vt i64) (next i64)) (rd-valtype2 bs p end)
+         (if (or (fx>= next 0) (and (fx< p end) (fx= (byte bs p) 64)))
+           (fx+ p 1)
+           (bind ((v i64) (q i64)) (wb/rd-s33 bs p end) (if (fx< v 0) -1 q)))))
+      ((or (fx= op 12) (fx= op 13) (fx= op 16) (and (fx>= op 32) (fx<= op 38)) (fx= op 210))
+       (skip-u32s bs p end 1))
+      ((or (fx= op 63) (fx= op 64)) (skip-memory bs p end))
+      ((fx= op 28)
+       (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
+         (if (or (fx< p1 0) (not (fx= n 1))) -1 (bind ((_vt i64) (q i64)) (rd-valtype2 bs p1 end) q))))
+      ((fx= op 208)
+       (if (or (fx>= p end) (not (or (fx= (byte bs p) 112) (fx= (byte bs p) 111)))) -1 (fx+ p 1)))
+      ((fx= op 14)
+       (bind ((n i64) (p1 i64)) (wb/rd-u32 bs p end)
+         (if (fx< p1 0) p1 (skip-u32s bs p1 end (fx+ n 1)))))
+      ((fx= op 17) (skip-u32s bs p end 2))
+      ((and (fx>= op 40) (fx<= op 62)) (skip-memarg bs p end (core-mem-max-align op)))
+      ((fx= op 65) (bind ((_v i64) (q i64)) (wb/rd-s32 bs p end) q))
+      ((fx= op 66) (bind ((_lo i64) (_hi i64) (q i64)) (wb/rd-s64 bs p end) q))
+      ((fx= op 67) (if (fx> 4 (fx- end p)) -1 (fx+ p 4)))
+      ((fx= op 68) (if (fx> 8 (fx- end p)) -1 (fx+ p 8)))
+      (t -1)))
+
+  ;; Count only decoded instructions. The stack holds block, loop, if or else; the final end closes the function.
+  (def- body-counts ((b str) (p i64) (end i64) (stack (list i64)) (counts (vec i64))) -> (? (vec i64))
+    (if (or (fx< p 0) (fx>= p end))
+      nil
+      (let ((op (byte b p)) (q (fx+ p 1)))
+        (cond
+          ((fx= op 11) (if (null stack) (if (fx= q end) counts nil) (body-counts b q end (cdr stack) counts)))
+          ((fx= op 5) (if (and (pairp stack) (fx= (car stack) 4))
+                         (body-counts b q end (cons op (cdr stack)) counts) nil))
+          ((or (fx= op 252) (fx= op 253))
+           (bind ((k i64) (j i64)) (wb/rd-u32 b q end)
+             (cond
+               ((fx< j 0) nil)
+               ((fx= op 252) (body-counts b (skip-fc-imm b j end k) end stack counts))
+               (t (body-counts b (skip-fd-imm b j end k) end stack
+                     (vec (at counts 0) (fx+ (at counts 1) 1) (fx+ (at counts 2) (if (fx>= k 256) 1 0))
+                          (fx+ (at counts 3) (if (or (fx= k 156) (fx= k 158)) 1 0))
+                          (fx+ (at counts 4) (if (fx= k 275) 1 0))))))))
+          (t (body-counts b (skip-core-imm b op q end) end
+                          (if (and (fx>= op 2) (fx<= op 4)) (cons op stack) stack)
+                          (if (fx= op 64) (vec-set counts 0 (fx+ (at counts 0) 1)) counts)))))))
+
+  ;; Limit locals and instructions to each declared body, and require exact Code payload consumption.
+  (def- code-counts ((b str) (p i64) (end i64) (left i64) (counts (vec i64))) -> (? (vec i64))
+    (if (fx= left 0)
+      (if (fx= p end) counts nil)
+      (bind ((size i64) (q i64)) (wb/rd-u32 b p end)
+        (if (or (fx< q 0) (fx> size (fx- end q)))
+          nil
+          (let ((bend (fx+ q size)))
+            (bind ((n i64) (j i64)) (wb/rd-u32 b q bend)
+              (let ((r (if (fx< j 0) nil (body-counts b (skip-locals b j bend n 0) bend nil counts))))
+                (if (null r) nil (code-counts b bend end (fx- left 1) r)))))))))
+
+  ;; DataCount precedes Code in Wasm 2.0. Custom sections leave the rank unchanged; tags are not in this profile.
+  (def- section-counts ((b str) (p i64) (rank i64) (decl i64) (counts (vec i64))) -> (? (vec i64))
+    (if (fx= p (len b))
+      (if (fx= decl 0) counts nil)
+      (let* ((id (byte b p)) (rk (wb/sec-rank id nil)))
+        (bind ((size i64) (q i64)) (wb/rd-u32 b (fx+ p 1) (len b))
+          (let ((end (fx+ q size)))
+            (cond
+              ((or (fx> id 12) (fx< q 0) (fx> end (len b)) (and (fx> id 0) (fx<= rk rank))) nil)
+              ((fx= id 0)
+               (bind ((_name str) (j i64)) (wb/rd-name b q end)
+                 (if (fx< j 0) nil (section-counts b end rank decl counts))))
+              ((fx= id 3)
+               (bind ((n i64) (j i64)) (wb/rd-u32 b q end)
+                 (if (and (fx>= j 0) (fx= (skip-u32s b j end n) end)) (section-counts b end rk n counts) nil)))
+              ((fx= id 10)
+               (bind ((n i64) (j i64)) (wb/rd-u32 b q end)
+                 (let ((r (if (and (fx>= j 0) (fx= n decl)) (code-counts b j end n counts) nil)))
+                   (if (null r) nil (section-counts b end rk 0 r)))))
+              (t (section-counts b end rk decl counts))))))))
+
+  ;; Return [memory.grow, all SIMD, relaxed SIMD, extmul_low_i8x16, relaxed_dot_add] or nil on decode failure.
+  (def wasm-opcode-counts ((b str)) -> (? (vec i64))
+    (if (and (fx>= (len b) 8) (equal (sub b 0 8) (s/hex-to-bytes "0061736d01000000")))
+      (section-counts b 8 0 0 (vec 0 0 0 0 0)) nil))
 
   ;; Map an Alien target triple to (fs-target fmt plat minos) for build_fs_leaf_obj.aln, or nil if unsupported.
   (def- open-leaf-spec ((tgt str)) -> (list str)
@@ -601,11 +684,11 @@
       ((equal prof "speech") (list (car e10) (nth 1 e10) (nth 2 e10) (nth 4 e10) (nth 5 e10)))
       (t e10)))
 
-  ;; Link one stripped AArch64 footprint .so with optional core fs objs and Wave E10 profile objs.
+  ;; Match the AArch64 GNU/Linux Clang driver and size_report: one GNU symbol hash, not LLD's two tables.
   (def fp-link-a64 ((lld str) (out str) (fsc (list str)) (e10 (list str)) (prof str) (objs (list str)))
     -> (vec any) (!io !fs-ro !exec)
     (let ((all (append fsc (append (e10-prof-objs e10 prof) objs))))
-      (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "-o" out) all)) "")))
+      (sh/exec-cmd (cons lld (append (list "-shared" "--strip-all" "--hash-style=gnu" "-o" out) all)) "")))
 
   ;; Link one stripped Wasm32 footprint .wasm with exports, C objs, and Wave E10 profile objs.
   (def fp-link-wasm ((wbase (list str)) (exps (list str)) (out str) (objs (list str))
@@ -1563,7 +1646,4 @@
   ;; Number of memory.grow instructions in a WebAssembly binary module's code, decoded without any external tool, or
   ;; -1 when the module (magic, version, sections, bodies, instruction immediates) does not decode.
   (def wasm-mem-grow-count ((b str)) -> i64
-    (if (or (fx< (len b) 8) (not (equal (sub b 0 8) (bytes-concat (list (bytes-byte 0) "asm" (bytes-byte 1) (bytes-byte
-        0) (bytes-byte 0) (bytes-byte 0))))))
-      -1
-      (sections-grows b 8 (len b) 0))))
+    (let ((counts (wasm-opcode-counts b))) (if (null counts) -1 (at counts 0)))))

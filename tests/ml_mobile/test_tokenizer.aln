@@ -624,7 +624,7 @@
                 (lexp
                   (s/split-ws
                     (bytes-concat
-                      (list "--no-entry --import-memory --no-stack-first --global-base=67108864"
+                      (list "--no-entry --import-memory --global-base=67108864"
                             " -z stack-size=262144 --gc-sections"
                             " --export=hx_puts --export=hx_wasm_buffer --export=hx_wasm_capacity"
                             " --export=hx_wasm_arg_buffer --export=hx_scratch_base --export=hx_scratch_cap"
@@ -632,8 +632,9 @@
                             " --export=ampk_validate_tokenizer --export=ampk_tok_build_vocab_idx"
                             " --export=ampk_tokenize --export=ampk_token_bytes"))))
                 (l (if (fx= (at ca 0) 0)
-                     (sh/exec-cmd (cons ld (append lexp (list "-o" wasm (tc/view-obj "wasm32-none" dir)
-                                                              (tc/wt-obj "tok" "wasm32-none" dir))
+                     (sh/exec-cmd (cons ld (append (tc/wasm-ld-no-stack-first-flags ld) lexp
+                                                   (list "-o" wasm (tc/view-obj "wasm32-none" dir)
+                                                         (tc/wt-obj "tok" "wasm32-none" dir))
                                                    (car res))) "")
                      ca)))
            (if (not (fx= (at l 0) 0))

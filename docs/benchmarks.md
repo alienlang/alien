@@ -1576,9 +1576,14 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
   - **On-Device Mobile ML (`ml_mobile` AMPK, [`real_model_m4pro_vm_measurements.json`](../bench/ml_mobile/real_model_m4pro_vm_measurements.json) · [`w7_kernel_measurements.json`](../bench/ml_mobile/w7_kernel_measurements.json), non-headline diagnostic on virtualized Apple M4 Pro `VirtualMac2,1`, `device.physical=false`; `models.json` remains `status=proposed` pending bare-metal physical Apple Silicon qualification):**
     - Full runtime footprints (`< 200 KB` across all platforms):
       - Apple ARM64 stripped `-dead_strip`: **196.9 KB** (`196,852 B`) macOS and **197.9 KB** (`197,931 B`) iOS.
-      - Linux AArch64: **158.8 KB** (`158,848 B`) stripped landed runtime (`68.1 KB` kernels incl. `4.0 KB` reserve);
-        **190.0 KB** (`189,986 B`) reserve-inclusive full runtime estimate (`+31,138 B` hosted+glue reserve).
-      - Wasm32 SIMD128 browser stripped full runtime: **146.1 KB** (`146,086 B`).
+      - Linux AArch64, stripped with GNU hash ([size report](../bench/ml_mobile/size_report.aln)):
+        - Clang 17: **169,400 B** linked.
+        - Clang 17: **199,283 B** including hosted and glue reserves.
+        - Clang 23: **164,808 B** linked.
+        - Clang 23: **194,621 B** including hosted and glue reserves.
+      - Wasm32 SIMD128 browser full runtime including the loader:
+        - Clang 17: **165,394 B**.
+        - Clang 23: **163,951 B**.
     - Pure Alien `Q8_0` kernel harness ([`w7_kernel_measurements.json`](../bench/ml_mobile/w7_kernel_measurements.json), Linux x86-64 + Wasm32 Node/Bun):
       - Kernel-bearing footprints: **48.9 KB** (`48,945 B`) stripped `w7_lib.wasm` (`0` imports), **151.0 KB** (`151,008 B`) x86-64 `--lib`, **125.9 KB** (`125,880 B`) AArch64 `--a64-dotprod --lib`, and **90.9 KB** (`90,896 B`, `61.2 KB` `.text`) compiled `kernels_q8.aln` object (empty zero-`export-c` `--lib` runtime stubs: `3,312 B` x86-64, `3,720 B` AArch64, `2,794 B` Wasm32).
       - x86-64 native resident `Q8_0` dot (`K=2048`): **412 ns** vs Clang `-O2` C11 `365 ns` (`Active WIP`); resident `64x2048` GEMV **25.4 us** vs `23.1 us` (`Active WIP`).

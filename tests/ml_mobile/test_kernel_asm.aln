@@ -1,7 +1,7 @@
 ;; Decode compiler assembly for the mobile kernel instruction audits.
 (module test_kernel_asm
   (export a64-banned count-insns count-raw-in-text count-x64-fma has-prefix-in has-word split-asm-semi starts-with-any
-      strip-arch strip-asm-comment)
+      strip-arch strip-asm-comment count-asm-stack-bad stack-call-canary)
 
   (import str :as s)
 
@@ -197,6 +197,245 @@
        (fx+ 1 (count-stmt-insns (cdr ss) mnems)))
       (t (count-stmt-insns (cdr ss) mnems))))
 
+  ;; Clang can clone a static helper as name.<digits>. Check the exact assembler spelling before stripping the ABI
+  ;; prefix: every allowlisted helper (cloned or direct) must be local code in this unit, never unresolved or global.
+  (def- i8mm-helper-p ((tgt str) (raw str) (owners (map str str)) (external (map str bool))) -> bool
+    (let ((dot (string-find tgt "." 0)))
+      (and (or (fx< dot 0) (s/digits-p (sub tgt (fx+ dot 1) (len tgt))))
+           (equal (get owners raw) raw) (not (has external raw))
+           (has-word (list "i8mm_q8_rg_pack_a" "i8mm_pack_a8_256_8t" "i8mm_q4k_term" "i8mm_qk_eo_store")
+                     (if (fx< dot 0) tgt (sub tgt 0 dot))))))
+
+  ;; Mach-O prefixes C symbols with an underscore, but local labels have no prefix.
+  (def- asm-symbol ((name str) (apple bool)) -> str
+    (if (and apple (s/starts-with name "_")) (sub name 1 (len name)) name))
+
+  ;; Only exported wrappers can forward their zero-fill tail through a compiler-generated outline.
+  (def- stack-level ((nm str)) -> i64
+    (cond ((has-word (list "ampk_dot_q8_0_l2_rg_a8_32_i8mm" "ampk_dot_q8_0_l2_a8_32_i8mm"
+                           "ampk_dot_q4_0_l2_a8_32_i8mm" "ampk_dot_q4_k_4r_a8_256_i8mm" "ampk_dot_q6_k_4r_a8_256_i8mm")
+                     nm) 1)
+          ((equal nm "i8mm_dot_q8_0_l2_single") 2)
+          ((s/ends-with nm "_core") 3) (t 0)))
+
+  ;; Preserve labels even when the instruction follows on the same line. On Darwin ';' begins a comment.
+  (def- stack-stmts ((lines (list str)) (apple bool) (acc (list str))) -> (list str)
+    (if (null lines)
+      (reverse acc)
+      (let* ((ln (car lines)) (raw (strip-asm-comment ln nil 0 (len ln) nil))
+             (ss (split-asm-semi raw 0 (len raw) 0 nil nil)))
+        (stack-stmts (cdr lines) apple (stack-split (if apple (list (car ss)) ss) acc)))))
+
+  ;; Advance past ASCII whitespace starting at i.
+  (def- skip-ws-at ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10))))
+      (skip-ws-at s (fx+ i 1) n)
+      i))
+
+  ;; Index of ':' in the leading token starting at i, or -1 if whitespace or end arrives first.
+  (def- first-tok-colon ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((c (byte s i)))
+        (cond
+          ((or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 10)) -1)
+          ((fx= c 58) i)
+          (t (first-tok-colon s (fx+ i 1) n))))))
+
+  ;; Split leading `label:` prefixes from one statement in O(len(st)) time using cursor offsets.
+  (def- stack-split-stmt ((st str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((p (skip-ws-at st i n)))
+      (if (fx>= p n)
+        acc
+        (let ((col (first-tok-colon st p n)))
+          (if (fx> col p)
+            (let ((next (fx+ col 1)))
+              (stack-split-stmt st next n (cons (sub st p next) acc)))
+            (cons (sub st p n) acc))))))
+
+  ;; Keep multiple label aliases separate from their instruction or directive in O(N) total time.
+  (def- stack-split ((ss (list str)) (acc (list str))) -> (list str)
+    (if (null ss)
+      acc
+      (let ((st (car ss)))
+        (stack-split (cdr ss) (stack-split-stmt st 0 (len st) acc)))))
+
+  ;; Compiler basic-block labels do not start a new function or reset its call permissions.
+  (def- local-label-p ((name str) (apple bool)) -> bool
+    (or (s/starts-with name ".") (and apple (s/starts-with name "L"))))
+
+  ;; A global/weak declaration can precede or follow the definition, and can name multiple symbols.
+  (def- add-externals ((names (list str)) (external (map str bool))) -> (map str bool)
+    (if (null names) external (add-externals (cdr names) (put external (s/trim (car names)) t))))
+
+  ;; Normalize a section directive into a canonical section key so redundant switches (e.g. .text,
+  ;; .section .text,"ax", and __TEXT,__text) preserve both byte cursor and containing function.
+  (def- strip-quotes ((s str)) -> str
+    (let ((t1 (s/trim s)))
+      (if (and (fx>= (len t1) 2) (fx= (byte t1 0) 34) (fx= (byte t1 (fx- (len t1) 1)) 34))
+        (sub t1 1 (fx- (len t1) 1))
+        t1)))
+
+  (def- section-key ((st str)) -> str
+    (let* ((t1 (s/trim st)) (f (s/split-ws t1))
+           (head (if (pairp f) (string-downcase (car f)) "")))
+      (cond
+        ((or (equal head ".text") (equal head ".data") (equal head ".bss") (equal head ".rodata"))
+         (let ((sub-n (if (pairp (cdr f)) (s/trim (cadr f)) "")))
+           (if (or (equal sub-n "") (equal sub-n "0")) head (cat head "." sub-n))))
+        ((equal head ".section")
+         (let* ((rest (s/trim (sub t1 (len head) (len t1))))
+                (fields (split-commas-q rest 0 (len rest) 0 nil nil))
+                (n0 (if (pairp fields) (strip-quotes (car fields)) ""))
+                (n1 (if (pairp (cdr fields)) (strip-quotes (cadr fields)) "")))
+           (cond
+             ((equal n0 "__TEXT")
+              (if (or (equal n1 "__text") (s/starts-with n1 "__text ") (s/starts-with n1 "__text\t"))
+                ".text"
+                (cat "__TEXT," n1)))
+             ((equal n0 ".text") ".text")
+             (t n0))))
+        (t head))))
+
+  ;; Fail closed on symbol-alias, section-stack, and non-zero subsection directives that C compilers do not emit
+  ;; for kernel units. Instruction operands such as `ldr x0, =sym` contain a comma before `=` and are allowed.
+  (def- opaque-asm-dir-p ((st str) (f (list str)) (m str)) -> bool
+    (or (has-word (list ".set" ".equ" ".equiv" ".eqv" ".weakref" ".pushsection" ".popsection" ".previous"
+                        ".subsection")
+                  m)
+        (starts-with-any m (list ".set\"" ".equ\"" ".equiv\"" ".eqv\"" ".weakref\""))
+        (and (has-word (list ".text" ".data" ".bss" ".rodata") m)
+             (pairp (cdr f))
+             (let ((sub-n (s/trim (cadr f)))) (and (not (equal sub-n "")) (not (equal sub-n "0")))))
+        (and (s/contains st "=")
+             (let* ((eq (s/index-of st "=")) (lhs (s/trim (sub st 0 eq))))
+               (and (fx> eq 0) (not (s/contains lhs ",")) (not (s/starts-with (string-downcase lhs) ".")))))))
+
+  ;; Record every `(section:offset)` position that carries at least one external symbol.
+  (def- collect-ext-pos ((syms (list str)) (sym-pos (map str str)) (external (map str bool))
+                         (positions (map str bool))) -> (map str bool)
+    (if (null syms)
+      positions
+      (let* ((s (car syms))
+             (next (if (and (has external s) (has sym-pos s)) (put positions (get sym-pos s) t) positions)))
+        (collect-ext-pos (cdr syms) sym-pos external next))))
+
+  ;; Mark every symbol at an externally-visible position and its containing function external in one linear pass.
+  (def- mark-pos-externals ((syms (list str)) (owners (map str str)) (sym-pos (map str str))
+                            (ext-pos (map str bool)) (external (map str bool))) -> (map str bool)
+    (if (null syms)
+      external
+      (let* ((s (car syms))
+             (e1 (if (and (has sym-pos s) (has ext-pos (get sym-pos s))) (put external s t) external))
+             (o (get-or owners s ""))
+             (e2 (if (and (not (equal o "")) (has e1 s)) (put e1 o t) e1)))
+        (mark-pos-externals (cdr syms) owners sym-pos ext-pos e2))))
+
+  ;; True when a non-label statement emits bytes and therefore advances the current section's byte cursor.
+  (def- emits-bytes-p ((st str) (m str)) -> bool
+    (or (not (s/starts-with m ".")) (align-fill-p st) (has-prefix-in m (raw-data-dirs))))
+
+  ;; Format the current `(section:offset)` address tag.
+  (def- sec-pos-key ((sec str) (sec-addr (map str i64))) -> str
+    (cat sec ":" (str (get-or sec-addr sec 0))))
+
+  ;; Index every code label by its containing function in O(N) time, preserving per-section cursors and owners.
+  (def- stack-index ((ss (list str)) (apple bool) (cur-sec str) (cur-exec bool) (sec-addr (map str i64))
+                     (sec-fn (map str str)) (fn str) (owners (map str str)) (sym-pos (map str str))
+                     (syms (list str)) (external (map str bool)))
+    -> (pair (map str str) (map str bool))
+    (if (null ss)
+      (let ((ext-pos (collect-ext-pos syms sym-pos external (map))))
+        (cons owners (mark-pos-externals syms owners sym-pos ext-pos external)))
+      (let* ((st (car ss)) (w (car (s/split-ws st))) (m (string-downcase w)))
+        (cond
+          ((section-switch-p st)
+           (let* ((next-sec (section-key st)) (next-exec (exec-section-p st))
+                  (next-fn (get-or sec-fn next-sec "")))
+             (stack-index (cdr ss) apple next-sec next-exec sec-addr sec-fn next-fn
+                          owners sym-pos syms external)))
+          ((and cur-exec (s/ends-with w ":"))
+           (let* ((raw (sub w 0 (fx- (len w) 1))) (owner (if (local-label-p raw apple) fn raw))
+                  (pk (sec-pos-key cur-sec sec-addr)))
+             (stack-index (cdr ss) apple cur-sec cur-exec sec-addr (put sec-fn cur-sec owner) owner
+                          (put owners raw owner) (put sym-pos raw pk) (cons raw syms) external)))
+          ((has-word (list ".global" ".globl" ".weak" ".weak_definition" ".private_extern" ".extern") m)
+           (stack-index (cdr ss) apple cur-sec cur-exec sec-addr sec-fn fn owners sym-pos syms
+                        (add-externals (s/split-char (sub st (len w) (len st)) ",") external)))
+          (t (let ((next-addr (if (emits-bytes-p st m)
+                                (put sec-addr cur-sec (fx+ (get-or sec-addr cur-sec 0) 1))
+                                sec-addr)))
+               (stack-index (cdr ss) apple cur-sec cur-exec next-addr sec-fn fn
+                            owners sym-pos syms external)))))))
+
+  ;; Direct branches have one target. Compare/test branches put it after the last comma, even without spaces.
+  (def- branch-target ((st str) (m str) (first str)) -> str
+    (cond
+      ((or (equal m "b") (equal m "bl") (s/starts-with m "b.")) first)
+      ((has-word (list "cbz" "cbnz" "tbz" "tbnz") m)
+       (s/trim (sub st (fx+ (s/last-index-of st ",") 1) (len st))))
+      (t "")))
+
+  ;; Count stack realignment and calls outside wrappers(1)->single(2)->cores(3)->helpers(0)->0B leaves.
+  (def count-asm-stack-bad ((lines (list str)) (chk-i8 bool) (apple bool) (lvl i64)) -> i64
+    (let* ((ss (stack-stmts lines apple nil))
+           (idx (if chk-i8 (stack-index ss apple ".text" t (map) (map) "" (map) (map) nil (map)) (cons (map) (map)))))
+      (scan-stack-calls ss chk-i8 apple ".text" (map) lvl "" (car idx) (cdr idx) (map) nil 0)))
+
+  ;; An outlined zero-fill tail is safe only if every incoming edge is itself a wrapper tail branch.
+  ;; Check after the scan so a later core/helper reference cannot inherit a wrapper's permissions.
+  (def- bad-zero-tails ((tails (list str)) (wrappers (map str bool))) -> i64
+    (cond ((null tails) 0)
+          ((map-get wrappers (car tails)) (bad-zero-tails (cdr tails) wrappers))
+          (t 1)))
+
+  ;; Charge local entries to their owner too. An edge from another function cannot inherit a wrapper's rights.
+  (def- scan-stack-calls ((lines (list str)) (chk-i8 bool) (apple bool) (cur-sec str) (sec-fn (map str str))
+                          (lvl i64) (caller str) (owners (map str str)) (external (map str bool))
+                          (wrappers (map str bool)) (tails (list str)) (bad-count i64)) -> i64
+    (if (null lines)
+      (fx+ bad-count (bad-zero-tails tails wrappers))
+      (let* ((st (car lines)) (f (s/split-ws st)) (w (car f)) (m (string-downcase w))
+             (opaque (and chk-i8 (opaque-asm-dir-p st f m)))
+             (sw (and (not opaque) (section-switch-p st)))
+             (next-sec (if sw (section-key st) cur-sec))
+             (label (and (not opaque) (not sw) (s/ends-with w ":") (not (local-label-p w apple))))
+             (nm (cond (sw (get-or sec-fn next-sec "")) (label (sub w 0 (fx- (len w) 1))) (t caller)))
+             (next-sfn (if label (put sec-fn cur-sec nm) sec-fn))
+             (next-lvl (cond (sw (if (equal nm "") 0 (stack-level (asm-symbol nm apple))))
+                             (label (stack-level (asm-symbol nm apple)))
+                             (t lvl)))
+             (t0 (if (pairp (cdr f)) (cadr f) ""))
+             (raw (if (and chk-i8 (not opaque) (not sw)) (branch-target st m t0) ""))
+             (branch (not (equal raw ""))) (local (local-label-p raw apple))
+             (owner (get-or owners raw raw)) (tgt (asm-symbol raw apple))
+             (call-p (and branch (not local)))
+             (outlined (and branch (s/starts-with (asm-symbol owner apple) "OUTLINED_FUNCTION_")
+                            (equal (get-or owners owner "") owner) (not (has external owner))))
+             (incoming (if outlined
+                         (put wrappers owner (and (fx= lvl 1) (equal m "b") (get-or wrappers owner t)))
+                         wrappers))
+             (fn (asm-symbol caller apple))
+             (zero-tail (and call-p (fx= lvl 0) (equal m "b") (equal tgt (if apple "bzero" "memset"))
+                             (equal (get-or owners caller "") caller) (not (has external caller))
+                             (s/starts-with fn "OUTLINED_FUNCTION_")
+                             (s/digits-p (sub fn (len "OUTLINED_FUNCTION_") (len fn)))))
+             (bad (or opaque
+                      (and (not label) (not sw)
+                           (or (and (equal m "and") (s/starts-with (string-downcase t0) "sp,"))
+                               (and chk-i8 (or (equal m "blr") (equal m "br") (s/starts-with m "bra")))
+                               (and call-p (s/starts-with tgt "OUTLINED_FUNCTION_") (not outlined))
+                               (and call-p (fx= lvl 1) (s/ends-with tgt "_i8mm"))
+                               (and call-p (fx= lvl 2) (or (s/ends-with tgt "_i8mm") (s/contains tgt "_single")))
+                               (and branch local (not outlined) (not (equal owner caller)))
+                               (and call-p (fx= lvl 3) (not outlined) (not (i8mm-helper-p tgt raw owners external))
+                                    (not (has-word (list "__stack_chk_fail" "__chkstk_darwin") tgt)))
+                               (and call-p (fx= lvl 0) (not outlined) (not zero-tail)
+                                    (not (has-word (list "ampk_load_u32" "__stack_chk_fail") tgt))))))))
+        (scan-stack-calls (cdr lines) chk-i8 apple next-sec next-sfn next-lvl nm
+                          owners external incoming (if zero-tail (cons caller tails) tails)
+                          (if bad (fx+ bad-count 1) bad-count)))))
+
   ;; AArch64 instructions the contract forbids in every unit: fused multiply-adds and estimates (Section 5.1).
   (def a64-banned () -> (list str)
     (list "fmadd" "fmsub" "fnmadd" "fnmsub" "fmla" "fmls" "fmlal" "fmlal2" "fmlsl" "fmlsl2" "bfmlalb" "bfmlalt"
@@ -219,6 +458,94 @@
   (def count-x64-fma ((lines (list str))) -> i64
     (cond ((null lines) 0) ((x64-fma-p (car lines)) (fx+ 1 (count-x64-fma (cdr lines)))) (t (count-x64-fma (cdr
         lines)))))
+
+  ;; Every extra edge must independently invalidate a wrapper's otherwise legal outlined zero-fill tail.
+  (def- reject-tail-edges ((tail (list str)) (edges (list str))) -> bool
+    (or (null edges)
+        (and (fx> (count-asm-stack-bad (append tail (list "other_core:" (car edges))) t nil 1) 0)
+             (reject-tail-edges tail (cdr edges)))))
+
+  ;; True when every negative assembly case is rejected by count-asm-stack-bad at its level.
+  (def- reject-cases ((cases (list (pair (list str) (pair bool i64))))) -> bool
+    (or (null cases)
+        (let* ((c (car cases)) (lines (car c)) (apple (cadr c)) (lvl (cddr c)))
+          (and (fx> (count-asm-stack-bad lines t apple lvl) 0) (reject-cases (cdr cases))))))
+
+  ;; Exercise direct, local, multi-label, section-switch, and opaque-directive stack audit controls.
+  (def- stack-tail-canary () -> i64 !io
+    (let* ((tail (list "b OUTLINED_FUNCTION_1" "OUTLINED_FUNCTION_1:" ".LBB_zero_tail:" "mov w1, wzr" "b memset"))
+           (edges (list "b OUTLINED_FUNCTION_1" "bl OUTLINED_FUNCTION_1" "cbz x0, .LBB_zero_tail"
+                        "cbnz x3,OUTLINED_FUNCTION_1" "tbz x4,#3,.LBB_zero_tail" "tbnz w0, #0, OUTLINED_FUNCTION_1"
+                        "b.eq OUTLINED_FUNCTION_1" "b.ne .LBB_zero_tail"))
+           (ok-ro (list "b OUTLINED_FUNCTION_1" ".rodata" ".word 1" ".text" "ldr x0, =OUTLINED_FUNCTION_1"
+                        "l0: l1: OUTLINED_FUNCTION_1: mov w1, wzr" "b memset"))
+           (mac (list "b _OUTLINED_FUNCTION_1" "_helper:" "b.eq LBB_zero_tail" "_OUTLINED_FUNCTION_1:"
+                      "LBB_zero_tail: b _bzero"))
+           (neg (list
+                  (cons tail (cons nil 3)) (cons (cdr tail) (cons nil 0))
+                  (cons (append tail (list "helper:" "cbz x0, .LBB_zero_tail")) (cons nil 1))
+                  (cons (append tail (list ".globl OUTLINED_FUNCTION_1")) (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_99") (cons nil 3))
+                  (cons (list "b OUTLINED_FUNCTION_99") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".rodata" ".pushsection .text" "ret" ".popsection"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".rodata" ".text" ".previous"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".popsection" "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset")
+                        (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".subsection 1" "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset")
+                        (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".text 0" ".globl p" "p:" ".text 1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl pub" "pub: l1: OUTLINED_FUNCTION_1: mov w1, wzr"
+                              "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl pub_alias" "pub_alias:" ".text"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl pub_alias" "pub_alias:" ".rodata" ".word 1" ".text"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" "OUTLINED_FUNCTION_1:" "mov w1, wzr" ".text"
+                              ".globl .Lmid" ".Lmid:" "b memset") (cons nil 1))
+                  (cons (list "b _OUTLINED_FUNCTION_1" ".globl _pub" "_pub:"
+                              ".section __TEXT,__text,regular,pure_instructions" "_OUTLINED_FUNCTION_1:"
+                              "mov w1, wzr" "b _bzero") (cons t 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl a0" ".set a0, OUTLINED_FUNCTION_1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl a0" ".equiv a0, OUTLINED_FUNCTION_1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl a0" ".weakref a0, OUTLINED_FUNCTION_1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl a0" "a0 = OUTLINED_FUNCTION_1 - 0"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl \"a b\"" "\"a b\" = OUTLINED_FUNCTION_1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_1" ".globl dot_a" ".set dot_a, ."
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1))
+                  (cons (list "b OUTLINED_FUNCTION_2" ".globl OUTLINED_FUNCTION_2" "OUTLINED_FUNCTION_2:" "ret")
+                        (cons nil 3))
+                  (cons (list "helper:" "b OUTLINED_FUNCTION_1" "ampk_dot_q8_0_l2_a8_32_i8mm:" "b OUTLINED_FUNCTION_1"
+                              "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 0))
+                  (cons (list "bl OUTLINED_FUNCTION_1" "OUTLINED_FUNCTION_1:" "mov w1, wzr" "b memset") (cons nil 1)))))
+      (if (and (fx= (count-asm-stack-bad tail t nil 1) 0) (fx= (count-asm-stack-bad ok-ro t nil 1) 0)
+               (reject-tail-edges tail edges) (reject-cases neg) (fx> (count-asm-stack-bad mac t t 1) 0))
+        (progn (print "[PASS] i8mm stack audit: 25 negative outline/alias/subsection/multi-label controls rejected") 0)
+        (progn (print-err "[FAIL] i8mm stack audit: wrong outlined branch permissions") 1))))
+
+  ;; A helper (cloned or direct) must be locally defined, not global or unresolved. Its own calls remain leaf-level.
+  (def stack-call-canary () -> i64 !io
+    (let* ((calls (list "bl i8mm_pack_a8_256_8t.1" "b i8mm_q4k_term.23" "bl i8mm_q4k_term"))
+           (good (append calls (list "i8mm_pack_a8_256_8t.1:" "ret" "i8mm_q4k_term.23:" "ret" "i8mm_q4k_term:" "ret")))
+           (missing (list "bl i8mm_q4k_term.1" "i8mm_q4k_term.2:" "ret"))
+           (bad (list "bl i8mm_q4k_term." "bl i8mm_q4k_term.1.2" "bl i8mm_q4k_term.1x" "bl __stack_chk_fail.1"
+                      "bl i8mm_dot_q6_k_4r_core.1" "b ampk_dot_q4_0_l2_a8_32_i8mm.2" "bl other.1")))
+      (fx+ (stack-tail-canary)
+           (if (and (fx= (count-asm-stack-bad good t nil 3) 0) (fx= (count-asm-stack-bad bad t nil 3) (len bad))
+                    (fx= (count-asm-stack-bad good t nil 0) (len calls))
+                    (fx= (count-asm-stack-bad missing t nil 3) 1)
+                    (fx= (count-asm-stack-bad (append good (list ".globl i8mm_q4k_term.23")) t nil 3) 1)
+                    (fx= (count-asm-stack-bad (append good (list ".globl i8mm_q4k_term")) t nil 3) 1)
+                    (fx= (count-asm-stack-bad (append good (list "bl i8mm_pack_a8_256_8t.1")) t nil 3) 1))
+             (progn (print "[PASS] i8mm stack audit: undefined, global direct/cloned and nested helpers rejected") 0)
+             (progn (print-err "[FAIL] i8mm stack audit: wrong helper clone permissions") 1)))))
 
   ;; True when the word starts with one of the prefixes.
   (def starts-with-any ((w str) (ps (list str))) -> bool
