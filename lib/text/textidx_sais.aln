@@ -151,35 +151,34 @@
                  (rem1 (i32-vec-ref a1 last)))
             (if (fx<= rem1 0) a1 (sfx-ins a1 x d lo (fx+ i 1) hi rem1)))))))
 
-  ;; Call-free 5-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8B big-endian u64 key at offset d.
-  ;; Zero helper calls inside loop (exact inline EOF comparison for off > lim8 since po <= lim8 & EOF < 0x00), so LICM
-  ;; hoists pk = bswap(x[po..po+8)), len(x), len(arr), and lim8 out of the loop into registers!
-  (def- mkq-part8 ((arr !i32-vec) (x u8-vec) (po i64) (lti i64) (dgt i64)) -> !i32-vec
+  ;; Call-free 6-GP-param zero-TLS __pwf 3-way Dutch-flag partition of arr[lt..gt] by 8B big-endian u64 key bswap(w0|(w1<<32)).
+  ;; Pure ALU reconstruction of pk from loop-invariant 32-bit halves lets LICM hoist pk into 1 register (0 loop x[po]/bswap!).
+  (def- mkq-part8 ((arr !i32-vec) (x u8-vec) (w0 i64) (w1 i64) (lti i64) (dgt i64)) -> !i32-vec
     (let ((lt (fxshr lti 22))
           (i (fxand lti 4194303))
           (gt (fxand dgt 4194303)))
       (if (fx> i gt)
         (let ((m0 (fx- (len arr) 2))) (put (put arr m0 lt) (fx+ m0 1) gt))
         (let* ((d (fxshr dgt 22)) (n (len x)) (lim8 (fx- n 8))
-               (pk (u64-bswap (u8-vec-u64-at x po)))
+               (pk (u64-bswap (u64-or w0 (u64-shl w1 32))))
                (p (i32-vec-ref arr i)) (off (fx+ p d)))
           (if (fx<= off lim8)
             (let ((k (u64-bswap (u8-vec-u64-at x off))))
               (cond
                 ((u64< k pk)
                  (let ((al (i32-vec-ref arr lt)))
-                   (mkq-part8 (put (put arr lt p) i al) x po (fx+ lti 4194305) dgt)))
+                   (mkq-part8 (put (put arr lt p) i al) x w0 w1 (fx+ lti 4194305) dgt)))
                 ((u64> k pk)
                  (let ((ag (i32-vec-ref arr gt)))
-                   (mkq-part8 (put (put arr i ag) gt p) x po lti (fx- dgt 1))))
-                (t (mkq-part8 arr x po (fx+ lti 1) dgt))))
+                   (mkq-part8 (put (put arr i ag) gt p) x w0 w1 lti (fx- dgt 1))))
+                (t (mkq-part8 arr x w0 w1 (fx+ lti 1) dgt))))
             (let ((rem (fx- n off)))
               (if (and (fx> rem 0)
                        (u64> (u64-shl (u64-bswap (u8-vec-u64-at x lim8)) (fxshl (fx- 8 rem) 3)) pk))
                 (let ((ag (i32-vec-ref arr gt)))
-                  (mkq-part8 (put (put arr i ag) gt p) x po lti (fx- dgt 1)))
+                  (mkq-part8 (put (put arr i ag) gt p) x w0 w1 lti (fx- dgt 1)))
                 (let ((al (i32-vec-ref arr lt)))
-                  (mkq-part8 (put (put arr lt p) i al) x po (fx+ lti 4194305) dgt)))))))))
+                  (mkq-part8 (put (put arr lt p) i al) x w0 w1 (fx+ lti 4194305) dgt)))))))))
 
   ;; Pushes (lo, hi, d) task onto explicit stack stk at sp when lo < hi, returning updated stk (sp stored at stk[len-1]).
   (def- mkq-push ((stk !i32-vec) (lo i64) (hi i64) (d i64)) -> !i32-vec
@@ -285,8 +284,9 @@
                      (pv (if use-m pvm pvl)))
                 (if (fx> (fx+ pv d) lim8)
                   (put arr last 0)
-                  (let* (((arr0 !i32-vec) (if use-m (put (put arr lo pv) mid pvl) arr))
-                         ((arr1 !i32-vec) (mkq-part8 arr0 x (fx+ pv d)
+                  (let* ((po (fx+ pv d))
+                         ((arr0 !i32-vec) (if use-m (put (put arr lo pv) mid pvl) arr))
+                         ((arr1 !i32-vec) (mkq-part8 arr0 x (u8-vec-u32-at x po) (u8-vec-u32-at x (fx+ po 4))
                                             (fxor (fxshl lo 22) (fx+ lo 1)) (fxor (fxshl d 22) hi)))
                          (lt (i32-vec-ref arr1 (fx- last 1))) (gt (i32-vec-ref arr1 last))
                          ((s3 !i32-vec) (mkq-push (mkq-push (mkq-push stk0 lo (fx- lt 1) d) (fx+ gt 1) hi d) lt gt (fx+ d 8))))
@@ -425,7 +425,8 @@
                  ((sa1 !i32-vec) (put sa j q)))
             (if (fx> q 1)
               (let* ((p (fx- q 1)) (b (u8-vec-ref x (fx- p 1)))
-                     (enc (if (fx<= b a) (fxxor (fx+ (fxshl b 22) p) -1) p)))
+                     (m (fxshr (fx- (fx- b a) 1) 60))
+                     (enc (fxxor (fx+ p (fxand (fxshl b 22) m)) m)))
                 (induce-s-u8 (put sa1 dest enc) tails1 x (fx- j 1)))
               (induce-s-u8 (put sa1 dest 0) tails1 x (fx- j 1))))))))
 
@@ -640,19 +641,22 @@
            (if (and (fx>= p 0) (fx< p n) (fx= (i32-vec-ref out p) -1))
              (put out p i) (put out 0 -2))))))
 
-  ;; 6-GP-param 2-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (0 p==last branches!).
+  ;; 6-GP-param 4-way MLP branchless suffix-order certifier when rank[last+1] == -1 sentinel holds (0 p==last branches!).
   (def- ordered-sent? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
     (cond
-      ((fx< i last)
+      ((fx<= (fx+ i 3) last)
        (let* ((p0 (i32-vec-ref sa i)) (p1 (i32-vec-ref sa (fx+ i 1)))
+              (p2 (i32-vec-ref sa (fx+ i 2))) (p3 (i32-vec-ref sa (fx+ i 3)))
               (br0 (fx+ (fxshl (u8-vec-ref text p0) 32) (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))
-              (br1 (fx+ (fxshl (u8-vec-ref text p1) 32) (fx+ (i32-vec-ref rank (fx+ p1 1)) 1))))
-         (if (and (fx< prev-br br0) (fx< br0 br1))
-           (ordered-sent? text sa rank last (fx+ i 2) br1)
-           nil)))
+              (br1 (fx+ (fxshl (u8-vec-ref text p1) 32) (fx+ (i32-vec-ref rank (fx+ p1 1)) 1)))
+              (br2 (fx+ (fxshl (u8-vec-ref text p2) 32) (fx+ (i32-vec-ref rank (fx+ p2 1)) 1)))
+              (br3 (fx+ (fxshl (u8-vec-ref text p3) 32) (fx+ (i32-vec-ref rank (fx+ p3 1)) 1))))
+         (if (and (fx< prev-br br0) (fx< br0 br1) (fx< br1 br2) (fx< br2 br3))
+           (ordered-sent? text sa rank last (fx+ i 4) br3) nil)))
       ((fx> i last) t)
-      (t (let ((p (i32-vec-ref sa i)))
-           (fx< prev-br (fx+ (fxshl (u8-vec-ref text p) 32) (fx+ (i32-vec-ref rank (fx+ p 1)) 1)))))))
+      (t (let* ((p (i32-vec-ref sa i))
+                (br (fx+ (fxshl (u8-vec-ref text p) 32) (fx+ (i32-vec-ref rank (fx+ p 1)) 1))))
+           (if (fx< prev-br br) (ordered-sent? text sa rank last (fx+ i 1) br) nil)))))
 
   ;; 6-GP-param 2-way MLP suffix-order certifier (prev-br = (prev-b << 32) | (prev-r + 1)).
   (def- ordered? ((text u8-vec) (sa i32-vec) (rank &i32-vec) (last i64) (i i64) (prev-br i64)) -> bool
@@ -706,41 +710,59 @@
           (if (u64= d 0) (ext-lcp text lim8 n i q (fx+ k 8)) (fx+ k (fxshr (i64-ctz d) 3))))
         (ext-lcp-byte text n i q k))))
 
-  ;; Cold non-acyclic single-stream step helper for rare EOF/sentinel rows inside plcp-2 (keeps plcp-2 compact & register-clean).
+  ;; Cold non-acyclic single-stream step helper for rare >=8B LCP / EOF / sentinel rows inside plcp-3.
   (def- plcp-one ((text u8-vec) (n i64) (i i64) (q i64) (k i64)) -> i64
     (cond ((fx< n 0) (plcp-one text n i q k)) ((fx< q 0) 0) (t (ext-lcp text (fx- n 8) n i q k))))
 
-  ;; Call-free 6-param 2-stream parallel PLCP inner loop (phi at param 0 -> __pwf, 1 combined bitwise bounds branch!).
-  ;; Stores resume state (i, k0, k1) in scratch tail phi[n..n+2] on rare >=8B LCP or EOF/sentinel so plcp-2 handles that row.
-  (def- plcp-2-fast ((phi !i32-vec) (text u8-vec) (half i64) (i i64) (k0 i64) (k1 i64)) -> !i32-vec
+  ;; Call-free 5-GP-param 3-stream parallel PLCP inner loop (phi at param 0 -> __pwf; ks packs 3x20b k0..k2 for n <= 1M).
+  ;; Runs 3 independent random-access text[phi[i+s*t]+k] streams (optimal L3 MSHR + 4K-TLB balance), committing non-zero lanes on bail.
+  (def- plcp-3-fast ((phi !i32-vec) (text u8-vec) (t3 i64) (i i64) (ks i64)) -> !i32-vec
     (let ((n (len text)))
-      (if (fx>= i half)
-        (put phi n half)
-        (let* ((lim8 (fx- n 8)) (i1 (fx+ i half))
-               (q0 (i32-vec-ref phi i)) (q1 (i32-vec-ref phi i1))
-               (a0 (fx+ i k0)) (b0 (fx+ q0 k0)) (a1 (fx+ i1 k1)) (b1 (fx+ q1 k1)))
-          (if (fx>= (fxor (fxor q0 q1) (fxor (fxor (fx- lim8 a0) (fx- lim8 b0)) (fxor (fx- lim8 a1) (fx- lim8 b1)))) 0)
+      (if (fx>= i t3) (put phi n t3)
+        (let* ((lim8 (fx- n 8)) (k0 (fxand ks 1048575)) (k1 (fxand (fxshr ks 20) 1048575)) (k2 (fxshr ks 40))
+               (i1 (fx+ i t3)) (i2 (fx+ i1 t3))
+               (q0 (i32-vec-ref phi i)) (q1 (i32-vec-ref phi i1)) (q2 (i32-vec-ref phi i2))
+               (a0 (fx+ i k0)) (b0 (fx+ q0 k0)) (a1 (fx+ i1 k1)) (b1 (fx+ q1 k1)) (a2 (fx+ i2 k2)) (b2 (fx+ q2 k2)))
+          (if (fx>= (fxor (fxor q0 (fxor q1 q2))
+                          (fxor (fxor (fxor (fx- lim8 a0) (fx- lim8 b0)) (fxor (fx- lim8 a1) (fx- lim8 b1)))
+                                (fxor (fx- lim8 a2) (fx- lim8 b2)))) 0)
             (let ((d0 (u64-xor (u8-vec-u64-at text a0) (u8-vec-u64-at text b0)))
-                  (d1 (u64-xor (u8-vec-u64-at text a1) (u8-vec-u64-at text b1))))
-              (if (or (u64= d0 0) (u64= d1 0))
-                (put (put (put phi n i) (fx+ n 1) k0) (fx+ n 2) k1)
-                (let ((l0 (fx+ k0 (fxshr (i64-ctz d0) 3)))
-                      (l1 (fx+ k1 (fxshr (i64-ctz d1) 3))))
-                  (plcp-2-fast (put (put phi i l0) i1 l1) text half (fx+ i 1)
-                    (fx+ l0 (fxshr (fx- 0 l0) 60)) (fx+ l1 (fxshr (fx- 0 l1) 60))))))
-            (put (put (put phi n i) (fx+ n 1) k0) (fx+ n 2) k1))))))
+                  (d1 (u64-xor (u8-vec-u64-at text a1) (u8-vec-u64-at text b1)))
+                  (d2 (u64-xor (u8-vec-u64-at text a2) (u8-vec-u64-at text b2))))
+              (if (or (u64= d0 0) (u64= d1 0) (u64= d2 0))
+                (let* ((l0 (if (u64= d0 0) -1 (fx+ k0 (fxshr (i64-ctz d0) 3))))
+                       (l1 (if (u64= d1 0) -1 (fx+ k1 (fxshr (i64-ctz d1) 3))))
+                       (l2 (if (u64= d2 0) -1 (fx+ k2 (fxshr (i64-ctz d2) 3))))
+                       ((p0 !i32-vec) (if (fx>= l0 0) (put phi i l0) phi))
+                       ((p1 !i32-vec) (if (fx>= l1 0) (put p0 i1 l1) p0))
+                       ((p2 !i32-vec) (if (fx>= l2 0) (put p1 i2 l2) p1)))
+                  (put (put (put (put p2 n i) (fx+ n 1) (if (fx>= l0 0) (fx- -1 l0) k0))
+                                 (fx+ n 2) (if (fx>= l1 0) (fx- -1 l1) k1))
+                       (fx+ n 3) (if (fx>= l2 0) (fx- -1 l2) k2)))
+                (let* ((l0 (fx+ k0 (fxshr (i64-ctz d0) 3))) (l1 (fx+ k1 (fxshr (i64-ctz d1) 3)))
+                       (l2 (fx+ k2 (fxshr (i64-ctz d2) 3)))
+                       (n0 (fx+ l0 (fxshr (fx- 0 l0) 60))) (n1 (fx+ l1 (fxshr (fx- 0 l1) 60)))
+                       (n2 (fx+ l2 (fxshr (fx- 0 l2) 60))))
+                  (plcp-3-fast (put (put (put phi i l0) i1 l1) i2 l2) text t3 (fx+ i 1)
+                    (fxor n0 (fxor (fxshl n1 20) (fxshl n2 40)))))))
+            (put (put (put (put phi n i) (fx+ n 1) k0) (fx+ n 2) k1) (fx+ n 3) k2))))))
 
-  ;; Driver for 2-stream parallel PLCP: runs call-free plcp-2-fast and handles rare >=8B LCP or EOF/sentinel rows via plcp-one.
-  (def- plcp-2 ((phi !i32-vec) (text u8-vec) (half i64) (i i64) (k0 i64) (k1 i64)) -> !i32-vec
+  ;; Driver for 3-stream parallel PLCP: runs call-free plcp-3-fast and runs plcp-one only on unfinished lanes (nk >= 0).
+  (def- plcp-3 ((phi !i32-vec) (text u8-vec) (t3 i64) (i i64) (k0 i64) (k1 i64) (k2 i64)) -> !i32-vec
     (let* ((n (len text))
-           ((p1 !i32-vec) (plcp-2-fast phi text half i k0 k1))
+           ((p1 !i32-vec) (plcp-3-fast phi text t3 i (fxor k0 (fxor (fxshl k1 20) (fxshl k2 40)))))
            (i0 (i32-vec-ref p1 n)))
-      (if (fx>= i0 half) p1
-        (let* ((nk0 (i32-vec-ref p1 (fx+ n 1))) (nk1 (i32-vec-ref p1 (fx+ n 2))) (i1 (fx+ i0 half))
-               (l0 (plcp-one text n i0 (i32-vec-ref p1 i0) nk0))
-               (l1 (plcp-one text n i1 (i32-vec-ref p1 i1) nk1)))
-          (plcp-2 (put (put p1 i0 l0) i1 l1) text half (fx+ i0 1)
-            (if (fx> l0 0) (fx- l0 1) 0) (if (fx> l1 0) (fx- l1 1) 0))))))
+      (if (fx>= i0 t3) p1
+        (let* ((nk0 (i32-vec-ref p1 (fx+ n 1))) (nk1 (i32-vec-ref p1 (fx+ n 2))) (nk2 (i32-vec-ref p1 (fx+ n 3)))
+               (i1 (fx+ i0 t3)) (i2 (fx+ i1 t3))
+               (l0 (if (fx< nk0 0) (fx- -1 nk0) (plcp-one text n i0 (i32-vec-ref p1 i0) nk0)))
+               (l1 (if (fx< nk1 0) (fx- -1 nk1) (plcp-one text n i1 (i32-vec-ref p1 i1) nk1)))
+               (l2 (if (fx< nk2 0) (fx- -1 nk2) (plcp-one text n i2 (i32-vec-ref p1 i2) nk2)))
+               ((q0 !i32-vec) (if (fx< nk0 0) p1 (put p1 i0 l0)))
+               ((q1 !i32-vec) (if (fx< nk1 0) q0 (put q0 i1 l1)))
+               ((q2 !i32-vec) (if (fx< nk2 0) q1 (put q1 i2 l2))))
+          (plcp-3 q2 text t3 (fx+ i0 1)
+            (if (fx> l0 0) (fx- l0 1) 0) (if (fx> l1 0) (fx- l1 1) 0) (if (fx> l2 0) (fx- l2 1) 0))))))
 
   ;; Sequential PLCP pass for small texts (n < 2048) and odd final element (phi at param 0 -> __pwf).
   (def- plcp-loop ((phi !i32-vec) (text u8-vec) (lim8 i64) (n i64) (i i64) (k i64)) -> i32-vec
@@ -771,17 +793,18 @@
   (def- normalize-lanes ((v TextIdxIntLanes) (n i64)) -> (? i32-vec)
     (if (i32-vecp v) v (narrow-lanes v 0 n (i32-vec-make n 0))))
 
-  ;; Monomorphic validated Kasai LCP core using in-place Phi/PLCP reuse (+3 scratch lanes with rank[n]=-1 sentinel when use2?).
+  ;; Monomorphic validated Kasai LCP core using in-place Phi/PLCP reuse (+4 scratch lanes with rank[n]=-1 sentinel when use3?).
   (def- lcp-core ((x u8-vec) (order i32-vec) (n i64) (use2? bool)) -> (r/Result i32-vec str)
-    (let* (((rank !i32-vec) (fill-ranks-owned (i32-vec-make (if use2? (fx+ n 3) n) -1) order 0 n))
+    (let* ((use3? (and use2? (fx<= n 1048576)))
+           ((rank !i32-vec) (fill-ranks-owned (i32-vec-make (if use3? (fx+ n 4) n) -1) order 0 n))
            (last (fx- n 1)) (p0 (i32-vec-ref order 0)))
       (if (and (fx>= (i32-vec-ref rank 0) 0)
                (let ((br0 (fx+ (fxshl (u8-vec-ref x p0) 32)
                                (if (fx= p0 last) 0 (fx+ (i32-vec-ref rank (fx+ p0 1)) 1)))))
-                 (if use2? (ordered-sent? x order rank last 1 br0) (ordered? x order rank last 1 br0))))
+                 (if use3? (ordered-sent? x order rank last 1 br0) (ordered? x order rank last 1 br0))))
         (let* (((phi !i32-vec) (build-phi (put rank p0 -1) order 1 n p0))
-               (plcp (if use2?
-                       (let ((h (fxshr n 1))) (plcp-loop (plcp-2 phi x h 0 0 0) x (fx- n 8) n (fxshl h 1) 0))
+               (plcp (if use3?
+                       (let ((t3 (fx/ n 3))) (plcp-loop (plcp-3 phi x t3 0 0 0 0) x (fx- n 8) n (fx* 3 t3) 0))
                        (plcp-loop phi x (fx- n 8) n 0 0))))
           (r/Ok (gather-lcp (i32-vec-make n 0) order plcp 0 n)))
         (r/Err "textidx: invalid suffix array"))))
@@ -795,7 +818,7 @@
           (cond
             ((not (i32-vecp order)) (r/Err "textidx: invalid suffix array"))
             ((fx= n 0) (r/Ok (i32-vec-make 0 0)))
-            (t (lcp-core x order n (and (fx>= n 2048) (textidx-budget? limits n (fx+ n 3)))))))
+            (t (lcp-core x order n (and (fx>= n 2048) (textidx-budget? limits n (fx+ n 4)))))))
         (r/Err "textidx: invalid suffix array length or limits"))))
 
   ;; For a claimed prefix, check all not-yet-certified bytes and the first mismatch.
@@ -823,20 +846,17 @@
              (and (i32-vecp order) (i32-vecp prefix)
                   (let* ((x (textidx-packed-bytes text)) (rank (checked-ranks x order)))
                     (and (i32-vecp rank) (certify-prefixes x order rank prefix 0 0))))))))
-
   ;; Compare a suffix to the query, treating a query prefix as equal to the whole match interval.
   (def- compare-prefix ((x u8-vec) (q u8-vec) (p i64) (i i64)) -> i64
     (cond ((fx= i (len q)) 0) ((fx= p (len x)) -1)
           (t (let ((a (u8-vec-ref x p)) (b (u8-vec-ref q i)))
                (if (fx= a b) (compare-prefix x q (fx+ p 1) (fx+ i 1)) (fx- a b))))))
-
   ;; Two binary searches delimit all matching suffixes, including overlapping occurrences.
   (def- bound ((x u8-vec) (sa i32-vec) (q u8-vec) (lo i64) (hi i64) (upper bool)) -> i64
     (if (fx= lo hi) lo
       (let* ((mid (fxshr (fx+ lo hi) 1)) (cmp (compare-prefix x q (i32-vec-ref sa mid) 0)))
         (if (or (fx< cmp 0) (and upper (fx= cmp 0))) (bound x sa q (fx+ mid 1) hi upper)
           (bound x sa q lo mid upper)))))
-
   ;; Restore the max-heap below a root that may be smaller than its children.
   (def- sift ((v !i32-vec) (i i64) (n i64)) -> !i32-vec
     (let ((left (fx+ (fx* i 2) 1)))
@@ -845,21 +865,17 @@
                (j (if (and (fx< right n) (fx> (i32-vec-ref v right) a)) right left))
                (b (i32-vec-ref v j)) (root (i32-vec-ref v i)))
           (if (fx>= root b) v (sift (put (put v i b) j root) j n))))))
-
   ;; Heapify bottom up in linear time.
   (def- make-heap ((v !i32-vec) (i i64)) -> !i32-vec
     (if (fx< i 0) v (let ((n (len v))) (make-heap (sift v i n) (fx- i 1)))))
-
   ;; Emit each maximum at the end of the remaining heap.
   (def- drain-heap ((v !i32-vec) (j i64)) -> i32-vec
     (if (fx<= j 0) v
       (let ((a (i32-vec-ref v 0)) (b (i32-vec-ref v j)))
         (drain-heap (sift (put (put v j a) 0 b) 0 j) (fx- j 1)))))
-
   ;; Sort an owned result buffer without extra allocation or unbounded recursion.
   (def textidx-sort-positions ((v !i32-vec)) -> i32-vec
     (let ((n (len v))) (drain-heap (make-heap v (fx- (fxshr n 1) 1)) (fx- n 1))))
-
   ;; Query an immutable order without rescanning or trusting caller-supplied positions.
   (def- (sa-query a) ((x u8-vec) (sa i32-vec) (query TextIdxBytes) (locate bool) (lim a))
     -> (r/Result (or int i32-vec) str)
@@ -871,36 +887,30 @@
                          (r/Ok (fx+ n 1))))
             (t (let* ((q (textidx-packed-bytes query)) (lo (bound x sa q 0 n nil)) (hi (bound x sa q lo n t)))
                  (r/Ok (if locate (textidx-sort-positions (copy-order sa lo 0 (i32-vec-make (fx- hi lo) 0))) (fx- hi lo))))))))
-
   ;; Build the reusable exact-search handle once; parsing Lisp cannot manufacture a closure.
   (def (textidx-sa-build a) ((text TextIdxBytes) (lim a)) -> (r/Result TextIdxSA str)
     (match (textidx-suffix-array text lim)
       ((r/Err msg) (r/Err msg))
       ((r/Ok sa) (let ((x (textidx-packed-bytes text)))
                    (r/Ok (lambda ((q TextIdxBytes) (locate bool)) (sa-query x sa q locate lim)))))))
-
   ;; Return the size of the exact match interval, counting the empty query at every boundary.
   (def textidx-sa-count ((query TextIdxSA) (pattern TextIdxBytes)) -> (r/Result int str)
     (match (query pattern nil) ((r/Ok n) (if (fixnump n) (r/Ok n) (r/Err "textidx: bad count"))) ((r/Err msg) (r/Err msg))))
-
   ;; Return ascending byte offsets, independent of the lexicographic order of the suffixes.
   (def textidx-sa-locate ((query TextIdxSA) (pattern TextIdxBytes)) -> (r/Result i32-vec str)
     (match (query pattern t) ((r/Ok v) (if (i32-vecp v) (r/Ok v) (r/Err "textidx: bad locations"))) ((r/Err msg) (r/Err msg))))
-
   ;; The longest repeat is the highest adjacent LCP; ties retain the first suffix row.
   (def- best-repeat ((sa i32-vec) (lcp i32-vec) (i i64) (pos i64) (best i64)) -> (pair int int)
     (if (fx= i (len lcp)) (cons pos best)
       (let ((n (i32-vec-ref lcp i)))
         (if (fx> n best) (best-repeat sa lcp (fx+ i 1) (i32-vec-ref sa i) n)
           (best-repeat sa lcp (fx+ i 1) pos best)))))
-
   ;; Return (start . length), with (0 . 0) denoting no nonempty repeated substring.
   (def (textidx-longest-repeated a) ((text TextIdxBytes) (lim a)) -> (r/Result (pair int int) str)
     (match (textidx-suffix-array text lim)
       ((r/Err msg) (r/Err msg))
       ((r/Ok sa) (match (textidx-lcp-array text sa lim)
                    ((r/Err msg) (r/Err msg)) ((r/Ok lcp) (r/Ok (best-repeat sa lcp 0 0 0)))))))
-
   ;; Extend a shared prefix on the widened alphabet, where neither delimiter can match an input byte.
   (def- common-symbols ((x i32-vec) (a i64) (b i64) (k i64)) -> i64
     (if (and (fx< (fx+ a k) (len x)) (fx< (fx+ b k) (len x))

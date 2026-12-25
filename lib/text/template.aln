@@ -32,14 +32,10 @@
     (max-steps i64) (max-partial-depth i64) (strict-vars? bool))
 
   ;; Conservative defaults for trusted templates rendering untrusted data.
-  (def tpl-default-opts () -> TplOpts
-    (make-tplopts 1048576 4194304 64 500000 16 nil))
-
+  (def tpl-default-opts () -> TplOpts (make-tplopts 1048576 4194304 64 500000 16 nil))
   ;; Compare exact integers before returning a value through the narrow i64 boundary.
   (def- (clamp-limit n) ((raw n) (cap i64)) -> i64
-    (let ((v (int raw)))
-      (cond ((< v 0) 0) ((> v cap) cap) (t v))))
-
+    (let ((v (int raw))) (cond ((< v 0) 0) ((> v cap) cap) (t v))))
   ;; Check dynamic options at the boundary, then clamp each exact integer to [0, hard cap].
   (def (tpl-opts a b c d e flag) ((template-bytes a) (output-bytes b) (depth c) (steps d)
                  (partial-depth e) (strict-vars flag)) -> (res/Result TplOpts str)
@@ -49,15 +45,13 @@
                 (clamp-limit depth 256) (clamp-limit steps 2000000) (clamp-limit partial-depth 64)
                 (not (null strict-vars))))
       (res/Err "template: expected five integer limits and a boolean strict-vars flag")))
-
   ;; Unqualified paths search for the first component in the context stack; explicit parents do not.
   (struct Path (up i64) (keys (list str)))
   ;; Filter arguments are validated once at compile time.
   (struct Filter (kind sym) (arg str) (count i64))
   ;; Blocks have one lookup and up to two flat instruction vectors; simple single-key tags fuse an optional literal prefix.
   (data Instr (Literal (s str)) (EmitFast (pre str) (key str) (filters (list Filter)) (raw bool))
-    (Emit (path Path) (filters (list Filter)) (raw bool))
-    (Include (name str))
+    (Emit (path Path) (filters (list Filter)) (raw bool)) (Include (name str))
     (IfLit (pre str) (key str) (yes-lit str) (no-lit str))
     (IfFast (key str) (yes (vec Instr)) (no (vec Instr)))
     (Block (mode sym) (path Path) (yes (vec Instr)) (no (vec Instr))))
@@ -72,25 +66,19 @@
   (struct Tag (lo i64) (hi i64) (next i64) (left? bool) (raw? bool))
   ;; Parse counters and cross-reference metadata survive nested block transitions.
   (struct Parse (tokens i64) (refs (list Ref)) (depth i64) (peak i64) (bytes i64) (steps i64))
-
   ;; Internal budget arithmetic uses only small, already bounded fixnums.
   (def- min ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
   ;; Keeps peak depth while visiting siblings.
   (def- max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
-
   ;; Decimal digit count of a non-negative fixnum (zero allocation).
   (def- udec-len ((u i64)) -> i64
     (cond
       ((fx< u 10) 1) ((fx< u 100) 2) ((fx< u 1000) 3) ((fx< u 10000) 4) ((fx< u 100000) 5)
       ((fx< u 1000000) 6) ((fx< u 10000000) 7) ((fx< u 100000000) 8) ((fx< u 1000000000) 9)
       (t (fx+ 9 (udec-len (fx/ u 1000000000))))))
-
   ;; Decimal byte length of a signed 61-bit fixnum (zero allocation).
   (def- i64-dec-len ((n i64)) -> i64
-    (cond
-      ((fx>= n 0) (udec-len n))
-      ((fx= n -1152921504606846976) 20)
-      (t (fx+ 1 (udec-len (fx- 0 n))))))
+    (cond ((fx>= n 0) (udec-len n)) ((fx= n -1152921504606846976) 20) (t (fx+ 1 (udec-len (fx- 0 n))))))
 
   ;; Advances across whitespace without copying a string.
   (def- ws-left ((s str) (i i64) (end i64)) -> i64
@@ -108,17 +96,13 @@
     (res/Err (cat "template: " msg " at byte " (str where))))
   ;; Scans one double or triple tag; all successful offsets stay within the source.
   (def- lex-tag ((s str) (open i64)) -> (res/Result Tag str)
-    (let* ((raw (string-eq-at s open "{{{"))
-           (start (fx+ open (if raw 3 2)))
-           (left (string-eq-at s start "~"))
-           (lo (if left (fx+ start 1) start))
+    (let* ((raw (string-eq-at s open "{{{")) (start (fx+ open (if raw 3 2)))
+           (left (string-eq-at s start "~")) (lo (if left (fx+ start 1) start))
            (close (string-find s (if raw "}}}" "}}") lo)))
       (if (fx< close 0) (syntax-error "unclosed tag" open)
         (let* ((right (and (fx> close lo) (fx= (byte s (fx- close 1)) 126)))
-               (hi (if right (fx- close 1) close))
-               (end (fx+ close (if raw 3 2))))
+               (hi (if right (fx- close 1) close)) (end (fx+ close (if raw 3 2))))
           (res/Ok (make-tag lo hi (if right (ws-left s end (len s)) end) left raw))))))
-
   ;; Token components are bounded, so repeated map probes cannot hash arbitrarily long keys.
   (def- ident-byte? ((b i64)) -> bool
     (or (fx>= b 128)
@@ -127,13 +111,11 @@
   (def- ident-run? ((s str) (i i64) (end i64)) -> bool
     (or (fx= i end) (and (ident-byte? (byte s i)) (ident-run? s (fx+ i 1) end))))
   ;; Names are nonempty byte strings of at most 256 identifier bytes.
-  (def- ident? ((s str) (lo i64) (hi i64)) -> bool
-    (and (fx> hi lo) (fx<= (fx- hi lo) 256) (ident-run? s lo hi)))
+  (def- ident? ((s str) (lo i64) (hi i64)) -> bool (and (fx> hi lo) (fx<= (fx- hi lo) 256) (ident-run? s lo hi)))
   ;; Splits a dotted path, rejecting empty components and oversized names.
   (def- split-path-keys ((s str) (i i64) (acc (list str))) -> (list str)
     (let* ((dot (bytes-find-byte s i 46)) (end (if (fx< dot 0) (len s) dot)))
-      (cond ((not (ident? s i end)) nil)
-            ((fx< dot 0) (reverse (cons (sub s i end) acc)))
+      (cond ((not (ident? s i end)) nil) ((fx< dot 0) (reverse (cons (sub s i end) acc)))
             (t (split-path-keys s (fx+ dot 1) (cons (sub s i end) acc))))))
   ;; A leading ../ selects a precise scope; a single dot selects that scope's value.
   (def- read-path ((s str) (i i64) (up i64) (where i64)) -> (res/Result Path str)
@@ -141,7 +123,6 @@
           ((and (fx= (fx+ i 1) (len s)) (fx= (byte s i) 46)) (res/Ok (make-path up nil)))
           (t (let ((keys (split-path-keys s i nil)))
                (if (null keys) (syntax-error "invalid path" where) (res/Ok (make-path up keys)))))))
-
   ;; Folds a decimal byte limit with saturation; invalid or empty arguments return -1.
   (def- trunc-count ((s str) (i i64) (acc i64)) -> i64
     (if (fx= i (len s)) (if (fx= i 0) -1 acc)
@@ -496,12 +477,34 @@
                    (u64-and (u64- __x2 __c01) (u64-not __x2))))
          9259542123273814144)))
 
-  ;; 8-byte u64 SWAR loop finding next HTML special byte in s[i..n), or n when clean (zero runtime call overhead).
+  ;; 4-byte fixnum SWAR exact first-match mask for the 5 HTML special bytes ('"'=34, '&'=38, '\''=39, '<'=60, '>'=62).
+  (defmacro swar-html-find4 (w)
+    `(let* ((__w ,w) (__c01 16843009)
+            (__x0 (fxxor __w 572662306))
+            (__x1 (fxxor (fxor __w __c01) 656877351))
+            (__x2 (fxxor (fxor __w 33686018) 1044266558)))
+       (fxand
+         (fxor (fxand (fx- __x0 __c01) (fxxor __x0 -1))
+           (fxor (fxand (fx- __x1 __c01) (fxxor __x1 -1))
+                 (fxand (fx- __x2 __c01) (fxxor __x2 -1))))
+         2155905152)))
+
+  ;; Separate leaf 4..7B fixnum SWAR HTML-special scanner (keeps 8B find-html-swar register pressure zero-spill!).
+  (def- find-html-swar4 ((s str) (i i64) (n i64)) -> i64
+    (let ((m0 (swar-html-find4 (bytes-u32-at s i))))
+      (cond
+        ((not (fx= m0 0)) (fx+ i (fxshr (i64-ctz m0) 3)))
+        ((fx= (fx+ i 4) n) n)
+        (t (let* ((k (fx- n 4)) (m1 (swar-html-find4 (bytes-u32-at s k))))
+             (if (fx= m1 0) n (fx+ k (fxshr (i64-ctz m1) 3))))))))
+
+  ;; 8B/4B SWAR loop finding next HTML special byte in s[i..n), or n when clean (zero runtime call, 0-recur 4..7B spans!).
   (def- find-html-swar ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx<= (fx+ i 8) n)
        (let ((m (swar-html-find (bytes-u64-at s i))))
          (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3)) (find-html-swar s (fx+ i 8) n))))
+      ((fx<= (fx+ i 4) n) (find-html-swar4 s i n))
       ((fx< i n)
        (let ((b (byte s i)))
          (if (and (fx>= b 34) (fx<= b 62) (fx= (fxand (fxshr 335544369 (fx- b 34)) 1) 1)) i (find-html-swar s (fx+ i 1) n))))
@@ -693,24 +696,37 @@
             (__hi (if ,upper? 361700864190383365 2676586395008836901)))
        (u64-and (u64-and (u64-not __w) (u64-and (u64+ __w7 __lo) (u64-not (u64+ __w7 __hi)))) 9259542123273814144)))
 
-  ;; Counts exact ASCII bytes needing case fold in s[i..hi) via 8B unboxed u64 SWAR popcnt, stopping early if > lim.
+  ;; 4-byte fixnum SWAR ASCII range mask: bit 7 set in [97..122] (upper?) or [65..90] (lower).
+  (defmacro swar4-case-mask (w upper?)
+    `(let* ((__w ,w) (__w7 (fxand __w 2139062143))
+            (__lo (if ,upper? 522133279 1061109567))
+            (__hi (if ,upper? 84215045 623191333)))
+       (fxand (fxand (fxxor __w -1) (fxand (fx+ __w7 __lo) (fxxor (fx+ __w7 __hi) -1))) 2155905152)))
+
+  ;; Counts exact ASCII bytes needing case fold in s[i..hi) via 8B/4B SWAR popcnt, stopping early if > lim.
   (def- count-case-swar ((s str) (i i64) (hi i64) (upper? bool) (acc i64) (lim i64)) -> i64
     (cond
       ((fx> acc lim) -1)
       ((fx<= (fx+ i 8) hi)
        (count-case-swar s (fx+ i 8) hi upper?
          (fx+ acc (i64-popcnt (u64->i64 (u64-shr (swar8-case-mask (bytes-u64-at s i) upper?) 7)))) lim))
+      ((fx<= (fx+ i 4) hi)
+       (count-case-swar s (fx+ i 4) hi upper?
+         (fx+ acc (i64-popcnt (fxshr (swar4-case-mask (bytes-u32-at s i) upper?) 7))) lim))
       ((fx< i hi)
        (let ((b (byte s i)) (lo (if upper? 97 65)) (h (if upper? 122 90)))
          (count-case-swar s (fx+ i 1) hi upper? (if (and (fx>= b lo) (fx<= b h)) (fx+ acc 1) acc) lim)))
       (t acc)))
 
-  ;; Writes ASCII case-folded s[i..hi) directly into out via 8B unboxed u64 SWAR (out at param 0 -> __pwf!).
+  ;; Writes ASCII case-folded s[i..hi) directly into out via 8B/4B SWAR (out at param 0 -> __pwf!).
   (def- push-case-swar! ((out !strbuf) (s str) (i i64) (hi i64) (upper? bool)) -> !strbuf
     (cond
       ((fx<= (fx+ i 8) hi)
        (let* ((w (bytes-u64-at s i)) (m (swar8-case-mask w upper?)))
          (push-case-swar! (strbuf-push-u64! out (u64-xor w (u64-shr m 2))) s (fx+ i 8) hi upper?)))
+      ((fx<= (fx+ i 4) hi)
+       (let* ((w (bytes-u32-at s i)) (m (swar4-case-mask w upper?)))
+         (push-case-swar! (strbuf-push-u32! out (fxxor w (fxshr m 2))) s (fx+ i 4) hi upper?)))
       ((fx< i hi)
        (let ((b (byte s i)) (lo (if upper? 97 65)) (h (if upper? 122 90)))
          (push-case-swar! (strbuf-push-byte! out (if (and (fx>= b lo) (fx<= b h)) (fxxor b 32) b)) s (fx+ i 1) hi upper?)))
@@ -1335,10 +1351,8 @@
 
   ;; Validates reachable compiled partials and renders under the root's options without I/O.
   (def tpl-render-with-partials ((tpl Template) (context TplVal) (partials (map str Template))) -> (res/Result str str)
-    (let* ((opts (template-opts tpl))
-           (max-b (tplopts-max-output-bytes opts))
-           (max-s (tplopts-max-steps opts))
-           (refs (template-refs tpl))
+    (let* ((opts (template-opts tpl)) (max-b (tplopts-max-output-bytes opts))
+           (max-s (tplopts-max-steps opts)) (refs (template-refs tpl))
            (plan (if (null refs)
                    (res/Ok (cons (make-graph (make-map) 0 0) (make-summary 0 (template-bytes tpl) (template-steps tpl))))
                    (plan-refs (make-config opts partials) refs (make-map) 0
@@ -1355,13 +1369,8 @@
              (t (let ((init-cap (min max-b (min 65536 (max 8192 (fx+ (template-bytes tpl) 256))))))
                   (exec-vm (strbuf-new init-cap) (make-renv opts partials (graph-memo (car p))) (template-code tpl) 0
                     (list (make-scope context -1 nil)) (make-nest 0 nil 0) nil max-b max-s nil nil)))))))))
-
   ;; Renders a compiled template without any registered partials.
-  (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str)
-    (tpl-render-with-partials tpl context (make-map)))
-
+  (def tpl-render ((tpl Template) (context TplVal)) -> (res/Result str str) (tpl-render-with-partials tpl context (make-map)))
   ;; Compiles and renders one source string with default options.
   (def tpl-render-str ((s str) (context TplVal)) -> (res/Result str str)
-    (match (tpl-compile s)
-      ((res/Err e) (res/Err e))
-      ((res/Ok tpl) (tpl-render tpl context)))))
+    (match (tpl-compile s) ((res/Err e) (res/Err e)) ((res/Ok tpl) (tpl-render tpl context)))))

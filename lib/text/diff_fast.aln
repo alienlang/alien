@@ -8,49 +8,68 @@
   (import text.diff_myers :as dm)
 
   ;; Smaller of two fixnums.
-  (def- imin ((x i64) (y i64)) -> i64
-    (if (fx< x y) x y))
-
+  (def- imin ((x i64) (y i64)) -> i64 (if (fx< x y) x y))
   ;; Larger of two fixnums.
-  (def- imax ((x i64) (y i64)) -> i64
-    (if (fx> x y) x y))
-
+  (def- imax ((x i64) (y i64)) -> i64 (if (fx> x y) x y))
   ;; @opt-hot Copies src[i..n) into dst[i..n) in place.
   (def- copy-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
-
   ;; Doubles flat !i32-vec v preserving [0..used).
-  (def- grow-i32 ((v !i32-vec) (used i64) (ncap i64)) -> !i32-vec
-    (copy-i32 v 0 used (i32-vec-make ncap 0)))
-
-  ;; ---------------------------------------------------------------------------
-  ;; Single-pass zero-substring line-offset scanner
-  ;; ---------------------------------------------------------------------------
-
+  (def- grow-i32 ((v !i32-vec) (used i64) (ncap i64)) -> !i32-vec (copy-i32 v 0 used (i32-vec-make ncap 0)))
   ;; @opt-hot Byte tail for scan-offs-fast when fewer than 8 bytes remain (5 params, offs at param 0 -> __pwf).
   (def- scan-offs-tail ((offs !i32-vec) (s str) (p i64) (idx i64) (stop i64)) -> !i32-vec
     (let ((n (len s)))
       (cond
         ((fx>= p n)
-         (let* (((v1 !i32-vec) (i32-vec-set offs idx n))
-                (last (fx- (i32-vec-len v1) 1)))
+         (let* (((v1 !i32-vec) (i32-vec-set offs idx n)) (last (fx- (i32-vec-len v1) 1)))
            (i32-vec-set (i32-vec-set v1 0 -1) last idx)))
         ((fx= (byte s p) 10)
-         (let* ((end (fx+ p 1))
-                ((v1 !i32-vec) (i32-vec-set offs idx end)))
+         (let* ((end (fx+ p 1)) ((v1 !i32-vec) (i32-vec-set offs idx end)))
            (cond
-             ((fx>= end n)
-              (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx)))
+             ((fx>= end n) (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx)))
              ((fx>= (fx+ idx 1) stop) (i32-vec-set v1 0 end))
              (t (scan-offs-tail v1 s end (fx+ idx 1) stop)))))
         (t (scan-offs-tail offs s (fx+ p 1) idx stop)))))
 
-  ;; @opt-hot 5-GP-param zero-spill 8B u64 borrow-free SWAR line-end scanner (offs at param 0 -> __pwf; 0 A64 fallbacks).
+  ;; @opt-hot 5-GP-param zero-spill 16B/8B u64 SWAR line-end scanner (offs at param 0 -> __pwf; 0 x64/A64 fallbacks).
   ;; Stores next byte p at offs[0] (when idx == stop) or -1 + final line count at offs[last] (on EOF).
   (def- scan-offs-fast ((offs !i32-vec) (s str) (p i64) (idx i64) (stop i64)) -> !i32-vec
     (let ((n (len s)))
       (cond
         ((fx>= idx stop) (i32-vec-set offs 0 p))
+        ((fx<= (fx+ p 16) n)
+         (let* ((x0 (u64-xor (bytes-u64-at s p) 723401728380766730))
+                (m0 (u64-not (u64-or (u64+ (u64-and x0 9187201950435737471) 9187201950435737471)
+                                     (u64-or x0 9187201950435737471))))
+                (x1 (u64-xor (bytes-u64-at s (fx+ p 8)) 723401728380766730))
+                (m1 (u64-not (u64-or (u64+ (u64-and x1 9187201950435737471) 9187201950435737471)
+                                     (u64-or x1 9187201950435737471)))))
+           (cond
+             ((u64= (u64-or m0 m1) 0) (scan-offs-fast offs s (fx+ p 16) idx stop))
+             ((not (u64= m0 0))
+              (let* ((end (fx+ p (fx+ (fxshr (i64-ctz m0) 3) 1)))
+                     ((v1 !i32-vec) (i32-vec-set offs idx end)) (idx1 (fx+ idx 1)))
+                (if (and (u64= (u64-and m0 (u64- m0 1)) 0) (fx< idx1 stop))
+                  (if (u64= m1 0)
+                    (scan-offs-fast v1 s (fx+ p 16) idx1 stop)
+                    (let* ((end2 (fx+ (fx+ p 8) (fx+ (fxshr (i64-ctz m1) 3) 1)))
+                           ((v2 !i32-vec) (i32-vec-set v1 idx1 end2)))
+                      (if (fx>= end2 n)
+                        (let ((last (fx- (i32-vec-len v2) 1))) (i32-vec-set (i32-vec-set v2 0 -1) last idx1))
+                        (let ((idx2 (fx+ idx1 1)) (p16 (fx+ p 16)))
+                          (if (and (u64= (u64-and m1 (u64- m1 1)) 0) (fx< p16 n) (fx< idx2 stop))
+                            (scan-offs-fast v2 s p16 idx2 stop)
+                            (scan-offs-fast v2 s end2 idx2 stop))))))
+                  (scan-offs-fast v1 s end idx1 stop))))
+             (t
+              (let* ((end (fx+ (fx+ p 8) (fx+ (fxshr (i64-ctz m1) 3) 1)))
+                     ((v1 !i32-vec) (i32-vec-set offs idx end)))
+                (if (fx>= end n)
+                  (let ((last (fx- (i32-vec-len v1) 1))) (i32-vec-set (i32-vec-set v1 0 -1) last idx))
+                  (let ((idx1 (fx+ idx 1)) (p16 (fx+ p 16)))
+                    (if (and (u64= (u64-and m1 (u64- m1 1)) 0) (fx< p16 n) (fx< idx1 stop))
+                      (scan-offs-fast v1 s p16 idx1 stop)
+                      (scan-offs-fast v1 s end idx1 stop)))))))))
         ((fx<= (fx+ p 8) n)
          (let* ((x0 (u64-xor (bytes-u64-at s p) 723401728380766730))
                 (m0 (u64-not (u64-or (u64+ (u64-and x0 9187201950435737471) 9187201950435737471)
