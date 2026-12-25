@@ -417,15 +417,18 @@
   (def- push-obj-vals ((sb !strbuf) (kvs (list (pair str str)))) -> !strbuf
     (if (null kvs) sb (push-obj-vals (strbuf-push-str! sb (cdr (car kvs))) (cdr kvs))))
 
-  ;; Encode an unsorted list of (key . encoded-val) pairs into a sorted-key AJNB object node.
-  (def- enc-object ((raw-kvs (list (pair str str)))) -> str
-    (let* ((kvs (sort-kvs raw-kvs)) (cnt (len kvs)) (hdr-len (fx+ 9 (fxshl cnt 3))) (lpr (sum-kv-lens kvs 0 0))
+  ;; Encode an already strictly key-sorted, deduplicated list of (key . encoded-val) pairs into an AJNB object node.
+  (def- enc-sorted-object ((kvs (list (pair str str)))) -> str
+    (let* ((cnt (len kvs)) (hdr-len (fx+ 9 (fxshl cnt 3))) (lpr (sum-kv-lens kvs 0 0))
            (kbytes (car lpr)) (vbytes (cdr lpr)) (tot (fx+ hdr-len (fx+ kbytes vbytes)))
            ((sb0 !strbuf) (strbuf-new tot)) ((sb1 !strbuf) (strbuf-push-byte! sb0 (TAG-OBJ)))
            ((sb2 !strbuf) (strbuf-push-u32! sb1 tot)) ((sb3 !strbuf) (strbuf-push-u32! sb2 cnt))
            ((sb4 !strbuf) (push-obj-table sb3 kvs hdr-len (fx+ hdr-len kbytes)))
            ((sb5 !strbuf) (push-obj-keys sb4 kvs)) ((sb6 !strbuf) (push-obj-vals sb5 kvs)))
       (strbuf-to-str sb6)))
+
+  ;; Encode an unsorted list of (key . encoded-val) pairs into a sorted-key AJNB object node.
+  (def- enc-object ((raw-kvs (list (pair str str)))) -> str (enc-sorted-object (sort-kvs raw-kvs)))
 
   ;; == 2. RFC 8259 JSON Parser -> AJNB v1 Binary ==
 
@@ -1182,6 +1185,36 @@
       (reverse acc)
       (let ((h (car kvs))) (kvs-remove (cdr kvs) k (if (equal (car h) k) acc (cons h acc))))))
 
+  ;; Prepend reversed kv prefix rev onto tail (tail-recursive, O(1) stack).
+  (def- rev-append-kv ((rev (list (pair str str))) (tail (list (pair str str)))) -> (list (pair str str))
+    (if (null rev) tail (rev-append-kv (cdr rev) (cons (car rev) tail))))
+
+  ;; True when (key . val) pairs are strictly sorted by ascending UTF-8 key bytes (no duplicates).
+  (def- kvs-strict-sorted? ((kvs (list (pair str str)))) -> bool
+    (if (or (null kvs) (null (cdr kvs)))
+      t
+      (let* ((a (car (car kvs))) (b (car (car (cdr kvs)))))
+        (if (fx< (str-cmp-loop a 0 (len a) b 0 (len b)) 0)
+          (kvs-strict-sorted? (cdr kvs))
+          nil))))
+
+  ;; Insert or replace (k . v) in a strictly key-sorted kv list in O(1) stack, sharing the suffix.
+  (def- kvs-upsert-acc ((kvs (list (pair str str))) (k str) (v str) (rev (list (pair str str))))
+      -> (list (pair str str))
+    (if (null kvs)
+      (rev-append-kv rev (list (cons k v)))
+      (let* ((h (car kvs)) (hk (car h)) (c (str-cmp-loop k 0 (len k) hk 0 (len hk))))
+        (cond
+          ((fx< c 0) (rev-append-kv rev (cons (cons k v) kvs)))
+          ((fx= c 0) (rev-append-kv rev (cons (cons k v) (cdr kvs))))
+          (t (kvs-upsert-acc (cdr kvs) k v (cons h rev)))))))
+
+  ;; Encode kvs with (seg . node) replaced in-place or inserted sorted; falls back to enc-object if unsorted.
+  (def- enc-object-upsert ((kvs (list (pair str str))) (seg str) (node str)) -> str
+    (if (kvs-strict-sorted? kvs)
+      (enc-sorted-object (kvs-upsert-acc kvs seg node nil))
+      (enc-object (append kvs (list (cons seg node))))))
+
   ;; Parent frame for O(1)-stack immutable path updates (jsonb-set / jsonb-delete-path).
   (data PathFrame (PFObj (kvs (list (pair str str))) (seg str)) (PFArr (elems (list str)) (idx i64)))
 
@@ -1190,7 +1223,7 @@
     (if (null frames)
       node
       (match (car frames)
-        ((PFObj kvs seg) (rebuild-path-frames (enc-object (append kvs (list (cons seg node)))) (cdr frames)))
+        ((PFObj kvs seg) (rebuild-path-frames (enc-object-upsert kvs seg node) (cdr frames)))
         ((PFArr elems idx) (rebuild-path-frames (enc-array (list-replace-at elems idx node)) (cdr frames))))))
 
   ;; Tail-recursively descend path pushing parent frames, then rebuild bottom-up in O(1) stack.
@@ -1201,17 +1234,18 @@
       (let ((seg (car path)) (rest (cdr path)) (tag (byte s off)))
         (cond
           ((fx= tag 7)
-           (let* ((cnt (bytes-u32-at s (fx+ off 5))) (kvs (obj-extract-kvs s off 0 cnt nil)))
+           (let ((cnt (bytes-u32-at s (fx+ off 5))))
              (cond
                ((and (null rest) (not (valid-utf8? seg 0 (len seg))))
                 (res/Err (dbt/DbErrSql "jsonb-set: invalid UTF-8 in object key")))
                ((null rest)
-                (res/Ok (rebuild-path-frames (enc-object (append kvs (list (cons seg new-node)))) frames)))
+                (res/Ok (rebuild-path-frames (enc-object-upsert (obj-extract-kvs s off 0 cnt nil) seg new-node) frames)))
                (t
                 (let ((voff (node-obj-get s off seg)))
                   (if (fx< voff 0)
                     (res/Err (dbt/DbErrNotFound (cat "jsonb-set: missing key " seg)))
-                    (set-path-loop s voff rest new-node (cons (PFObj kvs seg) frames))))))))
+                    (let ((kvs (obj-extract-kvs s off 0 cnt nil)))
+                      (set-path-loop s voff rest new-node (cons (PFObj kvs seg) frames)))))))))
           ((fx= tag 6)
            (let* ((cnt (bytes-u32-at s (fx+ off 5))) (pidx (parse-path-idx seg))
                   (idx (cond ((null pidx) -1) ((fx< pidx 0) (fx+ cnt pidx)) (t pidx))))
