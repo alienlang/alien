@@ -2003,12 +2003,14 @@
                (rneed (if (and (not mv-p) (not (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "ret-guard")))
                                (not (xa-air-v-has-fact-p dfacts "fix"))) (cons "fix" dfacts) dfacts))
                (gp-m (if (pairp ent) (if is-pw (nth 3 ent) (nth 2 ent)) nil))
+               (base-sz-ok (or (and (not mv-p) (fx<= cnb 64)) (fx<= cnb nb0)))
                (ok (and (pairp ent)
                         (or (not is-lp) (and allow-lp (or (and (not (and is-h rec-p)) (fx>= lp-rem lp-c)) (and fp-try (fx>= lp-rem 1)))))
                         (or (not mv-p) (and (not is-pw) (null (xa-air-inst-facts ins))))
                         (xa-lvf-inl-call-ok-p ins caller-vt mv-p) (xa-lvf-inl-tys-eq-p dsts crets t)
                         (let ((bps (if is-pw (nth 2 ent) (nth 1 ent))))
-                          (and (or (not is-lp) (and (or fp-try (fx<= (fx+ cnb 1) lp-room)) (or (and (not mv-p) (fx<= cnb 64)) (fx<= cnb nb0))))
+                          (and (or (not is-lp) (and (or fp-try (fx<= (fx+ cnb 1) lp-room))
+                                                    (or base-sz-ok (and fp-try (fx<= cnb (fx+ nb0 16)) (xa-air-opt-lv-avx512-p cfn)))))
                                (fx= (xa-list-len (cdr args)) (xa-list-len bps)) (xa-air-opt-l-sl-args-ty-ok-p bps (cdr args) caller-vt)
                                (xa-air-opt-l-sl-args-fix-p bps (cdr args) gp-m caller-vt caller-fm)
                                (or (not is-pw) (xa-air-opt-l-sl-args-fix-p (nth 7 ent) (cdr args) (nth 8 ent) caller-vt caller-fm))
@@ -2024,7 +2026,7 @@
                          (cons (if (vecp plan) (xa-lvf-fp-emit plan cfn ins pfx cn next-id lp-room) nil) fpc1))
                        (cons nil fpc)))
                (fp (car fp-r)) (fpc1 (cdr fp-r)))
-          (if (and ok (or (not is-h) (not (null fp)) (and (not rec-p) (fx>= lp-rem 2) (fx<= (fx+ cnb 1) lp-room))))
+          (if (and ok (or (not is-h) (not (null fp)) (and (not rec-p) (fx>= lp-rem 2) (fx<= (fx+ cnb 1) lp-room) base-sz-ok)))
             (cons (list i ent dsts (cdr args) dfacts (xa-air-inst-attrs ins) (if (not (null fp)) 1 lp-c) fp) fpc1)
             (xa-lvf-inl-find-call insts (fx+ i 1) n bid cands self-nm caller-vt caller-blks caller-fm upred allow-lp lp-rem nb0 lp-room fl pfx0 cnt next-id fpc1)))
         (xa-lvf-inl-find-call insts (fx+ i 1) n bid cands self-nm caller-vt caller-blks caller-fm upred allow-lp lp-rem nb0 lp-room fl pfx0 cnt next-id fpc)))))
@@ -2425,6 +2427,45 @@
     (let* ((pnm (car (car ps))) (wnm (cdr (car ps))) (pfn (get fn-m pnm)) (wfn (get fn-m wnm))
            (res (if (and (not (has dref pnm)) (equal (get rc-m pnm) 1)) (xa-air-pcb-try-pair wfn pfn) nil)))
       (xa-air-pcb-walk (cdr ps) fn-m rc-m dref (if (pairp res) (put (put upd wnm (car res)) pnm (cdr res)) upd)))))
+
+;; True when 64-bit IEEE-754 binary64 bit pattern `bits` is non-NaN and bit-exact in binary32.
+(def xa-lvf-f32-exact-bits-p (bits)
+  (if (or (not (numberp bits)) (f64p bits)
+          (< bits -9223372036854775808) (>= bits 18446744073709551616))
+    nil
+    (let* ((u (if (< bits 0) (+ bits 18446744073709551616) bits))
+           (r (mod u 9223372036854775808))
+           (e (/ r 4503599627370496))
+           (m (mod r 4503599627370496)))
+      (or (and (= e 0) (= m 0))
+          (and (= e 2047) (= m 0))
+          (and (>= e 897) (<= e 1150) (= (mod m 536870912) 0))))))
+
+;; True when operand `v` is statically proven to have low 3 bits zero (`val (fix)`, `l.val.bits` of `val (fix)`, or `l.shl _ k` with `3 <= k <= 63`).
+(def xa-lvf-aligned8-p (v (fx vec))
+  (if (not (xa-air-opt-licm-var-p v)) nil
+    (let ((ty (xa-air-opt-licm-type-of (nth 1 v) (vec-ref fx 2)))
+          (op (xa-air-opt-loop-def-op v fx))
+          (as (xa-air-opt-loop-def-args v fx)))
+      (cond
+        ((equal ty "val")
+         (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 v) (vec-ref fx 2)) "fix"))
+        ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (xa-air-opt-licm-var-p (nth 0 as)))
+         (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 (nth 0 as)) (vec-ref fx 2)) "fix"))
+        ((and (equal op "l.shl") (fx= (xa-list-len as) 2))
+         (let ((sh (xa-air-opt-loop-imm (nth 1 as))))
+           (and (numberp sh) (not (f64p sh)) (>= sh 3) (<= sh 63))))
+        (t nil)))))
+
+;; Only strict AArch64 -O2 may use all 22 volatile NEON registers (v0..v7 and v16..v29).
+(def xa-lvf-splat-cap (fn) -> i64
+  (let ((at (xa-air-fn-attrs fn)))
+    (cond
+      ((xa-air-v-has-attr-p at "tgt-win64") 6)
+      ((xa-air-v-has-attr-p at "tgt-a64") (if (xa-air-o2-only-fn-p fn) 22 8))
+      ((xa-air-v-has-attr-p at "tgt-wasm") 14)
+      ((xa-air-v-has-attr-p at "tgt-x64-sysv") 15)
+      (t 14))))
 
 ;; Replace updated functions from map `upd` into module function list `fns`, preserving order.
 (def xa-air-pcb-apply (fns upd acc)

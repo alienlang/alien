@@ -1,0 +1,493 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/optimizer/w4r_lvf_avx512_parity_test.aln -- Wave-4R multi-target parity & non-vacuous test:
+;;;   1. Verifies 3-tier `lv-avx512 -> lv-avx2 -> scalar` codegen for `xa-lvf` across boundary trip counts
+;;;      `N = 0, 1, 7, 8, 9, 15, 16, 17, 23, 24, 31, 32, 40, 48, 55, 56, 64, 112` (incl. 512->256 tail handoff)
+;;;      and same-base alias distance guards (`f32`/`i32` dc=8,9,15,16; `f64`/`i64` dc=4,5,7,8; WAW dc=8,16).
+;;;   2. Verifies strict IEEE-754 `+0.0`/`-0.0`/`NaN`/`+Inf`/`-Inf`/subnormal bit-exactness across `-O1`,
+;;;      `-O2` (live AVX-512), `-O2 ALIEN_NO_AVX512=1` (AVX2), `-O2 ALIEN_NO_BMI2=1`, `-O2 ALIEN_NO_AVX2=1`
+;;;      (scalar), `-Os`, and `-O2 GC64K`, comparing individual masks at vector-eligible `N=40`/`N=56` plus
+;;;      scalar-fallback `N=64`, FP samples, and per-group hashes.
+;;;   3. Non-vacuous x86-64 `-O2 -g` disassembly check: back-edge-bound per-arm ZMM & YMM `%zmm`/`%ymm` +
+;;;      `shlx`, `kmovq`, dead `vpmovm2d+vpmovd2m` elision, and `f32`/`i32`/`f64`/`i64`/WAW alias boundaries.
+;;;   4. Verifies `alien-ir-verify` (x86-64 + AArch64), AArch64 `-O1/-O2/-Os`, and Wasm32 `-O1/-O2/-Os` live Node parity.
+
+(import str :as s)
+(import sh :as sh)
+(import runner_fixtures :only (wasi-buffered-runner-js))
+(import mt_test_helpers :only (ck count-of env-or join-path run-cmd))
+
+;; Build fixture part 1: vector fillers, 4-way f32 slab bitmask, masked v.select store, early-exit, and f64 DAG.
+(def- fixture-src-ray () -> str
+  ";; Return minimum of two f64 values.
+(defmacro fmin (a b) `(let ((a# ,a) (b# ,b)) (if (f64< a# b#) a# b#)))
+;; Return maximum of two f64 values.
+(defmacro fmax (a b) `(let ((a# ,a) (b# ,b)) (if (f64> a# b#) a# b#)))
+
+;; Populate an f32-vec with signed zeros, subnormals, and deterministic fractions.
+(def- fill-f32 ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((k (fxand (fx+ (fx* i 37) seed) 31))
+           (x (cond ((fx= k 0) 0.0) ((fx= k 1) -0.0) ((fx= k 2) 1.0e-38)
+                    (t (f64/ (f64 (fx- k 15)) 4.0)))))
+      (fill-f32 (f32-vec-set v i x) (fx+ i 1) n seed))))
+
+;; Populate an f64-vec with signed zeros and deterministic half-step values.
+(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec
+  (if (fx>= i n) v
+    (let ((x (cond ((fx= (fxand i 7) 0) -0.0) ((fx= (fxand i 7) 1) 0.0)
+                   (t (f64/ (f64 (fx- (fxand i 15) 7)) 2.0)))))
+      (fill-f64 (f64-vec-set v i x) (fx+ i 1) n))))
+
+;; Populate an i32-vec with deterministic signed values.
+(def- fill-i32 ((v !i32-vec) (i i64) (n i64) (seed i64)) -> !i32-vec
+  (if (fx>= i n) v
+    (fill-i32 (i32-vec-set v i (fx- (fxand (fx+ (fx* i 29) seed) 255) 120)) (fx+ i 1) n seed)))
+
+;; Populate an i64-vec with deterministic signed values.
+(def- fill-i64 ((v !i64-vec) (i i64) (n i64) (seed i64)) -> !i64-vec
+  (if (fx>= i n) v
+    (fill-i64 (i64-vec-set v i (fx- (fxand (fx+ (fx* i 31) seed) 511) 250)) (fx+ i 1) n seed)))
+
+;; Accumulate 4 independent f32 slab predicate bitmasks over `[i, hi)` shifted by `(i - base)`.
+(def slab4-mask ((i i64) (hi i64) (base i64) (a &f32-vec) (b &f32-vec) (c &f32-vec) (m0 i64) (m1 i64) (m2 i64) (m3 i64)) -> (values i64 i64 i64 i64)
+  (if (fx>= i hi) (values m0 m1 m2 m3)
+    (let* ((x (f32-vec-ref a i)) (y (f32-vec-ref b i)) (z (f32-vec-ref c i))
+           (bit (fxshl 1 (fx- i base)))
+           (t0 (fmax (f32-fma x 0.5 y) z))
+           (t1 (fmin (f32-fma x -0.25 y) (f32-fma z 1.0 1.5)))
+           (t2 (fmax (f32-fma y 0.75 z) x))
+           (t3 (fmin (f32-fma z 0.5 x) (f32-fma y 1.0 0.5))))
+      (slab4-mask (fx+ i 1) hi base a b c
+        (if (f64> t1 t0) (fxor m0 bit) m0)
+        (if (f64> t3 t2) (fxor m1 bit) m1)
+        (if (f64> t0 -0.25) (fxor m2 bit) m2)
+        (if (f64> t1 0.0) (fxor m3 bit) m3)))))
+
+;; Conditionally clamp and store `src[i]` into `dst[i]` when `src[i] > thr`.
+(def cond-clamp! ((i i64) (hi i64) (src &f32-vec) (dst !f32-vec) (thr f64)) -> !f32-vec
+  (if (fx>= i hi) dst
+    (let* ((x (f32-vec-ref src i))
+           (y (fmax (fmin (f32-fma x 1.25 -0.25) 2.0) -2.0))
+           ((dst1 !f32-vec) (if (f64> x thr) (f32-vec-set dst i y) dst)))
+      (cond-clamp! (fx+ i 1) hi src dst1 thr))))
+
+;; Return true if any `a[i]` in `[i, hi)` exceeds `thr` (early-exit vector scan).
+(def any-gt ((i i64) (hi i64) (a &f32-vec) (thr f64)) -> bool
+  (if (fx>= i hi) nil
+    (if (f64> (f32-vec-ref a i) thr) t (any-gt (fx+ i 1) hi a thr))))
+
+;; Clamp `fma(a[i], 0.5, b[i])` into `[-4.0, 4.0]` in-place in `b`.
+(def f64-dag! ((i i64) (hi i64) (a &f64-vec) (b !f64-vec)) -> !f64-vec
+  (if (fx>= i hi) b
+    (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i))
+           (r (fmax (fmin (f64-fma x 0.5 y) 4.0) -4.0)))
+      (f64-dag! (fx+ i 1) hi a (f64-vec-set b i r)))))
+")
+
+;; Build fixture part 2: same-base alias distance boundary loops for f32, i32 (bitwise XOR), f64, i64 (bitwise XOR), and WAW.
+(def- fixture-src-alias () -> str
+  ";; In-place f32 RAW/WAR at dc=8 (AVX2-only).
+(def raw-f32-8! ((v !f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v (raw-f32-8! (f32-vec-set v (fx+ i 8) (f32-fma (f32-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f32 RAW/WAR at dc=9 (AVX2-only).
+(def raw-f32-9! ((v !f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v (raw-f32-9! (f32-vec-set v (fx+ i 9) (f32-fma (f32-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f32 RAW/WAR at dc=15 (AVX2-only).
+(def raw-f32-15! ((v !f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v (raw-f32-15! (f32-vec-set v (fx+ i 15) (f32-fma (f32-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f32 RAW/WAR at dc=16 (AVX-512 + AVX2).
+(def raw-f32-16! ((v !f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v (raw-f32-16! (f32-vec-set v (fx+ i 16) (f32-fma (f32-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+
+;; In-place i32 bitwise-XOR RAW/WAR at dc=8 (AVX2-only).
+(def raw-i32-8! ((v !i32-vec) (i i64) (hi i64)) -> !i32-vec
+  (if (fx>= i hi) v (raw-i32-8! (i32-vec-set v (fx+ i 8) (fxxor (i32-vec-ref v i) 165)) (fx+ i 1) hi)))
+;; In-place i32 bitwise-XOR RAW/WAR at dc=9 (AVX2-only).
+(def raw-i32-9! ((v !i32-vec) (i i64) (hi i64)) -> !i32-vec
+  (if (fx>= i hi) v (raw-i32-9! (i32-vec-set v (fx+ i 9) (fxxor (i32-vec-ref v i) 165)) (fx+ i 1) hi)))
+;; In-place i32 bitwise-XOR RAW/WAR at dc=15 (AVX2-only).
+(def raw-i32-15! ((v !i32-vec) (i i64) (hi i64)) -> !i32-vec
+  (if (fx>= i hi) v (raw-i32-15! (i32-vec-set v (fx+ i 15) (fxxor (i32-vec-ref v i) 165)) (fx+ i 1) hi)))
+;; In-place i32 bitwise-XOR RAW/WAR at dc=16 (AVX-512 + AVX2).
+(def raw-i32-16! ((v !i32-vec) (i i64) (hi i64)) -> !i32-vec
+  (if (fx>= i hi) v (raw-i32-16! (i32-vec-set v (fx+ i 16) (fxxor (i32-vec-ref v i) 165)) (fx+ i 1) hi)))
+
+;; In-place f64 RAW/WAR at dc=4 (AVX2-only).
+(def raw-f64-4! ((v !f64-vec) (i i64) (hi i64)) -> !f64-vec
+  (if (fx>= i hi) v (raw-f64-4! (f64-vec-set v (fx+ i 4) (f64-fma (f64-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f64 RAW/WAR at dc=5 (AVX2-only).
+(def raw-f64-5! ((v !f64-vec) (i i64) (hi i64)) -> !f64-vec
+  (if (fx>= i hi) v (raw-f64-5! (f64-vec-set v (fx+ i 5) (f64-fma (f64-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f64 RAW/WAR at dc=7 (AVX2-only).
+(def raw-f64-7! ((v !f64-vec) (i i64) (hi i64)) -> !f64-vec
+  (if (fx>= i hi) v (raw-f64-7! (f64-vec-set v (fx+ i 7) (f64-fma (f64-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+;; In-place f64 RAW/WAR at dc=8 (AVX-512 + AVX2).
+(def raw-f64-8! ((v !f64-vec) (i i64) (hi i64)) -> !f64-vec
+  (if (fx>= i hi) v (raw-f64-8! (f64-vec-set v (fx+ i 8) (f64-fma (f64-vec-ref v i) 1.5 0.25)) (fx+ i 1) hi)))
+
+;; In-place i64 bitwise-XOR RAW/WAR at dc=4 (AVX2-only).
+(def raw-i64-4! ((v !i64-vec) (i i64) (hi i64)) -> !i64-vec
+  (if (fx>= i hi) v (raw-i64-4! (i64-vec-set v (fx+ i 4) (u64->i64 (u64-xor (i64-vec-ref v i) 165))) (fx+ i 1) hi)))
+;; In-place i64 bitwise-XOR RAW/WAR at dc=5 (AVX2-only).
+(def raw-i64-5! ((v !i64-vec) (i i64) (hi i64)) -> !i64-vec
+  (if (fx>= i hi) v (raw-i64-5! (i64-vec-set v (fx+ i 5) (u64->i64 (u64-xor (i64-vec-ref v i) 165))) (fx+ i 1) hi)))
+;; In-place i64 bitwise-XOR RAW/WAR at dc=7 (AVX2-only).
+(def raw-i64-7! ((v !i64-vec) (i i64) (hi i64)) -> !i64-vec
+  (if (fx>= i hi) v (raw-i64-7! (i64-vec-set v (fx+ i 7) (u64->i64 (u64-xor (i64-vec-ref v i) 165))) (fx+ i 1) hi)))
+;; In-place i64 bitwise-XOR RAW/WAR at dc=8 (AVX-512 + AVX2).
+(def raw-i64-8! ((v !i64-vec) (i i64) (hi i64)) -> !i64-vec
+  (if (fx>= i hi) v (raw-i64-8! (i64-vec-set v (fx+ i 8) (u64->i64 (u64-xor (i64-vec-ref v i) 165))) (fx+ i 1) hi)))
+
+;; Same-base store/store WAW overlap on f32 at dc=8 (AVX2-only).
+(def waw-f32-8! ((v !f32-vec) (src &f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v
+    (let* ((x (f32-vec-ref src i))
+           ((v1 !f32-vec) (f32-vec-set v i (f32-fma x 2.0 1.0)))
+           ((v2 !f32-vec) (f32-vec-set v1 (fx+ i 8) (f32-fma x -0.5 3.0))))
+      (waw-f32-8! v2 src (fx+ i 1) hi))))
+
+;; Same-base store/store WAW overlap on f32 at dc=16 (AVX-512 + AVX2).
+(def waw-f32-16! ((v !f32-vec) (src &f32-vec) (i i64) (hi i64)) -> !f32-vec
+  (if (fx>= i hi) v
+    (let* ((x (f32-vec-ref src i))
+           ((v1 !f32-vec) (f32-vec-set v i (f32-fma x 2.0 1.0)))
+           ((v2 !f32-vec) (f32-vec-set v1 (fx+ i 16) (f32-fma x -0.5 3.0))))
+      (waw-f32-16! v2 src (fx+ i 1) hi))))
+")
+
+;; Build fixture part 3: bit-exact hashers, trip-count/alias/IEEE-754 runners, and CLI entrypoint.
+(def- fixture-src-main () -> str
+  ";; Narrow an exact fixnum integer to i64.
+(def- u64->fx ((u int)) -> i64 (if (fixnump u) u 0))
+
+;; Mix IEEE-754 f64 bit pattern into running hash `h`.
+(def- fbits-mix ((h i64) (x f64)) -> i64
+  (let* ((b (f64->bits x))
+         (lo (u64->fx (mod b 1152921504606846976)))
+         (hi (u64->fx (/ b 1152921504606846976))))
+    (fxxor (fx+ (fx* h 1315423911) (fx+ 17 hi)) lo)))
+
+;; Mix an i64 sample into running hash `h`.
+(def- i64-mix ((h i64) (x i64)) -> i64 (fxxor (fx+ (fx* h 1315423911) 17) x))
+;; Hash elements `[i, n)` of an f32-vec by IEEE-754 bit pattern.
+(def- hash-f32 ((v &f32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-f32 v (fx+ i 1) n (fbits-mix h (f32-vec-ref v i)))))
+;; Hash elements `[i, n)` of an f64-vec by IEEE-754 bit pattern.
+(def- hash-f64 ((v &f64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-f64 v (fx+ i 1) n (fbits-mix h (f64-vec-ref v i)))))
+;; Hash elements `[i, n)` of an i32-vec.
+(def- hash-i32 ((v &i32-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-i32 v (fx+ i 1) n (i64-mix h (i32-vec-ref v i)))))
+;; Hash elements `[i, n)` of an i64-vec.
+(def- hash-i64 ((v &i64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (hash-i64 v (fx+ i 1) n (i64-mix h (i64-vec-ref v i)))))
+
+;; Sweep trip counts `ns` through slab4-mask, cond-clamp!, and any-gt.
+(def- run-ns ((ns (list i64)) (a &f32-vec) (b &f32-vec) (c &f32-vec) (mh i64) (fh i64)) -> (pair i64 i64)
+  (if (null ns) (cons mh fh)
+    (let ((n (car ns)))
+      (bind (m0 m1 m2 m3) (slab4-mask 0 n 0 a b c 0 0 0 0)
+        (let* (((d0 !f32-vec) (cond-clamp! 0 n a (fill-f32 (f32-vec-make 128 0.0) 0 128 9) 0.0))
+               (e0 (if (any-gt 0 n a 3.5) 1 0)) (e1 (if (any-gt 0 n a 99.0) 2 0))
+               (mh1 (i64-mix (i64-mix (i64-mix (i64-mix (i64-mix mh n) m0) m1) m2) (fx+ m3 (fx+ e0 e1))))
+               (fh1 (hash-f32 d0 0 n fh)))
+          (run-ns (cdr ns) a b c mh1 fh1))))))
+
+;; Sweep trip counts `ns` across all same-base alias distance loops (f32/i32/f64/i64/WAW).
+(def- run-alias ((ns (list i64)) (src &f32-vec) (hf32 i64) (hi32 i64) (hf64 i64) (hi64 i64) (hwaw i64)) -> str
+  (if (null ns)
+    (cat (str hf32) \",\" (str hi32) \",\" (str hf64) \",\" (str hi64) \",\" (str hwaw))
+    (let* ((n (car ns))
+           ((a8 !f32-vec) (raw-f32-8! (fill-f32 (f32-vec-make 64 0.0) 0 64 3) 0 n))
+           ((a9 !f32-vec) (raw-f32-9! (fill-f32 (f32-vec-make 64 0.0) 0 64 5) 0 n))
+           ((a15 !f32-vec) (raw-f32-15! (fill-f32 (f32-vec-make 64 0.0) 0 64 7) 0 n))
+           ((a16 !f32-vec) (raw-f32-16! (fill-f32 (f32-vec-make 64 0.0) 0 64 11) 0 n))
+           ((i8 !i32-vec) (raw-i32-8! (fill-i32 (i32-vec-make 64 0) 0 64 3) 0 n))
+           ((i9 !i32-vec) (raw-i32-9! (fill-i32 (i32-vec-make 64 0) 0 64 5) 0 n))
+           ((i15 !i32-vec) (raw-i32-15! (fill-i32 (i32-vec-make 64 0) 0 64 7) 0 n))
+           ((i16 !i32-vec) (raw-i32-16! (fill-i32 (i32-vec-make 64 0) 0 64 11) 0 n))
+           ((d4 !f64-vec) (raw-f64-4! (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 n))
+           ((d5 !f64-vec) (raw-f64-5! (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 n))
+           ((d7 !f64-vec) (raw-f64-7! (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 n))
+           ((d8 !f64-vec) (raw-f64-8! (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 n))
+           ((q4 !i64-vec) (raw-i64-4! (fill-i64 (i64-vec-make 64 0) 0 64 3) 0 n))
+           ((q5 !i64-vec) (raw-i64-5! (fill-i64 (i64-vec-make 64 0) 0 64 5) 0 n))
+           ((q7 !i64-vec) (raw-i64-7! (fill-i64 (i64-vec-make 64 0) 0 64 7) 0 n))
+           ((q8 !i64-vec) (raw-i64-8! (fill-i64 (i64-vec-make 64 0) 0 64 11) 0 n))
+           ((w8 !f32-vec) (waw-f32-8! (fill-f32 (f32-vec-make 64 0.0) 0 64 13) src 0 n))
+           ((w16 !f32-vec) (waw-f32-16! (fill-f32 (f32-vec-make 64 0.0) 0 64 17) src 0 n)))
+      (run-alias (cdr ns) src
+        (hash-f32 a16 0 64 (hash-f32 a15 0 64 (hash-f32 a9 0 64 (hash-f32 a8 0 64 hf32))))
+        (hash-i32 i16 0 64 (hash-i32 i15 0 64 (hash-i32 i9 0 64 (hash-i32 i8 0 64 hi32))))
+        (hash-f64 d8 0 64 (hash-f64 d7 0 64 (hash-f64 d5 0 64 (hash-f64 d4 0 64 hf64))))
+        (hash-i64 q8 0 64 (hash-i64 q7 0 64 (hash-i64 q5 0 64 (hash-i64 q4 0 64 hi64))))
+        (hash-f32 w16 0 64 (hash-f32 w8 0 64 hwaw))))))
+
+;; Exercise IEEE-754 +0.0/-0.0/NaN/+Inf/-Inf/subnormal bit patterns across slab4-mask, cond-clamp!, and f64-dag!.
+(def- run-ieee () -> str
+  (let* ((nan (f64/ 0.0 0.0)) (pinf (f64/ 1.0 0.0)) (ninf (f64/ -1.0 0.0))
+         ((a0 !f32-vec) (fill-f32 (f32-vec-make 40 0.0) 0 40 3))
+         (a1 (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set (f32-vec-set a0 0 0.0) 1 -0.0) 15 nan) 16 pinf) 24 ninf))
+         ((d0 !f32-vec) (cond-clamp! 0 40 a1 (fill-f32 (f32-vec-make 40 -0.0) 0 40 5) -0.5))
+         ((f0 !f64-vec) (fill-f64 (f64-vec-make 40 0.0) 0 40))
+         (f1 (f64-vec-set (f64-vec-set (f64-vec-set f0 7 nan) 16 -0.0) 23 0.0))
+         ((f2 !f64-vec) (f64-dag! 0 40 f1 (fill-f64 (f64-vec-make 40 0.0) 0 40))))
+    (bind (m0 m1 m2 m3) (slab4-mask 0 40 0 a1 a1 a1 0 0 0 0)
+      (cat (str m0) \",\" (str m1) \",\" (str m2) \",\" (str m3) \"|\"
+           (str (f64->bits (f32-vec-ref d0 0))) \",\" (str (f64->bits (f32-vec-ref d0 1))) \",\"
+           (str (f64->bits (f32-vec-ref d0 15))) \",\" (str (f64->bits (f32-vec-ref d0 16))) \",\"
+           (str (f64->bits (f32-vec-ref d0 24))) \",\" (str (hash-f32 d0 0 40 0)) \"|\"
+           (str (f64->bits (f64-vec-ref f2 7))) \",\" (str (f64->bits (f64-vec-ref f2 16))) \",\"
+           (str (f64->bits (f64-vec-ref f2 23))) \",\" (str (hash-f64 f2 0 40 0))))))
+
+;; Print individual masks for vector-eligible N=40/N=56 and scalar-fallback N=64 plus sweep/IEEE/alias digests.
+(def xa-cli-main () -> i64 !io
+  (let* ((a (fill-f32 (f32-vec-make 128 0.0) 0 128 1))
+         (b (fill-f32 (f32-vec-make 128 0.0) 0 128 7))
+         (c (fill-f32 (f32-vec-make 128 0.0) 0 128 19))
+         (ns '(0 1 7 8 9 15 16 17 23 24 31 32 40 48 55 56 64))
+         (nr (run-ns ns a b c 0 0))
+         ((d112 !f32-vec) (cond-clamp! 0 112 a (fill-f32 (f32-vec-make 128 0.0) 0 128 11) -0.5))
+         (f112 (hash-f32 d112 0 112 (cdr nr)))
+         (al (run-alias '(16 24 40) a 0 0 0 0 0))
+         (ie (run-ieee)))
+    (bind (v40-0 v40-1 v40-2 v40-3) (slab4-mask 0 40 0 a b c 0 0 0 0)
+      (bind (v56-0 v56-1 v56-2 v56-3) (slab4-mask 0 56 0 a b c 0 0 0 0)
+        (bind (k0 k1 k2 k3) (slab4-mask 0 64 0 a b c 0 0 0 0)
+          (print (cat (str v40-0) \",\" (str v40-1) \",\" (str v40-2) \",\" (str v40-3) \"/\"
+                      (str v56-0) \",\" (str v56-1) \",\" (str v56-2) \",\" (str v56-3) \"/\"
+                      (str k0) \",\" (str k1) \",\" (str k2) \",\" (str k3) \";\"
+                      (str (car nr)) \":\" (str f112) \";\" ie \";\" al)))))
+    0))
+")
+
+;; Join the three Wave-4R parity fixture parts into one complete standalone Alien source file.
+(def- fixture-src () -> str
+  (cat (fixture-src-ray) (fixture-src-alias) (fixture-src-main)))
+
+;; Run one native binary with optional env override prefix and return `(ok . trimmed-stdout)`.
+(def- run-env ((env-kv str) (bin str)) -> (pair bool str) (!io !exec)
+  (if (equal env-kv "") (run-cmd (list bin)) (run-cmd (list "env" env-kv bin))))
+
+;; True when environment variable `k` is set to a non-empty, non-`"0"` value.
+(def- env-flag-1-p ((k str)) -> bool !exec
+  (let ((v (env-or k ""))) (and (fx> (len v) 0) (not (equal v "0")))))
+
+;; Probe host CPU flags and active runtime dispatch (accounting for inherited `ALIEN_NO_*` overrides).
+(def- probe-host-dispatch () -> (pair bool bool) (!io !exec)
+  (let* ((r (run-cmd (list "cat" "/proc/cpuinfo")))
+         (cpu (if (car r) (cdr r) ""))
+         (hf (s/contains cpu "avx512f")) (hvl (s/contains cpu "avx512vl"))
+         (hdq (s/contains cpu "avx512dq")) (hbw (s/contains cpu "avx512bw"))
+         (ha2 (s/contains cpu "avx2")) (hfm (s/contains cpu "fma"))
+         (hb1 (s/contains cpu "bmi1")) (hb2 (s/contains cpu "bmi2"))
+         (no512 (env-flag-1-p "ALIEN_NO_AVX512"))
+         (nobmi (env-flag-1-p "ALIEN_NO_BMI2"))
+         (noavx (env-flag-1-p "ALIEN_NO_AVX2"))
+         (nofma (env-flag-1-p "ALIEN_FORCE_NO_FMA3"))
+         (live-a2 (and ha2 hfm (not noavx) (not nofma)))
+         (live-512 (and live-a2 hf hvl hdq hbw (not no512)))
+         (live-bmi (and hb1 hb2 (not nobmi)))
+         (b01 (lambda ((x bool)) -> str (if x "1" "0"))))
+    (print (cat "[INFO] host CPU flags: avx512f=" (b01 hf) " avx512vl=" (b01 hvl)
+                " avx512dq=" (b01 hdq) " avx512bw=" (b01 hbw)
+                " avx2=" (b01 ha2) " fma=" (b01 hfm) " bmi2=" (b01 hb2)))
+    (print (cat "[INFO] active runtime dispatch: avx512=" (b01 live-512) " avx2=" (b01 live-a2)
+                " bmi2=" (b01 live-bmi) " (env: ALIEN_NO_AVX512=" (b01 no512)
+                " ALIEN_NO_BMI2=" (b01 nobmi) " ALIEN_NO_AVX2=" (b01 noavx) ")"))
+    (if (not live-512)
+      (print "[SKIP-NOTE] live AVX-512 dispatch unavailable (host capability or env override); -O2 falls back")
+      nil)
+    (if (not live-bmi)
+      (print "[SKIP-NOTE] live BMI2 dispatch unavailable (host capability or env override); shlx arm inactive")
+      nil)
+    (cons live-512 live-bmi)))
+
+;; Extract the disassembly slice of function `fnm` (or its `ptw-wrap` twin `fnm.lambda*`) from `objdump -d`.
+(def- fn-disasm ((txt str) (fnm str)) -> str
+  (let* ((p0 (string-find txt (cat "<" fnm ".lambda") 0))
+         (p (if (fx>= p0 0) p0 (string-find txt (cat "<" fnm ">:") 0))))
+    (if (fx< p 0) ""
+      (let ((e (string-find txt "\n\n" p)))
+        (if (fx> e p) (sub txt p e) (sub txt p (len txt)))))))
+
+;; Find first `vmovup` instruction at or after `pos` whose line contains register token `reg-tok`, or -1.
+(def- find-reg-vmovup ((txt str) (reg-tok str) (pos i64)) -> i64
+  (let ((p (string-find txt "vmovup" pos)))
+    (if (fx< p 0) -1
+      (let* ((nl (string-find txt "\n" p))
+             (e (if (fx>= nl 0) nl (len txt)))
+             (ln (sub txt p e)))
+        (if (s/contains ln reg-tok) p (find-reg-vmovup txt reg-tok (fx+ p 6)))))))
+
+;; Advance past lowercase/uppercase ASCII hex digits in `s` starting at `p`.
+(def- parse-hex-end ((s str) (p i64) (n i64)) -> i64
+  (if (fx>= p n) p
+    (let ((b (byte s p)))
+      (if (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)) (and (fx>= b 65) (fx<= b 70)))
+        (parse-hex-end s (fx+ p 1) n) p))))
+
+;; Scan hex jump target starting after a branch mnemonic, stripping optional `0x`.
+(def- parse-jmp-hex ((s str) (p i64) (n i64)) -> str
+  (cond
+    ((fx>= p n) "")
+    ((or (fx= (byte s p) 32) (fx= (byte s p) 9)) (parse-jmp-hex s (fx+ p 1) n))
+    ((and (fx< (fx+ p 1) n) (fx= (byte s p) 48) (fx= (byte s (fx+ p 1)) 120))
+     (parse-jmp-hex s (fx+ p 2) n))
+    (t (sub s p (parse-hex-end s p n)))))
+
+;; True when every char before `p` back to the preceding newline (or 0) is space/tab.
+(def- line-ws-ok-p ((s str) (p i64)) -> bool
+  (if (fx<= p 0) t
+    (let ((b (byte s (fx- p 1))))
+      (cond ((fx= b 10) t) ((or (fx= b 32) (fx= b 9)) (line-ws-ok-p s (fx- p 1))) (t nil)))))
+
+;; Find instruction address line `<ws><hex>:` inside `txt[pos..lim]`, returning its offset or -1.
+(def- find-addr-line ((txt str) (hex str) (pos i64) (lim i64)) -> i64
+  (let ((p (string-find txt (cat hex ":") pos)))
+    (cond
+      ((or (fx< p 0) (fx> p lim)) -1)
+      ((line-ws-ok-p txt p) p)
+      (t (find-addr-line txt hex (fx+ p 1) lim)))))
+
+;; Return token length (`4` for `\tjle`/`\tjne`, `3` for `\tjb`/`\tjl`) when `txt[p..]` is a latch branch, else 0.
+(def- match-jcc-len ((txt str) (p i64) (lim i64)) -> i64
+  (let ((b0 (if (and (fx>= p 0) (fx< p lim)) (byte txt p) 0)))
+    (cond
+      ((not (or (fx= b0 9) (fx= b0 32))) 0)
+      ((and (fx< (fx+ p 4) lim)
+            (or (fx= (byte txt (fx+ p 4)) 32) (fx= (byte txt (fx+ p 4)) 9))
+            (let ((tk (sub txt (fx+ p 1) (fx+ p 4)))) (or (equal tk "jle") (equal tk "jne"))))
+       4)
+      ((and (fx< (fx+ p 3) lim)
+            (or (fx= (byte txt (fx+ p 3)) 32) (fx= (byte txt (fx+ p 3)) 9))
+            (let ((tk (sub txt (fx+ p 1) (fx+ p 3)))) (or (equal tk "jb") (equal tk "jl"))))
+       3)
+      (t 0))))
+
+;; Scan `txt[pos..lim)` for first `jle`/`jb`/`jl`/`jne` whose hex target resolves at or before `pvm` (true back-edge).
+(def- find-backedge-latch ((txt str) (pvm i64) (pos i64) (lim i64)) -> str
+  (let ((j (string-find txt "j" pos)))
+    (if (or (fx< j 1) (fx>= j lim)) ""
+      (let ((jl (match-jcc-len txt (fx- j 1) lim)))
+        (if (fx> jl 0)
+          (let* ((hex (parse-jmp-hex txt (fx+ (fx- j 1) jl) lim))
+                 (p0 (if (fx> (len hex) 0) (find-addr-line txt hex 0 pvm) -1)))
+            (if (and (fx>= p0 0) (fx<= p0 pvm))
+              (sub txt p0 (fx+ (fx- j 1) jl))
+              (find-backedge-latch txt pvm (fx+ j 1) lim)))
+          (find-backedge-latch txt pvm (fx+ j 1) lim))))))
+
+;; Extract vector loop arm slice bound strictly by its back-edge target address (`<= vmovup`) through its latch branch.
+(def- arm-body-slice ((txt str) (reg-tok str)) -> str
+  (let ((pvm (find-reg-vmovup txt reg-tok 0)))
+    (if (fx< pvm 0) ""
+      (let* ((vz (string-find txt "vzeroupper" pvm))
+             (lim (if (fx> vz pvm) vz (len txt))))
+        (find-backedge-latch txt pvm pvm lim)))))
+
+;; Verify one same-base alias boundary pair (`lo-fn` YMM-only vs `hi-fn` ZMM+YMM) in disassembly `dis`.
+(def- check-alias-pair ((dis str) (lo-fn str) (hi-fn str)) -> i64 !io
+  (let* ((dlo (fn-disasm dis lo-fn)) (dhi (fn-disasm dis hi-fn))
+         (loz (count-of dlo "%zmm" 0 0)) (loy (count-of dlo "%ymm" 0 0))
+         (hiz (count-of dhi "%zmm" 0 0)))
+    (ck (and (fx= loz 0) (fx>= loy 4) (fx>= hiz 4))
+        (cat "x86-64 -O2 " lo-fn " stays YMM-only while " hi-fn " emits ZMM")
+        (cat "lo_zmm=" (str loz) " lo_ymm=" (str loy) " hi_zmm=" (str hiz)))))
+
+;; Verify x86-64 `-O2 -g` disassembly for back-edge-bound ZMM & YMM `shlx`, `kmovq`, dead `k1->zmm->k1` elision,
+;; and same-base alias distance boundaries (`f32`, `i32` XOR, `f64`, `i64` XOR, and store/store WAW).
+(def- check-x64-disasm ((alien str) (src str) (wd str)) -> i64 (!io !exec)
+  (let* ((bin (join-path wd "w4r_g"))
+         (cb (run-cmd (list alien "-O2" "-g" "--lib-dir" "lib" "--file" src "--bin" bin)))
+         (od (if (car cb) (run-cmd (list "objdump" "-d" bin)) (cons nil "build fail")))
+         (dis (if (car od) (cdr od) ""))
+         (txt (fn-disasm dis "slab4-mask"))
+         (zb (arm-body-slice txt "%zmm")) (yb (arm-body-slice txt "%ymm"))
+         (nz (count-of zb "%zmm" 0 0)) (ny (count-of yb "%ymm" 0 0))
+         (nzk (count-of zb "kmovq" 0 0)) (nzs (count-of zb "shlx" 0 0))
+         (nym (count-of yb "vmovmskps" 0 0)) (nys (count-of yb "shlx" 0 0))
+         (nk (count-of txt "kmovq" 0 0))
+         (nm2d (count-of txt "vpmovm2d" 0 0)) (nd2m (count-of txt "vpmovd2m" 0 0)))
+    (fx+ (ck (and (car cb) (car od) (fx>= nz 20) (fx>= nzk 4) (fx>= nzs 4))
+             "x86-64 -O2 slab4-mask ZMM arm (back-edge bound) emits %zmm + kmovq + BMI2 shlx"
+             (cat "zmm=" (str nz) " kmovq=" (str nzk) " zmm_shlx=" (str nzs)))
+         (fx+ (ck (and (fx>= ny 20) (fx>= nym 4) (fx>= nys 4))
+                  "x86-64 -O2 slab4-mask YMM arm (back-edge bound) emits %ymm + vmovmskps + BMI2 shlx"
+                  (cat "ymm=" (str ny) " vmovmskps=" (str nym) " ymm_shlx=" (str nys)))
+              (fx+ (ck (and (fx>= nk 4) (fx<= (fx* nm2d 2) nk) (fx<= (fx* nd2m 2) nk))
+                       "x86-64 -O2 slab4-mask elides dead k1->zmm->k1 round-trips"
+                       (cat "kmovq=" (str nk) " vpmovm2d=" (str nm2d) " vpmovd2m=" (str nd2m)))
+                   (fx+ (check-alias-pair dis "raw-f32-8!" "raw-f32-16!")
+                        (fx+ (check-alias-pair dis "raw-f32-15!" "raw-f32-16!")
+                             (fx+ (check-alias-pair dis "raw-i32-15!" "raw-i32-16!")
+                                  (fx+ (check-alias-pair dis "raw-f64-7!" "raw-f64-8!")
+                                       (fx+ (check-alias-pair dis "raw-i64-7!" "raw-i64-8!")
+                                            (check-alias-pair dis "waw-f32-8!" "waw-f32-16!")))))))))))
+
+;; Verify x86-64 parity across `-O1`, `-O2` (live / no-AVX512 / no-BMI2 / scalar), `-Os`, and `-O2 GC64K` plus `alien-ir-verify`.
+(def- check-x64-parity ((alien str) (irv str) (src str) (wd str)) -> (pair i64 str) (!io !exec)
+  (let* ((disp (probe-host-dispatch))
+         (o2-lbl (if (car disp) "x86-64 -O2 (live AVX-512) == -O1" "x86-64 -O2 (fallback tier) == -O1"))
+         (b1 (join-path wd "x64_o1")) (b2 (join-path wd "x64_o2")) (bs (join-path wd "x64_os"))
+         (c1 (run-cmd (list alien "-O1" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b1)))
+         (c2 (run-cmd (list alien "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" b2)))
+         (cs (run-cmd (list alien "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bs)))
+         (r1 (if (car c1) (run-env "" b1) (cons nil "")))
+         (ref (cdr r1))
+         (r2 (if (car c2) (run-env "" b2) (cons nil "")))
+         (r2-no512 (if (car c2) (run-env "ALIEN_NO_AVX512=1" b2) (cons nil "")))
+         (r2-nobmi (if (car c2) (run-env "ALIEN_NO_BMI2=1" b2) (cons nil "")))
+         (r2-noavx (if (car c2) (run-env "ALIEN_NO_AVX2=1" b2) (cons nil "")))
+         (r2-gc (if (car c2) (run-cmd (list b2 "--gc-size" "65536")) (cons nil "")))
+         (rs (if (car cs) (run-env "" bs) (cons nil "")))
+         (iv (run-cmd (list irv "--arch" "x86-64" "--file" src)))
+         (f0 (fx+ (ck (and (car c1) (car r1) (fx> (len ref) 0)) "x86-64 -O1 --verify-ir" (cdr c1))
+                  (fx+ (ck (and (car c2) (car r2) (equal (cdr r2) ref)) o2-lbl (cat "got=" (cdr r2) " ref=" ref))
+                       (fx+ (ck (and (car r2-no512) (equal (cdr r2-no512) ref)) "x86-64 -O2 ALIEN_NO_AVX512=1 == -O1" (cdr r2-no512))
+                            (fx+ (ck (and (car r2-nobmi) (equal (cdr r2-nobmi) ref)) "x86-64 -O2 ALIEN_NO_BMI2=1 == -O1" (cdr r2-nobmi))
+                                 (fx+ (ck (and (car r2-noavx) (equal (cdr r2-noavx) ref)) "x86-64 -O2 ALIEN_NO_AVX2=1 == -O1" (cdr r2-noavx))
+                                      (fx+ (ck (and (car r2-gc) (equal (cdr r2-gc) ref)) "x86-64 -O2 GC64K == -O1" (cdr r2-gc))
+                                           (fx+ (ck (and (car cs) (car rs) (equal (cdr rs) ref)) "x86-64 -Os == -O1" (cdr rs))
+                                                (ck (car iv) "alien-ir-verify x86-64" (cdr iv)))))))))))
+    (cons f0 ref)))
+
+;; Verify AArch64 and Wasm32 multi-target builds, `alien-ir-verify`, and live Wasm32 `-O1/-O2/-Os` Node parity against `ref`.
+(def- check-cross-targets ((alien str) (irv str) (src str) (wd str) (ref str)) -> i64 (!io !fs !exec)
+  (let* ((a1 (run-cmd (list alien "-O1" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" (join-path wd "a64_o1"))))
+         (a2 (run-cmd (list alien "-O2" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" (join-path wd "a64_o2"))))
+         (as (run-cmd (list alien "-Os" "--verify-ir" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" src "--bin" (join-path wd "a64_os"))))
+         (iva (run-cmd (list irv "--arch" "aarch64" "--file" src)))
+         (w1p (join-path wd "w32_o1.wasm")) (w2p (join-path wd "w32_o2.wasm")) (wsp (join-path wd "w32_os.wasm"))
+         (runner (join-path wd "run_wasi.mjs")) (_rw (write-file runner (wasi-buffered-runner-js)))
+         (w1 (run-cmd (list alien "-O1" "--verify-ir" "--target" "wasm32-wasi" "--lib-dir" "lib" "--file" src "--out-obj" w1p)))
+         (w2 (run-cmd (list alien "-O2" "--verify-ir" "--target" "wasm32-wasi" "--lib-dir" "lib" "--file" src "--out-obj" w2p)))
+         (ws (run-cmd (list alien "-Os" "--verify-ir" "--target" "wasm32-wasi" "--lib-dir" "lib" "--file" src "--out-obj" wsp)))
+         (js0 (sh/which "node")) (js (if (stringp js0) js0 ""))
+         (f-build (fx+ (ck (and (car a1) (car a2) (car as)) "AArch64 -O1/-O2/-Os --verify-ir" (cdr a2))
+                       (fx+ (ck (car iva) "alien-ir-verify aarch64" (cdr iva))
+                            (ck (and (car w1) (car w2) (car ws)) "Wasm32 -O1/-O2/-Os --verify-ir" (cdr w2))))))
+    (if (equal js "")
+      (progn (print "[SKIP] wasm32 live parity (node not found)") f-build)
+      (let ((wr1 (if (car w1) (run-cmd (list js runner w1p)) (cons nil "wasm -O1 build fail")))
+            (wr2 (if (car w2) (run-cmd (list js runner w2p)) (cons nil "wasm -O2 build fail")))
+            (wrs (if (car ws) (run-cmd (list js runner wsp)) (cons nil "wasm -Os build fail"))))
+        (fx+ f-build
+             (fx+ (ck (and (car wr1) (equal (cdr wr1) ref)) "Wasm32 -O1 Node == x86-64 -O1" (cdr wr1))
+                  (fx+ (ck (and (car wr2) (equal (cdr wr2) ref)) "Wasm32 -O2 Node == x86-64 -O1" (cdr wr2))
+                       (ck (and (car wrs) (equal (cdr wrs) ref)) "Wasm32 -Os Node == x86-64 -O1" (cdr wrs)))))))))
+
+;; Entry point: run Wave-4R x86-64 disassembly, multi-tier parity, and cross-target checks in an isolated temp dir.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (irv (env-or "IRV" "./build/alien-ir-verify")))
+    (sh/with-temp-dir "w4r-avx512-"
+      (lambda (wd)
+        (let* ((src (join-path wd "w4r_fixture.aln"))
+               (_w (write-file src (fixture-src)))
+               (px (check-x64-parity alien irv src wd))
+               (fd (check-x64-disasm alien src wd))
+               (fc (check-cross-targets alien irv src wd (cdr px)))
+               (tot (fx+ (car px) (fx+ fd fc))))
+          (print (cat "w4r_lvf_avx512_parity_test: out=" (cdr px) " fails=" (str tot)))
+          (if (fx= tot 0) 0 1))))))
