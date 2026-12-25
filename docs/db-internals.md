@@ -30,7 +30,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Cluster (11 ACR modules):** `acr_raft_tcp`, `acr_mtls`, `acr_dist_alnr_node`, `acr_dist_alnr_side`, `acr_dist_alnr`, `acr_dist_aql_push`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, `acr_dist_stream`, `acr_alnr_client`, `vector_acr`
   - **Use it for:** Multimodal search, JSONB, graph, branching, SQL export, online vacuum, encrypted backups, agent memory, single/multi-shard HTAP, full-featured Wasm, and multi-process `ALNR` clusters with distributed AQL, joins, and change streams
 - **Import-graph gate:** `tests/db/w12_lite_import_gate_test.aln` computes each core module's transitive closure and fails on any disallowed import (currently **27/27** core modules with `0` violations, modeled in Lean section 33), and builds/runs both lite profiles on Node, Bun, and C11 (`[SKIP]` when absent).
-- **Measured profile footprints** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), via `bench/db/bench_lite_sizes_w12.aln`):
+- **Measured profile footprints** (`gzip -9 -n`, [`results_lite_sizes_w12.json`](../bench/db/results/results_lite_sizes_w12.json), via `bench/db/bench_lite_sizes_w12.aln`):
   - **`wasm32` (`--wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,387 B` gzip / `84,732 B` raw, `16`-page `1.0 MiB` startup), **60.38%** smaller than `embed_wasm` (`82.3 KiB` gz / `219,118 B` raw) and **10.08x** smaller than `sql.js` (`328.5 KiB`).
   - **Standalone ELF:** `aql` core **319.2 KiB** vs `aql_multi` `588.3 KiB` on x86-64 (**45.74%** smaller) and **253.1 KiB** vs `459.4 KiB` on AArch64 Linux (**44.90%** smaller).
   - **C-ABI objects:** `embed_lite_c` **177.5 KiB** on arm64 Darwin, **181.5 KiB** on AArch64 Linux, and **193.1 KiB** on x86-64 (comparable to `embed_wasm` on native targets where the shared store and runtime dominate).
@@ -305,7 +305,7 @@ Every number above comes from `bench/db/results_*.json`; jump to a full breakdow
   sync). Single-txn `aliendb_t2_sync` is **5,847.19 ms** on shared btrfs (where 2,000 individual `fdatasync`
   calls dominate ~99% of wall time at ~2.4-2.9 ms/call), while dedicated `db.wal_fast` `FastSync` beats
   LevelDB `sync=true` (**5,242.6** vs `5,729.8 ms`, **1.09x**,
-  [`results_wal_w11.json`](../bench/db/results_wal_w11.json)).
+  [`results_wal_w11.json`](../bench/db/results/results_wal_w11.json)).
 
 <details>
 <summary>Full Linux x86-64 7-database benchmark breakdown (3-run median, ms)</summary>
@@ -511,7 +511,7 @@ AlienGraph rows use the native `db.graph` API (`db.graph_sql` renders AlienGraph
 
 ### Larger-than-RAM Pager & Online Vacuum vs RocksDB, LMDB & SQLite3
 
-Measured with `bench/db/bench_10m_pager.aln` vs `bench/db/bench_10m_oss.cpp` and `bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp` ([`results_pager_w11.json`](../bench/db/results_pager_w11.json), ms) on a shared 192-vCPU x86-64 VM (load average `39.9` to `71.2`).
+Measured with `bench/db/bench_10m_pager.aln` vs `bench/db/bench_10m_oss.cpp` and `bench/db/bench_pager_alndb.aln` vs `bench/db/bench_pager_oss.cpp` ([`results_pager_w11.json`](../bench/db/results/results_pager_w11.json), ms) on a shared 192-vCPU x86-64 VM (load average `39.9` to `71.2`).
 
 Every 10M Alien run verifies all four read checksums against closed forms and re-checks 1,000 reopened rows, and OSS checksums match identically. RocksDB runs with `sync=false` WAL writes, LMDB runs with `MDB_NOSYNC | MDB_NOMETASYNC`, and checkpoints (`Flush` / `mdb_env_sync(force)`) are timed separately:
 
@@ -532,7 +532,7 @@ Every 10M Alien run verifies all four read checksums against closed forms and re
 <details>
 <summary>Full 10M-row and 1M-row pager benchmark breakdown (ms)</summary>
 
-**10M rows, 16 MiB pool, interleaved sweep (median of 5, [`results_pager_w11.json`](../bench/db/results_pager_w11.json)):**
+**10M rows, 16 MiB pool, interleaved sweep (median of 5, [`results_pager_w11.json`](../bench/db/results/results_pager_w11.json)):**
 
 - **AlienDB inline mmap, no-WAL bulk ingest**
   - **Load:** **2,791.6**
@@ -575,7 +575,7 @@ Every 10M Alien run verifies all four read checksums against closed forms and re
   - **Scan 10k x 100:** 226.0
   - **VmHWM:** **47 MiB**
 
-**1M scattered keys, 16 MiB pool (median of 5 interleaved rounds, [`results_pager_w11.json`](../bench/db/results_pager_w11.json)):**
+**1M scattered keys, 16 MiB pool (median of 5 interleaved rounds, [`results_pager_w11.json`](../bench/db/results/results_pager_w11.json)):**
 
 - **AlienDB write-buffered single-row (`pager-open-wb`)**
   - **Load 1M:** **1,062.4**
@@ -645,7 +645,7 @@ Measured with `bench/db/bench_jsonb_expr.aln` vs `bench/db/bench_jsonb_expr_sqli
 
 ### `ALNR` v1 RPC vs PostgreSQL 17.2 (TPCB, 1-RTT & 6-RTT)
 
-Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` ([`results_alnr_vs_pg17.json`](../bench/db/results_alnr_vs_pg17.json)):
+Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` ([`results_alnr_vs_pg17.json`](../bench/db/results/results_alnr_vs_pg17.json)):
 - **Workload & verification:** pgbench-style transaction (account, teller, branch updates + history insert) over loopback TCP on `100,000` accounts (`1,000` txns/client, x86-64, `btrfs`, 4 `ALNR` workers), verifying row counts and balance sums after every trial in rotating arm order.
 - **Three arms & durability modes:** AlienDB `ALNR` v1 (1-RTT binary RPC), PostgreSQL 17.2 1-RTT PL/pgSQL, and PostgreSQL 17.2 6-RTT `pgbench` SQL. `fsync` compares `fdatasync` per group vs `synchronous_commit=on`; `async` compares OS append + periodic `fdatasync` vs `synchronous_commit=off` (median TPS of 3 trials, 72 verified trials + 12 extra-arm trials).
 
@@ -719,7 +719,7 @@ Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` 
 
 ### Edge WebAssembly (`wasm32`) vs `sql.js` & `ADBW` v3 Wasm WAL
 
-Measured with `bench/db/bench_wasm_vs_sqljs.mjs` ([`results_edge_w10.json`](../bench/db/results_edge_w10.json)) and `bench/db/bench_wasm_wal_vs_sqljs.mjs` ([`results_wasm_wal_w14.json`](../bench/db/results_wasm_wal_w14.json)) against `sql.js` 1.17.0 on Node 24.19.0 and Bun 1.3.11 (nine samples per arm, four-core affinity, checksums verified outside the timer).
+Measured with `bench/db/bench_wasm_vs_sqljs.mjs` ([`results_edge_w10.json`](../bench/db/results/results_edge_w10.json)) and `bench/db/bench_wasm_wal_vs_sqljs.mjs` ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)) against `sql.js` 1.17.0 on Node 24.19.0 and Bun 1.3.11 (nine samples per arm, four-core affinity, checksums verified outside the timer).
 
 **Query & ingest sweep (`16 MiB` Wasm nursery, `alien_gc_size_bytes = 16777216`):**
 - **Packed 10k build:** lite **9.40 ms** (`13.40 ms` full) vs `sql.js` `11.41 ms` on Node (**1.21x** lite); lite **8.54 ms** (`10.48 ms` full) vs `13.75 ms` on Bun (**1.61x** lite / **1.31x** full).
@@ -894,7 +894,7 @@ The AArch64 column runs under user-mode emulation (showing portability rather th
 
 ### Lite Profile Binary Sizes
 
-Measured with `bench/db/bench_lite_sizes_w12.aln` ([`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json), deterministic `gzip -9 -n`):
+Measured with `bench/db/bench_lite_sizes_w12.aln` ([`results_lite_sizes_w12.json`](../bench/db/results/results_lite_sizes_w12.json), deterministic `gzip -9 -n`):
 
 - **`wasm32` (`--caps none --strict-types -O2 --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16`):** `embed_lite_wasm` **32.6 KiB** (`33,387 B` gzip / `84,732 B` raw, `16`-page `1.0 MiB` startup), **60.38%** smaller than `embed_wasm` (`82.3 KiB` gz / `219,118 B` raw) and **10.08x** smaller than `sql.js` (`328.5 KiB`).
 - **C-ABI objects (`--strict-types -O2 --lib`):** `embed_lite_c` **177.5 KiB** arm64 Darwin, **181.5 KiB** AArch64 Linux, and **193.1 KiB** x86-64 Linux (comparable to `embed_wasm` on native targets where the store and runtime dominate).
@@ -906,8 +906,8 @@ For dense integer workloads, call `wal-fast-create` or `wal-fast-open`, claim `w
 
 Creation stages the synced header under `fast.adbw.tmp` before atomic rename, checkpoints return a fresh generation, and `wal-fast-close` / `wal-fast-abort` release the lock.
 
-- **[WAL benchmark](../bench/db/results_wal_w11.json):** 5 interleaved samples of 2,000 updates over 2,000 prefilled keys, verifying every fast KV and LevelDB value after reopen. Profile the relational path with `bench/db/bench_wal_w11.aln --profile-json --run profile-relational`.
-- **[JSONB GIN benchmark](../bench/db/results_jsonb_w12.json):** 5 samples of 10,000 prepared JSONB probes over 10,000 documents vs SQLite 3.54.1 (expression index + `json_tree`, with a predicate-specific covering index reported separately), checking exact IDs including the array correlation decoy.
+- **[WAL benchmark](../bench/db/results/results_wal_w11.json):** 5 interleaved samples of 2,000 updates over 2,000 prefilled keys, verifying every fast KV and LevelDB value after reopen. Profile the relational path with `bench/db/bench_wal_w11.aln --profile-json --run profile-relational`.
+- **[JSONB GIN benchmark](../bench/db/results/results_jsonb_w12.json):** 5 samples of 10,000 prepared JSONB probes over 10,000 documents vs SQLite 3.54.1 (expression index + `json_tree`, with a predicate-specific covering index reported separately), checking exact IDs including the array correlation decoy.
 
 **Headline results:**
 - **`wal_fast` `FastUnbuffered` (`SIGKILL`-safe):** **1.847 ms** vs LevelDB 1.23 `sync=false` `2.612 ms` (**1.41x**).
@@ -921,7 +921,7 @@ Creation stages the synced header under `fast.adbw.tmp` before atomic rename, ch
 <details>
 <summary>Full WAL and JSONB GIN benchmark breakdown (median of 5)</summary>
 
-**2,000 commits, ms ([`results_wal_w11.json`](../bench/db/results_wal_w11.json)):**
+**2,000 commits, ms ([`results_wal_w11.json`](../bench/db/results/results_wal_w11.json)):**
 
 - **`wal_fast` `FastUnbuffered` (`SIGKILL`)**
   - **AlienDB:** **1.847**
@@ -945,7 +945,7 @@ Creation stages the synced header under `fast.adbw.tmp` before atomic rename, ch
   - **AlienDB:** 3.435
   - **LevelDB 1.23:** **2.561** (`sync=false`)
 
-**10,000 probes over 10,000 documents, ns per probe ([`results_jsonb_w12.json`](../bench/db/results_jsonb_w12.json)):**
+**10,000 probes over 10,000 documents, ns per probe ([`results_jsonb_w12.json`](../bench/db/results/results_jsonb_w12.json)):**
 
 - **Nested `@>`**
   - **AlienDB `jsonb_gin`:** **595**
@@ -961,7 +961,7 @@ Creation stages the synced header under `fast.adbw.tmp` before atomic rename, ch
 
 ### Multi-Process Distributed `ALNR` Scaling & Keep-Alive mTLS Pool
 
-Measured with `bench/db/bench_dist_alnr_scale.aln` ([`results_dist_alnr_w11.json`](../bench/db/results_dist_alnr_w11.json), median of 5 runs) and the mTLS pool benchmark ([`results_mtls_pool_w12.json`](../bench/db/results_mtls_pool_w12.json), median of 3 runs) on a 192-CPU Linux host.
+Measured with `bench/db/bench_dist_alnr_scale.aln` ([`results_dist_alnr_w11.json`](../bench/db/results/results_dist_alnr_w11.json), median of 5 runs) and the mTLS pool benchmark ([`results_mtls_pool_w12.json`](../bench/db/results_mtls_pool_w12.json), median of 3 runs) on a 192-CPU Linux host.
 
 Each distributed run drives 16 point clients x 500 ops (50% `PUT`, 50% `GET`), 16 transfer clients x 80 cross-shard 2PC transfers over 256 accounts, and 8 search clients x 16 RRF hybrid top-10 queries over 400 documents.
 
@@ -1051,7 +1051,7 @@ Pipelined (8 clients x 16 transfers per exchange): keep-alive mTLS **15,534.3** 
 
 ### Distributed AQL Pushdown, Joins, Secondary Indexes & Change Streams
 
-Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](../bench/db/results_dist_aql_w13.json), 40,000 KV rows and 4,000 documents, 4 concurrent sessions, median of 3, every result matched against the single-node oracle):
+Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](../bench/db/results/results_dist_aql_w13.json), 40,000 KV rows and 4,000 documents, 4 concurrent sessions, median of 3, every result matched against the single-node oracle):
 
 - **Distributed AQL pushdown on 8 shards (vs 1 shard):**
   - **Filtered scan:** **779.9 q/s** (**10.93x**, p50 `4.6 ms`, p99 `9.0 ms`).
@@ -1131,13 +1131,13 @@ Measured with `bench/db/bench_dist_aql_w13.aln` ([`results_dist_aql_w13.json`](.
 
 Both result files report measurements from [commit `03e147d8`](https://github.com/alienlang/alien/commit/03e147d884) (December 11, 2026), not the latest code. Where a baseline is shown, it is an alternative path on the same engine, not another database or an earlier release.
 
-- **Cost-based optimizer** ([benchmark](../bench/db/bench_opt_stream_branch.aln), [recorded timings](../bench/db/results_opt_stream_w11.json)):
+- **Cost-based optimizer** ([benchmark](../bench/db/bench_opt_stream_branch.aln), [recorded timings](../bench/db/results/results_opt_stream_w11.json)):
   - A prepared primary-key lookup took **104.3 ns** per query. Scanning 100,000 rows and applying the same filter took **35.72 ms**.
   - The optimized three-way join took **47.11 us** per query. A deliberately poor join order that builds a large intermediate result took **27.43 ms**.
 - **Copy-on-write forks:** `branch-fork` shares the root rather than copying rows. The benchmark checks root identity on every fork. The timings are averages over 100,000 forks, not a scaling curve.
   - 100 rows: **82.04 ns** per fork.
   - 100,000 rows: **8.26 ns** per fork.
-- **Agent memory** ([benchmark](../bench/db/bench_aimem_htap.aln), [recorded run](../bench/db/results_aimem_htap_w12.json), 20,000 rows, eight dimensions, 128 queries, candidate pool of 128):
+- **Agent memory** ([benchmark](../bench/db/bench_aimem_htap.aln), [recorded run](../bench/db/results/results_aimem_htap_w12.json), 20,000 rows, eight dimensions, 128 queries, candidate pool of 128):
   - Recall@10: **100%**.
   - Throughput: **2,754 queries/s**.
   - Median latency: **360 us**.
@@ -1158,7 +1158,7 @@ Both result files report measurements from [commit `03e147d8`](https://github.co
 
 ### Live Zero-ETL HTAP (`DwDeltaTable`, Multi-Shard CDC) & Encrypted Backups
 
-Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w13.json`](../bench/db/results_htap_dw_delta_w13.json), 100k base rows with `id:i64`, `region:DwStrDict`, `category:DwStrDict`, `amount:i64`, median of 5, checksum-verified against rebuilt tables):
+Measured with `bench/db/bench_htap_dw_delta_w13.aln` ([`results_htap_dw_delta_w13.json`](../bench/db/results/results_htap_dw_delta_w13.json), 100k base rows with `id:i64`, `region:DwStrDict`, `category:DwStrDict`, `amount:i64`, median of 5, checksum-verified against rebuilt tables):
 
 - **Single-shard `dw_htap_delta` (100k rows, end-to-end apply + query):**
   - **100 mutations:** **1.46 ms** (`331 us` apply, `1.11 ms` query) vs `295.4 ms` stock AlienDW rebuild (**202.8x**) and `124.6 ms` dictionary rebuild (**85.5x**).

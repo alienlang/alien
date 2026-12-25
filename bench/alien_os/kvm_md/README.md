@@ -5,7 +5,7 @@ This benchmark boots a small two-vCPU microkernel under Linux KVM and measures r
 ```sh
 export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
-KMD_REQUIRE_KVM=1 taskset -c 28-29 ./build/alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln \
+KMD_REQUIRE_KVM=1 taskset -c 28-29 ./build/alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln \
   "$WORK" 9 200000 28 29 "$WORK/results.json"
 # Optional: benchmark only single-vCPU workloads (reusing $WORK/kvm_md_bench, $WORK/aos.elf and
 # $WORK/offsets.txt built by the first command), with no peer or Linux arms.

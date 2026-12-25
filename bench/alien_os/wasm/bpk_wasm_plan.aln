@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_plan.aln -- Job for bpk_bench_wasm.mjs and the exact check of what it returns.
+;;; bench/alien_os/wasm/bpk_wasm_plan.aln -- Job for bpk_bench_wasm.mjs and the exact check of what it returns.
 ;;; Pure (--caps none). The job measures the module, makes the guard calls, times the Wasm operations interleaved and
 ;;; then times node:crypto on the same kind of work. The bridge returns 64-bit words in job order, so sizes and
 ;;; positions follow from the plan alone.

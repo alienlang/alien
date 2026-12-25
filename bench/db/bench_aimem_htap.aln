@@ -194,6 +194,6 @@
 (def main () -> i64 (!fs !io)
   (let* ((memory (bench-memory)) (htap (bench-htap))
          (json (cat "{\"ai_memory\":" memory ",\"dw_live_bridge\":" htap "}\n")))
-    (write-file "bench/db/results_aimem_htap_w12.json" json)
+    (write-file "bench/db/results/results_aimem_htap_w12.json" json)
     (print json)
     0))

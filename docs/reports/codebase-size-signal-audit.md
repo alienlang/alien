@@ -182,7 +182,7 @@ Three massive, concrete bloat and compression centers sit inside bench/:
      bench/ml/moe/results_a100_alien_moe.json (17,547 LOC, 15,158 array items), bench/pgo/results.json
      (14,940 LOC added in a single commit adf85496ab, 5,534 array items),
      bench/ml/results/results_a100_infer.json (11,227 LOC), bench/rattle/results.json (8,179 LOC),
-     bench/db/results_pager_w11.json (8,158 LOC), bench/ml/results_a100_train.json (7,188 LOC),
+     bench/db/results/results_pager_w11.json (8,158 LOC), bench/ml/results_a100_train.json (7,188 LOC),
      bench/ml/results_a100_vit.json (6,397 LOC), and bench/alien_os/uk_web/results.json (5,188 LOC).
    - Byte-for-byte duplicate JSON: bench/alien_os/kvm/results.json and bench/alien_os/results/kvm_results.json are identical (3,475 wasted LOC).
    - Lossless compression proof: formatting all 361 valid bench/**/*.json files with readable shallow-compact JSON (keeping top-level keys and benchmark records on individual lines so git diffs remain clean, while keeping short leaf dicts and numeric arrays on one line up to 120 columns) reduces 262,381 LOC to 14,881 LOC, saving 247,500 LOC (94.3 percent) and ~2.5 MB with 100 percent schema and value fidelity. Even a conservative subset targeting files >= 500 LOC recovers >220k LOC immediately.

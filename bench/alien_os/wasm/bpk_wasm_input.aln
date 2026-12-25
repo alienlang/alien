@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_input.aln -- Command line and engine version parsing for bpk_bench_wasm.aln.
+;;; bench/alien_os/wasm/bpk_wasm_input.aln -- Command line and engine version parsing for bpk_bench_wasm.aln.
 ;;; Pure (--caps none). Every malformed input is an error.
 
 (module bpk_wasm_input

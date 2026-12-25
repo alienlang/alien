@@ -5,7 +5,7 @@
 ;;;      legal NOP padding encoding (xa-be-x64-chk-one-inst + xa-lean-inst-checks), convergence from clean
 ;;;      and stale-padded IR to byte-identical ELF output, zero-fuel fail-closed, all 9 emit modes + default
 ;;;      xa-os-kvm-emit, symmetric 64-byte alignment, and xa-os-kmd-emit compatibility.
-;;;   2. bench/alien_os/run_kvm_md_bench.aln: run-vmm live stderr streaming, non-zero exit rejection without
+;;;   2. bench/alien_os/kvm/run_kvm_md_bench.aln: run-vmm live stderr streaming, non-zero exit rejection without
 ;;;      parsing partial stdout, >16 MiB line overflow read error + trailing >64 KiB stdout drained by
 ;;;      proc-wait without deadlock, early xa-try abort with finite multi-MiB stdout producer, and 70-run
 ;;;      rt_proc_tab slot/fd leak checks.
@@ -246,7 +246,7 @@
       "      (t 2))))")
     "\n"))
 
-;; Builds the run-vmm lifecycle harness appended directly after bench/alien_os/run_kvm_md_bench.aln's own run-vmm.
+;; Builds the run-vmm lifecycle harness appended directly after bench/alien_os/kvm/run_kvm_md_bench.aln's own run-vmm.
 (def- run-vmm-test-payload () -> str
   (string-join
     (list
@@ -381,10 +381,10 @@
   (let* ((nl (bytes-find-byte raw 0 10))
          (body (if (and (s/starts-with raw "#!") (fx>= nl 0)) (sub raw (fx+ nl 1) (len raw)) raw))
          (renamed (s/replace-all body "(def xa-cli-main ()" "(def- orig-xa-cli-main ()")))
-    (check (not (equal body renamed)) "failed to locate xa-cli-main in bench/alien_os/run_kvm_md_bench.aln")
+    (check (not (equal body renamed)) "failed to locate xa-cli-main in bench/alien_os/kvm/run_kvm_md_bench.aln")
     renamed))
 
-;; Runs the run-vmm lifecycle regression against bench/alien_os/run_kvm_md_bench.aln's own run-vmm.
+;; Runs the run-vmm lifecycle regression against bench/alien_os/kvm/run_kvm_md_bench.aln's own run-vmm.
 (def- run-vmm-suite ((work str)) -> bool (!fs-ro !fs !exec !io)
   (let* ((prod-src (cat work "/producer.aln"))
          (prod-bin (cat work "/producer"))
@@ -394,7 +394,7 @@
          (pbr (sh/exec-timeout 300 nil
                 (list "./build/alien" "-O1" "--lib-dir" "lib" "--file" prod-src "--out-elf" prod-bin) ""))
          (_ (check (fx= (at pbr 0) 0) (cat "compile producer: " (at pbr 1) (at pbr 2))))
-         (adapted (cat (adapt-run-kvm-md-src (read-file "bench/alien_os/run_kvm_md_bench.aln"))
+         (adapted (cat (adapt-run-kvm-md-src (read-file "bench/alien_os/kvm/run_kvm_md_bench.aln"))
                        "\n" (run-vmm-test-payload) "\n"))
          (_ (write-file drv-src adapted))
          ;; Moving the driver into scratch removes its implicit sibling search path for os_kvm_samples.

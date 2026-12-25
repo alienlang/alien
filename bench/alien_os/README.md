@@ -27,11 +27,11 @@ The driver writes `results.json` and `bench-os.svg` into `WORK`. JSON schema 2 r
 
 ### SDK before/after benchmark
 
-[`sdk.aln`](sdk.aln) interleaves native and Wasm32 samples from two staged library trees and checks that each sample completes the same number of cycles (100 by default). Run `./build/alien-run --lib-dir lib bench/alien_os/sdk.aln --base-rev HEAD --rounds 5 --cpu 28` from the repository root on a host with an idle CPU 28, or substitute another allowed CPU. `--base-lib DIR` overrides the revision; `--base-lib` and `--cand-lib` each take the directory containing the library modules directly. This runner does not change the published JSON.
+[`sdk.aln`](sdk.aln) interleaves native and Wasm32 samples from two staged library trees and checks that each sample completes the same number of cycles (100 by default). Run `./build/alien-run --lib-dir lib bench/alien_os/os_ref/sdk.aln --base-rev HEAD --rounds 5 --cpu 28` from the repository root on a host with an idle CPU 28, or substitute another allowed CPU. `--base-lib DIR` overrides the revision; `--base-lib` and `--cand-lib` each take the directory containing the library modules directly. This runner does not change the published JSON.
 
 ### VFS and service microbenchmark
 
-[`vfs.aln`](vfs.aln) measures manifest initialization, existing-file CAS and directory listing on a full 256-file reference VFS, plus direct service dispatch and replay. Compile it with `./build/alien -O2 --lib-dir lib --file bench/alien_os/vfs.aln --out-elf "$WORK/vfs"`, then run `taskset -c 2 "$WORK/vfs"` on an idle CPU. It prints five elapsed times in nanoseconds, in that order, followed by five checked digests. For before/after comparisons, alternate fresh processes and report the median for each operation.
+[`vfs.aln`](vfs.aln) measures manifest initialization, existing-file CAS and directory listing on a full 256-file reference VFS, plus direct service dispatch and replay. Compile it with `./build/alien -O2 --lib-dir lib --file bench/alien_os/os_ref/vfs.aln --out-elf "$WORK/vfs"`, then run `taskset -c 2 "$WORK/vfs"` on an idle CPU. It prints five elapsed times in nanoseconds, in that order, followed by five checked digests. For before/after comparisons, alternate fresh processes and report the median for each operation.
 
 ### Desktop audio DSP benchmark
 
@@ -41,7 +41,7 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 
 ```sh
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/desktop_audio_dsp.aln --out-dir "$WORK"
-./build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln \
+./build/alien-run --lib-dir lib bench/alien_os/wasm/desktop_dsp_bench.aln \
   --wasm "$WORK/alien_audio_dsp.unshared.wasm" --out-json "$WORK/dsp.json" --self-test
 ```
 
@@ -56,7 +56,7 @@ Each rate runs 100 warmup blocks and 1,000 timed blocks. Timing restarts the one
 ```sh
 ./build/alien --target wasm32-web --lib -O2 --wasm-compact --wasm-strip --lib-dir lib \
   --file examples/alien_os/bpk_wasm.aln --out-obj "$WORK/bpk_wasm.wasm"
-./build/alien-run --lib-dir lib bench/alien_os/bpk_bench_wasm.aln [--engine node|bun|PATH] "$WORK/bpk_wasm.wasm"
+./build/alien-run --lib-dir lib bench/alien_os/wasm/bpk_bench_wasm.aln [--engine node|bun|PATH] "$WORK/bpk_wasm.wasm"
 ```
 
 - **Checks:** the module must be a regular file of at most 16 MiB, not a symbolic link, that imports nothing and exports every operation. Every operation except `run_roots`, which needs no fixtures, must refuse to work before `bpk_wasm_init`, and the 36 negative checks must pass after it. Every operation must return an `i64`. Every untimed and timed run must return its exact result.

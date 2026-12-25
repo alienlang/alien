@@ -1,4 +1,4 @@
-;;; bench/alien_os/desktop_dsp_fixtures.aln -- Deterministic PCM fixtures for the desktop DSP bench.
+;;; bench/alien_os/wasm/desktop_dsp_fixtures.aln -- Deterministic PCM fixtures for the desktop DSP bench.
 ;;; Pure (--caps none): CANONICAL-DSP-PCM-V2 and its 80-block sequence, the acoustic parity signals, the 44.1 -> 48 kHz
 ;;; broker resampler with its closed-form oracle, and Wasm fault modules. Audio is raw little-endian f32 or Int16
 ;;; bytes, so digests, bridge files and comparisons all use one representation.

@@ -1,6 +1,6 @@
 ;;; AlienOS multi-domain KVM microkernel: Typed Alien-S S1 + S2 Ring-0 handlers.
 ;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln, bench/alien_os/kvm/kvm_os_inline.aln
-;;; and bench/alien_os/kvm/kvm_os_kernels.aln by bench/alien_os/run_kvm_md_bench.aln.
+;;; and bench/alien_os/kvm/kvm_os_kernels.aln by bench/alien_os/kvm/run_kvm_md_bench.aln.
 ;;; The handlers share the S1 CapSlot layout and implement cross-address-space IPC, demand paging,
 ;;; domain respawn, the virtio-mmio driver and SMP IPI protocols.
 ;;; Layout constants mirror kvm_md/kvm_md.h: frame pool 0x2000000, demand window 0x40100000..0x40140000,

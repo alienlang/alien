@@ -309,4 +309,4 @@
       (let* ((dir (mk-tmp-dir "ldb")) (r (res/from-try (xa-try (lambda () -> str (measure dir pfx)))))
              (_ (rm-tmp-dir dir)))
         (match r ((res/Err e) (error e))
-          ((res/Ok json) (let ((_ (write-file "bench/db/results_wal_w11.json" json)) (_p (print json))) 0)))))))
+          ((res/Ok json) (let ((_ (write-file "bench/db/results/results_wal_w11.json" json)) (_p (print json))) 0)))))))

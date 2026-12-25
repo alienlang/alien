@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;; From the repo root: bench/alien_os/layer0_build.aln WORKDIR
+;; From the repo root: bench/alien_os/layer0_elf/layer0_build.aln WORKDIR
 ;; Emits layer0-x86-64 and layer0-aarch64. Each runs as ELF {ring|cap|frame} N.
 
 (import sh :as sh)
@@ -27,7 +27,7 @@
          (elf (cat work "/layer0-emitter"))
          (combined (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                        (read-file "tests/alien_s_os_selftest.aln") "\n"
-                                       (read-file "bench/alien_os/layer0_emit.aln") "\n")))
+                                       (read-file "bench/alien_os/layer0_elf/layer0_emit.aln") "\n")))
          (_ (write-file src combined))
          (r (sh/exec-cmd (list compiler "--call" "xa-compile-air-m4b-elf-packed"
                                "--aln-file-arg" src "--out-elf" elf) "")))
@@ -42,7 +42,7 @@
          (compiler (compiler-path name)))
     (cond
       ((or (null args) (not (null (cdr args))))
-       (print-err "usage: bench/alien_os/layer0_build.aln WORKDIR") 2)
+       (print-err "usage: bench/alien_os/layer0_elf/layer0_build.aln WORKDIR") 2)
       ((not compiler) (print-err (cat "Layer-0 compiler not found: " name)) 1)
       ((not (sh/mkdir-p (car args))) (print-err (cat "Cannot create " (car args))) 1)
       ((build-layer0 compiler (car args)) 0)

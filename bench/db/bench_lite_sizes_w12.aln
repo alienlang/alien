@@ -3,7 +3,7 @@
 ;;; Compiles only checked-in .aln sources (embed_lite_wasm, embed_wasm, embed_lite_c, aql, aql_multi),
 ;;; measures deterministic raw + gzip -9 -n bytes (plus optional sql.js when NODE_PATH is set),
 ;;; Builds the release Wasm profiles with the compiler's native --wasm-strip --wasm-compact --wasm-no-eh --wasm-min-pages 16.
-;;; Writes bench/db/results_lite_sizes_w12.json.
+;;; Writes bench/db/results/results_lite_sizes_w12.json.
 
 ;; Trim trailing ASCII whitespace (\n, \r, space, tab) from s up to length n.
 (def- trim-end ((s str) (n i64)) -> str
@@ -232,11 +232,11 @@
          "  }\n"
          "}\n")))
 
-;; CLI entry point: compile checked-in targets, write bench/db/results_lite_sizes_w12.json, and clean up.
+;; CLI entry point: compile checked-in targets, write bench/db/results/results_lite_sizes_w12.json, and clean up.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
   (let* ((mk (sys-exec (list "mktemp" "-d" "/tmp/w12_lite_sizes.XXXXXX") ""))
          (tmp (rtrim (at mk 1)))
-         (out-path "bench/db/results_lite_sizes_w12.json")
+         (out-path "bench/db/results/results_lite_sizes_w12.json")
          (json (run-measurements tmp))
          (_ (write-file out-path json))
          (_ (sys-exec (list "rm" "-rf" "--" tmp) ""))

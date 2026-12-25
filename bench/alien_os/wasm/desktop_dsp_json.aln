@@ -1,4 +1,4 @@
-;;; bench/alien_os/desktop_dsp_json.aln -- Ordered JSON values for the desktop DSP bench (--caps none).
+;;; bench/alien_os/wasm/desktop_dsp_json.aln -- Ordered JSON values for the desktop DSP bench (--caps none).
 ;;; Bridge requests and the alien.desktop.dsp_bench.v1 report both need a fixed key order, which the sorted
 ;;; sjson encoder cannot keep, and the report prints rounded numbers the way JavaScript's toFixed + Number does.
 

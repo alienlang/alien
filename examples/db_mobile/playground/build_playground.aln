@@ -162,9 +162,9 @@
     (read-pos-metric (get profs name) "wasm32_gzip9_bytes")
     -1))
 
-;; Read sql.js wasm_gzip_bytes directly from bench/db/results_edge_w10.json (never hardcoded).
+;; Read sql.js wasm_gzip_bytes directly from bench/db/results/results_edge_w10.json (never hardcoded).
 (def- read-sqljs-gzip9 ((canon-root str)) -> i64 (!fs-ro !exec !try)
-  (let ((p (sh/path-join canon-root "bench/db/results_edge_w10.json")))
+  (let ((p (sh/path-join canon-root "bench/db/results/results_edge_w10.json")))
     (if (not (sh/file-p p))
       -1
       (let* ((vp (verify-source-file canon-root p))
@@ -198,7 +198,7 @@
          (cor-gz (read-size-metric profs "core"))
          (src-gz (read-size-metric profs "search"))
          (ful-gz (if (fx> full-gz 0) full-gz (read-size-metric profs "full")))
-         (sqljs-rel "bench/db/results_edge_w10.json")
+         (sqljs-rel "bench/db/results/results_edge_w10.json")
          (sqljs-gz (read-sqljs-gzip9 canon-root))
          (fields (list (opt-int-field "local_gzip9_bytes" loc-gz)
                        (opt-int-field "core_gzip9_bytes" cor-gz)

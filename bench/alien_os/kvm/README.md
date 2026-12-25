@@ -7,7 +7,7 @@ To reproduce the fresh pinned CPUs 20-23 standalone run on CPU 20, pool five VMM
 ```sh
 export PATH="$PWD/build:$PATH"
 WORK=$(mktemp -d)
-ALIEN_KVM_BENCH_PROCS=5 taskset -c 20-23 ./bench/alien_os/run_kvm_bench.aln \
+ALIEN_KVM_BENCH_PROCS=5 taskset -c 20-23 ./bench/alien_os/kvm/run_kvm_bench.aln \
   "$WORK/k1" 9 200000 20 "$WORK/results.json"
 ```
 
@@ -26,7 +26,7 @@ mkdir -p "$WORK/base"
 "$WORK/base/emit" --call xa-os-kvm-emit-mode \
   --args "(\"$WORK/base/aos.elf\" \"$WORK/base/offsets.txt\" \"inline-opt-align64\")"
 
-ALIEN_KVM_BENCH_PROCS=5 taskset -c 20-23 ./bench/alien_os/run_kvm_bench.aln \
+ALIEN_KVM_BENCH_PROCS=5 taskset -c 20-23 ./bench/alien_os/kvm/run_kvm_bench.aln \
   "$WORK/k1" 9 200000 20 "$WORK/results.json" "$WORK/base"
 ```
 

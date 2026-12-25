@@ -20,7 +20,7 @@
 (def- GIF-W () -> i64 800)
 (def- GIF-H () -> i64 440)
 (def- GIF-PATH () -> str "docs/assets/alien-os-metal-boot-showcase.gif")
-(def- META-PATH () -> str "bench/alien_os/metal_boot_gif_meta.json")
+(def- META-PATH () -> str "bench/alien_os/results/metal_boot_gif_meta.json")
 (def- GIF-MAX-BYTES () -> i64 1572864)
 (def- TOTAL-FRAMES () -> i64 17)
 

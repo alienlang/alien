@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_run.aln -- Run the boot, package and keystore Wasm benchmark on one JavaScript engine.
+;;; bench/alien_os/wasm/bpk_wasm_run.aln -- Run the boot, package and keystore Wasm benchmark on one JavaScript engine.
 ;;; The effects behind bpk_bench_wasm.aln and run_bpk_bench.aln: read the module, copy it to a private directory, start
 ;;; the engine on bpk_bench_wasm.mjs there, and read its raw result. Checks and the report are in the pure modules.
 

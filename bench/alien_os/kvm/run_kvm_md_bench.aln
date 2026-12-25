@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS multi-domain /dev/kvm hardware-MMU microkernel benchmark driver (Linux x86-64; run from the repo root).
-;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]
+;;; Usage: alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]
 ;;; Builds the Typed Alien-S kernel image and the VMM (kvm_md/) in WORK, runs ALIEN_KVM_MD_PROCS (default 3)
 ;;; independent VMM processes (vCPU 0 and the host Linux arms on CPU0, vCPU 1 and cross-core peers on CPU1),
 ;;; runs the AlienOS Layer-2 ACR actor arms on the same CPUs, checks that every arm of a workload agrees on its
@@ -412,7 +412,7 @@
 ;; Full machine-readable result document.
 (def- result-json ((p samples/Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
   (samples/jobj (list "schema" "alien-os-kvm-md-bench/1"
-              "harness" "bench/alien_os/run_kvm_md_bench.aln + bench/alien_os/kvm_md/"
+              "harness" "bench/alien_os/kvm/run_kvm_md_bench.aln + bench/alien_os/kvm_md/"
               "rounds" rounds
               "base_iters" iters
               "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz (KVM_GET_TSC_KHZ; host groups use meta.host_tsc_khz only if it differs by more than 0.5%); acr is wall clock"
@@ -576,7 +576,7 @@
     (cond
       ((or (< count 1) (> count 7) (null rounds) (< rounds 1) (> rounds 99) (null iters) (< iters 1000)
            (> iters 50000000) (null cpu0) (null cpu1) (= cpu0 cpu1))
-       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]")
+       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_md_bench.aln WORK [ROUNDS [ITERS [CPU0 [CPU1 [OUT_JSON [OUT_SVG]]]]]]")
        2)
       ((null (sh/which "gcc")) (print "[SKIP] AlienOS multi-domain KVM benchmark: gcc not found") 0)
       ((null (sh/sys-which "timeout")) (print "[SKIP] AlienOS multi-domain KVM benchmark: timeout not found") 0)

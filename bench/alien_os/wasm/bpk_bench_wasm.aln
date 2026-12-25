@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/bpk_bench_wasm.aln -- Wasm32 benchmark of AlienOS boot, packages and keystore (bpk-6).
+;;; bench/alien_os/wasm/bpk_bench_wasm.aln -- Wasm32 benchmark of AlienOS boot, packages and keystore (bpk-6).
 ;;;
-;;; Usage: build/alien-run --lib-dir lib bench/alien_os/bpk_bench_wasm.aln [--engine node|bun|PATH] <bpk_wasm.wasm>
+;;; Usage: build/alien-run --lib-dir lib bench/alien_os/wasm/bpk_bench_wasm.aln [--engine node|bun|PATH] <bpk_wasm.wasm>
 ;;;          | --self-test | --help
 ;;;
 ;;; Audits the module that examples/alien_os/bpk_wasm.aln compiles to, checks that every operation except run_roots,
@@ -22,7 +22,7 @@
 ;; Nearest directory at or above dir that holds this benchmark, or nil.
 (def- climb ((dir str)) -> (? str) !fs-ro
   (cond
-    ((and (sh/file-p (sh/path-join dir "bench/alien_os/bpk_bench_wasm.aln"))
+    ((and (sh/file-p (sh/path-join dir "bench/alien_os/wasm/bpk_bench_wasm.aln"))
           (sh/file-p (sh/path-join dir (wr/bridge-file)))) dir)
     ((equal (sh/dirname dir) dir) nil)
     (t (climb (sh/dirname dir)))))

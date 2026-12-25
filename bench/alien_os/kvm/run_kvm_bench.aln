@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; AlienOS /dev/kvm syscall & microkernel benchmark driver (Linux x86-64; run from the repository root).
-;;; Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]
+;;; Usage: alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]
 ;;; Builds the Typed Alien-S kernel image and the VMM in WORK, runs every arm interleaved on CPU, verifies
 ;;; that all Layer-0 arms agree on each checksum, prints the tables and optionally writes OUT_JSON.
 ;;; BASELINE_WORK (a previous WORK) adds its Alien-S image as the interleaved "before" arms; the literal
@@ -264,7 +264,7 @@
 (def- result-json ((p samples/Parsed) (sums (list Summary)) (rounds i64) (iters i64)) -> map
   (progn
     (samples/jobj (list "schema" "alien-os-kvm-bench/1"
-                "harness" "bench/alien_os/run_kvm_bench.aln + bench/alien_os/kvm/{kvm_build.aln, kvm_vmm_*.aln, kvm_os_bench.c}"
+                "harness" "bench/alien_os/kvm/run_kvm_bench.aln + bench/alien_os/kvm/{kvm_build.aln, kvm_vmm_*.aln, kvm_os_bench.c}"
                 "rounds" rounds
                 "iters" iters
                 "units" "TSC cycles and ns per iteration; ns = cycles * 1e6 / meta.tsc_khz"
@@ -368,7 +368,7 @@
     (cond
       ((or (< count 1) (> count 6) (equal (car args) "") (null rounds) (< rounds 1) (> rounds 99) (null iters)
            (< iters 1000) (> iters 50000000) (null cpu) (and out (equal out "")))
-       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]")
+       (print-err "Usage: alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_bench.aln WORK [ROUNDS [ITERS [CPU [OUT_JSON [BASELINE_WORK]]]]]")
        2)
       ((sh/symlink-p (car args))
        (if (and out (not (s/starts-with out (cat (car args) "/")))) (unlink-out out))

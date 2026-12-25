@@ -358,8 +358,8 @@
                    ",\"batches\":[" b100 "," b1000 "," b5000 "]"
                    ",\"compaction_10_stripes\":" cmp "}"
                    ",\"multi_shard_cdc\":[" ms4 "," ms8 "," ms4-100k "," ms8-100k "]}"))
-         (orig (read-file "bench/db/results_htap_dw_delta_w13.json"))
+         (orig (read-file "bench/db/results/results_htap_dw_delta_w13.json"))
          (json (cat (strip-w14-tail orig) ",\"wave_14_4\":" w14 "}\n")))
-    (write-file "bench/db/results_htap_dw_delta_w13.json" json)
+    (write-file "bench/db/results/results_htap_dw_delta_w13.json" json)
     (print (cat w14 "\n"))
     0))

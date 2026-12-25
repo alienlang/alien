@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_report.aln -- Statistics and JSON report of bpk_bench_wasm.aln.
+;;; bench/alien_os/wasm/bpk_wasm_report.aln -- Statistics and JSON report of bpk_bench_wasm.aln.
 ;;; Pure (--caps none). Numbers print as JavaScript's JSON.stringify(Number(x.toFixed(2))) prints them, so that reports
 ;;; stay comparable with the published bpk_results.json. A time that is out of range is an error, never null.
 

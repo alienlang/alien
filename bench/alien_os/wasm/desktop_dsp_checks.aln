@@ -1,4 +1,4 @@
-;;; bench/alien_os/desktop_dsp_checks.aln -- Verdicts over raw desktop DSP observations, and their scripts.
+;;; bench/alien_os/wasm/desktop_dsp_checks.aln -- Verdicts over raw desktop DSP observations, and their scripts.
 ;;; Pure (--caps none): every function judges data the Node bridge reported and never calls the bridge itself.
 ;;; Checks return an error string or nil, or a Result when they also yield report values. Each gate is
 ;;; exercised against planted faults: metric3-error for the counted controls, planted-error for the rest.

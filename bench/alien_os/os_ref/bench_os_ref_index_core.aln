@@ -1,4 +1,4 @@
-;;; bench/alien_os/bench_os_ref_index_core.aln -- Deterministic before/after workloads for os.ref
+;;; bench/alien_os/os_ref/bench_os_ref_index_core.aln -- Deterministic before/after workloads for os.ref
 ;;; Exercises steady successful derive, direct send, staged commit (isolated and reserve+commit pair),
 ;;; and full-table 512-slot numeric eviction minting against populated capability tables.
 

@@ -8,7 +8,7 @@
 ;;; rankings. It reports the median throughput of 3 runs, per-query latency (p50 / p99 over every query of every
 ;;; run) and the speedup over one shard; every single query result is compared with the single-node reference
 ;;; (exact parity) and its checksum is recorded. A 4-shard keep-alive mTLS row measures the same workloads through
-;;; the opt-in mTLS front end. Results go to bench/db/results_dist_aql_w13.json. Argument: quick (1 run, no file).
+;;; the opt-in mTLS front end. Results go to bench/db/results/results_dist_aql_w13.json. Argument: quick (1 run, no file).
 ;;; Argument w14 (or w14quick: 1 run, no file) instead benchmarks the opt-in db.acr_dist_aql_join and
 ;;; db.acr_dist_stream modules at 1, 2, 4 and 8 shards: broadcast hash join against a 500-row dimension table,
 ;;; co-partitioned KV x document join (pushed-down aggregate and joined rows), secondary-index equality and range
@@ -285,7 +285,7 @@
     (match r
       ((res/Err e) (error e))
       ((res/Ok cs)
-       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (keep-w14 (old-results) (json cs (sub cpus 0 (fx- (len cpus) 1)))))))
+       (let* ((_w (if quick t (write-file "bench/db/results/results_dist_aql_w13.json" (keep-w14 (old-results) (json cs (sub cpus 0 (fx- (len cpus) 1)))))))
               (ok (and (fx= left 0) (null (sys-lstat base)) (parity-ok cs))))
          (if ok (let ((_ (print "[PASS] bench_dist_aql_w13: every query matched the single-node reference"))) 0) (error "parity or cleanup failed")))))))
 
@@ -464,7 +464,7 @@
 
 ;; Text of the results file ("" when absent).
 (def- old-results () -> str !fs-ro
-  (if (null (sys-lstat "bench/db/results_dist_aql_w13.json")) "" (read-file "bench/db/results_dist_aql_w13.json")))
+  (if (null (sys-lstat "bench/db/results/results_dist_aql_w13.json")) "" (read-file "bench/db/results/results_dist_aql_w13.json")))
 
 ;; Position of the last '}' of s at or before i (-1 when none).
 (def- last-brace ((s str) (i i64)) -> i64 (cond ((fx< i 0) -1) ((fx= (byte s i) 125) i) (t (last-brace s (fx- i 1)))))
@@ -509,7 +509,7 @@
     (match r
       ((res/Err e) (error e))
       ((res/Ok cs)
-       (let* ((_w (if quick t (write-file "bench/db/results_dist_aql_w13.json" (merge-w14 (old-results) (json14 cs (sub cpus 0 (fx- (len cpus) 1)) want)))))
+       (let* ((_w (if quick t (write-file "bench/db/results/results_dist_aql_w13.json" (merge-w14 (old-results) (json14 cs (sub cpus 0 (fx- (len cpus) 1)) want)))))
               (ok (and (fx= left 0) (null (sys-lstat base)) (w14-ok cs want))))
          (if ok (let ((_ (print "[PASS] bench_dist_aql_w13 w14: every query matched the reference, every stream event arrived once"))) 0)
            (error "parity, stream or cleanup failed")))))))
