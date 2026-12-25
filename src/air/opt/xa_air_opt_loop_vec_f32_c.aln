@@ -647,25 +647,6 @@
         (list (str (list op0 a0 (car as1))) dn0 ins0)
         nil))))
 
-;; Synthesize `"abi"` attr list for a `"raw-f64-v2"` `ptw_go -> <fn>__pwf` non-self tailcall, or nil for legacy ABI.
-(def xa-air-ptw-go-at (fn wps)
-  (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "raw-f64-v2")
-    (list (list "abi" (list (list 'raw-f64-v2) (cons 'params (reverse (xa-air-int-param-types wps nil))) (cons 'rets (xa-air-fn-rets fn)))))
-    nil))
-
-;; Pre-collect cross-chunk `lv-avx2-sl` & looping `lv-avx2` candidates into `kd-ctx` for `finish-hmod-par`, returning `(kd-ctx . cands)`.
-(def xa-lvf-par-attach-kd (kd-ctx ptw data-kinds cmod0 prof fn-lbl-map0 on-p)
-  (let* ((lvsl-pr (if (and (xa-cmod-o2-p cmod0) (null (xa-air-m4b-no-inline-p cmod0 prof))
-                           (not (xa-cmod-opt-size-p cmod0)) (null (xa-cmod-sandbox-p cmod0)) (pairp kd-ctx))
-                    (xa-lvf-par-precollect (nth 0 ptw) (nth 1 ptw) data-kinds kd-ctx on-p
-                      (list (nth 0 ptw) (nth 1 ptw) nil nil fn-lbl-map0) (null prof))
-                    nil))
-         (cands (if (pairp lvsl-pr) (car lvsl-pr) nil)))
-    (if (null lvsl-pr) (cons kd-ctx nil)
-      (let* ((km0 (put (car kd-ctx) '__lvsl_preopt__ (cdr lvsl-pr)))
-             (km1 (if (null cands) km0 (put km0 '__lvsl_cands__ cands))))
-        (cons (cons km1 (cdr kd-ctx)) cands)))))
-
 ;;; ============================================================================
 ;;; Wave 4 General-Purpose Mode-3B Small-Stride, Dominated l.ult & Range Folding
 ;;; ============================================================================

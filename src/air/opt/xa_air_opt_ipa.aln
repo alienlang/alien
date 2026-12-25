@@ -2469,7 +2469,7 @@
                  (if (null idx) acc (put acc idx t)))
                acc)))
       (xa-air-ipa-fix-scan-entry insts (fx+ i 1) n pidx-m nacc))))
-;; Collect pure single-return candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
+;; Collect pure single- or multi-return (`1..8` rets) candidates with `>= 2` entry `h.check fix` param guards and zero entry predecessors into `fn-name -> (fn . fix-idx-m)`.
 (def- xa-air-ipa-fix-cands (funcs acc)
   (if (null funcs)
     acc
@@ -2477,11 +2477,14 @@
            (blks (xa-air-fn-blocks fn))
            (nb (vec-len blks))
            (blkidx (xa-air-fn-blkidx fn))
+           (nrets (xa-list-len (xa-air-fn-rets fn)))
            (nacc
              (if (and (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "loop-opt")
                       (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "opt-size"))
                       (not (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact"))
-                      (fx= (xa-list-len (xa-air-fn-rets fn)) 1)
+                      (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "wasm-compact-mod")
+                        (fx= nrets 1)
+                        (and (fx>= nrets 1) (fx<= nrets 8)))
                       (fx>= nb 1)
                       (not (null blkidx))
                       (not (xa-air-opt-h-inline-fn-forbidden-attr-p fn))

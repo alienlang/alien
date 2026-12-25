@@ -2452,6 +2452,7 @@
              (ps (xa-air-fn-params fn)))
         (if (or (null ps) (not (fx= (xa-list-len rets) 1)) (xa-air-ptw-cold-wrap-p fn) (has fn-names rgp-nm)
                 (xa-air-ptw-forbid-attr-p fn) (xa-air-v-has-attr-p at "raw-f64-v2")
+                (xa-air-v-has-attr-p at "raw-mv")
                 (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
                 (xa-air-v-has-attr-p at "noinline") (xa-air-v-has-attr-p at "entry")
                 (xa-air-v-has-attr-p at "ffi-export") (xa-air-v-has-attr-p at "var-results") (xa-air-v-has-attr-p at "ptw-wrap")

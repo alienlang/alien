@@ -1841,23 +1841,7 @@
 ;;; ----------------------------------------------------------------------------
 ;;; -O1 Closed-World Unboxed Multi-Return (_rmv) Pass
 ;;; ----------------------------------------------------------------------------
-
-;; True when `fn` is a closed-world `_rmv` / `_rmv6` multi-return worker eligible for in-place `f64`/`i64` slot unboxing.
-(def- xa-air-m4b-rmv-worker-p (fn)
-  (let* ((nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (rets (xa-air-fn-rets fn)) (n (xa-list-len rets)))
-    (and (xa-air-v-has-attr-p at "closed-world") (not (xa-air-v-has-attr-p at "raw-mv"))
-         (or (xa-air-w13b-ends-with-p nm "_rmv") (xa-air-w13b-ends-with-p nm "_rmv6"))
-         (fx>= n 2) (fx<= n 8) (xa-air-ipa-all-val-p rets))))
-
-;; True when `fns` contains at least one closed-world `_rmv` / `_rmv6` worker.
-(def xa-air-m4b-rmv-any-p (fns)
-  (cond
-    ((null fns) nil)
-    ((let ((nm (xa-air-fn-name (car fns))))
-       (and (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns)) "closed-world")
-            (or (xa-air-w13b-ends-with-p nm "_rmv") (xa-air-w13b-ends-with-p nm "_rmv6"))))
-     t)
-    (t (xa-air-m4b-rmv-any-p (cdr fns)))))
+;; (`xa-air-m4b-rmv-worker-p`, `xa-air-m4b-rmv-any-opt-p`, `xa-air-m4b-rmv-any-p`, and `xa-air-m4b-rmv-collect-cands` live in `src/comp/xa_comp_mod_xis.aln`.)
 
 ;; True when any function in `fns` already carries the `raw-mv` attribute (indicating `xa-air-w13b-promote-mod` ran).
 (def xa-air-m4b-any-raw-mv-p (fns)
@@ -1887,12 +1871,6 @@
        (let* ((exports (xa-air-l-rcc-name-set (xa-cmod-xcmexports cmod) nil))
               (priv (xa-air-m4b-inline-private (xa-cmod-xcmfunord cmod) (xa-cmod-xcmlocals cmod) exports nil)))
          (xa-air-m4b-priv-has-values-p priv (xa-cmod-xcmfuns cmod)))))
-
-;; Collect eligible closed-world `_rmv` workers into map `acc`.
-(def- xa-air-m4b-rmv-collect-cands (fns acc)
-  (if (null fns) acc
-    (let ((fn (car fns)))
-      (xa-air-m4b-rmv-collect-cands (cdr fns) (if (xa-air-m4b-rmv-worker-p fn) (put acc (xa-air-fn-name fn) fn) acc)))))
 
 ;; Bitmask of destination indices `j` in `dsts` whose variable appears in `esc` (cannot unbox `'const` slots).
 (def xa-air-m4b-rmv-dst-esc-mask (dsts j esc mask)
@@ -1998,34 +1976,9 @@
       (xa-air-m4b-rmv-analyze-mixed (cdr names) cands esc bad-mv bad nstail ncm cvm-m dk
         (if (null lc) lcs (put lcs nm lc))))))
 
-;; True when every tailcall target in `tgts` of caller `caller` agrees with `caller`'s spec in `specs`.
-(def- xa-air-m4b-rmv-tedge-ok-p (tgts caller csp specs)
-  (cond
-    ((null tgts) t)
-    ((let* ((tgt (car tgts)) (tsp (if (symbolp tgt) nil (get specs tgt))))
-       (or (and (not (null csp)) (not (equal csp tsp))) (and (not (null tsp)) (not (equal csp tsp)))))
-     nil)
-    (t (xa-air-m4b-rmv-tedge-ok-p (cdr tgts) caller csp specs))))
-
-;; Demote any candidate in `specs` touched by an inconsistent tailcall edge in `tkeys` / `tedges`.
-(def- xa-air-m4b-rmv-demote-tedges (tkeys tedges specs chg)
-  (if (null tkeys) (cons specs chg)
-    (let* ((caller (car tkeys)) (tgts (get tedges caller)) (csp (get specs caller)))
-      (if (xa-air-m4b-rmv-tedge-ok-p tgts caller csp specs) (xa-air-m4b-rmv-demote-tedges (cdr tkeys) tedges specs chg)
-        (let* ((s1 (if (null csp) specs (del specs caller))) (s2 (xa-air-m4b-rmv-del-tgts tgts s1)))
-          (xa-air-m4b-rmv-demote-tedges (cdr tkeys) tedges s2 t))))))
-
-;; Remove every string target in `tgts` present in `specs`.
-(def- xa-air-m4b-rmv-del-tgts (tgts specs)
-  (if (null tgts) specs
-    (let ((t0 (car tgts)))
-      (xa-air-m4b-rmv-del-tgts (cdr tgts) (if (and (stringp t0) (has specs t0)) (del specs t0) specs)))))
-
-;; Repeatedly demote any candidate in `specs` incident to an inconsistent tailcall edge until fixpoint.
+;; Demote any candidate in `specs` incident to an inconsistent tailcall edge in O(V + E).
 (def xa-air-m4b-rmv-demote-pub (tkeys tedges specs fuel)
-  (if (fx<= fuel 0) specs
-    (let ((r (xa-air-m4b-rmv-demote-tedges tkeys tedges specs nil)))
-      (if (not (cdr r)) (car r) (xa-air-m4b-rmv-demote-pub tkeys tedges (car r) (fx- fuel 1))))))
+  (if (fx<= fuel 0) specs (xa-air-rmv-demote-worklist tkeys tedges specs)))
 
 ;; Rewrite one surviving `_rmv` worker in place to return raw `f64`/`i64` lanes for its unboxed slots.
 (def xa-air-m4b-rmv-rewrite-callee (fn sp lc names dk)
@@ -2129,25 +2082,31 @@
 (def xa-air-m4b-o1-unbox-rmv-fns-opt (fns data-kinds allow o2-opt)
   (let* ((fns0a (if (null allow) fns (xa-air-m4b-rmv-keep-cw fns allow nil)))
          (o2-mod-p (cond ((or (eq o2-opt 'o1) (eq o2-opt 'os)) nil)
-                         ((eq o2-opt 'o2) (and (null allow) (not (and (mapp data-kinds) (get data-kinds 'wasm-compact)))))
-                         (t (and (null allow) (xa-air-ufp-any-o2-fn-p fns0a data-kinds)))))
-         (fns0 (if (and o2-mod-p (pairp fns0a)) (xa-air-ufp-run-cw fns0a data-kinds nil t) fns0a)))
-    (if (not (xa-air-m4b-rmv-any-p fns0)) (if (null allow) (xa-air-w13b-promote-mod fns0 data-kinds) fns0)
-      (let* ((cands (xa-air-m4b-rmv-collect-cands fns0 (map)))
-             (dk-r (if o2-mod-p data-kinds (put (if (mapp data-kinds) data-kinds (map)) 'no-o2-ufp t)))
+                         ((eq o2-opt 'o2)
+                          (and (null allow) (not (and (mapp data-kinds) (get data-kinds 'wasm-compact)))
+                               (not (and (pairp fns0a) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns0a)) "wasm-compact-mod")))))
+                         (t (and (null allow)
+                                 (not (and (pairp fns0a) (xa-air-v-has-attr-p (xa-air-fn-attrs (car fns0a)) "wasm-compact-mod")))
+                                 (xa-air-ufp-any-o2-fn-p fns0a data-kinds)))))
+         (fns0 (if (and o2-mod-p (pairp fns0a)) (xa-air-ufp-run-cw fns0a data-kinds nil t) fns0a))
+         (dk-r (if o2-mod-p data-kinds (put (if (mapp data-kinds) data-kinds (map)) 'no-o2-ufp t))))
+    (if (not (xa-air-m4b-rmv-any-opt-p fns0 o2-mod-p)) (if (null allow) (xa-air-w13b-promote-mod fns0 dk-r) fns0)
+      (let* ((cands (xa-air-m4b-rmv-collect-cands fns0 o2-mod-p (map)))
              (r1 (xa-air-m4b-rmv-round fns0 cands dk-r t o2-mod-p))
              (fns1 (nth 0 r1)))
         (if (not o2-mod-p)
-          (xa-air-w13b-promote-mod fns1 data-kinds)
+          (xa-air-w13b-promote-mod fns1 dk-r)
           (let* ((fns2 (xa-air-ufp-run-cw fns1 data-kinds t nil))
-                 (cands2 (if (eq fns2 fns1) cands (xa-air-m4b-rmv-collect-cands fns2 (map))))
+                 (cands2 (if (eq fns2 fns1) cands (xa-air-m4b-rmv-collect-cands fns2 t (map))))
                  (r2 (if (eq fns2 fns1) r1 (xa-air-m4b-rmv-round fns2 cands2 data-kinds nil t)))
                  (fns3 (nth 0 r2)) (cr2 (nth 3 r2)) (specs2 (nth 4 r2))
                  (scands (if (null cr2) (map)
                            (let ((ncm (nth 1 cr2)))
                              (map-fold (lambda (acc nm fn)
                                          (let ((m (get ncm nm)))
-                                           (if (and (not (has specs2 nm)) (numberp m) (fx> m 0)) (put acc nm fn) acc)))
+                                           (if (and (not (has specs2 nm)) (numberp m) (fx> m 0)
+                                                    (or (xa-air-w13b-ends-with-p nm "_rmv") (xa-air-w13b-ends-with-p nm "_rmv6")))
+                                             (put acc nm fn) acc)))
                                (map) cands2))))
                  (same-f (and (eq fns3 (if (eq fns2 fns1) fns0 fns2)) (fx= (map-len specs2) 0)))
                  (fns4 (if (fx= (map-len scands) 0) fns3

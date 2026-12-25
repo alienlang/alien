@@ -2302,7 +2302,7 @@
              "-v2 x86-64 MIR dump entry without (ev ...) was not rejected")
             ((or ok3 (not (xav-str-contains-p m3 "requires linked-image verification")))
              "dump-only verifier ignored the rt-air-v1 extension")
-            (t nil)))))))
+            (t (xav-x64-rmv-unit-err))))))))
 
 ;; Number of positive MIR fixtures in xav-air-mir-positive-tests: raise it with every new positive. A fixture group
 ;; defined twice under one name silently runs only its later definition, which this count (and the expected-reason
@@ -2861,6 +2861,8 @@
                      (vec 'air "air:mini_alien:air" "bench/mini_alien.aln" "mini_alien_air" nil)
                      (vec 'air "air:mini_alien:m4b" "bench/mini_alien.aln" "mini_alien_m4b" t)
                      (vec 'm4b-o2 "m4b-o2" "bench/verify/verif_targets.aln" "verif_targets_m4b_o2")
+                     (vec 'air "rmv-fp" "tests/ir_verify/raw_mv_fp.aln" "rmv_fp_m4b" t)
+                     (vec 'm4b-o2 "rmv-fp-o2" "tests/ir_verify/raw_mv_fp.aln" "rmv_fp_m4b_o2")
                      (vec 'native-typing "native-typing")
                      (vec 'ct-leaf "ct-leaf")
                      (vec 'fpre-dec "fpre-dec")
@@ -2956,6 +2958,8 @@
                                    (cond
                                      ((null (at ra64 0)) (values nil (cat "AArch64 MIR verification failed: " (str (at ra64 4)))))
                                      ((null (at cl 0)) (values nil (cat "CT leaf auditor unit failed: " (str (at cl 1)))))
+                                     ((not (at (get rmap "rmv-fp") 0)) (values nil (at (get rmap "rmv-fp") 1)))
+                                     ((not (at (get rmap "rmv-fp-o2") 0)) (values nil (at (get rmap "rmv-fp-o2") 1)))
                                      ((not (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 0))
                                       (values nil (cat "Shaken -O2 self-test: " (at (get-or rmap "m4b-o2" (vec nil "missing worker result")) 1))))
                                      ((not (at (get-or rmap "native-typing" (vec nil "missing worker result")) 0)) (values nil (cat "Compiler AIR typing self-test: " (at (get-or rmap "native-typing" (vec nil "missing worker result")) 1))))

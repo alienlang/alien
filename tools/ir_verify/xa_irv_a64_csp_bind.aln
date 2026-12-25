@@ -861,8 +861,8 @@
     (and (fx> be bs) (fx<= (fx- be bs) 3) (eq (car (at v (fx- be 1))) 'b))))
 
 ;; Refine GPR `r` in `st` to constant `(k . k)` along a proven equality edge when `r` is not a frame address or
-;; clobbered/stale, and either `r` is unnamed/non-GC-safe or (`edge-p` and `r < 19`) `k` is nil/t (`7`/`15`) and
-;; `r`'s SSA names are dead at `bid` or still held in a root register.
+;; clobbered/stale, and either `r` is non-GC-safe with no live SSA names at `bid` or (`edge-p` and `r < 19`) `k` is
+;; nil/t (`7`/`15`) and `r`'s SSA names are dead at `bid` or still held in a root register.
 (def- xav-a64-csp-refine-const ((st vec) (r i64) (k i64) (ax vec) (bid i64) (edge-p bool)) -> vec
   (if (or (fx< r 0) (fx>= r 31))
     st
@@ -870,7 +870,7 @@
           (gcs (at ax 8)))
       (cond
         ((or (xav-a64-csp-frame-tok-p cur) (eq cur 'clob) (eq cur 'stale)) st)
-        ((not (xav-a64-csp-gc-safe-p cur gcs)) (put st r (cons 'k k)))
+        ((and (not (xav-a64-csp-gc-safe-p cur gcs)) (xav-a64-csp-tok-dead-at-p cur ax bid)) (put st r (cons 'k k)))
         ((and edge-p (fx< r 19) (or (fx= k 7) (fx= k 15))
               (or (xav-a64-csp-tok-dead-at-p cur ax bid) (xav-a64-csp-held-elsewhere-p st r (xav-a64-csp-tnames cur))))
          (put st r (cons 'k k)))
@@ -2864,31 +2864,19 @@
 
 ;; (`xav-a64-step-sa-ldp-ex` lives in `tools/xa_ir_verify.aln`.)
 
+;; Evaluate 4 packed 10-bit lanes in `w` against `in10`, setting bits `b, 2b, 4b, 8b` while `b < lim`.
+(def- xav-a64-sa-eval4 ((w i64) (in10 i64) (b i64) (lim i64) (acc i64)) -> i64
+  (if (fx>= b lim) acc
+    (xav-a64-sa-eval4 (fxshr w 10) in10 (fxshl b 1) lim (if (fx= (fxand (fxand w 1023) in10) 0) acc (fxor acc b)))))
+
 ;; Evaluate a precomputed 6-element summary `sv` at a call site with caller's 10-bit `sa` input mask `in10` in O(1),
 ;; returning packed 41-bit `(g-ret-8 | (f-ret-32 << 8) | (tc-out << 40))`.
 (def xav-a64-sa-eval-sum ((sv vec) (in10 i64)) -> i64
   (let ((gen (at sv 0)))
-    (if (fx= in10 0)
-      gen
-      (let* ((g0 (at sv 1)) (g1 (at sv 2))
-             (f0 (at sv 3)) (f1 (at sv 4))
+    (if (fx= in10 0) gen
+      (let* ((gr (xav-a64-sa-eval4 (at sv 2) in10 16 256 (xav-a64-sa-eval4 (at sv 1) in10 1 16 0)))
+             (fr0 (xav-a64-sa-eval4 (at sv 4) in10 16 256 (xav-a64-sa-eval4 (at sv 3) in10 1 16 0)))
              (meta (at sv 5))
-             (gr (fxor (if (fx= (fxand (fxand g0 1023) in10) 0) 0 1)
-                   (fxor (if (fx= (fxand (fxand (fxshr g0 10) 1023) in10) 0) 0 2)
-                     (fxor (if (fx= (fxand (fxand (fxshr g0 20) 1023) in10) 0) 0 4)
-                       (fxor (if (fx= (fxand (fxand (fxshr g0 30) 1023) in10) 0) 0 8)
-                         (fxor (if (fx= (fxand (fxand g1 1023) in10) 0) 0 16)
-                           (fxor (if (fx= (fxand (fxand (fxshr g1 10) 1023) in10) 0) 0 32)
-                             (fxor (if (fx= (fxand (fxand (fxshr g1 20) 1023) in10) 0) 0 64)
-                               (if (fx= (fxand (fxand (fxshr g1 30) 1023) in10) 0) 0 128)))))))))
-             (fr0 (fxor (if (fx= (fxand (fxand f0 1023) in10) 0) 0 1)
-                    (fxor (if (fx= (fxand (fxand (fxshr f0 10) 1023) in10) 0) 0 2)
-                      (fxor (if (fx= (fxand (fxand (fxshr f0 20) 1023) in10) 0) 0 4)
-                        (fxor (if (fx= (fxand (fxand (fxshr f0 30) 1023) in10) 0) 0 8)
-                          (fxor (if (fx= (fxand (fxand f1 1023) in10) 0) 0 16)
-                            (fxor (if (fx= (fxand (fxand (fxshr f1 10) 1023) in10) 0) 0 32)
-                              (fxor (if (fx= (fxand (fxand (fxshr f1 20) 1023) in10) 0) 0 64)
-                                (if (fx= (fxand (fxand (fxshr f1 30) 1023) in10) 0) 0 128)))))))))
              (fhi (if (fx= (fxand (fxand (fxshr meta 20) 1023) in10) 0) 0 (fxshl (fxand (fxshr meta 30) 65535) 16)))
              (tco (if (fx= (fxand (fxand (fxshr meta 10) 1023) in10) 0) 0 1099511627776)))
         (fxor gen (fxor gr (fxor (fxshl (fxor fr0 fhi) 8) tco)))))))

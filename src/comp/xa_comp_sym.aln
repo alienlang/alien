@@ -2093,7 +2093,7 @@
         (if (not (nth 2 sc)) (if pk (cons d1 (xa-air-twin-pk-fold (list dfn d1) pk)) d1)
           (let* ((f2 (xa-air-opt-rebuild-fn-bi d1 (nth 0 sc) (nth 1 sc))) (fb (xa-air-fn-blocks f2)) (nb (vec-len fb))
                  (sr (xa-air-opt-l-sr-with-rr fb (xa-air-fn-valtbl f2) (xa-air-fn-blkidx f2) (nth 3 sc)
-                       (if (fx<= nb 1) nil (xa-air-opt-has-handler-p fb 0 nb)) (xa-air-opt-wasm-div-p f2)))
+                       (if (fx<= nb 1) nil (xa-air-opt-has-handler-p fb 0 nb)) (xa-air-opt-sr-mode f2)))
                  (cd (xa-air-opt-l-cfg-dce-blks (nth 0 sr) (xa-air-fn-blkidx f2)
                        (if (xa-air-opt-no-eq-p f2) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase)))
                  (out (if (or (nth 1 sr) (nth 2 cd)) (xa-air-opt-sync-sig-params (xa-air-opt-rebuild-fn-bi f2 (nth 0 cd) (nth 1 cd))) f2)))

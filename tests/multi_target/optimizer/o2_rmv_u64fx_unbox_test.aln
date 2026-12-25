@@ -1,0 +1,676 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/o2_rmv_u64fx_unbox_test.aln -- P1 -O2 raw-mv & u64->fx/fit61 multi-target gate.
+;;; Verifies:
+;;;   1) Multi-value `_rmv` / `ret_sroa` / `fixnum_callee` direct register returns, boundary tailcall bridging
+;;;      (pinned in -O2 AIR-L), PTW + raw-mv writable-vector loop specialization (pinned in -O2 AIR-L),
+;;;      GC root safety under tight `--gc-size 65536`, exceptions, negative/overflow BigInts, and HOF calls.
+;;;   2) Entry-block `b0` single-backedge loop C1 soundness repros (`c1-step` & `boom-b0-big`) plus boundary
+;;;      witnesses for every `u60`/`fit61`/`n59`, `l.mul.ovf 8`, `l.shr` zero-fold, edge-refinement, join,
+;;;      shared-`val.bits` select, and `fixnump` branch guard.
+;;;   3) Live runtime parity across x86-64 (-O1, -O2, -Os, GC64K), AArch64 QEMU (-O1, -O2, -Os),
+;;;      and Wasm32 WASI Node (-O1, -O2, -Os), `--verify-ir`, and -O2 AIR-L pins (0 skips under ALIEN_NO_SKIP=1).
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return env var value when non-empty, else fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name))) (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; Print PASS/FAIL line and return 0 on pass, 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (progn
+    (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+    (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 400 "..."))))
+    (if ok 0 1)))
+
+;; Locate an external tool via env override or `sh/which`.
+(def- find-tool ((env-name str) (bin-name str)) -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv env-name)))
+    (if (and (stringp ov) (fx> (len ov) 0) (sh/safe-exe-p ov)) ov (sh/which bin-name))))
+
+;; Extract AIR-L block for function `name` from emitted AIR-L text `air`.
+(def- extract-air-fn ((air str) (name str)) -> str
+  (let ((p0 (string-find air (cat "  (func " (cat name " ")) 0)))
+    (if (fx< p0 0) ""
+      (let ((p1 (string-find air "\n  (func " (fx+ p0 8))))
+        (if (fx< p1 0) (sub air p0 (len air)) (sub air p0 p1))))))
+
+;; Extract one basic block `bname` from AIR-L function text `fn-txt`.
+(def- extract-air-blk ((fn-txt str) (bname str)) -> str
+  (let ((p0 (string-find fn-txt (cat "    (block " (cat bname " ")) 0)))
+    (if (fx< p0 0) ""
+      (let ((p1 (string-find fn-txt "\n    (block " (fx+ p0 11))))
+        (if (fx< p1 0) (sub fn-txt p0 (len fn-txt)) (sub fn-txt p0 p1))))))
+
+;; Fixture part 1: raw-mv, boundary tailcall bridging, PTW + raw-mv, ret_sroa, GC, and exceptions.
+(def- fixture-mv-src () -> str
+  (string-join
+    (list
+      "(import internal_util :as iu)"
+      ""
+      ";; Runtime opacity helpers preventing -O2 constant folding and if->select collapsing of witnesses."
+      "(def- hide ((x any)) -> any (car (reverse (list x x))))"
+      "(def- noise ((x any)) -> i64 (len (list x x)))"
+      "(def- probe ((tag str) (v any)) -> str"
+      "  (cat tag (cat \":\" (cat (if (fixnump v) \"F\" \"B\") (cat \":\" (str v))))))"
+      ""
+      ";; 1) Exported typed multi-return callee (direct loop calls + higher-order indirect call)."
+      "(def mv-step ((n i64) (a i64) (b i64) (c i64)) -> (values i64 i64 i64)"
+      "  (if (fx<= n 0) (values a b c)"
+      "    (mv-step (fx- n 1) (fx+ a (fxand b 255)) (fxxor b (fx+ c 7)) (fx+ c (fxand a 15)))))"
+      ""
+      ";; 2) Exported untyped multi-return callee (fixnums, negatives, BigInt overflow)."
+      "(def mv-untyped (x y)"
+      "  (if (= x 0) (values y (- 0 y)) (values (+ x y) (- x y))))"
+      ""
+      ";; 3) ret_sroa pair producer called in loop and directly."
+      "(def pair-step ((n i64) (a i64) (b i64)) -> (pair i64 i64)"
+      "  (if (fx<= n 0) (cons a b)"
+      "    (pair-step (fx- n 1) (fx+ a (fxand b 63)) (fxxor b (fx+ a 11)))))"
+      ""
+      ";; 4) Multi-return GC-allocating callee (tight --gc-size 65536 stress)."
+      "(def- mv-gc-alloc ((i i64) (acc i64)) -> (values any any i64)"
+      "  (let* ((xs (list i (fx+ i 1) (fx+ i 2)))"
+      "         (st (cat \"k\" (str (fxand i 31))))"
+      "         (sm (fx+ acc (fx+ (car xs) (len st)))))"
+      "    (values xs st sm)))"
+      "(def- mv-gc-loop ((i i64) (n i64) (acc i64) (last-s str)) -> any"
+      "  (if (fx>= i n) (list acc last-s)"
+      "    (bind (xs st sm) (mv-gc-alloc i acc)"
+      "      (mv-gc-loop (fx+ i 1) n (fx+ sm (car (cdr xs))) st))))"
+      ""
+      ";; 5) Multi-return exception callee."
+      "(def mv-may-throw ((x i64) (y i64)) -> (values i64 i64) !try"
+      "  (if (fx< x 0) (error \"neg-mv\") (values (fx+ x y) (fx- x y))))"
+      ""
+      ";; 6) Hot loop calling mv-step, mv-untyped, and pair-step."
+      "(def mv-hot-loop ((i i64) (n i64) (a i64) (b i64) (c i64)) -> i64"
+      "  (if (fx>= i n) (fx+ a (fx+ b c))"
+      "    (bind (na nb nc) (mv-step 3 a b c)"
+      "      (bind (u0 u1) (mv-untyped (fxand na 65535) (fxand nb 65535))"
+      "        (let ((pr (pair-step 3 u0 u1)))"
+      "          (mv-hot-loop (fx+ i 1) n (car pr) (cdr pr) (fxand (fx+ nc i) 1023)))))))"
+      ""
+      ";; 7) Boundary tailcall-bridging fixture: private self-looping raw-mv worker called both"
+      ";;    directly in a hot loop (dc) and in tail position from exported wrapper br-wrap (HOF)."
+      "(def- br-work ((n i64) (a i64) (b i64)) -> (values i64 i64)"
+      "  (if (fx<= n 0) (values a b)"
+      "    (br-work (fx- n 1) (fx+ a (fxand b 31)) (fxxor b (fx+ a 13)))))"
+      "(def br-wrap ((n i64) (a i64) (b i64)) -> (values i64 i64) (br-work n a b))"
+      "(def- br-direct-loop ((i i64) (n i64) (a i64) (b i64)) -> i64"
+      "  (if (fx>= i n) (fx+ a b)"
+      "    (bind (na nb) (br-work 4 a b) (br-direct-loop (fx+ i 1) n na nb))))"
+      "(def- call-ho-2 ((f any) (n i64) (a i64) (b i64)) -> i64"
+      "  (bind (x y) (funcall f n a b) (fx+ x y)))"
+      "(def- call-ho-3 ((f any) (n i64) (a i64) (b i64) (c i64)) -> i64"
+      "  (bind (r0 r1 r2) (funcall f n a b c) (fx+ r0 (fx+ r1 r2))))"
+      ""
+      ";; 8) PTW + raw-mv writable-vector loop fixture (pins ptw_go -> __pwf carrying raw-mv ABI)."
+      "(def- ptw-rmv-u8 ((src &u8-vec) (dst !u8-vec) (i i64) (n i64) (acc i64)) -> (values u8-vec i64)"
+      "  (if (fx>= i n) (values dst acc)"
+      "    (let* ((a (u8-vec-ref src i))"
+      "           (b (u8-vec-ref dst (fxand (fx+ i acc) (fx- n 1))))"
+      "           (c (fxand (fxxor a (fx+ b i)) 255))"
+      "           ((dst1 !u8-vec) (u8-vec-set dst i c)))"
+      "      (ptw-rmv-u8 src dst1 (fx+ i 1) n (fx+ acc c)))))"
+      "(def ptw-rmv-run ((src &u8-vec) (dst !u8-vec) (n i64)) -> (values u8-vec i64)"
+      "  (ptw-rmv-u8 src dst 0 n 0))"
+      ""
+      ";; 8b) C1 recursive multi-value self-edge slot-permutation witnesses (`rot` + `rotate`)."
+      ";;     Must keep all permuted slots tagged `val` so cons cells never lose pointer tag or fold `fixnump` to `t`."
+      "(def- rot ((n i64)) -> (values any any any any)"
+      "  (if (fx<= n 0) (values 2 (cons 3 4) 27 1)"
+      "    (bind (a b c d) (rot (fx- n 1)) (values b c d a))))"
+      "(def- rotate ((n i64) (p any)) -> (values any any any)"
+      "  (if (fx<= n 0) (values 10 20 p)"
+      "    (bind (a b c) (rotate (fx- n 1) p) (values b c a))))"
+      "(def- wit-c1-rot () -> str"
+      "  (bind (a b c d) (rot (hide 3))"
+      "    (bind (r0 r1 r2) (rotate (hide 2) (cons 7 8))"
+      "      (cat (str (list a b c d)) (cat \"|\" (cat (if (and (pairp c) (not (fixnump c))) \"P\" \"BAD\")"
+      "           (cat \"|\" (cat (str (list r0 r1 r2)) (cat \"|\" (if (and (pairp r0) (not (fixnump r0)) (= (car r0) 7) (= (cdr r0) 8)) \"P\" \"BAD\"))))))))))")
+    "\n"))
+
+;; Fixture part 2: C1 entry-block single-backedge repros + hot u64fx loop + 19 mutant boundary witnesses.
+(def- fixture-u64-src () -> str
+  (string-join
+    (list
+      ";; 9) Entry-block loop header with single backedge (br (l.ult x 1000) entry)."
+      "(def- c1-step ((x int) (i i64) (acc any)) -> any"
+      "  (let* ((acc2 (cons (u64 x) acc)) (j (fx+ i 1)))"
+      "    (cond ((fx>= j 4) acc2) ((u64< x (u64 1000)) (c1-step x j acc2)) (t acc2))))"
+      ""
+      ";; 10) Entry-block loop header with u64<= backedge on u64_max and 2^60."
+      "(def- boom-b0-big ((x int) (n i64) (acc any)) -> any"
+      "  (let ((b (u64+ x (u64 0))))"
+      "    (if (and (fx> n 0) (u64<= x (u64 1023))) (boom-b0-big x (fx- n 1) (cons b acc)) (cons b acc))))"
+      ""
+      ";; 11) Proven-u60 + dynamic shared-val.bits fixnump hot loop (0 rt_*64_to_val in -O2 AIR-L)."
+      "(def- u64fx-hot-loop ((i i64) (n i64) (w int) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((w1 (u64+ (u64* w 6364136223846793005) 1442695040888963407))"
+      "           (b0 (iu/u64->fx (u64-and w1 (u64 255))))"
+      "           (b1 (iu/u64->fx (u64-and (u64-shr w1 (u64 32)) (u64 65535))))"
+      "           (b2 (let ((u (u64->i64 (u64-and w1 (u64 72057594037927935))))) (if (fixnump u) u 0)))"
+      "           (b3 (let ((u (u64-and (u64-or (u64-shl (u64 b0) (u64 16)) (u64 b1)) (u64 16777215))))"
+      "                 (if (fixnump u) u (error \"impossible\"))))"
+      "           (b4 (iu/u64->fx (u64-and (u64-div w1 65536) (u64 4095))))"
+      "           (dyn1 (let ((u (u64-and w1 (u64 2305843009213693951)))) (if (fixnump u) (fxand u 1023) 0)))"
+      "           (dyn2 (let ((u (u64-and (u64-shr w1 (u64 2)) (u64 2305843009213693951)))) (if (fixnump u) (fxand u 31) 0)))"
+      "           (z0 (iu/u64->fx (u64-shr (u64-and w1 (u64 255)) (u64 16))))"
+      "           (s0 (fx+ (fx+ b0 b1) (fx+ (fxand b2 1023) (fx+ b3 (fx+ b4 (fx+ dyn1 (fx+ dyn2 z0))))))))"
+      "      (u64fx-hot-loop (fx+ i 1) n w1 (fx+ acc s0)))))"
+      ""
+      ";; 12) Boundary witnesses killing arithmetic/width/shift/div/rem/join/polarity/multi-pred/mul.ovf/select/br mutants."
+      "(def- wit-mul8-ovf ((x any)) -> any (* x 8))"
+      "(def- wit-edge-pol ((x int)) -> any (if (u64< x (u64 1000)) (u64+ x (u64 1)) (u64+ x (u64 0))))"
+      "(def- wit-edge-ule ((x int)) -> any (if (u64<= x (u64 1152921504606846975)) (u64+ x (u64 0)) (u64+ x (u64 1))))"
+      "(def- wit-multi-pred ((c bool) (x int)) -> any (if (or (u64< x (u64 1000)) c) (u64+ x (u64 0)) (u64 0)))"
+      "(def- wit-join-max ((flag bool) (x int) (y int)) -> str"
+      "  (let* ((a (if flag (u64-and x 255) (u64-and y 576460752303423487)))"
+      "         (b (if flag (u64-and x 255) (u64-and y 1152921504606846975)))"
+      "         (sh (u64-shr a 16))"
+      "         (sm (u64+ b b)))"
+      "    (cat (probe \"jsh\" sh) (cat \"|\" (probe \"jsm\" sm)))))"
+      "(def- wit-vb-guards ((x int)) -> str"
+      "  (let* ((u1 (u64+ x (u64 0)))"
+      "         (s1 (if (fixnump u1) (fxand u1 1023) -5))"
+      "         (u2 (u64+ x (u64 0)))"
+      "         (s2 (if (fixnump u2) (fx+ u2 u2) -11))"
+      "         (u3 (u64+ x (u64 0)))"
+      "         (s3 (if (fixnump u3) 7 (if (eq u3 nil) 1 2)))"
+      "         (u4 (u64+ x (u64 0)))"
+      "         (s4 (if (fixnump u4) (fx+ u4 1) (if (u64> u4 (u64 0)) -3 -4))))"
+      "    (string-join (list (str s1) (probe \"u1\" u1) (str s2) (str s3) (str s4) (probe \"u4\" u4)) \",\")))"
+      "(def- wit-arith-bounds () -> str"
+      "  (let* ((u60m (hide 1152921504606846975))"
+      "         (u59m (hide 576460752303423487))"
+      "         (u60 (hide 1152921504606846976))"
+      "         (u63 (hide 9223372036854775808))"
+      "         (umax (hide 18446744073709551615))"
+      "         (w-add60 (u64+ (u64-and u60m 1152921504606846975) (u64-and u60m 1152921504606846975)))"
+      "         (w-add59 (u64+ (u64-and u59m 576460752303423487) (u64-and u59m 576460752303423487)))"
+      "         (w-sub-u (u64- (u64-and (hide 1) 255) (u64-and (hide 5) 255)))"
+      "         (w-sub-s (u64->i64 (u64- (u64-and (hide 1) 255) (u64-and (hide 5) 255))))"
+      "         (w-mul61 (u64* (u64-and (hide 2147483647) 2147483647) (u64-and (hide 1073741823) 1073741823)))"
+      "         (w-shl61 (u64-shl (u64-and (hide 1) 1) 60))"
+      "         (w-shr61 (u64-shr u63 3))"
+      "         (w-shr60 (u64-shr umax 4))"
+      "         (w-sar2 (u64->i64 (u64-sar u63 2)))"
+      "         (w-sar3u (u64-sar u63 3))"
+      "         (w-sar4u (u64-sar u63 4))"
+      "         (w-ud15 (u64-div umax 15))"
+      "         (w-ud8 (u64-div umax 8))"
+      "         (w-ud16 (u64-div umax 16))"
+      "         (w-ur60p (u64-rem u60 1152921504606846977))"
+      "         (w-ur61 (u64-rem u60 2305843009213693952))"
+      "         (w-ur60 (u64-rem umax 1152921504606846976))"
+      "         (w-shz7 (u64-shr (u64-and (hide 255) 255) 7))"
+      "         (w-shz8 (u64-shr (u64-and (hide 255) 255) 8))"
+      "         (w-ovf8p (wit-mul8-ovf (hide 288230376151711744)))"
+      "         (w-ovf8n (wit-mul8-ovf (hide -288230376151711744))))"
+      "    (string-join"
+      "      (list (probe \"a60\" w-add60) (probe \"a59\" w-add59) (probe \"subu\" w-sub-u) (probe \"subs\" w-sub-s)"
+      "            (probe \"m61\" w-mul61) (probe \"sl61\" w-shl61) (probe \"sr61\" w-shr61) (probe \"sr60\" w-shr60)"
+      "            (probe \"sar2\" w-sar2) (probe \"sar3u\" w-sar3u) (probe \"sar4u\" w-sar4u)"
+      "            (probe \"ud15\" w-ud15) (probe \"ud8\" w-ud8) (probe \"ud16\" w-ud16)"
+      "            (probe \"ur60p\" w-ur60p) (probe \"ur61\" w-ur61) (probe \"ur60\" w-ur60)"
+      "            (probe \"shz7\" w-shz7) (probe \"shz8\" w-shz8)"
+      "            (probe \"ov8p\" w-ovf8p) (probe \"ov8n\" w-ovf8n)) \"|\")))")
+    "\n"))
+
+;; Fixture part 2b: L1 soundness boundary pins (join fit61/u60, n59 add/sub, bitwise, select, u64->i64 fixnump, edge hi).
+(def- fixture-pins-src () -> str
+  (string-join
+    (list
+      "(def- wit-edge-ult-hi ((x int)) -> any (if (u64< x (u64 1152921504606846977)) (u64+ x (u64 0)) (u64 0)))"
+      "(def- wit-edge-ule-hi ((x int)) -> any (if (u64<= x (u64 1152921504606846976)) (u64+ x (u64 0)) (u64 0)))"
+      "(def- wit-join-n59 ((flag bool) (x int) (y int)) -> any"
+      "  (let ((a (if flag (progn (noise x) (u64-sar x 3)) (u64-sar y 4))))"
+      "    (u64->i64 (u64+ a a))))"
+      "(def- wit-sel-fit61 ((flag bool) (x int) (y int)) -> any"
+      "  (let* ((a (u64-sar x 2)) (b (u64-sar y 3)))"
+      "    (u64->i64 (if flag a b))))"
+      "(def- wit-shz-k ((x int)) -> any"
+      "  (cons (u64-shr (u64-and x -3) 64) (u64-shr (u64-and x -3) 63)))"
+      "(def- pin-join ((w int)) -> any (u64->i64 w))"
+      "(def- pin-join-u64 ((w int)) -> any (u64 w))"
+      "(def- wit-u64-i64-pins () -> str"
+      "  (let* ((u60m (hide 1152921504606846975)) (u60 (hide 1152921504606846976))"
+      "         (u63 (hide 9223372036854775808))"
+      "         (pj1 (pin-join (hide 4611686018427387907)))"
+      "         (pj2 (pin-join (hide -4611686018427387907)))"
+      "         (pj3 (pin-join (hide 1152921504606846976)))"
+      "         (pj4 (pin-join (hide -1152921504606846977)))"
+      "         (pj5 (pin-join (hide 1152921504606846975)))"
+      "         (pj6 (pin-join (hide -1152921504606846976)))"
+      "         (pj7 (pin-join (hide 18446744073709551615)))"
+      "         (pu1 (pin-join-u64 (hide 4611686018427387907)))"
+      "         (pu2 (pin-join-u64 (hide 1152921504606846976)))"
+      "         (pu3 (pin-join-u64 (hide -1)))"
+      "         (pu4 (pin-join-u64 (hide 1152921504606846975)))"
+      "         (an59 (u64->i64 (u64+ (u64-sar u63 4) (u64-sar u63 4))))"
+      "         (af61 (u64->i64 (u64+ (u64-sar u63 3) (u64-sar u63 3))))"
+      "         (sf61 (u64->i64 (u64- (u64-and u60m 1152921504606846975) (u64-sar u63 3))))"
+      "         (orb (u64->i64 (u64-or (u64-sar u63 2) (u64-and (hide 15) 15))))"
+      "         (anb (u64->i64 (u64-and (u64-sar u63 2) (u64-sar u63 3))))"
+      "         (xrb (u64->i64 (u64-xor (u64-sar u63 2) (u64-and (hide 7) 7))))"
+      "         (oru (u64 (u64-or (u64-and (hide 255) 255) u60)))"
+      "         (selm (u64->i64 (if (hide nil) (u64-sar u63 4) (u64-sar u63 2))))"
+      "         (fmok (let ((u (u64->i64 (hide (u64 17293822569102704640))))) (if (fixnump u) u -88)))"
+      "         (fmov (let ((u (u64->i64 (hide (u64 17293822569102704639))))) (if (fixnump u) u -88)))"
+      "         (fpov (let ((u (u64->i64 u60))) (if (fixnump u) (fx+ u 1) -77)))"
+      "         (snu (u64 (u64-sar (hide -5) 1))) (sni (u64->i64 (u64-sar (hide -5) 1)))"
+      "         (spu (u64 (u64-sar (u64-and (hide 100) 255) 2)))"
+      "         (jn59 (wit-join-n59 (hide t) (hide 9223372036854775807) (hide 40)))"
+      "         (slf61 (wit-sel-fit61 (hide t) (hide 9223372036854775807) (hide 40)))"
+      "         (shzk (wit-shz-k (hide 18446744073709551615)))"
+      "         (shz0 (u64-shr (u64-and (hide 18446744073709551615) 1) 64)))"
+      "    (string-join"
+      "      (list (probe \"pj1\" pj1) (probe \"pj2\" pj2) (probe \"pj3\" pj3) (probe \"pj4\" pj4)"
+      "            (probe \"pj5\" pj5) (probe \"pj6\" pj6) (probe \"pj7\" pj7)"
+      "            (probe \"pu1\" pu1) (probe \"pu2\" pu2) (probe \"pu3\" pu3) (probe \"pu4\" pu4)"
+      "            (probe \"an59\" an59) (probe \"af61\" af61) (probe \"sf61\" sf61)"
+      "            (probe \"orb\" orb) (probe \"anb\" anb) (probe \"xrb\" xrb) (probe \"oru\" oru)"
+      "            (probe \"selm\" selm) (str fmok) (str fmov) (str fpov)"
+      "            (probe \"snu\" snu) (probe \"sni\" sni) (probe \"spu\" spu)"
+      "            (probe \"jn59\" jn59) (probe \"slf61\" slf61)"
+      "            (probe \"shzka\" (car shzk)) (probe \"shzkb\" (cdr shzk)) (probe \"shz0\" shz0)"
+      "            (probe \"euhi\" (wit-edge-ult-hi (hide (u64 1152921504606846976))))"
+      "            (probe \"elehi\" (wit-edge-ule-hi (hide (u64 1152921504606846976))))) \"|\")))")
+    "\n"))
+
+;; Fixture part 3: u64/i64 edge cases and main runner.
+(def- fixture-main-src () -> str
+  (string-join
+    (list
+      "(def- u64-edge-cases ((z i64)) -> str"
+      "  (let* ((u0 (u64+ (u64 z) (u64 0))) (u1 (u64+ (u64 z) (u64 1)))"
+      "         (u60m (u64+ (u64 z) (u64 1152921504606846975)))"
+      "         (u60 (u64-shl (u64+ (u64 z) (u64 1)) (u64 60)))"
+      "         (u61m (u64- (u64-shl (u64+ (u64 z) (u64 1)) (u64 61)) (u64 1)))"
+      "         (u63 (u64-shl (u64+ (u64 z) (u64 1)) (u64 63)))"
+      "         (umax (u64-not (u64+ (u64 z) (u64 0))))"
+      "         (sel-fit (if (fixnump u60m) (fxand u60m 1023) -7))"
+      "         (sel-big (if (fixnump u60) (fxand u60 1023) -7))"
+      "         (sel-max (if (fixnump umax) (fxand umax 1023) -9)))"
+      "    (string-join (list (probe \"u0\" u0) (probe \"u1\" u1) (probe \"u60m\" u60m) (probe \"u60\" u60)"
+      "                       (probe \"u61m\" u61m) (probe \"u63\" u63) (probe \"umax\" umax)"
+      "                       (cat \"sel=\" (cat (str sel-fit) (cat \",\" (cat (str sel-big) (cat \",\" (str sel-max))))))) \"|\")))"
+      ""
+      "(def- i64-edge-cases ((z i64)) -> str"
+      "  (let* ((min-fx -1152921504606846976) (max-fx 1152921504606846975)"
+      "         (big-p (+ max-fx (fx+ z 1))) (big-n (- min-fx (fx+ z 1)))"
+      "         (mv-ov (bind (p q) (mv-untyped max-fx (fx+ z 1)) (cat (str p) (cat \",\" (str q)))))"
+      "         (mv-ng (bind (p q) (mv-untyped min-fx (fx+ z -1)) (cat (str p) (cat \",\" (str q))))))"
+      "    (string-join (list (probe \"minfx\" min-fx) (probe \"maxfx\" max-fx) (probe \"bigp\" big-p)"
+      "                       (probe \"bign\" big-n) (cat \"mvov=\" mv-ov) (cat \"mvng=\" mv-ng)) \"|\")))"
+      ""
+      "(def- run-all () -> str !try"
+      "  (let* ((mvr (mv-hot-loop 0 2000 1 2 3))"
+      "         (hor (call-ho-3 mv-step 3 10 20 30))"
+      "         (brd (br-direct-loop 0 50 1 2))"
+      "         (brh (call-ho-2 br-wrap 5 3 4))"
+      "         (s0 (u8-vec-make 32 7))"
+      "         ((d0a !u8-vec) (u8-vec-make 32 3))"
+      "         ((d0b !u8-vec) (u8-vec-make 32 5))"
+      "         (pt1 (bind (v1 a1) (ptw-rmv-u8 s0 d0a 0 32 0) (cat (str (u8-vec-ref v1 31)) (cat \":\" (str a1)))))"
+      "         (pt2 (bind (v2 a2) (ptw-rmv-run s0 d0b 32) (cat (str (u8-vec-ref v2 31)) (cat \":\" (str a2)))))"
+      "         (gcr (mv-gc-loop 0 600 0 \"\"))"
+      "         (ex1 (let ((r (xa-try (lambda () (bind (a b) (mv-may-throw 9 4) (fx+ a b))))))"
+      "                (if (eq (at r 0) 'ok) (str (at r 1)) \"ERR\")))"
+      "         (ex2 (let ((r (xa-try (lambda () (bind (a b) (mv-may-throw -3 4) (fx+ a b))))))"
+      "                (if (eq (at r 0) 'err) \"CAUGHT\" \"MISS\")))"
+      "         (u64r (u64fx-hot-loop 0 2000 (u64 123456789) 0))"
+      "         (c1a (c1-step (u64 5) 0 nil))"
+      "         (c1b (c1-step (u64 18446744073709551000) 0 nil))"
+      "         (c1c (c1-step (u64 1152921504606846976) 0 nil))"
+      "         (b0a (boom-b0-big (u64 7) 3 nil))"
+      "         (b0b (boom-b0-big (u64 18446744073709551615) 3 nil))"
+      "         (b0c (boom-b0-big (u64 1152921504606846976) 3 nil))"
+      "         (c1s (string-join (list (probe \"c1a\" (car c1a)) (str (len c1a))"
+      "                                 (probe \"c1b\" (car c1b)) (probe \"c1c\" (car c1c))"
+      "                                 (probe \"b0a\" (car b0a)) (str (len b0a))"
+      "                                 (probe \"b0b\" (car b0b)) (probe \"b0c\" (car b0c))) \"|\"))"
+      "         (ep (string-join (list (probe \"ep1\" (wit-edge-pol (hide (u64 1152921504606846976))))"
+      "                                (probe \"ep2\" (wit-edge-pol (hide (u64 18446744073709551615))))"
+      "                                (probe \"ep3\" (wit-edge-pol (hide (u64 1000))))"
+      "                                (probe \"ep4\" (wit-edge-pol (hide (u64 7))))"
+      "                                (probe \"eu1\" (wit-edge-ule (hide (u64 1152921504606846976))))"
+      "                                (probe \"eu2\" (wit-edge-ule (hide (u64 1152921504606846975))))"
+      "                                (probe \"mp1\" (wit-multi-pred (hide t) (hide (u64 18446744073709551615))))"
+      "                                (probe \"mp2\" (wit-multi-pred (hide t) (hide (u64 1152921504606846976))))) \"|\"))"
+      "         (jm (wit-join-max (hide nil) (hide (u64 12)) (hide (u64 18446744073709551615))))"
+      "         (vbg (cat (wit-vb-guards (hide (u64 10))) (cat \"|\" (wit-vb-guards (hide (u64 1152921504606846976)))))))"
+      "    (string-join"
+      "      (list (cat \"mv=\" (str mvr)) (cat \"ho=\" (str hor))"
+      "            (cat \"br=\" (cat (str brd) (cat \",\" (str brh))))"
+      "            (cat \"ptw=\" (cat pt1 (cat \",\" pt2)))"
+      "            (cat \"gc=\" (cat (str (car gcr)) (cat \":\" (car (cdr gcr)))))"
+      "            (cat \"ex=\" (cat ex1 (cat \",\" ex2)))"
+      "            (cat \"rot=\" (wit-c1-rot))"
+      "            (cat \"u64loop=\" (str u64r)) (cat \"c1=\" c1s) (cat \"ep=\" ep)"
+      "            (cat \"jm=\" jm) (cat \"vbg=\" vbg) (cat \"arith=\" (wit-arith-bounds))"
+      "            (cat \"pins=\" (wit-u64-i64-pins))"
+      "            (cat \"uedge=\" (u64-edge-cases 0)) (cat \"iedge=\" (i64-edge-cases 0)))"
+      "      \"\\n\")))"
+      ""
+      "(def xa-cli-main () -> i64 (!io !try) (progn (print (run-all)) 0))")
+    "\n"))
+
+;; Combine the fixture parts into one self-contained test source.
+(def- fixture-src () -> str
+  (string-join (list (fixture-mv-src) (fixture-u64-src) (fixture-pins-src) (fixture-main-src)) "\n\n"))
+
+;; Verify -O2 AIR-L pins: raw-mv promotion, >=1 boundary tailcall bridge, PTW+raw-mv tailcall ABI, and 0 u64 box calls.
+(def- check-airl-pins ((alien str) (src str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((a2 (sh/path-join dir "o2_rmv_u64fx.airl"))
+         (c2 (sys-exec (list alien "--lib-dir" "lib" "--file" src "-O2" "--emit-air-l" "--out" a2) ""))
+         (txt (if (fx= (nth 0 c2) 0) (read-file a2) ""))
+         (f-mv (extract-air-fn txt "mv-hot-loop"))
+         (f-br (extract-air-fn txt "br-wrap"))
+         (f-ptw (extract-air-fn txt "__air_lam_ptw-rmv-u8_rmv"))
+         (b-go (extract-air-blk f-ptw "ptw_go"))
+         (f-pwf (extract-air-fn txt "__air_lam_ptw-rmv-u8_rmv__pwf"))
+         (f-u64 (extract-air-fn txt "u64fx-hot-loop"))
+         (f-jn59 (extract-air-fn txt "wit-join-n59"))
+         (f-slf61 (extract-air-fn txt "wit-sel-fit61"))
+         (has-rmv (and (fx> (len f-mv) 0) (s/contains f-mv "(raw-mv)")))
+         (has-bridge (and (fx> (len f-br) 0) (s/contains f-br "__w13b_u_") (s/contains f-br "(raw-mv)")))
+         (has-ptw-rmv (and (fx> (len b-go) 0) (s/contains b-go "tailcall") (s/contains b-go "__pwf")
+                           (s/contains b-go "(raw-mv)") (fx> (len f-pwf) 0) (s/contains f-pwf "raw-mv")))
+         (has-wit-ops (and (fx> (len f-jn59) 0) (s/contains f-jn59 "(l.add ") (s/contains f-jn59 "rt_w1d_i64_to_val")
+                           (fx> (len f-slf61) 0) (s/contains f-slf61 "(l.select ") (s/contains f-slf61 "rt_w1d_i64_to_val")))
+         (no-u64rt (and (fx> (len f-u64) 0)
+                        (not (s/contains f-u64 "rt_w1d_u64_to_val"))
+                        (not (s/contains f-u64 "rt_w1d_i64_to_val"))
+                        (not (s/contains f-u64 "rt_u64_to_val"))
+                        (not (s/contains f-u64 "rt_i64_to_val")))))
+    (fx+ (ck (and (fx= (nth 0 c2) 0) has-rmv)
+             "x86-64 -O2 AIR-L pin: mv-hot-loop uses raw-mv direct register return ABI"
+             (if (fx= (nth 0 c2) 0) f-mv (nth 2 c2)))
+         (fx+ (ck (and (fx= (nth 0 c2) 0) has-bridge)
+                  "x86-64 -O2 AIR-L pin: br-wrap bridges boundary tailcall to call(raw-mv)+ret (__w13b_u_)"
+                  (if (fx= (nth 0 c2) 0) f-br (nth 2 c2)))
+              (fx+ (ck (and (fx= (nth 0 c2) 0) has-ptw-rmv)
+                       "x86-64 -O2 AIR-L pin: ptw_go -> __air_lam_ptw-rmv-u8_rmv__pwf carries raw-mv ABI"
+                       (if (fx= (nth 0 c2) 0) (cat b-go (cat "\n" f-pwf)) (nth 2 c2)))
+                   (fx+ (ck (and (fx= (nth 0 c2) 0) has-wit-ops)
+                            "x86-64 -O2 AIR-L pin: wit-join-n59 (join+add) & wit-sel-fit61 (l.select) survive opaque hide"
+                            (if (fx= (nth 0 c2) 0) (cat f-jn59 (cat "\n" f-slf61)) (nth 2 c2)))
+                        (ck (and (fx= (nth 0 c2) 0) no-u64rt)
+                            "x86-64 -O2 AIR-L pin: u64fx-hot-loop has 0 rt_*64_to_val boxing calls"
+                            (if (fx= (nth 0 c2) 0) f-u64 (nth 2 c2)))))))))
+
+;; Compile and run native fixture on `tgt` at opt level `opt`, checking exact output against `want`.
+(def- run-target-opt ((alien str) (src str) (dir str) (tgt str) (opt str) (runner (? str)) (want str) (gc-arg (? str))) -> i64 (!io !fs !exec)
+  (let* ((tag (cat tgt (cat "_" (sub opt 1 (len opt)))))
+         (bin (sh/path-join dir (cat "bin_" tag)))
+         (vfy (not (equal opt "-O0")))
+         (cargs (if vfy
+                  (list alien "--lib-dir" "lib" "--target" tgt "--file" src opt "--verify-ir" "--bin" bin)
+                  (list alien "--lib-dir" "lib" "--target" tgt "--file" src opt "--bin" bin)))
+         (cc (sys-exec cargs ""))
+         (cmd (cond ((not (null runner)) (list runner bin))
+                    ((not (null gc-arg)) (list bin "--gc-size" gc-arg))
+                    (t (list bin))))
+         (rr (if (fx= (nth 0 cc) 0) (sys-exec cmd "") (list 1 "" (nth 2 cc))))
+         (out (s/trim (nth 1 rr)))
+         (lbl (cat tgt (cat " " (cat opt (cond ((not (null gc-arg)) (cat " --gc-size " gc-arg))
+                                               (vfy " --verify-ir parity")
+                                               (t " parity")))))))
+    (ck (and (fx= (nth 0 cc) 0) (fx= (nth 0 rr) 0) (equal out want))
+        lbl (cat "rc=" (cat (str (nth 0 cc)) (cat "/" (cat (str (nth 0 rr)) (cat " out=" (cat out (cat " err=" (nth 2 cc)))))))))))
+
+;; Focused hot-function Wasm32 fixture pinning `-O2 --wasm-compact` isolation (keeps user functions hot with `wasm-compact-mod`).
+(def- wc-iso-src () -> str
+  (string-join
+    (list
+      "(def- hide ((x any)) -> any (car (reverse (list x x))))"
+      "(def hot-udiv16 ((x int)) -> any (u64-div x 16))"
+      "(def hot-u64-fx ((i i64) (n i64) (w int) (acc i64)) -> i64"
+      "  (if (fx>= i n) acc"
+      "    (let* ((w1 (u64+ (u64* w 6364136223846793005) 1442695040888963407))"
+      "           (u (u64+ (u64-and w1 (u64 255)) (u64-and w1 (u64 65535))))"
+      "           (v (if (fixnump u) (fx+ u 1) 0)))"
+      "      (hot-u64-fx (fx+ i 1) n w1 (fx+ acc v)))))"
+      "(def- hot-mv-work ((n i64) (a i64) (b i64)) -> (values i64 i64)"
+      "  (if (fx<= n 0) (values a b)"
+      "    (hot-mv-work (fx- n 1) (fx+ a (fxand b 31)) (fxxor b (fx+ a 13)))))"
+      "(def hot-mv-wrap ((n i64) (a i64) (b i64)) -> (values i64 i64) (hot-mv-work n a b))"
+      "(def hot-mv-loop ((i i64) (n i64) (a i64) (b i64)) -> i64"
+      "  (if (fx>= i n) (fx+ a b)"
+      "    (bind (na nb) (hot-mv-wrap 3 a b) (hot-mv-loop (fx+ i 1) n na nb))))"
+      "(def- ho2 ((f any) (n i64) (a i64) (b i64)) -> i64 (bind (x y) (funcall f n a b) (fx+ x y)))"
+      "(def xa-cli-main () -> i64 !io"
+      "  (progn"
+      "    (print (cat (str (hot-udiv16 (hide (u64 18446744073709551615))))"
+      "                (cat \"|\" (cat (str (hot-u64-fx 0 40 (u64 123456789) 0))"
+      "                              (cat \"|\" (cat (str (hot-mv-loop 0 20 1 2))"
+      "                                            (cat \"|\" (str (ho2 hot-mv-wrap 4 3 5)))))))))"
+      "    0))")
+    "\n"))
+
+;; Verify `-O2 --wasm-compact` suppresses all new raw-mv/IPA-mv and u64->fx/u64-div rewrites even on hot `wasm-compact-mod` functions.
+(def- check-wasm-compact-iso ((alien str) (node str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((wsrc (sh/path-join dir "wc_iso.aln"))
+         (_w (write-file wsrc (wc-iso-src)))
+         (d-o2 (sh/path-join dir "tv_w_o2"))
+         (d-wc (sh/path-join dir "tv_w_wc"))
+         (_m1 (sys-exec (list "mkdir" "-p" d-o2 d-wc) ""))
+         (w-o2 (sh/path-join dir "wc_iso_o2.wasm"))
+         (w-wc (sh/path-join dir "wc_iso_wc.wasm"))
+         (c-o2 (sys-exec (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" wsrc "-O2" "--verify-ir"
+                               "--verify-ir-tv-dir" d-o2 "--out-obj" w-o2) ""))
+         (c-wc (sys-exec (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" wsrc "-O2" "--wasm-compact" "--verify-ir"
+                               "--verify-ir-tv-dir" d-wc "--out-obj" w-wc) ""))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const wasi=new WASI({version:'preview1',args:['t']});"
+                  "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                  ".then(({instance})=>wasi.start(instance));"))
+         (r-o2 (if (fx= (nth 0 c-o2) 0) (sys-exec (list node "-e" js w-o2) "") (list 1 "" (nth 2 c-o2))))
+         (r-wc (if (fx= (nth 0 c-wc) 0) (sys-exec (list node "-e" js w-wc) "") (list 1 "" (nth 2 c-wc))))
+         (l-o2 (if (fx= (nth 0 c-o2) 0) (read-file (sh/path-join d-o2 "tv_lmod.sexp")) ""))
+         (l-wc (if (fx= (nth 0 c-wc) 0) (read-file (sh/path-join d-wc "tv_lmod.sexp")) ""))
+         (f-ud-o2 (extract-air-fn l-o2 "hot-udiv16"))
+         (f-ud-wc (extract-air-fn l-wc "hot-udiv16"))
+         (f-fx-o2 (extract-air-fn l-o2 "hot-u64-fx"))
+         (f-fx-wc (extract-air-fn l-wc "hot-u64-fx"))
+         (f-mv-wc (extract-air-fn l-wc "hot-mv-wrap"))
+         (f-ml-wc (extract-air-fn l-wc "hot-mv-loop"))
+         (hot-ok (and (s/contains f-ud-wc "wasm-compact-mod") (not (s/contains f-ud-wc " wasm-compact "))
+                      (not (s/contains f-ud-wc " wasm-compact)"))
+                      (s/contains f-fx-wc "wasm-compact-mod") (not (s/contains f-fx-wc " wasm-compact "))
+                      (not (s/contains f-fx-wc " wasm-compact)"))))
+         (ud-ok (and (not (s/contains f-ud-o2 "rt_w1d_u64_to_val")) (s/contains f-ud-wc "rt_w1d_u64_to_val")))
+         (fx-ok (and (not (s/contains f-fx-o2 "rt_w1d_u64_to_val")) (s/contains f-fx-wc "rt_w1d_u64_to_val")))
+         (mv-ok (and (fx> (len f-mv-wc) 0) (fx> (len f-ml-wc) 0)
+                     (not (s/contains f-mv-wc "__w13b_u_")) (not (s/contains f-mv-wc "(raw-mv)"))
+                     (not (s/contains f-ml-wc "(raw-mv)")) (not (s/contains l-wc "hot-mv-wrap__"))
+                     (not (s/contains l-wc "__ipa_ret_"))))
+         (par-ok (and (fx= (nth 0 r-o2) 0) (fx= (nth 0 r-wc) 0)
+                      (equal (s/trim (nth 1 r-o2)) (s/trim (nth 1 r-wc)))
+                      (s/contains (nth 1 r-wc) "1152921504606846975|"))))
+    (fx+ (ck (and (fx= (nth 0 c-o2) 0) (fx= (nth 0 c-wc) 0) hot-ok ud-ok fx-ok)
+             "wasm32-wasi -O2 --wasm-compact AIR-L pin: hot u64-div 16 & u64fx stay unrewritten (wasm-compact-mod)"
+             (cat f-ud-wc (cat "\n" f-fx-wc)))
+         (ck (and (fx= (nth 0 c-o2) 0) (fx= (nth 0 c-wc) 0) mv-ok par-ok)
+             "wasm32-wasi -O2 --wasm-compact AIR-L + node parity: hot HOF multi-ret stays off raw-mv/IPA-mv"
+             (cat (nth 1 r-o2) (cat " vs " (cat (nth 1 r-wc) (cat "\n" f-mv-wc))))))))
+
+;; Compile and EXECUTE fixture on wasm32-wasi via `node` at opt level `opt` (with optional extra flag `xflag`), checking exact output against `want`.
+(def- run-wasm-opt ((alien str) (node str) (src str) (dir str) (opt str) (xflag (? str)) (want str)) -> i64 (!io !fs !exec)
+  (let* ((tag (cat (sub opt 1 (len opt)) (if (null xflag) "" "_wc")))
+         (w32 (sh/path-join dir (cat "o2_rmv_u64fx_" (cat tag ".wasm"))))
+         (vfy (not (equal opt "-O0")))
+         (args (cond ((not (null xflag))
+                      (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" src opt xflag "--verify-ir" "--out-obj" w32))
+                     (vfy (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" src opt "--verify-ir" "--out-obj" w32))
+                     (t (list alien "--lib-dir" "lib" "--target" "wasm32-wasi" "--file" src opt "--out-obj" w32))))
+         (cc (sys-exec args ""))
+         (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                  "const wasi=new WASI({version:'preview1',args:['t']});"
+                  "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:wasi.wasiImport})"
+                  ".then(({instance})=>wasi.start(instance));"))
+         (rr (if (fx= (nth 0 cc) 0) (sys-exec (list node "-e" js w32) "") (list 1 "" (nth 2 cc))))
+         (out (s/trim (nth 1 rr)))
+         (lbl (cat "wasm32-wasi " (cat opt (cat (if (null xflag) "" (cat " " xflag))
+                                                (if vfy " --verify-ir live node parity" " live node parity"))))))
+    (ck (and (fx= (nth 0 cc) 0) (fx= (nth 0 rr) 0) (equal out want))
+        lbl
+        (cat "rc=" (cat (str (nth 0 cc)) (cat "/" (cat (str (nth 0 rr)) (cat " out=" (cat out (cat " err=" (cat (nth 2 cc) (nth 2 rr))))))))))))
+
+;; Verify all exact expected witness markers in x86-64 -O2 stdout `want`.
+(def- check-want-markers ((want str)) -> bool
+  (and (s/contains want "ex=18,CAUGHT")
+       (s/contains want "rot=(1 2 (3 . 4) 27)|P|((7 . 8) 10 20)|P")
+       (s/contains want "ptw=49:735,35:931")
+       (s/contains want "c1=c1a:F:5|4|c1b:B:18446744073709551000|c1c:B:1152921504606846976|b0a:F:7|4|b0b:B:18446744073709551615|b0c:B:1152921504606846976")
+       (s/contains want "ep=ep1:B:1152921504606846976|ep2:B:18446744073709551615|ep3:F:1000|ep4:F:8|eu1:B:1152921504606846977|eu2:F:1152921504606846975|mp1:B:18446744073709551615|mp2:B:1152921504606846976")
+       (s/contains want "jm=jsh:F:8796093022207|jsm:B:2305843009213693950")
+       (s/contains want "vbg=10,u1:F:10,20,7,11,u4:F:10|-5,u1:B:1152921504606846976,-11,2,-3,u4:B:1152921504606846976")
+       (s/contains want "a60:B:2305843009213693950|a59:F:1152921504606846974|subu:B:18446744073709551612|subs:F:-4|")
+       (s/contains want "m61:B:2305843005992468481|sl61:B:1152921504606846976|sr61:B:1152921504606846976|sr60:F:1152921504606846975|")
+       (s/contains want "sar2:B:-2305843009213693952|sar3u:B:17293822569102704640|sar4u:B:17870283321406128128|")
+       (s/contains want "ud15:B:1229782938247303441|ud8:B:2305843009213693951|ud16:F:1152921504606846975|")
+       (s/contains want "ur60p:B:1152921504606846976|ur61:B:1152921504606846976|ur60:F:1152921504606846975|")
+       (s/contains want "shz7:F:1|shz8:F:0|ov8p:B:2305843009213693952|ov8n:B:-2305843009213693952")
+       (s/contains want "pins=pj1:B:4611686018427387907|pj2:B:-4611686018427387907|pj3:B:1152921504606846976|pj4:B:-1152921504606846977|pj5:F:1152921504606846975|pj6:F:-1152921504606846976|pj7:F:-1|")
+       (s/contains want "pu1:B:4611686018427387907|pu2:B:1152921504606846976|pu3:B:18446744073709551615|pu4:F:1152921504606846975|")
+       (s/contains want "an59:F:-1152921504606846976|af61:B:-2305843009213693952|sf61:B:2305843009213693951|")
+       (s/contains want "orb:B:-2305843009213693937|anb:B:-2305843009213693952|xrb:B:-2305843009213693945|oru:B:1152921504606847231|")
+       (s/contains want "selm:B:-2305843009213693952|-1152921504606846976|-88|-77|snu:B:18446744073709551613|sni:F:-3|spu:F:25|jn59:B:2305843009213693950|slf61:B:2305843009213693951|shzka:B:18446744073709551613|shzkb:F:1|shz0:F:1|euhi:B:1152921504606846976|elehi:B:1152921504606846976")
+       (s/contains want "u0:F:0|u1:F:1|u60m:F:1152921504606846975|u60:B:1152921504606846976|")
+       (s/contains want "u61m:B:2305843009213693951|u63:B:9223372036854775808|umax:B:18446744073709551615|")
+       (s/contains want "sel=1023,-7,-9")
+       (s/contains want "minfx:F:-1152921504606846976|maxfx:F:1152921504606846975|")
+       (s/contains want "bigp:B:1152921504606846976|bign:B:-1152921504606846977|")
+       (s/contains want "mvov=1152921504606846976,1152921504606846974|mvng=-1152921504606846977,-1152921504606846975")))
+
+;; Verify standalone `alien-ir-verify` accepts the full fixture on x86-64 (`air`/`m4b`/`air-o2`/`m4b-o2`) and a
+;; raw-mv + PTW + pin-join + u64fx slice on AArch64 (`-O1`/`-O2`).
+(def- check-irv-pins ((src str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((irv (env-or "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
+         (comp (env-or "ALIEN_COMPILER" "./build/alien-compiler"))
+         (asrc (sh/path-join dir "a64_irv_pin.aln"))
+         (_w (write-file asrc
+               (cat (fixture-mv-src)
+                    "\n\n(def- pin-join ((w int)) -> any (u64->i64 w))\n"
+                    "(def- rmv-eq6 ((a i64) (b i64)) -> (values i64 i64)\n"
+                    "  (if (fx= b 6) (values (fx+ a (len (list a b))) b) (values (fx+ a b) (fx- a b))))\n"
+                    "(def xa-cli-main () -> i64 (!io !try)\n"
+                    "  (progn (print (mv-hot-loop 0 20 1 2 3)) (print (br-direct-loop 0 10 1 2))\n"
+                    "         (print (call-ho-2 br-wrap 3 1 2)) (print (pin-join 4611686018427387907))\n"
+                    "         (bind (x y) (rmv-eq6 9 6) (print (fx+ x y))) 0))\n")))
+         (vx (sys-exec (list irv "--compiler" comp "--lib-dir" "lib" "--file" src) ""))
+         (va (sys-exec (list irv "--compiler" comp "--lib-dir" "lib" "--arch" "aarch64" "--file" asrc) "")))
+    (fx+ (ck (fx= (nth 0 vx) 0) "x86-64 standalone alien-ir-verify (air/m4b/air-o2/m4b-o2)" (cat (nth 1 vx) (nth 2 vx)))
+         (ck (fx= (nth 0 va) 0) "aarch64 standalone alien-ir-verify (-O1/-O2 raw-mv/eq-const/pin-join)" (cat (nth 1 va) (nth 2 va))))))
+
+;; Build an `n`-worker self-looping mixed-return forwarding chain (`w0 -> w1 -> ... -> w_{n-1}`) exercising
+;; `xa-air-rmv-solve-mixed` and `xa-air-w13b-rmv-fix` without inlining collapse.
+(def- gen-rmv-chain-loop ((i i64) (n i64) (acc list)) -> str
+  (if (fx>= i n)
+    (string-join
+      (reverse
+        (cons "(def xa-cli-main () -> i64 !io (progn (print (c0 100 5 9)) 0))"
+              (cons "(def c0 ((n i64) (a i64) (b i64)) -> i64 (bind (x y) (w0 n a b) (fx+ (if (pairp x) (car x) 0) y)))" acc)))
+      "\n")
+    (let* ((si (str i))
+           (sn (str (fx+ i 1)))
+           (nxt (if (fx= i (fx- n 1))
+                  "(values (cons a b) b)"
+                  (cat "(w" (cat sn (cat " (fx- n 1) (fx+ a 1) (fx+ b " (cat (str (fx+ 1 (fxand i 7))) "))"))))))
+           (self (cat "(w" (cat si (cat " (fx- n 1) (fx+ a " (cat (str (fx+ 1 (fxmod i 3))) ") (fxxor b n))")))))
+           (line (cat "(def- w" (cat si (cat " ((n i64) (a i64) (b i64)) -> (values any i64) (cond ((fx<= n 0) (values (fx+ a 1) b)) ((fx= (fxand a 3) "
+                   (cat (str (fxand i 3)) (cat ") " (cat nxt (cat ") (t " (cat self ")))"))))))))))
+      (gen-rmv-chain-loop (fx+ i 1) n (cons line acc)))))
+
+;; Compile pre-written `src` with `-O2 --emit-air-l` to `out` and return `(ok . elapsed-ms)`.
+(def- time-rmv-chain-once ((alien str) (src str) (out str)) -> (pair bool i64) (!fs !exec !io)
+  (let* ((t0 (sys-time-ns))
+         (cc (sys-exec (list alien "--lib-dir" "lib" "--file" src "-O2" "--emit-air-l" "--out" out) ""))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (fx= (nth 0 cc) 0) (if (fx> ms 0) ms 1))))
+
+;; Run `k` interleaved `(512, 2048)` compile pairs and track `(all-ok min512 min2048)` to eliminate loaded-host spikes.
+(def- time-rmv-chain-min-loop ((alien str) (s512 str) (o512 str) (s2048 str) (o2048 str) (k i64) (ok bool) (m512 i64) (m2048 i64)) -> (values bool i64 i64) (!fs !exec !io)
+  (if (or (fx<= k 0) (not ok))
+    (values ok m512 m2048)
+    (let* ((r512 (time-rmv-chain-once alien s512 o512))
+           (r2048 (time-rmv-chain-once alien s2048 o2048))
+           (ok1 (and ok (car r512) (car r2048)))
+           (n512 (if (or (fx< m512 0) (fx< (cdr r512) m512)) (cdr r512) m512))
+           (n2048 (if (or (fx< m2048 0) (fx< (cdr r2048) m2048)) (cdr r2048) m2048)))
+      (time-rmv-chain-min-loop alien s512 o512 s2048 o2048 (fx- k 1) ok1 n512 n2048))))
+
+;; Pin exact reverse-edge counts and linear worklist fuel for chain, star and dense graphs.
+(def- check-rmv-direct-solver ((no-skip bool)) -> i64 (!io !fs-ro !exec)
+  (let ((st-bin (env-or "ALIEN_SELFTEST_COMPILER" "./build/alien-compiler-selftest")))
+    (if (not (sh/file-p st-bin))
+      (if no-skip (ck nil "direct solver scaling requires build/alien-compiler-selftest under ALIEN_NO_SKIP=1" st-bin)
+        (progn (print "[SKIP] direct solver scaling: build/alien-compiler-selftest not found") 0))
+      (let* ((rr (sys-exec (list st-bin "--call" "xa-air-rmv-solver-scale-cli") ""))
+             (out (s/trim (nth 1 rr))))
+        (ck (and (fx= (nth 0 rr) 0) (s/contains out "RMV_SOLVER_SCALE_OK pops<=2V"))
+            (cat "direct xa-air-rmv-solve-mixed C1 + chain(512/2048) + star(256/2048) + dense edge/fuel bounds: " out)
+            (cat out (cat " " (nth 2 rr))))))))
+
+;; Pin sub-quadratic E2E chain compile scaling on a self-looping mixed-return forwarding chain (`N=512` vs `N=2048` workers)
+;; using min-of-3 interleaved runs so loaded-host scheduler spikes do not flake the `<14x` (vs `16x` quadratic) gate.
+(def- check-rmv-chain-scaling ((alien str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((s512 (sh/path-join dir "rmv_chain_512.aln"))
+         (o512 (sh/path-join dir "rmv_chain_512.airl"))
+         (s2048 (sh/path-join dir "rmv_chain_2048.aln"))
+         (o2048 (sh/path-join dir "rmv_chain_2048.airl"))
+         (_w1 (write-file s512 (gen-rmv-chain-loop 0 512 nil)))
+         (_w2 (write-file s2048 (gen-rmv-chain-loop 0 2048 nil))))
+    (bind (ok-all t512 t2048) (time-rmv-chain-min-loop alien s512 o512 s2048 o2048 3 t -1 -1)
+      (let* ((base (if (fx> t512 200) t512 200))
+             (ok (and ok-all (fx<= t2048 (fx* base 14)) (fx<= t2048 25000))))
+        (ck ok (cat "x86-64 -O2 E2E chain scaling min-of-3 (512=" (cat (str t512) (cat "ms vs 2048=" (cat (str t2048) "ms)"))))
+            (cat "t512=" (cat (str t512) (cat "ms t2048=" (cat (str t2048) "ms")))))))))
+
+;; Entry point: test x86-64, AArch64 QEMU, live Wasm32 Node (-O0/-O1/-O2/-Os), standalone alien-ir-verify, -O2 AIR-L pins, direct & E2E linear scaling.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (qemu (find-tool "QEMU_AARCH64" "qemu-aarch64"))
+         (node (find-tool "NODE" "node"))
+         (no-skip (equal (env-or "ALIEN_NO_SKIP" "0") "1"))
+         (dir (sh/mktemp-dir "o2_rmv_u64fx"))
+         (src (sh/path-join dir "fixture.aln"))
+         (_w (write-file src (fixture-src)))
+         (b2 (sh/path-join dir "bin_x64_O2"))
+         (c2 (sys-exec (list alien "--lib-dir" "lib" "--target" "x86-64-linux" "--file" src "-O2" "--verify-ir" "--bin" b2) ""))
+         (r2 (if (fx= (nth 0 c2) 0) (sys-exec (list b2) "") (list 1 "" (nth 2 c2))))
+         (want (s/trim (nth 1 r2)))
+         (f0 (ck (and (fx= (nth 0 c2) 0) (fx= (nth 0 r2) 0) (check-want-markers want))
+                 "x86-64 -O2 --verify-ir exact MV + C1 rot/rotate + 19 mutant witnesses + u64/i64 boundaries"
+                 (cat want (nth 2 c2))))
+         (f1 (fx+ (run-target-opt alien src dir "x86-64-linux" "-O0" nil want nil)
+                  (fx+ (run-target-opt alien src dir "x86-64-linux" "-O1" nil want nil)
+                       (fx+ (run-target-opt alien src dir "x86-64-linux" "-Os" nil want nil)
+                            (run-target-opt alien src dir "x86-64-linux" "-O2" nil want "65536")))))
+         (f2 (if (null qemu)
+               (if no-skip (ck nil "AArch64 QEMU required under ALIEN_NO_SKIP=1" "qemu-aarch64 not found")
+                 (progn (print "[SKIP] AArch64 runtime parity: qemu-aarch64 not found") 0))
+               (fx+ (run-target-opt alien src dir "aarch64-linux" "-O0" qemu want nil)
+                    (fx+ (run-target-opt alien src dir "aarch64-linux" "-O1" qemu want nil)
+                         (fx+ (run-target-opt alien src dir "aarch64-linux" "-O2" qemu want nil)
+                              (run-target-opt alien src dir "aarch64-linux" "-Os" qemu want nil))))))
+         (f3 (if (null node)
+               (if no-skip (ck nil "Node required for live Wasm32 parity under ALIEN_NO_SKIP=1" "node not found")
+                 (progn (print "[SKIP] Wasm32 live runtime parity: node not found") 0))
+               (fx+ (run-wasm-opt alien node src dir "-O0" nil want)
+                    (fx+ (run-wasm-opt alien node src dir "-O1" nil want)
+                         (fx+ (run-wasm-opt alien node src dir "-O2" nil want)
+                              (fx+ (run-wasm-opt alien node src dir "-O2" "--wasm-compact" want)
+                                   (fx+ (run-wasm-opt alien node src dir "-Os" nil want)
+                                        (check-wasm-compact-iso alien node dir))))))))
+         (f4 (check-airl-pins alien src dir))
+         (f5 (check-irv-pins src dir))
+         (f6 (fx+ (check-rmv-direct-solver no-skip) (check-rmv-chain-scaling alien dir)))
+         (_rm (sh/rm-rf dir))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f4 (fx+ f5 f6))))))))
+    (if (fx= tot 0) (progn (print "o2_rmv_u64fx_unbox_test: ALL PASSED") 0) 1)))

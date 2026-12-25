@@ -774,16 +774,22 @@ The register allocator and frame builder implement R1-R4; the front end never th
   never returns raw. Callers unbox arguments and box results only where a boxed value is needed.
   The convention is off under `--trace` and `--no-typecheck`.
 - **Extended `f64` parameters (`raw-f64-v2`, Tier 1 and Tier 2) and unboxed multi-value returns
-  (`raw-mv`):** in closed-world whole-program builds (outside `.xao`, `--lib`, Win64, sandbox, `--trace`,
-  and `--no-typecheck`), signature-derived layout
+  (`raw-mv`):** in closed-world whole-program builds (outside `.xao`, `--lib-prefix`, Win64, sandbox,
+  `--trace`, and `--no-typecheck`), signature-derived layout
   ([`xa-air-l-dual-fp-cap`](../src/air/xa_air_lower_dual.aln)) extends scalar `f64` parameters (in functions
   without SIMD parameters) past the legacy 8-register cap up to 32 raw `f64` parameters: Tier 1 assigns
   extra caller-saved FP registers (`xmm8..xmm14` for 15 total on x86-64 SysV/Android; `d16..d23` for 16
   total on AArch64; Win64 stays at 6), Tier 2 passes positions `fcap..31` in dedicated caller stack slots
   `(tier2 J)` (callees reached by a non-self tail call are capped at the Tier-1 register limit so guaranteed
   tail calls remain constant-space), and positions `>= 32` keep the boxed convention. Under `raw-mv`,
-  closed-world multi-value functions returning `2..8` typed lanes return directly in GPR and FP registers
-  without touching TC `mv-roots`, `mv-count`, or `mv-marker`.
+  closed-world multi-value workers (and, at pure `-O2` outside `-Os`/`--wasm-compact`, module-internal
+  `ipa-owner` multi-return clones and dual-entry `_f64` workers, including inside `.xao` and
+  `--no-typecheck` units while exported wrappers keep the legacy ABI) returning `2..8` typed lanes return
+  directly in GPR and FP registers without touching TC `mv-roots`, `mv-count`, or `mv-marker`. At pure `-O2`,
+  `xa-air-w13b-promote-mod` solves tail-edge consistency in `O(V + E + I)` via a worklist and converts
+  bridgeable legacy-to-`raw-mv` boundary tail calls into `call(raw-mv)+ret`, while non-wasm PTW wrappers
+  carry `(raw-mv)` ABI metadata on synthesized `ptw_go -> __pwf` tail calls
+  ([`xa-air-ptw-go-at`](../src/comp/xa_comp_mod_xis.aln)).
 - **Dual entries for exported functions:** a function visible outside its module (a public `def`, or a
   `def-` named by `(export ...)`) with an `f64` parameter guard or a single `-> f64` return guard joins the
   same analysis when the program calls it directly. Its body becomes a private worker `__air_lam_<name>_f64`

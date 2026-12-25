@@ -1241,6 +1241,136 @@
            (ev 1 (tier2-v1 (sig (params val) (rets val) legacy)
                    (layout (0 val gpr 0)) 0 0 (entry-copy 0 0) (calls)))))))))
 
+;; Build a Tier-2 x86-64 `raw-mv` must-def MIR dump with callee `fn` whose `rdx` return is rooted across `rt_alloc`.
+(def- xav-t2-rmv-rsp-dump ((fn str) (fsym sym) (body list)) -> list
+  (let ((xfn (cat "xfn_" fn)))
+    (list 'xa-air-mir-dump-v2 "m4b" nil
+      (list 'air-module "m"
+        (list 'func fn '((x val) (y val)) '-> '(val val val val) '(attrs (conv raw-mv)) '(block entry () (ret x y x y)))
+        (list 'func "caller" '((a val) (b val)) '-> '(val)
+          (list 'block 'entry nil
+            (list '= '((r0 val) (r1 val) (r2 val) (r3 val)) (list 'call (list 'sym fsym) 'a 'b)
+              '(attr abi ((raw-mv) (params val val) (rets val val val val))))
+            '(ret r1))))
+      (list
+        (list xfn 0 0 0
+          (append (list (list 0 xfn) '(18 5) '(1 5 4) '(20 0) '(12 4 24))
+            (append body '((4 1 7) (4 8 7) (1 4 5) (19 5) (21))))
+          nil
+          (list 'ev 1 (list 'air-fn fn)
+            '(tier2-v1 (sig (params val val) (rets val val val val) (raw-mv))
+               (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))
+        (list "xfn_caller" 1 32 0
+          (list '(0 "xfn_caller") '(18 5) '(1 5 4) '(20 1) '(20 7)
+            (list 9 xfn) '(3 5 -16 2) '(4 7 16) '(9 "rt_alloc") '(2 0 5 -16) '(1 4 5) '(19 5) '(21))
+          nil
+          '(ev 1 (air-fn "caller")
+             (tier2-v1 (sig (params val val) (rets val) legacy)
+               (layout (0 val gpr 0) (1 val gpr 1)) 0 0 (entry-copy 0 0) (calls))))))))
+
+;; A zero delta invalidates rsp tracking. Otherwise the pushed immediate makes [rsp+8] alias [rbp-24],
+;; not either neighbor. Share the fixture names between dump construction and expected diagnostics.
+(def- xav-rmv-rsp-fixtures () -> list
+  '(("sub0-after-call" f_rmv_s0a (3 5 -24 7) (9 "rt_b_cons") (12 4 0) (3 4 8 2) (2 2 5 -24))
+    ("add0-after-call" f_rmv_a0a (3 5 -24 7) (9 "rt_b_cons") (11 4 0) (3 4 8 2) (2 2 5 -24))
+    ("sub0-before-call" f_rmv_s0b (3 5 -24 7) (12 4 0) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))
+    ("sub0-prologue" f_rmv_s0p (12 4 0) (3 5 -24 7) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))
+    ("pushi-clob-rbp-reload" f_rmv_pi (3 5 -24 7) (9 "rt_b_cons") (3 4 8 2) (2 2 5 -24))
+    ("op142-rsp-off-hi" f_rmv_i142h (9 "rt_b_cons") (3 5 -16 2) (142 4 8 7) (2 2 5 -16))
+    ("op142-rsp-off-lo" f_rmv_i142l (9 "rt_b_cons") (3 5 -32 2) (142 4 8 7) (2 2 5 -32))))
+
+;; Rebuild the named negative MIR cases from the fixture rows.
+(def- xav-rmv-rsp-cases (rows) -> list
+  (if (null rows) nil
+    (let* ((row (car rows)) (fn (nth 1 row)))
+      (cons (cons (cat "air-mir-neg-t2-" (car row)) (xav-t2-rmv-rsp-dump (str fn) fn (cdr (cdr row))))
+        (xav-rmv-rsp-cases (cdr rows))))))
+
+;; All seven must fail for the same raw GC root, never for unrelated invalid MIR.
+(def- xav-rmv-rsp-expected (rows) -> xai-str-pair-list
+  (if (null rows) nil
+    (cons (cons (cat "air-mir-neg-t2-" (car (car rows))) "R1 violation: raw/uninit value live in GC-root slot at call rt_alloc")
+      (xav-rmv-rsp-expected (cdr rows)))))
+
+;; Tier-2 stack alias cases and matching expected failures.
+(def xav-air-neg-t2-rsp-cases () -> list (xav-rmv-rsp-cases (xav-rmv-rsp-fixtures)))
+;; Expected diagnoses for the stack alias cases.
+(def xav-air-neg-t2-rsp-expected () -> xai-str-pair-list (xav-rmv-rsp-expected (xav-rmv-rsp-fixtures)))
+
+;; Exercise the production x64 candidate fixpoint directly. No unrelated CPU guard, GC or ABI diagnostic
+;; can make a bad candidate look rejected. Each body has rax initialized and must define rdx on every path.
+(def- xav-rmv-width-ok-p (body) -> bool
+  (let* ((ins (append '((0 "xfn_w") (18 5) (1 5 4) (12 4 32) (4 0 0)) (append body '((21)))))
+         (mod '(air-module m
+                 (func xfn_w ((x f32) (y f64)) -> (val i64) (attrs (conv raw-mv)) (block entry () (ret nil (i 0))))
+                 (func xfn_poly ((y f64)) -> (f64) (block entry () (ret y)))
+                 (func xfn_pair ((x f32) (y f64)) -> (f32 i64 f64) (attrs (conv raw-mv)) (block entry () (ret x (i 0) y)))))
+         (fns (cons (list "xfn_w" 0 0 0 ins)
+                '(("xfn_poly" 0 0 0 ((0 "xfn_poly") (21))) ("xfn_pair" 0 0 0 ((0 "xfn_pair") (4 0 0) (21))))))
+         (cache (put (map) "xfn_w" (xav-index-fn ins))))
+    (fx= (get-or (xav-t2-seed-raw-mv-mvmin fns mod (map) cache) "xfn_w" 0) 2)))
+
+;; The same body must work with a low-width consumer. This catches accidental removal from the read whitelist too.
+(def- xav-rmv-width-check (cases (want bool)) -> (? str)
+  (cond ((null cases) nil)
+        ((eq want (xav-rmv-width-ok-p (car cases))) (xav-rmv-width-check (cdr cases) want))
+        (t (cat "raw-mv width: expected seed=" (str want) " for " (str (car cases))))))
+
+;; Prefix each consumer sequence with the producer being tested.
+(def- xav-rmv-width-prefix (op tails)
+  (if (null tails) nil (cons (cons op (car tails)) (xav-rmv-width-prefix op (cdr tails)))))
+
+;; Cross eight scalar arithmetic producers with nine wide consumers. The copy destinations start full-width.
+(def- xav-rmv-width-matrix (ops) -> (? str)
+  (if (null ops) nil
+    (let* ((op (car ops))
+           (bad (xav-rmv-width-prefix op
+                  '(((80 2 0)) ((260 2 0)) ((93 2 0)) ((94 1 0) (80 2 1)) ((152 1 0) (80 2 1))
+                    ((96 5 -16 0) (2 2 5 -16)) ((96 5 -16 0) (95 1 5 -16) (93 2 1))
+                    ((80 9 0) (23 0 9) (4 2 1)) ((80 9 0) (22 9 0) (4 2 1)))))
+           (err (xav-rmv-width-check bad nil)))
+      (cond ((not (null err)) err)
+            ((not (xav-rmv-width-ok-p (cons op '((80 2 0) (56 2 2))))) (cat "raw-mv narrow read failed: " (str op)))
+            (t (xav-rmv-width-matrix (cdr ops)))))))
+
+;; CFG diamonds change only one width at the join. Test both predecessor orders and same-size slot downgrades.
+(def xav-x64-rmv-unit-err () -> (? str)
+  (let* ((pos (xav-rmv-width-check
+                '(((116 0 0) (9 "xfn_f_dbl$f64") (4 0 0) (93 2 0))
+                  ((116 0 0) (9 "xfn_poly") (4 0 0) (93 2 0))
+                  ((9 "xfn_pair") (93 2 1)) ((9 "xfn_pair") (116 0 0) (93 2 0))
+                  ((9 "rt_fma_soft_f64_pa") (93 2 0)) ((9 "rt_fmsub_soft_f64_pa") (93 2 0))
+                  ((9 "rt_fma_soft_f32_pa") (80 2 0) (145 32 2 2) (56 2 2))
+                  ((9 "rt_fmsub_soft_f32_pa") (80 2 0) (145 32 2 2))
+                  ((96 5 -16 0) (114 1 5 -16) (116 1 1) (93 2 1))
+                  ((96 5 -16 0) (2 0 5 -16) (56 2 0) (4 0 0)) ((96 4 16 0) (135 2 5 -16))
+                  ((9 "rt_f64_unbox") (4 0 0) (93 2 0)) ((9 "rt_ffi_read_f32_u") (4 0 0) (93 2 0))
+                  ((96 4 16 0) (95 1 5 -16) (80 9 1) (145 32 2 9) (56 2 2))
+                  ((80 9 0) (56 2 9)) ((260 2 0) (266 2 1)) ((80 2 0) (4 2 0))
+                  ((96 5 -16 0) (96 5 -16 1) (2 2 5 -16))) t))
+         (neg (xav-rmv-width-check
+                '(((94 1 0) (80 2 1)) ((152 1 0) (80 2 1))
+                  ((116 0 0) (9 "rt_fma_soft_f32_pa") (80 2 0))
+                  ((116 0 0) (9 "rt_fmsub_soft_f32_pa") (93 2 0))
+                  ((9 "rt_fma_soft_f64_pa") (93 2 1)) ((9 "xfn_pair") (93 2 0))
+                  ((9 "xfn_poly") (4 0 0) (93 2 1)) ((9 "xfn_poly") (93 2 0))
+                  ((9 "xfn_other") (93 2 1)) ((9 "xfn_f_dbl$f64") (4 0 0) (93 2 1))
+                  ((9 "xfn_other") (80 2 0) (56 2 2)) ((80 2 5) (145 32 2 2))
+                  ((80 2 0) (9 "rt_fma_soft_f64_pa")) ((96 4 0 0) (19 2))
+                  ((80 9 0) (3 5 -16 9) (4 2 0)) ((80 9 0) (2 2 9 0)) ((80 9 0) (1 2 9))
+                  ((80 9 0) (188 5 0 9 0) (4 2 0)) ((80 9 0) (56 2 9) (22 9 0))
+                  ((80 3 0) (9 "xfn_poly") (4 0 0) (1 2 3))
+                  ((80 7 0) (9 "xfn_other") (4 2 0)) ((80 7 0) (59 11) (4 2 0))
+                  ((96 5 -16 0) (2 4 5 -16) (4 2 0)) ((96 5 -16 0) (2 5 5 -16) (4 2 0))
+                  ((96 5 -16 0) (135 2 5 -15)) ((9 "rt_f64_unbox") (93 2 0))
+                  ((5 "e" 10) (94 1 0) (0 10) (93 2 1)) ((5 "e" 10) (116 0 0) (0 10) (93 2 0))
+                  ((4 2 0) (5 "e" 10) (80 2 0) (0 10)) ((80 2 0) (5 "e" 10) (56 2 2) (0 10))
+                  ((96 5 -16 1) (5 "e" 10) (96 5 -16 0) (0 10) (2 2 5 -16))
+                  ((96 5 -16 0) (5 "e" 10) (96 5 -16 1) (0 10) (2 2 5 -16)) ((9 "rt_f16_to_f32") (4 0 0) (93 2 0))
+                  ((96 5 -16 0) (11 4 8) (2 2 5 -16)) ((96 5 -16 0) (39 5 -15 0) (95 1 5 -16) (116 1 1) (93 2 1))) nil)))
+    (cond ((not (null pos)) pos) ((not (null neg)) neg)
+          (t (xav-rmv-width-matrix '((118 0 1) (119 0 1) (162 0 1 1) (216 0 1 1) (413 0 1) (414 0 1) (417 0 1) (418 0 1)))))))
+
 ;; Direct unit checks on mixed `raw-mv` MIR-GFP: `xav-a64-gc-combine-lf` raw-lane + bits 9/10 masking,
 ;; `xav-t2-a64-raw-mv-raw-bits` 8-lane cap (11-lane input), `fvx0` raw-lane seeding inside `xav-a64-gc-mir-fix-mod`,
 ;; and `$f64` alias exclusion.

@@ -1,0 +1,39 @@
+;;; Raw multi-value callers must be able to consume typed FP results and narrow an f32 bitcast.
+(def- poly ((x f64)) -> f64
+  (if (f64< x 0.0) (f64+ 0.5 (poly (f64- 0.0 x)))
+    (let* ((a (f64+ (f64* x x) 3.25)) (b (f64- (f64* a x) 1.5)))
+      (f64+ (f64* b b) (f64* a a)))))
+
+(def- w1 ((x f64) (n i64)) -> (values i64 i64)
+  (values n (f64->int (poly x))))
+
+(def- w3 ((x f64) (y f64) (z f64) (n i64)) -> (values i64 i64)
+  (values n (f64->f32-bits (f32-fma x y z))))
+
+;; Keep the narrow FMA live over a call before consuming only its low bits.
+(def- spill ((x f64) (y f64) (z f64)) -> (values i64 i64)
+  (let* ((r (f32-fma x y z)) (n (f64->int (poly x))))
+    (values n (f64->f32-bits r))))
+
+;; Exercise both raw vector reductions in a second GP return lane.
+(def- vsum ((v f64-vec) (n i64)) -> (values i64 i64)
+  (values n (f64->int (f64-vec-sum v))))
+
+;; The dot product also returns in xmm0, never rax.
+(def- vdot ((v f64-vec) (n i64)) -> (values i64 i64)
+  (values n (f64->int (f64-vec-dot v v))))
+
+;; An untyped value forces the checked unbox path before scalar rounding.
+(def- rounded (x (n i64)) -> (values i64 i64 i64)
+  (let ((d (f64 x)))
+    (values n (f64->int (f64-floor d)) (f64->int (f64-trunc d)))))
+
+(def main () !io
+  (let ((v (f64-vec-make 4 1.5)))
+    (bind (a b) (w1 1.25 5)
+      (bind (c d) (w3 1.25 2.0 0.5 7)
+        (bind (e f) (spill 1.25 2.0 0.5)
+          (bind (g h) (vsum v 9)
+            (bind (i j) (vdot v 11)
+              (bind (k l m) (rounded (car (list -1.75)) 13)
+                (progn (print (list a b c d e f g h i j k l m)) 0)))))))))

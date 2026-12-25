@@ -1479,7 +1479,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   clear, so every source of `r` was `nil`), never on an R2-03 address-provenance register; in closed,
   heap-free freestanding `[x64-alien-s MIR]` dumps (zero AIR modules, not linked `--image`, zero GC
   roots/frames, zero TC accesses, zero tagged static objects, and zero non-trap runtime or cross-unit
-  transfers, gated by [`xav-amir-raw-alien-s-dump-p`](../tools/ir_verify/xa_ir_verify_r2_03.aln)), raw
+  transfers, gated by [`xav-amir-raw-alien-s-dump-p`](../tools/ir_verify/xa_irv_fs_atomics.aln)), raw
   integer `sub`/`add`/`lea` by `-1`/`-2`/`-5` suppresses only `aux.untag` while keeping all non-heap R2-03
   provenance checks (`r12`/`r13`, frame, code-label, and return-address) active. Open: a load through a heap
   field address or a reload of a running-count frame slot left unscanned across a GC call stays "any" rather

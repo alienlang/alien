@@ -1258,7 +1258,7 @@
          (nb (vec-len blocks0))
          (same-fn0 (eq fn fn0))
          (has-hnd (cond ((fx<= nb 1) nil) (same-fn0 (not (fx= (fxand feat 32) 0))) (t (xa-air-opt-has-handler-p blocks0 0 nb))))
-         (wasm-p (xa-air-opt-wasm-div-p fn))
+         (wasm-p (xa-air-opt-sr-mode fn))
          (sr (xa-air-opt-l-sr-with-rr blocks0 valtbl0 blkidx0 rr-dp has-hnd wasm-p))
          (sr-blks (nth 0 sr)) (sr-chg (nth 1 sr)) (sr-rr (nth 2 sr)) (has-hcase (nth 3 sr))
          (jt-opt (if (xa-air-opt-no-eq-p fn) (if has-hcase 'hcase-no-eq 'no-eq) has-hcase))

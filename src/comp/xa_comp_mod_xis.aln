@@ -1166,3 +1166,328 @@
     (if tc-r15-p
       (xa-rev-prepend (xa-air-m4b-patch-r15-try-loop (reverse raw) nil) acc)
       (xa-rev-prepend (reverse raw) acc))))
+
+;; Synthesize `"abi"` attr list for a `"raw-f64-v2"` / `"raw-mv"` `ptw_go -> <fn>__pwf` non-self tailcall, or nil for legacy ABI.
+(def xa-air-ptw-go-at (fn wps)
+  (let* ((at (xa-air-fn-attrs fn))
+         (v2-p (xa-air-v-has-attr-p at "raw-f64-v2"))
+         (rmv-p (xa-air-v-has-attr-p at "raw-mv"))
+         (c0 (if rmv-p (list 'raw-mv) nil))
+         (convs (if v2-p (cons 'raw-f64-v2 c0) c0)))
+    (if (null convs) nil
+      (list (list "abi" (list convs (cons 'params (reverse (xa-air-int-param-types wps nil))) (cons 'rets (xa-air-fn-rets fn))))))))
+
+;; True when function `fn` carries an attribute or worker name incompatible with Proven-Writable / RGP twin wrapping
+;; (Tier-2 `raw-f64-v2`, `fs-stack`, `raw-mv`, W13-C `wproof-body`/`wproof-calls`, `no-tc`/`isr`/`noguard`/`abi-entry`, or prof).
+(def xa-air-ptw-forbid-attr-p (fn)
+  (let ((attrs (xa-air-fn-attrs fn)) (fname (xa-air-fn-name fn)))
+    (or (and (xa-air-v-has-attr-p attrs "raw-f64-v2") (not (xa-air-ptw-v2-ok-p fn)))
+        (xa-air-v-has-attr-p attrs "fs-stack")
+        (and (xa-air-v-has-attr-p attrs "raw-mv")
+             (not (and (xa-air-o2-only-fn-p fn) (not (xa-air-v-has-attr-p attrs "raw-f64-v2"))
+                       (not (xa-air-v-has-attr-p attrs "tgt-wasm")) (not (xa-air-v-has-attr-p attrs "wasm-compact"))
+                       (not (xa-air-v-has-attr-p attrs "wasm-compact-mod")))))
+        (xa-air-v-has-attr-p attrs "wproof-body")
+        (xa-air-v-has-attr-p attrs "wproof-calls")
+        (xa-air-v-has-attr-p attrs "no-tc")
+        (xa-air-v-has-attr-p attrs "isr")
+        (xa-air-v-has-attr-p attrs "noguard")
+        (xa-air-v-has-attr-p attrs "abi-entry")
+        (xa-air-v-has-attr-p attrs "prof")
+        (xa-air-v-has-attr-p attrs "prof-id")
+        (xa-air-v-has-attr-p attrs "prof-fid")
+        (xa-air-v-has-attr-p attrs "trace")
+        (xa-air-wproof-worker-sym-p fname))))
+
+;; True when `fn` is a closed-world `_rmv`/`_rmv6` (or, at pure `-O2`, private `ipa-owner`/`_f64`) multi-return worker eligible for in-place `f64`/`i64` slot unboxing.
+(def xa-air-m4b-rmv-worker-p (fn o2-p)
+  (let* ((nm (xa-air-fn-name fn)) (at (xa-air-fn-attrs fn)) (rets (xa-air-fn-rets fn)) (n (xa-list-len rets))
+         (is-rmv (and (xa-air-v-has-attr-p at "closed-world")
+                      (or (xa-air-w13b-ends-with-p nm "_rmv") (xa-air-w13b-ends-with-p nm "_rmv6"))))
+         (is-o2-priv (and o2-p (xa-air-v-has-attr-p at "loop-opt")
+                          (not (xa-air-v-has-attr-p at "opt-size")) (not (xa-air-v-has-attr-p at "wasm-compact"))
+                          (not (xa-air-v-has-attr-p at "wasm-compact-mod"))
+                          (or (not (null (xa-air-v-get-attr at "ipa-owner")))
+                              (and (xa-air-v-has-attr-p at "closed-world") (xa-air-w13b-ends-with-p nm "_f64"))))))
+    (and (not (xa-air-v-has-attr-p at "raw-mv")) (or is-rmv is-o2-priv)
+         (fx>= n 2) (fx<= n 8) (xa-air-ipa-all-val-p rets))))
+
+;; True when `fns` contains at least one eligible multi-return worker (`o2-p` widens to private `ipa-owner`/`_f64`).
+(def xa-air-m4b-rmv-any-opt-p (fns o2-p)
+  (cond
+    ((null fns) nil)
+    ((xa-air-m4b-rmv-worker-p (car fns) o2-p) t)
+    (t (xa-air-m4b-rmv-any-opt-p (cdr fns) o2-p))))
+
+;; True when `fns` contains at least one closed-world `_rmv` / `_rmv6` worker.
+(def xa-air-m4b-rmv-any-p (fns) (xa-air-m4b-rmv-any-opt-p fns nil))
+
+;; Collect eligible closed-world `_rmv` (and at `-O2`, private `ipa-owner`/`_f64`) workers into map `acc`.
+(def xa-air-m4b-rmv-collect-cands (fns o2-p acc)
+  (if (null fns) acc
+    (let ((fn (car fns)))
+      (xa-air-m4b-rmv-collect-cands (cdr fns) o2-p (if (xa-air-m4b-rmv-worker-p fn o2-p) (put acc (xa-air-fn-name fn) fn) acc)))))
+
+;; Add reverse dependency edge `edge` for `callee` into `(list rdeps rkeys ecnt)`.
+(def- xa-air-rmv-rdep-add (callee edge rdeps rkeys ecnt)
+  (if (not (stringp callee))
+    (list rdeps rkeys ecnt)
+    (let ((prev (get rdeps callee)))
+      (list (put rdeps callee (cons edge prev))
+            (if (null prev) (cons callee rkeys) rkeys)
+            (fx+ ecnt 1)))))
+
+;; Add all cross-call `(callee . cslot)` dependencies for `(nm, rslot)` into `(list rdeps rkeys ecnt)`.
+;; Keeps self-edges `(equal callee nm)` so recursive multi-value slot permutations propagate to fixpoint.
+(def- xa-air-rmv-rdep-deps (deps nm rslot rdeps rkeys ecnt)
+  (if (null deps) (list rdeps rkeys ecnt)
+    (let* ((d (car deps))
+           (r (xa-air-rmv-rdep-add (car d) (list 'dep nm (cdr d) rslot) rdeps rkeys ecnt)))
+      (xa-air-rmv-rdep-deps (cdr deps) nm rslot (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Add cross-call dependencies from all slot descriptors `descs[j..]` of `nm` into `(list rdeps rkeys ecnt)`.
+(def- xa-air-rmv-rdep-descs (descs j nm rdeps rkeys ecnt)
+  (if (null descs) (list rdeps rkeys ecnt)
+    (let* ((d (car descs))
+           (r (if (and (pairp d) (eq (car d) 'i64))
+                (xa-air-rmv-rdep-deps (nth 2 d) nm j rdeps rkeys ecnt)
+                (list rdeps rkeys ecnt))))
+      (xa-air-rmv-rdep-descs (cdr descs) (fx+ j 1) nm (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Add forwarding tailcall target dependencies from `fwds` of `nm` into `(list rdeps rkeys ecnt)` (skipping identity self-tailcalls).
+(def- xa-air-rmv-rdep-fwds (fwds nm rdeps rkeys ecnt seen)
+  (if (null fwds) (list rdeps rkeys ecnt)
+    (let ((tgt (nth 1 (car fwds))))
+      (if (or (not (stringp tgt)) (equal tgt nm) (has seen tgt))
+        (xa-air-rmv-rdep-fwds (cdr fwds) nm rdeps rkeys ecnt seen)
+        (let ((r (xa-air-rmv-rdep-add tgt (list 'fwd nm) rdeps rkeys ecnt)))
+          (xa-air-rmv-rdep-fwds (cdr fwds) nm (nth 0 r) (nth 1 r) (nth 2 r) (put seen tgt t)))))))
+
+;; Build incremental reverse-edge map `(list rdeps rkeys ecnt)` across `names` in strict O(V + E).
+(def- xa-air-rmv-build-rdeps (names lcs rdeps rkeys ecnt)
+  (if (null names) (list rdeps rkeys ecnt)
+    (let* ((nm (car names)) (lc (get lcs nm)))
+      (if (null lc) (xa-air-rmv-build-rdeps (cdr names) lcs rdeps rkeys ecnt)
+        (let* ((r1 (xa-air-rmv-rdep-descs (nth 3 lc) 0 nm rdeps rkeys ecnt))
+               (r2 (xa-air-rmv-rdep-fwds (nth 1 lc) nm (nth 0 r1) (nth 1 r1) (nth 2 r1) (map))))
+          (xa-air-rmv-build-rdeps (cdr names) lcs (nth 0 r2) (nth 1 r2) (nth 2 r2)))))))
+
+;; Seed initial worklist `(wl . in-wl)` with every unique reverse-edge source in `rkeys`.
+(def- xa-air-rmv-wl-seed (rkeys wl in-wl)
+  (if (null rkeys) (cons wl in-wl)
+    (let ((k (car rkeys)))
+      (if (has in-wl k)
+        (xa-air-rmv-wl-seed (cdr rkeys) wl in-wl)
+        (xa-air-rmv-wl-seed (cdr rkeys) (cons k wl) (put in-wl k t))))))
+
+;; Build list of `n` copies of `v`.
+(def- xa-air-rmv-rep (n v acc) (if (fx<= n 0) acc (xa-air-rmv-rep (fx- n 1) v (cons v acc))))
+
+;; Return list `xs` with element `idx` replaced by `v` (`len <= 8`, O(1), tail-recursive).
+(def- xa-air-rmv-list-set (xs idx v acc)
+  (if (null xs) (reverse acc)
+    (xa-air-rmv-list-set (cdr xs) (fx- idx 1) v (cons (if (fx= idx 0) v (car xs)) acc))))
+
+;; Lattice meet of two slot classes over `{'top, 'no-i64, 'f64, 'i64, 'val}`.
+(def- xa-air-rmv-meet1 (a b)
+  (cond ((eq a 'top) b) ((eq b 'top) a) ((eq a 'no-i64) (if (or (eq b 'f64) (eq b 'no-i64)) b 'val))
+        ((eq b 'no-i64) (if (eq a 'f64) 'f64 'val)) ((eq a b) a) (t 'val)))
+
+;; Elementwise lattice meet of two equal-length slot class lists.
+(def- xa-air-rmv-meet-cls (xs ys acc)
+  (if (or (null xs) (null ys)) (reverse acc)
+    (xa-air-rmv-meet-cls (cdr xs) (cdr ys) (cons (xa-air-rmv-meet1 (car xs) (car ys)) acc))))
+
+;; Seed optimistic local slot classes from `descs` (cross-call deps propagate incrementally in `xa-air-rmv-gfp-wl`).
+(def- xa-air-rmv-init-descs (descs acc)
+  (if (null descs) (reverse acc)
+    (let* ((d (car descs))
+           (c (cond ((eq d 'f64) 'f64) ((eq d 'fwd) 'top) ((eq d 'no-i64) 'no-i64)
+                    ((and (pairp d) (eq (car d) 'i64)) (if (nth 1 d) 'i64 'top))
+                    (t 'val))))
+      (xa-air-rmv-init-descs (cdr descs) (cons c acc)))))
+
+;; Seed optimistic initial slot class map `smap` over `names` in O(V).
+(def- xa-air-rmv-gfp-init (names lcs acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (lc (get lcs nm)))
+      (xa-air-rmv-gfp-init (cdr names) lcs
+        (if (null lc) acc
+          (put acc nm (if (null (nth 3 lc)) (xa-air-rmv-rep (nth 7 lc) 'top nil) (xa-air-rmv-init-descs (nth 3 lc) nil))))))))
+
+;; Push popped node's class list `gcls` (length `gn`, or `nil`/`-1` when absent from `smap`) along outgoing reverse edges `es` in O(1) per edge.
+(def- xa-air-rmv-prop-edges (es gcls gn rdeps smap wl in-wl)
+  (if (null es) (list smap wl in-wl)
+    (let* ((e (car es)) (caller (nth 1 e)) (ccls (get smap caller)))
+      (if (null ccls)
+        (xa-air-rmv-prop-edges (cdr es) gcls gn rdeps smap wl in-wl)
+        (let ((nc (if (eq (car e) 'dep)
+                    (let* ((cs (nth 2 e)) (rs (nth 3 e))
+                           (gk (if (and (pairp gcls) (fx< cs gn)) (nth cs gcls) 'val))
+                           (eff (if (or (eq gk 'top) (eq gk 'i64)) gk 'val))
+                           (ok (nth rs ccls)) (nk (xa-air-rmv-meet1 ok eff)))
+                      (if (eq nk ok) nil (xa-air-rmv-list-set ccls rs nk nil)))
+                    (let* ((cn (xa-list-len ccls))
+                           (c1 (if (and (pairp gcls) (fx= gn cn)) (xa-air-rmv-meet-cls ccls gcls nil) (xa-air-rmv-rep cn 'val nil))))
+                      (if (equal c1 ccls) nil c1)))))
+          (if (null nc)
+            (xa-air-rmv-prop-edges (cdr es) gcls gn rdeps smap wl in-wl)
+            (let* ((smap1 (put smap caller nc))
+                   (push-p (and (has rdeps caller) (not (has in-wl caller)))))
+              (xa-air-rmv-prop-edges (cdr es) gcls gn rdeps smap1
+                (if push-p (cons caller wl) wl) (if push-p (put in-wl caller t) in-wl)))))))))
+
+;; Drain incremental reverse-edge GFP worklist `(wl, in-wl)` in strict O(V + E) (fails closed on fuel exhaustion).
+(def- xa-air-rmv-gfp-wl (wl in-wl rdeps smap fuel)
+  (cond
+    ((null wl) smap)
+    ((fx<= fuel 0) (map))
+    (t
+     (let* ((nm (car wl)) (gcls (get smap nm)) (gn (if (pairp gcls) (xa-list-len gcls) -1))
+            (pr (xa-air-rmv-prop-edges (get rdeps nm) gcls gn rdeps smap (cdr wl) (del in-wl nm))))
+       (xa-air-rmv-gfp-wl (nth 1 pr) (nth 2 pr) rdeps (nth 0 pr) (fx- fuel 1))))))
+
+;; Replace any unresolved `'top`/`'no-i64` in `cls` with `'val`.
+(def- xa-air-rmv-settle-cls (cls acc)
+  (if (null cls) (reverse acc)
+    (let ((c (car cls))) (xa-air-rmv-settle-cls (cdr cls) (cons (if (or (eq c 'top) (eq c 'no-i64)) 'val c) acc)))))
+
+;; Extract settled `(list 'mv cls)` specs obeying hardware lane limits (or sync surviving `smap` when `sync-p`).
+(def- xa-air-rmv-extract-specs (names lcs smap sync-p acc)
+  (if (null names) acc
+    (let* ((nm (car names)) (lc (get lcs nm)) (raw (get smap nm)))
+      (cond
+        ((or (null lc) (null raw)) (xa-air-rmv-extract-specs (cdr names) lcs smap sync-p acc))
+        (sync-p (xa-air-rmv-extract-specs (cdr names) lcs smap t (put acc nm (nth 1 raw))))
+        (t
+         (let ((cls (xa-air-rmv-settle-cls raw nil)))
+           (xa-air-rmv-extract-specs (cdr names) lcs smap nil
+             (if (and (or (xa-air-v-in-list-p 'f64 cls) (xa-air-v-in-list-p 'i64 cls))
+                      (xa-air-m4b-rmv-lanes-ok-pub cls (nth 6 lc) 0 0))
+               (put acc nm (list 'mv cls)) acc))))))))
+
+;; Filter `names` to keys still present in `m` in strict O(V), preserving order without comparison sorting (`map-keys`).
+(def- xa-air-rmv-filter-keys (names m acc)
+  (if (null names) (reverse acc)
+    (let ((nm (car names)))
+      (xa-air-rmv-filter-keys (cdr names) m (if (has m nm) (cons nm acc) acc)))))
+
+;; Iterate O(V + E) incremental GFP worklist + symmetric tailcall demotion until `specs` stops shrinking (fail-closed soundness).
+(def- xa-air-rmv-fix-outer (names tkeys lcs rdeps rkeys ecnt tedges smap rounds)
+  (let* ((seed (xa-air-rmv-wl-seed rkeys nil (map)))
+         (s1 (xa-air-rmv-gfp-wl (car seed) (cdr seed) rdeps smap (fx+ 64 (fx* 32 (fx+ (xa-list-len names) ecnt)))))
+         (sp0 (xa-air-rmv-extract-specs names lcs s1 nil (map)))
+         (sp1 (xa-air-m4b-rmv-demote-pub tkeys tedges sp0 (fx+ (map-len sp0) 4))))
+    (if (or (fx= (map-len sp1) (map-len sp0)) (fx<= rounds 0)) sp1
+      (let ((ks1 (xa-air-rmv-filter-keys names sp1 nil)))
+        (xa-air-rmv-fix-outer ks1 tkeys lcs rdeps rkeys ecnt tedges (xa-air-rmv-extract-specs ks1 lcs sp1 t (map)) (fx- rounds 1))))))
+
+;; Solve mixed `val`/`i64`/`f64` `_rmv` specs over `lcs` and `tedges` in strict O(V + E).
+(def xa-air-rmv-solve-mixed (names tkeys lcs tedges)
+  (if (null names) (map)
+    (let ((rb (xa-air-rmv-build-rdeps names lcs (map) nil 0)))
+      (xa-air-rmv-fix-outer names tkeys lcs (nth 0 rb) (nth 1 rb) (nth 2 rb) tedges
+        (xa-air-rmv-gfp-init names lcs (map)) 6))))
+
+;; Scan one caller's tailcall targets `tgts` building reverse-edge map `rev` (within `specs`) and initial demotion queue `wl`.
+(def- xa-air-rmv-dem-tgts (tgts caller csp specs rev wl)
+  (if (null tgts) (cons rev wl)
+    (let* ((tgt (car tgts))
+           (tsp (if (symbolp tgt) nil (get specs tgt)))
+           (rev1 (if (and (not (null csp)) (not (null tsp)) (not (equal caller tgt)))
+                   (put rev tgt (cons caller (get rev tgt))) rev))
+           (wl1 (if (equal csp tsp) wl
+                  (let ((w0 (if (null csp) wl (cons caller wl))))
+                    (if (null tsp) w0 (cons tgt w0))))))
+      (xa-air-rmv-dem-tgts (cdr tgts) caller csp specs rev1 wl1))))
+
+;; Scan all tailcall edges `tkeys`/`tedges` once in O(V + E) to build `(rev . wl)`.
+(def- xa-air-rmv-dem-scan (tkeys tedges specs rev wl)
+  (if (null tkeys) (cons rev wl)
+    (let* ((c (car tkeys)) (r (xa-air-rmv-dem-tgts (get tedges c) c (get specs c) specs rev wl)))
+      (xa-air-rmv-dem-scan (cdr tkeys) tedges specs (car r) (cdr r)))))
+
+;; Push string neighbors in `ns` still present in `specs` onto demotion worklist `wl`.
+(def- xa-air-rmv-dem-push (ns specs wl)
+  (if (null ns) wl
+    (let ((u (car ns)))
+      (xa-air-rmv-dem-push (cdr ns) specs (if (and (stringp u) (has specs u)) (cons u wl) wl)))))
+
+;; Drain symmetric tailcall demotion worklist in strict O(V + E): each deleted node enqueues its surviving neighbors.
+(def- xa-air-rmv-dem-drain (wl tedges rev specs)
+  (cond
+    ((null wl) specs)
+    ((not (has specs (car wl))) (xa-air-rmv-dem-drain (cdr wl) tedges rev specs))
+    (t
+     (let* ((d (car wl)) (s1 (del specs d))
+            (w1 (xa-air-rmv-dem-push (get tedges d) s1 (xa-air-rmv-dem-push (get rev d) s1 (cdr wl)))))
+       (xa-air-rmv-dem-drain w1 tedges rev s1)))))
+
+;; O(V + E) symmetric tailcall demotion: removes every spec in `specs` incident to an inconsistent tailcall edge.
+(def xa-air-rmv-demote-worklist (tkeys tedges specs)
+  (if (or (null tkeys) (fx= (map-len specs) 0)) specs
+    (let ((r (xa-air-rmv-dem-scan tkeys tedges specs (map) nil)))
+      (xa-air-rmv-dem-drain (cdr r) tedges (car r) specs))))
+
+;; True when H->L lowering is in pure `-O2` mode outside module-level `--wasm-compact`.
+(def xa-word-u64-o2-p (st) -> bool
+  (and (xa-air-h2l-st-o2-p st)
+       (let ((dk (xa-air-h2l-st-dkmap st)))
+         (not (and (mapp dk) (not (null (get dk 'wasm-compact))))))))
+
+;; True when `x-op` carries a verified fixnum non-negative `[0, 2^60 - 1]` range fact in `valtbl`.
+(def xa-word-u64-val-u60-fact-p (x-op valtbl)
+  (if (not (eq (xa-air-v-op-tag x-op) 'var)) nil
+    (let* ((fs (xa-air-v-val-facts (xa-air-v-op-arg1 x-op) valtbl))
+           (rg (if (xa-air-v-has-fact-p fs "fix") (xa-air-opt-kb-param-rng fs) nil)))
+      (and (pairp rg) (>= (car rg) 0) (<= (cdr rg) 1152921504606846975)))))
+
+;; Push unvisited variable names `ns` onto worklist `(wl . m)`.
+(def xa-word-l-sc-push-names (ns wl m)
+  (if (null ns)
+    (cons wl m)
+    (let ((an (car ns)))
+      (if (has m an)
+        (xa-word-l-sc-push-names (cdr ns) wl m)
+        (xa-word-l-sc-push-names (cdr ns) (cons an wl) (put m an t))))))
+
+;; Track constant fixnum pass-through for `call.rt rt_b_u64` (`[0, 2^60 - 1]`) and `rt_b_u64_to_i64` in AIR-H caller
+;; constant propagation (`xa-air-opt-kd-caller-consts`).
+(def xa-word-kd-caller-u64-const (dn args cm)
+  (if (not (and (pairp args) (pairp (cdr args)) (null (cddr args))
+                (eq (xa-air-v-op-tag (car args)) 'imm-sym)
+                (eq (xa-air-v-op-tag (cadr args)) 'var)))
+    cm
+    (let ((nm (str (xa-air-v-op-arg1 (car args)))) (r (get cm (xa-air-v-op-arg1 (cadr args)))))
+      (if (and (pairp r) (= (car r) (cdr r)) (= (mod (car r) 8) 0)
+               (or (equal nm "rt_b_u64_to_i64")
+                   (and (equal nm "rt_b_u64") (>= (car r) 0) (<= (car r) 9223372036854775800))))
+        (put cm dn r)
+        cm))))
+
+;; O(N)-total canonical block-signature interning alpha-equivalence check for `blk-ref`s `ref1` and `ref2`.
+(def xa-fsc-cp-blks-alpha-eq-cached (ref1 ref2 (blks vec) blkidx aeq)
+  (cond
+    ((equal ref1 ref2) (cons t aeq))
+    ((not (and (eq (xa-air-v-op-tag ref1) 'blk-ref) (eq (xa-air-v-op-tag ref2) 'blk-ref)
+               (equal (nth 2 ref1) (nth 2 ref2))))
+     (cons nil aeq))
+    (t (let* ((aeq0 (if (pairp aeq) aeq (list (map) (map) 0)))
+              (r1 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref1)) blks blkidx aeq0)))
+         (if (fx< (car r1) 0)
+           (cons nil (cdr r1))
+           (let ((r2 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref2)) blks blkidx (cdr r1))))
+             (cons (fx= (car r1) (car r2)) (cdr r2))))))))
+
+;; Pre-collect cross-chunk `lv-avx2-sl` & looping `lv-avx2` candidates into `kd-ctx` for `finish-hmod-par`, returning `(kd-ctx . cands)`.
+(def xa-lvf-par-attach-kd (kd-ctx ptw data-kinds cmod0 prof fn-lbl-map0 on-p)
+  (let* ((lvsl-pr (if (and (xa-cmod-o2-p cmod0) (null (xa-air-m4b-no-inline-p cmod0 prof))
+                           (not (xa-cmod-opt-size-p cmod0)) (null (xa-cmod-sandbox-p cmod0)) (pairp kd-ctx))
+                    (xa-lvf-par-precollect (nth 0 ptw) (nth 1 ptw) data-kinds kd-ctx on-p
+                      (list (nth 0 ptw) (nth 1 ptw) nil nil fn-lbl-map0) (null prof))
+                    nil))
+         (cands (if (pairp lvsl-pr) (car lvsl-pr) nil)))
+    (if (null lvsl-pr) (cons kd-ctx nil)
+      (let* ((km0 (put (car kd-ctx) '__lvsl_preopt__ (cdr lvsl-pr)))
+             (km1 (if (null cands) km0 (put km0 '__lvsl_cands__ cands))))
+        (cons (cons km1 (cdr kd-ctx)) cands)))))

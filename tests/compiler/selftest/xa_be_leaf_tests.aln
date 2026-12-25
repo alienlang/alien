@@ -2005,3 +2005,79 @@
           (xa-air-opt-licm-st-check (xa-w4q-st-deeper) "w4q-shift-enters-no-loop") (xa-air-opt-licm-st-check (xa-w4q-st-barriers) "w4q-shift-handlers-and-facts")
           (xa-air-opt-licm-st-check (xa-w4q-st-tags) "w4q-native-tag-rule")
           (xa-air-opt-licm-st-check (xa-w4q-st-limits) "w4q-use-block-and-round-limits")) nil))
+
+;; Build a synthetic `lc` record for direct `xa-air-rmv-solve-mixed` unit/scaling tests (`n` slots).
+(def- xa-rmv-st-lc (fwds descs n) (list nil fwds nil descs nil nil 8 n))
+
+;; Build an `n`-node chain `w0 -> w1 -> ... -> w_{n-1}` (`w_{n-1}` has `(val i64)`) into `(names . lcs)`.
+(def- xa-rmv-st-chain ((i i64) (n i64) names lcs)
+  (if (fx>= i n) (cons names lcs)
+    (let* ((nm (cat "w" (str i)))
+           (ds (if (fx= i (fx- n 1))
+                 (list 'val (list 'i64 t nil))
+                 (let ((nx (cat "w" (str (fx+ i 1)))))
+                   (list (list 'i64 t (list (cons nx 0))) (list 'i64 t (list (cons nx 1))))))))
+      (xa-rmv-st-chain (fx+ i 1) n (cons nm names) (put lcs nm (xa-rmv-st-lc nil ds 2))))))
+
+;; Build an adversarial 1-center -> `n`-leaves star where `l_0 -> l_1 -> ... -> l_{n-1}` (so every leaf drops sequentially)
+;; and `center` depends on ALL `n` leaves (`O(N^2)` under pull-based rescanning, strict `O(V + E)` under incremental edges).
+(def- xa-rmv-st-star ((i i64) (n i64) names lcs d0 d1)
+  (if (fx>= i n)
+    (let ((cds (list (list 'i64 t d0) (list 'i64 t d1))))
+      (cons (cons "center" names) (put lcs "center" (xa-rmv-st-lc nil cds 2))))
+    (let* ((nm (cat "l" (str i)))
+           (ds (if (fx= i (fx- n 1))
+                 (list 'val (list 'i64 t nil))
+                 (let ((nx (cat "l" (str (fx+ i 1)))))
+                   (list (list 'i64 t (list (cons nx 0))) (list 'i64 t (list (cons nx 1))))))))
+      (xa-rmv-st-star (fx+ i 1) n (cons nm names) (put lcs nm (xa-rmv-st-lc nil ds 2))
+        (cons (cons nm 0) d0) (cons (cons nm 1) d1)))))
+
+;; Build a dense `n`-node graph (`E = n * n` dep edges) pinning `O(V + E)` fuel scaling.
+(def- xa-rmv-st-dense-deps ((j i64) (n i64) acc)
+  (if (fx>= j n) acc (xa-rmv-st-dense-deps (fx+ j 1) n (cons (cons (cat "d" (str j)) 0) acc))))
+(def- xa-rmv-st-dense ((i i64) (n i64) deps names lcs)
+  (if (fx>= i n) (cons names lcs)
+    (let ((nm (cat "d" (str i))))
+      (xa-rmv-st-dense (fx+ i 1) n deps (cons nm names)
+        (put lcs nm (xa-rmv-st-lc nil (list (list 'i64 t deps) 'f64) 2))))))
+
+;; Each node in these graphs can drop at most once. Pin the actual edge count and require the production
+;; worklist to reproduce the full solution in at most two pops per node, independent of host scheduling.
+(def- xa-rmv-st-bounded-p (graph edges key want)
+  (let* ((names (car graph)) (lcs (cdr graph)) (n (map-len lcs))
+         (rb (xa-air-rmv-build-rdeps names lcs (map) nil 0))
+         (seed (xa-air-rmv-wl-seed (nth 1 rb) nil (map)))
+         (init (xa-air-rmv-gfp-init names lcs (map)))
+         (sol (xa-air-rmv-gfp-wl (car seed) (cdr seed) (car rb) init (fx* 2 n)))
+         (specs (xa-air-rmv-solve-mixed names nil lcs (map))))
+    (and (fx= (nth 2 rb) edges) (fx= (map-len specs) n) (equal (get specs key) want)
+         (equal specs (xa-air-rmv-extract-specs names lcs sol nil (map))))))
+
+;; Direct `xa-air-rmv-solve-mixed` unit + O(V + E) scaling CLI (C1 self-edge, chain 512/2048, star 256/2048, dense fuel).
+(def xa-air-rmv-solver-scale-cli () !io
+  (let* ((rot-lcs (put (map) "rot"
+                    (xa-rmv-st-lc nil
+                      (list (list 'i64 t (list (cons "rot" 1))) 'val
+                            (list 'i64 t (list (cons "rot" 3))) (list 'i64 t (list (cons "rot" 0)))) 4)))
+         (rot-sp (xa-air-rmv-solve-mixed (list "rot") nil rot-lcs (map)))
+         (rate-lcs (put (map) "rotate"
+                     (xa-rmv-st-lc nil
+                       (list (list 'i64 t (list (cons "rotate" 1))) (list 'i64 t (list (cons "rotate" 2))) 'val) 3)))
+         (rate-sp (xa-air-rmv-solve-mixed (list "rotate") nil rate-lcs (map)))
+         (good-lcs (put (map) "good_rec" (xa-rmv-st-lc nil (list (list 'i64 t (list (cons "good_rec" 0))) 'f64 'val) 3)))
+         (good-sp (xa-air-rmv-solve-mixed (list "good_rec") nil good-lcs (map)))
+         (c1-ok (and (fx= (map-len rot-sp) 0) (fx= (map-len rate-sp) 0)
+                     (equal (get good-sp "good_rec") '(mv (i64 f64 val)))))
+         (want '(mv (val i64)))
+         ;; Two edges per chain link, plus two per leaf for the star center.
+         (ch-ok (and (xa-rmv-st-bounded-p (xa-rmv-st-chain 0 512 nil (map)) 1022 "w0" want)
+                     (xa-rmv-st-bounded-p (xa-rmv-st-chain 0 2048 nil (map)) 4094 "w0" want)))
+         (st-ok (and (xa-rmv-st-bounded-p (xa-rmv-st-star 0 256 nil (map) nil nil) 1022 "center" want)
+                     (xa-rmv-st-bounded-p (xa-rmv-st-star 0 2048 nil (map) nil nil) 8190 "center" want)))
+         (dn (xa-rmv-st-dense 0 24 (xa-rmv-st-dense-deps 0 24 nil) nil (map)))
+         (dn-ok (xa-rmv-st-bounded-p dn 576 "d0" '(mv (i64 f64))))
+         (all-ok (and c1-ok ch-ok st-ok dn-ok)))
+    (print (cat (if all-ok "RMV_SOLVER_SCALE_OK " "RMV_SOLVER_SCALE_FAIL ")
+                (cat "pops<=2V c1=" (str c1-ok) " chain=" (str ch-ok) " star=" (str st-ok) " dense=" (str dn-ok))))
+    (if all-ok 0 1)))

@@ -2510,7 +2510,8 @@
 ;; Local mixed `val`/`i64`/`f64` analysis of closed-world `_rmv` worker `fn`.
 (def xa-air-rmv-local-mixed (fn dk ncm cvm cands)
   (let* ((nm (xa-air-fn-name fn)) (n (xa-list-len (xa-air-fn-rets fn)))
-         (fp-lim (if (xa-air-w13b-ends-with-p nm "_rmv6") 6 8)))
+         (fp-lim (if (or (xa-air-w13b-ends-with-p nm "_rmv6")
+                         (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "tgt-win64")) 6 8)))
     (if (not (xa-air-ipa-callee-ok-p fn 900)) nil
       (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (inc (xa-air-ipa-inc-blks blocks 0 nb (map)))
              (rc (xa-air-ipa-rj-cands blocks 0 nb n inc (map)))
@@ -2537,94 +2538,7 @@
                  (descs (xa-air-rmv-descs-loop sites 0 n ctx use-cnt ncm cvm bfix bf64 o2-p cands nil)))
             (list sites (nth 1 sf) joins descs ctx use-cnt fp-lim n)))))))
 
-;; Build list of `n` copies of `v`.
-(def- xa-air-rmv-rep (n v acc) (if (fx<= n 0) acc (xa-air-rmv-rep (fx- n 1) v (cons v acc))))
-
-;; Lattice meet of two slot classes over `{'top, 'no-i64, 'f64, 'i64, 'val}`.
-(def- xa-air-rmv-meet1 (a b)
-  (cond ((eq a 'top) b) ((eq b 'top) a) ((eq a 'no-i64) (if (or (eq b 'f64) (eq b 'no-i64)) b 'val))
-        ((eq b 'no-i64) (if (eq a 'f64) 'f64 'val)) ((eq a b) a) (t 'val)))
-
-;; Elementwise lattice meet of two equal-length slot class lists.
-(def- xa-air-rmv-meet-cls (xs ys acc)
-  (if (or (null xs) (null ys)) (reverse acc)
-    (xa-air-rmv-meet-cls (cdr xs) (cdr ys) (cons (xa-air-rmv-meet1 (car xs) (car ys)) acc))))
-
-;; Meet slot class `cur` against all cross-call `(callee . slot-idx)` dependencies in `deps`.
-(def- xa-air-rmv-eval-deps (deps cur smap)
-  (if (or (null deps) (eq cur 'val)) cur
-    (let* ((d (car deps)) (gcls (get smap (car d)))
-           (gk (if (and (pairp gcls) (fx< (cdr d) (xa-list-len gcls))) (nth (cdr d) gcls) 'val)))
-      (xa-air-rmv-eval-deps (cdr deps) (if (or (eq gk 'top) (eq gk 'i64)) (xa-air-rmv-meet1 cur gk) 'val) smap))))
-
-;; Evaluate all slot descriptors `descs` (`smap = nil` seeds optimistic classes; non-nil evaluates deps).
-(def- xa-air-rmv-eval-descs (descs smap acc)
-  (if (null descs) (reverse acc)
-    (let* ((d (car descs))
-           (c (cond ((eq d 'f64) 'f64) ((eq d 'fwd) 'top) ((eq d 'no-i64) 'no-i64)
-                    ((and (pairp d) (eq (car d) 'i64))
-                     (if (null smap) (if (nth 1 d) 'i64 'top)
-                       (xa-air-rmv-eval-deps (nth 2 d) (if (nth 1 d) 'i64 'top) smap)))
-                    (t 'val))))
-      (xa-air-rmv-eval-descs (cdr descs) smap (cons c acc)))))
-
-;; Meet `cls` with every forwarding tailcall target in `fwds` (skipping self-tailcalls).
-(def- xa-air-rmv-eval-fwds (fwds nm n cls smap)
-  (if (null fwds) cls
-    (let ((tgt (nth 1 (car fwds))))
-      (if (equal tgt nm) (xa-air-rmv-eval-fwds (cdr fwds) nm n cls smap)
-        (let ((tcls (get smap tgt)))
-          (if (or (null tcls) (not (fx= (xa-list-len tcls) n))) (xa-air-rmv-rep n 'val nil)
-            (xa-air-rmv-eval-fwds (cdr fwds) nm n (xa-air-rmv-meet-cls cls tcls nil) smap)))))))
-
-;; One GFP step over `names` updating slot class map `smap` (when `init-p`, seeds optimistic `smap`).
-(def- xa-air-rmv-gfp-step (names lcs smap init-p acc chg)
-  (if (null names) (cons acc chg)
-    (let* ((nm (car names)) (lc (get lcs nm)) (old (if init-p nil (get smap nm))))
-      (if (or (null lc) (and (not init-p) (null old))) (xa-air-rmv-gfp-step (cdr names) lcs smap init-p acc chg)
-        (let* ((n (nth 7 lc))
-               (c0 (if (null (nth 3 lc)) (xa-air-rmv-rep n 'top nil)
-                     (xa-air-rmv-eval-descs (nth 3 lc) (if init-p nil smap) nil)))
-               (c1 (if init-p c0 (xa-air-rmv-eval-fwds (nth 1 lc) nm n c0 smap))))
-          (xa-air-rmv-gfp-step (cdr names) lcs smap init-p (put acc nm c1) (or chg (not (equal c1 old)))))))))
-
-;; Iterate mixed `_rmv` slot GFP until convergence (fails closed to empty map on fuel exhaustion).
-(def- xa-air-rmv-gfp-loop (names lcs smap fuel)
-  (if (fx<= fuel 0) (map)
-    (let ((r (xa-air-rmv-gfp-step names lcs smap nil (map) nil)))
-      (if (not (cdr r)) (car r) (xa-air-rmv-gfp-loop names lcs (car r) (fx- fuel 1))))))
-
-;; Replace any unresolved `'top`/`'no-i64` in `cls` with `'val`.
-(def- xa-air-rmv-settle-cls (cls acc)
-  (if (null cls) (reverse acc)
-    (let ((c (car cls))) (xa-air-rmv-settle-cls (cdr cls) (cons (if (or (eq c 'top) (eq c 'no-i64)) 'val c) acc)))))
-
-;; Extract settled `(list 'mv cls)` specs obeying hardware lane limits (or sync surviving `smap` when `sync-p`).
-(def- xa-air-rmv-extract-specs (names lcs smap sync-p acc)
-  (if (null names) acc
-    (let* ((nm (car names)) (lc (get lcs nm)) (raw (get smap nm)))
-      (cond
-        ((or (null lc) (null raw)) (xa-air-rmv-extract-specs (cdr names) lcs smap sync-p acc))
-        (sync-p (xa-air-rmv-extract-specs (cdr names) lcs smap t (put acc nm (nth 1 raw))))
-        (t
-         (let ((cls (xa-air-rmv-settle-cls raw nil)))
-           (xa-air-rmv-extract-specs (cdr names) lcs smap nil
-             (if (and (or (xa-air-v-in-list-p 'f64 cls) (xa-air-v-in-list-p 'i64 cls))
-                      (xa-air-m4b-rmv-lanes-ok-pub cls (nth 6 lc) 0 0))
-               (put acc nm (list 'mv cls)) acc))))))))
-
-;; Iterate GFP + symmetric tailcall demotion until `specs` stops shrinking (fail-closed soundness).
-(def- xa-air-rmv-fix-outer (names tkeys lcs tedges smap rounds)
-  (let* ((s1 (xa-air-rmv-gfp-loop names lcs smap (fx+ 8 (fx* 4 (xa-list-len names)))))
-         (sp0 (xa-air-rmv-extract-specs names lcs s1 nil (map)))
-         (sp1 (xa-air-m4b-rmv-demote-pub tkeys tedges sp0 (fx+ (map-len sp0) 4))))
-    (if (or (fx= (map-len sp1) (map-len sp0)) (fx<= rounds 0)) sp1
-      (let ((ks1 (map-keys sp1)))
-        (xa-air-rmv-fix-outer ks1 tkeys lcs tedges (xa-air-rmv-extract-specs ks1 lcs sp1 t (map)) (fx- rounds 1))))))
-
-;; Solve mixed `val`/`i64`/`f64` `_rmv` specs over `lcs` and `tedges`.
-(def xa-air-rmv-solve-mixed (names tkeys lcs tedges)
-  (xa-air-rmv-fix-outer names tkeys lcs tedges (car (xa-air-rmv-gfp-step names lcs (map) t (map) nil)) 6))
+;; (`xa-air-rmv-solve-mixed` lives in `src/comp/xa_comp_mod_xis.aln` alongside `xa-air-rmv-demote-worklist`.)
 
 ;; Same-block `i64` roundtrip cleanup: fold `(l.val.bits (l.fix.word sh)) -> sh` and `(l.sar (l.shl rf 3) 3) -> rf`.
 (def- xa-air-rmv-i64-clean-insts (iv i n fix61 shl3 fxw cdead sub chg acc)
@@ -2971,7 +2885,7 @@
                     (string-join (reverse (cons "]" a2)) "")))))))))))
 
 ;; Lazily compute and intern block `nm`'s canonical signature ID in `aeq = (list bnm->id sig->id next-id)` (`-1` if ineligible).
-(def- xa-fsc-cp-blk-sig-id (nm (blks vec) blkidx aeq)
+(def xa-fsc-cp-blk-sig-id (nm (blks vec) blkidx aeq)
   (let ((bm (nth 0 aeq)) (sm (nth 1 aeq)) (nxt (nth 2 aeq)))
     (if (has bm nm)
       (cons (get bm nm) aeq)
@@ -2981,16 +2895,4 @@
           ((has sm sig) (let ((sid (get sm sig))) (cons sid (list (put bm nm sid) sm nxt))))
           (t (cons nxt (list (put bm nm nxt) (put sm sig nxt) (fx+ nxt 1)))))))))
 
-;; O(N)-total canonical block-signature interning alpha-equivalence check for `blk-ref`s `ref1` and `ref2`.
-(def xa-fsc-cp-blks-alpha-eq-cached (ref1 ref2 (blks vec) blkidx aeq)
-  (cond
-    ((equal ref1 ref2) (cons t aeq))
-    ((not (and (eq (xa-air-v-op-tag ref1) 'blk-ref) (eq (xa-air-v-op-tag ref2) 'blk-ref)
-               (equal (nth 2 ref1) (nth 2 ref2))))
-     (cons nil aeq))
-    (t (let* ((aeq0 (if (pairp aeq) aeq (list (map) (map) 0)))
-              (r1 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref1)) blks blkidx aeq0)))
-         (if (fx< (car r1) 0)
-           (cons nil (cdr r1))
-           (let ((r2 (xa-fsc-cp-blk-sig-id (str (xa-air-v-op-arg1 ref2)) blks blkidx (cdr r1))))
-             (cons (fx= (car r1) (car r2)) (cdr r2))))))))
+;; (`xa-fsc-cp-blks-alpha-eq-cached` lives in `src/comp/xa_comp_mod_xis.aln`.)

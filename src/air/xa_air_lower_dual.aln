@@ -284,8 +284,10 @@
          (null (xa-cmod-xcmprof cmod))
          (not (xa-cmod-sandbox-p cmod))
          (not (xa-cmod-contracts-p cmod)))))
-;; True when W13-B closed-world `raw-mv` / `raw-f64-v2` promotion is enabled for `cmod`: off for `.xao`, `--lib-prefix`,
-;; JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts` and sandboxed builds.
+;; True when AST-level W13-B closed-world worker synthesis (`_rmv`/`_rmv6`/`_cwv2`/`raw-f64-v2`) is enabled for `cmod`:
+;; off for `.xao`, `--lib-prefix`, JIT host builds, `--trace`, `--no-typecheck`, `--profile*`, `--check-contracts`,
+;; and sandboxed builds. Note: at pure `-O2`, `xa-air-w13b-promote-mod` may still promote module-internal `ipa-owner`
+;; multi-return clones to `raw-mv` (including under `.xao` / `--no-typecheck`), while exported wrappers keep legacy ABI.
 (def xa-air-w13b-mode-on-p (cmod)
   (let ((lp (xa-cmod-lib-prefix cmod)))
     (and (xa-air-l-dual-on-p cmod)
@@ -1679,14 +1681,15 @@
          nil)))
     (t (xa-air-w13b-ret-ops-proven-p (cdr ops) (cdr rreps) pi64))))
 ;; Build initial `v2-set` (`nm -> promo-idx-map` or `t`) and `rmv-set` (`nm -> rreps`) across `funcs`.
-;; Strictly enforces Section 6.1: only closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and dual-entry `_f64`
-;; workers (for `raw-f64-v2` only) are eligible; `closed` is required for `nf64 > 8`; `i64` lanes require proof;
-;; `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
-(def- xa-air-w13b-classify-fns (funcs esc nstail bad-mv v2m rmvm fs-p)
+;; Strictly enforces Section 6.1: closed-world `def-` workers (`_rmv`, `_rmv6`, `_cwv2`) and, at pure `-O2`
+;; (`o2-on-p`), private `ipa-owner` / `_f64` multi-return workers are eligible for `raw-mv`; `closed` is required for
+;; `nf64 > 8`; `i64` lanes require proof; `fp-lim` is target-aware via `xa-be-x64-raw-mv-fp-limit`.
+(def- xa-air-w13b-classify-fns (funcs esc nstail bad-mv v2m rmvm fs-p o2-on-p)
   (if (null funcs)
     (cons v2m rmvm)
     (let* ((fn (car funcs))
            (nm (xa-air-fn-name fn))
+           (attrs (xa-air-fn-attrs fn))
            (wk (xa-air-w13b-worker-kind fn))
            (params (xa-air-fn-params fn))
            (preps (reverse (xa-air-int-param-types params nil)))
@@ -1694,7 +1697,7 @@
            (nf64 (xa-air-l-dual-count-f64 preps 0))
            (no-simd (not (xa-air-int-has-simd-p preps)))
            (closed (and (not (null wk)) (not (has esc nm))))
-           (win64-p (eq wk 'rmv6))
+           (win64-p (or (eq wk 'rmv6) (xa-air-v-has-attr-p attrs "tgt-win64")))
            (v2-entry
              (cond
                ((or (not closed) win64-p (not no-simd)) nil)
@@ -1715,42 +1718,142 @@
            (rc (xa-air-w13b-ret-counts rreps 0 0))
            (k (xa-list-len rreps))
            (fp-lim (xa-be-x64-raw-mv-fp-limit win64-p))
-           (rmv-ok (and closed (or (eq wk 'rmv) (eq wk 'rmv6))
+           (o2-wk-ok (and o2-on-p (or (eq wk 'ipa) (eq wk 'dual))
+                          (xa-air-v-has-attr-p attrs "loop-opt")
+                          (not (xa-air-v-has-attr-p attrs "opt-size"))
+                          (not (xa-air-v-has-attr-p attrs "wasm-compact"))
+                          (not (xa-air-v-has-attr-p attrs "wasm-compact-mod"))))
+           (rmv-ok (and closed (or (eq wk 'rmv) (eq wk 'rmv6) o2-wk-ok)
                         (not (has bad-mv nm)) (fx>= k 2) (fx<= k 8)
                         (nth 0 rc) (fx<= (nth 1 rc) 4) (fx<= (nth 2 rc) fp-lim)
                         (xa-air-w13b-ret-lanes-proven-p fn rreps))))
       (xa-air-w13b-classify-fns (cdr funcs) esc nstail bad-mv
         (if (null v2-entry) v2m (put v2m nm v2-entry))
-        (if rmv-ok (put rmvm nm rreps) rmvm) fs-p))))
-;; Greatest fixpoint for `raw-mv` tail-edge consistency: demote any function whose tail callee or tail caller is not
-;; `raw-mv` with the exact same return rep vector.
-(def- xa-air-w13b-rmv-fix (rmvm tedges fuel)
-  (if (or (fx<= fuel 0) (fx= (map-len rmvm) 0))
-    rmvm
-    (let ((r (xa-air-w13b-rmv-pass (map-keys tedges) rmvm tedges rmvm nil)))
-      (if (cdr r) (xa-air-w13b-rmv-fix (car r) tedges (fx- fuel 1)) (car r)))))
-;; One pass of xa-air-w13b-rmv-fix over tail-edge callers `ks`.
-(def- xa-air-w13b-rmv-pass (ks rmv0 tedges rmvm chg)
-  (if (null ks)
-    (cons rmvm chg)
-    (let* ((caller (car ks))
-           (callees (get tedges caller))
-           (r (xa-air-w13b-rmv-check-edges caller callees rmvm chg)))
-      (xa-air-w13b-rmv-pass (cdr ks) rmv0 tedges (car r) (cdr r)))))
-;; Check all tailcall callees of `caller` against `rmvm`, demoting mismatched caller or callee.
-(def- xa-air-w13b-rmv-check-edges (caller callees rmvm chg)
-  (if (null callees)
-    (cons rmvm chg)
-    (let* ((callee (car callees))
-           (c-in (has rmvm caller))
-           (g-in (and (stringp callee) (has rmvm callee)))
-           (match-p (and c-in g-in (equal (get rmvm caller) (get rmvm callee)))))
+        (if rmv-ok (put rmvm nm rreps) rmvm) fs-p o2-on-p))))
+;; True when any caller target in `cs` is a string key present in `rmvm`.
+(def- xa-air-w13b-has-in-callees-p (cs rmvm)
+  (cond ((null cs) nil) ((and (stringp (car cs)) (has rmvm (car cs))) t) (t (xa-air-w13b-has-in-callees-p (cdr cs) rmvm))))
+;; Collect direct `call`/`call.u` targets in `rmvm` across `insts[i..n)` into `acc`.
+(def- xa-air-w13b-dcall-insts (insts (i i64) (n i64) rmvm acc)
+  (if (fx>= i n) acc
+    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0)))
+           (args (if (or (equal op "call") (equal op "call.u")) (xa-air-inst-args ins) nil))
+           (cn (if (and (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym)) (str (xa-air-v-op-arg1 (car args))) nil)))
+      (xa-air-w13b-dcall-insts insts (fx+ i 1) n rmvm (if (and (not (null cn)) (has rmvm cn)) (put acc cn t) acc)))))
+;; Collect direct `call` targets in `rmvm` across `blks[b..nb)` into `acc`.
+(def- xa-air-w13b-dcall-blks (blks (b i64) (nb i64) rmvm acc)
+  (if (fx>= b nb) acc
+    (let ((iv (xa-air-blk-insts (vec-ref blks b))))
+      (xa-air-w13b-dcall-blks blks (fx+ b 1) nb rmvm (xa-air-w13b-dcall-insts iv 0 (vec-len iv) rmvm acc)))))
+;; Collect direct `call`/`call.u` targets in `rmvm` once across all module `funcs`.
+(def- xa-air-w13b-dc-funcs (funcs rmvm acc)
+  (if (null funcs) acc
+    (let ((blks (xa-air-fn-blocks (car funcs))))
+      (xa-air-w13b-dc-funcs (cdr funcs) rmvm (xa-air-w13b-dcall-blks blks 0 (vec-len blks) rmvm acc)))))
+;; Callee names that caller `fn` reaches through at least one non-bridgeable tailcall block (attrs, `tailcall.u`, arity or ret reps).
+(def- xa-air-w13b-br-bad (blks (b i64) (nb i64) freps fm rmvm acc)
+  (if (fx>= b nb) acc
+    (let* ((tm (xa-air-blk-term (vec-ref blks b))) (top (if (null tm) "" (str (xa-air-term-op tm))))
+           (is-tc (or (equal top "tailcall") (equal top "tailcall.u"))) (targs (if is-tc (xa-air-term-args tm) nil))
+           (cn (if (and is-tc (pairp targs) (eq (xa-air-v-op-tag (car targs)) 'imm-sym)) (str (xa-air-v-op-arg1 (car targs))) nil))
+           (wfn (if (or (null cn) (not (has rmvm cn))) nil (get fm cn))))
+      (xa-air-w13b-br-bad blks (fx+ b 1) nb freps fm rmvm
+        (if (or (null wfn)
+                (and (equal top "tailcall") (null (xa-air-term-attrs tm))
+                     (fx= (xa-list-len (cdr targs)) (xa-list-len (xa-air-fn-params wfn)))
+                     (xa-air-w13b-reps-eq-p freps (get rmvm cn)))) acc (put acc cn t))))))
+;; Per-function bridge record: `'no` when attributes forbid bridging `fn`, else its `xa-air-w13b-br-bad` callee set.
+(def- xa-air-w13b-br-rec (fn bad-mv fm rmvm)
+  (let ((at (if (null fn) nil (xa-air-fn-attrs fn))))
+    (if (or (null fn) (has bad-mv (xa-air-fn-name fn)) (not (xa-air-v-has-attr-p at "loop-opt"))
+            (xa-air-v-has-attr-p at "opt-size") (xa-air-v-has-attr-p at "wasm-compact")
+            (xa-air-v-has-attr-p at "wasm-compact-mod") (xa-air-v-has-attr-p at "no-tc")
+            (xa-air-v-has-attr-p at "isr") (xa-air-v-has-attr-p at "abi-entry")) 'no
+      (let ((blks (xa-air-fn-blocks fn))) (xa-air-w13b-br-bad blks 0 (vec-len blks) (xa-air-fn-rets fn) fm rmvm (map))))))
+;; Build per-caller bridge records across tail-edge callers `ks` once.
+(def- xa-air-w13b-br-recs (ks fm bad-mv rmvm acc)
+  (if (null ks) acc
+    (xa-air-w13b-br-recs (cdr ks) fm bad-mv rmvm (put acc (car ks) (xa-air-w13b-br-rec (get fm (car ks)) bad-mv fm rmvm)))))
+;; Accumulate reverse edges `rev`, `rmvm` tailcaller counts `cnt`, and total edge count `ec` for caller `c`'s targets `cs`.
+(def- xa-air-w13b-br-rev-cs (cs c rmvm rev cnt (ec i64))
+  (if (null cs) (list rev cnt ec)
+    (let ((g (car cs)))
+      (if (or (not (stringp g)) (equal g c) (not (has rmvm g)))
+        (xa-air-w13b-br-rev-cs (cdr cs) c rmvm rev cnt (fx+ ec 1))
+        (xa-air-w13b-br-rev-cs (cdr cs) c rmvm (put rev g (cons c (get rev g)))
+          (if (has rmvm c) (put cnt g (fx+ 1 (let ((n (get cnt g))) (if (numberp n) n 0)))) cnt)
+          (fx+ ec 1))))))
+;; Build `#(rev cnt ec ks)` over `tedges` in strict O(V + E) via `map-fold` (zero `map-keys` sorts).
+(def- xa-air-w13b-br-rev-map (tedges rmvm)
+  (map-fold
+    (lambda (st c cs)
+      (let ((r (xa-air-w13b-br-rev-cs cs c rmvm (vec-ref st 0) (vec-ref st 1) (vec-ref st 2))))
+        (vec (nth 0 r) (nth 1 r) (nth 2 r) (cons c (vec-ref st 3)))))
+    (vec (map) (map) 0 nil)
+    tedges))
+;; True when legacy caller `c` may keep a bridged edge into `g`: bridgeable, and `g` still has a direct or `rmvm` tail caller.
+(def- xa-air-w13b-br-edge-ok-p (c g recs dc cnt)
+  (let ((rc (get recs c)))
+    (and (mapp rc) (not (has rc g)) (or (has dc g) (let ((n (get cnt g))) (and (numberp n) (fx> n 0)))))))
+;; Seed worklist: `rmvm` callers with a broken out-edge, and `rmvm` callees of a non-bridgeable/cold (or strict) legacy in-edge.
+(def- xa-air-w13b-br-seed (ks cs c tedges rmvm recs dc cnt o2-on-p wl)
+  (cond
+    ((pairp cs)
+     (let* ((g (car cs)) (g-in (and (stringp g) (has rmvm g))))
+       (xa-air-w13b-br-seed ks (cdr cs) c tedges rmvm recs dc cnt o2-on-p
+         (cond
+           ((has rmvm c)
+            (cond ((and g-in (equal (get rmvm c) (get rmvm g))) wl)
+                  ((and (not o2-on-p) g-in) (cons c (cons g wl)))
+                  (t (cons c wl))))
+           ((not g-in) wl)
+           ((and o2-on-p (xa-air-w13b-br-edge-ok-p c g recs dc cnt)) wl)
+           (t (cons g wl))))))
+    ((null ks) wl)
+    (t (xa-air-w13b-br-seed (cdr ks) (get tedges (car ks)) (car ks) tedges rmvm recs dc cnt o2-on-p wl))))
+;; Demote every worklist entry at most once in strict O(V + E); returns `'exhausted` on defensive fuel exhaustion.
+(def- xa-air-w13b-br-drain (wl cs w tedges rev recs dc rmvm cnt o2-on-p (fuel i64))
+  (cond
+    ((and (fx<= fuel 0) (or (pairp cs) (pairp wl))) 'exhausted)
+    ((pairp cs)
+     (let ((g (car cs)))
+       (cond
+         ((or (not (stringp g)) (equal g w) (not (has rmvm g)))
+          (xa-air-w13b-br-drain wl (cdr cs) w tedges rev recs dc rmvm cnt o2-on-p (fx- fuel 1)))
+         ((not o2-on-p)
+          (xa-air-w13b-br-drain (cons g wl) (cdr cs) w tedges rev recs dc rmvm cnt nil (fx- fuel 1)))
+         (t
+          (let ((cnt1 (put cnt g (fx- (let ((n (get cnt g))) (if (numberp n) n 0)) 1))))
+            (xa-air-w13b-br-drain
+              (if (xa-air-w13b-br-edge-ok-p w g recs dc cnt1) wl (cons g wl))
+              (cdr cs) w tedges rev recs dc rmvm cnt1 t (fx- fuel 1)))))))
+    ((null wl) rmvm)
+    ((not (has rmvm (car wl)))
+     (xa-air-w13b-br-drain (cdr wl) nil w tedges rev recs dc rmvm cnt o2-on-p (fx- fuel 1)))
+    (t
+     (let ((d (car wl)))
+       (xa-air-w13b-br-drain (xa-append-fast (get rev d) (cdr wl)) (get tedges d) d tedges rev recs dc
+         (del rmvm d) cnt o2-on-p (fx- fuel 1))))))
+;; Legacy callers that keep at least one bridged tailcall edge into final `rmvm`.
+(def- xa-air-w13b-br-final (ks tedges rmvm acc)
+  (if (null ks) acc
+    (xa-air-w13b-br-final (cdr ks) tedges rmvm
+      (if (and (not (has rmvm (car ks))) (xa-air-w13b-has-in-callees-p (get tedges (car ks)) rmvm)) (put acc (car ks) t) acc))))
+;; Strict O(V + E + I) `raw-mv` tail-edge greatest fixpoint returning `(rmvm . bridge-m)` (fail-closed on fuel exhaustion).
+(def- xa-air-w13b-rmv-fix (funcs fm bad-mv rmvm tedges o2-on-p)
+  (if (or (fx= (map-len rmvm) 0) (fx= (map-len tedges) 0))
+    (cons rmvm (map))
+    (let* ((rm (xa-air-w13b-br-rev-map tedges rmvm))
+           (rev (vec-ref rm 0)) (cnt (vec-ref rm 1)) (ec (vec-ref rm 2)) (ks (vec-ref rm 3))
+           (recs (if o2-on-p (xa-air-w13b-br-recs ks fm bad-mv rmvm (map)) nil))
+           (dc (if o2-on-p (xa-air-w13b-dc-funcs funcs rmvm (map)) nil))
+           (wl (xa-air-w13b-br-seed ks nil "" tedges rmvm recs dc cnt o2-on-p nil))
+           (fuel (fx+ (fx* 6 (fx+ (map-len rmvm) ec)) 64))
+           (r (xa-air-w13b-br-drain wl nil "" tedges rev recs dc rmvm cnt o2-on-p fuel)))
       (cond
-        ((and (not c-in) (not g-in)) (xa-air-w13b-rmv-check-edges caller (cdr callees) rmvm chg))
-        (match-p (xa-air-w13b-rmv-check-edges caller (cdr callees) rmvm chg))
-        (t
-         (let* ((m1 (if c-in (del rmvm caller) rmvm)) (m2 (if g-in (del m1 callee) m1)))
-           (xa-air-w13b-rmv-check-edges caller (cdr callees) m2 t)))))))
+        ((eq r 'exhausted) (cons (map) (map)))
+        ((not o2-on-p) (cons r (map)))
+        (t (cons r (xa-air-w13b-br-final ks tedges r (map))))))))
 ;; Replace promoted `"val"` param types with `"f64"` in param list `params` according to index map `pm`.
 (def- xa-air-w13b-rewrite-params (params idx pm acc)
   (if (null params)
@@ -1980,8 +2083,14 @@
 ;; Convert vector `v` from index `i` to `n` into a list.
 (def xa-air-w13b-vec-to-list (v i n acc)
   (if (fx>= i n) (reverse acc) (xa-air-w13b-vec-to-list v (fx+ i 1) n (cons (vec-ref v i) acc))))
-;; Rewrite all blocks of function `fn` for W13-B promotion and `(attr abi ...)` call tagging. Returns `(blks . chg)`.
-(def- xa-air-w13b-rw-blks (blks b nb pset sub pm-self promo-m abi-m vt uid chg acc)
+;; Allocate fresh SSA destination bindings and return operands for a bridged `tailcall` -> `call(raw-mv)+ret`.
+(def- xa-air-w13b-fresh-ret-dsts (rreps vt uid dsts rops)
+  (if (null rreps) (list (reverse dsts) (reverse rops) uid)
+    (let* ((fr (xa-air-w13b-fresh-unbox vt uid)) (nm (car fr)))
+      (xa-air-w13b-fresh-ret-dsts (cdr rreps) vt (cdr fr)
+        (cons (list nm (str (car rreps))) dsts) (cons (list 'var nm) rops)))))
+;; Rewrite all blocks of function `fn` for W13-B promotion, `(attr abi ...)` call tagging, and boundary `tailcall` bridging.
+(def- xa-air-w13b-rw-blks (blks b nb pset sub pm-self promo-m rmvm bridge-p abi-m vt uid chg acc)
   (if (fx>= b nb) (cons (if chg (xa-air-list-to-vec (reverse acc)) blks) chg)
     (let* ((blk (vec-ref blks b)) (insts (xa-air-blk-insts blk)) (has-sub (fx> (map-len sub) 0))
            (bp-chg (and (fx= b 0) (not (null pm-self)) (not (eq pm-self t))))
@@ -1995,21 +2104,33 @@
            (pm (if (null cname) nil (xa-air-w13b-mget promo-m cname)))
            (abiv (if (null cname) nil (xa-air-w13b-mget abi-m cname))) (tattrs0 (if (or has-sub is-tc) (xa-air-term-attrs tm) nil))
            (drop-abi (and (null abiv) is-tc (not (null tattrs0)) (not (null (xa-air-v-get-attr tattrs0 "abi")))))
-           (unbox-p (and (not (null pm)) (not (eq pm t)))) (tm-chg (or has-sub unbox-p (not (null abiv)) drop-abi)))
+           (unbox-p (and (not (null pm)) (not (eq pm t))))
+           (br-tc-p (and bridge-p is-tc (equal top "tailcall") (not (null cname)) (has rmvm cname)))
+           (tm-chg (or has-sub unbox-p (not (null abiv)) drop-abi br-tc-p)))
       (if (not (or bp-chg (nth 2 ir) tm-chg))
-        (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m abi-m vt (nth 1 ir) chg (cons blk acc))
+        (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m rmvm bridge-p abi-m vt (nth 1 ir) chg (cons blk acc))
         (let* ((bparams (if bp-chg (xa-air-w13b-rewrite-params (xa-air-blk-params blk) 0 pm-self nil) (xa-air-blk-params blk)))
                (ur (if unbox-p (xa-air-w13b-unbox-call-args (cdr targs1) 0 pm pset vt (nth 1 ir) nil nil)
                      (list nil (if (pairp targs1) (cdr targs1) nil) (nth 1 ir))))
                (targs2 (if unbox-p (cons (car targs1) (nth 1 ur)) targs1))
-               (tattrs1 (cond ((not (null abiv)) (xa-air-w13b-put-attr tattrs0 "abi" abiv nil))
-                              (drop-abi (xa-air-w13b-drop-attr tattrs0 "abi" nil)) (t tattrs0)))
-               (ntm (if tm-chg (xa-air-mk-term top0 targs2 (xa-air-term-src tm) tattrs1) tm))
-               (ninsts (if (null (nth 0 ur)) (nth 0 ir)
-                         (xa-air-list-to-vec (xa-append-fast (xa-air-w13b-vec-to-list (nth 0 ir) 0 (vec-len (nth 0 ir)) nil)
-                                               (reverse (nth 0 ur))))))
-               (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) bparams ninsts ntm (xa-air-blk-attrs blk))))
-          (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m abi-m vt (nth 2 ur) t (cons nblk acc)))))))
+               (tsrc (xa-air-term-src tm)))
+          (if br-tc-p
+            (let* ((fr (xa-air-w13b-fresh-ret-dsts (get rmvm cname) vt (nth 2 ur) nil nil))
+                   (cattrs (xa-air-w13b-put-attr (list (list "mv-exact" t)) "abi" abiv nil))
+                   (cins (xa-air-mk-inst (nth 0 fr) "call" targs2 nil tsrc cattrs))
+                   (extra (xa-append-fast (reverse (nth 0 ur)) (list cins)))
+                   (ninsts (xa-air-list-to-vec (xa-append-fast (xa-air-w13b-vec-to-list (nth 0 ir) 0 (vec-len (nth 0 ir)) nil) extra)))
+                   (ntm (xa-air-mk-term "ret" (nth 1 fr) tsrc nil))
+                   (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) bparams ninsts ntm (xa-air-blk-attrs blk))))
+              (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m rmvm bridge-p abi-m vt (nth 2 fr) t (cons nblk acc)))
+            (let* ((tattrs1 (cond ((not (null abiv)) (xa-air-w13b-put-attr tattrs0 "abi" abiv nil))
+                                  (drop-abi (xa-air-w13b-drop-attr tattrs0 "abi" nil)) (t tattrs0)))
+                   (ntm (if tm-chg (xa-air-mk-term top0 targs2 tsrc tattrs1) tm))
+                   (ninsts (if (null (nth 0 ur)) (nth 0 ir)
+                             (xa-air-list-to-vec (xa-append-fast (xa-air-w13b-vec-to-list (nth 0 ir) 0 (vec-len (nth 0 ir)) nil)
+                                                   (reverse (nth 0 ur))))))
+                   (nblk (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) bparams ninsts ntm (xa-air-blk-attrs blk))))
+              (xa-air-w13b-rw-blks blks (fx+ b 1) nb pset sub pm-self promo-m rmvm bridge-p abi-m vt (nth 2 ur) t (cons nblk acc)))))))))
 ;; Build `abi-m` (`callee-name -> (convs (params ...) (rets ...))`) from finalized `v2m` and `rmvm`.
 (def xa-air-w13b-build-abi-map (funcs v2m rmvm acc)
   (if (null funcs) acc
@@ -2022,14 +2143,14 @@
                (c0 (if (null rmve) nil (list 'raw-mv))) (convs (if (null v2e) c0 (cons 'raw-f64-v2 c0)))
                (abiv (list convs (cons 'params preps) (cons 'rets rreps))))
           (xa-air-w13b-build-abi-map (cdr funcs) v2m rmvm (put acc nm abiv)))))))
-;; Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, and call-site `(attr abi ...)` clauses.
-(def xa-air-w13b-rw-fns (funcs v2m rmvm abi-m acc)
+;; Rewrite every function in `funcs` with W13-B attributes, promoted f64 params, call-site `(attr abi ...)` clauses, and boundary bridges.
+(def- xa-air-w13b-rw-fns-br (funcs v2m rmvm bridge-m abi-m acc)
   (if (null funcs) (reverse acc)
     (let* ((fn (car funcs)) (nm (xa-air-fn-name fn)) (v2e (xa-air-w13b-mget v2m nm)) (rmve (xa-air-w13b-mget rmvm nm))
            (blks (xa-air-fn-blocks fn)) (pchg (and (not (null v2e)) (not (eq v2e t))))
            (pset (if pchg (xa-obj-wasm-pp-aliased-srcs (map-keys v2e) v2e (map)) (map)))
            (sub (if (fx= (map-len pset) 0) (map) (xa-air-w13b-collect-unbox-sub blks 0 (vec-len blks) pset (map))))
-           (br (xa-air-w13b-rw-blks blks 0 (vec-len blks) pset sub v2e v2m abi-m (xa-air-fn-valtbl fn) 0 nil nil))
+           (br (xa-air-w13b-rw-blks blks 0 (vec-len blks) pset sub v2e v2m rmvm (has bridge-m nm) abi-m (xa-air-fn-valtbl fn) 0 nil nil))
            (nblks (car br)) (bchg (cdr br)) (a0 (xa-air-fn-attrs fn))
            (a1 (cond ((not (null v2e)) (xa-air-w13b-add-flag a0 "raw-f64-v2"))
                      ((xa-air-v-has-attr-p a0 "raw-f64-v2") (xa-air-w13b-drop-flag a0 "raw-f64-v2" nil)) (t a0)))
@@ -2045,7 +2166,9 @@
                           (fn1 (xa-air-mk-fn nm nparams (xa-air-fn-rets fn) (xa-air-fn-effects fn) (xa-air-fn-caps fn)
                                  nblks (xa-air-fn-valtbl fn) (xa-air-fn-valord fn) (xa-air-fn-blkidx fn) a2)))
                      (xa-air-opt-rebuild-fn fn1 nblks))))))
-      (xa-air-w13b-rw-fns (cdr funcs) v2m rmvm abi-m (cons fn2 acc)))))
+      (xa-air-w13b-rw-fns-br (cdr funcs) v2m rmvm bridge-m abi-m (cons fn2 acc)))))
+;; Public 5-arg entry rewriting `funcs` without boundary tailcall bridges (used by selftests).
+(def xa-air-w13b-rw-fns (funcs v2m rmvm abi-m acc) (xa-air-w13b-rw-fns-br funcs v2m rmvm (map) abi-m acc))
 ;; Module-wide AIR-H W13-B promotion pass: promotes closed-world `>8 f64` (`raw-f64-v2`, Tier 1/Tier 2) and
 ;; direct-only multi-value (`raw-mv`) functions, and attaches `(attr abi ...)` to every direct call targeting them.
 (def xa-air-w13b-promote-mod (funcs data-kinds)
@@ -2053,14 +2176,18 @@
     funcs
     (let* ((fm (xa-air-sroa-fn-map funcs (map)))
            (sc (xa-air-w13b-scan-mod funcs fm (list (map) (map) (map) (map))))
+           (o2-on-p (and (not (and (mapp data-kinds) (or (get data-kinds 'no-o2-ufp) (get data-kinds 'wasm-compact))))
+                         (not (xa-air-v-has-attr-p (xa-air-fn-attrs (car funcs)) "wasm-compact-mod"))))
            (cl (xa-air-w13b-classify-fns funcs (nth 0 sc) (nth 1 sc) (nth 3 sc) (map) (map)
-                 (and (mapp data-kinds) (has data-kinds 'fs-cap32))))
+                 (and (mapp data-kinds) (has data-kinds 'fs-cap32)) o2-on-p))
            (v2m (car cl))
-           (rmvm (xa-air-w13b-rmv-fix (cdr cl) (nth 2 sc) (fx+ (map-len (cdr cl)) 2))))
+           (rp (xa-air-w13b-rmv-fix funcs fm (nth 3 sc) (cdr cl) (nth 2 sc) o2-on-p))
+           (rmvm (car rp))
+           (bridge-m (cdr rp)))
       (if (and (fx= (map-len v2m) 0) (fx= (map-len rmvm) 0) (not (xa-air-w13b-any-tagged-p funcs)))
         funcs
         (let ((abi-m (xa-air-w13b-build-abi-map funcs v2m rmvm (map))))
-          (xa-air-w13b-rw-fns funcs v2m rmvm abi-m nil))))))
+          (xa-air-w13b-rw-fns-br funcs v2m rmvm bridge-m abi-m nil))))))
 
 ;;; ============================================================================
 ;;; LICM Dominating-Guard Fact Recovery & Zero-Speculation Vector-Sum Hoisting
