@@ -222,7 +222,7 @@
                     (r0 (ml-fmt-x2 (f64/ (car p0) al)))
                     (r1 (ml-fmt-x2 (f64/ (car p1) al)))
                     (c1 (cat r0 " faster vs " (cdr p0) mdot-sep r1 " vs " (cdr p1)))
-                    (c2 (cat r0 (u-ndash) r1 " faster (" r0 " vs " (cdr p0) ")")))
+                    (c2 (cat r0 "-" r1 " faster (" r0 " vs " (cdr p0) ")")))
                (cons t (bsvg/vis-pick-fitting (list c1 c2) 9.0 344.0))))
             (t
              (let* ((p0 (nth 0 beaten))
@@ -231,7 +231,7 @@
                     (r0 (ml-fmt-x2 (f64/ (car p0) al)))
                     (r1 (ml-fmt-x2 (f64/ (car p1) al)))
                     (rl (ml-fmt-x2 (f64/ (car pl) al)))
-                    (rng (if (equal r0 rl) r0 (cat r0 (u-ndash) rl)))
+                    (rng (if (equal r0 rl) r0 (cat r0 "-" rl)))
                     (c1 (cat r0 " faster vs " (cdr p0) mdot-sep r1 " vs " (cdr p1) mdot-sep rl " vs " (cdr pl)))
                     (c2 (cat rng " faster (" r0 " vs " (cdr p0) ")"))
                     (c3 (cat rng " faster")))
@@ -513,7 +513,7 @@
                              (r-df (f64/ q7-df q7-al))
                              (s-lo (ml-fmt-x2 (f64-min r-dk r-df)))
                              (s-hi (ml-fmt-x2 (f64-max r-dk r-df)))
-                             (rng (if (equal s-lo s-hi) s-lo (cat s-lo (u-ndash) s-hi))))
+                             (rng (if (equal s-lo s-hi) s-lo (cat s-lo "-" s-hi))))
                         (cat "Q7 ALNDW1 mmap: " (db-fmt-ms q7-al) " (" rng " Parquet)")))
                      ((pos-f64-p q7-al) (cat "Q7 ALNDW1 mmap: " (db-fmt-ms q7-al)))
                      (t nil)))
@@ -574,7 +574,7 @@
                    r4 nil db-fmt-ms (db-panel-badge r4) acc5))
            (acc7 (emit-stack-panel p2 y2 pw ph2 56.0 28.0 9.5 "String Filter & Group (Q5, T=1)" sub-t1
                    r5 nil db-fmt-ms (db-panel-badge r5) acc6)))
-      (bsvg/svg-finish (emit-stack-footer "568.0" "9.3" (dw-footer-text dw mdot-sep) acc7))))
+      (bsvg/svg-finish (emit-stack-footer "568.0" "9.3" (dw-footer-text dw " / ") acc7))))
 
   ;; ===========================================================================
   ;; Chart 12: Alien-ML vs. PyTorch on NVIDIA A100-80GB (1x2 Paired Panels)
@@ -651,7 +651,7 @@
                        (cat (str sw-aln) "/" (str sw-tot) " " kind " wins"
                             (if (and show-pt-zero (= sw-pt 0)) " (0 PT wins)" "")))
                      nil))
-           (mdot-sep (cat " " (u-mdot) " "))
+           (sep ", ")
            (positive (and (fx> wins 0) (fx> wins losses))))
       (cond
         ((fx= total 0) nil)
@@ -660,7 +660,7 @@
                 (rtag (if (fx> (len rstr) 0) (cat " (" rstr ")") ""))
                 (txt (cond
                        ((and positive (not (null sw-tag)) (fx> (len rstr) 0))
-                        (cat rstr " faster" mdot-sep sw-tag))
+                        (cat rstr " faster" sep sw-tag))
                        ((and positive (not (null sw-tag)))
                         sw-tag)
                        (t

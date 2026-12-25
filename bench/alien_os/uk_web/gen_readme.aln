@@ -442,7 +442,7 @@
              (f2 (/ (req-pos! al8 "srv_hwm_kib" "alienweb-8/w1") 1024.0)) " MiB, `c-1` "
              (f2 (/ (req-pos! c1 "srv_hwm_kib" "c-1/w1") 1024.0)) " MiB, `node-4` "
              (f2 (/ (req-pos! n4 "srv_hwm_kib" "node-4/w1") 1024.0)) " MiB.")
-        "- **Measurement scope:** The recorded sizes and timings predate the move of Linux system calls into `uk_vmm_sys.aln`. The source counts below describe the current tree."
+        "- **Measurement scope:** The recorded sizes and timings predate the VMM system-call and control-flow moves to Typed Alien-S, the HTTP/1.1 overload changes and the guest TCP and polling split. The source counts below describe the current tree."
         (cat "- **Host C source:** " (f0 (f64 vmm-loc)) " lines vs 2,100 lines of C and Go in Wave 3 (" (str delta-loc) " lines). The guest contains no C or hand-written assembly.")
         (cat "  - `uk_vmm.c`: " (f0 (f64 vmm-loc)) " lines, down from 864 before the system-call split. It starts threads, installs the signal handler, reads CPUID, and turns mapped addresses into slices.")
         "  - The test probes are Alien: `uk_wire_probe.aln` checks raw frames, and `uk_http_probe.aln` checks HTTP/1.1 conformance and exact W4 bytes."

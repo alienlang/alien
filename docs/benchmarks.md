@@ -1232,13 +1232,13 @@ Overall across `43` cells (`3.0%` tie rule; faster in raw latency on all `43/43`
       - [Flash decode](../bench/ml/results_h100_m41_flash_decode.json): seven wins, three ties and one loss.
       - [MoE dispatch](../bench/ml/results_h100_m40_moe_gate_dispatch.json): four wins. See also the [Hopper microkernel results](../bench/ml/results_hopper_soc_dual_arch_oss.json).
       - The trailing kernels remain Active WIP.
-    - Extended Pure-Alien Hopper synthetic-scope harnesses (`30/30` `.aln -> PTX 8.5` zero-spill, `30/30` kernels `0/0/0/0` `compute-sanitizer` on live H100; synthetic fixed-KV / block-stack scopes, distinct from full end-to-end live serving):
+    - These Hopper tests use synthetic fixed-KV or block-stack workloads. They do not measure live serving:
       - [`w4a16_llama3_8b`](../bench/ml/results_h100_w4a16_llama3_8b_oss.json) (`benchmark_scope: "synthetic_fixed_kv_forward_pass"`): **7/7 WIN** (`0 Active WIP`, Pure-Alien `.aln -> PTX`, `1.34x-11.00x` vs `int4pack` CG and `1.03x-1.65x` vs strongest compiled/dequant CG, `0/0/0/0` H100 unfiltered `compute-sanitizer`).
       - [`embed`](../bench/ml/embed/results_h100.json) (`benchmark_scope: "synthetic_block_stack_matched_seq_dist"`, vLLM not installed on capture host): **6W/0T/0L** across all three baselines (`1.20x-2.42x` padded CG, `1.19x-1.47x` sorted CG, `1.079x-1.303x` `pytorch_sorted_compile_cg`; `0 Active WIP`).
       - [Framework comparisons](../bench/ml/results_h100_oss_frameworks.json) use a shared layer and fixed KV cache, not a full serving workload.
         - Native PyTorch CUDA Graphs: Alien leads on all 45 cells. The native INT8 path uses a decode-oriented operator.
-        - Strongest compiled or alternative baseline: 24 wins, nine ties and 12 losses. All 21 non-wins remain Active WIP under this suite's rule.
-        - Of the 45 GEMMs, 16 use pure Alien, 16 use Alien dequantization with cuBLASLt and 13 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
+        - Strongest compiled or alternative baseline: 28 wins, six ties and 11 losses. All 17 non-wins remain Active WIP under this suite's rule.
+        - Of the 45 GEMMs, 19 use pure Alien, 13 use Alien dequantization with cuBLASLt and 13 use cuBLASLt BF16. All attention and epilogue kernels use Alien.
     - Provisional offline-host PyTorch captures (`benchmark_status: "provisional_offline_host_pytorch"`, quarantined pending rerun against a pinned public PyPI PyTorch wheel on an internet-connected GPU host):
       - Hopper RecSys ([`results_h100_recsys.json`](../bench/ml/results/results_h100_recsys.json)): **43/43 WIN (100.0%)**, `0` ties, `0` Active WIP (`32` cells `>= 1.03x`, `11` cells `1.00x-1.03x`).
       - Pure-Alien A100 core ML kernels ([`results_a100_p1b_pure_aln.json`](../bench/ml/results/results_a100_p1b_pure_aln.json)): **51/54 WIN**, `3` ties, `0` Active WIP; Hopper PR1 ops ([`results_h100_pr1_ops.json`](../bench/ml/results_h100_pr1_ops.json)): **23/24 WIN**, `1` tie, `0` Active WIP.
@@ -1685,7 +1685,8 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 - **AlienOS (IPC, Layer-0, Bare-Metal `/dev/kvm`, K3 Multi-Domain MMU, K4 1,000-Domain Density & KVM Boot):**
   - **[AlienWeb on AlienOS](../bench/alien_os/uk_web/README.md) vs Linux:** The [recorded results](../bench/alien_os/uk_web/results.json) compare the best standard `aw-*` configuration (excluding the no-prefault experiment) with the fastest Linux server at each reserved core count.
     - Five of twelve workload and core-count combinations lead by median throughput. Only the single-core JSON API and key-value tests have non-overlapping interquartile ranges in Alien's favor.
-    - Seven combinations trail Linux and remain **Active WIP (optimization in progress)**. These measurements predate the move of VMM system calls to Typed Alien-S.
+    - Seven combinations trail Linux and remain **Active WIP (optimization in progress)**.
+    - The recorded sizes and timings predate the VMM control-flow and system-call moves to Typed Alien-S, the HTTP/1.1 overload changes and the guest TCP and polling split.
   - **IPC & Layer-0 ([`results.json`](../bench/alien_os/results/results.json), 7 pinned rounds on CPU `4` /
     CPUs `4,5,7,8`):** Pinned IPC **135.4 ns** (`13.54 ms` / 100k vs Go `375.3 ns` / `37.53 ms`, **2.77x**);
     4-CPU fan-out **14.66M req/s** (`17.88 ms` / 262,144 vs Go `7.23M` / `36.26 ms`, **2.03x**);
@@ -1751,6 +1752,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
       - Matched HTTP/1.1 12-header codec **1.37M ops/s** (`0.601 us` p50, **11.37x** faster than Go `net/http` `120.5k ops/s`, **#1**).
       - Matched HTTP/1.1 12-header zero-alloc response span parser **3.92M ops/s** (`0.220 us` p50, `0.221 us` p99, **1.33x** faster than C11 `llhttp` `2.95M ops/s` / `0.291 us` p50 / `0.551 us` p99, **#1**).
       - Matched HTTP/2 12-header HPACK Huffman + 16 KiB DATA **394.3k ops/s** (**6,160.9 MiB/s**, `2.444 us` p50, **1.36x** faster than C11 `nghttp2` `290.0k ops/s` / `4,530.7 MiB/s`, **#1**).
+        - This capture predates the single-pass Huffman encoder. A separate build showed two timing clusters and a typical `1.25x` lead, not a new suite result.
       - Standalone HTTP/3 + static non-Huffman QPACK `705.0k ops/s` (`11,015.2 MiB/s`, `1.252 us` p50, unranked vs `ls-qpack` Huffman+history `399.2k ops/s` / `2.384 us` p50).
       - Matched 16 KiB TLS 1.3 record seal-only **13,938.7 MiB/s** (`1.041 us` p50, **1.59x** faster than OpenSSL 3.5.10 BIO `8,767.3 MiB/s` / `1.743 us`, **#1**; wrapper `0.049 us`) and 16 KiB record seal + open **7,067.2 MiB/s** (`2.083 us` p50, **1.58x** faster than OpenSSL 3.5.10 BIO `4,485.7 MiB/s` / `3.405 us`, **#1**).
       - Matched live pure sans-I/O QUIC v1 1-RTT 1,200 B payload client-seal + advancing 4 B PN +

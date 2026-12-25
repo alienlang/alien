@@ -200,7 +200,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **270-module** compiler (**250** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,043 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,053 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.050x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.097x** vs C and native command-line tools
@@ -812,7 +812,7 @@ fun view(s: State): Any? {
 
 ## 4. Games (AlienGames)
 
-**AlienGames ([`lib/game/`](lib/game/), 47 modules; [`ext/game/`](ext/game/))** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
+**AlienGames ([`lib/game/`](lib/game/), 50 modules; [`ext/game/`](ext/game/))** is a pure, deterministic 2D & 3D game SDK targeting WebAssembly (installable offline PWA), iOS (Metal Z32 HDR + `AVAudioEngine`), and Android (`GLES3` + `AudioTrack`).
 It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zero-server rollback P2P netcode, and sub-2 ms headless reactive live coding.
 
 - **Zero-import Wasm32 performance & footprint ([benchmarks](docs/benchmarks.md#stack-charts-nvidia-a100-gpu-aliendb-alienweb--aliendw), [raw JSON](bench/games/results.json)):**
@@ -1428,7 +1428,8 @@ It pairs freestanding **Layer-0** `Alien-S` with **Layer-1** hardware MMU/IOMMU 
     - Hosted Wasm32 gz9 footprint: **2/3** targets met (`T1 +122.0 KiB`, `T1-Enc +150.1 KiB`; `T0 +12.37 KiB` exceeds `12 KiB` target, `target_gz_met: false`, `Active WIP (optimization in progress)`); `T3-Wasm` **217.9 KiB** gz9 (`223,158 B`, `0` imports)
   - **AlienNet & `os_net` ([Guide](docs/os-networking.md) | [`aliennet_results.json`](bench/alien_os/aliennet_results.json) | [`bench/os_net/`](bench/os_net/README.md)):**
     - **`9/9 #1`** sweep vs C11 `-O3` & Rust `-O3` across broker admission (`440.3 ns`, **1.41x** C11 / **2.24x** Rust) and S2 leaves (`1.74-81.4 ns`)
-    - `os_net` (`6/7 #1`): `HPACK` **350.1k ops/s** (**1.18x** `nghttp2`; `64 B loopback` `Active WIP (optimization in progress)`)
+    - [HTTP/2 header compression and 16 KiB data frames](bench/os_net/README.md): **394.3k ops/s** (`1.36x` nghttp2). A later toolchain check typically measured `1.25x`. Both predate the single-pass Huffman encoder.
+    - 64 B loopback: **94.81M messages/s** vs `96.91M` for out-of-line C11 (`0.98x`, Active WIP).
   - **AlienOS Wireless Networking ([Guide](docs/os-wireless.md) | [results](bench/alien_os/aliennet_wireless_results.json)):**
     - FullMAC Wi-Fi (WPA3-SAE-H2E, GCMP-256, OWE, PMF), BLE 5.x, 802.15.4/6LoWPAN, and LTE/5G WWAN MBIM with sticky one-way RFKILL
     - Decision kernels vs C11 `-O3` & Rust `-O3`: **1.02-1.65 ns** (`#1`)

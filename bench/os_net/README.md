@@ -88,6 +88,7 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
   - **Alien `os.net_h2` + `os.net_h2_huff` (`-O2`, `h2_hpack_huffman`, `rfc9113_strict`):** **`394.3k ops/s`** (p50 `2.444 us`, `6,160.9 MiB/s`, `ok_iters = 2000/2000`)
   - **C11 `nghttp2` v1.64.0 (`-O3 -march=native -DNDEBUG`, compiled directly from HPACK C sources, `h2_hpack_huffman`):** `290.0k ops/s` (p50 `3.245 us`, `4,530.7 MiB/s`, stripped `75.5 KiB`)
   - **Ratio (#1 vs C11 `nghttp2`):** Alien is **1.36x faster (+36.0%)** than C11 `nghttp2`.
+  - These numbers predate the single-pass [Huffman encoder](../../lib/os/net_h2_huff.aln). A [separate toolchain check](https://github.com/alienlang/alien/commit/d0ba63c6abe41093f8917d1d382b89df906da45d) found two timing clusters, typically near `1.25x` nghttp2. That check is not the full-suite result.
 - **HTTP/3 Static QPACK + 16 KiB DATA Frame (`standalone-codec`, unranked reference comparison: static non-Huffman vs Huffman + encoder history):**
   - **Alien `os.net_h3` (`-O2`, `h3_qpack_static_non_huffman`):** `705.0k ops/s` (p50 `1.252 us`, p95 `1.753 us`, p99 `4.276 us`, `11,015.2 MiB/s`)
   - **C11 `ls-qpack` v2.6.1 (`-O3 -march=native -DNDEBUG`, `h3_qpack_huffman_history`):** `399.2k ops/s` (p50 `2.384 us`, p95 `2.463 us`, p99 `3.646 us`, `6,237.6 MiB/s`, stripped `854.8 KiB`)
@@ -109,6 +110,7 @@ Every row in [`results.json`](results.json) declares `id`, `status`, `role`, `io
 - **Standalone Alien TLS 1.3 Handshakes (`standalone-tls-handshake`, PIN-verified, unranked):**
   - **Alien `client_full_plus_server_flight_build_pin` (`X25519MLKEM768`):** `2,907 ops/s` (p50 `0.3419 ms` / `341.9 us`, p95 `0.3607 ms`, p99 `0.3926 ms`, `ok_iters = 200/200`)
   - **Alien `client_only_pin_verified` (`X25519MLKEM768`):** `4,597 ops/s` (p50 `0.2118 ms` / `211.8 us`, p95 `0.2398 ms`, p99 `0.2909 ms`, `ok_iters = 1000/1000`)
+  - **Protocol scope:** PIN-verified only; the pair fixture uses a one-shot server flight with fresh per-iteration seeds and omits server-side client `Finished` verification and X.509 chain path validation (unlike OpenSSL's two-sided `SSL_VERIFY_PEER` pair below).
 - **Standalone OpenSSL 3.5.10 BIO Two-Sided Handshakes (`standalone-tls-handshake`, Ed25519 X.509 `SSL_VERIFY_PEER`, unranked):**
   - Classical `X25519`: `2,301 ops/s` (p50 `0.4329 ms`, p95 `0.4603 ms`, p99 `0.4861 ms`)
   - Hybrid PQ `X25519MLKEM768`: `1,647 ops/s` (p50 `0.6055 ms`, p95 `0.6337 ms`, p99 `0.6548 ms`)

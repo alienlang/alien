@@ -43,6 +43,6 @@
   <rect x="16.0" y="313.0" width="149.7" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="322.5" width="191.7" height="7.5" rx="3.5" fill="#d97706"/>
   <rect x="16.0" y="352.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1.13x–1.37x faster</text>
+  <text x="193.0" y="371.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1.13x-1.37x faster</text>
   <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">36/36 decode wins (0 PT wins)</text>
 </svg>

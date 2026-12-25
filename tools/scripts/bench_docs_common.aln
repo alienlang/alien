@@ -1408,19 +1408,19 @@
           ((null lo-p) "")
           ((or (null hi-p) (equal lo-p hi-p)) lo-p)
           ((s/starts-with hi-p ">") (cat lo-p " to " hi-p))
-          (t (cat lo-p (u-ndash) hi-p))))))
+          (t (cat lo-p "-" hi-p))))))
 
   ;; Formats a compact multiplier range like "77x-2,228x" or single "77x" from non-empty ratio list rs.
   (def ml-fmt-ratio-range (rs)
     (let ((lo (ml-fmt-x (list-min-f64 rs)))
           (hi (ml-fmt-x (list-max-f64 rs))))
-      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+      (if (equal lo hi) lo (cat lo "-" hi))))
 
   ;; Formats a 2-decimal multiplier range like "1.17x-3.50x" or single "1.17x" from non-empty ratio list rs.
   (def ml-fmt-ratio-range-2 (rs)
     (let ((lo (ml-fmt-x2 (list-min-f64 rs)))
           (hi (ml-fmt-x2 (list-max-f64 rs))))
-      (if (equal lo hi) lo (cat lo (u-ndash) hi))))
+      (if (equal lo hi) lo (cat lo "-" hi))))
 
   ;; Tallies Panel 2 compile pairs into #(total wins losses ties win-pairs) using conc-beats-p.
   (def ml-p2-tally-loop (pairs total wins losses ties win-rev)
