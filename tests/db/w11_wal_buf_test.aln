@@ -10,6 +10,12 @@
 ;;;   6. Exclusive LOCK file rejects concurrent wal-db-open/wal-db-create, and wal-db-open reopens and continues writing.
 ;;;   7. st/db-snap-bulk-put-rows consistently rejects duplicate PKs on both empty and non-empty tables.
 ;;;   8. wal-writer-open rejects negative and past-EOF file-off fail-closed with zero mmap-slot leaks.
+;;;  10. Handles from before a checkpoint cannot release LOCK, across 300 lock token rotations.
+;;;  11. Torn and zero-extended tails still reopen, roll over and accept chained writes.
+;;;  12. Checkpoint needs one free mapping slot, and without one fails before any file changes.
+;;;  13. Failures after a checkpoint has claimed LOCK release it once, also inside wal-db-open.
+;;;  14. A close or second checkpoint racing a checkpoint never loses an acknowledged write, and
+;;;      exactly one side succeeds.
 
 (import result :as res)
 (import db.types :as dbt)
@@ -219,6 +225,9 @@
                       (vpath (cat dir "/victim.dat"))
                       (vbody "VICTIM-23-BYTES-INTACT!")
                       (_vw (write-file vpath vbody))
+                      ;; The failed checkpoint released LOCK too, so lkfd is reused first.
+                      (vlk (fd-open vpath 0 0))
+                      (_avl (assert-true (fx= vlk (wal/waldb-lock-fd db2)) "lkfd not reused"))
                       (vfd (fd-open vpath 2 420))
                       (_av0 (assert-true (fx>= vfd 0) "failed to open victim file"))
                       (_av1 (assert-true (fx= vfd old-wfd) "expected OS to reuse closed wfd for victim file"))
@@ -237,6 +246,8 @@
                       (vsz (fd-size vfd))
                       (vread (fd-pread vfd 64 0))
                       (_vcl (fd-close vfd))
+                      (_avk (assert-true (fx= (fd-size vlk) 23) "stale close hit reused lkfd"))
+                      (_vkl (fd-close vlk))
                       (_av2 (assert-true (fx= vsz 23) (cat "victim file corrupted: size=" (str vsz))))
                       (_av3 (assert-true (equal vread vbody) "victim file content corrupted or fd closed"))
                       (rec (wal/wal-db-recover dir))
@@ -370,8 +381,360 @@
                 ((res/Err _) 0))))
     0))
 
+;; Unwrap a Result, failing the test on Err.
+(def- (must a) ((x (res/Result a dbt/DbErr))) -> a
+  (match x ((res/Ok v) v) ((res/Err e) (error (dbt/db-err-msg e)))))
+
+;; True iff the operation was rejected.
+(def- (rejected a) ((x (res/Result a dbt/DbErr))) -> bool
+  (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+;; True iff e says the handle lost the database for good, so the caller must reopen it.
+(def- lost-err-p ((e dbt/DbErr)) -> bool
+  (match e ((dbt/DbErrUncertainWrite _) t) (_ nil)))
+
+;; True iff another opener is refused with Conflict, meaning LOCK is still held.
+(def- locked-p ((dir str)) -> bool (!fs !fs-ro !try)
+  (match (wal/wal-db-open dir (wal/WalSyncUnbuffered) 10000)
+    ((res/Ok d) (let ((_ (wal/wal-db-close d))) nil))
+    ((res/Err e) (conflict-err-p e))))
+
+;; Create a database in dir holding the accounts table.
+(def- new-db ((dir str) (mode wal/WalSyncMode)) -> wal/WalDb (!fs !try)
+  (must (wal/wal-db-create-table
+          (must (wal/wal-db-create dir "0123456789abcdef" mode 10000))
+          (test-schema))))
+
+;; PUT row id with the balance verify-rows-loop expects for base 600.
+(def- put-id ((db wal/WalDb) (id i64) (sync bool)) -> (res/Result wal/WalDb dbt/DbErr) (!fs)
+  (wal/wal-db-put-row db 1 (mk-row id (fx+ (fx* id 17) 600)) sync))
+
+;; Recovery must hold exactly rows [0..n) as written by put-id.
+(def- check-recovered ((dir str) (n i64)) -> i64 (!fs !fs-ro !try)
+  (let* ((snap (must (wal/wal-db-recover dir)))
+         (_ (assert-true (fx= (st/db-snap-count snap 1) n)
+                         (cat "recovered count " (str (st/db-snap-count snap 1))))))
+    (verify-rows-loop snap 0 n 600)))
+
+;; Roll over n times, returning the last handle.
+(def- checkpoint-times ((db wal/WalDb) (n i64)) -> wal/WalDb (!fs !try)
+  (if (fx= n 0) db (checkpoint-times (must (wal/wal-db-checkpoint db)) (fx- n 1))))
+
+;; Every operation through a pre-checkpoint handle must leave the current owner locked in.
+(def- assert-retired ((old wal/WalDb) (dir str) (what str)) -> i64 (!fs !fs-ro !try)
+  (let* ((_a (assert-true (rejected (put-id old 9 t)) (cat what ": PUT accepted")))
+         (_b (assert-true (rejected (wal/wal-db-flush old t)) (cat what ": flush accepted")))
+         (_c (assert-true (rejected (wal/wal-db-checkpoint old))
+                          (cat what ": checkpoint accepted")))
+         (_d (assert-true (not (must (wal/wal-db-close old))) (cat what ": close claimed LOCK"))))
+    (assert-true (locked-p dir) (cat what ": close released LOCK"))))
+
+;; Test 10: LOCK follows the checkpoint generation. 300 rotations exceed the 256 mmap slots,
+;; so a leaked token would fail the run.
+(def- test-stale-checkpoint-close ((mode wal/WalSyncMode)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "stale_ckpt"))
+         (base (new-db dir mode))
+         (v0 (must (put-id base 0 nil)))
+         (v1 (must (wal/wal-db-checkpoint v0)))
+         (_a0 (assert-retired base dir "base after first checkpoint"))
+         (v2 (must (wal/wal-db-checkpoint v1)))
+         (_a1 (assert-retired v0 dir "v0 after second checkpoint"))
+         (_a2 (assert-retired v1 dir "v1 after second checkpoint"))
+         (v3 (must (put-id v2 1 nil)))
+         (v4 (checkpoint-times v3 (if (match mode ((wal/WalSyncAlways) t) (_ nil)) 300 1)))
+         (_a3 (assert-retired v3 dir "v3 after rotations"))
+         (v5 (must (put-id v4 2 nil)))
+         (_a4 (assert-true (must (wal/wal-db-close v5)) "current close closed nothing"))
+         (_a5 (assert-true (not (locked-p dir)) "current close left LOCK held"))
+         (_a6 (assert-true (not (must (wal/wal-db-close v5))) "second close claimed LOCK"))
+         (_a7 (check-recovered dir 3)))
+    (rm-tmp-dir dir)))
+
+;; Append tail to the file at path, standing in for a torn last write.
+(def- append-tail ((path str) (tail str)) -> i64 (!fs)
+  (let* ((fd (fd-open path 2 420))
+         (rc (fd-pwrite fd tail (fd-size fd)))
+         (_ (fd-close fd)))
+    (assert-true (fx= rc (len tail)) "tail append failed")))
+
+;; Damage the tail of the current WAL, reopen (which rolls over), then PUT row id.
+(def- reopen-torn ((dir str) (ep i64) (tail str) (id i64)) -> i64 (!fs !fs-ro !try)
+  (let* ((_t (append-tail (cat dir "/wal." (str ep) ".adbw") tail))
+         (db (must (wal/wal-db-open dir (wal/WalSyncUnbuffered) 10000)))
+         (_a (assert-true (fx= (wal/waldb-epoch db) (fx+ ep 1)) "torn open did not roll over"))
+         (db1 (must (put-id db id nil))))
+    (assert-true (must (wal/wal-db-close db1)) "torn reopen close closed nothing")))
+
+;; Test 11: recovery from torn and zero-extended tails stays writable and chainable.
+(def- test-torn-reopen-chain () -> i64 (!fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "torn_chain"))
+         (db (new-db dir (wal/WalSyncUnbuffered)))
+         (db1 (must (put-id db 0 nil)))
+         (db2 (must (put-id db1 1 nil)))
+         (_c (wal/wal-db-close db2))
+         (_t1 (reopen-torn dir 1 "ADBF-torn" 2))
+         (_t2 (reopen-torn dir 2 (bytes-concat (list (bytes-u64 0) (bytes-u64 0)
+                                                     (bytes-u64 0) (bytes-u64 0)
+                                                     (bytes-u64 0) (bytes-u64 0)))
+                           3))
+         (_a (check-recovered dir 4)))
+    (rm-tmp-dir dir)))
+
+;; Map handles on fd until n are held or the table is full, returning them all.
+(def- take-slots ((fd i64) (n i64) (acc (list i64))) -> (list i64) (!fs-ro)
+  (if (fx<= n 0)
+    acc
+    (let ((h (fd-mmap-ro fd 1 0)))
+      (if (fx<= h 0) acc (take-slots fd (fx- n 1) (cons h acc))))))
+
+;; Unmap every handle in hs.
+(def- drop-slots ((hs (list i64))) -> i64 (!fs-ro)
+  (if (null hs) 0 (let ((_ (fd-munmap (car hs)))) (drop-slots (cdr hs)))))
+
+;; Count free mapping slots by taking and returning all of them.
+(def- free-slots ((fd i64)) -> i64 (!fs-ro)
+  (let* ((hs (take-slots fd 1000 nil)) (_ (drop-slots hs))) (len hs)))
+
+;; Lowest unused fd number. Unchanged across an operation that leaks no fd.
+(def- next-fd () -> i64 (!fs)
+  (let* ((fd (fd-open "/dev/null" 0 0)) (_ (fd-close fd))) fd))
+
+;; True iff path exists and can be opened.
+(def- file-there ((path str)) -> bool (!fs)
+  (let ((fd (fd-open path 0 0))) (if (fx< fd 0) nil (let ((_ (fd-close fd))) t))))
+
+;; The checkpoint must fail with text in its message.
+(def- assert-ckpt-err ((db wal/WalDb) (text str)) -> i64 (!fs !try)
+  (match (wal/wal-db-checkpoint db)
+    ((res/Ok _) (error (cat "checkpoint succeeded, expected: " text)))
+    ((res/Err e) (assert-true (fx>= (string-find (dbt/db-err-msg e) text 0) 0)
+                              (cat "wrong error: " (dbt/db-err-msg e))))))
+
+;; Test 12: a rollover peaks at one extra mapping slot, and without one it changes nothing.
+(def- test-checkpoint-slot-limits () -> i64 (!fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "ckpt_slots"))
+         (_w (write-file (cat dir "/slots") "x"))
+         (fd (fd-open (cat dir "/slots") 0 0))
+         (all (free-slots fd))
+         (_a0 (assert-true (fx= all 256) (cat "slots leaked by earlier tests: " (str all))))
+         (db0 (must (put-id (new-db dir (wal/WalSyncUnbuffered)) 0 t)))
+         (held (take-slots fd 1000 nil))
+         (_a1 (assert-true (fx= (len held) 254) "an open handle must own exactly two slots"))
+         (_a2 (assert-ckpt-err db0 "checkpoint lock token failed"))
+         (_a3 (assert-true (not (file-there (cat dir "/ckpt.2.adbc"))) "failed claim staged"))
+         (_a4 (assert-true (locked-p dir) "failed claim released LOCK"))
+         (db1 (must (put-id db0 1 t)))
+         (_d1 (fd-munmap (car held)))
+         (db2 (checkpoint-times db1 20))
+         (_a5 (assert-true (fx= (wal/waldb-epoch db2) 21) "one free slot must be enough"))
+         (_a6 (assert-true (fx= (free-slots fd) 1) "checkpoint leaked a slot"))
+         (_a7 (assert-retired db0 dir "db0 after one-slot checkpoints"))
+         (db3 (must (put-id db2 2 t)))
+         (last (take-slots fd 1 nil))
+         ;; Closing needs no slot, so it must work with all 256 in use.
+         (_c (assert-true (must (wal/wal-db-close db3)) "close closed nothing"))
+         (_a8 (assert-true (fx= (free-slots fd) 2) "close leaked a slot"))
+         (_d2 (drop-slots (append last (cdr held))))
+         (_a9 (assert-true (not (locked-p dir)) "close left LOCK held"))
+         (_aa (check-recovered dir 3))
+         (_ab (assert-true (fx= (free-slots fd) 256) "slots leaked"))
+         (_f (fd-close fd)))
+    (rm-tmp-dir dir)))
+
+;; Test 12b: a checkpoint that finds LOCK already closed by a racing close reports lost ownership,
+;; not a slot shortage. The handle stands in for that instant: retired token, closed lock fd.
+(def- test-checkpoint-lost-lock () -> i64 (!fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "ckpt_lost"))
+         (db (must (put-id (new-db dir (wal/WalSyncBuffered)) 0 nil)))
+         (dead (fd-mmap-ro (wal/waldb-lock-fd db) 1 0))
+         (_d (fd-munmap dead))
+         (lost (wal/make-waldb dir 1 -1 dead (wal/waldb-engine db) (wal/waldb-writer db)))
+         (_a0 (match (wal/wal-db-checkpoint-checked lost)
+                ((wal/WalDbOk _) (error "checkpoint without LOCK succeeded"))
+                ((wal/WalDbErr f e)
+                 (let ((_ (assert-true (lost-err-p e) (cat "wrong error: " (dbt/db-err-msg e)))))
+                   (assert-true (wal/wal-writer-fenced-p (wal/waldb-writer f)) "loser not fenced")))))
+         (_a1 (assert-true (not (must (wal/wal-db-close lost))) "lost handle claimed LOCK"))
+         (_a2 (assert-true (fx> (wal/wal-writer-buffered-bytes (wal/waldb-writer db)) 0)
+                           "expected buffered bytes"))
+         (_a3 (assert-true (fx= (file-byte-size (cat dir "/wal.1.adbw")) 36) "loser wrote the WAL"))
+         (_a4 (assert-true (must (wal/wal-db-close db)) "owner close closed nothing"))
+         (_a5 (check-recovered dir 1)))
+    (rm-tmp-dir dir)))
+
+;; Test 13: staging fails because ckpt.2.adbc is a directory. LOCK must be free at once with no
+;; fd or slot left behind, both for a direct checkpoint and for the rollover in wal-db-open.
+(def- test-checkpoint-abort-releases ((mode wal/WalSyncMode)) -> i64 (!fs !fs-ro !exec !try)
+  (let* ((dir (mk-tmp-dir "ckpt_abort"))
+         (_w (write-file (cat dir "/slots") "x"))
+         (fd (fd-open (cat dir "/slots") 0 0))
+         (fd0 (next-fd))
+         (db0 (must (put-id (new-db dir mode) 0 t)))
+         (_m (sys-mkdir (cat dir "/ckpt.2.adbc")))
+         (_a0 (assert-true (rejected (wal/wal-db-checkpoint db0)) "checkpoint must fail"))
+         (_a1 (assert-true (fx= (next-fd) fd0) "failed checkpoint leaked an fd"))
+         (_a2 (assert-true (fx= (free-slots fd) 256) "failed checkpoint leaked a slot"))
+         (db1 (must (put-id (must (wal/wal-db-open dir mode 10000)) 1 t)))
+         (_a3 (assert-retired db0 dir "db0 after failed checkpoint"))
+         (_c (assert-true (must (wal/wal-db-close db1)) "close closed nothing"))
+         (_t (append-tail (cat dir "/wal.1.adbw") "ADBF-torn"))
+         (_a4 (assert-true (rejected (wal/wal-db-open dir mode 10000)) "rollover must fail"))
+         (_a5 (assert-true (fx= (next-fd) fd0) "failed open leaked an fd"))
+         (_a6 (assert-true (fx= (free-slots fd) 256) "failed open leaked a slot"))
+         ;; With two free slots the open succeeds up to the rollover, whose claim then fails.
+         (held (take-slots fd 254 nil))
+         (_a7 (assert-true (rejected (wal/wal-db-open dir mode 10000)) "claim must fail"))
+         (_a8 (assert-true (fx= (free-slots fd) 2) "failed claim in open leaked a slot"))
+         (_a9 (assert-true (fx= (next-fd) fd0) "failed claim in open leaked an fd"))
+         (_d (drop-slots held))
+         (_r (sys-exec (list "rmdir" (cat dir "/ckpt.2.adbc")) ""))
+         (_aa (assert-true (not (locked-p dir)) "LOCK still held"))
+         (_ab (check-recovered dir 2))
+         (_f (fd-close fd)))
+    (rm-tmp-dir dir)))
+
+;; When the racing actor acts: at a clock time, once a staged file exists, once MANIFEST
+;; differs from old, or once the checkpoint has retired the old WAL writer.
+(data RaceStart
+  (RaceAt (ns i64))
+  (RaceFile (path str))
+  (RacePublished (path str) (old str))
+  (RaceRetired))
+
+;; Report from the racing actor: whether its checkpoint returned Ok or its close returned Ok t,
+;; and any error after that. A side that wins must be able to write row 1 at once.
+(data RaceMsg (RaceDone (won bool) (err str)))
+
+;; Spin until start is reached, or until the deadline so that a missed trigger cannot hang.
+(def- race-wait ((db wal/WalDb) (start RaceStart) (deadline i64)) -> i64 (!io !fs !fs-ro)
+  (let ((now (sys-time-ns)))
+    (if (or (fx>= now deadline)
+            (match start
+              ((RaceAt ns) (fx>= now ns))
+              ((RaceFile path) (file-there path))
+              ((RacePublished path old) (not (equal (read-file path) old)))
+              ((RaceRetired) (wal/wal-writer-fenced-p (wal/waldb-writer db)))))
+      0
+      (race-wait db start deadline))))
+
+;; Write row 1 durably through db and close it, reporting how the race went for its owner.
+(def- race-commit ((r (res/Result wal/WalDb dbt/DbErr))) -> RaceMsg (!fs)
+  (match r
+    ((res/Err e) (RaceDone t (dbt/db-err-msg e)))
+    ((res/Ok db)
+     (match (put-id db 1 t)
+       ((res/Err e) (RaceDone t (dbt/db-err-msg e)))
+       ((res/Ok db1)
+        (match (wal/wal-db-close db1)
+          ((res/Err e) (RaceDone t (dbt/db-err-msg e)))
+          ((res/Ok closed) (RaceDone t (if closed "" "winner lost LOCK")))))))))
+
+;; Checkpoint db and commit through the new handle.
+(def- race-ckpt ((db wal/WalDb)) -> RaceMsg (!fs !try)
+  (match (wal/wal-db-checkpoint db)
+    ((res/Err e) (RaceDone nil (if (lost-err-p e) "" (dbt/db-err-msg e))))
+    (ok (race-commit ok))))
+
+;; Close db. Ok t promises that LOCK is free, so one immediate open must succeed.
+(def- race-close ((db wal/WalDb) (dir str)) -> RaceMsg (!fs !fs-ro !try)
+  (match (wal/wal-db-close db)
+    ((res/Err e) (RaceDone nil (dbt/db-err-msg e)))
+    ((res/Ok closed)
+     (if closed
+       (race-commit (wal/wal-db-open dir (wal/WalSyncUnbuffered) 10000))
+       (RaceDone nil "")))))
+
+;; Racing actor sharing db with the main thread: checkpoint it, or close it and reopen dir.
+(def- racer ((parent (pid RaceMsg)) (db wal/WalDb) (dir str) (start RaceStart) (ckpt bool))
+    -> i64 (!io !fs !fs-ro !actors !try)
+  (let* ((_w (race-wait db start (fx+ (sys-time-ns) 200000000)))
+         (_s (send parent (if ckpt (race-ckpt db) (race-close db dir)))))
+    0))
+
+;; Collect the racing actor's report, returning whether it won.
+(def- race-join ((what str)) -> bool !actors
+  (recv-match ((RaceDone won err)
+               (let ((_ (assert-true (equal err "") (cat what ": racing actor: " err)))) won))
+              ((:after 60000) (error "racing actor did not finish"))))
+
+;; Pick the start for round i, cycling through staging, publication, retirement and clock
+;; offsets from 30 us before to about 90 us after the checkpoint begins.
+(def- race-start ((dir str) (i i64) (t0 i64)) -> RaceStart (!fs-ro)
+  (let ((manifest (cat dir "/MANIFEST")))
+    (case (fxmod i 4)
+      (0 (RaceFile (cat dir "/ckpt.2.adbc")))
+      (1 (RacePublished manifest (read-file manifest)))
+      (2 (RaceRetired))
+      (t (RaceAt (fx+ t0 (fx- (fx* i 2500) 30000)))))))
+
+;; Main thread side of a race: checkpoint db0 and, on success, write row 2 durably.
+(def- race-main ((db0 wal/WalDb) (what str)) -> bool (!fs !try)
+  (match (wal/wal-db-checkpoint db0)
+    ((res/Err e)
+     (let ((_ (assert-true (lost-err-p e) (cat what ": wrong error: " (dbt/db-err-msg e))))) nil))
+    ((res/Ok db1) (must (wal/wal-db-close (must (put-id db1 2 t)))))))
+
+;; One race. The main thread checkpoints db0 while the actor closes or checkpoints it too.
+;; Exactly one side may succeed, and every acknowledged row must be recovered. In buffered mode
+;; the table and row 0 are still in RAM when the race starts, so the winner has to flush them.
+(def- race-round ((i i64) (ckpt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (mk-tmp-dir "ckpt_race"))
+         (what (cat (if ckpt "checkpoint" "close") " race round " (str i)))
+         (kind (fxmod (fx/ i 4) 3))
+         (mode (case kind
+                 (0 (wal/WalSyncAlways))
+                 (1 (wal/WalSyncBuffered))
+                 (t (wal/WalSyncUnbuffered))))
+         (db0 (must (put-id (new-db dir mode) 0 nil)))
+         (pending (wal/wal-writer-buffered-bytes (wal/waldb-writer db0)))
+         (_a0 (assert-true (equal (fx> pending 0) (fx= kind 1)) (cat what ": wrong buffering")))
+         (t0 (fx+ (sys-time-ns) 300000))
+         (_p (spawn racer (list (self) db0 dir (race-start dir i t0) ckpt)))
+         (_w (race-wait db0 (RaceAt t0) t0))
+         (own (race-main db0 what))
+         (theirs (race-join what))
+         (_a1 (assert-true (not (and own theirs)) (cat what ": both sides succeeded")))
+         (_a2 (assert-true (or own theirs) (cat what ": neither side succeeded")))
+         (snap (must (wal/wal-db-recover dir)))
+         (_a3 (assert-true (fx= (st/db-snap-count snap 1) 2)
+                           (cat what ": acknowledged write lost")))
+         (_a4 (verify-rows-loop snap 0 1 600))
+         (_a5 (if own (verify-rows-loop snap 2 3 600) (verify-rows-loop snap 1 2 600)))
+         (_a6 (assert-true (not (locked-p dir)) (cat what ": LOCK leaked"))))
+    (rm-tmp-dir dir)))
+
+;; Run rounds [i..n) of one race.
+(def- race-loop ((i i64) (n i64) (ckpt bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (if (fx>= i n) 0 (let ((_ (race-round i ckpt))) (race-loop (fx+ i 1) n ckpt))))
+
+;; Test 14: close against checkpoint, then checkpoint against checkpoint, leaking nothing.
+(def- test-checkpoint-races () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((dir (mk-tmp-dir "race_slots"))
+         (_w (write-file (cat dir "/slots") "x"))
+         (fd (fd-open (cat dir "/slots") 0 0))
+         (fd0 (next-fd))
+         (_a (race-loop 0 48 nil))
+         (_b (race-loop 0 48 t))
+         (_c (assert-true (fx= (free-slots fd) 256) "races leaked a mapping slot"))
+         (_d (assert-true (fx= (next-fd) fd0) "races leaked an fd"))
+         (_f (fd-close fd)))
+    (rm-tmp-dir dir)))
+
+;; Run the handle ownership regressions.
+(def- test-handle-ownership () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_a (test-stale-checkpoint-close (wal/WalSyncAlways)))
+         (_b (test-stale-checkpoint-close (wal/WalSyncUnbuffered)))
+         (_c (test-stale-checkpoint-close (wal/WalSyncBuffered)))
+         (_d (test-torn-reopen-chain))
+         (_e (test-checkpoint-slot-limits))
+         (_e2 (test-checkpoint-lost-lock))
+         (_f (test-checkpoint-abort-releases (wal/WalSyncAlways)))
+         (_g (test-checkpoint-abort-releases (wal/WalSyncBuffered)))
+         (_h (test-checkpoint-races)))
+    0))
+
 ;; Run all Wave 11-3 WAL durability, fencing, locking, reopen, and bulk-put tests.
-(def main () -> i64 (!io !fs !fs-ro !exec !try)
+(def main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((_t1 (test-immediate-modes (wal/WalSyncAlways) "sync_always" 100))
          (_t2 (test-immediate-modes (wal/WalSyncUnbuffered) "sync_unbuf" 150))
          (_t3 (test-buffered-threshold-and-override))
@@ -380,6 +743,9 @@
          (_t6 (test-lock-and-reopen))
          (_t7 (test-bulk-put-dup-consistency))
          (_t8 (test-writer-open-bad-offset))
-         (_t9 (test-wal-replay-u60-ceiling)))
-    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail fencing, LOCK+reopen, bulk-put dup consistency, bad-offset fail-closed")
+         (_t9 (test-wal-replay-u60-ceiling))
+         (_t10 (test-handle-ownership)))
+    (print "[PASS] w11_wal_buf_test: sync=true, unbuffered, 32KiB buffered, checkpoint-fail"
+           "fencing, LOCK+reopen, bulk-put dup, bad-offset fail-closed, handle ownership,"
+           "checkpoint slot limits, checkpoint races")
     0))

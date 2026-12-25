@@ -1132,14 +1132,24 @@
     (let ((_ (wal-writer-close-fd-once w skip-close)))
       (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db)) (wal-writer-fence w))))
 
+  ;; Unlock and close lkfd. close alone is not enough: the mapping a losing checkpoint briefly
+  ;; holds on LOCK keeps the open file, and with it the flock, alive.
+  (def- wal-unlock-close ((lkfd i64)) -> i64 (!fs)
+    (if (fx>= lkfd 0) (let ((_ (fd-flock lkfd 8))) (fd-close lkfd)) 0))
+
   ;; Release lock-fd and its mmap lifecycle token on create/open failure.
   (def- wal-release-lock ((lkfd i64) (ltok i64)) -> i64 (!fs)
-    (let ((_ (if (fx> ltok 0) (fd-munmap ltok) 0))) (if (fx>= lkfd 0) (fd-close lkfd) 0)))
+    (let ((_ (if (fx> ltok 0) (fd-munmap ltok) 0))) (wal-unlock-close lkfd)))
 
   ;; Atomically claim db's lock lifecycle token and close lock-fd at most once across all handle copies.
   (def- wal-db-close-lock-once ((db WalDb)) -> i64 (!fs)
-    (let ((ltok (waldb-lock-tok db)) (lkfd (waldb-lock-fd db)))
-      (if (and (fx> ltok 0) (fx= (fd-munmap ltok) 0) (fx>= lkfd 0)) (fd-close lkfd) 0)))
+    (let ((ltok (waldb-lock-tok db)))
+      (if (and (fx> ltok 0) (fx= (fd-munmap ltok) 0)) (wal-unlock-close (waldb-lock-fd db)) 0)))
+
+  ;; Move LOCK ownership from token old to fresh. Retiring old succeeds for exactly one caller,
+  ;; so a racing close or checkpoint gets -1 (fresh is discarded) and must not touch any file.
+  (def- wal-lock-handoff ((old i64) (fresh i64)) -> i64 (!fs-ro)
+    (if (fx= (fd-munmap old) 0) fresh (let ((_ (fd-munmap fresh))) -1)))
 
   ;; Reserve WAL file extents ahead of end using KEEP_SIZE fallocate so pwrite avoids per-write extent growth.
   (def- wal-writer-prealloc ((fd i64) (end i64) (aend i64) (chunk i64)) -> i64 (!fs)
@@ -1345,7 +1355,8 @@
                       (if (walrecovery-needs-rollover rec)
                         (match (wal-db-checkpoint-checked db0)
                           ((WalDbOk db1) (res/Ok db1))
-                          ((WalDbErr _ e) (let ((_ (wal-release-lock lkfd ltok))) (dbt/db-err e ""))))
+                          ;; The checkpoint may have closed lkfd: close only what db0 owns.
+                          ((WalDbErr _ e) (let ((_ (wal-db-close db0))) (dbt/db-err e ""))))
                         (res/Ok db0))))))))))))
 
   ;; Register a table schema in WalDb, appending a SCHEMA_REG WAL frame and fencing shared token on I/O error.
@@ -1449,39 +1460,78 @@
   (def wal-db-flush ((db WalDb) (do-sync bool)) -> (res/Result WalDb dbt/DbErr) (!fs)
     (match (wal-db-flush-checked db do-sync) ((WalDbOk db1) (res/Ok db1)) ((WalDbErr _ e) (dbt/db-err e ""))))
 
-  ;; Flush pending WAL bytes and execute a durable checkpoint epoch rollover E -> E+1, fencing on any error.
+  ;; Claim LOCK for one checkpoint before it changes any file. Only one close or checkpoint can
+  ;; retire the old token, so a loser stops here. Without a free mapping slot db stays usable,
+  ;; but if mapping failed because a racing close already closed LOCK, db is lost, not usable.
+  (def- wal-db-claim-lock ((db WalDb)) -> WalDbOut (!fs-ro)
+    (let* ((old (waldb-lock-tok db)) (fresh (fd-mmap-ro (waldb-lock-fd db) 1 0)))
+      (if (and (fx<= fresh 0) (fx> (fd-mmap-len old) 0))
+        (w-db-err db (dbt/DbErrIo (cat "checkpoint lock token failed: " (waldb-dir db))) "l")
+        (let ((ltok (if (fx> fresh 0) (wal-lock-handoff old fresh) -1)))
+          (if (fx<= ltok 0)
+            (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db))
+                                (wal-writer-fence (waldb-writer db)))
+                      (dbt/DbErrUncertainWrite "checkpoint lost LOCK ownership") "k")
+            (WalDbOk (make-waldb (waldb-dir db) (waldb-epoch db) (waldb-lock-fd db) ltok
+                                 (waldb-engine db) (waldb-writer db))))))))
+
+  ;; Fail a checkpoint that owns LOCK: close w, then release LOCK, because the caller's handle
+  ;; holds a retired token and can no longer release it.
+  (def- wal-db-ckpt-abort ((db WalDb) (w WalWriter) (e dbt/DbErr) (tag str)) -> WalDbOut (!fs)
+    (let* ((fenced (wal-db-fence-close-wfd db w nil)) (_ (wal-db-close-lock-once fenced)))
+      (w-db-err fenced e tag)))
+
+  ;; Flush, publish epoch E+1 and switch to its WAL. db must come from wal-db-claim-lock.
+  (def- wal-db-ckpt-owned ((db WalDb)) -> WalDbOut (!fs !try)
+    (let ((w0 (waldb-writer db)))
+      (match (wal-writer-flush-checked w0 (wal-sync-always-p (walwriter-sync-mode w0)))
+        ((WalWriteErr w-f e) (wal-db-ckpt-abort db w-f e "w"))
+        ((WalWriteOk w1)
+         (let* ((dir (waldb-dir db)) (old-ep (waldb-epoch db)) (new-ep (fx+ old-ep 1))
+                (snap (waldb-snap db)) (w-p (cat dir "/wal." (str new-ep) ".adbw")))
+           (match (wal-stage-epoch dir snap (st/dbsnap-db-uuid snap) new-ep)
+             ((res/Err e) (wal-db-ckpt-abort db w1 e "e"))
+             ((res/Ok _)
+              (let ((new-wfd (wal-open-write-fd w-p)))
+                (if (fx< new-wfd 0)
+                  (wal-db-ckpt-abort
+                    db w1 (dbt/DbErrIo (cat "checkpoint wal open failed: " w-p)) "o")
+                  (let ((w2 (wal-writer-open new-wfd 36 (walwriter-sync-mode w1)
+                                             (walwriter-buf-cap w1))))
+                    (if (walwriter-fenced w2)
+                      (let ((_ (fd-close new-wfd)))
+                        (wal-db-ckpt-abort
+                          db w1 (dbt/DbErrIo (cat "checkpoint wal token failed: " w-p)) "t"))
+                      (let* ((_ (wal-writer-close-fd-once w1 nil))
+                             (_u1 (xa-try (lambda ()
+                                    (sys-unlink (cat dir "/ckpt." (str old-ep) ".adbc")))))
+                             (_u2 (xa-try (lambda ()
+                                    (sys-unlink (cat dir "/wal." (str old-ep) ".adbw"))))))
+                        (WalDbOk (w-db-upd db new-ep (waldb-engine db) w2))))))))))))))
+
+  ;; Claim LOCK, then flush and roll over to epoch E+1. Any failure after the claim fences db
+  ;; and releases LOCK, so the caller may reopen the database at once.
   (def wal-db-checkpoint-checked ((db WalDb)) -> WalDbOut (!fs !try)
-    (let* ((w0 (waldb-writer db)) (do-sync (wal-sync-always-p (walwriter-sync-mode w0))))
-      (if (or (st/dbengine-fenced (waldb-engine db)) (not (wal-writer-alive-p w0)))
-        (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
-        (match (wal-writer-flush-checked w0 do-sync)
-          ((WalWriteErr w-f e)
-           (w-db-err (w-db-upd db (waldb-epoch db) (wal-fence-engine (waldb-engine db)) w-f) e "w"))
-          ((WalWriteOk w1)
-           (let* ((dir (waldb-dir db)) (old-ep (waldb-epoch db)) (new-ep (fx+ old-ep 1)) (snap (waldb-snap db))
-                  (uuid (st/dbsnap-db-uuid snap)) (w-p (cat dir "/wal." (str new-ep) ".adbw")))
-             (match (wal-stage-epoch dir snap uuid new-ep)
-               ((res/Err e) (w-db-err (wal-db-fence-close-wfd db w1 nil) e "e"))
-               ((res/Ok _)
-                (let ((new-wfd (wal-open-write-fd w-p)))
-                  (if (fx< new-wfd 0)
-                    (w-db-err (wal-db-fence-close-wfd db w1 nil) (dbt/DbErrIo (cat "checkpoint wal open failed: " w-p)) "o")
-                    (let ((w2 (wal-writer-open new-wfd 36 (walwriter-sync-mode w1) (walwriter-buf-cap w1))))
-                      (if (walwriter-fenced w2)
-                        (let ((_ (fd-close new-wfd)))
-                          (w-db-err (wal-db-fence-close-wfd db w1 nil) (dbt/DbErrIo (cat "checkpoint wal token failed: " w-p)) "t"))
-                        (let* ((_ (wal-writer-close-fd-once w1 nil))
-                               (_u1 (xa-try (lambda () (sys-unlink (cat dir "/ckpt." (str old-ep) ".adbc")))))
-                               (_u2 (xa-try (lambda () (sys-unlink (cat dir "/wal." (str old-ep) ".adbw"))))))
-                          (WalDbOk (w-db-upd db new-ep (waldb-engine db) w2)))))))))))))))
+    (if (or (st/dbengine-fenced (waldb-engine db))
+            (not (wal-writer-alive-p (waldb-writer db))))
+      (w-db-err db (dbt/DbErrUncertainWrite "writer fenced until recovery") "f")
+      (match (wal-db-claim-lock db)
+        ((WalDbErr db-f e) (w-db-err db-f e "c"))
+        ((WalDbOk owned) (wal-db-ckpt-owned owned)))))
 
   ;; Flush pending WAL bytes and execute a durable checkpoint epoch rollover E -> E+1.
   (def wal-db-checkpoint ((db WalDb)) -> (res/Result WalDb dbt/DbErr) (!fs !try)
     (match (wal-db-checkpoint-checked db) ((WalDbOk db1) (res/Ok db1)) ((WalDbErr _ e) (dbt/db-err e ""))))
 
-  ;; Flush any buffered WAL bytes (unless fenced/closed), close WAL fd once, and release LOCK fd once.
+  ;; Flush buffered WAL bytes, close the WAL and release LOCK. Retiring the lock token first keeps
+  ;; a racing checkpoint or second close out of both files. LOCK itself is held until the WAL is
+  ;; closed. Returns Ok nil, touching nothing, when db no longer owns LOCK.
   (def wal-db-close ((db WalDb)) -> (res/Result bool dbt/DbErr) (!fs)
-    (let* ((r (wal-writer-close (waldb-writer db))) (_ (wal-db-close-lock-once db))) (try-ok ((_ r)) (res/Ok t))))
+    (let ((ltok (waldb-lock-tok db)))
+      (if (not (and (fx> ltok 0) (fx= (fd-munmap ltok) 0)))
+        (res/Ok nil)
+        (let* ((r (wal-writer-close (waldb-writer db))) (_ (wal-unlock-close (waldb-lock-fd db))))
+          (try-ok ((_ r)) (res/Ok t))))))
 
   ;; Recover a WalDb directory from disk by decoding MANIFEST, ckpt.<E>, and streaming wal.<E> with strict CRC32C.
   (def wal-db-recover ((dir str)) -> (res/Result st/DbSnap dbt/DbErr) (!fs !fs-ro !try)
