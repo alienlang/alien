@@ -2,7 +2,7 @@
 ;;; tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln
 ;;; Comprehensive certification gate for Wave C7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_c7b_interact_leaves.aln (2 live GLOBAL HIDDEN c7b_interact_* -> alien-ml-rt/.so only)
-;;;   - ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln (6 live GLOBAL HIDDEN c7b_rs_* -> alien-recsys-e2e only)
+;;;   - ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln (8 live GLOBAL HIDDEN c7b_rs_* -> alien-recsys-e2e only)
 ;;;   - Target C/H files: ext/ml/rt_interact_ops.h, ext/ml/rt_recsys_e2e_cuda.h, ext/ml/alien_recsys_e2e.c
 ;;; Gates:
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7B_LEAVES -> #error on all 3 target files (independent .c guard
@@ -17,8 +17,11 @@
 ;;;           under GCC -Werror, Clang trapping-UBSan (deliberate trap probe + leaf oracle + rt_interact_ops.h
 ;;;           + alien_recsys_e2e.c callers), Valgrind Memcheck, and native/AVX2 SIGFPE FP-trap probes with
 ;;;           explicit [SKIP] notices whenever an optional toolchain or ISA leg is absent.
+;;;   Gate 3C: the production rs_report in ext/ml/alien_recsys_e2e.c, called on fixed inputs and compared with complete
+;;;           JSON documents under GCC with stack protector, Valgrind Memcheck and Clang trapping-UBSan.
 ;;;   Gate 4: runtime_build.aln c7b-interact/c7b-recsys selectors, live alien-ml-rt INTERACT_DOT_FWD/BWD RPC,
 ;;;           and live alien-recsys-e2e --self-test-cpu & nonexistent path-aliasing CLI check.
+;;;   Gate 5: planted faults in the report packing leaves; the Gate 3 oracle must reject every one.
 
 (import sh :as sh)
 (import str :as s)
@@ -47,7 +50,8 @@
 
 (def- recsys-syms () -> (list str)
   (s/sort-strings (list "c7b_rs_api_load_plan" "c7b_rs_gemm_layout_plan" "c7b_rs_gemm_select_heuristic"
-                        "c7b_rs_run_validate" "c7b_rs_same_path" "c7b_rs_report_format_json")))
+                        "c7b_rs_run_validate" "c7b_rs_same_path" "c7b_rs_report_format_json"
+                        "c7b_rs_report_pack_meta" "c7b_rs_report_pack_slots")))
 
 (def- all-c7b-syms () -> (list str)
   (s/sort-strings (append (interact-syms) (recsys-syms))))
@@ -1018,9 +1022,14 @@
 ;;         .sha256 sidecars, .symtab isolation, and 0 dynamic leaks
 ;; ---------------------------------------------------------------------------
 
+;; Returns "-j4" for the nested runtime build, or nothing when MAKEFLAGS already sets a job count (MAKEFLAGS=-j1).
+(def- make-jobs-args () -> (list str) !exec
+  (let ((mf (sh/getenv-or "MAKEFLAGS" "")))
+    (if (or (s/contains mf "-j") (s/contains mf "--jobs")) nil (list "-j4"))))
+
 (def- gate2-bootstrap-and-binary-audit! ((tmp str) (ml-build str)) -> (vec str) (!io !fs !fs-ro !exec !try)
   (let* ((mk-b (cat "ML_RT_BUILD=" ml-build))
-         (mk1 (sh/exec-cmd (list "make" "-j4" "ml-runtime" "ML_RT_PACK_PTX=1" mk-b) ""))
+         (mk1 (sh/exec-cmd (append (cons "make" (make-jobs-args)) (list "ml-runtime" "ML_RT_PACK_PTX=1" mk-b)) ""))
          (_m1 (chk! (cat "bootstrap make ml-runtime failed: " (at mk1 2)) (fx= (at mk1 0) 0)))
          (rs-tgt (sh/path-join ml-build "alien-recsys-e2e"))
          (mk2 (sh/exec-cmd (list "make" mk-b rs-tgt) ""))
@@ -1102,6 +1111,8 @@
       "extern int64_t c7b_rs_run_validate(int64_t, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t c7b_rs_same_path(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t c7b_rs_report_format_json(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t c7b_rs_report_pack_meta(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t c7b_rs_report_pack_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "static uint64_t rng_s = 0xC7B202612230001ULL;"
       "static uint64_t xnext(void) { uint64_t x = rng_s; x ^= x << 13; x ^= x >> 7; x ^= x << 17; rng_s = x; return x; }"
       "/* Base-C differential oracle matching pre-port rt_interact_ops.h validation + dims + need_pool */"
@@ -1193,6 +1204,80 @@
       "  CHK(\"fmt err bad\", c7b_interact_format_err(0, 0, (uint8_t *)ec, 24, (uint8_t *)em, 64) == 0 &&"
       "      c7b_interact_format_err(1, 6, (uint8_t *)ec, 24, (uint8_t *)em, 64) == 0 &&"
       "      c7b_interact_format_err(0, 1, (uint8_t *)ec, 23, (uint8_t *)em, 64) == 0);"
+      "}"
+      "") "\n"))
+
+;; Report packing oracles for c7b_rs_report_pack_meta and c7b_rs_report_pack_slots: every counter edge, every wrong
+;; length, one nonfinite value per slot, and 2048 random f64 bit patterns (NaN payloads, subnormals, DBL_MAX, -0.0).
+(def- gate3-c-report () -> str
+  (string-join
+    (list
+      "/* Base-C oracle: the pre-port rs_report meta[7] initializer and its 3 x f64 memcpy. Rejections leave out untouched. */"
+      "static int64_t ref_pack_meta(const double *t, int64_t tl, int64_t st, int64_t ba, int64_t gp, int64_t by, uint64_t *out, int64_t ol) {"
+      "  if (!t || !out || tl != 24 || ol != 56) return 0;"
+      "  if (st < 0 || st > 4294967295LL || ba < 0 || ba > 4294967295LL || gp < 0 || gp > 4294967295LL || by < 0 || by >= (1LL << 59)) return 0;"
+      "  uint64_t meta[7] = {0, 0, 0, (uint64_t)st, (uint64_t)ba, (uint64_t)gp, (uint64_t)by};"
+      "  memcpy(meta, t, 24); memcpy(out, meta, 56); return 1;"
+      "}"
+      "/* Base-C oracle: the pre-port all[19] layout (7 stats, then RsValues[3] at all + 7) and its per-slot isfinite test. */"
+      "static int64_t ref_pack_slots(const double *st, int64_t sl, const double *va, int64_t vl, double *out, int64_t ol) {"
+      "  if (!st || !va || !out || sl != 56 || vl != 96 || ol != 152) return -1;"
+      "  int64_t mask = 0; memcpy(out, st, 56); memcpy(out + 7, va, 96);"
+      "  for (int i = 0; i < 19; ++i) if (isfinite(out[i])) mask |= (int64_t)1 << i;"
+      "  return mask;"
+      "}"
+      "static double from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }"
+      "static double rnd_f64(void) {"
+      "  static const uint64_t sp[] = {0, 1ULL << 63, 1, 0x000FFFFFFFFFFFFFULL, 0x0010000000000000ULL, 0x7FE0000000000000ULL,"
+      "    0x7FEFFFFFFFFFFFFFULL, 0xFFEFFFFFFFFFFFFFULL, 0x7FF0000000000000ULL, 0xFFF0000000000000ULL, 0x7FF8000000000000ULL,"
+      "    0xFFF8000000000123ULL, 0x7FF0000000000001ULL, 0x7FFFFFFFFFFFFFFFULL, 0x3FF0000000000000ULL};"
+      "  uint64_t r = xnext(); return from_bits((r & 1) ? xnext() : sp[(r >> 8) % (sizeof(sp) / sizeof(sp[0]))]);"
+      "}"
+      "/* Heap blocks have exact sizes so Memcheck sees any access past an input or output. */"
+      "static double *dup_exact(const double *p, size_t n) { double *q = malloc(n ? n : 1); CHK(\"rep malloc\", q != NULL); memcpy(q, p, n); return q; }"
+      "static void meta_case(const double *t, int64_t tl, int64_t st, int64_t ba, int64_t gp, int64_t by, int64_t ol) {"
+      "  uint64_t want[8]; memset(want, 0xA5, sizeof(want));"
+      "  uint64_t *got = (uint64_t *)dup_exact((const double *)want, (size_t)ol);"
+      "  double *in = dup_exact(t, (size_t)tl);"
+      "  int64_t e = ref_pack_meta(in, tl, st, ba, gp, by, want, ol);"
+      "  CHK(\"rep meta rc\", c7b_rs_report_pack_meta((const uint8_t *)in, tl, st, ba, gp, by, (uint8_t *)got, ol) == e);"
+      "  CHK(\"rep meta bits\", memcmp(got, want, (size_t)ol) == 0 && memcmp(in, t, (size_t)tl) == 0);"
+      "  free(in); free(got);"
+      "}"
+      "static void slot_case(const double *v, int64_t sl, int64_t vl, int64_t ol) {"
+      "  double want[20]; memset(want, 0xA5, sizeof(want));"
+      "  double *got = dup_exact(want, (size_t)ol), *st = dup_exact(v, (size_t)sl), *va = dup_exact(v + 7, (size_t)vl);"
+      "  int64_t e = ref_pack_slots(st, sl, va, vl, want, ol);"
+      "  CHK(\"rep slots mask\", c7b_rs_report_pack_slots((const uint8_t *)st, sl, (const uint8_t *)va, vl, (uint8_t *)got, ol) == e);"
+      "  CHK(\"rep slots bits\", memcmp(got, want, (size_t)ol) == 0);"
+      "  free(va); free(st); free(got);"
+      "}"
+      "static void test_report_pack(void) {"
+      "  static const int64_t cnt[] = {INT64_MIN, -1, 0, 1, 7, 4294967294LL, 4294967295LL, 4294967296LL, INT64_MAX};"
+      "  static const int64_t byt[] = {INT64_MIN, -1, 0, 1, (1LL << 59) - 1, 1LL << 59, INT64_MAX};"
+      "  const int nc = (int)(sizeof(cnt) / sizeof(cnt[0])), nb = (int)(sizeof(byt) / sizeof(byt[0]));"
+      "  double v[20]; uint64_t m7[7]; double a19[19];"
+      "  for (int i = 0; i < 20; ++i) v[i] = (double)(i + 1) * 1.25;"
+      "  for (int i = 0; i < nc; ++i) for (int j = 0; j < nc; ++j) for (int k = 0; k < nc; ++k) for (int b = 0; b < nb; ++b)"
+      "    meta_case(v, 24, cnt[i], cnt[j], cnt[k], byt[b], 56);"
+      "  for (int64_t d = 0; d <= 32; ++d) meta_case(v, d, 3, 5, 2, 99, 56);"
+      "  for (int64_t d = 0; d <= 64; ++d) meta_case(v, 24, 3, 5, 2, 99, d);"
+      "  for (int64_t d = 0; d <= 64; ++d) slot_case(v, d, 96, 152);"
+      "  for (int64_t d = 0; d <= 104; ++d) slot_case(v, 56, d, 152);"
+      "  for (int64_t d = 0; d <= 160; ++d) slot_case(v, 56, 96, d);"
+      "  for (int i = 0; i < 19; ++i) for (int s = 0; s < 3; ++s) {"
+      "    double o = v[i]; v[i] = s == 0 ? NAN : s == 1 ? INFINITY : -INFINITY; slot_case(v, 56, 96, 152); v[i] = o;"
+      "  }"
+      "  for (int it = 0; it < 2048; ++it) {"
+      "    for (int i = 0; i < 20; ++i) v[i] = rnd_f64();"
+      "    meta_case(v, 24, (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 32), (int64_t)(xnext() >> 5), 56);"
+      "    slot_case(v, 56, 96, 152);"
+      "  }"
+      "  CHK(\"rep null times\", c7b_rs_report_pack_meta(NULL, 24, 1, 1, 1, 1, (uint8_t *)m7, 56) == 0);"
+      "  CHK(\"rep null meta\", c7b_rs_report_pack_meta((const uint8_t *)v, 24, 1, 1, 1, 1, NULL, 56) == 0);"
+      "  CHK(\"rep null stats\", c7b_rs_report_pack_slots(NULL, 56, (const uint8_t *)v, 96, (uint8_t *)a19, 152) == -1);"
+      "  CHK(\"rep null vals\", c7b_rs_report_pack_slots((const uint8_t *)v, 56, NULL, 96, (uint8_t *)a19, 152) == -1);"
+      "  CHK(\"rep null all\", c7b_rs_report_pack_slots((const uint8_t *)v, 56, (const uint8_t *)v, 96, NULL, 152) == -1);"
       "}"
       "") "\n"))
 
@@ -1316,7 +1401,7 @@
       "  memset(bad[0], '9', 32);"
       "  CHK(\"json unterm\", c7b_rs_report_format_json((const uint8_t *)bad, 608, 0, 1, (uint8_t *)jb, 1536) == -1);"
       "}"
-      "int main(void) { test_interact(); test_recsys(); printf(\"C7B_PARITY_FUZZ_OK\\n\"); return 0; }"
+      "int main(void) { test_interact(); test_report_pack(); test_recsys(); printf(\"C7B_PARITY_FUZZ_OK\\n\"); return 0; }"
       "") "\n"))
 
 ;; Gate 3B C11 interact dispatch-wrapper + FP-trap probe exercising ext/ml/rt_interact_ops.h
@@ -1541,7 +1626,7 @@
          (r-o (at host-objs 1))
          (csrc (sh/path-join tmp "c7b_parity.c"))
          (exe (sh/path-join tmp "c7b_parity"))
-         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-part2))))
+         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-report) "\n" (gate3-c-part2))))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                 "-Wall" "-Wextra" "-Werror" csrc i-o r-o (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm") ""))
          (_c (chk! (cat "Gate 3 compile failed: " (at rc 2)) (fx= (at rc 0) 0)))
@@ -1620,6 +1705,129 @@
       t)))
 
 ;; ---------------------------------------------------------------------------
+;; Gate 3C: production rs_report caller in ext/ml/alien_recsys_e2e.c
+;; ---------------------------------------------------------------------------
+
+;; C probe that includes the production file, so it calls the static rs_report itself. Counters, times and byte counts differ,
+;; and samples and metrics are heap blocks of exact size, so Memcheck sees any access past them.
+(def- gate3-rs-report-c () -> str
+  (string-join
+    (list
+      "#define main rs_e2e_main"
+      "#include \"ext/ml/alien_recsys_e2e.c\""
+      "#undef main"
+      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL: rs_report %s\\n\", m); exit(1); } } while (0)"
+      "static RsEngine e;"
+      "static void *dup_exact(const void *p, size_t n) { void *q = malloc(n); CHK(\"malloc\", q != NULL); memcpy(q, p, n); return q; }"
+      "/* rs_report reorders samples in place, so every call gets its own copy. */"
+      "static bool report(const RsConfig *c, const double ms[3], const RsMetric *m, const double *samples, size_t n) {"
+      "  double *s = dup_exact(samples, n * sizeof(*samples));"
+      "  RsMetric *mc = dup_exact(m, RS_TASKS * sizeof(*m));"
+      "  bool ok = rs_report(&e, c, ms[0], ms[1], ms[2], mc, s);"
+      "  free(mc); free(s); return ok;"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  CHK(\"usage\", argc == 4);"
+      "  /* Case 1: distinct values. Task 1 has no positives, so its ne and cal are NaN; slot 18 is finite. */"
+      "  RsConfig c = {.steps = 4, .batch = 3, .gpu_count = 5, .out_json = argv[1]};"
+      "  const double t1[3] = {12.5, 1200, 360}, s1[4] = {8, 1, 4, 2};"
+      "  const RsMetric m1[RS_TASKS] = {"
+      "    {3, 4, 1.5, 1, {1, 3}}, {2.5, 8, 0.5, 0, {0, 8}}, {7.5, 28, 3, 1, {1, 2, 3, 4, 5, 6, 7}}};"
+      "  e.plan.bytes = 123456789; e.plan.batch_bytes = 7654321; e.fp8 = true;"
+      "  CHK(\"case 1\", report(&c, t1, m1, s1, 4));"
+      "  /* An existing output file is refused; the caller checks that its bytes did not change. */"
+      "  c.steps = 2;"
+      "  CHK(\"existing output accepted\", !report(&c, t1, m1, s1, 4));"
+      "  c.steps = 4; c.out_json = NULL;"
+      "  CHK(\"case 1 stdout\", report(&c, t1, m1, s1, 4));"
+      "  /* Case 2: NaN start, zero wall time, a NaN sample, an infinite loss and a task without samples (slot 18 is NaN). */"
+      "  c = (RsConfig){.steps = 5, .batch = 2, .gpu_count = 7, .out_json = argv[2]};"
+      "  const double t2[3] = {NAN, 0, 5}, s2[5] = {NAN, 6, 1, 5, 3};"
+      "  const RsMetric m2[RS_TASKS] = {"
+      "    {INFINITY, 8, 5, 2, {2, 6}}, {6.5, 16, 12, 7, {7, 1, 2, 1, 3, 1, 1}}, {0, 0, 0, 0, {0}}};"
+      "  e.plan.bytes = 2000000000; e.plan.batch_bytes = 3000000; e.fp8 = false;"
+      "  CHK(\"case 2\", report(&c, t2, m2, s2, 5));"
+      "  /* Rejected inputs return false before any output file exists. */"
+      "  c.out_json = argv[3]; c.steps = 0;"
+      "  CHK(\"zero steps accepted\", !report(&c, t2, m2, s2, 5));"
+      "  c.steps = 5; e.plan.bytes = (size_t)1 << 59;"
+      "  CHK(\"2^59 plan bytes accepted\", !report(&c, t2, m2, s2, 5));"
+      "  struct stat st;"
+      "  CHK(\"rejected input created a file\", stat(argv[3], &st) != 0 && errno == ENOENT);"
+      "  puts(\"C7B_RS_REPORT_OK\"); return 0;"
+      "}"
+      "") "\n"))
+
+;; Complete Case 1 document: hbm = 123456789 * 5 / 1e9, cpu = 360 / 1200, ne = losses / class entropy.
+(def- rs-report-want-1 () -> str
+  (cat "{\n  \"compile_startup_ms\": 12.5,\n  \"steady_step_ms\": 3.75,\n  \"p50_ms\": 2,\n  \"p95_ms\": 8,\n"
+       "  \"qps_global\": 4000,\n  \"peak_hbm_gb\": 0.617283945,\n  \"cpu_util_cores\": 0.3,\n"
+       "  \"per_task_loss\": [0.75, 0.3125, 0.267857143],\n  \"per_task_ne\": [1.33372422, null, 0.148059531],\n"
+       "  \"per_task_cal\": [1.5, null, 3],\n  \"per_task_ctr\": [0.25, 0, 0.0357142857],\n"
+       "  \"fp8_active\": true,\n  \"world_size\": 5\n}\n"))
+
+;; Complete Case 2 document: every NaN or infinite slot is null and the finite slots beside them keep their values.
+(def- rs-report-want-2 () -> str
+  (cat "{\n  \"compile_startup_ms\": null,\n  \"steady_step_ms\": null,\n  \"p50_ms\": 5,\n  \"p95_ms\": null,\n"
+       "  \"qps_global\": null,\n  \"peak_hbm_gb\": 14,\n  \"cpu_util_cores\": null,\n"
+       "  \"per_task_loss\": [null, 0.40625, null],\n  \"per_task_ne\": [null, 0.249444341, null],\n"
+       "  \"per_task_cal\": [2.5, 1.71428571, null],\n  \"per_task_ctr\": [0.25, 0.4375, null],\n"
+       "  \"fp8_active\": false,\n  \"world_size\": 7\n}\n"))
+
+;; Runs the rs_report probe (argv prefix pre, e.g. valgrind) and compares stdout and both JSON files byte for byte.
+(def- run-rs-report-probe! ((tag str) (pre (list str)) (exe str) (tmp str)) -> bool (!fs-ro !exec)
+  (let* ((j1 (sh/path-join tmp (cat "rs_report_1_" tag ".json")))
+         (j2 (sh/path-join tmp (cat "rs_report_2_" tag ".json")))
+         (r (sh/exec-cmd (append pre (list exe j1 j2 (sh/path-join tmp (cat "rs_report_3_" tag ".json")))) ""))
+         (_r (chk! (cat "Gate 3C rs_report probe (" tag ") rc=" (str (at r 0)) ": " (at r 2)) (fx= (at r 0) 0)))
+         (g1 (read-file j1))
+         (g2 (read-file j2)))
+    (chk! (cat "Gate 3C rs_report case 1 JSON (" tag ") got: " g1) (equal g1 (rs-report-want-1)))
+    (chk! (cat "Gate 3C rs_report case 2 JSON (" tag ") got: " g2) (equal g2 (rs-report-want-2)))
+    (chk! (cat "Gate 3C rs_report stdout (" tag ") got: " (at r 1))
+          (equal (at r 1) (cat (rs-report-want-1) "C7B_RS_REPORT_OK\n")))))
+
+;; Compiles the rs_report probe with the production defines and leaf objects plus extra flags; returns the binary path.
+(def- build-rs-report-probe! ((cc str) (tag str) (extra (list str)) (tmp str) (ml-build str) (r-o str)) -> str (!fs !exec)
+  (let* ((src (sh/path-join tmp "c7b_rs_report.c"))
+         (exe (sh/path-join tmp (cat "c7b_rs_report_" tag)))
+         (_w (write-file src (gate3-rs-report-c)))
+         (rc (sh/exec-cmd
+               (append (list cc "-std=c11" "-g" "-pedantic-errors" "-Wno-overlength-strings" "-Wall" "-Wextra" "-Werror"
+                             "-ffp-contract=off" "-fno-fast-math")
+                       (append extra
+                               (list "-DALIEN_ML_HAVE_W2C_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                     "-DALIEN_ML_HAVE_W4E_LEAVES" "-pthread" "-I." (cat "-I" ml-build) src
+                                     (sh/path-join ml-build "rt_recsys_e2e_leaves.o")
+                                     (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                     (sh/path-join ml-build "rt_ckpt_e2e_leaves.o") r-o "-lm" "-ldl" "-o" exe))) "")))
+    (chk! (cat "Gate 3C rs_report probe compile (" tag ") failed: " (at rc 2)) (fx= (at rc 0) 0))
+    exe))
+
+;; Calls the production rs_report under GCC stack protector, Valgrind Memcheck and Clang trapping-UBSan.
+(def- gate3-rs-report-caller! ((cc str) (tmp str) (ml-build str) (r-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((gcc (sh/which "gcc"))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind"))
+         (ssp (build-rs-report-probe! (if (stringp gcc) (str gcc) cc) "ssp" (list "-O2" "-fstack-protector-all") tmp ml-build r-o)))
+    (chk! "Gate 3C rs_report probe must call __stack_chk_fail" (s/contains (read-file ssp) "__stack_chk_fail"))
+    (run-rs-report-probe! "ssp" nil ssp tmp)
+    (if (stringp vg)
+      (run-rs-report-probe! "memcheck" (list (str vg) "--quiet" "--error-exitcode=99" "--leak-check=full"
+                                             "--show-leak-kinds=all" "--errors-for-leak-kinds=all") ssp tmp)
+      (print "[SKIP] Gate 3C Valgrind Memcheck: valgrind not found on PATH"))
+    (if (stringp clang)
+      (run-rs-report-probe! "ubsan" nil
+                            (build-rs-report-probe! (str clang) "ubsan"
+                                                    (list "-O1" "-fsanitize=undefined" "-fno-sanitize-recover=all"
+                                                          "-fsanitize-trap=undefined") tmp ml-build r-o) tmp)
+      (print "[SKIP] Gate 3C Clang trapping-UBSan: clang not found on PATH"))
+    (print (cat "[OK] Gate 3C: production rs_report exact JSON (2 cases + stdout) + 3 rejections under "
+                (if (stringp gcc) "GCC" "cc") " stack protector"
+                (if (stringp vg) " + Valgrind Memcheck" "") (if (stringp clang) " + Clang trapping-UBSan" "")))
+    t))
+
+;; ---------------------------------------------------------------------------
 ;; Gate 4: runtime_build selectors + live alien-ml-rt RPC + live alien-recsys-e2e CLI checks
 ;; ---------------------------------------------------------------------------
 
@@ -1693,12 +1901,87 @@
     (print "[OK] Gate 4: target-scoped selectors + live alien-ml-rt INTERACT_DOT RPC + alien-recsys-e2e --self-test-cpu & path-alias CLI")
     t))
 
+;; ---------------------------------------------------------------------------
+;; Gate 5: planted faults in the report packing leaves
+;; ---------------------------------------------------------------------------
+
+;; Planted faults #(name old new) for c7b_rs_report_pack_meta and c7b_rs_report_pack_slots.
+(def- report-mutants () -> (list (vec str))
+  (list
+    (vec "meta start reads wall" "start out 0 (load-u64 times 0)" "start out 0 (load-u64 times 8)")
+    (vec "meta wall reads cpu" "wall out 0 (load-u64 times 8)" "wall out 0 (load-u64 times 16)")
+    (vec "meta cpu reads wall" "cpu out 0 (load-u64 times 16)" "cpu out 0 (load-u64 times 8)")
+    (vec "meta steps stores batch" "steps out 0 steps)" "steps out 0 batch)")
+    (vec "meta batch stores gpus" "batch out 0 batch)" "batch out 0 gpus)")
+    (vec "meta gpus stores batch" "gpus out 0 gpus)" "gpus out 0 batch)")
+    (vec "meta bytes stores steps" "bytes out 0 bytes)" "bytes out 0 steps)")
+    (vec "meta bytes bound off by one" "(u>= bytes 576460752303423488)" "(u> bytes 576460752303423488)")
+    (vec "meta signed steps bound" "(u> steps 4294967295)" "(> steps 4294967295)")
+    (vec "meta gpus bound off by one" "(u> gpus 4294967295)" "(u>= gpus 4294967295)")
+    (vec "meta accepts long times" "(!= (len times) 24)" "(< (len times) 24)")
+    (vec "meta accepts long out" "(!= (len out) (sizeof C7bReportMeta))" "(< (len out) (sizeof C7bReportMeta))")
+    (vec "slots reverse metrics" "(shl (- i 7) 3)" "(shl (- 18 i) 3)")
+    (vec "slots drop last slot" "(while (< i 19)" "(while (< i 18)")
+    (vec "slots accept Inf/NaN" "(bit-and (shr bits 52) 2047) 2047)" "(bit-and (shr bits 52) 2047) 2048)")
+    (vec "slots reject DBL_MAX" "(bit-and (shr bits 52) 2047) 2047)" "(bit-and (shr bits 52) 2047) 2046)")
+    (vec "slots reversed mask" "(shl 1 i)" "(shl 1 (- 18 i))")
+    (vec "slots accept long stats" "(!= (len stats) 56)" "(< (len stats) 56)")
+    (vec "slots accept long vals" "(!= (len vals) 96)" "(< (len vals) 96)")
+    (vec "slots accept long out" "(!= (len out) 152)" "(< (len out) 152)")))
+
+;; Returns the number of non-overlapping occurrences of pat in txt from pos.
+(def- count-occ ((txt str) (pat str) (pos i64) (acc i64)) -> i64
+  (let ((hit (string-find txt pat pos)))
+    (if (fx< hit 0) acc (count-occ txt pat (fx+ hit (len pat)) (fx+ acc 1)))))
+
+;; Builds each planted fault for the host, links it with the Gate 3 oracle object, and requires a failed report check.
+;; A mutant that does not build is an error, not a kill.
+(def- kill-mutants! ((ms (list (vec str))) (i i64) (cc str) (tmp str) (leaf str) (host (vec any))
+                     (objs (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null ms)
+    i
+    (let* ((m (car ms))
+           (nm (at m 0))
+           (_u (chk! (cat "mutant pattern must match exactly once: " nm) (fx= (count-occ leaf (at m 1) 0 0) 1)))
+           (src (sh/path-join tmp "c7b_mutant.aln"))
+           (exe (sh/path-join tmp "c7b_mutant"))
+           (_w (write-file src (s/replace-all leaf (at m 1) (at m 2))))
+           (o (build-and-audit-leaf! tmp src "c7b_mutant.o" (at host 0) (at host 1) (at host 2) (recsys-syms)))
+           (lr (sh/exec-cmd (cons cc (append objs (list o "-o" exe "-lm"))) ""))
+           (_l (chk! (cat "mutant link failed (" nm "): " (at lr 2)) (fx= (at lr 0) 0)))
+           (rr (sh/exec-cmd (list exe) "")))
+      (chk! (cat "mutant SURVIVED: " nm " rc=" (str (at rr 0)) " " (at rr 2))
+            (and (fx= (at rr 0) 1) (s/contains (at rr 2) "FAIL: rep ")))
+      (print (cat "  [KILLED] " nm " -> " (s/trim (at rr 2))))
+      (kill-mutants! (cdr ms) (fx+ i 1) cc tmp leaf host objs))))
+
+;; Runs every planted fault against the c7b_parity.c oracle written by Gate 3.
+(def- gate5-report-mutants! ((cc str) (tmp str) (ml-build str) (i-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
+         (um (sh/exec-cmd (list "uname" "-m") ""))
+         (is-mac (s/contains (at un 1) "Darwin"))
+         (is-arm (or (s/contains (at um 1) "arm64") (s/contains (at um 1) "aarch64")))
+         (host
+           (vec (if is-arm "aarch64-none" "x86-64-none")
+             (if is-mac "macho64" "elf64")
+             (cond
+               (is-mac (if is-arm 16777228 16777223))
+               (is-arm 183)
+               (t 62))))
+         (po (sh/path-join tmp "c7b_parity.o"))
+         (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-c" (sh/path-join tmp "c7b_parity.c") "-o" po) ""))
+         (_c (chk! (cat "Gate 5 oracle compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
+         (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln") host
+                           (list po i-o (sh/path-join ml-build "rt_w7_interact_leaves.o")))))
+    (print (cat "[OK] Gate 5: " (str n) "/" (str (len (report-mutants))) " planted report-packing faults killed"))
+    t))
+
 ;; Resolves a directory path physically (no symlinked components, e.g. macOS /tmp -> /private/tmp).
 (def- resolve-real-dir ((p str)) -> str (!exec)
   (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "cd \"$1\" && pwd -P" "sh" p) "")))
     (if (fx= (at r 0) 0) (s/trim (at r 1)) p)))
 
-;; Main entrypoint executing all 4 Wave C7B verification gates.
+;; Main entrypoint executing all 5 Wave C7B verification gates.
 ;; On a clean checkout (ext/ml/build absent), builds into a temp ML_RT_BUILD directory so ext/ml/build is never created.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((tmp (sh/mktemp-dir "m18_c7b_"))
@@ -1711,7 +1994,9 @@
                        (gate1-fail-closed! (str cc) tmp)
                        (let ((host-objs (gate2-bootstrap-and-binary-audit! tmp ml-build)))
                          (gate3-parity-ubsan-fptrap! (str cc) tmp ml-build host-objs)
+                         (gate3-rs-report-caller! (str cc) tmp ml-build (at host-objs 1))
                          (gate4-runtime-and-rpc! tmp ml-build)
+                         (gate5-report-mutants! (str cc) tmp ml-build (at host-objs 0))
                          (print "M18_C7B_INTERACT_RECSYS_FS_OK")
                          0)))))
     (sh/rm-rf tmp)
