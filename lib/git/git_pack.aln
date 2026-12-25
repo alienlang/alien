@@ -450,27 +450,26 @@
           ((fx= (fxand mask 1) 0) (sparse-copy-field s p (fxshr mask 1) (fx+ shift 8) v))
           (t (sparse-copy-field s (fx+ p 1) (fxshr mask 1) (fx+ shift 8) (fxor v (fxshl (byte s p) shift))))))
 
-  ;; Zero-spill 6-param Git delta executor returning unboxed (values out-str err-str) (zero Result heap boxing per delta!).
-  ;; Direct 1-dispatch fast paths for hot copy opcodes 144/145/177/176 with one shared bounds+push tail (compact Wasm32!).
-  (def- delta-exec ((out !strbuf) (base str) (delta str) (pos i64) (dlen i64) (dst-sz i64)) -> (values str str)
+  ;; Zero-spill 6-param Git delta executor tracking rem-out in a register (zero strbuf-len calls, zero Result heap boxing!).
+  ;; Direct case fast paths for hot copy opcodes 144/145/147/160/176/177/179 with one shared bounds+push tail.
+  (def- delta-exec ((out !strbuf) (base str) (delta str) (pos i64) (dlen i64) (rem-out i64)) -> (values str str)
     (if (fx>= pos dlen)
-      (if (fx= (strbuf-len out) dst-sz)
+      (if (fx= rem-out 0)
         (values (strbuf-to-str out) "")
         (values "" "git: delta output size mismatch"))
       (let* ((cmd (byte delta pos)) (p0 (fx+ pos 1)))
         (cond
           ((fx>= cmd 128)
            (bind ((off i64) (n i64) (end i64))
-             (cond
-               ((fx= cmd 144)
-                (if (fx> (fx+ p0 1) dlen) (values 0 0 -1) (values 0 (byte delta p0) (fx+ p0 1))))
-               ((fx= cmd 145)
-                (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values (byte delta p0) (byte delta (fx+ p0 1)) (fx+ p0 2))))
-               ((fx= cmd 177)
-                (if (fx> (fx+ p0 3) dlen) (values 0 0 -1) (values (byte delta p0) (bytes-u16-at delta (fx+ p0 1)) (fx+ p0 3))))
-               ((fx= cmd 176)
-                (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values 0 (bytes-u16-at delta p0) (fx+ p0 2))))
-               (t
+             (case cmd
+               (144 (if (fx> (fx+ p0 1) dlen) (values 0 0 -1) (values 0 (byte delta p0) (fx+ p0 1))))
+               (145 (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values (byte delta p0) (byte delta (fx+ p0 1)) (fx+ p0 2))))
+               (147 (if (fx> (fx+ p0 3) dlen) (values 0 0 -1) (values (bytes-u16-at delta p0) (byte delta (fx+ p0 2)) (fx+ p0 3))))
+               (160 (if (fx> (fx+ p0 1) dlen) (values 0 0 -1) (values 0 (fxshl (byte delta p0) 8) (fx+ p0 1))))
+               (176 (if (fx> (fx+ p0 2) dlen) (values 0 0 -1) (values 0 (bytes-u16-at delta p0) (fx+ p0 2))))
+               (177 (if (fx> (fx+ p0 3) dlen) (values 0 0 -1) (values (byte delta p0) (bytes-u16-at delta (fx+ p0 1)) (fx+ p0 3))))
+               (179 (if (fx> (fx+ p0 4) dlen) (values 0 0 -1) (values (bytes-u16-at delta p0) (bytes-u16-at delta (fx+ p0 2)) (fx+ p0 4))))
+               (else
                 (let* ((om (fxand cmd 15)) (sm (fxand (fxshr cmd 4) 7))
                        (split (fx+ p0 (i64-popcnt om))) (end0 (fx+ split (i64-popcnt sm))))
                   (if (fx> end0 dlen) (values 0 0 -1)
@@ -480,13 +479,13 @@
                (let ((size (if (fx= n 0) 65536 n)))
                  (cond
                    ((fx> off (fx- (len base) size)) (values "" "git: delta copy out of base bounds"))
-                   ((fx> (fx+ (strbuf-len out) size) dst-sz) (values "" "git: delta copy exceeds target size"))
-                   (t (delta-exec (strbuf-push-slice! out base off (fx+ off size)) base delta end dlen dst-sz)))))))
+                   ((fx> size rem-out) (values "" "git: delta copy exceeds target size"))
+                   (t (delta-exec (strbuf-push-slice! out base off (fx+ off size)) base delta end dlen (fx- rem-out size))))))))
           ((fx> cmd 0)
            (cond
              ((fx> p0 (fx- dlen cmd)) (values "" "git: truncated delta insert instruction"))
-             ((fx> (fx+ (strbuf-len out) cmd) dst-sz) (values "" "git: delta insert exceeds target size"))
-             (t (delta-exec (strbuf-push-slice! out delta p0 (fx+ p0 cmd)) base delta (fx+ p0 cmd) dlen dst-sz))))
+             ((fx> cmd rem-out) (values "" "git: delta insert exceeds target size"))
+             (t (delta-exec (strbuf-push-slice! out delta p0 (fx+ p0 cmd)) base delta (fx+ p0 cmd) dlen (fx- rem-out cmd)))))
           (t (values "" "git: reserved delta opcode 0"))))))
 
   ;; Zero-alloc peek of declared target output size of a Git delta stream (-1=truncated, -2=overflow).
@@ -521,9 +520,11 @@
                ((fx< p2 0)
                 (res/Err (if (fx= dst-sz -1) "git: truncated delta size header" "git: delta size varint overflow")))
                ((fx> dst-sz cap) (res/Err "git: delta target exceeds max-object-bytes"))
+               ((fx>= p2 dlen)
+                (if (fx= dst-sz 0) (res/Ok "") (res/Err "git: delta output size mismatch")))
                (t
-                (let* ((h0 (fxshl dlen 3))
-                       (h1 (cond ((fx< h0 4096) 4096) ((fx> h0 65536) 65536) (t h0)))
+                (let* ((body (fx- dlen p2))
+                       (h1 (if (fx>= body 16) 65536 (fxshl body 12)))
                        (init-cap (if (fx< dst-sz h1) dst-sz h1)))
                   (mv-let (out derr) (delta-exec (strbuf-new init-cap) base delta p2 dlen dst-sz)
                     (if (fx> (len derr) 0) (res/Err derr) (res/Ok out))))))))))))
@@ -1132,13 +1133,13 @@
               ((fx> dst-sz cap) (values nil rem "git: delta target exceeds max-object-bytes"))
               (t
                (let* ((k (obj/gitobject-kind base-o))
-                      (h0 (fxshl dlen 3))
-                      (h1 (cond ((fx< h0 4096) 4096) ((fx> h0 65536) 65536) (t h0)))
+                      (body (fx- dlen p2))
+                      (h1 (cond ((fx<= body 0) 0) ((fx>= body 16) 65536) (t (fxshl body 12))))
                       (init-cap (if (fx< dst-sz h1) dst-sz h1)))
                  (if (fx<= (fx+ dst-sz 24) (obj/max-string-bytes))
                    (let* (((sb !strbuf) (obj/push-obj-hdr! (strbuf-new (fx+ init-cap 16)) k dst-sz))
                           (hlen (strbuf-len sb)))
-                     (mv-let (framed derr) (delta-exec sb base payload p2 dlen (fx+ hlen dst-sz))
+                     (mv-let (framed derr) (delta-exec sb base payload p2 dlen dst-sz)
                        (if (fx> (len derr) 0) (values nil rem derr)
                          (let* ((oid (ch/sha1 framed))
                                 (built (sub framed hlen (fx+ hlen dst-sz))))

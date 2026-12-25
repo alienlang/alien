@@ -924,7 +924,7 @@
              (c (fxand (i32-vec-ref labels v0) 16383))
              (v (i32-vec-ref vc c))
              (d (if (fx< v 1048576) 1 0)))
-        (scan-vc-16k (i32-vec-set (i32-vec-set vc nt c) c (fxand (fx+ v 1048576) 2147483647))
+        (scan-vc-16k (i32-vec-set (i32-vec-set vc (fxand nt 32767) c) c (fxand (fx+ v 1048576) 2147483647))
                      adj labels (fx+ p 1) end (fx+ nt d)))))
 
   ;; 7-GP-param unpacked-own edge scan over packed vc = [(cnt<<20)|vol (n) | touched | meta (2)] for any n <= 1,047,550, deg < 2048.
@@ -962,16 +962,17 @@
                 (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
            (choose-vc-16k vc1 td (if (fx> s best-s) s best-s) (fx+ j 1) nt (if (fx> s best-s) c best))))))
 
-  ;; @opt-hot Branchless pure-integer candidate selection + count clear returning (best, maxs) in vc[m0..m0+1] (maxs >= 0 fits in i32).
-  (def- choose-vc-gap ((vc !i32-vec) (tot i64) (du i64) (best-s i64) (maxs i64)
+  ;; @opt-hot 7-GP-param branchless pure-integer candidate selection + count clear returning (best, maxs) in vc[m0..m0+1] (td=(tot<<11)|du).
+  (def- choose-vc-gap ((vc !i32-vec) (td i64) (best-s i64) (maxs i64)
                        (j i64) (nt i64) (best i64)) -> !i32-vec
     (if (fx>= j nt)
       (let ((m0 (fx- (len vc) 2)))
         (i32-vec-set (i32-vec-set vc m0 best) (fx+ m0 1) maxs))
-      (let* ((c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
+      (let* ((tot (fxshr td 11)) (du (fxand td 2047))
+             (c (i32-vec-ref vc j)) (v (i32-vec-ref vc c)) (volc (fxand v 1048575))
              ((vc1 !i32-vec) (i32-vec-set vc c volc))
              (s (fx- (fx* tot (fxshr v 20)) (fx* du volc))))
-        (choose-vc-gap vc1 tot du (if (fx> s best-s) s best-s) (if (fx> s maxs) s maxs)
+        (choose-vc-gap vc1 td (if (fx> s best-s) s best-s) (if (fx> s maxs) s maxs)
           (fx+ j 1) nt (if (fx> s best-s) c best)))))
 
   ;; @opt-hot 4-GP-param integer skip loop blasting past vertices proven unable to move while drift <= safe[u].
@@ -1030,7 +1031,7 @@
                    (base (fx- (fx* tot own-cnt) (fx* du out)))
                    ((vc2 !i32-vec) (if (fx= nt n)
                                      (i32-vec-set (i32-vec-set vc1 m0 own) (fx+ m0 1) 0)
-                                     (choose-vc-gap vc1 tot du base 0 n nt own)))
+                                     (choose-vc-gap vc1 (fxor (fxshl tot 11) du) base 0 n nt own)))
                    (best (i32-vec-ref vc2 m0)))
               (if (fx= best own)
                 (let* ((margin (shift-margin (fx- base (i32-vec-ref vc2 (fx+ m0 1))) du))
@@ -1063,7 +1064,7 @@
       (if (fx>= u n)
         (cond
           ((or (fx= mv 0) (fx<= sw-rem 1)) labels)
-          ((or (fx<= n 256) (fx>= mv (fxshr n 1))) (fast-vc-sweeps ctx 0 (fx- sw-rem 1) 0 labels vc))
+          ((or (fx<= n 256) (fx>= mv (fx+ (fxshr n 1) (fxshr n 2)))) (fast-vc-sweeps ctx 0 (fx- sw-rem 1) 0 labels vc))
           (t (enter-pruned-vc ctx (fx- sw-rem 1) labels vc)))
         (let* ((off (uctx-off ctx)) (adj (uctx-adj ctx)) (tot (uctx-tot ctx))
                (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo)))
