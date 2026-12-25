@@ -1099,8 +1099,8 @@
           ((and (fx>= op 200) (fx<= op 207)) ;; bswap reg
            (let ((r (fxor (fx- op 200) (fxshl (pfx-rx-b pfx) 3))))
              (ins-s off q (CF-FALL) (SK-NONE) 0 r (gbit r) nil nil (gbit r))))
-          ((fx= op 30) ;; endbr64 (`f3 0f 1e fa`) accepted as pure nop; reject all other 0f 1e!
-           (if (and hf3 (fx< q lim) (fx= (byte s q) 250))
+          ((fx= op 30) ;; endbr64 (exact `f3 0f 1e fa`) accepted as nop; reject other 0f 1e!
+           (if (and hf3 (fx= (fx- p off) 2) (fx< q lim) (fx= (byte s q) 250))
              (ins-s off (fx+ q 1) (CF-FALL) (SK-NONE) 0 -1 0 nil nil 0)
              (res/Err "unsupported 0F 1E opcode")))
           ((fx= op 1) (dec-0f01 s off q lim pfx))
