@@ -269,7 +269,7 @@
        "\"checksums\": [335502.04191720847, 335502.04191720847, 335502.04191720847, 335502.04191720847, "
        "335502.04191720847, 335502.04191720847, 335502.04191720847]}}\n"))
 
-;; bench_g4.mjs output with every edit applied.
+;; bench_g4.aln output with every edit applied.
 (def- g4-json () -> str
   (cat
    "{\"schema\": \"alien_games_g4_v1\", \"timestamp_utc\": \"2026-01-02T03:04:05.678Z\", "
@@ -339,17 +339,18 @@
 ;; Shell line that logs the time limit of a stand-in, read from the timeout command that started it, its name and its
 ;; arguments.
 (def- log-line () -> str
-  "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-6) ${0##*/} $*\" >>\"$ROOT/log\"")
+  "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-5) ${0##*/} $*\" >>\"$ROOT/log\"")
 
 ;; Build a checkout whose compiler, Node, Bun and Go are scripts that log their arguments and print fixed results. The
 ;; real bridge measures sizes on the real Node.
 (def- make-checkout ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
   (progn
-    (sh/mkdir-p (cat root "/bench/games/deep"))
+    (sh/mkdir-p (cat root "/bench/games/deep/it's"))
     (sh/mkdir-p (cat root "/build/games"))
     (sh/mkdir-p (cat root "/ext/game/web"))
     (sh/mkdir-p (cat root "/bin"))
     (sh/mkdir-p (cat root "/user/bin"))
+    (sh/mkdir-p (cat root "/tmp"))
     (sh/mkdir-p (cat root "/goroot/lib/wasm"))
     (write-file (cat root "/goroot/lib/wasm/wasm_exec.js") "")
     (write-file (cat root "/bench/games/run_all_benchmarks.aln") "")
@@ -357,11 +358,13 @@
     (write-payloads root (payloads) 1)
     (write-outputs root)
     (and (script root "build/alien" (log-line))
-         (script root "build/alien-run" (log-line))
+         (script root "build/alien-run"
+                 (cat (log-line) "\ncase \"$*\" in\n*bench_g4.aln*) echo \"$NODE_BIN|$TMPDIR\" >\"$ROOT/g4.env\"\n"
+                      "exec cat \"$ROOT/g4.json\";;\nesac"))
          (script root "bin/bun" (cat (log-line) "\nexec cat \"$ROOT/bun.json\""))
          (script root "bin/node"
                  (cat (log-line) "\ncase \"$1 $2\" in\n*bench_w4.mjs*) exec cat \"$ROOT/node.json\";;\n"
-                      "*bench_g4.mjs*) exec cat \"$ROOT/g4.json\";;\n*' go-wasm') exec cat \"$ROOT/go.json\";;\nesac\n"
+                      "*' go-wasm') exec cat \"$ROOT/go.json\";;\nesac\n"
                       "exec " (quoted (ctx-node ctx)) " \"$@\""))
          (script root "bin/go"
                  (cat (log-line) "\nif [ \"$1\" = env ]; then printf '%s\\n' \"$ROOT/goroot\"; exit 0; fi\n"
@@ -370,11 +373,11 @@
 
 ;; ---- Runs ----
 
-;; Environment of a stand-in run: only the stand-in tools, a home without Bun, and no inherited settings.
+;; Environment of a stand-in run: only the stand-in tools and TMPDIR, a home without Bun, and no inherited settings.
 (def- run-env ((root str) (more EnvPairs)) -> EnvPairs
   (let (((base EnvPairs)
           (list (cons "PATH" (cat root "/bin")) (cons "HOME" (cat root "/user")) (cons "ALIEN_SCRIPT_PATH" nil)
-                (cons "NODE_BIN" nil) (cons "BUN_BIN" nil))))
+                (cons "NODE_BIN" nil) (cons "BUN_BIN" nil) (cons "TMPDIR" (cat root "/tmp")))))
     (append base more)))
 
 ;; Run a compiled benchmark from dir.
@@ -433,10 +436,11 @@
                                          report))
               (chk (equal got-g4 want-g4) (cat label ": results_g4.json is " got-g4 ", want " want-g4))))))
 
-;; Commands of a full run in order, as the JavaScript runner issued them, except that the bridge replaces node -e. Each
-;; follows the arguments of its timeout command, which end with the limit in seconds.
+;; Commands of a full run in order, as the JavaScript runner issued them, except that the bridge replaces node -e and
+;; bench_g4.aln replaces bench_g4.mjs. Each follows the arguments of its timeout command, which end with the
+;; limit in seconds.
 (def- expected-log ((root str)) -> str
-  (cat "--foreground -k 5 -- "
+  (cat "-k 1 -- "
        (string-join
          (list "1800 alien-run tools/scripts/build-games-site.aln"
                (cat "600 alien --target wasm32-web -O2 --lib --strict-types --wasm-strip --wasm-no-eh "
@@ -448,10 +452,10 @@
                "900 go build -o build/games/bench_go.wasm bench/games/g1_g2_go.go"
                (cat "900 node bench/games/games_v8_bridge.mjs go-wasm " root "/goroot/lib/wasm/wasm_exec.js "
                     "build/games/bench_go.wasm 20 300 7")
-               "900 node bench/games/bench_g4.mjs --no-write"
+               "900 alien-run --lib-dir lib bench/games/bench_g4.aln --no-write"
                (cat "900 node bench/games/games_v8_bridge.mjs sizes " (string-join (payloads) " "))
                "900 node bench/games/games_v8_bridge.mjs sizes build/games/bench_go.wasm")
-         "\n--foreground -k 5 -- ")
+         "\n-k 1 -- ")
        "\n"))
 
 ;; Digest of results.json for node-json, bun-json, go-json and g4-json.
@@ -470,12 +474,17 @@
          (chk (equal log (expected-log root)) (cat "commands differ:\n" log))
          (chk (equal (read-file (cat root "/go.env")) "js wasm C unset\n")
               "go build did not get GOOS=js GOARCH=wasm LC_ALL=C and an unset LANGUAGE")
-         (expect-golden "subdirectory and foreign locale"
+         (expect-golden "subdirectory, foreign locale and relative TMPDIR"
                         (run-elf ctx root (cat games "/deep")
                                  (list (cons "LC_ALL" "de_DE.UTF-8") (cons "LANGUAGE" "fr")
+                                       (cons "TMPDIR" "../deep/it's")
                                        (cons "ALIEN_SCRIPT_PATH" "/nonexistent/other.aln"))
                                  (list "--out-dir" "../../../user"))
                         (cat root "/user") want want-g4)
+         (chk (equal (read-file (cat root "/g4.env")) (cat root "/bin/node|" games "/deep/../deep/it's\n"))
+              (cat "bench_g4.aln did not get this run's Node and an absolute TMPDIR: "
+                   (read-file (cat root "/g4.env"))))
+         (chk (null (sys-readdir (cat games "/deep/it's"))) "a run left files in TMPDIR")
          (chk (sh/cp-file (ctx-elf ctx) inside) "copy into the checkout")
          (expect-golden "program inside the checkout, started in /"
                         (sh/exec-in-dir "/" (run-env root nil) (list "timeout" "-k" "5" "--" "120" inside)
@@ -637,7 +646,7 @@
           (make-plant "build/alien-run" "echo" "" "\necho" saucer 1)
           (make-plant "build/alien" "echo" "" "\necho" "build/games/bench_kernels.wasm" 2)
           (make-plant "bin/go" "printf 0123456789 >\"$3\"" "" "" "build/games/bench_go.wasm" 6)
-          (make-plant "bin/node" "*bench_g4.mjs*)" "*bench_g4.mjs*) " ";" livec 8))))
+          (make-plant "build/alien-run" "*bench_g4.aln*)" "*bench_g4.aln*) " ";" livec 8))))
 
 ;; Commands that put something other than a regular file at $F, or nothing.
 (def- impostors () -> (list str)
@@ -675,13 +684,14 @@
 ;; ---- Signals ----
 
 ;; Shell program that starts the benchmark ($2) in the stand-in checkout $1 as its own process group, waits until its
-;; child has become sleep, sends signal $3 to the group as a terminal does on Ctrl-C, and prints whether it ended.
-;; An earlier SIGINT could reach the shell just after its mv ended, and a shell drops one that spared its command.
+;; child has become sleep, sends signal $3 to the group as a terminal does on Ctrl-C, and prints whether it ended. The
+;; child has another process group, so the watchdog must end it. A shell starts background commands with SIGINT ignored,
+;; unlike a terminal.
 (def- interrupt-source () -> str
   (string-join
     (list "PATH=/usr/bin:/bin"
           "cd \"$1\" && rm -f pid"
-          "env PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
+          "env --default-signal=INT PATH=\"$1/bin\" \"$(command -v timeout)\" -k 5 -- 60 \"$2\" >/dev/null 2>&1 &"
           "group=$!"
           "n=0; until [ -s pid ] || [ $n -ge 600 ]; do sleep 0.05; n=$((n + 1)); done"
           "read -r child <pid || { kill -s KILL -- \"-$group\"; exit 1; }"
@@ -696,7 +706,7 @@
 ;; A signal to the process group of the benchmark ends its child too.
 (def- check-interrupts ((ctx Ctx) (root str) (signals (list str))) -> bool (!io !fs !fs-ro !exec)
   (if (null signals)
-    (pass "SIGINT and SIGTERM to the process group end the running child")
+    (pass "SIGINT, SIGTERM and SIGKILL to the process group end the running child")
     (let* ((path (cat root "/bin/node"))
            (saved (read-file path))
            (wait (cat "echo $$ >\"$ROOT/pid.new\"; mv \"$ROOT/pid.new\" \"$ROOT/pid\"\n" "exec sleep 100\n"))
@@ -782,6 +792,11 @@
         (make-fault "bin/go" "printf 0123456789" ":" "invalid size of build/games/bench_go.wasm")
         (make-fault "build/alien" "echo" "echo type error >&2; exit 1; echo" "type error")
         (make-fault "build/alien-run" "echo" "exit 4; echo" "exit 4 from")
+        (make-fault "build/alien-run" "exec cat \"$ROOT/g4.json\"" "cat \"$ROOT/g4.json\"; exit 7"
+                    "exit 7 from ./build/alien-run --lib-dir lib bench/games/bench_g4.aln --no-write\n")
+        (make-fault "g4.json" "\"gzip9_bytes\": 40000" "\"gzip9_bytes\": 9007199254740993"
+                    "G4A -O1 invalid gzip9_bytes: 9007199254740992")
+        (make-fault "g4.json" "\"raw_bytes\": 120000" "\"raw_bytes\": 1e300" "G4A -O2 invalid raw_bytes: 1e+300")
         (make-fault "bench/games/games_v8_bridge.mjs" "function sizes" "function" "SyntaxError")
         (make-fault "bench/games/games_v8_bridge.mjs" "[bytes.byteLength, " "["
                     "invalid size of build/games/plasma_rift.wasm: [21]")))
@@ -820,6 +835,26 @@
     (and (expect-fail "go without execute permission" plain 1 (cat "go in PATH cannot be executed (EACCES): " go))
          (expect-fail "go is a dangling link" dangling 1 (cat "go in PATH cannot be executed (EACCES): " go))
          (expect-fail "bun without execute permission" bun 1 "bun in PATH cannot be executed (EACCES): "))))
+
+;; Refuse a compiler or launcher that is no executable file, before any command.
+(def- programs-refused ((ctx Ctx) (root str) (names (list str)) (kinds (list str))) -> bool (!io !fs !fs-ro !exec)
+  (cond
+    ((null names) t)
+    ((null kinds) (programs-refused ctx root (cdr names) (program-impostors)))
+    (t
+     (let* ((path (sh/path-join root (car names))) (saved (cat root "/saved")) (_away (sys-rename path saved))
+            (made (sh/exec-cmd (list "/bin/sh" "-c" (car kinds) "_" path) ""))
+            (r (run-logged ctx root))
+            (_back (sh/exec-cmd (list "/bin/sh" "-c" "rm -rf -- \"$1\"; mv -- \"$2\" \"$1\"" "_" path saved) "")))
+       (and (chk (fx= (at made 0) 0) (cat (car kinds) ": " (at made 2)))
+            (expect-fail (cat (car names) " after " (car kinds)) r 1
+                         "no executable build/alien and build/alien-run in ")
+            (chk (equal (read-file (cat root "/log")) "") (cat (car names) " after " (car kinds) ": commands ran"))
+            (programs-refused ctx root names (cdr kinds)))))))
+
+;; Commands that put something at $1 that cannot run: a FIFO, a loop of links or a directory.
+(def- program-impostors () -> (list str)
+  (list "mkfifo -m 755 \"$1\"" "ln -s \"$1\" \"$1\"" "mkdir \"$1\""))
 
 ;; Command lines that must end with status 2 and the usage line.
 (def- check-usage ((ctx Ctx) (root str) (cases (list (list str)))) -> bool (!io !exec)
@@ -872,9 +907,12 @@
                       "missing or not a regular file: build/games/nebula_drop.wasm")
          (chk (sys-rename (cat root "/nebula") (cat root "/build/games/nebula_drop.wasm")) "restore the game")
          (chk (sh/chmod 420 (cat root "/build/alien")) "chmod")
-         (expect-fail "no compiler" (run-elf ctx root root nil nil) 1 "build/alien and build/alien-run not found")
+         (expect-fail "no compiler" (run-elf ctx root root nil nil) 1
+                      "no executable build/alien and build/alien-run in ")
          (chk (sh/chmod 493 (cat root "/build/alien")) "chmod")
+         (programs-refused ctx root (list "build/alien" "build/alien-run") (program-impostors))
          (chk (fx= (len (sys-readdir games)) 5) "a run left a file beside its reports")
+         (chk (null (sys-readdir (cat root "/tmp"))) "a run left files in TMPDIR")
          (pass "bad command lines, tools and report paths are refused"))))
 
 ;; Copy the modules of the benchmark into dir.
@@ -892,7 +930,7 @@
          (want "[FAIL] run_all_benchmarks: expected a validation error for: G4B fraction above 1"))
     (sh/mkdir-p dir)
     (copy-modules ctx dir (list "games_bench_json.aln" "games_bench_checks.aln" "games_bench_report.aln"
-                                "games_bench_selftest.aln" "run_all_benchmarks.aln"))
+                                "games_bench_selftest.aln" "games_bench_host.aln" "run_all_benchmarks.aln"))
     (write-file checks (swap (read-file checks) "(and (js/le 0.0 x) (js/le x 1.0))" "(js/le 0.0 x)"))
     (write-file (cat root "/log") "")
     (let ((built (sh/exec-timeout 300 nil
@@ -918,7 +956,7 @@
   (let ((r (sh/exec-in-dir dir
              (list (cons "TMPDIR" tmpdir)
                    (cons "ALIEN_SCRIPT_PATH" (src ctx "tests/game/test_games_bench_runner.aln")))
-             (list "timeout" "--foreground" "-k" "5" "--" "900" (sh/path-join (ctx-dir ctx) "suite") "--stand-in"
+             (list "timeout" "-k" "5" "--" "900" (sh/path-join (ctx-dir ctx) "suite") "--stand-in"
                    (ctx-elf ctx))
              "")))
     (chk (and (fx= (at r 0) 0) (has-text (at r 1) "stand-in checks passed\n"))
@@ -993,6 +1031,251 @@
                  "live results_g4.json keys differ from the published ones")
             (pass "live run has the published keys and checksums on Node, Bun and Go"))))))
 
+;; Run a shell snippet inside the stand-in checkout environment.
+(def- run-redir ((root str) (snippet str) (args (list str))) -> Out !exec
+  (sh/exec-in-dir root (run-env root nil)
+    (append (list "timeout" "-k" "5" "--" "120" "/bin/sh" "-c" (cat "PATH=/usr/bin:/bin\n" snippet) "_") args) ""))
+
+;; Verify both published reports in dir match the golden digests.
+(def- reports-golden-p ((label str) (dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((report (read-file (sh/path-join dir "results.json")))
+         (got (digest (untimed report)))
+         (got-g4 (digest (read-file (sh/path-join dir "results_g4.json")))))
+    (and (chk (equal got (full-digest)) (cat label ": results.json digest mismatch"))
+         (chk (equal got-g4 (g4-digest)) (cat label ": results_g4.json digest mismatch")))))
+
+;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) when
+;; /proc/self/limits is bind-mounted to content.
+(def- bind-limits-refuses ((root str) (unshare str) (elf str) (label str) (content str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((lim (cat root "/bad.limits"))
+         (out (cat root "/badlim.out"))
+         (_prep (progn (write-file lim content) (write-file out "keep")))
+         (r (run-redir root
+              (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
+                   "exec \"$2\" --self-test >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
+              (list unshare lim elf out))))
+    (and (expect-fail label r 1 "/proc/self/limits")
+         (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat label " stderr: " (at r 2)))
+         (chk (equal (read-file out) "keep") (cat label ": modified output")))))
+
+;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) when
+;; /proc/self/fdinfo/1 is bind-mounted to info on an append-opened stdout file with initial content init under
+;; prlimit --fsize=fsize.
+(def- bind-fdinfo-refuses ((root str) (unshare str) (elf str) (label str) (info str) (fsize str) (init str))
+    -> bool (!io !fs !fs-ro !exec)
+  (let* ((dir (cat root "/bad-fdinfo"))
+         (out (cat root "/badfd.out"))
+         (_prep (progn (sh/mkdir-p dir) (write-file (cat dir "/1") info) (write-file out init)))
+         (r (run-redir root
+              (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/fdinfo\" || exit 91; "
+                   "exec prlimit --fsize=\"$2\" \"$3\" --self-test >>\"$4\"' _ \"$2\" \"$3\" \"$4\" \"$5\"")
+              (list unshare dir fsize elf out))))
+    (and (expect-fail label r 1 "/proc/self/fdinfo")
+         (chk (has-text (at r 2) "[FAIL] run_all_benchmarks: ") (cat label " stderr: " (at r 2)))
+         (chk (equal (read-file out) init) (cat label ": modified output")))))
+
+;; Verify compiled run_all_benchmarks --self-test fails closed (exit 1, 0 stdout bytes, output unchanged) on malformed,
+;; truncated, soft > hard, overwide and indented-duplicate /proc/self/limits and truncated or > u32 /proc/self/fdinfo/1
+;; (via unshare -rm mount-bind), while accepting finite 64-bit u64_max-1 hard limits.
+(def- check-proc-trunc ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((elf (ctx-elf ctx))
+         (unshare (or (sh/sys-which "unshare") "/usr/bin/unshare"))
+         (trunc-lim (cat root "/trunc.limits"))
+         (good-lim (cat root "/good.limits"))
+         (fdinfo-dir (cat root "/trunc-fdinfo"))
+         (f-good (cat root "/goodlim.out"))
+         (seed60 "012345678901234567890123456789012345678901234567890123456789")
+         (seed100 (cat "01234567890123456789012345678901234567890123456789"
+                       "01234567890123456789012345678901234567890123456789"))
+         (_prep (progn
+                  (sh/mkdir-p fdinfo-dir)
+                  (write-file trunc-lim "Max file size             unlimited ")
+                  (write-file good-lim "Max file size             4096                 18446744073709551614 bytes\n")
+                  (write-file (cat fdinfo-dir "/1") "pos:\t0\nflags:\t010")
+                  (write-file f-good "")))
+         (able (sh/exec-timeout 20 nil
+                 (list unshare "-rm" "/bin/sh" "-c"
+                       (cat "PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" && "
+                            "mount --bind \"$2\" \"/proc/$$/fdinfo\"")
+                       "_" trunc-lim fdinfo-dir)
+                 "")))
+    (if (not (fx= (at able 0) 0))
+      (progn (print (cat "[SKIP] games_bench_runner: /proc mount-bind truncation checks: " (at able 2))) t)
+      (let* ((r-good
+               (run-redir root
+                 (cat "\"$1\" -rm /bin/sh -c 'PATH=/usr/bin:/bin; mount --bind \"$1\" \"/proc/$$/limits\" || exit 91; "
+                      "exec \"$2\" --self-test >>\"$3\"' _ \"$2\" \"$3\" \"$4\"")
+                 (list unshare good-lim elf f-good))))
+        (and (bind-limits-refuses root unshare elf "--self-test truncated /proc/self/limits"
+                                  "Max file size             unlimited ")
+             (bind-limits-refuses root unshare elf "--self-test soft > hard /proc/self/limits"
+                                  "Max file size             4096                 10                   bytes\n")
+             (bind-limits-refuses root unshare elf "--self-test unlimited > finite hard /proc/self/limits"
+                                  "Max file size             unlimited            7                    bytes\n")
+             (bind-limits-refuses root unshare elf "--self-test hard >= UINT64_MAX /proc/self/limits"
+                                  "Max file size             4096                 18446744073709551615 bytes\n")
+             (bind-limits-refuses root unshare elf "--self-test indented duplicate /proc/self/limits"
+                                  (cat "Max file size             4096                 4096                 bytes\n"
+                                       " Max file size            100                  100                  bytes\n"))
+             (chk (and (fx= (at r-good 0) 0) (equal (at r-good 1) "") (equal (at r-good 2) "")
+                       (equal (read-file f-good) "[PASS] run_all_benchmarks validator self-test\n"))
+                  (cat "--self-test valid u64_max-1 hard /proc/self/limits: rc=" (str (at r-good 0)) " "
+                       (at r-good 1) (at r-good 2)))
+             (bind-fdinfo-refuses root unshare elf "--self-test truncated /proc/self/fdinfo"
+                                  "pos:\t0\nflags:\t010" "100" seed60)
+             (bind-fdinfo-refuses root unshare elf "--self-test overwide flags on append file at RLIMIT_FSIZE"
+                                  "pos:\t0\nflags:\t040000000000\n" "100" seed100)
+             (bind-fdinfo-refuses root unshare elf "--self-test overwide flags on empty append file"
+                                  "pos:\t0\nflags:\t040000000000\n" "100" ""))))))
+
+;; Program that calls host/publish on argv[1] with a 100-byte JSON document ("<97 digits>"\n), exiting 0 on success
+;; or 1 with stderr on failure.
+(def- pubprobe-source () -> str
+  (string-join
+    (list "(import games_bench_host :as host)"
+          "(import games_bench_json :as js)"
+          "(import result :as res)"
+          "(import result_io :as rio)"
+          "(def- body97 () -> str"
+          "  (cat \"01234567890123456789012345678901234567890123456789\""
+          "       \"01234567890123456789012345678901234567890123456\"))"
+          "(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)"
+          "  (let ((path (nth 1 (sys-argv))))"
+          "    (match (rio/try-result (lambda () -> bool (host/publish path (js/JStr (body97)))))"
+          "      ((res/Ok _) 0)"
+          "      ((res/Err e) (progn (host/write-stderr (cat \"[FAIL] pubprobe: \" e \"\\n\")) 1)))))\n")
+    "\n"))
+
+;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed (exit 1/2, never 153 SIGXFSZ, 0 bytes
+;; written, 0 .tmp.* leftovers, old report intact).
+(def- check-high-fsize-refuses ((root str) (elf str) (pub-elf str) (specs (list str)) (i i64))
+    -> bool (!io !fs !fs-ro !exec)
+  (if (null specs)
+    t
+    (let* ((spec (car specs))
+           (tag (str i))
+           (out (cat root "/hi-" tag ".out"))
+           (err (cat root "/hi-" tag ".err"))
+           (pdir (cat root "/hi-pub-" tag))
+           (pfile (cat pdir "/report.json"))
+           (_prep (progn (sh/mkdir-p pdir) (write-file pfile "old")))
+           (r-out (run-redir root "prlimit --fsize=\"$1\" \"$2\" --self-test >\"$3\"" (list spec elf out)))
+           (r-err (run-redir root "prlimit --fsize=\"$1\" \"$2\" --bogus 2>\"$3\"" (list spec elf err)))
+           (r-pub (run-redir root "prlimit --fsize=\"$1\" \"$2\" \"$3\"" (list spec pub-elf pfile))))
+      (and (expect-fail (cat "--self-test > under RLIMIT_FSIZE=" spec) r-out 1 "exceeds RLIMIT_FSIZE")
+           (chk (has-text (at r-out 2) "[FAIL] run_all_benchmarks: ") (cat "--self-test > stderr: " (at r-out 2)))
+           (chk (equal (read-file out) "") (cat "--self-test > under RLIMIT_FSIZE=" spec " wrote bytes"))
+           (chk (and (fx= (at r-err 0) 2) (equal (at r-err 1) "") (equal (read-file err) ""))
+                (cat "--bogus 2> under RLIMIT_FSIZE=" spec ": rc=" (str (at r-err 0)) " " (at r-err 1) (at r-err 2)))
+           (expect-fail (cat "publish under RLIMIT_FSIZE=" spec) r-pub 1 "exceeds RLIMIT_FSIZE")
+           (chk (has-text (at r-pub 2) "[FAIL] pubprobe: ") (cat "publish stderr: " (at r-pub 2)))
+           (chk (and (equal (read-file pfile) "old") (equal (sys-readdir pdir) (list "report.json")))
+                (cat "publish under RLIMIT_FSIZE=" spec " modified target or left .tmp.* files"))
+           (check-high-fsize-refuses root elf pub-elf (cdr specs) (fx+ i 1))))))
+
+;; Verify live prlimit with finite soft RLIMIT_FSIZE > INT64_MAX fails closed and 4096:9223372036854775808 succeeds.
+(def- check-high-fsize ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((elf (ctx-elf ctx))
+         (pub-src (sh/path-join (ctx-dir ctx) "pubprobe.aln"))
+         (pub-elf (sh/path-join (ctx-dir ctx) "pubprobe"))
+         (want100 (cat "\"01234567890123456789012345678901234567890123456789"
+                       "01234567890123456789012345678901234567890123456\"\n"))
+         (ok-out (cat root "/hi-ok.out"))
+         (ok-dir (cat root "/hi-pub-ok"))
+         (ok-file (cat ok-dir "/report.json"))
+         (_prep (progn (write-file pub-src (pubprobe-source)) (sh/mkdir-p ok-dir) (write-file ok-file "old")))
+         (built (strict-build ctx pub-src (list "--lib-dir" (src ctx "bench/games") "--out-elf" pub-elf))))
+    (and built
+         (check-high-fsize-refuses root elf pub-elf
+                                   (list "9223372036854775808:unlimited" "9223372036854775808:18446744073709551614") 0)
+         (let ((r-ok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" --self-test >\"$2\""
+                                (list elf ok-out)))
+               (r-pok (run-redir root "prlimit --fsize=4096:9223372036854775808 \"$1\" \"$2\""
+                                 (list pub-elf ok-file))))
+           (and (chk (and (fx= (at r-ok 0) 0) (equal (at r-ok 1) "") (equal (at r-ok 2) "")
+                          (equal (read-file ok-out) "[PASS] run_all_benchmarks validator self-test\n"))
+                     (cat "--self-test > under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-ok 0)) " "
+                          (at r-ok 1) (at r-ok 2)))
+                (chk (and (fx= (at r-pok 0) 0) (equal (at r-pok 1) "") (equal (at r-pok 2) "")
+                          (equal (read-file ok-file) want100)
+                          (equal (sys-readdir ok-dir) (list "report.json")))
+                     (cat "publish under RLIMIT_FSIZE=4096:9223372036854775808: rc=" (str (at r-pok 0)) " "
+                          (at r-pok 1) (at r-pok 2))))))))
+
+;; Checked stdout/stderr writes on /dev/full, closed pipe (EPIPE), and redirected > / >> / 2> under RLIMIT_FSIZE.
+;; Preserves commit-point semantics when --out-dir files were written cleanly, and always exits 1/2 (never 0 or 153).
+(def- check-stdio-errors ((ctx Ctx) (root str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((elf (ctx-elf ctx))
+         (bin (cat root "/bin"))
+         (out-full (cat root "/out-full"))
+         (out-epipe (cat root "/out-epipe"))
+         (out-app (cat root "/out-app"))
+         (out-trunc (cat root "/out-trunc"))
+         (fifo (cat root "/epipe.fifo"))
+         (f-app (cat root "/stdout-app.log"))
+         (f-trunc (cat root "/stdout-trunc.log"))
+         (f-st-o (cat root "/st.out"))
+         (f-st-e (cat root "/st.err"))
+         (f-st-zero (cat root "/st-zero.out"))
+         (f-st-a (cat root "/st-app.out"))
+         (f-bad-e (cat root "/bad.err"))
+         (_dirs (progn (sh/mkdir-p out-full) (sh/mkdir-p out-epipe) (sh/mkdir-p out-app) (sh/mkdir-p out-trunc)
+                       (write-file (cat out-trunc "/results.json") "old")
+                       (write-file (cat out-trunc "/results_g4.json") "old")))
+         (r-full (run-redir root "PATH=\"$1\" \"$2\" --out-dir \"$3\" >/dev/full" (list bin elf out-full)))
+         (full-ok (and (expect-fail "bench >/dev/full" r-full 1 "cannot write to fd 1")
+                       (reports-golden-p "bench >/dev/full" out-full)
+                       (chk (null (sys-readdir (cat root "/tmp"))) "bench >/dev/full left TMPDIR files")))
+         (r-epipe (run-redir root (cat "rm -f \"$4\" && mkfifo \"$4\"; (exec <\"$4\"; exit 0) & rp=$!; "
+                                       "exec 3>\"$4\"; wait \"$rp\"; PATH=\"$1\" \"$2\" --out-dir \"$3\" >&3; rc=$?; "
+                                       "exec 3>&-; rm -f \"$4\"; exit \"$rc\"")
+                             (list bin elf out-epipe fifo)))
+         (epipe-ok (and (expect-fail "bench EPIPE" r-epipe 1 "cannot write to fd 1")
+                        (reports-golden-p "bench EPIPE" out-epipe)
+                        (chk (null (sys-readdir (cat root "/tmp"))) "bench EPIPE left TMPDIR files")))
+         (_pad (sh/exec-cmd (list "/bin/sh" "-c" "head -c 7000 /dev/zero | tr '\\000' 'x' >\"$1\"" "_" f-app) ""))
+         (r-app (run-redir root "prlimit --fsize=9000 env PATH=\"$1\" \"$2\" --out-dir \"$3\" >>\"$4\""
+                           (list bin elf out-app f-app)))
+         (app-ok (and (expect-fail "bench >> under RLIMIT_FSIZE" r-app 1 "exceeds RLIMIT_FSIZE")
+                      (chk (fx= (len (read-file f-app)) 7000) "bench >> modified stdout file")
+                      (reports-golden-p "bench >> under RLIMIT_FSIZE" out-app)
+                      (chk (null (sys-readdir (cat root "/tmp"))) "bench >> left TMPDIR files")))
+         (_clear-log (write-file (cat root "/log") ""))
+         (r-trunc (run-redir root "prlimit --fsize=2500 env PATH=\"$1\" \"$2\" --out-dir \"$3\" >\"$4\""
+                             (list bin elf out-trunc f-trunc)))
+         (trunc-ok (and (expect-fail "bench > under RLIMIT_FSIZE" r-trunc 1 "exceeds RLIMIT_FSIZE")
+                        (chk (equal (read-file f-trunc) "") "bench > under RLIMIT_FSIZE wrote stdout")
+                        (chk (and (equal (read-file (cat out-trunc "/results.json")) "old")
+                                  (equal (read-file (cat out-trunc "/results_g4.json")) "old"))
+                             "bench > under RLIMIT_FSIZE touched old reports")))
+         (r-st-full (run-redir root "\"$1\" --self-test >/dev/full" (list elf)))
+         (st-full-ok (expect-fail "--self-test >/dev/full" r-st-full 1 "cannot write to fd 1"))
+         (r-st-epipe (run-redir root (cat "rm -f \"$2\" && mkfifo \"$2\"; (exec <\"$2\"; exit 0) & rp=$!; "
+                                          "exec 3>\"$2\"; wait \"$rp\"; \"$1\" --self-test >&3; rc=$?; "
+                                          "exec 3>&-; rm -f \"$2\"; exit \"$rc\"")
+                                (list elf fifo)))
+         (st-epipe-ok (expect-fail "--self-test EPIPE" r-st-epipe 1 "cannot write to fd 1"))
+         (r-st-lim (run-redir root "prlimit --fsize=10 \"$1\" --self-test >\"$2\" 2>\"$3\"" (list elf f-st-o f-st-e)))
+         (st-lim-ok (and (chk (fx= (at r-st-lim 0) 1)
+                              (cat "--self-test > + 2> under RLIMIT_FSIZE=10: rc=" (str (at r-st-lim 0))))
+                         (chk (and (equal (read-file f-st-o) "") (equal (read-file f-st-e) ""))
+                              "--self-test under RLIMIT_FSIZE=10 wrote bytes")))
+         (r-st-zero (run-redir root "prlimit --fsize=0 \"$1\" --self-test >\"$2\"" (list elf f-st-zero)))
+         (st-zero-ok (and (expect-fail "--self-test > under RLIMIT_FSIZE=0" r-st-zero 1 "exceeds RLIMIT_FSIZE")
+                          (chk (equal (read-file f-st-zero) "") "--self-test > under RLIMIT_FSIZE=0 wrote bytes")))
+         (_pad-st (write-file f-st-a "01234567890123456789"))
+         (r-st-app (run-redir root "prlimit --fsize=50 \"$1\" --self-test >>\"$2\"" (list elf f-st-a)))
+         (st-app-ok (and (expect-fail "--self-test >> under RLIMIT_FSIZE" r-st-app 1 "exceeds RLIMIT_FSIZE")
+                         (chk (fx= (len (read-file f-st-a)) 20) "--self-test >> modified target file")))
+         (r-bad (run-redir root "prlimit --fsize=10 \"$1\" --bogus 2>\"$2\"" (list elf f-bad-e)))
+         (bad-ok (and (chk (fx= (at r-bad 0) 2)
+                           (cat "--bogus 2> under RLIMIT_FSIZE=10: rc=" (str (at r-bad 0))))
+                      (chk (equal (read-file f-bad-e) "") "--bogus 2> under RLIMIT_FSIZE=10 wrote bytes")))
+         (hi-ok (check-high-fsize ctx root))
+         (proc-ok (check-proc-trunc ctx root)))
+    (and full-ok epipe-ok app-ok trunc-ok st-full-ok st-epipe-ok st-lim-ok st-zero-ok st-app-ok bad-ok hi-ok proc-ok
+         (pass "checked stdio exits 1/2 (never 0/153) on /dev/full, EPIPE, /proc trunc and RLIMIT_FSIZE"))))
+
 ;; ---- Entry point ----
 
 ;; Groups that need only the compiled benchmark and a stand-in checkout.
@@ -1000,8 +1283,9 @@
   (let ((fake (sh/path-join (ctx-dir ctx) "checkout")))
     (and (make-checkout ctx fake) (check-full ctx fake) (check-skips ctx fake) (check-goldens ctx fake (goldens) 0)
          (check-go-lookup ctx fake) (check-forwarding ctx fake) (check-plants ctx fake (plants))
-         (check-interrupts ctx fake (list "INT" "TERM"))
-         (check-faults ctx fake (append (faults) (latency-faults)) 0) (check-refusals ctx fake))))
+         (check-interrupts ctx fake (list "INT" "TERM" "KILL"))
+         (check-faults ctx fake (append (faults) (latency-faults)) 0) (check-refusals ctx fake)
+         (check-stdio-errors ctx fake))))
 
 ;; Run every group in dir, stopping at the first failure. A given benchmark program (built) limits the run to the
 ;; stand-in groups, which use a copy of it in dir.

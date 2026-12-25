@@ -12,7 +12,7 @@
           live-compile-p50 live-raw live-gzip
           G4 g4-stamp g4-runtime g4-o1 g4-o2 g4-live
           Size make-size size-raw size-gzip
-          ticks runs warmup compile-runs window-ms edits not-reached
+          ticks runs warmup compile-runs window-ms edits not-reached max-count
           parse-suite parse-go parse-g4 parse-sizes parity-error)
   (import binfmt_wire :as wire)
   (import datetime :as dt)
@@ -39,7 +39,7 @@
   (struct Live (applied f64) (frac16 f64) (frac25 f64) (frac250 f64) (p50 (? f64)) (p95 (? f64)) (p99 (? f64))
                (max-ms (? f64)) (compile-p50 (? f64)) (raw f64) (gzip f64))
 
-  ;; bench_g4.mjs results.
+  ;; bench_g4.aln results.
   (struct G4 (stamp str) (runtime str) (o1 Compile) (o2 Compile) (live Live))
 
   ;; Raw and gzip-9 bytes of a file.
@@ -63,8 +63,11 @@
   ;; Edits submitted in G4B.
   (def edits () -> f64 100.0)
 
-  ;; Text bench_g4.mjs prints for a latency outside the window.
+  ;; Text bench_g4.aln prints for a latency outside the window.
   (def not-reached () -> str "not-reached (> 250 ms)")
+
+  ;; Largest count, JavaScript's Number.MAX_SAFE_INTEGER. Above it a JSON number can differ from what was printed.
+  (def max-count () -> f64 9007199254740991.0)
 
   ;; Rounding slack between two latencies printed to 0.001 ms.
   (def- slack () -> f64 0.001)
@@ -108,9 +111,12 @@
   (def- positive ((label str) (o js/Json) (key str)) -> (res/Result f64 str)
     (number-where label o key (lambda ((x f64)) -> bool (f64> x 0.0))))
 
-  ;; Positive whole member, as every byte count is.
+  ;; True for a byte count of a file that is not empty.
+  (def- bytes-p ((x f64)) -> bool (and (js/whole-p x) (js/le 1.0 x) (js/le x (max-count))))
+
+  ;; Byte count member.
   (def- count-of ((label str) (o js/Json) (key str)) -> (res/Result f64 str)
-    (number-where label o key (lambda ((x f64)) -> bool (and (f64> x 0.0) (js/whole-p x)))))
+    (number-where label o key (lambda ((x f64)) -> bool (bytes-p x))))
 
   ;; Member that must equal want.
   (def- exactly ((label str) (o js/Json) (key str) (want f64)) -> (res/Result f64 str)
@@ -220,7 +226,7 @@
   ;; One [raw, gzip] pair.
   (def- parse-size ((path str) (v js/Json)) -> (res/Result Size str)
     (let ((xs (numbers v 2.0)))
-      (if (and (not (null xs)) (f64> (car xs) 0.0) (f64> (nth 1 xs) 0.0) (js/whole-p (car xs)) (js/whole-p (nth 1 xs)))
+      (if (and (not (null xs)) (bytes-p (car xs)) (bytes-p (nth 1 xs)))
         (res/Ok (make-size (car xs) (nth 1 xs)))
         (res/Err (cat "invalid size of " path ": " (js/show v))))))
 
@@ -389,7 +395,7 @@
   (def- iso-stamp-p ((s str)) -> bool
     (and (iso-shape-p s 0) (ok-p (dt/date-parse (sub s 0 10))) (ok-p (dt/time-parse (sub s 11 23)))))
 
-  ;; bench_g4.mjs output.
+  ;; bench_g4.aln output.
   (def parse-g4 ((v js/Json)) -> (res/Result G4 str)
     (let ((runtime (text (js/field v "runtime"))) (stamp (text (js/field v "timestamp_utc"))))
       (cond

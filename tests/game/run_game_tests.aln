@@ -5,10 +5,20 @@
 ;;; 3. Runs pure-Alien static/CLI/JNI/mobile-obj suite (test_games_web_static.aln),
 ;;;    AGMP auditor & 2000-case diff oracle (test_games_agmp_auditor.aln), and
 ;;;    headless Wasm32 E2E suite (test_games_wasm_e2e.aln) + SIMD decoder suite.
-;;; 4. Runs the benchmark runner suite (test_games_bench_runner.aln), which ends with one live benchmark.
+;;; 4. Runs the benchmark suites (bench_g4_test.aln and test_games_bench_runner.aln), which end with live benchmarks.
 
 (import sh :as sh)
-(import str :as s)
+
+;; Text between the first and last byte above a space, looking from i and before n.
+(def- trim-from ((s str) (i i64) (n i64)) -> str
+  (cond
+    ((fx>= i n) "")
+    ((fx<= (byte s i) 32) (trim-from s (fx+ i 1) n))
+    ((fx<= (byte s (fx- n 1)) 32) (trim-from s i (fx- n 1)))
+    (t (sub s i n))))
+
+;; Text without leading and trailing white space. The module str does not compile with --strict-types.
+(def- trim ((s str)) -> str (trim-from s 0 (len s)))
 
 ;; Select only a supported optimization level for the pure suites.
 (def- game-opt () -> str !exec
@@ -31,7 +41,7 @@
                 (list alien-bin (game-opt) "--caps" "none" "--strict-types"
                       "--lib-dir" "lib" "--file" staged "--run" "main")))
          (rr (sh/exec-cmd cmd ""))
-         (out (s/trim (at rr 1)))
+         (out (trim (at rr 1)))
          (n (len out))
          (ok-zero (or (equal out "0")
                       (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
@@ -51,7 +61,7 @@
          (_ (write-file (cat run-dir "/" (sh/basename ex2)) (read-file ex2)))
          (rr (sh/exec-cmd (list alien-bin (game-opt) "--caps" "none" "--strict-types"
                                 "--lib-dir" "lib" "--file" staged "--run" "main") ""))
-         (out (s/trim (at rr 1)))
+         (out (trim (at rr 1)))
          (n (len out))
          (ok-zero (or (equal out "0")
                       (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0")))))
@@ -73,19 +83,20 @@
       (progn (print (cat "[FAIL] node not found in PATH for " script)) (cons nil nil)))
     (let ((rr (sh/exec-cmd (list node-bin script) "")))
       (if (fx= (at rr 0) 0)
-        (let ((out (s/trim (at rr 1)))
-              (err (s/trim (at rr 2))))
+        (let ((out (trim (at rr 1)))
+              (err (trim (at rr 2))))
           (if (fx> (len out) 0) (print out) 0)
           (if (fx> (len err) 0) (print err) 0)
           (cons t (has-skip-marker? out err)))
         (progn (print (cat "[FAIL] " script ":\n" (at rr 1) (at rr 2))) (cons nil nil))))))
 
-;; Run one executable pure-Alien test script via build/alien-run --lib-dir lib, propagating [SKIP] lines.
+;; Run one executable pure-Alien test script via build/alien-run, propagating [SKIP] lines. The benchmark suites import
+;; modules of bench/games.
 (def- run-aln-script ((alien-run str) (script str)) -> (pair bool bool) (!io !exec !try)
-  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" script) "")))
+  (let ((rr (sh/exec-cmd (list alien-run "--lib-dir" "lib" "--lib-dir" "bench/games" script) "")))
     (if (fx= (at rr 0) 0)
-      (let ((out (s/trim (at rr 1)))
-            (err (s/trim (at rr 2))))
+      (let ((out (trim (at rr 1)))
+            (err (trim (at rr 2))))
         (if (fx> (len out) 0) (print out) 0)
         (if (fx> (len err) 0) (print err) 0)
         (cons t (has-skip-marker? out err)))
@@ -129,7 +140,7 @@
     (sh/rm-rf tmp)
     (if (not ok4)
       (print (cat "[FAIL] build-games-site:\n" (at rsite 1) (at rsite 2)))
-      (print (s/trim (at rsite 1))))
+      (print (trim (at rsite 1))))
     (let* ((node-bin (sh/which "node"))
            (r5 (run-aln-script alien-run "tests/game/test_games_web_static.aln"))
            (r6 (run-aln-script alien-run "tests/game/test_games_agmp_auditor.aln"))
@@ -137,12 +148,13 @@
            (r15 (run-aln-script alien-run "tests/game/test_games_v10_wasm_simd.aln"))
            (r16 (run-aln-script alien-run "tests/game/game_lean_mutants_test.aln"))
            (r17 (run-aln-script alien-run "tests/game/test_games_bench_runner.aln"))
+           (r18 (run-aln-script alien-run "tests/game/bench_g4_test.aln"))
            (ok-skip-chk (and (has-skip-marker? "" "[SKIP] stderr-only notice")
                              (has-skip-marker? "[PASS] ok\n[SKIP] line2" "")
                              (not (has-skip-marker? "[PASS] mentions [SKIP] inline" ""))))
-           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17))))
+           (any-skip (or (cdr r5) (cdr r6) (cdr r7) (cdr r15) (cdr r16) (cdr r17) (cdr r18))))
       (if (and hud ok1 ok-replay ok2 ok3 ok3b ok3c ok3d ok3e ok3f ok3g ok3h ok3i ok3j ok3k ok3l ok3m ok4 ok-skip-chk
-               (car r5) (car r6) (car r7) (car r15) (car r16) (car r17))
+               (car r5) (car r6) (car r7) (car r15) (car r16) (car r17) (car r18))
         (progn (print (if any-skip "[PASS-WITH-SKIPS] test-game: AlienGames suites green (optional runtime skipped)"
                         "[PASS] test-game: all AlienGames suites green")) 0)
         1))))

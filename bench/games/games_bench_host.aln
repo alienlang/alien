@@ -1,0 +1,760 @@
+;;; bench/games/games_bench_host.aln -- Checkout, programs, children and report files of the AlienGames benchmarks.
+;;; The effects that run_all_benchmarks.aln and bench_g4.aln share.
+
+(module games_bench_host
+  (export need must trimmed working-dir checkout runnable-p on-path named-exe Proc proc-pid Root Found
+          found-procs found-nested find-run watchdog-main Host host-root EnvPairs child-command guarded timed checked
+          json-from regular-files writable-target parse-fsize-limit parse-fdinfo check-fsize-new write-stdout
+          write-stderr publish utc-now)
+  (import datetime :as dt)
+  (import games_bench_json :as js)
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+
+  ;; Environment changes for a child: a value, or nil to unset.
+  (type EnvPairs (list (pair str (? str))))
+
+  ;; Unwrap a checked value or raise its error.
+  (def (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+  ;; Raise an error text, if any.
+  (def must ((e (? str))) -> bool (if (null e) t (error e)))
+
+  ;; Length of the first n bytes of s without trailing spaces and line breaks.
+  (def- text-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx<= (byte s (fx- n 1)) 32)) (text-end s (fx- n 1)) n))
+
+  ;; Text without trailing spaces and line breaks.
+  (def trimmed ((s str)) -> str (sub s 0 (text-end s (len s))))
+
+  ;; ---- Checkout ----
+
+  ;; Value of a file system query, or nil when it is nil or raises, as below a directory without access or in a loop of
+  ;; symbolic links.
+  (def- (quietly !e) ((query (fn () (? str) !e))) -> (? str) (!try !e)
+    (match (rio/try-result query) ((res/Ok v) v) ((res/Err _) nil)))
+
+  ;; Working directory, or nil when it is gone or out of reach.
+  (def working-dir () -> (? str) (!fs-ro !try) (quietly (lambda () -> (? str) (sh/cwd))))
+
+  ;; True when dir holds every file.
+  (def- holds-p ((dir str) (files (list str))) -> bool !fs-ro
+    (or (null files) (and (sh/file-p (sh/path-join dir (car files))) (holds-p dir (cdr files)))))
+
+  ;; Nearest directory at or above dir that holds the files of a benchmark, or nil. Passes over directories out of
+  ;; reach.
+  (def- climb ((dir str) (files (list str))) -> (? str) (!fs-ro !try)
+    (cond
+      ((not (null (quietly (lambda () -> (? str) (if (holds-p dir files) dir nil))))) dir)
+      ((equal (sh/dirname dir) dir) nil)
+      (t (climb (sh/dirname dir) files))))
+
+  ;; Checkout to benchmark: the one of the script that alien-run started, else the one around the working directory
+  ;; (dir), else the one around this program. files are paths under the checkout, the benchmark's own source first. A
+  ;; script path left in the environment by another program is ignored.
+  (def checkout ((files (list str)) (script str) (dir (? str))) -> str (!fs-ro !exec !try)
+    (let* ((real (if (equal (sh/basename script) (sh/basename (car files))) (sh/realpath-existing script) nil))
+           (root (or (if (null real) nil (climb (sh/dirname real) files))
+                     (if (null dir) nil (climb dir files))
+                     (let ((exe (quietly (lambda () -> (? str) (sys-readlink "/proc/self/exe")))))
+                       (if (null exe) nil (climb (sh/dirname exe) files))))))
+      (if (null root) (error "no Alien checkout around the working directory or this program") root)))
+
+  ;; ---- Executables ----
+
+  ;; How a path looks to a program search.
+  (data Candidate (Runnable) (Blocked) (Absent))
+
+  ;; True when this user can execute an existing file. The answer depends on its owner, our groups and the mount, which
+  ;; can forbid it for a file of any mode, so test(1) asks the kernel.
+  (def- may-execute-p ((file str)) -> bool !exec (fx= (at (sh/exec-cmd (list "test" "-x" file) "") 0) 0))
+
+  ;; Classify file. Any entry that is not a file this user can execute is blocked, and so is one below a directory
+  ;; without access or in a loop of symbolic links, where the system calls raise.
+  (def- candidate ((file str)) -> Candidate (!fs-ro !exec !try)
+    (match (rio/try-result
+             (lambda () -> Candidate
+               (cond
+                 ((and (sh/file-p file) (may-execute-p file)) (Runnable))
+                 ((null (sys-lstat file)) (Absent))
+                 (t (Blocked)))))
+      ((res/Ok c) c)
+      ((res/Err _) (Blocked))))
+
+  ;; True for a regular file, or a link to one, that this user can execute. Never raises.
+  (def runnable-p ((file str)) -> bool (!fs-ro !exec !try) (match (candidate file) ((Runnable) t) (_ nil)))
+
+  ;; First executable file called name in the absolute entries of a PATH value, from pos, or nil when no entry has that
+  ;; name. Like execvp, passes over entries that cannot run, but raises when such an entry (blocked) was all there is.
+  (def on-path ((name str) (path str) (pos i64) (blocked (? str))) -> (? str) (!fs-ro !exec !try)
+    (if (fx> pos (len path))
+      (if (null blocked) nil (error (cat name " in PATH cannot be executed (EACCES): " blocked)))
+      (let* ((colon (string-find path ":" pos))
+             (end (if (fx< colon 0) (len path) colon))
+             (file (sh/path-join (sub path pos end) name)))
+        (if (not (string-eq-at file 0 "/"))
+          (on-path name path (fx+ end 1) blocked)
+          (match (candidate file)
+            ((Runnable) file)
+            ((Blocked) (on-path name path (fx+ end 1) (if (null blocked) file blocked)))
+            ((Absent) (on-path name path (fx+ end 1) blocked)))))))
+
+  ;; Executable that a variable names by path, relative to dir, or by bare name. Children start in the checkout, so a
+  ;; relative path without a known dir is refused.
+  (def named-exe ((variable str) (value str) (dir (? str)) (path str)) -> str (!fs-ro !exec !try)
+    (let* ((file (if (fx< (string-find value "/" 0) 0) (on-path value path 0 nil) (sh/path-join dir value)))
+           (ok (and (not (null file)) (string-eq-at file 0 "/") (runnable-p file))))
+      (if (and ok (not (null file))) file (error (cat variable " does not name an executable file: " value)))))
+
+  ;; ---- Processes ----
+
+  ;; Process of one /proc/<pid>/stat row. Its start time (clock ticks since boot) tells it from a later one with the
+  ;; same pid.
+  (struct Proc (pid i64) (ppid i64) (group i64) (session i64) (start i64) (dead bool) (kernel bool))
+  (type Procs (list Proc))
+
+  ;; Processes under the ids of their parent, group and session.
+  (type Kin (map i64 Procs))
+
+  ;; Pid and start time of a child whose session holds all that it starts, except what starts a session of its own.
+  (type Root (pair i64 i64))
+
+  ;; Processes of a run, and whether the watchdog of a nested run is still at work.
+  (struct Found (procs Procs) (nested bool))
+
+  ;; End of the word at i, and the words of s from i.
+  (def- word-end ((s str) (i i64)) -> i64
+    (if (or (fx>= i (len s)) (fx<= (byte s i) 32)) i (word-end s (fx+ i 1))))
+  (def- words ((s str) (i i64) (acc (list str))) -> (list str)
+    (let ((end (word-end s i)))
+      (cond
+        ((fx>= i (len s)) (reverse acc))
+        ((fx= end i) (words s (fx+ i 1) acc))
+        (t (words s end (cons (sub s i end) acc))))))
+
+  ;; Index of the last ')' of s at or before i, or -1.
+  (def- last-close ((s str) (i i64)) -> i64 (if (or (fx< i 0) (fx= (byte s i) 41)) i (last-close s (fx- i 1))))
+
+  ;; Parse a stat row, or nil. The program name may hold spaces, line breaks and ')', so the fields start after the last
+  ;; one. A zombie counts as dead unless it still has threads.
+  (def- parse-stat ((row str)) -> (? Proc)
+    (let* ((close (last-close row (fx- (len row) 1))) (f (if (fx< close 0) nil (words row (fx+ close 1) nil))))
+      (if (fx< (len f) 20)
+        nil
+        (make-proc (int (sub row 0 (word-end row 0))) (int (nth 1 f)) (int (nth 2 f)) (int (nth 3 f)) (int (nth 19 f))
+                   (or (equal (car f) "X") (and (equal (car f) "Z") (fx<= (int (nth 17 f)) 1)))
+                   (not (fx= (fxand (int (nth 6 f)) 2097152) 0))))))
+
+  ;; Content of a file, or "" when it cannot be read.
+  (def- slurp ((path str)) -> str (!fs-ro !try) (or (quietly (lambda () -> (? str) (read-file path))) ""))
+
+  ;; Process pid (or "self") below proc, normally /proc, or nil when it has ended or is hidden from us. Raises when not
+  ;; even our own row can be read, because then nothing is known.
+  (def- proc-row ((proc str) (pid str)) -> (? Proc) (!fs-ro !try)
+    (let ((p (parse-stat (slurp (cat proc "/" pid "/stat")))))
+      (if (and (null p) (null (parse-stat (slurp (cat proc "/self/stat"))))) (error (cat "cannot read " proc)) p)))
+
+  ;; True while p, and not a later process with its pid, runs.
+  (def- alive-p ((p Proc)) -> bool (!fs-ro !try)
+    (let ((now (proc-row "/proc" (str (proc-pid p)))))
+      (and (not (null now)) (fx= (proc-start now) (proc-start p)) (not (proc-dead now)))))
+
+  ;; Add p under one id.
+  (def- add-kin ((kin Kin) (id i64) (p Proc)) -> Kin (put kin id (cons p (get-or kin id nil))))
+
+  ;; True when an environment (env, with a NUL before it) holds name=value.
+  (def- entry-p ((env str) (name str) (value str)) -> bool
+    (let ((nul (sub env 0 1))) (fx>= (string-find env (cat nul name "=" value nul) 0) 0)))
+
+  ;; Sort the listed processes that started after we did (me) into kin and marked ones. All that a run starts inherits
+  ;; two marks: the environment entry, and the same number as limit of file locks, which Linux does not enforce. The
+  ;; limit can be read even for a program that we may execute but not read. Watchdogs of nested runs are left out.
+  (def- sort-procs ((proc str) (run str) (me Proc) (names (list str)) (kin Kin) (marked Procs) (nested bool))
+      -> (tuple Kin Procs bool) (!fs-ro !try)
+    (if (null names)
+      (vec kin marked nested)
+      (let* ((name (car names)) (p (if (fx< (byte name 0) 58) (proc-row proc name) nil)))
+        (if (or (null p) (proc-kernel p) (fx< (proc-start p) (proc-start me)) (fx= (proc-pid p) (proc-pid me)))
+          (sort-procs proc run me (cdr names) kin marked nested)
+          (let ((env (cat (sub (bytes-u32 0) 0 1) (slurp (cat proc "/" name "/environ")))))
+            (if (entry-p env (outer-variable) run)
+              (sort-procs proc run me (cdr names) kin marked (or nested (not (proc-dead p))))
+              (sort-procs proc run me (cdr names)
+                          (add-kin (add-kin (add-kin kin (proc-ppid p) p) (proc-group p) p) (proc-session p) p)
+                          (if (or (entry-p env (run-variable) run)
+                                  (fx>= (string-find (slurp (cat proc "/" name "/limits")) (cat " " run " ") 0) 0))
+                            (cons p marked)
+                            marked)
+                          nested)))))))
+
+  ;; Processes found (acc) from fresh ones and ids by following parents, groups and sessions. Visits each id and each
+  ;; process once. Groups and sessions of our processes are our own, because every child gets a new session.
+  (def- follow ((fresh Procs) (ids (list i64)) (kin Kin) (asked (map i64 bool)) (taken (map i64 bool)) (acc Procs))
+      -> Procs
+    (cond
+      ((not (null fresh))
+       (let* ((p (car fresh)) (pid (proc-pid p)))
+         (if (get-or taken pid nil)
+           (follow (cdr fresh) ids kin asked taken acc)
+           (follow (cdr fresh) (cons pid (cons (proc-group p) (cons (proc-session p) ids))) kin asked
+                   (put taken pid t) (if (proc-dead p) acc (cons p acc))))))
+      ((null ids) acc)
+      ((or (fx<= (car ids) 1) (get-or asked (car ids) nil)) (follow nil (cdr ids) kin asked taken acc))
+      (t (follow (get-or kin (car ids) nil) (cdr ids) kin (put asked (car ids) t) taken acc))))
+
+  ;; Processes of a run in one pass over proc, in linear time: the marked ones, the session of root, and all their
+  ;; descendants. Raises when the pass fails, so that an empty result means that there are none.
+  (def find-run ((proc str) (run str) (root (? Root))) -> Found (!fs-ro !try)
+    (let ((names (sys-readdir-result proc)))
+      (if (numberp names)
+        (error (cat "cannot list " proc ": errno " (str names)))
+        (let* ((me (or (proc-row proc "self") (error (cat "cannot read " proc "/self/stat"))))
+               (sorted (sort-procs proc run me names (map) nil nil))
+               (leader (if (null root) nil (proc-row proc (str (car root)))))
+               ;; When the pid of root belongs to a later process, its session is gone too.
+               (ids (if (or (null root) (and (not (null leader)) (not (fx= (proc-start leader) (cdr root)))))
+                      nil
+                      (list (car root)))))
+          (make-found (follow (at sorted 1) ids (at sorted 0) (map) (map) nil) (at sorted 2))))))
+
+  ;; Pids of the processes that still run.
+  (def- live-pids ((ps Procs) (acc (list str))) -> (list str) (!fs-ro !try)
+    (if (null ps) acc (live-pids (cdr ps) (if (alive-p (car ps)) (cons (str (proc-pid (car ps))) acc) acc))))
+
+  ;; Send a signal to processes. The shell reads the pids from its input, whose size no limit on arguments bounds.
+  (def- signal ((name str) (ps Procs)) -> bool (!fs-ro !exec !try)
+    (progn
+      (sh/exec-cmd (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
+                         "unset -f kill read; while read -r pid; do kill -s \"$0\" \"$pid\"; done 2>/dev/null" name)
+                   (string-join (live-pids ps (list "")) "\n"))
+      t))
+
+  ;; Items of ps that are not in frozen, and frozen with ps.
+  (def- unfrozen ((ps Procs) (frozen (map i64 i64)) (acc Procs)) -> Procs
+    (cond
+      ((null ps) acc)
+      ((fx= (get-or frozen (proc-pid (car ps)) -1) (proc-start (car ps))) (unfrozen (cdr ps) frozen acc))
+      (t (unfrozen (cdr ps) frozen (cons (car ps) acc)))))
+  (def- freeze ((ps Procs) (frozen (map i64 i64))) -> (map i64 i64)
+    (if (null ps) frozen (freeze (cdr ps) (put frozen (proc-pid (car ps)) (proc-start (car ps))))))
+
+  ;; End all processes of a run and wait for the watchdogs of nested runs, until two scans in a row (the first of which
+  ;; the caller waives with quiet 1) find neither. One scan can miss a process that starts another and ends. All are
+  ;; stopped before any is killed, because a stopped process cannot start another one. Raises when some are left after
+  ;; 400 scans, which take over 8 seconds.
+  (def- sweep ((run str) (root (? Root)) (frozen (map i64 i64)) (quiet i64) (tries i64)) -> bool (!fs-ro !exec !try)
+    (let* ((found (find-run "/proc" run root)) (ps (found-procs found)) (fresh (unfrozen ps frozen nil))
+           (idle (and (null ps) (not (found-nested found)))))
+      (cond
+        ((and idle (fx= quiet 1)) t)
+        ((fx= tries 0) (error (cat "cannot end these processes: " (string-join (live-pids ps nil) " "))))
+        ((not (null fresh))
+         (signal "STOP" fresh)
+         (sweep run root (freeze fresh frozen) 0 (fx- tries 1)))
+        (t
+         (if (not (null ps)) (signal "KILL" ps))
+         (sh/exec-cmd (list "sleep" "0.02") "")
+         (sweep run root frozen (if idle 1 0) (fx- tries 1))))))
+
+  ;; ---- Scratch directory ----
+
+  ;; Device and inode of the directory path below an open one (dir), or nil for anything else, also for a link.
+  (def- dir-id ((dir i64) (path str)) -> (? str) !fs-ro
+    (let ((st (fd-fstatat dir path 1)))
+      (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384)) (cat (str (at st 0)) " " (str (at st 1))) nil)))
+
+  ;; True while path itself, not a link, is the directory with this identity.
+  (def- same-dir-p ((path str) (id str)) -> bool !fs-ro
+    (let ((now (dir-id -100 path))) (and (not (null now)) (equal now id))))
+
+  ;; Remove all entries of an open directory. Goes through descriptors, so a link or a replaced path leads nowhere else.
+  (def- clear-dir ((dir i64)) -> bool (!fs !fs-ro)
+    (let ((names (fd-readdir dir))) (and (not (numberp names)) (clear-names dir names))))
+  (def- clear-names ((dir i64) (names (list str))) -> bool (!fs !fs-ro)
+    (or (null names)
+        (let ((sub-dir (if (null (dir-id dir (car names))) -1 (fd-openat dir (car names) 576 0))))
+          (and (if (fx< sub-dir 0)
+                 (fx= (fd-unlinkat dir (car names) 0) 0)
+                 (let ((ok (clear-dir sub-dir)))
+                   (fd-close sub-dir)
+                   (and ok (fx= (fd-unlinkat dir (car names) 512) 0))))
+               (clear-names dir (cdr names))))))
+
+  ;; ---- Watchdog ----
+
+  ;; Variable that names the run in the environment of its children, which their own children inherit.
+  (def- run-variable () -> str "ALIEN_GAMES_BENCH_RUN")
+
+  ;; Variable that names the outer run in the environment of a nested watchdog.
+  (def- outer-variable () -> str "ALIEN_GAMES_BENCH_OUTER")
+
+  ;; Shell command that sets the soft limit of file locks, which bash calls -x and dash -w.
+  (def- limit-source ((value str)) -> str
+    (cat "{ ulimit -S -x " value " || ulimit -S -w " value "; } 2>/dev/null"))
+
+  ;; Child that the runner named last, once our input ends.
+  (def- last-root ((root (? Root))) -> (? Root) !io
+    (let ((line (read-line)))
+      (if (null line) root (let ((w (words line 0 nil))) (last-root (cons (int (car w)) (int (nth 1 w))))))))
+
+  ;; Run the watchdog and return its exit status when args are those that guarded gives it, else nil. It makes the
+  ;; scratch directory, prints its identity, and waits for the end of its input, which comes when the runner closes the
+  ;; pipe or dies from any signal. Then it ends the children and removes the directory. The open descriptor keeps the
+  ;; inode, so nothing that replaces the directory can have its identity. A replacement is left alone.
+  (def watchdog-main ((args (list str))) -> (? i64) (!io !fs !fs-ro !exec !try)
+    (if (not (and (fx= (len args) 3) (equal (car args) "--watchdog")))
+      nil
+      (let* ((run (nth 1 args)) (scratch (nth 2 args))
+             (dir (if (fx= (fd-mkdirat -100 scratch 448) 0) (fd-open scratch 576 0) -1))
+             (id (if (fx< dir 0) nil (dir-id dir "."))))
+        (if (null id)
+          1
+          (let* ((_ready (write-stdout (cat id "\n")))
+                 (root (last-root nil))
+                 (ended (rio/try-result (lambda () -> bool (sweep run root (map) 0 400))))
+                 (removed (and (same-dir-p scratch id) (clear-dir dir) (same-dir-p scratch id)
+                               (fx= (fd-unlinkat -100 scratch 512) 0))))
+            (match ended
+              ((res/Ok _) (if removed 0 2))
+              ((res/Err e) (progn (write-stderr (cat e "\n")) (if removed 3 4)))))))))
+
+  ;; ---- Children ----
+
+  ;; Where children run: checkout, timeout and setsid programs, random number that marks this run, scratch directory
+  ;; with its identity, and watchdog.
+  (struct Host (root str) (timeout str) (setsid str) (run str) (scratch str) (id str) (dog i64))
+
+  ;; Number with the digits of bytes in base 256 after acc.
+  (def- number-of ((bytes str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len bytes)) acc (number-of bytes (fx+ i 1) (fx+ (fx* acc 256) (byte bytes i)))))
+
+  ;; Path of a required program.
+  (def- tool ((name str) (package str)) -> str (!fs-ro !exec)
+    (or (sh/sys-which name) (error (cat name " not found (install " package ")"))))
+
+  ;; Error text for the exit status of the watchdog, or nil.
+  (def- dog-error ((status i64) (scratch str)) -> (? str)
+    (cond
+      ((fx= status 0) nil)
+      ((fx= status 3) "the watchdog cannot end all processes")
+      ((or (fx= status 2) (fx= status 4)) (cat "cannot remove the scratch directory " scratch))
+      (t (cat "the watchdog failed with status " (str status)))))
+
+  ;; Give work a host for the checkout root, under a watchdog, and return its result or raise its error. scratch is the
+  ;; absolute path of a new directory for the files of the run. However the run ends, even by SIGKILL, no child outlives
+  ;; it and the directory is removed. The watchdog is this program with other arguments, in its own session, so a signal
+  ;; to our process group spares it. It has neither mark of an outer run, whose watchdog waits for it instead. It sleeps
+  ;; in read(2) while the benchmarks run.
+  (def (guarded a !e) ((root str) (scratch str) (work (fn (Host) a !e))) -> a (!fs-ro !exec !try !e)
+    (let* ((timeout (tool "timeout" "coreutils")) (setsid (tool "setsid" "util-linux"))
+           (run (str (number-of (sys-random-bytes 7) 0 1)))
+           (me (or (sys-readlink "/proc/self") (error "/proc is not mounted")))
+           (dog (proc-spawn (list "/usr/bin/env" "-i" "-C" "/"
+                                  (cat (outer-variable) "=" (sh/getenv-or (run-variable) "")) setsid "/bin/sh" "-c"
+                                  (cat "trap '' HUP INT TERM PIPE; umask 077\n" (limit-source "0")
+                                       "\nexec \"$0\" \"$@\"")
+                                  (cat "/proc/" me "/exe") "--watchdog" run scratch)))
+           (id (proc-read-line dog)))
+      (if (null id)
+        (error (if (fx= (proc-wait dog) 1) "cannot create a scratch directory in TMPDIR" "cannot start the watchdog"))
+        (let* ((h (make-host root timeout setsid run scratch id dog))
+               (result (rio/try-result (lambda () -> a (work h))))
+               (left (dog-error (proc-wait dog) scratch)))
+          (match result
+            ((res/Err e) (error (if (null left) e (cat e "\n" left))))
+            ((res/Ok v) (progn (must left) v)))))))
+
+  ;; Arguments of env that apply changes: options that unset, then assignments.
+  (def- env-args ((env EnvPairs) (unsets (list str)) (sets (list str))) -> (list str)
+    (if (null env)
+      (append unsets (cons "--" (reverse sets)))
+      (let* ((e (car env)) (v (cdr e)))
+        (if (null v)
+          (env-args (cdr env) (cons "-u" (cons (car e) unsets)) sets)
+          (env-args (cdr env) unsets (cons (cat (car e) "=" v) sets))))))
+
+  ;; Shell program that sets the soft RLIMIT_LOCKS marker $1 and exports ALIEN_GAMES_BENCH_RUN after setsid, prints its
+  ;; pid, waits for a line, and becomes the command after $1 with its output in files in the directory $0. Fails closed
+  ;; before launching the command if the soft RLIMIT_LOCKS marker cannot be set.
+  (def- child-source () -> str
+    (cat "unset -f echo read ulimit\n"
+         "if ! " (limit-source "\"$1\"") "; then echo \"err:cannot set soft RLIMIT_LOCKS marker to $1\"; exit 125; fi\n"
+         "export " (run-variable) "=\"$1\"\n"
+         "echo \"$$\"; read -r _ || exit 125\nshift\n"
+         "exec \"$@\" </dev/null >\"$0/out.log\" 2>\"$0/err.log\""))
+
+  ;; Command vector passed to proc-spawn for a child. ALIEN_GAMES_BENCH_RUN is omitted here so it is exported only
+  ;; inside child-source after setsid has established the child's new session.
+  (def child-command ((root str) (setsid str) (timeout str) (scratch str) (run str) (secs i64) (env EnvPairs)
+                      (argv (list str))) -> (list str)
+    (let (((base EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)
+                                 (cons "SHELLOPTS" nil) (cons "BASHOPTS" nil))))
+      (append (list "/usr/bin/env" "-C" root)
+              (append (env-args (append base env) nil nil)
+                      (append (list setsid "/bin/sh" "-c" (child-source) scratch run timeout "-k" "1" "--" (str secs))
+                              argv)))))
+
+  ;; Start argv in the checkout under a time limit, in its own session, and return its handle and identity. It waits for
+  ;; a line on its input until the watchdog knows it.
+  (def- start-child ((h Host) (secs i64) (env EnvPairs) (argv (list str))) -> (pair i64 Root) (!fs-ro !exec !try)
+    (let* ((child (proc-spawn
+                    (child-command (host-root h) (host-setsid h) (host-timeout h) (host-scratch h) (host-run h) secs
+                                   env argv)))
+           (pid (proc-read-line child)))
+      (if (and (not (null pid)) (string-eq-at pid 0 "err:"))
+        (error (cat "cannot start a child (exit " (str (proc-wait child)) "): " (sub pid 4 (len pid))))
+        (let ((p (if (null pid) nil (proc-row "/proc" pid))))
+          (if (null p)
+            (error (cat "cannot start a child: exit " (str (proc-wait child))))
+            (progn
+              (proc-write (host-dog h) (cat (str (proc-pid p)) " " (str (proc-start p)) "\n"))
+              (cons child (cons (proc-pid p) (proc-start p)))))))))
+
+  ;; Raise when the scratch directory was replaced, before anything is written to or read from the replacement.
+  (def- check-scratch ((h Host)) -> bool !fs-ro
+    (or (same-dir-p (host-scratch h) (host-id h)) (error (cat "scratch directory was replaced: " (host-scratch h)))))
+
+  ;; What the last child wrote to one of its two files.
+  (def- child-text ((h Host) (name str)) -> str (!fs-ro !try)
+    (let ((path (sh/path-join (host-scratch h) name)))
+      (if (plain-file-p path) (read-file path) (error (cat "missing or not a regular file: " path)))))
+
+  ;; Run argv in the checkout for at most secs seconds and return its time in ms and stdout, or raise with its exit
+  ;; status and output. The time starts when the shell that sets up the child is ready. timeout signals the whole
+  ;; process group at the limit, so the compiler below a wrapper script ends too, and kills it a second later. The run
+  ;; waits only for the child itself: output goes to files, so no descendant can hold a pipe open, and those that are
+  ;; left are ended before the files are read. One scan is enough here, because the
+  ;; watchdog scans again at the end. A signal to our group, as Ctrl-C sends, does not reach the child, but then the
+  ;; watchdog of guarded ends it.
+  (def timed ((h Host) (secs i64) (env EnvPairs) (argv (list str))) -> (pair f64 str) (!io !fs-ro !exec !try)
+    (let* ((_mine (check-scratch h))
+           (child (start-child h secs env argv))
+           (start (sys-time-ns))
+           (_go (proc-write (car child) "\n"))
+           (rc (proc-wait (car child)))
+           (ms (f64/ (f64 (- (sys-time-ns) start)) 1000000.0))
+           (_ended (sweep (host-run h) (cdr child) (map) 1 400))
+           (_still-mine (check-scratch h))
+           (out (child-text h "out.log"))
+           (err (child-text h "err.log")))
+      (cond
+        ((fx= rc 0) (progn (if (not (equal err "")) (write-stderr (cat (trimmed err) "\n"))) (cons ms out)))
+        ((or (fx= rc 124) (and (fx= rc 137) (not (f64< ms (f64* (f64 secs) 1000.0)))))
+         (error (cat "timed out after " (str secs) " s: " (string-join argv " "))))
+        (t (error (cat "exit " (str rc) " from " (string-join argv " ") "\n" (trimmed (cat out err))))))))
+
+  ;; Run argv like timed and return only its stdout.
+  (def checked ((h Host) (secs i64) (env EnvPairs) (argv (list str))) -> str (!io !fs-ro !exec !try)
+    (cdr (timed h secs env argv)))
+
+  ;; Run argv and decode the JSON document it prints.
+  (def json-from ((h Host) (env EnvPairs) (argv (list str))) -> js/Json (!io !fs-ro !exec !try)
+    (match (js/decode (checked h 900 env argv))
+      ((res/Ok v) v)
+      ((res/Err e) (error (cat "malformed JSON from " (string-join argv " ") ": " e)))))
+
+  ;; ---- Files ----
+
+  ;; True for a regular file. A symbolic link to one does not count, nor does a path out of reach.
+  (def- plain-file-p ((path str)) -> bool (!fs-ro !try)
+    (not (null (quietly (lambda () -> (? str) (if (and (sh/file-p path) (not (sh/symlink-p path))) path nil))))))
+
+  ;; Raise unless every path under root is a regular file. Reading a device or FIFO may never end, so this runs after
+  ;; each build, before the first program that reads its output.
+  (def regular-files ((root str) (paths (list str))) -> bool (!fs-ro !try)
+    (cond
+      ((null paths) t)
+      ((plain-file-p (sh/path-join root (car paths))) (regular-files root (cdr paths)))
+      (t (error (cat "missing or not a regular file: " (car paths))))))
+
+  ;; Raise unless a report path is free or holds a regular file.
+  (def writable-target ((path str)) -> bool (!fs-ro !try)
+    (if (or (plain-file-p path) (null (sys-lstat path))) t (error (cat "not a regular file: " path))))
+
+  ;; ---- Checked stdio and RLIMIT_FSIZE guard ----
+
+  ;; First index in [i, end) that is neither space nor tab.
+  (def- skip-hspace ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9))))
+      (skip-hspace s (fx+ i 1) end)
+      i))
+
+  ;; First index in [i, end) that is space or tab, or end.
+  (def- token-end ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (let ((c (byte s i))) (and (not (fx= c 32)) (not (fx= c 9)))))
+      (token-end s (fx+ i 1) end)
+      i))
+
+  ;; True when every byte in [i, end) is an ASCII decimal digit.
+  (def- digits-loop ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end)
+      t
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 57)) (digits-loop s (fx+ i 1) end) nil))))
+
+  ;; True when [i, end) is non-empty and consists only of ASCII decimal digits.
+  (def- all-digits-p ((s str) (i i64) (end i64)) -> bool (and (fx< i end) (digits-loop s i end)))
+
+  ;; Index of the first non-'0' digit in non-empty [i, end), keeping the last digit when all are '0'.
+  (def- trim-zeros ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< (fx+ i 1) end) (fx= (byte s i) 48)) (trim-zeros s (fx+ i 1) end) i))
+
+  ;; Lexicographic <= for equal-length digit slices a[ai..ai+n) and b[bi..bi+n).
+  (def- digits-le-loop ((a str) (ai i64) (b str) (bi i64) (n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let ((ca (byte a ai)) (cb (byte b bi)))
+        (cond
+          ((fx< ca cb) t)
+          ((fx> ca cb) nil)
+          (t (digits-le-loop a (fx+ ai 1) b (fx+ bi 1) (fx- n 1)))))))
+
+  ;; True when non-empty unsigned decimal slices a[a0..a1) <= b[b0..b1).
+  (def- dec-le-p ((a str) (a0 i64) (a1 i64) (b str) (b0 i64) (b1 i64)) -> bool
+    (let* ((ai (trim-zeros a a0 a1))
+           (bi (trim-zeros b b0 b1))
+           (la (fx- a1 ai))
+           (lb (fx- b1 bi)))
+      (cond
+        ((fx< la lb) t)
+        ((fx> la lb) nil)
+        (t (digits-le-loop a ai b bi la)))))
+
+  ;; True when [i, end) is a finite Linux 64-bit unsigned rlim_t in [0, 18446744073709551614] (UINT64_MAX - 1).
+  (def- valid-rlim-p ((s str) (i i64) (end i64)) -> bool
+    (and (all-digits-p s i end) (dec-le-p s i end "18446744073709551614" 0 20)))
+
+  ;; Convert a validated non-empty ASCII decimal slice [i, end) to int.
+  (def- dec-to-int ((s str) (i i64) (end i64) (acc int)) -> int
+    (if (fx>= i end) acc (dec-to-int s (fx+ i 1) end (+ (* acc 10) (fx- (byte s i) 48)))))
+
+  ;; Parse unsigned decimal digits in [i, end) with accumulator acc in [0, INT64_MAX], or nil.
+  (def- parse-dec-loop ((s str) (i i64) (end i64) (acc int)) -> (? int)
+    (cond
+      ((fx>= i end) acc)
+      ((> acc 922337203685477580) nil)
+      (t
+       (let ((c (byte s i)))
+         (if (or (fx< c 48) (fx> c 57))
+           nil
+           (let ((next (+ (* acc 10) (fx- c 48))))
+             (if (> next 9223372036854775807) nil (parse-dec-loop s (fx+ i 1) end next))))))))
+
+  ;; Parse a non-empty unsigned decimal integer in [0, INT64_MAX], or nil on invalid chars or overflow.
+  (def- parse-dec-i64 ((s str) (i i64) (end i64)) -> (? int)
+    (if (fx< i end) (parse-dec-loop s i end 0) nil))
+
+  ;; Parse unsigned octal digits in [i, end) with accumulator acc in [0, UINT32_MAX] (037777777777), checking overflow
+  ;; before shifting left by 3 bits (536870911 * 8 + 7 = 4294967295 = 0xFFFFFFFF).
+  (def- parse-oct-u32-loop ((s str) (i i64) (end i64) (acc int)) -> (? int)
+    (cond
+      ((fx>= i end) acc)
+      ((> acc 536870911) nil)
+      (t
+       (let ((c (byte s i)))
+         (if (or (fx< c 48) (fx> c 55))
+           nil
+           (parse-oct-u32-loop s (fx+ i 1) end (+ (* acc 8) (fx- c 48))))))))
+
+  ;; Parse a non-empty unsigned octal integer in [0, UINT32_MAX] (037777777777), or nil on invalid chars or overflow.
+  (def- parse-oct-u32 ((s str) (i i64) (end i64)) -> (? int)
+    (if (fx< i end) (parse-oct-u32-loop s i end 0) nil))
+
+  ;; Parse the fields after column-0 "Max file size" up to the terminating newline at nl:
+  ;; <hspace> <soft: "unlimited"|dec<=UINT64_MAX-1> <hspace> <hard: "unlimited"|dec<=UINT64_MAX-1>
+  ;; <hspace> "bytes" [<hspace>], enforcing soft <= hard.
+  (def- parse-fsize-line ((text str) (after i64) (nl i64)) -> (res/Result int str)
+    (let* ((s-start (skip-hspace text after nl))
+           (s-end (token-end text s-start nl))
+           (h-start (skip-hspace text s-end nl))
+           (h-end (token-end text h-start nl))
+           (u-start (skip-hspace text h-end nl))
+           (u-end (token-end text u-start nl))
+           (tail (skip-hspace text u-end nl))
+           (soft-unlim (equal (sub text s-start s-end) "unlimited"))
+           (hard-unlim (equal (sub text h-start h-end) "unlimited")))
+      (cond
+        ((or (fx= s-start after) (fx>= s-start s-end))
+         (res/Err "malformed Max file size in /proc/self/limits"))
+        ((fx>= h-start h-end)
+         (res/Err "missing hard limit in Max file size in /proc/self/limits"))
+        ((not (or hard-unlim (valid-rlim-p text h-start h-end)))
+         (res/Err (cat "invalid hard limit in Max file size in /proc/self/limits: " (sub text h-start h-end))))
+        ((or (not (equal (sub text u-start u-end) "bytes")) (not (fx= tail nl)))
+         (res/Err "invalid units or trailing data in Max file size in /proc/self/limits"))
+        (soft-unlim
+         (if hard-unlim
+           (res/Ok -1)
+           (res/Err "soft limit unlimited exceeds finite hard limit in Max file size in /proc/self/limits")))
+        ((not (valid-rlim-p text s-start s-end))
+         (res/Err (cat "invalid Max file size in /proc/self/limits: " (sub text s-start s-end))))
+        ((and (not hard-unlim) (not (dec-le-p text s-start s-end text h-start h-end)))
+         (res/Err (cat "soft limit exceeds hard limit in Max file size in /proc/self/limits: "
+                       (sub text s-start s-end) " > " (sub text h-start h-end))))
+        (t (res/Ok (dec-to-int text s-start s-end 0))))))
+
+  ;; Scan every line of /proc/self/limits from pos, requiring a unique, complete '\n'-terminated column-0
+  ;; "Max file size" row and rejecting any indented "Max file size" row.
+  (def- scan-fsize-limit ((text str) (pos i64) (found (? int))) -> (res/Result int str)
+    (if (fx>= pos (len text))
+      (if (null found)
+        (res/Err "missing Max file size in /proc/self/limits")
+        (res/Ok found))
+      (let* ((nl (string-find text "\n" pos))
+             (line-end (if (fx< nl 0) (len text) nl))
+             (first (skip-hspace text pos line-end)))
+        (cond
+          ((string-eq-at text pos "Max file size")
+           (cond
+             ((fx< nl 0) (res/Err "unterminated Max file size line in /proc/self/limits"))
+             ((not (null found)) (res/Err "duplicate Max file size in /proc/self/limits"))
+             (t
+              (match (parse-fsize-line text (fx+ pos 13) nl)
+                ((res/Err e) (res/Err e))
+                ((res/Ok v) (scan-fsize-limit text (fx+ nl 1) v))))))
+          ((and (fx> first pos) (string-eq-at text first "Max file size"))
+           (res/Err "indented Max file size in /proc/self/limits"))
+          ((fx< nl 0)
+           (if (null found)
+             (res/Err "missing Max file size in /proc/self/limits")
+             (res/Ok found)))
+          (t (scan-fsize-limit text (fx+ nl 1) found))))))
+
+  ;; Parse soft RLIMIT_FSIZE in bytes from /proc/self/limits text: -1 for unlimited, [0, UINT64_MAX - 1] when finite,
+  ;; or Err when missing, duplicated, indented, unterminated, malformed, > UINT64_MAX - 1 or soft > hard.
+  (def parse-fsize-limit ((text str)) -> (res/Result int str) (scan-fsize-limit text 0 nil))
+
+  ;; Scan every line of /proc/self/fdinfo/<fd> from pos, requiring unique, complete '\n'-terminated column-0
+  ;; "pos:\t<dec>\n" and "flags:\t<oct>\n" lines and rejecting any malformed line starting with "pos:" or "flags:".
+  (def- scan-fdinfo ((text str) (pos i64) (got-pos (? int)) (got-flags (? int))) -> (res/Result (pair int int) str)
+    (if (fx>= pos (len text))
+      (cond
+        ((null got-pos) (res/Err "missing pos: in /proc/self/fdinfo"))
+        ((null got-flags) (res/Err "missing flags: in /proc/self/fdinfo"))
+        (t (res/Ok (cons got-pos got-flags))))
+      (let ((nl (string-find text "\n" pos)))
+        (cond
+          ((string-eq-at text pos "pos:")
+           (cond
+             ((fx< nl 0) (res/Err "unterminated pos: line in /proc/self/fdinfo"))
+             ((not (null got-pos)) (res/Err "duplicate pos: in /proc/self/fdinfo"))
+             ((not (string-eq-at text pos "pos:\t")) (res/Err "malformed pos: in /proc/self/fdinfo"))
+             (t
+              (let ((v (parse-dec-i64 text (fx+ pos 5) nl)))
+                (if (null v)
+                  (res/Err "invalid pos: in /proc/self/fdinfo")
+                  (scan-fdinfo text (fx+ nl 1) v got-flags))))))
+          ((string-eq-at text pos "flags:")
+           (cond
+             ((fx< nl 0) (res/Err "unterminated flags: line in /proc/self/fdinfo"))
+             ((not (null got-flags)) (res/Err "duplicate flags: in /proc/self/fdinfo"))
+             ((not (string-eq-at text pos "flags:\t")) (res/Err "malformed flags: in /proc/self/fdinfo"))
+             (t
+              (let ((v (parse-oct-u32 text (fx+ pos 7) nl)))
+                (if (null v)
+                  (res/Err "invalid flags: in /proc/self/fdinfo")
+                  (scan-fdinfo text (fx+ nl 1) got-pos v))))))
+          ((fx< nl 0)
+           (cond
+             ((null got-pos) (res/Err "missing pos: in /proc/self/fdinfo"))
+             ((null got-flags) (res/Err "missing flags: in /proc/self/fdinfo"))
+             (t (res/Ok (cons got-pos got-flags)))))
+          (t (scan-fdinfo text (fx+ nl 1) got-pos got-flags))))))
+
+  ;; Parse unique, complete '\n'-terminated column-0 pos: (decimal, <= INT64_MAX) and flags: (octal, <= UINT32_MAX)
+  ;; lines from /proc/self/fdinfo.
+  (def parse-fdinfo ((text str)) -> (res/Result (pair int int) str) (scan-fdinfo text 0 nil nil))
+
+  ;; Linux compares RLIMIT_FSIZE as a signed loff_t, so a finite soft limit > INT64_MAX refuses all writes.
+  (def- effective-fsize ((lim int)) -> int
+    (if (> lim 9223372036854775807) 0 lim))
+
+  ;; Check whether writing n bytes to an already-fstat'd regular file fd fits under soft RLIMIT_FSIZE.
+  (def- check-reg-fsize ((fd i64) (fsize int) (n i64)) -> (res/Result bool str) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+      ((res/Err e) (res/Err (cat "cannot read /proc/self/limits: " e)))
+      ((res/Ok lim-text)
+       (match (parse-fsize-limit lim-text)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lim)
+          (let ((eff (effective-fsize lim)))
+            (if (< eff 0)
+              (res/Ok t)
+              (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+                ((res/Err e) (res/Err (cat "cannot read /proc/self/fdinfo/" (str fd) ": " e)))
+                ((res/Ok info-text)
+                 (match (parse-fdinfo info-text)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok info)
+                    (let* ((pos (car info))
+                           (flags (cdr info))
+                           (append-p (not (= (mod (/ flags 1024) 2) 0)))
+                           (base (if append-p fsize pos))
+                           (end (+ base n)))
+                      (if (> end eff)
+                        (res/Err (cat "write of " (str n) " bytes to fd " (str fd) " exceeds RLIMIT_FSIZE ("
+                                      (str end) " > " (str eff) ")"))
+                        (res/Ok t))))))))))))))
+
+  ;; Check whether writing n bytes to a new regular file fits under soft RLIMIT_FSIZE (avoiding fatal SIGXFSZ).
+  (def check-fsize-new ((n i64)) -> (res/Result bool str) (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+      ((res/Err e) (res/Err (cat "cannot read /proc/self/limits: " e)))
+      ((res/Ok lim-text)
+       (match (parse-fsize-limit lim-text)
+         ((res/Err e) (res/Err e))
+         ((res/Ok lim)
+          (let ((eff (effective-fsize lim)))
+            (if (and (>= eff 0) (> n eff))
+              (res/Err (cat "write of " (str n) " bytes exceeds RLIMIT_FSIZE (" (str n) " > " (str eff) ")"))
+              (res/Ok t))))))))
+
+  ;; Write all bytes of s to fd (1 for stdout, 2 for stderr), failing closed on bad fd, RLIMIT_FSIZE overflow on
+  ;; regular files (avoiding fatal SIGXFSZ), ENOSPC (/dev/full) and EPIPE.
+  (def- write-stdio ((fd i64) (s str)) -> (res/Result bool str) (!io !fs-ro !try)
+    (let ((n (len s)))
+      (if (fx<= n 0)
+        (res/Ok t)
+        (let ((st (fd-fstat fd)))
+          (if (not (and (vecp st) (fx>= (len st) 5)))
+            (res/Err (cat "cannot stat fd " (str fd) ": errno " (str st)))
+            (let* ((mode (at st 3))
+                   (fsize (at st 4))
+                   (is-reg (fx= (fxand mode 61440) 32768))
+                   (guard (if is-reg
+                            (if (or (not (numberp fsize)) (< fsize 0))
+                              (res/Err (cat "invalid size on fd " (str fd)))
+                              (check-reg-fsize fd fsize n))
+                            (res/Ok t))))
+              (match guard
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (rio/try-result
+                          (lambda () -> i64
+                            (if (fx= fd 1)
+                              (sys-fd-write-bytes 1 s 0 n)
+                              (sys-fd-write-bytes 2 s 0 n))))
+                   ((res/Err e) (res/Err (cat "cannot write to fd " (str fd) ": " e)))
+                   ((res/Ok w)
+                    (if (fx= w n)
+                      (res/Ok t)
+                      (res/Err (cat "short write to fd " (str fd) ": " (str w) " of " (str n) " bytes")))))))))))))
+
+  ;; Write s to stdout (fd 1) with full error and RLIMIT_FSIZE checking.
+  (def write-stdout ((s str)) -> (res/Result bool str) (!io !fs-ro !try) (write-stdio 1 s))
+
+  ;; Write s to stderr (fd 2) with full error and RLIMIT_FSIZE checking.
+  (def write-stderr ((s str)) -> (res/Result bool str) (!io !fs-ro !try) (write-stdio 2 s))
+
+  ;; Replace one report through a temporary file and rename.
+  (def publish ((path str) (doc js/Json)) -> bool (!fs !fs-ro !exec !try)
+    (let ((text (cat (js/pretty doc) "\n")))
+      (need (check-fsize-new (len text)))
+      (if (sh/write-atomic path text 420) t (error (cat "cannot write " path)))))
+
+  ;; Current UTC time in the form of JavaScript's Date.toISOString, to the second.
+  (def utc-now () -> str !io
+    (let ((now (need (dt/epoch-secs-to-datetime (sys-wall-seconds) 0))))
+      (cat (sub (need (dt/datetime-format now)) 0 19) ".000Z"))))

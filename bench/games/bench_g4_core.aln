@@ -1,0 +1,271 @@
+;;; bench/games/bench_g4_core.aln -- Command line, checks, statistics and report layout of the G4 benchmark.
+;;; Pure (--caps none). bench_g4.aln measures, bench_g4.mjs returns raw live-edit durations, and this module turns them
+;;; into the alien_games_g4_v1 record. Ranks and rounding are those of the JavaScript program it replaced.
+
+(module bench_g4_core
+  (export Mode Help Bench parse-args usage submitted opt-levels compile-args game-wasm livec-wasm tmpdir-error
+          Observation parse-observation compile-json live-json report-json)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+  (import macros :as m)
+  (import result :as res)
+
+  ;; Durations in ms.
+  (type Times (list f64))
+
+  ;; ---- Command line ----
+
+  ;; What to do: print help, or run the benchmark and, if write, replace results_g4.json.
+  (data Mode (Help) (Bench (write bool)))
+
+  ;; Usage line.
+  (def usage () -> str "usage: bench_g4.aln [--no-write | --help]")
+
+  ;; Parse the arguments after the program name. Anything but one known option is an error.
+  (def parse-args ((args (list str))) -> (res/Result Mode str)
+    (cond
+      ((null args) (res/Ok (Bench t)))
+      ((not (or (equal (car args) "--no-write") (equal (car args) "--help")))
+       (res/Err (cat "unexpected argument: " (car args))))
+      ((not (null (cdr args))) (res/Err (cat "unexpected argument: " (nth 1 args))))
+      ((equal (car args) "--help") (res/Ok (Help)))
+      (t (res/Ok (Bench nil)))))
+
+  ;; Why a TMPDIR value or a path below it cannot be used, or nil. The compiler refuses such an output path.
+  (def tmpdir-error ((value str)) -> (? str)
+    (if (fx>= (string-find value "\n" 0) 0) "the path of TMPDIR contains a line break" nil))
+
+  ;; ---- Workload ----
+
+  ;; Live edits per run.
+  (def submitted () -> i64 100)
+
+  ;; Optimization levels of G4A.
+  (def opt-levels () -> (list str) (list "-O1" "-O2"))
+
+  ;; Game that G4A compiles.
+  (def- game-entry () -> str "examples/games/saucer_breaker/saucer_breaker_wasm.aln")
+
+  ;; Game and live compiler that G4B runs, as paths under the checkout.
+  (def game-wasm () -> str "build/games/saucer_breaker.wasm")
+  (def livec-wasm () -> str "build/games/alien_games_livec.wasm")
+
+  ;; Command that compiles the game of the checkout at root into out.
+  (def compile-args ((root str) (opt str) (out str)) -> (list str)
+    (list (cat root "/build/alien") "--target" "wasm32-web" opt "--lib" "--strict-types" "--wasm-compact"
+          "--wasm-strip" "--wasm-no-eh" "--wasm-min-pages" "16" "--wasm-max-pages" "512" "--lib-dir" "lib" "--file"
+          (cat root "/" (game-entry)) "--out-obj" out))
+
+  ;; ---- Raw live edits ----
+
+  ;; Checked output of bench_g4.mjs g4b: durations of the applied edits and of all successful compilations, and the raw
+  ;; and gzip-9 bytes of the live compiler.
+  (struct Observation (runtime str) (submitted i64) (applied Times) (compiled Times) (raw f64) (gzip f64))
+
+  ;; Members of that output.
+  (def- observation-keys () -> (list str)
+    (list "runtime" "submitted" "applied_durations" "compile_only" "never_applied" "livec_wasm_bytes"
+          "livec_wasm_gzip9_bytes"))
+
+  ;; First key of an object that is not expected, or nil.
+  (def- unknown-key ((ms (list (pair str js/Json))) (known (list str))) -> (? str)
+    (cond
+      ((null ms) nil)
+      ((member-p (car (car ms)) known) (unknown-key (cdr ms) known))
+      (t (car (car ms)))))
+
+  ;; True when x is one of xs.
+  (def- member-p ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member-p x (cdr xs)))))
+
+  ;; Error naming the member that broke a rule.
+  (def- (bad a) ((key str) (v (? js/Json))) -> (res/Result a str) (res/Err (cat "G4B invalid " key ": " (js/show v))))
+
+  ;; Number in a value, or nil when it is absent, of another type or not finite.
+  (def- number ((v (? js/Json))) -> (? f64)
+    (if (null v) nil (match v ((js/JNum x) (if (js/finite-p x) x nil)) (_ nil))))
+
+  ;; Whole number from lo up to the largest count.
+  (def- whole ((o js/Json) (key str) (lo f64)) -> (res/Result f64 str)
+    (let* ((v (js/field o key)) (x (number v)))
+      (if (and (not (null x)) (js/whole-p x) (js/le lo x) (js/le x (ck/max-count))) (res/Ok x) (bad key v))))
+
+  ;; Durations from 0 to limit ms (any finite number if nil), or an error that names the first bad item.
+  (def- times-from ((key str) (items (list js/Json)) (limit (? f64)) (i i64) (acc Times)) -> (res/Result Times str)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (let ((x (number (car items))))
+        (if (or (null x) (f64< x 0.0) (and (not (null limit)) (f64> x limit)))
+          (bad (cat key "[" (str i) "]") (car items))
+          (times-from key (cdr items) limit (fx+ i 1) (cons x acc))))))
+
+  ;; Array of durations.
+  (def- times ((o js/Json) (key str) (limit (? f64))) -> (res/Result Times str)
+    (let ((v (js/field o key)))
+      (if (null v)
+        (bad key v)
+        (match v ((js/JArr items) (times-from key items limit 0 nil)) (_ (bad key v))))))
+
+  ;; "Node v" and a version, as process.version prints it.
+  (def- runtime-of ((o js/Json)) -> (res/Result str str)
+    (let ((v (js/field o "runtime")))
+      (if (null v)
+        (bad "runtime" v)
+        (match v
+          ((js/JStr s)
+           (if (and (fx> (len s) 6) (string-eq-at s 0 "Node v") (fx>= (byte s 6) 48) (fx<= (byte s 6) 57))
+             (res/Ok s)
+             (bad "runtime" v)))
+          (_ (bad "runtime" v))))))
+
+  ;; Check that every edit is counted once and that each applied one was compiled.
+  (def- counted ((o Observation) (never f64)) -> (res/Result Observation str)
+    (let ((applied (len (observation-applied o))) (compiled (len (observation-compiled o)))
+          (all (observation-submitted o)))
+      (cond
+        ((not (f64= (f64+ (f64 applied) never) (f64 all)))
+         (res/Err (cat "G4B counts differ: " (str applied) " applied and " (js/num-text never) " never applied of "
+                       (str all))))
+        ((or (fx< compiled applied) (fx> compiled all))
+         (res/Err (cat "G4B counts differ: " (str compiled) " compiled, " (str applied) " applied of " (str all))))
+        (t (res/Ok o)))))
+
+  ;; Check a decoded object that has only known members.
+  (def- observation-of ((want i64) (o js/Json)) -> (res/Result Observation str)
+    (m/let-result (res/Ok res/Err)
+      ((runtime (runtime-of o))
+       (all (whole o "submitted" 1.0))
+       (applied (times o "applied_durations" (ck/window-ms)))
+       (compiled (times o "compile_only" nil))
+       (never (whole o "never_applied" 0.0))
+       (raw (whole o "livec_wasm_bytes" 1.0))
+       (gz (whole o "livec_wasm_gzip9_bytes" 1.0)))
+      (if (f64= all (f64 want))
+        (counted (make-observation runtime want applied compiled raw gz) never)
+        (bad "submitted" (js/field o "submitted")))))
+
+  ;; Decode and check what bench_g4.mjs printed for want edits.
+  (def parse-observation ((want i64) (text str)) -> (res/Result Observation str)
+    (match (js/decode text)
+      ((res/Err e) (res/Err (cat "G4B malformed JSON: " e)))
+      ((res/Ok v)
+       (match v
+         ((js/JObj ms)
+          (let ((extra (unknown-key ms (observation-keys))))
+            (if (null extra) (observation-of want v) (res/Err (cat "G4B unknown member: " extra)))))
+         (_ (res/Err "G4B output is not an object"))))))
+
+  ;; ---- Order statistics ----
+
+  ;; Insert x into an ascending list.
+  (def- insert ((x f64) (sorted Times)) -> Times
+    (if (or (null sorted) (js/le x (car sorted))) (cons x sorted) (cons (car sorted) (insert x (cdr sorted)))))
+
+  ;; The first n items of xs in ascending order, and the rest.
+  (def- sort-first ((xs Times) (n i64) (sorted Times)) -> (pair Times Times)
+    (if (or (fx= n 0) (null xs)) (cons sorted xs) (sort-first (cdr xs) (fx- n 1) (insert (car xs) sorted))))
+
+  ;; Middle item of every 5 items.
+  (def- medians ((xs Times) (acc Times)) -> Times
+    (if (null xs) acc
+      (let* ((p (sort-first xs 5 nil)) (group (car p)))
+        (medians (cdr p) (cons (nth (fx/ (len group) 2) group) acc)))))
+
+  ;; Items below a pivot with their count, the count of items equal to it, and the items above it.
+  (struct Split (below Times) (n-below i64) (n-same i64) (above Times))
+
+  ;; Split xs around pivot.
+  (def- split ((xs Times) (pivot f64) (below Times) (n-below i64) (n-same i64) (above Times)) -> Split
+    (if (null xs)
+      (make-split below n-below n-same above)
+      (let ((x (car xs)))
+        (cond
+          ((f64< x pivot) (split (cdr xs) pivot (cons x below) (fx+ n-below 1) n-same above))
+          ((f64> x pivot) (split (cdr xs) pivot below n-below n-same (cons x above)))
+          (t (split (cdr xs) pivot below n-below (fx+ n-same 1) above))))))
+
+  ;; Item k, from 0, of the n items xs in ascending order. Linear time: with the median of the medians as pivot, neither
+  ;; side holds more than about 7n/10 items.
+  (def- select ((xs Times) (n i64) (k i64)) -> f64
+    (if (fx<= n 5)
+      (nth k (car (sort-first xs n nil)))
+      (let* ((groups (fx/ (fx+ n 4) 5))
+             (pivot (select (medians xs nil) groups (fx/ groups 2)))
+             (s (split xs pivot nil 0 0 nil))
+             (upto (fx+ (split-n-below s) (split-n-same s))))
+        (cond
+          ((fx< k (split-n-below s)) (select (split-below s) (split-n-below s) k))
+          ((fx< k upto) pivot)
+          (t (select (split-above s) (fx- n upto) (fx- k upto)))))))
+
+  ;; Smallest and largest item of x and xs.
+  (def- extremes ((xs Times) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (null xs)
+      (cons lo hi)
+      (let ((x (car xs))) (extremes (cdr xs) (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
+
+  ;; Nearest-rank percentile p of total edits, of which only those in xs have a time, or nil when it lies past them or
+  ;; xs is empty.
+  (def- percentile ((xs Times) (p f64) (total i64)) -> (? f64)
+    (let ((rank (fx- (f64->int (f64-ceil (f64* (f64/ p 100.0) (f64 total)))) 1)) (n (len xs)))
+      (if (or (null xs) (fx>= rank n)) nil (select xs n rank))))
+
+  ;; Items of xs up to limit.
+  (def- within ((xs Times) (limit f64) (n i64)) -> i64
+    (if (null xs) n (within (cdr xs) limit (if (js/le (car xs) limit) (fx+ n 1) n))))
+
+  ;; ---- Report ----
+
+  ;; Number member rounded like JavaScript toFixed.
+  (def- rounded ((key str) (x f64) (digits i64)) -> (pair str js/Json) (cons key (js/JNum (js/fixed x digits))))
+
+  ;; Whole number member.
+  (def- count ((key str) (n i64)) -> (pair str js/Json) (cons key (js/JNum (f64 n))))
+
+  ;; Text member.
+  (def- text ((key str) (s str)) -> (pair str js/Json) (cons key (js/JStr s)))
+
+  ;; Latency member, or the text that says it was not reached.
+  (def- latency ((key str) (ms (? f64))) -> (pair str js/Json)
+    (if (null ms) (text key (ck/not-reached)) (rounded key ms 3)))
+
+  ;; G4A record of one optimization level. An empty list of times is an error.
+  (def compile-json ((opt str) (xs Times) (size ck/Size)) -> js/Json
+    (if (null xs)
+      (error "G4A without a compile time")
+      (let ((n (len xs)) (ends (extremes (cdr xs) (car xs) (car xs))))
+        (js/JObj (list (text "opt" opt) (count "runs" n) (rounded "median_ms" (select xs n (fx/ n 2)) 2)
+                       (rounded "min_ms" (car ends) 2) (rounded "max_ms" (cdr ends) 2)
+                       (cons "raw_bytes" (js/JNum (ck/size-raw size)))
+                       (cons "gzip9_bytes" (js/JNum (ck/size-gzip size))))))))
+
+  ;; Member with the share of all submitted edits that n edits are.
+  (def- fraction ((key str) (n i64) (all i64)) -> (pair str js/Json) (rounded key (f64/ (f64 n) (f64 all)) 4))
+
+  ;; G4B record. Node has no display frames, so its cutoff cohort is null.
+  (def live-json ((o Observation)) -> js/Json
+    (let* ((xs (observation-applied o)) (all (observation-submitted o)) (n (len xs))
+           (cs (observation-compiled o)) (cp (percentile cs 50.0 (len cs)))
+           (top (if (null xs) nil (cdr (extremes (cdr xs) (car xs) (car xs))))))
+      (js/JObj
+        (list (cons "obs_window_ms" (js/JNum (ck/window-ms)))
+              (count "submitted_edits" all)
+              (count "applied_within_250ms" n)
+              (count "never_applied_count" (fx- all n))
+              (fraction "applied_fraction_16_67ms_all_submitted" (within xs 16.67 0) all)
+              (cons "applied_fraction_16_67ms_cutoff_cohort" (js/JNull))
+              (fraction "applied_fraction_25ms_all_submitted" (within xs 25.0 0) all)
+              (fraction "applied_fraction_250ms_all_submitted" n all)
+              (latency "p50_ms" (percentile xs 50.0 all))
+              (latency "p95_ms" (percentile xs 95.0 all))
+              (latency "p99_ms" (percentile xs 99.0 all))
+              (latency "max_applied_ms" top)
+              (if (null cp) (cons "livec_compile_p50_ms" (js/JNull)) (rounded "livec_compile_p50_ms" cp 3))
+              (cons "livec_wasm_bytes" (js/JNum (observation-raw o)))
+              (cons "livec_wasm_gzip9_bytes" (js/JNum (observation-gzip o)))))))
+
+  ;; results_g4.json for a run that ended at stamp.
+  (def report-json ((stamp str) (o1 js/Json) (o2 js/Json) (o Observation)) -> js/Json
+    (js/JObj (list (text "schema" "alien_games_g4_v1") (text "timestamp_utc" stamp)
+                   (text "runtime" (observation-runtime o)) (cons "g4a_saucer_breaker_o1" o1)
+                   (cons "g4a_saucer_breaker_o2" o2) (cons "g4b_agmp_live_mutation" (live-json o))))))

@@ -3073,8 +3073,9 @@ All major subsystem and formal-verification runners support parallel execution a
     ([`tools/scripts/build-games-site.aln`](../tools/scripts/build-games-site.aln) -> `build/games-site/`),
     and executes pure-Alien headless Wasm32 E2E tests
     ([`tests/game/test_games_wasm_e2e.aln`](../tests/game/test_games_wasm_e2e.aln)) under Node, and checks the
-    [benchmark runner](../bench/games/README.md) with stand-in tools, planted faults and one live run
-    ([`tests/game/test_games_bench_runner.aln`](../tests/game/test_games_bench_runner.aln));
+    [benchmark runners](../bench/games/README.md) with stand-in tools, planted faults and live runs
+    ([`tests/game/test_games_bench_runner.aln`](../tests/game/test_games_bench_runner.aln),
+    [`tests/game/bench_g4_test.aln`](../tests/game/bench_g4_test.aln));
     `make verify-game` runs
     [`bench/verify/game/check-game-extraction.aln`](../bench/verify/game/check-game-extraction.aln) (fresh
     `alien-lean` extraction check + 21 Lean 4 theorems over

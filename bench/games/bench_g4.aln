@@ -1,0 +1,152 @@
+#!/usr/bin/env alien-run
+;;; bench/games/bench_g4.aln -- G4: compile time of a full game and headless live edits.
+;;;
+;;; Usage: build/alien-run --lib-dir lib bench/games/bench_g4.aln [--no-write | --help]
+;;;
+;;;   - G4A: 5 Wasm32 compilations of Saucer Breaker at -O1 and at -O2, and the size of the result
+;;;   - G4B: 100 live edits on Node, each from source through compile, audit, instantiate and execute to a finished
+;;;     frame, without browser worker messages and display frames. An edit that takes over 250 ms counts as never
+;;;     applied.
+;;; Needs the games that tools/scripts/build-games-site.aln builds. Prints the report and, without --no-write, replaces
+;;; bench/games/results_g4.json. NODE_BIN names another Node. Compiler output goes to a private directory below TMPDIR.
+;;; A watchdog removes it and ends all children however the run ends, also when it is killed. A compiled copy finds the
+;;; checkout from the working directory or from its own location. bench_g4.mjs only runs the live edits and zlib on V8.
+
+(import bench_g4_core :as core)
+(import games_bench_checks :as ck)
+(import games_bench_host :as host)
+(import games_bench_json :as js)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; Files that mark a checkout with this benchmark: its source and its bridge.
+(def- own-files () -> (list str) (list "bench/games/bench_g4.aln" (bridge-file)))
+
+;; JavaScript side of this benchmark.
+(def- bridge-file () -> str "bench/games/bench_g4.mjs")
+
+;; Resolved run: where children run, and Node.
+(struct Run (on host/Host) (node str))
+
+;; Checkout of a run.
+(def- root-of ((run Run)) -> str (host/host-root (run-on run)))
+
+;; ---- G4A ----
+
+;; Compile the game into out and return the time in ms. An old file is removed first, so that a compiler that writes
+;; nothing cannot pass.
+(def- compile-once ((run Run) (opt str) (out str)) -> f64 (!io !fs !fs-ro !exec !try)
+  (let* ((_old (if (null (sys-lstat out)) t (sys-unlink out)))
+         (r (host/timed (run-on run) 300 nil (core/compile-args (root-of run) opt out))))
+    (host/regular-files (root-of run) (list out))
+    (car r)))
+
+;; Times of n compilations, in order.
+(def- compile-times ((run Run) (opt str) (out str) (n f64) (acc (list f64))) -> (list f64) (!io !fs !fs-ro !exec !try)
+  (if (f64= n 0.0)
+    (reverse acc)
+    (compile-times run opt out (f64- n 1.0) (cons (compile-once run opt out) acc))))
+
+;; G4A record of one optimization level. zlib on Node measures the last output.
+(def- bench-compile ((run Run) (out str) (opt str)) -> js/Json (!io !fs !fs-ro !exec !try)
+  (let* ((times (compile-times run opt out (ck/compile-runs) nil))
+         (reply (host/json-from (run-on run) nil (list (run-node run) (bridge-file) "sizes" out))))
+    (core/compile-json opt times (car (host/need (ck/parse-sizes (list out) reply))))))
+
+;; ---- G4B ----
+
+;; Raise unless the games that Node reads below root are regular files.
+(def- check-games ((root str)) -> bool (!fs-ro !try)
+  (host/regular-files root (list (core/game-wasm) (core/livec-wasm))))
+
+;; Submit the live edits on Node.
+(def- bench-live ((run Run)) -> core/Observation (!io !fs-ro !exec !try)
+  (progn
+    (check-games (root-of run))
+    (host/need
+      (core/parse-observation (core/submitted)
+        (host/checked (run-on run) 600 nil
+          (list (run-node run) (bridge-file) "g4b" (core/game-wasm) (core/livec-wasm) (str (core/submitted))))))))
+
+;; ---- Run ----
+
+;; Raise unless TMPDIR is unset or a directory that this program can reach.
+(def- check-tmpdir ((value str)) -> bool (!fs-ro !try)
+  (progn
+    (host/must (core/tmpdir-error value))
+    (match (rio/try-result (lambda () -> bool (or (equal value "") (sh/dir-p value))))
+      ((res/Ok ok) (if ok t (error (cat "TMPDIR is not a directory: " value))))
+      ((res/Err e) (error (cat "TMPDIR is out of reach: " value ": " e))))))
+
+;; Unused path for the scratch directory below TMPDIR (value), which may be relative to dir. Children start in the
+;; checkout, so they need the absolute path.
+(def- scratch-path ((value str) (dir (? str))) -> str !fs-ro
+  (let* ((parent (sh/path-join dir (if (equal value "") "/tmp" value)))
+         (path (sh/path-join parent (cat "alien-g4." (sh/rand-hex 8)))))
+    (host/must (core/tmpdir-error path))
+    (if (string-eq-at path 0 "/") path (error (cat "TMPDIR is relative to an unknown directory: " value)))))
+
+;; Measure everything, compiling into out, and build the report. Raise if the consolidated runner would refuse it.
+(def- measure ((run Run) (out str)) -> js/Json (!io !fs !fs-ro !exec !try)
+  (let* ((opts (core/opt-levels))
+         (o1 (bench-compile run out (car opts)))
+         (o2 (bench-compile run out (nth 1 opts)))
+         (live (bench-live run))
+         (doc (core/report-json (host/utc-now) o1 o2 live)))
+    (host/need (ck/parse-g4 doc))
+    doc))
+
+;; Check the games, then measure in a scratch directory that is removed in every case.
+(def- measure-in ((root str) (node str) (scratch str)) -> js/Json (!io !fs !fs-ro !exec !try)
+  (progn
+    (check-games root)
+    (host/guarded root scratch
+      (lambda ((h host/Host)) -> js/Json (measure (make-run h node) (sh/path-join scratch "g4a.wasm"))))))
+
+;; Resolve the checkout and tools, measure, then write and print the report.
+(def- start ((write bool)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH" "PATH" "NODE_BIN" "TMPDIR")))
+         (dir (host/working-dir))
+         (path (get-or env "PATH" ""))
+         (root (host/checkout (own-files) (get-or env "ALIEN_SCRIPT_PATH" "") dir))
+         (named (get-or env "NODE_BIN" ""))
+         (tmp (get-or env "TMPDIR" ""))
+         (node (if (equal named "") (host/on-path "node" path 0 nil) (host/named-exe "NODE_BIN" named dir path)))
+         (target (sh/path-join root "bench/games/results_g4.json")))
+    (check-tmpdir tmp)
+    (if write (host/writable-target target))
+    (cond
+      ((null node) (error "node not found in PATH (install Node.js or set NODE_BIN)"))
+      ((not (host/runnable-p (sh/path-join root "build/alien")))
+       (error (cat "no executable build/alien in " root " (run make)")))
+      (t
+       (let* ((doc (measure-in root node (scratch-path tmp dir)))
+              (out (cat (js/pretty doc) "\n")))
+         (if write (host/publish target doc))
+         (host/need (host/write-stdout out))
+         0)))))
+
+;; Print a message and the usage line, and return the status of a bad command line.
+(def- refuse ((why str)) -> i64 (!io !fs-ro !try)
+  (progn (host/write-stderr (cat "bench_g4: " why "\n" (core/usage) "\n")) 2))
+
+;; Exit status 0 on success, 1 on any failed check and 2 on a bad command line, or that of the watchdog, which is this
+;; program too.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (or (host/watchdog-main (cdr (sys-argv))) (run-args (cdr (sys-argv)))))
+
+;; Run the mode that args ask for.
+(def- run-args ((args (list str))) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (core/parse-args args)
+    ((res/Err e) (refuse e))
+    ((res/Ok mode)
+     (match mode
+       ((core/Help)
+        (match (host/write-stdout (cat (core/usage) "\n"))
+          ((res/Ok _) 0)
+          ((res/Err e) (progn (host/write-stderr (cat "[FAIL] bench_g4: " e "\n")) 1))))
+       ((core/Bench write)
+        (match (rio/try-result (lambda () -> i64 (start write)))
+          ((res/Ok status) status)
+          ((res/Err e) (progn (host/write-stderr (cat "[FAIL] bench_g4: " e "\n")) 1))))))))
