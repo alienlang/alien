@@ -1090,6 +1090,390 @@
 (def- test-tier1-enosys () -> bool (!io !fs !fs-ro !exec !try)
   (in-storage-scratch "enosys" (lambda ((work str)) (tier1-enosys-cases work))))
 
+;; Build deterministic mixed positive/negative i64-vec of length n for ColSegment parity checks.
+(def- colseg-fill-mixed ((v !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) v
+    (let ((x (fx- (fxmod (fx+ (fx* i 37) 13) 101) 40)))
+      (colseg-fill-mixed (i64-vec-set v i x) (fx+ i 1) n))))
+
+;; Naive scalar reference for checked (sum . count) over vals[i..n) where valid[i]==1 and vals[i]>=thresh.
+(def- colseg-ref-ge ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (thresh i64) (acc i64) (cnt i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n) (cons acc cnt))
+    ((and (fx= (i64-vec-ref valid i) 1) (fx>= (i64-vec-ref vals i) thresh))
+     (colseg-ref-ge vals valid (fx+ i 1) n thresh (fx+ acc (i64-vec-ref vals i)) (fx+ cnt 1)))
+    (t (colseg-ref-ge vals valid (fx+ i 1) n thresh acc cnt))))
+
+;; Naive scalar reference for unfiltered (sum . count) over vals[i..n) where valid[i]==1.
+(def- colseg-ref-sum ((vals i64-vec) (valid i64-vec) (i i64) (n i64) (acc i64) (cnt i64)) -> (pair i64 i64)
+  (cond
+    ((fx>= i n) (cons acc cnt))
+    ((fx= (i64-vec-ref valid i) 1) (colseg-ref-sum vals valid (fx+ i 1) n (fx+ acc (i64-vec-ref vals i)) (fx+ cnt 1)))
+    (t (colseg-ref-sum vals valid (fx+ i 1) n acc cnt))))
+
+;; True when res equals Ok(want).
+(def- colseg-ok-eq ((r (res/Result (pair i64 i64) dbt/DbErr)) (want (pair i64 i64))) -> bool
+  (match r ((res/Ok pr) (and (= (car pr) (car want)) (= (cdr pr) (cdr want)))) (_ nil)))
+
+;; True when res is Err(DbErrRange).
+(def- colseg-range-err-p ((r (res/Result (pair i64 i64) dbt/DbErr))) -> bool
+  (match r ((res/Err (dbt/DbErrRange _)) t) (_ nil)))
+
+;; True when res is Err(DbErrRange) with exact message want.
+(def- colseg-range-msg-p ((r (res/Result (pair i64 i64) dbt/DbErr)) (want str)) -> bool
+  (match r ((res/Err (dbt/DbErrRange m)) (equal m want)) (_ nil)))
+
+;; Append raw 64-bit little-endian integer words from xs into strbuf sb.
+(def- colseg-push-u64s ((sb !strbuf) (xs (list int))) -> !strbuf
+  (if (null xs) sb (colseg-push-u64s (strbuf-push-u64! sb (car xs)) (cdr xs))))
+
+;; Append rem copies of raw 64-bit word fill into strbuf sb.
+(def- colseg-pad-u64s ((sb !strbuf) (rem i64) (fill int)) -> !strbuf
+  (if (fx<= rem 0) sb (colseg-pad-u64s (strbuf-push-u64! sb fill) (fx- rem 1) fill)))
+
+;; Pack raw 64-bit words (including out-of-i61-range lanes) via bytes-to-i64-vec padded to total rows.
+(def- colseg-raw-i64v ((prefix (list int)) (total i64) (fill int)) -> i64-vec
+  (let (((sb !strbuf) (strbuf-new (fx* total 8))))
+    (bytes-to-i64-vec (strbuf-to-str (colseg-pad-u64s (colseg-push-u64s sb prefix) (fx- total (len prefix)) fill)) 0 total)))
+
+;; Check that seg returns Err(DbErrRange("i61 addition overflow")) for unfiltered sum and thresh 0, 1, -5.
+(def- colseg-check-ovf-all ((seg st/ColSegment)) -> bool
+  (let ((want "i61 addition overflow"))
+    (and (colseg-range-msg-p (st/db-col-sum-i64 seg) want)
+         (colseg-range-msg-p (st/db-col-sum-where-ge seg 0) want)
+         (colseg-range-msg-p (st/db-col-sum-where-ge seg 1) want)
+         (colseg-range-msg-p (st/db-col-sum-where-ge seg -5) want))))
+
+;; Test every one of the 15 non-empty 4-row prefixes (k=0..3, bitmask m=0..(2^k-1)) across col-sum-ge-pos-2x pairs:
+;; prior acc reaches DB-I61-MAX right before row 4+k, row 4+k adds DB-I61-MAX (wrapping to -2), and row 8 adds 2 (wrapping back to 0).
+(def- colseg-check-15-sites ((k i64) (m i64) (mx i64) (ones i64-vec)) -> bool
+  (cond
+    ((fx>= k 4) t)
+    ((fx>= m (fxshl 1 k)) (colseg-check-15-sites (fx+ k 1) 0 mx ones))
+    (t
+     (let* ((b0 (fxand m 1)) (b1 (fxand (fxshr m 1) 1)) (b2 (fxand (fxshr m 2) 1))
+            (pre (fx+ (if (fx> k 0) b0 0) (fx+ (if (fx> k 1) b1 0) (if (fx> k 2) b2 0))))
+            (v0 (i64-vec-set (i64-vec-make 128 0) 0 (fx- mx pre)))
+            (v1 (if (and (fx> k 0) (fx= b0 1)) (i64-vec-set v0 4 1) v0))
+            (v2 (if (and (fx> k 1) (fx= b1 1)) (i64-vec-set v1 5 1) v1))
+            (v3 (if (and (fx> k 2) (fx= b2 1)) (i64-vec-set v2 6 1) v2))
+            (v4 (i64-vec-set (i64-vec-set v3 (fx+ 4 k) mx) 8 2))
+            (seg (st/make-colsegment "m15" 1 1 0 (i64-vec-make 128 0) v4 ones)))
+       (and (colseg-range-msg-p (st/db-col-sum-where-ge seg 1) "i61 addition overflow")
+            (colseg-check-15-sites k (fx+ m 1) mx ones))))))
+
+;; Verify non-1 validity=3 at every 4-lane phase (indices 4, 5, 6, 7 in n=128) is skipped on both sum and where-ge.
+(def- colseg-check-valid3-lanes ((idx i64) (vs i64-vec)) -> bool
+  (if (fx>= idx 8) t
+    (let* ((vl (i64-vec-set (i64-vec-make 128 1) idx 3))
+           (seg (st/make-colsegment "v3" 1 1 0 (i64-vec-make 128 0) vs vl)))
+      (and (colseg-ok-eq (st/db-col-sum-where-ge seg 0) (cons 635 127))
+           (colseg-ok-eq (st/db-col-sum-i64 seg) (cons 635 127))
+           (colseg-check-valid3-lanes (fx+ idx 1) vs)))))
+
+;; Verify db-col-sum-i64 and db-col-sum-where-ge parity across non-multiple-of-SIMD/4 lengths.
+(def- colseg-check-lengths ((lens (list i64))) -> bool
+  (if (null lens) t
+    (let* ((n (car lens)) (ks (i64-vec-make n 0)) (vs (colseg-fill-mixed (i64-vec-make n 0) 0 n))
+           (vl (i64-vec-make n 1)) (seg (st/make-colsegment "len" 1 1 0 ks vs vl))
+           (ok-s (colseg-ok-eq (st/db-col-sum-i64 seg) (colseg-ref-sum vs vl 0 n 0 0)))
+           (ok-0 (colseg-ok-eq (st/db-col-sum-where-ge seg 0) (colseg-ref-ge vs vl 0 n 0 0 0)))
+           (ok-p (colseg-ok-eq (st/db-col-sum-where-ge seg 35) (colseg-ref-ge vs vl 0 n 35 0 0)))
+           (ok-hi (colseg-ok-eq (st/db-col-sum-where-ge seg 999) (cons 0 0)))
+           (ok-n1 (colseg-ok-eq (st/db-col-sum-where-ge seg -15) (colseg-ref-ge vs vl 0 n -15 0 0)))
+           (ok-n2 (colseg-ok-eq (st/db-col-sum-where-ge seg -100) (colseg-ref-ge vs vl 0 n -100 0 0))))
+      (and ok-s ok-0 ok-p ok-hi ok-n1 ok-n2 (colseg-check-lengths (cdr lens))))))
+
+;; 15b. Test raw out-of-i61-range lanes, 15 prefix overflow sites, valid=3 lanes, triple wrap, n=1 MIN, net-zero wrap.
+(def- test-colseg-edge-and-mutants () -> bool !io
+  (let* ((mx (dbt/DB-I61-MAX)) (mn (dbt/DB-I61-MIN))
+         (big 2305843009213693952) (big1 (+ big 1))
+         (ones128 (i64-vec-make 128 1)) (z128 (i64-vec-make 128 0))
+         ;; Raw i64-vec out-of-range lanes after an earlier checked overflow must return DbErrRange, never trap.
+         (ok-raw-val
+           (and (colseg-check-ovf-all (st/make-colsegment "rv4" 1 1 0 (i64-vec-make 4 0)
+                  (colseg-raw-i64v (list mx 1 big 0) 4 0) (i64-vec-make 4 1)))
+                (colseg-check-ovf-all (st/make-colsegment "rv132" 1 1 0 (i64-vec-make 132 0)
+                  (colseg-raw-i64v (list mx 1 big 0) 132 0) (i64-vec-make 132 1)))))
+         (ok-raw-vld
+           (and (colseg-check-ovf-all (st/make-colsegment "rk4" 1 1 0 (i64-vec-make 4 0)
+                  (colseg-raw-i64v (list mx 1 5 0) 4 0) (colseg-raw-i64v (list 1 1 big1 1) 4 1)))
+                (colseg-check-ovf-all (st/make-colsegment "rk132" 1 1 0 (i64-vec-make 132 0)
+                  (colseg-raw-i64v (list mx 1 5 0) 132 0) (colseg-raw-i64v (list 1 1 big1 1) 132 1)))
+                (colseg-ok-eq (st/db-col-sum-where-ge
+                  (st/make-colsegment "rn132" 1 1 0 (i64-vec-make 132 0)
+                    (colseg-raw-i64v (list 10 20 big 30) 132 0) (colseg-raw-i64v (list 1 1 0 1) 132 0)) 0)
+                  (cons 60 3))))
+         ;; All 15 prefix overflow checks across col-sum-ge-pos-2x pairs (n=128) + boundary double-wrap (n=8 & n=128).
+         (ok-15 (colseg-check-15-sites 0 0 mx ones128))
+         (v-gb8 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 8 0) 0 mx) 1 mx) 2 2))
+         (v-gb128 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 128 0) 0 mx) 1 mx) 2 2))
+         (ok-gb (and (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "gb8" 1 1 0 (i64-vec-make 8 0) v-gb8 (i64-vec-make 8 1)) 0))
+                     (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "gb128" 1 1 0 z128 v-gb128 ones128) 0))))
+         ;; Interior valid=3 amid 1s (n=8 -> (35 . 7), n=128 all 4 lanes -> (635 . 127), n=130 tail -> (645 . 129)).
+         (seg-v3-8 (st/make-colsegment "v38" 1 1 0 (i64-vec-make 8 0) (i64-vec-make 8 5) (i64-vec-set (i64-vec-make 8 1) 3 3)))
+         (seg-v3-130 (st/make-colsegment "v3t" 1 1 0 (i64-vec-make 130 0) (i64-vec-make 130 5) (i64-vec-set (i64-vec-make 130 1) 129 3)))
+         (ok-v3 (and (colseg-ok-eq (st/db-col-sum-where-ge seg-v3-8 0) (cons 35 7))
+                     (colseg-ok-eq (st/db-col-sum-i64 seg-v3-8) (cons 35 7))
+                     (colseg-check-valid3-lanes 4 (i64-vec-make 128 5))
+                     (colseg-ok-eq (st/db-col-sum-i64 seg-v3-130) (cons 645 129))))
+         ;; Triple wrap [MAX, MAX, MAX, MAX], n=1 [DB-I61-MIN], and net-zero intermediate overflow [MAX, 1, -MAX, -1].
+         (v-tw4 (i64-vec-make 4 mx))
+         (v-tw128 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 128 0) 0 mx) 1 mx) 2 mx) 3 mx))
+         (seg-min1 (st/make-colsegment "m1" 1 1 0 (i64-vec-make 1 0) (i64-vec-make 1 mn) (i64-vec-make 1 1)))
+         (v-nz4 (i64-vec-from-list (list mx 1 (fx- 0 mx) -1)))
+         (v-nz128 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 128 0) 0 mx) 1 1) 2 (fx- 0 mx)) 3 -1))
+         (ok-wraps
+           (and (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "tw4" 1 1 0 (i64-vec-make 4 0) v-tw4 (i64-vec-make 4 1)) 0))
+                (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "tw128" 1 1 0 z128 v-tw128 ones128) 0))
+                (colseg-ok-eq (st/db-col-sum-i64 seg-min1) (cons mn 1))
+                (colseg-ok-eq (st/db-col-sum-where-ge seg-min1 0) (cons 0 0))
+                (colseg-ok-eq (st/db-col-sum-where-ge seg-min1 mn) (cons mn 1))
+                (colseg-range-err-p (st/db-col-sum-i64 (st/make-colsegment "nz4" 1 1 0 (i64-vec-make 4 0) v-nz4 (i64-vec-make 4 1))))
+                (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "nz4g" 1 1 0 (i64-vec-make 4 0) v-nz4 (i64-vec-make 4 1)) (fx- 0 mx)))
+                (colseg-range-err-p (st/db-col-sum-i64 (st/make-colsegment "nz128" 1 1 0 z128 v-nz128 ones128)))
+                (colseg-range-err-p (st/db-col-sum-where-ge (st/make-colsegment "nz128g" 1 1 0 z128 v-nz128 ones128) (fx- 0 mx))))))
+    (and (chk "colseg-raw-out-of-range-vals" ok-raw-val)
+         (chk "colseg-raw-out-of-range-valid" ok-raw-vld)
+         (chk "colseg-15-ovf-sites" ok-15)
+         (chk "colseg-group-boundary-double-wrap" ok-gb)
+         (chk "colseg-valid3-all-lanes" ok-v3)
+         (chk "colseg-triple-wrap-min1-netzero" ok-wraps))))
+
+;; 15. Test ColSegment fast and scalar paths: empty, DB-I61-MAX/MIN, double-wrap, NULL/non-1 valid, spans, tails.
+(def- test-colseg-simd-fast-paths () -> bool !io
+  (let* ((mx (dbt/DB-I61-MAX)) (mn (dbt/DB-I61-MIN))
+         (e0 (i64-vec-make 0 0)) (seg-empty (st/make-colsegment "emp" 1 1 0 e0 e0 e0))
+         (ok-empty (and (colseg-ok-eq (st/db-col-sum-i64 seg-empty) (cons 0 0))
+                        (colseg-ok-eq (st/db-col-sum-where-ge seg-empty 0) (cons 0 0))
+                        (colseg-ok-eq (st/db-col-sum-where-ge seg-empty -10) (cons 0 0))
+                        (colseg-ok-eq (st/db-col-sum-where-ge seg-empty 10) (cons 0 0))))
+         ;; Small-segment (< 128) exact MAX, overflow, and double-wrap overflow (MAX+MAX+2 wraps negative then back to 0).
+         (v-ex4 (i64-vec-set (i64-vec-make 4 0) 0 mx))
+         (seg-ex4 (st/make-colsegment "ex4" 1 1 0 (i64-vec-make 4 0) v-ex4 (i64-vec-make 4 1)))
+         (ok-ex4 (and (colseg-ok-eq (st/db-col-sum-where-ge seg-ex4 0) (cons mx 4))
+                      (colseg-ok-eq (st/db-col-sum-where-ge seg-ex4 mx) (cons mx 1))
+                      (colseg-ok-eq (st/db-col-sum-i64 seg-ex4) (cons mx 4))))
+         (v-dw (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 mx) 1 mx) 2 2))
+         (seg-dw (st/make-colsegment "dw" 1 1 0 (i64-vec-make 4 0) v-dw (i64-vec-make 4 1)))
+         (ok-dw (and (colseg-range-err-p (st/db-col-sum-where-ge seg-dw 0))
+                     (colseg-range-err-p (st/db-col-sum-where-ge seg-dw -5))
+                     (colseg-range-err-p (st/db-col-sum-i64 seg-dw))))
+         ;; Small-segment (n=6, < 128 scalar path) overflow at indices 4..5.
+         (v-tl (i64-vec-set (i64-vec-set (i64-vec-make 6 0) 4 mx) 5 1))
+         (seg-tl (st/make-colsegment "tl" 1 1 0 (i64-vec-make 6 0) v-tl (i64-vec-make 6 1)))
+         (ok-tl (colseg-range-err-p (st/db-col-sum-where-ge seg-tl 0)))
+         ;; Large-segment (n=4100, >= 128 fast path) exact MAX and late overflow.
+         (v-tb1 (i64-vec-set (i64-vec-set (i64-vec-make 4100 0) 0 (fx- mx 10)) 4097 10))
+         (seg-tb1 (st/make-colsegment "tb1" 1 1 0 (i64-vec-make 4100 0) v-tb1 (i64-vec-make 4100 1)))
+         (v-tb2 (i64-vec-set (i64-vec-set (i64-vec-make 4100 0) 0 mx) 4097 1))
+         (seg-tb2 (st/make-colsegment "tb2" 1 1 0 (i64-vec-make 4100 0) v-tb2 (i64-vec-make 4100 1)))
+         (ok-tile-ovf (and (colseg-ok-eq (st/db-col-sum-where-ge seg-tb1 0) (cons mx 4100))
+                           (colseg-range-err-p (st/db-col-sum-where-ge seg-tb2 0))))
+         ;; DB-I61-MIN exact, underflow, skipped when thresh >= 0, and intermediate overflow/underflow with thresh < 0.
+         (v-mn1 (i64-vec-set (i64-vec-make 4 0) 0 mn))
+         (seg-mn1 (st/make-colsegment "mn1" 1 1 0 (i64-vec-make 4 0) v-mn1 (i64-vec-make 4 1)))
+         (v-mn2 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 10) 0 mn) 1 -1) 2 20))
+         (seg-mn2 (st/make-colsegment "mn2" 1 1 0 (i64-vec-make 4 0) v-mn2 (i64-vec-make 4 1)))
+         (v-mid (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 -20) 0 mx) 1 1) 2 -10))
+         (seg-mid (st/make-colsegment "mid" 1 1 0 (i64-vec-make 4 0) v-mid (i64-vec-make 4 1)))
+         (ok-min (and (colseg-ok-eq (st/db-col-sum-i64 seg-mn1) (cons mn 4))
+                      (colseg-ok-eq (st/db-col-sum-where-ge seg-mn1 0) (cons 0 3))
+                      (colseg-ok-eq (st/db-col-sum-where-ge seg-mn2 0) (cons 30 2))
+                      (colseg-range-err-p (st/db-col-sum-i64 seg-mn2))
+                      (colseg-range-err-p (st/db-col-sum-where-ge seg-mn2 mn))
+                      (colseg-range-err-p (st/db-col-sum-where-ge seg-mid -100))))
+         ;; Non-boolean validity values (0, 2, 3, -1) must all be skipped; only valid==1 counts.
+         (v-nv (i64-vec-from-list (list 10 20 30 40 50 60)))
+         (vl-nv (i64-vec-from-list (list 1 0 2 3 -1 1)))
+         (seg-nv (st/make-colsegment "nv" 1 1 0 (i64-vec-make 6 0) v-nv vl-nv))
+         (ok-nv (and (colseg-ok-eq (st/db-col-sum-i64 seg-nv) (cons 70 2))
+                     (colseg-ok-eq (st/db-col-sum-where-ge seg-nv 0) (cons 70 2))
+                     (colseg-ok-eq (st/db-col-sum-where-ge seg-nv 15) (cons 60 1))
+                     (colseg-ok-eq (st/db-col-sum-where-ge seg-nv -5) (cons 70 2))))
+         ;; Sparse NULL/non-1 rows across a large 4200-row segment (NULL holds MAX so skipping proves exactness).
+         (v-sp (i64-vec-set (i64-vec-set (i64-vec-make 4200 5) 100 mx) 4150 mx))
+         (vl-sp (i64-vec-set (i64-vec-set (i64-vec-make 4200 1) 100 0) 4150 2))
+         (seg-sp (st/make-colsegment "sp" 1 1 0 (i64-vec-make 4200 0) v-sp vl-sp))
+         (ok-sp (and (colseg-ok-eq (st/db-col-sum-where-ge seg-sp 5) (cons (fx* 4198 5) 4198))
+                     (colseg-ok-eq (st/db-col-sum-where-ge seg-sp 6) (cons 0 0))
+                     (colseg-ok-eq (st/db-col-sum-i64 seg-sp) (cons (fx* 4198 5) 4198))))
+         ;; Parity across small (< 128), boundary (127..132), and large non-multiple-of-4 segment lengths.
+         (ok-lens (colseg-check-lengths
+                    (list 0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 130 131 132 4095 4096 4097 4099 8195))))
+    (and (chk "colseg-empty" ok-empty)
+         (chk "colseg-i61-max-4x-exact" ok-ex4)
+         (chk "colseg-i61-double-wrap-overflow" ok-dw)
+         (chk "colseg-i61-tail-overflow" ok-tl)
+         (chk "colseg-4096-tile-boundary-overflow" ok-tile-ovf)
+         (chk "colseg-i61-min-and-neg-thresh" ok-min)
+         (chk "colseg-non-boolean-valid-skip" ok-nv)
+         (chk "colseg-sparse-null-across-tiles" ok-sp)
+         (chk "colseg-tail-lengths-parity" ok-lens))))
+
+;; Sweep {0, 1, 2^59, DB-I61-MAX} across lanes 0..7 in a 132-row segment at thresh=1, checking both sum and cnt.
+(def- colseg-sweep-8lanes ((idx i64) (vs (list i64)) (z132 i64-vec) (o132 i64-vec)) -> bool
+  (cond
+    ((fx>= idx 8) t)
+    ((null vs) (colseg-sweep-8lanes (fx+ idx 1) (list 0 1 576460752303423488 (dbt/DB-I61-MAX)) z132 o132))
+    (t
+     (let* ((val (car vs))
+            (arr (i64-vec-set (i64-vec-make 132 0) idx val))
+            (seg (st/make-colsegment "sw8" 1 1 0 z132 arr o132))
+            (want (if (fx>= val 1) (cons val 1) (cons 0 0))))
+       (and (colseg-ok-eq (st/db-col-sum-where-ge seg 1) want)
+            (colseg-ok-eq (st/db-col-sum-i64 seg) (cons val 132))
+            (colseg-sweep-8lanes idx (cdr vs) z132 o132))))))
+
+;; Sweep all 16 4-bit masks over lanes 4..7 at thresh=1 (using 0 vs hi) in a 132-row segment, verifying sum and cnt.
+(def- colseg-sweep-16masks ((m i64) (hi i64) (z132 i64-vec) (o132 i64-vec)) -> bool
+  (if (fx>= m 16) t
+    (let* ((b0 (fxand m 1)) (b1 (fxand (fxshr m 1) 1))
+           (b2 (fxand (fxshr m 2) 1)) (b3 (fxand (fxshr m 3) 1))
+           (v0 (i64-vec-set (i64-vec-make 132 0) 4 (if (fx= b0 1) hi 0)))
+           (v1 (i64-vec-set v0 5 (if (fx= b1 1) hi 0)))
+           (v2 (i64-vec-set v1 6 (if (fx= b2 1) hi 0)))
+           (v3 (i64-vec-set v2 7 (if (fx= b3 1) hi 0)))
+           (cnt (fx+ (fx+ b0 b1) (fx+ b2 b3)))
+           (seg (st/make-colsegment "m16" 1 1 0 z132 v3 o132)))
+      (and (colseg-ok-eq (st/db-col-sum-where-ge seg 1) (cons (fx* cnt hi) cnt))
+           (colseg-ok-eq (st/db-col-sum-i64 seg) (cons (fx* cnt hi) 132))
+           (colseg-sweep-16masks (fx+ m 1) hi z132 o132)))))
+
+;; Return t iff running mode (0=sum, 1=ge 0, 2=ge 1, 3=ge -5) on seg raises a runtime trap.
+(def- colseg-traps-p ((seg st/ColSegment) (mode i64)) -> bool !try
+  (eq (at (xa-try (lambda ()
+                    (case mode
+                      (0 (st/db-col-sum-i64 seg))
+                      (1 (st/db-col-sum-where-ge seg 0))
+                      (2 (st/db-col-sum-where-ge seg 1))
+                      (else (st/db-col-sum-where-ge seg -5)))))
+          0)
+      'err))
+
+;; Verify raw out-of-i61 word rw behaves identically at n=4 and n=132: overflow before rw, NULL skip, and trap at idx 0.
+(def- colseg-check-raw-word ((rw int) (mx i64)) -> bool !try
+  (let* ((s-o4 (st/make-colsegment "ro4" 1 1 0 (i64-vec-make 4 0)
+                 (colseg-raw-i64v (list mx 1 rw 0) 4 0) (i64-vec-make 4 1)))
+         (s-o132 (st/make-colsegment "ro132" 1 1 0 (i64-vec-make 132 0)
+                   (colseg-raw-i64v (list mx 1 rw 0) 132 0) (i64-vec-make 132 1)))
+         (s-n4 (st/make-colsegment "rn4" 1 1 0 (i64-vec-make 4 0)
+                 (colseg-raw-i64v (list 10 20 rw 30) 4 0) (colseg-raw-i64v (list 1 1 0 1) 4 0)))
+         (s-n132 (st/make-colsegment "rn132" 1 1 0 (i64-vec-make 132 0)
+                   (colseg-raw-i64v (list 10 20 rw 30) 132 0) (colseg-raw-i64v (list 1 1 0 1) 132 0)))
+         (s-t4 (st/make-colsegment "rt4" 1 1 0 (i64-vec-make 4 0)
+                 (colseg-raw-i64v (list rw 0 0 0) 4 0) (i64-vec-make 4 1)))
+         (s-t132 (st/make-colsegment "rt132" 1 1 0 (i64-vec-make 132 0)
+                   (colseg-raw-i64v (list rw 0 0 0) 132 0) (i64-vec-make 132 1))))
+    (and (colseg-check-ovf-all s-o4)
+         (colseg-check-ovf-all s-o132)
+         (colseg-ok-eq (st/db-col-sum-i64 s-n4) (cons 60 3))
+         (colseg-ok-eq (st/db-col-sum-where-ge s-n4 0) (cons 60 3))
+         (colseg-ok-eq (st/db-col-sum-i64 s-n132) (cons 60 3))
+         (colseg-ok-eq (st/db-col-sum-where-ge s-n132 0) (cons 60 3))
+         (colseg-ok-eq (st/db-col-sum-where-ge s-n132 1) (cons 60 3))
+         (colseg-ok-eq (st/db-col-sum-where-ge s-n132 -5) (cons 60 3))
+         (colseg-traps-p s-t4 0)
+         (colseg-traps-p s-t132 0)
+         (colseg-traps-p s-t4 1)
+         (colseg-traps-p s-t132 1)
+         (colseg-traps-p s-t132 2))))
+
+;; Repeat db-col-sum-i64 reps times, verifying every call returns DbErrRange("i61 addition overflow").
+(def- colseg-early-ovf-loop ((seg st/ColSegment) (reps i64)) -> bool
+  (if (fx<= reps 0) t
+    (and (colseg-range-msg-p (st/db-col-sum-i64 seg) "i61 addition overflow")
+         (colseg-early-ovf-loop seg (fx- reps 1)))))
+
+;; Kill all 8 R4 mutants (tail overflow, u-all shifts 58->59/60, ua shift 60->61 & bias, raw lane 1/2/3 checks) + n=129 tail.
+(def- colseg-check-r4-mutants ((mx i64) (z132 i64-vec) (o132 i64-vec)) -> bool !try
+  (let* ((want "i61 addition overflow")
+         (c357 432345564227567615) (c59 576460752303423487)
+         (c57 144115188075855871) (nb57 -144115188075855872)
+         (big 2305843009213693952) (r60 1152921504606846976)
+         ;; Mutant 1: [0, 0, DB-I61-MAX, 1] with row 0 NULL hits col-sum-ge-pos-tail at idx=0; n=129 hits odd tail idx=128.
+         (v-t0 (i64-vec-set (i64-vec-set (i64-vec-make 132 0) 2 mx) 3 1))
+         (seg-t0 (st/make-colsegment "mt0" 1 1 0 z132 v-t0 (i64-vec-set (i64-vec-make 132 1) 0 0)))
+         (v-129 (i64-vec-set (i64-vec-set (i64-vec-make 129 0) 127 mx) 128 1))
+         (seg-129 (st/make-colsegment "m129" 1 1 0 (i64-vec-make 129 0) v-129 (i64-vec-make 129 1)))
+         (ok-tail (and (colseg-range-msg-p (st/db-col-sum-where-ge seg-t0 0) want)
+                       (colseg-check-ovf-all seg-129)))
+         ;; Mutants 2 & 3 (u-all shift 58->59 and 58->60): pure 4x + compensating-lane fixnum-return witnesses.
+         (v-s59a (colseg-raw-i64v (list c357 c357 c357 c357) 132 0))
+         (v-s59b (colseg-raw-i64v (list c357 c357 c357 nb57) 132 0))
+         (v-s60a (colseg-raw-i64v (list c59 c59 c59 c59) 132 0))
+         (v-s60b (colseg-raw-i64v (list c59 c59 2 nb57) 132 0))
+         (ok-uall (and (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "s59a" 1 1 0 z132 v-s59a o132)) want)
+                       (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "s59b" 1 1 0 z132 v-s59b o132)) want)
+                       (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "s60a" 1 1 0 z132 v-s60a o132)) want)
+                       (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "s60b" 1 1 0 z132 v-s60b o132)) want)))
+         ;; Mutants 4 & 5 (ua shift 60->61 and ua bias removal): 12x (2^57-1) + 9x (2^57-1) followed by 3x (-2^57).
+         (v-ua12 (colseg-raw-i64v (list c57 c57 c57 c57 c57 c57 c57 c57 c57 c57 c57 c57) 132 0))
+         (v-ua9n (colseg-raw-i64v (list c57 c57 c57 c57 c57 c57 c57 c57 c57 nb57 nb57 nb57) 132 0))
+         (ok-ua (and (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "ua12" 1 1 0 z132 v-ua12 o132)) want)
+                     (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "ua9n" 1 1 0 z132 v-ua9n o132)) want)))
+         ;; Mutants 6, 7, 8 (lane 1/2/3 range checks dropped): raw 2^61 in lanes 1/2/3 + raw 2^60 paired with -1 in lanes 0..3.
+         (ok-lanes
+           (and (colseg-traps-p (st/make-colsegment "rl1" 1 1 0 z132 (colseg-raw-i64v (list 0 big 0 0) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rl2" 1 1 0 z132 (colseg-raw-i64v (list 0 0 big 0) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rl3" 1 1 0 z132 (colseg-raw-i64v (list 0 0 0 big) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rc0" 1 1 0 z132 (colseg-raw-i64v (list r60 -1 0 0) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rc1" 1 1 0 z132 (colseg-raw-i64v (list -1 r60 0 0) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rc2" 1 1 0 z132 (colseg-raw-i64v (list -1 0 r60 0) 132 0) o132) 0)
+                (colseg-traps-p (st/make-colsegment "rc3" 1 1 0 z132 (colseg-raw-i64v (list -1 0 0 r60) 132 0) o132) 0))))
+    (and ok-tail ok-uall ok-ua ok-lanes)))
+
+;; 15c. Kill count/threshold/shift/lane mutants, verify valid-length guards, raw i61 bounds, and O(1) early overflow.
+(def- test-colseg-r3-mutants-and-guards () -> bool (!io !try)
+  (let* ((mx (dbt/DB-I61-MAX)) (mn (dbt/DB-I61-MIN))
+         (z132 (i64-vec-make 132 0)) (o132 (i64-vec-make 132 1))
+         ;; Opus L1: sweep {0, 1, 2^59, DB-I61-MAX} across 8 lanes + all 16 4-bit masks at thresh=1 (n=132).
+         (ok-sweep (and (colseg-sweep-8lanes 0 (list 0 1 576460752303423488 mx) z132 o132)
+                        (colseg-sweep-16masks 0 1 z132 o132)
+                        (colseg-sweep-16masks 0 144115188075855872 z132 o132)))
+         ;; Short-valid length-guard tests on BOTH db-col-sum-i64 and db-col-sum-where-ge:
+         ;; [0, MAX, 1, 0, ...] with len(valid)=3 must return DbErrRange at i=2, NOT trap OOB on valid[3].
+         (v-sv (i64-vec-set (i64-vec-set (i64-vec-make 132 0) 1 mx) 2 1))
+         (seg-sv-ovf (st/make-colsegment "svo" 1 1 0 z132 v-sv (i64-vec-make 3 1)))
+         (seg-sv-oob (st/make-colsegment "svb" 1 1 0 z132 (i64-vec-make 132 5) (i64-vec-make 2 1)))
+         (ok-short-valid
+           (and (colseg-check-ovf-all seg-sv-ovf)
+                (colseg-traps-p seg-sv-oob 0)
+                (colseg-traps-p seg-sv-oob 1)
+                (colseg-traps-p seg-sv-oob 2)
+                (colseg-traps-p seg-sv-oob 3)))
+         ;; Extended raw out-of-i61 boundary words: 2^60, -2^60 - 1, and -2^63 (n=4 and n=132).
+         (ok-raw-bounds
+           (and (colseg-check-raw-word 1152921504606846976 mx)
+                (colseg-check-raw-word -1152921504606846977 mx)
+                (colseg-check-raw-word -9223372036854775808 mx)))
+         ;; Exact biased-bound transitions in col-sum-u64-4x (2^57-1, 2^57, -2^57, -2^57-1, acc=-2^59 -> -2^60 = MIN).
+         (b57 144115188075855872) (nb57 -144115188075855872)
+         (v-b1 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 132 0) 0 (fx- b57 1)) 1 b57) 2 nb57) 3 (fx- nb57 1)))
+         (v-bmin (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                   (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 132 0) 0 nb57) 1 nb57) 2 nb57) 3 nb57)
+                   4 nb57) 5 nb57) 6 nb57) 7 nb57))
+         (v-bufl (i64-vec-set v-bmin 8 -1))
+         (ok-biased
+           (and (colseg-ok-eq (st/db-col-sum-i64 (st/make-colsegment "bb1" 1 1 0 z132 v-b1 o132)) (cons -2 132))
+                (colseg-ok-eq (st/db-col-sum-i64 (st/make-colsegment "bbm" 1 1 0 z132 v-bmin o132)) (cons mn 132))
+                (colseg-range-msg-p (st/db-col-sum-i64 (st/make-colsegment "bbu" 1 1 0 z132 v-bufl o132)) "i61 addition underflow")))
+         ;; R4 mutant killers: tail overflow, u-all shifts, ua shift/bias, raw lane 1/2/3 checks, and n=129 odd tail.
+         (ok-r4-muts (colseg-check-r4-mutants mx z132 o132))
+         ;; Early-overflow O(1) exit regression on db-col-sum-i64: 100 calls on 1M rows must finish well under 20ms.
+         (v-eo (i64-vec-set (i64-vec-set (i64-vec-make 1048576 0) 0 mx) 1 1))
+         (seg-eo (st/make-colsegment "eo1m" 1 1 0 (i64-vec-make 1048576 0) v-eo (i64-vec-make 1048576 1)))
+         (t0 (sys-time-ns))
+         (ok-eo-res (colseg-early-ovf-loop seg-eo 100))
+         (dt-eo (fx- (sys-time-ns) t0))
+         (ok-eo (and ok-eo-res (fx< dt-eo 20000000))))
+    (and (chk "colseg-r3-8lane-16mask-sweep" ok-sweep)
+         (chk "colseg-r3-short-valid-guards" ok-short-valid)
+         (chk "colseg-r3-raw-bounds-2p60-min64" ok-raw-bounds)
+         (chk "colseg-r3-biased-u64-boundaries" ok-biased)
+         (chk "colseg-r4-8-mutants-and-n129-tail" ok-r4-muts)
+         (chk "colseg-r3-early-ovf-o1-1m" ok-eo))))
+
 ;; Run full AlienDB M0+Tier2+mmap+uring test suite, printing the summary; returns 0 on pass and fails closed (nonzero
 ;; exit via tk/finish!) otherwise, since --run main never maps a returned 1 to the exit status.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
@@ -1108,6 +1492,9 @@
          (t12 (test-uring-builtins))
          (t13 (test-storage-integration))
          (t14 (test-tier1-enosys))
-         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14)))
+         (t15 (test-colseg-simd-fast-paths))
+         (t15b (test-colseg-edge-and-mutants))
+         (t15c (test-colseg-r3-mutants-and-guards))
+         (all (and t1 t2 t2b t3 t4 t5 t6 t7 t8 t9 t10 t11 t12 t13 t14 t15 t15b t15c)))
     (tk/finish! all "[PASS] AlienDB M0+Tier2+mmap+uring ALL PASSED" "AlienDB M0+Tier2+mmap+uring suite had failures"))
 )
