@@ -8,7 +8,8 @@
 (import str :as s)
 (import zero_copy_common :only (chk must-run command-rows make-CommandRow find-a64-objdump find-a64-objcopy
                                 a64-has-reg a64-has-exact-dmb-ish a64-has-stlr-xzr x64-has-fence-or-lock
-                                x64-has-wipe-loop x64-has-post-call-wipe16 find-lld has-sub fn-dis has-openssl-dev))
+                                x64-has-test-imm-r10 x64-has-wipe-loop x64-has-post-call-wipe16 find-lld has-sub
+                                fn-dis has-openssl-dev))
 
 ;; Find an objdump supporting x86-64 objects.
 (def- find-x64-objdump () -> (? str) (!fs-ro !exec)
@@ -1397,7 +1398,7 @@
                    (let* ((dis (must-run (list odx "-d" gs2) "od gs2 cc"))
                           (db (fn-dis dis "rt_aead_chacha20_block_hw"))
                           (dx (fn-dis dis "rt_aead_chacha20_xor_hw")))
-                     (chk st (and (has-sub db "$0x20,%r10") (has-sub dx "$0x20,%r10"))
+                     (chk st (and (x64-has-test-imm-r10 db "$0x20" "$32") (x64-has-test-imm-r10 dx "$0x20" "$32"))
                        "x86-64 ChaCha20 block/xor leaves gate legacy pshufb on SSSE3 bit 5 (0x20)" (cat db "\n" dx)))))
              (cf (sh/path-join wd "cc_sse2.c"))
              (ex (sh/path-join wd "cc_sse2"))

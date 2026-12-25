@@ -5,7 +5,7 @@
   (import str :as s)
   (export chk must-run make-CommandRow command-rows find-a64-objdump find-a64-objcopy a64-has-reg
           a64-has-exact-dmb-ish a64-has-stlr a64-has-stlrb a64-has-stlr-xzr
-          x64-has-fence-or-lock x64-has-mfence x64-has-wipe-loop x64-has-post-call-wipe16
+          x64-has-fence-or-lock x64-has-mfence x64-has-test-imm-r10 x64-has-wipe-loop x64-has-post-call-wipe16
           find-lld has-sub fn-dis has-openssl-dev)
 
   ;; A subprocess row keeps its exact output label with the variable arguments.
@@ -241,12 +241,19 @@
             (s/trim (sub code (fx+ t2 1) (len code)))
             (s/trim (sub code (fx+ t1 1) (len code))))))))
 
-  ;; Index of first whitespace byte (`' '`, `'\t'`, `'\r'`) in `s` starting at `i`, or `(len s)`.
+  ;; Index of first whitespace byte (`' '`, `'\t'`, `'\r'`) in `s` starting at `i`, or `n`.
   (def- first-ws-idx ((s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) n)
       ((ws-byte-p (char-code-at s i)) i)
       (t (first-ws-idx s (fx+ i 1) n))))
+
+  ;; Index of first non-whitespace byte in `s` starting at `i`, or `n`.
+  (def- skip-ws-idx ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) n)
+      ((ws-byte-p (char-code-at s i)) (skip-ws-idx s (fx+ i 1) n))
+      (t i)))
 
   ;; True when `tok` is a pure AT&T register operand (starts with `%`, no segment `:` or memory `(` / `)`).
   (def- x64-any-reg-p ((tok str)) -> bool
@@ -262,15 +269,28 @@
                            "rep" "repz" "repe" "repnz" "repne"
                            "cs" "ds" "es" "fs" "gs" "ss"))))))
 
-  ;; Scan leading prefix/mnemonic tokens of trimmed instruction `insn` for `mfence`, `lock`, HLE
-  ;; `xacquire`/`xrelease` prefixes, or any non-reg/reg `xchg{,b,w,l,q}` (catching parenthesized,
+  ;; Advance index cursor `i` past all leading non-lock x86-64 prefixes in `insn` in O(len(insn)) time without
+  ;; repeatedly copying the remaining tail substring.
+  (def- skip-x64-prefixes-at ((insn str) (i i64) (n i64)) -> i64
+    (let ((p (skip-ws-idx insn i n)))
+      (if (fx>= p n)
+        n
+        (let* ((sp (first-ws-idx insn p n))
+               (w (sub insn p sp)))
+          (if (x64-skip-prefix-p w)
+            (skip-x64-prefixes-at insn sp n)
+            p)))))
+
+  ;; Scan leading prefix/mnemonic tokens of trimmed instruction `insn` in O(len(insn)) time for `mfence`, `lock`,
+  ;; HLE `xacquire`/`xrelease` prefixes, or any non-reg/reg `xchg{,b,w,l,q}` (catching parenthesized,
   ;; segment-relative `%gs:0x40`, absolute `0x400080`, and prefixed forms while allowing `xchg %ax,%ax`).
   (def- insn-has-fence-or-lock ((insn str)) -> bool
-    (let ((n (len insn)))
-      (if (fx= n 0)
+    (let* ((n (len insn))
+           (p (skip-x64-prefixes-at insn 0 n)))
+      (if (fx>= p n)
         nil
-        (let* ((sp (first-ws-idx insn 0 n))
-               (w (sub insn 0 sp))
+        (let* ((sp (first-ws-idx insn p n))
+               (w (sub insn p sp))
                (rest (if (fx< sp n) (s/trim (sub insn sp n)) "")))
           (cond
             ((or (equal w "mfence") (equal w "lock") (equal w "xacquire") (equal w "xrelease")) t)
@@ -280,7 +300,6 @@
                                    (x64-any-reg-p (s/trim (car parts)))
                                    (x64-any-reg-p (s/trim (car (cdr parts)))))))
                (not reg-only)))
-            ((x64-skip-prefix-p w) (insn-has-fence-or-lock rest))
             (t nil))))))
 
   ;; True when `code` emits `mfence`, `lock`, HLE `xacquire`/`xrelease`, or memory-operand `xchg` (GNU or LLVM).
@@ -308,6 +327,37 @@
   ;; True when x86-64 disassembly `d` emits an executable `mfence` instruction (ignoring comments).
   (def x64-has-mfence ((d str)) -> bool
     (lines-have-mfence (collect-decoded-lines (s/split-char d 10) nil)))
+
+  ;; True when decoded instruction `code` is `test{,b,w,l,q} $imm-hex|$imm-dec, %r10{,b,w,d}` (GNU or LLVM syntax).
+  ;; Uses O(len(code)) cursor prefix skipping so adversarial prefix counts never trigger quadratic copying.
+  (def- line-has-test-imm-r10 ((code str) (imm-hex str) (imm-dec str)) -> bool
+    (let* ((insn (x64-insn-col code))
+           (n (len insn))
+           (p (skip-x64-prefixes-at insn 0 n)))
+      (if (fx>= p n)
+        nil
+        (let* ((sp (first-ws-idx insn p n))
+               (w (sub insn p sp))
+               (rest (if (fx< sp n) (s/trim (sub insn sp n)) "")))
+          (if (null (member w (list "test" "testb" "testw" "testl" "testq")))
+            nil
+            (let ((parts (s/split-char rest 44)))
+              (and (fx= (len parts) 2)
+                   (let ((op0 (s/trim (car parts)))
+                         (op1 (s/trim (car (cdr parts)))))
+                     (and (or (equal op0 imm-hex) (equal op0 imm-dec))
+                          (not (null (member op1 (list "%r10b" "%r10w" "%r10d" "%r10")))))))))))))
+
+  ;; Tail-recursive scan for `test{,b,w,l,q} $imm, %r10*` across comment-stripped decoded lines.
+  (def- lines-have-test-imm-r10 ((codes (list str)) (imm-hex str) (imm-dec str)) -> bool
+    (cond
+      ((null codes) nil)
+      ((line-has-test-imm-r10 (car codes) imm-hex imm-dec) t)
+      (t (lines-have-test-imm-r10 (cdr codes) imm-hex imm-dec))))
+
+  ;; True when x86-64 disassembly `d` emits `test{,b,w,l,q} $imm-hex|$imm-dec, %r10{,b,w,d}` (GNU or LLVM, comment-stripped).
+  (def x64-has-test-imm-r10 ((d str) (imm-hex str) (imm-dec str)) -> bool
+    (lines-have-test-imm-r10 (collect-decoded-lines (s/split-char d 10) nil) imm-hex imm-dec))
 
   ;; Parse indexed unit-scale `lea`/`leaq (%base,%idx[,1]),%dst` (GNU or LLVM syntax); returns `(base idx dst)` or nil.
   (def- parse-x64-lea ((code str)) -> (list str)
