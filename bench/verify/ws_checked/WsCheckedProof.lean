@@ -962,14 +962,6 @@ theorem ws_xor_mask_u8_involution (out1 out2 src : List Int) (wp1 wp2 sp n k0 k1
   have hsb := alien_u8Ref_bounds src (sp + j); have hkb := key_bounds (0 + j) k0 k1 k2 k3 hk
   exact fxXor_byte_involution hsb.1 hsb.2 hkb.1 hkb.2
 
-private theorem mask_bytes_eq (payload : List Int) (k0 k1 k2 k3 : Int) (hlen : aU8VecLenTyped payload <= 67108864)
-    (hk : 0 <= k0 /\ k0 <= 255 /\ 0 <= k1 /\ k1 <= 255 /\ 0 <= k2 /\ k2 <= 255 /\ 0 <= k3 /\ k3 <= 255) :
-    ws_checked_ws_mask_bytes_typed payload k0 k1 k2 k3 = ws_checked_ws_xor_mask_u8_typed
-      (aU8VecMakeTyped (aU8VecLenTyped payload) 0) 0 payload 0 (aU8VecLenTyped payload) k0 k1 k2 k3 := by
-  have := alien_u8Len_nonneg payload
-  simp only [ws_checked_ws_mask_bytes_typed, ge_iff_le, this, hlen, hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1, hk.2.2.2.2.1,
-    hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2, decide_true, Bool.and_self, dite_true]
-
 private theorem set_bytes (l : List Int) (i v : Int) (h : forall x, List.Mem x l -> 0 <= x /\ x <= 255) :
     forall x, List.Mem x (aU8VecSetTyped l i v) -> 0 <= x /\ x <= 255 := by
   unfold aU8VecSetTyped; dsimp only; intro x hx
@@ -1007,8 +999,14 @@ theorem ws_mask_bytes_involution (payload : List Int) (k0 k1 k2 k3 : Int)
     (And.intro (Int.le_refl 0) (And.intro hln (by omega))) (And.intro (Int.le_refl 0) (by omega))
     (And.intro (Int.le_refl 0) (by omega)) hk
   dsimp only at hinv
-  rw [mask_bytes_eq payload k0 k1 k2 k3 hlen hk, mask_bytes_eq _ k0 k1 k2 k3 (by rw [hinv.1, hlz]; exact hlen) hk,
-    hinv.1, hlz]
+  have hmb : forall p : List Int, aU8VecLenTyped p <= 67108864 ->
+      ws_checked_ws_mask_bytes_typed p k0 k1 k2 k3 = ws_checked_ws_xor_mask_u8_typed
+        (aU8VecMakeTyped (aU8VecLenTyped p) 0) 0 p 0 (aU8VecLenTyped p) k0 k1 k2 k3 := fun p hp => by
+    -- Unfold the shipped root here, not in a lemma, so a changed body is rejected by this theorem itself.
+    have := alien_u8Len_nonneg p
+    simp only [ws_checked_ws_mask_bytes_typed, ge_iff_le, this, hp, hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1,
+      hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2, decide_true, Bool.and_self, dite_true]
+  rw [hmb payload hlen, hmb _ (by rw [hinv.1, hlz]; exact hlen), hinv.1, hlz]
   have hz : forall x, List.Mem x (aU8VecMakeTyped (aU8VecLenTyped payload) 0) -> 0 <= x /\ x <= 255 := by
     simp only [aU8VecMakeTyped, show Not (aU8VecLenTyped payload < 0) by omega, reduceIte]
     intro x hx; rw [List.eq_of_mem_replicate hx]; exact alien_u8Wrap_bounds 0
@@ -1095,7 +1093,12 @@ theorem ws_mask_bytes_exact_key_schedule (payload : List Int) (k0 k1 k2 k3 : Int
   have hx := ws_xor_mask_u8_exact_key_schedule (aU8VecMakeTyped (aU8VecLenTyped payload) 0) payload 0 0
     (aU8VecLenTyped payload) k0 k1 k2 k3 (And.intro (Int.le_refl 0) (And.intro hln (by omega)))
     (And.intro (Int.le_refl 0) (by omega)) hk
-  dsimp only at hx |-; rw [mask_bytes_eq payload k0 k1 k2 k3 hlen hk]
+  have hmb : ws_checked_ws_mask_bytes_typed payload k0 k1 k2 k3 = ws_checked_ws_xor_mask_u8_typed
+      (aU8VecMakeTyped (aU8VecLenTyped payload) 0) 0 payload 0 (aU8VecLenTyped payload) k0 k1 k2 k3 := by
+    -- Unfold the shipped root here, not in a lemma, so a changed body is rejected by this theorem itself.
+    simp only [ws_checked_ws_mask_bytes_typed, ge_iff_le, hln, hlen, hk.1, hk.2.1, hk.2.2.1, hk.2.2.2.1,
+      hk.2.2.2.2.1, hk.2.2.2.2.2.1, hk.2.2.2.2.2.2.1, hk.2.2.2.2.2.2.2, decide_true, Bool.and_self, dite_true]
+  dsimp only at hx |-; rw [hmb]
   exact And.intro (hx.1.trans hlz) (fun j hj0 hj1 => by simpa only [Int.zero_add] using hx.2.2 j hj0 hj1)
 
 end WsCheckedProof

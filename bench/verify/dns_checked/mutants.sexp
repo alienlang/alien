@@ -109,4 +109,24 @@
       "((= (u8-vec-ref buf last-i) 0) -15)" "((= (u8-vec-ref buf last-i) 0) 0)")
     ("D43_dns_https_min_rdlen" "dns_scan_rdata_msg_names_and_labels"
       "((or (= rtype 64) (= rtype 65))\n             (if (< rdlen 3)\n               (st-ret-rdata st 0 -15)"
-      "((or (= rtype 64) (= rtype 65))\n             (if (< rdlen 2)\n               (st-ret-rdata st 0 -15)"))))
+      "((or (= rtype 64) (= rtype 65))\n             (if (< rdlen 2)\n               (st-ret-rdata st 0 -15)")
+    ("D44_dns_hdr_read_next" "dns_header_read_bounds"
+      "(get-u16be buf (+ pos 10))\n                   (+ pos 12)"
+      "(get-u16be buf (+ pos 10))\n                   (+ pos 14)")
+    ("D45_dns_self_loop_hops" "dns_name_self_loop_rejected"
+      "(DnsNameRes 0 -1 hops ptr)\n                  (let ((nret"
+      "(DnsNameRes 0 -1 (+ hops 1) ptr)\n                  (let ((nret")
+    ("D46_dns_ptr_err_next" "dns_name_two_cycle_rejected"
+      "(DnsNameRes 0 -1 hops ptr)\n                  (let ((nret"
+      "(DnsNameRes 0 0 hops ptr)\n                  (let ((nret")
+    ("D47_dns_uncomp_fail_open" "dns_name_uncomp_valid_bounds"
+      "(> (- end pos) 255))\n        nil" "(> (- end pos) 255))\n        t")
+    ("D48_dns_q_write_qtype_cap" "dns_question_roundtrip"
+      "(< qtype 0) (> qtype 65535) (< qclass 0) (> qclass 65535)\n            (not (ce/check-lit-span (u8-vec-len out) wp (+ nlen 4))))"
+      "(< qtype 0) (>= qtype 65535) (< qclass 0) (> qclass 65535)\n            (not (ce/check-lit-span (u8-vec-len out) wp (+ nlen 4))))")
+    ("D49_dns_rr_write_rdlen_cap" "dns_rr_hdr_roundtrip"
+      "(< rdlen 0) (> rdlen 65535)\n            (not (ce/check-lit-span (u8-vec-len out) wp (+ nlen 10))))"
+      "(< rdlen 0) (>= rdlen 65535)\n            (not (ce/check-lit-span (u8-vec-len out) wp (+ nlen 10))))")
+    ("D50_dns_msg_oversize_code" "dns_validate_message_rejects_trunc_and_oversize"
+      "((> n max-bytes)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -2))"
+      "((> n max-bytes)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -4))"))))

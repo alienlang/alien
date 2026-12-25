@@ -2989,7 +2989,7 @@ verify-swiss-map: build/alien-compiler build/alien build/alien-lean build/alien-
 # Checked Wasm32 & HPACK/HTTP/2 wire codec Lean 4.36.0 files (55-root mechanical alien-lean extraction + wire proofs; referenced by verify-wire-checked).
 WIRE_CHECKED_LEAN_FILES := bench/verify/wire_checked/WireCheckedExtracted.lean bench/verify/wire_checked/WireCheckedProof.lean
 
-# Verify lib/wasm_checked and lib/hpack_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + Wasm LEB128/header/UTF-8/section/emitter & HPACK/HTTP/2 frame/padding/SETTINGS/dyn-table theorems + 47 real-production mutants).
+# Verify lib/wasm_checked and lib/hpack_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + Wasm LEB128/header/UTF-8/section/emitter & HPACK/HTTP/2 frame/padding/SETTINGS/dyn-table theorems + 49 real-production mutants).
 WIRE_MUTANT_JOBS ?= 8
 verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
@@ -3011,7 +3011,7 @@ verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked RFC 1035 / EDNS0 DNS wire codec Lean 4.36.0 files (57-root mechanical alien-lean extraction + proofs; referenced by verify-dns-checked).
 DNS_CHECKED_LEAN_FILES := bench/verify/dns_checked/DnsCheckedExtracted.lean bench/verify/dns_checked/DnsCheckedProof.lean
 
-# Verify lib/dns_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + header/name/cycle/tag/RR/EDNS0/NSEC/SVCB-HTTPS/message theorems + 43 real-production mutants).
+# Verify lib/dns_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + header/name/cycle/tag/RR/EDNS0/NSEC/SVCB-HTTPS/message theorems + 50 real-production mutants).
 verify-dns-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3032,7 +3032,7 @@ verify-dns-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 6455 WebSocket wire codec Lean 4.36.0 files (27-root mechanical alien-lean extraction + proofs; referenced by verify-ws-checked).
 WS_CHECKED_LEAN_FILES := bench/verify/ws_checked/WsCheckedExtracted.lean bench/verify/ws_checked/WsCheckedProof.lean
 
-# Verify lib/ws_checked Lean 4.36.0 proofs (zero-drift 27-root extraction + frame header/canonicality/MSB=0/control/close-code/RFC 3629 UTF-8/XOR involution theorems + 35 real-production mutants).
+# Verify lib/ws_checked Lean 4.36.0 proofs (zero-drift 27-root extraction + frame header/canonicality/MSB=0/control/close-code/RFC 3629 UTF-8/XOR involution theorems + 39 real-production mutants).
 verify-ws-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3076,7 +3076,7 @@ verify-asn1-checked: build/alien-compiler build/alien build/alien-lean build/ali
 QUIC_CHECKED_LEAN_FILES := bench/verify/quic_checked/QuicCheckedExtracted.lean bench/verify/quic_checked/QuicCheckedProof.lean
 QUIC_MUTANT_JOBS ?= 12
 
-# Verify lib/quic_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + 62-bit varint/RFC 8999+9000+9369 header/Retry/ACK/CRYPTO/STREAM/MAX_STREAMS/NEW_CID/UTF-8/QuicValidFrameStream/encoder theorems + 45 real-production mutants).
+# Verify lib/quic_checked Lean 4.36.0 proofs (zero-drift 55-root extraction + 62-bit varint/RFC 8999+9000+9369 header/Retry/ACK/CRYPTO/STREAM/MAX_STREAMS/NEW_CID/UTF-8/QuicValidFrameStream/encoder theorems + 55 real-production mutants).
 verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3120,7 +3120,7 @@ verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/al
 HTTP2_CHECKED_LEAN_FILES := bench/verify/http2_checked/Http2CheckedExtracted.lean bench/verify/http2_checked/Http2CheckedProof.lean
 HTTP2_MUTANT_JOBS ?= 12
 
-# Verify lib/http2_checked Lean 4.36.0 proofs (zero-drift 33-root extraction + preface/SETTINGS/all 10 frame types/all 48 negative error-return sites plus exact frame/stream payload-error propagation/CONTINUATION lockout/stream/6 canonical encoders + 89 real-production mutants).
+# Verify lib/http2_checked Lean 4.36.0 proofs (zero-drift 33-root extraction + preface/SETTINGS/all 10 frame types/all 48 negative error-return sites plus exact frame/stream payload-error propagation/CONTINUATION lockout/stream/6 canonical encoders + 101 real-production mutants).
 verify-http2-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3163,7 +3163,7 @@ verify-cbor-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked Protobuf v2/v3 wire codec Lean 4.36.0 files (44-root mechanical alien-lean extraction + Protobuf proofs; referenced by verify-proto-checked).
 PROTO_CHECKED_LEAN_FILES := bench/verify/proto_checked/ProtoCheckedExtracted.lean bench/verify/proto_checked/ProtoCheckedProof.lean
 
-# Verify lib/proto_checked Lean 4.36.0 proofs (zero-drift 44-root extraction + varint/tag/checked-ZigZag64/packed/group/message theorems + 27 real-production mutants).
+# Verify lib/proto_checked Lean 4.36.0 proofs (zero-drift 44-root extraction + varint/tag/checked-ZigZag64/packed/group/message theorems + 33 real-production mutants).
 PROTO_MUTANT_JOBS ?= 8
 verify-proto-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \

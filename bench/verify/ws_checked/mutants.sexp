@@ -65,4 +65,15 @@
     ("W33_ws_emit_hdr_op_guard" "ws_emit_frame_hdr_checked_sound"
       "(< hlen 2) (> hlen 14)\n              (not (ws-opcode-valid? opcode))" "(< hlen 2) (> hlen 14)\n              nil")
     ("W34_ws_utf8_reject_nul" "ws_utf8_valid_iff_rfc3629" "((and (>= b0 0) (<= b0 127)) 1)" "((and (>= b0 1) (<= b0 127)) 1)")
-    ("W35_ws_utf8_overlong_f0" "ws_utf8_valid_iff_rfc3629" "(and (>= b1 144) (<= b1 191)))" "(and (>= b1 128) (<= b1 191)))"))))
+    ("W35_ws_utf8_overlong_f0" "ws_utf8_valid_iff_rfc3629" "(and (>= b1 144) (<= b1 191)))" "(and (>= b1 128) (<= b1 191)))")
+    ("W36_ws_hdr_mask_offset" "ws_hdr_decode_bounds_and_monotonicity"
+      "(let ((moff (if masked (+ pos (+ 2 ext)) -1)))" "(let ((moff (if masked (+ pos (+ 1 ext)) -1)))")
+    ("W37_ws_hdr_trunc_code" "ws_hdr_rejects_oversize_and_trunc"
+      "((< (- end pos) 2)\n         (WsHdrRes nil 0 0 nil 0 -1 0 -1 -1))"
+      "((< (- end pos) 2)\n         (WsHdrRes nil 0 0 nil 0 -1 0 -1 -2))")
+    ("W38_ws_mask_bytes_shift" "ws_mask_bytes_involution"
+      "(ws-xor-mask-u8 (u8-vec-make n 0) 0 src 0 n k0 k1 k2 k3)"
+      "(ws-xor-mask-u8 (u8-vec-make n 0) 0 src 1 (- n 1) k0 k1 k2 k3)")
+    ("W39_ws_mask_bytes_key_swap" "ws_mask_bytes_exact_key_schedule"
+      "(ws-xor-mask-u8 (u8-vec-make n 0) 0 src 0 n k0 k1 k2 k3)"
+      "(ws-xor-mask-u8 (u8-vec-make n 0) 0 src 0 n k1 k0 k2 k3)"))))

@@ -180,4 +180,27 @@
       "(if (< err 0) err (+ pay-pos flen))" "(if (< err 0) -3 (+ pay-pos flen))")
     ("H89_stream_coerce_frame_err" "http2_err_frame_and_stream_propagate_payload_err"
       "(if (< err 0)\n                err\n                (let ((next-cont"
-      "(if (< err 0)\n                -3\n                (let ((next-cont"))))
+      "(if (< err 0)\n                -3\n                (let ((next-cont")
+    ("H90_preface_extra_byte" "http2_encode_preface_valid"
+      "(write-preface-loop (u8-vec-make 24 0) 0))" "(write-preface-loop (u8-vec-make 25 0) 0))")
+    ("H91_setting_unknown_positive" "http2_setting_err_exact" "-3 0))\n      (t 0)))" "-3 0))\n      (t 1)))")
+    ("H92_settings_payload_bad_len_ok" "http2_validate_settings_payload_iff"
+      "((not (= (mod flen 6) 0)) -2)" "((not (= (mod flen 6) 0)) 0)")
+    ("H93_payload_bad_args_ok" "http2_validate_frame_payload_iff"
+      "(< expect-cont-sid 0) (> expect-cont-sid 2147483647))\n       -1)"
+      "(< expect-cont-sid 0) (> expect-cont-sid 2147483647))\n       0)")
+    ("H94_frame_truncated_hdr_ok" "http2_validate_frame_sound_and_complete"
+      "((< (- end pos) 9) -1)" "((< (- end pos) 9) 0)")
+    ("H95_stream_neg_budget_ok" "http2_validate_stream_iff" "((< max-frames 0) -1)" "((< max-frames 0) (+ off n))")
+    ("H96_valid_p_bad_bounds_true" "http2_valid_iff"
+      "(= r (+ off n)))\n        nil)))" "(= r (+ off n)))\n        t)))")
+    ("H97_write_hdr_len_mid_byte" "http2_write_frame_hdr_roundtrip" "(mod (/ flen 256) 256)" "(mod (/ flen 128) 256)")
+    ("H98_check_span_len_unbounded" "aval_check_span_no_wrap" "(<= n (- blen pos))" "(<= 0 (- blen pos))")
+    ("H99_max_frame_size_i61_escape" "aval_valid_max_frame_size_correspondence"
+      "(and (>= mfs 16384) (<= mfs 16777215))"
+      "(and (>= mfs 16384) (or (<= mfs 16777215) (check-span (+ mfs 1152921504606846975) 0 0)))")
+    ("H100_setting_err_overflows_ret" "aval_setting_err_ret61_correspondence"
+      "(if (or (< val 0) (> val 1)) -3 0)" "(if (or (< val 0) (> val 1)) (- (- 0 val) 1152921504606846975) 0)")
+    ("H101_next_cont_sid_overflows_ret" "aval_next_cont_sid_ret61_correspondence"
+      "((or (= ftype 1) (= ftype 5)) (if end-hdrs 0 sid))"
+      "((or (= ftype 1) (= ftype 5)) (if end-hdrs 0 (+ sid 1152921504606846975)))"))))
