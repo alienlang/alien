@@ -11,12 +11,12 @@
     window.__alienV18Boot = window.__alienV17Boot = window.__alienV16Boot = {
       t0: performance.now(),
       wasm: (typeof WebAssembly.instantiateStreaming === "function")
-        ? WebAssembly.instantiateStreaming(fetch("./alien_browser_web.wasm?v=18.1"), {}).catch(() => null)
-        : fetch("./alien_browser_web.wasm?v=18.1").then(r => r.ok ? r.arrayBuffer() : null).then(b => b ? WebAssembly.instantiate(b, {}) : null).catch(() => null),
-      sans: fetch("./fonts/sans.ttf?v=18.1").then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
+        ? WebAssembly.instantiateStreaming(fetch("./alien_browser_web.wasm?v=18.2"), {}).catch(() => null)
+        : fetch("./alien_browser_web.wasm?v=18.2").then(r => r.ok ? r.arrayBuffer() : null).then(b => b ? WebAssembly.instantiate(b, {}) : null).catch(() => null),
+      sans: fetch("./fonts/sans.ttf?v=18.2").then(r => r.ok ? r.arrayBuffer() : null).catch(() => null)
     };
   </script>
-  <link rel="stylesheet" href="browser_demo.css?v=18.1" />
+  <link rel="stylesheet" href="browser_demo.css?v=18.2" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -185,6 +185,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=18.1"></script>
+  <script type="module" src="browser_demo.mjs?v=18.2"></script>
 </body>
 </html>

@@ -146,7 +146,7 @@
          (_ (print "[PASS] browser_demo proxy race: firstFinisherWithoutPartials"))
          (_ (chk (and (rej-ci (j/jget-map rc "r5a" (map)) "reader timeout")
                       (jfalse (j/jget-map rc "r5b" (map)) "ok") (equal (j/jget-str (j/jget-map rc "r5b" (map)) "name" "") "AbortError")
-                      (jtrue rc "r5bAborted")) "allFailAndAbort"))
+                      (jtrue rc "r5bAborted") (rej-ci (j/jget-map rc "r5c" (map)) "direct fetch failed")) "allFailAndAbort"))
          (_ (print "[PASS] browser_demo proxy race: allFailAndAbort"))
          (_ (chk (and (fx= (j/jget-int st "o1Len" 0) 60) (jints-eq (j/jget-vec st "o1Pts" (vec)) (list 1 2 3) 0) (jfalse st "b1Can")
                       (rej-ci (j/jget-map st "o2" (map)) "too large") (jtrue st "b2Can") (fx<= (j/jget-int st "b2Pulls" 99) 3)
@@ -317,7 +317,7 @@
                       (s/contains (j/jget-str ai "combSub" "") "connect-src 'none'")
                       (jtrue ai "mStHas") (f64< (j/jget-f64 ai "dtM" 999.0) 500.0)
                       (equal (j/jget-str ai "mxSt" "") "'self'") (f64< (j/jget-f64 ai "dtMx" 999.0) 500.0)
-                      (jtrue ai "u8Ok") (jtrue ai "u8Clean") (jtrue ai "hugeOk") (fx>= (j/jget-int ai "hugeLen" 0) 1)
+                      (jtrue ai "u8Ok") (jtrue ai "u8Clean") (jtrue ai "wideOk") (jtrue ai "hugeOk") (fx>= (j/jget-int ai "hugeLen" 0) 1)
                       (let ((w2 (j/jget-map ai "w2a" (map))))
                         (and (jtrue w2 "planEq") (jtrue w2 "libEq") (jtrue w2 "dtEq") (jtrue w2 "errOk")
                              (jtrue w2 "badLibOk") (jtrue w2 "dtEmptyOk") (jtrue w2 "omniOk")
@@ -598,11 +598,40 @@
     (if (not (eq (at result 0) 'ok)) (error (cat (str (at result 1)) " (shim rc=" (str rc) ")"))
       (chk (fx= rc 0) (cat "browser_demo_race_shim.mjs failed: " (str rc))))))
 
+;; True when every "?v=" suffix in parts names the release ver literally or through ASSET_VER.
+(def- same-asset-ver? ((parts (list str)) (ver str)) -> bool
+  (or (null parts)
+      (and (or (s/starts-with (car parts) (cat ver "\"")) (s/starts-with (car parts) "${ASSET_VER}`"))
+           (same-asset-ver? (cdr parts) ver))))
+
+;; True when text holds any asset extension that runs straight into its closing quote.
+(def- bare-url? ((text str) (ends (list str))) -> bool
+  (and (not (null ends)) (or (s/contains text (car ends)) (bare-url? text (cdr ends)))))
+
+;; Reject mixed or bare asset URLs in every shell file, template literals included. Either lets a
+;; cached old module break its importers.
+(def- check-asset-versions ((web str)) -> bool !fs-ro
+  (let* ((page (read-file (sh/path-join web "index.html")))
+         (shell (read-file (sh/path-join web "browser_demo.mjs")))
+         (all (cat page shell (read-file (sh/path-join web "browser_persist_alienfs.mjs"))
+                   (read-file (sh/path-join web "browser_reader_ai.mjs"))
+                   (read-file (sh/path-join web "browser_v18_guards.mjs"))
+                   (read-file (sh/path-join web "browser_wasm_host.mjs"))))
+         (decl (s/split-str shell "ASSET_VER = \""))
+         (_ (chk (fx= (len decl) 2) "one ASSET_VER declaration"))
+         (ver (car (s/split-str (car (cdr decl)) "\""))))
+    (chk (and (fx> (len ver) 0) (same-asset-ver? (cdr (s/split-str all "?v=")) ver)) "mixed shell asset versions")
+    (chk (not (or (bare-url? all (list ".mjs\"" ".mjs'" ".mjs`" ".css\"" ".css'" ".css`" ".ttf`"))
+                  (bare-url? shell (list ".wasm`"))
+                  (bare-url? page (list ".wasm\"" ".ttf\""))))
+         "unversioned shell asset URL")))
+
 ;; CLI entrypoint: resolve/build Wasm32 profiles, verify 0-import ABI, invoke shim, assert all 17 suites.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root-opt (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd))))
-         (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt)))
+         (root (if (null root-opt) (error "[FAIL] run from Alien checkout") root-opt))
+         (_ (check-asset-versions (sh/path-join root "examples/alien_browser/web"))))
     (sh/with-temp-dir "ab-race-wasm"
       (lambda ((tmp str)) -> i64
         (let* ((web-p (ensure-wasm root tmp "ALIEN_WEB_WASM" "examples/alien_browser/web/alien_browser_web.wasm" "examples/alien_browser/browser_wasm_web.aln" "ab_web.wasm" nil))

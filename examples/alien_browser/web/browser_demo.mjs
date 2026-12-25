@@ -2,15 +2,15 @@
 // Zero-server AlienBrowser shell: thin DOM/Canvas/OPFS/Fetch/WebAudio shim around zero-import Wasm32
 // (cold alien_browser_web.wasm + lazy imgdec/js/media modules).
 
-import * as G from "./browser_v18_guards.mjs?v=18.1.1";
-import * as H from "./browser_wasm_host.mjs?v=18.1.1";
+import * as G from "./browser_v18_guards.mjs?v=18.2";
+import * as H from "./browser_wasm_host.mjs?v=18.2";
 
-export * from "./browser_v18_guards.mjs?v=18.1.1";
-export * from "./browser_wasm_host.mjs?v=18.1.1";
+export * from "./browser_v18_guards.mjs?v=18.2";
+export * from "./browser_wasm_host.mjs?v=18.2";
 
 const TE = new TextEncoder(), TD = new TextDecoder();
 const MAX_DOC_BYTES = 4194304, MAX_PDF_BYTES = 4194304, MAX_WAV_BYTES = 8388608, MAX_AML_BYTES = 2097152;
-const AML_MAX_SCROLL = 2400, LIVE_DEBOUNCE_MS = 80, ASSET_VER = "18.1", HOME_URL = "aml://home";
+const AML_MAX_SCROLL = 2400, LIVE_DEBOUNCE_MS = 80, ASSET_VER = "18.2", HOME_URL = "aml://home";
 const WAL_STORAGE_KEY = "alien_browser_adml_wal_v1", WAL_SALT = "ABRWAL11";
 const ZOOM_MIN = 0.75, ZOOM_MAX = 2.0, ZOOM_STEP = 0.1, MAX_TABS = 12, RECYCLE_BYTES = 201326592;
 const SUB_MAX_CSS = 6, SUB_MAX_IMGS = 16, SUB_CONCURRENCY = 4, SUB_DIRECT_MS = 4000, SUB_PROXY_MS = 6000;
@@ -55,13 +55,7 @@ const prefersDark = () => {
   const forced = typeof document !== "undefined" && document.documentElement?.dataset?.theme;
   return forced === "dark" || forced === "light" ? forced === "dark" : typeof window !== "undefined" && !!window.matchMedia?.("(prefers-color-scheme: dark)").matches;
 };
-function capBytes(bytes, cap) {
-  if (bytes.length <= cap) return bytes;
-  let n = cap;
-  while (n > 0 && (bytes[n] & 0xc0) === 0x80) n--;
-  return bytes.subarray(0, n);
-}
-const trimUtf8 = (s, maxB) => TD.decode(capBytes(TE.encode(String(s || "")), maxB));
+const trimUtf8 = (s, maxB) => TD.decode(H.boundedUtf8(s, maxB));
 
 // Pure-Alien shell helpers (delegate to lazy alien_browser_media.wasm when loaded; sync cold fallback otherwise).
 export function urlBarWithWasm(mw, rawUrl, via = "", title = "") {
@@ -88,7 +82,7 @@ export function urlBarWithWasm(mw, rawUrl, via = "", title = "") {
 const classifyBuiltinUrl = (url) => {
   if (url === "about:pdf" || url === "about:audio") return "lazy";
   if (!url.startsWith("aml://")) return null;
-  const k = url.slice(6).replace(/\/+$/, "");
+  const [, k = "/"] = /^aml:\/\/([^/]*)\/*$/.exec(url) || [];
   if (!k || k === "home" || k === "newtab") return "home";
   if (k === "html-js-demo") return "html-js-demo";
   return k === "aml-demo" || k === "dashboard" ? "lazy" : "not-found";
@@ -359,23 +353,22 @@ export async function fetchUrlHtml(rawUrl, signal, onPartial = null, getMediaWas
 }
 
 export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = null) {
-  let claimed = null, settled = false, remaining = attempts.length, onParentAbort = null;
+  let claimed = null, settled = false, remaining = attempts.length, held = null;
   const ctls = attempts.map(() => new AbortController());
-  let held = null;
   return new Promise((resolve, reject) => {
     const finish = (fn, v) => { if (settled) return; settled = true; ctls.forEach((c) => c.abort()); signal?.removeEventListener("abort", onParentAbort); fn(v); };
-    onParentAbort = () => finish(reject, new DOMException("aborted", "AbortError"));
+    const onParentAbort = () => finish(reject, new DOMException("aborted", "AbortError"));
     if (signal) { if (signal.aborted) { onParentAbort(); return; } signal.addEventListener("abort", onParentAbort, { once: true }); }
+    if (!remaining) return finish(reject, lastErr || new Error("network error"));
     attempts.forEach((a, idx) => {
-      const emit = onPartial ? (info) => { if (!settled) { if (claimed === null) claimed = idx; if (claimed === idx) onPartial(info); } } : null;
-      start(a, ctls[idx].signal, emit).then(
-        (res) => { if (claimed === null || claimed === idx) finish(resolve, res); else if (!settled) held ||= { res }; },
-        (err) => {
-          if (settled) return;
-          if (claimed === idx) { claimed = null; if (held) return finish(resolve, held.res); }
-          if (--remaining === 0) finish(reject, err || new Error("network error"));
-        },
-      );
+      const emit = onPartial ? (info) => { if (!settled && (claimed ??= idx) === idx) onPartial(info); } : null;
+      start(a, ctls[idx].signal, emit).then((res) => {
+        if (claimed === null || claimed === idx) finish(resolve, res); else if (!settled) held ||= { res };
+      }, (err) => {
+        if (settled) return;
+        if (claimed === idx) { claimed = null; if (held) return finish(resolve, held.res); }
+        if (!--remaining) finish(reject, err || new Error("network error"));
+      });
     });
   });
 }
@@ -422,7 +415,7 @@ export async function readBoundedBytes(resp, maxBytes) {
 }
 
 // ---------------------------------------------------------------------------
-// Browser shell (thin DOM/Canvas/OPFS/Fetch/WebAudio shim)
+// Browser shell (thin shim)
 // ---------------------------------------------------------------------------
 
 async function boot() {
@@ -494,7 +487,7 @@ async function boot() {
   }
   const REQUIRED_IMGDEC_EXPORTS = ["alien_wasm_alloc", "alien_wasm_free", "browser_imgdec_decode_image_rgba", "browser_imgdec_decode_data_uri_rgba", "browser_imgdec_inline_media_json"];
   const loadShellWasm = makeLazyWasm({
-    url: `./alien_browser_media.wasm?v=${ASSET_VER}.1`, label: "Loading alien_browser_media.wasm...",
+    url: `./alien_browser_media.wasm?v=${ASSET_VER}`, label: "Loading alien_browser_media.wasm...",
     maxMem: RECYCLE_BYTES, validate: H.tryCompileAndValidateMediaWasm,
     setRef: (w) => { mediaWasm = w; }, onReady: (mw) => loadFontSlot(mw, "browser_media_load_font", 0, fontBytes[0]),
   });
@@ -521,15 +514,14 @@ async function boot() {
 
   async function runLazyJsForDoc(d, clickKey = "", evSpec = "") {
     if (!d || d.kind !== "html" || !W.e.browser_web_apply_js_state_json) return null;
-    const gen = d.loadGen || 0, stale = () => S.doc !== d || (d.loadGen || 0) !== gen;
-    if (stale()) return null;
+    const current = G.watchLoad(S, d); if (!current()) return null;
     try {
       const JW = await loadJsWasm();
-      if (stale() || !JW?.e?.browser_js_exec_page_json) return null;
-      const base = d.base || d.url || "", htmlStr = d.src || "", htmlBytes = capBytes(TE.encode(htmlStr), MAX_DOC_BYTES), stateJson = JSON.stringify(d.jsState || {});
+      if (!current() || !JW?.e?.browser_js_exec_page_json) return null;
+      const base = d.base || d.url || "", htmlStr = d.src || "", htmlBytes = H.boundedUtf8(htmlStr, MAX_DOC_BYTES), stateJson = JSON.stringify(d.jsState || {});
       if (!d.effectiveCsp) {
         d.effectiveCsp = htmlStr.toLowerCase().includes("content-security-policy") ? combinePageCspWithWasm(d.headerCsp || "", htmlStr, await loadShellWasm().catch(() => null)) : (d.headerCsp || "'self'");
-        if (stale()) return null;
+        if (!current()) return null;
       }
       // Forward the Alien event envelope unchanged across the two isolated memories.
       const execJs = () => JW.callStrJson("browser_js_exec_page_json",
@@ -545,10 +537,10 @@ async function boot() {
             try { fetched[rawUrl] = fetched[resolvedUrl] = (await fetchTextStream(resolvedUrl, null, DIRECT_TIMEOUT_MS, { redirect: "error" }, null, false, null, mw)).slice(0, 65536); } catch {}
           }
         }
-        if (stale()) return null;
+        if (!current()) return null;
         if (Object.keys(fetched).length) { d.jsFetchCache = { ...(d.jsFetchCache || {}), ...fetched }; if (clickKey || evSpec || !d.jsBooted) reply = execJs(); }
       }
-      return reply?.value?.ok && !stale() && applyJsPayload(d, reply.value, { jsBooted: true }, reply.wire) ? reply.value : null;
+      return reply?.value?.ok && current() && applyJsPayload(d, reply.value, { jsBooted: true }, reply.wire) ? reply.value : null;
     } catch (err) { console.warn("lazy JS execution skipped:", err); return null; }
   }
 
@@ -667,7 +659,7 @@ async function boot() {
         const info = mediaWasm.callStrJson("browser_media_load_pdf_json", [d.url, pdfBytes], [S.cssW, S.cssH, dark]);
         if (info?.ok && info.html) {
           d.title = info.title || d.title || "PDF Document"; d.meta = info;
-          r = renderHtmlBuf("about:pdf", capBytes(TE.encode(info.html), MAX_DOC_BYTES), dark, need);
+          r = renderHtmlBuf("about:pdf", H.boundedUtf8(info.html, MAX_DOC_BYTES), dark, need);
           if (!syncWebMeta(null)) S.contentH = Math.max(S.cssH, info.content_h | 0);
         } else r = { n: -1, error: info?.error || "PDF decode failed" };
       } else {
@@ -676,7 +668,7 @@ async function boot() {
         r = W.call("browser_web_scroll_rgba", [S.scrollY, ...renderArgsHtml()], W.frame, need, true);
       }
     } else if (d.kind === "html") {
-      const base = d.base || d.url, dark = (d.themed || base.startsWith("aml:") || base.startsWith("about:")) && prefersDark() ? 1 : 0, html = capBytes(TE.encode(d.src), MAX_DOC_BYTES);
+      const base = d.base || d.url, dark = (d.themed || base.startsWith("aml:") || base.startsWith("about:")) && prefersDark() ? 1 : 0, html = H.boundedUtf8(d.src, MAX_DOC_BYTES);
       r = renderHtmlBuf(base, html, dark, need); syncWebMeta(d, true);
       if (wasmProfile === "lean-web" && d.jsBooted && d.jsLastApplyJson && W.e.browser_web_apply_js_state_json) {
         const applied = W.callStrJson("browser_web_apply_js_state_json", [d.jsLastApplyJson]);
@@ -688,7 +680,7 @@ async function boot() {
     syncScrollHeight(); finishFrame(r, need, t0); scheduleRecycle(false);
   }
   function paintAml(need) {
-    const d = S.doc, src = capBytes(TE.encode(d.src), MAX_AML_BYTES), TW = W.e.browser_render_aml_hidpi_rgba ? W : mediaWasm;
+    const d = S.doc, src = H.boundedUtf8(d.src, MAX_AML_BYTES), TW = W.e.browser_render_aml_hidpi_rgba ? W : mediaWasm;
     S.contentH = S.cssH + AML_MAX_SCROLL;
     if (!TW?.e?.browser_render_aml_hidpi_rgba) { loadMediaWasm().then(() => { if (S.doc === d) repaint(); }).catch(() => {}); return { n: 0, error: null }; }
     const r = TW.withStrings([src], (s) =>
@@ -814,23 +806,21 @@ async function boot() {
     S.nav?.abort();
     const ctl = new AbortController(), seq = ++S.navSeq, prev = snapshot(), biKind = classifyBuiltinUrl(url);
     S.nav = ctl; S.hostRealmEpoch = (S.hostRealmEpoch || 0) + 1; let pushed = false;
+    const current = () => seq === S.navSeq && !ctl.signal.aborted;
     const commit = (doc) => {
-      if (seq !== S.navSeq) return;
+      if (!current()) return;
       if (!pushed) { if (push && prev) { S.back.push(prev); S.fwd = []; } pushed = true; }
       updateNavButtons(); show(doc);
       if (doc.via !== "error" && doc.via !== "blocked" && !doc.streaming) recordHistory(doc.url, tabTitle(doc));
     };
-    const commitPdf = (uPdf, bytes, via, t0) => {
-      if (!ctl.signal.aborted && seq === S.navSeq) {
-        commit({ kind: "pdf", url: uPdf, pdfBytes: bytes, title: uPdf.split("/").pop() || "PDF", via, fetchMs: performance.now() - t0 });
-      }
-    };
+    const commitPdf = (url, pdfBytes, via, t0) =>
+      commit({ kind: "pdf", url, pdfBytes, title: url.split("/").pop() || "PDF", via, fetchMs: performance.now() - t0 });
     pill.classList.remove("show"); setUrlBar(url, biKind ? "builtin" : "loading");
     if (biKind) {
       setLoading(false); S.nav = null;
       S.urlAudit = { ok: true, canonical: url, origin: url.startsWith("about:") ? "about:" : "aml://", builtin: true };
       const res = await resolveBuiltinDoc(url, biKind, true);
-      if (seq !== S.navSeq) return;
+      if (!current()) return;
       commit(res.doc);
       if (res.wav) decodeAndLoadWav(res.wav, "440 Hz C-Major Chime (about:audio)").catch(() => {});
       return;
@@ -848,7 +838,7 @@ async function boot() {
     try {
       if (isPdfUrlOrType(canonical, "")) { const { bytes, via } = await fetchPdf(canonical); commitPdf(canonical, bytes, via, t0); return; }
       const onPartial = ({ html, via, themed, effectiveUrl, received, total }) => {
-        if (ctl.signal.aborted || seq !== S.navSeq) return;
+        if (!current()) return;
         const pct = total > 0 ? 18 + Math.min(72, Math.round((received / total) * 72)) : Math.min(86, 18 + Math.round(Math.log2(1 + received / 1024) * 11));
         setProgress(pct); badge.textContent = `${Math.max(1, Math.round(received / 1024))} KB\u2026`;
         const finalUrl = effectiveUrl || canonical;
@@ -858,7 +848,7 @@ async function boot() {
         else { resetFieldForNewHtml(S, pdoc.src, closeField); S.doc = pdoc; setUrlBar(pdoc.url, pdoc.via); renderDoc(); }
       };
       const { html, via, themed, effectiveUrl, csp } = await fetchUrlHtml(canonical, ctl.signal, onPartial, loadShellWasm, () => mediaWasm);
-      if (ctl.signal.aborted || seq !== S.navSeq) return;
+      if (!current()) return;
       const finalUrl = effectiveUrl || canonical;
       if (html.startsWith("%PDF-")) {
         let pdfBytes = null; try { pdfBytes = (await fetchPdf(finalUrl))?.bytes || null; } catch {}
@@ -873,7 +863,7 @@ async function boot() {
         if (keepY) scrollTo(keepY); startSubresources(); if (S.find.open) runFind(false); if (!drawerMarkup.hidden) syncMarkup(true);
       } else commit(finalDoc);
     } catch (err) {
-      if (!ctl.signal.aborted && seq === S.navSeq) {
+      if (current()) {
         const msg = "The page could not be fetched directly or through the public CORS gateways. It may block cross-origin reads, or you may be offline.";
         commit(errDoc(canonical, "This site can't be reached", msg, String(err?.message || err), "error", { title: "Can't reach this page" }));
       }
@@ -937,7 +927,7 @@ async function boot() {
     } else {
       const TW = W.e.browser_aml_hidpi_click_json ? W : mediaWasm;
       if (!TW?.e?.browser_aml_hidpi_click_json) return;
-      const r = TW.callStrJson("browser_aml_hidpi_click_json", [capBytes(TE.encode(d.src), MAX_AML_BYTES)], [S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, x, y]);
+      const r = TW.callStrJson("browser_aml_hidpi_click_json", [H.boundedUtf8(d.src, MAX_AML_BYTES)], [S.stateN, S.scrollY, S.cssW, S.cssH, S.dprQ4, x, y]);
       if (r?.ok && !followLink(r.nav_url) && r.state_n !== S.stateN) { S.stateN = r.state_n; repaint(); }
     }
   }
@@ -1061,8 +1051,7 @@ async function boot() {
   }
   async function runOmniboxSearch() {
     const q = urlInput.value.trim(); if (!q || !W) { closeOmniDrop(); return; }
-    const qBytes = capBytes(TE.encode(q), 256);
-    const tbs = tabs.map((t) => [trimUtf8(t?.doc?.url || "", 512), trimUtf8(t?.doc?.title || "", 256)]);
+    const qBytes = H.boundedUtf8(q, 256), tbs = tabs.map((t) => [trimUtf8(t?.doc?.url || "", 512), trimUtf8(t?.doc?.title || "", 256)]);
     let hits = null;
     if (W?.e?.browser_omnibox_search_json) {
       const docs = []; let remaining = 1048576 - 2;
@@ -1109,11 +1098,13 @@ async function boot() {
 
   // ----- Reader Mode, Reader AI & Persistent Library -----
 
+  // A result belongs to one document, navigation and load generation.
+  const stillCurrent = (d, seq = S.navSeq, live = G.watchLoad(S, d)) => () => S.navSeq === seq && live();
   async function extractReaderHtml(src, title) {
     if (W.e.browser_web_reader_mode_json) return W.callJson("browser_web_reader_mode_json", []);
     const mw = await loadMediaWasm().catch(() => null);
     return mw?.e?.browser_media_reader_mode_json
-      ? mw.callStrJson("browser_media_reader_mode_json", [capBytes(TE.encode(src), 2097152), capBytes(TE.encode(title || "Reader"), 1024)], [BigInt(S.cssW), BigInt(prefersDark() ? 1 : 0)])
+      ? mw.callStrJson("browser_media_reader_mode_json", [H.boundedUtf8(src, 2097152), H.boundedUtf8(title || "Reader", 1024)], [BigInt(S.cssW), BigInt(prefersDark() ? 1 : 0)])
       : null;
   }
   async function toggleReaderMode() {
@@ -1124,10 +1115,10 @@ async function boot() {
       Object.assign(d, { readerOn: false, readerOrig: null, loadGen: (d.loadGen || 0) + 1, src: o.src, title: o.title, themed: o.themed, url: o.url, base: o.base });
       btnReader?.setAttribute("aria-pressed", "false"); resetJsDocState(d); renderDoc(); scrollTo(o.scrollY || 0); startSubresources(); showSubPill("Original page restored", 1400); return;
     }
-    const startNavSeq = S.navSeq, startGen = d.loadGen || 0, r = await extractReaderHtml(d.src, d.title);
-    if (S.navSeq !== startNavSeq || S.doc !== d || (d.loadGen || 0) !== startGen) return;
+    const current = stillCurrent(d), r = await extractReaderHtml(d.src, d.title);
+    if (!current()) return;
     if (!r?.ok || !r.html) { showSubPill("Reader Mode unavailable on this page", 1800); return; }
-    d.loadGen = startGen + 1; abortSubresources(); resetJsDocState(d);
+    d.loadGen = (d.loadGen || 0) + 1; abortSubresources(); resetJsDocState(d);
     try { jsWasm?.e?.browser_js_realm_reset_v15?.(); W.e.browser_web_clear_subresources?.(); } catch {}
     d.readerOrig = { src: d.src, title: d.title, themed: d.themed, url: d.url, base: d.base, scrollY: S.scrollY };
     Object.assign(d, { readerOn: true, src: r.html, title: r.title ? `${r.title} (Reader)` : d.title, themed: true, base: "about:reader" });
@@ -1138,7 +1129,7 @@ async function boot() {
 
   let alienFsPersistPromise = null, alienFsQueue = Promise.resolve(), alienFsHydrated = false, readerAiModPromise = null;
   const ensureAlienFsPersist = () => (alienFsPersistPromise ||=
-    Promise.all([import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}.1`), loadShellWasm()])
+    Promise.all([import(`./browser_persist_alienfs.mjs?v=${ASSET_VER}`), loadShellWasm()])
       .then(([m, mw]) => m.createAlienFsPersist("alien_browser_state", mw)).catch(() => null));
   const parseJsonPayload = (u8) => { try { return u8 ? JSON.parse(TD.decode(u8)) : null; } catch { return null; } };
   const importLegacyWal = (host, b64) => (host?.e?.browser_storage_import_wal ? host.callStrJson("browser_storage_import_wal", [bytesFromBase64(b64), WAL_SALT]) : null);
@@ -1266,8 +1257,8 @@ async function boot() {
     const d = S.doc; if (!d || d.live) return;
     const keepY = S.scrollY, repaintKeep = () => { S.scrollY = keepY; renderDoc(); };
     if (d.readerOn && d.readerOrig) {
-      const startNavSeq = S.navSeq, startGen = d.loadGen || 0, r = await extractReaderHtml(d.readerOrig.src, d.readerOrig.title);
-      if (S.navSeq === startNavSeq && S.doc === d && (d.loadGen || 0) === startGen && d.readerOn && r?.ok && r.html) { d.src = r.html; repaintKeep(); }
+      const current = stillCurrent(d), r = await extractReaderHtml(d.readerOrig.src, d.readerOrig.title);
+      if (current() && d.readerOn && r?.ok && r.html) { d.src = r.html; repaintKeep(); }
     } else if (d.kind === "pdf") repaintKeep();
     else if (d.errMeta) { d.src = errorPageWithWasm(mediaWasm, d.errMeta.url, d.errMeta.heading, d.errMeta.detail, d.errMeta.code); repaintKeep(); }
     else {
@@ -1384,7 +1375,7 @@ async function boot() {
     let added = false;
     while (st.cssNext < st.cssRes.length && st.cssRes[st.cssNext] !== undefined) {
       const res = st.cssRes[st.cssNext++];
-      if (res && st.live() && W.callStrRc("browser_web_add_css", [res.url, capBytes(TE.encode(res.text), SUB_CSS_BYTES)]) === 0) { st.cssOk++; added = true; }
+      if (res && st.live() && W.callStrRc("browser_web_add_css", [res.url, H.boundedUtf8(res.text, SUB_CSS_BYTES)]) === 0) { st.cssOk++; added = true; }
     }
     return added;
   }
@@ -1567,12 +1558,12 @@ async function boot() {
     const f = S.find, q = findInput.value.trim(), d = S.doc;
     Object.assign(f, { q, matches: [], truncated: false, amlCount: undefined });
     if (q && isHtmlOrPdfDoc()) {
-      const r = W.callStrJson(W.e.browser_web_find_v12_json ? "browser_web_find_v12_json" : "browser_web_find_json", [capBytes(TE.encode(q), 128)]);
+      const r = W.callStrJson(W.e.browser_web_find_v12_json ? "browser_web_find_v12_json" : "browser_web_find_json", [H.boundedUtf8(q, 128)]);
       f.matches = r?.ok && Array.isArray(r.matches) ? r.matches : []; f.truncated = !!r?.truncated;
       f.contentRev = typeof r?.content_rev === "number" ? r.content_rev : S.presentedContentRev; f.frameId = typeof r?.frame_id === "number" ? r.frame_id : S.presentedFrameId;
     } else if (q && d?.kind === "aml") {
       const TW = W.e.browser_find_in_page_json ? W : mediaWasm;
-      const r = TW?.e?.browser_find_in_page_json ? TW.callStrJson("browser_find_in_page_json", [capBytes(TE.encode(d.src), MAX_AML_BYTES), capBytes(TE.encode(q), 128)]) : null;
+      const r = TW?.e?.browser_find_in_page_json ? TW.callStrJson("browser_find_in_page_json", [H.boundedUtf8(d.src, MAX_AML_BYTES), H.boundedUtf8(q, 128)]) : null;
       f.amlCount = r?.ok ? r.match_count | 0 : 0;
     }
     if (f.idx >= f.matches.length) f.idx = 0; applyFindHud(0, jump && f.matches.length > 0);
@@ -1627,11 +1618,11 @@ async function boot() {
   $("dt-repl-form")?.addEventListener("submit", async (ev) => {
     ev.preventDefault(); const dtReplInput = $("dt-repl-input"), expr = dtReplInput.value.trim(), d = S.doc;
     if (!expr || d?.kind !== "html" || d.streaming) return;
-    const gen = d.loadGen || 0;
+    const current = G.watchLoad(S, d);
     try {
-      const JW = await loadJsWasm(); if (S.doc !== d || (d.loadGen || 0) !== gen || !JW?.e?.browser_js_eval_repl_json) return;
-      const r = JW.callStrJson("browser_js_eval_repl_json", [capBytes(TE.encode(d.src || ""), MAX_DOC_BYTES), d.base || d.url || "", JSON.stringify(d.jsState || {}), expr]);
-      if (!r || S.doc !== d || (d.loadGen || 0) !== gen) return;
+      const JW = await loadJsWasm(); if (!current() || !JW?.e?.browser_js_eval_repl_json) return;
+      const r = JW.callStrJson("browser_js_eval_repl_json", [H.boundedUtf8(d.src, MAX_DOC_BYTES), d.base || d.url || "", JSON.stringify(d.jsState || {}), expr]);
+      if (!r || !current()) return;
       const nextState = r.state || d.jsState || {}, line = `${expr} => ${r.value ?? ""}`, pre = $("dt-console");
       if (pre) pre.textContent = pre.textContent === "(no console output)" ? line : `${pre.textContent}\n${line}`;
       const payload = { state: nextState, logs: r.logs || [], scripts_ran: 1, click_keys: d.jsClickKeys || [], default_prevented: false };
@@ -1645,7 +1636,7 @@ async function boot() {
   function updateDevtools() {
     const d = S.doc; if (!d || drawerDev.hidden) return;
     const os = getOsStatus(), htmlPdf = isHtmlOrPdfDoc(), meta = htmlPdf ? (W.callJson("browser_web_meta_json", []) || {}) : null;
-    const srcBytes = !htmlPdf ? capBytes(TE.encode(d.src), MAX_AML_BYTES) : null, amlTw = W.e.browser_audit_aml_json ? W : mediaWasm;
+    const srcBytes = !htmlPdf ? H.boundedUtf8(d.src, MAX_AML_BYTES) : null, amlTw = W.e.browser_audit_aml_json ? W : mediaWasm;
     const amlRep = !htmlPdf ? (amlTw?.e?.browser_audit_aml_json ? (amlTw.callStrJson("browser_audit_aml_json", [srcBytes]) || { ok: false }) : { ok: false, error: "Loading AML Studio..." }) : null;
     const rep = buildDevtoolsReportWithWasm(mediaWasm, {
       kind: d.kind, os, imgdec_on: !!imgdecWasm, js_on: !!jsWasm, media_on: !!mediaWasm,
@@ -1687,12 +1678,14 @@ async function boot() {
     }],
     [$("btn-reader-ai"), async () => {
       const d = S.doc; if (!d?.src) { showSubPill("Open a page first to summarize", 1600); return; }
+      const current = stillCurrent(d);
       try {
         const [ai, mw] = await Promise.all([readerAiModPromise ||= import(`./browser_reader_ai.mjs?v=${ASSET_VER}`), loadShellWasm()]);
+        if (!current()) return;
         const r = ai.summarizeReaderText(d.src, { maxBullets: 3, title: d.title || "", wasm: mw });
         showSubPill(`AI Summary (${r.wasmTier}/${r.sentences} sents): ${(r.bullets?.[0] || "No summary sentences found").slice(0, 120)}`, 5000);
         $("btn-reader-ai")?.setAttribute("aria-pressed", "true");
-      } catch (err) { showSubPill(`Reader AI error: ${err?.message || err}`, 2200); }
+      } catch (err) { if (current()) showSubPill(`Reader AI error: ${err?.message || err}`, 2200); }
     }],
   ]) el?.addEventListener("click", fn);
   if (btnTheme) {

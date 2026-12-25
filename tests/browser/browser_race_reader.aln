@@ -237,9 +237,11 @@
     (let* ((fn "summarizeReaderText")
            (utf (r/api h "reader" fn (vec (cat "<p>" (s/repeat (r/cp 233) 300) ". Second clean sentence here.</p>") (map "maxBullets" 3 "title" "UTF8" "wasm" (mw)))))
            (huge (r/api h "reader" fn (vec (cat (s/repeat "<p>Alien browser runs fast. " 10000) "</p>") (map "maxBullets" 2 "title" "Huge" "wasm" (mw)))))
+           ;; 4,096 JS characters, but 8,192 UTF-8 bytes: twice the title ABI cap.
+           (wide (r/api h "reader" fn (vec "One clean sentence for a wide title." (map "title" (s/repeat (r/cp 233) 4096) "wasm" (mw)))))
            (html (cat "<html><head><script>alert(1)</script><style>p{color:red}</style></head><body>AlienBrowser compiles into sub-900 KiB cold Wasm32 with zero host imports. "
                       "AlienFS provides crash-atomic A/B OPFS persistence with Castagnoli CRC-32C verification. Lean 4 proves 543 public browser security invariants with zero sorry.</body></html>")))
-      (map "u8Ok" (get utf "ok") "u8Clean" (j/json-bool (clean (get utf "bullets") 0)) "hugeOk" (get huge "ok") "hugeLen" (len (get huge "bullets"))
+      (map "u8Ok" (get utf "ok") "wideOk" (get wide "ok") "u8Clean" (j/json-bool (clean (get utf "bullets") 0)) "hugeOk" (get huge "ok") "hugeLen" (len (get huge "bullets"))
            "sNan" (r/api h "reader" fn (vec "AlienBrowser V14 runs clean offline summaries with bounded memory." (map "maxBullets" (map "$number" "NaN"))))
            "sHtml" (r/api h "reader" fn (vec html (map "maxBullets" 2 "title" "V14"))))))
 

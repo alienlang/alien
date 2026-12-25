@@ -39,6 +39,13 @@
 ;; Maximum input byte budget accepted by media FFI entrypoints (16 MiB).
 (def- max-media-bytes () -> i64 16777216)
 
+;; Reject invalid host ranges before reading any input. Empty strings may use a null pointer.
+(def- bad-input? ((ptr any) (n i64) (max-n i64)) -> bool
+  (or (fx< n 0) (fx> n max-n) (and (fx> n 0) (ffi-ptr-null? ptr))))
+
+;; Only used after the entire set of input buffers passes admission.
+(def- read-opt ((ptr any) (n i64)) -> str !ffi (if (fx= n 0) "" (ffi-read-str ptr n)))
+
 ;; Write byte string into caller linear-memory buffer; returns len or (-1 - len) if resize needed.
 (def- write-out ((s str) (out-buf any) (out-cap i64)) -> i64 !ffi
   (let ((n (len s)))
@@ -569,12 +576,11 @@
 (def browser-media-reader-mode-json ((html-ptr any) (html-len i64) (title-ptr any) (title-len i64)
                                      (vw i64) (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< html-len 0) (fx> html-len 2097152) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
-         (fx< title-len 0) (fx> title-len 1024) (and (fx> title-len 0) (ffi-ptr-null? title-ptr))
+    ((or (bad-input? html-ptr html-len 2097152) (bad-input? title-ptr title-len 1024)
          (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let* ((raw-html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+       (let* ((raw-html (read-opt html-ptr html-len))
               (ttl0 (if (fx= title-len 0) "Reader" (ffi-read-str title-ptr title-len)))
               (_vw1 (clampi vw 240 4096)) (dark? (not (fx= dark 0)))
               (lims (lim/browser-clamp-limits (lim/browser-default-limits)))
@@ -634,12 +640,22 @@
                      (or (lim/lim-se? kind "bookmark") (lim/lim-se? kind "history") (lim/lim-se? kind "tab")))
               (cons (omni/make-omniboxdoc id kind url title vis) acc) acc)))))))
 
+;; The native-document and library-backed omnibox ABIs have different hit caps,
+;; but must agree on index errors and the representation of an empty result.
+(def- omnibox-hits ((docs (list omni/OmniboxDoc)) (q str) (k i64)) -> str
+  (if (null docs) "[]"
+    (match (omni/omnibox-index-build docs)
+      ((res/Err _) "[]")
+      ((res/Ok idx)
+       (match (omni/omnibox-search-json idx q k)
+         ((res/Err _) "[]") ((res/Ok hits) (car hits)))))))
+
 ;; Pure BM25 Omnibox search over bookmarks/history/tabs JSON array (moved off cold boot in Diet Wave 5).
 (def browser-omnibox-search-json ((docs-ptr any) (docs-len i64) (q-ptr any) (q-len i64)
                                   (out-ptr any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< docs-len 2) (fx> docs-len 2097152) (ffi-ptr-null? docs-ptr)
-         (fx< q-len 0) (fx> q-len 256) (and (fx> q-len 0) (ffi-ptr-null? q-ptr))
+         (bad-input? q-ptr q-len 256)
          (fx< out-cap 0)) -1)
     ((fx= q-len 0) (write-out "[]" out-ptr out-cap))
     (t
@@ -647,13 +663,7 @@
        (let* ((raw (ffi-read-str docs-ptr docs-len)) (q (ffi-read-str q-ptr q-len)) (pr (json/parse raw)))
          (if (or (not (car pr)) (not (vecp (cdr pr)))) (write-out "[]" out-ptr out-cap)
            (let ((docs (parse-omnibox-docs (cdr pr) 0 (len (cdr pr)) nil)))
-             (if (null docs) (write-out "[]" out-ptr out-cap)
-               (match (omni/omnibox-index-build docs)
-                 ((res/Err _) (write-out "[]" out-ptr out-cap))
-                 ((res/Ok idx)
-                  (match (omni/omnibox-search-json idx q 12)
-                    ((res/Err _) (write-out "[]" out-ptr out-cap))
-                    ((res/Ok res-pr) (write-out (car res-pr) out-ptr out-cap)))))))))))))
+             (write-out (omnibox-hits docs q 12) out-ptr out-cap))))))))
 
 ;; AML Studio HiDPI helpers (identical layout/atlas/click metrics to Full once `browser_media_load_font` is called).
 (def- session-state-i64 ((s sess/BrowserSession)) -> i64
@@ -878,15 +888,8 @@
   (let* ((n (len s)) (a (sh-skip-ws s 0 n)) (b (sh-rskip-ws s a n)))
     (if (and (fx= a 0) (fx= b n)) s (sub s a b))))
 
-;; Return ASCII-lowercased copy of s in linear O(n) time.
-(def- sh-lower-go ((s str) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (sh-lower-go s (fx+ i 1) n (strbuf-push-byte! sb (sh-ascii-lo (lim/lim-b-at s i))))))
-
-;; Return ASCII-lowercased copy of s.
-(def- sh-lower ((s str)) -> str
-  (sh-lower-go s 0 (len s) (strbuf-new (len s))))
+;; ASCII case folding only: do not change non-ASCII URL or title bytes.
+(def- sh-lower ((s str)) -> str (bytes-ascii-downcase s))
 
 ;; Zero-pad a non-negative integer to 10 decimal digits for PDF xref table entries.
 (def- sh-pad10-go ((s str) (need i64) (sb !strbuf)) -> str
@@ -1229,68 +1232,46 @@
              (sh-split-sents-go s (fx+ i 1) (fx+ i 1) n cnt acc)))
          (sh-split-sents-go s (fx+ i 1) start n cnt acc))))))
 
-;; Populate stopword map by splitting space-delimited packed literal `s[i..n)`.
-(def- sh-stopwords-split ((s str) (i i64) (st i64) (n i64) (m (map str i64))) -> (map str i64)
-  (cond
-    ((fx>= i n) (if (fx> i st) (put m (sub s st i) 1) m))
-    ((fx= (lim/lim-b-at s i) 32)
-     (sh-stopwords-split s (fx+ i 1) (fx+ i 1) n (if (fx> i st) (put m (sub s st i) 1) m)))
-    (t (sh-stopwords-split s (fx+ i 1) st n m))))
+;; The longest stopword is five bytes. Probe a fixed delimiter table only for
+;; eligible tokens; input words contain ASCII letters and digits, never ';'.
+(def- stopword? ((w str)) -> bool
+  (and (fx<= (len w) 5)
+       (lim/tbl-has? ";the;and;for;that;with;this;from;are;was;were;have;has;had;not;but;you;your;can;will;all;into;over;more;than;also;its;they;their;them;been;being;about;which;when;what;where;there;" w)))
 
-;; Build the fixed 38-word English stopword set for extractive sentence scoring.
-(def- sh-stopwords () -> (map str i64)
-  (let ((s "the and for that with this from are was were have has had not but you your can will all into over more than also its they their them been being about which when what where there"))
-    (sh-stopwords-split s 0 0 (len s) (map))))
+;; Tokenize and count in one pass. Saving words in reverse order is fine for a sum.
+;; Treat end of input as a separator so the final word uses the same admission path.
+(def- sentence-tf ((s str) (start i64) (i i64) (words (list str)) (tf (map str i64))) -> (pair (list str) (map str i64))
+  (if (fx> i (len s)) (cons words tf)
+    (let ((b (if (fx= i (len s)) 0 (byte s i))) (next (fx+ i 1)))
+      (if (or (sh-digit? b) (and (fx>= b 97) (fx<= b 122)))
+        (sentence-tf s start next words tf)
+        (let ((w (if (fx>= (fx- i start) 3) (sub s start i) "")))
+          (if (or (fx= (len w) 0) (stopword? w)) (sentence-tf s next next words tf)
+            (sentence-tf s next next (cons w words) (put tf w (fx+ 1 (get-or tf w 0))))))))))
 
-;; Tokenize one sentence into lowercase alphanumeric words of length >= 3 excluding stopwords.
-(def- sh-tok-words-go ((s str) (i i64) (n i64) (sw (map str i64)) (cur !strbuf) (clen i64) (acc (list str))) -> (vec str)
-  (if (fx>= i n)
-    (let ((w (if (fx>= clen 3) (strbuf-to-str cur) "")))
-      (apply vec (reverse (if (and (fx>= (len w) 3) (not (has sw w))) (cons w acc) acc))))
-    (let* ((b (sh-ascii-lo (lim/lim-b-at s i)))
-           (alnum (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57)))))
-      (cond
-        (alnum
-         (sh-tok-words-go s (fx+ i 1) n sw (strbuf-push-byte! cur b) (fx+ clen 1) acc))
-        ((fx> clen 0)
-         (let ((w (strbuf-to-str cur)))
-           (sh-tok-words-go s (fx+ i 1) n sw (strbuf-new 16) 0
-             (if (and (fx>= clen 3) (not (has sw w))) (cons w acc) acc))))
-        (t (sh-tok-words-go s (fx+ i 1) n sw cur 0 acc))))))
+;; Keep sentence order for the lead-position bonus and deterministic tie breaks.
+(def- sh-build-tf-go ((sents (vec str)) (i i64) (wacc (list (list str))) (tf (map str i64)))
+    -> (pair (list (list str)) (map str i64))
+  (if (fx>= i (len sents)) (cons (reverse wacc) tf)
+    (let ((r (sentence-tf (sh-lower (at sents i)) 0 0 nil tf)))
+      (sh-build-tf-go sents (fx+ i 1) (cons (car r) wacc) (cdr r)))))
 
-;; Accumulate token frequencies from one word vector into tf map.
-(def- sh-tf-add-words ((ws (vec str)) (i i64) (n i64) (tf (map str i64))) -> (map str i64)
-  (if (fx>= i n) tf
-    (let* ((w (at ws i)) (c (map-get-or tf w 0)))
-      (sh-tf-add-words ws (fx+ i 1) n (put tf w (fx+ c 1))))))
-
-;; Tokenize all sentences and build corpus term-frequency map in one linear pass.
-(def- sh-build-tf-go ((sents (vec str)) (i i64) (n i64) (sw (map str i64)) (wacc (list (vec str))) (tf (map str i64)))
-    -> (pair (vec (vec str)) (map str i64))
-  (if (fx>= i n)
-    (cons (apply vec (reverse wacc)) tf)
-    (let* ((ws (sh-tok-words-go (at sents i) 0 (len (at sents i)) sw (strbuf-new 16) 0 nil))
-           (tf1 (sh-tf-add-words ws 0 (len ws) tf)))
-      (sh-build-tf-go sents (fx+ i 1) n sw (cons ws wacc) tf1))))
-
-;; Sum term frequencies of all words in ws[i..n).
-(def- sh-sum-tf ((ws (vec str)) (i i64) (n i64) (tf (map str i64)) (acc i64)) -> i64
-  (if (fx>= i n) acc
-    (sh-sum-tf ws (fx+ i 1) n tf (fx+ acc (map-get-or tf (at ws i) 0)))))
+;; Sum frequencies and count words in a single list traversal.
+(def- sh-sum-tf ((ws (list str)) (tf (map str i64)) (acc i64) (count i64)) -> (pair i64 i64)
+  (if (null ws) (cons acc count)
+    (sh-sum-tf (cdr ws) tf (fx+ acc (get-or tf (car ws) 0)) (fx+ count 1))))
 
 ;; Scored sentence entry holding original index and extractive score.
 (struct ShScored (idx i64) (score f64))
 
 ;; Score all sentences using lead-position bonus plus TF normalized by sqrt(word_count).
-(def- sh-score-sents-go ((swords (vec (vec str))) (i i64) (n i64) (tf (map str i64)) (acc (list ShScored))) -> (list ShScored)
-  (if (fx>= i n)
-    (reverse acc)
-    (let* ((ws (at swords i))
-           (wn (len ws))
+(def- sh-score-sents-go ((swords (list (list str))) (i i64) (tf (map str i64)) (acc (list ShScored))) -> (list ShScored)
+  (if (null swords) (reverse acc)
+    (let* ((counts (sh-sum-tf (car swords) tf 0 0)) (wn (cdr counts))
            (lead (cond ((fx= i 0) 1.5) ((fx<= i 2) 0.6) (t 0.0)))
-           (raw (f64+ lead (f64 (sh-sum-tf ws 0 wn tf 0))))
+           (raw (f64+ lead (f64 (car counts))))
            (sc (if (fx> wn 0) (f64/ raw (f64sqrt (f64 wn))) 0.0)))
-      (sh-score-sents-go swords (fx+ i 1) n tf (cons (make-shscored i sc) acc)))))
+      (sh-score-sents-go (cdr swords) (fx+ i 1) tf (cons (make-shscored i sc) acc)))))
 
 ;; Return true iff a ranks strictly ahead of b (higher score, or equal score with lower index).
 (def- sh-scored-before? ((a ShScored) (b ShScored) (by-idx bool)) -> bool
@@ -1328,15 +1309,11 @@
 (def browser-media-summarize-reader-json ((raw-ptr any) (raw-len i64) (title-ptr any) (title-len i64)
                                           (max-bullets i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes))
-         (fx< title-len 0) (fx> title-len 4096) (fx< out-cap 0)
-         (and (fx> raw-len 0) (ffi-ptr-null? raw-ptr))
-         (and (fx> title-len 0) (ffi-ptr-null? title-ptr))) -1)
+    ((or (bad-input? raw-ptr raw-len (max-media-bytes)) (bad-input? title-ptr title-len 4096) (fx< out-cap 0)) -1)
     (t
      (with-arena
        (let* ((cap-len (if (fx> raw-len 131072) 131072 raw-len))
-              (raw (if (fx= cap-len 0) "" (ffi-read-str raw-ptr cap-len)))
-              (title (if (fx= title-len 0) "" (ffi-read-str title-ptr title-len)))
+              (raw (read-opt raw-ptr cap-len)) (title (read-opt title-ptr title-len))
               (clean (sh-strip-html-go raw 0 (len raw) t 0 (strbuf-new 256))))
          (if (fx= (len clean) 0)
            (write-out (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[],\"sentences\":0}") out-buf out-cap)
@@ -1345,9 +1322,8 @@
              (if (fx= ns 0)
                (let ((b0 (if (fx> (len clean) 220) (sub clean 0 (sh-utf8-cut clean 220)) clean)))
                  (write-out (cat (cat (cat (cat "{\"ok\":true,\"mode\":\"extractive\",\"title\":" (json/quote-str title)) ",\"bullets\":[") (json/quote-str b0)) "],\"sentences\":1}") out-buf out-cap))
-               (let* ((sw (sh-stopwords))
-                      (btf (sh-build-tf-go sents 0 ns sw nil (map)))
-                      (scored (sh-score-sents-go (car btf) 0 ns (cdr btf) nil))
+               (let* ((btf (sh-build-tf-go sents 0 nil (map)))
+                      (scored (sh-score-sents-go (car btf) 0 (cdr btf) nil))
                       (k (clampi max-bullets 1 ns))
                       (ranked (sh-sort-scored scored nil))
                       (top-ordered (sh-sort-scored (sh-take-scored ranked k nil) t))
@@ -1383,12 +1359,6 @@
 (def- sh-word-end? ((s str) (idx i64)) -> bool
   (or (fx>= idx (len s)) (not (sh-word-byte? (byte s idx)))))
 
-;; Return true iff s[pos..] starts with exact case-sensitive prefix nd.
-(def- sh-starts-raw? ((s str) (nd str) (pos i64)) -> bool
-  (let ((m (len nd)))
-    (if (or (fx< pos 0) (fx> (fx+ pos m) (len s))) nil
-      (equal (sub s pos (fx+ pos m)) nd))))
-
 ;; Scan uppercase Chromium/network error code suffix [A-Z0-9_]+ ending on a word boundary.
 (def- sh-upper-err-code? ((s str) (i i64) (n i64) (seen bool)) -> bool
   (if (fx>= i n) seen
@@ -1402,24 +1372,19 @@
 ;; Check whether a single Jina header line matches a line-anchored transport/upstream failure marker.
 (def- sh-jina-err-line? ((ln str)) -> bool
   (let* ((t0 (sh-trim ln))
-         (tn (len t0))
-         (lo (sh-lower t0)))
+         (tn (len t0)))
     (cond
       ((fx= tn 0) nil)
-      ((sh-starts-ci? lo "title:" 0)
-       (sh-jina-title-err? (sh-trim (sub lo 6 tn))))
-      ((sh-starts-ci? lo "warning:" 0)
-       (let ((w (sh-trim (sub lo 8 tn))))
+      ((sh-starts-ci? t0 "title:" 0) (sh-jina-title-err? (sh-lower (sh-trim (sub t0 6 tn)))))
+      ((sh-starts-ci? t0 "warning:" 0)
+       (let ((w (sh-trim (sub t0 8 tn))))
          (and (sh-starts-ci? w "target url returned error" 0) (sh-word-end? w 25))))
-      ((and (sh-starts-ci? lo "failed to fetch" 0) (sh-word-end? lo 15)) t)
+      ((and (sh-starts-ci? t0 "failed to fetch" 0) (sh-word-end? t0 15)) t)
       (t
-       (let* ((has-ep (sh-starts-ci? lo "error:" 0))
-              (raw (if has-ep (sh-trim (sub t0 6 tn)) t0))
-              (rlo (sh-lower raw))
-              (rn (len raw)))
-         (or (and (sh-starts-ci? rlo "asyncsocketexception" 0) (sh-word-end? rlo 20))
-             (and (sh-starts-raw? raw "ERR_" 0) (sh-upper-err-code? raw 4 rn nil))
-             (and (sh-starts-raw? raw "net::ERR_" 0) (sh-upper-err-code? raw 9 rn nil))))))))
+       (let* ((raw (if (sh-starts-ci? t0 "error:" 0) (sh-trim (sub t0 6 tn)) t0)) (rn (len raw)))
+         (or (and (sh-starts-ci? raw "asyncsocketexception" 0) (sh-word-end? raw 20))
+             (and (string-eq-at raw 0 "ERR_") (sh-upper-err-code? raw 4 rn nil))
+             (and (string-eq-at raw 0 "net::ERR_") (sh-upper-err-code? raw 9 rn nil))))))))
 
 ;; Scan newline-separated lines in Jina header slice[i..n) for an error line.
 (def- sh-jina-err-lines-go ((s str) (i i64) (n i64)) -> bool
@@ -1721,32 +1686,20 @@
 ;; Convert a Jina Reader Markdown response into a themed, escaped HTML5 page in Pure Alien.
 (def browser-media-jina-to-html ((raw-ptr any) (raw-len i64) (url-ptr any) (url-len i64)
                                  (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes))
-         (fx< url-len 0) (fx> url-len 8192) (fx< out-cap 0)
-         (and (fx> raw-len 0) (ffi-ptr-null? raw-ptr))
-         (and (fx> url-len 0) (ffi-ptr-null? url-ptr))) -1)
-    (t
-     (with-arena
-       (let ((raw (if (fx= raw-len 0) "" (ffi-read-str raw-ptr raw-len)))
-             (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len))))
-         (write-out (sh-jina-to-html raw url (not (fx= dark 0))) out-buf out-cap))))))
+  (jina-out raw-ptr raw-len url-ptr url-len dark out-buf out-cap nil))
 
 ;; Validate Jina Reader payload (rejecting error envelopes with -1) and compile to themed HTML5 in one call.
 (def browser-media-jina-compile ((raw-ptr any) (raw-len i64) (url-ptr any) (url-len i64)
                                  (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (cond
-    ((or (fx<= raw-len 0) (fx> raw-len (max-media-bytes))
-         (fx< url-len 0) (fx> url-len 8192) (fx< out-cap 0)
-         (ffi-ptr-null? raw-ptr)
-         (and (fx> url-len 0) (ffi-ptr-null? url-ptr))) -1)
-    (t
-     (with-arena
-       (let ((raw (ffi-read-str raw-ptr raw-len))
-             (url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len))))
-         (if (sh-is-jina-error? raw raw-len)
-           -1
-           (write-out (sh-jina-to-html raw url (not (fx= dark 0))) out-buf out-cap)))))))
+  (jina-out raw-ptr raw-len url-ptr url-len dark out-buf out-cap t))
+
+;; Both entrypoints share argument admission. Only compile rejects upstream error envelopes.
+(def- jina-out ((rp any) (rn i64) (up any) (un i64) (dark i64) (out any) (cap i64) (check bool)) -> i64 !ffi
+  (if (or (fx< cap 0) (bad-input? rp rn (max-media-bytes)) (bad-input? up un 8192) (and check (fx= rn 0))) -1
+    (with-arena
+      (let ((raw (read-opt rp rn)))
+        (if (and check (sh-is-jina-error? raw rn)) -1
+          (write-out (sh-jina-to-html raw (read-opt up un) (not (fx= dark 0))) out cap))))))
 
 ;; --- Hardened anet-5 CSP connect-src validator & <meta> CSP combiner ---
 
@@ -1888,8 +1841,7 @@
                                    (csp-ptr any) (csp-len i64)) -> i64 !ffi
   (cond
     ((or (fx<= target-len 0) (fx> target-len 8192) (ffi-ptr-null? target-ptr)
-         (fx< base-len 0) (fx> base-len 8192) (and (fx> base-len 0) (ffi-ptr-null? base-ptr))
-         (fx< csp-len 0) (fx> csp-len 65536) (and (fx> csp-len 0) (ffi-ptr-null? csp-ptr))) 0)
+         (bad-input? base-ptr base-len 8192) (bad-input? csp-ptr csp-len 65536)) 0)
     (t
      (with-arena
        (let ((target (ffi-read-str target-ptr target-len))
@@ -2199,13 +2151,11 @@
 (def browser-media-combine-csp ((hdr-ptr any) (hdr-len i64) (html-ptr any) (html-len i64)
                                 (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< hdr-len 0) (fx> hdr-len 65536) (and (fx> hdr-len 0) (ffi-ptr-null? hdr-ptr))
-         (fx< html-len 0) (fx> html-len (max-media-bytes)) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
+    ((or (bad-input? hdr-ptr hdr-len 65536) (bad-input? html-ptr html-len (max-media-bytes))
          (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let ((hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
-             (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len))))
+       (let ((hdr (read-opt hdr-ptr hdr-len)) (html (read-opt html-ptr html-len)))
          (write-out (sh-combine-csp hdr html) out-buf out-cap))))))
 
 ;; Filter up to 8 candidate fetch URLs against combined CSP connect-src + SSRF rules, emitting [[raw,resolved],...].
@@ -2230,9 +2180,8 @@
                                          (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx<= urls-len 0) (fx> urls-len 65536) (ffi-ptr-null? urls-ptr)
-         (fx< base-len 0) (fx> base-len 8192) (and (fx> base-len 0) (ffi-ptr-null? base-ptr))
-         (fx< hdr-len 0) (fx> hdr-len 65536) (and (fx> hdr-len 0) (ffi-ptr-null? hdr-ptr))
-         (fx< html-len 0) (fx> html-len (max-media-bytes)) (and (fx> html-len 0) (ffi-ptr-null? html-ptr))
+         (bad-input? base-ptr base-len 8192) (bad-input? hdr-ptr hdr-len 65536)
+         (bad-input? html-ptr html-len (max-media-bytes))
          (fx< out-cap 0)) -1)
     (t
      (with-arena
@@ -2240,9 +2189,8 @@
          (if (or (not (car pr)) (not (vecp (cdr pr))))
            (write-out "{\"ok\":false,\"csp\":\"'self'\",\"urls\":[]}" out-buf out-cap)
            (let* ((vs (cdr pr))
-                  (base (if (fx= base-len 0) "" (ffi-read-str base-ptr base-len)))
-                  (hdr (if (fx= hdr-len 0) "" (ffi-read-str hdr-ptr hdr-len)))
-                  (html (if (fx= html-len 0) "" (ffi-read-str html-ptr html-len)))
+                  (base (read-opt base-ptr base-len)) (hdr (read-opt hdr-ptr hdr-len))
+                  (html (read-opt html-ptr html-len))
                   (csp (sh-combine-csp hdr html))
                   (lim (let ((n (len vs))) (if (fx> n 8) 8 n)))
                   (ujson (sh-filter-csp-urls-go vs 0 lim base csp t (strbuf-push-byte! (strbuf-new 128) 91))))
@@ -2377,17 +2325,14 @@
                                (det-ptr any) (det-len i64) (code-ptr any) (code-len i64)
                                (dark i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< url-len 0) (fx> url-len 8192) (and (fx> url-len 0) (ffi-ptr-null? url-ptr))
-         (fx< head-len 0) (fx> head-len 1024) (and (fx> head-len 0) (ffi-ptr-null? head-ptr))
-         (fx< det-len 0) (fx> det-len 4096) (and (fx> det-len 0) (ffi-ptr-null? det-ptr))
-         (fx< code-len 0) (fx> code-len 1024) (and (fx> code-len 0) (ffi-ptr-null? code-ptr))
+    ((or (bad-input? url-ptr url-len 8192) (bad-input? head-ptr head-len 1024)
+         (bad-input? det-ptr det-len 4096) (bad-input? code-ptr code-len 1024)
          (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let ((url (if (fx= url-len 0) "" (ffi-read-str url-ptr url-len)))
+       (let ((url (read-opt url-ptr url-len))
              (heading (if (fx= head-len 0) "Error" (ffi-read-str head-ptr head-len)))
-             (detail (if (fx= det-len 0) "" (ffi-read-str det-ptr det-len)))
-             (code (if (fx= code-len 0) "" (ffi-read-str code-ptr code-len))))
+             (detail (read-opt det-ptr det-len)) (code (read-opt code-ptr code-len)))
          (write-out (sh-build-error-page url heading detail code (not (fx= dark 0))) out-buf out-cap))))))
 
 ;; --- 2. Pure-Alien URL Fetch & Proxy Planner (Wikipedia REST + CORS Relays) ---
@@ -2527,17 +2472,19 @@
 
 ;; --- 3. Pure-Alien O(n) Bookmark & History Sanitization, Dedup & Quota Engine ---
 
-;; Append sanitized [url, title] pairs from JSON array arr[i..n) onto reversed accumulator acc.
+;; All library, history and omnibox inputs share the same [url, title] shape.
+;; Preserve long URLs until the caller decides whether to reject or truncate.
+(def- entry-pair ((item any) (title-cap i64)) -> (? (pair str str))
+  (if (not (and (vecp item) (fx= (len item) 2))) nil
+    (let ((url (at item 0)) (title (at item 1)))
+      (if (and (stringp url) (fx> (len url) 0))
+        (cons url (sh-utf8-cap (if (and (stringp title) (fx> (len title) 0)) title url) title-cap)) nil))))
+
+;; Append only persistable entries to a newest-first accumulator.
 (def- sh-collect-pairs-go ((arr any) (i i64) (n i64) (acc (list (pair str str)))) -> (list (pair str str))
   (if (fx>= i n) acc
-    (let ((it (at arr i)))
-      (if (and (vecp it) (fx= (len it) 2) (stringp (at it 0)))
-        (let* ((u (at it 0)) (t0 (if (stringp (at it 1)) (at it 1) u)))
-          (if (and (fx> (len u) 0) (fx<= (len u) 4000))
-            (let ((tt (sh-utf8-cap (if (fx> (len t0) 0) t0 u) 4000)))
-              (sh-collect-pairs-go arr (fx+ i 1) n (cons (cons u tt) acc)))
-            (sh-collect-pairs-go arr (fx+ i 1) n acc)))
-        (sh-collect-pairs-go arr (fx+ i 1) n acc)))))
+    (let ((p (entry-pair (at arr i) 4000)))
+      (sh-collect-pairs-go arr (fx+ i 1) n (if (and p (fx<= (len (car p)) 4000)) (cons p acc) acc)))))
 
 ;; Walk newest-first list rev keeping first occurrence per URL in O(n) via HAMT map up to cap entries.
 (def- sh-dedup-newest-go ((rev (list (pair str str))) (seen (map str bool)) (cnt i64) (cap i64)
@@ -2575,7 +2522,7 @@
     (strbuf-to-str (strbuf-push-byte! sb 93))
     (let* ((p (car ps))
            ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-           ((sb2 !strbuf) (strbuf-push-str! sb1 (cat (cat (cat (cat "[" (json/quote-str (car p))) ",") (json/quote-str (cdr p))) "]"))))
+           ((sb2 !strbuf) (strbuf-push-str! sb1 (sh-card-json (car p) (cdr p)))))
       (sh-pairs-json-go (cdr ps) nil sb2))))
 
 ;; Serialize list of (url . title) pairs as JSON array string.
@@ -2592,11 +2539,11 @@
 
 ;; Halve oldest history entries until {"bookmarks":...,"history":...} fits within max-bytes (O(n) linear quota trim).
 (def- sh-fit-lib-quota ((bm-j str) (hist (list (pair str str))) (max-b i64))
-    -> (res/Result (pair (list (pair str str)) str) str)
+    -> (res/Result (pair str str) str)
   (let* ((hj (sh-pairs-json hist))
-         (blob (cat (cat (cat (cat "{\"bookmarks\":" bm-j) ",\"history\":") hj) "}")))
+         (blob (cat "{\"bookmarks\":" bm-j ",\"history\":" hj "}")))
     (cond
-      ((or (fx<= max-b 0) (fx<= (len blob) max-b)) (res/Ok (cons hist blob)))
+      ((or (fx<= max-b 0) (fx<= (len blob) max-b)) (res/Ok (cons hj blob)))
       ((null hist) (res/Err "ERR_QUOTA: 256 KiB ceiling exceeded"))
       (t (let* ((hn (sh-count-pairs hist 0))
                 (drop-n (lim/lim-fxd (fx+ hn 1) 2)))
@@ -2607,95 +2554,61 @@
   (if (not (mapp delta))
     (cons "saved" bms)
     (let ((rem (get-or delta "remove" nil))
-          (tog (get-or delta "toggle" nil)))
+          (tog (entry-pair (get-or delta "toggle" nil) 4000)))
       (cond
         ((and (stringp rem) (fx> (len rem) 0))
          (cons "removed" (sh-remove-pair-go bms rem nil)))
-        ((and (vecp tog) (fx= (len tog) 2) (stringp (at tog 0)))
-         (let* ((u (at tog 0))
-                (t0 (if (stringp (at tog 1)) (at tog 1) u)))
-           (cond
-             ((fx= (len u) 0) (cons "saved" bms))
-             ((fx> (len u) 4000) (cons "too_long" bms))
-             ((sh-has-pair-url? bms u) (cons "removed" (sh-remove-pair-go bms u nil)))
-             ((fx>= (sh-count-pairs bms 0) cap) (cons "full" bms))
-             (t (cons "added" (reverse (cons (cons u (sh-utf8-cap (if (fx> (len t0) 0) t0 u) 4000))
-                                             (reverse bms))))))))
-        (t (cons "saved" bms))))))
+        ((null tog) (cons "saved" bms))
+        ((fx> (len (car tog)) 4000) (cons "too_long" bms))
+        ((sh-has-pair-url? bms (car tog)) (cons "removed" (sh-remove-pair-go bms (car tog) nil)))
+        ((fx>= (sh-count-pairs bms 0) cap) (cons "full" bms))
+        (t (cons "added" (reverse (cons tog (reverse bms)))))))))
+
+;; Absent state is an empty object. Invalid JSON and non-object roots fail closed.
+(def- read-library ((ptr any) (n i64)) -> any !ffi
+  (if (fx= n 0) (map)
+    (let ((r (json/parse (ffi-read-str ptr n)))) (if (and (car r) (mapp (cdr r))) (cdr r) nil))))
 
 ;; Sanitize, merge, deduplicate, apply delta, cap (<= 256), and quota-trim bookmarks & history in Pure Alien.
 (def browser-media-library-apply-json ((st-ptr any) (st-len i64) (inc-ptr any) (inc-len i64)
                                        (del-ptr any) (del-len i64) (max-entries i64) (max-blob i64)
                                        (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< st-len 0) (fx> st-len 2097152) (and (fx> st-len 0) (ffi-ptr-null? st-ptr))
-         (fx< inc-len 0) (fx> inc-len 2097152) (and (fx> inc-len 0) (ffi-ptr-null? inc-ptr))
-         (fx< del-len 0) (fx> del-len 65536) (and (fx> del-len 0) (ffi-ptr-null? del-ptr))
+    ((or (bad-input? st-ptr st-len 2097152) (bad-input? inc-ptr inc-len 2097152) (bad-input? del-ptr del-len 65536)
          (fx< out-cap 0)) -1)
     (t
      (with-arena
        (let* ((cap (clampi max-entries 1 256))
-              (st-pr (if (fx> st-len 0) (json/parse (ffi-read-str st-ptr st-len)) (cons t nil)))
-              (inc-pr (if (fx> inc-len 0) (json/parse (ffi-read-str inc-ptr inc-len)) (cons t nil)))
-              (del-pr (if (fx> del-len 0) (json/parse (ffi-read-str del-ptr del-len)) (cons t nil)))
-              (bad-in (or (and (fx> st-len 0) (not (and (car st-pr) (mapp (cdr st-pr)))))
-                          (and (fx> inc-len 0) (not (and (car inc-pr) (mapp (cdr inc-pr)))))
-                          (and (fx> del-len 0) (not (and (car del-pr) (mapp (cdr del-pr))))))))
-         (if bad-in
+              (st (read-library st-ptr st-len)) (inc (read-library inc-ptr inc-len)) (del (read-library del-ptr del-len)))
+         (if (or (null st) (null inc) (null del))
            (write-out "{\"ok\":false,\"error\":\"ERR_BAD_JSON\"}" out-buf out-cap)
-           (let* ((st (cdr st-pr))
-                  (inc (cdr inc-pr))
-                  (del (cdr del-pr))
-                  (bms0 (sh-merge-pair-vecs (if (mapp inc) (get-or inc "bookmarks" nil) nil)
-                                            (if (mapp st) (get-or st "bookmarks" nil) nil) cap))
-                  (hist0 (sh-merge-pair-vecs (if (mapp inc) (get-or inc "history" nil) nil)
-                                             (if (mapp st) (get-or st "history" nil) nil) cap))
+           (let* ((bms0 (sh-merge-pair-vecs (get-or inc "bookmarks" nil) (get-or st "bookmarks" nil) cap))
+                  (hist0 (sh-merge-pair-vecs (get-or inc "history" nil) (get-or st "history" nil) cap))
                   (bm-res (sh-apply-bm-delta bms0 del cap))
                   (action (car bm-res))
                   (bms1 (cdr bm-res))
-                  (ha (if (mapp del) (get-or del "histAdd" nil) nil))
-                  (hist1 (if (and (vecp ha) (fx= (len ha) 2) (stringp (at ha 0))
-                                  (fx> (len (at ha 0)) 0) (fx<= (len (at ha 0)) 4000))
-                           (let* ((u (at ha 0)) (t0 (if (stringp (at ha 1)) (at ha 1) u))
-                                  (tt (sh-utf8-cap (if (fx> (len t0) 0) t0 u) 4000))
-                                  (rev (cons (cons u tt) (reverse hist0))))
-                             (sh-dedup-newest-go rev (map) 0 cap nil))
-                           hist0))
+                  (ha (entry-pair (get-or del "histAdd" nil) 4000))
+                  (hist1 (if (and ha (fx<= (len (car ha)) 4000))
+                           (sh-dedup-newest-go (cons ha (reverse hist0)) (map) 0 cap nil) hist0))
                   (bm-j (sh-pairs-json bms1)))
              (match (sh-fit-lib-quota bm-j hist1 max-blob)
-               ((res/Err e)
-                (write-out (cat (cat "{\"ok\":false,\"error\":" (json/quote-str e)) "}") out-buf out-cap))
+               ((res/Err e) (err-out e out-buf out-cap))
                ((res/Ok qr)
-                (let* ((hist-final (car qr))
-                       (blob (cdr qr))
-                       (hj (sh-pairs-json hist-final)))
+                (let ((hj (car qr)) (blob (cdr qr)))
                   (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"action\":" (json/quote-str action)) ",\"bookmarks\":") bm-j) ",\"history\":") hj) ",\"blob_json\":") (json/quote-str blob)) ",\"blob_bytes\":") (str (len blob))) "}")
                              out-buf out-cap)))))))))))
 
 ;; --- 4. Pure-Alien BM25 Omnibox Corpus Builder & Query Engine ---
 
-;; Append up to rem OmniboxDocs from JSON [url, title] pair array with UTF-8 bounded URL/title lengths.
-(def- sh-omni-add-pairs ((arr any) (i i64) (n i64) (kind str) (visits i64) (id i64) (rem i64)
-                         (acc (list omni/OmniboxDoc))) -> (pair i64 (pair i64 (list omni/OmniboxDoc)))
-  (if (or (fx>= i n) (fx<= rem 0))
-    (cons id (cons rem acc))
-    (let ((it (at arr i)))
-      (if (and (vecp it) (fx= (len it) 2) (stringp (at it 0)) (fx> (len (at it 0)) 0))
-        (let* ((u (sh-utf8-cap (at it 0) 512))
-               (t0 (if (and (stringp (at it 1)) (fx> (len (at it 1)) 0)) (at it 1) u))
-               (tt (sh-utf8-cap t0 256)))
-          (sh-omni-add-pairs arr (fx+ i 1) n kind visits (fx+ id 1) (fx- rem 1)
-            (cons (omni/make-omniboxdoc id kind u tt visits) acc)))
-        (sh-omni-add-pairs arr (fx+ i 1) n kind visits id rem acc)))))
-
-;; Append built-in AlienBrowser demo/bookmark entries to OmniboxDoc accumulator up to remaining budget.
-(def- sh-omni-add-builtins ((bs (list (pair str str))) (id i64) (rem i64)
-                            (acc (list omni/OmniboxDoc))) -> (list omni/OmniboxDoc)
-  (if (or (null bs) (fx<= rem 0))
-    (reverse acc)
-    (let ((p (car bs)))
-      (sh-omni-add-builtins (cdr bs) (fx+ id 1) (fx- rem 1)
-        (cons (omni/make-omniboxdoc id "bookmark" (car p) (cdr p) 2) acc)))))
+;; The next one-based id is also the global 1024-document budget. Invalid
+;; entries consume neither an id nor a place in the ranking.
+(def- add-docs ((arr any) (i i64) (n i64) (kind str) (visits i64) (id i64) (acc (list omni/OmniboxDoc)))
+    -> (pair i64 (list omni/OmniboxDoc))
+  (if (or (fx> id 1024) (fx>= i n)) (cons id acc)
+    (let ((p (entry-pair (at arr i) 256)))
+      (if (null p) (add-docs arr (fx+ i 1) n kind visits id acc)
+        (add-docs arr (fx+ i 1) n kind visits (fx+ id 1)
+          (cons (omni/make-omniboxdoc id kind (sh-utf8-cap (car p) 512) (cdr p) visits) acc))))))
 
 ;; Keep the public query ABI's strict one MiB rejection boundary.
 (def browser-media-omnibox-query-json ((st-ptr any) (st-len i64) (q-ptr any) (q-len i64)
@@ -2707,36 +2620,30 @@
 (def browser-media-omnibox-host-json ((st-ptr any) (st-len i64) (q-ptr any) (q-len i64)
                                       (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< st-len 0) (fx> st-len 2621440) (and (fx> st-len 0) (ffi-ptr-null? st-ptr))
+    ((or (bad-input? st-ptr st-len 2621440)
          (fx<= q-len 0) (fx> q-len 256) (ffi-ptr-null? q-ptr) (fx< out-cap 0)) -1)
     (t
      (with-arena
        (let* ((q (ffi-read-str q-ptr q-len))
-              (pr (if (fx> st-len 0) (json/parse (ffi-read-str st-ptr st-len)) (cons nil nil)))
-              (obj (if (and (car pr) (mapp (cdr pr))) (cdr pr) nil))
-              (bms (if (mapp obj) (get-or obj "bookmarks" nil) nil))
-              (his (if (mapp obj) (get-or obj "history" nil) nil))
-              (tbs (if (mapp obj) (get-or obj "tabs" nil) nil))
+              (state (read-library st-ptr st-len)) (obj (if (null state) (map) state))
+              (bms (get-or obj "bookmarks" nil))
+              (his (get-or obj "history" nil))
+              (tbs (get-or obj "tabs" nil))
               (counts (if (fx> st-len 1048576) (demo/corpus-counts bms his tbs)
                         (vec (if (vecp bms) (len bms) 0) (if (vecp his) (len his) 0) (if (vecp tbs) (len tbs) 0))))
-              (r1 (sh-omni-add-pairs bms 0 (at counts 0) "bookmark" 10 1 1024 nil))
-              (r2 (sh-omni-add-pairs his 0 (at counts 1) "history" 3 (car r1) (car (cdr r1)) (cdr (cdr r1))))
-              (r3 (sh-omni-add-pairs tbs 0 (at counts 2) "tab" 5 (car r2) (car (cdr r2)) (cdr (cdr r2))))
-              (builtins (list
-                          (cons "aml://home" "AlienBrowser Home")
-                          (cons "about:pdf" "Pure Alien Zero-Cap PDF Viewer Demo")
-                          (cons "about:audio" "Pure Alien WAV/FLAC PCM Audio Demo")
-                          (cons "aml://html-js-demo" "Interactive JS-DOM Demo (classList, dataset, setTimeout, fetch)")
-                          (cons "aml://aml-demo" "Native AML v1 Binary (.amlb) Demo")
-                          (cons "https://example.com/" "Example Domain")
-                          (cons "https://en.wikipedia.org/wiki/WebAssembly" "WebAssembly - Wikipedia")))
-              (docs (sh-omni-add-builtins builtins (car r3) (car (cdr r3)) (cdr (cdr r3)))))
-         (match (omni/omnibox-index-build docs)
-           ((res/Err _) (write-out "[]" out-buf out-cap))
-           ((res/Ok idx)
-            (match (omni/omnibox-search-json idx q 8)
-              ((res/Err _) (write-out "[]" out-buf out-cap))
-              ((res/Ok j) (write-out (car j) out-buf out-cap))))))))))
+              (r1 (add-docs bms 0 (at counts 0) "bookmark" 10 1 nil))
+              (r2 (add-docs his 0 (at counts 1) "history" 3 (car r1) (cdr r1)))
+              (r3 (add-docs tbs 0 (at counts 2) "tab" 5 (car r2) (cdr r2)))
+              (builtins (vec
+                          (vec "aml://home" "AlienBrowser Home")
+                          (vec "about:pdf" "Pure Alien Zero-Cap PDF Viewer Demo")
+                          (vec "about:audio" "Pure Alien WAV/FLAC PCM Audio Demo")
+                          (vec "aml://html-js-demo" "Interactive JS-DOM Demo (classList, dataset, setTimeout, fetch)")
+                          (vec "aml://aml-demo" "Native AML v1 Binary (.amlb) Demo")
+                          (vec "https://example.com/" "Example Domain")
+                          (vec "https://en.wikipedia.org/wiki/WebAssembly" "WebAssembly - Wikipedia")))
+              (all (add-docs builtins 0 (len builtins) "bookmark" 2 (car r3) (cdr r3))))
+         (write-out (omnibox-hits (reverse (cdr all)) q 8) out-buf out-cap))))))
 
 ;; --- 5. Pure-Alien DevTools Frame Stats, Shield Banner & Report Formatter ---
 
@@ -2803,25 +2710,21 @@
                       "Full Wasm32")))
     (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (json/quote-str (cat "AlienBrowser v" ver))) ",") (json/quote-str (if v2 "ANET-v2 (60 obj) + AOSN1 #3" "ANET-5 + AOSN1 #3"))) ",") (json/quote-str (if conf "AOSD1 Tab SUB Confined" "AOSD1 Unconfined"))) ",") (json/quote-str (cat (str l4) " Lean 4 Proofs"))) ",") (json/quote-str (cat (str sec) " Security Assertions"))) ",") (json/quote-str (if opfs "AlienFS OPFS A/B CRC32C" "ADML-v1 WAL"))) ",") (json/quote-str (if rai "Reader AI (Opt-In Lazy)" "Reader Mode"))) ",") (json/quote-str tier-chip)) "]")))
 
-;; Join JSON string array with newline separator, returning fallback when empty.
-(def- sh-join-str-vec ((v any) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
-    (let* ((el (at v i))
-           (s (if (stringp el) el ""))
-           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 10) sb)))
-      (sh-join-str-vec v (fx+ i 1) n (strbuf-push-str! sb1 s)))))
-
-;; Format AML audit findings JSON array as "code: detail" lines.
-(def- sh-join-findings ((v any) (i i64) (n i64) (sb !strbuf)) -> str
-  (if (fx>= i n)
-    (strbuf-to-str sb)
+;; Join console strings or AML findings, retaining an empty line for malformed entries.
+(def- console-lines ((v any) (i i64) (findings bool) (sb !strbuf)) -> str
+  (if (fx>= i (len v)) (strbuf-to-str sb)
     (let* ((it (at v i))
-           (ln (if (mapp it) (cat (cat (json-str-or it "code" "?") ": ") (json-str-or it "detail" "")) ""))
-           ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 10) sb)))
-      (sh-join-findings v (fx+ i 1) n (strbuf-push-str! sb1 ln)))))
+           (ln (cond ((not findings) (if (stringp it) it ""))
+                     ((mapp it) (cat (json-str-or it "code" "?") ": " (json-str-or it "detail" ""))) (t "")))
+           ((b !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 10) sb)))
+      (console-lines v (fx+ i 1) findings (strbuf-push-str! b ln)))))
 
-;; Format one DevTools inspector card [label, value] pair as compact JSON.
+;; Both shell modes use the same DevTools JSON envelope.
+(def- report-json ((chips str) (cards str) (tier str) (ok bool) (con str) (stats str)) -> str
+  (cat "{\"ok\":true,\"chips\":" chips ",\"cards\":" cards ",\"tier_text\":" (json/quote-str tier)
+       ",\"tier_ok\":" (if ok "true" "false") ",\"console_text\":" (json/quote-str con) ",\"frames_host\":" stats "}"))
+
+;; Format a two-string JSON array shared by library entries and inspector cards.
 (def- sh-card-json ((k str) (v str)) -> str
   (cat (cat (cat (cat "[" (json/quote-str k)) ",") (json/quote-str v)) "]"))
 
@@ -2855,13 +2758,12 @@
                       (ch (json-int-or meta "content_h" 0))
                       (logs (if (mapp meta) (get-or meta "console_logs" nil) nil))
                       (con (if (and (vecp logs) (fx> (len logs) 0))
-                             (sh-join-str-vec logs 0 (len logs) (strbuf-new 128))
+                             (console-lines logs 0 nil (strbuf-new 128))
                              "(no console output)"))
                       (tier (if (lim/lim-se? kind "pdf") "Zero-Cap PDF"
                               (cat "Tier " (if (and (mapp sec) (has sec "tier")) (str (json-int-or sec "tier" 0)) "-"))))
                       (cards (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (sh-card-json "boxes" boxes)) ",") (sh-card-json "hit targets" hits)) ",") (sh-card-json "scripts ran / skipped" (cat (cat (str sr) " / ") (str ss)))) ",") (sh-card-json "images / controls" (cat (cat (str ic) " / ") (str cc)))) ",") (sh-card-json "content height" (cat (str ch) "px"))) ",") (sh-card-json "last frame" last-str)) "]")))
-                 (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"chips\":" chips) ",\"cards\":") cards) ",\"tier_text\":") (json/quote-str tier)) ",\"tier_ok\":true,\"console_text\":") (json/quote-str con)) ",\"frames_host\":") fstats) "}")
-                            out-buf out-cap))
+                 (write-out (report-json chips cards tier t con fstats) out-buf out-cap))
                (let* ((rep (get-or obj "aml_rep" nil))
                       (rok (json-bool-or rep "ok" nil))
                       (rt (if (and (mapp rep) (has rep "risk_tier")) (str (json-int-or rep "risk_tier" 0)) "-"))
@@ -2872,12 +2774,11 @@
                       (aml-b (json-int-or rep "aml_bytes" src-b))
                       (amlb (if (and (mapp rep) (has rep "amlb_bytes")) (str (json-int-or rep "amlb_bytes" 0)) "-"))
                       (con (if (fx> fn-cnt 0)
-                             (sh-join-findings fds 0 fn-cnt (strbuf-new 128))
+                             (console-lines fds 0 t (strbuf-new 128))
                              (json-str-or rep "error" "(no findings)")))
                       (tier (if rok (cat "Tier " rt) "Blocked"))
                       (cards (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (sh-card-json "risk tier" rt)) ",") (sh-card-json "findings" (str fn-cnt))) ",") (sh-card-json "state n" (str st-n))) ",") (sh-card-json "AML bytes" (str aml-b))) ",") (sh-card-json "AMLB bytes" amlb)) ",") (sh-card-json "last frame" last-str)) "]")))
-                 (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"chips\":" chips) ",\"cards\":") cards) ",\"tier_text\":") (json/quote-str tier)) ",\"tier_ok\":") (if rok "true" "false")) ",\"console_text\":") (json/quote-str con)) ",\"frames_host\":") fstats) "}")
-                            out-buf out-cap))))))))))
+                 (write-out (report-json chips cards tier rok con fstats) out-buf out-cap))))))))))
 
 ;; --- 6. Pure-Alien Planar f32le WAV/FLAC PCM Decoder ---
 
@@ -2973,13 +2874,6 @@
     ((fx> (sh-es-ws-len s i n) 0) t)
     (t (sh-has-es-ws-go s (fx+ i 1) n))))
 
-;; True when all bytes in s[i..n) are 7-bit ASCII (< 128).
-(def- sh-ascii-only? ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx>= i n) t)
-    ((fx>= (lim/lim-b-at s i) 128) nil)
-    (t (sh-ascii-only? s (fx+ i 1) n))))
-
 ;; Advance past consecutive ASCII digits starting at i; returns first non-digit index.
 (def- sh-scan-digits ((s str) (i i64) (n i64)) -> i64
   (if (and (fx< i n) (sh-digit? (lim/lim-b-at s i))) (sh-scan-digits s (fx+ i 1) n) i))
@@ -3051,19 +2945,14 @@
 (def browser-media-url-bar-json ((url-ptr any) (url-len i64) (via-ptr any) (via-len i64)
                                  (tit-ptr any) (tit-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< url-len 0) (fx> url-len 65536) (fx< via-len 0) (fx> via-len 256)
-         (fx< tit-len 0) (fx> tit-len 4096) (fx< out-cap 0)
-         (and (fx> url-len 0) (ffi-ptr-null? url-ptr))
-         (and (fx> via-len 0) (ffi-ptr-null? via-ptr))
-         (and (fx> tit-len 0) (ffi-ptr-null? tit-ptr))) -1)
+    ((or (bad-input? url-ptr url-len 65536) (bad-input? via-ptr via-len 256)
+         (bad-input? tit-ptr tit-len 4096) (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let* ((url (if (fx> url-len 0) (ffi-read-str url-ptr url-len) ""))
-              (ts (sh-es-trim url)))
-         (if (and (sh-starts-ci? ts "aml:" 0) (not (sh-ascii-only? ts 4 (len ts))))
+       (let* ((url (read-opt url-ptr url-len)) (ts (sh-es-trim url)))
+         (if (and (sh-starts-ci? ts "aml:" 0) (fx< (bytes-find-non-ascii ts 4) (len ts)))
            -1
-           (let* ((via (if (fx> via-len 0) (ffi-read-str via-ptr via-len) ""))
-                  (tit (if (fx> tit-len 0) (ffi-read-str tit-ptr tit-len) ""))
+           (let* ((via (read-opt via-ptr via-len)) (tit (read-opt tit-ptr tit-len))
                   (norm (sh-normalize-url-trimmed ts))
                   (lt (sh-lock-state-title url via))
                   (tt0 (if (fx> (len tit) 0) tit (sh-strip-http-prefix url)))
@@ -3141,10 +3030,7 @@
   (let ((p (sh-json-skip-ws s i n)))
     (cond
       ((fx>= p n) (cons nil (cons vals order)))
-      ((and first (fx= (lim/lim-b-at s p) 125))
-       (if (fx= (sh-json-skip-ws s (fx+ p 1) n) n) (cons t (cons vals order)) (cons nil (cons vals order))))
-      ((and (not first) (fx= (lim/lim-b-at s p) 125))
-       (if (fx= (sh-json-skip-ws s (fx+ p 1) n) n) (cons t (cons vals order)) (cons nil (cons vals order))))
+      ((fx= (lim/lim-b-at s p) 125) (cons (fx= (sh-json-skip-ws s (fx+ p 1) n) n) (cons vals order)))
       (t
        (let ((kp
                (cond
@@ -3188,8 +3074,7 @@
 (def browser-media-form-rekey-json ((vals-ptr any) (vals-len i64) (parse-gen i64)
                                     (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< vals-len 0) (fx> vals-len 524288) (fx< out-cap 0)
-         (and (fx> vals-len 0) (ffi-ptr-null? vals-ptr))) -1)
+    ((or (bad-input? vals-ptr vals-len 524288) (fx< out-cap 0)) -1)
     ((or (fx< parse-gen 0) (fx= vals-len 0)) (write-out "{}" out-buf out-cap))
     (t
      (with-arena
@@ -3274,13 +3159,10 @@
 (def browser-media-stream-prep ((raw-ptr any) (raw-len i64) (typ-ptr any) (typ-len i64)
                                 (mode i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
-    ((or (fx< raw-len 0) (fx> raw-len (max-media-bytes)) (fx< typ-len 0) (fx> typ-len 512)
-         (fx< out-cap 0) (and (fx> raw-len 0) (ffi-ptr-null? raw-ptr))
-         (and (fx> typ-len 0) (ffi-ptr-null? typ-ptr))) -1)
+    ((or (bad-input? raw-ptr raw-len (max-media-bytes)) (bad-input? typ-ptr typ-len 512) (fx< out-cap 0)) -1)
     (t
      (with-arena
-       (let ((raw (if (fx> raw-len 0) (ffi-read-str raw-ptr raw-len) ""))
-             (typ (if (fx> typ-len 0) (ffi-read-str typ-ptr typ-len) "")))
+       (let ((raw (read-opt raw-ptr raw-len)) (typ (read-opt typ-ptr typ-len)))
          (cond
            ((fx= mode 0) (write-out (sh-strip-scripts-go raw 0 raw-len (strbuf-new raw-len)) out-buf out-cap))
            ((fx= mode 1)
@@ -3301,12 +3183,6 @@
   (if (or (fx<= frame-len 0) (fx> frame-len (demo/max-frame)) (ffi-ptr-null? frame-ptr) (fx< out-cap 0)) -1
     (with-arena (write-frame (demo/fault (ffi-read-str frame-ptr frame-len) mode) out-buf out-cap))))
 
-;; Strip trailing '/' bytes from s[0..n) in O(n).
-(def- sh-strip-trail-slash ((s str) (n i64)) -> i64
-  (if (and (fx> n 0) (fx= (lim/lim-b-at s (fx- n 1)) 47))
-    (sh-strip-trail-slash s (fx- n 1))
-    n))
-
 ;; Resolve lazy built-in URLs (about:pdf, about:audio, aml://aml-demo, aml://dashboard, aml://<not-found>) to JSON.
 (def browser-media-builtin-resolve-json ((url-ptr any) (url-len i64) (dark i64)
                                          (out-buf any) (out-cap i64)) -> i64 !ffi
@@ -3315,31 +3191,22 @@
     (t
      (with-arena
        (let* ((url (ffi-read-str url-ptr url-len))
-              (dk (not (fx= dark 0)))
+              (dk (not (fx= dark 0))) (kind (demo/builtin-kind url))
               (out
                 (cond
-                  ((lim/lim-se? url "about:pdf")
+                  ((equal kind "pdf")
                    "{\"ok\":true,\"kind\":\"pdf\",\"title\":\"AlienBrowser V10 Zero-Cap PDF\",\"themed\":false,\"need_pdf\":true,\"need_wav\":false,\"src\":\"\"}")
-                  ((lim/lim-se? url "about:audio")
+                  ((equal kind "audio")
                    (cat (cat "{\"ok\":true,\"kind\":\"html\",\"title\":\"Pure-Alien WAV Audio Player\",\"themed\":true,\"need_pdf\":false,\"need_wav\":true,\"src\":"
                              (json/quote-str (sh-builtin-page 0 dk))) "}"))
-                  ((and (fx>= url-len 6) (lim/lim-se? (sub url 0 6) "aml://"))
-                   (let* ((k0 (sub url 6 url-len))
-                          (k (sub k0 0 (sh-strip-trail-slash k0 (len k0)))))
-                     (cond
-                       ((or (fx= (len k) 0) (lim/lim-se? k "home") (lim/lim-se? k "newtab") (lim/lim-se? k "html-js-demo"))
-                        "{\"ok\":false,\"cold\":true}")
-                       ((or (lim/lim-se? k "aml-demo") (lim/lim-se? k "dashboard"))
-                        (cat (cat "{\"ok\":true,\"kind\":\"aml\",\"title\":\"\",\"themed\":false,\"need_pdf\":false,\"need_wav\":false,\"src\":"
-                                  (json/quote-str (sh-builtin-page 1 dk))) "}"))
-                       (t
-                        (let ((ep (sh-build-error-page url "Page not found"
-                                    "There is no built-in page at this address." "ERR_AML_NOT_FOUND" dk)))
-                          (cat (cat (cat "{\"ok\":true,\"kind\":\"error\",\"title\":\"\",\"themed\":true,"
-                                         "\"need_pdf\":false,\"need_wav\":false,\"err_head\":\"Page not found\",")
-                                    (cat "\"err_detail\":\"There is no built-in page at this address.\","
-                                         "\"err_code\":\"ERR_AML_NOT_FOUND\",\"src\":"))
-                               (cat (json/quote-str ep) "}")))))))
+                  ((or (equal kind "home") (equal kind "html-js-demo")) "{\"ok\":false,\"cold\":true}")
+                  ((equal kind "aml")
+                   (cat "{\"ok\":true,\"kind\":\"aml\",\"title\":\"\",\"themed\":false,\"need_pdf\":false,\"need_wav\":false,\"src\":"
+                        (json/quote-str (sh-builtin-page 1 dk)) "}"))
+                  ((equal kind "not-found")
+                   (let ((ep (sh-build-error-page url "Page not found" "There is no built-in page at this address." "ERR_AML_NOT_FOUND" dk)))
+                     (cat "{\"ok\":true,\"kind\":\"error\",\"title\":\"\",\"themed\":true,\"need_pdf\":false,\"need_wav\":false,\"err_head\":\"Page not found\",\"err_detail\":\"There is no built-in page at this address.\",\"err_code\":\"ERR_AML_NOT_FOUND\",\"src\":"
+                          (json/quote-str ep) "}")))
                   (t "{\"ok\":false}"))))
          (write-out out out-buf out-cap))))))
 

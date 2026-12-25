@@ -1,10 +1,11 @@
 // examples/alien_browser/web/browser_v18_guards.mjs
 // Pure V17/V18 security, atomic presentation, input-dispatch, BiDi-stripping, and Wasm ceiling guards.
 
-const V18_BIDI_CTL_RE = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/g;
-export const stripChromeBidi = (s) => (typeof s === "string" ? s.replace(V18_BIDI_CTL_RE, "") : "");
+export const stripChromeBidi = (s) => (typeof s === "string" ? s.replace(/\p{Bidi_Control}/gu, "") : "");
 
 export const validFrameId = (fid) => Number.isSafeInteger(fid) && fid > 0 && fid <= 2147483647;
+// Navigating, then Stop, does not replace the document.
+export const watchLoad = (state, doc, gen = doc.loadGen) => () => state.doc === doc && doc.loadGen === gen;
 export const canDispatchPageInput = (st) => Boolean(st?.hasFrame && st.frameInteractive === true && validFrameId(st.presentedFrameId) &&
   !st.blitInFlight && !st.resizeInFlight && !st.nav && !st.navPending && !st.modalOpen);
 
