@@ -33,3 +33,4 @@ os.ui_profiles
 os.vfs
 result
 str
+unicode_utf8
