@@ -785,13 +785,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**433** Lean 4 proof files prove **17,296 public / 24,251 total deduplicated theorems** with
+**435** Lean 4 proof files prove **17,362 public / 24,403 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 154
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -809,7 +809,7 @@ the approved recovery process.
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/BSON/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -827,7 +827,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-bson-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4051,6 +4051,66 @@ the approved recovery process.
     fixnum apart from legacy nulls. `resp-encode-int` takes `int` to cover the full signed 64-bit range.
     Encoders return an empty vector on invalid input or if the wire image exceeds the vector size limit.
 
+<a id="mongodb-bson"></a>
+
+- **Checked MongoDB BSON 1.1 documents and document streams (`bench/verify/bson_checked/`):**
+  - **Directory / Files:** [`bench/verify/bson_checked/`](../bench/verify/bson_checked/) (`BsonCheckedExtracted`, `BsonCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 66
+  - **Total Theorems:** 152
+  - **Make Target / Notes:** `make verify-bson-checked BSON_MUTANT_JOBS=2` verifies 77 typed roots from
+    [`lib/checked_mods/bson_checked.aln`](../lib/checked_mods/bson_checked.aln) with Lean 4.36.0 under its default limits. The proofs concern the
+    typed definitions, not machine code.
+  - **Production guarantees:** the 57 public / 143 total theorems of
+    [`BsonCheckedProof.lean`](../bench/verify/bson_checked/BsonCheckedProof.lean). 36 public theorems quantify over
+    their inputs and 21 fix exact boundary records. Each holds under its stated hypotheses.
+    - `document_exact` proves acceptance equivalent to an inductive grammar plus the element budget. In that grammar every
+      nested document, array and scope ends inside its parent at a zero octet, below the depth limit. The key and value
+      steps are those of the codec, with their own exact theorems below. The same statement fixes the committed counts.
+    - `validate_into_exact` shows that the stream commits complete valid documents and stops early only at a document
+      boundary, because the document cap is reached or no valid document within the element budget starts there.
+      `document_rollback` protects all seven counters when a document fails.
+    - `boolean_exact`, `double_exact`, `string_exact`, `binary_exact` and `admitted_types` specify values,
+      deprecated types and unknown types. `index_exact` equates an accepted array key with the decimal notation of its
+      index, and `utf8_exact` equates accepted text with encoded Unicode scalar values. `scope_exact` shows that an
+      accepted scope ends exactly at its declared total of at least 14 bytes.
+    - Eight encoder theorems give the admission rule, size and whole output image, including no change on refusal.
+      Six round-trip theorems show that a wrapped element passes the public validator under all 32 flag words, and five
+      of them read back the original value.
+  - **Generated helpers:** the 9 theorems of `BsonCheckedExtracted.lean` are not functional guarantees. Seven
+    `bson_checked_*_spec` theorems only restate that a termination measure is nonnegative. Two `*_aval_bridge` theorems
+    equate the boxed and typed forms of `between` and `deprecated?`.
+  - **Mutation gate:** the [runner](../bench/verify/bson_checked/test-bson-mutants.aln) checks 353 production edits, with at
+    least one pinned to each of the 57 public theorems. Every edit must fail an assertion at run time, fail the proof of
+    its pinned theorem inside that theorem's own source lines and admit a kernel proof that the pinned statement is
+    false on the mutant, quantifiers included. Timeouts, crashes and resource failures never count. The unmodified full
+    proof must pass first. Fuzzing covers 500,000 generated streams with independently predicted records, 10,000 raw
+    slices and 10,000 encoder inputs.
+  - **Usage:** Import `bson_checked` as `b`. Pass `(b/bson-meta-new max-depth)` once, then reuse the returned record in
+    `(b/bson-validate-into v off end flags max-doc-bytes max-docs max-elems max-depth m)`. The record needs
+    `6 + 2 * max-depth` slots, at least eight. The one-shot `bson-validate` returns a fresh eight-slot record.
+    - Slots 0 through 7 hold status, complete documents, bytes consumed relative to `off`, elements at every level, peak
+      depth, the type of the first element, declared binary bytes and the features seen. The features are 1 embedded
+      document, 2 array, 4 deprecated type, 8 JavaScript, 16 regex, 32 binary and 64 MinKey or MaxKey.
+    - Later slots are the continuation stack, two per suspended ancestor. The walk is a loop over that stack, so nesting
+      uses no native stack, with or without `--wasm-compact`. A depth limit is 1 to 1024, and a flat document has depth 1.
+    - An empty slice succeeds with zero documents. For exactly one document also require `bson-meta-docs` to be 1. Resume
+      at `off + consumed` after adding bytes. The byte cap applies to each top-level document, the document and element
+      caps to the whole call. Reused records and outputs need no heap allocation.
+  - **Policy:** bit 1 requires UTF-8 in keys, strings, code, symbols and both regex parts. Bit 2 requires array keys `"0"`,
+    `"1"` and so on. Bit 4 rejects undefined, DBPointer, symbol and the old binary subtype 2. Bit 8 rejects infinities and
+    NaNs in doubles. Bit 16 requires distinct, sorted regex options from `ilmsux`. Framing, booleans, reserved binary
+    subtypes 10 to 127, 16-byte UUIDs and unknown types are checked under every flag word. Code with scope and the
+    legacy UUID subtype 3 stay accepted. Duplicate keys, decimal values and JavaScript syntax are not checked.
+  - **Status:** `0` success, `-1` arguments or short record, `-2` incomplete document, `-3` unknown type, `-4` declared size
+    or value bounds, `-5` missing or early terminator, `-6` document byte cap, `-7` document cap, `-8` element cap, `-9`
+    depth, `-10` policy, `-11` UTF-8, `-12` array key, `-13` boolean, binary subtype or subtype length.
+  - **Encoders:** `-into` encoders write one image at `wp` or leave the output unchanged. The `bson-kv-*-size` functions
+    return the exact size, or `-1` if the encoder would refuse. Builders return an empty vector on refusal. Keys must be
+    UTF-8 without NUL. Int64 values are a signed high and an unsigned low 32-bit word, which covers the full range
+    without big integers. Images are limited to 268,435,456 bytes, the vector size limit. `bson-encode-doc-wrap` frames an
+    element list without inspecting it.
+
 - **Checked RFC 8794 EBML v1 & Matroska/WebM Anti-CVE Framing Codec & Canonical Single-Track Encoder (`bench/verify/ebml_checked/`):**
   - **Directory / Files:** [`bench/verify/ebml_checked/`](../bench/verify/ebml_checked/) (`EbmlCheckedExtracted`, `EbmlCheckedProof`)
   - **Files:** 2
@@ -4306,9 +4366,9 @@ the approved recovery process.
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **433**
-  - **Public Theorems:** **17,296**
-  - **Total Theorems:** **24,251**
+  - **Files:** **435**
+  - **Public Theorems:** **17,362**
+  - **Total Theorems:** **24,403**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

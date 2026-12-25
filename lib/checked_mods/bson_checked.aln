@@ -1,0 +1,427 @@
+;;; MongoDB BSON 1.1 documents and document streams (bsonspec.org), little-endian throughout.
+;;; No duplicate-key check, decimal interpretation or JavaScript parsing. String values may hold NUL.
+;;; Flags: 1 strict UTF-8 keys and text, 2 canonical array keys "0", "1", ..., 4 no deprecated types
+;;; (undefined, DBPointer, symbol) or old binary subtype 2, 8 finite doubles only, 16 sorted regex options.
+;;; The byte cap applies to each top-level document, the document and element caps to the whole stream.
+;;; Depth counts documents: a top-level document has depth 1, each nested document, array or scope adds 1.
+;;; Errors: -1 arguments, -2 incomplete document, -3 type, -4 size or bounds, -5 terminator, -6 bytes,
+;;; -7 documents, -8 elements, -9 depth, -10 policy, -11 UTF-8, -12 array key, -13 value or subtype.
+(module bson_checked
+  (export bson-meta-new bson-meta-rc bson-meta-docs bson-meta-consumed bson-meta-elems bson-meta-depth
+          bson-meta-first-type bson-meta-bin-bytes bson-meta-flags-seen bson-validate-into bson-validate
+          bson-element-size bson-doc-size bson-kv-int32-size bson-kv-int64-size bson-kv-bool-size
+          bson-kv-str-size bson-kv-bin-size bson-kv-null-size bson-encode-empty-doc-into
+          bson-encode-kv-int32-into bson-encode-kv-int64-into bson-encode-kv-bool-into bson-encode-kv-str-into
+          bson-encode-kv-bin-into bson-encode-kv-null-into bson-encode-doc-wrap-into
+          bson-encode-empty-doc bson-encode-kv-int32 bson-encode-kv-int64 bson-encode-kv-bool
+          bson-encode-kv-str bson-encode-kv-bin bson-encode-kv-null bson-encode-doc-wrap)
+
+  ;; Inclusive range test.
+  (def- between ((c i64) (lo i64) (hi i64)) -> bool (and (>= c lo) (<= c hi)))
+
+  ;; Slots for a depth limit of 1..1024, or -1: the record, then a terminator and next index per ancestor.
+  (def- slots ((max-depth i64)) -> i64 (if (between max-depth 1 1024) (+ 6 (* 2 max-depth)) -1))
+
+  ;; Caller-owned record and continuation stack, allocated once.
+  (def bson-meta-new ((max-depth i64)) -> !i64-vec
+    (let ((n (slots max-depth))) (if (and (>= n 0) (<= n 2054)) (i64-vec-make n 0) (i64-vec-make 8 0))))
+
+  ;; A short record has no readable fields.
+  (def- field ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= (i64-vec-len m) 8) (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total metadata update, including for short caller records.
+  (def- store ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Prevent negative-index normalization on malformed input.
+  (def- load ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+
+  ;; Only write octets to valid output indices.
+  (def- write-byte ((b !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len b)) (>= v 0) (<= v 255)) (u8-vec-set b i v) b))
+
+  ;; Status of the last validation.
+  (def bson-meta-rc ((m &i64-vec)) -> i64 (field m 0))
+
+  ;; Fully committed top-level documents.
+  (def bson-meta-docs ((m &i64-vec)) -> i64 (field m 1))
+
+  ;; Prefix length relative to the requested offset.
+  (def bson-meta-consumed ((m &i64-vec)) -> i64 (field m 2))
+
+  ;; Elements at every level, containers included.
+  (def bson-meta-elems ((m &i64-vec)) -> i64 (field m 3))
+
+  ;; Deepest document, 1 for a flat one, 0 for an empty stream.
+  (def bson-meta-depth ((m &i64-vec)) -> i64 (field m 4))
+
+  ;; Type byte of the first element in the stream, or 0.
+  (def bson-meta-first-type ((m &i64-vec)) -> i64 (field m 5))
+
+  ;; Declared binary payload lengths, including the inner size word of subtype 2.
+  (def bson-meta-bin-bytes ((m &i64-vec)) -> i64 (field m 6))
+
+  ;; Union of features present: 1 embedded document, 2 array, 4 deprecated type, 8 JavaScript, 16 regex,
+  ;; 32 binary, 64 MinKey or MaxKey.
+  (def bson-meta-flags-seen ((m &i64-vec)) -> i64 (field m 7))
+
+  ;; Write the whole record at a transaction boundary, leaving the stack area alone.
+  (def- record ((m !i64-vec) (rc i64) (docs i64) (used i64) (elems i64) (peak i64)
+                (first i64) (bins i64) (seen i64)) -> !i64-vec
+    (store (store (store (store
+      (store (store (store (store m 0 rc) 1 docs) 2 used) 3 elems)
+      4 peak) 5 first) 6 bins) 7 seen))
+
+  ;; Policy bits are independent.
+  (def- enabled? ((f i64) (mask i64)) -> bool (not (= (fxand f mask) 0)))
+
+  ;; Two's complement word. Every caller rejects a value that depends on a byte outside its span.
+  (def- int32 ((b &u8-vec) (p i64)) -> i64
+    (let ((w (+ (+ (load b p) (* 256 (load b (+ p 1))))
+                (+ (* 65536 (load b (+ p 2))) (* 16777216 (load b (+ p 3)))))))
+      (if (>= w 2147483648) (- w 4294967296) w)))
+
+  ;; First NUL in the span, or its end.
+  (def- nul ((b &u8-vec) (p i64) (e i64)) -> i64
+    (decreases (if (< p e) (- e p) 0))
+    (cond ((>= p e) e) ((= (load b p) 0) p) (t (nul b (+ p 1) e))))
+
+  ;; RFC 3629 lead-specific second byte ranges exclude overlongs, surrogates and > U+10FFFF.
+  (def- width ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond
+      ((between a 0 127) 1)
+      ((and (between a 194 223) (between b 128 191)) 2)
+      ((and (between a 224 239) (between b (if (= a 224) 160 128) (if (= a 237) 159 191))
+            (between c 128 191)) 3)
+      ((and (between a 240 244) (between b (if (= a 240) 144 128) (if (= a 244) 143 191))
+            (between c 128 191) (between d 128 191)) 4)
+      (t 0)))
+
+  ;; At most left characters. Every checked span ends at a NUL or the end of the vector, so a sequence
+  ;; cut short at the end never finds its continuation bytes behind it.
+  (def- chars? ((b &u8-vec) (p i64) (e i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((>= p e) t) ((<= left 0) nil)
+          (t (let ((n (width (load b p) (load b (+ p 1)) (load b (+ p 2)) (load b (+ p 3)))))
+               (and (> n 0) (chars? b (+ p n) e (- left 1)))))))
+
+  ;; Strict UTF-8. The vector length bounds the character count of every span inside it.
+  (def- utf8? ((b &u8-vec) (p i64) (e i64)) -> bool (chars? b p e (u8-vec-len b)))
+
+  ;; Span is exactly the shortest decimal form of n, compared from the last digit.
+  (def- index? ((b &u8-vec) (p i64) (e i64) (n i64)) -> bool
+    (decreases (if (< p e) (- e p) 0))
+    (and (< p e) (= (load b (- e 1)) (+ 48 (mod n 10)))
+         (if (< n 10) (= (- e p) 1) (index? b p (- e 1) (/ n 10)))))
+
+  ;; Strictly ascending letters from ilmsux.
+  (def- options? ((b &u8-vec) (p i64) (e i64) (last i64)) -> bool
+    (decreases (if (< p e) (- e p) 0))
+    (if (>= p e) t
+      (let ((c (load b p)))
+        (and (> c last) (or (= c 105) (= c 108) (= c 109) (= c 115) (= c 117) (= c 120))
+             (options? b (+ p 1) e c)))))
+
+  ;; Declared size of a document at p, terminator included.
+  (def- size ((b &u8-vec) (p i64) (e i64) (cap i64)) -> i64
+    (if (< (- e p) 4) -2
+      (let ((n (int32 b p)))
+        (cond ((< n 5) -4) ((> n cap) -6) ((> n (- e p)) -2) (t n)))))
+
+  ;; Below, z is the terminator position of the enclosing document: no value may reach it.
+  ;; Each scanner returns the next cursor or an error.
+  (def- cstring ((b &u8-vec) (p i64) (z i64) (f i64)) -> i64
+    (let ((q (nul b p z)))
+      (cond ((not (< q z)) -5) ((and (enabled? f 1) (not (utf8? b p q))) -11) (t (+ q 1)))))
+
+  ;; The declared length includes the mandatory final NUL.
+  (def- text ((b &u8-vec) (p i64) (z i64) (f i64)) -> i64
+    (let* ((n (int32 b p)) (e (+ (+ p 3) n)))
+      (cond ((or (< n 1) (>= e z)) -4) ((not (= (load b e) 0)) -5)
+            ((and (enabled? f 1) (not (utf8? b (+ p 4) e))) -11) (t (+ e 1)))))
+
+  ;; Fixed-width value or suffix. An earlier error passes through.
+  (def- skip ((p i64) (n i64) (z i64)) -> i64 (cond ((< p 0) p) ((> (+ p n) z) -4) (t (+ p n))))
+
+  ;; Subtypes 10..127 are reserved. Old binary repeats its length, both UUID forms are 16 bytes.
+  (def- binary ((b &u8-vec) (p i64) (z i64) (f i64)) -> i64
+    (let ((n (int32 b p)) (sub (load b (+ p 4))) (q (+ p 5)))
+      (cond ((or (< n 0) (> (+ q n) z)) -4)
+            ((between sub 10 127) -13)
+            ((and (= sub 2) (enabled? f 4)) -10)
+            ((and (= sub 2) (or (< n 4) (not (= (int32 b q) (- n 4))))) -13)
+            ((and (or (= sub 3) (= sub 4)) (not (= n 16))) -13) (t (+ q n)))))
+
+  ;; Pattern, then options.
+  (def- regex ((b &u8-vec) (p i64) (z i64) (f i64)) -> i64
+    (let ((q (cstring b p z f)))
+      (if (< q 0) q
+        (let ((r (cstring b q z f)))
+          (cond ((< r 0) r) ((and (enabled? f 16) (not (options? b q (- r 1) 0))) -10) (t r))))))
+
+  ;; The scope ends exactly at the declared total and becomes the cursor. Reserving its five-byte minimum
+  ;; behind a counted string forces every accepted total to be at least 14.
+  (def- scoped ((b &u8-vec) (p i64) (z i64) (f i64)) -> i64
+    (let ((e (+ p (int32 b p))))
+      (if (> e z) -4
+        (let ((q (text b (+ p 4) (- e 5) f)))
+          (cond ((< q 0) q) ((= (int32 b q) (- e q)) q) (t -4))))))
+
+  ;; Exponent bits all ones: an infinity or a NaN.
+  (def- nonfinite? ((b &u8-vec) (p i64)) -> bool
+    (and (= (fxand (load b (+ p 7)) 127) 127) (>= (load b (+ p 6)) 240)))
+
+  ;; Obsolete BSON types.
+  (def- deprecated? ((tag i64)) -> bool (or (= tag 6) (= tag 12) (= tag 14)))
+
+  ;; Unknown types and an early terminator are errors under every policy.
+  (def- kind ((tag i64) (f i64)) -> i64
+    (cond ((= tag 0) -5)
+          ((not (or (between tag 1 19) (= tag 127) (= tag 255))) -3)
+          ((and (enabled? f 4) (deprecated? tag)) -10) (t 0)))
+
+  ;; Fixed payload widths. Undefined, null, MinKey and MaxKey are empty.
+  (def- fixed ((tag i64)) -> i64
+    (cond ((or (= tag 1) (= tag 9) (= tag 17) (= tag 18)) 8)
+          ((= tag 7) 12) ((= tag 8) 1) ((= tag 16) 4) ((= tag 19) 16) (t 0)))
+
+  ;; Value of an admitted type. For a container the cursor is the nested document, with its size checked.
+  (def- value ((b &u8-vec) (tag i64) (p i64) (z i64) (f i64)) -> i64
+    (cond ((or (= tag 3) (= tag 4)) (if (< (size b p z (- z p)) 0) -4 p))
+          ((or (= tag 2) (= tag 13) (= tag 14)) (text b p z f))
+          ((= tag 5) (binary b p z f))
+          ((= tag 11) (regex b p z f))
+          ((= tag 12) (skip (text b p z f) 12 z))
+          ((= tag 15) (scoped b p z f))
+          ((and (= tag 8) (< p z) (> (load b p) 1)) -13)
+          ((and (= tag 1) (<= (+ p 8) z) (enabled? f 8) (nonfinite? b p)) -10)
+          (t (skip p (fixed tag) z))))
+
+  ;; Type byte and key. A negative index marks a document, whose keys are free.
+  (def- header ((b &u8-vec) (p i64) (z i64) (index i64) (f i64)) -> i64
+    (let ((err (kind (load b p) f)))
+      (if (< err 0) err
+        (let ((q (cstring b (+ p 1) z f)))
+          (if (and (>= q 0) (>= index 0) (enabled? f 2) (not (index? b (+ p 1) (- q 1) index))) -12 q)))))
+
+  ;; Feature bit of an admitted type.
+  (def- feature ((tag i64)) -> i64
+    (cond ((= tag 3) 1) ((= tag 4) 2) ((deprecated? tag) 4) ((or (= tag 13) (= tag 15)) 8)
+          ((= tag 11) 16) ((= tag 5) 32) ((or (= tag 127) (= tag 255)) 64) (t 0)))
+
+  ;; Count one accepted element. The cursor and committed slots stay put until the document ends.
+  (def- tally ((m !i64-vec) (tag i64) (dep i64) (bytes i64)) -> !i64-vec
+    (let ((elems (field m 3)) (peak (field m 4)) (first (field m 5)) (bins (field m 6)) (seen (field m 7)))
+      (store (store (store (store (store m 3 (+ elems 1)) 4 (if (> dep peak) dep peak))
+                           5 (if (= elems 0) tag first)) 6 (+ bins bytes)) 7 (fxor seen (feature tag)))))
+
+  ;; Suspend the parent at depth dep.
+  (def- push ((m !i64-vec) (dep i64) (z i64) (index i64)) -> !i64-vec
+    (store (store m (+ 6 (* 2 dep)) z) (+ 7 (* 2 dep)) index))
+
+  ;; Tail-recursive walk over an explicit stack, so nesting never uses native stack. Every step consumes a byte.
+  (def- walk ((b &u8-vec) (p i64) (z i64) (index i64) (dep i64) (f i64) (max-elems i64) (max-depth i64)
+              (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond
+      ((<= fuel 0) (store m 0 -2))
+      ((>= p z)
+       (cond ((not (= (load b z) 0)) (store m 0 -5))
+             ((<= dep 1) (store m 0 (+ z 1)))
+             (t (let ((up (field m (+ 4 (* 2 dep)))) (next (field m (+ 5 (* 2 dep)))))
+                  (walk b (+ z 1) up next (- dep 1) f max-elems max-depth m (- fuel 1))))))
+      ((>= (field m 3) max-elems) (store m 0 -8))
+      (t (let* ((tag (load b p)) (q (header b p z index f)) (r (if (< q 0) q (value b tag q z f)))
+                (next (if (< index 0) index (+ index 1))))
+           (cond ((< r 0) (store m 0 r))
+                 ((not (or (= tag 3) (= tag 4) (= tag 15)))
+                  (walk b r z next dep f max-elems max-depth
+                        (tally m tag dep (if (= tag 5) (int32 b q) 0)) (- fuel 1)))
+                 ((>= dep max-depth) (store m 0 -9))
+                 (t (walk b (+ r 4) (- (+ r (int32 b r)) 1) (if (= tag 4) 0 -1) (+ dep 1) f max-elems max-depth
+                          (push (tally m tag (+ dep 1) 0) dep z next) (- fuel 1))))))))
+
+  ;; Validate one document from a scalar snapshot of the committed prefix, then commit it or restore the prefix.
+  (def- document ((b &u8-vec) (off i64) (p i64) (e i64) (f i64) (cap i64) (max-elems i64) (max-depth i64)
+                  (m !i64-vec)) -> !i64-vec
+    (let ((docs (field m 1)) (used (field m 2)) (elems (field m 3)) (peak (field m 4))
+          (first (field m 5)) (bins (field m 6)) (seen (field m 7)) (n (size b p e cap)))
+      (if (< n 0) (store m 0 n)
+        (let* (((a !i64-vec) (walk b (+ p 4) (- (+ p n) 1) -1 1 f max-elems max-depth
+                                   (store m 4 (if (< peak 1) 1 peak)) n))
+               (q (field a 0)))
+          (if (< q 0) (record a q docs used elems peak first bins seen)
+            (store (store (store a 0 0) 1 (+ docs 1)) 2 (- q off)))))))
+
+  ;; Commit documents until the slice ends or one fails.
+  (def- stream ((b &u8-vec) (off i64) (p i64) (e i64) (f i64) (cap i64) (max-docs i64) (max-elems i64)
+                (max-depth i64) (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (cond ((>= p e) m)
+          ((>= (field m 1) max-docs) (store m 0 -7))
+          ((<= fuel 0) (store m 0 -2))
+          (t (let* (((a !i64-vec) (document b off p e f cap max-elems max-depth m)) (rc (field a 0)) (q (field a 2)))
+               (if (< rc 0) a (stream b off (+ off q) e f cap max-docs max-elems max-depth a (- fuel 1)))))))
+
+  ;; Check all public arguments before subtraction or input access.
+  (def- valid? ((n i64) (off i64) (end i64) (flags i64) (cap i64) (docs i64) (elems i64)) -> bool
+    (and (>= off 0) (>= end off) (<= end n) (between flags 0 31) (>= cap 0) (>= docs 0) (>= elems 0)))
+
+  ;; Validate a possibly empty stream without heap allocation. The record needs 6 + 2 * max-depth slots.
+  (def bson-validate-into ((b &u8-vec) (off i64) (end i64) (flags i64) (max-doc-bytes i64) (max-docs i64)
+                           (max-elems i64) (max-depth i64) (m !i64-vec)) -> !i64-vec
+    (let ((need (slots max-depth)))
+      (cond ((< (i64-vec-len m) 8) (store m 0 -1))
+            ((or (< need 0) (< (i64-vec-len m) need)
+                 (not (valid? (u8-vec-len b) off end flags max-doc-bytes max-docs max-elems)))
+             (record m -1 0 0 0 0 0 0 0))
+            (t (stream b off off end flags max-doc-bytes max-docs max-elems max-depth
+                       (record m 0 0 0 0 0 0 0 0) (- end off))))))
+
+  ;; One-shot validation returning a fresh record of exactly eight slots.
+  (def bson-validate ((b &u8-vec) (off i64) (end i64) (flags i64) (max-doc-bytes i64) (max-docs i64)
+                      (max-elems i64) (max-depth i64)) -> !i64-vec
+    (let ((w (bson-validate-into b off end flags max-doc-bytes max-docs max-elems max-depth
+                                 (bson-meta-new max-depth))))
+      (record (i64-vec-make 8 0) (field w 0) (field w 1) (field w 2) (field w 3)
+              (field w 4) (field w 5) (field w 6) (field w 7))))
+
+  ;; Encoded element size, or -1 beyond the 256 MiB vector limit, which is well inside the int32 range.
+  (def bson-element-size ((key-len i64) (value-len i64)) -> i64
+    (if (and (between key-len 0 268435454) (between value-len 0 (- 268435454 key-len)))
+      (+ (+ key-len value-len) 2) -1))
+
+  ;; Encoded document size for an element list under the same limit.
+  (def bson-doc-size ((list-len i64)) -> i64 (if (between list-len 0 268435451) (+ list-len 5) -1))
+
+  ;; Refuse keys that would truncate or are not UTF-8.
+  (def- keyed ((key &u8-vec) (value-len i64)) -> i64
+    (let ((n (u8-vec-len key)))
+      (if (and (= (nul key 0 n) n) (utf8? key 0 n)) (bson-element-size n value-len) -1)))
+
+  ;; The bson-kv-*-size functions return the exact bytes their encoder writes, or -1 if it would refuse.
+  (def bson-kv-int32-size ((key &u8-vec) (v i64)) -> i64
+    (if (between v -2147483648 2147483647) (keyed key 4) -1))
+
+  ;; The value is hi * 2^32 + lo with a signed high and an unsigned low word, beyond the 61-bit fixnum range.
+  (def bson-kv-int64-size ((key &u8-vec) (hi i64) (lo i64)) -> i64
+    (if (and (between hi -2147483648 2147483647) (between lo 0 4294967295)) (keyed key 8) -1))
+
+  ;; Only 0 and 1 are booleans.
+  (def bson-kv-bool-size ((key &u8-vec) (v i64)) -> i64 (if (between v 0 1) (keyed key 1) -1))
+
+  ;; Text must be UTF-8. An embedded NUL is legal.
+  (def bson-kv-str-size ((key &u8-vec) (s &u8-vec)) -> i64
+    (if (utf8? s 0 (u8-vec-len s)) (keyed key (+ (u8-vec-len s) 5)) -1))
+
+  ;; Never emit the old subtype 2 layout, a reserved subtype or a UUID of the wrong length.
+  (def bson-kv-bin-size ((key &u8-vec) (sub i64) (d &u8-vec)) -> i64
+    (if (and (between sub 0 255) (not (= sub 2)) (not (between sub 10 127))
+             (or (not (between sub 3 4)) (= (u8-vec-len d) 16)))
+      (keyed key (+ (u8-vec-len d) 5)) -1))
+
+  ;; Key only.
+  (def bson-kv-null-size ((key &u8-vec)) -> i64 (keyed key 0))
+
+  ;; Checks a preflight size against the room left at wp.
+  (def- fits? ((out &u8-vec) (wp i64) (n i64)) -> bool
+    (and (>= n 0) (>= wp 0) (<= n (- (u8-vec-len out) wp))))
+
+  ;; Copy one borrowed vector into the output at the given displacement.
+  (def- copy ((b &u8-vec) (out !u8-vec) (p i64) (i i64) (left i64)) -> !u8-vec
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) out
+      (copy b (write-byte out p (load b i)) (+ p 1) (+ i 1) (- left 1))))
+
+  ;; Floor division and modulus yield the two's complement octets of a negative word.
+  (def- word ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (write-byte (write-byte (write-byte (write-byte out p (mod v 256)) (+ p 1) (mod (/ v 256) 256))
+                            (+ p 2) (mod (/ v 65536) 256)) (+ p 3) (mod (/ v 16777216) 256)))
+
+  ;; Type, key and key terminator.
+  (def- open ((out !u8-vec) (wp i64) (tag i64) (key &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len key)))
+      (write-byte (copy key (write-byte out wp tag) (+ wp 1) 0 n) (+ (+ wp 1) n) 0)))
+
+  ;; Position of the value behind a key.
+  (def- after ((wp i64) (key &u8-vec)) -> i64 (+ (+ wp 2) (u8-vec-len key)))
+
+  ;; Every -into encoder writes one complete image at wp or leaves the output unchanged.
+  (def bson-encode-doc-wrap-into ((out !u8-vec) (wp i64) (elements &u8-vec)) -> !u8-vec
+    (let* ((n (u8-vec-len elements)) (total (bson-doc-size n)))
+      (if (fits? out wp total)
+        (write-byte (copy elements (word out wp total) (+ wp 4) 0 n) (+ (+ wp 4) n) 0) out)))
+
+  ;; The five-byte document.
+  (def bson-encode-empty-doc-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (fits? out wp 5) (write-byte (word out wp 5) (+ wp 4) 0) out))
+
+  ;; Signed 32-bit element.
+  (def bson-encode-kv-int32-into ((out !u8-vec) (wp i64) (key &u8-vec) (v i64)) -> !u8-vec
+    (if (fits? out wp (bson-kv-int32-size key v)) (word (open out wp 16 key) (after wp key) v) out))
+
+  ;; Signed 64-bit element, low word first.
+  (def bson-encode-kv-int64-into ((out !u8-vec) (wp i64) (key &u8-vec) (hi i64) (lo i64)) -> !u8-vec
+    (if (fits? out wp (bson-kv-int64-size key hi lo))
+      (word (word (open out wp 18 key) (after wp key) lo) (+ (after wp key) 4) hi) out))
+
+  ;; Boolean element.
+  (def bson-encode-kv-bool-into ((out !u8-vec) (wp i64) (key &u8-vec) (v i64)) -> !u8-vec
+    (if (fits? out wp (bson-kv-bool-size key v)) (write-byte (open out wp 8 key) (after wp key) v) out))
+
+  ;; UTF-8 string element with its counted NUL.
+  (def bson-encode-kv-str-into ((out !u8-vec) (wp i64) (key &u8-vec) (s &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len s)) (p (after wp key)))
+      (if (fits? out wp (bson-kv-str-size key s))
+        (write-byte (copy s (word (open out wp 2 key) p (+ n 1)) (+ p 4) 0 n) (+ (+ p 4) n) 0) out)))
+
+  ;; Binary element.
+  (def bson-encode-kv-bin-into ((out !u8-vec) (wp i64) (key &u8-vec) (sub i64) (d &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len d)) (p (after wp key)))
+      (if (fits? out wp (bson-kv-bin-size key sub d))
+        (copy d (write-byte (word (open out wp 5 key) p n) (+ p 4) sub) (+ p 5) 0 n) out)))
+
+  ;; Null element.
+  (def bson-encode-kv-null-into ((out !u8-vec) (wp i64) (key &u8-vec)) -> !u8-vec
+    (if (fits? out wp (bson-kv-null-size key)) (open out wp 10 key) out))
+
+  ;; Zeroed output for a preflight size. Each builder below returns an empty vector on refusal.
+  (def- zeroed ((n i64)) -> !u8-vec
+    (if (and (>= n 0) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)))
+
+  ;; Fresh wrapped document. The element list is trusted: validate the result if it is not your own.
+  (def bson-encode-doc-wrap ((elements &u8-vec)) -> !u8-vec
+    (bson-encode-doc-wrap-into (zeroed (bson-doc-size (u8-vec-len elements))) 0 elements))
+
+  ;; Fresh empty document.
+  (def bson-encode-empty-doc () -> !u8-vec (bson-encode-empty-doc-into (zeroed 5) 0))
+
+  ;; Fresh int32 element.
+  (def bson-encode-kv-int32 ((key &u8-vec) (v i64)) -> !u8-vec
+    (bson-encode-kv-int32-into (zeroed (bson-kv-int32-size key v)) 0 key v))
+
+  ;; Fresh int64 element.
+  (def bson-encode-kv-int64 ((key &u8-vec) (hi i64) (lo i64)) -> !u8-vec
+    (bson-encode-kv-int64-into (zeroed (bson-kv-int64-size key hi lo)) 0 key hi lo))
+
+  ;; Fresh boolean element.
+  (def bson-encode-kv-bool ((key &u8-vec) (v i64)) -> !u8-vec
+    (bson-encode-kv-bool-into (zeroed (bson-kv-bool-size key v)) 0 key v))
+
+  ;; Fresh string element.
+  (def bson-encode-kv-str ((key &u8-vec) (s &u8-vec)) -> !u8-vec
+    (bson-encode-kv-str-into (zeroed (bson-kv-str-size key s)) 0 key s))
+
+  ;; Fresh binary element.
+  (def bson-encode-kv-bin ((key &u8-vec) (sub i64) (d &u8-vec)) -> !u8-vec
+    (bson-encode-kv-bin-into (zeroed (bson-kv-bin-size key sub d)) 0 key sub d))
+
+  ;; Fresh null element.
+  (def bson-encode-kv-null ((key &u8-vec)) -> !u8-vec
+    (bson-encode-kv-null-into (zeroed (bson-kv-null-size key)) 0 key)))

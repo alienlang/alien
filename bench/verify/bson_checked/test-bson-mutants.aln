@@ -1,0 +1,1152 @@
+#!/usr/bin/env alien-run
+;;; Checked BSON: generated document trees, prefix replay and real production substitutions.
+;;; The full proof is the positive control. Each negative check isolates the exact pinned
+;;; declaration to prevent cascade errors, preserving source line numbers.
+(import sh :as sh)
+(import str :as s)
+(import devtools.mod_path :as mp)
+(import bson_checked :as b)
+
+;; Advance a reproducible 32-bit xorshift state.
+(def- step ((x i64)) -> i64
+  (let* ((a (fxxor x (fxand (fxshl x 13) 4294967295))) (c (fxxor a (fxshr a 17))))
+    (fxxor c (fxand (fxshl c 5) 4294967295))))
+
+;; One octet at a known position.
+(def- u8 ((v !u8-vec) (p i64) (x i64)) -> !u8-vec (u8-vec-set v p (fxand x 255)))
+
+;; Little-endian word, written without the encoder under test.
+(def- u32 ((v !u8-vec) (p i64) (x i64)) -> !u8-vec
+  (u8 (u8 (u8 (u8 v p x) (+ p 1) (fxshr x 8)) (+ p 2) (fxshr x 16)) (+ p 3) (fxshr x 24)))
+
+;; Unconstrained octets.
+(def- noise ((v !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) v (noise (u8 v p x) (+ p 1) (- n 1) (step x))))
+
+;; Lowercase letters, which are valid UTF-8 and never NUL.
+(def- letters ((v !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) v (letters (u8 v p (+ 97 (mod x 26))) (+ p 1) (- n 1) (step x))))
+
+;; Counted string of m letters.
+(def- text ((v !u8-vec) (p i64) (m i64) (x i64)) -> !u8-vec (u8 (letters (u32 v p (+ m 1)) (+ p 4) m x) (+ (+ p 4) m) 0))
+
+;; Table of the 21 BSON 1.1 types.
+(def- type-at ((i i64)) -> i64 (case i (19 127) (20 255) (else (+ i 1))))
+
+;; Payload size of a generated value with variable part m. Containers appear as nesting, not as values.
+(def- payload ((t0 i64) (m i64)) -> i64
+  (case t0 (1 8) (2 (+ m 5)) (5 (+ m 5)) (7 12) (8 1) (9 8) (11 5) (12 18) (13 (+ m 5)) (14 (+ m 5)) (15 15) (16 4) (17 8) (18 8) (19 16) (else 0)))
+
+;; Independent feature table.
+(def- feature ((t0 i64)) -> i64 (case t0 (5 32) (6 4) (11 16) (12 4) (13 8) (14 4) (15 8) (127 64) (255 64) (else 0)))
+
+;; Write one valid value.
+(def- value ((v !u8-vec) (p i64) (t0 i64) (m i64) (x i64)) -> !u8-vec
+  (case t0
+    (1 (u8 (noise v p 8 x) (+ p 7) (fxand x 63))) (2 (text v p m x)) (13 (text v p m x)) (14 (text v p m x))
+    (5 (noise (u8 (u32 v p m) (+ p 4) (fxand x 128)) (+ p 5) m (step x))) (8 (u8 v p (fxand x 1)))
+    (11 (u8 (u8 (u8 (u8 (u8 v p 97) (+ p 1) 0) (+ p 2) 105) (+ p 3) 109) (+ p 4) 0))
+    (12 (noise (text v p 1 x) (+ p 6) 12 x)) (15 (u8 (u32 (text (u32 v p 15) (+ p 4) 1 x) (+ p 10) 5) (+ p 14) 0))
+    (else (noise v p (payload t0 m) x))))
+
+;; Open one container layer per step, outermost first, each holding the next under key 0.
+(def- layers ((v !u8-vec) (p i64) (size i64) (k i64) (x i64)) -> !u8-vec
+  (if (<= k 0) (u32 v p size)
+    (layers (u8 (u8 (u8 (u32 v p size) (+ p 4) (+ 3 (fxand x 1))) (+ p 5) 48) (+ p 6) 0) (+ p 7) (- size 8) (- k 1) (fxshr x 1))))
+
+;; Container features of k layers.
+(def- nesting ((k i64) (x i64) (acc i64)) -> i64
+  (if (<= k 0) acc (nesting (- k 1) (fxshr x 1) (fxor acc (+ 1 (fxand x 1))))))
+
+;; Close every open document.
+(def- close ((v !u8-vec) (p i64) (k i64)) -> !u8-vec (if (< k 0) v (close (u8 v p 0) (+ p 1) (- k 1))))
+
+;; Plant one fault. Positions: p outermost size, q innermost first element, r its value, e stream end.
+(def- fault ((v !u8-vec) (mode i64) (p i64) (q i64) (r i64) (e i64) (k i64) (x i64)) -> !u8-vec
+  (let ((low (u8-vec-ref v p)) (deep (u8-vec-ref v (- q 4))))
+  (case mode (4 (u8 v (- e 1) (+ 1 (mod x 255)))) (6 (u32 v p (mod x 5))) (7 (u8 v p (- low 1)))
+    (8 (u8 v r (+ 2 (mod x 254)))) (9 (u8 v q (+ 20 (mod x 107)))) (10 (u8 v (+ q 1) 49))
+    (16 (u8 (u8 v (+ r 7) 127) (+ r 6) (fxor 240 (fxand x 15)))) (17 (u8 v (+ r 4) (+ 128 (mod x 64)))) (18 (u8 v (+ r 4) (+ 10 (mod x 118))))
+    (19 (u8 v (- q 4) (+ deep 1))) (else v))))
+
+;; Value type forced by faults that need one.
+(def- type-for ((mode i64) (x i64)) -> i64
+  (case mode (8 8) (15 (case (mod x 3) (0 6) (1 12) (else 14))) (16 1) (17 2) (18 5)
+    (else (let ((t0 (type-at (mod x 21)))) (if (or (= t0 3) (= t0 4)) 16 t0)))))
+
+;; Exact status of a mode, where inner tells whether the innermost container is an array.
+(def- status ((mode i64) (inner bool)) -> i64
+  (case mode (4 -5) (5 -2) (6 -4) (7 -4) (8 -13) (9 -3) (10 (if inner -12 0)) (11 -9) (12 -8) (13 -7) (14 -6) (15 -10)
+    (16 -10) (17 -11) (18 -13) (19 -4) (else 0)))
+
+;; Compare a record with independently predicted fields.
+(def- matches ((m &i64-vec) (rc i64) (docs i64) (used i64) (elems i64) (depth i64) (bins i64) (seen i64)) -> bool
+  (and (= (b/bson-meta-rc m) rc) (= (b/bson-meta-docs m) docs) (= (b/bson-meta-consumed m) used) (= (b/bson-meta-elems m) elems)
+       (= (b/bson-meta-depth m) depth) (= (b/bson-meta-first-type m) 10) (= (b/bson-meta-bin-bytes m) bins) (= (b/bson-meta-flags-seen m) seen)))
+
+;; A seven-byte document, then one with 0..3 container layers around a random value and an int32.
+;; Returns 0 or the failing generator state.
+(def- structured ((left i64) (x i64) (v !u8-vec) (m !i64-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((o (fxand x 7)) (mode (mod (fxshr x 3) 20)) (y (step x)) (k0 (fxand y 3)) (k (if (and (= k0 0) (or (= mode 11) (= mode 19))) 1 k0))
+           (tags (fxand (fxshr y 2) 7)) (n (if (= mode 17) (+ 1 (mod (fxshr y 5) 8)) (mod (fxshr y 5) 9))) (z (step y)) (t0 (type-for mode z)) (len0 (payload t0 n))
+           (p (+ o 7)) (size (+ (+ len0 15) (* 8 k))) (q (+ (+ p (* 7 k)) 4)) (r (+ q 3)) (e (+ p size)) (w (+ r len0))
+           (array (and (> k 0) (= (fxand (fxshr tags (- k 1)) 1) 1)))
+           ((a !u8-vec) (u8 (u8 (u8 (u32 v o 7) (+ o 4) 10) (+ o 5) 0) (+ o 6) 0))
+           ((c !u8-vec) (value (u8 (u8 (u8 (layers a p size k tags) q t0) (+ q 1) 48) (+ q 2) 0) r t0 n (step z)))
+           ((d !u8-vec) (close (u32 (u8 (u8 (u8 c w 16) (+ w 1) 49) (+ w 2) 0) (+ w 3) (fxor z 16777216)) (+ w 7) k))
+           ((g !u8-vec) (fault d mode p q r e k (step z)))
+           (depth (+ (+ k 1) (if (= t0 15) 1 0))) (elems (+ k 3)) (rc (status mode array)) (ok (= rc 0))
+           (flags (case mode (15 4) (16 8) (else (if (= (feature t0) 4) 27 31))))
+           ((u !i64-vec) (b/bson-validate-into g o (if (= mode 5) (- e 1) e) flags (if (= mode 14) (- size 1) size) (if (= mode 13) 1 2)
+                           (if (= mode 12) (- elems 1) elems) (if (= mode 11) k depth) m)))
+      (if (matches u rc (if ok 2 1) (if ok (+ size 7) 7) (if ok elems 1) (if ok depth 1) (if (and ok (= t0 5)) n 0)
+                   (if ok (fxor (nesting k tags 0) (feature t0)) 0))
+        (structured (- left 1) (step z) g u) x))))
+
+;; Compare every committed field after replaying exactly the reported raw prefix.
+(def- replay? ((a &i64-vec) (z &i64-vec) (i i64)) -> bool
+  (or (= i 8) (and (= (i64-vec-ref a i) (i64-vec-ref z i)) (replay? a z (+ i 1)))))
+
+;; Half of all raw octets are small, so sizes, types and terminators are often plausible.
+(def- soup ((v !u8-vec) (p i64) (n i64) (x i64)) -> !u8-vec
+  (if (<= n 0) v (soup (u8 v p (if (= (fxand (fxshr x 9) 1) 0) (mod x 20) x)) (+ p 1) (- n 1) (step x))))
+
+;; Random byte sweep with independently varying offsets, lengths, flags and a valid leading document half of the time.
+(def- raw ((left i64) (x i64) (v !u8-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((n (+ 6 (fxand x 127))) (o (fxand (fxshr x 8) 15)) (f (fxand (fxshr x 12) 31))
+           ((a !u8-vec) (soup v o n (step x)))
+           ((c !u8-vec) (if (= (fxand (fxshr x 18) 1) 0) a (u8 (u32 a o 5) (+ o 4) 0)))
+           (m (b/bson-validate c o (+ o n) f 140 15 32 7)) (rc (b/bson-meta-rc m)) (k (b/bson-meta-consumed m)))
+      (if (and (>= rc -13) (<= rc 0) (>= k 0) (if (= rc 0) (= k n) (< k n))
+               (let ((z (b/bson-validate c o (+ o k) f 140 15 32 7)))
+                 (and (= (b/bson-meta-rc z) 0) (replay? m z 1))))
+        (raw (- left 1) (step (step x)) c) x))))
+
+;; An image has its preflight size and passes every policy once wrapped, or is empty with size -1.
+(def- sealed? ((a &u8-vec) (n i64)) -> bool
+  (if (= n -1) (= (u8-vec-len a) 0)
+    (let ((d (b/bson-encode-doc-wrap a)))
+      (and (= (u8-vec-len a) n) (= (b/bson-meta-rc (b/bson-validate d 0 (u8-vec-len d) 31 (+ n 5) 1 1 1)) 0)))))
+
+;; Every element encoder over raw keys, values and subtypes.
+(def- encoded ((left i64) (x i64)) -> i64
+  (if (<= left 0) 0
+    (let* ((y (step x)) (z (step y)) (k (noise (u8-vec-make (fxand x 3) 0) 0 (fxand x 3) y)) (d (letters (u8-vec-make (mod y 20) 0) 0 (mod y 20) z))
+           (r (noise (u8-vec-make (fxand y 3) 0) 0 (fxand y 3) z)) (sub (fxand (fxshr y 5) 255)) (w (- z 2147483648)))
+      (if (and (sealed? (b/bson-encode-kv-int32 k w) (b/bson-kv-int32-size k w)) (sealed? (b/bson-encode-kv-int64 k w y) (b/bson-kv-int64-size k w y))
+               (sealed? (b/bson-encode-kv-bool k (fxand z 3)) (b/bson-kv-bool-size k (fxand z 3))) (sealed? (b/bson-encode-kv-null k) (b/bson-kv-null-size k))
+               (sealed? (b/bson-encode-kv-str k d) (b/bson-kv-str-size k d)) (sealed? (b/bson-encode-kv-str d r) (b/bson-kv-str-size d r))
+               (sealed? (b/bson-encode-kv-bin k sub d) (b/bson-kv-bin-size k sub d)))
+        (encoded (- left 1) (step z)) x))))
+
+;; Return a reproducible first failing PRNG state.
+(def- fuzz () -> bool !io
+  (let ((x (structured 500000 314159265 (u8-vec-make 128 0) (b/bson-meta-new 8)))
+        (y (raw 10000 271828183 (u8-vec-make 160 0))) (z (encoded 10000 161803398)))
+    (if (and (= x 0) (= y 0) (= z 0)) (progn (print "[PASS] 500000 structured + 10000 raw + 10000 encoder inputs; 0 violations") t)
+      (progn (print-err (cat "[FAIL] BSON fuzz states: " (str x) " / " (str y) " / " (str z))) nil))))
+
+;; Case-insensitive process, compiler, resource and placeholder exclusions.
+(def- exclusions () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
+        "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
+        "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
+        "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "sigsegv" "sigbus" "sigabrt" "sigxcpu" "resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
+
+;; Scan the whole stream, not merely the line that would earn credit.
+(def- clean? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+
+;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
+(def- number-end ((ln str) (i i64)) -> i64
+  (if (and (< i (len ln)) (>= (byte ln i) 48) (<= (byte ln i) 57)) (number-end ln (+ i 1)) i))
+
+;; Accept only a fully closed nonempty dotted Lean diagnostic name.
+(def- name-end ((ln str) (i i64) (seen bool)) -> i64
+  (if (>= i (len ln)) -1
+    (let ((c (byte ln i)))
+      (cond ((and seen (string-eq-at ln i "): ")) (+ i 3))
+            ((and seen (= c 46)) (name-end ln (+ i 1) nil))
+            ((or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)
+                 (and seen (>= c 48) (<= c 57))) (name-end ln (+ i 1) t)) (t -1)))))
+
+;; Failures of a quantified proof script, beyond those of a closed decision.
+(def- script-failure? ((ln str) (i i64)) -> bool
+  (or (string-eq-at ln i "Tactic `rewrite` failed: Did not find an occurrence of the pattern")
+      (string-eq-at ln i "Tactic `rfl` failed: The left-hand side") (string-eq-at ln i "`grind` failed")
+      (string-eq-at ln i "omega could not prove the goal:") (string-eq-at ln i "Application type mismatch: The argument")
+      (string-eq-at ln i "Tactic `apply` failed: could not unify the conclusion of")))
+
+;; Lean prints a refuted kernel decision as this exact rejected application of reflexivity.
+(def- kernel-refutation? ((ln str) (i i64) (rest (list str))) -> bool
+  (and (string-eq-at ln i "(kernel) application type mismatch") (= (len ln) (+ i 34)) (pairp rest) (equal (car rest) "  id (Eq.refl true)")
+       (pairp (cdr rest)) (equal (cadr rest) "argument has type") (pairp (cddr rest)) (equal (car (cddr rest)) "  true = true")))
+
+;; Only a proof failure, never a parser, name-resolution or elaborator setup error.
+(def- header? ((ln str) (rest (list str)) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (s/starts-with ln pfx)
+       (let* ((i (len pfx)) (j (number-end ln i)) (k (number-end ln (+ j 1)))
+              (msg (cond ((string-eq-at ln k ": error: ") (+ k 9))
+                         ((string-eq-at ln k ": error(") (name-end ln (+ k 8) nil)) (t -1))))
+         (and (> j i) (<= (- j i) 8) (< j (len ln)) (= (byte ln j) 58) (> k (+ j 1))
+              (>= (int (sub ln i j)) lo) (<= (int (sub ln i j)) hi) (> msg 0)
+              (or (string-eq-at ln msg "Tactic `decide` proved that the proposition")
+                  (string-eq-at ln msg "Tactic `decide` failed to reduce")
+                  (string-eq-at ln msg "unsolved goals") (string-eq-at ln msg "Type mismatch")
+                  (and quantified (script-failure? ln msg)) (kernel-refutation? ln msg rest))
+              (< (string-find ln ": error" msg) 0)))))
+
+;; An off-target diagnostic in either order invalidates the whole run.
+(def- hits? ((lines (list str)) (pfx str) (lo i64) (hi i64) (quantified bool) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond ((header? ln (cdr lines) pfx lo hi quantified) (hits? (cdr lines) pfx lo hi quantified t))
+            ((or (s/starts-with ln pfx) (s/contains ln "error:") (s/contains ln "error(")
+                 (s/contains ln ": error") (s/contains ln ": info:")) nil)
+            (t (hits? (cdr lines) pfx lo hi quantified hit))))))
+
+;; Require exactly one diagnostic channel and ordinary Lean proof rejection status.
+(def- pinned-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((s0 (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase s0) (exclusions)) (hits? (s/split-lines s0) pfx lo hi quantified nil)))))
+
+;; Closed decisions admit only the four closed failure kinds.
+(def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
+  (pinned-kill? rc out err pfx lo hi nil))
+
+;; Crash and resource markers as printed, independent of the exclusion list they must hit.
+(def- crash-markers () -> (list str)
+  (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "Resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "Stack overflow detected. Aborting." "LLVM ERROR: out of memory" "LLVM ERROR: x" "PANIC at Lean.f"
+        "INTERNAL PANIC: x" "uncaught exception: x" "Segmentation fault" "Bus error" "Killed" "std::bad_alloc"
+        "(deterministic) timeout" "maximum recursion depth has been reached"))
+
+;; Exercise every marker after and before a real-looking hit, in either channel and any letter case.
+(def- rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (and (direct-kill? 1 hit "" pfx 5 5) (direct-kill? 1 "" hit pfx 5 5)
+           (not (direct-kill? 1 hit (car xs) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (car xs)) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat hit (car xs)) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
+
+;; Every way a kernel rejection can differ from a refuted decision must be refused.
+(def- kernel-controls? () -> bool
+  (let* ((top "P:5:1: error: (kernel) application type mismatch\n") (tail "argument has type\n  true = true\nbut function has type\n  x\n")
+         (good (cat top "  id (Eq.refl true)\n" tail)))
+    (and (direct-kill? 1 good "" "P:" 5 5) (not (direct-kill? 1 good "" "P:" 6 9)) (not (direct-kill? 1 top "" "P:" 5 5))
+         (not (direct-kill? 1 (cat top "  id (Eq.refl false)\n" tail) "" "P:" 5 5)) (not (direct-kill? 1 (cat top "  id (Eq.refl true)\n  true = true\n") "" "P:" 5 5))
+         (not (direct-kill? 1 (cat top "  id (Eq.refl true)\nargument has type\n  false = true\n") "" "P:" 5 5))
+         (not (direct-kill? 1 (cat "P:5:1: error: (kernel) application type mismatch x\n  id (Eq.refl true)\n" tail) "" "P:" 5 5))
+         (not (direct-kill? 1 (cat "P:5:1: error: (kernel) declaration type mismatch\n  id (Eq.refl true)\n" tail) "" "P:" 5 5)))))
+
+;; Compiled controls run even in fuzz-only mode.
+(def- controls? () -> bool
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (direct-kill? 1 hit "" "P:" 5 5) (direct-kill? 1 "" "P:5:0: error(lean.typeMismatch): Type mismatch" "P:" 5 5)
+         (not (direct-kill? 0 hit "" "P:" 5 5)) (not (direct-kill? 2 hit "" "P:" 5 5))
+         (not (direct-kill? 124 hit "" "P:" 5 5)) (not (direct-kill? 137 hit "" "P:" 5 5))
+         (rejects? (exclusions) hit "P:")
+         (rejects? (list "Q:5:1: error: unsolved goals" "P:4:1: error: unsolved goals" "P:6:0: error: unsolved goals"
+                         "P:5:1: warning: example: error: unsolved goals" "P:5:1: error(foo: unsolved goals"
+                         "P:5:1: error(lean.unknownIdentifier): Unknown identifier unsolved goals"
+                         "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
+                         "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
+         (rejects? (crash-markers) "BsonCheckedProof.lean:5:1: error: unsolved goals\n" "BsonCheckedProof.lean:")
+         (kernel-controls?)
+         (script-controls? (list "Tactic `rewrite` failed: Did not find an occurrence of the pattern" "`grind` failed"
+                                 "Tactic `rfl` failed: The left-hand side" "omega could not prove the goal:"
+                                 "Application type mismatch: The argument"
+                                 "Tactic `apply` failed: could not unify the conclusion of `f`")))))
+
+;; The wider failure kinds count for quantified claims only, and only as whole diagnostics.
+(def- script-controls? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((hit (cat "P:5:1: error: " (car xs) "\n")))
+        (and (pinned-kill? 1 hit "" "P:" 5 5 t) (not (pinned-kill? 1 hit "" "P:" 5 5 nil)) (not (pinned-kill? 1 hit "" "P:" 6 9 t))
+             (not (pinned-kill? 1 (cat hit "P:5:1: error: Unknown identifier `x`\n") "" "P:" 5 5 t))
+             (not (pinned-kill? 1 (cat hit "(deterministic) timeout") "" "P:" 5 5 t)) (script-controls? (cdr xs))))))
+
+;; A tactic script refuting a universal claim from one concrete instance of it.
+(def- at-point ((instance str)) -> str (cat "intro h\n  have x := " instance "\n  revert x\n  decide +kernel"))
+
+;; Production substitutions for framing_edges.
+(def- framing-edges () -> (list (list str))
+  (list
+    (list "B001_framing_edges" "framing_edges" "(< (- e p) 4) -2" "(< (- e p) 3) -2")
+    (list "B002_framing_edges" "framing_edges" "(< (- e p) 4) -2" "(< (- e p) 4) -4")
+    (list "B003_framing_edges" "framing_edges" "(< n 5) -4" "(< n 4) -4")
+    (list "B004_framing_edges" "framing_edges" "(< n 5) -4" "(< n 6) -4")
+    (list "B005_framing_edges" "framing_edges" "(> n cap) -6" "(>= n cap) -6")
+    (list "B006_framing_edges" "framing_edges" "(> n (- e p)) -2" "(> n (- e p)) -4")
+    (list "B007_framing_edges" "framing_edges" "(> n (- e p)) -2" "(>= n (- e p)) -2")
+    (list "B008_framing_edges" "framing_edges" "(>= w 2147483648)" "(> w 2147483648)")
+    (list "B009_framing_edges" "framing_edges" "(- w 4294967296)" "w")
+    (list "B010_framing_edges" "framing_edges" "(* 256 (load" "(* 255 (load")
+    (list "B011_framing_edges" "framing_edges" "(* 65536 (load" "(* 65535 (load")
+    (list "B012_framing_edges" "framing_edges" "(* 16777216 (load" "(* 16777215 (load")
+    (list "B013_framing_edges" "framing_edges" "(not (= (load b z) 0)) (store" "(= (load b z) 1) (store")
+    (list "B014_framing_edges" "framing_edges" "(store m 0 (+ z 1))" "(store m 0 z)")
+    (list "B015_framing_edges" "framing_edges" "(= tag 0) -5" "(= tag 0) -3")
+    (list "B016_framing_edges" "framing_edges" "(walk b (+ p 4) (- (+ p n) 1)" "(walk b (+ p 3) (- (+ p n) 1)")
+    (list "B017_framing_edges" "framing_edges" "(- (+ p n) 1) -1 1 f" "(- (+ p n) 2) -1 1 f")
+    (list "B018_framing_edges" "framing_edges" "(store m 0 -5))" "(store m 0 -4))")))
+
+;; Production substitutions for width_edges.
+(def- width-edges () -> (list (list str))
+  (list
+    (list "B019_width_edges" "width_edges" "(or (= tag 1) (= tag 9)" "(or (= tag 9) (= tag 9)")
+    (list "B020_width_edges" "width_edges" "(= tag 9) (= tag 17)" "(= tag 17) (= tag 17)")
+    (list "B021_width_edges" "width_edges" "(= tag 17) (= tag 18)) 8)" "(= tag 18) (= tag 18)) 8)")
+    (list "B022_width_edges" "width_edges" "(= tag 17) (= tag 18)) 8)" "(= tag 17)) 8)")
+    (list "B023_width_edges" "width_edges" "(= tag 7) 12" "(= tag 7) 11")
+    (list "B024_width_edges" "width_edges" "(= tag 8) 1)" "(= tag 8) 2)")
+    (list "B025_width_edges" "width_edges" "(= tag 16) 4" "(= tag 16) 5")
+    (list "B026_width_edges" "width_edges" "(= tag 19) 16" "(= tag 19) 15")
+    (list "B027_width_edges" "width_edges" "16) (t 0)" "16) (t 1)")
+    (list "B028_width_edges" "width_edges" "(> (+ p n) z) -4) (t (+ p n))" "(>= (+ p n) z) -4) (t (+ p n))")
+    (list "B029_width_edges" "width_edges" "(> (+ p n) z) -4) (t (+ p n))" "(> (+ p n) z) -5) (t (+ p n))")
+    (list "B030_width_edges" "width_edges" "(> (+ p n) z) -4) (t (+ p n))" "(> (+ p n) z) -4) (t p)")))
+
+;; Production substitutions for type_edges.
+(def- type-edges () -> (list (list str))
+  (list
+    (list "B031_type_edges" "type_edges" "(between tag 1 19)" "(between tag 1 18)")
+    (list "B032_type_edges" "type_edges" "(between tag 1 19)" "(between tag 1 20)")
+    (list "B033_type_edges" "type_edges" "(between tag 1 19) (= tag 127)" "(between tag 1 19) (= tag 126)")
+    (list "B034_type_edges" "type_edges" "(= tag 127) (= tag 255))) -3" "(= tag 127) (= tag 254))) -3")
+    (list "B035_type_edges" "type_edges" "(= tag 255))) -3" "(= tag 255))) -4")
+    (list "B036_type_edges" "type_edges" "(or (= tag 6) (= tag 12) (= tag 14))" "(or (= tag 7) (= tag 12) (= tag 14))")
+    (list "B037_type_edges" "type_edges" "(or (= tag 6) (= tag 12) (= tag 14))" "(or (= tag 6) (= tag 11) (= tag 14))")
+    (list "B038_type_edges" "type_edges" "(or (= tag 6) (= tag 12) (= tag 14))" "(or (= tag 6) (= tag 12) (= tag 13))")
+    (list "B039_type_edges" "type_edges" "(enabled? f 4) (deprecated? tag)" "(enabled? f 8) (deprecated? tag)")
+    (list "B040_type_edges" "type_edges" "(enabled? f 4) (deprecated? tag)" "(deprecated? tag)")))
+
+;; Production substitutions for boolean_edges.
+(def- boolean-edges () -> (list (list str))
+  (list
+    (list "B041_boolean_edges" "boolean_edges" "(> (load b p) 1)" "(> (load b p) 2)")
+    (list "B042_boolean_edges" "boolean_edges" "(> (load b p) 1)" "(> (load b p) 0)")
+    (list "B043_boolean_edges" "boolean_edges" "(= tag 8) (< p z)" "(= tag 8) (<= p z)")
+    (list "B044_boolean_edges" "boolean_edges" "(> (load b p) 1)) -13)" "(> (load b p) 1)) -4)")
+    (list "B045_boolean_edges" "boolean_edges" "(= tag 8) (< p z)" "(= tag 9) (< p z)")))
+
+;; Production substitutions for double_edges.
+(def- double-edges () -> (list (list str))
+  (list
+    (list "B046_double_edges" "double_edges" "(enabled? f 8) (nonfinite? b p)" "(enabled? f 1) (nonfinite? b p)")
+    (list "B047_double_edges" "double_edges" "(<= (+ p 8) z)" "(<= (+ p 7) z)")
+    (list "B048_double_edges" "double_edges" "(<= (+ p 8) z)" "(= (+ p 8) z)")
+    (list "B049_double_edges" "double_edges" "(+ p 6)) 240)" "(+ p 6)) 241)")
+    (list "B050_double_edges" "double_edges" "(+ p 6)) 240)" "(+ p 6)) 239)")
+    (list "B051_double_edges" "double_edges" "127) 127)" "127) 126)")
+    (list "B052_double_edges" "double_edges" "(load b (+ p 7)) 127" "(load b (+ p 6)) 127")
+    (list "B053_double_edges" "double_edges" "(load b (+ p 6)) 240" "(load b (+ p 5)) 240")
+    (list "B054_double_edges" "double_edges" "(and (= (fxand (load" "(or (= (fxand (load")
+    (list "B055_double_edges" "double_edges" "(= tag 1) (<= (+ p 8)" "(= tag 17) (<= (+ p 8)")
+    (list "B056_double_edges" "double_edges" "(nonfinite? b p)) -10" "(nonfinite? b p)) -13")))
+
+;; Production substitutions for text_edges.
+(def- text-edges () -> (list (list str))
+  (list
+    (list "B057_text_edges" "text_edges" "(or (< n 1) (>= e z)) -4" "(or (< n 0) (>= e z)) -4")
+    (list "B058_text_edges" "text_edges" "(or (< n 1) (>= e z)) -4" "(or (< n 1) (> e z)) -4")
+    (list "B059_text_edges" "text_edges" "(or (< n 1) (>= e z)) -4" "(or (< n 2) (>= e z)) -4")
+    (list "B060_text_edges" "text_edges" "(or (< n 1) (>= e z)) -4" "(or (< n 1) (>= e z)) -5")
+    (list "B061_text_edges" "text_edges" "(not (= (load b e) 0)) -5" "(= (load b e) 1) -5")
+    (list "B062_text_edges" "text_edges" "(e (+ (+ p 3) n))" "(e (+ (+ p 4) n))")
+    (list "B063_text_edges" "text_edges" "(utf8? b (+ p 4) e)" "(utf8? b (+ p 5) e)")
+    (list "B064_text_edges" "text_edges" "(utf8? b (+ p 4) e)" "(utf8? b (+ p 4) (- e 1))")
+    (list "B065_text_edges" "text_edges" "-11) (t (+ e 1))" "-5) (t (+ e 1))")
+    (list "B066_text_edges" "text_edges" "-11) (t (+ e 1))" "-11) (t e)")
+    (list "B067_text_edges" "text_edges" "(not (< q z)) -5" "(not (< q z)) -4")
+    (list "B068_text_edges" "text_edges" "(utf8? b p q)" "(utf8? b (+ p 1) q)")
+    (list "B069_text_edges" "text_edges" "-11) (t (+ q 1))" "-12) (t (+ q 1))")
+    (list "B070_text_edges" "text_edges" "-11) (t (+ q 1))" "-11) (t q)")
+    (list "B071_text_edges" "text_edges" "(skip (text b p z f) 12 z)" "(skip (text b p z f) 11 z)")
+    (list "B072_text_edges" "text_edges" "(skip (text b p z f) 12 z)" "(skip (text b p z f) 13 z)")
+    (list "B073_text_edges" "text_edges" "(or (= tag 2) (= tag 13) (= tag 14)) (text" "(or (= tag 2) (= tag 14)) (text")
+    (list "B074_text_edges" "text_edges" "(or (= tag 2) (= tag 13) (= tag 14)) (text" "(or (= tag 2) (= tag 13)) (text")
+    (list "B075_text_edges" "text_edges" "(enabled? f 1) (not (utf8? b (+ p 4)" "(enabled? f 2) (not (utf8? b (+ p 4)")
+    (list "B076_text_edges" "text_edges" "(enabled? f 1) (not (utf8? b p" "(enabled? f 2) (not (utf8? b p")
+    (list "B077_text_edges" "text_edges" "(nul b (+ p 1) e)" "(nul b (+ p 2) e)")))
+
+;; Production substitutions for utf8_edges.
+(def- utf8-edges () -> (list (list str))
+  (list
+    (list "B078_utf8_edges" "utf8_edges" "(between a 0 127)" "(between a 1 127)")
+    (list "B079_utf8_edges" "utf8_edges" "(between a 0 127)" "(between a 0 126)")
+    (list "B080_utf8_edges" "utf8_edges" "(between a 0 127)" "(between a 0 128)")
+    (list "B081_utf8_edges" "utf8_edges" "194 223" "195 223")
+    (list "B082_utf8_edges" "utf8_edges" "194 223" "193 223")
+    (list "B083_utf8_edges" "utf8_edges" "194 223" "194 222")
+    (list "B084_utf8_edges" "utf8_edges" "128 191)) 2" "129 191)) 2")
+    (list "B085_utf8_edges" "utf8_edges" "128 191)) 2" "127 191)) 2")
+    (list "B086_utf8_edges" "utf8_edges" "128 191)) 2" "128 190)) 2")
+    (list "B087_utf8_edges" "utf8_edges" "128 191)) 2" "128 192)) 2")
+    (list "B088_utf8_edges" "utf8_edges" "224 239" "225 239")
+    (list "B089_utf8_edges" "utf8_edges" "224 239" "224 238")
+    (list "B090_utf8_edges" "utf8_edges" "160 128" "161 128")
+    (list "B091_utf8_edges" "utf8_edges" "160 128" "159 128")
+    (list "B092_utf8_edges" "utf8_edges" "160 128" "160 127")
+    (list "B093_utf8_edges" "utf8_edges" "160 128" "160 129")
+    (list "B094_utf8_edges" "utf8_edges" "159 191" "158 191")
+    (list "B095_utf8_edges" "utf8_edges" "159 191" "160 191")
+    (list "B096_utf8_edges" "utf8_edges" "159 191" "159 192")
+    (list "B097_utf8_edges" "utf8_edges" "159 191" "159 190")
+    (list "B098_utf8_edges" "utf8_edges" "128 191)) 3" "127 191)) 3")
+    (list "B099_utf8_edges" "utf8_edges" "128 191)) 3" "128 192)) 3")
+    (list "B100_utf8_edges" "utf8_edges" "240 244" "241 244")
+    (list "B101_utf8_edges" "utf8_edges" "240 244" "240 243")
+    (list "B102_utf8_edges" "utf8_edges" "240 244" "240 245")
+    (list "B103_utf8_edges" "utf8_edges" "144 128" "145 128")
+    (list "B104_utf8_edges" "utf8_edges" "144 128" "143 128")
+    (list "B105_utf8_edges" "utf8_edges" "144 128" "144 127")
+    (list "B106_utf8_edges" "utf8_edges" "143 191" "142 191")
+    (list "B107_utf8_edges" "utf8_edges" "143 191" "144 191")
+    (list "B108_utf8_edges" "utf8_edges" "143 191" "143 192")
+    (list "B109_utf8_edges" "utf8_edges" "c 128 191) (between d" "c 127 191) (between d")
+    (list "B110_utf8_edges" "utf8_edges" "c 128 191) (between d" "c 128 192) (between d")
+    (list "B111_utf8_edges" "utf8_edges" "128 191)) 4" "127 191)) 4")
+    (list "B112_utf8_edges" "utf8_edges" "128 191)) 4" "128 192)) 4")
+    (list "B113_utf8_edges" "utf8_edges" "128 191)) 4" "128 190)) 4")
+    (list "B114_utf8_edges" "utf8_edges" "(chars? b (+ p n) e" "(chars? b (+ p 1) e")
+    (list "B115_utf8_edges" "utf8_edges" "(width (load b p) (load b (+ p 1)) (load b (+ p 2))" "(width (load b p) (load b (+ p 1)) (load b (+ p 1))")))
+
+;; Production substitutions for binary_edges.
+(def- binary-edges () -> (list (list str))
+  (list
+    (list "B116_binary_edges" "binary_edges" "(or (< n 0) (> (+ q n) z)) -4" "(or (< n -1) (> (+ q n) z)) -4")
+    (list "B117_binary_edges" "binary_edges" "(or (< n 0) (> (+ q n) z)) -4" "(or (< n 0) (>= (+ q n) z)) -4")
+    (list "B118_binary_edges" "binary_edges" "(or (< n 0) (> (+ q n) z)) -4" "(or (< n 1) (> (+ q n) z)) -4")
+    (list "B119_binary_edges" "binary_edges" "(between sub 10 127) -13" "(between sub 11 127) -13")
+    (list "B120_binary_edges" "binary_edges" "(between sub 10 127) -13" "(between sub 9 127) -13")
+    (list "B121_binary_edges" "binary_edges" "(between sub 10 127) -13" "(between sub 10 126) -13")
+    (list "B122_binary_edges" "binary_edges" "(between sub 10 127) -13" "(between sub 10 128) -13")
+    (list "B123_binary_edges" "binary_edges" "(= sub 2) (enabled? f 4)" "(= sub 2) (enabled? f 2)")
+    (list "B124_binary_edges" "binary_edges" "(= sub 2) (enabled? f 4)" "(= sub 5) (enabled? f 4)")
+    (list "B125_binary_edges" "binary_edges" "(< n 4) (not" "(< n 3) (not")
+    (list "B126_binary_edges" "binary_edges" "(int32 b q) (- n 4)" "(int32 b q) (- n 5)")
+    (list "B127_binary_edges" "binary_edges" "(= sub 2) (or (< n 4)" "(= sub 1) (or (< n 4)")
+    (list "B128_binary_edges" "binary_edges" "(or (= sub 3) (= sub 4)) (not" "(or (= sub 3) (= sub 3)) (not")
+    (list "B129_binary_edges" "binary_edges" "(or (= sub 3) (= sub 4)) (not" "(or (= sub 4) (= sub 4)) (not")
+    (list "B130_binary_edges" "binary_edges" "(= n 16)" "(>= n 16)")
+    (list "B131_binary_edges" "binary_edges" "(= n 16)" "(<= n 16)")
+    (list "B132_binary_edges" "binary_edges" "(q (+ p 5))" "(q (+ p 4))")
+    (list "B133_binary_edges" "binary_edges" "(sub (load b (+ p 4)))" "(sub (load b (+ p 5)))")
+    (list "B134_binary_edges" "binary_edges" "(t (+ q n))" "(t q)")))
+
+;; Production substitutions for regex_edges.
+(def- regex-edges () -> (list (list str))
+  (list
+    (list "B135_regex_edges" "regex_edges" "(= c 105)" "(= c 104)")
+    (list "B136_regex_edges" "regex_edges" "(= c 108)" "(= c 107)")
+    (list "B137_regex_edges" "regex_edges" "(= c 109)" "(= c 110)")
+    (list "B138_regex_edges" "regex_edges" "(= c 115)" "(= c 116)")
+    (list "B139_regex_edges" "regex_edges" "(= c 117)" "(= c 118)")
+    (list "B140_regex_edges" "regex_edges" "(= c 120)" "(= c 121)")
+    (list "B141_regex_edges" "regex_edges" "(= c 105)" "(<= c 105)")
+    (list "B142_regex_edges" "regex_edges" "(> c last)" "(>= c last)")
+    (list "B143_regex_edges" "regex_edges" "(options? b (+ p 1) e c)" "(options? b (+ p 1) e last)")
+    (list "B144_regex_edges" "regex_edges" "(options? b (+ p 1) e c)" "t")
+    (list "B145_regex_edges" "regex_edges" "(options? b q (- r 1) 0)" "(options? b q (- r 2) 0)")
+    (list "B146_regex_edges" "regex_edges" "(options? b q (- r 1) 0)" "(options? b p (- r 1) 0)")
+    (list "B147_regex_edges" "regex_edges" "(enabled? f 16)" "(enabled? f 8)")
+    (list "B148_regex_edges" "regex_edges" "(cstring b q z f)" "(cstring b q z 0)")
+    (list "B149_regex_edges" "regex_edges" "(cstring b p z f)" "(cstring b p z 0)")
+    (list "B150_regex_edges" "regex_edges" "0))) -10) (t r)" "0))) -13) (t r)")))
+
+;; Production substitutions for scope_edges.
+(def- scope-edges () -> (list (list str))
+  (list
+    (list "B151_scope_edges" "scope_edges" "(> e z) -4" "(>= e z) -4")
+    (list "B152_scope_edges" "scope_edges" "(> e z) -4" "(> e z) -5")
+    (list "B153_scope_edges" "scope_edges" "(- e 5) f" "(- e 4) f")
+    (list "B154_scope_edges" "scope_edges" "(- e 5) f" "(- e 6) f")
+    (list "B155_scope_edges" "scope_edges" "(text b (+ p 4) (- e 5)" "(text b (+ p 3) (- e 5)")
+    (list "B156_scope_edges" "scope_edges" "(= (int32 b q) (- e q)) q" "(<= (int32 b q) (- e q)) q")
+    (list "B157_scope_edges" "scope_edges" "q) (t -4)" "q) (t -5)")
+    (list "B158_scope_edges" "scope_edges" "(cond ((< q 0) q) ((= (int32" "(cond ((< q 0) -4) ((= (int32")
+    (list "B159_scope_edges" "scope_edges" "(not (or (= tag 3) (= tag 4) (= tag 15)))" "(not (or (= tag 3) (= tag 4)))")))
+
+;; Production substitutions for container_edges.
+(def- container-edges () -> (list (list str))
+  (list
+    (list "B160_container_edges" "container_edges" "(- z p)) 0) -4 p)" "(- z p)) -3) -4 p)")
+    (list "B161_container_edges" "container_edges" "(- z p)) 0) -4 p)" "(- z p)) 0) -2 p)")
+    (list "B162_container_edges" "container_edges" "(size b p z (- z p))" "(size b p (+ z 1) (+ (- z p) 1))")
+    (list "B163_container_edges" "container_edges" "(not (or (= tag 3) (= tag 4) (= tag 15)))" "(not (or (= tag 3) (= tag 15)))")
+    (list "B164_container_edges" "container_edges" "(not (or (= tag 3) (= tag 4) (= tag 15)))" "(not (or (= tag 4) (= tag 15)))")
+    (list "B165_container_edges" "container_edges" "(walk b (+ r 4)" "(walk b (+ r 5)")
+    (list "B166_container_edges" "container_edges" "(- (+ r (int32 b r)) 1)" "(+ r (int32 b r))")
+    (list "B167_container_edges" "container_edges" "(walk b (+ z 1) up" "(walk b z up")
+    (list "B168_container_edges" "container_edges" "(or (= tag 3) (= tag 4)) (if" "(or (= tag 3) (= tag 3)) (if")))
+
+;; Production substitutions for array_edges.
+(def- array-edges () -> (list (list str))
+  (list
+    (list "B169_array_edges" "array_edges" "(+ 48 (mod n 10))" "(+ 48 n)")
+    (list "B170_array_edges" "array_edges" "(+ 48 (mod n 10))" "(+ 47 (mod n 10))")
+    (list "B171_array_edges" "array_edges" "(< n 10)" "(< n 11)")
+    (list "B172_array_edges" "array_edges" "(= (- e p) 1) (index?" "t (index?")
+    (list "B173_array_edges" "array_edges" "(/ n 10)" "(/ n 100)")
+    (list "B174_array_edges" "array_edges" "(- q 1) index)" "(- q 2) index)")
+    (list "B175_array_edges" "array_edges" "(if (= tag 4) 0 -1)" "(if (= tag 4) 1 -1)")
+    (list "B176_array_edges" "array_edges" "(if (= tag 4) 0 -1)" "(if (= tag 4) 0 0)")
+    (list "B177_array_edges" "array_edges" "(if (= tag 4) 0 -1)" "(if (= tag 3) 0 -1)")
+    (list "B178_array_edges" "array_edges" "-1 1 f max-elems" "0 1 f max-elems")
+    (list "B179_array_edges" "array_edges" "(+ index 1)" "index")
+    (list "B180_array_edges" "array_edges" "(+ index 1)" "(+ index 2)")
+    (list "B181_array_edges" "array_edges" "(enabled? f 2)" "(enabled? f 1)")
+    (list "B182_array_edges" "array_edges" "-12 q" "-5 q")
+    (list "B183_array_edges" "array_edges" "(and (>= q 0) (>= index 0)" "(and (>= index 0)")
+    (list "B184_array_edges" "array_edges" "(+ 7 (* 2 dep)) index)" "(+ 7 (* 2 dep)) 0)")
+    (list "B185_array_edges" "array_edges" "(field m (+ 5 (* 2 dep)))" "(field m (+ 4 (* 2 dep)))")
+    (list "B186_array_edges" "array_edges" "(index? b (+ p 1)" "(index? b (+ p 2)")))
+
+;; Production substitutions for depth_edges.
+(def- depth-edges () -> (list (list str))
+  (list
+    (list "B187_depth_edges" "depth_edges" "(>= dep max-depth)" "(> dep max-depth)")
+    (list "B188_depth_edges" "depth_edges" "(store m 0 -9)" "(store m 0 -8)")
+    (list "B189_depth_edges" "depth_edges" "(+ dep 1) f max-elems" "dep f max-elems")
+    (list "B190_depth_edges" "depth_edges" "(tally m tag (+ dep 1) 0)" "(tally m tag dep 0)")
+    (list "B191_depth_edges" "depth_edges" "(tally m tag (+ dep 1) 0)" "(tally m tag (+ dep 2) 0)")
+    (list "B192_depth_edges" "depth_edges" "(if (> dep peak) dep peak)" "dep")
+    (list "B193_depth_edges" "depth_edges" "(if (> dep peak) dep peak)" "peak")
+    (list "B194_depth_edges" "depth_edges" "(if (< peak 1) 1 peak)" "1")
+    (list "B195_depth_edges" "depth_edges" "(+ off q)" "(+ p q)")
+    (list "B196_depth_edges" "depth_edges" "(<= dep 1)" "(<= dep 2)")
+    (list "B197_depth_edges" "depth_edges" "(field m (+ 4 (* 2 dep)))" "(field m (+ 6 (* 2 dep)))")
+    (list "B198_depth_edges" "depth_edges" "(+ 6 (* 2 dep)) z" "(+ 5 (* 2 dep)) z")
+    (list "B199_depth_edges" "depth_edges" "(- dep 1) f" "dep f")))
+
+;; Production substitutions for budget_edges.
+(def- budget-edges () -> (list (list str))
+  (list
+    (list "B200_budget_edges" "budget_edges" "(>= (field m 3) max-elems)" "(> (field m 3) max-elems)")
+    (list "B201_budget_edges" "budget_edges" "(store m 0 -8)" "(store m 0 -7)")
+    (list "B202_budget_edges" "budget_edges" "(>= (field m 1) max-docs)" "(> (field m 1) max-docs)")
+    (list "B203_budget_edges" "budget_edges" "(store m 0 -7)" "(store m 0 -8)")
+    (list "B204_budget_edges" "budget_edges" "(+ elems 1)" "elems")
+    (list "B205_budget_edges" "budget_edges" "(+ elems 1)" "(+ elems 2)")
+    (list "B206_budget_edges" "budget_edges" "(+ docs 1)" "docs")
+    (list "B207_budget_edges" "budget_edges" "(- q off)" "q")
+    (list "B208_budget_edges" "budget_edges" "(if (< peak 1) 1 peak)" "peak")
+    (list "B209_budget_edges" "budget_edges" "(>= (field m 3) max-elems)" "(>= (field m 1) max-elems)")
+    (list "B210_budget_edges" "budget_edges" "(size b p e cap)" "(size b p e e)")))
+
+;; Production substitutions for prefix_edges.
+(def- prefix-edges () -> (list (list str))
+  (list
+    (list "B211_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q 0 used elems peak first bins seen)")
+    (list "B212_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs 0 elems peak first bins seen)")
+    (list "B213_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs used 0 peak first bins seen)")
+    (list "B214_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs used elems 1 first bins seen)")
+    (list "B215_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs used elems peak 0 bins seen)")
+    (list "B216_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs used elems peak first 0 seen)")
+    (list "B217_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a q docs used elems peak first bins 0)")
+    (list "B218_prefix_edges" "prefix_edges" "(record a q docs used elems peak first bins seen)" "(record a -4 docs used elems peak first bins seen)")
+    (list "B219_prefix_edges" "prefix_edges" "(used (field m 2))" "(used (field m 1))")
+    (list "B220_prefix_edges" "prefix_edges" "(if (< n 0) (store m 0 n)" "(if (< n 0) (store m 0 -2)")
+    (list "B221_prefix_edges" "prefix_edges" "(if (< rc 0) a" "(if (< rc -4) a")))
+
+;; Production substitutions for feature_edges.
+(def- feature-edges () -> (list (list str))
+  (list
+    (list "B222_feature_edges" "feature_edges" "(= tag 3) 1)" "(= tag 3) 0)")
+    (list "B223_feature_edges" "feature_edges" "(= tag 4) 2)" "(= tag 4) 1)")
+    (list "B224_feature_edges" "feature_edges" "(deprecated? tag) 4)" "(deprecated? tag) 0)")
+    (list "B225_feature_edges" "feature_edges" "(or (= tag 13) (= tag 15)) 8)" "(or (= tag 13) (= tag 13)) 8)")
+    (list "B226_feature_edges" "feature_edges" "(or (= tag 13) (= tag 15)) 8)" "(or (= tag 15) (= tag 15)) 8)")
+    (list "B227_feature_edges" "feature_edges" "(= tag 11) 16)" "(= tag 11) 0)")
+    (list "B228_feature_edges" "feature_edges" "(= tag 5) 32)" "(= tag 5) 0)")
+    (list "B229_feature_edges" "feature_edges" "(or (= tag 127) (= tag 255)) 64)" "(or (= tag 127) (= tag 127)) 64)")
+    (list "B230_feature_edges" "feature_edges" "(or (= tag 127) (= tag 255)) 64)" "(or (= tag 255) (= tag 255)) 64)")
+    (list "B231_feature_edges" "feature_edges" "(fxor seen" "(+ seen")
+    (list "B232_feature_edges" "feature_edges" "(fxor seen" "(fxxor seen")
+    (list "B233_feature_edges" "feature_edges" "(fxor seen" "(fxand seen")
+    (list "B234_feature_edges" "feature_edges" "(+ bins bytes)" "bytes")
+    (list "B235_feature_edges" "feature_edges" "(if (= tag 5) (int32 b q) 0)" "0")
+    (list "B236_feature_edges" "feature_edges" "(if (= elems 0) tag first)" "tag")
+    (list "B237_feature_edges" "feature_edges" "(if (= tag 5) (int32 b q) 0)" "(if (= tag 5) 1 0)")))
+
+;; Production substitutions for record_edges.
+(def- record-edges () -> (list (list str))
+  (list
+    (list "B238_record_edges" "record_edges" "(def bson-meta-rc ((m &i64-vec)) -> i64 (field m 0))" "(def bson-meta-rc ((m &i64-vec)) -> i64 (field m 1))")
+    (list "B239_record_edges" "record_edges" "(def bson-meta-docs ((m &i64-vec)) -> i64 (field m 1))" "(def bson-meta-docs ((m &i64-vec)) -> i64 (field m 2))")
+    (list "B240_record_edges" "record_edges" "(def bson-meta-consumed ((m &i64-vec)) -> i64 (field m 2))" "(def bson-meta-consumed ((m &i64-vec)) -> i64 (field m 3))")
+    (list "B241_record_edges" "record_edges" "(def bson-meta-elems ((m &i64-vec)) -> i64 (field m 3))" "(def bson-meta-elems ((m &i64-vec)) -> i64 (field m 4))")
+    (list "B242_record_edges" "record_edges" "(def bson-meta-depth ((m &i64-vec)) -> i64 (field m 4))" "(def bson-meta-depth ((m &i64-vec)) -> i64 (field m 5))")
+    (list "B243_record_edges" "record_edges" "(def bson-meta-first-type ((m &i64-vec)) -> i64 (field m 5))" "(def bson-meta-first-type ((m &i64-vec)) -> i64 (field m 6))")
+    (list "B244_record_edges" "record_edges" "(def bson-meta-bin-bytes ((m &i64-vec)) -> i64 (field m 6))" "(def bson-meta-bin-bytes ((m &i64-vec)) -> i64 (field m 7))")
+    (list "B245_record_edges" "record_edges" "(def bson-meta-flags-seen ((m &i64-vec)) -> i64 (field m 7))" "(def bson-meta-flags-seen ((m &i64-vec)) -> i64 (field m 0))")
+    (list "B246_record_edges" "record_edges" "(and (>= (i64-vec-len m) 8)" "(and (>= (i64-vec-len m) 7)")
+    (list "B247_record_edges" "record_edges" "(cond ((< (i64-vec-len m) 8)" "(cond ((< (i64-vec-len m) 7)")
+    (list "B248_record_edges" "record_edges" "(store m 0 -1)" "m")
+    (list "B249_record_edges" "record_edges" "(< (i64-vec-len m) need)" "nil")))
+
+;; Production substitutions for argument_edges.
+(def- argument-edges () -> (list (list str))
+  (list
+    (list "B250_argument_edges" "argument_edges" "(>= off 0)" "(>= off -1)")
+    (list "B251_argument_edges" "argument_edges" "(>= end off)" "(> end off)")
+    (list "B252_argument_edges" "argument_edges" "(<= end n)" "t")
+    (list "B253_argument_edges" "argument_edges" "(<= end n)" "(<= end (+ n 1))")
+    (list "B254_argument_edges" "argument_edges" "(between flags 0 31)" "(between flags -1 31)")
+    (list "B255_argument_edges" "argument_edges" "(between flags 0 31)" "(between flags 0 32)")
+    (list "B256_argument_edges" "argument_edges" "(between flags 0 31)" "(between flags 0 30)")
+    (list "B257_argument_edges" "argument_edges" "(>= cap 0)" "(>= cap -1)")
+    (list "B258_argument_edges" "argument_edges" "(>= cap 0)" "(> cap 0)")
+    (list "B259_argument_edges" "argument_edges" "(>= docs 0)" "(>= docs -1)")
+    (list "B260_argument_edges" "argument_edges" "(>= docs 0)" "(> docs 0)")
+    (list "B261_argument_edges" "argument_edges" "(>= elems 0)" "(>= elems -1)")
+    (list "B262_argument_edges" "argument_edges" "(>= elems 0)" "(> elems 0)")
+    (list "B263_argument_edges" "argument_edges" "(between max-depth 1 1024)" "(between max-depth 0 1024)")
+    (list "B264_argument_edges" "argument_edges" "(between max-depth 1 1024)" "(between max-depth 1 1025)")
+    (list "B265_argument_edges" "argument_edges" "(between max-depth 1 1024)" "(between max-depth 1 1023)")
+    (list "B266_argument_edges" "argument_edges" "(+ 6 (* 2 max-depth))" "(+ 7 (* 2 max-depth))")))
+
+;; Production substitutions for limit_edges.
+(def- limit-edges () -> (list (list str))
+  (list
+    (list "B267_limit_edges" "limit_edges" "(between key-len 0 268435454)" "(between key-len -1 268435454)")
+    (list "B268_limit_edges" "limit_edges" "(between value-len 0" "(between value-len -1")
+    (list "B269_limit_edges" "limit_edges" "(- 268435454 key-len)" "268435454")
+    (list "B270_limit_edges" "limit_edges" "(- 268435454 key-len)" "(- 268435455 key-len)")
+    (list "B271_limit_edges" "limit_edges" "(- 268435454 key-len)" "(- 268435453 key-len)")
+    (list "B272_limit_edges" "limit_edges" "(+ (+ key-len value-len) 2)" "(+ (+ key-len value-len) 1)")
+    (list "B273_limit_edges" "limit_edges" "(between list-len 0 268435451)" "(between list-len 0 268435452)")
+    (list "B274_limit_edges" "limit_edges" "(between list-len 0 268435451)" "(between list-len 0 268435450)")
+    (list "B275_limit_edges" "limit_edges" "(between list-len 0 268435451)" "(between list-len -1 268435451)")
+    (list "B276_limit_edges" "limit_edges" "(+ list-len 5)" "(+ list-len 4)")))
+
+;; Production substitutions for refusal_edges.
+(def- refusal-edges () -> (list (list str))
+  (list
+    (list "B277_refusal_edges" "refusal_edges" "(= (nul key 0 n) n)" "t")
+    (list "B278_refusal_edges" "refusal_edges" "(utf8? key 0 n)" "t")
+    (list "B279_refusal_edges" "refusal_edges" "(between v -2147483648" "(between v -2147483649")
+    (list "B280_refusal_edges" "refusal_edges" "(between v -2147483648 2147483647)" "(between v -2147483648 2147483648)")
+    (list "B281_refusal_edges" "refusal_edges" "(between v -2147483648 2147483647)" "(between v -2147483648 2147483646)")
+    (list "B282_refusal_edges" "refusal_edges" "(between hi -2147483648" "(between hi -2147483649")
+    (list "B283_refusal_edges" "refusal_edges" "(between hi -2147483648 2147483647)" "(between hi -2147483648 2147483648)")
+    (list "B284_refusal_edges" "refusal_edges" "(between lo 0 4294967295)" "(between lo -1 4294967295)")
+    (list "B285_refusal_edges" "refusal_edges" "(between lo 0 4294967295)" "(between lo 0 4294967296)")
+    (list "B286_refusal_edges" "refusal_edges" "(between v 0 1)" "(between v -1 1)")
+    (list "B287_refusal_edges" "refusal_edges" "(between v 0 1)" "(between v 0 2)")
+    (list "B288_refusal_edges" "refusal_edges" "(between v 0 1)" "(between v 0 0)")
+    (list "B289_refusal_edges" "refusal_edges" "(utf8? s 0 (u8-vec-len s))" "t")
+    (list "B290_refusal_edges" "refusal_edges" "(between sub 0 255)" "(between sub -1 255)")
+    (list "B291_refusal_edges" "refusal_edges" "(between sub 0 255)" "(between sub 0 256)")
+    (list "B292_refusal_edges" "refusal_edges" "(not (= sub 2))" "t")
+    (list "B293_refusal_edges" "refusal_edges" "(not (between sub 10 127))" "(not (between sub 11 127))")
+    (list "B294_refusal_edges" "refusal_edges" "(not (between sub 10 127))" "(not (between sub 10 126))")
+    (list "B295_refusal_edges" "refusal_edges" "(not (between sub 3 4))" "(not (between sub 3 3))")
+    (list "B296_refusal_edges" "refusal_edges" "(not (between sub 3 4))" "(not (between sub 4 4))")
+    (list "B297_refusal_edges" "refusal_edges" "(= (u8-vec-len d) 16)" "t")
+    (list "B298_refusal_edges" "refusal_edges" "(keyed key 4)" "(keyed key 5)")
+    (list "B299_refusal_edges" "refusal_edges" "(keyed key 8)" "(keyed key 4)")
+    (list "B300_refusal_edges" "refusal_edges" "(keyed key 1)" "(keyed key 2)")
+    (list "B301_refusal_edges" "refusal_edges" "(+ (u8-vec-len s) 5)" "(+ (u8-vec-len s) 4)")
+    (list "B302_refusal_edges" "refusal_edges" "(+ (u8-vec-len d) 5)" "(+ (u8-vec-len d) 6)")))
+
+;; Production substitutions for placement_edges.
+(def- placement-edges () -> (list (list str))
+  (list
+    (list "B303_placement_edges" "placement_edges" "(>= wp 0)" "t")
+    (list "B304_placement_edges" "placement_edges" "(>= wp 0)" "(> wp 0)")
+    (list "B305_placement_edges" "placement_edges" "(<= n (- (u8-vec-len out) wp))" "(<= n (u8-vec-len out))")
+    (list "B306_placement_edges" "placement_edges" "(<= n (- (u8-vec-len out) wp))" "(< n (- (u8-vec-len out) wp))")
+    (list "B307_placement_edges" "placement_edges" "(<= n (- (u8-vec-len out) wp))" "(<= n (- (u8-vec-len out) (- wp 1)))")
+    (list "B308_placement_edges" "placement_edges" "(fits? out wp 5)" "(fits? out wp 4)")))
+
+;; Exact size, value, grammar, transaction and argument claims. The fifth column refutes the quantified statement on the edited codec.
+(def- codec-claims () -> (list (list str))
+  (list
+    (list "B309_size_exact" "size_exact" "(< n 5) -4" "(< n 3) -4"
+      (at-point "h [4,0,0,0,0] 0 5 9"))
+    (list "B310_size_exact" "size_exact" "(> n cap) -6" "(> n (+ cap 1)) -6"
+      (at-point "h [6,0,0,0,0,0] 0 6 5"))
+    (list "B311_header_bounds" "header_bounds" "(if (< err 0) err" "(if (< err -3) err"
+      (at-point "(h [20,97,0,0] 0 3 (-1) 0 (by decide +kernel) (by decide +kernel)).2.2"))
+    (list "B312_scope_exact" "scope_exact" "(= (int32 b q) (- e q)) q" "(>= (int32 b q) (- e q)) q"
+      (at-point "(h [14,0,0,0,1,0,0,0,0,6,0,0,0,0] 0 14 0 (by decide +kernel)).2.2.1"))
+    (list "B313_value_contained" "value_contained" "(t (skip p (fixed tag) z))" "(t (+ p (fixed tag)))"
+      (at-point "(h [0] 7 0 1 0 (by decide +kernel) (by decide +kernel)).2.1"))
+    (list "B314_value_contained" "value_contained" "(size b p z (- z p))" "(size b p 99 99)"
+      (at-point "((h [9,0,0,0,0] 3 0 5 0 (by decide +kernel) (by decide +kernel)).2.2 (Or.inl rfl)).2"))
+    (list "B315_document_exact" "document_exact" "1 (+ docs 1)) 2 (- q off)" "1 (+ docs 1)) 2 (+ q off)"
+      (cat "intro h\n"
+           "  have d : Document [9,5,0,0,0,0] 0 1 9 6 1 6 0 := And.intro (by decide +kernel) (And.intro (by decide +kernel) (And.intro (by decide +kernel) (And.intro (by decide +kernel) (.stop (by decide +kernel)))))\n"
+           "  have x := (h [9,5,0,0,0,0] [0,0,0,0,0,0,0,0] 1 1 6 0 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)).2 6 0 d (by decide +kernel)\n"
+           "  revert x\n"
+           "  decide +kernel"))
+    (list "B316_document_exact" "document_exact" "-1 1 f max-elems" "-1 1 31 max-elems"
+      (cat "intro h\n"
+           "  have v : bson_checked_value_typed [7,0,0,0,6,0,0] (bson_checked_load_typed [7,0,0,0,6,0,0] 4) (bson_checked_header_typed [7,0,0,0,6,0,0] 4 6 (-1) 0) 6 0 = 6 := (by decide +kernel)\n"
+           "  have c : Body [7,0,0,0,6,0,0] 0 1 4 6 (-1) 1 1 := by\n"
+           "    refine .leaf (k := 0) (by decide +kernel) (by decide +kernel) (by unfold container; decide +kernel) (by decide +kernel) ?_\n"
+           "    rw [v]\n"
+           "    exact .stop (by decide +kernel)\n"
+           "  have d : Document [7,0,0,0,6,0,0] 0 1 9 7 0 7 1 := And.intro (by decide +kernel) (And.intro (by decide +kernel) (And.intro (by decide +kernel) (And.intro (by decide +kernel) c)))\n"
+           "  have x := (h [7,0,0,0,6,0,0] [0,0,0,0,0,0,0,0] 0 0 7 0 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)).2 7 1 d (by decide +kernel)\n"
+           "  revert x\n"
+           "  decide +kernel"))
+    (list "B317_document_rollback" "document_rollback" "(record a q docs used elems peak first bins seen)" "(record a q docs used elems first first bins seen)"
+      (at-point "h [6,0,0,0,0,0] [0,0,0,0,7,8,0,0] 0 0 6 0 9 9 1 (by decide +kernel) (by decide +kernel) 4 (by decide +kernel) (by decide +kernel)"))
+    (list "B318_document_rollback" "document_rollback" "(record a q docs used elems peak first bins seen)" "(record a q (+ docs 1) used elems peak first bins seen)"
+      (at-point "h [6,0,0,0,0,0] [0,0,0,0,0,0,0,0] 0 0 6 0 9 9 1 (by decide +kernel) (by decide +kernel) 1 (by decide +kernel) (by decide +kernel)"))
+    (list "B319_validate_into_exact" "validate_into_exact" "(< (i64-vec-len m) need)" "(<= (i64-vec-len m) need)"
+      (cat "intro h\n"
+           "  have t := (h [] [0,0,0,0,0,0,0,0] 0 0 0 0 0 0 1 (by unfold Arguments; decide +kernel) (by decide +kernel)).1\n"
+           "  have zero : forall p d k rc e u l, Prefix [] 0 0 0 0 0 0 1 p d k rc e u l -> p = 0 -> d = 0 -> rc = 0 := by\n"
+           "    intro p d k rc e u l s y z\n"
+           "    cases s with\n"
+           "    | done => rfl\n"
+           "    | stop c _ _ => omega\n"
+           "    | commit c _ _ _ => omega\n"
+           "  have x := zero _ _ _ _ _ _ _ t rfl rfl\n"
+           "  revert x\n"
+           "  decide +kernel"))
+    (list "B320_invalid_arguments" "invalid_arguments" "(record m -1 0 0 0 0 0 0 0)" "(record m -1 1 0 0 0 0 0 0)"
+      (at-point "h [] [0,0,0,0,0,0,0,0] 0 1 0 0 0 0 1 (by decide +kernel) (Or.inl (by unfold Arguments; decide +kernel))"))
+    (list "B321_invalid_arguments" "invalid_arguments" "(record m -1 0 0 0 0 0 0 0)" "m"
+      (at-point "h [] [0,0,0,0,0,0,0,0] 0 1 0 0 0 0 1 (by decide +kernel) (Or.inl (by unfold Arguments; decide +kernel))"))
+    (list "B322_validate_fresh" "validate_fresh" "(field w 4) (field w 5)" "(field w 5) (field w 4)"
+      (at-point "h [5,0,0,0,0] 0 5 0 9 1 1 1"))
+    (list "B323_validate_fresh" "validate_fresh" "(record (i64-vec-make 8 0)" "(record (i64-vec-make 9 0)"
+      (at-point "h [5,0,0,0,0] 0 5 0 9 1 1 1"))
+    (list "B324_meta_new_exact" "meta_new_exact" "(i64-vec-make 8 0))))" "(i64-vec-make 9 0))))"
+      (at-point "h 0"))
+    (list "B325_meta_new_exact" "meta_new_exact" "(<= n 2054)" "(<= n 9)"
+      (at-point "h 2"))
+    (list "B326_admitted_types" "admitted_types" "(deprecated? tag)) -10)" "(deprecated? tag)) -9)"
+      (at-point "h 6 4"))
+    (list "B327_admitted_types" "admitted_types" "(= tag 0) -5" "(= tag 0) 0"
+      (at-point "h 0 0"))
+    (list "B328_boolean_exact" "boolean_exact" "(> (load b p) 1)" "(> (load b p) 254)"
+      (at-point "h [2] 0 1 0 (by decide +kernel) (by decide +kernel)"))
+    (list "B329_double_exact" "double_exact" "(+ p 6)) 240)" "(+ p 6)) 248)"
+      (at-point "h [0,0,0,0,0,0,240,127] 0 8 8 (by decide +kernel) (by decide +kernel)"))
+    (list "B330_string_exact" "string_exact" "(not (= (load b e) 0)) -5" "(< (load b e) 0) -5"
+      (at-point "h [1,0,0,0,1] 0 5 0 (by decide +kernel)"))
+    (list "B331_binary_exact" "binary_exact" "(between sub 10 127) -13" "(between sub 10 100) -13"
+      (at-point "h [0,0,0,0,127] 0 5 0 (by decide +kernel)"))
+    (list "B332_cstring_sound" "cstring_sound" "-11) (t (+ q 1))" "-11) (t (+ q 2))"
+      (at-point "(h [0,7] 0 2 0 (by decide +kernel) (by decide +kernel)).2.2.1"))
+    (list "B333_options_sound" "options_sound" "(= c 120)" "(>= c 120)"
+      (at-point "((h [121] 0 1 0 (by decide +kernel)).1 0 (by decide +kernel) (by decide +kernel)).2"))
+    (list "B334_index_exact" "index_exact" "(= (- e p) 1) (index?" "(>= (- e p) 1) (index?"
+      (at-point "h [48,48] 0 2 0"))
+    (list "B335_width_exact" "width_exact" "(if (= a 240) 144 128)" "(if (= a 240) 146 128)"
+      (at-point "(h 240 144 128 128).2 65536 4 (by unfold scalar; decide +kernel) (by decide +kernel)"))
+    (list "B336_utf8_exact" "utf8_exact" "(chars? b p e (u8-vec-len b))" "(chars? b p e 1)"
+      (cat "intro h\n"
+           "  have s : scalar 97 := by unfold scalar; decide +kernel\n"
+           "  have t : Text [97,97] 1 2 := .char s (by decide +kernel) (.nil (p := 2))\n"
+           "  have x := (h [97,97] 0 2 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)).mpr (.char s (by decide +kernel) t)\n"
+           "  revert x\n"
+           "  decide +kernel"))))
+
+;; Encoder images and universal round trips. The fifth column refutes the quantified statement on the edited codec.
+(def- encoder-claims () -> (list (list str))
+  (list
+    (list "B337_int32_encoder" "int32_encoder" "(open out wp 16 key)" "(open out wp 17 key)"
+      (at-point "(h [] 5).2.2 [7,7,7,7,7,7] 0"))
+    (list "B338_int64_encoder" "int64_encoder" "(after wp key) lo) (+ (after wp key) 4) hi)" "(after wp key) hi) (+ (after wp key) 4) lo)"
+      (at-point "(h [] 1 2).2.2 [7,7,7,7,7,7,7,7,7,7] 0"))
+    (list "B339_bool_encoder" "bool_encoder" "(open out wp 8 key)" "(open out wp 9 key)"
+      (at-point "(h [] 1).2.2 [7,7,7] 0"))
+    (list "B340_null_encoder" "null_encoder" "(open out wp 10 key)" "(open out wp 6 key)"
+      (at-point "(h []).2.2 [7,7] 0"))
+    (list "B341_string_encoder" "string_encoder" "(+ (u8-vec-len s) 5)" "(+ (u8-vec-len s) 6)"
+      (at-point "(h [] []).2.1 (by decide +kernel)"))
+    (list "B342_binary_encoder" "binary_encoder" "(+ (u8-vec-len d) 5)" "(+ (u8-vec-len d) 4)"
+      (at-point "(h [] [] 0).2.1 (by decide +kernel)"))
+    (list "B343_wrap_encoder" "wrap_encoder" "(+ list-len 5)" "(+ list-len 6)"
+      (at-point "(h []).2.1 (by decide +kernel)"))
+    (list "B344_empty_encoder" "empty_encoder" "(word out wp 5)" "(word out wp 6)"
+      (at-point "h.2.2 [7,7,7,7,7] 0"))
+    (list "B345_fresh_images" "fresh_images" "(zeroed (bson-doc-size (u8-vec-len elements)))" "(zeroed (u8-vec-len elements))"
+      (at-point "h [] [] [] [1] 0 0 0 0 0"))
+    (list "B346_fresh_images" "fresh_images" "(zeroed (bson-kv-null-size key))" "(zeroed 5)"
+      (at-point "h [] [] [] [] 0 0 0 0 0"))
+    (list "B347_word_roundtrip" "word_roundtrip" "(* 65536 (load b (+ p 2)))" "(* 65536 (load b (+ p 1)))"
+      (at-point "h [] [] 65536 (by decide +kernel) (by decide +kernel)"))
+    (list "B348_int32_roundtrip" "int32_roundtrip" "(= tag 16) 4" "(= tag 16) 3"
+      (at-point "(h [] 0 (by decide +kernel) (by decide +kernel)).1 [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "B349_int64_roundtrip" "int64_roundtrip" "(= tag 18)) 8)" "(= tag 18)) 9)"
+      (at-point "(h [] 0 0 (by decide +kernel) (by decide +kernel)).1 [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "B350_bool_roundtrip" "bool_roundtrip" "(= tag 8) 1)" "(= tag 8) 0)"
+      (at-point "(h [] 0 (by decide +kernel) (by decide +kernel)).1 [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "B351_null_roundtrip" "null_roundtrip" "16) (t 0)" "16) (t 2)"
+      (at-point "h [] (by decide +kernel) (by decide +kernel) [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "B352_string_roundtrip" "string_roundtrip" "(or (= tag 2) (= tag 13) (= tag 14)) (text" "(or (= tag 13) (= tag 14)) (text"
+      (at-point "(h [] [] (by decide +kernel) (by decide +kernel)).1 [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "B353_binary_roundtrip" "binary_roundtrip" "(= tag 5) (binary" "(= tag 20) (binary"
+      (at-point "(h [] [] 0 (by decide +kernel) (by decide +kernel)).1 [0,0,0,0,0,0,0,0] 0 99 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))))
+
+;; Join the per-theorem catalogs in order.
+(def- concat ((xs (list (list (list str))))) -> (list (list str))
+  (if (null xs) nil (append (car xs) (concat (cdr xs)))))
+
+;; Keep the mutation order deterministic across job counts.
+(def- bson-mutants () -> (list (list str))
+  (concat
+    (list (framing-edges) (width-edges) (type-edges) (boolean-edges) (double-edges) (text-edges) (utf8-edges) (binary-edges) (regex-edges) (scope-edges) (container-edges) (array-edges) (depth-edges) (budget-edges) (prefix-edges) (feature-edges) (record-edges) (argument-edges) (limit-edges) (refusal-edges) (placement-edges)
+          (codec-claims) (encoder-claims))))
+
+;; Replace the unique occurrence of `needle` in `haystack`; returns `(nil . haystack)` if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for `mod-name` in `bench/verify/bson_checked/bson_roots.txt`.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Return true when `t0` starts a new top-level Lean declaration or boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "set_option ")
+      (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier end index starting at `i`.
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed `[start . end]` span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed `[start . end]` line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Return the pinned expected mutant catalog size (353).
+(def- expected-mutant-count () -> i64 353)
+
+;; Every public companion theorem must be the target of at least one edit (57).
+(def- expected-theorem-count () -> i64 57)
+
+;; Check for duplicate mutant IDs in O(M) via `(map str bool)`.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Check for duplicate `(needle, repl)` edit pairs in O(M) via `(map str bool)`.
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 2 m) (cat "\n>>>\n" (nth 3 m)))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Count unique targeted public theorems across `ms` in O(M) via `(map str bool)`.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 1 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem missing from the public theorem index, or `""` if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 1 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Return the first mutant ID whose edit needle fails to match uniquely in `src`, or `""` if all match.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 2 m))
+           (repl (nth 3 m)))
+      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
+        (if ok (find-bad-needle (cdr ms) src) (car m))))))
+
+;; Validate mutant catalog cardinality, uniqueness, public theorem coverage, and unique edit needles.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-n (find-bad-needle ms src)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] bson mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] bson mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] bson mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] bson mutants: duplicate mutant edit on " dup-e)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] bson mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] bson mutants: needle not unique in bson_checked: " bad-n)) nil))
+      (t t))))
+
+;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to `1..2`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `BSON_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "BSON_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+
+;; Return true iff `flag` appears in CLI `args`.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile shared `.olean` files once and verify unmutated `BsonCheckedProof.lean` compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "BsonCheckedExtracted.olean")
+                                  "bench/verify/bson_checked/BsonCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated BsonCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+
+;; Name declared by a public or private theorem line, or the empty string.
+(def- theorem-name ((ln str)) -> str
+  (let ((i (cond ((s/starts-with ln "theorem ") 8) ((s/starts-with ln "private theorem ") 16) (t 0))))
+    (if (= i 0) "" (sub ln i (scan-ident-end ln i)))))
+
+;; Split into declarations, last first, each with its lines reversed. Anything but a theorem is unnamed.
+(def- blocks ((xs (list str)) (name str) (cur (list str)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (cond ((or (null xs) (s/starts-with (car xs) "#print axioms ")) (cons (cons name cur) acc))
+        ((thm-boundary-line? (car xs)) (blocks (cdr xs) (theorem-name (car xs)) (list (car xs)) (cons (cons name cur) acc)))
+        (t (blocks (cdr xs) name (cons (car xs) cur) acc))))
+
+;; Bytes that extend a Lean identifier.
+(def- ident-byte? ((c i64)) -> bool
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95) (= c 39)))
+
+;; Whole-identifier occurrence at or after `i`.
+(def- mentions? ((text str) (name str) (i i64)) -> bool
+  (let* ((p (string-find text name i)) (q (+ p (len name))))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (ident-byte? (byte text (- p 1))))) (or (>= q (len text)) (not (ident-byte? (byte text q)))))
+             (mentions? text name (+ p 1))))))
+
+;; Move reversed lines to the front of `acc`, optionally blanked to preserve line numbers.
+(def- lay ((xs (list str)) (keep bool) (acc (list str))) -> (list str)
+  (if (null xs) acc (lay (cdr xs) keep (cons (if keep (car xs) "") acc))))
+
+;; Walk back from the target. Keep definitions and exactly the theorems its proof transitively names, so
+;; a diagnostic on the target line span is neither a cascade nor a failure of an unrelated claim.
+(def- isolate ((bs (list (pair str (list str)))) (target str) (need str) (acc (list str))) -> str
+  (if (null bs) (string-join acc "\n")
+    (let* ((name (car (car bs))) (xs (cdr (car bs))) (hit (equal name target)))
+      (if (and (= (len need) 0) (not hit)) (isolate (cdr bs) target need acc)
+        (let ((keep (or hit (= (len name) 0) (mentions? need name 0))))
+          (isolate (cdr bs) target (if (and keep (> (len name) 0)) (cat need "\n" (string-join xs "\n")) need)
+                   (lay xs keep acc)))))))
+
+;; First colon outside every bracket: the end of the theorem's binders.
+(def- colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
+
+;; Require a separate kernel proof of the negated statement too, quantifiers included. In particular,
+;; a failed tactic or stuck reduction alone can never count as a semantic kill.
+(def- counterexample ((root str) (target str) (proof str) (script str)) -> bool (!fs !try)
+  (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
+         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c))))
+    (and (> e 0)
+         (let ((binders (s/trim (sub proof b c))))
+           (sh/write-atomic (sh/path-join root "Counterexample.lean")
+             (cat (sub proof 0 (+ i 1)) "set_option linter.unusedVariables false in\ntheorem " target " : Not (" (if (= (len binders) 0) "" (cat "forall " binders ", "))
+                  (sub proof (+ c 1) e) ") := by\n  " script "\n") 420)))))
+
+;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script.
+(def- refutation ((m (list str))) -> str (if (= (length m) 5) (nth 4 m) "decide +kernel"))
+
+;; Store an independent module and proof per worker. No shared mutable compiler input.
+(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!fs !try)
+  (or (null ms)
+      (let* ((m (car ms)) (root (sh/path-join dir (car m)))
+             (pin (isolate decls (nth 1 m) "" nil)))
+        (bind ((ok bool) (body str)) (replace-unique src (nth 2 m) (nth 3 m))
+          (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "bson_checked.aln") body 420)
+               (sh/write-atomic (sh/path-join root "BsonCheckedProof.lean") pin 420)
+               (counterexample root (nth 1 m) pin (refutation m))
+               (prepare dir (cdr ms) src decls))))))
+
+;; Compile and execute the same unit suite for each edited module, each in its own killable
+;; process group so that no mutated binary outlives its deadline. Keep all Lean
+;; dependencies on the isolated path, with the mutant's own module first.
+(def- jobs-for ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (if (null ms) nil
+    (let* ((label (car (car ms))) (root (sh/path-join dir label))
+           (entry (sh/path-join root "bson_checked.aln")) (exp (sh/path-join root "expanded.aln"))
+           (ext (sh/path-join root "BsonCheckedExtracted.lean")) (ol (sh/path-join root "BsonCheckedExtracted.olean"))
+           (proof (sh/path-join root "BsonCheckedProof.lean"))
+           (lp (list (cons "LEAN_PATH" (cat root ":" base))))
+           (cmd (case phase
+                  (0 (list "timeout" "-k" "5" "60" "./build/alien" "--lib-dir" root "--file" "tests/stdlib/checked/bson_checked_test.aln" "--run" "main"))
+                  (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
+                  (2 (list "./build/alien-lean" "--file" exp "--roots" roots "--module" "BsonCheckedExtracted"
+                           "--typed" "--import-prelude" "--out" ext))
+                  (3 (list "timeout" "-k" "5" "240" lean "-j1" "-R" root "-DwarningAsError=true" "-o" ol ext))
+                  (4 (list "timeout" "-k" "5" "240" lean "-j1" "-DwarningAsError=true" (sh/path-join root "Counterexample.lean")))
+                  (else (list "timeout" "-k" "5" "240" lean "-j1" "-DwarningAsError=true" proof)))))
+      (cons (vec label cmd lp nil 300) (jobs-for dir base (cdr ms) lean roots phase)))))
+
+;; A runtime assertion is mandatory. Crashes, timeouts and setup errors fail closed.
+(def- check-batch ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64))) (phase i64)
+                   (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null ms) (null rs)) (and (null ms) (null rs))
+    (let* ((m (car ms)) (label (car m)) (u (car rs)) (rc (at u 1)) (out (at u 2)) (err (at u 3))
+           (target (nth 1 m)) (span (find-thm-span idx target))
+           (pfx (cat (sh/path-join dir label) "/BsonCheckedProof.lean:"))
+           (ok (and (equal (at u 0) label)
+                    (case phase
+                      (0 (and (= rc 0) (s/contains out "BSON_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED"))))
+                      (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 5)))
+                      (else (= rc 0))))))
+      (if ok
+        (progn (if (= phase 5) (print-err (cat "[PASS] " label " runtime + Lean KILLED in " target " rc=1")) nil)
+               (check-batch dir (cdr ms) idx phase (cdr rs)))
+        (progn (print-err (cat "[FAIL] " label " phase=" (str phase) " rc=" (str rc) " " out err)) nil)))))
+
+;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded.
+(def- phases ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64)
+              (idx (map str (pair i64 i64))) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (> phase 5)
+      (and (check-batch dir ms idx phase (sh/run-parallel workers (jobs-for dir base ms lean roots phase)))
+           (phases dir base ms lean roots (+ phase 1) idx workers))))
+
+;; Destroy each batch immediately, so peak temporary disk use is independent of the catalog size.
+(def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
+               (lean str) (roots str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (null ms)
+      (let* ((pair (and (= workers 2) (pairp (cdr ms))))
+             (batch (if pair (list (car ms) (cadr ms)) (list (car ms)))))
+        (and (sh/with-temp-dir "bson-batch"
+               (lambda ((dir str))
+                 (and (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers))))
+             (batches base (if pair (cddr ms) (cdr ms)) src decls idx lean roots workers)))))
+
+;; Compile a genuine negative control and reject its error outside the pinned span.
+(def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
+  (let ((file (sh/path-join base "Control.lean")))
+    (and (sh/write-atomic file "import BsonCheckedExtracted\ntheorem bsonNegativeControl : 1 = 2 := by decide +kernel\n" 420)
+         (let* ((z (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base) lean "-j1" file) "")) (pfx (cat file ":")))
+           (and (direct-kill? (at z 0) (at z 1) (at z 2) pfx 2 2)
+                (not (direct-kill? (at z 0) (at z 1) (at z 2) pfx 3 4)))))))
+
+;; Require a passing runtime baseline as well as the unmutated full Lean proof.
+(def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (let* ((proof "bench/verify/bson_checked/BsonCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
+         (idx (index-thm-spans lines)) (ms (bson-mutants)) (src (sh/read-file-or (mp/locate "." "lib/bson_checked.aln") ""))
+         (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/bson_checked/bson_roots.txt" ""))
+                                     "BsonCheckedExtracted"))
+         (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/bson_checked_test.aln" "--run" "main") "")))
+    (and (= (at z 0) 0) (s/contains (at z 1) "BSON_CHECKED_OK ALL_TESTS_PASSED")
+         (> (len roots) 0) (validate-mutant-catalog ms idx src)
+         (sh/with-temp-dir "bson-control"
+           (lambda ((base str))
+             (and (build-positive-control lean base proof) (negative base lean)
+                  (batches base ms src (blocks lines "" nil nil) idx lean roots workers)))))))
+
+;; The standard gate always runs all 520000 fuzz inputs and the whole catalog.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (controls?)) (progn (print-err "[FAIL] classifier self-controls") 1))
+          ((not (fuzz)) 1) ((has-flag? args "--fuzz-only") 0)
+          ((not (suite (parse-lean-arg args) (parse-jobs-arg args))) (progn (print-err "[FAIL] BSON mutation gate") 1))
+          (t (progn (let ((n (str (expected-mutant-count))))
+                    (print (cat "[PASS] " n "/" n " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures"))) 0)))))

@@ -64,3 +64,4 @@ ml-mobile-typed|roots|bench/verify/ml_mobile/typed_roots.txt|typed
 resp-checked|roots|bench/verify/resp_checked/resp_roots.txt|typed
 pdf-checked|roots|bench/verify/pdf_checked/pdf_roots.txt|typed
 arrow-ipc-checked|roots|bench/verify/arrow_ipc_checked/arrow_ipc_roots.txt|typed
+bson-checked|roots|bench/verify/bson_checked/bson_roots.txt|typed

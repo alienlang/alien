@@ -261,6 +261,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Added [checked Apache Arrow IPC validation](../lib/arrow_ipc_checked.aln) for streams, files and
   tensors, with a minimal UInt8 stream encoder. The [mechanically extracted proof suite](../bench/verify/arrow_ipc_checked/)
   uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- Added [checked MongoDB BSON 1.1 validation](../lib/checked_mods/bson_checked.aln) for documents and document streams, with
+  canonical element and document encoders. The [mechanically extracted proof suite](../bench/verify/bson_checked/)
+  proves that acceptance matches an inductive grammar and that encoded elements round-trip. Clean-room checked-codec
+  methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
   [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
