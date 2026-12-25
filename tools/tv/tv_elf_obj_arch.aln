@@ -185,7 +185,7 @@
       ((equal nm "sys")  "f58eda87565c6b937755bf00d8607a7ada459e75b40b1de19c16a753c3ad497f")
       ((equal nm "sb")   "7381c8f6ba05617dffb28ebc40854d6c21e99301b94fc1a036ad1059da8466c4")
       ((equal nm "par")  "cc95fa353d2706a3ec2f577a877a29ac6c339f9d1d3673ec654ed3af58865db5")
-      ((equal nm "pal")  "16f30d80037eaf65332dcb031300689178436ad8402823d5314aa410021133aa")
+      ((equal nm "pal")  "d700c20373c90a0eeabce68647639220d9810911575217367072001eeaee1fbd")
       (t "")))
 
   (def tmpl-shards-pinned-sha256 () -> str
