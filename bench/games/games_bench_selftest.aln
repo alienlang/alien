@@ -1,0 +1,286 @@
+;;; bench/games/games_bench_selftest.aln -- Planted-fault controls for the AlienGames benchmark validators.
+;;; Pure (--caps none). The runner evaluates them before every benchmark, so a validator that stopped rejecting bad
+;;; child output ends the run before anything is measured.
+
+(module games_bench_selftest
+  (export self-test-error)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+  (import result :as res)
+
+  ;; One control: the validator's error on a document (got, nil when it was accepted) and text that error must contain.
+  (struct Control (label str) (got (? str)) (want str))
+
+  ;; ---- Fixtures ----
+
+  ;; Number value.
+  (def- num ((x f64)) -> js/Json (js/JNum x))
+
+  ;; Text value.
+  (def- text ((s str)) -> js/Json (js/JStr s))
+
+  ;; Copy of o with the member at a path of keys set, creating absent objects.
+  (def- edit ((o js/Json) (path (list str)) (v js/Json)) -> js/Json
+    (if (null (cdr path))
+      (js/with-field o (car path) v)
+      (let ((inner (js/field o (car path))))
+        (js/with-field o (car path) (edit (if (null inner) (js/JObj nil) inner) (cdr path) v)))))
+
+  ;; Apply several edits in order.
+  (def- edits ((o js/Json) (es (list (pair (list str) js/Json)))) -> js/Json
+    (if (null es) o (edits (edit o (car (car es)) (cdr (car es))) (cdr es))))
+
+  ;; Kernel record of bench_w4.mjs with median ms and checksum sum.
+  (def- kernel ((ms f64) (sum f64)) -> js/Json
+    (js/JObj (list (cons "ticks" (num 300.0)) (cons "runs" (num 7.0)) (cons "median_ms" (num ms))
+                   (cons "min_ms" (num (f64- ms 0.5))) (cons "max_ms" (num (f64+ ms 0.5)))
+                   (cons "checksum_raw" (num sum)))))
+
+  ;; Alien record at ms and a JavaScript record 1 ms slower.
+  (def- cell ((ms f64) (sum f64)) -> js/Json
+    (js/JObj (list (cons "alien_wasm_o2" (kernel ms sum)) (cons "js_float64array" (kernel (f64+ ms 1.0) sum)))))
+
+  ;; bench_w4.mjs output from a runtime.
+  (def- suite ((runtime str) (g1-ms f64) (g2-ms f64)) -> js/Json
+    (js/JObj (list (cons "runtime" (text runtime)) (cons "g1_swarm_5k" (cell g1-ms 100.0))
+                   (cons "g2a_collide_200" (cell g2-ms 200.0)))))
+
+  ;; Samples around ms, out of order, and equal checksums.
+  (def- go-kernel ((ms f64) (sum f64)) -> js/Json
+    (js/JObj (list (cons "samples" (js/JArr (list (num (f64+ ms 2.0)) (num ms) (num (f64- ms 1.0)) (num (f64+ ms 9.0))
+                                                  (num (f64- ms 2.0)) (num (f64+ ms 1.0)) (num (f64- ms 3.0)))))
+                   (cons "checksums" (js/JArr (list (num sum) (num sum) (num sum) (num sum) (num sum) (num sum)
+                                                    (num sum)))))))
+
+  ;; Go bridge reply.
+  (def- go-reply () -> js/Json
+    (js/JObj (list (cons "g1" (go-kernel 14.0 100.0)) (cons "g2" (go-kernel 18.0 200.0)))))
+
+  ;; G4A record.
+  (def- compiled ((opt str) (ms f64)) -> js/Json
+    (js/JObj (list (cons "opt" (text opt)) (cons "runs" (num 5.0)) (cons "min_ms" (num (f64- ms 50.0)))
+                   (cons "median_ms" (num ms)) (cons "max_ms" (num (f64+ ms 50.0))) (cons "raw_bytes" (num 100000.0))
+                   (cons "gzip9_bytes" (num 40000.0)))))
+
+  ;; bench_g4.mjs output with every edit applied.
+  (def- g4 () -> js/Json
+    (js/JObj
+      (list (cons "schema" (text "alien_games_g4_v1"))
+            (cons "timestamp_utc" (text "2026-01-02T03:04:05.678Z"))
+            (cons "runtime" (text "Node v24.0.0"))
+            (cons "g4a_saucer_breaker_o1" (compiled "-O1" 450.0))
+            (cons "g4a_saucer_breaker_o2" (compiled "-O2" 650.0))
+            (cons "g4b_agmp_live_mutation"
+                  (js/JObj
+                    (list (cons "obs_window_ms" (num 250.0)) (cons "submitted_edits" (num 100.0))
+                          (cons "applied_within_250ms" (num 100.0)) (cons "never_applied_count" (num 0.0))
+                          (cons "applied_fraction_16_67ms_all_submitted" (num 1.0))
+                          (cons "applied_fraction_16_67ms_cutoff_cohort" (js/JNull))
+                          (cons "applied_fraction_25ms_all_submitted" (num 1.0))
+                          (cons "applied_fraction_250ms_all_submitted" (num 1.0)) (cons "p50_ms" (num 1.5))
+                          (cons "p95_ms" (num 2.5)) (cons "p99_ms" (num 3.5)) (cons "max_applied_ms" (num 4.5))
+                          (cons "livec_compile_p50_ms" (num 0.25)) (cons "livec_wasm_bytes" (num 80000.0))
+                          (cons "livec_wasm_gzip9_bytes" (num 29000.0))))))))
+
+  ;; Edit of one G4B member.
+  (def- live ((key str) (v js/Json)) -> (pair (list str) js/Json) (cons (list "g4b_agmp_live_mutation" key) v))
+
+  ;; Edits for n applied edits out of 100, all within 16.67 ms.
+  (def- applied ((n f64)) -> (list (pair (list str) js/Json))
+    (let ((frac (num (f64/ n 100.0))))
+      (list (live "applied_within_250ms" (num n)) (live "never_applied_count" (num (f64- 100.0 n)))
+            (live "applied_fraction_16_67ms_all_submitted" frac) (live "applied_fraction_25ms_all_submitted" frac)
+            (live "applied_fraction_250ms_all_submitted" frac))))
+
+  ;; Edits that mark every percentile as not reached.
+  (def- unreached () -> (list (pair (list str) js/Json))
+    (let ((none (text (ck/not-reached)))) (list (live "p50_ms" none) (live "p95_ms" none) (live "p99_ms" none))))
+
+  ;; ---- Verdicts ----
+
+  ;; Error of a result, or nil when it was accepted.
+  (def- (error-of a) ((r (res/Result a str))) -> (? str)
+    (match r ((res/Ok _) nil) ((res/Err e) e)))
+
+  ;; Control on bench_w4.mjs output edited at path.
+  (def- suite-control ((label str) (engine str) (doc js/Json) (path (list str)) (v js/Json) (want str)) -> Control
+    (make-control label (error-of (ck/parse-suite engine (edit doc path v))) want))
+
+  ;; Control on the Go reply edited at path.
+  (def- go-control ((label str) (path (list str)) (v js/Json) (want str)) -> Control
+    (make-control label (error-of (ck/parse-go (edit (go-reply) path v))) want))
+
+  ;; Control on bench_g4.mjs output with several edits.
+  (def- g4-control ((label str) (es (list (pair (list str) js/Json))) (want str)) -> Control
+    (make-control label (error-of (ck/parse-g4 (edits (g4) es))) want))
+
+  ;; Control on a G4 time that Date.toISOString cannot print.
+  (def- stamp-control ((stamp str)) -> Control
+    (g4-control (cat "G4 time " stamp) (list (cons (list "timestamp_utc") (text stamp)))
+                (cat "invalid G4 timestamp_utc: \"" stamp "\"")))
+
+  ;; Faults in bench_w4.mjs output.
+  (def- suite-controls () -> (list Control)
+    (let ((node (suite "Node v24.0.0" 8.0 10.0)) (bun (suite "Bun 1.3.0" 9.0 10.5))
+          (al (list "g1_swarm_5k" "alien_wasm_o2")) (js1 (list "g1_swarm_5k" "js_float64array")))
+      (list
+        (make-control "Bun printed only a SKIP status"
+                      (error-of (ck/parse-suite "Bun" (js/JObj
+                                                       (list (cons "status" (text "SKIP")))))) "status=\"SKIP\"")
+        (make-control "Bun printed null" (error-of (ck/parse-suite "Bun" (js/JNull))) "invalid Bun benchmark output")
+        (suite-control "Node FAIL status" "Node" node (list "status") (text "FAIL") "status=\"FAIL\"")
+        (suite-control "Bun FAIL status with measurements" "Bun" bun (list "status") (text "FAIL") "status=\"FAIL\"")
+        (suite-control "Node output passed off as Bun" "Bun" bun (list "runtime") (text "Node v24.0.0")
+                       "runtime=\"Node")
+        (suite-control "Bun without G1" "Bun" bun (list "g1_swarm_5k") (js/JNull) "G1 Bun missing Alien run record")
+        (suite-control "1 tick" "Node" node (append al (list "ticks")) (num 1.0) "G1 Node Alien invalid ticks: 1")
+        (suite-control "6 runs" "Node" node (append js1 (list "runs")) (num 6.0) "G1 Node JS invalid runs: 6")
+        (suite-control "text median" "Node" node (append al (list "median_ms")) (text "8") "invalid median_ms: \"8\"")
+        (suite-control "zero median" "Node" node (append al (list "median_ms")) (num 0.0) "invalid median_ms: 0")
+        (suite-control "min above max" "Node" node (append al (list "min_ms")) (num 12.0) "invalid range: min=12")
+        (suite-control "max below median" "Node" node (append al (list "max_ms")) (num 7.9) "invalid range: min=7.5")
+        (suite-control "no max" "Node" node (append al (list "max_ms")) (js/JNull) "G1 Node Alien invalid max_ms: null")
+        (suite-control "checksum drift" "Bun" bun (append js1 (list "checksum_raw")) (num 100.001)
+                       "G1 Bun JS checksum mismatch: got=100.001 ref=100")
+        (make-control "engines disagree"
+                      (ck/parity-error "G1 Go" (ck/make-kernel 1.0 nil nil 100.0) (ck/make-kernel 1.0 nil nil 100.0001))
+                      "G1 Go checksum mismatch"))))
+
+  ;; Faults in the bridge replies.
+  (def- bridge-controls () -> (list Control)
+    (list
+      (make-control "Go printed only a SKIP status"
+                    (error-of (ck/parse-go (js/JObj (list (cons "status" (text "SKIP")))))) "malformed Go bridge reply")
+      (make-control "Go printed {}" (error-of (ck/parse-go (js/JObj nil))) "G1 Go malformed Go samples")
+      (go-control "Go status beside measurements" (list "status") (text "SKIP") "malformed Go bridge reply")
+      (go-control "Go without samples" (list "g1" "samples") (js/JNull) "G1 Go malformed Go samples")
+      (go-control "6 Go samples" (list "g2" "samples")
+                  (js/JArr (list (num 1.0) (num 1.0) (num 1.0) (num 1.0) (num 1.0) (num 1.0)))
+                  "G2A Go malformed Go samples")
+      (go-control "Go sample is null" (list "g1" "samples")
+                  (js/JArr (list (num 1.0) (num 1.0) (num 1.0) (js/JNull) (num 1.0) (num 1.0) (num 1.0)))
+                  "G1 Go malformed Go samples")
+      (go-control "zero Go sample" (list "g1" "samples")
+                  (js/JArr (list (num 1.0) (num 1.0) (num 1.0) (num 0.0) (num 1.0) (num 1.0) (num 1.0)))
+                  "G1 Go invalid median_ms")
+      (go-control "Go checksums differ" (list "g2" "checksums")
+                  (js/JArr (list (num 200.0) (num 200.0) (num 200.0) (num 200.0) (num 200.0) (num 200.0) (num 201.0)))
+                  "G2A Go non-deterministic")
+      (make-control "size without gzip" (error-of (ck/parse-sizes (list "a")
+                                                                  (js/JArr (list (js/JArr (list (num 1.0)))))))
+                    "invalid size of a")
+      (make-control "empty file"
+                    (error-of (ck/parse-sizes (list "a") (js/JArr (list (js/JArr (list (num 0.0) (num 20.0)))))))
+                    "invalid size of a")
+      (make-control "missing size" (error-of (ck/parse-sizes (list "a") (js/JArr nil))) "did not answer every size")))
+
+  ;; Faults in the G4 header and compile times.
+  (def- g4a-controls () -> (list Control)
+    (list
+      (g4-control "G4 FAIL status" (list (cons (list "status") (text "FAIL"))) "status=\"FAIL\"")
+      (g4-control "G4 schema" (list (cons (list "schema") (text "wrong"))) "invalid G4 schema")
+      (g4-control "G4 on Bun" (list (cons (list "runtime") (text "Bun 1.3.0"))) "invalid G4 runtime")
+      (g4-control "G4 without a time" (list (cons (list "timestamp_utc") (js/JNull))) "invalid G4 timestamp_utc: null")
+      (stamp-control "2026-01-02T03:04:05Z")
+      (stamp-control "2026-02-29T12:00:00.000Z")
+      (stamp-control "1900-02-29T12:00:00.000Z")
+      (stamp-control "2026-04-31T12:00:00.000Z")
+      (stamp-control "2026-00-10T12:00:00.000Z")
+      (stamp-control "2026-01-02T24:00:00.000Z")
+      (stamp-control "2026-01-02T23:60:00.000Z")
+      (stamp-control "2026-01-02T23:59:60.000Z")
+      (stamp-control "2026-99-99T99:99:99.999Z")
+      (g4-control "G4A 1 run" (list (cons (list "g4a_saucer_breaker_o1" "runs") (num 1.0))) "G4A -O1 invalid runs: 1")
+      (g4-control "G4A without -O1" (list (cons (list "g4a_saucer_breaker_o1") (js/JNull)))
+                  "G4A -O1 missing compile record")
+      (g4-control "G4A levels swapped" (list (cons (list "g4a_saucer_breaker_o2" "opt") (text "-O1")))
+                  "G4A -O2 invalid opt")
+      (g4-control "G4A half a byte" (list (cons (list "g4a_saucer_breaker_o2" "raw_bytes") (num 0.5)))
+                  "G4A -O2 invalid raw_bytes: 0.5")))
+
+  ;; Faults in the live edit record.
+  (def- g4b-controls () -> (list Control)
+    (let ((f16 "applied_fraction_16_67ms_all_submitted") (f25 "applied_fraction_25ms_all_submitted")
+          (f250 "applied_fraction_250ms_all_submitted") (none (text (ck/not-reached))))
+      (list
+        (g4-control "G4 without G4B" (list (cons (list "g4b_agmp_live_mutation") (js/JNull))) "G4B missing record")
+        (g4-control "G4B window" (list (live "obs_window_ms" (num 1.0))) "invalid obs_window_ms: 1")
+        (g4-control "G4B counts" (list (live "never_applied_count" (num 5.0))) "invalid never_applied_count: 5")
+        (g4-control "G4B 200 edits" (list (live "submitted_edits" (num 200.0))) "invalid submitted_edits: 200")
+        (g4-control "G4B cohort without a browser" (list (live "applied_fraction_16_67ms_cutoff_cohort" (num 1.0)))
+                    "cutoff_cohort: 1")
+        (g4-control "G4B latencies without applied edits" (applied 0.0) "no edit applied")
+        (g4-control "G4B max without applied edits" (append (applied 0.0) (unreached)) "no edit applied")
+        (g4-control "G4B p99 without applied edits"
+                    (append (applied 0.0)
+                            (append (unreached) (list (live "p99_ms" (num 3.5)) (live "max_applied_ms" none))))
+                    "no edit applied")
+        (g4-control "G4B 25 ms fraction without applied edits"
+                    (append (applied 0.0)
+                            (append (unreached) (list (live f25 (num 0.5)) (live "max_applied_ms" none))))
+                    "no edit applied")
+        (g4-control "G4B max outside the window" (list (live "max_applied_ms" (num 300.0)))
+                    "exceeds the observation window")
+        (g4-control "G4B 250 ms fraction" (list (live f250 (num 0.0))) "inconsistent G4B applied fractions")
+        (g4-control "G4B fraction of half an edit" (list (live f16 (num 0.955))) "inconsistent G4B applied fractions")
+        (g4-control "G4B more edits in 16.67 ms than in 25 ms" (list (live f25 (num 0.5)))
+                    "inconsistent G4B applied fractions")
+        (g4-control "G4B more edits in 25 ms than applied"
+                    (append (applied 99.0) (list (live f25 (num 1.0)) (live "p99_ms" (num 4.5))))
+                    "inconsistent G4B applied fractions")
+        (g4-control "G4B fraction above 1" (list (live f16 (num 1.5))) (cat "invalid " f16 ": 1.5"))
+        (g4-control "G4B latency with no edit that fast" (list (live f16 (num 0.0)) (live f25 (num 0.0)))
+                    "too few edits are")
+        (g4-control "G4B p95 over 16.67 ms with 95 edits under it"
+                    (list (live f16 (num 0.95)) (live "p95_ms" (num 18.0)) (live "p99_ms" (num 19.0))
+                          (live "max_applied_ms" (num 20.0)))
+                    "p95_ms is over 16.67 ms")
+        (g4-control "G4B p99 below max with 99 applied" (applied 99.0) "p99_ms must equal max_applied_ms")
+        (g4-control "G4B p99 of 98 applied" (applied 98.0) "p99_ms must be not-reached")
+        (g4-control "G4B p95 not reached with 100 applied" (list (live "p95_ms" (text (ck/not-reached))))
+                    "p95_ms must be a number")
+        (g4-control "G4B p99 above max" (list (live "p99_ms" (num 9.0))) "p99_ms exceeds max_applied_ms")
+        (g4-control "G4B percentile order" (list (live "p50_ms" (num 4.0)) (live "p95_ms" (num 2.0)))
+                    "latency percentile order")
+        (g4-control "G4B compile slower than the whole edit" (list (live "livec_compile_p50_ms" (num 500.0)))
+                    "livec_compile_p50_ms exceeds p50_ms")
+        (g4-control "G4B compile time missing" (list (live "livec_compile_p50_ms" (js/JNull)))
+                    "livec_compile_p50_ms is null")
+        (g4-control "G4B empty module" (list (live "livec_wasm_bytes" (num 0.0))) "invalid livec_wasm_bytes: 0"))))
+
+  ;; First control that was accepted or rejected for another reason, or nil.
+  (def- first-miss ((cs (list Control))) -> (? str)
+    (if (null cs) nil
+      (let* ((c (car cs)) (got (control-got c)) (e (if (null got) "" got)))
+        (if (fx>= (string-find e (control-want c) 0) 0)
+          (first-miss (cdr cs))
+          (cat "expected a validation error for: " (control-label c) (if (equal e "") "" (cat ", got: " e)))))))
+
+  ;; Edits that add a status to a pair of kernel records and to each record.
+  (def- nested-status ((kernels str)) -> (list (pair (list str) js/Json))
+    (list (cons (list kernels "status") (text "SKIP")) (cons (list kernels "alien_wasm_o2" "status") (text "SKIP"))
+          (cons (list kernels "js_float64array" "status") (text "SKIP"))))
+
+  ;; Documents that must be accepted.
+  (def- accept-error () -> (? str)
+    (or (error-of (ck/parse-suite "Node" (suite "Node v24.0.0" 8.0 10.0)))
+        (error-of (ck/parse-suite "Bun" (suite "Bun 1.3.0" 9.0 10.5)))
+        (error-of (ck/parse-go (go-reply)))
+        (error-of (ck/parse-g4 (g4)))
+        (error-of (ck/parse-g4 (edit (g4) (list "timestamp_utc") (text "2024-02-29T12:00:00.000Z"))))
+        ;; A status inside a record is one more member that no check reads.
+        (error-of (ck/parse-suite "Node" (edits (suite "Node v24.0.0" 8.0 10.0) (nested-status "g1_swarm_5k"))))
+        (error-of (ck/parse-g4 (edits (g4) (list (live "status" (text "SKIP"))
+                                                 (cons (list "g4a_saucer_breaker_o1" "status") (text "SKIP"))))))
+        ;; No edit applied, nothing compiled.
+        (error-of (ck/parse-g4 (edits (g4) (append (applied 0.0)
+                                                   (append (unreached)
+                                                           (list (live "max_applied_ms" (text (ck/not-reached)))
+                                                                 (live "livec_compile_p50_ms" (js/JNull))))))))
+        ;; 49 of 100 applied: every percentile is out of reach, but all edits compiled.
+        (error-of (ck/parse-g4 (edits (g4) (append (applied 49.0) (unreached)))))))
+
+  ;; Run every control, returning the first violation or nil.
+  (def self-test-error () -> (? str)
+    (or (accept-error) (first-miss (suite-controls)) (first-miss (bridge-controls))
+        (first-miss (g4a-controls)) (first-miss (g4b-controls)))))

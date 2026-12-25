@@ -1,0 +1,408 @@
+;;; bench/games/games_bench_checks.aln -- Validates what the AlienGames child benchmarks print.
+;;; Pure (--caps none). Each parser turns untrusted JSON into a record that only holds checked values, so the report
+;;; cannot be built from a failed, partial or mislabeled run.
+
+(module games_bench_checks
+  (export Kernel make-kernel kernel-median kernel-lo kernel-hi kernel-checksum
+          Cell cell-alien cell-js
+          Suite suite-g1 suite-g2
+          GoRun gorun-g1 gorun-g2
+          Compile compile-opt compile-median compile-lo compile-hi compile-raw compile-gzip
+          Live live-applied live-frac16 live-frac25 live-frac250 live-p50 live-p95 live-p99 live-max-ms
+          live-compile-p50 live-raw live-gzip
+          G4 g4-stamp g4-runtime g4-o1 g4-o2 g4-live
+          Size make-size size-raw size-gzip
+          ticks runs warmup compile-runs window-ms edits not-reached
+          parse-suite parse-go parse-g4 parse-sizes parity-error)
+  (import binfmt_wire :as wire)
+  (import datetime :as dt)
+  (import games_bench_json :as js)
+  (import macros :as m)
+  (import result :as res)
+
+  ;; Timed G1 or G2A kernel: median ms, fastest and slowest run (nil for Go, which reports no range), raw checksum.
+  (struct Kernel (median f64) (lo (? f64)) (hi (? f64)) (checksum f64))
+
+  ;; One kernel in Alien Wasm and in JavaScript on the same engine.
+  (struct Cell (alien Kernel) (js Kernel))
+
+  ;; bench_w4.mjs results from one engine.
+  (struct Suite (g1 Cell) (g2 Cell))
+
+  ;; Go Wasm results.
+  (struct GoRun (g1 Kernel) (g2 Kernel))
+
+  ;; G4A compile times and output size at one optimization level.
+  (struct Compile (opt str) (median f64) (lo f64) (hi f64) (raw f64) (gzip f64))
+
+  ;; G4B live edits. Latencies are nil when that percentile was not reached inside the window.
+  (struct Live (applied f64) (frac16 f64) (frac25 f64) (frac250 f64) (p50 (? f64)) (p95 (? f64)) (p99 (? f64))
+               (max-ms (? f64)) (compile-p50 (? f64)) (raw f64) (gzip f64))
+
+  ;; bench_g4.mjs results.
+  (struct G4 (stamp str) (runtime str) (o1 Compile) (o2 Compile) (live Live))
+
+  ;; Raw and gzip-9 bytes of a file.
+  (struct Size (raw f64) (gzip f64))
+
+  ;; Simulation steps per timed call, as bench_w4.mjs uses.
+  (def ticks () -> f64 300.0)
+
+  ;; Timed calls per kernel.
+  (def runs () -> f64 7.0)
+
+  ;; Simulation steps of the untimed first call.
+  (def warmup () -> f64 20.0)
+
+  ;; Compilations per optimization level in G4A.
+  (def compile-runs () -> f64 5.0)
+
+  ;; G4B observation window in ms.
+  (def window-ms () -> f64 250.0)
+
+  ;; Edits submitted in G4B.
+  (def edits () -> f64 100.0)
+
+  ;; Text bench_g4.mjs prints for a latency outside the window.
+  (def not-reached () -> str "not-reached (> 250 ms)")
+
+  ;; Rounding slack between two latencies printed to 0.001 ms.
+  (def- slack () -> f64 0.001)
+
+  ;; ---- Fields ----
+
+  ;; Finite number held by a value, or nil.
+  (def- number ((v (? js/Json))) -> (? f64)
+    (if (null v) nil
+      (match v ((js/JNum x) (if (js/finite-p x) x nil)) (_ nil))))
+
+  ;; Text held by a value, or nil.
+  (def- text ((v (? js/Json))) -> (? str)
+    (if (null v) nil (match v ((js/JStr s) s) (_ nil))))
+
+  ;; True for a JSON null member, which differs from an absent one.
+  (def- null-member-p ((v (? js/Json))) -> bool
+    (if (null v) nil (match v ((js/JNull) t) (_ nil))))
+
+  ;; True when v is an object. Members that no check reads are ignored, and the report never copies them.
+  (def- object-p ((v (? js/Json))) -> bool
+    (if (null v) nil (match v ((js/JObj _) t) (_ nil))))
+
+  ;; True when a child's whole output is an object without a status member, which would mean that the run failed.
+  (def- record-p ((v js/Json)) -> bool (and (object-p v) (null (js/field v "status"))))
+
+  ;; Error naming the field that broke a rule.
+  (def- (bad a) ((label str) (key str) (v (? js/Json))) -> (res/Result a str)
+    (res/Err (cat label " invalid " key ": " (js/show v))))
+
+  ;; Finite member that passes ok, or an error.
+  (def- number-where ((label str) (o js/Json) (key str) (ok (fn (f64) bool))) -> (res/Result f64 str)
+    (let* ((v (js/field o key))
+           (x (number v)))
+      (cond
+        ((null x) (bad label key v))
+        ((funcall ok x) (res/Ok x))
+        (t (bad label key v)))))
+
+  ;; Positive member.
+  (def- positive ((label str) (o js/Json) (key str)) -> (res/Result f64 str)
+    (number-where label o key (lambda ((x f64)) -> bool (f64> x 0.0))))
+
+  ;; Positive whole member, as every byte count is.
+  (def- count-of ((label str) (o js/Json) (key str)) -> (res/Result f64 str)
+    (number-where label o key (lambda ((x f64)) -> bool (and (f64> x 0.0) (js/whole-p x)))))
+
+  ;; Member that must equal want.
+  (def- exactly ((label str) (o js/Json) (key str) (want f64)) -> (res/Result f64 str)
+    (number-where label o key (lambda ((x f64)) -> bool (f64= x want))))
+
+  ;; Member between 0 and 1.
+  (def- fraction ((label str) (o js/Json) (key str)) -> (res/Result f64 str)
+    (number-where label o key (lambda ((x f64)) -> bool (and (js/le 0.0 x) (js/le x 1.0)))))
+
+  ;; Fastest, median and slowest time of a record.
+  (struct Span (lo f64) (med f64) (hi f64))
+
+  ;; min_ms, median_ms and max_ms of a record when 0 < min <= median <= max.
+  (def- ms-range ((label str) (o js/Json)) -> (res/Result Span str)
+    (m/let-result (res/Ok res/Err)
+      ((lo (positive label o "min_ms")) (med (positive label o "median_ms")) (hi (positive label o "max_ms")))
+      (if (and (js/le lo med) (js/le med hi))
+        (res/Ok (make-span lo med hi))
+        (res/Err (cat label " invalid range: min=" (js/num-text lo) " med=" (js/num-text med) " max="
+                      (js/num-text hi))))))
+
+  ;; ---- G1 and G2A ----
+
+  ;; One kernel record of bench_w4.mjs.
+  (def- parse-kernel ((label str) (v (? js/Json))) -> (res/Result Kernel str)
+    (if (or (null v) (not (object-p v)))
+      (res/Err (cat label " missing run record"))
+      (m/let-result (res/Ok res/Err)
+        ((_ticks (exactly label v "ticks" (ticks)))
+         (_runs (exactly label v "runs" (runs)))
+         (ms (ms-range label v))
+         (sum (number-where label v "checksum_raw" (lambda ((_x f64)) -> bool t))))
+        (res/Ok (make-kernel (span-med ms) (span-lo ms) (span-hi ms) sum)))))
+
+  ;; Error when two engines disagree on a kernel's checksum by 1e-4 or more, else nil.
+  (def parity-error ((label str) (got Kernel) (ref Kernel)) -> (? str)
+    (let ((d (f64- (kernel-checksum got) (kernel-checksum ref))))
+      (if (and (f64< d 1.0e-4) (f64> d -1.0e-4))
+        nil
+        (cat label " checksum mismatch: got=" (js/num-text (kernel-checksum got)) " ref="
+             (js/num-text (kernel-checksum ref))))))
+
+  ;; Alien and JavaScript records of one kernel, which must agree.
+  (def- parse-cell ((label str) (v (? js/Json))) -> (res/Result Cell str)
+    (if (or (null v) (null (js/field v "alien_wasm_o2")))
+      (res/Err (cat label " missing Alien run record"))
+      (m/let-result (res/Ok res/Err)
+        ((al (parse-kernel (cat label " Alien") (js/field v "alien_wasm_o2")))
+         (jsk (parse-kernel (cat label " JS") (js/field v "js_float64array"))))
+        (let ((e (parity-error (cat label " JS") jsk al)))
+          (if (null e) (res/Ok (make-cell al jsk)) (res/Err e))))))
+
+  ;; bench_w4.mjs output from engine ("Node" or "Bun"), which must name that engine as its runtime.
+  (def parse-suite ((engine str) (v js/Json)) -> (res/Result Suite str)
+    (let ((runtime (text (js/field v "runtime"))))
+      (if (or (not (record-p v)) (null runtime) (not (string-eq-at runtime 0 (cat engine " "))))
+        (res/Err (cat "invalid " engine " benchmark output: runtime=" (js/show (js/field v "runtime")) " status="
+                      (js/show (js/field v "status"))))
+        (m/let-result (res/Ok res/Err)
+          ((g1 (parse-cell (cat "G1 " engine) (js/field v "g1_swarm_5k")))
+           (g2 (parse-cell (cat "G2A " engine) (js/field v "g2a_collide_200"))))
+          (res/Ok (make-suite g1 g2))))))
+
+  ;; ---- Go Wasm ----
+
+  ;; Finite numbers of a JSON array, or nil when it is not an array of n numbers.
+  (def- numbers ((v (? js/Json)) (n f64)) -> (? (list f64))
+    (if (null v) nil
+      (match v
+        ((js/JArr items) (if (f64= (f64 (len items)) n) (number-items items nil) nil))
+        (_ nil))))
+
+  ;; Collect items, or nil at the first one that is not a finite number.
+  (def- number-items ((items (list js/Json)) (acc (list f64))) -> (? (list f64))
+    (if (null items) (reverse acc)
+      (let ((x (number (car items))))
+        (if (null x) nil (number-items (cdr items) (cons x acc))))))
+
+  ;; True when every value equals x.
+  (def- all-equal ((xs (list f64)) (x f64)) -> bool
+    (or (null xs) (and (f64= (car xs) x) (all-equal (cdr xs) x))))
+
+  ;; One kernel from the raw samples and checksums of games_v8_bridge.mjs. Every run must take time and agree.
+  (def- parse-go-kernel ((label str) (v (? js/Json))) -> (res/Result Kernel str)
+    (let ((samples (numbers (js/field v "samples") (runs))) (sums (numbers (js/field v "checksums") (runs))))
+      (cond
+        ((or (null samples) (null sums)) (res/Err (cat label " malformed Go samples: " (js/show v))))
+        ((not (all-equal sums (car sums))) (res/Err (cat label " non-deterministic: " (js/show v))))
+        (t
+         (let* ((sorted (wire/sort-list samples (lambda ((a f64) (b f64)) -> bool (js/le a b))))
+                (med (js/fixed (nth (fx/ (len sorted) 2) sorted) 3)))
+           (if (and (f64> (car sorted) 0.0) (f64> med 0.0))
+             (res/Ok (make-kernel med nil nil (car sums)))
+             (res/Err (cat label " invalid median_ms: " (js/num-text med)))))))))
+
+  ;; Reply to the bridge's go-wasm operation.
+  (def parse-go ((v js/Json)) -> (res/Result GoRun str)
+    (if (not (record-p v))
+      (res/Err (cat "malformed Go bridge reply: " (js/show v)))
+      (m/let-result (res/Ok res/Err)
+        ((g1 (parse-go-kernel "G1 Go" (js/field v "g1")))
+         (g2 (parse-go-kernel "G2A Go" (js/field v "g2"))))
+        (res/Ok (make-gorun g1 g2)))))
+
+  ;; ---- G3 ----
+
+  ;; One [raw, gzip] pair.
+  (def- parse-size ((path str) (v js/Json)) -> (res/Result Size str)
+    (let ((xs (numbers v 2.0)))
+      (if (and (not (null xs)) (f64> (car xs) 0.0) (f64> (nth 1 xs) 0.0) (js/whole-p (car xs)) (js/whole-p (nth 1 xs)))
+        (res/Ok (make-size (car xs) (nth 1 xs)))
+        (res/Err (cat "invalid size of " path ": " (js/show v))))))
+
+  ;; Pair each path with its size.
+  (def- parse-size-items ((paths (list str)) (items (list js/Json)) (acc (list Size))) -> (res/Result (list Size) str)
+    (cond
+      ((and (null paths) (null items)) (res/Ok (reverse acc)))
+      ((or (null paths) (null items)) (res/Err "bridge did not answer every size request"))
+      (t
+       (match (parse-size (car paths) (car items))
+         ((res/Err e) (res/Err e))
+         ((res/Ok s) (parse-size-items (cdr paths) (cdr items) (cons s acc)))))))
+
+  ;; Reply to the bridge's sizes operation, one entry per requested path.
+  (def parse-sizes ((paths (list str)) (v js/Json)) -> (res/Result (list Size) str)
+    (match v
+      ((js/JArr items) (parse-size-items paths items nil))
+      (_ (res/Err "malformed sizes reply"))))
+
+  ;; ---- G4 ----
+
+  ;; G4A record at one optimization level.
+  (def- parse-compile ((label str) (v (? js/Json)) (opt str)) -> (res/Result Compile str)
+    (cond
+      ((or (null v) (not (object-p v))) (res/Err (cat label " missing compile record")))
+      ((not (equal (text (js/field v "opt")) opt))
+       (res/Err (cat label " invalid opt: " (js/show (js/field v "opt")))))
+      (t
+       (m/let-result (res/Ok res/Err)
+         ((_runs (exactly label v "runs" (compile-runs)))
+          (ms (ms-range label v))
+          (raw (count-of label v "raw_bytes"))
+          (gz (count-of label v "gzip9_bytes")))
+         (res/Ok (make-compile opt (span-med ms) (span-lo ms) (span-hi ms) raw gz))))))
+
+  ;; Latency member: Ok nil when not reached, Ok ms when positive.
+  (def- latency ((o js/Json) (key str)) -> (res/Result (? f64) str)
+    (let* ((v (js/field o key)) (x (number v)))
+      (cond
+        ((equal (text v) (not-reached)) (res/Ok nil))
+        ((null x) (bad "G4B" key v))
+        ((f64> x 0.0) (res/Ok x))
+        (t (bad "G4B" key v)))))
+
+  ;; livec_compile_p50_ms: null when nothing compiled, else positive.
+  (def- compile-p50 ((o js/Json)) -> (res/Result (? f64) str)
+    (let* ((v (js/field o "livec_compile_p50_ms")) (x (number v)))
+      (cond
+        ((null-member-p v) (res/Ok nil))
+        ((null x) (bad "G4B" "livec_compile_p50_ms" v))
+        ((f64> x 0.0) (res/Ok x))
+        (t (bad "G4B" "livec_compile_p50_ms" v)))))
+
+  ;; Edits that a fraction of all submitted edits stands for: Math.round(frac * edits).
+  (def- edits-in ((frac f64)) -> f64 (f64 (f64->int (f64+ (f64* frac (edits)) 0.5))))
+
+  ;; True when a and b differ by at most tol.
+  (def- near ((a f64) (b f64) (tol f64)) -> bool
+    (let ((d (f64- a b))) (and (js/le d tol) (js/le (f64- 0.0 tol) d))))
+
+  ;; True when a fraction is the 4-digit rounding of n edits.
+  (def- fraction-of-p ((frac f64) (n f64)) -> bool (near frac (js/fixed (f64/ n (edits)) 4) 1.0e-4))
+
+  ;; Error when a latency at rank contradicts the count of edits applied within limit ms, else nil.
+  (def- limit-error ((name str) (ms f64) (rank f64) (limit f64) (within f64)) -> (? str)
+    (cond
+      ((and (f64< (f64+ ms (slack)) limit) (f64< within rank))
+       (cat "G4B " name " is under " (js/num-text limit) " ms but too few edits are"))
+      ((and (f64> (f64- ms (slack)) limit) (js/le rank within))
+       (cat "G4B " name " is over " (js/num-text limit) " ms although enough edits are not"))
+      (t nil)))
+
+  ;; Error when a percentile contradicts the applied counts, else nil. pct is also the rank, as 100 edits are sent.
+  (def- percentile-error ((name str) (ms (? f64)) (pct f64) (applied f64) (top f64) (n16 f64) (n25 f64)) -> (? str)
+    (cond
+      ((null ms) (if (f64> pct applied) nil (cat "G4B " name " must be a number")))
+      ((f64> pct applied) (cat "G4B " name " must be " (not-reached)))
+      ((f64> ms (f64+ top (slack))) (cat "G4B " name " exceeds max_applied_ms"))
+      ((and (f64= pct applied) (not (near ms top (slack)))) (cat "G4B " name " must equal max_applied_ms"))
+      (t (or (limit-error name ms pct 16.67 n16) (limit-error name ms pct 25.0 n25)))))
+
+  ;; True when two latencies are out of order. One that was not reached has no order.
+  (def- descending-p ((a (? f64)) (b (? f64))) -> bool
+    (if (or (null a) (null b)) nil (f64< b a)))
+
+  ;; Error in a record without any applied edit, else nil.
+  (def- none-applied-error ((x Live)) -> (? str)
+    (if (and (f64= (live-frac16 x) 0.0) (f64= (live-frac25 x) 0.0) (f64= (live-frac250 x) 0.0) (null (live-p50 x))
+             (null (live-p95 x)) (null (live-p99 x)) (null (live-max-ms x)))
+      nil
+      "invalid G4B record: no edit applied"))
+
+  ;; Error in the counts and latencies of a record whose slowest applied edit took top ms, else nil.
+  (def- applied-error ((x Live) (top f64)) -> (? str)
+    (let ((n16 (edits-in (live-frac16 x))) (n25 (edits-in (live-frac25 x))) (applied (live-applied x))
+          (p50 (live-p50 x)) (cp (live-compile-p50 x)))
+      (cond
+        ((not (and (fraction-of-p (live-frac250 x) applied) (fraction-of-p (live-frac16 x) n16)
+                   (fraction-of-p (live-frac25 x) n25) (js/le n16 n25) (js/le n25 applied)))
+         "inconsistent G4B applied fractions")
+        ((f64> top (f64+ (window-ms) (slack))) "G4B max_applied_ms exceeds the observation window")
+        ((or (descending-p p50 (live-p95 x)) (descending-p (live-p95 x) (live-p99 x)))
+         "invalid G4B latency percentile order")
+        ((null cp) "G4B livec_compile_p50_ms is null although edits applied")
+        ((and (not (null p50)) (f64> cp (f64+ p50 (slack)))) "G4B livec_compile_p50_ms exceeds p50_ms")
+        (t (or (percentile-error "p50_ms" p50 50.0 applied top n16 n25)
+               (percentile-error "p95_ms" (live-p95 x) 95.0 applied top n16 n25)
+               (percentile-error "p99_ms" (live-p99 x) 99.0 applied top n16 n25)
+               (limit-error "max_applied_ms" top applied 16.67 n16)
+               (limit-error "max_applied_ms" top applied 25.0 n25))))))
+
+  ;; Error in a decoded G4B record, else nil.
+  (def- live-error ((x Live)) -> (? str)
+    (let ((top (live-max-ms x)))
+      (cond
+        ((f64= (live-applied x) 0.0) (none-applied-error x))
+        ((null top) "G4B max_applied_ms must be a number")
+        (t (applied-error x top)))))
+
+  ;; Edits applied within the window; with never_applied_count they must add up to all submitted ones.
+  (def- applied-count ((o js/Json)) -> (res/Result f64 str)
+    (m/let-result (res/Ok res/Err)
+      ((_window (exactly "G4B" o "obs_window_ms" (window-ms)))
+       (_edits (exactly "G4B" o "submitted_edits" (edits)))
+       (n (number-where "G4B" o "applied_within_250ms"
+            (lambda ((x f64)) -> bool (and (js/whole-p x) (js/le 0.0 x) (js/le x (edits))))))
+       (_rest (exactly "G4B" o "never_applied_count" (f64- (edits) n))))
+      (res/Ok n)))
+
+  ;; G4B record. Node has no display frames, so its cutoff cohort must be null.
+  (def- parse-live ((v (? js/Json))) -> (res/Result Live str)
+    (cond
+      ((or (null v) (not (object-p v))) (res/Err "G4B missing record"))
+      ((not (null-member-p (js/field v "applied_fraction_16_67ms_cutoff_cohort")))
+       (bad "G4B" "applied_fraction_16_67ms_cutoff_cohort" (js/field v "applied_fraction_16_67ms_cutoff_cohort")))
+      (t
+       (m/let-result (res/Ok res/Err)
+         ((applied (applied-count v))
+          (f16 (fraction "G4B" v "applied_fraction_16_67ms_all_submitted"))
+          (f25 (fraction "G4B" v "applied_fraction_25ms_all_submitted"))
+          (f250 (fraction "G4B" v "applied_fraction_250ms_all_submitted"))
+          (p50 (latency v "p50_ms"))
+          (p95 (latency v "p95_ms"))
+          (p99 (latency v "p99_ms"))
+          (top (latency v "max_applied_ms"))
+          (cp (compile-p50 v))
+          (raw (count-of "G4B" v "livec_wasm_bytes"))
+          (gz (count-of "G4B" v "livec_wasm_gzip9_bytes")))
+         (let* ((x (make-live applied f16 f25 f250 p50 p95 p99 top cp raw gz)) (e (live-error x)))
+           (if (null e) (res/Ok x) (res/Err e)))))))
+
+  ;; True when s has the shape of JavaScript's Date.toISOString: digits where the pattern has 0, else the same byte.
+  (def- iso-shape-p ((s str) (i i64)) -> bool
+    (let ((shape "0000-00-00T00:00:00.000Z"))
+      (cond
+        ((not (fx= (len s) (len shape))) nil)
+        ((fx= i (len shape)) t)
+        ((if (fx= (byte shape i) 48) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (fx= (byte s i) (byte shape i)))
+         (iso-shape-p s (fx+ i 1)))
+        (t nil))))
+
+  ;; True for a result without an error.
+  (def- (ok-p a) ((r (res/Result a str))) -> bool (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+  ;; True when Date.toISOString can print s: that shape, a day the calendar has and a time below 24:00.
+  (def- iso-stamp-p ((s str)) -> bool
+    (and (iso-shape-p s 0) (ok-p (dt/date-parse (sub s 0 10))) (ok-p (dt/time-parse (sub s 11 23)))))
+
+  ;; bench_g4.mjs output.
+  (def parse-g4 ((v js/Json)) -> (res/Result G4 str)
+    (let ((runtime (text (js/field v "runtime"))) (stamp (text (js/field v "timestamp_utc"))))
+      (cond
+        ((not (record-p v)) (res/Err (cat "invalid G4 output: status=" (js/show (js/field v "status")))))
+        ((not (equal (text (js/field v "schema")) "alien_games_g4_v1"))
+         (res/Err (cat "invalid G4 schema: " (js/show (js/field v "schema")))))
+        ((or (null runtime) (not (string-eq-at runtime 0 "Node ")))
+         (res/Err (cat "invalid G4 runtime: " (js/show (js/field v "runtime")))))
+        ((or (null stamp) (not (iso-stamp-p stamp)))
+         (res/Err (cat "invalid G4 timestamp_utc: " (js/show (js/field v "timestamp_utc")))))
+        (t
+         (m/let-result (res/Ok res/Err)
+           ((o1 (parse-compile "G4A -O1" (js/field v "g4a_saucer_breaker_o1") "-O1"))
+            (o2 (parse-compile "G4A -O2" (js/field v "g4a_saucer_breaker_o2") "-O2"))
+             (lx (parse-live (js/field v "g4b_agmp_live_mutation"))))
+           (res/Ok (make-g4 stamp runtime o1 o2 lx))))))))
