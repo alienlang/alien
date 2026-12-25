@@ -1118,6 +1118,14 @@
              (_rm (sh/rm-rf td)))
         r))))
 
+;; Runs the self-test of the multicore benchmark runner. It times nothing, but reads Linux procfs.
+(def- run-multicore-runner (repo-dir tally) (!io !fs-ro !exec)
+  (if (not (sh/file-p "/proc/self/status"))
+    (progn (print "[SKIP] run_multicore_bench --self-test: Linux procfs not found") tally)
+    (run-marker-check repo-dir "run_multicore_bench --self-test"
+      (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "bench/multicore/run_multicore_bench.aln" "--self-test")
+      nil "PASS: CLI, Perf-Guard mode" tally)))
+
 ;; Section os: builds the sh/bench/testkit suite at -O1 and -O2, runs it in every mode, and verifies sh --strict-types.
 (def run-os (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (let* ((b1 (sh/path-join tmp-dir "os_o1"))
@@ -1170,7 +1178,15 @@
         "tests/tooling/perf_guard_coverage_test.aln"
         (list "--strict-types" "--verify-ir" "--lib-dir" "tools/scripts")
         "PERF_GUARD_COVERAGE_TESTS_PASSED"
-        (all-modes)))))
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "perf_guard_multicore --verify-ir"
+        "tests/tooling/perf_guard_multicore_test.aln"
+        (list "--verify-ir" "--lib-dir" "tools/scripts")
+        "PERF_GUARD_MULTICORE_TESTS_PASSED"
+        (all-modes))
+      (run-multicore-runner repo-dir))))
 
 ;; Builds the regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under
 ;; qemu-aarch64, or prints [SKIP] without qemu.

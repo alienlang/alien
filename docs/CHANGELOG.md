@@ -21,6 +21,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   [media studio](media.md) reset text moved into `.aln` HTML attributes.
 - Added a [pre-push check](../tools/scripts/pre_push/check-dir-density.aln) that stops directories from growing past 50 files.
   Moving a file without changing its bytes no longer requires formatting it first.
+- [Perf-Guard](../bench/perf_guard/README.md) `--full` now covers the 13 [multicore workloads](../bench/multicore/README.md#perf-guard)
+  at 1, 4 and 8 threads. A slower single-thread time, a drop in scaling or a wrong checksum fails the run.
+  `--quick` is unchanged.
 
 - The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
   It rejects unsafe public labels and non-finite metrics before replacing an output file.

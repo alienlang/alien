@@ -23,7 +23,7 @@
 (def- sweeps () -> i64 6)
 
 ;; Immutable experiment context for every subprocess in the suite.
-(struct Run (dir str) (ids (list i64)) (perf bool) (rounds i64))
+(struct Run (dir str) (ids (list i64)) (perf bool) (rounds i64) (batch i64) (launcher (list str)))
 
 ;; JSON policies mix numeric limits, an exact integer checksum and stall metadata.
 (struct Floor (checksum i64) (target4 f64) (target8 f64) (ratchet4 f64) (ratchet8 f64)
@@ -95,10 +95,14 @@
       (validate (names) (cdr p) (map))
       (error "invalid floors.json"))))
 
+;; The compiler defaults to x86-64 on every Linux host, so an ARM host must ask for its own target.
+(def- native () -> (list str) !exec
+  (if (host/same (car (host/checked (list "uname" "-m"))) "aarch64\n") (list "--target" "aarch64-linux") nil))
+
 ;; Compile a native, strictly typed worker. ACR is opt-in only for the actor row.
 (def- build ((dir str) (name str) (acr bool)) -> bool !exec
   (host/checked (append (list "build/alien" "-O2" "--strict-types" "--lib-dir" "lib")
-                  (append (if acr (list "--acr") nil)
+                  (append (append (native) (if acr (list "--acr") nil))
                     (list "--file" (cat "bench/multicore/bench_" name ".aln")
                           "--bin" (cat dir "/" name)))))
   t)
@@ -153,10 +157,10 @@
                        (cat "ALIEN_PAR_WORKERS=" (str w))
                        (cat "ALIEN_POOL_MAX_WORKERS=" (str w))
                        "ALIEN_ACR_DIRTY_WORKERS=2" "ALIEN_ACR_WORK_STEAL=1"
-                       (cat "ALIEN_ACR_WORKERS=" (if acr (str w) "1"))
-                       (cat dir "/thp")))
-         (args (list (cat dir "/" name) "--" (str mode) (str w)
-                     (cat dir "/input.parquet") (if probe "0" (str (batches))))))
+                       (cat "ALIEN_ACR_WORKERS=" (if acr (str w) "1"))))
+         (args (append (run-launcher cfg)
+                 (list (cat dir "/" name) "--" (str mode) (str w)
+                       (cat dir "/input.parquet") (if probe "0" (str (run-batch cfg)))))))
     (append prefix (cond (probe (append args (list (host/mask (run-ids cfg) w))))
                          ((run-perf cfg) (append (perf-cmd) args)) (t args)))))
 
@@ -212,7 +216,7 @@
 ;; Never interpret a failed subprocess or a missing counter as a zero-cost sample.
 (def- measure ((cfg Run) (mode i64) (w i64)) -> Sample !exec
   (let* ((p (host/checked (command cfg mode w nil)))
-         (data (records (host/fields (car p) "\n") (batches) 0 nil))
+         (data (records (host/fields (car p) "\n") (run-batch cfg) 0 nil))
          (ins (if (run-perf cfg) (instructions (host/fields (cdr p) "\n")) 0))
          (bytes (allocation (cdr p))))
     (if (and (fx> bytes 0) (or (not (run-perf cfg)) (fx> ins 0)))
@@ -363,7 +367,7 @@
          (sha (revision)) (_ (prepare dir)) (perf (have-perf))
          (digest (crypto/sha256-hex (read-file (cat dir "/input.parquet"))))
          (cores (host/physical-cores)) (ids (if (null manual) (host/choose "") manual))
-         (cfg (make-run dir ids perf (options-rounds o)))
+         (cfg (make-run dir ids perf (options-rounds o) (batches) (list (cat dir "/thp"))))
          (proof (cat (witness cfg 1 cores) ",\n" (witness cfg 4 cores) ",\n"
                      (witness cfg 8 cores)))
          (before (host/load)) (_ (print (cat "CPUs=" (host/mask ids 8) " load=" before)))
@@ -415,11 +419,159 @@
     (host/checked (list "rm" "-rf" "--" dir))
     (if (eq (at result 0) 'ok) (at result 1) (error (at result 1)))))
 
+;; Perf-Guard request: CPU list, workload filter, repetitions and a build directory to reuse.
+(struct Guard (cpus str) (only (list str)) (reps i64) (dir str))
+
+;; Three short batches per launch keep the whole Perf-Guard pass well under a minute.
+(def- guard-batches () -> i64 3)
+
+;; T1 is long and steady. T8, and T4 on data workloads, need three launches to outvote a slow one.
+(def- guard-launches ((mode i64) (w i64)) -> i64
+  (cond ((fx= w 1) 1) ((fx= w 8) 3) ((or (fx< mode 6) (fx= mode 12)) 1) (t 3)))
+
+;; Return the names from the first one that is not a workload, or nil. An empty name is never a workload.
+(def- unknown ((xs (list str))) -> (list str)
+  (if (and (pairp xs) (member (car xs) (names))) (unknown (cdr xs)) xs))
+
+;; Same value rules as the full suite, but with its own flags and a small repetition range.
+(def- guard-options ((args (list str)) (g Guard)) -> Guard
+  (cond
+    ((null args)
+     (cond ((or (fx< (guard-reps g) 1) (fx> (guard-reps g) 9)) (error "--reps must be 1..9"))
+           ((fx= (len (guard-dir g)) 0) (error "--mode perf-guard needs --dir"))
+           ((pairp (unknown (guard-only g)))
+            (error (cat "unknown workload: " (j/quote-str (car (unknown (guard-only g)))))))
+           (t g)))
+    ((not (member (car args) (list "--cpus" "--only" "--reps" "--dir")))
+     (error (cat "unknown option: " (car args))))
+    ((or (null (cdr args)) (fx= (len (cadr args)) 0) (string-eq-at (cadr args) 0 "-"))
+     (error (cat "missing option value: " (car args))))
+    (t (let ((v (cadr args)) (k (car args)) (c (guard-cpus g)) (o (guard-only g))
+             (n (guard-reps g)) (d (guard-dir g)))
+         (guard-options (cddr args)
+           (cond ((host/same k "--cpus") (make-guard v o n d))
+                 ((host/same k "--only") (make-guard c (host/fields v ",") n d))
+                 ((host/same k "--reps") (make-guard c o (host/uint v) d))
+                 (t (make-guard c o n v))))))))
+
+;; Run only the widths that get one core each. A smaller host skips the rest.
+(def- widths ((cores i64)) -> (list i64)
+  (cond ((fx>= cores 8) (list 1 4 8)) ((fx>= cores 4) (list 1 4)) (t nil)))
+
+;; Compile a selected worker once. Perf-Guard reuses the directory when it confirms a failure.
+(def- guard-build ((dir str) (name str) (needed bool)) -> bool !exec
+  (if (or (not needed) (fx= (car (sys-exec (list "test" "-x" (cat dir "/" name)) "")) 0)) t
+    (build dir name (host/same name "acr_scale"))))
+
+;; True when a selected workload lives in the binary that serves modes lo to hi.
+(def- uses ((xs (list str)) (i i64) (lo i64) (hi i64) (only (list str))) -> bool
+  (cond ((null xs) nil)
+        ((and (fx>= i lo) (fx<= i hi) (member (car xs) only)) t)
+        (t (uses (cdr xs) (fx+ i 1) lo hi only))))
+
+;; Convert the timings of a launch to a list for sorting.
+(def- time-list ((v (vec i64)) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx= i (len v)) acc (time-list v (fx+ i 1) (cons (at v i) acc))))
+
+;; Pick the lower middle value, as Perf-Guard does for its repetitions.
+(def- middle ((xs (list i64))) -> i64
+  (let ((v (sorted xs))) (i64-vec-ref v (fx/ (fx- (i64-vec-len v) 1) 2))))
+
+;; Take the median launch of one width. Every batch of every launch must match the golden sum.
+(def- guard-cell ((cfg Run) (mode i64) (w i64) (want i64) (left i64) (acc (list i64))) -> i64 !exec
+  (if (fx= left 0) (middle acc)
+    (let ((s (checked-sample (measure cfg mode w) mode w want)))
+      (guard-cell cfg mode w want (fx- left 1)
+                  (cons (middle (time-list (sample-times s) 0 nil)) acc)))))
+
+;; Append a sample to one canonical Perf-Guard metric.
+(def- note ((id str) (v i64) (m (map str (list i64)))) -> (map str (list i64))
+  (put m id (cons v (get-or m id nil))))
+
+;; Prefix shared by budgets.json and the Perf-Guard catalog.
+(def- metric ((name str) (tail str)) -> str (cat "runtime.mc_" name tail))
+
+;; Measure all widths back to back so slow drift cancels in the T1 / T ratio.
+(def- guard-row ((cfg Run) (name str) (mode i64) (want i64) (ws (list i64)) (t1 i64)
+                 (m (map str (list i64)))) -> (map str (list i64)) !exec
+  (if (null ws) m
+    (let* ((w (car ws)) (ns (guard-cell cfg mode w want (guard-launches mode w) nil))
+           (m1 (note (metric name (cat "_t" (str w) ".median_us")) (fx/ (fx+ ns 500) 1000) m))
+           (base (if (fx= w 1) ns t1)))
+      (guard-row cfg name mode want (cdr ws) base
+        (if (fx= w 1) m1
+          (note (metric name (cat "_scale_" (str w) ".x100")) (fx/ (fx* base 100) ns) m1))))))
+
+;; Repeat the whole selection rather than each row, so one burst of noise cannot spoil a median.
+(def- guard-suite ((cfg Run) (xs (list str)) (mode i64) (rep i64) (g Guard) (floors Floors)
+                   (m (map str (list i64)))) -> (map str (list i64)) !exec
+  (cond ((fx= rep 0) m)
+        ((null xs) (guard-suite cfg (names) 0 (fx- rep 1) g floors m))
+        ((not (member (car xs) (guard-only g)))
+         (guard-suite cfg (cdr xs) (fx+ mode 1) rep g floors m))
+        (t (guard-suite cfg (cdr xs) (fx+ mode 1) rep g floors
+             (guard-row cfg (car xs) mode (floor-checksum (get floors (car xs)))
+                        (widths (len (run-ids cfg))) 0 m)))))
+
+;; Print samples in run order.
+(def- samples ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (samples (cdr xs) (cat " " (str (car xs)) acc))))
+
+;; Ratchets were calibrated with four spare cores. T4 clears its ratchet on four cores too, but T8 needs all twelve.
+(def- floor-line ((name str) (w i64) (cores i64) (x f64)) -> i64 !io
+  (if (and (fx= w 8) (fx< cores 12)) 0
+    (progn (print (cat "FLOOR " (metric name (cat "_scale_" (str w) ".x100")) " "
+                       (str (int (f64+ (f64* x 100.0) 0.5))))) 0)))
+
+;; Emit one line per metric, in catalog order.
+(def- guard-print ((name str) (ws (list i64)) (cores i64) (f Floor) (m (map str (list i64)))) -> i64 !io
+  (if (null ws) 0
+    (let* ((w (car ws)) (us (metric name (cat "_t" (str w) ".median_us")))
+           (sc (metric name (cat "_scale_" (str w) ".x100"))))
+      (print (cat us (samples (get m us) "")))
+      (if (has m sc)
+        (progn (print (cat sc (samples (get m sc) "")))
+               (floor-line name w cores (if (fx= w 4) (floor-ratchet4 f) (floor-ratchet8 f)))) 0)
+      (guard-print name (cdr ws) cores f m))))
+
+;; Print every selected workload.
+(def- guard-report ((xs (list str)) (g Guard) (cores i64) (floors Floors) (m (map str (list i64)))) -> i64 !io
+  (if (null xs) 0
+    (progn (if (member (car xs) (guard-only g))
+             (guard-print (car xs) (widths cores) cores (get floors (car xs)) m) 0)
+           (guard-report (cdr xs) g cores floors m))))
+
+;; Perf-Guard entry. It needs no linker, PMU or clean tree, and writes only below --dir.
+(def- perf-guard ((g0 Guard)) -> i64 (!io !fs-ro !exec)
+  (let* ((g (if (null (guard-only g0)) (make-guard (guard-cpus g0) (names) (guard-reps g0) (guard-dir g0)) g0))
+         (floors (policy)) (dir (guard-dir g)) (only (guard-only g))
+         (ids (host/guard-cores (guard-cpus g))) (cores (len ids)))
+    (if (fx< cores 8)
+      (print (cat "SKIP multicore T" (if (fx< cores 4) "1/T4/T8" "8") ": " (str cores)
+                  " usable physical cores")) nil)
+    (if (fx< cores 4) nil
+      (progn
+        (guard-build dir "primitives" (uses (names) 0 0 5 only))
+        (guard-build dir "subsystems" (uses (names) 0 6 11 only))
+        (guard-build dir "acr_scale" (uses (names) 0 12 12 only))
+        (if (uses (names) 0 6 11 only)
+          (host/checked (list (cat dir "/subsystems") "--" "13" "1" (cat dir "/input.parquet"))) nil)
+        (guard-report (names) g cores floors
+          (guard-suite (make-run dir ids nil 0 (guard-batches) nil) (names) 0 (guard-reps g)
+                       g floors (map)))))
+    (print (cat "RESULT multicore reps=" (str (guard-reps g)) " cores=" (str cores) " verify=OK"))
+    0))
+
 ;; Keep test fixtures explicitly opt-in and separate from normal option processing.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((args (cdr (sys-argv))))
-    (if (and (not (null args)) (host/same (car args) "--self-test"))
-      (cond ((null (cdr args)) (dispatch nil t))
-            ((fx<= (len args) 3) (test-code (cadr args) (options (cddr args) 7 "" "" nil)))
-            (t (error "unexpected self-test arguments")))
-      (dispatch args nil))))
+    (cond
+      ((and (not (null args)) (host/same (car args) "--mode"))
+       (if (and (pairp (cdr args)) (host/same (cadr args) "perf-guard"))
+         (perf-guard (guard-options (cddr args) (make-guard "" nil 3 "")))
+         (error "--mode must be perf-guard")))
+      ((and (not (null args)) (host/same (car args) "--self-test"))
+       (cond ((null (cdr args)) (dispatch nil t))
+             ((fx<= (len args) 3) (test-code (cadr args) (options (cddr args) 7 "" "" nil)))
+             (t (error "unexpected self-test arguments"))))
+      (t (dispatch args nil)))))

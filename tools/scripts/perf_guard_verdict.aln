@@ -2,7 +2,7 @@
 (module perf_guard_verdict
   (export category-names metric-cat host-metric-p mt-par-rss-p max-tol default-tol default-floor tol-raw-of tol-of floor-of row-floor
           mul-div limit-of tighten-below delta-bp fmt-bp median row-limit budget-of profile-metrics load-budgets budgets-from-text validate-budgets emit-budgets
-          build-rows make-row verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
+          build-rows make-row scale-budget scale-limit median-scale-id mc-t1-p verdict-at gate1-limit ratchet-value load-baseline-map baseline-mode-of baseline-pc-lib-os-solo-p check-baseline-coverage baseline-examples-scope-err has-ext-loc-metric-p shared-ext-loc-metric-p baseline-ext-scope-err
           check-budget-diff check-budget-diff-files check-workloads check-workloads-meta check-workloads-complete check-orphans strict-check
           ratchet ratchet-filtered rows-still-pass-p cas-tools-ok-p maybe-ratchet scan-cat-reg-strs empty-cat-bkts catalog-reg-enrolls-id-p catalog-scan-self-test)
   (import sh :as sh)
@@ -36,7 +36,8 @@
       ((size-non-aln-p id) "size_non_aln") ((and (s/starts-with id "size.") (s/ends-with id ".loc")) "size_loc")
       ((s/starts-with id "size.") "size")
       ((and (s/starts-with id "mem.") (s/ends-with id ".max_rss_kb")) "rss") ((s/starts-with id "mem.") "mem")
-      ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) (if (s/starts-with id "compile.") "compile_insns" "runtime_insns")) (t "wall")))
+      ((or (s/ends-with id ".insns") (s/ends-with id ".alien_insns")) (if (s/starts-with id "compile.") "compile_insns" "runtime_insns"))
+      ((s/ends-with id ".x100") "scale") (t "wall")))
   ;; True when a metric depends on the host profile rather than the host-independent sizes table.
   (def host-metric-p ((id str)) -> bool
     (or (s/ends-with id ".gz9") (not (member-str (metric-cat id) (list "size" "size_loc" "size_non_aln" "invariant" "info")))))
@@ -44,17 +45,17 @@
   (def max-tol ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 500) ((equal cat-name "runtime_insns") 300) ((equal cat-name "cycles") 800)
       ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300)
       ((equal cat-name "size_non_aln") 200) ((equal cat-name "size_loc") 1500) ((equal cat-name "size") 1000)
-      ((equal cat-name "mem") 1000) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 2500) ((equal cat-name "invariant") 0) (t 0)))
+      ((equal cat-name "mem") 1000) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 2500) ((equal cat-name "scale") 1250) ((equal cat-name "invariant") 0) (t 0)))
   ;; Default tolerance (basis points) when budgets.json omits a category.
   (def default-tol ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 500) ((equal cat-name "runtime_insns") 300) ((equal cat-name "cycles") 800)
       ((equal cat-name "branches") 500) ((equal cat-name "branch_misses") 1500) ((equal cat-name "cachegrind") 300)
       ((equal cat-name "size_non_aln") 200) ((equal cat-name "size_loc") 1000) ((equal cat-name "size") 500)
-      ((equal cat-name "mem") 500) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) ((equal cat-name "invariant") 0) (t 200)))
+      ((equal cat-name "mem") 500) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) ((equal cat-name "scale") 1250) ((equal cat-name "invariant") 0) (t 200)))
   ;; Default ratchet floor (basis points): a measurement must beat budget by more than this to tighten.
   (def default-floor ((cat-name str)) -> i64 (cond ((equal cat-name "compile_insns") 25) ((equal cat-name "runtime_insns") 25) ((equal cat-name "cachegrind") 25)
       ((equal cat-name "cycles") 100) ((equal cat-name "branches") 50) ((equal cat-name "branch_misses") 200)
       ((equal cat-name "size") 0) ((equal cat-name "size_loc") 0) ((equal cat-name "size_non_aln") 0)
-      ((equal cat-name "invariant") 0) ((equal cat-name "mem") 300) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) (t 100)))
+      ((equal cat-name "invariant") 0) ((equal cat-name "mem") 300) ((equal cat-name "rss") 1000) ((equal cat-name "wall") 1000) ((equal cat-name "scale") 1000) (t 100)))
   ;; Raw effective tolerance for cat-name from tolerance_bp map tm: when `size_loc` or `size_non_aln` is omitted and tm contains an explicit integer `size`, inherits `(min (max-tol cat-name) (get tm "size"))` so pre-split configs keep their exact existing limits; otherwise falls back to `default-tol`.
   (def tol-raw-of ((tm any) (cat-name str)) -> i64
     (cond ((and (mapp tm) (has tm cat-name) (fixnump (get tm cat-name))) (get tm cat-name))
@@ -405,8 +406,51 @@
   ;; Extracts #(value samples) from a baseline entry (supports #(val n) vectors or plain fixnums).
   (def- base-val-n ((base-m any) (id str)) -> (vec i64) (if (and (mapp base-m) (has base-m id)) (let ((e (get base-m id))) (cond
           ((and (vecp e) (fx>= (len e) 2) (fixnump (at e 0)) (fixnump (at e 1))) (vec (at e 0) (at e 1))) ((fixnump e) (vec e 3)) (t (vec -1 0)))) (vec -1 0)))
-  ;; Builds one report row #(id cat value budget limit verdict delta-bp samples) with two-gate evaluation.
-  (def make-row ((b any) (prof any) (id str) (samples (list i64)) (opts any)) -> (vec any) (let* ((c (metric-cat id)) (v (median samples)) (n (len samples))
+  ;; Budget of a scaling id runtime.<w>_scale_<n>.x100, derived from the enrolled T1 and T<n> medians, or -1. Every
+  ;; stored budget stays lower-is-better, so the diff, ratchet and pre-push rules need no second direction.
+  (def scale-budget ((prof any) (id str)) -> i64
+    (let ((p (string-find id "_scale_" 0)) (e (string-find id ".x100" 0)))
+      (if (or (fx< p 0) (fx< e p) (not (mapp prof))) -1
+        (let* ((b1 (get prof (cat (sub id 0 p) "_t1.median_us"))) (bn (get prof (cat (sub id 0 p) "_t" (sub id (fx+ p 7) e) ".median_us"))))
+          (if (and (fixnump b1) (fixnump bn) (fx> b1 0) (fx> bn 0)) (fx/ (fx* b1 100) bn) -1)))))
+  ;; Lowest ratio that the budget derived for scaling id allows, or -1 when prof has no budget for it.
+  (def scale-limit ((b any) (prof any) (id str)) -> i64
+    (let ((bud (scale-budget prof id))) (if (fx> bud 0) (mul-div bud (fx- 10000 (tol-of b "scale")) 10000) -1)))
+  ;; Row for a higher-is-better scaling ratio. The lower limit is the tighter of the budget minus tolerance and the
+  ;; calibrated floor. Falling below it fails on quiet cores with n >= 3 samples and warns otherwise. A host without
+  ;; multicore budgets passes on the floor alone.
+  (def- scale-row ((b any) (prof any) (id str) (v i64) (n i64) (floor i64) (quiet-ok bool)) -> (vec any)
+    (let* ((bud (scale-budget prof id)) (lim (max-i64 floor (scale-limit b prof id)))
+           (firm (and quiet-ok (fx>= n 3))) (d (delta-bp v (if (fx> bud 0) bud floor))))
+      (cond ((fx< v lim) (vec id "scale" v bud lim (if firm "FAIL" "WARN") d n)) ((fx<= lim 0) (vec id "scale" v -1 -1 "INFO" 0 n)) ((fx<= bud 0) (vec id "scale" v -1 lim "PASS" d n))
+        ((and firm (fx> v (limit-of bud (floor-of b "scale")))) (vec id "scale" v bud lim "IMPROVED" d n)) (t (vec id "scale" v bud lim "PASS" d n)))))
+  ;; True for the multicore suite, which runs without PMU counters on its own cores.
+  (def- mc-id-p ((id str)) -> bool (s/starts-with id "runtime.mc_"))
+  ;; True for a multicore T1 median. No PMU count backs it, so unlike other medians it gates even with perf on.
+  (def mc-t1-p ((id str)) -> bool (and (mc-id-p id) (s/ends-with id "_t1.median_us")))
+  ;; Scaling id whose budget the multicore T4 or T8 median id defines, or "" for any other id.
+  (def median-scale-id ((id str)) -> str
+    (let ((p (fx- (len id) 13)))
+      (if (and (mc-id-p id) (or (s/ends-with id "_t4.median_us") (s/ends-with id "_t8.median_us")))
+        (cat (sub id 0 p) "_scale_" (sub id (fx+ p 2) (fx+ p 3)) ".x100") "")))
+  ;; True when any key in ks is a multicore median, so the host profile is calibrated for the suite.
+  (def- mc-keys-p ((ks (list any))) -> bool (cond ((null ks) nil) ((mc-id-p (str (car ks))) t) (t (mc-keys-p (cdr ks)))))
+  ;; Quietness that applies to row r: multicore rows store their own in slot 8.
+  (def- row-quiet ((r (vec any)) (quiet-ok bool)) -> bool (if (fx> (len r) 8) (not (null (at r 8))) quiet-ok))
+  ;; Row for a multicore id. No PMU count backs these walls, so a slow T1 median fails on quiet cores even with perf on.
+  ;; A profile without any multicore budget reports medians as INFO, unless --ratchet is about to seed them.
+  (def- mc-row ((b any) (prof any) (id str) (samples (list i64)) (opts any)) -> (vec any)
+    (let* ((c (metric-cat id)) (v (median samples)) (n (len samples)) (o (if (mapp opts) opts (make-map)))
+           (q (not (null (get o (if (has o "mc-quiet-ok") "mc-quiet-ok" "quiet-ok"))))) (fm (get o "scale-floors"))
+           (r (cond ((and (equal c "scale") (fx> n 0)) (scale-row b prof id v n (if (and (mapp fm) (fixnump (get fm id))) (get fm id) -1) q))
+                    ((and (fx> n 0) (null (get o "seed-new")) (not (and (mapp prof) (mc-keys-p (map-keys prof))))) (vec id c v -1 -1 "INFO" 0 n))
+                    (t (base-row b prof id samples (put (put o "perf-ok" nil) "quiet-ok" q))))))
+      (vec (at r 0) (at r 1) (at r 2) (at r 3) (at r 4) (at r 5) (at r 6) (at r 7) q)))
+  ;; Builds one report row #(id cat value budget limit verdict delta-bp samples), plus the quietness of multicore rows.
+  (def make-row ((b any) (prof any) (id str) (samples (list i64)) (opts any)) -> (vec any)
+    (if (mc-id-p id) (mc-row b prof id samples opts) (base-row b prof id samples opts)))
+  ;; Row of a metric measured by the pooled phases, with two-gate evaluation.
+  (def- base-row ((b any) (prof any) (id str) (samples (list i64)) (opts any)) -> (vec any) (let* ((c (metric-cat id)) (v (median samples)) (n (len samples))
            (once-ids (if (and (mapp opts) (has opts "once-wall-ids")) (get opts "once-wall-ids") nil))
            (warn-ids (if (and (mapp opts) (has opts "warn-only-wall-ids")) (get opts "warn-only-wall-ids") nil))
            (no-rat-ids (if (and (mapp opts) (has opts "no-ratchet-ids")) (get opts "no-ratchet-ids") nil))
@@ -776,9 +820,10 @@
   ;; Adds an error for each skipped measurement under --strict-profile.
   (def- strict-skip-errs ((skips (list str)) (acc (list str))) -> (list str)
     (if (null skips) acc (strict-skip-errs (cdr skips) (cons (cat "--strict-profile: skipped " (car skips)) acc))))
-  ;; Adds an error for each unbudgeted non-INFO row (NEW or baseline-only FAIL/WARN with budget < 0).
+  ;; Adds an error for each unbudgeted non-INFO row (NEW or baseline-only FAIL/WARN with budget < 0). Scaling budgets are
+  ;; derived, so a missing one shows up as a NEW median instead.
   (def- strict-new-errs ((rows (list any)) (flag str) (acc (list str))) -> (list str) (cond ((null rows) acc)
-      ((or (equal (at (car rows) 5) "NEW") (and (not (equal (at (car rows) 1) "info")) (not (equal (at (car rows) 5) "INFO")) (fx< (at (car rows) 3) 0)))
+      ((or (equal (at (car rows) 5) "NEW") (and (not (equal (at (car rows) 1) "info")) (not (equal (at (car rows) 1) "scale")) (not (equal (at (car rows) 5) "INFO")) (fx< (at (car rows) 3) 0)))
        (strict-new-errs (cdr rows) flag (cons (cat flag ": no budget for " (at (car rows) 0)) acc))) (t (strict-new-errs (cdr rows) flag acc))))
   ;; ===========================================================================
   ;; Ratcheting and concurrent flock + SHA-256 CAS writer
@@ -786,39 +831,50 @@
   ;; Computes next budget under --ratchet: tightens beaten budgets or seeds missing ones; never loosens or stores < 0.
   (def ratchet-value ((old any) (value i64) (floor-bp i64)) -> i64 (cond ((fx< value 0) (if (fixnump old) old -1)) ((not (fixnump old)) value)
       ((fx< value (tighten-below old floor-bp)) value) (t old)))
-  ;; Applies --ratchet in memory to budgets b for host hid, skipping any ids in no-ratchet-ids (e.g. mem.stage2_self.max_rss_kb when reps disagree by > 5%); returns #(b-updated change-notes).
+  ;; Measured ratio of every scaling row, by id.
+  (def- scale-values ((rows (list any)) (acc any)) -> any
+    (cond ((null rows) acc) ((equal (at (car rows) 1) "scale") (scale-values (cdr rows) (put acc (at (car rows) 0) (at (car rows) 2)))) (t (scale-values (cdr rows) acc))))
+  ;; True when storing nv for the T4 or T8 median id would lift the derived scaling limit above the ratio scs measured in
+  ;; the same run. The ratio is a median of ratios and T1 may stay inside its ratchet floor, so the medians can imply more.
+  (def- breaks-scale-p ((b any) (prof any) (scs any) (id str) (nv any)) -> bool
+    (let ((sid (median-scale-id id)))
+      (and (fixnump nv) (not (equal sid "")) (has scs sid) (fx< (get scs sid) (scale-limit b (put prof id nv) sid)))))
+  ;; Applies --ratchet in memory to budgets b for host hid, skipping any ids in no-ratchet-ids (e.g. mem.stage2_self.max_rss_kb when reps disagree by > 5%); returns #(b-updated change-notes held-notes).
   (def ratchet-filtered ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool) (no-ratchet-ids (list str))) -> (vec any)
     (let* ((prof0 (profile-metrics b hid)) (r (ratchet-loop b rows (js/jget-map b "sizes" (make-map)) (if (mapp prof0) prof0 (make-map))
-                            reps quiet-ok no-ratchet-ids nil)) (b2 (put (put b "sizes" (at r 0)) "profiles"
-                    (list-to-vec (set-profile (vec-to-list (js/jget-vec b "profiles" (vec))) hid (at r 1) nil))))) (vec b2 (reverse (at r 2)))))
+                            reps quiet-ok no-ratchet-ids (scale-values rows (make-map)) nil nil)) (b2 (put (put b "sizes" (at r 0)) "profiles"
+                    (list-to-vec (set-profile (vec-to-list (js/jget-vec b "profiles" (vec))) hid (at r 1) nil))))) (vec b2 (reverse (at r 2)) (reverse (at r 3)))))
   ;; Backward-compatible wrapper of ratchet-filtered with empty no-ratchet-ids.
   (def ratchet ((b any) (hid str) (rows (list any)) (reps i64) (quiet-ok bool)) -> (vec any) (ratchet-filtered b hid rows reps quiet-ok nil))
-  ;; Row loop of ratchet: never budgets info/INFO rows, pins invariants to 0, needs n >= 3 samples on quiet cores to tighten noisy wall/cycles/branch_misses (and to seed wall), n >= 3 samples (independent of quiet-ok) to seed or tighten compiler rss, and skips any id in no-ratchet-ids (e.g. stage2_self RSS whose reps spread > 5%); deterministic runtime mem ratchets at n = 1.
-  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (quiet-ok bool) (no-ratchet-ids (list str)) (ch (list str))) -> (vec any)
-    (cond ((null rows) (vec sizes prof ch)) ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 5) "INFO"))
-       (ratchet-loop b (cdr rows) sizes prof reps quiet-ok no-ratchet-ids ch)) (t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (n (at r 7))
+  ;; Row loop of ratchet: never budgets info/INFO rows, pins invariants to 0, needs n >= 3 samples on quiet cores to tighten noisy wall/cycles/branch_misses (and to seed wall), n >= 3 samples (independent of quiet-ok) to seed or tighten compiler rss, and skips any id in no-ratchet-ids (e.g. stage2_self RSS whose reps spread > 5%); deterministic runtime mem ratchets at n = 1. Multicore rows use their own quietness. A multicore T4 or T8 budget that would fail the run's own ratio in scs is held back. T1 rows sort first, so prof already has the new T1 budget.
+  (def- ratchet-loop ((b any) (rows (list any)) (sizes any) (prof any) (reps i64) (quiet-ok bool) (no-ratchet-ids (list str)) (scs any) (ch (list str)) (held (list str))) -> (vec any)
+    (cond ((null rows) (vec sizes prof ch held)) ((or (equal (at (car rows) 1) "info") (equal (at (car rows) 1) "scale") (equal (at (car rows) 5) "INFO"))
+       (ratchet-loop b (cdr rows) sizes prof reps quiet-ok no-ratchet-ids scs ch held)) (t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (n (at r 7))
                 (cur (if (host-metric-p id) (get prof id) (get sizes id))) (old (if (fixnump cur) cur nil))
                 (noisy-c (or (equal c "cycles") (equal c "branch_misses"))) (skip (or (member-str id no-ratchet-ids) (and (mt-par-rss-p id) (fixnump old))
-                          (and (equal c "wall") (or (fx< n 3) (not quiet-ok))) (and (equal c "rss") (fx< n 3))
-                          (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok))))) (nv (cond ((equal c "invariant") 0)
+                          (and (equal c "wall") (or (fx< n 3) (not (row-quiet r quiet-ok)))) (and (equal c "rss") (fx< n 3))
+                          (and noisy-c (fixnump old) (or (fx< n 3) (not quiet-ok))))) (nv0 (cond ((equal c "invariant") 0)
                           ((or (fx< (at r 2) 0) (fx<= n 0) (equal (at r 5) "FAIL") skip) old) (t (ratchet-value old (at r 2) (row-floor b id c)))))
+                (hold (and (not (eq nv0 old)) (breaks-scale-p b prof scs id nv0))) (nv (if hold old nv0))
                 (note (cond ((not (fixnump nv)) "") ((not (fixnump old)) (cat "add " id " = " (str nv)))
                             ((fx< nv old) (cat "tighten " id ": " (str old) " -> " (str nv))) (t ""))))
            (ratchet-loop b (cdr rows) (if (or (host-metric-p id) (not (fixnump nv))) sizes (put sizes id nv))
-                         (if (and (host-metric-p id) (fixnump nv)) (put prof id nv) prof) reps quiet-ok no-ratchet-ids (if (equal note "") ch (cons note ch)))))))
+                         (if (and (host-metric-p id) (fixnump nv)) (put prof id nv) prof) reps quiet-ok no-ratchet-ids scs (if (equal note "") ch (cons note ch))
+                         (if hold (cons (cat "held " id " at " (if (fixnump old) (str old) "no budget") ": " (str nv0) " would fail the measured " (median-scale-id id)) held) held))))))
   ;; Replaces or appends the profile object for host hid.
   (def- set-profile ((ps (list any)) (hid str) (metrics any) (acc (list any))) -> (list any) (cond
       ((null ps) (reverse (cons (map "host" hid "metrics" metrics) acc))) ((equal (js/jget-str (car ps) "host" "") hid)
        (append (reverse acc) (cons (map "host" hid "metrics" metrics) (cdr ps)))) (t (set-profile (cdr ps) hid metrics (cons (car ps) acc)))))
   ;; Prints messages prefixed by pfx.
   (def- print-ratchet-notes ((ms (list str))) -> i64 !io (if (null ms) 0 (progn (print (cat "[RATCHET] " (car ms))) (print-ratchet-notes (cdr ms)))))
-  ;; Verifies every non-INFO row still passes Gate 2 (including quiet-core wall/cycles/branch_misses and warn-only wall/mt-par RSS classification) against freshly-loaded budgets b0 before CAS write.
+  ;; Verifies every non-INFO row still passes Gate 2 (including quiet-core wall/cycles/branch_misses and warn-only wall/mt-par RSS classification) against freshly-loaded budgets b0 before CAS write. Scaling rows are checked against the budget that b0's medians now imply.
   (def rows-still-pass-p ((b0 any) (prof any) (rows (list any)) (perf-ok bool) (quiet-ok bool) (warn-ids (list str))) -> bool
-    (if (null rows) t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (v (at r 2)) (verd (at r 5)) (n (at r 7)) (bud (budget-of b0 prof id)))
-        (if (or (equal c "info") (equal verd "INFO") (not (fixnump bud))) (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids)
-          (let* ((lim (row-limit b0 id bud (tol-of b0 c))) (ww (or (member-str id warn-ids) (mt-par-rss-p id)))
-                 (v2 (verdict-at c v bud lim (row-floor b0 id c) perf-ok quiet-ok ww n)))
-            (if (equal v2 "FAIL") nil (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids)))))))
+    (if (null rows) t (let* ((r (car rows)) (id (at r 0)) (c (at r 1)) (v (at r 2)) (verd (at r 5)) (n (at r 7)) (bud (budget-of b0 prof id)) (q (row-quiet r quiet-ok)))
+        (cond ((and (equal c "scale") q (fx>= n 3) (fx< v (scale-limit b0 prof id))) nil)
+          ((or (equal c "info") (equal verd "INFO") (not (fixnump bud))) (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids))
+          (t (let* ((lim (row-limit b0 id bud (tol-of b0 c))) (ww (or (member-str id warn-ids) (mt-par-rss-p id)))
+                 (v2 (verdict-at c v bud lim (row-floor b0 id c) (and perf-ok (not (mc-id-p id))) q ww n)))
+            (if (equal v2 "FAIL") nil (rows-still-pass-p b0 prof (cdr rows) perf-ok quiet-ok warn-ids))))))))
   ;; Resolves all five CAS swap executables once (flock, sh, sha256sum, cut, mv); returns #(flk shb sha cut mv) or nil.
   (def- resolve-cas-tools () -> any (!io !fs-ro !exec !try) (let ((flk (sh/which "flock")) (shb (sh/which "sh")) (sha (sh/which "sha256sum")) (cut (sh/which "cut"))
           (mvb (sh/which "mv"))) (if (and (stringp flk) (stringp shb) (stringp sha) (stringp cut) (stringp mvb)) (vec flk shb sha cut mvb) nil)))
@@ -844,9 +900,9 @@
         ((has b0 "error") (progn (print (cat "[RATCHET] ERROR: " (get b0 "error"))) 2))
         ((and regular (not (rows-still-pass-p b0 (profile-metrics b0 hid) rows perf-ok quiet-ok warn-ids)))
          (progn (print "[RATCHET] ERROR: concurrent budget tightening invalidated run verdict; aborting write") 2))
-        (t (let ((rr (ratchet-filtered b0 hid rows reps quiet-ok no-ratchet-ids))) (if (null (at rr 1)) (progn (print "[RATCHET] no budget changes") 0)
+        (t (let ((rr (ratchet-filtered b0 hid rows reps quiet-ok no-ratchet-ids))) (if (null (at rr 1)) (progn (print-ratchet-notes (at rr 2)) (print "[RATCHET] no budget changes") 0)
                (let ((rc (swap-budgets path (emit-budgets (at rr 0)) (if exists (s/bytes-to-hex (sha256 text)) "MISSING"))))
-                 (cond ((fx= rc 0) (progn (print-ratchet-notes (at rr 1)) (print (cat "[RATCHET] wrote " path)) 0))
+                 (cond ((fx= rc 0) (progn (print-ratchet-notes (at rr 1)) (print-ratchet-notes (at rr 2)) (print (cat "[RATCHET] wrote " path)) 0))
                    ((fx= rc 3) (ratchet-cas budgets-path hid reps rows known-size-ids known-host-ids perf-ok quiet-ok warn-ids no-ratchet-ids (fx- tries 1)))
                    (t (progn (print (cat "[RATCHET] ERROR: could not replace " path " (rc " (str rc) ")")) 2))))))))))
   ;; Atomically replaces path under a directory flock only when its SHA-256 matches expect, passing all five sh/which-resolved tool paths explicitly so the shim never depends on PATH.

@@ -1,0 +1,166 @@
+;;; tools/scripts/perf_guard/multicore.aln -- Multicore scaling suite for Perf-Guard --full.
+;;;
+;;; Runs bench/multicore/run_multicore_bench.aln --mode perf-guard alone on up to 12 pinned cores, absorbs its
+;;; T1/T4/T8 medians and scaling ratios, and measures a failing workload again before the guard reports it.
+(module perf_guard.multicore
+  (export select expected-ids exempt-ids parse-output scale-floors absorb measure confirm with-results)
+  (import str :as s)
+  (import sjson :as js)
+  (import perf_guard.catalog :as pgc)
+  (import perf_guard.measure :as pgm)
+  ;; Metric ids of the catalog stems in xs.
+  (def- median-ids ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (median-ids (cdr xs) (cons (cat "runtime." (car xs) ".median_us") acc))))
+  ;; Scaling id of workload name at width w. The pre-push gate stores only the medians that define its budget.
+  (def- scale-id ((name str) (w str)) -> str (cat "runtime.mc_" name "_scale_" w ".x100"))
+  ;; Loop of select.
+  (def- keep-rows ((rs (list (vec str))) (only str) (acc (list (vec str)))) -> (list (vec str))
+    (cond ((null rs) (reverse acc)) ((pgc/mc-row-on-p (car rs) only) (keep-rows (cdr rs) only (cons (car rs) acc)))
+          (t (keep-rows (cdr rs) only acc))))
+  ;; Multicore rows for a selection mode. --quick never runs them.
+  (def select ((mode str) (only str)) -> (list (vec str))
+    (if (pgc/tier-on-p "full" mode) (keep-rows (pgc/runtime-catalog-multicore) only nil) nil))
+  ;; Ids that rows rs produce when n cores are usable: T8 needs eight and T4 needs four.
+  (def- row-ids ((rs (list (vec str))) (n i64) (acc (list str))) -> (list str)
+    (if (or (null rs) (fx< n 4)) acc
+      (let* ((r (car rs)) (nm (at r 0)) (a4 (append (median-ids (list (at r 1) (at r 2)) nil) (cons (scale-id nm "4") acc))))
+        (row-ids (cdr rs) n (if (fx< n 8) a4 (append (median-ids (list (at r 3)) nil) (cons (scale-id nm "8") a4)))))))
+  ;; Scaling ids that must come with a floors.json ratchet on n cores: T4 from four cores and T8 from twelve.
+  (def- floor-ids ((rs (list (vec str))) (n i64) (acc (list str))) -> (list str)
+    (if (or (null rs) (fx< n 4)) acc
+      (let ((a4 (cons (scale-id (at (car rs) 0) "4") acc)))
+        (floor-ids (cdr rs) n (if (fx< n 12) a4 (cons (scale-id (at (car rs) 0) "8") a4))))))
+  ;; Usable cores for the suite, or 0 when pinning is unavailable.
+  (def- cores ((cfg any)) -> i64
+    (if (and (stringp (get cfg "taskset-bin")) (pairp (get cfg "mc-cpus"))) (len (get cfg "mc-cpus")) 0))
+  ;; Ids the selected rows must produce on this host (coverage gate).
+  (def expected-ids ((cfg any)) -> (list str) (row-ids (get cfg "mc") (cores cfg) nil))
+  ;; Ids that this host cannot measure, exempt from the unmeasured-budget check.
+  (def exempt-ids ((cfg any)) -> (list str) (drop-members (row-ids (pgc/runtime-catalog-multicore) 8 nil) (expected-ids cfg) nil))
+  ;; Elements of xs that are not in ys.
+  (def- drop-members ((xs (list str)) (ys (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) acc) ((pgc/member-str (car xs) ys) (drop-members (cdr xs) ys acc))
+          (t (drop-members (cdr xs) ys (cons (car xs) acc)))))
+  ;; Parses positive decimal tokens, or returns nil when any token is malformed.
+  (def- ints ((ws (list str)) (acc (list i64))) -> (list i64)
+    (if (null ws) (reverse acc)
+      (let ((a (pgm/scan-digits (car ws) 0 0 0)))
+        (if (and (fx> (at a 0) 0) (fx= (at a 1) (len (car ws)))) (ints (cdr ws) (cons (at a 0) acc)) nil))))
+  ;; Adds the samples vs of metric id to map sm in run order.
+  (def- add-all ((sm any) (id str) (vs (list i64))) -> any
+    (if (null vs) sm (add-all (pgm/add-sample sm id (car vs)) id (cdr vs))))
+  ;; Problem with a line that reports id with values vs, or an empty string. Each wanted id may appear once.
+  (def- line-err ((ln str) (id str) (vs (list i64)) (n i64) (seen any) (want (list str))) -> str
+    (cond ((not (fx= (len vs) n)) (cat "malformed line: " ln)) ((has seen id) (cat "duplicate line: " ln))
+          ((not (pgc/member-str id want)) (cat "unexpected line: " ln)) (t "")))
+  ;; Loop of parse-output. Stops at the first bad line.
+  (def- parse-lines ((ls (list str)) (reps i64) (ids (list str)) (fids (list str)) (r (vec any))) -> (vec any)
+    (if (or (null ls) (not (equal (at r 3) ""))) r
+      (let* ((ln (car ls)) (ws (s/split-ws ln)))
+        (cond ((s/starts-with ln "runtime.mc_")
+               (let* ((vs (ints (cdr ws) nil)) (e (line-err ln (car ws) vs reps (at r 0) ids)))
+                 (parse-lines (cdr ls) reps ids fids (if (equal e "") (put r 0 (add-all (at r 0) (car ws) vs)) (put r 3 e)))))
+              ((s/starts-with ln "FLOOR runtime.mc_")
+               (let* ((id (car (cdr ws))) (vs (ints (cdr (cdr ws)) nil)) (e (line-err ln id vs 1 (at r 1) fids)))
+                 (parse-lines (cdr ls) reps ids fids (if (equal e "") (put r 1 (put (at r 1) id (car vs))) (put r 3 e)))))
+              ((s/starts-with ln "SKIP ") (parse-lines (cdr ls) reps ids fids (put r 2 (cons (sub ln 5 (len ln)) (at r 2)))))
+              (t (parse-lines (cdr ls) reps ids fids r))))))
+  ;; First id in ids without an entry in m, or an empty string.
+  (def- first-missing ((ids (list str)) (m any)) -> str
+    (cond ((null ids) "") ((has m (car ids)) (first-missing (cdr ids) m)) (t (car ids))))
+  ;; Problem with the summary lines in ls, or an empty string. Exactly one line may carry verify=, and it must equal want,
+  ;; so a summary for other repetitions or cores never vouches for this run.
+  (def- summary-err ((ls (list str)) (want str) (seen bool)) -> str
+    (cond ((null ls) (if seen "" "missing verify=OK")) ((not (s/contains (car ls) "verify=")) (summary-err (cdr ls) want seen))
+          ((not (equal (car ls) want)) (cat "unexpected summary: " (car ls) " (expected " want ")"))
+          (seen (cat "duplicate line: " want)) (t (summary-err (cdr ls) want t))))
+  ;; Parses the output for rows rs on n cores into #(samples floors skips err). Every id and mandatory floor must appear
+  ;; exactly once, with one sample per repetition, and the summary must name the same repetitions and cores.
+  (def parse-output ((out str) (reps i64) (rs (list (vec str))) (n i64)) -> (vec any)
+    (let* ((ids (row-ids rs n nil)) (fids (floor-ids rs n nil))
+           (r (parse-lines (s/split-lines out) reps ids fids (vec (make-map) (make-map) nil "")))
+           (es (summary-err (s/split-lines out) (cat "RESULT multicore reps=" (str reps) " cores=" (str n) " verify=OK") nil))
+           (mi (first-missing ids (at r 0))) (mf (first-missing fids (at r 1))))
+      (cond ((not (equal (at r 3) "")) r) ((not (equal es "")) (put r 3 es))
+            ((not (equal mi "")) (put r 3 (cat "missing metric: " mi))) ((not (equal mf "")) (put r 3 (cat "missing FLOOR: " mf))) (t r))))
+  ;; Ratchet key of policy entry e times 100, rounded as the runner prints its FLOOR lines, or -1 when it is not a
+  ;; decimal that the runner accepts.
+  (def- ratchet-x100 ((e any) (key str)) -> i64
+    (let ((x (if (mapp e) (get e key) nil)))
+      (if (and (f64p x) (f64> x 0.0) (f64< x 1000000.0)) (int (f64+ (f64* x 100.0) 0.5)) -1)))
+  ;; Ratchets in floors.json text by scaling id, or a map with "error". --score-tradeoff reads the protected policy with
+  ;; this, so a head report cannot choose its own floor. A repeated key, a malformed ratchet or a missing catalog
+  ;; workload is an error.
+  (def scale-floors ((text str)) -> any
+    (let ((d (js/decode text)))
+      (if (not (and (eq (car d) 'ok) (mapp (cdr d)) (fx> (map-len (cdr d)) 0))) (map "error" "invalid floors.json")
+        (let* ((m (map-fold (lambda ((acc any) (name str) (e any)) -> any
+                              (let ((r4 (ratchet-x100 e "ratchet_floor_4")) (r8 (ratchet-x100 e "ratchet_floor_8")))
+                                (cond ((has acc "error") acc) ((or (fx< r4 0) (fx< r8 0)) (map "error" (cat "invalid floors.json policy: " name)))
+                                      (t (put (put acc (scale-id name "4") r4) (scale-id name "8") r8)))))
+                            (make-map) (cdr d)))
+               (mi (if (has m "error") "" (first-missing (floor-ids (pgc/runtime-catalog-multicore) 12 nil) m))))
+          (if (equal mi "") m (map "error" (cat "floors.json has no policy for " mi)))))))
+  ;; Merges every sample of map a into map b.
+  (def- merge-samples ((ks (list str)) (a any) (b any)) -> any
+    (if (null ks) b (merge-samples (cdr ks) a (add-all b (car ks) (reverse (get a (car ks)))))))
+  ;; Copies every entry of map a into map b.
+  (def- merge-floors ((ks (list str)) (a any) (b any)) -> any
+    (if (null ks) b (merge-floors (cdr ks) a (put b (car ks) (get a (car ks))))))
+  ;; Adds the messages in xs that ys does not have yet.
+  (def- add-new ((xs (list str)) (ys (list str))) -> (list str)
+    (cond ((null xs) ys) ((pgc/member-str (car xs) ys) (add-new (cdr xs) ys)) (t (add-new (cdr xs) (cons (car xs) ys)))))
+  ;; Merges parsed output p into st. A confirming run covers only some rows, so earlier floors must survive.
+  (def absorb ((st any) (p (vec any))) -> any
+    (if (not (equal (at p 3) "")) (pgm/add-err st (cat "multicore suite: " (at p 3)))
+      (put (put (put st "samples" (merge-samples (map-keys (at p 0)) (at p 0) (get st "samples")))
+                "mc-floors" (merge-floors (map-keys (at p 1)) (at p 1) (if (mapp (get st "mc-floors")) (get st "mc-floors") (make-map))))
+           "skips" (add-new (at p 2) (get st "skips")))))
+  ;; Joins CPU ids or workload names with commas.
+  (def- commas ((xs (list any)) (acc str)) -> str
+    (if (null xs) acc (commas (cdr xs) (cat acc (if (equal acc "") "" ",") (str (car xs))))))
+  ;; Runs the suite once for rows rs and absorbs it into st. A nonzero exit, such as a checksum mismatch, is an error.
+  (def- run-suite ((cfg any) (st any) (rs (list any)) (reps i64)) -> any (!io !fs-ro !exec !try)
+    (let* ((cpus (commas (get cfg "mc-cpus") "")) (root (get cfg "root"))
+           (argv (list (cat root "/build/alien-run") "--lib-dir" "lib" "bench/multicore/run_multicore_bench.aln" "--mode" "perf-guard"
+                       "--cpus" cpus "--only" (commas (pgc/compile-ids rs) "") "--reps" (str reps) "--dir" (cat (get cfg "work") "/multicore")))
+           (mk (vec 1 "m:mkdir" (list "mkdir" "-p" (cat (get cfg "work") "/multicore")) nil root nil nil "" "" ""))
+           (_d (pgm/run-solo-task cfg mk)) (r (pgm/run-solo-task cfg (vec 1 "m:multicore" argv nil root nil cpus "" "" ""))))
+      (if (not (fx= (at r 1) 0))
+        (pgm/add-err st (cat "multicore suite failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3)))))
+        (absorb st (parse-output (at r 2) reps rs (cores cfg))))))
+  ;; True when the multicore cores are free. Load elsewhere on the host does not count.
+  (def- quiet-p ((cfg any)) -> bool (!io !fs-ro !exec !try) (pgm/settled-quiet-p (get cfg "mc-cpus") 5))
+  ;; Marks the multicore cores busy, so that failing rows only warn.
+  (def- busy ((st any) (when str)) -> any
+    (put (put st "mc-quiet" nil) "notes" (cons (cat "multicore: its cores were busy " when ", so slow rows only warn") (get st "notes"))))
+  ;; Copies floors and quietness from st to cfg for evaluation.
+  (def with-results ((cfg any) (st any)) -> any
+    (put (put cfg "scale-floors" (get st "mc-floors")) "mc-quiet" (get st "mc-quiet")))
+  ;; Measures the selected rows alone on the pinned cores, after all pooled work has finished. These
+  ;; cores and their SMT siblings alone decide whether a slow row fails or only warns.
+  (def measure ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
+    (cond ((null (get cfg "mc")) st)
+          ((fx< (cores cfg) 4)
+           (put st "skips" (cons "runtime.mc_*: needs taskset and at least 4 physical cores" (get st "skips"))))
+          (t (run-suite cfg (if (quiet-p cfg) (put st "mc-quiet" t) (busy st "before the suite"))
+                        (get cfg "mc") (get cfg "reps")))))
+  ;; True when a report row for the workload named nm failed.
+  (def- failed-p ((nm str) (rows (list any))) -> bool
+    (cond ((null rows) nil)
+          ((and (equal (at (car rows) 5) "FAIL") (or (s/starts-with (at (car rows) 0) (cat "runtime.mc_" nm "_t"))
+                                                     (s/starts-with (at (car rows) 0) (cat "runtime.mc_" nm "_scale_")))) t)
+          (t (failed-p nm (cdr rows)))))
+  ;; Selected rows with at least one failing metric.
+  (def- failed-rows ((rs (list any)) (rows (list any)) (acc (list any))) -> (list any)
+    (if (null rs) (reverse acc) (failed-rows (cdr rs) rows (if (failed-p (at (car rs) 0) rows) (cons (car rs) acc) acc))))
+  ;; Adds six repetitions to each failing workload. Some data workloads have a slow mode in about one launch
+  ;; in four, so only a median that still fails over all nine samples is a regression. Load that arrives before or during
+  ;; the extra runs turns the failure into a warning.
+  (def confirm ((cfg any) (st any) (rows (list any))) -> any (!io !fs-ro !exec !try)
+    (let ((bad (failed-rows (get cfg "mc") rows nil)))
+      (cond ((or (null bad) (pairp (get st "errors"))) st)
+            ((not (quiet-p cfg)) (busy st "before a failure was confirmed"))
+            (t (let* ((note (cat "multicore: measured " (commas (pgc/compile-ids bad) "") " 6 more times to confirm a failure"))
+                      (st1 (run-suite cfg (put st "notes" (cons note (get st "notes"))) bad 6)))
+                 (if (quiet-p cfg) st1 (busy st1 "after a failure was confirmed"))))))))

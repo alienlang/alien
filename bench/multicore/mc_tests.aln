@@ -111,6 +111,22 @@
       (if (not (write-file file ";; edited\n")) (error "cannot edit source fixture") nil)
       (expect cmd nil 1 "-- src lib tools Makefile exit=1")))
 
+  ;; Bad Perf-Guard requests stop before a build. A small host clamps the mask instead of failing.
+  (def- guard ((cmd (list str))) -> bool !exec
+    (let ((mode (append cmd (list "--mode" "perf-guard"))))
+      (expect cmd (list "--mode" "full") 1 "--mode must be perf-guard")
+      (expect mode nil 1 "--mode perf-guard needs --dir")
+      (expect mode (list "--dir" "--reps") 1 "missing option value: --dir")
+      (expect mode (list "--dir" "x" "--check-floors") 1 "unknown option: --check-floors")
+      (expect mode (list "--dir" "x" "--reps" "10") 1 "--reps must be 1..9")
+      (expect mode (list "--dir" "x" "--only" "par_pfold,par_x") 1 "unknown workload: \"par_x\"")
+      (expect mode (list "--dir" "x" "--only" ",not_a_workload") 1 "unknown workload: \"\"")
+      (expect mode (list "--dir" "x" "--only" "par_pfold,") 1 "unknown workload: \"\"")
+      (expect mode (list "--dir" "x" "--only" ",") 1 "unknown workload: \"\"")
+      (if (and (host/same (host/mask (list 2 3 4 5 6 7 8 9) 8) "2,3,4,5,6,7,8,9")
+               (host/same (host/mask (list 2 3 4 5 6 7 8 9) 1) "2,3,4,5,6")) t
+        (error "bad clamped mask"))))
+
   ;; Exercise argument, policy and priority failures without starting the timed suite.
   (def run ((dir str)) -> i64 (!fs-ro !fs !exec !io !try)
     (let* ((exe (sys-readlink "/proc/self/exe")) (file "bench/multicore/floors.json")
@@ -126,6 +142,7 @@
       (expect cmd (list "--cpus" "--check-floors") 1 "missing option value: --cpus")
       (expect cmd (list "--rounds" "-7") 1 "missing option value: --rounds")
       (oversized cmd)
+      (guard cmd)
       (participation)
       (provenance cmd dir)
       (reject cmd path (cat "{\"unknown\":{}," (sub raw 1 (len raw))) "invalid floors.json")
@@ -140,5 +157,5 @@
       (expect cmd (list "--self-test" "checksum" "--check-floors") 1 "checksum mismatch")
       (expect cmd (list "--self-test" "clean" "--check-floors") 0 "target_met")
       (expect cmd (list "--self-test" "noise") 0 "FAIL med/min")
-      (print "PASS: CLI, CPU bounds, witness, provenance, policy keys and floor exit codes")
+      (print "PASS: CLI, Perf-Guard mode, CPU bounds, witness, provenance, policy keys and floor exit codes")
       0)))

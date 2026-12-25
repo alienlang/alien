@@ -6,7 +6,7 @@
 ;;; and leaf C-ABI absorption. Imports only standard libraries (sh, str) to avoid circular dependencies.
 (module perf_guard.measure
   (export perf-ok-p valgrind-ok-p host-id host-id-from host-id-from-darwin host-target host-target-from mem-available-kb combine-mem-headroom-kb cg-avail-from-pair cg-find-root-mount cg-walk-kb cg-lines-avail-kb cgroup-avail-from-text resolve-explicit-cpus
-          quiet-cpus select-quiet-cpus pick-cpus all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
+          quiet-cpus select-quiet-cpus settled-quiet-p pick-cpus fill-cores all-phys-cpus parse-cpu-list cpu-syntax-p one-per-core
           parse-perf-v3 parse-perf parse-cachegrind perf-events-str perf-sample-ok-p insns-stable-p rss-spread-within-p parse-rss-kb parse-rss-kb-for
           run-dynamic-pool run-solo-task can-backfill-builds-p band-cost split-rep-compiles
           solo-rss-compile-ids split-solo-rss-compiles solo-rss-rep-limit compile-out-path baseline-pc-lib-os-compat-p run-and-absorb-solo-rss
@@ -408,6 +408,14 @@
   ;; Measures 1-second busyness on an explicit CPU list and returns t iff all selected cores and siblings are quiet.
   (def- selected-quiet-p ((sel (list i64))) -> bool (!io !fs-ro !exec !try) (if (null sel) nil
       (let* ((a (read-cpu-ticks)) (_s (sh/exec-cmd (list "sleep" "1") "")) (b (read-cpu-ticks)) (bm (busy-map a b (make-map)))) (explicit-quiet-loop sel bm))))
+  ;; True when one of up to tries 1-second windows is quiet on sel and its siblings. A brief burst from a system daemon
+  ;; ends before the last window, but sustained load does not.
+  (def settled-quiet-p ((sel (list i64)) (tries i64)) -> bool (!io !fs-ro !exec !try)
+    (cond ((or (null sel) (fx<= tries 0)) nil) ((selected-quiet-p sel) t) (t (settled-quiet-p sel (fx- tries 1)))))
+  ;; First n distinct physical cores of picked and then phys. The multicore suite needs every core of a small host, so
+  ;; phys supplies the core of CPU 0, which quiet-cpus leaves out.
+  (def fill-cores ((picked (list i64)) (phys (list i64)) (n i64)) -> (list i64) (!fs-ro !try)
+    (take-n (one-per-core (append picked phys) nil nil) n nil))
   ;; Resolves CPU pinning list as #(cpus quiet-bool); filters explicit --cpus to allowed online physical cores and measures their actual quietness (never assuming explicit --cpus are idle, and allowing explicit CPU 0).
   (def pick-cpus ((cpus-opt any) (max-n i64)) -> (vec any) (!io !fs-ro !exec !try) (let* ((cap (clamp-max-cpus max-n))
            (cs (cond ((stringp cpus-opt) (s/trim cpus-opt)) ((and (mapp cpus-opt) (stringp (get cpus-opt "cpus"))) (s/trim (get cpus-opt "cpus"))) (t ""))))
