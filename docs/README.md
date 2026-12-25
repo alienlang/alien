@@ -113,7 +113,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-22-docs),
-    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-29-docs),
+    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-30-docs),
     [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs),
     [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
     [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-8-docs),
