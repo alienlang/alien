@@ -111,11 +111,6 @@
          u)
         (t "#blocked-url"))))
 
-  ;; Compile-time 8-byte little-endian splat of octet b into an unsigned 64-bit integer literal.
-  (defmacro esc-u64-splat (b)
-    (let ((go (lambda (me k acc) (if (= k 0) acc (me me (- k 1) (+ (* acc 256) b))))))
-      (go go 8 0)))
-
   ;; Nonzero iff some byte of the 7-byte word v is zero; its lowest set bit is bit 7 of the lowest zero byte.
   (defmacro swar-zero (v)
     `(let ((v# ,v))
@@ -148,13 +143,13 @@
   ;; (0x01, 0x02, 0x07, 0x1E, 0x20, 0x7F) is a 1-instruction AArch64 logical immediate (zero movk chains) while reusing
   ;; 0x01 and 0x02 on x86-64 (6 constants instead of 7).
   (defmacro html-special-mask64 (w)
-    `(let* ((w20# (u64-xor ,w (u64 (esc-u64-splat 32))))
-            (m01# (u64 (esc-u64-splat 1)))
-            (m02# (u64 (esc-u64-splat 2)))
-            (m7f# (u64 (esc-u64-splat 127)))
+    `(let* ((w20# (u64-xor ,w 2314885530818453536))
+            (m01# 72340172838076673)
+            (m02# 144680345676153346)
+            (m7f# 9187201950435737471)
             (t1# (u64-xor w20# m02#))
-            (t2# (u64-xor (u64-or w20# m01#) (u64 (esc-u64-splat 7))))
-            (t3# (u64-xor (u64-or w20# m02#) (u64 (esc-u64-splat 30))))
+            (t2# (u64-xor (u64-or w20# m01#) 506381209866536711))
+            (t3# (u64-xor (u64-or w20# m02#) 2170205185142300190))
             (y1# (u64-or (u64+ (u64-and t1# m7f#) m7f#) t1#))
             (y2# (u64-or (u64+ (u64-and t2# m7f#) m7f#) t2#))
             (y3# (u64-or (u64+ (u64-and t3# m7f#) m7f#) t3#))
@@ -187,13 +182,13 @@
   (def- html-special-mask64-short ((s str) (n i64)) -> i64
     (if (fx< (len s) 0) (html-special-mask64-short s n)
       (html-special-mask64
-        (u64 (cond
-               ((fx= n 1) (byte s 0))
-               ((fx< n 4) (if (fx= n 2) (bytes-u16-at s 0) (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16))))
-               ((fx= n 4) (bytes-u32-at s 0))
-               ((fx= n 5) (fxor (bytes-u32-at s 0) (fxshl (byte s 4) 32)))
-               ((fx= n 6) (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)))
-               (t (bytes-u56-at s 0)))))))
+        (cond
+          ((fx= n 1) (byte s 0))
+          ((fx< n 4) (if (fx= n 2) (bytes-u16-at s 0) (fxor (bytes-u16-at s 0) (fxshl (byte s 2) 16))))
+          ((fx= n 4) (bytes-u32-at s 0))
+          ((fx= n 5) (fxor (bytes-u32-at s 0) (fxshl (byte s 4) 32)))
+          ((fx= n 6) (fxor (bytes-u32-at s 0) (fxshl (bytes-u16-at s 4) 32)))
+          (t (bytes-u56-at s 0))))))
 
   ;; SWAR HTML text escaper for short spans (a 1..7 byte string is one zero-extended window): walks s in 8-byte
   ;; unboxed u64 windows (the last one overlapping, with already scanned bytes masked off), escapes every special byte
@@ -450,14 +445,14 @@
   ;; Single-pass 8-byte u64 SWAR check that u[i..n) is printable ASCII with zero bad URL bytes and zero HTML specials.
   ;; Uses an overlapping 8-byte tail when n >= 8; callers fall back to exact bad-byte + escape checks on any nil.
   (def- url-clean-swar-p ((u str) (i i64) (n i64)) -> bool
-    (let ((hi (u64 (esc-u64-splat 128))) (lo40 (u64 (esc-u64-splat 40))) (one (u64 (esc-u64-splat 1)))
-          (m9d (u64 (esc-u64-splat 157))) (m1c (u64 (esc-u64-splat 28))))
+    (let ((hi 9259542123273814144) (lo40 2893606913523066920) (one 72340172838076673)
+          (m9d 11357407135578037661) (m1c 2025524839466146844))
       (cond
         ((fx<= (fx+ i 8) n)
-         (and (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) hi) (u64 0))
+         (and (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u i) lo40 one m9d m1c) hi) 0)
               (url-clean-swar-p u (fx+ i 8) n)))
         ((fx>= i n) t)
-        ((fx>= n 8) (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi) (u64 0)))
+        ((fx>= n 8) (u64= (u64-and (url-clean-u64-bad-k (bytes-u64-at u (fx- n 8)) lo40 one m9d m1c) hi) 0))
         (t nil))))
 
   ;; First-byte dispatched allowlist check returning the known-clean prefix length (>= 0) or -1 if blocked.
@@ -487,9 +482,9 @@
         ((or (fx= b0 35) (fx= b0 63)) 1)
         (t -1))))
 
-  ;; Append "#blocked-url" (12 bytes) via two inline word stores.
+  ;; Append "#blocked-url" (12 bytes) via three shadow-safe inline u32 stores (zero bare u64!).
   (def- push-blocked-url! ((sb !strbuf)) -> !strbuf
-    (strbuf-push-u32! (strbuf-push-u64! sb (u64 7234306451255878179)) 1819440429))
+    (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! sb 1869373987) 1684368227) 1819440429))
 
   ;; Single-pass validated URL emitter into !strbuf (output equals html-safe-url + attr escaping).
   (def strbuf-push-safe-url! ((sb !strbuf) (u str)) -> !strbuf
@@ -498,7 +493,7 @@
         (push-blocked-url! sb)
         (let ((b0 (byte u 0)))
           (cond
-            ((and (fx>= n 8) (u64= (bytes-u64-at u 0) (u64 3400000511170344040)))
+            ((and (fx>= n 8) (fx= (bytes-u32-at u 0) 1886680168) (fx= (bytes-u32-at u 4) 791624307))
              (cond
                ((url-clean-swar-p u 8 n) (strbuf-push-str! sb u))
                ((url-has-bad-fast-p u n) (push-blocked-url! sb))
@@ -994,7 +989,7 @@
   ;; so no caller can forge unescaped HTML or bypass URL allowlist checks; seal carries an effect claim so untyped
   ;; `any` values cannot flow into IdTablePlan even in default non-strict mode).
   ;; flags: bit0=head-ok, bit1=rows-ok, bit2=pri-unavailable (overflow or primary row > head-room).
-  ;; tpl4/tpl3 + tpl-meta pack L1d-hot (<= 4 KiB) k-row 4d/3d templates: lalt4(0..11)|lpri4(12..23)|k(24..28)|o1(29..40)|o2(41..52).
+  ;; tpl4/tpl3 + tpl-meta pack full 100-row 4d/3d page templates (<= 32 KiB each): lalt4(0..11)|lpri4(12..23)|k(24..28)|o1(29..40)|o2(41..52).
   (struct IdTablePlanRaw (flags i64) (max-bytes i64) (alt-stride i64) (alt-mask i64) (head-pre str) (mid1 str)
     (mid2-base str) (mid2-pri str) (mid2-alt-mid str) (mid2-alt-last str) (upfx (? str)) (alt-esc str) (tail-mid str)
     (tail-last str) (row-max-pri i64) (row-max-alt i64) (est-row i64) (tpl4 (? u8-vec)) (tpl3 (? u8-vec)) (tpl-meta i64)
@@ -1004,33 +999,43 @@
   (def- fill-tpl-rep! ((dst !u8-vec) (off i64) (rs str) (rlen i64) (k i64)) -> !u8-vec
     (if (fx<= k 0) dst (fill-tpl-rep! (u8-vec-copy-str dst off rs) (fx+ off rlen) rs rlen (fx- k 1))))
 
-  ;; Pre-compile L1d-resident (<= 4096 B) k-row 4-digit and 3-digit chunk u8-vec templates once at plan-compile time.
-  (def- build-tpl4 ((alt-stride i64) (upfx (? str)) (pri-bad bool)
+  ;; Build one full 100-row template u8-vec (16 B front pad + head + 100 rows + footer + 8 B tail pad, <= 32 KiB)
+  ;; so render-plan-u8-blk! copies the entire page in ONE u8-vec-copy triggering dead-zero-fill elision.
+  (def- build-tpl-100 ((hp str) (tph str) (c u8-vec) (lchk i64) (lalt i64) (lpri i64) (k i64)) -> (? u8-vec)
+    (let* ((full (fx/ 100 k)) (rem (fx- 100 (fx* full k)))
+           (tb (if (fx= rem 0) 0 (fx- (if (fx= lalt 0) (fx* rem lpri) (fx+ lalt (fx* (fx- rem 1) lpri))) 8)))
+           (rb (if (fx= rem 0) (fx- (fx* full lchk) 8) (fx+ (fx* full lchk) tb)))
+           (h0 (fx+ 16 (fx+ (len hp) (fx+ (len tph) 43)))) (tot (fx+ h0 (fx+ rb 38))))
+      (if (fx> tot 32768) nil
+        (let* ((hd (cat hp tph "</title></head><body><table><tbody><tr><td>"))
+               ((v0 !u8-vec) (u8-vec-copy-str (u8-vec-make tot 0) 16 hd))
+               ((v1 !u8-vec) (if (fx> full 0) (u8-vec-blit-2d v0 h0 lchk c 0 0 lchk full) v0))
+               ((v2 !u8-vec) (if (fx> tb 0) (u8-vec-copy v1 (fx+ h0 (fx* full lchk)) c 0 tb) v1)))
+          (u8-vec-copy-str v2 (fx+ h0 rb) "</tbody></table></body></html>")))))
+
+  ;; Build one k-row chunk u8-vec (alt row 0 when lalt > 0, followed by primary rows) for build-tpl4.
+  (def- build-chunk ((z str) (mid1 str) (mid2-pri str) (mid2-am str) (tail-mid str) (lchk i64) (lalt i64) (lpri i64) (k i64)) -> u8-vec
+    (let ((pri (cat z mid1 z mid2-pri z tail-mid)))
+      (if (fx= lalt 0) (fill-tpl-rep! (u8-vec-make lchk 0) 0 pri lpri k)
+        (fill-tpl-rep! (u8-vec-copy-str (u8-vec-make lchk 0) 0 (cat z mid1 z mid2-am)) lalt pri lpri (fx- k 1)))))
+
+  ;; Pre-compile full 100-row 4-digit and 3-digit page templates once at plan-compile time (<= 32 KiB each).
+  (def- build-tpl4 ((hp str) (alt-stride i64) (upfx (? str)) (pri-bad bool)
                     (mid1 str) (mid2-pri str) (mid2-am str) (tail-mid str)) -> (values (? u8-vec) (? u8-vec) i64)
-    (let* ((m1l (len mid1)) (m2pl (len mid2-pri)) (m2al (len mid2-am)) (tml (len tail-mid))
-           (lalt (if (fx<= alt-stride 0) 0 (fx+ 8 (fx+ m1l m2al))))
-           (lpri (fx+ 12 (fx+ m1l (fx+ m2pl tml))))
-           (o1 (fx+ 4 m1l)) (o2 (fx+ o1 (fx+ 4 m2pl)))
-           (ok (and (not (null upfx)) (not pri-bad) (fx<= alt-stride 16) (not (fx= alt-stride 1))
-                    (fx< lalt 4096) (fx< lpri 4096) (fx< o2 4096))))
-      (if (not ok) (values nil nil 0)
-        (let* ((k (if (fx<= alt-stride 0)
-                    (let ((q (fx/ 2048 lpri))) (cond ((fx> q 8) 8) ((fx< q 1) 1) (t q)))
-                    alt-stride))
+    (let* ((m1l (len mid1)) (m2pl (len mid2-pri)) (lalt (if (fx<= alt-stride 0) 0 (fx+ 8 (fx+ m1l (len mid2-am)))))
+           (lpri (fx+ 12 (fx+ m1l (fx+ m2pl (len tail-mid))))) (o1 (fx+ 4 m1l)) (o2 (fx+ o1 (fx+ 4 m2pl))))
+      (if (not (and (not (null upfx)) (not pri-bad) (fx<= alt-stride 16) (not (fx= alt-stride 1))
+                    (fx< lalt 4096) (fx< lpri 4096) (fx< o2 4096)))
+        (values nil nil 0)
+        (let* ((k (if (fx<= alt-stride 0) (let ((q (fx/ 2048 lpri))) (cond ((fx> q 8) 8) ((fx< q 1) 1) (t q))) alt-stride))
                (lchk (if (fx= lalt 0) (fx* k lpri) (fx+ lalt (fx* (fx- k 1) lpri)))))
           (if (fx> lchk 4096) (values nil nil 0)
-            (let* ((pri4 (cat "0000" mid1 "0000" mid2-pri "0000" tail-mid))
-                   (v4 (if (fx= lalt 0) (fill-tpl-rep! (u8-vec-make lchk 0) 0 pri4 lpri k)
-                         (fill-tpl-rep! (u8-vec-copy-str (u8-vec-make lchk 0) 0 (cat "0000" mid1 "0000" mid2-am))
-                                        lalt pri4 lpri (fx- k 1))))
-                   (lalt3 (if (fx= lalt 0) 0 (fx- lalt 2))) (lpri3 (fx- lpri 3))
+            (let* ((lalt3 (if (fx= lalt 0) 0 (fx- lalt 2))) (lpri3 (fx- lpri 3))
                    (lchk3 (if (fx= lalt3 0) (fx* k lpri3) (fx+ lalt3 (fx* (fx- k 1) lpri3))))
-                   (pri3 (cat "000" mid1 "000" mid2-pri "000" tail-mid))
-                   (v3 (if (fx= lalt3 0) (fill-tpl-rep! (u8-vec-make lchk3 0) 0 pri3 lpri3 k)
-                         (fill-tpl-rep! (u8-vec-copy-str (u8-vec-make lchk3 0) 0 (cat "000" mid1 "000" mid2-am))
-                                        lalt3 pri3 lpri3 (fx- k 1))))
-                   (meta (fxor lalt (fxor (fxshl lpri 12) (fxor (fxshl k 24) (fxor (fxshl o1 29) (fxshl o2 41)))))))
-              (values v4 v3 meta)))))))
+                   (c4 (build-chunk "0000" mid1 mid2-pri mid2-am tail-mid lchk lalt lpri k))
+                   (c3 (build-chunk "000" mid1 mid2-pri mid2-am tail-mid lchk3 lalt3 lpri3 k)))
+              (values (build-tpl-100 hp "00" c4 lchk lalt lpri k) (build-tpl-100 hp "0" c3 lchk3 lalt3 lpri3 k)
+                (fxor lalt (fxor (fxshl lpri 12) (fxor (fxshl k 24) (fxor (fxshl o1 29) (fxshl o2 41))))))))))))
 
   ;; True iff plan compiled cleanly within max-bytes and can render non-empty rows (including primary rows when stride != 1).
   (def id-table-plan-raw-ok-p ((p IdTablePlanRaw)) -> bool (fx= (fxand (idtableplanraw-flags p) 7) 3))
@@ -1079,7 +1084,7 @@
                      (ealt (fx+ (len mid1) (fx+ (len mid2-am) 12)))
                      (est-row (cond ((fx= alt-mask 0) ealt) ((fx> epri ealt) epri) (t ealt))))
                 (bind ((t4 (? u8-vec)) (t3 (? u8-vec)) (tm i64))
-                      (build-tpl4 alt-stride upfx pri-bad mid1 mid2-pri mid2-am tail-mid)
+                      (build-tpl4 head-pre alt-stride upfx pri-bad mid1 mid2-pri mid2-am tail-mid)
                   (make-idtableplanraw (if (and (not (fx= alt-stride 1)) pri-bad) 7 3) mx alt-stride alt-mask
                     head-pre mid1 mid2-base mid2-pri mid2-am mid2-al upfx aesc tail-mid tail-last rm-pri rm-alt est-row
                     t4 t3 tm nil)))))))))
@@ -1092,57 +1097,45 @@
   (defmacro p32-row! (b r o1 d12 w)
     `(let ((pr--a (fx+ ,r ,o1)) (pr--w ,w)) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 ,b (fx+ pr--a ,d12) pr--w) pr--a pr--w) ,r pr--w)))
 
-  ;; Unified 4-GPR PWF 4-digit page patcher (1 call per page! 4-row unrolled primary loop + inline alt-row chunk step):
-  ;; pph = p|pe1<<8|pe<<16|hi16<<24; m5 = o1|d12<<12|lp<<24|lalt<<36|k2<<48.
-  (def- patch-u8-4d! ((buf !u8-vec) (r i64) (pph i64) (m5 i64)) -> !u8-vec
-    (let* ((p (fxand pph 255))
-           (pe1 (fxand (fxshr pph 8) 255))
-           (pe (fxand (fxshr pph 16) 255))
-           (hi16 (fxshr pph 24))
-           (o1 (fxand m5 4095))
-           (d12 (fxand (fxshr m5 12) 4095))
-           (lp (fxand (fxshr m5 24) 4095))
-           (lalt (fxand (fxshr m5 36) 4095))
-           (k2 (fxshr m5 48))
-           (d2 (DIGITS2))
-           (rem (fx- pe1 p)))
+  ;; Unified 6-GPR PWF 4-digit page patcher (1 call per page! 4-row unrolled primary loop + inline alt-row chunk step):
+  ;; p2 = pe|hi16<<8 (loop-invariant); m5 = o1|d12<<12|lp<<24|lalt<<36|k2<<48 (loop-invariant).
+  (def- patch-u8-4d! ((buf !u8-vec) (r i64) (p i64) (pe1 i64) (p2 i64) (m5 i64)) -> !u8-vec
+    (let ((pe (fxand p2 255)) (hi16 (fxshr p2 8))
+          (o1 (fxand m5 4095)) (d12 (fxand (fxshr m5 12) 4095)) (lp (fxand (fxshr m5 24) 4095))
+          (lalt (fxand (fxshr m5 36) 4095)) (k2 (fxshr m5 48)) (d2 (DIGITS2)) (rem (fx- pe1 p)))
       (cond
         ((fx>= rem 8)
          (let* ((lo (bytes-u32-at d2 p)) (r1 (fx+ r lp))
-                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (fxand lo 65535) 16))))
+                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl lo 16))))
                 ((b2 !u8-vec) (p32-row! b1 r1 o1 d12 (fxor hi16 (fxand lo 4294901760))))
                 (hi (bytes-u32-at d2 (fx+ p 4))) (r2 (fx+ r1 lp)) (r3 (fx+ r2 lp))
-                ((b3 !u8-vec) (p32-row! b2 r2 o1 d12 (fxor hi16 (fxshl (fxand hi 65535) 16))))
+                ((b3 !u8-vec) (p32-row! b2 r2 o1 d12 (fxor hi16 (fxshl hi 16))))
                 ((b4 !u8-vec) (p32-row! b3 r3 o1 d12 (fxor hi16 (fxand hi 4294901760)))))
-           (patch-u8-4d! b4 (fx+ r3 lp) (fx+ pph 8) m5)))
+           (patch-u8-4d! b4 (fx+ r3 lp) (fx+ p 8) pe1 p2 m5)))
         ((fx<= rem 0)
          (if (fx>= p pe) buf
            (let* ((w0 (fxor hi16 (fxshl (bytes-u16-at d2 p) 16)))
                   ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r o1) w0) r w0))
                   (npe (let ((t1 (fx+ p k2))) (if (fx< t1 pe) t1 pe))))
-             (if (fx< (fx+ p 2) pe)
-               (patch-u8-4d! b1 (fx+ r lalt) (fxor (fxand pph -65536) (fxor (fx+ p 2) (fxshl npe 8))) m5)
-               b1))))
+             (if (fx< (fx+ p 2) pe) (patch-u8-4d! b1 (fx+ r lalt) (fx+ p 2) npe p2 m5) b1))))
         ((fx>= rem 4)
-         (let* ((lo (bytes-u32-at d2 p))
-                (r1 (fx+ r lp))
-                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (fxand lo 65535) 16))))
+         (let* ((lo (bytes-u32-at d2 p)) (r1 (fx+ r lp))
+                ((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl lo 16))))
                 ((b2 !u8-vec) (p32-row! b1 r1 o1 d12 (fxor hi16 (fxand lo 4294901760)))))
            (cond
              ((fx> rem 4)
               (let (((b3 !u8-vec) (p32-row! b2 (fx+ r1 lp) o1 d12 (fxor hi16 (fxshl (bytes-u16-at d2 (fx+ p 4)) 16)))))
-                (if (fx< pe1 pe) (patch-u8-4d! b3 (fx+ (fx+ r1 lp) lp) (fx+ pph 6) m5) b3)))
-             ((fx< pe1 pe) (patch-u8-4d! b2 (fx+ r1 lp) (fx+ pph 4) m5))
+                (if (fx< pe1 pe) (patch-u8-4d! b3 (fx+ (fx+ r1 lp) lp) (fx+ p 6) pe1 p2 m5) b3)))
+             ((fx< pe1 pe) (patch-u8-4d! b2 (fx+ r1 lp) (fx+ p 4) pe1 p2 m5))
              (t b2))))
         (t
          (let (((b1 !u8-vec) (p32-row! buf r o1 d12 (fxor hi16 (fxshl (bytes-u16-at d2 p) 16)))))
-           (if (fx< pe1 pe) (patch-u8-4d! b1 (fx+ r lp) (fx+ pph 2) m5) b1))))))
+           (if (fx< pe1 pe) (patch-u8-4d! b1 (fx+ r lp) (fx+ p 2) pe1 p2 m5) b1))))))
 
-  ;; Unified 4-GPR PWF 3-digit page patcher (1 call per page! 2-row unrolled primary loop + inline alt-row chunk step):
-  ;; pph = p|pe1<<8|pe<<16|hb<<24|b1<<32; m5 = o1|d12<<12|lp<<24|lalt<<36|k2<<48.
-  (def- patch-u8-3d! ((buf !u8-vec) (r i64) (pph i64) (m5 i64)) -> !u8-vec
-    (let ((p (fxand pph 255)) (pe1 (fxand (fxshr pph 8) 255)) (pe (fxand (fxshr pph 16) 255))
-          (hb (fxand (fxshr pph 24) 255)) (b1s (fxshl (fxshr pph 32) 24))
+  ;; Unified 6-GPR PWF 3-digit page patcher (1 call per page! 2-row unrolled primary loop + inline alt-row chunk step):
+  ;; p2 = pe|hb<<8|b1<<16 (loop-invariant); m5 = o1|d12<<12|lp<<24|lalt<<36|k2<<48 (loop-invariant).
+  (def- patch-u8-3d! ((buf !u8-vec) (r i64) (p i64) (pe1 i64) (p2 i64) (m5 i64)) -> !u8-vec
+    (let ((pe (fxand p2 255)) (hb (fxand (fxshr p2 8) 255)) (b1s (fxshl (fxshr p2 16) 24))
           (o1 (fxand m5 4095)) (d12 (fxand (fxshr m5 12) 4095)) (lp (fxand (fxshr m5 24) 4095))
           (lalt (fxand (fxshr m5 36) 4095)) (k2 (fxshr m5 48)) (d2 (DIGITS2)))
       (cond
@@ -1151,53 +1144,52 @@
                 (r1 (fx+ r lp)) (r1a (fx+ r1 o1)) (r0a (fx+ r o1))
                 ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r1a d12) (fxor v1 570425344)) r1a (fxor v1 b1s)) r1 (fxor v1 1006632960)))
                 ((b2 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 b1 (fx+ r0a d12) (fxor v0 570425344)) r0a (fxor v0 b1s)) r (fxor v0 1006632960))))
-           (patch-u8-3d! b2 (fx+ r1 lp) (fx+ pph 4) m5)))
+           (patch-u8-3d! b2 (fx+ r1 lp) (fx+ p 4) pe1 p2 m5)))
         ((fx< p pe1)
          (let* ((v0 (fxor hb (fxshl (bytes-u16-at d2 p) 8))) (r0a (fx+ r o1))
                 ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r0a d12) (fxor v0 570425344)) r0a (fxor v0 b1s)) r (fxor v0 1006632960))))
-           (if (fx< pe1 pe) (patch-u8-3d! b1 (fx+ r lp) (fx+ pph 2) m5) b1)))
+           (if (fx< pe1 pe) (patch-u8-3d! b1 (fx+ r lp) (fx+ p 2) pe1 p2 m5) b1)))
         ((fx< p pe)
          (let* ((v0 (fxor hb (fxshl (bytes-u16-at d2 p) 8)))
                 ((b1 !u8-vec) (u8-vec-set-u32 (u8-vec-set-u32 buf (fx+ r o1) (fxor v0 b1s)) r (fxor v0 1006632960)))
                 (npe (let ((t1 (fx+ p k2))) (if (fx< t1 pe) t1 pe))))
-           (if (fx< (fx+ p 2) pe)
-             (patch-u8-3d! b1 (fx+ r lalt) (fxor (fxand pph -65536) (fxor (fx+ p 2) (fxshl npe 8))) m5)
-             b1)))
+           (if (fx< (fx+ p 2) pe) (patch-u8-3d! b1 (fx+ r lalt) (fx+ p 2) npe p2 m5) b1)))
         (t buf))))
 
-  ;; Render one single-100-block 4-digit or 3-digit page via 1-call 2D blit of L1d-hot template + 1-call digit patch (zero-copy freeze).
+  ;; Render one single-100-block 4-digit or 3-digit page via 1-call uninit full-page copy + 1-call digit patch.
   (def- render-plan-u8-blk! ((hp str) (tdw i64) (ts str) (tlen i64) (rows i64) (p0 i64) (pe i64) (hi i64)
                              (tv u8-vec) (tm i64) (eff-mx i64) (is-4d bool)) -> str
     (let* ((lalt4 (fxand tm 4095)) (lpri4 (fxand (fxshr tm 12) 4095)) (k (fxand (fxshr tm 24) 31))
            (o1-4 (fxand (fxshr tm 29) 4095)) (o2-4 (fxshr tm 41))
-           (lalt (if (or is-4d (fx= lalt4 0)) lalt4 (fx- lalt4 2)))
-           (lpri (if is-4d lpri4 (fx- lpri4 3)))
-           (lchk (u8-vec-len tv))
-           (full (if (fx= k 8) (fxshr rows 3) (fx/ rows k)))
-           (rem (if (fx= k 8) (fxand rows 7) (fx- rows (fx* full k))))
-           (tbytes (if (fx= rem 0) 0 (fx- (if (fx= lalt 0) (fx* rem lpri) (fx+ lalt (fx* (fx- rem 1) lpri))) 8)))
-           (rbytes (if (fx= rem 0) (fx- (fx* full lchk) 8) (fx+ (fx* full lchk) tbytes)))
-           (hpl (len hp)) (hlen (fx+ (fx+ hpl tlen) 43)) (tot (fx+ (fx+ hlen rbytes) 30)))
+           (lalt (if (or is-4d (fx= lalt4 0)) lalt4 (fx- lalt4 2))) (lpri (if is-4d lpri4 (fx- lpri4 3)))
+           (hpl (len hp)) (thd (if is-4d 2 1)) (hlen (fx+ (fx+ hpl tlen) 43))
+           (rbytes (if (fx= rows 100) (fx- (u8-vec-len tv) (fx+ hpl (fx+ thd 97)))
+                     (let* ((lchk (if (fx= lalt 0) (fx* k lpri) (fx+ lalt (fx* (fx- k 1) lpri))))
+                            (full (if (fx= k 8) (fxshr rows 3) (fx/ rows k)))
+                            (rem (if (fx= k 8) (fxand rows 7) (fx- rows (fx* full k))))
+                            (tb (if (fx= rem 0) 0 (fx- (if (fx= lalt 0) (fx* rem lpri) (fx+ lalt (fx* (fx- rem 1) lpri))) 8))))
+                       (if (fx= rem 0) (fx- (fx* full lchk) 8) (fx+ (fx* full lchk) tb)))))
+           (tot (fx+ (fx+ hlen rbytes) 30)))
       (if (or (fx<= tot 30) (fx> tot eff-mx)) ""
-        (let* (((b0 !u8-vec) (u8-vec-copy-str (u8-vec-make (fx+ tot 8) 0) 0 hp))
-               ((b1 !u8-vec) (cond ((fx= tlen 0) b0)
-                                   ((fx>= tdw 0) (u8-vec-set-u32 b0 hpl (fxand tdw 4294967295)))
-                                   (t (u8-vec-copy-str b0 hpl ts))))
-               ((b2 !u8-vec) (u8-vec-copy-str b1 (fx+ hpl tlen) "</title></head><body><table><tbody><tr><td>"))
-               ((b2a !u8-vec) (if (fx> full 0) (u8-vec-blit-2d b2 hlen lchk tv 0 0 lchk full) b2))
-               ((b2b !u8-vec) (if (fx> tbytes 0) (u8-vec-copy b2a (fx+ hlen (fx* full lchk)) tv 0 tbytes) b2a))
+        (let* ((tot8 (fx+ tot 8)) (soff (fx- (fx+ 16 thd) tlen))
+               ((b0 !u8-vec) (u8-vec-copy (u8-vec-make tot8 0) 0 tv soff tot8))
+               ((b2 !u8-vec)
+                 (if (and (fx= tlen thd) (fx>= tdw 0))
+                   (if is-4d (u8-vec-set-u16 b0 hpl (fxand tdw 65535)) (u8-vec-set b0 hpl (fxand tdw 255)))
+                   (let* (((b0a !u8-vec) (u8-vec-copy-str b0 0 hp))
+                          ((b1 !u8-vec) (cond ((fx= tlen 0) b0a)
+                                              ((fx>= tdw 0) (u8-vec-set-u32 b0a hpl (fxand tdw 4294967295)))
+                                              (t (u8-vec-copy-str b0a hpl ts)))))
+                     (u8-vec-copy-str b1 (fx+ hpl tlen) "</title></head><body><table><tbody><tr><td>"))))
                (pe1 (if (fx= lalt 0) pe p0))
                (m5 (fxor (if is-4d (fxor o1-4 (fxshl (fx- o2-4 o1-4) 12))
                            (fxor (fx- o1-4 1) (fxshl (fx- (fx- o2-4 o1-4) 1) 12)))
                          (fxor (fxshl lpri 24) (fxor (fxshl lalt 36) (fxshl (fxshl k 1) 48)))))
                ((b3 !u8-vec)
                  (if is-4d
-                   (let ((pph (fxor p0 (fxor (fxshl pe1 8) (fxor (fxshl pe 16) (fxshl (bytes-u16-at (DIGITS2) (fxshl hi 1)) 24))))))
-                     (patch-u8-4d! b2b hlen pph m5))
-                   (let ((pph (fxor p0 (fxor (fxshl pe1 8) (fxor (fxshl pe 16)
-                                (fxor (fxshl (fx+ 48 hi) 24) (fxshl (u8-vec-ref tv (fx+ o1-4 2)) 32)))))))
-                     (patch-u8-3d! b2b hlen pph m5))))
-               ((b4 !u8-vec) (u8-vec-copy-str b3 (fx+ hlen rbytes) "</tbody></table></body></html>")))
+                   (patch-u8-4d! b2 hlen p0 pe1 (fxor pe (fxshl (bytes-u16-at (DIGITS2) (fxshl hi 1)) 8)) m5)
+                   (patch-u8-3d! b2 hlen p0 pe1 (fxor pe (fxor (fxshl (fx+ 48 hi) 8) (fxshl (u8-vec-ref tv (fx+ (fx+ hpl 60) (fx+ o1-4 2))) 16))) m5)))
+               ((b4 !u8-vec) (if (fx= rows 100) b3 (u8-vec-copy-str b3 (fx+ hlen rbytes) "</tbody></table></body></html>"))))
           (u8-freeze-id-table b4 tot)))))
 
   ;; Zero-copy in-place freeze of a uniquely owned !strbuf (isolated from caller-side row-loop calls so xa-air-sbf-fn
@@ -1271,7 +1263,7 @@
                                  (if (fx< rm 1048576) (fx<= (fx* rows rm) room0) (fx<= rows (fx/ room0 rm)))))
                     (hi (if (and fit-ok (fx>= base 100) (fx< base 10000)) (fxshr (fx* base 5243) 19) -1))
                     (blk-base (if (fx>= hi 0) (fx* hi 100) -1))
-                    (in-blk (and (fx>= hi 1) (fx<= (fx+ base rows) (fx+ blk-base 100))))
+                    (in-blk (and (fx>= hi 1) (fx<= tlen 17) (fx<= (fx+ base rows) (fx+ blk-base 100))))
                     (t4 (if (and in-blk (fx>= hi 10)) (idtableplanraw-tpl4 p) nil))
                     (t3 (if (and in-blk (fx< hi 10)) (idtableplanraw-tpl3 p) nil)))
                (cond
