@@ -184,32 +184,46 @@
         (group-errors (cdr es)
           (put acc f (cons (core/fielderr-msg e) (if (null prev) nil prev)))))))
 
-  ;; Append quoted messages joined by commas.
+  ;; Push 1 byte, 2-byte u16, or quoted RFC 8259 JSON string into sb after pre-checking exact 64 MiB limit before growth.
+  (def- cap-push-byte! ((sb !strbuf) (b i64)) -> !strbuf
+    (if (fx>= (strbuf-len sb) 67108864) (error "String length limit exceeded (limit 67108864 bytes)\n") (strbuf-push-byte! sb b)))
+  (def- cap-push-u16! ((sb !strbuf) (v i64)) -> !strbuf
+    (if (fx> (strbuf-len sb) 67108862) (error "String length limit exceeded (limit 67108864 bytes)\n") (strbuf-push-u16! sb v)))
+  (def- cap-push-json-str! ((sb !strbuf) (s str)) -> !strbuf
+    (let* ((rem (fx- 67108862 (strbuf-len sb))) (n (len s)))
+      (cond
+        ((fx< rem n) (error "String length limit exceeded (limit 67108864 bytes)\n"))
+        ((fx<= (fx* 6 n) rem) (json/strbuf-push-json-str! sb s))
+        ((fx< (json/json-escaped-slice-rem s 0 n rem) 0) (error "String length limit exceeded (limit 67108864 bytes)\n"))
+        (t (json/strbuf-push-json-str! sb s)))))
+
+  ;; Append quoted messages joined by commas directly into sb (pre-checked before comma or escape growth).
   (def- push-msgs! ((sb !strbuf) (ms (list str)) (first bool)) -> !strbuf
-    (if (null ms)
-      sb
-      (let* (((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str (car ms)))))
-        (push-msgs! sb2 (cdr ms) nil))))
+    (if (null ms) sb
+      (push-msgs! (cap-push-json-str! (if first sb (cap-push-byte! sb 44)) (car ms)) (cdr ms) nil)))
 
-  ;; Append "field":[msgs] members for keys in order.
+  ;; Append "field":[msgs] members for keys in order directly into sb (pre-checked before delimiter or escape growth).
   (def- push-fields! ((sb !strbuf) (ks (list str)) (g (map str (list str))) (first bool)) -> !strbuf
-    (if (null ks)
-      sb
-      (let* ((k (car ks))
-             (ms (get g k))
-             ((sb1 !strbuf) (if first sb (strbuf-push-byte! sb 44)))
-             ((sb2 !strbuf) (strbuf-push-str! sb1 (json/quote-str k)))
-             ((sb3 !strbuf) (strbuf-push-str! sb2 ":["))
-             ((sb4 !strbuf) (push-msgs! sb3 (if (null ms) nil (reverse ms)) t)))
-        (push-fields! (strbuf-push-byte! sb4 93) (cdr ks) g nil))))
+    (if (null ks) sb
+      (let* ((k (car ks)) (ms (get g k))
+             ((sb1 !strbuf) (cap-push-u16! (cap-push-json-str! (if first sb (cap-push-byte! sb 44)) k) 23354))
+             ((sb2 !strbuf) (push-msgs! sb1 (if (null ms) nil (reverse ms)) t)))
+        (push-fields! (cap-push-byte! sb2 93) (cdr ks) g nil))))
 
-  ;; Canonical error document: bytewise field order and insertion order within each field.
+  ;; Canonical error document: bytewise field order, insertion order within each field, exact pre-checked 64 MiB cap.
   (def- errors-json ((es (list core/FieldErr))) -> str
-    (let* ((g (group-errors es (map)))
-           ((sb !strbuf) (strbuf-push-str! (strbuf-new 64) "{\"errors\":{"))
-           ((sb1 !strbuf) (push-fields! sb (map-keys g) g t)))
-      (strbuf-to-str (strbuf-push-str! sb1 "}}"))))
+    (cond
+      ((null es) "{\"errors\":{}}")
+      ((null (cdr es))
+       (let* ((e (car es))
+              ((sb1 !strbuf) (cap-push-u16! (cap-push-json-str! (strbuf-push-str! (strbuf-new 64) "{\"errors\":{") (core/fielderr-field e)) 23354))
+              ((sb2 !strbuf) (cap-push-json-str! sb1 (core/fielderr-msg e))))
+         (if (fx> (strbuf-len sb2) 67108861) (error "String length limit exceeded (limit 67108864 bytes)\n")
+           (strbuf-to-str (strbuf-push-u16! (strbuf-push-byte! sb2 93) 32125)))))
+      (t
+       (let* ((g (group-errors es (map)))
+              ((sb1 !strbuf) (push-fields! (strbuf-push-str! (strbuf-new 64) "{\"errors\":{") (map-keys g) g t)))
+         (strbuf-to-str (cap-push-u16! sb1 32125))))))
 
   ;; Render the original validation messages for callers without secret inputs.
   (def (cs-errors->json a) ((cs (core/Changeset a))) -> str (errors-json (core/changeset-errors cs)))
@@ -244,4 +258,7 @@
 
   ;; Render validation failures without revealing secret field names or their rejected values.
   (def (cs-errors->json-redacted a) ((cs (core/Changeset a)) (secret-names (list str))) -> str
-    (errors-json (redact-errors (core/changeset-errors cs) (norm-secret-set secret-names (map)) nil))))
+    (let ((es (core/changeset-errors cs)))
+      (if (or (null es) (null secret-names))
+        (errors-json es)
+        (errors-json (redact-errors es (norm-secret-set secret-names (map)) nil))))))
