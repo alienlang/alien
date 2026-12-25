@@ -1379,6 +1379,7 @@
         (xa-air-mk-mod "module" data final-fns (list "target-independent")) nil chk))))
 ;; Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
 ;; both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+;; The functions keep their lowering effects ('unfixed-eff); only `xa-air-m4b-snap-hmod` completes them, for printing.
 (def- xa-air-m4b-o2-inline-pick (cmod plan0 top-fn)
   (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
@@ -1388,7 +1389,7 @@
          (hd (xa-air-m4b-lower-defs-par defs sigs top-fn pure-clo))
          (fns (xa-air-l-tag-mod-locals (car hd) cmod top-fn nil))
          (data (cdr hd))
-         (kinds (xa-f64v-tag-dk (xa-air-opt-h-inline-build-data-kinds data (map)) fns))
+         (kinds (xa-f64v-tag-dk (xa-air-opt-h-inline-build-data-kinds data (put (map) 'unfixed-eff t)) fns))
          (cw-ok (xa-air-cwclo-cmod-ok-p cmod))
          (on-p (xa-on-cmod-on-p cmod))
          (cands0 (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)))
@@ -1578,6 +1579,10 @@
        (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod0 top-fn (list "module" t nil)))
               (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
          (xa-air-m4b-finish-hmod-chk cmod0 top-fn prof inline-p no-inl hmod nil chk))))))
+;; Copy of AIR-H module `hmod` with complete effects, for the text of a TV bundle or an image dump: a printed module must
+;; verify on its own. Never compile the copy, since LICM would then pick another register model than the plain build.
+(def- xa-air-m4b-snap-hmod (hmod)
+  (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) (xa-air-l-fix-effects-opts (xa-air-mod-funcs hmod) nil) (xa-air-mod-attrs hmod)))
 ;; Order-preserving small-module M4b backend overlapping `chk`, `bclo-tbl`, `kd-seeds`, and per-function AIR opt waves.
 (def- xa-air-m4b-finish-hmod-chk (cmod0 top-fn prof inline-p no-inl hmod verify-ir chk)
   (let* ((fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
@@ -1665,7 +1670,7 @@
          (note-desc (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))
     (if (and tv-p (null (xa-cmod-xcmdbg modf)))
       (let ((parts (xa-stream-finish-elf-parts sstf rtdata udata 0 note-desc)))
-        (vec 'tv-x64-res (xa-chunks-to-bytes (cdr (at parts 0))) hmod lmod (nth 2 ipr3) fn-lbl-map modf top-fn
+        (vec 'tv-x64-res (xa-chunks-to-bytes (cdr (at parts 0))) (xa-air-m4b-snap-hmod hmod) lmod (nth 2 ipr3) fn-lbl-map modf top-fn
           (nth 3 ipr3) parts rtdata udata s2 bclo-refs-f jit-syms sstf (xa-cmod-o2-p cmod0)))
       (xa-dwarf-finish-elf modf sstf rtdata udata note-desc))))
 ;; A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
@@ -1840,7 +1845,7 @@
          (dump (xa-cat5
                  (xa-cat5 "(" (xa-be-x64-mir-dump-root)
                    (cond ((eq o2 'size) " \"air-m4b-os\"") (o2 " \"air-m4b-o2\"") (t " \"air-m4b\""))
-                   "\n" (xa-air-print-mod hmod))
+                   "\n" (xa-air-print-mod (xa-air-m4b-snap-hmod hmod)))
                  "\n" (xa-air-print-mod lmod) "\n"
                  (xa-cat3 smir (xa-be-x64-mir-dump-rt-air ctx) ")\n"))))
     (write-file dump-path dump)
