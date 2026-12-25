@@ -479,10 +479,6 @@
   (let ((tail (if (stringp ords-p) (list "--raw" "--" "--opt-notes-ords" ords-p) (list "--raw"))))
     (sys-exec (append (car runner) (append (list (cdr runner) "--call" entry "--aln-file-arg" path) tail)) "")))
 
-;; Run the native pure macro expander, preserving the subprocess's status and diagnostics.
-(def- xac-macro-run ((runner any) (entry str) (path str)) -> any !exec
-  (xac-macro-run-ex runner entry path nil))
-
 ;; Expand the exact bytes used as the cache key, optionally returning `(list rc stdout stderr ords-txt)` when `need-ords`.
 (def- xac-macro-run-snapshot-ex ((runner any) (entry str) (src str) (need-ords bool)) -> any (!fs !exec !try)
   (let ((st (xac-stage-source src)))

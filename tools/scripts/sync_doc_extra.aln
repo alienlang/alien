@@ -340,15 +340,6 @@
       (let ((b (byte hay j)))
         (if (or (fx= b 47) (sde-path-delim-p b)) j (sde-path-seg-end hay (fx+ j 1) n)))))
 
-  ;; Walks backward from i to find the start of the enclosing URL or path item (stops at delimiters, =, ?, &).
-  (def- sde-tok-start ((hay str) (i i64)) -> i64
-    (cond
-      ((fx< i 0) 0)
-      ((let ((b (byte hay i)))
-         (or (sde-path-delim-p b) (fx= b 61) (fx= b 63) (fx= b 38)))
-       (fx+ i 1))
-      (t (sde-tok-start hay (fx- i 1)))))
-
   ;; Walks forward from i to the end of the current URL segment (stopping at delimiter, ':', '?', '&', or '=') for O(N) skipping.
   (def- sde-url-seg-end ((hay str) (i i64) (n i64)) -> i64
     (if (fx>= i n) i

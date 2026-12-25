@@ -551,13 +551,6 @@
     (let ((sym (car specs)))
       (xae-reg-builtins! (put m sym (xae-make-builtin sym)) (cdr specs)))))
 
-;; Registers a list of builtin symbol names as descriptor closures in the global binding map.
-(def xae-reg-builtins ((m xae-sym-map) (specs xae-sym-list)) -> xae-sym-map
-  (if (null specs)
-    m
-    (let ((sym (car specs)))
-      (xae-reg-builtins (put m sym (xae-make-builtin sym)) (cdr specs)))))
-
 ;; Populates a symbol-to-integer dispatch table in-place from a static alternating `#(sym code ...)` vector.
 (def- xae-put-sym-codes ((v vec) (i i64) (n i64) (m (!map sym i64))) -> (!map sym i64)
   (if (fx>= i n)

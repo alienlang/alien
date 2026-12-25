@@ -763,10 +763,6 @@
   (def- conv-air-mod-fns-lean ((mod-sx any) (saddr (map str i64))) -> any
     (conv-air-fns-loop (mod-funcs-loop (cdr (cdr mod-sx)) nil) saddr nil))
 
-  (def- conv-air-mod-lean ((mod-sx any) (saddr (map str i64))) -> any
-    (let ((r (conv-air-mod-fns-lean mod-sx saddr)))
-      (if (not (car r)) r (cons t (cat "{ funcs := [" (string-join (cdr r) ", ") "] }")))))
-
   ;; ============================================================================
   ;; Stage 1 Witness Synthesizer (O(F + E) map-backed `inlineFns` auto-detection!)
   ;; ============================================================================
@@ -2416,14 +2412,6 @@
       (let* ((sg (car xs)) (va (nth 0 sg)) (ln (nth 2 sg)))
         (if (and has-prev (fx< va min-va)) nil
           (w-segs-sorted-disjoint-p (cdr xs) (fx+ va ln) t)))))
-
-  ;; Binary search for first segment index `i in [lo, hi)` with `memOff + dataLen > addr` (O(log S)).
-  (def- w-seg-lb ((sv any) (addr i64) (lo i64) (hi i64)) -> i64
-    (if (fx>= lo hi) lo
-      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
-             (sg (at sv mid))
-             (end (fx+ (nth 0 sg) (nth 2 sg))))
-        (if (fx<= end addr) (w-seg-lb sv addr (fx+ mid 1) hi) (w-seg-lb sv addr lo mid)))))
 
   ;; Advance monotonic segment index `si` past segments ending at or before `addr` (O(1) amortized!).
   (def- w-seg-adv ((sv any) (n i64) (si i64) (addr i64)) -> i64

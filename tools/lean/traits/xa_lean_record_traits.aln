@@ -60,9 +60,14 @@
 ;;; Feature B: structural records -> canonical shapes
 ;;; ============================================================================
 
-;; Recognize a `(record ...)` / `(!record ...)` type form.
+;; True when the head of the list `x` names a structural record.
+(def- xal-t15-rec-head-p (x) -> bool
+  (or (xal-t15-is (car x) "record") (xal-t15-is (car x) "!record")))
+
+;; Recognize a `(record ...)` / `(!record ...)` type form. The O(1) head test runs first: the
+;; proper-list walk is linear and this runs on every tail of every scanned form.
 (def xal-t15-rec-form-p (x) -> bool
-  (and (pairp x) (xal-proper-list-p x) (or (xal-t15-is (car x) "record") (xal-t15-is (car x) "!record"))))
+  (and (pairp x) (xal-t15-rec-head-p x) (xal-proper-list-p x)))
 
 ;; Most record types one annotation may nest (design 4.1).
 (def- xal-t15-rec-depth-cap () 16)
@@ -104,15 +109,21 @@
 
 ;; Substitute a symbol by a term in every form of a list (quoted data untouched).
 (def xal-t15-subst-sym-list (xs from to)
-  (if (not (pairp xs)) xs (cons (xal-t15-subst-sym (car xs) from to) (xal-t15-subst-sym-list (cdr xs) from to))))
+  (xal-t15-subst-loop xs nil t nil from to))
 
-;; Substitute a symbol by a term in one form (quoted data untouched).
-(def xal-t15-subst-sym (e from to)
+;; Substitution in `e` inside the pairs on `stk`, or, if `done`, in those around the finished
+;; `e`: a pair is its cdr in a vector while its car is open, then the finished car in a list.
+;; `suffix`: `e` is a suffix of a list, neither a form nor a symbol of its own.
+(def- xal-t15-subst-loop (e (done bool) (suffix bool) stk from to)
   (cond
-    ((and (symbolp e) (eq e from)) to)
-    ((not (pairp e)) e)
-    ((eq (car e) 'quote) e)
-    (t (cons (xal-t15-subst-sym (car e) from to) (xal-t15-subst-sym-list (cdr e) from to)))))
+    ((and (not done) (pairp e) (or suffix (not (eq (car e) 'quote))))
+     (xal-t15-subst-loop (car e) nil nil (cons (vec (cdr e)) stk) from to))
+    ((and (not done) (not suffix) (eq e from))
+     (xal-t15-subst-loop to t nil stk from to))
+    ((null stk) e)
+    ((vecp (car stk))
+     (xal-t15-subst-loop (at (car stk) 0) nil t (cons (list e) (cdr stk)) from to))
+    (t (xal-t15-subst-loop (cons (car (car stk)) e) t nil (cdr stk) from to))))
 
 ;; True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
 ;; symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
@@ -186,12 +197,21 @@
                        (if (fx= (xal-proper-list-len f) 2) (cadr f) (nth 2 f)))
                   acc))))))))
 
-;; Insert one parsed field into a key-sorted list.
-(def- xal-t15-ins-field (f xs)
+;; Merge two key-sorted field lists onto the reversed `acc`; on equal keys `xs` goes first.
+(def- xal-t15-merge-fields (xs ys acc)
   (cond
-    ((null xs) (list f))
-    ((xal-t15-str-lt (at f 0) (at (car xs) 0) 0) (cons f xs))
-    (t (cons (car xs) (xal-t15-ins-field f (cdr xs))))))
+    ((null xs) (xal-rev-append acc ys))
+    ((null ys) (xal-rev-append acc xs))
+    ((xal-t15-str-lt (at (car ys) 0) (at (car xs) 0) 0)
+     (xal-t15-merge-fields xs (cdr ys) (cons (car ys) acc)))
+    (t (xal-t15-merge-fields (cdr xs) ys (cons (car xs) acc)))))
+
+;; Merge neighbouring key-sorted `runs` pairwise, in order.
+(def- xal-t15-merge-runs (runs acc)
+  (if (or (null runs) (null (cdr runs)))
+    (xal-rev-append acc runs)
+    (xal-t15-merge-runs (cddr runs)
+      (cons (xal-t15-merge-fields (car runs) (cadr runs) nil) acc))))
 
 ;; Bytewise string order (shorter prefix first), the canonical key order.
 (def xal-t15-str-lt ((a str) (b str) (i i64)) -> bool
@@ -202,9 +222,15 @@
     ((fx> (at a i) (at b i)) nil)
     (t (xal-t15-str-lt a b (fx+ i 1)))))
 
+;; Join key-sorted `runs`, if any, into one (stable bottom-up merge sort, O(n log n)).
+(def- xal-t15-sort-runs (runs)
+  (if (null (cdr runs))
+    (car runs)
+    (xal-t15-sort-runs (xal-t15-merge-runs runs nil))))
+
 ;; Sort parsed fields by key.
-(def- xal-t15-sort-fields (xs acc)
-  (if (null xs) acc (xal-t15-sort-fields (cdr xs) (xal-t15-ins-field (car xs) acc))))
+(def- xal-t15-sort-fields (xs)
+  (xal-t15-sort-runs (xal-list-map (lambda (f) (list f)) xs)))
 
 ;; True when a type admits nil, so an optional key of that type needs its presence flag to tell absent from nil.
 (def- xal-t15-nullable-p (ty) -> bool
@@ -220,7 +246,7 @@
     (let ((pf (xal-t15-parse-fields (cdr r) (map) nil)))
       (if (null (car pf))
         (vec nil (cdr pf) rc)
-        (let ((fr (xal-t15-canon-fields (xal-t15-sort-fields (cdr (cdr pf)) nil) rc depth 0 nil)))
+        (let ((fr (xal-t15-canon-fields (xal-t15-sort-fields (cdr (cdr pf))) rc depth 0 nil)))
           (if (null (at fr 0))
             fr
             (xal-t15-register (car (cdr pf)) (at fr 1) (at fr 2))))))))
@@ -271,25 +297,29 @@
      (vec nil "Unmodelled record operation: record nested inside a container" rc))
     (t (vec t raw rc))))
 
-;; True when a record form occurs anywhere inside a type.
+;; True when a record form occurs anywhere inside a type. A list that a record head starts and
+;; that is no record form is dotted, like each of its suffixes: only its elements are read.
 (def- xal-t15-find-rec-form (stk) -> bool
   (cond
     ((null stk) nil)
     ((xal-t15-rec-form-p (car stk)) t)
+    ((and (pairp (car stk)) (xal-t15-rec-head-p (car stk)))
+     (xal-t15-find-rec-form (xal-t12-push-dotted (car stk) nil (cdr stk))))
     ((pairp (car stk)) (xal-t15-find-rec-form (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk)))))
     (t (xal-t15-find-rec-form (cdr stk)))))
 
 ;; Canonical text of a canonicalized field list (keys sorted, base types, refinement predicates included).
 (def- xal-t15-canon-text ((closed bool) fs) -> str
-  (format-sexp (cons 'record (xal-t15-canon-text-fields fs (if closed nil (list '&open))))))
+  (format-sexp
+    (cons 'record (xal-t15-canon-text-fields fs nil (if closed nil (list '&open))))))
 
-;; Field part of xal-t15-canon-text.
-(def- xal-t15-canon-text-fields (fs tail)
+;; Field part of xal-t15-canon-text, `acc` holding the fields already done in reverse.
+(def- xal-t15-canon-text-fields (fs acc tail)
   (if (null fs)
-    tail
+    (xal-rev-append acc tail)
     (let ((f (car fs)))
-      (cons (list (sym (at f 0)) (if (at f 1) ':req ':opt) (at f 2) (at f 5))
-            (xal-t15-canon-text-fields (cdr fs) tail)))))
+      (xal-t15-canon-text-fields (cdr fs)
+        (cons (list (sym (at f 0)) (if (at f 1) ':req ':opt) (at f 2) (at f 5)) acc) tail))))
 
 ;; Register a canonical shape under its content-derived struct name (a `_N` suffix resolves hash collisions).
 (def- xal-t15-register ((closed bool) fs rc)
@@ -351,18 +381,23 @@
 ;; Rewrite every record type form of a program into its struct name (quoted data untouched). Returns
 ;; `(vec ok form-or-err rc)`.
 (def xal-t15-rw-types (e rc)
+  (xal-t15-rw-loop e nil nil nil rc))
+
+;; `xal-t15-rw-types` of `e` inside the pairs on `stk`, or, if `done`, of those around the
+;; rewritten `e`. A pair is `#(cdr dotted)` while its car is open, then the rewritten car in a
+;; list. `dotted`: `e` is a suffix of a dotted list that a record head starts, so no record.
+(def- xal-t15-rw-loop (e (done bool) (dotted bool) stk rc)
   (cond
-    ((xal-t15-rec-form-p e)
+    ((and (not done) (not dotted) (xal-t15-rec-form-p e))
      (let ((r (xal-t15-canon-rec e rc 0)))
-       (if (null (at r 0)) r (vec t (sym (at r 1)) (at r 2)))))
-    ((not (pairp e)) (vec t e rc))
-    ((eq (car e) 'quote) (vec t e rc))
-    (t
-     (let ((a (xal-t15-rw-types (car e) rc)))
-       (if (null (at a 0))
-         a
-         (let ((d (xal-t15-rw-types (cdr e) (at a 2))))
-           (if (null (at d 0)) d (vec t (cons (at a 1) (at d 1)) (at d 2)))))))))
+       (if (null (at r 0)) r (xal-t15-rw-loop (sym (at r 1)) t nil stk (at r 2)))))
+    ((and (not done) (pairp e) (not (eq (car e) 'quote)))
+     (xal-t15-rw-loop (car e) nil nil
+       (cons (vec (cdr e) (or dotted (xal-t15-rec-head-p e))) stk) rc))
+    ((null stk) (vec t e rc))
+    ((vecp (car stk))
+     (xal-t15-rw-loop (at (car stk) 0) nil (at (car stk) 1) (cons (list e) (cdr stk)) rc))
+    (t (xal-t15-rw-loop (cons (car (car stk)) e) t nil (cdr stk) rc))))
 
 ;; Every name a binding pattern introduces (quoted data excluded); keywords, `t` and `nil` bind nothing.
 (def xal-t15-pat-syms (p acc)

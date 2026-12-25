@@ -623,7 +623,7 @@
 ;; Is this expression a `case` form? Its key lists are DATUM lists, never calls, so the walker
 ;; must not descend into them.
 (def- xal-t12-case-form-p ((e any)) -> bool
-  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2) (eq (car e) 'case)))
+  (and (pairp e) (eq (car e) 'case) (fx>= (xal-proper-list-len e) 2)))
 
 ;; Pushes the scrutinee and every clause BODY of a `case` onto the walk stack, skipping the keys.
 (def- xal-t12-push-case ((cls any) (stk (list any))) -> (list any)
@@ -636,8 +636,8 @@
 ;; Is this expression a `match` form?  Its PATTERNS are binder syntax, not calls: `(Wrap m)` names a
 ;; constructor pattern, so descending into it would read a constructor application that is not there.
 (def- xal-t12-match-form-p ((e any)) -> bool
-  (and (pairp e) (xal-proper-list-p e) (fx>= (xal-proper-list-len e) 2)
-       (or (eq (car e) 'match) (eq (car e) 'recv-match))))
+  (and (pairp e) (or (eq (car e) 'match) (eq (car e) 'recv-match))
+       (fx>= (xal-proper-list-len e) 2)))
 
 ;; Pushes only the guard and body of every `match` clause, never its pattern.
 (def- xal-t12-push-match ((cls any) (stk (list any))) -> (list any)
@@ -649,8 +649,18 @@
           stk
           (xal-rev-append (at sr 4) (if (at sr 2) (cons (at sr 3) stk) stk)))))))
 
+;; Pushes the elements of the dotted list `e` onto `stk` in order, dropping its atom tail;
+;; `rev` starts as nil. Every suffix of `e` is dotted too, so a cell by cell walk that measures
+;; each one would be quadratic.
+(def- xal-t12-push-dotted ((e any) (rev (list any)) (stk (list any))) -> (list any)
+  (if (pairp e)
+    (xal-t12-push-dotted (cdr e) (cons (car e) rev) stk)
+    (xal-rev-append rev stk)))
+
 ;; Collects every compound subexpression of a body, treating `case` key lists and `match` patterns
 ;; as opaque data so a key or pattern named like an operator can never be mistaken for a call.
+;; Heads are tested before lengths: a list of forms is walked cell by cell, and measuring every
+;; suffix of it would be quadratic.
 (def- xal-t12-walk ((stk (list any)) (acc (list any))) -> (list any)
   (if (null stk)
     acc
@@ -661,8 +671,10 @@
          (xal-t12-walk (cons (cadr e) (xal-t12-push-case (cddr e) rem)) (cons e acc)))
         ((xal-t12-match-form-p e)
          (xal-t12-walk (cons (cadr e) (xal-t12-push-match (cddr e) rem)) acc))
-        ((and (pairp e) (xal-proper-list-p e) (symbolp (car e)) (not (null (car e))))
-         (xal-t12-walk (xal-rev-append (cdr e) rem) (cons e acc)))
+        ((and (pairp e) (symbolp (car e)) (not (null (car e))))
+         (if (xal-proper-list-p e)
+           (xal-t12-walk (xal-rev-append (cdr e) rem) (cons e acc))
+           (xal-t12-walk (xal-t12-push-dotted e nil rem) acc)))
         ((pairp e) (xal-t12-walk (cons (car e) (cons (cdr e) rem)) acc))
         (t (xal-t12-walk rem acc))))))
 
@@ -1368,7 +1380,7 @@
       (cond
         ((not (pairp e)) (xal-t12-scope-loop rem counts als))
         ((not (xal-proper-list-p e))
-         (xal-t12-scope-loop (cons (car e) (cons (cdr e) rem)) counts als))
+         (xal-t12-scope-loop (xal-t12-push-dotted e nil rem) counts als))
         ((and (symbolp (car e)) (fx>= (xal-proper-list-len e) 2)
               (or (eq (car e) 'let) (eq (car e) 'let*) (eq (car e) 'par-let))
               (xal-proper-list-p (cadr e)))
@@ -1475,7 +1487,7 @@
       (cond
         ((not (pairp e)) (xal-t12-binder-scan rem tmap blocked self))
         ((not (xal-proper-list-p e))
-         (xal-t12-binder-scan (cons (car e) (cons (cdr e) rem)) tmap blocked self))
+         (xal-t12-binder-scan (xal-t12-push-dotted e nil rem) tmap blocked self))
         ((xal-t12-refine-form-p e tmap)
          (let ((msg (xal-t12-binder-scan-one e tmap blocked self)))
            (if (null msg)

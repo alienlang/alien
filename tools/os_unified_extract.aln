@@ -262,10 +262,6 @@
            (string-join (at w 2) "\n")
            "\nend OsNetFreestandingExtract\n"))))
 
-;; Pure core wrapper preserving the 1-arg signature for callers expecting the flat default path.
-(def extract-os-net-freestanding-lean ((fs-src str)) -> str
-  (extract-os-net-freestanding-lean-from fs-src (default-os-net-fs-src)))
-
 ;;; --- CLI drivers (the only effectful code) ---
 
 ;; Verifies AST parity between lib/os/net_freestanding.aln and capstone_net_leaves.aln.

@@ -1,0 +1,802 @@
+;;; tests/tooling/tools_bigo_lean_cases.aln -- Big-O regression cases for the internal
+;;; functions of alien-lean. tests/tooling/tools_bigo_scaling_test.aln appends them to the
+;;; tool's assembled source, so they are no program of their own.
+
+;; ---- Linear emit folds (Big-O regression): exact parity with the replaced quadratic folds
+
+;; Reference `(map k v ...)` fold re-copying the accumulated term per pair (replaced shape).
+(def- xal-st-ref-map-lit (es acc)
+  (cond
+    ((null es) acc)
+    ((null (cdr es)) acc)
+    (t (xal-st-ref-map-lit (cddr es) (cat "(aMapPut " acc " " (car es) " " (cadr es) ")")))))
+
+;; Reference infix left fold (the replaced `xal-fold-infix` shape).
+(def- xal-st-ref-infix (op items acc)
+  (if (null items)
+    acc
+    (xal-st-ref-infix op (cdr items) (cat "(" acc " " op " " (car items) ")"))))
+
+;; Reference prefix left fold `(op acc item)` (`xal-fold-left`, the replaced `aUtdInt` fold).
+(def- xal-st-ref-prefix (op items acc)
+  (if (null items)
+    acc
+    (xal-st-ref-prefix op (cdr items) (cat "(" op " " acc " " (car items) ")"))))
+
+;; Reference nested `let` wrapper over innermost-first bindings (the replaced shape).
+(def- xal-st-ref-wrap (rbnds bstr)
+  (if (null rbnds)
+    bstr
+    (let ((b (car rbnds)))
+      (xal-st-ref-wrap (cdr rbnds) (cat "(let " (car b) " := " (cdr b) "; " bstr ")")))))
+
+;; First `n` of a fixed list of varied fold items (empty, multi-byte, paren-like, UTF-8 glyph).
+(def- xal-st-fold-items ((n i64)) -> (list str)
+  (let ((all (list "" "a" "bc" "d e" ")" "("
+                   (cat (bytes-byte 226) (bytes-byte 136) (bytes-byte 167))
+                   "1" "22" "333" ";" ":=")))
+    (xal-st-take all n nil)))
+
+;; First `n` elements of `xs` in order.
+(def- xal-st-take (xs (n i64) acc)
+  (if (or (fx<= n 0) (null xs))
+    (reverse acc)
+    (xal-st-take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Pairs `(name . val)` from consecutive items.
+(def- xal-st-pairs (xs acc)
+  (if (or (null xs) (null (cdr xs)))
+    (reverse acc)
+    (xal-st-pairs (cddr xs) (cons (cons (car xs) (cadr xs)) acc))))
+
+;; Count of item counts 0..12 where any linear builder differs from its reference.
+(def- xal-st-fold-diffs ((n i64) (bad i64)) -> i64
+  (if (fx> n 12)
+    bad
+    (let* ((xs (xal-st-fold-items n))
+           (g (nth 6 (xal-st-fold-items 7)))
+           (ps (xal-st-pairs (xal-st-fold-items (fx* 2 (fx/ n 2))) nil))
+           (ok (and (equal (xal-emit-map-lit xs "E") (xal-st-ref-map-lit xs "E"))
+                    (equal (xal-fold-infix "+" xs "a") (xal-st-ref-infix "+" xs "a"))
+                    (equal (xal-fold-infix g xs "a") (xal-st-ref-infix g xs "a"))
+                    (equal (xal-utd-arith-fold "*" xs "a")
+                           (xal-st-ref-prefix "aUtdInt \"*\"" xs "a"))
+                    (equal (xal-fold-left "aAdd" xs "a") (xal-st-ref-prefix "aAdd" xs "a"))
+                    (equal (xal-aval-wrap-binds-rev ps "body") (xal-st-ref-wrap ps "body")))))
+      (xal-st-fold-diffs (fx+ n 1) (if ok bad (fx+ bad 1))))))
+
+;; `n` copies of item `s`.
+(def- xal-st-rep (s (n i64) acc)
+  (if (fx<= n 0) acc (xal-st-rep s (fx- n 1) (cons s acc))))
+
+;; Exact shapes of every rewritten linear emitter on small inputs.
+(def- xal-st-fold-exact () -> bool
+  (and (equal (xal-emit-map-lit (list "k1" "v1" "k2" "v2") "aMapEmpty")
+              "(aMapPut (aMapPut aMapEmpty k1 v1) k2 v2)")
+       (equal (xal-emit-map-lit (list "k1" "v1" "k2") "E") "(aMapPut E k1 v1)")
+       (equal (xal-fold-infix "+" (list "b" "c") "a") "((a + b) + c)")
+       (equal (xal-utd-arith-fold "-" (list "b") "a") "(aUtdInt \"-\" a b)")
+       (equal (xal-utd-arith-fold "-" nil "a") "a")
+       (equal (xal-aval-wrap-binds-rev (list (cons "y" "2") (cons "x" "1")) "b")
+              "(let x := 1; (let y := 2; b))")))
+
+;; One timed build of the four emitters over `n` items: `(shapes-ok . ms)`.
+(def- xal-st-fold-big (ks xs ps (n i64)) -> (pair bool i64) !io
+  (let* ((t0 (sys-time-ns))
+         (m (xal-emit-map-lit ks "E"))
+         (i (xal-fold-infix "+" xs "a"))
+         (u (xal-utd-arith-fold "+" xs "a"))
+         (w (xal-aval-wrap-binds-rev ps "b"))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (cons (and (fx= (len m) (fx+ 1 (fx* 14 n))) (fx= (len i) (fx+ 1 (fx* 6 n)))
+               (fx= (len u) (fx+ 1 (fx* 16 n))) (fx= (len w) (fx+ 1 (fx* 14 n)))
+               (string-eq-at m (fx* 9 n) "E k k)") (string-eq-at i n "a + x)")
+               (string-eq-at u (fx* 13 n) "a x)") (string-eq-at w (fx* 13 n) "b)"))
+          ms)))
+
+;; Linear emit folds: reference parity for 0..12 items, exact caller shapes, and 200,000-item
+;; builds within 10 s (best of up to 3 runs; the replaced O(N^2) folds need minutes).
+(def xal-st-bigo-folds () -> bool (!io !try)
+  (let* ((bad (xal-st-fold-diffs 0 0))
+         (exact (xal-st-fold-exact))
+         (n 200000)
+         (ks (xal-st-rep "k" (fx* 2 n) nil))
+         (xs (xal-st-rep "x" n nil))
+         (ps (xal-st-rep (cons "v" "1") n nil))
+         (r1 (xal-st-fold-big ks xs ps n))
+         (r2 (if (fx< (cdr r1) 10000) r1 (xal-st-fold-big ks xs ps n)))
+         (r (if (fx< (cdr r2) 10000) r2 (xal-st-fold-big ks xs ps n)))
+         (big (and (car r) (fx< (cdr r) 10000)))
+         (lim (xal-st-fold-limit))
+         (clr (xal-st-clear-syms))
+         (mv (xal-st-mv-spread))
+         (rec (xal-st-rec-forms))
+         (ok (and (fx= bad 0) exact big lim clr mv rec)))
+    (progn
+      (print (cat (if lim "[PASS]" "[FAIL]") " linear emit folds: 64 MiB string limit"))
+      (print (cat (if clr "[PASS]" "[FAIL]") " bulk fact clearing on shadowed symbols"))
+      (print (cat (if mv "[PASS]" "[FAIL]")
+                  " product boxing: tail-call links in both directions"))
+      (print (cat (if rec "[PASS]" "[FAIL]")
+                  " record type forms: head test before the list walk"))
+      (print (cat (if ok "[PASS] " "[FAIL] ") "linear emit folds: reference parity ("
+                  (str bad) " diffs), exact shapes " (if exact "ok" "BAD") ", 200k items in "
+                  (str (cdr r)) " ms" (if big "" " (BAD)")))
+      ok)))
+
+;; `s` doubled `k` times.
+(def- xal-st-double ((s str) (k i64)) -> str
+  (if (fx<= k 0) s (xal-st-double (cat s s) (fx- k 1))))
+
+;; Error text raised by thunk `f`, or its result's byte length.
+(def- xal-st-err-or-len (f) !try
+  (let ((r (xa-try f)))
+    (if (eq (at r 0) 'ok) (len (at r 1)) (at r 1))))
+
+;; Whether emitter `f`, whose fixed text is `k` bytes beside its operands `h` and `o`, builds a
+;; term of exactly 64 MiB and raises `want` one byte later.
+(def- xal-st-fit-p (h want f (k i64)) -> bool !try
+  (let ((o (sub h k 33554432)))
+    (and (equal (xal-st-err-or-len (lambda () (funcall f o))) 67108864)
+         (equal (xal-st-err-or-len (lambda () (funcall f (cat o "!")))) want))))
+
+;; Every linear emitter stops at Alien's 64 MiB string cap exactly where the replaced `cat`
+;; folds did, with their error: a term of exactly the cap builds, one more byte raises.
+(def- xal-st-fold-limit () -> bool !try
+  (let* ((h (xal-st-double "x" 25))
+         (want (xal-st-err-or-len (lambda () (cat h h "!")))))
+    (and (stringp want)
+         (xal-st-fit-p h want (lambda (o) (xal-emit-map-lit (list h o) "E")) 13)
+         (xal-st-fit-p h want (lambda (o) (xal-fold-infix "+" (list o) h)) 5)
+         (xal-st-fit-p h want (lambda (o) (xal-utd-arith-fold "+" (list o) h)) 15)
+         (xal-st-fit-p h want (lambda (o) (xal-aval-wrap-binds-rev (list (cons "v" h)) o)) 13)
+         (xal-st-fit-p h want (lambda (o) (xal-fold-left "f" (list o) h)) 5))))
+
+;; Clearing a symbol set drops exactly the facts mentioning one of its symbols, from every
+;; table of `vt` and in table order; unrelated facts and other keys stay.
+(def- xal-st-clear-syms () -> bool
+  (let* ((m (lambda (v) (put (put (put (map) 'a v) 'b v) 'c v)))
+         (ls (list (cons 'c 'd) (cons 'a 'c) (cons 'd 'b) (cons 'd 'e) (cons 'e '(at a 0))))
+         (vt0 (xal-st-put-all (map) '(0 1 2 3 4 6 9 11 17) (funcall m t)))
+         (vt1 (xal-st-put-all vt0 '(5 7 10 12 18) ls))
+         (vt2 (put (put (put vt1 13 (put (put (funcall m 'n) 'd 'b) 'e 'n)) 'a 'int) 'd 'int))
+         (r (xal-vt-clear-syms vt2 '(a b)))
+         (r1 (xal-vt-clear-nz vt2 'n))
+         (one (put (map) 'c t))
+         (kept (list (cons 'c 'd) (cons 'd 'e) (cons 'e '(at a 0)))))
+    (and (xal-st-all-eq r '(0 1 2 3 4 6 9 11 17) one)
+         (xal-st-all-eq r '(5 7 10 12 18) kept)
+         (equal (get r 13) (put (put (map) 'c 'n) 'e 'n))
+         (equal (get r1 13) (put (map) 'd 'b))
+         (not (has r 'a)) (has r 'd) (has r1 'a)
+         (equal (xal-vt-clear-syms vt2 nil) vt2)
+         (fx= (map-len (xal-vt-clear-syms (map) '(a))) 0))))
+
+;; Record type forms: exactly the proper lists headed by `record` or `!record`.
+(def- xal-st-rec-forms () -> bool
+  (and (xal-t15-rec-form-p '(record (:a i64))) (xal-t15-rec-form-p '(!record (:a i64)))
+       (xal-t15-rec-form-p '(record)) (not (xal-t15-rec-form-p '(rec (:a i64))))
+       (not (xal-t15-rec-form-p '(record (:a i64) . tail))) (not (xal-t15-rec-form-p 'record))
+       (not (xal-t15-rec-form-p nil)) (not (xal-t15-rec-form-p '((record) (:a i64))))))
+
+;; Puts `v` under every key of `ks`.
+(def- xal-st-put-all (m ks v)
+  (if (null ks) m (xal-st-put-all (put m (car ks) v) (cdr ks) v)))
+
+;; Whether every key of `ks` maps to `v` in `m`.
+(def- xal-st-all-eq (m ks v) -> bool
+  (or (null ks) (and (equal (get m (car ks)) v) (xal-st-all-eq m (cdr ks) v))))
+
+;; Whether boxing `forms` leaves the definition named `nm` with a boxed (symbol) return type.
+(def- xal-st-boxed-p (forms nm) -> bool
+  (let ((d (xal-st-find-def (xal-mv-box-forms forms) nm)))
+    (symbolp (nth 4 d))))
+
+;; First definition of `nm` in `forms`.
+(def- xal-st-find-def (forms nm)
+  (if (eq (nth 1 (car forms)) nm) (car forms) (xal-st-find-def (cdr forms) nm)))
+
+;; A tail call from a name defined twice (never boxed) is no use of its callee. Otherwise a
+;; dropped product definition also drops its boxed tail callers and tail callees, however far
+;; away, while members it does not reach by tail calls stay boxed.
+(def- xal-st-mv-spread () -> bool
+  (let* ((base '(def- p0 ((x i64)) -> (values i64 i64) (values x x)))
+         (p1 '(def- p1 ((x i64)) -> (values i64 i64) (if (fx< x 0) (p0 x) (values x 1))))
+         (p2 '(def- p2 ((x i64)) -> (values i64 i64) (p1 (fx+ x 1))))
+         (lone '(def- q ((x i64)) -> (values i64 i64)
+                  (bind ((a i64) (b i64)) (p0 x) (values b a))))
+         (use '(def u ((x i64)) (bind ((a i64) (b i64)) (q x) (fx+ a b))))
+         (bad-top '(def s ((x i64)) -> i64 (p2 x)))
+         (bad-low '(def s ((x i64)) -> i64 (fx+ 1 (p0 x))))
+         (all (list base p1 p2 lone use))
+         (dup (append all (list use '(def- d ((x i64)) -> (values i64 i64) (q x))
+                                '(def- d ((x i64)) -> (values i64 i64) (q x)))))
+         (top (append all (list bad-top)))
+         (low (append all (list bad-low))))
+    (and (xal-st-boxed-p all 'p0) (xal-st-boxed-p all 'p1) (xal-st-boxed-p all 'p2)
+         (xal-st-boxed-p all 'q) (not (xal-st-boxed-p dup 'q)) (xal-st-boxed-p dup 'p0)
+         (not (xal-st-boxed-p top 'p0)) (not (xal-st-boxed-p top 'p1))
+         (not (xal-st-boxed-p top 'p2)) (xal-st-boxed-p top 'q)
+         (not (xal-st-boxed-p low 'p0)) (not (xal-st-boxed-p low 'p1))
+         (not (xal-st-boxed-p low 'p2)) (xal-st-boxed-p low 'q))))
+
+;; Build N literal integer match arms `(0 0) ... (N-1 N-1)` tail-recursively for wide-match
+;; self-test fixtures.
+(def- xal-st-wide-match-arms ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xal-st-wide-match-arms (fx+ i 1) n (cons (cat "(" (str i) " " (str i) ") ") acc))))
+
+;; Build N small typed defs `(def g0 ((x i64)) -> i64 (fx+ x 0)) ...` for O(N) `tsigs`-cache
+;; regression testing.
+(def- xal-st-many-typed-defs ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (xal-st-many-typed-defs (fx+ i 1) n
+      (cons (cat "(def g" (str i) " ((x i64)) -> i64 (fx+ x " (str i) "))\n") acc))))
+
+;; Build a D-deep nested call string `open...open + leaf + close...close` in O(D) for
+;; regression tests.
+(def- xal-st-nest-str
+  ((open str) (d i64) (leaf str) (close str) (pfxs (list str)) (sfxs (list str))) -> str
+  (if (fx<= d 0)
+    (bytes-concat (xal-rev-append pfxs (cons leaf sfxs)))
+    (xal-st-nest-str open (fx- d 1) leaf close (cons open pfxs) (cons close sfxs))))
+
+;; Verify wide `match` extraction (1500 arms), 600 typed defs, and 1500-deep
+;; arithmetic/fix61 trees run in O(N).
+(def xal-st-wide-match () !io
+  (let* ((arms (xal-st-wide-match-arms 0 1500 nil))
+         (s1 (cat "(def wm ((x i64)) -> i64 (match x " arms "(_ 0)))\n"))
+         (s2 (cat "(def wm ((x i64)) -> i64 (match x " arms "(_ 1)))\n"))
+         (s3 (xal-st-many-typed-defs 0 600 nil))
+         (s4 (cat "(def da (x) " (xal-st-nest-str "(+ 1 " 1500 "x" ")" nil nil) ")\n"
+                  "(def dfx ((x i64)) -> i64 " (xal-st-nest-str "(fx+ 1 " 1500 "x" ")" nil nil)
+                  ")\n"))
+         (s5 "(def bad ((x int)) -> i64 (fx+ (+ x 1) 2))\n")
+         (p1 (xal-parse-lisp s1))
+         (p2 (xal-parse-lisp s2))
+         (p3 (xal-parse-lisp s3))
+         (p4 (xal-parse-lisp s4))
+         (p5 (xal-parse-lisp s5))
+         (ok
+           (if (and (car p1) (car p2) (car p3) (car p4) (car p5))
+             (bind (ok1 c1 _d1 _l1) (xal-translate-program-opts (cdr p1) "WideMatch1" t)
+               (bind (ok2 c2 _d2 _l2) (xal-translate-program-opts (cdr p2) "WideMatch2" t)
+                 (bind (ok3 c3 d3 _l3) (xal-translate-program-opts (cdr p3) "WideTyped" t)
+                   (bind (ok4 c4 _d4 _l4) (xal-translate-program-opts (cdr p4) "DeepArith" t)
+                     (bind (ok5 e5 _d5 _l5)
+                       (xal-translate-program-opts (cdr p5) "DeepArithNeg" t)
+                       (let ((i1 (if ok1 (string-find c1 "match:" 0) -1))
+                             (i2 (if ok2 (string-find c2 "match:" 0) -1)))
+                         (and ok1 ok2 ok3 ok4 (not ok5)
+                              (xal-str-contains-p e5 "fixnum-only operator fx+")
+                              (fx= d3 600) (xal-str-contains-p c3 "def g599_typed")
+                              (xal-str-contains-p c4 "def dfx_typed")
+                              (fx>= i1 0) (fx>= i2 0)
+                              (not (equal (sub c1 i1 (fx+ i1 48))
+                                     (sub c2 i2 (fx+ i2 48)))))))))))
+             nil)))
+    (xal-st-report "wide-match-linear-digest" ok
+      (if ok (cat "1500-arm match, 600 typed defs, and 1500-deep arith/fx trees extracted "
+                  "in O(N) with distinct Merkle digests")
+        "wide match, 600-def typed, or deep arith/fx extraction failed"))))
+
+;; Unit self-test for SCC and fuel membership across branching dependencies, cycles, and
+;; declaration orders.
+(def xal-st-callgraph-cycles () !io
+  (let* ((diamond (list (vec 'root) (vec 'left) (vec 'right) (vec 'leaf)))
+         (cg (put (put (put (map) 'root '(left right)) 'left '(leaf)) 'right '(leaf)))
+         (mixed (xal-append-fast diamond
+                  (list (vec 'wrapper) (vec 'first) (vec 'second) (vec 'self))))
+         (mixed-cg (put (put (put (put cg 'wrapper '(first leaf))
+                              'first '(second)) 'second '(first)) 'self '(self)))
+         (forward (xal-find-cycles mixed mixed-cg))
+         (backward (xal-find-cycles (reverse mixed) mixed-cg))
+         (fuel-cg (put (put (put mixed-cg 'second '(first helper)) 'helper '(self leaf)) 'outer
+                    '(wrapper)))
+         (fuel-ok (bind (nf mut) (xal-fuel-closures fuel-cg forward)
+                    (and (fx= (len nf) 6) (fx= (len mut) 4)
+                         (has nf 'outer) (has nf 'wrapper) (has mut 'helper)
+                         (not (has mut 'wrapper)) (not (has nf 'leaf))
+                         (eq (get nf 'first) 'mutual) (eq (get mut 'self) 'self))))
+         (pass (and fuel-ok (fx= (len (xal-find-cycles diamond cg)) 0)
+                    (fx= (len (xal-find-cycles (reverse diamond) cg)) 0)
+                    (fx= (len forward) 3)
+                    (eq (get forward 'first) 'mutual)
+                    (eq (get forward 'second) 'mutual)
+                    (eq (get forward 'self) 'self)
+                    (null (get forward 'wrapper))
+                    (null (get forward 'leaf))
+                    (fx= (len backward) 3)
+                    (eq (get backward 'first) 'mutual)
+                    (eq (get backward 'second) 'mutual)
+                    (eq (get backward 'self) 'self)
+                    (null (get backward 'wrapper))
+                    (null (get backward 'leaf)))))
+    (xal-st-report "callgraph-cycles" pass
+      (if pass (cat "diamond, mutual and self recursion in both declaration orders; fuel "
+                    "closure stays in its partition")
+        "incorrect cycle or fuel membership"))))
+
+;; ---- Vector return lengths: what each definition waits for and the order of the visits
+
+;; Rows `(hard soft body)`: the candidates the returned length of `body` needs, and those that
+;; a condition or an integer of it may use. Candidates are `f` and `u8-vec-copy`, which take
+;; anything, `g`, whose parameter has a known length, and `h`, where only one of two
+;; definitions has. Calls and scopes.
+(def- xal-st-need-rows () '(
+    ((f) () (f x)) (() () p) (() () 7) (() () (k x)) (() () ((f x) 1)) (() () (f x . y))
+    (() () (k (f x))) (() () (i64-vec-from-list (f x))) ((f) () (f x x (g p)))
+    ((f g) () (g (f x))) ((f) () (f (g p))) ((f g) () (g (g (f x)))) ((h) (f) (h (f x)))
+    ((h) () (h 4)) (() () '(f x)) ((f) () (progn (g p) (f x))) ((h) () (progn '(g p) (h x)))
+    ((f) () (with-arena p (f x))) (() () (progn (f x) p)) (() () (progn)) (() () (let))
+    (() () (let a (f x))) (() () (let () (f x) p)) ((f) () (let* ((a (f x)) (b (g a))) a))
+    ((f g) () (let* ((a (f x)) (b (g a))) b)) ((f) () (let* ((a p) (b (f x)) (c b)) c))
+    (() () (let* ((a (f x)) (a (i64-vec-set p 0 1))) a))
+    ((f) () (let* ((a (f x)) (b a) (a p)) b)) ((f) () (let ((a (f x))) (let ((a p) (b a)) b)))
+    (() () (let ((a (f x))) (let* ((a p) (b a)) b)))
+    (() () (let ((a p)) (let ((a (f x)) (b a)) b))) ((f) () (par-let ((a (f x))) a))
+    (() () (par-let ((a p) (b a)) b)) ((f) () (let (((a (i64-vec 4)) (f x))) a))
+    (() () (let ((b) (a (f x))) a)) ((f) () (let ((a (f x)) (b)) a))
+    (() () (let ((b p p) (a (f x))) a)) (() () (let ((nil p) (a (f x))) a))
+    ((f g) () (let ((a p) (b (f x))) (let ((c (g p))) (if x b c))))
+    ((f g) () (let ((a (f x))) (let ((b (g p))) (if x a b)))) ((f g) () (if x (f x) (g p)))
+    (() () (if (f x) p p)) ((h) (f g) (if (f x) p (h (g p))))))
+
+;; More of them: operators, conditions, additions and integers.
+(def- xal-st-need-rows-b () '(
+    ((f g) () (vec-append (f x) (g p)))
+    ((f g) () (vec-append (i32-vec-add (f x) p) (i32-vec-add p (g p))))
+    ((f) () (vec-tail (i32-vec-add (f x) p)))
+    (() (f) (let ((a (vec-tail (i32-vec-add (f x) p)))) a))
+    (() (f) (let ((a (vec-append (i32-vec-add (f x) p) p))) a))
+    (() (f) (let ((a (i32-vec-add (f x) p))) a)) (() (f) (let ((a (f32-vec-add p (f x)))) a))
+    (() (f) (let ((a (i32-vec-set (i32-vec-add (f x) p) 0 1))) a))
+    ((f g) () (let ((a (g (i32-vec-add (f x) p)))) a))
+    (() (f) (let ((a (vec-take (i32-vec-add (f x) p) 1))) a))
+    ((f g) () (i32-vec-add (f x) (g p))) ((f g) () (f32-vec-add (f x) (g p)))
+    ((f) () (i64-vec-set (f x) 0 (g p))) ((f) () (i32-vec-set (f x) 0 1))
+    ((f) () (u8-vec-set (f x) 0 1)) ((f) () (f32-vec-set (f x) 0 1))
+    ((f) () (f32-vec-scale (f x) 2)) ((f) () (put (f x) 0 1)) ((f) () (vec-push (f x) (g p)))
+    ((f) () (vec-tail (f x))) ((f) () (vec-sub (f x) 0 1)) ((g) (f) (vec-sub (g p) 0 (f x)))
+    ((g) (f) (vec-sub (g p) (f x) 1)) ((f) () (vec-take (f x) 1))
+    ((g) (f) (vec-take (g p) (f x))) ((f) () (vec-drop (f x) 1))
+    ((g) (f) (vec-drop (g p) (f x))) (() () (i64-vec-make 4 (f x)))
+    ((f) () (i64-vec-make (i64-vec-len (f x)) 0)) (() (f) (i32-vec-make (f x) 0))
+    (() (f) (i64-vec-make f 0)) (() () (i64-vec-make '(f) 0))
+    (() (f) (let ((n (f x))) (i64-vec-make n 0))) (() () (let ((n 4)) (i64-vec-make n 0)))
+    ((g) () (let ((n (i64-vec-len (f x)))) (if (= n 4) (i64-vec-make 4 0) (g p))))
+    (() () (with-arena-2 (f x))) (() () (vec-len (f x)))
+    ((g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) a (g p))))
+    ((f) (f) (let ((a (f x))) (if (fx= (i64-vec-len a) 4) a a)))
+    ((f g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (g p) a)))
+    ((g) (f) (let ((a (f x))) (if (not (= (i64-vec-len a) 4)) (g p) a)))
+    ((f g) (f) (let ((a (f x))) (if (not (= (i64-vec-len a) 4)) a (g p))))
+    ((g) (f) (let ((a (f x))) (if (not (not (= (i64-vec-len a) 4))) a (g p))))
+    ((g) (f) (let ((a (f x))) (if (and (null x) (= (i64-vec-len a) 4)) a (g p))))
+    ((f g) (f) (let ((a (f x))) (if (and (= (i64-vec-len a) 4) (null x)) (g p) a)))
+    ((f g) () (let ((a (f x))) (if (or (null x) (= (i64-vec-len a) 4)) a (g p))))
+    ((g) (f) (let ((a (f x))) (if (or (null x) (not (= (i64-vec-len a) 4))) (g p) a)))
+    ((f g) () (let ((a (f x))) (if (and) a (g p))))
+    ((f g) () (let ((a (f x))) (if (= x 4) a (g p))))
+    ((g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (if x a (g p)) (g p))))
+    ((f g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (if (= x 1) (g p) (f a)) (g p))))
+    ((f) () (let ((a (f x))) (if (= (i64-vec-len a) 4) (f a) (let ((b a)) b))))
+    ((g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (let ((b a)) b) (g p))))
+    ((g) (f) (let* ((a (f x)) (b a)) (if (= (i64-vec-len b) 4) a (g p))))
+    ((g) (f) (let* ((a (f x)) (b a)) (if (= (i64-vec-len a) 4) b (g p))))
+    ((f g) () (let ((a (f x))) (if (fx< (i64-vec-len a) 5) a (g p))))
+    ((g) (f) (let ((a (f x))) (if (fx< (i64-vec-len a) 5) (let ((b a)) b) (g p))))
+    ((g) (f) (let ((a (f x))) (if (> (i64-vec-len a) 5) (g p) (let () a))))
+    ((f g) () (let ((a (f x))) (if (null (i64-vec-len a)) (let () a) (g p))))
+    ((f g) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (g p) (let () a))))
+    ((g) (f) (let ((a (f x))) (if (= (i64-vec-len p) (i64-vec-len a)) p (g p))))
+    ((g h) (f) (let ((a (f x))) (if (= (i64-vec-len a) 4) (h 4) (g p))))
+    (() (f g) (let* ((a (g p)) (n (i32-vec-len a)) (s (i32-vec-add a (f x)))) a))
+    (() (f g) (let* ((a (g p)) (s (i32-vec-set (i32-vec-add a (f x)) 0 1))) a))
+    ((g) () (let* ((a (g p)) (s (vec-append (i32-vec-add a (f x)) p))) a))
+    ((h) (f g) (let* ((a (g p)) (s (i32-vec-add a (f x)))) (h 4)))
+    ((g) (f) (let ((s (i32-vec-add a (f x))) (a (g p))) (let ((a p)) (g a))))
+    ((u8-vec-copy) () (u8-vec-copy (f x)))
+    ((u8-vec-copy) () (let ((a (u8-vec-copy (f x)))) a))
+    ((g) (f) (let ((a (f x))) (let ((b (if (= (i64-vec-len a) 4) a (g p)))) b)))
+    ((f g) (f) (let ((a (f x))) (let ((b a))
+      (if (= (i64-vec-len a) 4) (vec-append b b) (g b)))))
+    ((g) (f) (let* ((a (f x)) (b (vec-tail a))) (if (fx= (i64-vec-len b) 4) b (g p))))
+    ((f h) (g) (let ((a (f x)) (b (g p))) (if (fx= (i64-vec-len b) 4) a (h 4))))
+    ((f) (f) (let ((a (f x))) (if (fx>= (i64-vec-len a) 4) (if x (let ((b a)) b) a) a)))
+    ((f g) (f) (let ((a (f x))) (if (or (fx<= x 4) (fx= x 4)) a (let ((b a))
+      (if (= (i64-vec-len a) 4) (g p) b)))))
+    ((g h) (f) (let ((a (f x))) (if (or (fx<= x 4) (fx> x 9)) (h 4) (let ((b a))
+      (if (= (i64-vec-len a) 4) (g p) b)))))
+    (() (f) (let ((a (i32-vec-add p p))) (if (fx= x (i64-vec-len (f x))) a a)))
+    ((h) (f) (let ((a (f x))) (let ((b (let ((c a)) c))) (if (= (i64-vec-len a) 4) b (h 4)))))
+    ((f) () (i64-vec-make (+ (i64-vec-len (f x)) 1) 0))
+    ((f) () (i64-vec-make (- 9 (i64-vec-len (f x))) 0))
+    ((f g) () (i64-vec-make (+ (i64-vec-len (f x)) (i64-vec-len (g p))) 0))
+    (() (f) (i64-vec-make (+ (i64-vec-len (f x)) x) 0))
+    (() (f) (i64-vec-make (- (i64-vec-len (f x))) 0))
+    (() (f) (i64-vec-make (+ (i64-vec-len (f x)) (i64-vec-len p)) 0))
+    (() (f) (i64-vec-make (+ (i64-vec-len (f x)) 1 2) 0))
+    (() (f) (i64-vec-make (fx+ (i64-vec-len (f x)) 1) 0))
+    ((f) () (let ((a (f x))) (i64-vec-make (i64-vec-len a) 0)))
+    ((f) () (let* ((a (f x)) (n (i64-vec-len a))) (i64-vec-make (+ n n) 0)))
+    (() (f) (let* ((a (f x)) (b a)) (i64-vec-make (i64-vec-len b) 0)))
+    (() (f) (let* ((a (f x)) (n (i64-vec-len a)) (m n)) (i64-vec-make m 0)))
+    ((f) () (let* ((n (i64-vec-len (f x))) (x (h 4))) (i64-vec-make n 0)))
+    ((h) (f g) (let ((a (f x)))
+      (if (fx< (i64-vec-len a) 5) (i64-vec-make (i64-vec-len (g p)) 0) (h 4))))
+    (() () (let ((a (f x))) (if (fx< x 5) (i64-vec-make 4 0)
+      (let ((n 4)) (i64-vec-make n 0)))))
+    ((f) () (let ((a (f x)))
+      (if (= (i64-vec-len a) 4) (i64-vec-make 4 0) (i64-vec-make (i64-vec-len a) 0))))
+    ((f) (f) (let* ((a (f x)) (s (i64-vec-make (i64-vec-len a) 0)))
+      (if (= (i64-vec-len a) 4) s s)))
+    ((h) (f g) (let ((a (f x))) (if (= (i64-vec-len a) 4)
+      (let ((s (i64-vec-make (i64-vec-len (g p)) 0))) s) (h 4))))
+    ((u8-vec-copy) () (i64-vec-make (i64-vec-len (u8-vec-copy x)) 0))
+    (() (f) (i64-vec-make (i64-vec-len (vec-tail (f x))) 0))
+    (() (f) (i64-vec-make (vec-len (f x)) 0)) (() () (i64-vec-make (i64-vec-len (k x)) 0))
+    (() (f) (i64-vec-make (i64-vec-len (f x) 1) 0))
+    (() (f) (i64-vec-make (i64-vec-len ((f x))) 0)) ((h) (f) (h (i64-vec-len (f x))))
+    (() (f) (let ((a (i32-vec-add (i64-vec-len (f x)) p))) a))
+    ((f g) () (vec-take (g p) (i64-vec-len (f x))))
+    ((f g h) () (vec-sub (g p) (i64-vec-len (f x)) (i64-vec-len (h 4))))
+    (() (f) (let ((a (vec-append (i32-vec-add p (f x)) p))) a))
+    ((g) () (let ((a (f x))) (if (= (i64-vec-len a) 4) (g) p)))
+    ((g) (f) (let ((a (f x))) (if (and (= (i64-vec-len a) 4) (fx< x 5)) a (g p))))
+    (() (f g) (let* ((a (g p)) (s (f32-vec-add a (f x)))) a))
+    ((g) () (let* ((a (g p)) (s (i32-vec-set a 0 1))) a))
+    ((f) () (let* ((a (f x)) (s (i32-vec-set . y))) a)) ((f g) () (if (not . x) (f x) (g p)))
+    ((f g) () (i64-vec-make (i64-vec-len (g (i64-vec-make (i64-vec-len (f x)) 0))) 0))
+    (() (f g h) (let* ((a (g p))
+      (s (i32-vec-set (i32-vec-add a (f x)) 0 (i64-vec-len (h 4))))) a))
+    (() () (i64-vec-make (+ 1 . x) 0))))
+
+;; First row of `rows` that `xal-ret-vlen-needs` answers differently, or nil.
+(def- xal-st-need-bad (rows im)
+  (if (null rows)
+    nil
+    (let ((r (xal-ret-vlen-needs (list (nth 2 (car rows))) im)))
+      (if (and (equal (map-keys (car r)) (nth 0 (car rows)))
+               (equal (map-keys (cdr r)) (nth 1 (car rows))))
+        (xal-st-need-bad (cdr rows) im)
+        (list (map-keys (car r)) (map-keys (cdr r)) (car rows))))))
+
+;; Every row, 40 bindings that each read the one before twice, and the argument modes of
+;; names defined up to three times.
+(def- xal-st-needs () -> bool !io
+  (let* ((im (xal-st-put-all (put (put (map) 'g '(4)) 'h '(o)) '(f u8-vec-copy) '(nil)))
+         (bad (or (xal-st-need-bad (xal-st-need-rows) im)
+                  (xal-st-need-bad (xal-st-need-rows-b) im)
+                  (xal-st-need-bad
+                    (list (list '(f) nil (xal-st-twice 40 'a))) im))))
+    (if (null bad) nil (print (cat "vector length needs: " (format-sexp bad))))
+    (and (null bad) (null (xal-st-need-bad (xal-st-bound-rows) im))
+         (equal (xal-ret-vlen-join '(4 nil 4 nil o o) '(5 nil nil 4 4 nil) nil)
+                '(4 nil o o o o))
+         (equal (xal-ret-vlen-join '(4 nil) nil nil) '(o nil))
+         (equal (xal-ret-vlen-join nil '(nil 4) nil) '(nil o))
+         (equal (xal-ret-vlen-names
+                  (xal-list-map (lambda (r) (vec (car r) nil nil (cdr r)))
+                    '((a) (b i64 (i64-vec 4)) (c (i64-vec 4) i64) (c (i64-vec 5)) (d)
+                      (e (i64-vec 4)) (d i64 (i64-vec 4)) (e i64) (e (i64-vec 4))))
+                  (map))
+                (xal-st-put-each (map)
+                  '((a) (b nil 4) (c 4 nil) (d nil o) (e o)))))))
+
+;; Puts the pairs `kvs` into `m`.
+(def- xal-st-put-each (m kvs)
+  (if (null kvs) m (xal-st-put-each (put m (car (car kvs)) (cdr (car kvs))) (cdr kvs))))
+
+;; Rows with each comparison above a `let`: its bound may give a vector made there a length.
+(def- xal-st-bound-rows ()
+  (xal-list-map
+    (lambda (op)
+      (list '(h) '(f)
+        (list 'let '((a (f x)))
+          (list 'if (list op '(i64-vec-len a) 4) '(let ((b a)) b) '(h 4)))))
+    '(< > <= >= fx< fx> fx<= fx>=)))
+
+;; `body` below `i` bindings of `a` that read the previous one twice, the first being `(f x)`.
+(def- xal-st-twice ((i i64) body)
+  (if (fx<= i 0)
+    (list 'let '((a (f x))) body)
+    (xal-st-twice (fx- i 1) (list 'let '((a (if x a a))) body))))
+
+;; Rows `(expr part)`: the part of `expr` that keeps it from having length 4, where `f` returns
+;; 4 elements, `g` 5 and `h` is unknown.
+(def- xal-st-blame-rows () '(
+    ((f x) nil) ((g x) (g x)) ((h x) (h x)) (q q) (nil nil) ((if x (f x) (f x)) nil)
+    ((if x (h x) (g x)) (if x (h x) 'nil)) ((if x (f x) (g x)) (if x 'nil (g x)))
+    ((if x (if y (g x) (f x)) (h x)) (if x 'nil (h x)))
+    ((if x (if y (g x) (f x)) (f x)) (if x (if y (g x) 'nil) 'nil))
+    ((if x (let () (g x)) (h x)) (if x 'nil (h x)))
+    ((if x (h x) (if y (g x) (f x))) (if x (h x) 'nil))
+    ((if x (f x) (if y (f x) (h x))) (if x 'nil (if y 'nil (h x))))
+    ((if x (h x)) (if x (h x))) ((progn (h x) (f x)) nil) ((progn (f x) (h x)) (h x))
+    ((with-arena x (h x)) (h x)) ((progn) (progn)) ((let) (let)) ((let ()) (let ()))
+    ((let x (f x)) (let x (f x))) ((if x (f x) (f x) . y) (if x (f x) (f x) . y))
+    ((let ((a (f x))) a) nil) ((let ((a (g x))) x a) (let ((a (g x))) a))
+    ((let* ((a (f x)) (b a)) (if x a (if b (h a) b)))
+     (let* ((a (f x)) (b a)) (if x 'nil (if b (h a) 'nil))))
+    ((let ((a (g x))) (let ((a (f x)) (b a)) b))
+     (let ((a (g x))) (let ((a (f x)) (b a)) b)))
+    ((let ((a (g x))) (let* ((a (f x)) (b a)) b)) nil)
+    ((let ((a (f x)) (b (g x))) (let* ((a b)) a)) (let ((a (f x)) (b (g x))) (let* ((a b)) a)))
+    ((if x (f x) (f x) 3) (if x (f x) (f x) 3))
+    ((let ((a (h x)) (b a)) (if (= (i64-vec-len a) 4) b (f x)))
+     (let ((a (h x)) (b a)) (if (= (i64-vec-len a) 4) b 'nil)))
+    ((par-let ((a (g x))) (if x a (f x))) (par-let ((a (g x))) (if x a 'nil)))
+    ((par-let ((a (f x))) (progn 1 a)) nil) ((if (= (i64-vec-len q) 4) q (f x)) nil)
+    ((if (= (i64-vec-len q) 4) (f x) q) (if (= (i64-vec-len q) 4) 'nil q))
+    ((if (not (= (i64-vec-len q) 4)) (f x) q) nil)
+    ((let ((a (h x)) (n (i64-vec-len a))) (if (= n 4) (h n) (f x)))
+     (let ((a (h x)) (n (i64-vec-len a))) (if (= n 4) (h n) 'nil)))
+    ((let* ((a (h x)) (b a)) (if (= (i64-vec-len b) 4) a (f x))) nil)
+    ((let ((a (h x))) (let ((n (i64-vec-len a)) (a (h x))) (if (= n 4) a (f x))))
+     (let ((a (h x))) (let ((n (i64-vec-len a)) (a (h x))) (if (= n 4) a 'nil))))
+    ((vec-append (f x) (if x (g x) (g x))) (vec-append (f x) (if x (g x) (g x))))))
+
+;; Whether `xal-ret-vlen-blame` answers every row of `rows`.
+(def- xal-st-blame (rows vt) -> bool !io
+  (cond
+    ((null rows) t)
+    ((equal (xal-ret-vlen-blame (list (vec (car (car rows)) vt nil)) 4) (cadr (car rows)))
+     (xal-st-blame (cdr rows) vt))
+    (t (progn (print (cat "vector length part: " (format-sexp (car rows)))) nil))))
+
+;; Reference for `xal-collect-defun-ret-vlens`: passes over `all` in source order, each trying
+;; every definition whose name is not verified, until one (`hit`) adds nothing.
+(def- xal-st-ref-vlens (ds all acc (hit bool))
+  (if (null ds)
+    (if hit (xal-st-ref-vlens all all acc nil) acc)
+    (let ((d (car ds)))
+      (if (or (has acc (at d 0)) (not (xal-ret-vlen-cand-p d))
+              (not (xal-ret-vlen-ok-p d (map) (map) acc)))
+        (xal-st-ref-vlens (cdr ds) all acc hit)
+        (xal-st-ref-vlens (cdr ds) all
+          (put acc (at d 0) (cons (xal-packed-vec-type-len (at d 4))
+                                  (xal-param-vlens-list (at d 3) nil))) t)))))
+
+;; Programs `((name body) ...)` of one-argument functions returning 4 elements, `g` taking such
+;; a vector, that need more than one check of `a`: for another operand of an addition, for a
+;; callee that another arm mentions in a condition, and for the first verified of two names.
+(def- xal-st-order-rows () '(
+    ((a (let ((s (i32-vec-add p (h x)))) (g s))) (h (e x)) (e (i32-vec-make 4 0))
+     (g (i32-vec-make 4 0)))
+    ((a (let* ((b (f x)) (c (h x)))
+          (if (= (i32-vec-len c) 4) b (if (= (i32-vec-len b) 4) (h x) (h x)))))
+     (f (e x)) (e (i32-vec-make 4 0)) (h (i32-vec-make 4 0)))
+    ((a (i32-vec-make (- (i32-vec-len (f x)) (- (i32-vec-len (h x)) (i32-vec-len (e x)))) 0))
+     (h (f x)) (f (e x)) (e (i32-vec-make 4 0)))
+    ((a (if (= (i32-vec-len (f x)) 4) (h x) (e x))) (f (h x)) (f (e x)) (h (f x))
+     (e (i32-vec-make 4 0)))))
+
+;; Whether each program of `rows` has all its names verified, as the reference says.
+(def- xal-st-orders (rows) -> bool !io
+  (if (null rows)
+    t
+    (let* ((ds (xal-list-map
+                 (lambda (r)
+                   (vec (car r) '(x) (cdr r) (if (eq (car r) 'g) '((i32-vec 4)) '(i64))
+                        '(i32-vec 4) nil nil nil nil nil nil nil nil))
+                 (car rows)))
+           (r (xal-collect-defun-ret-vlens ds (map) (map))))
+      (if (and (equal r (xal-st-ref-vlens ds ds (map) nil))
+               (fx= (map-len r) (map-len (xal-ret-vlen-names ds (map)))))
+        (xal-st-orders (cdr rows))
+        (progn (print (cat "vector length order: " (format-sexp (car rows)))) nil)))))
+
+;; Pseudo-random number for choice `k` below the seed `s`.
+(def- xal-st-mix ((s i64) (k i64)) -> i64
+  (let ((h (fx* (fx+ (fx* s 31) (fx+ k 7)) 2654435761)))
+    (fxand (fxxor h (fxshr h 17)) 1152921504606846975)))
+
+;; Pseudo-random element of `xs`.
+(def- xal-st-pick ((s i64) xs)
+  (nth (fxmod (xal-st-mix s 1) (length xs)) xs))
+
+;; Random vector that is no `if` or `let`.
+(def- xal-st-rnd-atom ((s i64))
+  (xal-st-pick s '(a b c s a b c s p (f x) (h x) (e x) (g p) (g a) (g (f x)) (g (h x))
+                   (vec-tail b) (i32-vec-make 4 0) (i32-vec-make 5 0) (i32-vec-make n 0))))
+
+;; Random integer.
+(def- xal-st-rnd-int ((s i64))
+  (xal-st-pick s '(n m x 4 4 5 (i32-vec-len a) (i32-vec-len b) (i32-vec-len c)
+                   (i32-vec-len s) (i32-vec-len (f x)) (i32-vec-len (g a))
+                   (+ (i32-vec-len a) (i32-vec-len b)) (- (i32-vec-len (f x)) 0) (+ n m))))
+
+;; Random condition with `d` levels of connectives.
+(def- xal-st-rnd-cond ((s i64) (d i64))
+  (let ((k (fxmod (xal-st-mix s 2) 8))
+        (a (xal-st-mix s 3))
+        (b (xal-st-mix s 4)))
+    (cond
+      ((and (fx> d 0) (fx= k 0)) (list 'not (xal-st-rnd-cond a (fx- d 1))))
+      ((and (fx> d 0) (fx< k 3))
+       (list (if (fx= k 1) 'and 'or) (xal-st-rnd-cond a (fx- d 1))
+             (xal-st-rnd-cond b (fx- d 1))))
+      ((fx= k 3)
+       (let ((n (xal-st-rnd-int a)) (v (xal-st-pick b '(4 5))))
+         (list 'and (list 'fx>= n v) (list 'fx<= n v))))
+      (t (list (xal-st-pick s '(= fx= fx= = fx< > fx>= <=)) (xal-st-rnd-int a)
+               (xal-st-rnd-int b))))))
+
+;; `n` random bindings.
+(def- xal-st-rnd-binds ((s i64) (n i64) (d i64) acc)
+  (if (fx= n 0)
+    acc
+    (let* ((nm (xal-st-pick s '(a b c s n m a b c s)))
+           (a (xal-st-mix s 5))
+           (e (if (or (eq nm 'n) (eq nm 'm)) (xal-st-rnd-int a) (xal-st-rnd-expr a d))))
+      (xal-st-rnd-binds (xal-st-mix s 6) (fx- n 1) d (cons (list nm e) acc)))))
+
+;; Random vector with `d` levels of `if`, `let` and operators.
+(def- xal-st-rnd-expr ((s i64) (d i64))
+  (let ((k (fxmod (xal-st-mix s 7) 12))
+        (a (xal-st-mix s 8))
+        (b (xal-st-mix s 9)))
+    (cond
+      ((or (fx= d 0) (fx< k 2)) (xal-st-rnd-atom s))
+      ((fx< k 5)
+       (list 'if (xal-st-rnd-cond s 2) (xal-st-rnd-expr a (fx- d 1))
+             (xal-st-rnd-expr b (fx- d 1))))
+      ((fx< k 9)
+       (list (xal-st-pick s '(let* let* let par-let))
+             (xal-st-rnd-binds a (fx+ 1 (fxmod b 4)) (fx- d 1) nil)
+             (xal-st-rnd-expr b (fx- d 1))))
+      ((fx= k 9) (list 'i32-vec-set (xal-st-rnd-expr a (fx- d 1)) 0 1))
+      ((fx= k 10)
+       (list (xal-st-pick s '(i32-vec-add i32-vec-add vec-append)) (xal-st-rnd-atom a)
+             (xal-st-rnd-expr b (fx- d 1))))
+      (t (list (xal-st-pick s '(i32-vec-make vec-take)) (xal-st-rnd-int a) 0)))))
+
+;; `n` random definitions, some of one name.
+(def- xal-st-rnd-defs ((s i64) (n i64) acc)
+  (if (fx= n 0)
+    acc
+    (let* ((nm (xal-st-pick s '(f f f f f h h h e e e g g g g t t t t)))
+           (a (xal-st-mix s 10))
+           (ln (xal-st-pick a '(4 4 5)))
+           (ty (cond ((eq nm 'g) (xal-st-pick a '((i32-vec 4) (i32-vec 4) (i32-vec 5) i64)))
+                     (t 'i64)))
+           (e (if (fx< (fxmod a 7) 2)
+                (list 'i32-vec-make ln 0)
+                (xal-st-rnd-expr a (fxmod a 4)))))
+      (xal-st-rnd-defs (xal-st-mix s 11) (fx- n 1)
+        (cons (vec nm (if (eq nm 'g) '(p) '(x)) (list e) (list ty) (list 'i32-vec ln)
+                   nil nil nil nil nil nil nil nil)
+              acc)))))
+
+;; Number of random programs from seed `s` to `n` with at least one verified length, or -1
+;; after a difference from the reference.
+(def- xal-st-vlens-diff ((s i64) (n i64) (hits i64)) -> i64 !io
+  (if (fx>= s n)
+    hits
+    (let* ((ds (xal-st-rnd-defs (xal-st-mix s 12) (fx+ 2 (fxmod s 6)) nil))
+           (want (xal-st-ref-vlens ds ds (map) nil)))
+      (if (equal (xal-collect-defun-ret-vlens ds (map) (map)) want)
+        (xal-st-vlens-diff (fx+ s 1) n (if (fx= (map-len want) 0) hits (fx+ hits 1)))
+        (progn (print (cat "vector lengths differ at seed " (str s) ": " (format-sexp ds)))
+               -1)))))
+
+;; The verified lengths of these and of random programs are those of the source-order passes.
+(def- xal-st-vlens () -> bool !io
+  (and (xal-st-orders (xal-st-order-rows)) (fx> (xal-st-vlens-diff 0 12000 0) 6000)))
+
+;; ---- Record rewriting without a stack frame per pair
+
+;; Whether the forms on `xs` and `ys` are equal, however deep.
+(def- xal-st-same (xs ys) -> bool
+  (cond
+    ((null xs) (null ys))
+    ((and (pairp (car xs)) (pairp (car ys)))
+     (xal-st-same (cons (car (car xs)) (cons (cdr (car xs)) (cdr xs)))
+       (cons (car (car ys)) (cons (cdr (car ys)) (cdr ys)))))
+    (t (and (equal (car xs) (car ys)) (xal-st-same (cdr xs) (cdr ys))))))
+
+;; `n` levels around `e`: lists nested in the second element, or the elements of one list.
+(def- xal-st-around ((n i64) (deep bool) e)
+  (cond
+    ((fx<= n 0) e)
+    (deep (xal-st-around (fx- n 1) deep (list 'a e 'b)))
+    (t (xal-st-around (fx- n 1) deep (cons 'a e)))))
+
+;; `n` record fields.
+(def- xal-st-fields ((n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (xal-st-fields (fx- n 1) (cons (list (sym (cat ":k" (str n))) 'i64) acc))))
+
+;; `xal-t15-rw-types` of `e` in an empty context.
+(def- xal-st-rw (e)
+  (xal-t15-rw-types e (xal-t15-rctx (map) (map) (map) (map) (map) (map))))
+
+;; Rewrites a record below `n` pairs, in a list of `n` elements, in quoted data and next to
+;; the tail of a dotted list, and a record with `n` fields or with a predicate of `n`
+;; arguments: 1 when each result is exact.
+(def rw-deep ((n i64)) -> i64
+  (let* ((r '(record (:a i64)))
+         (s (at (xal-st-rw r) 1))
+         (ok (lambda (e want)
+               (let ((o (xal-st-rw e)))
+                 (and (at o 0) (xal-st-same (list (at o 1)) (list want))))))
+         (pred (lambda (e)
+                 (let ((o (xal-st-rw (list 'record (list ':a (list 'i64 'x e))))))
+                   (at (car (at (get (at (at o 2) 1) (str (at o 1))) 2)) 5)))))
+    (if (and (symbolp s)
+             (funcall ok (xal-st-around n t r) (xal-st-around n t s))
+             (funcall ok (xal-st-around n nil (list r)) (xal-st-around n nil (list s)))
+             (funcall ok (xal-st-around n nil (cons r 'z)) (xal-st-around n nil (cons s 'z)))
+             (funcall ok (xal-st-around n t (list 'quote r))
+               (xal-st-around n t (list 'quote r)))
+             (symbolp (at (xal-st-rw (cons 'record (xal-st-fields n nil))) 1))
+             (xal-st-same (funcall pred (xal-st-around n nil '(x x)))
+               (list (xal-st-around n nil '(__xal_fld __xal_fld)))))
+      1 0)))
+
+;; Order and errors of the record rewriting, and a substitution that leaves quoted data and
+;; the tail of a dotted list alone.
+(def- xal-st-rw-cases () -> bool
+  (let* ((o (xal-st-rw (list 'k '(record (:b i64)) (list '(record (:a i64)) 'x)
+                         '(record (:a)) '(record x))))
+         (ab (xal-st-rw '((record (:b i64)) . (!record (:a i64) &open))))
+         (sub (lambda (e) (xal-t15-subst-sym-list e 'x '(x y)))))
+    (and (null (at o 0))
+         (equal (at o 1) (cat "Type error: malformed record field (:a), expected (:key T) or "
+                              "(:key :opt T)"))
+         (fx= (map-len (at (at o 2) 1)) 2)
+         (at ab 0) (symbolp (car (at ab 1))) (symbolp (cdr (at ab 1)))
+         (equal (at (xal-st-rw '(record record (:a i64) . x)) 1)
+                (cons 'record (cons 'record '((:a i64) . x))))
+         (equal (funcall sub '(x (x . x) 'x (a quote x) . x))
+                '((x y) ((x y) . x) 'x (a quote (x y)) . x))
+         (equal (xal-t15-subst-sym-list '(x (a x)) 'x 'x) '(x (a x)))
+         (equal (funcall sub '(quote x)) '(quote (x y)))
+         (equal (funcall sub 'x) 'x))))
+
+;; `n` records, each the field of the next.
+(def- xal-st-rec-nest ((n i64))
+  (if (fx<= n 1) '(record) (list 'record (list ':a (xal-st-rec-nest (fx- n 1))))))
+
+;; Names of the canonical records, which hash their fields, and errors of those outside the
+;; model.
+(def- xal-st-rec-names () -> bool
+  (let ((nm (lambda (e) (str (at (xal-st-rw e) 1)))))
+    (and (equal (funcall nm '(record)) "__xal_rec_616b5815")
+         (equal (funcall nm '(record &open)) "__xal_rec_3dae0d07")
+         (equal (funcall nm '(record (:b i64) (:a str))) "__xal_rec_d267a9bc")
+         (equal (funcall nm '(!record (:a str) (:b i64) &open)) "__xal_rec_a7332ce2")
+         (equal (funcall nm '(record (:a :opt i64))) "__xal_rec_098de6b2")
+         (equal (funcall nm '(record (:a (i64 x (fx> x 0))))) "__xal_rec_7fe080d0")
+         (equal (funcall nm '(record (:a (? i64)) (:b (record (:c i64)))))
+                "__xal_rec_2a2d918a")
+         (equal (funcall nm '(record (:a (vec (record (:b i64))))))
+                "Unmodelled record operation: record nested inside a container")
+         (at (xal-st-rw (xal-st-rec-nest 17)) 0)
+         (equal (funcall nm (xal-st-rec-nest 18))
+                "Type error: record type nests deeper than 16 levels"))))
+
+;; Rewrites a dotted list that has `n` suffixes with a record head; returns `n`.
+(def rw-dotted ((n i64)) -> i64
+  (if (at (xal-st-rw (xal-st-dotted n 'z)) 0) n 0))
+
+;; `(record a record a ... . e)` of `n` heads.
+(def- xal-st-dotted ((n i64) e)
+  (if (fx<= n 0) e (xal-st-dotted (fx- n 1) (cons 'record (cons 'a e)))))
+
+;; Every case of this file.
+(def xal-st-bigo-cases () (!io !try)
+  (let* ((a (xal-st-bigo-folds)) (b (xal-st-wide-match)) (c (xal-st-callgraph-cycles))
+         (d (xal-st-report "vlen-needs" (xal-st-needs) "candidates a returned length needs"))
+         (p (xal-st-report "vlen-part"
+              (xal-st-blame (xal-st-blame-rows)
+                (put (map) 14 (put (put (map) 'f '(4 nil)) 'g '(5 nil))))
+              "part of a returned length that fails"))
+         (e (xal-st-report "vlen-order" (xal-st-vlens) "random programs, source order"))
+         (f (xal-st-report "record-rewrite" (and (xal-st-rw-cases) (xal-st-rec-names))
+              "order, errors, quoted data, names")))
+    (and a b c d p e f)))

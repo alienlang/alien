@@ -190,14 +190,6 @@
                (xae-t12s-fmt-push-rev (reverse t0) (cons (cons 0 ")") rem))
                (cons "(" acc)))))))))
 
-;; Space-separated display of a list of type expressions.
-(def xae-t12s-fmt-list (xs (acc str)) -> str
-  (let ((joined (xae-t12s-fmt-work (xae-t12s-fmt-push-rev (reverse xs) nil) nil)))
-    (cond
-      ((equal acc "") joined)
-      ((equal joined "") acc)
-      (t (cat acc " " joined)))))
-
 ;; True for an effect clause that constrains nothing (`!pure` or `()`), which the compiler's display omits.
 (def xae-t12s-pure-eff-p (x) -> bool
   (or (null x) (equal (xae-t12s-nm x) "!pure")))

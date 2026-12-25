@@ -2153,10 +2153,6 @@
        (at env 6) (at env 7) (at env 8) (at env 9) (at env 10) tpset
        (vec-get-or env 12 (map)) (vec-get-or env 13 (map))))
 
-;; Pushes elements of proper or improper list `xs` onto reference-scan worklist `stk`.
-(def xae-mfl-push-xs (xs stk)
-  (if (pairp xs) (xae-mfl-push-xs (cdr xs) (cons (car xs) stk)) stk))
-
 ;; Adds parameter names (bare symbols, typed `(name T)` pairs, or dotted rest tails) into `lex`.
 (def xae-mfl-add-params (ps lex)
   (cond

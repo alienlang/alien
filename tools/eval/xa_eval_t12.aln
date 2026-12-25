@@ -1842,44 +1842,49 @@
 ;; predicate belongs to its own use site. Scanning each level under its own binder, never the renamed predicates, keeps
 ;; `(p 1)` from reading as a call of `to`. Mirrors `xa-ref-alias-part`.
 (def xae-t12-alias-part (rawt smap tpset to (ret bool))
-  (cond
-    ((xae-t12-opt-type-p rawt) (xae-t12-alias-part (cadr rawt) smap tpset to nil))
-    ((xae-t15-record-form-p rawt) (xae-t12-alias-parts (xae-t12-rec-leaves (list rawt) nil) smap tpset to nil))
-    ((pairp (xae-t12-ctr-elems rawt smap)) (xae-t12-alias-parts (xae-t12-ctr-elems rawt smap) smap tpset to nil))
-    ((and ret (pairp rawt) (fx= (xae-proper-list-len-loop rawt 0) 2) (xae-t12-ret-pred-form-p (cadr rawt) smap tpset))
-     (xae-t12-alias-part (car rawt) smap tpset to nil))
-    (t
-     (let ((r (cond
-                ((and (symbolp rawt) (not (null rawt))) (xae-t12-refine-of rawt smap tpset))
-                ((and (pairp rawt) (xae-t12-refine-p rawt smap tpset)) (xae-t12-refine-of (car rawt) smap tpset))
-                (t nil))))
-       (cond
-         ((not (null r)) (xae-t12-lvl-lets (cdr r) (car r) to nil nil))
-         ((not (equal (xae-t12-recal-name rawt smap tpset) ""))
-          (xae-t12-rec-alias-part rawt smap tpset to))
-         ((and (symbolp rawt) (not (null rawt))) (xae-t12-ctr-alias-part rawt smap tpset to))
-         (t nil))))))
+  (let ((hd-p (and ret (fx= (xae-proper-list-len-loop rawt 0) 2)
+                   (null (xae-t12-type-kids rawt smap)) (not (xae-t12-opt-type-p rawt))
+                   (xae-t12-ret-pred-form-p (cadr rawt) smap tpset))))
+    (xae-cat-rchunks
+      (xae-t12-alias-parts (list (if hd-p (car rawt) rawt)) smap tpset to nil) nil)))
 
-;; Every field predicate of the record a record alias names (`(type E (record (:port Pos)))` or
-;; `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field specs included, plus any
-;; alias-contributed predicates of a generic record alias's type arguments. Mirrors `xae-t12-ctr-alias-part`.
-(def xae-t12-rec-alias-part (rawt smap tpset to)
-  (let* ((nm (xae-t12-recal-name rawt smap tpset))
-         (rhs (if (equal nm "") nil (xae-t12-recal-rhs nm smap 0)))
-         (arec (if (equal nm "") nil (xae-lookup-alias nm smap)))
-         (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset))
-         (own (if (null rhs) nil (xae-t12-ctr-full-parts (list rhs) smap rtps to nil (put (map) nm t) 0))))
-    (if (pairp rawt) (append own (xae-t12-alias-parts (cdr rawt) smap tpset to nil)) own)))
+;; Pushes the parts of the types `ts` in turn onto the reversed chunk list `acc`. The types
+;; inside a container, record or generic record alias join the worklist, so nesting is linear
+;; and holds no stack.
+(def- xae-t12-alias-parts (ts smap tpset to acc)
+  (if (not (pairp ts)) acc
+    (let* ((u (xae-t12-unwrap-opt (car ts))) (ks (xae-t12-type-kids u smap)))
+      (if (pairp ks)
+        (xae-t12-alias-parts (append ks (cdr ts)) smap tpset to acc)
+        (let ((r (cond
+                   ((symbolp u) (xae-t12-refine-of u smap tpset))
+                   ((xae-t12-refine-p u smap tpset) (xae-t12-refine-of (car u) smap tpset))))
+              (nm (xae-t12-recal-name u smap tpset)))
+          (xae-t12-alias-parts
+            (if (and (pairp u) (not (equal nm ""))) (append (cdr u) (cdr ts)) (cdr ts))
+            smap tpset to
+            (cond
+              ((not (null r)) (cons (xae-t12-lvl-lets (cdr r) (car r) to nil nil) acc))
+              ((not (equal nm "")) (xae-t12-rec-alias-part nm smap tpset to acc))
+              ((symbolp u) (xae-t12-ctr-alias-part u smap tpset to acc))
+              (t acc))))))))
+
+;; Every field predicate of the record that record alias `nm` names (`(type E (record (:port
+;; Pos)))` or `(type E (record (:port (i64 p (pos-p p)))))`, chained or generic), inline field
+;; specs included. Mirrors `xae-t12-ctr-alias-part`.
+(def- xae-t12-rec-alias-part ((nm str) smap tpset to acc)
+  (xae-t12-cfp-all (xae-t12-recal-rhs nm smap 0) smap
+    (xae-tparam-set (at (xae-lookup-alias nm smap) 0) tpset) to nm acc))
 
 ;; Every element and key predicate of the container a container alias name declares (`(type Evens (list Even))`,
 ;; chained or nullable), inline element specs included: the declaration is expanded at the use site. nil for a type
 ;; parameter of `tpset` or any other name. Mirrors the compiler's `xa-ref-ctr-alias-part`.
-(def xae-t12-ctr-alias-part (rawt smap tpset to)
+(def- xae-t12-ctr-alias-part (rawt smap tpset to acc)
   (let ((nm (string-downcase (str rawt))))
     (if (has tpset nm)
-      nil
+      acc
       (let ((rhs (xae-t12-ctr-alias-rhs nm smap 0)))
-        (if (null rhs) nil (xae-t12-ctr-full-parts (list rhs) smap tpset to nil (put (map) nm t) 0))))))
+        (if (null rhs) acc (xae-t12-cfp-all rhs smap tpset to nm acc))))))
 
 ;; The target the non-generic alias `nm` declares, followed through plain and nullable alias chains (16 hops), when it
 ;; is a container or a nullable container whose elements may be refined; nil otherwise.
@@ -1894,9 +1899,13 @@
            (xae-t12-ctr-alias-rhs (string-downcase (str u)) smap (fx+ n 1)))
           (t nil))))))
 
-;; Worker of `xae-t12-ctr-alias-part` over a worklist of types as written: the predicate levels of every refined alias
-;; and inline refinement spec found through `(? ...)` wrappers, container elements, record fields and container aliases
-;; (each followed once, `seen`), one `(let ((b to)) p ...)` each, at most 512 steps.
+;; Pushes every part of alias `nm`'s declaration `rhs` onto the reversed chunk list `acc`.
+(def- xae-t12-cfp-all (rhs smap tpset to (nm str) acc)
+  (xae-t12-ctr-full-parts (list rhs) smap tpset to acc (put (map) nm t) 0))
+
+;; Worker of `xae-t12-ctr-alias-part`: pushes the predicate levels of every refined alias and
+;; inline refinement of the types `todo`, through `(? ...)`, containers, record fields and
+;; container aliases (each followed once, `seen`), in at most 512 steps.
 (def xae-t12-ctr-full-parts (todo smap tpset to acc seen (n i64))
   (if (or (not (pairp todo)) (fx> n 512))
     acc
@@ -1912,8 +1921,8 @@
                         (xae-t12-ctr-alias-rhs nm smap 0))))
            (cond
              ((not (null r))
-              (xae-t12-ctr-full-parts rest smap tpset to (append acc (xae-t12-lvl-lets (cdr r) (car r) to nil nil)) seen
-                (fx+ n 1)))
+              (xae-t12-ctr-full-parts rest smap tpset to
+                (cons (xae-t12-lvl-lets (cdr r) (car r) to nil nil) acc) seen (fx+ n 1)))
              ((not (equal rnm ""))
               (let* ((arec (xae-lookup-alias rnm smap))
                      (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset))
@@ -1930,22 +1939,17 @@
                                (rtps (if (and (not (null arec)) (pairp (at arec 0))) (xae-tparam-set (at arec 0) tpset) tpset)))
                           (xae-t12-ctr-full-parts (list (xae-t12-recal-rhs rnm smap 0)) smap rtps to acc
                             (put seen rnm t) (fx+ n 1)))))
-                (acc2 (if (pairp u) (append acc1 (xae-t12-alias-parts (cdr u) smap tpset to nil)) acc1)))
+                (acc2 (if (pairp u) (xae-t12-alias-parts (cdr u) smap tpset to acc1) acc1)))
            (xae-t12-ctr-full-parts rest smap tpset to acc2 (put seen rnm t) (fx+ n 1))))
         ((xae-t12-refine-p u smap tpset)
          (xae-t12-ctr-full-parts (cons (car u) rest) smap tpset to
-           (append acc (xae-t12-lvl-lets (cddr u) (string-downcase (str (cadr u))) to nil nil)) seen (fx+ n 1)))
+           (cons (xae-t12-lvl-lets (cddr u) (string-downcase (str (cadr u))) to nil nil) acc)
+           seen (fx+ n 1)))
         ((pairp (xae-t12-ctr-ref-elems u smap))
          (xae-t12-ctr-full-parts (append (xae-t12-ctr-ref-elems u smap) rest) smap tpset to acc seen (fx+ n 1)))
         ((xae-t15-record-form-p u)
          (xae-t12-ctr-full-parts (append (xae-t12-rec-leaves (list u) nil) rest) smap tpset to acc seen (fx+ n 1)))
         (t (xae-t12-ctr-full-parts rest smap tpset to acc seen (fx+ n 1)))))))
-
-;; `xae-t12-alias-part` of every field type of an inline record (`xae-t12-rec-leaves`), appended in turn.
-(def xae-t12-alias-parts (ts smap tpset to acc)
-  (if (not (pairp ts))
-    acc
-    (xae-t12-alias-parts (cdr ts) smap tpset to (append acc (xae-t12-alias-part (car ts) smap tpset to nil)))))
 
 ;; True for a nullable `(? T)` type annotation.
 (def xae-t12-opt-type-p (texpr) -> bool

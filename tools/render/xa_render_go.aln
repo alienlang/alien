@@ -814,21 +814,10 @@
         (t t0)))))
 
 (xar-cge-m-twin
-  ;; Fold reversed element expressions into nested `alCons(...)` / `al_cons(...)` calls to preserve dotted list tails.
+  ;; Fold reversed element expressions into nested `alCons(...)` / `al_cons(...)` calls to
+  ;; preserve dotted list tails (built in linear time).
   (def xar-L-fold-cons (ritems tail-str)
-    (if (null ritems)
-      tail-str
-      (xar-L-fold-cons (cdr ritems) (cat (xar-L-pick "alCons(" "al_cons(") (car ritems) ", " tail-str ")")))))
-
-;; Render a quoted list as a Go `[]any{...}` slice literal, falling back to `alCons` chains for dotted tails.
-(def xar-go-render-quote-list (xs acc)
-  (cond
-    ((null xs)
-     (xar-fmt-delim "[]any{" "}" (reverse acc) "\t" t 96))
-    ((and (pairp xs) (not (and (symbolp (car xs)) (eq (car xs) '__xa_vec_lit))))
-     (xar-go-render-quote-list (cdr xs) (cons (xar-go-render-quote (car xs)) acc)))
-    (t
-     (xar-go-fold-cons acc (xar-go-render-quote xs)))))
+    (xar-fold-right-wrap (xar-L-pick "alCons(" "al_cons(") ", " ")" ritems tail-str)))
 
 (xar-cge-m-twin
   ;; Render a scalar quoted Alien datum into Go/C++20 syntax.

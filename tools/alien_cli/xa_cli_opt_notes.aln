@@ -1434,12 +1434,6 @@
 (def- xac-on-mark-all ((ks xac-StrList) (m map)) -> map
   (if (null ks) m (xac-on-mark-all (cdr ks) (put m (car ks) t))))
 
-;; Build reverse real-I edge key set (`"dst>src" -> t`).
-(def- xac-on-rev-real-m ((is list) (m map)) -> map
-  (if (null is) m
-    (let ((e (car is)))
-      (xac-on-rev-real-m (cdr is) (put m (cat (xac-on-nk (at e 2) (at e 3)) ">" (xac-on-nk (at e 0) (at e 1))) t)))))
-
 ;;; ============================================================================
 ;;; 6. Complete Report Builder (Rules 1-3, Linear O(S+R) Bucket Ordering & Rendering)
 ;;; ============================================================================
