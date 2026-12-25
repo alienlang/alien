@@ -1076,9 +1076,8 @@
              (ndf (fxor has-d (fxor short-d (fxor (fxshl cinfo 2) hw-bit)))))
         (inf-huff-run src end pos bb bc out olen lim t1 lens ndf))))
 
-  ;; Strictly self-tail-recursive DEFLATE block loop over !u8-vec (reuses one scratch dynamic tab and one fused i32 tab).
-  ;; Carries last non-empty block's output size across empty flush blocks, and keeps bit 3 of cinfo-fl (hw-off)
-  ;; strictly monotonic across ALL stored/fixed/dynamic/compact transitions (fxor only sets bit 3, never clears it).
+  ;; Self-tail-recursive DEFLATE block loop over !u8-vec, reusing one dynamic tab and one fused i32 tab. Carries the last
+  ;; non-empty block's size past empty blocks, and cinfo-fl bit 3 (hw-off) is only ever set, never cleared.
   (def- inf-blocks ((src str) (end i64) (pos i64) (bb i64) (bc i64) (out !u8-vec) (olen i64)
                     (lim i64) (cinfo-fl i64) (cx DeflateCtx) (tab !u8-vec) (ftab !i32-vec) (emp u8-vec) (prev-bout i64)) -> !u8-vec
     (with-refill src end pos bb bc p1 b1 c1
@@ -1128,7 +1127,7 @@
                         (small-dyn (dyn-small? fin rem-in prev-bout))
                         (use-fused (and (fx= cinfo 7) (not small-dyn))))
                    (if use-fused
-                     (let* (((ft1 !i32-vec) (inf/fused-build-tab! lens nlen ndist cl cd cl-l cd-l ftab))
+                     (let* (((ft1 !i32-vec) (inf/fuse-lit-pairs! (inf/fused-build-tab! lens nlen ndist cl cd cl-l cd-l ftab) olen))
                             (fflg (fxor (i32-vec-ref ft1 7133) (if (not (fx= (fxand cinfo-fl 8) 0)) 128 0)))
                             ((o1 !u8-vec) (inf/fused-run-block! src end p2a b2a c2a out olen lim ft1 fflg))
                             (oc1 (fx- (u8-vec-len o1) 40)) (rst-raw (u8-vec-u32-at o1 (fx+ oc1 20))) (rst (fxand rst-raw 127)))

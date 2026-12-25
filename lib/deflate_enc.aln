@@ -545,6 +545,11 @@
                  (enc-blocks-str s w2 i1 0 nxt-st be (u8-vec-make 262144 0) 0 (cons (h/tvec->str o1 op1) chunks) nb nc bcfg suffix)
                  (enc-blocks-str s w2 i1 0 nxt-st be o1 op1 chunks nb nc bcfg suffix)))))))))
 
+  ;; True when the generic lazy chain encoder should handle level lv: greedy levels, and high-repeat or small inputs that
+  ;; the multi-head encoder's tail-anchored search (levels 7..9, n >= 64 KiB) does not cover.
+  (def- generic-chain? ((lv i64) (n i64) (hits i64)) -> bool
+    (or (fx< lv 4) (and (fx>= hits 1536) (or (fx< lv 7) (fx< n 65536)))))
+
   ;; Dispatches level 0..9 encoding with framing prefix/suffix and pending bits directly into caller-owned dst !u8-vec.
   (def- encode-raw-into! ((data str) (lv i64) (bb i64) (bc i64) (fin bool) (prefix str) (suffix str) (dst !u8-vec)) -> !u8-vec
     (let* ((n (len data)) (pl (len prefix)) (sl (len suffix))
@@ -574,7 +579,7 @@
            (cond
              ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536))
               (ext/enc-dense-l6-run data o1 pl bb bc fin suffix))
-             ((or greedy (fx>= hits 1536))
+             ((generic-chain? lv n hits)
               (let* ((sym-cap (h/imin n 16384)) (prev-cap (h/imin n 32768)) (mask (head-mask n))
                      (prev-off (fx+ 4608 sym-cap)) (head-off (fx+ prev-off prev-cap))
                      ((w !i32-vec) (i32-vec-make (fx+ head-off (fx+ mask 1)) 0))
@@ -611,7 +616,7 @@
                      (hits (if (or greedy (fx< n 32768)) 1536 (ext/repeat-hits s n)))
                      (cfg (h/level-cfg lv))
                      (cap (h/imax 256 (h/imin (fx+ n 128) 65536))))
-                (if (and (or greedy (fx>= hits 1536))
+                (if (and (generic-chain? lv n hits)
                          (not (and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)))
                          (not (and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536))))
                   (let* ((ep0 (i32-vec-ref w 4))
@@ -720,7 +725,7 @@
                 (cfg (h/level-cfg lv)))
            (cond
              ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536)) (ext/enc-dense-l6-str data prefix suffix))
-             ((or greedy (fx>= hits 1536))
+             ((generic-chain? lv n hits)
               (let* ((cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
                      ((o0 !u8-vec) (u8-vec-make (fx+ cap (fx+ pl (fx+ sl 80))) 0))
                      ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix)))
