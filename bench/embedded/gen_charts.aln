@@ -196,7 +196,7 @@
 (def- count4 ((a bool) (b bool) (c bool) (d bool)) -> i64
   (fx+ (if a 1 0) (fx+ (if b 1 0) (fx+ (if c 1 0) (if d 1 0)))))
 
-;; Check whether a trailing row qualifies for a ceiling badge: exact same row eligibility (`wasm_power_duty_admit`) and cutoff (`alien <= best-rival * 1.08`) as `bench_wasm.mjs`.
+;; Check whether a trailing row qualifies for a ceiling badge: exact same row eligibility (`wasm_power_duty_admit`) and cutoff (`alien <= best-rival * 1.08`) as `embedded_wasm_report.aln`.
 (def- ceil-row-p ((alien-ms f64) (best-rival-ms f64) (row (map str any))) -> bool
   (and (equal (j/jget-str row "id" "") "wasm_power_duty_admit")
        (not (f64< alien-ms best-rival-ms))

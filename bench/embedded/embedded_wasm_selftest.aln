@@ -1,0 +1,236 @@
+;;; bench/embedded/embedded_wasm_selftest.aln -- Controls for the pure parts of bench_wasm.aln.
+;;; Pure (--caps none). Each control feeds a small input with a known answer or one planted fault, and compares the
+;;; whole result or error text.
+
+(module embedded_wasm_selftest
+  (export self-test-error)
+  (import result)
+  (import embedded_wasm_input :as in)
+  (import embedded_wasm_object :as obj)
+  (import embedded_wasm_plan :as plan)
+  (import embedded_wasm_report :as rep)
+
+  ;; Error text of a control whose result is not the wanted one, or nil.
+  (def- expect ((label str) (got str) (want str)) -> (? str)
+    (if (equal got want) nil (cat "self-test " label ": got '" got "', want '" want "'")))
+
+  ;; First error in a list, or nil.
+  (def- first-error ((es (list (? str)))) -> (? str)
+    (cond ((null es) nil) ((null (car es)) (first-error (cdr es))) (t (car es))))
+
+  ;; ---- Command line ----
+
+  ;; Mode in words, or the error.
+  (def- mode-text ((args (list str))) -> str
+    (match (in/parse-args args)
+      ((Err e) e)
+      ((Ok mode)
+       (match mode ((in/Help) "help") ((in/SelfTest) "self-test") ((in/Bench engine dir) (cat engine " " dir))))))
+
+  ;; Version, or the error.
+  (def- version-text ((text str)) -> str (match (in/parse-version text) ((Err _) "error") ((Ok v) v)))
+
+  ;; Command lines and engine versions, right and wrong.
+  (def- input-errors () -> (? str)
+    (first-error
+      (list
+        (expect "args" (mode-text (list "w")) "node w")
+        (expect "args engine" (mode-text (list "w" "--engine" "bun")) "bun w")
+        (expect "args help" (mode-text (list "-h")) "help")
+        (expect "args self-test" (mode-text (list "--self-test")) "self-test")
+        (expect "args none" (mode-text nil) "missing <work_dir>")
+        (expect "args empty" (mode-text (list "")) "empty argument")
+        (expect "args option" (mode-text (list "w" "--rounds")) "unknown option: --rounds")
+        (expect "args help and more" (mode-text (list "--help" "w")) "unknown option: --help")
+        (expect "args value" (mode-text (list "w" "--engine")) "--engine needs a value")
+        (expect "args value help" (mode-text (list "--engine" "--help" "w")) "--engine needs a value")
+        (expect "args value engine" (mode-text (list "--engine" "--engine" "w")) "--engine needs a value")
+        (expect "args twice" (mode-text (list "--engine" "a" "--engine" "b" "w")) "--engine given twice")
+        (expect "args second" (mode-text (list "w" "x")) "unexpected argument: x")
+        (expect "version" (version-text "v24.19.0\n") "v24.19.0")
+        (expect "version nightly" (version-text "v25.0.0-nightly+1a\n") "v25.0.0-nightly+1a")
+        (expect "version none" (version-text "") "error")
+        (expect "version line" (version-text "v24.19.0") "error")
+        (expect "version two" (version-text "v24.19.0\nv1\n") "error")
+        (expect "version CRLF" (version-text "v24.19.0\r\n") "error")
+        (expect "version long" (version-text (cat "v" (str (f64->bits 1.0)) (str (f64->bits 1.0)) (str (f64->bits 1.0))
+                                                  (str (f64->bits 1.0)) "\n")) "error")
+        (expect "version quote" (version-text "v24\"\n") "error"))))
+
+  ;; ---- Module files ----
+
+  ;; One byte.
+  (def- b ((n i64)) -> str (sub (bytes-u32 n) 0 1))
+
+  ;; Bytes given as a list.
+  (def- bs ((ns (list i64))) -> str (if (null ns) "" (cat (b (car ns)) (bs (cdr ns)))))
+
+  ;; Section facts of a module with the given bytes after its header, or the error.
+  (def- shape-text ((body (list i64))) -> str
+    (match (obj/parse-shape (cat (bs (list 0 97 115 109 1 0 0 0)) (bs body)))
+      ((Err e) e)
+      ((Ok s) (cat (str (obj/shape-bytes s)) " " (str (obj/shape-imports s)) " " (str (obj/shape-memories s)) " "
+                   (str (obj/shape-min s)) " " (str (obj/shape-max s)) (if (obj/shape-tags s) " tag" "")
+                   (if (obj/shape-globals s) " global" "") (if (obj/shape-data s) " data" "")))))
+
+  ;; Error of file number m with the given section facts, or "".
+  (def- rule-text ((m i64) (body (list i64))) -> str
+    (match (obj/parse-shape (cat (bs (list 0 97 115 109 1 0 0 0)) (bs body)))
+      ((Err e) e)
+      ((Ok s) (or (plan/shape-error m "f" s) ""))))
+
+  ;; Module bytes, right and wrong, and the rules of the builds.
+  (def- object-errors () -> (? str)
+    (first-error
+      (list
+        (expect "module empty" (shape-text nil) "8 0 0 -1 -1")
+        (expect "module all" (shape-text (list 2 1 3 5 4 1 1 1 1 13 0 6 0 11 0 0 0)) "25 3 1 1 1 tag global data")
+        (expect "module no limit" (shape-text (list 5 4 1 0 130 1)) "14 0 1 130 -1")
+        (expect "module no memory" (shape-text (list 5 1 0)) "11 0 0 -1 -1")
+        (expect "module header"
+          (match (obj/parse-shape (bs (list 0 97 115 109 2 0 0 0))) ((Err e) e) ((Ok _) "ok"))
+          "no Wasm magic number and version 1")
+        (expect "module short" (match (obj/parse-shape (bs (list 0 97 115))) ((Err e) e) ((Ok _) "ok"))
+          "no Wasm magic number and version 1")
+        (expect "module size" (shape-text (list 1 5 0)) "truncated section 1")
+        (expect "module size last byte" (shape-text (list 0 1 7)) "11 0 0 -1 -1")
+        (expect "module size one over" (shape-text (list 0 1)) "truncated section 0")
+        (expect "module size end" (shape-text (list 1 128)) "truncated number")
+        (expect "module size range" (shape-text (list 1 128 128 128 128 16)) "number over 32 bits")
+        (expect "module twice" (shape-text (list 6 0 6 0)) "unknown, repeated or misplaced section 6")
+        (expect "module order" (shape-text (list 6 0 13 0)) "unknown, repeated or misplaced section 13")
+        (expect "module id" (shape-text (list 14 0)) "unknown, repeated or misplaced section 14")
+        (expect "memories" (shape-text (list 5 5 2 0 1 0 1)) "2 memories")
+        (expect "memory end" (shape-text (list 5 1 1)) "truncated memory section")
+        (expect "memory shared" (shape-text (list 5 4 1 3 1 1)) "unsupported memory type")
+        (expect "memory maximum" (shape-text (list 5 3 1 1 1)) "truncated number")
+        (expect "memory bytes" (shape-text (list 5 4 1 0 1 1)) "trailing bytes in the memory section")
+        (expect "rule" (rule-text 0 (list 5 4 1 1 1 1 6 0)) "")
+        (expect "rule imports" (rule-text 39 (list 2 1 1)) "f: 1 imports")
+        (expect "rule speed" (rule-text 36 (list 5 3 1 0 9)) "")
+        (expect "rule maximum" (rule-text 35 (list 5 3 1 0 1))
+          "f: expected fixed 1-page memory (min=1, max=1), got count=1 min=1 max=-1")
+        (expect "rule pages" (rule-text 0 (list 5 4 1 1 1 2))
+          "f: expected fixed 1-page memory (min=1, max=1), got count=1 min=1 max=2")
+        (expect "rule tag" (rule-text 12 (list 5 4 1 1 1 1 13 0)) "f: exception tag section")
+        (expect "rule global" (rule-text 8 (list 5 4 1 1 1 1 6 0))
+          "f: minimal ABI module with a global or data section")
+        (expect "rule data" (rule-text 19 (list 5 4 1 1 1 1 11 0))
+          "f: minimal ABI module with a global or data section"))))
+
+  ;; ---- Results ----
+
+  ;; Little-endian doubles.
+  (def- doubles ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (doubles (cdr xs) (strbuf-push-f64! sb (car xs)))))
+
+  ;; n zero bytes.
+  (def- zero-bytes ((n i64) (sb !strbuf)) -> str
+    (if (fx= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Error of a parity result of zeros with the given number of extra bytes, or "".
+  (def- parity-text ((extra i64)) -> str
+    (or (plan/check-parity (zero-bytes (fx+ (plan/parity-size) extra) (strbuf-new 65536))) ""))
+
+  ;; Little-endian 64-bit words.
+  (def- words ((xs (list int)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (words (cdr xs) (strbuf-push-u64! sb (car xs)))))
+
+  ;; Measurements of n modules that keep to every rule.
+  (def- good-sizes ((n i64)) -> (list int) (if (fx= n 0) nil (cons 100 (cons 65536 (cons 0 (good-sizes (fx- n 1)))))))
+
+  ;; Error of a parity result with good measurements and the given first words of the calls. The other words are zero.
+  (def- calls-text ((xs (list int))) -> str
+    (let ((out (words (append (good-sizes (plan/module-count)) xs) (strbuf-new 65536))))
+      (or (plan/check-parity (cat out (zero-bytes (fx- (plan/parity-size) (len out)) (strbuf-new 65536)))) "")))
+
+  ;; Results of dsp_ema_step in the first module: four values and a trap. Every pair but (1, value) and (0, 0) is wrong.
+  (def- call-errors () -> (? str)
+    (let ((step "parity alien_emb_dsp_signal.wasm dsp_ema_step") (last "[1152921504606846976,0]: got "))
+      (first-error
+        (list
+          (expect "call" (calls-text (list 1 112 1 -400 1 0 1 750000 0 0))
+            "parity alien_emb_dsp_signal.wasm dsp_ring_fold[1,64]: got a trap, want 161868961")
+          (expect "call value" (calls-text (list 1 113)) (cat step "[100,200]: got 113, want 112"))
+          (expect "call trap" (calls-text (list 0 0)) (cat step "[100,200]: got a trap, want 112"))
+          (expect "call tag 2" (calls-text (list 2 112))
+            (cat step "[100,200]: got the malformed result (2, 112), want 112"))
+          (expect "call tag -1" (calls-text (list -1 112))
+            (cat step "[100,200]: got the malformed result (-1, 112), want 112"))
+          (expect "call tag 0" (calls-text (list 0 112))
+            (cat step "[100,200]: got the malformed result (0, 112), want 112"))
+          (expect "trap value" (calls-text (list 1 112 1 -400 1 0 1 750000 1 0)) (cat step last "0, want a trap"))
+          (expect "trap payload" (calls-text (list 1 112 1 -400 1 0 1 750000 0 55))
+            (cat step last "the malformed result (0, 55), want a trap"))
+          (expect "trap tag" (calls-text (list 1 112 1 -400 1 0 1 750000 2 0))
+            (cat step last "the malformed result (2, 0), want a trap"))))))
+
+  ;; Median with 3 digits and coefficient of variation with 4, or the error.
+  (def- stats-text ((xs (list f64))) -> str
+    (match (rep/stats-of xs)
+      ((Err e) e)
+      ((Ok s) (cat (rep/fixed-text (rep/stats-median s) 3) " " (rep/fixed-text (rep/stats-cv s) 4)))))
+
+  ;; Times for the 28 runs of a benchmark from run i on: ms of the arm.
+  (def- arm-times ((ms (list f64)) (order (list i64))) -> (list f64)
+    (if (null order) nil (cons (nth (car order) ms) (arm-times ms (cdr order)))))
+
+  ;; End of the report of the last benchmark when every run of an arm takes the given milliseconds, or the error.
+  (def- ceiling-text ((ms (list f64))) -> str
+    (match (rep/bench-text (doubles (arm-times ms (plan/arm-order)) (strbuf-new 224)) 0 (nth 3 (plan/benches)))
+      ((Err e) e)
+      ((Ok text)
+       (let ((at (string-find text "(measured " 0))) (if (fx< at 0) "none" (sub text at (fx- (len text) 7)))))))
+
+  ;; Number text, statistics, the ceiling limit and result sizes. 1.005 lies just below the tie that it looks like.
+  (def- result-errors () -> (? str)
+    (let ((infinite (f64/ 1.0 0.0))
+          (out-of-range "engine reported a negative or non-finite time")
+          (medians "wasm_power_duty_admit: medians of ")
+          (limits " ms are not all above 0 and at most 300000 ms")
+          (no-ratio " ms have a ratio that rounds to 0"))
+      (first-error
+        (list
+          (expect "fixed" (rep/fixed-text 21.386 2) "21.39")
+          (expect "fixed zeros" (rep/fixed-text 0.4 3) "0.400")
+          (expect "fixed tie" (rep/fixed-text 0.125 2) "0.13")
+          (expect "fixed below tie" (rep/fixed-text 1.005 2) "1.00")
+          (expect "fixed small" (rep/fixed-text 0.0004 3) "0.000")
+          (expect "fixed zero" (rep/fixed-text -0.0 2) "0.00")
+          (expect "fixed large" (rep/fixed-text 1.5e21 2) "1.5e+21")
+          (expect "stats" (stats-text (list 7.0 1.0 5.0 3.0 2.0 6.0 4.0)) "4.000 0.5000")
+          (expect "stats ties" (stats-text (list 2.0 1.0 2.0 1.0 2.0 1.0 2.0)) "2.000 0.3149")
+          (expect "stats even" (stats-text (list 3.0 1.0)) "3.000 0.5000")
+          (expect "stats zero" (stats-text (list 0.0 0.0 -0.0)) "0.000 0.0000")
+          (expect "stats negative" (stats-text (list 1.0 -0.1)) out-of-range)
+          (expect "stats NaN" (stats-text (list 1.0 (f64/ 0.0 0.0))) out-of-range)
+          (expect "stats infinite" (stats-text (list infinite)) out-of-range)
+          (expect "stats sum" (stats-text (list 1.7e308 1.7e308)) "engine reported times that overflow")
+          (expect "stats squares" (stats-text (list 1.0 1.0e200)) "engine reported times that overflow")
+          (expect "ceiling equal" (ceiling-text (list 10.0 1.0 10.0 11.0)) "(measured +0.00 ns/pair)")
+          (expect "ceiling limit" (ceiling-text (list 10.8 1.0 11.0 10.0)) "(measured +0.80 ns/pair)")
+          (expect "ceiling over" (ceiling-text (list 10.801 1.0 11.0 10.0)) "none")
+          (expect "ceiling faster" (ceiling-text (list 9.999 1.0 11.0 10.0)) "none")
+          (expect "median limits" (ceiling-text (list 0.0005 0.001 300000.0 0.0005)) "(measured +0.00 ns/pair)")
+          (expect "median zero" (ceiling-text (list 0.0004 1.0 1.0 1.0)) (cat medians "0, 1, 1 and 1" limits))
+          (expect "median zero one-page" (ceiling-text (list 1.0 0.0004 1.0 1.0)) (cat medians "1, 0, 1 and 1" limits))
+          (expect "median zero O3" (ceiling-text (list 1.0 1.0 0.0 1.0)) (cat medians "1, 1, 0 and 1" limits))
+          (expect "median zero Oz" (ceiling-text (list 1.0 1.0 1.0 0.0)) (cat medians "1, 1, 1 and 0" limits))
+          (expect "median over" (ceiling-text (list 300000.001 1.0 1.0 1.0))
+            (cat medians "300000.001, 1, 1 and 1" limits))
+          (expect "median 2^1015" (ceiling-text (let ((ms 3.511119404027961e305)) (list ms ms ms ms)))
+            (cat medians "3.511119404027961e+305, 3.511119404027961e+305, 3.511119404027961e+305 and "
+                 "3.511119404027961e+305" limits))
+          (expect "ratio least" (ceiling-text (list 2.0 1.0 0.001 0.001)) "none")
+          (expect "ratio zero O3" (ceiling-text (list 2.1 1.0 0.001 1.0)) (cat medians "2.1, 1, 0.001 and 1" no-ratio))
+          (expect "ratio zero Oz" (ceiling-text (list 2.1 1.0 1.0 0.001)) (cat medians "2.1, 1, 1 and 0.001" no-ratio))
+          (expect "size short" (parity-text -1) "engine returned too little data")
+          (expect "size long" (parity-text 1) "engine returned too much data")
+          (expect "size exact" (parity-text 0) "alien_emb_dsp_signal.wasm: gzip size of 0 bytes")
+          (expect "results" (or (plan/check-results (zero-bytes (plan/timing-size) (strbuf-new 2048)) 0 (plan/benches))
+                                "")
+            "wasm_dsp_ring_fold: alien_o2 returned 0, want 106311809")))))
+
+  ;; First failed control, or nil.
+  (def self-test-error () -> (? str)
+    (first-error (list (input-errors) (object-errors) (call-errors) (result-errors)))))

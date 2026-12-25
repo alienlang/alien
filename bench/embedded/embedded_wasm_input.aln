@@ -1,0 +1,55 @@
+;;; bench/embedded/embedded_wasm_input.aln -- Command line and engine version parsing for bench_wasm.aln.
+;;; Pure (--caps none). Every malformed input is an error.
+
+(module embedded_wasm_input
+  (export Mode Help SelfTest Bench usage parse-args parse-version)
+  (import result)
+
+  ;; What the command line asks for: a benchmark names a JavaScript engine (name or path) and a directory of modules.
+  (data Mode (Help) (SelfTest) (Bench (engine str) (dir str)))
+
+  ;; Help text.
+  (def usage () -> str
+    (cat "usage: bench_wasm.aln [--engine node|bun|PATH] <work_dir>\n"
+         "       bench_wasm.aln --self-test | --help\n"
+         "  work_dir holds the 42 .wasm files that bench/embedded/run.aln builds"))
+
+  ;; Read arguments left to right. engine and dir are empty until they are given. An engine that starts with a minus is
+  ;; taken for an option after a missing value.
+  (def- scan ((args (list str)) (engine str) (dir str)) -> (Result Mode str)
+    (if (null args)
+      (if (equal dir "") (Err "missing <work_dir>") (Ok (Bench (if (equal engine "") "node" engine) dir)))
+      (let ((a (car args)) (more (cdr args)))
+        (cond
+          ((equal a "") (Err "empty argument"))
+          ((equal a "--engine")
+           (cond
+             ((or (null more) (equal (car more) "") (string-eq-at (car more) 0 "-")) (Err "--engine needs a value"))
+             ((not (equal engine "")) (Err "--engine given twice"))
+             (t (scan (cdr more) (car more) dir))))
+          ((string-eq-at a 0 "-") (Err (cat "unknown option: " a)))
+          ((not (equal dir "")) (Err (cat "unexpected argument: " a)))
+          (t (scan more engine a))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args (list str))) -> (Result Mode str)
+    (cond
+      ((or (equal args (list "--help")) (equal args (list "-h"))) (Ok (Help)))
+      ((equal args (list "--self-test")) (Ok (SelfTest)))
+      (t (scan args "" ""))))
+
+  ;; True when every byte of text in [i, end) is a digit, a letter, a dot, a plus or a minus.
+  (def- version-chars-p ((text str) (i i64) (end i64)) -> bool
+    (or (fx>= i end)
+        (let ((b (byte text i)))
+          (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90))
+                   (fx= b 46) (fx= b 43) (fx= b 45))
+               (version-chars-p text (fx+ i 1) end)))))
+
+  ;; Version in the one line that the bridge prints, such as v24.19.0.
+  (def parse-version ((text str)) -> (Result str str)
+    (let ((end (fx- (len text) 1)))
+      (if (and (fx> end 1) (fx< end 64) (string-eq-at text 0 "v") (fx= (byte text end) 10)
+               (version-chars-p text 0 end))
+        (Ok (sub text 0 end))
+        (Err "engine printed something other than its version")))))

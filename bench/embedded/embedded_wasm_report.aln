@@ -1,0 +1,206 @@
+;;; bench/embedded/embedded_wasm_report.aln -- Statistics and JSON report of bench_wasm.aln.
+;;; Pure (--caps none). Numbers print as JavaScript's JSON.stringify(Number(x.toFixed(digits))) prints them, so that
+;;; reports stay comparable with the published results.json. A number that is not finite is an error, never null.
+
+(module embedded_wasm_report
+  (export fixed-text fixed Stats stats-median stats-cv stats-of samples-at bench-text report)
+  (import macros)
+  (import result)
+  (import browser.js_builtins :as js)
+  (import embedded_wasm_object :as obj)
+  (import embedded_wasm_plan :as plan)
+  (import sjson :as j)
+
+  ;; Median and coefficient of variation of one arm's times.
+  (struct Stats (median f64) (cv f64))
+
+  ;; ---- Numbers ----
+
+  ;; False for infinities and NaN.
+  (def- finite-p ((x f64)) -> bool (f64= (f64- x x) 0.0))
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x > 0 times 10^digits, rounded to the nearest integer from its exact binary value with ties up.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (let* ((bits (f64->bits x))
+           (biased (/ bits 4503599627370496))
+           (frac (mod bits 4503599627370496))
+           (mant (if (= biased 0) frac (+ frac 4503599627370496)))
+           (shift (- (if (= biased 0) 1 biased) 1075))
+           (num (* mant (power 10 digits 1))))
+      (if (>= shift 0)
+        (* num (power 2 shift 1))
+        (let ((den (power 2 (- 0 shift) 1))) (/ (+ (* 2 num) den) (* 2 den))))))
+
+  ;; n zero digits before text.
+  (def- zeros ((n i64) (text str)) -> str (if (fx<= n 0) text (zeros (fx- n 1) (cat "0" text))))
+
+  ;; Text of x.toFixed(digits) for finite x >= 0 and 1 to 20 digits.
+  (def fixed-text ((x f64) (digits i64)) -> str
+    (if (not (f64< x 1.0e21))
+      (js/js-num-to-str x)
+      (let* ((raw (if (f64> x 0.0) (str (scaled x digits)) "0"))
+             (text (zeros (fx- (fx+ digits 1) (len raw)) raw))
+             (cut (fx- (len text) digits)))
+        (cat (sub text 0 cut) "." (sub text cut (len text))))))
+
+  ;; Number(x.toFixed(digits)) for the same x.
+  (def fixed ((x f64) (digits i64)) -> f64 (if (f64< x 1.0e21) (f64 (fixed-text x digits)) x))
+
+  ;; ---- Statistics ----
+
+  ;; Items of xs below p when below is true, else those above p, onto acc.
+  (def- side ((xs (list f64)) (p f64) (below bool) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      acc
+      (side (cdr xs) p below (if (if below (f64< (car xs) p) (f64> (car xs) p)) (cons (car xs) acc) acc))))
+
+  ;; Item of rank k among xs, from 0 for the smallest. Takes linear time on average. An arm has seven times.
+  (def- ranked ((xs (list f64)) (k i64)) -> f64
+    (let* ((p (car xs)) (low (side xs p t nil)) (high (side xs p nil nil)) (rest (fx- (len xs) (len high))))
+      (cond ((fx< k (len low)) (ranked low k)) ((fx< k rest) p) (t (ranked high (fx- k rest))))))
+
+  ;; Sum of xs from left to right, added to acc.
+  (def- sum ((xs (list f64)) (acc f64)) -> f64 (if (null xs) acc (sum (cdr xs) (f64+ acc (car xs)))))
+
+  ;; Sum of the squared distances from mean, added to acc.
+  (def- squares ((xs (list f64)) (mean f64) (acc f64)) -> f64
+    (if (null xs)
+      acc
+      (let ((d (f64- (car xs) mean))) (squares (cdr xs) mean (f64+ acc (f64* d d))))))
+
+  ;; True when every item is finite and not negative.
+  (def- times-p ((xs (list f64))) -> bool
+    (or (null xs) (and (finite-p (car xs)) (not (f64< (car xs) 0.0)) (times-p (cdr xs)))))
+
+  ;; Statistics of a non-empty list of milliseconds. For an even count the median is the upper middle item.
+  (def stats-of ((xs (list f64))) -> (Result Stats str)
+    (if (not (times-p xs))
+      (Err "engine reported a negative or non-finite time")
+      (let* ((n (f64 (len xs)))
+             (mean (f64/ (sum xs 0.0) n))
+             (cv (if (f64> mean 0.0) (f64/ (f64sqrt (f64/ (squares xs mean 0.0) n)) mean) 0.0)))
+        (if (finite-p cv)
+          (Ok (make-stats (ranked xs (fxshr (len xs) 1)) cv))
+          (Err "engine reported times that overflow")))))
+
+  ;; Times of one arm in run order. order holds the arm of each run and the times start at pos.
+  (def samples-at ((out str) (pos i64) (order (list i64)) (arm i64)) -> (list f64)
+    (cond
+      ((null order) nil)
+      ((fx= (car order) arm) (cons (bytes-f64-at out pos) (samples-at out (fx+ pos 8) (cdr order) arm)))
+      (t (samples-at out (fx+ pos 8) (cdr order) arm))))
+
+  ;; ---- Report ----
+
+  ;; JSON member.
+  (def- member-text ((key str) (value str)) -> str (cat (j/encode key) ": " value))
+
+  ;; JSON object at the depth of the report's lists.
+  (def- object-text ((members (list str))) -> str (cat "    {\n      " (string-join members ",\n      ") "\n    }"))
+
+  ;; JSON list of such objects.
+  (def- list-text ((items (list str))) -> str (cat "[\n" (string-join items ",\n") "\n  ]"))
+
+  ;; JSON number for a value that has been rounded already.
+  (def- num ((x f64)) -> str (js/js-num-to-str x))
+
+  ;; Reason member for a benchmark that has one, when Alien takes 1 to 1.08 times as long as the faster clang build.
+  ;; gen_charts.aln applies the same limit to the same rounded medians.
+  (def- ceiling ((b plan/Bench) (alien f64) (best f64)) -> (list str)
+    (let ((reason (plan/bench-ceiling b)))
+      (if (or (null reason) (f64< alien best) (f64> alien (f64* best 1.08)))
+        nil
+        (let ((ns (f64/ (f64* (f64- alien best) 1.0e6) (f64 (plan/bench-count b)))))
+          (list (member-text "ceiling_reason"
+                  (j/encode (cat reason " (measured +" (fixed-text ns 2) " ns/pair)"))))))))
+
+  ;; Longest time that fits into one job, in milliseconds.
+  (def- max-ms () -> i64 (fx* 1000 (plan/time-limit)))
+
+  ;; True for a rounded median above zero that fits into a job. No arithmetic on such medians overflows.
+  (def- median-p ((ms f64)) -> bool (and (f64> ms 0.0) (not (f64> ms (f64 (max-ms))))))
+
+  ;; Report text of one benchmark from the rounded medians of the four arms and two coefficients of variation. Every
+  ;; median and ratio in it is finite and above zero, as gen_charts.aln requires.
+  (def- row-text ((b plan/Bench) (o2 f64) (one-page f64) (o3 f64) (oz f64) (o2-cv f64) (o3-cv f64)) -> (Result str str)
+    (let ((medians (cat (num o2) ", " (num one-page) ", " (num o3) " and " (num oz) " ms"))
+          (vs-o3 (fixed (f64/ o3 o2) 3))
+          (vs-oz (fixed (f64/ oz o2) 3)))
+      (cond
+        ((not (and (median-p o2) (median-p one-page) (median-p o3) (median-p oz)))
+         (Err (cat "medians of " medians " are not all above 0 and at most " (str (max-ms)) " ms")))
+        ((not (and (f64> vs-o3 0.0) (f64> vs-oz 0.0)))
+         (Err (cat "medians of " medians " have a ratio that rounds to 0")))
+        (t
+         (Ok (object-text
+              (append (list (member-text "id" (j/encode (plan/bench-id b)))
+                            (member-text "ops" (j/encode (plan/bench-ops b)))
+                            (member-text "checksum" (j/encode (str (plan/bench-checksum b))))
+                            (member-text "alien_o2_ms" (num o2))
+                            (member-text "alien_emb1p_ms" (num one-page))
+                            (member-text "clang_o3_ms" (num o3))
+                            (member-text "clang_oz_ms" (num oz))
+                            (member-text "alien_o2_cv" (num (fixed o2-cv 4)))
+                            (member-text "clang_o3_cv" (num (fixed o3-cv 4)))
+                            (member-text "vs_clang_o3" (num vs-o3))
+                            (member-text "vs_clang_oz" (num vs-oz)))
+                      (ceiling b o2 (if (f64< oz o3) oz o3)))))))))
+
+  ;; Report text of one benchmark, whose part of the timing job's result starts at pos.
+  (def bench-text ((out str) (pos i64) (b plan/Bench)) -> (Result str str)
+    (let ((arm (lambda ((i i64)) -> (Result Stats str) (stats-of (samples-at out pos (plan/arm-order) i))))
+          (ms (lambda ((s Stats)) -> f64 (fixed (stats-median s) 3))))
+      (result-map-err
+        (let-result ((o2 (arm 0)) (one-page (arm 1)) (o3 (arm 2)) (oz (arm 3)))
+          (row-text b (ms o2) (ms one-page) (ms o3) (ms oz) (stats-cv o2) (stats-cv o3)))
+        (lambda ((e str)) -> str (cat (plan/bench-id b) ": " e)))))
+
+  ;; Report texts of the benchmarks bs, whose results start at pos.
+  (def- bench-texts ((out str) (pos i64) (bs (list plan/Bench))) -> (Result (list str) str)
+    (if (null bs)
+      (Ok nil)
+      (let-result ((text (bench-text out pos (car bs)))
+                   (more (bench-texts out (fx+ pos (plan/timed-size)) (cdr bs))))
+        (Ok (cons text more)))))
+
+  ;; Raw and gzip sizes of the module at m in each reported build. The builds ks have four modules each.
+  (def- size-members ((parity str) (shapes (list obj/Shape)) (ks (list plan/Kit)) (m i64)) -> (list str)
+    (if (null ks)
+      nil
+      (let ((field (plan/kit-field (car ks))) (more (size-members parity shapes (cdr ks) (fx+ m 4))))
+        (if (null field)
+          more
+          (cons (member-text (cat field "raw_bytes") (str (obj/shape-bytes (nth m shapes))))
+                (cons (member-text (cat field "gz9_bytes") (str (plan/gzip-size parity m))) more))))))
+
+  ;; Report text of each example module from number p on. The page and import counts are those of the one-page build.
+  (def- module-texts ((parity str) (shapes (list obj/Shape)) (names (list str)) (p i64)) -> (list str)
+    (if (null names)
+      nil
+      (let* ((s (nth p shapes)) (pages (obj/shape-max s)))
+        (cons (object-text
+                (cons (member-text "name" (j/encode (car names)))
+                      (append (size-members parity shapes (plan/kits) p)
+                              (list (member-text "pages" (str pages)) (member-text "ram_kib" (str (fx* pages 64)))
+                                    (member-text "imports" (str (obj/shape-imports s)))
+                                    (member-text "eh_tag" (if (obj/shape-tags s) "1" "0"))))))
+              (module-texts parity shapes (cdr names) (fx+ p 1))))))
+
+  ;; Report for the checked results of both jobs. shapes describe the files under test in job order.
+  (def report ((version str) (shapes (list obj/Shape)) (parity str) (timing str)) -> (Result str str)
+    (let-result ((rows (bench-texts timing 0 (plan/benches))))
+      (let* ((o3 (fx- (plan/module-count) 2)) (oz (fx+ o3 1)))
+        (Ok (cat "{\n  "
+                 (string-join
+                   (list (member-text "engine" (j/encode (cat "Node.js " version)))
+                         (member-text "clang_o3_wasm_bytes" (str (obj/shape-bytes (nth o3 shapes))))
+                         (member-text "clang_o3_wasm_gz9" (str (plan/gzip-size parity o3)))
+                         (member-text "clang_oz_wasm_bytes" (str (obj/shape-bytes (nth oz shapes))))
+                         (member-text "clang_oz_wasm_gz9" (str (plan/gzip-size parity oz)))
+                         (member-text "modules" (list-text (module-texts parity shapes (plan/part-names) 0)))
+                         (member-text "benchmarks" (list-text rows)))
+                   ",\n  ")
+                 "\n}"))))))

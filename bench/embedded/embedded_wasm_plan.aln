@@ -1,0 +1,350 @@
+;;; bench/embedded/embedded_wasm_plan.aln -- Jobs for bench_wasm.mjs and the exact check of what they return.
+;;; Pure (--caps none). The parity job measures every module and calls every kernel with fixed arguments. The timing
+;;; job runs the benchmark loops. The bridge returns 64-bit words in job order, so sizes and positions follow from the
+;;; plan alone.
+
+(module embedded_wasm_plan
+  (export Kit kit-field kits part-names module-files module-count
+          Bench bench-id bench-ops bench-count bench-checksum bench-ceiling benches arm-names arm-order
+          time-limit parity-job parity-size timing-job timing-size timed-size size-error
+          shape-error check-parity gzip-size check-results)
+  (import embedded_wasm_object :as obj)
+  (import sjson :as j)
+
+  ;; One build of the four example modules: file prefix and suffix, name in the report (nil when not reported), and
+  ;; whether Alien compiled it, it has every export of the example or only the timed ones, and it uses the minimal ABI.
+  (struct Kit (prefix str) (suffix str) (field (? str)) (alien bool) (full bool) (minimal bool))
+
+  ;; Arguments of a call and the result that every build must return, or nil for a trap.
+  (struct Row (args (list int)) (want (? int)))
+
+  ;; Calls of one export. The per-kernel builds have it only when it is timed.
+  (struct Test (name str) (timed bool) (rows (list Row)))
+
+  ;; Calls of one export of one module of a job.
+  (struct Call (module i64) (name str) (rows (list Row)))
+
+  ;; A timed loop of bench_wasm.mjs: report id and text, loop name, index of its example module, kernels that it calls,
+  ;; iterations, result, and the reason in the report when Alien stays just behind clang.
+  (struct Bench (id str) (ops str) (loop str) (part i64) (kernels (list str)) (count i64) (checksum int)
+    (ceiling (? str)))
+
+  ;; f of every item of xs.
+  (def- (each a b) ((f (fn (a) b)) (xs (list a))) -> (list b)
+    (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+
+  ;; ---- Modules under test ----
+
+  ;; Example modules of examples/wasm_embedded.
+  (def part-names () -> (list str) (list "dsp_signal" "interlock_fsm" "crc8_frame" "power_budget"))
+
+  ;; All builds, the reported ones in report order. Only the last one, the speed build, may use more than one page.
+  (def kits () -> (list Kit)
+    (list (make-kit "alien_emb_" "" "" t t nil)
+          (make-kit "alien_os1_" "" "alien_os_abi1_" t t nil)
+          (make-kit "alien_min_" "" "alien_min_" t t t)
+          (make-kit "alien_kern_" "" "alien_kernel_" t nil nil)
+          (make-kit "alien_kern_min_" "" "alien_kernel_min_" t nil t)
+          (make-kit "cfk_" "_O3" "clang_fullkit_o3_" nil t nil)
+          (make-kit "cfk_" "_Oz" "clang_fullkit_oz_" nil t nil)
+          (make-kit "c_" "_O3" "clang_o3_" nil nil nil)
+          (make-kit "c_" "_Oz" "clang_oz_" nil nil nil)
+          (make-kit "alien_fast_" "" nil t t nil)))
+
+  ;; The timed clang modules, which hold the kernels of all examples.
+  (def- c-kernel-files () -> (list str) (list "c_kernels_O3.wasm" "c_kernels_Oz.wasm"))
+
+  ;; Files of one build, one per example module.
+  (def- kit-files ((prefix str) (suffix str)) -> (list str)
+    (each (lambda ((part str)) -> str (cat prefix part suffix ".wasm")) (part-names)))
+
+  ;; Files of the builds ks, before tail.
+  (def- all-files ((ks (list Kit)) (tail (list str))) -> (list str)
+    (if (null ks)
+      tail
+      (append (kit-files (kit-prefix (car ks)) (kit-suffix (car ks))) (all-files (cdr ks) tail))))
+
+  ;; Every file under test, in job order: four per build, then the timed clang modules.
+  (def module-files () -> (list str) (all-files (kits) (c-kernel-files)))
+
+  ;; Number of files under test.
+  (def module-count () -> i64 (len (module-files)))
+
+  ;; Files of the timing job: the speed build, the one-page build and the clang modules.
+  (def- timing-files () -> (list str)
+    (append (kit-files "alien_fast_" "") (append (kit-files "alien_emb_" "") (c-kernel-files))))
+
+  ;; ---- Calls with known results ----
+
+  ;; Calls of an export in every build.
+  (def- timed ((name str) (rows (list Row))) -> Test (make-test name t rows))
+
+  ;; Calls of an export that only the full builds have.
+  (def- extra ((name str) (rows (list Row))) -> Test (make-test name nil rows))
+
+  ;; One call.
+  (def- row ((args (list int)) (want (? int))) -> Row (make-row args want))
+
+  ;; Results of interlock_step, 10 actions for each of the 32 states, as digits of base 32.
+  (def- step-digits () -> str
+    (cat "10000g4800" "10131h5811" "30000i4800" "30131j5811" "5444444c04" "5455555c15" "7444464c04" "7455575c15"
+         "888888c808" "989999d819" "a8888ac808" "b8999bd819" "cccccccc0c" "dcdddddc1d" "eccccecc0c" "fcdddfdc1d"
+         "hggggg4800" "hg3jhh5811" "jggggi4800" "jg3jhj5811" "lkkkk44c04" "lklll55c15" "nkkkk64c04" "nklll75c15"
+         "ooooo8c808" "poppp9d819" "qooooac808" "ropppbd819" "sssssccc0c" "tstttddc1d" "ussssecc0c" "vstttfdc1d"))
+
+  ;; Results of interlock_is_safe for the 32 states.
+  (def- safe-digits () -> str "11011100110011001101110011001100")
+
+  ;; Value of digit i of text in base 32.
+  (def- digit-at ((text str) (i i64)) -> int
+    (let ((b (byte text i))) (if (fx< b 97) (fx- b 48) (fx- b 87))))
+
+  ;; Calls of interlock_step from number i on.
+  (def- step-rows ((i i64)) -> (list Row)
+    (if (fx= i 320) nil (cons (row (list (fx/ i 10) (mod i 10)) (digit-at (step-digits) i)) (step-rows (fx+ i 1)))))
+
+  ;; Calls of interlock_is_safe from state i on.
+  (def- safe-rows ((i i64)) -> (list Row)
+    (if (fx= i 32) nil (cons (row (list i) (digit-at (safe-digits) i)) (safe-rows (fx+ i 1)))))
+
+  ;; Calls of interlock_pack from state i on. Packing the bits of a state gives the state.
+  (def- pack-rows ((i i64)) -> (list Row)
+    (if (fx= i 32)
+      nil
+      (let ((bit (lambda ((k i64)) -> int (fxand (fxshr i k) 1))))
+        (cons (row (list (bit 0) (bit 1) (bit 2) (bit 3) (bit 4)) i) (pack-rows (fx+ i 1))))))
+
+  ;; Calls of each example module. The last call of dsp_ema_step has the least argument that is over 61 bits.
+  (def- tests () -> (list (list Test))
+    (list
+      (list (extra "dsp_ema_step" (list (row (list 100 200) 112) (row (list -500 300) -400) (row (list 0 0) 0)
+                                        (row (list 1000000 -1000000) 750000) (row (list 1152921504606846976 0) nil)))
+            (timed "dsp_ring_fold" (list (row (list 1 64) 161868961) (row (list 0 0) 0) (row (list 0 1) 13)
+                                         (row (list 12345 200) 946960429) (row (list 123 50) 418351096)))
+            (extra "dsp_clamp" (list (row (list -5 0 1023) 0) (row (list 500 0 1023) 500)
+                                     (row (list 2000 0 1023) 1023) (row (list -100 -50 -10) -50))))
+      (list (extra "interlock_is_safe" (safe-rows 0))
+            (extra "interlock_pack" (pack-rows 0))
+            (timed "interlock_step" (step-rows 0))
+            (extra "interlock_sweep_two" (list (row nil 0))))
+      (list (extra "crc8_byte" (list (row (list 0 90) 129) (row (list 255 0) 243) (row (list 49 167) 235)))
+            (timed "frame_pack_hdr" (list (row (list 1 2 3) 1208156673) (row (list 255 128 64) 1514176767)
+                                          (row (list 0 0 0) 0) (row (list 3 7 19) 2937259779)
+                                          (row (list 7 255 255) 855637767)))
+            (timed "frame_verify_hdr"
+              (list (row (list 1208156673) 1) (row (list 1208156672) 0) (row (list 1514176767) 1)
+                    (row (list 1514176766) 0) (row (list 0) 1) (row (list 1) 0) (row (list 2937259779) 1)
+                    (row (list 2937259778) 0) (row (list 855637767) 1) (row (list 855637766) 0)))
+            (extra "replay_window_accept"
+              (list (row (list 100 5 99) 1) (row (list 100 5 100) 0) (row (list 100 5 101) 1) (row (list 100 5 68) 0)
+                    (row (list -1 0 0) 0))))
+      (list (extra "power_ewma_step" (list (row (list 500 900) 550) (row (list -10 20000) 1250)
+                                           (row (list 0 10000) 1250)))
+            (timed "power_duty_limit" (list (row (list 40 800) 1000) (row (list 70 2000) 495) (row (list 85 500) 0)
+                                            (row (list 50 3000) 0)))
+            (timed "power_budget_admit" (list (row (list 100 200 1000) 1) (row (list 900 200 1000) 0)
+                                              (row (list -1 0 1000) 0) (row (list 1000 0 1000) 1))))))
+
+  ;; Rows for a build. C has no range check, so its calls with a wanted trap are left out.
+  (def- rows-for ((k Kit) (rows (list Row))) -> (list Row)
+    (cond
+      ((or (kit-alien k) (null rows)) rows)
+      ((null (row-want (car rows))) (rows-for k (cdr rows)))
+      (t (cons (car rows) (rows-for k (cdr rows))))))
+
+  ;; Calls of the tests ts in module m of build k, before tail.
+  (def- module-calls ((k Kit) (m i64) (ts (list Test)) (tail (list Call))) -> (list Call)
+    (cond
+      ((null ts) tail)
+      ((not (or (kit-full k) (test-timed (car ts)))) (module-calls k m (cdr ts) tail))
+      (t (let ((name (cat (if (kit-alien k) "" "c_") (test-name (car ts)))))
+           (cons (make-call m name (rows-for k (test-rows (car ts)))) (module-calls k m (cdr ts) tail))))))
+
+  ;; Calls of the example modules ps of build k, before tail. The first one is module m, and each next one is step
+  ;; modules further.
+  (def- kit-calls ((k Kit) (m i64) (step i64) (ps (list (list Test))) (tail (list Call))) -> (list Call)
+    (if (null ps) tail (module-calls k m (car ps) (kit-calls k (fx+ m step) step (cdr ps) tail))))
+
+  ;; Calls of the modules from m on, which hold the kernels of all examples.
+  (def- combined-calls ((m i64)) -> (list Call)
+    (if (fx= m (module-count))
+      nil
+      (kit-calls (make-kit "c_kernels_" "" nil nil nil nil) m 0 (tests) (combined-calls (fx+ m 1)))))
+
+  ;; Calls of the builds ks, whose modules start at m, then those of the timed clang modules.
+  (def- calls-from ((ks (list Kit)) (m i64)) -> (list Call)
+    (if (null ks) (combined-calls m) (kit-calls (car ks) m 1 (tests) (calls-from (cdr ks) (fx+ m 4)))))
+
+  ;; Every call of the parity job.
+  (def- parity-calls () -> (list Call) (calls-from (kits) 0))
+
+  ;; ---- Benchmarks ----
+
+  ;; The timed loops in report order.
+  (def benches () -> (list Bench)
+    (list (make-bench "wasm_dsp_ring_fold" "400 x 50k ring fold" "dsp" 0 (list "dsp_ring_fold") 400 106311809 nil)
+          (make-bench "wasm_crc8_pack_verify" "500k pack+verify pairs" "crc" 2
+            (list "frame_pack_hdr" "frame_verify_hdr") 500000 500000 nil)
+          (make-bench "wasm_interlock_step" "2M FSM transitions" "fsm" 1 (list "interlock_step") 2000000 23999937 nil)
+          (make-bench "wasm_power_duty_admit" "1M duty+admit pairs" "power" 3
+            (list "power_duty_limit" "power_budget_admit") 1000000 747994
+            (cat "2x Wasm boundary calls with 5x 61-bit fixnum range checks + alien_last_error() ABI guard "
+                 "(absent in unsafe C)"))))
+
+  ;; Report names of the four arms of every benchmark.
+  (def arm-names () -> (list str) (list "alien_o2" "alien_emb1p" "clang_o3" "clang_oz"))
+
+  ;; Arm of timed run i on. The seven rounds start with a different arm each time.
+  (def- order-from ((i i64)) -> (list i64)
+    (if (fx= i 28) nil (cons (mod (fx+ (fx/ i 4) i) 4) (order-from (fx+ i 1)))))
+
+  ;; Arms in the order of the timed runs.
+  (def arm-order () -> (list i64) (order-from 0))
+
+  ;; ---- Job text ----
+
+  ;; Seconds that the engine may take for one job.
+  (def time-limit () -> i64 300)
+
+  ;; JSON array of items that are JSON already.
+  (def- array ((items (list str))) -> str (cat "[" (string-join items ",") "]"))
+
+  ;; JSON array of integers.
+  (def- numbers ((xs (list int))) -> str (array (each (lambda ((x int)) -> str (str x)) xs)))
+
+  ;; JSON array of texts.
+  (def- texts ((xs (list str))) -> str (array (each (lambda ((x str)) -> str (j/encode x)) xs)))
+
+  ;; Job on files with the given operations.
+  (def- job ((files (list str)) (ops (list str))) -> str
+    (cat "{\"modules\":" (texts files) ",\n\"operations\":[\n" (string-join ops ",\n") "\n]}\n"))
+
+  ;; Measurements of modules m on.
+  (def- inspect-ops ((m i64)) -> (list str)
+    (if (fx= m (module-count))
+      nil
+      (cons (cat "{\"kind\":\"inspect\",\"module\":" (str m) "}") (inspect-ops (fx+ m 1)))))
+
+  ;; Operation of one call list. Arguments are texts, because JavaScript rounds JSON numbers over 2^53.
+  (def- call-op ((c Call)) -> str
+    (cat "{\"kind\":\"call\",\"module\":" (str (call-module c)) ",\"name\":" (j/encode (call-name c)) ",\"rows\":"
+         (array (each (lambda ((r Row)) -> str (texts (each (lambda ((x int)) -> str (str x)) (row-args r))))
+                  (call-rows c)))
+         "}"))
+
+  ;; Job that measures all modules and makes every call.
+  (def parity-job () -> str (job (module-files) (append (inspect-ops 0) (each call-op (parity-calls)))))
+
+  ;; Arm that runs the named exports of module m of the timing job.
+  (def- arm ((m i64) (names (list str))) -> str (cat "{\"module\":" (str m) ",\"names\":" (texts names) "}"))
+
+  ;; Operation of one benchmark.
+  (def- time-op ((b Bench)) -> str
+    (let* ((names (bench-kernels b))
+           (c-names (each (lambda ((x str)) -> str (cat "c_" x)) names))
+           (part (bench-part b)))
+      (cat "{\"kind\":\"time\",\"loop\":" (j/encode (bench-loop b)) ",\"count\":" (str (bench-count b)) ",\"arms\":"
+           (array (list (arm part names) (arm (fx+ part 4) names) (arm 8 c-names) (arm 9 c-names)))
+           ",\"order\":" (numbers (arm-order)) "}")))
+
+  ;; Job that runs every benchmark.
+  (def timing-job () -> str (job (timing-files) (each time-op (benches))))
+
+  ;; ---- Results ----
+
+  ;; Rows of all calls, added to acc.
+  (def- count-rows ((cs (list Call)) (acc i64)) -> i64
+    (if (null cs) acc (count-rows (cdr cs) (fx+ acc (len (call-rows (car cs)))))))
+
+  ;; Result bytes of the parity job: three words per module, then two per call.
+  (def parity-size () -> i64 (fx+ (fx* 24 (module-count)) (fx* 16 (count-rows (parity-calls) 0))))
+
+  ;; Result bytes of one benchmark: 28 times, then the results of 4 untimed and 28 timed runs.
+  (def timed-size () -> i64 480)
+
+  ;; Result bytes of the timing job.
+  (def timing-size () -> i64 (fx* (timed-size) (len (benches))))
+
+  ;; Error for a result of got bytes from a job that returns want bytes, or nil.
+  (def size-error ((got i64) (want i64)) -> (? str)
+    (cond
+      ((fx< got want) "engine returned too little data")
+      ((fx> got want) "engine returned too much data")
+      (t nil)))
+
+  ;; Gzip size of module m in the result of the parity job.
+  (def gzip-size ((out str) (m i64)) -> int (bytes-i64-at out (fx* 24 m)))
+
+  ;; Error for file number m when its sections break the rules of its build, or nil. The timed clang modules and the
+  ;; speed build only have to do without imports, which the engine would refuse too.
+  (def shape-error ((m i64) (file str) (s obj/Shape)) -> (? str)
+    (let ((k (fx/ m 4)))
+      (cond
+        ((not (fx= (obj/shape-imports s) 0)) (cat file ": " (str (obj/shape-imports s)) " imports"))
+        ((fx>= k 9) nil)
+        ((not (and (fx= (obj/shape-min s) 1) (fx= (obj/shape-max s) 1)))
+         (cat file ": expected fixed 1-page memory (min=1, max=1), got count=" (str (obj/shape-memories s)) " min="
+              (str (obj/shape-min s)) " max=" (str (obj/shape-max s))))
+        ((obj/shape-tags s) (cat file ": exception tag section"))
+        ((and (kit-minimal (nth k (kits))) (or (obj/shape-globals s) (obj/shape-data s)))
+         (cat file ": minimal ABI module with a global or data section"))
+        (t nil))))
+
+  ;; Error for the engine's measurements of files from number m on, or nil.
+  (def- inspect-error ((out str) (m i64) (files (list str))) -> (? str)
+    (if (null files)
+      nil
+      (let ((pos (fx* 24 m)))
+        (cond
+          ((not (and (> (gzip-size out m) 0) (< (gzip-size out m) 4294967296)))
+           (cat (car files) ": gzip size of " (str (gzip-size out m)) " bytes"))
+          ((fx>= m 36) (inspect-error out (fx+ m 1) (cdr files)))
+          ((not (= (bytes-i64-at out (fx+ pos 8)) 65536))
+           (cat (car files) ": memory of " (str (bytes-i64-at out (fx+ pos 8))) " bytes instead of 65536"))
+          ((not (= (bytes-i64-at out (fx+ pos 16)) 0)) (cat (car files) ": memory.grow(1) succeeded on a 1-page build"))
+          (t (inspect-error out (fx+ m 1) (cdr files)))))))
+
+  ;; Result of a call in words, or nil when it is the wanted one. The words at pos must be 1 and the result, or two
+  ;; zeros for a trap. No other pair is a result.
+  (def- wrong-result ((out str) (pos i64) (want (? int))) -> (? str)
+    (let* ((tag (bytes-i64-at out pos))
+           (got (bytes-i64-at out (fx+ pos 8)))
+           (wanted (if (null want) "a trap" (str want))))
+      (cond
+        ((= tag 1) (if (and (not (null want)) (= got want)) nil (cat "got " (str got) ", want " wanted)))
+        ((and (= tag 0) (= got 0)) (if (null want) nil (cat "got a trap, want " wanted)))
+        (t (cat "got the malformed result (" (str tag) ", " (str got) "), want " wanted)))))
+
+  ;; First error of the calls cs, whose results start at pos, or nil. rows are those left of the first call.
+  (def- calls-error ((out str) (pos i64) (cs (list Call)) (rows (list Row))) -> (? str)
+    (cond
+      ((null cs) nil)
+      ((null rows) (calls-error out pos (cdr cs) (if (null (cdr cs)) nil (call-rows (car (cdr cs))))))
+      (t (let ((wrong (wrong-result out pos (row-want (car rows)))) (c (car cs)))
+           (if (null wrong)
+             (calls-error out (fx+ pos 16) cs (cdr rows))
+             (cat "parity " (nth (call-module c) (module-files)) " " (call-name c) (numbers (row-args (car rows)))
+                  ": " wrong))))))
+
+  ;; First error of the result of the parity job, which has the exact size, or nil.
+  (def check-parity ((out str)) -> (? str)
+    (let ((cs (parity-calls)))
+      (or (size-error (len out) (parity-size))
+          (inspect-error out 0 (module-files))
+          (calls-error out (fx* 24 (module-count)) cs (call-rows (car cs))))))
+
+  ;; Error for the first result of a benchmark that is not its checksum, or nil. arms holds the arm of each run, and
+  ;; the results start at pos.
+  (def- results-error ((out str) (pos i64) (b Bench) (arms (list i64))) -> (? str)
+    (cond
+      ((null arms) nil)
+      ((= (bytes-i64-at out pos) (bench-checksum b)) (results-error out (fx+ pos 8) b (cdr arms)))
+      (t (cat (bench-id b) ": " (nth (car arms) (arm-names)) " returned " (str (bytes-i64-at out pos)) ", want "
+              (str (bench-checksum b))))))
+
+  ;; First error of the results of the benchmarks bs, whose part of the timing job's result starts at pos, or nil.
+  (def check-results ((out str) (pos i64) (bs (list Bench))) -> (? str)
+    (if (null bs)
+      nil
+      (or (results-error out (fx+ pos 224) (car bs) (append (list 0 1 2 3) (arm-order)))
+          (check-results out (fx+ pos (timed-size)) (cdr bs))))))

@@ -1,0 +1,155 @@
+;;; bench/embedded/embedded_wasm_kit.aln -- Builds the 42 Wasm modules that bench_wasm.aln checks and times.
+;;; Compiles the four example modules with Alien in six ways and their matched C versions with clang in four, plus one
+;;; clang module per optimization level that holds all timed kernels. Needs clang and wasm-ld.
+
+(module embedded_wasm_kit
+  (export build-kit)
+  (import sh :as sh)
+
+  ;; Run a command or raise with its output.
+  (def- run-ok ((argv (list str))) -> bool !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) t (error (cat "command failed: " (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+  ;; ---- Alien builds ----
+
+  ;; Compile one source to a Wasm library with the given flags.
+  (def- alien-wasm ((alien str) (flags (list str)) (source str) (out str)) -> bool !exec
+    (run-ok (append (list alien "--target" "wasm32-unknown-unknown" "--lib")
+                    (append flags (list "--verify-ir" "--file" source "--out-obj" out)))))
+
+  ;; One 64 KiB page and all host exports, at the given optimization level.
+  (def- one-page ((level str)) -> (list str) (list "--wasm-embedded" "--wasm-max-pages" "1" level))
+
+  ;; One 64 KiB page and only the module's own exports.
+  (def- minimal () -> (list str) (list "--wasm-embedded" "--wasm-minimal-abi" "--wasm-max-pages" "1" "-Os"))
+
+  ;; Built for speed on the smallest instruction set.
+  (def- fast () -> (list str) (list "--wasm-no-eh" "--wasm-no-simd" "--wasm-no-tail-call" "--wasm-strip" "-O2"))
+
+  ;; Build an example module in all ways: with every export from source, and with the timed ones from kernel.
+  (def- build-alien ((alien str) (work str) (name str) (source str) (kernel str)) -> bool (!fs !exec)
+    (let ((out (lambda ((prefix str)) -> str (sh/path-join work (cat prefix name ".wasm"))))
+          (kernel-file (sh/path-join work (cat "k_" name ".aln"))))
+      (write-file kernel-file kernel)
+      (alien-wasm alien (one-page "-O2") source (out "alien_emb_"))
+      (alien-wasm alien (one-page "-Os") source (out "alien_os1_"))
+      (alien-wasm alien (minimal) source (out "alien_min_"))
+      (alien-wasm alien (fast) source (out "alien_fast_"))
+      (alien-wasm alien (one-page "-O2") kernel-file (out "alien_kern_"))
+      (alien-wasm alien (minimal) kernel-file (out "alien_kern_min_"))))
+
+  ;; ---- Timed kernels without the rest of their example modules ----
+
+  ;; dsp_ring_fold alone.
+  (def- dsp-kernel () -> str
+    (cat "(def- ring-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+         "  (if (fx>= i n) acc\n"
+         "    (let* ((sample (fxand (fx+ (fx* i 37) 13) 1023))\n"
+         "           (next (fxand (fx+ (fx* acc 31) sample) 1073741823)))\n"
+         "      (ring-loop (fx+ i 1) n next))))\n"
+         "(def dsp-ring-fold ((seed i64) (n i64)) -> i64 (ring-loop 0 n seed))\n"
+         "(export-c \"dsp_ring_fold\" dsp-ring-fold ((seed i64) (n i64)) -> i64)\n"))
+
+  ;; interlock_step alone.
+  (def- fsm-kernel () -> str
+    (cat "(def interlock-pack ((ind i64) (sens i64) (therm i64) (flt i64) (tok i64)) -> i64\n"
+         "  (fxor (fxand ind 1) (fxor (fxshl (fxand sens 1) 1) (fxor (fxshl (fxand therm 1) 2)\n"
+         "    (fxor (fxshl (fxand flt 1) 3) (fxshl (fxand tok 1) 4))))))\n"
+         "(def interlock-step ((st i64) (act i64)) -> i64\n"
+         "  (let ((ind (fxand st 1)) (sens (fxand (fxshr st 1) 1)) (therm (fxand (fxshr st 2) 1))\n"
+         "        (flt (fxand (fxshr st 3) 1)) (tok (fxand (fxshr st 4) 1)))\n"
+         "    (cond\n"
+         "      ((fx= act 0) (if (fx= flt 1) (interlock-pack ind sens therm flt tok)\n"
+         "                         (interlock-pack 1 sens therm flt tok)))\n"
+         "      ((fx= act 1) (interlock-pack 0 0 therm flt tok))\n"
+         "      ((fx= act 2) (cond ((or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok))\n"
+         "                         ((fx= tok 1) (interlock-pack ind 1 therm flt 0))\n"
+         "                         (t (interlock-pack ind 0 therm flt tok))))\n"
+         "      ((fx= act 3) (if (or (fx= flt 1) (fx= therm 1) (fx= ind 0)) (interlock-pack ind 0 therm flt tok)\n"
+         "                         (interlock-pack ind 1 therm flt tok)))\n"
+         "      ((fx= act 4) (interlock-pack ind 0 therm flt tok))\n"
+         "      ((fx= act 5) (if (or (fx= flt 1) (fx= therm 1)) (interlock-pack ind sens therm flt 0)\n"
+         "                         (interlock-pack ind sens therm flt 1)))\n"
+         "      ((fx= act 6) (interlock-pack ind 0 1 flt 0))\n"
+         "      ((fx= act 7) (interlock-pack 0 0 therm 1 0))\n"
+         "      ((fx= act 8) (interlock-pack ind 0 0 0 0))\n"
+         "      (t (interlock-pack ind 0 therm flt 0)))))\n"
+         "(export-c \"interlock_step\" interlock-step ((st i64) (act i64)) -> i64)\n"))
+
+  ;; frame_pack_hdr and frame_verify_hdr alone.
+  (def- crc-kernel () -> str
+    (cat "(def- crc8-bit ((c i64)) -> i64\n"
+         "  (if (fx= (fxand c 128) 0) (fxand (fxshl c 1) 255) (fxand (fxxor (fxshl c 1) 7) 255)))\n"
+         "(def- crc8-byte ((crc i64) (b i64)) -> i64\n"
+         "  (let* ((c0 (fxxor (fxand crc 255) (fxand b 255))) (c1 (crc8-bit c0)) (c2 (crc8-bit c1))\n"
+         "         (c3 (crc8-bit c2)) (c4 (crc8-bit c3)) (c5 (crc8-bit c4)) (c6 (crc8-bit c5)) (c7 (crc8-bit c6)))\n"
+         "    (crc8-bit c7)))\n"
+         "(def- crc8-hdr24 ((b0 i64) (b1 i64) (b2 i64)) -> i64 (crc8-byte (crc8-byte (crc8-byte 0 b0) b1) b2))\n"
+         "(def frame-pack-hdr ((msg-type i64) (seq i64) (plen i64)) -> i64\n"
+         "  (let* ((b0 (fxand msg-type 255)) (b1 (fxand seq 255)) (b2 (fxand plen 255))\n"
+         "         (crc (crc8-hdr24 b0 b1 b2)))\n"
+         "    (fxor b0 (fxor (fxshl b1 8) (fxor (fxshl b2 16) (fxshl crc 24))))))\n"
+         "(def frame-verify-hdr ((hdr i64)) -> i64\n"
+         "  (let* ((b0 (fxand hdr 255)) (b1 (fxand (fxshr hdr 8) 255)) (b2 (fxand (fxshr hdr 16) 255))\n"
+         "         (got (fxand (fxshr hdr 24) 255)) (want (crc8-hdr24 b0 b1 b2))) (if (fx= got want) 1 0)))\n"
+         "(export-c \"frame_pack_hdr\" frame-pack-hdr ((msg_type i64) (seq i64) (plen i64)) -> i64)\n"
+         "(export-c \"frame_verify_hdr\" frame-verify-hdr ((hdr i64)) -> i64)\n"))
+
+  ;; power_duty_limit and power_budget_admit alone.
+  (def- power-kernel () -> str
+    (cat "(def power-duty-limit ((temp-c i64) (peak-mw i64)) -> i64\n"
+         "  (let* ((t-duty (cond ((fx>= temp-c 85) 0) ((fx<= temp-c 55) 1000) (t (fx* (fx- 85 temp-c) 33))))\n"
+         "         (p-duty (cond ((fx>= peak-mw 3000) 0) ((fx<= peak-mw 1000) 1000)\n"
+         "                       (t (fxshr (fx- 3000 peak-mw) 1)))))\n"
+         "    (if (fx< t-duty p-duty) t-duty p-duty)))\n"
+         "(def power-budget-admit ((used-mw i64) (req-mw i64) (cap-mw i64)) -> i64\n"
+         "  (if (and (fx>= used-mw 0) (fx>= req-mw 0) (fx>= cap-mw 0) (fx<= used-mw cap-mw)\n"
+         "           (fx<= req-mw (fx- cap-mw used-mw))) 1 0))\n"
+         "(export-c \"power_duty_limit\" power-duty-limit ((temp_c i64) (peak_mw i64)) -> i64)\n"
+         "(export-c \"power_budget_admit\" power-budget-admit ((used_mw i64) (req_mw i64) (cap_mw i64)) -> i64)\n"))
+
+  ;; ---- clang builds ----
+
+  ;; Compile C to a Wasm module at both optimization levels, with the given linker flags.
+  (def- clang-wasm ((source str) (out str) (flags (list str)) (levels (list str))) -> bool !exec
+    (or (null levels)
+        (progn
+          (run-ok (append (list "clang" "--target=wasm32-unknown-unknown" (cat "-" (car levels)) "-nostdlib"
+                                "-Wl,--no-entry" "-Wl,--strip-all")
+                          (append flags (list source "-o" (cat out "_" (car levels) ".wasm")))))
+          (clang-wasm source out flags (cdr levels)))))
+
+  ;; Linker flags for one 64 KiB page and the given exports.
+  (def- one-page-exports ((names (list str))) -> (list str)
+    (if (null names)
+      (list "-Wl,-z,stack-size=4096" "-Wl,--initial-memory=65536" "-Wl,--max-memory=65536")
+      (cons (cat "-Wl,--export=c_" (car names)) (one-page-exports (cdr names)))))
+
+  ;; Build the C version of an example module with the timed exports, and with those and the others.
+  (def- build-clang ((sources str) (work str) (name str) (timed (list str)) (others (list str))) -> bool !exec
+    (let ((levels (list "O3" "Oz")))
+      (clang-wasm (sh/path-join sources "c_kernels.c") (sh/path-join work (cat "c_" name)) (one-page-exports timed)
+                  levels)
+      (clang-wasm (sh/path-join sources "c_fullkit.c") (sh/path-join work (cat "cfk_" name))
+                  (one-page-exports (append timed others)) levels)))
+
+  ;; Build one example module in every way. kernel is Alien source with the timed exports alone.
+  (def- build-part ((root str) (alien str) (work str) (name str) (kernel str) (timed (list str)) (others (list str)))
+      -> bool (!fs !exec)
+    (progn
+      (build-alien alien work name (sh/path-join root (cat "examples/wasm_embedded/" name ".aln")) kernel)
+      (build-clang (sh/path-join root "bench/embedded") work name timed others)))
+
+  ;; Build every module into work from the checkout root, with the compiler alien.
+  (def build-kit ((root str) (alien str) (work str)) -> bool (!fs !exec)
+    (progn
+      (build-part root alien work "dsp_signal" (dsp-kernel) (list "dsp_ring_fold") (list "dsp_ema_step" "dsp_clamp"))
+      (build-part root alien work "interlock_fsm" (fsm-kernel) (list "interlock_step")
+                  (list "interlock_pack" "interlock_is_safe" "interlock_sweep_two"))
+      (build-part root alien work "crc8_frame" (crc-kernel) (list "frame_pack_hdr" "frame_verify_hdr")
+                  (list "crc8_byte" "replay_window_accept"))
+      (build-part root alien work "power_budget" (power-kernel) (list "power_duty_limit" "power_budget_admit")
+                  (list "power_ewma_step"))
+      (clang-wasm (sh/path-join root "bench/embedded/c_kernels.c") (sh/path-join work "c_kernels")
+                  (list "-Wl,--export-all") (list "O3" "Oz")))))
