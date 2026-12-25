@@ -599,11 +599,12 @@
       ((fx>= i lim) -1)
       (t (let ((c (byte (autolink-gt-lut) (byte s i))))
            (cond ((fx= c 0) (scan-clean-autolink-gt s (fx+ i 1) lim)) ((fx= c 1) i) (t -1))))))
-  ;; Single-pass inline check confirming '<' at pos cannot open an autolink (no ':' / '@' before '>', or no '>' in [i..lim)).
+  ;; Single-pass inline check confirming '<' at pos cannot open an autolink (no ':' / '@' before '>', or '<'/ws/ctrl/DEL terminates immediately in O(1)).
   (def- scan-lt-not-autolink? ((s str) (i i64) (lim i64) (check-colon? bool) (saw-sep? bool)) -> bool
     (if (fx>= i lim) t
       (let ((b (byte s i)))
         (cond
+          ((or (fx= b 60) (fx<= b 32) (fx= b 127)) t)
           ((fx= b 62) (not saw-sep?))
           ((or (fx= b 64) (and check-colon? (fx= b 58)))
            (scan-lt-not-autolink? s (fx+ i 1) lim check-colon? t))
