@@ -1,6 +1,6 @@
 ;;; Shared pre-KVM ELF64 policy for kvm_boot and warm_kvm_bench. The warm loader
 ;;; has already checked the ELF header, Xen note, segment types, flags and sizes.
-;;; Codes 1..12 index C diagnostics, 13 rejects invalid inputs, negatives need formatting.
+;;; Codes 1..12 index the messages in kvm_boot_elf.aln, 13 rejects invalid inputs, negatives need formatting.
 
 ;; Match the little-endian Elf64_Phdr records read by bw_elf_prep_hdr.
 (struct-layout BootPhdr

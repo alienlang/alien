@@ -13,7 +13,7 @@
 (extern-c c-snapshot-ram-valid "bw_snapshot_ram_valid" ((g u64) (c u64) (n u64)) -> i32)
 (extern-c c-path-ok "bw_path_arg_valid" ((buf c-ptr)) -> i32)
 
-;; Check boot_path_arg_valid using a NUL-terminated FFI buffer.
+;; Check bw_path_arg_valid using a NUL-terminated FFI buffer.
 (def- c-path-arg-valid ((path str)) -> i64 !ffi
   (let* ((n (len path))
          (buf (ffi-alloc-buf (fx+ n 1))))
@@ -25,10 +25,10 @@
         (ffi-free-buf buf (fx+ n 1))
         r))))
 
-;; Guest RAM size (8 MiB) matching kvm_boot.c.
+;; Guest RAM size (8 MiB) of kvm_boot.
 (def- guest-ram-size () -> i64 8388608)
 
-;; Guest page size (4 KiB) matching kvm_boot.c.
+;; Guest page size (4 KiB) of kvm_boot.
 (def- guest-page-size () -> i64 4096)
 
 ;; COM1 base I/O port (0x3f8).
@@ -58,7 +58,7 @@
     (progn (print-err (cat "vmm_policy_test FAIL: " msg))
            (error (cat "vmm_policy_test FAIL: " msg)))))
 
-;; Return true when boot_io_allowed returns non-zero for the given parameters.
+;; Return true when boot_port_allowed returns non-zero for the given parameters.
 (def- io-ok? ((port i64) (dir i64) (sz i64) (cnt i64) (packed i64) (dlab i64)) -> bool !ffi
   (not (fx= (c-io-allowed port dir sz cnt packed dlab) 0)))
 

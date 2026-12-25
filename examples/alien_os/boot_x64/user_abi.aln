@@ -2,7 +2,7 @@
 ;;; user-domain.o, not a second C layout model. There is no target code in this module.
 (module user_abi
   (import str :as s)
-  (export check)
+  (export check asm-defines)
 
   ;; Index exact macro lines once. A numeric prefix (e.g. 16 vs 160) must never match.
   (def- lines ((xs (list str)) (acc (map str bool))) -> (map str bool)
@@ -47,7 +47,7 @@
          (layout m "udcommand" 4800 (list "act 0" "req 64" "out 384" "st 4736"))))
 
   ;; Pin constants at their actual producers instead of testing a parallel enum. The linker
-  ;; checks the page windows and static storage, and the VMM checks the shared PVH constants.
+  ;; checks the page windows and static storage.
   (def- contains-all ((text str) (xs (list str))) -> bool
     (or (null xs) (and (fx>= (string-find text (car xs) 0) 0) (contains-all text (cdr xs)))))
 
@@ -82,4 +82,19 @@
   ;; Reject a missing or stale layout before emitting any dispatcher code.
   (def check ((header str)) -> bool !fs-ro
     (let ((m (lines (s/split-lines header) (map))))
-      (and (domain-p m) (guest-p m) (constants-p)))))
+      (and (domain-p m) (guest-p m) (constants-p))))
+
+  ;; Decimal value of an emitted `#define NAME VALUE` line. A missing field must not assemble as displacement 0.
+  (def- macro-value ((xs (list str)) (prefix str)) -> str
+    (cond
+      ((null xs) (error (cat "user_abi: no emitted layout macro " prefix)))
+      ((s/starts-with (car xs) prefix) (sub (car xs) (len prefix) (len (car xs))))
+      (t (macro-value (cdr xs) prefix))))
+
+  ;; Assembler flags for the GS and IRET frame offsets in ring3/user_entry.S, taken from the same emitted layout.
+  (def asm-defines ((header str)) -> (list str)
+    (let ((xs (s/split-lines header)))
+      (list (cat "-DUD_USER_SP=" (macro-value xs "#define udentry_OFF_user_sp "))
+            (cat "-DUD_RIP=" (macro-value xs "#define udregs_OFF_rip "))
+            (cat "-DUD_FLAGS=" (macro-value xs "#define udregs_OFF_flags "))
+            (cat "-DUD_RSP=" (macro-value xs "#define udregs_OFF_rsp "))))))

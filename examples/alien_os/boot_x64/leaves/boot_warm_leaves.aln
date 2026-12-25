@@ -1,7 +1,14 @@
 ;;; examples/alien_os/boot_x64/leaves/boot_warm_leaves.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
-;;; Typed Alien-S leaves compiled directly into warm_kvm_bench (build_warm_kvm.aln) and linked into
-;;; boot-host.o behind the boot_warm_emit.aln bridge: VirtIO-MMIO v2 read-only block emulation, WarmCpu/MSR
-;;; validation and comparison, ELF64 header and Xen PVH note parsing, and dirty-bitmap validation.
+;;; Typed Alien-S leaves compiled directly into warm_kvm_bench (build_warm_kvm.aln): VirtIO-MMIO v2 read-only block
+;;; emulation, WarmCpu/MSR validation and comparison, ELF64 header and Xen PVH note parsing, and dirty-bitmap
+;;; validation. boot-host.o links them too; kvm_boot reaches only the ELF leaves, through boot_warm_emit.aln.
+;;;
+;;; VirtioBlk (128 B): disk_fd@0 (i32), disk_size@8, capacity_sectors@16, ram@24, ram_size@32, mark_host_dirty@40,
+;;; dirty_ctx@48, df_sel@56, gf_sel@60, gf_lo@64, gf_hi@68, status@72, isr@76, qsel@80, qnum@84, qready@88 (u32),
+;;; qaddr[desc, avail, used]@96, last_avail_idx@120, used_idx@122 (u16), ident_reads@124.
+;;; WarmCpu (17488 B): kvm_regs@0, kvm_sregs@144, kvm_vcpu_events@456, kvm_debugregs@520, kvm_xcrs@648,
+;;; kvm_mp_state@1040, xsave@1048, xsave_size@1056, xsave_get@1064, clean_xmm0@1072, tsc_direct@1073 (u8), tsc@1080,
+;;; tsc_khz@1088 (u32), msrs@1096 {nmsrs, pad, 1024 x kvm_msr_entry@8}.
 
 ;; Pure VirtIO-MMIO v2 range, overlap, queue validation, and struct init leaves.
 (def xa-bw-vblk-base-src ()

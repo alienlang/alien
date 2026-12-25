@@ -3,7 +3,7 @@
 ;;; 512B/4KiB synchronous pread/pwrite+fdatasync, hybrid dirty tracking, and test quirks.
 
 (module kvm_boot_virtio
-  (export errno-val monotonic-ns vm-mark-host-dirty vblk-open-disk vblk-init vblk-window-access)
+  (export errno-val err-str hex-int monotonic-ns vm-mark-host-dirty vblk-open-disk vblk-init vblk-window-access)
 
   (extern-c c-errno-loc "__errno_location" () -> c-ptr)
   (extern-c c-clock-gettime "clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
@@ -37,9 +37,18 @@
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
   ;; Read strerror(errno) as an Alien string.
-  (def- err-str ((e i64)) -> str !ffi
+  (def err-str ((e i64)) -> str !ffi
     (let ((p (c-strerror e)))
       (if (= p 0) "error" (let ((s (ffi-read-cstr p 256))) (if (stringp s) s "error")))))
+
+  ;; Prepend the hex digits of v to acc, then the 0x prefix.
+  (def- hex-loop ((v int) (acc str)) -> str
+    (if (= v 0) (cat "0x" acc)
+      (let ((d (as-fx (mod v 16))))
+        (hex-loop (/ v 16) (cat (sub "0123456789abcdef" d (fx+ d 1)) acc)))))
+
+  ;; Format v in hex like C's %#lx: 0x and the digits, or "0" when v is 0.
+  (def hex-int ((v int)) -> str (if (= v 0) "0" (hex-loop v "")))
 
   ;; Mark guest RAM pages [first..last] dirty in Vm.host_dirty (Vm+88, 256 B) when hybrid tracking is active.
   (def- mark-dirty-loop ((vm int) (p i64) (last i64)) -> bool !ffi

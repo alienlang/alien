@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Compile one closed, independently audited Typed Alien-S object. Do not link boot-host.o:
-;;; its unverified assembly bridges (including the old WarmCpu implementation) aren't needed.
+;;; its unverified assembly bridges (ELF header reading and segment staging) aren't needed.
 (import sh :as sh)
 (import str :as s)
 

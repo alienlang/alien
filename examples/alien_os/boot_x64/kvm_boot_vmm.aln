@@ -23,7 +23,7 @@
   ;; Convert int to fixnum i64 safely.
   (def- as-fx ((x int)) -> i64 (if (fixnump x) x 0))
 
-  ;; Read guest RAM base pointer from Vm+16 (layout pinned by _Static_assert in kvm_boot.c).
+  ;; Read guest RAM base pointer from Vm+16 (layout in kvm_boot_sys.aln).
   (def vm-ram ((vm int)) -> int !ffi (ffi-read-u64 vm 16))
 
   ;; Read backing disk byte length from Vm+40.
@@ -159,10 +159,6 @@
       (let* ((d (as-fx (mod v 16)))
              (ch (sub "0123456789abcdef" d (fx+ d 1))))
         (hex-u64-loop (/ v 16) (fx- rem 1) (cons ch acc)))))
-
-  ;; Match the launcher's unpadded port diagnostics.
-  (def- port-hex ((port i64)) -> str
-    (if (fx= port 0) "0" (hex-u64-loop port (cond ((fx< port 16) 1) ((fx< port 256) 2) ((fx< port 4096) 3) (t 4)) nil)))
 
   ;; Format and print guest vCPU register snapshot to stderr using KVM_GET_REGS and KVM_GET_SREGS.
   (def- dump-vcpu-state ((vm int) (reason str)) -> bool (!io !ffi)
@@ -317,7 +313,7 @@
                (cond
                  ((= rc 0) 0)
                  ((= rc -1)
-                  (print-err (cat "kvm_boot: unmodeled port I/O " (port-hex (ffi-read-u16 run 34))
+                  (print-err (cat "kvm_boot: unmodeled port I/O " (vblk/hex-int (ffi-read-u16 run 34))
                                   " (dir=" (str (ffi-read-u8 run 32)) " size=" (str (ffi-read-u8 run 33))
                                   " count=" (str (ffi-read-u32 run 36)) ")")) 1)
                  (t (print-err "kvm_boot: KVM_EXIT_IO data out of kvm_run bounds") 1))))

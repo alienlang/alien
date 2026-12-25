@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/check_uapi_pins.aln -- Compile-time Linux KVM/POSIX/libtpms ABI pins for the Pure-Alien
 ;;; KVM VMMs, whose sources spell UAPI struct offsets and constants as literals. Every build path (desktop_hw
-;;; builder, Stage 1 KVM test, and BPK bench) runs this against the host C headers before linking a VMM.
-;;; Usage: check_uapi_pins.aln <stage1|desktop> [cc-flag ...]
+;;; builder, boot_x64 builder, Stage 1 KVM test, and BPK bench) runs this against the host C headers before linking a VMM.
+;;; Usage: check_uapi_pins.aln <stage1|desktop|boot> [cc-flag ...]
 
 (import sh :as sh)
 
@@ -78,6 +78,51 @@
           "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFREG==32768" "S_IFDIR==16384"
           "sizeof(pthread_t)==8" "sizeof(pthread_mutex_t)==40" "sizeof(pthread_cond_t)==48")))
 
+;; KVM vCPU state, ELF, VirtIO, stat, signal, clone, poll, termios, and errno values used by boot_x64/kvm_boot*.aln,
+;; boot_host_emit.aln, boot_warm_emit.aln, boot_slots.aln, and boot_elf_s.aln.
+(def- boot-pins () -> (list str)
+  (append (kvm-pins)
+    (list "KVM_GET_API_VERSION==44544ul" "KVM_CHECK_EXTENSION==44547ul" "KVM_SET_TSS_ADDR==44615ul"
+          "KVM_GET_REGS==2156965505ul" "KVM_GET_SUPPORTED_CPUID==3221794309ul" "KVM_SET_CPUID2==1074310800ul"
+          "KVM_GET_DIRTY_LOG==1074835010ul" "KVM_ENABLE_CAP==1080602275ul" "KVM_GET_MSRS==3221794440ul"
+          "KVM_SET_MSRS==1074310793ul" "KVM_GET_MSR_INDEX_LIST==3221532162ul" "KVM_GET_TSC_KHZ==44707ul"
+          "KVM_GET_DEVICE_ATTR==1075359458ul" "KVM_SET_DEVICE_ATTR==1075359457ul" "KVM_GET_VCPU_EVENTS==2151722655ul"
+          "KVM_SET_VCPU_EVENTS==1077980832ul" "KVM_GET_DEBUGREGS==2155916961ul" "KVM_SET_DEBUGREGS==1082175138ul"
+          "KVM_GET_XCRS==2173218470ul" "KVM_SET_XCRS==1099476647ul" "KVM_GET_MP_STATE==2147790488ul"
+          "KVM_SET_MP_STATE==1074048665ul" "KVM_GET_XSAVE==2415963812ul" "KVM_SET_XSAVE==1342221989ul"
+          "KVM_GET_FPU==2174791308ul" "KVM_SET_FPU==1101049485ul" "KVM_EXIT_SHUTDOWN==8" "KVM_EXIT_INTERNAL_ERROR==17"
+          "KVM_CAP_SET_TSS_ADDR==4" "KVM_CAP_IMMEDIATE_EXIT==136" "KVM_CAP_ENFORCE_PV_FEATURE_CPUID==190"
+          "KVM_MEM_LOG_DIRTY_PAGES==1" "KVM_MAX_XCRS==16" "offsetof(struct kvm_userspace_memory_region,slot)==0"
+          "offsetof(struct kvm_userspace_memory_region,flags)==4"
+          "offsetof(struct kvm_userspace_memory_region,guest_phys_addr)==8"
+          "offsetof(struct kvm_userspace_memory_region,memory_size)==16"
+          "offsetof(struct kvm_userspace_memory_region,userspace_addr)==24" "offsetof(struct kvm_regs,rbx)==8"
+          "offsetof(struct kvm_sregs,tr)==144" "offsetof(struct kvm_sregs,ldt)==168"
+          "offsetof(struct kvm_sregs,apic_base)==272" "offsetof(struct kvm_sregs,interrupt_bitmap)==280"
+          "sizeof(struct kvm_cpuid2)==8" "sizeof(struct kvm_cpuid_entry2)==40" "sizeof(struct kvm_run)==2352"
+          "offsetof(struct kvm_run,request_interrupt_window)==0" "offsetof(struct kvm_run,internal.suberror)==32"
+          "sizeof(struct kvm_dirty_log)==16" "offsetof(struct kvm_dirty_log,dirty_bitmap)==8"
+          "sizeof(struct kvm_enable_cap)==104" "offsetof(struct kvm_enable_cap,args)==8"
+          "sizeof(struct kvm_signal_mask)==4" "sizeof(struct kvm_vcpu_events)==64" "sizeof(struct kvm_debugregs)==128"
+          "sizeof(struct kvm_xcrs)==392" "sizeof(struct kvm_mp_state)==4" "sizeof(struct kvm_xsave)==4096"
+          "sizeof(struct kvm_fpu)==416" "offsetof(struct kvm_fpu,xmm)==152" "sizeof(struct kvm_device_attr)==24"
+          "offsetof(struct kvm_device_attr,addr)==16" "sizeof(struct kvm_msr_list)==4"
+          "sizeof(struct kvm_msr_entry)==16" "offsetof(struct kvm_msrs,entries)==8"
+          "(VIRTIO_CONFIG_S_ACKNOWLEDGE|VIRTIO_CONFIG_S_DRIVER|VIRTIO_CONFIG_S_FEATURES_OK|VIRTIO_CONFIG_S_DRIVER_OK)==15"
+          "sizeof(Elf64_Ehdr)==64" "offsetof(Elf64_Ehdr,e_entry)==24" "offsetof(Elf64_Ehdr,e_phnum)==56"
+          "sizeof(Elf64_Phdr)==56" "PT_LOAD==1" "PF_X==1" "PF_W==2" "PF_R==4" "SYS_ioctl==16" "SYS_clone==56"
+          "(CLONE_NEWUSER|CLONE_NEWNS|CLONE_NEWPID|SIGCHLD)==805437457" "F_SETFD==2" "(O_WRONLY|O_CLOEXEC)==524289"
+          "(O_RDWR|O_CLOEXEC|O_NONBLOCK|O_NOCTTY)==526594" "(O_RDONLY|O_CLOEXEC|O_NONBLOCK)==526336"
+          "MADV_DONTFORK==10" "SIGINT==2" "SIGUSR1==10" "SIGTERM==15" "sizeof(sigset_t)>=8"
+          "sizeof(struct sigaction)==152" "offsetof(struct sigaction,sa_handler)==0" "sizeof(cpu_set_t)==128"
+          "sizeof(posix_spawn_file_actions_t)==80" "CLOCK_MONOTONIC_RAW==4" "offsetof(struct timespec,tv_sec)==0"
+          "offsetof(struct timespec,tv_nsec)==8" "sizeof(struct pollfd)==8" "POLLIN==1" "POLLERR==8" "POLLHUP==16"
+          "POLLNVAL==32" "sizeof(struct termios)==60" "offsetof(struct termios,c_lflag)==12"
+          "offsetof(struct termios,c_cc)==17" "ICANON==2" "ECHO==8" "VMIN==6" "VTIME==5" "sizeof(struct stat)==144"
+          "offsetof(struct stat,st_dev)==0" "offsetof(struct stat,st_ino)==8" "offsetof(struct stat,st_mode)==24"
+          "offsetof(struct stat,st_size)==48" "S_IFMT==61440" "S_IFCHR==8192" "S_IFREG==32768" "EPERM==1" "ENXIO==6"
+          "E2BIG==7" "EACCES==13" "ENODEV==19" "ENOTDIR==20" "EISDIR==21" "ENOTTY==25" "ENOSYS==38" "EUSERS==87")))
+
 ;; Render `#include` lines.
 (def- inc-lines ((hs (list str)) (acc (list str))) -> str
   (if (null hs)
@@ -98,6 +143,8 @@
                              "sys/time.h" "sys/un.h" "time.h" "unistd.h")
                        headers))
          (src (cat "#define _GNU_SOURCE\n" (inc-lines incs nil)
+                   ;; Kernel headers older than this capability do not define it. The pin still checks a defined value.
+                   "#ifndef KVM_CAP_ENFORCE_PV_FEATURE_CPUID\n#define KVM_CAP_ENFORCE_PV_FEATURE_CPUID 190\n#endif\n"
                    (pin-lines pins nil)))
          (r (sh/exec-timeout 30 nil (append (list cc "-std=c11" "-fsyntax-only") flags (list "-x" "c" "-")) src)))
     (if (fx= (at r 0) 0)
@@ -112,4 +159,6 @@
       ((equal vmm "stage1")
        (check-pins (stage1-pins) (list "libtpms/tpm_library.h" "libtpms/tpm_error.h" "libtpms/tpm_types.h") (cdr args)))
       ((equal vmm "desktop") (check-pins (desktop-pins) nil (cdr args)))
-      (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop> [cc-flag ...]") 2)))))
+      ((equal vmm "boot")
+       (check-pins (boot-pins) (list "elf.h" "linux/virtio_config.h" "sched.h" "spawn.h" "termios.h") (cdr args)))
+      (t (progn (print-err "usage: check_uapi_pins.aln <stage1|desktop|boot> [cc-flag ...]") 2)))))

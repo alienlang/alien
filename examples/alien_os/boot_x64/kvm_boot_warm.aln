@@ -5,6 +5,7 @@
   (export WarmPool WarmPool-nmsrs WarmPool-disk-size empty-warm-pool warm-init-all warm-round warm-finish-all)
 
   (import kvm_boot_com1 :as com1)
+  (import kvm_boot_elf :as elf)
   (import kvm_boot_sys :as ksys)
   (import kvm_boot_vmm :as vmm)
   (import kvm_boot_warm_cpu :as wcpu)
@@ -218,7 +219,7 @@
         ((not (fx= (warm-drain-io vm) 0)) (cons -1 slot))
         ((fx= idx 0)
          (ffi-memset ram 0 8388608)
-         (ksys/vm-copy-elf 0 ram)
+         (elf/vm-copy-elf 0 ram)
          (ffi-copy-at ram 24576 clean 24576 4096)
          (let ((rr (wcpu/warm-cpu-restore vm (WarmSlot-cpu slot) (WarmSlot-fault slot))))
            (if (not (fx= (car rr) 0))
@@ -396,12 +397,12 @@
             ((not (fx= rc0 0)) (ffi-free-buf vm 512) (cons rc0 (empty-slot)))
             ((< (vmm/vm-disk-size vm) 131072)
              (print-err "kvm_boot: warm AlienFS disk must contain at least 256 sectors")
-             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+             (ksys/vm-destroy vm) (elf/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
             ((fx= (ksys/kvm-ioctl vm 6 0) 0)
              (print-err "kvm_boot: KVM_CAP_IMMEDIATE_EXIT is required for warm reset")
-             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+             (ksys/vm-destroy vm) (elf/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
             ((not (vmm/vm-init-vcpu vm t nil nil nil))
-             (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+             (ksys/vm-destroy vm) (elf/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
             (t
              (let* ((_ (vmm/write-pvh-start-info vm "alienfs.defer alienos.packed-com1"))
                     (u0 (com1/com1-init 2 "" t t))
@@ -410,12 +411,12 @@
                (if (not (fx= (car r1) 0))
                  (progn
                    (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
-                   (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+                   (ksys/vm-destroy vm) (elf/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
                  (let ((cap (capture-slot-state idx vm (cdr r1) plan allow-tsc-dir flt)))
                    (if (not (fx= (car cap) 0))
                      (progn
                        (print-err (cat "kvm_boot: warm checkpoint " (str idx) " initialization failed"))
-                       (ksys/vm-destroy vm) (ksys/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
+                       (ksys/vm-destroy vm) (elf/vm-free-elf idx) (ffi-free-buf vm 512) (cons 1 (empty-slot)))
                      (let* ((slot (cdr cap))
                             (r2 (vmm/vm-run-until vm (cdr r1) 3 0))
                             (dr (if (fx= (car r2) 0) (dirty-tenant slot (cdr r2)) (cons nil (cdr r2)))))
@@ -503,7 +504,7 @@
     (if (not (= (WarmSlot-vm s) 0))
       (progn (ksys/vm-destroy (WarmSlot-vm s)) (ffi-free-buf (WarmSlot-vm s) 512))
       nil)
-    (ksys/vm-free-elf (WarmSlot-idx s))
+    (elf/vm-free-elf (WarmSlot-idx s))
     (WarmSlot-max-pages s))
 
   ;; Run one untimed warmup round on each checkpoint slot 0..2.

@@ -11,7 +11,7 @@
 
   (extern-c c-ioctl "kb_ioctl_u64" ((fd i32) (req u64) (arg u64)) -> i32)
   (extern-c c-host-tsc "kb_host_tsc" ((want-inv i32)) -> u64)
-  (extern-c c-warm-faults-on "kb_warm_faults_on" () -> i32)
+  (extern-c c-warm-faults-on "kb_warm_faults_on" () -> i64)
 
   ;; Read current thread POSIX errno via kvm_boot_virtio.
   (def- c-errno () -> i64 !ffi (vblk/errno-val))
@@ -19,7 +19,7 @@
   ;; Read CLOCK_MONOTONIC_RAW timestamp in nanoseconds via kvm_boot_virtio.
   (def- c-now-ns () -> int !ffi (vblk/monotonic-ns))
 
-  ;; True when test warm fault injection was compiled in (-DALIENOS_TEST_WARM_FAULTS).
+  ;; True in the test launcher, which links a kb_warm_faults_on that returns 1 (see kvm_boot_faults.aln).
   (def warm-faults-on-p () -> bool !ffi (not (fx= (c-warm-faults-on) 0)))
 
   ;; Captured architectural state for one warm checkpoint slot.
