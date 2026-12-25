@@ -17,7 +17,6 @@ import TlsQuicKeyScheduleExtracted
   enough extractor recursion fuel for the supplied list and fixnum endpoints.
 -/
 
-set_option maxRecDepth 4096
 set_option linter.unusedSimpArgs false
 set_option linter.unusedSectionVars false
 

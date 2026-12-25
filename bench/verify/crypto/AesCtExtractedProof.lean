@@ -36,8 +36,6 @@ import ChaChaGhashAesProofs
   independence of `aes-ct-sub-word` is checked on the inputs above, not proved for all 2^32 words.
 -/
 
-set_option maxRecDepth 100000
-
 namespace AesCtExtractedProof
 
 open AlienPrelude

@@ -15,7 +15,6 @@ import ChaChaGhashAesProofs
   complete multiplication also agrees with NIST SP 800-38D Algorithm 1.
 -/
 
-set_option maxRecDepth 100000
 set_option linter.unusedSimpArgs false
 
 namespace ChaChaGhashExtractedProof
@@ -741,17 +740,27 @@ private theorem reverse_xor (a b : Nat) : rev128 (a ^^^ b) = rev128 a ^^^ rev128
 /-- Polynomial remainder in ordinary coefficient order from a bit-reflected, 255-bit input. -/
 def polyRemainder (p : Nat) : Nat := xsum (fun j => if p.testBit j then polyMonomial (254 - j) else 0) 255
 
+private theorem ghash_reduce_zero : ghashReduceExt 0 = 0 := by
+  have h := ghash_reduce_xor 0 0
+  simp only [Nat.xor_self] at h
+  exact h
+
 /-- All degree-at-most-254 products reduce exactly to the reflected polynomial remainder. The 255
 basis checks extend to arbitrary inputs by the proved XOR-linearity of the extracted reducer. -/
 theorem ghash_reduce_exact (p : Nat) (hp : p < 2 ^ 255) : ghashReduceExt p = rev128 (polyRemainder p) := by
-  conv => lhs; arg 1; rw [← reconN p 255 hp]
+  have rev128_zero : rev128 0 = 0 := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    simp only [testBit_rev128, Nat.zero_testBit]
+    cases decide (j < 128) <;> rfl
+  conv => lhs; arg 1; rw [<- reconN p 255 hp]
   unfold polyRemainder
-  rw [xsum_lin _ ghash_reduce_xor (by decide), xsum_lin _ reverse_xor (by decide)]
+  rw [xsum_lin _ ghash_reduce_xor ghash_reduce_zero, xsum_lin _ reverse_xor rev128_zero]
   apply xsum_congr
   intro j hj
   cases hb : p.testBit j
-  · simp only [hb, Bool.false_eq_true, ite_false]; decide
-  · have h := ghash_reduce_monomial (254 - j) (by omega)
+  . simp only [hb, Bool.false_eq_true, ite_false, ghash_reduce_zero, rev128_zero]
+  . have h := ghash_reduce_monomial (254 - j) (by omega)
     rw [show 254 - (254 - j) = j by omega, monomial_reflect] at h
     simpa only [hb, ite_true] using h
 
