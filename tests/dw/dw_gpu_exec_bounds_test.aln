@@ -1,0 +1,84 @@
+;;; Pure-CPU regression tests for dw_gpu_ptx_exec 61-bit overflow and bounds checks.
+;;; Covers:
+;;;   1. dw-gpu-u64-to-i61: exact 61-bit max (2^60 - 1) accepted; [2^60, 2^63) rejected.
+;;;   2. dw-gpu-elem-in-bytes?: large idx wraparound (2^59 * 4 == 0) rejected.
+;;;   3. dw-gpu-u32-count-in-bytes?: large ng wraparound (2^59 * 4 == 0) rejected.
+;;;   4. dw-gpu-pack-l2-waves: near-i61-max byte sums do not wrap or merge past budget.
+;;;   5. dw-gpu-verify-zero-copy-deltas: negative counts and i61 overflow rejected.
+;;;   6. dw-gpu-check-r2-args: row limit 2^30 - 1 boundary and short slices rejected.
+
+(import result :as res)
+(import dw_gpu_ptx_exec :as gexec)
+
+;; Prints a test failure message and returns exit code 1.
+(def- fail! ((msg str)) -> i64 !io
+  (print (cat "FAIL: " msg "\n"))
+  1)
+
+;; Returns 0 when ok, else records failure msg and returns 1.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (fail! msg)))
+
+;; Tests dw-gpu-u64-to-i61 across 0, max signed 61-bit fixnum (2^60 - 1), and out-of-range words.
+(def- test-u64-to-i61 () -> i64 !io
+  (let* ((r-zero (gexec/dw-gpu-u64-to-i61 0 0))
+         (r-max (gexec/dw-gpu-u64-to-i61 4294967295 268435455))
+         (r-ov1 (gexec/dw-gpu-u64-to-i61 0 268435456))
+         (r-ov2 (gexec/dw-gpu-u64-to-i61 0 2147483647))
+         (r-neg-lo (gexec/dw-gpu-u64-to-i61 -1 0))
+         (r-big-lo (gexec/dw-gpu-u64-to-i61 4294967296 0))
+         (r-neg-hi (gexec/dw-gpu-u64-to-i61 0 -1)))
+    (fx+ (check (match r-zero ((res/Ok v) (fx= v 0)) (_ nil)) "u64 (0,0) == 0")
+      (fx+ (check (match r-max ((res/Ok v) (fx= v 1152921504606846975)) (_ nil)) "u64 max i61 accepted")
+        (fx+ (check (match r-ov1 ((res/Err _) t) (_ nil)) "u64 2^60 rejected")
+          (fx+ (check (match r-ov2 ((res/Err _) t) (_ nil)) "u64 hi=2^31-1 rejected")
+            (fx+ (check (match r-neg-lo ((res/Err _) t) (_ nil)) "u64 negative lo rejected")
+              (fx+ (check (match r-big-lo ((res/Err _) t) (_ nil)) "u64 lo > u32max rejected")
+                   (check (match r-neg-hi ((res/Err _) t) (_ nil)) "u64 negative hi rejected")))))))))
+
+;; Tests overflow-proof element and u32 flag buffer bounds predicates including 2^59 wraparound.
+(def- test-elem-and-flag-bounds () -> i64 !io
+  (fx+ (check (gexec/dw-gpu-elem-in-bytes? 0 4 4) "elem idx=0 w=4 nbytes=4 ok")
+    (fx+ (check (not (gexec/dw-gpu-elem-in-bytes? 1 4 4)) "elem idx=1 w=4 nbytes=4 oob")
+      (fx+ (check (not (gexec/dw-gpu-elem-in-bytes? 0 8 4)) "elem w=8 > nbytes=4 oob")
+        (fx+ (check (not (gexec/dw-gpu-elem-in-bytes? -1 4 16)) "elem negative idx oob")
+          (fx+ (check (not (gexec/dw-gpu-elem-in-bytes? 576460752303423488 4 16)) "elem 2^59 wrap rejected")
+            (fx+ (check (not (gexec/dw-gpu-elem-in-bytes? 288230376151711744 8 16)) "elem 2^58*8 wrap rejected")
+              (fx+ (check (gexec/dw-gpu-u32-count-in-bytes? 0 0) "u32 ng=0 nbytes=0 ok")
+                (fx+ (check (gexec/dw-gpu-u32-count-in-bytes? 2 8) "u32 ng=2 nbytes=8 ok")
+                  (fx+ (check (not (gexec/dw-gpu-u32-count-in-bytes? 3 8)) "u32 ng=3 nbytes=8 oob")
+                    (fx+ (check (not (gexec/dw-gpu-u32-count-in-bytes? -1 8)) "u32 negative ng oob")
+                         (check (not (gexec/dw-gpu-u32-count-in-bytes? 576460752303423488 8)) "u32 2^59 wrap rejected"))))))))))))
+
+;; Tests wave packing, zero-copy delta validation, and R2 row/slice guards.
+(def- test-waves-and-deltas () -> i64 !io
+  (let* ((w-ov (gexec/dw-gpu-pack-l2-waves
+                 (list (cons 0 500000000000000000) (cons 1 500000000000000000))
+                 1152921504606846975))
+         (t0 (gexec/make-dwplantelemetry 1 0 0 1 2 1 0 0 0))
+         (t1 (gexec/make-dwplantelemetry 1 5 0 1 2 1 15 0 0))
+         (a0 (gexec/make-dwinfoallocstats 3 1))
+         (r-ok (gexec/dw-gpu-verify-zero-copy-deltas t0 t1 a0 a0 2 1 5))
+         (r-neg (gexec/dw-gpu-verify-zero-copy-deltas t0 t1 a0 a0 -1 1 5))
+         (r-it (gexec/dw-gpu-verify-zero-copy-deltas t0 t1 a0 a0 2 1 -1))
+         (r-ov (gexec/dw-gpu-verify-zero-copy-deltas t0 t1 a0 a0 1000000000000000000 1 10))
+         (r-r2-ok (gexec/dw-gpu-check-r2-args 1073741823 1073741823 1073741823 1073741823 1073741823))
+         (r-r2-hi (gexec/dw-gpu-check-r2-args 1073741824 1073741824 1073741824 1073741824 1073741824))
+         (r-r2-sh (gexec/dw-gpu-check-r2-args 10 10 10 9 10)))
+    (fx+ (check (fx= (length w-ov) 2) "pack-l2-waves near-i61-max splits into 2 waves")
+      (fx+ (check (eq (car r-ok) 'ok) "verify-zero-copy-deltas valid ok")
+        (fx+ (check (eq (car r-neg) 'err) "verify-zero-copy-deltas negative exp-in err")
+          (fx+ (check (eq (car r-it) 'err) "verify-zero-copy-deltas negative iters err")
+            (fx+ (check (eq (car r-ov) 'err) "verify-zero-copy-deltas overflow err")
+              (fx+ (check (match r-r2-ok ((res/Ok n) (fx= n 1073741823)) (_ nil)) "r2 max rows ok")
+                (fx+ (check (match r-r2-hi ((res/Err _) t) (_ nil)) "r2 2^30 rejected")
+                     (check (match r-r2-sh ((res/Err _) t) (_ nil)) "r2 short slice rejected"))))))))))
+
+;; Runs all pure-CPU dw_gpu_ptx_exec bounds and overflow regression checks.
+(def main () -> i64 !io
+  (let ((fails (fx+ (test-u64-to-i61)
+                 (fx+ (test-elem-and-flag-bounds)
+                      (test-waves-and-deltas)))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED\n") 0)
+      (progn (print (cat "DW_GPU_EXEC_BOUNDS_FAILED " (str fails) "\n")) 1))))
