@@ -1,13 +1,5 @@
-;;; ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln -- Freestanding Typed Alien-S leaves for:
-;;;   1. ext/ml/rt_recsys_e2e_cuda.h: RsApi dependency selection and symbol ranges, cuBLASLt
-;;;      column-major GEMM layout geometry planning, and 96-byte RsHeuristic selection.
-;;;   2. ext/ml/alien_recsys_e2e.c: host-endian & run-config validation (exact base precedence),
-;;;      path/hardlink aliasing detection (with zero-stat string shortcut), report meta and
-;;;      19-slot numeric staging packing, and complete telemetry JSON report formatting.
-;;;
-;;; Linked ONLY into alien-recsys-e2e (zero unused c7b_interact_* symbols).
-;;; Compiled standalone via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
-;;; --verify-ir --visibility hidden): 8 live GLOBAL HIDDEN c7b_rs_* exports, 0 UND, 0 relocs.
+;;; RecSys CUDA plans and checked raw-word C-ABI adapters. The run and JSON
+;;; policies live with their regular Alien consumers in rt_recsys_math_leaves.aln.
 
 ;; Shared flat C-ABI struct layouts (C7bGemmPlan matches uint64_t[8] in ext/ml/rt_recsys_e2e_cuda.h; C7bReportMeta
 ;; matches the 56 B meta block read by rs_as_report_stats in ext/ml/kernels/rt_recsys_math_leaves.aln).
@@ -19,66 +11,6 @@
     ;; Report meta for c7b_rs_report_pack_meta (56 B): 3 raw f64 bit patterns (ms), then 4 x u64.
     (struct-layout C7bReportMeta
       (start i64) (wall i64) (cpu i64) (steps i64) (batch i64) (gpus i64) (bytes i64))))
-
-;; Private overflow-safe integer helpers and decimal/JSON slot formatters.
-(def xa-c7b-rs-util-src ()
-  '(
-    ;; Returns non-negative signed i64 sum a + b, or -1 if either operand < 0 or sum > INT64_MAX.
-    (def- c7b_rs_add_nn ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (let ((s i64 (+ a b)))
-        (if (< s 0) (return -1))
-        (return s)))
-
-    ;; Appends unsigned 32-bit decimal integer v at out[pos..cap), returning new pos or -1 on overflow.
-    (def- c7b_put_u32_dec ((out (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
-      (let ((x i64 (bit-and v 4294967295)) (p i64 pos))
-        (if (= x 0)
-          (progn
-            (if (>= p cap) (return -1))
-            (put-u8! out p 48)
-            (return (+ p 1))))
-        (let ((start i64 p) (tmp i64 x))
-          (while (> tmp 0)
-            (if (>= p cap) (return -1))
-            (let* ((q i64 (udiv tmp 10))
-                   (rem i64 (- tmp (* q 10))))
-              (put-u8! out p (+ 48 rem))
-              (set! p (+ p 1))
-              (set! tmp q)))
-          (let ((lo i64 start) (hi i64 (- p 1)))
-            (while (< lo hi)
-              (let ((a i64 (at out lo)) (b i64 (at out hi)))
-                (put-u8! out lo b)
-                (put-u8! out hi a)
-                (set! lo (+ lo 1))
-                (set! hi (- hi 1)))))
-          (return p))))
-
-    ;; Appends one 32-byte pre-formatted numeric slot (slot_idx * 32) from nums into out[pos..cap).
-    ;; Empty slot (nums[base] == 0) emits "null"; non-empty slot validates safe JSON number ASCII.
-    (def- c7b_put_num_slot ((nums (slice u8)) (slot_idx i64)
-                            (out (slice u8 mut)) (pos i64) (cap i64)) -> i64
-      (let ((base i64 (shl slot_idx 5)))
-        (if (> (+ base 32) (len nums)) (return -1))
-        (let ((c0 i64 (at nums base)))
-          (if (= c0 0)
-            (progn
-              (if (> (+ pos 4) cap) (return -1))
-              (put-u32! out pos 1819047278)
-              (return (+ pos 4))))
-          (let ((i i64 0) (p i64 pos))
-            (while (< i 32)
-              (let ((c i64 (at nums (+ base i))))
-                (if (= c 0) (return p))
-                (if (not (or (and (>= c 48) (<= c 57))
-                             (= c 46) (= c 45) (= c 43) (= c 101) (= c 69)))
-                  (return -1))
-                (if (>= p cap) (return -1))
-                (put-u8! out p c)
-                (set! p (+ p 1))
-                (set! i (+ i 1))))
-            (return -1)))))))
 
 ;; RecSys E2E CUDA/cuBLASLt planning & heuristic selection (ext/ml/rt_recsys_e2e_cuda.h).
 (def xa-c7b-rs-cuda-src ()
@@ -147,28 +79,6 @@
           (set! i (+ i 1)))
         (return -1)))))
 
-;; RecSys E2E run validation and path-aliasing leaves (ext/ml/alien_recsys_e2e.c).
-(def xa-c7b-rs-e2e-src ()
-  '(
-    ;; Validates host endianness and run-level invariants in exact base rs_run precedence:
-    ;; Returns 1=non-little-endian host, 3=invalid steps/warmup, 2=graph requires 1 GPU, 0=OK.
-    (def c7b_rs_run_validate ((graph i64) (gpu_count i64) (steps i64)
-                              (warmup i64) (endian_u32 i64)) -> i64
-      (if (!= (bit-and endian_u32 255) 1) (return 1))
-      (if (or (<= steps 0) (< warmup 0) (> steps 4294967295) (> warmup 4294967295)) (return 3))
-      (if (< (call-leaf c7b_rs_add_nn warmup steps) 0) (return 3))
-      (if (and (!= graph 0) (> gpu_count 1)) (return 2))
-      (return 0))
-
-    ;; Returns 1 if paths alias (paths_equal != 0 OR stat_ok != 0 with equal dev & ino), else 0.
-    ;; Callers check strcmp(a, b) == 0 first to stop at the first differing byte before stat().
-    (def c7b_rs_same_path ((paths_equal i64) (stat_ok i64) (a_dev i64) (a_ino i64)
-                           (b_dev i64) (b_ino i64)) -> i64
-      (if (!= paths_equal 0) (return 1))
-      (if (= stat_ok 0) (return 0))
-      (if (and (= a_dev b_dev) (= a_ino b_ino)) (return 1))
-      (return 0))))
-
 ;; RecSys E2E report staging: mixed f64/u64 meta block and the 19-slot f64 array behind the JSON number slots.
 (def xa-c7b-rs-report-src ()
   '(
@@ -207,121 +117,3 @@
               (set! mask (bit-or mask (shl 1 i)))))
           (set! i (+ i 1)))
         (return mask)))))
-
-;; RecSys E2E telemetry JSON document formatter (kept in dedicated section so every top-level def <= 150 LOC).
-(def xa-c7b-rs-json-src ()
-  '(
-    ;; Formats the complete RecSys E2E telemetry JSON document from 19 x 32-byte numeric slots (608 B),
-    ;; fp8_active (0/1), and world_size (u32) into out; returns byte length (excluding NUL) or -1.
-    (def c7b_rs_report_format_json ((nums (slice u8)) (fp8_active i64) (world_size i64)
-                                    (out (slice u8 mut))) -> i64
-      (if (or (slice-null? nums) (slice-null? out)
-              (< (len nums) 608) (< (len out) 512)
-              (< world_size 0) (> world_size 4294967295))
-        (return -1))
-      (let ((cap i64 (- (len out) 1)) (p i64 0))
-        ;; {\n  "compile_startup_ms":  (26)
-        (if (> (+ p 26) cap) (return -1))
-        (put-u64! out p 7885630470768036475) (put-u64! out (+ p 8) 7022364572538136944)
-        (put-u64! out (+ p 16) 2482448076287341682) (put-u16! out (+ p 24) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 0 out (+ p 26) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "steady_step_ms":  (22)
-        (if (> (+ p 22) cap) (return -1))
-        (put-u64! out p 7310594685534210604) (put-u64! out (+ p 8) 8099007543767557217)
-        (put-u32! out (+ p 16) 577989983) (put-u16! out (+ p 20) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 1 out (+ p 22) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "p50_ms":  (14)
-        (if (> (+ p 14) cap) (return -1))
-        (put-u64! out p 3473805979456375340) (put-u32! out (+ p 8) 577989983) (put-u16! out (+ p 12) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 2 out (+ p 14) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "p95_ms":  (14)
-        (if (> (+ p 14) cap) (return -1))
-        (put-u64! out p 3835219849552857644) (put-u32! out (+ p 8) 577989983) (put-u16! out (+ p 12) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 3 out (+ p 14) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "qps_global":  (18)
-        (if (> (+ p 18) cap) (return -1))
-        (put-u64! out p 8318272903135103532) (put-u64! out (+ p 8) 2480464570178365279) (put-u16! out (+ p 16) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 4 out (+ p 18) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "peak_hbm_gb":  (19)
-        (if (> (+ p 19) cap) (return -1))
-        (put-u64! out p 7018138886196955692) (put-u64! out (+ p 8) 7090741061725216619)
-        (put-u16! out (+ p 16) 14882) (put-u8! out (+ p 18) 32)
-        (set! p (call-leaf c7b_put_num_slot nums 5 out (+ p 19) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "cpu_util_cores":  (22)
-        (if (> (+ p 22) cap) (return -1))
-        (put-u64! out p 8462372698048170540) (put-u64! out (+ p 8) 8026363880134702431)
-        (put-u32! out (+ p 16) 577987954) (put-u16! out (+ p 20) 8250)
-        (set! p (call-leaf c7b_put_num_slot nums 6 out (+ p 22) cap))
-        (if (< p 0) (return -1))
-        ;; ,\n  "per_task_loss": [ (22) + RsValues[0..2].loss at slots 7, 11, 15
-        (if (> (+ p 22) cap) (return -1))
-        (put-u64! out p 8243117984841730604) (put-u64! out (+ p 8) 8028897150796657759)
-        (put-u32! out (+ p 16) 975336307) (put-u16! out (+ p 20) 23328)
-        (set! p (call-leaf c7b_put_num_slot nums 7 out (+ p 22) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 11 out (+ p 2) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 15 out (+ p 2) cap))
-        (if (< p 0) (return -1))
-        ;; ],\n  "per_task_ne": [ (21) + RsValues[0..2].ne at slots 8, 12, 16
-        (if (> (+ p 21) cap) (return -1))
-        (put-u64! out p 7309379716594150493) (put-u64! out (+ p 8) 7953193610260012914)
-        (put-u32! out (+ p 16) 540680805) (put-u8! out (+ p 20) 91)
-        (set! p (call-leaf c7b_put_num_slot nums 8 out (+ p 21) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 12 out (+ p 2) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 16 out (+ p 2) cap))
-        (if (< p 0) (return -1))
-        ;; ],\n  "per_task_cal": [ (22) + RsValues[0..2].cal at slots 9, 13, 17
-        (if (> (+ p 22) cap) (return -1))
-        (put-u64! out p 7309379716594150493) (put-u64! out (+ p 8) 7160560075842805618)
-        (put-u32! out (+ p 16) 975334497) (put-u16! out (+ p 20) 23328)
-        (set! p (call-leaf c7b_put_num_slot nums 9 out (+ p 22) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 13 out (+ p 2) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 17 out (+ p 2) cap))
-        (if (< p 0) (return -1))
-        ;; ],\n  "per_task_ctr": [ (22) + RsValues[0..2].ctr at slots 10, 14, 18
-        (if (> (+ p 22) cap) (return -1))
-        (put-u64! out p 7309379716594150493) (put-u64! out (+ p 8) 7160560075842805618)
-        (put-u32! out (+ p 16) 975336052) (put-u16! out (+ p 20) 23328)
-        (set! p (call-leaf c7b_put_num_slot nums 10 out (+ p 22) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 14 out (+ p 2) cap))
-        (if (or (< p 0) (> (+ p 2) cap)) (return -1))
-        (put-u16! out p 8236)
-        (set! p (call-leaf c7b_put_num_slot nums 18 out (+ p 2) cap))
-        (if (< p 0) (return -1))
-        ;; ],\n  "fp8_active":  (19) + true/false
-        (if (> (+ p 24) cap) (return -1))
-        (put-u64! out p 8099198501244251229) (put-u64! out (+ p 8) 7311146993687027512)
-        (put-u16! out (+ p 16) 14882) (put-u8! out (+ p 18) 32)
-        (set! p (+ p 19))
-        (if (!= fp8_active 0)
-          (progn (put-u32! out p 1702195828) (set! p (+ p 4)))
-          (progn (put-u32! out p 1936482662) (put-u8! out (+ p 4) 101) (set! p (+ p 5))))
-        ;; ,\n  "world_size":  (18) + u32 + \n}\n
-        (if (> (+ p 18) cap) (return -1))
-        (put-u64! out p 8245940431190231596) (put-u64! out (+ p 8) 2478521763263112300) (put-u16! out (+ p 16) 8250)
-        (set! p (call-leaf c7b_put_u32_dec out (+ p 18) cap world_size))
-        (if (or (< p 0) (> (+ p 3) cap)) (return -1))
-        (put-u8! out p 10)
-        (put-u8! out (+ p 1) 125)
-        (put-u8! out (+ p 2) 10)
-        (put-u8! out (+ p 3) 0)
-        (return (+ p 3))))))

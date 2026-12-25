@@ -2,7 +2,7 @@
 ;;; tests/ml/ffi/host_leaves/m18_c7b_interact_recsys_fs_test.aln
 ;;; Comprehensive certification gate for Wave C7B freestanding Typed Alien-S leaves:
 ;;;   - ext/ml/kernels/rt_c7b_interact_leaves.aln (2 live GLOBAL HIDDEN c7b_interact_* -> alien-ml-rt/.so only)
-;;;   - ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln (8 live GLOBAL HIDDEN c7b_rs_* -> alien-recsys-e2e only)
+;;;   - RecSys: 5 checked CUDA/ABI leaves and 3 regular Alien control exports -> alien-recsys-e2e only
 ;;;   - Target C/H files: ext/ml/rt_interact_ops.h, ext/ml/rt_recsys_e2e_cuda.h, ext/ml/alien_recsys_e2e.c
 ;;; Gates:
 ;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_C7B_LEAVES -> #error on all 3 target files (independent .c guard
@@ -50,11 +50,16 @@
 
 (def- recsys-syms () -> (list str)
   (s/sort-strings (list "c7b_rs_api_load_plan" "c7b_rs_gemm_layout_plan" "c7b_rs_gemm_select_heuristic"
-                        "c7b_rs_run_validate" "c7b_rs_same_path" "c7b_rs_report_format_json"
                         "c7b_rs_report_pack_meta" "c7b_rs_report_pack_slots")))
 
+;; The linked executable must retain the migrated functions without exporting them.
+(def- recsys-binary-syms () -> (list str)
+  (append (recsys-syms) (list "c7b_rs_run_validate" "c7b_rs_same_path" "c7b_rs_report_format_json"
+                             "rs_as_synthetic" "rs_as_random" "rs_option" "rs_valid_steps" "rs_preflight")))
+
+;; Runtime and standalone symbol sets must stay disjoint.
 (def- all-c7b-syms () -> (list str)
-  (s/sort-strings (append (interact-syms) (recsys-syms))))
+  (s/sort-strings (append (interact-syms) (recsys-binary-syms))))
 
 ;; ---------------------------------------------------------------------------
 ;; Pure-Alien LE binary readers, patchers, and ULEB128 codec
@@ -156,8 +161,8 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Scans ELF64 ET_REL section headers: exempts SHT_NOBITS (.bss) sh_size from file_len before clamping,
-;; rejects non-empty RELA/REL sections, validates SHT_SYMTAB alignment, and locates SHT_SYMTAB + .text.
-(def- elf-scan-rel-shdrs ((b str) (shoff i64) (shnum i64) (shstr-off i64) (shstr-len i64)
+;; rejects relocations for Alien-S (regular objects reference .rodata), and locates SHT_SYMTAB + .text.
+(def- elf-scan-rel-shdrs ((regular bool) (b str) (shoff i64) (shnum i64) (shstr-off i64) (shstr-len i64)
                           (i i64) (sym-idx i64) (text-idx i64)) -> (vec i64)
   (if (fx>= i shnum)
     (if (or (fx< sym-idx 0) (fx< text-idx 0))
@@ -174,7 +179,7 @@
            (sh-ent (rd-u64-bounded b (fx+ p 56) 256 "elf sh_entsize"))
            (nm (rd-cstr-bounded b shstr-off shstr-len sh-name "elf shstrtab")))
       (cond
-        ((and (or (fx= sh-type 4) (fx= sh-type 9)) (rd-u64-nz b (fx+ p 32)))
+        ((and (not regular) (or (fx= sh-type 4) (fx= sh-type 9)) (rd-u64-nz b (fx+ p 32)))
          (error (cat "ELF64 non-empty relocation section: " nm)))
         ((and (not (fx= sh-type 0)) (not (fx= sh-type 8)) (fx> sh-sz (fx- n sh-off)))
          (error (cat "ELF64 section out of file bounds: " nm)))
@@ -183,12 +188,12 @@
            ((fx>= sym-idx 0) (error "ELF64 duplicate SHT_SYMTAB"))
            ((or (not (fx= sh-ent 24)) (fx<= sh-sz 0) (not (fx= (fxmod sh-sz 24) 0)))
             (error "ELF64 SHT_SYMTAB bad sh_entsize or misaligned sh_size"))
-           (t (elf-scan-rel-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) i text-idx))))
+           (t (elf-scan-rel-shdrs regular b shoff shnum shstr-off shstr-len (fx+ i 1) i text-idx))))
         ((equal nm ".text")
          (if (or (fx>= text-idx 0) (not (fx= sh-type 1)))
            (error "ELF64 duplicate or non-PROGBITS .text")
-           (elf-scan-rel-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx i)))
-        (t (elf-scan-rel-shdrs b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx text-idx))))))
+           (elf-scan-rel-shdrs regular b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx i)))
+        (t (elf-scan-rel-shdrs regular b shoff shnum shstr-off shstr-len (fx+ i 1) sym-idx text-idx))))))
 
 (def- elf-scan-rel-syms ((b str) (sym-off i64) (sym-ent i64) (nsyms i64) (str-off i64) (str-len i64)
                          (shnum i64) (text-idx i64) (text-sz i64) (i i64) (acc (list str))) -> (list str)
@@ -219,7 +224,10 @@
              (error (cat "ELF64 function out of .text bounds: " nm))
              (elf-scan-rel-syms b sym-off sym-ent nsyms str-off str-len shnum text-idx text-sz (fx+ i 1) (cons nm acc)))))))))
 
-(def- parse-elf64-leaf ((b str) (want-mach i64)) -> (list str)
+(def- parse-elf64-leaf ((b str) (want-mach i64)) -> (list str) (elf-object b want-mach nil))
+
+;; Both formats require defined hidden functions and no undefined references.
+(def- elf-object ((b str) (want-mach i64) (regular bool)) -> (list str)
   (let ((n (len b)))
     (if (or (fx< n 64) (not (fx= (rd-u32 b 0) 1179403647))
             (not (fx= (byte b 4) 2)) (not (fx= (byte b 5) 1)) (not (fx= (rd-u16 b 16) 1)))
@@ -233,7 +241,7 @@
                     (fx< shoff 64) (fx> shnum (fx/ (fx- n shoff) 64)))
               (error "ELF64 invalid shdr table")
               (let* ((sp (fx+ shoff (fx* shstr 64)))
-                     (idxs (elf-scan-rel-shdrs b shoff shnum (rd-u64-bounded b (fx+ sp 24) n "shstr")
+                     (idxs (elf-scan-rel-shdrs regular b shoff shnum (rd-u64-bounded b (fx+ sp 24) n "shstr")
                                                (rd-u64-bounded b (fx+ sp 32) n "shstr") 0 -1 -1))
                      (symp (fx+ shoff (fx* (at idxs 0) 64)))
                      (txtp (fx+ shoff (fx* (at idxs 1) 64)))
@@ -344,7 +352,7 @@
 ;; Pure-Alien Mach-O 64 parsers (MH_OBJECT + MH_EXECUTE/MH_DYLIB dyld export trie)
 ;; ---------------------------------------------------------------------------
 
-(def- macho-check-sects ((b str) (p i64) (nsects i64) (i i64)) -> bool
+(def- macho-check-sects ((regular bool) (b str) (p i64) (nsects i64) (i i64)) -> bool
   (if (fx>= i nsects)
     t
     (let* ((n (len b))
@@ -354,11 +362,12 @@
            (reloff (rd-u32 b (fx+ sp 56)))
            (nreloc (rd-u32 b (fx+ sp 60))))
       (cond
-        ((or (not (fx= reloff 0)) (not (fx= nreloc 0))) (error "Mach-O section has forbidden relocations"))
+        ((and (not regular) (or (not (fx= reloff 0)) (not (fx= nreloc 0)))) (error "Mach-O section has forbidden relocations"))
+        ((or (fx> reloff n) (fx> nreloc (fx/ (fx- n reloff) 8))) (error "Mach-O relocation out of bounds"))
         ((or (fx< s-off 0) (fx> s-off n) (fx> s-sz (fx- n s-off))) (error "Mach-O section out of bounds"))
-        (t (macho-check-sects b p nsects (fx+ i 1)))))))
+        (t (macho-check-sects regular b p nsects (fx+ i 1)))))))
 
-(def- macho-scan-rel-cmds ((b str) (off i64) (end i64) (ncmds i64) (i i64) (saw-seg i64)
+(def- macho-scan-rel-cmds ((regular bool) (b str) (off i64) (end i64) (ncmds i64) (i i64) (saw-seg i64)
                            (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64) (saw-sym i64)) -> (vec i64)
   (cond
     ((fx>= i ncmds)
@@ -376,13 +385,13 @@
             (if (or (fx< nsects 0) (not (fx= cmdsz (fx+ 72 (fx* nsects 80)))))
               (error "Mach-O LC_SEGMENT_64 bad cmdsize")
               (progn
-                (macho-check-sects b (fx+ off 72) nsects 0)
-                (macho-scan-rel-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) (fx+ saw-seg 1)
+                (macho-check-sects regular b (fx+ off 72) nsects 0)
+                (macho-scan-rel-cmds regular b (fx+ off cmdsz) end ncmds (fx+ i 1) (fx+ saw-seg 1)
                                      sym-off nsyms str-off str-sz saw-sym)))))
          ((fx= cmd 2)
           (if (or (not (fx= cmdsz 24)) (fx> saw-sym 0))
             (error "Mach-O bad/dup LC_SYMTAB")
-            (macho-scan-rel-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg
+            (macho-scan-rel-cmds regular b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg
                                  (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12))
                                  (rd-u32 b (fx+ off 16)) (rd-u32 b (fx+ off 20)) 1)))
          ((fx= cmd 11)
@@ -390,8 +399,8 @@
                   (not (fx= (rd-u32 b (fx+ off 56)) 0)) (not (fx= (rd-u32 b (fx+ off 64)) 0))
                   (not (fx= (rd-u32 b (fx+ off 72)) 0)))
             (error "Mach-O LC_DYSYMTAB has forbidden relocs/undefs")
-            (macho-scan-rel-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))
-         (t (macho-scan-rel-cmds b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))))))
+            (macho-scan-rel-cmds regular b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))
+         (t (macho-scan-rel-cmds regular b (fx+ off cmdsz) end ncmds (fx+ i 1) saw-seg sym-off nsyms str-off str-sz saw-sym)))))))
 
 (def- macho-scan-rel-syms ((b str) (sym-off i64) (nsyms i64) (str-off i64) (str-sz i64)
                            (i i64) (acc (list str))) -> (list str)
@@ -418,7 +427,10 @@
          (error (cat "Mach-O export missing leading _: " nm)))
         (t (macho-scan-rel-syms b sym-off nsyms str-off str-sz (fx+ i 1) (cons (sub nm 1 (len nm)) acc)))))))
 
-(def- parse-macho64-leaf ((b str) (want-cpu i64)) -> (list str)
+(def- parse-macho64-leaf ((b str) (want-cpu i64)) -> (list str) (macho-object b want-cpu nil))
+
+;; Only regular objects may have section relocations for local constant data.
+(def- macho-object ((b str) (want-cpu i64) (regular bool)) -> (list str)
   (let ((n (len b)))
     (cond
       ((or (fx< n 32) (not (fx= (rd-u32 b 0) 4277009103)) (not (fx= (rd-u32 b 12) 1)))
@@ -429,7 +441,7 @@
        (let* ((ncmds (rd-u32 b 16)) (szcmds (rd-u32 b 20)))
          (if (or (fx<= ncmds 0) (fx< szcmds 0) (fx> szcmds (fx- n 32)))
            (error "Mach-O load commands out of bounds")
-           (let* ((st (macho-scan-rel-cmds b 32 (fx+ 32 szcmds) ncmds 0 0 0 0 0 0 0))
+           (let* ((st (macho-scan-rel-cmds regular b 32 (fx+ 32 szcmds) ncmds 0 0 0 0 0 0 0))
                   (so (at st 0)) (ns (at st 1)) (sto (at st 2)) (stz (at st 3)))
              (if (or (fx< so 32) (fx> so n) (fx> ns (fx/ (fx- n so) 16))
                      (fx< sto 32) (fx> sto n) (fx< stz 1) (fx> stz (fx- n sto)))
@@ -955,6 +967,23 @@
       (chk! (cat "SHA-256 mismatch for " obj-path ": want=" want " got=" got) (equal want got))
       t)))
 
+;; Audit the regular object independently of the host linker, including Apple private externs.
+(def- audit-math! ((tmp str) (target str) (machine i64)) -> bool (!fs-ro !exec)
+  (let* ((obj (sh/path-join tmp (cat target ".o")))
+         (cmd (list (find-tool "alien") "--target" target "--file" "ext/ml/kernels/rt_recsys_math_leaves.aln"
+                    "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir" "--out-obj" obj))
+         (first (sh/exec-cmd cmd ""))
+         (_a (chk! (cat target " compile: " (at first 2)) (fx= (at first 0) 0)))
+         (b (read-file obj))
+         (got (if (fx= machine 16777228) (macho-object b machine t) (elf-object b machine t)))
+         (again (sh/exec-cmd cmd "")))
+    (chk! (cat target " math object determinism") (and (fx= (at again 0) 0) (equal b (read-file obj))))
+    (chk! (cat target " math exports: " (str got))
+          (equal got (s/sort-strings (list "rs_as_f64_exp_nonpos" "rs_as_f64_log" "rs_as_f64_log1p_unit"
+                 "rs_as_softplus" "rs_as_sigmoid" "rs_as_metrics" "rs_as_metric_values" "rs_as_report_stats"
+                 "rs_option" "rs_valid_steps" "c7b_rs_run_validate" "rs_preflight" "c7b_rs_same_path"
+                 "c7b_rs_report_format_json" "rs_as_synthetic" "rs_as_random")))) t))
+
 ;; Builds one leaf .aln for (target, fmt) passing --compiler, and audits it purely in Alien.
 (def- build-and-audit-leaf! ((tmp str) (src str) (out-name str) (target str) (fmt str)
                              (want-id i64) (want-syms (list str))) -> str (!io !fs !fs-ro !exec)
@@ -1048,6 +1077,9 @@
          (ra1 (build-and-audit-leaf! tmp r-src "c7b_r_a64e_1.o" "aarch64-none" "elf64" 183 r-syms))
          (rm1 (build-and-audit-leaf! tmp r-src "c7b_r_a64m_1.o" "aarch64-none" "macho64" 16777228 r-syms))
          (rm2 (build-and-audit-leaf! tmp r-src "c7b_r_a64m_2.o" "aarch64-none" "macho64" 16777228 r-syms)))
+    (audit-math! tmp "x86-64-linux" 62)
+    (audit-math! tmp "aarch64-linux" 183)
+    (audit-math! tmp "aarch64-apple-darwin" 16777228)
     (chk! "deterministic interact x86-64 ELF64 .o" (equal (read-file ix1) (read-file ix2)))
     (chk! "deterministic interact AArch64 Mach-O 64 .o" (equal (read-file im1) (read-file im2)))
     (chk! "deterministic recsys x86-64 ELF64 .o" (equal (read-file rx1) (read-file rx2)))
@@ -1068,10 +1100,10 @@
            (so (sh/path-join ml-build "libalien_ml_rt.so"))
            (dy (sh/path-join ml-build "libalien_ml_rt.dylib"))
            (has-dy (sh/file-p dy)))
-      (audit-built-bin! so i-syms r-syms "alien_ml_ffi_create")
-      (if has-dy (audit-built-bin! dy i-syms r-syms "alien_ml_ffi_create") t)
-      (audit-built-bin! (sh/path-join ml-build "alien-ml-rt") i-syms r-syms nil)
-      (audit-built-bin! (sh/path-join ml-build "alien-recsys-e2e") r-syms i-syms nil)
+      (audit-built-bin! so i-syms (recsys-binary-syms) "alien_ml_ffi_create")
+      (if has-dy (audit-built-bin! dy i-syms (recsys-binary-syms) "alien_ml_ffi_create") t)
+      (audit-built-bin! (sh/path-join ml-build "alien-ml-rt") i-syms (recsys-binary-syms) nil)
+      (audit-built-bin! (sh/path-join ml-build "alien-recsys-e2e") (recsys-binary-syms) i-syms nil)
       (print (cat "[OK] Gate 2: bootstrap + 4x .sha256 sidecars + ELF64/Mach-O64/dyld-trie self-tests + target isolation + 0 dynamic leaks across libalien_ml_rt.so"
                   (if has-dy ", libalien_ml_rt.dylib" "") ", alien-ml-rt, alien-recsys-e2e"))
       (cond
@@ -1089,6 +1121,7 @@
   (string-join
     (list
       "#define _GNU_SOURCE"
+      "#include <fenv.h>"
       "#include <limits.h>"
       "#include <math.h>"
       "#include <stdbool.h>"
@@ -1108,8 +1141,8 @@
       "extern int64_t c7b_rs_api_load_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t c7b_rs_gemm_layout_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t c7b_rs_gemm_select_heuristic(const uint8_t *, int64_t, int64_t, int64_t);"
-      "extern int64_t c7b_rs_run_validate(int64_t, int64_t, int64_t, int64_t, int64_t);"
-      "extern int64_t c7b_rs_same_path(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t c7b_rs_run_validate(int64_t, int64_t, uint64_t, uint64_t, int64_t);"
+      "extern int64_t c7b_rs_same_path(int64_t, int64_t, uint64_t, uint64_t, uint64_t, uint64_t);"
       "extern int64_t c7b_rs_report_format_json(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t c7b_rs_report_pack_meta(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t c7b_rs_report_pack_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
@@ -1315,7 +1348,27 @@
       "  if (graph != 0 && gpus > 1) return 2;"
       "  return 0;"
       "}"
+      "extern int64_t rs_as_random(int64_t);"
+      "extern int64_t rs_valid_steps(int64_t, int64_t), rs_preflight(int64_t, int64_t, int64_t);"
+      "extern int64_t rs_option(void *, int64_t, int64_t, const char *, int64_t, int64_t);"
+      "extern int64_t rs_as_synthetic(uint8_t *, int64_t, const uint64_t *, int64_t);"
       "static void test_recsys(void) {"
+      "  uint64_t p[10] = {1, 1, UINT32_MAX, 1, 8, 63, 128, 2016, 3040, 3136};"
+      "  uint8_t a[3232], b[3232]; int mode = fegetround();"
+      "  CHK(\"nearest\", !fesetround(FE_TONEAREST) && rs_as_synthetic(a, sizeof a, p, 80) == 1);"
+      "  CHK(\"downward\", !fesetround(FE_DOWNWARD) && rs_as_synthetic(b, sizeof b, p, 80) == 1);"
+      "  CHK(\"bit-exact labels\", !fesetround(mode) && !memcmp(a, b, sizeof a));"
+      "  for (int k = 4; k < 10; ++k) { uint64_t prev = p[k]; p[k] = k == 5 ? 0 : k < 7 ? UINT64_MAX : sizeof a;"
+      "    CHK(\"reject before writing\", !rs_as_synthetic(a, sizeof a, p, 80) && !memcmp(a, b, sizeof a)); p[k] = prev; }"
+      "  CHK(\"full-width PRNG\", rs_as_random(INT64_MIN + 1) == rs_as_random(1));"
+      "  CHK(\"full-width flags\", c7b_rs_run_validate(INT64_MIN, 2, 1, 0, INT64_MIN + 1) == 2);"
+      "  CHK(\"full-width equality\", c7b_rs_same_path(INT64_MIN, 0, 0, 0, 1, 1) == 1);"
+      "  CHK(\"counter bounds\", !rs_valid_steps(0,0) && !rs_valid_steps(-1,0) && !rs_valid_steps(1,-1) &&"
+      "      !rs_valid_steps(1LL<<30,0) && !rs_valid_steps(1,(1LL<<60)-1) && rs_valid_steps(1,UINT32_MAX-1));"
+      "  CHK(\"bad option mask\", rs_option(a,-2,0,\"x\",1,1) == -1 && !memcmp(a,b,sizeof a));"
+      "  CHK(\"bad validation\", rs_preflight(INT64_MAX,1,1) == 4);"
+      "  CHK(\"bad world\", c7b_rs_report_format_json(a,608,0,INT64_MAX,b,sizeof b) == -1);"
+      "  CHK(\"bad capacity\", c7b_rs_report_format_json(a,608,0,1,b,INT64_MIN) == -1);"
       "  /* Unit/invariant checks for symbol-table slice planning, GEMM layout geometry, and heuristic selection */"
       "  int64_t plan[4];"
       "  uint8_t *buf = (uint8_t *)plan;"
@@ -1367,6 +1420,8 @@
       "  /* Differential oracle checks for run-config validation precedence (endian -> steps/warmup -> graph+gpus) */"
       "  CHK(\"prec steps before graph\", c7b_rs_run_validate(1, 2, 0, 0, 1) == 3);"
       "  CHK(\"prec endian first\", c7b_rs_run_validate(1, 2, 0, 0, 0) == 1);"
+      "  CHK(\"full-width counter\", c7b_rs_run_validate(1, 2, UINT64_MAX, 0, 1) == 3);"
+      "  CHK(\"full-width inode\", c7b_rs_same_path(0, 1, 7, UINT64_MAX, 7, INT64_MAX) == 0);"
       "  for (int it = 0; it < 512; ++it) {"
       "    int64_t g = (int64_t)(xnext() % 2), gc = (int64_t)(xnext() % 8), st = (int64_t)(xnext() % 10) - 2,"
       "            wu = (int64_t)(xnext() % 10) - 2, en = (int64_t)(xnext() % 3);"
@@ -1594,7 +1649,8 @@
          (uexe (sh/path-join tmp "c7b_parity_ubsan"))
          (urc (sh/exec-cmd (append (list clang "-std=c11" "-O1" "-g") ub-flags
                                    (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror"
-                                         csrc i-o r-o (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" uexe "-lm")) ""))
+                                         csrc i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                         (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" uexe "-lm")) ""))
          (_uc (chk! (cat "Gate 3 Clang trapping-UBSan oracle compile failed: " (at urc 2)) (fx= (at urc 0) 0)))
          (urr (sh/exec-cmd (list uexe) ""))
          (_ur (chk! (cat "Gate 3 Clang trapping-UBSan oracle run failed: " (at urr 1) (at urr 2))
@@ -1628,7 +1684,8 @@
          (exe (sh/path-join tmp "c7b_parity"))
          (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-report) "\n" (gate3-c-part2))))
          (rc (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                "-Wall" "-Wextra" "-Werror" csrc i-o r-o (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm") ""))
+                                "-Wall" "-Wextra" "-Werror" csrc i-o r-o (sh/path-join ml-build "rt_recsys_math_leaves.o")
+                                (sh/path-join ml-build "rt_w7_interact_leaves.o") "-o" exe "-lm") ""))
          (_c (chk! (cat "Gate 3 compile failed: " (at rc 2)) (fx= (at rc 0) 0)))
          (rr (sh/exec-cmd (list exe) ""))
          (_r (chk! (cat "Gate 3 parity/fuzz failed: " (at rr 1) (at rr 2))
@@ -1831,6 +1888,22 @@
 ;; Gate 4: runtime_build selectors + live alien-ml-rt RPC + live alien-recsys-e2e CLI checks
 ;; ---------------------------------------------------------------------------
 
+;; Invalid input must not be silently ignored even when --help is present.
+(def- reject-options! ((bin str) (vs (list str))) -> bool (!fs-ro !exec)
+  (if (null vs) t
+    (let ((bad (sh/exec-cmd (list bin "--help" (car vs)) "")))
+      (chk! (cat "invalid option before help: " (car vs)) (and (fx= (at bad 0) 2) (s/contains (at bad 2) "Usage:")))
+      (reject-options! bin (cdr vs)))))
+
+;; Cover the count, numeric and delimiter boundaries in the production CLI.
+(def- check-options! ((bin str)) -> bool (!fs-ro !exec)
+  (let* ((ids "0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,4294967295")
+         (r (sh/exec-cmd (list bin "--help" "--gpus" ids "--warmup=4294967294" "--steps=1") "")))
+    (chk! "32 GPU IDs and UINT32_MAX total steps" (and (fx= (at r 0) 0) (s/contains (at r 1) "Usage:")))
+    (reject-options! bin (list (cat "--gpus=" ids ",31") "--gpus=1,01" "--gpus=1," "--gpus=,2" "--gpus=1,,2"
+                               "--batch=4294967296" "--warmup=4294967295" "--steps=1073741824" "--steps=0" "--help=false"))))
+
+;; Check both target-scoped builds and live RPC/CLI behavior.
 (def- gate4-runtime-and-rpc! ((tmp str) (ml-build str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((od1 (sh/path-join tmp "c7b_int_sel"))
          (od2 (sh/path-join tmp "c7b_rs_sel"))
@@ -1854,7 +1927,12 @@
          (_rst (chk! (cat "alien-recsys-e2e --self-test-cpu failed: " (at rs-st 1) (at rs-st 2))
                      (and (fx= (at rs-st 0) 0) (s/contains (at rs-st 1) "[PASS]"))))
          (no-p (sh/path-join tmp "nonexistent_alias_path.json"))
-         (rs-ap (sh/exec-cmd (list rs-bin "--out-json" no-p "--ckpt-save" no-p) ""))
+         (bad-plan (list rs-bin "--cuda-graph" "--gpus=0,1" "--batch=4294967295"))
+         (rs-ap (sh/exec-cmd (append bad-plan (list "--out-json" no-p "--ckpt-save" no-p)) ""))
+         (plan (sh/exec-cmd bad-plan ""))
+         (_plan (chk! "invalid plan precedes graph error"
+                      (and (fx= (at plan 0) 1) (s/contains (at plan 2) "invalid or oversized model/batch"))))
+         (_args (check-options! rs-bin))
          (_rap (chk! "equal nonexistent --out-json/--ckpt-save must fail with path conflict"
                      (and (not (fx= (at rs-ap 0) 0)) (s/contains (at rs-ap 2) "output paths conflict"))))
          ;; Live alien-ml-rt CPU RPC round-trip
@@ -1972,7 +2050,7 @@
          (cr (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-c" (sh/path-join tmp "c7b_parity.c") "-o" po) ""))
          (_c (chk! (cat "Gate 5 oracle compile failed: " (at cr 2)) (fx= (at cr 0) 0)))
          (n (kill-mutants! (report-mutants) 0 cc tmp (read-file "ext/ml/kernels/rt_c7b_recsys_e2e_leaves.aln") host
-                           (list po i-o (sh/path-join ml-build "rt_w7_interact_leaves.o")))))
+                           (list po i-o (sh/path-join ml-build "rt_recsys_math_leaves.o") (sh/path-join ml-build "rt_w7_interact_leaves.o")))))
     (print (cat "[OK] Gate 5: " (str n) "/" (str (len (report-mutants))) " planted report-packing faults killed"))
     t))
 

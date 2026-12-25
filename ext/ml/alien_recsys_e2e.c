@@ -10,10 +10,8 @@
 #include "rt_recsys_e2e_shard.h"
 
 /* Producer owns each ring slot until published; consumer holds it through sync
- * and metric collection. Pure synthetic generation, hardware IEEE-754 metrics,
- * O(N) Introselect telemetry stats, and report/path/run leaves run in freestanding
- * Typed Alien-S (rt_recsys_e2e_leaves.aln + kernels/rt_recsys_math_leaves.aln +
- * kernels/rt_c7b_recsys_e2e_leaves.aln). */
+ * and metric collection. Regular Alien handles options, synthetic data, metrics,
+ * Introselect, report formatting and run policy in rt_recsys_math_leaves.aln. */
 typedef struct {
     const RsConfig *cfg;
     RsEngine *engine;
@@ -31,8 +29,7 @@ typedef double RsValues[4];
 _Static_assert(RS_TASKS == 3 && RS_CLASSES == 7 && RS_OUTPUTS == 9 && RS_RING == 3 &&
                sizeof(float) == 4 && sizeof(double) == 8 && sizeof(size_t) == 8 && sizeof(int) == 4,
                "RecSys E2E scalar/dim ABI pin");
-_Static_assert(offsetof(RsConfig, dense) == 0u && offsetof(RsConfig, seed) == 28u &&
-               offsetof(RsConfig, batch) == 32u && offsetof(RsConfig, gpu_count) == 44u, "RsConfig ABI pin");
+_Static_assert(offsetof(RsConfig, dense) == 0u && offsetof(RsConfig, seed) == 28u, "RsConfig model fields");
 _Static_assert(offsetof(RsPlan, ids) == 320u && offsetof(RsPlan, batch_bytes) == 352u &&
                offsetof(RsPlan, labels) == 368u && offsetof(RsPlan, weights) == 376u &&
                offsetof(RsPlan, id_offset) == 384u, "RsPlan batch-slice ABI pin");
@@ -47,8 +44,9 @@ extern int64_t rs_as_metrics(RsMetric *m, int64_t mlen, const void *logits, int6
 extern int64_t rs_as_metric_values(const RsMetric *m, int64_t mlen, RsValues *out, int64_t olen);
 extern int64_t rs_as_report_stats(double *samples, int64_t slen, const uint64_t *meta, int64_t mlen,
                                   double *out, int64_t olen);
-extern int64_t c7b_rs_run_validate(int64_t, int64_t, int64_t, int64_t, int64_t);
-extern int64_t c7b_rs_same_path(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+extern int64_t c7b_rs_run_validate(int64_t, int64_t, uint64_t, uint64_t, int64_t);
+extern int64_t rs_preflight(int64_t, int64_t, int64_t);
+extern int64_t c7b_rs_same_path(int64_t, int64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 extern int64_t c7b_rs_report_pack_meta(const double *, int64_t, int64_t, int64_t, int64_t, int64_t, uint64_t *, int64_t);
 extern int64_t c7b_rs_report_pack_slots(const double *, int64_t, RsValues *, int64_t, double *, int64_t);
 extern int64_t c7b_rs_report_format_json(char (*)[32], int64_t, int64_t, int64_t, char *, int64_t);
@@ -142,8 +140,10 @@ static bool rs_report(const RsEngine *e, const RsConfig *c, double start, double
         (finite = c7b_rs_report_pack_slots(stats, sizeof(stats), vals, sizeof(vals), all, sizeof(all))) < 0)
         return false;
     char nums[19][32] = {{0}}, jbuf[1536];
-    for (unsigned i = 0; i < 19; ++i)
-        if ((finite >> i) & 1) snprintf(nums[i], sizeof(nums[i]), "%.9g", all[i]);
+    for (unsigned i = 0; i < 19; ++i) if ((finite >> i) & 1) {
+        int n = snprintf(nums[i], sizeof(nums[i]), "%.9g", all[i]);
+        if (n <= 0 || (size_t)n >= sizeof(nums[i])) return false;
+    }
     int64_t jlen = c7b_rs_report_format_json(nums, sizeof(nums), e->fp8, c->gpu_count, jbuf, sizeof(jbuf));
     if (jlen < 0) return false;
     FILE *f = c->out_json ? fopen(c->out_json, "wx") : stdout;
@@ -207,27 +207,16 @@ static bool rs_run(const RsConfig *c) {
     RsEngine e = {0};
     const uint32_t endian = 1;
     int64_t rv = c7b_rs_run_validate(c->graph, c->gpu_count, c->steps, c->warmup, *(const unsigned char *)&endian);
-    if (rv == 1) {
-        fprintf(stderr, "little-endian host required\n");
-        return false;
-    }
-    if (!rs_paths_safe(c)) {
-        fprintf(stderr, "output paths conflict or telemetry path already exists\n");
-        return false;
-    }
-    if (!rs_plan(&e.plan, c) || rv == 3) {
-        fprintf(stderr, "invalid or oversized model/batch\n");
-        return false;
-    }
-    if (rv == 2) {
-        fprintf(stderr, "CUDA Graph mode requires one GPU\n");
-        return false;
+    bool paths = rv != 1 && rs_paths_safe(c);
+    switch (rs_preflight(rv, paths, paths && rs_plan(&e.plan, c))) {
+        case 0: break;
+        case 1: fputs("little-endian host required\n", stderr); return false;
+        case 2: fputs("CUDA Graph mode requires one GPU\n", stderr); return false;
+        case 3: fputs("invalid or oversized model/batch\n", stderr); return false;
+        default: fputs("output paths conflict or telemetry path already exists\n", stderr); return false;
     }
     FILE *file = c->shard ? rs_shard_open(c->shard) : NULL;
-    if (c->shard && !file) {
-        fprintf(stderr, "cannot open ALDW shard\n");
-        return false;
-    }
+    if (c->shard && !file) { fputs("cannot open ALDW shard\n", stderr); return false; }
     double *samples = calloc(c->steps, sizeof(*samples));
     RsInput in;
     bool ok = false;

@@ -1,9 +1,8 @@
 #ifndef RT_RECSYS_E2E_CONFIG_H
 #define RT_RECSYS_E2E_CONFIG_H
 
-/* RecSys E2E config & CLI shell (thin C file/strtof wrapper).
- * Full JSON object parsing, CLI flag splitting, enum/uint/GPU-list parsing live in
- * freestanding Typed Alien-S (rt_recsys_e2e_leaves.aln & rt_ckpt_e2e_leaves.aln). */
+/* POSIX spec reader and argv adapter. The shared checkpoint decoder recognizes
+ * wire tokens; regular Alien applies options and validates the resulting run. */
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -29,21 +28,21 @@ _Static_assert(sizeof(RsCfgJsonOut) == 152u && offsetof(RsCfgJsonOut, ints) == 8
                offsetof(RsCfgJsonOut, fspan) == 72u && offsetof(RsCfgJsonOut, key16) == 136u, "RsCfgJsonOut ABI");
 
 #ifdef ALIEN_ML_HAVE_W2C_LEAVES
-extern int64_t rs_as_cfg_uint(const uint8_t *buf, int64_t len, int64_t pos, uint8_t *out_u64, int64_t out_len);
-extern int64_t rs_as_cfg_gpus(const uint8_t *buf, int64_t len, uint8_t *out_ids, int64_t out_len);
+extern int64_t rs_option(RsConfig *, int64_t, int64_t, const char *, int64_t, int64_t);
+extern int64_t rs_valid_steps(int64_t, int64_t);
 extern int64_t rse_as_cfg_parse_json(const uint8_t *buf, int64_t len, uint8_t *out, int64_t olen);
 extern int64_t rse_as_cfg_parse_flag(const uint8_t *arg, int64_t len, uint8_t *out_off, int64_t olen);
 extern int64_t rse_as_cfg_parse_enum(int64_t opt_id, const uint8_t *val, int64_t len);
 #else
-#error "ext/ml/rt_recsys_e2e_config.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_ckpt_e2e_leaves.o + rt_recsys_e2e_leaves.o"
+#error "ext/ml/rt_recsys_e2e_config.h requires -DALIEN_ML_HAVE_W2C_LEAVES + rt_ckpt_e2e_leaves.o + rt_recsys_math_leaves.o"
 #endif
 
-static inline bool rs_cfg_uint(const char **p, uint32_t *out) {
-    uint64_t v = 0;
-    int64_t nx = rs_as_cfg_uint((const uint8_t *)*p, (int64_t)strlen(*p), 0, (uint8_t *)&v, 8);
-    if (nx <= 0) return false;
-    *p += nx; *out = (uint32_t)v; return true;
-}
+_Static_assert(offsetof(RsConfig, batch) == 32 && offsetof(RsConfig, steps) == 36 && offsetof(RsConfig, warmup) == 40 &&
+               offsetof(RsConfig, gpu_count) == 44 && offsetof(RsConfig, gpus) == 48 && sizeof(((RsConfig *)0)->gpus) == 128 &&
+               offsetof(RsConfig, spec) == 192 && offsetof(RsConfig, shard) == 200 && offsetof(RsConfig, ckpt_load) == 208 &&
+               offsetof(RsConfig, ckpt_save) == 216 && offsetof(RsConfig, out_json) == 224 && sizeof(bool) == 1 &&
+               offsetof(RsConfig, train) == 232 && offsetof(RsConfig, fp8) == 233 && offsetof(RsConfig, graph) == 234 &&
+               offsetof(RsConfig, self_test) == 235 && offsetof(RsConfig, help) == 236, "rs_option ABI");
 
 static inline bool rs_cfg_json(const char *p, RsConfig *cfg) {
     RsCfgJsonOut jo;
@@ -72,46 +71,25 @@ static inline bool rs_cfg_spec(const char *path, RsConfig *cfg) {
     return fclose(f) == 0 && ok;
 }
 
-static inline bool rs_cfg_gpus(const char *p, RsConfig *cfg) {
-    int64_t cnt = rs_as_cfg_gpus((const uint8_t *)p, (int64_t)strlen(p), (uint8_t *)cfg->gpus, (int64_t)sizeof(cfg->gpus));
-    if (cnt <= 0) return false;
-    cfg->gpu_count = (uint32_t)cnt; return true;
-}
-
 static inline bool rs_config(int argc, char **argv, RsConfig *cfg) {
     RsConfig c = { .dense = 63, .hidden = 64, .features = 32, .tables = 4, .rows = 128, .dim = 16,
                    .pool = 4, .seed = 1, .batch = 8, .steps = 1, .gpu_count = 1,
                    .lr = 0.01f, .sparse_lr = 0.01f, .dense_std = 1.0f, .train = true };
-    unsigned seen = 0;
+    int64_t seen = 0;
     if (!cfg || argc < 0 || (argc > 0 && !argv)) return false;
     for (int i = 1; i < argc; ++i) {
         const char *arg = argv[i]; uint64_t voff = 0;
         int64_t opt = arg ? rse_as_cfg_parse_flag((const uint8_t *)arg, (int64_t)strlen(arg), (uint8_t *)&voff, 8) : -1;
-        if (opt < 0 || (seen & (1u << (unsigned)opt))) return false;
-        seen |= 1u << (unsigned)opt;
+        if (opt < 0) return false;
         const char *value = voff ? arg + voff : NULL;
         if (!value && i + 1 < argc && argv[i + 1] && strncmp(argv[i + 1], "--", 2)) value = argv[++i];
-        if (opt >= 11) {
-            bool *flag = opt == 11 ? &c.graph : opt == 12 ? &c.self_test : &c.help;
-            if (!value) { *flag = true; continue; }
-            int64_t bv = rse_as_cfg_parse_enum(opt, (const uint8_t *)value, (int64_t)strlen(value));
-            if (bv < 0) return false;
-            *flag = bv != 0; continue;
-        }
-        if (!value || !*value) return false;
-        if (opt == 0 || opt == 7) {
-            int64_t ev = rse_as_cfg_parse_enum(opt, (const uint8_t *)value, (int64_t)strlen(value));
-            if (ev < 0) return false;
-            if (opt == 0) c.train = ev != 0; else c.fp8 = ev != 0;
-        } else if (opt == 1) { if (!rs_cfg_spec(value, &c)) return false; c.spec = value; }
-        else if (opt == 2) c.shard = value;
-        else if (opt == 3) { if (!rs_cfg_gpus(value, &c)) return false; }
-        else if (opt <= 6) { uint32_t *n = opt == 4 ? &c.batch : opt == 5 ? &c.steps : &c.warmup; if (!rs_cfg_uint(&value, n) || *value || (opt != 6 && !*n)) return false; }
-        else if (opt == 8) c.ckpt_load = value;
-        else if (opt == 9) c.ckpt_save = value;
-        else c.out_json = value;
+        int64_t n = value ? (int64_t)strlen(value) : 0;
+        int64_t code = value && (opt == 0 || opt == 7 || opt >= 11)
+            ? rse_as_cfg_parse_enum(opt, (const uint8_t *)value, n) : 1;
+        seen = rs_option(&c, seen, opt, value, n, code);
+        if (seen < 0 || (opt == 1 && !rs_cfg_spec(value, &c))) return false;
     }
-    if (c.steps >= (1u << 30) || c.warmup > UINT32_MAX - c.steps) return false;
+    if (!rs_valid_steps(c.steps, c.warmup)) return false;
     *cfg = c; return true;
 }
 

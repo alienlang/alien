@@ -1,7 +1,5 @@
-;;; ext/ml/kernels/rt_recsys_math_leaves.aln -- Zero-UND --lib --freestanding
-;;; Hardware IEEE-754 f64 metrics, transcendentals, and strict worst-case O(N)
-;;; Introselect + BFPRT Median-of-Medians telemetry leaves for ext/ml/alien_recsys_e2e.c.
-;;;
+;;; Regular Alien control and data plane for the RecSys E2E driver. The same
+;;; zero-UND object runs under the native binary and the standalone ABI suite.
 ;;; Struct layouts pinned by _Static_assert in ext/ml/alien_recsys_e2e.c:
 ;;;   RsMetric (88 B): +0:losses +8:weight +16:predicted +24:observed +32..80:classes[7]
 ;;;   RsValues (32 B): +0:loss +8:ne +16:cal +24:ctr
@@ -576,3 +574,197 @@
 ;; C-ABI export: rs_as_report_stats.
 (export-c "rs_as_report_stats" rs-report-stats
   ((samples c-ptr) (slen i64) (meta c-ptr) (mlen i64) (out c-ptr) (olen i64)) -> i64)
+
+;; Parse one nonempty decimal token without overflowing a u32. The delimiter is
+;; checked here too, so a single number and a GPU list use precisely the same rule.
+(def- decimal ((p int) (n i64) (i i64) (value i64) (many bool) (out int) (count i64)) -> i64 !ffi
+  (let ((c (if (fx= i n) -1 (ffi-read-u8 p i))))
+    (cond
+      ((fx> value 4294967295) -1)
+      ((and (fx>= c 48) (fx<= c 57))
+       (decimal p n (fx+ i 1) (fx+ (fx* (if (fx< value 0) 0 value) 10) (fx- c 48)) many out count))
+      ((fx< value 0) -1)
+      ((not many) (if (fx= i n) value -1))
+      ((or (and (not (fx= i n)) (not (fx= c 44))) (duplicate-p out count value)) -1)
+      (t
+       (ffi-write-i32 out (fxshl count 2) value)
+       (cond ((fx= i n) (fx+ count 1)) ((fx= count 31) -1)
+             (t (decimal p n (fx+ i 1) -1 t out (fx+ count 1))))))))
+
+;; At most 32 GPU ids; compare their parsed values, not their spellings.
+(def- duplicate-p ((out int) (n i64) (id i64)) -> bool !ffi
+  (and (fx> n 0) (or (fx= id (ffi-read-u32 out (fxshl (fx- n 1) 2))) (duplicate-p out (fx- n 1) id))))
+
+;; Reduce one option into the caller's unpublished RsConfig. The shared wire
+;; decoder supplies enum codes; path pointers borrow the original argv strings.
+(def- set-option! ((cfg int) (seen i64) (opt i64) (p int) (n i64) (code i64)) -> i64 !ffi
+  (if (or (ffi-ptr-null? cfg) (not (fx= (fxand seen (fxshl 1 opt)) 0))
+          (and (fx< opt 11) (or (fx<= n 0) (ffi-ptr-null? p)))) -1
+    (let ((next (fxor seen (fxshl 1 opt))))
+      (cond
+        ((or (fx= opt 0) (fx= opt 7) (fx>= opt 11))
+         (ffi-write-u8 cfg (cond ((fx= opt 0) 232) ((fx= opt 7) 233) (t (fx+ opt 223))) code) next)
+        ((fx= opt 3)
+         (let ((count (decimal p n 0 -1 t (ffi-ptr-add cfg 48) 0)))
+           (if (fx< count 1) -1 (progn (ffi-write-i32 cfg 44 count) next))))
+        ((and (fx>= opt 4) (fx<= opt 6))
+         (let ((v (decimal p n 0 -1 nil cfg 0)))
+           (if (or (fx< v 0) (and (fx= v 0) (not (fx= opt 6)))) -1
+             (progn (ffi-write-i32 cfg (fx+ 16 (fx* opt 4)) v) next))))
+        (t (ffi-write-ptr cfg (fx+ 192 (fx* 8 (if (fx<= opt 2) (fx- opt 1) (fx- opt 6)))) p) next)))))
+
+;; Reject malformed ABI words before mutating a single field. The Linux argv
+;; length limit is below UINT32_MAX and there are exactly 14 option bits.
+(def rs-option ((cfg int) (seen int) (opt int) (p int) (n int) (code int)) -> i64 !ffi
+  (if (or (u64> seen 16383) (u64> opt 13) (u64> n 4294967295) (u64> code 1)) -1
+    (set-option! cfg (low-word seen) (low-word opt) p (low-word n) (low-word code))))
+(export-c "rs_option" rs-option ((cfg c-ptr) (seen u64) (opt u64) (value c-ptr) (n u64) (code u64)) -> i64)
+
+;; CLI errors precede help and self-test. The partition indices use 30 bits.
+(def valid-steps ((steps i64) (warmup i64)) -> i64
+  (if (and (fx> steps 0) (fx< steps 1073741824) (fx>= warmup 0) (fx<= warmup (fx- 4294967295 steps))) 1 0))
+(export-c "rs_valid_steps" valid-steps ((steps i64) (warmup i64)) -> i64)
+
+;; Endian errors precede plan validation, which precedes CUDA Graph errors.
+(def run-validation ((graph int) (gpus int) (steps int) (warmup int) (endian int)) -> i64
+  (cond ((not (u64= (u64-and endian 255) 1)) 1)
+        ((or (u64= steps 0) (u64> steps 4294967295) (u64> warmup 4294967295)) 3)
+        ((and (not (u64= graph 0)) (u64> gpus 1) (u64= (u64-shr gpus 63) 0)) 2) (t 0)))
+(export-c "c7b_rs_run_validate" run-validation ((graph u64) (gpus u64) (steps u64) (warmup u64) (endian u64)) -> i64)
+
+;; A path conflict masks a bad plan, and a bad plan masks a graph error.
+(def preflight ((validation int) (paths int) (plan int)) -> i64
+  (cond ((u64= validation 1) 1) ((or (u64> validation 3) (not (u64= paths 1))) 4)
+        ((not (u64= plan 1)) 3) (t (low-word validation))))
+(export-c "rs_preflight" preflight ((validation u64) (paths u64) (plan u64)) -> i64)
+
+;; Compare full-width device and inode words only after two successful stats.
+(def same-path ((same int) (found int) (ad int) (ai int) (bd int) (bi int)) -> i64
+  (if (or (not (u64= same 0)) (and (not (u64= found 0)) (u64= ad bd) (u64= ai bi))) 1 0))
+(export-c "c7b_rs_same_path" same-path ((same u64) (found u64) (ad u64) (ai u64) (bd u64) (bi u64)) -> i64)
+
+;; Freestanding objects have no heap or literal pool. Expand each fixed string
+;; into word stores with a single bounds check, propagating a failed offset.
+(defmacro text! (out cap pos s)
+  (let* ((n (len s))
+         (emit (lambda (self i)
+                 (cond ((= i n) nil)
+                       ((<= (+ i 4) n)
+                        (cons `(ffi-write-i32 ,out (fx+ base# ,i) ,(bytes-u32-at s i)) (self self (+ i 4))))
+                       (t (cons `(ffi-write-u8 ,out (fx+ base# ,i) ,(byte s i)) (self self (+ i 1))))))))
+    `(let ((base# ,pos))
+       (if (or (fx< base# 0) (fx> (fx+ base# ,n) ,cap)) -1
+         (progn ,@(emit emit 0) (fx+ base# ,n))))))
+
+;; A number must end within its own 32-byte slot. Never copy JSON delimiters.
+(def- number! ((src int) (out int) (cap i64) (pos i64) (i i64)) -> i64 !ffi
+  (if (or (fx< pos 0) (fx= i 32)) -1
+    (let ((c (ffi-read-u8 src i)))
+      (cond ((fx= c 0) (if (fx= i 0) (text! out cap pos "null") pos))
+            ((fx>= pos cap) -1)
+            ((or (and (fx>= c 48) (fx<= c 57)) (fx= c 46) (fx= c 45) (fx= c 43) (fx= c 101) (fx= c 69))
+             (ffi-write-u8 out pos c)
+             (number! src out cap (fx+ pos 1) (fx+ i 1)))
+            (t -1)))))
+
+;; Emit unsigned decimal digits in order, at most ten frames for a u32.
+(def- world! ((out int) (cap i64) (pos i64) (v i64)) -> i64 !ffi
+  (let ((p (if (fx< v 10) pos (world! out cap pos (fx/ v 10)))))
+    (if (or (fx< p 0) (fx>= p cap)) -1
+      (progn (ffi-write-u8 out p (fx+ 48 (fxmod v 10))) (fx+ p 1)))))
+
+;; Compose checked literals and slot references without materializing a string.
+(defmacro fields! (out cap nums pos &rest parts)
+  (let ((go (lambda (self xs acc)
+              (if (null xs) acc
+                (let ((item (car xs)))
+                  (self self (cdr xs)
+                        (if (stringp item) `(text! ,out ,cap ,acc ,item)
+                          `(number! (ffi-ptr-add ,nums ,(* 32 item)) ,out ,cap ,acc 0))))))))
+    (go go parts pos)))
+
+;; Seven summary numbers precede three task-major rows of loss, NE, calibration
+;; and CTR. Transpose only at the JSON boundary and reserve the trailing NUL.
+(def report-json ((nums int) (n int) (fp8 int) (world int) (out int) (size int)) -> i64 !ffi
+  (if (or (ffi-ptr-null? nums) (ffi-ptr-null? out) (u64< n 608) (u64< size 512)
+          (u64> (u64-shr (u64-or n size) 63) 0) (u64> world 4294967295)) -1
+    (let* ((cap (if (u64> size 1024) 1023 (fx- (low-word size) 1)))
+           (a (fields! out cap nums 0 "{\n  \"compile_startup_ms\": " 0 ",\n  \"steady_step_ms\": " 1
+                       ",\n  \"p50_ms\": " 2 ",\n  \"p95_ms\": " 3 ",\n  \"qps_global\": " 4
+                       ",\n  \"peak_hbm_gb\": " 5 ",\n  \"cpu_util_cores\": " 6))
+           (b (fields! out cap nums a ",\n  \"per_task_loss\": [" 7 ", " 11 ", " 15
+                       "],\n  \"per_task_ne\": [" 8 ", " 12 ", " 16))
+           (c (fields! out cap nums b "],\n  \"per_task_cal\": [" 9 ", " 13 ", " 17
+                       "],\n  \"per_task_ctr\": [" 10 ", " 14 ", " 18 "],\n  \"fp8_active\": "))
+           (d (if (u64= fp8 0) (text! out cap c "false") (text! out cap c "true")))
+           (e (world! out cap (text! out cap d ",\n  \"world_size\": ") (low-word world)))
+           (end (text! out cap e "\n}\n")))
+      (if (fx>= end 0) (ffi-write-u8 out end 0) nil)
+      end)))
+(export-c "c7b_rs_report_format_json" report-json ((nums c-ptr) (n u64) (fp8 u64) (world u64) (out c-ptr) (size u64)) -> i64)
+
+;; Narrow only after masking the caller's raw ABI word to the source field width.
+(def- low-word ((x int)) -> i64
+  (let ((v (u64->i64 (u64-and x 4294967295)))) (if (fixnump v) v 0)))
+
+;; Only the low word of each product is used, including after fixnum wrap.
+(def- random32 ((x i64)) -> i64
+  (let* ((a (fxand x 4294967295))
+         (b (fxand (fx* (fxxor a (fxshr a 16)) 2146121005) 4294967295))
+         (c (fxand (fx* (fxxor b (fxshr b 15)) 2221713035) 4294967295)))
+    (fxxor c (fxshr c 16))))
+
+;; The high 24 bits times 2^-22 are exactly representable in binary32.
+(def- fill-dense! ((buf int) (off i64) (end i64) (seed i64)) -> i64 !ffi
+  (if (fx>= off end) seed
+    (progn
+      (ffi-write-f32 buf off (f64* (f64 (fxshr (random32 seed) 8)) 2.384185791015625e-7))
+      (fill-dense! buf (fx+ off 4) end (fx+ seed 1)))))
+
+;; Label intermediates are zero or positive normals, exact in binary64. Round
+;; away 29 bits (ties to even) before narrowing, independent of the host FP mode.
+(def- label-rne ((x f64)) -> f64
+  (let* ((b (f64->bits x)) (bias (u64+ 268435455 (u64-and (u64-shr b 29) 1))))
+    (bits->f64 (u64-shl (u64-shr (u64+ b bias) 29) 29))))
+
+;; Generate rows in stream order, rounding the label multiply before the add.
+(def- fill-rows! ((buf int) (stride i64) (labels i64) (weights i64) (i i64) (batch i64) (seed i64)) -> i64 !ffi
+  (if (fx>= i batch) seed
+    (let* ((off (fx* i stride)) (next (fill-dense! buf off (fx+ off stride) seed))
+           (x (ffi-read-f32 buf off)) (y (fx+ labels (fx* i 12))) (w (fx+ weights (fx* i 12)))
+           (prod (label-rne (f64* (f32-bits->f64 1045220557) x))))
+      (ffi-write-f32 buf y (if (f64> x 2.0) 1.0 0.0))
+      (ffi-write-f32 buf (fx+ y 4) (label-rne (f64+ (f32-bits->f64 1036831949) prod)))
+      (ffi-write-f32 buf (fx+ y 8) (f64 (fxmod (random32 next) 7)))
+      (ffi-write-f32 buf w 1.0)
+      (ffi-write-f32 buf (fx+ w 4) 1.0)
+      (ffi-write-f32 buf (fx+ w 8) 1.0)
+      (fill-rows! buf stride labels weights (fx+ i 1) batch (fx+ next 1)))))
+
+;; Sparse IDs follow all dense rows and class draws in the same stream.
+(def- fill-ids! ((buf int) (off i64) (end i64) (seed i64)) -> i64 !ffi
+  (if (fx>= off end) 1
+    (progn
+      (ffi-write-u64 buf off (random32 seed))
+      (fill-ids! buf (fx+ off 8) end (fx+ seed 1)))))
+
+;; All counts and offsets in a planned slot fit one word (three slots <= 4 GiB).
+(def- words-fit-p ((p int) (i i64)) -> bool !ffi
+  (or (fx>= i 80) (and (fx= (ffi-read-u32 p i) 0) (words-fit-p p (fx+ i 8)))))
+
+;; Validate all four spans before writing. Divide before multiplying to avoid overflow.
+(def rs-synthetic ((buf int) (n i64) (p int) (plen i64)) -> i64 !ffi
+  (if (or (fx< plen 80) (fx< n 0) (ffi-ptr-null? p) (ffi-ptr-null? buf) (not (words-fit-p p 36))) 0
+    (let ((batch (ffi-read-u32 p 32)) (stride (fxshl (ffi-read-u32 p 40) 2))
+          (size (fxshl (ffi-read-u32 p 48) 3)) (ids (ffi-read-u32 p 56))
+          (labels (ffi-read-u32 p 64)) (weights (ffi-read-u32 p 72)))
+      (if (or (fx= stride 0) (fx> batch (fx/ n stride)) (fx> (fx+ ids size) n)
+              (fx> (fx+ (if (fx> labels weights) labels weights) (fx* batch 12)) n)) 0
+        (let* ((base (fx+ (ffi-read-u32 p 0) (ffi-read-u32 p 24)))
+               (seed (random32 (fx+ base (fx* (ffi-read-u32 p 16) (ffi-read-u32 p 8))))))
+          (fill-ids! buf ids (fx+ ids size) (fill-rows! buf stride labels weights 0 batch seed)))))))
+(export-c "rs_as_synthetic" rs-synthetic ((buf c-ptr) (n i64) (p c-ptr) (plen i64)) -> i64)
+
+;; Model initialization shares the batch generator's integer stream.
+(def rs-random ((x int)) -> i64 (random32 (low-word x)))
+(export-c "rs_as_random" rs-random ((x u64)) -> i64)
