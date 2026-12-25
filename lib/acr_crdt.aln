@@ -70,31 +70,34 @@
   ;; 2. Pure Comparison, Sorting & Map Helpers
   ;; ---------------------------------------------------------------------------
 
-  ;; Compare tail bytes of a and b starting at i (when < 8 bytes remain in the shorter string).
-  (def- str-lt-tail ((a str) (b str) (i i64) (la i64) (lb i64)) -> bool
+  ;; Compare tail bytes of a and b starting at i up to lim = min(la, lb), with 4-byte u32 SWAR for 4..7 B strings.
+  (def- str-lt-tail ((a str) (b str) (i i64) (lim i64) (la i64) (lb i64)) -> bool
     (cond
-      ((and (fx= i la) (fx= i lb)) nil)
-      ((fx= i la) t)
-      ((fx= i lb) nil)
+      ((fx<= (fx+ i 4) lim)
+       (let ((wa (bytes-u32-at a i)) (wb (bytes-u32-at b i)))
+         (if (fx= wa wb)
+           (str-lt-tail a b (fx+ i 4) lim la lb)
+           (u64< (u64-shr (u64-bswap wa) 32) (u64-shr (u64-bswap wb) 32)))))
+      ((fx>= i lim) (fx< la lb))
       (t
        (let ((ba (byte a i)) (bb (byte b i)))
-         (cond ((fx< ba bb) t) ((fx> ba bb) nil) (t (str-lt-tail a b (fx+ i 1) la lb)))))))
+         (cond ((fx< ba bb) t) ((fx> ba bb) nil) (t (str-lt-tail a b (fx+ i 1) lim la lb)))))))
 
   ;; 8-byte unboxed u64 SWAR lexicographic bytewise less-than starting at i (big-endian bswap compare).
   (def- str-lt-swar ((a str) (b str) (i i64) (lim i64) (la i64) (lb i64)) -> bool
     (if (fx> (fx+ i 8) lim)
-      (str-lt-tail a b i la lb)
+      (str-lt-tail a b i lim la lb)
       (let ((wa (bytes-u64-at a i)) (wb (bytes-u64-at b i)))
         (if (u64= wa wb)
           (str-lt-swar a b (fx+ i 8) lim la lb)
           (u64< (u64-bswap wa) (u64-bswap wb))))))
 
-  ;; Strict lexicographic bytewise less-than on strings (O(1) pointer fast path + 8-byte SWAR for >= 8 B).
+  ;; Strict lexicographic bytewise less-than on strings (O(1) pointer fast path + 8B/4B SWAR).
   (def- str-lt ((a str) (b str)) -> bool
     (if (eq a b)
       nil
       (let* ((la (len a)) (lb (len b)) (lim (if (fx< la lb) la lb)))
-        (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 la lb)))))
+        (if (fx>= lim 8) (str-lt-swar a b 0 lim la lb) (str-lt-tail a b 0 lim la lb)))))
 
   ;; Return the maximum of two fixnums.
   (def- fx-max ((a i64) (b i64)) -> i64
@@ -155,37 +158,29 @@
   (def- sort-strings ((xs (list str))) -> (list str)
     (if (or (null xs) (null (cdr xs))) xs (msort-str-all (msort-str-init xs nil))))
 
-  ;; Pointwise maximum of two non-negative (map str i64) maps in O(min(|a|, |b|)) with O(1) eq fast path.
+  ;; Zero-closure fold step taking pointwise max of (k, sv) into dst.
+  (def- merge-i64-step ((dst (map str i64)) (k str) (sv i64)) -> (map str i64)
+    (if (fx> sv (get-or dst k 0)) (put dst k sv) dst))
+
+  ;; Pointwise maximum of two non-negative (map str i64) maps in O(min(|a|, |b|)) with zero closure allocation.
   (def- merge-i64-maps ((a (map str i64)) (b (map str i64))) -> (map str i64)
     (cond
       ((or (eq a b) (fx= (len b) 0)) a)
       ((fx= (len a) 0) b)
-      (t
-       (let ((big (if (fx>= (len a) (len b)) a b))
-             (small (if (fx>= (len a) (len b)) b a)))
-         (if (fx= (len small) 1)
-           (let* ((k (map-fold pick-i64-key "" small))
-                  (sv (get-or small k 0)))
-             (if (fx> sv (get-or big k 0)) (put big k sv) big))
-           (map-fold (lambda ((dst (map str i64)) (k str) (sv i64)) -> (map str i64)
-                       (let ((dv (get-or dst k 0)))
-                         (if (fx> sv dv) (put dst k sv) dst)))
-                     big small))))))
+      ((fx>= (len a) (len b)) (map-fold merge-i64-step a b))
+      (t (map-fold merge-i64-step b a))))
 
-  ;; Union two (map str bool) sets in O(min(|a|, |b|)) with O(1) eq and 1-element fast paths.
+  ;; Zero-closure fold step inserting key k into bool set dst when absent.
+  (def- union-bool-step ((dst (map str bool)) (k str) (_v bool)) -> (map str bool)
+    (if (has dst k) dst (put dst k t)))
+
+  ;; Union two (map str bool) sets in O(min(|a|, |b|)) with zero closure allocation.
   (def- union-bool-maps ((a (map str bool)) (b (map str bool))) -> (map str bool)
     (cond
       ((or (eq a b) (fx= (len b) 0)) a)
       ((fx= (len a) 0) b)
-      (t
-       (let ((big (if (fx>= (len a) (len b)) a b))
-             (small (if (fx>= (len a) (len b)) b a)))
-         (if (fx= (len small) 1)
-           (let ((k (map-fold pick-bool-key "" small)))
-             (if (has big k) big (put big k t)))
-           (map-fold (lambda ((dst (map str bool)) (k str) (_v bool)) -> (map str bool)
-                       (if (has dst k) dst (put dst k t)))
-                     big small))))))
+      ((fx>= (len a) (len b)) (map-fold union-bool-step a b))
+      (t (map-fold union-bool-step b a))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. G-Counter (Grow-Only Counter)
@@ -351,7 +346,14 @@
                            nil (orset-adds s))))
       (sort-strings live)))
 
-  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) with O(1) eq and zero-alloc subset fast paths.
+  ;; Zero-closure fold step merging one element's dot set into dst adds map.
+  (def- orset-merge-step ((dst (map str (map str bool))) (k str) (sdots (map str bool))) -> (map str (map str bool))
+    (let ((cur (get dst k)))
+      (if (null cur) (put dst k sdots)
+        (let ((u (union-bool-maps cur sdots)))
+          (if (eq u cur) dst (put dst k u))))))
+
+  ;; Semilattice join of two OR-Sets in O(min(|a|, |b|)) with O(1) eq and zero-closure subset fast paths.
   (def orset-merge ((a ORSet) (b ORSet)) -> ORSet
     (if (eq a b)
       a
@@ -360,16 +362,8 @@
              (adds (cond
                      ((or (eq aa ab) (fx= (len ab) 0)) aa)
                      ((fx= (len aa) 0) ab)
-                     (t (let ((big (if (fx>= (len aa) (len ab)) aa ab))
-                              (small (if (fx>= (len aa) (len ab)) ab aa)))
-                          (map-fold (lambda ((dst (map str (map str bool))) (k str) (sdots (map str bool)))
-                                        -> (map str (map str bool))
-                                      (let ((cur (get dst k)))
-                                        (if (null cur)
-                                          (put dst k sdots)
-                                          (let ((u (union-bool-maps cur sdots)))
-                                            (if (eq u cur) dst (put dst k u))))))
-                                    big small)))))
+                     ((fx>= (len aa) (len ab)) (map-fold orset-merge-step aa ab))
+                     (t (map-fold orset-merge-step ab aa))))
              (ta (orset-tombstones a))
              (tombs (union-bool-maps ta (orset-tombstones b)))
              (ca (orset-clocks a))
@@ -571,21 +565,31 @@
           (let ((s (mvprep-sum p)))
             (dedup-sorted-prep (cdr xs) k (if (fx> s max-sum) s max-sum) (cons p acc)))))))
 
-  ;; Count positive (> 0) components in vector clock vc once (treats absent and explicit 0 identically).
-  (def- vc-pos-count ((vc (map str i64))) -> i64
-    (map-fold (lambda ((c i64) (_k str) (v i64)) -> i64 (if (fx> v 0) (fx+ c 1) c)) 0 vc))
+  ;; Zero-closure fold step counting positive (> 0) components in a vector clock.
+  (def- vc-pos-step ((c i64) (_k str) (v i64)) -> i64 (if (fx> v 0) (fx+ c 1) c))
 
-  ;; Zero-alloc direct vector-clock strict dominance check a < b given precomputed bpos = vc-pos-count(b) (single fold over a!).
-  ;; Packs (apos << 2) | strict_bit in accumulator st (-1 on any v > b[k]); if a <= b then P(a) subset P(b) so strict iff strict_bit==1 or apos < bpos.
+  ;; Count positive (> 0) components in vector clock vc once (zero closure allocation).
+  (def- vc-pos-count ((vc (map str i64))) -> i64 (map-fold vc-pos-step 0 vc))
+
+  ;; Fold a against b returning -1 if any a[k] > b[k], else (apos << 2) | strict_bit.
+  (def- vc-cmp-fold ((a (map str i64)) (b (map str i64))) -> i64
+    (map-fold
+      (lambda ((s i64) (k str) (v i64)) -> i64
+        (if (or (fx< s 0) (fx<= v 0))
+          s
+          (let ((bv (get-or b k 0)))
+            (cond ((fx> v bv) -1) ((fx< v bv) (fxor (fx+ s 4) 1)) (t (fx+ s 4))))))
+      0 a))
+
+  ;; Zero-alloc direct vector-clock strict dominance check a < b given precomputed bpos = vc-pos-count(b).
   (def- vc-strictly-lt-cnt ((a (map str i64)) (b (map str i64)) (bpos i64)) -> bool
-    (let ((st (map-fold
-                (lambda ((s i64) (k str) (v i64)) -> i64
-                  (if (or (fx< s 0) (fx<= v 0))
-                    s
-                    (let ((bv (get-or b k 0)))
-                      (cond ((fx> v bv) -1) ((fx< v bv) (fxor (fx+ s 4) 1)) (t (fx+ s 4))))))
-                0 a)))
+    (let ((st (vc-cmp-fold a b)))
       (and (fx>= st 0) (or (fx= (fxand st 1) 1) (fx< (fxshr st 2) bpos)))))
+
+  ;; Lazy strict dominance check a < b: skips vc-pos-count(b) unless every positive key of a equals b[k].
+  (def- vc-strictly-lt-lazy ((a (map str i64)) (b (map str i64))) -> bool
+    (let ((st (vc-cmp-fold a b)))
+      (and (fx>= st 0) (or (fx= (fxand st 1) 1) (fx< (fxshr st 2) (vc-pos-count b))))))
 
   ;; True iff every MVEntry in xs is strictly causally dominated by target clock b (bpos computed once: O(|b| + sum |xs_i|)!).
   (def- all-vc-lt-loop ((xs (list MVEntry)) (b (map str i64)) (bpos i64)) -> bool
@@ -636,8 +640,8 @@
                 (t
                  (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
                    (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))
-           ((vc-strictly-lt-cnt vc0 vc1 (vc-pos-count vc1)) (list e1))
-           ((vc-strictly-lt-cnt vc1 vc0 (vc-pos-count vc0)) (list e0))
+           ((vc-strictly-lt-lazy vc0 vc1) (list e1))
+           ((vc-strictly-lt-lazy vc1 vc0) (list e0))
            (t
             (let ((p0 (mvprep-key (prep-mventry e0))) (p1 (mvprep-key (prep-mventry e1))))
               (cond ((equal p0 p1) (list e0)) ((str-lt p1 p0) (list e1 e0)) (t (list e0 e1))))))))

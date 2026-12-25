@@ -611,11 +611,11 @@
         ((or (null ts) (pairp (cdr ts))) (values 0 (cfail cs "wasm: invalid: invalid result arity for select")))
         (t (values (car ts) (cs-with-p cs q))))))
 
-  ;; local.get / local.set / local.tee (op 32, 33, 34) with 1-run fast path and single-Cs fused live emit.
-  (def- c-local ((fx Fx) (cs Cs) (op i64)) -> Cs
-    (bind ((x i64) (q i64)) (rd-u32 (fx-s fx) (cs-p cs) (fx-end fx))
+  ;; local.get / local.set / local.tee (op 32, 33, 34) with 1-run fast path, explicit p1 (zero c-loop cs-with-p!), and fused cs-step.
+  (def- c-local ((fx Fx) (cs Cs) (p1 i64) (op i64)) -> Cs
+    (bind ((x i64) (q i64)) (rd-u32 (fx-s fx) p1 (fx-end fx))
       (cond
-        ((fx< q 0) (cfail cs (rd-err q "local index" (cs-p cs))))
+        ((fx< q 0) (cfail (cs-with-p cs p1) (rd-err q "local index" p1)))
         ((fx>= x (fx-nlocals fx)) (cfail (cs-with-p cs q) (cat "wasm: invalid: unknown local " (str x))))
         (t (let* ((lrs (fx-lrs fx))
                   (nr (len lrs))
@@ -693,21 +693,36 @@
         (bind ((mi i64) (cs1 Cs)) (imm-u32 fx cs "memory index")
           (if (and (not (cerr-p cs1)) (fx>= mi (mv-nmems mv))) (cfail cs1 (cat "wasm: invalid: unknown memory " (str mi))) cs1)))))
 
-  ;; Loads and stores: memarg (alignment, optional memory index, offset).
-  (def- c-mem ((fx Fx) (cs Cs) (op i64)) -> Cs
-    (bind ((al i64) (cs1 Cs)) (imm-u32 fx cs "alignment")
-      (let ((mv (fx-mv fx)))
-        (bind ((mi i64) (cs2 Cs)) (if (and (not (mv-mvp mv)) (fx= (fxand al 64) 64)) (imm-u32 fx cs1 "memory index") (values 0 cs1))
-          (bind ((off i64) (cs3 Cs)) (imm-u32 fx cs2 "offset")
-            (let ((a (if (mv-mvp mv) al (fxand al (fxxor 64 4294967295)))))
-              (cond
-                ((cerr-p cs3) cs3)
-                ((or (fx= (mv-nmems mv) 0) (fx>= mi (mv-nmems mv))) (cfail cs3 (cat "wasm: invalid: unknown memory " (str mi))))
-                ((fx> a (natural-align op)) (cfail cs3 "wasm: invalid: alignment must not be larger than natural"))
-                (t (let* ((lv (live cs3))
-                          (vt (mem-vt op))
-                          (cs4 (if (fx< op 54) (pushv (popv cs3 127) vt) (popv (popv cs3 vt) 127))))
-                     (emit2-live lv cs4 (mem-op op) off))))))))))
+  ;; Loads and stores: memarg (alignment, optional memory index, offset) with fused 1-Cs live fast path (eliminates 5 Cs allocs/op!).
+  (def- c-mem ((fx Fx) (cs Cs) (p1 i64) (op i64)) -> Cs
+    (let ((s (fx-s fx)) (end (fx-end fx)) (mv (fx-mv fx)))
+      (bind ((al i64) (q1 i64)) (rd-u32 s p1 end)
+        (if (fx< q1 0)
+          (cfail (cs-with-p cs p1) (rd-err q1 "alignment" p1))
+          (let ((has-mi (and (not (mv-mvp mv)) (fx= (fxand al 64) 64))))
+            (bind ((mi i64) (q2 i64)) (if has-mi (rd-u32 s q1 end) (values 0 q1))
+              (if (fx< q2 0)
+                (cfail (cs-with-p cs q1) (rd-err q2 "memory index" q1))
+                (bind ((off i64) (q3 i64)) (rd-u32 s q2 end)
+                  (let ((a (if (mv-mvp mv) al (fxand al (fxxor 64 4294967295)))))
+                    (cond
+                      ((fx< q3 0) (cfail (cs-with-p cs q2) (rd-err q3 "offset" q2)))
+                      ((or (fx= (mv-nmems mv) 0) (fx>= mi (mv-nmems mv)))
+                       (cfail (cs-with-p cs q3) (cat "wasm: invalid: unknown memory " (str mi))))
+                      ((fx> a (natural-align op))
+                       (cfail (cs-with-p cs q3) "wasm: invalid: alignment must not be larger than natural"))
+                      (t (let* ((f (car (cs-ctrls cs))) (lv (and (ctrl-live f) (not (ctrl-unreach f))))
+                                (vt (mem-vt op)) (nv (cs-nvals cs)) (avail (fx- nv (ctrl-height f))) (vs (cs-vals cs)))
+                           (cond
+                             ((and lv (fx< op 54) (fx>= avail 1) (fx= (car vs) 127))
+                              (cs-step cs q3 (if (fx= vt 127) vs (cons vt (cdr vs))) nv
+                                (fx+ (fx- (cs-slots cs) 1) (tslots vt)) (wb-push2 (acc-code (cs-acc cs)) (mem-op op) off)))
+                             ((and lv (fx>= op 54) (fx>= avail 2) (fx= (car vs) vt) (fx= (car (cdr vs)) 127))
+                              (cs-step cs q3 (cdr (cdr vs)) (fx- nv 2)
+                                (fx- (cs-slots cs) (fx+ (tslots vt) 1)) (wb-push2 (acc-code (cs-acc cs)) (mem-op op) off)))
+                             (t (let* ((cs3 (cs-with-p cs q3))
+                                       (cs4 (if (fx< op 54) (pushv (popv cs3 127) vt) (popv (popv cs3 vt) 127))))
+                                  (emit2-live lv cs4 (mem-op op) off))))))))))))))))
 
   ;; Operand and result types of a numeric opcode 69..196 (b is 0 for unary operators).
   (def- numsig ((op i64)) -> (values i64 i64 i64)
@@ -746,8 +761,8 @@
            ((192 193) (values 127 0 127))
            (else (values 126 0 126))))))
 
-  ;; Numeric operators (reinterpretations emit no code; single-Cs fused live fast path eliminates 3 Cs allocs/op!).
-  (def- c-num ((cs Cs) (op i64)) -> Cs
+  ;; Numeric operators (explicit p1 avoids throwaway cs-with-p in c-loop; single-Cs fused live fast path!).
+  (def- c-num ((cs Cs) (p1 i64) (op i64)) -> Cs
     (bind ((a i64) (b i64) (rt i64)) (numsig op)
       (let* ((f (car (cs-ctrls cs)))
              (lv (and (ctrl-live f) (not (ctrl-unreach f))))
@@ -756,7 +771,7 @@
              (noop (and (fx>= op 188) (fx<= op 191))))
         (cond
           ((and lv (not (fx= b 0)) (fx>= avail 2) (fx= (car vs) b) (fx= (car (cdr vs)) a))
-           (cs-step cs (cs-p cs)
+           (cs-step cs p1
              (if (and (fx= rt a) (fx= b a)) (cdr vs) (cons rt (cdr (cdr vs))))
              (fx- (cs-nvals cs) 1)
              (fx+ (fx- (cs-slots cs) (fx+ (tslots a) (tslots b))) (tslots rt))
@@ -766,39 +781,40 @@
                  (sl (fx+ (fx- (cs-slots cs) (tslots a)) (tslots rt)))
                  (wb (acc-code (cs-acc cs))))
              (if noop
-               (cs-stack cs vs1 (cs-nvals cs) sl)
-               (cs-step cs (cs-p cs) vs1 (cs-nvals cs) sl (wb-push wb op)))))
+               (make-cs p1 (cs-err cs) vs1 (cs-nvals cs) sl (if (fx> sl (cs-maxs cs)) sl (cs-maxs cs))
+                 (cs-ctrls cs) (cs-cidx cs) (cs-nctrl cs) (cs-acc cs))
+               (cs-step cs p1 vs1 (cs-nvals cs) sl (wb-push wb op)))))
           (t
-           (let* ((cs1 (if (fx= b 0) (popv cs a) (popv (popv cs b) a)))
+           (let* ((cs0 (cs-with-p cs p1))
+                  (cs1 (if (fx= b 0) (popv cs0 a) (popv (popv cs0 b) a)))
                   (cs2 (pushv cs1 rt)))
              (if noop cs2 (emit1-live lv cs2 op))))))))
 
-  ;; Constants (single-Cs fused live fast path eliminates 2 Cs + 1..2 Wb allocs per constant!).
-  (def- c-const ((fx Fx) (cs Cs) (op i64)) -> Cs
+  ;; Constants (explicit p1 avoids throwaway cs-with-p in c-loop; single-Cs fused live fast path!).
+  (def- c-const ((fx Fx) (cs Cs) (p i64) (op i64)) -> Cs
     (let ((s (fx-s fx))
-          (p (cs-p cs))
           (end (fx-end fx))
           (lv (live cs)))
       (case op
         (65 (bind ((v i64) (q i64)) (rd-s32 s p end)
               (cond
-                ((fx< q 0) (cfail cs (rd-err q "i32.const" p)))
+                ((fx< q 0) (cfail (cs-with-p cs p) (rd-err q "i32.const" p)))
                 (lv (cs-step cs q (cons 127 (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) 1)
                       (wb-push2 (acc-code (cs-acc cs)) 65 v)))
                 (t (pushv (cs-with-p cs q) 127)))))
         (66 (bind ((lo i64) (hi i64) (q i64)) (rd-s64 s p end)
               (cond
-                ((fx< q 0) (cfail cs (rd-err q "i64.const" p)))
+                ((fx< q 0) (cfail (cs-with-p cs p) (rd-err q "i64.const" p)))
                 (lv (cs-step cs q (cons 126 (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) 2)
                       (wb-push (wb-push2 (acc-code (cs-acc cs)) 66 lo) hi)))
                 (t (pushv (cs-with-p cs q) 126)))))
         (67 (bind ((v i64) (q i64)) (rd-u32le s p end)
-              (if (fx< q 0) (cfail cs (rd-err q "f32.const" p))
+              (if (fx< q 0) (cfail (cs-with-p cs p) (rd-err q "f32.const" p))
                 (let ((cs1 (pushv (cs-with-p cs q) 125))) (if lv (emit2 cs1 65 v) cs1)))))
         (else (bind ((lo i64) (q i64)) (rd-u32le s p end)
                 (bind ((hi i64) (q2 i64)) (rd-u32le s (if (fx< q 0) end q) end)
                   (if (or (fx< q 0) (fx< q2 0))
-                    (cfail cs (rd-err -1 "f64.const" p))
+                    (cfail (cs-with-p cs p) (rd-err -1 "f64.const" p))
                     (let ((cs1 (pushv (cs-with-p cs q2) 124))) (if lv (emit3 cs1 66 lo hi) cs1)))))))))
 
   ;; Pushes a constant's type and emits its words when live.
@@ -847,14 +863,11 @@
   (def- illegal ((cs Cs) (op i64)) -> Cs
     (cfail cs (cat "wasm: malformed: illegal opcode 0x" (hexw op 2))))
 
-  ;; Compiles one instruction whose opcode byte op has been consumed.
+  ;; Compiles one non-hot instruction whose opcode byte op has been consumed (c-loop handles local/const/num/mem directly).
   (def- c-ins ((fx Fx) (cs Cs) (op i64)) -> Cs
-    (cond
-      ((and (mv-mvp (fx-mv fx)) (ext-op? op)) (illegal cs op))
-      ((and (fx>= op 69) (fx<= op 196)) (c-num cs op))
-      ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs op))
-      (t
-       (case op
+    (if (and (mv-mvp (fx-mv fx)) (ext-op? op))
+      (illegal cs op)
+      (case op
          (0 (set-unreach (if (live cs) (emit cs (list 0)) cs)))
          (1 cs)
          (2 (c-block fx cs 0))
@@ -875,15 +888,13 @@
          (26 (c-drop cs))
          (27 (c-select fx cs nil))
          (28 (c-select fx cs t))
-         ((32 33 34) (c-local fx cs op))
          ((35 36) (c-global fx cs op))
          ((63 64) (c-memsize fx cs op))
-         ((65 66 67 68) (c-const fx cs op))
          (252 (c-fc fx cs))
          (253 (c-fd fx cs))
          ((10 20 21 31 37 38 208 209 210 211 212 213 214 251 254)
           (cfail cs (cat "wasm: unsupported: opcode 0x" (hexw op 2))))
-         (else (illegal cs op))))))
+         (else (illegal cs op)))))
 
   ;; True for the opcodes outside Wasm 1.0 (sign extension, exceptions, tail calls, typed select, the 0xfc/0xfd
   ;; prefixes and the recognized but unsupported proposals), which the Wasm 1.0 config rejects as illegal.
@@ -906,14 +917,21 @@
           (18 (c-call fx cs1 x t))
           (else (c-delegate fx cs1 x))))))
 
-  ;; Compiles instructions until the function frame closes.
+  ;; Compiles instructions until the function frame closes, bypassing throwaway cs-with-p on hot local/const/num/mem ops.
   (def- c-loop ((fx Fx) (cs Cs)) -> Cs
     (cond
       ((cerr-p cs) cs)
       ((null (cs-ctrls cs)) cs)
       ((fx>= (cs-p cs) (fx-end fx)) (cfail cs "wasm: malformed: unexpected end of function body"))
-      (t (let ((op (byte (fx-s fx) (cs-p cs))))
-           (c-loop fx (c-ins fx (cs-with-p cs (fx+ (cs-p cs) 1)) op))))))
+      (t (let* ((p (cs-p cs)) (p1 (fx+ p 1)) (op (byte (fx-s fx) p)))
+           (c-loop fx
+             (cond
+               ((and (fx>= op 32) (fx<= op 34)) (c-local fx cs p1 op))
+               ((and (fx>= op 65) (fx<= op 68)) (c-const fx cs p1 op))
+               ((and (fx>= op 69) (fx<= op 196))
+                (if (and (mv-mvp (fx-mv fx)) (fx>= op 192)) (illegal (cs-with-p cs p1) op) (c-num cs p1 op)))
+               ((and (fx>= op 40) (fx<= op 62)) (c-mem fx cs p1 op))
+               (t (c-ins fx (cs-with-p cs p1) op))))))))
 
   ;; Reads local declarations as runs after the parameter runs: each non-empty (count, type) declaration conses its
   ;; first local index, type and first slot onto the reversed run lists, at most limit locals in total, so the cost is
