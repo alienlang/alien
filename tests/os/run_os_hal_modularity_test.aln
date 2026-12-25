@@ -15,8 +15,8 @@
 ;;;   4. Negative forbidden-import probes (os.hal_types importing os.sys, a T0 closure reaching crypto, a
 ;;;      T3-Wasm closure reaching a native leaf, driver families importing each other, a board reaching the
 ;;;      alternative it excludes, an unknown module).
-;;;   5. The linked-delta report of examples/alien_os/hal/build_hal.aln (native ELF and wasm32-web probes, HAL and
-;;;      whole-system deltas, module and symbol audits of both artifacts), which reads the manifests below from
+;;;   5. The linked-delta report of examples/alien_os/hal/build_hal.aln (native -O1/-O2 and wasm32-web probes, HAL and
+;;;      whole-system deltas, module and symbol audits of every artifact), which reads the manifests below from
 ;;;      this file, and a scratch-tree fixture proving the audit fails on forbidden code inside an allowed module
 ;;;      and on a wasm32-web profile that does not build.
 ;;;   6. The zero-crypto-edit check against origin/main ([SKIP] without git or origin/main), with rename
@@ -684,6 +684,9 @@
                          (s/contains sy "violations: 0")
                          (s/contains sz "hal: code=+")
                          (s/contains sz " data=+")))))
+          (ck "build_hal -O2 probe differs from -O1"
+              (let ((l (line-with out "[SIZE] T0 native -O2 probe over -O1: .text=")))
+                (and (not (equal l "")) (not (s/ends-with l "=+0")))))
           (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
           (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
                                             (s/contains out "[SYMS] T1 native probe")
@@ -732,7 +735,11 @@
 ;; manifest requiring a missing symbol from a sys module (mode 3), a flash-read containing a lifted lambda
 ;; audited with a module-qualified negative rule matching only the lifted name (mode 4), a T1 profile whose
 ;; os.hal_spinor exports flash-program caught by T1's -*flash-program* rule (mode 5), or affine/generic
-;; forbidden functions caught on both native and wasm32-web under --no-shake (mode 6).
+;; forbidden functions caught on both native and wasm32-web under --no-shake (mode 6), or the mode 0 tree with no "+"
+;; rules and a compiler wrapper (see wrap-step) that drops --no-shake from the -O2 (mode 7), wasm32-web (mode 8), -O1
+;; (mode 9) or system-baseline (mode 10) builds only, or drops the os.hal_uart import from every probe (mode 11), so
+;; nothing but the unlinked-module checks can fail. Modes 12 and 13 are the mode 0 tree with os.sys left out of the
+;; allowlist or denied; modes 14 and 15 fail or truncate only the -O2 build.
 (def- scratch-root ((root str) (dir str) (mode i64)) -> bool (!fs !fs-ro !exec)
   (let* ((lib (sh/path-join dir "lib"))
          (fn (cond ((fx= mode 1) "flash-erase") ((fx= mode 5) "flash-program") (t "flash-read")))
@@ -746,22 +753,49 @@
                             "  ;; Forbidden generic operation.\n  (def (flash-program a) ((x a)) -> i64 1))\n")
                        (cat "(module os.hal_spinor (export " fn ")\n  (import result :as res)\n"
                             "  ;; Scratch probe operation.\n  (def " fn " ((x i64)) " body "))\n")))
-         (req (cond ((fx= mode 3) "\"+os.hal_types/no-such-symbol\" ")
-                    ((fx= mode 4) "\"+os.hal_types/bus-op-valid-p\" \"-os.hal_spinor/flash-read_*\" \"+os.hal_spinor/flash-read_*\" \"-os.hal_spinor/flash-read.lambda*\" \"+os.hal_spinor/flash-read.lambda*\" ")
-                    (t "\"+os.hal_types/bus-op-valid-p\" ")))
+         (req (cond ((and (fx>= mode 7) (fx<= mode 11)) "")
+                    ((fx= mode 3) "\"+os.hal_core/hal-drive\" \"+os.hal_types/no-such-symbol\" ")
+                    ((fx= mode 4) "\"+os.hal_core/hal-drive\" \"+os.hal_types/bus-op-valid-p\" \"-os.hal_spinor/flash-read_*\" \"+os.hal_spinor/flash-read_*\" \"-os.hal_spinor/flash-read.lambda*\" \"+os.hal_spinor/flash-read.lambda*\" ")
+                    (t "\"+os.hal_core/hal-drive\" \"+os.hal_types/bus-op-valid-p\" ")))
          (prof (if (fx= mode 5) "T1S" "T0S"))
          (bans (cond ((fx= mode 5) "\"-*flash-erase*\" \"-*flash-program*\" \"-os.hal_spinor/*program*\"")
                      ((fx= mode 6) "\"-os.hal_spinor/flash-erase\" \"-os.hal_spinor/flash-program\"")
                      (t "\"-*flash-erase*\" \"-os.hal_spinor/*erase*\""))))
-    (and (sh/mkdir-p lib) (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0)
+    (and (sh/mkdir-p lib)
+         (if (wrap-mode-p mode) (wrapped-build root (sh/path-join dir "build") (wrap-step mode))
+           (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build") (sh/path-join dir "build")) "") 0) 0))
          (copy-mods root lib (list "result" "str" "os.sys" "os.dev_access" "os.hal_types" "os.hal_core"))
          (put-file (sh/path-join lib "os/hal_spinor.aln") spinor-src)
          (put-file (sh/path-join lib "os/hal_uart.aln")
                    "(module os.hal_uart (export uart-x)\n  (import os.hal_spinor :as nor)\n  ;; Scratch probe.\n  (def uart-x () -> i64 0))\n")
          (put-file (sh/path-join dir "manifest.aln")
                    (cat "(def- hal-profiles () -> (list any)\n  '((\"" prof "\" \"base\" \"\" \"scratch\" (\"os.dev_access\" \"os.hal_core\" \"os.hal_uart\" \"os.hal_spinor\")\n"
-                        "     (\"result\" \"str\" \"os.sys\" \"os.hal_types\") (\"crypto*\") ()\n"
-                        "     (\"+os.hal_core/hal-drive\" " req bans ") (\"native\" \"wasm32-web\"))))\n")))))
+                        "     (\"result\" \"str\"" (if (fx= mode 12) "" " \"os.sys\"") " \"os.hal_types\") (\"crypto*\"" (if (fx= mode 13) " \"os.sys\"" "") ") ()\n"
+                        "     (" req bans ") (\"native\" \"wasm32-web\"))))\n")))))
+
+;; True iff scratch-root mode runs the compiler through a wrapper.
+(def- wrap-mode-p ((mode i64)) -> bool
+  (and (fx>= mode 7) (not (fx= mode 12)) (not (fx= mode 13))))
+
+;; Shell step of the compiler wrapper for a wrap-mode-p mode; $a is one compiler argument, the output path is last.
+(def- wrap-step ((mode i64)) -> str
+  (cond ((fx= mode 7) "[ \"$a\" != -O2 ] || hit=1")
+        ((fx= mode 8) "[ \"$a\" != wasm32-web ] || hit=1")
+        ((fx= mode 9) "[ \"$a\" != -O1 ] || hit=1")
+        ((fx= mode 10) "case \"$a\" in *.aln) if grep -q import \"$a\" && ! grep -q os.hal_ \"$a\"; then hit=1; fi ;; esac")
+        ((fx= mode 14) "[ \"$a\" != -O2 ] || { echo no-o2 >&2; exit 1; }")
+        ((fx= mode 15) "[ \"$a\" != -O2 ] || { for o in \"$@\"; do :; done; printf x > \"$o\"; exit 0; }")
+        (t "case \"$a\" in *.aln) grep -v os.hal_uart \"$a\" > \"$a.t\"; cp \"$a.t\" \"$a\" ;; esac")))
+
+;; Create build directory bld whose alien runs this tree's compiler (linked beside it as alien-real, so its path never
+;; enters the script text) after running step on each argument a, dropping --no-shake when a step sets hit.
+(def- wrapped-build ((root str) (bld str) (step str)) -> bool (!fs !fs-ro !exec)
+  (let ((f (sh/path-join bld "alien")))
+    (and (put-file f (cat "#!/bin/sh\nhit=\nfor a in \"$@\"; do " step "; done\n"
+                          "[ -z \"$hit\" ] || for a in \"$@\"; do shift; [ \"$a\" = --no-shake ] || set -- \"$@\" \"$a\"; done\n"
+                          "exec \"${0%/*}/alien-real\" \"$@\"\n"))
+         (fx= (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build/alien") (sh/path-join bld "alien-real")) "") 0) 0)
+         (fx= (at (sh/exec-cmd (list "chmod" "+x" f) "") 0) 0))))
 
 ;; Copy modules ms from root's lib into lib.
 (def- copy-mods ((root str) (lib str) (ms (list any))) -> bool (!fs !fs-ro !exec)
@@ -779,6 +813,34 @@
                         "")))
     (vec (at r 0) (at r 1))))
 
+;; Build a fresh scratch root of mode and remove it: (vec exit stdout), or exit 0 and "" when it cannot be set up.
+(def- mode-build ((root str) (mode i64)) -> (vec any) (!fs !fs-ro !exec)
+  (let ((d (sh/mktemp-dir "alien-hal-sym")))
+    (if (null d) (vec 0 "")
+      (let ((r (if (scratch-root root d mode) (scratch-build root d) (vec 0 ""))))
+        (sh/rm-rf d)
+        r))))
+
+;; True iff scratch build r exited nonzero with exactly n failures.
+(def- failed-n ((r (vec any)) (n i64)) -> bool
+  (and (not (fx= (at r 0) 0)) (s/contains (at r 1) (cat "[FAIL] build_hal: 1 manifests, " (str n) " failures"))))
+
+;; True iff scratch build r failed on the probe label alone, with clean symbol rules and every root unlinked.
+(def- stripped-p ((r (vec any)) (label str)) -> bool
+  (and (failed-n r 1)
+       (s/contains (line-with (at r 1) (cat "[SYMS] T0S " label " linked modules:")) "violations: 0")
+       (s/contains (line-with (at r 1) (cat "[FAIL] T0S " label " linked symbols:"))
+                   "unlinked os.dev_access unlinked os.hal_core unlinked os.hal_uart unlinked os.hal_spinor")))
+
+;; True iff scratch build r failed n times and both native probes report os.sys alone.
+(def- linked-sys-p ((r (vec any)) (n i64)) -> bool
+  (and (failed-n r n) (s/contains (at r 1) "[FAIL] T0S native probe linked symbols: os.sys\n")
+       (s/contains (at r 1) "[FAIL] T0S native -O2 probe linked symbols: os.sys\n")))
+
+;; True iff scratch build r reports label losing exactly os.hal_uart and nothing else.
+(def- lost-uart-p ((r (vec any)) (label str)) -> bool
+  (s/contains (at r 1) (cat "[FAIL] T0S " label " linked symbols: unlinked os.hal_uart\n")))
+
 ;; Artifact audit fixture (review A M4): forbidden code inside an allowed module fails the build driver on native and
 ;; wasm32-web artifacts, a profile that builds natively but not for wasm32-web fails while the empty wasm probe
 ;; builds, and the same tree with a read-only module passes.
@@ -793,32 +855,61 @@
                       (scratch-root root d7 6)))
              (bad (scratch-build root d1)) (good (scratch-build root d2)) (wx (scratch-build root d3))
              (ms (scratch-build root d4)) (lam (scratch-build root d5)) (t1p (scratch-build root d6))
-             (aff (scratch-build root d7))
+             (aff (scratch-build root d7)) (o2s (mode-build root 7)) (wss (mode-build root 8)) (o1s (mode-build root 9))
+             (bs (mode-build root 10)) (part (mode-build root 11)) (oa (mode-build root 12)) (dn (mode-build root 13))
+             (o2f (mode-build root 14)) (o2t (mode-build root 15))
              (wasm-ok (s/contains (at good 1) "[SYMS] T0S wasm32-web probe")))
         (sh/rm-rf d1) (sh/rm-rf d2) (sh/rm-rf d3) (sh/rm-rf d4) (sh/rm-rf d5) (sh/rm-rf d6) (sh/rm-rf d7)
         (if (not wasm-ok) (print "[SKIP] symbol audit fixture wasm32-web legs: toolchain cannot build wasm32-web"))
         (list (ck "scratch roots" ok)
               (ck "erase inside an allowed module fails" (and (not (fx= (at bad 0) 0)) (s/contains (at bad 1) "native probe linked symbols: forbidden os.hal_spinor/flash-erase")))
+              (ck "native -O2 artifact audited too" (s/contains (at bad 1) "native -O2 probe linked symbols: forbidden os.hal_spinor/flash-erase"))
               (ck "wasm artifact audited too" (or (not wasm-ok) (s/contains (at bad 1) "wasm32-web probe linked symbols: forbidden os.hal_spinor/flash-erase")))
               (ck "read-only module passes" (and (fx= (at good 0) 0) (s/contains (at good 1) "violations: 0")))
               (ck "wasm profile build failure fails" (or (not wasm-ok) (and (not (fx= (at wx 0) 0)) (s/contains (at wx 1) "[FAIL] T0S wasm32-web probe build"))))
               (ck "missing +sys/symbol fails native" (and (not (fx= (at ms 0) 0)) (s/contains (at ms 1) "native probe linked symbols: missing os.hal_types/no-such-symbol")))
+              (ck "missing +sys/symbol fails native -O2" (s/contains (at ms 1) "native -O2 probe linked symbols: missing os.hal_types/no-such-symbol"))
               (ck "missing +sys/symbol fails wasm" (or (not wasm-ok) (s/contains (at ms 1) "wasm32-web probe linked symbols: missing os.hal_types/no-such-symbol")))
               (ck "lifted lambda caught by -mod/* rule and cannot satisfy +mod/* rule on native and wasm32-web"
                   (let ((nl (line-with (at lam 1) "[FAIL] T0S native probe linked symbols:"))
+                        (n2 (line-with (at lam 1) "[FAIL] T0S native -O2 probe linked symbols:"))
                         (wl (line-with (at lam 1) "[FAIL] T0S wasm32-web probe linked symbols:")))
                     (and (not (fx= (at lam 0) 0))
                          (s/contains nl "forbidden os.hal_spinor/flash-read.lambda")
                          (s/contains nl "missing os.hal_spinor/flash-read.lambda*")
+                         (s/contains n2 "forbidden os.hal_spinor/flash-read.lambda")
+                         (s/contains n2 "missing os.hal_spinor/flash-read.lambda*")
                          (or (not wasm-ok)
                              (and (s/contains wl "forbidden __air_lam_os.hal_spinor/flash-read_")
                                   (s/contains wl "missing os.hal_spinor/flash-read_*"))))))
               (ck "T1 flash-program inside an allowed module fails"
                   (and (not (fx= (at t1p 0) 0))
-                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os.hal_spinor/flash-program")))
+                       (s/contains (at t1p 1) "native probe linked symbols: forbidden os.hal_spinor/flash-program")
+                       (s/contains (at t1p 1) "native -O2 probe linked symbols: forbidden os.hal_spinor/flash-program")))
+              (ck "probe stripped at -O1 only fails with every root unlinked" (stripped-p o1s "native probe"))
+              (ck "probe stripped at -O2 only fails with every root and -O1 module unlinked"
+                  (and (stripped-p o2s "native -O2 probe")
+                       (s/contains (line-with (at o2s 1) "[FAIL] T0S native -O2 probe linked symbols:") "unlinked os.hal_types")))
+              (ck "probe stripped on wasm32-web only fails with every root unlinked"
+                  (or (not wasm-ok) (stripped-p wss "wasm32-web probe")))
+              (ck "stripped system baselines fail"
+                  (and (failed-n bs (if wasm-ok 2 1))
+                       (s/contains (line-with (at bs 1) "[FAIL] T0S native system baseline linked symbols:") "unlinked os.sys")
+                       (or (not wasm-ok)
+                           (s/contains (line-with (at bs 1) "[FAIL] T0S wasm32-web system baseline linked symbols:") "unlinked os.sys"))))
+              (ck "losing one root fails on every probe"
+                  (and (failed-n part (if wasm-ok 3 2)) (lost-uart-p part "native probe") (lost-uart-p part "native -O2 probe")
+                       (or (not wasm-ok) (lost-uart-p part "wasm32-web probe"))))
+              (ck "module outside the allowlist fails" (linked-sys-p oa (if wasm-ok 3 2)))
+              (ck "exactly denied module fails" (linked-sys-p dn (if wasm-ok 3 2)))
+              (ck "-O2 build failure fails"
+                  (and (failed-n o2f 1) (s/contains (at o2f 1) "[FAIL] T0S native -O2 probe build: ")))
+              (ck "malformed -O2 artifact fails"
+                  (and (failed-n o2t 1) (s/contains (at o2t 1) "[FAIL] T0S native -O2 probe: malformed ELF64 artifact")))
               (ck "affine and generic forbidden functions caught on native and wasm32-web"
                   (and (not (fx= (at aff 0) 0))
                        (s/contains (at aff 1) "native probe linked symbols: forbidden os.hal_spinor/flash-erase forbidden os.hal_spinor/flash-program")
+                       (s/contains (at aff 1) "native -O2 probe linked symbols: forbidden os.hal_spinor/flash-erase forbidden os.hal_spinor/flash-program")
                        (or (not wasm-ok)
                            (s/contains (at aff 1) "wasm32-web probe linked symbols: forbidden os.hal_spinor/flash-erase forbidden os.hal_spinor/flash-program")))))))))
 
