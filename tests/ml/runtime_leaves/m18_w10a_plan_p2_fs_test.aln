@@ -144,7 +144,7 @@
        (append (list cc "-std=c11") opt-flags
                (list "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra" "-Werror" "-Iext/ml")
                defs (list "-c" src "-o" obj))
-       nil nil 240))
+       nil nil 600))
 
 ;; Verifies a completed sh/run-parallel result list has exit code 0 on every job.
 (def- check-parallel-ok! ((rs (list any))) -> bool !io

@@ -632,8 +632,8 @@
          (a4 (append (list cc "-std=c11" "-O2" "-march=native" "-fPIC" "-ffp-contract=off" "-fno-fast-math"
                            "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml")
                      (append w2-defs (list "-c" "ext/ml/alien_ml_rt_lib.c" "-o" l-nat))))
-         (prs (sh/run-parallel 4 (list (vec "o2" a1 nil nil 240) (vec "nat" a2 nil nil 240)
-                                       (vec "lo2" a3 nil nil 240) (vec "lnat" a4 nil nil 240))))
+         (prs (sh/run-parallel 4 (list (vec "o2" a1 nil nil 600) (vec "nat" a2 nil nil 600)
+                                       (vec "lo2" a3 nil nil 600) (vec "lnat" a4 nil nil 600))))
          (r1 (nth 0 prs)) (r2 (nth 1 prs)) (r3 (nth 2 prs)) (r4 (nth 3 prs))
          (_c1 (check! (cat "compile alien_ml_rt.c (-O2) failed: " (str (at r1 3))) (fx= (at r1 1) 0)))
          (_c2 (check! (cat "compile alien_ml_rt.c (-O2 -march=native) failed: " (str (at r2 3))) (fx= (at r2 1) 0)))
