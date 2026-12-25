@@ -1743,42 +1743,42 @@
 ;; stripping unreachable imported module exports (`mod/fn`) only when `(module ...)` expansion ran and entry-unit or
 ;; explicit `export-c` roots exist.
 (def xa-air-shake-mod-u (mod force std-roots keep-all-std-p mod-info)
-  (let* ((mod1 (xa-trm-keep-impls mod))
-         (exps (xa-cmod-xcmexports mod1))
-         (has-exp (xa-air-shake-info-exp mod-info)))
-    (if keep-all-std-p
-      (let ((ex (xa-air-shake-extra-roots mod1 nil)))
-        (cond
-          ((and (not has-exp) (null force)) mod1)
-          ((and force (not has-exp) (not (car ex)) (not (null (xa-cmod-xcmfuns mod1))))
-           (xa-air-shake-all-std-u mod1 mod-info))
-          (t (xa-shake-mod-opts mod1 force t))))
-      (let* ((ex (xa-air-shake-extra-roots mod1 std-roots))
-             (has-expc (car ex))
-             (all-std (cdr ex))
-             (use-exps (and (not (null exps)) (or has-exp (and force has-expc)))))
-        (cond
-          ((and (not use-exps) (null force))
-           (let* ((tt (xa-cmod-typtbl mod1))
-                  (st (if (null tt) nil (cadr tt))))
-             (xa-air-shake-finish-u mod1
-               (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1) (xa-cmod-xcmlocals mod1) st nil)
-               all-std)))
-          ((not use-exps)
-           (let* ((names (xa-cmod-xcmfunord mod1))
-                  (locals (xa-cmod-xcmlocals mod1))
-                  (tt (xa-cmod-typtbl mod1))
-                  (st (if (null tt) nil (cadr tt)))
-                  (has-mod (and (pairp mod-info) (car mod-info)))
-                  (has-top (and (xa-air-shake-info-top mod-info)
-                                (xa-air-shake-has-live-top-p (xa-cmod-xcmtops mod1))))
-                  (epubs (if has-mod (xa-air-shake-entry-roots names locals st nil) nil))
-                  (strip-mod (and has-mod (or (not (null epubs)) has-top has-expc)))
-                  (pubs (if strip-mod
-                          (xa-append-fast epubs (xa-trm-impl-roots names nil))
-                          (xa-air-shake-pub-roots names locals st nil))))
-             (xa-air-shake-finish-u mod1 pubs all-std)))
-          (t (xa-air-shake-finish-u mod1 exps all-std)))))))
+  (let* ((mod1 (xa-trm-keep-impls mod)) (exps (xa-cmod-xcmexports mod1))
+         (has-exp (xa-air-shake-info-exp mod-info))
+         (cli-open (xa-obj-cli-open-p mod1 has-exp)))
+    (xa-obj-cli-add-pub-exps cli-open
+      (if keep-all-std-p
+        (let ((ex (xa-air-shake-extra-roots mod1 nil)))
+          (cond
+            ((and (not has-exp) (null force)) mod1)
+            ((and force (not has-exp) (or cli-open (not (car ex)))
+                  (not (null (xa-cmod-xcmfuns mod1))))
+             (xa-air-shake-all-std-u mod1 mod-info))
+            (t (xa-shake-mod-opts mod1 force t))))
+        (let* ((ex (xa-air-shake-extra-roots mod1 std-roots))
+               (has-expc (car ex)) (all-std (cdr ex))
+               (use-exps (and (not (null exps))
+                              (or has-exp (and force has-expc (not cli-open))))))
+          (cond
+            ((and (not use-exps) (null force))
+             (let* ((tt (xa-cmod-typtbl mod1)) (st (if (null tt) nil (cadr tt))))
+               (xa-air-shake-finish-u mod1
+                 (xa-air-collect-user-roots (xa-cmod-xcmfunord mod1)
+                   (xa-cmod-xcmlocals mod1) st nil)
+                 all-std)))
+            ((not use-exps)
+             (let* ((names (xa-cmod-xcmfunord mod1)) (locals (xa-cmod-xcmlocals mod1))
+                    (tt (xa-cmod-typtbl mod1)) (st (if (null tt) nil (cadr tt)))
+                    (has-mod (and (pairp mod-info) (car mod-info)))
+                    (has-top (and (xa-air-shake-info-top mod-info)
+                                  (xa-air-shake-has-live-top-p (xa-cmod-xcmtops mod1))))
+                    (epubs (if has-mod (xa-air-shake-entry-roots names locals st nil) nil))
+                    (strip-mod (and has-mod (or (not (null epubs)) has-top has-expc)))
+                    (pubs (if strip-mod
+                            (xa-append-fast epubs (xa-trm-impl-roots names nil))
+                            (xa-air-shake-pub-roots names locals st nil))))
+               (xa-air-shake-finish-u mod1 pubs all-std)))
+            (t (xa-air-shake-finish-u mod1 exps all-std))))))))
 
 ;; Backwards-compatible wrapper for `xa-air-shake-mod-u` when no pre-expansion module provenance is supplied.
 (def- xa-air-shake-mod (mod force std-roots keep-all-std-p)

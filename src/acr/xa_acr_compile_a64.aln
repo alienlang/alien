@@ -1235,6 +1235,7 @@
                   (htake-p (xa-obj-refs-use-htake-p u-refs bclo-flbls))
                   (eb-roots (if lib-p1 (xa-ffi-eb-rt-roots) nil))
                   (extra-roots (xa-obj-a64-darwin-main-roots apple-p lib-p1
+                                 (xa-obj-cli-call-p td1 fn-lbl-map)
                                  (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil) (xa-append-fast eb-roots (xa-append-fast u-refs (xa-obj-rt-roots-for cmod0c lib-p1 has-ffi bclo-flbls))))))
                   (rt-pr (xa-air-rt-shaken-mod-and-lbl-map-mode td1 nil extra-roots nil nil))
                   (rt-mod (car rt-pr))
@@ -1269,8 +1270,7 @@
                   (sa-p (xa-obj-sa-anchor-p lib-p1 exps cbs))
                   (main-ir0 (cond
                               (lib-p1 nil)
-                              (apple-p (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-map) td1
-                                         nursery-bytes))
+                              (apple-p (xa-obj-a64-darwin-main fn-lbl-map td1 nursery-bytes))
                               (t (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-map) nursery-bytes))))
                   (entry-ir (xa-obj-a64-use-err-h htake-p (cond (lib-p1 (xa-obj-a64-otel-fork-wrap pfx otel-p (xa-acr-lib-shutdown-gate-a64 t (xa-be-a64-emit-lib-lifecycle-wrappers pfx) nil)))
                               (sa-p (xa-obj-a64-sa-anchor-main main-ir0)) (t main-ir0))))

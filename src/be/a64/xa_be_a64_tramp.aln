@@ -159,7 +159,10 @@
                (xa-rev-prepend '((movz 0 0 0) (ret))))))
     (reverse a1)))
 ;; Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
-(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes)
+;; With `call-p`, `rt_cli_call_main` first serves `--call <fn>` like the packed ELF `_start`:
+;; nil exits 0, and 0 means argv has no `--call`, so the entry function runs as a C main.
+;; Before anything reads argv, x0 = argc stops at the first null entry (0 for a null argv).
+(def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes call-p)
   (let* ((_chk (if (and (not (null tgt-desc)) (xa-tgt-darwin-p tgt-desc)) t
                  (error "xa-be-a64-emit-darwin-main requires aarch64-apple-darwin target")))
          (saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -193,7 +196,14 @@
                (xa-be-a64-emit-store-off-onto 'x 22 28 504 17)))
          ;; Initialize main TC nursery/args, build hard-terminated counted frame, run xa_init_program & freeze consts
          (a5 (->> a4
-               (xa-rev-prepend '((adr-lbl 16 "rt_cli_envp") (str-x 23 16 0) (mov-rr 0 19) (mov-rr 1 20)))
+               (xa-rev-prepend '((adr-lbl 16 "rt_cli_envp") (str-x 23 16 0)))
+               (xa-rev-prepend
+                 (if call-p
+                   '((sbfm 19 19 0 31) (movz 0 0 0) (cbz 20 ".Ldarwin_main_argc")
+                     (lbl ".Ldarwin_main_argv") (cmp-r 0 19) (bcond "ge" ".Ldarwin_main_argc")
+                     (ldr-rx 16 20 0 1) (cbz 16 ".Ldarwin_main_argc") (add-i 0 0 1)
+                     (b ".Ldarwin_main_argv") (lbl ".Ldarwin_main_argc") (mov-rr 1 20))
+                   '((mov-rr 0 19) (mov-rr 1 20))))
                (xa-be-a64-emit-imm64-onto 2 nursery-bytes)
                (cons '(bl "rt_init_main_tc"))
                (xa-be-a64-emit-load-off-onto 'x 27 28 70016 17)
@@ -203,10 +213,16 @@
                (xa-be-a64-emit-add-off-onto 29 31 16 17)
                (xa-rev-prepend '((str-x 31 29 0) (stur-x 31 29 -8)))
                ;; Ignore SIGPIPE like the Linux _start (sys-exec stdin writes to an exited child return EPIPE)
-               (xa-rev-prepend '((bl "rt_sigaction_ign_pipe") (bl "xa_init_program") (bl "rt_freeze_const_globals")))))
-         (a5b (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
-                (xa-cl2 'bl entry-fn-lbl a5)
-                (cons '(movz 0 0 0) a5)))
+               (cons '(bl "rt_sigaction_ign_pipe"))
+               (xa-rev-prepend (if call-p '((bl "rt_cli_init_user_args")) nil))
+               (xa-rev-prepend '((bl "xa_init_program") (bl "rt_freeze_const_globals")))))
+         (a5a (if call-p
+                (xa-rev-prepend '((bl "rt_cli_call_main") (cbnz 0 ".Ldarwin_main_ret")) a5)
+                a5))
+         (a5b0 (if (and (stringp entry-fn-lbl) (fx> (len entry-fn-lbl) 0))
+                 (xa-cl2 'bl entry-fn-lbl a5a)
+                 (cons '(movz 0 0 0) a5a)))
+         (a5b (if call-p (cons '(lbl ".Ldarwin_main_ret") a5b0) a5b0))
          (a5c (->> a5b
                ;; Unbox fixnum exit code if tag==0, else 0
                (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
@@ -222,7 +238,7 @@
     (reverse a6)))
 ;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
 (def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)
-  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304))
+  (xa-be-a64-emit-darwin-main-sized entry-fn-lbl tgt-desc 4194304 nil))
 ;; Emit C-ABI main(argc, argv) wrapper for aarch64-linux --out-obj standalone (non---lib) executables.
 (def xa-be-a64-emit-linux-c-main (entry-fn-lbl nursery-bytes)
   (let* ((saved-regs (xa-append-fast (list (cons 29 32) (cons 30 40))
@@ -254,13 +270,9 @@
                (cons '(movz 0 0 0) a1)))
          (a3 (->> a2
                (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
-               (xa-cl2 'b done-lbl)
-               (xa-cl2 'lbl fail-lbl)
-               (cons '(movz 0 1 0))
-               (xa-cl2 'lbl done-lbl)
-               (xa-be-a64-tramp-load-regs 'x saved-regs)
-               (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
-               (cons '(ret)))))
+               (xa-cl2 'b done-lbl) (xa-cl2 'lbl fail-lbl) (cons '(movz 0 1 0))
+               (xa-cl2 'lbl done-lbl) (xa-be-a64-tramp-load-regs 'x saved-regs)
+               (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17) (cons '(ret)))))
     (reverse a3)))
 ;;; ----------------------------------------------------------------------------
 ;;; Media Checksum HW Leaves: PMULL IEEE CRC-32 + NEON Adler-32 (`a64-media-hw`)
@@ -271,11 +283,8 @@
   (let* ((nfuncs (xa-list-len funcs)) (cmod (if (< nfuncs 32) cmod0 (xa-cmod-prereg-quote-dm data-map cmod0))))
     (if (< nfuncs 32)
       (xa-be-a64-compile-mod-loop-opts funcs fn-lbl-map data-map cmod fast-ra-p check-p nil)
-      (let* ((nworkers 8)
-             (q (/ nfuncs nworkers))
-             (r (mod nfuncs nworkers))
-             (id0 (xa-cmod-xcmid cmod))
-             (id-step 10000000)
+      (let* ((nworkers 8) (q (/ nfuncs nworkers)) (r (mod nfuncs nworkers))
+             (id0 (xa-cmod-xcmid cmod)) (id-step 10000000)
              (tasks (xa-be-a64-par-split-tasks funcs 0 nworkers q r id0 id-step cmod fn-lbl-map data-map fast-ra-p check-p nil))
              (res-vec (pmap-vec xa-be-a64-par-compile-chunk tasks))
              (new-id (+ id0 (* (+ nworkers 1) id-step))))
@@ -294,8 +303,7 @@
     (let ((res (xa-be-a64-compile-fn-with-tgt-sv-nhr (car funcs) fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)))
       (if (xa-air-err-p res)
         res
-        (let* ((payload (cdr res))
-               (cmod1a (nth 1 payload))
+        (let* ((payload (cdr res)) (cmod1a (nth 1 payload))
                (on-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 5 (nth 2 payload)) nil))
                (cmod1 (if (null on-ev) cmod1a (xa-on-cmod-add-ev cmod1a on-ev)))
                (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 payload) cmod1 cmod))
@@ -313,8 +321,7 @@
            (res (xa-be-a64-compile-fn-with-tgt-sv-nhr fn fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr)))
       (if (xa-air-err-p res)
         res
-        (let* ((pl (cdr res))
-               (cmod1 (nth 1 pl))
+        (let* ((pl (cdr res)) (cmod1 (nth 1 pl))
                (fn-ir (xa-be-a64-qs-guard-fn-ir (nth 0 pl) cmod1 cmod))
                (isr1 (if (xa-air-v-has-attr-p (xa-air-fn-attrs fn) "isr")
                        (put isr-m (xa-be-a64-fn-lbl (xa-air-fn-name fn) fn-lbl-map) t)
@@ -323,14 +330,9 @@
             (cons fn-ir irs-acc) isr1))))))
 ;; Worker entry point compiling and stream-assembling a chunk of functions into a packed code chunk.
 (def- xa-be-a64-par-compile-packed-chunk (task)
-  (let* ((base-id (nth 0 task))
-         (chunk-funcs (nth 1 task))
-         (cmod (nth 2 task))
-         (fn-lbl-map (nth 3 task))
-         (data-map (nth 4 task))
-         (fast-ra-p (nth 5 task))
-         (check-p (nth 6 task))
-         (sv-m (if (fx> (xa-list-len task) 7) (nth 7 task) nil))
+  (let* ((base-id (nth 0 task)) (chunk-funcs (nth 1 task)) (cmod (nth 2 task))
+         (fn-lbl-map (nth 3 task)) (data-map (nth 4 task)) (fast-ra-p (nth 5 task))
+         (check-p (nth 6 task)) (sv-m (if (fx> (xa-list-len task) 7) (nth 7 task) nil))
          (nhr (if (fx> (xa-list-len task) 8) (nth 8 task) nil))
          (m0 (xa-be-a64-cmod-chunk-init cmod base-id)))
     (if (and (xa-cmod-opt-size-p m0) (null (xa-cmod-xcmdbg m0)) (pairp chunk-funcs))
@@ -338,8 +340,7 @@
                  (xa-air-ra-target-a64) sv-m nhr nil (map))))
         (if (xa-air-err-p r)
           r
-          (let* ((pl (cdr r))
-                 (pfx (cat "__xa_a64_epi_w" (cat (str base-id) "_")))
+          (let* ((pl (cdr r)) (pfx (cat "__xa_a64_epi_w" (cat (str base-id) "_")))
                  (ep (xa-be-a64-outline-epilogues-pair (nth 0 pl) nil (nth 2 pl) pfx))
                  (sst1 (xa-be-a64-stream-irs-loop (nth 0 ep) (xa-be-a64-stream-new 0 nil)))
                  (sst2 (if (null (nth 2 ep)) sst1 (xa-be-a64-stream-add-fn-ir (nth 2 ep) 0 sst1))))
@@ -353,30 +354,21 @@
     (let ((cr (at res-vec idx)))
       (if (xa-air-err-p cr)
         cr
-        (let* ((pl (cdr cr))
-               (ch (nth 0 pl))
-               (cm (nth 1 pl))
-               (csymord (xa-cmod-xcmsymord cm))
-               (cstrord (xa-cmod-xcmstrord cm))
-               (cbigord (xa-cmod-xcmbigord cm))
-               (cquos (xa-cmod-xcmquos cm))
+        (let* ((pl (cdr cr)) (ch (nth 0 pl)) (cm (nth 1 pl))
+               (csymord (xa-cmod-xcmsymord cm)) (cstrord (xa-cmod-xcmstrord cm))
+               (cbigord (xa-cmod-xcmbigord cm)) (cquos (xa-cmod-xcmquos cm))
                (cdata (xa-cmod-xcmdata cm)))
           (xa-be-a64-par-merge-packed-res res-vec (fx+ idx 1) nchunks (xa-on-cmod-merge (xa-dws-merge-dbg-cm cmod cm) cm) new-id
             (cons ch chunks-rev)
-            (xa-be-a64-par-merge-intern csymord syms)
-            (xa-append-fast csymord symord)
-            (xa-be-a64-par-merge-intern cstrord strs)
-            (xa-append-fast cstrord strord)
-            (xa-be-a64-par-merge-intern cbigord bigs)
-            (xa-append-fast cbigord bigord)
-            (xa-append-fast cquos quos)
-            (xa-append-fast cdata data)))))))
+            (xa-be-a64-par-merge-intern csymord syms) (xa-append-fast csymord symord)
+            (xa-be-a64-par-merge-intern cstrord strs) (xa-append-fast cstrord strord)
+            (xa-be-a64-par-merge-intern cbigord bigs) (xa-append-fast cbigord bigord)
+            (xa-append-fast cquos quos) (xa-append-fast cdata data)))))))
 ;; Pure passive pre-qs-guard TV capture loop for AArch64 (`ev-p = nil`, bit-identical chunks to packed loop).
 (def- xa-be-a64-compile-fns-tv-loop (funcs fn-lbl-map data-map cmod target sst sv-m nhr tv-acc)
   (if (null funcs)
     (xa-air-ok (list (xa-be-a64-stream-finish-chunk sst) cmod (reverse tv-acc)))
-    (let* ((afn (car funcs))
-           (old-data (xa-cmod-xcmdata cmod))
+    (let* ((afn (car funcs)) (old-data (xa-cmod-xcmdata cmod))
            (res (xa-be-a64-compile-fn-with-tgt-sv-nhr afn fn-lbl-map data-map cmod nil t target sv-m nhr)))
       (if (xa-air-err-p res) res
         (let* ((pl (cdr res)) (ir0 (nth 0 pl)) (cmod1 (nth 1 pl)) (meta (nth 2 pl))
@@ -447,11 +439,8 @@
                  (xa-be-a64-compile-fns-packed-loop-nhr funcs fn-lbl-map data-map cmod fast-ra-p check-p
                    (xa-air-ra-target-a64) (xa-be-a64-stream-new 0 nil) sv-m nhr))))
         (if (xa-air-err-p r) r (xa-air-ok2 (list (nth 0 (cdr r))) (nth 1 (cdr r)))))
-      (let* ((nworkers 8)
-             (q (/ nfuncs nworkers))
-             (r (mod nfuncs nworkers))
-             (id0 (xa-cmod-xcmid cmod))
-             (id-step 10000000)
+      (let* ((nworkers 8) (q (/ nfuncs nworkers)) (r (mod nfuncs nworkers))
+             (id0 (xa-cmod-xcmid cmod)) (id-step 10000000)
              (tasks (xa-be-a64-par-tasks-add-nhr
                       (xa-be-a64-par-split-tasks-sv funcs 0 nworkers q r id0 id-step (xa-on-cmod-worker-clear cmod) fn-lbl-map data-map fast-ra-p check-p sv-m nil)
                       0 nworkers nhr))
@@ -1424,7 +1413,7 @@
          (uses-jit-p (nth 4 mpl))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))
          (main-ir0 (if apple-p
-                     (xa-be-a64-emit-darwin-main-sized (xa-obj-pick-entry-lbl fn-lbl-mapp) td nursery-bytes)
+                     (xa-obj-a64-darwin-main fn-lbl-mapp td nursery-bytes)
                      (xa-be-a64-emit-linux-c-main (xa-obj-pick-entry-lbl fn-lbl-mapp) nursery-bytes)))
          (htake-p (or uses-jit-p (xa-obj-refs-use-htake-p u-refs0 bclo-flbls)))
          (entry-ir (xa-obj-a64-use-err-h htake-p main-ir0))
@@ -1434,6 +1423,7 @@
          (extra-roots (xa-append-fast (if htake-p '("rt_ffi_set_last_err_val_h") nil)
                         (xa-obj-a64-jit-roots-otel uses-jit-p otel-p
                           (xa-obj-a64-darwin-main-roots apple-p nil
+                            (xa-obj-cli-call-p td fn-lbl-mapp)
                             (xa-obj-rt-roots-for-opts cmod2 nil nil (not uses-jit-p) nil ir-refs bclo-flbls)))))
          (obj-alts (if uses-jit-p nil (xa-air-rt-compact-obj-alts-ext-btbl u-refs0 extra-roots nil nil nil nil cmod2 nil)))
          (link-mode (if uses-jit-p nil (cons 'compact obj-alts)))
@@ -2046,9 +2036,7 @@
         (let* ((h0 (car f)) (hd (if (stringp h0) h0 (str h0))))
           (cond
             ((equal hd "tag")
-             (if (equal (str (car tl)) "5")
-               (xa-be-a64-pp-m32-facts-state (cdr fs) 1)
-               2))
+             (if (equal (str (car tl)) "5") (xa-be-a64-pp-m32-facts-state (cdr fs) 1) 2))
             ((equal hd "kind")
              (let ((ki (xa-air-kind-info (str (car tl)))))
                (if (and (pairp ki) (equal (nth 1 ki) 5))
@@ -2064,9 +2052,7 @@
     (let* ((fr (car trail))
            (v (car fr))
            (loc (cdr fr))
-           (st (cond ((or (fx= cur 2) (fx= loc 2)) 2)
-                     ((or (fx= cur 1) (fx= loc 1)) 1)
-                     (t 0))))
+           (st (cond ((or (fx= cur 2) (fx= loc 2)) 2) ((or (fx= cur 1) (fx= loc 1)) 1) (t 0))))
       (xa-be-a64-pp-m32-fill (cdr trail) st (put vc v st)))))
 
 ;; Memoized tail-recursive walk of `v`'s `h.refine` parent chain into `vc` (`vname -> 0|1|2`) in strict O(N).
@@ -2100,8 +2086,7 @@
 
 ;; Record `"i32"` load base `bname` into `(req-m . bases-ks)` without sorting; `1` = SSA tag-5 required, `0` = covered by `loc-hdr-m`.
 (def- xa-be-a64-pp-m32-rec-base (bname req-m bases-ks loc-hdr-m)
-  (let ((cov-p (has loc-hdr-m bname))
-        (prev (get req-m bname)))
+  (let ((cov-p (has loc-hdr-m bname)) (prev (get req-m bname)))
     (cond
       ((null prev) (cons (put req-m bname (if cov-p 0 1)) (cons bname bases-ks)))
       ((and (fx= prev 0) (not cov-p)) (cons (put req-m bname 1) bases-ks))
@@ -2165,8 +2150,7 @@
 (def- xa-be-a64-pp-m32-scan-blks (blks (b i64) (nb i64) vt has-hnd req-m bases-ks entry-hdr-m)
   (if (fx>= b nb)
     (cons req-m bases-ks)
-    (let* ((blk (xa-air-v-blk-at blks b))
-           (iv (xa-air-blk-insts blk)))
+    (let* ((blk (xa-air-v-blk-at blks b)) (iv (xa-air-blk-insts blk)))
       (if (xa-be-a64-pp-m32-params-bad-p (xa-air-blk-params blk))
         nil
         (let ((r (xa-be-a64-pp-m32-scan-insts iv 0 (vec-len iv) vt req-m bases-ks
@@ -2182,9 +2166,7 @@
     t
     (let* ((b (car bases-ks))
            (r (xa-be-a64-pp-m32-var-tag5-p b vt blks (fx= (get req-m b) 1) vc)))
-      (if (car r)
-        (xa-be-a64-pp-m32-all-tag5-p (cdr bases-ks) req-m vt blks (cdr r))
-        nil))))
+      (if (car r) (xa-be-a64-pp-m32-all-tag5-p (cdr bases-ks) req-m vt blks (cdr r)) nil))))
 
 ;; Positively prove every `"i32"` `l.load` in `air-fn` uses an immediate offset on a tag-5 heap base in strict O(N) time.
 (def- xa-be-a64-pp-m32-blks-tag5-ok-p (air-fn) -> bool
@@ -2401,14 +2383,9 @@
 (def- xa-fsc-a64-cs-mat-hfa (base k fi0 boff j fsave acc)
   (if (fx>= j k)
     acc
-    (let* ((lty (if (eq base 'f32) 's 'd))
-           (step (if (eq base 'f32) 4 8)))
+    (let* ((lty (if (eq base 'f32) 's 'd)) (step (if (eq base 'f32) 4 8)))
       (->> acc
-        (xa-be-a64-emit-load-off-onto lty
-          16
-          31
-          (fx+ fsave (fx* (fx+ fi0 j) 8))
-          17)
+        (xa-be-a64-emit-load-off-onto lty 16 31 (fx+ fsave (fx* (fx+ fi0 j) 8)) 17)
         (xa-be-a64-emit-store-off-onto lty 16 31 (fx+ boff (fx* j step)) 17)
         (xa-fsc-a64-cs-mat-hfa base k fi0 boff (fx+ j 1) fsave)))))
 
@@ -2512,19 +2489,13 @@
     (let ((ty (cdr (car ps))))
       (cond
         ((xa-ffi-c-struct-ty-p ty)
-         (let ((sz (nth 3 ty))
-               (al (nth 4 ty))
-               (hfa (xa-ffi-a64-hfa-loop (nth 2 ty) nil 0)))
+         (let ((sz (nth 3 ty)) (al (nth 4 ty)) (hfa (xa-ffi-a64-hfa-loop (nth 2 ty) nil 0)))
            (cond
              ((not (null hfa))
-              (let ((k (cdr hfa))
-                    (b (car hfa)))
+              (let ((k (cdr hfa)) (b (car hfa)))
                 (if (fx<= (fx+ fi k) 8)
                   (xa-ffi-a64-cls-ps (cdr ps) gi (fx+ fi k) soff apple-p (cons (list 'cs-hfa b k fi sz) acc))
-                  (let* ((sal
-                           (if (and apple-p (eq b 'f32))
-                             4
-                             8))
+                  (let* ((sal (if (and apple-p (eq b 'f32)) 4 8))
                          (o (xa-ffi-cs-align-pub soff sal))
                          (adv (if apple-p sz (xa-ffi-cs-align-pub sz 8))))
                     (xa-ffi-a64-cls-ps (cdr ps) gi 8 (fx+ o adv) apple-p (cons (list 'cs-stk sz o) acc))))))
@@ -2532,8 +2503,7 @@
               (let ((neb (if (fx<= sz 8) 1 2)))
                 (if (fx<= (fx+ gi neb) 8)
                   (xa-ffi-a64-cls-ps (cdr ps) (fx+ gi neb) fi soff apple-p (cons (list 'cs-gprs sz gi neb) acc))
-                  (let ((o (xa-ffi-cs-align-pub soff 8))
-                        (adv (xa-ffi-cs-align-pub sz 8)))
+                  (let ((o (xa-ffi-cs-align-pub soff 8)) (adv (xa-ffi-cs-align-pub sz 8)))
                     (xa-ffi-a64-cls-ps (cdr ps) 8 fi (fx+ o adv) apple-p (cons (list 'cs-stk sz o) acc))))))
              (t
               (if (fx< gi 8)

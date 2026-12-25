@@ -771,6 +771,100 @@
 (def- xa-air-rt-w1s-cli-routines ()
   (xa-air-rt-w1n-expand-list (xa-air-rt-w1s-cli-raw) nil (xa-air-rt-w1n-stmpl) nil))
 
+;; Form of rt_cli_call_main that runs `body` when the flag `a` equals the C string at `fl`.
+(def- xa-air-rt-w1s-cli-on (fl body)
+  `(if (!= (call "rt_cli_repl_cstr_eq" a (sym-addr ,fl)) 0) ,body))
+
+;; Form of rt_cli_call_main that pushes the value `x` on `args` when the flag `a` equals `fl`.
+(def- xa-air-rt-w1s-cli-push (fl x)
+  (xa-air-rt-w1s-cli-on fl `(set! args (call "rt_b_cons" ,x args))))
+
+;; Object-build twin of the packed ELF `_start` dispatcher, linked only into `--cli-dispatch`
+;; executables. When argv has a `--call` before `--`, run that export, write its result as
+;; `_start` does and return nil; otherwise return 0. Shares the `_start` flag names, argument
+;; parsers and result writer; bench, GC-stats, profile, REPL and JIT flags have no effect.
+;; The value of a flag never acts as the ending `--`, but a `--call` there still has argv
+;; validated, so a bad flag value exits 2 as in `_start` instead of running C `main`.
+(def xa-air-rt-w1s-cli-call-routines ()
+  `(
+    ;; 1 when `a` is a flag that takes a value: rt_cli_is_val_flag plus the numeric flags,
+    ;; which rt_cli_validate_flags checks one by one.
+    (routine "rt_cli_call_val_flag_p" ((a i64)) -> (i64) (attrs noguard)
+      (if (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_intarg")) 0) (ret 1))
+      (if (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_gcsz")) 0) (ret 1))
+      (if (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_gcth")) 0) (ret 1))
+      (if (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_s")) 0) (ret 1))
+      (if (!= (call "rt_cli_cstr_eq_str" a (data "rt_d_w1s_fl_bench")) 0) (ret 1))
+      (tailcall "rt_cli_is_val_flag" a))
+    ;; Set rt_user_cli_list, the GC root behind `cli-args`, to the arguments after the first
+    ;; `--`. Like `_start`, take any `--` for it, even one that is the value of a flag.
+    (routine "rt_cli_init_user_args" () -> ()
+      (let* ((argc i64 (load i64 (i64->ptr (sym-addr "rt_cli_argc")) 0)) (i i64 1)
+             (argv i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0)) (args val (nil)))
+        (while (< i argc)
+          (let ((a i64 (loadx i64 (i64->ptr argv) i 8 0)))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_dashdash" '(break)))
+          (set! i (+ i 1)))
+        (set! argc (- argc 1))
+        (while (> argc i)
+          (let ((v i64 (loadx i64 (i64->ptr argv) argc 8 0)))
+            (set! args (call "rt_b_cons" (call "rt_w1s_str_from_cstr" v) args)))
+          (set! argc (- argc 1)))
+        (store val (i64->ptr (sym-addr "rt_user_cli_list")) 0 args)))
+    (routine "rt_cli_call_main" () -> (val)
+      (let* ((argc i64 (load i64 (i64->ptr (sym-addr "rt_cli_argc")) 0))
+             (argv i64 (load i64 (i64->ptr (sym-addr "rt_cli_argv")) 0))
+             (i i64 1) (value-p i64 0) (seen i64 0) (name i64 0) (raw i64 0) (out i64 0)
+             (oelf i64 0) (ohex i64 0) (args val (nil)))
+        (while (< i argc)
+          (let* ((a i64 (loadx i64 (i64->ptr argv) i 8 0))
+                 (call-p i64 (call "rt_cli_repl_cstr_eq" a (sym-addr "a64_fl_call"))))
+            (set! seen (or seen call-p))
+            (if (!= value-p 0)
+              (set! value-p 0)
+              (progn
+                (if (!= call-p 0) (progn (set! name a) (break)))
+                ,(xa-air-rt-w1s-cli-on "a64_fl_dashdash" '(break))
+                (set! value-p (call "rt_cli_call_val_flag_p" a))))
+            (set! i (+ i 1))))
+        ;; Validate the whole argv once, however many entries are `--call`.
+        (if (!= seen 0) (call-void "rt_cli_validate_flags"))
+        (if (== name 0) (ret (i64->val 0)))
+        (set! i 1)
+        (while (< i argc)
+          (let* ((a i64 (loadx i64 (i64->ptr argv) i 8 0)) (v i64 0))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_dashdash" '(break))
+            ;; Validation proved that a flag which takes a value has one, so i+1 < argc.
+            (if (!= (call "rt_cli_call_val_flag_p" a) 0)
+              (progn (set! i (+ i 1)) (set! v (loadx i64 (i64->ptr argv) i 8 0))))
+            (set! i (+ i 1))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_call" '(set! name v))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_raw" '(set! raw (if (== raw 2) 2 1)))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_fmtprog" '(set! raw 2))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_out" '(set! out v))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_outelf" '(set! oelf v))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_outelfhex" '(set! ohex v))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_arg" '(call "rt_w1s_str_from_cstr" v))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_intarg"
+               '(call "rt_b_string_to_number" (call "rt_w1s_str_from_cstr" v)))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_filearg" '(call "rt_cli_file_arg" v))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_filearg2" '(call "rt_cli_file_arg" v))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_alnfilearg" '(call "rt_cli_aln_file_arg" v))
+            ,(xa-air-rt-w1s-cli-push "a64_fl_alnmanifest" '(call "rt_cli_aln_manifest" v))
+            ,(xa-air-rt-w1s-cli-on "a64_fl_args"
+               '(let* ((fs val (call "rt_b_parse_lisp" (call "rt_w1s_str_from_cstr" v)))
+                       (xs val (call "rt_cli_args_list" fs)))
+                  (while (== (and (val->i64 xs) 7) 1)
+                    (set! args (call "rt_b_cons" (call "rt_b_car" xs) args))
+                    (set! xs (call "rt_b_cdr" xs)))))))
+        (let ((clo val (call "rt_find_export" (sym-addr "xa_exports_table") name)))
+          (if (== (val->i64 clo) 0)
+            (progn (call-void "rt_prof_write_cstr_raw" 2 (sym-addr "a64_msg_bad_call"))
+              (sys-void exit_group 1) (ret (i64->val 0))))
+          (let ((res val (call "rt_apply_list" clo (call "rt_b_reverse" args))))
+            (call-void "rt_cli_emit_result" res raw out oelf ohex)
+            (ret (nil))))))))
+
 ;; Expose the OS CSPRNG to scripts without relying on a device path or a subprocess.
 (def- xa-air-rt-w1s-entropy-routines ()
   '(
@@ -778,16 +872,13 @@
     (routine "rt_b_sys_random_bytes" ((nv val)) -> (val)
       (call-void "rt_w1s_chk_cap" 2)
       (let ((n i64 (call "rt_val_to_raw_i64" nv)))
-        (if (u> n 256)
-          (progn (call-void "rt_prim_oob") (ret (nil))))
+        (if (u> n 256) (progn (call-void "rt_prim_oob") (ret (nil))))
         (if (== n 0) (ret (data "rt_d_empty")))
-        (let ((buf i64 (ptr->i64 (alloca 256)))
-              (off i64 0))
+        (let ((buf i64 (ptr->i64 (alloca 256))) (off i64 0))
           (while (< off n)
             (let ((got i64 (sys getrandom (+ buf off) (- n off) 0)))
               (if (== got -4) (continue))
-              (if (<= got 0)
-                (progn (call-void "rt_w1s_io_err") (ret (nil))))
+              (if (<= got 0) (progn (call-void "rt_w1s_io_err") (ret (nil))))
               (set! off (+ off got))))
           (ret (call "rt_w1s_str_from_buf" buf n)))))))
 
