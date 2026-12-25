@@ -36,13 +36,12 @@
   ;; Validates RFC 3629 UTF-8 over pre-bounds-checked s[i..end) using 16B->8B u64 SWAR ASCII skips and zero-reload hit extraction.
   (def- mp-utf8-loop ((s str) (i i64) (end i64)) -> bool
     (cond
-      ((and (fx<= (fx+ i 16) end)
-            (u64= (u64-and (u64-or (bytes-u64-at s i) (bytes-u64-at s (fx+ i 8))) (u64-hi80)) 0))
-       (mp-utf8-loop s (fx+ i 16) end))
       ((fx<= (fx+ i 8) end)
        (let* ((w (bytes-u64-at s i)) (hi (u64-and w (u64-hi80))))
          (if (u64= hi 0)
-           (mp-utf8-loop s (fx+ i 8) end)
+           (if (and (fx<= (fx+ i 16) end) (u64= (u64-and (bytes-u64-at s (fx+ i 8)) (u64-hi80)) 0))
+             (mp-utf8-loop s (fx+ i 16) end)
+             (mp-utf8-loop s (fx+ i 8) end))
            (let* ((tz (i64-ctz hi)) (sh (fxand tz -8)) (skip (fxshr tz 3)) (j (fx+ i skip))
                   (b (let ((u (u64-and (u64-shr w sh) 255))) (if (fixnump u) u 0))))
              (cond
@@ -245,12 +244,10 @@
           ((fx= p -4) "msgpack: max-bytes exceeded") ((fx= p -5) "msgpack: invalid UTF-8")
           ((fx= p -6) "msgpack: invalid Timestamp extension") ((fx= p -7) "msgpack: duplicate map key")
           ((fx= p -8) "msgpack: reserved format byte 0xc1") (t "msgpack: truncated input")))
-
   ;; Maps a tape root tag nibble (0..13) to its public MessagePack kind symbol.
   (def tape-root-kind ((tag i64)) -> sym
     (case tag
       (0 'null) (1 'false) (2 'true) ((3 4 5) 'int) ((6 7) 'float) (8 'str) (9 'bin) (10 'array) (11 'map) (12 'ext) (13 'timestamp) (else 'invalid)))
-
   ;; O(1) root kind and immediate structural sanity check on an MTape (rejects forged truncated roots, bad depth, and negative offsets).
   (def mp-tape-root-kind ((src str) (tv i64-vec) (tlen i64) (sz i64) (kc i64) (dc i64)) -> sym
     (if (or (fx<= tlen 0) (fx> tlen (i64-vec-len tv)) (fx<= sz 0) (fx> sz 67108865) (fx<= kc 0) (fx> kc 200001) (fx< dc 0) (fx> dc 129))
@@ -475,7 +472,7 @@
                (mp-tape-emit sb stk3 src tv it lrem (fxshl acnt 3) -1
                              (fxor sdk-base (fxor (fxshl 17 20) (fxshl 3 30)))))))))))
 
-  ;; Whole-map wire-run coalescing entry for fixmap(1..15) in mp-emit-fast (chains up to 4 contiguous L1D-hot canonical maps).
+  ;; Whole-map wire-run coalescing entry for fixmap(1..15) in mp-emit-fast (chains up to 8 contiguous L1D-hot canonical maps).
   (defmacro mp-emit-map-coalesce! (sb src tv i tlen lrem kc rfd mv)
     `(let* ((__i1 (fx+ ,i 1)) (__m2 (fxshl ,mv 1)) (__slen (string-length ,src))
             (__w1 (if (and (fx<= (fx+ __i1 __m2) ,tlen) (fx>= ,kc (fx+ 1 __m2))) (i64-vec-ref ,tv __i1) 0))
@@ -483,15 +480,18 @@
        (if (and (fx>= __st 0) (fx< __st __slen) (fx= (byte ,src __st) (fx+ 128 ,mv)))
          (let* ((__a3 (if (and (fx<= (fx+ __i1 (fx+ __m2 4)) ,tlen) (fx>= ,kc (fx+ 1 (fx+ __m2 3)))) 128 0))
                 (__rarr (fxand ,rfd 262143))
-                (__ch0 (if (and (fx<= ,mv 12) (fx> __rarr 1) (fx<= (fx+ __i1 140) ,tlen) (fx>= ,kc 140))
-                         (let ((__rm (fx- __rarr 1))) (if (fx> __rm 3) 3 __rm))
+                (__b1 (fxshr (fx- ,tlen __i1) 5)) (__b2 (fxshr (fx- ,kc 1) 5))
+                (__bmin (if (fx< __b1 __b2) __b1 __b2))
+                (__ch0 (if (and (fx<= ,mv 12) (fx> __rarr 1) (fx> __bmin 1))
+                         (let* ((__rm (fx- __rarr 1)) (__c1 (if (fx< __rm (fx- __bmin 1)) __rm (fx- __bmin 1))))
+                           (if (fx> __c1 7) 7 __c1))
                          0)))
            (bind ((__ni i64) (__ne i64) (__nlr i64) (__nmp i64))
              (mp-map-run-end ,src ,tv __i1 (fx+ __st 1) (fx- ,lrem 1)
                (fxor ,mv (fxor __a3 (if (fx= (fxand ,rfd 67108864) 0) 0 64))) 0 __ch0)
              (if (fx> __ni __i1)
                (let* ((__nm (fxand __nmp 63)) (__np1 (fxand (fxshr __nmp 8) 131071))
-                      (__xmc (fxand (fxshr __nmp 26) 7)) (__a3c (fxshr __nmp 29))
+                      (__xmc (fxand (fxshr __nmp 26) 31)) (__a3c (fxshr __nmp 31))
                       (__nms (fxor (fxshl __nm 5) (fxshl __np1 10))))
                  (mp-emit-fast (strbuf-push-slice! ,sb ,src __st __ne) ,src ,tv __ni ,tlen __nlr
                    (fx- ,kc (fx+ 1 (fx- (fx- __ni __i1) __a3c))) __nms (fx- (fx- ,rfd 1) __xmc)))
@@ -509,39 +509,39 @@
                                          (u64-or (bytes-u64-at ,s (fx+ ,o2 16)) (bytes-u64-at ,s (fx- ,e2 24))))
                                  (u64-or (bytes-u64-at ,s (fx- ,e2 16)) (bytes-u64-at ,s (fx- ,e2 8)))) (u64-hi80)) 0))))
 
-  ;; 100%-validating multi-map L1D-hot wire-run coalescer (chains up to 4 contiguous canonical fixmap(<=12) maps).
-  ;; mcnt-u = mcnt(0..5) | utf8(6) | arr3_ok(7); ch = mleft(0..2) | xmc(3..5) | a3cnt(6..10).
-  ;; Returns (values ni nend nlrem (nmu | (nprev1 << 8) | (xmc << 26) | (a3cnt << 29))).
+  ;; 100%-validating multi-map L1D-hot wire-run coalescer (chains up to 8 contiguous canonical fixmap(<=12) maps).
+  ;; mcnt-u = mcnt(0..5) | utf8(6) | arr3_ok(7); ch = mleft(0..4) | xmc(5..9) | a3cnt(10..15).
+  ;; Returns (values ni nend nlrem (nmu | (nprev1 << 8) | (xmc << 26) | (a3cnt << 31))).
   (def- mp-map-run-end ((src str) (tv i64-vec) (i i64) (end i64) (lrem i64) (mcnt-u i64) (prev1 i64) (ch i64))
       -> (values i64 i64 i64 i64)
     (let ((slen (string-length src)))
       (cond
         ((fx<= (fxand mcnt-u 63) 0)
-         (if (and (fx> (fxand ch 7) 0) (fx>= lrem 9) (fx<= (fx+ end 8) slen))
+         (if (and (fx> (fxand ch 31) 0) (fx>= lrem 9) (fx<= (fx+ end 8) slen))
            (let ((mw (i64-vec-ref tv i)))
              (if (fx= (fxand mw 15) 11)
                (let ((mv (fxshr mw 4)))
                  (if (and (fx> mv 0) (fx<= mv 12) (fx= (byte src end) (fx+ 128 mv)))
-                   (mp-map-run-end src tv (fx+ i 1) (fx+ end 1) (fx- lrem 1) (fxor mv (fxor 128 (fxand mcnt-u 64))) 0 (fx+ (fx- ch 1) 8))
-                   (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
-               (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
-           (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
+                   (mp-map-run-end src tv (fx+ i 1) (fx+ end 1) (fx- lrem 1) (fxor mv (fxor 128 (fxand mcnt-u 64))) 0 (fx+ (fx- ch 1) 32))
+                   (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
+               (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
+           (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
         ((or (fx< lrem 4) (fx> (fx+ end 8) slen))
-         (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26)))))
+         (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))
         (t
          (let* ((bw (u64-bswap (bytes-u64-at src end)))
                 (hi (let ((u (u64-shr bw 32))) (if (fixnump u) u 0))))
            (if (not (fx= (fxshr hi 24) 162))
-             (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))
+             (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
              (let* ((w (i64-vec-ref tv i)) (w2 (i64-vec-ref tv (fx+ i 1))))
                (if (or (not (fx= (fxand w 4294967295) 40)) (not (fx= (fxshr w 32) (fx+ end 1))))
-                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))
+                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
                  (let* ((cur (fxand (fxshr hi 8) 65535)) (p1 (fx+ cur 1))
                         (utf8 (not (fx= (fxand mcnt-u 64) 0))))
                    (if (or (and utf8 (not (fx= (fxand cur 32896) 0))
                                 (let ((b0 (fxshr cur 8))) (not (and (fx>= b0 194) (fx<= b0 223) (fx= (fxand cur 192) 128)))))
                            (fx<= p1 prev1))
-                     (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))
+                     (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))
                      (let ((k2 (fxand w2 15)) (vb (fxand hi 255))
                            (lo (let ((u (u64-and bw 4294967295))) (if (fixnump u) u 0)))
                            (i2 (fx+ i 2)) (m1 (fx- mcnt-u 1)))
@@ -552,17 +552,17 @@
                               ((fx= vb 206)
                                (if (and (fx>= v 65536) (fx< v 4294967296) (fx>= lrem 8) (fx= lo v))
                                  (mp-map-run-end src tv i2 (fx+ end 8) (fx- lrem 8) m1 p1 ch)
-                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
+                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               ((fx< vb 128)
                                (if (fx= vb v) (mp-map-run-end src tv i2 (fx+ end 4) (fx- lrem 4) m1 p1 ch)
-                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
+                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               ((fx= vb 205)
                                (if (and (fx>= v 256) (fx< v 65536) (fx>= lrem 6) (fx= (fxshr lo 16) v))
                                  (mp-map-run-end src tv i2 (fx+ end 6) (fx- lrem 6) m1 p1 ch)
-                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
+                                 (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
                               ((and (fx= vb 204) (fx>= v 128) (fx< v 256) (fx>= lrem 5) (fx= (fxshr lo 24) v))
                                (mp-map-run-end src tv i2 (fx+ end 5) (fx- lrem 5) m1 p1 ch))
-                              (t (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))))
+                              (t (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))))
                          ((and (fx<= k2 2) (fx= w2 k2) (fx= vb (if (fx= k2 0) 192 (fx+ 193 k2))))
                           (mp-map-run-end src tv i2 (fx+ end 4) (fx- lrem 4) m1 p1 ch))
                          ((and (fx= k2 9) (fx= vb 197))
@@ -570,7 +570,7 @@
                             (if (and (fx= o2 (fx+ end 6)) (fx<= e2 slen) (fx>= n2 256) (fx< n2 65536) (fx>= lrem (fx+ n2 6))
                                      (fx= (fxshr lo 16) n2))
                               (mp-map-run-end src tv i2 e2 (fx- lrem (fx+ n2 6)) m1 p1 ch)
-                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26)))))))
+                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))
                          ((fx= k2 8)
                           (let* ((n2 (fxand (fxshr w2 4) 268435455)) (o2 (fxshr w2 32)) (e2 (fx+ o2 n2)))
                             (if (and (fx< n2 256) (fx<= e2 slen)
@@ -581,7 +581,7 @@
                                            (or (mp-ascii-le48? src o2 e2 n2) (mp-utf8-loop src o2 e2))
                                            (or (mp-ascii-u56? src o2 e2 n2) (mp-utf8-loop src o2 e2)))))
                               (mp-map-run-end src tv i2 e2 (fx- lrem (fx+ n2 (if (fx< n2 32) 4 5))) m1 p1 ch)
-                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26)))))))
+                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))
                          ((and (fx= k2 10) (fx= (fxshr w2 4) 3) (fx= vb 147) (not (fx= (fxand mcnt-u 128) 0)) (fx>= lrem 15))
                           (let ((w3 (i64-vec-ref tv i2)) (w4 (i64-vec-ref tv (fx+ i 3))) (w6 (i64-vec-ref tv (fx+ i 5))))
                             (if (and (fx= (fxand w3 15) 4) (fx= (fxand w4 15) 7) (fx>= w6 0) (fx<= w6 2))
@@ -597,10 +597,10 @@
                                 (if (and (fx> nw 0) (fx>= lrem tot) (fx<= (fx+ end tot) slen) (fx= (fxshr (fxor h l) 32) 0)
                                          (fx= (byte src fp) 203) (fx= (byte src (fx+ fp 9)) b6)
                                          (u64= (bytes-u64-at src (fx+ fp 1)) (u64-bswap (u64-or l (u64-shl h 32)))))
-                                  (mp-map-run-end src tv (fx+ i 6) (fx+ end tot) (fx- lrem tot) (fxand m1 127) p1 (fx+ ch 64))
-                                  (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26))))))
-                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26)))))))
-                         (t (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 3) 26)))))))))))))))))
+                                  (mp-map-run-end src tv (fx+ i 6) (fx+ end tot) (fx- lrem tot) (fxand m1 127) p1 (fx+ ch 1024))
+                                  (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26))))))
+                              (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))
+                         (t (values i end lrem (fxor mcnt-u (fxor (fxshl prev1 8) (fxshl (fxshr ch 5) 26)))))))))))))))))
 
   ;; Inline fused emitter for 2B-key + array(3) + neg(fixneg/int8/int16/int32) + f64 + nil/bool (keeps mp-emit-fast compact).
   (defmacro mp-emit-k2-arr3! (sb src tv i tlen lrem kc ms-next rfd k3b m h l k6)
@@ -647,7 +647,7 @@
                              (mp-map-run-end src tv i start lrem (fxor mcnt (fxor a3 (if (fx= (fxand rfd 67108864) 0) 0 64))) (fxshr mapst 10) 0))
                            (values i start lrem (fxor mcnt (fxshl (fxshr mapst 10) 8))))
                          (if (fx> ni i)
-                           (let* ((nm (fxand nmp 63)) (np1 (fxand (fxshr nmp 8) 131071)) (a3c (fxshr nmp 29))
+                           (let* ((nm (fxand nmp 63)) (np1 (fxand (fxshr nmp 8) 131071)) (a3c (fxshr nmp 31))
                                   (nms (fxor (fxshl nm 5) (fxshl np1 10))))
                              (mp-emit-fast (strbuf-push-slice! sb src start ne) src tv ni tlen nlr (fx- kc (fx- (fx- ni i) a3c)) nms rfd))
                            (let* ((w2 (i64-vec-ref tv (fx+ i 1))) (u16 (bytes-u16-at src off))

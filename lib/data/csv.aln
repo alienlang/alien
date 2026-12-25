@@ -543,18 +543,20 @@
   (defmacro pack8-us (op w0 w1 w2 w3 w4 w5 w6 w7)
     `(u64-or (u64-or (u64-or (,op ,w0 31) (u64-shr (,op ,w1 31) 1)) (u64-or (u64-shr (,op ,w2 31) 2) (u64-shr (,op ,w3 31) 3)))
              (u64-or (u64-or (u64-shr (,op ,w4 31) 4) (u64-shr (,op ,w5 31) 5)) (u64-or (u64-shr (,op ,w6 31) 6) (u64-shr (,op ,w7 31) 7)))))
-  ;; Pack 8 unconditional (< 32) upper-bound masks into disjoint bits 7..0 of each byte for one 64B popcnt.
-  ;; Sound for all 256 byte values: any 0x1F (31) byte yields 0xFF or 0xFE after subtracting 0x20, always setting bit 7.
+  ;; Pack 8 unconditional (< 32) upper-bound masks in balanced OR tree (3-cycle depth vs 8-cycle serial chain).
   (defmacro pack8-lt32-at (data i)
     (let ((c20 (* 32 72340172838076673)) (c80 (* 128 72340172838076673)))
-      `(let* ((__m0 (u64-and (u64- (bytes-u64-at ,data ,i) ,c20) ,c80))
-              (__m1 (u64-or __m0 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 8)) ,c20) ,c80) 1)))
-              (__m2 (u64-or __m1 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 16)) ,c20) ,c80) 2)))
-              (__m3 (u64-or __m2 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 24)) ,c20) ,c80) 3)))
-              (__m4 (u64-or __m3 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 32)) ,c20) ,c80) 4)))
-              (__m5 (u64-or __m4 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 40)) ,c20) ,c80) 5)))
-              (__m6 (u64-or __m5 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 48)) ,c20) ,c80) 6))))
-         (u64-or __m6 (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 56)) ,c20) ,c80) 7)))))
+      `(u64-or
+         (u64-or
+           (u64-or (u64-and (u64- (bytes-u64-at ,data ,i) ,c20) ,c80)
+                   (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 8)) ,c20) ,c80) 1))
+           (u64-or (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 16)) ,c20) ,c80) 2)
+                   (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 24)) ,c20) ,c80) 3)))
+         (u64-or
+           (u64-or (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 32)) ,c20) ,c80) 4)
+                   (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 40)) ,c20) ,c80) 5))
+           (u64-or (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 48)) ,c20) ,c80) 6)
+                   (u64-shr (u64-and (u64- (bytes-u64-at ,data (fx+ ,i 56)) ,c20) ,c80) 7))))))
   ;; Pure counted 64B chunk loop accumulating sound (< 32) upper bound on data[i..end) with zero early-exit branches.
   (def- flat-lt32-chunk ((data str) (i i64) (end i64) (acc i64)) -> i64
     (if (fx>= i end) acc
@@ -647,8 +649,7 @@
                            (t (flat-std-err s rstart j1 "csv: trailing byte after closing quote"))))))))
                (t (flat-std-tail s (fx+ i 1) n (fx+ olen 1) rsnr t offs (strbuf-push-byte! out b)))))))))
   ;; Cold tail-callable error helper so flat-std-loop contains zero inline rt_alloc sites.
-  (def- flat-reserved-err () -> (res/Result CsvFlat str)
-    (res/Err "csv: flat input contains reserved 0x1e/0x1f delimiter"))
+  (def- flat-reserved-err () -> (res/Result CsvFlat str) (res/Err "csv: flat input contains reserved 0x1e/0x1f delimiter"))
   ;; Inline LF row terminator handler for 6-GPR PWF flat-std-loop (emits k pre-LF bytes + US/RS and records row offset).
   (defmacro unq-emit-lf! (out s base rsnr delta offs n w k)
     `(let* ((__rs (fxand ,rsnr 16777215)) (__nr (fxshr ,rsnr 24))
@@ -749,8 +750,12 @@
                    ((u64= b 13) (flat-slow-fallback s))
                    ((or (u64= b 30) (u64= b 31)) (flat-reserved-err))
                    ((u64< b 30)
-                    (let (((o1 !strbuf) (cond ((fx= k 0) (push-u64-byte! out w0)) ((fx= k 7) (strbuf-push-u64! out w0)) (t (push-u64-k-sm! out w0 (fx+ k 1))))))
-                      (flat-std-loop o1 s (fx+ i (fx+ k 1)) rsnr delta offs)))
+                    (if (u64= (u64-and hit (u64- hit 1)) 0)
+                      (if (and (fx< (fx+ i 9) n) (fx= (byte s (fx+ i 8)) 34) (fx= (byte s (fx+ i 9)) 44))
+                        (flat-std-loop (strbuf-push-byte! (strbuf-push-u64! out w0) 31) s (fx+ i 10) (fxxor rsnr -1) (fx- delta 1) offs)
+                        (flat-std-loop (strbuf-push-u64! out w0) s (fx+ i 8) rsnr delta offs))
+                      (let (((o1 !strbuf) (cond ((fx= k 0) (push-u64-byte! out w0)) ((fx= k 7) (strbuf-push-u64! out w0)) (t (push-u64-k-sm! out w0 (fx+ k 1))))))
+                        (flat-std-loop o1 s (fx+ i (fx+ k 1)) rsnr delta offs))))
                    (t (let ((hx (swar8-qhit-exact w0)))
                         (if (u64= hx 0) (flat-std-loop (strbuf-push-u64! out w0) s (fx+ i 8) rsnr delta offs)
                           (let ((kk (fxshr (i64-ctz hx) 3))) (flat-std-loop (push-u64-k-sm! out w0 kk) s (fx+ i kk) rsnr delta offs)))))))))))))
@@ -769,16 +774,11 @@
                   (row (vec-ref rows r)))
              (rows-to-flat rows (fx+ r 1) nr offs (pack-row-cells row 0 (vec-len row) out)))))))
   ;; Return the complete US/RS-delimited flat payload as a string (zero copy).
-  (def csvflat-data-str ((flat CsvFlat)) -> str
-    (csvflat-data flat))
+  (def csvflat-data-str ((flat CsvFlat)) -> str (csvflat-data flat))
   ;; Return row r (0 <= r < nrows) of a CsvFlat table as a US/RS-delimited string, or "" if r is out of bounds.
   (def csvflat-row-str ((flat CsvFlat) (r i64)) -> str
-    (if (or (fx< r 0) (fx>= r (csvflat-nrows flat)))
-      ""
-      (let* ((offs (csvflat-row-offs flat))
-             (lo (i32-vec-ref offs r))
-             (hi (i32-vec-ref offs (fx+ r 1))))
-        (sub (csvflat-data flat) lo hi))))
+    (if (or (fx< r 0) (fx>= r (csvflat-nrows flat))) ""
+      (let ((offs (csvflat-row-offs flat))) (sub (csvflat-data flat) (i32-vec-ref offs r) (i32-vec-ref offs (fx+ r 1))))))
   ;; Parse CSV bytes into a flat materialized CsvFlat table under full RFC 4180 validation and resource caps.
   ;; Rejects inputs containing literal ASCII RS (0x1E) or US (0x1F) bytes so flat delimiters stay unambiguous.
   (def- parse-flat-bytes ((src str) (o CsvOpts)) -> (res/Result CsvFlat str)
@@ -810,29 +810,20 @@
                            (cap (if (fx> (fx+ n 64) 67108864) 67108864 (fx+ n 64))))
                        (rows-to-flat rows 0 nr (i32-vec-make (fx+ nr 1) 0) (strbuf-new cap))))))))))))
   ;; Decode CSV into a flat US(0x1F)/RS(0x1E)-delimited CsvFlat table under custom dialect and resource limits.
-  ;; Rejects inputs containing literal 0x1E or 0x1F bytes so flat record/field boundaries stay unambiguous.
   (def (csv-parse-flat-opts a) ((src a) (opts CsvOpts)) -> (res/Result CsvFlat str)
     (if (stringp src) (parse-flat-bytes (str src) opts) (res/Err "csv: input must be a string")))
   ;; Decode comma-separated rows into a flat US(0x1F)/RS(0x1E)-delimited CsvFlat table under default limits.
-  ;; Rejects inputs containing literal 0x1E or 0x1F bytes; use csv-parse for arbitrary binary cell bytes.
-  (def (csv-parse-flat a) ((src a)) -> (res/Result CsvFlat str)
-    (csv-parse-flat-opts src (default-csv-opts)))
+  (def (csv-parse-flat a) ((src a)) -> (res/Result CsvFlat str) (csv-parse-flat-opts src (default-csv-opts)))
   ;; Reject non-string inputs before their representation reaches the byte scanner.
-  (def (csv-parse-opts a) ((src a) (opts CsvOpts)) -> (res/Result Rows str)
-    (if (stringp src) (parse-bytes (str src) opts) (res/Err "csv: input must be a string")))
+  (def (csv-parse-opts a) ((src a) (opts CsvOpts)) -> (res/Result Rows str) (if (stringp src) (parse-bytes (str src) opts) (res/Err "csv: input must be a string")))
   ;; Decode comma-separated rows under the default limits.
-  (def (csv-parse a) ((src a)) -> (res/Result Rows str)
-    (csv-parse-opts src (default-csv-opts)))
+  (def (csv-parse a) ((src a)) -> (res/Result Rows str) (csv-parse-opts src (default-csv-opts)))
   ;; Decode tab-separated rows using the same RFC quoting rules as CSV.
-  (def (tsv-parse a) ((src a)) -> (res/Result Rows str)
-    (csv-parse-opts src (csvopts-with-delimiter (default-csv-opts) "\t")))
+  (def (tsv-parse a) ((src a)) -> (res/Result Rows str) (csv-parse-opts src (csvopts-with-delimiter (default-csv-opts) "\t")))
   ;; Build an affine name index in place and reject duplicate headings, including duplicate empty names.
   (def- index-names ((names Row) (i i64) (n i64) (idx (!map str i64))) -> (res/Result (map str i64) str)
-    (if (fx= i n)
-      (let ((done idx)) (res/Ok done))
-      (let ((name (vec-ref names i)))
-        (if (has idx name) (res/Err "csv: duplicate column name")
-          (index-names names (fx+ i 1) n (put idx name i))))))
+    (if (fx= i n) (let ((done idx)) (res/Ok done))
+      (let ((name (vec-ref names i))) (if (has idx name) (res/Err "csv: duplicate column name") (index-names names (fx+ i 1) n (put idx name i))))))
   ;; Parse the header record directly and then read data records without rebuilding the row vector twice.
   (def- parse-records-bytes ((src str) (o CsvOpts)) -> (res/Result CsvTable str)
     (let ((sep (csvopts-delimiter o)) (q (csvopts-quote-byte o)))
@@ -1505,24 +1496,18 @@
       (t (flat-cell-pack data cstart (fx+ p 1) end col))))
   ;; Keep the first matching index without copying fields. Return -1 for absent and -2 for ambiguous.
   (def- flat-find-header ((data str) (pos i64) (end i64) (col i64) (name str) (nlen i64) (found i64)) -> i64
-    (if (fx>= pos end)
-      found
+    (if (fx>= pos end) found
       (let ((us (bytes-find-byte-in data pos end 31)))
-        (cond
-          ((fx< us 0) -1)
-          ((and (fx= (fx- us pos) nlen) (string-eq-at data pos name))
-           (if (fx>= found 0) -2 (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen col)))
-          (t (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen found))))))
+        (cond ((fx< us 0) -1)
+              ((and (fx= (fx- us pos) nlen) (string-eq-at data pos name))
+               (if (fx>= found 0) -2 (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen col)))
+              (t (flat-find-header data (fx+ us 1) end (fx+ col 1) name nlen found))))))
   ;; Resolve a column name against header row 0 of a CsvFlat table.
   (def csv-flat-col-index ((flat CsvFlat) (name str)) -> (res/Result i64 str)
     (if (fx<= (csvflat-nrows flat) 0) (res/Err "csv: missing header row")
       (let* ((offs (csvflat-row-offs flat))
-             (idx (flat-find-header (csvflat-data flat) (i32-vec-ref offs 0) (fx- (i32-vec-ref offs 1) 1)
-                    0 name (string-length name) -1)))
-        (cond
-          ((fx= idx -2) (res/Err "csv: duplicate column name"))
-          ((fx< idx 0) (res/Err "csv: unknown column"))
-          (t (res/Ok idx))))))
+             (idx (flat-find-header (csvflat-data flat) (i32-vec-ref offs 0) (fx- (i32-vec-ref offs 1) 1) 0 name (string-length name) -1)))
+        (cond ((fx= idx -2) (res/Err "csv: duplicate column name")) ((fx< idx 0) (res/Err "csv: unknown column")) (t (res/Ok idx))))))
   ;; Fallback float stats loop over CsvFlat starting at row r.
   (def- flat-float-stats ((data str) (offs i32-vec) (col i64) (r i64) (nr i64) (count i64)
                           (sum f64) (low f64) (high f64) (overflow bool)) -> (res/Result CsvStats str)
@@ -1608,11 +1593,11 @@
       `(let ((__d (u64-shl (u64-xor (bytes-u64-at ,data ,p) ,c30) (fxshl (fx- 8 ,nd) 3))))
          (if (u64= (u64-and (u64-or __d (u64+ __d ,c06)) ,cf0) 0)
            (let* ((__v1 (u64-and (u64-shr (u64* __d 2561) 8) 71777214294589695))
-                  (__v2 (u64-and (u64-shr (u64* __v1 6553601) 16) 281470681808895)))
-             (let ((__v3 (u64-and (u64-shr (u64* __v2 42949672960001) 32) 134217727)))
-               (if (fixnump __v3) __v3 0)))
+                  (__v2 (u64-and (u64-shr (u64* __v1 6553601) 16) 281470681808895))
+                  (__v3 (u64+ (u64* (u64-and __v2 65535) 10000) (u64-shr __v2 32))))
+             (if (fixnump __v3) __v3 0))
            100000000000000000))))
-  ;; 6-param zero-alloc fixnum stats loop (zero LICM reg_pressure_cap fallbacks; rc = (col<<44)|(empty<<22)|r, unboxed neg).
+  ;; 6-param zero-alloc fixnum stats loop (rc = (col<<44)|(empty<<22)|r; direct unsigned-digit fast path avoids neg spill).
   (def- flat-int-stats-fast ((data str) (offs i32-vec) (rc i64) (sum i64) (low i64) (high i64)) -> (res/Result CsvStats str)
     (let ((r (fxand rc 4194303)) (nr (fx- (i32-vec-len offs) 1)))
       (if (fx>= r nr)
@@ -1623,21 +1608,26 @@
             (let ((clo (fxshr pk 27)) (chi (fxand pk 134217727)))
               (if (fx= clo chi)
                 (flat-int-stats-fast data offs (fx+ rc 4194305) sum low high)
-                (let* ((b0 (byte data clo)) (neg (if (fx= b0 45) 1 0))
-                       (p (if (or (fx= neg 1) (fx= b0 43)) (fx+ clo 1) clo))
-                       (nd (fx- chi p))
-                       (mag (cond
-                              ((and (fx> nd 0) (fx<= nd 8) (fx<= (fx+ p 8) (string-length data)))
-                               (swar8-parse-digits data p nd))
-                              ((and (fx> nd 0) (fx<= nd 15)) (parse-digits-fast data p chi 0))
-                              (t 100000000000000000))))
-                  (if (and (not (fx= mag 100000000000000000)) (fx= (fxshr (fx+ sum 144115188075855872) 58) 0))
-                    (let ((v (if (fx= neg 1) (fx- 0 mag) mag)))
-                      (flat-int-stats-fast data offs (fx+ rc 1) (fx+ sum v)
-                        (if (fx< v low) v low) (if (fx> v high) v high)))
-                    (flat-int-stats-wide data offs (fxshr rc 44) r nr (fx- (fx- r 1) (fxand (fxshr rc 22) 4194303))
-                      (fxshr sum 32) (fxand sum 4294967295) (fxshr low 32) (fxand low 4294967295)
-                      (fxshr high 32) (fxand high 4294967295)))))))))))
+                (let ((b0 (byte data clo)) (nd0 (fx- chi clo)))
+                  (if (and (fx>= b0 48) (fx<= nd0 8) (fx<= (fx+ clo 8) (string-length data)))
+                    (let ((v (swar8-parse-digits data clo nd0)))
+                      (if (and (not (fx= v 100000000000000000)) (fx= (fxshr (fx+ sum 144115188075855872) 58) 0))
+                        (flat-int-stats-fast data offs (fx+ rc 1) (fx+ sum v)
+                          (if (fx< v low) v low) (if (fx> v high) v high))
+                        (flat-int-stats-wide data offs (fxshr rc 44) r nr (fx- (fx- r 1) (fxand (fxshr rc 22) 4194303))
+                          (fxshr sum 32) (fxand sum 4294967295) (fxshr low 32) (fxand low 4294967295)
+                          (fxshr high 32) (fxand high 4294967295))))
+                    (let* ((neg (fx= b0 45)) (p (if (or neg (fx= b0 43)) (fx+ clo 1) clo)) (nd (fx- chi p))
+                           (mag (cond ((and (fx> nd 0) (fx<= nd 8) (fx<= (fx+ p 8) (string-length data))) (swar8-parse-digits data p nd))
+                                      ((and (fx> nd 0) (fx<= nd 15)) (parse-digits-fast data p chi 0))
+                                      (t 100000000000000000))))
+                      (if (and (not (fx= mag 100000000000000000)) (fx= (fxshr (fx+ sum 144115188075855872) 58) 0))
+                        (let ((v (if neg (fx- 0 mag) mag)))
+                          (flat-int-stats-fast data offs (fx+ rc 1) (fx+ sum v)
+                            (if (fx< v low) v low) (if (fx> v high) v high)))
+                        (flat-int-stats-wide data offs (fxshr rc 44) r nr (fx- (fx- r 1) (fxand (fxshr rc 22) 4194303))
+                          (fxshr sum 32) (fxand sum 4294967295) (fxshr low 32) (fxand low 4294967295)
+                          (fxshr high 32) (fxand high 4294967295)))))))))))))
   ;; Compute numeric column statistics directly over a CsvFlat table with zero per-cell string allocation.
   (def csv-flat-stats-col ((flat CsvFlat) (name str)) -> (res/Result CsvStats str)
     (let-result ((col (csv-flat-col-index flat name)))
@@ -1683,9 +1673,8 @@
         ((let ((k (vec-ref keys (i64-vec-ref tab (fx+ b 3))))) (and (stringp k) (fx= (string-length k) clen) (or (fx= clen 0) (string-eq-at data clo k))))
          (flat-group-fast (i64-vec-set tab (fx+ b 2) (fx+ (i64-vec-ref tab (fx+ b 2)) 1)) data offs keys nlo (fx+ ckr0 1048576)))
         (t (flat-group-probe tab data offs keys pk ckr0 (fxand (fx+ slot 1) 127) nlo)))))
-  ;; 6-param pure-fixnum zero-alloc PWF O(1) direct-mapped group-count (single shared hash/lookup, zero key reload on col==1).
-  (def- flat-group-fast ((tab !i64-vec) (data str) (offs i32-vec) (keys (vec str)) (rlo i64) (ckr i64))
-    -> (res/Result (map str i64) str)
+  ;; 6-param pure-fixnum zero-alloc PWF O(1) direct-mapped group-count (zero pk pack/unpack on col==1 7..14B hits; single <=14B/>=15B path).
+  (def- flat-group-fast ((tab !i64-vec) (data str) (offs i32-vec) (keys (vec str)) (rlo i64) (ckr i64)) -> (res/Result (map str i64) str)
     (let ((r (fxshr ckr 20)) (nr (fx- (i32-vec-len offs) 1)))
       (if (fx>= r nr) (flat-group-done keys tab)
         (let* ((col (fxand ckr 8191)) (nlo (i32-vec-ref offs (fx+ r 1))) (rhi (fx- nlo 1)))
@@ -1698,7 +1687,7 @@
                     (if (not (u64= h0 0))
                       (let ((clen (fxshr (i64-ctz h0) 3)))
                         (if (fx= clen 7)
-                          (values (fxor (fxshl cs 27) (fx+ cs 7)) (let ((v (u64-and k0 72057594037927935))) (if (fixnump v) v 0)) 0)
+                          (values cs (let ((v (u64-and k0 72057594037927935))) (if (fixnump v) v 0)) 0)
                           (values (fxor (fxshl cs 27) (fx+ cs clen)) -3 0)))
                       (let* ((k1 (bytes-u64-at data (fx+ cs 8))) (h1 (swar8-eq-first k1 31)))
                         (if (not (u64= h1 0))
@@ -1707,34 +1696,35 @@
                               (let* ((sh (fxshl (fx- clen 7) 3))
                                      (k0l (let ((v (u64-and k0 72057594037927935))) (if (fixnump v) v 0)))
                                      (w1v (let ((v (u64-and (u64-or (u64-shr k0 sh) (u64-shl k1 (fx- 64 sh))) 72057594037927935))) (if (fixnump v) v 0))))
-                                (values (fxor (fxshl cs 27) (fx+ cs clen)) (fxor (fxshl (fx- clen 7) 56) k0l) w1v))
+                                (values cs (fxor (fxshl (fx- clen 7) 56) k0l) w1v))
                               (values (fxor (fxshl cs 27) (fx+ cs clen)) -3 0)))
                           (values (flat-cell-pack data cs (fx+ cs 16) rhi 0) -3 0)))))
                   (values (flat-cell-pack data rlo (fx+ rlo 8) rhi 1) -3 0)))
               (values (flat-cell-pack data rlo rlo rhi col) -3 0))
-            (if (fx< pk 0) (flat-group-err)
-              (let* ((clo (fxshr pk 27)) (chi (fxand pk 134217727)) (clen (fx- chi clo)))
-                (cond
-                  ((not (fx= w0 -3))
-                   (let* ((b (fxand (fxshr (fx* (fxxor w0 (fxshr w1 13)) 1140071481932319) 46) 508)) (tw0 (i64-vec-ref tab b)))
-                     (cond
-                       ((and (fx= tw0 w0) (fx= (i64-vec-ref tab (fx+ b 1)) w1))
-                        (flat-group-fast (i64-vec-set tab (fx+ b 2) (fx+ (i64-vec-ref tab (fx+ b 2)) 1)) data offs keys nlo (fx+ ckr 1048576)))
-                       ((fx= tw0 -1) (flat-group-ins tab data offs keys clo chi (fxshr b 2) ckr nlo))
-                       (t (flat-group-probe tab data offs keys pk ckr (fxand (fx+ (fxshr b 2) 1) 127) nlo)))))
-                  ((fx<= clen 14)
-                   (let* ((kw0 (cond ((fx>= clen 7) (fxor (fxshl (fx- clen 7) 56) (bytes-u56-at data clo)))
-                                     ((fx>= clen 4) (fxor (fxshl (fx+ clen 8) 56) (bytes-u32-at data clo)))
-                                     ((fx= clen 0) (fxshl 8 56))
-                                     (t (fxor (fxshl (fx+ clen 8) 56) (fxor (byte data clo) (fxor (fxshl (byte data (fx+ clo (fxshr clen 1))) 8) (fxshl (byte data (fx- chi 1)) 16)))))))
-                          (kw1 (cond ((fx> clen 7) (bytes-u56-at data (fx- chi 7))) ((or (fx= clen 7) (fx<= clen 4)) 0) (t (bytes-u32-at data (fx- chi 4)))))
-                          (b (fxand (fxshr (fx* (fxxor kw0 (fxshr kw1 13)) 1140071481932319) 46) 508)) (tw0 (i64-vec-ref tab b)))
-                     (cond
-                       ((and (fx= tw0 kw0) (fx= (i64-vec-ref tab (fx+ b 1)) kw1))
-                        (flat-group-fast (i64-vec-set tab (fx+ b 2) (fx+ (i64-vec-ref tab (fx+ b 2)) 1)) data offs keys nlo (fx+ ckr 1048576)))
-                       ((fx= tw0 -1) (flat-group-ins tab data offs keys clo chi (fxshr b 2) ckr nlo))
-                       (t (flat-group-probe tab data offs keys pk ckr (fxand (fx+ (fxshr b 2) 1) 127) nlo)))))
-                  (t (flat-group-probe tab data offs keys pk ckr (flat-hash-long data clo chi clen) nlo))))))))))
+            (cond
+              ((not (fx= w0 -3))
+               (let* ((b (fxand (fxshr (fx* (fxxor w0 (fxshr w1 13)) 1140071481932319) 46) 508)) (tw0 (i64-vec-ref tab b)))
+                 (cond
+                   ((and (fx= tw0 w0) (fx= (i64-vec-ref tab (fx+ b 1)) w1))
+                    (flat-group-fast (i64-vec-set tab (fx+ b 2) (fx+ (i64-vec-ref tab (fx+ b 2)) 1)) data offs keys nlo (fx+ ckr 1048576)))
+                   (t (let* ((clen (fx+ (fxshr w0 56) 7)) (chi (fx+ pk clen)))
+                        (if (fx= tw0 -1) (flat-group-ins tab data offs keys pk chi (fxshr b 2) ckr nlo)
+                          (flat-group-probe tab data offs keys (fxor (fxshl pk 27) chi) ckr (fxand (fx+ (fxshr b 2) 1) 127) nlo)))))))
+              ((fx< pk 0) (flat-group-err))
+              (t (let* ((clo (fxshr pk 27)) (chi (fxand pk 134217727)) (clen (fx- chi clo)))
+                   (if (fx<= clen 14)
+                     (let* ((kw0 (cond ((fx>= clen 7) (fxor (fxshl (fx- clen 7) 56) (bytes-u56-at data clo)))
+                                       ((fx>= clen 4) (fxor (fxshl (fx+ clen 8) 56) (bytes-u32-at data clo)))
+                                       ((fx= clen 0) (fxshl 8 56))
+                                       (t (fxor (fxshl (fx+ clen 8) 56) (fxor (byte data clo) (fxor (fxshl (byte data (fx+ clo (fxshr clen 1))) 8) (fxshl (byte data (fx- chi 1)) 16)))))))
+                            (kw1 (cond ((fx> clen 7) (bytes-u56-at data (fx- chi 7))) ((or (fx= clen 7) (fx<= clen 4)) 0) (t (bytes-u32-at data (fx- chi 4)))))
+                            (b (fxand (fxshr (fx* (fxxor kw0 (fxshr kw1 13)) 1140071481932319) 46) 508)) (tw0 (i64-vec-ref tab b)))
+                       (cond
+                         ((and (fx= tw0 kw0) (fx= (i64-vec-ref tab (fx+ b 1)) kw1))
+                          (flat-group-fast (i64-vec-set tab (fx+ b 2) (fx+ (i64-vec-ref tab (fx+ b 2)) 1)) data offs keys nlo (fx+ ckr 1048576)))
+                         ((fx= tw0 -1) (flat-group-ins tab data offs keys clo chi (fxshr b 2) ckr nlo))
+                         (t (flat-group-probe tab data offs keys pk ckr (fxand (fx+ (fxshr b 2) 1) 127) nlo))))
+                     (flat-group-probe tab data offs keys pk ckr (flat-hash-long data clo chi clen) nlo))))))))))
   ;; Compute a string histogram directly over a CsvFlat column with zero per-row allocations on <= 64 distinct values.
   (def csv-flat-group-count ((flat CsvFlat) (name str)) -> (res/Result (map str i64) str)
     (let-result ((col (csv-flat-col-index flat name)))
@@ -1859,13 +1849,13 @@
                 (d0 (u64- w0 2242545357980376863)) (d1 (u64- w1 2242545357980376863)))
            (cond
              ((u64= (u64-and (u64-or (u64-or w0 w1) (u64-or d0 d1)) (swar8-c80)) 0)
-              (let* ((h0 (u64-and (u64-not (u64+ d0 9187201950435737471)) (swar8-c80))) (h1 (u64-and (u64-not (u64+ d1 9187201950435737471)) (swar8-c80)))
+              (let* ((h0 (u64-and (u64-not (u64+ w0 6944656592455360608)) (swar8-c80))) (h1 (u64-and (u64-not (u64+ w1 6944656592455360608)) (swar8-c80)))
                      (wo0 (u64-xor w0 (u64* (u64-shr h0 7) 51))) (wo1 (u64-xor w1 (u64* (u64-shr h1 7) 51))) (nx1 (fx+ pos 16)))
                 (if (and (not (u64= (u64-shr h1 63) 0)) (fx< nx1 stop) (fx= (byte data nx1) 30))
                   (flat-fmt-fast (strbuf-push-u64! (strbuf-push-u64! out wo0) (wo-tail-lf wo1)) data (fx+ nx1 1) stop qnext rl)
                   (flat-fmt-fast (strbuf-push-u64! (strbuf-push-u64! out wo0) wo1) data nx1 stop qnext rl))))
              ((u64= (u64-and (u64-or d0 w0) (swar8-c80)) 0)
-              (let* ((h0 (u64-and (u64-not (u64+ d0 9187201950435737471)) (swar8-c80)))
+              (let* ((h0 (u64-and (u64-not (u64+ w0 6944656592455360608)) (swar8-c80)))
                      (wo0 (u64-xor w0 (u64* (u64-shr h0 7) 51))) (nx0 (fx+ pos 8)))
                 (if (and (not (u64= (u64-shr h0 63) 0)) (u64= (u64-and w1 255) 30))
                   (flat-fmt-fast (strbuf-push-u64! out (wo-tail-lf wo0)) data (fx+ nx0 1) stop qnext rl)
@@ -1925,7 +1915,7 @@
          (if (fx<= (fx+ pos 8) dlen)
            (let* ((w0 (bytes-u64-at data pos)) (d0 (u64- w0 2242545357980376863)))
              (if (u64= (u64-and (u64-or d0 w0) (swar8-c80)) 0)
-               (let* ((h0 (u64-and (u64-not (u64+ d0 9187201950435737471)) (swar8-c80))) (wo0 (u64-xor w0 (u64* (u64-shr h0 7) 51))) (nx0 (fx+ pos 8)))
+               (let* ((h0 (u64-and (u64-not (u64+ w0 6944656592455360608)) (swar8-c80))) (wo0 (u64-xor w0 (u64* (u64-shr h0 7) 51))) (nx0 (fx+ pos 8)))
                  (cond
                    ((fx<= nx0 stop)
                     (if (and (not (u64= (u64-shr h0 63) 0)) (fx< nx0 stop) (fx= (byte data nx0) 30))

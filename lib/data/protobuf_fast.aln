@@ -9,83 +9,51 @@
   (import data.protobuf_num)
   (import json_scan :as scan)
 
-  ;; The first 16 insertion stamps fit a bounded reversed spine, including holes from deletions.
-  ;; After that the map keeps insertion and deletion logarithmic regardless of schema size.
+  ;; The first 16 insertion stamps fit a bounded reversed spine; beyond that a map keeps O(log N) ops.
   (type FieldOrder (or (list (? i64)) (map i64 i64)))
-
   ;; Converts the bounded spine only on promotion, preserving every surviving stamp.
   (def- stamps-map ((xs (list (? i64))) (stamp i64) (out (map i64 i64))) -> (map i64 i64)
-    (if (null xs) out
-      (let ((n (car xs)))
-        (stamps-map (cdr xs) (fx- stamp 1) (if (null n) out (put out stamp n))))))
-
+    (if (null xs) out (let ((n (car xs))) (stamps-map (cdr xs) (fx- stamp 1) (if (null n) out (put out stamp n))))))
   ;; Adds an insertion stamp without building a second HAMT for an ordinary small message.
   (def order-add ((o FieldOrder) (stamp i64) (num i64)) -> FieldOrder
-    (cond ((mapp o) (put o stamp num))
-          ((fx< stamp 16) (cons num o))
-          (t (put (stamps-map o (fx- stamp 1) (map)) stamp num))))
-
+    (cond ((mapp o) (put o stamp num)) ((fx< stamp 16) (cons num o)) (t (put (stamps-map o (fx- stamp 1) (map)) stamp num))))
   ;; Removes a stamp without changing the relative order of the surviving fields.
   (def order-del ((o FieldOrder) (next i64) (stamp i64)) -> FieldOrder
     (if (mapp o) (del o stamp) (small-set o (fx- (fx- next 1) stamp) nil)))
-
   ;; Restores ascending stamp order, skipping deleted positions in the short spine.
   (def- live-order ((xs (list (? i64))) (out (list i64))) -> (list i64)
-    (if (null xs) out
-      (let ((v (car xs))) (live-order (cdr xs) (if (null v) out (cons v out))))))
-
+    (if (null xs) out (let ((v (car xs))) (live-order (cdr xs) (if (null v) out (cons v out))))))
   ;; Gets the wire insertion order without exposing its internal representation.
-  (def order-list ((o FieldOrder)) -> (list i64)
-    (if (mapp o) (stamp-nums o (map-keys o) nil) (live-order o nil)))
-
+  (def order-list ((o FieldOrder)) -> (list i64) (if (mapp o) (stamp-nums o (map-keys o) nil) (live-order o nil)))
   ;; A small message needs neither HAMT nodes nor a table proportional to its largest field number.
   (type (SlotTable a) (or (list (pair i64 a)) (map i64 a)))
-
   ;; Looks up the bounded small representation without allocating a lookup key.
   (def- (small-slot a) ((xs (list (pair i64 a))) (num i64)) -> (? a)
-    (if (null xs) nil
-      (let ((e (car xs)))
-        (if (fx= (car e) num) (cdr e) (small-slot (cdr xs) num)))))
-
+    (if (null xs) nil (let ((e (car xs))) (if (fx= (car e) num) (cdr e) (small-slot (cdr xs) num)))))
   ;; Looks up a slot, choosing bounded linear or hashed search by representation.
-  (def (slots-read a) ((slots (SlotTable a)) (num i64)) -> (? a)
-    (if (mapp slots) (get slots num) (small-slot slots num)))
-
+  (def (slots-read a) ((slots (SlotTable a)) (num i64)) -> (? a) (if (mapp slots) (get slots num) (small-slot slots num)))
   ;; Promotes each existing slot once when the small table reaches its insertion threshold.
   (def- (promote-slots a) ((xs (list (pair i64 a))) (out (map i64 a))) -> (map i64 a)
-    (if (null xs) out
-      (let ((e (car xs))) (promote-slots (cdr xs) (put out (car e) (cdr e))))))
-
+    (if (null xs) out (let ((e (car xs))) (promote-slots (cdr xs) (put out (car e) (cdr e))))))
   ;; Replaces or removes an existing short slot, sharing every cell after it.
   (def- (edit-slot a) ((xs (list (pair i64 a))) (num i64) (v (? a))) -> (list (pair i64 a))
     (if (null xs) nil
       (let ((e (car xs)))
-        (if (fx= (car e) num) (if (null v) (cdr xs) (cons (cons num v) (cdr xs)))
-          (cons e (edit-slot (cdr xs) num v))))))
-
+        (if (fx= (car e) num) (if (null v) (cdr xs) (cons (cons num v) (cdr xs))) (cons e (edit-slot (cdr xs) num v))))))
   ;; New short slots are prepended in constant time; replacement never changes insertion stamps.
   (def (slots-write a) ((slots (SlotTable a)) (num i64) (v a) (stamp i64) (fresh bool)) -> (SlotTable a)
-    (cond ((mapp slots) (put slots num v))
-          ((not fresh) (edit-slot slots num v))
-          ((fx< stamp 16) (cons (cons num v) slots))
-          (t (put (promote-slots slots (map)) num v))))
-
+    (cond ((mapp slots) (put slots num v)) ((not fresh) (edit-slot slots num v))
+          ((fx< stamp 16) (cons (cons num v) slots)) (t (put (promote-slots slots (map)) num v))))
   ;; Deletes a slot without converting the small representation.
-  (def (slots-del a) ((slots (SlotTable a)) (num i64)) -> (SlotTable a)
-    (if (mapp slots) (del slots num) (edit-slot slots num nil)))
-
+  (def (slots-del a) ((slots (SlotTable a)) (num i64)) -> (SlotTable a) (if (mapp slots) (del slots num) (edit-slot slots num nil)))
   ;; Inserts a key in bounded numeric order; usually it is the next smallest key.
   (def- insert-num ((num i64) (xs (list i64))) -> (list i64)
-    (if (or (null xs) (fx< num (car xs))) (cons num xs)
-      (cons (car xs) (insert-num num (cdr xs)))))
-
+    (if (or (null xs) (fx< num (car xs))) (cons num xs) (cons (car xs) (insert-num num (cdr xs)))))
   ;; Recovers canonical order from at most 16 live entries.
   (def- (small-keys a) ((xs (list (pair i64 a))) (out (list i64))) -> (list i64)
     (if (null xs) out (small-keys (cdr xs) (insert-num (car (car xs)) out))))
-
   ;; Returns numeric order regardless of representation and insertion order.
-  (def (slots-keys a) ((slots (SlotTable a))) -> (list i64)
-    (if (mapp slots) (map-keys slots) (small-keys slots nil)))
+  (def (slots-keys a) ((slots (SlotTable a))) -> (list i64) (if (mapp slots) (map-keys slots) (small-keys slots nil)))
 
   ;; Inserts a small-table entry in order without allocating a duplicate key/value pair.
   (def- (insert-slot a) ((item (pair i64 a)) (num i64) (xs (list (pair i64 a)))) -> (list (pair i64 a))
@@ -683,10 +651,22 @@
                         (if (and (fx> lb0 0) (fx< lb0 128))
                           (let ((a (fx+ q 1)) (b (fx+ (fx+ q 1) lb0)))
                             (if (or (fx> b ep) (fx>= a 16777216)) (pb-leaf-done tv p ep ti bud fm)
-                              (let ((bud2 (if (and (fx>= lb0 8) (fx<= lb0 16) (fx>= b1 lb0)
-                                                   (u64= (u64-and (u64-or (bytes-u64-at s a) (bytes-u64-at s (fx- b 8))) (pb-msb8)) 0))
-                                            (fx- b1 lb0)
-                                            (pack-u32-check s a b b1))))
+                              (let ((bud2 (cond
+                                            ((and (fx= lb0 24) (fx>= b1 12)
+                                                  (let ((w0 (bytes-u64-at s a)) (w1 (bytes-u64-at s (fx+ a 8))) (w2 (bytes-u64-at s (fx+ a 16))))
+                                                    (and (u64= (u64-or (u64-xor (u64-and w0 (pb-msb8)) 36029346783166592)
+                                                                       (u64-or (u64-xor (u64-and w1 (pb-msb8)) 36029346783166592)
+                                                                               (u64-xor (u64-and w2 (pb-msb8)) 36029346783166592))) 0)
+                                                         (u64= (u64-and (u64-and (u64+ (u64-and w0 9151454082924314368) 9151454082924314368)
+                                                                                 (u64-and (u64+ (u64-and w1 9151454082924314368) 9151454082924314368)
+                                                                                          (u64+ (u64-and w2 9151454082924314368) 9151454082924314368)))
+                                                                        9223512776490647552)
+                                                               9223512776490647552))))
+                                             (fx- b1 12))
+                                            ((and (fx>= lb0 8) (fx<= lb0 16) (fx>= b1 lb0)
+                                                  (u64= (u64-and (u64-or (bytes-u64-at s a) (bytes-u64-at s (fx- b 8))) (pb-msb8)) 0))
+                                             (fx- b1 lb0))
+                                            (t (pack-u32-check s a b b1)))))
                                 (if (fx>= bud2 0)
                                   (pb-leaf-scan (put tv ti (fxor 7 (fxor (fxshl tb 4) (fxor (fxshl lb0 11) (fxshl a 35))))) f16 s b ep (fx+ ti 1) bud2 fm1)
                                   (pb-leaf-done tv p ep ti bud fm)))))
@@ -1007,11 +987,8 @@
                          ((and (fx< n 128) (fx= off (fx+ end 2)) (fx= (bytes-u16-at src end) (fxor tag (fxshl n 8))))
                           (pb-k7-run-end src tv (fx+ i 1) e2 (fx- rem (fx+ n 2)) tlim))
                          ((and (fx>= n 128) (fx= off (fx+ end 3))
-                               (if (fx<= (fx+ end 4) slen)
-                                 (fx= (fxand (bytes-u32-at src end) 16777215)
-                                      (fxor tag (fxor (fxshl (fxor 128 (fxand n 127)) 8) (fxshl (fxshr n 7) 16))))
-                                 (and (fx= (bytes-u16-at src end) (fxor tag (fxshl (fxor 128 (fxand n 127)) 8)))
-                                      (fx= (byte src (fx+ end 2)) (fxshr n 7)))))
+                               (fx= (fxand (bytes-u32-at src end) 16777215)
+                                    (fxor tag (fxor (fxshl (fxor 128 (fxand n 127)) 8) (fxshl (fxshr n 7) 16)))))
                           (pb-k7-run-end src tv (fx+ i 1) e2 (fx- rem (fx+ n 3)) tlim))
                          (t (values i end rem)))))))
                 ((and (fx= k 0) (fx< (fx+ i 1) tlen) (fx<= 10 rem))
@@ -1062,8 +1039,7 @@
                                   (q1 (u64-or (fxor (fxshr lo1 16) (fxor (fxshl hi1 16) (fxshl t2 48))) (u64-shl (fxand lo2 255) 56)))
                                   (q2 (fxor (fxshr lo2 8) (fxshl hi2 24))))
                              (if (and (fx= (fxshr (fxor lo1 lo2) 32) 0)
-                                      (u64= (bytes-u64-at src end) q0)
-                                      (u64= (bytes-u64-at src (fx+ end 8)) q1)
+                                      (u64= (u64-or (u64-xor (bytes-u64-at src end) q0) (u64-xor (bytes-u64-at src (fx+ end 8)) q1)) 0)
                                       (fx= (bytes-u56-at src (fx+ end 16)) q2))
                                (pb-k7-run-end src tv (fx+ i 5) (fx+ end 23) (fx- rem 23) tlim)
                                (values i end rem))))
@@ -1076,19 +1052,22 @@
                 ((and (fx= k 2) (fx< (fxshr w 4) 128) (fx< (fx+ i 1) tlen) (fx<= 14 rem))
                  (let ((tag (fxshr w 4)) (sv (i64-vec-ref tv (fx+ i 1))))
                    (if (and (fx>= sv -2199023255552) (fx< sv 2199023255552)
-                            (or (fx>= sv 134217728) (fx< sv -134217728)))
+                            (or (fx>= sv 1048576) (fx< sv -1048576)))
                      (let* ((zz (fxxor (fxshl sv 1) (fxshr sv 60)))
                             (w0 (fxor 2155905152 (fxor (fxor (fxand zz 127) (fxshl (fxand (fxshr zz 7) 127) 8))
                                                        (fxor (fxshl (fxand (fxshr zz 14) 127) 16) (fxshl (fxand (fxshr zz 21) 127) 24)))))
                             (r4 (fxshr zz 28)))
                        (cond
-                         ((and (fx< r4 128) (fx<= (fx+ end 6) slen)
+                         ((and (fx> r4 0) (fx< r4 128) (fx<= (fx+ end 6) slen)
                                (fx= (bytes-u32-at src end) (fxor tag (fxshl (fxand w0 16777215) 8)))
                                (fx= (bytes-u16-at src (fx+ end 4)) (fxor (fxshr w0 24) (fxshl r4 8))))
                           (pb-k7-run-end src tv (fx+ i 2) (fx+ end 6) (fx- rem 6) tlim))
                          ((and (fx>= r4 128) (fx<= (fx+ end 7) slen)
                                (fx= (bytes-u56-at src end) (fxor tag (fxor (fxshl w0 8) (fxor (fxshl (fxor 128 (fxand r4 127)) 40) (fxshl (fxshr r4 7) 48))))))
                           (pb-k7-run-end src tv (fx+ i 2) (fx+ end 7) (fx- rem 7) tlim))
+                         ((and (fx= r4 0) (fx<= (fx+ end 5) slen)
+                               (fx= (byte src end) tag) (fx= (bytes-u32-at src (fx+ end 1)) (fxxor w0 2147483648)))
+                          (pb-k7-run-end src tv (fx+ i 2) (fx+ end 5) (fx- rem 5) tlim))
                          (t (values i end rem))))
                      (values i end rem))))
                 ((and (fx= k 6) (fx< (fx+ i 1) tlen) (fx<= 13 rem) (fx<= (fx+ end 9) slen))
@@ -1098,6 +1077,15 @@
                      (pb-k7-run-end src tv (fx+ i 2) (fx+ end 9) (fx- rem 9) tlim)
                      (values i end rem))))
                 (t (values i end rem)))))))))
+
+  ;; One-way 6-param self-tail-recursive 1024B L1D-hot wire-run chunk flusher (hands off once to pb-tape-emit-loop; zero mutual recursion).
+  (def- pb-k7-chunks! ((sb !strbuf) (src str) (tv i64-vec) (i i64) (rem i64) (tpos i64)) -> !strbuf
+    (let ((tlen (fxand tpos 268435455)) (pos (fxshr tpos 28)))
+      (if (fx>= i tlen) sb
+        (bind ((ni i64) (ne i64) (nr i64)) (pb-k7-run-end src tv i pos rem (fxor tlen (fxshl (fx+ pos 1024) 28)))
+          (if (and (fx> ni i) (fx< ne 134217728))
+            (pb-k7-chunks! (strbuf-push-slice! sb src pos ne) src tv ni nr (fxor tlen (fxshl ne 28)))
+            (pb-tape-emit-loop sb src tv i tlen rem))))))
 
   ;; Flat self-tail-recursive 6-param register-only 100%-validating Protobuf preorder tape emitter (O(1) stack under --wasm-no-tail-call).
   (def- pb-tape-emit-loop ((sb !strbuf) (src str) (tv i64-vec) (i i64) (tlen i64) (rem i64)) -> !strbuf
@@ -1185,12 +1173,16 @@
   (def pb-tape-emit ((src str) (tv i64-vec) (i i64) (tlen i64) (sb !strbuf)) -> !strbuf
     (if (or (fx< i 0) (fx< tlen 0) (fx> tlen (i64-vec-len tv)))
       (strbuf-clear! sb)
-      (let* ((slen (len src)) (l0 (strbuf-len sb))
+      (let* ((slen (len src))
+             (l0 (strbuf-len sb))
              (words (if (fx> tlen i) (fx- tlen i) 0))
              (slack (if (fx> words 4194304) 67108864 (fxshl words 4)))
              (cap0 (if (fx> slen (fx- 67108864 slack)) 67108864 (fx+ slen slack)))
              (rem (fx- cap0 l0)))
-        (if (fx< rem 0) (strbuf-clear! sb) (pb-tape-emit-loop sb src tv i tlen rem)))))
+        (cond
+          ((fx< rem 0) (strbuf-clear! sb))
+          ((fx< tlen 268435456) (pb-k7-chunks! sb src tv i rem tlen))
+          (t (pb-tape-emit-loop sb src tv i tlen rem))))))
 
   ;; Inner O(1)-skip top-level field search over validated tv[i..tlen), rejecting backward/forged jumps.
   (def- pb-tape-find-loop ((tv i64-vec) (i i64) (tlen i64) (target-num i64)) -> i64
