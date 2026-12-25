@@ -1571,7 +1571,7 @@
              (fx= op 53) (fx= op 59) (fx= op 60))
        2 0))
     ((fx>= op 192)
-     (cond ((or (fx= op 388) (fx= op 389) (fx= op 405)) 0) ((or (fx= op 196) (fx= op 197) (fx= op 262) (and (fx>= op 413) (fx<= op 418))) 1) (t 3)))
+     (cond ((or (fx= op 388) (fx= op 389) (fx= op 405)) 0) ((or (fx= op 195) (fx= op 196) (fx= op 197) (fx= op 262) (and (fx>= op 413) (fx<= op 418))) 1) (t 3)))
     (t (case op
          ((79 80 86 87 88 89 90 91 92 93 94 95 96 105 114 115 116 117 118 119 152 161 162 168 180 184 185) 1)
          ((81 82 83 84 85 97 98 99 100 101 102 106 107 108 109 110 111 112 113 121 122 123 124 125 126 127 128 129 130
@@ -1600,7 +1600,7 @@
     ((80 93) (fxshl 1 (nth 2 ins)))
     ((96 115 211) (fxshl 1 (nth 3 ins)))
     ((90 94 116 152 262) (fxor (fxshl 1 (fx+ 16 (nth 1 ins))) (fxshl 1 (nth 2 ins))))
-    ((86 87 88 89 91 117 118 119 184 185 413 414 415 416 417 418) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
+    ((86 87 88 89 91 117 118 119 184 185 195 413 414 415 416 417 418) (fxor (fxshl 1 (nth 1 ins)) (fxshl 1 (nth 2 ins))))
     ((161 162) (fxor (fxshl 1 (nth 1 ins)) (fxor (fxshl 1 (nth 2 ins)) (fxshl 1 (nth 3 ins)))))
     (168 (if (fx= (nth 1 ins) (nth 2 ins))
            (fxshl 1 (fx+ 16 (nth 1 ins)))
@@ -1621,7 +1621,7 @@
 ;; The XMM register an allowed scalar op writes, fully or partially, or -1 when it writes none.
 (def- xa-be-x64-xs-dst (ins)
   (case (car ins)
-    ((79 86 87 88 89 90 92 94 95 114 116 117 118 119 152 161 162 168 180 184 185 196 197 262 413 414 415 417 418) (nth 1 ins))
+    ((79 86 87 88 89 90 92 94 95 114 116 117 118 119 152 161 162 168 180 184 185 195 196 197 262 413 414 415 417 418) (nth 1 ins))
     (else -1)))
 
 ;; True for a scalar op whose only effect is writing the low lane of its first operand without reading it (a register

@@ -1686,7 +1686,7 @@
            (nused (put used-names ndname t))
            (ncur-vt (put cur-vt ndname (list -1 dty inst-facts -1 -1 op)))
            (nsubst (put inl-subst dname (list 'var ndname))))
-      (xa-air-opt-h-inline-rename-dsts (cdr cdsts) inst-facts op nused ncur-vt ncnt nsubst
+      (xa-air-opt-h-inline-rename-dsts (cdr cdsts) nil op nused ncur-vt ncnt nsubst
         (cons (list ndname dty) acc)))))
 
 ;; Remap an `"ffi-fast-<old-blk>"` site token through `bname-map` when cloning inline FFI blocks.

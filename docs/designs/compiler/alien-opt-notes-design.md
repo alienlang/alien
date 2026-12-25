@@ -120,7 +120,7 @@ Carries `final_kind in {slp, scalar_trace, none}`:
 <a id="6-bw-srcxa_air_opt_loop_bwaln-srcxa_air_opt_airl_baln"></a>
 ### 6. `bw` ([`src/air/opt/xa_air_opt_loop_bw.aln`](../../../src/air/opt/xa_air_opt_loop_bw.aln), [`src/air/opt/xa_air_opt_airl_b.aln`](../../../src/air/opt/xa_air_opt_airl_b.aln))
 - `fallback`: `ssa_dom_recheck_failed` (cleared only if second pass commits on same region).
-- `info`: `block_count_limit` (`> 3000`), `probe_budget_exhausted` (256 attempts), `round_or_growth_limit` (24 rounds).
+- `info`: `block_count_limit` (`> 8192`), `probe_budget_exhausted` (256 failed multi-site plans), `round_or_growth_limit` (24 rounds).
 
 <a id="7-pwf-srcxa_air_opt_pwfaln-srcxa_comp_recaln"></a>
 ### 7. `pwf` ([`src/air/opt/xa_air_opt_pwf.aln`](../../../src/air/opt/xa_air_opt_pwf.aln), [`src/comp/xa_comp_rec.aln`](../../../src/comp/xa_comp_rec.aln))

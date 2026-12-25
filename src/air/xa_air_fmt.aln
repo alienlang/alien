@@ -896,14 +896,14 @@
           (cons pname valord-rev)
           (fx+ vid 1))))))
 
-;; Registers an instruction's SSA destination bindings into the value table, rejecting duplicate names.
+;; Register each destination once. Only destination zero owns the instruction's facts.
 (def- xa-air-reg-dsts-valtbl (dsts op facts blk-id idx valtbl valord-rev vid)
   (if (null dsts)
     (xa-air-ok3 valtbl valord-rev vid)
     (let* ((d (car dsts)) (dname (nth 0 d)) (dty (nth 1 d)))
       (if (xa-sb-has-p dname valtbl)
         (xa-air-err (cat "air-parse: duplicate SSA value " dname))
-        (xa-air-reg-dsts-valtbl (cdr dsts) op facts blk-id idx
+        (xa-air-reg-dsts-valtbl (cdr dsts) op nil blk-id idx
           (xa-sb-put dname (list vid dty facts blk-id idx op) valtbl)
           (cons dname valord-rev)
           (fx+ vid 1))))))

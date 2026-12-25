@@ -2948,18 +2948,6 @@
   (if (null bps) (cons valord-rev vid)
     (xa-air-opt-rb-bp-ord (cdr bps) (cons (car (car bps)) valord-rev) (fx+ vid 1))))
 
-;; Inserts multi-destination instruction entries into unique `!map` `valtbl`.
-(def xa-air-opt-rb-dsts-m (ds iop ifacts (cur-b i64) (i i64) (vid i64) (valtbl !map)) -> !map
-  (if (null ds) valtbl
-    (let ((d (car ds)))
-      (xa-air-opt-rb-dsts-m (cdr ds) iop ifacts cur-b i (fx+ vid 1)
-        (put valtbl (car d) (list vid (cadr d) ifacts cur-b i iop))))))
-
-;; Appends multi-destination names onto `valord-rev` and returns `(valord-rev . next-vid)`.
-(def xa-air-opt-rb-dsts-ord (ds valord-rev (vid i64))
-  (if (null ds) (cons valord-rev vid)
-    (xa-air-opt-rb-dsts-ord (cdr ds) (cons (car (car ds)) valord-rev) (fx+ vid 1))))
-
 ;; Builds `blkidx` in place and renumbers blocks only when some block's id differs from its index.
 (def xa-air-opt-rb-renum-blks ((blocks vec) (b i64) (nb i64) acc (blkidx !map) chg)
   (if (fx>= b nb)

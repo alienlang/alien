@@ -1378,60 +1378,14 @@
 ;;; ============================================================================
 ;;; 9. Pure-ALU Diamond/Triangle/2-Ret If-Conversion -> l.select
 ;;; ============================================================================
-
-;; Whitelist of pure, trap-free, cheap scalar ALU opcodes safe to speculate across a branch into `l.select`.
-(def xa-air-opt-l-ic-op-ok-p (op)
-  (if (or (not (stringp op)) (fx< (len op) 4)) nil
-    (let ((b0 (byte op 0)))
-      (cond
-        ((fx= b0 108)
-         (and (fx= (byte op 1) 46)
-              (case (byte op 2)
-                (97 (or (equal op "l.add") (equal op "l.and"))) (101 (equal op "l.eq")) (102 (equal op "l.fix.word"))
-                (103 (or (equal op "l.gt") (equal op "l.ge"))) (108 (or (equal op "l.lt") (equal op "l.le"))) (109 (equal op "l.mul"))
-                (110 (or (equal op "l.neg") (equal op "l.not") (equal op "l.ne"))) (111 (equal op "l.or"))
-                (115 (or (equal op "l.select") (equal op "l.sub") (equal op "l.shl") (equal op "l.shr") (equal op "l.sar") (equal op "l.sext")))
-                (116 (equal op "l.trunc")) (117 (or (equal op "l.ult") (equal op "l.ule") (equal op "l.ugt") (equal op "l.uge")))
-                (118 (equal op "l.val.bits")) (120 (equal op "l.xor")) (122 (equal op "l.zext")) (else nil))))
-        ((fx= b0 104) (equal op "h.const"))
-        (t nil)))))
+;; Note: `xa-air-opt-l-ic-op-ok-p`, `xa-air-opt-l-ic-cmp-op-p`, `xa-air-opt-l-ic-arm-ok-p`,
+;; and `xa-air-opt-l-ic-fp-carried-chk` live in `src/air/opt/xa_air_opt_b_b.aln`.
 
 ;; Scalar value types accepted by `l.select` across x86-64, AArch64, and Wasm32 backends.
 (def- xa-air-opt-l-ic-sel-ty-p (ty)
   (let ((ts (if (stringp ty) ty (str ty))))
     (or (equal ts "i64") (equal ts "i32") (equal ts "i16") (equal ts "i8")
         (equal ts "b1") (equal ts "val") (equal ts "ptr") (equal ts "f64") (equal ts "f32"))))
-
-;; True when `op` is an integer comparison whose output fuses with an immediately following `l.select`.
-(def xa-air-opt-l-ic-cmp-op-p (op)
-  (or (equal op "l.eq") (equal op "l.ne") (equal op "l.lt") (equal op "l.le")
-      (equal op "l.gt") (equal op "l.ge") (equal op "l.ult") (equal op "l.ule")
-      (equal op "l.ugt") (equal op "l.uge")))
-
-;; Verify all instructions `i..n-1` of a candidate arm are pure, single-dst, trap-free scalar ALU ops.
-(def- xa-air-opt-l-ic-arm-ok-p (insts i n)
-  (if (fx>= i n)
-    t
-    (let* ((ins (vec-ref insts i))
-           (op0 (xa-air-inst-op ins))
-           (op (if (stringp op0) op0 (str op0)))
-           (dsts (xa-air-inst-dsts ins))
-           (args (xa-air-inst-args ins)))
-      (cond
-        ((not (and (pairp dsts) (null (cdr dsts)))) nil)
-        ((not (xa-air-opt-l-ic-op-ok-p op)) nil)
-        ((equal op "h.const")
-         (let ((a0 (if (pairp args) (car args) nil)))
-           (if (and (pairp a0) (or (eq (car a0) 'imm-i) (eq (car a0) 'imm-nil) (eq (car a0) 'imm-t)))
-             (xa-air-opt-l-ic-arm-ok-p insts (fx+ i 1) n)
-             nil)))
-        ((or (equal op "l.shl") (equal op "l.shr") (equal op "l.sar"))
-         (let ((a1 (if (and (pairp args) (pairp (cdr args))) (nth 1 args) nil)))
-           (if (and (pairp a1) (eq (car a1) 'imm-i) (xa-air-opt-l-dm-fx-p (nth 1 a1))
-                    (fx>= (nth 1 a1) 0) (fx< (nth 1 a1) 64))
-             (xa-air-opt-l-ic-arm-ok-p insts (fx+ i 1) n)
-             nil)))
-        (t (xa-air-opt-l-ic-arm-ok-p insts (fx+ i 1) n))))))
 
 ;; Strip branch-predicated facts/attrs from hoisted instructions (except unconditional `h.const` facts).
 (def- xa-air-opt-l-ic-strip-inst (ins)
@@ -1627,9 +1581,31 @@
          (args (if (null tm) nil (xa-air-term-args tm))))
     (if (and (equal op "ret") (pairp args) (null (cdr args))) (car args) nil)))
 
+;; Finalize a diamond or triangle join into `bj` with arms `ti`/`ei`, rejecting loop- or memory-carried FP selects.
+;; Returns `(cons (list new-blk dead-ids next-n used1) fp-flows1)` (with car = nil when rejected).
+(def- xa-air-opt-l-ic-finish-join (blk bj ti ei tas fas dids c-op c-name src blocks blkidx valtbl n used fp-flows)
+  (let* ((jps (xa-air-blk-params bj))
+         (fp-r (xa-air-opt-l-ic-fp-carried-chk blocks blkidx valtbl c-name ti ei jps tas fas fp-flows))
+         (flows1 (cdr fp-r)))
+    (if (car fp-r)
+      (cons nil flows1)
+      (let* ((tm0 (if (null ti) (map) (xa-air-opt-l-ic-arm-types ti 0 (vec-len ti) (map))))
+             (tm1 (if (null ei) tm0 (xa-air-opt-l-ic-arm-types ei 0 (vec-len ei) tm0)))
+             (fm0 (if (null ti) (map) (xa-air-opt-l-ic-arm-fix ti 0 (vec-len ti) valtbl (map))))
+             (fm1 (if (null ei) fm0 (xa-air-opt-l-ic-arm-fix ei 0 (vec-len ei) valtbl fm0)))
+             (sr (xa-air-opt-l-ic-build-sels c-op jps tas fas src valtbl blkidx tm1 fm1 n used nil nil)))
+        (if (null sr)
+          (cons nil flows1)
+          (let* ((ninsts (xa-air-opt-l-ic-splice-insts (xa-air-blk-insts blk) c-name ti ei (nth 0 sr)))
+                 (nterm (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-blk-name bj) (nth 1 sr))) src nil)))
+            (cons (list (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
+                          ninsts nterm (xa-air-blk-attrs blk))
+                        dids (nth 2 sr) (nth 3 sr))
+                  flows1)))))))
+
 ;; Attempt to if-convert block `b` into straight-line `l.select` (diamond to J, triangle to J, or 2-ret diamond).
-;; Returns `(list new-blk dead-ids next-n used1)` or nil.
-(def- xa-air-opt-l-ic-try-blk (blk b (blocks vec) blkidx valtbl ic dead mod-m n used)
+;; Returns `(cons (list new-blk dead-ids next-n used1) fp-flows1)` (with car = nil if unchanged).
+(def- xa-air-opt-l-ic-try-blk (blk b (blocks vec) blkidx valtbl ic dead mod-m n used fp-flows)
   (let* ((tm (vec-ref blk 5)) (targs (if (null tm) nil
            (let* ((o (vec-ref tm 1)) (op (if (stringp o) o (str o))))
              (if (and (fx= (len op) 2) (fx= (byte op 0) 98) (fx= (byte op 1) 114)) (vec-ref tm 2) nil)))))
@@ -1637,7 +1613,7 @@
                   (eq (xa-air-v-op-tag (car targs)) 'var)
                   (eq (xa-air-v-op-tag (cadr targs)) 'blk-ref)
                   (eq (xa-air-v-op-tag (car (cddr targs))) 'blk-ref)))
-      nil
+      (cons nil fp-flows)
       (let* ((c-op (nth 0 targs))
              (c-name (xa-air-v-op-arg1 c-op))
              (t-ref (nth 1 targs))
@@ -1648,7 +1624,7 @@
              (e-ea (nth 2 e-ref))
              (src (xa-air-term-src tm)))
         (if (or (null t-id) (null e-id) (fx= t-id b) (fx= e-id b))
-          nil
+          (cons nil fp-flows)
           (let* ((bt (vec-ref blocks t-id))
                  (be (vec-ref blocks e-id))
                  (t-ok (and (null t-ea) (xa-air-opt-l-ic-valid-arm-p bt t-id b ic dead mod-m)))
@@ -1658,75 +1634,39 @@
             (cond
               ;; Case 1: Full diamond T->J, E->J
               ((and t-ok e-ok (not (fx= t-id e-id)) (not (null tj)) (not (null ej)) (fx= (car tj) (car ej)))
-               (let* ((j-id (car tj))
-                      (bj (vec-ref blocks j-id))
-                      (jps (xa-air-blk-params bj))
-                      (ti (xa-air-blk-insts bt))
-                      (ei (xa-air-blk-insts be)))
+               (let* ((j-id (car tj)) (bj (vec-ref blocks j-id)) (jps (xa-air-blk-params bj))
+                      (ti (xa-air-blk-insts bt)) (ei (xa-air-blk-insts be)))
                  (if (and (not (fx= j-id b)) (not (fx= j-id 0)) (not (fx= j-id t-id)) (not (fx= j-id e-id))
-                          (pairp jps) (fx<= (xa-list-len jps) 2)
-                          (fx<= (fx+ (vec-len ti) (vec-len ei)) 14))
-                   (let* ((tm1 (xa-air-opt-l-ic-arm-types ei 0 (vec-len ei)
-                                 (xa-air-opt-l-ic-arm-types ti 0 (vec-len ti) (map))))
-                          (fm1 (xa-air-opt-l-ic-arm-fix ei 0 (vec-len ei) valtbl
-                                 (xa-air-opt-l-ic-arm-fix ti 0 (vec-len ti) valtbl (map))))
-                          (sr (xa-air-opt-l-ic-build-sels c-op jps (cdr tj) (cdr ej) src valtbl blkidx tm1 fm1 n used nil nil)))
-                     (if (null sr)
-                       nil
-                       (let* ((ninsts (xa-air-opt-l-ic-splice-insts (xa-air-blk-insts blk) c-name ti ei (nth 0 sr)))
-                              (nterm (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-blk-name bj) (nth 1 sr))) src nil)))
-                         (list (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                 ninsts nterm (xa-air-blk-attrs blk))
-                               (list t-id e-id) (nth 2 sr) (nth 3 sr)))))
-                   nil)))
+                          (pairp jps) (fx<= (xa-list-len jps) 2) (fx<= (fx+ (vec-len ti) (vec-len ei)) 14))
+                   (xa-air-opt-l-ic-finish-join blk bj ti ei (cdr tj) (cdr ej) (list t-id e-id)
+                     c-op c-name src blocks blkidx valtbl n used fp-flows)
+                   (cons nil fp-flows))))
               ;; Case 2: 2-ret diamond T->ret vt, E->ret ve (single-pred or shared 1-inst const ret)
               ((and (null t-ea) (null e-ea) (not (fx= t-id e-id))
                     (not (null (xa-air-opt-l-ic-ret1 bt))) (not (null (xa-air-opt-l-ic-ret1 be))))
-               (xa-air-opt-l-ic-try-ret2-shared blk b bt be t-id e-id t-ok e-ok c-op c-name src valtbl blkidx dead mod-m n used))
+               (cons (xa-air-opt-l-ic-try-ret2-shared blk b bt be t-id e-id t-ok e-ok c-op c-name src valtbl blkidx dead mod-m n used) fp-flows))
               ;; Case 3: Triangle T->J, direct E==J
               ((and t-ok (not (null tj)) (fx= (car tj) e-id) (not (fx= e-id 0)))
                (let* ((bj be) (jps (xa-air-blk-params bj)) (ti (xa-air-blk-insts bt)))
                  (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ti c-name e-ea)))
-                   (let* ((tm1 (xa-air-opt-l-ic-arm-types ti 0 (vec-len ti) (map)))
-                          (fm1 (xa-air-opt-l-ic-arm-fix ti 0 (vec-len ti) valtbl (map)))
-                          (sr (xa-air-opt-l-ic-build-sels c-op jps (cdr tj) e-ea src valtbl blkidx tm1 fm1 n used nil nil)))
-                     (if (null sr)
-                       nil
-                       (let* ((ninsts (xa-air-opt-l-ic-splice-insts (xa-air-blk-insts blk) c-name ti nil (nth 0 sr)))
-                              (nterm (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-blk-name bj) (nth 1 sr))) src nil)))
-                         (list (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                 ninsts nterm (xa-air-blk-attrs blk))
-                               (list t-id) (nth 2 sr) (nth 3 sr)))))
-                   nil)))
+                   (xa-air-opt-l-ic-finish-join blk bj ti nil (cdr tj) e-ea (list t-id)
+                     c-op c-name src blocks blkidx valtbl n used fp-flows)
+                   (cons nil fp-flows))))
               ;; Case 4: Triangle direct T==J, E->J
               ((and e-ok (not (null ej)) (fx= (car ej) t-id) (not (fx= t-id 0)))
                (let* ((bj bt) (jps (xa-air-blk-params bj)) (ei (xa-air-blk-insts be)))
                  (if (and (pairp jps) (fx<= (xa-list-len jps) 2) (not (xa-air-opt-l-ic-mul-guard-p blk ei c-name t-ea)))
-                   (let* ((tm1 (xa-air-opt-l-ic-arm-types ei 0 (vec-len ei) (map)))
-                          (fm1 (xa-air-opt-l-ic-arm-fix ei 0 (vec-len ei) valtbl (map)))
-                          (sr (xa-air-opt-l-ic-build-sels c-op jps t-ea (cdr ej) src valtbl blkidx tm1 fm1 n used nil nil)))
-                     (if (null sr)
-                       nil
-                       (let* ((ninsts (xa-air-opt-l-ic-splice-insts (xa-air-blk-insts blk) c-name nil ei (nth 0 sr)))
-                              (nterm (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-blk-name bj) (nth 1 sr))) src nil)))
-                         (list (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                 ninsts nterm (xa-air-blk-attrs blk))
-                               (list e-id) (nth 2 sr) (nth 3 sr)))))
-                   nil)))
+                   (xa-air-opt-l-ic-finish-join blk bj nil ei t-ea (cdr ej) (list e-id)
+                     c-op c-name src blocks blkidx valtbl n used fp-flows)
+                   (cons nil fp-flows))))
               ;; Case 5: Direct 0-inst diamond br c (J t-ea) (J e-ea)
               ((and (fx= t-id e-id) (not (fx= t-id 0)))
                (let* ((bj bt) (jps (xa-air-blk-params bj)))
                  (if (and (pairp jps) (fx<= (xa-list-len jps) 2))
-                   (let ((sr (xa-air-opt-l-ic-build-sels c-op jps t-ea e-ea src valtbl blkidx (map) (map) n used nil nil)))
-                     (if (null sr)
-                       nil
-                       (let* ((ninsts (xa-air-opt-l-ic-splice-insts (xa-air-blk-insts blk) c-name nil nil (nth 0 sr)))
-                              (nterm (xa-air-mk-term "jump" (list (xa-air-bref (xa-air-blk-name bj) (nth 1 sr))) src nil)))
-                         (list (xa-air-mk-blk (xa-air-blk-id blk) (xa-air-blk-name blk) (xa-air-blk-params blk)
-                                 ninsts nterm (xa-air-blk-attrs blk))
-                               nil (nth 2 sr) (nth 3 sr)))))
-                   nil)))
-              (t nil))))))))
+                   (xa-air-opt-l-ic-finish-join blk bj nil nil t-ea e-ea nil
+                     c-op c-name src blocks blkidx valtbl n used fp-flows)
+                   (cons nil fp-flows))))
+              (t (cons nil fp-flows)))))))))
 
 ;; Compute incoming edge count map across all blocks `b..nb-1`.
 (def xa-air-opt-l-ic-incnts (blocks b nb blkidx ic)
@@ -1737,17 +1677,18 @@
         (if (null tm) ic (xa-air-opt-l-fd-incnt-ops (xa-air-term-args tm) blkidx ic))))))
 
 ;; Scan all blocks for one if-conversion pass: `(list blks-m changed)`.
-(def- xa-air-opt-l-ic-scan (blocks b nb blkidx valtbl ic dead mod-m n used chg)
+(def- xa-air-opt-l-ic-scan (blocks b nb blkidx valtbl ic dead mod-m n used chg fp-flows)
   (cond
     ((fx>= b nb) (cons mod-m chg))
-    ((has dead b) (xa-air-opt-l-ic-scan blocks (fx+ b 1) nb blkidx valtbl ic dead mod-m n used chg))
+    ((has dead b) (xa-air-opt-l-ic-scan blocks (fx+ b 1) nb blkidx valtbl ic dead mod-m n used chg fp-flows))
     (t
-     (let ((r (xa-air-opt-l-ic-try-blk (vec-ref blocks b) b blocks blkidx valtbl ic dead mod-m n used)))
+     (let* ((res (xa-air-opt-l-ic-try-blk (vec-ref blocks b) b blocks blkidx valtbl ic dead mod-m n used fp-flows))
+            (r (car res)) (fl1 (cdr res)))
        (if (null r)
-         (xa-air-opt-l-ic-scan blocks (fx+ b 1) nb blkidx valtbl ic dead mod-m n used chg)
+         (xa-air-opt-l-ic-scan blocks (fx+ b 1) nb blkidx valtbl ic dead mod-m n used chg fl1)
          (xa-air-opt-l-ic-scan blocks (fx+ b 1) nb blkidx valtbl ic
            (xa-obj-x64-str-set (nth 1 r) dead)
-           (put mod-m b (nth 0 r)) (nth 2 r) (nth 3 r) t))))))
+           (put mod-m b (nth 0 r)) (nth 2 r) (nth 3 r) t fl1))))))
 
 ;; True when any instruction in `insts[i..n)` is `h.case`.
 (def- xa-air-opt-l-ic-insts-hcase-p ((insts vec) (i i64) (n i64)) -> bool
@@ -1769,7 +1710,7 @@
       (let* ((blkidx (xa-air-fn-blkidx fn))
              (valtbl (xa-air-fn-valtbl fn))
              (ic (xa-air-opt-l-dp-pred-counts-v blocks nb blkidx nil))
-             (r (xa-air-opt-l-ic-scan blocks 0 nb blkidx valtbl ic (map) (map) 0 (map) nil)))
+             (r (xa-air-opt-l-ic-scan blocks 0 nb blkidx valtbl ic (map) (map) 0 (map) nil nil)))
         (if (null (cdr r))
           fn
           (let* ((nblks (xa-air-opt-h-merge-blks blocks 0 nb (car r) nil))

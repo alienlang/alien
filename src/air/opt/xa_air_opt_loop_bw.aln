@@ -50,24 +50,26 @@
                     (if (or (fx>= c 7) (not (pairp e))) c
                       (let ((ty (cadr e))) (if (or (eq ty 'f64) (and (stringp ty) (equal ty "f64"))) (fx+ c 1) c))))
           0 vt) 7))
-;; Function context #(blocks blkidx valtbl preds rpo idom has-f64-7 rpo-num) in the layout of xa-air-opt-loop-fcx.
+;; Function context #(blocks blkidx valtbl preds rpo idom (euler . has-f64-7) rpo-num) in the 8-slot layout of
+;; xa-air-opt-loop-fcx (exact length 8 so xa-air-opt-loop-dblk never treats slot 8 as an LSR map).
 (def- xa-air-opt-bw-cx (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (blkidx (xa-air-fn-blkidx fn))
-         (vt (xa-air-fn-valtbl fn)) (pri (xa-air-opt-blks-pri-v blocks blkidx)))
-    (vec blocks blkidx vt (nth 0 pri) (nth 1 pri) (nth 2 pri) (xa-air-opt-bw-has-7-f64-p vt) (nth 3 pri))))
+         (nb (vec-len blocks)) (vt (xa-air-fn-valtbl fn))
+         (pri (xa-air-opt-blks-pri-v blocks blkidx)) (idv (nth 2 pri)))
+    (vec blocks blkidx vt (nth 0 pri) (nth 1 pri) idv
+      (cons (xa-air-v-dom-euler idv nb) (xa-air-opt-bw-has-7-f64-p vt)) (nth 3 pri))))
 ;; Block record of block id `b`.
 (def xa-air-opt-bw-blk ((b i64) cx) (vec-ref (vec-ref cx 0) b))
 ;; Block id of the target of operand `r` when it is a `blk-ref`, else nil.
 (def xa-air-opt-bw-rid (r cx) (if (xa-air-opt-loop-ref-p r) (get (vec-ref cx 1) (nth 1 r)) nil))
 ;; True when block id `b` carries the `cold` attribute.
-(def- xa-air-opt-bw-cold-p (b cx)
+(def xa-air-opt-bw-cold-p (b cx)
   (and (numberp b) (xa-air-opt-licm-tag-p (xa-air-blk-attrs (xa-air-opt-bw-blk b cx)) "cold")))
 ;; `(root . k)` when |k| < 2^20, else nil.
-(def- xa-air-opt-bw-lk (root k) (if (and (< k 1048576) (> k -1048576)) (cons root k) nil))
-;; `(root . k)` of integer operand `a` read as `root + k` (wrapping) through `l.add`/`l.sub` of constants and the
-;; `l.val.bits` of a `tag0` `l.fix.word` (see the section notes), |k| < 2^20: root is an SSA name, `(bits x)` for the
-;; raw word of a non-pointer value x (one root however many `l.val.bits x` compute it), or nil for a constant.
-(def- xa-air-opt-bw-lin (a cx k (d i64))
+(def xa-air-opt-bw-lk (root k) (if (and (< k 1048576) (> k -1048576)) (cons root k) nil))
+;; `(root . k)` of integer operand `a` read as `root + k` (wrapping) through `l.add`/`l.sub` of constants,
+;; `(l.shl (root + d) 3)`, and `l.val.bits` of a `tag0` `l.fix.word`, |k| < 2^20.
+(def xa-air-opt-bw-lin (a cx k (d i64))
   (let ((c (xa-air-opt-loop-imm a)))
     (cond
       ((not (null c)) (xa-air-opt-bw-lk nil (+ k c)))
@@ -86,6 +88,9 @@
             (xa-air-opt-bw-lin (nth 1 as) cx (+ k c0) (fx+ d 1)))
            ((and (equal op "l.sub") (numberp c1) (xa-air-opt-licm-var-p (nth 0 as)))
             (xa-air-opt-bw-lin (nth 0 as) cx (- k c1) (fx+ d 1)))
+           ((and (equal op "l.shl") (equal c1 3) (xa-air-opt-licm-var-p (nth 0 as)))
+            (let ((s3 (xa-air-opt-bw-shl3-lin (nth 0 as) cx k d)))
+              (if (null s3) (xa-air-opt-bw-lk (nth 1 a) k) s3)))
            ((and (equal op "l.or") (numberp c1) (xa-air-opt-or-disjoint-p (nth 0 as) c1 cx))
             (xa-air-opt-bw-lin (nth 0 as) cx (+ k c1) (fx+ d 1)))
            ((and (equal op "l.or") (numberp c0) (xa-air-opt-or-disjoint-p (nth 1 as) c0 cx))
@@ -102,18 +107,21 @@
   (let ((ins (if (xa-air-opt-licm-var-p a) (xa-air-opt-loop-def (nth 1 a) cx) nil)))
     (and (not (null ins)) (equal (xa-air-opt-licm-opstr (xa-air-inst-op ins)) "l.fix.word")
          (fx= (xa-list-len (xa-air-inst-args ins)) 1) (xa-air-opt-tags-has-p (xa-air-inst-attrs ins) "tag0"))))
+;; Only a parameter or the first result of a defining instruction can own its value facts.
+(def xa-air-opt-bw-owned-facts (vn cx)
+  (xa-air-opt-val-owned-facts vn (vec-ref cx 0) (vec-ref cx 2)))
 ;; True when `val` value `vn` is a proven non-pointer word (a fixnum or immediate fact, or an `l.fix.word` or integer
 ;; or nil `h.const` definition): a moving GC changes a pointer's bits, so only such a value has one `(bits x)` root.
 (def xa-air-opt-bw-nonptr-p (vn cx)
   (let ((ins (xa-air-opt-loop-def vn cx)))
-    (or (xa-air-opt-licm-nonptr-facts-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2)))
+    (or (xa-air-opt-licm-nonptr-facts-p (xa-air-opt-bw-owned-facts vn cx))
         (and (not (null ins))
              (xa-air-opt-licm-nonptr-def-p (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (xa-air-inst-args ins))))))
 ;; True when the facts of SSA value `vn` prove a packed vector, whose element count at +3 never changes, or a
 ;; dominator of block `b` proves a packed or plain vector by a subtag test (xa-air-opt-bw-kind-dom-p). A `(kind vec)`
 ;; fact alone does not do: it also holds for a raw struct (subtags 120 and 152), whose word at +3 is no length.
 (def- xa-air-opt-bw-vec-p (vn (b i64) cx)
-  (or (xa-air-opt-licm-pvec-kind-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2)))
+  (or (xa-air-opt-licm-pvec-kind-p (xa-air-opt-bw-owned-facts vn cx))
       (xa-air-opt-bw-kind-dom-p (xa-air-opt-bw-unref vn cx 0) 0 b cx 64)))
 ;; Root of SSA name `vn` through `h.refine` copies.
 (def- xa-air-opt-bw-unref (vn cx (d i64))
@@ -164,17 +172,21 @@
        (xa-air-dual-str-mem-p (str (nth 1 o))
          (list "rt_fbip_f64_vec_set" "rt_fbip_i64_vec_set" "rt_fbip_i32_vec_set" "rt_fbip_f32_vec_set"
                "rt_fbip_u8_vec_set" "rt_fbip_u8_vec_set_u16" "rt_fbip_u8_vec_set_u32" "rt_fbip_u8_vec_set_u56" "rt_fbip_u8_vec_set_u64"))))
-;; Length root of SSA name `vn`: the value whose element count it shares, through `h.refine` copies, setter slow
-;; paths (xa-air-opt-bw-lset-p) and block parameters whose incoming values all share one root; `vn` itself
-;; otherwise. A parameter met again while it is being resolved (`stk`) keeps its own name, so a loop-carried vector
-;; is its own root. The root of every value a parameter receives dominates each edge into it, so between the root's
-;; definition and any use of the parameter the root is never redefined without the parameter being set again.
-(def- xa-air-opt-bw-lroot (vn cx (d i64) stk)
+;; Length root of SSA name `vn` with cycle-safe DAG memoization `memo`, returning `(list root hit-stk memo1)`.
+(def- xa-air-opt-bw-lroot-m (vn cx (d i64) stk memo)
   (let ((p (xa-air-opt-bw-peel vn cx 0)))
     (cond
-      ((or (fx> d 6) (xa-air-dual-str-mem-p p stk)) p)
-      ((null (xa-air-opt-loop-def-op (xa-air-vop p) cx)) (xa-air-opt-bw-plroot p cx d stk))
-      (t p))))
+      ((xa-air-dual-str-mem-p p stk) (list p t memo))
+      ((fx> d 6) (list p nil memo))
+      ((has memo p) (list (get memo p) nil memo))
+      ((null (xa-air-opt-loop-def-op (xa-air-vop p) cx))
+       (let* ((res (xa-air-opt-bw-plroot-m p cx d stk memo))
+              (r (nth 0 res)) (cyc (nth 1 res)) (m1 (nth 2 res)))
+         (list r cyc (if cyc m1 (put m1 p r)))))
+      (t (list p nil memo)))))
+;; Length root of SSA name `vn` (wrapper over memoized `xa-air-opt-bw-lroot-m`).
+(def- xa-air-opt-bw-lroot (vn cx (d i64) stk)
+  (nth 0 (xa-air-opt-bw-lroot-m vn cx d stk (map))))
 ;; Name `vn` past `h.refine` copies and setter slow paths (the steps of xa-air-opt-bw-lroot through instructions).
 (def- xa-air-opt-bw-peel (vn cx (d i64))
   (let* ((r (xa-air-vop vn))
@@ -185,25 +197,26 @@
       ((and (equal op "call.rt") (xa-air-opt-bw-lset-p (car as)) (pairp (cdr as)) (xa-air-opt-licm-var-p (nth 1 as)))
        (xa-air-opt-bw-peel (nth 1 (nth 1 as)) cx (fx+ d 1)))
       (t vn))))
-;; Length root of block parameter `vn` (xa-air-opt-bw-lroot): the root all its incoming values share, else `vn`. A
-;; parameter of the entry block is its own root: the function's arguments reach it too, along no edge, and a self
-;; tail call can make the entry block a loop header whose only edges are back edges (functions with handler blocks,
-;; also entered along no edge, never reach this pass).
-(def- xa-air-opt-bw-plroot (vn cx (d i64) stk)
+;; Length root of block parameter `vn` with O(K) hash deduplication and DAG memoization: `(list root hit-stk memo1)`.
+(def- xa-air-opt-bw-plroot-m (vn cx (d i64) stk memo)
   (let* ((b (xa-air-opt-loop-dblk vn cx))
          (blk (if (and (numberp b) (not (fx= b 0))) (xa-air-opt-bw-blk b cx) nil))
          (j (if (null blk) nil (xa-air-opt-bw-pidx (xa-air-blk-params blk) vn 0)))
          (args (if (null j) nil (xa-air-opt-bw-in-args (xa-air-opt-dp-preds-at (vec-ref cx 3) b) (xa-air-blk-name blk) j cx nil)))
-         (ns (if (null args) nil (xa-air-opt-bw-peel-all args cx nil)))
-         (r (if (null ns) nil (xa-air-opt-bw-lroot-all ns cx (fx+ d 1) (cons vn stk) nil))))
-    (if (stringp r) r vn)))
-;; Distinct names (xa-air-opt-bw-peel) of the operands `as`, onto `acc`; nil when one is not an SSA name.
-(def- xa-air-opt-bw-peel-all (as cx acc)
+         (ns (if (null args) nil (xa-air-opt-bw-peel-all args cx (map) nil))))
+    (if (null ns)
+      (list vn nil memo)
+      (let ((res (xa-air-opt-bw-lroot-all ns cx (fx+ d 1) (cons vn stk) nil nil memo)))
+        (list (if (stringp (nth 0 res)) (nth 0 res) vn) (nth 1 res) (nth 2 res))))))
+;; Distinct names (xa-air-opt-bw-peel) of operands `as` in O(K) via hash map `seen`; nil when one is not an SSA name.
+(def- xa-air-opt-bw-peel-all (as cx seen acc)
   (cond
     ((null as) acc)
     ((not (xa-air-opt-licm-var-p (car as))) nil)
     (t (let ((p (xa-air-opt-bw-peel (nth 1 (car as)) cx 0)))
-         (xa-air-opt-bw-peel-all (cdr as) cx (if (xa-air-dual-str-mem-p p acc) acc (cons p acc)))))))
+         (if (has seen p)
+           (xa-air-opt-bw-peel-all (cdr as) cx seen acc)
+           (xa-air-opt-bw-peel-all (cdr as) cx (put seen p t) (cons p acc)))))))
 ;; Index of parameter `vn` in the `(name type ...)` entries `ps`, counting from `j`, or nil.
 (def xa-air-opt-bw-pidx (ps vn (j i64))
   (cond ((null ps) nil) ((equal (car (car ps)) vn) j) (t (xa-air-opt-bw-pidx (cdr ps) vn (fx+ j 1)))))
@@ -228,15 +241,18 @@
 ;; True when some element of list `xs` is nil.
 (def xa-air-opt-bw-any-nil-p (xs)
   (cond ((null xs) nil) ((null (car xs)) t) (t (xa-air-opt-bw-any-nil-p (cdr xs)))))
-;; Length root shared by every SSA name of `ns`, else nil.
-(def- xa-air-opt-bw-lroot-all (ns cx (d i64) stk r)
+;; Length root shared by every SSA name of `ns` with DAG memoization, returning `(list root-or-nil hit-stk memo1)`.
+(def- xa-air-opt-bw-lroot-all (ns cx (d i64) stk r cyc memo)
   (if (null ns)
-    r
-    (let ((x (xa-air-opt-bw-lroot (car ns) cx d stk)))
-      (if (or (null r) (equal x r)) (xa-air-opt-bw-lroot-all (cdr ns) cx d stk x) nil))))
+    (list r cyc memo)
+    (let* ((res (xa-air-opt-bw-lroot-m (car ns) cx d stk memo))
+           (x (nth 0 res)) (c1 (or cyc (nth 1 res))) (m1 (nth 2 res)))
+      (if (or (null r) (equal x r))
+        (xa-air-opt-bw-lroot-all (cdr ns) cx d stk x c1 m1)
+        (list nil c1 m1)))))
 ;; True when the facts of SSA value `vn` prove an immutable string, whose byte length at +6 never changes.
 (def- xa-air-opt-bw-str-p (vn cx)
-  (xa-air-opt-licm-str-kind-p (xa-air-opt-licm-facts-of vn (vec-ref cx 2))))
+  (xa-air-opt-licm-str-kind-p (xa-air-opt-bw-owned-facts vn cx)))
 ;; Length root (xa-air-opt-bw-lroot) of S when operand `n` is `(l.load (type i64) S (i 6))` and that root is a string
 ;; proven by its facts (xa-air-opt-bw-str-p), so `n` is its byte length; else nil.
 (def- xa-air-opt-bw-str-count (n cx)
@@ -297,7 +313,7 @@
 ;; Bounds-check site of block `b`: its `br` tests `(l.ult A L)` defined in `b`, with a cold false arm and a non-cold
 ;; true arm, L a bound of xa-air-opt-bw-bound and A an index of xa-air-opt-bw-form. Returns
 ;; (b cname t-ref f-ref V lk form root k lname) or nil.
-(def- xa-air-opt-bw-site ((b i64) cx)
+(def xa-air-opt-bw-site ((b i64) cx)
   (let* ((tm (xa-air-blk-term (xa-air-opt-bw-blk b cx)))
          (as (if (null tm) nil (xa-air-term-args tm))))
     (if (not (and (not (null tm)) (pairp as) (pairp (cdr as)) (pairp (cddr as)) (null (cdr (cddr as)))
@@ -328,12 +344,12 @@
     (t nil)))
 ;; String `x` as a key part: its length, a colon, then `x`, so a concatenation of parts parses back uniquely.
 (def- xa-air-opt-bw-kpart (x) (cat (number-to-string (string-length x)) ":" x))
-;; Index root `r` as a key part: `C` for none (a constant index), `V` and the part of an SSA name, `B` and the part of
-;; the value of a `(bits x)` root.
+;; Index root `r` as a key part: `C` for none, `V` for SSA name, `B` for `(bits x)`, `S` for `(shl3 x)`.
 (def- xa-air-opt-bw-kroot (r)
   (cond
     ((null r) "C")
     ((stringp r) (cat "V" (xa-air-opt-bw-kpart r)))
+    ((eq (car r) 'shl3) (cat "S" (xa-air-opt-bw-kpart (str (nth 1 r)))))
     (t (cat "B" (xa-air-opt-bw-kpart (str (nth 1 r)))))))
 ;; True when every block of `ps` is one of the block ids `ok` or is cold.
 (def- xa-air-opt-bw-cold-preds-p (ps ok cx)
@@ -374,7 +390,7 @@
 ;; Next hot-spine block after block `b` (never the head `h`): its sole non-cold successor (a jump target, or the
 ;; non-cold arm of a branch whose other arm is cold) when that block has no attributes and every other predecessor is
 ;; cold, or the join of a two-armed diamond or triangle (xa-air-opt-bw-join). Nil otherwise.
-(def- xa-air-opt-bw-next ((b i64) (h i64) cx)
+(def xa-air-opt-bw-next ((b i64) (h i64) cx)
   (let* ((tm (xa-air-blk-term (xa-air-opt-bw-blk b cx)))
          (op (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))
          (as (if (null tm) nil (xa-air-term-args tm)))
@@ -395,25 +411,21 @@
       ((and (null r) (numberp x) (numberp y) (not (fx= x y)) (not cx1) (not cy)) (xa-air-opt-bw-join b x y h cx))
       (t nil))))
 ;; Blocks of the hot spine from block `b` below head `h`, in order, within `nlim` blocks and `ilim` instructions.
-(def- xa-air-opt-bw-spine ((b i64) (h i64) cx (nlim i64) (ilim i64) acc)
+(def xa-air-opt-bw-spine ((b i64) (h i64) cx (nlim i64) (ilim i64) acc)
   (let ((nx (if (or (fx<= nlim 1) (fx<= ilim 0)) nil (xa-air-opt-bw-next b h cx))))
     (if (null nx)
       (reverse (cons b acc))
       (xa-air-opt-bw-spine nx h cx (fx- nlim 1) (fx- ilim (vec-len (xa-air-blk-insts (xa-air-opt-bw-blk nx cx)))) (cons b acc)))))
-;; Lazily memoized site lookup for block `b` in persistent cache `sc`, returning `(site . sc')`.
-(def- xa-air-opt-bw-site-memo ((b i64) cx sc)
-  (if (has sc b) (cons (get sc b) sc)
-    (let ((s (if (xa-air-opt-bw-cold-p b cx) nil (xa-air-opt-bw-site b cx)))) (cons s (put sc b s)))))
-;; Sites of the spine blocks `bs` in order using lazy memo cache `sc`, returning `(sites . sc')`.
-(def- xa-air-opt-bw-sites (bs cx sc acc)
-  (if (null bs) (cons (reverse acc) sc)
-    (let* ((r (xa-air-opt-bw-site-memo (car bs) cx sc)) (s (car r)))
-      (xa-air-opt-bw-sites (cdr bs) cx (cdr r) (if (null s) acc (cons s acc))))))
-;; True when SSA value `vn` is available at the end of block `h`: defined in a block that dominates `h`.
+;; Sites of the spine blocks `bs`, in order.
+(def xa-air-opt-bw-sites (bs cx acc)
+  (if (null bs)
+    (reverse acc)
+    (let ((s (xa-air-opt-bw-site (car bs) cx))) (xa-air-opt-bw-sites (cdr bs) cx (if (null s) acc (cons s acc))))))
+;; True when SSA value `vn` is available at the end of block `h`: defined in a block that dominates `h` (O(1) Euler).
 (def- xa-air-opt-bw-avail-p (vn (h i64) cx)
   (let ((d (if (stringp vn) (xa-air-opt-loop-dblk vn cx) nil)))
-    (and (numberp d) (xa-air-v-dom-p d h (vec-ref cx 5)))))
-;; True when index root `r` (an SSA name or `(bits x)`) is available at the end of block `h`.
+    (and (numberp d) (xa-air-v-dom-p d h (car (vec-ref cx 6))))))
+;; True when index root `r` (an SSA name, `(bits x)`, or `(shl3 x)`) is available at the end of block `h`.
 (def- xa-air-opt-bw-root-avail-p (r (h i64) cx) (xa-air-opt-bw-avail-p (if (pairp r) (nth 1 r) r) h cx))
 ;; True when a guard at the end of head block `h` can evaluate member site `s`: its root is available there (or it
 ;; has none), and so is its bound, or else its vector/string, proven there too, whose count the guard then reads.
@@ -527,7 +539,7 @@
       (t
        (let* ((op (xa-air-opt-loop-def-op a cx))
               (as (xa-air-opt-loop-def-args a cx))
-              (fs (xa-air-opt-licm-facts-of (nth 1 a) (vec-ref cx 2))))
+              (fs (xa-air-opt-bw-owned-facts (nth 1 a) cx)))
          (cond
            ((and (equal op "l.val.bits") (fx= (xa-list-len as) 1) (xa-air-opt-licm-var-p (nth 0 as)))
             (xa-air-opt-bw-bits-rng (nth 1 (nth 0 as)) cx))
@@ -539,7 +551,7 @@
            (t nil)))))))
 ;; Interval of the raw word of fixnum value `x`: eight times its `(range LO HI)` fact, or nil.
 (def- xa-air-opt-bw-bits-rng (x cx)
-  (let* ((vf (xa-air-opt-licm-facts-of x (vec-ref cx 2)))
+  (let* ((vf (xa-air-opt-bw-owned-facts x cx))
          (r (if (xa-air-opt-licm-tag-p vf "fix") (xa-air-opt-bw-range-fact vf) nil)))
     (if (null r) nil (xa-air-opt-bw-rok (* 8 (car r)) (* 8 (cdr r))))))
 ;; Binary step of xa-air-opt-bw-rng.
@@ -558,44 +570,35 @@
 ;; True when the range facts prove `root + kmin >= 0` with `root + kmax` below 2^62, so no offset of the key wraps.
 (def- xa-air-opt-bw-nonneg-p (root kmin kmax cx)
   (let ((r (cond ((stringp root) (xa-air-opt-bw-rng (xa-air-vop root) cx 0))
-                 ((pairp root) (xa-air-opt-bw-bits-rng (nth 1 root) cx))
+                 ((and (pairp root) (eq (car root) 'bits)) (xa-air-opt-bw-bits-rng (nth 1 root) cx))
                  (t nil))))
     (and (not (null r)) (>= (+ (car r) kmin) 0) (< (+ (cdr r) kmax) 4611686018427387904))))
 ;; Successor block ids of block `b`.
 (def- xa-air-opt-bw-succs ((b i64) cx) (xa-air-opt-blk-succs (xa-air-opt-bw-blk b cx) (vec-ref cx 1)))
-;; Blocks reached from work list `wl` without passing merge block `m`: `(rset . xset)`, rset holding the blocks with
-;; successors and xset the successor-free ones. Nil when the walk meets head `h` or exceeds 320 blocks.
-(def- xa-air-opt-bw-walk (wl (h i64) (m i64) cx (rset !map) (xset !map) (n i64))
+;; Blocks reached from work list `wl` without passing merge block `m`: `(list rset rord xord)` in deterministic DFS
+;; order (zero `map-keys` sort). Nil when the walk meets head `h` or exceeds 320 blocks.
+(def- xa-air-opt-bw-walk (wl (h i64) (m i64) cx (rset !map) rord (xset !map) xord (n i64))
   (cond
-    ((null wl) (cons rset xset))
+    ((null wl) (list rset (reverse rord) (reverse xord)))
     ((fx> n 320) nil)
-    ((or (fx= (car wl) m) (has rset (car wl)) (has xset (car wl))) (xa-air-opt-bw-walk (cdr wl) h m cx rset xset n))
+    ((or (fx= (car wl) m) (has rset (car wl)) (has xset (car wl)))
+     (xa-air-opt-bw-walk (cdr wl) h m cx rset rord xset xord n))
     ((fx= (car wl) h) nil)
     (t
      (let ((ss (xa-air-opt-bw-succs (car wl) cx)))
        (if (null ss)
-         (xa-air-opt-bw-walk (cdr wl) h m cx rset (put xset (car wl) t) (fx+ n 1))
-         (xa-air-opt-bw-walk (xa-append-fast ss (cdr wl)) h m cx (put rset (car wl) t) xset (fx+ n 1)))))))
-;; Splits the successor-free blocks `xs`: one that reads a value the region defines (`dm`) joins the region when only
-;; region blocks precede it, one that reads none stays a shared exit. `(rset . shared)`, or nil when a block that
-;; reads a region value has another predecessor.
-(def- xa-air-opt-bw-absorb (xs cx rset dm shared)
+         (xa-air-opt-bw-walk (cdr wl) h m cx rset rord (put xset (car wl) t) (cons (car wl) xord) (fx+ n 1))
+         (xa-air-opt-bw-walk (xa-append-fast ss (cdr wl)) h m cx (put rset (car wl) t) (cons (car wl) rord) xset xord (fx+ n 1)))))))
+;; Splits successor-free blocks `xs` into absorbed region blocks vs shared exits: `(list rset rl shared shared-m)` or nil.
+(def- xa-air-opt-bw-absorb (xs cx rset rl dm shared shared-m)
   (cond
-    ((null xs) (cons rset shared))
+    ((null xs) (list rset rl shared shared-m))
     ((null (xa-air-opt-bw-blk-uses (xa-air-opt-bw-blk (car xs) cx) dm))
-     (xa-air-opt-bw-absorb (cdr xs) cx rset dm (cons (car xs) shared)))
+     (xa-air-opt-bw-absorb (cdr xs) cx rset rl dm (cons (car xs) shared) (put shared-m (car xs) t)))
     ((xa-be-leaf-nnz-roots-in-pm-p (xa-air-opt-dp-preds-at (vec-ref cx 3) (car xs)) rset)
-     (xa-air-opt-bw-absorb (cdr xs) cx (put rset (car xs) t) dm shared))
+     (xa-air-opt-bw-absorb (cdr xs) cx (put rset (car xs) t) (cons (car xs) rl) dm shared shared-m))
     (t nil)))
-;; True when instruction vector `insts` from `i` holds no catch, case or arena instruction.
-(def- xa-air-opt-bw-plain-insts-p ((insts vec) (i i64))
-  (if (fx>= i (vec-len insts))
-    t
-    (let* (((ins vec) (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))))
-      (if (and (fx>= (len op) 6) (fx= (char-code-at op 0) 104)
-               (or (equal op "h.case") (string-eq-at op 0 "h.catch") (string-eq-at op 0 "h.arena")))
-        nil
-        (xa-air-opt-bw-plain-insts-p insts (fx+ i 1))))))
+;; Note: `xa-air-opt-bw-plain-insts-p` (rejecting catch/case/arena/barrier/atomic/volatile) lives in `src/air/opt/xa_air_opt_airl_b_b.aln`.
 ;; True when attribute list `as` holds only `cold` (or `"ffi-fast-..."` markers).
 (def- xa-air-opt-bw-cold-only-p (as) (xa-air-opt-bw-attrs-ok-p as t))
 ;; True when each region block of `bs` has no attribute but `cold`, does not end in a `switch` and holds no catch,
@@ -608,23 +611,23 @@
            (not (and (not (null tm)) (equal (xa-air-opt-licm-opstr (xa-air-term-op tm)) "switch")))
            (xa-air-opt-bw-plain-insts-p (xa-air-blk-insts blk) 0)
            (xa-air-opt-bw-region-ok-p (cdr bs) cx)))))
-;; True when no block of `rset` dominates block `b` (walking its immediate dominators up to the entry).
-(def- xa-air-opt-bw-idoms-clear-p ((b i64) rset idom (n i64))
-  (let ((p (xa-air-opt-dp-idom-at idom b)))
-    (cond
-      ((or (fx<= n 0) (null p) (fx= p b)) (fx> n 0))
-      ((has rset p) nil)
-      (t (xa-air-opt-bw-idoms-clear-p p rset idom (fx- n 1))))))
-;; Blocks reachable from work list `wl` without entering head `h` or a block of `rset`, as `(seen . zset)` (maps to
-;; t), zset holding the region blocks the walk reached; nil when more than `n` would have to be visited.
-(def- xa-air-opt-bw-after (wl (h i64) cx rset (seen !map) (zset !map) (n i64))
+;; True when no region block in `rl` (<= 320 blocks) dominates head `h` (O(|rl|) via O(1) Euler dominance).
+(def- xa-air-opt-bw-rset-nodom-p (rl (h i64) euler)
   (cond
-    ((null wl) (cons seen zset))
+    ((null rl) t)
+    ((xa-air-v-dom-p (car rl) h euler) nil)
+    (t (xa-air-opt-bw-rset-nodom-p (cdr rl) h euler))))
+;; Blocks reachable from work list `wl` without entering head `h` or a block of `rset`, as `(list ord zset)` in
+;; deterministic linear DFS order (zero `map-keys` sort); nil when more than `n` would have to be visited.
+(def- xa-air-opt-bw-after (wl (h i64) cx rset (seen !map) ord (zset !map) (n i64))
+  (cond
+    ((null wl) (list (reverse ord) zset))
     ((fx<= n 0) nil)
-    ((or (fx= (car wl) h) (has seen (car wl)) (has zset (car wl))) (xa-air-opt-bw-after (cdr wl) h cx rset seen zset n))
-    ((has rset (car wl)) (xa-air-opt-bw-after (cdr wl) h cx rset seen (put zset (car wl) t) n))
-    (t (xa-air-opt-bw-after (xa-append-fast (xa-air-opt-bw-succs (car wl) cx) (cdr wl)) h cx rset (put seen (car wl) t) zset
-         (fx- n 1)))))
+    ((or (fx= (car wl) h) (has seen (car wl)) (has zset (car wl)))
+     (xa-air-opt-bw-after (cdr wl) h cx rset seen ord zset n))
+    ((has rset (car wl)) (xa-air-opt-bw-after (cdr wl) h cx rset seen ord (put zset (car wl) t) n))
+    (t (xa-air-opt-bw-after (xa-append-fast (xa-air-opt-bw-succs (car wl) cx) (cdr wl)) h cx rset
+         (put seen (car wl) t) (cons (car wl) ord) zset (fx- n 1)))))
 ;; Map of every SSA name the blocks `bs` define (parameters and instruction results) to t, built in-place via `!map`.
 (def- xa-air-opt-bw-defs (bs cx (acc !map)) -> !map
   (if (null bs)
@@ -676,64 +679,56 @@
 ;; `acc` extended with the names of `dm` that `len-of` facts of parameters `ps` mention.
 (def- xa-air-opt-bw-param-uses (ps dm acc)
   (if (null ps) acc (xa-air-opt-bw-param-uses (cdr ps) dm (xa-air-opt-bw-fact-uses (xa-air-v-param-facts (car ps)) dm acc))))
-;; Live-out values of the region: the names of `dm` read by the blocks `bs` (outside `rset`), in first-seen order.
-;; Nil (failure) when a shared exit of `shared`, or a block merge block `m` does not dominate, reads one, or when a
-;; live-out is a raw `ptr`. Only blocks reachable from `m` without passing the head, and the shared exits, can read
-;; a region value (each read is dominated by its definition), so `bs` lists just those.
-(def- xa-air-opt-bw-liveouts (bs cx rset shared (m i64) dm seen acc)
+;; Live-out values of the region: names of `dm` read by `bs` (outside `rset`), in deterministic linear order.
+;; Uses O(1) `shared-m` map and O(1) Euler dominance (`cx[6]`), guaranteeing O(V+E) total work across deep tails.
+(def- xa-air-opt-bw-liveouts (bs cx rset shared-m (m i64) dm seen acc)
   (cond
     ((null bs) (cons t (reverse acc)))
-    ((has rset (car bs)) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared m dm seen acc))
+    ((has rset (car bs)) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared-m m dm seen acc))
     (t
      (let ((us (xa-air-opt-bw-blk-uses (xa-air-opt-bw-blk (car bs) cx) dm)))
        (cond
-         ((null us) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared m dm seen acc))
-         ((or (xa-air-l-dual-has-ix-p (car bs) shared) (not (xa-air-v-dom-p m (car bs) (vec-ref cx 5)))) (cons nil nil))
+         ((null us) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared-m m dm seen acc))
+         ((or (has shared-m (car bs)) (not (xa-air-v-dom-p m (car bs) (car (vec-ref cx 6))))) (cons nil nil))
          (t (let ((r (xa-air-opt-bw-add-new us seen acc cx)))
-              (if (null r) (cons nil nil) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared m dm (car r) (cdr r))))))))))
-;; True when the live-outs `los` hold more than 6 `f64` values, or when they and the `f64` values live across the
-;; region (defined in head block `h` or a dominator of it and read in `afks`, the merge block and what it reaches)
-;; number more than 10. Every such value stays live through both copies of the region, so where the vector registers
-;; are that crowded the register allocator spills on the hot path, costing more than the saved compares.
-(def- xa-air-opt-bw-f64-crowded-p (los afks (h i64) cx)
-  (if (not (vec-ref cx 6)) nil
+              (if (null r) (cons nil nil) (xa-air-opt-bw-liveouts (cdr bs) cx rset shared-m m dm (car r) (cdr r))))))))))
+;; True when `los` holds > 6 `f64` values, or `los` plus `f64` values defined in `h`/dominators and read in `af-ord`
+;; exceeds 10 (O(1) `has-f64-7` fast-skip + O(1) Euler dominance + early exit on exceeding `10 - nf`).
+(def- xa-air-opt-bw-f64-crowded-p (los af-ord (h i64) cx)
+  (if (not (cdr (vec-ref cx 6))) nil
     (let ((nf (xa-air-opt-bw-nf64 los cx 0)))
       (or (fx> nf 6)
-          (fx> (fx+ nf (map-len (xa-air-opt-bw-f64-in afks (xa-air-opt-bw-doms h cx (map)) cx (map)))) 10)))))
-;; Map (to t) of block `b` and its dominators.
-(def- xa-air-opt-bw-doms ((b i64) cx acc)
-  (let ((p (xa-air-opt-dp-idom-at (vec-ref cx 5) b)))
-    (if (or (null p) (fx= p b) (has acc p)) (put acc b t) (xa-air-opt-bw-doms p cx (put acc b t)))))
-;; Map (to t) of the `f64` SSA names the blocks `bs` read that a block of `in` defines, added to `acc`.
-(def- xa-air-opt-bw-f64-in (bs in cx acc)
-  (if (null bs)
+          (fx> (map-len (xa-air-opt-bw-f64-in af-ord h (fx- 10 nf) cx (map))) (fx- 10 nf))))))
+;; Map (to t) of `f64` SSA names read in `bs` whose def dominates `h` (O(1) Euler), stopping early once `> lim`.
+(def- xa-air-opt-bw-f64-in (bs (h i64) (lim i64) cx acc)
+  (if (or (null bs) (fx> (map-len acc) lim))
     acc
     (let* ((blk (xa-air-opt-bw-blk (car bs) cx)) (tm (xa-air-blk-term blk)))
-      (xa-air-opt-bw-f64-in (cdr bs) in cx
-        (xa-air-opt-bw-f64-insts (xa-air-blk-insts blk) 0 in cx
-          (if (null tm) acc (xa-air-opt-bw-f64-ops (xa-air-term-args tm) in cx acc)))))))
+      (xa-air-opt-bw-f64-in (cdr bs) h lim cx
+        (xa-air-opt-bw-f64-insts (xa-air-blk-insts blk) 0 h cx
+          (if (null tm) acc (xa-air-opt-bw-f64-ops (xa-air-term-args tm) h cx acc)))))))
 ;; xa-air-opt-bw-f64-in over the operands of instructions `insts` from `i`.
-(def- xa-air-opt-bw-f64-insts ((insts vec) (i i64) in cx acc)
+(def- xa-air-opt-bw-f64-insts ((insts vec) (i i64) (h i64) cx acc)
   (if (fx>= i (vec-len insts))
     acc
-    (xa-air-opt-bw-f64-insts insts (fx+ i 1) in cx (xa-air-opt-bw-f64-ops (xa-air-inst-args (vec-ref insts i)) in cx acc))))
+    (xa-air-opt-bw-f64-insts insts (fx+ i 1) h cx (xa-air-opt-bw-f64-ops (xa-air-inst-args (vec-ref insts i)) h cx acc))))
 ;; xa-air-opt-bw-f64-in over the operand list `os`, through block arguments and switch arms.
-(def- xa-air-opt-bw-f64-ops (os in cx acc)
+(def- xa-air-opt-bw-f64-ops (os (h i64) cx acc)
   (if (not (pairp os))
     acc
-    (xa-air-opt-bw-f64-ops (cdr os) in cx (xa-air-opt-bw-f64-op (car os) in cx acc))))
-;; xa-air-opt-bw-f64-in of operand `o`.
-(def- xa-air-opt-bw-f64-op (o in cx acc)
+    (xa-air-opt-bw-f64-ops (cdr os) h cx (xa-air-opt-bw-f64-op (car os) h cx acc))))
+;; xa-air-opt-bw-f64-in of operand `o` (O(1) Euler dominance test against head `h`).
+(def- xa-air-opt-bw-f64-op (o (h i64) cx acc)
   (cond
     ((not (pairp o)) acc)
     ((eq (car o) 'var)
      (let ((d (xa-air-opt-loop-dblk (nth 1 o) cx)))
-       (if (and (not (has acc (nth 1 o))) (numberp d) (has in d)
+       (if (and (not (has acc (nth 1 o))) (numberp d) (xa-air-v-dom-p d h (car (vec-ref cx 6)))
                 (equal (str (xa-air-opt-licm-type-of (nth 1 o) (vec-ref cx 2))) "f64"))
          (put acc (nth 1 o) t)
          acc)))
-    ((eq (car o) 'blk-ref) (xa-air-opt-bw-f64-ops (nth 2 o) in cx acc))
-    ((eq (car o) 'sw-arm) (xa-air-opt-bw-f64-ops (cdr (cdr o)) in cx acc))
+    ((eq (car o) 'blk-ref) (xa-air-opt-bw-f64-ops (nth 2 o) h cx acc))
+    ((eq (car o) 'sw-arm) (xa-air-opt-bw-f64-ops (cdr (cdr o)) h cx acc))
     (t acc)))
 ;; Number of `f64` names in `los`.
 (def- xa-air-opt-bw-nf64 (los cx (acc i64))
@@ -770,7 +765,7 @@
 (def- xa-air-opt-bw-any-in-p (bs m)
   (cond ((null bs) nil) ((has m (car bs)) t) (t (xa-air-opt-bw-any-in-p (cdr bs) m))))
 ;; Plan a single bounded site list `ss` on spine `bs` for head `h`.
-(def- xa-air-opt-bw-plan-ss ((h i64) bs ss cx)
+(def xa-air-opt-bw-plan-ss ((h i64) bs ss cx)
   (let* ((hs (car ss))
          (gs (if (or (null hs) (not (fx= (car hs) h)) (null (cdr ss))) nil (xa-air-opt-bw-groups ss h cx (map) nil)))
          (h0 (if (null gs) nil (xa-air-opt-bw-head-group gs (xa-air-opt-bw-key hs))))
@@ -782,27 +777,15 @@
       (xa-air-opt-bw-try-ms (if (null after) (list (xa-air-opt-bw-rid (nth 2 last) cx)) after) 4 h hs inc
         (xa-air-opt-bw-members inc nil) (fx+ 24 (fx* 24 (xa-air-opt-bw-gain inc hs cx))) cx nil))))
 ;; Halving prefix retry (`k = 14, 7, 3`) when a long spine exceeds the 16-live-out cap or needs recheck.
-(def- xa-air-opt-bw-plan-chunk ((h i64) bs ss (k i64) cx alt)
+(def xa-air-opt-bw-plan-chunk ((h i64) bs ss (k i64) cx alt)
   (if (fx< k 3)
     alt
     (let ((pl (xa-air-opt-bw-plan-ss h bs (xa-air-opt-bw-take ss k nil) cx)))
       (if (and (not (null pl)) (null (vec-ref pl 8)))
         pl
         (xa-air-opt-bw-plan-chunk h bs ss (fxshr k 1) cx (if (null alt) pl alt))))))
-;; Versioning plan of head check block `h`: #(h head-site conds merge rset shared live-outs members recheck), or nil
-;; when no group selection saves a compare or no merge block among the first 4 spine blocks past the last member
-;; closes a valid region. For spines with `> 14` sites whose full plan fails or requires recheck, retries bounded
-;; halving prefixes (`14/7/3` sites) via xa-air-opt-bw-plan-chunk. `recheck` is nil, or `(region-block-names . region-defs)`
-;; for xa-air-opt-bw-zcheck-blks.
-(def- xa-air-opt-bw-plan ((h i64) cx sc)
-  (let* ((bs (xa-air-opt-bw-spine h h cx 192 1600 nil))
-         (sr (xa-air-opt-bw-sites bs cx sc nil)) (ss (car sr)) (sc1 (cdr sr))
-         (pl (if (or (null ss) (null (cdr ss))) nil (xa-air-opt-bw-plan-ss h bs ss cx))))
-    (cons (cond ((and (not (null pl)) (null (vec-ref pl 8))) pl)
-                ((fx> (xa-list-len ss) 14) (xa-air-opt-bw-plan-chunk h bs ss 14 cx pl))
-                (t pl)) sc1)))
 ;; Suffix of list `bs` starting at element `b`.
-(def- xa-air-opt-bw-from (bs (b i64))
+(def xa-air-opt-bw-from (bs (b i64))
   (cond ((null bs) nil) ((fx= (car bs) b) bs) (t (xa-air-opt-bw-from (cdr bs) b))))
 ;; First valid region plan over the merge candidates `ms` (at most `n` of them) whose region holds at most `ilim`
 ;; instructions (a budget the plan's gain scales, bounding the code each saved compare duplicates), preferring one
@@ -833,27 +816,29 @@
 ;; the versioned function (xa-air-opt-bw-zcheck-blks) before keeping it. At most 16 live-outs, and few `f64` ones where
 ;; the vector registers are crowded (xa-air-opt-bw-f64-crowded-p).
 (def- xa-air-opt-bw-plan-region ((h i64) hs inc (m i64) mems (ilim i64) (cx vec))
-  (let* ((w (xa-air-opt-bw-walk (list (xa-air-opt-bw-rid (nth 2 hs) cx)) h m cx (map) (map) 0))
-         (wk (if (null w) nil (map-keys (car w))))
+  (let* ((w (xa-air-opt-bw-walk (list (xa-air-opt-bw-rid (nth 2 hs) cx)) h m cx (map) nil (map) nil 0))
+         (wk (if (null w) nil (nth 1 w)))
          (w-ok (and (not (null w)) (fx<= (xa-air-opt-bw-ninsts wk cx 0) ilim)))
          (dm (if w-ok (xa-air-opt-bw-defs wk cx (map)) nil))
-         (ab (if w-ok (xa-air-opt-bw-absorb (map-keys (cdr w)) cx (car w) dm nil) nil))
-         (rset (if (null ab) nil (car ab)))
-         (same-rset (and (not (null ab)) (fx= (map-len rset) (map-len (car w)))))
-         (rl (cond ((null ab) nil) (same-rset wk) (t (map-keys rset))))
+         (ab (if w-ok (xa-air-opt-bw-absorb (nth 2 w) cx (nth 0 w) wk dm nil (map)) nil))
+         (rset (if (null ab) nil (nth 0 ab)))
+         (rl (if (null ab) nil (nth 1 ab)))
+         (shared (if (null ab) nil (nth 2 ab)))
+         (shared-m (if (null ab) nil (nth 3 ab)))
+         (same-rset (and (not (null ab)) (fx= (map-len rset) (map-len (nth 0 w)))))
          (ok (and (not (null ab)) (xa-be-leaf-nnz-roots-in-pm-p (xa-air-opt-dp-preds-at (vec-ref cx 3) m) rset)
                   (not (xa-air-opt-bw-any-in-p (xa-air-opt-bw-succs m cx) rset))
                   (or same-rset (fx<= (xa-air-opt-bw-ninsts rl cx 0) ilim))
                   (xa-air-opt-bw-mems-in-p mems rset h) (xa-air-opt-bw-region-ok-p rl cx)
-                  (xa-air-opt-bw-idoms-clear-p h rset (vec-ref cx 5) (vec-len (vec-ref cx 0)))))
-         (af (if ok (xa-air-opt-bw-after (xa-air-opt-bw-succs m cx) h cx rset (put (map) m t) (map) (vec-len (vec-ref cx 0))) nil))
+                  (xa-air-opt-bw-rset-nodom-p rl h (car (vec-ref cx 6)))))
+         (af (if ok (xa-air-opt-bw-after (xa-air-opt-bw-succs m cx) h cx rset (put (map) m t) (list m) (map) (vec-len (vec-ref cx 0))) nil))
+         (af-ord (if (null af) nil (nth 0 af)))
          (dr (cond ((null af) nil) (same-rset dm) (t (xa-air-opt-bw-defs rl cx (map)))))
-         (afks (if (null af) nil (map-keys (car af))))
-         (lo (if (null af) nil (xa-air-opt-bw-liveouts (xa-append-fast (cdr ab) afks) cx rset (cdr ab) m dr (map) nil))))
-    (if (or (null lo) (not (car lo)) (fx> (xa-list-len (cdr lo)) 16) (xa-air-opt-bw-f64-crowded-p (cdr lo) afks h cx))
+         (lo (if (null af) nil (xa-air-opt-bw-liveouts (xa-append-fast shared af-ord) cx rset shared-m m dr (map) nil))))
+    (if (or (null lo) (not (car lo)) (fx> (xa-list-len (cdr lo)) 16) (xa-air-opt-bw-f64-crowded-p (cdr lo) af-ord h cx))
       nil
-      (vec h hs (xa-air-opt-bw-conds inc hs cx) m rset (cdr ab) (cdr lo) (xa-air-opt-bw-mem-set mems h (map))
-        (if (fx= (map-len (cdr af)) 0) nil (cons (xa-air-opt-bw-blk-names-of rl cx nil) dr))))))
+      (vec h hs (xa-air-opt-bw-conds inc hs cx) m rset shared (cdr lo) (xa-air-opt-bw-mem-set mems h (map))
+        (if (fx= (map-len (nth 1 af)) 0) nil (cons (xa-air-opt-bw-blk-names-of rl cx nil) dr))))))
 ;; Names of the block ids `bs`.
 (def- xa-air-opt-bw-blk-names-of (bs cx acc)
   (if (null bs) acc (xa-air-opt-bw-blk-names-of (cdr bs) cx (cons (xa-air-blk-name (xa-air-opt-bw-blk (car bs) cx)) acc))))
@@ -870,12 +855,12 @@
            (reach (and (numberp b) (xa-air-opt-rn-has (vec-ref cx 7) b)))
            (us (if reach (xa-air-opt-bw-blk-uses (xa-air-opt-bw-blk b cx) dm) nil)))
       (and (numberp b) (or (not reach) (xa-air-opt-bw-zuses-ok us b cx)) (xa-air-opt-bw-zcheck-blks (cdr rns) dm cx)))))
-;; True when the definition of each SSA name of `us` dominates block `b`.
+;; True when the definition of each SSA name of `us` dominates block `b` (O(1) Euler).
 (def- xa-air-opt-bw-zuses-ok (us (b i64) cx)
   (if (null us)
     t
     (let ((d (xa-air-opt-loop-dblk (car us) cx)))
-      (and (numberp d) (xa-air-v-dom-p d b (vec-ref cx 5)) (xa-air-opt-bw-zuses-ok (cdr us) b cx)))))
+      (and (numberp d) (xa-air-v-dom-p d b (car (vec-ref cx 6))) (xa-air-opt-bw-zuses-ok (cdr us) b cx)))))
 ;; Total instruction count of the blocks `bs`.
 (def- xa-air-opt-bw-ninsts (bs cx (acc i64))
   (if (null bs) acc (xa-air-opt-bw-ninsts (cdr bs) cx (fx+ acc (vec-len (xa-air-blk-insts (xa-air-opt-bw-blk (car bs) cx)))))))
@@ -885,25 +870,9 @@
     ((null ss) t)
     ((or (fx= (car (car ss)) h) (has rset (car (car ss)))) (xa-air-opt-bw-mems-in-p (cdr ss) rset h))
     (t nil)))
-;; Inner loop for `xa-air-opt-bw-find` using lazy site cache `sc` (zero work past first hit, zero O(N^2) spine rescans).
-(def- xa-air-opt-bw-find-go (rpo cx sc failed (budget i64))
-  (cond
-    ((null rpo) (cons nil failed))
-    ((fx<= budget 0) (cons 'budget failed))
-    (t
-     (let* ((b (car rpo)) (nm (xa-air-blk-name (xa-air-opt-bw-blk b cx))))
-       (if (or (has failed nm) (xa-air-opt-bw-cold-p b cx))
-         (xa-air-opt-bw-find-go (cdr rpo) cx sc failed budget)
-         (let* ((sr (xa-air-opt-bw-site-memo b cx sc)) (s (car sr)) (sc1 (cdr sr)))
-           (if (null s)
-             (xa-air-opt-bw-find-go (cdr rpo) cx sc1 failed budget)
-             (let* ((pr (xa-air-opt-bw-plan b cx sc1)) (pl (car pr)))
-               (if (not (null pl)) (cons pl failed)
-                 (xa-air-opt-bw-find-go (cdr rpo) cx (cdr pr) (put failed nm t) (fx- budget 1)))))))))))
-;; Next head check after the blocks of RPO list `rpo`: the first non-cold site block not listed in `failed` (block
-;; names) whose plan exists. Returns `(plan . failed)`, the failed set extended with every head tried in vain.
-(def- xa-air-opt-bw-find (rpo cx failed (budget i64))
-  (xa-air-opt-bw-find-go rpo cx (map) failed budget))
+;; Linear O(V+E) next head check finder (delegates to `xa-air-opt-bw-find-lin` in `src/air/opt/xa_air_opt_airl_b_b.aln`).
+(def xa-air-opt-bw-find (rpo cx failed (budget i64))
+  (xa-air-opt-bw-find-lin rpo cx failed (map) budget))
 ;; True when no key in map `m` starts with `pfx` (O(|m|) unordered `map-fold`, zero `map-keys` sort).
 (def xa-air-opt-bw-pfx-free-m (m (pfx str)) -> bool
   (map-fold (lambda (ok k _v) (if (and ok (string-eq-at (if (stringp k) k (str k)) 0 pfx)) nil ok)) t m))
@@ -969,12 +938,14 @@
     nil
     (xa-air-mk-term (xa-air-term-op tm) (xa-air-opt-bw-ren-targs (xa-air-term-args tm) vren bren mname extra nil)
       (xa-air-term-src tm) (xa-air-term-attrs tm))))
-;; `(insts . operand)` of the word `root + k` (the root itself when k is 0) emitted as `gname` (a `(bits x)` root as
-;; `gname`b first), insts reversed onto `acc`.
+;; `(insts . operand)` of `root + k` (`(bits x)` via `l.val.bits`, `(shl3 x)` via `l.shl 3`), insts reversed onto `acc`.
 (def- xa-air-opt-bw-g-add (root k gname acc)
-  (let* ((acc1 (if (pairp root)
-                 (cons (xa-air-mk-u1 (cat gname "b") "i64" "l.val.bits" (xa-air-vop (nth 1 root))) acc)
-                 acc))
+  (let* ((acc1 (cond
+                 ((and (pairp root) (eq (car root) 'shl3))
+                  (cons (xa-air-mk-i2 (cat gname "b") "i64" "l.shl" (xa-air-vop (nth 1 root)) (xa-air-iop 3)) acc))
+                 ((pairp root)
+                  (cons (xa-air-mk-u1 (cat gname "b") "i64" "l.val.bits" (xa-air-vop (nth 1 root))) acc))
+                 (t acc)))
          (r (if (pairp root) (xa-air-vop (cat gname "b")) (xa-air-vop root))))
     (if (equal k 0)
       (cons acc1 r)
@@ -1075,7 +1046,7 @@
       (xa-air-opt-bw-merge-params (cdr los) mp cx mren dm
         (cons (list (cat mp vn) (xa-air-opt-licm-type-of vn (vec-ref cx 2))
                 (xa-air-opt-bw-ren-facts
-                  (xa-air-opt-bw-merge-facts (xa-air-opt-licm-facts-of vn (vec-ref cx 2)) mren dm nil) mren nil))
+                  (xa-air-opt-bw-merge-facts (xa-air-opt-bw-owned-facts vn cx) mren dm nil) mren nil))
           acc)))))
 ;; Operands `(var x)` for each name of `ns` renamed through `ren` (identity when absent).
 (def- xa-air-opt-bw-var-ops (ns ren acc)
@@ -2691,7 +2662,7 @@
           ((and (xa-air-opt-loop-inv-i64-p a lp fx) (equal (xa-air-opt-loop-def-op a fx) "l.val.bits"))
            (let ((ba (xa-air-opt-loop-def-args a fx)))
              (if (and (fx= (xa-list-len ba) 1) (xa-air-opt-licm-var-p (car ba))
-                      (xa-air-opt-licm-tag-p (xa-air-opt-licm-facts-of (nth 1 (car ba)) (vec-ref fx 2)) "fix"))
+                      (xa-air-opt-licm-tag-p (xa-air-opt-bw-owned-facts (nth 1 (car ba)) fx) "fix"))
                (cons a t) nil)))
           (t nil))))
 

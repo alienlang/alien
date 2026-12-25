@@ -1050,7 +1050,8 @@
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-cache-ok) "lv-cache-cond-soundness")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-lut-safe-ok) "lv-lut-safe-lsys-rtffi")
             (xa-air-opt-licm-st-check (xa-air-opt-lv-st-poly-e2e-ok) "lv-lut-poly-e2e")
-            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-licm-raw-ok) "lv-licm-raw-hdr"))
+            (xa-air-opt-licm-st-check (xa-air-opt-lv-st-licm-raw-ok) "lv-licm-raw-hdr")
+            (xa-air-opt-licm-st-check (xa-air-opt-st-ic-shared-arm-ok) "ic-shared-arm-linear-edges"))
           (xa-air-opt-bw-selftest))))))
 
 ;; Scans blocks of `fname` for an `(l.add _ (i sh))` feeding `(l.uge _ (i lim))` (verifies exact `'noov2` guard width).
@@ -2963,11 +2964,23 @@
               (error (cat "verify-err: " (str (nth 1 v1))))
               (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))))
 
-;; Parse an AIR-L module from `in-path`, run `xa-air-opt-l-demanded-mask-fn` on every function + `xa-air-verify-mod`, and write to `out-path`.
+;; Exercise the complete per-function pipeline, without module-level call inlining.
+(def xa-air-opt-l-full-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (xa-air-opt-st-run-file in-path out-path xa-air-opt-l-fn))
+
+;; Isolate if-conversion before other CFG passes can reorder or merge branch arms.
+(def xa-air-opt-l-ic-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (xa-air-opt-st-run-file in-path out-path xa-air-opt-l-ifconv-fn))
+
+;; Run demanded-mask elimination on a standalone module.
 (def xa-air-opt-l-dm-mod-file ((in-path str) (out-path str)) -> str (!fs !io)
+  (xa-air-opt-st-run-file in-path out-path xa-air-opt-l-demanded-mask-fn))
+
+;; Verify each pass result before making it available to external AIR fixtures.
+(def- xa-air-opt-st-run-file ((in-path str) (out-path str) pass-fn) -> str (!fs !io)
   (let ((pr (xa-air-parse-str (read-file in-path))))
     (if (xa-air-err-p pr) (error (cat "parse-err: " (str (cdr pr))))
       (let* ((m0 (cdr pr))
-             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-map-list-loop xa-air-opt-l-demanded-mask-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
+             (m1 (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0) (xa-air-map-list-loop pass-fn (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
              (v1 (xa-air-verify-mod m1)))
         (if (null (car v1)) (error (cat "verify-err: " (str (nth 1 v1)))) (progn (write-file out-path (xa-air-print-mod m1)) "OK"))))))

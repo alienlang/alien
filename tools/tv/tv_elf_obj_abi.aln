@@ -740,6 +740,7 @@
           ((and (integerp a) (integerp b)) (sx-bitop 0 a b))
           ((or (equal a 0) (equal b 0)) 0)
           ((equal b 18446744073709551615) a)
+          ((equal a 18446744073709551615) b)
           ((equal a b) a)
           ((and (integerp b) (fx< (sx-zx-width a) 64)
                 (equal (sx-bitop 0 b (- (sx-pow2 (sx-zx-width a)) 1)) 0)) 0)
@@ -753,10 +754,15 @@
           ((and (integerp a) (integerp b)) (sx-bitop 1 a b)) ((equal a 0) b) ((equal b 0) a) ((equal a b) a)
           (t (sx-mk-bin "or" a b))))
 
-  ;; Bitwise XOR with constant folding (`x ^ x = 0`, `x ^ 0 = x`, node-capped).
+  ;; Bitwise XOR with constant folding and involution cancellation (`(a ^ b) ^ b = a`, `b ^ (a ^ b) = a`, node-capped).
   (def- sx-xor ((a any) (b any)) -> any
     (cond ((or (sx-bad-term-p a) (sx-bad-term-p b)) (list "TOO_BIG"))
-          ((and (integerp a) (integerp b)) (sx-bitop 2 a b)) ((equal a b) 0) ((equal a 0) b) ((equal b 0) a)
+          ((and (integerp a) (integerp b)) (sx-bitop 2 a b))
+          ((equal a b) 0) ((equal a 0) b) ((equal b 0) a)
+          ((and (sx-op-p a "xor") (equal (nth 2 a) b)) (nth 1 a))
+          ((and (sx-op-p a "xor") (equal (nth 1 a) b)) (nth 2 a))
+          ((and (sx-op-p b "xor") (equal (nth 2 b) a)) (nth 1 b))
+          ((and (sx-op-p b "xor") (equal (nth 1 b) a)) (nth 2 b))
           (t (sx-mk-bin "xor" a b))))
 
   ;; Logical left shift; `shl(sar(y,3),3) == y` exactly when `y` is 0 mod 8.
@@ -1464,7 +1470,7 @@
                 (list "bad" "non-64-bit register load from memory"))
                (t (sx-nx (sx-put d (cdr rv) st)))))))))
 
-  ;; SSE: strictly register-only 128-bit moves/self-XOR, `movsd` XMM<-(XMM|QWORD mem), `movq` XMM<->(GPR64|QWORD mem).
+  ;; SSE: strictly register-only 128-bit moves/pxor/pand/self-XOR, `movsd` XMM<-(XMM|QWORD mem), `movq` XMM<->(GPR64|QWORD mem).
   (def- sx-sse ((mn str) (ops (list any)) (st any)) -> any
     (let* ((d (car ops)) (s (nth 1 ops))
            (dx (and (equal (car d) "reg") (fx= (nth 3 d) 128)))
@@ -1474,7 +1480,21 @@
            (sm (and (equal (car s) "mem") (fx= (nth 7 s) 64))))
       (cond
         ((or (equal mn "pxor") (equal mn "xorps") (equal mn "xorpd"))
-         (if (and dx sx (equal d s)) (sx-nx (sx-wr d 0 st)) (list "bad" "unmodeled SSE xor")))
+         (cond
+           ((and dx sx (equal d s)) (sx-nx (sx-wr d 0 st)))
+           ((and (equal mn "pxor") dx sx)
+            (let ((rd (sx-rd d st)) (rs (sx-rd s st)))
+              (if (and (car rd) (car rs))
+                (sx-nx (sx-wr d (sx-xor (cdr rd) (cdr rs)) st))
+                (list "bad" (if (car rd) (cdr rs) (cdr rd))))))
+           (t (list "bad" "unmodeled SSE xor"))))
+        ((equal mn "pand")
+         (if (and dx sx)
+           (let ((rd (sx-rd d st)) (rs (sx-rd s st)))
+             (if (and (car rd) (car rs))
+               (sx-nx (sx-wr d (sx-and (cdr rd) (cdr rs)) st))
+               (list "bad" (if (car rd) (cdr rs) (cdr rd)))))
+           (list "bad" "unmodeled SSE pand")))
         ((or (equal mn "movdqa") (equal mn "movapd") (equal mn "movaps"))
          (if (and dx sx) (let ((rv (sx-rd s st))) (if (car rv) (sx-nx (sx-wr d (cdr rv) st)) (list "bad" (cdr rv))))
            (list "bad" "16-byte SSE memory operand not allowed in symbolic leaf check")))
@@ -1637,7 +1657,7 @@
         ((and (x64-str-member-p mn (list "neg" "not")) (fx= n 1)) (sx-with-seq (sx-flagop mn ops st) seq))
         ((and (x64-str-member-p mn (list "mov" "movabs" "lea" "movzx" "movsxd")) (fx= n 2)) (sx-with-seq (sx-move mn ops st) seq))
         ((and (x64-str-member-p mn (list "push" "pop")) (fx= n 1)) (sx-with-seq (sx-move mn ops st) seq))
-        ((and (x64-str-member-p mn (list "movdqa" "movapd" "movaps" "movsd" "movq" "pxor" "xorps" "xorpd")) (fx= n 2))
+        ((and (x64-str-member-p mn (list "movdqa" "movapd" "movaps" "movsd" "movq" "pxor" "pand" "xorps" "xorpd")) (fx= n 2))
          (sx-with-seq (sx-sse mn ops st) seq))
         (t (list "bad" (cat "unmodeled instruction in symbolic leaf check: " ins))))))
 

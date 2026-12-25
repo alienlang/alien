@@ -1,0 +1,1460 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/bw_fxand_f64select_test.aln -- Multi-target differential, soundness, Big-O, and disassembly
+;;; suite for the P1 -O2 codegen pack:
+;;;   1. Large-CFG `bw` linear traversal (>= 750 blks), same-root barrier/alias controls, odd-length partial-window
+;;;      bounds pins, switch-arm linear scaling, and deep live-out tail O(V+E) Euler scaling.
+;;;   2. Proven-safe `fxand` scaled-index overflow elision (`i64-vec`/`f64-vec`/`i32-vec`) + negative pins
+;;;      (`-1`, `1<<59`, unknown mask, `* 16` overflow boundary).
+;;;   3. Cross-target IEEE-754-safe `f64` branchless select (x86-64 SSE2 blend + scalar-XMM `movdqa` + `minsd`/`maxsd`,
+;;;      AArch64 `fcsel` including 44-live spilled `fcsel d30; str d30`, Wasm32 `select`), `f32` `l.fcmp` + `f64`
+;;;      `l.select` safety, `f64` `ole`/`oge` +-0/NaN safety, untaken `Inf - Inf` `FE_INVALID`/`SIGFPE` trap safety,
+;;;      and loop-carried FP select staying branched.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/bw_fxand_f64select_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+
+;; Return non-empty environment variable value or fallback.
+(def- env-or ((name str) (fallback str)) -> str !exec
+  (let ((v (sh/getenv name)))
+    (if (and (stringp v) (fx> (len v) 0)) v fallback)))
+
+;; True when `ALIEN_NO_SKIP=1` is active (fail closed if any optional tool is missing).
+(def- no-skip-p () -> bool !exec
+  (equal (env-or "ALIEN_NO_SKIP" "0") "1"))
+
+;; Join directory path and filename.
+(def- join-path ((dir str) (name str)) -> str
+  (cat dir (cat "/" name)))
+
+;; Print one [PASS]/[FAIL] line and return 0 on pass or 1 on fail.
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 360 "..."))))
+  (if ok 0 1))
+
+;; Handle missing optional tool: FAIL when ALIEN_NO_SKIP=1, else print [SKIP] and return 0.
+(def- skip-or-fail ((lbl str) (tool str)) -> i64 (!io !exec)
+  (if (no-skip-p)
+    (ck nil lbl (cat tool " not found under ALIEN_NO_SKIP=1"))
+    (progn (print (cat "[SKIP] " (cat lbl (cat ": " (cat tool " not found"))))) 0)))
+
+;; Execute command failing closed on non-zero exit OR non-empty stderr; returns `(ok . trimmed-stdout)`.
+(def- run-cmd ((cmd (list str))) -> (pair bool str) !exec
+  (let* ((r (sh/exec-cmd cmd ""))
+         (rc (at r 0))
+         (out (s/trim (at r 1)))
+         (err (s/trim (at r 2))))
+    (if (and (fx= rc 0) (fx= (len err) 0))
+      (cons t out)
+      (cons nil (cat "rc=" (cat (str rc) (cat " err=" (cat err (cat " out=" out)))))))))
+
+;; Strip the trailing `"0"` main-return line from native `--call main` stdout for WASI comparison.
+(def- strip-ret0 ((out str)) -> str
+  (let ((n (len out)))
+    (if (and (fx>= n 2) (equal (sub out (fx- n 2) n) "\n0"))
+      (sub out 0 (fx- n 2))
+      out)))
+
+;; Extract text of one AIR-L function `name` from emitted AIR-L text, or "".
+(def- air-fn-text ((air str) (name str)) -> str
+  (let ((i (string-find air (cat "(func " (cat name " ")) 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Count non-overlapping occurrences of `pat` in `text` from offset `i`.
+(def- count-sub ((text str) (pat str) (i i64) (acc i64)) -> i64
+  (let ((j (string-find text pat i)))
+    (if (fx< j 0) acc (count-sub text pat (fx+ j (len pat)) (fx+ acc 1)))))
+
+;; Parse unsigned decimal digits in `s` ignoring commas/spaces, returning -1 if no digits found.
+(def- parse-uint-digits ((s str) (i i64) (n i64) (acc i64) (seen bool)) -> i64
+  (if (fx>= i n) (if seen acc -1)
+    (let ((c (byte s i)))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57))
+         (parse-uint-digits s (fx+ i 1) n (fx+ (fx* acc 10) (fx- c 48)) t))
+        ((or (fx= c 44) (fx= c 32) (fx= c 9))
+         (parse-uint-digits s (fx+ i 1) n acc seen))
+        (t (if seen acc -1))))))
+
+;; Extract `instructions:u` counter from `perf stat` stderr, or -1 if unavailable/denied.
+(def- parse-perf-insns ((err str)) -> i64
+  (let ((p (string-find err "instructions:u" 0)))
+    (if (fx< p 0) -1
+      (let* ((nl (let ((k (string-find (sub err 0 p) "\n" 0))) (if (fx< k 0) 0 k)))
+             (seg (sub err nl p))
+             (ls (s/split-lines seg))
+             (last (if (pairp ls) (car (reverse ls)) seg)))
+        (parse-uint-digits last 0 (len last) 0 nil)))))
+
+;; Run `cmd` up to `rem` times keeping minimum wall-clock ns; returns `(cons min-ns ok-p)`.
+(def- min-wall-runs ((cmd (list str)) (rem i64) (best i64) (ok bool)) -> (pair i64 bool) (!io !exec)
+  (if (fx<= rem 0) (cons best ok)
+    (let* ((t0 (sys-time-ns))
+           (rc (sh/exec-cmd cmd ""))
+           (dt (fx- (sys-time-ns) t0))
+           (rok (fx= (at rc 0) 0))
+           (nb (if (or (fx< best 0) (fx< dt best)) dt best)))
+      (min-wall-runs cmd (fx- rem 1) nb (and ok rok)))))
+
+;; Deterministic cost measurement for Big-O checks: uses `perf stat -e instructions:u` when permitted
+;; (load-independent), falling back cleanly to min-of-3 wall-clock ns when `perf` is unavailable/restricted.
+;; Returns `(vec cost ok-p is-insns-p)`.
+(def- measure-cmd ((cmd (list str))) -> (vec i64) (!io !fs-ro !exec)
+  (let ((pf (sh/which "perf")))
+    (if (and (stringp pf) (fx> (len pf) 0))
+      (let* ((r (sh/exec-cmd (append (list pf "stat" "-e" "instructions:u" "--") cmd) ""))
+             (ins (if (fx= (at r 0) 0) (parse-perf-insns (at r 2)) -1)))
+        (if (fx> ins 0)
+          (vec ins 1 1)
+          (let ((w (min-wall-runs cmd 3 -1 t))) (vec (car w) (if (cdr w) 1 0) 0))))
+      (let ((w (min-wall-runs cmd 3 -1 t))) (vec (car w) (if (cdr w) 1 0) 0)))))
+
+;; Generate `n` single-check switch arms preceding a 4-store coalescing window (each arm adds >= 3 AIR-L blocks).
+(def- gen-bw-arms ((i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((si (str i))
+           (line (cat "    ((fx= tag " (cat si (cat ") (i64-vec-set v (fxand (fx+ base "
+                   (cat si ") 15) (fx+ acc " (cat si ")))\n")))))))
+      (gen-bw-arms (fx+ i 1) n (strbuf-push-str! sb line)))))
+
+;; Build a real `.aln` large-CFG program with `n-arms` arms + same-root positive/barrier/alias store controls.
+(def- gen-bw-large-src ((n-arms i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 32768))
+         ((sb1 !strbuf) (strbuf-push-str! sb0
+                "(def- big-bw-stores ((v !i64-vec) (tag i64) (base i64) (acc i64)) -> !i64-vec\n  (cond\n"))
+         ((sb2 !strbuf) (gen-bw-arms 0 n-arms sb1))
+         ((sb3 !strbuf) (strbuf-push-str! sb2
+                (cat "    (t\n"
+                     "      (let* (((v1 !i64-vec) (i64-vec-set v base (fx+ acc 1)))\n"
+                     "             ((v2 !i64-vec) (i64-vec-set v1 (fx+ base 1) (fx+ acc 2)))\n"
+                     "             ((v3 !i64-vec) (i64-vec-set v2 (fx+ base 2) (fx+ acc 3))))\n"
+                     "        (i64-vec-set v3 (fx+ base 3) (fx+ acc 4))))))\n"
+                     "(def- opaque-store-vec ((v !i64-vec) (k i64)) -> !i64-vec\n"
+                     "  (if (fx<= k 0) v (opaque-store-vec (i64-vec-set v 0 k) (fx- k 1))))\n"
+                     "(def- pos-store-bw ((v !i64-vec) (i i64) (acc i64)) -> !i64-vec\n"
+                     "  (let* (((v1 !i64-vec) (i64-vec-set v i (fx+ acc 1)))\n"
+                     "         ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 1) (fx+ acc 2)))\n"
+                     "         ((v3 !i64-vec) (i64-vec-set v2 (fx+ i 2) (fx+ acc 3))))\n"
+                     "    (i64-vec-set v3 (fx+ i 3) (fx+ acc 4))))\n"
+                     "(def- neg-barrier-store-bw ((v !i64-vec) (i i64) (acc i64)) -> !i64-vec !ffi\n"
+                     "  (let* (((v1 !i64-vec) (i64-vec-set v i (fx+ acc 1)))\n"
+                     "         (_f1 (ffi-atomic-fence!))\n"
+                     "         ((v2 !i64-vec) (i64-vec-set v1 (fx+ i 1) (fx+ acc 2)))\n"
+                     "         (_f2 (ffi-atomic-fence!))\n"
+                     "         ((v3 !i64-vec) (i64-vec-set v2 (fx+ i 2) (fx+ acc 3))))\n"
+                     "    (i64-vec-set v3 (fx+ i 3) (fx+ acc 4))))\n"
+                     "(def- neg-alias-store-bw ((v !i64-vec) (i i64) (k i64) (acc i64)) -> !i64-vec\n"
+                     "  (let* (((v1 !i64-vec) (i64-vec-set v i (fx+ acc 1)))\n"
+                     "         ((v1b !i64-vec) (opaque-store-vec v1 k))\n"
+                     "         ((v2 !i64-vec) (i64-vec-set v1b (fx+ i 1) (fx+ acc 2)))\n"
+                     "         ((v2b !i64-vec) (opaque-store-vec v2 k))\n"
+                     "         ((v3 !i64-vec) (i64-vec-set v2b (fx+ i 2) (fx+ acc 3))))\n"
+                     "    (i64-vec-set v3 (fx+ i 3) (fx+ acc 4))))\n"
+                     "(def main () -> i64 (!io !ffi)\n"
+                     "  (let* ((v0 (big-bw-stores (i64-vec-make 32 0) 99999 4 10))\n"
+                     "         (v1 (big-bw-stores (i64-vec-make 32 0) 3 2 10))\n"
+                     "         (vp (pos-store-bw (i64-vec-make 16 0) 2 10))\n"
+                     "         (vb (neg-barrier-store-bw (i64-vec-make 16 0) 2 10))\n"
+                     "         (va (neg-alias-store-bw (i64-vec-make 16 0) 2 0 10))\n"
+                     "         (s0 (fx+ (i64-vec-ref v0 4) (fx+ (i64-vec-ref v0 5) (fx+ (i64-vec-ref v0 6) (i64-vec-ref v0 7)))))\n"
+                     "         (s1 (i64-vec-ref v1 5))\n"
+                     "         (sp (fx+ (i64-vec-ref vp 2) (fx+ (i64-vec-ref vp 3) (fx+ (i64-vec-ref vp 4) (i64-vec-ref vp 5)))))\n"
+                     "         (sb (fx+ (i64-vec-ref vb 2) (fx+ (i64-vec-ref vb 3) (fx+ (i64-vec-ref vb 4) (i64-vec-ref vb 5)))))\n"
+                     "         (sa (fx+ (i64-vec-ref va 2) (fx+ (i64-vec-ref va 3) (fx+ (i64-vec-ref va 4) (i64-vec-ref va 5))))))\n"
+                     "    (print (cat (str s0) (cat \"|\" (cat (str s1) (cat \"|\" (cat (str sp) (cat \"|\" (cat (str sb) (cat \"|\" (str sa))))))))))\n"
+                     "    0))\n"))))
+    (strbuf-to-str sb3)))
+
+;; Minimal switch-arm scaling `.aln` program with `n-arms` arms + 4-store window for Big-O measurement.
+(def- gen-bw-scale-src ((n-arms i64)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new 32768))
+         ((sb1 !strbuf) (strbuf-push-str! sb0
+                "(def- big-scale ((v !i64-vec) (tag i64) (base i64) (acc i64)) -> !i64-vec\n  (cond\n"))
+         ((sb2 !strbuf) (gen-bw-arms 0 n-arms sb1))
+         ((sb3 !strbuf) (strbuf-push-str! sb2
+                (cat "    (t\n"
+                     "      (let* (((v1 !i64-vec) (i64-vec-set v base (fx+ acc 1)))\n"
+                     "             ((v2 !i64-vec) (i64-vec-set v1 (fx+ base 1) (fx+ acc 2)))\n"
+                     "             ((v3 !i64-vec) (i64-vec-set v2 (fx+ base 2) (fx+ acc 3))))\n"
+                     "        (i64-vec-set v3 (fx+ base 3) (fx+ acc 4))))))\n"
+                     "(def main () -> i64 !io (let ((n (len (cli-args)))) (i64-vec-ref (big-scale (i64-vec-make 32 0) (fx+ n 1) (fxand n 7) 10) 7)))\n"))))
+    (strbuf-to-str sb3)))
+
+;; Generate balanced-AST (depth O(log n)) expression whose CFG is a linear O(n)-deep dominated chain all reading `lo`.
+(def- gen-bw-tail-tree ((a i64) (b i64)) -> str
+  (if (fx>= a b)
+    (let ((si (str a)))
+      (cat "(if (fx= (fxand flag " (cat si ") 0) (i64-vec-ref out (fxand (fx+ lo " (cat si ") 7)) 0)"))))
+    (let ((m (fx/ (fx+ a b) 2)))
+      (cat "(fx+ " (cat (gen-bw-tail-tree a m) (cat " " (cat (gen-bw-tail-tree (fx+ m 1) b) ")")))))))
+
+;; Build a deep live-out tail `.aln` program: 4-store bw window followed by a deep O(n) dominated tail reading `lo`.
+(def- gen-bw-deep-tail-src ((n-steps i64)) -> str
+  (cat
+    "(def- deep-tail-bw ((v !i64-vec) (out i64-vec) (base i64) (acc i64) (flag i64)) -> i64\n"
+    "  (let* (((v1 !i64-vec) (i64-vec-set v base (fx+ acc 1)))\n"
+    "         ((v2 !i64-vec) (i64-vec-set v1 (fx+ base 1) (fx+ acc 2)))\n"
+    "         ((v3 !i64-vec) (i64-vec-set v2 (fx+ base 2) (fx+ acc 3)))\n"
+    "         ((v4 !i64-vec) (i64-vec-set v3 (fx+ base 3) (fx+ acc 4)))\n"
+    "         (lo (fx+ (i64-vec-ref v4 (fx+ base 1)) 7)))\n"
+    "    " (cat (gen-bw-tail-tree 0 (fx- n-steps 1)) "))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((n (len (cli-args))))\n"
+    "    (print (str (deep-tail-bw (i64-vec-make (fx+ 32 n) 0) (i64-vec-make (fx+ 16 n) 3) (fxand n 7) (fx+ 10 n) (fx+ 1 n)))) 0))\n")))
+
+;; Part 1 of Task 2/3 corpus: fxand elision, negative overflow pins (incl. * 16), odd-len shl3 partial window.
+(def- fxand-f64-src-part1 () -> str
+  (cat
+    "(def pos-i64-set-m57 ((v !i64-vec) (x i64) (val i64)) -> !i64-vec\n"
+    "  (i64-vec-set v (* (fxand x 144115188075855871) 8) val))\n"
+    "(def pos-f64-ref-m57 ((v f64-vec) (x i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxand x 144115188075855871) 8)))\n"
+    "(def pos-f64-set-m57 ((v !f64-vec) (x i64) (val f64)) -> !f64-vec\n"
+    "  (f64-vec-set v (* (fxand x 144115188075855871) 8) val))\n"
+    "(def pos-f64-ref-var ((v f64-vec) (x i64) (m i64)) -> f64\n"
+    "  (if (and (fx>= m 0) (fx<= m 1023)) (f64-vec-ref v (* (fxand x m) 8)) 0.0))\n"
+    "(def pos-f64-ref-or ((v f64-vec) (x i64) (y i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxor (fxand x 1023) (fxand y 511)) 8)))\n"
+    "(def pos-f64-ref-sel ((v f64-vec) (c i64) (x i64) (y i64)) -> f64\n"
+    "  (let ((idx (if (fx< c 0) (fxand x 1023) (fxand y 2047))))\n"
+    "    (f64-vec-ref v (* idx 8))))\n"
+    "(def pos-f64-ref-shr ((v f64-vec) (x i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxshr (fxand x 1152921504606846975) 3) 8)))\n"
+    "(def pos-i32-ref-var ((v i32-vec) (x i64) (m i64)) -> i64\n"
+    "  (if (and (fx>= m 0) (fx<= m 1023)) (i32-vec-ref v (* (fxand x m) 4)) 0))\n"
+    "(def pos-i64-ref-m57 ((v i64-vec) (x i64)) -> i64\n"
+    "  (i64-vec-ref v (* (fxand x 144115188075855871) 8)))\n"
+    "(def neg-f64-ref-mneg1 ((v f64-vec) (x i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxand x -1) 8)))\n"
+    "(def neg-f64-ref-m59 ((v f64-vec) (x i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxand x 576460752303423488) 8)))\n"
+    "(def neg-f64-ref-munk ((v f64-vec) (x i64) (m i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxand x m) 8)))\n"
+    "(def neg-f64-ref-mul16 ((v f64-vec) (x i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxand x 144115188075855871) 16)))\n"
+    "(def pos-or-big-shr ((v f64-vec) (x i64) (y i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxshr (fxor (fxand x 1152921504606846975) (fxand y 1152921504606846975)) 3) 8)))\n"
+    "(def pos-xor-big-shr ((v f64-vec) (x i64) (y i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxshr (fxxor (fxand x 1152921504606846975) (fxand y 1152921504606846975)) 3) 8)))\n"
+    "(def neg-or-big-mul8 ((v f64-vec) (x i64) (y i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxor (fxand x 1152921504606846975) (fxand y 1152921504606846975)) 8)))\n"
+    "(def neg-xor-big-mul8 ((v f64-vec) (x i64) (y i64)) -> f64\n"
+    "  (f64-vec-ref v (* (fxxor (fxand x 1152921504606846975) (fxand y 1152921504606846975)) 8)))\n"
+    "(def bw-shl3-off ((v f64-vec) (i i64)) -> f64\n"
+    "  (let ((i0 (fxand i 31)))\n"
+    "    (f64+ (f64-vec-ref v (fxshl i0 3))\n"
+    "          (f64+ (f64-vec-ref v (fxshl (fx+ i0 1) 3))\n"
+    "                (f64+ (f64-vec-ref v (fxshl (fx+ i0 2) 3))\n"
+    "                      (f64-vec-ref v (fxshl (fx+ i0 3) 3)))))))\n"
+    "(def- bw-w8-shl3 ((v f64-vec) (i i64) (k i64) (acc f64)) -> f64\n"
+    "  (if (fx<= k 0) acc\n"
+    "    (let ((b (fxshl (fxand i 63) 3)))\n"
+    "      (bw-w8-shl3 v i (fx- k 1)\n"
+    "        (f64+ acc\n"
+    "          (f64+ (f64+ (f64-vec-ref v b) (f64-vec-ref v (fx+ b 1)))\n"
+    "                (f64+ (f64+ (f64-vec-ref v (fx+ b 2)) (f64-vec-ref v (fx+ b 3)))\n"
+    "                      (f64+ (f64+ (f64-vec-ref v (fx+ b 4)) (f64-vec-ref v (fx+ b 5)))\n"
+    "                            (f64+ (f64-vec-ref v (fx+ b 6)) (f64-vec-ref v (fx+ b 7)))))))))))\n"))
+
+;; Part 2 of Task 2/3 corpus: branchless f64 selects, loop-carried guards, and 44-live AArch64 spilled fcsel.
+(def- fxand-f64-src-part2 () -> str
+  (cat
+    "(def- sel-f64-cmp-u ((a f64) (b f64) (c f64) (d f64)) -> f64 (if (f64< a b) c d))\n"
+    "(def- sel-f64-fneg-u ((a f64) (b f64) (x f64)) -> f64 (if (f64< a b) (f64- 0.0 x) x))\n"
+    "(def- sel-f64-int-u ((n i64) (a f64) (b f64)) -> f64 (if (fx< n 0) a b))\n"
+    "(def- sel-f64-le-u ((a f64) (b f64)) -> f64 (let ((u (f64* a 1.0)) (w (f64* b 1.0))) (if (or (f64< u w) (f64= u w)) u w)))\n"
+    "(def- sel-f64-clamp-hi-u ((x f64)) -> f64 (let ((u (f64* x 1.0)) (c (f64+ 0.0 1.0))) (if (f64< u c) u c)))\n"
+    "(def- sel-f64-clamp-lo-u ((x f64)) -> f64 (let ((u (f64* x 1.0)) (c (f64- 0.0 2.5))) (if (f64> u c) u c)))\n"
+    "(def- sel-f64-clamp-z-u ((x f64)) -> f64 (sel-f64-le-u x 0.0))\n"
+    "(def- sel-f64-const-u ((a f64) (b f64)) -> f64 (if (f64< a b) (bits->f64 9223372036854775808) 0.0))\n"
+    "(def sel-f64-cmp ((a f64) (b f64) (c f64) (d f64)) -> f64 (sel-f64-cmp-u a b c d))\n"
+    "(def sel-f64-fneg ((a f64) (b f64) (x f64)) -> f64 (sel-f64-fneg-u a b x))\n"
+    "(def sel-f64-int ((n i64) (a f64) (b f64)) -> f64 (sel-f64-int-u n a b))\n"
+    "(def sel-f64-le ((a f64) (b f64)) -> f64 (sel-f64-le-u a b))\n"
+    "(def sel-f64-clamp-hi ((x f64)) -> f64 (sel-f64-clamp-hi-u x))\n"
+    "(def sel-f64-clamp-lo ((x f64)) -> f64 (sel-f64-clamp-lo-u x))\n"
+    "(def sel-f64-clamp-z ((x f64)) -> f64 (sel-f64-clamp-z-u x))\n"
+    "(def sel-f64-const ((a f64) (b f64)) -> f64 (sel-f64-const-u a b))\n"
+    "(def- sel-loop-go ((xs f64-vec) (ys f64-vec) (cs f64-vec) (ds f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((a (f64-vec-ref xs i)) (b (f64-vec-ref ys i))\n"
+    "           (c (f64-vec-ref cs i)) (d (f64-vec-ref ds i))\n"
+    "           (s (if (f64< a b) c d)))\n"
+    "      (sel-loop-go xs ys cs ds (fx+ i 1) n (f64+ acc s)))))\n"
+    "(def- clamp-arith ((xs f64-vec) (i i64) (n i64) (lo f64)) -> f64\n"
+    "  (if (fx>= i n) lo\n"
+    "    (let* ((x (f64-vec-ref xs i)) (nlo (if (f64< x lo) (f64+ x 0.25) (f64- lo 0.125))))\n"
+    "      (clamp-arith xs (fx+ i 1) n nlo))))\n"
+    "(def- clamp-empty ((xs f64-vec) (i i64) (n i64) (lo f64)) -> f64\n"
+    "  (if (fx>= i n) lo\n"
+    "    (let* ((x (f64-vec-ref xs i)) (y (f64+ x 0.25)) (nlo (if (f64< x lo) y lo)))\n"
+    "      (clamp-empty xs (fx+ i 1) n nlo))))\n"
+    "(def- running-min ((xs f64-vec) (i i64) (n i64) (lo f64)) -> f64\n"
+    "  (if (fx>= i n) lo\n"
+    "    (let* ((x (f64-vec-ref xs i)) (nlo (if (f64< x lo) x lo)))\n"
+    "      (running-min xs (fx+ i 1) n nlo))))\n"
+    "(def spill44-f64 ((v f64-vec) (i i64)) -> f64\n"
+    "  (let* ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1))) (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3)))\n"
+    "         (x4 (f64-vec-ref v (fx+ i 4))) (x5 (f64-vec-ref v (fx+ i 5))) (x6 (f64-vec-ref v (fx+ i 6))) (x7 (f64-vec-ref v (fx+ i 7)))\n"
+    "         (x8 (f64-vec-ref v (fx+ i 8))) (x9 (f64-vec-ref v (fx+ i 9))) (x10 (f64-vec-ref v (fx+ i 10))) (x11 (f64-vec-ref v (fx+ i 11)))\n"
+    "         (x12 (f64-vec-ref v (fx+ i 12))) (x13 (f64-vec-ref v (fx+ i 13))) (x14 (f64-vec-ref v (fx+ i 14))) (x15 (f64-vec-ref v (fx+ i 15)))\n"
+    "         (x16 (f64-vec-ref v (fx+ i 16))) (x17 (f64-vec-ref v (fx+ i 17))) (x18 (f64-vec-ref v (fx+ i 18))) (x19 (f64-vec-ref v (fx+ i 19)))\n"
+    "         (x20 (f64-vec-ref v (fx+ i 20))) (x21 (f64-vec-ref v (fx+ i 21))) (x22 (f64-vec-ref v (fx+ i 22))) (x23 (f64-vec-ref v (fx+ i 23)))\n"
+    "         (x24 (f64-vec-ref v (fx+ i 24))) (x25 (f64-vec-ref v (fx+ i 25))) (x26 (f64-vec-ref v (fx+ i 26))) (x27 (f64-vec-ref v (fx+ i 27)))\n"
+    "         (x28 (f64-vec-ref v (fx+ i 28))) (x29 (f64-vec-ref v (fx+ i 29))) (x30 (f64-vec-ref v (fx+ i 30))) (x31 (f64-vec-ref v (fx+ i 31)))\n"
+    "         (x32 (f64-vec-ref v (fx+ i 32))) (x33 (f64-vec-ref v (fx+ i 33))) (x34 (f64-vec-ref v (fx+ i 34))) (x35 (f64-vec-ref v (fx+ i 35)))\n"
+    "         (x36 (f64-vec-ref v (fx+ i 36))) (x37 (f64-vec-ref v (fx+ i 37))) (x38 (f64-vec-ref v (fx+ i 38))) (x39 (f64-vec-ref v (fx+ i 39)))\n"
+    "         (x40 (f64-vec-ref v (fx+ i 40))) (x41 (f64-vec-ref v (fx+ i 41))) (x42 (f64-vec-ref v (fx+ i 42))) (x43 (f64-vec-ref v (fx+ i 43)))\n"
+    "         (s0 (if (f64< x0 x1) x2 x3)) (s1 (if (f64< x4 x5) x6 x7)) (s2 (if (f64< x8 x9) x10 x11))\n"
+    "         (s3 (if (f64< x12 x13) x14 x15)) (s4 (if (f64< x16 x17) x18 x19)) (s5 (if (f64< x20 x21) x22 x23))\n"
+    "         (s6 (if (f64< x24 x25) x26 x27)) (s7 (if (f64< x28 x29) x30 x31)) (s8 (if (f64< x32 x33) x34 x35))\n"
+    "         (s9 (if (f64< x36 x37) x38 x39)) (sa (if (f64< x40 x41) x42 x43)))\n"
+    "    (f64+ (f64+ (f64+ (f64+ x0 x1) (f64+ x2 x3)) (f64+ (f64+ x4 x5) (f64+ x6 x7)))\n"
+    "    (f64+ (f64+ (f64+ (f64+ x8 x9) (f64+ x10 x11)) (f64+ (f64+ x12 x13) (f64+ x14 x15)))\n"
+    "    (f64+ (f64+ (f64+ (f64+ x16 x17) (f64+ x18 x19)) (f64+ (f64+ x20 x21) (f64+ x22 x23)))\n"
+    "    (f64+ (f64+ (f64+ (f64+ x24 x25) (f64+ x26 x27)) (f64+ (f64+ x28 x29) (f64+ x30 x31)))\n"
+    "    (f64+ (f64+ (f64+ (f64+ x32 x33) (f64+ x34 x35)) (f64+ (f64+ x36 x37) (f64+ x38 x39)))\n"
+    "    (f64+ (f64+ (f64+ x40 x41) (f64+ x42 x43))\n"
+    "          (f64+ (f64+ (f64+ (f64+ s0 s1) (f64+ s2 s3)) (f64+ (f64+ s4 s5) (f64+ s6 s7)))\n"
+    "                (f64+ (f64+ s8 s9) sa))))))))))\n"
+    "(def- running-minmax ((xs f64-vec) (i i64) (n i64) (lo f64) (hi f64)) -> f64\n"
+    "  (if (fx>= i n) (f64- hi lo)\n"
+    "    (let ((x (f64-vec-ref xs i)))\n"
+    "      (running-minmax xs (fx+ i 1) n (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))\n"
+    "(def- clamp-const ((xs f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (a1 (f64+ (f64* acc 0.999) (f64* x 0.001))) (a2 (if (f64> a1 1.0) 1.0 a1)))\n"
+    "      (clamp-const xs (fx+ i 1) n a2))))\n"
+    "(def- clamp-param ((xs f64-vec) (i i64) (n i64) (acc f64) (hi f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (a1 (f64+ (f64* acc 0.999) (f64* x 0.001))) (a2 (if (f64> a1 hi) hi a1)))\n"
+    "      (clamp-param xs (fx+ i 1) n a2 hi))))\n"
+    "(def- kadane-rec ((xs f64-vec) (i i64) (n i64) (cur f64) (best f64)) -> f64\n"
+    "  (if (fx>= i n) best\n"
+    "    (let* ((x (f64-vec-ref xs i)) (c1 (f64+ cur x))\n"
+    "           (c2 (if (f64> c1 x) c1 x)) (b2 (if (f64> c2 best) c2 best)))\n"
+    "      (kadane-rec xs (fx+ i 1) n c2 b2))))\n"
+    "(def- viterbi-rec ((e0 f64-vec) (e1 f64-vec) (i i64) (n i64) (s0 f64) (s1 f64)) -> f64\n"
+    "  (if (fx>= i n) (if (f64> s0 s1) s0 s1)\n"
+    "    (let* ((a0 (f64+ s0 -0.2)) (a1 (f64+ s1 -1.5))\n"
+    "           (b0 (f64+ s0 -1.3)) (b1 (f64+ s1 -0.3))\n"
+    "           (ns0 (f64+ (if (f64> a0 a1) a0 a1) (f64-vec-ref e0 i)))\n"
+    "           (ns1 (f64+ (if (f64> b0 b1) b0 b1) (f64-vec-ref e1 i))))\n"
+    "      (viterbi-rec e0 e1 (fx+ i 1) n ns0 ns1))))\n"
+    "(def- cusum-rec ((xs f64-vec) (i i64) (n i64) (s f64)) -> f64\n"
+    "  (if (fx>= i n) s\n"
+    "    (let* ((x (f64-vec-ref xs i)) (s1 (f64+ s (f64- x 4.0))) (s2 (if (f64> s1 0.0) s1 0.0)))\n"
+    "      (cusum-rec xs (fx+ i 1) n s2))))\n"
+    "(def- prefix-min-nv ((xs f64-vec) (out !f64-vec) (i i64) (n i64) (lo f64)) -> !f64-vec\n"
+    "  (if (fx>= i n) out\n"
+    "    (let* ((x (f64-vec-ref xs i)) (nlo (if (f64< x lo) x lo)))\n"
+    "      (prefix-min-nv xs (f64-vec-set out i nlo) (fx+ i 1) n nlo))))\n"
+    "(def- downward-min-nv ((xs f64-vec) (i i64) (lo f64)) -> f64\n"
+    "  (if (fx< i 0) lo\n"
+    "    (let ((x (f64-vec-ref xs i)))\n"
+    "      (downward-min-nv xs (fx- i 1) (if (f64< x lo) x lo)))))\n"
+    "(def- early-exit-nv ((xs f64-vec) (i i64) (n i64) (lo f64) (stop f64)) -> f64\n"
+    "  (if (fx>= i n) lo\n"
+    "    (let* ((x (f64-vec-ref xs i)) (nlo (if (f64< x lo) x lo)))\n"
+    "      (if (f64< nlo stop) nlo (early-exit-nv xs (fx+ i 1) n nlo stop)))))\n"
+    "(def- flac-cmax-nv ((c f64-vec) (j i64) (order i64) (acc f64)) -> f64\n"
+    "  (if (fx>= j order) acc\n"
+    "    (let ((v (f64-vec-ref c j)))\n"
+    "      (if (not (f64= v v)) v\n"
+    "        (let ((a (if (f64< v 0.0) (f64* v -1.0) v)))\n"
+    "          (flac-cmax-nv c (fx+ j 1) order (if (f64> a acc) a acc)))))))\n"
+    "(def- attn-row-mm-nv ((w f32-vec) (i i64) (end i64) (mn f64) (mx f64)) -> f64\n"
+    "  (if (fx>= i end) (f64- mx mn)\n"
+    "    (let ((v (f32-vec-ref w i)))\n"
+    "      (if (not (f64= (f64- v v) 0.0)) -1.0\n"
+    "        (attn-row-mm-nv w (fx+ i 1) end (if (f64< v mn) v mn) (if (f64> v mx) v mx))))))\n"
+    "(def- psor-sweep-pin ((v !f64-vec) (obs f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((prev (f64-vec-ref v (fx- i 1))) (cand (f64+ (f64* prev 0.5) 0.25))\n"
+    "           (ob (f64-vec-ref obs i)) (nv (if (f64> cand ob) cand ob)))\n"
+    "      (psor-sweep-pin (f64-vec-set v i nv) obs (fx+ i 1) n))))\n"
+    "(def- psor-sel-pin ((v !f64-vec) (obs f64-vec) (alt f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let* ((prev (f64-vec-ref v (fx- i 1))) (cand (f64+ (f64* prev 0.5) 0.25))\n"
+    "           (ob (f64-vec-ref obs i)) (al (f64-vec-ref alt i)) (nv (if (f64> cand ob) cand al)))\n"
+    "      (psor-sel-pin (f64-vec-set v i nv) obs alt (fx+ i 1) n))))\n"
+    "(def- fp-ctrl-1hop ((xs f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (nxt (if (f64< (f64+ acc x) 0.0) 1.0 2.0)))\n"
+    "      (fp-ctrl-1hop xs (fx+ i 1) n nxt))))\n"
+    "(def- fp-ctrl-2hop-int ((xs f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (flag (if (f64< (f64+ acc x) 0.0) 1 0))\n"
+    "           (nxt (if (fx= flag 1) 1.5 2.5)))\n"
+    "      (fp-ctrl-2hop-int xs (fx+ i 1) n nxt))))\n"))
+
+;; Part 2b of Task 2/3 corpus: multi-param argmin, computed min, 4-way unrolled argmin, and exported clamps.
+(def- fxand-f64-src-part2b () -> str
+  (cat
+    "(def- argmin-idx ((xs f64-vec) (ys f64-vec) (j i64) (n i64) (b i64) (bd f64)) -> i64\n"
+    "  (if (fx>= j n) b\n"
+    "    (let* ((dx (f64- (f64-vec-ref xs j) (f64-vec-ref ys j))) (d (f64* dx dx)))\n"
+    "      (mv-let (b2 d2) (if (f64< d bd) (values j d) (values b bd))\n"
+    "        (argmin-idx xs ys (fx+ j 1) n b2 d2)))))\n"
+    "(def- min-comp ((xs f64-vec) (ys f64-vec) (j i64) (n i64) (bd f64)) -> f64\n"
+    "  (if (fx>= j n) bd\n"
+    "    (let* ((dx (f64- (f64-vec-ref xs j) (f64-vec-ref ys j))) (d (f64* dx dx)))\n"
+    "      (min-comp xs ys (fx+ j 1) n (if (f64< d bd) d bd)))))\n"
+    "(def- bb-argmin4 ((xs f64-vec) (ys f64-vec) (j i64) (n i64) (b i64) (bd f64)) -> i64\n"
+    "  (if (fx>= j n) b\n"
+    "    (let ((d0 (f64+ (f64-vec-ref xs j) (f64-vec-ref ys j))))\n"
+    "      (mv-let (b0 r0) (if (f64< d0 bd) (values j d0) (values b bd))\n"
+    "        (let ((d1 (f64+ (f64-vec-ref xs (fx+ j 1)) (f64-vec-ref ys (fx+ j 1)))))\n"
+    "          (mv-let (b1 r1) (if (f64< d1 r0) (values (fx+ j 1) d1) (values b0 r0))\n"
+    "            (let ((d2 (f64+ (f64-vec-ref xs (fx+ j 2)) (f64-vec-ref ys (fx+ j 2)))))\n"
+    "              (mv-let (b2 r2) (if (f64< d2 r1) (values (fx+ j 2) d2) (values b1 r1))\n"
+    "                (let ((d3 (f64+ (f64-vec-ref xs (fx+ j 3)) (f64-vec-ref ys (fx+ j 3)))))\n"
+    "                  (mv-let (b3 r3) (if (f64< d3 r2) (values (fx+ j 3) d3) (values b2 r2))\n"
+    "                    (bb-argmin4 xs ys (fx+ j 4) n b3 r3)))))))))))\n"
+    "(def exp-clamp-param ((xs f64-vec) (i i64) (n i64) (acc f64) (hi f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (a1 (f64+ (f64* acc 0.999) (f64* x 0.001))) (a2 (if (f64> a1 hi) hi a1)))\n"
+    "      (exp-clamp-param xs (fx+ i 1) n a2 hi))))\n"
+    "(def exp-clamp-two ((xs f64-vec) (i i64) (n i64) (acc f64) (lo f64) (hi f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((x (f64-vec-ref xs i)) (a1 (f64+ (f64* acc 0.999) (f64* x 0.001)))\n"
+    "           (a2 (if (f64< a1 lo) lo a1)) (a3 (if (f64> a2 hi) hi a2)))\n"
+    "      (exp-clamp-two xs (fx+ i 1) n a3 lo hi))))\n"
+    "(def- r9td-min-repro ((xs f64-vec) (ys i64-vec) (zs i64-vec) (i i64) (n i64) (m f64) (k i64)) -> f64\n"
+    "  (if (fx>= i n) (f64+ m (f64 k))\n"
+    "    (let* ((x (f64-vec-ref xs i)) (c (f64< x m))\n"
+    "           (nk (if (fx= (fxand i 1) 0) (fx+ k (i64-vec-ref ys i)) (fx+ k (i64-vec-ref zs i))))\n"
+    "           (nm (if c x m)))\n"
+    "      (r9td-min-repro xs ys zs (fx+ i 1) n nm nk))))\n"))
+
+;; Part 3 of Task 2/3 corpus: deterministic driver executing all runtime parity, OOB, and IEEE-754 bit checks.
+(def- fxand-f64-src-part3 () -> str
+  (cat
+    "(def- fill-f64 ((v !f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+    "  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64+ (f64 i) 0.5)) (fx+ i 1) n)))\n"
+    "(def- fill-i32 ((v !i32-vec) (i i64) (n i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v (fill-i32 (i32-vec-set v i (fx+ (fx* i 3) 1)) (fx+ i 1) n)))\n"
+    "(def- fill-i64 ((v !i64-vec) (i i64) (n i64)) -> !i64-vec\n"
+    "  (if (fx>= i n) v (fill-i64 (i64-vec-set v i (fx+ i 1)) (fx+ i 1) n)))\n"
+    "(def- bhex ((x f64)) -> str (str (f64->bits x)))\n"
+    "(def- try-oob-f64 ((f fn)) -> str (!try !dyn)\n"
+    "  (let ((r (xa-try (lambda () (str (f64->bits (funcall f)))))))\n"
+    "    (if (eq (at r 0) 'ok) (at r 1) \"ERR\")))\n"
+    "(def- try-oob-i64 ((f fn)) -> str (!try !dyn)\n"
+    "  (let ((r (xa-try (lambda () (str (funcall f))))))\n"
+    "    (if (eq (at r 0) 'ok) (at r 1) \"ERR\")))\n"
+    "(def- check-odd-bw ((ln i64) (i i64) (acc str)) -> str (!try !dyn)\n"
+    "  (if (fx> ln 64) acc\n"
+    "    (let* ((v (fill-f64 (f64-vec-make ln 0.0) 0 ln))\n"
+    "           (r (xa-try (lambda () (bhex (bw-w8-shl3 v i 1 0.0)))))\n"
+    "           (s (if (eq (at r 0) 'ok) (at r 1) \"ERR\")))\n"
+    "      (check-odd-bw (fx+ ln 1) i (cat acc (cat \",\" s))))))\n"
+    "(def main () -> i64 (!io !try !dyn)\n"
+    "  (let* ((iv (pos-i64-set-m57 (i64-vec-make 64 11) 2 99))\n"
+    "         ((fv0 !f64-vec) (fill-f64 (f64-vec-make 64 0.0) 0 64))\n"
+    "         (fv (pos-f64-set-m57 fv0 3 42.5))\n"
+    "         (i3 (fill-i32 (i32-vec-make 64 0) 0 64))\n"
+    "         (cli0 (len (cli-args)))\n"
+    "         (p0 (pos-i64-ref-m57 iv 2))\n"
+    "         (p1 (pos-f64-ref-m57 fv 3))\n"
+    "         (p2 (pos-f64-ref-var fv 1 3))\n"
+    "         (p3 (pos-f64-ref-or fv 1 2))\n"
+    "         (p4 (pos-f64-ref-sel fv -1 1 2))\n"
+    "         (p5 (pos-f64-ref-shr fv 16))\n"
+    "         (p6 (pos-i32-ref-var i3 2 3))\n"
+    "         (n0 (neg-f64-ref-mneg1 fv 1))\n"
+    "         (n1 (try-oob-f64 (lambda () (neg-f64-ref-m59 fv 576460752303423488))))\n"
+    "         (n2 (try-oob-f64 (lambda () (neg-f64-ref-munk fv 576460752303423488 576460752303423488))))\n"
+    "         (n3 (try-oob-f64 (lambda () (neg-f64-ref-mul16 fv 144115188075855871))))\n"
+    "         (p7 (pos-or-big-shr fv 8 16))\n"
+    "         (p8 (pos-xor-big-shr fv 8 16))\n"
+    "         (n4 (try-oob-f64 (lambda () (neg-or-big-mul8 fv 576460752303423488 0))))\n"
+    "         (n5 (try-oob-f64 (lambda () (neg-xor-big-mul8 fv 576460752303423488 0))))\n"
+    "         (s3-oob (try-oob-f64 (lambda () (bw-shl3-off (fill-f64 (f64-vec-make (fx+ 24 cli0) 0.0) 0 (fx+ 24 cli0)) cli0))))\n"
+    "         (s3-ok  (bhex (bw-shl3-off (fill-f64 (f64-vec-make (fx+ 25 cli0) 0.0) 0 (fx+ 25 cli0)) cli0)))\n"
+    "         (w0 (bhex (bw-w8-shl3 fv (fx+ 0 cli0) 1 0.0)))\n"
+    "         (w1 (check-odd-bw (fx+ 57 cli0) (fx+ 7 cli0) \"\"))\n"
+    "         (nan (bits->f64 9221120237041090560))\n"
+    "         (snan (bits->f64 9219994337134247937))\n"
+    "         (pz 0.0)\n"
+    "         (nz (bits->f64 9223372036854775808))\n"
+    "         (pinf (bits->f64 9218868437227405312))\n"
+    "         (ninf (bits->f64 18442240474082181120))\n"
+    "         (e0 (bhex (sel-f64-cmp nan 1.0 10.0 20.0)))\n"
+    "         (e1 (bhex (sel-f64-cmp 1.0 nan 10.0 20.0)))\n"
+    "         (e2 (bhex (sel-f64-cmp nz pz nz pz)))\n"
+    "         (e3 (bhex (sel-f64-cmp pz nz pz nz)))\n"
+    "         (e4 (bhex (sel-f64-le nz pz)))\n"
+    "         (e5 (bhex (sel-f64-le pz nz)))\n"
+    "         (e6 (bhex (sel-f64-le nan 1.0)))\n"
+    "         (e7 (bhex (sel-f64-le 1.0 nan)))\n"
+    "         (e8 (bhex (sel-f64-clamp-hi nan)))\n"
+    "         (e9 (bhex (sel-f64-clamp-hi 5.0)))\n"
+    "         (e10 (bhex (sel-f64-clamp-lo -9.0)))\n"
+    "         (e11 (bhex (sel-f64-clamp-lo nan)))\n"
+    "         (e12 (bhex (sel-f64-clamp-z nz)))\n"
+    "         (e13 (bhex (sel-f64-clamp-z pz)))\n"
+    "         (e14 (bhex (sel-f64-fneg ninf pinf 3.5)))\n"
+    "         (e15 (bhex (sel-f64-fneg pinf ninf 3.5)))\n"
+    "         (e16 (bhex (sel-f64-int -1 nz pz)))\n"
+    "         (e17 (bhex (sel-f64-int 0 nz pz)))\n"
+    "         (e18 (bhex (sel-f64-const 1.0 2.0)))\n"
+    "         (e19 (bhex (sel-f64-const nan 2.0)))\n"
+    "         (e20 (bhex (sel-f64-cmp 1.0 2.0 snan 7.0)))\n"
+    "         (e21 (bhex (sel-f64-cmp 2.0 1.0 7.0 snan)))\n"
+    "         (lp (bhex (sel-loop-go fv (fill-f64 (f64-vec-make 64 0.0) 0 64) fv (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 16 0.0)))\n"
+    "         (ca (bhex (clamp-arith fv 0 16 20.0)))\n"
+    "         (ce (bhex (clamp-empty fv 0 16 20.0)))\n"
+    "         (rm (bhex (running-min fv 0 16 20.0)))\n"
+    "         (rmm (bhex (running-minmax fv 0 16 20.0 -20.0)))\n"
+    "         (cc (bhex (clamp-const fv 0 16 0.5)))\n"
+    "         (cp (bhex (clamp-param fv 0 16 0.5 1.0)))\n"
+    "         (kd (bhex (kadane-rec fv 0 16 0.0 -100.0)))\n"
+    "         (vt (bhex (viterbi-rec fv (fill-f64 (f64-vec-make 64 0.0) 0 64) 0 16 0.0 -0.5)))\n"
+    "         (cs (bhex (cusum-rec fv 0 16 0.0)))\n"
+    "         (nv1 (bhex (f64-vec-ref (prefix-min-nv fv (f64-vec-make 16 0.0) 0 16 20.0) 15)))\n"
+    "         (nv2 (bhex (downward-min-nv fv 15 20.0)))\n"
+    "         (nv3 (bhex (early-exit-nv fv 0 16 20.0 -10.0)))\n"
+    "         (nv4 (bhex (flac-cmax-nv fv 0 16 0.0)))\n"
+    "         (nv5 (bhex (attn-row-mm-nv (f32-vec-make 16 1.5) 0 16 20.0 -20.0)))\n"
+    "         (ps1 (bhex (f64-vec-ref (psor-sweep-pin (f64-vec-make 16 1.0) fv 1 16) 15)))\n"
+    "         (ps2 (bhex (f64-vec-ref (psor-sel-pin (f64-vec-make 16 1.0) fv fv 1 16) 15)))\n"
+    "         (fc1 (bhex (fp-ctrl-1hop fv 0 16 0.5)))\n"
+    "         (fc2 (bhex (fp-ctrl-2hop-int fv 0 16 0.5)))\n"
+    "         (ys16 (fill-f64 (f64-vec-make 64 0.0) 0 64))\n"
+    "         (am1 (str (argmin-idx fv ys16 0 16 0 1.0e308)))\n"
+    "         (mc1 (bhex (min-comp fv ys16 0 16 1.0e308)))\n"
+    "         (bb4 (str (bb-argmin4 fv ys16 0 16 0 1.0e308)))\n"
+    "         (ecp (bhex (exp-clamp-param fv 0 16 0.5 1.0)))\n"
+    "         (ect (bhex (exp-clamp-two fv 0 16 0.5 0.1 1.0)))\n"
+    "         (r9m (bhex (r9td-min-repro fv iv (i64-vec-make 64 2) 0 16 1.0 0)))\n"
+    "         (sp (bhex (spill44-f64 fv 0))))\n"
+    "    (print (cat (str p0) (cat \"|\" (cat (bhex p1) (cat \"|\" (cat (bhex p2) (cat \"|\" (cat (bhex p3) (cat \"|\" (cat (bhex p4) (cat \"|\" (cat (bhex p5) (cat \"|\" (cat (str p6) (cat \"|\" (cat (bhex n0) (cat \"|\" (cat n1 (cat \"|\" (cat n2 (cat \"|\" (cat n3 (cat \"|\" (cat w0 (cat \"|\" w1)))))))))))))))))))))))))\n"
+    "    (print (cat e0 (cat \"|\" (cat e1 (cat \"|\" (cat e2 (cat \"|\" (cat e3 (cat \"|\" (cat e4 (cat \"|\" (cat e5 (cat \"|\" (cat e6 (cat \"|\" (cat e7 (cat \"|\" (cat e8 (cat \"|\" (cat e9 (cat \"|\" (cat e10 (cat \"|\" (cat e11 (cat \"|\" (cat e12 (cat \"|\" (cat e13 (cat \"|\" (cat e14 (cat \"|\" (cat e15 (cat \"|\" (cat e16 (cat \"|\" (cat e17 (cat \"|\" (cat e18 (cat \"|\" (cat e19 (cat \"|\" (cat e20 (cat \"|\" (cat e21 (cat \"|\" (cat lp (cat \"|\" (cat ca (cat \"|\" (cat ce (cat \"|\" (cat rm (cat \"|\" (cat rmm (cat \"|\" (cat cc (cat \"|\" (cat cp (cat \"|\" sp)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\n"
+    "    (print (cat (bhex p7) (cat \"|\" (cat (bhex p8) (cat \"|\" (cat n4 (cat \"|\" (cat n5 (cat \"|\" (cat s3-oob (cat \"|\" (cat s3-ok (cat \"|\" (cat nv1 (cat \"|\" (cat nv2 (cat \"|\" (cat nv3 (cat \"|\" (cat nv4 (cat \"|\" (cat nv5 (cat \"|\" (cat ps1 (cat \"|\" (cat ps2 (cat \"|\" (cat fc1 (cat \"|\" (cat fc2 (cat \"|\" (cat kd (cat \"|\" (cat vt (cat \"|\" (cat cs (cat \"|\" (cat am1 (cat \"|\" (cat mc1 (cat \"|\" (cat bb4 (cat \"|\" (cat ecp (cat \"|\" (cat ect (cat \"|\" r9m)))))))))))))))))))))))))))))))))))))))))))))))\n"
+    "    0))\n"))
+
+;; Scan AArch64 ELF bytes for `(any-fcsel . spilled-d30-fcsel-str)`:
+;; `fcsel Dd,Dn,Dm,cc` is `(w & 0xFFE00C00) == 0x1E600C00`, spilled `d30` has `Rd == 30`, followed by `str/stur d30`.
+(def- scan-a64-fcsel ((bs str) (i i64) (n i64) (any bool) (sp30 bool)) -> (pair bool bool)
+  (if (or (fx> (fx+ i 8) n) (and any sp30))
+    (cons any sp30)
+    (let* ((w (fxor (byte bs i) (fxor (fxshl (byte bs (fx+ i 1)) 8)
+                (fxor (fxshl (byte bs (fx+ i 2)) 16) (fxshl (byte bs (fx+ i 3)) 24)))))
+           (is-fc (fx= (fxand w 4292873216) 509611008))
+           (is-d30 (and is-fc (fx= (fxand w 31) 30)))
+           (w2 (if is-d30
+                 (fxor (byte bs (fx+ i 4)) (fxor (fxshl (byte bs (fx+ i 5)) 8)
+                   (fxor (fxshl (byte bs (fx+ i 6)) 16) (fxshl (byte bs (fx+ i 7)) 24))))
+                 0))
+           (is-str30 (and is-d30 (or (fx= (fxand w2 4290773023) 4244635678)
+                                     (fx= (fxand w2 4292873247) 4227858462)))))
+      (scan-a64-fcsel bs (fx+ i 4) n (or any is-fc) (or sp30 is-str30)))))
+
+;; Extract disassembly of symbol `sym` from pre-fetched `objdump -d` output `txt`, or "".
+(def- disasm-sym ((txt str) (sym str)) -> str
+  (let ((i (string-find txt (cat "<" (cat sym ">:")) 0)))
+    (if (fx< i 0) ""
+      (let ((j (string-find txt "\n\n" i)))
+        (sub txt i (if (fx< j 0) (len txt) j))))))
+
+;; Measure compile cost (`instructions:u` via perf, else min-of-3 wall ns) for emitting AIR-L and verify `bw` coalescing.
+(def- bench-bw-file ((alien str) (comp str) (sp str) (ap str) (fname str)) -> (vec i64) (!io !fs !exec)
+  (let* ((m (measure-cmd (list "timeout" "120" alien "--compiler" comp "-O2" "--emit-air-l" "--file" sp "--out" ap)))
+         (air (if (fx= (at m 1) 1) (read-file ap) ""))
+         (ft (air-fn-text air fname))
+         (nblk (count-sub ft "\n    (block " 0 0))
+         (has-g (or (fx>= (string-find ft "#g1 ()" 0) 0) (fx>= (string-find ft "bw0#c" 0) 0))))
+    (vec (at m 0) nblk (if (and (fx= (at m 1) 1) has-g) 1 0) (at m 2))))
+
+;; Format linear scaling label cleanly (M-insns when perf used, ms on wall-clock fallback).
+(def- fmt-scale-lbl ((tag str) (n1 i64) (n2 i64) (n3 i64) (t1 i64) (t2 i64) (t3 i64) (is-ins i64)) -> str
+  (let* ((ns (cat (str n1) (cat "->" (cat (str n2) (cat "->" (str n3))))))
+         (unit (if (fx= is-ins 1) " Minsns)" " ms)"))
+         (vals (cat (str (fx/ t1 1000000)) (cat "/" (cat (str (fx/ t2 1000000)) (cat "/" (str (fx/ t3 1000000))))))))
+    (cat tag (cat " N=" (cat ns (cat " blks (" (cat vals unit)))))))
+
+;; Verify Task 1: >= 750-block bw coalescing, same-root barrier/alias store controls, parity, and Big-O scaling.
+(def- check-task1-bw ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((sp (join-path dir "bw_large.aln"))
+         (ap (join-path dir "bw_large.airl"))
+         (b0 (join-path dir "bw_o0")) (b1 (join-path dir "bw_o1")) (b2 (join-path dir "bw_o2"))
+         (_w (write-file sp (gen-bw-large-src 300)))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" sp "--out" ap) ""))
+         (air (if (fx= (at ca 0) 0) (read-file ap) ""))
+         (fbig (air-fn-text air "big-bw-stores"))
+         (fpos (air-fn-text air "pos-store-bw"))
+         (fbar (air-fn-text air "neg-barrier-store-bw"))
+         (fali (air-fn-text air "neg-alias-store-bw"))
+         (nblk (count-sub fbig "\n    (block " 0 0))
+         (c0 (sh/exec-cmd (list alien "--compiler" comp "-O0" "--file" sp "--bin" b0) ""))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" sp "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" sp "--bin" b2) ""))
+         (r0 (if (fx= (at c0 0) 0) (run-cmd (list b0 "--call" "main")) (cons nil "c0 fail")))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1 "--call" "main")) (cons nil "c1 fail")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2 "--call" "main")) (cons nil "c2 fail")))
+         (bw-want "50|13|50|50|50\n0")
+         (_w1 (write-file (join-path dir "bw_sc_38.aln") (gen-bw-scale-src 38)))
+         (_w2 (write-file (join-path dir "bw_sc_165.aln") (gen-bw-scale-src 165)))
+         (_w3 (write-file (join-path dir "bw_sc_640.aln") (gen-bw-scale-src 640)))
+         (sc1 (bench-bw-file alien comp (join-path dir "bw_sc_38.aln") (join-path dir "bw_sc_38.airl") "big-scale"))
+         (sc2 (bench-bw-file alien comp (join-path dir "bw_sc_165.aln") (join-path dir "bw_sc_165.airl") "big-scale"))
+         (sc3 (bench-bw-file alien comp (join-path dir "bw_sc_640.aln") (join-path dir "bw_sc_640.airl") "big-scale"))
+         (t2 (if (fx> (at sc2 0) 0) (at sc2 0) 1))
+         (lin-ok (and (fx= (at sc1 2) 1) (fx= (at sc2 2) 1) (fx= (at sc3 2) 1)
+                      (fx>= (at sc1 1) 256) (fx>= (at sc2 1) 1024) (fx>= (at sc3 1) 4096)
+                      (fx<= (at sc3 0) (fx* t2 10))))
+         (_d1 (write-file (join-path dir "bw_dt_45.aln") (gen-bw-deep-tail-src 45)))
+         (_d2 (write-file (join-path dir "bw_dt_175.aln") (gen-bw-deep-tail-src 175)))
+         (_d3 (write-file (join-path dir "bw_dt_685.aln") (gen-bw-deep-tail-src 685)))
+         (dt1 (bench-bw-file alien comp (join-path dir "bw_dt_45.aln") (join-path dir "bw_dt_45.airl") "deep-tail-bw"))
+         (dt2 (bench-bw-file alien comp (join-path dir "bw_dt_175.aln") (join-path dir "bw_dt_175.airl") "deep-tail-bw"))
+         (dt3 (bench-bw-file alien comp (join-path dir "bw_dt_685.aln") (join-path dir "bw_dt_685.airl") "deep-tail-bw"))
+         (dt2t (if (fx> (at dt2 0) 0) (at dt2 0) 1))
+         (dt-ok (and (fx= (at dt1 2) 1) (fx= (at dt2 2) 1) (fx= (at dt3 2) 1)
+                     (fx>= (at dt1 1) 256) (fx>= (at dt2 1) 1024) (fx>= (at dt3 1) 4096)
+                     (fx<= (at dt3 0) (fx* dt2t 10)))))
+    (fx+ (ck (and (fx= (at ca 0) 0) (fx>= nblk 750) (or (s/contains fbig "#g1 ()") (s/contains fbig "bw0#c")))
+             (cat "Task1: large-CFG bw store coalescing (blocks=" (cat (str nblk) " >= 750)")) (cat "nblk=" (str nblk)))
+         (fx+ (ck (and (fx> (len fpos) 0) (or (s/contains fpos "#g1 ()") (s/contains fpos "bw0#c")))
+                  "Task1-ctrl: same-root 4-store window WITHOUT barrier coalesces" fpos)
+              (fx+ (ck (and (fx> (len fbar) 0) (not (s/contains fbar "#g1 ()")) (not (s/contains fbar "bw0#c")))
+                       "Task1-neg: same-root 4-store window WITH l.fence refuses coalescing" fbar)
+                   (fx+ (ck (and (fx> (len fali) 0) (not (s/contains fali "#g1 ()")) (not (s/contains fali "bw0#c")))
+                            "Task1-neg: same-root store window WITH opaque aliasing call refuses coalescing" fali)
+                        (fx+ (ck (and (car r0) (car r1) (car r2) (equal (cdr r0) bw-want)
+                                      (equal (cdr r1) bw-want) (equal (cdr r2) bw-want))
+                                 "Task1: large-CFG -O0 == -O1 == -O2 exact non-empty runtime parity"
+                                 (cat (cdr r0) (cat " vs " (cdr r2))))
+                             (fx+ (ck lin-ok
+                                      (fmt-scale-lbl "Task1-BigO: linear bw switch-arm scaling"
+                                        (at sc1 1) (at sc2 1) (at sc3 1) (at sc1 0) t2 (at sc3 0) (at sc3 3))
+                                      (cat "t2=" (cat (str t2) (cat " t3=" (str (at sc3 0))))))
+                                  (ck dt-ok
+                                      (fmt-scale-lbl "Task1-BigO-tail: deep live-out tail O(V+E) Euler scaling"
+                                        (at dt1 1) (at dt2 1) (at dt3 1) (at dt1 0) dt2t (at dt3 0) (at dt3 3))
+                                      (cat "dt2=" (cat (str dt2t) (cat " dt3=" (str (at dt3 0))))))))))))))
+
+;; Verify Task 2 & Task 3 AIR-L invariants (l.mul.ovf elision/retention, scale folding, l.fmin/fmax,
+;; fp-carried marking, multi-param argmin/exported clamps, and memory/control-edge recurrence pins).
+(def- check-t23-air ((alien str) (comp str) (src-p str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((ap (join-path dir "t23.airl"))
+         (ca (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" src-p "--out" ap) ""))
+         (air (if (fx= (at ca 0) 0) (read-file ap) ""))
+         (f-m57 (air-fn-text air "pos-f64-ref-m57")) (f-s57 (air-fn-text air "pos-i64-set-m57"))
+         (f-var (air-fn-text air "pos-f64-ref-var")) (f-or  (air-fn-text air "pos-f64-ref-or"))
+         (f-sel (air-fn-text air "pos-f64-ref-sel")) (f-shr (air-fn-text air "pos-f64-ref-shr"))
+         (f-i32 (air-fn-text air "pos-i32-ref-var")) (f-nm1 (air-fn-text air "neg-f64-ref-mneg1"))
+         (f-n59 (air-fn-text air "neg-f64-ref-m59")) (f-nuk (air-fn-text air "neg-f64-ref-munk"))
+         (f-m16 (air-fn-text air "neg-f64-ref-mul16")) (f-pob (air-fn-text air "pos-or-big-shr"))
+         (f-pxb (air-fn-text air "pos-xor-big-shr")) (f-nob (air-fn-text air "neg-or-big-mul8"))
+         (f-nxb (air-fn-text air "neg-xor-big-mul8")) (f-s3o (air-fn-text air "bw-shl3-off"))
+         (f-cmp (air-fn-text air "sel-f64-cmp")) (f-slp (air-fn-text air "sel-loop-go"))
+         (f-chi (air-fn-text air "sel-f64-clamp-hi")) (f-clo (air-fn-text air "sel-f64-clamp-lo"))
+         (f-cz  (air-fn-text air "sel-f64-clamp-z")) (f-ca  (air-fn-text air "clamp-arith"))
+         (f-ce  (air-fn-text air "clamp-empty")) (f-cc  (air-fn-text air "clamp-const"))
+         (f-cp  (air-fn-text air "clamp-param")) (f-kad (air-fn-text air "kadane-rec"))
+         (f-vit (air-fn-text air "viterbi-rec")) (f-cus (air-fn-text air "cusum-rec"))
+         (f-rm  (air-fn-text air "running-min")) (f-rmm (air-fn-text air "running-minmax"))
+         (f-nv1 (air-fn-text air "prefix-min-nv")) (f-nv2 (air-fn-text air "downward-min-nv"))
+         (f-nv3 (air-fn-text air "early-exit-nv")) (f-nv4 (air-fn-text air "flac-cmax-nv"))
+         (f-nv5 (air-fn-text air "attn-row-mm-nv")) (f-ps1 (air-fn-text air "psor-sweep-pin"))
+         (f-ps2 (air-fn-text air "psor-sel-pin")) (f-fc1 (air-fn-text air "fp-ctrl-1hop"))
+         (f-fc2 (air-fn-text air "fp-ctrl-2hop-int")) (f-am1 (air-fn-text air "argmin-idx"))
+         (f-mc1 (air-fn-text air "min-comp")) (f-bb4 (air-fn-text air "bb-argmin4"))
+         (f-ecp (cat (air-fn-text air "exp-clamp-param") (air-fn-text air "__air_lam_exp-clamp-param_f64")))
+         (f-ect (cat (air-fn-text air "exp-clamp-two") (air-fn-text air "__air_lam_exp-clamp-two_f64")))
+         (f-r9m (air-fn-text air "r9td-min-repro"))
+         (r9m-sels (count-sub f-r9m "(l.select " 0 0))
+         (r9m-fpc (count-sub f-r9m "(attr fp-carried t)" 0 0)))
+    (fx+ (ck (and (not (s/contains f-m57 "l.mul.ovf")) (s/contains f-m57 "(i 8) (i 11)")
+                  (not (s/contains f-s57 "l.mul.ovf")) (s/contains f-s57 "(i 8) (i 11)"))
+             "Task2-AIR: fxand (1<<57)-1 elides l.mul.ovf & folds scale 8 on f64/i64-vec" f-m57)
+      (fx+ (ck (and (not (s/contains f-var "l.mul.ovf")) (s/contains f-var "(i 8) (i 11)")
+                    (not (s/contains f-or "l.mul.ovf")) (s/contains f-or "(i 8) (i 11)")
+                    (not (s/contains f-sel "l.mul.ovf"))
+                    (not (s/contains f-shr "l.mul.ovf")) (s/contains f-shr "(i 8) (i 11)")
+                    (not (s/contains f-i32 "l.mul.ovf")) (s/contains f-i32 "(i 4) (i 11)"))
+               "Task2-AIR: var-mask/fxor/select/fxshr/i32-vec elide l.mul.ovf & fold scale" f-var)
+        (fx+ (ck (and (s/contains f-nm1 "l.mul.ovf") (s/contains f-n59 "l.mul.ovf")
+                      (s/contains f-nuk "l.mul.ovf") (s/contains f-m16 "l.mul.ovf"))
+                 "Task2-neg-AIR: -1, (1<<59), unknown mask, and * 16 KEEP l.mul.ovf" f-m16)
+          (fx+ (ck (and (not (s/contains f-pob "l.mul.ovf")) (s/contains f-pob "(l.shl ")
+                        (not (s/contains f-pxb "l.mul.ovf")) (s/contains f-pxb "(l.shl ")
+                        (s/contains f-nob "l.mul.ovf") (s/contains f-nxb "l.mul.ovf")
+                        (or (s/contains f-s3o "#g1 ()") (s/contains f-s3o "bw0#c"))
+                        (s/contains f-s3o "(i 192)"))
+                   "Task2/1-MutantPins-AIR: l.or/l.xor BigInt upper-bound guard + bw-shl3-off (x+d)<<3 offset=192" f-s3o)
+            (fx+ (ck (and (s/contains f-cmp "(l.select ") (s/contains f-slp "(l.select ")
+                          (s/contains f-chi "(l.fmin ") (s/contains f-clo "(l.fmax ")
+                          (not (s/contains f-cz "(l.fmin "))
+                          (not (s/contains f-ca "(l.select ")) (not (s/contains f-ce "(l.select "))
+                          (s/contains f-cc "(l.fmin ") (not (s/contains f-cc "(l.select "))
+                          (s/contains f-cp "(l.fmin ") (not (s/contains f-cp "(l.select "))
+                          (s/contains f-kad "(l.fmax ") (s/contains f-kad "fp-carried")
+                          (s/contains f-vit "(l.fmax ") (not (s/contains f-vit "(l.select "))
+                          (s/contains f-cus "(l.fmax ") (not (s/contains f-cus "(l.select "))
+                          (s/contains f-am1 "(l.fmin ") (s/contains f-mc1 "(l.fmin ")
+                          (s/contains f-bb4 "(l.fmin ") (s/contains f-ecp "(l.fmin ")
+                          (s/contains f-ect "(l.fmin ") (s/contains f-ect "(l.fmax "))
+                     "Task3-AIR: non-carried f64 -> l.select; clamp/Kadane/Viterbi/CUSUM/argmin/min-comp/exported-clamp -> l.fmin/fmax" f-am1)
+              (fx+ (ck (and (s/contains f-rm "(v.min ") (s/contains f-rm "fp-carried")
+                            (s/contains f-rmm "(v.min ") (s/contains f-rmm "(v.max ")
+                            (s/contains f-nv1 "fp-carried") (s/contains f-nv2 "fp-carried")
+                            (s/contains f-nv3 "fp-carried") (s/contains f-nv4 "fp-carried")
+                            (s/contains f-nv5 "fp-carried")
+                            (s/contains f-r9m "_r9td") (fx>= r9m-sels 2) (fx= r9m-sels r9m-fpc))
+                       "Task3-H1-AIR: 3-tier SIMD v.min/v.max intact + non-vec running min/max, scalar tail & r9td-cloned selects keep fp-carried" f-r9m)
+                   (ck (and (not (s/contains f-ps1 "(l.select ")) (not (s/contains f-ps1 "(l.fmin ")) (not (s/contains f-ps1 "(l.fmax "))
+                            (not (s/contains f-ps2 "(l.select ")) (not (s/contains f-ps2 "(l.fmin ")) (not (s/contains f-ps2 "(l.fmax "))
+                            (not (s/contains f-fc1 " f64) (l.select ")) (not (s/contains f-fc1 "(l.fmin "))
+                            (not (s/contains f-fc2 " f64) (l.select ")) (not (s/contains f-fc2 "(l.fmin ")))
+                       "Task3-MutantPins-AIR: psor-sweep/psor-sel mem-carried + 1-hop & 2-hop int-select FP control edges stay branched" f-fc2)))))))))
+
+;; Verify scoped x86-64 -O2/-Os disassembly (jo elision/retention, SSE2 blend + movdqa, minsd/maxsd,
+;; argmin/exported-clamp cmov+minsd, non-vec fp-carried branch lowering, and -Os 0-pand branch lowering).
+(def- check-t23-disasm ((alien str) (comp str) (src-p str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((op (join-path dir "t23.o"))
+         (os-p (join-path dir "t23_os.o"))
+         (co (sh/exec-cmd (list alien "--compiler" comp "-O2" "-g" "--file" src-p "--out-obj" op) ""))
+         (cos (sh/exec-cmd (list alien "--compiler" comp "-Os" "-g" "--file" src-p "--out-obj" os-p) ""))
+         (od (sh/which "objdump")))
+    (cond
+      ((or (not (fx= (at co 0) 0)) (not (fx= (at cos 0) 0)))
+       (ck nil "x86-64 -O2/-Os --out-obj build" (cat (at co 1) (at co 2))))
+      ((or (not (stringp od)) (fx= (len od) 0)) (skip-or-fail "Task2/3 x86-64 objdump check" "objdump"))
+      (t
+       (let* ((r-all (sh/exec-cmd (list od "-d" op) ""))
+              (d-all (if (fx= (at r-all 0) 0) (at r-all 1) ""))
+              (r-os (sh/exec-cmd (list od "-d" os-p) ""))
+              (d-os (if (fx= (at r-os 0) 0) (at r-os 1) ""))
+              (d-s57 (disasm-sym d-all "pos-i64-set-m57")) (d-m57 (disasm-sym d-all "pos-f64-ref-m57"))
+              (d-var (disasm-sym d-all "pos-f64-ref-var")) (d-pob (disasm-sym d-all "pos-or-big-shr"))
+              (d-pxb (disasm-sym d-all "pos-xor-big-shr")) (d-nm1 (disasm-sym d-all "neg-f64-ref-mneg1"))
+              (d-n59 (disasm-sym d-all "neg-f64-ref-m59")) (d-nuk (disasm-sym d-all "neg-f64-ref-munk"))
+              (d-m16 (disasm-sym d-all "neg-f64-ref-mul16")) (d-nob (disasm-sym d-all "neg-or-big-mul8"))
+              (d-nxb (disasm-sym d-all "neg-xor-big-mul8")) (d-slp (disasm-sym d-all "sel-loop-go"))
+              (d-chi (disasm-sym d-all "sel-f64-clamp-hi")) (d-clo (disasm-sym d-all "sel-f64-clamp-lo"))
+              (d-cc  (disasm-sym d-all "clamp-const")) (d-cp  (disasm-sym d-all "clamp-param"))
+              (d-kad (disasm-sym d-all "kadane-rec")) (d-vit (disasm-sym d-all "viterbi-rec"))
+              (d-cus (disasm-sym d-all "cusum-rec")) (d-nv1 (disasm-sym d-all "prefix-min-nv"))
+              (d-nv2 (disasm-sym d-all "downward-min-nv")) (d-nv3 (disasm-sym d-all "early-exit-nv"))
+              (d-nv4 (disasm-sym d-all "flac-cmax-nv")) (d-nv5 (disasm-sym d-all "attn-row-mm-nv"))
+              (d-ps1 (disasm-sym d-all "psor-sweep-pin")) (d-ps2 (disasm-sym d-all "psor-sel-pin"))
+              (d-fc1 (disasm-sym d-all "fp-ctrl-1hop")) (d-fc2 (disasm-sym d-all "fp-ctrl-2hop-int"))
+              (d-am1 (disasm-sym d-all "argmin-idx")) (d-mc1 (disasm-sym d-all "min-comp"))
+              (d-bb4 (disasm-sym d-all "bb-argmin4")) (d-ecp (disasm-sym d-all "exp-clamp-param"))
+              (d-ect (disasm-sym d-all "exp-clamp-two")) (d-r9m (disasm-sym d-all "r9td-min-repro"))
+              (d-slp-os (disasm-sym d-os "sel-loop-go")))
+         (fx+ (ck (and (fx> (len d-s57) 0) (not (s/contains d-s57 "\tjo "))
+                       (fx> (len d-m57) 0) (not (s/contains d-m57 "\tjo "))
+                       (fx> (len d-var) 0) (not (s/contains d-var "\tjo "))
+                       (fx> (len d-pob) 0) (not (s/contains d-pob "\tjo "))
+                       (fx> (len d-pxb) 0) (not (s/contains d-pxb "\tjo ")))
+                  "Task2-x64: scoped objdump confirms jo elided on proven-safe fxand & clamped or/xor+shr" d-pob)
+           (fx+ (ck (and (s/contains d-nm1 "\tjo ") (s/contains d-n59 "\tjo ")
+                         (s/contains d-nuk "\tjo ") (s/contains d-m16 "\tjo ")
+                         (s/contains d-nob "\tjo ") (s/contains d-nxb "\tjo "))
+                    "Task2-neg-x64: scoped objdump confirms jo KEPT on -1, (1<<59), unk, *16, big or/xor*8" d-nob)
+             (fx+ (ck (and (s/contains d-slp "pxor") (s/contains d-slp "pand") (s/contains d-slp "movdqa")
+                           (s/contains d-chi "minsd") (s/contains d-clo "maxsd")
+                           (fx> (len d-slp-os) 0) (not (s/contains d-slp-os "pand")))
+                      "Task3-x64: -O2 SSE2 blend (pxor/pand) + movdqa + minsd/maxsd; -Os keeps branch (0 pand)" d-slp-os)
+               (fx+ (ck (and (fx> (len d-cc) 0) (s/contains d-cc "minsd") (not (s/contains d-cc "pand"))
+                             (fx> (len d-cp) 0) (s/contains d-cp "minsd") (not (s/contains d-cp "pand"))
+                             (fx> (len d-kad) 0) (s/contains d-kad "maxsd") (not (s/contains d-kad "pand"))
+                             (fx> (len d-vit) 0) (s/contains d-vit "maxsd") (not (s/contains d-vit "pand"))
+                             (fx> (len d-cus) 0) (s/contains d-cus "maxsd") (not (s/contains d-cus "pand"))
+                             (fx> (len d-nv1) 0) (not (s/contains d-nv1 "pand"))
+                             (fx> (len d-nv2) 0) (not (s/contains d-nv2 "pand"))
+                             (fx> (len d-nv3) 0) (not (s/contains d-nv3 "pand"))
+                             (fx> (len d-nv4) 0) (not (s/contains d-nv4 "pand"))
+                             (fx> (len d-nv5) 0) (not (s/contains d-nv5 "pand"))
+                             (fx> (len d-ps1) 0) (not (s/contains d-ps1 "pand")) (not (s/contains d-ps1 "maxsd"))
+                             (fx> (len d-ps2) 0) (not (s/contains d-ps2 "pand"))
+                             (fx> (len d-fc1) 0) (not (s/contains d-fc1 "pand"))
+                             (fx> (len d-fc2) 0) (not (s/contains d-fc2 "pand"))
+                             (fx> (len d-r9m) 0) (s/contains d-r9m "ucomisd")
+                             (or (s/contains d-r9m "\tje ") (s/contains d-r9m "\tjbe ") (s/contains d-r9m "\tja "))
+                             (not (s/contains d-r9m "pand")))
+                        "Task3-H1/M1/M2/M3-x64: clamp/Kadane/Viterbi/CUSUM emit minsd/maxsd; non-vec/r9td-min-repro/psor/ctrl all 0 pand" d-r9m)
+                    (ck (and (fx> (len d-am1) 0) (s/contains d-am1 "minsd") (s/contains d-am1 "cmov") (not (s/contains d-am1 "pand"))
+                             (fx> (len d-mc1) 0) (s/contains d-mc1 "minsd") (not (s/contains d-mc1 "pand"))
+                             (fx> (len d-bb4) 0) (s/contains d-bb4 "minsd") (s/contains d-bb4 "cmov") (not (s/contains d-bb4 "pand"))
+                             (fx> (len d-ecp) 0) (s/contains d-ecp "minsd") (not (s/contains d-ecp "pand"))
+                             (fx> (len d-ect) 0) (s/contains d-ect "minsd") (s/contains d-ect "maxsd") (not (s/contains d-ect "pand")))
+                        "Task3-Argmin/ExpClamp-x64: argmin-idx/bb-argmin4/min-comp/exp-clamp emit minsd/maxsd+cmov (0 pand)" d-am1))))))))))
+
+;; Typed Alien-S source testing C1 (`f32` `l.fcmp` + `f64` `l.select`), C2 (`f64` `ole`/`oge`), and M1 (`FE_INVALID`).
+(def- alien-s-c1c2m1-src () -> str
+  (cat
+    "(def sel_f32_lt_loop ((a f32) (b f32) (tv f64) (fv f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f32-lt a b) 0) tv fv))) (set! acc (f64+ acc r)) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f32_le_loop ((a f32) (b f32) (tv f64) (fv f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f32-le a b) 0) tv fv))) (set! acc (f64+ acc r)) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f32_gt_loop ((a f32) (b f32) (tv f64) (fv f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f32-gt a b) 0) tv fv))) (set! acc (f64+ acc r)) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f32_ge_loop ((a f32) (b f32) (tv f64) (fv f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f32-ge a b) 0) tv fv))) (set! acc (f64+ acc r)) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f64_le_loop ((x f64) (y f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f64-le x y) 0) x y))) (set! acc r) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f64_ge_loop ((x f64) (y f64) (n i64)) -> f64\n"
+    "  (let ((i i64 0) (acc f64 0.0))\n"
+    "    (while (< i n) (let ((r f64 (if (!= (f64-ge x y) 0) x y))) (set! acc r) (set! i (+ i 1))))\n"
+    "    (return acc)))\n"
+    "(def sel_f64_trap_arm ((a f64) (b f64) (x f64) (y f64)) -> f64\n"
+    "  (if (!= (f64-lt a b) 0) (return (f64+ x 1.0)) (return (f64- y y))))\n"))
+
+;; Minimal C host driver written to scratch dir at runtime to link x86-64-none `.o` and test FE_INVALID/SIGFPE.
+(def- alien-s-c1c2m1-driver () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <fenv.h>\n#include <math.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "extern double sel_f32_lt_loop(float,float,double,double,long);\n"
+    "extern double sel_f32_le_loop(float,float,double,double,long);\n"
+    "extern double sel_f32_gt_loop(float,float,double,double,long);\n"
+    "extern double sel_f32_ge_loop(float,float,double,double,long);\n"
+    "extern double sel_f64_le_loop(double,double,long);\n"
+    "extern double sel_f64_ge_loop(double,double,long);\n"
+    "extern double sel_f64_trap_arm(double,double,double,double);\n"
+    "static uint64_t db(double d){uint64_t u;memcpy(&u,&d,8);return u;}\n"
+    "int main(void){\n"
+    "  int f=0; float p[][2]={{-1.f,1.f},{1.f,-1.f},{-2.f,-1.f},{-0.f,0.f},{0.f,-0.f},{NAN,1.f},{1.f,NAN},{0.f,0.f}};\n"
+    "  for(int i=0;i<8;i++){float a=p[i][0],b=p[i][1];\n"
+    "    if(sel_f32_lt_loop(a,b,11.,22.,1)!=((a<b)?11.:22.))f++;\n"
+    "    if(sel_f32_le_loop(a,b,11.,22.,1)!=((a<=b)?11.:22.))f++;\n"
+    "    if(sel_f32_gt_loop(a,b,11.,22.,1)!=((a>b)?11.:22.))f++;\n"
+    "    if(sel_f32_ge_loop(a,b,11.,22.,1)!=((a>=b)?11.:22.))f++;}\n"
+    "  double q[][2]={{-0.,0.},{0.,-0.},{1.,2.},{2.,1.},{NAN,1.},{1.,NAN}};\n"
+    "  for(int i=0;i<6;i++){double x=q[i][0],y=q[i][1];\n"
+    "    if(db(sel_f64_le_loop(x,y,1))!=db((x<=y)?x:y))f++;\n"
+    "    if(db(sel_f64_ge_loop(x,y,1))!=db((x>=y)?x:y))f++;}\n"
+    "  feclearexcept(FE_ALL_EXCEPT);\n"
+    "  double r1=sel_f64_trap_arm(1.,2.,INFINITY,INFINITY);\n"
+    "  if(!isinf(r1)||r1<=0||fetestexcept(FE_INVALID))f++;\n"
+    "  feclearexcept(FE_ALL_EXCEPT); feenableexcept(FE_INVALID);\n"
+    "  double r2=sel_f64_trap_arm(1.,2.,INFINITY,INFINITY);\n"
+    "  if(!isinf(r2)||r2<=0)f++;\n"
+    "  printf(\"OK:%d\\n\",f); return f?1:0;\n}\n"))
+
+;; Verify C1 (`f32` `l.fcmp` + `f64` `l.select`), C2 (`f64` `ole`/`oge`), M1 (`FE_INVALID`/`SIGFPE`), and op 195 `movdqa`.
+(def- check-alien-s-c1c2m1 ((alien str) (comp str) (irv str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((sp (join-path dir "c1c2m1.aln"))
+         (op (join-path dir "c1c2m1.o"))
+         (cp (join-path dir "c1c2m1_drv.c"))
+         (bp (join-path dir "c1c2m1_drv"))
+         (_w1 (write-file sp (alien-s-c1c2m1-src)))
+         (_w2 (write-file cp (alien-s-c1c2m1-driver)))
+         (co (sh/exec-cmd (list alien "--compiler" comp "--target" "x86-64-none" "--allow-fp-simd" "-O2"
+                                "--verify-ir" "--ir-verify-bin" irv "--file" sp "--out-obj" op) ""))
+         (od (sh/which "objdump"))
+         (cc (let ((g (sh/which "gcc"))) (if (and (stringp g) (fx> (len g) 0)) g (sh/which "clang"))))
+         (r-od (if (and (fx= (at co 0) 0) (stringp od) (fx> (len od) 0)) (sh/exec-cmd (list od "-d" op) "") (list 1 "" "")))
+         (d-all (if (fx= (at r-od 0) 0) (at r-od 1) ""))
+         (d-f32 (disasm-sym d-all "sel_f32_lt_loop"))
+         (d-ole (disasm-sym d-all "sel_f64_le_loop"))
+         (d-trp (disasm-sym d-all "sel_f64_trap_arm"))
+         (dis-ok (and (fx= (at co 0) 0)
+                      (s/contains d-f32 "ucomiss") (not (s/contains d-f32 "ucomisd"))
+                      (s/contains d-f32 "pand") (s/contains d-f32 "movdqa")
+                      (s/contains d-ole "ucomisd") (s/contains d-ole "pand") (s/contains d-ole "movdqa")
+                      (not (s/contains d-ole "maxsd")) (not (s/contains d-ole "minsd"))
+                      (s/contains d-trp "ja ") (s/contains d-trp "subsd")))
+         (f0 (ck dis-ok
+                 "Task3-C1/C2/M1: x86-64-none --verify-ir disasm (ucomiss f32+f64, f64 ole blend+movdqa, branched subsd)"
+                 (cat (at co 1) (at co 2)))))
+    (cond
+      ((not (fx= (at co 0) 0)) (fx+ f0 (ck nil "Task3-C1/C2/M1 native execution" "obj build failed")))
+      ((or (not (stringp cc)) (fx= (len cc) 0)) (fx+ f0 (skip-or-fail "Task3-C1/C2/M1 native execution" "gcc/clang")))
+      (t
+       (let* ((cl (sh/exec-cmd (list cc "-O2" cp op "-lm" "-o" bp) ""))
+              (rn (if (fx= (at cl 0) 0) (run-cmd (list bp)) (cons nil (cat (at cl 1) (at cl 2))))))
+         (fx+ f0 (ck (and (car rn) (equal (cdr rn) "OK:0"))
+                     "Task3-C1/C2/M1: native exec (f32+f64 8 IEEE pairs, f64 ole/oge +-0/NaN, FE_INVALID=0 & SIGFPE=0)"
+                     (cdr rn))))))))
+
+;; Verify AArch64 build, --verify-ir, native `fcsel` + spilled `fcsel d30; str d30`, and qemu bit-exact parity.
+(def- check-t23-a64 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((a1 (join-path dir "t23_a64_o1"))
+         (a2 (join-path dir "t23_a64_o2"))
+         (c1 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O1" "--verify-ir" "--file" src-p "--bin" a1) ""))
+         (c2 (sh/exec-cmd (list alien "--compiler" comp "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" src-p "--bin" a2) ""))
+         (f0 (fx+ (ck (fx= (at c1 0) 0) "Task2/3 aarch64 -O1 --verify-ir build" (cat (at c1 1) (at c1 2)))
+                  (ck (fx= (at c2 0) 0) "Task2/3 aarch64 -O2 --verify-ir build" (cat (at c2 1) (at c2 2)))))
+         (bs (if (fx= (at c2 0) 0) (read-file a2) ""))
+         (sc (scan-a64-fcsel bs 0 (len bs) nil nil))
+         (f1 (fx+ f0 (ck (and (car sc) (cdr sc))
+                         "Task3-a64: binary contains native fcsel Dd AND spilled-dst fcsel d30 + str d30 (44-live f64)"
+                         (cat "any=" (cat (str (car sc)) (cat " sp30=" (str (cdr sc))))))))
+         (qa (sh/which "qemu-aarch64")))
+    (cond
+      ((not (fx= f0 0)) f1)
+      ((or (not (stringp qa)) (fx= (len qa) 0)) (fx+ f1 (skip-or-fail "Task2/3 aarch64 runtime parity" "qemu-aarch64")))
+      (t
+       (let ((r1 (run-cmd (list qa a1 "--call" "main")))
+             (r2 (run-cmd (list qa a2 "--call" "main"))))
+         (fx+ f1
+              (fx+ (ck (and (car r1) (equal (cdr r1) want)) "Task2/3 aarch64 -O1 qemu bit-exact parity (--call main)" (cdr r1))
+                   (ck (and (car r2) (equal (cdr r2) want)) "Task2/3 aarch64 -O2 qemu bit-exact parity (--call main)" (cdr r2)))))))))
+
+;; Decode unsigned LEB128 from `bs[i..e)`, returning `(vec val next-i)`.
+(def- wasm-uleb ((bs str) (i i64) (e i64) (acc i64) (sh i64)) -> (vec i64)
+  (if (fx>= i e) (vec acc i)
+    (let* ((b (byte bs i)) (v (fxor acc (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0) (vec v (fx+ i 1))
+        (wasm-uleb bs (fx+ i 1) e v (fx+ sh 7))))))
+
+;; Skip `n` unsigned/signed LEB128 operands in `bs[i..e)`.
+(def- wasm-skip-lebs ((bs str) (i i64) (e i64) (n i64)) -> i64
+  (if (or (fx<= n 0) (fx>= i e)) i
+    (wasm-skip-lebs bs (at (wasm-uleb bs i e 0 0) 1) e (fx- n 1))))
+
+;; Skip `rem` function-body local declarations `(count, valtype)` in `bs[i..e)`.
+(def- wasm-skip-locals ((bs str) (i i64) (e i64) (rem i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i e)) i
+    (wasm-skip-locals bs (fx+ (at (wasm-uleb bs i e 0 0) 1) 1) e (fx- rem 1))))
+
+;; Skip `rem` `try_table` catch clauses in `bs[i..e)`.
+(def- wasm-skip-catches ((bs str) (i i64) (e i64) (rem i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= i e)) i
+    (let* ((k (byte bs i)) (ni (wasm-skip-lebs bs (fx+ i 1) e (if (fx<= k 1) 2 1))))
+      (wasm-skip-catches bs ni e (fx- rem 1)))))
+
+;; Advance past immediate bytes of Wasm32 instruction `op` starting at `bs[i..e)` (MVP + tail-call + EH + 0xFC + 0xFD).
+(def- wasm-skip-imm ((bs str) (op i64) (i i64) (e i64)) -> i64
+  (cond
+    ((or (and (fx>= op 2) (fx<= op 4)) (and (fx>= op 6) (fx<= op 9)) (fx= op 12) (fx= op 13)
+         (fx= op 16) (fx= op 18) (fx= op 24) (and (fx>= op 32) (fx<= op 38)) (fx= op 65) (fx= op 66)
+         (fx= op 208) (fx= op 210))
+     (wasm-skip-lebs bs i e 1))
+    ((fx= op 14) (let ((u (wasm-uleb bs i e 0 0))) (wasm-skip-lebs bs (at u 1) e (fx+ (at u 0) 1))))
+    ((or (fx= op 17) (fx= op 19) (and (fx>= op 40) (fx<= op 62))) (wasm-skip-lebs bs i e 2))
+    ((fx= op 28) (let ((u (wasm-uleb bs i e 0 0))) (fx+ (at u 1) (at u 0))))
+    ((fx= op 31)
+     (let* ((i1 (wasm-skip-lebs bs i e 1)) (u (wasm-uleb bs i1 e 0 0)))
+       (wasm-skip-catches bs (at u 1) e (at u 0))))
+    ((or (fx= op 63) (fx= op 64)) (fx+ i 1))
+    ((fx= op 67) (fx+ i 4))
+    ((fx= op 68) (fx+ i 8))
+    ((fx= op 252)
+     (let* ((u (wasm-uleb bs i e 0 0)) (subop (at u 0)) (ni (at u 1)))
+       (cond ((or (fx= subop 8) (fx= subop 12) (fx= subop 14)) (wasm-skip-lebs bs ni e 2))
+             ((fx= subop 10) (fx+ ni 2))
+             ((fx= subop 11) (fx+ ni 1))
+             ((or (fx= subop 9) (fx= subop 13) (and (fx>= subop 15) (fx<= subop 17))) (wasm-skip-lebs bs ni e 1))
+             (t ni))))
+    ((fx= op 253)
+     (let* ((u (wasm-uleb bs i e 0 0)) (subop (at u 0)) (ni (at u 1)))
+       (cond ((or (and (fx>= subop 0) (fx<= subop 11)) (fx= subop 92) (fx= subop 93)) (wasm-skip-lebs bs ni e 2))
+             ((or (fx= subop 12) (fx= subop 13)) (fx+ ni 16))
+             ((and (fx>= subop 21) (fx<= subop 34)) (fx+ ni 1))
+             ((and (fx>= subop 84) (fx<= subop 91)) (fx+ (wasm-skip-lebs bs ni e 2) 1))
+             (t ni))))
+    (t i)))
+
+;; Count true `select` (`0x1b`/`0x1c`) opcodes on exact instruction boundaries inside one function body `bs[i..e)`.
+(def- wasm-body-sel-cnt ((bs str) (i i64) (e i64) (acc i64)) -> i64
+  (if (fx>= i e) acc
+    (let* ((op (byte bs i))
+           (hit (or (fx= op 27) (fx= op 28))))
+      (wasm-body-sel-cnt bs (wasm-skip-imm bs op (fx+ i 1) e) e (if hit (fx+ acc 1) acc)))))
+
+;; Skip one Wasm32 `limits` (flag + min + optional max) starting at `bs[i..e)`.
+(def- wasm-skip-limits ((bs str) (i i64) (e i64)) -> i64
+  (if (fx>= i e) e
+    (let* ((lf (byte bs i)) (u1 (wasm-uleb bs (fx+ i 1) e 0 0)))
+      (if (fx= (fxand lf 1) 1) (at (wasm-uleb bs (at u1 1) e 0 0) 1) (at u1 1)))))
+
+;; Count imported functions (`kind == 0`) across `rem` entries of Wasm32 Import Section `bs[j..end)`.
+(def- wasm-imp-fn-loop ((bs str) (j i64) (end i64) (rem i64) (acc i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= j end)) acc
+    (let* ((ml (wasm-uleb bs j end 0 0)) (j1 (fx+ (at ml 1) (at ml 0)))
+           (fl (wasm-uleb bs j1 end 0 0)) (j2 (fx+ (at fl 1) (at fl 0)))
+           (k (if (fx< j2 end) (byte bs j2) -1)) (j3 (fx+ j2 1))
+           (jn (cond ((fx= k 0) (at (wasm-uleb bs j3 end 0 0) 1))
+                     ((fx= k 1) (wasm-skip-limits bs (fx+ j3 1) end))
+                     ((fx= k 2) (wasm-skip-limits bs j3 end))
+                     ((fx= k 3) (fx+ j3 2))
+                     ((fx= k 4) (at (wasm-uleb bs (fx+ j3 1) end 0 0) 1))
+                     (t end))))
+      (wasm-imp-fn-loop bs jn end (fx- rem 1) (if (fx= k 0) (fx+ acc 1) acc)))))
+
+;; Scan Wasm32 sections for Import Section (`id == 2`) and return number of imported functions.
+(def- wasm-imp-fn-cnt ((bs str) (i i64) (n i64)) -> i64
+  (if (fx>= i n) 0
+    (let* ((sid (byte bs i)) (su (wasm-uleb bs (fx+ i 1) n 0 0))
+           (s0 (at su 1)) (s1 (fx+ s0 (at su 0))))
+      (if (fx= sid 2)
+        (let ((cnt (wasm-uleb bs s0 s1 0 0))) (wasm-imp-fn-loop bs (at cnt 1) s1 (at cnt 0) 0))
+        (wasm-imp-fn-cnt bs s1 n)))))
+
+;; Walk `rem` entries of Wasm32 `"name"` subsection 1 (`(func_idx, name)`) returning `func_idx` for `want`, or -1.
+(def- wasm-fname-find ((bs str) (j i64) (end i64) (rem i64) (want str)) -> i64
+  (if (or (fx<= rem 0) (fx>= j end)) -1
+    (let* ((fi (wasm-uleb bs j end 0 0)) (nl (wasm-uleb bs (at fi 1) end 0 0))
+           (s0 (at nl 1)) (s1 (fx+ s0 (at nl 0))))
+      (if (and (fx<= s1 end) (equal (sub bs s0 s1) want))
+        (at fi 0)
+        (wasm-fname-find bs s1 end (fx- rem 1) want)))))
+
+;; Scan subsections inside Wasm32 `"name"` custom section payload `bs[j..end)` for subsection 1 (`want` -> `func_idx`).
+(def- wasm-name-sub-find ((bs str) (j i64) (end i64) (want str)) -> i64
+  (if (fx>= j end) -1
+    (let* ((subid (byte bs j)) (sl (wasm-uleb bs (fx+ j 1) end 0 0))
+           (p0 (at sl 1)) (p1 (fx+ p0 (at sl 0))))
+      (if (fx= subid 1)
+        (let ((nc (wasm-uleb bs p0 p1 0 0))) (wasm-fname-find bs (at nc 1) p1 (at nc 0) want))
+        (wasm-name-sub-find bs p1 end want)))))
+
+;; Find function index of `want` in Wasm32 Custom `"name"` section (`id == 0`), or -1 if absent.
+(def- wasm-find-fn-idx ((bs str) (i i64) (n i64) (want str)) -> i64
+  (if (fx>= i n) -1
+    (let* ((sid (byte bs i)) (su (wasm-uleb bs (fx+ i 1) n 0 0))
+           (s0 (at su 1)) (s1 (fx+ s0 (at su 0))))
+      (if (fx= sid 0)
+        (let* ((nl (wasm-uleb bs s0 s1 0 0)) (n0 (at nl 1)) (n1 (fx+ n0 (at nl 0))))
+          (if (and (fx<= n1 s1) (equal (sub bs n0 n1) "name"))
+            (wasm-name-sub-find bs n1 s1 want)
+            (wasm-find-fn-idx bs s1 n want)))
+        (wasm-find-fn-idx bs s1 n want)))))
+
+;; Decode `select` (`0x1b`/`0x1c`) opcodes in single function body `idx == target` of Code Section `bs[j..end)`.
+(def- wasm-code-fn-sel-cnt ((bs str) (j i64) (end i64) (idx i64) (rem i64) (target i64)) -> i64
+  (if (or (fx<= rem 0) (fx>= j end)) -1
+    (let* ((bl (wasm-uleb bs j end 0 0)) (b0 (at bl 1)) (b1 (fx+ b0 (at bl 0))))
+      (if (fx= idx target)
+        (let* ((nl (wasm-uleb bs b0 b1 0 0)) (c0 (wasm-skip-locals bs (at nl 1) b1 (at nl 0))))
+          (wasm-body-sel-cnt bs c0 b1 0))
+        (wasm-code-fn-sel-cnt bs b1 end (fx+ idx 1) (fx- rem 1) target)))))
+
+;; Find Code Section (`id == 10`) and return decoded `select` count for defined body `target`, or -1 if missing.
+(def- wasm-code-at-select ((bs str) (i i64) (n i64) (target i64)) -> i64
+  (if (or (fx< target 0) (fx>= i n)) -1
+    (let* ((sid (byte bs i)) (su (wasm-uleb bs (fx+ i 1) n 0 0))
+           (s0 (at su 1)) (s1 (fx+ s0 (at su 0))))
+      (if (fx= sid 10)
+        (let ((nf (wasm-uleb bs s0 s1 0 0))) (wasm-code-fn-sel-cnt bs (at nf 1) s1 0 (at nf 0) target))
+        (wasm-code-at-select bs s1 n target)))))
+
+;; Return exact instruction-boundary decoded `select` count inside named Wasm32 function `want`, or -1 if not found.
+(def- wasm-fn-select-cnt ((bs str) (want str)) -> i64
+  (let* ((n (len bs))
+         (fi (if (fx> n 8) (wasm-find-fn-idx bs 8 n want) -1))
+         (nimp (if (fx>= fi 0) (wasm-imp-fn-cnt bs 8 n) 0)))
+    (if (fx>= fi nimp) (wasm-code-at-select bs 8 n (fx- fi nimp)) -1)))
+
+;; Pack integer byte list into binary string for decoder self-check (`f64.const` payload containing `0x1b`).
+(def- pack-bytes ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (pack-bytes (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; Verify Wasm32-WASI -O2 build, function-scoped decoded `select` opcodes (never module-wide or raw byte scan),
+;; `WebAssembly.validate`, exit 0, and IEEE-754 parity.
+(def- check-t23-wasm32 ((alien str) (comp str) (src-p str) (dir str) (want str)) -> i64 (!io !fs !exec)
+  (let* ((w2 (join-path dir "t23_o2.wasm"))
+         (cw (sh/exec-cmd (list alien "--compiler" comp "--target" "wasm32-wasi" "-O2" "--file" src-p "--out-obj" w2) ""))
+         (f0 (ck (fx= (at cw 0) 0) "Task2/3 wasm32-wasi -O2 build" (cat (at cw 1) (at cw 2))))
+         (wbs (if (fx= f0 0) (read-file w2) ""))
+         (sel-loop (wasm-fn-select-cnt wbs "sel-loop-go"))
+         (sel-vit  (wasm-fn-select-cnt wbs "viterbi-rec"))
+         (sel-cc   (wasm-fn-select-cnt wbs "clamp-const"))
+         ;; Negative self-check: `f64.const` (0x44) with 8 payload bytes = 0x1b followed by `drop` (0x1a), `end` (0x0b) => 0 selects.
+         (fake-body (pack-bytes (list 68 27 27 27 27 27 27 27 27 26 11) (strbuf-new 16)))
+         (fake-cnt (wasm-body-sel-cnt fake-body 0 (len fake-body) 0))
+         (f1 (fx+ f0 (ck (and (fx>= sel-loop 1) (fx>= sel-vit 1) (fx>= sel-cc 1) (fx= fake-cnt 0))
+                         (cat "Task3-wasm32: function-scoped decoder select(sel-loop-go="
+                              (cat (str sel-loop) (cat ", viterbi-rec=" (cat (str sel-vit) (cat ", clamp-const=" (cat (str sel-cc) ", fake=0)"))))))
+                         (cat "sel-loop=" (cat (str sel-loop) (cat " vit=" (cat (str sel-vit) (cat " cc=" (cat (str sel-cc) (cat " fake=" (str fake-cnt)))))))))))
+         (nd (sh/which "node")))
+    (cond
+      ((not (fx= f0 0)) f1)
+      ((or (not (stringp nd)) (fx= (len nd) 0)) (fx+ f1 (skip-or-fail "Task2/3 wasm32 WASI parity" "node")))
+      (t
+       (let* ((w-want (strip-ret0 want))
+              (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
+                       "const b=fs.readFileSync(process.argv[1]);"
+                       "if(!WebAssembly.validate(b))process.exit(2);"
+                       "const w=new WASI({version:'preview1',args:['t']});"
+                       "WebAssembly.instantiate(b,{wasi_snapshot_preview1:w.wasiImport})"
+                       ".then(r=>{const c=w.start(r.instance);if(typeof c==='number'&&c!==0)process.exit(c);})"
+                       ".catch(e=>{console.error(e);process.exit(3);});"))
+              (rw (run-cmd (list nd "--no-warnings" "-e" js w2))))
+         (fx+ f1 (ck (and (car rw) (fx> (len (cdr rw)) 100) (equal (cdr rw) w-want))
+                     "Task2/3 wasm32-wasi -O2 validate + exit 0 + IEEE-754 bit-exact parity"
+                     (cdr rw))))))))
+
+;; Build `k` straight-line `(t_i (f64+ t_{i-1} 0.0001))` bindings for L1 >128-op loop body test.
+(def- gen-fp-chain ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx> i n) (apply cat (reverse acc))
+    (let ((ln (cat "      (t" (cat (str i) (cat " (f64+ t" (cat (str (fx- i 1)) " 0.0001))\n"))))))
+      (gen-fp-chain (fx+ i 1) n (cons ln acc)))))
+
+;; Generate >128-op straight-line loop body with independent FP selects before and after the 160-op chain (L1 pin).
+(def- gen-l1-long-loop-src () -> str
+  (cat
+    "(def- long-body-sel ((xs f64-vec) (ys f64-vec) (cs f64-vec) (ds f64-vec) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((a (f64-vec-ref xs i)) (b (f64-vec-ref ys i))\n"
+    "           (c (f64-vec-ref cs i)) (d (f64-vec-ref ds i))\n"
+    "           (s1 (if (f64< a b) c d))\n"
+    "           (t0 s1)\n"
+    (gen-fp-chain 1 160 nil)
+    "           (s2 (if (f64> a b) d c)))\n"
+    "      (long-body-sel xs ys cs ds (fx+ i 1) n (f64+ acc (f64+ t160 s2))))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((xs (f64-vec-make 16 1.5)) (ys (f64-vec-make 16 2.5))\n"
+    "        (cs (f64-vec-make 16 3.5)) (ds (f64-vec-make 16 4.5)))\n"
+    "    (print (f64->str (long-body-sel xs ys cs ds 0 16 0.0))) 0))\n"))
+
+;; Build one binary-tree layer of FP diamonds over list `xs` (wrapping `c`/`d` to `w0`/`w1`), returning `(list next idx acc)`.
+(def- gen-fp-tree-layer ((xs (list str)) (w0 str) (w1 str) (idx i64) (nxt (list str)) (acc (list str)))
+  (cond
+    ((null xs) (list (reverse nxt) idx acc))
+    ((null (cdr xs)) (list (reverse (cons (car xs) nxt)) idx acc))
+    (t (let* ((a (car xs)) (b (cadr xs)) (rest (cddr xs))
+              (c (if (pairp rest) (car rest) w0))
+              (d (if (and (pairp rest) (pairp (cdr rest))) (cadr rest) w1))
+              (nm (cat "d" (str idx)))
+              (ln (cat "      (" (cat nm (cat " (if (f64< " (cat a (cat " " (cat b (cat ") " (cat c (cat " " (cat d "))\n"))))))))))))
+         (gen-fp-tree-layer rest w0 w1 (fx+ idx 1) (cons nm nxt) (cons ln acc))))))
+
+;; Reduce `xs` bottom-up to a single root binding via balanced binary tree of FP diamonds.
+(def- gen-fp-tree-layers ((xs (list str)) (idx i64) (acc (list str))) -> (pair str str)
+  (if (or (null xs) (null (cdr xs)))
+    (cons (if (null xs) "x0" (car xs)) (apply cat (reverse acc)))
+    (let ((r (gen-fp-tree-layer xs (car xs) (cadr xs) idx nil acc)))
+      (gen-fp-tree-layers (nth 0 r) (nth 1 r) (nth 2 r)))))
+
+;; Build initial `(n + 1)` leaf list referencing `x0..x3`.
+(def- gen-fp-tree-leaves ((k i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx> k n) (reverse acc)
+    (gen-fp-tree-leaves (fx+ k 1) n (cons (cat "x" (str (fxand k 3))) acc))))
+
+;; Generate cyclic binary-tree FP-diamond stress source with `n` FP diamonds and an active `f64-vec-set` store (M1 pin).
+(def- gen-fp-tree-src ((n i64)) -> str
+  (let ((tr (gen-fp-tree-layers (gen-fp-tree-leaves 0 n nil) 0 nil)))
+    (cat
+      "(def- tree-lp ((v !f64-vec) (i i64) (m i64) (acc f64)) -> f64\n"
+      "  (if (fx>= i m) acc\n"
+      "    (let* ((x0 (f64-vec-ref v i)) (x1 (f64-vec-ref v (fx+ i 1)))\n"
+      "           (x2 (f64-vec-ref v (fx+ i 2))) (x3 (f64-vec-ref v (fx+ i 3)))\n"
+      (cdr tr)
+      "           ((v1 !f64-vec) (f64-vec-set v i " (cat (car tr) ")))\n")
+      "      (tree-lp v1 (fx+ i 1) m (f64+ acc " (cat (car tr) ")))))\n")
+      "(def main () -> i64 !io\n"
+      "  (let (((v !f64-vec) (f64-vec-make 16 1.5))) (print (f64->str (tree-lp v 0 8 0.0))) 0))\n")))
+
+;; Generate balanced decision-tree expression of `hi - lo + 1` leaf FP diamonds ALL flowing into one same-base store
+;; `(f64-vec-set v i res)` so EVERY diamond triggers `mem-carried-p -> loads -> addr -> lin -> lin-param -> lag-p` (M2 pin).
+(def- gen-store-tree-expr ((lo i64) (hi i64) (depth i64)) -> str
+  (if (fx>= lo hi)
+    (if (fx= (fxand lo 1) 0) "(if (f64< a b) c d)" "(if (f64> a c) b d)")
+    (let ((mid (fx/ (fx+ lo hi) 2)) (mask (fxshl 1 depth)))
+      (cat "(if (fx= (fxand tag " (cat (str mask) (cat ") 0) "
+        (cat (gen-store-tree-expr lo mid (fx+ depth 1)) (cat " "
+          (cat (gen-store-tree-expr (fx+ mid 1) hi (fx+ depth 1)) ")")))))))))
+
+;; Generate cyclic store-heavy same-base diamond stress source with `n` FP diamonds all reaching `(f64-vec-set v i res)`.
+(def- gen-store-tree-src ((n i64)) -> str
+  (cat
+    "(def- store-tree-lp ((v !f64-vec) (u f64-vec) (i i64) (m i64) (tag i64)) -> !f64-vec\n"
+    "  (if (fx>= i m) v\n"
+    "    (let* ((a (f64-vec-ref v i)) (b (f64-vec-ref u i))\n"
+    "           (c (f64-vec-ref v (fx+ i 1))) (d (f64-vec-ref u (fx+ i 1)))\n"
+    "           (res " (cat (gen-store-tree-expr 0 (fx- n 1) 0) "))\n")
+    "      (store-tree-lp (f64-vec-set v i res) u (fx+ i 1) m (fx+ tag 1)))))\n"
+    "(def main () -> i64 !io\n"
+    "  (let ((v (store-tree-lp (f64-vec-make 16 1.5) (f64-vec-make 16 2.5) 0 8 3)))\n"
+    "    (print (f64->str (f64-vec-ref v 0))) 0))\n"))
+
+;; Benchmark one cyclic FP-diamond scaling file `sp` -> `ap`: returns `(vec cost ok-p is-insns-p)`.
+(def- bench-fp-file ((alien str) (comp str) (sp str) (ap str) (min-sel i64)) -> (vec i64) (!io !fs !exec)
+  (let* ((m (measure-cmd (list "timeout" "120" alien "--compiler" comp "-O2" "--emit-air-l" "--file" sp "--out" ap)))
+         (air (if (fx= (at m 1) 1) (read-file ap) ""))
+         (nsel (count-sub air "(l.select " 0 0)))
+    (vec (at m 0) (if (and (fx= (at m 1) 1) (fx>= nsel min-sel)) 1 0) (at m 2))))
+
+;; Benchmark one cyclic FP-diamond binary-tree size `n`: returns `(vec cost ok-p is-insns-p)`.
+(def- bench-fp-tree ((alien str) (comp str) (dir str) (n i64)) -> (vec i64) (!io !fs !exec)
+  (let ((sp (join-path dir (cat "fptree_" (cat (str n) ".aln"))))
+        (ap (join-path dir (cat "fptree_" (cat (str n) ".airl")))))
+    (write-file sp (gen-fp-tree-src n))
+    (bench-fp-file alien comp sp ap n)))
+
+;; Benchmark one store-heavy same-base diamond tree size `n`: returns `(vec cost ok-p is-insns-p)`.
+(def- bench-store-tree ((alien str) (comp str) (dir str) (n i64)) -> (vec i64) (!io !fs !exec)
+  (let ((sp (join-path dir (cat "sttree_" (cat (str n) ".aln"))))
+        (ap (join-path dir (cat "sttree_" (cat (str n) ".airl")))))
+    (write-file sp (gen-store-tree-src n))
+    (bench-fp-file alien comp sp ap n)))
+
+;; Format 4-point Big-O cost string (M-insns when perf used, ms on wall-clock fallback).
+(def- fmt-4-cost ((r1 (vec i64)) (r2 (vec i64)) (r3 (vec i64)) (r4 (vec i64))) -> str
+  (let ((unit (if (fx= (at r4 2) 1) " Minsns" " ms")))
+    (cat (str (fx/ (at r1 0) 1000000))
+      (cat "/" (cat (str (fx/ (at r2 0) 1000000))
+      (cat "/" (cat (str (fx/ (at r3 0) 1000000))
+      (cat "/" (cat (str (fx/ (at r4 0) 1000000)) unit)))))))))
+
+;; Verify >128-op straight-line loop body trailing FP selects, linear cyclic FP-diamond tree, and linear store-heavy same-base tree (M2).
+(def- check-r3-m1-l1 ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((lp (join-path dir "l1_long.aln"))
+         (la (join-path dir "l1_long.airl"))
+         (_w (write-file lp (gen-l1-long-loop-src)))
+         (cl (sh/exec-cmd (list alien "--compiler" comp "-O2" "--emit-air-l" "--file" lp "--out" la) ""))
+         (lair (if (fx= (at cl 0) 0) (read-file la) ""))
+         (flong (air-fn-text lair "long-body-sel"))
+         (lsel (count-sub flong "(l.select " 0 0))
+         (r1 (bench-fp-tree alien comp dir 512))
+         (r2 (bench-fp-tree alien comp dir 1024))
+         (r3 (bench-fp-tree alien comp dir 2048))
+         (r4 (bench-fp-tree alien comp dir 4096))
+         (t1 (if (fx> (at r1 0) 0) (at r1 0) 1))
+         (t2 (if (fx> (at r2 0) 0) (at r2 0) 1))
+         (m1-ok (and (fx= (at r1 1) 1) (fx= (at r2 1) 1) (fx= (at r3 1) 1) (fx= (at r4 1) 1)
+                     (fx<= (at r3 0) (fx* t1 10)) (fx<= (at r4 0) (fx* t2 10))))
+         (ms (fmt-4-cost r1 r2 r3 r4))
+         (s1 (bench-store-tree alien comp dir 512))
+         (s2 (bench-store-tree alien comp dir 1024))
+         (s3 (bench-store-tree alien comp dir 2048))
+         (s4 (bench-store-tree alien comp dir 4096))
+         (st1 (if (fx> (at s1 0) 0) (at s1 0) 1))
+         (st2 (if (fx> (at s2 0) 0) (at s2 0) 1))
+         (st3 (if (fx> (at s3 0) 0) (at s3 0) 1))
+         (m2-ok (and (fx= (at s1 1) 1) (fx= (at s2 1) 1) (fx= (at s3 1) 1) (fx= (at s4 1) 1)
+                     (fx<= (at s2 0) (fx* st1 3)) (fx<= (at s3 0) (fx* st2 3)) (fx<= (at s4 0) (fx* st3 3))))
+         (sms (fmt-4-cost s1 s2 s3 s4)))
+    (fx+ (ck (and (fx= (at cl 0) 0) (fx>= lsel 2))
+             (cat "Task3-L1: >128-op straight-line loop body converts both independent FP selects (l.select=" (cat (str lsel) ")"))
+             flong)
+         (fx+ (ck m1-ok
+                  (cat "Task3-M1-BigO: cyclic FP-diamond binary tree + store O(V+E) N=512->1024->2048->4096 (" (cat ms ")"))
+                  ms)
+              (ck m2-ok
+                  (cat "Task3-M2-BigO: store-heavy same-base diamond tree O(N) N=512->1024->2048->4096 (" (cat sms ")"))
+                  sms)))))
+
+;; Build `n` `(v_i f64)` params, `or` branch terms, recursive args, or initial floats for shared-arm Big-O test.
+(def- gen-sa-seq ((kind str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n) (apply cat (reverse acc))
+    (let ((tok (cond ((equal kind "p") (cat " (v" (cat (str i) " f64)")))
+                     ((equal kind "c") (cat " (fx= tag " (cat (str i) ")")))
+                     ((equal kind "a") (cat " v" (str i)))
+                     (t (cat " " (cat (str i) ".5"))))))
+      (gen-sa-seq kind (fx+ i 1) n (cons tok acc)))))
+
+;; Generate cyclic loop with `n` live f64 vars and `n` sequential branches jumping to a shared arm + FP diamond.
+(def- gen-shared-arm-src ((n i64)) -> str
+  (cat "(def- shared-arm-lp ((k i64) (tag i64)" (cat (gen-sa-seq "p" 0 n nil)
+       (cat ") -> f64\n  (if (fx<= k 0) v0\n    (let* ((s0 (if (f64< v0 v1) (f64+ v0 0.5) (f64+ v1 0.5)))\n           (hit (if (or"
+       (cat (gen-sa-seq "c" 0 n nil)
+       (cat ") 1 0))\n           (nv0 (if (fx= hit 1) s0 (f64+ v0 1.0))))\n      (shared-arm-lp (fx- k 1) (fx+ tag 1) nv0"
+       (cat (gen-sa-seq "a" 1 n nil)
+       (cat "))))\n(def main () -> i64 !io (print (f64->str (shared-arm-lp 8 0"
+       (cat (gen-sa-seq "i" 0 n nil) "))) 0)\n")))))))))
+
+;; Benchmark one shared-arm branch scaling size `n`: returns `(vec cost ok-p is-insns-p)`.
+(def- bench-shared-arm ((alien str) (comp str) (dir str) (n i64)) -> (vec i64) (!io !fs !exec)
+  (let ((sp (join-path dir (cat "sharm_" (cat (str n) ".aln"))))
+        (ap (join-path dir (cat "sharm_" (cat (str n) ".airl")))))
+    (write-file sp (gen-shared-arm-src n))
+    (bench-fp-file alien comp sp ap 0)))
+
+;; Verify 64/128/256 shared-arm branch linear O(B+E) compile instructions & exact edge count via selftest binary.
+(def- check-shared-arm-bigo ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((r1 (bench-shared-arm alien comp dir 64))
+         (r2 (bench-shared-arm alien comp dir 128))
+         (r3 (bench-shared-arm alien comp dir 256))
+         (c1 (if (fx> (at r1 0) 0) (at r1 0) 1))
+         (c2 (if (fx> (at r2 0) 0) (at r2 0) 1))
+         (unit (if (fx= (at r3 2) 1) " Minsns" " ms"))
+         (cs (cat (str (fx/ (at r1 0) 1000000)) (cat "/" (cat (str (fx/ (at r2 0) 1000000))
+             (cat "/" (cat (str (fx/ (at r3 0) 1000000)) unit))))))
+         (ok (and (fx= (at r1 1) 1) (fx= (at r2 1) 1) (fx= (at r3 1) 1)
+                  (fx<= (at r3 0) (fx* c2 3)) (fx<= (at r3 0) (fx* c1 10))))
+         (st-bin (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest"))
+         (f-edge (if (sh/exec-p st-bin)
+                   (let ((er (sh/exec-cmd (list st-bin "--call" "xa-air-opt-st-ic-shared-arm-ok") "")))
+                     (ck (and (fx= (at er 0) 0) (equal (s/trim (at er 1)) "t"))
+                         "Task3-SharedArm-Edges: xa-air-opt-l-ic-g-blks N=64/128/256 linear O(B+E) edges (258/514/1026) & exact SCC (no false p0 taint)"
+                         (cat (at er 1) (at er 2))))
+                   (skip-or-fail "Task3-SharedArm-Edges: xa-air-opt-l-ic-g-blks N=64/128/256 linear O(B+E) edges & exact SCC" st-bin))))
+    (fx+ f-edge
+         (ck ok (cat "Task3-SharedArm-BigO: 64/128/256 shared-arm branches O(B+E) compile scaling (" (cat cs ")")) cs))))
+
+;; Extract `cycles:u` counter from `perf stat` stderr, or -1 if unavailable/denied.
+(def- parse-perf-cycles ((err str)) -> i64
+  (let ((p (string-find err "cycles:u" 0)))
+    (if (fx< p 0) -1
+      (let* ((nl (let ((k (string-find (sub err 0 p) "\n" 0))) (if (fx< k 0) 0 k)))
+             (seg (sub err nl p))
+             (ls (s/split-lines seg))
+             (last (if (pairp ls) (car (reverse ls)) seg)))
+        (parse-uint-digits last 0 (len last) 0 nil)))))
+
+;; Pin R9 tail-dup loop-carried f64 min speed (~28M cycles vs ~162M when fp-carried was dropped) & 0-pand disasm.
+(def- check-r9td-min-speed ((alien str) (comp str) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((sp (join-path dir "r9td_speed.aln"))
+         (bp (join-path dir "r9td_speed"))
+         (src (cat
+                "(def- r9td-min-repro ((xs f64-vec) (ys i64-vec) (zs i64-vec) (i i64) (n i64) (m f64) (k i64)) -> f64\n"
+                "  (if (fx>= i n) (f64+ m (f64 k))\n"
+                "    (let* ((x (f64-vec-ref xs i)) (c (f64< x m))\n"
+                "           (nk (if (fx= (fxand i 1) 0) (fx+ k (i64-vec-ref ys i)) (fx+ k (i64-vec-ref zs i))))\n"
+                "           (nm (if c x m)))\n"
+                "      (r9td-min-repro xs ys zs (fx+ i 1) n nm nk))))\n"
+                "(def- rep ((xs f64-vec) (ys i64-vec) (zs i64-vec) (k i64) (acc f64)) -> f64\n"
+                "  (if (fx<= k 0) acc (rep xs ys zs (fx- k 1) (f64+ acc (r9td-min-repro xs ys zs 0 10000 1.0 0)))))\n"
+                "(def- fill-f ((v !f64-vec) (i i64) (n i64) (off f64)) -> !f64-vec\n"
+                "  (if (fx>= i n) v (fill-f (f64-vec-set v i (f64+ (f64 i) off)) (fx+ i 1) n off)))\n"
+                "(def main () -> i64 !io\n"
+                "  (let* ((n 10000) (xs (fill-f (f64-vec-make n 0.0) 0 n 10.0)) (ys (i64-vec-make n 1)) (zs (i64-vec-make n 2)))\n"
+                "    (print (f64->str (rep xs ys zs 1000 0.0))) 0))\n"))
+         (_w (write-file sp src))
+         (cb (sh/exec-cmd (list alien "--compiler" comp "-O2" "--file" sp "--bin" bp) ""))
+         (pf (sh/which "perf")))
+    (if (not (fx= (at cb 0) 0))
+      (ck nil "Task3-R9TD-Speed: build r9td-min-repro benchmark binary" (cat (at cb 1) (at cb 2)))
+      (let* ((use-pf (and (stringp pf) (fx> (len pf) 0)))
+             (t0 (sys-time-ns))
+             (rr (sh/exec-cmd (if use-pf (list pf "stat" "-e" "cycles:u" "--" bp "--call" "main") (list bp "--call" "main")) ""))
+             (dt (fx- (sys-time-ns) t0))
+             (cyc (if use-pf (parse-perf-cycles (at rr 2)) -1))
+             (out-ok (and (fx= (at rr 0) 0) (s/contains (at rr 1) "15001000.0")))
+             (fast-ok (if (fx> cyc 0) (fx<= cyc 90000000) (fx<= dt 100000000)))
+             (detail (if (fx> cyc 0)
+                       (cat (str (fx/ cyc 1000000)) "M cycles (limit <=90M; pre-fix ~162M)")
+                       (cat (str (fx/ dt 1000000)) "ms (limit <=100ms)"))))
+        (ck (and out-ok fast-ok) (cat "Task3-R9TD-Speed: 10M-iter r9td-min-repro stays branched & fast (" (cat detail ")"))
+            (cat (at rr 1) (at rr 2)))))))
+
+;; Only z owns (facts fix). The nil word is 7, so u = 8 and u - 9 fails the unsigned
+;; length check. Reconstructing that last index as w - 1 instead would accept it.
+(def- multi-result-air () -> str
+  (cat "(air-module mv\n"
+       "  (func pair () -> (val val) (attrs (effects))\n"
+       "    (block e () (= (a val) (h.const (i 0))) (= (b val) (h.const nil)) (ret a b)))\n"
+       "  (func main ((s val ((kind string)))) -> (i64) (attrs (effects read trap) loop-opt)\n"
+       "    (block e ((s val ((kind string))))\n"
+       "      (= ((z val) (v val)) (call (sym pair)) (facts fix) (attr mv-exact t))\n"
+       "      (= (w i64) (l.val.bits v)) (= (q i64) (l.sar w (i 3)))\n"
+       "      (= (p i64) (l.add q (i 1))) (= (u i64) (l.shl p (i 3)))\n"
+       "      (= (n i64) (l.load (type i64) s (i 6)))\n"
+       "      (= (c b1) (l.ult u n)) (br c next fail))\n"
+       "    (block next () (= (m i64) (l.sub u (i 4))) (= (d b1) (l.ult m n)) (br d last fail))\n"
+       "    (block last () (= (k i64) (l.sub u (i 9))) (= (f b1) (l.ult k n)) (br f ok fail))\n"
+       "    (block ok () (ret (i 1))) (block fail () (attrs cold) (ret (i 0)))))\n"))
+
+;; Changing only block order must not create a cycle z -> cw -> p0 -> z. All arms pass x.
+(def- sparse-arm-air ((reverse-pairs bool)) -> str
+  (let ((ab "    (block ab () (br flag A B))\n") (cd "    (block cd () (br flag C D))\n")
+        (ac "    (block ac () (br cw A C))\n"))
+    (cat "(air-module arms\n"
+         "  (func pick ((x f64) (y f64) (flag b1) (i i64)) -> (f64) (attrs loop-opt (effects div))\n"
+         "    (block entry ((x f64) (y f64) (flag b1) (i i64)) (jump join x (i 0) (i 1)))\n"
+         "    (block join ((p0 f64) (p1 i64) (p2 i64)) (br flag (mid p0) (mid y)))\n"
+         "    (block mid ((z f64)) (= (cw b1) (l.fcmp (sym olt) z x))\n"
+         "      (switch i (0 ab) (1 cd) (2 ac) (default done)))\n"
+         (if reverse-pairs (cat ac cd ab) (cat ab cd ac))
+         "    (block A () (jump join x (i 0) (i 1)))\n"
+         "    (block B () (jump join x (i 1) (i 0)))\n"
+         "    (block C () (jump join x (i 1) (i 0)))\n"
+         "    (block D () (jump join x (i 0) (i 1)))\n"
+         "    (block done () (ret z))))\n")))
+
+;; Run a verified function pass on a fresh input and require a successful driver response.
+(def- run-air-pass ((st str) (pass str) (src str) (dst str) (text str)) -> (pair bool str) (!fs !exec)
+  (write-file src text)
+  (write-file dst "")
+  (let ((r (run-cmd (list st "--call" pass "--args" (cat "(\"" src "\" \"" dst "\")")))))
+    (cons (and (car r) (equal (cdr r) "\"OK\"")) (cdr r))))
+
+;; Evaluate the same length-16 input on both sides of xa-air-opt-l-fn.
+(def- check-owned-facts ((dir str) (st str) (ae str)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir "mv.air")) (dst (join-path dir "mv-opt.air"))
+         (opt (run-air-pass st "xa-air-opt-l-full-mod-file" src dst (multi-result-air)))
+         (args "(\"0123456789abcdef\")")
+         (before (run-cmd (list ae "--check-facts" "--file" src "--args" args)))
+         (after (if (car opt) (run-cmd (list ae "--check-facts" "--file" dst "--args" args)) opt)))
+    (ck (and (car before) (equal (cdr before) "0") (car after) (equal (cdr after) "0"))
+        "Task1: (0, nil) dst-1 bounds guard returns 0 before and after optimization"
+        (cat (cdr before) " -> " (cdr after)))))
+
+;; Pin the FP select itself, not just the number of edges in the dependency graph.
+(def- check-sparse-arm ((dir str) (st str) (rev bool)) -> i64 (!io !fs !exec)
+  (let* ((src (join-path dir (if rev "ac.air" "ab.air"))) (dst (cat src ".opt"))
+         (opt (run-air-pass st "xa-air-opt-l-ic-mod-file" src dst (sparse-arm-air rev)))
+         (air (if (car opt) (read-file dst) (cdr opt))))
+    (ck (and (car opt) (fx= (count-sub air "(l.select flag x y)" 0 0) 1))
+        (cat "Task3: sparse shared arms retain f64 select: " (if rev "AC,CD,AB" "AB,CD,AC")) air)))
+
+;; Keep the direct AIR probes independent of source-level lowering and inlining.
+(def- check-air-probes ((dir str)) -> i64 (!io !fs !exec)
+  (let ((st (env-or "SELFTEST_COMPILER" "build/alien-compiler-selftest")) (ae (env-or "AIR_EVAL" "build/alien-air-eval")))
+    (if (not (sh/exec-p st)) (skip-or-fail "direct AIR optimizer probes" st)
+      (fx+ (if (sh/exec-p ae) (check-owned-facts dir st ae) (skip-or-fail "multi-result guard" ae))
+           (fx+ (check-sparse-arm dir st nil) (check-sparse-arm dir st t))))))
+
+;; CLI entrypoint running all fail-closed checks across x86-64, AArch64, and Wasm32.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (dir (if (pairp args) (car args) (sh/mktemp-dir "bw_fxand_f64sel_")))
+         (own (not (pairp args)))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (src-p (join-path dir "t23.aln"))
+         (b0 (join-path dir "t23_o0"))
+         (b1 (join-path dir "t23_o1"))
+         (b2 (join-path dir "t23_o2")))
+    (write-file src-p (cat (fxand-f64-src-part1) (cat (fxand-f64-src-part2) (cat (fxand-f64-src-part2b) (fxand-f64-src-part3)))))
+    (let* ((c0 (sh/exec-cmd (list alien "--compiler" comp "-O0" "--file" src-p "--bin" b0) ""))
+           (c1 (sh/exec-cmd (list alien "--compiler" comp "-O1" "--verify-ir" "--file" src-p "--bin" b1) ""))
+           (c2 (sh/exec-cmd (list alien "--compiler" comp "-O2" "--verify-ir" "--file" src-p "--bin" b2) ""))
+           (r0 (if (fx= (at c0 0) 0) (run-cmd (list b0 "--call" "main")) (cons nil (cat (at c0 1) (at c0 2)))))
+           (r1 (if (fx= (at c1 0) 0) (run-cmd (list b1 "--call" "main")) (cons nil (cat (at c1 1) (at c1 2)))))
+           (r2 (if (fx= (at c2 0) 0) (run-cmd (list b2 "--call" "main")) (cons nil (cat (at c2 1) (at c2 2)))))
+           (rg (if (fx= (at c2 0) 0) (run-cmd (list b2 "--gc-size" "65536" "--call" "main")) (cons nil "no b2")))
+           (want (cdr r0))
+           (ora-ok (and (fx= (at c0 0) 0) (car r0) (fx> (len want) 180)
+                        (not (s/contains want "Error"))
+                        (s/contains want "99|4631178160564600832|")
+                        (s/contains want "|ERR|ERR|ERR|4629700416936869888|,ERR,ERR,ERR,ERR,ERR,ERR,ERR,4647151865492930560\n")
+                        (s/contains want "4626322717216342016|4626322717216342016|0|9223372036854775808|9223372036854775808|0|")
+                        (s/contains want "|9219994337134247937|9219994337134247937|")
+                        (s/contains want "|ERR|ERR|ERR|4632233691727265792|")))
+           (f0 (fx+ (ck ora-ok "Task2/3 x86-64 -O0 reference oracle (non-empty, exact OOB & IEEE-754 bits)" want)
+                    (fx+ (ck (and (fx= (at c1 0) 0) (car r1) (equal (cdr r1) want)) "Task2/3 x86-64 -O1 --verify-ir parity (--call main)" (cdr r1))
+                         (fx+ (ck (and (fx= (at c2 0) 0) (car r2) (equal (cdr r2) want)) "Task2/3 x86-64 -O2 --verify-ir bit-exact parity (--call main)" (cdr r2))
+                              (ck (and (car rg) (equal (cdr rg) want)) "Task2/3 x86-64 -O2 GC64K parity (--call main)" (cdr rg))))))
+           (f1 (fx+ f0 (fx+ (check-task1-bw alien comp dir) (check-air-probes dir))))
+           (f2 (fx+ f1 (fx+ (check-t23-air alien comp src-p dir) (check-t23-disasm alien comp src-p dir))))
+           (f3 (fx+ f2 (check-alien-s-c1c2m1 alien comp irv dir)))
+           (f4 (fx+ f3 (check-t23-a64 alien comp src-p dir want)))
+           (f5 (fx+ f4 (check-t23-wasm32 alien comp src-p dir want)))
+           (f5b (fx+ f5 (fx+ (check-r3-m1-l1 alien comp dir)
+                             (fx+ (check-shared-arm-bigo alien comp dir) (check-r9td-min-speed alien comp dir)))))
+           (f6 (fx+ f5b (if (sh/exec-p irv)
+                          (let ((iv1 (sh/exec-cmd (list irv "--file" src-p "--target" "x86-64-linux") ""))
+                                (iv2 (sh/exec-cmd (list irv "--file" src-p "--target" "aarch64-linux") "")))
+                            (fx+ (ck (fx= (at iv1 0) 0) "standalone alien-ir-verify x86-64-linux" (cat (at iv1 1) (at iv1 2)))
+                                 (ck (fx= (at iv2 0) 0) "standalone alien-ir-verify aarch64-linux" (cat (at iv2 1) (at iv2 2)))))
+                          (skip-or-fail "standalone alien-ir-verify" irv)))))
+      (if own (sh/rm-rf dir) nil)
+      (if (fx= f6 0)
+        (progn (print "[OK] bw_fxand_f64select_test: ALL 44 PASSED") 0)
+        (progn (print (cat "[ERR] bw_fxand_f64select_test: " (cat (str f6) " failed"))) 1)))))

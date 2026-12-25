@@ -184,7 +184,7 @@
            (nnm (xa-air-opt-loop-fresh-blk pfx dnm 0 vt tk))
            (tk1 (put tk nnm t))
            (nas (xa-air-opt-subst-ops (xa-air-inst-args ins) sub nil))
-           (nats (if (equal op "l.fix.word") (xa-air-inst-attrs ins) nil))
+           (nats (if (or (equal op "l.fix.word") (equal op "l.select")) (xa-air-inst-attrs ins) nil))
            (ni (xa-air-mk-inst (list (list nnm (xa-air-v-param-type d0))) op nas nil (xa-air-inst-src ins) nats)))
       (xa-air-r9td-clone-iv iv (fx+ i 1) n pfx (put sub dnm (xa-air-vop nnm)) vt tk1 (cons ni acc)))))
 (def- xa-air-r9td-dup-preds (preds (blks vec) mblk vt tk edits)

@@ -632,12 +632,7 @@
           (and (equal (str (xa-air-inst-op ins)) "l.and") (numberp m) (>= m 0) (< m lim)))
         (xa-be-x64-switch-masked-loop insts (fx- i 1) nm span)))))
 
-;; Return the logical inverse of an x86-64 condition code (e.g. "e" <-> "ne", "l" <-> "ge").
-(def xa-be-x64-invert-cc (cc)
-  (case cc
-    ("e" "ne") ("ne" "e") ("l" "ge") ("ge" "l") ("le" "g") ("g" "le")
-    ("b" "ae") ("ae" "b") ("be" "a") ("a" "be") ("o" "no") ("no" "o") ("s" "ns") ("ns" "s")
-    (else (error (cat "x64: cannot invert condition code " (str cc))))))
+;; Note: `xa-be-x64-invert-cc` lives in `src/comp/xa_comp_modexp_x64.aln`.
 
 ;; Emit a cold out-of-line edge-copy stub into `cold-acc` and return the updated codegen state.
 (def- xa-be-x64-emit-cold-edge-stub (lbl movs bref tgt-lbl air-fn ctx st)
@@ -1477,14 +1472,18 @@
 
 ;; Fuse a single-use integer comparison immediately feeding `l.select` into direct `cmp` + `cmovcc`,
 ;; avoiding `setcc` + `movzx` + `test` materialization while respecting operand aliasing and flag safety.
-(def- xa-be-x64-try-cmp-select (ins0 ins1 ctx st)
+(def- xa-be-x64-try-cmp-select (ins0 ins1 air-fn ctx st)
   (let* ((op1-raw (xa-air-inst-op ins1)) (op1 (if (stringp op1-raw) op1-raw (str op1-raw))))
     (if (not (equal op1 "l.select"))
       nil
-      (let* ((op0-raw (xa-air-inst-op ins0)) (op0 (if (stringp op0-raw) op0-raw (str op0-raw))))
-        (if (not (xa-be-x64-cmp-op-p op0))
-          nil
-          (let ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1)) (a1s (xa-air-inst-args ins1)))
+      (let* ((op0-raw (xa-air-inst-op ins0)) (op0 (if (stringp op0-raw) op0-raw (str op0-raw)))
+             (d1s (xa-air-inst-dsts ins1)))
+        (cond
+          ((and (pairp d1s) (null (cdr d1s)) (equal (str (xa-air-v-param-type (car d1s))) "f64"))
+           (xa-be-x64-try-f64-cmp-select ins0 ins1 op0 air-fn ctx st))
+          ((not (xa-be-x64-cmp-op-p op0)) nil)
+          (t
+           (let ((d0s (xa-air-inst-dsts ins0)) (a1s (xa-air-inst-args ins1)))
             (if (not (and (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s))
                           (pairp a1s) (eq (xa-air-v-op-tag (car a1s)) 'var)))
               nil
@@ -1549,7 +1548,7 @@
                                   (s1 (xa-be-x64-load-sel-arm op-f dg fg loc-map vmap fr data-map (cdr cres)))
                                   (s2 (if (fx>= tg 0) s1 (xa-be-x64-load-sel-arm op-t 11 tg loc-map vmap fr data-map s1))))
                              (xa-be-x64-emit (list 76 eff dg (if (fx>= tg 0) tg 11)) s2)))
-                          (t nil))))))))))))))
+                          (t nil)))))))))))))))
 
 ;; Fuse `(l.shl idx k) + (l.add|l.ptr.add base s) [+ l.load|l.store]` or `(l.add|l.ptr.add) + mem` into x86-64 SIB ops.
 (def- xa-be-x64-try-shl-add-mem (insts i n air-fn ctx st ins0 shl-p)
@@ -1886,10 +1885,11 @@
                      (ss (if (and (null mm) has-next (fx= c0 108) (fx= oplen 5) (fx< (fx+ i 2) n)
                                   (or (and (fx= c2 115) (equal opstr "l.sub")) (and (fx= c2 117) (equal opstr "l.uge"))))
                            (xa-be-x64-try-sat-sub insts i n ctx st) nil))
-                     (cs (if (and (null mm) (null ss) has-next (fx= c0 108) (fx<= oplen 5)
-                                  (or (fx= c2 101) (fx= c2 110) (fx= c2 108) (fx= c2 103) (fx= c2 117))
+                     (cs (if (and (null mm) (null ss) has-next (fx= c0 108)
+                                  (or (and (fx<= oplen 5) (or (fx= c2 101) (fx= c2 110) (fx= c2 108) (fx= c2 103) (fx= c2 117)))
+                                      (and (fx= oplen 6) (fx= c2 102)))
                                   (let ((r1 (vec-ref ins1 2))) (or (equal r1 "l.select") (eq r1 'l.select))))
-                           (xa-be-x64-try-cmp-select ins ins1 ctx st) nil)))
+                           (xa-be-x64-try-cmp-select ins ins1 air-fn ctx st) nil)))
                 (cond
                   ((not (null mm)) (xa-be-x64-lower-blk-insts-fast insts (fx+ i 2) n bstart air-fn ctx mm dbg-p has-rmw))
                   ((not (null ss)) (xa-be-x64-lower-blk-insts-fast insts (fx+ i 3) n bstart air-fn ctx ss dbg-p has-rmw))

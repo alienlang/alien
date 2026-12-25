@@ -640,7 +640,7 @@
 ;; Single implementation of `xa-air-opt-bw-fn` (relocated from `xa_air_opt_loop_bw.aln`) with full Design §4.6 info notes.
 (def xa-air-opt-bw-fn-on (fn on-p) (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)) (fname (xa-air-fn-name fn))) (cond
       ((or (fx< nb 3) (not (xa-air-opt-loop-enabled-p fn)) (not (xa-air-opt-bw-has-checks-p blocks 0 2))) (xa-on-ret fn nil on-p))
-      ((fx> nb 3000) (xa-on-ret fn (if on-p (list (xa-on-ev-n fname "bw" "info" "block_count_limit" "entry" (cat "blocks=" (str nb)) nil)) nil) on-p))
+      ((fx> nb 8192) (xa-on-ret fn (if on-p (list (xa-on-ev-n fname "bw" "info" "block_count_limit" "entry" (cat "blocks=" (str nb)) nil)) nil) on-p))
       ((xa-air-opt-has-handler-p blocks 0 nb) (xa-on-ret fn (if on-p (list (xa-on-ev-n fname "bw" "info" "has_handler" "entry" "" nil)) nil) on-p))
       (t (let* ((r (xa-air-opt-bw-rounds-on fn 0 (fx+ (fx* nb 4) 256) (map) nil nil on-p nil)) (f1 (xa-on-v r on-p)))
            (xa-on-ret (if (eq f1 fn) fn (xa-air-opt-bw-tidy f1)) (xa-on-e r on-p) on-p))))))

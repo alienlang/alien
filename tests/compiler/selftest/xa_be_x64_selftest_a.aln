@@ -2450,3 +2450,60 @@
       (list (xa-cat3 "(" (xa-be-x64-mir-dump-root) " \"air\"\nnil\n") sl "\n" smir ")\n"))
     0))
 
+
+;; Build `n` join parameters `(p_i f64)` for shared-arm FP-graph scaling selftest.
+(def- xa-air-opt-st-ic-sa-ps ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-air-opt-st-ic-sa-ps (fx+ i 1) n (cons (list (cat "p" (str i)) "f64") acc))))
+
+;; Build `n` `(var <pfx>i)` argument operands for shared-arm FP-graph scaling selftest.
+(def- xa-air-opt-st-ic-sa-vs (pfx (i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc) (xa-air-opt-st-ic-sa-vs pfx (fx+ i 1) n (cons (list 'var (cat pfx (str i))) acc))))
+
+;; Build `n` branch blocks `b0..b_{n-1}` jumping to shared arms `arm_t` and `arm_s` (`b0` defines `c0` from `p0`, `t0`).
+(def- xa-air-opt-st-ic-sa-br ((i i64) (n i64) acc)
+  (if (fx>= i n) (reverse acc)
+    (let* ((iv (if (fx= i 0) (vec (xa-air-mk-inst (list (list "c0" "b1")) "l.fcmp" (list '(imm-sym olt) '(var "p0") '(var "t0")) nil nil nil)) (vec)))
+           (tm (xa-air-mk-term "br" (list (list 'var (cat "c" (str i))) '(blk-ref "arm_t" nil) '(blk-ref "arm_s" nil)) nil nil)))
+      (xa-air-opt-st-ic-sa-br (fx+ i 1) n (cons (xa-air-mk-blk (fx+ i 1) (cat "b" (str i)) nil iv tm nil) acc)))))
+
+;; Run `xa-air-opt-l-ic-build-fp-ctx` on `n` shared-arm branches -> `n`-param join; return `(edge-count . scc-sound-p)`.
+(def- xa-air-opt-st-ic-sa-run ((n i64))
+  (let* ((b0 (xa-air-mk-blk 0 "entry" nil (vec) (xa-air-mk-term "jump" '((blk-ref "b0" nil)) nil nil) nil))
+         (bt (xa-air-mk-blk (fx+ n 1) "arm_t" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "join" (xa-air-opt-st-ic-sa-vs "t" 0 n nil))) nil nil) nil))
+         (bs (xa-air-mk-blk (fx+ n 2) "arm_s" nil (vec) (xa-air-mk-term "jump" (list (list 'blk-ref "join" (xa-air-opt-st-ic-sa-vs "s" 0 n nil))) nil nil) nil))
+         (bj (xa-air-mk-blk (fx+ n 3) "join" (xa-air-opt-st-ic-sa-ps 0 n nil) (vec) (xa-air-mk-term "jump" '((blk-ref "b0" nil)) nil nil) nil))
+         (blks (xa-air-list-to-vec (cons b0 (append (xa-air-opt-st-ic-sa-br 0 n nil) (list bt bs bj)))))
+         (ctx (xa-air-opt-l-ic-build-fp-ctx blks (xa-air-sroa-blkidx blks 0 (vec-len blks) (map)) (map)))
+         (comp (vec-ref ctx 0)) (rev (vec-ref ctx 1))
+         (ecnt (map-fold (lambda (acc _k vs) (fx+ acc (xa-list-len vs))) 0 rev))
+         (scc-ok (and (not (null (get comp "p0"))) (equal (get comp "p0") (get comp "c0"))
+                      (not (equal (get comp "p0") (get comp "t0"))))))
+    (cons ecnt scc-ok)))
+
+;; Pin exact SCC for shared-arm `(x, 0, 1)` vs `(x, 1, 0)`: `cWide` MUST NOT link `p0` into `cWide`'s SCC while `p1`/`p2` stay linked.
+(def- xa-air-opt-st-ic-sa-samearg-ok ()
+  (let* ((b0 (xa-air-mk-blk 0 "entry" nil (vec) (xa-air-mk-term "jump" '((blk-ref "b0" nil)) nil nil) nil))
+         (br0 (xa-air-mk-blk 1 "b0" nil
+                (vec (xa-air-mk-inst (list (list "cWide" "b1")) "l.fcmp" '((imm-sym olt) (var "p0") (var "x")) nil nil nil))
+                (xa-air-mk-term "br" '((var "cWide") (blk-ref "arm_t" nil) (blk-ref "arm_s" nil)) nil nil) nil))
+         (br1 (xa-air-mk-blk 2 "b1" nil
+                (vec (xa-air-mk-inst (list (list "c1" "b1")) "l.eq" '((var "p1") (imm-i 0)) nil nil nil))
+                (xa-air-mk-term "br" '((var "c1") (blk-ref "arm_t" nil) (blk-ref "arm_s" nil)) nil nil) nil))
+         (bt (xa-air-mk-blk 3 "arm_t" nil (vec) (xa-air-mk-term "jump" '((blk-ref "join" ((var "x") (imm-i 0) (imm-i 1)))) nil nil) nil))
+         (bs (xa-air-mk-blk 4 "arm_s" nil (vec) (xa-air-mk-term "jump" '((blk-ref "join" ((var "x") (imm-i 1) (imm-i 0)))) nil nil) nil))
+         (bj (xa-air-mk-blk 5 "join" '(("p0" "f64") ("p1" "i64") ("p2" "i64")) (vec)
+               (xa-air-mk-term "br" '((var "cJoin") (blk-ref "b0" nil) (blk-ref "b1" nil)) nil nil) nil))
+         (blks (vec b0 br0 br1 bt bs bj))
+         (ctx (xa-air-opt-l-ic-build-fp-ctx blks (xa-air-sroa-blkidx blks 0 (vec-len blks) (map)) (map)))
+         (comp (vec-ref ctx 0)) (rev (vec-ref ctx 1)))
+    (and (not (null (get comp "p0"))) (not (null (get comp "cWide")))
+         (not (equal (get comp "p0") (get comp "cWide")))
+         (not (equal (get comp "p0") (get comp "p1")))
+         (equal (get comp "p1") (get comp "c1"))
+         (pairp (get rev "p2")))))
+
+;; Verify strictly linear O(B+E) edge counts (`4*N + 2`: 258/514/1026) & exact SCC (no false `cWide -> hub -> p0`).
+(def xa-air-opt-st-ic-shared-arm-ok ()
+  (let ((r64 (xa-air-opt-st-ic-sa-run 64)) (r128 (xa-air-opt-st-ic-sa-run 128)) (r256 (xa-air-opt-st-ic-sa-run 256)))
+    (and (xa-air-opt-st-ic-sa-samearg-ok) (cdr r64) (cdr r128) (cdr r256)
+         (fx= (car r64) 258) (fx= (car r128) 514) (fx= (car r256) 1026))))

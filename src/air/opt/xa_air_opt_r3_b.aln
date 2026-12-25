@@ -1478,17 +1478,19 @@
                      (out (xa-air-opt-r3-sink-dom-fn (xa-air-opt-r1-sar3-fn-ex (xa-air-r2j-loop (if did-big (xa-air-opt-l-fn-core f5) (xa-air-opt-l-fn-core-light f5)) 64) t))) (ob (xa-air-fn-blocks out)) (onb (vec-len ob)))
                 (if (or did-bce (fx< (xa-air-r3ml-scan-blks ob 0 onb 'ult 0) (xa-air-r3ml-scan-blks blocks 0 nb 'ult 0)) (fx<= (xa-air-r3ml-scan-blks ob 0 onb 'shl3 0) (xa-air-r3ml-scan-blks blocks 0 nb 'shl3 0))) out fn)))))))))
 ;; Fold a range-proven 2-dst `l.{add,sub,mul}.ovf` (excluding `lv_*` loop-BCE preheader proof guards needed by `r5`)
-;; into plain `l.{add,sub,mul}` (or `l.shl` for power-of-2 mul) + `b1` false, returning `(ovnm rnm ovr nins ovins)` or nil.
+;; into plain `l.{add,sub,mul}` (or `l.shl` for any power-of-2 mul) + `b1` false, returning `(ovnm rnm ovr nins ovins)` or nil.
 (def xa-air-opt-l-dp-ovf-fold (ins dsts op args srng)
   (let ((ovnm (xa-air-v-dst-name (cadr dsts))))
     (if (and (fx>= (len ovnm) 3) (string-eq-at ovnm 0 "lv_")) nil
       (let ((ovr (xa-air-opt-l-dp-ovf-safe-range op (car args) (nth 1 args) srng)))
         (if (null ovr) nil
           (let* ((a0 (car args)) (a1 (nth 1 args))
-                 (shk (if (and (equal op "l.mul.ovf") (eq (xa-air-v-op-tag a1) 'imm-i))
-                        (let ((k (xa-air-v-op-arg1 a1))) (cond ((equal k 2) 1) ((equal k 4) 2) ((equal k 8) 3) ((equal k 16) 4) (t 0))) 0))
+                 (k1 (if (and (equal op "l.mul.ovf") (eq (xa-air-v-op-tag a1) 'imm-i)) (xa-air-opt-r2-pow2-exp64 (xa-air-v-op-arg1 a1)) -1))
+                 (k0 (if (and (fx< k1 1) (equal op "l.mul.ovf") (eq (xa-air-v-op-tag a0) 'imm-i)) (xa-air-opt-r2-pow2-exp64 (xa-air-v-op-arg1 a0)) -1))
+                 (shk (cond ((fx>= k1 1) k1) ((fx>= k0 1) k0) (t 0)))
+                 (shx (if (fx>= k1 1) a0 a1))
                  (pop (cond ((equal op "l.add.ovf") "l.add") ((equal op "l.sub.ovf") "l.sub") ((fx> shk 0) "l.shl") (t "l.mul")))
-                 (pargs (if (fx> shk 0) (list a0 (xa-air-iop shk)) args)))
+                 (pargs (if (fx> shk 0) (list shx (xa-air-iop shk)) args)))
             (list ovnm (xa-air-v-dst-name (car dsts)) ovr
               (xa-air-mk-inst (list (car dsts)) pop pargs nil (xa-air-inst-src ins) nil)
               (xa-air-opt-l-b1-fold-inst (list (cadr dsts)) (xa-air-inst-src ins) nil nil))))))))

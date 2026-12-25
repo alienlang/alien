@@ -1726,7 +1726,7 @@
 (def- xa-air-l-build-blks-md (raw-blks (blk-id i64) lh-tgt blk-acc (cur-b i64) (insts vec) (i i64) (ni i64) dsts iop ifacts (valtbl !map) valord-rev (vid i64) (blkidx !map))
   (if (pairp dsts)
     (let ((d (car dsts)))
-      (xa-air-l-build-blks-md raw-blks blk-id lh-tgt blk-acc cur-b insts i ni (cdr dsts) iop ifacts
+      (xa-air-l-build-blks-md raw-blks blk-id lh-tgt blk-acc cur-b insts i ni (cdr dsts) iop nil
         (put valtbl (car d) (list vid (car (cdr d)) ifacts cur-b (fx- i 1) iop))
         (cons (car d) valord-rev) (fx+ vid 1) blkidx))
     (xa-air-l-build-blks-u raw-blks blk-id lh-tgt blk-acc cur-b insts i ni valtbl valord-rev vid blkidx)))

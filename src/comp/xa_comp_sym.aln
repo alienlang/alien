@@ -2278,7 +2278,7 @@
   (if (or (null ds) (eq vt 'full)) vt
     (let* ((d (car ds)) (k (car d)))
       (if (pairp (get vt k)) 'full
-        (xa-air-opt-vt-put-ds (cdr ds) b i op facts (put vt k (list 0 (cadr d) facts b i op)))))))
+        (xa-air-opt-vt-put-ds (cdr ds) b i op nil (put vt k (list 0 (cadr d) facts b i op)))))))
 
 ;; Insert all instruction destination entries of `iv[i..n)` in block `b` into `vt`; returns `'full` on any duplicate def.
 (def- xa-air-opt-vt-put-iv ((iv vec) (i i64) (n i64) (b i64) vt)

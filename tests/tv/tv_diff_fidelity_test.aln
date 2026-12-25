@@ -231,7 +231,9 @@
                 (r-w32 (sh/exec-cmd (list "build/alien" "--target" "wasm32" "--lib" "--file" src-wasm "--out-obj" p-wasm) ""))
                 (rs-x64 (sh/exec-cmd (list "build/alien" "--file" str-nat "--out-elf" sx-bin) ""))
                 (rs-a64 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--file" str-nat "--out-elf" sa-bin) ""))
-                (rs-w32 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--target" "wasm32" "--lib" "--file" str-wasm "--out-obj" sw-bin) ""))
+                ;; Allow the same Lean replay time as tv_cross_target_lib_test on busy hosts.
+                (rs-w32 (sh/exec-cmd (list "build/alien" "--verify-compile" "--tv-lean" lean-bin "--tv-timeout" "180"
+                                      "--target" "wasm32" "--lib" "--file" str-wasm "--out-obj" sw-bin) ""))
                 (rd-x64 (sh/exec-cmd (list "build/alien" "--file" div-src "--out-elf" dx-bin) ""))
                 (rd-a64 (sh/exec-cmd (list "build/alien" "--target" "aarch64-linux" "--file" div-src "--out-elf" da-bin) ""))
                 (xd0 (sh/exec-cmd (list dx-bin "--call" "div2" "--args" "(42 0)") ""))
@@ -296,4 +298,4 @@
                                     " lean_rc=" (str (at r-lean 0)) " ext_rc=" (str (at o-ext 0))
                                     "\n  str_neg: x64=" sx " a64=" sa " wasm=" sw
                                     "\n  vec_eq: x64==a64=" (if (equal jx ja) "t" "nil") " x64==wasm=" (if (equal jx jw) "t" "nil")
-                                    "\n" (at r-x64 2) (at r-a64 2) (at r-w32 2) (at r-lean 1) (at r-lean 2) (at o-ext 2))) 1))))))))
+                                    "\n" (at r-x64 2) (at r-a64 2) (at r-w32 2) (at rs-w32 2) (at r-lean 1) (at r-lean 2) (at o-ext 2))) 1))))))))

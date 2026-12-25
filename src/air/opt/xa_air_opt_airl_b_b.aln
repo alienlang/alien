@@ -2301,3 +2301,113 @@
                      (b2 (if (fx= (map-len sub) 0) b1 (xa-air-opt-apply-subst-blks b1 0 nb sub nil)))
                      (b3 (xa-air-bof-cfg-pres-dce b2 nb rpo)))
                 (xa-air-bof-rebuild-fn fn b3)))))))))
+
+;; True when `i64` var `w` has proven zero low-3 bits (`tag0`), so `((w >>s 3) << 3) == w` identically.
+(def- xa-air-opt-bw-var-tag0-p (w cx)
+  (let* ((op (xa-air-opt-loop-def-op (xa-air-vop w) cx))
+         (as (xa-air-opt-loop-def-args (xa-air-vop w) cx))
+         (n (xa-list-len as)))
+    (cond
+      ((and (equal op "l.val.bits") (fx= n 1) (xa-air-opt-licm-var-p (nth 0 as)))
+       (xa-air-opt-licm-tag-p (xa-air-opt-bw-owned-facts (nth 1 (nth 0 as)) cx) "fix"))
+      ((and (equal op "l.shl") (fx= n 2))
+       (let ((c (xa-air-opt-loop-imm (nth 1 as)))) (and (numberp c) (not (f64p c)) (>= c 3) (< c 64))))
+      ((and (equal op "l.and") (fx= n 2))
+       (let ((c0 (xa-air-opt-loop-imm (nth 0 as))) (c1 (xa-air-opt-loop-imm (nth 1 as))))
+         (or (and (numberp c0) (not (f64p c0)) (= (mod c0 8) 0))
+             (and (numberp c1) (not (f64p c1)) (= (mod c1 8) 0)))))
+      (t nil))))
+
+;; Unwrap `(l.shl inner 3) + k` into `(root . (k + 8*d))` for `xa-air-opt-bw-lin` (resolving `(l.sar tag0 3) << 3 == tag0`).
+(def xa-air-opt-bw-shl3-lin (inner cx k (d i64))
+  (let ((sub (xa-air-opt-bw-lin inner cx 0 (fx+ d 1))))
+    (cond
+      ((or (null sub) (not (stringp (car sub))) (> (cdr sub) 131071) (< (cdr sub) -131071)) nil)
+      (t
+       (let* ((r (car sub)) (nk (+ k (* (cdr sub) 8)))
+              (rop (xa-air-opt-loop-def-op (xa-air-vop r) cx))
+              (ras (xa-air-opt-loop-def-args (xa-air-vop r) cx))
+              (w (if (and (equal rop "l.sar") (fx= (xa-list-len ras) 2)
+                          (xa-air-opt-licm-var-p (nth 0 ras)) (equal (xa-air-opt-loop-imm (nth 1 ras)) 3))
+                   (nth 1 (nth 0 ras)) nil)))
+         ;; A lossy right shift must keep the original SSA root, not the unmasked word.
+         (cond ((null w) (xa-air-opt-bw-lk (list 'shl3 r) nk))
+               ((xa-air-opt-bw-var-tag0-p w cx) (xa-air-opt-bw-lk w nk))
+               (t nil)))))))
+
+;; True when instruction vector `insts` from `i` holds no catch, case, arena, memory-barrier, atomic, or volatile op.
+(def xa-air-opt-bw-plain-insts-p ((insts vec) (i i64))
+  (if (fx>= i (vec-len insts))
+    t
+    (let* ((op (xa-air-opt-licm-opstr (xa-air-inst-op (vec-ref insts i))))
+           (info (xa-air-op-info op))
+           (bar (and (not (null info))
+                     (or (not (fx= (fxand (xa-air-v-op-eff info) 128) 0))
+                         (not (fx= (fxand (xa-air-v-op-flags info) 520) 0))))))
+      (if (or bar (equal op "h.case") (string-eq-at op 0 "h.catch") (string-eq-at op 0 "h.arena"))
+        nil
+        (xa-air-opt-bw-plain-insts-p insts (fx+ i 1))))))
+
+;; Last block id of a non-empty block-id list `bs`.
+(def- xa-air-opt-bw-last-id (bs)
+  (if (null (cdr bs)) (car bs) (xa-air-opt-bw-last-id (cdr bs))))
+
+;; Mark up to `n` (or all when `n < 0`) block ids from `bs` in `m`, returning updated `m`.
+(def- xa-air-opt-bw-mark-n (bs (n i64) m)
+  (if (or (null bs) (fx= n 0)) m (xa-air-opt-bw-mark-n (cdr bs) (if (fx< n 0) n (fx- n 1)) (put m (car bs) t))))
+
+;; Count occurrences of each site group key in `ss` into map `km`.
+(def- xa-air-opt-bw-key-cnts (ss km)
+  (if (null ss) km
+    (let* ((k (xa-air-opt-bw-key (car ss))) (old (get km k)))
+      (xa-air-opt-bw-key-cnts (cdr ss) (put km k (if (null old) 1 (fx+ old 1)))))))
+
+;; Plan candidate head `h` over pre-sliced spine `bs` and sites `ss` (no re-walk of `xa-air-opt-bw-spine`).
+(def- xa-air-opt-bw-plan-tail ((h i64) bs ss cx)
+  (let ((pl (if (or (null ss) (null (cdr ss))) nil (xa-air-opt-bw-plan-ss h bs ss cx))))
+    (cond
+      ((and (not (null pl)) (null (vec-ref pl 8))) pl)
+      ((fx> (xa-list-len ss) 14) (xa-air-opt-bw-plan-chunk h bs ss 14 cx pl))
+      (t pl))))
+
+;; Try multi-site heads along one pre-traced spine `(bs, ss)`, skipping sites with remaining key count < 2 in O(1).
+;; Returns `(list plan failed budget)` with `plan = nil` (exhausted spine), `'budget`, or a valid plan vector.
+(def- xa-air-opt-bw-try-spine (bs ss lim cx failed km (budget i64))
+  (cond
+    ((or (null ss) (null (cdr ss))) (list nil failed budget))
+    ((fx<= budget 0) (list 'budget failed 0))
+    ((and (not (null lim)) (not (has lim (car (car ss))))) (list nil failed budget))
+    (t
+     (let* ((s (car ss)) (sb (car s)) (nm (xa-air-blk-name (xa-air-opt-bw-blk sb cx)))
+            (k (xa-air-opt-bw-key s)) (cnt (get km k)) (km1 (put km k (fx- cnt 1))))
+       (if (or (has failed nm) (fx< cnt 2))
+         (xa-air-opt-bw-try-spine bs (cdr ss) lim cx failed km1 budget)
+         (let* ((bs1 (xa-air-opt-bw-from bs sb))
+                (pl (if (null bs1) nil (xa-air-opt-bw-plan-tail sb bs1 ss cx))))
+           (if (not (null pl))
+             (list pl failed budget)
+             (xa-air-opt-bw-try-spine bs1 (cdr ss) lim cx (put failed nm t) km1 (fx- budget 1)))))))))
+
+;; Linear O(V+E) visited-set head finder: traces each maximal spine at most once (chunking >192-block spines by 96),
+;; skips single-site spines in O(1) without spending plan budget, and caps only failed multi-site window plans.
+(def xa-air-opt-bw-find-lin (rpo cx failed seen (budget i64))
+  (cond
+    ((null rpo) (cons nil failed))
+    ((fx<= budget 0) (cons 'budget failed))
+    (t
+     (let* ((b (car rpo)) (nm (xa-air-blk-name (xa-air-opt-bw-blk b cx))))
+       (if (or (has seen b) (has failed nm) (xa-air-opt-bw-cold-p b cx) (null (xa-air-opt-bw-site b cx)))
+         (xa-air-opt-bw-find-lin (cdr rpo) cx failed seen budget)
+         (let* ((bs (xa-air-opt-bw-spine b b cx 192 1600 nil))
+                (trunc (not (null (xa-air-opt-bw-next (xa-air-opt-bw-last-id bs) b cx))))
+                (lim (if trunc (xa-air-opt-bw-mark-n bs 96 (map)) nil))
+                (seen1 (if trunc (xa-air-opt-bw-mark-n bs 96 seen) (xa-air-opt-bw-mark-n bs -1 seen)))
+                (ss (xa-air-opt-bw-sites bs cx nil)))
+           (if (or (null ss) (null (cdr ss)))
+             (xa-air-opt-bw-find-lin (cdr rpo) cx (put failed nm t) seen1 budget)
+             (let* ((res (xa-air-opt-bw-try-spine bs ss lim cx failed (xa-air-opt-bw-key-cnts ss (map)) budget))
+                    (pl (nth 0 res)) (f1 (nth 1 res)) (b1 (nth 2 res)))
+               (cond
+                 ((eq pl 'budget) (cons 'budget f1))
+                 ((not (null pl)) (cons pl f1))
+                 (t (xa-air-opt-bw-find-lin (cdr rpo) cx f1 seen1 b1)))))))))))

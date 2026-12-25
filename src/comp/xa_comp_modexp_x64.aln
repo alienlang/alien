@@ -1270,7 +1270,7 @@
   (if (or (null ds) (eq vt 'full)) vt
     (let* ((d (car ds)) (nm (car d)))
       (if (has vt nm) 'full
-        (xa-air-opt-vt-ex-put-ds (cdr ds) op fs b i (put vt nm (list 0 (cadr d) fs b i op)))))))
+        (xa-air-opt-vt-ex-put-ds (cdr ds) op nil b i (put vt nm (list 0 (cadr d) fs b i op)))))))
 
 ;; Duplicate-rejecting `valtbl` insert of instruction vector `iv[i..n)` in block `b`.
 (def xa-air-opt-vt-ex-put-iv ((iv vec) (i i64) (n i64) (b i64) vt)
@@ -2018,3 +2018,133 @@
 ;; Verify remaining unresolved CFG candidates (global-best-first + O(K) top-56 heap + sorted remainder), returning `best-off`.
 (def xa-be-x64-sp-cfg-batches (rem v n lbl-m i-split best-off best-cnt)
   (nth 0 (xa-be-x64-sp-cfg-batches-stats rem v n lbl-m i-split best-off best-cnt)))
+
+;; Return the logical inverse of an x86-64 condition code (e.g. "e" <-> "ne", "l" <-> "ge").
+(def xa-be-x64-invert-cc (cc)
+  (case cc
+    ("e" "ne") ("ne" "e") ("l" "ge") ("ge" "l") ("le" "g") ("g" "le")
+    ("b" "ae") ("ae" "b") ("be" "a") ("a" "be") ("o" "no") ("no" "o") ("s" "ns") ("ns" "s")
+    (else (error (cat "x64: cannot invert condition code " (str cc))))))
+
+;; Emit branchless SSE2 `f64` blend into XMM `xd` from condition flags `cc` using only `r11` and free scratch `xmm15`.
+(def xa-be-x64-emit-f64-blend-cc ((xd i64) (cc str) (tx i64) (fx i64) st)
+  (cond
+    ((fx= tx fx) (if (fx= xd tx) st (xa-be-x64-emit (list 94 xd tx) st)))
+    ((fx= xd fx)
+     (let ((inv (xa-be-x64-invert-cc cc)))
+       (->> st
+         (xa-be-x64-emit (list 140 inv 11)) (xa-be-x64-emit (list 141 11))
+         (xa-be-x64-emit (list 61 11)) (xa-be-x64-emit (list 79 15 11))
+         (xa-be-x64-emit (list 168 xd tx)) (xa-be-x64-emit (list 195 xd 15)) (xa-be-x64-emit (list 168 xd tx)))))
+    ((fx= xd tx)
+     (->> st
+       (xa-be-x64-emit (list 140 cc 11)) (xa-be-x64-emit (list 141 11))
+       (xa-be-x64-emit (list 61 11)) (xa-be-x64-emit (list 79 15 11))
+       (xa-be-x64-emit (list 168 xd fx)) (xa-be-x64-emit (list 195 xd 15)) (xa-be-x64-emit (list 168 xd fx))))
+    (t
+     (->> st
+       (xa-be-x64-emit (list 140 cc 11)) (xa-be-x64-emit (list 141 11))
+       (xa-be-x64-emit (list 61 11)) (xa-be-x64-emit (list 79 15 11))
+       (xa-be-x64-emit (list 94 xd tx)) (xa-be-x64-emit (list 168 xd fx))
+       (xa-be-x64-emit (list 195 xd 15)) (xa-be-x64-emit (list 168 xd fx))))))
+
+;; Materialize all-1s/0s 64-bit mask in `xmm15` from `b1` condition `op-c` (`inv-p` selects all-1s when `op-c == 0`).
+(def- xa-be-x64-emit-f64-mask-c (op-c inv-p loc-map vmap fr data-map st)
+  (let* ((cg (xa-be-x64-sel-op-gpr op-c loc-map vmap fr))
+         (cc (if inv-p "e" "ne"))
+         (s0 (if (fx>= cg 0)
+               (xa-be-x64-emit (list 28 cg cg) st)
+               (->> st (xa-be-x64-load-op-gpr op-c 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 28 11 11))))))
+    (->> s0
+      (xa-be-x64-emit (list 140 cc 11)) (xa-be-x64-emit (list 141 11))
+      (xa-be-x64-emit (list 61 11)) (xa-be-x64-emit (list 79 15 11)))))
+
+;; Lower standalone `f64` `l.select` branchlessly into XMM `xd` (IEEE-754 bit-exact on NaN/+0.0/-0.0; requires free `xmm15`).
+(def xa-be-x64-emit-f64-select ((xd i64) op-c op-t op-f loc-map vmap fr data-map st)
+  (if (equal op-t op-f)
+    (xa-be-x64-load-op-xmm op-t xd loc-map vmap fr data-map st)
+    (let ((tx (xa-be-x64-v-op-xid op-t loc-map vmap fr))
+          (fx (xa-be-x64-v-op-xid op-f loc-map vmap fr)))
+      (cond
+        ((and (fx>= tx 0) (fx>= fx 0))
+         (let* ((cg (xa-be-x64-sel-op-gpr op-c loc-map vmap fr))
+                (s0 (if (fx>= cg 0)
+                      (xa-be-x64-emit (list 28 cg cg) st)
+                      (->> st (xa-be-x64-load-op-gpr op-c 11 loc-map vmap fr nil data-map) (xa-be-x64-emit (list 28 11 11))))))
+           (xa-be-x64-emit-f64-blend-cc xd "ne" tx fx s0)))
+        ((and (fx>= tx 0) (not (fx= tx xd)))
+         (->> st
+           (xa-be-x64-load-op-xmm op-f xd loc-map vmap fr data-map)
+           (xa-be-x64-emit-f64-mask-c op-c t loc-map vmap fr data-map)
+           (xa-be-x64-emit (list 168 xd tx)) (xa-be-x64-emit (list 195 xd 15)) (xa-be-x64-emit (list 168 xd tx))))
+        ((and (fx>= fx 0) (not (fx= fx xd)))
+         (->> st
+           (xa-be-x64-load-op-xmm op-t xd loc-map vmap fr data-map)
+           (xa-be-x64-emit-f64-mask-c op-c nil loc-map vmap fr data-map)
+           (xa-be-x64-emit (list 168 xd fx)) (xa-be-x64-emit (list 195 xd 15)) (xa-be-x64-emit (list 168 xd fx))))
+        ((fx= fx xd)
+         (->> st
+           (xa-be-x64-load-op-xmm op-t 15 loc-map vmap fr data-map)
+           (xa-be-x64-emit (list 168 xd 15))
+           (xa-be-x64-emit-f64-mask-c op-c t loc-map vmap fr data-map)
+           (xa-be-x64-emit (list 195 xd 15))
+           (xa-be-x64-load-op-xmm op-t 15 loc-map vmap fr data-map)
+           (xa-be-x64-emit (list 168 xd 15))))
+        (t
+         (let ((s0 (if (fx= tx xd) st (xa-be-x64-load-op-xmm op-t xd loc-map vmap fr data-map st))))
+           (->> s0
+             (xa-be-x64-load-op-xmm op-f 15 loc-map vmap fr data-map)
+             (xa-be-x64-emit (list 168 xd 15))
+             (xa-be-x64-emit-f64-mask-c op-c nil loc-map vmap fr data-map)
+             (xa-be-x64-emit (list 195 xd 15))
+             (xa-be-x64-load-op-xmm op-f 15 loc-map vmap fr data-map)
+             (xa-be-x64-emit (list 168 xd 15)))))))))
+
+;; Fuse single-use `f64` `l.fcmp` (`olt`/`ole`/`ogt`/`oge`) or integer compare + `f64` `l.select` into SSE2 blend.
+(def xa-be-x64-try-f64-cmp-select (ins0 ins1 op0 air-fn ctx st)
+  (let* ((d0s (xa-air-inst-dsts ins0))
+         (d1s (xa-air-inst-dsts ins1))
+         (a1s (xa-air-inst-args ins1))
+         (loc-map (at ctx 2))
+         (vmap (at ctx 3))
+         (fr (at ctx 4))
+         (data-map (at ctx 1)))
+    (if (not (and (xa-be-x64-xmm-free-p fr 15)
+                  (not (xa-be-x64-attr-flag-p (xa-air-inst-attrs ins1) "fp-carried"))
+                  (not (xa-cmod-opt-size-p (nth 2 st)))
+                  (not (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "opt-size"))
+                  (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s))
+                  (pairp a1s) (eq (xa-air-v-op-tag (car a1s)) 'var)
+                  (equal (xa-air-v-op-arg1 (car a1s)) (xa-air-v-dst-name (car d0s)))
+                  (equal (xa-be-x64-use-cnt (at ctx 8) (xa-air-v-dst-name (car d0s))) 1)))
+      nil
+      (let* ((xd (xa-be-x64-op-xmm-id (xa-be-x64-vreg-loc (xa-air-v-dst-name (car d1s)) loc-map vmap fr)))
+             (tx (xa-be-x64-v-op-xid (nth 1 a1s) loc-map vmap fr))
+             (fx (xa-be-x64-v-op-xid (nth 2 a1s) loc-map vmap fr)))
+        (cond
+          ((not (and (fx>= xd 0) (fx>= tx 0) (fx>= fx 0))) nil)
+          ((equal op0 "l.fcmp")
+           (let* ((a0s (xa-air-inst-args ins0))
+                  (hp (and (pairp a0s) (eq (xa-air-v-op-tag (car a0s)) 'imm-sym)))
+                  (p (if hp (string-downcase (xa-air-v-op-arg1 (car a0s))) ""))
+                  (op-a (if hp (nth 1 a0s) (nth 0 a0s)))
+                  (op-b (if hp (nth 2 a0s) (nth 1 a0s)))
+                  (valtbl (xa-air-fn-valtbl air-fn))
+                  (f64-ok (and (xa-air-v-type-is-p (xa-air-v-op-type op-a valtbl) "f64")
+                               (xa-air-v-type-is-p (xa-air-v-op-type op-b valtbl) "f64")))
+                  (ax (if f64-ok (xa-be-x64-v-op-xid op-a loc-map vmap fr) -1))
+                  (bx (if f64-ok (xa-be-x64-v-op-xid op-b loc-map vmap fr) -1))
+                  (spec (cond ((or (equal p "olt") (equal p "lt") (equal p "<")) (cons t "a"))
+                              ((or (equal p "ole") (equal p "le") (equal p "<=")) (cons t "ae"))
+                              ((or (equal p "ogt") (equal p "gt") (equal p ">")) (cons nil "a"))
+                              ((or (equal p "oge") (equal p "ge") (equal p ">=")) (cons nil "ae"))
+                              (t nil))))
+             (if (or (null spec) (fx< ax 0) (fx< bx 0))
+               nil
+               (let ((s1 (xa-be-x64-emit (list 91 (if (car spec) bx ax) (if (car spec) ax bx)) st)))
+                 (xa-be-x64-emit-f64-blend-cc xd (cdr spec) tx fx s1)))))
+          ((xa-be-x64-cmp-op-p op0)
+           (let* ((a0s (xa-air-inst-args ins0))
+                  (cres (xa-be-x64-emit-cmp-flags-cc (xa-be-x64-cmp-op-cc op0) nil (nth 0 a0s) (nth 1 a0s) loc-map vmap fr data-map st)))
+             (xa-be-x64-emit-f64-blend-cc xd (car cres) tx fx (cdr cres))))
+          (t nil))))))
