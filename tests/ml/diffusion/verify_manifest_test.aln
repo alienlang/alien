@@ -463,13 +463,17 @@
 ;; A full device, a closed pipe and a closed descriptor as stdout. The pipe has lost its reader before the program starts.
 ;; alien-run relays the output of a script itself, so this concerns the compiled program.
 (def- check-stdout ((c Ctx)) -> bool !exec
-  (let* ((shell (lambda ((script str)) -> StrList (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash")))
-         (check (lambda ((script str) (args StrList)) -> bool
-                  (fails (under c (shell script)) args "ERROR: cannot write to standard output"))))
-    (check "exec > /dev/full" (list "--help"))
-    (check "exec > /dev/full" (verify-args "pin.json"))
-    (check "exec > >(exit 0); wait $!" (verify-args "pin.json"))
-    (check "exec >&-" (verify-args "pin.json"))))
+  (let* ((shell (lambda ((script str)) -> StrList (list "sh" "-c" (cat "set -eu; " script "; exec \"$@\"") "sh")))
+         (epipe (list "sh" "-c"
+                      (cat "set -eu; f=$1; shift; rm -f -- \"$f\"; mkfifo -m 600 -- \"$f\"; "
+                           "( : <\"$f\" ) & pid=$!; exec >\"$f\"; wait \"$pid\"; rm -f -- \"$f\"; exec \"$@\"")
+                      "sh" (in-dir c "epipe.fifo")))
+         (check (lambda ((wrap StrList) (args StrList)) -> bool
+                  (fails (under c wrap) args "ERROR: cannot write to standard output"))))
+    (check (shell "exec > /dev/full") (list "--help"))
+    (check (shell "exec > /dev/full") (verify-args "pin.json"))
+    (check epipe (verify-args "pin.json"))
+    (check (shell "exec >&-") (verify-args "pin.json"))))
 
 ;; ---- Runs ----
 
