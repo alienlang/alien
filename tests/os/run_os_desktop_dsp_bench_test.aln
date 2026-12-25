@@ -50,7 +50,7 @@
 ;; Environment for a bench run rooted at root, without inherited pins or Playwright settings.
 (def- bench-env ((ctx Ctx) (root str) (more EnvPairs)) -> EnvPairs
   (append
-    (list (cons "ALIEN_SCRIPT_PATH" (sh/path-join root "bench/alien_os/desktop_dsp_bench.aln"))
+    (list (cons "ALIEN_SCRIPT_PATH" (sh/path-join root "bench/alien_os/wasm/desktop_dsp_bench.aln"))
           (cons "NODE_BIN" (ctx-node ctx)))
     (append (no-browser-env ctx) more)))
 
@@ -91,7 +91,7 @@
          (kernel (sh/exec-timeout 300 nil
                    (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                          (sh/path-join root "examples/alien_os/desktop/desktop_audio_dsp.aln") "--out-dir" (ctx-dir ctx)) "")))
-    (and (strict-build root "bench/alien_os/desktop_dsp_bench.aln" (ctx-bench ctx))
+    (and (strict-build root "bench/alien_os/wasm/desktop_dsp_bench.aln" (ctx-bench ctx))
          (strict-build root "tests/os/run_os_desktop_dsp_bench_test.aln" (sh/path-join (ctx-dir ctx) "suite"))
          (chk (and (fx= (at kernel 0) 0) (sh/file-p (ctx-wasm ctx))) (cat "audio kernel build: " (at kernel 2))))))
 
@@ -189,7 +189,7 @@
          (out (sh/path-join dir "report.json"))
          (env (cons (cons "NODE_BIN" (ctx-node ctx)) (no-browser-env ctx)))
          (argv (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
-                     (sh/path-join root "bench/alien_os/desktop_dsp_bench.aln")
+                     (sh/path-join root "bench/alien_os/wasm/desktop_dsp_bench.aln")
                      "--wasm" (ctx-wasm ctx) (cat "--out-json=" out) "--self-test"))
          (r (settled (lambda () -> (tuple i64 str str) (sh/exec-timeout 300 env argv "")) "" 5)))
     (and (chk (fx= (at r 0) 0) (cat "bench failed: " (at r 2)))

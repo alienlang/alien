@@ -112,7 +112,7 @@ Other Linux rows: `clock_gettime` vDSO 51.6 cycles (33.3 ns), raw syscall 165.8 
 
 - `gcc -std=gnu11 -O3 -Wall -Wextra -Werror -no-pie -fno-stack-protector`: clean (the driver builds it on every run).
 - `clang.par -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror`: clean on the non-KVM path (direct arms, Linux arms, trap probes, fuzz). A sanitizer build disables the KVM arms by design. Fuzz hash `5b4d19463b684d1c`, identical to the gcc build.
-- `bench/alien_os/run_kvm_bench.aln`: runs end to end (KVM and `ALIEN_KVM_BENCH_NO_KVM=1` degrade paths), with checksums matching and 16/16 trap probes passing.
+- `bench/alien_os/kvm/run_kvm_bench.aln`: runs end to end (KVM and `ALIEN_KVM_BENCH_NO_KVM=1` degrade paths), with checksums matching and 16/16 trap probes passing.
 - `./build/alien-fmt --check` on all new `.aln`: clean. `./build/alien-test --only 0`: PASS (size ratchet and module lists OK). `tools/scripts/sync-doc-links.aln --check`: 0 errors. IP_HITS=0 (no internal hostnames, paths or names; no em dashes in `bench/alien_os/`).
 - No src/ compiler module changed, so no fixed-point or templates impact. The inliner lives in the kernel-image build appended at emit time.
 - **Not done by this worker:** the mandatory independent adversarial review (no subagent tool in this session). Requested from the coordinator before merge. Suggested focus: inliner soundness (dominance and SSA renaming, `switch`/`sw-arm` rewriting, effects recompute), the guest GDT/TSS/IDT setup, and the trap-probe classification.
@@ -123,13 +123,13 @@ Other Linux rows: `clock_gettime` vDSO 51.6 cycles (33.3 ns), raw syscall 165.8 
 - `bench/alien_os/kvm/kvm_c_kernel.h`: C twin (included twice: inline and noipa)
 - `bench/alien_os/kvm/kvm_os_kernels.aln`: Alien-S syscall handlers and image emitter (build modes `plain`, `inline`, `inline-opt`, each with an optional `-align`)
 - `bench/alien_os/kvm/kvm_os_inline.aln`: AIR-L call-leaf inliner
-- `bench/alien_os/run_kvm_bench.aln`: driver (builds, pools processes, checks, tables, JSON)
+- `bench/alien_os/kvm/run_kvm_bench.aln`: driver (builds, pools processes, checks, tables, JSON)
 - `bench/alien_os/kvm/README.md`: usage and method
 - `bench/alien_os/kvm_results.json`: committed results (schema `alien-os-kvm-bench/1`, raw samples included)
 
 ## Reproduce
 
 ```sh
-PATH="$PWD/build:$PATH" alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln <scratch-dir> 9 1000000 40 bench/alien_os/kvm_results.json plain
-ALIEN_KVM_BENCH_NO_KVM=1 alien-run --lib-dir lib bench/alien_os/run_kvm_bench.aln <scratch-dir> 3 200000 40
+PATH="$PWD/build:$PATH" alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_bench.aln <scratch-dir> 9 1000000 40 bench/alien_os/kvm_results.json plain
+ALIEN_KVM_BENCH_NO_KVM=1 alien-run --lib-dir lib bench/alien_os/kvm/run_kvm_bench.aln <scratch-dir> 3 200000 40
 ```

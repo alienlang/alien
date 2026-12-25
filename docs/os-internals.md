@@ -17,7 +17,7 @@ This technical appendix holds the low-level module layout, `os.sys` ABI conventi
   - Scheduler `os-run` with O(1)-amortized effect and console accumulation.
 - **[`lib/os/vfs.aln`](../lib/os/vfs.aln)** *(driver, caps `none`)*:
   - Single-pass strict canonicalizer (`segs-ok-p`), segment-exact scopes, immutable prefixes, order-independent manifest loader (`init-files`), fused 12-guard CAS writes, quotas, and list-only root.
-  - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/vfs.aln`](../bench/alien_os/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
+  - Single-pass segment scanning, ancestor-skip bounds, and affine map builds run [`bench/alien_os/os_ref/vfs.aln`](../bench/alien_os/os_ref/vfs.aln) (50 manifest boots + 1,500 CAS rewrites, digests `38400 2269`) in **1.138 ms** native `-O2` and **23.573 ms** on Node WASI.
 - **[`lib/os/ref.aln`](../lib/os/ref.aln), [`lib/os/ref_index.aln`](../lib/os/ref_index.aln), [`lib/os/ref_ipc.aln`](../lib/os/ref_ipc.aln), [`lib/os/ref_life.aln`](../lib/os/ref_life.aln)** *(driver, caps `none`)*:
   - Reference microkernel: manifest boot, principals, slots, unified capability index (`ci/slot-valid-p`), one-shot caps, shifted 64-entry audit ring (`ref-audit` via `vec-tail`/`vec-push`), and first-byte op-family trap dispatch.
   - Affine vector IPC queues with single-pass sorted `evq-merge`, direct and staged IPC with sequence reservation and ceiling quarantine, frame tombstones, per-domain frame quota, per-sender reservation cap, effect-free recovery hydration, `framed_ro`, effects, and launcher.

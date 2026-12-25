@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_selftest.aln -- Controls for the pure parts of bpk_bench_wasm.aln.
+;;; bench/alien_os/wasm/bpk_wasm_selftest.aln -- Controls for the pure parts of bpk_bench_wasm.aln.
 ;;; Pure (--caps none). Each control feeds a small input with a known answer or one planted fault, and compares the
 ;;; whole result or error text.
 

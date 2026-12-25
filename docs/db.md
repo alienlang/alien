@@ -424,7 +424,7 @@ Alien provides 29 portable storage I/O builtins shared across AlienDB and AlienD
   - Returns found `1` with reclaimed bytes, or found `0` with a `PV-ERR-*` code leaving the original database open and untouched.
 - **`pv/pschema-vacuum st`**: compacts a [`db.pager_schema`](../lib/db/pager_schema.aln) table's primary rows and covering/secondary indexes in one pass while preserving schema registers, heap fd, and heap mapping (`heap.dat` is append-only).
 - **Crash contract**: `pager.db` is untouched until the atomic rename. Crashes before rename leave only an unused `pager.db.vac`; crashes after rename leave the `fdatasync`ed compact file beside an empty WAL. Failed `sys-rename` (`EIO`) rolls back to the original cleanly.
-- **Measured compaction** ([`results_pager_w11.json`](../bench/db/results_pager_w11.json)): a 50,000-row inline table with 80% of rows deleted shrinks from `2,478,080` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity across reopen and subsequent mutations.
+- **Measured compaction** ([`results_pager_w11.json`](../bench/db/results/results_pager_w11.json)): a 50,000-row inline table with 80% of rows deleted shrinks from `2,478,080` to **`528,384 B`** (**78.7%** smaller, **4.69x**) with full row, index, and scan parity across reopen and subsequent mutations.
 - Verified by [`tests/db/storage/w14_pager_vacuum_test.aln`](../tests/db/storage/w14_pager_vacuum_test.aln) (including 20 `strace` fault-injection children covering `fdatasync` `EIO`, `pwrite` `ENOSPC`, and `rename` `EIO`/`SIGKILL`), Lean section 39, and 700 chaos-swarm trials.
 
 ---
@@ -534,7 +534,7 @@ The opt-in `db.acr_dist_stream` streams committed KV mutations from every shard 
 - **`DistChangeStream` API**: `ds/dist-stream-open` starts from high water and `ds/dist-stream-resume` resumes from saved `(group id . seq)` watermarks; `ds/dist-stream-poll` returns per-shard ascending `DStreamEv` events.
   - Manage lifecycle with `ds/dist-stream-watermarks`, `-high-water`, `-groups`, and `-close`, or push `SEvents` batches to a subscriber actor via `ds/dist-stream-subscribe` / `-unsubscribe`.
 - **Delivery contract**: exactly once per `(shard, seq)`. Watermarks advance only past delivered events; failed or leaderless shards rediscover the new primary from `HEALTH` with continuous seq numbering, while cursors outside the 4,096-seq window fail closed with a gap error.
-- **Measured** ([`results_dist_aql_w13.json`](../bench/db/results_dist_aql_w13.json)): 4 shards, 4 writers, `4,000/4,000` events delivered exactly once (0 duplicates), `51,668` events/s, publish to receive **p50 132 us**, p99 `702 us`.
+- **Measured** ([`results_dist_aql_w13.json`](../bench/db/results/results_dist_aql_w13.json)): 4 shards, 4 writers, `4,000/4,000` events delivered exactly once (0 duplicates), `51,668` events/s, publish to receive **p50 132 us**, p99 `702 us`.
 - Verified by [`tests/db/distributed/w14_dist_join_stream_test.aln`](../tests/db/distributed/w14_dist_join_stream_test.aln) (mTLS stream + 4x3 `fdatasync` failover resume), Lean section 42, and 700 chaos-swarm trials.
 
 ---
@@ -708,7 +708,7 @@ build/alien --target wasm32 --caps none --strict-types -O2 --lib-dir lib \
 
 [`tests/db/w10_wasm32_test.aln`](../tests/db/w10_wasm32_test.aln) compiles it and checks every export against independent JS ground-truth checksums on Node.js and Bun (each reported as `[SKIP]` when absent).
 
-The same module builds as AOT `--lib` objects for 6 targets (`gzip`; recorded sizes in [`bench/db/results_edge_w10.json`](../bench/db/results_edge_w10.json)):
+The same module builds as AOT `--lib` objects for 6 targets (`gzip`; recorded sizes in [`bench/db/results/results_edge_w10.json`](../bench/db/results/results_edge_w10.json)):
 - `wasm32-unknown-unknown`: `224.5 KiB` (stripped `--lib --wasm-strip`: `167.6 KiB`)
 - `aarch64-apple-darwin`: `195.4 KiB`
 - `aarch64-apple-ios`: `198.4 KiB`
@@ -750,12 +750,12 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
 ### Stripped Release Wasm & Wasm WAL Persistence (`--wasm-strip`)
 
 - **Native release stripping (`--wasm-strip`)**: the compiler omits debug custom sections (`name`) directly during `--wasm-strip --wasm-min-pages 16` builds (modeled in Lean section 40 and differential-checked against plain builds minus debug sections).
-- **Sizes** ([`results_lite_sizes_w12.json`](../bench/db/results_lite_sizes_w12.json)):
+- **Sizes** ([`results_lite_sizes_w12.json`](../bench/db/results/results_lite_sizes_w12.json)):
   - `embed_lite_wasm`: **32.6 KiB** gzip (`33,387 B` gz / `84,732 B` raw, `16`-page `1.0 MiB` startup, **10.08x** smaller than `sql.js`).
   - `embed_lite_c`: **177.5 KiB** (`181,807 B`) arm64 Darwin, **181.5 KiB** (`185,875 B`) AArch64 Linux, **193.1 KiB** (`197,712 B`) x86-64.
   - Peak solo linear memory on `sum_ge(50000)` dropped to **193 pages (`12.1 MiB`)** from `2,395 pages` (`149.7 MiB`, **-137.6 MiB**), staying within `<= 1,010 / 1,024` pages across 20x repeated `build_10k_single` + 20x `sum_ge(50000)` (`results_edge_w10.json`).
 - **Zero-allocation ingestion fast path**: `embed_wasm_accounts` loads ordered lanes into an empty snapshot when PKs are strictly ascending (falling back to general puts otherwise) and fills `ColSegment` PKs directly (Lean section 40).
-- **Persistence vs `sql.js`** ([`results_wasm_wal_w14.json`](../bench/db/results_wasm_wal_w14.json)): persisting a 100-row commit appends and `fdatasync`s a `6,228 B` `embed_wasm_wal` delta vs `sql.js`'s `278,528 B` full export (**44.7x** fewer bytes; full timings in [section 11](db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
+- **Persistence vs `sql.js`** ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)): persisting a 100-row commit appends and `fdatasync`s a `6,228 B` `embed_wasm_wal` delta vs `sql.js`'s `278,528 B` full export (**44.7x** fewer bytes; full timings in [section 11](db-internals.md#edge-webassembly-wasm32-vs-sqljs--adbw-v3-wasm-wal)).
 
 ### `ADBW` v3 Binary Snapshots (`db.embed_wasm_wal`)
 
@@ -764,7 +764,7 @@ build/alien --target aarch64-apple-darwin --strict-types -O2 --lib --lib-dir lib
   - Because rows are stored in ascending PK order, `wasm-wal-replay` bulk-loads each table and rebuilds indexes in one pass (empty snapshots still write the 4-byte v2 base; commit frames are unchanged).
 - **Compatibility**: v2 logs replay unchanged, while nonempty v3 bases require v3-capable recovery readers (**upgrade every recovery reader before publishing nonempty v3 checkpoints**).
   - Hosts storing headers separately use `wasm-wal-encode-header-version` (version `2` or `3`) and preserve the version alongside base size, LSN, and generation; the 16 MiB budget includes v3 table headers.
-- **Measured `ADBW` v3 vs v2** (16 MiB nursery, 9 samples; [`results_wasm_wal_w14.json`](../bench/db/results_wasm_wal_w14.json)):
+- **Measured `ADBW` v3 vs v2** (16 MiB nursery, 9 samples; [`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)):
   - **Cold checkpoint reload:** **8.33 ms** vs `97.85 ms` on Node (**11.7x**); **12.24 ms** vs `121.13 ms` on Bun (**9.9x**).
   - **Full reload (1,000 commits + query + torn-tail repair):** **24.48 ms** vs `116.24 ms` on Node (**4.75x**); **26.23 ms** vs `129.27 ms` on Bun (**4.93x**).
   - **Checkpoint publish & codec:** **12.87 ms** (Node, `4.89 ms` single-buffer codec) / **15.53 ms** (Bun, `6.71 ms` codec); size drops from `682,044 B` to `440,064 B`.

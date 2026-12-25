@@ -205,5 +205,5 @@
                     ", \"sqlite_covering_expression_index\": " (str (gin-series rows 2 nil)) "},\n"
                     "  \"composite_methodology\": \"All probes match city, role and active. The JSONB arm encodes keys per lookup. "
                     "The prepared-key lower bound excludes tuple encoding and returns a stored posting. SQLite binds each prebuilt city key with fixed role and active predicates, steps the statement, reads its row and resets it. Arm order rotates by round.\"\n}\n"))
-         (_ (write-file "bench/db/results_jsonb_w12.json" json)) (_p (print json)))
+         (_ (write-file "bench/db/results/results_jsonb_w12.json" json)) (_p (print json)))
     0))

@@ -1,10 +1,10 @@
-;;; bench/alien_os/desktop_bench_wasm.aln -- Wasm32 benchmark harness for AlienOS Desktop Shell
+;;; bench/alien_os/desktop/desktop_bench_wasm.aln -- Wasm32 benchmark harness for AlienOS Desktop Shell
 ;;; kernels (Root 6, 48-cmd FMT-COMPACT admission, pointer routing, 1280x800 10% & 100% composite,
 ;;; strip render + self-check, 1280x720 PNG shutter-to-still).
 ;;; Preallocates read-only fixtures once in bench_init() via ffi-state-set (matching desktop_c_ref.c,
 ;;; desktop_js_ref.mjs and native desktop_bench.aln).
 ;;; Build: build/alien --target wasm32-web --lib -O2 --wasm-strip --wasm-no-eh --wasm-max-pages 8192
-;;;          --lib-dir lib --file bench/alien_os/desktop_bench_wasm.aln --out-obj /tmp/desktop_bench.wasm
+;;;          --lib-dir lib --file bench/alien_os/desktop/desktop_bench_wasm.aln --out-obj /tmp/desktop_bench.wasm
 
 (import result :as res)
 (import os.ui_access :as ui)

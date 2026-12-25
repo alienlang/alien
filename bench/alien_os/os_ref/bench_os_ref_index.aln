@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/bench_os_ref_index.aln -- Pinned before/after benchmark for os.ref W6-B index
+;;; bench/alien_os/os_ref/bench_os_ref_index.aln -- Pinned before/after benchmark for os.ref W6-B index
 ;;; Extracts pre-index baseline from git history into a temp staging dir (zero duplicated baseline in
 ;;; git), builds separate -O2 native binaries for base and candidate, runs interleaved pinned rounds
 ;;; with checksum verification, and reports median ns/op and speedup across all five workloads.
@@ -128,7 +128,7 @@
         (write-base-src (cat lib-dir "/os/ref_life.aln") (load-base-src rev src-pre from-git "ref_life") prefix))
       (let ((found (s/split-lines (run 15 (list "find" (cat cand-lib "/os") "-maxdepth" "1" "-type" "f" "-name" "ref*.aln")))))
         (copy-os-ref found (cat lib-dir "/os"))))
-    (copy-file "bench/alien_os/bench_os_ref_index_core.aln" (cat lib-dir "/bench_os_ref_index_core.aln"))
+    (copy-file "bench/alien_os/os_ref/bench_os_ref_index_core.aln" (cat lib-dir "/bench_os_ref_index_core.aln"))
     (write-file main-src (bench-main-src is-base))
     (let ((clog (run 180 (list "./build/alien" "-O2" "--lib-dir" lib-dir "--file" main-src "--out-elf" out-bin))))
       (if (not (equal (s/trim clog) "")) (print (s/trim clog))))

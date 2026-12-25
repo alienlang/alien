@@ -1,5 +1,5 @@
 ;;; AlienOS Layer-0 kernel image build: AIR-L call-leaf inliner.
-;;; Appended after build/xa_compiler_all.aln and tests/alien_s_os_selftest.aln by bench/alien_os/run_kvm_bench.aln.
+;;; Appended after build/xa_compiler_all.aln and tests/alien_s_os_selftest.aln by bench/alien_os/kvm/run_kvm_bench.aln.
 ;;; Typed Alien-S `call-leaf` lowers to `call.rt` between nogc module leaves; this pass copies a small callee
 ;;; body into its caller (renaming every SSA value and block, substituting parameters by the call operands and
 ;;; turning each `ret` into a jump to a continuation block). Trap blocks are copied verbatim, so every S1 bounds

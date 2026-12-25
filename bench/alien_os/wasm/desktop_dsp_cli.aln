@@ -1,4 +1,4 @@
-;;; bench/alien_os/desktop_dsp_cli.aln -- Command line and Chromium pin policy for the desktop DSP bench.
+;;; bench/alien_os/wasm/desktop_dsp_cli.aln -- Command line and Chromium pin policy for the desktop DSP bench.
 ;;; Pure (--caps none). An absent option is the empty string, which no option accepts as a value.
 
 (module desktop_dsp_cli

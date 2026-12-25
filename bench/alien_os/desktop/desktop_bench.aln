@@ -1,5 +1,5 @@
 #!/usr/bin/env -S ./build/alien-run -O2 --lib-dir lib
-;;; bench/alien_os/desktop_bench.aln -- Comprehensive Section 11.1 benchmark suite for the
+;;; bench/alien_os/desktop/desktop_bench.aln -- Comprehensive Section 11.1 benchmark suite for the
 ;;; AlienOS Desktop Shell: Native x86-64 (-O2) vs C11 (-O3) AND Wasm32 (-O2) vs V8 JavaScript,
 ;;; adverse workloads, 0 B T0/T1/T2 footprint delta, stripped/gzip Wasm sizes, JSON artifact
 ;;; (bench/alien_os/results/desktop_results.json), and mobile-readable 390px Light/Dark SVGs.
@@ -220,7 +220,7 @@
              (cr (if (fx= (at cc 0) 0) (sh/exec-cmd (list cbin) "") (vec 1 "" "c_ref skipped")))
              (wc (if has-node (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2"
                                                  "--wasm-strip" "--wasm-no-eh" "--gc-size" "134217728" "--wasm-max-pages" "8192" "--lib-dir" "lib"
-                                                 "--file" "bench/alien_os/desktop_bench_wasm.aln" "--out-obj" wb) "")
+                                                 "--file" "bench/alien_os/desktop/desktop_bench_wasm.aln" "--out-obj" wb) "")
                    (vec 1 "" "no node")))
              (jr (if (fx= (at wc 0) 0) (sh/exec-cmd (list "node" "bench/alien_os/rivals/desktop_js_ref.mjs" wb) "") (vec 1 "" "wasm skipped")))
              ;; Empirically compile T2 os.ref_life and verify 0 desktop symbols in its linked ELF object!

@@ -1,6 +1,6 @@
 ;;; AlienOS KVM benchmark kernel: Typed Alien-S syscall handlers over the S1 Layer-0 leaves.
 ;;; Appended after build/xa_compiler_all.aln, tests/alien_s_os_selftest.aln and kvm_os_inline.aln by
-;;; bench/alien_os/run_kvm_bench.aln.
+;;; bench/alien_os/kvm/run_kvm_bench.aln.
 ;;; Every handler has the uniform syscall ABI (a0, a1, slice1, slice2): the shared Ring-0 entry stub
 ;;; passes the two user arguments plus the kernel objects bound to the syscall number.
 

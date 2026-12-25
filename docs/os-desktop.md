@@ -187,10 +187,10 @@ AlienOS Desktop invariants are machine-checked in Init-only Lean 4 with **0 `sor
 ./build/alien-run --lib-dir lib examples/alien_os/desktop/render_showcase_gif.aln --check
 
 # 4. Run the desktop compositor & routing benchmark (Native x86-64, Wasm32, C11 -O3, V8 JS)
-./build/alien-run --lib-dir lib bench/alien_os/desktop_bench.aln
+./build/alien-run --lib-dir lib bench/alien_os/desktop/desktop_bench.aln
 
 # 5. Benchmark and verify the audio DSP kernel in Node (add --require-browser with Chromium pins for real Chromium)
-./build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln --out-json build/desktop-dsp.json
+./build/alien-run --lib-dir lib bench/alien_os/wasm/desktop_dsp_bench.aln --out-json build/desktop-dsp.json
 
 # 6. Run the bare-metal /dev/kvm Ring-3 CR3 + freestanding Alien Ring-0 + VirtIO-Blk + TPM 2.0 suite
 ./build/alien-run --lib-dir lib --lib-dir tests/os tests/os/desktop/run_os_desktop_hw_kvm_test.aln --require-kvm

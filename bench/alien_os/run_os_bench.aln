@@ -49,7 +49,7 @@
     (append (list cc "-std=c11" "-O3" "-Wall" "-Wextra" "-Werror" "-ffreestanding" "-fno-stack-protector"
                   "-fno-pie" "-nostdlib" "-static")
             (if clang '("--target=aarch64-linux-gnu" "-fuse-ld=lld" "-Wl,--no-dynamic-linker") '("-no-pie"))
-            '("bench/alien_os/layer0.c" "-o")) nil))
+            '("bench/alien_os/layer0_elf/layer0.c" "-o")) nil))
 
 ;; A Clang driver can exist without its optional LLD linker. Skip that combination explicitly.
 (def- cross-clang () -> (? str) (!fs-ro !exec !io)
@@ -73,10 +73,10 @@
          (clang (if (and qemu (null cross)) (cross-clang) nil))
          (acr (build-acr work "x86-64-linux"))
          (acr-qemu (if qemu (build-acr work "aarch64-linux") nil))
-         (sdk (build work "sdk" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" "bench/alien_os/reference.aln" "--out-elf") nil))
+         (sdk (build work "sdk" (list "./build/alien" "-O2" "--lib-dir" "lib" "--file" "bench/alien_os/os_ref/reference.aln" "--out-elf") nil))
          (wasm (if node (build work "sdk.wasm" (list "./build/alien" "-O2" "--target" "wasm32-web" "--lib-dir" "lib"
-                                                    "--file" "bench/alien_os/reference_wasm.aln" "--out-obj") nil) nil))
-         (l0 (run 180 (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/layer0_build.aln" work) nil))
+                                                    "--file" "bench/alien_os/os_ref/reference_wasm.aln" "--out-obj") nil) nil))
+         (l0 (run 180 (list "./build/alien-run" "--lib-dir" "lib" "bench/alien_os/layer0_elf/layer0_build.aln" work) nil))
          (c (if gcc (build-c work "baseline-c" gcc "rivals/baseline.c" nil) nil))
          (l0-c (if gcc (build-l0-c work "layer0-c" gcc nil) nil))
          (c-qemu (if (and cross (static-libc-p cross)) (build-c work "baseline-c-a64" cross "rivals/baseline.c" t) nil))
@@ -123,7 +123,7 @@
       (suite "recover" 100 nil (list (arm "Alien ACR supervisor" acr '("recover")) (arm "Linux fork + waitpid" c '("recover"))
                                      (arm "Node Worker" node '("bench/alien_os/rivals/baseline.mjs" "recover"))))
       (suite "sdk" 100 nil (list (arm "Alien SDK native" (get m "sdk") nil)
-                                 (on-target (arm "Alien SDK Wasm32" node (list "bench/alien_os/reference_wasm.mjs" (get m "wasm")))
+                                 (on-target (arm "Alien SDK Wasm32" node (list "bench/alien_os/os_ref/reference_wasm.mjs" (get m "wasm")))
                                             "wasm32" "v8-wasm")))
       (suite "ring" 2000000 nil (list (arm "Alien-S" l0 '("ring")) (arm "C -O3 reference" l0-c '("ring"))))
       (suite "cap" 2000000 nil (list (arm "Alien-S" l0 '("cap")) (arm "C -O3 reference" l0-c '("cap"))))

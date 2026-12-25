@@ -6,7 +6,7 @@
 ;;; RRF hybrid search throughput from 16 concurrent client actors (8 for search), reporting the median of 5 runs.
 ;;; Every run is verified: point values, exact SUM/COUNT checksums, zero in-doubt intents, conserved balances and
 ;;; hybrid results identical to the single-node oracle. Results go to the "wave_14_3" section of
-;;; bench/db/results_dist_alnr_w11.json (earlier sections are kept; W11-4, W12-3 and W13-3 medians are every row's
+;;; bench/db/results/results_dist_alnr_w11.json (earlier sections are kept; W11-4, W12-3 and W13-3 medians are every row's
 ;;; baselines). The "mtls" mode benchmarks the opt-in keep-alive mTLS ALNR client pool (db.acr_alnr_client)
 ;;; against one-shot db.acr_mtls handshakes and plaintext TCP on a separate server process (1, 4 and 8 clients,
 ;;; fdatasync and async tiers, median of 3 verified trials) and writes bench/db/results_mtls_pool_w12.json.
@@ -378,8 +378,8 @@
         (match r
           ((res/Err e) (error e))
           ((res/Ok rows)
-           (let* ((old (if (null (sys-lstat "bench/db/results_dist_alnr_w11.json")) "" (read-file "bench/db/results_dist_alnr_w11.json")))
-                  (_w (write-file "bench/db/results_dist_alnr_w11.json" (merge-json old (json rows (sub cpus 0 (fx- (len cpus) 1))))))
+           (let* ((old (if (null (sys-lstat "bench/db/results/results_dist_alnr_w11.json")) "" (read-file "bench/db/results/results_dist_alnr_w11.json")))
+                  (_w (write-file "bench/db/results/results_dist_alnr_w11.json" (merge-json old (json rows (sub cpus 0 (fx- (len cpus) 1))))))
                   (_p (print "== distributed ALNR scaling (median of 5 runs) ==")) (_t (table rows))
                   (clean (and (fx= left 0) (null (sys-lstat base)))))
              (if (and clean (all-ok rows)) (let ((_ (print "[PASS] bench_dist_alnr_scale: all runs verified, results written"))) 0)

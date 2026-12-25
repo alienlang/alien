@@ -1074,7 +1074,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 - **`make bench-alienboot`:** Runs [`bench/alien_os/run_bpk_bench.aln`](../bench/alien_os/run_bpk_bench.aln)
   (native x86-64 `-O2` 19-metric [`bpk_bench.aln`](../bench/alien_os/bpk_bench.aln) incl. all 5 individual
   scalar roots, 64-service Kahn start plan, 16-root post-v1 SM kernel & tri-signed `AOSPR1` verify,
-  `wasm32-web` benchmark [`bpk_bench_wasm.aln`](../bench/alien_os/bpk_bench_wasm.aln) on Node, live Node
+  `wasm32-web` benchmark [`bpk_bench_wasm.aln`](../bench/alien_os/wasm/bpk_bench_wasm.aln) on Node, live Node
   instantiation of `s1_tree.wasm`, per-image 10 ELF64 + 2 Wasm32 linked crypto-byte probes, writing
   [`bench/alien_os/bpk_results.json`](../bench/alien_os/bpk_results.json) and Light/Dark SVGs
   [`bpk_bench_light.svg`](../bench/alien_os/bpk_bench_light.svg) /

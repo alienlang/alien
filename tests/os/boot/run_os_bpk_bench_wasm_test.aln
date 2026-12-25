@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/os/boot/run_os_bpk_bench_wasm_test.aln -- Regression suite for bench/alien_os/bpk_bench_wasm.aln.
+;;; tests/os/boot/run_os_bpk_bench_wasm_test.aln -- Regression suite for bench/alien_os/wasm/bpk_bench_wasm.aln.
 ;;;
 ;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/alien_os tests/os/boot/run_os_bpk_bench_wasm_test.aln
 ;;;
@@ -108,7 +108,7 @@
 (def- check-builds ((ctx Ctx)) -> bool (!io !fs-ro !exec)
   (and (build-modules ctx (pure-modules) (list "--caps" "none"))
        (build-modules ctx (list "bpk_wasm_run") nil)
-       (build ctx "bench/alien_os/bpk_bench_wasm.aln" (list "--strict-types" "--verify-ir" "--out-elf" (ctx-elf ctx)))
+       (build ctx "bench/alien_os/wasm/bpk_bench_wasm.aln" (list "--strict-types" "--verify-ir" "--out-elf" (ctx-elf ctx)))
        (build ctx "bench/alien_os/run_bpk_bench.aln" (list "--out-elf" (work ctx "run_bpk_bench")))
        (let ((r (run ctx (ctx-elf ctx) "/" nil (list "--self-test")))
              (h (run ctx (ctx-elf ctx) "/" nil (list "--help"))))
@@ -507,7 +507,7 @@
     (sh/mkdir-p (home ctx "bench/alien_os/deep"))
     (sh/mkdir-p (home ctx "build"))
     (sh/mkdir-p (home ctx "rel space"))
-    (write-file (home ctx "bench/alien_os/bpk_bench_wasm.aln") "")
+    (write-file (home ctx "bench/alien_os/wasm/bpk_bench_wasm.aln") "")
     (write-file (home ctx "bench/alien_os/bpk_bench_wasm.mjs")
                 (read-file (src ctx "bench/alien_os/bpk_bench_wasm.mjs")))
     (write-file (work ctx "clock.cjs") (clock-source))
@@ -752,7 +752,7 @@
 (def- check-outside ((ctx Ctx) (args (list str)) (want str)) -> bool (!io !fs-ro !exec)
   (let ((lost (run ctx (ctx-elf ctx) "/" nil args))
         (named (run ctx (ctx-elf ctx) "/"
-                    (list (cons "ALIEN_SCRIPT_PATH" (home ctx "bench/alien_os/bpk_bench_wasm.aln"))) args)))
+                    (list (cons "ALIEN_SCRIPT_PATH" (home ctx "bench/alien_os/wasm/bpk_bench_wasm.aln"))) args)))
     (and (if (null (climb (ctx-dir ctx)))
            (chk (and (fx= (at lost 0) 1) (equal (at lost 1) "") (has-text (at lost 2) "no Alien checkout"))
                 "ran without a checkout")
@@ -767,7 +767,7 @@
          (deep (home ctx "bench/alien_os/deep"))
          (foreign (work ctx "foreign"))
          (_d (sh/mkdir-p (sh/path-join foreign "bench/alien_os")))
-         (_a (write-file (sh/path-join foreign "bench/alien_os/bpk_bench_wasm.aln") ""))
+         (_a (write-file (sh/path-join foreign "bench/alien_os/wasm/bpk_bench_wasm.aln") ""))
          (_m (write-file (sh/path-join foreign "bench/alien_os/bpk_bench_wasm.mjs")
                          "throw new Error('foreign bridge');\n"))
          (_o (write-file (sh/path-join foreign "other.aln") ""))

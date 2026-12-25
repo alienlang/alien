@@ -1,4 +1,4 @@
-;;; bench/alien_os/bpk_wasm_object.aln -- Audit of the Wasm module under test for bpk_bench_wasm.aln.
+;;; bench/alien_os/wasm/bpk_wasm_object.aln -- Audit of the Wasm module under test for bpk_bench_wasm.aln.
 ;;; Pure (--caps none). The section envelope is checked by lib/wasm_bin.aln. This reads the import and export sections,
 ;;; so that a wrong file is refused before an engine starts. The engine validates the function bodies.
 

@@ -216,7 +216,7 @@ cold-boot Wasm fetch).*
 # Run the compiled -O2 wireless benchmark and check Light/Dark SVG freshness
 ./build/alien -O2 --lib-dir lib --file bench/alien_os/aliennet_wireless_bench.aln --bin /tmp/aliennet_wl_bench
 /tmp/aliennet_wl_bench --check
-./build/alien-run --lib-dir lib bench/alien_os/gen_wireless_svgs.aln --check
+./build/alien-run --lib-dir lib bench/alien_os/charts/gen_wireless_svgs.aln --check
 ```
 
 ---

@@ -591,7 +591,7 @@
   (need (and (mapp doc) (has doc "scorecard") (mapp (get doc "scorecard")))
         "manifest missing scorecard object")
   (let ((sc (get doc "scorecard")))
-    (need (equal (json/get-str sc "sqljs_source" "") "bench/db/results_edge_w10.json")
+    (need (equal (json/get-str sc "sqljs_source" "") "bench/db/results/results_edge_w10.json")
           "scorecard sqljs_source mismatch")
     (need (equal (json/get-str sc "sizes_source" "") "bench/db_mobile/results_sizes.json")
           "scorecard sizes_source mismatch")

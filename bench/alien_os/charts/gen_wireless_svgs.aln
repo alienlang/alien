@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/gen_wireless_svgs.aln -- Generate responsive Light/Dark SVGs for AlienOS Wireless v3.
+;;; bench/alien_os/charts/gen_wireless_svgs.aln -- Generate responsive Light/Dark SVGs for AlienOS Wireless v3.
 ;;;
 ;;; Reads bench/alien_os/aliennet_wireless_results.json (and optional C11/Rust baseline JSONs) and
 ;;; emits docs/assets/charts/bench-aliennet-wireless-{light,dark}.svg (386px viewBox, width="390",

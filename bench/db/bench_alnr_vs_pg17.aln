@@ -1051,7 +1051,7 @@
 (def- print-help () -> i64 !io
   (print "Usage: bench_alnr_vs_pg17 [OPTIONS]")
   (print "  --pg-bin DIR       PostgreSQL 17.2 bin directory (default: postgres on PATH)")
-  (print "  --out PATH         Output JSON path (default: bench/db/results_alnr_vs_pg17.json)")
+  (print "  --out PATH         Output JSON path (default: bench/db/results/results_alnr_vs_pg17.json)")
   (print "  --out-json PATH    Alias for --out")
   (print "  --txns N           Transactions per client per trial, 1..100000 (default: 1000)")
   (print "  --repeats N        Repetitions per arm, 1..30 (default: 3)")
@@ -1273,7 +1273,7 @@
                        (report (build-report pg-ver opts work results add-arms))
                        (out-opt (cliopts-out-path opts))
                        (out-path (if (null out-opt)
-                                   (sh/path-join root "bench/db/results_alnr_vs_pg17.json")
+                                   (sh/path-join root "bench/db/results/results_alnr_vs_pg17.json")
                                    out-opt)))
                   (write-file out-path (report-json report))
                   0))))
@@ -1314,7 +1314,7 @@
           ((and (null (cliopts-out-path opts))
                 (or (cliopts-alnr-only opts) (cliopts-custom-clients opts)))
            (progn
-             (print-err "error: --alnr-only and --clients require --out PATH (refusing to overwrite bench/db/results_alnr_vs_pg17.json)")
+             (print-err "error: --alnr-only and --clients require --out PATH (refusing to overwrite bench/db/results/results_alnr_vs_pg17.json)")
              2))
           (t
            (let* ((root (find-repo-root))

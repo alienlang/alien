@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/desktop_dsp_bench.aln -- AlienOS Desktop V2 Audio DSP benchmark and Metric 1/2/3 verification
+;;; bench/alien_os/wasm/desktop_dsp_bench.aln -- AlienOS Desktop V2 Audio DSP benchmark and Metric 1/2/3 verification
 ;;; (docs/designs/os/alien-os-desktop-v2-design.md, Section 4).
 ;;;
 ;;; Usage:
-;;;   build/alien-run --lib-dir lib bench/alien_os/desktop_dsp_bench.aln --wasm <alien_audio_dsp.unshared.wasm>
+;;;   build/alien-run --lib-dir lib bench/alien_os/wasm/desktop_dsp_bench.aln --wasm <alien_audio_dsp.unshared.wasm>
 ;;;     [--out-json <path>] [--self-test] [--require-browser]
 ;;;     [--pin-chromium-sha256 <hex>] [--pin-chromium-version <N[.N[.N[.N]]]>]
 ;;;

@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
-;;; bench/alien_os/sdk.aln -- Pinned before/after harness for the AlienOS SDK reference workload
+;;; bench/alien_os/os_ref/sdk.aln -- Pinned before/after harness for the AlienOS SDK reference workload
 ;;; Stages a baseline tree (`--base-rev REV` via `git show`, default HEAD, or `--base-lib DIR`) and the candidate
-;;; lib tree, builds bench/alien_os/reference.aln (native -O2) and reference_wasm.aln (wasm32-web -O2) for both,
+;;; lib tree, builds bench/alien_os/os_ref/reference.aln (native -O2) and reference_wasm.aln (wasm32-web -O2) for both,
 ;;; runs interleaved pinned rounds that alternate arm order (round 0 is a discarded warmup), requires the exact
 ;;; `N` digest from every sample, and prints per-target medians and speedups. It never writes results.json.
-;;;   ./build/alien-run --lib-dir lib bench/alien_os/sdk.aln --base-rev origin/main --rounds 11 --cpu 24
+;;;   ./build/alien-run --lib-dir lib bench/alien_os/os_ref/sdk.aln --base-rev origin/main --rounds 11 --cpu 24
 
 (import bench :as b)
 (import sh :as sh)
@@ -187,8 +187,8 @@
     (let* ((node (node-bin)) (n (get opts "n")) (rounds (get opts "rounds")) (cpu (get opts "cpu"))
            (base (build-arm (cat work "/base") t opts node)) (cand (build-arm (cat work "/cand") nil opts node)))
       (measure "native -O2" cpu (list (at base 0) (str n)) (list (at cand 0) (str n)) n rounds)
-      (if node (measure "wasm32-web (V8)" cpu (list node "bench/alien_os/reference_wasm.mjs" (at base 1) (str n))
-                        (list node "bench/alien_os/reference_wasm.mjs" (at cand 1) (str n)) n rounds))
+      (if node (measure "wasm32-web (V8)" cpu (list node "bench/alien_os/os_ref/reference_wasm.mjs" (at base 1) (str n))
+                        (list node "bench/alien_os/os_ref/reference_wasm.mjs" (at cand 1) (str n)) n rounds))
       0)))
 
 ;; Parse `--flag value` options into the defaults map.
