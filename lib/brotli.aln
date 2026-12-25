@@ -154,17 +154,16 @@
   (def- br-unpack-cur ((out &u8-vec)) -> !i64-vec
     (br-unpack-cur-loop out (i64-vec-make 24 0) 0))
 
-  ;; Ensure out !u8-vec has usable output capacity >= need (up to max-out) plus its 208-byte trailer.
-  (def- ensure-out-cap ((out !u8-vec) (olen i64) (need i64) (max-out i64)) -> !u8-vec
-    (let ((cap (fx- (u8-vec-len out) 208)))
+  ;; Ensure out !u8-vec has usable output capacity >= |need-s| (up to max-out) + 208B trailer (<0 exact, >0 1.5x >=4M, <=12M LOS).
+  (def- ensure-out-cap ((out !u8-vec) (olen i64) (need-s i64) (max-out i64)) -> !u8-vec
+    (let ((need (if (fx< need-s 0) (fx- 0 need-s) need-s)) (cap (fx- (u8-vec-len out) 208)))
       (cond
         ((fx<= need cap) out)
         ((fx= olen 0) (u8-vec-make (fx+ (imin max-out need) 208) 0))
-        (t
-         (let* ((dbl (fxshl (imax cap 64) 1))
-                (ncap (imin max-out (imax need dbl)))
-                ((dst !u8-vec) (u8-vec-make (fx+ ncap 208) 0)))
-           (u8-vec-copy dst 0 out 0 olen))))))
+        (t (let* ((c0 (imax cap 64))
+                  (nc0 (imax need (if (fx< need-s 0) need (fx+ c0 (if (fx>= cap 4194304) (fxshr cap 1) c0)))))
+                  (nc1 (if (and (fx<= need 12582400) (fx> nc0 12582400)) 12582400 nc0)))
+             (u8-vec-copy (u8-vec-make (fx+ (imin max-out nc1) 208) 0) 0 out 0 olen))))))
 
   ;; Build raw 256-byte LUT string by subtracting bias and masking each ASCII byte at macro expansion.
   (defmacro mk-raw-lut (s bias mask)
@@ -1284,9 +1283,10 @@
                                                                          (compmetahdr-bi hdr) (compmetahdr-bd hdr)
                                                                          r0 r1 r2 r3))
                                                (rem-in (imax 0 (fx- (bh/brbits-slen st-end) (bh/brbits-pos st-end))))
-                                               (cap-hint (imin (imin max-out (fx+ (fx+ olen mlen) 32))
-                                                               (fx+ olen (imax 65536 (fxshl rem-in 8)))))
-                                               ((o0 !u8-vec) (ensure-out-cap out olen cap-hint max-out))
+                                               (want0 (if (and (not is-last) (fx= olen 0) (fx>= mlen 65536) (fx< mlen 4194304))
+                                                        (fx+ mlen (fxshr mlen 1)) (fx+ (fx+ olen mlen) 32)))
+                                               (cap-hint (imin (imin max-out want0) (fx+ olen (imax 65536 (fxshl rem-in 8)))))
+                                               ((o0 !u8-vec) (ensure-out-cap out olen (if is-last (fx- 0 cap-hint) cap-hint) max-out))
                                                ((o1 !u8-vec) (br-pack-exit! o0 cur (bh/brbits-pos st-end)
                                                                             (bh/brbits-bb st-end) (bh/brbits-bc st-end) 0 0))
                                                ((o2 !u8-vec) (run-compressed-meta cfg o1 0))

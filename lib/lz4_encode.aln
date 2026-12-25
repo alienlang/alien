@@ -103,8 +103,11 @@
         (t
          (let* (((b1 !u8-vec) (u8-vec-set buf op (fxshl (b/min-size n 15) 4)))
                 ((b2 !u8-vec) (if (fx< n 15) b1 (write-ext! b1 (fx+ op 1) (fx- n 15))))
-                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s))))
-           (res/Ok (freeze-u8! (u8-vec-copy b3 0 b3 16448 tot) tot)))))))
+                ((b3 !u8-vec) (copy-lits! b2 (fx+ op (fx+ 1 ex)) s anchor (len s)))
+                (tail (fx- (u8-vec-len b3) tot)))
+           (if (or (fx<= tail 4096) (fx>= tot tail))
+             (res/Ok (freeze-u8! (u8-vec-copy b3 0 b3 16448 tot) tot))
+             (res/Ok (bytes-from-tvec b3 16448 tot))))))))
 
   ;; Stores (ip, anchor, op, d) in the fixed 16-byte trailer buf[16384..16400) on exit from leaf scan-fast!.
   (def- exit-enc! ((buf !u8-vec) (ip i64) (anchor i64) (op i64) (d i64)) -> !u8-vec
@@ -340,6 +343,6 @@
         ((fx< n 15) (res/Ok (cat (bytes-byte (fxshl n 4)) s)))
         (t
          (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 8)))
-                        (b/min-size 16777216 (fx+ 32768 (fxshr n 2)))))
+                        (b/min-size 524288 (fx+ 32768 (fxshr n 5)))))
                 ((buf0 !u8-vec) (u8-vec-make (fx+ init 16576) 0)))
            (scan-outer s 1 0 (fx- n 5) (fx- n 12) (fx- n 73) 16448 buf0)))))))

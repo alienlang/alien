@@ -685,7 +685,7 @@
         (scan-enc-fast! s p lit 32 flim olim op buf)
         (exit-snap! buf p lit op 0))))
 
-  ;; Emits trailing literals and freezes buf[16448..16448+out-tot); overflow tails allocate exact out-tot at offset 0 (0 memmove!).
+  ;; Emits trailing literals and freezes buf[16448..16448+out-tot); overflow tails assemble exact out-tot via !strbuf (0 zero-fill!).
   (def- finish-snap! ((s str) (lit i64) (end i64) (op i64) (buf !u8-vec)) -> (r/Result str str)
     (let* ((ln (fx- end lit))
            (out-op (fx- op 16448))
@@ -700,10 +700,13 @@
                 ((h1 !u8-vec) (write-lit-hdr! h0 hl ln)))
            (r/Ok (cat (freeze-u8! h1 htot) s))))
         ((fx> out-tot cur)
-         (let* (((b0 !u8-vec) (u8-vec-make out-tot 0))
-                ((b1 !u8-vec) (if (fx= out-op 0) b0 (u8-vec-copy b0 0 buf 16448 out-op)))
-                ((b2 !u8-vec) (if (fx<= ln 0) b1 (emit-lit-u8! b1 out-op s lit end))))
-           (r/Ok (freeze-u8! b2 out-tot))))
+         (let* (((sb0 !strbuf) (strbuf-new out-tot))
+                ((sb1 !strbuf) (if (fx= out-op 0) sb0 (strbuf-push-str! sb0 (bytes-from-tvec buf 16448 out-op))))
+                ((sb2 !strbuf)
+                 (if (fx<= ln 0) sb1
+                   (let* ((lhl (lit-hdr-len ln)) ((lh !u8-vec) (write-lit-hdr! (u8-vec-make lhl 0) 0 ln)))
+                     (strbuf-push-slice! (strbuf-push-str! sb1 (freeze-u8! lh lhl)) s lit end)))))
+           (r/Ok (strbuf-to-str sb2))))
         (t
          (let* (((b1 !u8-vec) (if (fx<= ln 0) buf (emit-lit-u8! buf op s lit end)))
                 (tail (fx- (u8-vec-len b1) out-tot)))
@@ -771,7 +774,7 @@
                    (scan-enc-outer s nx nx end flim tot b4))))
              (scan-enc-outer s (fx+ p 1) lit end flim op b1)))))))
 
-  ;; Compresses s into one raw Snappy block with zero !strbuf allocations and zero-copy freeze.
+  ;; Compresses s into one raw Snappy block with unified !u8-vec + zero-copy freeze (overflow tail uses exact !strbuf).
   (def compress ((s str)) -> (r/Result str str)
     (let ((n (len s)))
       (cond
@@ -779,8 +782,7 @@
         ((fx= n 0) (r/Ok (bytes-byte 0)))
         (t
          (let* ((init (if (fx<= n 4096) (fx+ 32 (fx+ n (fxshr n 5)))
-                        (let ((est (fx+ 32768 (fx+ (fxshr n 2) (fxshr n 4)))))
-                          (if (fx> est 16777216) 16777216 est))))
+                        (let ((est (fx+ 32768 (fxshr n 1)))) (if (fx> est 1048576) 1048576 est))))
                 (hl (uvar-len n))
                 ((b0 !u8-vec) (write-uvar! (u8-vec-make (fx+ init 16576) 0) 16448 n)))
            (scan-enc-outer s (if (fx>= n 5) 1 0) 0 n (fx- n 64) (fx+ 16448 hl) b0)))))))
