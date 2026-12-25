@@ -94,7 +94,7 @@ Run all four platforms and their cross-platform `mvc-delta-v1` sync test:
 ./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/touch_app.aln --run main
 ./build/alien --strict-types --lib-dir lib --file examples/alienpic/mvc/desktop_app.aln --run main
 ./build/alien --lib-dir lib --file examples/alienpic/mvc/alienos_app.aln --run main
-./build/alien --lib-dir lib --file examples/alienpic/mvc/test_universal_alienpic.aln --run main
+./build/alien --lib-dir lib --lib-dir examples/alienpic --file examples/alienpic/mvc/test_universal_alienpic.aln --run main
 ```
 
 ---

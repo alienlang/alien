@@ -421,8 +421,48 @@
     (verify-db-hardening res)
     0))
 
+;; Runs one AlienPic builder in the stub checkout top, whose photo list is lines; returns its output after a nonzero exit.
+(def- stub-build-err ((root str) (top str) (builder str) (args (list str)) (lines str)) -> str (!fs !exec !try)
+  (progn
+    (write-file (sh/path-join top "examples/alienpic/assets/list_photo_paths.aln")
+      (cat "(def xa-cli-main () -> i64 !io (progn (print \"" lines "\") 0))\n"))
+    (let ((r (sh/exec-cmd (append (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                                        (sh/path-join top builder)) args) "")))
+      (h/chk (not (fx= (at r 0) 0)) (cat builder " passed in a stub checkout"))
+      (cat (at r 1) (at r 2)))))
+
+;; photo_0..n-1 path lines, with photo 1 in place of photo dup (-1 for none).
+(def- photo-lines ((i i64) (n i64) (dup i64) (acc str)) -> str
+  (if (fx>= i n) acc
+    (photo-lines (fx+ i 1) n dup (cat acc (if (fx= i 0) "" "\\n") "mars/photo_" (str (if (fx= i dup) 1 i)) ".jpg"))))
+
+;; The playground and iOS builders reject a photo list with the right count but a duplicate, and accept the correct list.
+(def- verify-photo-list-gates ((root str) (top str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pg "examples/alienpic/playground/build_playground.aln")
+         (ios "examples/alienpic/ios/build_ios_bundle.aln")
+         (pg-args (list "--out-dir" (sh/path-join top "out")))
+         (msg "did not list each photo once, in order"))
+    (sh/mkdir-p (sh/path-join top "lib"))
+    (sh/mkdir-p (sh/path-join top "build"))
+    (sh/mkdir-p (sh/path-join top "examples/alienpic/assets"))
+    (sh/mkdir-p (sh/path-join top "examples/alienpic/playground"))
+    (sh/mkdir-p (sh/path-join top "examples/alienpic/ios"))
+    (h/chk-eq-i (at (sh/exec-cmd (list "ln" "-s" (sh/path-join root "build/alien") (sh/path-join root "build/alien-run")
+                                       (sh/path-join top "build")) "") 0) 0 "link toolchain into stub checkout")
+    (write-file (sh/path-join top "examples/alienpic/alienpic.aln") "")
+    (write-file (sh/path-join top "examples/alienpic/ios/ios_cli_common.aln")
+      (read-file (sh/path-join root "examples/alienpic/ios/ios_cli_common.aln")))
+    (write-file (sh/path-join top pg) (read-file (sh/path-join root pg)))
+    (write-file (sh/path-join top ios) (read-file (sh/path-join root ios)))
+    (h/chk (s/contains (stub-build-err root top pg pg-args (photo-lines 0 24 7 "")) msg) "playground accepted a duplicate photo")
+    (h/chk (not (s/contains (stub-build-err root top pg pg-args (photo-lines 0 24 -1 "")) msg)) "playground rejected a correct photo list")
+    (h/chk (s/contains (stub-build-err root top ios nil (photo-lines 0 240 7 "")) msg) "iOS build accepted a duplicate photo")
+    (h/chk (not (s/contains (stub-build-err root top ios nil (photo-lines 0 240 -1 "")) msg)) "iOS build rejected a correct photo list")
+    (print "[PASS] playground and iOS builders reject a photo list with a duplicate")
+    t))
+
 ;; Entry point: verifies given dist dir or builds AlienPic web bundle into a temp dir when invoked with 0 args.
-(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((args (cdr (sys-argv)))
          (node-bin (h/resolve-node-bin nil))
          (root (h/resolve-root "examples/alienpic/build_web.aln")))
@@ -436,4 +476,5 @@
              (let ((rb (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
                                           (sh/path-join root "examples/alienpic/build_web.aln") "--out-dir" tmp) "")))
                (h/chk-eq-i (at rb 0) 0 (cat "build_web.aln failed: " (at rb 2)))
+               (sh/with-temp-dir "alienpic-lists" (lambda ((top str)) -> bool (verify-photo-list-gates root top)))
                (run-on-dist root node-bin tmp))))))))

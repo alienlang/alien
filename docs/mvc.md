@@ -679,7 +679,7 @@ The emitted file flattens `Post`, `PostChangeset`, `TouchBeforeOutcome`, `FieldE
 ./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/touch_app.aln --out-elf /tmp/ap_touch && /tmp/ap_touch
 ./build/alien --lib-dir lib --strict-types --call main --file examples/alienpic/mvc/desktop_app.aln --out-elf /tmp/ap_desk && /tmp/ap_desk
 ./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/alienos_app.aln --out-elf /tmp/ap_os && /tmp/ap_os
-./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
+./build/alien --lib-dir lib --lib-dir examples/alienpic --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
 ```
 
 ---

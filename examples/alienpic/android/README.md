@@ -23,6 +23,8 @@ UIKit app and the Wasm32 web PWA.
    including `am_codec_leaf_s.o` for `am_codec.c`, `am_layout_leaf_s.o` for `am_layout.c` and
    `am_reconcile_leaf_s.o`. Builds without `ALIEN_TOUCH_AOT_ONLY` also link `am_vm_leaf_s.o`
    (`ext/touch/core/am_vm_leaf_s.aln`) for the `am_vm.c` AMBC verifier. Bundle `/tmp/alienpic-android/alienpic.ambc` and
-   `examples/alienpic/assets/{photos,avatars}/*.jpg` into `assets/`, and compile Java sources under
+   `examples/alienpic/assets/{photos/*,avatars}/*.jpg` flat into `assets/`, and compile Java sources under
    `ext/touch/android/src/main/java`, `ext/touch/android/sdk/java`, and
-   `examples/alienpic/android/src` with `javac --release 8 -Xlint:all -Werror`.
+   `examples/alienpic/android/src` with `javac --release 8 -Xlint:all -Werror`. Copy into an empty `assets/`, stop if the
+   copy fails, and check that no image is missing or empty:
+   `for f in $(seq -f 'photo_%g' 0 239) $(seq -f 'avatar_%g' 0 11); do [ -s "assets/$f.jpg" ] || { echo "missing $f.jpg"; exit 1; }; done`.

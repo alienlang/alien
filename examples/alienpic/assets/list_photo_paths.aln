@@ -1,0 +1,18 @@
+;;; examples/alienpic/assets/list_photo_paths.aln -- Prints the paths of the first N AlienPic photos (default all 240)
+;;; relative to assets/photos/, one per line in photo order, for scripts that cannot import photo_paths.aln.
+;;; Run: build/alien-run --lib-dir lib --lib-dir examples/alienpic examples/alienpic/assets/list_photo_paths.aln [N]
+
+(import str :as s)
+(import assets.photo_paths :as pp)
+
+(def- print-lines ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (car xs)) (print-lines (cdr xs)))))
+
+(def xa-cli-main () -> i64 !io
+  (let* ((args (cdr (sys-argv)))
+         (n (cond ((null args) (pp/photo-count))
+                  ((null (cdr args)) (s/parse-uint (car args)))
+                  (t nil))))
+    (if (or (not (fixnump n)) (fx< n 1) (fx> n (pp/photo-count)))
+      (progn (print-err (cat "usage: list_photo_paths.aln [N], N from 1 to " (str (pp/photo-count)))) 2)
+      (print-lines (pp/photo-paths n)))))

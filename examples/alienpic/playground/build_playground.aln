@@ -221,20 +221,28 @@
 (def- gz-bytes ((path str)) -> i64 !exec
   (len (run-cmd (list "gzip" "-9nc" path))))
 
-;; Copy a list of files from src-dir into dst-dir atomically.
+;; Copy a list of files from src-dir flat into dst-dir atomically. A name may carry a source folder.
 (def- copy-files ((src-dir str) (dst-dir str) (names (list str)) (minify-js bool)) -> bool (!fs-ro !fs !try)
   (if (null names)
     t
     (let* ((nm (car names))
            (src (read-file (cat src-dir "/" nm)))
            (raw (if minify-js (wb/minify-glue-js src) src))
-           (dst (cat dst-dir "/" nm)))
+           (dst (cat dst-dir "/" (sh/basename nm))))
       (need (sh/write-atomic dst raw 420) (cat "write failed: " dst))
       (copy-files src-dir dst-dir (cdr names) minify-js))))
 
-;; Build photo_0.jpg .. photo_n.jpg filename list.
-(def- photo-names ((i i64) (acc (list str))) -> (list str)
-  (if (< i 0) acc (photo-names (- i 1) (cons (cat "photo_" (str i) ".jpg") acc))))
+;; True when xs names photo_i.jpg .. photo_<n-1>.jpg in order, so no photo is missing or listed twice.
+(def- photo-list-ok ((xs (list str)) (i i64) (n i64)) -> bool
+  (if (null xs) (fx= i n)
+    (and (equal (sh/basename (car xs)) (cat "photo_" (str i) ".jpg")) (photo-list-ok (cdr xs) (fx+ i 1) n))))
+
+;; Source paths of the first n photos under assets/photos/, printed by the shared map from photo number to file.
+(def- photo-files ((alien-run str) (root str) (n i64)) -> (list str) !exec
+  (let ((xs (s/split-lines (s/trim (run-cmd (list alien-run "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/examples/alienpic")
+                                                  (cat root "/examples/alienpic/assets/list_photo_paths.aln") (str n)))))))
+    (need (photo-list-ok xs 0 n) "list_photo_paths.aln did not list each photo once, in order")
+    xs))
 
 ;; Stage one binary pack into out-packs with a content-hashed filename and return its manifest JSON entry.
 (def- stage-pack ((src-dir str) (dst-dir str) (key str) (base-name str) (ext str) (kind str))
@@ -360,7 +368,7 @@
                            "alien-ml-icon.svg" "alien-ml-icon-dark.svg"
                            "alien-touch-icon.svg" "alien-touch-icon-dark.svg"
                            "alien-os-icon.svg" "alien-os-icon-dark.svg"))
-         (photos (photo-names 23 nil)))
+         (photos (photo-files alien-run root 24)))
     (need (and (sh/mkdir-p out-dir) (sh/mkdir-p out-assets) (sh/mkdir-p out-brand) (sh/mkdir-p out-packs))
       "mkdir out-dir failed")
     ;; 0. Generate packs via pure-Alien trainer if requested or missing

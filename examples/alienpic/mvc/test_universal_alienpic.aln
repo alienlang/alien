@@ -16,6 +16,7 @@
 (import mvc.os :as mvcos)
 (import alienpic_schema :as aps)
 (import alienpic_store :as apdb)
+(import assets.photo_paths :as pp)
 
 (def- chk ((msg str) (ok bool)) -> bool !io
   (if ok t (progn (print-err (cat "[FAIL] universal_alienpic_e2e: " msg)) nil)))
@@ -56,6 +57,14 @@
              ((res/Err e) (res/Err (core/repo-err-msg e)))
              ((res/Ok _) (res/Ok (cons (car r) (car adv)))))))
         (_ (res/Ok (cons sess (car adv))))))))
+
+;; True when the schema gives asset indexes i..23 the paths of the shared photo map, and each names a committed file
+;; (run from the repository root).
+(def- photo-files-ok ((i i64)) -> bool (!fs-ro !try)
+  (or (fx>= i 24)
+      (let ((p (aps/ap-photo-asset-path i)))
+        (and (equal p (cat "examples/alienpic/assets/photos/" (pp/photo-path i))) (fx> (len (read-file p)) 0)
+             (photo-files-ok (fx+ i 1))))))
 
 (def main () -> i64 (!fs !fs-ro !io !try)
   ;; 1. Web server commits like + comment on shared AlienDB, checking auth, idempotency & Changeset.
@@ -191,6 +200,7 @@
                    (and (mvcos/osstepout-ok st-out) (not (null (mvcos/osmvc-session-canvas (mvcos/osstepout-session st-out)))))))))
             (all-ok
               (and
+                (chk "photo asset paths match the shared photo map and name committed files" (photo-files-ok 0))
                 (chk "unauthorized write rejected" (match unauth ((res/Err _) t) (_ nil)))
                 (chk "idempotency replay returns cached receipt" (match lk-rep ((res/Ok tup) (apdb/apmutout-replayed (at tup 1))) (_ nil)))
                 (chk "idempotency body-hash mismatch conflicts" (match lk-conf ((res/Err _) t) (_ nil)))

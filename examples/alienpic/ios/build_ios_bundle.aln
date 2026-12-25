@@ -5,6 +5,7 @@
 ;;; Pure Alien replacement for the deprecated build_ios_bundle.sh wrapper.
 
 (import sh :as sh)
+(import str :as s)
 (import ios_cli_common :as ic)
 
 (struct Opts
@@ -52,10 +53,10 @@
 (def- icon-contents-json () -> str
   "{\"images\":[{\"filename\":\"icon-1024.png\",\"idiom\":\"universal\",\"platform\":\"ios\",\"size\":\"1024x1024\"}],\"info\":{\"author\":\"xcode\",\"version\":1}}")
 
-(def- stage-imageset ((assets-src str) (xc-dir str) (prefix str) (i i64)) -> i64 (!io !fs !exec !fs-ro)
-  (let* ((fname (cat prefix "_" (str i) ".jpg"))
-         (img-set (sh/path-join xc-dir (cat prefix "_" (str i) ".imageset")))
-         (src (sh/path-join assets-src fname))
+;; Stage one <name>.jpg as xc-dir/<name>.imageset. The asset name does not depend on the source folder.
+(def- stage-imageset ((src str) (xc-dir str)) -> i64 (!io !fs !exec !fs-ro)
+  (let* ((fname (sh/basename src))
+         (img-set (sh/path-join xc-dir (cat (sub fname 0 (fx- (len fname) 4)) ".imageset")))
          (dst (sh/path-join img-set fname)))
     (if (not (sh/file-p src))
       (progn (print-err (cat "[FAIL] missing asset: " src)) 1)
@@ -68,9 +69,30 @@
 (def- stage-imageset-range ((assets-src str) (xc-dir str) (prefix str) (lo i64) (hi i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (fx> lo hi)
     0
-    (let ((rc (stage-imageset assets-src xc-dir prefix lo)))
+    (let ((rc (stage-imageset (sh/path-join assets-src (cat prefix "_" (str lo) ".jpg")) xc-dir)))
       (if (not (fx= rc 0)) rc
         (stage-imageset-range assets-src xc-dir prefix (fx+ lo 1) hi)))))
+
+(def- stage-photo-list ((photos-dir str) (xc-dir str) (rels (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (if (null rels)
+    0
+    (let ((rc (stage-imageset (sh/path-join photos-dir (car rels)) xc-dir)))
+      (if (not (fx= rc 0)) rc (stage-photo-list photos-dir xc-dir (cdr rels))))))
+
+;; True when xs names photo_i.jpg .. photo_<n-1>.jpg in order, so no photo is missing or listed twice.
+(def- photo-list-ok ((xs (list str)) (i i64) (n i64)) -> bool
+  (if (null xs) (fx= i n)
+    (and (equal (sh/basename (car xs)) (cat "photo_" (str i) ".jpg")) (photo-list-ok (cdr xs) (fx+ i 1) n))))
+
+;; Source paths of photo_0..239, printed by the shared map from photo number to file, or nil after a [FAIL] line.
+(def- photo-files ((root str) (assets-src str)) -> (list str) (!io !exec)
+  (let* ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib")
+                               "--lib-dir" (sh/path-join root "examples/alienpic")
+                               (sh/path-join assets-src "list_photo_paths.aln")) ""))
+         (rels (s/split-lines (s/trim (at r 1)))))
+    (if (and (fx= (at r 0) 0) (photo-list-ok rels 0 240))
+      rels
+      (progn (print-err (cat "[FAIL] list_photo_paths.aln did not list each photo once, in order: " (at r 2))) nil))))
 
 (def- stage-appicon ((root str) (icon-set str)) -> i64 (!io !exec !fs !fs-ro)
   (let* ((gen-src (sh/path-join root "examples/alienpic/gen_icons.aln"))
@@ -94,7 +116,8 @@
          (icon-set (sh/path-join xc-dir "AppIcon.appiconset"))
          (assets-src (sh/path-join root "examples/alienpic/assets"))
          (app-src (let ((e (sh/getenv "ALIENPIC_SRC")))
-                    (if (stringp e) (str e) (sh/path-join root "examples/alienpic/alienpic.aln")))))
+                    (if (stringp e) (str e) (sh/path-join root "examples/alienpic/alienpic.aln"))))
+         (photos (if (or (opts-err opts) (opts-help opts) (not (sh/file-p app-src))) nil (photo-files root assets-src))))
     (cond
       ((opts-err opts)
        (print-err "Usage: build_ios_bundle.aln [--direct-arm64]")
@@ -105,6 +128,7 @@
       ((not (sh/file-p app-src))
        (print-err (cat "AlienPic source not found: " app-src))
        1)
+      ((null photos) 1)
       (t
        (progn
          (sh/mkdir-p out-dir)
@@ -164,7 +188,7 @@
                    (print "==> Packaging AlienPic photo_0..239.jpg, avatar_0..11.jpg & 1024x1024 AppIcon")
                    (sh/mkdir-p icon-set)
                    (write-file (sh/path-join xc-dir "Contents.json") (root-contents-json))
-                   (let ((rc3 (stage-imageset-range (sh/path-join assets-src "photos") xc-dir "photo" 0 239)))
+                   (let ((rc3 (stage-photo-list (sh/path-join assets-src "photos") xc-dir photos)))
                      (if (not (fx= rc3 0)) rc3
                        (let ((rc4 (stage-imageset-range (sh/path-join assets-src "avatars") xc-dir "avatar" 0 11)))
                          (if (not (fx= rc4 0)) rc4

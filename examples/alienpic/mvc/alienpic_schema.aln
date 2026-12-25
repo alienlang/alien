@@ -64,9 +64,14 @@
     (at (vec "@zorp" "@xen" "@nova" "@lux" "@krix" "@vix" "@luma" "@kira" "@dex" "@syla" "@talo" "@mira")
         (fxmod (if (fx< c 0) 0 c) 12)))
 
-  ;; Read-only paths into committed examples/alienpic/assets/{photos,avatars}/ media.
+  ;; Read-only paths into committed examples/alienpic/assets/{photos,avatars}/ media. Photos lie in a folder named after
+  ;; their world. assets/photo_paths.aln is the shared map, but proof gates compile this file without that directory.
   (def ap-photo-asset-path ((idx i64)) -> str
-    (cat "examples/alienpic/assets/photos/photo_" (str (fxmod (if (fx< idx 0) 0 idx) 24)) ".jpg"))
+    (let* ((i (fxmod (if (fx< idx 0) 0 idx) 24))
+           (w (ap-world-name i))
+           (dir (strbuf-push-byte! (strbuf-new 16) (fx+ (byte w 0) 32))))
+      (cat "examples/alienpic/assets/photos/" (strbuf-to-str (strbuf-push-str! dir (sub w 1 (len w))))
+           "/photo_" (str i) ".jpg")))
 
   (def ap-avatar-asset-path ((creator-id i64)) -> str
     (cat "examples/alienpic/assets/avatars/avatar_" (str (fxmod (if (fx< creator-id 0) 0 creator-id) 12)) ".jpg"))
