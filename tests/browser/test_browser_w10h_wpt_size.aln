@@ -1,0 +1,270 @@
+;;; Shrink-to-fit, aspect-ratio, list marker and reversed counter layout, checked on box geometry and text runs.
+(import browser.limits :as lim)
+(import browser.legacy_parse :as lh)
+(import browser.css_core :as css)
+(import browser.web_style :as ws)
+(import browser.web_v12 :as w12)
+(import browser.web_v13 :as w13)
+(import browser.web_v14 :as w14)
+(import browser.web_grid_table :as wgt)
+(import browser.web_engine_core :as we)
+
+;; Joined `x,y wxh` of every filled box, or the joined text of every text run.
+(def- dump ((bs (vec we/WebBox)) (i i64) (text? bool) (acc str)) -> str
+  (if (fx>= i (len bs)) acc
+    (let* ((b (at bs i)) (n (lambda ((v i64)) -> str (lim/lim-i64->str v)))
+           (item (cond (text? (if (fx= (we/webbox-kind b) 1) (cat (we/webbox-text b) ";") ""))
+                       ((fx= (we/webbox-kind b) 0)
+                        (cat (n (we/webbox-x b)) "," (n (we/webbox-y b)) " " (n (we/webbox-w b)) "x" (n (we/webbox-h b)) ";"))
+                       (t ""))))
+      (dump bs (fx+ i 1) text? (cat acc item)))))
+
+;; Lay out `body` with zero default margins in an 800x600 viewport and dump its boxes.
+(def- lay ((body str) (text? bool)) -> str
+  (dump (we/webpage-boxes
+          (we/web-render-page-nojs "https://w10h.local/" (cat "<!DOCTYPE html><style>*{margin:0;padding:0}.g{background:green}</style>" body)
+            "" (map) (map) "" 800 600 nil nil nil nil nil nil nil (lim/browser-default-limits) nil (map) nil 0 nil 0))
+    0 text? ""))
+
+;; Compare one dump and print the actual value on failure.
+(def- check ((name str) (got str) (want str)) -> i64 !io
+  (if (equal got want) 0 (progn (print (cat "[FAIL] " name ": " got "\n")) 1)))
+
+;; Floats around definite-width children are as wide as the widest child, not as their text.
+(def- shrink-fit () -> i64 !io
+  (fx+ (check "float of a definite child" (lay "<div class=g style='float:left'><div style='width:300px'><p style='width:200px'>filler</p>\n<p>filler text</p></div></div>" nil) "0,0 300x48;")
+    (fx+ (check "abspos of a flex child" (lay "<div class=g style='position:absolute'><div style='width:300px;display:flex'><p style='width:200px'>filler filler filler filler</p></div></div>" nil) "0,0 300x48;")
+      (fx+ (check "inline-flex" (lay "<div class=g style='display:inline-flex;height:min-content'><div><div style='width:100px;height:100px'></div></div></div>" nil) "0,0 100x100;")
+        (fx+ (check "inline-flex gaps" (lay "<div class=g style='display:inline-flex;gap:20px'><div style='width:40px;height:9px'></div><div style='width:40px'></div></div>" nil) "0,0 100x9;")
+          (fx+ (check "flex keeps the container width" (lay "<div class=g style='display:inline-flex;display:flex;height:9px'></div>" nil) "0,0 800x9;")
+               (check "empty fit-content" (lay "<div class=g style='width:max-content;min-width:100px;height:9px'></div>" nil) "0,0 100x9;")))))))
+
+;; Stretched and percentage heights are definite when they feed an aspect ratio.
+(def- ratios () -> i64 !io
+  (fx+ (check "inline-flex ratio" (lay "<div class=g style='display:inline-flex;height:100px'><div style='aspect-ratio:1/1'></div></div>" nil) "0,0 100x100;")
+    (fx+ (check "stretched flex ratio" (lay "<div style='display:flex;width:0;height:100px'><div class=g style='aspect-ratio:1'></div></div>" nil) "0,0 100x100;")
+      (fx+ (check "percent flex ratio" (lay "<div style='display:flex;width:0;height:100px'><div class=g style='aspect-ratio:1;height:100%'></div></div>" nil) "0,0 100x100;")
+        (fx+ (check "ratio below min-content" (lay "<div style='display:flex;width:0;height:100px'><div class=g style='aspect-ratio:1/2'><div style='width:100px'></div></div></div>" nil) "0,0 100x100;")
+             (check "grid row ratio" (lay "<div class=g style='display:inline-grid;grid-template-rows:100px'><div style='aspect-ratio:2/1;height:50%'></div></div>" nil) "0,0 100x100;"))))))
+
+;; Inside markers are part of the first line and use the counter style of the list.
+(def- markers () -> i64 !io
+  (fx+ (check "decimal inside" (lay "<ol style='list-style:decimal inside'><li>a<li>b</ol>" t) "1. a;2. b;")
+    (fx+ (check "roman inside" (lay "<ol style='list-style:inside upper-roman'><li>a<li>b</ol>" t) "I. a;II. b;")
+         (check "outside after inside" (lay "<ol style='list-style:decimal inside;list-style:decimal outside'><li>a</ol>" t) "1.;a;"))))
+
+;; Counter values of `n` elements printed by `::before`.
+(def- counters ((css str) (body str)) -> str (lay (cat "<style>" css "</style>" body) t))
+
+;; `reversed()` starts at the negated sum of its scope plus the last nonzero step; `counter-set` ends the scan.
+(def- reversed () -> i64 !io
+  (let ((b "p::before{content:counter(c)}"))
+    (fx+ (check "computed start" (counters (cat b "div{counter-reset:reversed(c)}p{counter-increment:c -2}") "<div><p></p><p></p><p></p></div>") "6;4;2;")
+      (fx+ (check "explicit start" (counters (cat b "div{counter-reset:reversed(c) 7}p{counter-increment:c -1}") "<div><p></p><p></p></div>") "6;5;")
+        (fx+ (check "zero steps" (counters (cat b "div{counter-reset:reversed(c)}") "<div><p></p></div>") "0;")
+          (fx+ (check "counter-set" (counters (cat b "div{counter-reset:reversed(c)}p{counter-increment:c -2}") "<div><p></p><p></p><p style='counter-increment:none;counter-set:c 5'></p><p></p></div>") "9;7;5;3;")
+            (fx+ (check "forward scope" (counters (cat b "div{counter-reset:c 3}p{counter-increment:c}") "<div><p></p><p></p></div>") "4;5;")
+              (fx+ (check "ol reversed" (counters "ol{list-style:none}li::before{content:counter(list-item)}" "<ol reversed><li></li><li value=9></li><li></li></ol>") "10;9;8;")
+                (fx+ (check "ol start" (counters "ol{list-style:none}li::before{content:counter(list-item)}" "<ol start=4><li></li><li></li></ol>") "4;5;")
+                     (check "none" (counters (cat b "div{counter-reset:none}p{counter-increment:none}") "<div><p></p></div>") "0;"))))))))))
+
+;; One geometry or text check: `(name body want)`.
+(struct Case (name str) (body str) (want str))
+(def- run-cases ((cs (list Case)) (text? bool) (bad i64)) -> i64 !io
+  (if (null cs) bad
+    (let ((c (car cs))) (run-cases (cdr cs) text? (fx+ bad (check (case-name c) (lay (case-body c) text?) (case-want c)))))))
+
+;; `inline-flex` and `inline-grid` shrink only to widths that are known before layout, and never inside a slot sized by a parent.
+(def- inline-boxes () -> i64 !io
+  (run-cases
+    (list
+      (make-case "inline-flex text stays on one line" "<div class=g style='display:inline-flex'><div>The quick brown fox jumps over the lazy dog</div></div>" "0,0 800x24;")
+      (make-case "inline-flex then block" "<div class=g style='display:inline-flex;display:block;height:9px'><div style='width:40px'></div></div>" "0,0 800x9;")
+      (make-case "inline-grid then block" "<div class=g style='display:inline-grid;display:block;height:9px'></div>" "0,0 800x9;")
+      (make-case "inline-flex then grid" "<div class=g style='display:inline-flex;display:grid;height:9px'></div>" "0,0 800x9;")
+      (make-case "flexed inline-flex" "<div style='display:flex;width:300px'><div class=g style='display:inline-flex;flex:1;height:9px'></div></div>" "0,0 300x9;")
+      (make-case "stretched inline-flex grid item" "<div style='display:grid;width:300px;grid-template-columns:300px'><div class=g style='display:inline-flex;height:9px'><div style='width:40px'></div></div></div>" "0,0 300x9;")
+      (make-case "stretched inline-grid grid item" "<div style='display:grid;width:300px;grid-template-columns:300px'><div class=g style='display:inline-grid;height:9px'><div style='width:40px'></div></div></div>" "0,0 300x9;")
+      (make-case "inline-grid fixed column" "<div class=g style='display:inline-grid;grid-template-columns:100px'><div style='height:9px'></div></div>" "0,0 100x9;")
+      (make-case "inline-grid fixed columns and gap" "<div class=g style='display:inline-grid;grid-template-columns:100px 50px;gap:10px'><div>abc</div></div>" "0,0 160x24;")
+      (make-case "inline-grid implicit column" "<div class=g style='display:inline-grid;grid-template-columns:100px'><div style='grid-column:2'>hello there</div></div>" "0,0 800x24;")
+      (make-case "inline-grid flexible columns" "<div class=g style='display:inline-grid;grid-template-columns:1fr 100px;height:9px'></div>" "0,0 800x9;")
+      (make-case "inline-flex anonymous text item" "<div class=g style='display:inline-flex;gap:10px'><div style='width:50px'></div>abc</div>" "0,0 800x24;")
+      (make-case "inline-block items with widths" "<div class=g style='display:inline-flex;gap:10px'><div style='display:inline-block;width:50px;height:9px'></div><div style='width:40px'></div></div>" "0,0 100x9;")
+      (make-case "inline icons and a bar" (cat "<div class=g style='display:inline-flex;gap:2px'>" (repeat-str "<span style='display:inline-block;width:32px;height:32px'></span>" 3 (strbuf-new 256)) "<div style='width:2px;height:2px'></div></div>") "0,0 104x32;")
+      (make-case "inline-flex ignores fixed grid columns" "<div class=g style='display:inline-flex;grid-template-columns:200px;height:10px'><div style='width:50px'></div></div>" "0,0 50x10;")
+      (make-case "inline-flex ignores flexible grid columns" "<div class=g style='display:inline-flex;grid-template-columns:1fr;height:10px'><div style='width:50px'></div></div>" "0,0 50x10;")
+      (make-case "inline-flex widget item" "<div class=g style='display:inline-flex'><div style='width:20px'></div><input></div>" "0,0 800x22;")
+      (make-case "33 items" (cat "<div class=g style='display:inline-flex;gap:1px;height:9px'>" (repeat-str "<div style='width:10px'></div>" 33 (strbuf-new 1024)) "</div>") "0,0 362x9;")
+      (make-case "64 items" (cat "<div class=g style='display:inline-flex;gap:1px;height:9px'>" (repeat-str "<div style='width:10px'></div>" 64 (strbuf-new 2048)) "</div>") "0,0 703x9;"))
+    nil 0))
+
+;; Only in-flow blocks with `px` widths replace the text measure, and replaced content never collapses to 0 px.
+(def- page-boxes () -> i64 !io
+  (run-cases
+    (list
+      (make-case "flex sidebar" "<div style='display:flex;width:600px'><div class=g><div style='width:100%'>Side bar</div></div><div class=g style='flex:1'>x</div></div>" "0,0 94x24;94,0 506x24;")
+      (make-case "flex basis in a float" "<div class=g style='float:left'><div style='flex:1'>hello there</div></div>" "0,0 120x24;")
+      (make-case "floated tabs" "<div style='display:flex'><div class=g><div style='float:left;width:120px'>One</div><div style='float:left;width:120px'>Two</div></div></div>" "0,0 76x48;")
+      (make-case "inline-block tabs" "<div class=g style='float:left'><div style='display:inline-block;width:120px'>One</div><div style='display:inline-block;width:120px'>Two</div></div>" "0,0 76x48;")
+      (make-case "table row of inline text" "<div class=g style='display:table'><div style='display:table-row'><span>Label of the row</span></div></div>" "0,0 140x24;")
+      (make-case "table row of a span with a width" "<div class=g style='display:table'><div style='display:table-row'><span style='width:10px'>Label of the row</span></div></div>" "0,0 140x24;")
+      (make-case "table row of a span with a wide width" "<div class=g style='display:table'><div style='display:table-row'><span style='width:500px'>Label of the row</span></div></div>" "0,0 140x24;")
+      (make-case "table row adds its children" "<div class=g style='display:table'><div style='display:table-row'><div style='width:60px;height:9px'></div><div style='width:40px'></div></div></div>" "0,0 100x9;")
+      (make-case "fit-content form" "<form class=g style='width:fit-content'><input></form>" "0,0 800x22;")
+      (make-case "max-content textarea" "<div class=g style='width:max-content'><textarea></textarea></div>" "0,0 800x70;")
+      (make-case "fit-content progress" "<div class=g style='width:fit-content'><progress></progress></div>" "0,0 800x14;")
+      (make-case "fit-content inline-block" "<div class=g style='width:fit-content'><div style='display:inline-block;width:50px;height:20px'></div></div>" "0,0 800x20;")
+      (make-case "fit-content without children" "<div class=g style='width:fit-content;height:9px'></div>" "0,0 0x9;"))
+    nil 0))
+
+;; Only a valid ratio keeps the automatic minimum width, and `align-self: stretch` feeds a ratio like `align-items`.
+(def- ratio-rules () -> i64 !io
+  (let ((f (lambda ((ar str)) -> str (cat "<div style='display:flex;width:50px'><div class=g style='height:20px;flex-basis:200px;aspect-ratio:" ar "'></div></div>"))))
+    (run-cases
+      (list
+        (make-case "ratio auto" (f "auto") "0,0 50x20;") (make-case "ratio bogus" (f "bogus") "0,0 50x20;") (make-case "ratio 1/0" (f "1/0") "0,0 50x20;")
+        (make-case "align-self stretch" "<div class=g style='display:inline-flex;height:100px'><div style='align-self:stretch;aspect-ratio:1'></div></div>" "0,0 100x100;")
+        (make-case "align-self stretch over center" "<div class=g style='display:inline-flex;align-items:center;height:100px'><div style='align-self:stretch;aspect-ratio:1'></div></div>" "0,0 100x100;")
+        (make-case "align-self center" "<div style='display:flex;width:0;height:100px'><div class=g style='align-self:center;aspect-ratio:1;height:20px'></div></div>" "0,40 20x20;"))
+      nil 0)))
+
+;; Markers number items with the `list-item` counter, so `start`, `reversed`, `value` and counter properties all apply.
+(def- list-numbers () -> i64 !io
+  (let ((l (lambda ((attrs str) (items str)) -> str (cat "<ol style='list-style:decimal inside' " attrs ">" items "</ol>"))))
+    (fx+ (check "blank marker" (w13/v13-inside-marker "   " 1 "") "")
+      (run-cases
+        (list
+          (make-case "square inside" "<ul style='list-style:square inside'><li>a</ul>" (cat (css/css-unesc-ident "\\25aa") " a;")) (make-case "disc inside" "<ul style='list-style:disc inside'><li>a</ul>" (cat (css/css-unesc-ident "\\2022") " a;"))
+          (make-case "none inside" "<ul style='list-style:none inside'><li>a</ul>" "a;")
+          (make-case "reversed" (l "reversed" "<li>a<li>b") "2. a;1. b;") (make-case "start and value" (l "start=4" "<li>a<li value=8>b<li>c") "4. a;8. b;9. c;")
+          (make-case "outside start" "<ol start=4><li>a<li>b</ol>" "4.;a;5.;b;") (make-case "hidden item" (l "" "<li style='display:none'>z<li>a<li>b") "1. a;2. b;")
+          (make-case "ul ignores start and reversed" "<ul start=5 reversed style='list-style:decimal inside'><li>a<li>b</ul>" "1. a;2. b;")
+          (make-case "author reset" "<style>ol{counter-reset:list-item 5}</style><ol style='list-style:decimal inside'><li>a<li>b</ol>" "6. a;7. b;")
+          (make-case "inline counter outside a list item" (l "" "<li>a<div style='counter-increment:list-item 1'></div><li>b") "1. a;3. b;")
+          (make-case "minimum start" (l "start=-2147483648" "<li>a<li>b") "-2147483648. a;-2147483647. b;") (make-case "maximum start" (l "start=2147483647" "<li>a") "2147483647. a;")
+          (make-case "maximum reversed start" (l "start=2147483647 reversed" "<li>a<li>b") "2147483647. a;2147483646. b;")
+          (make-case "display with several keywords" "<ol start=5 style='list-style:decimal inside'><li>a<li style='display:block;display:block list-item'>b<li>c</ol>" "5. a;6. b;7. c;")
+          (make-case "extreme values" (l "" "<li value=-2147483648>a<li value=2147483647>b") "-2147483648. a;2147483647. b;")
+          (make-case "value sets after an author increment" (l "" "<li value=8 style='counter-increment:list-item 3'>a<li>b") "8. a;9. b;"))
+        t 0))))
+
+;; Items are numbered the same with and without an unrelated counter elsewhere in the page: only `display: list-item` boxes count.
+(def- run-both ((cs (list Case)) (bad i64)) -> i64 !io
+  (if (null cs) bad
+    (let* ((c (car cs)) (l (cat "<style>.b{display:block}</style><ol style='list-style:decimal inside'>" (case-body c) "</ol>")))
+      (run-both (cdr cs) (fx+ bad (fx+ (check (case-name c) (lay l t) (case-want c)) (check (cat (case-name c) " with a counter") (lay (cat l "<div style='counter-reset:foo'></div>") t) (case-want c))))))))
+(def- list-items () -> i64 !io
+  (run-both
+    (list
+      (make-case "block item" "<li>a<li style='display:block'>b<li>c" "1. a;b;2. c;") (make-case "block item from a rule" "<li>a<li class=b>b<li>c" "1. a;b;2. c;")
+      (make-case "flex item" "<li>a<li style='display:flex'>b<li>c" "1. a;b;2. c;") (make-case "contents item" "<li>a<li style='display:contents'>b<li>c" "1. a;b;2. c;")
+      (make-case "invalid display keeps the earlier one" "<li>a<li style='display:block;display:bogus'>b<li>c" "1. a;b;2. c;") (make-case "important display" "<li>a<li style='display: block !important;display:list-item'>b<li>c" "1. a;b;2. c;")
+      (make-case "hidden attribute" "<li hidden>a<li>b<li>c" "1. b;2. c;") (make-case "nested list" "<li>a<ol style='list-style:decimal inside'><li>x<li>y</ol><li>c" "1. a;1. x;2. y;2. c;")
+      (make-case "block flow item" "<li>a<li style='display:block flow'>b<li>c" "1. a;b;2. c;")
+      (make-case "display from an inline property" "<li>a<li style='--x:block;display:var(--x)'>b<li>c" "1. a;b;2. c;") (make-case "display from a :root property" "<style>:root{--x:block}</style><li>a<li style='display:var(--x)'>b<li>c" "1. a;b;2. c;")
+      (make-case "display rule with an inherited property" "<style>.v{display:var(--x)}</style><div style='--x:block'><li>a<li class=v>b<li>c</div>" "1. a;b;2. c;") (make-case "property set to list-item" "<li>a<li style='--x:list-item;display:block;display:var(--x)'>b<li>c" "1. a;2. b;3. c;")
+      (make-case "display fallback" "<li>a<li style='display:var(--none,block)'>b<li>c" "1. a;b;2. c;") (make-case "display hidden by a property" "<style>li{--x:none}</style><li>a<li style='display:var(--x)'>b<li>c" "1. a;2. c;")
+      (make-case "property through display: contents" "<div style='display:contents;--x:block'><li>a<li style='display:var(--x)'>b<li>c</div>" "1. a;b;2. c;") (make-case "invalid property" "<li>a<li style='--x:bogus;display:var(--x)'>b</li><li>c" "1. a;b;2. c;")
+      (make-case "missing property" "<li>a<li style='display:var(--x)'>b</li><li>c" "1. a;b;2. c;") (make-case "display from a rule after 100 custom property rules" (cat "<style>" (repeat-str ".n{--n:0}" 100 (strbuf-new 1024)) ".v{--x:block;display:var(--x)}</style><li>a<li class=v>b<li>c") "1. a;b;2. c;")
+      (make-case "display: inherit" "<li>a<li style='display:inherit'>b<li>c" "1. a;b;2. c;")
+      (make-case "display: initial" "<li>a<li style='display:initial'>b</li><li>c" "1. a;b;2. c;") (make-case "display: revert" "<li>a<li style='display:block;display:revert'>b<li>c" "1. a;2. b;3. c;")
+      (make-case "list-item paragraphs" "<p style='display:list-item'>a</p><p style='display:list-item'>b</p>" "1. a;2. b;"))
+    0))
+
+;; `!important` custom properties win as in layout, and rules that declare only custom properties never displace the others.
+(def- cascade-rules () -> i64 !io
+  (let* ((l (lambda ((css str) (attrs str) (items str)) -> str (cat "<style>" css "</style><ol style='list-style:decimal inside' " attrs ">" items "</ol><div style='counter-reset:foo'></div>")))
+         (fill (lambda ((p str) (n i64) (css str)) -> str (cat (repeat-str (cat ".n{" p ":0}") n (strbuf-new 8192)) css)))
+         (blk (lambda ((p str) (n i64)) -> str (l (fill p n ".b{display:block}.unused{display:var(--x)}") "start=5" "<li>a<li class=b>b<li>c")))
+         (set8 (lambda ((p str) (n i64)) -> str (l (fill p n ".s{counter-set:list-item 8}.unused{display:var(--x)}") "" "<li>a<li class=s>b<li>c"))))
+    (run-cases
+      (list
+        (make-case "important inline property" (l "" "start=5" "<li>a<li style='--x:list-item!important;--x:block;display:var(--x)'>b<li>c") "5. a;6. b;7. c;")
+        (make-case "important rule property over inline" (l ".y{--a:list-item!important}.x{display:var(--a)}" "start=1" "<li>a<li class='x y' style='--a:none'>b<li>c") "1. a;2. b;3. c;")
+        (make-case "important rule property over a later rule" (l "li.y{--a:block}.y{--a:list-item!important}.x{display:var(--a)}.x{--a:none}" "start=5" "<li>a<li class='x y'>b<li>c") "5. a;6. b;7. c;")
+        (make-case "important inline property over an important rule" (l ".y{--a:none!important}.x{display:var(--a)}" "start=5" "<li>a<li class='x y' style='--a:list-item!important'>b<li>c") "5. a;6. b;7. c;")
+        (make-case "inherited important property" (l ".x{display:var(--a)}" "start=5" "<div style='--a:list-item!important;--a:block'><li>a<li class=x>b<li>c</div>") "5. a;6. b;7. c;")
+        (make-case "inherited important rule property" (l ".p{--a:list-item!important}.x{display:var(--a)}" "start=5" "<div class=p style='--a:none'><li>a<li class=x>b<li>c</div>") "5. a;6. b;7. c;")
+        (make-case "important display and counter of a pseudo-element" "<style>p::before{counter-set:c 5!important;counter-set:c 7;display:inline!important;display:none;content:counter(c)}</style><p></p>" "5;")
+        (make-case "important var() display in a rule" (l ".x{display:var(--a)!important;display:list-item}" "start=5" "<li>a<li class=x style='--a:block'>b<li>c") "5. a;b;6. c;")
+        (make-case "block rule after 255 property rules" (blk "--n" 255) "5. a;b;6. c;") (make-case "block rule after 256 property rules" (blk "--n" 256) "5. a;b;6. c;")
+        (make-case "counter-set rule after 255 property rules" (set8 "--n" 255) "1. a;8. b;9. c;") (make-case "counter-set rule after 256 property rules" (set8 "--n" 256) "1. a;8. b;9. c;")
+        (make-case "block rule after 63 --counter rules" (blk "--counter" 63) "5. a;b;6. c;") (make-case "counter-set rule after 63 --counter rules" (set8 "--counter" 63) "1. a;8. b;9. c;")
+        (make-case "block rule after 64 --counter rules" (blk "--counter" 64) "5. a;b;6. c;") (make-case "counter-set rule after 64 --counter rules" (set8 "--counter" 64) "1. a;8. b;9. c;")
+        (make-case "block rule after 256 --counter rules" (blk "--counter" 256) "5. a;b;6. c;") (make-case "counter-set rule after 256 --counter rules" (set8 "--counter" 256) "1. a;8. b;9. c;")
+        (make-case "block rule after 64 --my-counter-color rules" (blk "--my-counter-color" 64) "5. a;b;6. c;") (make-case "counter-set rule after 64 --my-counter-color rules" (set8 "--my-counter-color" 64) "1. a;8. b;9. c;")
+        (make-case "block rule after 64 --display rules" (blk "--display" 64) "5. a;b;6. c;") (make-case "counter-set rule after 64 --display rules" (set8 "--display" 64) "1. a;8. b;9. c;")
+        (make-case "block rule after 64 --quotes rules" (blk "--quotes" 64) "5. a;b;6. c;") (make-case "counter-set rule after 64 --quotes rules" (set8 "--quotes" 64) "1. a;8. b;9. c;")
+        (make-case "block rule after 64 --content rules" (blk "--content" 64) "5. a;b;6. c;") (make-case "counter-set rule after 64 --content rules" (set8 "--content" 64) "1. a;8. b;9. c;")
+        (make-case "property rule after 64 display rules" (l (cat (repeat-str ".n{display:block}" 64 (strbuf-new 2048)) ".v{--x:block}") "start=5" "<li>a<li class=v style='display:var(--x)'>b<li>c") "5. a;b;6. c;")
+        (make-case "property rules keep their order" (l ".v{--x:block}.b{display:var(--x)}.v{--x:list-item}" "start=5" "<li>a<li class='v b'>b<li>c") "5. a;6. b;7. c;"))
+      t 0)))
+
+;; `reversed()` belongs to `counter-reset` alone, `counter-set` applies last, and every reversed op sums its own start.
+(def- counter-rules () -> i64 !io
+  (let ((b "p::before{content:counter(c)}"))
+    (run-cases
+      (list
+        (make-case "stylesheet counter-set" (cat "<style>" b "p{counter-set:c 5}</style><p></p>") "5;")
+        (make-case "set after increment" (cat "<style>" b "p{counter-set:c 6;counter-increment:c 2}</style><p></p>") "6;")
+        (make-case "value keeps other increments" "<style>li::before{content:counter(c)}</style><ol style='list-style:none'><li value=8 style='counter-increment:c 3'></ol>" "3;")
+        (make-case "reversed in counter-set" (cat "<style>" b "</style><p style='counter-set:reversed(c) 5'></p>") "0;")
+        (make-case "invalid inline value keeps the rule" (cat "<style>p{counter-set:c 5}" b "</style><p style='counter-set:reversed(c) 7'></p>") "5;")
+        (make-case "invalid value keeps the earlier declaration" (cat "<style>p{counter-set:c 5;counter-set:reversed(c) 7}" b "</style><p></p>") "5;")
+        (make-case "invalid important value" (cat "<style>p{counter-set:c 5;counter-set:c 1.5!important}" b "</style><p></p>") "5;")
+        (make-case "invalid reset and increment" (cat "<style>div{counter-reset:c 2;counter-reset:c 1.5}p{counter-increment:c 3;counter-increment:none 4}" b "</style><div><p></p></div>") "5;")
+        (make-case "invalid value of a pseudo-element" "<style>p::before{counter-set:c 5;counter-set:reversed(c) 7;content:counter(c)}</style><p></p>" "5;")
+        (make-case "none overrides" (cat "<style>p{counter-set:c 5;counter-set:none}" b "</style><p></p>") "0;")
+        (make-case "revert overrides" (cat "<style>p{counter-set:c 5;counter-set:revert}" b "</style><p></p>") "0;")
+        (make-case "var() is valid until computed-value time" (cat "<style>p{counter-set:c 5;counter-set:var(--x)}" b "</style><p></p>") "0;")
+        (make-case "nested scopes close with their parent" "<style>p::before{content:counter(c) '/' counters(c,'.')}</style><div style='counter-reset:c 3'><p style='counter-reset:c 7'></p><p style='counter-increment:c'></p><div><p style='counter-reset:c'></p><p style='counter-increment:c 4'></p></div><p></p></div><p></p>" "7/3.7;8/3.8;0/3.8.0;4/3.8.4;8/3.8;3/3;")
+        (make-case "upper case reversed" (cat "<style>" b "div{counter-reset:REVERSED(c)}p{counter-increment:c -1}</style><div><p></p><p></p></div>") "2;1;")
+        (make-case "unclosed reversed" (cat "<style>" b "p{counter-increment:c 1}</style><div style='counter-reset:reversed(c'><p></p></div>") "1;")
+        (make-case "large increment" (cat "<style>" b "div{counter-reset:reversed(c)}p{counter-increment:c -200000000}</style><div><p></p></div>") "200000000;")
+        (make-case "element and pseudo starts" (cat "<style>" b "p{counter-increment:c -1}div{counter-reset:reversed(c)}div::before{content:'';counter-reset:reversed(d)}i::before{content:counter(d);counter-increment:d -1}</style><div><p></p><p></p><i></i></div>") "2;1;1;")
+        (make-case "nine reversed counters" "<style>b::before{content:counter(a) '.' counter(i);counter-increment:a -1 b -1 c -1 d -1 e -1 f -1 g -1 h -1 i -1}div{counter-reset:reversed(a) reversed(b) reversed(c) reversed(d) reversed(e) reversed(f) reversed(g) reversed(h) reversed(i)}s{counter-increment:a -1}</style><div><s></s><b></b></div>" "1.1;"))
+      t 0)))
+
+;; Public helpers of the layout modules stay importable and keep their results.
+(def- exported-api () -> i64 !io
+  (let* ((st (ws/root-style nil)) (nd (lh/make-legacynode "details" (map "width" "50px" "height" "20px") "" nil 1)) (n (lambda ((v i64)) -> str (cat (lim/lim-i64->str v) ";"))) (b (lambda ((v bool)) -> str (if v "t;" "f;")))
+         (lc (w12/make-lcstate 2 nil "" -1 0 0 0 0 5)) (cr (w12/v12-clip-rect-range nil 1 2 nil)) (wh (wgt/img-req-wh st (lh/legacynode-attrs nd) 800)))
+    (fx+ (check "v13-collect-pseudo-from-rules" (cat (n (len (w13/v13-collect-pseudo-from-rules nil "" "before"))) (n (len (w13/v13-collect-pseudo-from-rules (css/csssheet-rules (css/css-parse-stylesheet-forgiving "p::before{content:'x'}" 800 nil (lim/browser-default-limits))) "p::before{content:'x'}" "before")))) "0;1;")
+    (fx+
+      (check "web_v12 exports"
+        (cat (w12/details-summary-text nd t) ";" (b (null (w12/v12-blk-tr-rect st 0 0 1 1 800 600))) (n (car cr)) (n (cdr cr)) (w12/v12-lc-ellipsis st) ";"
+             (n (w12/lcstate-maxy (w12/v12-lc-set-cm lc t 9))) (n (w12/v12-tab-adv 10 8 80)) (n (w12/v12-tbl-cellpad nd))) (cat "v Details;t;1;2;" (css/css-unesc-ident "\\2026") ";9;54;-1;"))
+      (fx+ (check "web_grid_table exports"
+             (cat (n (wgt/flex-col-yoff st 0 10 5)) (n (wgt/flex-fit-count (list 40 40 40) 100 10 0 0)) (n (wgt/grid-span-srh (vec 84) -1 (i64-vec-make 2 0) 0 1 0 0 nil)) (n (car wh)) (n (cdr wh))
+                  (b (wgt/off-canvas-st? st 2 -20 10 800)) (n (wgt/oof-margin-w st 10)) (lh/legacynode-tag (wgt/override-node-raw (map) nd "k")) ";" (b (wgt/special-block? "hr" 0 st))) "0;2;84;50;20;t;10;details;t;")
+        (check "web_style, web_v14 and css_core exports"
+          (cat (b (null (ws/find-child (list nd) "details"))) (n (ws/opaque 256)) (n (w14/v14-parse-text-overflow "Ellipsis")) (n (w14/v14-parse-word-break "break-all")) (n (len (css/css-rules-vkey nil "a" (strbuf-new 8))))) "f;511;1;1;2;"))))))
+
+;; Repeat `s` `n` times.
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (repeat-str s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Wide counter trees finish in linear time and constant stack: the first of 2,000 reversed items is numbered 2,000.
+(def- wide () -> i64 !io
+  (let ((r (counters "ol{list-style:none}li::before{content:counter(list-item)}" (cat "<ol reversed>" (repeat-str "<li></li>" 2000 (strbuf-new 18000)) "</ol>"))))
+    (if (string-eq-at r 0 "2000;1999;") 0 (progn (print (cat "[FAIL] wide: " (sub r 0 (if (fx< (len r) 40) (len r) 40)) "\n")) 1))))
+
+;; Elements `i` to `n` that each set 16 counters no other element names, to their own index.
+(def- distinct ((i i64) (n i64) (j i64) (sb !strbuf)) -> str
+  (cond ((fx>= i n) (strbuf-to-str sb))
+        ((fx>= j 16) (distinct (fx+ i 1) n 0 (strbuf-push-str! sb "'></p>")))
+        (t (let ((k (lim/lim-i64->str (fx+ (fx* i 16) j)))) (distinct i n (fx+ j 1) (strbuf-push-str! sb (cat (if (fx= j 0) "<p style='counter-set:c" " c") k " " k)))))))
+
+;; Counter lookups do not scan other counters: 16,384 distinct names take tens of milliseconds, where a scan needs over a second.
+(def- distinct-counters () -> i64 !io
+  (let* ((body (cat (distinct 0 1024 0 (strbuf-new 400000)) "<i></i>")) (t0 (sys-time-ns))
+         (bad (check "distinct counters" (counters "i::before{content:counter(c0) '.' counter(c8191) '.' counter(c16383)}" body) "0.8191.16383;")) (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (if (fx< ms 500) bad (progn (print (cat "[FAIL] distinct counters took " (lim/lim-i64->str ms) " ms\n")) (fx+ bad 1)))))
+
+;; Number of failed checks.
+(def main () -> i64 !io
+  (fx+ (fx+ (shrink-fit) (fx+ (ratios) (fx+ (markers) (fx+ (reversed) (wide)))))
+    (fx+ (inline-boxes) (fx+ (page-boxes) (fx+ (ratio-rules) (fx+ (list-numbers) (fx+ (list-items) (fx+ (cascade-rules) (fx+ (counter-rules) (fx+ (distinct-counters) (exported-api)))))))))))
+
+;; Wasm's default entry reports execution success, so trap on any failed assertion.
+(if (fx= (main) 0) 0 (error "browser w10h layout regression"))
