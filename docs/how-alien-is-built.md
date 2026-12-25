@@ -5,7 +5,8 @@ with independent cross-model adversarial reviews, automated recurring audits, di
 performance ratchets, and machine-checked Lean 4 verification. This page gives a high-level overview of how
 the repository is developed, reviewed, benchmarked, and maintained at high daily commit velocity without
 sacrificing correctness or honesty. The full normative engineering contract enforced on every agent commit
-lives in [`AGENTS.md`](../AGENTS.md) (plus domain playbooks under [`docs/agents/`](agents/README.md)).
+lives in [`AGENTS.md`](../AGENTS.md), the [role briefs](../AGENTS.md#role-playbooks) and the
+[domain playbooks](agents/README.md).
 
 ---
 
@@ -69,8 +70,9 @@ lives in [`AGENTS.md`](../AGENTS.md) (plus domain playbooks under [`docs/agents/
   `Co-authored-by:` and [`docs/CHANGELOG.md`](CHANGELOG.md) credit), pass a fresh unanimous 3-model
   `APPROVE (0C/0H/0M)` re-audit plus local verification and CI, and merge rather than bouncing easy fixes
   back; changes are still requested from authors for major redesigns, oversized PRs that need splitting, or
-  author design intent. Resolves clear-cut bugs and questions, discloses AI-agent authorship on public
-  replies, and escalates large feature proposals to Yariv before accepting core or stdlib bloat.
+  author design intent. Agents resolve clear-cut bugs and questions and escalate large feature proposals
+  to Yariv before accepting core or stdlib bloat. On GitHub, the `alienlang-bot[bot]` identity discloses
+  automated replies without a separate disclaimer.
   Internal agent-authored changes merge directly to `main`, without opening GitHub PRs, after passing
   required adversarial review and verification gates.
 

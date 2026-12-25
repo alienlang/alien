@@ -95,7 +95,13 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 ## Process, Style & Agent Playbooks
 
 - **[How Alien Is Built](how-alien-is-built.md)**: AI-native multi-agent engineering workflow, verification gates, and recurring automations.
-- **[Agent Role Playbooks (`docs/agents/`)](agents/README.md)**: Focused playbooks split out from [`AGENTS.md`](../AGENTS.md) for [Performance](agents/perf.md), [Optimizer & TV](agents/tv-for-optimizers.md), [Compiler](agents/compiler.md), [Verification](agents/verification.md), [Review & PR Triage](agents/review.md), [ML & GPU](agents/ml-gpu.md), [Mobile & Wasm32](agents/mobile-embedded.md), [OS & Systems](agents/os-systems.md), [Docs & Visuals](agents/docs.md), and [Operations](agents/ops.md).
+- **[Repository Rules](../AGENTS.md)**: Start with the universal rules, then read the briefs for your work:
+  - [Performance and benchmarks](agent-roles/perf.md)
+  - [Compiler, runtime and backends](agent-roles/compiler.md)
+  - [Review and verification gates](agent-roles/reviewer.md)
+  - [Migration to Pure Alien](agent-roles/burndown.md)
+  - [Documentation, CI and contributors](agent-roles/docs-ci.md)
+- **[Domain Playbooks (`docs/agents/`)](agents/README.md)**: Detailed procedures for [Performance](agents/perf.md), [Optimizer & TV](agents/tv-for-optimizers.md), [Compiler](agents/compiler.md), [Verification](agents/verification.md), [Review & PR Triage](agents/review.md), [ML & GPU](agents/ml-gpu.md), [Mobile & Wasm32](agents/mobile-embedded.md), [OS & Systems](agents/os-systems.md), [Docs & Visuals](agents/docs.md), and [Operations](agents/ops.md).
 - **[Agent Skills Playbook (`skills/alien/SKILL.md`)](../skills/alien/SKILL.md)**: Open-standard playbook for external AI coding agents writing `.aln` code.
 - **[Writing Style Guide](writing-style-guide.md)**: Canonical doc layout (`docs/` root vs `docs/designs/<domain>/`), lowercase kebab-case naming, one-data-point-per-bullet rule, timelessness, visual chart rules, and anti-bloat policy.
 - **[Design Review Guide](design-review.md)**: 3-way cross-family adversarial design review protocol.

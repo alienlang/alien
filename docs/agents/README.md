@@ -1,8 +1,10 @@
 # Alien Agent Role Playbooks
 
-Universal repository invariants live in [`AGENTS.md`](../../AGENTS.md). Before starting domain work, read the role playbook(s) matching your task so you pick up the latest compiler capabilities, verification conventions, benchmarks, and gates automatically.
+Start with the universal rules in [`AGENTS.md`](../../AGENTS.md) and the [role briefs](../../AGENTS.md#role-playbooks) under `docs/agent-roles/`.
 
 ## Playbook Directory
+
+Read the matching domain playbooks for compiler capabilities, verification conventions, benchmarks and gates.
 
 - **[Performance, Benchmarks & Optimization (`perf.md`)](perf.md):** `#1` benchmark mandate, `--opt-notes --json` first-step triage, `;; @opt-hot` + `--fail-on-opt-fallback`, overlapping-lap vector tails & alias-guarded cell promotion, Proof-Safe PGO (`--pgo-profile`, `--pgo-emit-marks`, `make test-pgo`), high-throughput pure primitives, [`docs/tradeoff-framework.md`](../tradeoff-framework.md), Perf-Guard ratchets, and fair benchmarking methodology.
 - **[Translation Validation for Optimizing Agents (`tv-for-optimizers.md`)](tv-for-optimizers.md):** Actionable optimizer verification playbook pairing `--opt-notes`, `--verify-ir`, `--verify-compile`, standalone `--check-alloc` / `--check-alloc-pair` and `--check-reshape` / `--check-reshape-pair` validators, and the `make test-tv-x86` real-ELF & x86-64 silicon parity gate (with failure triage and extension standards).

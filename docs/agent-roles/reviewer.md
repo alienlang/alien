@@ -1,0 +1,27 @@
+# Review and Verification Gates
+
+Apply [root rules](../../AGENTS.md) and the [full review protocol](../agents/review.md). Review the actual diff, tests and resulting tree, not an author's summary. Self-review never counts.
+
+## Choose the Gate
+
+- Require independent, read-only adversarial review by all three frontier families (Gemini, Claude Opus and OpenAI) for `src/`, `ext/`, security, ACR, crypto, proofs, hooks, CI, Makefile, gate tooling, external PRs and wave consolidations. Use the [panel roster](../agents/review.md) and its approved substitutes only for outages or rate limits. Require unanimous `0C/0H/0M`: no unresolved critical, high or medium findings. Smaller changes, including hotfixes, need at least one independent cross-family approval.
+- Review the full combined tree before merging, including cross-branch interactions, not just conflicts. Reject avoidable violations of standing rules as HIGH or MEDIUM. Give concrete triggers, expected results and regression tests.
+- **Design first:** follow [design review](../design-review.md) for new subsystems and redesigns. Land `docs/designs/<domain>/<kebab>.md` on main before implementation. Require three-way agreement on architecture, semantics, safety, proofs, contracts and claims or a recorded escalation decision. Name integration invariants and tests. Only eligible non-core design details may move to the implementation plan. Review code separately.
+
+## Try to Disprove the Change
+
+- Check Big-O before constant factors. Replace nested scans or repeated copies (`O(n^2) -> O(n)`), needless sorting (`O(n log n) -> O(n)`), ordered scans (`O(n) -> O(log n)`) and repeated lookups or shifts (`O(n) -> O(1)` with indexing, hashing or queues). Accept worse complexity only with a documented tiny bound and measured benefit.
+- Enforce [Pure Alien and reuse](burndown.md). Check for existing verified checked codecs, emitters, SwissTable SIMD and f32 math before accepting new parsers or scalar loops. Reject special cases, missing target parity and unpriced [performance costs](perf.md).
+- Probe ABI alignment, clobbers, encodings, feature gates, GC roots, barriers, aliasing, overflow, bounds, leaks, capability isolation and differential results. Verify each proof against production and a falsifying witness. Reject weaker guarantees, shadow models and false passes.
+- **Five-round empirical short-circuit:** after round five of review, design or deliberation, settle testable disputes with a repro, differential test, benchmark, disassembly or hardware run. Record evidence, drop refuted findings and simplify speculative harnesses. Fix every valid finding, add regressions and rerun affected tests, fixed point, Lean and hooks before commit. Escalate unresolved policy or safety decisions. Never waive core approval.
+
+## Verification Checklist
+
+Preflight via `command -v` or absolute paths. `sys-exec` searches only `/usr/bin`, `/bin` and `/usr/local/bin`. Probe `$HOME/.local/bin` by absolute path only if directory and file are user-owned and not other-writable. Optional tools include GNU as/ld/objdump, `qemu-aarch64`, Python, Node, GCC, Rust/Cargo, Go and Erlang for encoder, target, renderer, socket and benchmark checks.
+
+- Iterate with `make test-lib-fast test-mvc-fast test-ml-cpu test-db`, `make test-web WEB_TEST_ARGS=--fast` and `build/alien-test --skip-bootstrap`. Before major compiler, runtime or crypto changes run `PKG_TEST_FAST=0 make test-lib`, `make test-mvc`, `make test-web WEB_TEST_ARGS=--full` and `make verify VERIFY_JOBS=16`.
+- `make check` covers tests, examples, mobile DB, selected proofs, translation validation (including Linux x86-64) and Stage-0 smoke. `UPDATE_BENCH_DOCS=0` does not prevent rendering. Run `make verify` for full proof coverage. Without make use `build/alien-runner all` or `./tools/xa_run_tests.aln all` plus `build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln`.
+- Run `build/alien-test --only 0`, `make check-test-hygiene`, `make check-perf-guard-quick` (full `make check-perf-guard` for hot paths), and `--check` on `bench/touch/render_iteration_gif.aln`, `tools/scripts/sync-doc-links.aln` and `tools/scripts/update-bench-docs.aln`.
+- Install hooks via `make install-hooks`. Run `make check-pre-push`. [check_pre_push.aln](../../tools/scripts/check_pre_push.aln) checks `--staged` and the outgoing range (`--require-ff`, `--require-3-llm` for PRs and consolidations). Record actual model names and verdict in `Reviewed-By:`. No bypass without maintainer approval.
+- Land reviewed own work directly, no PR. Fix simple external PR findings in place, preserve credit and require fresh unanimous review, local verification and green CI before merge. [Contributor procedure](docs-ci.md).
+- Certify maturity only on the final landed commit: 100% wins or proven ceilings, fresh measures and synced assets, three-family approval, and full build, proof, test and hygiene gates. Follow [all four gates](../agents/review.md).
