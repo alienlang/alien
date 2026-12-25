@@ -717,50 +717,153 @@
     (let ((nul (bytes-find-byte-in s (fx+ base off) (fx+ base sz) 0)))
       (if (fx< nul 0) "" (sub s (fx+ base off) nul)))))
 
-(def- xav-s3-find-symtab ((s str) (shoff i64) (shnum i64) (i i64)) -> list
-  (if (fx>= i shnum) nil
-    (let* ((sh (fx+ shoff (fx* i 64))) (st (xav-s3-u32 s (fx+ sh 4))))
-      (if (fx= st 2)
-        (let* ((so (xav-s3-u64 s (fx+ sh 24))) (ss (xav-s3-u64 s (fx+ sh 32)))
-               (lk (xav-s3-u32 s (fx+ sh 40)))
-               (lsh (if (and (fx> lk 0) (fx< lk shnum)) (fx+ shoff (fx* lk 64)) -1)))
-          (if (or (fx< lsh 0) (> (+ so ss) (len s))) nil
-            (let ((sto (xav-s3-u64 s (fx+ lsh 24))) (sts (xav-s3-u64 s (fx+ lsh 32))))
-              (if (> (+ sto sts) (len s)) nil (list so ss sto sts)))))
-        (xav-s3-find-symtab s shoff shnum (fx+ i 1))))))
+;; True when symbol name `s[i..n)` is printable ASCII without quotes or backslashes (safe for S-exp serialization).
+(def- xav-s3-sym-safe-p ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t
+    (let ((c (at s i)))
+      (if (and (fx>= c 33) (fx<= c 126) (not (fx= c 34)) (not (fx= c 92)))
+        (xav-s3-sym-safe-p s (fx+ i 1) n) nil))))
 
-(def- xav-s3-in-nonexec-seg-p (va sz (segs list)) -> bool
+;; Scan all section headers `0..shnum-1`: require exactly one valid SHT_SYMTAB (type 2), forbid SHT_DYNSYM (type 11),
+;; enforce `.strtab[0] == 0`, and check `1 <= sh_info <= nsyms`. Returns `(values err st-inf)`.
+(def- xav-s3-find-symtab ((s str) (shoff i64) (shnum i64) (i i64) (found list)) -> (values str list)
+  (if (fx>= i shnum)
+    (if (null found)
+      (values "freestanding ELF missing .symtab/.strtab for symbol binding" nil)
+      (values "" found))
+    (let* ((sh (fx+ shoff (fx* i 64))) (st (xav-s3-u32 s (fx+ sh 4))))
+      (cond
+        ((fx= st 11) (values "freestanding ELF forbids SHT_DYNSYM section" nil))
+        ((fx= st 2)
+         (if (not (null found))
+           (values "freestanding ELF contains duplicate SHT_SYMTAB section" nil)
+           (let* ((so (xav-s3-u64 s (fx+ sh 24))) (ss (xav-s3-u64 s (fx+ sh 32)))
+                  (lk (xav-s3-u32 s (fx+ sh 40))) (sinfo (xav-s3-u32 s (fx+ sh 44)))
+                  (ent (xav-s3-u64 s (fx+ sh 56)))
+                  (lsh (if (and (fx> lk 0) (fx< lk shnum)) (fx+ shoff (fx* lk 64)) -1)))
+             (cond
+               ((or (fx< lsh 0) (not (= ent 24)) (< ss 24) (not (= (mod ss 24) 0)) (> (+ so ss) (len s))
+                    (not (fx= (xav-s3-u32 s (fx+ lsh 4)) 3)))
+                (values "freestanding ELF missing .symtab/.strtab for symbol binding" nil))
+               ((or (< sinfo 1) (> sinfo (/ ss 24)))
+                (values "ELF .symtab sh_info local/global boundary out of range" nil))
+               (t (let ((sto (xav-s3-u64 s (fx+ lsh 24))) (sts (xav-s3-u64 s (fx+ lsh 32))))
+                    (cond
+                      ((or (< sts 1) (> (+ sto sts) (len s)))
+                       (values "freestanding ELF missing .symtab/.strtab for symbol binding" nil))
+                      ((not (fx= (at s sto) 0))
+                       (values "ELF .strtab must begin with NUL byte" nil))
+                      (t (xav-s3-find-symtab s shoff shnum (fx+ i 1) (list so ss sto sts sinfo))))))))))
+        (t (xav-s3-find-symtab s shoff shnum (fx+ i 1) found))))))
+
+;; True when `[va, va + sz)` lies strictly inside a file-backed read-only `PF_R` (`p_flags == 4`) PT_LOAD segment.
+(def- xav-s3-in-ro-seg-p (va sz (segs list)) -> bool
   (cond
     ((null segs) nil)
-    ((let* ((sg (car segs)) (pf (nth 0 sg)) (sva (nth 2 sg)) (smsz (nth 5 sg)))
-       (and (fx= (fxand pf 1) 0) (>= va sva) (<= (+ va sz) (+ sva smsz)))) t)
-    (t (xav-s3-in-nonexec-seg-p va sz (cdr segs)))))
+    ((let* ((sg (car segs)) (pf (nth 0 sg)) (sva (nth 2 sg)) (sfsz (nth 4 sg)))
+       (and (fx= pf 4) (>= va sva) (<= (+ va sz) (+ sva sfsz)))) t)
+    (t (xav-s3-in-ro-seg-p va sz (cdr segs)))))
 
-(def- xav-s3-parse-syms ((s str) (so i64) (ss i64) (sto i64) (sts i64) (shoff i64) (shnum i64)
-                         (segs list) t-va (i i64) (fn-m map) (obj-m map) (dm list))
+(def- xav-s3-parse-syms ((s str) (so i64) (ss i64) (sto i64) (sts i64) (sinfo-b i64) (shoff i64) (shnum i64)
+                         (segs list) t-va t-fsz (i i64) (fn-m map) (obj-m map) (dm list))
   -> (values str map map list)
   (if (fx>= i ss)
     (values "" fn-m obj-m (reverse dm))
     (let* ((p (fx+ so i))
-           (noff (xav-s3-u32 s p)) (info (at s (fx+ p 4))) (stype (fxand info 15))
+           (noff (xav-s3-u32 s p)) (info (at s (fx+ p 4))) (other (at s (fx+ p 5)))
+           (sbind (fxshr info 4)) (stype (fxand info 15))
            (shndx (xav-s3-u16 s (fx+ p 6))) (val (xav-s3-u64 s (fx+ p 8))) (sz (xav-s3-u64 s (fx+ p 16)))
            (nm (xav-s3-cstr s sto sts noff)))
       (cond
-        ((and (fx= stype 2) (fx= shndx 1) (fx> (len nm) 0))
-         (xav-s3-parse-syms s so ss sto sts shoff shnum segs t-va (fx+ i 24)
-           (put fn-m nm (cons (- val t-va) sz)) obj-m dm))
-        ((and (fx= stype 1) (fx> (len nm) 0))
+        ((fx= i 0)
+         (if (and (fx= noff 0) (fx= info 0) (fx= other 0) (fx= shndx 0) (= val 0) (= sz 0))
+           (xav-s3-parse-syms s so ss sto sts sinfo-b shoff shnum segs t-va t-fsz 24 fn-m obj-m dm)
+           (values "ELF .symtab index 0 is not all-zero STN_UNDEF" fn-m obj-m dm)))
+        ((and (fx< i sinfo-b) (not (fx= sbind 0)))
+         (values (cat "ELF .symtab non-local symbol below sh_info boundary (index " (str (/ i 24)) ")") fn-m obj-m dm))
+        ((and (fx>= i sinfo-b) (fx= sbind 0))
+         (values (cat "ELF .symtab STB_LOCAL symbol at or above sh_info boundary (index " (str (/ i 24)) ")") fn-m obj-m dm))
+        ((not (fx= other 0))
+         (values (cat "ELF .symtab symbol has non-zero st_other (" (str other) ")") fn-m obj-m dm))
+        ((fx= stype 3)
+         (let* ((sh (if (and (fx>= shndx 1) (fx< shndx shnum)) (fx+ shoff (fx* shndx 64)) -1))
+                (sh-va (if (fx>= sh 0) (xav-s3-u64 s (fx+ sh 16)) -1)))
+           (if (and (fx= sbind 0) (fx= noff 0) (= sz 0) (fx>= sh 0) (= val sh-va))
+             (xav-s3-parse-syms s so ss sto sts sinfo-b shoff shnum segs t-va t-fsz (fx+ i 24) fn-m obj-m dm)
+             (values "ELF .symtab contains invalid STT_SECTION symbol" fn-m obj-m dm))))
+        ((fx= stype 2)
+         (cond
+           ((not (or (fx= sbind 0) (fx= sbind 1)))
+            (values (cat "ELF STT_FUNC symbol " nm " has unsupported binding " (str sbind)) fn-m obj-m dm))
+           ((or (fx= (len nm) 0) (not (xav-s3-sym-safe-p nm 0 (len nm))))
+            (values "ELF STT_FUNC symbol has empty or unsafe name" fn-m obj-m dm))
+           ((not (fx= shndx 1))
+            (values (cat "ELF STT_FUNC symbol " nm " is not in .text section") fn-m obj-m dm))
+           ((or (<= sz 0) (< val t-va) (> (+ val sz) (+ t-va t-fsz)))
+            (values (cat "ELF STT_FUNC symbol " nm " falls outside RX .text bounds") fn-m obj-m dm))
+           ((has fn-m nm)
+            (values (cat "ELF .symtab contains duplicate STT_FUNC symbol " nm) fn-m obj-m dm))
+           (t (xav-s3-parse-syms s so ss sto sts sinfo-b shoff shnum segs t-va t-fsz (fx+ i 24)
+                (put fn-m nm (cons (- val t-va) sz)) obj-m dm))))
+        ((fx= stype 1)
          (let* ((sh (if (and (fx> shndx 1) (fx< shndx shnum)) (fx+ shoff (fx* shndx 64)) -1))
                 (sh-va (if (fx>= sh 0) (xav-s3-u64 s (fx+ sh 16)) 0))
                 (sh-sz (if (fx>= sh 0) (xav-s3-u64 s (fx+ sh 32)) 0)))
            (cond
+             ((not (or (fx= sbind 0) (fx= sbind 1)))
+              (values (cat "ELF STT_OBJECT symbol " nm " has unsupported binding " (str sbind)) fn-m obj-m dm))
+             ((or (fx= (len nm) 0) (not (xav-s3-sym-safe-p nm 0 (len nm))))
+              (values "ELF STT_OBJECT symbol has empty or unsafe name" fn-m obj-m dm))
+             ((has obj-m nm)
+              (values (cat "ELF .symtab contains duplicate STT_OBJECT symbol " nm) fn-m obj-m dm))
              ((or (fx< sh 0) (<= sz 0) (< val sh-va) (> (+ val sz) (+ sh-va sh-sz)))
               (values (cat "ELF STT_OBJECT symbol " nm " out of section bounds") fn-m obj-m dm))
-             ((not (xav-s3-in-nonexec-seg-p val sz segs))
-              (values (cat "ELF STT_OBJECT symbol " nm " falls outside non-executable PT_LOAD segment") fn-m obj-m dm))
-             (t (xav-s3-parse-syms s so ss sto sts shoff shnum segs t-va (fx+ i 24)
+             ((not (xav-s3-in-ro-seg-p val sz segs))
+              (values (cat "ELF STT_OBJECT symbol " nm " falls outside read-only file-backed PF_R PT_LOAD segment") fn-m obj-m dm))
+             (t (xav-s3-parse-syms s so ss sto sts sinfo-b shoff shnum segs t-va t-fsz (fx+ i 24)
                   fn-m (put obj-m nm (cons val sz)) (cons (cons nm (- val t-va)) dm))))))
-        (t (xav-s3-parse-syms s so ss sto sts shoff shnum segs t-va (fx+ i 24) fn-m obj-m dm))))))
+        (t (values (cat "ELF .symtab contains unsupported symbol type " (str stype)) fn-m obj-m dm))))))
+
+;; Index of the first non-`(lbl ...)` instruction in AArch64 block `[s, e)` (or `-1` if only zero-byte labels).
+(def- xav-s3-a64-blk-code ((imap vec) (s i64) (e i64)) -> i64
+  (cond
+    ((fx>= s e) -1)
+    ((let ((ins (at imap s))) (and (pairp ins) (eq (car ins) 'lbl)))
+     (xav-s3-a64-blk-code imap (fx+ s 1) e))
+    (t s)))
+
+;; Reject any instruction after `(bl <trap>)` in a visited AArch64 block `[s, e)` except a single trailing `(brk 0)`.
+(def- xav-s3-a64-post-trap-err ((imap vec) (i i64) (e i64) (after-trap bool) (fname str)) -> str
+  (if (fx>= i e) ""
+    (let* ((ins (at imap i))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        (after-trap
+         (if (and (equal ins '(brk 0)) (fx= (fx+ i 1) e))
+           ""
+           (cat fname "@" (str i) ": unreachable AArch64 instruction after noreturn trap call"
+                " (no dataflow check verifies its bytes)")))
+        ((and (eq op 'bl) (pairp (cdr ins)) (xav-a64-trap-lbl-p (nth 1 ins)))
+         (xav-s3-a64-post-trap-err imap (fx+ i 1) e t fname))
+        (t (xav-s3-a64-post-trap-err imap (fx+ i 1) e nil fname))))))
+
+;; Verify every AArch64 block `[0, nb)` was visited by `xav-a64-wl-loop` (`vis` = exact `in-map`), skipping zero-byte
+;; `(lbl ...)` pseudo-ops in unvisited blocks, and no visited block emits non-`(brk 0)` instructions after `(bl <trap>)`.
+(def xav-s3-a64-vis-dead-err ((b i64) (nb i64) (bmap vec) (imap vec) (vis (map i64 vec)) (fname str)) -> str
+  (if (fx>= b nb) ""
+    (let* ((rng (at bmap b)) (s (car rng)) (e (cdr rng)))
+      (cond
+        ((not (has vis b))
+         (let ((ci (xav-s3-a64-blk-code imap s e)))
+           (if (fx>= ci 0)
+             (cat fname "@" (str ci) ": unreachable AArch64 instruction in freestanding ELF binding"
+                  " (no dataflow check verifies its bytes)")
+             (xav-s3-a64-vis-dead-err (fx+ b 1) nb bmap imap vis fname))))
+        (t
+         (let ((pe (xav-s3-a64-post-trap-err imap s e nil fname)))
+           (if (equal pe "")
+             (xav-s3-a64-vis-dead-err (fx+ b 1) nb bmap imap vis fname)
+             pe)))))))
 
 (def- xav-s3-strip-xfn-insts ((insts list) (acc list)) -> list
   (if (null insts) (reverse acc)
@@ -813,9 +916,10 @@
      "aarch64-none")
     (t t0)))
 
-(def- xav-s3-check-target-agree ((is-x64 bool) (man list) (rt-tbls list)) -> str
+(def- xav-s3-check-target-agree ((is-x64 bool) form0 (man list) (rt-tbls list)) -> str
   (let* ((ct (xav-s3-norm-tgt (xav-rt-cli-target rt-tbls)))
          (ca (xav-rt-cli-arch rt-tbls))
+         (dt (if is-x64 nil (xav-a64-dump-target-of form0)))
          (mt (xav-s3-norm-tgt (if (and (pairp man) (stringp (nth 1 man))) (nth 1 man) "")))
          (want-t (if is-x64 "x86_64-none" "aarch64-none"))
          (want-a (if is-x64 "x86-64" "aarch64")))
@@ -826,8 +930,64 @@
        (cat "CLI --target " ct " disagrees with MIR/ELF target " want-t))
       ((and (fx> (len ca) 0) (not (equal ca want-a)))
        (cat "CLI --arch " ca " disagrees with MIR/ELF architecture " want-a))
-      ((and (fx> (len mt) 0) (not (equal mt want-t)))
+      ((and (pairp dt) (not (equal (xav-s3-norm-tgt (car dt)) want-t)))
+       (cat "AArch64 dump target " (car dt) " disagrees with manifest/ELF target " want-t))
+      ((and (not (null man)) (not (equal mt want-t)))
        (cat "manifest target " mt " disagrees with MIR/ELF target " want-t))
+      (t ""))))
+
+;; Validate manifest symbol rows `((raw emit off sz) ...)` before indexing.
+(def- xav-s3-man-syms-ok-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t (let ((e (car xs)))
+         (and (pairp e) (fx= (xav-list-len e) 4)
+              (stringp (nth 0 e)) (stringp (nth 1 e)) (integerp (nth 2 e)) (integerp (nth 3 e))
+              (>= (nth 2 e) 0) (> (nth 3 e) 0)
+              (xav-s3-man-syms-ok-p (cdr xs)))))))
+
+;; Validate manifest `.rodata` symbol rows `((sym off sz) ...)` and reject duplicate symbol names.
+(def- xav-s3-man-ro-syms-ok-p (xs (seen map)) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t (let ((e (car xs)))
+         (and (pairp e) (fx= (xav-list-len e) 3)
+              (stringp (nth 0 e)) (fx> (len (nth 0 e)) 0) (not (has seen (nth 0 e)))
+              (integerp (nth 1 e)) (integerp (nth 2 e))
+              (>= (nth 1 e) 0) (> (nth 2 e) 0)
+              (xav-s3-man-ro-syms-ok-p (cdr xs) (put seen (nth 0 e) t)))))))
+
+;; Validate manifest segment rows `((flags va pa filesz memsz) ...)`.
+(def- xav-s3-man-segs-ok-p (xs) -> bool
+  (cond
+    ((null xs) t)
+    ((not (pairp xs)) nil)
+    (t (let ((e (car xs)))
+         (and (pairp e) (fx= (xav-list-len e) 5)
+              (integerp (nth 0 e)) (integerp (nth 1 e)) (integerp (nth 2 e))
+              (integerp (nth 3 e)) (integerp (nth 4 e))
+              (xav-s3-man-segs-ok-p (cdr xs)))))))
+
+;; Validate `(fs-elf-manifest-v1 ...)` field shapes and alignment bounds fail-closed.
+(def- xav-s3-man-err ((man list) (is-x64 bool)) -> str
+  (let* ((al (nth 2 man)) (er (nth 3 man)) (ee (nth 4 man)) (ob (nth 5 man))
+         (ms (nth 6 man)) (ri (nth 7 man)) (mg (nth 8 man)))
+    (cond
+      ((not (and (fixnump al) (not (null (member al (if is-x64 '(1 4 16 32 64) '(4 16 32 64)))))))
+       (cat "MIR manifest has invalid leaf-align: " (str al)))
+      ((not (and (stringp er) (stringp ee) (fx> (len er) 0) (fx> (len ee) 0)))
+       "MIR manifest has invalid entry symbol names")
+      ((not (or (null ob) (and (integerp ob) (>= ob 0))))
+       "MIR manifest has invalid oob-off")
+      ((not (and (pairp ms) (xav-s3-man-syms-ok-p ms)))
+       "MIR manifest has malformed function symbol table")
+      ((not (and (pairp ri) (fx= (xav-list-len ri) 3) (integerp (nth 0 ri)) (>= (nth 0 ri) 0)
+                 (stringp (nth 1 ri)) (xav-s3-man-ro-syms-ok-p (nth 2 ri) (map))))
+       "MIR manifest has malformed .rodata info")
+      ((not (and (pairp mg) (xav-s3-man-segs-ok-p mg)))
+       "MIR manifest has malformed segment table")
       (t ""))))
 
 (def- xav-s3-chk-man-segs ((segs list) (msegs list)) -> str
@@ -841,25 +1001,36 @@
            (xav-s3-chk-man-segs (cdr segs) (cdr msegs))
            "ELF PT_LOAD segment flags/VA/PA/size disagrees with MIR manifest")))))
 
-(def- xav-s3-chk-ro-syms ((ro-syms list) r-va (obj-m map)) -> str
+(def- xav-s3-chk-ro-syms ((ro-syms list) r-va ro-len (obj-m map) (seen map)) -> str
   (if (null ro-syms) ""
     (let* ((e (car ro-syms)) (nm (nth 0 e)) (off (nth 1 e)) (sz (nth 2 e)))
-      (if (and (has obj-m nm) (= (car (get obj-m nm)) (+ r-va off)) (= (cdr (get obj-m nm)) sz))
-        (xav-s3-chk-ro-syms (cdr ro-syms) r-va obj-m)
-        (cat "ELF .rodata symbol " nm " offset/size disagrees with MIR manifest")))))
+      (cond
+        ((has seen nm) (cat "MIR manifest contains duplicate .rodata symbol " nm))
+        ((or (< off 0) (<= sz 0) (> (+ off sz) ro-len))
+         (cat "MIR manifest .rodata symbol " nm " falls outside hashed R .rodata bounds"))
+        ((and (has obj-m nm) (= (car (get obj-m nm)) (+ r-va off)) (= (cdr (get obj-m nm)) sz))
+         (xav-s3-chk-ro-syms (cdr ro-syms) r-va ro-len obj-m (put seen nm t)))
+        (t (cat "ELF .rodata symbol " nm " offset/size disagrees with MIR manifest"))))))
 
 (def- xav-s3-chk-man-ro ((elf str) (segs list) (ro-info list) (obj-m map)) -> str
   (let* ((ro-len (nth 0 ro-info)) (ro-sha (nth 1 ro-info)) (ro-syms (nth 2 ro-info))
          (r-segs (xav-list-fold (lambda ((a list) sg) -> list (if (fx= (nth 0 sg) 4) (cons sg a) a)) nil segs)))
     (cond
-      ((fx= ro-len 0) (if (null r-segs) "" "ELF contains unexpected R .rodata segment not in MIR manifest"))
+      ((fx= ro-len 0)
+       (cond
+         ((not (null r-segs)) "ELF contains unexpected R .rodata segment not in MIR manifest")
+         ((not (null ro-syms)) "MIR manifest lists .rodata symbols with zero .rodata size")
+         ((not (fx= (map-len obj-m) 0)) "ELF .symtab contains extra STT_OBJECT symbols not in MIR manifest")
+         (t "")))
       ((not (fx= (xav-list-len r-segs) 1)) "ELF missing R .rodata PT_LOAD segment declared in MIR manifest")
       (t (let* ((rs (car r-segs)) (r-off (nth 1 rs)) (r-va (nth 2 rs)) (r-fsz (nth 4 rs)))
            (cond
              ((not (= r-fsz ro-len)) "ELF .rodata size disagrees with MIR manifest")
              ((not (equal (xav-s3-sha256-hex (sub elf r-off (fx+ r-off r-fsz))) ro-sha))
               "ELF .rodata SHA-256 digest disagrees with MIR manifest (tampered .rodata/blob)")
-             (t (xav-s3-chk-ro-syms ro-syms r-va obj-m))))))))
+             ((not (fx= (map-len obj-m) (xav-list-len ro-syms)))
+              "ELF .symtab contains extra STT_OBJECT symbols not in MIR manifest")
+             (t (xav-s3-chk-ro-syms ro-syms r-va ro-len obj-m (map)))))))))
 
 (def- xav-s3-chk-fn-layout ((lay list) (man-syms list) (fn-m map) (e-raw str) (e-emit str) oob-m entry-off) -> (values str any)
   (cond
@@ -894,16 +1065,15 @@
 
 (def xav-fs-elf-bind-candidate-p ((elf str) form0) -> bool
   (and (pairp form0) (fx>= (xav-list-len form0) 5)
-       (or (equal (nth 1 form0) "x64-alien-s") (equal (nth 1 form0) "a64-alien-s"))
-       (fx>= (len elf) 120)
-       (fx= (xav-s3-u32 elf 0) 1179403647)))
+       (or (equal (nth 1 form0) "x64-alien-s") (equal (nth 1 form0) "a64-alien-s"))))
 
 (def- xav-fs-elf-bind-reenc ((elf str) form0 (comp str) (td str) (rt-tbls list) (is-x64 bool) (req-arch str)
                              (segs list) (rx list) entry (fn-m map) (obj-m map) (dm list) (man list)) -> str (!fs !exec)
   (let* ((t-off (nth 1 rx)) (t-va (nth 2 rx)) (t-fsz (nth 4 rx))
+         (msh (xav-s3-man-err man is-x64))
          (l-align (nth 2 man)) (e-raw (nth 3 man)) (e-emit (nth 4 man)) (oob-m (nth 5 man))
          (man-syms (nth 6 man)) (ro-info (nth 7 man)) (man-segs (nth 8 man))
-         (merr0 (xav-s3-chk-man-segs segs man-segs))
+         (merr0 (if (equal msh "") (xav-s3-chk-man-segs segs man-segs) msh))
          (merr (if (equal merr0 "") (xav-s3-chk-man-ro elf segs ro-info obj-m) merr0)))
     (if (not (equal merr "")) merr
       (let ((fns (xav-mir-dump-strip-ev-fns (nth 4 form0))))
@@ -924,20 +1094,23 @@
                   (let ((pr (try-parse-lisp (read-file ol))))
                     (if (not (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))))
                       "failed to parse reconstructed freestanding layout"
-                      (bind (lerr e-off)
-                        (xav-s3-chk-fn-layout (car (at pr 1)) man-syms fn-m e-raw e-emit oob-m nil)
-                        (cond
-                          ((not (equal lerr "")) lerr)
-                          ((or (null e-off) (not (= entry (+ t-va e-off))))
-                           "freestanding ELF e_entry disagrees with reconstructed entry function VA")
-                          (t
-                           (bind (rok rmsg)
-                             (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-b
-                                                "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ob) "re-encode freestanding MIR")
-                             (cond
-                               ((not rok) rmsg)
-                               ((equal (sub elf t-off (fx+ t-off t-fsz)) (read-file ob)) "")
-                               (t "freestanding ELF RX .text bytes differ from re-encoded verified MIR")))))))))))))))))
+                      (let ((lay (car (at pr 1))))
+                        (bind (lerr e-off)
+                          (xav-s3-chk-fn-layout lay man-syms fn-m e-raw e-emit oob-m nil)
+                          (cond
+                            ((not (equal lerr "")) lerr)
+                            ((not (fx= (map-len fn-m) (xav-list-len lay)))
+                             "ELF .symtab contains extra STT_FUNC symbols not in MIR manifest")
+                            ((or (null e-off) (not (= entry (+ t-va e-off))))
+                             "freestanding ELF e_entry disagrees with reconstructed entry function VA")
+                            (t
+                             (bind (rok rmsg)
+                               (xav-run-cmd (list comp "--call" "xa-fs-s3-reencode-elf-text" "--aln-file-arg" sp-b
+                                                  "--aln-file-arg" ip "--aln-file-arg" dp "--out-elf" ob) "re-encode freestanding MIR")
+                               (cond
+                                 ((not rok) rmsg)
+                                 ((equal (sub elf t-off (fx+ t-off t-fsz)) (read-file ob)) "")
+                                 (t "freestanding ELF RX .text bytes differ from re-encoded verified MIR"))))))))))))))))))
 
 (def- xav-s3-to-u8 ((s str) (i i64) (n i64) (v !u8-vec)) -> !u8-vec
   (if (fx>= i n) v (xav-s3-to-u8 s (fx+ i 1) n (u8-vec-set v i (at s i)))))
@@ -948,24 +1121,33 @@
          (rc (elfc/elf64-validate-kernel-image bv 0 n)))
     (if (fx= rc n) "" (cat "elf64-validate-kernel-image rejected freestanding ELF (rc=" (str rc) ")"))))
 
+;; Reject MIR jump-table metadata in freestanding `--verify-elf-mir` dumps (`xa-fs-s3-reencode-elf-text` only
+;; re-encodes `.text` and does not emit or bind `.rodata` jump-table target slots).
+(def- xav-s3-jtbl-err ((fns list)) -> str
+  (if (not (pairp fns)) ""
+    (let ((fe (car fns)))
+      (if (and (pairp fe) (fx>= (xav-list-len fe) 6) (not (null (nth 5 fe))))
+        (cat "freestanding --verify-elf-mir rejects unauthenticated MIR jump tables in " (str (nth 0 fe)))
+        (xav-s3-jtbl-err (cdr fns))))))
+
 (def xav-fs-elf-bind-form-rt ((elf str) form0 (comp str) (td str) (rt-tbls list)) -> str (!fs !exec)
   (let* ((mode (if (and (pairp form0) (fx>= (xav-list-len form0) 2)) (nth 1 form0) ""))
          (is-x64 (equal mode "x64-alien-s"))
          (want-mach (if is-x64 62 183))
          (req-arch (if is-x64 "x86-64" "aarch64"))
          (man (xav-s3-manifest-of form0))
-         (terr (xav-s3-check-target-agree is-x64 man rt-tbls))
-         (kerr (if (and (equal terr "") (not (null man))) (xav-s3-kimg-err elf) "")))
+         (terr (xav-s3-check-target-agree is-x64 form0 man rt-tbls))
+         (hdr-bad (or (fx< (len elf) 120) (not (fx= (xav-s3-u32 elf 0) 1179403647))
+                      (not (fx= (xav-s3-u32 elf 4) 65794)) (not (fx= (xav-s3-u16 elf 16) 2))
+                      (not (fx= (xav-s3-u16 elf 18) want-mach)) (not (fx= (xav-s3-u32 elf 20) 1))
+                      (not (= (xav-s3-u64 elf 32) 64)) (not (fx= (xav-s3-u16 elf 52) 64))
+                      (not (fx= (xav-s3-u16 elf 54) 56))))
+         (kerr (if (and (equal terr "") (not (null man)) (not hdr-bad)) (xav-s3-kimg-err elf) "")))
     (cond
       ((not (equal terr "")) terr)
       ((null man) "freestanding --verify-elf-mir requires authenticated (fs-elf-manifest-v1 ...) in MIR dump")
+      (hdr-bad (cat "freestanding ELF header invalid or e_machine mismatch for " req-arch))
       ((not (equal kerr "")) kerr)
-      ((or (fx< (len elf) 120) (not (fx= (xav-s3-u32 elf 0) 1179403647))
-           (not (fx= (xav-s3-u32 elf 4) 65794)) (not (fx= (xav-s3-u16 elf 16) 2))
-           (not (fx= (xav-s3-u16 elf 18) want-mach)) (not (fx= (xav-s3-u32 elf 20) 1))
-           (not (= (xav-s3-u64 elf 32) 64)) (not (fx= (xav-s3-u16 elf 52) 64))
-           (not (fx= (xav-s3-u16 elf 54) 56)))
-       (cat "freestanding ELF header invalid or e_machine mismatch for " req-arch))
       (t
        (let* ((entry (xav-s3-u64 elf 24)) (shoff (xav-s3-u64 elf 40))
               (phnum (xav-s3-u16 elf 56)) (shentsz (xav-s3-u16 elf 58)) (shnum (xav-s3-u16 elf 60)))
@@ -983,24 +1165,28 @@
                     ((not (equal derr "")) derr)
                     ((not (fx= (xav-list-len rx-segs) 1)) "freestanding ELF must have exactly 1 RX PT_LOAD segment")
                     (t
-                     (let* ((rx (car rx-segs)) (t-va (nth 2 rx)) (t-fsz (nth 4 rx))
-                            (st-inf (xav-s3-find-symtab elf shoff shnum 0)))
-                       (cond
-                         ((or (< entry t-va) (>= entry (+ t-va t-fsz)))
-                          "freestanding ELF e_entry falls outside file-backed RX .text segment")
-                         ((null st-inf) "freestanding ELF missing .symtab/.strtab for symbol binding")
-                         (t (bind (ok msg _af _mf _mi) (xav-verify-dump-form-bound-rt form0 rt-tbls req-arch t)
-                              (if (not ok) msg
-                                (let ((dead-e (if is-x64
-                                                (bind (_he rw-f _hws _fxs) (xav-amir-prep-hw-isr-form form0 rt-tbls)
-                                                  (xav-elf-dead-code-err (xav-mir-dump-strip-ev-fns (nth 4 rw-f))))
-                                                "")))
-                                  (if (not (equal dead-e "")) dead-e
-                                    (bind (serr fn-m obj-m dm)
-                                      (xav-s3-parse-syms elf (nth 0 st-inf) (nth 1 st-inf) (nth 2 st-inf) (nth 3 st-inf)
-                                        shoff shnum segs t-va 0 (map) (map) nil)
-                                      (if (not (equal serr "")) serr
-                                        (xav-fs-elf-bind-reenc elf form0 comp td rt-tbls is-x64 req-arch segs rx entry fn-m obj-m dm man))))))))))))))))))))))
+                     (let* ((rx (car rx-segs)) (t-va (nth 2 rx)) (t-fsz (nth 4 rx)))
+                       (bind (st-err st-inf) (xav-s3-find-symtab elf shoff shnum 0 nil)
+                         (cond
+                           ((or (< entry t-va) (>= entry (+ t-va t-fsz)))
+                            "freestanding ELF e_entry falls outside file-backed RX .text segment")
+                           ((not (equal st-err "")) st-err)
+                           (t (bind (ok msg _af _mf _mi)
+                                (xav-verify-dump-form-bound-rt form0
+                                  (if is-x64 rt-tbls (xav-rt-with-a64-no-dead-code rt-tbls)) req-arch t)
+                                (if (not ok) msg
+                                  (let ((jerr (xav-s3-jtbl-err (nth 4 form0))))
+                                    (if (not (equal jerr "")) jerr
+                                      (let ((dead-e (if is-x64
+                                                      (bind (_he rw-f _hws _fxs) (xav-amir-prep-hw-isr-form form0 rt-tbls)
+                                                        (xav-elf-dead-code-err (xav-mir-dump-strip-ev-fns (nth 4 rw-f))))
+                                                      "")))
+                                        (if (not (equal dead-e "")) dead-e
+                                          (bind (serr fn-m obj-m dm)
+                                            (xav-s3-parse-syms elf (nth 0 st-inf) (nth 1 st-inf) (nth 2 st-inf) (nth 3 st-inf)
+                                              (fx* (nth 4 st-inf) 24) shoff shnum segs t-va t-fsz 0 (map) (map) nil)
+                                            (if (not (equal serr "")) serr
+                                              (xav-fs-elf-bind-reenc elf form0 comp td rt-tbls is-x64 req-arch segs rx entry fn-m obj-m dm man)))))))))))))))))))))))))
 
 ;;; ============================================================================
 ;;; 5. Privileged ISA, hw-isr, fpu-xfer, Ring-3, and AArch64 EL1 Self-Tests
@@ -1924,3 +2110,9 @@
 
 (def xav-rt-with-cli-arch ((rt-tbls list) (av str)) -> list
   (if (and (stringp av) (fx> (len av) 0)) (append rt-tbls (list (cons 'cli-arch av))) rt-tbls))
+
+(def xav-rt-a64-no-dead-code-p ((rt-tbls any)) -> bool
+  (and (pairp rt-tbls) (xav-list-fold (lambda ((acc bool) x) -> bool (or acc (eq x 'a64-no-dead-code))) nil rt-tbls)))
+
+(def xav-rt-with-a64-no-dead-code ((rt-tbls list)) -> list
+  (append rt-tbls (list 'a64-no-dead-code)))

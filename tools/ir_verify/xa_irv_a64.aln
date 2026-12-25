@@ -2614,14 +2614,14 @@
                                     "that is not a guarded closure (or is a static closure record)")))
       (xav-a64-push-edges edges in-map wl fn-name s-mode-p))))
 
-;; Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
+;; Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks, returning `(values ok msg in-map)`.
 (def- xav-a64-wl-loop ((wl list) (in-map (map i64 vec)) (bmap vec) (imap vec) (l2b xai-str-int-map)
                        (llbls xai-str-set) (jtbl-m (map str list)) (fn-entries xai-str-set)
                        (strict-p bool) (fn-name str) (steps i64) (max-steps i64) (t2-in-b i64)
-                       (ctx vec)) -> (values bool str)
+                       (ctx vec)) -> (values bool str (map i64 vec))
   (cond
-    ((null wl) (values t "OK"))
-    ((fx> steps max-steps) (values nil (cat fn-name ": AArch64 CFG dataflow exceeded step budget")))
+    ((null wl) (values t "OK" in-map))
+    ((fx> steps max-steps) (values nil (cat fn-name ": AArch64 CFG dataflow exceeded step budget") in-map))
     (t
      (let* ((b (car wl)) (nb (vec-len bmap)) (rng (at bmap b)) (s (car rng)) (e (cdr rng)) (st0 (get in-map b))
             (tail-n (xav-a64-catch-unwind-len imap s e)) (is-catch-tail (fx> tail-n 0))
@@ -2630,20 +2630,20 @@
        (bind (okb st1 eb xedges dead) (xav-a64-step-blk-body imap s s body-end st0 fn-entries llbls l2b strict-p fn-name
                                         nil t2-in-b ctx)
          (cond
-           ((not okb) (values nil eb))
+           ((not okb) (values nil eb in-map))
            (dead
             (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1) s-mode-p)
               (if (not okp)
-                (values nil ep)
+                (values nil ep in-map)
                 (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
                   fn-name (fx+ steps 1) max-steps t2-in-b ctx))))
            (is-catch-tail
             (let ((ce (xav-a64-catch-tail-err st1 imap s body-end)))
               (if (not (equal ce ""))
-                (values nil (cat fn-name "@" (str (fx- e tail-n)) ": " ce))
+                (values nil (cat fn-name "@" (str (fx- e tail-n)) ": " ce) in-map)
                 (bind (okp nim nwl ep) (xav-a64-push-edges-env xedges in-map (cdr wl) fn-name fn-entries (fx- e 1) s-mode-p)
                   (if (not okp)
-                    (values nil ep)
+                    (values nil ep in-map)
                     (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
                       fn-name (fx+ steps 1) max-steps t2-in-b ctx))))))
            (t
@@ -2653,13 +2653,13 @@
               (bind (okw wedges ew) (if okt (xav-a64-term-throw-edges (at imap (fx- e 1)) st1 fn-name (fx- e 1))
                                       (values t nil ""))
                 (cond
-                  ((not okt) (values nil et))
-                  ((not okw) (values nil ew))
+                  ((not okt) (values nil et in-map))
+                  ((not okw) (values nil ew in-map))
                   (t
                    (bind (okp nim nwl ep) (xav-a64-push-edges-env (append wedges (append xedges edges)) in-map (cdr wl)
                                             fn-name fn-entries (fx- e 1) s-mode-p)
                      (if (not okp)
-                       (values nil ep)
+                       (values nil ep in-map)
                        (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
                          fn-name (fx+ steps 1) max-steps t2-in-b ctx)))))))))))))))
 
@@ -2753,7 +2753,7 @@
                            (in-map (put (map) 0 (put (xav-a64-st-set-bit est0 33 ecd) 34 esys)))
                            (mv-en (if (pairp cfg) (has (at (at ctx 4) 2) fn-name) (xav-a64-fn-reads-mv-p imap 0 n)))
                            (mv-wr (if (pairp cfg) (has (at (at ctx 4) 0) fn-name) t)))
-                      (bind (ok msg)
+                      (bind (ok msg vis)
                         (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                           fn-name 0 (fx+ 256 (fx* nb 32))
                           (if (and (fx> (vec-len ctx) 13) (not (null (at ctx 13))))
@@ -2765,10 +2765,14 @@
                                (if (fx> (vec-len ctx) 13) (at ctx 13) nil) (if (and (fx> (vec-len ctx) 13) (vecp (at ctx 13))) (xav-a64-precompute-zinit-bmap imap bmap l2b) nil)
                                (if (fx> (vec-len ctx) 15) (at ctx 15) 0) el1-ok
                                (if (fx> (vec-len ctx) 17) (at ctx 17) nil)))
-                        (bind (okc msgc)
-                          (if (and ok has-crc (not static-crc32)) (xav-a64-crc32-check-opt fn-name imap bmap l2b jtbl-m ctx) (values ok msg))
-                          (bind (ok1 msg1) (if okc (xav-a64-csp-check fent imap cfg lmod) (values okc msgc))
-                            (values ok1 msg1 n)))))))))))))))
+                        (let* ((de (if (and ok (fx> (vec-len ctx) 18) (at ctx 18))
+                                     (xav-s3-a64-vis-dead-err 0 nb bmap imap vis fn-name) ""))
+                               (ok0 (and ok (equal de "")))
+                               (msg0 (if (equal de "") msg de)))
+                          (bind (okc msgc)
+                            (if (and ok0 has-crc (not static-crc32)) (xav-a64-crc32-check-opt fn-name imap bmap l2b jtbl-m ctx) (values ok0 msg0))
+                            (bind (ok1 msg1) (if okc (xav-a64-csp-check fent imap cfg lmod) (values okc msgc))
+                              (values ok1 msg1 n))))))))))))))))
 
 ;; Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 ;; that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
@@ -2883,7 +2887,7 @@
                                               -1)
                                              (t 0)))
                                          (sn (let ((s0 (xav-rt-strict-noalloc-with-ext rt-tbls s-sum))) (if (xav-rt-tsan-atomics-p rt-tbls) (put s0 "__xa_tsan_on" t) s0)))
-                                         (ctx (vec am1 rmv-m1 cfgm nil mv-sets (xav-a64-seed-ext-t2-pm t2-pm rt-tbls s-sum) 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum (xav-rt-allow-fp-simd-p rt-tbls) sys-info (xav-a64-rt-el1-ok-p rt-tbls) ext-m)))
+                                         (ctx (vec am1 rmv-m1 cfgm nil mv-sets (xav-a64-seed-ext-t2-pm t2-pm rt-tbls s-sum) 1 nil nil sa-info (xav-t2-raw-mv-set mir-fns lmod) allow-priv static-crc32 s-sum (xav-rt-allow-fp-simd-p rt-tbls) sys-info (xav-a64-rt-el1-ok-p rt-tbls) ext-m (xav-rt-a64-no-dead-code-p rt-tbls))))
                                     (bind (apfix rpfix clofix) (xav-a64-gc-mir-fix-mod mir-fns lmod cfgm sn)
                                       (bind (ok-m msg-m mf mi)
                                         (if (and allow-sys (null s-sum)) (values nil "--allow-syscall requires closed, no-TC Alien-S MIR" 0 0)
