@@ -1,0 +1,572 @@
+#!/usr/bin/env alien-run
+;;; bench/browser/macos/run_macos_v18.aln -- AlienBrowser V18 Apple Silicon shootout and Mobile Safari verifier.
+;;; With --alien-obj on macOS, balanced paired rounds (AB, BA, ...) compare two native programs that load the same pages
+;;; from 127.0.0.1 without any cache: AlienBrowser V18 (ab_v18_native_arm64.aln, presented through QuartzCore) and
+;;; Apple's WKWebView. Cold is the time from process start to exit, and warm that of a second frame in the process.
+;;; With --web-dir and --sim-png, Mobile Safari in the booted iOS Simulator opens the web app and then a deep link. Both
+;;; screenshots must show the painted pages, and the home page must not request the image decoder, script, media,
+;;; reader or full engine modules.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/browser/macos bench/browser/macos/run_macos_v18.aln [--help]
+;;;
+;;; run_macos_v18_server.aln, compiled here with --acr, serves the pages. It ends when this program does, because it
+;;; reads commands from a pipe. A signal that ends this program leaves its private directory below TMPDIR behind.
+;;; Output files are written under a random name and renamed, and no directory in their path may be a link. The rename
+;;; works on names, so these directories must not be shared with hostile processes.
+(import result :as res)
+(import result_io :as rio)
+(import run_macos_v18_core :as core)
+(import run_macos_v18_harness :as harness)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Log (list core/Entry))
+
+;; Programs, checkout and private directory of a run.
+(struct Ctx (options core/Options) (root str) (path str) (work str))
+
+;; A server process and its port.
+(struct Server (handle i64) (port i64))
+
+;; ---- Output ----
+
+;; True on macOS, which has no /proc.
+(def- mac-p () -> bool !fs-ro
+  (and (null (sys-lstat "/proc/self")) (not (null (sys-lstat "/System/Library/CoreServices/SystemVersion.plist")))))
+
+;; True for the mode of a regular file, and for that of a directory.
+(def- regular-p ((mode i64)) -> bool (fx= (fxand mode 61440) 32768))
+(def- dir-mode-p ((mode i64)) -> bool (fx= (fxand mode 61440) 16384))
+
+;; True when writing nbytes to fd 1 or 2 will not hit RLIMIT_FSIZE / SIGXFSZ. On Linux, regular files are checked
+;; against /proc/self/limits and /proc/self/fdinfo/<fd>; an unreadable fstat, limits or fdinfo fails closed.
+(def- fd-admits ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (if (mac-p)
+    t
+    (let ((st (fd-fstat fd)))
+      (cond
+        ((not (vecp st)) nil)
+        ((not (regular-p (at st 3))) t)
+        (t
+         (match (rio/try-read-file "/proc/self/limits")
+           ((res/Err _e) nil)
+           ((res/Ok limits)
+            (match (rio/try-read-file (cat "/proc/self/fdinfo/" (str fd)))
+              ((res/Err _e) nil)
+              ((res/Ok fdinfo) (core/fd-limit-admits limits fdinfo (at st 4) nbytes))))))))))
+
+;; Write text[off..n) to fd 1 or 2 via checked sys-fd-write-bytes, looping on short writes.
+(def- write-fd-loop ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result
+             (lambda () -> i64
+               (if (fx= fd 1)
+                 (sys-fd-write-bytes 1 text off (fx- n off))
+                 (sys-fd-write-bytes 2 text off (fx- n off)))))
+      ((res/Err _e) nil)
+      ((res/Ok w) (if (fx<= w 0) nil (write-fd-loop fd text (fx+ off w) n))))))
+
+;; Write text to fd 1 or 2 after checking RLIMIT_FSIZE on Linux.
+(def- write-fd ((fd i64) (text str)) -> bool (!io !fs-ro !try)
+  (and (fd-admits fd (len text)) (write-fd-loop fd text 0 (len text))))
+
+;; Print a message about this program to stderr, skipping the write if stderr cannot safely accept it.
+(def- complain ((text str)) -> bool (!io !fs-ro !try)
+  (progn (write-fd 2 (cat (core/script-name) ": " text "\n")) nil))
+
+;; Write to stdout. Nil if any byte cannot be written.
+(def- say ((text str)) -> bool (!io !fs-ro !try)
+  (or (write-fd 1 text) (complain "cannot write to standard output")))
+
+;; ---- Programs ----
+
+;; True for a regular file, or a link to one, that this user can execute.
+(def- runnable-p ((path str)) -> bool (!fs-ro !try)
+  (match (rio/try-result (lambda () -> bool (and (sh/file-p path) (sys-eaccess-x path))))
+    ((res/Ok ok) ok)
+    ((res/Err _e) nil)))
+
+;; First executable file called name in the entries of a PATH value from column i, or nil. Skips empty entries.
+(def- on-path ((name str) (path str) (i i64)) -> (? str) (!fs-ro !try)
+  (if (fx>= i (len path))
+    nil
+    (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon))
+           (file (if (fx= end i) "" (core/join (core/plain-path (sub path i end)) name))))
+      (if (and (fx> end i) (runnable-p file)) file (on-path name path (fx+ end 1))))))
+
+;; Path of a program in PATH, or an error.
+(def- tool ((name str) (path str)) -> str (!fs-ro !try)
+  (let ((file (on-path name path 0)))
+    (if (null file) (error (cat "missing tool: " name)) file)))
+
+;; Run a program, and raise with its output if it fails. Returns its standard output.
+(def- run! ((argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat (string-join argv " ") " failed with status " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+;; Output of a program without its final newline.
+(def- line-of ((argv StrList)) -> str !exec
+  (let* ((out (run! argv)) (end (string-find out "\n" 0))) (if (fx< end 0) out (sub out 0 end))))
+
+;; ---- Files ----
+
+;; Read a regular file of at most cap bytes. follow tells whether the path may be a link. No open waits for a FIFO.
+(def- read-regular ((path str) (cap i64) (follow bool)) -> str !fs
+  (let ((fd (fd-open path (if follow 384 448) 0)))
+    (if (fx< fd 0)
+      (error (cat "cannot open " path " as a regular file (errno " (str (fx- 0 fd)) ")"))
+      (unwind-protect
+        (let* ((size (fd-size fd)) (text (if (or (fx< size 0) (fx> size cap)) nil (fd-pread fd (fx+ size 1) 0))))
+          (cond ((fx> size cap) (error (cat path " has more than " (str cap) " bytes")))
+                ((and (stringp text) (fx= (len text) size)) text)
+                (t (error (cat "cannot read " path)))))
+        (fd-close fd)))))
+
+;; Size of a file, or 0 when it is missing.
+(def- size-or-0 ((path str)) -> i64 !fs-ro
+  (let ((st (sys-stat path))) (if (null st) 0 (nth 0 st))))
+
+;; Raise when a file of size bytes would exceed the file size limit. The signal for such a write would end this program
+;; and leave files behind. Without a readable limit nothing is written, except on macOS, where none can be read.
+(def- check-limit ((size i64)) -> bool (!fs-ro !try)
+  (if (mac-p)
+    t
+    (match (rio/try-read-file "/proc/self/limits")
+      ((res/Ok limits) (or (core/limit-admits limits size) (error "output exceeds the file size limit")))
+      ((res/Err _e) (error "cannot read the file size limit")))))
+
+;; Open each directory of a path in turn, following no link, and return a descriptor of the last or -errno. Consumes dir.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (if (or (fx< dir 0) (fx>= i (len path)))
+    dir
+    (let* ((slash (string-find path "/" i)) (end (if (fx< slash 0) (len path) slash)))
+      (if (fx= end i)
+        (walk dir path (fx+ i 1))
+        (let ((next (fd-openat dir (sub path i end) 576 0))) (fd-close dir) (walk next path (fx+ end 1)))))))
+
+;; Do work with a descriptor of the directory of an output file and the name of the file.
+(def- (in-parent-val a) ((given str) (work (fn (i64 str) a (!fs !try)))) -> a (!fs !try)
+  (let* ((path (if (mac-p) (core/private-path given) given)) (parts (core/split-path path)))
+    (if (null parts)
+      (error (cat "not the path of a file: " given))
+      (let ((dir (walk (fd-open (if (fx= (byte path 0) 47) "/" ".") 576 0) (car parts) 0)))
+        (if (fx< dir 0)
+          (error (cat "cannot open the directory of " given " (errno " (str (fx- 0 dir)) "); no part of its path may be a link"))
+          (unwind-protect (work dir (cdr parts)) (fd-close dir)))))))
+
+;; Raise unless an output is missing or a regular file, not a link.
+(def- check-replaceable ((dir i64) (name str) (path str)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir name 1)))
+    (or (if (vecp st) (regular-p (at st 3)) (equal st -2)) (error (cat "not a regular file: " path)))))
+
+;; Identity "dev:ino:name" of an output file in its open parent directory.
+(def- output-id ((dir i64) (name str) (path str)) -> str !fs-ro
+  (let ((st (fd-fstat dir)))
+    (if (vecp st) (cat (str (at st 0)) ":" (str (at st 1)) ":" name) (error (cat "cannot stat the directory of " path)))))
+
+;; True when a name refers to the open file. Its inode number cannot be reused while it is open.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (regular-p (at st 3)) (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; True when a name refers to the open directory.
+(def- same-dir-p ((dir i64) (name str) (dfd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat dfd)) (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (dir-mode-p (at own 3)) (dir-mode-p (at st 3))
+         (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Write a new file (O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW, mode 0644 less the umask) and rename it to the output. On
+;; failure the new file is removed and an old output stays. A file that took the name of the new one is left alone.
+(def- replace! ((dir i64) (name str) (path str) (data str)) -> bool (!fs !try)
+  (let* ((tmp (cat ".v18." (sh/rand-hex 12) ".tmp")) (fd (fd-openat dir tmp 77 420)))
+    (if (fx< fd 0)
+      (error (cat "cannot create a file next to " path " (errno " (str (fx- 0 fd)) ")"))
+      (unwind-protect
+        (let ((r (rio/try-result
+                   (lambda () -> bool
+                     (and (fx= (fd-pwrite fd data 0) (len data)) (fx= (fd-size fd) (len data)) (fx= (fd-fdatasync fd) 0)
+                          (check-replaceable dir name path) (same-file-p dir tmp fd)
+                          (fx= (fd-renameat2 dir tmp dir name 0) 0) (same-file-p dir name fd))))))
+          (or (match r ((res/Ok ok) ok) ((res/Err _e) nil))
+              (progn (if (same-file-p dir tmp fd) (fd-unlinkat dir tmp 0)) (error (cat "cannot write " path)))))
+        (fd-close fd)))))
+
+;; Publish an output file.
+(def- publish! ((path str) (data str)) -> bool (!fs !try)
+  (progn (check-limit (len data)) (in-parent-val path (lambda ((dir i64) (name str)) -> bool (replace! dir name path data)))))
+
+;; Raise before any work starts if an output file cannot be published, and return its resolved identity, or "" if empty.
+(def- check-output-id ((path str)) -> str (!fs !try)
+  (if (equal path "")
+    ""
+    (progn
+      (check-limit 0)
+      (in-parent-val path (lambda ((dir i64) (name str)) -> str (progn (check-replaceable dir name path) (output-id dir name path)))))))
+
+;; Resolved identity of path when its parent directory can be opened, or "" otherwise.
+(def- try-output-id ((path str)) -> str (!fs !try)
+  (if (equal path "")
+    ""
+    (res/result-unwrap-or
+      (rio/try-result (lambda () -> str (in-parent-val path (lambda ((dir i64) (name str)) -> str (output-id dir name path)))))
+      "")))
+
+;; Remove every entry inside open directory descriptor dfd without following links.
+(def- clear-dir-entries ((dfd i64) (names StrList)) -> bool !fs
+  (if (null names)
+    t
+    (let* ((name (car names)) (st (fd-fstatat dfd name 1)))
+      (if (and (vecp st) (dir-mode-p (at st 3)))
+        (let ((cfd (fd-openat dfd name 576 0)))
+          (if (fx>= cfd 0) (unwind-protect (clear-dir cfd) (fd-close cfd)))
+          (fd-unlinkat dfd name 512))
+        (fd-unlinkat dfd name 0))
+      (clear-dir-entries dfd (cdr names)))))
+
+(def- clear-dir ((dfd i64)) -> bool !fs
+  (let ((entries (fd-readdir dfd))) (if (pairp entries) (clear-dir-entries dfd entries) t)))
+
+;; Create a private mode-0700 directory inside base-fd, retrying EEXIST, and return (name . dir-fd).
+(def- make-private-sub ((base-fd i64) (base str) (tries i64)) -> (pair str i64) !fs
+  (if (fx<= tries 0)
+    (error (cat "cannot create a temporary directory in " base))
+    (let* ((name (cat "macos-v18-" (sh/rand-hex 12)))
+           (rc (fd-mkdirat base-fd name 448)))
+      (cond
+        ((fx= rc -17) (make-private-sub base-fd base (fx- tries 1)))
+        ((fx< rc 0) (error (cat "cannot create a temporary directory in " base " (errno " (str (fx- 0 rc)) ")")))
+        (t
+         (let ((dfd (fd-openat base-fd name 576 0)))
+           (cond
+             ((fx< dfd 0)
+              (error (cat "cannot open temporary directory in " base " (errno " (str (fx- 0 dfd)) ")")))
+             ((same-dir-p base-fd name dfd) (cons name dfd))
+             (t
+              (progn (fd-close dfd) (error (cat "temporary directory changed in " base)))))))))))
+
+;; Run work with a private mode-0700 temporary directory below tmpdir, cleaned up relative to open descriptors without
+;; consulting cwd or spawning external tools.
+(def- (with-private-dir a) ((tmpdir str) (work (fn (str) a (!io !fs !exec !actors !try)))) -> a (!io !fs !exec !actors !try)
+  (let* ((base (core/temp-base tmpdir (mac-p)))
+         (base-fd (walk (fd-open (if (fx= (byte base 0) 47) "/" ".") 576 0) base 0)))
+    (if (fx< base-fd 0)
+      (error (cat "cannot open temporary directory " base " (errno " (str (fx- 0 base-fd)) ")"))
+      (unwind-protect
+        (let* ((sub (make-private-sub base-fd base 16)) (name (car sub)) (dfd (cdr sub)))
+          (unwind-protect
+            (work (core/join base name))
+            (progn
+              (clear-dir dfd)
+              (if (same-dir-p base-fd name dfd) (fd-unlinkat base-fd name 512))
+              (fd-close dfd))))
+        (fd-close base-fd)))))
+
+;; Write a file of the private directory.
+(def- write-work ((c Ctx) (name str) (text str)) -> str (!fs !try)
+  (let ((path (core/join (ctx-work c) name)))
+    (check-limit (len text))
+    (write-file path text)
+    path))
+
+;; ---- Checkout ----
+
+;; True when a directory holds every file.
+(def- holds-p ((dir str) (files StrList)) -> bool !fs-ro
+  (or (null files) (and (sh/file-p (core/join dir (car files))) (holds-p dir (cdr files)))))
+
+;; Nearest checkout at or above a directory, or nil.
+(def- climb ((dir str)) -> (? str) !fs-ro
+  (cond ((holds-p dir (core/checkout-files)) dir)
+        ((equal (sh/dirname dir) dir) nil)
+        (t (climb (sh/dirname dir)))))
+
+;; Checkout around a file or directory, or nil when there is none or its path cannot be searched.
+(def- checkout-around ((path (? str))) -> (? str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (if (null path) nil (climb (sh/abs-path path)))))
+    ((res/Ok dir) dir)
+    ((res/Err _e) nil)))
+
+;; Checkout around the script that alien-run started, the working directory or this program. alien-run passes the path
+;; of its script, which counts only if it is this one.
+(def- checkout ((script str)) -> str (!fs-ro !try)
+  (let* ((cwd (res/result-unwrap-or (rio/try-result (lambda () -> (? str) (sh/cwd))) nil))
+         (exe (res/result-unwrap-or (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self/exe"))) nil))
+         (root (or (if (equal (sh/basename script) (core/script-name)) (checkout-around script) nil)
+                   (checkout-around cwd)
+                   (checkout-around exe))))
+    (if (null root) (error "no Alien checkout around this script, the working directory or this program") root)))
+
+;; ---- Time ----
+
+;; Monotonic time in ms.
+(def- now-ms () -> i64 !io (fx/ (sys-time-ns) 1000000))
+
+;; Sleep. No message is ever sent to this actor.
+(def- nap ((ms i64)) -> bool !actors (progn (recv-timeout ms) t))
+
+;; ---- Server ----
+
+;; Line from a server.
+(def- hear ((h i64)) -> str !exec
+  (let ((line (proc-read-line h))) (if (null line) (error "the HTTP server has ended") line)))
+
+;; Run work with a server of pages, or of a web directory unless that is "". The server ends when its input is closed,
+;; which proc-wait does before it waits. nice changes nothing, but env would take a program path with "=" for a variable.
+(def- (with-server a) ((bin str) (fixtures (list core/Fixture)) (web-dir str) (work (fn (Server) a (!io !fs !exec !actors !try)))) -> a
+    (!io !fs !exec !actors !try)
+  (let ((h (proc-spawn (list "/usr/bin/env" "ALIEN_ACR_WORKERS=2" "nice" "-n" "0" bin))))
+    (unwind-protect
+      (progn
+        (proc-write h (core/setup-lines fixtures web-dir))
+        (let* ((ready (hear h)) (port (if (string-eq-at ready 0 "READY ") (core/parse-count (sub ready 6 (len ready))) -1)))
+          (if (or (fx< port 1) (fx> port 65535)) (error "the HTTP server did not start") (work (make-server h port)))))
+      (proc-wait h))))
+
+;; Read n request lines.
+(def- hear-entries ((h i64) (n i64) (acc Log)) -> Log !exec
+  (if (fx<= n 0)
+    (reverse acc)
+    (let ((e (core/parse-entry (hear h))))
+      (if (null e) (error "malformed request log") (hear-entries h (fx- n 1) (cons e acc))))))
+
+;; One batch of log entries, with the server's absolute next cursor and evicted count.
+(struct LogPage (entries Log) (next-id i64) (dropped i64))
+
+;; Read a log page.
+(def- hear-log ((h i64)) -> LogPage !exec
+  (let ((hdr (core/parse-log-header (hear h))))
+    (if (null hdr)
+      (error "malformed request log")
+      (make-logpage (hear-entries h (core/logheader-count hdr) nil)
+                    (core/logheader-next-id hdr)
+                    (core/logheader-dropped hdr)))))
+
+;; Requests that a server has got from offset since on.
+(def- requests-since ((s Server) (since i64)) -> LogPage !exec
+  (progn (proc-write (server-handle s) (cat "LOG " (str since) "\n")) (hear-log (server-handle s))))
+
+;; All retained requests that a server has got.
+(def- requests ((s Server)) -> Log !exec
+  (progn (proc-write (server-handle s) "LOG\n") (logpage-entries (hear-log (server-handle s)))))
+
+;; Stop accepting, wait up to 5 s for open requests, and return whether they ended, and the final log.
+(def- drain ((s Server)) -> (pair bool Log) !exec
+  (let ((h (server-handle s)))
+    (proc-write h "DRAIN 5000\n")
+    (let ((line (hear h))) (cons (equal line "DRAINED 1") (logpage-entries (hear-log h))))))
+
+;; Compile the server into the private directory.
+(def- build-server ((c Ctx)) -> str !exec
+  (let ((bin (core/join (ctx-work c) "server"))) (run! (core/compile-args (ctx-root c) bin)) bin))
+
+;; ---- Mobile Safari ----
+
+;; Command of xcrun simctl for the booted simulator.
+(def- simctl ((xcrun str) (args StrList)) -> StrList (append (list xcrun "simctl") args))
+
+;; Open a URL in the simulator.
+(def- open-url ((xcrun str) (url str)) -> bool !exec
+  (progn (run! (simctl xcrun (list "openurl" "booted" url))) t))
+
+;; Take a screenshot into the private directory, where no older one can be mistaken for it, and return its bytes.
+(def- screenshot ((c Ctx) (xcrun str)) -> str (!fs !exec)
+  (let ((path (core/join (ctx-work c) "shot.png")))
+    (if (not (null (sys-lstat path))) (sys-unlink path))
+    (run! (simctl xcrun (list "io" "booted" "screenshot" path)))
+    (read-regular path 67108864 nil)))
+
+;; Take screenshots every 1.5 s until one shows the painted page or the deadline passes, and publish the last.
+(def- await-paint ((c Ctx) (xcrun str) (nav bool) (out str) (deadline i64)) -> core/Shot (!io !fs !exec !actors !try)
+  (let* ((data (screenshot c xcrun)) (shot (core/decode-shot data)))
+    (if (or (if nav (core/nav-painted-p shot) (core/home-painted-p shot)) (fx>= (now-ms) deadline))
+      (progn (publish! out data) shot)
+      (progn (nap 1500) (await-paint c xcrun nav out deadline)))))
+
+;; Wait until the app has requested its last font. Opens the URL again if there is no request at all after 10 s.
+(def- await-home ((xcrun str) (s Server) (url str) (deadline i64) (again bool)) -> bool (!io !exec !actors)
+  (let ((now (now-ms)))
+    (if (fx>= now deadline)
+      nil
+      (let ((log (requests s)))
+        (cond
+          ((core/seen-p log "/fonts/mono.ttf") t)
+          ((and again (null log) (fx> now (fx- deadline 20000)))
+           (open-url xcrun url)
+           (await-home xcrun s url deadline nil))
+          (t (nap 500) (await-home xcrun s url deadline again)))))))
+
+;; Open the deep link, with a second try 2 s after a failure.
+(def- open-deep-link ((xcrun str) (url str) (tries i64)) -> bool (!exec !actors)
+  (cond ((fx<= tries 0) nil)
+        ((fx= (at (sh/exec-cmd (simctl xcrun (list "openurl" "booted" url)) "") 0) 0) t)
+        (t (nap 2000) (open-deep-link xcrun url (fx- tries 1)))))
+
+;; Wait until the script module behind the deep link was sent.
+(def- await-script ((s Server) (deadline i64)) -> bool (!io !exec !actors)
+  (cond ((fx>= (now-ms) deadline) nil)
+        ((core/served-p (requests s) "alien_browser_js.wasm") t)
+        (t (nap 500) (await-script s deadline))))
+
+;; Version of the web app in a directory.
+(def- app-version ((web str)) -> str !fs
+  (let* ((path (core/join web "index.html")) (version (core/asset-version (read-regular path 16777216 nil))))
+    (if (null version) (error (cat "no version of alien_browser_web.wasm in " path)) version)))
+
+;; Open the home page from one server and then the deep link from another, so that the port tells which page a request
+;; belongs to. The first server runs to the end, so late requests of the home page still count.
+(def- drive-safari ((c Ctx) (xcrun str) (cold Server) (nav Server)) -> core/SimRun (!io !fs !exec !actors !try)
+  (let* ((o (ctx-options c)) (png (core/options-sim-png o)) (web (core/options-web-dir o))
+         (wasm-size (size-or-0 (core/join web "alien_browser_web.wasm")))
+         (js-size (size-or-0 (core/join web "alien_browser_js.wasm"))) (version (app-version web))
+         (url (core/app-url (server-port cold) version)))
+    (open-url xcrun url)
+    (await-home xcrun cold url (fx+ (now-ms) 30000) t)
+    (let* ((home (await-paint c xcrun nil png (fx+ (now-ms) 28000)))
+           (opened (open-deep-link xcrun (core/nav-url (server-port nav) version) 2)))
+      (if opened (await-script nav (fx+ (now-ms) 30000)))
+      (let* ((page (await-paint c xcrun t (core/nav-png png) (fx+ (now-ms) 28000))) (a (drain cold)) (b (drain nav)))
+        (core/make-simrun version (server-port cold) (server-port nav) png home page wasm-size js-size (cdr a) (cdr b)
+          (car a) (car b) opened)))))
+
+;; Check the web app in the simulator.
+(def- check-safari ((c Ctx) (bin str)) -> (pair bool core/Json) (!io !fs !exec !actors !try)
+  (let ((xcrun (tool "xcrun" (ctx-path c))) (web (core/options-web-dir (ctx-options c))))
+    (core/sim-report
+      (with-server bin nil web
+        (lambda ((cold Server)) -> core/SimRun
+          (with-server bin nil web (lambda ((nav Server)) -> core/SimRun (drive-safari c xcrun cold nav))))))))
+
+;; ---- Shootout ----
+
+;; The two compiled harnesses.
+(struct Harnesses (alien str) (webkit str))
+
+;; Compile one harness.
+(def- build-harness ((c Ctx) (clang str) (name str) (source str) (alien-obj (? str))) -> str (!fs !exec !try)
+  (let ((out (core/join (ctx-work c) name)))
+    (run! (core/clang-args clang (write-work c (cat name ".m") source) alien-obj out))
+    out))
+
+;; Compile both harnesses.
+(def- build-harnesses ((c Ctx)) -> Harnesses (!fs !exec !try)
+  (let* ((clang (tool "clang" (ctx-path c))) (webkit (build-harness c clang "wk_bench" (harness/webkit-source) nil)))
+    (make-harnesses (build-harness c clang "ab_bench" (harness/alien-source) (core/options-alien-obj (ctx-options c))) webkit)))
+
+;; Load a page with one browser. Returns the time in ms from process start to exit and that of the warm frame.
+(def- measure ((bin str) (url str)) -> (pair f64 f64) (!io !exec)
+  (let* ((argv (list bin url "1")) (from (sys-time-ns)) (r (sys-exec argv "")) (to (sys-time-ns)))
+    (if (not (fx= (nth 0 r) 0))
+      (error (cat (string-join argv " ") " failed with status " (str (sh/norm-rc (nth 0 r))) "\n" (nth 2 r)))
+      (match (core/parse-warm-ms (nth 1 r))
+        ((res/Ok warm) (cons (f64/ (f64 (fx- to from)) 1000000.0) warm))
+        ((res/Err e) (error (cat "malformed output of " (string-join argv " ") ": " e)))))))
+
+;; Measure one arm of a round.
+(def- measure-arm ((h Harnesses) (arm core/Arm) (url str)) -> (pair f64 f64) (!io !exec)
+  (measure (match arm ((core/Alien) (harnesses-alien h)) ((core/WebKit) (harnesses-webkit h))) url))
+
+;; Run one round in its order.
+(def- run-round ((h Harnesses) (url str) (round i64)) -> core/Trial (!io !exec)
+  (let* ((order (core/arm-order round)) (one (measure-arm h (car order) url)) (two (measure-arm h (cdr order) url)))
+    (match (car order)
+      ((core/Alien) (core/make-trial (car one) (car two) (cdr one) (cdr two)))
+      ((core/WebKit) (core/make-trial (car two) (car one) (cdr two) (cdr one))))))
+
+;; Run rounds from number round on.
+(def- run-rounds ((h Harnesses) (url str) (round i64) (rounds i64) (acc (list core/Trial))) -> (list core/Trial) (!io !exec)
+  (if (fx>= round rounds) (reverse acc) (run-rounds h url (fx+ round 1) rounds (cons (run-round h url round) acc))))
+
+;; Measure all pages. Each process should fetch its page twice, for the cold and for the warm frame.
+(def- run-pages ((h Harnesses) (s Server) (rounds i64) (fixtures (list core/Fixture)) (cursor i64) (acc (list core/PageRun)))
+    -> (list core/PageRun) (!io !fs-ro !exec !try)
+  (if (null fixtures)
+    (reverse acc)
+    (let* ((f (car fixtures)) (id (core/fixture-id f)) (trials (run-rounds h (core/page-url (server-port s) id) 0 rounds nil))
+           (page (requests-since s cursor)) (batch (logpage-entries page)) (next-cursor (logpage-next-id page))
+           (fetches (core/count-served batch (cat "/" id ".html") (len (core/fixture-html f)) 0)))
+      (if (not (fx= fetches (fx* rounds 4)))
+        (complain (cat "warning: " (str fetches) " complete responses for " id ", expected " (str (fx* rounds 4)))))
+      (run-pages h s rounds (cdr fixtures) next-cursor (cons (core/make-pagerun f trials fetches) acc)))))
+
+;; Compare both browsers.
+(def- shootout ((c Ctx) (bin str) (config core/Config)) -> (list (pair str core/Json)) (!io !fs !exec !actors !try)
+  (let ((h (build-harnesses c)) (pages (core/config-fixtures config)))
+    (core/shootout-report
+      (with-server bin pages ""
+        (lambda ((s Server)) -> (list core/PageRun) (run-pages h s (core/options-rounds (ctx-options c)) pages 0 nil)))
+      (core/config-tie config))))
+
+;; ---- Entry ----
+
+;; Read the fixtures and check them.
+(def- load-config ((path str)) -> core/Config !fs
+  (match (core/parse-config (read-regular path 16777216 t))
+    ((res/Ok config) config)
+    ((res/Err e) (error (cat "malformed fixtures " path ": " e)))))
+
+;; Check what a run needs before it starts, and explain options without effect.
+(def- preflight ((o core/Options) (sim bool) (bench bool) (root str) (path str)) -> bool (!io !fs !try)
+  (let* ((json (core/options-out-json o)) (png (core/options-sim-png o)) (obj (core/options-alien-obj o)) (web (core/options-web-dir o))
+         (json-id (check-output-id json)))
+    (if (not (fd-admits 1 0)) (error "cannot write to standard output"))
+    (if (and (not (equal json-id "")) (not (equal png "")))
+      (let ((png-id (if sim (check-output-id png) (try-output-id png)))
+            (nav-id (if sim (check-output-id (core/nav-png png)) (try-output-id (core/nav-png png)))))
+        (if (or (equal json-id png-id) (equal json-id nav-id))
+          (error "--out-json and --sim-png name the same file"))))
+    (cond
+      (sim (if (equal json-id "") (progn (check-output-id png) (check-output-id (core/nav-png png))))
+           (tool "xcrun" path)
+           (app-version web))
+      ((not (and (equal png "") (equal web ""))) (complain "note: the Safari check needs both --web-dir and --sim-png")))
+    (cond
+      (bench (tool "clang" path) (if (not (sh/file-p obj)) (error (cat "not a file: " obj))))
+      ((not (equal obj "")) (complain "note: --alien-obj has an effect only on macOS")))
+    (if (and (or sim bench) (not (runnable-p (core/join root "build/alien"))))
+      (error (cat "missing tool: " (core/join root "build/alien"))))
+    t))
+
+;; Result of the Safari check, if it ran, and members of the report about the shootout, if it ran.
+(struct Parts (safari (? (pair bool core/Json))) (shootout (list (pair str core/Json))))
+
+;; Compile the server and run the parts that were asked for.
+(def- run-parts ((c Ctx) (config core/Config) (sim bool) (bench bool)) -> Parts (!io !fs !exec !actors !try)
+  (let* ((bin (build-server c)) (safari (if sim (check-safari c bin) nil)))
+    (make-parts safari (if bench (shootout c bin config) nil))))
+
+;; Run all parts, publish the report and return the exit status.
+(def- perform ((o core/Options) (script str) (path str) (tmpdir str)) -> i64 (!io !fs !exec !actors !try)
+  (let* ((root (checkout script)) (fixtures (core/options-fixtures o))
+         (config (load-config (if (null fixtures) (core/join root "bench/browser/macos/v18_fixtures.json") fixtures)))
+         (uname (tool "uname" path)) (system (line-of (list uname "-s"))) (machine (line-of (list uname "-m"))) (mac (equal system "Darwin"))
+         (release (line-of (if mac (list (tool "sw_vers" path) "-productVersion") (list uname "-r"))))
+         (sim (not (or (equal (core/options-sim-png o) "") (equal (core/options-web-dir o) ""))))
+         (bench (and mac (not (equal (core/options-alien-obj o) "")))))
+    (preflight o sim bench root path)
+    (let* ((r (if (or sim bench)
+                (with-private-dir tmpdir
+                  (lambda ((work str)) -> Parts (run-parts (make-ctx o root path work) config sim bench)))
+                (make-parts nil nil)))
+           (safari (parts-safari r))
+           (text (core/report config (core/host-name system release machine) machine (core/options-rounds o)
+                   (if (null safari) nil (cdr safari)) (parts-shootout r))))
+      (if (not (fd-admits 1 (len text))) (error "cannot write to standard output"))
+      (if (not (equal (core/options-out-json o) "")) (publish! (core/options-out-json o) text))
+      (let ((shown (say text)) (passed (or (null safari) (car safari))))
+        (if (not passed) (complain "the Mobile Safari check failed; see ios_safari_v18_smoke in the report"))
+        (if (and shown passed) 0 1)))))
+
+;; Read the command line and return the exit status.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Help) (if (say (core/help-text)) 0 1))
+    ((core/Invalid msg) (complain (cat msg "; see --help")) 2)
+    ((core/Run o)
+     (match (rio/try-result
+              (lambda () -> i64
+                (let ((env (sh/getenv-many (list "PATH" "ALIEN_SCRIPT_PATH" "TMPDIR"))))
+                  (perform o (map-get-or env "ALIEN_SCRIPT_PATH" "") (map-get-or env "PATH" "") (map-get-or env "TMPDIR" "")))))
+       ((res/Ok status) status)
+       ((res/Err e) (complain e) 1)))))

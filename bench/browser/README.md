@@ -138,3 +138,20 @@ taskset -c "$CPU" bun bench/browser/baseline_browser.mjs
 taskset -c "$CPU" node bench/browser/baseline_browser.mjs
 ./build/alien-run --lib-dir lib bench/browser/gen_browser_svgs.aln --check
 ```
+
+### WKWebView and Mobile Safari on a Mac
+
+[`run_macos_v18.aln`](macos/run_macos_v18.aln) measures AlienBrowser V18 against WKWebView on Apple Silicon and checks the web app in the booted iOS Simulator. Both parts are optional, and each needs Xcode's command-line tools.
+
+```sh
+build/alien --target aarch64-apple-darwin -O2 --lib --lib-dir lib \
+  --file bench/browser/macos/ab_v18_native_arm64.aln --out-obj ab_v18_bench_arm64.o
+build/alien-run --lib-dir lib --lib-dir bench/browser/macos bench/browser/macos/run_macos_v18.aln \
+  --alien-obj ab_v18_bench_arm64.o --web-dir "$WEB_DIR" --sim-png safari.png --out-json report.json
+```
+
+- **Shootout:** 12 rounds per page in the order AB, BA, AB and so on. Pairs that differ by at most 0.25 ms tie. Cold is the time from process start to exit, and warm that of a second frame.
+- **Report:** medians, interquartile ranges, speedups, wins, ties and losses as JSON. `page_responses` should be four per round, because no page may come from a cache.
+- **Safari check:** the home page and a deep link must be painted, every request must succeed, and the home page must not load the image decoder, script, media, reader or full engine modules. The asset version comes from `index.html` in `WEB_DIR`. A failed check still writes the report, and the exit status is 1.
+- **Files:** outputs are replaced atomically. No directory in an output path or in `TMPDIR` may be a symbolic link; `TMPDIR` must resolve without symlinks (on macOS, `/tmp`, `/var`, and `/etc` are mapped under `/private/` automatically). The web app may not contain links either.
+- **Tests:** `make test-browser-macos` runs both parts with stand-ins for the Mac programs, so it needs no Mac. It is also part of `make test-browser`.

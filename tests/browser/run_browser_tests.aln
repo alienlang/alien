@@ -792,10 +792,14 @@
          (r22 (add-res
                 (run-cmd "23. Mobile V18 AOT smoke_v18.aln (16 checks at -O1 and -O2)"
                   "./build/alien-run --lib-dir lib tests/browser/run_mobile_smokes.aln v18")
-                (if (has-bin? "node")
-                  (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types"
-                    (gate23-v18-e2e-cmd tmp))
-                  (progn (print "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n") (cons 0 1)))))
+                (add-res
+                  (run-cmd "23. V18 Mac Shootout & Mobile Safari Runner (HTTP server, 12-round schedule, PNG and request checks with stand-ins for the Mac programs)"
+                    (cat "./build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser "
+                         "tests/browser/run_macos_v18_test.aln"))
+                  (if (has-bin? "node")
+                    (run-cmd "23. AlienBrowser V18 64 MiB ImgDec Sandbox (max_pages=1024, no-eh, 0 imports), Chrome BiDi Strip, Pure V18 --caps none --strict-types"
+                      (gate23-v18-e2e-cmd tmp))
+                    (progn (print "[SKIP] 23. V18 ImgDec E2E (node not on PATH)\n") (cons 0 1))))))
          (r23 (run-cmd "24. AlienBrowser Formal Extraction Zero-Drift SHA-256 Manifest, 0-Sorry/Axiom/Mathlib Audit & 9/9 V18 Production Caller Pinning"
                 "./build/alien-run --lib-dir lib tests/browser/check_browser_extraction.aln"))
          (r24 (run-cmd "25. Industry-Standard Spec Conformance & Monotonic Layout Ratchet (69 Official WPT CSS Reftests across 14 suites + 24 html5lib-tests + Acid2 smoke + 191 Layout-Tree Box-Dump Snapshots & Invariants, -O2 + -O1 --check-contracts)"

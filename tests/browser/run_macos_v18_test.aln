@@ -1,0 +1,934 @@
+#!/usr/bin/env alien-run
+;;; tests/browser/run_macos_v18_test.aln -- Regression suite of bench/browser/macos/run_macos_v18.aln and its server:
+;;;   - the pure checks of run_macos_v18_core_checks.aln, which also compile with --caps none
+;;;   - the HTTP server on its own: pages, files, refusals, the request log, many clients, draining and its end
+;;;   - whole shootouts of 12 rounds and whole simulator runs, with programs that stand in for clang, both harnesses,
+;;;     xcrun, uname and sw_vers. The stand-ins fetch their pages from the real server over TCP.
+;;;   - faults in all of these, and links, FIFOs, size limits and write errors at the outputs and at stdout
+;;; The runner is tested compiled and through alien-run, below a path with a blank, "'" and "=". Every case must leave
+;;; its private directory empty and no process behind. No Mac, browser or Python is needed. Runs for about a minute,
+;;; because the runner waits that long for a page to appear.
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser tests/browser/run_macos_v18_test.aln
+(import result :as res)
+(import result_io :as rio)
+(import run_macos_v18_core :as core)
+(import run_macos_v18_core_checks :as checks)
+(import sh :as sh)
+(import sjson :as j)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str (? str))))
+(type Result (tuple i64 str str))
+
+;; Root of the test files, with a checkout in co, programs in bin, a web app in web and the private directories of the
+;; runner in tmp; the command under test, and its environment.
+(struct Ctx (root str) (cmd StrList) (env EnvPairs))
+
+;; ---- Helpers ----
+
+;; Raise with a label at the first failed check.
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "run_macos_v18: " label))))
+
+;; Compare texts and show both when they differ.
+(def- same ((got str) (want str) (label str)) -> bool
+  (require (equal got want) (cat label ": " (format-sexp got) "\ninstead of:\n" (format-sexp want))))
+
+;; Run a tool that prepares a case. Its failure is a failure of the test.
+(def- tool! ((argv StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd argv ""))) (require (fx= (at r 0) 0) (cat (string-join argv " ") ": " (at r 2)))))
+
+;; Path below the test directory.
+(def- in-root ((c Ctx) (rel str)) -> str (cat (ctx-root c) "/" rel))
+
+;; Same context with words in front of the command, and with more environment variables. Later ones win.
+(def- under ((c Ctx) (words StrList)) -> Ctx (make-ctx (ctx-root c) (append words (ctx-cmd c)) (ctx-env c)))
+(def- with-env ((c Ctx) (more EnvPairs)) -> Ctx (make-ctx (ctx-root c) (ctx-cmd c) (append (ctx-env c) more)))
+
+;; True when running as uid 0 (for example inside unshare -r).
+(def- is-root-p () -> bool !exec
+  (let ((r (sh/exec-cmd (list "id" "-u") ""))) (and (fx= (at r 0) 0) (equal (at r 1) "0\n"))))
+
+;; Drop capabilities when uid 0 so owner-only permission denials hold under unshare -r too.
+(def- cap-dropped ((c Ctx)) -> Ctx !exec
+  (if (is-root-p) (under c (list "setpriv" "--inh-caps=-all" "--ambient-caps=-all" "--bounding-set=-all")) c))
+
+;; Command with umask 022. The time limit ends a program that waits for a FIFO.
+(def- command ((c Ctx) (args StrList)) -> StrList
+  (append (list "timeout" "-k" "2" "240" "/bin/sh" "-c" "umask 022; exec \"$@\"" "sh") (append (ctx-cmd c) args)))
+
+;; Command lines that hold a text, of processes from the list of /proc entries.
+(def- commands-with ((text str) (names StrList) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null names)
+    acc
+    (let ((line (res/result-unwrap-or (rio/try-read-file (cat "/proc/" (car names) "/cmdline")) "")))
+      (commands-with text (cdr names) (if (fx>= (string-find line text 0) 0) (cons line acc) acc)))))
+
+;; Require that the runner left nothing: no private directory and no process.
+(def- check-clean ((c Ctx) (label str)) -> bool (!fs-ro !try)
+  (let ((left (commands-with (ctx-root c) (sys-readdir "/proc") nil)))
+    (require (null (sys-readdir-result (in-root c "tmp"))) (cat label ": left " (format-sexp (sys-readdir-result (in-root c "tmp")))))
+    (require (null left) (cat label ": still running " (format-sexp left)))))
+
+;; Run the command in a directory, and check what it leaves.
+(def- invoke ((c Ctx) (label str) (cwd str) (args StrList)) -> Result (!fs-ro !exec !try)
+  (let ((r (sh/exec-in-dir cwd (ctx-env c) (command c args) ""))) (check-clean c label) r))
+
+;; Compare exit status and both outputs exactly.
+(def- expect ((c Ctx) (label str) (args StrList) (rc i64) (out str) (err str)) -> bool (!fs-ro !exec !try)
+  (let ((r (invoke c label (in-root c "co") args)))
+    (require (and (fx= (at r 0) rc) (equal (at r 1) out) (equal (at r 2) err))
+             (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstdout:\n" (at r 1) "\ninstead of:\n" out
+                  "\nstderr:\n" (at r 2) "\ninstead of:\n" err))))
+
+;; Message of the runner.
+(def- msg ((text str)) -> str (cat "run_macos_v18.aln: " text "\n"))
+
+;; Require status 1 or 2, one message and no output.
+(def- refuses ((c Ctx) (label str) (args StrList) (rc i64) (err str)) -> bool (!fs-ro !exec !try)
+  (expect c label args rc "" (msg err)))
+
+;; Create or replace a directory.
+(def- fresh-dir ((path str)) -> str !exec
+  (progn (tool! (list "rm" "-rf" "--" path)) (tool! (list "mkdir" "-p" "--" path)) path))
+
+;; Require a regular file of mode 0644 with the given bytes.
+(def- check-file ((path str) (text str)) -> bool !fs-ro
+  (let ((st (sys-lstat path)))
+    (require (and (not (null st)) (fx= (nth 2 st) 33188)) (cat "mode of " path))
+    (require (equal (read-file path) text) (cat "content of " path))))
+
+;; ---- Stand-ins ----
+
+;; Start of the stand-ins. fetch gets a URL and requires a status. Each case has its own MOCK_DIR and one MOCK_FAULT.
+(def- mock-head () -> str
+  (cat "#!/bin/bash\nset -eu\n"
+       "fetch() {\n"
+       "  local rest=${1#http://127.0.0.1:} line\n"
+       "  exec 3<>\"/dev/tcp/127.0.0.1/${rest%%/*}\"\n"
+       "  printf 'GET /%s HTTP/1.1\\r\\nHost: 127.0.0.1\\r\\n\\r\\n' \"${rest#*/}\" >&3\n"
+       "  read -r line <&3; [[ $line == \"HTTP/1.1 $2 \"* ]]\n"
+       "  cat <&3 >/dev/null; exec 3>&-\n"
+       "}\n"))
+
+;; Both harnesses. They load the page twice, as the real ones do, and print the next warm time from a file.
+(def- harness-sh () -> str
+  (cat (mock-head)
+       "arm=${0##*/} page=${1##*/}; arm=${arm%_bench} page=${page%.html}\n"
+       "[ \"$MOCK_FAULT\" != \"$arm-fails\" ] || { echo broken >&2; exit 3; }\n"
+       "[ \"$MOCK_FAULT\" != \"$arm-garbage\" ] || { echo '{\"cold_ms\":1}'; exit 0; }\n"
+       "[ \"$MOCK_FAULT\" != \"$arm-hangs\" ] || { echo ready > \"$MOCK_DIR/hanging\"; exec sleep 60; }\n"
+       "[ \"$arm\" = ab ] || sleep 0.1\n"
+       "fetch \"$1\" 200\n"
+       "[ \"$MOCK_FAULT\" = cached ] || fetch \"$1\" 200\n"
+       "echo \"$page $arm $2\" >> \"$MOCK_DIR/order\"\n"
+       "n=$(grep -c \"^$page $arm \" \"$MOCK_DIR/order\")\n"
+       "printf '{\"cold_ms\":1.000,\"warm_ms\":[%s]}\\n' \"$(sed -n \"${n}p\" \"$MOCK_DIR/$page.$arm\")\"\n"))
+
+;; clang. It checks its source and installs the harness as the output, the last argument.
+(def- clang-sh () -> str
+  (cat (mock-head)
+       "for out; do :; done\n"
+       "[ \"$MOCK_FAULT\" != clang ] || { echo 'no Cocoa' >&2; exit 1; }\n"
+       "case \"$*\" in\n"
+       "  *' -framework WebKit '*/wk_bench.m*) grep -q 'WKWebView alloc' \"$7\";;\n"
+       "  *' -framework QuartzCore '*/ab_bench.m*'/v18.o -lm -lpthread '*) grep -q 'ab_v18_render_html_rgba(urlStr' \"$7\";;\n"
+       "  *) echo \"unexpected: $*\" >&2; exit 2;;\n"
+       "esac\n"
+       "cp -- \"$MOCK_ROOT/harness.sh\" \"$out\"\n"))
+
+;; xcrun simctl with Mobile Safari. Every screenshot is that of the page opened last.
+(def- xcrun-sh () -> str
+  (cat (mock-head)
+       "echo \"$1 $2 $3\" >> \"$MOCK_DIR/calls\"\n"
+       "opens=$(grep -c openurl \"$MOCK_DIR/calls\" || :)\n"
+       "if [ \"$2\" = io ]; then\n"
+       "  [ \"$MOCK_FAULT\" != screenshot ] || { echo 'no display' >&2; exit 4; }\n"
+       "  page=$(cat \"$MOCK_DIR/page\")\n"
+       "  [ \"$page:$MOCK_FAULT\" != home:late-paint ] || { MOCK_FAULT=; echo x >> \"$MOCK_DIR/early\"\n"
+       "    [ \"$(wc -l < \"$MOCK_DIR/early\")\" -gt 1 ] || page=starting; }\n"
+       "  case \"$page:$MOCK_FAULT\" in\n"
+       "    home:truncated | home:signature | home:tiny) page=$MOCK_FAULT;;\n"
+       "    nav:nav-unpainted) page=starting;;\n"
+       "    nav:stale-shot) exit 0;;\n"
+       "  esac\n"
+       "  exec cp -- \"$MOCK_ROOT/$page.png\" \"$5\"\n"
+       "fi\n"
+       "url=$4 base=${4%/index.html*}\n"
+       "[ \"$opens:$MOCK_FAULT\" != 1:lost ] || exit 0\n"
+       "case \"$url\" in\n"
+       "  *'?v=18.2&url=aml%3A%2F%2Fhtml-js-demo')\n"
+       "    [ \"$MOCK_FAULT\" != nav-closed ] || exit 1\n"
+       "    [ \"$opens:$MOCK_FAULT\" != 2:nav-retry ] || exit 1\n"
+       "    page=nav files='alien_browser_js.wasm?v=18.2'\n"
+       "    [ \"$MOCK_FAULT\" != late-request ] || fetch \"$(cat \"$MOCK_DIR/base\")/imgdec.wasm\" 200;;\n"
+       "  *'?v=18.2') page=home files=; echo \"$base\" > \"$MOCK_DIR/base\";;\n"
+       "  *) exit 5;;\n"
+       "esac\n"
+       "echo \"$page\" > \"$MOCK_DIR/page\"\n"
+       "for f in \"${url##*/}\" 'alien_browser_web.wasm?v=18.2' fonts/sans.ttf favicon.ico $files; do\n"
+       "  s=200; [ \"$f\" != favicon.ico ] || s=204; fetch \"$base/$f\" $s\n"
+       "done\n"
+       "case \"$page:$MOCK_FAULT\" in\n"
+       "  home:cold-script) fetch \"$base/alien_browser_js.wasm?v=18.2\" 200;;\n"
+       "  home:missing-file) fetch \"$base/absent.png\" 404;;\n"
+       "  home:idle) sleep 20 3<>\"/dev/tcp/127.0.0.1/${base##*:}\" >/dev/null 2>&1 &;;\n"
+       "  home:stuck) exec 4<>\"/dev/tcp/127.0.0.1/${base##*:}\"\n"
+       "    printf 'GET /big.bin HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&4; sleep 20 >/dev/null 2>&1 &;;\n"
+       "esac\n"
+       "[ \"$page\" != home ] || fetch \"$base/fonts/mono.ttf\" 200\n"))
+
+;; Compiler that installs the server which this suite compiled before.
+(def- alien-sh () -> str
+  (cat "#!/bin/bash\nset -eu\n[ \"$1 $2 $3\" = '--acr --strict-types -O2' ]\nfor out; do :; done\n"
+       "[ \"$MOCK_FAULT\" != check-work-mode ] || stat -c '%a' -- \"${out%/*}\" > \"$MOCK_DIR/work.mode\"\n"
+       "[ \"$MOCK_FAULT\" != alien ] || { echo 'type error'; exit 1; }\nexec cp -- \"$MOCK_ROOT/server\" \"$out\"\n"))
+
+;; uname and sw_vers.
+(def- uname-sh () -> str "#!/bin/sh\ncase $1 in -s) echo \"$MOCK_OS\";; -r) echo 6.9;; -m) echo arm64;; *) exit 1;; esac\n")
+(def- sw-vers-sh () -> str "#!/bin/sh\n[ \"$1\" = -productVersion ] && echo 26.0\n")
+
+;; Write an executable file.
+(def- write-program! ((path str) (text str)) -> bool (!fs !exec)
+  (progn (write-file path text) (tool! (list "chmod" "755" "--" path))))
+
+;; Fixtures of the reference run.
+(def- fixtures-json () -> str
+  (cat "{\"version\":\"18.0\",\"protocol\":{\"tie_band_ms\":0.25,\"order\":\"ABBA\"},\"fixtures\":["
+       "{\"id\":\"page_a\",\"suite\":\"old\",\"html\":\"<p>\\u05e9</p>\"},{\"id\":\"page-B\",\"suite\":\"new\",\"html\":\"<p>b</p>\"}]}\n"))
+
+;; Create the checkout, the web app, the screenshots and the stand-ins.
+(def- setup! ((c Ctx) (repo str)) -> bool (!fs !exec)
+  (let ((macos "co/bench/browser/macos/") (home (checks/home-png)))
+    (tool! (list "mkdir" "-p" "--" (in-root c macos) (in-root c "co/build") (in-root c "bin") (in-root c "tmp") (in-root c "web/fonts")))
+    (tool! (list "cp" "--" (cat repo "/bench/browser/macos/v18_fixtures.json") (cat repo "/bench/browser/macos/run_macos_v18_server.aln")
+                 (in-root c macos)))
+    (write-program! (in-root c "co/build/alien") (alien-sh))
+    (write-program! (in-root c "bin/clang") (clang-sh))
+    (write-program! (in-root c "bin/xcrun") (xcrun-sh))
+    (write-program! (in-root c "bin/uname") (uname-sh))
+    (write-program! (in-root c "bin/sw_vers") (sw-vers-sh))
+    (write-program! (in-root c "harness.sh") (harness-sh))
+    (write-file (in-root c "fixtures.json") (fixtures-json))
+    (write-file (in-root c "v18.o") "object")
+    (write-file (in-root c "home.png") home)
+    (write-file (in-root c "nav.png") (checks/nav-png))
+    (write-file (in-root c "starting.png") (checks/blank-png))
+    (write-file (in-root c "tiny.png") (checks/tiny-png))
+    (write-file (in-root c "truncated.png") (sub home 0 (fx/ (len home) 2)))
+    (write-file (in-root c "signature.png") (cat "X" (sub home 1 (len home))))
+    (write-file (in-root c "web/index.html") (cat "fetch(\"./alien_browser_web.wasm?v=18.2\")" (sh/rand-hex 600)))
+    (tool! (list "truncate" "-s" "1200" "--" (in-root c "web/fonts/sans.ttf") (in-root c "web/fonts/mono.ttf")
+                 (in-root c "web/imgdec.wasm")))
+    (tool! (list "truncate" "-s" "700000" "--" (in-root c "web/alien_browser_web.wasm") (in-root c "web/alien_browser_js.wasm")))
+    (tool! (list "truncate" "-s" "64M" "--" (in-root c "web/big.bin")))))
+
+;; ---- Server ----
+
+;; Send bytes to a port and return everything the server answers.
+(def- exchange ((port str) (request str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "timeout" "20" "bash" "-c" "exec 3<>\"/dev/tcp/127.0.0.1/$1\"; cat >&3; exec cat <&3" "bash" port) request)))
+    (require (fx= (at r 0) 0) (cat "client: " (at r 2)))
+    (at r 1)))
+
+;; Response to a GET of a target.
+(def- fetch ((port str) (target str)) -> str !exec
+  (exchange port (cat "GET " target " HTTP/1.1\r\nHost: 127.0.0.1:" port "\r\nAccept: \t */* \t\r\n\r\n")))
+
+;; Line from a server.
+(def- hear ((h i64)) -> str !exec
+  (let ((line (proc-read-line h))) (if (null line) (error "run_macos_v18: the server has ended") line)))
+
+;; Next n lines of a server.
+(def- hear-lines ((h i64) (n i64) (acc StrList)) -> StrList !exec
+  (if (fx<= n 0) (reverse acc) (hear-lines h (fx- n 1) (cons (hear h) acc))))
+
+;; Parsed header of a log answer from a server.
+(def- hear-log-header ((h i64)) -> core/LogHeader !exec
+  (let ((hdr (core/parse-log-header (hear h))))
+    (if (null hdr) (error "run_macos_v18: malformed log header") hdr)))
+
+;; Log of a server after its header.
+(def- hear-log ((h i64)) -> StrList !exec
+  (hear-lines h (core/logheader-count (hear-log-header h)) nil))
+
+;; Start a server. Returns its handle and port.
+(def- start-server ((c Ctx) (setup str)) -> (pair i64 str) !exec
+  (let ((h (proc-spawn (list "timeout" "120" (in-root c "server")))))
+    (proc-write h setup)
+    (let ((ready (hear h))) (require (string-eq-at ready 0 "READY ") ready) (cons h (sub ready 6 (len ready))))))
+
+;; Close the input of a server, which must end at once with status 0.
+(def- stop-server ((h i64)) -> bool (!io !exec)
+  (let* ((from (sys-time-ns)) (rc (proc-wait h)))
+    (require (fx= rc 0) (cat "status of the server: " (str rc)))
+    (require (fx< (fx- (sys-time-ns) from) 5000000000) "the server ends with its input")))
+
+;; Targets whose response must start with a status, and their entries in the log, reversed.
+(def- check-statuses ((port str) (targets StrList) (status i64) (acc StrList)) -> StrList !exec
+  (if (null targets)
+    acc
+    (let* ((r (fetch port (car targets))) (body (core/error-text status)))
+      (same r (cat (core/response-head status "text/plain" (len body)) body) (car targets))
+      (check-statuses port (cdr targets) status
+        (cons (cat "1 " (str status) " " (str (len body)) " " (str (len body)) " " (car targets)) acc)))))
+
+;; Pages of the shootout, and what a server without a web directory refuses.
+(def- check-page-server ((c Ctx)) -> bool (!io !fs !exec)
+  (let* ((s (start-server c (core/setup-lines (list (core/make-fixture "p" "s" "<p>\"\n")) ""))) (h (car s)) (port (cdr s))
+         (ok "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n<p>\"\n"))
+        (same (fetch port "/p.html?a=../b") ok "page")
+        (same (exchange port "GET /p.html HTTP/1.0\r\n\r\n") ok "page for HTTP/1.0")
+        (same (fetch port "/favicon.ico") "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" "favicon")
+        (let ((missing (check-statuses port (list "/" "/q.html" "/P.html" "/etc/passwd") 404 nil)))
+          (proc-write h "LOG\n")
+          (require (equal (hear-log h) (append (list "1 200 5 5 /p.html?a=../b" "1 200 5 5 /p.html" "1 204 0 0 /favicon.ico") (reverse missing)))
+                   "log of pages"))
+        (stop-server h)))
+
+;; Body of a response.
+(def- body-of ((response str)) -> str
+  (let ((k (string-find response "\r\n\r\n" 0))) (if (fx< k 0) "" (sub response (fx+ k 4) (len response)))))
+
+;; Files of a web directory, refusals, malformed requests, many clients at once, and draining.
+(def- check-file-server ((c Ctx)) -> bool (!io !fs !exec)
+  (let ((dir (fresh-dir (in-root c "site"))) (data (sh/rand-hex 400000)))
+    (tool! (list "mkdir" "-p" "--" (cat dir "/sub/.hidden")))
+    (write-file (cat dir "/index.html") "home")
+    (write-file (cat dir "/sub/index.html") "sub")
+    (write-file (cat dir "/sub/a.wasm") data)
+    (write-file (cat dir "/empty.css") "")
+    (write-file (in-root c "secret.txt") "secret")
+    (tool! (list "ln" "-s" "--" (in-root c "secret.txt") (cat dir "/link.txt")))
+    (tool! (list "ln" "-s" "--" (ctx-root c) (cat dir "/up")))
+    (tool! (list "mkfifo" "--" (cat dir "/fifo")))
+    (let* ((s (start-server c (core/setup-lines nil dir))) (h (car s)) (port (cdr s)) (tail "Cache-Control: no-store\r\nConnection: close\r\n\r\n"))
+          (same (fetch port "/") (cat "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 4\r\n" tail "home") "root")
+          (same (body-of (fetch port "/sub/")) "sub" "subdirectory")
+          (require (equal (fetch port "/sub/a.wasm?v=1")
+                          (cat "HTTP/1.1 200 OK\r\nContent-Type: application/wasm\r\nContent-Length: 800000\r\n" tail data)) "large file")
+          (same (fetch port "/empty.css") (cat "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 0\r\n" tail) "empty file")
+          (let* ((a (check-statuses port (list "/nope" "/sub" "/link.txt" "/up/secret.txt" "/fifo" "/index.html/x") 404 nil))
+                 (b (check-statuses port (list "/../secret.txt" "/sub/../../secret.txt" "/%2e%2e/secret.txt" "/..%2fsecret.txt" "/sub/.hidden/"
+                                               "//index.html" "/a%00b" "/sub\\a.wasm") 400 a)))
+            (proc-write h "LOG\n")
+            (require (equal (hear-log h) (append (list "1 200 4 4 /" "1 200 3 3 /sub/" "1 200 800000 800000 /sub/a.wasm?v=1" "1 200 0 0 /empty.css")
+                                                 (reverse b))) "log of files"))
+          (check-odd-clients h port data)
+          (stop-server h))))
+
+;; Clients that send no valid request, that come all at once, that stay idle, and that stop reading.
+(def- check-odd-clients ((h i64) (port str) (data str)) -> bool (!io !fs !exec)
+  (let ((malformed (cat (core/response-head 400 "text/plain" 16) "400 Bad Request\n")))
+    (same (exchange port "GET / HTTP/1.1\r\n\r\n") malformed "no Host")
+    (same (exchange port (cat "GET /a" (bytes-byte 0) " HTTP/1.1\r\nHost: a\r\n\r\n")) malformed "NUL")
+    (same (exchange port "GET / HTTP/1.1\r\nHost: a\r\nX : b\r\n\r\n") malformed "blank before a colon")
+    (same (exchange port "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\n\r\n")
+          (cat (core/response-head 405 "text/plain" 23) "405 Method Not Allowed\n") "POST")
+    (same (sub (exchange port (cat "GET / HTTP/1.1\r\nHost: a\r\nX: " (sh/rand-hex 8300) "\r\n\r\n")) 0 13) "HTTP/1.1 431 " "long head")
+    (let ((r (sh/exec-cmd
+               (list "timeout" "60" "bash" "-c"
+                     (cat "get() { exec 3<>\"/dev/tcp/127.0.0.1/$1\"; printf 'GET /sub/a.wasm HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&3; tail -c 800000 <&3 | cksum; }\n"
+                          "for i in {1..40}; do get \"$1\" & done | sort | uniq -c; wait; cksum") "bash" port) data))
+          (words (lambda ((s str)) -> str (let ((k (string-find s "40 " 0))) (if (fx< k 0) s (sub s (fx+ k 3) (len s)))))))
+      (let* ((lines (words (at r 1))) (nl (string-find lines "\n" 0)))
+        (require (and (fx> nl 0) (equal lines (cat (sub lines 0 nl) "\n" (sub lines 0 nl) "\n"))) (cat "40 clients: " (at r 1) (at r 2)))))
+    (proc-write h "LOG\n")
+    (require (fx= (len (hear-log h)) 63) "log after odd clients")
+    t))
+
+;; Start a client that sends bytes and then neither reads nor closes until its input ends. After a line of input it
+;; sends a request and prints the number of bytes that it gets.
+(def- silent-client ((port str) (request str)) -> i64 !exec
+  (let ((h (proc-spawn (list "bash" "-c" "exec 3<>\"/dev/tcp/127.0.0.1/$1\"; printf '%s' \"$2\" >&3; echo open; read -r _ || exit 0; printf 'GET / HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&3 || :; cat <&3 | wc -c" "bash" port request))))
+    (same (hear h) "open" "client")
+    h))
+
+;; A drain waits for a response that its client reads late.
+(def- check-slow-client ((c Ctx) (setup str)) -> bool (!io !exec)
+  (let* ((s (start-server c setup)) (h (car s))
+         (slow (proc-spawn (list "bash" "-c" (cat "exec 3<>\"/dev/tcp/127.0.0.1/$1\"; printf 'GET /big.bin HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&3; "
+                                                  "echo open; sleep 0.7; tail -c 67108864 <&3 | wc -c") "bash" (cdr s)))))
+    (same (hear slow) "open" "slow client")
+    (sh/exec-cmd (list "sleep" "0.3") "")
+    (proc-write h "DRAIN 20000\n")
+    (same (string-join (hear-lines h 3 nil) "|") "DRAINED 1|LOG 1 1 0|1 200 67108864 67108864 /big.bin" "drain with a slow client")
+    (same (hear slow) "67108864" "bytes for the slow client")
+    (require (fx= (proc-wait slow) 0) "slow client")
+    (stop-server h)))
+
+;; An idle connection does not delay the drain of a server, and a response that nobody reads does. A drained server
+;; accepts nothing more. Neither client keeps a server from ending. Malformed setups and commands end it with status 2.
+(def- check-drain ((c Ctx)) -> bool (!io !fs !exec)
+  (let* ((setup (core/setup-lines nil (in-root c "web"))) (a (start-server c setup)) (idle (silent-client (cdr a) ""))
+         (b (start-server c setup)) (stuck (silent-client (cdr b) "GET /big.bin HTTP/1.1\r\nHost: a\r\n\r\n"))
+         (status (lambda ((input str)) -> i64 (at (sh/exec-cmd (list "timeout" "20" (in-root c "server")) input) 0))))
+    (proc-write (car a) "DRAIN 5000\n")
+    (same (string-join (hear-lines (car a) 2 nil) " ") "DRAINED 1 LOG 0 0 0" "drain with an idle client")
+    (require (not (fx= (at (sh/exec-cmd (list "bash" "-c" "exec 3<>\"/dev/tcp/127.0.0.1/$1\"" "bash" (cdr a)) "") 0) 0)) "closed port")
+    (proc-write idle "send\n")
+    (same (hear idle) "0" "bytes for a request after the drain")
+    (proc-write (car a) "DRAIN 5000\n")
+    (same (hear (car a)) "LOG 0 0 0" "second drain")
+    (stop-server (car a))
+    (sh/exec-cmd (list "sleep" "0.3") "")
+    (proc-write (car b) "DRAIN 300\n")
+    (same (string-join (hear-lines (car b) 3 nil) "|") "DRAINED 0|LOG 1 1 0|0 0 0 0 /big.bin" "drain with a stuck client")
+    (stop-server (car b))
+    (check-slow-client c setup)
+    (proc-wait idle)
+    (proc-wait stuck)
+    (require (fx= (status "PAGE ../x \"y\"\nSTART\n") 2) "malformed setup")
+    (require (fx= (status "") 2) "no setup")
+    (require (fx= (status "START\nSTOP\n") 2) "unknown command")))
+
+;; Send n numbered requests to /p.html?i=k.
+(def- send-numbered ((port str) (i i64) (n i64)) -> bool !exec
+  (if (fx>= i n)
+    t
+    (progn
+      (same (body-of (fetch port (cat "/p.html?i=" (str i)))) "<p>" (cat "numbered " (str i)))
+      (send-numbered port (fx+ i 1) n))))
+
+;; Incremental log cursors, bounded log retention, connection cap, and truncated send detection.
+(def- check-server-bounds ((c Ctx)) -> bool (!io !fs !exec)
+  (let* ((s (start-server c "MAXLOG 4\nPAGE p \"<p>\"\nSTART\n")) (h (car s)) (port (cdr s)))
+    (send-numbered port 0 7)
+    (proc-write h "LOG 0\n")
+    (let* ((hdr0 (hear-log-header h))
+           (rows0 (hear-lines h (core/logheader-count hdr0) nil)))
+      (require (and (fx= (core/logheader-count hdr0) 4)
+                    (fx= (core/logheader-next-id hdr0) 7)
+                    (fx= (core/logheader-dropped hdr0) 3))
+               "LOG 0 after eviction reports count=4 next=7 dropped=3")
+      (require (equal rows0 (list "1 200 3 3 /p.html?i=3" "1 200 3 3 /p.html?i=4" "1 200 3 3 /p.html?i=5" "1 200 3 3 /p.html?i=6"))
+               "bounded log retains latest 4")
+      (proc-write h (cat "LOG " (str (core/logheader-next-id hdr0)) "\n"))
+      (let* ((hdr-next (hear-log-header h))
+             (rows-next (hear-lines h (core/logheader-count hdr-next) nil)))
+        (require (and (fx= (core/logheader-count hdr-next) 0)
+                      (fx= (core/logheader-next-id hdr-next) 7)
+                      (fx= (core/logheader-dropped hdr-next) 0)
+                      (null rows-next))
+                 "LOG 7 returns 0 rows with no replay")))
+    (proc-write h "LOG 2\n")
+    (let* ((hdr2 (hear-log-header h))
+           (rows2 (hear-lines h (core/logheader-count hdr2) nil)))
+      (require (and (fx= (core/logheader-count hdr2) 4)
+                    (fx= (core/logheader-next-id hdr2) 7)
+                    (fx= (core/logheader-dropped hdr2) 1)
+                    (equal rows2 (list "1 200 3 3 /p.html?i=3" "1 200 3 3 /p.html?i=4" "1 200 3 3 /p.html?i=5" "1 200 3 3 /p.html?i=6")))
+               "LOG 2 reports dropped=1 and retains latest 4"))
+    (proc-write h "LOG 5\n")
+    (let* ((hdr5 (hear-log-header h))
+           (rows5 (hear-lines h (core/logheader-count hdr5) nil)))
+      (require (and (fx= (core/logheader-count hdr5) 2)
+                    (fx= (core/logheader-next-id hdr5) 7)
+                    (fx= (core/logheader-dropped hdr5) 0)
+                    (equal rows5 (list "1 200 3 3 /p.html?i=5" "1 200 3 3 /p.html?i=6")))
+               "incremental log from cursor 5"))
+    (stop-server h))
+  ;; Connection concurrency cap: 2 idle clients hold both slots while a 3rd queues until one closes.
+  (let* ((s (start-server c "MAXCONNS 2\nPAGE p \"<p>\"\nSTART\n")) (h (car s)) (port (cdr s))
+         (c1 (silent-client port "")) (c2 (silent-client port ""))
+         (out (in-root c "queued.out"))
+         (third (proc-spawn (list "bash" "-c"
+                                  (cat "exec 3<>\"/dev/tcp/127.0.0.1/$1\"; printf 'GET /p.html HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&3; "
+                                       "cat <&3 > \"$2\"; echo done")
+                                  "bash" port out))))
+    (sh/exec-cmd (list "sleep" "0.2") "")
+    (require (or (null (sys-lstat out)) (equal (read-file out) "")) "3rd connection queued while 2 slots full")
+    (proc-wait c1)
+    (same (hear third) "done" "3rd connection served after slot freed")
+    (same (body-of (read-file out)) "<p>" "3rd connection body")
+    (require (fx= (proc-wait third) 0) "3rd client exit")
+    (proc-wait c2)
+    (stop-server h))
+  ;; Truncated server send detection: client reads 4096 bytes of 64 MiB file and disconnects.
+  (let* ((s (start-server c (core/setup-lines nil (in-root c "web")))) (h (car s)) (port (cdr s))
+         (r (sh/exec-cmd (list "timeout" "20" "bash" "-c"
+                               "exec 3<>\"/dev/tcp/127.0.0.1/$1\"; printf 'GET /big.bin HTTP/1.1\\r\\nHost: a\\r\\n\\r\\n' >&3; head -c 4096 <&3 >/dev/null; exec 3>&-"
+                               "bash" port) "")))
+    (require (fx= (at r 0) 0) "truncating client")
+    (proc-write h "DRAIN 5000\n")
+    (same (hear h) "DRAINED 1" "drain after truncated send")
+    (let* ((lines (hear-log h)) (e (if (fx= (len lines) 1) (core/parse-entry (car lines)) nil)))
+      (require (and (not (null e)) (core/entry-completed e) (fx= (core/entry-status e) 200)
+                    (fx= (core/entry-length e) 67108864) (fx< (core/entry-sent e) 67108864))
+               (cat "truncated send log entry: " (format-sexp lines))))
+    (stop-server h)))
+
+;; ---- Reports without a Mac ----
+
+;; Report of a run without parts.
+(def- plain-report ((rounds i64)) -> str
+  (cat "{\n  \"version\": \"18.0\",\n  \"host\": \"Linux-6.9-arm64\",\n  \"machine\": \"arm64\",\n  \"rounds\": " (str rounds)
+       ",\n  \"tie_band_ms\": 0.25\n}\n"))
+
+;; Command lines, notes, and fixtures that cannot be used.
+(def- check-command-line ((c Ctx)) -> bool (!fs !exec !try)
+  (let ((bad (in-root c "bad.json")) (fifo (in-root c "fixtures.fifo")))
+    (expect c "no arguments" nil 0 (plain-report 12) "")
+    (expect c "--help" (list "--help") 0 (core/help-text) "")
+    (expect c "options without effect" (list "--rounds=3" "--alien-obj" "x" "--web-dir" "x") 0 (plain-report 3)
+      (cat (msg "note: the Safari check needs both --web-dir and --sim-png") (msg "note: --alien-obj has an effect only on macOS")))
+    (refuses c "unknown option" (list "--bogus") 2 "unknown argument \"--bogus\"; see --help")
+    (refuses c "repeated option" (list "--rounds" "1" "--rounds" "2") 2 "repeated option --rounds; see --help")
+    (refuses c "repeated --help" (list "--help" "--help") 2 "repeated option --help; see --help")
+    (refuses c "invalid rounds with --help" (list "--rounds" "0" "--help") 2 "--rounds must be an integer from 1 to 10000, not \"0\"; see --help")
+    (refuses c "overflow rounds with --help" (list "--rounds" "99999999999999999999" "--help") 2
+             "--rounds must be an integer from 1 to 10000, not \"99999999999999999999\"; see --help")
+    (refuses c "rounds" (list "--rounds" "0") 2 "--rounds must be an integer from 1 to 10000, not \"0\"; see --help")
+    (refuses c "dash" (list "--out-json" "-x") 2 "missing value of --out-json; write --out-json=VALUE for a value that starts with -; see --help")
+    (write-file bad "{\"version\":\"1\",\"version\":\"2\"}")
+    (tool! (list "mkfifo" "--" fifo))
+    (refuses c "duplicate key" (list "--fixtures" bad) 1 (cat "malformed fixtures " bad ": sjson: duplicate object key at offset 15"))
+    (refuses c "missing fixtures" (list "--fixtures" "nope") 1 "cannot open nope as a regular file (errno 2)")
+    (refuses c "fixtures from a FIFO" (list "--fixtures" fifo) 1 (cat "cannot open " fifo " as a regular file (errno 22)"))
+    ;; With TMPDIR in this checkout, the compiled runner finds the checkout around itself.
+    (let ((r (invoke c "other directory" "/" nil)) (repo (sh/realpath-existing (sh/cwd))))
+      (if (not (string-eq-at (ctx-root c) 0 repo))
+        (same (at r 2) (msg "no Alien checkout around this script, the working directory or this program") "no checkout")))
+    t))
+
+;; Things in place of an output or of a directory above it, which must be refused and stay as they are.
+(def- check-odd-outputs ((c Ctx) (dir str) (victim str)) -> bool (!fs !exec !try)
+  (let* ((out (cat dir "/r.json"))
+        (special (lambda ((argv StrList)) -> bool
+                   (progn (tool! (append argv (list out)))
+                          (let ((st (sys-lstat out)))
+                            (refuses c (string-join argv " ") (list "--out-json" out) 1 (cat "not a regular file: " out))
+                            (require (equal (sys-lstat out) st) (cat "changed: " (string-join argv " "))))
+                          (tool! (list "rm" "-rf" "--" out)))))
+        (link (cat dir "-link")) (no-dir "; no part of its path may be a link"))
+    (special (list "ln" "-s" "--" victim))
+    (special (list "ln" "-s" "--" "nowhere"))
+    (special (list "ln" "-s" "--" "r.json"))
+    (special (list "mkfifo" "--"))
+    (special (list "mkdir" "--"))
+    (tool! (list "ln" "-s" "--" dir link))
+    (refuses c "link above" (list "--out-json" (cat link "/r.json")) 1 (cat "cannot open the directory of " link "/r.json (errno 20)" no-dir))
+    (refuses c "link and .." (list "--out-json" (cat link "/../r.json")) 1 (cat "cannot open the directory of " link "/../r.json (errno 20)" no-dir))
+    (refuses c "no directory" (list "--out-json" (cat dir "/x/r.json")) 1 (cat "cannot open the directory of " dir "/x/r.json (errno 2)" no-dir))
+    (require (null (sys-readdir-result dir)) "files after refusals")))
+
+;; Publish over an old report under a command that lets the write fail, or not if err is "". The old report must stay,
+;; with no other file next to it.
+(def- write-case ((c Ctx) (dir str) (label str) (words StrList) (err str)) -> bool (!fs !exec !try)
+  (let ((out (cat dir "/r.json")) (written (equal err "")))
+    (write-file out "untouched")
+    (tool! (list "chmod" "644" "--" out))
+    (expect (under c words) label (list "--out-json" out) (if written 0 1) (if written (plain-report 12) "") (if written "" (msg err)))
+    (check-file out (if written (plain-report 12) "untouched"))
+    (require (equal (sys-readdir-result dir) (list "r.json")) (cat label ": files next to the report"))
+    (tool! (list "rm" "--" out))))
+
+;; File size limits and failed system calls.
+(def- check-writes ((c Ctx) (dir str) (victim str)) -> bool (!fs !exec !try)
+  (let* ((size (len (plain-report 12))) (exceeds "output exceeds the file size limit") (failed (cat "cannot write " dir "/r.json"))
+         (limited (lambda ((limit str) (err str)) -> bool
+                    (write-case c dir (cat "limit " limit) (list "prlimit" (cat "--fsize=" limit ":") "--") err)))
+         (injected (lambda ((words StrList) (err str)) -> bool
+                     (write-case c dir (string-join words " ") (append (list "strace" "--quiet=all" "-o" "/dev/null") words) err)))
+         (script (cat "dir=$1 victim=$2; shift 2; \"$@\" & until tmp=$(compgen -G \"$dir/.v18.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                      "ln -sf -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; [ -L \"$tmp\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\""))
+         (hard-script (cat "dir=$1 victim=$2; shift 2; \"$@\" & until tmp=$(compgen -G \"$dir/.v18.*\"); do kill -0 \"$!\" || exit 98; sleep 0.01; done; "
+                           "ln -f -- \"$victim\" \"$tmp\"; rc=0; wait \"$!\" || rc=$?; [ -f \"$tmp\" ] && [ ! -L \"$tmp\" ] && [ \"$tmp\" -ef \"$victim\" ] || exit 99; rm -- \"$tmp\"; exit \"$rc\"")))
+    (limited "0" exceeds)
+    (limited (str (fx- size 1)) exceeds)
+    (limited (str size) "")
+    (limited "9223372036854775807" "")
+    (limited "9223372036854775808" exceeds)
+    (limited "18446744073709551614" exceeds)
+    (injected (list "-P" "/proc/self/limits" "-e" "inject=openat,stat,statx,newfstatat:error=ENOENT") "cannot read the file size limit")
+    (injected (list "-e" "inject=pwrite64:error=ENOSPC") failed)
+    (injected (list "-e" "inject=pwrite64:retval=0") failed)
+    (injected (list "-e" "inject=pwrite64:retval=1") failed)
+    (injected (list "-e" "inject=fdatasync:error=EIO") failed)
+    (injected (list "-e" "inject=renameat2:error=EACCES") failed)
+    ;; While the runner waits for fdatasync, a symlink or hard link to the victim takes the name of its new file. It
+    ;; must neither be published nor removed. Status 99 reports that it was.
+    (write-case c dir "substituted symlink"
+      (list "bash" "-c" script "bash" dir victim "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=2000000") failed)
+    (write-case c dir "substituted hard link"
+      (list "bash" "-c" hard-script "bash" dir victim "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fdatasync:delay_enter=2000000") failed)))
+
+;; Redirected stdout and stderr under RLIMIT_FSIZE (>, >>, 1<>, --help, 2^63, 2>, warning under tight limit) and fstat=EACCES.
+(def- check-stdio-limits ((linux Ctx) (mac Ctx) (dir str)) -> bool (!fs !exec !try)
+  (let* ((rep (plain-report 12)) (size (len rep)) (help (core/help-text)) (hsize (len help))
+         (lost (msg "cannot write to standard output"))
+         (out (cat dir "/stdout.txt")) (errf (cat dir "/stderr.txt")) (json (cat dir "/commit.json"))
+         (redir (lambda ((c Ctx) (label str) (sh-cmd str) (args StrList) (rc i64) (want-err str)) -> bool
+                  (let ((r (invoke (under c (list "/bin/sh" "-c" sh-cmd "sh")) label (in-root c "co") args)))
+                    (require (and (fx= (at r 0) rc) (equal (at r 2) want-err))
+                             (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstderr:\n" (at r 2) "\ninstead of:\n" want-err))))))
+    ;; Redirected stdout > under tight and exact RLIMIT_FSIZE.
+    (redir linux "stdout > over limit" (cat "exec prlimit --fsize=" (str (fx- size 1)) ": -- \"$@\" >\"" out "\"") nil 1 lost)
+    (same (read-file out) "" "stdout > over limit left empty")
+    (redir linux "stdout > exact limit" (cat "exec prlimit --fsize=" (str size) ": -- \"$@\" >\"" out "\"") nil 0 "")
+    (same (read-file out) rep "stdout > exact limit content")
+    ;; Redirected stdout >> onto 10 existing bytes.
+    (write-file out "0123456789")
+    (redir linux "stdout >> over limit" (cat "exec prlimit --fsize=" (str (fx+ 10 (fx- size 1))) ": -- \"$@\" >>\"" out "\"") nil 1 lost)
+    (same (read-file out) "0123456789" "stdout >> over limit untouched")
+    (redir linux "stdout >> exact limit" (cat "exec prlimit --fsize=" (str (fx+ 10 size)) ": -- \"$@\" >>\"" out "\"") nil 0 "")
+    (same (read-file out) (cat "0123456789" rep) "stdout >> exact limit content")
+    ;; Non-append 1<> overwrite at offset 0 on a 500-byte file with limit = size (< 500).
+    (tool! (list "truncate" "-s" "500" "--" out))
+    (redir linux "stdout 1<> overwrite at offset 0" (cat "exec prlimit --fsize=" (str size) ": -- \"$@\" 1<>\"" out "\"") nil 0 "")
+    (same (sub (read-file out) 0 size) rep "stdout 1<> wrote from offset 0")
+    ;; --help redirected > under tight and exact RLIMIT_FSIZE.
+    (redir linux "--help > over limit" (cat "exec prlimit --fsize=" (str (fx- hsize 1)) ": -- \"$@\" >\"" out "\"") (list "--help") 1 lost)
+    (same (read-file out) "" "--help > over limit left empty")
+    (redir linux "--help > exact limit" (cat "exec prlimit --fsize=" (str hsize) ": -- \"$@\" >\"" out "\"") (list "--help") 0 "")
+    (same (read-file out) help "--help > exact limit content")
+    ;; 2^63 limit on redirected stdout refuses cleanly (exit 1, never 153 SIGXFSZ).
+    (redir linux "stdout > 2^63 limit" (cat "exec prlimit --fsize=9223372036854775808: -- \"$@\" >\"" out "\"") nil 1 lost)
+    (same (read-file out) "" "stdout > 2^63 left empty")
+    ;; Commit-point check: --out-json is not modified if redirected stdout fails RLIMIT_FSIZE pre-check.
+    (write-file json "untouched")
+    (redir linux "commit-point stdout limit" (cat "exec prlimit --fsize=" (str (fx- size 1)) ": -- \"$@\" >\"" out "\"") (list "--out-json" json) 1 lost)
+    (same (read-file json) "untouched" "commit-point --out-json untouched")
+    ;; Redirected stderr 2> with --bogus under tight limit exits 2 (never 153).
+    (redir linux "stderr 2> --bogus tight limit" (cat "exec prlimit --fsize=5: -- \"$@\" 2>\"" errf "\"") (list "--bogus") 2 "")
+    (same (read-file errf) "" "stderr 2> --bogus left empty")
+    ;; Redirected stderr 2> with note warning under tight limit exits 0 and prints full report.
+    (let ((r (invoke (under linux (list "/bin/sh" "-c" (cat "exec prlimit --fsize=5: -- \"$@\" 2>\"" errf "\"") "sh"))
+                     "stderr 2> note tight limit" (in-root linux "co") (list "--alien-obj" "x" "--web-dir" "x"))))
+      (require (and (fx= (at r 0) 0) (equal (at r 1) rep)) (cat "stderr 2> note tight limit: " (str (at r 0))))
+      (same (read-file errf) "" "stderr 2> note left empty"))
+    ;; Redirected stderr 2>> during a shootout cached warning under tight limit: exits 0, zero leaked temp dirs.
+    (let* ((d (faulty mac "warn-limit" "cached")) (_t (write-times mac "warn-limit" (checks/reference-pages))))
+      (tool! (list "truncate" "-s" "1999995" "--" errf))
+      (let ((r (invoke (under d (list "/bin/sh" "-c" (cat "exec prlimit --fsize=2000000: -- \"$@\" 2>>\"" errf "\"") "sh"))
+                       "stderr 2>> shootout warning tight limit" (in-root mac "co") (bench-args mac "1"))))
+        (require (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "\"total_paired_trials\": 2," 0) 0))
+                 (cat "stderr 2>> shootout warning: status " (str (at r 0))))
+        (require (fx= (nth 0 (sys-lstat errf)) 1999995) "stderr 2>> warning untouched")))
+    ;; fstat=EACCES on redirected fd 1 fails closed (exit 1, file untouched).
+    (redir linux "fstat=EACCES on fd 1"
+           (cat "exec strace --quiet=all -o /dev/null -P \"" out "\" -e inject=fstat:error=EACCES -- \"$@\" >\"" out "\"") nil 1 lost)
+    (same (read-file out) "" "fstat=EACCES left empty")
+    ;; Compiled ELF regression tests against malformed /proc/self/limits and /proc/self/fdinfo/1 via mount namespace.
+    (let* ((fake-lim (cat dir "/fake_limits"))
+           (fake-fdinfo (cat dir "/fake_fdinfo"))
+           (lim-sh "set -eu; f=$1 o=$2; shift 2; exec >\"$o\"; mount --bind \"$f\" \"/proc/$$/limits\" || exit 97; exec \"$@\"")
+           (fdi-sh "set -eu; d=$1 o=$2; shift 2; exec >\"$o\"; mount --bind \"$d\" \"/proc/$$/fdinfo\" || exit 97; exec \"$@\"")
+           (check-lim (lambda ((label str) (body str) (rc i64) (want-out str) (want-err str)) -> bool
+                        (progn
+                          (write-file fake-lim body)
+                          (let ((r (invoke (under linux (list "unshare" "-r" "-m" "/bin/sh" "-c" lim-sh "sh" fake-lim out))
+                                           label (in-root linux "co") nil)))
+                            (require (and (fx= (at r 0) rc) (equal (at r 1) "") (equal (at r 2) want-err))
+                                     (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstderr:\n" (at r 2)))
+                            (same (read-file out) want-out (cat label " stdout"))))))
+           (check-fdi (lambda ((label str) (body str) (rc i64) (want-out str) (want-err str)) -> bool
+                        (progn
+                          (tool! (list "mkdir" "-p" "--" fake-fdinfo))
+                          (write-file (cat fake-fdinfo "/1") body)
+                          (let ((r (invoke (under linux (list "unshare" "-r" "-m" "/bin/sh" "-c" fdi-sh "sh" fake-fdinfo out))
+                                           label (in-root linux "co") nil)))
+                            (require (and (fx= (at r 0) rc) (equal (at r 1) "") (equal (at r 2) want-err))
+                                     (cat label ": status " (str (at r 0)) " instead of " (str rc) "\nstderr:\n" (at r 2)))
+                            (same (read-file out) want-out (cat label " stdout")))))))
+      (check-lim "proc limits positive control"
+                 "Limit                     Soft Limit           Hard Limit           Units     \nMax file size             unlimited            unlimited            bytes     \n"
+                 0 rep "")
+      (check-lim "proc limits glued unlimited" "Max file sizeunlimited unlimited bytes\n" 1 "" lost)
+      (check-lim "proc limits glued numeric" "Max file size100 100 bytes\n" 1 "" lost)
+      (check-lim "proc limits truncated after soft" "Max file size             unlimited " 1 "" lost)
+      (check-fdi "proc fdinfo positive control" "pos:\t0\nflags:\t0100001\n" 0 rep "")
+      (check-fdi "proc fdinfo unterminated flags" "pos:\t0\nflags:\t0" 1 "" lost)
+      (check-fdi "proc fdinfo unterminated pos" "flags:\t0100001\npos:\t0" 1 "" lost))
+    (tool! (list "rm" "-rf" "--" out errf json (cat dir "/fake_limits") (cat dir "/fake_fdinfo")))))
+
+;; Reports as files: relative and absolute paths from other directories, replacement of a hard link, and stdout that
+;; takes nothing.
+(def- check-outputs ((c Ctx) (mac Ctx) (script Ctx)) -> bool (!fs !exec !try)
+  (let* ((dir (fresh-dir (in-root c "out"))) (out (cat dir "/r.json")) (victim (in-root c "victim")) (lost (msg "cannot write to standard output"))
+         (full (list "sh" "-c" "exec \"$@\" >/dev/full" "sh")) (closed (list "bash" "-c" "exec > >(exit 0); wait \"$!\"; exec \"$@\"" "bash"))
+         (umask0 (list "/bin/sh" "-c" "umask 0; exec \"$@\"" "sh")))
+    (write-file victim "untouched")
+    (check-odd-outputs c dir victim)
+    (check-writes c dir victim)
+    (check-stdio-limits c mac dir)
+    (refuses c "same-file output collision" (list "--sim-png" (cat dir "/a.png") "--out-json" (cat dir "/./a.png")) 1
+             "--out-json and --sim-png name the same file")
+    (refuses c "same-file nav output collision" (list "--sim-png" (cat dir "/a.png") "--out-json" (cat dir "/./a_nav.png")) 1
+             "--out-json and --sim-png name the same file")
+    (expect (under c umask0) "umask 0 exact mode 0644" (list "--out-json" out) 0 (plain-report 12) "")
+    (check-file out (plain-report 12))
+    (let* ((dm (faulty mac "work-mode" "check-work-mode")) (_t (write-times mac "work-mode" (checks/reference-pages)))
+           (rm (invoke (under dm umask0) "umask 0 private temp dir mode 0700" (in-root mac "co") (bench-args mac "1"))))
+      (require (and (fx= (at rm 0) 0) (equal (at rm 2) ""))
+               (cat "umask 0 private temp dir: status " (str (at rm 0)) "\n" (at rm 2)))
+      (same (read-file (in-root mac "case-work-mode/work.mode")) "700\n" "private temp dir exact mode 0700 under umask 0"))
+    (tool! (list "rm" "--" out))
+    (tool! (list "ln" "--" victim out))
+    (expect c "report" (list "--out-json" out) 0 (plain-report 12) "")
+    (check-file out (plain-report 12))
+    (expect c "relative path" (list "--rounds" "7" "--out-json" "../out//./r.json") 0 (plain-report 7) "")
+    (check-file out (plain-report 7))
+    (let ((r (invoke script "script from another directory" "/" (list "--rounds" "8" "--out-json" out))))
+      (same (at r 1) (plain-report 8) (cat "script from another directory: " (at r 2))))
+    (check-file out (plain-report 8))
+    (expect (under c full) "full device" (list "--out-json" out) 1 "" lost)
+    (check-file out (plain-report 12))
+    (expect (under c closed) "closed pipe" nil 1 "" lost)
+    (expect (under c full) "full device for help" (list "--help") 1 "" lost)
+    (expect (under c closed) "closed pipe for help" (list "--help") 1 "" lost)
+    (require (equal (sys-readdir-result dir) (list "r.json")) "files next to the report")
+    (same (read-file victim) "untouched" "victim")))
+
+;; ---- Shootout ----
+
+;; Context of one case with its own directory and fault.
+(def- faulty ((c Ctx) (name str) (fault str)) -> Ctx !exec
+  (with-env c (list (cons "MOCK_DIR" (fresh-dir (in-root c (cat "case-" name)))) (cons "MOCK_FAULT" fault))))
+
+;; Numbers as lines.
+(def- number-lines ((xs (list f64)) (acc str)) -> str
+  (if (null xs) acc (number-lines (cdr xs) (cat acc (f64->str (car xs)) "\n"))))
+
+;; Write the warm times of the reference run for the harnesses.
+(def- write-times ((c Ctx) (name str) (pages (list (pair str (pair (list f64) (list f64)))))) -> bool !fs
+  (or (null pages)
+      (let ((path (in-root c (cat "case-" name "/" (car (car pages))))) (times (cdr (car pages))))
+        (write-file (cat path ".ab") (number-lines (car times) ""))
+        (write-file (cat path ".wk") (number-lines (cdr times) ""))
+        (write-times c name (cdr pages)))))
+
+;; Arguments of a shootout.
+(def- bench-args ((c Ctx) (rounds str)) -> StrList
+  (list "--fixtures" (in-root c "fixtures.json") "--alien-obj" (in-root c "v18.o") "--rounds" rounds))
+
+;; Order in which the harnesses of a page must run: AB, BA, AB and so on.
+(def- order-lines ((page str) (round i64) (rounds i64) (acc str)) -> str
+  (if (fx>= round rounds)
+    acc
+    (let ((a (cat page " ab 1\n")) (b (cat page " wk 1\n")))
+      (order-lines page (fx+ round 1) rounds (cat acc (if (fx= (fxmod round 2) 0) (cat a b) (cat b a)))))))
+
+;; A whole shootout of 12 rounds against the reference values. The cold times are real, so only their sum of results
+;; and a WebKit that sleeps 0.1 s are certain.
+(def- check-shootout ((c Ctx) (name str)) -> bool (!fs !exec !try)
+  (let* ((d (faulty c name "")) (out (in-root c (cat "case-" name "/r.json"))) (_t (write-times c name (checks/reference-pages)))
+         (r (invoke d "shootout" (in-root c "co") (append (bench-args c "12") (list "--out-json" out)))) (text (at r 1)))
+    (require (and (fx= (at r 0) 0) (equal (at r 2) "")) (cat "shootout: status " (str (at r 0)) "\n" (at r 2)))
+    (require (checks/in-order-p text (cons "\"host\": \"macOS-26.0-arm64\"," (checks/reference-summary)) 0) (cat "shootout: " text))
+    (require (checks/in-order-p text (list "\"page_a\": {\n      \"suite\": \"old\"," "\"page_responses\": 48\n" "\"page-B\": {\n      \"suite\": \"new\","
+                                           "\"page_responses\": 48\n") 0) "pages of the shootout")
+    ;; Verify WebKit cold medians reflect the real 100 ms sleep (killing warm-as-cold and 1000x unit mutants).
+    (let ((dec (j/decode text)))
+      (require (eq (car dec) 'ok) "shootout report is valid JSON")
+      (let* ((pages (j/jget-map (cdr dec) "pages" (map)))
+             ((wk-a f64) (j/jget-f64 (j/jget-map pages "page_a" (map)) "webkit_cold_median_ms" -1.0))
+             ((wk-b f64) (j/jget-f64 (j/jget-map pages "page-B" (map)) "webkit_cold_median_ms" -1.0)))
+        (require (and (not (f64< wk-a 100.0)) (f64< wk-a 30000.0) (not (f64< wk-b 100.0)) (f64< wk-b 30000.0))
+                 (cat "webkit cold medians out of [100, 30000) ms: " (f64->str wk-a) ", " (f64->str wk-b)))))
+    (check-file out text)
+    (same (read-file (in-root c (cat "case-" name "/order")))
+          (order-lines "page-B" 0 12 (order-lines "page_a" 0 12 "")) "order of the harnesses")))
+
+;; Faults of the programs that a shootout needs.
+(def- check-bench-faults ((c Ctx)) -> bool (!io !fs !exec !try)
+  (let ((failing (lambda ((fault str) (part str)) -> bool
+                   (let* ((d (faulty c "fault" fault)) (_t (write-times c "fault" (checks/reference-pages)))
+                          (r (invoke d fault (in-root c "co") (bench-args c "2"))))
+                     (require (and (fx= (at r 0) 1) (equal (at r 1) "") (string-eq-at (at r 2) 0 "run_macos_v18.aln: ")
+                                   (fx>= (string-find (at r 2) part 0) 0)) (cat fault ": " (str (at r 0)) " " (at r 1) (at r 2)))))))
+    (failing "alien" "failed with status 1\ntype error")
+    (failing "clang" "failed with status 1\nno Cocoa")
+    (failing "ab-fails" "ab_bench http://127.0.0.1:")
+    (failing "wk-fails" "failed with status 3\nbroken")
+    (failing "wk-garbage" ": cold_ms and one warm_ms must be durations")
+    (let* ((d (faulty c "fault" "cached")) (_t (write-times c "fault" (checks/reference-pages)))
+           (r (invoke d "cached" (in-root c "co") (bench-args c "2"))))
+      (same (at r 2) (cat (msg "warning: 4 complete responses for page_a, expected 8") (msg "warning: 4 complete responses for page-B, expected 8"))
+            "page from a cache"))
+    (refuses c "no object" (list "--alien-obj" "nope") 1 "not a file: nope")
+    (tool! (list "chmod" "600" "--" (in-root c "co/build/alien")))
+    (refuses c "compiler with no execute bits" (bench-args c "2") 1 (cat "missing tool: " (in-root c "co/build/alien")))
+    (tool! (list "chmod" "601" "--" (in-root c "co/build/alien")))
+    (refuses (cap-dropped c) "compiler that only others may run" (bench-args c "2") 1 (cat "missing tool: " (in-root c "co/build/alien")))
+    (tool! (list "chmod" "755" "--" (in-root c "co/build/alien")))
+    (refuses (with-env c (list (cons "PATH" (cat (in-root c "nope") ":/usr/bin")) (cons "MOCK_OS" "Linux"))) "no xcrun"
+      (list "--web-dir" (in-root c "web") "--sim-png" (in-root c "s.png")) 1 "missing tool: xcrun")
+    (require (null (sys-lstat (in-root c "s.png"))) "screenshot without xcrun")
+    (check-killed c)))
+
+;; A runner that is killed takes its server with it. It cannot remove its private directory.
+(def- check-killed ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((d (faulty c "killed" "ab-hangs"))
+         (script (cat "\"$@\" >/dev/null 2>&1 & until [ -s \"$MOCK_DIR/hanging\" ]; do kill -0 \"$!\" || exit 98; sleep 0.05; done; kill -KILL \"$!\"; "
+                      "wait \"$!\" 2>/dev/null; for i in {1..100}; do grep -qsaF -- \"$MOCK_ROOT/tmp/\" /proc/[0-9]*/cmdline || exit 0; sleep 0.05; done; exit 97"))
+         (r (sh/exec-in-dir (in-root c "co") (ctx-env d) (append (list "bash" "-c" script "bash") (append (ctx-cmd d) (bench-args c "2"))) "")))
+    (require (fx= (at r 0) 0) (cat "server of a killed runner: status " (str (at r 0)) (at r 2)))
+    (fresh-dir (in-root c "tmp"))
+    t))
+
+;; ---- Simulator ----
+
+;; One run in the simulator: its fault, exit status, and parts of its report in their order.
+(struct SimCase (fault str) (rc i64) (parts StrList))
+
+;; Runs with one fault each. The first ones pass.
+(def- sim-cases () -> (list SimCase)
+  (let ((no-paint "\"viewport_px\": [\n      0,\n      0\n    ],") (good "\"zero_cold_lazy_fetches\": true") (bad "\"zero_cold_lazy_fetches\": false"))
+    (list
+      (make-simcase "" 0
+        (list "\"viewport_px\": [\n      600,\n      600\n    ]," "\"home_hero_teal_px\": 360000," "\"nav_ready_mint_px\": 36000," "\"http_requests\": 5,"
+              "\"http_errors\": []," "\"path\": \"/index.html?v=18.2\"," "\"path\": \"/alien_browser_web.wasm?v=18.2\"," "\"bytes_sent\": 700000"
+              "\"cold_wasm_module_bytes\": 700000," "\"cold_wasm_http_responses\": 1," "\"cold_server_drained\": true,"
+              "\"cold_forbidden_fetches\": []," good))
+      (make-simcase "lost" 0 (list good))
+      (make-simcase "nav-retry" 0 (list "\"nav_open_ok\": true," good))
+      (make-simcase "late-paint" 0 (list good))
+      (make-simcase "idle" 0 (list "\"http_requests\": 5," "\"cold_server_drained\": true," good))
+      (make-simcase "stuck" 1 (list "\"path\": \"/big.bin\"," "\"completed\": false," "\"cold_server_drained\": false," bad))
+      (make-simcase "cold-script" 1 (list "\"http_errors\": []," "\"cold_forbidden_fetches\": [" "alien_browser_js.wasm" "\"status\": 200," bad))
+      (make-simcase "late-request" 1 (list "\"cold_forbidden_fetches\": [" "imgdec.wasm" bad))
+      (make-simcase "missing-file" 1 (list "\"http_errors\": [" "/absent.png" "\"status\": 404," bad))
+      (make-simcase "nav-closed" 1 (list "\"nav_open_ok\": false," "\"deep_link_js_boot_verified\": false," bad))
+      (make-simcase "nav-unpainted" 1 (list "\"cold_home_rendered_verified\": true," "\"nav_js_ready_verified\": false," bad))
+      (make-simcase "truncated" 1 (list no-paint "\"cold_home_rendered_verified\": false," bad))
+      (make-simcase "signature" 1 (list no-paint "\"cold_home_rendered_verified\": false," bad))
+      (make-simcase "tiny" 1 (list "\"viewport_px\": [\n      40,\n      40\n    ]," "\"cold_home_rendered_verified\": false," bad)))))
+
+;; Name of the directory of a case.
+(def- case-name ((s SimCase)) -> str (cat "sim-" (simcase-fault s)))
+
+;; Arguments of a simulator run whose outputs are in the directory of the case.
+(def- sim-args ((c Ctx) (name str)) -> StrList
+  (let ((dir (in-root c (cat "case-" name))))
+    (list "--web-dir" (in-root c "web") "--sim-png" (cat dir "/s.png") "--out-json" (cat dir "/r.json"))))
+
+;; Jobs of cases.
+(def- sim-jobs ((c Ctx) (cases (list SimCase)) (acc (list (tuple str StrList (? EnvPairs) (? str) i64)))) ->
+    (list (tuple str StrList (? EnvPairs) (? str) i64)) !exec
+  (if (null cases)
+    (reverse acc)
+    (let* ((name (case-name (car cases))) (d (faulty c name (simcase-fault (car cases)))))
+      (sim-jobs c (cdr cases) (cons (vec name (command d (sim-args c name)) (ctx-env d) (in-root c "co") 240) acc)))))
+
+;; Compare the result of a case: status, message, report, and both screenshots, which are the last ones taken.
+(def- check-case ((c Ctx) (s SimCase) (rc i64) (out str) (err str)) -> bool !fs-ro
+  (let* ((fault (simcase-fault s)) (dir (in-root c (cat "case-" (case-name s)))) (bad-shot (member fault (list "truncated" "signature" "tiny")))
+         (home (if (null bad-shot) "home" fault))
+         (nav (cond ((equal fault "nav-closed") "home") ((equal fault "nav-unpainted") "starting") (t "nav"))))
+    (require (and (fx= rc (simcase-rc s)) (checks/in-order-p out (simcase-parts s) 0)
+                  (equal err (if (fx= rc 0) "" (msg "the Mobile Safari check failed; see ios_safari_v18_smoke in the report"))))
+             (cat "simulator run \"" fault "\": status " (str rc) "\n" out err))
+    (check-file (cat dir "/r.json") out)
+    (check-file (cat dir "/s.png") (read-file (in-root c (cat home ".png"))))
+    (check-file (cat dir "/s_nav.png") (read-file (in-root c (cat nav ".png"))))))
+
+;; Run all cases at once, because some wait for a minute.
+(def- check-simulator ((c Ctx)) -> bool (!io !fs !exec !actors !try)
+  (let* ((cases (sim-cases)) ((results (list (tuple str i64 str str i64))) (sh/run-parallel 14 (sim-jobs c cases nil))))
+    (require (fx= (len results) (len cases)) "number of simulator runs")
+    (check-clean c "simulator runs")
+    (check-cases c cases results)))
+
+;; Compare the results of all cases.
+(def- check-cases ((c Ctx) (cases (list SimCase)) (results (list (tuple str i64 str str i64)))) -> bool !fs-ro
+  (or (null cases) (null results)
+      (let ((r (car results))) (check-case c (car cases) (at r 1) (at r 2) (at r 3)) (check-cases c (cdr cases) (cdr results)))))
+
+;; A failed screenshot ends a run without a report, and a link in place of a screenshot stops it before it starts.
+(def- check-sim-errors ((c Ctx)) -> bool (!fs !exec !try)
+  (let* ((d (faulty c "shot" "screenshot")) (dir (in-root c "case-shot")) (r (invoke d "failed screenshot" (in-root c "co") (sim-args c "shot"))))
+    (require (and (fx= (at r 0) 1) (equal (at r 1) "") (fx>= (string-find (at r 2) "failed with status 4\nno display" 0) 0)) (cat "failed screenshot: " (at r 2)))
+    (require (null (sys-lstat (cat dir "/s.png"))) "file after a failed screenshot")
+    (faulty c "shot" "")
+    (tool! (list "ln" "-s" "--" (in-root c "victim") (cat dir "/s_nav.png")))
+    (refuses d "link as a screenshot" (sim-args c "shot") 1 (cat "not a regular file: " dir "/s_nav.png"))
+    (require (null (sys-lstat (cat dir "/calls"))) "started with a link as an output")
+    (tool! (list "rm" "--" (cat dir "/s_nav.png")))
+    (refuses d "same-file sim collision before work"
+             (list "--web-dir" (in-root c "web") "--sim-png" (cat dir "/s.png") "--out-json" (cat dir "/./s.png"))
+             1 "--out-json and --sim-png name the same file")
+    (require (null (sys-lstat (cat dir "/calls"))) "started with colliding --sim-png and --out-json")
+    (let* ((ds (faulty c "stale" "stale-shot")) (rs (invoke ds "stale screenshot" (in-root c "co") (sim-args c "stale"))))
+      (require (and (fx= (at rs 0) 1) (equal (at rs 1) "") (fx>= (string-find (at rs 2) "cannot open " 0) 0)
+                    (fx>= (string-find (at rs 2) "(errno 2)" 0) 0))
+               (cat "stale screenshot: status " (str (at rs 0)) "\n" (at rs 2))))
+    (write-file (in-root c "co/bench/index.html") "<p>")
+    (refuses d "no web directory" (list "--web-dir" "nope" "--sim-png" (cat dir "/s.png")) 1 "cannot open nope/index.html as a regular file (errno 2)")
+    (refuses d "no version" (list "--web-dir" (in-root c "co/bench") "--sim-png" (cat dir "/s.png")) 1
+      (cat "no version of alien_browser_web.wasm in " (in-root c "co/bench/index.html")))))
+
+;; Compiled runner started below an unsearchable (000/600/444) parent directory must find its checkout via
+;; /proc/self/exe and clean up its private directory without consulting cwd.
+(def- check-unsearchable-mode ((c Ctx) (in-co-elf str) (mode str)) -> bool (!fs !exec !try)
+  (let* ((parent (fresh-dir (in-root c (cat "unsearch-" mode)))) (sub-dir (cat parent "/sub"))
+         (d (faulty (make-ctx (ctx-root c) (list in-co-elf) (ctx-env c)) (cat "unsearch-" mode) ""))
+         (_t (write-times c (cat "unsearch-" mode) (checks/reference-pages)))
+         (drop (if (is-root-p) "setpriv --inh-caps=-all --ambient-caps=-all --bounding-set=-all " ""))
+         (script (cat "parent=$1 sub=$2 mode=$3; shift 3; cd \"$sub\"; chmod \"$mode\" \"$parent\"; "
+                      "rc=0; " drop "\"$@\" || rc=$?; chmod 755 \"$parent\"; exit \"$rc\"")))
+    (tool! (list "mkdir" "-p" "--" sub-dir))
+    (let ((r (sh/exec-in-dir (ctx-root c) (ctx-env d)
+               (append (list "timeout" "-k" "2" "120" "/bin/sh" "-c" script "sh" parent sub-dir mode)
+                       (append (list in-co-elf) (bench-args c "1"))) "")))
+      (check-clean c (cat "unsearchable cwd " mode))
+      (require (and (fx= (at r 0) 0) (equal (at r 2) "") (fx>= (string-find (at r 1) "\"total_paired_trials\": 2," 0) 0))
+               (cat "unsearchable cwd " mode ": status " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+(def- check-unsearchable-cwd ((c Ctx) (elf str)) -> bool (!fs !exec !try)
+  (let ((in-co (in-root c "co/build/run_macos_v18")))
+    (tool! (list "cp" "--" elf in-co))
+    (check-unsearchable-mode c in-co "000")
+    (check-unsearchable-mode c in-co "600")
+    (check-unsearchable-mode c in-co "444")))
+
+;; Build an ascending list 1.0 .. n.0.
+(def- ascending-f64 ((n i64) (acc (list f64))) -> (list f64)
+  (if (fx<= n 0) acc (ascending-f64 (fx- n 1) (cons (f64 n) acc))))
+
+;; 100,000-element sorted input to select-nth must run in linear time (< 3 s).
+(def- check-selection-perf () -> bool !io
+  (let* ((xs (ascending-f64 100000 nil)) (from (sys-time-ns)) (med (core/select-nth xs 100000 50000))
+         (ms (fx/ (fx- (sys-time-ns) from) 1000000)))
+    (require (and (f64= med 50001.0) (fx< ms 3000))
+             (cat "select-nth 100000 ascending: med=" (f64->str med) " ms=" (str ms)))))
+
+;; ---- Entry ----
+
+;; Environment of all cases: a Mac without faults, and nothing from an outer alien-run.
+(def- base-env ((root str)) -> EnvPairs
+  (list (cons "LC_ALL" "C") (cons "ALIEN_SCRIPT_PATH" nil) (cons "PATH" (cat root "/bin:/usr/bin:/bin")) (cons "TMPDIR" (cat root "/tmp"))
+        (cons "MOCK_ROOT" root) (cons "MOCK_DIR" root) (cons "MOCK_FAULT" "") (cons "MOCK_OS" "Darwin")))
+
+;; Compile the server and the runner, create the stand-ins and check all cases.
+(def- exercise ((repo str) (tmp str)) -> bool (!io !fs !exec !actors !try)
+  (let* ((root (cat tmp "/it's a=b")) (elf (cat tmp "/run_macos_v18")) (src (cat repo "/bench/browser/macos/run_macos_v18.aln"))
+         (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/browser/macos")))
+         (c (make-ctx root (list elf) (base-env root))) (linux (with-env c (list (cons "MOCK_OS" "Linux"))))
+         (script (make-ctx root (append (list (cat repo "/build/alien-run")) (append libs (list src))) (base-env root))))
+    (tool! (append (list (cat repo "/build/alien")) (append libs (list "--strict-types" "-O2" "--verify-ir" "--file" src "--bin" elf))))
+    (setup! c repo)
+    (tool! (core/compile-args repo (in-root c "server")))
+    (check-selection-perf)
+    (check-page-server c)
+    (check-file-server c)
+    (check-drain c)
+    (check-server-bounds c)
+    (check-command-line linux)
+    (check-outputs linux c (with-env script (list (cons "MOCK_OS" "Linux"))))
+    (check-shootout c "elf")
+    (check-shootout script "script")
+    (check-bench-faults c)
+    (check-unsearchable-cwd c elf)
+    (check-sim-errors c)
+    (check-simulator c)))
+
+;; Run the pure checks and all cases. A missing tool is a failure, not a skipped case. The temporary directory is
+;; resolved first, because the runner refuses links.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((repo (sh/cwd)))
+    (if (and (not (null repo)) (checks/core-checks)
+             (sh/with-temp-dir "macos-v18-test" (lambda ((dir str)) -> bool (exercise repo (sh/realpath-existing dir)))))
+      (progn (print "RUN_MACOS_V18_ALL_PASSED") 0)
+      1)))

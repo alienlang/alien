@@ -1,0 +1,701 @@
+;;; tests/browser/run_macos_v18_core_checks.aln -- Pure checks of bench/browser/macos/run_macos_v18_core.aln: command
+;;; lines, paths, fixtures, HTTP requests, routes and responses, the server protocol, statistics against values computed
+;;; by hand, screenshots, the judgement of simulator runs, and the layout of reports.
+;;; Compiles with --caps none. run_macos_v18_test.aln runs them, and uses the images and reference data for whole runs.
+
+(module run_macos_v18_core_checks
+  (export core-checks in-order-p home-png nav-png blank-png tiny-png reference-pages reference-summary)
+  (import run_macos_v18_core :as core)
+  (import run_macos_v18_harness :as harness)
+  (import crypto :as crypto)
+  (import image :as img)
+  (import png :as png)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type Log (list core/Entry))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "run_macos_v18_core: " label))))
+
+  ;; Compare texts and show both when they differ.
+  (def- same ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": " (format-sexp got) " instead of " (format-sexp want))))
+
+  ;; ---- Command line and paths ----
+
+  ;; Options as one text, or the error, or "help".
+  (def- cli-text ((args StrList)) -> str
+    (match (core/parse-args args)
+      ((core/Help) "help")
+      ((core/Invalid msg) msg)
+      ((core/Run o)
+       (let ((fixtures (core/options-fixtures o)))
+         (string-join (list (if (null fixtures) "default" fixtures) (core/options-web-dir o) (core/options-alien-obj o)
+                            (str (core/options-rounds o)) (core/options-sim-png o) (core/options-out-json o)) "|")))))
+
+  ;; Command lines with their options or exact errors.
+  (def- check-cli () -> bool
+    (progn
+      (same (cli-text nil) "default|||12||" "no arguments")
+      (same (cli-text (list "--fixtures" "f" "--web-dir" "w" "--alien-obj" "o" "--rounds" "3" "--sim-png" "a.png" "--out-json" "j"))
+            "f|w|o|3|a.png|j" "separate values")
+      (same (cli-text (list "--fixtures=-f" "--web-dir=a=b" "--alien-obj=" "--rounds=10000" "--sim-png=" "--out-json=/x/-j"))
+            "-f|a=b||10000||/x/-j" "values after =")
+      (same (cli-text (list "--rounds" "1" "--help")) "help" "--help")
+      (same (cli-text (list "-h")) "help" "-h")
+      (same (cli-text (list "--help" "--help")) "repeated option --help" "repeated --help")
+      (same (cli-text (list "--help" "-h")) "repeated option --help" "repeated --help/-h")
+      (same (cli-text (list "-h" "-h")) "repeated option --help" "repeated -h")
+      (same (cli-text (list "--help" "--bogus")) "unknown argument \"--bogus\"" "an error wins over help")
+      (same (cli-text (list "--rounds" "0" "--help")) "--rounds must be an integer from 1 to 10000, not \"0\"" "invalid rounds wins over help")
+      (same (cli-text (list "--rounds" "99999999999999999999" "--help")) "--rounds must be an integer from 1 to 10000, not \"99999999999999999999\"" "overflow rounds wins over help")
+      (same (cli-text (list "--fixtures" "" "--help")) "--fixtures must not be empty" "empty fixtures wins over help")
+      (same (cli-text (list "--out-json" "dir/" "--help")) "not the path of a file: \"dir/\"" "bad output wins over help")
+      (same (cli-text (list "--sim-png" "a.png" "--out-json" "a.png" "--help")) "--out-json and --sim-png name the same file" "same output wins over help")
+      (same (cli-text (list "extra")) "unknown argument \"extra\"" "positional argument")
+      (same (cli-text (list "--round" "1")) "unknown argument \"--round\"" "abbreviation")
+      (same (cli-text (list "--rounds" "1" "--rounds=2")) "repeated option --rounds" "repeated option")
+      (same (cli-text (list "--rounds")) "missing value of --rounds" "missing value")
+      (same (cli-text (list "--web-dir" "-x")) "missing value of --web-dir; write --web-dir=VALUE for a value that starts with -" "dash")
+      (same (cli-text (list "--out-json" "--help")) "missing value of --out-json; write --out-json=VALUE for a value that starts with -" "flag")
+      (same (cli-text (list "--fixtures" "")) "--fixtures must not be empty" "empty fixtures")
+      (same (cli-text (list "--out-json" "dir/")) "not the path of a file: \"dir/\"" "directory as output")
+      (same (cli-text (list "--sim-png" "..")) "not the path of a file: \"..\"" "parent as output")
+      (same (cli-text (list "--sim-png" "a.png" "--out-json" "a.png")) "--out-json and --sim-png name the same file" "same outputs")
+      (same (cli-text (list "--sim-png" "a.png" "--out-json" "a_nav.png")) "--out-json and --sim-png name the same file" "nav output")
+      (require (string-eq-at (core/help-text) 0 "usage: run_macos_v18.aln [--help]") "help text")))
+
+  ;; Round counts that are refused.
+  (def- check-rounds ((bad StrList)) -> bool
+    (or (null bad)
+        (progn (same (cli-text (list (cat "--rounds=" (car bad))))
+                     (cat "--rounds must be an integer from 1 to 10000, not " (format-sexp (car bad))) "rounds")
+               (check-rounds (cdr bad)))))
+
+  ;; Directory and name of a path.
+  (def- split-text ((path str)) -> str
+    (let ((p (core/split-path path))) (if (null p) "none" (cat (car p) "|" (cdr p)))))
+
+  ;; Line of /proc/self/limits with a soft limit.
+  (def- limits ((soft str)) -> str
+    (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+         "Max file size             " soft "            unlimited            bytes     \n"))
+
+  ;; Names and limits of output files.
+  (def- check-paths () -> bool
+    (progn
+      (same (split-text "a") ".|a" "bare name")
+      (same (split-text "/a") "/|a" "name in the root")
+      (same (split-text "x//y/a.b") "x//y/|a.b" "nested name")
+      (same (split-text "x/.") "none" "dot")
+      (same (split-text (cat "a" (bytes-byte 0) "b")) "none" "NUL")
+      (same (core/nav-png "/x.y/shot.png") "/x.y/shot_nav.png" "nav png")
+      (same (core/nav-png "/x.y/shot") "/x.y/shot_nav.png" "nav png without suffix")
+      (same (core/nav-png ".png") ".png_nav.png" "nav png of a hidden file")
+      (same (core/nav-png "a.b.c") "a.b_nav.png" "nav png with two dots")
+      (same (core/private-path "/tmp") "/private/tmp" "bare tmp on macOS")
+      (same (core/private-path "/var") "/private/var" "bare var on macOS")
+      (same (core/private-path "/etc") "/private/etc" "bare etc on macOS")
+      (same (core/private-path "/tmp/") "/private/tmp/" "tmp slash on macOS")
+      (same (core/private-path "/var/") "/private/var/" "var slash on macOS")
+      (same (core/private-path "/etc/") "/private/etc/" "etc slash on macOS")
+      (same (core/private-path "/tmp/a") "/private/tmp/a" "tmp child on macOS")
+      (same (core/private-path "/var/folders/a") "/private/var/folders/a" "var child on macOS")
+      (same (core/private-path "/etc/hosts") "/private/etc/hosts" "etc child on macOS")
+      (same (core/private-path "/tmpx") "/tmpx" "bare tmpx untouched")
+      (same (core/private-path "/varx") "/varx" "bare varx untouched")
+      (same (core/private-path "/etcx") "/etcx" "bare etcx untouched")
+      (same (core/private-path "/tmpx/a") "/tmpx/a" "other directory")
+      (same (core/temp-base "" t) "/private/tmp" "macOS unset TMPDIR")
+      (same (core/temp-base "/tmp" t) "/private/tmp" "macOS /tmp TMPDIR")
+      (same (core/temp-base "/tmp/" t) "/private/tmp/" "macOS /tmp/ TMPDIR")
+      (same (core/temp-base "/tmp/x" t) "/private/tmp/x" "macOS /tmp/x TMPDIR")
+      (same (core/temp-base "/var" t) "/private/var" "macOS /var TMPDIR")
+      (same (core/temp-base "/etc" t) "/private/etc" "macOS /etc TMPDIR")
+      (same (core/temp-base "/tmpx" t) "/tmpx" "macOS /tmpx TMPDIR")
+      (same (core/temp-base "" nil) "/tmp" "Linux unset TMPDIR")
+      (same (core/temp-base "/tmp" nil) "/tmp" "Linux /tmp TMPDIR")
+      (same (core/temp-base "/tmp/x" nil) "/tmp/x" "Linux /tmp/x TMPDIR")
+      (same (core/plain-path "-lx") "./-lx" "path like an option")
+      (require (core/limit-admits (limits "unlimited") 1000000000000) "unlimited")
+      (require (core/limit-admits "Max file size\tunlimited\tunlimited\tbytes\n" 10) "tab-separated limits line")
+      (require (core/limit-admits "Max file size 100 18446744073709551615 bytes\n" 100) "max u64 hard limit")
+      (require (not (core/limit-admits "Max file size 100 18446744073709551615 bytes\n" 101)) "over soft with u64 hard")
+      (require (not (core/limit-admits "Max file size 100 18446744073709551616 bytes\n" 10)) "overflowing hard limit")
+      (require (not (core/limit-admits "Max file size unlimited bad bytes\n" 10)) "non-numeric hard limit")
+      (require (not (core/limit-admits "Max file sizeunlimited unlimited bytes\n" 10)) "no space after Max file size unlimited")
+      (require (not (core/limit-admits "Max file size100 100 bytes\n" 10)) "no space after Max file size numeric")
+      (require (not (core/limit-admits "Max file size             unlimited " 10)) "truncated after soft limit no newline")
+      (require (not (core/limit-admits "Max file size             unlimited \n" 10)) "missing hard limit and units")
+      (require (not (core/limit-admits "Max file size             unlimited            unlimited\n" 10)) "missing units")
+      (require (not (core/limit-admits "Max file size             unlimited            unlimited            bytes" 10)) "unterminated limits line")
+      (require (not (core/limit-admits "Max file size             unlimited            unlimited            bytes extra\n" 10)) "extra token in limits line")
+      (require (not (core/limit-admits (cat (limits "unlimited") "Max file size             0                    0                    bytes     \n") 0))
+               "duplicate Max file size lines")
+      (require (core/limit-admits (limits "10") 10) "limit of the size")
+      (require (not (core/limit-admits (limits "9") 10)) "limit below the size")
+      (require (core/limit-admits (limits "9223372036854775807") 10) "largest useful limit")
+      (require (not (core/limit-admits (limits "9223372036854775808") 10)) "limit over 2^63 - 1")
+      (require (not (core/limit-admits (limits "18446744073709551614") 0)) "largest finite limit")
+      (require (not (core/limit-admits (limits "x") 0)) "malformed limit")
+      (require (not (core/limit-admits "" 0)) "no limit")
+      (require (fx= (core/parse-count "0") 0) "parse-count 0")
+      (require (fx= (core/parse-count "999999999999999") 999999999999999) "parse-count 15 digits")
+      (require (fx= (core/parse-count "1000000000000000") -1) "parse-count 16 digits")
+      (require (fx= (core/parse-count "99999999999999999999") -1) "parse-count 20 digits")
+      (require (fx= (core/parse-count "") -1) "parse-count empty")
+      (require (fx= (core/parse-count "-1") -1) "parse-count negative")
+      (let ((trunc "pos:\t0\nflags:\t0100001\nmnt_id:\t1\n")
+            (app "pos:\t0\nflags:\t0102001\nmnt_id:\t1\n")
+            (rdwr "pos:\t50\nflags:\t0100002\nmnt_id:\t1\n"))
+        (require (core/fd-limit-admits (limits "120") trunc 500 120) "fdinfo non-append uses pos")
+        (require (not (core/fd-limit-admits (limits "119") trunc 500 120)) "fdinfo non-append over limit")
+        (require (core/fd-limit-admits (limits "620") app 500 120) "fdinfo O_APPEND uses st_size")
+        (require (not (core/fd-limit-admits (limits "619") app 500 120)) "fdinfo O_APPEND over limit")
+        (require (core/fd-limit-admits (limits "150") rdwr 500 100) "fdinfo rdwr at pos 50")
+        (require (not (core/fd-limit-admits (limits "149") rdwr 500 100)) "fdinfo rdwr at pos 50 over")
+        (require (core/fd-limit-admits (limits "620") "pos:\t0\nflags:\t02000\n" 500 120) "exact O_APPEND bit")
+        (require (core/fd-limit-admits (limits "120") "pos:\t0\nflags:\t01777\n" 500 120) "O_APPEND clear")
+        (require (core/fd-limit-admits (limits "unlimited") trunc 500 120) "fdinfo unlimited")
+        (require (not (core/fd-limit-admits (limits "unlimited") "pos:\t0\n" 500 120)) "fdinfo unlimited missing flags")
+        (require (not (core/fd-limit-admits (limits "unlimited") "pos:\t0\nflags:\t0" 0 1)) "fdinfo unterminated flags")
+        (require (not (core/fd-limit-admits (limits "unlimited") "flags:\t0100001\npos:\t0" 0 1)) "fdinfo unterminated pos")
+        (require (not (core/fd-limit-admits (limits "unlimited") "pos: 0\nflags:\t0100001\n" 0 1)) "fdinfo space after pos colon")
+        (require (not (core/fd-limit-admits (limits "unlimited") "pos:\t0\nflags: 0100001\n" 0 1)) "fdinfo space after flags colon")
+        (require (not (core/fd-limit-admits (limits "unlimited") "pos:\t 0\nflags:\t0100001\n" 0 1)) "fdinfo space after pos tab")
+        (require (not (core/fd-limit-admits "Max file sizeunlimited unlimited bytes\n" trunc 0 1)) "fdinfo rejects glued limits")
+        (require (not (core/fd-limit-admits "Max file size             unlimited " trunc 0 1)) "fdinfo rejects truncated limits")
+        (require (not (core/fd-limit-admits (limits "9223372036854775808") trunc 0 1)) "fdinfo 2^63 limit")
+        (require (not (core/fd-limit-admits (limits "9223372036854775807") "pos:\t9223372036854775807\nflags:\t0100001\n" 0 1)) "fdinfo sum overflow")
+        (require (not (core/fd-limit-admits (limits "1000") "flags:\t0100001\n" 0 1)) "fdinfo missing pos")
+        (require (not (core/fd-limit-admits (limits "1000") "xpos:\t0\nflags:\t0100001\n" 0 1)) "fdinfo non-line-start pos")
+        (require (not (core/fd-limit-admits (limits "1000") "pos:\t0\nfoo_flags:\t0102001\n" 0 1)) "fdinfo non-line-start flags")
+        (require (not (core/fd-limit-admits (limits "1000") "pos:\t0\nflags:\t0108001\n" 0 1)) "fdinfo non-octal flags")
+        (require (not (core/fd-limit-admits (limits "1000") "pos:\t0\npos:\t1\nflags:\t0100001\n" 0 1)) "fdinfo duplicate pos")
+        (require (not (core/fd-limit-admits (limits "1000") "pos:\t0\nflags:\t0100001\nflags:\t0102001\n" 0 1)) "fdinfo duplicate flags")
+        (require (not (core/fd-limit-admits (limits "1000") "pos:\t-1\nflags:\t0100001\n" 0 1)) "fdinfo negative pos"))))
+
+  ;; ---- Fixtures ----
+
+  ;; Config text with a protocol and fixtures.
+  (def- config-text ((protocol str) (fixtures str)) -> str
+    (cat "{\"version\":\"18.0\",\"protocol\":" protocol ",\"fixtures\":" fixtures "}"))
+
+  ;; Fixture record.
+  (def- fixture-text ((id str)) -> str (cat "{\"id\":\"" id "\",\"suite\":\"s\",\"title\":\"t\",\"html\":\"<p>\"}"))
+
+  ;; Error of a config, or "ok" with the number of pages.
+  (def- config-result ((text str)) -> str
+    (match (core/parse-config text) ((res/Err e) e) ((res/Ok c) (cat "ok " (str (len (core/config-fixtures c)))))))
+
+  ;; Fixture files that are accepted and refused.
+  (def- check-config () -> bool
+    (let* ((good "{\"tie_band_ms\":0.25}")
+           (with-id (lambda ((id str)) -> str (config-result (config-text good (cat "[" (fixture-text id) "]")))))
+           (with-tie (lambda ((tie str)) -> str (config-result (config-text (cat "{\"tie_band_ms\":" tie "}") (cat "[" (fixture-text "a") "]")))))
+           (bad-id "fixture 0: id must be 1 to 64 letters, digits, _ or -")
+           (bad-tie "protocol.tie_band_ms must be a number from 0 to 60000"))
+      (same (with-id "page1_A-z") "ok 1" "valid fixture")
+      (same (with-id "../x") bad-id "traversal in an id")
+      (same (with-id "a.html") bad-id "dot in an id")
+      (same (with-id "a\\u0000") bad-id "NUL in an id")
+      (same (with-id "") bad-id "empty id")
+      (same (with-tie "0") "ok 1" "zero band")
+      (same (with-tie "-0.0") "ok 1" "negative zero band")
+      (match (core/parse-config (config-text "{\"tie_band_ms\":-0.0}" (cat "[" (fixture-text "a") "]")))
+        ((res/Err e) (require nil e))
+        ((res/Ok c)
+         (require (fx>= (string-find (core/report c "Linux-6.9-x86_64" "x86_64" 1 nil nil) "\"tie_band_ms\": 0.0\n" 0) 0)
+                  "negative zero tie band normalized")))
+      (same (with-tie "-0.1") bad-tie "negative band")
+      (same (with-tie "\"1\"") bad-tie "band as text")
+      (same (with-tie "99999999999999999999999") bad-tie "huge integer")
+      (same (with-tie "1e999") "sjson: number overflows f64 range at offset 44" "overflowing number")
+      (same (config-result (config-text "{\"tie_band_ms\":1,\"tie_band_ms\":2}" "[]")) "sjson: duplicate object key at offset 46" "duplicate key")
+      (same (config-result (config-text "{\"tie_band_ms\":1,\"order\":\"AABB\"}" "[]")) "protocol.order must be ABBA" "other order")
+      (same (config-result (config-text good "[]")) "no fixtures" "no fixtures")
+      (same (config-result (config-text good "{}")) "no fixtures" "fixtures of another type")
+      (same (config-result (config-text good "[1]")) bad-id "fixture of another type")
+      (same (config-result (config-text good (cat "[" (fixture-text "a") "," (fixture-text "a") "]"))) "fixture 1: repeated id a" "repeated id")
+      (same (config-result (config-text good "[{\"id\":\"a\",\"suite\":\"s\"}]")) "fixture 0: html must have 1 to 500000 bytes" "no html")
+      (same (config-result (config-text good (cat "[{\"id\":\"a\",\"suite\":\"s\",\"html\":\"" (repeated "x" 500001) "\"}]")))
+            "fixture 0: html must have 1 to 500000 bytes" "long html")
+      (same (config-result (config-text good "[{\"id\":\"a\",\"html\":\"x\"}]")) "fixture 0: suite must be a non-empty string" "no suite")
+      (same (config-result "[]") "version must be a non-empty string" "array as config")
+      (same (config-result "{} x") "sjson: unexpected trailing content at offset 3" "trailing text")))
+
+  ;; ---- HTTP ----
+
+  ;; Outcome of a request head.
+  (def- request-text ((head str)) -> str
+    (match (core/parse-request head)
+      ((core/Fetch target) (cat "GET " target))
+      ((core/Refuse status target) (cat (str status) " " target))))
+
+  ;; Outcome of a request line and headers with a valid Host.
+  (def- line-text ((line str) (headers str)) -> str
+    (request-text (cat line "\r\nHost: 127.0.0.1:1\r\n" headers "\r\n")))
+
+  ;; Request heads that are refused with 400 without a target.
+  (def- check-malformed ((heads StrList)) -> bool
+    (or (null heads) (progn (same (request-text (car heads)) "400 " (format-sexp (car heads))) (check-malformed (cdr heads)))))
+
+  ;; Headers that make a request malformed.
+  (def- check-bad-headers ((headers StrList)) -> bool
+    (or (null headers)
+        (progn (same (line-text "GET /a HTTP/1.1" (cat (car headers) "\r\n")) "400 " (format-sexp (car headers)))
+               (check-bad-headers (cdr headers)))))
+
+  ;; Requests and refusals.
+  (def- check-requests () -> bool
+    (progn
+      (same (line-text "GET /a?b=%20 HTTP/1.1" "") "GET /a?b=%20" "plain request")
+      (same (line-text "GET /a HTTP/1.1" (cat "Accept:" " \t \t*/*\t \r\nX:\r\n")) "GET /a" "blanks around values")
+      (same (request-text "GET /a HTTP/1.0\r\n\r\n") "GET /a" "HTTP/1.0 without Host")
+      (same (line-text "GET /a HTTP/1.1" "Content-Length: 0\r\n") "GET /a" "empty body")
+      (same (line-text "HEAD /a HTTP/1.1" "") "405 /a" "HEAD")
+      (same (line-text "POST /a HTTP/1.1" "Content-Length: 0\r\n") "405 /a" "POST")
+      (same (line-text "GET /a HTTP/2.0" "") "505 " "HTTP/2.0")
+      (same (line-text "GET http://h/a HTTP/1.1" "") "400 http://h/a" "absolute target")
+      (check-malformed
+        (list "" "\r\n\r\n" "GET /a HTTP/1.1\r\n\r\n" "GET  /a HTTP/1.1\r\nHost: a\r\n\r\n" "GET /a\r\nHost: a\r\n\r\n"
+              "GET /a HTTP/1.1\nHost: a\n\n" "GET /a HTTP/1.1\r\nHost: a\r\nHost: a\r\n\r\n" "GET /a#b HTTP/1.1\r\nHost: a\r\n\r\n"
+              "GET /a HTTP/1.1\r\nHost: a\r\n\r\nx" (cat "GET /a" (bytes-byte 0) " HTTP/1.1\r\nHost: a\r\n\r\n")
+              (cat "GET /a" (bytes-byte 127) " HTTP/1.1\r\nHost: a\r\n\r\n") (cat "GET /" (bytes-byte 200) " HTTP/1.1\r\nHost: a\r\n\r\n")))
+      (check-bad-headers
+        (list "X : a" " X: a" "X" ": a" "X: a\r\n b" (cat "X: a" (bytes-byte 0)) (cat "X: a" (bytes-byte 11) "b")
+              "Content-Length: 5" "Content-Length: 1, 1" "Transfer-Encoding: chunked"))))
+
+  ;; Outcome of a target.
+  (def- route-text ((target str) (web bool)) -> str
+    (match (core/route target (put (map) "/p1.html" "<p>") web)
+      ((core/Page html) (cat "page " html))
+      ((core/NoContent) "none")
+      ((core/Static names kind) (cat (string-join names "|") " " kind))
+      ((core/Refused status) (str status))))
+
+  ;; Targets that are refused whatever the web directory holds.
+  (def- check-escapes ((targets StrList)) -> bool
+    (or (null targets) (progn (same (route-text (car targets) t) "400" (car targets)) (check-escapes (cdr targets)))))
+
+  ;; Routes and responses.
+  (def- check-routes () -> bool
+    (progn
+      (same (route-text "/p1.html?x=../.." nil) "page <p>" "page")
+      (same (route-text "/p2.html" nil) "404" "unknown page")
+      (same (route-text "/favicon.ico?v" nil) "none" "favicon")
+      (same (route-text "/" t) "index.html text/html; charset=utf-8" "root")
+      (same (route-text "/a/b.c/" t) "a|b.c|index.html text/html; charset=utf-8" "directory")
+      (same (route-text "/fonts/sans.ttf?v=1" t) "fonts|sans.ttf font/ttf" "font")
+      (same (route-text "/x_js.wasm" t) "x_js.wasm application/wasm" "Wasm")
+      (same (route-text "/a.mjs" t) "a.mjs application/javascript" "module")
+      (same (route-text "/a..b" t) "a..b application/octet-stream" "dots in a name")
+      (check-escapes (list "/.." "/../x" "/a/../x" "/a/.." "/./a" "/.git/config" "//x" "/a//b" "/%2e%2e/x" "/%2E./x" "/a%2fb" "/a%00"
+                           "/a\\b" "/..\\x" "/a:b" "/a;b" (cat "/a" (bytes-byte 1)) (cat "/a" (bytes-byte 0) ".html")))
+      (same (core/response-head 200 "text/css" 5)
+            "HTTP/1.1 200 OK\r\nContent-Type: text/css\r\nContent-Length: 5\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" "head")
+      (same (core/response-head 204 "" 0) "HTTP/1.1 204 No Content\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n" "head without body")
+      (same (core/response-head 405 "text/plain" 1)
+            (cat "HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: 1\r\nAllow: GET\r\n"
+                 "Cache-Control: no-store\r\nConnection: close\r\n\r\n") "head with Allow")))
+
+  ;; ---- Protocol ----
+
+  ;; Entry of a line as a line again, or "none".
+  (def- reparsed ((line str)) -> str
+    (let ((e (core/parse-entry line))) (if (null e) "none" (core/entry-line e))))
+
+  ;; Meaning of a setup line.
+  (def- setup-text ((line str)) -> str
+    (match (core/parse-setup line)
+      ((core/AddPage path html) (cat path "=" html))
+      ((core/WebRoot dir) (cat "web " dir))
+      ((core/MaxLog n) (cat "maxlog " (str n)))
+      ((core/MaxConns n) (cat "maxconns " (str n)))
+      ((core/Start) "start")
+      ((core/BadLine) "bad")))
+
+  ;; Meaning of a command.
+  (def- command-text ((line str)) -> str
+    (match (core/parse-command line)
+      ((core/SendLog since) (cat "log " (str since)))
+      ((core/Drain ms) (cat "drain " (str ms)))
+      ((core/Unknown) "unknown")))
+
+  ;; Parsed log header as "count|next|dropped", or "none".
+  (def- log-header-text ((line str)) -> str
+    (let ((h (core/parse-log-header line)))
+      (if (null h) "none" (cat (str (core/logheader-count h)) "|" (str (core/logheader-next-id h)) "|" (str (core/logheader-dropped h))))))
+
+  ;; Lines between runner and server.
+  (def- check-protocol () -> bool
+    (progn
+      (same (reparsed "1 200 11 10 /a?b=c") "1 200 11 10 /a?b=c\n" "entry")
+      (same (reparsed "2 200 1 1 /a") "none" "bad flag")
+      (same (reparsed "1 200 -1 1 /a") "none" "negative length")
+      (same (reparsed "1 200 1 /a") "none" "missing word")
+      (same (reparsed "1 200 1 1 /a b") "none" "extra word")
+      (same (core/log-header 4 7 3) "LOG 4 7 3\n" "log header format")
+      (same (log-header-text "LOG 4 7 3") "4|7|3" "log header")
+      (same (log-header-text "LOG 0 0 0") "0|0|0" "empty log header")
+      (same (log-header-text "LOG 12") "none" "short log header")
+      (same (log-header-text "LOG") "none" "malformed log header")
+      (same (log-header-text "LOG 5 7 3") "none" "count plus dropped exceeds next")
+      (same (log-header-text "LOG 1 2 0 0") "none" "extra log header field")
+      (same (core/setup-lines (list (core/make-fixture "a" "s" "<p>\"\n")) "") "PAGE a \"<p>\\\"\\n\"\nSTART\n" "setup of pages")
+      (same (core/setup-lines nil "/w\n") "WEB \"/w\\n\"\nSTART\n" "setup of a directory")
+      (same (setup-text "PAGE a \"<p>\\\"\\n\"") "/a.html=<p>\"\n" "page")
+      (same (setup-text "PAGE ../a \"x\"") "bad" "page with a path")
+      (same (setup-text "PAGE a \"x\",\"s\":\"y\"") "bad" "page with more JSON")
+      (same (setup-text "PAGE a") "bad" "page without text")
+      (same (setup-text "WEB \"/w\\n\"") "web /w\n" "directory")
+      (same (setup-text "WEB \"\"") "bad" "empty directory")
+      (same (setup-text "MAXLOG 4") "maxlog 4" "maxlog")
+      (same (setup-text "MAXLOG 65536") "maxlog 65536" "maxlog max")
+      (same (setup-text "MAXLOG 0") "bad" "maxlog zero")
+      (same (setup-text "MAXLOG 65537") "bad" "maxlog over")
+      (same (setup-text "MAXCONNS 2") "maxconns 2" "maxconns")
+      (same (setup-text "MAXCONNS 64") "maxconns 64" "maxconns max")
+      (same (setup-text "MAXCONNS 0") "bad" "maxconns zero")
+      (same (setup-text "MAXCONNS 65") "bad" "maxconns over")
+      (same (setup-text "START") "start" "start")
+      (same (setup-text "start") "bad" "other line")
+      (same (command-text "LOG") "log 0" "log command")
+      (same (command-text "LOG 0") "log 0" "log 0 command")
+      (same (command-text "LOG 42") "log 42" "log offset command")
+      (same (command-text "LOG -1") "unknown" "negative log offset")
+      (same (command-text "LOG x") "unknown" "malformed log offset")
+      (same (command-text "LOG 1000000001") "unknown" "huge log offset")
+      (same (command-text "DRAIN 5000") "drain 5000" "drain command")
+      (same (command-text "DRAIN 60001") "unknown" "long drain")
+      (same (command-text "DRAIN x") "unknown" "malformed drain")))
+
+  ;; ---- Statistics ----
+
+  ;; Insert x into an ascending list.
+  (def- insert ((x f64) (sorted (list f64))) -> (list f64)
+    (if (or (null sorted) (not (f64> x (car sorted)))) (cons x sorted) (cons (car sorted) (insert x (cdr sorted)))))
+
+  ;; Ascending copy, as the reference for selection.
+  (def- sorted ((xs (list f64)) (acc (list f64))) -> (list f64)
+    (if (null xs) acc (sorted (cdr xs) (insert (car xs) acc))))
+
+  ;; n numbers from a fixed generator, of span different values at most.
+  (def- numbers ((n i64) (seed i64) (span i64) (acc (list f64))) -> (list f64)
+    (if (fx= n 0)
+      acc
+      (let ((next (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648)))
+        (numbers (fx- n 1) next span (cons (f64 (fxmod (fx/ next 65536) span)) acc)))))
+
+  ;; Every rank of xs from k on agrees with the sorted list.
+  (def- ranks-agree ((xs (list f64)) (n i64) (k i64) (want (list f64))) -> bool
+    (or (null want)
+        (and (f64= (core/select-nth xs n k) (car want)) (ranks-agree xs n (fx+ k 1) (cdr want)))))
+
+  ;; Lists of 1 to n numbers with many and with few repetitions.
+  (def- check-selection ((n i64)) -> bool
+    (or (fx= n 0)
+        (let ((a (numbers n n 1000 nil)) (b (numbers n (fx+ n 7) 4 nil)))
+          (require (and (ranks-agree a n 0 (sorted a nil)) (ranks-agree b n 0 (sorted b nil))) (cat "selection from " (str n)))
+          (check-selection (fx- n 1)))))
+
+  ;; The numbers from i to n, onto acc: a descending list.
+  (def- descending ((i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx> i n) acc (descending (fx+ i 1) n (cons (f64 i) acc))))
+
+  ;; The numbers from n down to 1, onto acc: an ascending list 1.0 .. n.0.
+  (def- ascending ((n i64) (acc (list f64))) -> (list f64)
+    (if (fx<= n 0) acc (ascending (fx- n 1) (cons (f64 n) acc))))
+
+  ;; Text of a number with some digits.
+  (def- fixed-text ((x f64) (digits i64)) -> str (core/render (core/fixed x digits)))
+
+  ;; Result of a pair with a band of 0.25 ms.
+  (def- outcome-text ((ab f64) (wk f64)) -> str
+    (match (core/outcome ab wk 0.25) ((core/Won) "win") ((core/Tied) "tie") ((core/Lost) "loss")))
+
+  ;; Order, bands, quartiles, means and rounding.
+  (def- check-statistics () -> bool
+    (let ((first (lambda ((round i64)) -> str (match (car (core/arm-order round)) ((core/Alien) "A") ((core/WebKit) "B"))))
+          (big (descending 1 200001 nil))
+          (asc (ascending 40000 nil)))
+      (same (cat (first 0) (first 1) (first 2) (first 3)) "ABAB" "first arm of a round")
+      (same (outcome-text 4.0 4.25) "tie" "band above")
+      (same (outcome-text 4.25 4.0) "tie" "band below")
+      (same (outcome-text 4.0 4.0) "tie" "equal times")
+      (same (outcome-text 4.0 4.2500001) "win" "just over the band")
+      (same (outcome-text 4.2500001 4.0) "loss" "just under the band")
+      (check-selection 40)
+      (require (f64= (core/quartile big 2) 100001.0) "median of a long descending list")
+      (require (f64= (core/quartile big 1) 50001.0) "quartile of a long descending list")
+      (require (f64= (core/select-nth asc 40000 0) 1.0) "min of 40000 ascending")
+      (require (f64= (core/select-nth asc 40000 20000) 20001.0) "median of 40000 ascending")
+      (require (f64= (core/select-nth asc 40000 39999) 40000.0) "max of 40000 ascending")
+      (require (f64= (core/quartile (list 5.0) 3) 5.0) "one number")
+      (require (f64= (core/quartile (list 4.0 1.0 2.0 3.0) 2) 2.5) "median of four")
+      (require (f64= (core/quartile (list 2.86 0.76) 2) 1.81) "median rounded once, as in Python")
+      (require (f64= (core/quartile (list 4.0 1.0 2.0 3.0) 1) 1.75) "first quartile of four")
+      (require (f64= (core/quartile (list 4.0 1.0 2.0 3.0) 3) 3.25) "third quartile of four")
+      (same (fixed-text (core/geomean (list 2.0 8.0)) 6) "4.0" "geometric mean")
+      (same (fixed-text (core/geomean (list 0.0 8.0)) 2) "0.0" "geometric mean with 0")
+      (same (fixed-text (core/geomean nil) 2) "0.0" "geometric mean of nothing")
+      (same (fixed-text 5.3125 3) "5.312" "tie to even down")
+      (same (fixed-text 5.1875 3) "5.188" "tie to even up")
+      (same (fixed-text 1.005 2) "1.0" "exact binary value")
+      (same (fixed-text 0.0 3) "0.0" "zero")
+      (same (fixed-text (f64* -1.0 0.0) 3) "0.0" "negative zero")
+      (same (fixed-text -1.5 3) "0.0" "negative number")
+      (same (fixed-text (f64/ 1.0 0.0) 3) "0.0" "positive infinity")
+      (same (fixed-text (f64/ 0.0 0.0) 3) "0.0" "NaN")
+      (same (fixed-text 1234567.9996 3) "1234568.0" "carry")
+      (same (fixed-text 0.0004 3) "0.0" "small number")))
+
+  ;; Warm time of an output, or the error.
+  (def- warm-text ((text str)) -> str
+    (match (core/parse-warm-ms text) ((res/Ok ms) (f64->str ms)) ((res/Err e) e)))
+
+  ;; Outputs of a harness.
+  (def- check-harness-output () -> bool
+    (let ((bad "cold_ms and one warm_ms must be durations"))
+      (same (warm-text "{\"cold_ms\":12.345,\"warm_ms\":[1.500]}\n") "1.5" "output")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[0]}") "0.0" "whole numbers")
+      (same (warm-text "{\"cold_ms\":-0.0,\"warm_ms\":[-0.0]}") "0.0" "negative zero warm")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[1,2]}") bad "two frames")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[]}") bad "no frame")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[-1]}") bad "negative time")
+      (same (warm-text "{\"warm_ms\":[1]}") bad "no cold time")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[\"1\"]}") bad "time as text")
+      (same (warm-text "{\"cold_ms\":1,\"warm_ms\":[1000000000]}") bad "impossible time")
+      (same (warm-text "") "sjson: empty input" "no output")
+      (same (warm-text "{\"cold_ms\":nan,\"warm_ms\":[1]}") "sjson: invalid literal at offset 11" "NaN")))
+
+  ;; ---- Reference run ----
+
+  ;; Twelve rounds of a page with these warm times for AlienBrowser, whose values are 1 to 12.
+  ;;   median 6.5, first quartile 3.75, third 9.25, spread 5.5
+  ;; WebKit is 0.25 ms slower in the first 4 rounds (ties), 0.5 ms slower in the next 5 (wins), and then 0.5 ms faster
+  ;; (losses). In order: 1.25 2.5 3.25 4.5 5.5 5.5 7.25 7.5 9.5 9.5 11.5 12.25
+  ;;   median (5.5 + 7.25) / 2 = 6.375, first quartile 3.25 + 3/4 * 1.25 = 4.1875, third 9.5, spread 5.3125 -> 5.312
+  ;;   speedup 6.375 / 6.5 = 0.9808
+  ;; On the second page AlienBrowser always takes 2 ms and WebKit 8 ms: 12 wins, speedup 4.
+  ;; Geometric mean of both: sqrt(0.980769 * 4) = 1.98068
+  (def- alien-times () -> (list f64) (list 7.0 1.0 12.0 3.0 9.0 5.0 2.0 11.0 4.0 10.0 6.0 8.0))
+  (def- webkit-times () -> (list f64) (list 7.25 1.25 12.25 3.25 9.5 5.5 2.5 11.5 4.5 9.5 5.5 7.5))
+
+  ;; Warm times of the reference run as "<page> <alien> <webkit>" with one pair per round.
+  (def reference-pages () -> (list (pair str (pair (list f64) (list f64))))
+    (list (cons "page_a" (cons (alien-times) (webkit-times)))
+          (cons "page-B" (cons (list 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0 2.0)
+                               (list 8.0 8.0 8.0 8.0 8.0 8.0 8.0 8.0 8.0 8.0 8.0 8.0)))))
+
+  ;; Warm part of the report of the reference run.
+  (def reference-summary () -> StrList
+    (list "\"alien_warm_median_ms\": 6.5," "\"webkit_warm_median_ms\": 6.375," "\"warm_speedup\": 0.98," "\"alien_warm_iqr_ms\": 5.5,"
+          "\"webkit_warm_iqr_ms\": 5.312," "\"alien_warm_median_ms\": 2.0," "\"webkit_warm_median_ms\": 8.0," "\"warm_speedup\": 4.0,"
+          "\"alien_warm_iqr_ms\": 0.0," "\"webkit_warm_iqr_ms\": 0.0," "\"total_paired_trials\": 24," "\"warm_wins\": \"17/24\","
+          "\"warm_ties\": 4," "\"warm_losses\": 3," "\"warm_speedup_geomean\": 1.98"))
+
+  ;; Trials with the given warm times and cold times of 10 and 20 ms.
+  (def- trials ((ab (list f64)) (wk (list f64)) (acc (list core/Trial))) -> (list core/Trial)
+    (if (or (null ab) (null wk)) (reverse acc) (trials (cdr ab) (cdr wk) (cons (core/make-trial 10.0 20.0 (car ab) (car wk)) acc))))
+
+  ;; All parts occur in a text, one after the other.
+  (def- in-order-p ((text str) (parts StrList) (i i64)) -> bool
+    (or (null parts) (let ((k (string-find text (car parts) i))) (and (fx>= k 0) (in-order-p text (cdr parts) (fx+ k 1))))))
+
+  ;; Config with the pages of the reference run.
+  (def- reference-config () -> core/Config
+    (match (core/parse-config (config-text "{\"tie_band_ms\":0.25}" (cat "[" (fixture-text "page_a") "," (fixture-text "page-B") "]")))
+      ((res/Ok c) c)
+      ((res/Err e) (error e))))
+
+  ;; Page runs of the reference run.
+  (def- page-runs ((fixtures (list core/Fixture)) (pages (list (pair str (pair (list f64) (list f64))))) (acc (list core/PageRun)))
+      -> (list core/PageRun)
+    (if (or (null fixtures) (null pages))
+      (reverse acc)
+      (let ((times (cdr (car pages))))
+        (page-runs (cdr fixtures) (cdr pages) (cons (core/make-pagerun (car fixtures) (trials (car times) (cdr times) nil) 48) acc)))))
+
+  ;; The report of the reference run and that of a run without parts.
+  (def- check-report () -> bool
+    (let* ((c (reference-config)) (pages (page-runs (core/config-fixtures c) (reference-pages) nil))
+           (text (core/report c (core/host-name "Darwin" "26.0" "arm64") "arm64" 12 nil (core/shootout-report pages 0.25))))
+      (require (in-order-p text (reference-summary) 0) (cat "reference run: " text))
+      (require (in-order-p text (list "\"suite\": \"s\"," "\"alien_cold_median_ms\": 10.0," "\"webkit_cold_median_ms\": 20.0,"
+                                      "\"cold_speedup\": 2.0," "\"page_responses\": 48\n" "\"cold_wins\": \"24/24\"," "\"cold_ties\": 0,"
+                                      "\"cold_losses\": 0," "\"cold_speedup_geomean\": 2.0,") 0) (cat "cold times: " text))
+      (same (core/report c (core/host-name "Linux" "6.9" "x86_64") "x86_64" 1 nil nil)
+            "{\n  \"version\": \"18.0\",\n  \"host\": \"Linux-6.9-x86_64\",\n  \"machine\": \"x86_64\",\n  \"rounds\": 1,\n  \"tie_band_ms\": 0.25\n}\n"
+            "report without parts")
+      (same (core/render (core/JObj (list (cons "a\"" (core/JArr nil)) (cons "b" (core/JObj nil))
+                                          (cons "c" (core/JArr (list (core/JBool t) (core/JArr (list (core/int-json -1)))))))))
+            "{\n  \"a\\\"\": [],\n  \"b\": {},\n  \"c\": [\n    true,\n    [\n      -1\n    ]\n  ]\n}" "layout")))
+
+  ;; ---- Screenshots ----
+
+  ;; s repeated n times.
+  (def- repeated ((s str) (n i64)) -> str
+    (cond ((fx<= n 0) "") ((fx= n 1) s) (t (let ((half (repeated s (fx/ n 2)))) (cat half half (if (fx= (fxmod n 2) 1) s ""))))))
+
+  ;; n RGBA pixels of one color.
+  (def- pixels ((n i64) (r i64) (g i64) (b i64)) -> str (repeated (cat (bytes-byte r) (bytes-byte g) (bytes-byte b) (bytes-byte 255)) n))
+
+  ;; PNG of pixels with some channels of some bits.
+  (def- encode-as ((w i64) (h i64) (channels i64) (depth i64) (data str)) -> str
+    (match (img/image-make w h channels depth (u8-vec-copy-str (u8-vec-make (len data) 0) 0 data))
+      ((res/Err e) (error e))
+      ((res/Ok image) (match (png/png-encode image) ((res/Err e) (error e)) ((res/Ok bytes) bytes)))))
+
+  ;; PNG of RGBA pixels.
+  (def- encode ((w i64) (h i64) (data str)) -> str (encode-as w h 4 8 data))
+
+  ;; A painted home page (teal), a painted page behind the deep link (a tenth mint), a page without either color, and a
+  ;; home page that is too small.
+  (def home-png () -> str (encode 600 600 (pixels 360000 10 120 130)))
+  (def nav-png () -> str (encode 600 600 (cat (pixels 36000 209 250 229) (pixels 324000 15 23 42))))
+  (def blank-png () -> str (encode 600 600 (pixels 360000 15 23 42)))
+  (def tiny-png () -> str (encode 40 40 (pixels 1600 10 120 130)))
+
+  ;; Text with byte i replaced.
+  (def- with-byte ((s str) (i i64) (b i64)) -> str (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+  ;; PNG files that must count as undecodable.
+  (def- check-undecodable ((files StrList) (i i64)) -> bool
+    (or (null files)
+        (let ((s (core/decode-shot (car files))))
+          (require (and (fx= (core/shot-w s) 0) (not (core/home-painted-p s)) (not (core/nav-painted-p s))) (cat "bad PNG " (str i)))
+          (check-undecodable (cdr files) (fx+ i 1)))))
+
+  ;; Decoding and color counts.
+  (def- check-shots () -> bool
+    (let* ((home (home-png)) (n (len home)) (a (core/decode-shot home)) (b (core/decode-shot (nav-png))) (c (core/decode-shot (tiny-png)))
+           (exact (core/decode-shot (encode 500 500 (pixels 250000 45 70 170)))) (less (core/decode-shot (encode 499 500 (pixels 249500 0 160 80))))
+           (other (core/decode-shot (encode 600 600 (pixels 360000 46 120 130)))))
+      (same (core/shot-text a) "600x600" "size of the home page")
+      (same (core/shot-sha (core/decode-shot "abc")) "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" "SHA-256")
+      (require (and (fx= (core/teal-pixels a) 360000) (fx= (core/mint-pixels a) 0) (core/home-painted-p a)) "home page")
+      (require (and (fx= (core/teal-pixels b) 0) (fx= (core/mint-pixels b) 36000) (core/nav-painted-p b)) "page behind the deep link")
+      (require (and (fx= (core/shot-w c) 40) (not (core/home-painted-p c))) "tiny screenshot")
+      (require (core/home-painted-p exact) "250000 teal pixels")
+      (require (not (core/home-painted-p less)) "249500 teal pixels")
+      (require (fx= (core/teal-pixels other) 0) "color next to teal")
+      (check-undecodable
+        (list "" (sub home 0 8) (sub home 0 33) (sub home 0 (fx/ n 2)) (sub home 0 (fx- n 12)) (with-byte home 0 136) (with-byte home 4 10)
+              (with-byte home 12 74) (with-byte home 16 255) (with-byte home 19 0) (with-byte home 24 16) (with-byte home 25 3)
+              (encode-as 600 600 1 8 (repeated "z" 360000)) (encode-as 600 600 3 16 (repeated "zzzzzz" 360000)) (with-byte home (fx/ n 2) (fxxor (byte home (fx/ n 2)) 1))) 0)))
+
+  ;; ---- Simulator runs ----
+
+  ;; Finished response with all its bytes.
+  (def- done ((path str) (size i64)) -> core/Entry (core/make-entry path t 200 size size))
+
+  ;; Requests of a good home page, and of a good deep link.
+  (def- good-log () -> Log
+    (list (done "/index.html?v=18.1" 1200) (done "/alien_browser_web.wasm?v=18.1" 5000) (done "/fonts/sans.ttf" 2000)
+          (core/make-entry "/favicon.ico" t 204 0 0) (done "/fonts/mono.ttf" 2000)))
+  (def- good-nav-log () -> Log
+    (list (done "/index.html?v=18.1&url=aml%3A%2F%2Fhtml-js-demo" 1200) (done "/alien_browser_web.wasm?v=18.1" 5000)
+          (done "/alien_browser_js.wasm?v=18.1" 3000)))
+
+  ;; A run with these logs and screenshots in which all else went well.
+  (def- run-of ((log Log) (nav-log Log) (home core/Shot) (nav core/Shot)) -> core/SimRun
+    (core/make-simrun "18.1" 1 2 "/o/a.png" home nav 5000 3000 log nav-log t t t))
+
+  ;; Version that a page names, or "none".
+  (def- version-text ((html str)) -> str
+    (let ((v (core/asset-version html))) (if (null v) "none" v)))
+
+  ;; Versions of the app.
+  (def- check-versions () -> bool
+    (progn
+      (same (version-text "fetch(\"./alien_browser_web.wasm?v=18.2\")") "18.2" "version")
+      (same (version-text "alien_browser_web.wasm?v=19") "19" "version at the end")
+      (same (version-text "alien_browser_web.wasm?v=x") "none" "no digits")
+      (same (version-text "alien_browser_web.wasm?v=11111111111111111") "none" "long version")
+      (same (version-text "alien_browser_js.wasm?v=1") "none" "other module")))
+
+  ;; Require that runs fail.
+  (def- check-failing ((runs (list (pair str core/SimRun)))) -> bool
+    (or (null runs)
+        (progn (require (not (car (core/sim-report (cdr (car runs))))) (cat "accepted: " (car (car runs)))) (check-failing (cdr runs)))))
+
+  ;; Home page logs that must fail with everything else in order.
+  (def- check-bad-logs ((logs (list (pair str Log))) (home core/Shot) (nav core/Shot)) -> bool
+    (or (null logs)
+        (progn (check-failing (list (cons (car (car logs)) (run-of (cdr (car logs)) (good-nav-log) home nav))))
+               (check-bad-logs (cdr logs) home nav))))
+
+  ;; A good log with one more entry.
+  (def- plus ((e core/Entry)) -> Log (append (good-log) (list e)))
+
+  ;; The judgement of runs: one good run, and runs with one fault each.
+  (def- check-runs () -> bool
+    (let* ((home (core/decode-shot (home-png))) (nav (core/decode-shot (nav-png))) (tiny (core/decode-shot (tiny-png)))
+           (half (core/decode-shot (encode 600 600 (cat (pixels 240000 10 120 130) (pixels 120000 15 23 42)))))
+           (both (core/decode-shot (encode 600 600 (cat (pixels 355000 10 120 130) (pixels 5000 209 250 229)))))
+           (none (core/decode-shot ""))
+           (log (good-log)) (nav-log (good-nav-log)) (r (core/sim-report (run-of log nav-log home nav)))
+           (variant (lambda ((wasm i64) (js i64) (a bool) (b bool) (open bool)) -> core/SimRun
+                      (core/make-simrun "18.1" 1 2 "/o/a.png" home nav wasm js log nav-log a b open))))
+      (require (car r) "good run")
+      (require (in-order-p (core/render (cdr r))
+                 (list "\"url\": \"http://127.0.0.1:1/index.html?v=18.1\"," "\"nav_url\": \"http://127.0.0.1:2/index.html?v=18.1&url=aml%3A%2F%2Fhtml-js-demo\","
+                       "\"screenshot\": \"/o/a.png\"," "\"nav_screenshot\": \"/o/a_nav.png\"," "\"viewport_px\": [\n    600,\n    600\n  ],"
+                       "\"nav_rgb_diff_ratio\": 1.0," "\"home_hero_teal_px\": 360000," "\"nav_ready_mint_px\": 36000," "\"http_requests\": 5,"
+                       "\"http_errors\": []," "\"path\": \"/index.html?v=18.1\"," "\"phase\": \"cold\"," "\"completed\": true," "\"status\": 200,"
+                       "\"content_length\": 1200," "\"bytes_sent\": 1200" "\"phase\": \"nav\"," "\"cold_wasm_http_responses\": 1,"
+                       "\"cold_forbidden_fetches\": []," "\"zero_cold_lazy_fetches\": true") 0) (cat "record: " (core/render (cdr r))))
+      (check-bad-logs
+        (list (cons "image decoder" (plus (done "/imgdec.wasm" 9))) (cons "scripts" (plus (done "/alien_browser_js.wasm?v=18.1" 9)))
+              (cons "media" (plus (done "/alien_browser_media.wasm" 9))) (cons "reader" (plus (done "/reader_ai.mjs" 9)))
+              (cons "full engine" (plus (done "/alien_browser.wasm" 9))) (cons "other case" (plus (done "/ALIEN_BROWSER_JS.WASM" 9)))
+              (cons "missing lazy module" (plus (core/make-entry "/imgdec.wasm" t 404 0 0)))
+              (cons "error" (plus (core/make-entry "/x" t 404 0 0))) (cons "open request" (plus (core/make-entry "/x" nil 0 0 0)))
+              (cons "no index" (cdr log)) (cons "no engine" (cons (car log) (cdr (cdr log))))
+              (cons "short engine" (cons (core/make-entry "/alien_browser_web.wasm?v=18.1" t 200 5000 4999) (cons (car log) (cdr (cdr log)))))
+              (cons "other version" (cons (done "/alien_browser_web.wasm?v=17" 5000) (cons (car log) (cdr (cdr log))))) (cons "no request" nil))
+        home nav)
+      (let* ((wide-nav (core/decode-shot (encode 601 600 (cat (pixels 36000 209 250 229) (pixels 324600 15 23 42)))))
+             (tall-nav (core/decode-shot (encode 600 601 (cat (pixels 36000 209 250 229) (pixels 324600 15 23 42)))))
+             (with-nav-doc (lambda ((doc str)) -> Log (cons (done doc 1200) (cdr nav-log)))))
+        (check-failing
+          (list (cons "no script module" (run-of log (list (car nav-log)) home nav)) (cons "no deep link" (run-of log (cdr nav-log) home nav))
+                (cons "deep link wrong path" (run-of log (with-nav-doc "/other?url=aml%3A%2F%2Fhtml-js-demo") home nav))
+                (cons "deep link wrong version" (run-of log (with-nav-doc "/index.html?v=17&url=aml%3A%2F%2Fhtml-js-demo") home nav))
+                (cons "deep link extra suffix" (run-of log (with-nav-doc "/index.html?v=18.1&url=aml%3A%2F%2Fhtml-js-demo2") home nav))
+                (cons "error behind the deep link" (run-of log (append nav-log (list (core/make-entry "/x" t 404 0 0))) home nav))
+                (cons "unpainted home page" (run-of log nav-log nav nav)) (cons "unpainted deep link" (run-of log nav-log home home))
+                (cons "half painted home page" (run-of log nav-log half nav)) (cons "home page with mint" (run-of log nav-log both nav))
+                (cons "deep link like the home page" (run-of log nav-log home both))
+                (cons "nav width differs" (run-of log nav-log home wide-nav))
+                (cons "nav height differs" (run-of log nav-log home tall-nav))
+                (cons "tiny home page" (run-of log nav-log tiny nav)) (cons "bad screenshot" (run-of log nav-log none nav))
+                (cons "bad second screenshot" (run-of log nav-log home none)) (cons "missing engine" (variant 0 3000 t t t))
+                (cons "missing script module" (variant 5000 0 t t t)) (cons "open home requests" (variant 5000 3000 nil t t))
+                (cons "open deep link requests" (variant 5000 3000 t nil t)) (cons "deep link not opened" (variant 5000 3000 t t nil)))))))
+
+  ;; ---- Compilers ----
+
+  ;; Commands, and the harness sources by their SHA-256: those of the Python program that this one replaced.
+  (def- check-compilers () -> bool
+    (progn
+      (same (string-join (core/compile-args "/c" "/t/s") " ")
+            (cat "/c/build/alien --acr --strict-types -O2 --lib-dir /c/lib --lib-dir /c/bench/browser/macos --file "
+                 "/c/bench/browser/macos/run_macos_v18_server.aln --bin /t/s") "server")
+      (same (string-join (core/clang-args "cc" "a.m" nil "a") " ") "cc -O2 -fobjc-arc -framework Cocoa -framework WebKit a.m -o a" "WebKit harness")
+      (same (string-join (core/clang-args "cc" "a.m" "-x.o" "a") " ")
+            "cc -O2 -fobjc-arc -framework Cocoa -framework QuartzCore a.m ./-x.o -lm -lpthread -o a" "Alien harness")
+      (same (crypto/sha256-hex (harness/webkit-source)) "0fad1e3fc86aa309de4f551b37c2b90e5596511f13dec5f947465484d4785219" "source of the WebKit harness")
+      (same (crypto/sha256-hex (harness/alien-source)) "e28bc7013995f3fce98a66d8bcfe03b35dfe2e56452936777d5d1894966fd128" "source of the Alien harness")))
+
+  ;; Run all checks.
+  (def core-checks () -> bool
+    (progn
+      (check-cli)
+      (check-rounds (list "0" "10001" "-1" "+1" "1.5" "1e3" "" " 1" "0x10" "1_0" "99999999999999999999"))
+      (check-paths) (check-config) (check-requests) (check-routes) (check-protocol) (check-statistics) (check-harness-output)
+      (check-report) (check-shots) (check-versions) (check-runs) (check-compilers)))
+)

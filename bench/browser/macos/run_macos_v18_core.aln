@@ -1,0 +1,1000 @@
+;;; bench/browser/macos/run_macos_v18_core.aln -- Pure half of the AlienBrowser V18 shootout and Mobile Safari check.
+;;; The command line, the fixtures, HTTP requests and responses, the protocol between runner and server, the paired
+;;; schedule and its statistics, the checks of screenshots and request logs, and the JSON report.
+;;; Compiles with --caps none. run_macos_v18.aln and run_macos_v18_server.aln perform the effects.
+
+(module run_macos_v18_core
+  (export StrList script-name server-name checkout-files Cli Help Invalid Run Options options-fixtures options-web-dir
+          options-alien-obj options-rounds options-sim-png options-out-json parse-args help-text join split-path plain-path
+          nav-png private-path temp-base limit-admits fd-limit-admits
+          Fixture make-fixture fixture-id fixture-html Config config-version config-tie config-fixtures parse-config
+          Request Fetch Refuse parse-request Route Page NoContent Static Refused route response-head status-text error-text
+          Entry make-entry entry-path entry-completed entry-status entry-length entry-sent entry-line parse-entry
+          LogHeader make-logheader logheader-count logheader-next-id logheader-dropped
+          Setup AddPage WebRoot MaxLog MaxConns Start BadLine setup-lines parse-setup log-header parse-log-header Command SendLog Drain
+          Unknown parse-command parse-count
+          asset-version app-url nav-url page-url seen-p served-p count-served
+          Shot shot-w shot-sha shot-text decode-shot teal-pixels mint-pixels home-painted-p nav-painted-p SimRun make-simrun sim-report
+          Arm Alien WebKit arm-order parse-warm-ms Trial make-trial PageRun make-pagerun shootout-report select-nth
+          quartile Outcome Won Tied Lost outcome geomean fixed
+          Json JStr JNum JBool JArr JObj render int-json report host-name compile-args clang-args)
+  (import crypto :as crypto)
+  (import http1_checked :as h1)
+  (import image :as img)
+  (import macros :as m)
+  (import ml.math_pure :as mp)
+  (import png :as png)
+  (import result :as res)
+  (import sjson :as j)
+
+  (type StrList (list str))
+  (type Times (list f64))
+
+  ;; File names of the two programs, for messages and for finding their checkout.
+  (def script-name () -> str "run_macos_v18.aln")
+  (def server-name () -> str "run_macos_v18_server.aln")
+
+  ;; Files that identify a checkout, relative to its root.
+  (def checkout-files () -> StrList
+    (list "bench/browser/macos/run_macos_v18_server.aln" "bench/browser/macos/v18_fixtures.json"))
+
+  ;; ---- Paths ----
+
+  ;; Path below a directory.
+  (def join ((dir str) (rel str)) -> str
+    (cond ((equal dir "") rel)
+          ((fx= (byte dir (fx- (len dir) 1)) 47) (cat dir rel))
+          (t (cat dir "/" rel))))
+
+  ;; Index of the last byte b of s before end, or -1.
+  (def- last-index ((s str) (b i64) (end i64)) -> i64
+    (cond ((fx<= end 0) -1) ((fx= (byte s (fx- end 1)) b) (fx- end 1)) (t (last-index s b (fx- end 1)))))
+
+  ;; Directory of a path, "." or with its final slash, and the name in it. Nil when the name cannot be that of a file.
+  (def split-path ((path str)) -> (? (pair str str))
+    (let* ((slash (last-index path 47 (len path))) (name (sub path (fx+ slash 1) (len path))))
+      (if (or (equal name "") (equal name ".") (equal name "..") (fx>= (bytes-find-byte path 0 0) 0))
+        nil
+        (cons (if (fx< slash 0) "." (sub path 0 (fx+ slash 1))) name))))
+
+  ;; Path that no program takes for an option.
+  (def plain-path ((path str)) -> str
+    (if (string-eq-at path 0 "-") (cat "./" path) path))
+
+  ;; Screenshot of the deep link next to that of the home page: "a.png" gives "a_nav.png", and so does "a".
+  (def nav-png ((path str)) -> str
+    (let* ((n (len path)) (start (fx+ (last-index path 47 n) 1)) (dot (last-index path 46 n)))
+      (cat (if (and (fx> dot start) (fx< dot (fx- n 1))) (sub path 0 dot) path) "_nav.png")))
+
+  ;; macOS keeps /tmp, /var and /etc as links into /private. Name their target, because links are refused elsewhere.
+  (def private-path ((path str)) -> str
+    (if (or (equal path "/tmp") (equal path "/var") (equal path "/etc")
+            (string-eq-at path 0 "/tmp/") (string-eq-at path 0 "/var/") (string-eq-at path 0 "/etc/"))
+      (cat "/private" path)
+      path))
+
+  ;; Base directory for private temporary directories: defaults to /tmp, and maps macOS /tmp, /var and /etc under /private.
+  (def temp-base ((tmpdir str) (mac bool)) -> str
+    (let ((raw (if (equal tmpdir "") "/tmp" tmpdir)))
+      (if mac (private-path raw) raw)))
+
+  ;; True when all bytes from column i are decimal digits.
+  (def- digits-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57) (digits-p s (fx+ i 1)))))
+
+  ;; Value of 1 to 15 decimal digits, or -1.
+  (def parse-count ((s str)) -> i64
+    (if (and (fx> (len s) 0) (fx<= (len s) 15) (digits-p s 0)) (int s) -1))
+
+  ;; True when any line from column i starts with key.
+  (def- line-has-p ((s str) (key str) (i i64)) -> bool
+    (if (fx>= i (len s))
+      nil
+      (let* ((nl (bytes-find-byte s i 10)) (next (if (fx< nl 0) (len s) (fx+ nl 1))))
+        (or (string-eq-at s i key) (line-has-p s key next)))))
+
+  ;; Rest of the unique newline-terminated line that starts with key, or nil if absent, unterminated, or repeated.
+  (def- find-line-value ((s str) (key str) (i i64)) -> (? str)
+    (if (fx>= i (len s))
+      nil
+      (let ((nl (bytes-find-byte s i 10)))
+        (cond
+          ((string-eq-at s i key)
+           (if (or (fx< nl 0) (line-has-p s key (fx+ nl 1))) nil (sub s (fx+ i (len key)) nl)))
+          ((fx< nl 0) nil)
+          (t (find-line-value s key (fx+ nl 1)))))))
+
+  ;; True for horizontal whitespace (space or tab).
+  (def- hws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 9)))
+
+  ;; Index of the first byte from column i that is neither a blank nor a tab.
+  (def- skip-hws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (hws-p (byte s i))) (skip-hws s (fx+ i 1)) i))
+
+  ;; Index of the first horizontal whitespace byte from column i, or (len s).
+  (def- skip-non-hws ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (not (hws-p (byte s i)))) (skip-non-hws s (fx+ i 1)) i))
+
+  ;; True when all bytes from column i are visible ASCII (33..126).
+  (def- visible-ascii-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s)) (let ((c (byte s i))) (and (fx>= c 33) (fx<= c 126) (visible-ascii-p s (fx+ i 1))))))
+
+  ;; Decimal integer from 0 to 2^63 - 1, or nil.
+  (def- parse-u63 ((s str)) -> (? int)
+    (if (and (fx> (len s) 0) (fx<= (len s) 20) (digits-p s 0))
+      (let ((v (string-to-number s))) (if (<= v 9223372036854775807) v nil))
+      nil))
+
+  ;; Octal digits from column i into acc, or nil on any other byte.
+  (def- parse-octal-loop ((s str) (i i64) (acc int)) -> (? int)
+    (if (fx>= i (len s))
+      acc
+      (let ((c (byte s i)))
+        (if (and (fx>= c 48) (fx<= c 55))
+          (parse-octal-loop s (fx+ i 1) (+ (* acc 8) (fx- c 48)))
+          nil))))
+
+  ;; Non-empty octal integer of at most 22 digits, or nil.
+  (def- parse-octal ((s str)) -> (? int)
+    (if (and (fx> (len s) 0) (fx<= (len s) 22)) (parse-octal-loop s 0 0) nil))
+
+  ;; Start offset of the next write to a regular file fd from /proc/self/fdinfo/<fd> and its st_size, or nil. Uses
+  ;; st_size when O_APPEND (octal 02000 = 1024) is set, and pos otherwise.
+  (def- fdinfo-start ((fdinfo str) (size i64)) -> (? int)
+    (if (fx< size 0)
+      nil
+      (let ((pos-s (find-line-value fdinfo "pos:" 0))
+            (flags-s (find-line-value fdinfo "flags:" 0)))
+        (if (or (null pos-s) (null flags-s)
+                (fx= (len pos-s) 0) (not (fx= (byte pos-s 0) 9))
+                (fx= (len flags-s) 0) (not (fx= (byte flags-s 0) 9)))
+          nil
+          (let ((pos (parse-u63 (sub pos-s 1 (len pos-s))))
+                (flags (parse-octal (sub flags-s 1 (len flags-s)))))
+            (cond
+              ((or (null pos) (null flags)) nil)
+              ((= (mod (/ flags 1024) 2) 1) (+ size 0))
+              (t pos)))))))
+
+  ;; True when token is "unlimited" or a decimal integer in [0, 2^64 - 1].
+  (def- hard-limit-p ((tok str)) -> bool
+    (or (equal tok "unlimited")
+        (and (fx> (len tok) 0) (fx<= (len tok) 20) (digits-p tok 0)
+             (<= (string-to-number tok) (+ (* 9223372036854775807 2) 1)))))
+
+  ;; True when soft token is "unlimited" or a decimal integer <= 2^63 - 1 that admits need bytes. With a finite soft
+  ;; limit above 2^63 - 1, Linux ends a process at its first write to a file, so such a limit admits nothing.
+  (def- soft-token-admits ((tok str) (need int)) -> bool
+    (or (equal tok "unlimited")
+        (and (fx> (len tok) 0) (fx<= (len tok) 20) (digits-p tok 0)
+             (let ((limit (string-to-number tok))) (and (<= limit 9223372036854775807) (>= limit need))))))
+
+  ;; True when the remainder of the "Max file size" line has horizontal whitespace, a valid soft limit admitting need,
+  ;; horizontal whitespace, a valid hard limit, horizontal whitespace, a non-empty units token, and only optional trailing
+  ;; horizontal whitespace before the terminating newline.
+  (def- soft-admits ((line str) (need int)) -> bool
+    (let* ((i1 (skip-hws line 0))
+           (e1 (skip-non-hws line i1))
+           (i2 (skip-hws line e1))
+           (e2 (skip-non-hws line i2))
+           (i3 (skip-hws line e2))
+           (e3 (skip-non-hws line i3))
+           (i4 (skip-hws line e3)))
+      (and (fx> i1 0) (fx> e1 i1) (fx> i2 e1) (fx> e2 i2) (fx> i3 e2) (fx> e3 i3) (fx= i4 (len line))
+           (soft-token-admits (sub line i1 e1) need)
+           (hard-limit-p (sub line i2 e2))
+           (visible-ascii-p (sub line i3 e3) 0))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file ending at need bytes.
+  (def- limit-admits-need ((limits str) (need int)) -> bool
+    (let ((line (find-line-value limits "Max file size" 0)))
+      (and (not (null line)) (soft-admits line need))))
+
+  ;; True when RLIMIT_FSIZE, as listed in /proc/self/limits, admits a file of size bytes.
+  (def limit-admits ((limits str) (size i64)) -> bool
+    (and (fx>= size 0) (limit-admits-need limits (+ size 0))))
+
+  ;; True when writing nbytes to a regular file fd with st_size size and /proc/self/fdinfo/<fd> stays within RLIMIT_FSIZE.
+  (def fd-limit-admits ((limits str) (fdinfo str) (size i64) (nbytes i64)) -> bool
+    (if (fx< nbytes 0)
+      nil
+      (let ((start (fdinfo-start fdinfo size)))
+        (and (not (null start)) (limit-admits-need limits (+ start nbytes))))))
+
+  ;; ---- Command line ----
+
+  ;; Checked options. An empty path other than that of the fixtures counts as not given.
+  (struct Options (fixtures (? str)) (web-dir str) (alien-obj str) (rounds i64) (sim-png str) (out-json str))
+
+  ;; Result of a command line: a request for help, an error, or options.
+  (data Cli (Help) (Invalid (msg str)) (Run (options Options)))
+
+  ;; Names of all options.
+  (def- option-names () -> StrList
+    (list "--fixtures" "--web-dir" "--alien-obj" "--rounds" "--sim-png" "--out-json"))
+
+  ;; True when x is one of xs.
+  (def- member-p ((x str) (xs StrList)) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member-p x (cdr xs)))))
+
+  ;; Value of an option, or a default.
+  (def- given-or ((given (map str str)) (name str) (default str)) -> str
+    (map-get-or given name default))
+
+  ;; First output path that names no file, or nil.
+  (def- bad-output ((paths StrList)) -> (? str)
+    (cond ((null paths) nil)
+          ((and (not (equal (car paths) "")) (null (split-path (car paths)))) (car paths))
+          (t (bad-output (cdr paths)))))
+
+  ;; Check the values of the options.
+  (def- options-from ((given (map str str))) -> Cli
+    (let* ((rounds (given-or given "--rounds" "12"))
+           (n (if (fx> (len rounds) 9) -1 (parse-count rounds)))
+           (png (given-or given "--sim-png" ""))
+           (json (given-or given "--out-json" ""))
+           (bad (bad-output (list png json))))
+      (cond
+        ((or (fx< n 1) (fx> n 10000))
+         (Invalid (cat "--rounds must be an integer from 1 to 10000, not " (format-sexp rounds))))
+        ((and (has given "--fixtures") (equal (given-or given "--fixtures" "") "")) (Invalid "--fixtures must not be empty"))
+        ((not (null bad)) (Invalid (cat "not the path of a file: " (format-sexp bad))))
+        ((and (not (equal json "")) (not (equal png "")) (or (equal json png) (equal json (nav-png png))))
+         (Invalid "--out-json and --sim-png name the same file"))
+        (t (Run (make-options (if (has given "--fixtures") (given-or given "--fixtures" "") nil)
+                              (given-or given "--web-dir" "") (given-or given "--alien-obj" "") n png json))))))
+
+  ;; Collect "--name VALUE" and "--name=VALUE". An error anywhere wins over help.
+  (def- scan-args ((args StrList) (given (map str str)) (wants-help bool)) -> Cli
+    (if (null args)
+      (match (options-from given)
+        ((Invalid msg) (Invalid msg))
+        ((Help) (Help))
+        ((Run o) (if wants-help (Help) (Run o))))
+      (let* ((arg (car args)) (eq-at (string-find arg "=" 0)) (flag (if (fx< eq-at 0) arg (sub arg 0 eq-at))))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h"))
+           (if wants-help (Invalid "repeated option --help") (scan-args (cdr args) given t)))
+          ((not (member-p flag (option-names))) (Invalid (cat "unknown argument " (format-sexp arg))))
+          ((has given flag) (Invalid (cat "repeated option " flag)))
+          ((fx>= eq-at 0) (scan-args (cdr args) (put given flag (sub arg (fx+ eq-at 1) (len arg))) wants-help))
+          ((null (cdr args)) (Invalid (cat "missing value of " flag)))
+          ((string-eq-at (nth 1 args) 0 "-")
+           (Invalid (cat "missing value of " flag "; write " flag "=VALUE for a value that starts with -")))
+          (t (scan-args (cdr (cdr args)) (put given flag (nth 1 args)) wants-help))))))
+
+  ;; Parse the arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil))
+
+  ;; Help text.
+  (def help-text () -> str
+    (cat "usage: " (script-name) " [--help] [--NAME VALUE | --NAME=VALUE]...\n\n"
+         "AlienBrowser V18 Apple Silicon shootout and Mobile Safari verifier. Prints a JSON report.\n\n"
+         "  --fixtures FILE   pages of the shootout; default v18_fixtures.json next to this script\n"
+         "  --alien-obj FILE  AlienBrowser object from ab_v18_native_arm64.aln; on macOS, compare it with WKWebView\n"
+         "  --rounds N        paired trials per page, 1 to 10000; default 12\n"
+         "  --web-dir DIR     built AlienBrowser web app\n"
+         "  --sim-png FILE    with --web-dir, open the app in Mobile Safari of the booted iOS Simulator, save this\n"
+         "                    screenshot and that of a deep link in FILE's name with _nav.png, and check both and\n"
+         "                    all requests\n"
+         "  --out-json FILE   also write the report to FILE\n\n"
+         "exit status: 0 success; 1 a failed check, program or write; 2 a bad command line\n"))
+
+  ;; ---- Fixtures ----
+
+  ;; One page.
+  (struct Fixture (id str) (suite str) (html str))
+
+  ;; Version, tie band in ms, and pages.
+  (struct Config (version str) (tie f64) (fixtures (list Fixture)))
+
+  ;; True when bytes i to the end are letters, digits, "_" or "-".
+  (def- id-bytes-p ((s str) (i i64)) -> bool
+    (or (fx>= i (len s))
+        (let ((c (byte s i)))
+          (and (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+                   (fx= c 95) (fx= c 45))
+               (id-bytes-p s (fx+ i 1))))))
+
+  ;; Checked page record. The Alien harness reads a response into 512 KiB, header included.
+  (def- (fixture-from a) ((v a) (i i64)) -> (res/Result Fixture str)
+    (let (((id str) (j/jget-str v "id" "")) ((suite str) (j/jget-str v "suite" "")) ((html str) (j/jget-str v "html" ""))
+          (bad (cat "fixture " (str i) ": ")))
+      (cond
+        ((or (equal id "") (fx> (len id) 64) (not (id-bytes-p id 0)))
+         (res/Err (cat bad "id must be 1 to 64 letters, digits, _ or -")))
+        ((equal suite "") (res/Err (cat bad "suite must be a non-empty string")))
+        ((or (equal html "") (fx> (len html) 500000)) (res/Err (cat bad "html must have 1 to 500000 bytes")))
+        (t (res/Ok (make-fixture id suite html))))))
+
+  ;; Checked records from i on.
+  (def- (fixtures-from a) ((v (vec a)) (i i64) (seen (map str bool)) (acc (list Fixture))) -> (res/Result (list Fixture) str)
+    (if (fx>= i (len v))
+      (if (null acc) (res/Err "no fixtures") (res/Ok (reverse acc)))
+      (match (fixture-from (at v i) i)
+        ((res/Err e) (res/Err e))
+        ((res/Ok f)
+         (if (has seen (fixture-id f))
+           (res/Err (cat "fixture " (str i) ": repeated id " (fixture-id f)))
+           (fixtures-from v (fx+ i 1) (put seen (fixture-id f) t) (cons f acc)))))))
+
+  ;; Parse the fixture file. Duplicate keys and numbers outside the f64 range are errors of the decoder.
+  (def parse-config ((text str)) -> (res/Result Config str)
+    (let ((r (j/decode text)))
+      (if (not (eq (car r) 'ok))
+        (res/Err (str (cdr r)))
+        (let* ((v (cdr r)) ((version str) (j/jget-str v "version" "")) (protocol (j/jget-map v "protocol" (map)))
+               ((tie f64) (j/jget-f64 protocol "tie_band_ms" -1.0)) ((order str) (j/jget-str protocol "order" "ABBA")))
+          (cond
+            ((equal version "") (res/Err "version must be a non-empty string"))
+            ((or (f64< tie 0.0) (f64> tie 60000.0)) (res/Err "protocol.tie_band_ms must be a number from 0 to 60000"))
+            ((not (equal order "ABBA")) (res/Err "protocol.order must be ABBA"))
+            (t (m/let-result (res/Ok res/Err) ((fixtures (fixtures-from (j/jget-vec v "fixtures" (vec)) 0 (map) nil)))
+                 (res/Ok (make-config version (f64+ tie 0.0) fixtures)))))))))
+
+  ;; ---- HTTP ----
+
+  ;; A request to answer, or the status that refuses it with the target, if it was readable.
+  (data Request (Fetch (target str)) (Refuse (status i64) (target str)))
+
+  ;; Parse a complete request head. The checked validator enforces the framing of RFC 9112, the blanks of RFC 9110 and
+  ;; one Host field, and refuses control bytes. A GET with a body has no use here.
+  (def parse-request ((head str)) -> Request
+    (let* ((n (len head)) (buf (u8-vec-copy-str (u8-vec-make n 0) 0 head))
+           ((meta !i64-vec) (h1/http1-validate-request-into buf 0 n 3 8192 100 16384 0 (h1/http1-meta-new)))
+           (rc (h1/http1-meta-rc meta)) (from (h1/http1-meta-target-start meta)) (to (h1/http1-meta-target-end meta))
+           (mode (h1/http1-meta-body-mode meta)))
+      (cond
+        ((fx= rc -4) (Refuse 505 ""))
+        ((or (fx< rc 0) (not (fx= rc n)) (fx>= from to)) (Refuse 400 ""))
+        ((not (string-eq-at head 0 "GET ")) (Refuse 405 (sub head from to)))
+        ((not (or (fx= mode (h1/http1-body-none))
+                  (and (fx= mode (h1/http1-body-cl)) (fx= (h1/http1-meta-content-length meta) 0))))
+         (Refuse 400 ""))
+        ((not (fx= (byte head from) 47)) (Refuse 400 (sub head from to)))
+        (t (Fetch (sub head from to))))))
+
+  ;; What to send: a page of the shootout, no content, a file below the web directory, or a refusal.
+  (data Route (Page (html str)) (NoContent) (Static (names StrList) (kind str)) (Refused (status i64)))
+
+  ;; True for a byte of a file name that no percent encoding can disguise.
+  (def- name-byte-p ((c i64)) -> bool
+    (or (and (fx>= c 97) (fx<= c 122)) (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57))
+        (fx= c 45) (fx= c 46) (fx= c 95) (fx= c 126) (fx= c 43) (fx= c 64) (fx= c 44)))
+
+  ;; Names between slashes from column i, or nil if one is empty, starts with "." or holds another byte. from is the
+  ;; start of the current name. An empty last name is index.html.
+  (def- file-names ((path str) (i i64) (from i64) (acc StrList)) -> (? StrList)
+    (cond
+      ((fx>= i (len path)) (reverse (cons (if (fx= from i) "index.html" (sub path from i)) acc)))
+      ((fx= (byte path i) 47)
+       (if (fx= from i) nil (file-names path (fx+ i 1) (fx+ i 1) (cons (sub path from i) acc))))
+      ((or (not (name-byte-p (byte path i))) (and (fx= from i) (fx= (byte path i) 46))) nil)
+      (t (file-names path (fx+ i 1) from acc))))
+
+  ;; True when s ends with suffix.
+  (def- ends-with ((s str) (suffix str)) -> bool
+    (let ((from (fx- (len s) (len suffix)))) (and (fx>= from 0) (string-eq-at s from suffix))))
+
+  ;; Media type of the first pair whose suffix ends the path.
+  (def- kind-of ((path str) (kinds (list (pair str str)))) -> str
+    (cond ((null kinds) "application/octet-stream")
+          ((ends-with path (car (car kinds))) (cdr (car kinds)))
+          (t (kind-of path (cdr kinds)))))
+
+  ;; Media types of the files of a web app.
+  (def- media-type ((path str)) -> str
+    (kind-of path
+      (list (cons "/" "text/html; charset=utf-8") (cons ".html" "text/html; charset=utf-8") (cons ".wasm" "application/wasm")
+            (cons ".mjs" "application/javascript") (cons ".js" "text/javascript") (cons ".css" "text/css")
+            (cons ".json" "application/json") (cons ".webmanifest" "application/manifest+json") (cons ".ttf" "font/ttf")
+            (cons ".woff2" "font/woff2") (cons ".png" "image/png") (cons ".jpg" "image/jpeg") (cons ".svg" "image/svg+xml")
+            (cons ".webp" "image/webp") (cons ".ico" "image/vnd.microsoft.icon") (cons ".txt" "text/plain"))))
+
+  ;; Choose the answer to a target. pages maps "/<id>.html" to HTML, and web tells whether there is a web directory.
+  (def route ((target str) (pages (map str str)) (web bool)) -> Route
+    (let* ((query (bytes-find-byte target 0 63)) (path (if (fx< query 0) target (sub target 0 query))))
+      (cond
+        ((equal path "/favicon.ico") (NoContent))
+        ((has pages path) (Page (map-get-or pages path "")))
+        (t (let ((names (file-names path 1 1 nil)))
+             (cond ((null names) (Refused 400)) (web (Static names (media-type path))) (t (Refused 404))))))))
+
+  ;; Reason phrase of the statuses in use.
+  (def status-text ((status i64)) -> str
+    (case status
+      (200 "OK") (204 "No Content") (400 "Bad Request") (404 "Not Found") (405 "Method Not Allowed")
+      (408 "Request Timeout") (431 "Request Header Fields Too Large") (505 "HTTP Version Not Supported")
+      (else "Internal Server Error")))
+
+  ;; Head of a response. Every response ends its connection, and none may be stored.
+  (def response-head ((status i64) (kind str) (size i64)) -> str
+    (cat "HTTP/1.1 " (str status) " " (status-text status) "\r\n"
+         (if (fx= status 204) "" (cat "Content-Type: " kind "\r\nContent-Length: " (str size) "\r\n"))
+         (if (fx= status 405) "Allow: GET\r\n" "")
+         "Cache-Control: no-store\r\nConnection: close\r\n\r\n"))
+
+  ;; Body of a refusal.
+  (def error-text ((status i64)) -> str
+    (cat (str status) " " (status-text status) "\n"))
+
+  ;; ---- Request log ----
+
+  ;; One request: its target, whether its handler has ended, the status, the announced length and the body bytes sent.
+  (struct Entry (path str) (completed bool) (status i64) (length i64) (sent i64))
+
+  ;; Line of an entry in the answer of the server. A target holds no blank.
+  (def entry-line ((e Entry)) -> str
+    (cat (if (entry-completed e) "1 " "0 ") (str (entry-status e)) " " (str (entry-length e)) " " (str (entry-sent e)) " "
+         (entry-path e) "\n"))
+
+  ;; Words of a line, split at single blanks from column i.
+  (def- words ((line str) (i i64) (acc StrList)) -> StrList
+    (let ((blank (bytes-find-byte line i 32)))
+      (if (fx< blank 0)
+        (reverse (cons (sub line i (len line)) acc))
+        (words line (fx+ blank 1) (cons (sub line i blank) acc)))))
+
+  ;; Entry of a line, or nil.
+  (def parse-entry ((line str)) -> (? Entry)
+    (let ((ws (words line 0 nil)))
+      (if (not (fx= (len ws) 5))
+        nil
+        (let ((done (nth 0 ws)) (status (parse-count (nth 1 ws))) (size (parse-count (nth 2 ws))) (sent (parse-count (nth 3 ws))))
+          (if (and (or (equal done "0") (equal done "1")) (fx>= status 0) (fx>= size 0) (fx>= sent 0))
+            (make-entry (nth 4 ws) (equal done "1") status size sent)
+            nil)))))
+
+  ;; Header of a log answer: number of entries that follow, absolute next request id, and entries evicted before it.
+  (struct LogHeader (count i64) (next-id i64) (dropped i64))
+
+  ;; First line of a log with count entries, absolute next id next-id, and dropped evicted entries.
+  (def log-header ((count i64) (next-id i64) (dropped i64)) -> str
+    (cat "LOG " (str count) " " (str next-id) " " (str dropped) "\n"))
+
+  ;; Parsed log header, or nil.
+  (def parse-log-header ((line str)) -> (? LogHeader)
+    (let ((ws (words line 0 nil)))
+      (if (or (not (fx= (len ws) 4)) (not (equal (nth 0 ws) "LOG")))
+        nil
+        (let ((count (parse-count (nth 1 ws)))
+              (next-id (parse-count (nth 2 ws)))
+              (dropped (parse-count (nth 3 ws))))
+          (if (and (fx>= count 0) (fx>= next-id 0) (fx>= dropped 0) (fx<= (fx+ count dropped) next-id))
+            (make-logheader count next-id dropped)
+            nil)))))
+
+  ;; ---- Setup and commands of the server ----
+
+  ;; One line that the server reads before it listens.
+  (data Setup (AddPage (path str) (html str)) (WebRoot (dir str)) (MaxLog (cap i64)) (MaxConns (cap i64)) (Start) (BadLine))
+
+  ;; Text as a JSON string, which has no line break.
+  (def- quoted ((s str)) -> str (cat "\"" (j/json-escape s) "\""))
+
+  ;; Append the lines of pages to a reversed list.
+  (def- page-lines ((fixtures (list Fixture)) (acc StrList)) -> StrList
+    (if (null fixtures)
+      acc
+      (page-lines (cdr fixtures)
+        (cons (cat "PAGE " (fixture-id (car fixtures)) " " (quoted (fixture-html (car fixtures))) "\n") acc))))
+
+  ;; Lines for a server of pages, or of a web directory unless that is "".
+  (def setup-lines ((fixtures (list Fixture)) (web-dir str)) -> str
+    (bytes-concat
+      (reverse (cons "START\n" (page-lines fixtures (if (equal web-dir "") nil (list (cat "WEB " (quoted web-dir) "\n"))))))))
+
+  ;; Text of a JSON string, or nil.
+  (def- unquoted ((s str)) -> (? str)
+    (let ((r (j/decode (cat "{\"s\":" s "}"))))
+      (if (eq (car r) 'ok)
+        (let (((text (? str)) (j/jget-str (cdr r) "s" nil))) text)
+        nil)))
+
+  ;; Meaning of a setup line.
+  (def parse-setup ((line str)) -> Setup
+    (cond
+      ((equal line "START") (Start))
+      ((string-eq-at line 0 "WEB ")
+       (let ((dir (unquoted (sub line 4 (len line))))) (if (or (null dir) (equal dir "")) (BadLine) (WebRoot dir))))
+      ((string-eq-at line 0 "MAXLOG ")
+       (let ((n (parse-count (sub line 7 (len line))))) (if (and (fx>= n 1) (fx<= n 65536)) (MaxLog n) (BadLine))))
+      ((string-eq-at line 0 "MAXCONNS ")
+       (let ((n (parse-count (sub line 9 (len line))))) (if (and (fx>= n 1) (fx<= n 64)) (MaxConns n) (BadLine))))
+      ((string-eq-at line 0 "PAGE ")
+       (let* ((blank (bytes-find-byte line 5 32)) (id (if (fx< blank 0) "" (sub line 5 blank)))
+              (html (if (fx< blank 0) nil (unquoted (sub line (fx+ blank 1) (len line))))))
+         (if (or (null html) (equal id "") (not (id-bytes-p id 0))) (BadLine) (AddPage (cat "/" id ".html") html))))
+      (t (BadLine))))
+
+  ;; Command to a listening server: send the log from an offset, or stop accepting, wait up to ms for open requests and send it then.
+  (data Command (SendLog (since i64)) (Drain (ms i64)) (Unknown))
+
+  ;; Meaning of a command line.
+  (def parse-command ((line str)) -> Command
+    (cond
+      ((equal line "LOG") (SendLog 0))
+      ((string-eq-at line 0 "LOG ")
+       (let ((n (parse-count (sub line 4 (len line))))) (if (and (fx>= n 0) (fx<= n 1000000000)) (SendLog n) (Unknown))))
+      ((string-eq-at line 0 "DRAIN ")
+       (let ((ms (parse-count (sub line 6 (len line))))) (if (and (fx>= ms 0) (fx<= ms 60000)) (Drain ms) (Unknown))))
+      (t (Unknown))))
+
+  ;; ---- Screenshots ----
+
+  ;; A screenshot with its size and SHA-256. An image that cannot be decoded has width and height 0.
+  (struct Shot (size i64) (sha str) (w i64) (h i64) (image (? img/Image)))
+
+  ;; Text of a pixel size.
+  (def shot-text ((s Shot)) -> str (cat (str (shot-w s)) "x" (str (shot-h s))))
+
+  ;; True for the signature and header of a PNG with 8-bit RGB or RGBA pixels and at most 16384 wide and high, as the
+  ;; simulator writes it. The bounds come before any decompression.
+  (def- png-header-p ((data str)) -> bool
+    (and (fx>= (len data) 33) (fx= (bytes-u32be-at data 0) 2303741511) (fx= (bytes-u32be-at data 4) 218765834)
+         (fx= (bytes-u32be-at data 8) 13)
+         (string-eq-at data 12 "IHDR")
+         (fx>= (bytes-u32be-at data 16) 1) (fx<= (bytes-u32be-at data 16) 16384)
+         (fx>= (bytes-u32be-at data 20) 1) (fx<= (bytes-u32be-at data 20) 16384)
+         (fx= (byte data 24) 8) (or (fx= (byte data 25) 2) (fx= (byte data 25) 6))))
+
+  ;; Decode a screenshot.
+  (def decode-shot ((data str)) -> Shot
+    (let ((none (make-shot (len data) (crypto/sha256-hex data) 0 0 nil)))
+      (if (not (png-header-p data))
+        none
+        (match (png/png-decode-image data)
+          ((res/Err _e) none)
+          ((res/Ok image) (make-shot (len data) (crypto/sha256-hex data) (img/image-width image) (img/image-height image) image))))))
+
+  ;; Sample k of n pixels.
+  (def- stride ((n i64) (k i64)) -> i64 (let ((s (fx/ n k))) (if (fx< s 1) 1 s)))
+
+  ;; Byte c of pixel i.
+  (def- channel ((image img/Image) (i i64) (c i64)) -> i64
+    (img/image-byte-at image (fx+ (fx* i (img/image-channels image)) c)))
+
+  ;; True when v is from lo to hi.
+  (def- in-p ((v i64) (lo i64) (hi i64)) -> bool (and (fx>= v lo) (fx<= v hi)))
+
+  ;; Deep emerald teal of the hero card that aml://home paints. The page has none while the app starts.
+  (def- teal-p ((image img/Image) (i i64)) -> bool
+    (and (in-p (channel image i 0) 0 45) (in-p (channel image i 1) 70 160) (in-p (channel image i 2) 80 170)))
+
+  ;; Mint (#d1fae5) that the page behind the deep link paints once its script has run.
+  (def- mint-p ((image img/Image) (i i64)) -> bool
+    (and (in-p (channel image i 0) 203 215) (in-p (channel image i 1) 244 256) (in-p (channel image i 2) 223 235)))
+
+  ;; Number of pixels that every step-th pixel from i stands for, of those that are teal or, if mint, mint.
+  (def- count-color ((image img/Image) (mint bool) (i i64) (n i64) (step i64) (hits i64)) -> i64
+    (if (fx>= i n)
+      hits
+      (count-color image mint (fx+ i step) n step
+        (if (if mint (mint-p image i) (teal-p image i)) (fx+ hits step) hits))))
+
+  ;; Estimated number of pixels of one color, from about 40000 samples.
+  (def- colored ((s Shot) (mint bool)) -> i64
+    (let ((image (shot-image s)) (n (fx* (shot-w s) (shot-h s))))
+      (if (null image) 0 (count-color image mint 0 n (stride n 40000) 0))))
+
+  (def teal-pixels ((s Shot)) -> i64 (colored s nil))
+  (def mint-pixels ((s Shot)) -> i64 (colored s t))
+
+  ;; True when the home page is painted, and when the page behind the deep link is.
+  (def home-painted-p ((s Shot)) -> bool (fx>= (teal-pixels s) 250000))
+  (def nav-painted-p ((s Shot)) -> bool (fx>= (mint-pixels s) 4000))
+
+  ;; Number of the pixels i, i + step and so on below end that differ.
+  (def- count-changed ((a img/Image) (b img/Image) (i i64) (end i64) (step i64) (n i64)) -> i64
+    (if (fx>= i end)
+      n
+      (count-changed a b (fx+ i step) end step
+        (if (and (fx= (channel a i 0) (channel b i 0)) (fx= (channel a i 1) (channel b i 1))
+                 (fx= (channel a i 2) (channel b i 2)))
+          n
+          (fx+ n 1)))))
+
+  ;; Share of about 20000 sampled pixels that differ between two screenshots, or 0 without both.
+  (def- changed-share ((a Shot) (b Shot)) -> f64
+    (let ((x (shot-image a)) (y (shot-image b)) (na (fx* (shot-w a) (shot-h a))) (nb (fx* (shot-w b) (shot-h b))))
+      (if (or (null x) (null y))
+        0.0
+        (let* ((n (if (fx< na nb) na nb)) (step (stride n 20000)) (samples (fx/ n step)))
+          (f64/ (f64 (count-changed x y 0 (fx* samples step) step 0)) (f64 samples))))))
+
+  ;; ---- Mobile Safari ----
+
+  ;; Index after the digits and dots of s from column i.
+  (def- version-end ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (or (fx= (byte s i) 46) (and (fx>= (byte s i) 48) (fx<= (byte s i) 57)))) (version-end s (fx+ i 1)) i))
+
+  ;; Version that the index.html of the app puts into the URL of its engine module, or nil. The app requests all of its
+  ;; files with it, so the checks of the requests must use the same one.
+  (def asset-version ((html str)) -> (? str)
+    (let* ((key "alien_browser_web.wasm?v=") (k (string-find html key 0)) (from (fx+ k (len key))) (end (if (fx< k 0) 0 (version-end html from))))
+      (if (or (fx< k 0) (fx= end from) (fx> (fx- end from) 16)) nil (sub html from end))))
+
+  ;; URL of a page of the shootout, of the app, and of the app with a deep link.
+  (def page-url ((port i64) (id str)) -> str (cat "http://127.0.0.1:" (str port) "/" id ".html"))
+  (def app-url ((port i64) (version str)) -> str (cat "http://127.0.0.1:" (str port) "/index.html?v=" version))
+  (def nav-url ((port i64) (version str)) -> str (cat (app-url port version) "&url=aml%3A%2F%2Fhtml-js-demo"))
+
+  ;; True when a text holds a part.
+  (def- holds ((s str) (part str)) -> bool (fx>= (string-find s part 0) 0))
+
+  ;; True when a target that holds a part was requested.
+  (def seen-p ((log (list Entry)) (part str)) -> bool
+    (and (not (null log)) (or (holds (entry-path (car log)) part) (seen-p (cdr log) part))))
+
+  ;; True for a complete response 200 with exactly size body bytes, or with more than 1000 if size is nil.
+  (def- complete-p ((e Entry) (size (? i64))) -> bool
+    (and (entry-completed e) (fx= (entry-status e) 200)
+         (if (null size) (fx> (entry-sent e) 1000) (and (fx> size 0) (fx= (entry-sent e) size)))))
+
+  ;; Number of complete responses to targets that hold a part.
+  (def count-served ((log (list Entry)) (part str) (size (? i64)) (n i64)) -> i64
+    (if (null log)
+      n
+      (count-served (cdr log) part size
+        (if (and (holds (entry-path (car log)) part) (complete-p (car log) size)) (fx+ n 1) n))))
+
+  ;; Number of complete responses to targets equal to exact.
+  (def- count-served-exact ((log (list Entry)) (exact str) (size (? i64)) (n i64)) -> i64
+    (if (null log)
+      n
+      (count-served-exact (cdr log) exact size
+        (if (and (equal (entry-path (car log)) exact) (complete-p (car log) size)) (fx+ n 1) n))))
+
+  ;; True when a target that holds a part got a complete response of any length.
+  (def served-p ((log (list Entry)) (part str)) -> bool
+    (and (not (null log))
+         (or (and (holds (entry-path (car log)) part) (entry-completed (car log)) (fx= (entry-status (car log)) 200))
+             (served-p (cdr log) part))))
+
+  ;; Parts of the names of modules that the home page must not load: image decoder, scripts, media, reader, full engine.
+  (def- lazy-modules () -> StrList
+    (list "imgdec.wasm" "_js.wasm" "_media.wasm" "reader_ai" "alien_browser.wasm"))
+
+  ;; True when a target holds one of the parts. Case does not matter, as it may not to the file system.
+  (def- lazy-p ((path str) (parts StrList)) -> bool
+    (and (not (null parts)) (or (holds path (car parts)) (lazy-p path (cdr parts)))))
+
+  ;; Requests for lazy modules, or, with failed, those without an answer or with a status other than 200 and 204.
+  (def- requests-that ((log (list Entry)) (failed bool) (acc (list Entry))) -> (list Entry)
+    (if (null log)
+      (reverse acc)
+      (let* ((e (car log)) (status (entry-status e))
+             (hit (if failed
+                    (not (and (entry-completed e) (or (fx= status 200) (fx= status 204))))
+                    (lazy-p (string-downcase (entry-path e)) (lazy-modules)))))
+        (requests-that (cdr log) failed (if hit (cons e acc) acc)))))
+
+  ;; What a run in the simulator left: version of the app, ports, screenshots, sizes of the cold and the lazy module, both logs, whether both
+  ;; servers were drained, and whether the deep link was opened.
+  (struct SimRun (version str) (port i64) (nav-port i64) (png str) (home Shot) (nav Shot) (wasm-size i64) (js-size i64)
+                 (log (list Entry)) (nav-log (list Entry)) (drained bool) (nav-drained bool) (nav-open bool))
+
+  ;; JSON of a request.
+  (def- entry-json ((e Entry) (phase str)) -> Json
+    (JObj (list (cons "path" (JStr (entry-path e))) (cons "phase" (JStr phase)) (cons "completed" (JBool (entry-completed e)))
+                (cons "status" (int-json (entry-status e))) (cons "content_length" (int-json (entry-length e)))
+                (cons "bytes_sent" (int-json (entry-sent e))))))
+
+  ;; JSON of a log.
+  (def- log-json ((log (list Entry)) (phase str) (acc (list Json))) -> Json
+    (if (null log) (JArr (reverse acc)) (log-json (cdr log) phase (cons (entry-json (car log) phase) acc))))
+
+  ;; Judge a run: whether all checks passed, and its record.
+  (def sim-report ((r SimRun)) -> (pair bool Json)
+    (let* ((home (simrun-home r)) (nav (simrun-nav r)) (log (simrun-log r)) (nav-log (simrun-nav-log r))
+           (cold-errors (requests-that log t nil)) (forbidden (requests-that log nil nil)) (nav-errors (requests-that nav-log t nil))
+           (wasm-n (count-served log (cat "/alien_browser_web.wasm?v=" (simrun-version r)) (simrun-wasm-size r) 0))
+           (index (fx> (count-served log (cat "/index.html?v=" (simrun-version r)) nil 0) 0))
+           (font (fx> (count-served log "/fonts/sans.ttf" nil 0) 0))
+           (nav-doc (fx> (count-served-exact nav-log (cat "/index.html?v=" (simrun-version r) "&url=aml%3A%2F%2Fhtml-js-demo") nil 0) 0))
+           (nav-js (fx> (count-served nav-log "alien_browser_js.wasm" (simrun-js-size r) 0) 0))
+           (share (scaled (changed-share home nav) 4))
+           (teal (teal-pixels home)) (home-mint (mint-pixels home)) (nav-mint (mint-pixels nav))
+           (home-ok (and (fx>= teal 250000) (fx< home-mint 1000)))
+           (ready-ok (and (fx>= nav-mint 4000) (fx< home-mint 1000)))
+           (deep-ok (and (simrun-nav-open r) nav-doc nav-js (null nav-errors) ready-ok (fx> (shot-w home) 0)
+                         (fx= (shot-w home) (shot-w nav)) (fx= (shot-h home) (shot-h nav)) (>= share 500)))
+           (ok (and (fx> wasm-n 0) index font home-ok deep-ok (simrun-drained r) (simrun-nav-drained r)
+                    (null cold-errors) (null forbidden))))
+      (cons ok
+        (JObj
+          (list (cons "url" (JStr (app-url (simrun-port r) (simrun-version r)))) (cons "nav_url" (JStr (nav-url (simrun-nav-port r) (simrun-version r))))
+                (cons "screenshot" (JStr (simrun-png r))) (cons "screenshot_bytes" (int-json (shot-size home)))
+                (cons "screenshot_sha256" (JStr (shot-sha home)))
+                (cons "nav_screenshot" (JStr (nav-png (simrun-png r)))) (cons "nav_screenshot_bytes" (int-json (shot-size nav)))
+                (cons "nav_screenshot_sha256" (JStr (shot-sha nav)))
+                (cons "viewport_px" (JArr (list (int-json (shot-w home)) (int-json (shot-h home)))))
+                (cons "nav_rgb_diff_ratio" (JNum (decimal-text share 4)))
+                (cons "home_hero_teal_px" (int-json teal)) (cons "cold_home_rendered_verified" (JBool home-ok))
+                (cons "home_ready_mint_px" (int-json home-mint)) (cons "nav_ready_mint_px" (int-json nav-mint))
+                (cons "http_requests" (int-json (len log))) (cons "http_errors" (log-json cold-errors "cold" nil))
+                (cons "requests" (log-json log "cold" nil)) (cons "nav_requests" (log-json nav-log "nav" nil))
+                (cons "nav_errors" (log-json nav-errors "nav" nil))
+                (cons "cold_wasm_module_bytes" (int-json (simrun-wasm-size r)))
+                (cons "cold_wasm_http_responses" (int-json wasm-n))
+                (cons "lazy_js_wasm_module_bytes" (int-json (simrun-js-size r)))
+                (cons "cold_wasm_loaded" (JBool (fx> wasm-n 0))) (cons "index_loaded" (JBool index)) (cons "font_loaded" (JBool font))
+                (cons "nav_open_ok" (JBool (simrun-nav-open r))) (cons "nav_doc_loaded" (JBool nav-doc))
+                (cons "nav_lazy_js_loaded" (JBool nav-js)) (cons "nav_js_ready_verified" (JBool ready-ok))
+                (cons "deep_link_js_boot_verified" (JBool deep-ok)) (cons "cold_server_drained" (JBool (simrun-drained r)))
+                (cons "nav_server_drained" (JBool (simrun-nav-drained r)))
+                (cons "cold_forbidden_fetches" (log-json forbidden "cold" nil)) (cons "zero_cold_lazy_fetches" (JBool ok)))))))
+
+  ;; ---- Shootout ----
+
+  ;; The two browsers.
+  (data Arm (Alien) (WebKit))
+
+  ;; Arms of a round in the order they run: AB, BA, AB and so on, so neither one always goes first.
+  (def arm-order ((round i64)) -> (pair Arm Arm)
+    (if (fx= (fxmod round 2) 0) (cons (Alien) (WebKit)) (cons (WebKit) (Alien))))
+
+  ;; True for a duration in ms that a harness can report. NaN is not.
+  (def- duration-p ((ms f64)) -> bool (and (not (f64< ms 0.0)) (f64< ms 1.0e9)))
+
+  ;; Time of the single warm frame in the output of a harness for one warm run.
+  (def parse-warm-ms ((text str)) -> (res/Result f64 str)
+    (let ((r (j/decode text)))
+      (if (not (eq (car r) 'ok))
+        (res/Err (str (cdr r)))
+        (let* ((v (cdr r)) ((cold f64) (j/jget-f64 v "cold_ms" -1.0)) (warms (j/jget-vec v "warm_ms" (vec)))
+               ((warm f64) (if (fx= (len warms) 1) (j/jget-f64 (map "ms" (at warms 0)) "ms" -1.0) -1.0)))
+          (if (and (duration-p cold) (duration-p warm))
+            (res/Ok (f64+ warm 0.0))
+            (res/Err "cold_ms and one warm_ms must be durations"))))))
+
+  ;; Times in ms of one round: process start to exit, and the warm frame, for each browser.
+  (struct Trial (ab-cold f64) (wk-cold f64) (ab-warm f64) (wk-warm f64))
+
+  ;; All rounds of a page, and how often the server sent it.
+  (struct PageRun (fixture Fixture) (trials (list Trial)) (fetches i64))
+
+  ;; Result of a pair for AlienBrowser. Times that differ by no more than the band tie.
+  (data Outcome (Won) (Tied) (Lost))
+  (def outcome ((ab f64) (wk f64) (tie f64)) -> Outcome
+    (let ((d (if (f64< ab wk) (f64- wk ab) (f64- ab wk))))
+      (cond ((f64< (f64+ ab tie) wk) (Won)) ((not (f64> d tie)) (Tied)) (t (Lost)))))
+
+  ;; Counts of results.
+  (struct Tally (wins i64) (ties i64) (losses i64))
+
+  ;; Count one more result.
+  (def- tally ((c Tally) (o Outcome)) -> Tally
+    (match o
+      ((Won) (make-tally (fx+ (tally-wins c) 1) (tally-ties c) (tally-losses c)))
+      ((Tied) (make-tally (tally-wins c) (fx+ (tally-ties c) 1) (tally-losses c)))
+      ((Lost) (make-tally (tally-wins c) (tally-ties c) (fx+ (tally-losses c) 1)))))
+
+  ;; Insert x into an ascending list.
+  (def- insert ((x f64) (sorted Times)) -> Times
+    (if (or (null sorted) (not (f64> x (car sorted)))) (cons x sorted) (cons (car sorted) (insert x (cdr sorted)))))
+
+  ;; The first n items of xs in ascending order, and the rest.
+  (def- sort-first ((xs Times) (n i64) (sorted Times)) -> (pair Times Times)
+    (if (or (fx= n 0) (null xs)) (cons sorted xs) (sort-first (cdr xs) (fx- n 1) (insert (car xs) sorted))))
+
+  ;; Middle item of every 5 items.
+  (def- medians ((xs Times) (acc Times)) -> Times
+    (if (null xs)
+      acc
+      (let* ((p (sort-first xs 5 nil)) (group (car p)))
+        (medians (cdr p) (cons (nth (fx/ (len group) 2) group) acc)))))
+
+  ;; Items below a pivot with their count, the count of items equal to it, and the items above it.
+  (struct Split (below Times) (n-below i64) (n-same i64) (above Times))
+
+  ;; Split xs around a pivot.
+  (def- split ((xs Times) (pivot f64) (below Times) (n-below i64) (n-same i64) (above Times)) -> Split
+    (cond
+      ((null xs) (make-split below n-below n-same above))
+      ((f64< (car xs) pivot) (split (cdr xs) pivot (cons (car xs) below) (fx+ n-below 1) n-same above))
+      ((f64> (car xs) pivot) (split (cdr xs) pivot below n-below n-same (cons (car xs) above)))
+      (t (split (cdr xs) pivot below n-below (fx+ n-same 1) above))))
+
+  ;; Item k, from 0, of the n items xs in ascending order. Linear time: with the median of the medians as pivot, neither
+  ;; side holds more than about 7n/10 items.
+  (def select-nth ((xs Times) (n i64) (k i64)) -> f64
+    (if (fx<= n 5)
+      (nth k (car (sort-first xs n nil)))
+      (let* ((groups (fx/ (fx+ n 4) 5))
+             (pivot (select-nth (medians xs nil) groups (fx/ groups 2)))
+             (s (split xs pivot nil 0 0 nil))
+             (upto (fx+ (split-n-below s) (split-n-same s))))
+        (cond
+          ((fx< k (split-n-below s)) (select-nth (split-below s) (split-n-below s) k))
+          ((fx< k upto) pivot)
+          (t (select-nth (split-above s) (fx- n upto) (fx- k upto)))))))
+
+  ;; Quartile q, 0 to 4, of xs, with linear interpolation between the two nearest items. Quartile 2 is the median.
+  (def quartile ((xs Times) (q i64)) -> f64
+    (let* ((n (len xs)) (at4 (fx* (fx- n 1) q)) (k (fx/ at4 4)) (rest (fxmod at4 4)) (a (select-nth xs n k)))
+      (cond
+        ((fx= rest 0) a)
+        ((fx= rest 2) (f64/ (f64+ a (select-nth xs n (fx+ k 1))) 2.0))
+        (t (f64+ a (f64* (f64- (select-nth xs n (fx+ k 1)) a) (f64/ (f64 rest) 4.0)))))))
+
+  ;; How many times faster AlienBrowser is. The floor of 1 us keeps the ratio finite.
+  (def- speedup ((ab f64) (wk f64)) -> f64 (f64/ wk (if (f64< ab 0.001) 0.001 ab)))
+
+  ;; Sum of the logarithms of positive numbers, or nil if one is not positive.
+  (def- log-sum ((xs Times) (acc f64)) -> (? f64)
+    (cond ((null xs) acc) ((f64> (car xs) 0.0) (log-sum (cdr xs) (f64+ acc (mp/log (car xs))))) (t nil)))
+
+  ;; Geometric mean, or 0 for no items or when one is 0.
+  (def geomean ((xs Times)) -> f64
+    (let ((sum (log-sum xs 0.0)))
+      (if (or (null xs) (null sum)) 0.0 (mp/exp (f64/ sum (f64 (len xs)))))))
+
+  ;; Median and quartiles of both browsers on one page.
+  (struct Stats (ab f64) (ab-iqr f64) (wk f64) (wk-iqr f64))
+
+  ;; Statistics of two lists of times.
+  (def- stats-of ((ab Times) (wk Times)) -> Stats
+    (make-stats (quartile ab 2) (f64- (quartile ab 3) (quartile ab 1))
+                (quartile wk 2) (f64- (quartile wk 3) (quartile wk 1))))
+
+  ;; Cold or warm times of one browser, in reverse order.
+  (def- times-of ((ts (list Trial)) (arm Arm) (cold bool) (acc Times)) -> Times
+    (if (null ts)
+      acc
+      (let ((x (car ts)))
+        (times-of (cdr ts) arm cold
+          (cons (match arm ((Alien) (if cold (trial-ab-cold x) (trial-ab-warm x)))
+                           ((WebKit) (if cold (trial-wk-cold x) (trial-wk-warm x))))
+                acc)))))
+
+  ;; Statistics of a page, cold or warm.
+  (def- page-stats ((p PageRun) (cold bool)) -> Stats
+    (stats-of (times-of (pagerun-trials p) (Alien) cold nil) (times-of (pagerun-trials p) (WebKit) cold nil)))
+
+  ;; Members of a page for its cold or warm times: those of the first report format, then the spread.
+  (def- stats-members ((name str) (s Stats)) -> (list (pair str Json))
+    (list (cons (cat "alien_" name "_median_ms") (fixed (stats-ab s) 3))
+          (cons (cat "webkit_" name "_median_ms") (fixed (stats-wk s) 3))
+          (cons (cat name "_speedup") (fixed (speedup (stats-ab s) (stats-wk s)) 2))))
+  (def- spread-members ((name str) (s Stats)) -> (list (pair str Json))
+    (list (cons (cat "alien_" name "_iqr_ms") (fixed (stats-ab-iqr s) 3))
+          (cons (cat "webkit_" name "_iqr_ms") (fixed (stats-wk-iqr s) 3))))
+
+  ;; Record of a page.
+  (def- page-json ((p PageRun)) -> Json
+    (let ((cold (page-stats p t)) (warm (page-stats p nil)))
+      (JObj (append (list (cons "suite" (JStr (fixture-suite (pagerun-fixture p)))))
+              (append (stats-members "cold" cold)
+                (append (stats-members "warm" warm)
+                  (append (spread-members "cold" cold)
+                    (append (spread-members "warm" warm)
+                            (list (cons "page_responses" (int-json (pagerun-fetches p))))))))))))
+
+  ;; Records of all pages by id.
+  (def- pages-json ((ps (list PageRun)) (acc (list (pair str Json)))) -> Json
+    (if (null ps)
+      (JObj (reverse acc))
+      (pages-json (cdr ps) (cons (cons (fixture-id (pagerun-fixture (car ps))) (page-json (car ps))) acc))))
+
+  ;; Count the results of trials, cold or warm.
+  (def- tally-trials ((ts (list Trial)) (tie f64) (cold bool) (c Tally)) -> Tally
+    (if (null ts)
+      c
+      (let ((x (car ts)))
+        (tally-trials (cdr ts) tie cold
+          (tally c (if cold (outcome (trial-ab-cold x) (trial-wk-cold x) tie) (outcome (trial-ab-warm x) (trial-wk-warm x) tie)))))))
+
+  ;; Count the results of all pages.
+  (def- tally-pages ((ps (list PageRun)) (tie f64) (cold bool) (c Tally)) -> Tally
+    (if (null ps) c (tally-pages (cdr ps) tie cold (tally-trials (pagerun-trials (car ps)) tie cold c))))
+
+  ;; Speedups of all pages.
+  (def- speedups ((ps (list PageRun)) (cold bool) (acc Times)) -> Times
+    (if (null ps)
+      acc
+      (let ((s (page-stats (car ps) cold))) (speedups (cdr ps) cold (cons (speedup (stats-ab s) (stats-wk s)) acc)))))
+
+  ;; Members "pages" and "summary" of the report.
+  (def shootout-report ((ps (list PageRun)) (tie f64)) -> (list (pair str Json))
+    (let* ((zero (make-tally 0 0 0)) (cold (tally-pages ps tie t zero)) (warm (tally-pages ps tie nil zero))
+           (total (fx+ (tally-wins cold) (fx+ (tally-ties cold) (tally-losses cold))))
+           (wins (lambda ((c Tally)) -> Json (JStr (cat (str (tally-wins c)) "/" (str total))))))
+      (list (cons "pages" (pages-json ps nil))
+            (cons "summary"
+              (JObj (list (cons "total_paired_trials" (int-json total))
+                          (cons "cold_wins" (wins cold)) (cons "cold_ties" (int-json (tally-ties cold)))
+                          (cons "warm_wins" (wins warm)) (cons "warm_ties" (int-json (tally-ties warm)))
+                          (cons "cold_losses" (int-json (tally-losses cold))) (cons "warm_losses" (int-json (tally-losses warm)))
+                          (cons "cold_speedup_geomean" (fixed (geomean (speedups ps t nil)) 2))
+                          (cons "warm_speedup_geomean" (fixed (geomean (speedups ps nil nil)) 2))))))))
+
+  ;; ---- Report ----
+
+  ;; JSON tree. Numbers are text, and objects keep the order of their members.
+  (data Json (JStr (s str)) (JNum (text str)) (JBool (b bool)) (JArr (items (list Json))) (JObj (members (list (pair str Json)))))
+
+  ;; Whole number.
+  (def int-json ((n i64)) -> Json (JNum (str n)))
+
+  ;; base^e as an exact integer.
+  (def- power ((base int) (e int) (acc int)) -> int
+    (if (<= e 0) acc (power base (- e 1) (* acc base))))
+
+  ;; Finite x >= 0 times 10^digits as the nearest integer to its exact binary value, with ties to even as in Python.
+  (def- scaled ((x f64) (digits i64)) -> int
+    (if (not (f64> x 0.0))
+      0
+      (let* ((bits (f64->bits x)) (biased (/ bits 4503599627370496)) (frac (mod bits 4503599627370496)))
+        (if (or (< biased 0) (>= biased 2047))
+          0
+          (let* ((mant (if (= biased 0) frac (+ frac 4503599627370496)))
+                 (shift (- (if (= biased 0) 1 biased) 1075))
+                 (num (* mant (power 10 digits 1))))
+            (if (>= shift 0)
+              (* num (power 2 shift 1))
+              (let* ((den (power 2 (- 0 shift) 1)) (q (/ num den)) (twice (* 2 (- num (* q den)))))
+                (if (or (> twice den) (and (= twice den) (= (mod q 2) 1))) (+ q 1) q))))))))
+
+  ;; s without the zeros at its end, but with at least one digit behind the point.
+  (def- without-zeros ((s str) (n i64)) -> str
+    (if (and (fx= (byte s (fx- n 1)) 48) (not (fx= (byte s (fx- n 2)) 46))) (without-zeros s (fx- n 1)) (sub s 0 n)))
+
+  ;; n / 10^digits in the shortest decimal form with a point.
+  (def- decimal-text ((n int) (digits i64)) -> str
+    (let* ((unit (power 10 digits 1)) (frac (str (+ unit (mod n unit)))) (s (cat (str (/ n unit)) "." (sub frac 1 (len frac)))))
+      (without-zeros s (len s))))
+
+  ;; Number x >= 0 rounded to some digits after the point.
+  (def fixed ((x f64) (digits i64)) -> Json (JNum (decimal-text (scaled x digits) digits)))
+
+  ;; Append the text of a value to a reversed list of pieces. pad is the line break before the end of a container.
+  (def- pieces ((v Json) (pad str) (acc StrList)) -> StrList
+    (match v
+      ((JStr s) (cons (quoted s) acc))
+      ((JNum text) (cons text acc))
+      ((JBool b) (cons (if b "true" "false") acc))
+      ((JArr items) (if (null items) (cons "[]" acc) (cons (cat pad "]") (item-pieces items (cat pad "  ") "[" acc))))
+      ((JObj ms) (if (null ms) (cons "{}" acc) (cons (cat pad "}") (member-pieces ms (cat pad "  ") "{" acc))))))
+
+  ;; Append array items. lead is "[" before the first one and "," after that.
+  (def- item-pieces ((items (list Json)) (pad str) (lead str) (acc StrList)) -> StrList
+    (if (null items) acc (item-pieces (cdr items) pad "," (pieces (car items) pad (cons (cat lead pad) acc)))))
+
+  ;; Append object members in the same way.
+  (def- member-pieces ((ms (list (pair str Json))) (pad str) (lead str) (acc StrList)) -> StrList
+    (if (null ms)
+      acc
+      (member-pieces (cdr ms) pad ","
+        (pieces (cdr (car ms)) pad (cons (cat lead pad (quoted (car (car ms))) ": ") acc)))))
+
+  ;; Text of a value, laid out as by Python's json.dumps with indent=2.
+  (def render ((v Json)) -> str
+    (bytes-concat (reverse (pieces v "\n" nil))))
+
+  ;; Name of the host as "macOS-26.0-arm64" or "Linux-6.9.0-x86_64".
+  (def host-name ((system str) (release str) (machine str)) -> str
+    (cat (if (equal system "Darwin") "macOS" system) "-" release "-" machine))
+
+  ;; The report: general members, then those of the simulator and of the shootout, if they ran.
+  (def report ((c Config) (host str) (machine str) (rounds i64) (sim (? Json)) (shootout (list (pair str Json)))) -> str
+    (let ((rest (if (null sim) shootout (cons (cons "ios_safari_v18_smoke" sim) shootout))))
+      (cat (render (JObj (append (list (cons "version" (JStr (config-version c))) (cons "host" (JStr host))
+                                       (cons "machine" (JStr machine)) (cons "rounds" (int-json rounds))
+                                       (cons "tie_band_ms" (JNum (f64->str (config-tie c)))))
+                                 rest)))
+           "\n")))
+
+  ;; ---- Compilers ----
+
+  ;; Compile the server of a checkout to a program.
+  (def compile-args ((root str) (out str)) -> StrList
+    (list (join root "build/alien") "--acr" "--strict-types" "-O2" "--lib-dir" (join root "lib")
+          "--lib-dir" (join root "bench/browser/macos") "--file" (join root (cat "bench/browser/macos/" (server-name)))
+          "--bin" out))
+
+  ;; Compile a harness with the AlienBrowser object, or with WebKit if that is nil.
+  (def clang-args ((clang str) (source str) (alien-obj (? str)) (out str)) -> StrList
+    (append (list clang "-O2" "-fobjc-arc" "-framework" "Cocoa" "-framework" (if (null alien-obj) "WebKit" "QuartzCore") source)
+            (append (if (null alien-obj) nil (list (plain-path alien-obj) "-lm" "-lpthread")) (list "-o" out)))))
