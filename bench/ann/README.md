@@ -8,50 +8,49 @@ Pinned, interleaved six-language benchmark comparing Alien (`ann.ann`, `-O2`) ag
 
 ## Recorded results
 
-[Median times](results.json) in milliseconds. Five rounds on CPU 14 (1c) and eight distinct even physical cores `14,122,64,22,74,116,134,76` (8c), symmetric THP policy (GCC 15.2.1, Rust 1.100.0, Go 1.27.4, Node v24.19.0, Python 3.12.15 / NumPy 2.5.5). One-minute load moved from 17.51 to 26.97 on a 166-CPU host. C sanitizer runtimes (`libasan`/`libclang_rt.asan`) were unavailable on this host (`c_sanitizers: false` recorded in `results.json`; prior runs verified C11 clean under ASan+UBSan+LSan; all 30 timed arms ran).
+[Median times](results.json) in milliseconds at [`9b2f1c72fc`](https://github.com/alienlang/alien/commit/9b2f1c72fc5c564caf5618ca47433078e686325a). Five interleaved rounds on CPU 184 (1c) and contiguous 8-core block `184-191` (8c), symmetric `PR_SET_THP_DISABLE=0` (GCC 15.2.1, Rust 1.100.0, Go 1.27.4, Node v24.19.0, Python 3.14.11 / NumPy 2.5.5). One-minute load moved from 44.43 to 51.23 on a 192-CPU host. The `clang 23.1.3` C11 ASan+UBSan+LSan check passed across all 4 workloads (`c_sanitizers: true`, upgraded from `false`; all 30 timed arms ran).
 
-- All 5 Alien arms have `med/min <= 1.057` (`pq16_adc 1.012`, `exact_8c 1.037`, `exact_1c 1.047`, `hnsw_build 1.056`, `hnsw_query 1.057`).
-- Eight-core exact search: Alien median (`4.506 ms`, min `4.346 ms`, `med/min 1.037`) leads Rust median (`5.114 ms`, `1.135x`, vs prior `1.052x`) and C median (`6.343 ms`, `1.408x`, vs prior `1.004x`) on 8 distinct physical cores; however, C (min `3.687 ms`, `med/min 1.720`) and Rust (min `3.630 ms`, `med/min 1.409`) achieved lower single-round minimums with wider 8-core spread (Go `med/min 1.508`), flagged for a higher-round follow-up.
-- HNSW query slowest samples reached `46.585 ms` for Alien, `66.845 ms` for C, `66.314 ms` for Rust (`med/min 1.117`), and `260.499 ms` for Node (`med/min 1.265`).
-- NumPy `exact_1c` shifted from `19.321` to `50.463 ms` (`2.61x`, driving `ann` Python `16.493x -> 22.140x` and lifting headline Python to `19.763x`), flagged for a NumPy/OpenBLAS setup check.
+- All 5 Alien arms in the checked-in run have `med/min <= 1.071` (`hnsw_build 1.007`, `hnsw_query 1.009`, `exact_1c 1.013`, `pq16_adc 1.019`, `exact_8c 1.071`), and all 1c C/Rust/Go/NumPy arms have `med/min <= 1.065`. Four rival arms exceeded `1.08` (`Node exact_8c 1.094`, `Node pq16_adc 1.115`, `C exact_8c 1.191`, `NumPy exact_8c 1.531`; down from `1.720` on `C exact_8c` previously).
+- Eight-core exact search is a **statistical tie with Rust** across two valid Genoa captures at [`9b2f1c72fc`](https://github.com/alienlang/alien/commit/9b2f1c72fc5c564caf5618ca47433078e686325a): the checked-in contiguous run (`184-191`, `1.944x` best native; Alien med `5.056 ms` / min `4.719 ms` vs Rust med `5.153 ms` / min `4.831 ms` and C med `5.680 ms` / min `4.770 ms`) and an earlier scattered 8-core run (`116,74,188,100,170,98,140,160`, `1.875x` best native; Alien med `4.635 ms` / min `3.766 ms` vs Rust med `4.792 ms` / min `3.454 ms`, where Rust achieved the lower single-run minimum). Pooling all 10 rounds gives medians `5.014 ms` (Alien) vs `5.036 ms` (Rust), with Alien winning `63%` of sample pairs and sample ranges overlapping with C and Rust.
+- NumPy `exact_1c` returned to `14.341 ms` (fixing the prior `50.463 ms` anomaly), while Alien `exact_1c` sped up `-38.9%` (`10.602` to `6.480 ms`, `2.213x` vs NumPy and `3.254x` vs C). Note that `NumPy exact_8c` (`39.064 ms`) is `2.72x` slower than its own 1-core row (`14.341 ms`) because its 8-thread setup does not scale on this host.
 
-Alien has the lowest median on all 5 workloads among the implementations measured. Its geometric mean speedup over the fastest available C, Rust or Go baseline per workload is **1.632x** (up from `1.563x`; `pq16_adc` rose `2.196x -> 3.050x` and `exact_8c` rose `1.052x -> 1.135x` vs Rust / `1.004x -> 1.408x` vs C, while `exact_1c` moved `9.152 -> 10.602 ms` [`2.284x -> 2.018x`, `-11.7%`], `hnsw_query` `25.646 -> 39.402 ms` [`1.306x -> 1.210x`, `-7.3%`], and `hnsw_build` `345.985 -> 452.356 ms` [`1.419x -> 1.368x`, `-3.6%`], with the `> 5%` ratio drops flagged for follow-up).
+Alien has the lowest median on all 5 workloads in the checked-in run (with decisive `#1` margins on `exact_1c`, `hnsw_build`, `hnsw_query`, and `pq16_adc`, and a statistical tie with Rust on `exact_8c`). Its geometric mean speedup over the fastest available C, Rust, or Go baseline per workload is **1.944x** (up from `1.632x`; `1.875x` on the companion scattered-core run).
 
 - **`exact_1c`** (checksum `1702593292`):
-  - Alien: 10.602 ms.
-  - C: 22.371 ms.
-  - Go: 118.585 ms.
-  - Node.js: 314.957 ms.
-  - NumPy: 50.463 ms.
-  - Rust: 21.391 ms.
+  - Alien: 6.480 ms.
+  - C: 21.086 ms.
+  - Go: 100.203 ms.
+  - Node.js: 244.712 ms.
+  - NumPy: 14.341 ms.
+  - Rust: 22.128 ms.
 - **`exact_8c`** (checksum `1702593292`):
-  - Alien: 4.506 ms.
-  - C: 6.343 ms.
-  - Go: 23.623 ms.
-  - Node.js: 144.715 ms.
-  - NumPy: 44.174 ms.
-  - Rust: 5.114 ms.
+  - Alien: 5.056 ms.
+  - C: 5.680 ms.
+  - Go: 21.942 ms.
+  - Node.js: 143.736 ms.
+  - NumPy: 39.064 ms.
+  - Rust: 5.153 ms.
 - **`hnsw_build`** (recall at 10 of at least 0.96):
-  - Alien: 452.356 ms.
-  - C: 681.043 ms.
-  - Go: 1,322.074 ms.
-  - Node.js: 2,461.024 ms.
-  - NumPy: 24,465.006 ms.
-  - Rust: 618.950 ms.
+  - Alien: 346.942 ms.
+  - C: 605.303 ms.
+  - Go: 1,021.050 ms.
+  - Node.js: 1,760.832 ms.
+  - NumPy: 20,196.836 ms.
+  - Rust: 511.539 ms.
 - **`hnsw_query`** (recall at 10: 0.9932 for Alien, 0.9938 for the other implementations):
-  - Alien: 39.402 ms.
-  - C: 49.783 ms.
-  - Go: 99.043 ms.
-  - Node.js: 225.827 ms.
-  - NumPy: 929.111 ms.
-  - Rust: 47.684 ms.
+  - Alien: 25.043 ms.
+  - C: 39.414 ms.
+  - Go: 71.134 ms.
+  - Node.js: 129.700 ms.
+  - NumPy: 739.687 ms.
+  - Rust: 35.163 ms.
 - **`pq16_adc`** (checksum `3718295226`):
-  - Alien: 16.431 ms.
-  - C: 50.111 ms.
-  - Go: 68.373 ms.
-  - Node.js: 214.588 ms.
-  - NumPy: 1,469.020 ms.
-  - Rust: 64.194 ms.
+  - Alien: 10.890 ms.
+  - C: 44.074 ms.
+  - Go: 61.294 ms.
+  - Node.js: 193.212 ms.
+  - NumPy: 1,223.486 ms.
+  - Rust: 55.983 ms.
 
 ## Reproducing
 

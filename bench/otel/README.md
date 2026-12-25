@@ -22,6 +22,8 @@ Measures Alien's Layer A (`--otel` / `--no-otel` + `--acr --otel`) and Layer B (
 
 ## Current Status (`bench/otel/results.json`, Median of 5 Runs)
 
+- **Follow-up capture note ([`9b2f1c72fc`](https://github.com/alienlang/alien/commit/9b2f1c72fc5c564caf5618ca47433078e686325a), Genoa):** A re-run on `9b2f1c72fc` brought `W4` to parity with C++ (`152.16` vs `153.87 ns/op`) and `W6` stayed `#1` (`off`/`1%`/`100%`), but did not reproduce `W5` (`31.46` vs C++ `28.04 us/batch`, `0.891x`), saw `W2a` narrow (`1.38` vs C++ `1.41 ns/span`, `2.47x -> 1.02x`), and put C++ ahead on `W3a-8T` (`36.55` vs Alien `40.21 ns/span`, `0.909x`). Active regression fix-forward is underway; `bench/otel/results.json` is held until fixed.
+
 - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.79 ns/op` (`0 B` stripped binary delta, `258.6M` insns), `1.14x` faster than C++ (`2.04 ns/op`, `363.2M` insns) and `1.15x` faster than Go (`2.05 ns/op`, `361.7M` insns).
 - **W2a (SDK disabled, 10M spans):** Alien `#1` at `0.70 ns/span` vs C++ `1.73 ns/span` (`2.47x` faster) and Go `3.24 ns/span` (`4.63x` faster).
 - **W2b (AlwaysOff + full W3C propagation, 10M spans):** Alien `#1` at `7.00 ns/span` (`0.00 B/span` heap) vs C++ `7.26 ns/span` (`0.00 B/span`) and Go `7.45 ns/span` (`0.00 B/span`).
