@@ -1,0 +1,662 @@
+;;; bench/web/profile_web_proc.aln -- Processes of profile_web.aln, without any shell:
+;;;   - commands and servers that carry ALIEN_WEB_PROFILE_RUN=<runner pid>.<start time> in their environment, so all
+;;;     processes of a run are found by that value and by descent from such a process, never by name
+;;;   - servers whose output goes to a log file, the wait for READY, and tracers that attach to a running server
+;;;   - teardown by pid and start time: SIGSTOP, SIGTERM and up to 3 seconds to exit, then SIGKILL until nothing is left
+;;;   - a watchdog in its own session that creates the directories of a run, and cleans up when the runner or its alien-run
+;;;     launcher dies, for example from Ctrl-C, timeout(1) or SIGKILL
+;;; A process escapes only if it leaves its parent and its session and also drops the environment entry before the teardown.
+;;; Finding it would need a cgroup or PR_SET_CHILD_SUBREAPER, for which Alien has no builtin.
+;;; The work directory can belong to the user, so it only gets files that the user asked for. The files that control a run
+;;; are in <work>/run.<runner pid>.<start time>, which the watchdog creates with mode 700.
+;;; Alien has no builtin that redirects the output of a child, so this program starts itself again between runner and server:
+;;;   runner -> holder -> pump -> server
+;;; The pump reads the server's stdout through its pipe and appends the same bytes to the log at once. The server inherits
+;;; the pump's stderr, which the holder captures with sys-exec and appends to the log when the server has exited.
+;;; A command also gets this program as its parent, runner -> leader -> command. The leader leads the session and saves its
+;;; own pid and start time first, so the runner can stop what a finished command left in that session, tagged or not.
+;;; It copies the output of the command to private files until the command itself exits, not until its pipes are closed,
+;;; so a process that a command leaves behind can keep them open without holding up the run.
+
+(module profile_web_proc
+  (import profile_web_core :as core)
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+  (export Run run-work run-keep start-of-run
+          Child try-read read-of fresh-file!
+          Out out-rc out-text out-err run-command stop-all!
+          with-server with-tracer
+          with-work internal-main)
+
+  (type StrList (list str))
+  (type Procs (list core/Proc))
+
+  ;; One run: work directory, whether the user keeps it, the environment entry of its processes, and the paths of the system
+  ;; tools that control it.
+  (struct Run (work str) (keep bool) (tag str) (setsid str) (kill str) (mkdir str) (rm str))
+
+  ;; A direct child of this process: its proc-* handle and its identity.
+  (struct Child (handle i64) (proc core/Proc))
+
+  ;; Exit status and output of a finished command.
+  (struct Out (rc i64) (text str) (err str))
+
+  ;; ---- Files ----
+
+  ;; Text that a reader returns, or "" when it raises.
+  (def- (text-or-empty !e) ((reader (fn () str !e))) -> str (!try !e)
+    (match (rio/try-result reader) ((res/Ok s) s) ((res/Err _e) "")))
+
+  ;; Content of a file below /proc, or "" when it cannot be read, as for a process that just exited.
+  (def- proc-text ((path str)) -> str (!fs-ro !try)
+    (text-or-empty (lambda () -> str (read-file path))))
+
+  ;; Bytes from offset off to end of an open file, in blocks of 64 KiB.
+  (def- read-blocks ((fd i64) (off i64) (end i64) (acc StrList)) -> str !fs-ro
+    (let ((block (if (fx< off end) (fd-pread fd (if (fx< (fx- end off) 65536) (fx- end off) 65536) off) "")))
+      (if (equal block "") (string-join (reverse acc) "") (read-blocks fd (fx+ off (len block)) end (cons block acc)))))
+
+  ;; Bytes of a regular file from offset off to its present end, or "" when it cannot be read. The flags are NOFOLLOW,
+  ;; NONBLOCK and REGONLY, so a FIFO cannot block the caller and a link leads nowhere.
+  (def- read-from ((path str) (off i64)) -> str (!fs !try)
+    (let ((fd (fd-open path 448 0)))
+      (if (fx< fd 0)
+        ""
+        (let ((text (text-or-empty (lambda () -> str (read-blocks fd off (fd-size fd) nil)))))
+          (fd-close fd)
+          text))))
+
+  ;; Content of a regular file, or "" when it cannot be read.
+  (def try-read ((path str)) -> str (!fs !try)
+    (read-from path 0))
+
+  ;; File type bits of a path itself, not of the target of a link, or 0 when nothing is there.
+  (def- type-of ((path str)) -> (res/Result i64 str) (!fs-ro !try)
+    (rio/try-result (lambda () -> i64 (let ((st (sys-lstat path))) (if (null st) 0 (fxand (nth 2 st) 61440))))))
+
+  ;; Make sure that nothing is at a path where a new file will be written, and return the path. A link or a FIFO is removed
+  ;; and not opened, so its target is never changed and no writer waits for a reader. A directory is an error.
+  (def fresh-file! ((path str)) -> str (!fs !try)
+    (match (type-of path)
+      ((res/Err e) (error (cat "ERROR: cannot use " path ": " e)))
+      ((res/Ok kind)
+       (cond ((fx= kind 0) path)
+             ((fx= kind 16384) (error (cat "ERROR: " path " is a directory, but a file of this run has that name")))
+             ((or (drop-file! path) (gone-p path)) path)
+             (t (error (cat "ERROR: cannot replace " path)))))))
+
+  ;; True when nothing is at a path. False when that is unknown.
+  (def- gone-p ((path str)) -> bool (!fs-ro !try)
+    (match (type-of path) ((res/Ok kind) (fx= kind 0)) ((res/Err _e) nil)))
+
+  ;; Create an empty log. EXCL and NOFOLLOW make sure that it is a new file.
+  (def- create-log! ((path str)) -> bool (!fs !try)
+    (let ((fd (fd-open (fresh-file! path) 77 420)))
+      (if (fx< fd 0) (error (cat "ERROR: cannot create " path " (errno " (str (fx- 0 fd)) ")")) (fx= (fd-close fd) 0))))
+
+  ;; Descriptor that appends to a log, which must still be a regular file.
+  (def- open-log ((path str)) -> i64 !fs
+    (let ((fd (fd-open path 481 0)))
+      (if (fx< fd 0) (error (cat "ERROR: cannot append to " path " (errno " (str (fx- 0 fd)) ")")) fd)))
+
+  ;; Remove a file. False when it is still there or did not exist. sys-unlink returns nil on failure, it does not raise.
+  (def- drop-file! ((path str)) -> bool (!fs !try)
+    (match (rio/try-result (lambda () -> bool (sys-unlink path))) ((res/Ok ok) ok) ((res/Err _e) nil)))
+
+  ;; Remove a directory tree that this run created.
+  (def- drop-tree! ((run Run) (dir str)) -> bool !exec
+    (fx= (car (sys-exec (list (run-rm run) "-rf" "--" dir) "")) 0))
+
+  ;; Create a private directory. Fails when the path exists, so nobody else can have prepared it.
+  (def- make-private! ((run Run) (dir str)) -> bool !exec
+    (fx= (car (sys-exec (list (run-mkdir run) "-m" "700" "--" dir) "")) 0))
+
+  ;; Private directory of a run, with the files that control it.
+  (def- run-dir ((run Run)) -> str
+    (let ((tag (run-tag run)))
+      (cat (run-work run) "/run." (sub tag (fx+ (bytes-find-byte tag 0 61) 1) (len tag)))))
+
+  ;; Directory for the temporary files of all commands of a run.
+  (def- tmp-dir ((run Run)) -> str
+    (cat (run-dir run) "/tmp"))
+
+  ;; File that lists the processes to stop, for the watchdog.
+  (def- saved-path ((run Run)) -> str
+    (cat (run-dir run) "/stopping"))
+
+  ;; File in which the pump reports the server's pid and start time.
+  (def- pid-path ((run Run)) -> str
+    (cat (run-dir run) "/server.pid"))
+
+  ;; Write a file of the run directory and rename it into place, so nobody reads half of it.
+  (def- write-control! ((path str) (text str)) -> bool !fs
+    (let ((part (cat path ".new")))
+      (write-file part text)
+      (sys-rename part path)))
+
+  ;; ---- Processes ----
+
+  ;; Current row of a pid, or nil once it is gone.
+  (def- row-now ((pid i64)) -> (? core/Proc) (!fs-ro !try)
+    (core/parse-stat (proc-text (cat "/proc/" (str pid) "/stat"))))
+
+  ;; This process.
+  (def- self () -> core/Proc (!fs-ro !try)
+    (or (core/parse-stat (proc-text "/proc/self/stat")) (error "ERROR: cannot read /proc/self/stat; this program needs Linux")))
+
+  ;; Rows of all processes except the one with pid self-pid: nothing here may stop its own caller.
+  (def- rows-of ((names StrList) (self-pid i64) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null names)
+      acc
+      (let* ((c (byte (car names) 0))
+             (p (if (and (fx>= c 48) (fx<= c 57)) (core/parse-stat (proc-text (cat "/proc/" (car names) "/stat"))) nil)))
+        (rows-of (cdr names) self-pid (if (or (null p) (fx= (core/proc-pid p) self-pid)) acc (cons p acc))))))
+
+  ;; Rows of all other processes.
+  (def- rows () -> Procs (!fs-ro !try)
+    (rows-of (sys-readdir "/proc") (core/proc-pid (self)) nil))
+
+  ;; True while the same process, not a later one with its pid, runs and is not a zombie.
+  (def alive-p ((p core/Proc)) -> bool (!fs-ro !try)
+    (let ((now (row-now (core/proc-pid p))))
+      (and (not (null now)) (fx= (core/proc-start now) (core/proc-start p)) (not (core/proc-dead now)))))
+
+  ;; Processes that still run.
+  (def- live ((ps Procs) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null ps) acc (live (cdr ps) (if (alive-p (car ps)) (cons (car ps) acc) acc))))
+
+  ;; True while all processes run.
+  (def- all-alive-p ((ps Procs)) -> bool (!fs-ro !try)
+    (or (null ps) (and (alive-p (car ps)) (all-alive-p (cdr ps)))))
+
+  ;; Text of a file in /proc/<pid> of a running process, or "" when it exited meanwhile, so the text never describes another
+  ;; process.
+  (def read-of ((p core/Proc) (name str)) -> str (!fs-ro !try)
+    (let ((text (proc-text (cat "/proc/" (str (core/proc-pid p)) "/" name))))
+      (if (alive-p p) text "")))
+
+  ;; Sleep without a subprocess; the main actor never receives a message.
+  (def- nap ((ms i64)) -> bool !actors
+    (progn (recv-timeout ms) t))
+
+  ;; Processes among the rows whose environment holds the tag as a whole entry.
+  (def- tagged ((ps Procs) (entry str) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null ps)
+      acc
+      (let ((env (cat (bytes-byte 0) (proc-text (cat "/proc/" (str (core/proc-pid (car ps))) "/environ")))))
+        (tagged (cdr ps) entry (if (core/has-text env entry) (cons (car ps) acc) acc)))))
+
+  ;; Processes to stop: the trees of the roots and, with a tag, of all processes that carry it. spare is the pid of a
+  ;; holder that must finish the log, so it and its pump are left out. 0 spares nothing.
+  (struct Scope (tag str) (roots Procs) (spare i64))
+
+  ;; Running processes of a scope, and of the trees of further ones that were found before.
+  (def- family ((s Scope) (found Procs)) -> Procs (!fs-ro !try)
+    (let* ((all (rows))
+           (nul (bytes-byte 0))
+           (marked (if (equal (scope-tag s) "") nil (tagged all (cat nul (scope-tag s) nul) nil)))
+           (known (append (core/new-procs found marked nil) marked)))
+      (without-holder (core/close-tree (append (core/new-procs (scope-roots s) known nil) known) all) (scope-spare s) nil)))
+
+  ;; Processes of ps other than a holder and its only child, the pump.
+  (def- without-holder ((ps Procs) (holder i64) (acc Procs)) -> Procs
+    (cond ((or (fx= holder 0) (null ps)) (append ps acc))
+          ((or (fx= (core/proc-pid (car ps)) holder) (fx= (core/proc-ppid (car ps)) holder)) (without-holder (cdr ps) holder acc))
+          (t (without-holder (cdr ps) holder (cons (car ps) acc)))))
+
+  ;; Send a signal to the processes that are still the same ones. kill(1) also fails for one that exited just now, so
+  ;; callers look at the processes again instead of its status.
+  (def- signal! ((run Run) (sig str) (ps Procs)) -> bool (!fs-ro !exec !try)
+    (let ((now (live ps nil)))
+      (or (null now) (progn (sys-exec (append (list (run-kill run) "-s" sig) (core/pid-words now nil)) "") t))))
+
+  ;; Wait up to ms milliseconds until none of the processes runs any more.
+  (def- wait-gone ((ps Procs) (ms i64)) -> bool (!fs-ro !try !actors)
+    (let ((now (live ps nil)))
+      (cond ((null now) t) ((fx<= ms 0) nil) (t (nap 10) (wait-gone now (fx- ms 10))))))
+
+  ;; SIGSTOP a scope until no new member appears, and return its processes. A stopped parent cannot start another child or
+  ;; exit, so no process slips out between the scan and the final signal.
+  (def- freeze! ((run Run) (s Scope) (known Procs) (stopped Procs) (tries i64)) -> Procs (!fs-ro !exec !try)
+    (let* ((now (family s (append (core/new-procs known stopped nil) stopped)))
+           (fresh (core/new-procs now stopped nil)))
+      (if (or (null fresh) (fx<= tries 0))
+        now
+        (progn (signal! run "STOP" fresh) (freeze! run s known now (fx- tries 1))))))
+
+  ;; SIGKILL a scope until a scan finds nothing.
+  (def- kill-left! ((run Run) (s Scope) (known Procs) (tries i64)) -> bool (!fs-ro !exec !try !actors)
+    (let ((left (freeze! run s known nil 50)))
+      (cond
+        ((null left) t)
+        ((fx<= tries 0) (error (cat "FAIL: processes survived SIGKILL: " (string-join (core/pid-words left nil) " "))))
+        (t (signal! run "KILL" left)
+           (wait-gone left 1000)
+           (kill-left! run s (append (core/new-procs known left nil) left) (fx- tries 1))))))
+
+  ;; Save a list of processes for the watchdog. A failed write must not prevent a stop.
+  (def- save! ((run Run) (ps Procs)) -> bool (!fs !try)
+    (match (rio/try-result (lambda () -> bool (write-control! (saved-path run) (core/saved-text (run-tag run) ps))))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil)))
+
+  ;; Processes that an earlier step of this run saved.
+  (def- saved ((run Run)) -> Procs (!fs !try)
+    (core/parse-saved (run-tag run) (try-read (saved-path run))))
+
+  ;; Stop a scope: freeze! stops the tree with SIGSTOP, save! records the frozen processes, and then come SIGTERM, up to 3
+  ;; seconds to exit, and SIGKILL. The list is saved before any signal that can end a process, because a child that dropped
+  ;; the tag cannot be found any more once its parent is gone. So the watchdog can finish what a runner that was killed
+  ;; during those 3 seconds began. A runner that is killed before the list is complete leaves the whole tree, still frozen,
+  ;; for the watchdog to find.
+  (def- stop! ((run Run) (s Scope)) -> bool (!fs !exec !try !actors)
+    (let ((ps (freeze! run s nil nil 50)))
+      (if (null ps)
+        t
+        (let ((old (saved run)))
+          (save! run (append (core/new-procs old ps nil) ps))
+          (signal! run "TERM" ps)
+          (signal! run "CONT" ps)
+          (wait-gone ps 3000)
+          (kill-left! run s ps 10)))))
+
+  ;; Stop everything that a run started.
+  (def- stop-all! ((run Run)) -> bool (!fs !exec !try !actors)
+    (progn (stop! run (make-scope (run-tag run) (saved run) 0)) (drop-file! (saved-path run)) t))
+
+  ;; ---- Commands ----
+
+  ;; argv as a command of the run: tagged, with its temporary files in the run's own directory, and in its own session.
+  ;; setsid keeps the pid. It also keeps env from reading a path that contains "=" as an assignment.
+  (def- tag-argv ((run Run) (env StrList) (argv StrList)) -> StrList
+    (append (list "/usr/bin/env" (run-tag run) (cat "TMPDIR=" (tmp-dir run))) env (cons (run-setsid run) argv)))
+
+  ;; File of the run directory in which a leader leaves the "out", "err" or "status" of its command.
+  (def- lead-path ((run Run) (what str)) -> str
+    (cat (run-dir run) "/lead." what))
+
+  ;; Content of such a file, which is removed.
+  (def- take-result! ((run Run) (what str)) -> str (!fs !try)
+    (let ((text (try-read (lead-path run what))))
+      (drop-file! (lead-path run what))
+      text))
+
+  ;; Wait until none of the processes runs any more, however long that takes.
+  (def- wait-end ((ps Procs)) -> bool (!fs-ro !try !actors)
+    (or (wait-gone ps 60000) (wait-end ps)))
+
+  ;; Run a command to its end, and stop what it left in its session. A server and its tracer can run meanwhile, so processes
+  ;; in other sessions stay until stop-all!. While the command runs, its leader is in the saved list for the watchdog. The
+  ;; runner waits for processes to exit and never for the end of a pipe. The direct child exits as soon as the leader has
+  ;; its pipes, see lend-pipes. Before that, a leader error goes to stderr through lend-pipes; after the leader takes over
+  ;; the pipes, fd 2 is the captured stderr pipe, so spool or status failures exit without writing to fd 2.
+  (def run-command ((run Run) (argv StrList)) -> Out (!fs !exec !try !actors)
+    (let* ((before (saved run))
+           (_s (drop-file! (lead-path run "status")))
+           (_w (proc-wait (proc-spawn (tag-argv run nil (append (list (own-exe) "--" "--pipes" (run-work run) (run-tag run)) argv)))))
+           (leader (core/new-procs (saved run) before nil)))
+      (wait-end leader)
+      (stop! run (make-scope "" leader 0))
+      (save! run before)
+      (let* ((out (take-result! run "out")) (err (take-result! run "err")) (rc (take-result! run "status")))
+        (if (equal rc "")
+          (error (cat "FAIL: cannot save output or status of " (car argv) " (disk full or leader terminated)"))
+          (make-out (int rc) out err)))))
+
+  ;; Process that starts the leader of a command with pipes as its stdout and stderr. Alien can give a child a pipe as
+  ;; stderr only with sys-exec, which returns when all writers have closed it. So the leader opens the pipes for reading
+  ;; itself and then kills this process. It returns only when the leader fails before that, and passes on its message.
+  (def- lend-pipes ((work str) (tag str) (argv StrList)) -> i64 (!io !fs-ro !exec !try)
+    (let ((r (sys-exec (append (list (run-setsid (run-of work t tag)) (own-exe) "--" "--lead" work tag) (id-words (list (self))) argv) "")))
+      (sys-fd-write-bytes 2 (nth 2 r) 0 (len (nth 2 r)))
+      1))
+
+  ;; Another descriptor for reading a pipe of this process, which returns at once when the pipe is empty.
+  (def- open-reader ((fd i64)) -> i64 !fs
+    (let ((r (fd-open (cat "/proc/self/fd/" (str fd)) 128 0)))
+      (if (fx< r 0) (error (cat "ERROR: cannot read a pipe (errno " (str (fx- 0 r)) ")")) r)))
+
+  ;; Leader process of a command: save its own identity, take over the pipes of its parent holder, run the command, and
+  ;; leave its output and status in files, for a signal 128 plus its number like a shell. Without the saved identity the
+  ;; command does not start, because nothing could find an untagged process that it leaves behind.
+  (def- lead ((work str) (tag str) (holder Procs) (argv StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let ((run (run-of work t tag)))
+      (if (not (save! run (cons (self) (saved run)))) (error (cat "ERROR: cannot write " (saved-path run))))
+      (create-log! (lead-path run "out"))
+      (create-log! (lead-path run "err"))
+      (let* ((to-out (open-log (lead-path run "out"))) (to-err (open-log (lead-path run "err"))) (errs (open-reader 2)))
+        (signal! run "KILL" holder)
+        (if (not (wait-gone holder 5000)) (error "ERROR: cannot take over the pipes of a command"))
+        (lead-run run to-out to-err errs argv))))
+
+  ;; Run argv after the leader has taken over the pipes, and save its output and status in files. Every step is caught so
+  ;; no uncaught exception ever writes to fd 2, which is the captured stderr pipe and can be full.
+  (def- lead-run ((run Run) (to-out i64) (to-err i64) (errs i64) (argv StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let ((r (rio/try-result
+               (lambda () -> i64
+                 (let* ((old (sys-readdir "/proc/self/fd"))
+                        (c (spawn-child! argv))
+                        (outs (open-reader (new-pipe old)))
+                        (done (rio/try-result
+                                (lambda () -> i64
+                                  (if (and (relay (child-proc c) outs to-out errs to-err 1)
+                                           (write-control! (lead-path run "status") (str (proc-wait (child-handle c)))))
+                                    0
+                                    1)))))
+                   (fd-close outs)
+                   (match done ((res/Ok rc) rc) ((res/Err _e) 1)))))))
+      (fd-close errs)
+      (fd-close to-out)
+      (fd-close to-err)
+      (match r ((res/Ok rc) rc) ((res/Err _e) 1))))
+
+  ;; Copy the output of a command to files until the command itself has exited, or stop at once and return false on a spool
+  ;; write failure. It is looked at before each round, so the last round finds all that it wrote. Without new output the
+  ;; pauses grow from 1 to 32 ms.
+  (def- relay ((c core/Proc) (outs i64) (to-out i64) (errs i64) (to-err i64) (ms i64)) -> bool (!io !fs !try !actors)
+    (let ((runs (alive-p c)))
+      (match (copy-now outs to-out 0)
+        ((res/Err _e) nil)
+        ((res/Ok n1)
+         (match (copy-now errs to-err 0)
+           ((res/Err _e) nil)
+           ((res/Ok n2)
+            (cond ((not runs) t)
+                  ((fx> (fx+ n1 n2) 0) (relay c outs to-out errs to-err 1))
+                  (t (nap ms) (relay c outs to-out errs to-err (if (fx< ms 32) (fx* ms 2) 32))))))))))
+
+  ;; Copy what a pipe holds now, and return n plus the number of bytes, or Err on a spool write failure. A pipe holds at most
+  ;; 1 MiB, the limit of Linux for users, so this stops after as much, and another process that keeps writing cannot prolong
+  ;; the last round. A read raises when the pipe is empty.
+  (def- copy-now ((from i64) (to i64) (n i64)) -> (res/Result i64 str) (!io !fs !try)
+    (match (if (fx< n 1048576) (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes from 65536))) (res/Err "limit"))
+      ((res/Ok block)
+       (if (fx= (len block) 0)
+         (res/Ok n)
+         (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes to block 0 (len block))))
+           ((res/Ok _w) (copy-now from to (fx+ n (len block))))
+           ((res/Err e) (res/Err e)))))
+      ((res/Err _e) (res/Ok n))))
+
+  ;; Rows of the children of pid among names of /proc entries, without those in the set old. Skipping old names saves
+  ;; reading a row for every process of the host.
+  (def- new-children ((names StrList) (old (map str bool)) (pid i64) (acc Procs)) -> Procs (!fs-ro !try)
+    (if (null names)
+      acc
+      (let ((p (if (get-or old (car names) nil) nil (core/parse-stat (proc-text (cat "/proc/" (car names) "/stat"))))))
+        (new-children (cdr names) old pid (if (or (null p) (not (fx= (core/proc-ppid p) pid))) acc (cons p acc))))))
+
+  ;; Set of names.
+  (def- name-set ((names StrList) (acc (map str bool))) -> (map str bool)
+    (if (null names) acc (name-set (cdr names) (put acc (car names) t))))
+
+  ;; Start a child and find its identity: the only child of this process among the new entries of /proc. A child that
+  ;; already exited is still there as a zombie, because only proc-wait reaps it.
+  (def- spawn-child! ((argv StrList)) -> Child (!fs-ro !exec !try)
+    (let* ((me (core/proc-pid (self)))
+           (old (name-set (sys-readdir "/proc") (map)))
+           (h (proc-spawn argv))
+           (fresh (new-children (sys-readdir "/proc") old me nil)))
+      (if (or (null fresh) (not (null (cdr fresh))))
+        (error (cat "FAIL: cannot identify the process of " (car argv)))
+        (progn (proc-write h nil) (make-child h (car fresh))))))
+
+  ;; Start a tagged child, and save its identity at once: it leads a session, which can outlive it.
+  (def- spawn-saved! ((run Run) (env StrList) (argv StrList)) -> Child (!fs !exec !try)
+    (let ((c (spawn-child! (tag-argv run env argv))))
+      (save! run (cons (child-proc c) (saved run)))
+      c))
+
+  ;; Path that starts this program again while this process runs. The kernel opens the running file itself, so this also
+  ;; works after the file was replaced or deleted, when readlink would return a name that ends in " (deleted)".
+  (def- own-exe () -> str (!fs-ro !try)
+    (cat "/proc/" (str (core/proc-pid (self))) "/exe"))
+
+  ;; ---- Servers ----
+
+  ;; Pipes among the descriptors of this process, other than those in old.
+  (def- new-pipes ((names StrList) (old StrList) (acc StrList)) -> StrList !fs-ro
+    (cond ((null names) acc)
+          ((or (member (car names) old) (not (core/starts-with (or (sys-readlink (cat "/proc/self/fd/" (car names))) "") "pipe:[")))
+           (new-pipes (cdr names) old acc))
+          (t (new-pipes (cdr names) old (cons (car names) acc)))))
+
+  ;; Pipe for the stdout of a child that was started when this process had the descriptors in old. Its stdin is closed.
+  (def- new-pipe ((old StrList)) -> i64 !fs-ro
+    (let ((pipes (new-pipes (sys-readdir "/proc/self/fd") old nil)))
+      (if (fx= (len pipes) 1) (int (car pipes)) (error "ERROR: cannot find the pipe of a child"))))
+
+  ;; Copy the bytes of a descriptor to another one as they arrive, until all writers have closed the first.
+  (def- copy-bytes ((from i64) (to i64)) -> bool (!io !fs)
+    (let ((block (sys-fd-read-bytes from 65536)))
+      (if (fx= (len block) 0) t (progn (sys-fd-write-bytes to block 0 (len block)) (copy-bytes from to)))))
+
+  ;; Pump process: start the server, report its identity, copy its stdout to the log, and return its exit status. The
+  ;; output is read from the pipe itself, the only one that is new after the start. proc-read-line does not tell whether the
+  ;; last line had a newline, and a READY line that is cut off must not look complete.
+  (def- pump ((log str) (pid-file str) (argv StrList)) -> i64 (!io !fs !exec !try)
+    (let* ((to (open-log log))
+           (old (sys-readdir "/proc/self/fd"))
+           (c (spawn-child! argv))
+           (p (child-proc c)))
+      (write-control! pid-file (cat (str (core/proc-pid p)) " " (str (core/proc-start p)) "\n"))
+      (copy-bytes (new-pipe old) to)
+      (proc-wait (child-handle c))))
+
+  ;; Holder process: run the pump, append the server's stderr to the log, and return the exit status.
+  (def- hold ((log str) (pid-file str) (argv StrList)) -> i64 (!io !fs !exec !try)
+    (let* ((r (sys-exec (append (list (own-exe) "--" "--pump" log pid-file) argv) ""))
+           (text (cat (cadr r) (nth 2 r))))
+      (sys-fd-write-bytes (open-log log) text 0 (len text))
+      (car r)))
+
+  ;; Server that the pump reported, or nil before that.
+  (def- reported ((run Run)) -> (? core/Proc) (!fs !try)
+    (let ((ps (core/parse-saved "server" (cat "server\n" (try-read (pid-path run))))))
+      (if (null ps) nil (car ps))))
+
+  ;; What was read of a log: the number of bytes, the unfinished last line, and the READY line or nil.
+  (struct Scan (off i64) (tail core/Tail) (line (? str)))
+
+  ;; Read what a log has gained and look for the READY line there. Every byte is read once.
+  (def- scan-more ((s Scan) (log str)) -> Scan (!fs !try)
+    (if (not (null (scan-line s)))
+      s
+      (let* ((chunk (read-from log (scan-off s))) (next (core/scan-ready (scan-tail s) chunk)))
+        (make-scan (fx+ (scan-off s) (len chunk)) (cdr next) (car next)))))
+
+  ;; Wait until the server announces its port, polling every 20 ms for 10 seconds. A server that exits ends the wait at once.
+  (def- wait-ready ((holder core/Proc) (run Run) (mode str) (log str) (seen Scan) (tries i64)) -> (pair core/Proc core/Ready)
+      (!fs !try !actors)
+    (let* ((srv (reported run))
+           (running (if (null srv) (alive-p holder) (alive-p srv)))
+           (now (scan-more seen log))
+           (line (scan-line now)))
+      (cond
+        ((not running) (error "the server exited before READY"))
+        ((and (not (null srv)) (not (null line)))
+         (cons srv (or (core/parse-ready line mode) (error (cat "malformed line: " line)))))
+        ((fx<= tries 0) (error "no READY line within 10 seconds"))
+        (t (nap 20) (wait-ready holder run mode log now (fx- tries 1))))))
+
+  ;; Start a server with extra environment entries, wait for READY, and run body with its process and its address. On
+  ;; success and on error, stop everything else first, so that no process holds the server's output open and the holder can
+  ;; complete the log. When the server cannot start, its log is part of the error.
+  (def (with-server a !e) ((run Run) (what str) (mode str) (log str) (env StrList) (argv StrList)
+                           (body (fn (core/Proc core/Ready) a !e))) -> a (!fs !exec !try !actors !e)
+    (progn
+      (drop-file! (pid-path run))
+      (create-log! log)
+      (let* ((holder (spawn-saved! run env (append (list (own-exe) "--" "--hold" log (pid-path run)) argv)))
+             (ready (rio/try-result (lambda () -> (pair core/Proc core/Ready) (wait-ready (child-proc holder) run mode log (make-scan 0 (core/no-tail) nil) 500))))
+             (r (match ready
+                  ((res/Ok sr) (rio/try-result (lambda () -> a (body (car sr) (cdr sr)))))
+                  ((res/Err e) (res/Err (cat "FAIL [" what "]: server failed to start: " e)))))
+             (_s (stop! run (make-scope (run-tag run) (saved run) (core/proc-pid (child-proc holder))))))
+        (wait-gone (list (child-proc holder)) 3000)
+        (stop-all! run)
+        (proc-wait (child-handle holder))
+        (drop-file! (pid-path run))
+        (match r
+          ((res/Ok v) v)
+          ((res/Err e) (error (match ready ((res/Ok _sr) e) ((res/Err _e) (cat e "\n" (core/chomp (try-read log)))))))))))
+
+  ;; ---- Tracers ----
+
+  ;; Wait until the kernel reports a tracer for the server, polling every 25 ms. False when the tracer exits or the time is
+  ;; over first.
+  (def- wait-traced ((tracer core/Proc) (srv core/Proc) (tries i64)) -> bool (!fs-ro !try !actors)
+    (cond ((not (alive-p tracer)) nil)
+          ((fx> (core/tracer-pid (read-of srv "status")) 0) t)
+          ((fx<= tries 0) nil)
+          (t (nap 25) (wait-traced tracer srv (fx- tries 1)))))
+
+  ;; End a tracer with SIGINT, which makes it detach and write its summary, and return its exit status. One that ignores
+  ;; SIGINT for 10 seconds is stopped with SIGTERM and SIGKILL.
+  (def- stop-tracer! ((run Run) (c Child)) -> i64 (!fs !exec !try !actors)
+    (let ((ps (list (child-proc c))))
+      (signal! run "INT" ps)
+      (if (not (wait-gone ps 10000)) (stop! run (make-scope "" ps 0)))
+      (proc-wait (child-handle c))))
+
+  ;; Run body while a tracer is attached to a server, and end the tracer before the server. It is an error when the tracer
+  ;; does not attach within 5 seconds, ends before the body, or fails. strace ends itself with SIGINT again after it has
+  ;; written the summary, so 130 counts as success like 0. LC_ALL=C gives its numbers a decimal point.
+  (def (with-tracer a !e) ((run Run) (what str) (srv core/Proc) (argv StrList) (body (fn () a !e))) -> a
+      (!fs !exec !try !actors !e)
+    (let* ((name (cat "FAIL [" what "]: " (sh/basename (car argv))))
+           (_a (if (not (alive-p srv)) (error (cat name " not started, because the server has exited"))))
+           (c (spawn-saved! run (list "LC_ALL=C") argv))
+           (attached (wait-traced (child-proc c) srv 200))
+           (early (not (alive-p (child-proc c)))))
+      (if (not attached)
+        (let ((rc (stop-tracer! run c)))
+          (error (if early
+                   (cat name " exited with status " (str rc) " before it attached to the server")
+                   (cat name " did not attach to the server within 5 seconds"))))
+        (let* ((r (rio/try-result (lambda () -> a (body))))
+               (ended (not (alive-p (child-proc c))))
+               (rc (stop-tracer! run c)))
+          (match r
+            ((res/Err e) (error e))
+            ((res/Ok v)
+             (cond (ended (error (cat name " ended during the load with status " (str rc))))
+                   ((or (fx= rc 0) (fx= rc 130)) v)
+                   (t (error (cat name " exited with status " (str rc)))))))))))
+
+  ;; ---- Work directory and watchdog ----
+
+  ;; Environment entry that tags the processes of a runner.
+  (def- tag-of ((runner core/Proc)) -> str
+    (cat "ALIEN_WEB_PROFILE_RUN=" (str (core/proc-pid runner)) "." (str (core/proc-start runner))))
+
+  ;; Processes whose death ends a run besides the runner: the alien-run that started it, if any.
+  (def- launchers ((script str)) -> Procs (!fs-ro !try)
+    (let ((parent (if (equal script "") nil (row-now (core/proc-ppid (self))))))
+      (if (null parent) nil (list parent))))
+
+  ;; First system directory that holds a tool, joined with its name.
+  (def- system-tool ((name str) (dirs StrList)) -> str !fs-ro
+    (cond ((null dirs) (error (cat "ERROR: required tool not found: " name)))
+          ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+          (t (system-tool name (cdr dirs)))))
+
+  ;; Run with a work directory and a tag. Its tools come from the system directories, whatever PATH says.
+  (def- run-of ((work str) (keep bool) (tag str)) -> Run !fs-ro
+    (let ((dirs (list "/usr/bin" "/bin")))
+      (make-run work keep tag (system-tool "setsid" dirs) (system-tool "kill" dirs) (system-tool "mkdir" dirs) (system-tool "rm" dirs))))
+
+  ;; Description of this run in an absolute work directory.
+  (def start-of-run ((work str) (keep bool)) -> Run (!fs-ro !try)
+    (run-of work keep (tag-of (self))))
+
+  ;; Pid and start time of each process as command arguments.
+  (def- id-words ((ps Procs)) -> StrList
+    (if (null ps) nil (append (list (str (core/proc-pid (car ps))) (str (core/proc-start (car ps)))) (id-words (cdr ps)))))
+
+  ;; Processes of such arguments. Malformed ones are skipped.
+  (def- ids-of ((ws StrList) (acc StrList)) -> Procs
+    (if (or (null ws) (null (cdr ws)))
+      (core/parse-saved "ids" (cat "ids\n" (string-join acc "\n")))
+      (ids-of (cddr ws) (cons (cat (car ws) " " (cadr ws)) acc))))
+
+  ;; Remove what a run leaves in its work directory, or the whole directory when nobody keeps it.
+  (def- clean-work! ((run Run)) -> bool (!fs !exec !try)
+    (if (run-keep run)
+      (drop-tree! run (run-dir run))
+      (drop-tree! run (run-work run))))
+
+  ;; True when the control file with the longest name can be written. It stays empty, which names no server.
+  (def- control-files-p ((run Run)) -> bool (!fs !try)
+    (match (rio/try-result (lambda () -> bool (write-control! (pid-path run) ""))) ((res/Ok ok) ok) ((res/Err _e) nil)))
+
+  ;; Create the directories of a run, or none of them: when an inner one or the longest file name fails, for example because
+  ;; the path is too long, what was created is removed again. An existing directory is an error, so nothing in it is ever
+  ;; used or removed.
+  (def- make-dirs! ((run Run)) -> bool (!fs !exec !try)
+    (cond ((not (or (run-keep run) (make-private! run (run-work run)))) nil)
+          ((not (make-private! run (run-dir run))) (if (not (run-keep run)) (clean-work! run)) nil)
+          ((not (and (make-private! run (tmp-dir run)) (control-files-p run))) (clean-work! run) nil)
+          (t t)))
+
+  ;; Watchdog loop: read two small files every 100 ms until the runner or its launcher dies, and clean up after it. The
+  ;; second pass finds a child that was forked, but not yet tagged, when the runner died. On every normal path the runner
+  ;; ends the watchdog itself.
+  (def- watch ((run Run) (runner core/Proc) (ids Procs)) -> i64 (!fs !exec !try !actors)
+    (if (all-alive-p ids)
+      (progn (nap 100) (watch run runner ids))
+      (progn
+        (signal! run "KILL" (list runner))
+        (wait-gone (list runner) 5000)
+        (stop-all! run)
+        (nap 200)
+        (stop-all! run)
+        (if (clean-work! run) 0 1))))
+
+  ;; Watchdog process: work directory, "keep" or "temp", then pid and start time of the runner, which must be its parent, and
+  ;; of the launcher. It creates the directories, so they exist only while something can remove them.
+  (def- watchdog ((work str) (kind str) (ws StrList)) -> i64 (!io !fs !exec !try !actors)
+    (let* ((ids (ids-of ws nil))
+           (runner (if (null ids) nil (row-now (core/proc-ppid (self))))))
+      (if (or (null runner) (not (core/has-pid ids (core/proc-pid runner))) (not (equal (str (core/proc-pid runner)) (car ws))))
+        2
+        (let ((run (run-of work (equal kind "keep") (tag-of runner))))
+          (if (make-dirs! run)
+            (progn
+              ;; print raises when the runner has died; watch then cleans up.
+              (rio/try-result (lambda () -> bool (progn (print "ready") t)))
+              (watch run runner ids))
+            1)))))
+
+  ;; Run body with a watchdog that guards the run, then stop what is left and clean up on success and error.
+  (def (with-work a !e) ((run Run) (script str) (body (fn () a !e))) -> a (!fs !exec !try !actors !e)
+    (let* ((ids (cons (self) (launchers script)))
+           (dog (spawn-child! (append (list (run-setsid run) (own-exe) "--" "--watchdog" (run-work run)
+                                            (if (run-keep run) "keep" "temp"))
+                                      (id-words ids))))
+           (ok (equal (proc-read-line (child-handle dog)) "ready")))
+      (if (not ok)
+        (progn (proc-wait (child-handle dog))
+               (error (cat "ERROR: cannot create a directory in " (if (run-keep run) (run-work run) (sh/dirname (run-work run))))))
+        (let* ((r (rio/try-result (lambda () -> a (body))))
+               (stopped (rio/try-result (lambda () -> bool (stop-all! run))))
+               (cleaned (clean-work! run)))
+          (signal! run "KILL" (list (child-proc dog)))
+          (proc-wait (child-handle dog))
+          (match r
+            ((res/Err e) (error e))
+            ((res/Ok v)
+             (match stopped ((res/Err e) (error e)) ((res/Ok _t) (if cleaned v (error (cat "ERROR: cannot clean " (run-work run))))))))))))
+
+  ;; Exit status of an internal process of profile_web.aln, or nil when args are the arguments of a user.
+  (def internal-main ((args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+    (cond
+      ((fx< (len args) 4) nil)
+      ((equal (car args) "--hold") (hold (nth 1 args) (nth 2 args) (cdr (cddr args))))
+      ((equal (car args) "--pump") (pump (nth 1 args) (nth 2 args) (cdr (cddr args))))
+      ((equal (car args) "--pipes") (lend-pipes (nth 1 args) (nth 2 args) (cdr (cddr args))))
+      ((and (equal (car args) "--lead") (fx>= (len args) 6))
+       (lead (nth 1 args) (nth 2 args) (ids-of (list (nth 3 args) (nth 4 args)) nil) (cddr (cdr (cddr args)))))
+      ((and (equal (car args) "--watchdog") (fx>= (len args) 5)) (watchdog (nth 1 args) (nth 2 args) (cdr (cddr args))))
+      (t nil))))

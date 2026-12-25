@@ -1,0 +1,1207 @@
+#!/usr/bin/env alien-run
+;;; tests/web/profile_web_test.aln -- Regression suite of bench/web/profile_web.aln:
+;;;   - the pure checks of profile_web_core_checks.aln at -O1 and -O2 and with a 64 KiB nursery, under --caps none, and the
+;;;     timing checks of profile_web_core_scale.aln
+;;;   - profile_web_proc_checks.aln: files that cannot be replaced, and real summaries of strace
+;;;   - all three modules compile with --strict-types -O2 --verify-ir, and none names a shell or a tool that finds
+;;;     processes by name
+;;;   - complete runs in a stand-in checkout whose servers leave children behind: a normal run, a failed load in each pass, a
+;;;     server that exits, stays silent or prints a malformed, cut, split or oversized READY line, and a failed build
+;;;   - commands that end by a signal, print 1 MiB, or leave processes behind that hold their stdout or stderr open
+;;;   - every way in which perf and strace can fail, and a strace that attaches late
+;;;   - links, FIFOs and directories in WORK_DIR, files there that have the names of internal files, and a WORK_DIR without
+;;;     write permission
+;;;   - a PATH whose kill, mkdir, rm and setsid are not the system's, and the mode of the private directory
+;;;   - the compiled program from the checkout root, below it, from / and outside a checkout, and with a deleted program file
+;;;   - SIGKILL and SIGTERM to the runner or its alien-run launcher during a load and during a teardown
+;;;   - a pid that was given to another process, before and during a teardown
+;;;   - no shell is started and nothing is created in /tmp outside the test's own directory
+;;;   - a real W1 run with all passes when go is installed
+;;; Every failure must leave no process and no file. Copies of this program stand in for alien, go, gcc, perf, the load
+;;; generator and the servers: it acts according to its file name. A script around the real strace stands in for strace.
+;;; Usage: build/alien-run --lib-dir lib tests/web/profile_web_test.aln
+
+(import sh :as sh)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+;; ---- Text and files ----
+
+;; True when text holds needle.
+(def- has-text ((text str) (needle str)) -> bool
+  (fx>= (string-find text needle 0) 0))
+
+;; True when text holds all needles, each behind the previous one.
+(def- in-order ((text str) (from i64) (needles StrList)) -> bool
+  (or (null needles)
+      (let ((p (string-find text (car needles) from)))
+        (and (fx>= p 0) (in-order text (fx+ p (len (car needles))) (cdr needles))))))
+
+;; Lines of a text without empty ones.
+(def- lines ((text str) (i i64) (acc StrList)) -> StrList
+  (if (fx>= i (len text))
+    (reverse acc)
+    (let* ((nl (bytes-find-byte text i 10)) (end (if (fx< nl 0) (len text) nl)))
+      (lines text (fx+ end 1) (if (fx= end i) acc (cons (sub text i end) acc))))))
+
+;; Content of a file, or "" when it cannot be read.
+(def- try-read ((path str)) -> str (!fs-ro !try)
+  (let ((r (xa-try (lambda () -> str (read-file path)))))
+    (if (eq (at r 0) 'ok) (at r 1) "")))
+
+;; Directory entries without "." and "..".
+(def- entries ((dir str)) -> StrList !fs-ro
+  (drop-dots (sys-readdir dir) nil))
+
+;; Run a coreutils command that prepares a scenario.
+(def- tool! ((argv StrList)) -> bool !exec
+  (fx= (car (sys-exec argv "")) 0))
+
+;; Remove "." and ".." from a listing.
+(def- drop-dots ((xs StrList) (acc StrList)) -> StrList
+  (cond ((null xs) acc)
+        ((or (equal (car xs) ".") (equal (car xs) "..")) (drop-dots (cdr xs) acc))
+        (t (drop-dots (cdr xs) (cons (car xs) acc)))))
+
+;; Environment value or "".
+(def- env-value ((name str)) -> str !exec
+  (or (sh/getenv name) ""))
+
+;; ---- Checks ----
+
+;; Print one assertion and return the updated failure count.
+(def- chk ((ok bool) (what str) (fails i64)) -> i64 !io
+  (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") what)) (if ok fails (fx+ fails 1))))
+
+;; Check the exit status of a run and texts that its output must hold in this order. Shows the output on failure.
+(def- chk-run ((r Result) (rc i64) (needles StrList) (what str) (fails i64)) -> i64 !io
+  (let ((ok (and (fx= (at r 0) rc) (in-order (cat (at r 1) (at r 2)) 0 needles))))
+    (if ok nil (print (cat "    status " (str (at r 0)) ", expected " (str rc) " and: " (string-join needles " ... ") "\n" (at r 1) (at r 2))))
+    (chk ok what fails)))
+
+;; ---- Processes ----
+
+;; State letter and parent pid of a process, or nil once it is gone.
+(def- state-of ((pid str)) -> (? (pair str str)) (!fs-ro !try)
+  (let* ((text (if (equal pid "") "" (try-read (cat "/proc/" pid "/status"))))
+         (s (string-find text "\nState:\t" 0))
+         (p (string-find text "\nPPid:\t" 0)))
+    (if (or (fx< s 0) (fx< p 0)) nil (cons (sub text (fx+ s 8) (fx+ s 9)) (sub text (fx+ p 7) (bytes-find-byte text (fx+ p 7) 10))))))
+
+;; True while a process runs and is not a zombie.
+(def- running-p ((pid str)) -> bool (!fs-ro !try)
+  (let ((st (state-of pid))) (and (not (null st)) (not (equal (car st) "Z")))))
+
+;; Pids of running processes, other than this one, whose command line or environment names a path.
+(def- users-of ((names StrList) (path str) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null names)
+    acc
+    (let* ((dir (cat "/proc/" (car names)))
+           (digit (and (fx>= (byte (car names) 0) 48) (fx<= (byte (car names) 0) 57)))
+           (hit (and digit (or (has-text (try-read (cat dir "/cmdline")) path) (has-text (try-read (cat dir "/environ")) path)))))
+      (users-of (cdr names) path (if (and hit (running-p (car names))) (cons (car names) acc) acc)))))
+
+;; Send a signal to one process. False without a real pid.
+(def- send! ((sig str) (pid str)) -> bool !exec
+  (and (fx> (len pid) 1) (fx= (car (sys-exec (list "kill" "-s" sig pid) "")) 0)))
+
+;; Sleep; no message is ever sent to the main actor.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-timeout ms) t))
+
+;; Wait up to tries * 50 ms until no process names the scenario directory and its TMPDIR is empty.
+(def- clean-p ((dir str) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond ((and (null (entries (cat dir "/tmp"))) (null (users-of (sys-readdir "/proc") dir nil))) t)
+        ((fx<= tries 0) nil)
+        (t (nap 50) (clean-p dir (fx- tries 1)))))
+
+;; ---- Stand-ins ----
+
+;; Value behind an option, or "".
+(def- option ((args StrList) (name str)) -> str
+  (cond ((or (null args) (null (cdr args))) "") ((equal (car args) name) (cadr args)) (t (option (cdr args) name))))
+
+;; Arguments behind the first "--".
+(def- after-dashes ((args StrList)) -> StrList
+  (cond ((null args) nil) ((equal (car args) "--") (cdr args)) (t (after-dashes (cdr args)))))
+
+;; Park until a signal ends the process. The wakeups give a tracer something to count.
+(def- park () -> i64 !actors
+  (progn (nap 50) (park)))
+
+;; Install a copy of this program, as a compiler installs its output.
+(def- install! ((path str)) -> bool (!fs-ro !exec)
+  (sh/cp-file (or (sys-readlink "/proc/self/exe") "") path))
+
+;; Append a line to a record of the scenario.
+(def- note! ((dir str) (name str) (line str)) -> bool !fs
+  (progn (append-file (cat dir "/" name) (cat line "\n")) t))
+
+;; Pid of this process.
+(def- own-pid () -> str !fs-ro
+  (let ((s (read-file "/proc/self/stat"))) (sub s 0 (bytes-find-byte s 0 32))))
+
+;; Directory of this program.
+(def- own-dir () -> str !fs-ro
+  (sh/dirname (or (sys-readlink "/proc/self/exe") "")))
+
+;; Command that runs a stand-in with an empty environment, so that the run's tag does not reach it.
+(def- untagged ((opts StrList) (argv StrList)) -> StrList
+  (append (list "/usr/bin/env" "-i") opts argv))
+
+;; Record the pid of a process that a program left behind, its role, and whether it carries the tag of the run. A helper
+;; closes its output, as daemons do. The roles stdout and stderr hold one of them open.
+(def- fake-child ((role str)) -> i64 (!fs !exec !actors)
+  (progn
+    (if (not (null (member role (list "helper" "stderr")))) (fd-close 1))
+    (if (not (null (member role (list "helper" "stdout")))) (fd-close 2))
+    (note! (own-dir) "kids" (cat (own-pid) " " role (if (equal (env-value "ALIEN_WEB_PROFILE_RUN") "") " untagged" " tagged")))
+    (park)))
+
+;; Wait until a record has n lines.
+(def- await-lines ((path str) (n i64) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond ((fx>= (len (lines (try-read path) 0 nil)) n) t) ((fx<= tries 0) nil) (t (nap 10) (await-lines path n (fx- tries 1)))))
+
+;; Leave three processes behind, which share only one trait each with the server: a child in a session of its own, an orphan
+;; in the server's session, and a daemon that is an orphan in another session but still carries the tag. The stubborn child
+;; ignores SIGTERM, so only the list saved before SIGTERM names it once the server is gone. A server that exits by
+;; itself keeps its child in its session, because nothing leads to an untagged process that has lost parent and session.
+(def- leave-kids! ((dir str) (mode str)) -> bool (!fs-ro !exec !try !actors)
+  (let ((n (len (lines (try-read (cat dir "/servers")) 0 nil))) (child (list (cat dir "/child") "child")))
+    (proc-spawn (untagged (if (equal mode "stubborn") (list "--ignore-signal=TERM") nil) (if (equal mode "exit") child (cons "/usr/bin/setsid" child))))
+    (proc-spawn (untagged nil (list (cat dir "/forker") "orphan")))
+    (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "daemon"))
+    (await-lines (cat dir "/kids") (fx* n 3) 500)))
+
+;; Text of n zero digits for a power of two.
+(def- noise ((n i64)) -> str
+  (if (fx<= n 1) "0" (let ((half (noise (fx/ n 2)))) (cat half half))))
+
+;; Print a log of 8 MiB in 64 steps.
+(def- chatter! ((block str) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t (progn (print block) (nap 20) (chatter! block (fx- n 1)))))
+
+;; Start of a READY line with 128 KiB of blanks.
+(def- long-ready () -> str
+  (cat "READY " (blanks 131072)))
+
+;; Text of n blanks, for a power of two.
+(def- blanks ((n i64)) -> str
+  (if (fx<= n 1) " " (let ((half (blanks (fx/ n 2)))) (cat half half))))
+
+;; Server: leave processes behind, then act as SERVER says.
+(def- fake-server ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let ((mode (env-value "SERVER")) (alnr (equal (car args) "alnr")))
+    (note! dir "servers" (cat (own-pid) " " (string-join args " ") " workers=" (env-value "ALIEN_ACR_WORKERS")))
+    (if (null (member mode (list "plain" "cut" "chatty" "graceful" "gone"))) (leave-kids! dir mode))
+    (print "starting")
+    (print-err "server warning")
+    (cond
+      ((equal mode "exit") (print "no server today") 3)
+      ((equal mode "silent") (park))
+      ((equal mode "malformed") (print "READY 70000") (park))
+      ;; A malformed line of more than 64 KiB, whole or in pieces that the runner reads one by one, in front of a good line.
+      ((equal mode "whole") (write-stdout (cat (long-ready) "x42\nREADY 42\n")) (park))
+      ((equal mode "split")
+       (write-stdout "REA")
+       (nap 100)
+       (write-stdout (sub (long-ready) 3 (len (long-ready))))
+       (write-stdout "x")
+       (nap 300)
+       (write-stdout "42\n")
+       (nap 100)
+       (write-stdout "READY 42\n")
+       (park))
+      ((equal mode "oversized") (print "READY 4242 4294967296 99") (park))
+      ;; Close stdout behind an unfinished line, but run on for a second, in which no load may start.
+      ((equal mode "cut") (write-stdout "READY 4242") (fd-close 1) (nap 1000) 3)
+      ;; Exit during the load. The untagged helper left in the session then has lost its parent.
+      ((equal mode "gone") (leave-helper! dir "helper") (print "READY 4242") (await-lines (cat dir "/loads") 1 500) 0)
+      ((equal mode "chatty") (note-reads! dir) (chatter! (noise 131072) 64) (print "READY 4242") (park))
+      ((equal mode "graceful")
+       (proc-spawn (list (cat dir "/graceful")))
+       (await-lines (cat dir "/armed") 1 500)
+       (print "READY 4242")
+       (park))
+      (t (print (if alnr "READY 4242 17 99" "READY 4242")) (park)))))
+
+;; Value behind a key in a file of /proc, or "?".
+(def- field ((path str) (key str)) -> str (!fs-ro !try)
+  (let* ((text (cat "\n" (try-read path))) (p (string-find text (cat "\n" key) 0)) (from (fx+ p (fx+ (len key) 1))))
+    (if (fx< p 0) "?" (sub text from (bytes-find-byte text from 10)))))
+
+;; Permission bits of a path itself as a decimal number, or "?".
+(def- mode-of ((path str)) -> str !fs-ro
+  (let ((st (sys-lstat path))) (if (null st) "?" (str (fxand (nth 2 st) 4095)))))
+
+;; Record the bytes that the runner has read so far.
+(def- note-reads! ((dir str)) -> bool (!fs !exec !try)
+  (note! dir "reads" (field (cat "/proc/" (tag-pid (env-value "ALIEN_WEB_PROFILE_RUN")) "/io") "rchar: ")))
+
+;; Load generator: record the arguments, the tracer of the newest server, the bytes that the runner has read and the modes of
+;; the private directories, then act as LOAD says.
+(def- fake-load ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((mode (env-value "LOAD"))
+         (reqs (nth 3 args))
+         (server (last-word1 (lines (try-read (cat dir "/servers")) 0 nil)))
+         (tracer (field (cat "/proc/" server "/status") "TracerPid:\t"))
+         (run (env-value "ALIEN_WEB_PROFILE_RUN")))
+    (note! dir "loads" (cat (string-join args " ") " tracer=" tracer))
+    (note! dir "modes" (cat (mode-of (sh/dirname (env-value "TMPDIR"))) " " (mode-of (env-value "TMPDIR"))))
+    (note-reads! dir)
+    (cond
+      ((or (equal mode "fail") (and (equal mode "fail-strace") (equal reqs "100")) (and (equal mode "fail-record") (equal reqs "1500")))
+       (print "partial line")
+       (print-err "load broke")
+       7)
+      ((equal mode "signal") (print "last words") (send! "TERM" (own-pid)) (park))
+      ;; More than a pipe holds, on both streams.
+      ((equal mode "loud") (print (noise 1048576)) (print-err (blanks 1048576)) (print "end") 7)
+      ((equal mode "holder") (leave-helper! dir "stderr") (print "partial line") (print-err "load broke") 7)
+      ;; Run until the server has exited, and then for longer than it takes to look at a process.
+      ((equal mode "outlive") (await-end server 2000) (nap 200) (note! dir "outlived" (if (running-p server) "no" "yes")) (print "done") 0)
+      ((or (equal mode "block") (and (equal mode "block-traced") (not (equal tracer "0")))) (note! dir "busy" run) (park))
+      ;; Name an innocent process with another start time in the list of processes to stop.
+      ((equal mode "plant") (append-file (cat (sh/dirname (env-value "TMPDIR")) "/stopping") (cat (env-value "INNOCENT") " 1\n")) 0)
+      ((equal mode "kill-leader")
+       (leave-helper! dir "helper")
+       (print "mode=w1 total=1 rps=1.0")
+       (let ((st (state-of (own-pid)))) (send! "KILL" (if (null st) "" (cdr st))))
+       (nap 100)
+       0)
+      (t (nap (if (equal mode "slow") 1500 200)) (print (cat "mode=" (car args) " total=1 rps=1.0")) 0))))
+
+;; First word of the last line, or "".
+(def- last-word1 ((ls StrList)) -> str
+  (cond ((null ls) "") ((null (cdr ls)) (sub (car ls) 0 (bytes-find-byte (car ls) 0 32))) (t (last-word1 (cdr ls)))))
+
+;; Leave an orphan with a role in the session of this process, without the tag of the run.
+(def- leave-helper! ((dir str) (role str)) -> bool (!fs-ro !exec !try !actors)
+  (progn (proc-spawn (untagged nil (list (cat dir "/forker") role)))
+         (await-lines (cat dir "/kids") 1 500)))
+
+;; Write n copies of block to stderr.
+(def- flood-err! ((block str) (n i64)) -> bool !io
+  (if (fx<= n 0) t (progn (print-err block) (flood-err! block (fx- n 1)))))
+
+;; perf: count cycles unless PERF=off, run the command behind "--", and write a profile. PERF also names a step that fails.
+(def- fake-perf ((dir str) (args StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let ((mode (env-value "PERF")) (out (option args "-o")) (sub-cmd (car args)))
+    (cond
+      ((equal mode sub-cmd) (print "half a profile") (print-err "bad profile") 5)
+      ((equal sub-cmd "script") (if (not (equal mode "empty")) (print (cat "  3 1000 main (" (sh/dirname (option args "-i")) "/bench_web_alien)"))) 0)
+      ((equal sub-cmd "report") (if (not (equal mode "empty")) (print "report 1\n\nreport 2")) 0)
+      ((equal out "")
+       (cond ((equal mode "helper")
+              (proc-spawn (list "/usr/bin/setsid" (cat dir "/forker") "helper"))
+              (await-lines (cat dir "/kids") 1 500))
+             ((equal mode "bare helper") (leave-helper! dir "helper"))
+             ((equal mode "err-flood")
+              (leave-helper! dir "helper")
+              (xa-try (lambda () -> bool (flood-err! (noise 32768) 64)))
+              (park)))
+       (if (equal mode "off") 1 0))
+      (t
+       (let ((r (sys-exec (after-dashes args) "")))
+         (write-file out (cat "fake " sub-cmd " of " (option args "-p") "\n"))
+         (write-stdout (cadr r))
+         (if (not (equal (nth 2 r) "")) (print-err (nth 2 r)))
+         (car r))))))
+
+;; Compiler: write a program, unless BUILD names this compiler. A failed one records which helpers still run, and with
+;; HELPER=1 leaves one behind. DROP is a file that go deletes, and LOCK is a directory that go makes read-only.
+(def- fake-compiler ((dir str) (name str) (out str)) -> i64 (!io !fs !exec !try !actors)
+  (cond ((equal (env-value "BUILD") name)
+         (note! dir "helpers" (str (len (users-of (sys-readdir "/proc") (cat dir "/child") nil))))
+         (if (equal (env-value "HELPER") "1") (leave-helper! dir "helper"))
+         (print-err "cannot compile")
+         9)
+        ((not (install! out)) 1)
+        ((not (equal name "go")) 0)
+        (t (if (not (equal (env-value "DROP") "")) (sys-unlink (env-value "DROP")))
+           (if (not (equal (env-value "LOCK") "")) (tool! (list "chmod" "555" (env-value "LOCK"))))
+           0)))
+
+;; Start time of this process.
+(def- own-start () -> str !fs-ro
+  (let* ((s (read-file "/proc/self/stat")) (close (last-byte s 41 (fx- (len s) 1))))
+    (nth 19 (split-blanks s (fx+ close 2) nil))))
+
+;; Index of the last byte c at or before i.
+(def- last-byte ((s str) (c i64) (i i64)) -> i64
+  (if (or (fx< i 0) (fx= (byte s i) c)) i (last-byte s c (fx- i 1))))
+
+;; Words of s from i on.
+(def- split-blanks ((s str) (i i64) (acc StrList)) -> StrList
+  (let ((p (bytes-find-byte s i 32)))
+    (if (fx< p 0) (reverse (cons (sub s i (len s)) acc)) (split-blanks s (fx+ p 1) (cons (sub s i p) acc)))))
+
+;; Runner whose launcher has died: start a watchdog that guards this process and a pid that now names another process.
+(def- fake-boss ((dir str) (runner str) (innocent str)) -> i64 (!fs-ro !exec !actors)
+  (progn
+    (proc-spawn (list "/usr/bin/setsid" runner "--" "--watchdog" (cat dir "/tmp/w") "temp" (own-pid) (own-start) innocent "1"))
+    (park)))
+
+;; Act as the program that a file name stands for, or return nil for the test itself.
+(def- stand-in ((name str) (args StrList)) -> (? i64) (!io !fs !exec !try !actors)
+  (let ((dir (env-value "SCENARIO")))
+    (if (not (null (member name (list "alien" "go" "gcc" "perf"))))
+      (note! dir "tools" (cat (or (sys-readlink "/proc/self/exe") "") " " (car args))))
+    (cond
+      ((equal name "alien") (fake-compiler dir name (option args "--out-elf")))
+      ((or (equal name "go") (equal name "gcc")) (fake-compiler dir name (option args "-o")))
+      ((equal name "perf") (fake-perf dir args))
+      ((equal name "loadgen") (fake-load dir args))
+      ((equal name "bench_web_alien") (fake-server dir (if (equal (car args) "--") (cdr args) args)))
+      ((equal name "bench_web_c") (fake-server dir args))
+      ((equal name "child") (fake-child (if (null args) "bystander" (car args))))
+      ((equal name "forker") (proc-spawn (list (cat (own-dir) "/child") (car args))) 0)
+      ((equal name "boss") (fake-boss dir (car args) (cadr args)))
+      (t nil))))
+
+;; Script around the real strace. It records its arguments and fails as TRACE says.
+(def- strace-script () -> str
+  (cat "#!/bin/sh\n"
+       "echo \"$* LC_ALL=$LC_ALL\" >> \"$SCENARIO/tracers\"\n"
+       "case \"$TRACE\" in\n"
+       "late) sleep 1 ;;\n"
+       "never) exec sleep 60 ;;\n"
+       "early) echo 'cannot attach' >&2; exit 3 ;;\n"
+       "deaf) trap '' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "status) trap 'kill -INT $!; wait $!; exit 7' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "junk0) trap 'kill -INT $!; wait $!; echo \"incomplete: no total\" > \"$7\"; exit 0' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "junk130) trap 'kill -INT $!; wait $!; echo \"incomplete: no total\" > \"$7\"; exit 130' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "errors) trap 'kill -INT $!; wait $!; /usr/bin/strace -c -o \"$7\" /bin/ls /nope; exit 0' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "clean) trap 'kill -INT $!; wait $!; /usr/bin/strace -c -e trace=write -o \"$7\" /bin/echo; exit 130' INT; /usr/bin/strace \"$@\" & wait; exit ;;\n"
+       "lost) exec /usr/bin/strace -qq -f -c -p \"$5\" -o /dev/null ;;\n"
+       "quit) /usr/bin/strace \"$@\" & sleep 0.5; kill -INT $!; wait $!; exit 0 ;;\n"
+       "esac\n"
+       "exec /usr/bin/strace \"$@\"\n"))
+
+;; perf whose probe starts a child without a new pipe for its output and exits with status CODE. The child inherits both
+;; streams and holds the one that KEEP names open. PREFIX starts it without the tag or in a session of its own.
+(def- keeper-script () -> str
+  (cat "#!/bin/sh\n"
+       "/usr/bin/env $PREFIX \"$SCENARIO/child\" \"$KEEP\" &\n"
+       "while [ ! -s \"$SCENARIO/kids\" ]; do sleep 0.01; done\n"
+       "exit \"$CODE\"\n"))
+
+;; Script that mounts a 512 KiB tmpfs for TMPDIR, runs the profiler with a 30 s timeout, records any leftover entries
+;; inside the tmpfs, and exits with the profiler's status.
+(def- full-spool-script () -> str
+  (cat "#!/bin/sh\n"
+       "set -eu\n"
+       "mnt=\"$1\"; shift\n"
+       "mount -t tmpfs -o size=512k tmpfs \"$mnt\"\n"
+       "rc=0\n"
+       "TMPDIR=\"$mnt\" /usr/bin/timeout -k 5 30 \"$@\" || rc=$?\n"
+       "ls -A \"$mnt\" > \"$SCENARIO/tiny_left\" 2>&1 || true\n"
+       "exit \"$rc\"\n"))
+
+;; Child of a server that needs a second to end after SIGTERM and then leaves a note.
+(def- graceful-script ((dir str)) -> str
+  (cat "#!/bin/sh\n"
+       "cd \"" dir "\" || exit 1\n"
+       "trap 'sleep 1; echo saved > graceful.log; exit 0' TERM\n"
+       "echo armed > armed\n"
+       "while :; do sleep 0.05; done\n"))
+
+;; Write an executable script.
+(def- script! ((path str) (text str)) -> bool (!fs !exec)
+  (progn (write-file path text) (sh/chmod 493 path)))
+
+;; ---- Scenarios ----
+
+;; Directories of the test: the checkout under test, private files, and the stand-in checkout.
+(struct Env (root str) (work str) (co str))
+
+;; Directory of a scenario with its TMPDIR and the children of its servers. The name holds a blank and an apostrophe.
+(def- scenario ((e Env) (name str)) -> str (!fs !exec)
+  (let ((dir (cat (env-work e) "/it's " name)))
+    (sh/mkdir-p (cat dir "/tmp"))
+    (install! (cat dir "/child"))
+    (install! (cat dir "/forker"))
+    dir))
+
+;; env(1) command that clears the settings of the runner, so the caller's environment cannot change a result.
+(def- in-env ((e Env) (dir str) (cwd str) (settings StrList) (argv StrList)) -> StrList
+  (append (list "/usr/bin/env" "-C" cwd "-u" "ALIEN_SCRIPT_PATH" "-u" "WORK_DIR" "-u" "TARGETS" "-u" "PROFILE_SCALE" "-u" "SKIP_STRACE"
+                "-u" "SKIP_PERF_REC" "LC_ALL=de_DE.UTF-8" (cat "TMPDIR=" dir "/tmp") (cat "SCENARIO=" dir)
+                (cat "PATH=" (env-work e) "/bin:/usr/bin:/bin"))
+          settings (list "/usr/bin/timeout" "-k" "5" "120") argv))
+
+;; Compiled runner of the stand-in checkout.
+(def- runner ((e Env)) -> str
+  (cat (env-co e) "/build/profile_web"))
+
+;; Run the compiled runner in the stand-in checkout.
+(def- run-in ((e Env) (dir str) (cwd str) (settings StrList) (args StrList)) -> Result !exec
+  (sh/exec-cmd (in-env e dir cwd settings (cons (runner e) args)) ""))
+
+;; Check that a scenario left nothing behind.
+(def- chk-clean ((dir str) (what str) (fails i64)) -> i64 (!io !fs-ro !try !actors)
+  (let ((ok (clean-p dir 100)))
+    (if ok nil (print (cat "    left: " (format-sexp (entries (cat dir "/tmp"))) " " (format-sexp (users-of (sys-readdir "/proc") dir nil)))))
+    (chk ok (cat what ": no process and no file is left") fails)))
+
+;; Settings that leave only the stat pass.
+(def- stat-only () -> StrList
+  (list "SKIP_STRACE=1" "SKIP_PERF_REC=1"))
+
+;; PATH whose strace is the script.
+(def- traced-path ((e Env)) -> str
+  (cat "PATH=" (env-work e) "/bin2:" (env-work e) "/bin:/usr/bin:/bin"))
+
+;; Settings that leave the stat and strace passes of the Alien server.
+(def- strace-only ((e Env) (mode str)) -> StrList
+  (list "SKIP_PERF_REC=1" "TARGETS=alien" (cat "TRACE=" mode) (traced-path e)))
+
+;; Check that the servers of a scenario left all three kinds of processes behind, so that chk-clean proves something.
+(def- chk-kids ((dir str) (what str) (fails i64)) -> i64 (!io !fs-ro !try)
+  (let ((kids (try-read (cat dir "/kids"))))
+    (chk (and (has-text kids " child untagged\n") (has-text kids " orphan untagged\n") (has-text kids " daemon tagged\n"))
+      (cat what ": an untagged child, an untagged session member and a tagged daemon were running") fails)))
+
+;; Check that a failed run explains itself with status 1 and leaves nothing behind.
+(def- chk-fail ((e Env) (name str) (settings StrList) (needles StrList) (what str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let ((dir (scenario e name)))
+    (->> fails
+      (chk-run (run-in e dir (env-co e) settings (list "w1")) 1 needles what)
+      (chk-clean dir name))))
+
+;; All passes and workloads on both servers. The passes with strace are left out where strace cannot trace.
+(def- check-normal ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "normal"))
+         (traced (strace-p))
+         (r (run-in e dir (env-co e) (list "PROFILE_SCALE=2" (traced-path e) (if traced "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1" "W3" "w8a")))
+         (servers (try-read (cat dir "/servers")))
+         (loads (try-read (cat dir "/loads"))))
+    (->> fails
+      (chk-run r 0
+        (append
+          (list "== Building benchmark binaries into " dir "/tmp/alien-web-profile." "Workload: w1 | Target: alien | Clients: 64 x 500 = 32000 reqs"
+                "[loadgen] mode=w1 total=1 rps=1.0\n" "[proc/status] VmHWM:\t" "[proc/status] VmRSS:\t" "[proc/status] Threads:\t"
+                "[proc/status] voluntary_ctxt_switches:\t" "[proc/status] nonvoluntary_ctxt_switches:\t"
+                "[proc/io] rchar: " "[proc/io] wchar: " "[proc/io] syscr: " "[proc/io] syscw: "
+                "--- perf stat (w1_alien, total_reqs=32000) ---\nfake stat of ")
+          (if traced (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---\n" " total\n") nil)
+          (list "--- perf record top functions (w1_alien, BTBL-symbolized) ---\nSUMMARY samples=1 user_alien=0.00% alien_rt_acr=100.00%"
+                "Workload: w1 | Target: c |" "[loadgen] " "--- perf report --stdio --no-children (w1_c) ---\nreport 1\nreport 2\n"
+                "Workload: w3 | Target: alien | Clients: 32 x 1000 = 32000 reqs" "Workload: w8 | Target: alien |" "Workload: w8 | Target: c |"))
+        "a run with all passes prints every section, and names samples of a program whose path has blanks")
+      (chk (in-order servers 0
+             (append (list " http 0 workers=4\n" " http 0 workers=4\n") (if traced (list " http 0 workers=4\n") nil)
+               (list " http 0 workers=\n" " alnr 0 workers=4\n" " alnr 0 workers=\n" " kv 0 workers=4\n" " http 0 workers=\n")))
+        "each pass starts a fresh server in the right mode, and Alien with 4 workers")
+      (chk (in-order loads 0
+             (append (list "w1 4242 64 500 ") (if traced (list "w1 4242 64 100 ") nil) (list "w1 4242 64 1000 " "w3 4242 32 1000 17 99 ")
+               (if traced (list "w3 4242 32 100 17 99 ") nil) (list "w3 4242 32 2000 17 99 " "w8 4242 64 500 ")))
+        "the load generator gets the port, W3 ids and the counts of each pass")
+      (chk (all-equal-p (lines (try-read (cat dir "/modes")) 0 nil) "448 448") "the private directory of a run and its tmp have mode 0700")
+      (chk (tracers-ok-p (lines (try-read (cat dir "/tracers")) 0 nil) (if traced 6 0)) "each server gets one strace, which prints numbers with a decimal point")
+      (chk-kids dir "normal run")
+      (chk-clean dir "normal run"))))
+
+;; True for a list of one or more lines that all have the same text.
+(def- all-equal-p ((ls StrList) (text str)) -> bool
+  (and (not (null ls)) (equal (car ls) text) (or (null (cdr ls)) (all-equal-p (cdr ls) text))))
+
+;; True for n records of a tracer that was started as documented.
+(def- tracers-ok-p ((ls StrList) (n i64)) -> bool
+  (if (null ls) (fx= n 0) (and (in-order (car ls) 0 (list "-qq -f -c -p " " -o " " LC_ALL=C")) (tracers-ok-p (cdr ls) (fx- n 1)))))
+
+;; Failures of the load generator, of the server and of a build.
+(def- check-failures ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((load (scenario e "load"))
+         (exit (scenario e "exit"))
+         (cut (scenario e "cut"))
+         (stubborn (scenario e "stubborn"))
+         (graceful (scenario e "graceful"))
+         (split (scenario e "split"))
+         (helper (scenario e "helper"))
+         (bare (scenario e "bare helper")))
+    (script! (cat graceful "/graceful") (graceful-script graceful))
+    (->> fails
+      (chk-run (run-in e load (env-co e) (append (list "LOAD=fail" "PERF=off") (stat-only)) (list "w1")) 1
+        (list "[SKIP] perf: hardware counters blocked" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+        "a failed load ends the run with its output")
+      (chk-kids load "failed load")
+      (chk-clean load "failed load")
+      (chk-run (run-in e load (env-co e) (cons "LOAD=fail" (stat-only)) (list "w1")) 1
+        (list "FAIL [alien/w1]: the load command exited with status 7") "a failed load under perf stat ends the run")
+      (chk-clean load "failed load under perf stat")
+      (chk-fail e "load-record" (list "LOAD=fail-record" "SKIP_STRACE=1")
+        (list "--- perf stat (w1_alien" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+        "a load that fails only under perf record ends the run")
+      (chk-run (run-in e exit (env-co e) (cons "SERVER=exit" (stat-only)) (list "w1")) 1
+        (list "FAIL [alien/w1]: server failed to start: the server exited before READY\nstarting\nno server today\nserver warning")
+        "a server that exits before READY fails the run with its log")
+      (chk (equal (try-read (cat exit "/loads")) "") "no load is sent to a server that failed")
+      (chk-clean exit "server that exits")
+      (chk-fail e "silent" (append (list "SERVER=silent" "TARGETS=c") (stat-only))
+        (list "FAIL [c/w1]: server failed to start: no READY line within 10 seconds\nstarting\nserver warning")
+        "a silent server fails the run after 10 seconds")
+      (chk-fail e "malformed" (cons "SERVER=malformed" (stat-only))
+        (list "server failed to start: malformed line: READY 70000") "a malformed READY line fails the run")
+      (chk-run (run-in e cut (env-co e) (cons "SERVER=cut" (stat-only)) (list "w1")) 1
+        (list "server failed to start: the server exited before READY\nstarting\nREADY 4242server warning")
+        "a READY line that ends without a newline is not complete, and the log holds the bytes of the server")
+      (chk (equal (try-read (cat cut "/loads")) "") "no load is sent after a cut READY line")
+      (chk-clean cut "cut READY line")
+      (chk-run (run-in e split (env-co e) (cons "SERVER=whole" (stat-only)) (list "w1")) 1
+        (list "server failed to start: malformed line: READY  " " x42\nstarting\nREADY  ") "a malformed READY line of 128 KiB fails the run")
+      (chk-run (run-in e split (env-co e) (cons "SERVER=split" (stat-only)) (list "w1")) 1
+        (list "server failed to start: malformed line: READY  " " x42\nstarting\nREADY  ") "the same line in pieces fails the run in the same way")
+      (chk (equal (try-read (cat split "/loads")) "") "no load is sent to the port of the next READY line")
+      (chk-clean split "split READY line")
+      (chk-run (run-in e cut (env-co e) (cons "SERVER=oversized" (stat-only)) (list "w3")) 1
+        (list "server failed to start: malformed line: READY 4242 4294967296 99") "a service id above uint32 fails the run")
+      (chk-clean cut "oversized service id")
+      (chk-run (run-in e stubborn (env-co e) (append (list "SERVER=stubborn" "TARGETS=alien") (stat-only)) (list "w1")) 0
+        (list "[loadgen] ") "a run whose server has a child that ignores SIGTERM succeeds")
+      (chk-clean stubborn "child that ignores SIGTERM")
+      (chk-run (run-in e graceful (env-co e) (append (list "SERVER=graceful" "TARGETS=alien") (stat-only)) (list "w1")) 0
+        (list "[loadgen] ") "a run whose server has a child that ends slowly succeeds")
+      (chk (equal (try-read (cat graceful "/graceful.log")) "saved\n") "a child gets time to end after SIGTERM")
+      (chk-clean graceful "child that ends slowly")
+      (chk-run (run-in e helper (env-co e) (cons "PERF=helper" (cons "BUILD=gcc" (stat-only))) (list "w1")) 1
+        (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build ends the run with its output")
+      (chk (equal (try-read (cat helper "/servers")) "") "no server is started after a failed build")
+      (chk (has-text (try-read (cat helper "/kids")) " helper tagged\n") "the perf probe has left a tagged process behind")
+      (chk (equal (try-read (cat helper "/helpers")) "0\n") "it was stopped before the build")
+      (chk-clean helper "failed build after a perf probe")
+      (chk-run (run-in e bare (env-co e) (cons "PERF=bare helper" (cons "BUILD=gcc" (stat-only))) (list "w1")) 1
+        (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build after a perf probe that leaves an untagged process in its session")
+      (chk (has-text (try-read (cat bare "/kids")) " helper untagged\n") "the process was running")
+      (chk (equal (try-read (cat bare "/helpers")) "0\n") "it was stopped before the build")
+      (chk-clean bare "untagged process of a perf probe")
+      (chk (progn (tool! (list "rm" "-f" (cat bare "/kids"))) t) "the record of processes is reset")
+      (chk-run (run-in e bare (env-co e) (append (list "HELPER=1" "BUILD=gcc") (stat-only)) (list "w1")) 1
+        (list "cannot compile" "FAIL: gcc exited with status 9") "a failed build that leaves an untagged process in its session")
+      (chk (has-text (try-read (cat bare "/kids")) " helper untagged\n") "the process was running")
+      (chk-clean bare "untagged process of a build"))))
+
+;; Run with a perf probe that leaves a process behind which holds KEEP open. The build after it fails and counts the helpers
+;; that still run. A runner that waits for the end of a pipe is stopped by timeout(1) after 120 seconds with status 124.
+(def- chk-keeper ((e Env) (keep str) (prefix str) (code str) (needles StrList) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((name (cat "holds " keep " " code)) (dir (scenario e name)) (t0 (sys-time-ns))
+         (r (run-in e dir (env-co e)
+              (append (list "BUILD=gcc" (cat "KEEP=" keep) (cat "PREFIX=" prefix) (cat "CODE=" code)
+                            (cat "PATH=" (env-work e) "/bin3:" (env-work e) "/bin:/usr/bin:/bin")) (stat-only)) (list "w1")))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (->> fails
+      (chk-run r 1 (append needles (list "cannot compile" "FAIL: gcc exited with status 9"))
+        (cat "a perf probe that exits " code " while a process holds its " keep " open does not stall the run"))
+      (chk (< ms 60000) (cat "the run took " (str ms) " ms"))
+      (chk (has-text (try-read (cat dir "/kids")) (cat " " keep (if (equal prefix "-i") " untagged\n" " tagged\n"))) "the process was running")
+      (chk (equal (try-read (cat dir "/helpers")) "0\n") "it was stopped before the build")
+      (chk-clean dir name))))
+
+;; Commands and servers whose end is not the end of their processes, a command that a signal ends, and a lot of output.
+(def- check-commands ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((holder (scenario e "holder"))
+         (gone (scenario e "gone"))
+         (loud (scenario e "loud"))
+         (loud-run (run-in e loud (env-co e) (append (list "LOAD=loud" "PERF=off") (stat-only)) (list "w1")))
+         (skip "[SKIP] perf: hardware counters blocked"))
+    (->> fails
+      (chk-keeper e "stdout" "-i" "0" nil)
+      (chk-keeper e "stderr" "-i" "7" (list skip))
+      (chk-keeper e "stdout" "/usr/bin/setsid" "7" (list skip))
+      (chk-run (run-in e holder (env-co e) (append (list "LOAD=holder" "PERF=off") (stat-only)) (list "w1")) 1
+        (list "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+        "a failed load ends the run with its output while a process holds its stderr open")
+      (chk (has-text (try-read (cat holder "/kids")) " stderr untagged\n") "the process was running")
+      (chk-clean holder "process that holds the stderr of a load")
+      (chk-fail e "signal" (append (list "LOAD=signal" "PERF=off") (stat-only))
+        (list "FAIL [alien/w1]: the load command exited with status 143\nlast words") "a load that SIGTERM ends fails the run with 128 plus 15")
+      (chk (and (fx= (at loud-run 0) 1) (in-order (at loud-run 2) 0 (list "exited with status 7\n" (noise 1048576) "\nend\n" (blanks 1048576))))
+        "2 MiB of output of a failed load are complete")
+      (chk-clean loud "output of 2 MiB")
+      (chk-run (run-in e gone (env-co e) (append (list "SERVER=gone" "LOAD=outlive" "PERF=off" "TARGETS=alien") (stat-only)) (list "w1")) 0
+        (list "[loadgen] done") "a run whose server exits during the load ends")
+      (chk (equal (try-read (cat gone "/outlived")) "yes\n") "the load ran for longer than the server")
+      (chk (has-text (try-read (cat gone "/kids")) " helper untagged\n") "the server has left an untagged process in its session")
+      (chk-clean gone "server that exits during the load")
+      (chk-full-spool e)
+      (chk-killed-leader e))))
+
+;; A command that floods stderr while spooling onto a full 512 KiB tmpfs must fail promptly rather than deadlock on fd 2.
+(def- chk-full-spool ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "full spool"))
+         (mnt (cat dir "/tiny"))
+         (wrap (cat dir "/full_spool.sh"))
+         (t0 (sys-time-ns)))
+    (map-dirs (list mnt))
+    (script! wrap (full-spool-script))
+    (let* ((r (sh/exec-cmd
+                (in-env e dir (env-co e) (append (list "PERF=err-flood" "TARGETS=alien") (stat-only))
+                  (list "/usr/bin/unshare" "-r" "-m" wrap mnt (runner e) "w1")) ""))
+           (ms (/ (- (sys-time-ns) t0) 1000000)))
+      (->> fails
+        (chk-run r 1 (list "FAIL: cannot save output or status of " "/perf (disk full or leader terminated)")
+          "a full spool on active stderr fails promptly instead of deadlocking")
+        (chk (< ms 15000) (cat "the full-spool run finished in " (str ms) " ms"))
+        (chk (has-text (try-read (cat dir "/kids")) " helper untagged\n") "the flooding probe left an untagged helper running")
+        (chk (equal (try-read (cat dir "/tiny_left")) "") "the tmpfs scratch directory was cleaned up")
+        (chk-clean dir "full spool")))))
+
+;; A command that kills its parent leader leaves lead.status absent; run-command must fail with status 1 and clean up.
+(def- chk-killed-leader ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "killed leader"))
+         (r (run-in e dir (env-co e) (append (list "SERVER=plain" "LOAD=kill-leader" "PERF=off" "TARGETS=alien") (stat-only)) (list "w1"))))
+    (->> fails
+      (chk-run r 1 (list "FAIL: cannot save output or status of " "/loadgen (disk full or leader terminated)")
+        "a command that kills its leader (missing lead.status) fails the run")
+      (chk (has-text (try-read (cat dir "/kids")) " helper untagged\n") "its untagged helper was running")
+      (chk-clean dir "killed leader"))))
+
+;; Failures of perf behind a load that succeeded.
+(def- check-perf-failures ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (->> fails
+    (chk-fail e "script" (list "PERF=script" "SKIP_STRACE=1" "TARGETS=alien")
+      (list "FAIL [alien/w1]: perf script exited with status 5\nhalf a profile\nbad profile") "a failed perf script fails the run")
+    (chk-fail e "report" (list "PERF=report" "SKIP_STRACE=1" "TARGETS=c")
+      (list "FAIL [c/w1]: perf report exited with status 5\nhalf a profile\nbad profile") "a failed perf report fails the run")
+    (chk-fail e "no samples" (list "PERF=empty" "SKIP_STRACE=1" "TARGETS=alien")
+      (list "FAIL [alien/w1]: perf script printed no samples") "a profile without samples fails the run")
+    (chk-fail e "no report" (list "PERF=empty" "SKIP_STRACE=1" "TARGETS=c")
+      (list "FAIL [c/w1]: no output of perf report") "an empty perf report fails the run")))
+
+;; Command lines that end before anything is built, WORK_DIR, and the search for the checkout and the tools.
+(def- check-cli ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "cli"))
+         (co (env-co e))
+         (kept (cat dir "/kept"))
+         (r (run-in e dir co (append (list "WORK_DIR=../it's cli/kept" "TARGETS=alien") (stat-only)) (list "w1")))
+         (gone (cat dir "/gone")))
+    (sh/cp-file (runner e) gone)
+    (->> fails
+      (chk-run r 0 (list "== Building benchmark binaries into " kept " ==" "Done. Raw artifacts in: " kept) "a relative WORK_DIR belongs to the caller's directory")
+      (chk (same-names (entries kept) (list "bench_web_alien" "loadgen" "perf_stat_w1_alien.txt" "srv_w1_alien_stat.log"))
+        "WORK_DIR keeps the binaries, profiles and logs, and nothing else")
+      (chk (equal (try-read (cat kept "/srv_w1_alien_stat.log")) "starting\nREADY 4242\nserver warning\n") "the log holds stdout and stderr of the server")
+      (chk (progn (tool! (list "rm" "-f" (cat dir "/tools"))) t) "the record of tools is reset")
+      (chk-run (run-in e dir co nil (list "w1" "w2")) 2 (list "usage: unknown workload: w2 (expected w1, w3, w4, w8a)") "an unknown workload exits 2")
+      (chk-run (run-in e dir co (list "TARGETS=alien go") nil) 2 (list "usage: unknown target in TARGETS: go") "an unknown target exits 2")
+      (chk-run (run-in e dir co (list "TARGETS= \t\n") nil) 2 (list "usage: TARGETS names no server (expected alien, c)") "a blank TARGETS exits 2")
+      (chk-run (run-in e dir co nil (list "--help")) 0 (list "Usage: " "PROFILE_SCALE=3") "--help")
+      (chk-run (run-in e dir co nil (list "--watchdog" "/x" "temp" "1" "1")) 2 (list "") "a watchdog refuses a runner that is not its parent")
+      (chk-run (run-in e dir co (list (cat "PATH=" (env-work e) "/empty")) nil) 0 (list "[SKIP] loadgen: go not found") "without go the run is skipped")
+      (chk (equal (try-read (cat dir "/tools")) "") "none of these runs has started a tool")
+      (chk (equal (try-read (cat dir "/loads")) "w1 4242 64 500 tracer=0\n") "only the WORK_DIR run has sent a load")
+      (chk-run (run-in e dir (cat co "/bench/web") (cons "TARGETS=alien" (stat-only)) (list "w1")) 0 (list "[loadgen] ") "compiled program below the checkout root")
+      (chk-run (run-in e dir "/" (cons "TARGETS=c" (stat-only)) (list "--" "w1")) 0 (list "Target: c" "[loadgen] ") "compiled program of the checkout, started in /")
+      (chk-run (sh/exec-cmd (in-env e dir co (append (list "TARGETS=alien" (cat "DROP=" gone)) (stat-only)) (list gone "w1")) "") 0
+        (list "[loadgen] ") "a program whose file is deleted during the run")
+      (chk (not (sh/exists-p gone)) "its file was deleted")
+      (chk-path-order e dir)
+      (chk-shadowed e dir)
+      (chk-odd-dirs e dir)
+      (chk-outside e dir)
+      (chk-clean dir "command lines"))))
+
+;; PATH entries: a directory named go, an empty entry, a relative entry, then an absolute one.
+(def- chk-path-order ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (progn
+    (map-dirs (list (cat dir "/rel0/go") (cat dir "/rel")))
+    (install! (cat dir "/rel/go"))
+    (tool! (list "rm" "-f" (cat dir "/tools")))
+    (let ((r (run-in e dir (env-co e)
+               (append (list "TARGETS=c" (cat "PATH=../it's cli/rel0::../it's cli/rel:" (env-work e) "/bin:/usr/bin:/bin")) (stat-only)) (list "w1")))
+          (tools (try-read (cat dir "/tools"))))
+      (->> fails
+        (chk-run r 0 (list "[loadgen] ") "a run with relative PATH entries")
+        (chk (and (has-text tools (cat dir "/rel/go build\n")) (not (has-text tools "/bin/go build"))) "a relative PATH entry in front of an absolute one wins")))))
+
+;; Scripts that record their call and fail, under each name.
+(def- shadow-all! ((dir str) (names StrList)) -> bool (!fs !exec)
+  (or (null names)
+      (and (script! (cat dir "/" (car names)) (cat "#!/bin/sh\necho \"$0\" >> \"$SCENARIO/shadowed\"\nexit 1\n")) (shadow-all! dir (cdr names)))))
+
+;; A PATH without the system directories whose first entry has other programs with the names of the tools that control a run.
+(def- chk-shadowed ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let ((shadow (cat dir "/shadow")))
+    (map-dirs (list shadow))
+    (shadow-all! shadow (list "env" "kill" "mkdir" "rm" "setsid"))
+    (->> fails
+      (chk-run (run-in e dir (env-co e) (append (list "TARGETS=alien" (cat "PATH=" shadow ":" (env-work e) "/bin")) (stat-only)) (list "w1")) 0
+        (list "[loadgen] ") "a run whose PATH has other tools and no system directory")
+      (chk (not (sh/exists-p (cat dir "/shadowed"))) "none of these tools was started"))))
+
+;; Directories with a link loop or without permission: the search for the checkout goes on, and WORK_DIR is named. They are
+;; in the stand-in checkout, because TMPDIR can be in another one.
+(def- chk-odd-dirs ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let ((loop (cat (env-co e) "/loop")) (shut (cat (env-co e) "/shut")) (no-go (cat "PATH=" (env-work e) "/empty")))
+    (map-dirs (list (cat loop "/bench/web") (cat shut "/bench/web")))
+    (tool! (list "ln" "-s" "profile_web.aln" (cat loop "/bench/web/profile_web.aln")))
+    (tool! (list "ln" "-s" "self" (cat dir "/self")))
+    (tool! (list "chmod" "000" (cat shut "/bench")))
+    (let* ((a (run-in e dir loop (list no-go) nil))
+           (b (run-in e dir shut (list no-go) nil))
+           (c (run-in e dir (env-co e) (list (cat "WORK_DIR=" dir "/self")) nil))
+           (d (run-in e dir (env-co e) (list (cat "WORK_DIR=" shut "/bench/w")) nil))
+           (root (root-p)))
+      (tool! (list "chmod" "700" (cat shut "/bench")))
+      (->> fails
+        (chk-run a 0 (list "[SKIP] loadgen: go not found") "a link loop in place of the program does not end the search for the checkout")
+        (chk-run b 0 (list "[SKIP] loadgen: go not found") "neither does a directory without permission")
+        (chk-run c 1 (list (cat "ERROR: cannot create WORK_DIR " dir "/self")) "a WORK_DIR that is a link loop is named")
+        (chk (or root (and (fx= (at d 0) 1) (has-text (at d 2) (cat "ERROR: cannot create WORK_DIR " shut "/bench/w")))) "a WORK_DIR without permission is named")))))
+
+;; True when a directory or one above it is an Alien checkout.
+(def- in-checkout-p ((dir str)) -> bool !fs-ro
+  (cond ((sh/file-p (sh/path-join dir "bench/web/profile_web.aln")) t) ((equal dir "/") nil) (t (in-checkout-p (sh/dirname dir)))))
+
+;; First directory outside all checkouts where a new directory can be made, as that new directory, or nil.
+(def- outside-dir ((bases StrList)) -> (? str) (!fs-ro !exec)
+  (cond ((null bases) nil)
+        ((or (not (sh/dir-p (car bases))) (in-checkout-p (car bases))) (outside-dir (cdr bases)))
+        (t (let ((r (sys-exec (list "mktemp" "-d" "-p" (car bases) "alien-profile-web-test.XXXXXXXX") "")))
+             (if (fx= (car r) 0) (sub (cadr r) 0 (fx- (len (cadr r)) 1)) (outside-dir (cdr bases)))))))
+
+;; A compiled program outside a checkout. TMPDIR itself may be in one.
+(def- chk-outside ((e Env) (dir str) (fails i64)) -> i64 (!io !fs !exec)
+  (let ((out (outside-dir (list (env-work e) "/dev/shm" "/var/tmp" (env-value "HOME")))))
+    (if (null out)
+      (progn (print "[SKIP] profile_web_test outside a checkout: no such directory is writable") fails)
+      (let ((prog (cat out "/profile_web")))
+        (sh/cp-file (runner e) prog)
+        (let ((r (sh/exec-cmd (in-env e dir "/" nil (list prog "w1")) "")))
+          (tool! (list "rm" "-rf" "--" out))
+          (chk-run r 1 (list "ERROR: bench/web/profile_web.aln not found; run from an Alien checkout") "a compiled program outside a checkout explains itself" fails))))))
+
+;; ---- WORK_DIR, logs and long paths ----
+
+;; Create links to one target.
+(def- link-all! ((dir str) (names StrList) (target str)) -> bool !exec
+  (or (null names) (and (tool! (list "ln" "-s" target (cat dir "/" (car names)))) (link-all! dir (cdr names) target))))
+
+;; Create FIFOs.
+(def- fifo-all! ((dir str) (names StrList)) -> bool !exec
+  (or (null names) (and (tool! (list "mkfifo" (cat dir "/" (car names)))) (fifo-all! dir (cdr names)))))
+
+;; Write one text to several files.
+(def- write-all! ((dir str) (names StrList) (text str)) -> bool !fs
+  (or (null names) (progn (write-file (cat dir "/" (car names)) text) (write-all! dir (cdr names) text))))
+
+;; True when all names are regular files themselves, not links.
+(def- plain-files-p ((dir str) (names StrList)) -> bool !fs-ro
+  (or (null names)
+      (let ((st (sys-lstat (cat dir "/" (car names))))) (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768) (plain-files-p dir (cdr names))))))
+
+;; True when all files hold a text.
+(def- all-hold-p ((dir str) (names StrList) (text str)) -> bool (!fs-ro !try)
+  (or (null names) (and (equal (try-read (cat dir "/" (car names))) text) (all-hold-p dir (cdr names) text))))
+
+;; A WORK_DIR of the user that already holds links, FIFOs and files with the names of outputs and of internal files.
+(def- check-work-dir ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "work"))
+         (w (cat dir "/w"))
+         (internal (list "stopping" "server.pid" "server.pid.new" "stopping.new"))
+         (links (append (list "srv_w1_alien_stat.log" "perf_top_w1_alien.txt" "perf_w1_alien.data" "bench_web_alien" "loadgen" "bench_web_c")
+                  (if (strace-p) (list "strace_w1_alien.txt" "srv_w1_alien_strace.log") nil)))
+         (fifos (list "srv_w1_c_stat.log" "srv_w1_alien_record.log" "perf_stat_w4_alien.txt" "perf_top_w4_alien.txt" "perf_w1_c.data"))
+         (odd (list "perf_stat_w1_alien.txt" "perf_stat_w1_c.txt"))
+         (ready (and (map-dirs (list w)) (write-all! w internal "mine\n") (write-all! dir (list "victim") "keep\n") (link-all! w links "../victim")
+                     (fifo-all! w fifos) (link-all! w (list "perf_stat_w1_alien.txt") "../missing") (link-all! w (list "perf_stat_w1_c.txt") "perf_stat_w1_c.txt")))
+         (r (run-in e dir (env-co e) (list (cat "WORK_DIR=" w) (traced-path e) (if (strace-p) "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1" "w4"))))
+    (->> fails
+      (chk ready "links, FIFOs and files are prepared")
+      (chk-run r 0 (list "--- perf stat (w1_alien" "--- perf record top" "--- perf stat (w1_c" "--- perf report" "--- perf stat (w4_alien" "Done.")
+        "a run in a WORK_DIR with links and FIFOs succeeds")
+      (chk (all-hold-p w internal "mine\n") "files named stopping and server.pid in WORK_DIR are not touched")
+      (chk (and (equal (try-read (cat dir "/victim")) "keep\n") (not (sh/exists-p (cat dir "/missing")))) "no output is written through a link")
+      (chk (plain-files-p w (append links (append fifos odd))) "links, dangling links, link loops and FIFOs are replaced by files")
+      (chk (not (has-text (string-join (entries w) " ") "run.")) "the private directory of the run is removed")
+      (chk-clean dir "WORK_DIR with links")
+      (chk-dirs e dir (append (list "srv_w1_alien_stat.log" "perf_stat_w1_alien.txt" "perf_top_w1_alien.txt" "perf_w1_alien.data" "loadgen")
+                        (if (strace-p) (list "strace_w1_alien.txt") nil))))))
+
+;; True for root, whom no permission stops.
+(def- root-p () -> bool !exec
+  (equal (nth 1 (sys-exec (list "id" "-u") "")) "0\n"))
+
+;; A WORK_DIR with mode 555 from the start, and one that gets this mode during the builds, both with a link in place of an
+;; output that can then not be replaced: the run fails, and neither the link nor its target changes. The private directory
+;; exists already in the second case, and the run can empty it but not remove it.
+(def- check-locked ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (root-p)
+    (progn (print "[SKIP] profile_web_test WORK_DIR without permission: root may write everywhere") fails)
+    (let* ((dir (scenario e "locked")) (a (cat dir "/a")) (b (cat dir "/b")) (names (list "bench_web_c"))
+           (ready (and (map-dirs (list a b)) (write-all! dir (list "victim") "keep\n") (link-all! a names "../victim") (link-all! b names "../victim")
+                       (tool! (list "chmod" "555" a))))
+           (ra (run-in e dir (env-co e) (cons "TARGETS=c" (cons (cat "WORK_DIR=" a) (stat-only))) (list "w1")))
+           (rb (run-in e dir (env-co e) (append (list "TARGETS=c" (cat "WORK_DIR=" b) (cat "LOCK=" b)) (stat-only)) (list "w1")))
+           (left (string-join (entries b) " "))
+           (links (and (equal (or (sys-readlink (cat a "/bench_web_c")) "") "../victim") (equal (or (sys-readlink (cat b "/bench_web_c")) "") "../victim"))))
+      (tool! (list "chmod" "755" a b))
+      (->> fails
+        (chk ready "a link in a WORK_DIR with mode 555 is prepared")
+        (chk-run ra 1 (list (cat "ERROR: cannot create a directory in " a)) "a WORK_DIR with mode 555 fails the run")
+        (chk-run rb 1 (list (cat "ERROR: cannot replace " b "/bench_web_c")) "a link that cannot be removed any more fails the run")
+        (chk (and links (equal (try-read (cat dir "/victim")) "keep\n") (same-names (entries a) names)) "the links and their target are not touched")
+        (chk (and (has-text left "run.") (no-files-p b (entries b))) "the private directory is empty")
+        (chk (equal (try-read (cat dir "/servers")) "") "no server is started")
+        (chk-clean dir "WORK_DIR without permission")))))
+
+;; True when the private directory of a run among the entries of dir is empty.
+(def- no-files-p ((dir str) (names StrList)) -> bool !fs-ro
+  (or (null names)
+      (and (or (not (has-text (car names) "run.")) (null (entries (cat dir "/" (car names))))) (no-files-p dir (cdr names)))))
+
+;; Directories in place of outputs: each run fails and names the path.
+(def- chk-dirs ((e Env) (dir str) (names StrList) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (null names)
+    fails
+    (let* ((w (cat dir "/dir " (car names))) (path (cat w "/" (car names))))
+      (map-dirs (list path))
+      (->> fails
+        (chk-run (run-in e dir (env-co e) (list "TARGETS=alien" (cat "WORK_DIR=" w) (traced-path e) (if (strace-p) "SKIP_STRACE=0" "SKIP_STRACE=1")) (list "w1")) 1
+          (list (cat "ERROR: " path " is a directory")) (cat "a directory named " (car names) " is reported"))
+        (chk (and (sh/dir-p path) (not (has-text (string-join (entries w) " ") "run."))) "it is kept, and the private directory is removed")
+        (chk-clean dir (car names))
+        (chk-dirs e dir (cdr names))))))
+
+;; A server that prints 8 MiB before READY: the runner reads each byte of the log once.
+(def- check-long-log ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e "log"))
+         (r (run-in e dir (env-co e) (append (list "SERVER=chatty" "PERF=off" "TARGETS=alien" (cat "WORK_DIR=" dir "/w")) (stat-only)) (list "w1")))
+         (size (or (sh/file-size (cat dir "/w/srv_w1_alien_stat.log")) 0))
+         (reads (lines (try-read (cat dir "/reads")) 0 nil))
+         (n (if (fx= (len reads) 2) (- (int (cadr reads)) (int (car reads))) 0)))
+    (->> fails
+      (chk-run r 0 (list "[loadgen] ") "a READY line behind 8 MiB of output is found")
+      (chk (and (>= size 8388608) (>= n size) (<= n (* 2 size))) (cat "the runner has read " (str n) " bytes while it waited, for a log of " (str size)))
+      (chk-clean dir "long log"))))
+
+;; Path below dir that is n bytes long.
+(def- deep-path ((dir str) (n i64)) -> str
+  (let ((left (fx- (fx- n (len dir)) 1)) (name (noise 128)))
+    (if (fx<= left 200) (cat dir "/" (sub (cat name name) 0 left)) (deep-path (cat dir "/" name) n))))
+
+;; TMPDIR close to PATH_MAX: the outer directory of a run fits, but an inner one or a file does not.
+(def- check-long-path ((e Env) (n i64) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (fx> n 4070)
+    fails
+    (let* ((dir (scenario e (cat "deep " (str n)))) (deep (deep-path (cat dir "/tmp") n)))
+      (map-dirs (list deep))
+      (let ((r (run-in e dir (env-co e) (cons (cat "TMPDIR=" deep) (stat-only)) (list "w1"))))
+        (check-long-path e (fx+ n 7)
+          (chk (and (fx= (len deep) n) (sh/dir-p deep) (fx= (at r 0) 1) (null (entries deep)) (null (users-of (sys-readdir "/proc") dir nil)))
+            (cat "a TMPDIR of " (str n) " bytes fails the run and stays empty") fails))))))
+
+;; True when both lists hold the same names, each once.
+(def- same-names ((xs StrList) (ys StrList)) -> bool
+  (and (fx= (len xs) (len ys)) (all-in xs ys)))
+
+;; True when ys holds every name of xs.
+(def- all-in ((xs StrList) (ys StrList)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (all-in (cdr xs) ys))))
+
+;; True when strace can trace a program here.
+(def- strace-p () -> bool (!fs-ro !exec)
+  (and (sh/exec-p "/usr/bin/strace") (fx= (car (sys-exec (list "/usr/bin/strace" "-o" "/dev/null" "/bin/true") "")) 0)))
+
+;; A real strace, called directly and through the script that attaches late or fails.
+(def- check-tracers ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (not (strace-p))
+    (progn (print "[SKIP] profile_web_test strace: strace cannot trace here") fails)
+    (let* ((dir (scenario e "tracer"))
+           (late (scenario e "late"))
+           (shapes (scenario e "shapes"))
+           (r (run-in e dir (env-co e) (list "SKIP_PERF_REC=1" "TARGETS=alien" "WORK_DIR=../it's tracer/tmp/w") (list "w1")))
+           (log (try-read (cat dir "/tmp/w/srv_w1_alien_strace.log"))))
+      (->> fails
+        (chk-run r 0 (list "[loadgen] " "--- strace -f -c (w1_alien, measured_reqs=6400) ---" "syscall" "total") "a real strace prints its summary")
+        (chk (traced-second-p (lines (try-read (cat dir "/loads")) 0 nil)) "strace is attached during the load of its pass only")
+        (chk (equal log "starting\nREADY 4242\nserver warning\n") "the log of the traced server is complete")
+        (chk (progn (sh/rm-rf (cat dir "/tmp/w")) t) "strace artifacts removed")
+        (chk-clean dir "strace pass")
+        (chk-run (run-in e late (env-co e) (strace-only e "late") (list "w1")) 0 (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---" " total")
+          "a strace that attaches after a second succeeds")
+        (chk (traced-second-p (lines (try-read (cat late "/loads")) 0 nil)) "the load waits until it is attached")
+        (chk-clean late "late strace")
+        (chk-fail e "load-strace" (cons "LOAD=fail-strace" (strace-only e ""))
+          (list "--- perf stat (w1_alien" "FAIL [alien/w1]: the load command exited with status 7\npartial line\nload broke")
+          "a load that fails only under strace ends the run")
+        (chk-fail e "never" (strace-only e "never") (list "FAIL [alien/w1]: strace did not attach to the server within 5 seconds")
+          "a strace that never attaches fails the run")
+        (chk-fail e "early" (strace-only e "early") (list "cannot attach" "FAIL [alien/w1]: strace exited with status 3 before it attached to the server")
+          "a strace that exits at once fails the run")
+        (chk-fail e "status" (strace-only e "status") (list "FAIL [alien/w1]: strace exited with status 7")
+          "a strace that writes its summary but fails after SIGINT fails the run")
+        (chk-fail e "lost" (strace-only e "lost") (list "FAIL [alien/w1]: strace wrote no complete summary")
+          "a strace without a summary fails the run")
+        (chk-fail e "junk0" (strace-only e "junk0") (list "FAIL [alien/w1]: strace wrote no complete summary")
+          "a strace with status 0 whose output only ends in the word total fails the run")
+        (chk-fail e "junk130" (strace-only e "junk130") (list "FAIL [alien/w1]: strace wrote no complete summary")
+          "so does one with status 130")
+        (chk-run (run-in e shapes (env-co e) (strace-only e "errors") (list "w1")) 0 (list "--- strace -f -c (w1_alien" "calls    errors syscall\n" " total\n")
+          "a real summary with errors succeeds")
+        (chk-run (run-in e shapes (env-co e) (strace-only e "clean") (list "w1")) 0 (list "--- strace -f -c (w1_alien" "calls    errors syscall\n" "           total\n")
+          "a real summary without errors succeeds")
+        (chk-clean shapes "summaries of strace")
+        (chk-fail e "quit" (cons "LOAD=slow" (strace-only e "quit")) (list "FAIL [alien/w1]: strace ended during the load with status 0")
+          "a strace that ends during the load fails the run")
+        (chk-deaf e)))))
+
+;; A tracer that ignores SIGINT is stopped after 10 seconds, and its summary does not count.
+(def- chk-deaf ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((t0 (sys-time-ns))
+         (fails2 (chk-fail e "deaf" (strace-only e "deaf") (list "FAIL [alien/w1]: strace exited with status 143") "a strace that ignores SIGINT fails the run" fails))
+         (ms (/ (- (sys-time-ns) t0) 1000000)))
+    (chk (>= ms 10000) (cat "it had 10 seconds to end after SIGINT, the run took " (str ms) " ms") fails2)))
+
+;; True when only the second of two loads ran while a tracer was attached.
+(def- traced-second-p ((loads StrList)) -> bool
+  (and (fx= (len loads) 2) (has-text (car loads) " tracer=0") (not (has-text (cadr loads) " tracer=0")) (not (has-text (cadr loads) " tracer=?"))))
+
+;; ---- Killed runs ----
+
+;; Wait until a file of a scenario has a complete line, and return its first line or "".
+(def- await-line ((path str) (tries i64)) -> str (!fs-ro !try !actors)
+  (let* ((text (try-read path)) (nl (bytes-find-byte text 0 10)))
+    (cond ((fx>= nl 0) (sub text 0 nl)) ((fx<= tries 0) "") (t (nap 20) (await-line path (fx- tries 1))))))
+
+;; Wait until a process has ended.
+(def- await-end ((pid str) (tries i64)) -> bool (!fs-ro !try !actors)
+  (cond ((not (running-p pid)) t) ((fx<= tries 0) nil) (t (nap 5) (await-end pid (fx- tries 1)))))
+
+;; Runner that a tag names.
+(def- tag-pid ((tag str)) -> str
+  (let ((dot (string-find tag "." 0))) (if (fx< dot 0) "" (sub tag 0 dot))))
+
+;; Start the script with alien-run in the stand-in checkout, kill the runner or its launcher during the load (or, with
+;; the settings of a teardown, once the server is gone but not its stubborn child), and expect that nothing is left.
+(def- check-kill ((e Env) (name str) (settings StrList) (victim str) (sig str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((dir (scenario e name))
+         (load (not (has-text (string-join settings " ") "LOAD=ok")))
+         (h (proc-spawn (in-env e dir (env-work e) (append (stat-only) (cons (cat "ALIEN_SCRIPT_CACHE=" (env-work e) "/cache") settings))
+              (list (cat (env-root e) "/build/alien-run") "--lib-dir" (cat (env-root e) "/lib") (cat (env-co e) "/bench/web/profile_web.aln") "w1"))))
+         (server (last-word1 (list (cat (await-line (cat dir "/servers") 3000) " "))))
+         (run-pid (if load
+                    (tag-pid (await-line (cat dir "/busy") 1500))
+                    (let ((tag (find-tag (try-read (cat "/proc/" server "/environ"))))) (await-end server 3000) (tag-pid tag))))
+         (st (state-of run-pid))
+         (pid (cond ((null st) "") ((equal victim "launcher") (cdr st)) (t run-pid)))
+         (n (len (users-of (sys-readdir "/proc") dir nil)))
+         (sent (send! sig pid))
+         (clean (clean-p dir 200)))
+    (proc-wait h)
+    (->> fails
+      (chk (and sent (fx>= n 4) clean) (cat "SIG" sig " to the " victim " (" name ") leaves none of " (str n) " processes and no file"))
+      (chk-kids dir name))))
+
+;; Value of the run's tag in an environment block, or "".
+(def- find-tag ((env str)) -> str
+  (let* ((key "ALIEN_WEB_PROFILE_RUN=") (p (string-find env key 0)))
+    (if (fx< p 0) "" (sub env (fx+ p (len key)) (bytes-find-byte env p 0)))))
+
+;; Kill scenarios in order.
+(def- check-kills ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (->> (if (strace-p) (check-kill e "strace-runner-kill" (list "LOAD=block-traced" "SKIP_STRACE=0") "runner" "KILL" fails) fails)
+    (check-kill e "load-runner-kill" (list "LOAD=block") "runner" "KILL")
+    (check-kill e "load-runner-term" (list "LOAD=block" "PERF=off") "runner" "TERM")
+    (check-kill e "load-launcher-kill" (list "LOAD=block") "launcher" "KILL")
+    (check-kill e "load-launcher-int" (list "LOAD=block") "launcher" "INT")
+    (check-kill e "teardown-runner-kill" (list "LOAD=ok" "SERVER=stubborn" "TARGETS=alien") "runner" "KILL")))
+
+;; Pids that were given to another process: one in the list of processes to stop, and one of a launcher. innocent must
+;; survive both; run-checks looks at it in the end. A launcher whose pid is recycled has died, so the watchdog ends its run.
+(def- check-recycled ((e Env) (innocent str) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let ((plant (scenario e "plant")) (boss (scenario e "boss")))
+    (install! (cat boss "/boss"))
+    (->> fails
+      (chk-run (run-in e plant (env-co e) (append (list "LOAD=plant" "TARGETS=alien" (cat "INNOCENT=" innocent)) (stat-only)) (list "w1")) 0
+        (list "[loadgen] ") "a run whose list of processes names a recycled pid")
+      (chk-clean plant "recycled pid")
+      (chk (let* ((h (proc-spawn (in-env e boss "/" nil (list (cat boss "/boss") (runner e) innocent)))) (rc (proc-wait h))) (fx= rc 137))
+        "a watchdog ends a run whose launcher's pid belongs to another process")
+      (chk-clean boss "recycled launcher")
+      (chk (running-p innocent) "the process that has these pids now still runs"))))
+
+;; ---- System calls and the real servers ----
+
+;; Lines of a trace that start a shell or a process matcher, or that create or change a file in /tmp outside work.
+(def- bad-calls ((ls StrList) (work str) (acc StrList)) -> StrList
+  (if (null ls)
+    (reverse acc)
+    (let* ((x (car ls))
+           (start (has-text x "execve("))
+           (tool (or (has-text x "/sh\", [") (has-text x "/bash\", [") (has-text x "/pkill\", [") (has-text x "/pgrep\", [") (has-text x "/killall\", [")))
+           (change (or (has-text x "O_CREAT") (has-text x "mkdir") (has-text x "rename") (has-text x "unlink")))
+           (tmp (and (has-text x "\"/tmp") (not (has-text x work)))))
+      (bad-calls (cdr ls) work (if (or (and start tool) (and change tmp)) (cons x acc) acc)))))
+
+;; Trace one complete run with stand-ins.
+(def- check-calls ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (if (not (strace-p))
+    (progn (print "[SKIP] profile_web_test system calls: strace cannot trace here") fails)
+    (let* ((dir (scenario e "calls"))
+           (trace (cat dir "/trace"))
+           (r (sh/exec-cmd (in-env e dir (env-co e) (stat-only)
+                (list "/usr/bin/strace" "-f" "-qq" "-s" "4096" "-e" "trace=execve,open,openat,mkdir,mkdirat,rename,renameat,renameat2,unlink,unlinkat"
+                      "-o" trace (runner e) "w1")) ""))
+           (text (try-read trace))
+           (bad (bad-calls (lines text 0 nil) (env-work e) nil)))
+      (if (null bad) nil (print (string-join bad "\n")))
+      (->> fails
+        (chk-run r 0 (list "[loadgen] " "[loadgen] ") "a traced run succeeds")
+        (chk (and (has-text text "/kill\", [") (null bad)) "a run starts no shell and creates nothing in /tmp")
+        (chk (and (in-order text 0 (list "/mkdir\", [\"/usr/bin/mkdir\", " "/kill\", [\"/usr/bin/kill\", " "/rm\", [\"/usr/bin/rm\", "))
+                  (not (or (has-text text "[\"mkdir\"") (has-text text "[\"kill\"") (has-text text "[\"rm\"") (has-text text "[\"setsid\""))))
+          "the tools that control a run are called by their system paths")
+        (chk-clean dir "traced run")))))
+
+;; True when perf can count cycles here.
+(def- perf-p () -> bool (!fs-ro !exec)
+  (let ((perf (sh/which "perf")))
+    (and (not (null perf)) (fx= (car (sys-exec (list perf "stat" "-e" "cycles" "--" "/bin/true") "")) 0))))
+
+;; Real W1 run through alien-run on all servers that can be built here, with all passes whose tools work.
+(def- check-live ((e Env) (fails i64)) -> i64 (!io !fs !exec !try !actors)
+  (let ((path (env-value "PATH")) (perf (perf-p)) (strace (strace-p)))
+    (if (null (sh/which "go"))
+      (progn (print "[SKIP] profile_web_test live run: go not found") fails)
+      (let* ((dir (scenario e "live"))
+             (r (sh/exec-cmd (in-env e dir (env-root e) (list (cat "PATH=" path ":/usr/bin:/bin") (if strace "SKIP_STRACE=0" "SKIP_STRACE=1"))
+                  (list "build/alien-run" "--lib-dir" "lib" "bench/web/profile_web.aln" "w1")) "")))
+        (if (not perf) (print "[SKIP] profile_web_test live perf passes: perf cannot count cycles here"))
+        (if (not strace) (print "[SKIP] profile_web_test live strace pass: strace cannot trace here"))
+        (->> fails
+          (chk-run r 0
+            (append
+              (list "Workload: w1 | Target: alien | Clients: 64 x 500 = 32000 reqs" "[loadgen] mode=w1 total=32000 rps=" " checksum=9d384daea609491a "
+                    "[proc/status] VmHWM:\t" "[proc/io] rchar: ")
+              (append (if perf (list "--- perf stat (w1_alien, total_reqs=32000) ---" "cycles:u") nil)
+                (append (if strace (list "--- strace -f -c (w1_alien, measured_reqs=6400) ---" "sendto" " total\n") nil)
+                        (if perf (list "--- perf record top functions (w1_alien, BTBL-symbolized) ---" "SUMMARY samples=") nil))))
+            "a real W1 run has the documented checksum and every section")
+          (chk (not (or (has-text (at r 1) "user_alien=0.00%") (has-text (at r 1) "alien_rt_acr=0.00%"))) "samples are attributed to Alien code")
+          (chk-clean dir "real run"))))))
+
+;; ---- Setup ----
+
+;; Modules of the runner.
+(def- modules () -> StrList
+  (list "profile_web_core" "profile_web_proc" "profile_web"))
+
+;; Compile each module exactly as the release gate does, copy it into the stand-in checkout, and search it for shells and
+;; process matchers.
+(def- check-modules ((e Env) (names StrList) (fails i64)) -> i64 (!io !fs !exec)
+  (if (null names)
+    fails
+    (let* ((name (car names))
+           (path (cat "bench/web/" name ".aln"))
+           (text (read-file path))
+           (r (sh/exec-cmd (append (list "build/alien" "--lib-dir" "lib" "--strict-types" "-O2" "--verify-ir" "--file" path
+                                         "--out-elf" (cat (env-co e) "/build/" name))
+                                   (if (equal name "profile_web_core") (list "--caps" "none") nil)) "")))
+      (sh/cp-file path (cat (env-co e) "/" path))
+      (->> fails
+        (chk-run r 0 (list "Built") (cat name " compiles with --strict-types -O2 --verify-ir"))
+        (chk (not (or (has-text text "pgrep") (has-text text "pkill") (has-text text "killall") (has-text text "/bin/sh") (has-text text "\"sh\"")))
+          (cat name " names no shell and no process matcher"))
+        (check-modules e (cdr names))))))
+
+;; Run the pure checks with one set of compiler options.
+(def- check-core ((opts StrList) (fails i64)) -> i64 (!io !exec)
+  (chk-run (sh/exec-cmd (append (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/web" "--strict-types" "--caps" "none"
+                                      "--file" "tests/web/profile_web_core_checks.aln" "--run" "main") opts) "")
+    0 (list "PASS profile_web_core_checks") (cat "pure checks with " (string-join opts " ")) fails))
+
+;; Prepare the directory that profile_web_proc_checks.aln describes, and run it.
+(def- check-proc ((work str) (fails i64)) -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat work "/it's proc")) (link (list "link")))
+    (map-dirs (list (cat dir "/open") (cat dir "/locked") (cat dir "/shut")))
+    (write-all! dir (list "victim") "keep\n")
+    (link-all! (cat dir "/open") link "../victim")
+    (link-all! (cat dir "/locked") link "../victim")
+    (link-all! (cat dir "/shut") link "../victim")
+    (fifo-all! (cat dir "/locked") (list "pipe"))
+    ;; LC_ALL=C as in a run, because the numbers must have a decimal point.
+    (if (strace-p)
+      (progn (sys-exec (list "/usr/bin/env" "LC_ALL=C" "/usr/bin/strace" "-c" "-o" (cat dir "/with_errors") "/bin/ls" "/nope") "")
+             (sys-exec (list "/usr/bin/env" "LC_ALL=C" "/usr/bin/strace" "-c" "-e" "trace=write" "-o" (cat dir "/without_errors") "/bin/echo") "")))
+    (tool! (list "chmod" "555" (cat dir "/locked")))
+    (tool! (list "chmod" "600" (cat dir "/shut")))
+    (let ((r (sh/exec-cmd (list "/usr/bin/env" "LC_ALL=C" (cat "CHECK_DIR=" dir) (cat "ROOT=" (if (root-p) "1" "0")) "build/alien" "--lib-dir" "lib"
+                                "--lib-dir" "bench/web" "--strict-types" "-O2" "--file" "tests/web/profile_web_proc_checks.aln" "--run" "main") "")))
+      (tool! (list "chmod" "755" (cat dir "/locked") (cat dir "/shut")))
+      (chk-run r 0 (list "PASS profile_web_proc_checks") "files that cannot be replaced, and real summaries of strace" fails))))
+
+;; Run the timing checks of the pure module.
+(def- check-scale ((fails i64)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--lib-dir" "bench/web" "--strict-types" "-O2"
+                              "--file" "tests/web/profile_web_core_scale.aln" "--run" "main") "")))
+    (print (cat "    " (at r 1)))
+    (chk-run r 0 (list "PASS profile_web_core_scale") "process trees and line ends take linear time" fails)))
+
+;; Install stand-ins under all names.
+(def- install-all! ((dir str) (names StrList)) -> bool (!fs !exec)
+  (or (null names) (and (install! (cat dir "/" (car names))) (install-all! dir (cdr names)))))
+
+;; Run the checks that need the compiled runner. innocent is the pid of a process that must survive.
+(def- check-runs ((e Env) (innocent str)) -> i64 (!io !fs !exec !try !actors)
+  (->> 0
+    (check-normal e)
+    (check-failures e)
+    (check-commands e)
+    (check-perf-failures e)
+    (check-cli e)
+    (check-work-dir e)
+    (check-locked e)
+    (check-long-log e)
+    (check-long-path e 4028)
+    (check-tracers e)
+    (check-kills e)
+    (check-recycled e innocent)
+    (check-calls e)
+    (check-live e)))
+
+;; Run every check in one private directory, next to an unrelated process that must survive.
+(def- run-checks ((root str) (work0 str)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((work (or (sh/realpath-existing work0) work0))
+         (e (make-env root work (cat work "/check out")))
+         (_d (map-dirs (list (cat (env-co e) "/bench/web") (cat (env-co e) "/build") (cat work "/bin") (cat work "/bin2") (cat work "/bin3") (cat work "/empty"))))
+         (ready (and (install-all! (cat work "/bin") (list "go" "gcc" "perf" "child")) (script! (cat work "/bin2/strace") (strace-script))
+                     (script! (cat work "/bin3/perf") (keeper-script)) (install! (cat (env-co e) "/build/alien"))))
+         (other (proc-spawn (list (cat work "/bin/child"))))
+         (innocent (await-line (cat work "/bin/kids") 500))
+         (built (->> (chk ready "stand-ins are installed" 0)
+                  (check-core (list "-O2"))
+                  (check-core (list "-O1"))
+                  (check-core (list "-O2" "--gc-size" "65536"))
+                  (check-scale)
+                  (check-proc work)
+                  (check-modules e (modules))))
+         (fails (if (fx> built 0) built (check-runs e (last-word1 (list innocent)))))
+         (pids (users-of (sys-readdir "/proc") (cat work "/bin/child") nil)))
+    (send! "TERM" (if (null pids) "" (car pids)))
+    ;; Processes that a failed check left behind must not outlive the test.
+    (kill-all! (users-of (sys-readdir "/proc") work nil))
+    (chk (and (fx= (len pids) 1) (fx= (proc-wait other) 143)) "an unrelated process is not touched" fails)))
+
+;; SIGKILL each process.
+(def- kill-all! ((pids StrList)) -> bool !exec
+  (or (null pids) (progn (send! "KILL" (car pids)) (kill-all! (cdr pids)))))
+
+;; Create directories.
+(def- map-dirs ((dirs StrList)) -> bool !fs
+  (or (null dirs) (and (sh/mkdir-p (car dirs)) (map-dirs (cdr dirs)))))
+
+;; Entry point; run from the repository root.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let* ((argv (sys-argv)) (role (stand-in (sh/basename (car argv)) (cdr argv))))
+    (cond
+      ((not (null role)) role)
+      ((not (and (sh/exec-p "build/alien") (sh/exec-p "build/alien-run") (sh/file-p "bench/web/profile_web.aln")))
+       (print-err "[FAIL] profile_web_test: run from the repository root after building the toolchain")
+       1)
+      (t
+       (let ((fails (sh/with-temp-dir "alien-profile-web-test" (lambda ((work str)) -> i64 (run-checks (or (sh/cwd) "") work)))))
+         (if (fx= fails 0)
+           (progn (print "PASS profile_web_test") 0)
+           (progn (print (cat "[FAIL] profile_web_test: " (str fails) " failed")) 1)))))))

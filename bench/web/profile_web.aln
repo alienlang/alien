@@ -1,396 +1,374 @@
 #!/usr/bin/env alien-run
-;;; bench/web/profile_web.aln -- Deep CPU, syscall, memory, and hotspot profiler for AlienWeb vs C -O3 (W1, W3, W4, W8a).
-;;; Usage:
-;;;   ./bench/web/profile_web.aln [workloads...]
-;;; Environment overrides:
-;;;   WORK_DIR=<dir>      Reuse/keep built binaries and raw profiler logs in <dir> (default: temp dir cleaned on exit)
-;;;   TARGETS="alien c"   Space-separated targets to profile (default: "alien c")
-;;;   PROFILE_SCALE=3     Multiplier for request counts during perf record pass (default: 3)
-;;;   SKIP_STRACE=0       Set to 1 to skip strace -f -c pass
-;;;   SKIP_PERF_REC=0     Set to 1 to skip perf record pass
+;;; bench/web/profile_web.aln -- CPU, system call, memory and hotspot profile of AlienWeb vs. C -O3 (W1, W3, W4, W8a)
+;;; Usage: build/alien-run --lib-dir lib bench/web/profile_web.aln [workload...]
+;;; Each pass starts a fresh server on a loopback port and drives it with loadgen.go. Settings come from the environment;
+;;; see usage below or --help. alien-run prints the output of a script when it ends. For live progress run the binary that
+;;; `alien-run --build-only` names.
 
-(import result :as res)
-(import sh :as sh)
-(import str :as s)
+(import profile_web_core :as core)
+(import profile_web_proc :as proc)
 (import devtools.prof :as prof)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
 
-;; ===========================================================================
-;; Pure Parsing, Formatting & BTBL Symbolization Helpers
-;; ===========================================================================
+(type StrList (list str))
 
-;; Decode one ASCII hex digit to 0..15, or -1 if invalid.
-(def- hex-val ((b i64)) -> i64
-  (cond
-    ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-    ((and (fx>= b 97) (fx<= b 102)) (fx+ 10 (fx- b 97)))
-    ((and (fx>= b 65) (fx<= b 70)) (fx+ 10 (fx- b 65)))
-    (t -1)))
+;; Checkout root and tool paths; nil marks a tool that is missing or cannot be used.
+(struct Tools (root str) (go str) (gcc (? str)) (perf (? str)) (strace (? str)))
 
-;; Return t iff s is non-empty and every byte is an ASCII hex digit [0-9a-fA-F].
-(def- hex-str-p ((s str) (i i64) (n i64)) -> bool
-  (cond
-    ((fx= n 0) nil)
-    ((fx>= i n) t)
-    ((fx< (hex-val (byte s i)) 0) nil)
-    (t (hex-str-p s (fx+ i 1) n))))
+;; Settings of a run: servers to profile, request factor of the perf record pass, and passes to skip.
+(struct Config (targets StrList) (scale i64) (skip-strace bool) (skip-record bool))
 
-;; Parse non-empty hexadecimal string s[i..n) into a non-negative i64, or -1 on invalid byte.
-(def- parse-hex-loop ((s str) (i i64) (n i64) (acc i64)) -> i64
-  (if (fx>= i n)
-    acc
-    (let ((d (hex-val (byte s i))))
-      (if (fx< d 0) -1 (parse-hex-loop s (fx+ i 1) n (fx+ (fx* acc 16) d))))))
+;; Everything that the passes share. syms is empty without perf or without readable symbols.
+(struct Ctx (run proc/Run) (tools Tools) (cfg Config) (syms core/Syms))
 
-;; Format non-negative i64 as lowercase hexadecimal digits without prefix.
-(def- fmt-hex-loop ((n i64) (acc str)) -> str
-  (let* ((d (fx- n (fx* (fx/ n 16) 16)))
-         (ch (sub "0123456789abcdef" d (fx+ d 1)))
-         (next (fx/ n 16)))
-    (if (fx= next 0) (cat ch acc) (fmt-hex-loop next (cat ch acc)))))
+;; Text printed by --help.
+(def- usage () -> str
+  (cat "Usage: build/alien-run --lib-dir lib bench/web/profile_web.aln [w1|w3|w4|w8a...]   (default: all four)\n"
+       "Environment:\n"
+       "  WORK_DIR=<dir>      keep the binaries and raw profiles in <dir> (default: a directory in TMPDIR, removed at exit)\n"
+       "  TARGETS=\"alien c\"   servers to profile\n"
+       "  PROFILE_SCALE=3     request factor of the perf record pass\n"
+       "  SKIP_STRACE=1       skip the strace -f -c pass, for example where strace may not attach\n"
+       "  SKIP_PERF_REC=1     skip the perf record pass\n"
+       "Requires Linux, build/alien and go. The C server needs gcc, and the profiles need perf and strace. A missing tool\n"
+       "is skipped. A tool that fails ends the run with status 1."))
 
-;; Format a ratio part/total as "XX.XX%" with two decimal places.
-(def- fmt-pct ((part i64) (total i64)) -> str
-  (if (fx<= total 0)
-    "0.00%"
-    (let* ((bp (fx/ (fx* part 10000) total))
-           (whole (fx/ bp 100))
-           (frac (fx- bp (fx* whole 100)))
-           (fstr (if (fx< frac 10) (cat "0" (str frac)) (str frac))))
-      (cat (str whole) "." fstr "%"))))
+;; ---- Files and tools ----
 
-;; Binary-search sorted BTBL symbol table for the largest start <= ip.
-(def- btbl-bsearch ((syms (vec (pair i64 str))) (ip i64) (lo i64) (hi i64)) -> str
-  (if (fx>= lo hi)
-    (let ((nm (cdr (at syms lo))))
-      (if (fx= (len nm) 0)
-        (cat "[alien-rt/acr@0x" (fmt-hex-loop (fx* (fx/ ip 256) 256) "") "]")
-        nm))
-    (let ((mid (fx/ (fx+ lo (fx+ hi 1)) 2)))
-      (if (fx<= (car (at syms mid)) ip)
-        (btbl-bsearch syms ip mid hi)
-        (btbl-bsearch syms ip lo (fx- mid 1))))))
+;; Result of a file system query, or dflt when it raises, as for a link loop or an unsearchable directory.
+(def- (query-or a) ((query (fn () a !fs-ro)) (dflt a)) -> a (!fs-ro !try)
+  (match (rio/try-result query) ((res/Ok v) v) ((res/Err _e) dflt)))
 
-;; Resolve an instruction pointer in bench_web_alien using the sorted BTBL table.
-(def- btbl-lookup ((syms (vec (pair i64 str))) (ip i64)) -> str
-  (let ((n (vec-len syms)))
-    (cond
-      ((fx= n 0) "[unknown]")
-      ((fx< ip (car (at syms 0)))
-       (cat "[alien-rt/acr@0x" (fmt-hex-loop (fx* (fx/ ip 256) 256) "") "]"))
-      (t (btbl-bsearch syms ip 0 (fx- n 1))))))
+;; Working directory, or "" when it is gone or cannot be reached.
+(def- work-dir-now () -> str (!fs-ro !try)
+  (query-or (lambda () -> str (or (sh/cwd) "")) ""))
 
-;; Parse unsigned decimal string s into i64, returning fallback when invalid.
-(def- parse-uint-or ((txt str) (fallback i64)) -> i64
-  (let ((v (s/parse-uint txt)))
-    (if (null v) fallback v)))
+;; True for an executable file.
+(def- exe-p ((path str)) -> bool (!fs-ro !try)
+  (query-or (lambda () -> bool (and (sh/file-p path) (sh/exec-p path))) nil))
 
-;; Parse one "period ip sym dso" perf script line into #(period label bucket), or nil if malformed.
-(def- classify-perf-line ((line str) (syms (vec (pair i64 str)))) -> (? (tuple i64 str i64))
-  (let ((toks (s/split-ws line)))
-    (if (fx< (length toks) 4)
+;; First PATH entry from byte i on that holds an executable of this name, as an absolute path, or nil. PATH decides, so the
+;; toolchain that the caller put first is the one measured. A relative entry belongs to cwd. An empty one is skipped.
+(def- find-on ((path str) (i i64) (cwd str) (name str)) -> (? str) (!fs-ro !try)
+  (let* ((colon (bytes-find-byte path i 58))
+         (end (if (fx< colon 0) (len path) colon))
+         (file (cat (sh/path-join cwd (sub path i end)) "/" name)))
+    (cond ((and (fx< i end) (core/starts-with file "/") (exe-p file)) file)
+          ((fx>= end (len path)) nil)
+          (t (find-on path (fx+ end 1) cwd name)))))
+
+;; Nearest directory at or above an absolute one that holds this program, or nil.
+(def- root-above ((dir str)) -> (? str) (!fs-ro !try)
+  (cond ((not (core/starts-with dir "/")) nil)
+        ((query-or (lambda () -> bool (sh/file-p (sh/path-join dir "bench/web/profile_web.aln"))) nil) dir)
+        ((equal dir "/") nil)
+        (t (root-above (sh/dirname dir)))))
+
+;; Path of this script when alien-run started it, else "". A value inherited from another script does not count.
+(def- script-path () -> str !exec
+  (let ((path (or (sh/getenv "ALIEN_SCRIPT_PATH") "")))
+    (if (and (core/starts-with path "/") (equal (sh/basename path) "profile_web.aln")) path "")))
+
+;; Checkout root: the one that holds this script, else for a directly started binary the one at or above the working
+;; directory or the binary.
+(def- checkout-root ((script str)) -> str (!fs-ro !try)
+  (or (if (equal script "") nil (root-above (sh/dirname script)))
+      (root-above (work-dir-now))
+      (root-above (sh/dirname (or (sys-readlink "/proc/self/exe") "")))
+      (error "ERROR: bench/web/profile_web.aln not found; run from an Alien checkout")))
+
+;; Print a skip line for a missing tool and return its path unchanged.
+(def- report-missing ((path (? str)) (what str) (name str)) -> (? str) !io
+  (progn (if (null path) (print (cat "[SKIP] " what ": " name " not found"))) path))
+
+;; Tools of a run, or nil without go. No tool is started here.
+(def- find-tools ((root str)) -> (? Tools) (!io !fs-ro !exec !try)
+  (let* ((path (or (sh/getenv "PATH") ""))
+         (cwd (work-dir-now))
+         (go (report-missing (find-on path 0 cwd "go") "loadgen" "go")))
+    (if (null go)
       nil
-      (let* ((period (parse-uint-or (car toks) -1))
-             (ip-s (car (cdr toks)))
-             (sym-s (car (cdr (cdr toks))))
-             (dso (car (cdr (cdr (cdr toks))))))
-        (cond
-          ((or (fx<= period 0) (not (hex-str-p ip-s 0 (len ip-s)))) nil)
-          ((s/contains dso "bench_web_alien")
-           (let* ((fn (btbl-lookup syms (parse-hex-loop ip-s 0 (len ip-s) 0)))
-                  (bkt (if (s/starts-with fn "[alien-rt/acr") 1 0)))
-             (vec period fn bkt)))
-          ((or (s/contains dso "kernel.kallsyms") (s/contains dso "vmlinux") (s/starts-with sym-s "[k]"))
-           (let ((p (string-find sym-s "+0x" 0)))
-             (vec period (cat "[kernel] " (if (fx>= p 0) (sub sym-s 0 p) sym-s)) 2)))
-          (t (vec period (cat sym-s " " dso) 3)))))))
+      (let* ((gcc (report-missing (find-on path 0 cwd "gcc") "C-gcc-O3" "gcc"))
+             (perf (report-missing (find-on path 0 cwd "perf") "perf" "perf")))
+        (make-tools root go gcc perf (report-missing (find-on path 0 cwd "strace") "strace" "strace"))))))
 
-;; Fold perf script lines into per-function weights, sample counts, and user/rt/kernel totals.
-(def- agg-perf-lines ((lines (list str)) (syms (vec (pair i64 str)))
-                      (tbl (map str (pair i64 i64))) (tot-w i64) (tot-n i64)
-                      (usr-w i64) (rt-w i64) (krn-w i64))
-  -> (tuple (map str (pair i64 i64)) i64 i64 i64 i64 i64)
-  (if (null lines)
-    (vec tbl tot-w tot-n usr-w rt-w krn-w)
-    (let ((rec (classify-perf-line (car lines) syms)))
-      (if (null rec)
-        (agg-perf-lines (cdr lines) syms tbl tot-w tot-n usr-w rt-w krn-w)
-        (let* ((w (at rec 0))
-               (fn (at rec 1))
-               (bkt (at rec 2))
-               (cur (get tbl fn))
-               (nw (if (null cur) w (fx+ (car cur) w)))
-               (nc (if (null cur) 1 (fx+ (cdr cur) 1)))
-               (tbl1 (put tbl fn (cons nw nc))))
-          (agg-perf-lines (cdr lines) syms tbl1 (fx+ tot-w w) (fx+ tot-n 1)
-                          (if (fx= bkt 0) (fx+ usr-w w) usr-w)
-                          (if (fx= bkt 1) (fx+ rt-w w) rt-w)
-                          (if (fx= bkt 2) (fx+ krn-w w) krn-w)))))))
+;; Tools without a perf that cannot count cycles here. The probe is a command of the run, and nothing else of the run exists
+;; yet, so everything that it leaves behind is stopped at once.
+(def- probe-perf ((run proc/Run) (tools Tools)) -> Tools (!io !fs !exec !try !actors)
+  (let* ((perf (tools-perf tools))
+         (usable (or (null perf) (fx= (proc/out-rc (proc/run-command run (list perf "stat" "-e" "cycles" "--" "/bin/true"))) 0))))
+    (proc/stop-all! run)
+    (if usable
+      tools
+      (progn (print "[SKIP] perf: hardware counters blocked by kernel perf_event_paranoid")
+             (make-tools (tools-root tools) (tools-go tools) (tools-gcc tools) nil (tools-strace tools))))))
 
-;; Insert one #(fn weight count) row into a list sorted descending by weight.
-(def- insert-row-desc ((row (tuple str i64 i64)) (rows (list (tuple str i64 i64)))) -> (list (tuple str i64 i64))
-  (cond
-    ((null rows) (list row))
-    ((fx>= (at row 1) (at (car rows) 1)) (cons row rows))
-    (t (cons (car rows) (insert-row-desc row (cdr rows))))))
+;; ---- Builds ----
 
-;; Convert map entries into a weight-descending sorted list of #(fn weight count).
-(def- sort-agg-rows ((keys (list str)) (tbl (map str (pair i64 i64))) (acc (list (tuple str i64 i64))))
-  -> (list (tuple str i64 i64))
-  (if (null keys)
-    acc
-    (let* ((k (car keys))
-           (wc (get tbl k)))
-      (sort-agg-rows (cdr keys) tbl (insert-row-desc (vec k (car wc) (cdr wc)) acc)))))
+;; File in the work directory.
+(def- work-file ((c Ctx) (name str)) -> str
+  (cat (proc/run-work (ctx-run c)) "/" name))
 
-;; Format up to limit ranked hotspot rows into printable lines.
-(def- fmt-top-rows ((rows (list (tuple str i64 i64))) (tot-w i64) (limit i64) (acc (list str))) -> (list str)
-  (if (or (null rows) (fx<= limit 0))
-    (reverse acc)
-    (let* ((r (car rows))
-           (line (cat (s/pad-left (fmt-pct (at r 1) tot-w) 7 " ") "  "
-                      (s/pad-left (str (at r 2)) 7 " ") "  " (at r 0))))
-      (fmt-top-rows (cdr rows) tot-w (fx- limit 1) (cons line acc)))))
+;; Print the output of a command to the matching streams.
+(def- echo ((out str) (err str)) -> bool !io
+  (progn
+    (if (not (equal (core/chomp out) "")) (print (core/chomp out)))
+    (if (not (equal (core/chomp err) "")) (print-err (core/chomp err)))
+    t))
 
-;; Symbolize perf script output completely in pure Alien using the BTBL symbol table.
-(def- symbolize-alien-perf ((raw str) (syms (vec (pair i64 str)))) -> str
-  (let* ((agg (agg-perf-lines (s/split-lines raw) syms (map) 0 0 0 0 0))
-         (tbl (at agg 0))
-         (tot-w (at agg 1))
-         (tot-n (at agg 2))
-         (summary (if (fx> tot-w 0)
-                    (cat "SUMMARY samples=" (str tot-n)
-                         " user_alien=" (fmt-pct (at agg 3) tot-w)
-                         " alien_rt_acr=" (fmt-pct (at agg 4) tot-w)
-                         " kernel=" (fmt-pct (at agg 5) tot-w))
-                    "SUMMARY samples=0"))
-         (sorted (sort-agg-rows (map-keys tbl) tbl nil)))
-    (s/join-nonempty (cons summary (fmt-top-rows sorted tot-w 25 nil)) "\n")))
+;; Path in the work directory where nothing is, so a file there can only come from the next step and no link is followed.
+(def- fresh-work-file! ((c Ctx) (name str)) -> str (!fs !try)
+  (proc/fresh-file! (work-file c name)))
 
-;; Map CLI workload token (w1, w3, w4, w8/w8a) to #(mode clients reqs), or nil if unknown.
-(def- workload-spec ((tok str)) -> (? (tuple str i64 i64))
-  (let ((lo (string-downcase tok)))
-    (cond
-      ((equal lo "w1") (vec "w1" 64 500))
-      ((equal lo "w3") (vec "w3" 32 1000))
-      ((equal lo "w4") (vec "w4" 32 100))
-      ((or (equal lo "w8") (equal lo "w8a")) (vec "w8" 64 500))
-      (t nil))))
+;; Run a build step and stop unless it succeeds.
+(def- build! ((c Ctx) (what str) (argv StrList)) -> bool (!io !fs !exec !try !actors)
+  (let ((r (proc/run-command (ctx-run c) argv)))
+    (if (fx= (proc/out-rc r) 0)
+      t
+      (progn (echo (proc/out-text r) (proc/out-err r))
+             (error (cat "FAIL: " what " exited with status " (str (proc/out-rc r))))))))
 
-;; POSIX shell helper for one isolated server-lifecycle pass (kills children before parent and polls readiness cleanly).
-(def- pass-runner-sh () -> str
-  (s/join-nonempty
-    (list
-      "set -eu"
-      "PASS=\"$1\"; TARGET=\"$2\"; MODE=\"$3\"; WORK=\"$4\"; CLIENTS=\"$5\"; REQS=\"$6\"; OUT=\"$7\"; TOOL=\"$8\""
-      "SPID=\"\"; MPID=\"\""
-      "stop_pid() { p=\"$1\"; if [ -n \"$p\" ] && kill -0 \"$p\" 2>/dev/null; then pkill -P \"$p\" 2>/dev/null || true; kill \"$p\" 2>/dev/null || true; wait \"$p\" 2>/dev/null || true; fi; }"
-      "cleanup() { stop_pid \"$MPID\"; MPID=\"\"; stop_pid \"$SPID\"; SPID=\"\"; }"
-      "trap cleanup EXIT INT TERM"
-      "LOG=\"$WORK/srv_${MODE}_${TARGET}_${PASS}.log\"; rm -f \"$LOG\"; SRV_MODE=\"http\""
-      "if [ \"$MODE\" = \"w3\" ]; then SRV_MODE=\"alnr\"; fi"
-      "if [ \"$MODE\" = \"w8\" ] && [ \"$TARGET\" = \"alien\" ]; then SRV_MODE=\"kv\"; fi"
-      "if [ \"$TARGET\" = \"alien\" ]; then ALIEN_ACR_WORKERS=4 \"$WORK/bench_web_alien\" -- \"$SRV_MODE\" 0 > \"$LOG\" 2>&1 & else \"$WORK/bench_web_c\" \"$SRV_MODE\" 0 > \"$LOG\" 2>&1 & fi"
-      "SPID=$!; READY=\"\"; i=0"
-      "while [ \"$i\" -lt 100 ]; do if grep -q '^READY ' \"$LOG\" 2>/dev/null; then READY=$(grep '^READY ' \"$LOG\" | head -n 1); break; fi; if ! kill -0 \"$SPID\" 2>/dev/null; then break; fi; sleep 0.05; i=$((i + 1)); done"
-      "if [ -z \"$READY\" ]; then echo \"FAIL [$TARGET/$MODE]: server failed to start\" >&2; cat \"$LOG\" >&2 || true; exit 1; fi"
-      "set -- $READY; PORT=\"${2:-}\"; SVC_ID=\"${3:-}\"; SCHEMA_HASH=\"${4:-}\""
-      "run_lg() { if [ \"$MODE\" = \"w3\" ]; then \"$WORK/loadgen\" w3 \"$PORT\" \"$CLIENTS\" \"$REQS\" \"$SVC_ID\" \"$SCHEMA_HASH\"; else \"$WORK/loadgen\" \"$MODE\" \"$PORT\" \"$CLIENTS\" \"$REQS\"; fi; }"
-      "if [ \"$PASS\" = \"stat\" ]; then"
-      "  if [ -n \"$TOOL\" ]; then EV='task-clock,cycles:u,cycles:k,instructions:u,instructions:k,branches,branch-misses,cache-references,cache-misses,L1-dcache-loads,L1-dcache-load-misses,minor-faults,major-faults,context-switches,cpu-migrations'; if [ \"$MODE\" = \"w3\" ]; then LG=$(\"$TOOL\" stat -p \"$SPID\" -e \"$EV\" -o \"$OUT\" -- \"$WORK/loadgen\" w3 \"$PORT\" \"$CLIENTS\" \"$REQS\" \"$SVC_ID\" \"$SCHEMA_HASH\"); else LG=$(\"$TOOL\" stat -p \"$SPID\" -e \"$EV\" -o \"$OUT\" -- \"$WORK/loadgen\" \"$MODE\" \"$PORT\" \"$CLIENTS\" \"$REQS\"); fi; else LG=$(run_lg); fi"
-      "  echo \"[loadgen] $LG\""
-      "  if [ -r \"/proc/$SPID/status\" ]; then grep -E '^(VmHWM|VmRSS|Threads|voluntary_ctxt_switches|nonvoluntary_ctxt_switches):' \"/proc/$SPID/status\" | sed 's/^/[proc\\/status] /'; fi"
-      "  if [ -r \"/proc/$SPID/io\" ]; then grep -E '^(rchar|wchar|syscr|syscw):' \"/proc/$SPID/io\" | sed 's/^/[proc\\/io] /'; fi"
-      "elif [ \"$PASS\" = \"strace\" ]; then"
-      "  \"$TOOL\" -f -c -p \"$SPID\" -o \"$OUT\" >/dev/null 2>&1 & MPID=$!; j=0"
-      "  while [ \"$j\" -lt 40 ]; do TPID=$(grep '^TracerPid:' \"/proc/$SPID/status\" 2>/dev/null | sed 's/[^0-9]//g' || true); if [ -n \"$TPID\" ] && [ \"$TPID\" != \"0\" ]; then break; fi; if ! kill -0 \"$MPID\" 2>/dev/null; then break; fi; sleep 0.025; j=$((j + 1)); done"
-      "  run_lg >/dev/null; kill -INT \"$MPID\" 2>/dev/null || true; wait \"$MPID\" 2>/dev/null || true; MPID=\"\""
-      "elif [ \"$PASS\" = \"record\" ]; then"
-      "  if [ \"$MODE\" = \"w3\" ]; then \"$TOOL\" record -q -F 1999 -p \"$SPID\" -o \"$OUT\" -- \"$WORK/loadgen\" w3 \"$PORT\" \"$CLIENTS\" \"$REQS\" \"$SVC_ID\" \"$SCHEMA_HASH\" >/dev/null; else \"$TOOL\" record -q -F 1999 -p \"$SPID\" -o \"$OUT\" -- \"$WORK/loadgen\" \"$MODE\" \"$PORT\" \"$CLIENTS\" \"$REQS\" >/dev/null; fi"
-      "fi")
-    "\n"))
+;; Build the load generator and the servers to profile.
+(def- build-all! ((c Ctx)) -> bool (!io !fs !exec !try !actors)
+  (let* ((tools (ctx-tools c))
+         (root (tools-root tools))
+         (gcc (tools-gcc tools))
+         (targets (config-targets (ctx-cfg c))))
+    (print (cat "== Building benchmark binaries into " (proc/run-work (ctx-run c)) " =="))
+    (if (member "alien" targets)
+      (build! c "build/alien" (list (cat root "/build/alien") "--acr" "--strict-types" "-O2" "--lib-dir" (cat root "/lib")
+                                    "--file" (cat root "/bench/web/bench_web_alien.aln") "--out-elf" (fresh-work-file! c "bench_web_alien"))))
+    (build! c "go build" (list (tools-go tools) "build" "-o" (fresh-work-file! c "loadgen") (cat root "/bench/web/loadgen.go")))
+    (if (not (or (null gcc) (not (member "c" targets))))
+      (build! c "gcc" (list gcc "-O3" "-g" "-pthread" (cat root "/bench/web/bench_web_c.c") "-o" (fresh-work-file! c "bench_web_c"))))
+    t))
 
-;; ===========================================================================
-;; Imperative Shell: Preflight, Build, Passes & CLI Entrypoint
-;; ===========================================================================
+;; Functions of bench_web_alien from its backtrace table, or an empty table with a warning.
+(def- load-syms ((exe str)) -> core/Syms (!io !fs !try)
+  (match (prof/elf-symtab (proc/try-read exe))
+    ((res/Ok v) v)
+    ((res/Err e) (print-err (cat "[WARN] BTBL: " e "; perf report fallback enabled")) #())))
 
-;; Return t iff perf hardware counters are accessible under the current kernel paranoid setting.
-(def- probe-perf-p ((perf-bin (? str))) -> bool (!io !exec)
-  (if (null perf-bin)
-    nil
-    (fx= (at (sh/exec-cmd (list perf-bin "stat" "-e" "cycles" "--" "/bin/true") "") 0) 0)))
+;; ---- Passes ----
 
-;; Build bench_web_alien, loadgen, and optionally bench_web_c into work-dir; return 0 on success.
-(def- build-artifacts ((work-dir str) (go-bin str) (gcc-bin (? str))) -> i64 (!io !exec)
-  (print (cat "== Building benchmark binaries into " work-dir " =="))
-  (let ((r1 (sh/exec-cmd (list "build/alien" "--acr" "--strict-types" "-O2" "--lib-dir" "lib"
-                               "--file" "bench/web/bench_web_alien.aln"
-                               "--out-elf" (sh/path-join work-dir "bench_web_alien"))
-                         "")))
-    (if (not (fx= (at r1 0) 0))
-      (progn (print-err (at r1 2)) 1)
-      (let ((r2 (sh/exec-cmd (list go-bin "build" "-o" (sh/path-join work-dir "loadgen") "bench/web/loadgen.go") "")))
-        (cond
-          ((not (fx= (at r2 0) 0)) (progn (print-err (at r2 2)) 1))
-          ((null gcc-bin) 0)
-          (t
-           (let ((r3 (sh/exec-cmd (list gcc-bin "-O3" "-g" "-pthread" "bench/web/bench_web_c.c"
-                                        "-o" (sh/path-join work-dir "bench_web_c"))
-                                  "")))
-             (if (fx= (at r3 0) 0) 0 (progn (print-err (at r3 2)) 1)))))))))
+;; One workload on one server; tag names its files.
+(struct Job (load core/Workload) (target str) (tag str))
 
-;; Load BTBL symbol table from bench_web_alien directly via prof/elf-symtab without aborting on failure.
-(def- load-btbl-syms ((work-dir str)) -> (vec (pair i64 str)) (!io !fs-ro !try)
-  (let* ((bin (sh/path-join work-dir "bench_web_alien"))
-         (img (sh/read-file-or bin nil)))
-    (if (not (stringp img))
-      (progn (print-err "[WARN] BTBL: could not read bench_web_alien; perf report fallback enabled") #())
-      (match (prof/elf-symtab img)
-        ((res/Ok v) v)
-        ((res/Err e)
-         (print-err (cat "[WARN] BTBL: " e "; perf report fallback enabled"))
-         #())))))
+;; "alien/w1", the name of a job in messages.
+(def- job-name ((j Job)) -> str
+  (cat (job-target j) "/" (core/workload-mode (job-load j))))
 
-;; Print non-empty captured stdout/stderr from a pass helper invocation and return its exit code.
-(def- echo-exec ((r (tuple i64 str str))) -> i64 !io
-  (if (fx> (len (at r 1)) 0) (print (s/trim-right (at r 1))) nil)
-  (if (fx> (len (at r 2)) 0) (print-err (s/trim-right (at r 2))) nil)
-  (at r 0))
+;; Run body with a fresh server of a job.
+(def- (with-target a !e) ((c Ctx) (j Job) (pass str) (body (fn (core/Proc core/Ready) a !e))) -> a (!fs !exec !try !actors !e)
+  (let* ((mode (core/workload-mode (job-load j)))
+         (srv-mode (core/server-mode mode (job-target j)))
+         (alien (equal (job-target j) "alien")))
+    (proc/with-server (ctx-run c) (job-name j) mode (work-file c (cat "srv_" (job-tag j) "_" pass ".log"))
+      (if alien (list "ALIEN_ACR_WORKERS=4") nil)
+      (if alien (list (work-file c "bench_web_alien") "--" srv-mode "0") (list (work-file c "bench_web_c") srv-mode "0"))
+      body)))
 
-;; Print up to n lines from list xs (used for perf report --stdio output).
-(def- print-head-loop ((xs (list str)) (n i64)) -> bool !io
-  (if (or (null xs) (fx<= n 0))
+;; Command that sends n requests per client.
+(def- loadgen-argv ((c Ctx) (j Job) (r core/Ready) (n i64)) -> StrList
+  (cons (work-file c "loadgen") (core/loadgen-args (core/workload-mode (job-load j)) r (core/workload-clients (job-load j)) n)))
+
+;; Text of a command for a job, which must succeed.
+(def- run-for! ((c Ctx) (j Job) (what str) (argv StrList)) -> str (!fs !exec !try !actors)
+  (let ((r (proc/run-command (ctx-run c) argv)))
+    (if (fx= (proc/out-rc r) 0)
+      (core/chomp (proc/out-text r))
+      (error (cat "FAIL [" (job-name j) "]: " what " exited with status " (str (proc/out-rc r)) "\n"
+                  (core/chomp (cat (proc/out-text r) (proc/out-err r))))))))
+
+;; Run the load generator, alone or under perf.
+(def- drive! ((c Ctx) (j Job) (argv StrList)) -> str (!fs !exec !try !actors)
+  (run-for! c j "the load command" argv))
+
+;; Print the section of a pass. A pass without a result is an error, so no section is ever missing from a successful run.
+(def- print-section ((j Job) (title str) (text str)) -> bool !io
+  (progn
+    (if (equal text "") (error (cat "FAIL [" (job-name j) "]: no output of " title)))
+    (print (cat "--- " title " ---"))
+    (print text)
+    t))
+
+;; Print each line.
+(def- print-lines ((ls StrList)) -> bool !io
+  (if (null ls) t (progn (print (car ls)) (print-lines (cdr ls)))))
+
+;; Counters of the perf stat pass.
+(def- events () -> str
+  (cat "task-clock,cycles:u,cycles:k,instructions:u,instructions:k,branches,branch-misses,cache-references,cache-misses,"
+       "L1-dcache-loads,L1-dcache-load-misses,minor-faults,major-faults,context-switches,cpu-migrations"))
+
+;; Pass 1: throughput, counters of perf stat, and memory and I/O of the server from /proc, read while it still runs.
+(def- stat-pass! ((c Ctx) (j Job)) -> bool (!io !fs !exec !try !actors)
+  (let* ((perf (tools-perf (ctx-tools c)))
+         (out (fresh-work-file! c (cat "perf_stat_" (job-tag j) ".txt")))
+         (reqs (core/workload-reqs (job-load j)))
+         (total (fx* (core/workload-clients (job-load j)) reqs)))
+    (with-target c j "stat"
+      (lambda ((srv core/Proc) (r core/Ready)) -> bool
+        (let* ((load (loadgen-argv c j r reqs))
+               (line (drive! c j (if (null perf)
+                                   load
+                                   (append (list perf "stat" "-p" (str (core/proc-pid srv)) "-e" (events) "-o" out "--") load)))))
+          (print (cat "[loadgen] " line))
+          (print-lines (core/status-lines (proc/read-of srv "status")))
+          (print-lines (core/io-lines (proc/read-of srv "io"))))))
+    (or (null perf)
+        (print-section j (cat "perf stat (" (job-tag j) ", total_reqs=" (str total) ")") (core/chomp (proc/try-read out))))))
+
+;; Pass 2: system call counts of strace, with at most 100 requests per client because tracing is slow. The tracer ends
+;; before the server, so its summary holds no part of the shutdown. A summary without its last line is not printed.
+(def- strace-pass! ((c Ctx) (j Job) (strace str)) -> bool (!io !fs !exec !try !actors)
+  (let* ((out (fresh-work-file! c (cat "strace_" (job-tag j) ".txt")))
+         (reqs (if (fx> (core/workload-reqs (job-load j)) 100) 100 (core/workload-reqs (job-load j))))
+         (total (fx* (core/workload-clients (job-load j)) reqs)))
+    (with-target c j "strace"
+      (lambda ((srv core/Proc) (r core/Ready)) -> str
+        (proc/with-tracer (ctx-run c) (job-name j) srv (list strace "-qq" "-f" "-c" "-p" (str (core/proc-pid srv)) "-o" out)
+          (lambda () -> str (drive! c j (loadgen-argv c j r reqs))))))
+    (let ((text (proc/try-read out)))
+      (if (not (core/strace-summary-p text)) (error (cat "FAIL [" (job-name j) "]: strace wrote no complete summary")))
+      (print-section j (cat "strace -f -c (" (job-tag j) ", measured_reqs=" (str total) ")") (core/chomp text)))))
+
+;; First n of the lines.
+(def- first-lines ((ls StrList) (n i64)) -> StrList
+  (if (or (null ls) (fx<= n 0)) nil (cons (car ls) (first-lines (cdr ls) (fx- n 1)))))
+
+;; Pass 3: hottest functions. perf cannot read the symbols of an Alien binary, so its samples are named here.
+(def- record-pass! ((c Ctx) (j Job) (perf str)) -> bool (!io !fs !exec !try !actors)
+  (let ((data (fresh-work-file! c (cat "perf_" (job-tag j) ".data")))
+        (reqs (fx* (core/workload-reqs (job-load j)) (config-scale (ctx-cfg c)))))
+    (with-target c j "record"
+      (lambda ((srv core/Proc) (r core/Ready)) -> str
+        (drive! c j (append (list perf "record" "-q" "-F" "1999" "-p" (str (core/proc-pid srv)) "-o" data "--")
+                            (loadgen-argv c j r reqs)))))
+    (if (and (equal (job-target j) "alien") (fx> (vec-len (ctx-syms c)) 0))
+      (print-section j (cat "perf record top functions (" (job-tag j) ", BTBL-symbolized)") (top-functions! c j perf data))
+      (print-section j (cat "perf report --stdio --no-children (" (job-tag j) ")")
+        (string-join
+          (first-lines
+            (core/lines (run-for! c j "perf report" (list perf "report" "--stdio" "--no-children" "--percent-limit" "0.5" "-i" data)))
+            45)
+          "\n")))))
+
+;; Ranked functions of a profile, which are also written to perf_top_*.txt. The file is renamed into place.
+(def- top-functions! ((c Ctx) (j Job) (perf str) (data str)) -> str (!fs !exec !try !actors)
+  (let ((top (core/symbolize-perf (run-for! c j "perf script" (list perf "script" "-F" "period,ip,sym,dso" "-i" data)) (ctx-syms c)))
+        (path (fresh-work-file! c (cat "perf_top_" (job-tag j) ".txt"))))
+    (cond ((equal top "SUMMARY samples=0") (error (cat "FAIL [" (job-name j) "]: perf script printed no samples")))
+          ((sh/write-atomic path top 420) top)
+          (t (error (cat "ERROR: cannot write " path))))))
+
+;; Run all enabled passes of one job.
+(def- profile! ((c Ctx) (w core/Workload) (target str)) -> bool (!io !fs !exec !try !actors)
+  (let* ((mode (core/workload-mode w))
+         (j (make-job w target (cat mode "_" target)))
+         (cfg (ctx-cfg c))
+         (strace (tools-strace (ctx-tools c)))
+         (perf (tools-perf (ctx-tools c)))
+         (bar "========================================================================"))
+    (print (cat "\n" bar))
+    (print (cat "Workload: " mode " | Target: " target " | Clients: " (str (core/workload-clients w)) " x "
+                (str (core/workload-reqs w)) " = " (str (fx* (core/workload-clients w) (core/workload-reqs w))) " reqs"))
+    (print bar)
+    (stat-pass! c j)
+    (if (not (or (null strace) (config-skip-strace cfg))) (strace-pass! c j strace))
+    (if (not (or (null perf) (config-skip-record cfg))) (record-pass! c j perf))
+    t))
+
+;; Profile one workload on each server that was built.
+(def- profile-targets! ((c Ctx) (w core/Workload) (targets StrList)) -> bool (!io !fs !exec !try !actors)
+  (cond ((null targets) t)
+        ((and (equal (car targets) "c") (null (tools-gcc (ctx-tools c)))) (profile-targets! c w (cdr targets)))
+        (t (profile! c w (car targets)) (profile-targets! c w (cdr targets)))))
+
+;; Profile the named workloads in order.
+(def- profile-all! ((c Ctx) (names StrList)) -> bool (!io !fs !exec !try !actors)
+  (if (null names)
     t
-    (progn (print (car xs)) (print-head-loop (cdr xs) (fx- n 1)))))
+    (let ((w (core/workload-spec (car names))))
+      (if (not (null w)) (profile-targets! c w (config-targets (ctx-cfg c))))
+      (profile-all! c (cdr names)))))
 
-;; Execute Pass 3 (perf record) and display BTBL-symbolized hotspots for Alien or perf report for C.
-(def- run-perf-record-pass ((mode str) (target str) (work-dir str) (clients i64) (reqs i64)
-                            (scale i64) (perf-bin str) (btbl (vec (pair i64 str)))) -> bool (!io !fs-ro !fs !exec !try)
-  (let* ((tag (cat mode "_" target))
-         (pdata (sh/path-join work-dir (cat "perf_" tag ".data")))
-         (rc (echo-exec (sh/exec-cmd (list "/bin/sh" "-c" (pass-runner-sh) "--"
-                                           "record" target mode work-dir (str clients) (str (fx* reqs scale)) pdata perf-bin)
-                                     ""))))
+;; ---- Command line ----
+
+;; Raise an error that ends the program with status 2.
+(def- (usage-error a) ((msg str)) -> a
+  (error (cat "usage: " msg)))
+
+;; Environment value; unset and empty both give the default.
+(def- env-or ((name str) (dflt str)) -> str !exec
+  (let ((v (or (sh/getenv name) ""))) (if (equal v "") dflt v)))
+
+;; Settings from the environment.
+(def- read-config () -> Config !exec
+  (let* ((targets (core/words (env-or "TARGETS" "alien c")))
+         (bad (core/unknown-target targets))
+         (n (core/parse-scale (env-or "PROFILE_SCALE" "3"))))
+    (if (null targets) (usage-error "TARGETS names no server (expected alien, c)"))
+    (if (not (null bad)) (usage-error (cat "unknown target in TARGETS: " bad " (expected alien, c)")))
+    (make-config targets n (equal (env-or "SKIP_STRACE" "0") "1") (equal (env-or "SKIP_PERF_REC" "0") "1"))))
+
+;; Absolute path of a directory setting.
+(def- absolute ((path str)) -> str (!fs-ro !try)
+  (let (((abs (? str)) (query-or (lambda () -> (? str) (sh/abs-path path)) nil)))
+    (or abs (error (cat "ERROR: cannot resolve " path)))))
+
+;; Create the WORK_DIR of the user unless it exists.
+(def- make-work-dir! ((path str)) -> bool (!fs !try)
+  (match (rio/try-result (lambda () -> bool (sh/mkdir-p path)))
+    ((res/Ok ok) (or ok (error (cat "ERROR: cannot create WORK_DIR " path))))
+    ((res/Err e) (error (cat "ERROR: cannot create WORK_DIR " path ": " e)))))
+
+;; Work directory of this run: WORK_DIR, or a new name in TMPDIR that the watchdog will create.
+(def- plan-run () -> proc/Run (!fs !exec !try)
+  (let ((dir (env-or "WORK_DIR" "")))
+    (if (equal dir "")
+      (proc/start-of-run (sh/path-join (absolute (env-or "TMPDIR" "/tmp")) (cat "alien-web-profile." (sh/rand-hex 8))) nil)
+      (let ((path (absolute dir)))
+        (make-work-dir! path)
+        (proc/start-of-run path t)))))
+
+;; Profile the named workloads in a guarded work directory.
+(def- run-profile ((names StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((bad (core/unknown-workload names))
+         (_n (if (not (null bad)) (usage-error (cat "unknown workload: " bad " (expected w1, w3, w4, w8a)"))))
+         (cfg (read-config))
+         (script (script-path))
+         (root (checkout-root script))
+         (_b (if (not (exe-p (cat root "/build/alien"))) (error "ERROR: build/alien not found; build the toolchain first")))
+         (found (find-tools root)))
+    (if (null found)
+      0
+      (let ((run (plan-run)))
+        (proc/with-work run script
+          (lambda () -> i64
+            (let* ((tools (probe-perf run found)) (c0 (make-ctx run tools cfg #())))
+              (build-all! c0)
+              (profile-all!
+                (if (or (null (tools-perf tools)) (not (member "alien" (config-targets cfg))))
+                  c0
+                  (make-ctx run tools cfg (load-syms (work-file c0 "bench_web_alien"))))
+                names)
+              (if (proc/run-keep run) (print (cat "\nDone. Raw artifacts in: " (proc/run-work run))))
+              0)))))))
+
+;; Arguments after the "--" that separates them from the options of the Alien runtime.
+(def- user-args () -> StrList !io
+  (let ((raw (cdr (sys-argv))))
+    (if (and (not (null raw)) (equal (car raw) "--")) (cdr raw) raw)))
+
+;; Entry point: exit status 0 on success or without go, 2 for a usage error and 1 for any other failure.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let* ((args (user-args)) (internal (proc/internal-main args)))
     (cond
-      ((or (not (fx= rc 0)) (not (sh/file-p pdata))) nil)
-      ((and (equal target "alien") (fx> (vec-len btbl) 0))
-       (let* ((ps (sh/exec-cmd (list perf-bin "script" "-F" "period,ip,sym,dso" "-i" pdata) ""))
-              (ptop (symbolize-alien-perf (at ps 1) btbl)))
-         (sh/write-atomic (sh/path-join work-dir (cat "perf_top_" tag ".txt")) ptop 420)
-         (print (cat "--- perf record top functions (" tag ", BTBL-symbolized) ---"))
-         (print ptop)
-         t))
-      (t
-       (let ((pr (sh/exec-cmd (list perf-bin "report" "--stdio" "--no-children" "--percent-limit" "0.5" "-i" pdata) "")))
-         (print (cat "--- perf report --stdio --no-children (" tag ") ---"))
-         (print-head-loop (s/split-lines (at pr 1)) 45))))))
-
-;; Run all enabled profiling passes (perf stat + /proc, strace -f -c, perf record) for one workload and target.
-(def- profile-one ((mode str) (target str) (work-dir str) (clients i64) (reqs i64)
-                   (perf-bin (? str)) (strace-bin (? str)) (scale i64)
-                   (skip-strace bool) (skip-rec bool) (btbl (vec (pair i64 str)))) -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((total-reqs (fx* clients reqs))
-         (tag (cat mode "_" target))
-         (pstat-out (sh/path-join work-dir (cat "perf_stat_" tag ".txt")))
-         (perf-arg (if (null perf-bin) "" perf-bin)))
-    (print "")
-    (print "========================================================================")
-    (print (cat "Workload: " mode " | Target: " target " | Clients: "
-                (str clients) " x " (str reqs) " = " (str total-reqs) " reqs"))
-    (print "========================================================================")
-    (let ((rc1 (echo-exec (sh/exec-cmd (list "/bin/sh" "-c" (pass-runner-sh) "--"
-                                             "stat" target mode work-dir (str clients) (str reqs) pstat-out perf-arg)
-                                       ""))))
-      (if (not (fx= rc1 0))
-        rc1
-        (progn
-          (if (and (not (null perf-bin)) (sh/file-p pstat-out))
-            (progn
-              (print (cat "--- perf stat (" tag ", total_reqs=" (str total-reqs) ") ---"))
-              (print (s/trim-right (sh/read-file-or pstat-out ""))))
-            nil)
-          (if (and (not (null strace-bin)) (not skip-strace))
-            (let* ((s-reqs (if (fx> reqs 100) 100 reqs))
-                   (s-out (sh/path-join work-dir (cat "strace_" tag ".txt")))
-                   (rc2 (echo-exec (sh/exec-cmd (list "/bin/sh" "-c" (pass-runner-sh) "--"
-                                                      "strace" target mode work-dir (str clients) (str s-reqs) s-out strace-bin)
-                                                ""))))
-              (if (and (fx= rc2 0) (sh/file-p s-out))
-                (progn
-                  (print (cat "--- strace -f -c (" tag ", measured_reqs=" (str (fx* clients s-reqs)) ") ---"))
-                  (print (s/trim-right (sh/read-file-or s-out ""))))
-                nil))
-            nil)
-          (if (and (not (null perf-bin)) (not skip-rec))
-            (run-perf-record-pass mode target work-dir clients reqs scale perf-bin btbl)
-            nil)
-          0)))))
-
-;; Iterate targets for one workload specification and return the first non-zero exit code, if any.
-(def- run-targets-loop ((targets (list str)) (spec (tuple str i64 i64)) (work-dir str)
-                        (have-c bool) (perf-bin (? str)) (strace-bin (? str)) (scale i64)
-                        (skip-strace bool) (skip-rec bool) (btbl (vec (pair i64 str)))) -> i64 (!io !fs-ro !fs !exec !try)
-  (if (null targets)
-    0
-    (let ((tgt (car targets)))
-      (if (and (equal tgt "c") (not have-c))
-        (run-targets-loop (cdr targets) spec work-dir have-c perf-bin strace-bin scale skip-strace skip-rec btbl)
-        (let ((rc (profile-one (at spec 0) tgt work-dir (at spec 1) (at spec 2)
-                               perf-bin strace-bin scale skip-strace skip-rec btbl)))
-          (if (not (fx= rc 0))
-            rc
-            (run-targets-loop (cdr targets) spec work-dir have-c perf-bin strace-bin scale skip-strace skip-rec btbl)))))))
-
-;; Iterate requested workloads and return 0 on success or non-zero on invalid workload or pass failure.
-(def- run-workloads-loop ((wls (list str)) (targets (list str)) (work-dir str)
-                          (have-c bool) (perf-bin (? str)) (strace-bin (? str)) (scale i64)
-                          (skip-strace bool) (skip-rec bool) (btbl (vec (pair i64 str)))) -> i64 (!io !fs-ro !fs !exec !try)
-  (if (null wls)
-    0
-    (let ((spec (workload-spec (car wls))))
-      (if (null spec)
-        (progn (print-err (cat "Unknown workload: " (car wls) " (expected w1, w3, w4, w8)")) 2)
-        (let ((rc (run-targets-loop targets spec work-dir have-c perf-bin strace-bin scale skip-strace skip-rec btbl)))
-          (if (not (fx= rc 0))
-            rc
-            (run-workloads-loop (cdr wls) targets work-dir have-c perf-bin strace-bin scale skip-strace skip-rec btbl)))))))
-
-;; Entrypoint: preflight external tools, build binaries, run requested workloads, and clean temp work dir.
-(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
-  (let* ((args (cdr (sys-argv)))
-         (wls (if (null args) (list "w1" "w3" "w4" "w8") args))
-         (work-env (sh/getenv-or "WORK_DIR" ""))
-         (keep-work (fx> (len work-env) 0))
-         (targets (s/split-ws (sh/getenv-or "TARGETS" "alien c")))
-         (scale0 (parse-uint-or (sh/getenv-or "PROFILE_SCALE" "3") 3))
-         (scale (if (fx> scale0 0) scale0 3))
-         (skip-strace (equal (sh/getenv-or "SKIP_STRACE" "0") "1"))
-         (skip-rec (equal (sh/getenv-or "SKIP_PERF_REC" "0") "1")))
-    (if (not (sh/exec-p "build/alien"))
-      (progn (print-err "error: build/alien not found; build the toolchain first") 1)
-      (let ((go-bin (sh/which "go")))
-        (if (null go-bin)
-          (progn (print "[SKIP] loadgen: go not found") 0)
-          (let* ((gcc-bin (sh/which "gcc"))
-                 (perf-raw (sh/which "perf"))
-                 (perf-ok (probe-perf-p perf-raw))
-                 (perf-bin (if perf-ok perf-raw nil))
-                 (strace-bin (sh/which "strace")))
-            (if (null gcc-bin) (print "[SKIP] C-gcc-O3: gcc not found") nil)
-            (cond
-              ((null perf-raw) (print "[SKIP] perf: perf not found"))
-              ((not perf-ok)
-               (print "[SKIP] perf: hardware counters blocked by kernel perf_event_paranoid"))
-              (t nil))
-            (if (null strace-bin) (print "[SKIP] strace: strace not found") nil)
-            (let* ((work-dir (if keep-work
-                               (progn (sh/mkdir-p work-env) work-env)
-                               (sh/mktemp-dir "alien-web-profile.")))
-                   (rc (if (not (fx= (build-artifacts work-dir go-bin gcc-bin) 0))
-                         1
-                         (let ((btbl (if (null perf-bin) #() (load-btbl-syms work-dir))))
-                           (run-workloads-loop wls targets work-dir (not (null gcc-bin))
-                                               perf-bin strace-bin scale skip-strace skip-rec btbl)))))
-              (if keep-work
-                (progn (print "") (print (cat "Done. Raw artifacts in: " work-dir)))
-                (sh/rm-rf work-dir))
-              rc)))))))
+      ((not (null internal)) internal)
+      ((or (member "--help" args) (member "-h" args)) (print (usage)) 0)
+      (t (match (rio/try-result (lambda () -> i64 (run-profile (if (null args) (list "w1" "w3" "w4" "w8") args))))
+           ((res/Ok rc) rc)
+           ((res/Err e) (print-err e) (if (core/starts-with e "usage: ") 2 1)))))))

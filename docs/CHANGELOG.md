@@ -133,6 +133,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Cut the instructions of opening an [AlienDB Mobile](db-mobile.md) database by 5x, measured on the 100k-row lazy v2
   open call (shell creation excluded, matched repository benchmark). Every checksum and ordering check stays in place.
 
+- Moved the server control of the [AlienWeb profiler](../bench/web/profile_web.aln) from an embedded shell script to
+  Alien. It stops servers with all their children, also when the profiler is killed, reports failed passes and tools, and
+  never writes through links in `WORK_DIR`. The [benchmark guide](../bench/web/README.md) states which processes it finds.
+
 - Added [PostgreSQL v3.0 checked framing](../lib/pgwire_checked.aln) and 16 canonical encoders.
   The clean-room extraction and mutation methodology was inspired by [Rattle](https://github.com/anthropics/rattle).
 - Added [checked MQTT 3.1.1 and 5.0 framing](../lib/mqtt_checked.aln) and canonical packet encoders.

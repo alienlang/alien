@@ -1,0 +1,60 @@
+;;; tests/web/profile_web_proc_checks.aln -- Checks of bench/web/profile_web_proc.aln and of the strace summary on real files,
+;;; run by profile_web_test.aln, which prepares the directory CHECK_DIR:
+;;;   - victim: a file that must keep its text; open/link and locked/link are links to it, and locked/pipe is a FIFO
+;;;   - locked has mode 555, so nothing in it can be removed, and shut has mode 600, so nothing in it can be examined
+;;;   - with_errors and without_errors: output of a real strace -c; missing where strace cannot trace
+;;; ROOT=1 leaves out the checks of locked and shut, because their modes do not stop root.
+;;; Usage: CHECK_DIR=<dir> build/alien --lib-dir lib --lib-dir bench/web --strict-types -O2 \
+;;;          --file tests/web/profile_web_proc_checks.aln --run main
+
+(import profile_web_core :as core)
+(import profile_web_proc :as proc)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; Raise with the name of the first check that fails.
+(def- ok ((what str) (cond-p bool)) -> bool
+  (or cond-p (error (cat "FAIL profile_web_proc_checks: " what))))
+
+;; Path that fresh-file! returns, or the text of its error.
+(def- fresh ((path str)) -> str (!fs !try)
+  (match (rio/try-result (lambda () -> str (proc/fresh-file! path))) ((res/Ok p) p) ((res/Err e) e)))
+
+;; File type bits of a path itself, or 0.
+(def- kind ((path str)) -> i64 !fs-ro
+  (let ((st (sys-lstat path))) (if (null st) 0 (fxand (nth 2 st) 61440))))
+
+;; A path where a file will be written: removed when that is possible, else an error and nothing changes.
+(def- check-fresh ((dir str) (root bool)) -> bool (!fs !try)
+  (let ((open (cat dir "/open/link")) (link (cat dir "/locked/link")) (pipe (cat dir "/locked/pipe")) (shut (cat dir "/shut/link")))
+    (ok "a link is removed" (and (fx= (kind open) 40960) (equal (fresh open) open) (fx= (kind open) 0)))
+    (ok "a free name" (equal (fresh open) open))
+    (ok "a directory" (equal (fresh (cat dir "/open")) (cat "ERROR: " dir "/open is a directory, but a file of this run has that name")))
+    (if (not root)
+      (progn
+        (ok "a link that cannot be removed" (equal (fresh link) (cat "ERROR: cannot replace " link)))
+        (ok "a FIFO that cannot be removed" (equal (fresh pipe) (cat "ERROR: cannot replace " pipe)))
+        (ok "both are still there" (and (fx= (kind link) 40960) (fx= (kind pipe) 4096)))
+        (ok "a free name in a locked directory" (equal (fresh (cat dir "/locked/free")) (cat dir "/locked/free")))
+        (ok "a path that cannot be examined" (core/starts-with (fresh shut) (cat "ERROR: cannot use " shut ": ")))))
+    (ok "the target of the links is not touched" (equal (proc/try-read (cat dir "/victim")) "keep\n"))))
+
+;; Words of the last line of a text.
+(def- last-count ((text str)) -> i64
+  (let ((ls (core/lines text))) (if (null ls) 0 (len (core/words (nth (fx- (len ls) 1) ls))))))
+
+;; Real summaries of strace with and without a number of errors in the total.
+(def- check-strace ((dir str)) -> bool (!fs !try)
+  (let ((with (proc/try-read (cat dir "/with_errors"))) (without (proc/try-read (cat dir "/without_errors"))))
+    (or (and (equal with "") (equal without ""))
+        (progn
+          (ok "real summary with errors" (and (fx= (last-count with) 6) (core/strace-summary-p with)))
+          (ok "real summary without errors" (and (fx= (last-count without) 5) (core/strace-summary-p without)))
+          (ok "a real summary that is cut" (not (core/strace-summary-p (sub with 0 (fx- (len with) 3)))))))))
+
+(def main () -> str (!fs !exec !try)
+  (let ((dir (or (sh/getenv "CHECK_DIR") (error "usage: set CHECK_DIR; see profile_web_test.aln"))))
+    (check-fresh dir (equal (or (sh/getenv "ROOT") "") "1"))
+    (check-strace dir)
+    "PASS profile_web_proc_checks"))

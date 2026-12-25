@@ -113,6 +113,10 @@
         (vec (vec "bench_w7_wasm_test.aln" "PASS bench_w7_wasm_test")
              (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "--lib-dir" "bench/web" "tests/web/bench_w7_wasm_test.aln")
              nil root 900)
+        ;; Profiler of bench/web with stand-in tools; prints [SKIP] for its live run when Go is missing.
+        (vec (vec "profile_web_test.aln" "PASS profile_web_test")
+             (list (sh/path-join root "build/alien-run") "--lib-dir" "lib" "tests/web/profile_web_test.aln")
+             nil root 600)
         (aln-job root "gates/w7_static_gates_test" (list "--caps" "fs-ro,exec") "main" "PASS w7_static_gates_test" nil 600)
         (aln-job-opt root "gates/w7_static_gates_test" "-O1" (list "--caps" "fs-ro,exec") "main-o1" "PASS w7_static_gates_test" nil 300)
         (aln-job root "gates/w8_verify_neg_test" (list "--caps" "io,fs,fs-ro,exec") "main" "PASS w8_verify_neg_test" nil 240)
