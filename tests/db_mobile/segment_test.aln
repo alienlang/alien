@@ -550,6 +550,30 @@
                      (fx= (sg/adms-v2-file-len 1152921504606846975) -1)
                      (fx= (err-code (sg/adms-v2-verify-footer-ext raw-ext bad-hdr)) 1)))))))
 
+;; True iff every byte of raw[i..end) is zero, checked one byte at a time (independent of sg/all-zero-p).
+(def- zeros-bytewise ((raw str) (i i64) (end i64)) -> bool
+  (or (fx>= i end) (and (fx= (at raw i) 0) (zeros-bytewise raw (fx+ i 1) end))))
+
+;; One ADMN padding case: exact slot size, padding residue mod the 2 KiB chunk, zero fill, CRC and round trip.
+(def- admn-pad-ok ((ns i64) (ng i64) (nl i64) (residue i64)) -> bool
+  (let* ((m (sg/make-manifest 42 (sg/DUR-MODE-NORMAL) (sg/DUR-CLASS-TERM) 33554432 (fp32) 5 100 150 nl
+              (mk-structs 1 ns nil) (mk-segs 0 ng nil) (mk-logs 1 nl nil)))
+         (s (ok-str (sg/admn-encode m)))
+         (used (fx+ 96 (fx+ (fx* ns 12) (fx+ (fx* ng 72) (fx* nl 64))))))
+    (and (fx= (len s) 65536)
+         (fx= (fxmod (fx- 65532 used) 2048) residue)
+         (zeros-bytewise s used 65532)
+         (fx= (bytes-u32-at s 65532) (bytes-crc32c s 0 65532))
+         (match (sg/admn-decode s) ((res/Ok d) (equal d m)) ((res/Err _) nil)))))
+
+;; Group 7: manifest padding at chunk boundaries (empty, just over and just under a chunk, smallest and largest pad).
+(def- g-admn-padding () -> bool
+  (and (chk "tail 0: padding is a whole number of chunks" (admn-pad-ok 1 26 1 0))
+       (chk "tail 4: one word past a chunk" (admn-pad-ok 2 24 3 4))
+       (chk "tail 2044: longest word-filled tail" (admn-pad-ok 2 25 2 2044))
+       (chk "smallest padding (max counts)" (admn-pad-ok 64 448 16 668))
+       (chk "largest padding (no structs, genesis only, one log)" (admn-pad-ok 0 1 1 1812))))
+
 ;; Return 0 when all groups pass, else the 1-based index of the first failing group.
 (def main () -> i64
   (cond
@@ -559,4 +583,5 @@
     ((not (g-admn-reject)) 4)
     ((not (g-adms)) 5)
     ((not (g-hardening)) 6)
+    ((not (g-admn-padding)) 7)
     (t 0)))

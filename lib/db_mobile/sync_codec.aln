@@ -127,20 +127,9 @@
   (def- (read-lerr a) ((c i64)) -> (pair (list a) i64)
     (if (fx< c 0) (read-lerr c) (cons nil (fx- 0 c))))
 
-  ;; Inline 8-byte SWAR ASCII check (zero runtime call overhead for short text cells; falls back to strict UTF-8).
-  (def- ascii-fast-p ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (if (u64= (u64-and (bytes-u64-at s i) (u64-shl 72340172838076673 7)) 0)
-         (ascii-fast-p s (fx+ i 8) n)
-         nil))
-      ((fx>= i n) t)
-      ((fx< (byte s i) 128) (ascii-fast-p s (fx+ i 1) n))
-      (t nil)))
-
-  ;; Fast UTF-8 validation: inline 8-byte SWAR ASCII fast path with full RFC 3629 fallback.
+  ;; Strict UTF-8 validation for sync text cells (the shared validator fast-paths ASCII runs).
   (def- utf8-ok-p ((s str)) -> bool
-    (or (ascii-fast-p s 0 (len s)) (sl/dbm-utf8-valid-p s)))
+    (sl/dbm-utf8-valid-p s))
 
   ;; Charge `fp` units and advance encode offset by `bytes` in one WireBud allocation (off < 0 on error).
   (def- bud-enc-fp ((b WireBud) (fp i64) (bytes i64)) -> WireBud

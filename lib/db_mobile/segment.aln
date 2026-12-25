@@ -477,6 +477,12 @@
              ((s3 !strbuf) (push-zeros! (strbuf-push-str! (push-u16! s2 nlen) nm) (fx- 30 nlen))))
         (push-logs! s3 (cdr xs)))))
 
+  ;; Append n >= 0 zero bytes: bulk-copy a non-empty zero chunk, then word-fill the sub-chunk tail.
+  (def- push-zero-run! ((sb !strbuf) (chunk str) (n i64)) -> !strbuf
+    (if (fx>= n (len chunk))
+      (push-zero-run! (strbuf-push-str! sb chunk) chunk (fx- n (len chunk)))
+      (push-zeros! sb n)))
+
   ;; Encode a validated Manifest into an exact 64 KiB ADMN v1 slot with zero-padding and trailing CRC32C.
   (def admn-encode ((m Manifest)) -> (res/Result str SegErr)
     (let ((verr (validate-manifest m)))
@@ -502,10 +508,11 @@
                                                                  (manifest-durable-frontier m))
                                                (manifest-active-log-seq m)))
                ((s4 !strbuf) (push-u16! (push-u16! (push-u16! (push-u16! s3 ns) ng) nl) 0))
-               ((s5 !strbuf) (push-zeros! (push-logs! (push-segs! (push-structs! s4 (manifest-structs m))
-                                                                  (manifest-segs m))
-                                                      (manifest-logs m))
-                                          pad))
+               ((s5 !strbuf) (push-zero-run! (push-logs! (push-segs! (push-structs! s4 (manifest-structs m))
+                                                                     (manifest-segs m))
+                                                         (manifest-logs m))
+                                             (strbuf-to-str (push-zeros! (strbuf-new 2048) 2048))
+                                             pad))
                (crc (let ((unsealed (strbuf-to-str s5))) (bytes-crc32c unsealed 0 (fx- (ADMN-SLOT-BYTES) 4)))))
           (res/Ok (strbuf-to-str (strbuf-push-u32! s5 crc)))))))
 

@@ -629,6 +629,40 @@
                       ((res/Err _) t) ((res/Ok _) nil))))
     (and ok-eager ok-lazy rej-trail rej-badnt)))
 
+;; Rows pk = 1..18 of table 2 whose tag is k-1 ASCII bytes, then (on even k) a two-byte UTF-8 character.
+(def- text-rows ((k i64) (pre str) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
+  (if (fx> k 18)
+    (reverse acc)
+    (let ((tag (if (fx= (fxand k 1) 0) (cat pre (bytes-byte 195) (bytes-byte 169)) pre)))
+      (text-rows (fx+ k 1) (cat pre "a") (cons (mk-row2 k tag) acc)))))
+
+;; Every listed row reads back unchanged through a point lookup.
+(def- text-rows-get ((vw rsv/RowSegView) (rs (list dbt/DbRow))) -> bool
+  (or (null rs)
+      (and (match (rsv/row-seg-get vw 2 (dbt/dbrow-pk (car rs))) ((res/Ok r) (equal r (car rs))) (_ nil))
+           (text-rows-get vw (cdr rs)))))
+
+;; Every listed row is present unchanged in the materialized pk map.
+(def- text-rows-in ((m (map i64 dbt/DbRow)) (rs (list dbt/DbRow))) -> bool
+  (or (null rs) (and (equal (get m (dbt/dbrow-pk (car rs))) (car rs)) (text-rows-in m (cdr rs)))))
+
+;; Group 9: empty, word-boundary ASCII and multibyte text survive the v2 row validator; invalid UTF-8 fails.
+(def- g-v2-text-boundaries () -> bool
+  (let* ((adsc (ok-str (cd/adsc-encode 1 (list (mk-tbl2)))))
+         (rs (text-rows 1 "" nil))
+         (v2 (ok-str (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 rs)))))
+         (bad (list (mk-row2 1 (cat "abcdefgh" (bytes-byte 255))))))
+    (and (fx> (len v2) 0)
+         (res/err-p (rsv/row-seg-encode-v2 adsc (list (cd/make-adrstablerows 2 bad))))
+         (match (rsv/row-seg-open-view v2)
+           ((res/Err _) nil)
+           ((res/Ok vw)
+            (and (text-rows-get vw rs)
+                 (match (rsv/row-seg-range vw 2 1 18 18) ((res/Ok got) (equal got rs)) (_ nil))
+                 (match (rsv/row-seg-materialize-table vw 2)
+                   ((res/Ok got) (and (fx= (map-len got) 18) (text-rows-in got rs)))
+                   (_ nil))))))))
+
 ;; Return 0 when all Wave 6 & M5 RowSegView test groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -640,4 +674,5 @@
     ((not (g-m5-fused-ckpt-and-wal-parity)) 6)
     ((not (g-multi-chunk-ckpt-stack)) 7)
     ((not (g-zero-table-adrs-v2)) 8)
+    ((not (g-v2-text-boundaries)) 9)
     (t 0)))

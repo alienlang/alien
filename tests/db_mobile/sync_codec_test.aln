@@ -690,6 +690,32 @@
               (fx= (err-code (sc/admc-encode-resp (sy/make-syncresp hdr (sy/RespOk)
                      (list (sy/AnsRowsFor 1 (list (sy/SyncGotRow bad-ver-row)) nil))))) 6)))))
 
+;; Decode code of a one-cell ReqPush whose DbText payload is the raw bytes s (0 means accepted).
+(def- text-cell-code ((s str)) -> i64
+  (let* (((sb !strbuf) (strbuf-new (fx+ 8 (len s))))
+         ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-byte! sb 4) (len s)) s)))
+    (err-code (sc/admc-decode-req (craft-cell-push-1col 0 1 (strbuf-to-str sb1))))))
+
+;; Each tail appended after ASCII prefixes of every length 0..17 yields the expected decode code.
+(def- text-tail-codes ((pre str) (tail str) (want i64)) -> bool
+  (or (fx> (len pre) 17)
+      (and (fx= (text-cell-code (cat pre tail)) want)
+           (fx= (text-cell-code (cat pre (cat tail "ascii-suffix-after"))) want)
+           (text-tail-codes (cat pre "a") tail want))))
+
+;; Group 7: sync text cells accept empty, ASCII and multibyte text and reject malformed UTF-8 at any offset.
+(def- g-utf8-cells () -> bool
+  (and (chk "empty and ascii" (and (fx= (text-cell-code "") 0) (text-tail-codes "" "z" 0)))
+       (chk "two and four byte sequences"
+            (and (text-tail-codes "" (cat (bytes-byte 195) (bytes-byte 169)) 0)
+                 (text-tail-codes "" (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) 0)))
+       (chk "lone continuation and 0xFF"
+            (and (text-tail-codes "" (bytes-byte 128) 6) (text-tail-codes "" (bytes-byte 255) 6)))
+       (chk "overlong and surrogate"
+            (and (text-tail-codes "" (cat (bytes-byte 192) (bytes-byte 128)) 6)
+                 (text-tail-codes "" (cat (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) 6)))
+       (chk "truncated lead byte at end" (fx= (text-cell-code (cat "abcdefg" (bytes-byte 195))) 6))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (cond
@@ -699,4 +725,5 @@
     ((not (g-hostile-decode-a)) 4)
     ((not (g-hostile-decode-b)) 5)
     ((not (g-encode-preflight-parity)) 6)
+    ((not (g-utf8-cells)) 7)
     (t 0)))

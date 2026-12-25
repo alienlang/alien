@@ -365,6 +365,27 @@
                        (not (cd/delta-has sp chs 99))
                        (equal (cd/materialize-delta-map sp chs) rm))))))))
 
+;; 24-byte string of 0x7F (highest ASCII) with the byte at p replaced by hi (p = 24 leaves it all ASCII).
+(def- span-probe ((p i64) (hi i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= k 24)
+    (strbuf-to-str sb)
+    (span-probe p hi (fx+ k 1) (strbuf-push-byte! sb (if (fx= k p) hi 127)))))
+
+;; Every span [i,end) of s is ASCII exactly when the high byte at p lies outside it.
+(def- span-sweep ((s str) (p i64) (i i64) (end i64)) -> bool
+  (cond
+    ((fx> i 24) t)
+    ((fx> end 24) (span-sweep s p (fx+ i 1) (fx+ i 1)))
+    (t (and (equal (sc/dbm-ascii-span-p s i end) (or (fx< p i) (fx>= p end)))
+            (span-sweep s p i (fx+ end 1))))))
+
+;; All high-byte positions, covering empty, short, word-boundary, bounded-finder and interior spans.
+(def- ascii-spans-ok ((p i64)) -> bool
+  (or (fx> p 24)
+      (and (span-sweep (span-probe p 128 0 (strbuf-new 24)) p 0 0)
+           (span-sweep (span-probe p 255 0 (strbuf-new 24)) p 0 0)
+           (ascii-spans-ok (fx+ p 1)))))
+
 ;; Group 5: 61-bit fixnum wraparound and negative/OOB offset guards on codec and scalar range validators.
 (def- g-bounds-wrap-guards () -> bool
   (let ((fxmax 1152921504606846975))
@@ -378,6 +399,8 @@
          (not (sc/dbm-utf8-range-p "abcd" 0 100))
          (not (sc/dbm-utf8-range-p "abcd" 3 1))
          (sc/dbm-utf8-range-p "abcd" 0 4)
+         (ascii-spans-ok 0)
+         (sc/dbm-ascii-span-p "" 0 0)
          (bind (_ ok1) (cd/read-i61 "abc" 0) (not ok1))
          (bind (_ ok2) (cd/read-i61 "12345678" -1) (not ok2))
          (bind (_ ok3) (cd/read-i61 "12345678" 1) (not ok3))
