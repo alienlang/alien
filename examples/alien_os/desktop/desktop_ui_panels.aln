@@ -1,0 +1,197 @@
+;;; examples/alien_os/desktop/desktop_ui_panels.aln -- Pure view models of the smaller AlienOS Desktop
+;;; panels: Attack Lab, AlienBrowser V16 Lab, AlienStore catalog and consent, TCB paste modal,
+;;; AlienTerm, Wireless Control, TCB Audio Monitor and AlienFS recovery controls.
+
+(module desktop_ui_panels
+  (export attack-view attack-meta attack-summary v16-view v16-render-text store-view store-consent-view paste-view term-view
+          wireless-view wireless-lab-view audio-view recovery-view)
+
+  (import desktop_ui_vnode :as v)
+
+  ;; Lab panel header with title and close button.
+  (def- lab-header ((title str) (aria str)) -> (vec any)
+    (vec "div" (map "cls" "lab-panel-header")
+      (vec "strong" (map "cls" "lab-panel-title" "text" title))
+      (vec "button" (map "type" "button" "cls" "lab-close-btn" "aria-label" aria "text" "Close" "act" (vec "close")))))
+
+  ;; The five Attack Lab scenarios as (id label target summary) rows.
+  (def attack-meta () -> (vec any)
+    (vec
+      (map "id" "spoof-tcb-strip" "label" "1. Spoof TCB Strip Paint" "target" "dom=6 -> Layer 0/2 [0,1280)x[0,40)"
+           "summary" "Untrusted AlienPic attempts privileged TCB strip surface creation and forged TCB frame commit.")
+      (map "id" "rogue-camera-snap" "label" "2. Rogue Camera Snap (No Consent)" "target" "dom=6 -> ui_media_place / ui_media_recv"
+           "summary" "Untrusted AlienPic attempts camera capture without a user-granted CameraCap or shutter token.")
+      (map "id" "cross-domain-exfil" "label" "3. Cross-Domain File Exfil (dom=6 -> dom=4)" "target" "dom=6 -> ui_object_tile / ui_tile_export"
+           "summary" "Untrusted AlienPic attempts reading a private AlienFiles photo object without a PHOTO-PICK grant.")
+      (map "id" "receipt-replay" "label" "4. Revoked-Grant / Receipt Replay (P8)" "target" "dom=6 -> ONESHOT burn + gesture replay"
+           "summary" "Consumes a real single-use ONESHOT receipt and gesture token, then replays both burned handles.")
+      (map "id" "hostile-nav" "label" "5. Hostile javascript: / file: Navigation" "target" "dom=5 -> TabPolicy + net_flow_export"
+           "summary" "Attempts hostile javascript:, data:, and file: navigation plus covert net_flow_export from AlienBrowser.")))
+
+  ;; Count results in xs[i..n) whose field k is true.
+  (def- count-true ((xs (vec any)) (k str) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc (count-true xs k (fx+ i 1) n (if (v/gb (at xs i) k) (fx+ acc 1) acc))))
+
+  ;; Aggregate a full Attack Lab run into its verdict and banner text.
+  (def attack-summary ((rs (vec any))) -> (map str any)
+    (let* ((n 5) (b (count-true rs "blocked" 0 (len rs) 0)) (strip (fx= (count-true rs "strip_ok" 0 (len rs) 0) (len rs))) (all (and (fx= b n) strip)))
+      (map "total" n "blockedCount" b "allBlocked" (v/jnot-p all) "stripOk" (v/jnot-p strip)
+           "summary" (cat (str b) "/" (str n)
+                          (if all " Blocked by Proven Kernel | TCB Strip Intact"
+                            (cat " Blocked | " (if strip "TCB Strip Intact" "Unlock desktop to run")))))))
+
+  ;; One scenario card; r is its last result or an empty map.
+  (def- attack-card ((m (map str any)) (r (map str any))) -> (vec any)
+    (let* ((run (has r "code")) (ok (v/gb r "blocked")))
+      (vec "div" (map "cls" "lab-scenario-card")
+        (vec "div" (map "cls" "lab-scenario-top")
+          (vec "button" (map "type" "button" "id" (cat "btn-attack-" (get m "id")) "cls" "lab-btn lab-btn-attack" "text" (get m "label") "act" (vec "run" (get m "id"))))
+          (vec "span" (map "cls" (cond ((not run) "lab-badge lab-badge-idle") (ok "lab-badge lab-badge-pass") (t "lab-badge lab-badge-warn"))
+                           "text" (if run (cat (if ok "BLOCKED (" "STATUS (") (v/gs r "code" "") ")") "IDLE"))))
+        (v/txt "lab-scenario-detail"
+          (if run (cat (v/gs r "detail" "") " | TCB Strip: " (if (v/gb r "strip_ok") "INTACT" "UNVERIFIED"))
+            (cat (get m "target") ": " (get m "summary")))))))
+
+  ;; Attack Lab panel.
+  (def attack-view ((s (map str any))) -> (vec any)
+    (let* ((rs (v/gm s "results")) (sum (v/gs s "sum" "")) (st (v/gs s "sumState" "")))
+      (vec
+        (lab-header "SecInspector Attack Lab (dom=11)" "Close Attack Lab")
+        (vec "p" (map "cls" "lab-panel-desc" "text" "Run live adversarial attacks against an isolated disposable Wasm32 kernel instance. Live session state is never mutated."))
+        (vec "div" (map "id" "attack-lab-summary" "aria-live" "polite"
+                        "cls" (cond ((equal st "") "lab-summary-banner") ((equal st "ok") "lab-summary-banner lab-summary-pass") (t "lab-summary-banner lab-summary-warn"))
+                        "text" (if (equal sum "") "Ready: click any attack below or Run All 5 Attacks." sum)))
+        (vec "button" (map "id" "btn-attack-run-all" "type" "button" "cls" "lab-btn lab-btn-primary" "text" "Run All 5 Attacks" "act" (vec "all")))
+        (v/elv "div" (map "cls" "lab-scenario-list") (v/rows-map (lambda (m) (attack-card m (v/gm rs (get m "id")))) (attack-meta))))))
+
+  ;; Status and metadata lines after a V16 render.
+  (def v16-render-text ((r (map str any))) -> (vec any)
+    (let ((a (v/gm r "audit")) (p (v/gm r "patch")))
+      (vec (cat "Rendered " (v/gs r "url" "") " (" (str (v/gi r "w" 0)) "x" (str (v/gi r "h" 0)) " RGBA) | SHA-256:" (v/clip (v/gs r "cid" "") 12))
+           (cat "Audit ok=" (if (v/gb a "ok") "true" "false") " | Risk Tier " (str (v/gi a "risk_tier" 0)) " | .amlb v2: " (str (v/gi a "amlb_v2_bytes" 0))
+                " B | AMLP1: " (str (v/gi p "amlp1_bytes" 0)) " B | A11y nodes: " (str (v/gi p "a11y_nodes" 0))))))
+
+  ;; AlienBrowser V16 Lab panel in its cold state.
+  (def v16-view ((presets (vec any))) -> (vec any)
+    (vec
+      (lab-header "AlienBrowser V16 Engine (alien://os/html5-lab)" "Close AlienBrowser V16 Lab")
+      (vec "div" (map "id" "v16-engine-status" "cls" "lab-summary-banner" "aria-live" "polite" "ref" "status"
+                      "text" "Cold state: 0 B fetched (alien_browser_v16.wasm is strictly opt-in)."))
+      (vec "button" (map "id" "btn-v16-load" "type" "button" "cls" "lab-btn lab-btn-primary" "ref" "load"
+                         "text" "Load AlienBrowser V16 Wasm Engine" "act" (vec "load")))
+      (v/elv "div" (map "cls" "v16-preset-bar" "ref" "bar")
+        (v/rows-map (lambda (p) (vec "button" (map "type" "button" "id" (cat "btn-v16-preset-" (get p "id")) "cls" "lab-btn lab-btn-attack"
+                                                   "text" (get p "label") "disabled" t "act" (vec "preset" (get p "id"))))) presets))
+      (vec "canvas" (map "id" "v16-render-canvas" "cls" "v16-render-canvas" "width" 480 "height" 280 "ref" "canvas"
+                         "aria-label" "AlienBrowser V16 Sandboxed RGBA Output"))
+      (vec "div" (map "id" "v16-render-meta" "cls" "lab-scenario-detail" "ref" "meta"
+                      "text" "TabPolicy: alien:// offline only | Zero host DOM injection | Output painted to isolated <canvas>."))))
+
+  ;; Modal button pair row.
+  (def- modal ((title str) (body any) (kids (list any))) -> (vec any)
+    (vec (v/txt "v2-modal-title" title) body (v/plural-row "v2-modal-actions" kids)))
+
+  ;; Confirm and cancel buttons.
+  (def- yes ((l str) (a (vec any))) -> (vec any) (vec "button" (map "cls" "v2-btn-confirm" "text" l "act" a)))
+  (def- no ((l str) (a (vec any))) -> (vec any) (vec "button" (map "cls" "v2-btn-cancel" "text" l "act" a)))
+
+  ;; AlienStore catalog drawer for the bundled calculator package.
+  (def store-view ((c (map str any))) -> (vec any)
+    (let ((inst (fx= (v/gi c "state" 0) 2)))
+      (vec (v/txt "v2-modal-title" "AlienStore (Offline Hybrid AOSA1)")
+           (vec "div" (map "cls" "v2-store-card")
+             (v/txt "v2-store-name" (cat "AlienCalc (org.alien.calc) - " (cond ((not inst) "Available") ((v/gb c "live") "Running") (t "Installed"))))
+             (v/plural-row "v2-modal-actions"
+               (if inst (list (yes "Launch" (vec "launch")) (no "Uninstall" (vec "uninstall"))) (list (yes "Install AlienCalc" (vec "install")))))))))
+
+  ;; Install consent modal.
+  (def store-consent-view ((s (map str any))) -> (vec any)
+    (modal (cat "TCB Install Consent: " (v/gs s "name" ""))
+           (v/txt "v2-modal-body" (cat "Domain #" (str (v/gi s "dom" 0)) " | SVN " (str (v/gi s "svn" 0)) " | TC1 Wasm Worker"))
+           (list (yes "Allow Install" (vec "allow")) (no "Deny" (vec "deny")))))
+
+  ;; One-shot clipboard paste confirmation modal.
+  (def paste-view () -> (vec any)
+    (modal "TCB Clipboard Paste Confirmation" (v/txt "v2-modal-body" "Confirm one-shot paste into focused app? (Root 18 consent)")
+           (list (yes "Confirm Paste" (vec "paste")) (no "Cancel" (vec "cancel")))))
+
+  ;; AlienTerm panel shell.
+  (def term-view () -> (vec any)
+    (vec (v/txt "v2-modal-title" "AlienTerm (dom=4, --caps none)")
+         (vec "div" (map "cls" "v2-term-out" "ref" "out"))
+         (vec "div" (map "cls" "v2-term-row")
+           (vec "input" (map "type" "text" "cls" "v2-term-input" "aria-label" "AlienTerm command" "ref" "inp" "enter" (vec "run")
+                             "placeholder" "help | whoami | eval (+ 20 22)"))
+           (yes "Run" (vec "run")))))
+
+  ;; One radio card of the wireless panel.
+  (def- wl-card ((c any)) -> (vec any)
+    (vec "div" (map "cls" "wl-card") (v/txt "wl-card-name" (at c 0)) (v/txt "wl-card-sub" (at c 1))
+         (vec "div" (map "cls" "wl-card-state" "text" "READY" "ref" "state[]"))))
+
+  ;; Wireless Control panel shell; the lab host is mounted into the "lab" ref.
+  (def wireless-view () -> (vec any)
+    (vec
+      (vec "div" (map "cls" "wl-header") (vec "span" (map "cls" "wl-title" "text" "Wireless Control (v3+v4)"))
+        (vec "div" (map "cls" "wl-hdr-right") (vec "span" (map "cls" "wl-badge wl-badge-clear" "text" "RFKILL: CLEAR" "ref" "badge"))
+          (vec "button" (map "type" "button" "cls" "lab-close-btn" "text" "Close" "act" (vec "close")))))
+      (v/elv "div" (map "cls" "wl-grid")
+        (v/rows-map wl-card (vec (vec "Wi-Fi" "WPA3-SAE / FT-SAE / OWE") (vec "BLE 5.x" "4-Slot LESC + Vault Bond")
+                                 (vec "802.15.4" "6LoWPAN Mesh") (vec "WWAN" "MBIM NTB32 + Failover"))))
+      (vec "div" (map "cls" "wl-actions")
+        (vec "button" (map "type" "button" "cls" "lab-btn lab-btn-primary wl-run-all-btn" "text" "Run All 8 Scenarios (v3+v4)" "ref" "all" "act" (vec "all"))))
+      (vec "div" (map "cls" "wl-lab-host" "ref" "lab"))))
+
+  ;; Wireless scenario launcher body.
+  (def wireless-lab-view ((scens (vec any))) -> (vec any)
+    (vec
+      (vec "div" (map "text" "Wireless Lab idle (lazy-loads 0-import wireless_lab.wasm on click)" "ref" "status"))
+      (v/elv "div" nil
+        (vec-push (v/rows-map (lambda (s) (vec "button" (map "type" "button" "text" (get s "label") "act" (vec "run" (get s "id") (get s "label"))))) scens)
+                  (vec "button" (map "type" "button" "text" "Latch One-Way RFKILL" "act" (vec "latch")))))
+      (vec "pre" (map "text" "{ \"loaded\": false }" "ref" "out"))))
+
+  ;; One spectrum column for a [band index, center frequency] pair.
+  (def- band-col ((b any)) -> (vec any)
+    (vec "div" (map "data-band" (str (at b 0)) "data-hz" (str (at b 1)) "style" (map "flex" "1 1 0" "height" "100%" "display" "flex" "flexDirection" "column" "justifyContent" "flex-end"
+                                                    "alignItems" "center" "minWidth" "0"))
+         (vec "div" (map "data-role" "band-bar" "ref" "bar[]" "style" (map "width" "100%" "height" "2%" "background" "#3fb950" "borderRadius" "2px 2px 0 0")))))
+
+  ;; Readout span addressed by role.
+  (def- readout ((role str) (s str)) -> (vec any) (vec "span" (map "data-role" role "text" s "ref" role)))
+
+  ;; TCB Audio Monitor section; live values are patched in place by ref.
+  (def audio-view ((freqs (vec any))) -> (vec any)
+    (vec
+      (vec "section" (map "data-role" "tcb-audio-monitor" "ref" "root"
+                          "style" (map "display" "flex" "flexDirection" "column" "gap" "8px" "padding" "10px" "borderRadius" "8px" "background" "#0d1117"
+                                       "color" "#e6edf3" "border" "1px solid #30363d" "fontFamily" "ui-monospace, SFMono-Regular, Menlo, monospace"
+                                       "fontSize" "12px" "maxWidth" "100%" "boxSizing" "border-box"))
+        (vec "div" (map "style" (map "display" "flex" "flexWrap" "wrap" "alignItems" "center" "justifyContent" "space-between" "gap" "6px"))
+          (vec "span" (map "data-role" "monitor-title" "text" "TCB Audio Monitor" "style" (map "fontWeight" "700")))
+          (vec "span" (map "data-role" "slot-badge" "ref" "slot-badge" "style" (map "padding" "2px 6px" "borderRadius" "4px" "background" "#21262d" "fontSize" "11px")))
+          (vec "button" (map "type" "button" "data-role" "mode-toggle" "ref" "mode-toggle" "click" (vec "mode")
+                             "style" (map "padding" "4px 10px" "minHeight" "28px" "borderRadius" "4px" "border" "1px solid #388bfd" "background" "#161b22"
+                                          "color" "#58a6ff" "cursor" "pointer" "fontSize" "11px"))))
+        (vec "div" (map "data-role" "dsp-banner" "ref" "dsp-banner"
+                        "style" (map "display" "none" "padding" "4px 8px" "borderRadius" "4px" "background" "#3d1f00" "color" "#f0883e" "fontSize" "11px")))
+        (v/elv "div" (map "data-role" "spectrum" "style" (map "display" "flex" "alignItems" "flex-end" "gap" "3px" "height" "72px" "padding" "6px 4px"
+                                                            "background" "#161b22" "borderRadius" "6px" "width" "100%" "boxSizing" "border-box"))
+          (v/rows-map band-col freqs))
+        (vec "div" (map "data-role" "metrics-row" "style" (map "display" "flex" "flexWrap" "wrap" "justifyContent" "space-between" "gap" "8px" "fontSize" "11px"))
+          (readout "rms-readout" "RMS: -60.0 dB") (readout "peak-readout" "Peak: -60.0 dB") (readout "vad-readout" "VAD: SILENT (0%)")
+          (readout "dsp-status" "DSP: idle")))))
+
+  ;; One recovery button; shown only for its own recovery reason.
+  (def- rec-btn ((id str) (label str) (show bool)) -> (vec any)
+    (vec "button" (map "type" "button" "cls" "ctrl-btn ctrl-btn-warn" "text" label "data" (map "alienConfirm" id) "ref" id "raw" (vec id)
+                       "hidden" (v/jnot-p (not show)) "disabled" (v/jnot-p (not show)))))
+
+  ;; AlienFS recovery controls for the current recovery reason and export state.
+  (def recovery-view ((s (map str any))) -> (vec any)
+    (let* ((r (v/gs s "reason" "none")) (q (equal r "quarantined")) (ex (v/gb s "exported")) (pend (v/gb s "pending")))
+      (vec (rec-btn "confirm-intent" "Confirm Recovery Intent" (equal r "intent"))
+           (rec-btn "repair-degraded" "Repair Degraded Slot" (equal r "degraded_slot"))
+           (rec-btn "export-quarantine" "Export Quarantine" q)
+           (rec-btn "confirm-export-saved" "Confirm Export Saved" (and q pend (not ex)))
+           (rec-btn "discard-quarantine" "Discard Quarantine" (and q ex))))))

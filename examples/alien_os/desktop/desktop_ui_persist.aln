@@ -1,0 +1,150 @@
+;;; examples/alien_os/desktop/desktop_ui_persist.aln -- Pure framing and candidate selection of the
+;;; AlienFS browser persistence backends (OPFS A/B slots, metadata sidecars, IndexedDB records).
+;;;
+;;; Slot frame:  "AOSOPFS1" gen:u64 boot_id:u64 len:u32 payload crc32c:u32, little-endian.
+;;; Meta frame:  "AOSMETA1" meta_gen:u64 boot_id:u64 write_gen:u64 flags:u8 store_uuid[16] crc32c:u32.
+
+(module desktop_ui_persist
+  (export slot-header slot-decode image-uuid meta-encode meta-decode meta-pick slots-pick single-pick crc)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :as v)
+  (import desktop_wire_util :only (bytes-to-hex))
+
+  ;; Largest identifier shared by the kernel and JavaScript (2^52 - 1).
+  (def- MAX-ID () -> i64 4503599627370495)
+
+  ;; CRC-32C of raw.
+  (def crc ((raw str)) -> i64 (crc32c-str 0 raw 0 (len raw)))
+
+  ;; Append v as n little-endian bytes.
+  (def- push-le ((sb !strbuf) (v i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-le (strbuf-push-byte! sb (fxand v 255)) (fxshr v 8) (fx- n 1))))
+
+  ;; Little-endian u32 at offset i.
+  (def- le32 ((b str) (i i64)) -> i64
+    (fxor (byte b i) (fxor (fxshl (byte b (fx+ i 1)) 8) (fxor (fxshl (byte b (fx+ i 2)) 16) (fxshl (byte b (fx+ i 3)) 24)))))
+
+  ;; Little-endian u64 at offset i, or -1 above 2^52 - 1.
+  (def- le52 ((b str) (i i64)) -> i64
+    (let ((hi (le32 b (fx+ i 4)))) (if (fx> hi 1048575) -1 (fxor (fxshl hi 32) (le32 b i)))))
+
+  ;; True when x is a fixnum in [lo, 2^52 - 1].
+  (def- id-p ((x i64) (lo i64)) -> bool (and (fx>= x lo) (fx<= x (MAX-ID))))
+
+  ;; Header hex and CRC-32C of a slot frame whose payload is raw.
+  (def slot-header ((gen i64) (bid i64) (raw str)) -> any
+    (if (not (and (id-p gen 1) (id-p bid 0))) nil
+      (let ((h (strbuf-to-str (push-le (push-le (push-le (strbuf-push-str! (strbuf-new 28) "AOSOPFS1") gen 8) bid 8) (len raw) 4))))
+        (vec (bytes-to-hex h) (crc32c-str (crc32c-str 0 h 0 28) raw 0 (len raw))))))
+
+  ;; Decode and verify a slot frame; the payload is bytes [28, 28 + len) of the input.
+  (def slot-decode ((b str)) -> any
+    (let ((n (len b)))
+      (if (or (fx< n 32) (not (equal (sub b 0 8) "AOSOPFS1"))) nil
+        (let ((g (le52 b 8)) (bid (le52 b 16)) (k (le32 b 24)))
+          (if (or (not (fx= n (fx+ k 32))) (not (id-p g 1)) (not (id-p bid 0)) (not (fx= (crc32c-str 0 b 0 (fx+ k 28)) (le32 b (fx+ k 28))))) nil
+            (map "gen" g "bootId" bid "len" k "uuid" (image-uuid b 28 (fx+ k 28))))))))
+
+  ;; Lowercase hex of the 16-byte UUID at i, or "" when it is all zero.
+  (def- uuid-at ((b str) (i i64)) -> str
+    (let ((h (bytes-to-hex (sub b i (fx+ i 16))))) (if (equal h "00000000000000000000000000000000") "" h)))
+
+  ;; Scan 112-byte superblock records of one 4 KiB mirror and fold their UUID into seen
+  ;; (nil = none yet, "conflict" once two valid superblocks disagree).
+  (def- mirror-loop ((b str) (o i64) (lim i64) (seen any)) -> any
+    (if (or (fx> (fx+ o 100) lim) (equal seen "conflict")) seen
+      (mirror-loop b (fx+ o 112) lim
+        (if (and (fx= (le32 b o) 1112756033) (fx= (le32 b (fx+ o 96)) (crc32c-str 0 b o 96)))
+          (let ((u (uuid-at b (fx+ o 72)))) (if (or (null seen) (equal seen u)) u "conflict"))
+          seen))))
+
+  ;; Store UUID embedded in the AOSB superblocks of image b[lo..hi): "", 32 hex digits or "conflict".
+  (def image-uuid ((b str) (lo i64) (hi i64)) -> str
+    (if (fx< (fx- hi lo) 100) ""
+      (let* ((mid (fx+ lo 4096)) (e1 (if (fx< mid hi) mid hi)) (e2 (if (fx< (fx+ lo 8192) hi) (fx+ lo 8192) hi))
+             (u (mirror-loop b mid e2 (mirror-loop b lo e1 nil))))
+        (if (null u) "" u))))
+
+  ;; Value of one lowercase hex digit, or -1.
+  (def- nib ((c i64)) -> i64
+    (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48)) ((and (fx>= c 97) (fx<= c 102)) (fx- c 87)) (t -1)))
+
+  ;; Append the bytes of a 32-digit lowercase hex UUID ("" encodes as zeros).
+  (def- push-uuid ((sb !strbuf) (u str) (i i64)) -> !strbuf
+    (if (fx>= i 16) sb
+      (push-uuid (strbuf-push-byte! sb (if (equal u "") 0 (fxor (fxshl (nib (byte u (fx* i 2))) 4) (nib (byte u (fx+ (fx* i 2) 1)))))) u (fx+ i 1))))
+
+  ;; Encode a metadata sidecar as hex, or null when a counter is out of range.
+  (def meta-encode ((m (map str any))) -> any
+    (let ((mg (v/gi m "metaGen" -1)) (bid (v/gi m "bootId" -1)) (wg (v/gi m "writeGen" -1)))
+      (if (not (and (id-p mg 0) (id-p bid 0) (id-p wg 0))) nil
+        (let ((body (strbuf-to-str (push-uuid (strbuf-push-byte! (push-le (push-le (push-le (strbuf-push-str! (strbuf-new 53) "AOSMETA1") mg 8) bid 8) wg 8)
+                                     (fxor (if (v/gb m "intentActive") 1 0) (if (v/gb m "quarantined") 2 0))) (v/gs m "storeUuid" "") 0))))
+          (bytes-to-hex (strbuf-to-str (push-le (strbuf-push-str! (strbuf-new 53) body) (crc body) 4)))))))
+
+  ;; Decode and verify a 53-byte metadata sidecar.
+  (def meta-decode ((b str)) -> any
+    (if (or (not (fx= (len b) 53)) (not (equal (sub b 0 8) "AOSMETA1")) (not (fx= (le32 b 49) (crc32c-str 0 b 0 49)))) nil
+      (let ((mg (le52 b 8)) (bid (le52 b 16)) (wg (le52 b 24)) (fl (byte b 32)))
+        (if (or (not (id-p mg 1)) (not (id-p bid 0)) (not (id-p wg 0)) (fx> fl 3)) nil
+          (map "metaGen" mg "bootId" bid "writeGen" wg "intentActive" (v/jnot-p (fx= (fxand fl 1) 1)) "quarantined" (v/jnot-p (fx= (fxand fl 2) 2))
+               "storeUuid" (uuid-at b 33))))))
+
+  ;; True when two UUID strings are both present and differ.
+  (def- clash-p ((a str) (b str)) -> bool (not (or (equal a "") (equal b "") (equal a b))))
+
+  ;; Larger fixnum field k of two records.
+  (def- max-of ((a any) (b any) (k str)) -> i64 (let ((x (v/gi a k 0)) (y (v/gi b k 0))) (if (fx> x y) x y)))
+
+  ;; Pick the newest valid sidecar of [a, b] (null = missing or invalid). A tie must agree on every field.
+  (def meta-pick ((a any) (b any)) -> (map str any)
+    (let* ((both (and (mapp a) (mapp b))) (ga (v/gi a "metaGen" 0)) (gb (v/gi b "metaGen" 0))
+           (best (cond ((not (mapp a)) b) ((not (mapp b)) a) ((fx> gb ga) b) (t a)))
+           (tie (and both (fx= ga gb) (not (equal (json/stringify (put a "slot" "")) (json/stringify (put b "slot" "")))))))
+      (map "best" (if (mapp best) best nil) "maxBid" (max-of a b "bootId")
+           "conflict" (v/jnot-p (or tie (and both (clash-p (v/gs a "storeUuid" "") (v/gs b "storeUuid" ""))))))))
+
+  ;; Corrupt-storage verdict.
+  (def- corrupt ((why str)) -> (map str any) (map "status" "corrupt" "detail" why))
+
+  ;; Mount decision over decoded A/B slots cs and sidecar scan ms: verdict, slot order and merged metadata.
+  (def slots-pick ((cs (vec any)) (any-img bool) (any-meta bool) (ms (map str any))) -> (map str any)
+    (let* ((n (len cs))
+           (a (if (fx> n 0) (at cs 0) nil))
+           (b (if (fx> n 1) (at cs 1) nil))
+           (ua (v/gs a "uuid" ""))
+           (ub (v/gs b "uuid" ""))
+           (best (v/gm ms "best"))
+           (mu (v/gs best "storeUuid" ""))
+           (emb (if (equal ua "") ub ua)))
+      (cond
+        ((and (not any-img) (not any-meta)) (map "status" "absent"))
+        ((fx= n 0) (corrupt "OPFS slot files exist but none passed CRC-32C"))
+        ((or (equal ua "conflict") (equal ub "conflict")) (corrupt "OPFS slot has conflicting AOSB store_uuid"))
+        ((and any-meta (not (has best "metaGen"))) (corrupt "OPFS metadata sidecar files exist but none passed CRC-32C"))
+        ((v/gb ms "conflict") (corrupt "OPFS metadata sidecars disagree at equal generation or on storeUuid"))
+        ((and (fx= n 2) (fx= (v/gi a "gen" 0) (v/gi b "gen" 0))) (corrupt "OPFS slots carry equal generation"))
+        ((clash-p ua ub) (corrupt "conflicting embedded store_uuid across OPFS slots"))
+        ((clash-p mu emb) (corrupt "OPFS metadata storeUuid disagrees with embedded superblock"))
+        (t
+         (let ((bid (max-of a b "bootId"))
+               (mb (v/gi ms "maxBid" 0)))
+           (map "status"
+             "ok"
+             "order"
+             (cond
+               ((and (fx= n 2) (fx> (v/gi b "gen" 0) (v/gi a "gen" 0)))
+                (vec 1 0))
+               ((fx= n 2) (vec 0 1))
+               (t (vec 0)))
+             "meta"
+             (map "storeUuid" (if (equal mu "") emb mu) "writeGen" (v/gi best "writeGen" 0) "highestBootId" (if (fx> bid mb) bid mb)
+                  "intentActive" (v/jnot-p (v/gb best "intentActive")) "quarantined" (v/jnot-p (v/gb best "quarantined")))))))))
+
+  ;; Mount decision for a single-record store: reconcile the recorded UUID with the image superblock.
+  (def single-pick ((tag str) (img str) (rec str)) -> (map str any)
+    (let ((emb (image-uuid img 0 (len img))))
+      (cond ((equal emb "conflict") (corrupt (cat tag " image has conflicting AOSB store_uuid")))
+            ((clash-p rec emb) (corrupt (cat tag " storeUuid disagrees with embedded superblock")))
+            (t (map "status" "ok" "storeUuid" (if (equal rec "") emb rec)))))))

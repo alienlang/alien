@@ -1,0 +1,198 @@
+#!/usr/bin/env alien-run
+;;; tests/os/desktop/run_os_desktop_ui_model_test.aln -- Pure unit tests of the alien_desktop_ui.wasm modules.
+;;;
+;;; Golden vectors pin the on-disk AlienFS browser store format (written by earlier JavaScript releases) and the
+;;; decision tables of the presentation gate, media permits, consent, input routing and Wasm admission.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir examples/alien_os/desktop tests/os/desktop/run_os_desktop_ui_model_test.aln
+
+(import str :as s)
+(import os.ui_json_lite :as json)
+(import desktop_ui_gate :as gate)
+(import desktop_ui_host :as host)
+(import desktop_ui_media :as med)
+(import desktop_ui_persist :as per)
+(import desktop_ui_pkg :as pkg)
+(import desktop_ui_url :as url)
+(import desktop_ui_vault :as vault)
+(import desktop_ui_vault_sm :as vsm)
+(import desktop_ui_vnode :as v)
+(import desktop_ui_wasmscan :as scan)
+
+;; Report every failed check and return the number of failures.
+(def- failures ((cs (list (pair str bool))) (n i64)) -> i64 !io
+  (cond ((null cs) n) ((cdr (car cs)) (failures (cdr cs) n))
+        (t (print-err (cat "[FAIL] desktop_ui_model: " (car (car cs)))) (failures (cdr cs) (fx+ n 1)))))
+
+;; Raw bytes of a hex string.
+(def- hx ((h str)) -> str (s/hex-to-bytes h))
+
+;; String and flag fields of a reply.
+(def- code ((m any)) -> str (v/gs m "code" ""))
+(def- ok-p ((m any)) -> bool (v/gb m "ok"))
+
+;; Flip bit k of byte i.
+(def- flip ((b str) (i i64) (k i64)) -> str (cat (sub b 0 i) (bytes-byte (fxxor (byte b i) (fxshl 1 k))) (sub b (fx+ i 1) (len b))))
+
+;; True when every single-bit corruption of frame b is refused by decoder f; bit counts over all frame bits.
+(def- all-torn-p ((f any) (b str) (bit i64)) -> bool
+  (cond ((fx>= bit (fx* 8 (len b))) t)
+        ((null (funcall f (flip b (fxshr bit 3) (fxand bit 7)))) (all-torn-p f b (fx+ bit 1)))
+        (t nil)))
+
+;; Slot and sidecar frames must stay byte-identical to stores written before this module existed.
+(def- test-persist () -> (list (pair str bool))
+  (let* ((slot (hx "414f534f50465331ffffffffffff0f00070000000000000004000000010203fa4a3efbbf"))
+         (meta "414f534d4554413103000000000000000900000000000000050000000000000003000102030405060708090a0b0c0d0e0f5506055f")
+         (u "000102030405060708090a0b0c0d0e0f") (hd (per/slot-header 4503599627370495 7 (sub slot 28 32))) (d (per/slot-decode slot))
+         (m (map "metaGen" 3 "bootId" 9 "writeGen" 5 "intentActive" t "quarantined" t "storeUuid" u)) (dm (per/meta-decode (hx meta)))
+         (a (map "gen" 2 "bootId" 1 "uuid" u)) (b (map "gen" 3 "bootId" 4 "uuid" u)) (no-meta (per/meta-pick nil nil)) (mp (per/meta-pick dm nil))
+         (pick (per/slots-pick (vec a b) t t mp)))
+    (list
+      (cons "slot header" (and (equal (hx (at hd 0)) (sub slot 0 28)) (fx= (at hd 1) 3220913738)))
+      (cons "slot decode" (and (fx= (v/gi d "gen" 0) 4503599627370495) (fx= (v/gi d "bootId" 0) 7) (fx= (v/gi d "len" 0) 4)))
+      (cons "slot torn at every bit" (all-torn-p per/slot-decode slot 0))
+      (cons "slot refuses gen 0" (null (per/slot-header 0 1 "")))
+      (cons "meta encode" (equal (per/meta-encode m) meta))
+      (cons "meta decode" (and (fx= (v/gi dm "writeGen" 0) 5) (v/gb dm "quarantined") (equal (v/gs dm "storeUuid" "") u)))
+      (cons "meta torn at every bit" (all-torn-p per/meta-decode (hx meta) 0))
+      (cons "absent store" (equal (v/gs (per/slots-pick (vec) nil nil no-meta) "status" "") "absent"))
+      (cons "newest slot first" (and (equal (v/gs pick "status" "") "ok") (fx= (at (v/gv pick "order") 0) 1) (fx= (v/gi (v/gm pick "meta") "highestBootId" 0) 9)))
+      (cons "equal generations are corrupt" (equal (v/gs (per/slots-pick (vec a a) t t mp) "status" "") "corrupt"))
+      (cons "foreign uuid is corrupt" (equal (v/gs (per/slots-pick (vec a (put b "uuid" "ff")) t t mp) "status" "") "corrupt"))
+      (cons "slots without a valid sidecar are corrupt" (equal (v/gs (per/slots-pick (vec a) t t no-meta) "status" "") "corrupt"))
+      (cons "sidecar tie must agree" (v/gb (per/meta-pick dm (put dm "writeGen" 6)) "conflict")))))
+
+;; Write request for submission sub under authority ag.
+(def- draw ((ag i64) (sub i64) (strip bool)) -> (map str any)
+  (map "ag" ag "cls" "ordinary" "sub" sub "strip" (v/jnot-p strip) "inds" (vec "camera") "view" "v1" "qualified" t))
+
+;; Submit n frames: refused ones, or written ones settled one by one when settle is set.
+(def- submit-n ((s (map str any)) (n i64) (settle bool)) -> (map str any)
+  (if (fx<= n 0) s
+    (let* ((r (gate/gate-admit s (draw 2 (fx- 1000 n) settle))) (s1 (v/gm r "s")))
+      (submit-n (if settle (v/gm (gate/gate-settle s1 (v/gi r "drawId" 0) "cancelled" "" nil) "s") s1) (fx- n 1) settle))))
+
+;; Function and export section entries for functions i..k-1, exported as f<i>.
+(def- wide-loop ((i i64) (k i64) (fs !strbuf) (es !strbuf)) -> (pair str str)
+  (if (fx>= i k) (cons (strbuf-to-str fs) (strbuf-to-str es))
+    (let ((nm (cat "f" (str i))))
+      (wide-loop (fx+ i 1) k (strbuf-push-byte! fs 0) (strbuf-push-str! es (cat (leb (len nm)) nm (hx "00") (leb i)))))))
+
+;; One-byte string.
+(def- byte1 ((n i64)) -> str (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) n)))
+
+;; Unsigned LEB128.
+(def- leb ((n i64)) -> str
+  (if (fx< n 128) (byte1 n) (cat (byte1 (fx+ (fxand n 127) 128)) (leb (fxshr n 7)))))
+
+;; Wasm section id with its length prefix.
+(def- sec ((id i64) (body str)) -> str (cat (byte1 id) (leb (len body)) body))
+
+;; One in-flight draw, exactly-once settlement, takeover retirement and fail-closed admission.
+(def- test-gate () -> (list (pair str bool))
+  (let* ((s0 (map "authorityGen" 1 "permittedClass" "lock" "required" (vec) "hwm" (map) "draws" (map) "activeDrawId" 0 "nextDrawId" 1))
+         (s1 (gate/gate-install s0 2 "ordinary" (vec "camera"))) (a (gate/gate-admit s1 (draw 2 1 t))) (sa (v/gm a "s"))
+         (why (lambda ((r any)) -> str (v/gs r "reason" ""))) (st (gate/gate-settle sa 1 "report" "v1" t)) (moved (gate/gate-settle sa 1 "report" "v2" t))
+         (took (gate/gate-install sa 3 "lock" (vec))))
+    (list
+      (cons "stale authority refused" (null (gate/gate-install s1 1 "lock" (vec))))
+      (cons "unknown class refused" (null (gate/gate-install s1 3 "admin" (vec))))
+      (cons "first draw admitted" (ok-p a))
+      (cons "second draw waits" (equal (why (gate/gate-admit sa (draw 2 2 t))) "SLOT_BUSY"))
+      (cons "unverified strip refused" (equal (why (gate/gate-admit s1 (draw 2 1 nil))) "STRIP_UNVERIFIED"))
+      (cons "missing indicator refused" (equal (why (gate/gate-admit s1 (put (draw 2 1 t) "inds" (vec)))) "MISSING_INDICATOR"))
+      (cons "occluded canvas refused" (equal (why (gate/gate-admit s1 (put (draw 2 1 t) "occluded" t))) "PANEL_OCCLUDED"))
+      (cons "replayed submission refused" (equal (why (gate/gate-admit (v/gm st "s") (draw 2 1 t))) "RETIRED"))
+      (cons "report qualifies" (v/gb (v/gm st "ret") "qualified"))
+      (cons "changed view does not qualify" (not (v/gb (v/gm moved "ret") "qualified")))
+      (cons "unsafe submission id refused" (equal (why (gate/gate-admit s1 (draw 2 9007199254740992 t))) "RETIRED"))
+      (cons "refused draws stay out of the table" (fx= (len (map-keys (v/gm (submit-n s1 400 nil) "draws"))) 0))
+      (cons "settled draws bounded" (fx<= (len (map-keys (v/gm (submit-n s1 400 t) "draws"))) 9))
+      (cons "active draw survives a refusal burst" (v/gb (v/gm (gate/gate-settle (submit-n sa 400 nil) 1 "report" "v1" t) "ret") "qualified"))
+      (cons "settles once" (not (v/gb (v/gm (gate/gate-settle (v/gm st "s") 1 "report" "v1" t) "ret") "settledNow")))
+      (cons "takeover frees the slot" (fx= (v/gi took "activeDrawId" -1) 0)))))
+
+;; A live permit; every single-field defect must close the acquire gate.
+(def- permit () -> (map str any)
+  (map "unlocked" 1 "framedRo" 0 "quarantined" 0 "slotState" 0 "permitSeqlockOk" 1 "permitValid" 1 "permitBoot" 7 "liveBoot" 7 "permitSensor" 3 "reqSensor" 3
+       "permitSess" 11 "liveSess" 11 "permitSessEp" 1 "liveSessEp" 1 "permitDispEp" 2 "liveDispEp" 2 "permitRevGen" 3 "liveRevGen" 3 "permitPowerEp" 4
+       "livePowerEp" 4 "nowMs" 5 "permitExpiresMs" 10 "viewQualified" 1))
+(def- all-closed-p ((ks (list str))) -> bool
+  (cond ((null ks) t) ((med/permit-gate "acquire" (put (permit) (car ks) 99)) (equal (car ks) "permitExpiresMs"))
+        ((med/permit-gate "acquire" (del (permit) (car ks))) nil) (t (all-closed-p (cdr ks)))))
+
+;; Media permits, stop dispositions and PNG framing.
+(def- test-media () -> (list (pair str bool))
+  (let ((png (hx (med/png-synth 2 1 5))) (tup (map "powerEp" 4 "sessEp" 1)))
+    (list
+      (cons "acquire open" (med/permit-gate "acquire" (permit)))
+      (cons "acquire closes on any missing or stale field" (all-closed-p (map-keys (del (permit) "permitExpiresMs"))))
+      (cons "expiry is exclusive" (not (med/permit-gate "acquire" (put (permit) "nowMs" 10))))
+      (cons "active needs its epoch" (not (med/permit-gate "active" (put (permit) "slotState" 2))))
+      (cons "hide pauses" (equal (med/disposition "hide" (map)) "PAUSE"))
+      (cons "unknown cause is terminal" (equal (med/disposition "?" (map)) "TERMINAL"))
+      (cons "correlated power loss pauses" (equal (med/disposition "power_lost_4" (map "cycleTuple" tup "powerEp" 4 "sessEp" 1 "expiryRailOff" t)) "PAUSE"))
+      (cons "png golden" (equal (sub (med/png-synth 2 1 5) 0 32) "89504e470d0a1a0a0000000d49484452"))
+      (cons "png check" (and (ok-p (med/png-check png)) (not (ok-p (med/png-check (flip png 0 0)))) (not (ok-p (med/png-check (sub png 0 60)))))))))
+
+;; First effect method of a list, or "".
+(def- fx0 ((xs (vec any))) -> str (if (fx= (len xs) 0) "" (at (at xs 0) 0)))
+
+;; Input routing, URL policy and vault decisions.
+(def- test-policy () -> (list (pair str bool))
+  (let* ((k (map "type" "keydown" "ctrlKey" t "altKey" t "code" "KeyL" "key" "l")) (st (map)) (dn (map "kind" "PTR-DOWN" "pointerId" 1 "button" 0 "x" 5 "y" 6))
+         (e (map "id" 3 "cat" 3 "kind" 8 "delegable" t)) (dec (map "decision" 1 "tier" 2 "elapsed" 400))
+         (anc "{\"slot\":1,\"vaultGen\":4,\"anchorSha256\":\"000102030405060708090a0b0c0d0e0f000102030405060708090a0b0c0d0e0f\",\"prodKdf\":true}"))
+    (list
+      (cons "secure attention key" (equal (host/key-class k) "sak"))
+      (cons "key repeat is not attention" (equal (host/key-class (put k "repeat" t)) ""))
+      (cons "press asks the kernel" (equal (fx0 (host/pointer-fx st dn)) "_hitDown"))
+      (cons "unknown hit does nothing" (fx= (len (host/hit-fx st dn (map "ok" t "act" "none"))) 0))
+      (cons "mouse chord splits per button" (fx= (len (v/gv (host/pointer-records (map "type" "pointermove" "pointerType" "mouse" "buttons" 3 "last" 0)) "recs")) 2))
+      (cons "offline page" (ok-p (url/validate-browser-url " ALIEN://os/caps ")))
+      (cons "script url refused" (equal (code (url/validate-browser-url "javascript:alert(1)")) "ERR_POLICY"))
+      (cons "anchor admitted" (fx= (v/gi (vsm/anchor-check anc 4) "slot" -1) 1))
+      (cons "anchor rollback refused" (s/contains (v/gs (vsm/anchor-check anc 5) "error" "") "ERR_ROLLBACK"))
+      (cons "missing anchor after unlock refused" (s/contains (v/gs (vsm/anchor-check "" 1) "error" "") "ERR_ROLLBACK"))
+      (cons "consent opens" (ok-p (vsm/consent-open e 0)))
+      (cons "OS credential never delegated" (not (ok-p (vsm/consent-open (put e "cat" 1) 0))))
+      (cons "cooldown holds" (s/contains (v/gs (vsm/consent-open e 1) "error" "") "ERR_COOLDOWN"))
+      (cons "armed consent" (ok-p (vsm/consent-decide dec)))
+      (cons "early click refused" (s/contains (v/gs (vsm/consent-decide (put dec "elapsed" 399)) "error" "") "ERR_ARMING"))
+      (cons "passkey allows one use" (not (ok-p (vsm/consent-decide (put dec "onlyOnce" t)))))
+      (cons "spent lease refused" (not (vsm/lease-check (map "active" t "used" 3 "maxUses" 3)))))))
+
+;; Worker module importing env.memory with n functions (type indices funcs) and ne export entries exps.
+(def- worker-mod ((funcs str) (n i64) (exps str) (ne i64)) -> str
+  (cat (hx "0061736d01000000") (sec 1 (hx "016000017f")) (hx "02100103656e76066d656d6f727902011040") (sec 3 (cat (leb n) funcs)) (sec 7 (cat (leb ne) exps))))
+
+;; Worker module with k exported functions.
+(def- wide ((k i64)) -> str (let ((p (wide-loop 0 k (strbuf-new k) (strbuf-new (fx* k 8))))) (worker-mod (car p) k (cdr p) k)))
+
+;; Worker module with one export whose name is the bytes nm-hex.
+(def- named ((nm-hex str)) -> str (let ((nm (hx nm-hex))) (worker-mod (hx "00") 1 (cat (leb (len nm)) nm (hx "0000")) 1)))
+
+;; Wasm admission, package layout and the secret-free vault view.
+(def- test-admission () -> (list (pair str bool))
+  (let* ((head (hx "0061736d01000000")) (imp (cat head (hx "02100103656e76066d656d6f727902011040"))) (own (cat head (hx "050401010140")))
+         (view (json/stringify (vault/vault-view (map "tab" "ALL" "status" "ok" "entries" (vec (map "id" 3 "kind" 8 "label" "L" "hay" "l" "delegable" t)) "revealed" (map "3" 30))))))
+    (list
+      (cons "empty module has no memory" (equal (code (scan/worker-schema head 64 nil nil)) "ERR_RIGHTS"))
+      (cons "bounded imported memory admitted" (fx= (v/gi (scan/worker-schema imp 64 nil nil) "memMax" 0) 64))
+      (cons "second own memory refused" (equal (v/gs (scan/worker-schema (cat imp (hx "050401010140")) 64 nil nil) "detail" "") "Section 5 memory forbidden"))
+      (cons "memory above the ceiling refused" (equal (code (scan/worker-schema imp 63 nil nil)) "ERR_RIGHTS"))
+      (cons "truncated import refused" (not (ok-p (scan/worker-schema (sub imp 0 16) 64 nil nil))))
+      (cons "8000 functions admitted" (ok-p (scan/worker-schema (wide 8000) 64 nil nil)))
+      (cons "strict UTF-8 names" (and (ok-p (scan/worker-schema (named "e282ac") 64 nil nil)) (not (ok-p (scan/worker-schema (named "eda080") 64 nil nil)))
+                                      (not (ok-p (scan/worker-schema (named "c080") 64 nil nil))) (not (ok-p (scan/worker-schema (named "f4908080") 64 nil nil)))))
+      (cons "verifier needs exports" (not (ok-p (scan/verifier-schema own))))
+      (cons "short package refused" (not (ok-p (pkg/pkg-layout "short" 5))))
+      (cons "package layout" (fx= (v/gi (pkg/pkg-layout (hx "0000000000000000000a00000003000000") 64) "wasmOff" 0) 20))
+      (cons "revealed secret is a reference" (s/contains view "\"sec\":\"reveal.3\"")))))
+
+;; Run every group.
+(def xa-cli-main () -> i64 !io
+  (let* ((cs (append (test-persist) (append (test-gate) (append (test-media) (append (test-policy) (test-admission)))))) (bad (failures cs 0)))
+    (if (fx= bad 0)
+      (progn (print (cat "[PASS] run_os_desktop_ui_model_test: " (str (length cs)) " store-format, gate, permit, routing, consent and admission checks")) 0)
+      1)))

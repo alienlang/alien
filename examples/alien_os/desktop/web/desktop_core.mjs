@@ -1,23 +1,106 @@
 // examples/alien_os/desktop/web/desktop_core.mjs -- Audited T3-Wasm kernel binding, presentation core,
-// and shared zero-HTML-sink DOM / verified Wasm helpers (TCB).
-
-import { isSafeInt, detectFramedRo, qualifyView, InputNormalizer } from './desktop_wm_input.mjs';
-import { OpfsPhotoStore, DecoderPoolController } from './desktop_media_bridge.mjs';
-export { isSafeInt, detectFramedRo, qualifyView, InputNormalizer, OpfsPhotoStore, DecoderPoolController };
+// and shared zero-HTML-sink DOM / verified Wasm helpers (TCB). Imports nothing, so every module can load first.
 
 const TE = new TextEncoder(), TD = new TextDecoder();
+export const isSafeInt = (v) => typeof v === 'number' && Number.isSafeInteger(v);
+export const numOr = (v, fb = 0) => (typeof v === 'number' && Number.isFinite(v) ? v : fb), posNum = (v, fb = 1) => (numOr(v, -1) > 0 ? v : fb);
+export function detectFramedRo(win) { if (!win) return false; try { return win.self !== win.top || (win.opener !== null && win.opener !== undefined); } catch (_) { return true; } }
+export function qualifyView(v) {
+  if (!v || typeof v !== 'object') return false;
+  const dpr = posNum(v.dpr, 1), bw = v.backingW ?? v.w, bh = v.backingH ?? v.h, cw = v.cssW ?? (bw / dpr), ch = v.cssH ?? (bh / dpr);
+  return Boolean(v.visible && v.top && !v.opener && v.inViewport && v.inStage !== false && v.identityTransform && v.panelOccluded !== true && [bw, bh, cw, ch].every((x) => posNum(x, 0) > 0) &&
+    Math.round(cw * dpr) === bw && Math.round(ch * dpr) === bh);
+}
+
+// alien_desktop_ui.wasm call bridge and text-only view renderer: view models, validators and policy live in Pure Alien
+// (desktop_ui_*.aln); this part only moves JSON and builds DOM nodes.
+const FORBIDDEN_DOM = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc', '__proto__', 'constructor', 'prototype']);
+const assertDomKey = (k) => { if (FORBIDDEN_DOM.has(k) || /^on/i.test(k)) throw new TypeError(`ERR_POLICY: forbidden DOM key ${k}`); };
+let ex = null;
+
+export function bindDesktopUi(instance) { ex = instance.exports; ex.alien_lib_init?.(); }
+export async function initDesktopUi(bytes) {
+  const mod = await WebAssembly.compile(bytes);
+  if (WebAssembly.Module.imports(mod).length !== 0) throw new Error('ERR_CORRUPT: alien_desktop_ui.wasm must have zero imports');
+  bindDesktopUi(await WebAssembly.instantiate(mod, {}));
+}
+
+// Call one stateless operation. Raw input bytes (if any) are passed beside the JSON argument and scrubbed after the call.
+export function ui(op, arg = null, raw = null) {
+  if (!ex) throw new Error('ERR_STATE: alien_desktop_ui.wasm is not bound');
+  const held = [], put = (b) => { const n = b.length || 1, p = ex.alien_wasm_alloc(n) >>> 0; if (!p) throw new Error('ERR_NOMEM: alien_desktop_ui.wasm alloc failed');
+    held.push([p, n]); new Uint8Array(ex.memory.buffer, p, b.length).set(b); return p; };
+  try {
+    let js = JSON.stringify([op, arg]); if (js.includes('\\ud')) js = JSON.stringify([op, arg], (_, v) => (typeof v === 'string' ? v.toWellFormed() : v)); const q = TE.encode(js), qp = put(q), rp = raw ? put(raw) : 0;
+    for (let cap = 16384; ;) {
+      const o = ex.alien_wasm_alloc(cap) >>> 0; if (!o) throw new Error('ERR_NOMEM: alien_desktop_ui.wasm alloc failed'); held.push([o, cap]);
+      const n = Number(ex.ui_call(qp, BigInt(q.length), rp, BigInt(raw ? raw.length : 0), o, BigInt(cap)));
+      if (n >= 0) return JSON.parse(TD.decode(new Uint8Array(ex.memory.buffer, o, n)));
+      if (n >= -1 - cap || n < -67108864) throw new Error(`ERR_STATE: ui_call ${op} returned ${n}`);
+      cap = -1 - n;
+    }
+  } finally { for (const [p, n] of held) { new Uint8Array(ex.memory.buffer, p, n).fill(0); ex.alien_wasm_free(p, n); } }
+}
+
+export const hexBytes = (h) => { const o = new Uint8Array(h.length >> 1); for (let i = 0; i < o.length; i++) o[i] = parseInt(h.slice(i * 2, i * 2 + 2), 16); return o; };
+const asU8 = (b) => (b instanceof Uint8Array ? b : b instanceof ArrayBuffer ? new Uint8Array(b) : null);
+export const validateWorkerWasmSchema = (raw, o = {}) => { const b = asU8(raw), store = o.requireStoreAbi === true;
+  return b ? ui('worker_schema', { maxPages: o.maxPages ?? (store ? 64 : 4096), store, ports: !store && o.requireAllPorts !== false }, b) : { ok: false, code: 'ERR_CORRUPT', detail: 'wasm module must be Uint8Array or ArrayBuffer' }; };
+export const encodeSyntheticSnapshotPng = (w = 16, h = 12, seed = 1) => hexBytes(ui('png_synth', { w, h, seed }));
+
+// Run a safety decision whose module may have trapped; the fallback is always the closed answer.
+export const uiOr = (closed, op, arg) => { try { return ui(op, arg); } catch (_) { return closed; } };
+
+// Trimmed text for a URL check. Text over n characters is replaced by a malformed value, never judged by its prefix.
+export const boundedUrl = (raw, n) => { const s = String(raw || '').trim(); return s.length > n ? '? ?' : s; };
+
+export const clearChildren = (el) => { while (el?.firstChild) el.removeChild(el.firstChild); };
+export function domEl(doc, tag, opts = null, ...children) {
+  const n = doc.createElement(tag);
+  if (typeof opts === 'string') n.className = opts;
+  else if (opts && typeof opts === 'object') for (const [k, v] of Object.entries(opts)) {
+    if (v === undefined || v === null) continue;
+    if (k === 'cls' || k === 'className') n.className = String(v); else if (k === 'text') n.textContent = String(v);
+    else if (k === 'style' && typeof v === 'object' && n.style) Object.assign(n.style, v); else if ((k === 'dataset' || k === 'data') && typeof v === 'object' && n.dataset) Object.assign(n.dataset, v);
+    else if (k === 'attrs' && typeof v === 'object' && typeof n.setAttribute === 'function') for (const [ak, av] of Object.entries(v)) { assertDomKey(ak); n.setAttribute(ak, String(av)); }
+    else if (k === 'on' && typeof v === 'object') for (const [ev, fn] of Object.entries(v)) { if (typeof fn === 'function') n.addEventListener(ev, fn); }
+    else if ((k.startsWith('data-') || k.startsWith('aria-') || k === 'role') && typeof n.setAttribute === 'function') n.setAttribute(k, String(v));
+    else { assertDomKey(k); n[k] = v; }
+  }
+  const add = (c) => { if (c === null || c === undefined || c === false) return;
+    if (Array.isArray(c)) { c.forEach(add); return; } if (typeof c === 'string') { if (typeof doc.createTextNode === 'function') n.appendChild(doc.createTextNode(c));
+      else n.textContent = (n.textContent || '') + c; } else n.appendChild(c); };
+  add(children); return n;
+}
+
+// Build a renderer for Alien view trees. acts maps action names to handlers called as (...args, event); state backs two-way
+// bindings; sec(path) resolves secret text that never enters Wasm; trusted(event) gates every dispatched action.
+export function viewer(doc, acts, { state = {}, sec = () => '', trusted = () => true, onInput = () => {} } = {}) {
+  const at = (p) => p.split('.').reduce((o, k) => o?.[k], state), refs = {};
+  const put = (p, v) => { const ks = p.split('.'), last = ks.pop(); ks.reduce((o, k) => o[k], state)[last] = v; };
+  const fire = (a) => (ev) => (trusted(ev) ? acts[a[0]]?.(...a.slice(1), ev) : undefined);
+  const build = (node) => {
+    if (node === null || typeof node === 'string') return node;
+    const [tag, props, ...kids] = node, { act, click, raw, submit, change, enter, bind, def, live, ref, sec: sp, pre = '', post = '', ...o } = props || {}, on = {};
+    if (act) on.click = fire(act); if (click) on.click = (ev) => acts[click[0]](ev); if (raw) on.click = (ev) => acts[raw[0]](ev); if (change) on.change = fire(change);
+    if (submit) on.submit = (ev) => { ev.preventDefault(); return fire(submit)(ev); }; if (enter) on.keydown = (ev) => { if (ev.key === 'Enter') fire(enter)(ev); };
+    if (bind) on[tag === 'select' ? 'change' : 'input'] = (ev) => { put(bind, ev.target.value); onInput(bind, Boolean(live)); };
+    const el = domEl(doc, tag, { ...o, on, ...(sp ? { text: `${pre}${sec(sp)}${post}` } : {}) }, ...kids.map(build)); if (bind) { el.value = at(bind) || def || ''; refs[bind] = el; }
+    if (ref) { if (ref.endsWith('[]')) (refs[ref.slice(0, -2)] ||= []).push(el); else refs[ref] = el; } return el;
+  };
+  return { refs, show: (root, view) => { for (const k of Object.keys(refs)) delete refs[k]; root.replaceChildren(...view.map(build).filter(Boolean)); return refs; },
+    blank: (root, text) => { for (const k of Object.keys(refs)) delete refs[k]; root.replaceChildren(domEl(doc, 'p', { role: 'alert', text })); } };
+}
+
 export const HEX64_RE = /^[0-9a-f]{64}$/, ERR_STATE = Object.freeze({ ok: false, code: 'ERR_STATE' });
 export const isHex64 = (s) => typeof s === 'string' && HEX64_RE.test(s);
 const gd = (p, k) => Object.getOwnPropertyDescriptor(p, k)?.get ?? null, taP = Object.getPrototypeOf(Uint8Array.prototype), u8Set = Uint8Array.prototype.set;
 const [taB, taO, taL] = [gd(taP, 'buffer'), gd(taP, 'byteOffset'), gd(taP, 'byteLength')], [dvB, dvO, dvL] = [gd(DataView.prototype, 'buffer'), gd(DataView.prototype, 'byteOffset'), gd(DataView.prototype, 'byteLength')];
 const [abL, abD] = [gd(ArrayBuffer.prototype, 'byteLength'), gd(ArrayBuffer.prototype, 'detached')];
 const FENCE_OPS = new Set(['host_fs_revoke_slot', 'host_fs_revoke_space', 'host_fs_mount', 'host_fs_mark_persist_uncertain', 'host_framed_latch', 'host_fs_mark_quarantined_persisted']);
-const VALID_CLASSES = new Set(['ordinary', 'lock', 'neutral', 'emergency', 'teardown']), RO_AFS = new Set(['afs_query', 'afs_read', 'afs_inspect_caps', 'afs_telemetry']);
-const FORBIDDEN_DOM = new Set(['innerHTML', 'outerHTML', 'insertAdjacentHTML', 'srcdoc', '__proto__', 'constructor', 'prototype']);
-const assertDomKey = (k) => { if (FORBIDDEN_DOM.has(k) || /^on/i.test(k)) throw new TypeError(`ERR_POLICY: forbidden DOM key ${k}`); };
+const RO_AFS = new Set(['afs_query', 'afs_read', 'afs_inspect_caps', 'afs_telemetry']);
 
 export const makeCodedError = (code, msg) => Object.assign(new Error(`${code}: ${msg}`), { code });
-export const clearChildren = (el) => { while (el?.firstChild) el.removeChild(el.firstChild); };
 export function bytesToHex(u8) { let s = ''; for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, '0'); return s; }
 export async function sha256HexBrowser(bytes) { if (typeof globalThis.crypto?.subtle?.digest !== 'function') throw makeCodedError('ERR_CRYPTO', 'Web Crypto subtle.digest unavailable');
   return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256', bytes))); }
@@ -38,28 +121,6 @@ export function copyPrivateBytes(inp, maxB = undefined) { const { buf, off, len 
 export async function fetchVerifiedBytes(fetchFn, url, sha, ok) { const r = await fetchFn(url); if (!ok()) return { stale: true }; if (!r?.ok) return { err: 'fetch_failed' };
   const bytes = copyPrivateBytes(await r.arrayBuffer()); if (!ok()) return { stale: true };
   return (await sha256HexBrowser(bytes)) === sha ? (ok() ? { bytes } : { stale: true }) : (!ok() ? { stale: true } : { err: 'digest_mismatch' }); }
-export function readLebU32(b, p, e) { let v = 0, sh = 0;
-  while (p < e && sh <= 28) { const x = b[p++]; if (sh === 28 && (x & 0xf0)) throw makeCodedError('ERR_CORRUPT', 'LEB128 u32 overflow in wasm binary'); v |= (x & 0x7f) << sh; if (!(x & 0x80)) return [v >>> 0, p];
-    sh += 7; } throw makeCodedError('ERR_CORRUPT', 'truncated LEB128 in wasm binary'); }
-
-export function domEl(doc, tag, opts = null, ...children) {
-  const n = doc.createElement(tag);
-  if (typeof opts === 'string') n.className = opts;
-  else if (opts && typeof opts === 'object') for (const [k, v] of Object.entries(opts)) {
-    if (v === undefined || v === null) continue;
-    if (k === 'cls' || k === 'className') n.className = String(v); else if (k === 'text') n.textContent = String(v);
-    else if (k === 'style' && typeof v === 'object' && n.style) Object.assign(n.style, v); else if (k === 'dataset' && typeof v === 'object' && n.dataset) Object.assign(n.dataset, v);
-    else if (k === 'attrs' && typeof v === 'object' && typeof n.setAttribute === 'function') for (const [ak, av] of Object.entries(v)) { assertDomKey(ak); n.setAttribute(ak, String(av)); }
-    else if (k === 'on' && typeof v === 'object') for (const [ev, fn] of Object.entries(v)) { if (typeof fn === 'function') n.addEventListener(ev, fn); }
-    else if ((k.startsWith('data-') || k.startsWith('aria-') || k === 'role') && typeof n.setAttribute === 'function') n.setAttribute(k, String(v));
-    else { assertDomKey(k); n[k] = v; }
-  }
-  const add = (c) => { if (c === null || c === undefined || c === false) return;
-    if (Array.isArray(c)) { c.forEach(add); return; } if (typeof c === 'string') { if (typeof doc.createTextNode === 'function') n.appendChild(doc.createTextNode(c));
-      else n.textContent = (n.textContent || '') + c; } else n.appendChild(c); };
-  add(children); return n;
-}
-
 export function wasmAllocCopy(e, bytes) { const p = e.alien_wasm_alloc(bytes.length || 1); if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed'); if (bytes.length) new Uint8Array(e.memory.buffer, p, bytes.length).set(bytes);
   return p; }
 export function wasmReadResize(e, fn, cap = 8192, max = 8) { for (let i = 0; i < max; i++) { const p = e.alien_wasm_alloc(cap); if (p <= 0) throw new Error('ERR_NOMEM: alien_wasm_alloc failed'); let r;
@@ -147,35 +208,26 @@ export class WasmDesktopKernel {
   }
 }
 
+// Holder of the Pure Alien presentation gate state (desktop_ui_gate.aln); putFn runs only after admission.
+const viewSig = (v) => JSON.stringify(v ?? null);
 export class PresentationGate {
-  constructor() { Object.assign(this, { authorityGen: 1, permittedClass: 'lock', hwmSubByAuth: new Map(), requiredIndicators: new Set(), pendingDraws: new Map(), activeDrawId: 0, nextDrawId: 1, settledCount: new Map(), rejectedCount: 0,
-    writtenFrames: 0 }); }
-  installAuthority(ag, cls, req = []) {
-    if (!isSafeInt(ag) || ag < this.authorityGen || !VALID_CLASSES.has(cls) || !Array.isArray(req)) return false;
-    const next = new Set(req); this.authorityGen = ag; this.permittedClass = cls; this.requiredIndicators = next;
-    for (const r of this.pendingDraws.values()) if (!r.settled && !(r.authGen === ag && r.frameClass === cls && [...next].every((x) => r.indicators.includes(x)))) { r.retiredByTakeover = true;
-      if (r.drawId === this.activeDrawId) this.settleDraw(r.drawId, 'cancelled', null); }
-    while (this.hwmSubByAuth.size > 8) { const k = this.hwmSubByAuth.keys().next().value; if (k === ag) break; this.hwmSubByAuth.delete(k); } return true;
-  }
+  constructor() { this.s = { authorityGen: 1, permittedClass: 'lock', required: [], hwm: {}, draws: {}, activeDrawId: 0, nextDrawId: 1, writtenFrames: 0, rejectedCount: 0, settledDraws: 0 }; this.refused = new Set(); }
+  get authorityGen() { return this.s.authorityGen; } get permittedClass() { return this.s.permittedClass; } get requiredIndicators() { return this.s.required; } get activeDrawId() { return this.s.activeDrawId; }
+  get writtenFrames() { return this.s.writtenFrames; } get rejectedCount() { return this.s.rejectedCount; } settledTimes(id) { return this.s.draws[id]?.n || 0; }
+  installAuthority(ag, cls, req = []) { const s = isSafeInt(ag) ? ui('gate_install', { s: this.s, ag, cls, req }) : null; if (s) this.s = s; return s !== null; }
+  forceEmergency() { this.s = { ...this.s, authorityGen: this.s.authorityGen + 100, permittedClass: 'emergency', required: [], draws: {}, activeDrawId: 0 }; }
   setRequiredIndicators(req = []) { return this.installAuthority(this.authorityGen, this.permittedClass, req); }
-  tryWriteCut(f, viewSnap, putFn) {
-    const drawId = this.nextDrawId++, hwm = this.hwmSubByAuth.get(f.authorityGen) || 0, indsOk = Array.isArray(f.indicators), inds = indsOk ? f.indicators.slice() : [], miss = !indsOk ||
-      [...this.requiredIndicators].some((i) => !inds.includes(i));
-    const busy = this.activeDrawId !== 0 && this.pendingDraws.get(this.activeDrawId)?.settled === false, occ = Boolean(viewSnap?.panelOccluded === true), ok = f.authorityGen === this.authorityGen &&
-      f.frameClass === this.permittedClass && isSafeInt(f.submissionId) && f.submissionId > hwm && f.stripVerified === true && !miss && !busy && !occ;
-    this.pendingDraws.set(drawId, { drawId, authGen: f.authorityGen, frameClass: f.frameClass, subId: f.submissionId, indicators: inds, written: ok, settled: false, retiredByTakeover: false, viewSnap });
-    if (!ok) { this.rejectedCount++; return { drawId, written: false, reason: occ ? 'PANEL_OCCLUDED' : !f.stripVerified ? 'STRIP_UNVERIFIED' : miss ? 'MISSING_INDICATOR' : busy ? 'SLOT_BUSY' : 'RETIRED' }; }
-    try { putFn(f); } catch (e) { this.pendingDraws.delete(drawId); throw e; }
-    this.hwmSubByAuth.set(f.authorityGen, f.submissionId); this.writtenFrames++; this.activeDrawId = drawId; return { drawId, written: true, reason: 'WRITTEN' };
+  tryWriteCut(f, view, putFn) {
+    const r = ui('gate_admit', { s: this.s, f: { ag: f.authorityGen, cls: f.frameClass, sub: f.submissionId, strip: f.stripVerified === true, inds: f.indicators, occluded: view?.panelOccluded === true, view: viewSig(view),
+      qualified: view?.qualified === true } });
+    if (!r.ok) this.refused.add(r.drawId); // owes exactly one settlement, which can never qualify
+    const prev = this.s; this.s = r.s; // published first: putFn may re-enter and install a newer authority
+    if (r.ok) try { putFn(f); } catch (e) { const draws = { ...this.s.draws }; delete draws[r.drawId]; const own = this.s.activeDrawId === r.drawId; this.s = this.s === r.s ? { ...prev, nextDrawId: r.s.nextDrawId } : { ...this.s, draws, activeDrawId: own ? 0 : this.s.activeDrawId }; throw e; }
+    return { drawId: r.drawId, written: r.ok, reason: r.reason };
   }
-  settleDraw(drawId, kind, curSnap) {
-    const r = this.pendingDraws.get(drawId); if (!r || r.settled) return { settledNow: false, qualified: false };
-    r.settled = true; if (this.activeDrawId === drawId) this.activeDrawId = 0; this.settledCount.set(drawId, (this.settledCount.get(drawId) || 0) + 1);
-    while (this.settledCount.size > 64) { const k = this.settledCount.keys().next().value; if (k === drawId) break; this.settledCount.delete(k); }
-    const qv = r.viewSnap?.qualified === true && curSnap?.qualified === true && JSON.stringify(r.viewSnap) === JSON.stringify(curSnap);
-    if (this.pendingDraws.size > 32) { let ex = this.pendingDraws.size - 32; for (const [k, v] of this.pendingDraws) { if (ex <= 0) break; if (v.settled && k !== this.activeDrawId) { this.pendingDraws.delete(k); ex--; } } }
-    return { settledNow: true, qualified: kind === 'report' && r.written && !r.retiredByTakeover && qv, written: r.written };
-  }
+  settleDraw(id, kind, view) {
+    if (this.refused.delete(id)) { this.s = { ...this.s, settledDraws: this.s.settledDraws + 1 }; return { settledNow: true, written: false, qualified: false }; }
+    const r = ui('gate_settle', { s: this.s, id, kind, view: viewSig(view), qual: view?.qualified === true }); this.s = r.s; return r.ret; }
 }
 
 export function computeStageDims(win, stage) { const dpr = win.devicePixelRatio > 0 ? win.devicePixelRatio : 1, sr = stage ? stage.getBoundingClientRect() : { width: win.innerWidth, height: win.innerHeight };
@@ -208,20 +260,16 @@ async function deliverQuarantineExport(doc, res, opts) {
 
 export function mountRecoveryControls(doc, container, bridge, onResult = null, opts = {}) {
   if (!doc || !container || !bridge) return { sync: () => {}, buttons: {}, lastExport: null };
-  const specs = [['confirm-intent', 'Confirm Recovery Intent', 'intent', (e) => bridge.confirmIntentRecovery(e)], ['repair-degraded', 'Repair Degraded Slot', 'degraded_slot', (e) => bridge.repairDegradedSlot(e)], ['export-quarantine',
-    'Export Quarantine', 'quarantined', (e) => bridge.exportQuarantinedStore(e)], ['confirm-export-saved', 'Confirm Export Saved', 'quarantined', null], ['discard-quarantine', 'Discard Quarantine', 'quarantined',
-    (e) => bridge.discardQuarantinedStore(e)]];
-  const group = domEl(doc, 'div', { id: 'fs-recovery-controls', cls: 'control-group' }), buttons = {}, ctrl = { group, buttons, sync: null, lastExport: null }; let exported = false, pendingConfirm = false;
-  const sync = () => { const r = bridge.recoveryReason || 'none'; group.hidden = r === 'none';
-    for (const [a, , ph] of specs) { const show = r === ph && (a === 'confirm-export-saved' ? (pendingConfirm && !exported) : (a !== 'discard-quarantine' || exported)); buttons[a].hidden = !show; buttons[a].disabled = !show; } };
-  ctrl.sync = sync;
-  for (const [attr, label, , run] of specs) group.appendChild(buttons[attr] = domEl(doc, 'button', { type: 'button', cls: 'ctrl-btn ctrl-btn-warn', text: label, dataset: { alienConfirm: attr }, on: { click: (ev) => {
-    if (attr === 'confirm-export-saved') { const ok = ev?.isTrusted === true && (ev.type === 'click' || ev.type === 'keydown') && ev.target?.dataset?.alienConfirm === 'confirm-export-saved';
-      if (!ok || !pendingConfirm || !ctrl.lastExport) { sync(); onResult?.(attr, null, new Error(ok ? 'ERR_STATE: no pending export to confirm' : 'ERR_RIGHTS: requires a trusted operator confirmation gesture')); return; } exported = true;
-      pendingConfirm = false; sync(); onResult?.(attr, { ok: true, confirmed: true }, null); return; }
-    Promise.resolve().then(() => run(ev)).then(async (res) => { if (attr === 'export-quarantine') { const { payload, confirmed } = await deliverQuarantineExport(doc, res, opts); ctrl.lastExport = payload; exported = Boolean(confirmed);
-      pendingConfirm = !confirmed; } if (attr === 'discard-quarantine' && res?.ok) { exported = false; pendingConfirm = false; ctrl.lastExport = null; } sync();
-      onResult?.(attr, res, null); }).catch((err) => { if (attr === 'export-quarantine') { exported = false; pendingConfirm = false; ctrl.lastExport = null; } sync(); onResult?.(attr, null, err); });
-  } } }));
-  container.appendChild(group); sync(); return ctrl;
+  const group = domEl(doc, 'div', { id: 'fs-recovery-controls', cls: 'control-group' }), ctrl = { group, buttons: {}, sync: null, lastExport: null }; let exported = false, pending = false;
+  const mark = (e, p, last) => { exported = e; pending = p; if (last !== undefined) ctrl.lastExport = last; }, report = (a, res, err) => { ctrl.sync(); onResult?.(a, res, err); };
+  const step = (a, fn) => (ev) => { Promise.resolve().then(() => fn(ev)).then((res) => report(a, res, null)).catch((err) => { if (a === 'export-quarantine') mark(false, false, null); report(a, null, err); }); };
+  const V = viewer(doc, { 'confirm-intent': step('confirm-intent', (e) => bridge.confirmIntentRecovery(e)), 'repair-degraded': step('repair-degraded', (e) => bridge.repairDegradedSlot(e)),
+    'export-quarantine': step('export-quarantine', async (e) => { const res = await bridge.exportQuarantinedStore(e), d = await deliverQuarantineExport(doc, res, opts); mark(Boolean(d.confirmed), !d.confirmed, d.payload); return res; }),
+    'discard-quarantine': step('discard-quarantine', async (e) => { const res = await bridge.discardQuarantinedStore(e); if (res?.ok) mark(false, false, null); return res; }),
+    'confirm-export-saved': (ev) => { const ok = ev?.isTrusted === true && (ev.type === 'click' || ev.type === 'keydown') && ev.target?.dataset?.alienConfirm === 'confirm-export-saved';
+      if (!ok || !pending || !ctrl.lastExport) return report('confirm-export-saved', null, new Error(ok ? 'ERR_STATE: no pending export to confirm' : 'ERR_RIGHTS: requires a trusted operator confirmation gesture'));
+      mark(true, false); report('confirm-export-saved', { ok: true, confirmed: true }, null); } });
+  const flags = () => ui('recovery', { reason: bridge.recoveryReason || 'none', exported, pending });
+  ctrl.sync = () => { group.hidden = (bridge.recoveryReason || 'none') === 'none'; for (const [, p] of flags()) { const b = ctrl.buttons[p.ref]; b.hidden = p.hidden; b.disabled = p.disabled; } };
+  Object.assign(ctrl.buttons, V.show(group, flags())); container.appendChild(group); ctrl.sync(); return ctrl;
 }

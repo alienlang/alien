@@ -1,0 +1,73 @@
+;;; examples/alien_os/desktop/desktop_ui_vault_sm.aln -- Pure decisions of the AlienKey vault bridge:
+;;; persisted A/B anchor admission, blind-delegation consent gating and lease admission.
+;;;
+;;; Only public metadata crosses into this module; passphrases, secrets and sealed vault bytes never do.
+
+(module desktop_ui_vault_sm
+  (export anchor-check consent-open consent-decide lease-check probe-request)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :as v)
+
+  ;; Rejection record.
+  (def- no ((e str)) -> (map str any) (map "ok" (json/json-false) "error" e))
+
+  ;; True when s is exactly 64 lowercase hex digits.
+  (def- hex64-loop ((s str) (i i64)) -> bool
+    (if (fx>= i 64) t
+      (let ((c (byte s i))) (and (or (and (fx>= c 48) (fx<= c 57)) (and (fx>= c 97) (fx<= c 102))) (hex64-loop s (fx+ i 1))))))
+  (def- hex64-p ((s str)) -> bool (and (fx= (len s) 64) (hex64-loop s 0)))
+
+  ;; Admit the persisted anchor text raw against the highest generation this session has seen.
+  (def anchor-check ((raw str) (seen-gen i64)) -> (map str any)
+    (cond
+      ((equal raw "") (if (fx> seen-gen 0) (no "ERR_ROLLBACK: persisted A/B anchor missing after prior unlock") (map "ok" t "empty" t)))
+      ((fx> (len raw) 4096) (no "ERR_CORRUPT: persisted A/B anchor exceeds 4 KiB cap"))
+      (t
+       (let* ((pr (json/parse-unique-capped raw 4)) (m (if (and (car pr) (mapp (cdr pr))) (cdr pr) (map))) (slot (v/gi m "slot" -1)) (g (v/gi m "vaultGen" 0)))
+         (cond
+           ((not (and (hex64-p (v/gs m "anchorSha256" "")) (or (fx= slot 0) (fx= slot 1)) (fx>= g 1) (fx<= g 9007199254740991)))
+            (no "ERR_CORRUPT: malformed persisted A/B anchor"))
+           ((fx< g seen-gen) (no "ERR_ROLLBACK: persisted vault_gen regressed"))
+           (t (map "ok" t "slot" slot "vaultGen" g "anchorSha256" (v/gs m "anchorSha256" "") "prodKdf" (v/jnot-p (v/gb m "prodKdf")))))))))
+
+  ;; Blind-auth mode of a credential: passkey 2, TOTP 3, kind-11 bearer 4, APP category 5, form fill 1.
+  (def- auth-mode ((kind i64) (cat i64)) -> i64
+    (cond ((fx= kind 9) 2) ((fx= kind 10) 3) ((fx= kind 11) 4) ((fx= cat 2) 5) (t 1)))
+
+  ;; Gate opening a delegation consent modal for entry e; cool is the remaining agent cooldown in ms.
+  (def consent-open ((e any) (cool i64)) -> (map str any)
+    (let* ((id (str (v/gi e "id" 0))) (cat-id (v/gi e "cat" 0)))
+      (cond
+        ((not (has e "id")) (no "ERR_NOENT: entry not found"))
+        ((or (fx= cat-id 1) (not (v/gb e "delegable")))
+         (put (no "ERR_PERM: CAT-OS credentials can never be delegated to agents") "audit" (cat "CAT-OS / non-delegable blocked for entry #" id " (Root 9)")))
+        ((fx> cool 0) (no (cat "ERR_COOLDOWN: agent dom=13 cooldown active (" (str (fx/ (fx+ cool 999) 1000)) "s remaining)")))
+        (t (let ((m (auth-mode (v/gi e "kind" 0) cat-id))) (map "ok" t "mode" m "onlyOnce" (v/jnot-p (fx= m 2)) "maxTier" (if (fx= m 2) 1 2)))))))
+
+  ;; Judge a consent decision: allow needs a tier legal for the credential and the 400 ms arming delay.
+  (def consent-decide ((s any)) -> (map str any)
+    (let ((d (v/gi s "decision" 0)) (tier (v/gi s "tier" 0)) (el (str (v/gi s "elapsed" 0))))
+      (cond
+        ((and (fx= d 1) (or (fx< tier 1) (fx> tier 2) (and (v/gb s "onlyOnce") (not (fx= tier 1))))) (no "ERR_ARG: invalid scopeTier for credential mode"))
+        ((and (fx= d 1) (fx< (v/gi s "elapsed" 0) 400))
+         (put (put (no "ERR_ARMING: 400 ms anti-clickjacking delay active") "audit" (cat "Pre-400ms click blocked (" el "ms < 400ms anti-clickjacking)"))
+              "status" (cat "Blocked: wait 400 ms arming delay (" el " ms)")))
+        ((not (fx= d 1))
+         (put (put (put (no "ERR_DENIED: user denied blind delegation") "deny" t)
+                   "audit" (cat "User denied blind delegation for " (v/gs s "agentName" "") " -> " (v/gs s "target" "") " (10s cooldown armed)"))
+              "status" "Delegation denied (10s agent cooldown armed)"))
+        (t (map "ok" t)))))
+
+  ;; True when lease l can still be spent.
+  (def lease-check ((l any)) -> bool (and (v/gb l "active") (fx< (v/gi l "used" 0) (v/gi l "maxUses" 0))))
+
+  ;; Worker request of a denial probe: ["reveal"|"delegate", id, dom] or ["call", op, fields].
+  (def probe-request ((id str)) -> any
+    (cond
+      ((equal id "agent-reveal") (vec "reveal" 3 13))
+      ((equal id "os-delegate") (vec "delegate" 1))
+      ((equal id "forged-receipt") (vec "call" "REVEAL_OR_TOTP" (map "callerDom" 19 "entryId" 3 "receiptId" 999999)))
+      ((equal id "unleased-blind") (vec "call" "BLIND_EXEC" (map "leaseId" 999999 "agentDom" 13 "entryId" 3 "authMode" 1 "topFrame" 1)))
+      ((equal id "path2-wasm") (vec "call" "BLIND_EXEC" (map "leaseId" 1 "agentDom" 13 "entryId" 5 "authMode" 4 "topFrame" 1)))
+      (t nil))))

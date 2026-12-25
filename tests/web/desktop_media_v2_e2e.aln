@@ -258,6 +258,17 @@
       (h/chk (and (integerp v) (equal v want)) (cat lbl "[" (str i) "] expected " (str want)))
       (chk-all-int-loop xs (fx+ i 1) want lbl))))
 
+;; Verify Group 14 (stop races, reentrant takeover and photo migration).
+(def- verify-g14 ((g (map str any))) -> bool !io
+  (h/chk-ints g (list (cons "bad" 0) (cons "late" 0) (cons "stuck" 0) (cons "lost" 0) (cons "owed" 40) (cons "twice" 0) (cons "ag" 3) (cons "rows" 1)) "g14")
+  (h/chk-ints g (list (cons "gums" 40) (cons "bigRows" 24)) "g14 microphone acquisitions")
+  (h/chk (and (fx> (j/jget-int g "started" 0) 0) (fx> (j/jget-int g "refused" 0) 0)) "g14 sweep must cover both outcomes")
+  (h/chk-bools g (list "kept") (list "big" "q") "g14")
+  (h/chk-strs g (list (cons "cls" "lock") (cons "backend" "opfs") (cons "backendErr" "memory") (cons "url" "alien://os/shell") (cons "urlBig" "ERR_POLICY") (cons "urlV16" "ERR_POLICY") (cons "urlTail" "TabPolicy: malformed URL") (cons "bigBackend" "opfs")
+                      (cons "termBig" "ERR_LIMIT: input > 512 B") (cons "pngBig" "invalid PNG signature") (cons "tag" "t") (cons "content" "old")) "g14")
+  (print "[PASS] Group 14: stop at every microtask of start(), takeover inside the write callback, draw settlement, input limits, photo index safety")
+  t)
+
 ;; Verify Group 11 (resampler, with Pure-Alien block-size, restart-equality, and sine-reference checks) and Group 12.
 (def- verify-g11-g12 ((r11 (map str any)) (r12 (map str any)) (cs (map str any))) -> bool !io
   (let* ((rs (gm r11 "resetState"))
@@ -351,14 +362,14 @@
                (wp (sh/path-join tmp "alien_audio_dsp.unshared.wasm"))
                (ws (s/bytes-to-hex (sha256 (read-file wp))))
                (res (b/run-ops (list to-bin "-k" "5" "180" node-bin) root
-                               (mops/build-media-init root wkl-pin wp ws proc-sha)
+                               (mops/build-media-init root (h/build-desktop-ui root tmp) wkl-pin wp ws proc-sha)
                                (mops/build-media-ops) "desktop_media_v2"))
                (g1 (gm res "g1")) (cs (gm g1 "consts")))
           (verify-g1 g1) (verify-g2 (gm res "g2") cs) (verify-g3 (gm res "g3") cs)
           (verify-g4 (gm res "g4") cs) (verify-g5 (gm res "g5") cs) (verify-g6 (gm res "g6") cs)
           (verify-g7 (gm res "g7") cs) (verify-g8-g10 (gm res "g8") (gm res "g9") (gm res "g10") cs)
-          (verify-g11-g12 (gm res "g11") (gm res "g12") cs) (verify-g13 (gm res "g13") cs wkl-pin)
-          (print "[PASS] ALL 13 V2-T7(d) Wave V2-3B-Media E2E groups passed 100%!")
+          (verify-g11-g12 (gm res "g11") (gm res "g12") cs) (verify-g13 (gm res "g13") cs wkl-pin) (verify-g14 (gm res "g14"))
+          (print "[PASS] ALL 14 V2-T7(d) Wave V2-3B-Media E2E groups passed 100%!")
           0)))))
 
 ;; Entry point supporting optional NODE_BIN environment override.

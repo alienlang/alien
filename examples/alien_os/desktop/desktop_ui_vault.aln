@@ -1,0 +1,279 @@
+;;; examples/alien_os/desktop/desktop_ui_vault.aln -- Pure AlienKey vault panel view model.
+;;;
+;;; Input is a redacted projection of the vault bridge state. Passwords, revealed secrets, recovery
+;;; kits and draft form values are never part of it: nodes name them through bind / sec paths that
+;;; desktop_core.mjs resolves against panel-local JS state.
+
+(module desktop_ui_vault
+  (export vault-view import-format)
+
+  (import desktop_ui_vnode :as v)
+
+  ;; Vault button: variant "danger" -> "ak-btn ak-btn-danger" with optional id and data attributes.
+  (def- vb ((variant str) (label str) (act (vec any)) (id str) (data any) (dis bool)) -> (vec any)
+    (let* ((p0 (map "type" "button" "cls" (cat "ak-btn ak-btn-" variant) "text" label "act" act "disabled" (v/jnot-p dis)))
+           (p1 (if (equal id "") p0 (put p0 "id" id))))
+      (vec "button" (if (null data) p1 (put p1 "data" data)))))
+
+  ;; Text input bound to JS state path; pw selects a password field.
+  (def- vi ((id str) (path str) (ph str) (pw str)) -> (vec any)
+    (let* ((p0 (map "cls" "ak-input" "id" id "placeholder" ph "bind" path)))
+      (vec "input" (if (equal pw "") p0 (put (put p0 "type" "password") "autocomplete" pw)))))
+
+  ;; Button row.
+  (def- row ((kids (list any))) -> (vec any) (v/plural-row "ak-btn-row" kids))
+
+  ;; Titled card.
+  (def- card ((title str) (kids (list any))) -> (vec any)
+    (v/el "div" (map "cls" "ak-card") (cons (v/txt "ak-card-title" title) kids)))
+
+  ;; Titled entry card.
+  (def- ecard ((title str) (kids (list any))) -> (vec any)
+    (v/el "div" (map "cls" "ak-entry") (cons (v/txt "ak-entry-top" title) kids)))
+
+  ;; Panel header with lock state pill and close controls.
+  (def- header ((s (map str any)) (locked bool)) -> (vec any)
+    (v/el "div" (map "cls" "ak-hdr")
+      (list
+        (v/el "div" (map "cls" "ak-brand")
+          (list (vec "img" (map "src" "./alien-key-icon-dark.svg" "alt" "AlienKey" "width" 24 "height" 24))
+                (vec "div" nil (v/txt "ak-card-title" "AlienKey")
+                     (v/txt "ak-muted" "dom=19 Vault UI | dom=18 0-Import Wasm32"))))
+        (v/el "div" (map "cls" "ak-hdr-btns")
+          (list (vec "span" (map "cls" (if locked "ak-pill ak-pill-locked" "ak-pill ak-pill-unlocked")
+                                 "text" (if locked "LOCKED" (cat "UNLOCKED (" (v/gs s "backend" "") ")"))))
+                (v/when-node (not locked) (vb "danger" "Lock & Wipe" (vec "lock") "ak-btn-lock" nil nil))
+                (vb "ghost" "Close" (vec "close") "ak-btn-close" nil nil))))))
+
+  ;; Unlock form shown while the vault is sealed.
+  (def- unlock-card ((s (map str any))) -> (vec any)
+    (card "Unlock AlienKey Vault (Argon2id 19.5 MiB + AES-256-GCM-SIV)"
+      (list
+        (v/txt "ak-muted" "Lazy zero-import vaultd.wasm inside isolated Worker. Persisted A/B store survives reloads.")
+        (v/el "form" (map "cls" "ak-form" "submit" (vec "unlock"))
+          (list (vi "ak-pass-input" "pass" "Enter master passphrase (min 8 chars for new prod vault)" "off")
+                (row (list (vec "button" (map "type" "submit" "cls" "ak-btn ak-btn-violet" "text" "Unlock via TCB" "id" "ak-btn-unlock"))
+                           (vec "button" (map "type" "button" "cls" "ak-btn ak-btn-ghost" "text" (if (v/gb s "confirmReset") "Confirm Reset Demo?" "Reset Demo")
+                                              "act" (vec "reset") "id" "ak-btn-reset-demo" "ref" "resetBtn")))))))))
+
+  ;; Tab strip.
+  (def- tabs ((active str)) -> (vec any)
+    (v/elv "div" (map "cls" "ak-tabs")
+      (v/rows-map
+        (lambda (tb) (vec "button" (map "type" "button" "cls" (if (equal (at tb 0) active) "ak-tab ak-tab-active" "ak-tab")
+                                        "text" (at tb 1) "act" (vec "tab" (at tb 0)) "data" (map "akTab" (at tb 0)))))
+        (vec (vec "ALL" "All") (vec "OS" "OS") (vec "APP" "Apps") (vec "SITE" "Web") (vec "LEASES" "Leases") (vec "V2LAB" "v2+PQ Lab")))))
+
+  ;; One minted lease row.
+  (def- lease-row ((l (map str any))) -> (vec any)
+    (let ((live (v/gb l "active")) (id (v/gi l "id" 0)))
+      (ecard (cat "#" (str id) " " (v/gs l "agentName" "") " -> " (v/gs l "label" "") " (" (str (v/gi l "used" 0)) "/"
+                  (str (v/gi l "maxUses" 0)) ") [" (if live "LIVE" "REVOKED") "]")
+        (list (v/txt "ak-muted" (cat (v/gs l "target" "") " | BLIND ONLY (0 secrets exposed)"))
+              (v/when-node live (row (list (vb "teal" "Use Blind Now" (vec "lease_use" id) "" nil nil)
+                                           (vb "danger" "Revoke" (vec "lease_revoke" id) "" nil nil))))))))
+
+  ;; Leases tab: kill switch, lease rows and the denial probes.
+  (def- leases-tab ((s (map str any))) -> (vec any)
+    (let ((ls (v/gv s "leases")))
+      (v/elv "div" (map "cls" "ak-list")
+        (vec-append
+          (vec (row (list (vb "danger" "KILL ALL LEASES" (vec "lease_revoke" 0) "ak-btn-kill-all" nil nil)))
+               (v/when-node (fx= (len ls) 0) (v/txt "ak-muted" "No leases minted yet. Click \"Delegate Blind\" on any credential.")))
+          (vec-push (v/rows-map lease-row ls)
+            (card "Attack Lab: Real vaultd.wasm Denials"
+              (list (v/elv "div" (map "cls" "ak-btn-row")
+                (v/rows-map (lambda (p) (vb "ghost" (at p 1) (vec "probe" (at p 0)) "" (map "akProbe" (at p 0)) nil))
+                  (vec (vec "agent-reveal" "Agent Reveal") (vec "os-delegate" "OS Wi-Fi") (vec "forged-receipt" "Forged Rcpt")
+                       (vec "unleased-blind" "Unleased") (vec "path2-wasm" "Path-2 HTTP")))))))))))
+
+  ;; Short digest label, or "lazy" before the module is fetched.
+  (def- cid-lbl ((c str)) -> str (if (equal c "") "lazy" (cat (v/clip c 10) "..")))
+
+  ;; v2 / PQ lab launcher card.
+  (def- lab-card ((s (map str any))) -> (vec any)
+    (card "AlienKey v2 & v2.1 PQ Lab (Split 0-Import Wasm32)"
+      (list
+        (v/txt "ak-muted" (cat "v2: " (cid-lbl (v/gs s "v2cid" "")) " | PQ: " (cid-lbl (v/gs s "pqcid" "")) " | "
+                               (v/gs s "backend" "") " | " (v/gs s "webauthn" "")))
+        (v/elv "div" (map "cls" "ak-btn-row")
+          (vec-push
+            (v/rows-map (lambda (d) (vb "violet" (at d 1) (vec "lab" (at d 0)) "" (map "akV2" (at d 0)) nil))
+              (vec (vec "rk1" "RK1 + Backup") (vec "hw_uv1" "HW UV=1") (vec "sync_relay" "Sync Relay")
+                   (vec "webauthn_ssh" "WebAuthn + SSH") (vec "pq_hybrid" "PQ ML-KEM/DSA")))
+            (vb "teal" "Run All v2+PQ" (vec "lab_all") "ak-btn-v2-all" nil nil))))))
+
+  ;; File import and RK1 backup card.
+  (def- import-card () -> (vec any)
+    (card "File Import (.csv/.json/.xml/.aosvltbk1) & RK1 Backup"
+      (list
+        (v/elv "select" (map "id" "ak-v2-fmt" "cls" "ak-input" "bind" "impFmt")
+          (v/rows-map (lambda (o) (vec "option" (map "value" (at o 0) "text" (at o 1))))
+            (vec (vec "csv" "CSV (1Password / Chrome / generic)") (vec "bitwarden" "Bitwarden JSON") (vec "1pux" "1Password 1PUX JSON")
+                 (vec "keepass" "KeePassXC XML") (vec "otpauth" "otpauth://totp/ URI") (vec "aosvltbk1" "Encrypted .aosvltbk1 Backup File"))))
+        (vec "input" (map "cls" "ak-input" "id" "ak-v2-file" "type" "file" "accept" ".csv,.json,.xml,.aosvltbk1,.txt" "change" (vec "file")))
+        (vec "textarea" (map "id" "ak-v2-input" "cls" "ak-input" "rows" 2 "bind" "impTxt"))
+        (vi "ak-v2-bkpass" "bkPass" "Backup passphrase (min 8 ch) or AOSVLT-RK1 key" "off")
+        (row (list (vb "ghost" "Preview Parse" (vec "preview") "ak-btn-v2-import" nil nil)
+                   (vb "violet" "Import Into Vault" (vec "import") "ak-btn-v2-import-live" nil nil)
+                   (vb "teal" "Export Vault (Pass)" (vec "export_pass") "ak-btn-v2-export" nil nil)
+                   (vb "violet" "Export Vault (RK1)" (vec "export_rk1") "ak-btn-v2-export-rk1" nil nil)
+                   (vb "ghost" "Probe WebAuthn" (vec "webauthn") "ak-btn-v2-webauthn" nil nil))))))
+
+  ;; Import preview result card.
+  (def- preview-card ((r (map str any))) -> (vec any)
+    (let* ((es (v/gv r "entries")) (n (len es)))
+      (v/elv "div" (map "cls" "ak-entry")
+        (vec-append
+          (vec (v/txt "ak-entry-top" (cat "Preview (" (v/gs r "format" "") "): " (str (v/gi r "count" 0)) " entries (delegable=0, 0 secrets to UI)")))
+          (v/rows-map
+            (lambda (it) (v/txt "ak-muted" (cat (v/gs it "label" "") " | " (v/gs it "target" "") " | kind=" (str (v/gi it "kind" 0))
+                                                " | portable=" (if (v/gb it "portable") "true" "false"))))
+            (if (fx> n 4) (vec-take es 4) es))))))
+
+  ;; Sealed backup result card; the recovery kit text itself stays in JS.
+  (def- export-card ((r (map str any))) -> (vec any)
+    (let ((rk (equal (v/gs r "seal_mode" "") "rk1_emergency_kit")))
+      (ecard (cat (if rk "Live Vault RK1-Sealed AOSVLTBK1" "Live Vault Prod-Argon2id AOSVLTBK1") " (" (str (v/gi r "backup_bytes" 0))
+                  " B, " (str (v/gi r "exported_count" 0)) " live entries)")
+        (list (if (and rk (v/gb r "has_kit")) (vec "div" (map "cls" "ak-secret" "sec" "expKit"))
+                (v/txt "ak-muted" (cat "KDF: " (v/gs r "kdf" "Argon2id(19456 KiB, t=2, p=1)") " | Sealed strictly inside Worker")))
+              (v/when-node (v/gb r "has_hex")
+                (row (list (vb "teal" "Download .aosvltbk1" (vec "dl_backup") "" nil nil)
+                           (v/when-node (and rk (v/gb r "kit_live")) (vb "ghost" "Download RK1 Kit" (vec "dl_kit") "" nil nil)))))))))
+
+  ;; One lab result card, or null when the lab has not run.
+  (def- result-card ((rs (map str any)) (k str) (title str)) -> any
+    (if (not (and (has rs k) (mapp (get rs k)))) nil
+      (let ((r (get rs k)))
+        (v/elv "div" (map "cls" "ak-entry")
+          (vec-append
+            (vec (v/txt "ak-entry-top" title)
+                 (v/when-node (and (equal k "rk1") (v/gb r "has_kit")) (vec "div" (map "cls" "ak-secret" "sec" "rk1Kit"))))
+            (v/rows-map (lambda (ln) (v/txt "ak-muted" (if (stringp ln) ln (str ln)))) (v/gv r "card_lines")))))))
+
+  ;; v2 + PQ lab tab.
+  (def- lab-tab ((s (map str any))) -> (vec any)
+    (let ((rs (v/gm s "results")))
+      (v/el "div" (map "cls" "ak-list")
+        (list (lab-card s) (import-card)
+              (if (and (has rs "import_user") (mapp (get rs "import_user"))) (preview-card (get rs "import_user")) nil)
+              (if (and (has rs "backup_export") (mapp (get rs "backup_export"))) (export-card (get rs "backup_export")) nil)
+              (result-card rs "webauthn_ssh" "WebAuthn V18 create()+get() & Blind SSH Agent (Root 15)")
+              (result-card rs "rk1" "1. AOSVLT-RK1 & Encrypted AOSVLTBK1 (auto-clears 30s)")
+              (result-card rs "hw_uv1" "2. COSE HW Unlock + AOSVLT2 + UV=1 Passkey (synthetic)")
+              (result-card rs "sync_relay" "3. 2-Device AOSVLTSYNC1 + Hostile Dumb Relay")
+              (result-card rs "pq_hybrid" "4. v2.1 PQ Hybrid (0-Import vaultd_pq.wasm: ML-KEM-768 + ML-DSA-65)")))))
+
+  ;; True when entry e belongs to the active tab and its lowercased search text contains query q.
+  (def- entry-visible-p ((e (map str any)) (tab str) (q str)) -> bool
+    (and (or (equal tab "ALL") (equal (v/gs e "cat_tag" "") tab))
+         (or (equal q "") (fx>= (string-find (v/gs e "hay" "") q 0) 0))))
+
+  ;; Inline edit card for the selected entry; TOTP seeds are immutable.
+  (def- edit-card ((e (map str any))) -> (vec any)
+    (let ((totp (fx= (v/gi e "kind" 0) 10)) (id (v/gi e "id" 0)))
+      (v/el "div" (map "cls" "ak-card")
+        (list (vec "input" (map "cls" "ak-input" "id" "ak-edit-label" "bind" "editD.label"))
+              (vec "input" (map "cls" "ak-input" "id" "ak-edit-user" "bind" "editD.username"))
+              (vec "input" (map "cls" "ak-input" "id" "ak-edit-url" "bind" "editD.url"))
+              (if totp (v/txt "ak-muted" "TOTP seed is immutable; edit label, username, or URL only.")
+                (vi "ak-edit-secret" "editD.secret" "New secret (leave blank to keep current)" "new-password"))
+              (row (list (v/when-node (not totp) (vb "ghost" "Gen 24-ch" (vec "gen" "editD" id) "" nil nil))
+                         (vb "violet" "Save Changes" (vec "save_edit" id (v/jnot-p totp)) "ak-btn-save-edit" nil nil)))))))
+
+  ;; CSS suffix of an entry category tag.
+  (def- cat-cls ((tag str)) -> str
+    (cond ((equal tag "OS") "os") ((equal tag "APP") "app") ((equal tag "SITE") "site") (t "unk")))
+
+  ;; One credential row with its reveal slot, action buttons and optional edit card.
+  (def- entry-row ((e (map str any)) (rev (map str any)) (edit-id i64)) -> (vec any)
+    (let* ((id (v/gi e "id" 0)) (ids (str id)) (kind (v/gi e "kind" 0)) (os (fx= (v/gi e "cat" 0) 1)) (tag (v/gs e "cat_tag" ""))
+           (usr (v/gs e "username" "")) (editable (and (not os) (not (fx= kind 9)))) (editing (fx= edit-id id)))
+      (v/el "div" (map "cls" "ak-entry")
+        (list
+          (v/el "div" (map "cls" "ak-entry-top")
+            (list (vec "span" (map "cls" (cat "ak-cat ak-cat-" (cat-cls tag)) "text" (if (equal tag "") "UNK" tag)))
+                  (vec "span" (map "cls" "ak-entry-lbl" "text" (v/gs e "label" "")))))
+          (v/txt "ak-muted" (cat (if (equal usr "") "(system)" usr) " | " (v/gs e "target" "") (v/gs e "path" "")))
+          (if (not (has rev ids)) nil
+            (if (fx= kind 10)
+              (vec "div" (map "cls" "ak-secret" "pre" "TOTP: " "sec" (cat "reveal." ids) "post" (cat " (" (str (v/gi rev ids 0)) "s)")))
+              (vec "div" (map "cls" "ak-secret" "pre" "Secret: " "sec" (cat "reveal." ids) "post" " (<=30s)"))))
+          (row (list
+            (v/when-node editable (vb "ghost" (if (fx= kind 10) "Show TOTP" "Reveal 30s") (vec "reveal" id) "" (map "akReveal" ids) nil))
+            (if (v/gb e "delegable") (vb "violet" "Delegate Blind" (vec "delegate" id) "" (map "akDelegate" ids) nil)
+              (vec "span" (map "cls" "ak-muted" "text" "OS-only (non-delegable)")))
+            (v/when-node editable (vb "ghost" (if editing "Cancel Edit" "Edit") (vec "edit" id) "" (map "akEdit" ids) nil))
+            (v/when-node (not os) (vb "danger" "Delete" (vec "delete" id) "" (map "akDelete" ids) nil))))
+          (if editing (edit-card e) nil)))))
+
+  ;; Append rows for every visible entry.
+  (def- entries-loop ((es (vec any)) (i i64) (n i64) (tab str) (q str) (rev (map str any)) (edit-id i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc
+      (entries-loop es (fx+ i 1) n tab q rev edit-id
+        (if (entry-visible-p (at es i) tab q) (vec-push acc (entry-row (at es i) rev edit-id)) acc))))
+
+  ;; Credential list tabs: search, add / rotate forms and entry rows.
+  (def- entries-tab ((s (map str any)) (tab str)) -> (vec any)
+    (let* ((add (v/gb s "showAdd")) (rot (v/gb s "showRot")) (es (v/gv s "entries")) (hs (v/gs s "health" "")))
+      (vec
+        (vec "input" (map "cls" "ak-input" "id" "ak-search-input" "placeholder" "Search label, user, or target..." "type" "text"
+                          "bind" "qStr" "live" t))
+        (row (list (vb "violet" (if add "Cancel Add" "+ Add Entry") (vec "toggle_add") "ak-btn-toggle-add" nil nil)
+                   (vb "teal" "Health Audit" (vec "health") "ak-btn-health" nil nil)
+                   (vb "ghost" "Rotate Key" (vec "toggle_rot") "ak-btn-toggle-rotate" nil nil)))
+        (v/when-node (not (equal hs "")) (v/txt "ak-muted" hs))
+        (if (not add) nil
+          (card (cat "Add Credential (Persists Atomically to " (v/gs s "backend" "") ")")
+            (list (vi "ak-add-label" "addD.label" "Label (e.g. Stripe Prod)" "") (vi "ak-add-user" "addD.username" "Username / email" "")
+                  (vi "ak-add-url" "addD.url" (cat "ht" "tps://example.com") "") (vi "ak-add-secret" "addD.secret" "Password / Secret" "new-password")
+                  (row (list (vb "ghost" "Generate 24-ch" (vec "gen" "addD" 0) "ak-btn-gen-pw" nil nil)
+                             (vb "violet" "Save Entry" (vec "save_add") "ak-btn-save-entry" nil nil))))))
+        (if (not rot) nil
+          (card "Rotate Master Passphrase (Argon2id VMK Re-Wrap)"
+            (list (vi "ak-rot-old" "rotOld" "Current passphrase" "off") (vi "ak-rot-new" "rotNew" "New passphrase (>= 8 chars)" "new-password")
+                  (vb "violet" "Rotate & Persist" (vec "rotate") "ak-btn-do-rotate" nil nil))))
+        (v/elv "div" (map "cls" "ak-list")
+          (entries-loop es 0 (len es) tab (v/gs s "q" "") (v/gm s "revealed") (v/gi s "editId" 0) (vec))))))
+
+  ;; Audit trail footer (newest six rows).
+  (def- audit-view ((s (map str any))) -> (vec any)
+    (let ((h (v/gs s "auditHead" "")) (a (v/gv s "audit")))
+      (v/elv "div" (map "cls" "ak-audit")
+        (vec-append
+          (vec (v/txt "ak-audit-hdr" (cat "Audit Trail (" (if (equal h "") "" (cat "chain:" (v/clip h 12) ".. | ")) "0 secrets logged)")))
+          (v/rows-map (lambda (r) (v/txt "ak-audit-row" (cat "[" (v/gs r "ts" "") "] " (v/gs r "tag" "") ": " (v/gs r "detail" ""))))
+            (if (fx> (len a) 6) (vec-take a 6) a))))))
+
+  ;; Blind-auth consent overlay; both allow buttons stay disabled during the arming delay.
+  (def- consent-view ((m (map str any))) -> (vec any)
+    (let* ((rem (v/gi m "rem" 0)) (arming (fx> rem 0)))
+      (v/el "div" (map "cls" "ak-consent-overlay" "id" "ak-consent-modal")
+        (list (v/el "div" (map "cls" "ak-consent-box")
+          (list (v/txt "ak-consent-hdr" "TCB Blind Auth Consent (dom=14)")
+                (v/txt "ak-consent-row" (cat "Agent: " (v/gs m "agentName" "") " | Target: " (v/gs m "target" "")))
+                (v/txt "ak-consent-row" (cat "Credential: " (v/gs m "label" "") " | Mode: BLIND ONLY (0 secret bytes to agent)"))
+                (row (list (vb "teal" (if arming (cat "Arming (" (str rem) "ms)...") "Allow Once") (vec "consent" 1 1) "ak-consent-allow-once" nil arming)
+                           (v/when-node (not (v/gb m "onlyOnce")) (vb "violet" "Allow 15m (3x)" (vec "consent" 1 2) "ak-consent-allow-15m" nil arming))
+                           (vb "danger" "Deny" (vec "consent" 2 1) "ak-consent-deny" nil nil)))))))))
+
+  ;; True when s ends with suffix x.
+  (def- ends-p ((s str) (x str)) -> bool
+    (let ((n (len s)) (k (len x))) (and (fx>= n k) (equal (sub s (fx- n k) n) x))))
+
+  ;; Pick the import format from a lowercased file name, a 1PUX content marker and the current choice.
+  (def import-format ((a (map str any))) -> str
+    (let ((nm (v/gs a "name" "")) (cur (v/gs a "cur" "csv")))
+      (cond ((ends-p nm ".aosvltbk1") "aosvltbk1") ((ends-p nm ".xml") "keepass")
+            ((ends-p nm ".json") (if (v/gb a "pux") "1pux" "bitwarden"))
+            ((or (ends-p nm ".csv") (equal cur "aosvltbk1")) "csv") (t cur))))
+
+  ;; Render the whole AlienKey panel as a vector of top-level nodes.
+  (def vault-view ((s (map str any))) -> (vec any)
+    (let* ((locked (v/gb s "locked")) (tab (v/gs s "tab" "ALL")) (hd (vec (header s locked) (v/txt "ak-status" (v/gs s "status" "")))))
+      (if locked (vec-push hd (unlock-card s))
+        (vec-append
+          (vec-append (vec-push hd (tabs tab))
+            (cond ((equal tab "LEASES") (vec (leases-tab s))) ((equal tab "V2LAB") (vec (lab-tab s))) (t (entries-tab s tab))))
+          (vec (audit-view s) (if (and (has s "modal") (mapp (get s "modal"))) (consent-view (get s "modal")) nil)))))))

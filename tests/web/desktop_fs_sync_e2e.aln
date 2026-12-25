@@ -349,6 +349,10 @@
     (print "[PASS] Node E2E 5: automatic fence double write vs slot loss, fail-stop writer queue, gesture-gated export-before-discard, Web Lock ERR_BUSY, exact-UUID CAS, sidecar conflict, partial delete, legacy oversize, IDB onabort")
     t))
 
+;; True when integer x occurs in xs from index i.
+(def- vec-has-i ((xs (vec any)) (x i64) (i i64)) -> bool
+  (and (fx< i (len xs)) (or (equal (at xs i) x) (vec-has-i xs x (fx+ i 1)))))
+
 ;; Assert E2E 6 (peak linear memory <= 64 MiB) and E2E 7 (Track 4 FS Lab & lazy alien_fs_sync.wasm).
 (def- verify-e6-and-e7 ((r6 (map str any)) (r7 (map str any))) -> bool !io
   (let* ((peak (j/jget-int r6 "peak" 0)) (sents (j/jget-vec r7 "sents" (vec)))
@@ -372,6 +376,7 @@
             (cons "aRcType" "bigint") (cons "aRcStr" "-3") (cons "aLenType" "bigint") (cons "aLenStr" "0")
             (cons "imp1Ph" "applied_unacked") (cons "rDupExp" "ERR_PRECONDITION") (cons "ack1Ph" "idle")
             (cons "rstLenType" "bigint") (cons "rstLenStr" "0") (cons "rTrapCode" "ERR_STATE")) "e7")
+    (h/chk (vec-has-i (j/jget-vec r7 "noteLens" (vec)) 5000 0) (cat "e7 pending save must keep the clicked text, sizes=" (j/encode (get r7 "noteLens"))))
     (h/chk-ints r7 (list (cons "itemsAft" 0) (cons "f0" 0) (cons "pan5a" 0) (cons "fTab2" 0) (cons "aCnt" 3)
                          (cons "bCnt" 0) (cons "f1" 1) (cons "atomCnt" 3) (cons "ack1Out" 3) (cons "instCnt" 2)) "e7")
     (h/chk-ints exp1 (list (cons "nodes_sent" 1) (cons "leaves_sent" 4) (cons "filtered_local_only" 1)) "e7.exp1")
@@ -435,7 +440,7 @@
     (lambda ((dump-dir str)) -> i64
       (let* ((sync-cid (s/bytes-to-hex (sha256 (read-file sync-path))))
              (res (b/run-ops (list node-bin) root
-                             (fsa/build-fs-init wasm-path sync-path sync-cid dump-dir)
+                             (fsa/build-fs-init wasm-path sync-path sync-cid dump-dir (h/build-desktop-ui root dump-dir))
                              (fsb/build-fs-ops root dump-dir nil) "desktop_fs_sync")))
         (verify-e2 (j/jget-map res "e2" (map)))
         (verify-e3-and-e3b (j/jget-map res "e3" (map)) (j/jget-map res "e3b" (map)))
@@ -464,11 +469,13 @@
          (progn (print "[SKIP] desktop_fs_sync_e2e: node not found") 0)))
       ((not (h/valid-exec-path-p node-bin)) (print-err "[FAIL] NODE_BIN must name an executable at an absolute path") 1)
       (browser-only
-       (let ((res (b/run-ops (list node-bin) root
-                             (fsa/build-fs-init "" "" "" "")
-                             (fsb/build-fs-ops root "" t) "desktop_fs_sync_browser")))
-         (verify-browser (j/jget-map res "browser" (map)) req-browser)
-         0))
+       (sh/with-temp-dir "alienfs-browser-ui"
+         (lambda ((tmp str)) -> i64
+           (let ((res (b/run-ops (list node-bin) root
+                                 (fsa/build-fs-init "" "" "" "" (h/build-desktop-ui root tmp))
+                                 (fsb/build-fs-ops root "" t) "desktop_fs_sync_browser")))
+             (verify-browser (j/jget-map res "browser" (map)) req-browser)
+             0))))
       (t
        (h/chk (and (fx> (len wasm-path) 0) (sh/file-p wasm-path)) (cat "missing wasm path arg: " wasm-path))
        (test-abi-allowlist wasm-path)

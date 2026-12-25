@@ -56,9 +56,9 @@
     (b/jfn nil (list (b/s-mk "_cx" "mock_audio_ctx" (b/jmap opts))) (b/r "_cx")))
 
   ;; Init steps loading desktop media/worklet/ADSP/UI modules and worklet bytes.
-  (def build-media-init ((root str) (wkl-pin str) (wp str) (ws str) (proc-sha str)) -> (list any)
+  (def build-media-init ((root str) (ui-path str) (wkl-pin str) (wp str) (ws str) (proc-sha str)) -> (list any)
     (let ((web (sh/path-join root "examples/alien_os/desktop/web")))
-      (list
+      (append (b/ui-init-steps ui-path) (list
         (b/s-imp "mb" (sh/path-join web "desktop_media_bridge.mjs"))
         (b/s-imp "dw" (sh/path-join web "desktop_worklet.mjs"))
         (b/s-imp "ap" (sh/path-join web "desktop_adsp_processor.mjs"))
@@ -66,7 +66,7 @@
         (b/s-read "wklBytes" (sh/path-join web "desktop_worklet.mjs") "bin")
         (b/s-read "procBytes" (sh/path-join web "desktop_adsp_processor.mjs") "bin")
         (b/s-read "wasmBytes" wp "bin")
-        (b/s-let "wklPin" wkl-pin) (b/s-let "wasmSha" ws) (b/s-let "procSha" proc-sha))))
+        (b/s-let "wklPin" wkl-pin) (b/s-let "wasmSha" ws) (b/s-let "procSha" proc-sha)))))
 
   ;; Group 1: fixture default, live opt-in cam/mic start/stop/restart, V1 sensor IDs, provenance.
   (def- op-g1 () -> (list any)
@@ -1071,10 +1071,112 @@
                                  (cons "revCnt" (b/r "revCnt")) (cons "aROk" (b/rp (list "aR" "ok"))) (cons "stDis" (b/r "stDis")) (cons "actCnt" (b/r "actCnt"))
                                  (cons "aSTOk" (b/rp (list "aST" "ok"))) (cons "aSTSt" (b/rp (list "aST" "status"))) (cons "dS" (b/rp (list "dS" "ok"))) (cons "disCnt" (b/r "disCnt")) (cons "chRes" (b/r "chRes")))))))
 
-  ;; Build complete 13-group ops list for desktop_media_v2_e2e.aln.
+  ;; Bind hop, a function that runs steps last after n microtasks.
+  (def- hop-let ((last (list any))) -> any
+    (b/s-let "hop" (b/jfn (list "n") (list (b/s-if2 (b/jgt (b/r "n") 0)
+      (list (b/s-call "_p" (list "Promise" "resolve") nil)
+            (b/s-call0 (list "_p" "then") (list (b/jfn nil (list (b/s-call0 "hop" (list (b/jsub (b/r "n") 1)))) (b/jundef)))))
+      last)) (b/jundef))))
+
+  ;; G14: a stop at any microtask of start() never leaves the slot active; a takeover inside the write callback wins;
+  ;; photo migration and read errors keep the stored rows, and edits ignore non-string fields.
+  (def- op-g14 () -> (list any)
+    (let ((frame (lambda ((sub any)) -> any
+                   (b/jmap (list (cons "authorityGen" 2) (cons "frameClass" "ordinary") (cons "submissionId" sub) (cons "stripVerified" (b/jt)) (cons "indicators" (b/jvec))))))
+          (view (b/jmap (list (cons "w" 390) (cons "qualified" (b/jt))))))
+      (list
+        (b/s-imp "dh14" "examples/alien_os/desktop/web/desktop_host.mjs")
+        (b/s-let "bad" 0) (b/s-let "started" 0) (b/s-let "refused" 0)
+        (b/s-for "k" 0 40 (list
+          (b/s-mk "clk" "fake_clock" (b/jmap (list (cons "t" 1000))))
+          (b/s-new "c14" (list "mb" "MediaSlotController")
+            (list (b/rp (list "mb" "SENSOR_CAMERA"))
+                  (b/jmap (append (list (cons "capGranted" (b/jt)) (cons "getPermitState" (b/jfn nil nil (mk-permit (b/rp (list "mb" "SENSOR_CAMERA")) nil)))) (clk-opts "clk")))))
+          (b/s-let "q14" (b/jn))
+          (hop-let (list (b/s-start "_q" (list "c14" "handleDisposition") (list "user_stop")) (b/s-mut "q14" (b/r "_q"))))
+          (b/s-sync (list (b/s-start "p14" (list "c14" "start") (list (b/jmap (list (cons "fixtureSetup" (b/jafn nil (list (b/s-flush 4)) (b/jn))))))) (b/s-call0 "hop" (list (b/r "k")))))
+          (b/s-await "r14" (b/r "p14")) (b/s-flush 48) (b/s-await "" (b/r "q14")) (b/s-flush 8)
+          (b/s-if2 (b/rp (list "r14" "ok")) (list (b/s-inc "started" 1)) (list (b/s-inc "refused" 1)))
+          (b/s-if (b/jne (b/rp (list "c14" "slotState")) 0) (list (b/s-inc "bad" 1)))))
+        ;; A live microphone with an early audio context: no getUserMedia call once the stop has begun, and always a clean OFF.
+        (b/s-let "late" 0) (b/s-let "gums" 0) (b/s-let "stuck" 0)
+        (b/s-for "k" 0 40 (list
+          (b/s-mk "clk" "fake_clock" (b/jmap (list (cons "t" 1000))))
+          (b/s-new "c14" (list "mb" "MediaSlotController")
+            (list (b/rp (list "mb" "SENSOR_MIC"))
+                  (b/jmap (append (list (cons "capGranted" (b/jt)) (cons "mode" "live") (cons "getPermitState" (b/jfn nil nil (mk-permit (b/rp (list "mb" "SENSOR_MIC")) nil)))
+                                        (cons "createAudioContext" (mk-ctx-cb (list (cons "sampleRate" 48000))))
+                                        (cons "getUserMedia" (b/jafn nil (list (b/s-inc "gums" 1) (b/s-if (b/jne (b/rp (list "c14" "slotState")) 1) (list (b/s-inc "late" 1))) (b/s-throw "denied" "")) (b/jn))))
+                                  (clk-opts "clk")))))
+          (b/s-let "q14" (b/jn))
+          (hop-let (list (b/s-start "_q" (list "c14" "handleDisposition") (list "user_stop")) (b/s-mut "q14" (b/r "_q"))))
+          (b/s-sync (list (b/s-start "p14" (list "c14" "start") (list (b/jmap (list (cons "preCreateAudioCtx" (b/jt)))))) (b/s-call0 "hop" (list (b/r "k")))))
+          (b/s-await "" (b/r "p14")) (b/s-flush 48) (b/s-await "" (b/r "q14")) (b/s-flush 8)
+          (b/s-if (b/jor (list (b/rp (list "c14" "quarantined")) (b/jne (b/rp (list "c14" "slotState")) 0))) (list (b/s-inc "stuck" 1)))))
+        ;; A failed start never retires the cycle that replaced it.
+        (b/s-let "lost" 0)
+        (b/s-for "k" 0 24 (list
+          (b/s-mk "clk" "fake_clock" (b/jmap (list (cons "t" 1000))))
+          (b/s-new "c14" (list "mb" "MediaSlotController")
+            (list (b/rp (list "mb" "SENSOR_CAMERA"))
+                  (b/jmap (append (list (cons "capGranted" (b/jt)) (cons "getPermitState" (b/jfn nil nil (mk-permit (b/rp (list "mb" "SENSOR_CAMERA")) nil)))) (clk-opts "clk")))))
+          (b/s-let "p2" (b/jn))
+          (b/s-let "again" (b/jfn nil (list (b/s-call0 (list "c14" "grantCap") nil) (b/s-start "_p2" (list "c14" "start") nil) (b/s-mut "p2" (b/r "_p2"))) (b/jundef)))
+          (hop-let (list (b/s-call "_q" (list "c14" "handleDisposition") (list "user_stop")) (b/s-call0 (list "_q" "then") (list (b/r "again")))))
+          (b/s-sync (list (b/s-start "p14" (list "c14" "start") (list (b/jmap (list (cons "fixtureSetup" (b/jafn nil (list (b/s-throw "setup" "")) (b/jn)))))))
+                          (b/s-call0 "hop" (list (b/r "k")))))
+          (b/s-await "" (b/r "p14")) (b/s-flush 64) (b/s-await "r2" (b/r "p2")) (b/s-flush 8)
+          (b/s-if (b/jnot (b/jand (list (b/ropt (list "r2" "ok")) (b/jeq (b/rp (list "c14" "slotState")) 2)))) (list (b/s-inc "lost" 1)))))
+        ;; Oversized or padded input keeps each check's own result.
+        (b/s-imp "wi14" "examples/alien_os/desktop/web/desktop_wm_input.mjs") (b/s-imp "tm14" "examples/alien_os/desktop/web/desktop_v2_term.mjs")
+        (b/s-call "u1" (list "wi14" "validateBrowserUrl") (list (b/jcat (list (b/jparse "\"\\u00a0\"") "alien://os/shell" (b/jparse "\"\\u00a0\"")))))
+        (b/s-call "u2" (list "wi14" "validateBrowserUrl") (list (b/rep "a" 4194304))) (b/s-call "e2" (list "tm14" "evalTermSexp") (list (b/rep "1" 4194304)))
+        (b/s-imp "vb14" "examples/alien_os/desktop/web/desktop_browser_v16_bridge.mjs")
+        (b/s-call "u3" (list "wi14" "validateBrowserUrl") (list (b/jcat (list "alien://os/shell" (b/rep " " 80) "x"))))
+        (b/s-call "u4" (list "vb14" "validateV16LabUrl") (list (b/rep "a" 4194304)))
+        (b/s-call "pn" (list "mb" "verifyPngBytes") (list (b/u8 16777249)))
+        (b/s-new "gB" (list "dh14" "PresentationGate") nil) (b/s-let "ids" (b/jvec)) (b/s-let "owed" 0) (b/s-let "twice" 0)
+        (b/s-for "i" 0 40 (list (b/s-call "_d" (list "gB" "tryWriteCut") (list (funcall frame 1) view (b/jfn nil nil (b/jundef)))) (b/s-push "ids" (b/rp (list "_d" "drawId")))))
+        (b/s-each "i" (b/r "ids") (list (b/s-call "_s" (list "gB" "settleDraw") (list (b/r "i") "cancelled" view)) (b/s-if (b/rp (list "_s" "settledNow")) (list (b/s-inc "owed" 1)))
+                                        (b/s-call "_s" (list "gB" "settleDraw") (list (b/r "i") "cancelled" view)) (b/s-if (b/rp (list "_s" "settledNow")) (list (b/s-inc "twice" 1)))))
+        (b/s-new "g14" (list "dh14" "PresentationGate") nil) (b/s-call0 (list "g14" "installAuthority") (list 2 "ordinary" (b/jvec)))
+        (b/s-call "big" (list "g14" "tryWriteCut") (list (funcall frame 9007199254740992) view (b/jfn nil nil (b/jundef))))
+        (b/s-call "w14" (list "g14" "tryWriteCut")
+          (list (funcall frame 1) view (b/jfn nil (list (b/s-call0 (list "g14" "installAuthority") (list 3 "lock" (b/jvec)))) (b/jundef))))
+        (b/s-call "st14" (list "g14" "settleDraw") (list (b/rp (list "w14" "drawId")) "report" view))
+        (b/s-let "idx" (b/jstr (b/jlist (list (b/jmap (list (cons "id" 30) (cons "name" "mine.png") (cons "tag" "t") (cons "rgba" 5) (cons "content" "old")))))))
+        (b/s-let "nav14" (b/rp (list "global" "navigator")))
+        (b/s-let "dir14" (b/jmap (list (cons "getFileHandle" (b/jafn (list "n" "o") nil (b/jmap (list
+          (cons "getFile" (b/jafn nil nil (b/jmap (list (cons "text" (b/jafn nil nil (b/r "idx")))))))
+          (cons "createWritable" (b/jafn nil nil (b/jmap (list (cons "write" (b/jafn (list "d") (list (b/s-mut "idx" (b/r "d"))) (b/jundef)))
+                                                               (cons "close" (b/jafn nil nil (b/jundef))))))))))))))
+        (b/s-def-prop "global" "navigator" (b/jmap (list (cons "storage" (b/jmap (list (cons "getDirectory"
+          (b/jafn nil nil (b/jmap (list (cons "getDirectoryHandle" (b/jafn nil nil (b/r "dir14")))))))))))))
+        (b/s-new "ph" (list "mb" "OpfsPhotoStore") nil) (b/s-call "phB" (list "ph" "init") nil)
+        ;; A read error keeps the stored index.
+        (b/s-let "idx0" (b/r "idx"))
+        (b/s-set "dir14" "getFileHandle" (b/jafn nil nil (b/jmap (list (cons "getFile" (b/jafn nil (list (b/s-throw "busy" "NotReadableError")) (b/jn)))
+          (cons "createWritable" (b/jafn nil nil (b/jmap (list (cons "write" (b/jafn (list "d") (list (b/s-mut "idx" (b/r "d"))) (b/jundef))) (cons "close" (b/jafn nil nil (b/jundef)))))))))))
+        (b/s-new "phE" (list "mb" "OpfsPhotoStore") nil) (b/s-call "phEB" (list "phE" "init") nil) (b/s-let "kept" (b/jeq (b/r "idx") (b/r "idx0")))
+        ;; A valid index above the 4 MiB call limit still loads its first 24 rows.
+        (b/s-let "row14" (b/jcat (list "{\"id\":7,\"name\":\"big.png\",\"content\":\"" (b/rep "z" 1000) "\"}")))
+        (b/s-let "idx" (b/jcat (list "[" (b/rep (b/jcat (list (b/r "row14") ",")) 5000) (b/r "row14") "]")))
+        (b/s-set "dir14" "getFileHandle" (b/jafn nil nil (b/jmap (list (cons "getFile" (b/jafn nil nil (b/jmap (list (cons "text" (b/jafn nil nil (b/r "idx")))))))))))
+        (b/s-new "phG" (list "mb" "OpfsPhotoStore") nil) (b/s-call "phGB" (list "phG" "init") nil) (b/s-call "phGL" (list "phG" "list") nil)
+        (b/s-def-prop "global" "navigator" (b/r "nav14")) (b/s-call "phL" (list "ph" "list") nil)
+        (b/s-call "up" (list "ph" "updateItem") (list 30 (b/jmap (list (cons "content" 42) (cons "tag" (b/jn)) (cons "name" "x.png")))))
+        (b/s-outs (list (cons "bad" (b/r "bad")) (cons "started" (b/r "started")) (cons "refused" (b/r "refused"))
+          (cons "late" (b/r "late")) (cons "gums" (b/r "gums")) (cons "stuck" (b/r "stuck")) (cons "lost" (b/r "lost"))
+          (cons "url" (b/jor (list (b/ropt (list "u1" "url")) ""))) (cons "urlBig" (b/rp (list "u2" "code"))) (cons "urlTail" (b/rp (list "u3" "reason"))) (cons "urlV16" (b/rp (list "u4" "code")))
+          (cons "bigRows" (b/jlen (b/r "phGL"))) (cons "bigBackend" (b/r "phGB")) (cons "termBig" (b/rp (list "e2" "err"))) (cons "pngBig" (b/rp (list "pn" "reason")))
+          (cons "owed" (b/r "owed")) (cons "twice" (b/r "twice")) (cons "kept" (b/r "kept")) (cons "backendErr" (b/r "phEB")) (cons "backend" (b/r "phB")) (cons "rows" (b/jlen (b/r "phL"))) (cons "big" (b/rp (list "big" "written"))) (cons "ag" (b/rp (list "g14" "authorityGen"))) (cons "cls" (b/rp (list "g14" "permittedClass")))
+          (cons "q" (b/rp (list "st14" "qualified"))) (cons "tag" (b/rp (list "up" "item" "tag"))) (cons "content" (b/rp (list "up" "item" "content"))))))))
+
+  ;; Build complete 14-group ops list for desktop_media_v2_e2e.aln.
   (def build-media-ops () -> (list any)
     (list (cons "g1" (op-g1)) (cons "g2" (op-g2)) (cons "g3" (op-g3)) (cons "g4" (op-g4))
           (cons "g5" (op-g5)) (cons "g6" (op-g6)) (cons "g7" (op-g7)) (cons "g8" (op-g8))
           (cons "g9" (op-g9)) (cons "g10" (op-g10)) (cons "g11" (op-g11)) (cons "g12" (op-g12))
-          (cons "g13" (append (op-g13-af) (append (op-g13-df) (append (op-g13-ghl) (append (op-g13-ijk) (op-g13-l))))))))
+          (cons "g13" (append (op-g13-af) (append (op-g13-df) (append (op-g13-ghl) (append (op-g13-ijk) (op-g13-l))))))
+          (cons "g14" (op-g14))))
 )

@@ -9,6 +9,7 @@ export const SYNC_ATTACK_KINDS = Object.freeze([
   ['oneshot_burn', 'ONESHOT Cap Replay', 'ERR_ONESHOT', 'Burn CAP-FLAG-ONESHOT on 1st export, then replay 2nd export + fetch-blob'],
 ].map(([id, label, expectCode, summary]) => ({ id, label, expectCode, summary })));
 export const EXPECTED_FS_SYNC_EXPORTS = Object.freeze('memory,fs_sync_req_ptr,fs_sync_cmd,fs_sync_resp_ptr,fs_sync_resp_len,fs_sync_reset,alien_wasm_alloc,alien_wasm_free,alien_wasm_reset,alien_abi_version,alien_last_error,alien_wasm_gc_stress,alien_wasm_gc_stress_count,alien_out_ptr,alien_out_len,alien_out_reset,alien_exit_code,alien_lib_init,alien_lib_thread_detach,alien_lib_thread_trim,alien_gc_stats,alien_lib_shutdown'.split(','));
+export const attackVerdict = (k, r) => ({ ...r, expected_code: k.expectCode, exact_match: Boolean(r?.ok && r?.control_ok && r?.blocked && r?.code === k.expectCode && r?.probe_target_unchanged) });
 const EXP_SET = new Set(EXPECTED_FS_SYNC_EXPORTS), SENTINELS = { [-1n]: ['ERR_ARG', 'Wasm rejected request argument or JSON syntax'], [-3n]: ['ERR_SIZE', 'Wasm response exceeded max_resp_bytes cap'],
   [-4n]: ['ERR_NOMEM', 'Wasm linear-memory buffer allocation failed'] };
 export const mapWasmSentinel = (r) => { const m = SENTINELS[r]; return m ? { ok: false, code: m[0], detail: m[1] } : { ok: false, code: 'ERR_STATE', detail: `Wasm returned error sentinel ${String(r)}` }; };
@@ -54,7 +55,5 @@ export class AlienFsSyncBridge {
   putNodeA(label, text, syncable = true, ex = {}) { const t = String(text ?? ''); if (TE.encode(t).byteLength > MAX_TXT) return Promise.resolve({ ok: false, code: 'ERR_SIZE', detail: `note text exceeds ${MAX_TXT} UTF-8 bytes` });
     return this.execCmd({ op: 'put_a', label: String(label ?? ''), text: t, syncable: Boolean(syncable), ...(Number.isSafeInteger(ex?.max_resp_bytes) && ex.max_resp_bytes >= 1 ? { max_resp_bytes: ex.max_resp_bytes } : {}) }); }
   runAttackProbe(kind, isolated = true) { return this.execCmd({ op: 'attack_probe', kind: String(kind || ''), isolated: Boolean(isolated) }); }
-  async runAllAttackProbes() { const out = [];
-    for (const k of SYNC_ATTACK_KINDS) { const r = await this.runAttackProbe(k.id, true);
-      out.push({ ...r, expected_code: k.expectCode, exact_match: Boolean(r?.ok && r?.control_ok && r?.blocked && r?.code === k.expectCode && r?.probe_target_unchanged) }); } return out; }
+  async runAllAttackProbes() { const out = []; for (const k of SYNC_ATTACK_KINDS) out.push(attackVerdict(k, await this.runAttackProbe(k.id, true))); return out; }
 }

@@ -1,0 +1,72 @@
+;;; examples/alien_os/desktop/desktop_ui_gate.aln -- Pure presentation gate of the desktop canvas.
+;;;
+;;; Admits at most one in-flight framebuffer write, only for the live authority generation, permitted frame
+;;; class, verified TCB strip and required indicators, and settles every draw exactly once. State is a JSON
+;;; object owned by the host; view snapshots cross as opaque signature strings.
+
+(module desktop_ui_gate
+  (export gate-install gate-admit gate-settle)
+
+  (import os.ui_json_lite :as json)
+  (import desktop_ui_vnode :as v)
+
+  ;; True when every string of req[i..n) occurs in vector inds.
+  (def- in-vec-p ((x any) (xs (vec any)) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((equal x (at xs i)) t) (t (in-vec-p x xs (fx+ i 1) n))))
+  (def- covers-p ((req (vec any)) (inds (vec any)) (i i64)) -> bool
+    (cond ((fx>= i (len req)) t) ((in-vec-p (at req i) inds 0 (len inds)) (covers-p req inds (fx+ i 1))) (t nil)))
+
+  ;; Mark every open draw that the new authority no longer covers as retired by takeover.
+  (def- retire-loop ((ks (list str)) (ds (map str any)) (ag i64) (cls str) (req (vec any))) -> (map str any)
+    (if (null ks) ds
+      (let ((d (get ds (car ks))))
+        (retire-loop (cdr ks)
+          (if (or (v/gb d "settled") (and (fx= (v/gi d "ag" 0) ag) (equal (v/gs d "cls" "") cls) (covers-p req (v/gv d "inds") 0))) ds
+            (put ds (car ks) (put d "retired" t)))
+          ag cls req))))
+
+  ;; Install a new authority; the active draw is cancelled at once when the takeover retired it.
+  (def gate-install ((s (map str any)) (ag i64) (cls str) (req any)) -> any
+    (if (or (fx< ag (v/gi s "authorityGen" 1)) (not (v/one-of cls (list "ordinary" "lock" "neutral" "emergency" "teardown"))) (not (vecp req))) nil
+      (let* ((ds (retire-loop (map-keys (v/gm s "draws")) (v/gm s "draws") ag cls req)) (act (v/gi s "activeDrawId" 0)) (k (str act))
+             (s1 (put (put (put (put s "authorityGen" ag) "permittedClass" cls) "required" req) "draws" ds)))
+        (if (and (has ds k) (v/gb (get ds k) "retired") (not (v/gb (get ds k) "settled"))) (get (gate-settle s1 act "cancelled" "" nil) "s") s1))))
+
+  ;; Bound the draw table: keep the open written draw and the last 8 settled ids.
+  (def- prune-loop ((ks (list str)) (ds (map str any)) (nxt i64)) -> (map str any)
+    (if (null ks) ds
+      (prune-loop (cdr ks) (if (and (v/gb (get ds (car ks)) "settled") (fx> (fx- nxt (string-to-number (car ks))) 8)) (del ds (car ks)) ds) nxt)))
+
+  ;; prune-loop over every id.
+  (def- prune-draws ((ds (map str any)) (nxt i64)) -> (map str any) (prune-loop (map-keys ds) ds nxt))
+
+  ;; Decide one framebuffer write; f carries ag, cls, sub, strip, inds (null when malformed), occluded and view.
+  (def gate-admit ((s (map str any)) (f (map str any))) -> (map str any)
+    (let* ((id (v/gi s "nextDrawId" 1)) (ag (v/gi f "ag" -1)) (agk (str ag)) (hw (v/gm s "hwm")) (sub (v/gi f "sub" -1)) (inds (v/gv f "inds"))
+           (miss (or (not (vecp (get f "inds"))) (not (covers-p (v/gv s "required") inds 0)))) (strip (v/gb f "strip")) (occ (v/gb f "occluded"))
+           (busy (not (fx= (v/gi s "activeDrawId" 0) 0)))
+           (ok (and (fx= ag (v/gi s "authorityGen" 1)) (equal (v/gs f "cls" "") (v/gs s "permittedClass" "")) (fx> sub (v/gi hw agk 0)) (fx<= sub 9007199254740991) strip (not miss) (not busy) (not occ)))
+           (why (cond (ok "WRITTEN") (occ "PANEL_OCCLUDED") ((not strip) "STRIP_UNVERIFIED") (miss "MISSING_INDICATOR") (busy "SLOT_BUSY") (t "RETIRED")))
+           (d (map "ag" ag "cls" (v/gs f "cls" "") "inds" inds "written" t "settled" (json/json-false) "view" (v/gs f "view" "") "qual" (v/jnot-p (v/gb f "qualified"))))
+           ;; The caller settles refused draws itself; only a written draw enters the table.
+           (s0 (put s "nextDrawId" (fx+ id 1))) (s1 (if ok (put s0 "draws" (prune-draws (put (v/gm s "draws") (str id) d) (fx+ id 1))) s0)))
+      (map "ok" (v/jnot-p ok) "drawId" id "reason" why
+           "s" (if ok (put (put (put s1 "activeDrawId" id) "writtenFrames" (fx+ (v/gi s "writtenFrames" 0) 1)) "hwm" (trim-hwm (put hw agk sub) agk))
+                 (put s1 "rejectedCount" (fx+ (v/gi s "rejectedCount" 0) 1))))))
+
+  ;; Keep at most 8 per-authority submission watermarks, dropping the lowest generations first.
+  (def- min-key ((ks (list str)) (best i64)) -> i64
+    (if (null ks) best (let ((k (string-to-number (car ks)))) (min-key (cdr ks) (if (or (fx< best 0) (fx< k best)) k best)))))
+  (def- trim-hwm ((m (map str any)) (keep str)) -> (map str any)
+    (if (fx<= (len (map-keys m)) 8) m
+      (let ((k (str (min-key (map-keys m) -1)))) (if (equal k keep) m (trim-hwm (del m k) keep)))))
+
+  ;; Settle draw id exactly once. A report qualifies only an unretired written frame seen under one unchanged qualified view.
+  (def gate-settle ((s (map str any)) (id i64) (kind str) (view str) (qual bool)) -> (map str any)
+    (let* ((k (str id)) (ds (v/gm s "draws")) (d (if (has ds k) (get ds k) nil)))
+      (if (or (null d) (v/gb d "settled")) (map "s" s "ret" (map "settledNow" (json/json-false) "qualified" (json/json-false)))
+        (let* ((ds1 (prune-draws (put ds k (map "settled" t "n" (fx+ (v/gi d "n" 0) 1))) (v/gi s "nextDrawId" 1)))
+               (s1 (put (put s "draws" ds1) "settledDraws" (fx+ (v/gi s "settledDraws" 0) 1))) (w (v/gb d "written")))
+          (map "s" (if (fx= (v/gi s "activeDrawId" 0) id) (put s1 "activeDrawId" 0) s1)
+               "ret" (map "settledNow" t "written" (v/jnot-p w)
+                          "qualified" (v/jnot-p (and (equal kind "report") w (not (v/gb d "retired")) qual (v/gb d "qual") (equal view (v/gs d "view" "-")))))))))))

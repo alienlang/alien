@@ -28,7 +28,7 @@
         "desktop_wireless_bridge.mjs"
         "alien-key-icon-dark.svg" "desktop_vault_bridge.mjs" "desktop_vault_runtime.mjs" "desktop_vault_ui.mjs" "desktop_vault_worker.mjs"
         "desktop_worker.mjs" "desktop_worklet.mjs"
-        "alien_os_desktop.wasm" "alien_browser_v16.wasm" "alien_audio_dsp.unshared.wasm" "wireless_lab.wasm"
+        "alien_os_desktop.wasm" "alien_desktop_ui.wasm" "alien_browser_v16.wasm" "alien_audio_dsp.unshared.wasm" "wireless_lab.wasm"
         "vaultd.wasm" "vaultd_v2.wasm" "vaultd_pq.wasm" "alien_fs_sync.wasm"
         "alien_pkg_verify.wasm" "alien_calc.wasm" "alien_calc.aospkg2" "store_anchor.json" "store_cids.json"
         "alien_files.wasm" "alien_term.wasm" "alien_browser.wasm"
@@ -324,7 +324,7 @@
              (fx= (byte raw 6) 0) (fx= (byte raw 7) 0))
         (cat "invalid wasm 1.0 magic/version in " fname))
   (let ((sc (scan-wasm-secs raw 8 0 0 0)))
-    (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_browser_v16.wasm")
+    (if (or (equal fname "alien_os_desktop.wasm") (equal fname "alien_desktop_ui.wasm") (equal fname "alien_browser_v16.wasm")
             (equal fname "alien_audio_dsp.unshared.wasm") (equal fname "wireless_lab.wasm")
             (equal fname "vaultd.wasm") (equal fname "vaultd_v2.wasm") (equal fname "vaultd_pq.wasm") (equal fname "alien_fs_sync.wasm")
             (equal fname "alien_pkg_verify.wasm"))
@@ -486,6 +486,12 @@
          (_kf (need (equal (get kern "file") "alien_os_desktop.wasm") "desktop_manifest.json kernel.file mismatch"))
          (_kc (need (equal (get kern "cid") (get krec "sha256")) "desktop_manifest.json kernel.cid mismatch"))
          (_kb (need (equal (get kern "bytes") (get krec "bytes")) "desktop_manifest.json kernel.bytes mismatch"))
+         (dui (get dman "desktop_ui"))
+         (_um (need (mapp dui) "desktop_manifest.json missing desktop_ui object"))
+         (urec (get files "alien_desktop_ui.wasm"))
+         (_uf (need (equal (get dui "file") "alien_desktop_ui.wasm") "desktop_manifest.json desktop_ui.file mismatch"))
+         (_uc (need (equal (get dui "cid") (get urec "sha256")) "desktop_manifest.json desktop_ui.cid mismatch"))
+         (_ub (need (equal (get dui "bytes") (get urec "bytes")) "desktop_manifest.json desktop_ui.bytes mismatch"))
          (bv16 (get dman "browser_v16"))
          (_bm (need (mapp bv16) "desktop_manifest.json missing browser_v16 object"))
          (adsp (get dman "audio_dsp"))

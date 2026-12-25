@@ -2,21 +2,22 @@
 // Zero HTML sinks; offloads launch/commit/frames/WM/hit-test/URL-policy/Attack-Lab to Pure-Alien Wasm32.
 
 import { WorkletCreditController, UI_PCM_WORKLET_CREDITS } from './desktop_worklet.mjs';
-import { isSafeInt, detectFramedRo, InputNormalizer, clampWindowBounds, computeMaximizeGeom, defaultWinGeom, ALLOWED_BROWSER_PAGES, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim, maximizeWindowForShim,
-  restoreWindowForShim, snapWindowForShim, handleCanvasPointerForShim, handleRoutedKeyForShim } from './desktop_wm_input.mjs';
+import { InputNormalizer, validateBrowserUrl, navigateBrowserForShim, stepBrowserHistoryForShim, maximizeWindowForShim, restoreWindowForShim, snapWindowForShim,
+  handleCanvasPointerForShim, handleRoutedKeyForShim, hitDownForShim, overlayUpForShim, runEffects } from './desktop_wm_input.mjs';
 import { OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob, resolveFileTarget, createFilesEntryViaBridge, saveFileEditViaBridge, deleteFilesEntryViaBridge, exportCurrentPngViaBridge, decodeFilesTilesViaBridge,
   captureCameraSnapshotViaBridge, playSpeakerChimeViaBridge, ensureCertifiedWorkerViaBridge, refreshViaWorkerViaBridge } from './desktop_media_bridge.mjs';
 import { DesktopFsBridge } from './desktop_fs_bridge.mjs';
 import { AlienFsSyncBridge, SYNC_ATTACK_KINDS } from './desktop_fs_sync_bridge.mjs';
 import { mountFsLabPanel } from './desktop_fs_lab_ui.mjs';
 import { AlienVaultBridge, mountAlienKeyPanel } from './desktop_vault_bridge.mjs';
-import { ERR_STATE, isHex64, bytesToHex, fetchVerifiedWasm, qualifyView, WasmDesktopKernel, PresentationGate, computeStageDims, measureLiveView, mountRecoveryControls } from './desktop_core.mjs';
+import { bytesToHex, computeStageDims, detectFramedRo, ERR_STATE, fetchVerifiedWasm, initDesktopUi, isHex64, isSafeInt, measureLiveView, mountRecoveryControls, posNum, PresentationGate, qualifyView, ui,
+  WasmDesktopKernel } from './desktop_core.mjs';
 import { ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel } from './desktop_attack_lab.mjs';
 import { V16_LAB_URL, V16_PRESETS, validateV16LabUrl, AlienBrowserV16Bridge, mountBrowserV16Panel } from './desktop_browser_v16_bridge.mjs';
 import { createV2Shell } from './desktop_v2_shell.mjs';
 
 export {
-  isSafeInt, detectFramedRo, qualifyView, InputNormalizer, clampWindowBounds, computeMaximizeGeom, ALLOWED_BROWSER_PAGES, validateBrowserUrl,
+  isSafeInt, detectFramedRo, qualifyView, InputNormalizer, validateBrowserUrl,
   OpfsPhotoStore, DecoderPoolController, verifyPngBytes, buildExportPngBlob, WasmDesktopKernel, PresentationGate, mountRecoveryControls,
   ATTACK_SCENARIOS, runAttackScenario, runAllAttackScenarios, mountAttackLabPanel, V16_LAB_URL, V16_PRESETS, validateV16LabUrl,
   AlienBrowserV16Bridge, mountBrowserV16Panel, SYNC_ATTACK_KINDS, AlienFsSyncBridge, mountFsLabPanel,
@@ -29,7 +30,7 @@ const APP_META = { 'alien-files': { dom: 3, workerKey: 'alien_files', label: 'Al
 export const isLoopbackHostname = (h) => h === '127.0.0.1' || h === 'localhost' || h === '[::1]';
 export function createViewportSyncCoalescer(onSync, rafFn = (cb) => requestAnimationFrame(cb)) {
   let pending = false, cancelled = false;
-  return { schedule() { if (pending || cancelled) return false; pending = true; rafFn(() => { pending = false; if (!cancelled) onSync(); }); return true; }, cancel() { cancelled = true; pending = false; }, isPending() { return pending; } };
+  return { schedule() { if (pending || cancelled) return false; pending = true; rafFn(() => { pending = false; if (!cancelled) onSync(); }); return true; }, cancel() { cancelled = true; pending = false; } };
 }
 
 export class DesktopHostShim {
@@ -68,7 +69,7 @@ export class DesktopHostShim {
   }
   _installAndRender(r, cls, { ag = r.authority_gen, sub = r.submission_id, w = r.fb_w, h = r.fb_h, stripOk = r.strip_verified === true, force = true } = {}) {
     const req = Array.isArray(r.required_indicators) ? r.required_indicators : [];
-    if (force || ag > this.gate.authorityGen || cls !== this.gate.permittedClass || req.join(',') !== [...this.gate.requiredIndicators].join(',')) this.gate.installAuthority(ag, cls, req);
+    if (force || ag > this.gate.authorityGen || cls !== this.gate.permittedClass || req.join(',') !== this.gate.requiredIndicators.join(',')) this.gate.installAuthority(ag, cls, req);
     return this.renderCurrentFramebuffer(w, h, cls, sub, ag, stripOk, r.indicators || []);
   }
   _nextHostNowMs(minMs) {
@@ -129,7 +130,7 @@ export class DesktopHostShim {
       const r = (this.lastBoot = this.kernel.boot(this._nextUiBootId++, { w, h, now_ms: this._resolveNow(nowMs), framed_ro: this.framedRo, fs_mode: this.fsMode }));
       this.kernel.bindAppPort('shim:files', { ep: 'alien-files' }); this.kernel.bindAppPort('shim:inspector', { ep: 'sec-inspector' });
       this.framedRo = Boolean(r.framed_ro); if (this.framedRo) this.opfs.setReadOnly(true); this.locked = r.lock_state !== 1; this._setPendingHandoff(this.framedRo ? 'none' : r.pending_handoff, this.locked ? 'lock' : 'none');
-      const dpr = this.measureViewFn()?.dpr; if (typeof dpr === 'number' && Number.isFinite(dpr) && dpr > 0) this._lastDpr = dpr; this.curW = r.fb_w || w; this.curH = r.fb_h || h;
+      this._lastDpr = posNum(this.measureViewFn()?.dpr, this._lastDpr); this.curW = r.fb_w || w; this.curH = r.fb_h || h;
       this._installAndRender(r, this.framedRo ? 'teardown' : 'lock', { ag: r.authority_gen || 1, sub: r.submission_id || 1, w: this.curW, h: this.curH, stripOk: r.strip_verified === true && r.ok === true });
       this._notifyStatus(this.framedRo ? 'Read-Only (Framed)' : 'Locked'); return r;
     });
@@ -144,15 +145,14 @@ export class DesktopHostShim {
         view_epoch: isSafeInt(snap1?.viewEpoch) ? snap1.viewEpoch : this.input.viewEpoch, now_ms: lockOrN ? this._lastHostNowMs : (typeof requestAnimationFrame === 'function' ? this._nextHostNowMs() : this._lastHostNowMs) });
       if (lockOrN) this.lastHandoff = rep; if (needOv) this.lastOverlayPresent = rep;
       if (rep?.ok && !this.halted && !this.framedRo && authGen === this.gate.authorityGen) {
-        if (cls === 'neutral' && rep.latched === true && rep.lock_state === 1) { if (this.gate.installAuthority(authGen, 'ordinary', [...this.gate.requiredIndicators])) { this.locked = false; this._clearHandoff();
-          if (this.fsMode === 'live') this._guardKernel(() => this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0])); this._notifyStatus('Unlocked'); this._emitTelemetry();
-          if (this._staleFsSurfaces) queueMicrotask(() => this._retireFsSurfaces()); } }
-        else { this.locked = rep.lock_state !== 1;
-          if (cls === 'lock' && rep.latched === true && (rep.lock_state === 0 || rep.lock_state === 2)) { this._clearHandoff();
-            if (rep.lock_state === 2) { this._notifyStatus('Locked');
-              this._emitTelemetry(); } } else if (lockOrN && !sr.qualified && !rep.latched && snap1?.qualified === true && this.pendingHandoffKind !== 'none' &&
-                this._handoffRetryCount < 8) { if (this._scheduleViewportSync) this._scheduleViewportSync();
-            else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (!this.destroyed) this.syncViewportChange(this.curW, this.curH, this.measureViewFn()); }); } }
+        const plan = ui('settle', { rep: { lock_state: rep.lock_state, latched: rep.latched === true }, s: { cls, qualified: sr.qualified === true, viewQualified: snap1?.qualified === true, pending: this.pendingHandoffKind,
+          retries: this._handoffRetryCount } });
+        if (plan !== 'unlock') this.locked = rep.lock_state !== 1; if (plan === 'locked' || plan === 'handoff_done') this._clearHandoff(); if (plan === 'locked') { this._notifyStatus('Locked'); this._emitTelemetry(); }
+        if (plan === 'unlock' && this.gate.installAuthority(authGen, 'ordinary', this.gate.requiredIndicators)) { this.locked = false; this._clearHandoff();
+          if (this.fsMode === 'live') this._guardKernel(() => this._appExec('sec-inspector', 'ui_inspect', [1, 1, 0]));
+          this._notifyStatus('Unlocked'); this._emitTelemetry(); if (this._staleFsSurfaces) queueMicrotask(() => this._retireFsSurfaces()); }
+        if (plan === 'retry') { if (this._scheduleViewportSync) this._scheduleViewportSync(); else if (typeof requestAnimationFrame === 'function') requestAnimationFrame(() => { if (!this.destroyed) this.syncViewportChange(this.curW,
+          this.curH, this.measureViewFn()); }); }
       }
     }
     if (!this.halted && this.deferredRender && this.gate.activeDrawId === 0) { const d = this.deferredRender; this.deferredRender = null;
@@ -200,14 +200,12 @@ export class DesktopHostShim {
   syncViewportChange(w, h, view) {
     if (this.destroyed || this.halted) return { ok: false, recomposed: false, reason: 'stopped' }; if (!view || typeof view !== 'object') return { ok: false, recomposed: false, reason: 'bad_view' };
     if (!view.top && !this.framedRo) { this.latchLateFramedRo(); return { ok: true, recomposed: true, reason: 'framed_ro' }; }
-    const prevQ = this._lastViewQualified, curQ = Boolean(view.qualified), curDpr = typeof view.dpr === 'number' && Number.isFinite(view.dpr) && view.dpr > 0 ? view.dpr : 0;
-    const dprChg = curDpr > 0 && this._lastDpr > 0 && Math.abs(curDpr - this._lastDpr) > 0.001; if (curDpr > 0) this._lastDpr = curDpr;
-    const dimsChg = (isSafeInt(w) && isSafeInt(h) && (w !== this.curW || h !== this.curH)) || dprChg, hoPend = !this.framedRo && (this.pendingHandoffKind === 'neutral' || this.pendingHandoffKind === 'lock');
-    if (!(hoPend && curQ && this.gate.activeDrawId !== 0)) this._lastViewQualified = curQ;
-    if (dimsChg || (hoPend && curQ && prevQ === false && this.gate.activeDrawId === 0 && this._handoffRetryCount < 8)) { if (!dimsChg) this._handoffRetryCount++;
-      const rec = this.recomposeViewport(isSafeInt(w) && isSafeInt(h) ? w : this.curW, isSafeInt(w) && isSafeInt(h) ? h : this.curH, dprChg ? { viewEpochBumped: true } : {}); this.input.measureView(this.measureViewFn());
-      return { ok: true, recomposed: true, reason: dimsChg ? 'resize' : 'handoff_retry', rec }; }
-    this.input.measureView(view); return { ok: true, recomposed: false, reason: 'noop' };
+    const curQ = Boolean(view.qualified), curDpr = posNum(view.dpr, 0), dprChg = curDpr > 0 && this._lastDpr > 0 && Math.abs(curDpr - this._lastDpr) > 0.001, dims = isSafeInt(w) && isSafeInt(h); if (curDpr > 0) this._lastDpr = curDpr;
+    const { act: reason, keepQ } = ui('viewport', { pending: this.pendingHandoffKind, framedRo: this.framedRo, curQ, prevUnqualified: this._lastViewQualified === false, drawing: this.gate.activeDrawId !== 0,
+      retries: this._handoffRetryCount,
+      dimsChanged: (dims && (w !== this.curW || h !== this.curH)) || dprChg }); if (!keepQ) this._lastViewQualified = curQ; if (reason === 'noop') { this.input.measureView(view); return { ok: true, recomposed: false, reason }; }
+    if (reason === 'handoff_retry') this._handoffRetryCount++; const rec = this.recomposeViewport(dims ? w : this.curW, dims ? h : this.curH, dprChg ? { viewEpochBumped: true } : {}); this.input.measureView(this.measureViewFn());
+      return { ok: true, recomposed: true, reason, rec };
   }
   triggerSak(viewEpoch = 1) { return (this.halted || this.framedRo) ? { ...ERR_STATE } : this._guardKernel(() => { this._clearTransientInput(); this._overlayOpenSubId = 0; this._fenceSubsystems();
     const r = this.kernel.execHostOp('ui_host_sak', [1, viewEpoch], this._nextHostNowMs());
@@ -245,16 +243,7 @@ export class DesktopHostShim {
       const t = isSafeInt(nowMs) ? Math.max(nowMs, this._lastHostNowMs + 1) : this._nextHostNowMs(); this._lastHostNowMs = Math.max(this._lastHostNowMs, t);
       const r = this.kernel.execHostCtrl({ op: 'host_overlay_action', action, item, now_ms: t, view_epoch: this.input.viewEpoch }); if (!r?.ok) return r;
       this._overlayOpenSubId = 0; this.overlayPress = null; this._presentKernelFrame(r);
-      if (r.decision === 'launch' && r.launch_app) this.launchApp(r.launch_app);
-      else if (r.decision === 'allowed' && r.cam_live) { this.camFrames++; this._refreshPicAndInspector(); void this.v2Shell?.startSensorSlot?.(3); this._notifyStatus('Camera LIVE (TCB CAM pill ON)'); }
-      else if (r.decision === 'allowed' && r.mic_live) { this._refreshPicAndInspector(); void this.v2Shell?.startSensorSlot?.(4); this._notifyStatus('Mic LIVE (TCB MIC pill ON)'); }
-      else if (r.decision === 'allowed' && r.photo_granted) { this.photoGranted = r.photo_granted; const m = this.opfs.getItem(r.photo_granted); if (m) this.picSelectedItemId = m.id; this._refreshAppFrame('alien-pic');
-        this._notifyStatus(`Photo granted: ${r.photo_granted}`); }
-      else if (r.decision === 'revoked') { this.authEpoch++; this._refreshPicAndInspector(); this._notifyStatus(`Revoked grant #${r.revoked_ref}`); }
-      else if (r.decision === 'sak_lock') return this.triggerSak(this.input.viewEpoch);
-      else if (r.decision === 'stop_cam') { this.authEpoch++; void this.v2Shell?.stopSensorSlot?.(3, 'user_stop'); this._refreshPicAndInspector(); this._notifyStatus('Camera stopped'); }
-      else if (r.decision === 'open_inspector') this.launchApp('sec-inspector');
-      return r;
+      if (r.decision === 'sak_lock') return this.triggerSak(this.input.viewEpoch); runEffects(this, ui('overlay_done', r)); return r;
     });
   }
   _refreshAppFrame(ep, commitSub = false) {
@@ -283,7 +272,8 @@ export class DesktopHostShim {
     return this._guardKernel(() => { const r = this.kernel.execHostCtrl({ op: 'host_framed_latch', cam_ind: cam, mic_ind: mic });
       if (r.ok) { this.curW = r.fb_w; this.curH = r.fb_h; this._installAndRender(r, 'teardown'); this._notifyStatus('Read-Only (Framed)'); } return r; }); }
   haltTrap(reason = 'kernel trap') {
-    this._hideDrawers(); this.halted = true; this.stopTickTimer(); this.deferredRender = null; this._clearHandoff(); this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []); this.teardownMediaAndWorkers();
+    this._hideDrawers(); this.halted = true; this.stopTickTimer(); this.deferredRender = null; this._clearHandoff(); this.teardownMediaAndWorkers();
+    try { this.gate.installAuthority(this.gate.authorityGen + 100, 'emergency', []); } catch (_) { this.gate.forceEmergency(); }
     this._notifyStatus('Halted');
     if (this.canvas && this.ctx) { this.ctx.fillStyle = '#1c1010'; this.ctx.fillRect(0, 0, this.canvas.width || 512, this.canvas.height || 300); this.ctx.fillStyle = '#f85149'; this.ctx.font = 'bold 16px monospace';
       this.ctx.fillText('AlienOS Halted (Emergency Takeover)', 16, 48); this.ctx.fillStyle = '#f0f6fc'; this.ctx.font = '13px monospace'; this.ctx.fillText(`Reason: ${String(reason).slice(0, 48)}`, 16, 76);
@@ -295,13 +285,16 @@ export class DesktopHostShim {
 Object.assign(DesktopHostShim.prototype, {
   _writable() { return !this.halted && !this.framedRo && !this.locked; }, _guardWritable(fn) { return this._writable() ? this._guardKernel(fn) : { ...ERR_STATE }; },
   _clearHandoff() { this.pendingHandoffKind = 'none'; this._handoffRetryCount = 0; }, _setPendingHandoff(p, fb) { this.pendingHandoffKind = (p === 'lock' || p === 'neutral' || p === 'none') ? p : fb; this._handoffRetryCount = 0; },
-  _fenceSubsystems() { this._hideDrawers(); this.alienVault?.onLockFence(); this.fsSync?.onLockFence(); this.v2Shell?.onLockFence(); this._stopMediaAndAudio(); },
+  // Each fence runs even when an earlier one fails.
+  _fenceSubsystems() { for (const f of [() => this._hideDrawers(), () => this.alienVault?.onLockFence(), () => this.fsSync?.onLockFence(), () => this.v2Shell?.onLockFence(), () => this._stopMediaAndAudio()]) try { f(); } catch (e) { this.lastFenceError = String(e?.message || e); } },
   _findAppBySid(sid) { for (const [ep, info] of this.appWindows.entries()) if (info.sid === sid) return [ep, info]; return [null, null]; },
   _applyManifest(m) { this.manifest = m; this.browserV16.setManifest(m); this.alienVault.setManifest(m); if (this.fsSync) this.fsSync.manifest = m; },
   _resolveNow(ms) { return isSafeInt(ms) && ms >= 0 ? (this._perfDelta = this._wallDelta = null, this._lastHostNowMs = Math.max(this._lastHostNowMs, ms)) : this._nextHostNowMs(); },
   _appExec(ep, op, args) { return this.kernel.execJson({ ep, inc: 1, dom: ep, gen: 1, req_id: this.appReqIds[ep]++, body: JSON.stringify({ op, args }) }); },
   _recomposeCurrentStage(opts) { const d = this.measureStageDimsFn ? this.measureStageDimsFn() : { cw: this.curW, ch: this.curH }; return this.recomposeViewport(d.cw, d.ch, opts); },
-  _frameClassOf(r) { return r.qstate !== 0 ? 'emergency' : (this.framedRo ? 'teardown' : (r.lock_state === 4 ? 'neutral' : (this.locked ? 'lock' : 'ordinary'))); },
+  _frameClassOf(r) { return ui('frame_class', { r: { qstate: r.qstate, lock_state: r.lock_state }, framedRo: this.framedRo, locked: this.locked }); },
+  _hitDown(rec) { hitDownForShim(this, rec); }, _overlayUp(x, y, p) { overlayUpForShim(this, x, y, p); }, _bump(k) { this[k]++; }, _startSensor(id) { void this.v2Shell?.startSensorSlot?.(id); },
+  _stopSensor(id) { void this.v2Shell?.stopSensorSlot?.(id, 'user_stop'); }, _grantPhoto(n) { this.photoGranted = n; const m = this.opfs.getItem(n); if (m) this.picSelectedItemId = m.id; this._refreshAppFrame('alien-pic'); },
   startTickTimer(ms = 1000) { if (this._tickTimer === null) { this._tickTimer = setInterval(() => { if (this.halted) this.stopTickTimer(); else { this.tickHost(); this._emitTelemetry(); } }, Math.max(10, isSafeInt(ms) ? ms : 1000));
     this._tickTimer?.unref?.(); } },
   stopTickTimer() { if (this._tickTimer !== null) { clearInterval(this._tickTimer); this._tickTimer = null; } },
@@ -378,7 +371,6 @@ Object.assign(DesktopHostShim.prototype, {
   snapWindow(sid, s = 'left', ev = null) { return snapWindowForShim(this, sid, s, ev); }, navigateBrowser(u) { return navigateBrowserForShim(this, u); },
   browserBack() { return stepBrowserHistoryForShim(this, -1); }, browserForward() { return stepBrowserHistoryForShim(this, 1); },
   handleRoutedKey(r, f) { return handleRoutedKeyForShim(this, r, f); }, handleCanvasPointer(r) { return handleCanvasPointerForShim(this, r); },
-  _defaultWinGeom(ep) { return defaultWinGeom(ep, this.curW, this.curH, this.kernel); },
 });
 
 export async function bootVerifiedDesktop({ fetchFn = globalThis.fetch, kernelFactory = WasmDesktopKernel.fromBytes, shimOpts = {}, w = 512, h = 300, nowMs } = {}) {
@@ -392,6 +384,8 @@ export async function bootVerifiedDesktop({ fetchFn = globalThis.fetch, kernelFa
   if (a1 && a2 && a1 !== a2) throw new Error('ERR_CORRUPT: manifest aosd1_sha256/aosd1_digest mismatch');
   const expectedAos = a1 || a2; if (!expectedAos) throw new Error('ERR_CORRUPT: missing manifest aosd1 digest');
   const { bytes, mod } = await fetchVerifiedWasm({ url: './alien_os_desktop.wasm', expectedCid: kCid, fetchFn, label: 'alien_os_desktop.wasm', requireZeroImports: true, fetchErrCode: 'ERR_CORRUPT' });
+  const uiBin = await fetchVerifiedWasm({ url: './alien_desktop_ui.wasm', expectedCid: manifest.desktop_ui?.cid, fetchFn, label: 'alien_desktop_ui.wasm', requireZeroImports: true, fetchErrCode: 'ERR_CORRUPT' });
+    await initDesktopUi(uiBin.bytes);
   const kernel = kernelFactory === WasmDesktopKernel.fromBytes ? await WasmDesktopKernel.fromBytes(bytes, mod) : await kernelFactory(bytes), shim = new DesktopHostShim(kernel, { ...shimOpts, manifest });
   await shim.initBrowserExtras(manifest); const boot = shim.bootDesktop(w, h, nowMs);
   if (!boot?.ok || boot.aosd1_digest !== expectedAos) { shim.haltTrap('ERR_CORRUPT: aosd1_digest mismatch'); throw new Error('ERR_CORRUPT: kernel boot aosd1_digest mismatch'); }
@@ -408,7 +402,8 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       (p, s, cb) => mountBrowserV16Panel(p, s, s.browserV16, { onClose: cb })], ['alien-key-panel', 'btn-alien-key', '', false, (p, s, cb) => mountAlienKeyPanel(p, s, s.alienVault, { onClose: cb })], ['fs-lab-panel', 'btn-fs-lab',
       'alien-files', true, (p, s, cb) => mountFsLabPanel(p, s, s.fsSync, { onClose: cb })]].map(([id, btn, ep, isFs, mount]) => ({ id, btn, ep, isFs, mount, el: byId(id), mounted: false }));
     let fsLabCtrl = null, shimRef = null;
-    const hideDrawers = () => { const was = drawers.some((d) => d.el && !d.el.hidden); for (const d of drawers) { if (d.el) d.el.hidden = true; syncBtn(d.btn, false); } fsLabCtrl?.cleanup(); if (was) shimRef?._scheduleViewportSync?.(); };
+    const hide = (d) => { if (d.el) { d.el.hidden = true; d.el.onDrawerHide?.(); } syncBtn(d.btn, false); }; // panels drop pending confirmations here
+    const hideDrawers = () => { const was = drawers.some((d) => d.el && !d.el.hidden); drawers.forEach(hide); fsLabCtrl?.cleanup(); if (was) shimRef?._scheduleViewportSync?.(); };
     try {
       const d0 = getDims(), params = new URLSearchParams(window.location.search);
       const { kernel, shim, boot } = await bootVerifiedDesktop({ fetchFn: fetch, kernelFactory: WasmDesktopKernel.fromBytes, w: d0.cw, h: d0.ch,
@@ -441,7 +436,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
         if (!shim.halted && (d.cw !== shim.curW || d.ch !== shim.curH)) shim.recomposeViewport(d.cw, d.ch); shim.input.measureView(getView()); };
       for (const d of drawers) bindTrusted(d.btn, () => { if (!d.el) return; if (!shim._writable()) return hideDrawers(); if (d.ep && !shim.appWindows.has(d.ep)) shim.launchApp(d.ep);
         if (!d.mounted) { const c = d.mount(d.el, shim, () => { syncBtn(d.btn, false); syncDocked(); }); if (d.isFs) fsLabCtrl = c; d.mounted = true; } const open = d.el.hidden;
-        for (const o of drawers) if (o.el && o !== d && open) { o.el.hidden = true; syncBtn(o.btn, false); if (o.isFs) fsLabCtrl?.onFence('drawer_hide'); } d.el.hidden = !open; syncBtn(d.btn, open);
+        for (const o of drawers) if (o.el && o !== d && open) { hide(o); if (o.isFs) fsLabCtrl?.onFence('drawer_hide'); } if (open) { d.el.hidden = false; syncBtn(d.btn, true); } else hide(d);
         if (d.isFs && fsLabCtrl) { if (open) fsLabCtrl.refresh(); else fsLabCtrl.onFence('drawer_hide'); } syncDocked(); });
       for (const [id, fn] of [['btn-unlock',
         () => { if (!passInput) return; const p = passInput.value; passInput.value = ''; const r = shim.unlockWithFixture(p);

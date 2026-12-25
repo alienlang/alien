@@ -1,0 +1,81 @@
+;;; examples/alien_os/desktop/desktop_ui_vnode.aln -- Pure view-tree builders shared by every
+;;; AlienOS Desktop panel view model in alien_desktop_ui.wasm.
+;;;
+;;; A view node is the JSON array [tag, props-or-null, child...]. A child is a node, a text string or
+;;; null (skipped). desktop_core.mjs turns nodes into DOM elements through createElement / textContent
+;;; only. Props with a meaning beyond plain DOM properties:
+;;;   act  [name, arg...]   trusted click dispatches the named panel action
+;;;   bind "path"           two-way binding of an input to a field of the panel's own JS state
+;;;   sec  "path"           text is pre + state[path] + post, so secret bytes never enter this module
+
+(module desktop_ui_vnode
+  (export el elv txt btn when-node rows-map vlist gs gi gb gm gv jnot-p clip plural-row one-of)
+
+  (import os.ui_json_lite :as json)
+
+  ;; Build node [tag, props, kids...] from a vector of children.
+  (def elv ((tag str) (props any) (kids (vec any))) -> (vec any)
+    (vec-append (vec tag props) kids))
+
+  ;; Build node [tag, props, kids...] from a list of children.
+  (def el ((tag str) (props any) (kids (list any))) -> (vec any)
+    (elv tag props (apply vec kids)))
+
+  ;; Build a <div class=cls> holding one text run.
+  (def txt ((cls str) (s str)) -> (vec any)
+    (vec "div" (map "cls" cls "text" s)))
+
+  ;; Build a type=button element with class, label, action vector and disabled flag.
+  (def btn ((cls str) (label str) (act (vec any)) (dis bool)) -> (vec any)
+    (vec "button" (map "type" "button" "cls" cls "text" label "act" act "disabled" (if dis t (json/json-false)))))
+
+  ;; Return node when ok holds, else null (skipped by the renderer).
+  (def when-node ((ok bool) (node any)) -> any
+    (if ok node nil))
+
+  ;; Map f over xs[i..n) into an accumulated vector.
+  (def- rows-loop ((f any) (xs (vec any)) (i i64) (n i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc
+      (rows-loop f xs (fx+ i 1) n (vec-push acc (funcall f (at xs i))))))
+
+  ;; Map f over vector xs.
+  (def rows-map ((f any) (xs (vec any))) -> (vec any)
+    (rows-loop f xs 0 (len xs) (vec)))
+
+  ;; Collect a list of nodes into a vector.
+  (def vlist ((xs (list any))) -> (vec any) (apply vec xs))
+
+  ;; Read string field k of map m, or d when absent or not a string.
+  (def gs ((m any) (k str) (d str)) -> str
+    (if (and (mapp m) (has m k)) (let ((v (get m k))) (if (stringp v) v d)) d))
+
+  ;; Read fixnum field k of map m, or d when absent or not a fixnum.
+  (def gi ((m any) (k str) (d i64)) -> i64
+    (if (and (mapp m) (has m k)) (let ((v (get m k))) (if (fixnump v) v d)) d))
+
+  ;; True when field k of map m is JSON true.
+  (def gb ((m any) (k str)) -> bool
+    (and (mapp m) (has m k) (let ((v (get m k))) (or (eq v t) (eq v (json/json-true))))))
+
+  ;; Read map field k of m, or an empty map.
+  (def gm ((m any) (k str)) -> (map str any)
+    (if (and (mapp m) (has m k)) (let ((v (get m k))) (if (mapp v) v (map))) (map)))
+
+  ;; Read vector field k of m, or an empty vector.
+  (def gv ((m any) (k str)) -> (vec any)
+    (if (and (mapp m) (has m k)) (let ((v (get m k))) (if (vecp v) v (vec))) (vec)))
+
+  ;; Encode a boolean as an explicit JSON boolean (nil would serialize as null).
+  (def jnot-p ((b bool)) -> any (if b t (json/json-false)))
+
+  ;; True when string x is an element of xs.
+  (def one-of ((x str) (xs (list str))) -> bool
+    (cond ((null xs) nil) ((equal x (car xs)) t) (t (one-of x (cdr xs)))))
+
+  ;; First n bytes of ASCII string s.
+  (def clip ((s str) (n i64)) -> str
+    (if (fx> (len s) n) (sub s 0 n) s))
+
+  ;; Build a <div class=cls> row from a list of children.
+  (def plural-row ((cls str) (kids (list any))) -> (vec any)
+    (el "div" (map "cls" cls) kids)))

@@ -1,7 +1,7 @@
 ;;; tests/web/web_bridge.aln -- Pure-Alien declarative step DSL & Wasm binary builder for tests/web/desktop_e2e_shim.mjs.
 
 (module web_bridge
-  (export jt jf jn jmap jvec jlist
+  (export ui-init-steps jt jf jn jmap jvec jlist
           r rp ropt b64 hex u8 i16 ab utf8 hexof b64of utf8of jstr jcanon jfill jparse
           bi num sstr sbool jnan jinf jundef jsym jnow sha256-of gz9-of gz6-of
           rep jcat jadd jsub jmul jdiv jpow jeq jne jlt jle jgt jge jand jor jnot jcond
@@ -173,6 +173,11 @@
   (def s-call ((as str) (fn-ref any) (args (list any))) -> (vec any) (vec "call" as (ref-v fn-ref) (jlist args)))
   (def s-call0 ((fn-ref any) (args (list any))) -> (vec any) (vec "call" "" (ref-v fn-ref) (jlist args)))
   (def s-apply ((as str) (fn-ref any) (args-expr any)) -> (vec any) (vec "call" as (ref-v fn-ref) args-expr))
+  ;; Bind the compiled alien_desktop_ui.wasm at ui-path before any desktop module runs.
+  (def ui-init-steps ((ui-path str)) -> (list any)
+    (list (s-imp "dui" "examples/alien_os/desktop/web/desktop_core.mjs")
+          (s-read "UI_BYTES" ui-path "bin")
+          (s-call0 (list "dui" "initDesktopUi") (list (r "UI_BYTES")))))
   ;; Pass a source expression with a JSON argument; it runs only in the browser page.
   (def s-wait-predicate ((page str) (predicate str) (arg any) (timeout i64)) -> (vec any)
     (s-call0 "waitBrowserPredicate"

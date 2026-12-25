@@ -1,18 +1,15 @@
 // examples/alien_os/desktop/web/desktop_v2_store_ui.mjs -- AlienStore AOSPKG2 wire parser,
 // chunked staging, verified TC1 Worker launcher, relaunch/boot flow, and TCB consent/catalog DOM helpers.
 
-import { domEl, HEX64_RE, bytesToHex } from './desktop_core.mjs';
+import { bytesToHex, HEX64_RE, ui, validateWorkerWasmSchema, viewer } from './desktop_core.mjs';
 import { copyPrivateBytes, sha256Hex } from './desktop_store_bridge.mjs';
-import { validateWorkerWasmSchema } from './desktop_worker.mjs';
 
 const CHUNK = 131072, MAX_STAGE = 2097152, fail = (stage, code, ex = {}) => ({ ok: false, stage, code, ...ex });
 const STORE_WORKER_SRC = `self.onmessage=async(e)=>{try{const{wasmBytes,memMin,memMax}=e.data;const m=new WebAssembly.Memory({initial:memMin,maximum:memMax});const{instance}=await WebAssembly.instantiate(wasmBytes,{env:{memory:m,port_exec:()=>0n,port_read:()=>0n,port_wait:()=>0n}});const rc=Number(instance.exports.alien_lib_init());self.postMessage({ok:rc===0,out:Number(instance.exports.worker_step(400n,260n))});}catch(err){self.postMessage({ok:false,detail:String(err?.message||err)});}};`;
 
 export function splitAospkg2Wire(raw) {
-  const pkg = copyPrivateBytes(raw); if (pkg.byteLength < 17) return { ok: false, code: 'ERR_CORRUPT', detail: 'AOSPKG2 too short' };
-  const dv = new DataView(pkg.buffer, pkg.byteOffset, pkg.byteLength), sbLen = dv.getUint32(9, true), aosaLen = dv.getUint32(13, true);
-  if (sbLen < 4 || sbLen > pkg.byteLength - 17 || aosaLen <= 0 || aosaLen > sbLen - 4) return { ok: false, code: 'ERR_CORRUPT', detail: 'AOSPKG2 length out of range' };
-  const manifestBytes = pkg.subarray(17, 17 + aosaLen), wasmBytes = pkg.subarray(17 + aosaLen, 13 + sbLen);
+  const pkg = copyPrivateBytes(raw), lay = ui('pkg_layout', { size: pkg.byteLength }, pkg.subarray(0, 17)); if (!lay.ok) return lay;
+  const manifestBytes = pkg.subarray(17, lay.wasmOff), wasmBytes = pkg.subarray(lay.wasmOff, lay.wasmOff + lay.wasmLen);
   return { ok: true, manifestBytes, wasmBytes, manifestHex: bytesToHex(manifestBytes), wasmHex: bytesToHex(wasmBytes) };
 }
 
@@ -72,16 +69,13 @@ export async function relaunchAndBootStoreApp(sh, appId, opts = {}) {
 }
 
 export function promptStoreConfirm(sh, report, stg) {
-  if (sh._pendingStoreConfirmResolve) { const prev = sh._pendingStoreConfirmResolve; sh._pendingStoreConfirmResolve = null; try { prev(false); } catch (_) {} }
+  const prev = sh._pendingStoreConfirmResolve; sh._pendingStoreConfirmResolve = null; try { prev?.(false); } catch (_) {}
   return new Promise((resolve) => {
-    const doc = sh._dom?.doc, dr = sh._dom?.drawer; if (!doc || !dr || sh._isFenced()) return resolve(false);
-    let settled = false; const fin = (a) => { if (settled) return; settled = true; if (sh._pendingStoreConfirmResolve === fin) sh._pendingStoreConfirmResolve = null; if (sh._dom?.drawer) sh._dom.drawer.hidden = true; resolve(a); };
-    sh._pendingStoreConfirmResolve = fin; sh._clearDrawer(); dr.hidden = false; const presMs = sh.storePresent()?.presented_ms || 0;
-    for (const n of [domEl(doc, 'div', { cls: 'v2-modal-title', text: `TCB Install Consent: ${report.app_name || report.app_id}` }), domEl(doc, 'div',
-      { cls: 'v2-modal-body', text: `Domain #${stg.reserved_dom} | SVN ${report.app_svn} | TC1 Wasm Worker` }), domEl(doc, 'div', 'v2-modal-actions',
-      domEl(doc, 'button', { cls: 'v2-btn-confirm', text: 'Allow Install', on: { click: (ev) => { if (!sh._isTrustedClick(ev) || sh._isFenced()) return; sh.shim?.tickHost?.();
-        if (presMs > 0 && (sh.shim?.kernel?._lastNowMs || 0) - presMs < 400) return; fin(true); } } }),
-      domEl(doc, 'button', { cls: 'v2-btn-cancel', text: 'Deny', on: { click: (ev) => { if (sh._isTrustedClick(ev)) { sh.shim?.tickHost?.(); fin(false); } } } }))]) dr.appendChild(n);
+    const dr = sh._dom?.drawer; if (!sh._dom?.doc || !dr || sh._isFenced()) return resolve(false);
+    const fin = (a) => { if (sh._pendingStoreConfirmResolve === fin) sh._pendingStoreConfirmResolve = null; dr.hidden = true; resolve(a); }; sh._pendingStoreConfirmResolve = fin; dr.hidden = false;
+    const presMs = sh.storePresent()?.presented_ms || 0, tick = () => sh.shim?.tickHost?.();
+    sh._viewer({ allow: () => { if (sh._isFenced()) return; tick(); if (!(presMs > 0 && (sh.shim?.kernel?._lastNowMs || 0) - presMs < 400)) fin(true); }, deny: () => { tick(); fin(false); } })
+      .show(dr, ui('store_consent', { name: report.app_name || report.app_id, dom: stg.reserved_dom, svn: report.app_svn }));
   });
 }
 
@@ -93,14 +87,8 @@ export async function installCatalogDemoApp(sh) {
 }
 
 export function renderStoreCatalog(sh) {
-  const dr = sh._dom?.drawer, doc = sh._dom?.doc; if (!dr) return;
-  const calc = sh.listStoreApps()?.rows?.['org.alien.calc'], inst = calc?.state === 2, btn = (cls, text, fn) => domEl(doc, 'button', { cls, text, on: { click: (e) => { if (sh._isTrustedClick(e) && !sh._isFenced()) fn(); } } });
-  sh._clearDrawer();
-  for (const n of [domEl(doc, 'div', { cls: 'v2-modal-title', text: 'AlienStore (Offline Hybrid AOSA1)' }), domEl(doc, 'div', 'v2-store-card',
-    domEl(doc, 'div', { cls: 'v2-store-name', text: `AlienCalc (org.alien.calc) - ${inst ? (calc.live ? 'Running' : 'Installed') : 'Available'}` }),
-    domEl(doc, 'div', 'v2-modal-actions', !inst ? btn('v2-btn-confirm', 'Install AlienCalc',
-      () => (typeof sh.opts.onStoreInstallClick === 'function' ? sh.opts.onStoreInstallClick('org.alien.calc') : installCatalogDemoApp(sh).catch(() => {}))) : [btn('v2-btn-confirm', 'Launch',
-        () => { relaunchAndBootStoreApp(sh, 'org.alien.calc').then(() => renderStoreCatalog(sh)).catch(() => {}); }),
-      btn('v2-btn-cancel', 'Uninstall', () => { sh.uninstallStoreApp('org.alien.calc');
-      renderStoreCatalog(sh); })]))]) dr.appendChild(n);
+  if (!sh._dom?.drawer) return; const id = 'org.alien.calc', calc = sh.listStoreApps()?.rows?.[id], again = () => renderStoreCatalog(sh), live = (fn) => () => { if (!sh._isFenced()) fn(); };
+  sh._viewer({ launch: live(() => { relaunchAndBootStoreApp(sh, id).then(again).catch(() => {}); }), uninstall: live(() => { sh.uninstallStoreApp(id); again(); }),
+    install: live(() => (typeof sh.opts.onStoreInstallClick === 'function' ? sh.opts.onStoreInstallClick(id) : installCatalogDemoApp(sh).catch(() => {}))) }).show(sh._dom.drawer, ui('store', {
+      state: calc?.state, live: Boolean(calc?.live) }));
 }

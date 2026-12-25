@@ -1,0 +1,250 @@
+;;; examples/alien_os/desktop/desktop_ui_fslab.aln -- Pure AlienFS Lab drawer view model.
+;;;
+;;; Buttons that mutate AlienFS carry their whole request: act ["mut", label, op, args, ok-template].
+;;; The host shim runs the request inside its write-intent transaction and fills {field} holes of the
+;;; template from the kernel reply, so no request or message is assembled in JavaScript.
+
+(module desktop_ui_fslab
+  (export fslab-view)
+
+  (import desktop_ui_vnode :as v)
+
+  ;; Banner line; cls "" selects the neutral style.
+  (def- ban ((cls str) (s str)) -> (vec any)
+    (v/txt (if (equal cls "") "fslab-banner" (cat "fslab-banner " cls)) s))
+
+  ;; Titled card from a vector of children.
+  (def- card ((title str) (kids (vec any))) -> (vec any)
+    (v/elv "div" (map "cls" "fslab-card") (vec-append (vec (v/txt "fslab-card-title" title)) kids)))
+
+  ;; Row of buttons.
+  (def- row ((kids (list any))) -> (vec any) (v/plural-row "fslab-row" kids))
+
+  ;; Small button.
+  (def- sb ((label str) (act (vec any)) (dis bool)) -> (vec any) (v/btn "ctrl-btn fslab-btn-sm" label act dis))
+
+  ;; Small warning button.
+  (def- wb ((label str) (act (vec any)) (dis bool)) -> (vec any) (v/btn "ctrl-btn ctrl-btn-warn fslab-btn-sm" label act dis))
+
+  ;; Small accent button.
+  (def- ab ((label str) (act (vec any)) (dis bool)) -> (vec any) (v/btn "ctrl-btn ctrl-btn-accent fslab-btn-sm" label act dis))
+
+  ;; Text input bound to a draft field, showing def while the draft is empty.
+  (def- inp ((path str) (def-v str) (ph str) (aria str)) -> (vec any)
+    (vec "input" (map "cls" "fslab-input" "type" "text" "placeholder" ph "bind" path "def" def-v "aria-label" aria)))
+
+  ;; One text + optional button line.
+  (def- item ((s str) (cls str) (b any)) -> (vec any)
+    (vec "div" (map "cls" "fslab-item") (vec "span" (map "cls" cls "text" s)) b))
+
+  ;; Find the record whose fixnum field k equals id in xs[i..n), or an empty map.
+  (def- find-by ((xs (vec any)) (k str) (id i64) (i i64) (n i64)) -> (map str any)
+    (cond ((fx>= i n) (map)) ((fx= (v/gi (at xs i) k -1) id) (at xs i)) (t (find-by xs k id (fx+ i 1) n))))
+
+  ;; Records of xs[i..n) whose field k equals id.
+  (def- filter-by ((xs (vec any)) (k str) (id i64) (i i64) (n i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc
+      (filter-by xs k id (fx+ i 1) n (if (fx= (v/gi (at xs i) k -1) id) (vec-push acc (at xs i)) acc))))
+
+  ;; Space selector pill.
+  (def- pill ((id i64) (label str) (sel i64)) -> (vec any)
+    (v/btn (if (fx= id sel) "ctrl-btn fslab-pill ctrl-btn-accent" "ctrl-btn fslab-pill") label (vec "space" id) nil))
+
+  ;; Snapshot card: take a CoW snapshot or roll the Space back to one.
+  (def- snap-card ((insp (map str any)) (sp i64) (cnt i64) (dis bool)) -> (vec any)
+    (let* ((all (v/gv insp "snapshots")) (sn (filter-by all "space_id" sp 0 (len all) (vec))) (dn (cat "snap-" (str cnt))))
+      (card "O(1) CoW Snapshot & Time-Travel Rollback"
+        (vec-append
+          (vec (v/el "div" (map "cls" "fslab-form")
+                 (list (inp "dSn" dn "snap-name" "Snapshot name") (v/btn "ctrl-btn fslab-btn" "Take CoW Snapshot" (vec "snap" dn) dis)))
+               (v/when-node (v/gb insp "snaps_truncated")
+                 (v/txt "fslab-hint" (cat "Showing " (str (len all)) " of " (str (v/gi insp "total_snaps" 0)) " total snapshots."))))
+          (if (fx= (len sn) 0)
+            (vec (v/txt "fslab-hint" "No snapshots in this Space yet. Take one, mutate/delete files, then click Rollback."))
+            (v/rows-map
+              (lambda (s)
+                (let ((id (str (v/gi s "snap_id" 0))) (nm (v/gs s "name" "")))
+                  (item (cat "#" id " " nm " (gen " (str (v/gi s "space_gen" 0)) ")") "fslab-item-txt"
+                    (wb "Rollback" (vec "mut" (cat "Rollback #" id) "afs_rollback" (map "space_id" sp "snap_id" (v/gi s "snap_id" 0))
+                                        (cat "Time-traveled Space " (str sp) " to #" id " \"" nm "\" (new gen {space_gen})")) dis))))
+              sn))))))
+
+  ;; Object listing card with per-object delete.
+  (def- objs-card ((q (map str any)) (sp i64) (dis bool)) -> (vec any)
+    (let* ((ok (v/gb q "ok")) (rows (if ok (v/gv q "rows") (vec))))
+      (card (cat "Objects in Space " (str sp) " (Showing " (str (len rows)) " of " (str (v/gi q "total_matched" (len rows))) ")")
+        (cond
+          ((and (has q "code") (not ok))
+           (vec (v/txt "fslab-hint fslab-err-txt" (cat "afs_query (dom=3): " (v/gs q "code" "") " " (v/gs q "detail" "")))))
+          ((fx= (len rows) 0) (vec (v/txt "fslab-hint" "No objects in Space.")))
+          (t
+           (v/rows-map
+             (lambda (r)
+               (let ((id (str (v/gi r "obj_id" 0))) (lb (v/gs r "label" "")))
+                 (item (cat "#" id " " lb " (rev " (str (v/gi r "rev" 0)) ", " (v/clip (v/gs r "cid" "") 8) ")") "fslab-item-txt"
+                   (sb "Delete" (vec "mut" (cat "Delete #" id) "afs_delete" (map "space_id" sp "obj_id" (v/gi r "obj_id" 0))
+                                     (cat "Deleted #" id " \"" lb "\" (use Rollback to resurrect)")) dis))))
+             rows))))))
+
+  ;; Snapshots tab body.
+  (def- snaps-body ((s (map str any)) (st (map str any)) (insp (map str any)) (busy bool)) -> (vec any)
+    (let* ((sid (v/gi s "spId" 2)) (sps (v/gv insp "spaces")) (sp (find-by sps "space_id" sid 0 (len sps))) (have (has sp "space_id"))
+           (rev (v/gb sp "op_revoked")) (w (equal (v/gs st "mount_phase" "") "writable")) (dis (or (not w) rev busy))
+           (ph (v/gs st "mount_phase" "unknown")) (gen (v/gi sp "space_gen" 0))
+           (dl (cat "note_" (str (if have (fx+ gen 1) 1)) ".md")))
+      (vec
+        (v/when-node (not w) (ban "fslab-err" (cat "Store is read-only/uncertain (mount_phase=" ph "). Use recovery controls in the top bar or reload.")))
+        (row (list (pill 2 "Space 2: user_notes" sid) (pill 1 "Space 1: user_photos" sid)))
+        (v/when-node have
+          (v/txt "fslab-meta"
+            (cat "phase=" (v/gs st "mount_phase" "?") " | gen=" (str gen) " | epoch=" (str (v/gi sp "obj_epoch" 0)) " | objs=" (str (v/gi sp "obj_count" 0)) " | snaps="
+                 (str (v/gi sp "snap_count" 0)) " | " (str (v/gi sp "used_bytes" 0)) "/" (str (v/gi sp "max_bytes" 0)) " B | dirty="
+                 (str (v/gi st "dirty_seq" 0)) " | fence=" (str (v/gi st "fence_seq" 0)) (if rev " | REVOKED" ""))))
+        (v/when-node rev
+          (ban "fslab-err" (cat "Space " (str sid) " is durably revoked (3:FENCE). Put, delete, snapshot, and rollback are disabled and rejected by the kernel.")))
+        (card "Write Live Text Note (afs_put, TYPE-TEXT)"
+          (vec (v/el "div" (map "cls" "fslab-form")
+            (list (inp "dLbl" dl "filename.md" "File label") (inp "dTxt" "" "File content (UTF-8)" "File content")
+                  (v/btn "ctrl-btn ctrl-btn-accent fslab-btn" "+ Put File" (vec "put" dl) dis)))))
+        (snap-card insp sid (v/gi s "snCnt" 1) dis)
+        (objs-card (v/gm s "q") sid dis))))
+
+  ;; One Space row on the revocation tab.
+  (def- space-row ((sp (map str any)) (probes (map str any)) (dis bool)) -> (vec any)
+    (let* ((id (v/gi sp "space_id" 0)) (ids (str id)) (rev (v/gb sp "op_revoked")))
+      (v/el "div" (map "cls" "fslab-subcard")
+        (list
+          (v/txt "fslab-item-txt"
+            (cat "Space " ids ": " (v/gs sp "name" "") " | cls=" (str (v/gi sp "min_cls" 0)) " | epoch=" (str (v/gi sp "obj_epoch" 0)) " | gen="
+                 (str (v/gi sp "space_gen" 0)) " | objs=" (str (v/gi sp "obj_count" 0)) " | " (if rev "REVOKED" "LIVE")))
+          (row (if (or (fx= id 1) (fx= id 2))
+                 (list (sb "Probe Access (dom=3)" (vec "probe" id) nil) (wb "Arm Space Revoke" (vec "arm" "revoke_space" id 0) (or dis rev)))
+                 nil))
+          (v/when-node (has probes ids) (v/txt "fslab-probe-out" (cat "dom=3 afs_query -> " (v/gs probes ids ""))))))))
+
+  ;; One capability record row on the revocation tab.
+  (def- cap-row ((c (map str any)) (dis bool)) -> (vec any)
+    (let ((act (v/gb c "active")) (dom (v/gi c "owner_dom" 0)) (slot (v/gi c "slot_id" 0)) (sp (v/gi c "space_id" 0)))
+      (vec "div" (map "cls" "fslab-subcard")
+        (v/txt "fslab-item-txt"
+          (cat "slot #" (str slot) " | dom=" (str dom) " | sp=" (str sp) " | ops=" (str (v/gi c "op_mask" 0)) " | sinks=" (str (v/gi c "sink_mask" 0))
+               " | ep=" (str (v/gi c "obj_epoch" 0)) " | " (if act "ACTIVE" "REVOKED")))
+        (v/when-node (and act (not (fx= dom 1))) (sb "Arm Slot Revoke (Boot-Local)" (vec "arm" "revoke_slot" sp slot) dis)))))
+
+  ;; Two-step confirmation bar for an armed revocation.
+  (def- arm-bar ((a (map str any)) (busy bool)) -> (vec any)
+    (let ((sp (str (v/gi a "spaceId" 0))) (durable (equal (v/gs a "action" "") "revoke_space")) (rdy (v/gb a "ready")))
+      (vec "div" (map "cls" "fslab-confirm-bar")
+        (v/txt "fslab-confirm-warn"
+          (if durable
+            (cat "DURABLE 3:FENCE: Revoking Space " sp " persists across reload in IndexedDB/OPFS" (if (equal sp "1") " and empties AlienFiles" "")
+                 ". Clear site storage or open ?fs=fixture to reset.")
+            (cat "BOOT-LOCAL: Revoking slot #" (str (v/gi a "targetSlot" 0)) " on Space " sp
+                 " denies dom=3 immediately and restores cleanly on page reload.")))
+        (row (list
+          (let ((b (v/btn "ctrl-btn ctrl-btn-warn fslab-btn"
+                     (cond ((not rdy) "Enabling confirm (0.6 s)...") (durable "Confirm Durable Revoke (3:FENCE)") (t "Confirm Slot Revoke"))
+                     (vec "commit") (or (not rdy) busy))))
+            (vec "button" (put (at b 1) "data" (map "alienConfirm" (if durable "revoke-space" "revoke-slot")))))
+          (sb "Cancel" (vec "disarm") nil))))))
+
+  ;; Revocation tab body.
+  (def- revoke-body ((s (map str any)) (st (map str any)) (insp (map str any)) (busy bool)) -> (vec any)
+    (let* ((w (equal (v/gs st "mount_phase" "") "writable")) (caps (v/gv insp "caps")) (dis (or (not w) busy)) (pr (v/gm s "probes")))
+      (vec
+        (v/when-node (not w) (ban "fslab-err" (cat "Store is not writable (mount_phase=" (v/gs st "mount_phase" "unknown") "). Revocation controls disabled.")))
+        (card (cat "Spaces (fence_seq=" (str (v/gi st "fence_seq" 0)) ")") (v/rows-map (lambda (sp) (space-row sp pr dis)) (v/gv insp "spaces")))
+        (card (cat "CapRecords (Showing " (str (len caps)) " of " (str (v/gi insp "total_caps" (len caps))) ")")
+          (v/rows-map (lambda (c) (cap-row c dis)) caps))
+        (if (and (has s "arm") (mapp (get s "arm"))) (arm-bar (get s "arm") busy) nil))))
+
+  ;; One sync node card.
+  (def- node-card ((title str) (nd (map str any)) (del bool) (busy bool)) -> (vec any)
+    (let ((os (v/gv nd "objects")))
+      (card (cat title " (gen=" (str (v/gi nd "space_gen" 0)) ", objs=" (str (v/gi nd "obj_count" 0)) ", " (str (v/gi nd "used_bytes" 0)) "/"
+                 (str (v/gi nd "max_bytes" 0)) " B)")
+        (vec-append
+          (vec (v/when-node (v/gb nd "truncated")
+                 (v/txt "fslab-hint" (cat "Showing " (str (len os)) " of " (str (v/gi nd "obj_count" 0)) " objects."))))
+          (if (fx= (len os) 0) (vec (v/txt "fslab-hint" "No synced objects yet."))
+            (v/rows-map
+              (lambda (o)
+                (let ((sy (v/gb o "syncable")) (id (v/gi o "obj_id" 0)) (cid (v/gs o "cid_short" "")))
+                  (item (cat "#" (str id) " " (v/gs o "label" "") " [" (if sy "SYNCABLE" "LOCAL-ONLY (CLS-SENSITIVE)") "] (" (str (v/gi o "size" 0)) " B | "
+                             (if (equal cid "") "cid redacted" cid) ")")
+                    (if sy "fslab-item-txt" "fslab-item-txt fslab-secret-txt")
+                    (v/when-node del (sb "Delete" (vec "sync" (cat "Delete #" (str id)) "deleteNodeA" id) busy)))))
+              os))))))
+
+  ;; Pending AOSYNC1 delta card.
+  (def- delta-card ((p (map str any))) -> (vec any)
+    (card (cat "Pending AOSYNC1 Delta (" (str (v/gi p "delta_bytes" 0)) " B)")
+      (vec
+        (v/txt "fslab-meta fslab-break"
+          (cat "entries=" (str (v/gi p "exported_entries" 0)) " | deletes=" (str (v/gi p "exported_deletes" 0)) " | filtered_local="
+               (str (v/gi p "filtered_local_only" 0)) " | nodes=" (str (v/gi p "nodes_sent" 0)) " | leaves=" (str (v/gi p "leaves_sent" 0))
+               " | reused=" (str (v/gi p "cids_reused" 0))))
+        (v/txt "fslab-hex fslab-break" (cat "digest=" (v/gs p "manifest_digest_hex" "")))
+        (v/txt "fslab-hex fslab-break" (cat "wire=" (v/gs p "wire_hex_preview" "") "...")))))
+
+  ;; JSON boolean as text.
+  (def- bs ((b bool)) -> str (if b "true" "false"))
+
+  ;; Attack probe launchers and their verdict lines.
+  (def- probes-card ((s (map str any)) (busy bool)) -> (vec any)
+    (card "Adversarial AOSYNC1 Attack Probes (Isolated Scratch Pair)"
+      (vec-append
+        (vec (v/elv "div" (map "cls" "fslab-row")
+          (vec-append (vec (wb "Run All 4 Probes" (vec "atk_all") busy))
+            (v/rows-map (lambda (k) (sb (at k 1) (vec "atk" (at k 0)) busy)) (v/gv s "kinds")))))
+        (v/rows-map
+          (lambda (r)
+            (let ((ok (v/gb r "exact_match")) (fc (v/gs r "fetch_code" "")))
+              (v/txt (if ok "fslab-probe-out fslab-ok-txt" "fslab-probe-out fslab-err-txt")
+                (cat (v/gs r "kind" "") ": " (if (v/gb r "blocked") "BLOCKED" "UNBLOCKED") " (" (v/gs r "code" "") (if (equal fc "") "" (cat " / fetch:" fc))
+                     ") | ctrl=" (bs (v/gb r "control_ok")) " | target_unchanged=" (bs (v/gb r "probe_target_unchanged"))))))
+          (v/gv s "atk")))))
+
+  ;; Two-node sync tab body.
+  (def- sync-body ((s (map str any)) (busy bool)) -> (vec any)
+    (let* ((sst (v/gm s "sSt")) (have (has sst "phase")) (rdy (v/gb sst "ready")) (ph (v/gs sst "phase" "uninitialized")) (cid (v/gs s "syncCid" ""))
+           (nxt (str (fx+ (v/gi (v/gm sst "node_a") "space_gen" 0) 1))) (nr (or (not rdy) busy)) (bn (v/gs s "sBan" "")))
+      (vec
+        (v/txt "fslab-meta fslab-break"
+          (if (equal cid "") "Lazy Wasm not loaded yet (0 bytes fetched on cold boot; in-process shared peer 101 sandbox)."
+            (cat "Verified alien_fs_sync.wasm SHA-256: " (v/clip cid 16) "... (0 imports; in-process shared peer 101 sandbox)")))
+        (v/when-node (not (equal bn "")) (ban "" bn))
+        (row (list
+          (ab (if have "Reset Nodes" "Init 2-Node Wasm") (vec "sync" "Init 2-Node Sandbox" "initDemo") busy)
+          (sb "+ Syncable Note (A)" (vec "sync" "Put Syncable Note" "putNodeA" (cat "note_" nxt ".md") "Synced across AOSYNC1 Merkle diff." t) nr)
+          (sb "+ Local Secret (A)" (vec "sync" "Put Local Secret" "putNodeA" (cat "secret_" nxt ".sec") "SYNTHETIC-DEMO-SECRET" (v/jnot-p nil)) nr)
+          (ab "1. Export AOSYNC1 Delta" (vec "sync" "Export AOSYNC1 Delta" "exportDelta") (or nr (equal ph "applied_unacked")))
+          (ab "2. Import on B & ACK on A" (vec "sync_ack") (or nr (not (equal ph "exported"))))
+          (v/when-node (equal ph "applied_unacked") (wb "Retry ACK (Node A)" (vec "sync" "Retry ACK" "ackNodeA") busy))))
+        (v/when-node rdy
+          (v/txt "fslab-meta" (cat "phase=" ph " | outbound_acked=" (str (v/gi sst "outbound_acked" 0)) " | node_b.last_remote_seq=" (str (v/gi sst "last_remote_seq" 0)))))
+        (if (and rdy (has sst "pending_summary") (mapp (get sst "pending_summary"))) (delta-card (get sst "pending_summary")) nil)
+        (if rdy (node-card "Node A (Source, Shared Peer 101)" (v/gm sst "node_a") t busy) nil)
+        (if rdy (node-card "Node B (Target, Shared Peer 101)" (v/gm sst "node_b") nil busy) nil)
+        (probes-card s busy))))
+
+  ;; Tab strip button.
+  (def- tab-btn ((id str) (label str) (cur str)) -> (vec any)
+    (v/btn (if (equal id cur) "ctrl-btn fslab-tab ctrl-btn-accent" "ctrl-btn fslab-tab") label (vec "tab" id) nil))
+
+  ;; Render the whole FS Lab drawer as a vector of top-level nodes.
+  (def fslab-view ((s (map str any))) -> (vec any)
+    (let* ((tab (v/gs s "tab" "snapshots")) (msg (v/gs s "msg" "")) (kind (v/gs s "kind" "info")) (busy (v/gb s "busy")) (live (v/gb s "liveFs"))
+           (st (v/gm s "st")) (insp (v/gm s "insp")))
+      (vec
+        (vec "div" (map "cls" "fslab-header") (vec "strong" (map "cls" "fslab-title" "text" "AlienFS Lab")) (sb "Close" (vec "close") nil))
+        (vec "div" (map "cls" "fslab-tabs") (tab-btn "snapshots" "CoW Snapshots" tab) (tab-btn "revoke" "Revoke & Caps" tab) (tab-btn "sync" "2-Node Sync" tab))
+        (v/when-node (not (equal msg "")) (ban (cond ((equal kind "err") "fslab-err") ((equal kind "ok") "fslab-ok") (t "")) msg))
+        (v/elv "div" (map "cls" "fslab-body")
+          (cond
+            ((equal tab "sync") (sync-body s busy))
+            ((and (not live) (equal tab "revoke")) (vec (ban "fslab-warn" "Live AlienFS revocation is disabled in ?fs=fixture mode.")))
+            ((not live)
+             (vec (ban "fslab-warn" "Live AlienFS is disabled in ?fs=fixture mode. Reload without ?fs=fixture to use live CoW snapshots and rollback.")))
+            ((equal tab "revoke") (revoke-body s st insp busy))
+            (t (snaps-body s st insp busy))))))))

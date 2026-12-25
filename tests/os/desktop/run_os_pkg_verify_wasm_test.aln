@@ -287,6 +287,8 @@
        "import assert from 'node:assert/strict';\n"
        "const { DesktopStoreBridge, copyPrivateBytes, readBoundedStream, sha256Hex, validateVerifierWasmZeroImports, MAX_AOSPKG2_BYTES } = await import("
        "'file://' + process.argv[2] + '/examples/alien_os/desktop/web/desktop_store_bridge.mjs');\n"
+       "const { initDesktopUi } = await import('file://' + process.argv[2] + '/examples/alien_os/desktop/web/desktop_core.mjs');\n"
+       "await initDesktopUi(fs.readFileSync(process.argv[6]));\n"
        "const pvPath = process.argv[3], storeDir = process.argv[4], negDir = process.argv[5];\n"
        "const pvBytes = new Uint8Array(fs.readFileSync(pvPath));\n"
        "const pvSha = await sha256Hex(pvBytes);\n"
@@ -523,7 +525,12 @@
             0)
           (let* ((js-path (sh/path-join tdir "driver.mjs"))
                  (_wj (write-file js-path (cat (node-driver-p1) (node-driver-p2))))
-                 (rn (sh/exec-cmd (list node js-path (sys-getcwd) pv-out store-dir neg-dir) "")))
+                 (ui-out (sh/path-join tdir "alien_desktop_ui.wasm"))
+                 (rui (sh/exec-cmd (list "./build/alien" "--target" "wasm32-web" "--lib" "-O1" "--wasm-compact" "--wasm-strip" "--wasm-no-eh"
+                                         "--lib-dir" "lib" "--lib-dir" "examples/alien_os/desktop/apps"
+                                         "--file" "examples/alien_os/desktop/desktop_ui_wasm.aln" "--out-obj" ui-out) ""))
+                 (_okui (need (fx= (at rui 0) 0) (cat "desktop_ui_wasm compile failed: " (at rui 2))))
+                 (rn (sh/exec-cmd (list node js-path (sys-getcwd) pv-out store-dir neg-dir ui-out) "")))
             (print (at rn 1))
             (if (not (fx= (at rn 0) 0))
               (progn (print (at rn 2)) (need nil "node desktop_store_bridge E2E failed") 1)

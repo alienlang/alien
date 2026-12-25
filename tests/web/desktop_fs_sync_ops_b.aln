@@ -21,6 +21,14 @@
       (b/s-let "_bs" (b/jfilter (b/r "_wl") "b" (b/jand (list (b/jeq (b/rp (list "b" "tagName")) "BUTTON") (b/jeq (b/rp (list "b" "textContent")) txt)))))
       (b/s-let as (b/rp (list "_bs" idx)))))
 
+  ;; Helper: replace the text of the panel's File content field.
+  (def- type-note ((txt any)) -> (list any)
+    (list
+      (b/s-mk "_wl" "walk" (b/jmap (list (cons "root" (b/r "panel")))))
+      (b/s-let "_in" (b/jfind (b/r "_wl") "b" (b/jand (list (b/jeq (b/rp (list "b" "tagName")) "INPUT") (b/jeq (b/jinvoke (b/r "b") "getAttribute" (b/jlist (list "aria-label"))) "File content")))))
+      (b/s-set "_in" "value" txt)
+      (b/s-call0 (list "_in" "dispatch") (list "input" (b/jmap (list (cons "target" (b/r "_in")) (cons "isTrusted" (b/jt))))))))
+
   ;; Helper: find button inside root-var with dataset.alienConfirm === val.
   (def- find-btn-confirm ((as str) (root-var str) (val str)) -> (list any)
     (list
@@ -380,8 +388,8 @@
       (fsa/dump-raw dump-dir "e5b_q2.rgba" (b/r "fbQ2"))
       (list
         (b/s-new "iqBe" (list "wfp" "MemoryPersistBackend") (list (b/jmap (list (cons "desktopMeta" (b/jt))))))
-        (b/s-let "memRecBytesLen" (b/rp (list "memBe" "_record" "bytes" "byteLength")))
-        (b/s-set "iqBe" "_record" (b/jmap (list (cons "bytes" (b/jslice (b/rp (list "memBe" "_record" "bytes")) 0 (b/jundef)))
+        (b/s-let "memRecBytesLen" (b/rp (list "memBe" "_record" "image" "byteLength")))
+        (b/s-set "iqBe" "_record" (b/jmap (list (cons "image" (b/jslice (b/rp (list "memBe" "_record" "image")) 0 (b/jundef)))
           (cons "bootId" 1) (cons "storeUuid" (b/rp (list "memBe" "_record" "storeUuid"))) (cons "writeGen" 2) (cons "intentActive" (b/jt)) (cons "quarantined" (b/jf))))))
       (fsa/boot-live "kmIQ" "smIQ" "bmIQ" 7350)
       (list
@@ -434,11 +442,11 @@
         (b/s-let "tInitExpHid" (b/rp (list "uiT" "buttons" "export-quarantine" "hidden")))
         (b/s-let "tInitDiscHid" (b/rp (list "uiT" "buttons" "discard-quarantine" "hidden")))
         (b/s-let "tInitConfHid" (b/rp (list "uiT" "buttons" "confirm-intent" "hidden")))
-        (b/s-let "savedRec" (b/jslice (b/rp (list "memBe" "_record" "bytes")) 0 (b/jundef)))
+        (b/s-let "savedRec" (b/jslice (b/rp (list "memBe" "_record" "image")) 0 (b/jundef)))
         (b/s-let "savedRecLen" (b/rp (list "savedRec" "byteLength")))
-        (b/s-xor "tampB" (b/r "savedRec") 0 255) (b/s-set (list "memBe" "_record") "bytes" (b/r "tampB"))
+        (b/s-xor "tampB" (b/r "savedRec") 0 255) (b/s-set (list "memBe" "_record") "image" (b/r "tampB"))
         (b/s-try "memTamp" (list "brM2" "exportQuarantinedStore") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt)) (cons "target" (b/rp (list "uiT" "buttons" "export-quarantine")))))))
-        (b/s-set (list "memBe" "_record") "bytes" (b/r "savedRec"))
+        (b/s-set (list "memBe" "_record") "image" (b/r "savedRec"))
         (b/s-call0 (list "uiT" "buttons" "export-quarantine" "dispatchEvent") (list (b/jmap (list (cons "type" "click") (cons "isTrusted" (b/jt)) (cons "target" (b/rp (list "uiT" "buttons" "export-quarantine")))))))
         (b/s-sleep 20)
         (b/s-let "tPendHid" (b/rp (list "uiT" "buttons" "discard-quarantine" "hidden"))) (b/s-let "tDelLen" (b/jlen (b/r "delEx"))))
@@ -598,7 +606,18 @@
         (b/s-call "st5a" (list "k" "execHostCtrl") (list (b/jmap (list (cons "op" "host_fs_status")))))
         (b/s-call "q5a1" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
         (b/s-let "pan5a" (b/jlen (b/rp (list "panel" "children"))))
-        (b/s-call0 (list "ctrl" "refresh") nil))
+        (b/s-call0 (list "ctrl" "refresh") nil)
+        ;; A save uses the 5,000-character text present at the click, not a draft typed while the write is pending.
+        (b/s-let "note5" (b/rep "n" 5000)))
+      (type-note (b/r "note5")) (find-btn-eq "pBtn" "panel" "+ Put File" 0)
+      (list
+        (b/s-defer "d5n") (b/s-mut "pArm" (b/rp (list "d5n" "promise")))
+        (b/s-call0 (list "pBtn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-sleep 15))
+      (type-note "later draft")
+      (list
+        (b/s-resolve "d5n" (b/jn)) (b/s-sleep 30)
+        (b/s-call "qN" (list "shim" "_afs") (list "shim:files" "afs_query" (b/jmap (list (cons "space_id" 2) (cons "limit" 32)))))
+        (b/s-let "noteLens" (b/jmap-arr (b/rp (list "qN" "rows")) "o" (b/rp (list "o" "size")))))
       (find-btn-eq "t2Btn" "panel" "Revoke & Caps" 0)
       (list (b/s-call0 (list "t2Btn" "dispatch") (list "click" (b/jmap (list (cons "isTrusted" (b/jt)))))) (b/s-let "fTab2" (b/r "fCnt")))
       (find-btn-eq "armBtn" "panel" "Arm Space Revoke" 1)
@@ -735,7 +754,7 @@
           (cons "sp1Put" (b/rp (list "sp1PutR" "ok"))) (cons "sp2Restored" (b/rp (list "sp2RestR" "ok")))
           (cons "thisOk" (b/r "thisOk")) (cons "f0" (b/r "f0")) (cons "dBef" (b/r "dBef")) (cons "dAft" (b/r "dAft"))
           (cons "ph5a" (b/rp (list "st5a" "mount_phase"))) (cons "cBef5a" (b/rp (list "q5a0" "total_matched")))
-          (cons "cAft5a" (b/rp (list "q5a1" "total_matched"))) (cons "pan5a" (b/r "pan5a")) (cons "fTab2" (b/r "fTab2"))
+          (cons "cAft5a" (b/rp (list "q5a1" "total_matched"))) (cons "pan5a" (b/r "pan5a")) (cons "noteLens" (b/r "noteLens")) (cons "fTab2" (b/r "fTab2"))
           (cons "cfDis0" (b/r "cfDis0")) (cons "ok600" (b/rp (list "q600" "ok"))) (cons "cfBtnDisAfter" (b/r "cfBtnDisAfter"))
           (cons "ph5b" (b/rp (list "st5b" "mount_phase"))) (cons "ok5b" (b/rp (list "q5b" "ok")))
           (cons "ph5c" (b/rp (list "st5c" "mount_phase"))) (cons "ok5c" (b/rp (list "q5c" "ok")))

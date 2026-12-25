@@ -45,6 +45,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - [Perf-Guard](../bench/perf_guard/README.md) `--full` now covers the 13 [multicore workloads](../bench/multicore/README.md#perf-guard)
   at 1, 4 and 8 threads. A slower single-thread time, a drop in scaling or a wrong checksum fails the run.
   `--quick` is unchanged.
+- Moved AlienOS [desktop](os-desktop.md) panel layouts, input routing, Wasm admission, media permit gates and browser
+  store framing from JavaScript to pure Alien. The new `alien_desktop_ui.wasm` adds about 97 KiB gzipped to the cold
+  boot. The AlienKey **Reset Demo** button now works: its confirmation step used to clear itself.
+- Fixed a desktop app size test that passed when `gzip` failed.
 
 - The [GPU training scorecard](designs/ml/alien-train-gpu-design.md) now formats A100 and H100 results in pure Alien.
   It rejects unsafe public labels and non-finite metrics before replacing an output file.
