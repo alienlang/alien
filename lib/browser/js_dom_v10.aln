@@ -8,7 +8,7 @@
 ;;;  - Supported event type classification (`click`, `input`, `submit`, `keydown`, `DOMContentLoaded`, `load`)
 
 (module browser.js_dom_v10
-  (export DomEntry make-domentry dom-query-css dom-query-css-metered LS-MAX-KEYS LS-MAX-VAL-BYTES LS-MAX-TOTAL-BYTES ls-key-count ls-get ls-set ls-remove ls-clear history-validate-pushstate event-type-supported?)
+  (export JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text jsdomnode-attrs jsdomnode-children DomEntry make-domentry dom-query-css dom-query-css-metered QueryDoc dom-query-cached LS-MAX-KEYS LS-MAX-VAL-BYTES LS-MAX-TOTAL-BYTES ls-key-count ls-get ls-set ls-remove ls-clear history-validate-pushstate event-type-supported?)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -18,12 +18,12 @@
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
 
-  ;; Lightweight projection of a mediated JS DOM node for pure CSS selector matching.
-  (struct DomEntry
-    (id str)
-    (tag str)
-    (attrs (map str str))
-    (children (list str)))
+  ;; Mediated mutable DOM node inside a per-tab isolated realm. Selector queries read it directly.
+  (struct JsDomNode (id str) (tag str) (text str) (attrs (map str str)) (children (list str)))
+  ;; Text-free view of a node for standalone selector queries.
+  (type DomEntry JsDomNode)
+  (def make-domentry ((id str) (tag str) (attrs (map str str)) (children (list str))) -> DomEntry
+    (make-jsdomnode id tag "" attrs children))
 
   ;; Strict per-origin localStorage quota constants (V10 security bounds).
   (def LS-MAX-KEYS () -> i64 64)
@@ -59,24 +59,23 @@
   (def- void-tag? ((tg str)) -> bool
     (lim/tbl-has? ";area;base;br;col;embed;hr;img;input;link;meta;param;source;track;wbr;" tg))
 
-  ;; Push XML/HTML-escaped attribute value bytes into sb.
-  (def- esc-attr-go ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  ;; Push attribute value s[st, n) onto sb with `&`, `"`, `<` and `>` escaped; runs without them are copied whole.
+  (def- esc-attr-go ((s str) (st i64) (i i64) (n i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i n)
-      sb
+      (strbuf-push-slice! sb s st n)
       (let ((b (lim/lim-b-at s i)))
-        (cond
-          ((fx= b 38) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&amp;")))
-          ((fx= b 34) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&quot;")))
-          ((fx= b 60) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&lt;")))
-          ((fx= b 62) (esc-attr-go s (fx+ i 1) n (strbuf-push-str! sb "&gt;")))
-          (t (esc-attr-go s (fx+ i 1) n (strbuf-push-byte! sb b)))))))
+        (if (and (not (fx= b 38)) (not (fx= b 34)) (not (fx= b 60)) (not (fx= b 62)))
+          (esc-attr-go s st (fx+ i 1) n sb)
+          (esc-attr-go s (fx+ i 1) (fx+ i 1) n
+            (strbuf-push-str! (strbuf-push-slice! sb s st i)
+              (cond ((fx= b 38) "&amp;") ((fx= b 34) "&quot;") ((fx= b 60) "&lt;") (t "&gt;"))))))))
 
   ;; Push a single ` k="escaped-v"` attribute onto sb.
   (def- push-attr ((sb !strbuf) (k str) (v str)) -> !strbuf
     (let* (((s1 !strbuf) (strbuf-push-byte! sb 32))
            ((s2 !strbuf) (strbuf-push-str! s1 k))
            ((s3 !strbuf) (strbuf-push-str! s2 "=\""))
-           ((s4 !strbuf) (esc-attr-go v 0 (len v) s3)))
+           ((s4 !strbuf) (esc-attr-go v 0 0 (len v) s3)))
       (strbuf-push-byte! s4 34)))
 
   ;; Serialize safe element attributes from attrs map into sb (skipping on* and style.* synthetic keys).
@@ -94,7 +93,7 @@
   (def- mark-all-children ((entries (map str DomEntry)) (ks (list str)) (acc (map str bool))) -> (map str bool)
     (if (null ks)
       acc
-      (mark-all-children entries (cdr ks) (_cu/set-from-list (domentry-children (get entries (car ks))) acc))))
+      (mark-all-children entries (cdr ks) (_cu/set-from-list (jsdomnode-children (get entries (car ks))) acc))))
 
   ;; Filter keys to those not appearing in has-parent.
   (def- root-keys ((ks (list str)) (has-parent (map str bool)) (acc (list str))) -> (list str)
@@ -111,8 +110,8 @@
       (vec vis cur-len chunks)
       (let* ((nd (get entries id))
              (vis1 (put vis id t))
-             (tg (safe-tag (domentry-tag nd)))
-             (attrs (domentry-attrs nd))
+             (tg (safe-tag (jsdomnode-tag nd)))
+             (attrs (jsdomnode-attrs nd))
              (need-id (and (not (has attrs "id"))
                            (not (and (fx>= (len id) 2) (fx= (lim/lim-b-at id 0) 95) (fx= (lim/lim-b-at id 1) 95)))))
              (rem (fx- cap cur-len))
@@ -127,7 +126,7 @@
              (ch1 (cons open-s chunks)))
         (if (void-tag? tg)
           (vec vis1 len1 ch1)
-          (let* ((cr (ser-nodes-acc entries (domentry-children nd) (fx+ depth 1) cap vis1 len1 ch1))
+          (let* ((cr (ser-nodes-acc entries (jsdomnode-children nd) (fx+ depth 1) cap vis1 len1 ch1))
                  (close-s (cat (cat "</" tg) ">")))
             (vec (at cr 0) (fx+ (at cr 1) (len close-s)) (cons close-s (at cr 2))))))))
 
@@ -150,7 +149,9 @@
            (hp (mark-all-children entries ks (map)))
            (roots (root-keys ks hp nil))
            (r1 (ser-nodes-acc entries roots 0 262144 (map) 15 (list "<!DOCTYPE html>")))
-           (r2 (ser-nodes-acc entries ks 0 262144 (at r1 0) (at r1 1) (at r1 2))))
+           (vis (at r1 0))
+           ;; Nodes that no root reaches (cycles) follow in key order.
+           (r2 (if (fx= (len vis) (len entries)) r1 (ser-nodes-acc entries ks 0 262144 vis (at r1 1) (at r1 2)))))
       (join-rev (reverse (at r2 2)) (strbuf-new (fx+ 32 (at r2 1))))))
 
   ;; Map matched html5 node handles back to deduplicated mediated DOM keys via `data-jsid`.
@@ -167,21 +168,27 @@
            (collect-jsids doc entries (cdr nids) all? seen acc)))
         (_ (collect-jsids doc entries (cdr nids) all? seen acc)))))
 
-  ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)` so the JS VM charges fuel
-  ;; proportional to total bytes serialized and parsed (prevents large-attribute querySelector CPU DoS).
+  ;; HTML document parsed from DOM map `dom`: its serialized byte length (query fuel) and tree (nil when it failed to parse).
+  (struct QueryDoc (dom (map str JsDomNode)) (hlen i64) (doc (? h5/HtmlDoc)))
+  (def- make-query-doc ((dom (map str JsDomNode))) -> QueryDoc
+    (let ((html (serialize-dom-html dom)))
+      (make-querydoc dom (len html) (match (h5/html-parse-opts html (h5/html-default-limits)) ((res/Ok d) d) ((res/Err _) nil)))))
+  ;; Metered CSS selector query returning `(matched-ids cost document)`. The caller may pass the document of an earlier
+  ;; query back as `prev`; it is reused while `dom` is the same immutable map. The cost always includes the serialized
+  ;; bytes, so fuel does not depend on reuse (and large attributes cannot buy cheap querySelector CPU time).
+  (def dom-query-cached ((dom (map str JsDomNode)) (sel str) (all? bool) (prev (? QueryDoc))) -> (tuple (list str) i64 (? QueryDoc))
+    (if (or (fx= (len dom) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (null (w16/v16-compile-selector sel)))
+      (vec nil 0 prev)
+      (let* ((qd (if (and (not (null prev)) (eq (querydoc-dom prev) dom)) prev (make-query-doc dom)))
+             (hlen (querydoc-hlen qd)) (doc (querydoc-doc qd)))
+        (if (null doc) (vec nil hlen qd)
+          (let* ((qr (w16/h5-query-all-metered doc sel t 16000000)) (cost (fx+ hlen (cdr qr))))
+            (match (car qr)
+              ((res/Err _) (vec nil cost qd))
+              ((res/Ok nids) (vec (collect-jsids doc dom nids all? (map) nil) cost qd))))))))
+  ;; One-shot metered query returning `(matched-ids . cost)`.
   (def dom-query-css-metered ((entries (map str DomEntry)) (sel str) (all? bool)) -> (pair (list str) i64)
-    (if (or (fx= (len entries) 0) (fx= (len sel) 0) (fx> (len sel) 2048) (null (w16/v16-compile-selector sel)))
-      (cons nil 0)
-      (let* ((html (serialize-dom-html entries))
-             (hlen (len html)))
-        (match (h5/html-parse-opts html (h5/html-default-limits))
-          ((res/Err _) (cons nil hlen))
-          ((res/Ok doc)
-           (let* ((qr (w16/h5-query-all-metered doc sel t 16000000))
-                  (cost (fx+ hlen (cdr qr))))
-             (match (car qr)
-               ((res/Err _) (cons nil cost))
-               ((res/Ok nids) (cons (collect-jsids doc entries nids all? (map) nil) cost)))))))))
+    (let ((r (dom-query-cached entries sel all? nil))) (cons (at r 0) (at r 1))))
 
   ;; Query live mediated DOM entries using `lib/css_selector.aln` (supports `#id`, `.class`, `tag`, `tag.class`,
   ;; descendant `a b`, child `a > b`, `[attr=val]`, comma lists, etc.). Returns matching IDs in document order.

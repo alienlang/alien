@@ -1,0 +1,471 @@
+;;; Run: ./build/alien-run --lib-dir lib tests/browser/test_browser_w10b_js.aln
+;;; JS engine parity: every table row pins the value, error text, fuel, heap bytes or regex steps that the engine
+;;; produced before its token codes, function token slices, register loop, selector document reuse and regex idle skip.
+;;; The invariants after the tables check exact metering boundaries and stack safety on large inputs.
+(import result :as res)
+(import browser.limits :as lim)
+(import browser.js_builtins :as bi)
+(import browser.js_dom_v11 :as d)
+(import browser.js_vm :as js)
+(import browser.js_compile :as jc)
+(import browser.js_es6_desugar :as es)
+(import browser.js_regex :as rx)
+(import browser.js_sched_v18 :as sch)
+
+;; Small page DOM: body(n1 p.c1.k, n2 div[title](n0 span.c2), n3 p).
+(def- page () -> (map str js/JsDomNode)
+  (map "__body" (js/make-jsdomnode "__body" "body" "" (map) (list "n1" "n2" "n3"))
+       "n1" (js/make-jsdomnode "n1" "p" "one" (map "class" "c1 k") nil)
+       "n2" (js/make-jsdomnode "n2" "div" "2" (map "title" "a&b<") (list "n0"))
+       "n3" (js/make-jsdomnode "n3" "p" "" (map) nil)
+       "n0" (js/make-jsdomnode "n0" "span" "z" (map "class" "c2") nil)))
+(def- web-realm () -> js/JsRealm (jc/js-install-builtins (js/js-realm-new-web (page))))
+;; Child lists of a DOM in key order.
+(def- kids-str ((dom (map str js/JsDomNode)) (ks (list str)) (acc str)) -> str
+  (if (null ks) acc
+    (let ((ch (js/jsdomnode-children (get dom (car ks)))))
+      (kids-str dom (cdr ks) (if (null ch) acc (cat acc " " (car ks) "[" (string-join ch " ") "]"))))))
+(def- counters ((r js/JsRealm)) -> str (cat (str (js/jsrealm-fuel-used r)) "/" (str (js/jsrealm-heap-bytes r))))
+(def- vm-row ((src str)) -> str
+  (match (js/js-exec-source src (web-realm) (lim/browser-default-limits))
+    ((res/Err e) e) ((res/Ok p) (cat (js/js-val-to-str (car p)) " " (counters (cdr p))))))
+(def- dom-row ((src str)) -> str
+  (match (js/js-exec-source src (web-realm) (lim/browser-default-limits))
+    ((res/Err e) e)
+    ((res/Ok p) (let ((r (cdr p))) (cat (js/js-val-to-str (car p)) " " (counters r) (kids-str (js/jsrealm-dom r) (map-keys (js/jsrealm-dom r)) ""))))))
+(def- jbc-row ((src str)) -> str
+  (let ((prog (jc/js-compile src)))
+    (cat (if (null prog) "-1" (str (jc/jbcprog-n-ins prog))) " "
+         (match (jc/js-exec-fast src (js/js-realm-new (page)) (lim/browser-default-limits))
+           ((res/Err e) e)
+           ((res/Ok p) (cat (counters (cdr p)) " " (js/jsdomnode-text (get (js/jsrealm-dom (cdr p)) "n1")) "|" (js/jsdomnode-text (get (js/jsrealm-dom (cdr p)) "n2"))))))))
+(def- es-row ((src str)) -> str (match (es/v18-es6-desugar src) ((res/Err e) (cat "E:" e)) ((res/Ok s) s)))
+(def- rx-row ((pat str) (fl str) (tx str)) -> str
+  (match (rx/rx-compile pat fl) ((res/Err e) e)
+    ((res/Ok pg)
+     (cat (match (rx/rx-match-all pg tx) ((res/Err e) e) ((res/Ok m) (cat (str (cdr m)) " " (string-join (car m) "|"))))
+          " " (match (rx/rx-replace pg tx "<$1$&>") ((res/Err e) e) ((res/Ok m) (cat (str (cdr m)) " " (car m))))))))
+(def- ok-ev ((x (res/Result sch/EventLoopV18 str))) -> sch/EventLoopV18 (match x ((res/Ok e) e) ((res/Err e) (error e))))
+(def- ev-str ((e sch/EventLoopV18)) -> str
+  (cat (str (sch/eventloopv18-now-ms e)) " " (str (sch/eventloopv18-next-id e)) " " (str (sch/eventloopv18-steps-used e)) " "
+       (str (sch/eventloopv18-nav-fuel-used e)) (if (sch/eventloopv18-terminated e) " halted " " live ")
+       (str (sch/eventloopv18-nesting-depth e)) " " (str (len (sch/eventloopv18-timers e))) " "
+       (str (len (sch/eventloopv18-observers e))) " " (str (sch/eventloopv18-queued-bytes e))))
+(def- timer ((e sch/EventLoopV18) (src str) (ms i64) (every i64)) -> sch/EventLoopV18
+  (match (sch/v18-sched-set-timeout e src ms every) ((res/Ok p) (cdr p)) ((res/Err m) (error m))))
+;; Scenarios: 0 mixed queues, 1 repeating timer to the step cap, 2 canceled and stale timers, 3 observers whose callback
+;; throws, 4 negative byte total from a caller-built loop, 5 rAF and nested-timer clamp without rAF admission, 6 and 7 a
+;; due timer or an rAF left over once 127 microtasks and an observer used all 128 steps, 8 a stale timer after an observer.
+;; Queue `n` more microtasks.
+(def- micros ((e sch/EventLoopV18) (n i64)) -> sch/EventLoopV18
+  (if (fx<= n 0) e (micros (ok-ev (sch/v18-sched-enqueue-micro e "u=1;")) (fx- n 1))))
+;; Register an observer on n1 and queue one record for it.
+(def- observed ((e sch/EventLoopV18)) -> sch/EventLoopV18
+  (sch/v18-sched-notify-mutation (ok-ev (sch/v18-sched-add-observer e "n1" "t='o';" t nil t)) "attributes" "n1" "id" "old"))
+(def- sched-row ((k str)) -> str
+  (let* ((e0 (sch/v18-sched-new "https://a.test" "https://a.test" nil nil))
+         (e1 (timer (ok-ev (sch/v18-sched-enqueue-micro e0 "var t='m';")) "t+='a';" 5 0))
+         (ev (cond
+               ((equal k "0") (ok-ev (sch/v18-sched-enqueue-raf (timer (sch/v18-sched-advance-ms e1 7) "t+='b';" 0 0) "t+='r';")))
+               ((equal k "1") (sch/v18-sched-advance-ms (timer e1 "t+='i';" 0 1) 1000))
+               ((equal k "2") (sch/v18-sched-clear-timer (timer (timer e1 "t+='x';" 1 0) "t+='y';" 2 0) 2))
+               ((equal k "3") (sch/v18-sched-notify-mutation (ok-ev (sch/v18-sched-add-observer e1 "n1" "throw t;" t nil t)) "attributes" "n1/n2" "id" "old"))
+               ((equal k "4") (sch/v18-sched-advance-ms (sch/make-eventloopv18 3 1 0 0 nil 2 nil nil nil nil (sch/eventloopv18-storage e0) nil 0 0 0 -9) 4))
+               ((equal k "6") (timer (observed (micros e0 127)) "t='x';" 0 0))
+               ((equal k "7") (ok-ev (sch/v18-sched-enqueue-raf (observed (micros e0 127)) "t='x';")))
+               ((equal k "8") (observed (sch/make-eventloopv18 0 2 0 0 nil 0 nil (sch/eventloopv18-timers (timer e0 "t='x';" 0 0)) nil nil (sch/eventloopv18-storage e0) nil 7 0 0 6)))
+               (t (ok-ev (sch/v18-sched-enqueue-raf (timer (sch/make-eventloopv18 0 1 0 0 nil 9 nil nil nil nil (sch/eventloopv18-storage e0) nil 0 0 0 0) "t=1;" 1 2) "t=2;"))))))
+    (cat (ev-str ev) " => "
+         (match (sch/v18-sched-drain ev (js/js-realm-new (map)) (lim/browser-default-limits) (or (equal k "0") (equal k "7")))
+           ((res/Err p) (cat (ev-str (car p)) " " (cdr p)))
+           ((res/Ok p) (cat (ev-str (car p)) " " (js/js-val-to-str (get-or (js/jsrealm-vars (cdr p)) "t" (js/JUndef)))))))))
+
+;; Tokens, literals, operators, statements and callbacks, with the parent engine's value, fuel and heap bytes.
+(def- vm-cases () -> (list (vec str))
+  (list
+    (vec "let i=3; let j=i++; ++i; j*10+i" "35 12/34")
+    (vec "let functio=1; let functions=2; let continue1=4; functio+functions+continue1" "7 13/73")
+    (vec "let of=1; let retur=2; let returns=3; of+retur+returns" "6 13/62")
+    (vec "010+0x1f+0b11+0o17+1e3+1.5+.5" "1059 8/0")
+    (vec "999999999999+1" "1000000000000 3/0")
+    (vec "1000000000000+1" "1000000000001 3/0")
+    (vec "00+1" "1 3/0")
+    (vec "0+7" "7 3/0")
+    (vec "a_very_long_identifier_name=5; a_very_long_identifier_name+1" "6 5/0")
+    (vec "'=>'+'{'+'if'+')'" "=>{if) 12/20")
+    (vec "let a=null; a?.b.c(1)[2] ?? 'n'" "n 17/18")
+    (vec "let a={b:{c:7}}; a?.b?.c" "7 9/51")
+    (vec "let t=true; t?.5:1" "0.5 6/17")
+    (vec "1<2==true" "true 4/0")
+    (vec "'b'>'a' && 2>=2 && !(3<=2) && 1!='2' && 1!==2" "true 16/3")
+    (vec "- - 5 + + '3' - !0" "7 9/1")
+    (vec "let f=x=>\nx+1; f(1)" "2 19/45")
+    (vec "let f=x=>x+1\nf(4)" "5 19/45")
+    (vec "let f=(a,b)=>{return a+b}; f(2,3)+f(1,1)" "7 35/46")
+    (vec "function f(a){return a\n+1} f(5)" "6 18/29")
+    (vec "function r(){return\n5} typeof r()" "undefined 12/25")
+    (vec "typeof 5 + typeof typeof 5" "numberstring 7/12")
+    (vec "let s=0; for(var i=0;i<9;i=i+1){ if(i==3) continue; if(i==6) break; s+=i; } s" "12 108/34")
+    (vec "let s=''; let i=0; while(true){ i++; if(i>4){break;} else if(i%2){continue;} else {s+=i;} } s" "24 107/37")
+    (vec "let r=''; try{ throw 'x'+1; } catch(e){ r=e; } finally { r+='f'; } r" "x1f 24/24")
+    (vec "try{ undefinedFn(); }catch(e){ e }" "undefined 8/0")
+    (vec "let x=5; x-=2; x*=4; x/=3; x+='z'; x" "4z 15/20")
+    (vec "let o={a:1}; o.a+=2; o['b']=o.a; o.b-=1; o.a*10+o.b" "32 20/86")
+    (vec "let a=[1,2]; a[2]=3; a[0]+=5; a.join('|')" "6|2|3 27/167")
+    (vec "[3,1,2].map((x,i)=>x*i).filter(x=>x>0).reduce((p,c)=>p+c,10)" "15 109/244")
+    (vec "let f=n=>{ let k=n*2; return k; }; [1,2,3].map(f).concat([f(4)]).join()" "2,4,6,8 90/343")
+    (vec "let n=0; [1,2,3].forEach(x=>{ n+=x; }); n" "6 45/90")
+    (vec "let c=0; [5,6].some(x=>{c++; return x==5;}) && c" "1 34/88")
+    (vec "function g(p){ let p2=p; p=p2+1; return p; } let p=9; g(1)*100+p" "209 40/88")
+    (vec "JSON.stringify({a:[1,{b:null}],c:'\"q'})+JSON.parse('[1,[2]]')[1][0]" "{\"a\":[1,{\"b\":null}],\"c\":\"\\\"q\"}2 93/646")
+    (vec "`a${1+1}b${`c${3}`}`+`\\n`.length" "a2bc31 35/38")
+    (vec "let m=new Map([['k',1]]); m.set('j',2); m.get('k')+m.get('j')+m.size" "5 37/181")
+    (vec "let s=new Set([1,1,2]); s.has(2)+':'+s.size" "true:2 29/221")
+    (vec "/* c\n */ let a=1 // x\nlet b=2\na+b" "3 9/34")
+    (vec "let a=1; { let b=2; a=a+b; } a" "3 12/34")
+    (vec "if(0) 1; else 2" "2 5/0")
+    (vec "5 % 3 + -5 % 3 + 5.5 % 2" "1.5 8/0")
+    (vec "'ab'<'b' ? 'lt' : 'ge'" "lt 7/5")
+    (vec "1/0+'|'+(0/0)+'|'+(-1/0)" "Infinity|NaN|-Infinity 19/58")
+    (vec "'1'===1 || 1!=='1' && '1'==1" "true 10/3")
+    (vec "let f=a=>a; let g=b=>a; let a=7; let e=()=>{}; let h=()=>{}; [f(1),g(2),e(),h(),f(3)].join()" "1,7,,,3 72/252")
+    (vec "let r=new RegExp('a','g'); let q=new RegExp('b','g'); let s='abab'; for(var i=0;i<3;i=i+1){ s=s.replace(r,'b').replace(q,'ab'); } s.length+s.match(q).length" "48 2179/3905")
+    (vec "let finall=1; let finally1=2; finall+finally1" "3 9/46")))
+
+;; Rejected or failing programs keep their exact error text.
+(def- err-cases () -> (list (vec str))
+  (list
+    (vec "let" "SyntaxError: expected a name in variable declaration")
+    (vec "const c;" "SyntaxError: const requires an initializer")
+    (vec "f(" "SyntaxError: unexpected token ")
+    (vec "{" "SyntaxError: unterminated '{'")
+    (vec "if(1){" "SyntaxError: unterminated '{'")
+    (vec "x = = 1" "SyntaxError: unexpected token =")
+    (vec "1 +" "SyntaxError: unexpected token ")
+    (vec "eval('1')" "SecurityError: forbidden JS identifier eval")
+    (vec "window.innerHTML" "undefined 3/0")
+    (vec "a.__proto__" "SecurityError: forbidden JS identifier __proto__")
+    (vec "({constructor:1})" "SecurityError: forbidden JS identifier constructor")
+    (vec "document.write('x')" "SecurityError: document.write is forbidden in v1")
+    (vec "break;" "SyntaxError: illegal break/continue")
+    (vec "throw 'boom'" "Uncaught: boom")
+    (vec "let f=()=>f(); f()" "ERR_VM_DEPTH: JS call recursion depth exceeded")
+    (vec "new RegExp('(')" "Uncaught: SyntaxError: unclosed RegExp group")
+    (vec "let r=new RegExp('a/b','g'); let q=new RegExp('b','g/a'); 'xb a/b'.replace(q,'Z')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('b','g/a')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('a/b', ''); new RegExp('b', '/a').test('a/b')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('b', '/a').test('a/b')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('12a', 'g'); new RegExp('a', 'g12')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('a', 'g12')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('ggggggggga', 'g'); new RegExp('a', 'gggggggggg')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "new RegExp('a', 'gggggggggg')" "Uncaught: SyntaxError: unsupported RegExp flag")
+    (vec "`${" "SyntaxError: malformed or too-deep template literal")
+    (vec "'unterminated" "SyntaxError: unterminated JS string")
+    (vec "0x" "SyntaxError: invalid numeric literal")
+    (vec "1.2.3" "SyntaxError: invalid numeric literal")
+    (vec "1abc" "SyntaxError: invalid numeric literal")
+    (vec "@" "SyntaxError: unexpected token @")
+    (vec "a ? b" "SyntaxError: expected ':' in conditional expression")
+    (vec "function(){" "SyntaxError: unterminated function body")
+    (vec "null.x(1)" "Uncaught: TypeError: value is not a function")
+    (vec "let __proto__=1" "SecurityError: forbidden JS identifier __proto__")
+    (vec "[1,2" "SyntaxError: expected ',' or ']' in array literal")
+    (vec "{a:}" "SyntaxError: unexpected token :")
+    (vec "return 5; 6" "5 2/0")
+    (vec "\\u0041" "SyntaxError: unexpected token \\")
+    (vec "let x={}; x.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a.a" "ERR_VM_DEPTH: JS postfix depth exceeded")
+    (vec "history.go(1)" "TypeError: unsupported history method go")))
+
+;; DOM moves, cycles, selector queries across mutations, and RegExp objects in a web realm.
+(def- dom-cases () -> (list (vec str))
+  (list
+    (vec "let b=document.body; let e=document.createElement('div'); e.textContent='hi'; b.appendChild(e); document.querySelector('div').textContent" "2 41/124 __body[n1 n2 n3 __c1] n2[n0]")
+    (vec "let b=document.body; b.appendChild(document.getElementById('n0')); document.querySelectorAll('body > span').length" "1 29/70 __body[n1 n2 n3 n0]")
+    (vec "document.getElementById('n0').appendChild(document.getElementById('n2')); 1" "Uncaught: HierarchyRequestError: appendChild would create a DOM cycle")
+    (vec "document.getElementById('n2').appendChild(document.getElementById('n2')); 1" "Uncaught: HierarchyRequestError: appendChild would create a DOM cycle")
+    (vec "document.body.removeChild(document.getElementById('n1')); document.querySelectorAll('p').length" "2 27/67 __body[n2 n3] n2[n0]")
+    (vec "document.body.removeChild(document.getElementById('n0')); 1" "Uncaught: NotFoundError: node is not a child of parent")
+    (vec "document.body.insertBefore(document.getElementById('n3'),document.getElementById('n1')); document.querySelectorAll('p').length" "2 32/85 __body[n3 n1 n2] n2[n0]")
+    (vec "let e=document.createElement('b'); document.body.insertBefore(e,document.getElementById('n0')); 1" "Uncaught: NotFoundError: insertBefore reference node is not a child of parent")
+    (vec "let e=document.createElement('b'); document.body.insertBefore(e,null); document.body.insertBefore(e,document.getElementById('n1')); document.querySelector('b').tagName" "B 46/149 __body[__c1 n1 n2 n3] n2[n0]")
+    (vec "let a=document.querySelectorAll('p').length; document.getElementById('n1').className='zz'; let b=document.querySelectorAll('.zz').length; let c=document.querySelectorAll('.zz').length; a*100+b*10+c" "211 74/160 __body[n1 n2 n3] n2[n0]")
+    (vec "document.querySelector('#n2')!==null && document.querySelector('.nope')===null" "true 38/8 __body[n1 n2 n3] n2[n0]")
+    (vec "document.querySelectorAll('[title=\"a&b<\"]').length" "1 19/38 __body[n1 n2 n3] n2[n0]")
+    (vec "document.querySelectorAll('>>bad').length" "0 11/5 __body[n1 n2 n3] n2[n0]")
+    (vec "document.querySelector('')" "null 11/0 __body[n1 n2 n3] n2[n0]")
+    (vec "let e=document.getElementById('n1'); e.classList.add('a'); e.classList.toggle('k'); e.style.color='red'; e.title+='T'; e.getAttribute('class')+e.title" "c1 aT 31/49 __body[n1 n2 n3] n2[n0]")
+    (vec "document.getElementById('n1').innerHTML='<b>x</b>'; document.getElementById('n1').textContent" "x 11/13 __body[n1 n2 n3] n2[n0]")
+    (vec "document.getElementById('gone').textContent='x'" "TypeError: cannot access DOM property on nonexistent node gone")
+    (vec "let r=new RegExp('([a-z]+)@','g'); 'foo bar@baz qux@'.replace(r,'<$1>')" "foo <bar>baz <qux> 889/1641 __body[n1 n2 n3] n2[n0]")
+    (vec "'aXbX'.match(new RegExp('x','gi')).join()" "X,X 627/1124 __body[n1 n2 n3] n2[n0]")
+    (vec "let r=new RegExp('(\\\\d+)-(\\\\d+)'); r.exec('tel 12-34').join(';')+r.test('no')+r.source+r.flags" "12-34;12;34false(\\d+)-(\\d+) 868/1842 __body[n1 n2 n3] n2[n0]")))
+
+;; Bytecode-eligible and rejected sources: instruction count (or -1), then the fast-path result.
+(def- jbc-cases () -> (list (vec str))
+  (list
+    (vec "let x=1; while(x<100){ x=x*2; } document.getElementById(\"n1\").textContent=\"v\"+x;" "9 47/4 v128|2")
+    (vec "let s=0; let i=0; while (i < 10) { s = s + i; i = i + 1; } document.getElementById('n1').textContent = s;" "5 47/2 45|2")
+    (vec "var s=0; for(var i=0;i<7;i=i+2){ if(s>4){ s=s-1; } else { s=s+i*3; } } document.getElementById('n2').textContent='s'+s;" "22 55/2 one|s4")
+    (vec "let x=5; if(x==5){ x=1; } 7;" "-1 12/17 one|2")
+    (vec "let x=1; for(2 i=0;i<2;i=i+1){ x=2; }" "-1 SyntaxError: unsupported for-loop header")
+    (vec "let x=3; 7 { x=1; }" "-1 8/17 one|2")
+    (vec "let let=2;" "-1 3/19 one|2")
+    (vec "return = 2;" "-1 SyntaxError: unexpected token =")
+    (vec "let x=0-3; x=x*0; document.getElementById('n1').textContent=x;" "9 13/20 0|2")
+    (vec "let x=4503599627370495; x=x+1;" "3 6/17 one|2")
+    (vec "let x=1; if(x>=1){ let y=2; } document.getElementById('n1').textContent=y;" "8 10/1 2|2")
+    (vec "let x=1 let y=2;" "-1 SyntaxError: expected end of declaration")
+    (vec "let a=(1+2)*(3-4)-5*6; document.getElementById('n1').textContent=a;" "12 12/3 -33|2")
+    (vec "document.getElementById('n1').textContent='only';" "2 1/4 only|2")
+    (vec "document.getElementById('nope').textContent='z';" "2 TypeError: cannot set textContent on null element #nope")
+    (vec "let x=2; document.getElementById('n1').textContent='p'+x*x;" "6 6/2 p4|2")
+    (vec "let x=2; document.getElementById('n1').textContent='p'+x+1;" "-1 14/28 p21|2")
+    (vec "let x=1; while(x!=6){ x=x+1; if(x===3){ x=5; } }" "14 38/0 one|2")
+    (vec "let q=9; let w=q<=9;" "-1 7/34 one|2")
+    (vec "let x=3; if(x<=3){ x=9; } if(x>8){ x=x-1; } document.getElementById('n1').textContent=x;" "16 17/1 8|2")
+    (vec "let x=5; if(x==5){ x=1; } 7 { x=2; } document.getElementById('n1').textContent=x;" "-1 21/20 2|2")
+    (vec "let i=5; while(i<5){ i=i+1; } document.getElementById('n1').textContent=i;" "6 5/1 5|2")))
+
+;; ES6 desugaring output, or E: and the error.
+(def- es6-cases () -> (list (vec str))
+  (list
+    (vec "let a = 1;" "let a = 1;")
+    (vec "x => x+1" "function(x){return x+1;}")
+    (vec "const f=(a,b)=>{return a*b;};" "const f=function(a,b) {return a*b;};")
+    (vec "`a${x}b${`n${1}`}`" "(\"a\"+x+\"b\"+(\"n\"+1))")
+    (vec "for(const v of xs){ y(v); }" "{var __v18a0=(xs);for(var __v18i0=0;__v18i0<__v18a0.length;__v18i0=__v18i0+1){var v=__v18a0[__v18i0]; y(v); }}")
+    (vec "for(let v of a){ g(()=>v); }" "for(let v of a){ g(function(){return v;}); }")
+    (vec "for (var i=0;i<2;i++){ /* `x` => */ }" "for (var i=0;i<2;i++){ /* `x` => */ }")
+    (vec "'q=>`' + \"x`\" // z=>`\n+1" "'q=>`' + \"x`\" // z=>`\n+1")
+    (vec "a / b / c; /re=>[/]/g; x=>x" "a / b / c; /re=>[/]/g; function(x){return x;}")
+    (vec "function f(){ return x=>x; }" "function f(){ return function(x){return x;}; }")
+    (vec "g(x=>x ? {a:1} : [2], y)" "g(function(x){return x ? {a:1} : [2];}, y)")
+    (vec "(a,)=>1" "(a,)=>1")
+    (vec "/* open" "E:unterminated block comment")
+    (vec "/open" "E:unterminated regex literal")
+    (vec "`open" "E:unterminated or over-nested template literal")
+    (vec "x=>this.y" "E:invalid single-arg arrow body")
+    (vec "for(var q of w)z(q);" "for(var q of w)z(q);")
+    (vec "case x=>1" "case function(x){return 1;}")
+    (vec "for" "for")
+    (vec "`\\1`" "E:unterminated or over-nested template literal")
+    (vec "x=>{" "E:invalid single-arg arrow body")
+    (vec "forx=>1" "function(forx){return 1;}")
+    (vec "`${a}`+`${a+b}`*2" "(\"\"+a)+(\"\"+(a+b))*2")
+    (vec "__v18a0; for(var x of a){}" "__v18a0; {var __v18a0_u1=(a);for(var __v18i0_u1=0;__v18i0_u1<__v18a0_u1.length;__v18i0_u1=__v18i0_u1+1){var x=__v18a0_u1[__v18i0_u1];}}")
+    (vec "for(var x of a){ ()=>this; }" "E:invalid arrow function body")
+    (vec "return x=>1" "return function(x){return 1;}")))
+
+;; Scheduler scenarios (see `sched-row`): clock, next id, steps, fuel, halted, nesting, timers, observers, bytes, variables.
+(def- sched-cases () -> (list (vec str))
+  (list
+    (vec "0" "7 3 0 0 live 0 2 0 31 => 7 3 4 200000 live 0 0 0 0 mabr")
+    (vec "1" "1000 3 0 0 live 0 2 0 24 => 1000 3 3 150000 live 0 1 0 7 mia")
+    (vec "2" "0 4 0 0 live 0 2 0 24 => 0 4 1 50000 live 0 2 0 14 m")
+    (vec "3" "0 3 0 0 live 0 1 1 47 => 0 3 1 100000 halted 0 0 0 0 Uncaught: m")
+    (vec "4" "7 1 0 0 live 2 0 0 0 => 7 1 0 0 live 0 0 0 0 undefined")
+    (vec "5" "0 2 0 0 live 9 1 0 8 => 0 2 0 0 live 0 1 0 8 undefined")
+    (vec "6" "0 3 0 0 live 0 1 1 539 => 0 3 128 6450000 halted 0 0 0 0 ERR_FUEL: V18 event loop 128-step drain cap reached")
+    (vec "7" "0 2 0 0 live 0 0 1 539 => 0 2 128 6450000 halted 0 0 0 0 ERR_FUEL: V18 event loop 128-step drain cap reached")
+    (vec "8" "0 3 0 0 live 0 1 1 31 => 0 3 1 50000 halted 0 0 0 0 ERR_STALE_REALM: timer task nav/incarnation mismatch")))
+
+;; Pattern, flags, input; then the first compile error, or steps and matches, then steps and the replacement of `<$1$&>` (`#e`, `#d`: see `wide`).
+(def- rx-cases () -> (list (vec str))
+  (list
+    (vec "[a-z]+@[a-z]+" "g" "foo bar@baz.com, qux quux@corge" "243 bar@baz|quux@corge 264 foo <$1bar@baz>.com, qux <$1quux@corge>")
+    (vec "\\d+|foo" "gi" "a1b22 FOO 333#e4" "175 1|22|FOO|333|4 217 a<$11>b<$122> <$1FOO> <$1333>#e<$14>")
+    (vec "(a)(b)?" "g" "ab a b aab" "109 ab|a|a|ab 144 <aab> <aa> b <aa><aab>")
+    (vec "a*" "g" "baaac" "44 |aaa|| 72 <$1>b<$1aaa><$1>c<$1>")
+    (vec "^b|c$" "gm" "b\nabc\nc" "87 b|c|c 115 <$1b>\nab<$1c>\n<$1c>")
+    (vec "[^a-y]z" "" "aaz#ez#dz" "39 #ez 46 aaz<$1#ez>#dz")
+    (vec "(x+x+)+y" "" "xxxxxxxxxxxx" "159  166 xxxxxxxxxxxx")
+    (vec "(?:ab|cd){2,3}" "g" "ababcdab cdcd" "138 ababcd|cdcd 159 <$1ababcd>ab <$1cdcd>")
+    (vec "#e+|[\\d-z]" "g" "x-#e9#e#e z" "120 -|#e|9|#e#e|z 162 x<$1-><$1#e><$19><$1#e#e> <$1z>")
+    (vec "(a|ab)(c|bcd)(d*)" "" "xabcd" "70 abcd|a|bcd| 77 x<aabcd>")
+    (vec "" "g" "abc" "21 ||| 49 <$1>a<$1>b<$1>c<$1>")
+    (vec "a{0}b" "" "ab" "17 b 24 a<$1b>")
+    (vec "[]" "" "a" "11  18 a")
+    (vec "[^]" "g" "a\n" "30 a|\n 51 <$1a><$1\n>")
+    (vec "(" "" "x" "SyntaxError: unclosed RegExp group")
+    (vec "[z-a]" "" "x" "SyntaxError: character class range out of order")
+    (vec "\\1" "" "x" "SyntaxError: backreferences not supported in linear RegExp")
+    (vec "$" "g" "ab" "17  24 ab<$1>")
+    (vec "." "g" "a\nb" "33 a|b 54 <$1a>\n<$1b>")
+    (vec "q" "" "the quick brown fox" "31 q 38 the <$1q>uick brown fox")
+    (vec "(a{2,3}|b)+?c" "g" "aabcaaac" "128 aabc|aaac 149 <baabc><aaaaaac>")
+    (vec "(?:(a)|b)*c" "" "abac" "64 abac|a 71 <aabac>")
+    (vec "(x|y|z){0,2}!" "" "xyz!" "119 yz!|z 126 x<zyz!>")
+    (vec "(ab){2,}?|\\w*?_" "gi" "ABabab q_" "180 ABab|q_ 201 <abABab>ab <q_>")
+    (vec "\\uD83D\\uDE00|\\cA|\\c1|\\x4g|\\0" "" "a\\c1" "71 \\c1 78 a<$1\\c1>")
+    (vec "[\\b\\cj\\x41-\\u0043\\W]+" "g" "ABCD a\n" "105 ABC| |\n 133 <$1ABC>D<$1 >a<$1\n>")
+    (vec "a{2,1}" "" "x" "SyntaxError: invalid or oversized RegExp quantifier")
+    (vec "a{2x}" "" "x" "SyntaxError: unterminated RegExp quantifier")
+    (vec "(?=a)" "" "x" "SyntaxError: lookaround assertions not supported in linear RegExp")
+    (vec "[a\\" "" "x" "SyntaxError: dangling escape in class")
+    (vec "[\\7]" "" "x" "SyntaxError: octal escapes not supported in character class")
+    (vec "(((((((((a)))))))))" "" "x" "SyntaxError: RegExp group nesting limit (8) exceeded")
+    (vec "a{60}b{60}c{60}" "" "x" "SyntaxError: RegExp quantifier expansion exceeds 128-state limit")
+    (vec "a{64}b{61}cde)(" "" "x" "SyntaxError: RegExp state limit (128) exceeded")
+    (vec "a)(" "" "x" "SyntaxError: unmatched ')' in RegExp")))
+
+;; `s` with every `from` replaced by `to`.
+(def- swap ((s str) (from str) (to str) (i i64)) -> str
+  (let ((j (string-find s from i)))
+    (if (fx< j 0) s (swap (cat (sub s 0 j) to (sub s (fx+ j (len from)) (len s))) from to (fx+ j (len to))))))
+;; `#e` and `#d` stand for a two-byte and a three-byte UTF-8 letter (U+00E9, U+65E5).
+(def- e2 () -> str (cat (bytes-byte 195) (bytes-byte 169)))
+(def- d3 () -> str (cat (bytes-byte 230) (bytes-byte 151) (bytes-byte 165)))
+(def- wide ((s str)) -> str (swap (swap s "#e" (e2) 0) "#d" (d3) 0))
+(def- narrow ((s str)) -> str (swap (swap s (e2) "#e" 0) (d3) "#d" 0))
+;; Print each row of `rows` whose `f` output differs from its last column; returns the number of failures.
+(def- check-rows ((name str) (f (fn ((vec str)) str)) (rows (list (vec str))) (bad i64)) -> i64 !io
+  (if (null rows) bad
+    (let* ((r (car rows)) (want (at r (fx- (len r) 1))) (got (funcall f r)))
+      (if (equal got want) (check-rows name f (cdr rows) bad)
+        (progn (print (cat "[FAIL] " name " " (at r 0) "\n  want " want "\n  got  " got "\n")) (check-rows name f (cdr rows) (fx+ bad 1)))))))
+(def- check ((name str) (ok bool)) -> i64 !io (if ok 0 (progn (print (cat "[FAIL] " name "\n")) 1)))
+
+(def- with-fuel-used ((r js/JsRealm) (f i64)) -> js/JsRealm
+  (js/make-jsrealm (js/jsrealm-vars r) (js/jsrealm-dom r) nil nil f 0 0 (map)))
+(def- fuel-of ((x (res/Result (pair js/JsVal js/JsRealm) str))) -> i64
+  (match x ((res/Ok p) (js/jsrealm-fuel-used (cdr p))) ((res/Err e) (if (fx>= (string-find e "ERR_VM_FUEL" 0) 0) -1 -2))))
+;; With `left` fuel remaining, a program that needs `need` must succeed exactly when left >= need.
+(def- fuel-edge? ((src str) (need i64) (left i64) (fast? bool)) -> bool
+  (if (fx< left 0) t
+    (let* ((l (lim/browser-default-limits)) (r (with-fuel-used (js/js-realm-new (page)) (fx- (lim/browserlimits-max-vm-fuel l) left)))
+           (f (fuel-of (if fast? (jc/js-exec-fast src r l) (js/js-exec-source src r l)))))
+      (and (equal (fx>= f 0) (fx>= left need)) (not (fx= f -2)) (fuel-edge? src need (fx- left 1) fast?)))))
+;; A step cap admits a search exactly when it exceeds the steps an uncapped search reports.
+(def- cap-edge? ((pg rx/RxProg) (tx str) (need i64) (cap i64)) -> bool
+  (or (fx< cap 0)
+      (and (equal (res/ok-p (rx/rx-exec-from pg tx 0 cap)) (fx> cap need)) (cap-edge? pg tx need (fx- cap 1)))))
+;; `need` is what an unlimited run reports; through bytecode (`fast?`) HALT also needs one unit in reserve.
+(def- fuel-case? ((src str) (fast? bool)) -> bool
+  (let* ((l (lim/browser-default-limits)) (r (js/js-realm-new (page)))
+         (n (fuel-of (if fast? (jc/js-exec-fast src r l) (js/js-exec-source src r l)))) (need (if fast? (fx+ n 1) n)))
+    (and (fx> n 10) (fuel-edge? src need (fx+ need 4) fast?))))
+(def- cap-case? ((pat str) (tx str)) -> bool
+  (let* ((pg (res/ok-val (rx/rx-compile pat ""))) (n (rx/rxmatch-steps (res/ok-val (rx/rx-exec-from pg tx 0 1048576)))))
+    (cap-edge? pg tx n (fx+ n 3))))
+
+(def- run-ok ((src str) (r js/JsRealm)) -> (pair js/JsVal js/JsRealm) (res/ok-val (js/js-exec-source src r (lim/browser-default-limits))))
+;; Reusing the parsed selector document never changes fuel, and any DOM write makes the next query see the new tree.
+(def- query-reuse? () -> bool
+  (let* ((q "document.querySelectorAll('.c1').length") (r0 (web-realm)) (a (run-ok q r0)) (b (run-ok q (cdr a)))
+         (c (run-ok (cat "document.getElementById('n3').className='c1'; " q) (cdr b)))
+         (fa (js/jsrealm-fuel-used (cdr a))) (fb (js/jsrealm-fuel-used (cdr b))))
+    (and (equal (js/js-val-to-str (car b)) "1") (fx= (fx- fb fa) (fx- fa (js/jsrealm-fuel-used r0)))
+         (equal (js/js-val-to-str (car c)) "2"))))
+;; A child listed by two parents is detached from both when it moves.
+(def- multi-parent? () -> bool
+  (let* ((d (put (page) "n3" (js/make-jsdomnode "n3" "p" "" (map) (list "n0")))) (r (js/js-realm-new-web d)))
+    (equal (kids-str (js/jsrealm-dom (cdr (run-ok "document.body.appendChild(document.getElementById('n0'))" r))) (map-keys d) "")
+           " __body[n1 n2 n3 n0]")))
+;; Nodes on a cycle have no root and still take part in selector queries, after the rooted ones.
+(def- cycle-query? () -> bool
+  (let ((d (put (put (page) "n3" (js/make-jsdomnode "n3" "p" "" (map) (list "n4"))) "n4" (js/make-jsdomnode "n4" "p" "" (map) (list "n3")))))
+    (equal (js/js-query-selector (js/js-realm-new (put d "__body" (js/make-jsdomnode "__body" "body" "" (map) (list "n1" "n2")))) "#n4") "n4")))
+;; Functions survive a snapshot as source and run again after a restore; two calls in a row share one token slice.
+(def- restore-fn? () -> bool
+  (let* ((l (lim/browser-default-limits)) (r (cdr (run-ok "let k=2; function f(p){ if(p>1){ return p*k; }\nreturn 'lo'; } let g=x=>\nx+1;" (web-realm))))
+         (r2 (jc/js-realm-restore (page) (jc/js-realm-snapshot r) l)))
+    (equal (js/js-val-to-str (car (run-ok "f(3)+f(1)+g(4)+f(3)" r2))) "6lo56")))
+;; A host builds a function from source text alone; it runs like a script function and reports a bad body when called.
+(def- host-fn ((body str)) -> str
+  (let* ((r0 (web-realm)) (r (js/make-jsrealm (put (js/jsrealm-vars r0) "h" (js/JFn (list "a" "b") body)) (page) nil nil 0 0 0 (map))))
+    (match (js/js-exec-source "h(4,5)+'|'+[1,2].map(h).join()+'|'+typeof h" r (lim/browser-default-limits)) ((res/Err e) e) ((res/Ok p) (js/js-val-to-str (car p))))))
+(def- host-fn? () -> bool
+  (and (equal (host-fn "let c=a*2; return c+b;") "13|2,5|function") (equal (host-fn "return 'x") "Uncaught: SyntaxError: unterminated JS string")
+       (equal (jc/js-val-to-source (js/JFn (list "a") "return a;")) "function(a){return a;\n}")))
+;; An exhaustive match over the exported value variants, written against the public two-field `JFn`.
+(def- variant ((v js/JsVal)) -> str
+  (match v ((js/JFn ps b) (cat (string-join ps ",") ":" b)) ((js/JNum _) "num") ((js/JStr _) "str") ((js/JBool _) "bool") ((js/JNull) "null")
+    ((js/JUndef) "undef") ((js/JArr _) "arr") ((js/JObj _) "obj") ((js/JEl _) "el") ((js/JNative _) "native") ((js/JBudgetNative _) "native")))
+(def- fn-body ((v js/JsVal)) -> str (match v ((js/JFn _ body) body) (_ "")))
+;; Script functions, called or not, and host-built ones match `JFn` with their source.
+(def- jfn-match? () -> bool
+  (and (equal (fn-body (js/JFn (list "a") "return a;")) "return a;") (equal (fn-body (js/JNum 1.0)) "")
+       (equal (variant (car (run-ok "x=>x+1" (web-realm)))) "x:return x + 1")
+       (equal (variant (car (run-ok "let f=function(a,b){return a;}; f(1,2); f" (web-realm)))) "a,b: return a ;")
+       (equal (variant (car (run-ok "document.querySelector('#n1')" (web-realm)))) "el")))
+(def- sm ((m str) (pad str) (w (? f64)) (default? bool)) -> str
+  (match (bi/string-method "7" m "" pad w nil nil default?) ((bi/Text s) s) ((bi/Oversize) "over") (_ "none")))
+(def- pe ((m str) (w f64) (pad str)) -> str
+  (match (d/prim-str-eval "7" m "" pad w nil nil nil (equal pad "")) ((d/PText s _) s) ((d/PThrow e) e) (_ "none")))
+;; Direct callers of the string helpers still get padding, though the engine pads through another path.
+(def- pad-api? () -> bool
+  (and (equal (sm "padStart" "0" 3.0 nil) "007") (equal (sm "padEnd" "0" 3.0 nil) "700") (equal (sm "padStart" "" 3.0 t) "  7")
+       (equal (sm "padEnd" "ab" 6.0 nil) "7ababa") (equal (sm "padEnd" "0" nil nil) "7") (equal (sm "padEnd" "0" 65537.0 nil) "over")
+       (equal (pe "padStart" 3.0 "0") "007") (equal (pe "padEnd" (f64/ 1.0 0.0) "0") "RangeError: infinite padding length")
+       (equal (pe "padEnd" (f64/ 1.0 0.0) "") "7") (d/first-index? "padStart")))
+(def- rel-str ((o str)) -> str
+  (cat (str (d/num-cmp-op o 1.0 2.0)) " " (str (d/num-cmp-op o 2.0 2.0)) " " (if (null (d/str-cmp-op o "a" "b")) "nil" "t") " " (if (null (d/str-cmp-op o "b" "b")) "nil" "t")))
+;; Operator helpers take operator text; unknown operators report -1 or nil.
+(def- op-api? () -> bool
+  (and (fx= (d/num-cmp-op "<" 1.0 2.0) 1) (equal (rel-str "<") "1 0 t nil") (equal (rel-str "<=") "1 1 t t") (equal (rel-str ">") "0 0 nil nil")
+       (equal (rel-str ">=") "0 1 nil t") (equal (rel-str "==") "-1 -1 nil nil") (equal (rel-str "") "-1 -1 nil nil")
+       (equal (rel-str (cat "<" (bytes-byte 0))) "-1 -1 nil nil") (equal (rel-str (cat "<=" (bytes-byte 0))) "-1 -1 nil nil")))
+(def- lex ((s str)) -> (vec bi/JTok) (res/ok-val (bi/lex-loop s 0 (len s) 0 64 nil nil)))
+(def- token-api? () -> bool
+  (and (bi/incdec-at? (lex "x++") 0) (bi/incdec-at? (lex "--x") 0) (not (bi/incdec-at? (lex "x\n++") 0)) (not (bi/incdec-at? (lex "++5") 0))
+       (equal (bi/tok-sym (lex "a=>'=>'") 1) "=>") (equal (bi/tok-sym (lex "a=>'=>'") 2) "") (equal (bi/tok-sym (lex "a") 9) "")
+       (bi/jdigit? 57) (not (bi/jdigit? 58)) (not (d/jsdomnode-p "n1"))))
+(def- query-api? () -> bool
+  (match (d/core-dom-query (d/make-realmcore (page) nil nil 0 0 0 (map)) "p" t (lim/browser-default-limits))
+    ((res/Ok q) (and (equal (car q) (list "n1" "n3")) (fx= (d/realmcore-heap (cdr q)) 48))) (_ nil)))
+;; Calls through more distinct function bodies, and a longer body, than an engine may cache.
+(def- many-fns ((i i64) (acc str)) -> str (if (fx>= i 200) acc (many-fns (fx+ i 1) (cat acc "function f" (str i) "(x){return x+" (str i) ";} n+=f" (str i) "(1);"))))
+(def- bad-prog () -> jc/JbcProg (jc/make-jbcprog (i64-vec-from-list (list 1 9 0 0 21 0 0 0)) 2 1 (vec "x") (i64-vec-from-list (list 0)) (vec)))
+
+(def- rep ((s str) (n i64) (sb !strbuf)) -> str (if (fx<= n 0) (strbuf-to-str sb) (rep s (fx- n 1) (strbuf-push-str! sb s))))
+(def- times ((s str) (n i64)) -> str (rep s n (strbuf-new (fx* n (len s)))))
+(def- last-val ((src str)) -> str (match (js/js-exec-source src (web-realm) (lim/browser-default-limits)) ((res/Ok p) (js/js-val-to-str (car p))) ((res/Err e) e)))
+;; A class of 80 characters that rejects all 32768 input bytes, searched under step cap `cap`. The scan stops with the
+;; budget, not with the input.
+(def- small-cap ((cap i64)) -> str
+  (match (rx/rx-exec-from (res/ok-val (rx/rx-compile (cat "[" (times "a" 80) "]") "")) (times "x" 32768) 0 cap)
+    ((res/Err e) e) ((res/Ok m) (str (rx/rxmatch-steps m)))))
+;; Long flat inputs must run in constant stack on every target.
+(def- large-inputs () -> i64 !io
+  (let* ((l (lim/browser-default-limits)) (rx1 (res/ok-val (rx/rx-compile "[xy]z" "g"))) (tx (times (wide "abc#e ") 9000))
+         (jb (jc/js-compile (cat "let x=0;" (times "x=x+1;" 4000)))) (es (times "a=b;/*c*/ " 6000)))
+    (fx+ (check "4000 statements" (equal (last-val (cat "let n=0;" (times "n=n+1;" 4000) "n")) "4000"))
+     (fx+ (check "function body of 12000 tokens" (equal (last-val (cat "function f(){let n=0;" (times "n=n+1;" 2000) "return n;} f()+f()")) "4000"))
+      (fx+ (check "200 function bodies, then a 24 KB one twice" (equal (last-val (cat "let n=0;" (many-fns 0 "") "let g=()=>{let k=0;" (times "k=k+1;" 2000) "return k;}; n+=g()+g()")) "24100"))
+      (fx+ (check "bytecode of 4002 instructions" (and (not (null jb)) (fx= (jc/jbcprog-n-ins jb) 4002) (res/ok-p (jc/js-exec-compiled jb (js/js-realm-new (page)) l))))
+       (fx+ (check "regex scan of 54000 bytes" (match (rx/rx-match-all rx1 (cat tx "xz")) ((res/Ok m) (and (equal (car m) (list "xz")) (fx> (cdr m) 200000))) (_ nil)))
+        (fx+ (check "ES6 identity of 60000 bytes" (equal (es-row es) es))
+         (fx+ (check "ES6 output cap counts copied text" (equal (es-row (cat (times "x=>1;" 5600) (times "a;" 1500))) "E:ES6 desugar output exceeds 128 KiB cap"))
+             (check "ES6 rewrite after 60000 bytes" (equal (es-row (cat es "x=>1")) (cat es "function(x){return 1;}"))))))))))))
+
+(def- tables () -> i64 !io
+  (let* ((a (check-rows "vm" (lambda ((r (vec str))) -> str (vm-row (at r 0))) (vm-cases) 0))
+         (b (check-rows "error" (lambda ((r (vec str))) -> str (vm-row (at r 0))) (err-cases) a))
+         (c (check-rows "dom" (lambda ((r (vec str))) -> str (dom-row (at r 0))) (dom-cases) b))
+         (d (check-rows "jbc" (lambda ((r (vec str))) -> str (jbc-row (at r 0))) (jbc-cases) c))
+         (e (check-rows "es6" (lambda ((r (vec str))) -> str (es-row (at r 0))) (es6-cases) d))
+         (f (check-rows "sched" (lambda ((r (vec str))) -> str (sched-row (at r 0))) (sched-cases) e)))
+    (check-rows "regex" (lambda ((r (vec str))) -> str (narrow (rx-row (wide (at r 0)) (at r 1) (wide (at r 2))))) (rx-cases) f)))
+(def- invariants () -> i64 !io
+  (let* ((a (check "AST fuel boundary" (fuel-case? "let s=0; let i=0; while(i<3){ s=s+i*2; i++; } s" nil)))
+         (b (check "bytecode fuel boundary" (fuel-case? "let x=1; while(x<100){ x=x*2; } let y=x;" t)))
+         (c (check "regex cap: class prefix" (cap-case? "[b-d]+x" "aaabcaaadx")))
+         (c2 (check "regex cap 8 on long rejected input" (equal (small-cap 8) "RangeError: RegExp step limit exceeded")))
+         (c3 (check "regex cap: long class" (cap-case? (cat "[" (times "a" 80) "]") (times "x" 40))))
+         (c4 (check "regex compile stops at the state limit" (equal (last-val (cat "let n=0; let p='a{64}b{63}" (times "|" 246) "'; for(var i=0;i<100;i=i+1){ try { new RegExp(p); } catch (e) { n++; } } n")) "100")))
+         (api (fx+ (check "JFn variant" (jfn-match?)) (fx+ (check "padding API" (pad-api?)) (fx+ (check "operator API" (op-api?))
+                (fx+ (check "token API" (token-api?)) (check "query API" (query-api?)))))))
+         (d (check "regex cap: alternation, no match" (cap-case? "\\d|zz" "abc def ghi")))
+         (e (check "regex cap: assertion" (cap-case? "^a|b$" "xxab")))
+         (f (check "selector document reuse" (query-reuse?)))
+         (g (check "detach from two parents" (multi-parent?)))
+         (h (check "functions after restore" (restore-fn?)))
+         (k (check "host-built function" (host-fn?)))
+         (j (check "query over a cycle" (cycle-query?)))
+         (i (check "forged bytecode" (and (not (jc/js-verify-jbc (bad-prog))) (res/err-p (jc/js-exec-compiled (bad-prog) (js/js-realm-new (page)) (lim/browser-default-limits)))))))
+    (fx+ (fx+ api (fx+ c2 (fx+ c3 c4))) (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g (fx+ h (fx+ j (fx+ k i)))))))))))))
+
+(def main () -> i64 !io
+  (let* ((n (fx+ (tables) (fx+ (invariants) (large-inputs)))))
+    (if (fx= n 0) (progn (print "W10B_JS_OK\n") 0) (progn (print (cat "W10B_JS_FAILED " (str n) "\n")) 1))))
+(def xa-cli-main () -> i64 !io (main))

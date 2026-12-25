@@ -6,7 +6,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 
 (module browser.js_dom_v11
-  (export JsEffect make-jseffect jseffect-p jseffect-kind jseffect-url jseffect-body JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text jsdomnode-attrs jsdomnode-children JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS TimerEntry make-timerentry timerentry-fn-idx timer-sort-queue timer-enqueue-ok? query-dom dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map dom-create-tag-allowed? dom-add-listener dom-plan-fetch-json apply-storage-effects-go first-index? full-scan-method? limit-error? num-arith-op num-cmp-op str-cmp-op RealmCore make-realmcore realmcore-dom realmcore-logs realmcore-effects realmcore-fuel realmcore-heap realmcore-muts realmcore-listeners core-charge core-dom-write core-dom-classlist core-dom-create core-dom-child core-set-onclick core-listen core-console-push core-fetch core-history-pushstate core-dom-query indexed-str-keys TryClauses tryclauses-has-catch tryclauses-catch-var tryclauses-catch-body tryclauses-has-fin tryclauses-fin-body tryclauses-after-all parse-try-clauses parse-for-bounds join-array-p array-concat-p PrimRes PText PBool PNum PTexts PThrow PFatal prim-str-eval join-array-core array-search-core jarr-cb-mode dom-read-prop arr-to-num-p to-num-work-p str-eq-cost str-rel-cost rx-source-str count-fetch-effects fetch-opts-err c2d-append-op str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
+  (export JsEffect make-jseffect jseffect-p jseffect-kind jseffect-url jseffect-body JsDomNode make-jsdomnode jsdomnode-p jsdomnode-id jsdomnode-tag jsdomnode-text jsdomnode-attrs jsdomnode-children JS-MAX-TIMERS JS-MAX-TIMER-DELAY-MS TimerEntry make-timerentry timerentry-fn-idx timer-sort-queue timer-enqueue-ok? query-dom dataset-prop-to-attr dataset-attr-to-prop dataset-extract-map dom-create-tag-allowed? dom-add-listener dom-plan-fetch-json apply-storage-effects-go first-index? full-scan-method? limit-error? num-arith-op num-arith-code num-cmp-op num-cmp-code str-cmp-op str-cmp-code RealmCore make-realmcore realmcore-dom realmcore-logs realmcore-effects realmcore-fuel realmcore-heap realmcore-muts realmcore-listeners core-charge remove-id node-with-kids detach-all-except core-dom-write core-dom-classlist core-dom-create core-dom-child core-set-onclick core-listen core-console-push core-fetch core-history-pushstate core-dom-query core-dom-query-doc indexed-str-keys TryClauses tryclauses-has-catch tryclauses-catch-var tryclauses-catch-body tryclauses-has-fin tryclauses-fin-body tryclauses-after-all parse-try-clauses parse-for-bounds join-array-p array-concat-p PrimRes PText PBool PNum PTexts PThrow PFatal prim-str-eval prim-str-eval-base join-array-core array-search-core jarr-cb-mode dom-read-prop arr-to-num-p to-num-work-p str-eq-cost str-rel-cost rx-source-str count-fetch-effects fetch-opts-err c2d-append-op str-concat-args rx-groups-vec number-method-ex prim-str-cost-full)
   (import result :as res)
   (import common_util :as _cu)
   (import os.net_url :as onu)
@@ -33,13 +33,15 @@
     (kind str)
     (url str)
     (body str))
-  ;; Mediated mutable DOM node inside a per-tab isolated realm.
-  (struct JsDomNode
-    (id str)
-    (tag str)
-    (text str)
-    (attrs (map str str))
-    (children (list str)))
+  ;; Mediated DOM node, owned by js_dom_v10.
+  (type JsDomNode d10/JsDomNode)
+  (def make-jsdomnode ((id str) (tag str) (text str) (attrs (map str str)) (children (list str))) -> JsDomNode (d10/make-jsdomnode id tag text attrs children))
+  (def (jsdomnode-p a) ((x a)) -> bool (d10/jsdomnode-p x))
+  (def jsdomnode-id ((x JsDomNode)) -> str (d10/jsdomnode-id x))
+  (def jsdomnode-tag ((x JsDomNode)) -> str (d10/jsdomnode-tag x))
+  (def jsdomnode-text ((x JsDomNode)) -> str (d10/jsdomnode-text x))
+  (def jsdomnode-attrs ((x JsDomNode)) -> (map str str) (d10/jsdomnode-attrs x))
+  (def jsdomnode-children ((x JsDomNode)) -> (list str) (d10/jsdomnode-children x))
   ;; Maximum queued `setTimeout` timers per script execution (prevents timer bombs).
   (def JS-MAX-TIMERS () -> i64 32)
   ;; Maximum clamped delay in ms for deterministic `setTimeout` ordering.
@@ -82,20 +84,10 @@
         ((or (fx< pend 0) (fx>= pend max-t) (not (fx= (vs/sec-timer-queue-ok pend max-t delay fl) 1)))
          (res/Err "ERR_LIMIT: setTimeout queue cap exceeded"))
         (t (res/Ok delay)))))
-  ;; --- Mediated DOM Query Projection (reusing js_dom_v10) ---
-  ;; Project JsDomNode map into `d10/DomEntry` map for `lib/css_selector` queries.
-  (def- dom-to-entries ((dom (map str JsDomNode)) (ks (list str)) (acc (map str d10/DomEntry))) -> (map str d10/DomEntry)
-    (if (null ks)
-      acc
-      (let* ((k (car ks)) (nd (dm-get dom k)))
-        (dom-to-entries dom (cdr ks)
-          (put acc k (d10/make-domentry (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-attrs nd) (jsdomnode-children nd)))))))
-  ;; Metered CSS selector query returning `(matched-ids . serialized-html-bytes)`.
-  (def- query-dom-metered ((dom (map str JsDomNode)) (sel str) (all? bool)) -> (pair (list str) i64)
-    (d10/dom-query-css-metered (dom-to-entries dom (map-keys dom) (map)) sel all?))
+  ;; --- Mediated DOM Query (js_dom_v10) ---
   ;; CSS selector query returning matched node IDs in document order.
   (def query-dom ((dom (map str JsDomNode)) (sel str) (all? bool)) -> (list str)
-    (car (query-dom-metered dom sel all?)))
+    (d10/dom-query-css dom sel all?))
   ;; --- `el.classList` V11 (`add`, `remove`, `toggle`, `contains`) ---
   ;; Apply `classList.add|remove|toggle|contains(tok)` to current class string `cur`.
   ;; Returns `(Ok (new-class-str . bool-result))` or `(Err msg)`.
@@ -222,24 +214,19 @@
   ;; True when `target` is reachable from `cur` in `dom` (fails closed on depth > 64 or > 256 steps).
   (def- reachable? ((dom (map str JsDomNode)) (cur str) (target str) (depth i64)) -> bool
     (at (reachable-go dom cur target depth (map) 256) 0))
-  ;; Remove `cid` from child ID list `cs`, returning `(new-list . found?)`.
-  (def- list-remove-id ((cs (list str)) (cid str) (found? bool) (acc (list str))) -> (pair (list str) bool)
-    (cond
-      ((null cs) (cons (reverse acc) found?))
-      ((equal (car cs) cid) (list-remove-id (cdr cs) cid t acc))
-      (t (list-remove-id (cdr cs) cid found? (cons (car cs) acc)))))
-  ;; Remove `child-id` from every existing parent's children list to enforce a strict single-parent DOM tree.
-  (def- detach-from-all-parents ((dom (map str JsDomNode)) (ks (list str)) (child-id str)) -> (map str JsDomNode)
-    (if (null ks)
-      dom
-      (let* ((k (car ks))
-             (nd (dm-get dom k))
-             (rr (list-remove-id (jsdomnode-children nd) child-id nil nil)))
-        (if (cdr rr)
-          (let ((nd1 (make-jsdomnode (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-text nd)
-                                     (jsdomnode-attrs nd) (car rr))))
-            (detach-from-all-parents (dm-put dom k nd1) (cdr ks) child-id))
-          (detach-from-all-parents dom (cdr ks) child-id)))))
+  ;; Remove every occurrence of `cid` from child ID list `xs`.
+  (def remove-id ((xs (list str)) (cid str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (remove-id (cdr xs) cid (if (equal (car xs) cid) acc (cons (car xs) acc)))))
+  ;; Copy of `nd` with child list `ch`.
+  (def node-with-kids ((nd JsDomNode) (ch (list str))) -> JsDomNode
+    (make-jsdomnode (jsdomnode-id nd) (jsdomnode-tag nd) (jsdomnode-text nd) (jsdomnode-attrs nd) ch))
+  ;; Detach `cid` from every parent except `skip` in one unordered pass over the nodes (strict single-parent tree).
+  (def detach-all-except ((dom (map str JsDomNode)) (cid str) (skip (? str))) -> (map str JsDomNode)
+    (map-fold (lambda ((d0 (map str JsDomNode)) (k str) (nd JsDomNode)) -> (map str JsDomNode)
+                (let ((ch (jsdomnode-children nd)))
+                  (if (or (null ch) (not (_cu/str-in-p ch cid)) (equal k skip)) d0
+                    (dm-put d0 k (node-with-kids nd (remove-id ch cid nil))))))
+              dom dom))
   ;; Append `child-id` to `parent-id`'s children after detaching from any existing parent (strict single-parent tree;
   ;; rejects missing nodes, self-append, ancestor cycles, and depth/step-budget exhaustion).
   (def- dom-append-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
@@ -249,22 +236,16 @@
       ((or (equal parent-id child-id) (reachable? dom child-id parent-id 0))
        (res/Err "HierarchyRequestError: appendChild would create a DOM cycle"))
       (t
-       (let* ((dom1 (detach-from-all-parents dom (map-keys dom) child-id))
-              (pnd (dm-get dom1 parent-id))
-              (pnd1 (make-jsdomnode (jsdomnode-id pnd) (jsdomnode-tag pnd) (jsdomnode-text pnd)
-                                    (jsdomnode-attrs pnd) (append (jsdomnode-children pnd) (list child-id)))))
-         (res/Ok (dm-put dom1 parent-id pnd1))))))
+       (let* ((dom1 (detach-all-except dom child-id nil)) (pnd (dm-get dom1 parent-id)))
+         (res/Ok (dm-put dom1 parent-id (node-with-kids pnd (append (jsdomnode-children pnd) (list child-id)))))))))
   ;; Remove `child-id` from `parent-id`'s children (errors if not a direct child).
   (def- dom-remove-child ((dom (map str JsDomNode)) (parent-id str) (child-id str)) -> (res/Result (map str JsDomNode) str)
     (if (not (dm-has dom parent-id))
       (res/Err "NotFoundError: removeChild parent does not exist")
-      (let* ((pnd (dm-get dom parent-id))
-             (rr (list-remove-id (jsdomnode-children pnd) child-id nil nil)))
-        (if (not (cdr rr))
+      (let* ((pnd (dm-get dom parent-id)) (ch (jsdomnode-children pnd)))
+        (if (not (_cu/str-in-p ch child-id))
           (res/Err "NotFoundError: node is not a child of parent")
-          (let ((pnd1 (make-jsdomnode (jsdomnode-id pnd) (jsdomnode-tag pnd) (jsdomnode-text pnd)
-                                      (jsdomnode-attrs pnd) (car rr))))
-            (res/Ok (dm-put dom parent-id pnd1)))))))
+          (res/Ok (dm-put dom parent-id (node-with-kids pnd (remove-id ch child-id nil))))))))
   ;; --- Listener Cap & Registration Helpers ---
   ;; Check per-element (16) and realm-wide (64) listener caps before registering `(id-s, ev)`.
   (def- dom-check-listener-cap ((lmap (map str (list str))) (id-s str) (ev str)) -> (res/Result bool str)
@@ -379,22 +360,18 @@
   (def limit-error? ((e str)) -> bool
     (or (and (fx>= (len e) 10) (string-eq-at e 0 "ERR_LIMIT:"))
         (and (fx>= (len e) 7) (string-eq-at e 0 "ERR_VM_"))))
-  ;; Evaluate binary numeric arithmetic (`-`, `*`, `/`, `%`).
-  (def num-arith-op ((op str) (a f64) (b f64)) -> f64
-    (cond
-      ((lim/lim-se? op "-") (f64- a b))
-      ((lim/lim-se? op "*") (f64* a b))
-      ((lim/lim-se? op "/") (f64/ a b))
-      ((lim/lim-se? op "%") (bi/js-rem a b))
-      (t (f64+ a b))))
-  ;; Evaluate numeric relational comparison (`<`, `<=`, `>`, `>=`): returns 1 (true), 0 (false), or -1 (not relational).
+  ;; Evaluate binary numeric arithmetic for operator byte `op` (`-`, `*`, `/`, `%`, otherwise `+`).
+  (def num-arith-code ((op i64) (a f64) (b f64)) -> f64
+    (case op ((45) (f64- a b)) ((42) (f64* a b)) ((47) (f64/ a b)) ((37) (bi/js-rem a b)) (else (f64+ a b))))
+  (def num-arith-op ((op str) (a f64) (b f64)) -> f64 (num-arith-code (if (fx= (len op) 1) (byte op 0) 43) a b))
+  ;; Evaluate numeric relational comparison for token code `op`: `<` (60), `<=` (15676), `>` (62), or `>=`.
+  (def num-cmp-code ((op i64) (a f64) (b f64)) -> bool
+    (case op ((60) (f64< a b)) ((62) (f64> a b)) ((15676) (or (f64< a b) (f64= a b))) (else (or (f64> a b) (f64= a b)))))
+  ;; Token code of relational operator text `op`, or 0 for any other text.
+  (def- rel-code ((op str)) -> i64 (let ((c (bi/id-code op))) (case c ((60 62 15676 15678) (if (fx= (len op) (if (fx< c 256) 1 2)) c 0)) (else 0))))
+  ;; Numeric relational comparison by operator text: returns 1 (true), 0 (false), or -1 (not relational).
   (def num-cmp-op ((op str) (a f64) (b f64)) -> i64
-    (cond
-      ((lim/lim-se? op "<") (if (f64< a b) 1 0))
-      ((lim/lim-se? op "<=") (if (or (f64< a b) (f64= a b)) 1 0))
-      ((lim/lim-se? op ">") (if (f64> a b) 1 0))
-      ((lim/lim-se? op ">=") (if (or (f64> a b) (f64= a b)) 1 0))
-      (t -1)))
+    (let ((c (rel-code op))) (cond ((fx= c 0) -1) ((num-cmp-code c a b) 1) (t 0))))
   ;; Lexicographic byte comparison of two strings (<0, 0, >0).
   (def- str-cmp-go ((a str) (b str) (i i64) (na i64) (nb i64)) -> i64
     (cond ((and (fx>= i na) (fx>= i nb)) 0)
@@ -403,15 +380,13 @@
           ((fx< (lim/lim-b-at a i) (lim/lim-b-at b i)) -1)
           ((fx> (lim/lim-b-at a i) (lim/lim-b-at b i)) 1)
           (t (str-cmp-go a b (fx+ i 1) na nb))))
-  ;; Evaluate lexicographic string relational comparison (`<`, `<=`, `>`, `>=`), returning nil if not relational.
-  (def str-cmp-op ((op str) (a str) (b str)) -> (? bool)
+  ;; Evaluate lexicographic string relational comparison for token code `op` (as in `num-cmp-code`).
+  (def str-cmp-code ((op i64) (a str) (b str)) -> bool
     (let ((c (str-cmp-go a b 0 (len a) (len b))))
-      (cond
-        ((lim/lim-se? op "<") (fx< c 0))
-        ((lim/lim-se? op "<=") (fx<= c 0))
-        ((lim/lim-se? op ">") (fx> c 0))
-        ((lim/lim-se? op ">=") (fx>= c 0))
-        (t nil))))
+      (case op ((60) (fx< c 0)) ((62) (fx> c 0)) ((15676) (fx<= c 0)) (else (fx>= c 0)))))
+  ;; String relational comparison by operator text, returning nil if not relational.
+  (def str-cmp-op ((op str) (a str) (b str)) -> (? bool)
+    (let ((c (rel-code op))) (if (fx= c 0) nil (str-cmp-code c a b))))
   ;; --- RealmCore: Value-independent DOM / Effects / Logs / Budget / Listeners State Machine ---
   ;; All non-JsVal fields of a JsRealm, enabling clean Wave R0 extraction of DOM/storage/history/fetch/listener logic.
   (struct RealmCore
@@ -526,20 +501,21 @@
               ((res/Err e) (res/Err e))
               ((res/Ok c1)
                (res/Ok (cons new-url (core-add-eff c1 (make-jseffect "history-push" new-url title)))))))))))
-  ;; Metered `document.querySelector(All)` on RealmCore: returns `(Ok (ids . new-core))` or `(Err msg)`.
+  ;; Metered `document.querySelector(All)` on RealmCore, reusing `prev` as in `dom-query-cached`: returns
+  ;; `(Ok (ids new-core document))` or `(Err msg)`.
+  (def core-dom-query-doc ((c RealmCore) (sel str) (all? bool) (prev (? d10/QueryDoc)) (lims lim/BrowserLimits))
+      -> (res/Result (tuple (list str) RealmCore (? d10/QueryDoc)) str)
+    (match (core-charge c (fx+ 1 (len (realmcore-dom c))) 0 lims)
+      ((res/Err e) (res/Err e))
+      ((res/Ok c1)
+       (let* ((qr (d10/dom-query-cached (realmcore-dom c1) sel all? prev)) (ids (at qr 0)))
+         (match (core-charge c1 (fx+ (fx+ 1 (lim/lim-fxd (at qr 1) 32)) (len ids)) (if all? (fx* (len ids) 24) 0) lims)
+           ((res/Err e) (res/Err e))
+           ((res/Ok c2) (res/Ok (vec ids c2 (at qr 2)))))))))
+  ;; One-shot metered query: returns `(Ok (ids . new-core))` or `(Err msg)`.
   (def core-dom-query ((c RealmCore) (sel str) (all? bool) (lims lim/BrowserLimits))
       -> (res/Result (pair (list str) RealmCore) str)
-    (let ((dom-n (len (realmcore-dom c))))
-      (match (core-charge c (fx+ 1 dom-n) 0 lims)
-        ((res/Err e) (res/Err e))
-        ((res/Ok c1)
-         (let* ((qr (query-dom-metered (realmcore-dom c1) sel all?))
-                (ids (car qr))
-                (byte-fuel (fx+ 1 (lim/lim-fxd (cdr qr) 32)))
-                (alloc-b (if all? (fx* (len ids) 24) 0)))
-           (match (core-charge c1 (fx+ byte-fuel (len ids)) alloc-b lims)
-             ((res/Err e) (res/Err e))
-             ((res/Ok c2) (res/Ok (cons ids c2)))))))))
+    (match (core-dom-query-doc c sel all? nil lims) ((res/Err e) (res/Err e)) ((res/Ok q) (res/Ok (cons (at q 0) (at q 1))))))
   ;; --- Polymorphic Vector/Key Helpers ---
   ;; Build decimal index strings "0".."n-1".
   (def- idx-str-go ((i i64) (acc (list str))) -> (list str)
@@ -556,23 +532,17 @@
     (has-fin bool)
     (fin-body i64)
     (after-all i64))
-  ;; True when token at `i` is punctuation `s`.
-  (def- tpunc? ((toks (vec bi/JTok)) (i i64) (s str)) -> bool
-    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (lim/lim-se? (bi/jtok-kind tk) "punc"))))
-  ;; True when token at `i` is identifier `s`.
-  (def- tid? ((toks (vec bi/JTok)) (i i64) (s str)) -> bool
-    (let ((tk (bi/tok-at toks i))) (and (equal (bi/jtok-val tk) s) (lim/lim-se? (bi/jtok-kind tk) "id"))))
   ;; Parse `try { ... } [catch (e) { ... }] [finally { ... }]` token bounds (pure, zero execution).
   (def parse-try-clauses ((toks (vec bi/JTok)) (pos i64)) -> (res/Result TryClauses str)
-    (if (not (tpunc? toks pos "{"))
+    (if (not (bi/tok-code? toks pos 123))
       (res/Err "SyntaxError: try expects '{'")
       (let* ((after-try (bi/skip-block toks (fx+ pos 1) 1))
-             (has-catch (and (fx>= after-try 0) (tid? toks after-try "catch")))
+             (has-catch (and (fx>= after-try 0) (bi/tok-code? toks after-try (bi/id-code "catch"))))
              (catch-body (if has-catch (fx+ after-try 5) after-try))
-             (after-catch (if (and has-catch (tpunc? toks (fx+ after-try 4) "{")) (bi/skip-block toks catch-body 1) after-try))
-             (has-fin (and (fx>= after-catch 0) (tid? toks after-catch "finally")))
+             (after-catch (if (and has-catch (bi/tok-code? toks (fx+ after-try 4) 123)) (bi/skip-block toks catch-body 1) after-try))
+             (has-fin (and (fx>= after-catch 0) (bi/tok-code? toks after-catch (bi/id-code "finally"))))
              (fin-body (if has-fin (fx+ after-catch 2) after-catch))
-             (after-all (if (and has-fin (tpunc? toks (fx+ after-catch 1) "{")) (bi/skip-block toks fin-body 1) after-catch))
+             (after-all (if (and has-fin (bi/tok-code? toks (fx+ after-catch 1) 123)) (bi/skip-block toks fin-body 1) after-catch))
              (se (if (fx< after-try 0) "SyntaxError: unterminated '{'" (bi/try-shape-err toks after-try has-catch after-catch has-fin))))
         (cond
           ((not (fx= (len se) 0)) (res/Err se))
@@ -585,7 +555,7 @@
            (s1 (at hs 0)) (s2 (at hs 1)) (rp (at hs 2)))
       (if (or (fx< rp 0) (not (or web? (bi/for-clause-ok? toks pos s1 t)))
               (not (or web? (bi/for-clause-ok? toks (fx+ s2 1) rp nil)))
-              (not (tpunc? toks (fx+ rp 1) "{")))
+              (not (bi/tok-code? toks (fx+ rp 1) 123)))
         (res/Err "SyntaxError: unsupported for-loop header")
         (let ((after (bi/skip-block toks (fx+ rp 2) 1)))
           (if (fx< after 0) (res/Err "SyntaxError: unterminated '{'") (res/Ok (vec s1 s2 rp after)))))))
@@ -651,26 +621,31 @@
   (def prim-str-eval ((s str) (m str) (a0 str) (b0 str) (x (? f64)) (x1 (? f64))
                       (a-undef? bool) (b-undef? bool) (b-empty? bool)) -> PrimRes
     (cond
-      ((and (lim/lim-se? m "repeat") (not (bi/repeat-count-valid? x))) (PThrow "RangeError: invalid repeat count"))
-      ((and (or (lim/lim-se? m "padStart") (lim/lim-se? m "padEnd")) (not (null x)) (f64> x 1.7976931348623157e308) (not b-empty?))
-       (PThrow "RangeError: infinite padding length"))
-      (t
-       (match (bi/string-method s m a0 b0 x x1 a-undef? b-undef?)
-         ((bi/Text s1) (PText s1 (eq s s1)))
-         ((bi/Flag b1) (PBool b1 (len a0)))
-         ((bi/ScanFlag b1 sc) (PBool b1 sc))
-         ((bi/Count n)
-          (if (lim/lim-se? m "indexOf")
-            (let* ((st (bi/bounded-index x1 0 0 (len s)))
-                   (sc (if (fx>= n 0) (fx+ (fx- n st) (len a0)) (fx- (len s) st))))
-              (PNum (f64 n) sc))
-            (PNum (if (and (fx= n -1) (lim/lim-se? m "charCodeAt")) (f64/ 0.0 0.0) (f64 n)) 0)))
-         ((bi/Texts xs) (PTexts xs))
-         ((bi/Oversize)
-          (PFatal (if (or (lim/lim-se? m "replace") (lim/lim-se? m "replaceAll"))
-                    "ERR_LIMIT: String.replace growth exceeds 64 KiB"
-                    (cat (cat "ERR_LIMIT: JS string method " m) " exceeds 64 KiB cap"))))
-         (_ (PThrow (cat "TypeError: unsupported method " m)))))))
+      ((not (lim/tbl-has? ";padStart;padEnd;" m)) (prim-str-eval-base s m a0 b0 x x1 a-undef? b-undef?))
+      ((and (not (null x)) (f64> x 1.7976931348623157e308) (not b-empty?)) (PThrow "RangeError: infinite padding length"))
+      (t (prim-str-res s m a0 x1 (bi/string-method s m a0 b0 x x1 a-undef? b-undef?)))))
+  ;; `prim-str-eval` without padStart and padEnd.
+  (def prim-str-eval-base ((s str) (m str) (a0 str) (b0 str) (x (? f64)) (x1 (? f64)) (a-undef? bool) (b-undef? bool)) -> PrimRes
+    (if (and (lim/lim-se? m "repeat") (not (bi/repeat-count-valid? x))) (PThrow "RangeError: invalid repeat count")
+      (prim-str-res s m a0 x1 (bi/string-method-base s m a0 b0 x x1 a-undef? b-undef?))))
+  ;; Primitive result and scan cost of a `string-method` outcome (nil: unsupported method).
+  (def- prim-str-res ((s str) (m str) (a0 str) (x1 (? f64)) (r (? bi/StringResult))) -> PrimRes
+    (match r
+      ((bi/Text s1) (PText s1 (eq s s1)))
+      ((bi/Flag b1) (PBool b1 (len a0)))
+      ((bi/ScanFlag b1 sc) (PBool b1 sc))
+      ((bi/Count n)
+       (if (lim/lim-se? m "indexOf")
+         (let* ((st (bi/bounded-index x1 0 0 (len s)))
+                (sc (if (fx>= n 0) (fx+ (fx- n st) (len a0)) (fx- (len s) st))))
+           (PNum (f64 n) sc))
+         (PNum (if (and (fx= n -1) (lim/lim-se? m "charCodeAt")) (f64/ 0.0 0.0) (f64 n)) 0)))
+      ((bi/Texts xs) (PTexts xs))
+      ((bi/Oversize)
+       (PFatal (if (or (lim/lim-se? m "replace") (lim/lim-se? m "replaceAll"))
+                 "ERR_LIMIT: String.replace growth exceeds 64 KiB"
+                 (cat (cat "ERR_LIMIT: JS string method " m) " exceeds 64 KiB cap"))))
+      (_ (PThrow (cat "TypeError: unsupported method " m)))))
   ;; O(out) single-pass metered iterative loop backing `join-array-core` (depth <= 64, cap <= 64 KiB, fuel/heap per element).
   (def- (join-array-core-iter a) ((stk (list (tuple (vec a) i64 str))) (depth i64) (sb !strbuf) (cap i64) (c RealmCore)
                                   (lims lim/BrowserLimits)
