@@ -3,6 +3,8 @@
 ;;; Verifies C-host init/call/reentrant-trap-unwind/transient-first-pthread-detach/TLS-destructor/fork-quiescence/
 ;;; shutdown under ASan+UBSan and Valgrind, plus x86-64 & AArch64 --emit-lib-rt --rt-from ABI link gating.
 
+(import elf :as elf)
+(import result :as res)
 (import otel_test_kit :only (has-sub-p run-cmd check))
 
 (def- which-path ((prog str)) -> str !exec
@@ -229,6 +231,90 @@
       (let ((e (string-find out "\n\n" p)))
         (if (fx< e 0) (sub out p (len out)) (sub out p e))))))
 
+;; Return the first ELF symbol named `name` in `syms`, or nil.
+(def- elf-find-sym ((syms (vec elf/ElfSym)) (name str) (i i64)) -> (? elf/ElfSym)
+  (if (fx>= i (len syms)) nil
+    (let ((s (at syms i)))
+      (if (equal (elf/elfsym-name s) name) s (elf-find-sym syms name (fx+ i 1))))))
+
+;; Convert a non-negative `int` ELF symbol offset to `i64`, or -1 when negative/non-fixnum.
+(def- sym-off-i64 ((x int)) -> i64
+  (if (fixnump x) (if (fx< x 0) -1 x) -1))
+
+;; Read a 32-bit little-endian unsigned word from `s` at byte offset `off`.
+(def- u32-le ((s str) (off i64)) -> i64
+  (fxor (byte s off)
+    (fxor (fxshl (byte s (fx+ off 1)) 8)
+      (fxor (fxshl (byte s (fx+ off 2)) 16)
+            (fxshl (byte s (fx+ off 3)) 24)))))
+
+;; Decode AArch64 `B imm26` at `pc`, returning the target offset or -1 if not unconditional B.
+(def- a64-b-target ((pc i64) (insn i64)) -> i64
+  (if (not (fx= (fxshr insn 26) 5)) -1
+    (let* ((imm26 (fxand insn 67108863))
+           (s26 (if (fx>= imm26 33554432) (fx- imm26 67108864) imm26)))
+      (fx+ pc (fx* s26 4)))))
+
+;; Verify directly from ELF64 AArch64 machine code that global 4-byte thunk `sym` in `.text`
+;; is an exact `B imm26` targeting `target` in `.text` (works without cross-arch objdump).
+(def- elf-a64-branch-to-p ((obj str) (sym str) (target str)) -> bool !fs
+  (let ((raw (read-file obj)))
+    (match (elf/elf-parse raw)
+      ((res/Err _) nil)
+      ((res/Ok ef)
+       (let ((eh (elf/elffile-ehdr ef)))
+         (if (not (and (fx= (elf/elfehdr-class eh) 2)
+                       (fx= (elf/elfehdr-data eh) 1)
+                       (fx= (elf/elfehdr-machine eh) 183)))
+           nil
+           (match (elf/elf-section-by-name ef ".text")
+             ((res/None) nil)
+             ((res/Some sh)
+              (match (elf/elf-section-bytes raw ef ".text")
+                ((res/None) nil)
+                ((res/Some tb)
+                 (let* ((shx (elf/elfshdr-index sh))
+                        (syms (elf/elffile-symtab ef))
+                        (s1 (elf-find-sym syms sym 0))
+                        (s2 (elf-find-sym syms target 0)))
+                   (if (or (null s1) (null s2)) nil
+                     (let ((v1 (sym-off-i64 (elf/elfsym-value s1)))
+                           (v2 (sym-off-i64 (elf/elfsym-value s2))))
+                       (if (not (and (fx= (elf/elfsym-shndx s1) shx)
+                                     (fx= (elf/elfsym-shndx s2) shx)
+                                     (fx= (elf/elfsym-bind s1) 1)
+                                     (= (elf/elfsym-size s1) 4)
+                                     (fx>= v1 0) (fx>= v2 0)
+                                     (fx<= (fx+ v1 4) (len tb))))
+                         nil
+                         (fx= (a64-b-target v1 (u32-le tb v1)) v2)))))))))))))))
+
+;; Locate an objdump capable of disassembling AArch64 objects, or "" when none is installed.
+(def- find-a64-objdump () -> str (!io !exec)
+  (let ((o1 (which-path "aarch64-linux-gnu-objdump")))
+    (if (fx> (len o1) 0) o1
+      (let ((o2 (which-path "llvm-objdump")))
+        (if (and (fx> (len o2) 0)
+                 (let ((vr (run-cmd (list o2 "--version"))))
+                   (and (fx= (nth 0 vr) 0)
+                        (or (has-sub-p (nth 1 vr) "aarch64")
+                            (has-sub-p (nth 1 vr) "AArch64")))))
+          o2
+          (let ((o3 (which-path "objdump")))
+            (if (and (fx> (len o3) 0)
+                     (let ((ir (run-cmd (list o3 "-i"))))
+                       (and (fx= (nth 0 ir) 0) (has-sub-p (nth 1 ir) "aarch64"))))
+              o3 "")))))))
+
+;; Verify AArch64 thunk `sym` -> `target` via ELF64 decoding and (when available) objdump.
+(def- a64-fork-thunk-ok-p ((obj str) (sym str) (target str)) -> bool (!io !fs !exec)
+  (if (not (elf-a64-branch-to-p obj sym target)) nil
+    (let ((od (find-a64-objdump)))
+      (if (fx= (len od) 0) t
+        (let* ((da (run-cmd (list od "-d" obj)))
+               (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) sym) "")))
+          (has-sub-p fn (cat "<" target ">")))))))
+
 ;; Verify Win64 C-ABI nonvolatile register + GetLastError preservation on `<sym>` in a COFF `.obj`.
 (def- win64-fork-wrap-ok-p ((obj str) (sym str)) -> bool (!io !exec)
   (let ((od (which-path "objdump")))
@@ -306,13 +392,22 @@
                             (fx= (nth 0 nwp) 0) (has-sub-p (nth 1 nwp) "T p1_alien_otel_after_fork") (not (has-sub-p (nth 1 nwp) "T alien_otel_after_fork"))
                             (fx= (nth 0 nwu) 0) (has-sub-p (nth 1 nwu) "T alien_otel_after_fork")
                             (fx= (nth 0 njit) 0) (not (has-sub-p (nth 1 njit) "rt_otel_")) (not (has-sub-p (nth 1 njit) "alien_otel_"))))))
-           (ok-a64 (let* ((o1 (which-path "aarch64-linux-gnu-objdump"))
-                          (o2 (if (fx> (len o1) 0) o1 (which-path "llvm-objdump")))
-                          (od (if (fx> (len o2) 0) o2 (which-path "objdump"))))
-                     (if (fx= (len od) 0) t
-                       (let* ((da (run-cmd (list od "-d" oa64)))
-                              (fn (if (fx= (nth 0 da) 0) (fn-disasm-slice (nth 1 da) "foo_alien_otel_after_fork") "")))
-                         (has-sub-p fn "<rt_otel_lib_after_fork>")))))
+           (ok-a64
+             (and (a64-fork-thunk-ok-p
+                    oa64 "foo_alien_otel_after_fork" "rt_otel_lib_after_fork")
+                  (fx= (u32-le "ABCD" 0) 1145258561)
+                  (fx= (a64-b-target 16 335544321) 20)
+                  (fx= (a64-b-target 16 402653183) 12)
+                  (fx= (a64-b-target 0 369098751) 134217724)
+                  (fx= (a64-b-target 134217728 369098752) 0)
+                  (fx= (a64-b-target 16 2483027969) -1)
+                  (fx= (a64-b-target 16 268435456) -1)
+                  (fx= (a64-b-target 16 402653184) -1)
+                  (not (a64-fork-thunk-ok-p oa64 "foo_alien_otel_after_fork" "foo_fn"))
+                  (not (a64-fork-thunk-ok-p oa64 "foo_fn" "rt_otel_lib_after_fork"))
+                  (not (a64-fork-thunk-ok-p oa64 "missing_sym" "rt_otel_lib_after_fork"))
+                  (not (a64-fork-thunk-ok-p
+                         o1 "foo_alien_otel_after_fork" "rt_otel_lib_after_fork"))))
            (ok-win (and (win64-fork-wrap-ok-p owp "p1_alien_otel_after_fork")
                         (win64-fork-wrap-ok-p owu "alien_otel_after_fork"))))
       (->> fails
