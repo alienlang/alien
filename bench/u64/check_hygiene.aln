@@ -1,0 +1,303 @@
+#!/usr/bin/env alien-run
+;;; Fail-closed OSS provenance and hygiene gate for native unboxed u64 waves.
+;;; Usage: ./build/alien-run --lib-dir lib bench/u64/check_hygiene.aln [base_ref]
+;;; base_ref names a commit; omitted or empty means origin/main. Anything else, options included, fails the gate.
+;;; Runs, in order:
+;;;   1. tools/scripts/sync-doc-links.aln --check
+;;;   2. tools/scripts/check-test-hygiene.aln
+;;;   3. A scan of the HEAD author, committer and message, every line added in base_ref..HEAD (generated
+;;;      templates included), and untracked files under bench/u64/ and tests/regress/: user paths, private
+;;;      hosts and IPs, and URL or email domains outside the allowlist.
+;;;   4. The kernel string in bench/u64/results.json and the algorithm provenance in bench/u64/README.md.
+;;; $OSS_HYGIENE_DENYLIST may name a file, kept outside the repository, of extra case-insensitive patterns, one
+;;; per line (# starts a comment). They use lib/regex syntax; one that does not compile fails the gate.
+;;; Hits and errors go to stderr. The last stdout line is always IP_HITS=<N>, and the exit status is nonzero unless
+;;; N is 0. A gate that cannot finish (bad base_ref or denylist, failed step 1 or 2) reports N = 1.
+
+(import regex :as re)
+(import result :as r)
+(import sh :as sh)
+(import sjson :as json)
+
+;; A line check: the pattern and the finding it reports.
+(struct Rule (pattern re/Regex) (finding str))
+
+;; All compiled checks. Group 1 of a domain rule's match is the domain to look up.
+(struct Rules (lines (list Rule)) (domains (list Rule)) (deny (list Rule)))
+
+;; Diff walk state: current file, whether a file header is being read, and hits (newest first).
+(struct Walk (file str) (header bool) (hits (list str)))
+
+;; This script: its own pattern declarations are not scanned.
+(def- self-path () -> str "bench/u64/check_hygiene.aln")
+
+;; Public domains allowed in URLs and email addresses, along with their subdomains.
+(def- allowed-domains () -> (list str)
+  (list "github.com" "alienlang.org" "alienlang.github.io" "gnu.org" "gcc.gnu.org" "llvm.org" "clang.llvm.org"
+        "lean-lang.org" "w3.org" "ietf.org" "unicode.org" "example.com" "example.org" "localhost"
+        "prng.di.unimi.it" "xxhash.com" "cyan4973.github.io" "raw.githubusercontent.com"))
+
+;; Algorithms whose provenance bench/u64/README.md must state.
+(def- algorithms () -> (list str)
+  (list "SplitMix64" "TwangMix64" "MurmurHash64A" "xxHash64"))
+
+;; Compile a check, stopping on a pattern that lib/regex rejects.
+(def- rule ((pattern str) (finding str)) -> Rule
+  (match (re/regex-compile pattern)
+    ((r/Ok x) (make-rule x finding))
+    ((r/Err e) (error (cat "cannot compile a pattern for '" finding "': " e)))))
+
+;; Built-in checks plus the external denylist. A path counts at the start of a line or after ASCII or Unicode
+;; space (the UTF-8 byte sequences below), a quote, or one of ( = : and comma.
+(def- make-checks ((deny (list Rule))) -> Rules
+  (make-rules
+    (list
+      (rule (cat "(?:^|[\\s\"'(=:,\\x1c-\\x1f]|\\xc2[\\x85\\xa0]|\\xe1\\x9a\\x80|\\xe2\\x80[\\x80-\\x8a\\xa8\\xa9\\xaf]"
+                 "|\\xe2\\x81\\x9f|\\xe3\\x80\\x80)"
+                 "(?:/(?:home|Users|data|root)/[A-Za-z0-9._-]+|[A-Za-z]:\\\\Users\\\\)")
+            "local/user path detected")
+      (rule (cat "(?i)\\b(?:[a-z0-9-]+\\.(?:internal|corp|localdomain|local)|"
+                 "(?:10|192\\.168|172\\.(?:1[6-9]|2[0-9]|3[0-1]))\\.[0-9]+\\.[0-9]+(?:\\.[0-9]+)?)\\b")
+            "private hostname/IP detected"))
+    (list
+      (rule "https?://([A-Za-z0-9.-]+)" "unallowlisted URL domain ")
+      (rule "\\b[A-Za-z0-9._%+-]+@([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\b" "unallowlisted email domain "))
+    deny))
+
+;; ---- Text helpers ----
+
+;; True when s starts with prefix.
+(def- starts-with ((s str) (prefix str)) -> bool
+  (string-eq-at s 0 prefix))
+
+;; True when s ends with suffix.
+(def- ends-with ((s str) (suffix str)) -> bool
+  (let ((at-byte (fx- (len s) (len suffix)))) (and (fx>= at-byte 0) (string-eq-at s at-byte suffix))))
+
+;; Split s on byte sep, dropping the empty piece after a final separator.
+(def- split-on ((s str) (sep i64) (pos i64) (acc (list str))) -> (list str)
+  (if (fx>= pos (len s))
+    (reverse acc)
+    (let* ((hit (bytes-find-byte s pos sep)) (end (if (fx< hit 0) (len s) hit)))
+      (split-on s sep (fx+ end 1) (cons (sub s pos end) acc)))))
+
+;; Drop one trailing CR from every line, so that $ matches at the end of a CRLF line.
+(def- strip-crs ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (let ((x (car xs)))
+      (strip-crs (cdr xs) (cons (if (ends-with x "\r") (sub x 0 (fx- (len x) 1)) x) acc)))))
+
+;; Lines of s without their LF or CRLF.
+(def- lines ((s str)) -> (list str)
+  (strip-crs (split-on s 10 0 nil) nil))
+
+;; Drop trailing dots from a domain.
+(def- strip-dots ((d str)) -> str
+  (if (ends-with d ".") (strip-dots (sub d 0 (fx- (len d) 1))) d))
+
+;; True when lowercase domain d is an allowed domain or a subdomain of one.
+(def- allowed-p ((d str) (xs (list str))) -> bool
+  (cond
+    ((null xs) nil)
+    ((or (equal d (car xs)) (ends-with d (cat "." (car xs)))) t)
+    (t (allowed-p d (cdr xs)))))
+
+;; ---- Scanning ----
+
+;; Report one hit for every rule that matches the line.
+(def- scan-rules ((where str) (line str) (rules (list Rule)) (hits (list str))) -> (list str)
+  (cond
+    ((null rules) hits)
+    ((re/regex-match-p (rule-pattern (car rules)) line)
+     (scan-rules where line (cdr rules) (cons (cat where ": " (rule-finding (car rules))) hits)))
+    (t (scan-rules where line (cdr rules) hits))))
+
+;; Report every matched domain that is not allowed.
+(def- scan-matches ((where str) (finding str) (ms (list re/RegexMatch)) (hits (list str))) -> (list str)
+  (if (null ms)
+    hits
+    (let* ((g (re/regex-group (car ms) 1))
+           (dom (if (null g) "" g))
+           (ok (allowed-p (strip-dots (bytes-ascii-downcase dom)) (allowed-domains))))
+      (scan-matches where finding (cdr ms) (if ok hits (cons (cat where ": " finding dom) hits))))))
+
+;; Apply every domain rule to the line.
+(def- scan-domains ((where str) (line str) (rules (list Rule)) (hits (list str))) -> (list str)
+  (if (null rules)
+    hits
+    (scan-domains where line (cdr rules)
+      (scan-matches where (rule-finding (car rules)) (re/regex-find-all (rule-pattern (car rules)) line) hits))))
+
+;; Apply every check to one line.
+(def- scan-line ((rs Rules) (where str) (line str) (hits (list str))) -> (list str)
+  (->> hits
+    (scan-rules where line (rules-lines rs))
+    (scan-domains where line (rules-domains rs))
+    (scan-rules where line (rules-deny rs))))
+
+;; Scan numbered lines of a named source.
+(def- scan-lines ((rs Rules) (source str) (xs (list str)) (n i64) (hits (list str))) -> (list str)
+  (if (null xs)
+    hits
+    (scan-lines rs source (cdr xs) (fx+ n 1) (scan-line rs (cat source ":" (str n)) (car xs) hits))))
+
+;; Advance over one diff line. Only a header's "+++ b/" line names a file, so added text that looks like one is
+;; still scanned; a header git had to quote is reported as <diff>.
+(def- walk-line ((rs Rules) (w Walk) (line str)) -> Walk
+  (cond
+    ((starts-with line "diff --git ") (make-walk "<diff>" t (walk-hits w)))
+    ((starts-with line "@@") (make-walk (walk-file w) nil (walk-hits w)))
+    ((walk-header w)
+     (if (starts-with line "+++ b/") (make-walk (sub line 6 (len line)) t (walk-hits w)) w))
+    ((and (starts-with line "+") (not (equal (walk-file w) (self-path))))
+     (make-walk (walk-file w) nil
+       (scan-line rs (cat (walk-file w) ":1") (sub line 1 (len line)) (walk-hits w))))
+    (t w)))
+
+;; Scan the added lines of a diff.
+(def- walk-diff ((rs Rules) (xs (list str)) (w Walk)) -> (list str)
+  (if (null xs) (walk-hits w) (walk-diff rs (cdr xs) (walk-line rs w (car xs)))))
+
+;; Scan untracked files other than this script.
+(def- scan-files ((rs Rules) (root str) (rels (list str)) (hits (list str))) -> (list str) !fs-ro
+  (if (null rels)
+    hits
+    (let* ((rel (car rels)) (p (cat root "/" rel)))
+      (scan-files rs root (cdr rels)
+        (if (or (equal rel (self-path)) (not (sh/file-p p)))
+          hits
+          (scan-lines rs rel (lines (read-file p)) 1 hits))))))
+
+;; ---- Fixtures ----
+
+;; Kernel string recorded in a decoded results.json.
+(def- (kernel-of a) ((doc a)) -> str
+  (json/jget-str (json/jget-map doc "env" (map)) "kernel" ""))
+
+;; Require results.json to record an upstream x.y.z kernel, without a distribution or host tag.
+(def- check-kernel ((path str) (hits (list str))) -> (list str) !fs-ro
+  (if (not (sh/file-p path))
+    hits
+    (let ((d (json/decode (read-file path))))
+      (if (eq (car d) 'ok)
+        (let ((kern (kernel-of (cdr d))))
+          (if (re/regex-full-match-p (rule-pattern (rule "[0-9]+\\.[0-9]+\\.[0-9]+" "kernel")) kern)
+            hits
+            (cons (cat "bench/u64/results.json: non-upstream kernel string '" kern "'") hits)))
+        (cons "bench/u64/results.json: invalid JSON" hits)))))
+
+;; Require a provenance entry for every algorithm in the README.
+(def- check-provenance ((text str) (algs (list str)) (hits (list str))) -> (list str)
+  (if (null algs)
+    hits
+    (check-provenance text (cdr algs)
+      (if (fx>= (string-find text (car algs) 0) 0)
+        hits
+        (cons (cat "bench/u64/README.md: missing provenance entry for " (car algs)) hits)))))
+
+;; ---- Processes and entry ----
+
+;; Run git in the repository and return stdout, or stop when it fails.
+(def- git ((root str) (args (list str))) -> str !exec
+  (let ((res (sh/exec-cmd (append (list "git" "-C" root) args) "")))
+    (if (fx= (at res 0) 0) (at res 1) (error (cat "git " (string-join args " ") ": " (at res 2))))))
+
+;; Full hash of the commit that base names; empty means origin/main. git diff only ever sees this hash, so base cannot
+;; smuggle in an option that hides the diff or writes a file.
+(def- resolve-base ((root str) (base str)) -> str !exec
+  (let ((ref (if (equal base "") "origin/main" base)))
+    (if (starts-with ref "-") (error (cat "base_ref must not start with '-': " ref)))
+    (let* ((out (git root (list "rev-parse" "--verify" "--end-of-options" (cat ref "^{commit}"))))
+           (sha (string-join (lines out) " ")))
+      (if (re/regex-full-match-p (rule-pattern (rule "[0-9a-f]{40}(?:[0-9a-f]{24})?" "commit hash")) sha)
+        sha
+        (error (cat "base_ref is not a single commit: " ref))))))
+
+;; Run a repository gate script, pass its output through and return its exit status.
+(def- gate ((root str) (args (list str))) -> i64 (!io !exec)
+  (let ((res (sh/exec-in-dir root nil
+               (append (list (cat root "/build/alien-run") "--lib-dir" "lib") args) "")))
+    (if (not (equal (at res 1) "")) (print (string-join (lines (at res 1)) "\n")))
+    (if (not (equal (at res 2) "")) (print-err (string-join (lines (at res 2)) "\n")))
+    (at res 0)))
+
+;; Compile the denylist lines, ignoring blanks and # comments.
+(def- deny-rules ((xs (list str)) (acc (list Rule))) -> (list Rule)
+  (if (null xs)
+    (reverse acc)
+    (let ((m (re/regex-find (rule-pattern (rule "\\A\\s*([^#\\s](?:.*\\S)?)" "denylist line")) (car xs))))
+      (deny-rules (cdr xs)
+        (if (null m)
+          acc
+          (let ((g (re/regex-group m 1)))
+            (cons (rule (cat "(?i)" (if (null g) "" g)) "external denylist match") acc)))))))
+
+;; Print hits on stderr, then the total, and return the exit status.
+(def- report ((hits (list str)) (n i64)) -> i64 !io
+  (if (null hits)
+    (progn
+      (print (cat "IP_HITS=" (str n)))
+      (if (fx= n 0) 0 1))
+    (progn
+      (print-err (cat "[HYGIENE-HIT] " (car hits)))
+      (report (cdr hits) n))))
+
+;; Scan commit metadata, added lines, untracked files and fixtures against the commit hash base.
+(def- scan-repo ((root str) (base str) (deny (list Rule))) -> i64 (!io !fs-ro !exec)
+  (let* ((rs (make-checks deny))
+         (meta (git root (list "show" "-s" "--format=%an <%ae>%n%cn <%ce>%n%B" "HEAD")))
+         (diff (git root (list "diff" "--no-ext-diff" "--no-textconv" "--no-color" "--src-prefix=a/"
+                               "--dst-prefix=b/" (cat base "..HEAD") "--")))
+         (untracked (git root (list "ls-files" "-z" "--others" "--exclude-standard" "--" "bench/u64" "tests/regress")))
+         (readme (cat root "/bench/u64/README.md"))
+         (h1 (scan-lines rs "git-head-meta" (lines meta) 1 nil))
+         (h2 (walk-diff rs (lines diff) (make-walk "<diff>" t h1)))
+         (h3 (scan-files rs root (split-on untracked 0 0 nil) h2))
+         (h4 (check-kernel (cat root "/bench/u64/results.json") h3))
+         (h5 (if (sh/file-p readme) (check-provenance (read-file readme) (algorithms) h4) h4)))
+    (report (reverse h5) (len h5))))
+
+;; Repository root: two levels above this script, or the working directory for a directly run binary.
+(def- repo-root () -> str (!fs-ro !exec)
+  (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (if (null script) (sys-getcwd) (sh/dirname (sh/dirname (sh/dirname script))))))
+    (if (sh/file-p (cat root "/bench/u64/README.md"))
+      root
+      (error "bench/u64/README.md not found; run from the repository root"))))
+
+;; Load the denylist named by the environment (relative to the repository root) and scan.
+(def- scan-with-denylist ((root str) (base str)) -> i64 (!io !fs-ro !exec)
+  (let* ((v (sh/getenv "OSS_HYGIENE_DENYLIST"))
+         (name (if (null v) "" v))
+         (path (if (starts-with name "/") name (cat root "/" name))))
+    (cond
+      ((equal name "") (scan-repo root base nil))
+      ((sh/file-p path) (scan-repo root base (deny-rules (lines (read-file path)) nil)))
+      (t (error (cat "OSS_HYGIENE_DENYLIST file not found: " name))))))
+
+;; Report a gate that could not finish: the reason on stderr, the footer on stdout, and exit status rc.
+(def- fail ((reason str) (rc i64)) -> i64 !io
+  (print-err (cat "[ERROR] " reason))
+  (print "IP_HITS=1")
+  rc)
+
+;; Resolve base, run both repository gates, then scan against it.
+(def- run-checks ((base str)) -> i64 (!io !fs-ro !exec)
+  (let* ((root (repo-root))
+         (sha (resolve-base root base))
+         (links (gate root (list "tools/scripts/sync-doc-links.aln" "--check"))))
+    (if (not (fx= links 0))
+      (fail "sync-doc-links.aln --check failed" links)
+      (let ((wiring (gate root (list "tools/scripts/check-test-hygiene.aln"))))
+        (if (not (fx= wiring 0))
+          (fail "check-test-hygiene.aln failed" wiring)
+          (scan-with-denylist root sha))))))
+
+;; Dispatch the command line. Any error on the way still ends in a footer and a nonzero status.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let ((args (cdr (sys-argv))))
+    (if (fx> (len args) 1)
+      (fail "usage: check_hygiene.aln [base_ref]" 2)
+      (let ((r (xa-try (lambda () -> i64 (run-checks (if (null args) "" (car args)))))))
+        (if (eq (at r 0) 'ok) (at r 1) (fail (str (at r 1)) 1))))))
