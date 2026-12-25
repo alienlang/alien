@@ -340,7 +340,7 @@
 
   ;; Append canonical Git object header "<type> <n>\0" into sb (division-free 1-store u64 fast path for blobs < 10000 B).
   (def push-obj-hdr! ((sb !strbuf) (kind GitObjType) (n i64)) -> !strbuf
-    (if (and (fx= (obj-type-code kind) 3) (fx>= n 0) (fx< n 10000))
+    (if (and (match kind ((GitBlob) t) (_ nil)) (fx>= n 0) (fx< n 10000))
       (cond
         ((fx< n 10)
          (strbuf-push-byte! (strbuf-push-u16! (strbuf-push-u32! sb 1651469410) (fxor 32 (fxshl (fx+ 48 n) 8))) 0))
@@ -729,28 +729,35 @@
            (parse-octal-mode-v data (fx+ i 1) end (fx+ digits 1) (fxor (fxshl acc 3) (fx- c 48))))
           (t (values -3 -1))))))
 
-  ;; 8-byte u64 SWAR single-pass scan of data[i..n) for NUL (0x00) and '/' (0x2f):
-  ;; returns index >= 0 of first NUL (proven zero '/' before it), -2 if '/' seen first, or -1 if unterminated.
+  ;; Checks one 8-byte word at data[pos] for NUL or '/' (0 data[idx] reload on ms==0); runs miss-expr if neither present.
+  (defmacro swar-scan-word (data pos c01 c80 c2f miss-expr)
+    `(let* ((w# (bytes-u64-at ,data ,pos))
+            (mz# (u64-and (u64-and (u64- w# ,c01) (u64-not w#)) ,c80))
+            (xs# (u64-xor w# ,c2f))
+            (ms# (u64-and (u64-and (u64- xs# ,c01) (u64-not xs#)) ,c80)))
+       (if (u64= (u64-or mz# ms#) 0)
+         ,miss-expr
+         (if (u64= ms# 0)
+           (let ((h7# (u64-shr mz# 7))) (fx+ ,pos (fxshr (i64-ctz (if (fixnump h7#) h7# 0)) 3)))
+           (if (u64= mz# 0) -2
+             (let* ((z7# (u64-shr mz# 7)) (s7# (u64-shr ms# 7))
+                    (iz# (i64-ctz (if (fixnump z7#) z7# 0))) (is# (i64-ctz (if (fixnump s7#) s7# 0))))
+               (if (fx< iz# is#) (fx+ ,pos (fxshr iz# 3)) -2)))))))
+
+  ;; 16-byte (2x8B) u64 SWAR single-pass scan of data[i..n) for NUL (0x00) and '/' (0x2f), zero data[idx] reload on ms==0.
   (def- tree-find-nul-no-slash ((data str) (i i64) (n i64)) -> i64
-    (cond
-      ((fx<= (fx+ i 8) n)
-       (let* ((w (bytes-u64-at data i))
-              (mz (u64-and (u64-and (u64- w 72340172838076673) (u64-not w)) 9259542123273814144))
-              (xs (u64-xor w 3399988123389603631))
-              (ms (u64-and (u64-and (u64- xs 72340172838076673) (u64-not xs)) 9259542123273814144))
-              (hit (u64-or mz ms)))
-         (if (u64= hit 0)
-           (tree-find-nul-no-slash data (fx+ i 8) n)
-           (let* ((h7 (u64-shr hit 7))
-                  (idx (fx+ i (fxshr (i64-ctz (if (fixnump h7) h7 0)) 3))))
-             (if (fx= (byte data idx) 0) idx -2)))))
-      ((fx< i n)
-       (let ((b (byte data i)))
-         (cond
-           ((fx= b 0) i)
-           ((fx= b 47) -2)
-           (t (tree-find-nul-no-slash data (fx+ i 1) n)))))
-      (t -1)))
+    (let ((c01 72340172838076673) (c80 9259542123273814144) (c2f 3399988123389603631))
+      (cond
+        ((fx<= (fx+ i 8) n)
+         (swar-scan-word data i c01 c80 c2f
+           (let ((i1 (fx+ i 8)))
+             (if (fx<= (fx+ i1 8) n)
+               (swar-scan-word data i1 c01 c80 c2f (tree-find-nul-no-slash data (fx+ i 16) n))
+               (tree-find-nul-no-slash data i1 n)))))
+        ((fx< i n)
+         (let ((b (byte data i)))
+           (cond ((fx= b 0) i) ((fx= b 47) -2) (t (tree-find-nul-no-slash data (fx+ i 1) n)))))
+        (t -1))))
 
   ;; Single bytes-u56-at fast mode matcher returning (values canon-mode space-pos mode-str), falling back to parse-octal-mode-v.
   (def- parse-tree-mode-fast ((data str) (pos i64) (n i64)) -> (values i64 i64 str)
@@ -767,7 +774,7 @@
         (if (fx< sp 0) (values m sp "")
           (let ((cm (canon-tree-mode m))) (values cm sp (tree-mode-format cm)))))))
 
-  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (1 u56 mode load + 1 SWAR NUL/'/' scan).
+  ;; Parse binary tree entries sequentially from pos while enforcing max-entries (1 u56 mode load + 16B SWAR NUL/'/' scan).
   (def- tree-loop ((data str) (pos i64) (n i64) (cnt i64) (max-ents i64)
                    (acc (list GitTreeEntry))) -> (res/Result (list GitTreeEntry) str)
     (cond
