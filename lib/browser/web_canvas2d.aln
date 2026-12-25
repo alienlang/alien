@@ -14,12 +14,15 @@
   (def- blend255 ((src i64) (dst i64) (a i64)) -> i64
     (cond ((fx<= a 0) dst) ((fx>= a 255) src)
           (t (let ((t0 (fx+ (fx+ (fx* src a) (fx* dst (fx- 255 a))) 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))))
-  ;; Bulk copy-on-write clone of RGBA backing buffer via single memcpy (replaces byte-by-byte loop).
+  ;; Bulk copy-on-write clone of the RGBA backing buffer in one exact-size memcpy (the overwritten zero fill is elided).
   (def- clone-rgba ((src u8-vec)) -> !u8-vec
     (let ((n (u8-vec-len src))) (u8-vec-copy (u8-vec-make n 0) 0 src 0 n)))
   ;; Packs RGBA bytes into one little-endian u32 word for single-store u8-vec-set-u32 writes.
   (def- pack-rgba32 ((r i64) (g i64) (b i64) (a i64)) -> i64
     (fxor (fxand r 255) (fxor (fxshl (fxand g 255) 8) (fxor (fxshl (fxand b 255) 16) (fxshl (fxand a 255) 24)))))
+  ;; Little-endian pixel word for color `col` (0xRRGGBBAA) with its alpha byte replaced by effective alpha `sa`.
+  (def- col-word ((col i64) (sa i64)) -> i64
+    (fxor (fxor (fxand (fxshr col 24) 255) (fxand (fxshr col 8) 65280)) (fxor (fxshl (fxand col 65280) 8) (fxshl (fxand sa 255) 24))))
   ;; Immutable coupled pixel + provenance snapshot (drawImage reads bytes & provenance atomically!).
   (struct ImgSnapV16
     (px u8-vec) (w i64) (h i64) (origin str) (opaque bool) (tainted bool) (ready bool))
@@ -37,57 +40,56 @@
     (ops i64) (raster-px i64)
     (path (list C2dSeg)) (segs i64)
     (cx i64) (cy i64) (sx i64) (sy i64) (has-pt bool))
-  (def- c2d-check-ok? ((cnt i64) (c CanvasStateV16) (tpx i64) (nops i64) (nrpx i64) (nsegs i64) (is-rd i64)) -> bool
-    (let ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c))
-          (cops (canvasstatev16-ops c)) (crpx (canvasstatev16-raster-px c)) (csegs (canvasstatev16-segs c)))
-      (and (fx>= cw 1) (fx<= cw 1024) (fx>= ch 1) (fx<= ch 1024)
-           (fx>= cops 0) (fx<= cops 1024) (fx>= crpx 0) (fx<= crpx 4194304) (fx>= csegs 0) (fx<= csegs 4096)
+  ;; True when `v` lies in [0, 2^k). Or-ing several values first checks them all with one test.
+  (defmacro in-bits? (v k) `(fx= (fxshr ,v ,k) 0))
+  ;; Budget gate for one op charging `add >= 0` raster pixels. Forged dimensions and counters are bounded here before any sum or
+  ;; product is trusted, then the verified gate applies the exact limits (1024 x 1024, 1024 ops, 4096 segments, 4194304 px).
+  (def- c2d-check-ok? ((c CanvasStateV16) (add i64) (is-rd i64)) -> bool
+    (let ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c)) (nops (fx+ (canvasstatev16-ops c) 1))
+          (crpx (canvasstatev16-raster-px c)) (csegs (canvasstatev16-segs c)))
+      (and (in-bits? (fxor (fxor cw ch) (fxor nops csegs)) 13) (fx>= nops 1) (in-bits? crpx 23) (fx<= (fx+ crpx add) 4194304)
            (fx>= (u8-vec-len (canvasstatev16-rgba c)) (fxshl (fx* cw ch) 2))
-           (fx>= cnt 0) (fx<= cnt 8) (fx>= tpx 0) (fx<= tpx 2097152) (fx>= nops cops) (fx<= nops 1024)
-           (fx>= nrpx crpx) (fx<= nrpx 4194304) (fx>= nsegs 0) (fx<= nsegs 4096)
-           (fx= (vs/sec-canvas2d-v16-ok cnt cw ch tpx nops nrpx nsegs
+           (fx= (vs/sec-canvas2d-v16-ok 1 cw ch (fx* cw ch) nops (fx+ crpx add) csegs
                   (len (canvasstatev16-stack c)) (canvasstatev16-lw-q4 c) is-rd (if (canvasstatev16-tainted c) 1 0)) 1))))
+  ;; Pixels of one full canvas clone, charged by every drawing op.
+  (defmacro c2d-area (c) `(fx* (canvasstatev16-w ,c) (canvasstatev16-h ,c)))
   (def- coord-ok? ((v i64)) -> bool (and (fx>= v -1048576) (fx<= v 1048576)))
+  ;; True when a `w` x `h` canvas is within 1024 x 1024 and 262144 pixels.
+  (defmacro dims-ok? (w h) `(and (in-bits? (fxor (fx- ,w 1) (fx- ,h 1)) 10) (fx<= (fx* ,w ,h) 262144)))
+  ;; True when a valid `w` x `h` canvas fits the verified page budget of 8 canvases and 2097152 pixels next to `other` existing
+  ;; pixels (`cnt` and `other` are first bounded so the sum cannot wrap).
+  (defmacro page-ok? (cnt w h other taint)
+    `(and (in-bits? (fxor (fxshr ,other 18) ,cnt) 4)
+          (fx= (vs/sec-canvas2d-v16-ok ,cnt ,w ,h (fx+ ,other (fx* ,w ,h)) 0 0 0 0 16 0 ,taint) 1)))
+  ;; Transparent `w` x `h` canvas with default style, identity transform, empty path and an unused turn budget.
+  (defmacro fresh-canvas (uid gen cturn w h tainted doc-origin)
+    `(make-canvasstatev16 ,uid ,gen ,cturn ,w ,h (u8-vec-make (fxshl (fx* ,w ,h) 2) 0) ,tainted ,doc-origin
+      255 255 16 255 (fx/v16-mat-id) nil 0 0 nil 0 0 0 0 0 nil))
   ;; Allocate a new untainted canvas (w, h in [1, 1024], w*h <= 262144, total_px <= 2097152, cnt <= 8).
   (def canvas2d-new ((uid i64) (cturn i64) (w i64) (h i64) (doc-origin str)
                      (canvas-cnt i64) (page-total-px i64)) -> (res/Result CanvasStateV16 str)
     (cond
-      ((or (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 262144))
-       (res/Err "ERR_LIMIT: canvas dimensions exceed 1024x1024 / 262144 px"))
-      ((or (fx< page-total-px 0) (fx> page-total-px 2097152))
-       (res/Err "ERR_LIMIT: canvas page budget exceeded"))
-      (t
-       (let ((tpx (fx+ page-total-px (fx* w h))))
-         (if (or (fx< canvas-cnt 0) (fx> canvas-cnt 8) (fx< tpx 0) (fx> tpx 2097152)
-                 (not (fx= (vs/sec-canvas2d-v16-ok canvas-cnt w h tpx 0 0 0 0 16 0 0) 1)))
-           (res/Err "ERR_LIMIT: canvas page budget exceeded")
-           (res/Ok (make-canvasstatev16 uid 1 cturn w h (u8-vec-make (fxshl (fx* w h) 2) 0)
-                     nil doc-origin 255 255 16 255 (fx/v16-mat-id) nil 0 0 nil 0 0 0 0 0 nil)))))))
+      ((not (dims-ok? w h)) (res/Err "ERR_LIMIT: canvas dimensions exceed 1024x1024 / 262144 px"))
+      ((not (page-ok? canvas-cnt w h page-total-px 0)) (res/Err "ERR_LIMIT: canvas page budget exceeded"))
+      (t (res/Ok (fresh-canvas uid 1 cturn w h nil doc-origin)))))
   ;; Resize canvas (oversize fails closed without reallocating; NEVER clears tainted bit!).
   (def canvas2d-resize ((c CanvasStateV16) (nw i64) (nh i64) (turn-id i64)
                         (canvas-cnt i64) (other-px i64)) -> (res/Result CanvasStateV16 str)
     (cond
-      ((or (fx< nw 1) (fx> nw 1024) (fx< nh 1) (fx> nh 1024) (fx> (fx* nw nh) 262144))
-       (res/Err "ERR_LIMIT: canvas resize exceeds cap"))
-      ((or (fx< other-px 0) (fx> other-px 2097152))
-       (res/Err "ERR_LIMIT: canvas total page pixels exceeded"))
-      (t
-       (let ((tpx (fx+ other-px (fx* nw nh))))
-         (if (or (fx< canvas-cnt 0) (fx> canvas-cnt 8) (fx< tpx 0) (fx> tpx 2097152)
-                 (not (fx= (vs/sec-canvas2d-v16-ok canvas-cnt nw nh tpx 0 0 0 0 16 0 (if (canvasstatev16-tainted c) 1 0)) 1)))
-           (res/Err "ERR_LIMIT: canvas total page pixels exceeded")
-           (res/Ok (make-canvasstatev16 (canvasstatev16-uid c) (fx+ (canvasstatev16-gen c) 1) turn-id
-                     nw nh (u8-vec-make (fxshl (fx* nw nh) 2) 0)
-                     (canvasstatev16-tainted c) (canvasstatev16-doc-origin c)
-                     255 255 16 255 (fx/v16-mat-id) nil 0 0 nil 0 0 0 0 0 nil)))))))
-  (def- with-style ((c CanvasStateV16) (fl i64) (sk i64) (lw i64)) -> CanvasStateV16
-    (make-canvasstatev16 (canvasstatev16-uid c) (canvasstatev16-gen c) (canvasstatev16-cturn c)
-      (canvasstatev16-w c) (canvasstatev16-h c) (canvasstatev16-rgba c)
-      (canvasstatev16-tainted c) (canvasstatev16-doc-origin c)
-      fl sk lw (canvasstatev16-alpha c) (canvasstatev16-ctm c) (canvasstatev16-stack c)
-      (canvasstatev16-ops c) (canvasstatev16-raster-px c)
+      ((not (dims-ok? nw nh)) (res/Err "ERR_LIMIT: canvas resize exceeds cap"))
+      ((not (page-ok? canvas-cnt nw nh other-px (if (canvasstatev16-tainted c) 1 0))) (res/Err "ERR_LIMIT: canvas total page pixels exceeded"))
+      (t (res/Ok (fresh-canvas (canvasstatev16-uid c) (fx+ (canvasstatev16-gen c) 1) turn-id nw nh
+                   (canvasstatev16-tainted c) (canvasstatev16-doc-origin c))))))
+  ;; Replaces the pixel, taint, style and turn-budget fields of `c`; the transform, state stack and path are kept.
+  (def- with-px ((c CanvasStateV16) (gen i64) (turn i64) (buf u8-vec) (tainted bool) (fl i64) (sk i64) (lw i64) (ops i64) (rpx i64)) -> CanvasStateV16
+    (make-canvasstatev16 (canvasstatev16-uid c) gen turn (canvasstatev16-w c) (canvasstatev16-h c) buf tainted (canvasstatev16-doc-origin c)
+      fl sk lw (canvasstatev16-alpha c) (canvasstatev16-ctm c) (canvasstatev16-stack c) ops rpx
       (canvasstatev16-path c) (canvasstatev16-segs c)
       (canvasstatev16-cx c) (canvasstatev16-cy c) (canvasstatev16-sx c) (canvasstatev16-sy c) (canvasstatev16-has-pt c)))
+  ;; Replaces fill color, stroke color and line width.
+  (def- with-style ((c CanvasStateV16) (fl i64) (sk i64) (lw i64)) -> CanvasStateV16
+    (with-px c (canvasstatev16-gen c) (canvasstatev16-cturn c) (canvasstatev16-rgba c) (canvasstatev16-tainted c)
+      fl sk lw (canvasstatev16-ops c) (canvasstatev16-raster-px c)))
   (def canvas2d-set-fill ((c CanvasStateV16) (rgba i64)) -> CanvasStateV16
     (with-style c rgba (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c)))
   (def canvas2d-set-stroke ((c CanvasStateV16) (rgba i64)) -> CanvasStateV16
@@ -95,167 +97,180 @@
   (def canvas2d-set-line-width ((c CanvasStateV16) (lw-q4 i64)) -> CanvasStateV16
     (if (or (fx< lw-q4 8) (fx> lw-q4 1024)) c
       (with-style c (canvasstatev16-fill c) (canvasstatev16-stroke c) lw-q4)))
+  ;; True when CTM `m` passes the verified transform gate. Every entry is first bounded by a power of two (one test over all six
+  ;; biased entries), so the determinant inside the gate cannot overflow.
   (def- ctm-nonsingular? ((m fx/Mat2D)) -> bool
-    (let ((a (fx/mat2d-a m)) (b (fx/mat2d-b m)) (c (fx/mat2d-c m)) (d (fx/mat2d-d m))
-          (tx (fx/mat2d-tx m)) (ty (fx/mat2d-ty m)))
-      (and (coord-ok? a) (coord-ok? b) (coord-ok? c) (coord-ok? d)
-           (coord-ok? (fxshr tx 15)) (coord-ok? (fxshr ty 15))
+    (let ((a (fx/mat2d-a m)) (b (fx/mat2d-b m)) (c (fx/mat2d-c m)) (d (fx/mat2d-d m)) (tx (fx/mat2d-tx m)) (ty (fx/mat2d-ty m)))
+      (and (in-bits? (fxor (fxor (fxor (fx+ a 1048576) (fx+ b 1048576)) (fxor (fx+ c 1048576) (fx+ d 1048576)))
+                       (fxor (fx+ (fxshr tx 16) 1048576) (fx+ (fxshr ty 16) 1048576))) 21)
            (fx= (vs/sec-css-transform-ok 1 a b c d tx ty) 1))))
-  (def- commit-draw ((c CanvasStateV16) (turn-id i64) (buf u8-vec) (tainted bool) (add-px i64)) -> CanvasStateV16
-    (make-canvasstatev16 (canvasstatev16-uid c) (fx+ (canvasstatev16-gen c) 1) turn-id
-      (canvasstatev16-w c) (canvasstatev16-h c) buf tainted (canvasstatev16-doc-origin c)
-      (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c) (canvasstatev16-alpha c)
-      (canvasstatev16-ctm c) (canvasstatev16-stack c) (fx+ (canvasstatev16-ops c) 1)
-      (fx+ (canvasstatev16-raster-px c) add-px)
-      (canvasstatev16-path c) (canvasstatev16-segs c)
-      (canvasstatev16-cx c) (canvasstatev16-cy c) (canvasstatev16-sx c) (canvasstatev16-sy c) (canvasstatev16-has-pt c)))
+  ;; Publishes painted pixels `buf`: one new generation, one op and `add` raster pixels charged to turn `turn-id`.
+  (def- commit-draw ((c CanvasStateV16) (turn-id i64) (buf u8-vec) (tainted bool) (add i64)) -> CanvasStateV16
+    (with-px c (fx+ (canvasstatev16-gen c) 1) turn-id buf tainted (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c)
+      (fx+ (canvasstatev16-ops c) 1) (fx+ (canvasstatev16-raster-px c) add)))
   ;; --- Transformed pixel rect ops (clearRect, fillRect, strokeRect, linearGradient) ---
+  ;; Linear form `a * x + b * y + k` shared by forward and inverse coordinate maps.
+  (defmacro lin2 (a b k x y) `(fx+ (fx+ (fx* ,a ,x) (fx* ,b ,y)) ,k))
+  ;; Maps local integer point (x, y) through CTM `m` to its floor device pixel.
   (def- xform-pt ((m fx/Mat2D) (x i64) (y i64)) -> (pair i64 i64)
-    (cons (fx/v16-div-floor (fx+ (fx+ (fx* (fx/mat2d-a m) x) (fx* (fx/mat2d-b m) y)) (fx/mat2d-tx m)) 65536)
-          (fx/v16-div-floor (fx+ (fx+ (fx* (fx/mat2d-c m) x) (fx* (fx/mat2d-d m) y)) (fx/mat2d-ty m)) 65536)))
-  ;; Blends or clears one RGBA pixel at canvas byte offset off (single u32 load + transparent/opaque-dst div-free fast paths).
-  (def- put-blend-off! ((buf !u8-vec) (off i64) (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
-    (cond
-      (clear? (u8-vec-set-u32 buf off 0))
-      ((fx<= sa 0) buf)
-      ((fx>= sa 255) (u8-vec-set-u32 buf off (pack-rgba32 sr sg sb 255)))
-      (t
-       (let* ((dp (u8-vec-u32-at buf off))
-              (da (fxand (fxshr dp 24) 255)))
-         (if (fx= da 0)
-           (u8-vec-set-u32 buf off (pack-rgba32 sr sg sb sa))
-           (let* ((na (if (fx= da 255) 255 (let ((ta (fx+ (fx* da (fx- 255 sa)) 128))) (fx+ sa (fxshr (fx+ ta (fxshr ta 8)) 8)))))
-                  (wa
-                    (cond
-                      ((fx= da 255) sa)
-                      ((fx<= na 0) 0)
-                      (t (_cu/imin 255 (fx/ (fx* sa 255) na))))))
-             (u8-vec-set-u32 buf off
-               (if (fx<= na 0) 0
-                 (pack-rgba32 (blend255 sr (fxand dp 255) wa) (blend255 sg (fxand (fxshr dp 8) 255) wa)
-                   (blend255 sb (fxand (fxshr dp 16) 255) wa) na)))))))))
-  ;; Blends or clears one RGBA pixel at canvas coordinate (x, y) by computing its byte offset for put-blend-off!.
-  (def- put-blend-px! ((buf !u8-vec) (w i64) (x i64) (y i64) (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
-    (put-blend-off! buf (fxshl (fx+ (fx* y w) x) 2) sr sg sb sa clear?))
-  ;; Fills contiguous u32 pixel words across [off, end) in 4-pixel (2x u64) unrolled steps plus scalar tail.
+    (cons (fxshr (lin2 (fx/mat2d-a m) (fx/mat2d-b m) (fx/mat2d-tx m) x y) 16)
+          (fxshr (lin2 (fx/mat2d-c m) (fx/mat2d-d m) (fx/mat2d-ty m) x y) 16)))
+  ;; Exact two-lane blend of the colors of word `s` at weight `sa` in 0..255 onto word `d`, one rounding per channel; the result is opaque.
+  (def- over-opq ((s i64) (d i64) (sa i64)) -> i64
+    (let* ((inv (fx- 255 sa)) (rb (fx+ (fx+ (fx* (fxand s 16711935) sa) 8388736) (fx* (fxand d 16711935) inv)))
+           (g (fx+ (fx+ (fx* (fxand (fxshr s 8) 255) sa) 128) (fx* (fxand (fxshr d 8) 255) inv))))
+      (fxor (fxand (fxshr (fx+ rb (fxand (fxshr rb 8) 16711935)) 8) 16711935)
+            (fxor (fxand (fx+ g (fxshr g 8)) 65280) 4278190080))))
+  ;; Cold source-over arms for a destination word `d` that is not opaque: partial alpha blends the color lanes at the
+  ;; un-premultiplied weight `255 * sa / na` and stores the combined alpha `na`.
+  (def- over-soft ((s i64) (d i64)) -> i64
+    (let ((sa (fxshr s 24)) (da (fxshr d 24)))
+      (cond ((fx= sa 0) d) ((fx= da 0) s)
+            (t (let* ((ta (fx+ (fx* da (fx- 255 sa)) 128)) (na (fx+ sa (fxshr (fx+ ta (fxshr ta 8)) 8))))
+                 (fxor (fxand (over-opq s d (fx/ (fx* sa 255) na)) 16777215) (fxshl na 24)))))))
+  ;; Exact straight-alpha source-over of packed word `s` onto packed word `d`.
+  (def- over-word ((s i64) (d i64)) -> i64 (if (fx>= d 4278190080) (over-opq s d (fxshr s 24)) (over-soft s d)))
+  ;; Doubles the filled prefix `[off, off + have)` until `want` bytes hold the same pixel word.
+  (def- fill-double! ((buf !u8-vec) (off i64) (have i64) (want i64)) -> !u8-vec
+    (if (fx>= have want) buf
+      (let ((step (_cu/imin have (fx- want have))))
+        (fill-double! (u8-vec-copy buf (fx+ off have) buf off step) off (fx+ have step) want))))
+  ;; Fills contiguous u32 pixel words across [off, end): word stores up to 4 pixels, else one seed plus doubling copies.
   (def- fill-u32-row! ((buf !u8-vec) (off i64) (end i64) (px i64)) -> !u8-vec
     (cond
-      ((fx<= (fx+ off 16) end)
-       (let ((px64 (u64-or (u64-and px 4294967295) (u64-shl px 32))))
-         (fill-u32-row! (u8-vec-set-u64 (u8-vec-set-u64 buf off px64) (fx+ off 8) px64) (fx+ off 16) end px)))
-      ((fx< off end) (fill-u32-row! (u8-vec-set-u32 buf off px) (fx+ off 4) end px))
-      (t buf)))
-  ;; Blends one semi-transparent horizontal span [off, end) for axis-aligned identity/translation rects.
-  (def- rect-alpha-span! ((buf !u8-vec) (off i64) (end i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (if (fx>= off end) buf
-      (rect-alpha-span! (put-blend-off! buf off sr sg sb sa nil) (fx+ off 4) end sr sg sb sa)))
-  ;; Paints axis-aligned rectangle rows `[y, y1) x [x0, x1)` using fast solid u64/u32 fill when `solid?` or alpha span blend otherwise.
-  (def- rect-axis-rows! ((buf !u8-vec) (cw i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
-                         (sr i64) (sg i64) (sb i64) (sa i64) (px i64) (solid? bool)) -> !u8-vec
-    (if (fx>= y y1) buf
-      (let* ((off (fxshl (fx+ (fx* y cw) x0) 2))
-             (end (fx+ off (fxshl (fx- x1 x0) 2)))
-             ((b1 !u8-vec) (if solid? (fill-u32-row! buf off end px) (rect-alpha-span! buf off end sr sg sb sa))))
-        (rect-axis-rows! b1 cw (fx+ y 1) y1 x0 x1 sr sg sb sa px solid?))))
-  ;; General transformed rectangle rasterizer for arbitrary rotation/scale/skew CTMs.
-  (def- rect-paint-xform! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64)
-                           (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64)
-                           (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
+      ((fx>= off end) buf)
+      ((fx<= (fx- end off) 16) (fill-u32-row! (u8-vec-set-u32 buf off px) (fx+ off 4) end px))
+      (t (fill-double! (u8-vec-set-u32 buf off px) off 4 (fx- end off)))))
+  ;; Blends translucent word `s` over [off, end): opaque pairs use four-lane arithmetic with hoisted `rb`/`g` lanes.
+  (def- blend-span! ((buf !u8-vec) (off i64) (end i64) (s i64) (rb i64) (g i64) (inv i64)) -> !u8-vec
     (cond
-      ((fx>= y y1) buf)
-      ((fx>= x x1) (rect-paint-xform! buf cw m rx ry rw rh (fx+ y 1) y1 x0 x0 x1 sr sg sb sa clear?))
-      (t
-       (let* ((lp (fx/v16-mat-inv-exact m (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768)))
-              (lx (fx- (car lp) rx))
-              (ly (fx- (cdr lp) ry))
-              ((b1 !u8-vec) (if (and (fx>= lx 0) (fx< lx rw) (fx>= ly 0) (fx< ly rh))
-                              (put-blend-px! buf cw x y sr sg sb sa clear?) buf)))
-         (rect-paint-xform! b1 cw m rx ry rw rh y y1 (fx+ x 1) x0 x1 sr sg sb sa clear?)))))
+      ((fx>= off end) buf)
+      ((and (fx<= (fx+ off 8) end) (u64= (u8-vec-u64-at buf off) 0))
+       (blend-span! (u8-vec-set-u64 buf off (u64* s 4294967297)) (fx+ off 8) end s rb g inv))
+      ((and (fx<= (fx+ off 8) end) (fx>= (u8-vec-u32-at buf off) 4278190080) (fx>= (u8-vec-u32-at buf (fx+ off 4)) 4278190080))
+       (let* ((p (u8-vec-u64-at buf off)) (lm 71777214294589695)
+              (l0 (u64+ (u64* rb 4294967297) (u64* (u64-and p lm) inv)))
+              (l1 (u64+ (u64* g 4294967297) (u64* (u64-and (u64-shr p 8) lm) inv))))
+         (blend-span!
+           (u8-vec-set-u64 buf off
+             (u64-or (u64-and (u64-shr (u64+ l0 (u64-and (u64-shr l0 8) lm)) 8) lm)
+               (u64-or (u64-and (u64+ l1 (u64-and (u64-shr l1 8) lm)) 280375465148160) (u64-shl 1095216660735 24))))
+           (fx+ off 8) end s rb g inv)))
+      (t (blend-span! (u8-vec-set-u32 buf off (over-word s (u8-vec-u32-at buf off))) (fx+ off 4) end s rb g inv))))
+  ;; Paints span [off, end) with packed word `s`: replaces pixels when `rep?` or opaque, otherwise blends source-over.
+  (def- fill-span! ((buf !u8-vec) (off i64) (end i64) (s i64) (rep? bool)) -> !u8-vec
+    (let ((sa (fxshr s 24)))
+      (if (or (fx= sa 255) rep?) (fill-u32-row! buf off end s)
+        (blend-span! buf off end s (fx+ (fx* (fxand s 16711935) sa) 8388736)
+          (fx+ (fx* (fxand (fxshr s 8) 255) sa) 128) (fx- 255 sa)))))
+  ;; Packed half-open pixel interval `lo << 15 | hi` for coordinates in [0, 32767].
+  (defmacro iv-pack (lo hi) `(fx+ (fxshl ,lo 15) ,hi))
+  ;; First pixel of packed interval `iv`.
+  (defmacro iv-lo (iv) `(fxshr ,iv 15))
+  ;; End pixel of packed interval `iv`.
+  (defmacro iv-hi (iv) `(fxand ,iv 32767))
+  ;; Column interval of packed box `bb = columns << 30 | rows`.
+  (defmacro bb-x (bb) `(fxshr ,bb 30))
+  ;; Row interval of packed box `bb`.
+  (defmacro bb-y (bb) `(fxand ,bb 1073741823))
+  ;; Pixel count of packed box `bb`.
+  (def- bb-area ((bb i64)) -> i64
+    (let ((x (bb-x bb)) (y (bb-y bb))) (fx* (fx- (iv-hi x) (iv-lo x)) (fx- (iv-hi y) (iv-lo y)))))
+  ;; Raw determinant `a * d - b * c` of CTM `m`.
+  (def- ctm-det ((m fx/Mat2D)) -> i64 (fx- (fx* (fx/mat2d-a m) (fx/mat2d-d m)) (fx* (fx/mat2d-b m) (fx/mat2d-c m))))
+  ;; Exact rational inverse of non-singular CTM `m` sampled at Q16 offset `q` inside each device pixel (32768 = center): row 0
+  ;; maps device (px, py) to the local x numerator and row 1 to the local y numerator, both over `|ctm-det m|`.
+  (def- ctm-inv ((m fx/Mat2D) (q i64)) -> fx/Mat2D
+    (let* ((sg (if (fx< (ctm-det m) 0) -1 1)) (ng (fx- 0 sg)) (ex (fx- q (fx/mat2d-tx m))) (ey (fx- q (fx/mat2d-ty m)))
+           (a (fx* sg (fx/mat2d-a m))) (b (fx* ng (fx/mat2d-b m))) (c (fx* ng (fx/mat2d-c m))) (d (fx* sg (fx/mat2d-d m))))
+      (fx/make-mat2d (fxshl d 16) (fxshl b 16) (fxshl c 16) (fxshl a 16) (lin2 d b 0 ex ey) (lin2 c a 0 ex ey))))
+  ;; Subinterval of packed `iv` holding the integers x with `l <= a * x + n < h` (a negative slope mirrors to a positive one).
+  (def- lin-iv ((a i64) (n i64) (l i64) (h i64) (iv i64)) -> i64
+    (cond
+      ((fx< a 0) (lin-iv (fx- 0 a) (fx- 0 n) (fx- 1 h) (fx- 1 l) iv))
+      ((fx= a 0) (if (and (fx<= l n) (fx< n h)) iv 0))
+      (t (let* ((x1 (iv-hi iv)) (lo (_cu/clampi (fx- 0 (fx/v16-div-floor (fx- n l) a)) (iv-lo iv) x1)))
+           (iv-pack lo (_cu/clampi (fx- 0 (fx/v16-div-floor (fx- n h) a)) lo x1))))))
+  ;; Subinterval of `iv` on row `y` whose samples under inverse map `v` over `den` fall inside local rect `(rx, ry, rw, rh)`.
+  (def- inv-row-iv ((v fx/Mat2D) (den i64) (y i64) (rx i64) (ry i64) (rw i64) (rh i64) (iv i64)) -> i64
+    (lin-iv (fx/mat2d-c v) (lin2 0 (fx/mat2d-d v) (fx/mat2d-ty v) 0 y) (fx* ry den) (fx* (fx+ ry rh) den)
+      (lin-iv (fx/mat2d-a v) (lin2 0 (fx/mat2d-b v) (fx/mat2d-tx v) 0 y) (fx* rx den) (fx* (fx+ rx rw) den) iv)))
+  ;; Paints rows [y, y1) of a local rect: the whole interval `xv` per row when `den = 0` (integer translation), else one exact
+  ;; inverse-mapped span per row for arbitrary rotation, scale and skew.
+  (def- rect-rows! ((buf !u8-vec) (cw i64) (v fx/Mat2D) (den i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                    (y i64) (y1 i64) (xv i64) (s i64) (rep? bool)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let ((iv (if (fx= den 0) xv (inv-row-iv v den y rx ry rw rh xv))) (ro (fx* y cw)))
+        (rect-rows! (fill-span! buf (fxshl (fx+ ro (iv-lo iv)) 2) (fxshl (fx+ ro (iv-hi iv)) 2) s rep?)
+          cw v den rx ry rw rh (fx+ y 1) y1 xv s rep?))))
   ;; True when CTM `m` is pure integer translation (`a=1, b=0, c=0, d=1`, integer `tx, ty`).
   (def- ctm-int-trans? ((m fx/Mat2D)) -> bool
-    (and (fx= (fx/mat2d-a m) 65536) (fx= (fx/mat2d-b m) 0)
-         (fx= (fx/mat2d-c m) 0) (fx= (fx/mat2d-d m) 65536)
-         (fx= (fxand (fx/mat2d-tx m) 65535) 0) (fx= (fxand (fx/mat2d-ty m) 65535) 0)))
-  ;; Dispatches rectangle paint to zero-inverse-matrix axis-aligned fast path using exact clipped `rect-aabb` bounds on int-trans CTMs.
-  (def- rect-paint-go! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64)
-                        (y i64) (y1 i64) (x0 i64) (x1 i64)
-                        (sr i64) (sg i64) (sb i64) (sa i64) (clear? bool)) -> !u8-vec
-    (if (ctm-int-trans? m)
-      (rect-axis-rows! buf cw y y1 x0 x1 sr sg sb sa
-        (if clear? 0 (pack-rgba32 sr sg sb 255)) (or clear? (fx>= sa 255)))
-      (rect-paint-xform! buf cw m rx ry rw rh y y1 x0 x0 x1 sr sg sb sa clear?)))
-  ;; Clipped device-pixel AABB for local rect `(rx, ry, rw, rh)`: exact for integer translations, padded `[-1, +2]` for general CTMs.
-  (def- rect-aabb ((m fx/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64) (cw i64) (ch i64)) -> fx/AabbV16
-    (if (ctm-int-trans? m)
-      (let* ((ox (fx+ rx (fxshr (fx/mat2d-tx m) 16))) (oy (fx+ ry (fxshr (fx/mat2d-ty m) 16)))
-             (x0 (_cu/clampi ox 0 cw)) (y0 (_cu/clampi oy 0 ch)))
-        (fx/make-aabbv16 x0 y0 (_cu/clampi (fx+ ox rw) x0 cw) (_cu/clampi (fx+ oy rh) y0 ch)))
-      (let* ((p0 (xform-pt m rx ry)) (p1 (xform-pt m (fx+ rx rw) ry))
-             (p2 (xform-pt m rx (fx+ ry rh))) (p3 (xform-pt m (fx+ rx rw) (fx+ ry rh)))
-             (x0 (_cu/clampi (fx- (_cu/imin (_cu/imin (car p0) (car p1)) (_cu/imin (car p2) (car p3))) 1) 0 cw))
-             (y0 (_cu/clampi (fx- (_cu/imin (_cu/imin (cdr p0) (cdr p1)) (_cu/imin (cdr p2) (cdr p3))) 1) 0 ch))
-             (x1 (_cu/clampi (fx+ (_cu/imax (_cu/imax (car p0) (car p1)) (_cu/imax (car p2) (car p3))) 2) x0 cw))
-             (y1 (_cu/clampi (fx+ (_cu/imax (_cu/imax (cdr p0) (cdr p1)) (_cu/imax (cdr p2) (cdr p3))) 2) y0 ch)))
-        (fx/make-aabbv16 x0 y0 x1 y1))))
+    (and (fx= (fx/mat2d-a m) 65536) (fx= (fx/mat2d-d m) 65536)
+         (fx= (fxor (fxor (fx/mat2d-b m) (fx/mat2d-c m)) (fxand (fxor (fx/mat2d-tx m) (fx/mat2d-ty m)) 65535)) 0)))
+  ;; Paints local rect `(rx, ry, rw, rh)` with word `s` inside its packed clipped box `bb`.
+  (def- rect-paint! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (bb i64) (rx i64) (ry i64) (rw i64) (rh i64) (s i64) (rep? bool)) -> !u8-vec
+    (rect-rows! buf cw (ctm-inv m 32768) (if (ctm-int-trans? m) 0 (_cu/iabs (ctm-det m))) rx ry rw rh
+      (iv-lo (bb-y bb)) (iv-hi (bb-y bb)) (bb-x bb) s rep?))
+  ;; Packed device interval on an axis of `n` pixels covering row `(a, b, k)` of a CTM applied to a local rect, padded by `p` px
+  ;; below and `2p` above (`p = 0` is exact for integer translations).
+  (def- axis-iv ((a i64) (b i64) (k i64) (rx i64) (ry i64) (rw i64) (rh i64) (p i64) (n i64)) -> i64
+    (let* ((du (fx* a rw)) (dv (fx* b rh)) (o (lin2 a b k rx ry))
+           (lo (_cu/clampi (fx- (fxshr (fx+ o (fx+ (_cu/imin du 0) (_cu/imin dv 0))) 16) p) 0 n)))
+      (iv-pack lo (_cu/clampi (fx+ (fxshr (fx+ o (fx+ (_cu/imax du 0) (_cu/imax dv 0))) 16) (fxshl p 1)) lo n))))
+  ;; Packed clipped device box of a local rect: exact for integer translations, padded `[-1, +2]` for general CTMs.
+  (def- rect-bb ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64)) -> i64
+    (let* ((m (canvasstatev16-ctm c)) (p (if (ctm-int-trans? m) 0 1)))
+      (fx+ (fxshl (axis-iv (fx/mat2d-a m) (fx/mat2d-b m) (fx/mat2d-tx m) rx ry rw rh p (canvasstatev16-w c)) 30)
+           (axis-iv (fx/mat2d-c m) (fx/mat2d-d m) (fx/mat2d-ty m) rx ry rw rh p (canvasstatev16-h c)))))
   (def- eff-alpha ((col i64) (ga i64)) -> i64
-    (let ((ca (fxand col 255))) (fx/ (fx+ (fx* ca ga) 127) 255)))
-  ;; Shared checked raster worker for clearRect (`clear?=t`) and fillRect (`clear?=nil`).
-  (def- rect-op-go ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (col i64) (clear? bool) (turn-id i64)) -> (res/Result CanvasStateV16 str)
-    (if (or (not (coord-ok? rx)) (not (coord-ok? ry)) (fx<= rw 0) (fx<= rh 0) (fx> rw 4096) (fx> rh 4096)
-            (not (ctm-nonsingular? (canvasstatev16-ctm c))))
-      (res/Ok c)
-      (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c)) (m (canvasstatev16-ctm c))
-             (ab (rect-aabb m rx ry rw rh cw ch)) (apx (fx/v16-aabb-area ab))
-             (sa (if clear? 0 (eff-alpha col (canvasstatev16-alpha c)))))
-        (if (or (fx= apx 0) (and (not clear?) (fx<= sa 0)))
-          (res/Ok c)
-          (let* ((cost (fx+ (fx* cw ch) apx))
-                 (nrpx (fx+ (canvasstatev16-raster-px c) cost)))
-            (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1) nrpx (canvasstatev16-segs c) 0))
-              (res/Err "ERR_LIMIT: canvas raster budget exceeded")
-              (let ((b1 (rect-paint-go! (clone-rgba (canvasstatev16-rgba c)) cw m rx ry rw rh
-                          (fx/aabbv16-y0 ab) (fx/aabbv16-y1 ab) (fx/aabbv16-x0 ab) (fx/aabbv16-x1 ab)
-                          (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255)
-                          (fxand (fxshr col 8) 255) sa clear?)))
-                (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
+    (fx/ (fx+ (fx* (fxand col 255) ga) 127) 255))
+  ;; Origin of a possibly negative-extent span `(o, d)` normalized to the positive extent `|d|` (HTML Canvas 2D rectangle rules).
+  (def- norm-o ((o i64) (d i64)) -> i64 (fx+ o (_cu/imin d 0)))
+  ;; True when local rect `(rx, ry, rw, rh)` is in range with extents 1..4096 and the CTM of `c` is non-singular.
+  (def- rect-ok? ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64)) -> bool
+    (and (coord-ok? rx) (coord-ok? ry) (in-bits? (fxor (fx- rw 1) (fx- rh 1)) 12) (ctm-nonsingular? (canvasstatev16-ctm c))))
+  ;; Shared checked raster worker for clearRect (`clear?=t`) and fillRect (`clear?=nil`); negative extents are normalized.
+  (def- rect-op-go ((c CanvasStateV16) (x i64) (y i64) (w i64) (h i64) (col i64) (clear? bool) (turn-id i64)) -> (res/Result CanvasStateV16 str)
+    (let* ((rx (norm-o x w)) (ry (norm-o y h)) (rw (_cu/iabs w)) (rh (_cu/iabs h)))
+      (if (not (rect-ok? c rx ry rw rh)) (res/Ok c)
+        (let* ((bb (rect-bb c rx ry rw rh)) (apx (bb-area bb)) (cost (fx+ (c2d-area c) apx))
+               (s (if clear? 0 (col-word col (eff-alpha col (canvasstatev16-alpha c))))))
+          (cond
+            ((or (fx= apx 0) (and (not clear?) (fx<= s 16777215))) (res/Ok c))
+            ((not (c2d-check-ok? c cost 0)) (res/Err "ERR_LIMIT: canvas raster budget exceeded"))
+            (t (let ((b1 (rect-paint! (clone-rgba (canvasstatev16-rgba c)) (canvasstatev16-w c) (canvasstatev16-ctm c) bb rx ry rw rh s clear?)))
+                 (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
   ;; clearRect: clears rectangle to transparent RGBA(0,0,0,0) -- NEVER clears tainted bit!
   ;; Charges full clone cost (w*h) + painted pixels against turn raster budget (skips clone when apx == 0!).
   (def canvas2d-clear-rect ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (rect-op-go c rx ry rw rh 0 t turn-id))
   (def canvas2d-fill-rect ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (rect-op-go c rx ry rw rh (canvasstatev16-fill c) nil turn-id))
-  ;; Paint one sub-rect directly into linear buffer `buf` using its precomputed conservative AABB `ab`.
-  (def- paint-ab-rect! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (ab fx/AabbV16) (rx i64) (ry i64) (rw i64) (rh i64)
-                        (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (if (fx= (fx/v16-aabb-area ab) 0) buf
-      (rect-paint-go! buf cw m rx ry rw rh (fx/aabbv16-y0 ab) (fx/aabbv16-y1 ab)
-        (fx/aabbv16-x0 ab) (fx/aabbv16-x1 ab) sr sg sb sa nil)))
   ;; Single-clone, single-op non-overlapping 4-edge strokeRect charging the sum of all 4 clipped edge AABBs (0 when all off-screen).
   (def canvas2d-stroke-rect ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
-    (if (or (not (coord-ok? rx)) (not (coord-ok? ry)) (fx<= rw 0) (fx<= rh 0) (fx> rw 4096) (fx> rh 4096)
-            (not (ctm-nonsingular? (canvasstatev16-ctm c))))
-      (res/Ok c)
-      (let* ((lw (_cu/imax 1 (fxshr (canvasstatev16-lw-q4 c) 4))) (col (canvasstatev16-stroke c)))
-        (if (or (fx<= rw (fxshl lw 1)) (fx<= rh (fxshl lw 1)))
-          (rect-op-go c rx ry rw rh col nil turn-id)
-          (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c)) (m (canvasstatev16-ctm c))
-                 (ih (fx- rh (fxshl lw 1))) (by (fx- (fx+ ry rh) lw)) (rxr (fx- (fx+ rx rw) lw)) (iy (fx+ ry lw))
-                 (ab0 (rect-aabb m rx ry rw lw cw ch)) (ab1 (rect-aabb m rx by rw lw cw ch))
-                 (ab2 (rect-aabb m rx iy lw ih cw ch)) (ab3 (rect-aabb m rxr iy lw ih cw ch))
-                 (apx (fx+ (fx+ (fx/v16-aabb-area ab0) (fx/v16-aabb-area ab1))
-                           (fx+ (fx/v16-aabb-area ab2) (fx/v16-aabb-area ab3))))
-                 (sa (eff-alpha col (canvasstatev16-alpha c))))
-            (if (or (fx= apx 0) (fx<= sa 0))
-              (res/Ok c)
-              (let* ((cost (fx+ (fx* cw ch) apx)) (nrpx (fx+ (canvasstatev16-raster-px c) cost)))
-                (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1) nrpx (canvasstatev16-segs c) 0))
-                  (res/Err "ERR_LIMIT: canvas raster budget exceeded")
-                  (let* ((sr (fxand (fxshr col 24) 255)) (sg (fxand (fxshr col 16) 255)) (sb (fxand (fxshr col 8) 255))
-                         ((b1 !u8-vec) (paint-ab-rect! (clone-rgba (canvasstatev16-rgba c)) cw m ab0 rx ry rw lw sr sg sb sa))
-                         ((b2 !u8-vec) (paint-ab-rect! b1 cw m ab1 rx by rw lw sr sg sb sa))
-                         ((b3 !u8-vec) (paint-ab-rect! b2 cw m ab2 rx iy lw ih sr sg sb sa))
-                         (b4 (paint-ab-rect! b3 cw m ab3 rxr iy lw ih sr sg sb sa)))
-                    (res/Ok (commit-draw c turn-id b4 (canvasstatev16-tainted c) cost)))))))))))
+    (stroke-rect-go c (norm-o rx rw) (norm-o ry rh) (_cu/iabs rw) (_cu/iabs rh) turn-id))
+  ;; Checked strokeRect worker on a normalized positive-extent rectangle.
+  (def- stroke-rect-go ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
+    (let* ((lw (_cu/imax 1 (fxshr (canvasstatev16-lw-q4 c) 4))) (col (canvasstatev16-stroke c)))
+      (cond
+        ((not (rect-ok? c rx ry rw rh)) (res/Ok c))
+        ((or (fx<= rw (fxshl lw 1)) (fx<= rh (fxshl lw 1))) (rect-op-go c rx ry rw rh col nil turn-id))
+        (t
+         (let* ((cw (canvasstatev16-w c)) (m (canvasstatev16-ctm c))
+                (ih (fx- rh (fxshl lw 1))) (by (fx- (fx+ ry rh) lw)) (rxr (fx- (fx+ rx rw) lw)) (iy (fx+ ry lw))
+                (bb0 (rect-bb c rx ry rw lw)) (bb1 (rect-bb c rx by rw lw)) (bb2 (rect-bb c rx iy lw ih)) (bb3 (rect-bb c rxr iy lw ih))
+                (apx (fx+ (fx+ (bb-area bb0) (bb-area bb1)) (fx+ (bb-area bb2) (bb-area bb3))))
+                (sa (eff-alpha col (canvasstatev16-alpha c))) (cost (fx+ (c2d-area c) apx)))
+           (cond
+             ((or (fx= apx 0) (fx<= sa 0)) (res/Ok c))
+             ((not (c2d-check-ok? c cost 0)) (res/Err "ERR_LIMIT: canvas raster budget exceeded"))
+             (t
+              (let* ((s (col-word col sa))
+                     ((b1 !u8-vec) (rect-paint! (clone-rgba (canvasstatev16-rgba c)) cw m bb0 rx ry rw lw s nil))
+                     ((b2 !u8-vec) (rect-paint! b1 cw m bb1 rx by rw lw s nil))
+                     ((b3 !u8-vec) (rect-paint! b2 cw m bb2 rx iy lw ih s nil))
+                     (b4 (rect-paint! b3 cw m bb3 rxr iy lw ih s nil)))
+                (res/Ok (commit-draw c turn-id b4 (canvasstatev16-tainted c) cost))))))))))
   ;; --- Bounded Path Building (moveTo/lineTo/quadraticCurveTo/arc/closePath, <= 4096 segs) ---
   ;; Update only the path buffer and subpath cursors of `CanvasStateV16`.
   (def- with-path ((c CanvasStateV16) (p (list C2dSeg)) (ns i64) (cx i64) (cy i64) (sx i64) (sy i64) (hp bool)) -> CanvasStateV16
@@ -323,24 +338,40 @@
   (def canvas2d-close-path ((c CanvasStateV16)) -> (res/Result CanvasStateV16 str)
     (if (not (canvasstatev16-has-pt c)) (res/Ok c)
       (canvas2d-line-to c (canvasstatev16-sx c) (canvasstatev16-sy c))))
-  ;; In-module polyline Bresenham/thick-disc stroker (ZERO raster_stroke import!).
-  (def- stamp-disc! ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (r i64) (dy i64) (dx i64)
-                     (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
+  ;; Row half-width table `hw[dy + r]` of the discrete disc `dx^2 + dy^2 <= r^2` (`r <= 32`), walking `dx` down as `dy` grows.
+  (def- disc-hws! ((v !i64-vec) (r i64) (dy i64) (dx i64)) -> !i64-vec
     (cond
-      ((fx> dy r) buf)
-      ((fx> dx r) (stamp-disc! buf cw ch cx cy r (fx+ dy 1) (fx- 0 r) sr sg sb sa))
+      ((fx> dy r) v)
+      ((fx> (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)) (disc-hws! v r dy (fx- dx 1)))
+      (t (disc-hws! (i64-vec-set (i64-vec-set v (fx- r dy) dx) (fx+ r dy) dx) r (fx+ dy 1) dx))))
+  ;; Widens packed per-row spans `ext[y] = x0 << 11 | x1` (clamped to [0, cw]) by the disc rows [i, 2r] centered at `(px, py)`.
+  (def- disc-ext! ((ext !i64-vec) (hws i64-vec) (cw i64) (ch i64) (px i64) (yy i64) (i i64) (n i64)) -> !i64-vec
+    (cond
+      ((fx>= i n) ext)
+      ((or (fx< yy 0) (fx>= yy ch)) (disc-ext! ext hws cw ch px (fx+ yy 1) (fx+ i 1) n))
       (t
-       (let ((px (fx+ cx dx)) (py (fx+ cy dy)))
-         (if (and (fx>= px 0) (fx< px cw) (fx>= py 0) (fx< py ch) (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* r r)))
-           (stamp-disc! (put-blend-px! buf cw px py sr sg sb sa nil) cw ch cx cy r dy (fx+ dx 1) sr sg sb sa)
-           (stamp-disc! buf cw ch cx cy r dy (fx+ dx 1) sr sg sb sa))))))
-  (def- stroke-seg! ((buf !u8-vec) (cw i64) (ch i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
-                     (k i64) (steps i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> !u8-vec
-    (if (fx> k steps) buf
-      (let ((px (fx+ x0 (fx/ (fx* (fx- x1 x0) k) (_cu/imax 1 steps))))
-            (py (fx+ y0 (fx/ (fx* (fx- y1 y0) k) (_cu/imax 1 steps)))))
-        (stroke-seg! (stamp-disc! buf cw ch px py rad (fx- 0 rad) (fx- 0 rad) sr sg sb sa)
-          cw ch x0 y0 x1 y1 rad (fx+ k 1) steps sr sg sb sa))))
+       (let* ((hw (i64-vec-ref hws i)) (e (i64-vec-ref ext yy))
+              (v (fxor (fxshl (_cu/imin (fxshr e 11) (_cu/clampi (fx- px hw) 0 cw)) 11)
+                       (_cu/imax (fxand e 2047) (_cu/clampi (fx+ (fx+ px hw) 1) 0 cw)))))
+         (if (fx= v e) (disc-ext! ext hws cw ch px (fx+ yy 1) (fx+ i 1) n)
+           (disc-ext! (i64-vec-set ext yy v) hws cw ch px (fx+ yy 1) (fx+ i 1) n))))))
+  ;; Sweeps the disc along unit steps [k, k1] of a segment; `ex`/`ey` carry exact floor remainders of `d * k / steps`.
+  ;; Consecutive centers move at most 1 px per axis, so each row's union of disc spans is one contiguous interval.
+  (def- seg-ext! ((ext !i64-vec) (hws i64-vec) (cw i64) (ch i64) (rad i64) (k i64) (k1 i64) (px i64) (py i64) (ex i64) (ey i64)
+                  (dx i64) (dy i64) (steps i64)) -> !i64-vec
+    (if (fx> k k1) ext
+      (let* (((e1 !i64-vec) (disc-ext! ext hws cw ch px (fx- py rad) 0 (fx+ (fxshl rad 1) 1)))
+             (nx (fx+ ex dx)) (ny (fx+ ey dy)) (cx (cond ((fx< nx 0) -1) ((fx>= nx steps) 1) (t 0)))
+             (cy (cond ((fx< ny 0) -1) ((fx>= ny steps) 1) (t 0))))
+        (seg-ext! e1 hws cw ch rad (fx+ k 1) k1 (fx+ px cx) (fx+ py cy) (fx- nx (fx* cx steps)) (fx- ny (fx* cy steps)) dx dy steps))))
+  ;; Paints accumulated row spans for rows [y, y1).
+  (def- ext-rows! ((buf !u8-vec) (ext &i64-vec) (cw i64) (y i64) (y1 i64) (s i64)) -> !u8-vec
+    (if (fx>= y y1) buf
+      (let ((e (i64-vec-ref ext y)) (ro (fx* y cw)))
+        (ext-rows! (fill-u32-row! buf (fxshl (fx+ ro (fxshr e 11)) 2) (fxshl (fx+ ro (fxand e 2047)) 2) s) ext cw (fx+ y 1) y1 s))))
+  ;; Resets row spans [y, y1) to empty (`x0 = 2047`, `x1 = 0`).
+  (def- ext-reset! ((ext !i64-vec) (y i64) (y1 i64)) -> !i64-vec
+    (if (fx>= y y1) ext (ext-reset! (i64-vec-set ext y 4192256) (fx+ y 1) y1)))
   ;; Precompute total stroke pixel cost BEFORE allocating or rasterizing a single pixel (zero wasted work on over-budget!).
   (def- stroke-segs-cost ((m fx/Mat2D) (segs (list C2dSeg)) (rad i64) (acc i64)) -> i64
     (if (or (null segs) (fx> acc 4194304))
@@ -352,16 +383,43 @@
              (diam (fx+ (fxshl rad 1) 1))
              (cost (fx* (fx+ steps 1) (fx* diam diam))))
         (stroke-segs-cost m (cdr segs) rad (fx+ acc cost)))))
-  (def- stroke-segs-go! ((buf !u8-vec) (cw i64) (ch i64) (m fx/Mat2D) (segs (list C2dSeg))
-                         (rad i64) (sr i64) (sg i64) (sb i64) (sa i64)) -> u8-vec
-    (if (null segs)
-      buf
-      (let* ((sg0 (car segs))
-             (p0 (xform-pt m (c2dseg-x0 sg0) (c2dseg-y0 sg0)))
-             (p1 (xform-pt m (c2dseg-x1 sg0) (c2dseg-y1 sg0)))
-             (steps (_cu/imin 2048 (_cu/imax (_cu/iabs (fx- (car p1) (car p0))) (_cu/iabs (fx- (cdr p1) (cdr p0))))))
-             ((b1 !u8-vec) (stroke-seg! buf cw ch (car p0) (cdr p0) (car p1) (cdr p1) rad 0 steps sr sg sb sa)))
-        (stroke-segs-go! b1 cw ch m (cdr segs) rad sr sg sb sa))))
+  ;; Strokes every device-space segment with word `s`, visiting only steps whose disc can touch the canvas on the major axis.
+  (def- stroke-segs-go! ((buf !u8-vec) (ext !i64-vec) (hws i64-vec) (cw i64) (ch i64) (segs (list C2dSeg)) (rad i64) (s i64)) -> !u8-vec
+    (if (null segs) buf
+      (let* ((g (car segs)) (x0 (c2dseg-x0 g)) (y0 (c2dseg-y0 g)) (dx (fx- (c2dseg-x1 g) x0)) (dy (fx- (c2dseg-y1 g) y0))
+             (xm? (fx>= (_cu/iabs dx) (_cu/iabs dy))) (steps (_cu/imax 1 (if xm? (_cu/iabs dx) (_cu/iabs dy))))
+             (o (if xm? x0 y0)) (d (if xm? dx dy)) (lim (fx+ (if xm? cw ch) rad)) (last (if xm? (_cu/iabs dx) (_cu/iabs dy)))
+             (k0 (_cu/clampi (if (fx>= d 0) (fx- (fx- 0 rad) o) (fx- o (fx- lim 1))) 0 (fx+ last 1)))
+             (k1 (_cu/imin last (if (fx>= d 0) (fx- (fx- lim 1) o) (fx+ o rad))))
+             (qx (fx/v16-div-floor (fx* dx k0) steps)) (qy (fx/v16-div-floor (fx* dy k0) steps)))
+        (if (fx> k0 k1) (stroke-segs-go! buf ext hws cw ch (cdr segs) rad s)
+          (let* (((e1 !i64-vec) (seg-ext! ext hws cw ch rad k0 k1 (fx+ x0 qx) (fx+ y0 qy) (fx- (fx* dx k0) (fx* qx steps))
+                                  (fx- (fx* dy k0) (fx* qy steps)) dx dy steps))
+                 (ya (_cu/clampi (fx- (_cu/imin y0 (fx+ y0 dy)) rad) 0 ch)) (yb (_cu/clampi (fx+ (fx+ (_cu/imax y0 (fx+ y0 dy)) rad) 1) ya ch))
+                 ((b1 !u8-vec) (ext-rows! buf e1 cw ya yb s)))
+            (stroke-segs-go! b1 (ext-reset! e1 ya yb) hws cw ch (cdr segs) rad s))))))
+  ;; Maps path segments through CTM `m` into device space.
+  (def- xform-each ((segs (list C2dSeg)) (m fx/Mat2D) (acc (list C2dSeg))) -> (list C2dSeg)
+    (if (null segs) (reverse acc)
+      (let* ((g (car segs)) (p0 (xform-pt m (c2dseg-x0 g) (c2dseg-y0 g))) (p1 (xform-pt m (c2dseg-x1 g) (c2dseg-y1 g))))
+        (xform-each (cdr segs) m (cons (make-c2dseg (car p0) (cdr p0) (car p1) (cdr p1) 0 0) acc)))))
+  ;; Composites packed word row `src[so ..]` onto `buf[off .. end)`, skipping transparent source pairs.
+  (def- over-row! ((buf !u8-vec) (off i64) (end i64) (src u8-vec) (so i64)) -> !u8-vec
+    (cond
+      ((fx>= off end) buf)
+      ((and (fx<= (fx+ off 8) end) (u64= (u8-vec-u64-at src so) 0)) (over-row! buf (fx+ off 8) end src (fx+ so 8)))
+      (t (over-row! (u8-vec-set-u32 buf off (over-word (u8-vec-u32-at src so) (u8-vec-u32-at buf off)))
+           (fx+ off 4) end src (fx+ so 4)))))
+  ;; Strokes `segs` as the union of all segment discs, so self-overlapping translucent strokes composite exactly once.
+  (def- stroke-union! ((buf !u8-vec) (cw i64) (ch i64) (segs (list C2dSeg)) (rad i64) (s i64)) -> u8-vec
+    (let ((hws (disc-hws! (i64-vec-make (fx+ (fxshl rad 1) 1) 0) rad 0 rad))
+          ((ext !i64-vec) (i64-vec-make ch 4192256)))
+      (if (fx= (fxshr s 24) 255) (stroke-segs-go! buf ext hws cw ch segs rad s)
+        (let* ((bb (segs-bbox-x segs cw ch 0 0)) (n (fxshl (fx* cw ch) 2))
+               (o0 (fxshl (fx* cw (_cu/clampi (fx- (fx/aabbv16-y0 bb) rad) 0 ch)) 2))
+               (o1 (fxshl (fx* cw (_cu/clampi (fx+ (fx+ (fx/aabbv16-y1 bb) rad) 1) 0 ch)) 2))
+               (layer (stroke-segs-go! (u8-vec-make n 0) ext hws cw ch segs rad s)))
+          (over-row! buf o0 o1 layer o0)))))
   (def canvas2d-stroke-path ((c CanvasStateV16) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (if (or (null (canvasstatev16-path c)) (not (ctm-nonsingular? (canvasstatev16-ctm c))))
       (res/Ok c)
@@ -370,16 +428,14 @@
              (col (canvasstatev16-stroke c))
              (sa (eff-alpha col (canvasstatev16-alpha c)))
              (rad (_cu/clampi (fxshr (canvasstatev16-lw-q4 c) 5) 0 32))
-             (tot-cost (fx+ (fx* cw ch) (stroke-segs-cost (canvasstatev16-ctm c) (canvasstatev16-path c) rad 0))))
+             (tot-cost (fx+ (c2d-area c) (stroke-segs-cost (canvasstatev16-ctm c) (canvasstatev16-path c) rad 0))))
         (cond
           ((fx<= sa 0) (res/Ok c))
-          ((not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                  (fx+ (canvasstatev16-raster-px c) tot-cost) (canvasstatev16-segs c) 0))
+          ((not (c2d-check-ok? c tot-cost 0))
            (res/Err "ERR_LIMIT: canvas stroke pixel budget exceeded"))
           (t
-           (let ((b1 (stroke-segs-go! (clone-rgba (canvasstatev16-rgba c)) cw ch
-                       (canvasstatev16-ctm c) (canvasstatev16-path c) rad
-                       (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
+           (let ((b1 (stroke-union! (clone-rgba (canvasstatev16-rgba c)) cw ch
+                       (xform-each (canvasstatev16-path c) (canvasstatev16-ctm c) nil) rad (col-word col sa))))
              (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) tot-cost))))))))
   ;; Pre-transform segments (stored newest-first) and implicitly close every open subpath using raw local subpath boundaries.
   (def- xform-segs-go ((segs (list C2dSeg)) (m fx/Mat2D) (has-sub bool) (dex i64) (dey i64)
@@ -412,48 +468,61 @@
   ;; Zeroes winding delta scratch buffer wd[i..n) for one scanline.
   (def- zero-i64! ((wd !i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) wd (zero-i64! (i64-vec-set wd i 0) (fx+ i 1) n)))
-  ;; Applies signed winding delta `sgn` (+1 downward edge, -1 upward edge) into wd[0..rw] at xcut.
-  (def- poly-wd-add! ((wd !i64-vec) (x0 i64) (x1 i64) (rw i64) (xcut i64) (sgn i64)) -> !i64-vec
-    (cond
-      ((fx>= xcut x1) (i64-vec-set wd rw (fx+ (i64-vec-ref wd rw) sgn)))
-      ((fx>= xcut x0) (let ((k (fx- xcut x0))) (i64-vec-set wd k (fx+ (i64-vec-ref wd k) sgn))))
-      (t wd)))
-  ;; Accumulates exact right-to-left winding step deltas on scanline y into wd[0..rw) + wd[rw] (w-right) in O(n_segs).
+  ;; Winding step of edge `sg` on scanline y as `k << 1 | down?`: it applies to every pixel column `i <= k` of [0, rw), -1 when none.
   ;; Exact equivalence: px * dy < x0 * dy + (x1 - x0)*(y - y0) iff px <= floor((num - 1) / dy) for dy > 0.
-  (def- poly-row-accum! ((segs (list C2dSeg)) (y i64) (x0 i64) (x1 i64) (rw i64) (wd !i64-vec)) -> !i64-vec
+  (def- seg-cut ((sg C2dSeg) (y i64) (x0 i64) (rw i64)) -> i64
+    (let* ((ya (c2dseg-y0 sg)) (yb (c2dseg-y1 sg)) (dn? (fx<= ya y)))
+      (if (if dn? (fx<= yb y) (fx> yb y)) -1
+        (let* ((xa (c2dseg-x0 sg)) (dy (if dn? (fx- yb ya) (fx- ya yb))) (dt (if dn? (fx- y ya) (fx- ya y)))
+               (k (fx- (fx/v16-div-floor (fx- (fx+ (fx* xa dy) (fx* (fx- (c2dseg-x1 sg) xa) dt)) 1) dy) x0)))
+          (if (fx< k 0) -1 (fxor (fxshl (_cu/imin k rw) 1) (if dn? 1 0)))))))
+  ;; Inserts cut `v` into the descending list `cs[1 .. i]`, shifting smaller entries right.
+  (def- cut-ins! ((cs !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (let ((u (if (fx> i 0) (i64-vec-ref cs i) v)))
+      (if (fx>= u v) (i64-vec-set cs (fx+ i 1) v) (cut-ins! (i64-vec-set cs (fx+ i 1) u) (fx- i 1) v))))
+  ;; Collects the scanline cuts of `segs` in descending column order into `cs[1 ..]` with their count in `cs[0]`.
+  (def- cuts-row! ((cs !i64-vec) (segs (list C2dSeg)) (n i64) (y i64) (x0 i64) (rw i64)) -> !i64-vec
+    (if (null segs) (i64-vec-set cs 0 n)
+      (let ((v (seg-cut (car segs) y x0 rw)))
+        (if (fx< v 0) (cuts-row! cs (cdr segs) n y x0 rw)
+          (cuts-row! (cut-ins! cs n v) (cdr segs) (fx+ n 1) y x0 rw)))))
+  ;; Paints the spans between consecutive cuts [j, n] wherever the running winding number is non-zero.
+  (def- cuts-paint! ((buf !u8-vec) (cs &i64-vec) (j i64) (n i64) (row-off i64) (rw i64) (wind i64) (s i64)) -> !u8-vec
+    (if (fx> j n) buf
+      (let* ((v (i64-vec-ref cs j)) (w1 (if (fx= (fxand v 1) 1) (fx+ wind 1) (fx- wind 1))) (hi (_cu/imin rw (fx+ (fxshr v 1) 1)))
+             (lo (if (fx< j n) (_cu/imin rw (fx+ (fxshr (i64-vec-ref cs (fx+ j 1)) 1) 1)) 0)))
+        (cuts-paint!
+          (if (or (fx= w1 0) (fx>= lo hi)) buf (fill-span! buf (fx+ row-off (fxshl lo 2)) (fx+ row-off (fxshl hi 2)) s nil))
+          cs (fx+ j 1) n row-off rw w1 s))))
+  ;; Exact scanline non-zero polygon filler for few edges: O(edges + painted pixels) per row, no per-column winding buffer.
+  (def- poly-fill-cuts! ((buf !u8-vec) (cw i64) (segs (list C2dSeg)) (cs !i64-vec) (y i64) (y1 i64) (x0 i64) (rw i64) (s i64)) -> u8-vec
+    (if (fx>= y y1) buf
+      (let* (((c1 !i64-vec) (cuts-row! cs segs 0 y x0 rw))
+             ((b1 !u8-vec) (cuts-paint! buf c1 1 (i64-vec-ref c1 0) (fxshl (fx+ (fx* y cw) x0) 2) rw 0 s)))
+        (poly-fill-cuts! b1 cw segs c1 (fx+ y 1) y1 x0 rw s))))
+  ;; Accumulates winding step deltas of every edge on scanline y into wd[0..rw) + wd[rw] (whole-row winding) in O(n_segs).
+  (def- poly-row-accum! ((segs (list C2dSeg)) (y i64) (x0 i64) (rw i64) (wd !i64-vec)) -> !i64-vec
     (if (null segs) wd
-      (let* ((sg (car segs)) (sx0 (c2dseg-x0 sg)) (sy0 (c2dseg-y0 sg)) (sx1 (c2dseg-x1 sg)) (sy1 (c2dseg-y1 sg)))
-        (cond
-          ((and (fx<= sy0 y) (fx> sy1 y))
-           (let* ((dy (fx- sy1 sy0))
-                  (xcut (fx/v16-div-floor (fx- (fx+ (fx* sx0 dy) (fx* (fx- sx1 sx0) (fx- y sy0))) 1) dy)))
-             (poly-row-accum! (cdr segs) y x0 x1 rw (poly-wd-add! wd x0 x1 rw xcut 1))))
-          ((and (fx> sy0 y) (fx<= sy1 y))
-           (let* ((pdy (fx- sy0 sy1))
-                  (xcut (fx/v16-div-floor (fx- (fx+ (fx* sx0 pdy) (fx* (fx- sx1 sx0) (fx- sy0 y))) 1) pdy)))
-             (poly-row-accum! (cdr segs) y x0 x1 rw (poly-wd-add! wd x0 x1 rw xcut -1))))
-          (t (poly-row-accum! (cdr segs) y x0 x1 rw wd))))))
-  ;; Sweeps scanline y right-to-left over i in [rw-1 .. 0], painting every pixel with non-zero exact winding.
-  (def- poly-row-sweep! ((buf !u8-vec) (wd &i64-vec) (row-off i64) (i i64) (wind i64)
-                         (sr i64) (sg i64) (sb i64) (sa i64) (px32 i64)) -> !u8-vec
-    (if (fx< i 0) buf
+      (let* ((v (seg-cut (car segs) y x0 rw)) (k (fxshr v 1)))
+        (poly-row-accum! (cdr segs) y x0 rw
+          (if (fx< v 0) wd (i64-vec-set wd k (fx+ (i64-vec-ref wd k) (if (fx= (fxand v 1) 1) 1 -1))))))))
+  ;; Sweeps scanline winding deltas right-to-left, painting each maximal run [i + 1, e) of non-zero exact winding as one span.
+  (def- poly-row-sweep! ((buf !u8-vec) (wd &i64-vec) (row-off i64) (i i64) (e i64) (wind i64) (s i64)) -> !u8-vec
+    (if (fx< i 0) (if (fx> e 0) (fill-span! buf row-off (fx+ row-off (fxshl e 2)) s nil) buf)
       (let ((w1 (fx+ wind (i64-vec-ref wd i))))
-        (if (fx= w1 0)
-          (poly-row-sweep! buf wd row-off (fx- i 1) 0 sr sg sb sa px32)
-          (let ((off (fx+ row-off (fxshl i 2))))
-            (poly-row-sweep!
-              (if (fx>= sa 255) (u8-vec-set-u32 buf off px32) (put-blend-off! buf off sr sg sb sa nil))
-              wd row-off (fx- i 1) w1 sr sg sb sa px32))))))
+        (cond
+          ((not (fx= w1 0)) (poly-row-sweep! buf wd row-off (fx- i 1) (if (fx= e 0) (fx+ i 1) e) w1 s))
+          ((fx= e 0) (poly-row-sweep! buf wd row-off (fx- i 1) 0 0 s))
+          (t (poly-row-sweep! (fill-span! buf (fx+ row-off (fxshl (fx+ i 1) 2)) (fx+ row-off (fxshl e 2)) s nil)
+               wd row-off (fx- i 1) 0 0 s))))))
   ;; O(height * (width + n_segs)) exact scanline non-zero polygon filler reusing one (rw + 1)-entry winding buffer.
   (def- poly-fill-scan! ((buf !u8-vec) (cw i64) (segs (list C2dSeg)) (wd !i64-vec)
-                         (y i64) (y1 i64) (x0 i64) (x1 i64) (rw i64)
-                         (sr i64) (sg i64) (sb i64) (sa i64) (px32 i64)) -> u8-vec
+                         (y i64) (y1 i64) (x0 i64) (rw i64) (s i64)) -> u8-vec
     (if (fx>= y y1) buf
       (let* (((wd0 !i64-vec) (zero-i64! wd 0 (fx+ rw 1)))
-             ((wd1 !i64-vec) (poly-row-accum! segs y x0 x1 rw wd0))
-             ((b1 !u8-vec) (poly-row-sweep! buf wd1 (fxshl (fx+ (fx* y cw) x0) 2) (fx- rw 1)
-                             (i64-vec-ref wd1 rw) sr sg sb sa px32)))
-        (poly-fill-scan! b1 cw segs wd1 (fx+ y 1) y1 x0 x1 rw sr sg sb sa px32))))
+             ((wd1 !i64-vec) (poly-row-accum! segs y x0 rw wd0))
+             ((b1 !u8-vec) (poly-row-sweep! buf wd1 (fxshl (fx+ (fx* y cw) x0) 2) (fx- rw 1) 0 (i64-vec-ref wd1 rw) s)))
+        (poly-fill-scan! b1 cw segs wd1 (fx+ y 1) y1 x0 rw s))))
   ;; Computes exact integer non-zero winding number of polygon segs at pixel (px, py).
   (def- poly-wind-at ((segs (list C2dSeg)) (px i64) (py i64) (wind i64)) -> i64
     (if (null segs) wind
@@ -466,22 +535,21 @@
         (poly-wind-at (cdr segs) px py w1))))
   ;; Cold fallback per-pixel winding polygon fill used when transformed segment coordinates exceed [-1000000, 1000000].
   (def- poly-fill-slow! ((buf !u8-vec) (cw i64) (segs (list C2dSeg))
-                         (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64)
-                         (sr i64) (sg i64) (sb i64) (sa i64)) -> u8-vec
+                         (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64) (s i64)) -> u8-vec
     (cond
       ((fx>= y y1) buf)
-      ((fx>= x x1) (poly-fill-slow! buf cw segs (fx+ y 1) y1 x0 x0 x1 sr sg sb sa))
+      ((fx>= x x1) (poly-fill-slow! buf cw segs (fx+ y 1) y1 x0 x0 x1 s))
       ((not (fx= (poly-wind-at segs x y 0) 0))
-       (poly-fill-slow! (put-blend-px! buf cw x y sr sg sb sa nil) cw segs y y1 (fx+ x 1) x0 x1 sr sg sb sa))
-      (t (poly-fill-slow! buf cw segs y y1 (fx+ x 1) x0 x1 sr sg sb sa))))
-  ;; Dispatches non-zero polygon fill to O(h*(w + n_segs)) scanline prefix-sum when coords are overflow-safe.
-  (def- poly-fill-go! ((buf !u8-vec) (cw i64) (segs (list C2dSeg))
-                       (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64)
-                       (sr i64) (sg i64) (sb i64) (sa i64)) -> u8-vec
-    (let ((rw (fx- x1 x0)))
-      (if (and (fx> rw 0) (segs-safe-coord? segs))
-        (poly-fill-scan! buf cw segs (i64-vec-make (fx+ rw 1) 0) y y1 x0 x1 rw sr sg sb sa (pack-rgba32 sr sg sb 255))
-        (poly-fill-slow! buf cw segs y y1 x x0 x1 sr sg sb sa))))
+       (let ((off (fxshl (fx+ (fx* y cw) x) 2)))
+         (poly-fill-slow! (fill-span! buf off (fx+ off 4) s nil) cw segs y y1 (fx+ x 1) x0 x1 s)))
+      (t (poly-fill-slow! buf cw segs y y1 (fx+ x 1) x0 x1 s))))
+  ;; Dispatches non-zero polygon fill by edge count when coords are overflow-safe: sorted cuts up to 24 edges, then prefix sums.
+  (def- poly-fill-go! ((buf !u8-vec) (cw i64) (segs (list C2dSeg)) (y i64) (y1 i64) (x0 i64) (x1 i64) (s i64)) -> u8-vec
+    (let ((rw (fx- x1 x0)) (n (len segs)))
+      (cond
+        ((or (fx<= rw 0) (not (segs-safe-coord? segs))) (poly-fill-slow! buf cw segs y y1 x0 x0 x1 s))
+        ((fx<= n 24) (poly-fill-cuts! buf cw segs (i64-vec-make (fx+ n 2) 0) y y1 x0 rw s))
+        (t (poly-fill-scan! buf cw segs (i64-vec-make (fx+ rw 1) 0) y y1 x0 rw s)))))
   (def- segs-bbox-x ((segs (list C2dSeg)) (x0 i64) (y0 i64) (x1 i64) (y1 i64)) -> fx/AabbV16
     (if (null segs) (fx/make-aabbv16 x0 y0 x1 y1)
       (let ((sg (car segs)))
@@ -502,214 +570,186 @@
              ;; Charge clone cost (w*h) + full O(apx * len(xsegs)) winding work including synthesized closing edges BEFORE rasterizing.
              (nseg (_cu/imax 1 (len xsegs)))
              (pwork (if (fx> apx (fx/ 4194305 nseg)) 4194305 (fx* apx nseg)))
-             (work (fx+ (fx* cw ch) pwork))
+             (work (fx+ (c2d-area c) pwork))
              (col (canvasstatev16-fill c))
              (sa (eff-alpha col (canvasstatev16-alpha c))))
         (cond
           ((or (fx= apx 0) (fx<= sa 0)) (res/Ok c))
-          ((not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                  (fx+ (canvasstatev16-raster-px c) work) (canvasstatev16-segs c) 0))
+          ((not (c2d-check-ok? c work 0))
            (res/Err "ERR_LIMIT: canvas fill pixel budget exceeded"))
           (t
            (let ((b1 (poly-fill-go! (clone-rgba (canvasstatev16-rgba c)) cw xsegs
-                       y0 y1 x0 x0 x1 (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa)))
+                       y0 y1 x0 x1 (col-word col sa))))
              (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) work))))))))
+  ;; Packed gradient color word at step `t255` (0..255) between `c0` and `c1` under global alpha `ga`.
+  (def- grad-word ((c0 i64) (c1 i64) (t255 i64) (ga i64)) -> i64
+    (pack-rgba32 (blend255 (fxand (fxshr c1 24) 255) (fxand (fxshr c0 24) 255) t255)
+      (blend255 (fxand (fxshr c1 16) 255) (fxand (fxshr c0 16) 255) t255)
+      (blend255 (fxand (fxshr c1 8) 255) (fxand (fxshr c0 8) 255) t255)
+      (eff-alpha (blend255 (fxand c1 255) (fxand c0 255) t255) ga)))
   ;; Precomputes one horizontal linear-gradient scanline into row[0 .. 4*(x1-x0)) ONCE (avoids O(h) recomputation).
-  (def- build-grad-row! ((row !u8-vec) (rx0 i64) (rw0 i64) (x i64) (x0 i64) (x1 i64)
-                         (r0 i64) (g0 i64) (b0 i64) (a0 i64) (r1 i64) (g1 i64) (b1 i64) (a1 i64) (ga i64)) -> u8-vec
+  (def- build-grad-row! ((row !u8-vec) (rx0 i64) (rw0 i64) (x i64) (x0 i64) (x1 i64) (c0 i64) (c1 i64) (ga i64)) -> u8-vec
     (if (fx>= x x1) row
-      (let* ((t255 (_cu/clampi (fx/ (fx* (fx- x rx0) 255) rw0) 0 255))
-             (r (blend255 r1 r0 t255)) (g (blend255 g1 g0 t255)) (b (blend255 b1 b0 t255))
-             (a (fx/ (fx+ (fx* (blend255 a1 a0 t255) ga) 127) 255))
-             (off (fxshl (fx- x x0) 2)))
-        (build-grad-row! (u8-vec-set-u32 row off (pack-rgba32 r g b a)) rx0 rw0 (fx+ x 1) x0 x1 r0 g0 b0 a0 r1 g1 b1 a1 ga))))
+      (build-grad-row!
+        (u8-vec-set-u32 row (fxshl (fx- x x0) 2) (grad-word c0 c1 (_cu/clampi (fx/ (fx* (fx- x rx0) 255) rw0) 0 255) ga))
+        rx0 rw0 (fx+ x 1) x0 x1 c0 c1 ga)))
+  ;; Precomputes all 256 gradient color words for transformed fills.
+  (def- build-grad-lut! ((v !i64-vec) (i i64) (c0 i64) (c1 i64) (ga i64)) -> i64-vec
+    (if (fx> i 255) v (build-grad-lut! (i64-vec-set v i (grad-word c0 c1 i ga)) (fx+ i 1) c0 c1 ga)))
   ;; Blits precomputed opaque horizontal gradient row across [y, y1) via single memcpy per scanline.
   (def- grad-blit-opq! ((buf !u8-vec) (cw i64) (row u8-vec) (rbytes i64) (y i64) (y1 i64) (x0 i64)) -> u8-vec
     (if (fx>= y y1) buf
       (grad-blit-opq! (u8-vec-copy buf (fxshl (fx+ (fx* y cw) x0) 2) row 0 rbytes) cw row rbytes (fx+ y 1) y1 x0)))
-  ;; Blends one precomputed semi-transparent gradient row onto buf starting at dst-off.
-  (def- grad-blend-row! ((buf !u8-vec) (dst-off i64) (row u8-vec) (soff i64) (rbytes i64)) -> !u8-vec
-    (if (fx>= soff rbytes) buf
-      (let ((sa (u8-vec-ref row (fx+ soff 3))))
-        (grad-blend-row!
-          (put-blend-off! buf (fx+ dst-off soff) (u8-vec-ref row soff) (u8-vec-ref row (fx+ soff 1))
-            (u8-vec-ref row (fx+ soff 2)) sa nil)
-          dst-off row (fx+ soff 4) rbytes))))
   ;; Blends precomputed semi-transparent gradient row across [y, y1).
   (def- grad-blit-alpha! ((buf !u8-vec) (cw i64) (row u8-vec) (rbytes i64) (y i64) (y1 i64) (x0 i64)) -> u8-vec
     (if (fx>= y y1) buf
-      (grad-blit-alpha! (grad-blend-row! buf (fxshl (fx+ (fx* y cw) x0) 2) row 0 rbytes)
-        cw row rbytes (fx+ y 1) y1 x0)))
+      (let ((off (fxshl (fx+ (fx* y cw) x0) 2)))
+        (grad-blit-alpha! (over-row! buf off (fx+ off rbytes) row 0) cw row rbytes (fx+ y 1) y1 x0))))
   ;; Bounded linear gradient fill over rect (2..8 stops checked via `#61 sec-css-gradient-ok`).
-  (def- grad-paint-go! ((buf !u8-vec) (cw i64) (rx0 i64) (rw i64) (y i64) (y1 i64) (_x i64) (x0 i64) (x1 i64)
+  (def- grad-paint-go! ((buf !u8-vec) (cw i64) (rx0 i64) (rw i64) (y i64) (y1 i64) (x0 i64) (x1 i64)
                         (c0 i64) (c1 i64) (ga i64)) -> u8-vec
     (let ((rbytes (fxshl (fx- x1 x0) 2)))
       (if (or (fx>= y y1) (fx<= rbytes 0)) buf
-        (let* ((a0 (fxand c0 255)) (a1 (fxand c1 255))
-               (row (build-grad-row! (u8-vec-make rbytes 0) rx0 (_cu/imax 1 rw) x0 x0 x1
-                      (fxand (fxshr c0 24) 255) (fxand (fxshr c0 16) 255) (fxand (fxshr c0 8) 255) a0
-                      (fxand (fxshr c1 24) 255) (fxand (fxshr c1 16) 255) (fxand (fxshr c1 8) 255) a1 ga)))
-          (if (and (fx>= a0 255) (fx>= a1 255) (fx>= ga 255))
+        (let ((row (build-grad-row! (u8-vec-make rbytes 0) rx0 (_cu/imax 1 rw) x0 x0 x1 c0 c1 ga)))
+          (if (and (fx= (fxand (fxand c0 c1) 255) 255) (fx>= ga 255))
             (grad-blit-opq! buf cw row rbytes y y1 x0)
             (grad-blit-alpha! buf cw row rbytes y y1 x0))))))
   ;; Exact overflow-safe `clamp(floor(((num/den - orig) * mul) / span), 0, hi)` for `den > 0`, `1 <= span,mul <= 4096`.
+  ;; One division when `den <= 2^35`; otherwise the integer and remainder parts are scaled separately.
   (def- rat-scale-idx ((num i64) (den i64) (orig i64) (span i64) (mul i64) (hi i64)) -> i64
-    (let* ((q (fx/v16-div-floor num den)) (loc (fx- q orig)))
-      (cond
-        ((fx< loc 0) 0)
-        ((fx>= loc span) hi)
-        (t (let* ((r (fx- num (fx* q den))) (u (fx* loc mul)) (i0 (fx/ u span))
-                  (idx (fx+ i0 (fx/ (fx+ (fx* (fx- u (fx* i0 span)) den) (fx* r mul)) (fx* span den)))))
-             (_cu/clampi idx 0 hi))))))
-  ;; Exact rational inverse `M^{-1}(vx-q16, vy-q16)` returning `(values nx ny den)` with `den > 0`.
-  (def- mat-inv-rat ((m fx/Mat2D) (vx-q16 i64) (vy-q16 i64)) -> (values i64 i64 i64)
-    (let* ((a (fx/mat2d-a m)) (b (fx/mat2d-b m)) (c (fx/mat2d-c m)) (d (fx/mat2d-d m))
-           (det (fx- (fx* a d) (fx* b c)))
-           (dx (fx- vx-q16 (fx/mat2d-tx m))) (dy (fx- vy-q16 (fx/mat2d-ty m)))
-           (nx (fx- (fx* d dx) (fx* b dy))) (ny (fx- (fx* a dy) (fx* c dx))))
-      (if (fx< det 0) (values (fx- 0 nx) (fx- 0 ny) (fx- 0 det)) (values nx ny det))))
+    (if (fx<= den 34359738368)
+      (let ((n (fx- num (fx* orig den))) (lim (fx* span den)))
+        (cond ((fx< n 0) 0) ((fx>= n lim) hi) (t (_cu/imin (fx/ (fx* n mul) lim) hi))))
+      (let* ((q (fx/v16-div-floor num den)) (loc (fx- q orig)))
+        (cond
+          ((fx< loc 0) 0)
+          ((fx>= loc span) hi)
+          (t (let* ((r (fx- num (fx* q den))) (u (fx* loc mul)) (i0 (fx/ u span))
+                    (idx (fx+ i0 (fx/ (fx+ (fx* (fx- u (fx* i0 span)) den) (fx* r mul)) (fx* span den)))))
+               (_cu/clampi idx 0 hi)))))))
+  ;; Paints transformed gradient pixels [x, xe) of one row: `nx` is the exact rational local-x numerator at pixel x.
+  (def- grad-xform-row! ((buf !u8-vec) (off i64) (end i64) (lut i64-vec) (nx i64) (ix i64) (den i64) (rx i64) (span i64)) -> !u8-vec
+    (if (fx>= off end) buf
+      (grad-xform-row!
+        (u8-vec-set-u32 buf off (over-word (i64-vec-ref lut (rat-scale-idx nx den rx span 255 255)) (u8-vec-u32-at buf off)))
+        (fx+ off 4) end lut (fx+ nx ix) ix den rx span)))
   ;; General transformed linear gradient rasterizer using exact rational inverse coordinates (zero intermediate Q16 rounding).
-  (def- grad-paint-xform! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64)
-                           (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64) (c0 i64) (c1 i64) (ga i64)) -> u8-vec
-    (cond
-      ((fx>= y y1) buf)
-      ((fx>= x x1) (grad-paint-xform! buf cw m rx ry rw rh (fx+ y 1) y1 x0 x0 x1 c0 c1 ga))
-      (t
-       (let* ((lp (fx/v16-mat-inv-exact m (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768)))
-              (lx (fx- (car lp) rx)) (ly (fx- (cdr lp) ry)))
-         (if (and (fx>= lx 0) (fx< lx rw) (fx>= ly 0) (fx< ly rh))
-           (bind (nx _ny den) (mat-inv-rat m (fxshl x 16) (fxshl y 16))
-             (let* ((t255 (rat-scale-idx nx den rx (_cu/imax 1 rw) 255 255))
-                    (r (blend255 (fxand (fxshr c1 24) 255) (fxand (fxshr c0 24) 255) t255))
-                    (g (blend255 (fxand (fxshr c1 16) 255) (fxand (fxshr c0 16) 255) t255))
-                    (b (blend255 (fxand (fxshr c1 8) 255) (fxand (fxshr c0 8) 255) t255))
-                    (a (fx/ (fx+ (fx* (blend255 (fxand c1 255) (fxand c0 255) t255) ga) 127) 255)))
-               (grad-paint-xform! (put-blend-px! buf cw x y r g b a nil) cw m rx ry rw rh y y1 (fx+ x 1) x0 x1 c0 c1 ga)))
-           (grad-paint-xform! buf cw m rx ry rw rh y y1 (fx+ x 1) x0 x1 c0 c1 ga))))))
+  ;; Membership samples pixel centers (`v`); the color ramp samples pixel origins (`vo`).
+  (def- grad-paint-xform! ((buf !u8-vec) (cw i64) (v fx/Mat2D) (vo fx/Mat2D) (den i64) (rx i64) (ry i64) (rw i64) (rh i64)
+                           (y i64) (y1 i64) (xv i64) (lut i64-vec)) -> u8-vec
+    (if (fx>= y y1) buf
+      (let* ((iv (inv-row-iv v den y rx ry rw rh xv)) (xa (iv-lo iv)) (ro (fx* y cw)))
+        (grad-paint-xform!
+          (grad-xform-row! buf (fxshl (fx+ ro xa) 2) (fxshl (fx+ ro (iv-hi iv)) 2) lut
+            (lin2 (fx/mat2d-a vo) (fx/mat2d-b vo) (fx/mat2d-tx vo) xa y) (fx/mat2d-a vo) den rx rw)
+          cw v vo den rx ry rw rh (fx+ y 1) y1 xv lut))))
   (def canvas2d-fill-linear-gradient ((c CanvasStateV16) (rx i64) (ry i64) (rw i64) (rh i64)
                                       (c0 i64) (c1 i64) (stops i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
     (cond
       ((or (fx< stops 2) (fx> stops 8) (not (fx= (vs/sec-css-gradient-ok 1 stops 1 1) 1))) (res/Err "ERR_LIMIT: invalid gradient stops"))
-      ((or (not (coord-ok? rx)) (not (coord-ok? ry)) (fx<= rw 0) (fx<= rh 0) (fx> rw 4096) (fx> rh 4096)
-           (not (ctm-nonsingular? (canvasstatev16-ctm c)))) (res/Ok c))
+      ((not (rect-ok? c rx ry rw rh)) (res/Ok c))
       (t
-       (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c)) (m (canvasstatev16-ctm c))
-              (fast (ctm-int-trans? m))
-              (ab (rect-aabb m rx ry rw rh cw ch))
-              (x0 (fx/aabbv16-x0 ab)) (y0 (fx/aabbv16-y0 ab)) (x1 (fx/aabbv16-x1 ab)) (y1 (fx/aabbv16-y1 ab))
-              (apx (fx/v16-aabb-area ab)))
-         (if (fx= apx 0)
-           (res/Ok c)
-           (let ((cost (fx+ (fx* cw ch) apx)))
-             (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                        (fx+ (canvasstatev16-raster-px c) cost) (canvasstatev16-segs c) 0))
-               (res/Err "ERR_LIMIT: canvas gradient pixel budget exceeded")
-               (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
-                      (b1 (if fast
-                            (grad-paint-go! b0 cw (fx+ rx (fxshr (fx/mat2d-tx m) 16)) rw y0 y1 x0 x0 x1 c0 c1 (canvasstatev16-alpha c))
-                            (grad-paint-xform! b0 cw m rx ry rw rh y0 y1 x0 x0 x1 c0 c1 (canvasstatev16-alpha c)))))
-                 (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost))))))))))
-  ;; Bounded bitmap fillText (<= 256 chars/call, crisp 4x6 block glyph strokes, ZERO TTF import!).
-  (def- text-draw-go! ((buf !u8-vec) (cw i64) (ch i64) (s str) (i i64) (n i64) (px i64) (py i64)
-                       (col i64) (sa i64)) -> u8-vec
-    (if (fx>= i n) buf
-      (let* ((ch0 (byte s i))
-             ((b1 !u8-vec)
-              (if (or (fx<= ch0 32) (fx< (fx+ px 4) 0) (fx>= px cw) (fx< (fx+ py 5) 0) (fx>= (fx+ py 1) ch))
-                buf
-                (stamp-disc! buf cw ch (fx+ px 2) (fx+ py 3) 2 -2 -2
-                  (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa))))
-        (text-draw-go! b1 cw ch s (fx+ i 1) n (fx+ px 6) py col sa))))
-  ;; General transformed bitmap fillText rasterizer inverse-mapping device pixels through `v16-mat-inv-exact`.
-  (def- text-draw-xform! ((buf !u8-vec) (cw i64) (m fx/Mat2D) (s str) (n i64) (rx i64) (ry i64)
-                          (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64) (col i64) (sa i64)) -> u8-vec
-    (cond
-      ((fx>= y y1) buf)
-      ((fx>= x x1) (text-draw-xform! buf cw m s n rx ry (fx+ y 1) y1 x0 x0 x1 col sa))
-      (t
-       (let* ((lp (fx/v16-mat-inv-exact m (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768)))
-              (lx (fx- (car lp) rx)) (ly (fx- (cdr lp) ry))
-              (hit (and (fx>= lx 0) (fx< lx (fx* n 6)) (fx>= ly 0) (fx< ly 6)
-                        (let* ((gi (fx/ lx 6)) (gx (fx- lx (fx* gi 6))) (dx (fx- gx 2)) (dy (fx- ly 3)))
-                          (and (fx> (byte s gi) 32) (fx<= gx 4) (fx<= (fx+ (fx* dx dx) (fx* dy dy)) 4))))))
-         (if hit
-           (text-draw-xform!
-             (put-blend-px! buf cw x y (fxand (fxshr col 24) 255) (fxand (fxshr col 16) 255) (fxand (fxshr col 8) 255) sa nil)
-             cw m s n rx ry y y1 (fx+ x 1) x0 x1 col sa)
-           (text-draw-xform! buf cw m s n rx ry y y1 (fx+ x 1) x0 x1 col sa))))))
+       (let* ((cw (canvasstatev16-w c)) (m (canvasstatev16-ctm c)) (ga (canvasstatev16-alpha c))
+              (bb (rect-bb c rx ry rw rh)) (xv (bb-x bb)) (y0 (iv-lo (bb-y bb))) (y1 (iv-hi (bb-y bb)))
+              (apx (bb-area bb)) (cost (fx+ (c2d-area c) apx)))
+         (cond
+           ((fx= apx 0) (res/Ok c))
+           ((not (c2d-check-ok? c cost 0)) (res/Err "ERR_LIMIT: canvas gradient pixel budget exceeded"))
+           (t
+            (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
+                   (b1 (if (ctm-int-trans? m)
+                         (grad-paint-go! b0 cw (fx+ rx (fxshr (fx/mat2d-tx m) 16)) rw y0 y1 (iv-lo xv) (iv-hi xv) c0 c1 ga)
+                         (grad-paint-xform! b0 cw (ctm-inv m 32768) (ctm-inv m 0) (_cu/iabs (ctm-det m)) rx ry rw rh y0 y1 xv
+                           (build-grad-lut! (i64-vec-make 256 0) 0 c0 c1 ga)))))
+              (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
+  ;; Paints rows [dy, 2] of the radius-2 glyph dot centered at `(cx, cy)` as clipped spans of half-width `2 - |dy|`.
+  (def- text-dot! ((buf !u8-vec) (cw i64) (ch i64) (cx i64) (cy i64) (dy i64) (s i64)) -> !u8-vec
+    (if (fx> dy 2) buf
+      (let* ((y (fx+ cy dy)) (hw (fx- 2 (_cu/iabs dy))) (x0 (_cu/imax 0 (fx- cx hw))) (x1 (_cu/imin cw (fx+ (fx+ cx hw) 1))) (ro (fx* y cw)))
+        (text-dot!
+          (if (or (fx< y 0) (fx>= y ch) (fx>= x0 x1)) buf (fill-span! buf (fxshl (fx+ ro x0) 2) (fxshl (fx+ ro x1) 2) s nil))
+          cw ch cx cy (fx+ dy 1) s))))
+  ;; Bounded bitmap fillText (<= 256 chars/call, crisp 4x6 block glyph dots, ZERO TTF import!).
+  (def- text-draw-go! ((buf !u8-vec) (cw i64) (ch i64) (s str) (i i64) (n i64) (px i64) (py i64) (col i64)) -> u8-vec
+    (if (or (fx>= i n) (fx>= px cw)) buf
+      (text-draw-go!
+        (if (or (fx<= (byte s i) 32) (fx< (fx+ px 4) 0)) buf (text-dot! buf cw ch (fx+ px 2) (fx+ py 3) -2 col))
+        cw ch s (fx+ i 1) n (fx+ px 6) py col)))
+  ;; Paints transformed text pixels [off, end) of one row by exact inverse-mapped glyph-cell membership.
+  (def- text-xform-row! ((buf !u8-vec) (off i64) (end i64) (s str) (nx i64) (ny i64) (ix i64) (iy i64) (den i64)
+                         (rx i64) (ry i64) (col i64)) -> !u8-vec
+    (if (fx>= off end) buf
+      (let* ((lx (fx- (fx/v16-div-floor nx den) rx)) (gi (fx/ lx 6)) (dx (fx- (fx- lx (fx* gi 6)) 2))
+             (dy (fx- (fx- (fx/v16-div-floor ny den) ry) 3)))
+        (text-xform-row!
+          (if (and (fx<= (fx+ (fx* dx dx) (fx* dy dy)) 4) (fx> (byte s gi) 32))
+            (u8-vec-set-u32 buf off (over-word col (u8-vec-u32-at buf off))) buf)
+          (fx+ off 4) end s (fx+ nx ix) (fx+ ny iy) ix iy den rx ry col))))
+  ;; General transformed bitmap fillText rasterizer inverse-mapping device pixel centers through `ctm-inv`.
+  (def- text-draw-xform! ((buf !u8-vec) (cw i64) (v fx/Mat2D) (den i64) (s str) (n i64) (rx i64) (ry i64)
+                          (y i64) (y1 i64) (xv i64) (col i64)) -> u8-vec
+    (if (fx>= y y1) buf
+      (let* ((iv (inv-row-iv v den y rx ry (fx* n 6) 6 xv)) (xa (iv-lo iv)) (ro (fx* y cw)) (ix (fx/mat2d-a v)) (iy (fx/mat2d-c v)))
+        (text-draw-xform!
+          (text-xform-row! buf (fxshl (fx+ ro xa) 2) (fxshl (fx+ ro (iv-hi iv)) 2) s
+            (lin2 ix (fx/mat2d-b v) (fx/mat2d-tx v) xa y) (lin2 iy (fx/mat2d-d v) (fx/mat2d-ty v) xa y) ix iy den rx ry col)
+          cw v den s n rx ry (fx+ y 1) y1 xv col))))
+  ;; Checked fillText: integer translations charge 25 pixels per glyph, other CTMs their clipped box (nothing visible is free).
   (def canvas2d-fill-text ((c CanvasStateV16) (txt str) (x i64) (y i64) (turn-id i64)) -> (res/Result CanvasStateV16 str)
-    (let* ((cw (canvasstatev16-w c))
-           (ch (canvasstatev16-h c))
-           (m (canvasstatev16-ctm c))
-           (n (_cu/imin (len txt) 256))
-           (col (canvasstatev16-fill c))
-           (sa (eff-alpha col (canvasstatev16-alpha c))))
-      (cond
-        ((or (fx= n 0) (fx<= sa 0) (not (coord-ok? x)) (not (coord-ok? y)) (not (ctm-nonsingular? m)))
-         (res/Ok c))
-        ((ctm-int-trans? m)
-         (let ((cost (fx+ (fx* cw ch) (fx* n 25))))
-           (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                      (fx+ (canvasstatev16-raster-px c) cost) (canvasstatev16-segs c) 0))
-             (res/Err "ERR_LIMIT: canvas fillText budget exceeded")
-             (let ((b1 (text-draw-go! (clone-rgba (canvasstatev16-rgba c)) cw ch txt 0 n
-                         (fx+ x (fxshr (fx/mat2d-tx m) 16)) (fx+ y (fxshr (fx/mat2d-ty m) 16)) col sa)))
-               (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost))))))
-        (t
-         (let* ((ab (rect-aabb m x y (fx* n 6) 6 cw ch)) (apx (fx/v16-aabb-area ab)))
-           (if (fx= apx 0)
-             (res/Ok c)
-             (let ((cost (fx+ (fx* cw ch) apx)))
-               (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                          (fx+ (canvasstatev16-raster-px c) cost) (canvasstatev16-segs c) 0))
-                 (res/Err "ERR_LIMIT: canvas fillText budget exceeded")
-                 (let ((b1 (text-draw-xform! (clone-rgba (canvasstatev16-rgba c)) cw m txt n x y
-                             (fx/aabbv16-y0 ab) (fx/aabbv16-y1 ab) (fx/aabbv16-x0 ab) (fx/aabbv16-x0 ab) (fx/aabbv16-x1 ab) col sa)))
-                   (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))))
+    (let* ((m (canvasstatev16-ctm c)) (n (_cu/imin (len txt) 256)) (col (canvasstatev16-fill c)) (sa (eff-alpha col (canvasstatev16-alpha c))))
+      (if (or (fx= n 0) (fx<= sa 0) (not (coord-ok? x)) (not (coord-ok? y)) (not (ctm-nonsingular? m)))
+        (res/Ok c)
+        (let* ((cw (canvasstatev16-w c)) (fast (ctm-int-trans? m)) (bb (rect-bb c x y (fx* n 6) 6)) (apx (if fast (fx* n 25) (bb-area bb)))
+               (cost (fx+ (c2d-area c) apx)) (s (col-word col sa)))
+          (cond
+            ((fx= apx 0) (res/Ok c))
+            ((not (c2d-check-ok? c cost 0)) (res/Err "ERR_LIMIT: canvas fillText budget exceeded"))
+            (t
+             (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
+                    (b1 (if fast
+                          (text-draw-go! b0 cw (canvasstatev16-h c) txt 0 n
+                            (fx+ x (fxshr (fx/mat2d-tx m) 16)) (fx+ y (fxshr (fx/mat2d-ty m) 16)) s)
+                          (text-draw-xform! b0 cw (ctm-inv m 32768) (_cu/iabs (ctm-det m)) txt n x y
+                            (iv-lo (bb-y bb)) (iv-hi (bb-y bb)) (bb-x bb) s))))
+               (res/Ok (commit-draw c turn-id b1 (canvasstatev16-tainted c) cost)))))))))
   ;; --- Coupled Immutable-Snapshot drawImage & Monotone Transitive Taint ---
-  ;; Draws one horizontal row of drawImage with pixel-center sampling matching `draw-img-xform!` and single u32 pixel loads.
-  (def- draw-img-row! ((dst !u8-vec) (dst-row i64) (src u8-vec) (sw i64) (src-row i64)
-                       (dx0 i64) (dw0 i64) (x i64) (x1 i64) (ga i64)) -> !u8-vec
-    (if (fx>= x x1) dst
-      (let* ((sx (_cu/clampi (fx/ (fx* (fx+ (fxshl (fx- x dx0) 1) 1) sw) (fxshl dw0 1)) 0 (fx- sw 1)))
-             (sp (u8-vec-u32-at src (fxshl (fx+ src-row sx) 2)))
-             (a0 (fxand (fxshr sp 24) 255))
-             (sa (if (fx>= ga 255) a0 (fx/ (fx+ (fx* a0 ga) 127) 255))))
-        (cond
-          ((fx<= sa 0) (draw-img-row! dst dst-row src sw src-row dx0 dw0 (fx+ x 1) x1 ga))
-          ((fx>= sa 255)
-           (draw-img-row! (u8-vec-set-u32 dst (fx+ dst-row (fxshl x 2)) (fxor sp 4278190080))
-             dst-row src sw src-row dx0 dw0 (fx+ x 1) x1 ga))
-          (t
-           (draw-img-row! (put-blend-off! dst (fx+ dst-row (fxshl x 2))
-                            (fxand sp 255) (fxand (fxshr sp 8) 255) (fxand (fxshr sp 16) 255) sa nil)
-             dst-row src sw src-row dx0 dw0 (fx+ x 1) x1 ga))))))
+  ;; Source word `p` with its alpha scaled by global alpha `ga`.
+  (def- img-word ((p i64) (ga i64)) -> i64
+    (if (fx>= ga 255) p (fxor (fxand p 16777215) (fxshl (fx/ (fx+ (fx* (fxshr p 24) ga) 127) 255) 24))))
+  ;; Draws one drawImage row with pixel-center sampling, stepping source offset `so` by the exact ratio `(qs + 4 * rs / den)`.
+  (def- draw-img-row! ((dst !u8-vec) (off i64) (end i64) (src u8-vec) (so i64) (er i64) (qs i64) (rs i64) (den i64) (ga i64)) -> !u8-vec
+    (if (fx>= off end) dst
+      (let* ((s (img-word (u8-vec-u32-at src so) ga)) (px (over-word s (u8-vec-u32-at dst off))) (e1 (fx+ er rs)))
+        (if (fx< e1 den)
+          (draw-img-row! (u8-vec-set-u32 dst off px) (fx+ off 4) end src (fx+ so qs) e1 qs rs den ga)
+          (draw-img-row! (u8-vec-set-u32 dst off px) (fx+ off 4) end src (fx+ (fx+ so qs) 4) (fx- e1 den) qs rs den ga)))))
   ;; Scales and blends immutable source image snapshot into destination canvas across rows [y, y1).
   (def- draw-img-go! ((dst !u8-vec) (cw i64) (src u8-vec) (sw i64) (sh i64)
-                      (dx0 i64) (dy0 i64) (dw i64) (dh i64) (y i64) (y1 i64) (_x i64) (x0 i64) (x1 i64) (ga i64)) -> u8-vec
+                      (dx0 i64) (dy0 i64) (dw i64) (dh i64) (y i64) (y1 i64) (x0 i64) (x1 i64) (ga i64)) -> u8-vec
     (if (fx>= y y1) dst
-      (let* ((sy (_cu/clampi (fx/ (fx* (fx+ (fxshl (fx- y dy0) 1) 1) sh) (fxshl (_cu/imax 1 dh) 1)) 0 (fx- sh 1)))
-             ((d1 !u8-vec) (draw-img-row! dst (fxshl (fx* y cw) 2) src sw (fx* sy sw) dx0 (_cu/imax 1 dw) x0 x1 ga)))
-        (draw-img-go! d1 cw src sw sh dx0 dy0 dw dh (fx+ y 1) y1 x0 x0 x1 ga))))
+      (let* ((sy (fx/ (fx* (fx+ (fxshl (fx- y dy0) 1) 1) sh) (fxshl dh 1))) (den (fxshl dw 1)) (ro (fx* y cw))
+             (n (fx* (fx+ (fxshl (fx- x0 dx0) 1) 1) sw)) (sx (fx/ n den)) (q (fx/ sw dw)))
+        (draw-img-go!
+          (draw-img-row! dst (fxshl (fx+ ro x0) 2) (fxshl (fx+ ro x1) 2) src (fxshl (fx+ (fx* sy sw) sx) 2)
+            (fx- n (fx* sx den)) (fxshl q 2) (fx- (fxshl sw 1) (fx* q den)) den ga)
+          cw src sw sh dx0 dy0 dw dh (fx+ y 1) y1 x0 x1 ga))))
+  ;; Draws transformed drawImage pixels [off, end) of one row from exact rational local coordinates over `den`.
+  (def- img-xform-row! ((dst !u8-vec) (off i64) (end i64) (src u8-vec) (sw i64) (sh i64) (nx i64) (ny i64) (ix i64) (iy i64) (den i64)
+                        (dx i64) (dy i64) (dw i64) (dh i64) (ga i64)) -> !u8-vec
+    (if (fx>= off end) dst
+      (let* ((sx (rat-scale-idx nx den dx dw sw (fx- sw 1))) (sy (rat-scale-idx ny den dy dh sh (fx- sh 1)))
+             (s (img-word (u8-vec-u32-at src (fxshl (fx+ (fx* sy sw) sx) 2)) ga)))
+        (img-xform-row! (u8-vec-set-u32 dst off (over-word s (u8-vec-u32-at dst off))) (fx+ off 4) end src sw sh
+          (fx+ nx ix) (fx+ ny iy) ix iy den dx dy dw dh ga))))
   ;; General transformed drawImage rasterizer using exact rational pixel-center inverse coordinates (zero double-rounding).
-  (def- draw-img-xform! ((dst !u8-vec) (cw i64) (m fx/Mat2D) (src u8-vec) (sw i64) (sh i64)
-                         (dx i64) (dy i64) (dw i64) (dh i64) (y i64) (y1 i64) (x i64) (x0 i64) (x1 i64) (ga i64)) -> u8-vec
-    (cond
-      ((fx>= y y1) dst)
-      ((fx>= x x1) (draw-img-xform! dst cw m src sw sh dx dy dw dh (fx+ y 1) y1 x0 x0 x1 ga))
-      (t
-       (bind (nx ny den) (mat-inv-rat m (fx+ (fxshl x 16) 32768) (fx+ (fxshl y 16) 32768))
-         (let* ((lx (fx- (fx/v16-div-floor nx den) dx)) (ly (fx- (fx/v16-div-floor ny den) dy)))
-           (if (and (fx>= lx 0) (fx< lx dw) (fx>= ly 0) (fx< ly dh))
-             (let* ((sx (rat-scale-idx nx den dx (_cu/imax 1 dw) sw (fx- sw 1)))
-                    (sy (rat-scale-idx ny den dy (_cu/imax 1 dh) sh (fx- sh 1)))
-                    (sp (u8-vec-u32-at src (fxshl (fx+ (fx* sy sw) sx) 2)))
-                    (a0 (fxand (fxshr sp 24) 255))
-                    (sa (if (fx>= ga 255) a0 (fx/ (fx+ (fx* a0 ga) 127) 255))))
-               (draw-img-xform!
-                 (put-blend-px! dst cw x y (fxand sp 255) (fxand (fxshr sp 8) 255) (fxand (fxshr sp 16) 255) sa nil)
-                 cw m src sw sh dx dy dw dh y y1 (fx+ x 1) x0 x1 ga))
-             (draw-img-xform! dst cw m src sw sh dx dy dw dh y y1 (fx+ x 1) x0 x1 ga)))))))
+  (def- draw-img-xform! ((dst !u8-vec) (cw i64) (v fx/Mat2D) (den i64) (src u8-vec) (sw i64) (sh i64)
+                         (dx i64) (dy i64) (dw i64) (dh i64) (y i64) (y1 i64) (xv i64) (ga i64)) -> u8-vec
+    (if (fx>= y y1) dst
+      (let* ((iv (inv-row-iv v den y dx dy dw dh xv)) (xa (iv-lo iv)) (ro (fx* y cw)) (ix (fx/mat2d-a v)) (iy (fx/mat2d-c v)))
+        (draw-img-xform!
+          (img-xform-row! dst (fxshl (fx+ ro xa) 2) (fxshl (fx+ ro (iv-hi iv)) 2) src sw sh
+            (lin2 ix (fx/mat2d-b v) (fx/mat2d-tx v) xa y) (lin2 iy (fx/mat2d-d v) (fx/mat2d-ty v) xa y) ix iy den dx dy dw dh ga)
+          cw v den src sw sh dx dy dw dh (fx+ y 1) y1 xv ga))))
   ;; True when an origin string is opaque (`""` or `"null"`), which never matches any origin including itself.
   (def- opaque-origin-str? ((o str)) -> bool (or (fx= (len o) 0) (equal o "null")))
   ;; Expose a canvas as an immutable ImgSnapV16 for canvas-to-canvas drawImage (preserving tainted & opaque provenance!).
@@ -722,38 +762,32 @@
   ;; - Admitted snapshot -> atomically updates dst.tainted := dst.tainted || src.tainted || (src.origin != doc.origin) || src.opaque || opaque origin!
   (def canvas2d-draw-image ((c CanvasStateV16) (snap ImgSnapV16) (dx i64) (dy i64) (dw i64) (dh i64) (turn-id i64))
                            -> (res/Result CanvasStateV16 str)
+    (draw-image-go c snap (norm-o dx dw) (norm-o dy dh) (_cu/iabs dw) (_cu/iabs dh) turn-id))
+  ;; Checked drawImage worker on a normalized positive-extent destination rectangle (never mirrored).
+  (def- draw-image-go ((c CanvasStateV16) (snap ImgSnapV16) (dx i64) (dy i64) (dw i64) (dh i64) (turn-id i64))
+                      -> (res/Result CanvasStateV16 str)
     (let ((sw (imgsnapv16-w snap)) (sh (imgsnapv16-h snap)))
-      (cond
-        ((or (not (imgsnapv16-ready snap)) (fx<= sw 0) (fx<= sh 0) (fx> sw 4096) (fx> sh 4096)
-             (fx> (fx* sw sh) 4194304) (not (ctm-nonsingular? (canvasstatev16-ctm c)))
-             (not (coord-ok? dx)) (not (coord-ok? dy)) (fx<= dw 0) (fx<= dh 0) (fx> dw 4096) (fx> dh 4096)
-             (fx< (u8-vec-len (imgsnapv16-px snap)) (fxshl (fx* sw sh) 2)))
-         (res/Ok c))
-        (t
-         (let* ((cw (canvasstatev16-w c)) (ch (canvasstatev16-h c)) (m (canvasstatev16-ctm c))
-                (fast (ctm-int-trans? m))
-                (ab (rect-aabb m dx dy dw dh cw ch))
-                (x0 (fx/aabbv16-x0 ab)) (y0 (fx/aabbv16-y0 ab)) (x1 (fx/aabbv16-x1 ab)) (y1 (fx/aabbv16-y1 ab))
-                (apx (fx/v16-aabb-area ab))
-                (so (imgsnapv16-origin snap)) (do0 (canvasstatev16-doc-origin c))
-                (new-taint (or (canvasstatev16-tainted c) (imgsnapv16-tainted snap) (imgsnapv16-opaque snap)
-                               (opaque-origin-str? so) (opaque-origin-str? do0) (not (equal so do0)))))
-           (if (fx= apx 0)
-             (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                        (canvasstatev16-raster-px c) (canvasstatev16-segs c) 0))
-               (res/Err "ERR_LIMIT: canvas drawImage op budget exceeded")
-               (res/Ok (commit-draw c turn-id (canvasstatev16-rgba c) new-taint 0)))
-             (let ((cost (fx+ (fx* cw ch) apx)))
-               (if (not (c2d-check-ok? 1 c (fx* cw ch) (fx+ (canvasstatev16-ops c) 1)
-                          (fx+ (canvasstatev16-raster-px c) cost) (canvasstatev16-segs c) 0))
-                 (res/Err "ERR_LIMIT: canvas drawImage pixel budget exceeded")
-                 (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
-                        (b1 (if fast
-                              (draw-img-go! b0 cw (imgsnapv16-px snap) sw sh
-                                (fx+ dx (fxshr (fx/mat2d-tx m) 16)) (fx+ dy (fxshr (fx/mat2d-ty m) 16))
-                                dw dh y0 y1 x0 x0 x1 (canvasstatev16-alpha c))
-                              (draw-img-xform! b0 cw m (imgsnapv16-px snap) sw sh dx dy dw dh y0 y1 x0 x0 x1 (canvasstatev16-alpha c)))))
-                   (res/Ok (commit-draw c turn-id b1 new-taint cost)))))))))))
+      (if (or (not (imgsnapv16-ready snap)) (fx<= sw 0) (fx<= sh 0) (fx> sw 4096) (fx> sh 4096)
+              (fx> (fx* sw sh) 4194304) (not (rect-ok? c dx dy dw dh)) (fx< (u8-vec-len (imgsnapv16-px snap)) (fxshl (fx* sw sh) 2)))
+        (res/Ok c)
+        (let* ((cw (canvasstatev16-w c)) (m (canvasstatev16-ctm c)) (ga (canvasstatev16-alpha c)) (px (imgsnapv16-px snap))
+               (bb (rect-bb c dx dy dw dh)) (xv (bb-x bb)) (y0 (iv-lo (bb-y bb))) (y1 (iv-hi (bb-y bb)))
+               (apx (bb-area bb)) (cost (fx+ (c2d-area c) apx))
+               (so (imgsnapv16-origin snap)) (do0 (canvasstatev16-doc-origin c))
+               (new-taint (or (canvasstatev16-tainted c) (imgsnapv16-tainted snap) (imgsnapv16-opaque snap)
+                              (opaque-origin-str? so) (opaque-origin-str? do0) (not (equal so do0)))))
+          (cond
+            ((fx= apx 0)
+             (if (c2d-check-ok? c 0 0) (res/Ok (commit-draw c turn-id (canvasstatev16-rgba c) new-taint 0))
+               (res/Err "ERR_LIMIT: canvas drawImage op budget exceeded")))
+            ((not (c2d-check-ok? c cost 0)) (res/Err "ERR_LIMIT: canvas drawImage pixel budget exceeded"))
+            (t
+             (let* (((b0 !u8-vec) (clone-rgba (canvasstatev16-rgba c)))
+                    (b1 (if (ctm-int-trans? m)
+                          (draw-img-go! b0 cw px sw sh (fx+ dx (fxshr (fx/mat2d-tx m) 16)) (fx+ dy (fxshr (fx/mat2d-ty m) 16))
+                            dw dh y0 y1 (iv-lo xv) (iv-hi xv) ga)
+                          (draw-img-xform! b0 cw (ctm-inv m 32768) (_cu/iabs (ctm-det m)) px sw sh dx dy dw dh y0 y1 xv ga))))
+               (res/Ok (commit-draw c turn-id b1 new-taint cost)))))))))
   ;; --- Checked Readback (getImageData & uncompressed 32-bit BMP data:image/bmp;base64 toDataURL) ---
   ;; Per-row bulk memcpy of the clipped [x0..x1) horizontal intersection for getImageData (replaces 4x byte loop).
   (def- copy-rect-rows! ((src u8-vec) (cw i64) (ch i64) (dst !u8-vec) (sx i64) (sy i64) (sw i64)
@@ -774,13 +808,9 @@
       (if (fx<= rbytes 0) dst (copy-rect-rows! src cw ch dst sx sy sw 0 sh ix0 rbytes))))
   ;; Charge readback op (`ops += 1`, `raster-px += px`) without mutating canvas pixels/gen/cturn.
   (def- charge-readback ((c CanvasStateV16) (px i64)) -> CanvasStateV16
-    (make-canvasstatev16 (canvasstatev16-uid c) (canvasstatev16-gen c) (canvasstatev16-cturn c)
-      (canvasstatev16-w c) (canvasstatev16-h c) (canvasstatev16-rgba c)
-      (canvasstatev16-tainted c) (canvasstatev16-doc-origin c)
-      (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c) (canvasstatev16-alpha c)
-      (canvasstatev16-ctm c) (canvasstatev16-stack c) (fx+ (canvasstatev16-ops c) 1) (fx+ (canvasstatev16-raster-px c) px)
-      (canvasstatev16-path c) (canvasstatev16-segs c) (canvasstatev16-cx c) (canvasstatev16-cy c)
-      (canvasstatev16-sx c) (canvasstatev16-sy c) (canvasstatev16-has-pt c)))
+    (with-px c (canvasstatev16-gen c) (canvasstatev16-cturn c) (canvasstatev16-rgba c) (canvasstatev16-tainted c)
+      (canvasstatev16-fill c) (canvasstatev16-stroke c) (canvasstatev16-lw-q4 c)
+      (fx+ (canvasstatev16-ops c) 1) (fx+ (canvasstatev16-raster-px c) px)))
   ;; Checked & metered getImageData: validates tainted == 0, bounds, and charges ops+1 & sw*sh against turn raster budget!
   (def canvas2d-get-image-data ((c CanvasStateV16) (sx i64) (sy i64) (sw i64) (sh i64)) -> (res/Result (pair CanvasStateV16 u8-vec) str)
     (cond
@@ -789,14 +819,13 @@
            (fx< sw 1) (fx> sw 1024) (fx< sh 1) (fx> sh 1024))
        (res/Err "ERR_RANGE: getImageData bounds out of range"))
       ((fx> (fx* sw sh) 65536) (res/Err "ERR_LIMIT: getImageData exceeds 65536 px"))
-      ((not (c2d-check-ok? 1 c (fx* (canvasstatev16-w c) (canvasstatev16-h c)) (fx+ (canvasstatev16-ops c) 1)
-              (fx+ (canvasstatev16-raster-px c) (fx* sw sh)) (canvasstatev16-segs c) 1))
+      ((not (c2d-check-ok? c (fx* sw sh) 1))
        (res/Err "ERR_LIMIT: canvas readback budget exceeded"))
       (t (res/Ok (cons (charge-readback c (fx* sw sh))
                    (copy-rect-go! (canvasstatev16-rgba c) (canvasstatev16-w c) (canvasstatev16-h c)
                      (u8-vec-make (fxshl (fx* sw sh) 2) 0) sx sy sw sh 0 0))))))
-  (def- b64-ch ((v i64)) -> i64
-    (cond ((fx< v 26) (fx+ 65 v)) ((fx< v 52) (fx+ 71 v)) ((fx< v 62) (fx- v 4)) ((fx= v 62) 43) (t 47)))
+  ;; Base64 alphabet byte for 6-bit value `v`.
+  (def- b64-ch ((v i64)) -> i64 (byte "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" (fxand v 63)))
   (def- b64-enc-go! ((v u8-vec) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n)
       (strbuf-to-str sb)
@@ -831,7 +860,7 @@
         ((canvasstatev16-tainted c) (res/Err "ERR_SECURITY: tainted canvas"))
         ((or (fx< w 1) (fx> w 1024) (fx< h 1) (fx> h 1024) (fx> (fx* w h) 65536))
          (res/Err "ERR_LIMIT: toDataURL exceeds 65536 px"))
-        ((not (c2d-check-ok? 1 c (fx* w h) (fx+ (canvasstatev16-ops c) 1) (fx+ (canvasstatev16-raster-px c) (fx* w h)) (canvasstatev16-segs c) 1))
+        ((not (c2d-check-ok? c (fx* w h) 1))
          (res/Err "ERR_LIMIT: canvas toDataURL budget exceeded"))
         (t
          (let* ((area (fx* w h))

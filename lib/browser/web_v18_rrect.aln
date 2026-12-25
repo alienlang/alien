@@ -34,8 +34,8 @@
            (ady (_cu/iabs dy)))
       (if (or (fx<= ady 0) (fx>= ady bh))
         (make-scrollplanv18 nil 0 0 0 0 (_cu/imax 0 bh))
-        (let ((ch (fx- bh ady)))
-          (if (fx> dy 0) (make-scrollplanv18 t dy 0 ch ch bh) (make-scrollplanv18 t 0 ady ch 0 ady))))))
+        (let ((ch (fx- bh ady)) (dn? (fx> dy 0)))
+          (make-scrollplanv18 t (if dn? ady 0) (if dn? 0 ady) ch (if dn? ch 0) (if dn? bh ady))))))
 
   ;; Exact overflow-free `a * b <= c * d` for non-negative 60-bit fixnums via continued-fraction descent.
   (def- mul-le? ((a i64) (b i64) (c i64) (d i64)) -> bool
@@ -107,13 +107,14 @@
       (if (or (fx<= w 0) (fx<= h 0) (fx<= r 0)) 0 (_cu/imin r (fxshr (_cu/imin w h) 1)))))
 
   ;; Zero-alloc uniform-radius discrete rounded-rect membership test matching `v15-rrect-row-inset` and `fill-rrect!` bit-for-bit.
+  ;; Radii are at most 5 * 10^8 px, so whole-pixel squared distances stay below 2^60 without the Q16 descent.
   (def v18-point-in-rrect-u? ((bx i64) (by i64) (bw i64) (bh i64) (r i64) (x i64) (y i64)) -> bool
     (let ((w (cl1g bw)) (h (cl1g bh)) (lx (fx- x (clxy bx))) (ly (fx- y (clxy by))))
-      (and (fx> w 0) (fx> h 0) (fx>= lx 0) (fx< lx w) (fx>= ly 0) (fx< ly h)
-           (let ((rad (v18-norm-rad-u w h r)))
+      (and (fx>= lx 0) (fx< lx w) (fx>= ly 0) (fx< ly h)
+           (let ((rad (_cu/imin r (fxshr (_cu/imin w h) 1))))
              (or (fx<= rad 1)
-                 (corner-ok? (fxshl (_cu/imin lx (fx- (fx- w 1) lx)) 16)
-                             (fxshl (_cu/imin ly (fx- (fx- h 1) ly)) 16) rad))))))
+                 (let ((dx (fx- rad (_cu/imin lx (fx- (fx- w 1) lx)))) (dy (fx- rad (_cu/imin ly (fx- (fx- h 1) ly)))))
+                   (or (fx<= dx 0) (fx<= dy 0) (fx<= (fx+ (fx* dx dx) (fx* dy dy)) (fx* rad rad)))))))))
 
   ;; Unchecked inner loop for `v18-shift-rows-down!` after entry bounds validation.
   (def- shift-rows-down-go! ((buf !u8-vec) (stride i64) (sy i64) (dy i64) (rem i64)) -> !u8-vec

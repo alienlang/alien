@@ -634,12 +634,13 @@
        "./build/alien --check-only --caps none --lib-dir lib --file lib/browser/webauthn_v18_autofill.aln >/dev/null && "
        "./build/alien --check-only --caps io,fs-ro,try,actors --strict-types --lib-dir lib --file lib/browser/net_ws_sse.aln >/dev/null"))
 
-;; Build the Wave 10 part of Gate 4: security/net, media, AML, HTML5 and shell-logic suites, natively.
+;; Build the Wave 10 part of Gate 4: security/net, media, AML, HTML5 and shell-logic suites natively, canvas natively and in Wasm32.
 (def- w10-checks-cmd ((tmp str)) -> str
   (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c && "
        (run-bin-zero (cat tmp "/tw10c") "--call main") " && "
        "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c_c && "
        (run-bin-zero (cat tmp "/tw10c_c") "--call main") " && "
+       "f=tests/browser/test_browser_w10c_canvas.aln && for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file $f --bin " tmp "/tcv && " (run-bin-zero (cat tmp "/tcv") "--call main") " || exit 1; done && a=$(ALIEN_GC_STATS=1 " tmp "/tcv --call w10c-stroke-allocs 2>&1 | sed -n 's/.*ALLOC_BYTES=\\([0-9]*\\).*/\\1/p') && test \"${a:-262144}\" -lt 262144 && { cat $f; echo '(export-c \"w10c_failures\" w10c-failures () -> i64)'; } > " tmp "/tcv_w.aln && ./build/alien --lib-dir lib -O1 --target wasm32-web --lib --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --file " tmp "/tcv_w.aln --out-obj " tmp "/tcv.wasm && node --stack-size=60 -e 'WebAssembly.instantiate(require(\"fs\").readFileSync(process.argv[1]),{}).then(r=>process.exit(Number(r.instance.exports.w10c_failures())),()=>process.exit(1))' " tmp "/tcv.wasm && "
        "./build/alien --lib-dir lib -O2 --caps none --file tests/browser/test_browser_w10e_net.aln --bin " tmp "/tw10e && " (run-bin-zero (cat tmp "/tw10e") "--call main") " && "
        "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10f_media.aln --bin " tmp "/tw10f && " (run-bin-zero (cat tmp "/tw10f") "--call main") " && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10a_aml.aln --bin "

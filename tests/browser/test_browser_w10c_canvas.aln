@@ -1,0 +1,673 @@
+;;; tests/browser/test_browser_w10c_canvas.aln -- Pixel-exact differential and edge-case suite for the Canvas2D,
+;;; paint effect, rich render, text engine, widget overlay, and V18 span kernels.
+;;; Every span kernel is compared byte-for-byte with a naive per-pixel reference on seeded noise framebuffers, so
+;;; multi-pixel arithmetic, bulk copies, and interval clipping can never drift from the scalar definition.
+;;; Edge cases: degenerate radii, negative extents, off-canvas clips, translucent self-overlap, long strokes, and overflow.
+;;; Compile & run:
+;;;   ./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_w10c_canvas.aln --bin /tmp/tw10c && /tmp/tw10c --call main
+;;; Compact Wasm32: append `(export-c "w10c_failures" w10c-failures () -> i64)` and call it (0 means every check passed).
+
+(import result :as res)
+(import unicode :as uc)
+(import raster_scan :as r)
+(import ttf :as ttf)
+(import browser.limits :as lim)
+(import browser.layout :as lay)
+(import browser.paint :as pt)
+(import browser.paint_fx :as fx)
+(import browser.render_rich :as rr)
+(import browser.text_engine :as te)
+(import browser.web_canvas2d :as c2d)
+(import browser.web_v16_fx :as m)
+(import browser.web_v18_paint :as p18)
+(import browser.web_v18_rrect :as r18)
+(import browser.widgets :as wid)
+
+;; Advance the deterministic multiplicative congruential test generator (never seed with 0).
+(def- nx ((s i64)) -> i64 (fxmod (fx* s 48271) 2147483647))
+;; Draw a value in [0, n) from generator state `s`.
+(def- rn ((s i64) (n i64)) -> i64 (fxmod (fxshr s 4) n))
+
+;; Unwrap an Ok result or abort with its error text.
+(def- (ok-v a) ((x (res/Result a str))) -> a (match x ((res/Ok v) v) ((res/Err e) (error e))))
+;; True when `x` is an Err.
+(def- (bad? a) ((x (res/Result a str))) -> bool (match x ((res/Ok _) nil) ((res/Err _) t)))
+
+;; Fill bytes [i, n) with noise; alpha bytes follow `mode`: 0 opaque, 1 fully clear pixels, 2 mixed.
+(def- noise-go ((v !u8-vec) (i i64) (n i64) (s i64) (mode i64)) -> !u8-vec
+  (if (fx>= i n) v
+    (let* ((b (fxand (fxshr s 11) 255)) (k (rn s 4))
+           (a (cond ((fx= mode 0) 255) ((fx= mode 1) 0) ((fx= k 0) 0) ((fx= k 1) 255) (t b))))
+      (noise-go (u8-vec-set v i (cond ((fx= (fxand i 3) 3) a) ((fx= mode 1) 0) (t b))) (fx+ i 1) n (nx s) mode))))
+;; Allocate a `w` x `h` RGBA noise buffer.
+(def- noise ((w i64) (h i64) (s i64) (mode i64)) -> !u8-vec
+  (let ((n (fxshl (fx* w h) 2))) (noise-go (u8-vec-make n 0) 0 n s mode)))
+;; True when both byte vectors have equal length and contents.
+(def- same? ((a u8-vec) (b u8-vec)) -> bool
+  (and (fx= (u8-vec-len a) (u8-vec-len b)) (u8-vec-eq-range a 0 b 0 (u8-vec-len a))))
+;; Random color that is opaque in roughly one draw out of three.
+(def- rcol ((s i64)) -> i64 (let ((c (fxxor (fxand (fxshl s 1) 4294967295) (fxshr s 15)))) (if (fx= (rn (nx s) 3) 0) (fxor c 255) c)))
+
+;; ---------------------------------------------------------------------------
+;; Naive per-pixel references for browser.paint_fx
+;; ---------------------------------------------------------------------------
+
+;; One channel of the framebuffer blend `(src * a + dst * (255 - a) + rnd) >> 8`.
+(def- ch8 ((s i64) (d i64) (a i64) (rnd i64)) -> i64 (fxshr (fx+ (fx+ (fx* s a) (fx* d (fx- 255 a))) rnd) 8))
+;; Blend `rgb` at alpha `a` onto the opaque-framebuffer pixel at byte offset `o` (0 keeps, 255 replaces).
+(def- px! ((b !u8-vec) (o i64) (rgb i64) (a i64) (rnd i64)) -> !u8-vec
+  (if (fx<= a 0) b
+    (let* ((sr (fxand (fxshr rgb 24) 255)) (sg (fxand (fxshr rgb 16) 255)) (sb (fxand (fxshr rgb 8) 255))
+           (rr (if (fx>= a 255) sr (ch8 sr (u8-vec-ref b o) a rnd)))
+           (gg (if (fx>= a 255) sg (ch8 sg (u8-vec-ref b (fx+ o 1)) a rnd)))
+           (bb (if (fx>= a 255) sb (ch8 sb (u8-vec-ref b (fx+ o 2)) a rnd))))
+      (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o rr) (fx+ o 1) gg) (fx+ o 2) bb) (fx+ o 3) 255))))
+;; Largest `x` with `x * x <= n` by linear search.
+(def- sqrt-lin ((n i64) (x i64)) -> i64 (if (fx> (fx* (fx+ x 1) (fx+ x 1)) n) x (sqrt-lin n (fx+ x 1))))
+;; Reference corner inset: `rad - floor sqrt`, except the innermost row of radii 4, 6 and 8, which is flush.
+(def- ref-inset ((rad i64) (row i64)) -> i64
+  (cond ((or (fx< row 0) (fx>= row rad)) 0)
+        ((and (fx= row (fx- rad 1)) (or (fx= rad 4) (fx= rad 6) (fx= rad 8))) 0)
+        (t (let ((dy (fx- rad row))) (fx- rad (sqrt-lin (fx- (fx* rad rad) (fx* dy dy)) 0))))))
+;; Shape membership: radius `rad` >= 0 is a filled rounded rect, `rad` < 0 is a stroke of width `-rad`.
+(def- in-shape? ((x i64) (y i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)) -> bool
+  (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1)
+       (if (fx< rad 0)
+         (or (fx< x (fx- x0 rad)) (fx>= x (fx+ x1 rad)) (fx< y (fx- y0 rad)) (fx>= y (fx+ y1 rad)))
+         (let* ((a (fx- y y0)) (b (fx- (fx- y1 1) y)) (ins (ref-inset rad (if (fx< a b) a b))))
+           (and (fx>= x (fx+ x0 ins)) (fx< x (fx- x1 ins)))))))
+;; Reference clipped shape fill over a `w` x `h` framebuffer, visiting every pixel index [i, n).
+(def- ref-shape! ((b !u8-vec) (i i64) (n i64) (w i64) (cl r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                  (rad i64) (rgba i64) (a i64) (rnd i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let ((x (fxmod i w)) (y (fx/ i w)))
+      (ref-shape!
+        (if (and (fx>= x (r/cliprect-x0 cl)) (fx< x (r/cliprect-x1 cl)) (fx>= y (r/cliprect-y0 cl)) (fx< y (r/cliprect-y1 cl))
+                 (in-shape? x y x0 y0 x1 y1 rad))
+          (px! b (fxshl i 2) rgba a rnd) b)
+        (fx+ i 1) n w cl x0 y0 x1 y1 rad rgba a rnd))))
+;; Reference blurred shadow: concentric rounded rects from the widest pass inward.
+(def- ref-shadow! ((b !u8-vec) (n i64) (w i64) (cl r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+                   (blur i64) (rgba i64) (pass i64) (np i64)) -> !u8-vec
+  (if (fx>= pass np) b
+    (let* ((e (if (fx= np 1) blur (fx/ (fx* blur (fx- (fx- np 1) pass)) (fx- np 1)))) (aa (fxand rgba 255))
+           (pw (fx+ (fx- x1 x0) (fxshl e 1))) (ph (fx+ (fx- y1 y0) (fxshl e 1))) (cap (fxshr (if (fx< pw ph) pw ph) 1))
+           (rd (if (fx> (fx+ rad e) cap) cap (fx+ rad e))) (a0 (fx/ aa (fx+ np 1)))
+           (a (cond ((fx= np 1) aa) ((fx< a0 1) 1) (t a0))))
+      (ref-shadow! (ref-shape! b 0 n w cl (fx- x0 e) (fx- y0 e) (fx+ x1 e) (fx+ y1 e) rd rgba a 0)
+        n w cl x0 y0 x1 y1 rad blur rgba (fx+ pass 1) np))))
+;; Interpolated gradient color at step `k` of `den`.
+(def- ref-lerp ((c0 i64) (c1 i64) (k i64) (den i64) (sh i64) (acc i64)) -> i64
+  (if (fx< sh 0) acc
+    (let* ((a (fxand (fxshr c0 sh) 255)) (b (fxand (fxshr c1 sh) 255)))
+      (ref-lerp c0 c1 k den (fx- sh 8) (fxor acc (fxshl (fx+ a (fx/ (fx* (fx- b a) k) den)) sh))))))
+;; Reference 2-stop gradient over every pixel index [i, n).
+(def- ref-grad! ((b !u8-vec) (i i64) (n i64) (w i64) (cl r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
+                 (c0 i64) (c1 i64) (vert bool) (rnd i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((x (fxmod i w)) (y (fx/ i w)) (d0 (fx- (if vert (fx- y1 y0) (fx- x1 x0)) 1))
+           (hit (and (fx>= x (r/cliprect-x0 cl)) (fx< x (r/cliprect-x1 cl)) (fx>= y (r/cliprect-y0 cl)) (fx< y (r/cliprect-y1 cl))
+                     (in-shape? x y x0 y0 x1 y1 0)))
+           (c (if hit (ref-lerp c0 c1 (if vert (fx- y y0) (fx- x x0)) (if (fx< d0 1) 1 d0) 24 0) 0)))
+      (ref-grad! (if hit (px! b (fxshl i 2) c (fxand c 255) rnd) b) (fx+ i 1) n w cl x0 y0 x1 y1 c0 c1 vert rnd))))
+;; Samples of a 2 x 2 quarter-pixel grid inside radius `rd` for corner distance (dx, dy).
+(def- cov4 ((dx i64) (dy i64) (rd i64) (k i64) (acc i64)) -> i64
+  (if (fx> k 3) (fxshr (fx* acc 255) 2)
+    (let ((sx (fx+ (fxshl dx 2) (if (fx= (fxand k 1) 0) 1 3))) (sy (fx+ (fxshl dy 2) (if (fx< k 2) 1 3))))
+      (cov4 dx dy rd (fx+ k 1) (if (fx<= (fx+ (fx* sx sx) (fx* sy sy)) (fx* (fx* rd rd) 16)) (fx+ acc 1) acc)))))
+;; Coverage `cov` scaled by color alpha `aa`.
+(def- ce ((cov i64) (aa i64)) -> i64 (if (fx= aa 255) cov (fxshr (fx+ (fx* cov aa) 128) 8)))
+;; Reference anti-aliased rounded rect with an optional 1 px stroke (cap rows only; body rows use plain alpha).
+(def- ref-aa! ((b !u8-vec) (i i64) (n i64) (w i64) (cl r/ClipRect) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64)
+               (fc i64) (sc i64)) -> !u8-vec
+  (if (fx>= i n)
+    b
+    (let* ((x (fxmod i w))
+           (y (fx/ i w))
+           (fa (fxand fc 255))
+           (sa (fxand sc 255))
+           (o (fxshl i 2))
+           (dx (cond ((fx< x (fx+ x0 rad)) (fx- (fx- (fx+ x0 rad) x) 1)) ((fx>= x (fx- x1 rad)) (fx- x (fx- x1 rad))) (t 0)))
+           (cap? (or (fx< y (fx+ y0 rad)) (fx>= y (fx- y1 rad))))
+           (dy (cond ((fx< y (fx+ y0 rad)) (fx- (fx- (fx+ y0 rad) y) 1)) ((fx>= y (fx- y1 rad)) (fx- y (fx- y1 rad))) (t 0)))
+           (arc? (and (fx> dx 0) (fx> dy 0)))
+           (co (if arc? (cov4 dx dy rad 0 0) 255))
+           (edge? (or (fx= x x0) (fx= x (fx- x1 1)) (fx= y y0) (fx= y (fx- y1 1))))
+           (ci (cond (arc? (if (fx> rad 1) (cov4 dx dy (fx- rad 1) 0 0) 0)) (edge? 0) (t 255))))
+      (ref-aa!
+        (if (and (fx>= x (r/cliprect-x0 cl)) (fx< x (r/cliprect-x1 cl)) (fx>= y (r/cliprect-y0 cl)) (fx< y (r/cliprect-y1 cl))
+                 (in-shape? x y x0 y0 x1 y1 0))
+          (px! (px! b o fc (if cap? (ce co fa) fa) 128)
+            o
+            sc
+            (cond
+              ((fx= sa 0) 0)
+              (cap? (ce (fx- co ci) sa))
+              (edge? sa)
+              (t 0))
+            128)
+          b)
+        (fx+ i 1)
+        n
+        w
+        cl
+        x0
+        y0
+        x1
+        y1
+        rad
+        fc
+        sc))))
+
+;; Compare one seeded paint_fx operation with its naive reference on a 48 x 40 noise framebuffer.
+(def- fx-case? ((s i64)) -> bool
+  (let* ((w 48) (h 40) (n (fx* w h)) (s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (s4 (nx s3)) (s5 (nx s4)) (s6 (nx s5)) (s7 (nx s6)) (s8 (nx s7))
+         (cl (r/clip-rect (fx- (rn s1 30) 9) (fx- (rn s2 24) 9) (fx- 60 (rn s3 30)) (fx- 50 (rn s4 24))))
+         (x0 (fx- (rn s5 50) 9)) (y0 (fx- (rn s6 40) 9)) (rw (fx- (rn s7 56) 2)) (rh (fx- (rn s8 48) 2))
+         (x1 (fx+ x0 rw)) (y1 (fx+ y0 rh)) (c (rcol s2)) (c2 (rcol s4)) (aa (fxand c 255)) (op (rn s3 9)) (half (fxshr (if (fx< rw rh) rw rh) 1))
+         (r0 (fx- (rn s6 22) 2)) (rad (cond ((fx< r0 0) 0) ((fx> r0 half) (if (fx< half 0) 0 half)) (t r0))) (bw (rn s5 5)) (bl (rn s8 26))
+         ((b !u8-vec) (noise w h s4 0)) ((e !u8-vec) (noise w h s4 0)))
+    (cond
+      ((fx= op 0) (same? (fx/fill-rect-buf! b w h cl x0 y0 x1 y1 c) (ref-shape! e 0 n w cl x0 y0 x1 y1 0 c aa 0)))
+      ((fx= op 1) (same? (fx/stroke-rect-buf! b w h cl "" x0 y0 x1 y1 bw c)
+                         (ref-shape! e 0 n w cl x0 y0 x1 y1 (if (fx< bw 1) -1 (fx- 0 bw)) c aa 0)))
+      ((fx= op 2) (same? (fx/fill-rrect-buf! b w h cl (vec) x0 y0 x1 y1 r0 c) (ref-shape! e 0 n w cl x0 y0 x1 y1 rad c aa 0)))
+      ((fx= op 3)
+       (let ((oc (fxor c 255)) (rd (if (fx> rad 15) 15 rad)))
+         (same? (fx/fill-rrect-buf! b w h cl (if (fx> rw 0) (fx/build-rrect-spans rw rd oc) (vec)) x0 y0 x1 y1 rd oc)
+                (ref-shape! e 0 n w cl x0 y0 x1 y1 rd oc 255 0))))
+      ((fx= op 4) (same? (fx/paint-alpha-rect! b w h cl x0 y0 x1 y1 c 255) (ref-shape! e 0 n w cl x0 y0 x1 y1 0 c aa 128)))
+      ((fx= op 5) (same? (fx/paint-linear-gradient! b w h cl x0 y0 x1 y1 c c2 t) (ref-grad! e 0 n w cl x0 y0 x1 y1 c c2 t 128)))
+      ((fx= op 6) (same? (fx/paint-linear-gradient! b w h cl x0 y0 x1 y1 c c2 nil) (ref-grad! e 0 n w cl x0 y0 x1 y1 c c2 nil 128)))
+      ((fx= op 7)
+       (let ((sc (if (fx= (rn s7 3) 0) 0 c2)))
+         (same? (fx/paint-rounded-rect-aa! b w h cl x0 y0 x1 y1 r0 c sc)
+                (if (fx> rad 0) (ref-aa! e 0 n w cl x0 y0 x1 y1 rad c sc)
+                  (ref-shape! (ref-shape! e 0 n w cl x0 y0 x1 y1 0 c aa 128) 0 n w cl x0 y0 x1 y1 -1 sc (fxand sc 255) 0)))))
+      (t (same? (fx/paint-box-shadow! b w h cl x0 y0 x1 y1 r0 0 0 bl 0 c)
+                (if (or (fx<= rw 0) (fx<= rh 0) (fx= aa 0)) e
+                  (ref-shadow! e n w cl x0 y0 x1 y1 (if (fx< r0 0) 0 r0) bl c 0 (cond ((fx= bl 0) 1) ((fx<= bl 4) 3) ((fx<= bl 12) 4) (t 5)))))))))
+
+;; Run `k` seeded trials of `f`, stopping at the first mismatch.
+(def- trials? ((f (fn (i64) bool)) (s i64) (k i64)) -> bool
+  (cond
+    ((fx<= k 0) t)
+    ((funcall f s) (trials? f (fx+ (nx s) 77) (fx- k 1)))
+    (t nil)))
+
+;; ---------------------------------------------------------------------------
+;; Naive per-pixel references for browser.web_canvas2d
+;; ---------------------------------------------------------------------------
+
+;; Exact rounded `x / 255` for `x` in [0, 65025].
+(def- d255 ((x i64)) -> i64 (fx/ (fx+ x 127) 255))
+;; Straight-alpha source-over of color `c` (0xRRGGBB??) at alpha `sa` onto the transparent-canvas pixel at `o`.
+(def- cpx! ((b !u8-vec) (o i64) (c i64) (sa i64)) -> !u8-vec
+  (let* ((da (u8-vec-ref b (fx+ o 3))) (sr (fxand (fxshr c 24) 255)) (sg (fxand (fxshr c 16) 255)) (sb (fxand (fxshr c 8) 255)))
+    (if (fx= sa 0) b
+      (let* ((na (fx+ sa (d255 (fx* da (fx- 255 sa))))) (w0 (if (fx= da 0) 255 (fx/ (fx* sa 255) na))) (w1 (if (fx> w0 255) 255 w0)) (iw (fx- 255 w1))
+             (rr (d255 (fx+ (fx* sr w1) (fx* (u8-vec-ref b o) iw)))) (gg (d255 (fx+ (fx* sg w1) (fx* (u8-vec-ref b (fx+ o 1)) iw))))
+             (bb (d255 (fx+ (fx* sb w1) (fx* (u8-vec-ref b (fx+ o 2)) iw)))))
+        (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b o rr) (fx+ o 1) gg) (fx+ o 2) bb) (fx+ o 3) na)))))
+;; Build a canvas over noise pixels with fill and stroke color `c`, line width `lw`, and CTM `ctm`.
+(def- mkc ((w i64) (h i64) (s i64) (mode i64) (c i64) (lw i64) (ctm m/Mat2D)) -> c2d/CanvasStateV16
+  (c2d/make-canvasstatev16 1 1 1 w h (noise w h s mode) nil "https://a.test" c c lw 255 ctm nil 0 0 nil 0 0 0 0 0 nil))
+;; Reference transformed rectangle or gradient fill: one exact inverse mapping per device pixel.
+(def- ref-rect! ((b !u8-vec) (i i64) (n i64) (w i64) (ctm m/Mat2D) (rx i64) (ry i64) (rw i64) (rh i64) (c i64) (clear? bool)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((p (m/v16-mat-inv-exact ctm (fx+ (fxshl (fxmod i w) 16) 32768) (fx+ (fxshl (fx/ i w) 16) 32768)))
+           (lx (fx- (car p) rx)) (ly (fx- (cdr p) ry)))
+      (ref-rect!
+        (cond ((not (and (fx>= lx 0) (fx< lx rw) (fx>= ly 0) (fx< ly rh))) b)
+              (clear? (u8-vec-set-u32 b (fxshl i 2) 0))
+              (t (cpx! b (fxshl i 2) c (fxand c 255))))
+        (fx+ i 1) n w ctm rx ry rw rh c clear?))))
+;; Random non-degenerate CTM: identity, scale, rotation, or general affine.
+(def- rmat ((s i64)) -> m/Mat2D
+  (let* ((s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (s4 (nx s3)) (k (rn s4 4)) (tx (fx* 65 (fx- (rn s1 24000) 4000))) (ty (fx* 65 (fx- (rn s2 24000) 4000))))
+    (cond ((fx= k 0) (m/v16-mat-id))
+          ((fx= k 1) (m/make-mat2d (fx+ 24000 (rn s1 90000)) 0 0 (fx- -24000 (rn s2 90000)) tx (fx+ ty 1048576)))
+          ((fx= k 2) (m/v16-mat-rotate-deg (fx* 1000 (fx- (rn s3 120) 60))))
+          (t (m/make-mat2d (fx+ 40000 (rn s1 40000)) (fx- (rn s2 30000) 15000) (fx- (rn s3 30000) 15000) (fx- -40000 (rn s4 40000)) tx (fx+ ty 1300000))))))
+;; Compare a seeded transformed fillRect or clearRect with the per-pixel inverse-map reference.
+(def- crect-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (s4 (nx s3)) (w (fx+ 1 (rn s1 40))) (h (fx+ 1 (rn s2 36))) (ctm (rmat s3)) (c (rcol s4)) (md (rn s4 3))
+         (x (fx- (rn s2 30) 6)) (y (fx- (rn s3 30) 6)) (rw (fx+ 1 (rn s4 40))) (rh (fx+ 1 (rn s1 40))) (c0 (mkc w h s md c 16 ctm)) (cl? (fx= (rn s1 4) 0)))
+    (same? (c2d/canvasstatev16-rgba (ok-v (if cl? (c2d/canvas2d-clear-rect c0 x y rw rh 1) (c2d/canvas2d-fill-rect c0 x y rw rh 1))))
+           (ref-rect! (noise w h s md) 0 (fx* w h) w ctm x y rw rh c cl?))))
+;; Append `k` seeded lineTo or moveTo commands, mirroring each segment into `segs` as `(x0 y0 x1 y1)`.
+(def- rpath ((c c2d/CanvasStateV16) (k i64) (s i64) (cx i64) (cy i64) (segs (list (vec i64)))) -> (pair c2d/CanvasStateV16 (list (vec i64)))
+  (if (fx<= k 0)
+    (cons c segs)
+    (let* ((s1 (nx s))
+           (s2 (nx s1))
+           (x (fx- (rn s1 60) 10))
+           (y (fx- (rn s2 60) 10))
+           (mv? (or (null segs) (fx= (rn s2 6) 0))))
+      (cond
+        ((and mv? (not (fx= (rn s2 5) 1)))
+         (rpath (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to c x y) y x)) (fx- k 1) s2 y x (cons (vec x y y x) segs)))
+        ((null segs) (rpath c k s2 cx cy segs))
+        (t
+         (rpath (ok-v (c2d/canvas2d-line-to c x y)) (fx- k 1) s2 x y (cons (vec cx cy x y) segs)))))))
+;; True when device pixel (x, y) lies within `rd` of any unit step of any segment.
+(def- stroked? ((segs (list (vec i64))) (x i64) (y i64) (rd i64) (k i64)) -> bool
+  (if (null segs) nil
+    (let* ((g (car segs)) (dx (fx- (at g 2) (at g 0))) (dy (fx- (at g 3) (at g 1))) (ax (if (fx< dx 0) (fx- 0 dx) dx)) (ay (if (fx< dy 0) (fx- 0 dy) dy))
+           (n (if (fx> ax ay) ax ay)) (n1 (if (fx< n 1) 1 n)))
+      (if (fx> k n) (stroked? (cdr segs) x y rd 0)
+        (let ((ex (fx- x (fx+ (at g 0) (fx/ (fx* dx k) n1)))) (ey (fx- y (fx+ (at g 1) (fx/ (fx* dy k) n1)))))
+          (if (fx<= (fx+ (fx* ex ex) (fx* ey ey)) (fx* rd rd)) t (stroked? segs x y rd (fx+ k 1))))))))
+;; Reference stroke: every covered pixel composites exactly once, even where segments overlap.
+(def- ref-stroke! ((b !u8-vec) (i i64) (n i64) (w i64) (segs (list (vec i64))) (rd i64) (c i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (ref-stroke! (if (stroked? segs (fxmod i w) (fx/ i w) rd 0) (cpx! b (fxshl i 2) c (fxand c 255)) b) (fx+ i 1) n w segs rd c)))
+;; Compare a seeded path stroke with the single-composite union reference.
+(def- cstroke-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (w (fx+ 4 (rn s1 30))) (h (fx+ 4 (rn s2 30))) (lw (fx+ 8 (rn s3 240))) (c (rcol s2)) (md (rn s3 3))
+         (p (rpath (mkc w h s md c lw (m/v16-mat-id)) (fx+ 1 (rn s1 5)) s3 0 0 nil)))
+    (same? (c2d/canvasstatev16-rgba (ok-v (c2d/canvas2d-stroke-path (car p) 1)))
+           (ref-stroke! (noise w h s md) 0 (fx* w h) w (cdr p) (fxshr lw 5) c))))
+;; Winding contribution of directed edge (xa ya)-(xb yb) for pixel (x, y).
+(def- edge-w ((xa i64) (ya i64) (xb i64) (yb i64) (x i64) (y i64)) -> i64
+  (let ((cr (fx- (fx* (fx- xb xa) (fx- y ya)) (fx* (fx- x xa) (fx- yb ya)))))
+    (cond ((and (fx<= ya y) (fx> yb y) (fx> cr 0)) 1) ((and (fx> ya y) (fx<= yb y) (fx< cr 0)) -1) (t 0))))
+;; Winding number of the closed polygon `ps` (flat x y list) at (x, y); (fx0, fy0) closes the last edge.
+(def- wind ((ps (list i64)) (fx0 i64) (fy0 i64) (x i64) (y i64) (acc i64)) -> i64
+  (if (null (cdr (cdr ps))) (fx+ acc (edge-w (car ps) (car (cdr ps)) fx0 fy0 x y))
+    (wind (cdr (cdr ps)) fx0 fy0 x y (fx+ acc (edge-w (car ps) (car (cdr ps)) (nth 2 ps) (nth 3 ps) x y)))))
+;; Reference non-zero polygon fill over every pixel index [i, n).
+(def- ref-poly! ((b !u8-vec) (i i64) (n i64) (w i64) (ps (list i64)) (c i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (ref-poly! (if (fx= (wind ps (car ps) (car (cdr ps)) (fxmod i w) (fx/ i w) 0) 0) b (cpx! b (fxshl i 2) c (fxand c 255))) (fx+ i 1) n w ps c)))
+;; Random flat vertex list of `k` points.
+(def- rpts ((k i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx<= k 0) acc (rpts (fx- k 1) (nx (nx s)) (cons (fx- (rn s 60) 10) (cons (fx- (rn (nx s) 60) 10) acc)))))
+;; Trace the vertex list as one open subpath.
+(def- trace ((c c2d/CanvasStateV16) (ps (list i64))) -> c2d/CanvasStateV16
+  (if (null ps) c (trace (ok-v (c2d/canvas2d-line-to c (car ps) (car (cdr ps)))) (cdr (cdr ps)))))
+;; Compare a seeded self-intersecting polygon fill (3..32 vertices, both fill strategies) with the winding reference.
+(def- cpoly-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (w (fx+ 1 (rn s1 40))) (h (fx+ 1 (rn s2 40))) (c (rcol s2)) (md (rn s1 3)) (ps (rpts (fx+ 3 (rn s2 30)) s2 nil)))
+    (same? (c2d/canvasstatev16-rgba (ok-v (c2d/canvas2d-fill-path (trace (mkc w h s md c 16 (m/v16-mat-id)) ps) 1)))
+           (ref-poly! (noise w h s md) 0 (fx* w h) w ps c))))
+
+;; Reference scaled image draw: exact pixel-center sampling and one composite per destination pixel.
+(def- ref-img! ((b !u8-vec) (i i64) (n i64) (w i64) (src u8-vec) (sw i64) (sh i64) (dx i64) (dy i64) (dw i64) (dh i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((x (fx- (fxmod i w) dx)) (y (fx- (fx/ i w) dy)) (in? (and (fx>= x 0) (fx< x dw) (fx>= y 0) (fx< y dh)))
+           (o (if in? (fxshl (fx+ (fx* (fx/ (fx* (fx+ (fxshl y 1) 1) sh) (fxshl dh 1)) sw) (fx/ (fx* (fx+ (fxshl x 1) 1) sw) (fxshl dw 1))) 2) 0))
+           (c (fxor (fxshl (u8-vec-ref src o) 24) (fxor (fxshl (u8-vec-ref src (fx+ o 1)) 16) (fxshl (u8-vec-ref src (fx+ o 2)) 8)))))
+      (ref-img! (if in? (cpx! b (fxshl i 2) c (u8-vec-ref src (fx+ o 3))) b) (fx+ i 1) n w src sw sh dx dy dw dh))))
+;; Compare a seeded scaled drawImage with the center-sampling reference.
+(def- cimg-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (w (fx+ 1 (rn s1 40))) (h (fx+ 1 (rn s2 36))) (md (rn s1 3)) (src (noise 13 9 s2 2))
+         (x (fx- (rn s2 30) 9)) (y (fx- (rn s3 30) 9)) (dw (fx+ 1 (rn s1 50))) (dh (fx+ 1 (rn s3 50))))
+    (same? (c2d/canvasstatev16-rgba (ok-v (c2d/canvas2d-draw-image (mkc w h s md 255 16 (m/v16-mat-id))
+                                            (c2d/make-imgsnapv16 src 13 9 "https://a.test" nil nil t) x y dw dh 1)))
+           (ref-img! (noise w h s md) 0 (fx* w h) w src 13 9 x y dw dh))))
+;; Reference bitmap blit over an opaque framebuffer: floor sampling with source-over alpha.
+(def- ref-blit! ((b !u8-vec) (i i64) (n i64) (w i64) (src u8-vec) (x0 i64) (y0 i64) (dw i64) (dh i64)) -> !u8-vec
+  (if (fx>= i n) b
+    (let* ((x (fx- (fxmod i w) x0)) (y (fx- (fx/ i w) y0)) (in? (and (fx>= x 0) (fx< x dw) (fx>= y 0) (fx< y dh)))
+           (o (if in? (fxshl (fx+ (fx* (fx/ (fx* y 9) dh) 13) (fx/ (fx* x 13) dw)) 2) 0))
+           (c (fxor (fxshl (u8-vec-ref src o) 24) (fxor (fxshl (u8-vec-ref src (fx+ o 1)) 16) (fxshl (u8-vec-ref src (fx+ o 2)) 8)))))
+      (ref-blit! (if in? (px! b (fxshl i 2) c (u8-vec-ref src (fx+ o 3)) 128) b) (fx+ i 1) n w src x0 y0 dw dh))))
+;; Compare a seeded blit-bitmap-raw! (including translucent source pixels) with the floor-sampling reference.
+(def- blit-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (s3 (nx s2)) (w 40) (h 32) (src (noise 13 9 s2 2)) (x (fx- (rn s2 30) 9)) (y (fx- (rn s3 30) 9)) (dw (fx+ 1 (rn s1 60))) (dh (fx+ 1 (rn s3 50))))
+    (same? (fx/blit-bitmap-raw! (noise w h s 0) w h (r/clip-full w h) (lay/make-rectq4 (fx* x 16) (fx* y 16) (fx* dw 16) (fx* dh 16)) src 13 9)
+           (ref-blit! (noise w h s 0) 0 (fx* w h) w src x y dw dh))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic edge cases
+;; ---------------------------------------------------------------------------
+
+;; Alpha byte of pixel (x, y) in a `w`-wide RGBA buffer.
+(def- alpha-at ((b u8-vec) (w i64) (x i64) (y i64)) -> i64 (u8-vec-ref b (fx+ (fxshl (fx+ (fx* y w) x) 2) 3)))
+;; Red byte of pixel (x, y) in a `w`-wide RGBA buffer.
+(def- red-at ((b u8-vec) (w i64) (x i64) (y i64)) -> i64 (u8-vec-ref b (fxshl (fx+ (fx* y w) x) 2)))
+;; Count pixels with non-zero alpha.
+(def- painted ((b u8-vec) (i i64) (acc i64)) -> i64
+  (if (fx>= i (u8-vec-len b)) acc (painted b (fx+ i 4) (if (fx> (u8-vec-ref b (fx+ i 3)) 0) (fx+ acc 1) acc))))
+;; Pixels of a stroke, fill, or image result.
+(def- px-of ((x (res/Result c2d/CanvasStateV16 str))) -> u8-vec (c2d/canvasstatev16-rgba (ok-v x)))
+;; Pixels of a rich Canvas2D command list rendered at `w` x `h`.
+(def- rich ((w i64) (h i64) (cmds (list rr/Canvas2DCmd))) -> u8-vec
+  (pt/bitmapasset-rgba (ok-v (rr/canvas2d-render-to-bitmap cmds w h 1 "t" 1 (lim/browser-default-limits)))))
+
+;; Canvas 2D edge cases: long strokes, single-composite overlap, negative extents, and rejected extents.
+(def- canvas-edges () -> (list (pair str bool))
+  (let* ((id (m/v16-mat-id)) (red 4278190335) (half 4278190208) (z (mkc 64 16 7 1 red 16 id)) (za (mkc 64 16 7 1 half 96 id))
+         (long1 (px-of (c2d/canvas2d-stroke-path (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to z -3000 5) 3000 5)) 1)))
+         (vlong (px-of (c2d/canvas2d-stroke-path (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to z 9 9000) 9 -9000)) 1)))
+         (miss (px-of (c2d/canvas2d-stroke-path (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to z 2000 5) 9000 5)) 1)))
+         (zig (px-of (c2d/canvas2d-stroke-path (ok-v (c2d/canvas2d-line-to (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to za 5 8) 50 8)) 5 8)) 1)))
+         (img (c2d/make-imgsnapv16 (noise 5 4 3 2) 5 4 "https://a.test" nil nil t)))
+    (list
+      (cons "long-horizontal-stroke-has-no-gaps" (fx= (painted long1 0 0) 64))
+      (cons "long-vertical-stroke-has-no-gaps" (fx= (painted vlong 0 0) 16))
+      (cons "off-canvas-stroke-paints-nothing" (fx= (painted miss 0 0) 0))
+      (cons "translucent-retraced-stroke-composites-once" (and (fx= (alpha-at zig 64 5 8) 128) (fx= (alpha-at zig 64 30 8) 128) (fx= (alpha-at zig 64 30 12) 0)))
+      (cons "negative-extent-fillrect-normalizes" (same? (px-of (c2d/canvas2d-fill-rect z 20 12 -9 -5 1)) (px-of (c2d/canvas2d-fill-rect z 11 7 9 5 1))))
+      (cons "negative-extent-clearrect-normalizes"
+        (let ((n (mkc 20 16 9 0 red 16 id))) (same? (px-of (c2d/canvas2d-clear-rect n 15 3 -8 6 1)) (px-of (c2d/canvas2d-clear-rect n 7 3 8 6 1)))))
+      (cons "negative-extent-strokerect-normalizes" (same? (px-of (c2d/canvas2d-stroke-rect z 30 14 -20 -11 1)) (px-of (c2d/canvas2d-stroke-rect z 10 3 20 11 1))))
+      (cons "negative-extent-drawimage-is-not-mirrored" (same? (px-of (c2d/canvas2d-draw-image z img 30 13 -10 -8 1)) (px-of (c2d/canvas2d-draw-image z img 20 5 10 8 1))))
+      (cons "extents-past-4096-stay-rejected" (and (fx= (painted (px-of (c2d/canvas2d-fill-rect z 5000 3 -4999 5 1)) 0 0) 0)
+                                                   (fx= (painted (px-of (c2d/canvas2d-fill-rect z 0 0 -1152921504606846976 5 1)) 0 0) 0)))
+      (cons "zero-extent-rects-are-no-ops" (and (fx= (painted (px-of (c2d/canvas2d-fill-rect z 3 3 0 9 1)) 0 0) 0) (fx= (painted (px-of (c2d/canvas2d-stroke-rect z 3 3 9 0 1)) 0 0) 0)))
+      (cons "source-canvas-pixels-stay-immutable" (fx= (painted (c2d/canvasstatev16-rgba z) 0 0) 0))
+      (cons "stroke-budget-still-fails-closed" (bad? (c2d/canvas2d-stroke-path (ok-v (c2d/canvas2d-line-to (c2d/canvas2d-move-to (c2d/canvas2d-set-line-width z 1024) 0 0) 0 3000)) 1))))))
+
+;; Rounded-rect, shadow, and span edge cases for paint_fx and the V18 span writers.
+(def- paint-edges () -> (list (pair str bool))
+  (let* ((cl (r/clip-full 24 24)) (sh0 (fx/paint-box-shadow! (u8-vec-make 2304 255) 24 24 cl 4 4 20 20 0 0 0 0 0 255))
+         (huge (fx/fill-rrect-buf! (u8-vec-make 2304 9) 24 24 cl (vec) -1000000 -1000000 1000000 1000000 999999999 4278190208)))
+    (list
+      (cons "unblurred-shadow-keeps-full-alpha" (and (fx= (red-at sh0 24 10 10) 0) (fx= (red-at sh0 24 3 10) 255)))
+      (cons "huge-radius-rrect-fills-visible-rows" (fx= (red-at huge 24 12 12) (ch8 255 9 128 0)))
+      (cons "negative-radius-is-square" (same? (fx/fill-rrect-buf! (noise 24 24 3 0) 24 24 cl (vec) 3 3 20 18 -5 4278190335)
+                                               (fx/fill-rect-buf! (noise 24 24 3 0) 24 24 cl 3 3 20 18 4278190335)))
+      (cons "inverted-rect-is-no-op" (same? (fx/fill-rrect-buf! (noise 24 24 3 0) 24 24 cl (vec) 20 18 3 3 4 4278190335) (noise 24 24 3 0)))
+      (cons "extreme-coordinates-never-wrap"
+        (same? (fx/paint-alpha-rect! (fx/fill-rect-buf! (noise 24 24 3 0) 24 24 cl 5 5 -1152921504606846976 20 4278190335) 24 24 cl 5 5 -1152921504606846976 20 4278190208 255)
+          (noise 24 24 3 0)))
+      (cons "inverted-extreme-rrects-paint-nothing"
+        (and (blank-rr? 5 5 -1152921504606846976 20 4 4278190208) (blank-rr? 1152921504606846971 5 -1152921504606846961 20 4 4278190335)
+             (blank-rr? 5 5 20 -1152921504606846976 4 4278190335) (blank-rr? 5 1152921504606846971 20 -1152921504606846961 0 4278190208)))
+      (cons "rrect-wider-than-fixnum-keeps-round-corners"
+        (same? (fx/fill-rrect-buf! (noise 24 24 3 0) 24 24 cl (vec) -1152921504606846976 3 17 19 6 4278190208)
+               (fx/fill-rrect-buf! (noise 24 24 3 0) 24 24 cl (vec) -1000 3 17 19 6 4278190208)))
+      (cons "mismatched-rrect-spans-fall-back" (bad-spans-ok? (fx/build-rrect-spans 10 4 4278190335) (fx/build-rrect-spans 20 4 4278190335)))
+      (cons "offscreen-and-clear-strokes-paint-nothing"
+        (and (fx= (painted (stroke-24 100 100 65636 65636 65536 4278190335) 0 0) 0) (fx= (painted (stroke-24 -65636 2 -100 20 65536 4278190335) 0 0) 0)
+             (fx= (painted (stroke-24 2 2 20 20 3 4278190080) 0 0) 0)))
+      (cons "saturated-stroke-width-fills-only-the-rect" (fx= (painted (stroke-24 5 5 20 20 1152921504606846975 4278190335) 0 0) 225))
+      (cons "extreme-stroke-width-fills-visible-pixels"
+        (and (fx= (painted (stroke-24 -600000000000000000 -600000000000000000 600000000000000000 600000000000000000 600000000000000000 4278190335) 0 0) 576)
+             (fx= (painted (stroke-24 -600000000000000000 -600000000000000000 600000000000000000 600000000000000000 599999999999999990 4278190335) 0 0) 476)
+             (fx= (painted (stroke-24 -1152921504606846976 -1152921504606846976 1152921504606846975 1152921504606846975 1152921504606846975 4278190335) 0 0) 576)
+             (fx= (painted (stroke-24 -1152921504606846976 4 1152921504606846975 20 3 4278190208) 0 0) 144)))
+      (cons "huge-radius-rrect-never-wraps" (huge-rad-ok? (list 4278190335 4278190208)))
+      (cons "huge-shadow-saturates"
+        (and (blank-shadow? 0 0 1152921504606846975 1152921504606846975 576460752303423487 0) (blank-shadow? 0 0 1152921504606846975 1152921504606846975 576460752303423487 24)
+             (blank-shadow? -14 -1152921504606846976 1152921504606846975 10 576460752303423506 0) (blank-shadow? -14 -1152921504606846976 1152921504606846975 10 1152921504606846975 48)
+             (same? (shadow-16 -99 -99 1152921504606846975 1152921504606846975 4 24) (shadow-16 -99 -99 1000 1000 4 24))))
+      (cons "short-buffer-is-untouched" (same? (fx/fill-rect-buf! (noise 24 23 3 0) 24 24 cl 0 0 24 24 4278190335) (noise 24 23 3 0)))
+      (cons "isqrt-is-floor-sqrt" (isqrt-ok? 0))
+      (cons "insets-match-reference" (insets-ok? 0 -1))
+      (cons "v18-span-odd-tail-blend" (same? (p18/v18-blend-span-rgba! (noise 24 24 5 0) 24 24 3 -4 21 200 100 50 77) (ref-v18! (noise 24 24 5 0) 288 372 3362009600 77)))
+      (cons "v18-span-odd-tail-fill" (same? (p18/v18-fill-span-rgba! (noise 24 24 5 0) 24 24 3 1 22 200 100 50 255) (ref-v18! (noise 24 24 5 0) 292 376 3362009600 255)))
+      (cons "v18-point-degenerate-radii"
+        (and (r18/v18-point-in-rrect-u? 0 0 10 10 -1152921504606846976 0 0) (r18/v18-point-in-rrect-u? 0 0 10 10 1 9 9)
+             (not (r18/v18-point-in-rrect-u? 0 0 10 10 5 0 0)) (not (r18/v18-point-in-rrect-u? 0 0 0 10 5 0 0))
+             (not (r18/v18-point-in-rrect-u? 0 0 1000000000 1000000000 500000000 1 1)) (r18/v18-point-in-rrect-u? 0 0 1000000000 1000000000 500000000 500000000 1))))))
+;; True when a rounded rect with corners (x0, y0) and (x1, y1) leaves a clear 24 x 24 framebuffer clear.
+(def- blank-rr? ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (c i64)) -> bool
+  (fx= (painted (fx/fill-rrect-buf! (u8-vec-make 2304 0) 24 24 (r/clip-full 24 24) (vec) x0 y0 x1 y1 rad c) 0 0) 0))
+;; Opaque and translucent rounded rects whose radius is near 2^59 leave 16 x 16 pixels blank: every visible row is inset past the
+;; clip. Exact half sides keep the innermost column of a pill whose half width is 2^60 - 1.
+(def- huge-rad-ok? ((cs (list i64))) -> bool
+  (or (null cs)
+      (and (fx= (painted (rrect-16 0 0 1152921504606846975 1152921504606846975 576460752303423487 (car cs)) 0 0) 0)
+           (fx= (painted (rrect-16 -14 -1152921504606846976 1152921504606846975 10 576460752303423506 (car cs)) 0 0) 0)
+           (fx= (painted (rrect-16 -1152921504606846976 -14 10 1152921504606846975 1152921504606846975 (car cs)) 0 0) 0)
+           (fx= (painted (rrect-16 -1152921504606846976 -1152921504606846976 1152921504606846975 1152921504606846975 1152921504606846975 (car cs)) 0 0) 256)
+           (far-caps-ok? -1152921504606846966 1152921504606846975 (car cs))
+           (far-caps-ok? -1152921504606846967 1152921504606846971 (car cs))
+           (huge-rad-ok? (cdr cs)))))
+;; A rounded rect from row `y0` to 2^60 - 1 whose top caps end inside the framebuffer covers all 16 x 16 pixels, or all 64 of a
+;; four-row clip, although the distance from `y0` to the last scanline passes 2^60 - 1. An unblurred shadow paints the same pixels.
+(def- far-caps-ok? ((y0 i64) (rad i64) (c i64)) -> bool
+  (let* ((lo -1152921504606846976) (hi 1152921504606846975) (full (rrect-16 lo y0 hi hi rad c)))
+    (and (fx= (painted full 0 0) 256) (same? full (rrect-16 lo -100 hi 100 0 c)) (far-rows-ok? y0 rad c 0)
+         (fx= (painted (shadow-16 lo y0 hi hi rad 0) 0 0) 256) (same? (shadow-16 lo y0 hi hi rad 0) (rrect-16 lo y0 hi hi rad 4278190208)))))
+;; Every four-row clip of the same rect and shadow paints exactly its 64 pixels.
+(def- far-rows-ok? ((y0 i64) (rad i64) (c i64) (y i64)) -> bool
+  (if (fx> y 12) t
+    (let ((lo -1152921504606846976) (hi 1152921504606846975) (cl (r/clip-rect 0 y 16 (fx+ y 4))))
+      (and (fx= (painted (fx/fill-rrect-buf! (u8-vec-make 1024 0) 16 16 cl (vec) lo y0 hi hi rad c) 0 0) 64)
+           (fx= (painted (fx/paint-box-shadow! (u8-vec-make 1024 0) 16 16 cl lo y0 hi hi rad 0 0 0 0 4278190208) 0 0) 64)
+           (far-rows-ok? y0 rad c (fx+ y 1))))))
+;; Fill one rounded rect without cached spans on a clear 16 x 16 framebuffer.
+(def- rrect-16 ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (c i64)) -> u8-vec
+  (fx/fill-rrect-buf! (u8-vec-make 1024 0) 16 16 (r/clip-full 16 16) (vec) x0 y0 x1 y1 rad c))
+;; Paint one half-opaque red shadow on a clear 16 x 16 framebuffer.
+(def- shadow-16 ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (blur i64)) -> u8-vec
+  (fx/paint-box-shadow! (u8-vec-make 1024 0) 16 16 (r/clip-full 16 16) x0 y0 x1 y1 rad 0 0 blur 0 4278190208))
+;; True when a shadow leaves a clear 16 x 16 framebuffer clear.
+(def- blank-shadow? ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (blur i64)) -> bool (fx= (painted (shadow-16 x0 y0 x1 y1 rad blur) 0 0) 0))
+;; Stroke one rectangle onto a clear 24 x 24 framebuffer.
+(def- stroke-24 ((x0 i64) (y0 i64) (x1 i64) (y1 i64) (bw i64) (c i64)) -> u8-vec
+  (fx/stroke-rect-buf! (u8-vec-make 2304 0) 24 24 (r/clip-full 24 24) "" x0 y0 x1 y1 bw c))
+;; True when a 10 x 10 radius 4 rounded rect at (at, at) paints the same with cached spans `rrv` as without a cache.
+(def- spans-ok? ((rrv (vec str)) (n i64) (cl r/ClipRect) (at i64)) -> bool
+  (same? (fx/fill-rrect-buf! (noise n n 3 0) n n cl rrv at at (fx+ at 10) (fx+ at 10) 4 4278190335)
+         (fx/fill-rrect-buf! (noise n n 3 0) n n cl (vec) at at (fx+ at 10) (fx+ at 10) 4 4278190335)))
+;; Matching spans `g`, spans `b` of a wider rect, and mixes with one wrong body or cap all paint the uncached pixels.
+(def- bad-spans-ok? ((g (vec str)) (b (vec str))) -> bool
+  (let ((full (r/clip-full 24 24)) (part (r/clip-rect 0 7 24 12)) (cap (vec (at g 0) (at g 1) (at b 2) (at g 3) (at g 4))) (last (vec (at g 0) (at g 1) (at g 2) (at g 3) (at b 4)))
+        (body (vec (at b 0) (at g 1) (at g 2) (at g 3) (at g 4))) (short (vec (at g 0) "" (at g 2) (at g 3) (at g 4))))
+    (and (spans-ok? g 10 (r/clip-full 10 10) 0) (spans-ok? b 10 (r/clip-full 10 10) 0) (spans-ok? cap 10 (r/clip-full 10 10) 0) (spans-ok? last 10 (r/clip-full 10 10) 0)
+         (spans-ok? g 24 full 5) (spans-ok? b 24 full 5) (spans-ok? cap 24 full 5) (spans-ok? last 24 full 5) (spans-ok? body 24 full 5) (spans-ok? short 24 full 5)
+         (spans-ok? g 24 part 5) (spans-ok? b 24 part 5) (spans-ok? cap 24 part 5) (spans-ok? last 24 part 5) (spans-ok? body 24 part 5) (spans-ok? short 24 part 5))))
+;; Reference V18 straight-alpha span over byte offsets [o, e).
+(def- ref-v18! ((b !u8-vec) (o i64) (e i64) (c i64) (a i64)) -> !u8-vec (if (fx>= o e) b (ref-v18! (cpx! b o c a) (fx+ o 4) e c a)))
+;; Check isqrt against its defining inequality on dense small values and square boundaries.
+(def- isqrt-ok? ((n i64)) -> bool
+  (if (fx> n 3000) t
+    (let* ((q (fx/isqrt n)) (k (fx+ n 1)) (sq (fx* (fx* k 97) (fx* k 97))))
+      (if (and (fx<= (fx* q q) n) (fx> (fx* (fx+ q 1) (fx+ q 1)) n) (fx= (fx/isqrt sq) (fx* k 97)) (fx= (fx/isqrt (fx- sq 1)) (fx- (fx* k 97) 1)))
+        (isqrt-ok? (fx+ n 1)) nil))))
+;; Check rrect-inset against the reference for every row of radii 0..40.
+(def- insets-ok? ((rad i64) (row i64)) -> bool
+  (cond ((fx> rad 40) t) ((fx> row rad) (insets-ok? (fx+ rad 1) -1))
+        ((fx= (fx/rrect-inset rad row) (ref-inset rad row)) (insets-ok? rad (fx+ row 1))) (t nil)))
+
+;; Rich render edge cases: translucent stroke corners, clipped gradient ramps, and circle symmetry.
+(def- rich-edges () -> (list (pair str bool))
+  (let* ((st (rich 16 16 (list (rr/C2Clear 255) (rr/C2StrokeRect 2 2 12 12 3 4278190208)))) (red 4278190335)
+         (gr (rich 32 4 (list (rr/C2LinearGrad -32 0 96 4 255 red t)))) (gv (rich 4 32 (list (rr/C2LinearGrad 0 -32 4 96 255 red nil))))
+         (ga (rich 32 4 (list (rr/C2Clear 255) (rr/C2LinearGrad -32 0 96 4 128 4278190208 t)))) (ci (rich 21 21 (list (rr/C2FillCircle 10 10 8 red)))))
+    (list
+      (cons "translucent-stroke-corners-composite-once" (and (fx= (red-at st 16 2 2) (red-at st 16 8 2)) (fx= (red-at st 16 13 13) (red-at st 16 13 8)) (fx= (red-at st 16 8 8) 0)))
+      (cons "oversized-stroke-width-fills-rect" (fx= (painted (rich 12 12 (list (rr/C2StrokeRect 4 4 4 4 99 red))) 0 0) 16))
+      (cons "clipped-gradient-covers-canvas" (and (fx= (painted gr 0 0) 128) (fx= (painted gv 0 0) 128)))
+      (cons "clipped-gradient-ramp-spans-full-rect" (and (fx= (red-at gr 32 0 1) (fx/ (fx* 255 32) 95)) (fx= (red-at gr 32 31 1) (fx/ (fx* 255 63) 95))
+                                                         (fx= (red-at gv 4 1 0) (red-at gr 32 0 0)) (fx= (red-at gv 4 1 31) (red-at gr 32 31 0))))
+      (cons "clipped-translucent-gradient-blends" (fx= (red-at ga 32 31 2) (ch8 (fx/ (fx* 255 63) 95) 0 128 0)))
+      (cons "circle-is-symmetric" (and (fx= (alpha-at ci 21 2 10) 255) (fx= (alpha-at ci 21 18 10) 255) (fx= (alpha-at ci 21 1 10) 0) (fx= (alpha-at ci 21 10 18) 255))))))
+
+;; Random ramp length in [1, 2^60 - 1], spread over every magnitude.
+(def- rden ((s i64)) -> i64 (let ((d (fxshr (fx+ (fxshl (fxand s 536870911) 31) (nx s)) (rn (nx (nx s)) 59)))) (if (fx< d 1) 1 d)))
+;; Interpolated channel equals the arbitrary-precision floor of `(b - a) * k / den`, for rising and falling ramps.
+(def- lerp-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (a (rn s1 256)) (b (rn s2 256)) (den (rden s2)) (j (fxmod (rden s1) den)) (m (rn (nx s2) 5))
+         (k (cond ((fx= m 0) den) ((fx= m 1) (fx- den 1)) ((fx= m 2) (fxshr den 1)) (t j)))
+         (e (- (* (- b a) k) (* (- (fx/lerp-u8 a b k den 0) a) den))))
+    (and (>= e 0) (< e den))))
+;; Red channel of a 1 x 1 framebuffer under an opaque black-to-red ramp over [a, b): `v` horizontally and vertically.
+(def- wide-ramp? ((a i64) (b i64) (v i64)) -> bool
+  (let ((cl (r/clip-full 1 1)))
+    (and (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 4 0) 1 1 cl a 0 b 1 255 4278190335 nil) 1 0 0) v)
+         (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 4 0) 1 1 cl 0 a 1 b 255 4278190335 t) 1 0 0) v))))
+;; Ramps longer than 2^60 - 1 (the length wraps negative once): the channel equals the arbitrary-precision floor.
+(def- wide-lerp-case? ((s i64)) -> bool
+  (let* ((s1 (nx s)) (s2 (nx s1)) (a (rn s1 256)) (b (rn s2 256)) (x (fx+ -1152921504606846976 (rden s1))) (y (fx- 1152921504606846975 (fxshr (rden s2) (rn s2 3))))
+         (den (- y x)) (k (- (rn (nx s2) 9) x)))
+    (or (<= den 1152921504606846975) (> k den)
+        (let ((e (- (* (- b a) k) (* (- (fx/lerp-u8 a b (fx- (rn (nx s2) 9) x) (fx- y x) 0) a) den)))) (and (>= e 0) (< e den))))))
+;; Red channel at pixel 0 of black-to-red (`up?`) or red-to-black ramps starting at `o` with extent `d`: `v` for both
+;; orientations of the rich command and of the shared paint kernel.
+(def- ramp0? ((o i64) (d i64) (up? bool) (v i64)) -> bool
+  (let ((a (if up? 255 4278190335)) (b (if up? 4278190335 255)) (cl (r/clip-full 4 4)) (e (fx+ o d)))
+    (and (fx= (red-at (rich 4 4 (list (rr/C2LinearGrad o 0 d 4 a b t))) 4 0 0) v) (fx= (red-at (rich 4 4 (list (rr/C2LinearGrad 0 o 4 d a b nil))) 4 0 0) v)
+         (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 64 0) 4 4 cl o 0 e 4 a b nil) 4 0 0) v)
+         (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 64 0) 4 4 cl 0 o 4 e a b t) 4 0 0) v))))
+;; Pixels painted on a clear 16 x 16 canvas by an opaque rich gradient.
+(def- grad-n ((x i64) (y i64) (w i64) (h i64) (horiz bool)) -> i64 (painted (rich 16 16 (list (rr/C2LinearGrad x y w h 255 255 horiz))) 0 0))
+;; Extreme gradient geometry: spans that miss the canvas paint nothing, spans that reach it paint exactly their overlap.
+(def- grad-edges () -> (list (pair str bool))
+  (list
+    (cons "min-fixnum-gradient-paints-nothing" (and (fx= (grad-n 0 -1152921504606846976 16 1 nil) 0) (fx= (grad-n -1152921504606846976 0 1 16 t) 0)
+                                                    (fx= (grad-n 0 -1152921504606846976 16 1 t) 0) (fx= (grad-n -1152921504606846976 0 1 16 nil) 0)))
+    (cons "gradient-ending-at-origin-paints-nothing" (and (fx= (grad-n 0 -1152921504606846975 16 1152921504606846975 nil) 0) (fx= (grad-n -1152921504606846975 0 1152921504606846975 16 t) 0)
+                                                          (fx= (grad-n -1152921504606846976 0 -5 16 t) 0) (fx= (grad-n 0 0 16 0 nil) 0)))
+    (cons "gradient-ending-past-origin-paints-one-line" (and (fx= (grad-n 0 -1152921504606846974 16 1152921504606846975 nil) 16) (fx= (grad-n -1152921504606846974 0 1152921504606846975 16 t) 16)))
+    (cons "gradient-far-edge-saturates" (and (fx= (grad-n 5 5 1152921504606846975 1152921504606846975 nil) 121) (fx= (grad-n 5 5 1152921504606846975 1152921504606846975 t) 121)))
+    (cons "large-clipped-ramps-are-exact" (and (ramp0? -500000000 1500000001 t 85) (ramp0? -500000000 1500000001 nil 170) (ramp0? -18014398509481984 36028797018963969 t 127) (ramp0? -9007199254740991 18014398509481983 t 127)
+                                               (ramp0? -18014398509481984 36028797018963969 nil 127) (ramp0? -1152921504606846973 1152921504606846975 t 254)))
+    (cons "ramp-past-fixnum-extent-keeps-midpoint"
+      (and (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 64 0) 4 4 (r/clip-full 4 4) -1152921504606846976 0 1152921504606846975 4 255 4278190335 nil) 4 0 0) 127)
+           (fx= (red-at (fx/paint-linear-gradient! (u8-vec-make 64 0) 4 4 (r/clip-full 4 4) 0 -1152921504606846976 4 1152921504606846975 255 4278190335 t) 4 0 0) 127)))
+    (cons "ramp-past-fixnum-extent-keeps-low-bit" (and (wide-ramp? -384307168202282326 768614336404564654 84) (wide-ramp? -768614336404564653 384307168202282327 170)))
+    (cons "wrapped-ramp-matches-bignum-floor" (trials? (lambda (s) (wide-lerp-case? s)) 37 600))
+    (cons "ramp-interpolation-matches-bignum-floor" (trials? (lambda (s) (lerp-case? s)) 31 600))))
+
+;; ---------------------------------------------------------------------------
+;; Text engine and widgets
+;; ---------------------------------------------------------------------------
+
+;; Value of one lowercase hexadecimal digit byte.
+(def- hexv ((b i64)) -> i64 (if (fx< b 58) (fx- b 48) (fx- b 87)))
+;; Decode hexadecimal digits [i, len) of `s` into raw bytes, keeping non-ASCII fixtures in ASCII source.
+(def- hx-go ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s)) (strbuf-to-str sb)
+    (hx-go s (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl (hexv (byte s i)) 4) (hexv (byte s (fx+ i 1))))))))
+;; UTF-8 fixture string from its hexadecimal bytes.
+(def- hx ((s str)) -> str (hx-go s 0 (strbuf-new (len s))))
+;; Mixed-script clusters: combining marks, bidi scripts, Hangul, ZWJ emoji, flags, controls, and hard breaks.
+(def- pieces () -> (vec str)
+  (vec "a" "b" "hello" " " " " "wor-ld" "/x" "1,000" (bytes-byte 9) (bytes-byte 10) (cat (bytes-byte 13) (bytes-byte 10)) (hx "c3a9")
+       (cat "e" (bytes-byte 204) (bytes-byte 129)) (hx "d7a9d79cd795d79d") (hx "d985d8b1d8add8a8d8a7") (hx "e697a5e69cace8aa9e") (hx "ed959ceab5ad") (hx "f09f91a8e2808df09f91a9e2808df09f91a7") (hx "f09f87baf09f87b8f09f87abf09f87b7") (hx "e0a495e0a58de0a4b7e0a4bf") (cat (bytes-byte 216) (bytes-byte 128)) "ZZ" "~"
+       (cat (bytes-byte 240) (bytes-byte 159)) (bytes-byte 226) (bytes-byte 128)))
+;; Concatenate `k` seeded pieces; `bad?` admits ill-formed UTF-8 fragments.
+(def- rtext ((k i64) (s i64) (ps (vec str)) (bad? bool) (acc str)) -> str
+  (if (fx<= k 0) acc (rtext (fx- k 1) (nx s) ps bad? (cat acc (at ps (rn s (if bad? (len ps) 23)))))))
+;; Largest list boundary `<= pos` paired with the one before it.
+(def- bound-le ((bs (list i64)) (pos i64) (prev i64) (cur i64)) -> (pair i64 i64)
+  (if (or (null bs) (fx> (car bs) pos)) (cons prev cur) (bound-le (cdr bs) pos cur (car bs))))
+;; Smallest list boundary `> pos`, or `n`.
+(def- bound-gt ((bs (list i64)) (pos i64) (n i64)) -> i64 (cond ((null bs) n) ((fx> (car bs) pos) (car bs)) (t (bound-gt (cdr bs) pos n))))
+;; Caret clamp, left, and right at every byte offset agree with the full grapheme boundary list.
+(def- carets? ((s str) (bs (list i64)) (p i64)) -> bool
+  (if (fx> p (len s)) t
+    (let ((c (bound-le bs p 0 0)))
+      (if (and (fx= (te/text-caret-clamp s p) (cdr c)) (fx= (te/text-caret-left s p) (car c)) (fx= (te/text-caret-right s p) (bound-gt bs p (len s))))
+        (carets? s bs (fx+ p 1)) nil))))
+;; Seeded caret parity with unicode/grapheme-bounds on well-formed text.
+(def- caret-case? ((s i64)) -> bool
+  (let ((tx (rtext (fx+ 1 (rn s 12)) (nx s) (pieces) nil ""))) (carets? tx (ok-v (uc/grapheme-bounds tx)) 0)))
+;; Total byte coverage of bidi runs.
+(def- runs-len ((rs (list te/BidiRun)) (acc i64)) -> i64 (if (null rs) acc (runs-len (cdr rs) (fx+ acc (fx- (te/bidirun-end (car rs)) (te/bidirun-start (car rs)))))))
+;; Caret moves stay monotone and in range, and bidi runs conserve bytes, even on ill-formed UTF-8.
+(def- hostile-case? ((s i64)) -> bool
+  (let* ((tx (rtext (fx+ 1 (rn s 20)) (nx s) (pieces) t "")) (n (len tx)) (p (fx- (rn (nx s) (fx+ n 6)) 3)) (c (te/text-caret-clamp tx p)) (l (te/text-caret-left tx c)) (g (te/text-caret-right tx c)))
+    (and (fx>= c 0) (fx<= c n) (fx<= l c) (fx>= g c) (fx<= g n) (or (fx= c 0) (fx< l c)) (or (fx= c n) (fx> g c)) (fx= (runs-len (te/text-bidi-runs tx) 0) n))))
+;; Text engine wrapping and caret properties.
+(def- text-checks () -> (list (pair str bool))
+  (list
+    (cons "caret-parity-with-grapheme-list" (trials? (lambda (s) (caret-case? s)) 11 120))
+    (cons "hostile-utf8-caret-and-bidi-conservation" (trials? (lambda (s) (hostile-case? s)) 23 400))
+    (cons "vertical-tab-and-form-feed-break-lines" (fx= (len (te/text-wrap-unicode-q4 (cat "a" (bytes-byte 11) "b" (bytes-byte 12) "c") 9600 256 nil)) 3))
+    (cons "crlf-is-one-break" (fx= (len (te/text-wrap-unicode-q4 (cat "a" (bytes-byte 13) (bytes-byte 10) "b") 9600 256 nil)) 2))
+    (cons "wrap-keeps-ten-columns" (fx= (len (te/text-wrap-unicode-q4 "aaaaaaaaaabbbbbbbbbbcc" 1530 256 nil)) 3))
+    (cons "wrap-breaks-after-hyphen" (equal (car (wrap-ends "alpha-beta" 1000)) 6))
+    (cons "wide-clusters-count-two-columns" (fx= (len (te/text-wrap-unicode-q4 (hx "e697a5e69cace8aa9ee697a5e69cace8aa9e") 612 256 nil)) 3))
+    (cons "selection-rect-width" (fx= (lay/rectq4-w (car (te/text-selection-rects "hello" (te/text-wrap-unicode-q4 "hello" 4000 256 nil) 0 0 320 1 4 256 nil))) 459))))
+;; Selection rectangle right edges in columns of 153 Q4 units, used as wrap positions of a fully selected text.
+(def- wrap-ends ((s str) (mw i64)) -> (list i64)
+  (rect-cols (te/text-selection-rects s (te/text-wrap-unicode-q4 s mw 256 nil) 0 0 320 0 (len s) 256 nil) nil))
+;; Column widths of selection rectangles in line order.
+(def- rect-cols ((rs (list lay/RectQ4)) (acc (list i64))) -> (list i64) (if (null rs) (reverse acc) (rect-cols (cdr rs) (cons (fx/ (lay/rectq4-w (car rs)) 153) acc))))
+
+;; True when every fill stays inside [x0, x1) horizontally and clip pushes balance.
+(def- inside? ((cs (list pt/DisplayCmd)) (x0 i64) (x1 i64) (depth i64) (clips i64)) -> i64
+  (if (null cs) (if (fx= depth 0) clips -1)
+    (match (car cs)
+      ((pt/DFillRect rc _) (if (or (fx< (lay/rectq4-x rc) x0) (fx> (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) x1)) -1 (inside? (cdr cs) x0 x1 depth clips)))
+      ((pt/DPushClip _) (inside? (cdr cs) x0 x1 (fx+ depth 1) (fx+ clips 1)))
+      ((pt/DPopClip) (inside? (cdr cs) x0 x1 (fx- depth 1) clips))
+      (_ (inside? (cdr cs) x0 x1 depth clips)))))
+;; Count pixels of a `w`-wide framebuffer that differ from fill byte 9, inside (`in?`) or outside [x0, x1) x [y0, y1).
+(def- ink ((b u8-vec) (i i64) (w i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (in? bool) (acc i64)) -> i64
+  (if (fx>= (fxshl i 2) (u8-vec-len b)) acc
+    (let* ((x (fxmod i w)) (y (fx/ i w)) (box? (and (fx>= x x0) (fx< x x1) (fx>= y y0) (fx< y y1))))
+      (ink b (fx+ i 1) w x0 y0 x1 y1 in? (if (and (eq box? in?) (not (fx= (u8-vec-u32-at b (fxshl i 2)) 151587081))) (fx+ acc 1) acc)))))
+;; Paint an unfocused text field of `bw` x `bh` px at (8, 8) as an overlay on a 160 x 64 framebuffer of 9s.
+(def- field-px ((tx str) (bw i64) (bh i64) (font (? ttf/TtfFont))) -> u8-vec
+  (let ((ws (wid/widget-register-field (wid/widget-state-new t) 1 (wid/FK-INPUT) tx nil (vec) 99)))
+    (pt/compositor-paint-overlay-buf! (u8-vec-make 40960 9)
+      (ok-v (pt/compositor-validate-display-list "t" 1 1 (lay/make-rectq4 0 0 2560 1024)
+              (wid/widget-emit-overlay-cmds ws (map 1 (lay/make-rectq4 128 128 (fxshl bw 4) (fxshl bh 4)))) (map) 0 (lim/browser-default-limits)))
+      160 64 font (map) (lim/browser-default-limits))))
+;; A field paints its whole box and nothing else; `glyphs?` also requires its text to be visible inside the box.
+(def- contained? ((tx str) (bw i64) (bh i64) (font (? ttf/TtfFont)) (glyphs? bool)) -> bool
+  (let ((b (field-px tx bw bh font)) (x1 (fx+ 8 bw)) (y1 (fx+ 8 bh)))
+    (and (fx= (ink b 0 160 8 8 x1 y1 nil 0) 0) (fx> (ink b 0 160 8 8 x1 y1 t 0) 0) (eq glyphs? (not (same? b (field-px "" bw bh font)))))))
+;; Widget overlay overflow checks: caret, selection, and text never escape their field rectangle.
+(def- widget-checks () -> (list (pair str bool))
+  (let* ((ws (wid/widget-focus (wid/widget-register-field (wid/widget-state-new t) 1 (wid/FK-INPUT) "a value much wider than its field" nil (vec) 99) 1))
+         (sel (wid/widget-select-extend (wid/widget-select-start ws 1 "a value much wider than its field" 2) 30))
+         (narrow (map 1 (lay/make-rectq4 160 160 640 320))) (wide (map 1 (lay/make-rectq4 160 160 9600 320))))
+    (list
+      (cons "overflowing-field-clips-text-and-caret" (fx= (inside? (wid/widget-emit-overlay-cmds ws narrow) 160 800 0 0) 1))
+      (cons "overflowing-selection-stays-inside" (fx= (inside? (wid/widget-emit-overlay-cmds sel narrow) 160 800 0 0) 1))
+      (cons "short-field-text-still-clips" (fx= (inside? (wid/widget-emit-overlay-cmds sel wide) 160 9760 0 0) 1))
+      (cons "fallback-glyphs-stay-inside-field" (and (contained? "A" 80 8 nil nil) (contained? "A" 80 24 nil t) (contained? "WWWW" 40 24 nil t) (contained? "gypsy" 60 14 nil t)))
+      (cons "zero-width-field-has-no-caret" (fx= (len (wid/widget-emit-overlay-cmds (wid/widget-focus (wid/widget-register-field ws 1 (wid/FK-INPUT) "" nil (vec) 9) 1) (map 1 (lay/make-rectq4 0 0 0 320)))) 4))
+      (cons "key-insert-at-caret" (equal (wid/formfield-value (get (wid/widgetstate-fields (wid/widget-key-char (wid/widget-key-move (wid/widget-focus (wid/widget-register-field ws 2 (wid/FK-INPUT) "abc" nil (vec) 9) 2) -1) 88)) 2)) "abXc")))))
+
+;; Every named check of the suite in execution order.
+(def- all-checks () -> (list (pair str bool))
+  (append
+    (list
+      (cons "paint-fx-differential" (trials? (lambda (s) (fx-case? s)) 424242 260))
+      (cons "canvas-rect-differential" (trials? (lambda (s) (crect-case? s)) 5 150))
+      (cons "canvas-stroke-union-differential" (trials? (lambda (s) (cstroke-case? s)) 7 60))
+      (cons "canvas-polygon-differential" (trials? (lambda (s) (cpoly-case? s)) 9 120))
+      (cons "canvas-image-differential" (trials? (lambda (s) (cimg-case? s)) 13 120))
+      (cons "bitmap-blit-differential" (trials? (lambda (s) (blit-case? s)) 17 120)))
+    (append (canvas-edges) (append (paint-edges) (append (rich-edges) (append (grad-edges) (append (text-checks) (widget-checks))))))))
+
+;; Count failing checks.
+(def- failures ((cs (list (pair str bool))) (acc i64)) -> i64 (if (null cs) acc (failures (cdr cs) (if (cdr (car cs)) acc (fx+ acc 1)))))
+;; Pure entry for compact Wasm32: number of failing checks (0 on success).
+(def w10c-failures () -> i64 (failures (all-checks) 0))
+
+;; Render the first `k` wrapped lines as text for comparison.
+(def- line-strs ((ls (list te/WrappedLine)) (k i64) (acc str)) -> str
+  (if (or (null ls) (fx<= k 0)) acc (line-strs (cdr ls) (fx- k 1) (cat acc (str (car ls))))))
+;; Repeat `s` until it holds `k` copies.
+(def- rep ((s str) (k i64) (acc str)) -> str (if (fx<= k 0) acc (rep s (fx- k 1) (cat acc s))))
+;; Shaped wrapping of long paragraphs (cached ASCII advances) matches short ones (every cluster measured) line for line.
+(def- font-check () -> (pair str bool) (!fs-ro !try)
+  (let* ((font (ok-v (ttf/ttf-parse (read-file "examples/alien_browser/web/fonts/sans.ttf")))) (one "AV fijord, Waltz-To/fix 1,000 vex ") (px 2600))
+    (cons "font-advance-table-parity"
+      (equal (line-strs (te/text-wrap-unicode-q4 (rep one 60 "") px 291 font) 6 "") (line-strs (te/text-wrap-unicode-q4 (rep one 7 "") px 291 font) 6 "")))))
+
+;; TrueType text wider than any per-byte estimate, or with descenders below a short field, stays inside the field box.
+(def- font-field-check () -> (pair str bool) (!fs-ro !try)
+  (let ((font (ok-v (ttf/ttf-parse (read-file "examples/alien_browser/web/fonts/sans.ttf")))))
+    (cons "truetype-glyphs-stay-inside-field"
+      (and (contained? "WWWW" 40 24 font t) (contained? "gypsy" 60 19 font t) (contained? "gypsy" 60 24 font t) (contained? "A" 80 8 font nil)))))
+;; Stroke `k` rectangles whose side strips are off-screen, swallowed by the border, or far wider than the framebuffer.
+(def- stroke-loop! ((b !u8-vec) (k i64)) -> !u8-vec
+  (if (fx<= k 0) b
+    (let* ((cl (r/clip-full 24 24)) ((b1 !u8-vec) (fx/stroke-rect-buf! b 24 24 cl "" 100 100 65636 65636 65536 4278190335))
+           ((b2 !u8-vec) (fx/stroke-rect-buf! b1 24 24 cl "" -30000 2 30000 8 60000 4278190335))
+           ((b3 !u8-vec) (fx/stroke-rect-buf! b2 16384 1 (r/clip-full 16384 1) "" 0 100 16384 200 3 4278190335)))
+      (stroke-loop! (fx/stroke-rect-buf! b3 24 24 cl "" -4 -30000 65532 30000 20000 4278190335) (fx- k 1)))))
+;; Allocation probe for the suite runner: 64 rounds must stay below 256 KiB in total, the size of one unclipped side span.
+(def w10c-stroke-allocs () -> i64 (if (fx= (u8-vec-len (stroke-loop! (u8-vec-make 65536 0) 64)) 65536) 0 1))
+
+;; Print every failing check name.
+(def- report ((cs (list (pair str bool)))) -> i64 !io
+  (if (null cs) 0 (progn (if (cdr (car cs)) 0 (progn (print (cat "[FAIL] " (car (car cs)))) 0)) (report (cdr cs)))))
+;; Run the suite and return 0 when every check passes.
+(def main () -> i64 (!io !fs-ro !try)
+  (let* ((cs (cons (font-check) (cons (font-field-check) (all-checks)))) (bad (failures cs 0)))
+    (progn (report cs)
+      (print (cat (if (fx= bad 0) "[OK] " "[FAIL] ") (str (fx- (len cs) bad)) "/" (str (len cs)) " Wave 10C canvas/paint/text assertions PASSED"))
+      (if (fx= bad 0) 0 1))))
