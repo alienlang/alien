@@ -1,0 +1,169 @@
+;;; Pure-CPU regression tests for dw_gpu_ptx_pure / dw_gpu_ptx_exec 61-bit overflow and bounds checks.
+;;; Covers:
+;;;   1. dw-gpu-u64-to-i61: exact 2^60 - 1 max, 2^60 wrap, invalid u32 words (lo/hi < 0 or > u32::MAX)
+;;;   2. dw-gpu-elem-in-bytes? and dw-gpu-u32-count-in-bytes?: overflow-proof bounds, w<=0, nbytes<0, partial slots
+;;;   3. dw-gpu-check-r2-args: [0, 2^30 - 1] bounds and each of the 4 slice lengths independently
+;;;   4. dw-gpu-pack-l2-waves: tie at budget, oversized solo, negative sz isolation, non-positive l2-bytes
+;;;   5. dw-gpu-verify-zero-copy-deltas: mutant-killing fixtures for negative/overflow expected counts and wrapped deltas
+;;;   6. dw-gpu-check-load-ptx-args, dw-gpu-check-r4-superacc-args (incl. g-sc PTX stride wrap), dw-gpu-r4-chunk-end
+
+(import result :as res)
+(import dw_gpu_ptx_pure :as gexec)
+
+;; Prints a test failure label and returns 1 when ok is false, else 0.
+(def- chk ((name str) (ok bool)) -> i64 !io
+  (if ok 0 (progn (print (cat "FAIL: " name)) 1)))
+
+;; Returns true when pair r is (err . msg) and msg contains needle.
+(def- err-has? ((r (pair sym any)) (needle str)) -> bool
+  (and (eq (car r) 'err) (fx>= (string-find (str (cdr r)) needle 0) 0)))
+
+;; Returns true when Result r is Err and its message contains needle.
+(def- res-err-has? ((r (res/Result i64 str)) (needle str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+;; Returns true when Result<bool, str> r is Err and its message contains needle.
+(def- bool-err-has? ((r (res/Result bool str)) (needle str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err e) (fx>= (string-find e needle 0) 0))))
+
+;; Verifies dw-gpu-u64-to-i61 exact 2^60 - 1 ceiling and u32 word validation.
+(def- test-u64-to-i61 () -> i64 !io
+  (let* ((ok0 (match (gexec/dw-gpu-u64-to-i61 0 0) ((res/Ok v) (fx= v 0)) ((res/Err _) nil)))
+         (ok-u32 (match (gexec/dw-gpu-u64-to-i61 4294967295 0) ((res/Ok v) (fx= v 4294967295)) ((res/Err _) nil)))
+         (ok-max (match (gexec/dw-gpu-u64-to-i61 4294967295 268435455)
+                   ((res/Ok v) (fx= v 1152921504606846975))
+                   ((res/Err _) nil))))
+    (fx+ (chk "u64_zero" ok0)
+      (fx+ (chk "u64_u32_max" ok-u32)
+        (fx+ (chk "u64_i61_max" ok-max)
+          (fx+ (chk "u64_2p60_ovf" (res-err-has? (gexec/dw-gpu-u64-to-i61 0 268435456) "overflows i61"))
+            (fx+ (chk "u64_2p31_hi_ovf" (res-err-has? (gexec/dw-gpu-u64-to-i61 0 2147483648) "overflows i61"))
+              (fx+ (chk "u64_hi_gt_u32" (res-err-has? (gexec/dw-gpu-u64-to-i61 0 4294967296) "invalid u64 word pair"))
+                (fx+ (chk "u64_neg_lo" (res-err-has? (gexec/dw-gpu-u64-to-i61 -1 0) "invalid u64 word pair"))
+                  (fx+ (chk "u64_neg_hi" (res-err-has? (gexec/dw-gpu-u64-to-i61 0 -1) "invalid u64 word pair"))
+                       (chk "u64_lo_gt_u32" (res-err-has? (gexec/dw-gpu-u64-to-i61 4294967296 0) "invalid u64 word pair"))))))))))))
+
+;; Verifies overflow-proof element and u32 flag-count bounds helpers.
+(def- test-elem-and-flag-bounds () -> i64 !io
+  (fx+ (chk "elem_exact_nz" (gexec/dw-gpu-elem-in-bytes? 1 4 8))
+    (fx+ (chk "elem_short" (not (gexec/dw-gpu-elem-in-bytes? 1 4 7)))
+      (fx+ (chk "elem_neg_idx" (not (gexec/dw-gpu-elem-in-bytes? -1 4 64)))
+        (fx+ (chk "elem_zero_w" (not (gexec/dw-gpu-elem-in-bytes? 0 0 64)))
+          (fx+ (chk "elem_neg_w" (not (gexec/dw-gpu-elem-in-bytes? 0 -4 64)))
+            (fx+ (chk "elem_neg_nb" (not (gexec/dw-gpu-elem-in-bytes? 0 4 -1)))
+              (fx+ (chk "elem_min_nb" (not (gexec/dw-gpu-elem-in-bytes? 0 8 -1152921504606846976)))
+                (fx+ (chk "elem_idx_wrap" (not (gexec/dw-gpu-elem-in-bytes? 576460752303423488 4 4)))
+                  (fx+ (chk "elem_i61_hi_ok" (gexec/dw-gpu-elem-in-bytes? 288230376151711742 4 1152921504606846975))
+                    (fx+ (chk "elem_i61_hi_oob" (not (gexec/dw-gpu-elem-in-bytes? 288230376151711743 4 1152921504606846975)))
+                      (fx+ (chk "u32_zero_ok" (gexec/dw-gpu-u32-count-in-bytes? 0 0))
+                        (fx+ (chk "u32_zero_neg_nb" (not (gexec/dw-gpu-u32-count-in-bytes? 0 -1)))
+                          (fx+ (chk "u32_partial_slot" (not (gexec/dw-gpu-u32-count-in-bytes? 1 3)))
+                            (fx+ (chk "u32_exact_slot" (gexec/dw-gpu-u32-count-in-bytes? 1 4))
+                              (fx+ (chk "u32_neg_ng" (not (gexec/dw-gpu-u32-count-in-bytes? -1 16)))
+                                   (chk "u32_ng_wrap" (not (gexec/dw-gpu-u32-count-in-bytes? 576460752303423488 16)))))))))))))))))))
+
+;; Verifies R2 row limits and independent rejection of each short slice.
+(def- test-r2-args () -> i64 !io
+  (let* ((ok0 (match (gexec/dw-gpu-check-r2-args 0 0 0 0 0) ((res/Ok v) (fx= v 0)) ((res/Err _) nil)))
+         (ok-max (match (gexec/dw-gpu-check-r2-args 1073741823 1073741823 1073741823 1073741823 1073741823)
+                   ((res/Ok v) (fx= v 1073741823))
+                   ((res/Err _) nil)))
+         (rows-ok (match (gexec/dw-gpu-check-r2-rows 1073741823) ((res/Ok v) (fx= v 1073741823)) ((res/Err _) nil))))
+    (fx+ (chk "r2_zero" ok0)
+      (fx+ (chk "r2_max" ok-max)
+        (fx+ (chk "r2_rows_ok" rows-ok)
+          (fx+ (chk "r2_rows_neg" (res-err-has? (gexec/dw-gpu-check-r2-rows -1) "ERR_ROW_LIMIT"))
+            (fx+ (chk "r2_rows_2p30" (res-err-has? (gexec/dw-gpu-check-r2-rows 1073741824) "ERR_ROW_LIMIT"))
+              (fx+ (chk "r2_neg" (res-err-has? (gexec/dw-gpu-check-r2-args -1 0 0 0 0) "ERR_ROW_LIMIT"))
+                (fx+ (chk "r2_2p30" (res-err-has? (gexec/dw-gpu-check-r2-args 1073741824 1073741824 1073741824 1073741824 1073741824) "ERR_ROW_LIMIT"))
+                  (fx+ (chk "r2_short_k" (res-err-has? (gexec/dw-gpu-check-r2-args 8 7 8 8 8) "ERR_OUT_CAPACITY"))
+                    (fx+ (chk "r2_short_v" (res-err-has? (gexec/dw-gpu-check-r2-args 8 8 7 8 8) "ERR_OUT_CAPACITY"))
+                      (fx+ (chk "r2_short_ok" (res-err-has? (gexec/dw-gpu-check-r2-args 8 8 8 7 8) "ERR_OUT_CAPACITY"))
+                           (chk "r2_short_ov" (res-err-has? (gexec/dw-gpu-check-r2-args 8 8 8 8 7) "ERR_OUT_CAPACITY"))))))))))))))
+
+;; Verifies wave packing tie, cumulative split, oversized solo, negative-size isolation, and non-positive L2 budget.
+(def- test-waves () -> i64 !io
+  (let* ((w-tie (gexec/dw-gpu-pack-l2-waves (list (cons 0 5) (cons 1 5)) 20))
+         (w-split (gexec/dw-gpu-pack-l2-waves (list (cons 0 6) (cons 1 6)) 20))
+         (w-neg (gexec/dw-gpu-pack-l2-waves (list (cons 0 8) (cons 1 -6) (cons 2 8)) 20))
+         (w-min (gexec/dw-gpu-pack-l2-waves (list (cons 0 -1152921504606846976) (cons 1 100)) 1152921504606846975))
+         (w-zero (gexec/dw-gpu-pack-l2-waves (list (cons 0 0) (cons 1 0) (cons 2 1)) 0))
+         (w-negb (gexec/dw-gpu-pack-l2-waves (list (cons 0 0) (cons 1 0) (cons 2 1)) -20)))
+    (fx+ (chk "waves_exact_tie" (equal w-tie (list (list 0 1))))
+      (fx+ (chk "waves_cum_split" (equal w-split (list (list 0) (list 1))))
+        (fx+ (chk "waves_neg_sz_isolated" (equal w-neg (list (list 0) (list 1) (list 2))))
+          (fx+ (chk "waves_min_i61_no_wrap" (equal w-min (list (list 0) (list 1))))
+            (fx+ (chk "waves_zero_budget" (equal w-zero (list (list 0 1) (list 2))))
+                 (chk "waves_neg_budget_clamp" (equal w-negb (list (list 0 1) (list 2)))))))))))
+
+;; Verifies mutant-killing replay telemetry delta guards (negative, overflow, d2d regression, and fx- wrap bypasses).
+(def- test-telemetry-deltas () -> i64 !io
+  (let* ((a0 (gexec/make-dwinfoallocstats 3 1))
+         (t0 (gexec/make-dwplantelemetry 1 0 0 1 2 1 0 0 0))
+         (t-ok (gexec/make-dwplantelemetry 1 5 0 1 2 1 15 0 0))
+         (t-negin (gexec/make-dwplantelemetry 1 1 0 1 -1 1 0 0 0))
+         (t-negout (gexec/make-dwplantelemetry 1 1 0 1 1 -1 0 0 0))
+         (t-negit (gexec/make-dwplantelemetry 1 -1 0 1 2 1 -3 0 0))
+         (t-io-ov (gexec/make-dwplantelemetry 1 1 0 1 1152921504606846975 1 -1152921504606846976 0 0))
+         (t-hit-ov (gexec/make-dwplantelemetry 1 4 0 1 576460752303423488 0 0 0 0))
+         (b-wrap (gexec/make-dwplantelemetry 1 1152921504606846975 0 1 1 0 1152921504606846975 0 0))
+         (e-wrap (gexec/make-dwplantelemetry 1 -1152921504606846976 0 1 1 0 -1152921504606846976 0 0))
+         (b-neg (gexec/make-dwplantelemetry -5 0 0 1 1 0 0 0 0))
+         (e-neg (gexec/make-dwplantelemetry -5 1 0 1 1 0 1 0 0))
+         (b-d2d (gexec/make-dwplantelemetry 1 0 0 1 1 0 0 0 10))
+         (e-d2d (gexec/make-dwplantelemetry 1 1 0 1 1 0 1 0 0)))
+    (fx+ (chk "deltas_ok" (eq (car (gexec/dw-gpu-verify-zero-copy-deltas t0 t-ok a0 a0 2 1 5)) 'ok))
+      (fx+ (chk "deltas_neg_exp_in" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas t0 t-negin a0 a0 -1 1 1) "negative expected"))
+        (fx+ (chk "deltas_neg_exp_out" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas t0 t-negout a0 a0 1 -1 1) "negative expected"))
+          (fx+ (chk "deltas_neg_iters" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas t0 t-negit a0 a0 2 1 -1) "negative expected"))
+            (fx+ (chk "deltas_io_ovf" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas t0 t-io-ov a0 a0 1152921504606846975 1 1) "expected io count overflows"))
+              (fx+ (chk "deltas_hits_ovf" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas t0 t-hit-ov a0 a0 576460752303423488 0 4) "expected hits overflows"))
+                (fx+ (chk "deltas_fx_sub_wrap" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas b-wrap e-wrap a0 a0 1 0 1) "negative or non-monotonic"))
+                  (fx+ (chk "deltas_equal_neg" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas b-neg e-neg a0 a0 1 0 1) "negative or non-monotonic"))
+                       (chk "deltas_d2d_decrease" (err-has? (gexec/dw-gpu-verify-zero-copy-deltas b-d2d e-d2d a0 a0 1 0 1) "negative or non-monotonic"))))))))))))
+
+;; Verifies PTX load and R4 superaccumulator argument validators plus overflow-proof chunk-end.
+(def- test-ptx-and-r4-args () -> i64 !io
+  (let* ((lp-ok (match (gexec/dw-gpu-check-load-ptx-args 256 0) ((res/Ok v) v) ((res/Err _) nil)))
+         (lp-max (match (gexec/dw-gpu-check-load-ptx-args 1024 4294967295) ((res/Ok v) v) ((res/Err _) nil)))
+         (r4-ok (match (gexec/dw-gpu-check-r4-superacc-args 4294967295 2147483647 16711680 2147483647 1)
+                  ((res/Ok v) v)
+                  ((res/Err _) nil)))
+         (r4-zero (match (gexec/dw-gpu-check-r4-superacc-args 0 0 1 1 0) ((res/Ok v) v) ((res/Err _) nil))))
+    (fx+ (chk "load_ptx_ok" lp-ok)
+      (fx+ (chk "load_ptx_max" lp-max)
+        (fx+ (chk "load_ptx_bx_0" (bool-err-has? (gexec/dw-gpu-check-load-ptx-args 0 0) "bx out of"))
+          (fx+ (chk "load_ptx_bx_hi" (bool-err-has? (gexec/dw-gpu-check-load-ptx-args 1025 0) "bx out of"))
+            (fx+ (chk "load_ptx_smem_neg" (bool-err-has? (gexec/dw-gpu-check-load-ptx-args 256 -1) "smem-bytes out of"))
+              (fx+ (chk "load_ptx_smem_hi" (bool-err-has? (gexec/dw-gpu-check-load-ptx-args 256 4294967296) "smem-bytes out of"))
+                (fx+ (chk "r4_ok_max" r4-ok)
+                  (fx+ (chk "r4_ok_zero" r4-zero)
+                    (fx+ (chk "r4_neg_n" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args -1 1 1 1 0) "n out of"))
+                      (fx+ (chk "r4_hi_n" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 4294967296 1 1 1 0) "n out of"))
+                        (fx+ (chk "r4_neg_ng" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 -1 1 1 0) "ng out of"))
+                          (fx+ (chk "r4_hi_ng" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 2147483648 1 1 0) "ng out of"))
+                            (fx+ (chk "r4_gsc_0" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 0 1 0) "g-sc out of"))
+                              (fx+ (chk "r4_gsc_wrap" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 16711681 1 0) "g-sc out of"))
+                                (fx+ (chk "r4_gsc_zero_stride" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 16777216 1 0) "g-sc out of"))
+                                  (fx+ (chk "r4_gfn_0" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 1 0 0) "g-fn out of"))
+                                    (fx+ (chk "r4_gfn_hi" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 1 2147483648 0) "g-fn out of"))
+                                      (fx+ (chk "r4_nan_neg" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 1 1 -1) "nan-mode out of"))
+                                        (fx+ (chk "r4_nan_hi" (bool-err-has? (gexec/dw-gpu-check-r4-superacc-args 1 1 1 1 2) "nan-mode out of"))
+                                          (fx+ (chk "r4_chunk_mid" (fx= (gexec/dw-gpu-r4-chunk-end 32 100 32) 64))
+                                            (fx+ (chk "r4_chunk_u32" (fx= (gexec/dw-gpu-r4-chunk-end 4294967290 4294967295 16777216) 4294967295))
+                                                 (chk "r4_chunk_i61" (fx= (gexec/dw-gpu-r4-chunk-end 1152921504606846970 1152921504606846975 16777216) 1152921504606846975)))))))))))))))))))))))))
+
+;; Runs all pure-CPU dw_gpu_ptx_pure bounds and overflow regression checks.
+(def main () -> i64 !io
+  (let ((fails (fx+ (test-u64-to-i61)
+                 (fx+ (test-elem-and-flag-bounds)
+                   (fx+ (test-r2-args)
+                     (fx+ (test-waves)
+                       (fx+ (test-telemetry-deltas) (test-ptx-and-r4-args))))))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED") 0)
+      1)))
