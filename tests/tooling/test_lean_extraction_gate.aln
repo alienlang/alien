@@ -127,6 +127,7 @@
          (r-pg (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/pgwire_checked.aln" "--jobs" "1")))
          (r-pg-suite (gate-run root no-lean-env runner lib-dir script (list "--suite" "pgwire-checked")))
          (r-mqtt (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/mqtt_checked.aln")))
+         (r-ldap (gate-run root no-lean-env runner lib-dir script (list "--files" "lib/checked_mods/ldap_checked.aln")))
          (r-su (gate-run root no-lean-env runner lib-dir script (list "--suite" "wire-checked")))
          (r-ml (gate-run root no-lean-env runner lib-dir script (list "--suite" "ml-mobile-typed")))
          (r-un (gate-run root no-lean-env runner lib-dir script (list "--suite" "no-such-suite")))
@@ -154,9 +155,11 @@
                "--suite checks one manifest row and an unknown suite exits 2" f8))
          (f10 (chk (and (fx= (at r-pg 0) 0) (s/contains (at r-pg 1) "1/1 checks passed")
                         (fx= (at r-pg-suite 0) 0) (s/contains (at r-pg-suite 1) "[PASS] PgwireCheckedExtracted"))
-                   "pgwire source triggers typed extraction" f9)))
-    (chk (and (fx= (at r-mqtt 0) 0) (s/contains (at r-mqtt 1) "[PASS] check-lean-extraction (targeted): 1/1 checks passed"))
-      "MQTT source selects its typed extraction with no Lean dependency" f10)))
+                   "pgwire source triggers typed extraction" f9))
+         (f11 (chk (and (fx= (at r-mqtt 0) 0) (s/contains (at r-mqtt 1) "[PASS] check-lean-extraction (targeted): 1/1 checks passed"))
+                   "MQTT source selects its typed extraction with no Lean dependency" f10)))
+    (chk (and (fx= (at r-ldap 0) 0) (s/contains (at r-ldap 1) "[PASS] check-lean-extraction (targeted): 1/1 checks passed"))
+      "LDAP source selects its typed extraction with no Lean dependency" f11)))
 
 ;; Only the imported output and its byte-exact shared prelude may pass a targeted check.
 (def- run-imported-prelude-checks ((wt str) (runner str) (env (list (pair str (? str)))) (fails i64))

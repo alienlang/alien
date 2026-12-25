@@ -784,13 +784,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**431** Lean 4 proof files prove **17,220 public / 24,163 total deduplicated theorems** with
+**433** Lean 4 proof files prove **17,264 public / 24,209 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 152
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -821,7 +821,7 @@ promotion into `.github/workflows/multi-target.yml`).
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-ldap-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4205,6 +4205,14 @@ promotion into `.github/workflows/multi-target.yml`).
     preflight return `-12` for invalid requests, including payloads above 64 MiB. `-into` leaves the
     destination unchanged on failure; the allocating wrapper returns an empty vector.
     Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
+- **Checked RFC 4511 LDAPv3 binary wire codec (checked codec 54):**
+  - **Directory / Files:** [`bench/verify/ldap_checked/`](../bench/verify/ldap_checked/) (`LdapCheckedExtracted`, `LdapCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 44
+  - **Total Theorems:** 46
+  - **Make Target / Notes:** `make verify-ldap-checked LDAP_MUTANT_JOBS=1` verifies [`lib/checked_mods/ldap_checked.aln`](../lib/checked_mods/ldap_checked.aln) at `-O1` and `-O2` (including exact `0 B` steady-state GC allocation delta on valid and failing pipeline reuse), checks byte-exact typed extraction across all 71 roots, kernel-checks all 44 public / 46 total Lean 4.36.0 theorems (8 extracted `*_spec` fuel bounds, 6 generated `*_aval_bridge` lemmas, and 30 public companion theorems including 15 universal quantified contracts over preflight, definite BER lengths, minimal two's-complement integers, RFC 4511 `resultCode`, filter depth bounds, and fail-closed encoder soundness), runs 500,000 structured property iterations + 10,000 raw sweeps in [`fuzz-ldap.aln`](../bench/verify/ldap_checked/fuzz-ldap.aln), and runs 84 unique-site production mutants in [`test-ldap-mutants.aln`](../bench/verify/ldap_checked/test-ldap-mutants.aln) requiring runtime counterexamples, direct `rc == 1` kills pinning 30/30 public companion theorems, and independent kernel proofs of `Not(theorem)`.
+  - Reuse `ldap-meta-new` with `ldap-validate-into` for zero-allocation steady-state validation over multi-message TCP pipelines with atomic prefix rollback (`slots 1..7` preserve only committed messages on error; `rc < 0` rejects the entire stream on any malformed message or trailing garbage). Policy flags (`0..31`): `1` canonical minimal definite BER lengths (`0x80` indefinite, `0xFF` reserved, and `> 4` length bytes are always rejected), `2` strict LDAPv3 (`version == 3`), `4` forbid embedded NUL in `LDAPDN`, `8` forbid unauthenticated simple bind (non-empty DN + empty password), `16` forbid explicit `DEFAULT FALSE` on `Control.criticality` / `dnAttributes`. Filter nesting depth is bounded by `0 <= max-depth <= 64`.
+  - Error codes: `0` OK, `-1` invalid arguments/flags/budgets/short metadata, `-2` span/outer `0x30`/`max-msg`, `-3` BER length, `-4` INTEGER/ENUMERATED/BOOLEAN, `-5` `protocolOp`/structure, `-6` `BindRequest`/auth, `-7` `SearchRequest`/`Filter`/attributes, `-8` `Controls`/OID, `-9` policy rejection, `-10` message/depth budget cap. Clean-room checked-wire design inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 - **AlienServe-Scale Multi-GPU Tensor Parallelism (Sharding, Staging Slab & Collective Protocol Models):**
   - **Directory / Files:** [`bench/verify/serve_scale/`](../bench/verify/serve_scale/) (`TpShardArenaProofs`, `TpCollectiveProtocolProofs`)
   - **Files:** 2
@@ -4276,9 +4284,9 @@ promotion into `.github/workflows/multi-target.yml`).
     card-band admission, rounded division by 255, blending and exact gradient steps.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **431**
-  - **Public Theorems:** **17,220**
-  - **Total Theorems:** **24,163**
+  - **Files:** **433**
+  - **Public Theorems:** **17,264**
+  - **Total Theorems:** **24,209**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
