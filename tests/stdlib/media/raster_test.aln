@@ -735,6 +735,42 @@
                   (fx= (r/color-r (r/canvas-pixel-at cv3 9 5)) 255))
              "tiny linear gradients (2e-15..1e-9) paint solid last stop instead of repeat noise")))
 
+;; Sum odd powers through degree 25. For |z| < 0.2 the tail is below 5e-21.
+(def- atan-series ((z2 f64) (p f64) (k i64) (acc f64)) -> f64
+  (if (fx> k 25)
+    acc
+    (atan-series z2 (f64* p z2) (fx+ k 2) (f64+ acc (f64/ p (f64 k))))))
+
+;; Halve the angle without using the production pi/6 reduction.
+(def- atan-half ((x f64)) -> f64
+  (f64/ x (f64+ 1.0 (f64sqrt (f64+ 1.0 (f64* x x))))))
+
+;; Three halvings bring even the widest test angle below atan(0.2).
+(def- atan-ref ((x f64)) -> f64
+  (let ((z (atan-half (atan-half (atan-half x)))))
+    (f64* 8.0 (atan-series (f64* (f64- 0.0 z) z) z 1 0.0))))
+
+;; Check both signs and both sides of the reciprocal reduction.
+(def- atan-grid? ((i i64) (step f64)) -> bool
+  (if (fx> i 2000)
+    t
+    (let ((x (f64* (f64 i) step)))
+      (and (near? (m/f64-atan x) (atan-ref x) 1.0e-14)
+           (atan-grid? (fx+ i 1) step)))))
+
+;; Diagonals reach the largest reduced argument in every quadrant.
+(def- test-atan-accuracy () -> bool
+  (assert! (atan-grid? -2000 0.0005) "atan on [-1, 1]")
+  (assert! (atan-grid? -2000 0.025) "atan on [-50, 50]")
+  ;; At z = tan(pi/12), z^23/23 - z^25/25 bounds the excess from below.
+  ;; Adding z^27/27 bounds it from above. Allow for rounding of z and pi/12.
+  (let ((excess (f64- (m/f64-atan 0.2679491924311227) 0.2617993877991494)))
+    (assert! (near? excess 2.85e-15 1.5e-16) "atan series at tan(pi/12)"))
+  (assert! (near? (m/f64-atan2 1.0 1.0) 0.7853981633974483 1.0e-14) "atan2 NE")
+  (assert! (near? (m/f64-atan2 -1.0 1.0) -0.7853981633974483 1.0e-14) "atan2 SE")
+  (assert! (near? (m/f64-atan2 1.0 -1.0) 2.356194490192345 1.0e-14) "atan2 NW")
+  (assert! (near? (m/f64-atan2 -1.0 -1.0) -2.356194490192345 1.0e-14) "atan2 SW"))
+
 ;; Pure zero-capability test entry point; prints deterministic PIXEL_SHA256 and ALL_TESTS_PASSED.
 (def main () -> str
   (let* ((_1 (test-analytic-coverage))
@@ -750,7 +786,8 @@
          (_10 (test-fill-ops-deep-batch))
          (_11 (test-svg-grad-href-inheritance))
          (_12 (test-svg-opacity-and-f64-strict))
-         (_13 (test-math-stroke-grad-regress)))
+         (_13 (test-math-stroke-grad-regress))
+         (_14 (test-atan-accuracy)))
     (cat "PIXEL_SHA256=" (cat sha " ALL_TESTS_PASSED"))))
 
 ;; Real-world asset test entry point receiving (svg-bytes ttf-bytes) via --file-arg.
