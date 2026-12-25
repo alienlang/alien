@@ -57,7 +57,7 @@ Alien compiles itself and user programs through a single modular self-hosted com
 - **Mechanically enforced zero-bloat closures:**
   - Hello World carries **0** crypto symbols (`HELLO_WORLD_CRYPTO_SYMS=0`).
   - Wired AlienOS builds carry **0** wireless modules.
-  - Cold AlienBrowser Wasm32 (**312.9 KiB** gz9) carries **0/52** banned JS, media, PDF, or studio modules.
+  - Cold AlienBrowser Lean Web Wasm32 (**308.3 KiB** gz9) carries **0/52** banned JS, media, PDF, or studio modules.
   - Default binaries pay **0** ACR scheduler or preemption poll overhead unless `--acr` is requested.
 - **No runtime interop bridges:**
   - Alien-ML executes natively in compiled Alien plus C11/CUDA with zero Python, GIL, or PyTorch runtime bridge.
@@ -466,7 +466,7 @@ All core codecs compile under `--caps none --strict-types` using one zero-GC too
 ### AlienBrowser ([`browser.md`](browser.md))
 
 - **3-tier lazy zero-import Wasm32 & zero-overdraw rendering:**
-  - The [Lean Web module](../bench/browser/results.json) is `312.9 KiB` gzipped (`730.7 KiB` raw). It has no imports and loads the image decoder separately.
+  - The [Lean Web module](../bench/browser/results.json) is `308.3 KiB` gzipped (`690.0 KiB` raw), loaded beside the `94.7 KiB` cold shell logic module. It has no imports and loads the image decoder separately.
   - Binary AML decode and audit, including CRC-32 checks, take `20 us` vs `34 us` for HTML parsing, CSS processing and audit.
   - Applying an `AMLP1` heading patch and updating layout takes `1 us`.
   - `BandTemplate` zero-overdraw compositor + lazy `GlyphAtlas`; strip-scroll back-buffer blitting in 1 MiB scoped-arena strips + `quiesce-nursery` (**0.00 MB** soak drift).

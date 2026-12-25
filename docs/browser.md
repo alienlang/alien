@@ -137,15 +137,15 @@ build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/mvc_browser_de
 
 ### 1. Zero-Server `wasm32-web` Interactive Canvas Browser (8 Stripped Zero-Import Modules)
 - **Lean Split Live Web ([`examples/alien_browser/browser_wasm_web.aln`](../examples/alien_browser/browser_wasm_web.aln) + dedicated 64 MiB [`browser_wasm_imgdec.aln`](../examples/alien_browser/browser_wasm_imgdec.aln) + lazy [`browser_wasm_js.aln`](../examples/alien_browser/browser_wasm_js.aln) + lazy [`browser_wasm_media.aln`](../examples/alien_browser/browser_wasm_media.aln)):**
-  - Primary cold boot module (`alien_browser_web.wasm`): **`730.7 KiB` raw (`312.9 KiB` gz9)** with **0**
+  - Primary cold boot module (`alien_browser_web.wasm`): **`690.0 KiB` raw (`308.3 KiB` gz9)** with **0**
     Wasm imports, **0** polymorphic runtime fns, **`0/52`** banned cold modules, CSS Color Level 4 (148
     named + system colors, `hwb`/`oklab`/`oklch`/`lab`/`lch`/`color()`), CSS Flexbox/Grid named lines &
     `display: contents`, atomic `PresentedFrame`, live CSS LUT-DDA gradients/1-pass hollow
     multi-shadows/circular SDF, live Unicode 15.1 BiDi visual reordering & chrome `Bidi_Control` stripping,
     and zero cold lazy-shard fetches in an earlier iPhone 17 Pro iOS 26.5 Simulator Mobile Safari test (`?v=18.1`). The [module sizes](../bench/browser/results.json) are from the Linux build, not that smoke test.
   - Cold shell logic module (`alien_browser_shell.wasm`, [`browser_wasm_shell.aln`](../examples/alien_browser/browser_wasm_shell.aln)):
-    **`191.2 KiB` raw (`78.1 KiB` gz9)**, `0` imports, fetched beside the primary module. It holds the built-in pages,
-    chrome view trees, keyboard routing, geometry, form decisions, omnibox corpus and Wasm admission checks that were JavaScript.
+    **`237.5 KiB` raw (`94.7 KiB` gz9)**, `0` imports, fetched beside the primary module (`403.0 KiB` combined cold Wasm32). It holds the built-in pages,
+    chrome view trees, unified tab/history/omnibox/find/drawer/form/subresource state machines, keyboard routing, geometry, form decisions, omnibox corpus and Wasm admission checks that were JavaScript.
   - Dedicated **64 MiB (`--wasm-max-pages 1024 --wasm-no-eh`)** zero-HTML5 stateless image/SVG/animated-GIF decode sandbox (`alien_browser_imgdec.wasm`): **`679.7 KiB` raw (`274.5 KiB` gz9)**, `0` imports.
   - Lazy on-demand JS worker (`alien_browser_js.wasm`): **`689.2 KiB` raw (`274.7 KiB` gz9)** covering ES6 desugaring across `<script>` & REPL, fuel-bounded Event Loop, `MutationObserver`, `URL`/`Headers`/`FormData`, origin-isolated Storage (1 MiB partition / 4 MiB global), `CAP_CANVAS` 2D, and Pike VM RegExp.
   - Lazy on-demand Media & Tools module (`alien_browser_media.wasm`): **`1.33 MiB` raw (`517.5 KiB` gz9)** covering PDF, FLAC/WAV, Zstd, ADML WAL, AlienOS 60-object status, BM25 Omnibox, Safe Reader Mode, AML Studio, AlienAudio PCM, and ADMC v2 3-table sync.
@@ -187,7 +187,7 @@ Run the complete **25-gate** AlienBrowser verification suite:
   parse/layout/paint smoke & non-regression check, and `191` Ladybird/Blink-style serialized layout-tree
   box-dump snapshots and CSS/security/codec invariants under `-O2` and `-O1 --check-contracts`.
 - **25,000,000**-trial hostile + differential fuzzing, **180-page** offline corpus, **4-tier zero-import
-  Wasm32 profiles** (`312.9 KiB` cold gz with `0` polymorphic runtime fns + `0/52` banned cold modules +
+  Wasm32 profiles** (`308.3 KiB` cold web gz + `94.7 KiB` cold shell gz with `0` polymorphic runtime fns + `0/52` banned cold modules +
   `64 MiB` `274.5 KiB` `alien_browser_imgdec.wasm` sandbox), live CSS/BiDi/ES6/WS-SSE/WebAuthn/Desktop V2
   suites, native Apple Silicon (`72/72` cold & `72/72` warm vs WebKit) and Android (`0.37-0.93 ms` 720p on
   Galaxy S23) checks, and `--acr` live pinned TLS 1.3 + HTTP/1.1 + HTTP/2 + HTTP/3 QUIC + WS `AMLP1` E2E:

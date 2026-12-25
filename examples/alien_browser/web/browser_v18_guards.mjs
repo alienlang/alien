@@ -1,7 +1,7 @@
 // examples/alien_browser/web/browser_v18_guards.mjs
 // Pure V17/V18 security, atomic presentation, input-dispatch, BiDi-stripping, and Wasm ceiling guards.
 
-import { sh, viaShell } from "./browser_wasm_host.mjs?v=18.3";
+import { sh, viaShell } from "./browser_wasm_host.mjs?v=18.4";
 
 export const stripChromeBidi = (s) => (typeof s === "string" ? s.replace(/\p{Bidi_Control}/gu, "") : "");
 
@@ -33,7 +33,8 @@ export function atomicHostCommitFrame(wasmInst, fid, blitFn) {
 
 // Map a client point to backing-store (ix, iy) and page (x, y) pixels; inside also requires every clip rect. JSON would turn NaN into 0.
 export function localDevPointFromRect(x, y, rect, bw, bh, zoom = 1, clips = []) {
-  const finite = [x, y, rect?.left, rect?.top, rect?.width, rect?.height].every(Number.isFinite);
+  const finite = [x, y, rect?.left, rect?.top, rect?.width, rect?.height].every(Number.isFinite) &&
+    Array.isArray(clips) && clips.every((c) => c && [c.left, c.top, c.right, c.bottom].every(Number.isFinite));
   return (finite && sh("devPoint", { x, y, rect, bw, bh, zoom, clips })) || { inside: false, ix: 0, iy: 0, x: 0, y: 0 };
 }
 

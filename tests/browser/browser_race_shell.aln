@@ -200,30 +200,56 @@
            (page (r/bin h (r/call h "shell" "bytes" "browser_media_stream_prep" args 4096 33554432))))
       (and (fx= (len page) (fx+ 52 (fx* n escaped))) (equal (sub page 0 32) "<!doctype html><html><body><pre>"))))
 
-  ;; NaN and infinite pointer or rectangle coordinates map to the origin, outside the page.
+  ;; NaN and infinite pointer, rectangle, or clip-rectangle coordinates map to the origin, outside the page.
   (def- bad-points? ((h r/Host)) -> bool !exec
-    (let* ((nan (map "$number" "NaN")) (inf (map "$number" "Infinity")) (rect (map "left" 0 "top" 0 "width" 10 "height" 10))
+    (let* ((nan (map "$number" "NaN")) (inf (map "$number" "Infinity")) (ninf (map "$number" "-Infinity"))
+           (rect (map "left" 0 "top" 0 "width" 10 "height" 10)) (clip (map "left" 0 "top" 0 "right" 10 "bottom" 10))
            (none (map "inside" (j/json-false) "ix" 0 "iy" 0 "x" 0 "y" 0)))
       (equal (probes h "localDevPointFromRect"
-               (vec (vec nan 5 rect 10 10) (vec 5 inf rect 10 10) (vec 5 5 (put rect "width" inf) 10 10) (vec 5 5 (put rect "left" nan) 10 10) (vec 5 5 (j/json-null) 10 10)))
-             (vec none none none none none))))
+               (vec (vec nan 5 rect 10 10) (vec 5 inf rect 10 10) (vec 5 5 (put rect "width" inf) 10 10) (vec 5 5 (put rect "left" nan) 10 10) (vec 5 5 (j/json-null) 10 10)
+                    (vec 5 5 rect 10 10 1 (vec (put clip "left" nan))) (vec 5 5 rect 10 10 1 (vec (put clip "top" inf)))
+                    (vec 5 5 rect 10 10 1 (vec (put clip "right" ninf))) (vec 5 5 rect 10 10 1 (vec (put clip "bottom" nan)))
+                    (vec 5 5 rect 10 10 1 (vec (j/json-null))) (vec 5 5 rect 10 10 1 "not-an-array")))
+             (vec none none none none none none none none none none none))))
+
+  ;; Live Node/Wasm differential and boundary probes for Pass 2 shell state machines.
+  (def- pass2-shell-ok? ((h r/Host)) -> bool !exec
+    (let* ((st0 (map "tabs" (map "seq" 0 "active" 0 "max" 2 "tabs" (vec)) "omni" (map "hits" (vec) "idx" -1 "query" "")
+                     "findOpen" (j/json-false) "drawers" (map "markup" (j/json-false) "devtools" (j/json-false) "library" (j/json-false)) "zoom" 1))
+           (r0 (r/demo h "sh" (vec "step" (map "state" st0 "ev" (map "type" "init" "url" "aml://home" "max" 2)))))
+           (r1 (r/demo h "sh" (vec "step" (map "state" (get r0 "state") "ev" (map "type" "hotkey" "key" "t" "alt" (j/json-true))))))
+           (r2 (r/demo h "sh" (vec "step" (map "state" (get r1 "state") "ev" (map "type" "hotkey" "key" "+" "mod" (j/json-true))))))
+           (lb0 (r/demo h "sh" (vec "tabOp" (map "act" "label" "state" (get (get r0 "state") "tabs") "url" "aml://home" "title" "New Tab"))))
+           (bad-id (r/demo h "sh" (vec "tabOp" (map "act" "switch" "state" (get (get r1 "state") "tabs") "id" (j/json-null)))))
+           (bud (r/demo h "imagePxBudget" (vec 16)))
+           (pdf1 (r/demo h "isPdfUrlOrType" (vec "https://a.test/doc.PDF?dl=1" "")))
+           (pdf2 (r/demo h "isPdfUrlOrType" (vec "https://a.test/page.html" "application/pdf; charset=utf-8")))
+           (pdf3 (r/demo h "isPdfUrlOrType" (vec "https://a.test/page.html" "text/html"))))
+      (and (fx= (len (get (get (get r1 "state") "tabs") "tabs")) 2) (j/json-true-p (get r1 "prevent"))
+           (j/json-true-p (get r2 "prevent")) (fx= (len (get lb0 "ops")) 0) (j/json-false-p (get bad-id "ok"))
+           (fx= bud 262144) (j/json-true-p pdf1) (j/json-true-p pdf2) (j/json-false-p pdf3))))
 
   ;; Admission, replacement after `unreachable`, fail-closed plain text, and recovery of the real module.
   (def module-lifecycle ((h r/Host) (real any)) -> bool (!exec !fs-ro)
-    (let* ((key (vec "hotkey" (map "key" "t" "alt" (j/json-true)))) (refused (incomplete-refused? h (entrypoints))) (up (boots? h (one-shot (entrypoints))))
+    (let* ((key (vec "hotkey" (map "key" "t" "alt" (j/json-true)))) (refused (incomplete-refused? h (entrypoints)))
+           (shot (one-shot (entrypoints)))
+           (stale-refused (j/json-false-p (r/demo h "bootShellWasm" (vec shot (j/json-true)))))
+           (up (boots? h shot))
            (a (r/demo h "sh" key)) (b (r/demo h "sh" key)) (c (r/demo h "sh" (vec "viewport" (map))))
            (plain (r/rpc h (vec "catch" "demo" "streamPrepWithWasm" (vec (j/json-null) "<script>\"" "text/plain" 1))))
-           (back (boots? h real)) (key2 (r/demo h "sh" key)) (bar (r/demo h "urlBarWithWasm" (vec (j/json-null) "example.com")))
+           (back (j/json-true-p (r/demo h "bootShellWasm" (vec real (j/json-true))))) (key2 (r/demo h "sh" key)) (bar (r/demo h "urlBarWithWasm" (vec (j/json-null) "example.com")))
            ;; A text/plain body that looks like markup is still text.
            (literal (r/demo h "streamPrepWithWasm" (vec (j/json-null) "<p>literal</p>" "Text/Plain; charset=utf-8" 1)))
            (text (r/demo h "streamPrepWithWasm" (vec (j/json-null) (s/repeat "<script>" 524288) "text/plain" 1))))
       (cond
         ((not refused) (error "incomplete shell module accepted"))
+        ((not stale-refused) (error "stale shell protocol accepted"))
         ((not (and up (equal a 1) (j/json-null-p b) (equal c 1))) (error "shell module not replaced after a trap"))
         ((not (j/json-false-p (get plain "ok"))) (error "plain text escaped the failed shell module"))
         ((not (and back (equal key2 "newTab") (equal (get bar "normalized") "https://example.com"))) (error "real shell module did not recover"))
         ((not (equal literal "<!doctype html><html><body><pre>&lt;p&gt;literal&lt;/p&gt;</pre></body></html>")) (error "text/plain markup rendered as HTML"))
-        ((not (bad-points? h)) (error "non-finite pointer input accepted"))
+        ((not (bad-points? h)) (error "non-finite pointer or clip-rect input accepted"))
+        ((not (pass2-shell-ok? h)) (error "pass2 shell state machine probe failed"))
         ((not (and (fx= (len text) (fx+ 52 (fx* 524288 14))) (fx< (string-find text "<script" 0) 0))) (error "4 MiB plain-text page not escaped"))
         ((not (and (plain-page? h "\"" 6 1) (plain-page? h "\"" 6 2) (plain-page? h "\"" 6 4) (plain-page? h "\"" 6 4) (plain-page? h "&" 5 4) (plain-page? h "<p>literal</p>" 26 4)))
          (error "repeated 4 MiB plain-text responses failed"))

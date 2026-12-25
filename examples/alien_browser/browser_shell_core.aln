@@ -7,7 +7,7 @@
   (import json :as json)
   (import binfmt_wire :as wire)
   (import browser.limits :as lim)
-  (import browser_shell_text :only (esc-html-go esc-html-len clampi max-media-bytes plan-json report-json sh-build-error-page sh-card-json sh-count-pairs sh-dedup-newest-go sh-es-trim sh-fit-lib-quota sh-fmt-f64-2 sh-has-pair-url? sh-is-svg? sh-json-scan-str-go sh-json-scan-val sh-json-skip-ws sh-lock-state-title sh-normalize-url-trimmed sh-nth-f64 sh-pairs-json sh-rekey-ctl-key sh-rekey-emit-order sh-remove-pair-go sh-starts-ci? sh-strip-http-prefix sh-strip-scripts-go sh-sum-f64 sh-utf8-cap))
+  (import browser_shell_text :only (esc-html-go esc-html-len clampi max-media-bytes plan-json report-json sh-build-error-page sh-card-json sh-count-pairs sh-dedup-newest-go sh-es-trim sh-fit-lib-quota sh-fmt-f64-2 sh-has-pair-url? sh-is-builtin-url? sh-is-svg? sh-json-scan-str-go sh-json-scan-val sh-json-skip-ws sh-lock-state-title sh-normalize-url-trimmed sh-nth-f64 sh-pairs-json sh-rekey-ctl-key sh-rekey-emit-order sh-remove-pair-go sh-starts-ci? sh-strip-http-prefix sh-strip-scripts-go sh-sum-f64 sh-utf8-cap))
 
   ;; Reject invalid host ranges before reading any input. Empty strings may use a null pointer.
   (def bad-input? ((ptr any) (n i64) (max-n i64)) -> bool
@@ -182,7 +182,7 @@
            (rai (json-bool-or os "reader_ai_lazy" t))
            (wt (json-str-or os "wasm_tier" ""))
            (tier-chip (if (or (lim/lim-se? wt "4-tier-lazy") (lim/lim-se? wt "3-tier-lazy"))
-                        (cat (cat (cat (cat (cat (cat "388 KiB Wasm32 (ImgDec:" (if img-on "64M" "idle")) " JS:") (if js-on "on" "idle")) " Media:") (if med-on "on" "idle")) ")")
+                        (cat (cat (cat (cat (cat (cat "403 KiB Wasm32 (ImgDec:" (if img-on "64M" "idle")) " JS:") (if js-on "on" "idle")) " Media:") (if med-on "on" "idle")) ")")
                         "Full Wasm32")))
       (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "[" (json/quote-str (cat "AlienBrowser v" ver))) ",") (json/quote-str (if v2 "ANET-v2 (60 obj) + AOSN1 #3" "ANET-5 + AOSN1 #3"))) ",") (json/quote-str (if conf "AOSD1 Tab SUB Confined" "AOSD1 Unconfined"))) ",") (json/quote-str (cat (str l4) " Lean 4 Proofs"))) ",") (json/quote-str (cat (str sec) " Security Assertions"))) ",") (json/quote-str (if opfs "AlienFS OPFS A/B CRC32C" "ADML-v1 WAL"))) ",") (json/quote-str (if rai "Reader AI (Opt-In Lazy)" "Reader Mode"))) ",") (json/quote-str tier-chip)) "]")))
 
@@ -263,9 +263,7 @@
                 (lt (sh-lock-state-title url via))
                 (tt0 (if (fx> (len tit) 0) tit (sh-strip-http-prefix url)))
                 (tt (if (fx> (len tt0) 0) tt0 "New Tab"))
-                (bh (or (lim/lim-se? url "") (lim/lim-se? url "about:home") (lim/lim-se? url "aml://home")
-                        (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "aml://"))
-                        (and (fx>= (len url) 6) (lim/lim-se? (sub url 0 6) "about:")))))
+                (bh (sh-is-builtin-url? url)))
            (write-out (cat (cat (cat (cat (cat (cat (cat (cat (cat (cat "{\"ok\":true,\"normalized\":" (json/quote-str norm)) ",\"lock_state\":") (json/quote-str (car lt))) ",\"lock_title\":") (json/quote-str (cdr lt))) ",\"tab_title\":") (json/quote-str tt)) ",\"is_builtin_history\":") (if bh "true" "false")) "}")
                       out-buf out-cap))))))
 

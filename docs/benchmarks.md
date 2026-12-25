@@ -2842,9 +2842,10 @@ The [Linux benchmarks](../bench/browser/README.md) use a 200-card page and a `12
 - **`AMLP1` update (60-run test):** The **7 us** estimate adds two separate measurements, not one end-to-end update.
   - Apply a `30 B` heading patch and update layout: `1 us`.
   - Repaint one dirty tile after a click: `6 us`.
-- **7 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
+- **8 Stripped Zero-Import Wasm32 Profiles & Native Mobile AOT:**
   - **[Wasm32 modules](../bench/browser/results.json)** (`gzip -9 -n`, zero imports, excluding fonts and demo content):
-    - Lean Web: `312.9 KiB`.
+    - Lean Web: `308.3 KiB`.
+    - Cold shell logic (`alien_browser_shell.wasm`, loaded beside Lean Web): `94.7 KiB` (`403.0 KiB` combined cold Wasm32).
     - Image decoder: `274.5 KiB`.
     - JavaScript worker: `274.7 KiB`.
     - Media and tools: `517.5 KiB`.

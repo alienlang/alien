@@ -123,10 +123,21 @@ export class AlienWasm {
 export const RECYCLE_BYTES = 201326592;
 let shell = null, shellMod = null;
 export const bindShellWasm = (w) => Boolean(shell = w);
-export async function bootShellWasm(buf) {
+export async function bootShellWasm(buf, requireProtocol = false) {
   const cand = await tryCompileAndValidateWebWasm(buf, REQUIRED_SHELL_EXPORTS);
-  if (cand) { shellMod = cand.mod; bindShellWasm(new AlienWasm(cand.inst.exports)); }
-  return !!cand;
+  if (!cand) return false;
+  const w = new AlienWasm(cand.inst.exports);
+  if (requireProtocol) {
+    try {
+      const ok = Boolean(
+        w.callStrJson("browser_shell_call_json", ["chrome", "{\"op\":\"reload\",\"loading\":false,\"hasDoc\":false}"]) === "none" &&
+        w.callStrJson("browser_shell_call_json", ["step", "{\"state\":{},\"ev\":{\"type\":\"noop\"}}"])?.state
+      );
+      if (!ok) return false;
+    } catch { return false; }
+  }
+  shellMod = cand.mod; bindShellWasm(w);
+  return true;
 }
 function liveShell() {
   if (shellMod && (shell.trapped || shell.memoryBytes() >= RECYCLE_BYTES)) {
