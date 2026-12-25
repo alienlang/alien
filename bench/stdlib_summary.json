@@ -405,6 +405,7 @@
   "suites_included": 38,
   "suites_skipped_schema": [
     "audio",
+    "multicore",
     "otel",
     "pdf",
     "pgo",
