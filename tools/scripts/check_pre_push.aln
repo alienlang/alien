@@ -48,6 +48,7 @@
 (import non_aln_scope :as nas)
 (import devtools.perf_guard_tradeoff :as pgt)
 (import devtools.perf_guard_verdict :as pgv)
+(import devtools.ci_coverage :as cicov)
 ;; ===========================================================================
 ;; Pure byte, suffix, and path classifiers (strictly tail-recursive, O(N))
 ;; ===========================================================================
@@ -239,7 +240,8 @@
         (equal-any-p p (list "Makefile" "lib/non_aln_scope.aln" "bench/perf_guard/tradeoff.json" "tools/scripts/check_pre_push.aln"
                 "tools/scripts/check_perf_guard.aln" "bench/verify/check-lean-extraction.aln" "tools/scripts/check-lean-extraction.aln"
                 "bench/verify/extraction_manifest.txt"
-                "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln")) (s/ends-with lo ".lean"))))
+                "tools/scripts/check-test-hygiene.aln" "tools/scripts/check-ml-rt-size.aln" "tools/scripts/sync-doc-links.aln"
+                "lib/devtools/ci_coverage.aln")) (s/ends-with lo ".lean"))))
 ;; True when path p is a generated benchmark result/summary/chart/README artifact under bench/ (outside bench/perf_guard/ and bench/verify/). Uses a strict positive allowlist for canonical generated outputs (`README.md`, `*.svg`, `results.json`, `*_results.json`, `*_summary.json`, `*_report.json`, `*_measurements.json`, `*_timings*.json`) while rejecting specs, verifier metadata, oracle/pin/fixture/config paths (in BOTH directory and filename components), and SHA-256-audited ML parity scorecards (`bench/ml/results_*.json`) so all integrity inputs stay review-gated.
 (def- bench-data-doc-p ((p str)) -> bool (let* ((lo (ascii-lower p)) (base (path-base lo)))
     (and (s/starts-with lo "bench/") (not (s/starts-with lo "bench/perf_guard/"))
@@ -1937,6 +1939,74 @@
                            (if (and (fx= (at r 0) 0) (fx> (len out) 0)) (print out) nil) 0) 0)))))) 0))
 ;; Prints every error line prefixed with "[FAIL] " and returns 1.
 (def- print-errs ((errs (list str))) -> i64 !io (if (null errs) 1 (progn (print (cat "  [FAIL] " (car errs))) (print-errs (cdr errs)))))
+;; True when path p can affect CI test-target / domain coverage invariants.
+(def- ci-coverage-trigger-p ((p str)) -> bool
+  (or (equal-any-p p (list "Makefile" ".github/workflows/multi-target.yml" "tools/ci/multi-target.yml"
+                           "tools/ci/ci_test_allowlist.sexp" "tools/ci/check_ci_coverage.aln" "lib/devtools/ci_coverage.aln"))
+      (s/starts-with p "tests/")
+      (s/starts-with p "tools/")))
+;; True when any path in `paths` affects CI test-target or domain coverage.
+(def- any-ci-coverage-trigger-p ((paths (list str))) -> bool
+  (cond ((null paths) nil) ((ci-coverage-trigger-p (car paths)) t) (t (any-ci-coverage-trigger-p (cdr paths)))))
+;; Read a single repo file from staged index (`rev == ""`) or commit `rev`, returning `(ok . text)`.
+(def- read-ci-cov-blob ((rev str) (path str)) -> (pair bool str) (!exec !try)
+  (let* ((spec (if (fx= (len rev) 0) (cat ":" path) (cat rev ":" path)))
+         (r (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "show" spec) "")))
+    (if (fx= (at r 0) 0) (cons t (at r 1)) (cons nil ""))))
+;; List all tracked `tests/` files from staged index (`rev == ""`) or commit `rev`.
+(def- list-ci-cov-test-files ((rev str)) -> (pair bool (list str)) (!exec !try)
+  (let ((r (if (fx= (len rev) 0)
+             (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-files" "-z" "--cached" "--" "tests/") "")
+             (sh/exec-cmd (list "git" "-c" "core.hooksPath=/dev/null" "ls-tree" "-r" "-z" "--name-only" rev "--" "tests/") ""))))
+    (if (fx= (at r 0) 0) (cons t (split-nul (at r 1))) (cons nil nil))))
+;; Load referenced runner `.aln` scripts from git into a `path -> text` map.
+(def- load-ci-cov-runners ((rev str) (paths (list str)) (m (map str str))) -> (map str str) (!exec !try)
+  (if (null paths) m
+    (let* ((p (car paths)) (r (read-ci-cov-blob rev p)))
+      (load-ci-cov-runners rev (cdr paths) (if (car r) (put m p (cdr r)) m)))))
+;; Prepend every CI coverage error onto `errs` with a clear `ci-coverage:` prefix.
+(def- push-ci-cov-errs ((c-errs (list str)) (errs (list str))) -> (list str)
+  (if (null c-errs) errs (push-ci-cov-errs (cdr c-errs) (cons (cat "ci-coverage: " (car c-errs)) errs))))
+;; Fail-closed CI target & test-domain coverage gate over staged index (`rev == ""`) or committed tree `rev`.
+;; Activates whenever the target tree (or `trusted-sha`) carries `.github/workflows/multi-target.yml` or
+;; `tools/ci/ci_test_allowlist.sexp` (preventing false positives in tiny synthetic git repos while failing closed
+;; if the allowlist is deleted or missing on any real Alien tree).
+(def- run-ci-coverage-check ((trusted-sha str) (rev str) (del-paths (list str)) (all-paths (list str)) (errs (list str))) -> (list str) (!exec !try)
+  (let* ((e0 (cond
+               ((contains-str-p del-paths "tools/ci/ci_test_allowlist.sexp")
+                (cons "forbidden deletion of tools/ci/ci_test_allowlist.sexp" errs))
+               ((contains-str-p del-paths "tools/ci/check_ci_coverage.aln")
+                (cons "forbidden deletion of tools/ci/check_ci_coverage.aln" errs))
+               ((contains-str-p del-paths "lib/devtools/ci_coverage.aln")
+                (cons "forbidden deletion of lib/devtools/ci_coverage.aln" errs))
+               (t errs))))
+    (if (not (any-ci-coverage-trigger-p all-paths))
+      e0
+      (let* ((r-yml (read-ci-cov-blob rev ".github/workflows/multi-target.yml"))
+             (r-al (read-ci-cov-blob rev "tools/ci/ci_test_allowlist.sexp"))
+             (tr-al (if (fx> (len trusted-sha) 0) (read-ci-cov-blob trusted-sha "tools/ci/ci_test_allowlist.sexp") (cons nil ""))))
+        (cond
+          ((and (not (car r-yml)) (not (car r-al)) (not (car tr-al))) e0)
+          ((not (car r-al))
+           (cons "ci-coverage: missing tools/ci/ci_test_allowlist.sexp (fail-closed)" e0))
+          (t
+           (let* ((r-mk (read-ci-cov-blob rev "Makefile"))
+                  (r-mir (read-ci-cov-blob rev "tools/ci/multi-target.yml"))
+                  (r-tf (list-ci-cov-test-files rev)))
+             (cond
+               ((not (car r-mk)) (cons "ci-coverage: cannot read Makefile from git" e0))
+               ((not (car r-yml)) (cons "ci-coverage: cannot read .github/workflows/multi-target.yml from git" e0))
+               ((not (car r-mir)) (cons "ci-coverage: cannot read tools/ci/multi-target.yml from git" e0))
+               ((not (car r-tf)) (cons "ci-coverage: cannot list tests/ from git" e0))
+               (t
+                (let* ((mk-r (cicov/parse-makefile-test-targets (cdr r-mk)))
+                       (all-rec (cicov/join-makefile-recipes (at mk-r 0) (at mk-r 2)))
+                       (refs0 (cicov/extract-aln-script-refs all-rec))
+                       (refs (if (s/contains all-rec "build/alien-test") (cons "tools/xa_run_tests.aln" refs0) refs0))
+                       (rtexts (load-ci-cov-runners rev refs (map)))
+                       (res (cicov/check-ci-coverage (cdr r-mk) (cdr r-yml) (cdr r-mir) (cdr r-al) (cdr r-tf) rtexts)))
+                  (if (at res 0) e0 (push-ci-cov-errs (at res 2) e0))))))))))))
+
 ;; Fast fail-closed pre-commit gate over staged index changes (`git diff --cached`). Resolves `--trusted-ref` (default `refs/remotes/origin/main`) UPFRONT before any success path or waiver, then batches `--literal-pathspecs` mode+SHA lookup (1 call) and SHA-verified `cat-file --batch` (1 call).
 (def- run-staged-gate ((trusted-ref str) (verify-lean-flag bool)) -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((tr-name (if (fx> (len (s/trim trusted-ref)) 0) trusted-ref "refs/remotes/origin/main"))
@@ -1970,7 +2040,8 @@
                      (e5 (cond ((contains-str-p del-paths bud) (cons (cat "forbidden deletion of " bud) e4))
                            ((contains-str-p all-paths bud) (run-staged-budget-check tr-sha e4)) (t e4)))
                      (e6 (check-staged-tradeoff-policy tr-sha del-paths all-paths e5))
-                     (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6)) (errs (reverse e7))) (if (null errs)
+                     (e6b (run-ci-coverage-check tr-sha "" del-paths all-paths e6))
+                     (e7 (run-staged-lean-extract-check tr-sha live-paths del-paths all-paths modes shas verify-lean e6b)) (errs (reverse e7))) (if (null errs)
                   (progn (print (cat "[PASS] check_pre_push (--staged): " (str (len all-paths)) " staged file(s), 0 violations")) (loc-advisory-step "" "" t))
                   (progn (print (cat "[FAIL] check_pre_push (--staged): " (str (len errs)) " violation(s):")) (print-errs errs)))))))))))
 ;; Complete fail-closed pre-push gate over `<base>..<head>`. Pins validator code strictly via `--trusted-ref` (default `refs/remotes/origin/main`, FAILS CLOSED if unresolved -- never falls back to `--base` or candidate code!), batches mode+SHA & blob reads, and runs history/trailer checks first.
@@ -2027,7 +2098,8 @@
                        (e4b (if (and bud-changed end-pol-act (not (contains-str-p del-paths "bench/perf_guard/budgets.json"))
                                      (or (not (verify-regular-budget-blob-p bud-base)) (not (verify-regular-budget-blob-p head-sha))))
                               (cons "bench/perf_guard/budgets.json must be a regular git blob (symlinks/missing forbidden)" e4) e4))
-                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4b))
+                       (e4c (run-ci-coverage-check trusted-sha head-sha del-paths all-paths e4b))
+                       (e5 (run-committed-tool-checks trusted-sha bud-base head-sha check-paths del-paths all-paths blobs layout run-legacy-bud verify-lean e4c))
                        (errs (reverse e5))) (if (null errs) (progn (print (cat "[PASS] check_pre_push (" (sub bud-base 0 10) ".." (sub head-sha 0 10) "): "
                                   (str (len all-paths)) " changed file(s), 0 violations"))
                                 (loc-advisory-step mb-sha head-sha nil)
@@ -2698,8 +2770,10 @@
                           (three-llm-path-p "lib/perf_guard_tradeoff.aln") (three-llm-path-p "lib/perf_guard_verdict.aln")
                           (three-llm-path-p "lib/devtools/perf_guard_tradeoff.aln") (three-llm-path-p "lib/devtools/perf_guard_verdict.aln")
                           (three-llm-path-p "tools/scripts/perf_guard/catalog.aln")
+                          (three-llm-path-p "lib/devtools/ci_coverage.aln") (three-llm-path-p "tools/ci/check_ci_coverage.aln")
+                          (three-llm-path-p "tools/ci/ci_test_allowlist.sexp") (three-llm-path-p ".github/workflows/multi-target.yml")
                           (three-llm-path-p "tools/scripts/check_pre_push.aln") (three-llm-path-p "Makefile"))
-                     "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, gate, proofs, & Makefile" f6))
+                     "3-LLM security scope covers os_boot_sig, os_hal_tpm, os_net_entropy_{host,hal}, os_*_access, web/*, perf_guard, ci_coverage, gate, proofs, & Makefile" f6))
          (f8 (st-chk-bench-exempt (st-chk (and (equal (check-review-trailer "a" "" nil nil) "") (fx> (len (check-review-trailer "a" "" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By:" t nil)) 0)
                           (fx> (len (check-review-trailer "a" "Reviewed-By: gemini-1.0-pro, claude-2, gpt-3.5-turbo (0C/0H/0M)" t t)) 0)
@@ -2717,7 +2791,7 @@
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6-luna (0C/0H/0M)" t t) "")
                           (equal (check-review-trailer "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.1-sol (0C/0H/0M)" t t) ""))
                      "Reviewed-By: enforces exact 3-LLM designated panel on critical paths while allowing frontier IDs on standard code" f7)))
-         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff f8b)))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
+         (f8b (st-chk (and (equal (doc-root-violation-msg "docs/README.md") "") (equal (doc-root-violation-msg "docs/CHANGELOG.md") "") (equal (doc-root-violation-msg "docs/designs/README.md") "") (equal (doc-root-violation-msg "docs/web.md") "") (equal (doc-root-violation-msg "docs/agent-roles/perf.md") "") (fx> (len (doc-root-violation-msg "docs/agent-roles-x/perf.md")) 0) (equal (doc-root-violation-msg "docs/designs/web/alien-web-wave8-design.md") "") (equal (doc-root-violation-msg "docs/reports/README.md") "") (equal (doc-root-violation-msg "docs/reports/audit-2026-12-23.md") "") (fx> (len (doc-root-violation-msg "docs/reports/BAD.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/sub/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/.md")) 0) (fx> (len (doc-root-violation-msg "docs/REPORTS/a.md")) 0) (fx> (len (doc-root-violation-msg "docs/reports/a.MD")) 0) (fx> (len (doc-root-violation-msg "docs/FOO-DESIGN.md")) 0) (fx> (len (doc-root-violation-msg "docs/foo.MD")) 0) (fx> (len (doc-root-violation-msg "docs/my_guide.md")) 0) (fx> (len (doc-root-violation-msg "docs/wave-t22.md")) 0) (fx> (len (doc-root-violation-msg "docs/phase2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v2.md")) 0) (fx> (len (doc-root-violation-msg "docs/os-v5-spec.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/os/FOO.md")) 0) (fx> (len (doc-root-violation-msg "docs/designs/bogus/foo.md")) 0) (fx> (len (doc-root-violation-msg "docs/plans/wave-x-design.md")) 0) (md-table-line-p "note \\` <table><tr><td>x</td></tr></table> `" nil) (md-table-line-p "<div>` <table><tr><td>x</td></tr></table> `</div>" nil) (md-table-line-p "<table><tr><td>x</td></tr></table>" nil) (md-table-line-p "<table border=1>" nil) (md-table-line-p "note ` <table><tr><td>x</td></tr></table>" nil) (md-table-line-p "``a`b`` <table border=1>" nil) (md-table-line-p "see `x` then ` <table>" nil) (md-table-line-p "`<table><tr><td>x</td></tr></table>`" nil) (md-table-line-p "a <span title=x> <table><tr><td>x</td></tr></table> `" nil) (not (md-table-line-p "path `<table_dir>` and `<table_name>`" nil))) "doc-root/designs kebab guardrail & fail-closed HTML table tag check pass" f8)) (f9 (st-chk-legacy-archive (st-chk-tradeoff (st-chk (fx= (cicov/run-self-test) 0) "fail-closed ci_coverage self-test suite passes (37/37 positive & negative mutants)" f8b))))) (print (if (fx= f9 0) "check_pre_push self-test: ALL PASSED" (cat "check_pre_push self-test: " (str f9) " FAILED"))) f9))
 ;; Self-test verifying differential 5-bucket `catalog.aln` enrollment (`cur \ tr`): newly added `compile-catalog*` stems enroll BOTH `size.<stem>.bytes` and `compile.<stem>.insns`, comment-only edits enroll nothing, and `.gz9` is strictly host-only via `gz-outputs`.
 (def- st-chk-cat-enroll ((fails i64)) -> i64 !io
   (let* ((base-s "(module catalog\n  (def- compile-catalog-v1 () -> (list any) (list (vec \"hello_o1_x64\")))\n  (def gz-outputs () -> (list str) (list \"hello_o1_wasm32\")))\n")

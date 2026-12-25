@@ -5367,20 +5367,42 @@
         ((has seen x) (expand-sections-loop (cdr xs) seen acc))
         (t (expand-sections-loop (cdr xs) (put seen x t) (cons x acc)))))))
 
-;; Parse leading --fast, --full, --jobs N / -j N flags, returning #(jobs fast-mode remaining-sections err-msg).
-(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool)) -> (tuple i64 bool (list str) str)
+;; Select every section whose 0-based index satisfies `idx mod n == k` (deterministic round-robin sharding).
+(def- shard-sections-loop ((xs (list str)) (idx i64) (k i64) (n i64) (acc (list str))) -> (list str)
+  (if (null xs)
+    (reverse acc)
+    (shard-sections-loop (cdr xs) (fx+ idx 1) k n
+      (if (fx= (fxmod idx n) k) (cons (car xs) acc) acc))))
+
+;; Parse a strictly bounded small unsigned decimal integer (`lo <= v <= hi`) without BigInt overflow (`nil` on bad input).
+(def- parse-small-uint ((s str) (lo i64) (hi i64)) -> (? i64)
+  (if (or (fx= (len s) 0) (fx> (len s) 4) (not (s/digits-p s)))
+    nil
+    (let ((v (s/parse-uint s)))
+      (if (and (not (null v)) (fx>= v lo) (fx<= v hi)) v nil))))
+
+;; Parse leading --fast, --full, --jobs N / -j N, --shard K N flags -> #(jobs fast shard-k shard-n sections err).
+(def- parse-pkg-flags ((args (list str)) (jobs i64) (fast bool) (sk i64) (sn i64)) -> (tuple i64 bool i64 i64 (list str) str)
   (cond
-    ((null args) (vec jobs fast nil ""))
-    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t))
-    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil))
+    ((null args) (vec jobs fast sk sn nil ""))
+    ((equal (car args) "--fast") (parse-pkg-flags (cdr args) jobs t sk sn))
+    ((equal (car args) "--full") (parse-pkg-flags (cdr args) jobs nil sk sn))
     ((or (equal (car args) "--jobs") (equal (car args) "-j"))
      (if (null (cdr args))
-       (vec jobs fast nil "missing integer argument for --jobs")
-       (let ((n (s/parse-uint (cadr args))))
-         (if (or (null n) (fx< n 1) (fx> n 64))
-           (vec jobs fast nil "invalid --jobs value (expected 1..64)")
-           (parse-pkg-flags (cddr args) n fast)))))
-    (t (vec jobs fast args ""))))
+       (vec jobs fast sk sn nil "missing integer argument for --jobs")
+       (let ((n (parse-small-uint (cadr args) 1 64)))
+         (if (null n)
+           (vec jobs fast sk sn nil "invalid --jobs value (expected 1..64)")
+           (parse-pkg-flags (cddr args) n fast sk sn)))))
+    ((equal (car args) "--shard")
+     (if (or (null (cdr args)) (null (cddr args)))
+       (vec jobs fast sk sn nil "missing K N integer arguments for --shard")
+       (let ((nv (parse-small-uint (nth 2 args) 1 64))
+             (kv (parse-small-uint (cadr args) 0 63)))
+         (if (or (null nv) (null kv) (fx>= kv nv))
+           (vec jobs fast sk sn nil "invalid --shard K N (expected 1 <= N <= 64 and 0 <= K < N)")
+           (parse-pkg-flags (cdr (cddr args)) jobs fast kv nv)))))
+    (t (vec jobs fast sk sn args ""))))
 
 ;; Parse "=== Test Summary: P passed, F failed ===" from captured output, returning (pass . fail) or (-1 . 1).
 (def- parse-summary-counts ((lines (list str)) (res (pair i64 i64))) -> (pair i64 i64)
@@ -5514,7 +5536,8 @@
         2)
       (run-inner (cdr args) cid))))
 
-;; Entry point: supports --fast/--full/--jobs N (and PKG_TEST_JOBS / PKG_TEST_FAST env defaults);
+;; Entry point: supports --fast/--full/--jobs N/--shard K N (0 <= K < N <= 64; round-robin over expanded sections,
+;; failing closed with exit 2 on invalid args or empty shard) and PKG_TEST_JOBS / PKG_TEST_FAST env defaults;
 ;; dispatches multi-suite runs in parallel via sh/run-parallel when jobs > 1.
 (def xa-cli-main () (!io !fs !fs-ro !exec !actors !try !dyn)
   (let ((argv (cdr (sys-argv))))
@@ -5525,22 +5548,30 @@
        (run-inner-chunk (cdr argv)))
       (t
        (let* ((env-jobs-s (or (sh/getenv "PKG_TEST_JOBS") ""))
-              (env-jobs-v (if (equal env-jobs-s "") nil (s/parse-uint env-jobs-s)))
-              (def-jobs (if (and (not (null env-jobs-v)) (fx>= env-jobs-v 1) (fx<= env-jobs-v 64)) env-jobs-v 1))
+              (env-jobs-v (parse-small-uint env-jobs-s 1 64))
+              (def-jobs (if (null env-jobs-v) 1 env-jobs-v))
               (def-fast (equal (or (sh/getenv "PKG_TEST_FAST") "") "1"))
-              (parsed (parse-pkg-flags argv def-jobs def-fast))
+              (parsed (parse-pkg-flags argv def-jobs def-fast 0 1))
               (jobs (at parsed 0))
               (fast (at parsed 1))
-              (secs0 (at parsed 2))
-              (err (at parsed 3))
-              (secs (if (pairp secs0) secs0 (list "all"))))
+              (sk (at parsed 2))
+              (sn (at parsed 3))
+              (secs0 (at parsed 4))
+              (err (at parsed 5))
+              (secs-raw (if (pairp secs0) secs0 (list "all"))))
          (if (not (equal err ""))
            (progn (print-err (cat "Error: " err)) 2)
            (let* ((indexed (index-chunks-down 10 (map) (map)))
                   (idx (car indexed))
-                  (cmap (cdr indexed)))
+                  (cmap (cdr indexed))
+                  (valid-raw (valid-sections-in-idx-p secs-raw idx t))
+                  (secs (if (and valid-raw (fx> sn 1))
+                          (shard-sections-loop (expand-sections-loop secs-raw (map) nil) 0 sk sn nil)
+                          secs-raw)))
              (cond
-               ((not (valid-sections-in-idx-p secs idx t)) (run-inner secs 0))
+               ((not valid-raw) (run-inner secs-raw 0))
+               ((null secs)
+                (progn (print-err (cat "Error: shard " (str sk) "/" (str sn) " selected 0 sections")) 2))
                ((and (fx> jobs 1) (or (equal secs (list "all")) (fx> (len secs) 1)))
                 (run-parallel-sections secs jobs fast cmap))
                (t (run-counted secs fast cmap))))))))))
@@ -5556,7 +5587,7 @@
     (cond
       ((not (valid-sections-in-idx-p sections idx (fx= cid 0)))
        (progn
-         (print-err "usage: tests/run_pkg_test.aln [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
+         (print-err "usage: tests/run_pkg_test.aln [--fast|--full] [--jobs N] [--shard K N] [all|pkg|fs|pure|eccqr|os|fastpaths|lsp|mcp|prop|regex|deflate|gzip_checked|zstd|lz4|lz4_checked|bzip2xz|bzip2_checked|xz_checked|crypto|cryptoproto|wasm|archive|sql|webauth|toml|graph|graph_comm|diff|datetime|markdown|semver|http1|base64|csv|template|glob|cbor|xml|cidr|jsonpath|yaml|uri|msgpack|protobuf|dns|graphql|asn1|quic|sketch|mime|cron|ml|unicode|thrift|snappy|parquet|dw|png|png_checked|jpeg|image|gif|gif_checked|webp|webp_checked|media|sqlite|git|flatbuffers|arrow|pdf|fft|linalg|autodiff|ann|stats|trees|binfmt|bpe|audio|tsdb|search|xlsx|raster|x509|automata|raft|ropecrdt|tls13|http2|jwt|ssh_checked|elf_checked|pe_checked|macho_checked|ogg_checked|jpeg_checked|peg|scicomp|vision|pathfind|cas|dsp|html5|jsonschema|datalog|vector|textidx|audio_rt|cose_checked|multipart_checked|tar_checked|zip_checked|wav_checked|bmp_checked|zstd_checked|flac_checked|ttf_checked|snappy_checked|sqlite_checked|stack_depth] ...")
          2))
       ((or (null repo-dir) (not (sh/file-p (sh/path-join repo-dir "tests/tooling/pkg_test.aln"))))
        (progn
