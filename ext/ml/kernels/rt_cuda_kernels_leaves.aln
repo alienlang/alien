@@ -6,7 +6,7 @@
 ;;; ld.so.cache candidate scanning, and PTX entry parameter counting (ck_as_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
 
-;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_kernels.h).
+;; Flat descriptor layouts and vector parameter binding. C pins only the shared fields.
 (def xa-ck-layout-src ()
   '(
     (struct-layout CkCmdlineSt
@@ -50,15 +50,90 @@
       (out_rank i64) (inner i64) (outer_rows i64) (eff_in_off i64)
       (eff_out_off i64) (eff_n i64) (err_code i64))
 
+    ;; Slot in the module binding table, grid/block geometry, then 12 borrowed parameter addresses.
+    (struct-layout CkDispatch (fn i64) (gx i64) (gy i64) (bx i64) (by i64))
+
     (struct-layout CkVecOpPlan
       (kind i64) (mode i64) (swap i64) (rows i64)
       (cols i64) (a_numel i64) (b_numel i64) (pa i64)
       (pb i64) (po i64) (op_code i64) (total i64)
-      (gx i64) (gy i64) (err_code i64) (pad i64))))
+      (gx i64) (gy i64) (err_code i64) (out_n i64))
+
+    ;; Validate the grid before publishing a driver call. Addresses borrow the caller's plan until launch.
+    (def- ck_dispatch ((out (slice u8 mut)) (fn i64) (gx i64) (gy i64) (bx i64) (by i64)) -> i64
+      (if (or (< (len out) 136) (u> (- gx 1) 2147483646) (u> (- gy 1) 65534)) (return -1))
+      (field-put! CkDispatch fn out 0 fn)
+      (field-put! CkDispatch gx out 0 gx)
+      (field-put! CkDispatch gy out 0 gy)
+      (field-put! CkDispatch bx out 0 bx)
+      (field-put! CkDispatch by out 0 by)
+      (return 0))
+
+    ;; Select one of the 14 vec bindings and emit just its argument list, not six competing arrays.
+    ;; The output address becomes known after allocation; only an unaligned result needs scalar geometry.
+    (def ck_as_vec_launch ((p (slice u8 mut)) (base i64) (po i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len p) 128) (< (len out) 136) (= base 0) (u> base -128)) (return -1))
+      (let* ((k i64 (field-get CkVecOpPlan kind p 0)) (oc i64 (field-get CkVecOpPlan op_code p 0))
+             (gx i64 (field-get CkVecOpPlan gx p 0)) (gy i64 1))
+        (if (u> k 5) (return -1))
+        (field-put! CkVecOpPlan po p 0 po)
+        (if (or (= k 1) (= k 3)) (set! gy (field-get CkVecOpPlan gy p 0)))
+        (if (and (<= k 2) (!= (bit-and po 15) 0))
+          (let ((work i64 (if (= k 1) (field-get CkVecOpPlan cols p 0) (field-get CkVecOpPlan total p 0)))
+                (cap i64 (if (= k 1) 4096 131072)))
+            (set! gx (if (= work 0) 1 (if (u> work (shl cap 8)) cap (+ 1 (shr (- work 1) 8)))))))
+        (if (or (u> (- gx 1) 2147483646) (u> (- gy 1) 65534)) (return -1))
+        (field-put! CkDispatch gx out 0 gx)
+        (field-put! CkDispatch gy out 0 gy)
+        (field-put! CkDispatch bx out 0 (if (>= k 4) 128 256))
+        (field-put! CkDispatch by out 0 1)
+        (if (= k 3)
+          (progn
+            (field-put! CkDispatch fn out 0 9)
+            (put-u64! out 40 (+ base (offsetof CkVecOpPlan po)))
+            (put-u64! out 48 (+ base (offsetof CkVecOpPlan rows)))
+            (return 0)))
+        (put-u64! out 40 (+ base (offsetof CkVecOpPlan pa)))
+        (if (< k 2)
+          (progn
+            (if (u> oc (- 4 k)) (return -1))
+            (put-u64! out 48 (+ base (offsetof CkVecOpPlan pb)))
+            (put-u64! out 56 (+ base (offsetof CkVecOpPlan po)))
+            (if (= k 0)
+              (progn
+                (field-put! CkDispatch fn out 0 oc)
+                (put-u64! out 64 (+ base (offsetof CkVecOpPlan total)))
+                (return 0)))
+            (field-put! CkDispatch fn out 0 5)
+            (put-u64! out 64 (+ base (offsetof CkVecOpPlan rows)))
+            (put-u64! out 72 (+ base (offsetof CkVecOpPlan cols)))
+            (put-u64! out 80 (+ base (offsetof CkVecOpPlan mode)))
+            (put-u64! out 88 (+ base (offsetof CkVecOpPlan op_code)))
+            (put-u64! out 96 (+ base (offsetof CkVecOpPlan swap)))
+            (return 0)))
+        (put-u64! out 48 (+ base (offsetof CkVecOpPlan po)))
+        (if (= k 2)
+          (progn
+            (if (u> oc 2) (return -1))
+            (field-put! CkDispatch fn out 0 (+ 6 oc))
+            (put-u64! out 56 (+ base (offsetof CkVecOpPlan total)))
+            (return 0)))
+        (if (and (= k 5) (u> oc 1)) (return -1))
+        (field-put! CkDispatch fn out 0 (if (= k 4) 13 12))
+        (put-u64! out 56 (+ base (offsetof CkVecOpPlan rows)))
+        (put-u64! out 64 (+ base (offsetof CkVecOpPlan cols)))
+        (if (= k 5) (put-u64! out 72 (+ base (offsetof CkVecOpPlan op_code))))
+        (return 0)))))
 
 ;; Core unsigned arithmetic, allocation alignment, grid sizing, refcount table, and parsers.
 (def xa-ck-util-src ()
   '(
+    ;; Encode a successfully queried compute capability for w8b_ck_init_classify. Driver
+    ;; outputs can be arbitrary signed ints on failure, so check both bounds before shifting.
+    (def ck_as_cc ((ok i64) (major i64) (minor i64)) -> i64
+      (if (or (= ok 0) (< major 1) (> major 99) (u> minor 9)) (return 0))
+      (return (+ 65536 (+ (shl major 8) minor))))
+
     ;; Total trap-free unsigned 64-bit integer division (O(1) shift on power-of-two den).
     (def- ck_u64_div ((num i64) (den i64)) -> i64
       (if (= den 0) (return 0))
@@ -82,6 +157,12 @@
       (if (u> nbytes -256) (return nbytes))
       (return (bit-and (+ nbytes 255) -256)))
 
+    ;; Built-in 256-thread launches avoid general unsigned division. Round down after subtracting
+    ;; one so the result saturates correctly even at UINT64_MAX.
+    (def- ck_grid_256 ((work i64)) -> i64
+      (if (= work 0) (return 1))
+      (return (if (u> work 33554432) 131072 (+ 1 (shr (- work 1) 8)))))
+
     ;; 1-D grid block count matching rt_cuda_grid_1d (capped=0) and rt_cuda_grid_1d_capped (capped=1).
     (def ck_as_grid_1d ((work i64) (bx i64) (capped i64)) -> i64
       (if (or (= work 0) (= bx 0)) (return 1))
@@ -89,6 +170,24 @@
         (if (u> blocks 2147483647) (set! blocks 2147483647))
         (if (and (!= capped 0) (u> blocks 131072)) (set! blocks 131072))
         (return blocks)))
+
+    ;; A late misaligned allocation invalidates both half vectorization routes. Undo the exact
+    ;; vec8 scaling (all affected strides were multiples of eight), leaving scalar bounds intact.
+    (def- ck_half_scalar ((p (slice u8 mut)) (rank i64) (fast i64) (n i64)) -> i64
+      (if (= fast 2)
+        (let ((last i64 (shl (- rank 1) 3)) (d i64 0))
+          (put-u64! p (+ 152 last) (shl (load-u64 p (+ 152 last)) 3))
+          (while (< d last)
+            (put-u64! p (+ 216 d) (shl (load-u64 p (+ 216 d)) 3))
+            (put-u64! p (+ 280 d) (shl (load-u64 p (+ 280 d)) 3))
+            (set! d (+ d 8)))))
+      (field-put! CkStridedPlan fast_path p 0 0)
+      (field-put! CkStridedPlan out_rank p 0 rank)
+      (field-put! CkStridedPlan eff_n p 0 n)
+      (field-put! CkStridedPlan eff_in_off p 0 (field-get CkStridedPlan in_off p 0))
+      (field-put! CkStridedPlan eff_out_off p 0 (field-get CkStridedPlan out_off p 0))
+      (field-put! CkStridedPlan gx p 0 (call-leaf ck_as_grid_1d n 256 1))
+      (return 0))
 
     ;; Per-DSO reference table update (64 entries of {u64 handle, i64 refs}); returns remaining refs.
     (def ck_as_dl_ref_step ((tbl (slice u8 mut)) (handle i64) (is_inc i64)) -> i64
@@ -271,7 +370,7 @@
         (put! out (+ pos rlen) 0)
         (return (+ pos rlen))))
 
-    ;; Returns 1 iff glibc version ver < 2.37 (or malformed, failing safe) matching rt_cuda_parse_glibc_legacy_hwcaps.
+    ;; Keep legacy hwcaps paths for glibc before 2.37 or a malformed version (fail closed).
     (def ck_as_parse_glibc_legacy ((ver (slice u8))) -> i64
       (let ((n i64 (len ver)) (p i64 0) (maj i64 0) (min i64 0))
         (if (or (= n 0) (< (at ver 0) 48) (> (at ver 0) 57)) (return 1))
@@ -424,9 +523,34 @@
             (set! ign (call-leaf ck_apply_mask_tok st ml))))
         (return (if (!= (field-get CkCmdlineSt prepend_overflow st 0) 0) 0 1))))))
 
-;; /etc/ld.so.cache scanner and dirname / /proc/self/maps line helpers.
+;; ISA cache key packing, /etc/ld.so.cache scanning and directory helpers.
 (def xa-ck-ldcache-src ()
   '(
+    ;; Pack raw x86 CPUID snapshots in the C11 cache key's historical order. Omit leaf 1 EBX
+    ;; (per-core APIC ID); keep XCR0 and only supported subleaves. The largest result is 25 words.
+    (def ck_as_x86_key ((raw (slice u8)) (dst (slice u8 mut))) -> i64
+      (if (or (< (len raw) 140) (< (len dst) 128)) (return -1))
+      (put-u32! dst 0 134)
+      (let ((top i64 (load-u32 raw 0)) (ext i64 (load-u32 raw 128)) (pos i64 40))
+        (if (= top 0) (return 1))
+        (put-u64! dst 4 (load-u64 raw 0))
+        (put-u64! dst 12 (load-u64 raw 8))
+        (put-u32! dst 20 (load-u32 raw 16))
+        (put-u64! dst 24 (load-u64 raw 24))
+        (put-u64! dst 32 (load-u64 raw 132))
+        (if (>= top 7)
+          (let ((end i64 (if (= (load-u32 raw 32) 0) 56 72)))
+            (while (< pos end)
+              (put-u64! dst pos (load-u64 raw (- pos 8)))
+              (set! pos (+ pos 8)))))
+        (if (>= top 13) (progn (put-u32! dst pos (load-u32 raw 64)) (set! pos (+ pos 4))))
+        (if (>= top 36) (progn (put-u64! dst pos (load-u64 raw 80)) (set! pos (+ pos 8))))
+        (put-u32! dst pos ext)
+        (set! pos (+ pos 4))
+        (if (>= ext 2147483649) (progn (put-u64! dst pos (load-u64 raw 104)) (set! pos (+ pos 8))))
+        (if (>= ext 2147483656) (progn (put-u32! dst pos (load-u32 raw 116)) (set! pos (+ pos 4))))
+        (return (shr pos 2))))
+
     ;; Scans /etc/ld.so.cache buffer from cur_pos for next libcuda.so.1 candidate path.
     ;; Writes {cand_off, next_pos} into out[0..16] and returns 1 if found, 0 if exhausted.
     (def ck_as_ld_cache_next ((buf (slice u8)) (cur_pos i64) (out (slice u8 mut))) -> i64
@@ -485,9 +609,66 @@
       (if (= (bit-and flags 24) 24) (return 2))
       (return 0))))
 
-;; PTX .entry parameter counter (comment/string-aware, zero string literals).
+;; Strided PTX argument and DMA binding, and comment/string-aware .entry parameter counting.
 (def xa-ck-ptx-src ()
   '(
+    ;; Translate a contiguous f32 copy into byte units, rejecting both multiplication and device span wrap.
+    (def- ck_dma_plan ((p (slice u8 mut)) (src i64) (dst i64) (n i64)) -> i64
+      (let ((i i64 (field-get CkStridedPlan in_off p 0)) (o i64 (field-get CkStridedPlan out_off p 0))
+            (lim i64 2305843009213693951))
+        (if (or (u> i lim) (u> o lim) (u> n lim) (!= n (field-get CkStridedPlan inner p 0))
+                (u> (- (shl (+ i n) 2) 1) (- -1 src)) (u> (- (shl (+ o n) 2) 1) (- -1 dst))) (return -1))
+        (field-put! CkStridedPlan eff_in_off p 0 (+ src (shl i 2)))
+        (field-put! CkStridedPlan eff_out_off p 0 (+ dst (shl o 2)))
+        (field-put! CkStridedPlan eff_n p 0 (shl n 2))
+        (return 1)))
+
+    ;; Finalize a nonempty validated plan once. Route 0 is half; f32 uses c9e_stride_route
+    ;; (1 DMA, 2 magic u32, 3 generic). Narrow PTX scalars borrow the low word on little-endian hosts.
+    (def ck_as_stride_launch ((p (slice u8 mut)) (base i64) (src i64) (dst i64) (route i64)
+                              (out (slice u8 mut))) -> i64
+      (if (or (< (len p) 440) (< (len out) 136) (= base 0) (u> base -440)) (return -1))
+      (let ((r i64 (field-get CkStridedPlan rank p 0)) (fast i64 (field-get CkStridedPlan fast_path p 0))
+            (mode i64 (field-get CkStridedPlan mode p 0)) (n i64 (field-get CkStridedPlan iter_n p 0)))
+        (if (or (< r 1) (> r 8) (<= n 0) (u> fast 2) (u> mode 1) (u> route 3)
+                (!= mode (if (= route 0) 0 1))) (return -1))
+        (if (= route 1)
+          (progn
+            (if (!= fast 1) (return -1))
+            (return (call-leaf ck_dma_plan p src dst n))))
+        (field-put! CkStridedPlan in_ptr p 0 src)
+        (field-put! CkStridedPlan out_ptr p 0 dst)
+        (put-u64! out 40 (+ base (offsetof CkStridedPlan in_ptr)))
+        (put-u64! out 48 (+ base (offsetof CkStridedPlan out_ptr)))
+        (if (= mode 0)
+          (progn
+            (if (and (!= fast 0) (!= (bit-and (bit-or src dst) 15) 0))
+              (set! fast (call-leaf ck_half_scalar p r fast n)))
+            (put-u64! out 56 (+ base (offsetof CkStridedPlan eff_n)))
+            (if (!= fast 1)
+              (progn
+                (put-u64! out 64 (+ base (offsetof CkStridedPlan eff_in_off)))
+                (put-u64! out 72 (+ base (offsetof CkStridedPlan eff_out_off)))
+                (put-u64! out 80 (+ base (offsetof CkStridedPlan out_rank)))
+                (put-u64! out 88 (+ base 152))
+                (put-u64! out 96 (+ base 216))
+                (put-u64! out 104 (+ base 280))))
+            (return (call-leaf ck_dispatch out (if (= fast 1) 10 11) (field-get CkStridedPlan gx p 0) 1 256 1))))
+        (if (!= (if (= route 2) 1 0) (if (= fast 2) 1 0)) (return -1))
+        (put-u64! out 56 (+ base (offsetof CkStridedPlan outer_rows)))
+        (put-u64! out 64 (+ base (offsetof CkStridedPlan inner)))
+        (put-u64! out 72 (+ base (offsetof CkStridedPlan in_off)))
+        (put-u64! out 80 (+ base (offsetof CkStridedPlan out_off)))
+        (put-u64! out 88 (+ base (offsetof CkStridedPlan out_rank)))
+        (put-u64! out 96 (+ base (if (= route 2) 344 152)))
+        (put-u64! out 104 (+ base (if (= route 2) 376 216)))
+        (put-u64! out 112 (+ base (if (= route 2) 408 280)))
+        (put-u64! out 120 (+ base 216))
+        (put-u64! out 128 (+ base 280))
+        ;; Contiguous rows without a DMA entry still need one CTA for the generic rank-zero loop.
+        (return (call-leaf ck_dispatch out (if (= route 2) 11 10)
+                           (if (= fast 1) 1 (field-get CkStridedPlan gx p 0)) 1 32 8))))
+
     ;; Returns 1 if byte c is ASCII PTX identifier char [A-Za-z0-9_$].
     (def- ck_ptx_id_p ((c i64)) -> i64
       (if (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90))
@@ -1099,9 +1280,15 @@
 ;; Half-cast planner and overflow / dense-cover helpers.
 (def xa-ck-half-src ()
   '(
-    ;; Maps (src_dt, dst_dt) to legacy half kernel id (0..10, -1 invalid), vec_shift, and gx.
-    (def ck_as_plan_half_cast ((plan (slice u8 mut))) -> i64
-      (if (< (len plan) (sizeof CkHalfCastPlan)) (return -1))
+    ;; The cast fast path returns positive on submission, negative on failure. Never retry a failed launch.
+    (def ck_as_cast_action ((rc i64) (n i64)) -> i64
+      (if (< rc 0) (return -1))
+      (return (if (and (= rc 0) (!= n 0)) 1 0)))
+
+    ;; Map dtypes and pack the fixed three-argument launch in the same pass. With a zero base
+    ;; the preallocation check needs only the plan, so the output slice is never accessed.
+    (def ck_as_half_launch ((plan (slice u8 mut)) (base i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len plan) (sizeof CkHalfCastPlan)) (u> base -72) (and (!= base 0) (< (len out) 136))) (return -1))
       (let* ((s i64 (field-get CkHalfCastPlan src_dt plan 0))
              (d i64 (field-get CkHalfCastPlan dst_dt plan 0))
              (fid i64 -1) (vsh i64 0))
@@ -1126,9 +1313,24 @@
                (al16 i64 (if (= (bit-and (bit-or in_p out_p) 15) 0) 1 0))
                (w0 i64 (shr n vsh))
                (work i64 (if (and (> vsh 0) (!= al16 0)) (if (u> w0 0) w0 1) n)))
-          (field-put! CkHalfCastPlan gx plan 0 (call-leaf ck_as_grid_1d work 256 1))
-          (field-put! CkHalfCastPlan err plan 0 0)
-          (return 0))))
+          (let ((gx i64 (if (= work 0) 1 (if (u> work 33554432) 131072 (+ 1 (shr (- work 1) 8))))))
+            (field-put! CkHalfCastPlan gx plan 0 gx)
+            (field-put! CkHalfCastPlan err plan 0 0)
+            (if (= base 0) (return 0))
+            (field-put! CkDispatch fn out 0 fid)
+            (field-put! CkDispatch gx out 0 gx)
+            (field-put! CkDispatch gy out 0 1)
+            (field-put! CkDispatch bx out 0 256)
+            (field-put! CkDispatch by out 0 1)
+            (put-u64! out 40 (+ base (offsetof CkHalfCastPlan in_p)))
+            (put-u64! out 48 (+ base (offsetof CkHalfCastPlan out_p)))
+            (put-u64! out 56 (+ base (offsetof CkHalfCastPlan n)))
+            (return 0)))))
+
+    ;; Preserve the 72-byte plan-only ABI for preallocation and direct callers.
+    (def ck_as_plan_half_cast ((plan (slice u8 mut))) -> i64
+      (local-buf unused 1)
+      (return (call-leaf ck_as_half_launch plan 0 unused)))
 
     ;; Signed 64-bit mul overflow check: returns 1 iff a * b overflows int64_t.
     (def- ck_smul_ovf ((a i64) (b i64)) -> i64
@@ -1296,7 +1498,7 @@
                 (let* ((w0 i64 (shr iter_n 3)) (wk i64 (if (u> w0 0) w0 1)))
                   (field-put! CkStridedPlan fast_path plan 0 1)
                   (field-put! CkStridedPlan eff_n plan 0 iter_n)
-                  (field-put! CkStridedPlan gx plan 0 (call-leaf ck_as_grid_1d wk 256 1))
+                  (field-put! CkStridedPlan gx plan 0 (call-leaf ck_grid_256 wk))
                   (return 0)))
               (let* ((last i64 (- rank 1))
                      (v8 i64 (if (and (= (load-u64 plan (+ 216 (shl last 3))) 1)
@@ -1343,6 +1545,9 @@
       (if (< (len plan) (sizeof CkVecOpPlan)) (return 1))
       (let ((k i64 (field-get CkVecOpPlan kind plan 0)) (olen i64 (len op)))
         (field-put! CkVecOpPlan err_code plan 0 0)
+        ;; Elementwise and softmax output sizes match A. Reductions allocate one value per row.
+        (field-put! CkVecOpPlan out_n plan 0 (if (= k 5) (field-get CkVecOpPlan rows plan 0)
+                                                (field-get CkVecOpPlan a_numel plan 0)))
         (if (= k 0)
           (let ((oc i64 -1) (an i64 (field-get CkVecOpPlan a_numel plan 0)))
             (if (or (< an 0) (!= an (field-get CkVecOpPlan b_numel plan 0))) (return 1))
@@ -1361,7 +1566,7 @@
                                                      (field-get CkVecOpPlan po plan 0)) 15) 0) 1 0))
                    (w0 i64 (shr an 2))
                    (wk i64 (if (!= al16 0) (if (u> w0 0) w0 1) an)))
-              (field-put! CkVecOpPlan gx plan 0 (call-leaf ck_as_grid_1d wk 256 1))
+              (field-put! CkVecOpPlan gx plan 0 (call-leaf ck_grid_256 wk))
               (return 0))))
         (if (= k 1)
           (let ((md i64 (field-get CkVecOpPlan mode plan 0))
@@ -1388,7 +1593,7 @@
                                                                (field-get CkVecOpPlan po plan 0))
                                                        pb_chk) 15) 0) 1 0))
                      (cw i64 (if (and (!= al16 0) (= (bit-and c 3) 0)) (shr c 2) c))
-                     (gx i64 (call-leaf ck_as_grid_1d cw 256 1))
+                     (gx i64 (call-leaf ck_grid_256 cw))
                      (gy i64 (if (u> r 65535) 65535 r)))
                 (field-put! CkVecOpPlan gx plan 0 (if (> gx 4096) 4096 gx))
                 (field-put! CkVecOpPlan gy plan 0 (if (= gy 0) 1 gy))
@@ -1406,15 +1611,16 @@
                                                      (field-get CkVecOpPlan po plan 0)) 15) 0) 1 0))
                    (w0 i64 (shr an 2))
                    (wk i64 (if (!= al16 0) (if (u> w0 0) w0 1) an)))
-              (field-put! CkVecOpPlan gx plan 0 (call-leaf ck_as_grid_1d wk 256 1))
+              (field-put! CkVecOpPlan gx plan 0 (call-leaf ck_grid_256 wk))
               (return 0))))
         (if (= k 3)
           (let ((s i64 (field-get CkVecOpPlan rows plan 0)))
             (if (< s 0) (return 1))
             (if (!= (call-leaf ck_smul_ovf s s) 0) (return 3))
-            (let* ((gx i64 (call-leaf ck_as_grid_1d s 256 1))
+            (let* ((gx i64 (call-leaf ck_grid_256 s))
                    (gy i64 (if (u> s 65535) 65535 s)))
               (field-put! CkVecOpPlan total plan 0 (* s s))
+              (field-put! CkVecOpPlan out_n plan 0 (* s s))
               (field-put! CkVecOpPlan gx plan 0 (if (> gx 1024) 1024 gx))
               (field-put! CkVecOpPlan gy plan 0 (if (= gy 0) 1 gy))
               (return 0))))

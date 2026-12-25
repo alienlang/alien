@@ -23,55 +23,33 @@
 #endif
 #include <stddef.h>
 
-/* -------------------------------------------------------------------------
- * Freestanding Typed Alien-S C-ABI leaves (ext/ml/kernels/rt_cuda_kernels_leaves.aln)
- * All shared flat layouts below are pinned with _Static_assert to match struct-layout.
- * ------------------------------------------------------------------------- */
-typedef struct {
-    void *dl_handle;
-    int64_t refs;
-} RtCuDlRef;
+/* Fixed objects cross the freestanding ABI as byte slices. Only mirror fields C accesses;
+ * the hash lookup key and parser scratch are private to the leaves. */
+#define CK_RO(x) (W8bR)&(x), (W8bI)sizeof(x)
+#define CK_RW(x) (W8bW)&(x), (W8bI)sizeof(x)
+#define CK_SLOT(p) (W8bR)(p), ((p) ? (W8bI)sizeof(*(p)) : 0)
+#define CK_ADDR(p) ((int64_t)(uintptr_t)(p))
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
+#error "CUDA launch descriptors require little-endian scalar storage"
+#endif
 
 typedef struct {
-    int64_t mode, opt_len, opt_overflow, mtok_len, mtok_overflow, p_len;
-    int64_t inhibit_cache, has_mask, mask_bits, prepend_len, prepend_overflow;
-    uint8_t opt[64];
-    uint8_t mtok[16];
+    int64_t mode, scratch[5], inhibit_cache, has_mask, mask_bits, prepend_len, prepend_overflow;
+    uint8_t tokens[80];
 } CkCmdlineSt;
-
+typedef struct { int64_t input[17], out_count, out_bump, out_free_top; } CkHtDesc;
+typedef uint64_t CkHtLookup[84];
+typedef struct { int64_t input[7], pa, scratch[7], out_n; } CkVecOpPlan;
+_Static_assert(sizeof(CkVecOpPlan) == 128 && offsetof(CkVecOpPlan, pa) == 56 &&
+               offsetof(CkVecOpPlan, out_n) == 120, "vector plan ABI");
 typedef struct {
-    int64_t k_stride, off_in_use, off_is_ptx, off_name, off_code_sha;
-    int64_t off_bx, off_by, off_bz, off_smem, off_naliases, off_aliases, off_ht_pos;
-    int64_t max_kernels, ht_size, ht_mask, slot, ht_used, out_count, out_bump, out_free_top;
-} CkHtDesc;
-
-typedef struct {
-    CkHtDesc desc;
-    int64_t is_ptx, bx, by, bz, smem_bytes, naliases, name_len, hash_pad;
-    uint8_t name[128];
-    uint8_t code_sha[64];
-    RtAlias aliases[RT_MAX_ALIASES];
-} CkHtLookup;
-
-typedef struct {
-    int64_t smem_bytes, is_ptx, cuda_ready, static_known, static_smem;
-    int64_t base_max, optin_max, configured_max, has_set_attr, is_capturing;
-} CkSmemReq;
-
-typedef struct {
-    int64_t kid_valid, is_ptx, cuda_ready, is_capturing, checked, plan_launch, cpu_budget;
-    int64_t k_bx, k_by, k_bz, gx, gy, gz, bx, by, bz, dyn_smem, nargs, cpu_nargs, ptx_nparams;
-    int64_t naliases, has_slot_ptrs, err_code, err_i, err_j, supplied, gxy, total, work, use_pool, max_t;
+    int64_t input[22], err_code, err_i, err_j, supplied, gxy, total, work, use_pool, max_t;
 } CkLaunchPlan;
-
+typedef struct { int64_t kind, flags, slot_nbytes, slot_addr, slot_id_ptr; } CkLaunchArg;
 typedef struct {
-    int64_t kind, flags, slot_nbytes, slot_addr, slot_id_ptr;
-} CkLaunchArg;
-
-typedef struct {
-    int64_t src_dt, dst_dt, in_p, out_p, n, fn_id, vec_shift, gx, err;
-} CkHalfCastPlan;
-
+    int64_t fn, gx, gy, bx, by;
+    void *params[12];
+} CkDispatch;
 typedef struct {
     int64_t mode, rank, in_off, out_off, src_numel, out_numel, in_ptr, out_ptr;
     int64_t iter_n, dense_cover, fast_path, gx, out_rank, inner, outer_rows;
@@ -80,50 +58,17 @@ typedef struct {
     uint32_t d32[8], mult32[8], sh2_32[8];
 } CkStridedPlan;
 
-typedef struct {
-    int64_t kind, mode, swap, rows, cols, a_numel, b_numel, pa, pb, po;
-    int64_t op_code, total, gx, gy, err_code, pad;
-} CkVecOpPlan;
-
 #define CK_O(T, f, o) (offsetof(T, f) == (o))
-_Static_assert(sizeof(RtCuDlRef) == 16 && CK_O(RtCuDlRef, dl_handle, 0) && CK_O(RtCuDlRef, refs, 8),
-               "RtCuDlRef layout mismatch");
-_Static_assert(sizeof(CkCmdlineSt) == 168 && CK_O(CkCmdlineSt, mode, 0) && CK_O(CkCmdlineSt, opt_len, 8) &&
-               CK_O(CkCmdlineSt, opt_overflow, 16) && CK_O(CkCmdlineSt, mtok_len, 24) &&
-               CK_O(CkCmdlineSt, mtok_overflow, 32) && CK_O(CkCmdlineSt, p_len, 40) &&
-               CK_O(CkCmdlineSt, inhibit_cache, 48) && CK_O(CkCmdlineSt, has_mask, 56) &&
-               CK_O(CkCmdlineSt, mask_bits, 64) && CK_O(CkCmdlineSt, prepend_len, 72) &&
-               CK_O(CkCmdlineSt, prepend_overflow, 80) && CK_O(CkCmdlineSt, opt, 88) && CK_O(CkCmdlineSt, mtok, 152),
-               "CkCmdlineSt layout mismatch");
-_Static_assert(sizeof(CkHtDesc) == 160 && CK_O(CkHtDesc, k_stride, 0) && CK_O(CkHtDesc, off_in_use, 8) &&
-               CK_O(CkHtDesc, off_is_ptx, 16) && CK_O(CkHtDesc, off_name, 24) && CK_O(CkHtDesc, off_code_sha, 32) &&
-               CK_O(CkHtDesc, off_bx, 40) && CK_O(CkHtDesc, off_by, 48) && CK_O(CkHtDesc, off_bz, 56) &&
-               CK_O(CkHtDesc, off_smem, 64) && CK_O(CkHtDesc, off_naliases, 72) && CK_O(CkHtDesc, off_aliases, 80) &&
-               CK_O(CkHtDesc, off_ht_pos, 88) && CK_O(CkHtDesc, max_kernels, 96) && CK_O(CkHtDesc, ht_size, 104) &&
-               CK_O(CkHtDesc, ht_mask, 112) && CK_O(CkHtDesc, slot, 120) && CK_O(CkHtDesc, ht_used, 128) &&
-               CK_O(CkHtDesc, out_count, 136) && CK_O(CkHtDesc, out_bump, 144) && CK_O(CkHtDesc, out_free_top, 152) &&
-               sizeof(CkHtLookup) == 672 && CK_O(CkHtLookup, desc, 0) && CK_O(CkHtLookup, is_ptx, 160) &&
-               CK_O(CkHtLookup, bx, 168) && CK_O(CkHtLookup, by, 176) && CK_O(CkHtLookup, bz, 184) &&
-               CK_O(CkHtLookup, smem_bytes, 192) && CK_O(CkHtLookup, naliases, 200) &&
-               CK_O(CkHtLookup, name_len, 208) && CK_O(CkHtLookup, hash_pad, 216) && CK_O(CkHtLookup, name, 224) &&
-               CK_O(CkHtLookup, code_sha, 352) && CK_O(CkHtLookup, aliases, 416) &&
-               sizeof(RtAlias) == 8 && RT_MAX_ALIASES == 32 && RT_POOL_MAX_THREADS == 16,
-               "CkHtDesc/CkHtLookup layout mismatch");
-_Static_assert(sizeof(CkSmemReq) == 80 && CK_O(CkSmemReq, smem_bytes, 0) && CK_O(CkSmemReq, is_ptx, 8) &&
-               CK_O(CkSmemReq, cuda_ready, 16) && CK_O(CkSmemReq, static_known, 24) &&
-               CK_O(CkSmemReq, static_smem, 32) && CK_O(CkSmemReq, base_max, 40) &&
-               CK_O(CkSmemReq, optin_max, 48) && CK_O(CkSmemReq, configured_max, 56) &&
-               CK_O(CkSmemReq, has_set_attr, 64) && CK_O(CkSmemReq, is_capturing, 72),
-               "CkSmemReq layout mismatch");
-_Static_assert(sizeof(CkLaunchPlan) == 248 && CK_O(CkLaunchPlan, kid_valid, 0) && CK_O(CkLaunchPlan, is_ptx, 8) &&
-               CK_O(CkLaunchPlan, cuda_ready, 16) && CK_O(CkLaunchPlan, is_capturing, 24) &&
-               CK_O(CkLaunchPlan, checked, 32) && CK_O(CkLaunchPlan, plan_launch, 40) &&
-               CK_O(CkLaunchPlan, cpu_budget, 48) && CK_O(CkLaunchPlan, k_bx, 56) && CK_O(CkLaunchPlan, k_by, 64) &&
-               CK_O(CkLaunchPlan, k_bz, 72) && CK_O(CkLaunchPlan, gx, 80) && CK_O(CkLaunchPlan, gy, 88) &&
-               CK_O(CkLaunchPlan, gz, 96) && CK_O(CkLaunchPlan, bx, 104) && CK_O(CkLaunchPlan, by, 112) &&
-               CK_O(CkLaunchPlan, bz, 120) && CK_O(CkLaunchPlan, dyn_smem, 128) && CK_O(CkLaunchPlan, nargs, 136) &&
-               CK_O(CkLaunchPlan, cpu_nargs, 144) && CK_O(CkLaunchPlan, ptx_nparams, 152) &&
-               CK_O(CkLaunchPlan, naliases, 160) && CK_O(CkLaunchPlan, has_slot_ptrs, 168) &&
+_Static_assert(sizeof(CkCmdlineSt) == 168 && CK_O(CkCmdlineSt, mode, 0) && CK_O(CkCmdlineSt, inhibit_cache, 48) &&
+               CK_O(CkCmdlineSt, has_mask, 56) && CK_O(CkCmdlineSt, mask_bits, 64) &&
+               CK_O(CkCmdlineSt, prepend_len, 72) && CK_O(CkCmdlineSt, prepend_overflow, 80), "command line ABI");
+_Static_assert(sizeof(CkHtDesc) == 160 && CK_O(CkHtDesc, out_count, 136) && CK_O(CkHtDesc, out_bump, 144) &&
+               CK_O(CkHtDesc, out_free_top, 152) && sizeof(CkHtLookup) == 672 && sizeof(RtAlias) == 8 &&
+               RT_MAX_ALIASES == 32 && RT_POOL_MAX_THREADS == 16, "kernel index ABI");
+_Static_assert(sizeof(CkDispatch) == 136 && CK_O(CkDispatch, fn, 0) && CK_O(CkDispatch, gx, 8) &&
+               CK_O(CkDispatch, gy, 16) && CK_O(CkDispatch, bx, 24) && CK_O(CkDispatch, by, 32) &&
+               CK_O(CkDispatch, params, 40), "builtin launch ABI");
+_Static_assert(sizeof(CkLaunchPlan) == 248 &&
                CK_O(CkLaunchPlan, err_code, 176) && CK_O(CkLaunchPlan, err_i, 184) &&
                CK_O(CkLaunchPlan, err_j, 192) && CK_O(CkLaunchPlan, supplied, 200) && CK_O(CkLaunchPlan, gxy, 208) &&
                CK_O(CkLaunchPlan, total, 216) && CK_O(CkLaunchPlan, work, 224) && CK_O(CkLaunchPlan, use_pool, 232) &&
@@ -131,11 +76,6 @@ _Static_assert(sizeof(CkLaunchPlan) == 248 && CK_O(CkLaunchPlan, kid_valid, 0) &
                CK_O(CkLaunchArg, flags, 8) && CK_O(CkLaunchArg, slot_nbytes, 16) &&
                CK_O(CkLaunchArg, slot_addr, 24) && CK_O(CkLaunchArg, slot_id_ptr, 32),
                "CkLaunchPlan/CkLaunchArg layout mismatch");
-_Static_assert(sizeof(CkHalfCastPlan) == 72 && CK_O(CkHalfCastPlan, src_dt, 0) && CK_O(CkHalfCastPlan, dst_dt, 8) &&
-               CK_O(CkHalfCastPlan, in_p, 16) && CK_O(CkHalfCastPlan, out_p, 24) && CK_O(CkHalfCastPlan, n, 32) &&
-               CK_O(CkHalfCastPlan, fn_id, 40) && CK_O(CkHalfCastPlan, vec_shift, 48) &&
-               CK_O(CkHalfCastPlan, gx, 56) && CK_O(CkHalfCastPlan, err, 64),
-               "CkHalfCastPlan layout mismatch");
 _Static_assert(sizeof(CkStridedPlan) == 440 && CK_O(CkStridedPlan, mode, 0) && CK_O(CkStridedPlan, rank, 8) &&
                CK_O(CkStridedPlan, in_off, 16) && CK_O(CkStridedPlan, out_off, 24) &&
                CK_O(CkStridedPlan, src_numel, 32) && CK_O(CkStridedPlan, out_numel, 40) &&
@@ -149,15 +89,10 @@ _Static_assert(sizeof(CkStridedPlan) == 440 && CK_O(CkStridedPlan, mode, 0) && C
                CK_O(CkStridedPlan, ist, 216) && CK_O(CkStridedPlan, ost, 280) && CK_O(CkStridedPlan, d32, 344) &&
                CK_O(CkStridedPlan, mult32, 376) && CK_O(CkStridedPlan, sh2_32, 408),
                "CkStridedPlan layout mismatch");
-_Static_assert(sizeof(CkVecOpPlan) == 128 && CK_O(CkVecOpPlan, kind, 0) && CK_O(CkVecOpPlan, mode, 8) &&
-               CK_O(CkVecOpPlan, swap, 16) && CK_O(CkVecOpPlan, rows, 24) && CK_O(CkVecOpPlan, cols, 32) &&
-               CK_O(CkVecOpPlan, a_numel, 40) && CK_O(CkVecOpPlan, b_numel, 48) && CK_O(CkVecOpPlan, pa, 56) &&
-               CK_O(CkVecOpPlan, pb, 64) && CK_O(CkVecOpPlan, po, 72) && CK_O(CkVecOpPlan, op_code, 80) &&
-               CK_O(CkVecOpPlan, total, 88) && CK_O(CkVecOpPlan, gx, 96) && CK_O(CkVecOpPlan, gy, 104) &&
-               CK_O(CkVecOpPlan, err_code, 112) && CK_O(CkVecOpPlan, pad, 120) && sizeof(CudaPoolEntry) == 24 &&
+_Static_assert(sizeof(CudaPoolEntry) == 24 &&
                CK_O(CudaPoolEntry, alloc_bytes, 0) && CK_O(CudaPoolEntry, dev_ptr, 8) &&
                CK_O(CudaPoolEntry, free_epoch, 16),
-               "CkVecOpPlan/CudaPoolEntry layout mismatch");
+               "CudaPoolEntry layout mismatch");
 #undef CK_O
 
 typedef struct {
@@ -294,8 +229,7 @@ static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
     char path[PATH_MAX];
     const char *xdg = getenv("XDG_CACHE_HOME");
     int64_t io[4] = {(int64_t)(uint64_t)getuid(), 0, 0, 0};
-    int64_t kind = w8b_ck_cache_dir_plan((W8bR)(xdg ? xdg : ""), xdg ? (W8bI)strlen(xdg) : 0,
-                                         (W8bW)path, (W8bI)sizeof(path), (W8bW)io, (W8bI)sizeof(io));
+    int64_t kind = w8b_ck_cache_dir_plan((W8bR)(xdg ? xdg : ""), xdg ? (W8bI)strlen(xdg) : 0, CK_RW(path), CK_RW(io));
     if (kind == 1 && mkdir(xdg, 0700) != 0 && errno != EEXIST)
         return rt_op_errf(NULL, errbuf, errsz, NULL, "mkdir(%s) failed: %s", xdg, strerror(errno));
     if (kind <= 0) return rt_op_errf(NULL, errbuf, errsz, NULL, "cache dir path too long");
@@ -306,7 +240,7 @@ static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
         return rt_op_errf(NULL, errbuf, errsz, NULL, "lstat(%.128s) failed: %.64s", path, strerror(errno));
     io[1] = (int64_t)((uint64_t)(uint32_t)sb.st_mode | ((uint64_t)(uint32_t)sb.st_uid << 32));
     io[2] = 1;
-    if (w8b_ck_cache_dir_plan(NULL, 0, NULL, 0, (W8bW)io, (W8bI)sizeof(io)) == 0)
+    if (w8b_ck_cache_dir_plan(NULL, 0, NULL, 0, CK_RW(io)) == 0)
         return rt_op_errf(NULL, errbuf, errsz, NULL, "unsafe cache dir %.128s (mode=%o uid=%lu)",
                           path, (unsigned)(sb.st_mode & 0777), (unsigned long)sb.st_uid);
     memcpy(st->cache_dir, path, (size_t)io[3] + 1);
@@ -324,46 +258,52 @@ static bool rt_setup_cache_dir(RtState *st, char *errbuf, size_t errsz) {
 extern W8bI c9e_reclaim(W8bI, W8bI, W8bI, W8bI, W8bI, W8bI);
 extern W8bI c9e_stride_route(W8bI, W8bI, W8bI);
 extern int64_t ck_as_align_alloc(int64_t nbytes);
-extern int64_t ck_as_grid_1d(int64_t work, int64_t bx, int64_t capped);
-extern int64_t ck_as_dl_ref_step(uint8_t *tbl, int64_t tbl_len, int64_t handle, int64_t is_inc);
-extern int64_t ck_as_parse_pool_mb(const uint8_t *s, int64_t slen, uint8_t *out, int64_t out_len);
-extern int64_t ck_as_parse_smem_opt(const uint8_t *s, int64_t slen, uint8_t *out, int64_t out_len);
-extern int64_t ck_as_c11_forbidden(const uint8_t *code, int64_t code_len);
-extern int64_t ck_as_sanitize_name(const uint8_t *src, int64_t slen, uint8_t *dst, int64_t dlen);
-extern int64_t ck_as_dlopen_is_absent(const uint8_t *derr, int64_t dlen);
-extern int64_t ck_as_join_path(const uint8_t *dir, int64_t dlen, const uint8_t *rel, int64_t rlen, uint8_t *out, int64_t ocap);
-extern int64_t ck_as_parse_glibc_legacy(const uint8_t *ver, int64_t vlen);
-extern int64_t ck_as_hwcaps_cmdline_step(const uint8_t *chunk, int64_t clen, uint8_t *st, int64_t st_len, uint8_t *prep, int64_t plen);
-extern int64_t ck_as_hwcaps_cmdline_finish(uint8_t *st, int64_t st_len, uint8_t *prep, int64_t plen);
-extern int64_t ck_as_ld_cache_next(const uint8_t *buf, int64_t blen, int64_t cur_pos, uint8_t *out, int64_t olen);
-extern int64_t ck_as_dirname_copy(const uint8_t *path, int64_t plen, uint8_t *out, int64_t ocap);
-extern int64_t ck_as_legacy_platform_x86(int64_t flags);
-extern int64_t ck_as_ptx_entry_param_count(const uint8_t *ptx, int64_t plen, const uint8_t *name, int64_t nlen);
-extern int64_t ck_as_fnv1a_bytes(int64_t h, const uint8_t *data, int64_t dlen);
-extern int64_t ck_as_kernel_id_hash(const uint8_t *buf, int64_t blen);
-extern int64_t ck_as_kernel_ht_find(const uint8_t *ht, int64_t ht_len, const uint8_t *ks, int64_t ks_len, const uint8_t *buf, int64_t blen);
-extern int64_t ck_as_kernel_ht_rehash(uint8_t *ht, int64_t ht_len, uint8_t *ks, int64_t ks_len, const uint8_t *desc, int64_t dlen);
-extern int64_t ck_as_kernel_ht_insert(uint8_t *ht, int64_t ht_len, uint8_t *ks, int64_t ks_len, const uint8_t *desc, int64_t dlen);
-extern int64_t ck_as_kernel_ht_remove(uint8_t *ht, int64_t ht_len, uint8_t *ks, int64_t ks_len, const uint8_t *desc, int64_t dlen);
-extern int64_t ck_as_kernel_free_rebuild(const uint8_t *ks, int64_t ks_len, uint8_t *fs, int64_t fs_len, uint8_t *desc, int64_t dlen);
-extern int64_t ck_as_validate_smem(const uint8_t *req, int64_t rlen);
-extern int64_t ck_as_launch_validate(uint8_t *req, int64_t rlen, const uint8_t *args, int64_t alen, const uint8_t *aliases, int64_t lilen);
-extern int64_t ck_as_cpu_pool_range(int64_t total, int64_t tid, int64_t nthreads, uint8_t *out, int64_t olen);
-extern int64_t ck_as_plan_half_cast(uint8_t *plan, int64_t plen);
-extern int64_t ck_as_plan_strided_copy(uint8_t *plan, int64_t plen);
-extern int64_t ck_as_strided_dense_cover(const uint8_t *plan, int64_t plen);
-extern int64_t ck_as_pool_find_match(const uint8_t *pool, int64_t plen, int64_t pool_len, int64_t alloc);
-extern int64_t ck_as_pool_prepare_trim(uint8_t *pool, int64_t plen, int64_t pool_len, int64_t pool_bytes, int64_t target_bytes);
-extern int64_t ck_as_plan_vec_op(uint8_t *plan, int64_t plen, const uint8_t *op, int64_t olen);
+extern W8bI ck_as_cc(W8bI, W8bI, W8bI);
+extern W8bI ck_as_x86_key(W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_cast_action(W8bI, W8bI);
+extern W8bI ck_as_half_launch(W8bW, W8bI, W8bI, W8bW, W8bI);
+extern W8bI ck_as_stride_launch(W8bW, W8bI, W8bI, W8bI, W8bI, W8bI, W8bW, W8bI);
+extern W8bI ck_as_plan_vec_op(W8bW, W8bI, W8bR, W8bI);
+extern W8bI ck_as_vec_launch(W8bW, W8bI, W8bI, W8bI, W8bW, W8bI);
+extern W8bI ck_as_grid_1d(W8bI, W8bI, W8bI);
+extern W8bI ck_as_dl_ref_step(W8bW, W8bI, W8bI, W8bI);
+extern W8bI ck_as_parse_pool_mb(W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_parse_smem_opt(W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_c11_forbidden(W8bR, W8bI);
+extern W8bI ck_as_sanitize_name(W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_dlopen_is_absent(W8bR, W8bI);
+extern W8bI ck_as_join_path(W8bR, W8bI, W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_parse_glibc_legacy(W8bR, W8bI);
+extern W8bI ck_as_hwcaps_cmdline_step(W8bR, W8bI, W8bW, W8bI, W8bW, W8bI);
+extern W8bI ck_as_hwcaps_cmdline_finish(W8bW, W8bI, W8bW, W8bI);
+extern W8bI ck_as_ld_cache_next(W8bR, W8bI, W8bI, W8bW, W8bI);
+extern W8bI ck_as_dirname_copy(W8bR, W8bI, W8bW, W8bI);
+extern W8bI ck_as_legacy_platform_x86(W8bI);
+extern W8bI ck_as_ptx_entry_param_count(W8bR, W8bI, W8bR, W8bI);
+extern W8bI ck_as_fnv1a_bytes(W8bI, W8bR, W8bI);
+extern W8bI ck_as_kernel_id_hash(W8bR, W8bI);
+extern W8bI ck_as_kernel_ht_find(W8bR, W8bI, W8bR, W8bI, W8bR, W8bI);
+extern W8bI ck_as_kernel_ht_rehash(W8bW, W8bI, W8bW, W8bI, W8bR, W8bI);
+extern W8bI ck_as_kernel_ht_insert(W8bW, W8bI, W8bW, W8bI, W8bR, W8bI);
+extern W8bI ck_as_kernel_ht_remove(W8bW, W8bI, W8bW, W8bI, W8bR, W8bI);
+extern W8bI ck_as_kernel_free_rebuild(W8bR, W8bI, W8bW, W8bI, W8bW, W8bI);
+extern W8bI ck_as_validate_smem(W8bR, W8bI);
+extern W8bI ck_as_launch_validate(W8bW, W8bI, W8bR, W8bI, W8bR, W8bI);
+extern W8bI ck_as_cpu_pool_range(W8bI, W8bI, W8bI, W8bW, W8bI);
+extern W8bI ck_as_plan_half_cast(W8bW, W8bI);
+extern W8bI ck_as_plan_strided_copy(W8bW, W8bI);
+extern W8bI ck_as_strided_dense_cover(W8bR, W8bI);
+extern W8bI ck_as_pool_find_match(W8bR, W8bI, W8bI, W8bI);
+extern W8bI ck_as_pool_prepare_trim(W8bW, W8bI, W8bI, W8bI, W8bI);
 
-static RtCuDlRef g_cu_dl_refs[64];
+static uint64_t g_cu_dl_refs[64][2];
 
 static void rt_cu_dl_ref_inc(void *h) {
-    (void)ck_as_dl_ref_step((uint8_t *)g_cu_dl_refs, (int64_t)sizeof(g_cu_dl_refs), (int64_t)(uintptr_t)h, 1);
+    (void)ck_as_dl_ref_step(CK_RW(g_cu_dl_refs), (int64_t)(uintptr_t)h, 1);
 }
 
 static int rt_cu_dl_ref_dec(void *h) {
-    return (int)ck_as_dl_ref_step((uint8_t *)g_cu_dl_refs, (int64_t)sizeof(g_cu_dl_refs), (int64_t)(uintptr_t)h, 0);
+    return (int)ck_as_dl_ref_step(CK_RW(g_cu_dl_refs), (int64_t)(uintptr_t)h, 0);
 }
 
 static inline size_t rt_cuda_align_alloc(size_t nbytes) {
@@ -409,14 +349,15 @@ static bool rt_cuda_dlopen_is_absent(const char *derr) {
     return derr && ck_as_dlopen_is_absent((const uint8_t *)derr, (int64_t)strlen(derr)) != 0;
 }
 
+/* Record loader evidence, including inaccessible paths and failed probes. */
+static bool rt_ck_found(char *out, size_t cap, const char *path) {
+    if (out && cap) snprintf(out, cap, "%s", path);
+    return true;
+}
+
 static bool rt_cuda_probe_path(const char *path, char *found_path, size_t found_cap) {
-    struct stat st;
-    errno = 0;
-    if (lstat(path, &st) == 0 || (errno != ENOENT && errno != ENOTDIR)) {
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", path);
-        return true;
-    }
-    return false;
+    struct stat sb;
+    return (lstat(path, &sb) == 0 || (errno != ENOENT && errno != ENOTDIR)) && rt_ck_found(found_path, found_cap, path);
 }
 
 static bool rt_cuda_join_path(char *out, size_t out_cap, const char *dir, size_t dir_len,
@@ -447,65 +388,33 @@ _Static_assert(sizeof(RtCudaHwcapsCtx) == 4136 && offsetof(RtCudaHwcapsCtx, hw_m
                offsetof(RtCudaHwcapsCtx, prepend_len) == 4120,
                "W8B RtCudaHwcapsCtx layout mismatch");
 
-#if defined(__GLIBC__)
-static bool rt_cuda_parse_glibc_legacy_hwcaps(const char *ver) {
-    return !ver || ck_as_parse_glibc_legacy((const uint8_t *)ver, (int64_t)strlen(ver)) != 0;
-}
-#endif
-
-#if defined(__x86_64__)
-static const char *rt_cuda_resolve_legacy_platform_x86(
-    bool is_intel, bool has_xeon_phi, bool has_zmm,
-    bool has_haswell, bool has_ymm, const char *at_platform) {
-    int64_t f = (is_intel ? 1 : 0) | (has_xeon_phi ? 2 : 0) | (has_zmm ? 4 : 0) |
-                (has_haswell ? 8 : 0) | (has_ymm ? 16 : 0);
-    int64_t r = ck_as_legacy_platform_x86(f);
-    return r == 1 ? "xeon_phi" : (r == 2 ? "haswell" : at_platform);
-}
-#endif
 
 static ssize_t rt_ck_read_eintr(int fd, void *buf, size_t cap) {
     ssize_t r;
-    do {
-        r = read(fd, buf, cap);
-    } while (r < 0 && errno == EINTR);
+    do r = read(fd, buf, cap); while (r < 0 && errno == EINTR);
     return r;
 }
 
 #if defined(__linux__)
 static bool rt_cuda_parse_cmdline_hwcaps(RtCudaHwcapsCtx *ctx, char *err_path, size_t err_cap) {
-    errno = 0;
-    int fd = open("/proc/self/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (err_path && err_cap > 0) snprintf(err_path, err_cap, "/proc/self/cmdline");
-        return false;
+    const char *path = "/proc/self/cmdline";
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    CkCmdlineSt pst = {.mode = 1}; /* skip argv[0] */
+    uint8_t buf[4096];
+    ssize_t r = -1;
+    if (fd >= 0) {
+        while ((r = rt_ck_read_eintr(fd, buf, sizeof(buf))) > 0)
+            if (ck_as_hwcaps_cmdline_step(buf, r, CK_RW(pst), CK_RW(ctx->prepend_list))) break;
+        close(fd);
     }
-    CkCmdlineSt pst;
-    memset(&pst, 0, sizeof(pst));
-    pst.mode = 1; /* skip argv[0] */
-    char buf[4096];
-    ssize_t r;
-    while ((r = rt_ck_read_eintr(fd, buf, sizeof(buf))) > 0) {
-        if (ck_as_hwcaps_cmdline_step((const uint8_t *)buf, (int64_t)r, (uint8_t *)&pst, (int64_t)sizeof(pst),
-                                      (uint8_t *)ctx->prepend_list, (int64_t)sizeof(ctx->prepend_list)) != 0)
-            break;
-    }
-    close(fd);
-    if (r < 0) {
-        if (err_path && err_cap > 0) snprintf(err_path, err_cap, "/proc/self/cmdline");
-        return false;
-    }
-    int64_t ok = ck_as_hwcaps_cmdline_finish((uint8_t *)&pst, (int64_t)sizeof(pst),
-                                             (uint8_t *)ctx->prepend_list, (int64_t)sizeof(ctx->prepend_list));
+    if (r < 0) return !rt_ck_found(err_path, err_cap, path);
+    if (!ck_as_hwcaps_cmdline_finish(CK_RW(pst), CK_RW(ctx->prepend_list)))
+        return !rt_ck_found(err_path, err_cap, "<hwcaps-prepend-too-long>");
     ctx->inhibit_cache = pst.inhibit_cache != 0;
     ctx->has_mask = pst.has_mask != 0;
     ctx->mask_bits = (unsigned)pst.mask_bits;
     ctx->prepend_len = (size_t)pst.prepend_len;
     ctx->prepend_overflow = pst.prepend_overflow != 0;
-    if (!ok) {
-        if (err_path && err_cap > 0) snprintf(err_path, err_cap, "<hwcaps-prepend-too-long>");
-        return false;
-    }
     return true;
 }
 #endif
@@ -525,7 +434,8 @@ static bool rt_cuda_init_hwcaps_ctx(RtCudaHwcapsCtx *ctx, char *err_path, size_t
     (void)err_cap;
 #endif
 #if defined(__GLIBC__)
-    ctx->legacy_hwcaps = rt_cuda_parse_glibc_legacy_hwcaps(gnu_get_libc_version());
+    const char *ver = gnu_get_libc_version();
+    ctx->legacy_hwcaps = !ver || ck_as_parse_glibc_legacy((W8bR)ver, (int64_t)strlen(ver));
 #else
     ctx->legacy_hwcaps = true;
 #endif
@@ -534,9 +444,7 @@ static bool rt_cuda_init_hwcaps_ctx(RtCudaHwcapsCtx *ctx, char *err_path, size_t
 #if defined(__GNUC__) || defined(__clang__)
     unsigned a0 = 0, b0 = 0, c0 = 0, d0 = 0;
     __get_cpuid(0, &a0, &b0, &c0, &d0);
-    hw_in[1] = b0;
-    hw_in[2] = d0;
-    hw_in[3] = c0;
+    hw_in[1] = b0; hw_in[2] = d0; hw_in[3] = c0;
 #endif
 #if RT_CUDA_HAVE_GLIBC_X86_PLATFORM
     hw_in[0] = 0;
@@ -569,11 +477,7 @@ static bool rt_cuda_init_hwcaps_ctx(RtCudaHwcapsCtx *ctx, char *err_path, size_t
         __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
         (void)xhi;
     }
-    hw_in[4] = c1;
-    hw_in[5] = d1;
-    hw_in[6] = b7;
-    hw_in[7] = cx;
-    hw_in[8] = xlo;
+    hw_in[4] = c1; hw_in[5] = d1; hw_in[6] = b7; hw_in[7] = cx; hw_in[8] = xlo;
 #endif
 #if defined(__linux__)
     /* Use unmasked getauxval(AT_HWCAP) directly as a strictly fail-closed superset:
@@ -584,46 +488,27 @@ static bool rt_cuda_init_hwcaps_ctx(RtCudaHwcapsCtx *ctx, char *err_path, size_t
     hw_in[9] = (uint64_t)getauxval(AT_HWCAP);
     hw_in[10] = 1;
 #endif
-    int64_t lpf = w8b_ck_hwcaps_bits((const uint8_t *)hw_in, (int64_t)sizeof(hw_in),
-                                     (uint8_t *)ctx, (int64_t)sizeof(*ctx));
-    ctx->at_platform = rt_cuda_resolve_legacy_platform_x86(
-        (lpf & 1) != 0, (lpf & 2) != 0, (lpf & 4) != 0, (lpf & 8) != 0, (lpf & 16) != 0, ctx->at_platform);
+    int64_t platform = ck_as_legacy_platform_x86(w8b_ck_hwcaps_bits(CK_RO(hw_in), CK_RW(*ctx)));
+    if (platform == 1) ctx->at_platform = "xeon_phi";
+    if (platform == 2) ctx->at_platform = "haswell";
 #endif
     return true;
 }
 
-/* Checks whether a single intermediate legacy directory exists (or fails closed on non-ENOENT). */
+/* Probe intermediate directories only; dangling symlinks at the final component still count. */
 static int rt_cuda_probe_dir_exists(const char *sub, char *found_path, size_t found_cap) {
-    struct stat st;
-    errno = 0;
-    if (lstat(sub, &st) != 0) {
-        if (errno != ENOENT && errno != ENOTDIR) {
-            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", sub);
-            return -1;
-        }
-        return 0;
+    struct stat sb;
+    if (!lstat(sub, &sb)) {
+        if (!S_ISLNK(sb.st_mode)) return S_ISDIR(sb.st_mode) ? 1 : 0;
+        if (!stat(sub, &sb)) return S_ISDIR(sb.st_mode) ? 1 : 0;
     }
-    if (S_ISDIR(st.st_mode)) return 1;
-    if (S_ISLNK(st.st_mode)) {
-        struct stat st2;
-        errno = 0;
-        if (stat(sub, &st2) == 0) return S_ISDIR(st2.st_mode) ? 1 : 0;
-        if (errno != ENOENT && errno != ENOTDIR) {
-            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "%s", sub);
-            return -1;
-        }
-    }
-    return 0;
+    if (errno == ENOENT || errno == ENOTDIR) return 0;
+    rt_ck_found(found_path, found_cap, sub);
+    return -1;
 }
 
-/* Probes one search directory matching glibc's exact order: base dir, --glibc-hwcaps-prepend
- * (every non-empty ':'-separated component literally under <dir>/glibc-hwcaps/<name>/libcuda.so.1,
- * matching glibc 2.34 dl-hwcaps.c and failing closed on path truncation), active
- * glibc-hwcaps/x86-64-v{4,3,2}, and (on glibc < 2.37 only) the exact _dl_important_hwcaps()
- * legacy subset power-set (["tls", GLRO(dl_platform) (if != "tls"), "avx512_1", "x86_64"],
- * never deduping AT_PLATFORM against HWCAP_X86_64, so glibc 2.34's tls/x86_64/x86_64 and
- * x86_64/x86_64 are probed while non-glibc tls/tls and x86_64/tls are not; glibc >= 2.37
- * removed legacy hwcap subdirectories completely). */
+/* The leaf walks base, prepend, glibc-hwcaps and the legacy subset tree. Report truncation
+ * of explicit prepend entries as a loader fault, not a missing driver. */
 static bool rt_cuda_check_dir_for_libcuda(const RtCudaHwcapsCtx *ctx,
                                           const char *dir, size_t dir_len,
                                           char *found_path, size_t found_cap) {
@@ -640,158 +525,71 @@ static bool rt_cuda_check_dir_for_libcuda(const RtCudaHwcapsCtx *ctx,
                        1, 0};
     char rel[4096], cand[4096];
     for (;;) {
-        int64_t act = w8b_ck_hwcaps_dir_step((const uint8_t *)ctx, (int64_t)sizeof(*ctx),
-                                             (const uint8_t *)ap, ap_len, (uint8_t *)d_st, (int64_t)sizeof(d_st),
-                                             (uint8_t *)rel, (int64_t)sizeof(rel));
-        if (act == -2) {
-            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<hwcaps-prepend-too-long>");
-            return true;
-        }
+        int64_t act = w8b_ck_hwcaps_dir_step(CK_RO(*ctx), (W8bR)ap, ap_len, CK_RW(d_st), CK_RW(rel));
+        if (act == -2) return rt_ck_found(found_path, found_cap, "<hwcaps-prepend-too-long>");
         if (act <= 0) return false;
         bool joined = rt_cuda_join_path(cand, sizeof(cand), dir, dir_len, rel);
-        if (act == 3) {
-            if (!joined) {
-                if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<hwcaps-prepend-path-too-long>");
-                return true;
-            }
-            if (rt_cuda_probe_path(cand, found_path, found_cap)) return true;
-        } else if (act == 1) {
-            if (joined && rt_cuda_probe_path(cand, found_path, found_cap)) return true;
-        } else if (act == 2) {
-            if (!joined) {
-                d_st[6] = 0;
-                continue;
-            }
-            int ps = rt_cuda_probe_dir_exists(cand, found_path, found_cap);
-            if (ps < 0) return true;
-            d_st[6] = (ps > 0) ? 1 : 0;
-        }
+        if (act == 2) {
+            d_st[6] = joined ? rt_cuda_probe_dir_exists(cand, found_path, found_cap) : 0;
+            if (d_st[6] < 0) return true;
+        } else if (act == 3 && !joined) return rt_ck_found(found_path, found_cap, "<hwcaps-prepend-path-too-long>");
+        else if (joined && rt_cuda_probe_path(cand, found_path, found_cap)) return true;
     }
 }
 
 static bool rt_cuda_check_ld_so_cache(char *found_path, size_t found_cap) {
-    enum { RT_LD_CACHE_MAX = 8 * 1024 * 1024 };
-    errno = 0;
-    int fd = open("/etc/ld.so.cache", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) {
-        if (errno != ENOENT && errno != ENOTDIR) {
-            if (found_path && found_cap > 0) snprintf(found_path, found_cap, "/etc/ld.so.cache");
-            return true;
-        }
-        return false;
-    }
-    struct stat st;
-    errno = 0;
-    if (fstat(fd, &st) != 0) {
-        close(fd);
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "/etc/ld.so.cache");
-        return true;
-    }
-    if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
-        close(fd);
-        return false;
-    }
-    size_t cap = (size_t)st.st_size;
-    if (cap > RT_LD_CACHE_MAX) cap = RT_LD_CACHE_MAX;
-    char *buf = (char *)malloc(cap + 1);
-    if (!buf) {
-        close(fd);
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<ld-so-cache-oom>");
-        return true;
-    }
-    size_t nread = 0;
+    const char *path = "/etc/ld.so.cache";
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return errno != ENOENT && errno != ENOTDIR && rt_ck_found(found_path, found_cap, path);
+    struct stat sb;
+    if (fstat(fd, &sb)) { close(fd); return rt_ck_found(found_path, found_cap, path); }
+    if (!S_ISREG(sb.st_mode) || sb.st_size <= 0) { close(fd); return false; }
+    size_t cap = (size_t)sb.st_size, used = 0;
+    if (cap > (8u << 20)) cap = 8u << 20;
+    char *buf = malloc(cap + 1);
+    if (!buf) { close(fd); return rt_ck_found(found_path, found_cap, "<ld-so-cache-oom>"); }
     ssize_t r = 0;
-    while (nread < cap && (r = rt_ck_read_eintr(fd, buf + nread, cap - nread)) > 0) nread += (size_t)r;
+    while (used < cap && (r = rt_ck_read_eintr(fd, buf + used, cap - used)) > 0) used += (size_t)r;
     close(fd);
-    if (r < 0) {
-        free(buf);
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<ld-so-cache-read-error>");
-        return true;
-    }
-    buf[nread] = '\0';
-
-    bool hit = false;
-    int64_t pos = 0, span[2] = {0, 0};
-    while (ck_as_ld_cache_next((const uint8_t *)buf, (int64_t)nread, pos, (uint8_t *)span, 16) != 0) {
-        if (rt_cuda_probe_path(buf + span[0], found_path, found_cap)) {
-            hit = true;
-            break;
-        }
-        pos = span[1];
-    }
+    buf[used] = 0;
+    bool hit = r < 0 && rt_ck_found(found_path, found_cap, "<ld-so-cache-read-error>");
+    int64_t span[2] = {0};
+    while (!hit && ck_as_ld_cache_next((W8bR)buf, (int64_t)used, span[1], CK_RW(span)))
+        hit = rt_cuda_probe_path(buf + span[0], found_path, found_cap);
     free(buf);
     return hit;
 }
 
-static bool rt_cuda_nvidia_driver_present(char *found_path, size_t found_cap) {
-    static const char *const k_drv_nodes[] = {
-        "/proc/driver/nvidia/version",
-        "/dev/nvidiactl",
-    };
-    for (size_t i = 0; i < sizeof(k_drv_nodes) / sizeof(k_drv_nodes[0]); ++i) {
-        if (rt_cuda_probe_path(k_drv_nodes[i], found_path, found_cap)) return true;
-    }
-    return false;
+static bool rt_cuda_nvidia_driver_present(char *out, size_t cap) {
+    return rt_cuda_probe_path("/proc/driver/nvidia/version", out, cap) || rt_cuda_probe_path("/dev/nvidiactl", out, cap);
 }
 
 #if defined(__linux__) && defined(__GLIBC__) && (__GLIBC__ > 2 || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 4))
-/* Detect unreadable (mode 000 file/dir) libcuda.so.1 entries or dangling symlinks on the exact
- * glibc loader search path for this runtime object (self_lmap).
- * Queries ONLY self_lmap via dladdr1(..., RTLD_DL_LINKMAP) + dlinfo(self_lmap, RTLD_DI_SERINFO):
- *   - zero foreign-DSO dl_iterate_phdr / dlopen(RTLD_NOLOAD) / dlclose() (immune to UAF and
- *     destructor self-deadlock under concurrent dlopen/dlclose),
- *   - exact match to glibc's startup LD_LIBRARY_PATH, ld.so --library-path, DT_RPATH / DT_RUNPATH
- *     along the runtime's real l_loader chain, DST expansion ($ORIGIN/$LIB/$PLATFORM), symlinks,
- *     renamed directories, and default system dirs,
- *   - fails closed (returns true) on any loader-query failure or OOM so unknown loader state is
- *     never misclassified as ERR_NO_CUDA UNAVAILABLE. */
-static bool rt_cuda_libcuda_exists_on_search_path(char *found_path, size_t found_cap) {
+/* Ask only our own link map for glibc's startup search path. Avoid foreign DSO lifetimes
+ * and destructor re-entry; a loader query failure must never be reported as absence. */
+static bool rt_cuda_libcuda_exists_on_search_path(char *out, size_t cap) {
     Dl_info dli;
-    void *self_lmap = NULL;
-    if (!dladdr1((const void *)&rt_cuda_libcuda_exists_on_search_path, &dli, &self_lmap,
-                 RTLD_DL_LINKMAP) ||
-        !self_lmap) {
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-linkmap-unavailable>");
-        return true;
-    }
-    Dl_serinfo ssz;
-    memset(&ssz, 0, sizeof(ssz));
-    if (dlinfo(self_lmap, RTLD_DI_SERINFOSIZE, &ssz) != 0 || ssz.dls_size < sizeof(Dl_serinfo)) {
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfosize-failed>");
-        return true;
-    }
-    Dl_serinfo *si = (Dl_serinfo *)malloc(ssz.dls_size);
-    if (!si) {
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfo-oom>");
-        return true;
-    }
-    memset(si, 0, ssz.dls_size);
-    si->dls_size = ssz.dls_size;
-    si->dls_cnt = ssz.dls_cnt;
-    if (dlinfo(self_lmap, RTLD_DI_SERINFO, si) != 0) {
-        free(si);
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-serinfo-failed>");
-        return true;
-    }
-    RtCudaHwcapsCtx hwctx;
-    if (!rt_cuda_init_hwcaps_ctx(&hwctx, found_path, found_cap)) {
-        free(si);
-        return true;
-    }
-    bool hit = false;
-    for (unsigned int j = 0; j < si->dls_cnt; ++j) {
+    void *map = NULL;
+    if (!dladdr1((const void *)&rt_cuda_libcuda_exists_on_search_path, &dli, &map, RTLD_DL_LINKMAP) || !map)
+        return rt_ck_found(out, cap, "<loader-linkmap-unavailable>");
+    Dl_serinfo sz = {0};
+    if (dlinfo(map, RTLD_DI_SERINFOSIZE, &sz) || sz.dls_size < sizeof(sz))
+        return rt_ck_found(out, cap, "<loader-serinfosize-failed>");
+    Dl_serinfo *si = calloc(1, sz.dls_size);
+    if (!si) return rt_ck_found(out, cap, "<loader-serinfo-oom>");
+    si->dls_size = sz.dls_size;
+    si->dls_cnt = sz.dls_cnt;
+    RtCudaHwcapsCtx ctx;
+    bool hit = dlinfo(map, RTLD_DI_SERINFO, si) ? rt_ck_found(out, cap, "<loader-serinfo-failed>")
+                                                : !rt_cuda_init_hwcaps_ctx(&ctx, out, cap);
+    for (unsigned j = 0; !hit && j < si->dls_cnt; ++j) {
         const char *d = si->dls_serpath[j].dls_name;
-        if (!d || d[0] == '\0') continue;
-        size_t dlen = (size_t)w8b_ck_path_ops(0, (const uint8_t *)d, (int64_t)strlen(d), NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
-        if (rt_cuda_check_dir_for_libcuda(&hwctx, d, dlen, found_path, found_cap)) {
-            hit = true;
-            break;
-        }
+        if (!d || !*d) continue;
+        int64_t n = w8b_ck_path_ops(0, (W8bR)d, (int64_t)strlen(d), NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+        hit = rt_cuda_check_dir_for_libcuda(&ctx, d, (size_t)n, out, cap);
     }
     free(si);
-    if (hit) return true;
-    if (hwctx.inhibit_cache) return false;
-    return rt_cuda_check_ld_so_cache(found_path, found_cap);
+    return hit || (!ctx.inhibit_cache && rt_cuda_check_ld_so_cache(out, cap));
 }
 #else
 static void rt_cuda_get_origin_dir(char *out, size_t out_cap) {
@@ -823,8 +621,7 @@ static bool rt_cuda_check_ld_entry(const RtCudaHwcapsCtx *hwctx,
             int64_t elen = w8b_ck_path_ops(1, (const uint8_t *)entry, (int64_t)entry_len,
                                            (const uint8_t *)origin, (int64_t)strlen(origin),
                                            (const uint8_t *)k_lib_vals[i], (int64_t)strlen(k_lib_vals[i]),
-                                           (const uint8_t *)k_plat_vals[pi], (int64_t)strlen(k_plat_vals[pi]),
-                                           (uint8_t *)expanded, (int64_t)sizeof(expanded), NULL, 0);
+                                           (const uint8_t *)k_plat_vals[pi], (int64_t)strlen(k_plat_vals[pi]), CK_RW(expanded), NULL, 0);
             if (elen >= 0 && rt_cuda_check_dir_for_libcuda(hwctx, expanded, (size_t)elen, found_path, found_cap))
                 return true;
         }
@@ -839,8 +636,7 @@ static bool rt_cuda_check_path_list(const RtCudaHwcapsCtx *hwctx,
     if (!plist || plist[0] == '\0') return false;
     int64_t plen = (int64_t)strlen(plist);
     int64_t pio[4] = {0, split_semicolon ? 1 : 0, 0, 0};
-    while (w8b_ck_path_ops(3, (const uint8_t *)plist, plen, NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-                           (uint8_t *)pio, (int64_t)sizeof(pio)) != 0)
+    while (w8b_ck_path_ops(3, (const uint8_t *)plist, plen, NULL, 0, NULL, 0, NULL, 0, NULL, 0, CK_RW(pio)) != 0)
         if (rt_cuda_check_ld_entry(hwctx, plist + pio[2], (size_t)pio[3], origin, found_path, found_cap)) return true;
     return false;
 }
@@ -874,8 +670,7 @@ static bool rt_cuda_origin_from_proc_maps(uintptr_t addr, char *out, size_t out_
     bool ok = false;
     int64_t mio[1] = {(int64_t)(uint64_t)addr};
     while (fgets(line, sizeof(line), fp) != NULL) {
-        if (w8b_ck_path_ops(2, (const uint8_t *)line, (int64_t)strlen(line), NULL, 0, NULL, 0, NULL, 0,
-                            (uint8_t *)path, (int64_t)sizeof(path), (uint8_t *)mio, (int64_t)sizeof(mio)) > 0) {
+        if (w8b_ck_path_ops(2, (const uint8_t *)line, (int64_t)strlen(line), NULL, 0, NULL, 0, NULL, 0, CK_RW(path), CK_RW(mio)) > 0) {
             rt_cuda_dirname_copy(path, out, out_cap);
             ok = true;
             break;
@@ -895,7 +690,7 @@ static int rt_cuda_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     /* Skip vDSO/gate pseudo-objects only when basename-only (no '/'). */
     if (!w8b_ck_path_ops(4, (W8bR)info->dlpi_phdr, (W8bI)((size_t)info->dlpi_phnum * sizeof(ElfW(Phdr))),
                          (W8bR)(is_main ? "" : info->dlpi_name), is_main ? 0 : (W8bI)strlen(info->dlpi_name),
-                         NULL, 0, NULL, 0, NULL, 0, (W8bW)pio, (W8bI)sizeof(pio)))
+                         NULL, 0, NULL, 0, NULL, 0, CK_RW(pio)))
         return 0;
     const ElfW(Dyn) *dyn = (const ElfW(Dyn) *)(uintptr_t)pio[1];
     uintptr_t load_addr = (uintptr_t)pio[2];
@@ -905,107 +700,55 @@ static int rt_cuda_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
     size_t dyn_cnt = (ndyn < 4096u) ? (ndyn + 1u) : 4096u;
     int64_t dio[5] = {(int64_t)(uint64_t)info->dlpi_addr, 0, 0, 0, 0};
     if (!w8b_ck_path_ops(5, (W8bR)dyn, (W8bI)(dyn_cnt * sizeof(ElfW(Dyn))), NULL, 0, NULL, 0, NULL, 0,
-                         NULL, 0, (W8bW)dio, (W8bI)sizeof(dio)))
+                         NULL, 0, CK_RW(dio)))
         return 0;
     const char *strtab = (const char *)(uintptr_t)dio[1];
     const char *rpath = (dio[4] & 1) ? (strtab + (size_t)dio[2]) : NULL;
     const char *runpath = (dio[4] & 2) ? (strtab + (size_t)dio[3]) : NULL;
 
     if (ctx->count == ctx->cap) {
-        if (ctx->cap >= ((size_t)1 << 20)) {
-            ctx->oom = true;
-            return 1;
-        }
-        size_t new_cap = ctx->cap * 2;
-        RtCudaPhdrEntry *grown = NULL;
-        if (ctx->entries == ctx->inline_entries) {
-            grown = (RtCudaPhdrEntry *)malloc(new_cap * sizeof(RtCudaPhdrEntry));
-            if (grown) memcpy(grown, ctx->inline_entries, ctx->count * sizeof(RtCudaPhdrEntry));
-        } else {
-            grown = (RtCudaPhdrEntry *)realloc(ctx->entries, new_cap * sizeof(RtCudaPhdrEntry));
-        }
-        if (!grown) {
-            ctx->oom = true;
-            return 1;
-        }
+        if (ctx->cap >= (1u << 20)) { ctx->oom = true; return 1; }
+        size_t bytes = ctx->cap * sizeof(RtCudaPhdrEntry);
+        bool first = ctx->entries == ctx->inline_entries;
+        RtCudaPhdrEntry *grown = realloc(first ? NULL : ctx->entries, bytes * 2);
+        if (!grown) { ctx->oom = true; return 1; }
+        if (first) memcpy(grown, ctx->inline_entries, bytes);
         ctx->entries = grown;
-        ctx->cap = new_cap;
+        ctx->cap *= 2;
     }
-
-    char *name_cp = strdup(is_main ? "" : info->dlpi_name);
-    char *rp_cp = rpath ? strdup(rpath) : NULL;
-    char *runp_cp = runpath ? strdup(runpath) : NULL;
-    if (!name_cp || (rpath && !rp_cp) || (runpath && !runp_cp)) {
-        free(name_cp);
-        free(rp_cp);
-        free(runp_cp);
-        ctx->oom = true;
-        return 1;
-    }
-
+    /* Retain strings only, never live ELF pointers beyond dl_iterate_phdr. */
     RtCudaPhdrEntry *e = &ctx->entries[ctx->count++];
-    e->is_main = is_main;
-    e->name = name_cp;
-    e->rpath = rp_cp;
-    e->runpath = runp_cp;
-    e->load_addr = has_load ? load_addr : 0;
-    return 0;
+    *e = (RtCudaPhdrEntry){is_main, strdup(is_main ? "" : info->dlpi_name), rpath ? strdup(rpath) : NULL,
+                          runpath ? strdup(runpath) : NULL, has_load ? load_addr : 0};
+    ctx->oom = !e->name || (rpath && !e->rpath) || (runpath && !e->runpath);
+    return ctx->oom;
 }
 
 static bool rt_cuda_check_elf_rpath_runpath(const RtCudaHwcapsCtx *hwctx,
                                             const char *exe_origin,
                                             char *found_path, size_t found_cap) {
-    RtCudaPhdrCtx ctx;
-    ctx.entries = ctx.inline_entries;
-    ctx.count = 0;
-    ctx.cap = sizeof(ctx.inline_entries) / sizeof(ctx.inline_entries[0]);
-    ctx.oom = false;
+    RtCudaPhdrCtx ctx = {.entries = ctx.inline_entries, .cap = 64};
     dl_iterate_phdr(rt_cuda_phdr_cb, &ctx);
-
-    bool hit = false;
-    if (ctx.oom) {
-        if (found_path && found_cap > 0) snprintf(found_path, found_cap, "<loader-phdr-oom>");
-        hit = true;
-    }
-    for (size_t i = 0; i < ctx.count && !hit; ++i) {
-        const RtCudaPhdrEntry *e = &ctx.entries[i];
-        char obj_origin[4096];
-        if (e->is_main) {
-            snprintf(obj_origin, sizeof(obj_origin), "%s", exe_origin);
-        } else if (e->load_addr != 0 &&
-                   rt_cuda_origin_from_proc_maps(e->load_addr, obj_origin, sizeof(obj_origin))) {
-            /* resolved from /proc/self/maps */
-        } else if (e->name && strchr(e->name, '/') != NULL) {
-            rt_cuda_dirname_copy(e->name, obj_origin, sizeof(obj_origin));
-        } else {
-            snprintf(obj_origin, sizeof(obj_origin), ".");
-        }
-        if (e->rpath && rt_cuda_check_path_list(hwctx, e->rpath, obj_origin, false, found_path, found_cap)) {
-            hit = true;
-            break;
-        }
-        if (e->runpath && rt_cuda_check_path_list(hwctx, e->runpath, obj_origin, false, found_path, found_cap)) {
-            hit = true;
-            break;
-        }
-    }
+    bool hit = ctx.oom && rt_ck_found(found_path, found_cap, "<loader-phdr-oom>");
     for (size_t i = 0; i < ctx.count; ++i) {
-        free(ctx.entries[i].name);
-        free(ctx.entries[i].rpath);
-        free(ctx.entries[i].runpath);
+        RtCudaPhdrEntry *e = &ctx.entries[i];
+        if (!hit) {
+            char dir[4096];
+            const char *origin = exe_origin;
+            if (!e->is_main) {
+                origin = dir;
+                if (!e->load_addr || !rt_cuda_origin_from_proc_maps(e->load_addr, dir, sizeof(dir))) {
+                    if (strchr(e->name, '/')) rt_cuda_dirname_copy(e->name, dir, sizeof(dir));
+                    else origin = ".";
+                }
+            }
+            hit = rt_cuda_check_path_list(hwctx, e->rpath, origin, false, found_path, found_cap) ||
+                  rt_cuda_check_path_list(hwctx, e->runpath, origin, false, found_path, found_cap);
+        }
+        free(e->name); free(e->rpath); free(e->runpath);
     }
     if (ctx.entries != ctx.inline_entries) free(ctx.entries);
     return hit;
-}
-#else
-static bool rt_cuda_check_elf_rpath_runpath(const RtCudaHwcapsCtx *hwctx,
-                                            const char *exe_origin,
-                                            char *found_path, size_t found_cap) {
-    (void)hwctx;
-    (void)exe_origin;
-    (void)found_path;
-    (void)found_cap;
-    return false;
 }
 #endif
 
@@ -1014,19 +757,14 @@ static bool rt_cuda_libcuda_exists_on_search_path(char *found_path, size_t found
     if (!rt_cuda_init_hwcaps_ctx(&hwctx, found_path, found_cap)) return true;
     char origin[4096];
     rt_cuda_get_origin_dir(origin, sizeof(origin));
+#if defined(__linux__)
     if (rt_cuda_check_elf_rpath_runpath(&hwctx, origin, found_path, found_cap)) return true;
+#endif
     const char *ldp = getenv("LD_LIBRARY_PATH");
     if (rt_cuda_check_path_list(&hwctx, ldp, origin, true, found_path, found_cap)) return true;
     static const char *const k_sys_dirs[] = {
-        "/lib64",
-        "/usr/lib64",
-        "/lib/x86_64-linux-gnu",
-        "/usr/lib/x86_64-linux-gnu",
-        "/lib",
-        "/usr/lib",
-        "/usr/local/cuda/lib64",
-        "/usr/local/cuda/targets/x86_64-linux/lib",
-        "/usr/local/nvidia/lib64",
+        "/lib64", "/usr/lib64", "/lib/x86_64-linux-gnu", "/usr/lib/x86_64-linux-gnu", "/lib", "/usr/lib",
+        "/usr/local/cuda/lib64", "/usr/local/cuda/targets/x86_64-linux/lib", "/usr/local/nvidia/lib64",
     };
     for (size_t i = 0; i < sizeof(k_sys_dirs) / sizeof(k_sys_dirs[0]); ++i) {
         if (rt_cuda_check_dir_for_libcuda(&hwctx, k_sys_dirs[i], strlen(k_sys_dirs[i]), found_path, found_cap))
@@ -1043,17 +781,40 @@ static RtCudaInitStatus rt_cuda_init_abort(RtState *st, void *h, bool req, char 
     return req ? RT_CUDA_INIT_FAIL : RT_CUDA_INIT_OK;
 }
 
-/* Initialize CUDA driver state with explicit status classification.
- * Contract: RT_CUDA_INIT_UNAVAILABLE is returned ONLY when:
- *   (a) non-mock dlopen("libcuda.so.1") fails with an exact absence dlerror, AND libcuda.so.1
- *       is not present or unreadable (lstat == 0 || EACCES) across host/caller DT_RPATH/DT_RUNPATH,
- *       LD_LIBRARY_PATH (with ':'/';' splitting, DST expansion, glibc-hwcaps/<subarch>, and
- *       nested legacy capability subdirs up to depth 4), standard system dirs, or /etc/ld.so.cache,
- *       AND neither /proc/driver/nvidia/version nor /dev/nvidiactl is present, OR
- *   (b) cuInit returns CUDA_ERROR_NO_DEVICE (100), OR
- *   (c) cuDeviceGetCount returns (CUDA_SUCCESS, count == 0) or CUDA_ERROR_NO_DEVICE (100).
- * Every driver/stub/version (including 34 and 35), missing-symbol, loader, permission,
- * invalid-ordinal, context, or stream fault returns RT_CUDA_INIT_FAIL. */
+/* Required lookups stop on the first fault. PrimaryCtxRelease alone has a versioned fallback. */
+static bool rt_ck_load_driver(void *h, CudaApi *cu, char *eb, size_t es) {
+    typedef struct { const char *name; size_t offset; } Symbol;
+#define CK_SYM(f) {#f, offsetof(CudaApi, f)}
+    static const Symbol required[] = {
+        CK_SYM(cuInit), CK_SYM(cuDeviceGet), CK_SYM(cuDevicePrimaryCtxRetain), CK_SYM(cuCtxSetCurrent),
+        CK_SYM(cuMemAlloc_v2), CK_SYM(cuMemFree_v2), CK_SYM(cuMemcpyHtoD_v2), CK_SYM(cuMemcpyDtoH_v2),
+        CK_SYM(cuMemsetD8Async), CK_SYM(cuMemsetD32Async), CK_SYM(cuModuleLoadDataEx),
+        CK_SYM(cuModuleGetFunction), CK_SYM(cuModuleUnload), CK_SYM(cuLaunchKernel),
+        CK_SYM(cuStreamCreate), CK_SYM(cuStreamSynchronize), CK_SYM(cuStreamDestroy_v2),
+        CK_SYM(cuEventCreate), CK_SYM(cuEventRecord), CK_SYM(cuEventSynchronize),
+        CK_SYM(cuEventDestroy_v2),
+    }, optional[] = {
+        CK_SYM(cuDeviceGetCount), CK_SYM(cuDeviceGetName), CK_SYM(cuDeviceGetAttribute),
+        CK_SYM(cuFuncGetAttribute), CK_SYM(cuFuncSetAttribute), CK_SYM(cuEventElapsedTime),
+        CK_SYM(cuMemsetD16Async), CK_SYM(cuMemsetD16_v2), CK_SYM(cuMemcpyDtoD_v2),
+        CK_SYM(cuMemcpyHtoDAsync_v2), CK_SYM(cuMemcpyDtoHAsync_v2), CK_SYM(cuMemcpyDtoDAsync_v2),
+        CK_SYM(cuStreamBeginCapture_v2), CK_SYM(cuStreamEndCapture), CK_SYM(cuStreamIsCapturing),
+        CK_SYM(cuStreamGetCaptureInfo_v2), CK_SYM(cuGraphInstantiateWithFlags), CK_SYM(cuGraphLaunch),
+        CK_SYM(cuGraphExecDestroy), CK_SYM(cuGraphDestroy), CK_SYM(cuThreadExchangeStreamCaptureMode),
+        CK_SYM(cuMemGetInfo_v2), CK_SYM(cuStreamWaitEvent), CK_SYM(cuCtxGetCurrent),
+    };
+#undef CK_SYM
+    for (size_t i = 0; i < sizeof(required) / sizeof(Symbol); ++i)
+        if (!rt_cuda_load_sym(h, required[i].name, (uint8_t *)cu + required[i].offset, eb, es)) return false;
+    rt_cuda_load_opt_sym(h, "cuDevicePrimaryCtxRelease_v2", &cu->cuDevicePrimaryCtxRelease);
+    if (!cu->cuDevicePrimaryCtxRelease && !rt_cuda_load_sym(h, "cuDevicePrimaryCtxRelease", &cu->cuDevicePrimaryCtxRelease, eb, es))
+        return false;
+    for (size_t i = 0; i < sizeof(optional) / sizeof(Symbol); ++i)
+        rt_cuda_load_opt_sym(h, optional[i].name, (uint8_t *)cu + optional[i].offset);
+    return true;
+}
+
+/* Only confirmed absence or no devices is UNAVAILABLE. Loader, ordinal and driver faults fail closed. */
 static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int device_id,
                                         char *errbuf, size_t errsz) {
     rt_cu_pool_cap_from_env(st); /* CR11-W5 */
@@ -1062,7 +823,7 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
     int64_t iio[8] = {0, require_cuda ? 1 : 0, device_id,
                       (allow_mock && strcmp(allow_mock, "1") == 0) ? 1 : 0,
                       (mock_lib && mock_lib[0] != '\0') ? 1 : 0, 0, 0, 0};
-    int64_t irc = w8b_ck_init_classify((uint8_t *)iio, (int64_t)sizeof(iio), NULL, 0);
+    int64_t irc = w8b_ck_init_classify(CK_RW(iio), NULL, 0);
     if (irc <= 0) return rt_cuda_init_abort(st, NULL, require_cuda, errbuf, errsz, "invalid CUDA device_id: %d", device_id);
     bool is_mock = iio[7] != 0;
     const char *lib_path = is_mock ? mock_lib : "libcuda.so.1";
@@ -1083,7 +844,7 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
         iio[4] = abs_err ? 1 : 0;
         iio[5] = on_path ? 1 : 0;
         iio[6] = drv_ok ? 1 : 0;
-        RtCudaInitStatus rc = (RtCudaInitStatus)w8b_ck_init_classify((uint8_t *)iio, (int64_t)sizeof(iio), NULL, 0);
+        RtCudaInitStatus rc = (RtCudaInitStatus)w8b_ck_init_classify(CK_RW(iio), NULL, 0);
         if (require_cuda && errbuf && errsz > 0) {
             if (iio[7] == 1) snprintf(errbuf, errsz, "libcuda.so.1 exists or is unreadable at %.120s (%.80s)", found, detail);
             else if (iio[7] == 2) snprintf(errbuf, errsz, "NVIDIA driver present (%.100s) but libcuda.so.1 failed to load (%.80s)", found, detail);
@@ -1092,54 +853,8 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
         return rc;
     }
 
-    CudaApi cu;
-    memset(&cu, 0, sizeof(cu));
-    cu.dl_handle = h;
-    cu.is_mock = is_mock;
-    struct {
-        const char *name;
-        void *dst;
-    } req_syms[] = {
-        {"cuInit", &cu.cuInit}, {"cuDeviceGet", &cu.cuDeviceGet},
-        {"cuDevicePrimaryCtxRetain", &cu.cuDevicePrimaryCtxRetain}, {"cuCtxSetCurrent", &cu.cuCtxSetCurrent},
-        {"cuMemAlloc_v2", &cu.cuMemAlloc_v2}, {"cuMemFree_v2", &cu.cuMemFree_v2},
-        {"cuMemcpyHtoD_v2", &cu.cuMemcpyHtoD_v2}, {"cuMemcpyDtoH_v2", &cu.cuMemcpyDtoH_v2},
-        {"cuMemsetD8Async", &cu.cuMemsetD8Async}, {"cuMemsetD32Async", &cu.cuMemsetD32Async},
-        {"cuModuleLoadDataEx", &cu.cuModuleLoadDataEx}, {"cuModuleGetFunction", &cu.cuModuleGetFunction},
-        {"cuModuleUnload", &cu.cuModuleUnload}, {"cuLaunchKernel", &cu.cuLaunchKernel},
-        {"cuStreamCreate", &cu.cuStreamCreate}, {"cuStreamSynchronize", &cu.cuStreamSynchronize},
-        {"cuStreamDestroy_v2", &cu.cuStreamDestroy_v2}, {"cuEventCreate", &cu.cuEventCreate},
-        {"cuEventRecord", &cu.cuEventRecord}, {"cuEventSynchronize", &cu.cuEventSynchronize},
-        {"cuEventDestroy_v2", &cu.cuEventDestroy_v2},
-    };
-    bool ok = true;
-    for (size_t i = 0; ok && i < sizeof(req_syms) / sizeof(req_syms[0]); ++i)
-        ok = rt_cuda_load_sym(h, req_syms[i].name, req_syms[i].dst, errbuf, errsz);
-    rt_cuda_load_opt_sym(h, "cuDevicePrimaryCtxRelease_v2", &cu.cuDevicePrimaryCtxRelease);
-    if (!cu.cuDevicePrimaryCtxRelease)
-        ok = ok && rt_cuda_load_sym(h, "cuDevicePrimaryCtxRelease", &cu.cuDevicePrimaryCtxRelease, errbuf, errsz);
-    struct {
-        const char *name;
-        void *dst;
-    } opt_syms[] = {
-        {"cuDeviceGetCount", &cu.cuDeviceGetCount}, {"cuDeviceGetName", &cu.cuDeviceGetName},
-        {"cuDeviceGetAttribute", &cu.cuDeviceGetAttribute}, {"cuFuncGetAttribute", &cu.cuFuncGetAttribute},
-        {"cuFuncSetAttribute", &cu.cuFuncSetAttribute}, {"cuEventElapsedTime", &cu.cuEventElapsedTime},
-        {"cuMemsetD16Async", &cu.cuMemsetD16Async}, {"cuMemsetD16_v2", &cu.cuMemsetD16_v2},
-        {"cuMemcpyDtoD_v2", &cu.cuMemcpyDtoD_v2}, {"cuMemcpyHtoDAsync_v2", &cu.cuMemcpyHtoDAsync_v2},
-        {"cuMemcpyDtoHAsync_v2", &cu.cuMemcpyDtoHAsync_v2}, {"cuMemcpyDtoDAsync_v2", &cu.cuMemcpyDtoDAsync_v2},
-        {"cuStreamBeginCapture_v2", &cu.cuStreamBeginCapture_v2}, {"cuStreamEndCapture", &cu.cuStreamEndCapture},
-        {"cuStreamIsCapturing", &cu.cuStreamIsCapturing}, {"cuStreamGetCaptureInfo_v2", &cu.cuStreamGetCaptureInfo_v2},
-        {"cuGraphInstantiateWithFlags", &cu.cuGraphInstantiateWithFlags}, {"cuGraphLaunch", &cu.cuGraphLaunch},
-        {"cuGraphExecDestroy", &cu.cuGraphExecDestroy}, {"cuGraphDestroy", &cu.cuGraphDestroy},
-        {"cuThreadExchangeStreamCaptureMode", &cu.cuThreadExchangeStreamCaptureMode},
-        {"cuMemGetInfo_v2", &cu.cuMemGetInfo_v2}, {"cuStreamWaitEvent", &cu.cuStreamWaitEvent},
-        {"cuCtxGetCurrent", &cu.cuCtxGetCurrent},
-    };
-    for (size_t i = 0; i < sizeof(opt_syms) / sizeof(opt_syms[0]); ++i)
-        rt_cuda_load_opt_sym(h, opt_syms[i].name, opt_syms[i].dst);
-    if (!ok) return rt_cuda_init_abort(st, h, require_cuda, NULL, 0, NULL, 0);
-
+    CudaApi cu = {.dl_handle = h, .is_mock = is_mock};
+    if (!rt_ck_load_driver(h, &cu, errbuf, errsz)) return rt_cuda_init_abort(st, h, require_cuda, NULL, 0, NULL, 0);
     CUresult r = cu.cuInit(0);
     if (r != CUDA_SUCCESS) {
         /* Only CUDA_ERROR_NO_DEVICE (100) indicates host CUDA absence; stub (34) and
@@ -1147,7 +862,7 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
         (void)rt_cuda_init_abort(st, h, require_cuda, errbuf, errsz, "cuInit failed: %d", (int)r);
         iio[0] = 2;
         iio[3] = (int64_t)r;
-        return (RtCudaInitStatus)w8b_ck_init_classify((uint8_t *)iio, (int64_t)sizeof(iio), NULL, 0);
+        return (RtCudaInitStatus)w8b_ck_init_classify(CK_RW(iio), NULL, 0);
     }
 
     int dev_count = 1;
@@ -1156,7 +871,7 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
         iio[0] = 3;
         iio[3] = (int64_t)r;
         iio[4] = dev_count;
-        int64_t drc = w8b_ck_init_classify((uint8_t *)iio, (int64_t)sizeof(iio), NULL, 0);
+        int64_t drc = w8b_ck_init_classify(CK_RW(iio), NULL, 0);
         if (drc <= 0) {
             dlclose(h);
             st->is_cuda = false;
@@ -1179,24 +894,16 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
     if (cu.cuDeviceGetName && cu.cuDeviceGetName(queried, (int)sizeof(queried) - 1, cu.dev) == CUDA_SUCCESS && queried[0])
         snprintf(raw_name, sizeof(raw_name), "%s", queried);
 
-    int cc_maj = 0, cc_min = 0, sm_std = 0, sm_opt = 0;
-    bool cc_ok = cu.cuDeviceGetAttribute &&
-                 cu.cuDeviceGetAttribute(&cc_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cu.dev) == CUDA_SUCCESS &&
-                 cu.cuDeviceGetAttribute(&cc_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cu.dev) == CUDA_SUCCESS &&
-                 cc_maj > 0 && cc_maj < 100 && cc_min >= 0 && cc_min < 10;
-    bool std_ok = cu.cuDeviceGetAttribute &&
-                  cu.cuDeviceGetAttribute(&sm_std, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, cu.dev) == CUDA_SUCCESS;
-    bool opt_ok = cu.cuDeviceGetAttribute &&
-                  cu.cuDeviceGetAttribute(&sm_opt, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, cu.dev) == CUDA_SUCCESS;
-    iio[0] = 4;
-    iio[3] = cc_ok ? ((1LL << 16) | ((int64_t)cc_maj << 8) | (int64_t)cc_min) : 0;
-    iio[4] = std_ok ? 1 : 0;
-    iio[5] = sm_std;
-    iio[6] = opt_ok ? 1 : 0;
-    iio[7] = sm_opt;
-    (void)w8b_ck_init_classify((uint8_t *)iio, (int64_t)sizeof(iio), (uint8_t *)sm_arch, (int64_t)sizeof(sm_arch));
-    cu.max_smem_per_block = (int)iio[6];
-    cu.max_smem_per_block_optin = (int)iio[7];
+    int major = 0, minor = 0, sm_std = 0, sm_opt = 0;
+#define CK_ATTR(v, a) (cu.cuDeviceGetAttribute && cu.cuDeviceGetAttribute(&(v), CU_DEVICE_ATTRIBUTE_##a, cu.dev) == CUDA_SUCCESS)
+    bool cc_ok = CK_ATTR(major, COMPUTE_CAPABILITY_MAJOR) && CK_ATTR(minor, COMPUTE_CAPABILITY_MINOR);
+    bool std_ok = CK_ATTR(sm_std, MAX_SHARED_MEMORY_PER_BLOCK);
+    bool opt_ok = CK_ATTR(sm_opt, MAX_SHARED_MEMORY_PER_BLOCK_OPTIN);
+#undef CK_ATTR
+    int64_t caps[] = {4, require_cuda, device_id, ck_as_cc(cc_ok, major, minor), std_ok, sm_std, opt_ok, sm_opt};
+    (void)w8b_ck_init_classify(CK_RW(caps), CK_RW(sm_arch));
+    cu.max_smem_per_block = (int)caps[6];
+    cu.max_smem_per_block_optin = (int)caps[7];
 
     if ((r = cu.cuDevicePrimaryCtxRetain(&cu.ctx, cu.dev)) != CUDA_SUCCESS)
         return rt_cuda_init_abort(st, h, require_cuda, errbuf, errsz, "cuDevicePrimaryCtxRetain failed: %d", (int)r);
@@ -1213,20 +920,12 @@ static RtCudaInitStatus rt_cuda_init_ex(RtState *st, bool require_cuda, int devi
         cu.cuDevicePrimaryCtxRelease(cu.dev);
         return rt_cuda_init_abort(st, h, require_cuda, errbuf, errsz, "cuStreamCreate failed: %d", (int)r);
     }
-    /* Pre-create reusable batch timing events once per session (destroyed in rt_cuda_shutdown). */
-    if (cu.cuEventCreate && cu.cuEventRecord && cu.cuEventDestroy_v2) {
-        if (cu.cuEventCreate(&cu.ev_start, 0) == CUDA_SUCCESS && cu.cuEventCreate(&cu.ev_stop, 0) == CUDA_SUCCESS)
-            cu.has_batch_events = true;
-        else {
-            if (cu.ev_start) {
-                cu.cuEventDestroy_v2(cu.ev_start);
-                cu.ev_start = NULL;
-            }
-            if (cu.ev_stop) {
-                cu.cuEventDestroy_v2(cu.ev_stop);
-                cu.ev_stop = NULL;
-            }
-        }
+    /* Events are required symbols, but a timing pair is optional. */
+    cu.has_batch_events = cu.cuEventCreate(&cu.ev_start, 0) == CUDA_SUCCESS && cu.cuEventCreate(&cu.ev_stop, 0) == CUDA_SUCCESS;
+    if (!cu.has_batch_events) {
+        if (cu.ev_start) cu.cuEventDestroy_v2(cu.ev_start);
+        if (cu.ev_stop) cu.cuEventDestroy_v2(cu.ev_stop);
+        cu.ev_start = cu.ev_stop = NULL;
     }
     cu.loaded = true;
     st->cu = cu;
@@ -1307,35 +1006,18 @@ static inline bool rt_cuda_can_destroy_now(const RtState *st, void *obj) {
     return false;
 }
 
-/* Unloads a CUmodule unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
- * when blocked, quarantines the handle in the process-lifetime deferred owner so cuModuleUnload
- * never implicitly synchronizes behind a stuck capture while keeping mock allocations rooted. */
-static inline void rt_cuda_unload_mod_safe(RtState *st, CUmodule *pmod) {
-    if (!pmod || !*pmod) return;
-    CUmodule mod = *pmod;
-    *pmod = NULL;
-    if (rt_cuda_can_destroy_now(st, (void *)mod) && st->cu.cuModuleUnload) (void)st->cu.cuModuleUnload(mod);
-}
-
-/* Destroys a CUevent unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
- * when blocked, defers ownership so teardown never calls cuEventDestroy_v2 behind a stuck capture
- * while keeping mock allocations rooted. */
-static inline void rt_cuda_destroy_event_safe(RtState *st, CUevent *pev) {
-    if (!pev || !*pev) return;
-    CUevent ev = *pev;
-    *pev = NULL;
-    if (rt_cuda_can_destroy_now(st, (void *)ev) && st->cu.cuEventDestroy_v2) (void)st->cu.cuEventDestroy_v2(ev);
-}
-
-/* Destroys a CUstream unless CUDA Graph capture exit is unconfirmed (is_capturing || capture_stuck);
- * when blocked, defers ownership so teardown never destroys a still-capturing stream while keeping
- * mock allocations rooted. */
-static inline void rt_cuda_destroy_stream_safe(RtState *st, CUstream *pstream) {
-    if (!pstream || !*pstream) return;
-    CUstream s = *pstream;
-    *pstream = NULL;
-    if (rt_cuda_can_destroy_now(st, (void *)s) && st->cu.cuStreamDestroy_v2) (void)st->cu.cuStreamDestroy_v2(s);
-}
+/* Detach before dispatch; quarantine takes ownership if capture exit is unconfirmed. */
+#define CK_RELEASE(name, type, callback) \
+    static inline void name(RtState *st, type *p) { \
+        if (!p || !*p) return; \
+        type obj = *p; \
+        *p = NULL; \
+        if (rt_cuda_can_destroy_now(st, obj) && st->cu.callback) (void)st->cu.callback(obj); \
+    }
+CK_RELEASE(rt_cuda_unload_mod_safe, CUmodule, cuModuleUnload)
+CK_RELEASE(rt_cuda_destroy_event_safe, CUevent, cuEventDestroy_v2)
+CK_RELEASE(rt_cuda_destroy_stream_safe, CUstream, cuStreamDestroy_v2)
+#undef CK_RELEASE
 
 static void rt_ck_free_deferred_ws(RtState *st, bool dev_free_ok) {
     for (RtDeferredWsChunk *dch = st->cu.deferred_private_ws_head, *nx; dch; dch = nx) {
@@ -1405,7 +1087,7 @@ static void rt_cuda_shutdown(RtState *st) {
             (void)st->cu.cuStreamSynchronize(st->cu.nvfp4_aux_stream);
         /* Split-K GQA decode scratch, AWQ scratch, built-in PTX modules, and NVFP4 sync handles. */
         uint64_t ext[60] = {0};
-        if (w8b_ck_shutdown_extract((uint8_t *)&st->cu, (int64_t)sizeof(st->cu), 0, (uint8_t *)ext, (int64_t)sizeof(ext)) > 0) {
+        if (w8b_ck_shutdown_extract(CK_RW(st->cu), 0, CK_RW(ext)) > 0) {
             for (uint64_t i = 0; i < ext[56]; ++i) {
                 CUdeviceptr dp = (CUdeviceptr)ext[i * 2];
                 if (ext[i * 2 + 1] == 0) {
@@ -1438,7 +1120,7 @@ static void rt_cuda_shutdown(RtState *st) {
         rt_cuda_colred_teardown(st); /* CR5-W1 */
         rt_cuda_paged_attn_teardown(st);
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
-        int64_t nev = w8b_ck_shutdown_extract((uint8_t *)&st->cu, (int64_t)sizeof(st->cu), 1, (uint8_t *)ext, (int64_t)sizeof(ext));
+        int64_t nev = w8b_ck_shutdown_extract(CK_RW(st->cu), 1, CK_RW(ext));
         if (nev >= 0) {
             for (int64_t i = 0; i < nev; ++i) {
                 CUevent e = (CUevent)(uintptr_t)ext[i];
@@ -1451,8 +1133,7 @@ static void rt_cuda_shutdown(RtState *st) {
             }
         }
         CUmodule kmods[RT_MAX_KERNELS];
-        int64_t nkm = w8b_ck_shutdown_kernels((uint8_t *)st->kernels, (int64_t)sizeof(st->kernels),
-                                              (uint8_t *)kmods, (int64_t)sizeof(kmods));
+        int64_t nkm = w8b_ck_shutdown_kernels(CK_RW(st->kernels), CK_RW(kmods));
         for (int64_t i = 0; i < nkm; ++i) rt_cuda_unload_mod_safe(st, &kmods[i]);
         /* Rebuild kernel dedup hash table and O(1) free-ID stack to drop unloaded PTX entries cleanly (retaining any CPU entries). */
         rt_kernel_ht_rehash(st);
@@ -1512,7 +1193,7 @@ static bool rt_plan_join_async_all(RtState *st); /* rt_plan.h (CR11-W5) */
 static void rt_cg_alloc_log_note(RtState *st, CUdeviceptr p, size_t bytes) {
     RtCgAllocLog *lg = &st->cg_alloc_log;
     int64_t bl = lg->cap > 0 ? (int64_t)((size_t)lg->cap * sizeof(uint64_t)) : 0;
-    int64_t ncap = w8b_ck_alloc_log_step((uint8_t *)lg, (int64_t)sizeof(*lg),
+    int64_t ncap = w8b_ck_alloc_log_step(CK_RW(*lg),
                                          (uint8_t *)lg->ptrs, bl, (uint8_t *)lg->bytes, bl,
                                          (int64_t)(uint64_t)p, (int64_t)bytes);
     if (ncap <= 0) return;
@@ -1526,7 +1207,7 @@ static void rt_cg_alloc_log_note(RtState *st, CUdeviceptr p, size_t bytes) {
     }
     lg->cap = (int)ncap;
     bl = (int64_t)((size_t)ncap * sizeof(uint64_t));
-    (void)w8b_ck_alloc_log_step((uint8_t *)lg, (int64_t)sizeof(*lg),
+    (void)w8b_ck_alloc_log_step(CK_RW(*lg),
                                 (uint8_t *)lg->ptrs, bl, (uint8_t *)lg->bytes, bl,
                                 (int64_t)(uint64_t)p, (int64_t)bytes);
 }
@@ -1580,33 +1261,23 @@ static bool rt_cuda_alloc_dev(RtState *st, size_t nbytes, CUdeviceptr *out_ptr, 
         !(st->dlpack_eager_active && st->dlpack_eager_stream == st->cu.stream) &&
         !rt_dlpack_pool_wait_stream(st, st->cu.stream))
         return false;
-    int64_t hit_i = ck_as_pool_find_match((W8bR)st->cu_pool, (W8bI)sizeof(st->cu_pool), st->cu_pool_len, (W8bI)alloc);
-    uint64_t hit_ep[2] = {0, 0};
-    if (hit_i >= 0 && w8b_ck_pool_take_hit((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
-                                           hit_i, (W8bI)alloc, (W8bW)hit_ep, 16)) {
-        CUdeviceptr p = (CUdeviceptr)hit_ep[0];
-        st->last_alloc_free_epoch = hit_ep[1];
-        st->cuda_reuses++;
-        rt_cgraph_note_alloc(st, p);
-        rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
-        *out_ptr = p;
-        *out_alloc = alloc;
-        return true;
-    }
+    int64_t i = ck_as_pool_find_match(CK_RO(st->cu_pool), st->cu_pool_len, (W8bI)alloc);
+    uint64_t hit[2];
     CUdeviceptr p = 0;
-    if (rt_cuda_mem_alloc_cap_safe(st, &p, alloc) != CUDA_SUCCESS) {
-        /* Never drain the pool mid-capture: its blocks may back captured work. */
-        /* Parked pool-full frees (rt_cuda_streams.h) are reclaimable VRAM too. */
-        if ((st->cu_pool_len == 0 && !rt_streams_has_parked(st)) || st->cu.is_capturing) return false;
-        /* A pooled block may last have been used on any stream (STREAM_SET, comm stream),
-         * not just the selected one: drain all of them before cuMemFree (CR11-W5: and join any
-         * pending async replay and the selected caller stream). */
-        if (!rt_cu_pool_join(st)) return false;
-        rt_cu_pool_drain(st, false, 1, true);
-        if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
+    if (i >= 0 && w8b_ck_pool_take_hit(CK_RW(st->cu_pool), (W8bW)&st->cu_pool_len, 60, i, (W8bI)alloc, CK_RW(hit))) {
+        p = (CUdeviceptr)hit[0];
+        st->last_alloc_free_epoch = hit[1];
+        st->cuda_reuses++;
+    } else {
+        if (rt_cuda_mem_alloc_cap_safe(st, &p, alloc) != CUDA_SUCCESS) {
+            /* Never drain in capture; join every stream and async replay before releasing idle blocks. */
+            if ((!st->cu_pool_len && !rt_streams_has_parked(st)) || st->cu.is_capturing || !rt_cu_pool_join(st)) return false;
+            rt_cu_pool_drain(st, false, 1, true);
+            if (st->cu.cuMemAlloc_v2(&p, alloc) != CUDA_SUCCESS) return false;
+        }
+        st->last_alloc_free_epoch = 0;
+        st->cuda_allocs++;
     }
-    st->last_alloc_free_epoch = 0;
-    st->cuda_allocs++;
     rt_cgraph_note_alloc(st, p);
     rt_cg_alloc_log_note(st, p, alloc); /* CR11-W5 */
     *out_ptr = p;
@@ -1633,7 +1304,7 @@ static size_t rt_cu_pool_trim_bytes(RtState *st, size_t target_bytes, bool *ok) 
         if (ok) *ok = false;
         return 0;
     }
-    int64_t evict = ck_as_pool_prepare_trim((W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool),
+    int64_t evict = ck_as_pool_prepare_trim(CK_RW(st->cu_pool),
                                             (W8bI)st->cu_pool_len, (W8bI)st->cu_pool_bytes, (W8bI)target_bytes);
     return rt_cu_pool_drain(st, true, evict, true);
 }
@@ -1675,7 +1346,7 @@ static size_t rt_ctx_trim_pool(RtState *st, size_t target_bytes, bool *ok) {
 
 /* CR11-W5 C API: fills *out from the session's pool counters. */
 static void rt_ctx_pool_stats(const RtState *st, RtCtxPoolStats *out) {
-    (void)w8b_ck_pool_free_ctrl(2, (W8bW)out, (W8bI)sizeof(*out), (W8bW)(uintptr_t)&st->cu_pool_len, 60, 0, 0, 0, NULL, 0);
+    (void)w8b_ck_pool_free_ctrl(2, CK_RW(*out), (W8bW)(uintptr_t)&st->cu_pool_len, 60, 0, 0, 0, NULL, 0);
 }
 
 /* CR11-W5: reads ALIEN_ML_CU_POOL_MAX_MB once per session (malformed values are ignored, unbounded). */
@@ -1704,7 +1375,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
      * join frees nothing here and falls back to the regular pool-or-park path below. */
     uint64_t target = 0;
     int64_t op_pk = ((int64_t)(uint16_t)rt_cu_pool_limit(st) << 16) | (rt_cu_pool_reclaimable(st) ? 256 : 0);
-    int64_t act = w8b_ck_pool_free_ctrl(op_pk, (W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
+    int64_t act = w8b_ck_pool_free_ctrl(op_pk, CK_RW(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
                                         (W8bI)(uint64_t)ptr, (W8bI)alloc_bytes, (W8bI)st->comp_epoch, (W8bW)&target, 8);
     if (act == 1) {
         if (rt_cu_pool_join(st)) {
@@ -1713,7 +1384,7 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
             st->cu_pool_trimmed_bytes += alloc_bytes;
             return;
         }
-        act = w8b_ck_pool_free_ctrl(op_pk & ~256LL, (W8bW)st->cu_pool, (W8bI)sizeof(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
+        act = w8b_ck_pool_free_ctrl(op_pk & ~256LL, CK_RW(st->cu_pool), (W8bW)&st->cu_pool_len, 60,
                                     (W8bI)(uint64_t)ptr, (W8bI)alloc_bytes, (W8bI)st->comp_epoch, (W8bW)&target, 8);
     }
     if (act == 3) {
@@ -1728,13 +1399,17 @@ static void rt_cuda_free_dev(RtState *st, CUdeviceptr ptr, size_t alloc_bytes) {
 
 #include "rt_cuda_colred.h" /* CR5-W1: block-tiled column reduction (needs the pool above). */
 
-static bool rt_sha256_file(const char *path, char out_hex[65]) {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+static int rt_ck_open_regular(const char *path, int flags) {
+    int fd = open(path, flags | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
     struct stat sb;
-    if (fd < 0 || fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        if (fd >= 0) close(fd);
-        return false;
-    }
+    if (fd < 0 || (!fstat(fd, &sb) && S_ISREG(sb.st_mode))) return fd;
+    close(fd);
+    return -1;
+}
+
+static bool rt_sha256_file(const char *path, char out_hex[65]) {
+    int fd = rt_ck_open_regular(path, O_RDONLY);
+    if (fd < 0) return false;
     RtSha256 ctx;
     rt_sha256_init(&ctx);
     uint8_t buf[8192];
@@ -1747,12 +1422,8 @@ static bool rt_sha256_file(const char *path, char out_hex[65]) {
 }
 
 static bool rt_verify_cached_so(const char *so_path, const char *sha_path) {
-    int fd = open(sha_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
-    struct stat sb;
-    if (fd < 0 || fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
-        if (fd >= 0) close(fd);
-        return false;
-    }
+    int fd = rt_ck_open_regular(sha_path, O_RDONLY);
+    if (fd < 0) return false;
     char expected[66], actual[65];
     size_t got = 0;
     ssize_t r = 0;
@@ -1777,77 +1448,33 @@ _Static_assert(sizeof(((RtIsaFingerprint *)0)->words) == 128 &&
                sizeof(((RtIsaFingerprint *)0)->words[0]) == 4,
                "RtIsaFingerprint words[32] ABI layout mismatch");
 
-/* Appends one 32-bit word to fp (bounded by the fixed word array). */
-static inline void rt_isa_push(RtIsaFingerprint *fp, uint32_t w) {
-    if (fp->nwords < 32) fp->words[fp->nwords++] = w;
-}
-static inline void rt_isa_push4(RtIsaFingerprint *fp, uint32_t a, uint32_t b, uint32_t c, uint32_t d) {
-    rt_isa_push(fp, a);
-    rt_isa_push(fp, b);
-    rt_isa_push(fp, c);
-    rt_isa_push(fp, d);
-}
-
-/* Fingerprints the host from raw CPUID feature leaves plus the OS-enabled XSAVE state (XCR0),
- * the same inputs gcc's -march=native detection reads: vendor and max leaf, leaf 1 signature,
- * ECX and EDX (EBX is skipped: it carries the per-core APIC id), leaf 7 subleaves 0 and 1, leaf
- * 0xD subleaf 1, leaf 0x24 (AVX10), and extended leaves 0x80000001 and 0x80000008. Two hosts
- * share compiled kernels only when every word matches, so an object built with, e.g., the
- * AVX512-VBMI/VBMI2/BITALG/VPOPCNTDQ/GFNI/VAES/VPCLMULQDQ of an Ice Lake can never be dlopen'ed
- * on a Cascade Lake (and SIGILL) through a shared XDG cache directory. */
+/* Snapshot only supported CPUID subleaves. Alien-S packs stable cache words, excluding APIC ID. */
 static void rt_isa_fingerprint(RtIsaFingerprint *fp) {
-    memset(fp, 0, sizeof(*fp));
+    *fp = (RtIsaFingerprint){.nwords = 1};
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    unsigned int a = 0, b = 0, c = 0, d = 0, max_leaf = __get_cpuid_max(0, NULL);
-    rt_isa_push(fp, 0x86u);
-    if (max_leaf == 0) return;
-    __cpuid(0, a, b, c, d);
-    rt_isa_push4(fp, a, b, c, d);
-    __cpuid(1, a, b, c, d);
-    rt_isa_push(fp, a);
-    rt_isa_push(fp, c);
-    rt_isa_push(fp, d);
-    uint32_t xlo = 0, xhi = 0;
-    if ((c & (1u << 27)) != 0) __asm__ __volatile__("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0u));
-    rt_isa_push(fp, xlo);
-    rt_isa_push(fp, xhi);
-    if (max_leaf >= 7u) {
-        __cpuid_count(7, 0, a, b, c, d);
-        rt_isa_push4(fp, a, b, c, d);
-        if (a >= 1u) {
-            __cpuid_count(7, 1, a, b, c, d);
-            rt_isa_push4(fp, a, b, c, d);
-        }
+    uint32_t raw[35] = {0};
+#define CK_CPU(i, leaf, sub) __cpuid_count(leaf, sub, raw[i], raw[i+1], raw[i+2], raw[i+3])
+    if (__get_cpuid_max(0, NULL)) {
+        CK_CPU(0, 0, 0);
+        CK_CPU(4, 1, 0);
+        if (raw[6] & (1u << 27)) __asm__ volatile("xgetbv" : "=a"(raw[33]), "=d"(raw[34]) : "c"(0u));
+        if (raw[0] >= 7) CK_CPU(8, 7, 0);
+        if (raw[8]) CK_CPU(12, 7, 1);
+        if (raw[0] >= 13) CK_CPU(16, 13, 1);
+        if (raw[0] >= 36) CK_CPU(20, 36, 0);
+        raw[32] = __get_cpuid_max(0x80000000u, NULL);
+        if (raw[32] >= 0x80000001u) CK_CPU(24, 0x80000001u, 0);
+        if (raw[32] >= 0x80000008u) CK_CPU(28, 0x80000008u, 0);
     }
-    if (max_leaf >= 0xDu) {
-        __cpuid_count(0xD, 1, a, b, c, d);
-        rt_isa_push(fp, a);
-    }
-    if (max_leaf >= 0x24u) {
-        __cpuid_count(0x24, 0, a, b, c, d);
-        rt_isa_push(fp, a);
-        rt_isa_push(fp, b);
-    }
-    unsigned int max_ext = __get_cpuid_max(0x80000000u, NULL);
-    rt_isa_push(fp, max_ext);
-    if (max_ext >= 0x80000001u) {
-        __cpuid(0x80000001u, a, b, c, d);
-        rt_isa_push(fp, c);
-        rt_isa_push(fp, d);
-    }
-    if (max_ext >= 0x80000008u) {
-        __cpuid(0x80000008u, a, b, c, d);
-        rt_isa_push(fp, b);
-    }
-#elif defined(__aarch64__) && defined(__linux__)
-    /* Preserve Batch B's Linux AArch64 feature split, including upper HWCAP bits. */
-    uint64_t h1 = getauxval(AT_HWCAP), h2 = getauxval(AT_HWCAP2);
-    rt_isa_push(fp, 0xa64u);
-    rt_isa_push4(fp, (uint32_t)h1, (uint32_t)(h1 >> 32), (uint32_t)h2, (uint32_t)(h2 >> 32));
+#undef CK_CPU
+    fp->nwords = (int)ck_as_x86_key(CK_RO(raw), CK_RW(fp->words));
 #elif defined(__aarch64__)
-    rt_isa_push(fp, 0xa64u);
-#else
-    rt_isa_push(fp, 0u);
+    fp->words[0] = 0xa64u;
+#if defined(__linux__)
+    uint64_t caps[] = {getauxval(AT_HWCAP), getauxval(AT_HWCAP2)};
+    memcpy(fp->words + 1, caps, sizeof(caps));
+    fp->nwords = 5;
+#endif
 #endif
 }
 
@@ -1857,7 +1484,7 @@ static void rt_isa_fingerprint(RtIsaFingerprint *fp) {
 static bool rt_c11_cache_key(const RtIsaFingerprint *fp, bool use_fma,
                              const uint8_t *code, size_t code_len, char out_hex[65]) {
     uint8_t hdr[256];
-    int64_t hlen = w8b_ck_c11_key_hdr((const uint8_t *)fp->words, (int64_t)sizeof(fp->words),
+    int64_t hlen = w8b_ck_c11_key_hdr(CK_RO(fp->words),
                                       fp->nwords, use_fma ? 1 : 0, hdr, (int64_t)sizeof(hdr));
     if (hlen <= 0) return false;
     RtSha256 ctx;
@@ -1879,7 +1506,7 @@ static inline uint64_t rt_fnv1a_bytes(uint64_t h, const void *data, size_t len) 
 static inline CkHtDesc rt_ck_ht_desc(const RtState *st, int slot) {
     CkHtDesc d;
     int64_t io[2] = {slot, st ? st->kernel_ht_used : 0};
-    (void)w8b_ck_ht_pack(0, (W8bW)&d, (W8bI)sizeof(d), NULL, 0, NULL, 0, NULL, 0, (W8bR)io, (W8bI)sizeof(io));
+    (void)w8b_ck_ht_pack(0, CK_RW(d), NULL, 0, NULL, 0, NULL, 0, CK_RO(io));
     return d;
 }
 
@@ -1887,24 +1514,21 @@ static inline bool rt_ck_ht_pack_lk(CkHtLookup *lk, const RtState *st, bool is_p
                                     uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
                                     int naliases, const RtAlias *aliases, const char code_sha[65], bool clamp) {
     int64_t io[9] = {0, st ? st->kernel_ht_used : 0, is_ptx ? 1 : 0, bx, by, bz, smem_bytes, naliases, clamp ? 1 : 0};
-    return w8b_ck_ht_pack(1, (W8bW)lk, (W8bI)sizeof(*lk), (W8bR)(name ? name : ""), name ? (W8bI)strlen(name) : 0,
+    return w8b_ck_ht_pack(1, CK_RW(*lk), (W8bR)(name ? name : ""), name ? (W8bI)strlen(name) : 0,
                           (W8bR)(code_sha ? code_sha : ""), code_sha ? 64 : 0,
-                          (W8bR)aliases, (aliases && naliases > 0) ? (W8bI)((size_t)naliases * sizeof(RtAlias)) : 0,
-                          (W8bR)io, (W8bI)sizeof(io)) != 0;
+                          (W8bR)aliases, (aliases && naliases > 0) ? (W8bI)((size_t)naliases * sizeof(RtAlias)) : 0, CK_RO(io)) != 0;
 }
 
 static void rt_kernel_ht_rehash(RtState *st) {
     CkHtDesc d = rt_ck_ht_desc(st, 0);
     st->kernel_ht_used = (int)ck_as_kernel_ht_rehash(
-        (W8bW)st->kernel_ht, (W8bI)sizeof(st->kernel_ht), (W8bW)st->kernels, (W8bI)sizeof(st->kernels),
-        (W8bR)&d, (W8bI)sizeof(d));
+        CK_RW(st->kernel_ht), CK_RW(st->kernels), CK_RO(d));
 }
 
 static void rt_kernel_free_rebuild(RtState *st) {
     CkHtDesc d = rt_ck_ht_desc(st, 0);
     (void)ck_as_kernel_free_rebuild(
-        (W8bR)st->kernels, (W8bI)sizeof(st->kernels), (W8bW)st->kernel_free_stack, (W8bI)sizeof(st->kernel_free_stack),
-        (W8bW)&d, (W8bI)sizeof(d));
+        CK_RO(st->kernels), CK_RW(st->kernel_free_stack), CK_RW(d));
     st->kernel_count = (int)d.out_count;
     st->kernel_bump = (int)d.out_bump;
     st->kernel_free_top = (int)d.out_free_top;
@@ -1915,7 +1539,7 @@ static inline uint64_t rt_kernel_identity_hash(bool is_ptx, const char *name,
                                                int naliases, const RtAlias *aliases, const char code_sha[65]) {
     CkHtLookup lk;
     (void)rt_ck_ht_pack_lk(&lk, NULL, is_ptx, name, bx, by, bz, smem_bytes, naliases, aliases, code_sha, true);
-    return (uint64_t)ck_as_kernel_id_hash((W8bR)&lk, (W8bI)sizeof(lk));
+    return (uint64_t)ck_as_kernel_id_hash(CK_RO(lk));
 }
 
 static int rt_kernel_ht_find(RtState *st, uint64_t hash, bool is_ptx, const char *name,
@@ -1924,22 +1548,19 @@ static int rt_kernel_ht_find(RtState *st, uint64_t hash, bool is_ptx, const char
     (void)hash;
     CkHtLookup lk;
     if (!rt_ck_ht_pack_lk(&lk, st, is_ptx, name, bx, by, bz, smem_bytes, naliases, aliases, code_sha, false)) return 0;
-    return (int)ck_as_kernel_ht_find((W8bR)st->kernel_ht, (W8bI)sizeof(st->kernel_ht),
-                                     (W8bR)st->kernels, (W8bI)sizeof(st->kernels), (W8bR)&lk, (W8bI)sizeof(lk));
+    return (int)ck_as_kernel_ht_find(CK_RO(st->kernel_ht), CK_RO(st->kernels), CK_RO(lk));
 }
 
 static void rt_kernel_ht_insert(RtState *st, int slot) {
     CkHtDesc d = rt_ck_ht_desc(st, slot);
     st->kernel_ht_used = (int)ck_as_kernel_ht_insert(
-        (W8bW)st->kernel_ht, (W8bI)sizeof(st->kernel_ht), (W8bW)st->kernels, (W8bI)sizeof(st->kernels),
-        (W8bR)&d, (W8bI)sizeof(d));
+        CK_RW(st->kernel_ht), CK_RW(st->kernels), CK_RO(d));
 }
 
 static void rt_kernel_ht_remove(RtState *st, int slot) {
     CkHtDesc d = rt_ck_ht_desc(st, slot);
     (void)ck_as_kernel_ht_remove(
-        (W8bW)st->kernel_ht, (W8bI)sizeof(st->kernel_ht), (W8bW)st->kernels, (W8bI)sizeof(st->kernels),
-        (W8bR)&d, (W8bI)sizeof(d));
+        CK_RW(st->kernel_ht), CK_RW(st->kernels), CK_RO(d));
 }
 
 /* Frees one kernel slot in O(1), releasing its CUDA module or dlopen handle, tombstoning
@@ -1948,9 +1569,8 @@ static inline bool rt_kernel_free_slot(RtState *st, int slot) {
     if (!st || slot <= 0 || slot >= RT_MAX_KERNELS || !st->kernels[slot].in_use) return false;
     rt_kernel_ht_remove(st, slot);
     int64_t fio[6] = {0, slot, st->kernel_count, st->kernel_free_top, 0, 0};
-    if (w8b_ck_kslot_free_cleanup((uint8_t *)st->kernels, (int64_t)sizeof(st->kernels),
-                                  (uint8_t *)st->kernel_free_stack, (int64_t)sizeof(st->kernel_free_stack),
-                                  NULL, 0, (uint8_t *)fio, (int64_t)sizeof(fio), NULL, 0) <= 0)
+    if (w8b_ck_kslot_free_cleanup(CK_RW(st->kernels), CK_RW(st->kernel_free_stack),
+                                  NULL, 0, CK_RW(fio), NULL, 0) <= 0)
         return false;
     st->kernel_count = (int)fio[2];
     st->kernel_free_top = (int)fio[3];
@@ -1966,6 +1586,130 @@ static inline bool rt_kernel_free_slot(RtState *st, int slot) {
 #define CK_ERR(c, ...) rt_op_errf(errcode, errbuf, errsz, (c), __VA_ARGS__)
 #define CK_FAIL(c, ...) (rt_op_errf(errcode, errbuf, errsz, (c), __VA_ARGS__), -1)
 
+static int64_t rt_ck_pick(RtState *st) {
+    return w8b_ck_kload_validate_pick(1, NULL, 0, CK_RO(st->kernels), CK_RO(st->kernel_free_stack), (W8bR)&st->kernel_free_top, 12);
+}
+
+/* The caller holds the cache lock. Reserve the PID/sequence tuple with the exclusive
+ * source file until publication or cleanup; never accept a stale compiler output. */
+static const char *rt_ck_compile(RtState *st, const uint8_t *code, size_t code_len, bool use_fma,
+                                 const char *final_so, const char *final_sha) {
+    char tmp[3][PATH_MAX + 64], hex[65];
+    int64_t io[] = {PATH_MAX + 64, 1, getpid(), ++st->next_kernel_id};
+    if (!w8b_ck_kcache_paths((W8bR)st->cache_dir, (W8bI)strlen(st->cache_dir), NULL, 0, CK_RW(tmp), CK_RO(io)))
+        return "temp cache path too long";
+    char *tmp_c = tmp[0], *tmp_so = tmp[1], *tmp_sha = tmp[2];
+    int flags = O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC;
+    int fd = open(tmp_c, flags, 0600);
+    if (fd < 0) return "write temp kernel C failed";
+    bool wrote = rt_write_file_all(fd, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1) &&
+                 (!code_len || rt_write_file_all(fd, code, code_len));
+    close(fd);
+    struct stat sb;
+    if (!wrote || !lstat(tmp_so, &sb) || errno != ENOENT) {
+        unlink(tmp_c);
+        return wrote ? "temporary kernel output unavailable" : "write temp kernel C failed";
+    }
+    pid_t child = fork();
+    if (child < 0) { unlink(tmp_c); return "fork failed"; }
+    if (!child) {
+        char *argv_cc[] = {
+            "gcc", "-std=c11", "-O3", "-march=native",
+#if defined(__x86_64__)
+            "-mprefer-vector-width=512",
+#endif
+            "-ffp-contract=off", "-fno-fast-math", "-fno-math-errno", "-fno-trapping-math",
+            "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
+            use_fma ? "-mfma" : NULL, NULL
+        };
+        execvp("gcc", argv_cc);
+        argv_cc[0] = "cc";
+        execvp("cc", argv_cc);
+        _exit(127);
+    }
+    int status = 0;
+    pid_t waited = -1;
+    do waited = waitpid(child, &status, 0); while (waited < 0 && errno == EINTR);
+    /* SIG_IGN/SA_NOCLDWAIT hosts auto-reap. Still require a fresh object and successful dlopen. */
+    bool reaped = waited < 0 && errno == ECHILD;
+    const char *err = "C11 kernel compile failed";
+    if (reaped || (waited == child && WIFEXITED(status) && !WEXITSTATUS(status))) {
+        err = "sha256 of compiled .so failed";
+        if (rt_sha256_file(tmp_so, hex)) {
+            err = "failed to commit compiled kernel to cache";
+            fd = open(tmp_sha, flags, 0600);
+            if (fd >= 0) {
+                wrote = rt_write_file_all(fd, hex, 64) && rt_write_file_all(fd, "\n", 1);
+                close(fd);
+                if (wrote && !rename(tmp_so, final_so)) {
+                    tmp_so = NULL;
+                    if (!rename(tmp_sha, final_sha)) err = NULL;
+                }
+                if (err) unlink(tmp_sha);
+            }
+        }
+    }
+    if (tmp_so) unlink(tmp_so);
+    unlink(tmp_c);
+    return err;
+}
+
+static int rt_ck_load_cpu(RtState *st, RtKernel *k, const uint8_t *code, size_t code_len,
+                          char *errcode, char *errbuf, size_t errsz) {
+    if (code_len > 0 && code && ck_as_c11_forbidden(code, (int64_t)code_len) != 0)
+        return CK_FAIL("ERR_COMPILE", "forbidden token in C11 kernel source");
+    /* FMA is only for explicit fma/fmaf calls. Never contract ordinary
+     * multiply/add expressions. Keep the two ISA classes in separate cache entries,
+     * and key every entry on the host ISA fingerprint (see rt_isa_fingerprint). */
+    bool use_fma = false;
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
+#endif
+    RtIsaFingerprint isa_fp;
+    rt_isa_fingerprint(&isa_fp);
+    char hex[65];
+    if (!rt_c11_cache_key(&isa_fp, use_fma, code, code_len, hex)) {
+        return CK_FAIL("ERR_COMPILE", "C11 kernel cache key header failed");
+    }
+
+    char cpaths[3][PATH_MAX];
+    int64_t cp_io[4] = {(int64_t)PATH_MAX, 0, 0, 0};
+    if (!w8b_ck_kcache_paths((const uint8_t *)st->cache_dir, (int64_t)strlen(st->cache_dir),
+                             (const uint8_t *)hex, 64, CK_RW(cpaths), CK_RO(cp_io)))
+        return CK_FAIL("ERR_COMPILE", "cache path too long");
+    const char *final_so = cpaths[0], *final_sha = cpaths[1], *lock_path = cpaths[2];
+
+    int lock_fd = rt_ck_open_regular(lock_path, O_CREAT | O_RDWR);
+    int rc = -1;
+    if (lock_fd >= 0) do rc = flock(lock_fd, LOCK_EX); while (rc < 0 && errno == EINTR);
+    if (rc) {
+        if (lock_fd >= 0) close(lock_fd);
+        return CK_FAIL("ERR_COMPILE", "failed to lock kernel cache");
+    }
+    const char *err = rt_verify_cached_so(final_so, final_sha) ? NULL : rt_ck_compile(st, code, code_len, use_fma, final_so, final_sha);
+    void *h = err ? NULL : dlopen(final_so, RTLD_NOW | RTLD_LOCAL);
+    close(lock_fd);
+    if (err) return CK_FAIL("ERR_COMPILE", "%s", err);
+    if (!h) {
+        const char *dlerr = dlerror();
+        return CK_FAIL("ERR_COMPILE", "dlopen(%.110s) failed: %.110s", final_so, dlerr ? dlerr : "unknown");
+    }
+    void *fn = dlsym(h, "alien_kernel_block");
+    if (!fn) {
+        dlclose(h);
+        return CK_FAIL("ERR_COMPILE", "dlsym(alien_kernel_block) failed");
+    }
+    memcpy(&k->cpu_fn, &fn, sizeof(fn));
+    k->dl_handle = h;
+    k->ptx_nparams = -1;
+    int32_t n = -1;
+    void *np = dlsym(h, "alien_kernel_nparams");
+    if (np) memcpy(&n, np, sizeof(n));
+    k->cpu_nargs = n >= 0 && n <= RT_MAX_KERNEL_ARGS ? n : -1;
+    rt_cuda_load_opt_sym(h, "alien_kernel_grid", &k->cpu_grid_fn);
+    return 0;
+}
+
 static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem_bytes,
                           uint32_t dyn_smem_bytes,
@@ -1973,11 +1717,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
                           const uint8_t *code, size_t code_len,
                           char *errcode, char *errbuf, size_t errsz) {
     size_t nlen = name ? strlen(name) : 0u;
-    if (naliases > 0 && !aliases) {
+    if ((naliases > 0 && !aliases) || (code_len && !code) || code_len > INT64_MAX) {
         return CK_FAIL("ERR_INVALID", "invalid kernel_load args");
     }
     int64_t kio[7] = {is_ptx ? 1 : 0, bx, by, bz, naliases, dyn_smem_bytes, st->cu.is_capturing ? 1 : 0};
-    int64_t vrc = w8b_ck_kload_validate_pick(0, (W8bR)(name ? name : ""), (W8bI)nlen, NULL, 0, NULL, 0, (W8bR)kio, (W8bI)sizeof(kio));
+    int64_t vrc = w8b_ck_kload_validate_pick(0, (W8bR)(name ? name : ""), (W8bI)nlen, NULL, 0, NULL, 0, CK_RO(kio));
     if (vrc != 0)
         return CK_FAIL(vrc == -2 ? "ERR_UNSUPPORTED" : (vrc == -3 ? "ERR_CAPTURE" : "ERR_INVALID"),
                        vrc == -2 ? "DYN_SMEM opt-in requires a PTX kernel"
@@ -1998,18 +1742,11 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         return hit;
     }
 
-    /* Strict O(1) slot allocation via live-count cap + LIFO free-ID stack + high-water bump.
-     * Slot state is committed only after compilation/module load succeeds, so failed loads
-     * never leak slot IDs. */
-    int64_t pk = w8b_ck_kload_validate_pick(1, NULL, 0, (W8bR)st->kernels, (W8bI)sizeof(st->kernels),
-                                            (W8bR)st->kernel_free_stack, (W8bI)sizeof(st->kernel_free_stack),
-                                            (W8bR)&st->kernel_free_top, 12);
+    /* Pick without committing. Repair stale free metadata at most once. */
+    int64_t pk = rt_ck_pick(st);
     if (pk == -2) {
-        /* Defensive self-heal if caller mutated st->kernels[] directly; never happens in normal flow. */
         rt_kernel_free_rebuild(st);
-        pk = w8b_ck_kload_validate_pick(1, NULL, 0, (W8bR)st->kernels, (W8bI)sizeof(st->kernels),
-                                        (W8bR)st->kernel_free_stack, (W8bI)sizeof(st->kernel_free_stack),
-                                        (W8bR)&st->kernel_free_top, 12);
+        pk = rt_ck_pick(st);
     }
     if (pk <= 0) return CK_FAIL("ERR_LIMIT", "kernel table full");
     int slot = (int)(pk & 0xffff);
@@ -2048,185 +1785,26 @@ static int rt_kernel_load(RtState *st, bool is_ptx, const char *name,
         bool st_ok = st->cu.cuFuncGetAttribute &&
                      st->cu.cuFuncGetAttribute(&st_smem, CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES, fn) == CUDA_SUCCESS;
         int64_t sio[9] = {1, slot, st_ok ? 1 : 0, st_smem, 0, 0, 0, 0, 0};
-        /* Kernels with >= RT_CU_CARVEOUT_MIN_SMEM_BYTES (48,640 B, e.g. 2-CTA/SM Tensor Core
-         * FlashAttention/Conv3x3) need the 100% SMEM carveout hint so SM80+ allocates >= 100 KiB
-         * SMEM per SM instead of capping occupancy at 1 CTA/SM; smaller kernels keep the default split. */
-        int64_t sm_rc = w8b_ck_kslot_commit((W8bW)k, (W8bI)sizeof(*k), NULL, 0, NULL, 0, NULL, 0, NULL, 0,
-                                            (W8bR)sio, (W8bI)sizeof(sio));
-        if (sm_rc < 0) {
-            st->cu.cuModuleUnload(mod);
-            k->cu_mod = NULL;
-            k->cu_fn = NULL;
-            k->is_ptx = false;
-            return CK_FAIL("ERR_INTERNAL", "PTX kernel smem setup failed");
-        }
-        if (sm_rc == 1 && st->cu.cuFuncSetAttribute) {
+        /* The 48,640 B static threshold requests 100% carveout to avoid a one-CTA/SM cap.
+         * That hint is advisory; explicit dynamic opt-in must succeed before capture. */
+        int64_t sm_rc = w8b_ck_kslot_commit(CK_RW(*k), NULL, 0, NULL, 0, NULL, 0, NULL, 0, CK_RO(sio));
+        if (sm_rc == 1 && st->cu.cuFuncSetAttribute)
             (void)st->cu.cuFuncSetAttribute(fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, 100);
-        }
-        /* Validate combined static+dynamic SMEM against opt-in ceiling and pre-configure dynamic opt-in
-         * at PTX load time (before CUDA Graph capture) only when caller explicitly requests dyn_smem_bytes > 0.
-         * Legacy smem_bytes remains a static GIR hint with zero dynamic opt-in. */
-        if (dyn_smem_bytes > 0u && !rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz)) {
+        if (sm_rc < 0 || (dyn_smem_bytes && !rt_cuda_kernel_prepare_smem(st, k, dyn_smem_bytes, errcode, errbuf, errsz))) {
             st->cu.cuModuleUnload(mod);
-            k->cu_mod = NULL;
-            k->cu_fn = NULL;
-            k->is_ptx = false;
-            return -1;
+            memset(k, 0, sizeof(*k));
+            return sm_rc < 0 ? CK_FAIL("ERR_INTERNAL", "PTX kernel smem setup failed") : -1;
         }
         /* CR5-W1: only a byte-exact generated axis sum reroutes to the tiled kernel, which is
          * loaded now (never mid-capture). A user kernel sharing the name runs as loaded. */
         k->colred = rt_colred_kernel_tag(code, code_len, name, ptx_nparams, bx, by, bz, naliases);
         if (k->colred && !rt_cuda_ensure_colred_mod(st)) k->colred = RT_COLRED_NONE;
-    } else {
-        if (code_len > 0 && code && ck_as_c11_forbidden(code, (int64_t)code_len) != 0)
-            return CK_FAIL("ERR_COMPILE", "forbidden token in C11 kernel source");
-        /* FMA is only for explicit fma/fmaf calls. Never contract ordinary
-         * multiply/add expressions. Keep the two ISA classes in separate cache entries,
-         * and key every entry on the host ISA fingerprint (see rt_isa_fingerprint). */
-        bool use_fma = false;
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        use_fma = __builtin_cpu_supports("avx") && __builtin_cpu_supports("fma");
-#endif
-        RtIsaFingerprint isa_fp;
-        rt_isa_fingerprint(&isa_fp);
-        char hex[65];
-        if (!rt_c11_cache_key(&isa_fp, use_fma, code, code_len, hex)) {
-            return CK_FAIL("ERR_COMPILE", "C11 kernel cache key header failed");
-        }
-
-        char cpaths[3][PATH_MAX];
-        int64_t cp_io[4] = {(int64_t)PATH_MAX, 0, 0, 0};
-        if (!w8b_ck_kcache_paths((const uint8_t *)st->cache_dir, (int64_t)strlen(st->cache_dir),
-                                 (const uint8_t *)hex, 64, (uint8_t *)cpaths, (int64_t)sizeof(cpaths),
-                                 (const uint8_t *)cp_io, (int64_t)sizeof(cp_io)))
-            return CK_FAIL("ERR_COMPILE", "cache path too long");
-        const char *final_so = cpaths[0], *final_sha = cpaths[1], *lock_path = cpaths[2];
-
-        int lock_fd = open(lock_path, O_CREAT | O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK, 0600);
-        struct stat lsb;
-        int lock_rc = -1;
-        if (lock_fd >= 0 && fstat(lock_fd, &lsb) == 0 && S_ISREG(lsb.st_mode)) {
-            do {
-                lock_rc = flock(lock_fd, LOCK_EX);
-            } while (lock_rc < 0 && errno == EINTR);
-        }
-        if (lock_fd < 0 || lock_rc != 0) {
-            if (lock_fd >= 0) close(lock_fd);
-            return CK_FAIL("ERR_COMPILE", "failed to lock kernel cache");
-        }
-
-        if (!rt_verify_cached_so(final_so, final_sha)) {
-            int seq = ++st->next_kernel_id;
-            char tpaths[3][PATH_MAX + 64];
-            int64_t tp_io[4] = {(int64_t)(PATH_MAX + 64), 1, (int64_t)getpid(), seq};
-            if (!w8b_ck_kcache_paths((W8bR)st->cache_dir, (W8bI)strlen(st->cache_dir), NULL, 0,
-                                     (W8bW)tpaths, (W8bI)sizeof(tpaths), (W8bR)tp_io, (W8bI)sizeof(tp_io))) {
-                close(lock_fd);
-                return CK_FAIL("ERR_COMPILE", "temp cache path too long");
-            }
-            char *tmp_c = tpaths[0], *tmp_so = tpaths[1], *tmp_sha = tpaths[2], so_hex[65];
-            const char *c11_err = NULL;
-            int fd = open(tmp_c, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-            bool owns_c = (fd >= 0);
-            bool owns_so = false;
-            bool owns_sha = false;
-            bool w_ok = owns_c && rt_write_file_all(fd, ALIEN_KERNEL_PROLOGUE, sizeof(ALIEN_KERNEL_PROLOGUE) - 1) &&
-                        (code_len == 0 || rt_write_file_all(fd, code, code_len));
-            if (owns_c) close(fd);
-            if (!w_ok) {
-                c11_err = "write temp kernel C failed";
-            } else {
-                pid_t child = fork();
-                if (child < 0) {
-                    c11_err = "fork failed";
-                } else if (child == 0) {
-                    char *argv_cc[] = {
-                        "gcc", "-std=c11", "-O3", "-march=native",
-#if defined(__x86_64__)
-                        "-mprefer-vector-width=512",
-#endif
-                        "-ffp-contract=off", "-fno-fast-math", "-fno-math-errno", "-fno-trapping-math",
-                        "-fPIC", "-shared", "-Wall", "-Wextra", "-o", tmp_so, tmp_c, "-lm",
-                        use_fma ? "-mfma" : NULL, NULL
-                    };
-                    execvp("gcc", argv_cc);
-                    argv_cc[0] = "cc";
-                    execvp("cc", argv_cc);
-                    _exit(127);
-                } else {
-                    owns_so = true;
-                    int status = 0;
-                    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
-                    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-                        c11_err = "C11 kernel compile failed";
-                    } else if (!rt_sha256_file(tmp_so, so_hex)) {
-                        c11_err = "sha256 of compiled .so failed";
-                    } else {
-                        int sfd = open(tmp_sha, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-                        owns_sha = (sfd >= 0);
-                        bool sw = owns_sha && rt_write_file_all(sfd, so_hex, 64) && rt_write_file_all(sfd, "\n", 1);
-                        if (owns_sha) close(sfd);
-                        if (!sw) {
-                            c11_err = "failed to commit compiled kernel to cache";
-                        } else if (rename(tmp_so, final_so) != 0) {
-                            c11_err = "failed to commit compiled kernel to cache";
-                        } else {
-                            owns_so = false;
-                            if (rename(tmp_sha, final_sha) != 0) {
-                                c11_err = "failed to commit compiled kernel to cache";
-                            } else {
-                                owns_sha = false;
-                            }
-                        }
-                    }
-                }
-            }
-            if (owns_c) unlink(tmp_c);
-            if (c11_err) {
-                if (owns_so) unlink(tmp_so);
-                if (owns_sha) unlink(tmp_sha);
-                close(lock_fd);
-                return CK_FAIL("ERR_COMPILE", "%s", c11_err);
-            }
-        }
-
-        void *h = dlopen(final_so, RTLD_NOW | RTLD_LOCAL);
-        close(lock_fd);
-        if (!h) {
-            const char *dlerr = dlerror();
-            return CK_FAIL("ERR_COMPILE", "dlopen(%.110s) failed: %.110s", final_so, dlerr ? dlerr : "unknown");
-        }
-        AlienKernelFn fn = NULL;
-        void *sym = dlsym(h, "alien_kernel_block");
-        if (!sym) {
-            dlclose(h);
-            return CK_FAIL("ERR_COMPILE", "dlsym(alien_kernel_block) failed");
-        }
-        memcpy(&fn, &sym, sizeof(fn));
-        k->dl_handle = h;
-        k->cpu_fn = fn;
-        k->cpu_nargs = -1;
-        k->ptx_nparams = -1;
-        void *nsym = dlsym(h, "alien_kernel_nparams");
-        if (nsym) {
-            int32_t np = 0;
-            memcpy(&np, nsym, sizeof(np));
-            if (np >= 0 && np <= RT_MAX_KERNEL_ARGS) k->cpu_nargs = np;
-        }
-        k->cpu_grid_fn = NULL;
-        void *gsym = dlsym(h, "alien_kernel_grid");
-        if (gsym) {
-            AlienKernelGridFn gfn = NULL;
-            memcpy(&gfn, &gsym, sizeof(gfn));
-            k->cpu_grid_fn = gfn;
-        }
-    }
+    } else if (rt_ck_load_cpu(st, k, code, code_len, errcode, errbuf, errsz) < 0) return -1;
 
     int64_t cio[9] = {0, slot, is_ptx ? 1 : 0, bx, by, bz, smem_bytes, naliases, from_stack ? 1 : 0};
-    if (w8b_ck_kslot_commit((W8bW)k, (W8bI)sizeof(*k), (W8bW)&st->kernel_free_top, 12,
-                            (W8bR)name, (W8bI)nlen, (W8bR)code_sha, (W8bI)sizeof(code_sha),
-                            (W8bR)aliases, (aliases && naliases > 0) ? (W8bI)((size_t)naliases * sizeof(RtAlias)) : 0,
-                            (W8bR)cio, (W8bI)sizeof(cio)) <= 0) {
+    if (w8b_ck_kslot_commit(CK_RW(*k), (W8bW)&st->kernel_free_top, 12,
+                            (W8bR)name, (W8bI)nlen, CK_RO(code_sha),
+                            (W8bR)aliases, (aliases && naliases > 0) ? (W8bI)((size_t)naliases * sizeof(RtAlias)) : 0, CK_RO(cio)) <= 0) {
         if (is_ptx && k->cu_mod) {
             st->cu.cuModuleUnload(k->cu_mod);
         } else if (!is_ptx && k->dl_handle) {
@@ -2259,7 +1837,7 @@ static inline void rt_cpu_run_grid_range(const RtCpuLaunchPoolCtx *c, uint64_t s
         return;
     }
     uint32_t xyz[3] = {0, 0, 0};
-    (void)w8b_ck_grid3d_decode((int64_t)start, (int64_t)c->gx, (int64_t)c->gxy, (uint8_t *)xyz, (int64_t)sizeof(xyz));
+    (void)w8b_ck_grid3d_decode((int64_t)start, (int64_t)c->gx, (int64_t)c->gxy, CK_RW(xyz));
     for (uint64_t idx = start; idx < end; ++idx) {
         c->fn(xyz[0], xyz[1], xyz[2], c->gx, c->gy, c->gz, c->args, c->nargs, c->err_flag);
         if (++xyz[0] == c->gx) {
@@ -2297,16 +1875,12 @@ static inline bool rt_parse_smem_opt(const char *tok, uint32_t *out_smem) {
 static bool rt_cuda_kernel_validate_smem(const RtState *st, const RtKernel *k, uint32_t smem_bytes,
                                          bool *out_needs_optin, char *errcode, char *errbuf, size_t errsz) {
     if (out_needs_optin) *out_needs_optin = false;
-    CkSmemReq req = {
-        smem_bytes, (k && k->is_ptx) ? 1 : 0, (st->is_cuda && st->cu.loaded) ? 1 : 0,
-        (k && k->static_smem_known) ? 1 : 0, k ? k->static_smem_bytes : 0,
-        st->cu.max_smem_per_block, st->cu.max_smem_per_block_optin,
-        k ? k->configured_max_dyn_smem : 0, st->cu.cuFuncSetAttribute ? 1 : 0,
-        st->cu.is_capturing ? 1 : 0
-    };
-    int64_t rc = ck_as_validate_smem((const uint8_t *)&req, (int64_t)sizeof(req));
+    int64_t req[] = {smem_bytes, k && k->is_ptx, st->is_cuda && st->cu.loaded, k && k->static_smem_known,
+                     k ? k->static_smem_bytes : 0, st->cu.max_smem_per_block, st->cu.max_smem_per_block_optin,
+                     k ? k->configured_max_dyn_smem : 0, !!st->cu.cuFuncSetAttribute, st->cu.is_capturing};
+    int64_t rc = ck_as_validate_smem(CK_RO(req));
     if (rc >= 0) {
-        if (out_needs_optin) *out_needs_optin = (rc == 1);
+        if (out_needs_optin) *out_needs_optin = rc == 1;
         return true;
     }
     const char *ec = rc == -2 ? "ERR_NO_CUDA" : rc == -3 ? "ERR_CUDA" : rc == -4 ? "ERR_BAD_ARG"
@@ -2353,13 +1927,9 @@ static inline int64_t rt_ck_launch_prep_inline(RtState *st, const RtKernel *k,
                                      (int64_t)addr, (int64_t)(uintptr_t)sp};
         }
     }
-    *lp = (CkLaunchPlan){
-        1, k->is_ptx ? 1 : 0, (st->is_cuda && st->cu.loaded) ? 1 : 0,
-        st->cu.is_capturing ? 1 : 0, checked ? 1 : 0, plan_launch ? 1 : 0,
-        rt_pool_cpu_budget(&st->pool), k->bx, k->by, k->bz,
-        gx, gy, gz, bx, by, bz, dyn_smem_bytes, nargs, k->cpu_nargs, k->ptx_nparams,
-        k->naliases, arg_slot_ptrs ? 1 : 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
-    };
+    *lp = (CkLaunchPlan){.input = {1, k->is_ptx, st->is_cuda && st->cu.loaded, st->cu.is_capturing,
+        checked, plan_launch, rt_pool_cpu_budget(&st->pool), k->bx, k->by, k->bz, gx, gy, gz, bx, by, bz,
+        dyn_smem_bytes, nargs, k->cpu_nargs, k->ptx_nparams, k->naliases, !!arg_slot_ptrs}};
     return larg_bytes;
 }
 
@@ -2384,27 +1954,16 @@ RT_NOINLINE static int64_t rt_ck_ptx_pack_cold(int nargs, const AlienArg *args, 
                                                void **params, size_t params_sz,
                                                CUdeviceptr *dev_ptrs, size_t dev_ptrs_sz,
                                                int64_t *lens, size_t lens_sz) {
-    W8bLaunchSlotSnap ptx_snaps[RT_MAX_KERNEL_ARGS];
-    int64_t ptx_snap_bytes = 0;
-    if (args && arg_slot_ptrs && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS) {
-        ptx_snap_bytes = (int64_t)((size_t)nargs * sizeof(W8bLaunchSlotSnap));
-        for (int i = 0; i < nargs; ++i) {
-            const RtSlot *sp = arg_slot_ptrs[i];
-            ptx_snaps[i].flags = sp ? 8 : 0;
-            ptx_snaps[i].nbytes = 0;
-            ptx_snaps[i].addr = sp ? (int64_t)(uint64_t)sp->dev_ptr : 0;
-            ptx_snaps[i].slot_ptr = 0;
-        }
+    W8bLaunchSlotSnap snaps[RT_MAX_KERNEL_ARGS];
+    int n = args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS ? nargs : 0;
+    if (arg_slot_ptrs) for (int i = 0; i < n; ++i) {
+        const RtSlot *sp = arg_slot_ptrs[i];
+        snaps[i] = (W8bLaunchSlotSnap){sp ? 8 : 0, 0, sp ? (int64_t)sp->dev_ptr : 0, 0};
     }
-    int64_t pio[15] = {1, nargs, (int64_t)(uintptr_t)dev_ptrs, (int64_t)(uintptr_t)lens,
-                       args ? (int64_t)(uintptr_t)&args[0].val : 0, 0};
-    int64_t arg_bytes = (args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS)
-                            ? (int64_t)((size_t)nargs * sizeof(AlienArg))
-                            : 0;
-    return w8b_ck_launch_prep((const uint8_t *)args, arg_bytes,
-                              ptx_snap_bytes ? (const uint8_t *)ptx_snaps : NULL, ptx_snap_bytes,
-                              (uint8_t *)params, (int64_t)params_sz, (uint8_t *)dev_ptrs, (int64_t)dev_ptrs_sz,
-                              (uint8_t *)lens, (int64_t)lens_sz, (const uint8_t *)pio, (int64_t)sizeof(pio));
+    int64_t io[15] = {1, nargs, CK_ADDR(dev_ptrs), CK_ADDR(lens), args ? CK_ADDR(&args[0].val) : 0};
+    return w8b_ck_launch_prep((W8bR)args, n * 32, (W8bR)snaps, arg_slot_ptrs ? n * 32 : 0,
+                              (W8bW)params, (W8bI)params_sz, (W8bW)dev_ptrs, (W8bI)dev_ptrs_sz,
+                              (W8bW)lens, (W8bI)lens_sz, CK_RO(io));
 }
 
 RT_NOINLINE static int64_t rt_ck_launch_prep_cold(RtState *st, bool kvalid, const RtKernel *k,
@@ -2414,35 +1973,18 @@ RT_NOINLINE static int64_t rt_ck_launch_prep_cold(RtState *st, bool kvalid, cons
                                                   int nargs, const AlienArg *args, RtSlot *const *arg_slot_ptrs,
                                                   CkLaunchPlan *lp, CkLaunchArg *largs) {
     W8bLaunchSlotSnap snaps[RT_MAX_KERNEL_ARGS];
-    int64_t snap_bytes = 0;
-    if (args && arg_slot_ptrs && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS) {
-        snap_bytes = (int64_t)((size_t)nargs * sizeof(W8bLaunchSlotSnap));
-        for (int i = 0; i < nargs; ++i) {
-            const RtSlot *sp = arg_slot_ptrs[i];
-            snaps[i].flags = (sp && sp->in_use ? 1 : 0) | (sp && sp->is_cuda ? 2 : 0) |
-                             (sp && rt_slot_is_readonly(sp) ? 4 : 0) | (sp ? 8 : 0);
-            snaps[i].nbytes = sp ? (int64_t)sp->nbytes : 0;
-            snaps[i].addr = !sp ? 0
-                                : (int64_t)(sp->is_cuda ? (uint64_t)sp->dev_ptr
-                                                        : (uint64_t)(uintptr_t)sp->host_ptr);
-            snaps[i].slot_ptr = (int64_t)(uintptr_t)sp;
-        }
+    int n = args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS ? nargs : 0;
+    if (arg_slot_ptrs) for (int i = 0; i < n; ++i) {
+        const RtSlot *sp = arg_slot_ptrs[i];
+        snaps[i] = sp ? (W8bLaunchSlotSnap){8 | sp->in_use | (sp->is_cuda << 1) | (rt_slot_is_readonly(sp) << 2),
+            (int64_t)sp->nbytes, sp->is_cuda ? (int64_t)sp->dev_ptr : CK_ADDR(sp->host_ptr), CK_ADDR(sp)} : (W8bLaunchSlotSnap){0};
     }
-    int64_t lio[15] = {
-        0, kvalid ? 1 : 0, (st->is_cuda && st->cu.loaded) ? 1 : 0, st->cu.is_capturing ? 1 : 0,
-        checked ? 1 : 0, plan_launch ? 1 : 0, rt_pool_cpu_budget(&st->pool),
-        gx, gy, gz, bx, by, bz, nargs,
-        (int64_t)((uint64_t)dyn_smem_bytes | (arg_slot_ptrs ? (1ULL << 32) : 0ULL))
-    };
-    int64_t arg_bytes = (args && nargs > 0 && nargs <= RT_MAX_KERNEL_ARGS)
-                            ? (int64_t)((size_t)nargs * sizeof(AlienArg))
-                            : 0;
-    return w8b_ck_launch_prep((const uint8_t *)args, arg_bytes,
-                              snap_bytes ? (const uint8_t *)snaps : NULL, snap_bytes,
-                              (uint8_t *)(uintptr_t)k, k ? (int64_t)sizeof(*k) : 0,
-                              (uint8_t *)lp, (int64_t)sizeof(*lp), (uint8_t *)largs,
-                              (int64_t)(RT_MAX_KERNEL_ARGS * sizeof(CkLaunchArg)),
-                              (const uint8_t *)lio, (int64_t)sizeof(lio));
+    int64_t io[] = {0, kvalid, st->is_cuda && st->cu.loaded, st->cu.is_capturing, checked, plan_launch,
+                    rt_pool_cpu_budget(&st->pool), gx, gy, gz, bx, by, bz, nargs,
+                    dyn_smem_bytes | ((int64_t)!!arg_slot_ptrs << 32)};
+    return w8b_ck_launch_prep((W8bR)args, n * 32, (W8bR)snaps, arg_slot_ptrs ? n * 32 : 0,
+                              (W8bW)(uintptr_t)k, k ? (W8bI)sizeof(*k) : 0, CK_RW(*lp),
+                              (W8bW)largs, RT_MAX_KERNEL_ARGS * (W8bI)sizeof(*largs), CK_RO(io));
 }
 
 #if defined(__GNUC__) || defined(__clang__)
@@ -2527,7 +2069,7 @@ static bool rt_kernel_launch(RtState *st, int kid,
             return CK_ERR("ERR_INTERNAL", "kernel launch prep failed");
         }
     }
-    int64_t lrc = ck_as_launch_validate((uint8_t *)&lp, (int64_t)sizeof(lp), (const uint8_t *)largs, larg_bytes,
+    int64_t lrc = ck_as_launch_validate(CK_RW(lp), (const uint8_t *)largs, larg_bytes,
                                         k ? (const uint8_t *)k->aliases : (const uint8_t *)&lp,
                                         k ? (int64_t)sizeof(k->aliases) : 0);
     if (lrc != 0) {
@@ -2544,25 +2086,10 @@ static bool rt_kernel_launch(RtState *st, int kid,
     }
 
     _Atomic uint32_t err_flag = 0;
-    if (!lp.use_pool) {
-        if (gy == 1u && gz == 1u) {
-            if (k->cpu_grid_fn) {
-                k->cpu_grid_fn(0u, gx, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
-            } else {
-                for (uint32_t bx_i = 0u; bx_i < gx; ++bx_i) {
-                    k->cpu_fn(bx_i, 0u, 0u, gx, 1u, 1u, args, (int32_t)nargs, &err_flag);
-                }
-            }
-        } else {
-            RtCpuLaunchPoolCtx lctx = {k->cpu_fn, k->cpu_grid_fn, gx, gy, gz, (uint64_t)lp.gxy, (uint64_t)lp.total,
-                                       args, (int32_t)nargs, &err_flag};
-            rt_cpu_run_grid_range(&lctx, 0u, lctx.total);
-        }
-    } else {
-        RtCpuLaunchPoolCtx lctx = {k->cpu_fn, k->cpu_grid_fn, gx, gy, gz, (uint64_t)lp.gxy, (uint64_t)lp.total,
-                                   args, (int32_t)nargs, &err_flag};
-        rt_pool_run(&st->pool, (int)lp.max_t, rt_cpu_launch_pool_task, &lctx);
-    }
+    RtCpuLaunchPoolCtx lctx = {k->cpu_fn, k->cpu_grid_fn, gx, gy, gz, (uint64_t)lp.gxy, (uint64_t)lp.total,
+                               args, (int32_t)nargs, &err_flag};
+    if (lp.use_pool) rt_pool_run(&st->pool, (int)lp.max_t, rt_cpu_launch_pool_task, &lctx);
+    else rt_cpu_run_grid_range(&lctx, 0, lctx.total);
     if (submitted) *submitted = true;
     if (out_err_flag) *out_err_flag = atomic_load(&err_flag);
     return true;
@@ -2575,9 +2102,8 @@ static void rt_kernels_cleanup(RtState *st) {
      * When PTX entries survive, keep O(1) tombstones via ht_pos_plus1 (0 hash probes) and defer
      * compaction until rt_kernel_ht_insert hits its load-factor threshold (avoids O(k^2) rehash on
      * same-bucket PTX collisions during CPU-only bulk cleanup). */
-    int64_t nc = w8b_ck_kslot_free_cleanup((uint8_t *)st->kernels, (int64_t)sizeof(st->kernels),
-                                           NULL, 0, (uint8_t *)st->kernel_ht, (int64_t)sizeof(st->kernel_ht),
-                                           (uint8_t *)cio, (int64_t)sizeof(cio), (uint8_t *)pairs, (int64_t)sizeof(pairs));
+    int64_t nc = w8b_ck_kslot_free_cleanup(CK_RW(st->kernels),
+                                           NULL, 0, CK_RW(st->kernel_ht), CK_RW(cio), CK_RW(pairs));
     for (int64_t i = 0; i < nc; ++i) {
         if (cio[2] != 0) rt_kernel_ht_remove(st, (int)pairs[i * 2]); /* strict O(1) via ht_pos_plus1 */
         dlclose((void *)(uintptr_t)pairs[i * 2 + 1]);
@@ -2600,106 +2126,109 @@ static inline unsigned int rt_cuda_grid_1d_capped(uint64_t work_items, unsigned 
     return (unsigned int)ck_as_grid_1d((int64_t)work_items, (int64_t)bx, 1);
 }
 
-/* f64 narrowing rounds once, like rt_f64_to_f16/rt_f64_to_bf16: f16 converts directly, and
- * bf16 (sm_80 has no f64 source form) first rounds to f32 by round-to-odd. */
-/* Pure-Alien PTX emitted into build-time overlay rt_cuda_kernels_ptx.h
- * by ext/ml/kernels/emit_ml_ptx.aln (source: ext/ml/kernels/emit_cuda_kernels.aln). */
+/* The leaf's function IDs are indices in these binding tables, not offsets into CudaApi.
+ * Use the same mapping at module load and at dispatch, including mock-populated handles. */
+typedef struct { size_t offset; const char *name; } RtCuFnBind;
+#define CK_BIND(f) {offsetof(CudaApi, fn_##f), "alien_" #f}
+static const RtCuFnBind ck_half[] = {
+    CK_BIND(f32_to_bf16), CK_BIND(bf16_to_f32), CK_BIND(f32_to_f16), CK_BIND(f16_to_f32),
+    CK_BIND(f64_to_bf16), CK_BIND(bf16_to_f64), CK_BIND(f64_to_f16), CK_BIND(f16_to_f64),
+    CK_BIND(bf16_to_f16), CK_BIND(f16_to_bf16), CK_BIND(copy_u16), CK_BIND(copy_strided_u16),
+    CK_BIND(fill_rand_f32), CK_BIND(fill_rand_bf16), CK_BIND(fill_rand_u32)
+};
+static const RtCuFnBind ck_vec[] = {
+    CK_BIND(vec_add_f32), CK_BIND(vec_sub_f32), CK_BIND(vec_mul_f32), CK_BIND(vec_div_f32),
+    CK_BIND(vec_max_f32), CK_BIND(vec_bcast_f32), CK_BIND(vec_exp_f32), CK_BIND(vec_silu_f32),
+    CK_BIND(vec_rsqrt_f32), CK_BIND(vec_tril_mask_f32), CK_BIND(vec_copy_row_strided_f32),
+    CK_BIND(vec_copy_row_strided_u32_f32), CK_BIND(vec_reduce_row_f32), CK_BIND(vec_softmax_row_f32)
+};
+#undef CK_BIND
+
 #ifdef ALIEN_ML_HAVE_GENERATED_PTX
 #include "rt_cuda_kernels_ptx.h"
 #endif
-
-#ifdef ALIEN_ML_HAVE_GENERATED_PTX
-typedef struct {
-    CUfunction *dst;
-    const char *name;
-} RtCuFnBind;
-static bool rt_cuda_load_ptx_fns(RtState *st, CUmodule *out_mod, const char *ptx, const char *tag,
-                                 const RtCuFnBind *binds, size_t n, char *errcode, char *errbuf, size_t errsz) {
-    if (*out_mod) return true;
+static inline bool rt_ck_ensure(RtState *st, bool vec, char *errcode, char *errbuf, size_t errsz) {
+    CUmodule *slot = vec ? &st->cu.vec_mod : &st->cu.half_mod;
+    if (*slot) return true;
     if (!st->is_cuda || !st->cu.loaded) return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
+    const char *tag = vec ? "vec_ops" : "half_ops";
+#ifndef ALIEN_ML_HAVE_GENERATED_PTX
+    return CK_ERR("ERR_NO_CUDA", "%s: built without generated PTX overlay", tag);
+#else
+    const RtCuFnBind *bind = vec ? ck_vec : ck_half;
+    size_t n = (vec ? sizeof(ck_vec) : sizeof(ck_half)) / sizeof(*bind);
     CUmodule mod = NULL;
+    const char *ptx = vec ? RT_CUDA_VEC_PTX : RT_CUDA_HALF_PTX;
     CUresult r = st->cu.cuModuleLoadDataEx(&mod, ptx, 0, NULL, NULL);
     if (r != CUDA_SUCCESS || !mod) return CK_ERR("ERR_CUDA", "cuModuleLoadDataEx(%s) failed: %d", tag, r);
+    CUfunction functions[sizeof(ck_half) / sizeof(*bind)] = {0};
+    _Static_assert(sizeof(ck_vec) <= sizeof(ck_half), "binding scratch");
     for (size_t i = 0; i < n; ++i) {
-        if (st->cu.cuModuleGetFunction(binds[i].dst, mod, binds[i].name) != CUDA_SUCCESS) {
+        if (st->cu.cuModuleGetFunction(&functions[i], mod, bind[i].name) != CUDA_SUCCESS) {
             st->cu.cuModuleUnload(mod);
             return CK_ERR("ERR_CUDA", "cuModuleGetFunction(%s) failed", tag);
         }
     }
-    *out_mod = mod;
+    for (size_t i = 0; i < n; ++i) memcpy((uint8_t *)&st->cu + bind[i].offset, &functions[i], sizeof(CUfunction));
+    *slot = mod;
+    return true;
+#endif
+}
+
+static bool rt_cuda_ensure_half_mod(RtState *st, char *ec, char *eb, size_t es) {
+    return rt_ck_ensure(st, false, ec, eb, es);
+}
+
+static inline bool rt_ck_submit(RtState *st, const RtCuFnBind *bind, CkDispatch *d, const char *tag,
+                         char *errcode, char *errbuf, size_t errsz) {
+    if ((uint64_t)d->fn >= (bind == ck_vec ? sizeof(ck_vec) : sizeof(ck_half)) / sizeof(*bind))
+        return CK_ERR("ERR_INTERNAL", "invalid CUDA binding");
+    CUfunction fn;
+    memcpy(&fn, (uint8_t *)&st->cu + bind[d->fn].offset, sizeof(fn));
+    if (!fn) return CK_ERR("ERR_INVALID_ARG", "%s", bind == ck_half ? "unsupported CUDA half cast dtypes" : "missing CUDA function");
+    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)d->gx, (unsigned)d->gy, 1, (unsigned)d->bx, (unsigned)d->by, 1,
+                                       0, st->cu.stream, d->params, NULL);
+    if (r != CUDA_SUCCESS) return CK_ERR("ERR_CUDA", "%s launch failed: %d", tag, r);
+    ++st->cuda_launches;
     return true;
 }
-#endif
 
-static bool rt_cuda_ensure_half_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.half_mod) return true;
-    if (!st->is_cuda || !st->cu.loaded) return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
-#ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    return CK_ERR("ERR_NO_CUDA", "half_ops: built without generated PTX overlay");
-#else
-    RtCuFnBind hf[] = {
-        {&st->cu.fn_f32_to_bf16, "alien_f32_to_bf16"}, {&st->cu.fn_bf16_to_f32, "alien_bf16_to_f32"},
-        {&st->cu.fn_f32_to_f16, "alien_f32_to_f16"}, {&st->cu.fn_f16_to_f32, "alien_f16_to_f32"},
-        {&st->cu.fn_f64_to_bf16, "alien_f64_to_bf16"}, {&st->cu.fn_bf16_to_f64, "alien_bf16_to_f64"},
-        {&st->cu.fn_f64_to_f16, "alien_f64_to_f16"}, {&st->cu.fn_f16_to_f64, "alien_f16_to_f64"},
-        {&st->cu.fn_bf16_to_f16, "alien_bf16_to_f16"}, {&st->cu.fn_f16_to_bf16, "alien_f16_to_bf16"},
-        {&st->cu.fn_copy_u16, "alien_copy_u16"}, {&st->cu.fn_copy_strided_u16, "alien_copy_strided_u16"},
-        {&st->cu.fn_fill_rand_f32, "alien_fill_rand_f32"}, {&st->cu.fn_fill_rand_bf16, "alien_fill_rand_bf16"},
-        {&st->cu.fn_fill_rand_u32, "alien_fill_rand_u32"},
-    };
-    return rt_cuda_load_ptx_fns(st, &st->cu.half_mod, RT_CUDA_HALF_PTX, "half_ops",
-                                hf, sizeof(hf) / sizeof(hf[0]), errcode, errbuf, errsz);
-#endif
+static bool rt_ck_oom(const RtState *st, char *ec) {
+    if (ec) strcpy(ec, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
+    return false;
+}
+
+/* Newly allocated results belong to the caller only on success. */
+static bool rt_ck_finish(RtState *st, int slot, uint64_t *handle, bool ok) {
+    if (!ok) { rt_free_slot_idx(st, slot); *handle = 0; }
+    return ok;
 }
 
 #include "rt_cuda_cast.h" /* CR9-W1: bit-exact vectorized f32 / bf16 / f16 CAST kernels. */
 
 static bool rt_cuda_half_legacy_launch(RtState *st, RtDtype sdt, RtDtype ddt, CUdeviceptr in_p, CUdeviceptr out_p,
                                        uint64_t n, char *errcode, char *errbuf, size_t errsz) {
-    if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
-    CkHalfCastPlan hp = {(int64_t)sdt, (int64_t)ddt, (int64_t)in_p, (int64_t)out_p, (int64_t)n, -1, 0, 1, 0};
-    CUfunction fns[11] = {
-        st->cu.fn_f32_to_bf16, st->cu.fn_bf16_to_f32, st->cu.fn_f32_to_f16, st->cu.fn_f16_to_f32,
-        st->cu.fn_f64_to_bf16, st->cu.fn_bf16_to_f64, st->cu.fn_f64_to_f16, st->cu.fn_f16_to_f64,
-        st->cu.fn_bf16_to_f16, st->cu.fn_f16_to_bf16, st->cu.fn_copy_u16
-    };
-    if (ck_as_plan_half_cast((uint8_t *)&hp, (int64_t)sizeof(hp)) != 0 || hp.fn_id < 0 || !fns[hp.fn_id]) {
+    if (!st->cu.half_mod && !rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
+    int64_t hp[9] = {sdt, ddt, (int64_t)in_p, (int64_t)out_p, (int64_t)n};
+    CkDispatch d;
+    if (ck_as_half_launch(CK_RW(hp), CK_ADDR(hp), CK_RW(d)))
         return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA half cast dtypes");
-    }
-    void *params[3] = { &in_p, &out_p, &n };
-    CUresult r = st->cu.cuLaunchKernel(fns[hp.fn_id], (unsigned int)hp.gx, 1u, 1u, 256u, 1u, 1u, 0,
-                                       st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        return CK_ERR("ERR_CUDA", "CUDA half cast launch failed: %d", r);
-    }
-    st->cuda_launches++;
-    return true;
+    return rt_ck_submit(st, ck_half, &d, "CUDA half cast", errcode, errbuf, errsz);
 }
 
 static bool rt_cuda_half_cast(RtState *st, RtDtype dst_dt, const RtSlot *src,
                               uint64_t *out_h, char *errcode, char *errbuf, size_t errsz) {
-    if (!src || !src->is_cuda) {
-        return CK_ERR("ERR_INVALID_ARG", "CUDA half cast requires CUDA slot");
-    }
-    CkHalfCastPlan chk = {(int64_t)src->dtype, (int64_t)dst_dt, 0, 0, 0, -1, 0, 1, 0};
-    if (ck_as_plan_half_cast((uint8_t *)&chk, (int64_t)sizeof(chk)) != 0) {
-        return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA half cast dtypes");
-    }
-    int out_slot = rt_alloc_slot(st, dst_dt, src->numel, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
-    }
+    if (!src || !src->is_cuda) return CK_ERR("ERR_INVALID_ARG", "CUDA half cast requires CUDA slot");
+    int64_t chk[9] = {src->dtype, dst_dt};
+    if (ck_as_plan_half_cast(CK_RW(chk))) return CK_ERR("ERR_INVALID_ARG", "unsupported CUDA half cast dtypes");
+    int slot = rt_alloc_slot(st, dst_dt, src->numel, out_h, errbuf, errsz);
+    if (slot < 0) return rt_ck_oom(st, errcode);
     uint64_t n = (uint64_t)src->numel;
-    CUdeviceptr in_p = src->dev_ptr, out_p = st->slots[out_slot].dev_ptr;
-    int cast_rc = rt_cuda_cast_launch(st, src->dtype, dst_dt, in_p, out_p, n, errcode, errbuf, errsz);
-    if (cast_rc > 0) return true;
-    if (cast_rc < 0 || (n > 0 && !rt_cuda_half_legacy_launch(st, src->dtype, dst_dt, in_p, out_p, n, errcode, errbuf, errsz))) {
-        rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        return false;
-    }
-    return true;
+    CUdeviceptr in = src->dev_ptr, out = st->slots[slot].dev_ptr;
+    int rc = rt_cuda_cast_launch(st, src->dtype, dst_dt, in, out, n, errcode, errbuf, errsz);
+    int64_t action = ck_as_cast_action(rc, (int64_t)n);
+    bool ok = !action || (action > 0 && rt_cuda_half_legacy_launch(st, src->dtype, dst_dt, in, out, n, errcode, errbuf, errsz));
+    return rt_ck_finish(st, slot, out_h, ok);
 }
 
 static bool rt_strided_dense_cover(int rank, const int64_t *dims, const int64_t *ost,
@@ -2708,7 +2237,7 @@ static bool rt_strided_dense_cover(int rank, const int64_t *dims, const int64_t 
     memset(&sp, 0, sizeof(sp));
     sp.rank = rank; sp.out_off = out_off; sp.out_numel = out_numel; sp.iter_n = iter_n;
     for (int d = 0; d < rank && d < 8; ++d) { sp.dims[d] = dims[d]; sp.ost[d] = ost[d]; }
-    return ck_as_strided_dense_cover((const uint8_t *)&sp, (int64_t)sizeof(sp)) != 0;
+    return ck_as_strided_dense_cover(CK_RO(sp)) != 0;
 }
 
 static bool rt_cuda_plan_strided_common(RtState *st, int mode, RtSlot *src, RtSlot *dst, int rank,
@@ -2724,9 +2253,9 @@ static bool rt_cuda_plan_strided_common(RtState *st, int mode, RtSlot *src, RtSl
     }
     int64_t sio[8] = {rank, in_off, out_off, out_numel, st->is_cuda ? 1 : 0, src ? 1 : 0, dst ? 1 : 0, 0};
     if (w8b_ck_strided_vec_prep(mode, (W8bR)src, src ? (W8bI)sizeof(*src) : 0, (W8bR)dst, dst ? (W8bI)sizeof(*dst) : 0,
-                                (W8bR)dims_buf, (W8bI)((size_t)dn * 24u), (W8bW)sp, (W8bI)sizeof(*sp), (W8bR)sio, (W8bI)sizeof(sio)) != 0)
+                                (W8bR)dims_buf, (W8bI)((size_t)dn * 24u), CK_RW(*sp), CK_RO(sio)) != 0)
         return CK_ERR("ERR_INVALID_ARG", "bad CUDA strided copy slot/args (mode=%d)", mode);
-    int64_t prc = ck_as_plan_strided_copy((W8bW)sp, (W8bI)sizeof(*sp));
+    int64_t prc = ck_as_plan_strided_copy(CK_RW(*sp));
     if (prc != 0)
         return CK_ERR(prc >= (mode == 0 ? 4 : 5) ? "ERR_BOUNDS" : "ERR_INVALID_ARG",
                       "CUDA strided copy invalid/bounds (mode=%d, rc=%lld)", mode, (long long)prc);
@@ -2742,75 +2271,21 @@ static bool rt_cuda_half_copy_strided(RtState *st, RtSlot *src, int rank, int64_
         return false;
     if (!rt_cuda_ensure_half_mod(st, errcode, errbuf, errsz)) return false;
     int out_slot = rt_alloc_slot(st, src->dtype, out_numel, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
-    }
-    if (st->slots[out_slot].nbytes > 0 && !sp.dense_cover) {
-        CUresult zr = st->cu.cuMemsetD8Async(st->slots[out_slot].dev_ptr, 0, st->slots[out_slot].nbytes, st->cu.stream);
-        if (zr != CUDA_SUCCESS) {
-            rt_free_slot_idx(st, out_slot);
-            *out_h = 0;
-            return CK_ERR(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "zeroing copy_strided output failed: %d", zr);
+    if (out_slot < 0) return rt_ck_oom(st, errcode);
+    RtSlot *out = &st->slots[out_slot];
+    if (out->nbytes && !sp.dense_cover) {
+        CUresult r = st->cu.cuMemsetD8Async(out->dev_ptr, 0, out->nbytes, st->cu.stream);
+        if (r != CUDA_SUCCESS) {
+            rt_ck_finish(st, out_slot, out_h, false);
+            return CK_ERR(st->poisoned ? "ERR_SESSION_POISONED" : "ERR_CUDA", "zeroing copy_strided output failed: %d", r);
         }
     }
-    if (sp.iter_n == 0) return true;
-    CUdeviceptr in_p = src->dev_ptr, out_p = st->slots[out_slot].dev_ptr;
-    if ((out_p & 15ULL) != 0ULL) {
-        sp.out_ptr = (int64_t)out_p;
-        for (int d = 0; d < rank; ++d) {
-            sp.dims[d] = shape[d];
-            sp.ist[d] = in_st[d];
-            sp.ost[d] = out_st[d];
-        }
-        (void)ck_as_plan_strided_copy((uint8_t *)&sp, (int64_t)sizeof(sp));
-    }
-    uint64_t n = (uint64_t)sp.eff_n;
-    CUresult r;
-    if (sp.fast_path == 1) {
-        void *cparams[3] = { &in_p, &out_p, &n };
-        r = st->cu.cuLaunchKernel(st->cu.fn_copy_u16, (unsigned int)sp.gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, cparams, NULL);
-    } else {
-        int32_t rk32 = (int32_t)sp.out_rank;
-        int64_t eff_in_off = sp.eff_in_off, eff_out_off = sp.eff_out_off;
-        void *params[9] = { &in_p, &out_p, &n, &eff_in_off, &eff_out_off, &rk32, sp.dims, sp.ist, sp.ost };
-        r = st->cu.cuLaunchKernel(st->cu.fn_copy_strided_u16, (unsigned int)sp.gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
-    }
-    if (r != CUDA_SUCCESS) {
-        rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        return CK_ERR("ERR_CUDA", "CUDA half copy_strided launch failed: %d", r);
-    }
-    st->cuda_launches++;
-    return true;
-}
-
-/* -------------------------------------------------------------------------
- * Built-in PTX 7.0 Vectorized 64-bit f32 Elementwise, Broadcast & Mask Kernels
- * ------------------------------------------------------------------------- */
-
-/* RT_CUDA_VEC_PTX is emitted alongside RT_CUDA_HALF_PTX in rt_cuda_kernels_ptx.h. */
-
-static bool rt_cuda_ensure_vec_mod(RtState *st, char *errcode, char *errbuf, size_t errsz) {
-    if (st->cu.vec_mod) return true;
-    if (!st->is_cuda || !st->cu.loaded) return CK_ERR("ERR_NO_CUDA", "CUDA not initialized");
-#ifndef ALIEN_ML_HAVE_GENERATED_PTX
-    return CK_ERR("ERR_NO_CUDA", "vec_ops: built without generated PTX overlay");
-#else
-    RtCuFnBind vf[] = {
-        {&st->cu.fn_vec_add_f32, "alien_vec_add_f32"}, {&st->cu.fn_vec_sub_f32, "alien_vec_sub_f32"},
-        {&st->cu.fn_vec_mul_f32, "alien_vec_mul_f32"}, {&st->cu.fn_vec_div_f32, "alien_vec_div_f32"},
-        {&st->cu.fn_vec_max_f32, "alien_vec_max_f32"}, {&st->cu.fn_vec_bcast_f32, "alien_vec_bcast_f32"},
-        {&st->cu.fn_vec_exp_f32, "alien_vec_exp_f32"}, {&st->cu.fn_vec_silu_f32, "alien_vec_silu_f32"},
-        {&st->cu.fn_vec_rsqrt_f32, "alien_vec_rsqrt_f32"}, {&st->cu.fn_vec_tril_mask_f32, "alien_vec_tril_mask_f32"},
-        {&st->cu.fn_vec_copy_row_strided_f32, "alien_vec_copy_row_strided_f32"},
-        {&st->cu.fn_vec_copy_row_strided_u32_f32, "alien_vec_copy_row_strided_u32_f32"},
-        {&st->cu.fn_vec_reduce_row_f32, "alien_vec_reduce_row_f32"},
-        {&st->cu.fn_vec_softmax_row_f32, "alien_vec_softmax_row_f32"},
-    };
-    return rt_cuda_load_ptx_fns(st, &st->cu.vec_mod, RT_CUDA_VEC_PTX, "vec_ops",
-                                vf, sizeof(vf) / sizeof(vf[0]), errcode, errbuf, errsz);
-#endif
+    if (!sp.iter_n) return true;
+    CkDispatch d;
+    bool ok = ck_as_stride_launch(CK_RW(sp), CK_ADDR(&sp), (int64_t)src->dev_ptr, (int64_t)out->dev_ptr, 0, CK_RW(d))
+        ? CK_ERR("ERR_BOUNDS", "invalid half copy plan")
+        : rt_ck_submit(st, ck_half, &d, "CUDA half copy_strided", errcode, errbuf, errsz);
+    return rt_ck_finish(st, out_slot, out_h, ok);
 }
 
 static bool rt_cuda_vec_exec(RtState *st, int kind, const char *op, int32_t mode, int32_t swap,
@@ -2819,48 +2294,20 @@ static bool rt_cuda_vec_exec(RtState *st, int kind, const char *op, int32_t mode
     int64_t fl = (st->is_cuda ? 1 : 0) | (a ? 2 : 0) | (b ? 4 : 0) | (op ? 8 : 0);
     int64_t vio[8] = {kind, mode, swap, rows, cols, fl, 0, 0};
     CkVecOpPlan vp;
-    const uint8_t *op_b = (const uint8_t *)(op ? op : "");
-    int64_t op_l = op ? (int64_t)strnlen(op, 32) : 0;
-    if (w8b_ck_strided_vec_prep(2, (const uint8_t *)a, a ? (int64_t)sizeof(*a) : 0,
-                                (const uint8_t *)b, b ? (int64_t)sizeof(*b) : 0,
-                                NULL, 0, (uint8_t *)&vp, (int64_t)sizeof(vp),
-                                (const uint8_t *)vio, (int64_t)sizeof(vio)) != 0 ||
-        ck_as_plan_vec_op((uint8_t *)&vp, (int64_t)sizeof(vp), op_b, op_l) != 0)
+    if (w8b_ck_strided_vec_prep(2, CK_SLOT(a), CK_SLOT(b), NULL, 0, CK_RW(vp), CK_RO(vio)) ||
+        ck_as_plan_vec_op(CK_RW(vp), (W8bR)(op ? op : ""), op ? (int64_t)strnlen(op, 32) : 0))
         return CK_ERR("ERR_INVALID_ARG", "bad CUDA_VEC op/args (kind=%d)", kind);
-    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
-    int64_t out_n = (kind == 0 || kind == 2) ? a->numel : (kind == 5 ? rows : vp.total);
-    int out_slot = rt_alloc_slot_ex(st, DT_F32, out_n, false, out_h, errbuf, errsz);
-    if (out_slot < 0) {
-        if (errcode) strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM");
-        return false;
-    }
-    if (out_n == 0) return true;
-    CUdeviceptr pa = a ? a->dev_ptr : 0, pb = b ? b->dev_ptr : 0, po = st->slots[out_slot].dev_ptr;
-    if (kind <= 2 && (po & 15ULL) != 0ULL) {
-        vp.po = (int64_t)po;
-        (void)ck_as_plan_vec_op((uint8_t *)&vp, (int64_t)sizeof(vp), op_b, op_l);
-    }
-    uint64_t n = (uint64_t)out_n, ur = (uint64_t)rows, uc = (uint64_t)cols;
-    int32_t op_code = (int32_t)vp.op_code;
-    CUfunction bin_fns[5] = {st->cu.fn_vec_add_f32, st->cu.fn_vec_sub_f32, st->cu.fn_vec_mul_f32,
-                             st->cu.fn_vec_div_f32, st->cu.fn_vec_max_f32};
-    CUfunction un_fns[3] = {st->cu.fn_vec_exp_f32, st->cu.fn_vec_silu_f32, st->cu.fn_vec_rsqrt_f32};
-    CUfunction fn = (kind == 0) ? bin_fns[vp.op_code] : (kind == 1 ? st->cu.fn_vec_bcast_f32
-                  : (kind == 2 ? un_fns[vp.op_code] : (kind == 3 ? st->cu.fn_vec_tril_mask_f32
-                  : (kind == 4 ? st->cu.fn_vec_softmax_row_f32 : st->cu.fn_vec_reduce_row_f32))));
-    unsigned int gy = (kind == 1 || kind == 3) ? (unsigned int)vp.gy : 1u;
-    unsigned int bx = (kind >= 4) ? 128u : 256u;
-    void *p0[4] = {&pa, &pb, &po, &n}, *p1[8] = {&pa, &pb, &po, &ur, &uc, &mode, &op_code, &swap};
-    void *p2[3] = {&pa, &po, &n}, *p3[2] = {&po, &ur}, *p4[4] = {&pa, &po, &ur, &uc}, *p5[5] = {&pa, &po, &ur, &uc, &op_code};
-    void **params = (kind == 0) ? p0 : (kind == 1 ? p1 : (kind == 2 ? p2 : (kind == 3 ? p3 : (kind == 4 ? p4 : p5))));
-    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned int)vp.gx, gy, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) {
-        rt_free_slot_idx(st, out_slot);
-        *out_h = 0;
-        return CK_ERR("ERR_CUDA", "CUDA_VEC launch failed: %d", r);
-    }
-    st->cuda_launches++;
-    return true;
+    vp.pa = a ? (int64_t)a->dev_ptr : 0; /* W8B omits this address for row operations. */
+    int64_t n = vp.out_n;
+    if (!st->cu.vec_mod && !rt_ck_ensure(st, true, errcode, errbuf, errsz)) return false;
+    int slot = rt_alloc_slot_ex(st, DT_F32, n, false, out_h, errbuf, errsz);
+    if (slot < 0) return rt_ck_oom(st, errcode);
+    if (!n) return true;
+    CkDispatch d;
+    bool ok = ck_as_vec_launch(CK_RW(vp), CK_ADDR(&vp), (int64_t)st->slots[slot].dev_ptr, CK_RW(d))
+        ? CK_ERR("ERR_BOUNDS", "invalid CUDA_VEC plan")
+        : rt_ck_submit(st, ck_vec, &d, "CUDA_VEC", errcode, errbuf, errsz);
+    return rt_ck_finish(st, slot, out_h, ok);
 }
 
 static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
@@ -2895,24 +2342,16 @@ static bool rt_cuda_vec_copy_row_strided_into(RtState *st, RtSlot *src, RtSlot *
         return false;
     int64_t route = c9e_stride_route(sp.iter_n, sp.fast_path, !!st->cu.cuMemcpyDtoDAsync_v2);
     if (!route) return true;
-    if (route < 0 || (route == 1 && (in_off > INT64_MAX / 4 || out_off > INT64_MAX / 4)))
-        return CK_ERR("ERR_BOUNDS", "CUDA_COPY_STRIDED_F32 invalid plan or byte overflow");
-    if (route == 1) {
-        CUresult cr = st->cu.cuMemcpyDtoDAsync_v2(dst->dev_ptr + (size_t)out_off * 4u,
-            src->dev_ptr + (size_t)in_off * 4u, (size_t)sp.inner * 4u, st->cu.stream);
+    CkDispatch d;
+    int64_t rc = ck_as_stride_launch(CK_RW(sp), CK_ADDR(&sp), (int64_t)src->dev_ptr, (int64_t)dst->dev_ptr, route, CK_RW(d));
+    if (rc < 0) return CK_ERR("ERR_BOUNDS", "CUDA_COPY_STRIDED_F32 invalid plan or byte overflow");
+    if (rc == 1) {
+        CUresult cr = st->cu.cuMemcpyDtoDAsync_v2((CUdeviceptr)sp.eff_out_off, (CUdeviceptr)sp.eff_in_off,
+                                                  (size_t)sp.eff_n, st->cu.stream);
         return cr == CUDA_SUCCESS ? true : CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 D2D failed: %d", cr);
     }
-    if (!rt_cuda_ensure_vec_mod(st, errcode, errbuf, errsz)) return false;
-    bool fast = route == 2;
-    uint32_t outer32 = (uint32_t)sp.outer_rows, rk = (uint32_t)sp.out_rank;
-    CUfunction fn = fast ? st->cu.fn_vec_copy_row_strided_u32_f32 : st->cu.fn_vec_copy_row_strided_f32;
-    void *params[] = { &src->dev_ptr, &dst->dev_ptr, fast ? (void *)&outer32 : &sp.outer_rows, &sp.inner,
-                       &in_off, &out_off, &rk, fast ? (void *)sp.d32 : sp.dims, fast ? (void *)sp.mult32 : sp.ist,
-                       fast ? (void *)sp.sh2_32 : sp.ost, sp.ist, sp.ost };
-    CUresult r = st->cu.cuLaunchKernel(fn, (unsigned)sp.gx, 1u, 1u, 32u, 8u, 1u, 0, st->cu.stream, params, NULL);
-    if (r != CUDA_SUCCESS) return CK_ERR("ERR_CUDA", "CUDA_COPY_STRIDED_F32 launch failed: %d", r);
-    st->cuda_launches++;
-    return true;
+    return rt_ck_ensure(st, true, errcode, errbuf, errsz) &&
+           rt_ck_submit(st, ck_vec, &d, "CUDA_COPY_STRIDED_F32", errcode, errbuf, errsz);
 }
 
 static bool rt_cuda_vec_softmax_row(RtState *st, RtSlot *in, int64_t rows, int64_t cols,
@@ -3054,4 +2493,8 @@ static inline void rt_cuda_shutdown(RtState *st) {
     (void)st;
 }
 #endif /* ALIEN_ML_HAVE_W2D_LEAVES */
+#undef CK_ADDR
+#undef CK_SLOT
+#undef CK_RW
+#undef CK_RO
 #endif /* ALIEN_ML_RT_CUDA_KERNELS_H */
