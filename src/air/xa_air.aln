@@ -1431,6 +1431,13 @@
             (xa-air-v-attr-eff-mask (cdr attrs) (fxor acc v) t)
             (xa-air-v-attr-eff-mask (cdr attrs) acc found-p)))
         (xa-air-v-attr-eff-mask (cdr attrs) acc found-p)))))
+;; True for a `raw-direct` `call.clo`: a privileged indirect C call (vDSO clock, Apple os_sync) that, like
+;; `call.ext.raw`, can neither allocate nor collect. The verifier rejects the attr outside fully privileged modules.
+(def xa-air-v-raw-direct-p (opstr attrs)
+  (and (not (null attrs)) (equal opstr "call.clo") (xa-air-v-has-attr-p attrs "raw-direct")))
+;; Effect mask of one op before its attribute effects: a raw-direct `call.clo` has the `call.ext.raw` mask.
+(def xa-air-v-inst-op-eff (opstr attrs info)
+  (xa-air-v-op-eff (if (xa-air-v-raw-direct-p opstr attrs) (xa-air-op-info "call.ext.raw") info)))
 ;; Shares the safepoint rules with callers that have already decoded the opcode flags.
 (def xa-air-v-safepoint-op-p (inst opstr flags fn-map priv-p)
   (cond
@@ -1442,7 +1449,8 @@
          (let ((ceff (xa-air-fn-effects callee)))
            (and (not (null ceff))
                 (or (not (fx= (fxand ceff 28) 0)) (xa-air-v-has-attr-p (xa-air-inst-attrs inst) "safepoint")))))))
-    ((or (equal opstr "call.clo") (equal opstr "h.mv.call")) t)
+    ((or (equal opstr "call.clo") (equal opstr "h.mv.call"))
+     (not (and (eq priv-p t) (xa-air-v-raw-direct-p opstr (xa-air-inst-attrs inst)))))
     ((or (equal opstr "call.ext") (equal opstr "call.ext.ind")) t)
     ((equal opstr "call.ext.raw") nil)
     ((equal opstr "call.rt")

@@ -2230,7 +2230,7 @@
 (def- xa-air-l-op-local-eff (op args attrs fn-name fn-map priv-p acc-eff callees)
   (let* ((opstr (str op))
          (info (xa-air-op-info op))
-         (op-eff (xa-air-v-op-eff info))
+         (op-eff (xa-air-v-inst-op-eff opstr attrs info))
          (ae (if (null attrs) '(nil . 0) (xa-air-v-attr-eff-mask attrs 0 nil)))
          (attr-eff (cdr ae))
          (rg-attr (if (null attrs) nil (xa-air-v-get-attr attrs "ret-guard")))

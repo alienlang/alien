@@ -1910,7 +1910,7 @@
                          (not (or (xa-be-x64-rt-nogc-p rt-callee)
                                   (and (equal rt-callee "rt_b_error_str") (not (null nogc-fns)) (xa-be-x64-nogc-has-p nogc-fns '__o2_err_nogc__))))))
               (nogc-call-p
-                (or ext-raw-p
+                (or ext-raw-p (xa-air-v-raw-direct-p opstr attrs)
                     (and rt-call-p (not (and (not (null rt-callee)) (xa-be-x64-rt-variadic-p rt-callee)))
                          (or (not rt-gc-p)
                              (and (pairp attrs)

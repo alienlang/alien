@@ -954,9 +954,7 @@ shl c 4)))16 addr 24 len)($x45 pg 8(+ c 1))))(call-void\"rt_spin_unlock\"lk)(ret
 (def- xa-acr-lib-stop-routines ()
   (xa-std-parse-lisp
 "(routine\"rt_acr_lib_bump_wake\"((addr i64))->()(attrs noguard no-tc)(xadd i64(i64->ptr addr)0 1)(impl(
-apple($x9(b(+(sym-addr\"rt_pal_futex_table\")(shl(and(shr addr 3)63)7)))(call-ext-raw-void
-\"pthread_mutex_lock\"0 b)(call-ext-raw-void\"pthread_cond_broadcast\"0(+ b 64))(call-ext-raw-void
-\"pthread_mutex_unlock\"0 b)))(portable(sys-void futex addr 129 2147483647 0 0 0)))(ret))(routine
+apple(call-void\"rt_pal_futex_wake\"addr 2147483647))(portable(sys-void futex addr 129 2147483647 0 0 0)))(ret))(routine
 \"rt_acr_lib_wake_all\"()->()(attrs noguard no-tc)($x9(warr(load-acq i64(i64->ptr(sym-addr
 \"acr_workers_ptr\"))0)nw(load-acq i64(i64->ptr(sym-addr\"acr_nworkers\"))0)shs(load-acq i64(i64->ptr(
 sym-addr\"acr_reactor_wshards\"))0)nsh(load-acq i64(i64->ptr(sym-addr\"acr_reactor_nwshards\"))0)sbase(

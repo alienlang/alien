@@ -349,7 +349,7 @@
   '(
     (parse-s "rt_w2p_env_get" (($x7 key_ptr key_len)) (i64 i64) (attrs noguard)
       "(routine\"rt_w2p_env_get\"(($x7 key_ptr key_len))->(i64 i64)(attrs noguard)($x9(ep($x6(sym-addr
-  \"rt_cli_envp\")0))(if(== ep 0)(ret 0 0))(while(== 1 1)($x9(ent($x6 ep 0))(if(== ent 0)(ret 0 0))($x9(
+  \"rt_cli_envp\")0))($x13 ep(impl(apple($x9(gp(call\"rt_pal_getenv\"key_ptr key_len)gl 0)($x12 gp(while(!=($x5(i64->ptr gp)gl)0)($x23 gl 1)))(ret gp gl)))(portable(ret 0 0))))(while(== 1 1)($x9(ent($x6 ep 0))(if(== ent 0)(ret 0 0))($x9(
   match 1 i 0)(while(< i key_len)($x9(ce($x5(i64->ptr ent)i)ck($x5(i64->ptr key_ptr)i))($x11(or(== ce 0)(!=
   ce ck))(set! match 0)(break)))($x23 i 1))($x12 match($x9(vptr(+ ent key_len)vlen 0)(while(!=($x5(i64->ptr
   vptr)vlen)0)($x23 vlen 1))(ret vptr vlen)))))($x23 ep 8))(ret 0 0)))")
@@ -653,9 +653,13 @@
 ;; Compact Wave 2 parallel pool-grow routines (part 1).
 (def- xa-air-rt-w2p-grow-g-1 ()
   '(
+    ;; Workers for ncpu CPUs: at most 15 in static ELF and Apple executables, 7 elsewhere. Apple --lib stays at 7
+    ;; because rt_lib_pool_thr has 8 slots and rt_lib_stop_pool joins at most 8 workers.
     (routine "rt_w2p_pool_cap_of" ((ncpu i64)) i64
       ($x9 (lim 7)
-        (impl (static (set! lim 15)) (portable (progn)))
+        (impl (static (set! lim 15))
+          (apple ($x15 (== (load-acq i64 (i64->ptr (sym-addr "rt_lib_init_state")) 0) 0) lim 15))
+          (portable (progn)))
         (ret (if (<= ncpu 1) 1 (if (> ncpu lim) lim (- ncpu 1))))))
     (routine "rt_w2p_pool_chunk_workers" nil i64
       ($x9 (cap (shr (load-acq i64 (i64->ptr (sym-addr "rt_pool_inited")) 0) 8))
