@@ -12,7 +12,8 @@
   (extern-c c-open "ku_open" ((path c-str) (flags i32) (mode u32)) -> i32)
   ;; raw syscall: returns 0/-1, errno NOT set
   (extern-c c-fstat "ku_fstat" ((fd i32) (st c-ptr)) -> i32)
-  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i64)
+  ;; i32, not i64: C ioctl returns int and glibc 2.39 zeroes the upper half of rax, so -1 would read as 4294967295.
+  (extern-c c-ioctl "ku_ioctl" ((fd i32) (req u64) (arg u64)) -> i32)
   (extern-c c-mmap "mmap" ((addr u64) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> u64)
   (extern-c c-munmap "munmap" ((addr c-ptr) (n u64)) -> i32)
   (extern-c c-madvise "madvise" ((addr c-ptr) (n u64) (adv i32)) -> i32)
