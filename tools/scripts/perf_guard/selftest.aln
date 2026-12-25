@@ -536,7 +536,7 @@
   (def- date-ns-ok-p () -> bool (!io !fs-ro !exec !try) (let ((dr (sh/exec-cmd (list "/usr/bin/env" "-i" "LC_ALL=C" "PATH=/usr/bin:/bin" "date" "+%s%N") "")))
       (and (fx= (at dr 0) 0) (ascii-digits-only-p (at dr 1)))))
   ;; Exercises production stage2 solo orchestration (stage2-rep-count, stage2-pin-ready-p, stage2-task-spec, parse-rss-kb, perf-sample-ok-p, run-stage2-solo): real CPU affinity on an allowed physical core, all 7 single-compile-env vars, portable .ns timing check, 3-rep solo path, 1-rep no-RSS path, unpinned fail-closed, rep-1 rc / missing-RSS / malformed-RSS / incomplete-4pmu early stop, and rep-2 output mismatch.
-  (def- test-solo-stage2 ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/mktemp-dir "pg-st-solo")) (pcpus (pgm/all-phys-cpus))
+  (def- test-solo-stage2 ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-solo"))) (pcpus (pgm/all-phys-cpus))
            (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (can-pin (and (pairp pcpus) (not (equal tbin ""))))
            (cpu (if (pairp pcpus) (car pcpus) 0)) (st0 (map "samples" (make-map) "errors" nil)) (w0 (cat td "/w0")) (_m0 (sh/mkdir-p w0))
            (s-unpin (pgm/run-stage2-solo (mk-stage2-cfg td w0 "/bin/false" "" "" nil) st0))
@@ -637,7 +637,7 @@
                        (fx= cmp-bad 2) (fx= cmp-ok 0) (fx= cmp-33 0) (fx= cmp-badm 2) (fx= cmp-intm 2))
                   "single-snapshot stage2_rss_mode validation rejects malformed/unknown modes and 3-core vs solo mismatches"))))
   ;; Exercises v3.0.6 run-stage2-phase: strict solo under --ratchet/--baseline/--stage2-solo/unbudgeted/low-RAM/<3 cores, verdict.aln boundary cross-check, quiet 3-core distinct-CPU pinning + single-compile-env, automatic solo-confirm on FAIL (> limit) and IMPROVED (< floor), proven cleanup of all 4 artifact types (.elf/.rss/.perf/.ns), cleanup-failure refusal with 0 solo runs, fixed-point & deterministic-PMU failure preservation, and fail-closed errors.
-  (def- test-stage2-phase ((f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try) (let* ((td (sh/mktemp-dir "pg-st-s2p")) (pcpus (pgm/all-phys-cpus))
+  (def- test-stage2-phase ((f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-s2p"))) (pcpus (pgm/all-phys-cpus))
            (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 "")) (has3 (and (not (equal tbin "")) (fx>= (len pcpus) 3)))
            (c3 (if has3 (list (nth 0 pcpus) (nth 1 pcpus) (nth 2 pcpus)) nil)) (st0 (map "samples" (make-map) "errors" nil))
            (w0 (cat td "/w0")) (_m0 (sh/mkdir-p w0))
@@ -729,7 +729,7 @@
                       "run-stage2-phase verifies 4-file cleanup & cleanup-failure refusal, preserves fixed-point & PMU/spread failures, and fails closed without retry"))))))
   ;; Exercises v3.0.7 bimodal stage2_self RSS hardening: - rss-spread-within-p exact 10% (11/10) and 5% (21/20) integer boundary checks - adaptive 3->5 solo expansion when max/min > 1.10 (and staying at 3 reps when <= 1.10, early stop on rep-4 fail) - 3-core bimodal spread (> 10%) automatically escalating to solo-confirm even when 3-core median passes budget - 5% ratchet spread gate blocking both tightening and seeding (and suppressing false IMPROVED, never FAIL).
   (def- test-stage2-bimodal ((f i64)) -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let* ((td (sh/mktemp-dir "pg-st-bim")) (pcpus (pgm/all-phys-cpus)) (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 ""))
+    (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-bim"))) (pcpus (pgm/all-phys-cpus)) (tbin0 (sh/which "taskset")) (tbin (if (stringp tbin0) tbin0 ""))
            (has3 (and (not (equal tbin "")) (fx>= (len pcpus) 3))) (c3 (if has3 (list (nth 0 pcpus) (nth 1 pcpus) (nth 2 pcpus)) nil))
            (st0 (map "samples" (make-map) "errors" nil)) (s2-id "mem.stage2_self.max_rss_kb")
            (d-b (map "profiles" (vec (map "host" "h1" "metrics" (map s2-id 100000))))) (d-e (map "profiles" (vec (map "host" "h1" "metrics" (make-map)))))
@@ -812,7 +812,7 @@
                                 (pgc/member-str "deltablue_o2_x64" (pgc/compile-ids (at rep-split 1))) (fx= (pgm/solo-rss-rep-limit cfg-norss c-f1 3) 1)
                                 (fx= (pgm/solo-rss-rep-limit cfg-withrss c-f1 3) 3) (fx= (pgm/solo-rss-rep-limit cfg-norss c-pc 3) 3))
                            "split-solo-rss-compiles partitions real compile-catalog cleanly and solo-rss-rep-limit honors tier/maxrss")))
-           (td (sh/mktemp-dir "pg-st-solo-rss"))
+           (td (sh/abs-path (sh/mktemp-dir "pg-st-solo-rss")))
            ;; Mode compatibility tests for pc_lib_os_rss_solo in compare-reports-diff & load-baseline-map.
            (pc-id "mem.pc_lib_os.max_rss_kb") (f-leg (cat td "/r_leg.json")) (f-sol (cat td "/r_sol.json")) (f-bad (cat td "/r_bad.json")) (_wr (progn
                   (sh/write-atomic f-leg (pgr/report-json-v2 (make-map) "full" t "PASS" nil (list (vec pc-id "rss" 89800 81456 89601 "PASS" 1024 3)) pgc/app-row-p) nil)
@@ -920,7 +920,7 @@
   (def- write-canon-awfy-stubs ((names (list str)) (dir str) (sha str) (acc any)) -> any (!fs-ro !fs !try)
     (if (null names) acc (progn (sh/write-atomic (cat dir "/" (car names)) "; stub\n" nil) (write-canon-awfy-stubs (cdr names) dir sha (put acc (car names) sha)))))
   ;; Regression checks for read-only bisect AWFY staging and --awfy-dir path remapping: (a) bisect-stage-awfy verifies all 11 exact canonical non-symlink files & SHA-256 (rejecting missing canonical pins masked by alias/traversal entries, tampered hashes, or symlinked files), (b) remap-awfy-path & remap-awfy-args rewrite AWFY paths cleanly while leaving non-AWFY paths intact.
-  (def- test-bisect-awfy ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/mktemp-dir "pg-st-bisect-awfy"))
+  (def- test-bisect-awfy ((f i64)) -> i64 (!io !fs-ro !fs !exec !try) (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-bisect-awfy")))
            (r-ok (cat td "/r_ok")) (r-sym (cat td "/r_sym")) (_mk (progn (sh/mkdir-p (cat r-ok "/bench/perf_guard/awfy"))
                        (sh/mkdir-p (cat r-sym "/bench/perf_guard/awfy")))) (stub-sha (s/bytes-to-hex (sha256 "; stub\n")))
            (wrong-sha (s/bytes-to-hex (sha256 "tampered\n")))
@@ -1234,7 +1234,7 @@
                       "collect-repo-bloat covers .mjs/.mts/.metal/.html/.inc/.cpp/.S/.s/.asm & uppercase .H/.CUH/.C, excludes .aln under ext/* (allowing 0 burn-down), prunes node_modules/build, emits all 25 size.* + 2 info.* metrics, and fails closed on 0-line lib/ subsystem"))))))
   ;; Verifies 1:1 shared lib/non_aln_scope.aln 93-ext parity across bloat.aln & check_pre_push, Git worktree ("tracked-v1") vs non-git ("walk-v1") provenance, fail-closed broken .git/GIT_DIR, & compare-reports scope mismatch rejection.
   (def- test-examples-git-enum-and-parity ((f i64)) -> i64 (!io !fs-ro !fs-rw !exec !try)
-    (let* ((td (sh/mktemp-dir "pg-st-exgit-")) (repo (cat td "/repo")) (nongit (cat td "/nongit")) (brk (cat td "/broken_git"))
+    (let* ((td (sh/abs-path (sh/mktemp-dir "pg-st-exgit-"))) (repo (cat td "/repo")) (nongit (cat td "/nongit")) (brk (cat td "/broken_git"))
            (exts (nas/non-aln-code-exts))
            (par-loop (lambda ((self any) (es (list str))) -> bool
                        (if (null es) t
@@ -1621,7 +1621,43 @@
            (_rm (sh/rm-rf td)))
       (->> f (st-check (and cls-ok als-ok na-ok cap-ok)
                        "Typed Alien-S (.als) counts in size_loc & file-cap invariants across src/lib/tools/tests, adds 0 to size_non_aln/ext_*, rejects .alsx/.cals decoys, keeps .als.c in size_non_aln, and fails closed on .als FIFO"))))
+  ;; Runs check_perf_guard.aln inside cwd `td` using absolute binary, lib, script, and resolved TMPDIR env.
+  (def- run-cpg-in-dir ((td str) (run-bin str) (lib-dir str) (script str) (args (list str))) -> (vec any) (!fs-ro !exec)
+    (let* ((t0 (sh/getenv "TMPDIR"))
+           (t-abs (if (and (stringp t0) (not (equal t0 ""))) (sh/abs-path t0) nil))
+           (env (if (and (stringp t-abs) (not (equal t-abs ""))) (list (cons "TMPDIR" t-abs)) nil)))
+      (sh/exec-in-dir td env (append (list run-bin "--lib-dir" lib-dir script) args) "")))
+  ;; Executes the isolated floors.json --json-out guard checks inside disposable temp dir `td`.
+  (def- run-floors-json-out-guard-body ((td str) (run-bin str) (lib-dir str) (script str)) -> bool (!io !fs-ro !fs !exec !try)
+    (let* ((orig "{\"sentinel\":\"floors-guard-test\"}\n")
+           (w-ok (st-write-rel td "bench/multicore/floors.json" orig))
+           (fl (cat td "/bench/multicore/floors.json"))
+           (sl (cat td "/fl_link.json"))
+           (ln-r (sh/exec-cmd (list "ln" "-s" (sh/abs-path fl) sl) ""))
+           (ln-ok (and w-ok (sh/file-p fl) (fx= (at ln-r 0) 0)))
+           (r1 (if ln-ok (run-cpg-in-dir td run-bin lib-dir script (list "--quick" "--json-out" "bench/multicore/floors.json")) (vec -1 "" "")))
+           (r2 (if ln-ok (run-cpg-in-dir td run-bin lib-dir script (list "--bogus-flag" "--json-out" "./bench/multicore/floors.json")) (vec -1 "" "")))
+           (r3 (if ln-ok (run-cpg-in-dir td run-bin lib-dir script (list "--quick" "--json-out" "fl_link.json")) (vec -1 "" "")))
+           (unchanged (and w-ok (sh/file-p fl) (equal (read-file fl) orig))))
+      (and ln-ok
+           (fx= (at r1 0) 2) (s/contains (at r1 1) "--json-out must not alias")
+           (fx= (at r2 0) 2) (s/contains (at r2 1) "unknown or incomplete argument")
+           (fx= (at r3 0) 2) (s/contains (at r3 1) "--json-out must not alias")
+           unchanged)))
+  ;; Verifies that --json-out refuses bench/multicore/floors.json (direct, relative, and symlink) in an isolated temp cwd across --quick and early parse errors.
+  (def- test-floors-json-out-guard ((f i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (if (not (sh/exec-p "build/alien-run"))
+      (progn (print "  [SKIP] perf_guard test-floors-json-out-guard: build/alien-run not found") f)
+      (let* ((run-bin (sh/abs-path "build/alien-run"))
+             (lib-dir (sh/abs-path "lib"))
+             (script (sh/abs-path "tools/scripts/check_perf_guard.aln"))
+             (tr (xa-try (lambda () -> bool
+                           (sh/with-temp-dir "pg-st-fl-"
+                             (lambda ((td str)) -> bool
+                               (run-floors-json-out-guard-body td run-bin lib-dir script))))))
+             (ok (and (eq (at tr 0) 'ok) (not (null (at tr 1))))))
+        (->> f (st-check ok "safe-json-out-p blocks bench/multicore/floors.json (direct, parse-error fail-early, and symlink) in isolated temp cwd without mutating it")))))
   ;; Runs all self-test suites and returns total failure count.
   (def self-test () -> i64 (!io !fs-ro !fs !exec !actors !try)
-    (let ((f (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0))))))))))))))))))))))
+    (let ((f (test-floors-json-out-guard (test-als-first-class-support (test-size-tiers (test-o2-pareto-summary (test-repo-bloat (test-mt-par-rss (test-bisect-awfy (test-frozen-workloads (test-solo-rss-compiles (test-stage2-bimodal (test-phase1-and-mode-compat (test-stage2-phase (test-solo-stage2 (test-anti-bloat (test-fail-closed-pins (test-fail-closed (test-cgroup-probe (test-budget-diff (test-verdict (test-formats (test-parse 0)))))))))))))))))))))))
       (print (if (fx= f 0) "check_perf_guard self-test: ALL PASSED" (cat "check_perf_guard self-test: " (str f) " FAILED"))) f)) )

@@ -101,10 +101,11 @@
 (def- aliases-any-p ((jo str) (ps (list str)) (chk-lock bool)) -> bool (!fs-ro !exec !try) (cond ((null ps) nil)
     ((and (not (equal (car ps) "")) (or (same-file-p jo (car ps))
               (and chk-lock (same-file-p jo (cat (car ps) ".lock"))))) t) (t (aliases-any-p jo (cdr ps) chk-lock))))
-;; True when --json-out path is safe to write (not budgets, .lock, .ratchet.*, --mini-file, or any raw-argv protected path recovered after a CLI parse error).
+;; True when --json-out path is safe to write (not budgets, floors.json, .lock, .ratchet.*, --mini-file, or any raw-argv protected path recovered after a CLI parse error).
 (def- safe-json-out-p ((jo str) (bpath str) (mpath str) (extra-b (list str)) (extra-m (list str))) -> bool (!fs-ro !exec !try)
-  (or (equal jo "") (and (not (aliases-any-p jo (cons bpath extra-b) t)) (not (aliases-any-p jo (cons mpath extra-m) nil)) (not (s/ends-with jo ".lock"))
-           (not (s/contains (sh/basename jo) ".ratchet.")))))
+  (or (equal jo "") (and (not (aliases-any-p jo (cons bpath extra-b) t))
+                         (not (aliases-any-p jo (cons "bench/multicore/floors.json" (cons mpath extra-m)) nil))
+                         (not (s/ends-with jo ".lock")) (not (s/contains (sh/basename jo) ".ratchet.")))))
 ;; ===========================================================================
 ;; Selection and configuration
 ;; ===========================================================================
@@ -830,7 +831,7 @@
          (root (or (sh/cwd) ".")) (wl-errs (if (or (has b "error") (get o "skip-workload-check")) nil
                     (pgv/check-workloads-complete root b (pgc/frozen-workloads) (pgc/abs-limit-defaults)))))
     (cond ((not (safe-json-out-p (get o "json-out") bpath (get o "mini-file") nil nil))
-       (progn (print "check_perf_guard: --json-out must not alias budgets, .lock, .ratchet.*, or --mini-file")
+       (progn (print "check_perf_guard: --json-out must not alias budgets, floors.json, .lock, .ratchet.*, or --mini-file")
               (print (cat "PERF GUARD (" (get o "mode") "): ERROR -- 0 pass, 0 improved, 0 warn, 0 fail, 0 new, 0 info, 1 errors in 0 s"))
               2)) ((and (get o "skip-workload-check") (or (get o "ratchet") (get o "strict-profile") (get o "strict-new") (get o "strict-requested")))
        (fail-early o argv "--skip-workload-check is read-only bisect-only and cannot be combined with --ratchet, --strict-profile, or --strict-new"))
@@ -1162,7 +1163,7 @@
          (dj-r (load-debt-json-strict dp)) (fp-s (get o "flip-pct")) (fp-p (if (fx= (len fp-s) 0) (vec t 0.0 0) (pgt/parse-dec-f64 fp-s)))) (cond
       ((or (equal bp "") (equal hp "")) (progn (print "[ERROR] --score-tradeoff requires --tradeoff-base <base.json> and --tradeoff-head <head.json>") 2))
       ((and (not (equal jo "")) (or (not (safe-json-out-p jo (get o "budgets") (get o "mini-file") nil nil))
-                (aliases-any-p jo (list bp hp pp dp sxp hb-p "bench/multicore/floors.json") nil)))
+                (aliases-any-p jo (list bp hp pp dp sxp hb-p) nil)))
        (progn (print (cat "[ERROR] --json-out refuses to overwrite score input or protected file: " jo)) 2))
       ((not (pgt/policy-valid-p pol)) (progn (print (cat "[ERROR] " (get pol "error"))) 2))
       ((has bud "error") (progn (print (cat "[ERROR] " (get bud "error"))) 2))

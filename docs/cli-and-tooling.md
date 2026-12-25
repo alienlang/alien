@@ -205,7 +205,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - [Chaos and contention](../tests/multicore/mc_chaos_contention_test.aln) runs failing fork-join jobs under allocation pressure, real out-of-memory recovery in a child process with a 4 MiB heap cap, supervisor restart storms, contended counters, and WAL recovery after a torn header and a corrupted block.
   - Each run proves its exact thread count, and the runner checks that count again. With 16 or more CPUs all 30 runs execute (`30 passed, 0 skipped`).
   - With fewer CPUs, wider runs print `[SKIP]` and are counted in the summary. Only the actor parity suite still runs at every width.
-  - Hosts without `/proc/self/task`, such as macOS, run nothing: every suite prints `[SKIP]` at every width (`0 passed, 30 skipped`), and so do the fault controls and `--scaling-check`. macOS support also needs program arguments and environment variables to reach native binaries, which the Darwin startup code does not provide yet.
+  - Hosts without `/proc/self/task`, such as macOS, run nothing: every suite prints `[SKIP]` at every width (`0 passed, 30 skipped`), and so do the fault controls and `--scaling-check`.
   - Eight fault controls, at least one per suite, corrupt one result each, at a width that already passed, and must fail in the named check. A hung child is killed, and its last checkpoint, width, and seed are printed.
   - A timeout (240 seconds) or Ctrl-C stops every child process and removes the temporary files.
   - `MULTICORE_ARGS=--stress` runs five heavier waves (150 runs, about 2 minutes), and `MULTICORE_ARGS=--scaling-check` runs a CPU speedup check instead. `ALIEN_MC_SEED=<n>` selects other inputs. GNU `timeout` or `gtimeout` is required.
