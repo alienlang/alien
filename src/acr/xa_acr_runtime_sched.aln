@@ -1916,7 +1916,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
                (raw i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_nursery_max")) 22 -1 0 262144))
                (cap i64 (if (< raw 0) 262144 raw)) (main_nur i64 (tc-load nursery-size))
                (aligned i64 (and (if (and (> main_nur 0) (< main_nur cap)) main_nur cap) -16384)))
-          (@gsr "acr_tc_pgsz" 4096) (@gsr "acr_allowed_cpus" cpus)
+          (@gsr "acr_allowed_cpus" cpus)
           (@gsr "acr_nursery_bytes" (and (+ (* nur 1024) 4095) -4096))
           (@gsr "acr_nursery_max" (if (< raw 0) (- 0 aligned) aligned))
           (@gsr "acr_nur_budget" (if (< nw 8) 33554432 (* nw 4194304)))
@@ -2454,7 +2454,7 @@ warr(* pid 192))wk(call\"rt_acr_claim_worker_wake_ex\"peer))($x11(!= wk 0)(call-
   (xa-acr-rt-data-sleep-ir
     (xa-acr-emit-qspecs
       '("acr_win_admission" "acr_inited" "acr_sched_lock" "acr_workers_ptr" "acr_nworkers" "acr_allowed_cpus"
-        ("acr_slice_budget" . 2000) ("acr_stack_bytes" . 262144) "acr_max_frame" ("acr_max_live" . 100000) "acr_tc_pgsz"
+        ("acr_slice_budget" . 2000) ("acr_stack_bytes" . 262144) "acr_max_frame" ("acr_max_live" . 100000) ("acr_tc_pgsz" . 4096)
         ("acr_steal_enabled" . 1) ("acr_nursery_bytes" . 16384) "acr_nursery_max" "acr_nur_grown" "acr_nur_budget"
         "acr_sim_seed" "acr_sim_rng" "acr_sim_started" "acr_live_actors" 7 "acr_w_asleep" 7 "acr_idle_sleepers"
         "acr_idle_nappers" "acr_win_coord" "acr_win_reactor_thr" "acr_win_dirty_thr" "acr_win_diag_buf" "acr_win_diag_once"
