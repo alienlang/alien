@@ -66,17 +66,11 @@ typedef struct {
     uint64_t wmax_bits, wmin_pos_bits;
 } Pr1IstftWinScan;
 typedef struct {
-    int64_t fl, fh, tap_lo, tap_hi, mode;
-} Pr1IstftNolaSel;
-typedef struct {
     int64_t next_chg, ncov, cover0, is_int;
 } Pr1IstftSeg;
 typedef struct {
     int64_t M, wpad_l, d_n, total_bytes;
 } Pr1IstftExtPlan;
-typedef struct {
-    int64_t ew, band, bc;
-} Pr1IstftExtBand;
 typedef struct {
     uint64_t fmax_bits, fmin_nz_bits;
     int64_t multi_band;
@@ -146,15 +140,12 @@ _Static_assert(sizeof(Pr1IstftPlan) == 176 && PR1_F(Pr1IstftPlan, n_bins, 0) && 
                    PR1_F(Pr1IstftTabs, base_t, 1024) && PR1_F(Pr1IstftTabs, end_t, 1536),
                "W7C iSTFT Plan/Tabs ABI pin");
 _Static_assert(sizeof(Pr1IstftWinScan) == 16 && PR1_F(Pr1IstftWinScan, wmax_bits, 0) &&
-                   PR1_F(Pr1IstftWinScan, wmin_pos_bits, 8) && sizeof(Pr1IstftNolaSel) == 40 &&
-                   PR1_F(Pr1IstftNolaSel, fl, 0) && PR1_F(Pr1IstftNolaSel, fh, 8) &&
-                   PR1_F(Pr1IstftNolaSel, tap_lo, 16) && PR1_F(Pr1IstftNolaSel, tap_hi, 24) &&
-                   PR1_F(Pr1IstftNolaSel, mode, 32) && sizeof(Pr1IstftSeg) == 32 && PR1_F(Pr1IstftSeg, next_chg, 0) &&
+                   PR1_F(Pr1IstftWinScan, wmin_pos_bits, 8) && sizeof(Pr1IstftSeg) == 32 &&
+                   PR1_F(Pr1IstftSeg, next_chg, 0) &&
                    PR1_F(Pr1IstftSeg, ncov, 8) && PR1_F(Pr1IstftSeg, cover0, 16) && PR1_F(Pr1IstftSeg, is_int, 24) &&
                    sizeof(Pr1IstftExtPlan) == 32 && PR1_F(Pr1IstftExtPlan, M, 0) && PR1_F(Pr1IstftExtPlan, wpad_l, 8) &&
                    PR1_F(Pr1IstftExtPlan, d_n, 16) && PR1_F(Pr1IstftExtPlan, total_bytes, 24) &&
-                   sizeof(Pr1IstftExtBand) == 24 && PR1_F(Pr1IstftExtBand, ew, 0) && PR1_F(Pr1IstftExtBand, band, 8) &&
-                   PR1_F(Pr1IstftExtBand, bc, 16) && sizeof(Pr1IstftFrameScan) == 24 &&
+                   sizeof(Pr1IstftFrameScan) == 24 &&
                    PR1_F(Pr1IstftFrameScan, fmax_bits, 0) && PR1_F(Pr1IstftFrameScan, fmin_nz_bits, 8) &&
                    PR1_F(Pr1IstftFrameScan, multi_band, 16) && sizeof(Pr1IstftMaskOut) == 24 &&
                    PR1_F(Pr1IstftMaskOut, fe, 0) && PR1_F(Pr1IstftMaskOut, lo_cut_bits, 8) &&
@@ -187,17 +178,27 @@ extern int64_t pr1_as_istft_plan(const uint8_t *, int64_t, int64_t, int64_t, int
                                  int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_fill_seam_slots(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_scan_win(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_nola_sel(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_pass2_seg(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *,
                                       int64_t);
 extern int64_t pr1_as_istft_ext_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_ext_build_max_tabs(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *,
                                                int64_t, uint8_t *, int64_t);
-extern int64_t pr1_as_istft_ext_nola_band(int64_t, uint8_t *, int64_t);
 extern int64_t pr1_as_istft_ext_scan_frame(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t,
                                            uint8_t *, int64_t);
 extern int64_t pr1_as_istft_ext_band_mask(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t,
                                           int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
+/* Overlap-add and NOLA kernels: (pointer, byte length) pairs, then scalars. */
+extern int64_t pr1_as_istft_seam(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t,
+                                 int64_t, int64_t, int64_t);
+extern int64_t pr1_as_istft_energy(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, double);
+extern int64_t pr1_as_istft_inv(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t,
+                                int64_t, int64_t, int64_t, double);
+extern int64_t pr1_as_istft_ext_energy(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t,
+                                       int64_t, int64_t, int64_t, int64_t);
+extern int64_t pr1_as_istft_ext_add(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t,
+                                    const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t,
+                                    int64_t);
+extern int64_t pr1_as_istft_ext_sum(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 #else
 #error "ext/ml/rt_cpu_pr1_ops.h requires -DALIEN_ML_HAVE_W7C_LEAVES + rt_cpu_pr1_leaves.o + rt_cpu_pr1_istft_leaves.o"
 #endif
@@ -226,6 +227,15 @@ static inline void rt_pr1_dispatch(RtPool *p, int nt, RtPoolTaskFn fn, void *arg
     }
     if (nt > 1) rt_pool_run(p, nt, fn, arg);
     else fn(arg, 0, 1);
+}
+
+/* The planners accept only what the kernels accept, so a rejected call means corrupted state. Stop before anyone reads
+ * the unwritten output. */
+static inline void rt_pr1_must(int64_t rc) {
+    if (__builtin_expect(rc != 0, 0)) {
+        fprintf(stderr, "[alien-ml-rt] CPU PR1 kernel rejected a planned call\n");
+        abort();
+    }
 }
 
 static inline Pr1Range rt_pr1_range(int64_t tot, int tid, int nt) {
@@ -552,6 +562,23 @@ static RT_PR1_AVX512_FN void rt_pr1_rope_f32_avx512(const RtPr1RopeArgs *a, int6
 }
 #endif
 
+#define RT_PR1_ROPE_ROWS(T)                                                                                            \
+    const T *xp = (const T *)a->x;                                                                                     \
+    const T *cp = (const T *)a->cs;                                                                                    \
+    const T *sp = (const T *)a->sn;                                                                                    \
+    T *op = (T *)a->out;                                                                                               \
+    for (int64_t r = r0; r < r1; ++r) {                                                                                \
+        int64_t o = r / a->seq, s = r - o * a->seq;                                                                    \
+        const T *xr = xp + r * d;                                                                                      \
+        T *orow = op + r * d;                                                                                          \
+        const T *cr = cp + o * a->cos_outer_stride + s * hd;                                                           \
+        const T *sr = sp + o * a->cos_outer_stride + s * hd;                                                           \
+        for (int64_t j = 0; j < hd; ++j) {                                                                             \
+            T ev = xr[2 * j], od = xr[2 * j + 1], cv = cr[j], sv = sr[j];                                              \
+            orow[2 * j] = ev * cv - od * sv;                                                                           \
+            orow[2 * j + 1] = ev * sv + od * cv;                                                                       \
+        }                                                                                                              \
+    }
 static void rt_pr1_rope_worker(void *arg, int tid, int nt) {
     const RtPr1RopeArgs *a = (const RtPr1RopeArgs *)arg;
     Pr1Range rg = rt_pr1_range(a->outer * a->seq, tid, nt);
@@ -564,41 +591,12 @@ static void rt_pr1_rope_worker(void *arg, int tid, int nt) {
             return;
         }
 #endif
-        const float *xp = (const float *)a->x;
-        const float *cp = (const float *)a->cs;
-        const float *sp = (const float *)a->sn;
-        float *op = (float *)a->out;
-        for (int64_t r = r0; r < r1; ++r) {
-            int64_t o = r / a->seq, s = r - o * a->seq;
-            const float *xr = xp + r * d;
-            float *orow = op + r * d;
-            const float *cr = cp + o * a->cos_outer_stride + s * hd;
-            const float *sr = sp + o * a->cos_outer_stride + s * hd;
-            for (int64_t j = 0; j < hd; ++j) {
-                float ev = xr[2 * j], od = xr[2 * j + 1], cv = cr[j], sv = sr[j];
-                orow[2 * j] = ev * cv - od * sv;
-                orow[2 * j + 1] = ev * sv + od * cv;
-            }
-        }
+        RT_PR1_ROPE_ROWS(float)
     } else {
-        const double *xp = (const double *)a->x;
-        const double *cp = (const double *)a->cs;
-        const double *sp = (const double *)a->sn;
-        double *op = (double *)a->out;
-        for (int64_t r = r0; r < r1; ++r) {
-            int64_t o = r / a->seq, s = r - o * a->seq;
-            const double *xr = xp + r * d;
-            double *orow = op + r * d;
-            const double *cr = cp + o * a->cos_outer_stride + s * hd;
-            const double *sr = sp + o * a->cos_outer_stride + s * hd;
-            for (int64_t j = 0; j < hd; ++j) {
-                double ev = xr[2 * j], od = xr[2 * j + 1], cv = cr[j], sv = sr[j];
-                orow[2 * j] = ev * cv - od * sv;
-                orow[2 * j + 1] = ev * sv + od * cv;
-            }
-        }
+        RT_PR1_ROPE_ROWS(double)
     }
 }
+#undef RT_PR1_ROPE_ROWS
 
 static bool rt_cfo_rope_interleaved(RtCfoCtx *c) {
     if (c->ntoks != 8)
@@ -1503,12 +1501,23 @@ typedef struct {
     Pr1IstftTabs tabs;
 } RtPr1IstftArgs;
 
+/* Radix-4 inputs and their first sums, before the twiddles. */
+#define RT_PR1_RADIX4_IN                                                                                               \
+    double a0r = ar[i0b + k], a0i = ai[i0b + k];                                                                       \
+    double a1r = ar[i1b + k], a1i = ai[i1b + k];                                                                       \
+    double a2r = ar[i2b + k], a2i = ai[i2b + k];                                                                       \
+    double a3r = ar[i3b + k], a3i = ai[i3b + k];                                                                       \
+    double t0r = a0r + a2r, t0i = a0i + a2i;                                                                           \
+    double t1r = a0r - a2r, t1i = a0i - a2i;                                                                           \
+    double t2r = a1r + a3r, t2i = a1i + a3i;                                                                           \
+    double t3r = a1r - a3r, t3i = a1i - a3i;
 /* Portable scalar half-size Real-IFFT (Radix-4/2 DIF Stockham) on optional pre-scaled inputs (s_in = 2^-fe).
  * Writes un-windowed (ar, ai) or windowed OLA depending on ola_dst != NULL; flags extreme bins (|v|>1e150 or
  * 0<|v|<1e-150). */
-static void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, double s_in, const double *tw,
-                                    int64_t n_fft, double *bufA, double *bufB, double **out_ar, double **out_ai,
-                                    int *bad_out, int *extreme_out) {
+static __attribute__((aligned(64))) void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, double s_in,
+                                                                 const double *tw, int64_t n_fft, double *bufA,
+                                                                 double *bufB, double **out_ar, double **out_ai,
+                                                                 int *bad_out, int *extreme_out) {
     int64_t M = n_fft >> 1;
     const double *ucos = tw, *usin = tw + M;
     double *ar = bufA, *ai = bufA + M;
@@ -1585,14 +1594,7 @@ static void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, doub
             int64_t o2b = (4 * j + 2) * s, o3b = (4 * j + 3) * s;
             if (j == 0) {
                 for (int64_t k = 0; k < s; ++k) {
-                    double a0r = ar[i0b + k], a0i = ai[i0b + k];
-                    double a1r = ar[i1b + k], a1i = ai[i1b + k];
-                    double a2r = ar[i2b + k], a2i = ai[i2b + k];
-                    double a3r = ar[i3b + k], a3i = ai[i3b + k];
-                    double t0r = a0r + a2r, t0i = a0i + a2i;
-                    double t1r = a0r - a2r, t1i = a0i - a2i;
-                    double t2r = a1r + a3r, t2i = a1i + a3i;
-                    double t3r = a1r - a3r, t3i = a1i - a3i;
+                    RT_PR1_RADIX4_IN
                     br[o0b + k] = t0r + t2r;
                     bi[o0b + k] = t0i + t2i;
                     br[o1b + k] = t1r - t3i;
@@ -1604,14 +1606,7 @@ static void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, doub
                 }
             } else {
                 for (int64_t k = 0; k < s; ++k) {
-                    double a0r = ar[i0b + k], a0i = ai[i0b + k];
-                    double a1r = ar[i1b + k], a1i = ai[i1b + k];
-                    double a2r = ar[i2b + k], a2i = ai[i2b + k];
-                    double a3r = ar[i3b + k], a3i = ai[i3b + k];
-                    double t0r = a0r + a2r, t0i = a0i + a2i;
-                    double t1r = a0r - a2r, t1i = a0i - a2i;
-                    double t2r = a1r + a3r, t2i = a1i + a3i;
-                    double t3r = a1r - a3r, t3i = a1i - a3i;
+                    RT_PR1_RADIX4_IN
                     double b1r = t1r - t3i, b1i = t1i + t3r;
                     double b2r = t0r - t2r, b2i = t0i - t2i;
                     double b3r = t1r + t3i, b3i = t1i - t3r;
@@ -1648,6 +1643,8 @@ static void rt_pr1_istft_irfft_core(const double *re_f, const double *im_f, doub
     *out_ar = ar;
     *out_ai = ai;
 }
+
+#undef RT_PR1_RADIX4_IN
 
 static void rt_pr1_istft_frame_scalar(const double *re_f, const double *im_f, const double *win_sc, const double *tw,
                                       int64_t n_fft, double *bufA, double *bufB, double *ola_dst, double *seam_dst,
@@ -1690,6 +1687,32 @@ static void rt_pr1_istft_frame_scalar(const double *re_f, const double *im_f, co
         (r7) = _mm512_shuffle_f64x2(_u3, _u7, 0xDD);                                                                   \
     } while (0)
 
+/* Load or window eight vectors V0..V7, then transpose them. */
+#define RT_PR1_LOAD8X8(V, SRC, OFF)                                                                                    \
+    __m512d V##0 = _mm512_loadu_pd(SRC[0] + OFF), V##1 = _mm512_loadu_pd(SRC[1] + OFF);                                \
+    __m512d V##2 = _mm512_loadu_pd(SRC[2] + OFF), V##3 = _mm512_loadu_pd(SRC[3] + OFF);                                \
+    __m512d V##4 = _mm512_loadu_pd(SRC[4] + OFF), V##5 = _mm512_loadu_pd(SRC[5] + OFF);                                \
+    __m512d V##6 = _mm512_loadu_pd(SRC[6] + OFF), V##7 = _mm512_loadu_pd(SRC[7] + OFF);                                \
+    RT_PR1_T8X8_PD(V##0, V##1, V##2, V##3, V##4, V##5, V##6, V##7);
+#define RT_PR1_WINDOW1(SRC, I, ODD)                                                                                    \
+    _mm512_mul_pd(_mm512_load_pd(SRC + (n + I) * 8), _mm512_set1_pd(win_sc[2 * (n + I) + ODD]))
+#define RT_PR1_WINDOW8X8(V, SRC, ODD)                                                                                  \
+    __m512d V##0 = RT_PR1_WINDOW1(SRC, 0, ODD), V##1 = RT_PR1_WINDOW1(SRC, 1, ODD);                                    \
+    __m512d V##2 = RT_PR1_WINDOW1(SRC, 2, ODD), V##3 = RT_PR1_WINDOW1(SRC, 3, ODD);                                    \
+    __m512d V##4 = RT_PR1_WINDOW1(SRC, 4, ODD), V##5 = RT_PR1_WINDOW1(SRC, 5, ODD);                                    \
+    __m512d V##6 = RT_PR1_WINDOW1(SRC, 6, ODD), V##7 = RT_PR1_WINDOW1(SRC, 7, ODD);                                    \
+    RT_PR1_T8X8_PD(V##0, V##1, V##2, V##3, V##4, V##5, V##6, V##7);
+/* Radix-4 inputs and their first sums, before the twiddles. */
+#define RT_PR1_RADIX4_IN                                                                                               \
+    __m512d a0r = _mm512_load_pd(ar + i0b + kk), a0i = _mm512_load_pd(ai + i0b + kk);                                  \
+    __m512d a1r = _mm512_load_pd(ar + i1b + kk), a1i = _mm512_load_pd(ai + i1b + kk);                                  \
+    __m512d a2r = _mm512_load_pd(ar + i2b + kk), a2i = _mm512_load_pd(ai + i2b + kk);                                  \
+    __m512d a3r = _mm512_load_pd(ar + i3b + kk), a3i = _mm512_load_pd(ai + i3b + kk);                                  \
+    __m512d t0r = _mm512_add_pd(a0r, a2r), t0i = _mm512_add_pd(a0i, a2i);                                              \
+    __m512d t1r = _mm512_sub_pd(a0r, a2r), t1i = _mm512_sub_pd(a0i, a2i);                                              \
+    __m512d t2r = _mm512_add_pd(a1r, a3r), t2i = _mm512_add_pd(a1i, a3i);                                              \
+    __m512d t3r = _mm512_sub_pd(a1r, a3r), t3i = _mm512_sub_pd(a1i, a3i);
+
 /* 8-frame batched SoA AVX-512 Radix-4/2 Stockham Real-IFFT + window + overlap-add (zero cross-lane shuffles in FFT!).
  */
 static __attribute__((noinline)) RT_PR1_AVX512_FN void
@@ -1724,6 +1747,23 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
         vfmin_nz = _mm512_mask_min_pd(vfmin_nz, _nz, vfmin_nz, _va);                                                   \
         ext_m |= _mm512_cmp_pd_mask(_va, vhi, _CMP_GT_OQ) | (_nz & _mm512_cmp_pd_mask(_va, vlo, _CMP_LT_OQ));          \
     } while (0)
+/* Split bins KK and mk = M - KK into the half-size complex spectrum. */
+#define RT_PR1_UNPACK(XR1, XI1, XR2, XI2, KK)                                                                          \
+    RT_PR1_VCHK(XR1);                                                                                                  \
+    RT_PR1_VCHK(XI1);                                                                                                  \
+    RT_PR1_VCHK(XR2);                                                                                                  \
+    RT_PR1_VCHK(XI2);                                                                                                  \
+    __m512d er = _mm512_add_pd(_mm512_mul_pd(vhalf, XR1), _mm512_mul_pd(vhalf, XR2));                                  \
+    __m512d ei = _mm512_sub_pd(_mm512_mul_pd(vhalf, XI1), _mm512_mul_pd(vhalf, XI2));                                  \
+    __m512d dr = _mm512_sub_pd(_mm512_mul_pd(vhalf, XR1), _mm512_mul_pd(vhalf, XR2));                                  \
+    __m512d di = _mm512_add_pd(_mm512_mul_pd(vhalf, XI1), _mm512_mul_pd(vhalf, XI2));                                  \
+    __m512d vc = _mm512_set1_pd(ucos[KK]), vs = _mm512_set1_pd(usin[KK]);                                              \
+    __m512d tr = _mm512_add_pd(_mm512_mul_pd(vs, dr), _mm512_mul_pd(vc, di));                                          \
+    __m512d ti = _mm512_sub_pd(_mm512_mul_pd(vc, dr), _mm512_mul_pd(vs, di));                                          \
+    _mm512_store_pd(ar + KK * 8, _mm512_sub_pd(er, tr));                                                               \
+    _mm512_store_pd(ai + KK * 8, _mm512_add_pd(ei, ti));                                                               \
+    _mm512_store_pd(ar + mk * 8, _mm512_add_pd(er, tr));                                                               \
+    _mm512_store_pd(ai + mk * 8, _mm512_sub_pd(ti, ei));
     /* 1. Pack DC (k=0), Nyquist (M), and half-Nyquist (k=hm) across 8 frames. */
     {
         double tx0[8], ty0[8], txm[8], tym[8], txh[8], tyh[8];
@@ -1753,47 +1793,17 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
     int64_t k = 1;
     for (; k + 8 <= hm; k += 8) {
         int64_t mk_lo = M - k - 7;
-        __m512d r0 = _mm512_loadu_pd(rf[0] + k), r1 = _mm512_loadu_pd(rf[1] + k);
-        __m512d r2 = _mm512_loadu_pd(rf[2] + k), r3 = _mm512_loadu_pd(rf[3] + k);
-        __m512d r4 = _mm512_loadu_pd(rf[4] + k), r5 = _mm512_loadu_pd(rf[5] + k);
-        __m512d r6 = _mm512_loadu_pd(rf[6] + k), r7 = _mm512_loadu_pd(rf[7] + k);
-        RT_PR1_T8X8_PD(r0, r1, r2, r3, r4, r5, r6, r7);
-        __m512d i0 = _mm512_loadu_pd(imf[0] + k), i1 = _mm512_loadu_pd(imf[1] + k);
-        __m512d i2 = _mm512_loadu_pd(imf[2] + k), i3 = _mm512_loadu_pd(imf[3] + k);
-        __m512d i4 = _mm512_loadu_pd(imf[4] + k), i5 = _mm512_loadu_pd(imf[5] + k);
-        __m512d i6 = _mm512_loadu_pd(imf[6] + k), i7 = _mm512_loadu_pd(imf[7] + k);
-        RT_PR1_T8X8_PD(i0, i1, i2, i3, i4, i5, i6, i7);
-        __m512d mr0 = _mm512_loadu_pd(rf[0] + mk_lo), mr1 = _mm512_loadu_pd(rf[1] + mk_lo);
-        __m512d mr2 = _mm512_loadu_pd(rf[2] + mk_lo), mr3 = _mm512_loadu_pd(rf[3] + mk_lo);
-        __m512d mr4 = _mm512_loadu_pd(rf[4] + mk_lo), mr5 = _mm512_loadu_pd(rf[5] + mk_lo);
-        __m512d mr6 = _mm512_loadu_pd(rf[6] + mk_lo), mr7 = _mm512_loadu_pd(rf[7] + mk_lo);
-        RT_PR1_T8X8_PD(mr0, mr1, mr2, mr3, mr4, mr5, mr6, mr7);
-        __m512d mi0 = _mm512_loadu_pd(imf[0] + mk_lo), mi1 = _mm512_loadu_pd(imf[1] + mk_lo);
-        __m512d mi2 = _mm512_loadu_pd(imf[2] + mk_lo), mi3 = _mm512_loadu_pd(imf[3] + mk_lo);
-        __m512d mi4 = _mm512_loadu_pd(imf[4] + mk_lo), mi5 = _mm512_loadu_pd(imf[5] + mk_lo);
-        __m512d mi6 = _mm512_loadu_pd(imf[6] + mk_lo), mi7 = _mm512_loadu_pd(imf[7] + mk_lo);
-        RT_PR1_T8X8_PD(mi0, mi1, mi2, mi3, mi4, mi5, mi6, mi7);
+        RT_PR1_LOAD8X8(r, rf, k)
+        RT_PR1_LOAD8X8(i, imf, k)
+        RT_PR1_LOAD8X8(mr, rf, mk_lo)
+        RT_PR1_LOAD8X8(mi, imf, mk_lo)
         __m512d xr[8] = {r0, r1, r2, r3, r4, r5, r6, r7};
         __m512d xi[8] = {i0, i1, i2, i3, i4, i5, i6, i7};
         __m512d yr[8] = {mr7, mr6, mr5, mr4, mr3, mr2, mr1, mr0};
         __m512d yi[8] = {mi7, mi6, mi5, mi4, mi3, mi2, mi1, mi0};
         for (int t = 0; t < 8; ++t) {
             int64_t kk = k + t, mk = M - kk;
-            RT_PR1_VCHK(xr[t]);
-            RT_PR1_VCHK(xi[t]);
-            RT_PR1_VCHK(yr[t]);
-            RT_PR1_VCHK(yi[t]);
-            __m512d er = _mm512_add_pd(_mm512_mul_pd(vhalf, xr[t]), _mm512_mul_pd(vhalf, yr[t]));
-            __m512d ei = _mm512_sub_pd(_mm512_mul_pd(vhalf, xi[t]), _mm512_mul_pd(vhalf, yi[t]));
-            __m512d dr = _mm512_sub_pd(_mm512_mul_pd(vhalf, xr[t]), _mm512_mul_pd(vhalf, yr[t]));
-            __m512d di = _mm512_add_pd(_mm512_mul_pd(vhalf, xi[t]), _mm512_mul_pd(vhalf, yi[t]));
-            __m512d vc = _mm512_set1_pd(ucos[kk]), vs = _mm512_set1_pd(usin[kk]);
-            __m512d tr = _mm512_add_pd(_mm512_mul_pd(vs, dr), _mm512_mul_pd(vc, di));
-            __m512d ti = _mm512_sub_pd(_mm512_mul_pd(vc, dr), _mm512_mul_pd(vs, di));
-            _mm512_store_pd(ar + kk * 8, _mm512_sub_pd(er, tr));
-            _mm512_store_pd(ai + kk * 8, _mm512_add_pd(ei, ti));
-            _mm512_store_pd(ar + mk * 8, _mm512_add_pd(er, tr));
-            _mm512_store_pd(ai + mk * 8, _mm512_sub_pd(ti, ei));
+            RT_PR1_UNPACK(xr[t], xi[t], yr[t], yi[t], kk)
         }
     }
     for (; k < hm; ++k) {
@@ -1807,22 +1817,9 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
         }
         __m512d xr1 = _mm512_loadu_pd(tr1), xi1 = _mm512_loadu_pd(ti1);
         __m512d xr2 = _mm512_loadu_pd(tr2), xi2 = _mm512_loadu_pd(ti2);
-        RT_PR1_VCHK(xr1);
-        RT_PR1_VCHK(xi1);
-        RT_PR1_VCHK(xr2);
-        RT_PR1_VCHK(xi2);
-        __m512d er = _mm512_add_pd(_mm512_mul_pd(vhalf, xr1), _mm512_mul_pd(vhalf, xr2));
-        __m512d ei = _mm512_sub_pd(_mm512_mul_pd(vhalf, xi1), _mm512_mul_pd(vhalf, xi2));
-        __m512d dr = _mm512_sub_pd(_mm512_mul_pd(vhalf, xr1), _mm512_mul_pd(vhalf, xr2));
-        __m512d di = _mm512_add_pd(_mm512_mul_pd(vhalf, xi1), _mm512_mul_pd(vhalf, xi2));
-        __m512d vc = _mm512_set1_pd(ucos[k]), vs = _mm512_set1_pd(usin[k]);
-        __m512d tr = _mm512_add_pd(_mm512_mul_pd(vs, dr), _mm512_mul_pd(vc, di));
-        __m512d ti = _mm512_sub_pd(_mm512_mul_pd(vc, dr), _mm512_mul_pd(vs, di));
-        _mm512_store_pd(ar + k * 8, _mm512_sub_pd(er, tr));
-        _mm512_store_pd(ai + k * 8, _mm512_add_pd(ei, ti));
-        _mm512_store_pd(ar + mk * 8, _mm512_add_pd(er, tr));
-        _mm512_store_pd(ai + mk * 8, _mm512_sub_pd(ti, ei));
+        RT_PR1_UNPACK(xr1, xi1, xr2, xi2, k)
     }
+#undef RT_PR1_UNPACK
 #undef RT_PR1_VCHK
     ext_m |= _mm512_cmp_pd_mask(vfmax, _mm512_mul_pd(vfmin_nz, _mm512_set1_pd(0x1p447)), _CMP_GT_OQ);
     if (__builtin_expect(bad_m != 0, 0)) {
@@ -1849,14 +1846,7 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
             int64_t o2b = (4 * j + 2) * s * 8, o3b = (4 * j + 3) * s * 8;
             if (j == 0) {
                 for (int64_t kk = 0; kk < s * 8; kk += 8) {
-                    __m512d a0r = _mm512_load_pd(ar + i0b + kk), a0i = _mm512_load_pd(ai + i0b + kk);
-                    __m512d a1r = _mm512_load_pd(ar + i1b + kk), a1i = _mm512_load_pd(ai + i1b + kk);
-                    __m512d a2r = _mm512_load_pd(ar + i2b + kk), a2i = _mm512_load_pd(ai + i2b + kk);
-                    __m512d a3r = _mm512_load_pd(ar + i3b + kk), a3i = _mm512_load_pd(ai + i3b + kk);
-                    __m512d t0r = _mm512_add_pd(a0r, a2r), t0i = _mm512_add_pd(a0i, a2i);
-                    __m512d t1r = _mm512_sub_pd(a0r, a2r), t1i = _mm512_sub_pd(a0i, a2i);
-                    __m512d t2r = _mm512_add_pd(a1r, a3r), t2i = _mm512_add_pd(a1i, a3i);
-                    __m512d t3r = _mm512_sub_pd(a1r, a3r), t3i = _mm512_sub_pd(a1i, a3i);
+                    RT_PR1_RADIX4_IN
                     _mm512_store_pd(br + o0b + kk, _mm512_add_pd(t0r, t2r));
                     _mm512_store_pd(bi + o0b + kk, _mm512_add_pd(t0i, t2i));
                     _mm512_store_pd(br + o1b + kk, _mm512_sub_pd(t1r, t3i));
@@ -1868,14 +1858,7 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
                 }
             } else {
                 for (int64_t kk = 0; kk < s * 8; kk += 8) {
-                    __m512d a0r = _mm512_load_pd(ar + i0b + kk), a0i = _mm512_load_pd(ai + i0b + kk);
-                    __m512d a1r = _mm512_load_pd(ar + i1b + kk), a1i = _mm512_load_pd(ai + i1b + kk);
-                    __m512d a2r = _mm512_load_pd(ar + i2b + kk), a2i = _mm512_load_pd(ai + i2b + kk);
-                    __m512d a3r = _mm512_load_pd(ar + i3b + kk), a3i = _mm512_load_pd(ai + i3b + kk);
-                    __m512d t0r = _mm512_add_pd(a0r, a2r), t0i = _mm512_add_pd(a0i, a2i);
-                    __m512d t1r = _mm512_sub_pd(a0r, a2r), t1i = _mm512_sub_pd(a0i, a2i);
-                    __m512d t2r = _mm512_add_pd(a1r, a3r), t2i = _mm512_add_pd(a1i, a3i);
-                    __m512d t3r = _mm512_sub_pd(a1r, a3r), t3i = _mm512_sub_pd(a1i, a3i);
+                    RT_PR1_RADIX4_IN
                     __m512d b1r = _mm512_sub_pd(t1r, t3i), b1i = _mm512_add_pd(t1i, t3r);
                     __m512d b2r = _mm512_sub_pd(t0r, t2r), b2i = _mm512_sub_pd(t0i, t2i);
                     __m512d b3r = _mm512_add_pd(t1r, t3i), b3i = _mm512_sub_pd(t1i, t3r);
@@ -1917,24 +1900,8 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
     const __m512i idx_lo = _mm512_setr_epi64(0, 1, 8, 9, 2, 3, 10, 11);
     const __m512i idx_hi = _mm512_setr_epi64(4, 5, 12, 13, 6, 7, 14, 15);
     for (int64_t n = 0; n < M; n += 8) {
-        __m512d e0 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 0) * 8), _mm512_set1_pd(win_sc[2 * (n + 0)]));
-        __m512d e1 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 1) * 8), _mm512_set1_pd(win_sc[2 * (n + 1)]));
-        __m512d e2 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 2) * 8), _mm512_set1_pd(win_sc[2 * (n + 2)]));
-        __m512d e3 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 3) * 8), _mm512_set1_pd(win_sc[2 * (n + 3)]));
-        __m512d e4 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 4) * 8), _mm512_set1_pd(win_sc[2 * (n + 4)]));
-        __m512d e5 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 5) * 8), _mm512_set1_pd(win_sc[2 * (n + 5)]));
-        __m512d e6 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 6) * 8), _mm512_set1_pd(win_sc[2 * (n + 6)]));
-        __m512d e7 = _mm512_mul_pd(_mm512_load_pd(ar + (n + 7) * 8), _mm512_set1_pd(win_sc[2 * (n + 7)]));
-        RT_PR1_T8X8_PD(e0, e1, e2, e3, e4, e5, e6, e7);
-        __m512d o0 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 0) * 8), _mm512_set1_pd(win_sc[2 * (n + 0) + 1]));
-        __m512d o1 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 1) * 8), _mm512_set1_pd(win_sc[2 * (n + 1) + 1]));
-        __m512d o2 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 2) * 8), _mm512_set1_pd(win_sc[2 * (n + 2) + 1]));
-        __m512d o3 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 3) * 8), _mm512_set1_pd(win_sc[2 * (n + 3) + 1]));
-        __m512d o4 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 4) * 8), _mm512_set1_pd(win_sc[2 * (n + 4) + 1]));
-        __m512d o5 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 5) * 8), _mm512_set1_pd(win_sc[2 * (n + 5) + 1]));
-        __m512d o6 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 6) * 8), _mm512_set1_pd(win_sc[2 * (n + 6) + 1]));
-        __m512d o7 = _mm512_mul_pd(_mm512_load_pd(ai + (n + 7) * 8), _mm512_set1_pd(win_sc[2 * (n + 7) + 1]));
-        RT_PR1_T8X8_PD(o0, o1, o2, o3, o4, o5, o6, o7);
+        RT_PR1_WINDOW8X8(e, ar, 0)
+        RT_PR1_WINDOW8X8(o, ai, 1)
         __m512d ev[8] = {e0, e1, e2, e3, e4, e5, e6, e7};
         __m512d od[8] = {o0, o1, o2, o3, o4, o5, o6, o7};
         int64_t off = 2 * n;
@@ -1955,6 +1922,10 @@ rt_pr1_istft_batch8_avx512(const double *__restrict__ re, const double *__restri
     }
 }
 #undef RT_PR1_T8X8_PD
+#undef RT_PR1_RADIX4_IN
+#undef RT_PR1_WINDOW8X8
+#undef RT_PR1_WINDOW1
+#undef RT_PR1_LOAD8X8
 
 static RT_PR1_AVX512_FN void rt_pr1_istft_norm_chunk_avx512(double *__restrict__ out, const double *__restrict__ src,
                                                             const double *__restrict__ inv_per, int64_t hop,
@@ -2041,123 +2012,46 @@ static void rt_pr1_istft_pass1_worker(void *arg, int tid, int nt) {
     a->extreme_flags[tid] = ext;
 }
 
-static inline void rt_pr1_istft_build_ps_tabs(const double *w, int64_t n_fft, int64_t hop, int64_t n_frames, int bc,
-                                              double hi_cut, double *pref, double *suff, double *kpref, double *ksuff) {
-    for (int64_t i = 0; i < n_fft; ++i) {
-        double av = fabs(w[i]);
-        double ws = (av > 0.0 && av <= hi_cut) ? (bc == 0 ? w[i] : ldexp(w[i], -bc)) : 0.0;
-        double sq = ws * ws;
-        pref[i] = (i >= hop) ? (pref[i - hop] + sq) : sq;
-        kpref[i] = (i >= hop && ((i / hop) % n_frames) != 0) ? (kpref[i - hop] + sq) : sq;
-    }
-    for (int64_t i = n_fft - 1; i >= 0; --i) {
-        double av = fabs(w[i]);
-        double ws = (av > 0.0 && av <= hi_cut) ? (bc == 0 ? w[i] : ldexp(w[i], -bc)) : 0.0;
-        double sq = ws * ws;
-        suff[i] = (i + hop < n_fft) ? (suff[i + hop] + sq) : sq;
-        ksuff[i] = (i + hop < n_fft && (((i / hop) + 1) % n_frames) != 0) ? (ksuff[i + hop] + sq) : sq;
-    }
-}
-
-static inline double rt_pr1_istft_eval_nola(const Pr1IstftNolaSel *ns, const double *pref, const double *suff,
-                                            const double *kpref, const double *ksuff, bool is_max) {
-    if (ns->mode == 0) return pref[ns->tap_hi];
-    if (ns->mode == 1) return suff[ns->tap_lo];
-    if (ns->mode == 2) return kpref[ns->tap_hi];
-    if (is_max) return ksuff[ns->tap_lo] > kpref[ns->tap_hi] ? ksuff[ns->tap_lo] : kpref[ns->tap_hi];
-    return ksuff[ns->tap_lo] + kpref[ns->tap_hi];
-}
-
-static bool rt_pr1_istft_fill_edge_inv(RtCfoCtx *c, int64_t n_frames, int64_t n_fft, int64_t hop, int64_t raw_len,
-                                       bool center, double wmax, const double *pref, const double *suff,
-                                       const double *kpref, const double *ksuff, int64_t pos0, int64_t cnt,
-                                       double *dst) {
-    const double nola_sqrt = 3.1622776601683795e-6;
-    for (int64_t i = 0; i < cnt; ++i) {
-        int64_t pos = pos0 + i;
-        int64_t fl = pos < n_fft ? 0 : (pos - n_fft + hop) / hop;
-        int64_t fh = pos / hop;
-        if (fh >= n_frames) fh = n_frames - 1;
-        int64_t tap_lo = pos - fh * hop, tap_hi = pos - fl * hop;
-        double e_norm = (tap_lo < hop) ? pref[tap_hi]
-                        : (tap_hi >= n_fft - hop)
-                            ? suff[tap_lo]
-                            : (((tap_lo / hop) % n_frames) == 0 ? kpref[tap_hi] : (ksuff[tap_lo] + kpref[tap_hi]));
-        if (e_norm > 0.0 && sqrt(e_norm) * wmax > nola_sqrt) {
-            double iv = (1.0 / e_norm) / wmax;
-            if (!isfinite(iv)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 window energy overflow");
-            }
-            dst[i] = iv;
-        } else if (!center && (pos == 0 || pos == raw_len - 1) && e_norm == 0.0) {
-            dst[i] = 0.0;
-        } else {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 NOLA violated");
-        }
-    }
-    return true;
+static bool rt_pr1_istft_nola_fail(RtCfoCtx *c, int64_t rc) {
+    rt_qd_scratch_trim(c->st);
+    return rt_cfo_fail(c, "ERR_INVALID_ARG",
+                       rc == -2 ? "CPU_ISTFT_F64 window energy overflow" : "CPU_ISTFT_F64 NOLA violated");
 }
 
 static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
     RtPr1IstftArgs *a = (RtPr1IstftArgs *)arg;
     Pr1Range rg = rt_pr1_range(a->pl.eff_len, tid, nt);
     if (rg.r0 >= rg.r1) return;
-    bool use_avx512 = rt_pr1_has_avx512();
     int obad = 0;
     int64_t pos = a->pl.trim + rg.r0, pos_end = a->pl.trim + rg.r1;
     while (pos < pos_end) {
         Pr1IstftSeg sg = {0};
         (void)pr1_as_istft_pass2_seg((const uint8_t *)&a->tabs, (int64_t)sizeof(a->tabs), a->pl.nt_eff, pos, pos_end,
                                      a->pl.int_lo, a->pl.int_hi, (uint8_t *)&sg, (int64_t)sizeof(sg));
-        int64_t seg = sg.next_chg - pos;
+        int64_t seg = sg.next_chg - pos, r = sg.is_int ? pos % a->hop : 0;
         double *dst = a->out + (pos - a->pl.trim);
-        if (sg.ncov == 1 && sg.is_int) {
-            const double *src = a->ola_bufs[sg.cover0] + (pos - a->tabs.base_t[sg.cover0]);
+        const double *src = dst, *inv = sg.is_int               ? a->inv_per
+                                        : pos < a->pl.int_lo ? a->inv_left + (pos - a->pl.trim)
+                                                             : a->inv_right + (pos - a->pl.int_hi);
+        if (sg.ncov == 1)
+            src = a->ola_bufs[sg.cover0] + (pos - a->tabs.base_t[sg.cover0]);
+        else
+            rt_pr1_must(pr1_as_istft_seam((uint8_t *)dst, seg * 8, (const uint8_t *)a->seam_buf,
+                                          a->pl.n_seam_frames * a->n_fft * 8, (const uint8_t *)a->seam_slot,
+                                          a->pl.n_frames * 4, a->n_fft, a->hop, a->pl.n_frames, pos));
 #if RT_PR1_CAN_AVX512
-            if (use_avx512 && seg >= 8) {
-                rt_pr1_istft_norm_chunk_avx512(dst, src, a->inv_per, a->hop, pos, seg, &obad);
-            } else
-#else
-            (void)use_avx512;
+        if (sg.ncov == 1 && sg.is_int && seg >= 8 && rt_pr1_has_avx512()) {
+            rt_pr1_istft_norm_chunk_avx512(dst, src, inv, a->hop, pos, seg, &obad);
+            pos = sg.next_chg;
+            continue;
+        }
 #endif
-            {
-                int64_t r = pos % a->hop;
-                for (int64_t i = 0; i < seg; ++i) {
-                    double v = src[i] * a->inv_per[r];
-                    if (!isfinite(v)) obad = 1;
-                    dst[i] = v;
-                    if (++r == a->hop) r = 0;
-                }
-            }
-        } else if (sg.ncov == 1) {
-            const double *src = a->ola_bufs[sg.cover0] + (pos - a->tabs.base_t[sg.cover0]);
-            for (int64_t i = 0; i < seg; ++i) {
-                int64_t p = pos + i;
-                double inv = (p < a->pl.int_lo) ? a->inv_left[p - a->pl.trim] : a->inv_right[p - a->pl.int_hi];
-                double v = src[i] * inv;
-                if (!isfinite(v)) obad = 1;
-                dst[i] = v;
-            }
-        } else {
-            for (int64_t i = 0; i < seg; ++i) {
-                int64_t p = pos + i;
-                int64_t fl = p < a->n_fft ? 0 : (p - a->n_fft + a->hop) / a->hop;
-                int64_t fh = p / a->hop;
-                if (fh >= a->pl.n_frames) fh = a->pl.n_frames - 1;
-                double acc = 0.0;
-                for (int64_t ff = fl; ff <= fh; ++ff) {
-                    int32_t sl = a->seam_slot[ff];
-                    acc += a->seam_buf[(size_t)sl * (size_t)a->n_fft + (size_t)(p - ff * a->hop)];
-                }
-                double inv = (p >= a->pl.int_lo && p < a->pl.int_hi)
-                                 ? a->inv_per[p % a->hop]
-                                 : (p < a->pl.int_lo ? a->inv_left[p - a->pl.trim] : a->inv_right[p - a->pl.int_hi]);
-                double v = acc * inv;
-                if (!isfinite(v)) obad = 1;
-                dst[i] = v;
-            }
+        int64_t period = sg.is_int ? a->hop : seg;
+        for (int64_t i = 0; i < seg; ++i) {
+            double v = src[i] * inv[r];
+            if (!isfinite(v)) obad = 1;
+            dst[i] = v;
+            if (++r == period) r = 0;
         }
         pos = sg.next_chg;
     }
@@ -2166,7 +2060,7 @@ static void rt_pr1_istft_pass2_worker(void *arg, int tid, int nt) {
 
 static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const double *im, const double *wsrc,
                                       int64_t win_sz, int64_t n_frames, int64_t n_bins, int64_t n_fft, int64_t hop,
-                                      int64_t raw_len, int64_t trim, int64_t eff_len, bool center, const double *tw) {
+                                      int64_t trim, int64_t eff_len, bool center, const double *tw) {
     const int OLA_NB = 64;
     Pr1IstftExtPlan ep = {0};
     if (pr1_as_istft_ext_plan(n_fft, win_sz, n_bins, eff_len, (uint8_t *)&ep, (int64_t)sizeof(ep)) != PR1_OK)
@@ -2184,37 +2078,13 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
                                           (uint8_t *)wpad, n_fft * 8, (uint8_t *)mpref, 4 * n_fft * 8);
     for (int b = 0; b < 5; ++b) {
         int bc = -960 + 480 * b;
-        double *bt = btabs + (int64_t)b * 4 * n_fft;
-        rt_pr1_istft_build_ps_tabs(wpad, n_fft, hop, n_frames, bc, bc + 280 <= 1023 ? ldexp(1.0, bc + 280) : DBL_MAX,
-                                   bt, bt + n_fft, bt + 2 * n_fft, bt + 3 * n_fft);
+        rt_pr1_must(pr1_as_istft_energy((const uint8_t *)wpad, n_fft * 8, (uint8_t *)(btabs + (int64_t)b * 4 * n_fft),
+                                        4 * n_fft * 8, hop, n_frames, bc,
+                                        bc + 280 <= 1023 ? ldexp(1.0, bc + 280) : DBL_MAX));
     }
-    const double nola_sqrt = 3.1622776601683795e-6;
-    for (int64_t i = 0; i < eff_len; ++i) {
-        int64_t pos = trim + i;
-        Pr1IstftNolaSel ns = {0};
-        (void)pr1_as_istft_nola_sel(n_frames, n_fft, hop, pos, (uint8_t *)&ns, (int64_t)sizeof(ns));
-        double sp = rt_pr1_istft_eval_nola(&ns, mpref, mpref + n_fft, mpref + 2 * n_fft, mpref + 3 * n_fft, true);
-        uint64_t sp_bits = 0;
-        memcpy(&sp_bits, &sp, sizeof(sp_bits));
-        Pr1IstftExtBand eb_info = {0};
-        double e_l = 0.0;
-        if (pr1_as_istft_ext_nola_band((int64_t)sp_bits, (uint8_t *)&eb_info, (int64_t)sizeof(eb_info)) > 0) {
-            const double *bt = btabs + eb_info.band * 4 * n_fft;
-            double eb = rt_pr1_istft_eval_nola(&ns, bt, bt + n_fft, bt + 2 * n_fft, bt + 3 * n_fft, false);
-            e_l = ldexp(eb, (int)(2 * (eb_info.bc - eb_info.ew)));
-        }
-        if (e_l > 0.0 && (eb_info.ew > -18 || sqrt(e_l) * ldexp(1.0, (int)eb_info.ew) > nola_sqrt)) {
-            eloc[i] = e_l;
-            ew_arr[i] = (int32_t)eb_info.ew;
-        } else if (!center && (pos == 0 || pos == raw_len - 1) && e_l == 0.0) {
-            eloc[i] = 0.0;
-            ew_arr[i] = 0;
-        } else {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 NOLA violated");
-        }
-    }
-    double inv_m = 1.0 / (double)M;
+    int64_t rc = pr1_as_istft_ext_energy((const uint8_t *)mpref, 24 * n_fft * 8, (uint8_t *)eloc, eff_len * 8,
+                                         (uint8_t *)ew_arr, eff_len * 4, n_fft, hop, n_frames, trim, center ? 1 : 0);
+    if (rc < 0) return rt_pr1_istft_nola_fail(c, rc);
     int64_t min_nz_bits = rt_pr1_fp_daz_active() ? INT64_C(0x0010000000000000) : INT64_C(1);
     for (int64_t f = 0; f < n_frames; ++f) {
         const double *rf = re + f * n_bins, *imf = im + f * n_bins;
@@ -2226,7 +2096,6 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
             return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 non-finite spectrum");
         }
         if (fsc == 0) continue;
-        int64_t fbase = f * hop;
         uint64_t hi_cap_bits = UINT64_C(0x7FF0000000000000);
         for (int band = 0; band < 7; ++band) {
             Pr1IstftMaskOut mo = {0};
@@ -2245,24 +2114,10 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
                 rt_qd_scratch_trim(c->st);
                 return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 non-finite spectrum");
             }
-            for (int64_t n = 0; n < M; ++n) {
-                double xs[2] = {ar[n] * inv_m, ai[n] * inv_m};
-                for (int u = 0; u < 2; ++u) {
-                    int64_t j = 2 * n + u, pos = fbase + j;
-                    if (pos < trim || pos >= trim + eff_len) continue;
-                    int64_t idx = pos - trim;
-                    if (eloc[idx] == 0.0 || wpad[j] == 0.0 || xs[u] == 0.0) continue;
-                    int we = ilogb(wpad[j]);
-                    double tm = xs[u] * ldexp(wpad[j], -we);
-                    if (tm == 0.0) continue;
-                    int te = ilogb(tm), true_e = ((int)mo.fe + we) - 2 * (int)ew_arr[idx] + te;
-                    if (true_e < -1144) continue;
-                    int bi = (true_e + 1144) / 52;
-                    if (bi < 0) bi = 0;
-                    if (bi >= OLA_NB) bi = OLA_NB - 1;
-                    ola_b[idx * OLA_NB + bi] += ldexp(ldexp(tm, -te), true_e - (-1144 + 52 * bi));
-                }
-            }
+            rt_pr1_must(pr1_as_istft_ext_add((const uint8_t *)ar, M * 8, (const uint8_t *)ai, M * 8,
+                                             (const uint8_t *)wpad, n_fft * 8, (const uint8_t *)eloc, eff_len * 8,
+                                             (const uint8_t *)ew_arr, eff_len * 4, (uint8_t *)ola_b,
+                                             (int64_t)OLA_NB * eff_len * 8, f * hop - trim, mo.fe));
             if (!fs.multi_band || mo.lo_cut_bits <= (uint64_t)min_nz_bits) break;
             hi_cap_bits = mo.lo_cut_bits;
         }
@@ -2272,38 +2127,10 @@ static bool rt_pr1_istft_safe_extreme(RtCfoCtx *c, const double *re, const doubl
         rt_qd_scratch_trim(c->st);
         return false;
     }
-    double *dst = (double *)out->host_ptr;
-    for (int64_t i = 0; i < eff_len; ++i) {
-        if (eloc[i] == 0.0) {
-            dst[i] = 0.0;
-            continue;
-        }
-        const double *ob = ola_b + i * OLA_NB;
-        double acc_m = 0.0;
-        int acc_e = 0;
-        for (int bi = OLA_NB - 1; bi >= 0; --bi) {
-            if (ob[bi] == 0.0) continue;
-            int bc = -1144 + 52 * bi;
-            if (acc_m == 0.0) {
-                int be = ilogb(ob[bi]);
-                acc_m = ldexp(ob[bi], -be);
-                acc_e = bc + be;
-            } else {
-                if (bc - acc_e > -1074) acc_m += ldexp(ob[bi], bc - acc_e);
-                if (acc_m == 0.0) acc_e = 0;
-                else {
-                    int ae = ilogb(acc_m);
-                    acc_m = ldexp(acc_m, -ae);
-                    acc_e += ae;
-                }
-            }
-        }
-        double v = acc_m == 0.0 ? 0.0 : ldexp(acc_m / eloc[i], acc_e);
-        if (!isfinite(v)) {
-            rt_qd_scratch_trim(c->st);
-            return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 output overflow");
-        }
-        dst[i] = v;
+    if (pr1_as_istft_ext_sum((const uint8_t *)ola_b, (int64_t)OLA_NB * eff_len * 8, (const uint8_t *)eloc, eff_len * 8,
+                             (uint8_t *)out->host_ptr, eff_len * 8) != 0) {
+        rt_qd_scratch_trim(c->st);
+        return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 output overflow");
     }
     rt_qd_scratch_trim(c->st);
     return true;
@@ -2339,8 +2166,7 @@ static bool rt_cfo_istft_f64(RtCfoCtx *c) {
     uint8_t *scr = (uint8_t *)rt_qd_scratch(c->st, (size_t)a.pl.total_scratch);
     if (!scr) return rt_cfo_fail(c, "ERR_OOM", "CPU_ISTFT_F64 scratch OOM");
     double *p = (double *)(void *)(((uintptr_t)scr + 63u) & ~(uintptr_t)63u);
-    double *win_norm = p, *win_sc = p + n_fft, *pref = p + 2 * n_fft, *suff = p + 3 * n_fft;
-    double *kpref = p + 4 * n_fft, *ksuff = p + 5 * n_fft, *inv_per = p + 6 * n_fft;
+    double *win_norm = p, *win_sc = p + n_fft, *energy = p + 2 * n_fft, *inv_per = p + 6 * n_fft;
     double *inv_left = inv_per + hop, *inv_right = inv_left + a.pl.left_n;
     p = inv_right + a.pl.right_n;
     const double *wsrc = (const double *)ws->host_ptr;
@@ -2358,38 +2184,28 @@ static bool rt_cfo_istft_f64(RtCfoCtx *c) {
     memcpy(&wmin_pos, &wsc.wmin_pos_bits, sizeof(wmin_pos));
     if (wrc == 1 || (wmin_pos < DBL_MAX && !(wmax / wmin_pos <= 1.0e100))) {
         return rt_pr1_istft_safe_extreme(c, (const double *)res->host_ptr, (const double *)ims->host_ptr, wsrc, win_sz,
-                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.raw_len, a.pl.trim, a.pl.eff_len,
+                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.trim, a.pl.eff_len,
                                          center != 0, c->st->istft_tw_buf);
     }
     memset(win_norm, 0, (size_t)n_fft * sizeof(double));
     double inv_m = 1.0 / (double)a.pl.M;
     for (int64_t i = 0; i < win_sz; ++i) win_norm[a.pl.wpad_l + i] = wsrc[i] / wmax;
     for (int64_t i = 0; i < n_fft; ++i) win_sc[i] = win_norm[i] * inv_m;
-    rt_pr1_istft_build_ps_tabs(win_norm, n_fft, hop, a.pl.n_frames, 0, DBL_MAX, pref, suff, kpref, ksuff);
-    const double nola_sqrt = 3.1622776601683795e-6;
+    int64_t tab_bytes = 4 * n_fft * 8, n_int = a.pl.int_hi - a.pl.int_lo;
+    rt_pr1_must(pr1_as_istft_energy((const uint8_t *)win_norm, n_fft * 8, (uint8_t *)energy, tab_bytes, hop,
+                                    a.pl.n_frames, 0, DBL_MAX));
     for (int64_t r = 0; r < hop; ++r) inv_per[r] = 0.0;
-    if (a.pl.int_hi > a.pl.int_lo) {
-        int64_t ncheck = (a.pl.int_hi - a.pl.int_lo) < hop ? (a.pl.int_hi - a.pl.int_lo) : hop;
-        for (int64_t k = 0; k < ncheck; ++k) {
-            int64_t r = (a.pl.int_lo + k) % hop;
-            double e_norm = (r < n_fft) ? suff[r] : 0.0;
-            if (!(e_norm > 0.0 && sqrt(e_norm) * wmax > nola_sqrt)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 NOLA violated");
-            }
-            double iv = (1.0 / e_norm) / wmax;
-            if (!isfinite(iv)) {
-                rt_qd_scratch_trim(c->st);
-                return rt_cfo_fail(c, "ERR_INVALID_ARG", "CPU_ISTFT_F64 window energy overflow");
-            }
-            inv_per[r] = iv;
-        }
-    }
-    if (!rt_pr1_istft_fill_edge_inv(c, a.pl.n_frames, n_fft, hop, a.pl.raw_len, center != 0, wmax, pref, suff, kpref,
-                                    ksuff, a.pl.trim, a.pl.left_n, inv_left) ||
-        !rt_pr1_istft_fill_edge_inv(c, a.pl.n_frames, n_fft, hop, a.pl.raw_len, center != 0, wmax, pref, suff, kpref,
-                                    ksuff, a.pl.int_hi, a.pl.right_n, inv_right))
-        return false;
+    rc = 0;
+    if (n_int > 0)
+        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_per, hop * 8, n_fft, hop,
+                              a.pl.n_frames, a.pl.int_lo, n_int < hop ? n_int : hop, center, 1, wmax);
+    if (rc == 0)
+        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_left, a.pl.left_n * 8, n_fft, hop,
+                              a.pl.n_frames, a.pl.trim, a.pl.left_n, center, 0, wmax);
+    if (rc == 0)
+        rc = pr1_as_istft_inv((const uint8_t *)energy, tab_bytes, (uint8_t *)inv_right, a.pl.right_n * 8, n_fft, hop,
+                              a.pl.n_frames, a.pl.int_hi, a.pl.right_n, center, 0, wmax);
+    if (rc < 0) return rt_pr1_istft_nola_fail(c, rc);
     a.re = (const double *)res->host_ptr;
     a.im = (const double *)ims->host_ptr;
     a.win_scaled = win_sc;
@@ -2427,7 +2243,7 @@ static bool rt_cfo_istft_f64(RtCfoCtx *c) {
     }
     if (__builtin_expect(any_extreme, 0)) {
         return rt_pr1_istft_safe_extreme(c, (const double *)res->host_ptr, (const double *)ims->host_ptr, wsrc, win_sz,
-                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.raw_len, a.pl.trim, a.pl.eff_len,
+                                         a.pl.n_frames, a.pl.n_bins, n_fft, hop, a.pl.trim, a.pl.eff_len,
                                          center != 0, c->st->istft_tw_buf);
     }
     RtSlot *out = rt_cfo_alloc_out(c, DT_F64, a.pl.eff_len);

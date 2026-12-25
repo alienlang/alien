@@ -1267,7 +1267,7 @@
   (let ((p "ext/ml/kernels/rt_w3_common_leaves.aln"))
     (if (w7c-selected-p sel)
       (list (list "ext/ml/kernels/rt_cpu_pr1_leaves.aln" "auto" "rt_cpu_pr1_leaves.o" p "fp-simd")
-            (list "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "auto" "rt_cpu_pr1_istft_leaves.o" p))
+            (list "ext/ml/kernels/rt_cpu_pr1_istft_leaves.aln" "auto" "rt_cpu_pr1_istft_leaves.o" p "fp-simd"))
       nil)))
 
 ;; Returns true iff batch selector sel includes Wave 9B (CUDA KV quant + xfer) freestanding Typed Alien-S leaves.
