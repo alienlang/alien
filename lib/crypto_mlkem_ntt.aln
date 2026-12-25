@@ -700,9 +700,9 @@
   (def poly-byte-encode ((p i64-vec) (d i64)) -> str
     (byte-encode p 0 256 d))
 
-  ;; ByteDecode_d of one polynomial from the first 32 d bytes of s (raw 12-bit values for d = 12).
+  ;; ByteDecode_d of one polynomial from the first 32 d bytes of s (raw 12-bit values for d = 12; zero on invalid d).
   (def poly-byte-decode ((s str) (d i64)) -> !i64-vec
-    (if (fx< (len s) (fx* 32 d))
+    (if (or (fx< d 1) (fx> d 12) (fx< (len s) (fx* 32 d)))
       (i64-vec-make 256 0)
       (byte-decode s 0 256 d (i64-vec-make 256 0) 0)))
 

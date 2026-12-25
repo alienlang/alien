@@ -3848,7 +3848,7 @@
       (ra run-peak-live-modes "crypto_blake3 4 MiB O(1) live state PEAK_LIVE <= 64 KiB" "tests/crypto/crypto_blake3_test.aln" strict "ALL_TESTS_PASSED"
         65536 (o2gc))
       (rat run-crypto-stream-modes) (rat run-crypto-p256-hw-dispatch)
-      (rat run-linked-crypto "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203 adversarial vectors")
+      (rat run-linked-crypto "wycheproof_acvp_test" "PASS Wycheproof-style / FIPS 203/204/205 adversarial vectors")
       (rat run-linked-crypto "sha256_hw_parity_test"
         "PASS SHA-256: 518 one-shot/streaming lengths, 3 known answers, 2 HMAC checks, 11 midstate checks, 3 closure checks")
       (rat run-linked-crypto "sha512_hw_parity_test" "PASS SHA-512/SHA-384: 4101 lengths (0..4096 + 4 large), 7 FIPS 180-4 known answers")

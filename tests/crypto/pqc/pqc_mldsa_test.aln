@@ -59,16 +59,28 @@
     ((res/Ok _) nil)
     ((res/Err _) t)))
 
+;; Check that a hint decoder call fails with exact diagnostic want.
+(def- vec-err-msg ((r (res/Result i64-vec str)) (want str)) -> bool
+  (match r
+    ((res/Ok _) nil)
+    ((res/Err msg) (equal msg want))))
+
 ;; Round-trip each key/signature format before testing wrong framing, truncation, and corruption.
 (def- roundtrip ((id i64) (plen i64) (slen i64) (siglen i64) (ctx str)) -> bool
   (let* ((xi (repeat-byte 32 id))
          (msg (if (fx= id 44) "" (cat "Alien ML-DSA" (bytes-byte 0))))
          (kp (keys (m/mldsa-keygen id xi)))
          (pk (m/keypair-pk kp))
+         (vk (match (m/mldsa-expand-pk id pk) ((res/Ok v) v) ((res/Err e) (error e))))
          (s (sig (m/mldsa-sign-deterministic id xi msg ctx)))
+         (ctx256 (repeat-byte 256 id))
+         (s-wrap (sig (m/mldsa-sign-deterministic id xi (cat ctx256 msg) "")))
          (tampered (cat (bytes-byte (fxxor 1 (byte s 0))) (sub s 1 (len s)))))
     (and (fx= (len pk) plen) (fx= (len (m/keypair-sk kp)) slen) (fx= (len s) siglen)
          (m/mldsa-verify id pk msg ctx s)
+         (m/mldsa-verify id pk (cat ctx256 msg) "" s-wrap)
+         (not (m/mldsa-verify id pk msg ctx256 s-wrap))
+         (not (m/mldsa-verify-expanded vk msg ctx256 s-wrap))
          (not (m/mldsa-verify id pk msg (cat ctx "x") s))
          (not (m/mldsa-verify id pk msg ctx tampered))
          (not (m/mldsa-verify id pk msg ctx (sub s 1 (len s)))))))
@@ -215,7 +227,11 @@
          (vec-error (n/hint-unpack (hx "020102") 1 2))
          (vec-error (n/hint-unpack (hx "000100") 1 2))
          (vec-error (n/hint-unpack (hx "000003") 1 2))
-         (vec-error (n/hint-unpack (hx "00000100") 2 2)))))
+         (vec-error (n/hint-unpack (hx "00000100") 2 2))
+         (vec-err-msg (n/hint-unpack "" 0 0) "mldsa: invalid hint length")
+         (vec-err-msg (n/hint-unpack "a" -1 2) "mldsa: invalid hint length")
+         (vec-err-msg (n/hint-unpack "abc" 4 -1) "mldsa: invalid hint length")
+         (vec-err-msg (n/hint-unpack (repeat-byte 257 0) 1 256) "mldsa: invalid hint length"))))
 
 ;; Run functional regressions at each optimization/target configuration without capabilities.
 (def main () -> str
