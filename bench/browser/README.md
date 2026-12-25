@@ -47,42 +47,48 @@ The [Linux snapshot](https://github.com/alienlang/alien/commit/b8f52659a8d6ab847
 
 ## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
-The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and Node round to the nearest integer. Fresh-buffer paint (`245 us`) includes allocation, tile hashing, and amortized GC. It runs last, after four untimed warmups, to keep its allocations out of the other timing windows. The cold frame includes decode, audit, layout, display-list construction, validation, and painting. It is timed separately, not summed from stage medians.
+This section uses a later matched run than the scorecard above. The `.amlb` and HTML inputs describe the same page: 200 cards in 5 columns, rounded 1px borders, wrapped paragraphs and an initial click count. Before timing, the runner requires equal display lists (1,203 full and 168 visible commands) and equal `1280x720` RGBA bytes.
+
+- **Same work on both paths:** parse or decode, production security audit, layout, visible display list, compositor validation and paint. Both run the same full audit walk after decoding, as the production loaders do. The HTML path also resolves CSS. `.amlb` also initializes and evaluates its click binding, while the HTML count is static text.
+- **Fixture adapter:** legacy lowering keeps the CSS column count but does not mark the node as a grid. The timed HTML path maps that one node to a grid, drops the empty `root` and `html` wrappers and uses `body` as the page.
+- **Pairing:** each stage alternates `.amlb`, HTML, HTML, `.amlb` for 10 warmup and 10 measured blocks. Results are medians of 60 pinned runs on a shared host, with every run kept. The `.aml` text parse, fresh-buffer, live-patch and reactive rows are not paired.
+- **Cold frame:** a fresh document from memory in a warmed process, not process startup or a network fetch. It is timed separately, not summed from stage medians.
+- **Not a full session load:** both paths build only the visible display list. A `BrowserSession` load also parses the URL, builds and validates the full display list, hashes tiles and updates history. Neither path includes that work, so these timings are not session-load latency.
+
+The runner rounds Alien timings half up; C11 and Rust truncate, while Bun and Node round to the nearest integer. Fresh-buffer paint (`266 us`) includes allocation, tile hashing, and amortized GC. It runs last, after four untimed warmups, to keep its allocations out of the other timing windows. The parity check runs first, so its two RGBA buffers enlarge the GC nursery for every stage.
 
 - **Wire Size (Raw / Gzip):**
   - **`.amlb` v2 / `AMLP1`:** **5,748 B** (`1,246 B` gz; v1 `35,272 B` / `2,877 B` gz)
   - **`.aml` (Text):** 18,478 B (`910 B` gz)
-  - **Legacy HTML5+CSS4:** 20,041 B (`905 B` gz)
-  - **Advantage:** **3.49x** smaller raw wire (`30 B` `AMLP1` live patch)
+  - **Legacy HTML5+CSS4:** 20,097 B (`929 B` gz)
+  - **Advantage:** **3.50x** smaller raw wire (`30 B` `AMLP1` live patch)
 - **Parse + Security Audit:**
   - **`.amlb` v2 / `AMLP1`:** **22 us**
-  - **`.aml` (Text):** 161 us
-  - **Legacy HTML5+CSS4:** 50 us (chunked SIMD bounded scan + zero-alloc tag checks)
-  - **Result:** `.amlb` v2 parses and audits **2.27x** faster than legacy HTML parsing and lowering and **7.32x** faster than `.aml` text parsing and audit.
+  - **`.aml` (Text):** 76 us
+  - **Legacy HTML5+CSS4:** 48 us (parse, CSS lowering, grid adapter and audit)
+  - **Result:** `.amlb` v2 is **2.18x** faster than the legacy path and **3.45x** faster than `.aml` text.
 - **2D Grid Layout:**
-  - **`.amlb` v2 / `AMLP1`:** **39 us**
-  - **`.aml` (Text):** 39 us
-  - **Legacy HTML5+CSS4:** 19 us
-  - **Active WIP (optimization in progress):** AML layout takes **2.05x** as long as legacy layout.
+  - **`.amlb` v2 / `AMLP1`:** 23 us
+  - **Legacy HTML5+CSS4:** 23 us
+  - **Result:** parity. Both paths run the same layout engine over the same grid.
 - **720p Full-Fidelity Paint:**
-  - **`.amlb` v2 / `AMLP1`:** **108 us** (`9,259 FPS`; fresh+tiles `245 us`)
-  - **`.aml` (Text):** 108 us
-  - **Legacy HTML5+CSS4:** 90 us
-  - **Active WIP (optimization in progress):** AML swapchain paint takes **1.20x** as long as legacy paint.
+  - **`.amlb` v2 / `AMLP1`:** 91 us (fresh+tiles `266 us`)
+  - **Legacy HTML5+CSS4:** 92 us
+  - **Result:** parity. Both paths paint the same commands and pixels.
 - **Cold 720p First Frame (E2E):**
-  - **`.amlb` v2 / `AMLP1`:** **212 us**
-  - **Legacy HTML5+CSS4:** 180 us
-  - **Active WIP (optimization in progress):** Despite faster parsing, `.amlb` takes **1.18x** as long as legacy HTML to reach the first frame.
+  - **`.amlb` v2 / `AMLP1`:** **156 us**
+  - **Legacy HTML5+CSS4:** 181 us
+  - **Result:** `.amlb` reaches the first frame **1.16x** faster and won all 60 paired runs. Most of the gain comes from parsing.
 - **Live `AMLP1` Diff (`30 B` CRC-32):**
-  - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **8 us** E2E
+  - **`.amlb` v2 / `AMLP1`:** **1 us** layout / **7 us** E2E
   - **`.aml` (Text):** -
   - **Legacy HTML5+CSS4:** -
-  - **Advantage:** **125,000** live incremental updates/sec
+  - **Advantage:** **142,857** live incremental updates/sec (estimate: adds a heading-patch relayout to a separately timed one-tile repaint after a click)
 - **Reactive Handler (`AMLV1` / `JBC`):**
-  - **`.amlb` v2 / `AMLP1`:** **54 ns** (`AMLV1`)
+  - **`.amlb` v2 / `AMLP1`:** **60 ns** (`AMLV1`)
   - **`.aml` (Text):** -
-  - **Legacy HTML5+CSS4:** **86 ns** (`JBC`, compile+run `4 us`) / `76 us` (`AST`)
-  - **Result:** JBC is **884x** faster than the AST interpreter on this loop.
+  - **Legacy HTML5+CSS4:** **94 ns** (`JBC`, compile+run `4 us`) / `92 us` (`AST`)
+  - **Result:** JBC is **979x** faster than the AST interpreter on this loop.
 
 ## 3. Live Loopback QUIC HTTP/3, Wasm32 Profiles & Native Mobile AOT
 
@@ -117,7 +123,7 @@ The HTTP/3, Apple, Android, and native mobile AOT results below are historical s
 - **Formal proofs:** **850 public / 871 total Lean 4.36.0 `0 sorry` theorems** (`81` extracted from `lib/browser/verify_sec.aln` + `9` extracted from `lib/browser/verify_sec_v18.aln` + `760` public / `781` total audited in `lib/browser/verify_sec_theorems.lean`).
 - **Testing:** **1,729/1,729** adversarial security assertions (`1,375` core + `354` V18, verified under both `-O2` and `-O1 --check-contracts`; historical physical Android 17 `arm64-v8a` snapshot verified at `328/328` V18 assertions), **180** offline corpus pages (authored fixtures alongside real-world complex layouts), **285/285** Gate 25 spec conformance & layout-ratchet checks (`69` official WPT CSS reftests across `14` CSS suites, `24` `html5lib-tests` vectors, Acid2 parse/layout/paint smoke check, and `191` layout-tree box-dump snapshots & invariants), **25,000,000** (25.0M) hostile + differential fuzz trials (covering CSS V18 LUT-DDA gradients/1-pass hollow multi-shadows/circular `border-radius`/clip-stack/animations, live Unicode 15.1 BiDi/RTL, ES6 & fuel-bounded Event Loop JS-DOM, origin-isolated Storage, direct `acr_tls` `wss://`/SSE wire & chunked parsers, exact-host WebAuthn `create()`/`get()` & Ed25519 COSE `UV=1` fixture, AlienOS Desktop V2 adapter, 256x256 tile cache & integral-row scroll shift, atomic `PresentedFrame`, and verified contracts `#1..#90`), **25/25** unified verification gates including Gate 24 zero-drift extraction & `9/9` V18 caller pinning and Gate 25 WPT/html5lib/Acid2 conformance (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
-Run each engine once for warmup, then interleave 12 measured rounds on the same quiet CPU. Rotate the starting engine every two rounds and reverse the order in the second round of each pair. Take each metric's median and round half up to its reported precision. The runner prints the Alien arm only; use the baselines below for the other four arms. The Wasm builds follow [the browser build instructions](../../examples/alien_browser/README.md) and the profiles in [the browser test suite](../../tests/browser/run_browser_tests.aln), including `--gc-size 4194304` for Full and lazy JS.
+For the scorecard, run each engine once for warmup, then interleave 12 measured rounds on the same quiet CPU. Rotate the starting engine every two rounds and reverse the order in the second round of each pair. Take each metric's median and round half up to its reported precision. The runner prints the Alien arm only; use the baselines below for the other four arms. The Wasm builds follow [the browser build instructions](../../examples/alien_browser/README.md) and the profiles in [the browser test suite](../../tests/browser/run_browser_tests.aln), including `--gc-size 4194304` for Full and lazy JS.
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench
