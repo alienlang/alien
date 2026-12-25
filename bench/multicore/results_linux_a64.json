@@ -1,0 +1,781 @@
+{
+  "arch": "aarch64",
+  "target": "aarch64-linux",
+  "qemu": false,
+  "cpu": "CPU implementer 0x41 part 0xd4f",
+  "logical_cpus": 72,
+  "commit_sha": "3a7884130045e4902397e40a3e10c31054644071",
+  "input_parquet_sha256": "1bd7dd10a3715176ab9f07ec70d849b65623f3e264ffe7fc28e54d579ba82395",
+  "rounds": 7,
+  "batches_per_round": 7,
+  "skips": [],
+  "workloads": [
+    {
+      "workload": "par_pmap_compute",
+      "status": "target_met",
+      "checksum": 26353361,
+      "speedup_4": 3.7476,
+      "speedup_8": 6.7402,
+      "target_floor_4": 3.0,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 3.0,
+      "ratchet_floor_8": 5.0,
+      "T1": {
+        "median_ms": 550.979548,
+        "min_ms": 547.891528,
+        "med_min": 1.005636,
+        "batch_median_ms": 78.444619,
+        "alloc_bytes": 4744,
+        "samples_ns": [
+          583360373,
+          547891528,
+          549107088,
+          552016515,
+          548284395,
+          550979548,
+          551907618
+        ]
+      },
+      "T4": {
+        "median_ms": 147.022293,
+        "min_ms": 137.49023,
+        "med_min": 1.069329,
+        "batch_median_ms": 20.11463,
+        "alloc_bytes": 3016,
+        "samples_ns": [
+          141726450,
+          140119911,
+          149269155,
+          137490230,
+          147022293,
+          152153399,
+          155393677
+        ]
+      },
+      "T8": {
+        "median_ms": 81.745634,
+        "min_ms": 74.617937,
+        "med_min": 1.095523,
+        "batch_median_ms": 12.450131,
+        "alloc_bytes": 3000,
+        "samples_ns": [
+          81745634,
+          75747066,
+          107266412,
+          107436525,
+          74617937,
+          78606156,
+          88941233
+        ]
+      }
+    },
+    {
+      "workload": "par_pmap_vec_compute",
+      "status": "target_met",
+      "checksum": 26353361,
+      "speedup_4": 3.6539,
+      "speedup_8": 5.1397,
+      "target_floor_4": 3.0,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 3.0,
+      "ratchet_floor_8": 5.0,
+      "T1": {
+        "median_ms": 551.223997,
+        "min_ms": 548.014089,
+        "med_min": 1.005857,
+        "batch_median_ms": 78.494123,
+        "alloc_bytes": 2312,
+        "samples_ns": [
+          551286878,
+          550265496,
+          551223997,
+          553128779,
+          552051620,
+          550947548,
+          548014089
+        ]
+      },
+      "T4": {
+        "median_ms": 150.857743,
+        "min_ms": 138.884797,
+        "med_min": 1.086208,
+        "batch_median_ms": 21.474127,
+        "alloc_bytes": 2120,
+        "samples_ns": [
+          213765138,
+          208197005,
+          138884797,
+          142581111,
+          198225899,
+          150857743,
+          145387114
+        ]
+      },
+      "T8": {
+        "median_ms": 107.247756,
+        "min_ms": 75.328567,
+        "med_min": 1.423733,
+        "batch_median_ms": 15.337126,
+        "alloc_bytes": 2120,
+        "samples_ns": [
+          120971143,
+          107247756,
+          107781455,
+          78257323,
+          122370384,
+          75328567,
+          102012233
+        ]
+      }
+    },
+    {
+      "workload": "par_pmap_vec_large_ret",
+      "status": "below_ratchet",
+      "checksum": 70608749073,
+      "speedup_4": 1.5649,
+      "speedup_8": 1.703,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 1.2,
+      "ratchet_floor_8": 2.13,
+      "T1": {
+        "median_ms": 277.86272,
+        "min_ms": 276.711252,
+        "med_min": 1.004161,
+        "batch_median_ms": 39.574924,
+        "alloc_bytes": 943772080,
+        "samples_ns": [
+          277257213,
+          277221024,
+          277862720,
+          276711252,
+          279294436,
+          279163595,
+          278014825
+        ]
+      },
+      "T4": {
+        "median_ms": 177.562482,
+        "min_ms": 169.120341,
+        "med_min": 1.049918,
+        "batch_median_ms": 25.093415,
+        "alloc_bytes": 943766680,
+        "samples_ns": [
+          169796032,
+          181283547,
+          171752667,
+          169120341,
+          179681361,
+          187292418,
+          177562482
+        ]
+      },
+      "T8": {
+        "median_ms": 163.163744,
+        "min_ms": 150.867047,
+        "med_min": 1.081507,
+        "batch_median_ms": 22.72649,
+        "alloc_bytes": 943766680,
+        "samples_ns": [
+          187671632,
+          165518819,
+          150867047,
+          151488375,
+          172882495,
+          163163744,
+          161224758
+        ]
+      }
+    },
+    {
+      "workload": "par_let_flat_8",
+      "status": "target_met",
+      "checksum": 26353361,
+      "speedup_4": 3.7485,
+      "speedup_8": 5.1371,
+      "target_floor_4": 3.0,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 3.0,
+      "ratchet_floor_8": 5.0,
+      "T1": {
+        "median_ms": 552.054532,
+        "min_ms": 549.409266,
+        "med_min": 1.004815,
+        "batch_median_ms": 78.548716,
+        "alloc_bytes": 2760,
+        "samples_ns": [
+          552054532,
+          551775618,
+          550081111,
+          552946186,
+          553228971,
+          553049834,
+          549409266
+        ]
+      },
+      "T4": {
+        "median_ms": 147.272535,
+        "min_ms": 141.781522,
+        "med_min": 1.038729,
+        "batch_median_ms": 19.852164,
+        "alloc_bytes": 2760,
+        "samples_ns": [
+          170127503,
+          150590284,
+          143785599,
+          141781522,
+          142405718,
+          150431403,
+          147272535
+        ]
+      },
+      "T8": {
+        "median_ms": 107.464621,
+        "min_ms": 79.99855,
+        "med_min": 1.343332,
+        "batch_median_ms": 15.370503,
+        "alloc_bytes": 2760,
+        "samples_ns": [
+          104282584,
+          125533702,
+          109098200,
+          107464621,
+          79998550,
+          117323599,
+          102090761
+        ]
+      }
+    },
+    {
+      "workload": "par_let_nested_4x2",
+      "status": "ratchet_met",
+      "checksum": 26353361,
+      "speedup_4": 3.8953,
+      "speedup_8": 3.9966,
+      "target_floor_4": 3.0,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 3.0,
+      "ratchet_floor_8": 3.46,
+      "T1": {
+        "median_ms": 549.851925,
+        "min_ms": 545.65468,
+        "med_min": 1.007692,
+        "batch_median_ms": 78.54862,
+        "alloc_bytes": 7368,
+        "samples_ns": [
+          550453433,
+          551409312,
+          545654680,
+          549582707,
+          549851925,
+          549771444,
+          550144535
+        ]
+      },
+      "T4": {
+        "median_ms": 141.158542,
+        "min_ms": 138.254617,
+        "med_min": 1.021004,
+        "batch_median_ms": 19.805092,
+        "alloc_bytes": 2248,
+        "samples_ns": [
+          141158542,
+          140473897,
+          140552970,
+          163041888,
+          147073206,
+          152698523,
+          138254617
+        ]
+      },
+      "T8": {
+        "median_ms": 137.579029,
+        "min_ms": 136.398382,
+        "med_min": 1.008656,
+        "batch_median_ms": 19.576963,
+        "alloc_bytes": 2248,
+        "samples_ns": [
+          139697541,
+          137729559,
+          137579029,
+          138738717,
+          136398382,
+          137352501,
+          136924817
+        ]
+      }
+    },
+    {
+      "workload": "par_pfold",
+      "status": "target_met",
+      "checksum": 26400031,
+      "speedup_4": 3.9379,
+      "speedup_8": 7.6902,
+      "target_floor_4": 3.0,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 3.0,
+      "ratchet_floor_8": 5.0,
+      "T1": {
+        "median_ms": 583.064882,
+        "min_ms": 581.976652,
+        "med_min": 1.00187,
+        "batch_median_ms": 83.246827,
+        "alloc_bytes": 2099080,
+        "samples_ns": [
+          582168939,
+          581976652,
+          583064882,
+          583605015,
+          582145355,
+          584582395,
+          585757539
+        ]
+      },
+      "T4": {
+        "median_ms": 148.066172,
+        "min_ms": 140.823884,
+        "med_min": 1.051428,
+        "batch_median_ms": 20.510217,
+        "alloc_bytes": 2361160,
+        "samples_ns": [
+          140823884,
+          188577386,
+          148066172,
+          143467518,
+          154636519,
+          153765890,
+          146345649
+        ]
+      },
+      "T8": {
+        "median_ms": 75.81929,
+        "min_ms": 72.055265,
+        "med_min": 1.052238,
+        "batch_median_ms": 10.875337,
+        "alloc_bytes": 2361160,
+        "samples_ns": [
+          73304329,
+          96100257,
+          72055265,
+          80247767,
+          83814223,
+          72390339,
+          75819290
+        ]
+      }
+    },
+    {
+      "workload": "dw_q1",
+      "status": "target_met",
+      "checksum": 332928460149,
+      "speedup_4": 2.4751,
+      "speedup_8": 3.8345,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 2.2,
+      "ratchet_floor_8": 3.08,
+      "T1": {
+        "median_ms": 252.159218,
+        "min_ms": 248.727867,
+        "med_min": 1.013796,
+        "batch_median_ms": 35.634766,
+        "alloc_bytes": 101760240,
+        "samples_ns": [
+          249891298,
+          248762171,
+          253272346,
+          248727867,
+          252159218,
+          252525525,
+          252778198
+        ]
+      },
+      "T4": {
+        "median_ms": 101.880136,
+        "min_ms": 97.308137,
+        "med_min": 1.046985,
+        "batch_median_ms": 14.085341,
+        "alloc_bytes": 158663592,
+        "samples_ns": [
+          99995899,
+          103149296,
+          101880136,
+          97308137,
+          97832236,
+          113888280,
+          134474529
+        ]
+      },
+      "T8": {
+        "median_ms": 65.759894,
+        "min_ms": 62.725314,
+        "med_min": 1.048379,
+        "batch_median_ms": 9.098845,
+        "alloc_bytes": 158825112,
+        "samples_ns": [
+          64875697,
+          65759894,
+          85182393,
+          109257848,
+          64449645,
+          66108057,
+          62725314
+        ]
+      }
+    },
+    {
+      "workload": "dw_q2",
+      "status": "target_met",
+      "checksum": 520103739352,
+      "speedup_4": 2.911,
+      "speedup_8": 5.0268,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 2.2,
+      "ratchet_floor_8": 3.5,
+      "T1": {
+        "median_ms": 387.203671,
+        "min_ms": 385.192713,
+        "med_min": 1.005221,
+        "batch_median_ms": 55.048399,
+        "alloc_bytes": 120587600,
+        "samples_ns": [
+          385885006,
+          385192713,
+          388427455,
+          387170071,
+          392796540,
+          387203671,
+          395547021
+        ]
+      },
+      "T4": {
+        "median_ms": 133.014967,
+        "min_ms": 109.19052,
+        "med_min": 1.218192,
+        "batch_median_ms": 16.453294,
+        "alloc_bytes": 122113536,
+        "samples_ns": [
+          121336489,
+          109190520,
+          137011410,
+          158135838,
+          132421203,
+          186448987,
+          133014967
+        ]
+      },
+      "T8": {
+        "median_ms": 77.027714,
+        "min_ms": 64.55195,
+        "med_min": 1.193267,
+        "batch_median_ms": 10.54967,
+        "alloc_bytes": 123612432,
+        "samples_ns": [
+          64551950,
+          80575642,
+          104135863,
+          68619145,
+          77027714,
+          88123340,
+          70329654
+        ]
+      }
+    },
+    {
+      "workload": "dw_q3",
+      "status": "below_ratchet",
+      "checksum": 387822268066,
+      "speedup_4": 2.018,
+      "speedup_8": 2.0266,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 1.53,
+      "ratchet_floor_8": 2.47,
+      "T1": {
+        "median_ms": 349.441433,
+        "min_ms": 346.158693,
+        "med_min": 1.009483,
+        "batch_median_ms": 49.791405,
+        "alloc_bytes": 148227776,
+        "samples_ns": [
+          352412302,
+          352129451,
+          347660206,
+          349441433,
+          346158693,
+          347141931,
+          351260199
+        ]
+      },
+      "T4": {
+        "median_ms": 173.158498,
+        "min_ms": 163.120096,
+        "med_min": 1.06154,
+        "batch_median_ms": 24.885318,
+        "alloc_bytes": 458551776,
+        "samples_ns": [
+          171653017,
+          175548563,
+          195986395,
+          163120096,
+          164860459,
+          180636053,
+          173158498
+        ]
+      },
+      "T8": {
+        "median_ms": 172.428607,
+        "min_ms": 167.673374,
+        "med_min": 1.02836,
+        "batch_median_ms": 24.278946,
+        "alloc_bytes": 820250976,
+        "samples_ns": [
+          170188239,
+          168683462,
+          204006641,
+          167673374,
+          176879356,
+          172428607,
+          183907243
+        ]
+      }
+    },
+    {
+      "workload": "dw_q4",
+      "status": "below_ratchet",
+      "checksum": 217285250847,
+      "speedup_4": 2.1403,
+      "speedup_8": 2.6266,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 2.17,
+      "ratchet_floor_8": 2.81,
+      "T1": {
+        "median_ms": 398.005022,
+        "min_ms": 392.510073,
+        "med_min": 1.014,
+        "batch_median_ms": 56.608121,
+        "alloc_bytes": 109889544,
+        "samples_ns": [
+          398237504,
+          398673602,
+          397117397,
+          398282656,
+          392510073,
+          396709397,
+          398005022
+        ]
+      },
+      "T4": {
+        "median_ms": 185.954104,
+        "min_ms": 174.844814,
+        "med_min": 1.063538,
+        "batch_median_ms": 25.801292,
+        "alloc_bytes": 110407528,
+        "samples_ns": [
+          175536243,
+          204652693,
+          185954104,
+          176332888,
+          187607428,
+          205809340,
+          174844814
+        ]
+      },
+      "T8": {
+        "median_ms": 151.529394,
+        "min_ms": 128.617722,
+        "med_min": 1.178138,
+        "batch_median_ms": 20.142886,
+        "alloc_bytes": 110882696,
+        "samples_ns": [
+          128617722,
+          151529394,
+          173610566,
+          140916140,
+          165318255,
+          155321292,
+          134456033
+        ]
+      }
+    },
+    {
+      "workload": "parquet_par_read",
+      "status": "target_met",
+      "checksum": 310335412520,
+      "speedup_4": 2.6991,
+      "speedup_8": 4.2309,
+      "target_floor_4": 2.2,
+      "target_floor_8": 3.5,
+      "ratchet_floor_4": 2.2,
+      "ratchet_floor_8": 3.3,
+      "T1": {
+        "median_ms": 269.947684,
+        "min_ms": 268.805409,
+        "med_min": 1.004249,
+        "batch_median_ms": 38.427168,
+        "alloc_bytes": 482997448,
+        "samples_ns": [
+          269093731,
+          270935153,
+          269947684,
+          268805409,
+          271536885,
+          270164453,
+          269088161
+        ]
+      },
+      "T4": {
+        "median_ms": 100.014039,
+        "min_ms": 93.961135,
+        "med_min": 1.064419,
+        "batch_median_ms": 14.09619,
+        "alloc_bytes": 242802480,
+        "samples_ns": [
+          98916086,
+          109320123,
+          106411366,
+          100014039,
+          109584852,
+          93961135,
+          95304959
+        ]
+      },
+      "T8": {
+        "median_ms": 63.804584,
+        "min_ms": 56.908698,
+        "med_min": 1.121175,
+        "batch_median_ms": 8.961883,
+        "alloc_bytes": 242802464,
+        "samples_ns": [
+          59896692,
+          68920236,
+          72535236,
+          60923277,
+          112615795,
+          63804584,
+          56908698
+        ]
+      }
+    },
+    {
+      "workload": "db_multi_shard",
+      "status": "target_met",
+      "checksum": 223126058413,
+      "speedup_4": 3.877,
+      "speedup_8": 7.0799,
+      "target_floor_4": 2.5,
+      "target_floor_8": 4.0,
+      "ratchet_floor_4": 2.5,
+      "ratchet_floor_8": 4.0,
+      "T1": {
+        "median_ms": 451.868806,
+        "min_ms": 450.345211,
+        "med_min": 1.003383,
+        "batch_median_ms": 64.434029,
+        "alloc_bytes": 25938504,
+        "samples_ns": [
+          450345211,
+          453676369,
+          451868806,
+          451965126,
+          453964307,
+          451500835,
+          451349026
+        ]
+      },
+      "T4": {
+        "median_ms": 116.55041,
+        "min_ms": 115.620548,
+        "med_min": 1.008042,
+        "batch_median_ms": 16.53867,
+        "alloc_bytes": 25357104,
+        "samples_ns": [
+          115620548,
+          116385768,
+          138308090,
+          115748036,
+          116618505,
+          116896940,
+          116550410
+        ]
+      },
+      "T8": {
+        "median_ms": 63.824042,
+        "min_ms": 59.895856,
+        "med_min": 1.065584,
+        "batch_median_ms": 8.835227,
+        "alloc_bytes": 25357064,
+        "samples_ns": [
+          63824042,
+          59895856,
+          68280264,
+          61015254,
+          60485747,
+          73830029,
+          72323842
+        ]
+      }
+    },
+    {
+      "workload": "acr_worker_throughput",
+      "status": "target_met",
+      "checksum": 599057329462,
+      "speedup_4": 3.9488,
+      "speedup_8": 7.672,
+      "target_floor_4": 2.8,
+      "target_floor_8": 5.0,
+      "ratchet_floor_4": 2.8,
+      "ratchet_floor_8": 5.0,
+      "T1": {
+        "median_ms": 617.961112,
+        "min_ms": 611.904977,
+        "med_min": 1.009897,
+        "batch_median_ms": 88.178605,
+        "alloc_bytes": 166368,
+        "samples_ns": [
+          621180399,
+          617327893,
+          618254939,
+          618029914,
+          611904977,
+          615322024,
+          617961112
+        ]
+      },
+      "T4": {
+        "median_ms": 156.493908,
+        "min_ms": 155.965841,
+        "med_min": 1.003386,
+        "batch_median_ms": 22.365077,
+        "alloc_bytes": 166248,
+        "samples_ns": [
+          157550874,
+          156490995,
+          156298387,
+          157120663,
+          156493908,
+          155965841,
+          158570369
+        ]
+      },
+      "T8": {
+        "median_ms": 80.547129,
+        "min_ms": 79.415634,
+        "med_min": 1.014248,
+        "batch_median_ms": 11.462509,
+        "alloc_bytes": 166800,
+        "samples_ns": [
+          79415634,
+          80000598,
+          81475680,
+          80547129,
+          85212696,
+          79666708,
+          83689678
+        ]
+      }
+    }
+  ]
+}
