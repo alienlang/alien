@@ -4,6 +4,7 @@
 (module dw_gpu_ptx_exec
   (import str :as s)
   (import result :as res)
+  (import dw_gpu_ptx_pure :as gp)
   (import ml.runtime_ffi :as rtf)
   (import dw.gpu_dlpack_slab :as slab)
 
@@ -16,6 +17,7 @@
           DwInfoAllocStats make-dwinfoallocstats dwinfoallocstats-cuda-allocs dwinfoallocstats-cuda-reuses
           dw-dlpack-run-async dw-dlpack-run-no-cgraph dw-dlpack-run-cg-patch dw-cgp-align
           dw-gpu-err-out-capacity dw-gpu-err-malformed-csr dw-gpu-err-row-limit dw-gpu-max-rows-r2
+          dw-gpu-u64-to-i61 dw-gpu-elem-in-bytes? dw-gpu-u32-count-in-bytes?
           dw-gpu-check-r2-rows dw-gpu-check-r2-args dw-gpu-check-r2-pingpong!
           dw-gpu-check-out-capacity! dw-gpu-check-csr-status!
           dw-gpu-check-r4d-bufs! dw-gpu-check-r4d-overflow! dw-gpu-r4-needs-superacc!
@@ -47,7 +49,6 @@
             ((st c-ptr) (plan-id i64) (out c-ptr)) -> i32)
   (extern-c c-cu-device-get "cuDeviceGet" ((out-dev c-ptr) (ordinal i32)) -> i32)
   (extern-c c-cu-device-get-attr "cuDeviceGetAttribute" ((out-val c-ptr) (attr i32) (dev i32)) -> i32)
-  (extern-c c-cu-ctx-get-curr "cuCtxGetCurrent" ((out-ctx c-ptr)) -> i32)
   (extern-c c-cu-pctx-retain "cuDevicePrimaryCtxRetain" ((out-ctx c-ptr) (dev i32)) -> i32)
   (extern-c c-cu-pctx-release "cuDevicePrimaryCtxRelease_v2" ((dev i32)) -> i32)
   (extern-c c-cu-ctx-push "cuCtxPushCurrent_v2" ((ctx c-ptr)) -> i32)
@@ -61,12 +62,25 @@
 
   (struct DwGpuDeviceInfo (device-id i64) (device-name str) (sm-arch sym) (sm-count i64) (l2-bytes i64))
 
+  ;; Nominal public structs preserved here for full match-pattern source compatibility.
   (struct DwPlanTelemetry
     (cg-captures i64) (cg-replays i64) (cg-in-copies i64)
     (patch-live i64) (patch-inputs i64) (patch-outputs i64)
     (patch-hits i64) (patch-fallbacks i64) (d2d-bytes-saved i64))
 
+  ;; Nominal CUDA allocator counters struct preserved for match-pattern compatibility.
   (struct DwInfoAllocStats (cuda-allocs i64) (cuda-reuses i64))
+
+  ;; Converts nominal DwPlanTelemetry into the pure module's DwPlanTelemetry record.
+  (def- to-pure-tel ((x DwPlanTelemetry)) -> gp/DwPlanTelemetry
+    (gp/make-dwplantelemetry
+      (dwplantelemetry-cg-captures x) (dwplantelemetry-cg-replays x) (dwplantelemetry-cg-in-copies x)
+      (dwplantelemetry-patch-live x) (dwplantelemetry-patch-inputs x) (dwplantelemetry-patch-outputs x)
+      (dwplantelemetry-patch-hits x) (dwplantelemetry-patch-fallbacks x) (dwplantelemetry-d2d-bytes-saved x)))
+
+  ;; Converts nominal DwInfoAllocStats into the pure module's DwInfoAllocStats record.
+  (def- to-pure-alloc ((x DwInfoAllocStats)) -> gp/DwInfoAllocStats
+    (gp/make-dwinfoallocstats (dwinfoallocstats-cuda-allocs x) (dwinfoallocstats-cuda-reuses x)))
 
   (def dw-dlpack-run-async () -> i64 1)
   (def dw-dlpack-run-no-cgraph () -> i64 2)
@@ -77,13 +91,19 @@
   (def dw-gpu-err-out-capacity () -> i64 -101)
   (def dw-gpu-err-malformed-csr () -> i64 -102)
   (def dw-gpu-err-row-limit () -> i64 -103)
-  (def dw-gpu-max-rows-r2 () -> i64 1073741823)
+  (def dw-gpu-max-rows-r2 () -> i64 (gp/dw-gpu-max-rows-r2))
+
+  ;; Converts a (lo, hi) 32-bit word pair into a non-negative 61-bit signed fixnum (max 2^60 - 1).
+  (def dw-gpu-u64-to-i61 ((lo i64) (hi i64)) -> (res/Result i64 str) (gp/dw-gpu-u64-to-i61 lo hi))
+
+  ;; Overflow-proof check that element [idx * w, idx * w + w) lies inside [0, nbytes).
+  (def dw-gpu-elem-in-bytes? ((idx i64) (w i64) (nbytes i64)) -> bool (gp/dw-gpu-elem-in-bytes? idx w nbytes))
+
+  ;; Overflow-proof check that ng 4-byte u32 slots fit inside [0, nbytes).
+  (def dw-gpu-u32-count-in-bytes? ((ng i64) (nbytes i64)) -> bool (gp/dw-gpu-u32-count-in-bytes? ng nbytes))
 
   ;; Validates R2 Onesweep row count stays strictly within 30-bit lookback range [0, 2^30 - 1].
-  (def dw-gpu-check-r2-rows ((n i64)) -> (res/Result i64 str)
-    (if (or (fx< n 0) (fx>= n 1073741824))
-      (res/Err (cat "ERR_ROW_LIMIT: n=" (str n) " outside [0, " (str (dw-gpu-max-rows-r2)) "]"))
-      (res/Ok n)))
+  (def dw-gpu-check-r2-rows ((n i64)) -> (res/Result i64 str) (gp/dw-gpu-check-r2-rows n))
 
   ;; ---------------------------------------------------------------------------
   ;; Pure SKU / wave / telemetry helpers (--caps none compatible)
@@ -109,26 +129,9 @@
       ((eq arch 'sm_90) 384)
       (t 256)))
 
-  ;; Greedy wave packing enforcing strict actual per-wave byte sum <= 0.5 * l2_bytes.
-  ;; Each input item is (part-id . table-bytes). Any partition > budget runs solo.
-  (def- pack-waves-go ((rem (list (pair i64 i64))) (budget i64)
-                      (cur (list i64)) (cur-bytes i64) (acc (list (list i64)))) -> (list (list i64))
-    (if (null rem)
-      (reverse (if (null cur) acc (cons (reverse cur) acc)))
-      (let* ((item (car rem))
-             (pid (car item))
-             (sz (cdr item)))
-        (cond
-          ((fx> sz budget)
-           (let ((acc1 (if (null cur) acc (cons (reverse cur) acc))))
-             (pack-waves-go (cdr rem) budget nil 0 (cons (list pid) acc1))))
-          ((and (not (null cur)) (fx> (fx+ cur-bytes sz) budget))
-           (pack-waves-go rem budget nil 0 (cons (reverse cur) acc)))
-          (t
-           (pack-waves-go (cdr rem) budget (cons pid cur) (fx+ cur-bytes sz) acc))))))
-
+  ;; Packs (part-id . table-bytes) into waves with byte sum <= max(0, l2-bytes / 2).
   (def dw-gpu-pack-l2-waves ((part-sizes (list (pair i64 i64))) (l2-bytes i64)) -> (list (list i64))
-    (pack-waves-go part-sizes (fx/ l2-bytes 2) nil 0 nil))
+    (gp/dw-gpu-pack-l2-waves part-sizes l2-bytes))
 
   ;; Parses an integer key from INFO map, defaulting to def-val when absent.
   (def- map-get-i64 ((m (map str str)) (k str) (def-val i64)) -> i64
@@ -185,23 +188,26 @@
 
   ;; Loads a PTX kernel directly from memory with dynamic SMEM opt-in bytes via alien_ml_dlpack_load_ptx.
   (def dw-gpu-load-ptx! ((sess rtf/RtFfiSession) (name str) (bx i64) (smem-bytes i64) (ptx str)) -> (pair sym any) !ffi
-    (let* ((n (len ptx))
-           (pbuf (c-malloc (fx+ n 1)))
-           (kidp (c-malloc 8)))
-      (if (or (fx= pbuf 0) (fx= kidp 0))
-        (progn
-          (if (fx= pbuf 0) nil (c-free pbuf))
-          (if (fx= kidp 0) nil (c-free kidp))
-          (cons 'err "dw-gpu-load-ptx!: malloc failed"))
-        (let* ((_w (ffi-write-bytes pbuf n ptx))
-               (_z (ffi-write-bytes (fx+ pbuf n) 1 (bytes-byte 0)))
-               (rc (c-dlpack-load-ptx (rtf/rtffisession-st sess) name bx 1 1 smem-bytes pbuf n kidp))
-               (kid (if (fx= rc 0) (peek-i32 kidp) -1))
-               (_f1 (c-free pbuf))
-               (_f2 (c-free kidp)))
-          (if (fx= rc 0)
-            (cons 'ok kid)
-            (cons 'err (cat "dw-gpu-load-ptx!: status " (str rc) " for " name)))))))
+    (match (gp/dw-gpu-check-load-ptx-args bx smem-bytes)
+      ((res/Err e) (cons 'err e))
+      ((res/Ok _)
+       (let* ((n (len ptx))
+              (pbuf (c-malloc (fx+ n 1)))
+              (kidp (c-malloc 8)))
+         (if (or (fx= pbuf 0) (fx= kidp 0))
+           (progn
+             (if (fx= pbuf 0) nil (c-free pbuf))
+             (if (fx= kidp 0) nil (c-free kidp))
+             (cons 'err "dw-gpu-load-ptx!: malloc failed"))
+           (let* ((_w (ffi-write-bytes pbuf n ptx))
+                  (_z (ffi-write-bytes (fx+ pbuf n) 1 (bytes-byte 0)))
+                  (rc (c-dlpack-load-ptx (rtf/rtffisession-st sess) name bx 1 1 smem-bytes pbuf n kidp))
+                  (kid (if (fx= rc 0) (peek-i32 kidp) -1))
+                  (_f1 (c-free pbuf))
+                  (_f2 (c-free kidp)))
+             (if (fx= rc 0)
+               (cons 'ok kid)
+               (cons 'err (cat "dw-gpu-load-ptx!: status " (str rc) " for " name)))))))))
 
   ;; Adopts an external CUstream (or RT_DLPACK_STREAM_RESTORE = -1) on the session.
   (def dw-gpu-set-stream! ((sess rtf/RtFfiSession) (cu-stream i64)) -> (pair sym any) !ffi
@@ -282,26 +288,9 @@
   (def dw-gpu-verify-zero-copy-deltas ((before DwPlanTelemetry) (after DwPlanTelemetry)
                                        (alloc0 DwInfoAllocStats) (alloc1 DwInfoAllocStats)
                                        (exp-in i64) (exp-out i64) (iters i64)) -> (pair sym any)
-    (let* ((dcap (fx- (dwplantelemetry-cg-captures after) (dwplantelemetry-cg-captures before)))
-           (drep (fx- (dwplantelemetry-cg-replays after) (dwplantelemetry-cg-replays before)))
-           (dcop (fx- (dwplantelemetry-cg-in-copies after) (dwplantelemetry-cg-in-copies before)))
-           (dhit (fx- (dwplantelemetry-patch-hits after) (dwplantelemetry-patch-hits before)))
-           (dfal (fx- (dwplantelemetry-patch-fallbacks after) (dwplantelemetry-patch-fallbacks before)))
-           (da (fx- (dwinfoallocstats-cuda-allocs alloc1) (dwinfoallocstats-cuda-allocs alloc0)))
-           (dr (fx- (dwinfoallocstats-cuda-reuses alloc1) (dwinfoallocstats-cuda-reuses alloc0)))
-           (exp-hits (fx* (fx+ exp-in exp-out) iters)))
-      (cond
-        ((not (fx= (dwplantelemetry-patch-live after) 1)) (cons 'err "patch_live != 1"))
-        ((not (fx= (dwplantelemetry-patch-inputs after) exp-in)) (cons 'err "patch_inputs mismatch"))
-        ((not (fx= (dwplantelemetry-patch-outputs after) exp-out)) (cons 'err "patch_outputs mismatch"))
-        ((not (fx= dcap 0)) (cons 'err (cat "delta_cg_captures=" (str dcap))))
-        ((not (fx= drep iters)) (cons 'err (cat "delta_cg_replays=" (str drep))))
-        ((not (fx= dcop 0)) (cons 'err (cat "delta_cg_in_copies=" (str dcop))))
-        ((not (fx= dfal 0)) (cons 'err (cat "delta_fallbacks=" (str dfal))))
-        ((not (fx= dhit exp-hits)) (cons 'err (cat "delta_hits=" (str dhit) " expected=" (str exp-hits))))
-        ((not (fx= da 0)) (cons 'err (cat "delta_cuda_allocs=" (str da))))
-        ((not (fx= dr 0)) (cons 'err (cat "delta_cuda_reuses=" (str dr))))
-        (t (cons 'ok t)))))
+    (gp/dw-gpu-verify-zero-copy-deltas
+      (to-pure-tel before) (to-pure-tel after) (to-pure-alloc alloc0) (to-pure-alloc alloc1)
+      exp-in exp-out iters))
 
   ;; Reads the first u32 value from a 1-element (or larger) u32 device handle.
   (def dw-gpu-read-u32 ((sess rtf/RtFfiSession) (h i64)) -> (pair sym any) !ffi
@@ -322,85 +311,93 @@
         (fx+ (fxshl (byte b (fx+ off 2)) 16)
              (fxshl (byte b (fx+ off 3)) 24)))))
 
-  ;; Copies nbytes from CUDA dev-ptr into host dst, temporarily binding device_id's primary context if no context is current.
-  (def- cu-dtoh-on-dev! ((dst c-ptr) (src i64) (nbytes i64) (dev-id i64)) -> i64 !ffi
-    (let ((pctx (c-malloc 8)))
-      (if (fx= pctx 0)
-        -12
-        (let* ((rc0 (c-cu-ctx-get-curr pctx))
-               (curr (if (fx= rc0 0) (ffi-read-i64 pctx 0) 0)))
-          (if (not (fx= curr 0))
-            (let ((rc (c-cu-memcpy-dtoh dst src nbytes)))
-              (c-free pctx)
-              rc)
-            (let ((pdev (c-malloc 4)))
-              (if (fx= pdev 0)
-                (progn (c-free pctx) -12)
-                (let* ((rd (c-cu-device-get pdev dev-id))
-                       (dev (if (fx= rd 0) (ffi-read-i32 pdev 0) 0))
-                       (_fd (c-free pdev)))
-                  (if (not (fx= rd 0))
-                    (progn (c-free pctx) rd)
-                    (let* ((rr (c-cu-pctx-retain pctx dev))
-                           (ctx (if (fx= rr 0) (ffi-read-i64 pctx 0) 0)))
-                      (if (or (not (fx= rr 0)) (fx= ctx 0))
-                        (progn (c-free pctx) (if (fx= rr 0) -1 rr))
-                        (let* ((rp (c-cu-ctx-push ctx))
-                               (rc (if (fx= rp 0) (c-cu-memcpy-dtoh dst src nbytes) rp))
-                               (_pop (if (fx= rp 0) (c-cu-ctx-pop pctx) 0))
-                               (_rel (c-cu-pctx-release dev)))
-                          (c-free pctx)
-                          rc))))))))))))
+  ;; Copies nbytes from CUDA dev-ptr into host dst by always pushing/popping dev-id's primary context.
+  (def- cu-dtoh-on-dev! ((dst c-ptr) (src int) (nbytes i64) (dev-id i64)) -> i64 !ffi
+    (let ((pctx (c-malloc 8)) (pdev (c-malloc 4)))
+      (if (or (fx= pctx 0) (fx= pdev 0))
+        (progn
+          (if (fx= pctx 0) nil (c-free pctx))
+          (if (fx= pdev 0) nil (c-free pdev))
+          -12)
+        (let* ((rd (c-cu-device-get pdev dev-id))
+               (dev (if (fx= rd 0) (ffi-read-i32 pdev 0) 0))
+               (_fd (c-free pdev)))
+          (if (not (fx= rd 0))
+            (progn (c-free pctx) rd)
+            (let* ((rr (c-cu-pctx-retain pctx dev))
+                   (ctx (if (fx= rr 0) (ffi-read-i64 pctx 0) 0)))
+              (if (or (not (fx= rr 0)) (fx= ctx 0))
+                (progn
+                  (if (fx= rr 0) (c-cu-pctx-release dev) 0)
+                  (c-free pctx)
+                  (if (fx= rr 0) -1 rr))
+                (let* ((rp (c-cu-ctx-push ctx))
+                       (rc (if (fx= rp 0) (c-cu-memcpy-dtoh dst src nbytes) rp))
+                       (pop-rc (if (fx= rp 0) (c-cu-ctx-pop pctx) 0))
+                       (rel-rc (c-cu-pctx-release dev)))
+                  (c-free pctx)
+                  (cond
+                    ((not (fx= rc 0)) rc)
+                    ((not (fx= pop-rc 0)) pop-rc)
+                    (t rel-rc))))))))))
 
-  ;; Reads a single u32 or u64 element at idx from a device or host handle in O(1) bytes, context-safe.
-  (def- read-scalar-at! ((sess rtf/RtFfiSession) (h i64) (idx i64) (is-u64 bool)) -> (pair sym any) !ffi
+  ;; Reads a single u32 or u64 element at idx from a device (O(1) bytes) or host handle, tagged with err-tag.
+  (def- read-scalar-at! ((sess rtf/RtFfiSession) (h i64) (idx i64) (is-u64 bool) (err-tag str)) -> (pair sym any) !ffi
     (if (fx< idx 0)
-      (cons 'err (cat "ERR_OUT_CAPACITY: negative index " (str idx)))
+      (cons 'err (cat err-tag ": negative index " (str idx)))
       (let ((tv (c-malloc 64)))
         (if (fx= tv 0)
-          (cons 'err "ERR_OUT_CAPACITY: malloc failed")
+          (cons 'err (cat err-tag ": malloc failed"))
           (let* ((w (if is-u64 8 4))
                  (vrc (c-rt-ffi-tview (rtf/rtffisession-st sess) h tv))
-                 (dptr (if (fx= vrc 0) (ffi-read-i64 tv 8) 0))
+                 (dptr (if (fx= vrc 0) (ffi-read-u64 tv 8) 0))
                  (nbytes (if (fx= vrc 0) (ffi-read-i64 tv 32) 0))
                  (dev-id (if (fx= vrc 0) (ffi-read-i32 tv 52) 0))
-                 (_ftv (c-free tv))
-                 (off (fx* idx w)))
+                 (_ftv (c-free tv)))
             (cond
-              ((not (fx= vrc 0)) (cons 'err (cat "ERR_OUT_CAPACITY: tensor_view rc=" (str vrc))))
-              ((fx> (fx+ off w) nbytes) (cons 'err (cat "ERR_OUT_CAPACITY: short buffer len=" (str nbytes) " idx=" (str idx))))
-              ((not (fx= dptr 0))
-               (let ((buf (c-malloc 8)))
-                 (if (fx= buf 0)
-                   (cons 'err "ERR_OUT_CAPACITY: malloc failed")
-                   (let* ((rc (cu-dtoh-on-dev! buf (fx+ dptr off) w dev-id))
-                          (lo (if (fx= rc 0)
-                                (fx+ (ffi-read-u8 buf 0)
-                                     (fx+ (fxshl (ffi-read-u8 buf 1) 8)
-                                          (fx+ (fxshl (ffi-read-u8 buf 2) 16) (fxshl (ffi-read-u8 buf 3) 24))))
-                                0))
-                          (hi (if (and (fx= rc 0) is-u64)
-                                (fx+ (ffi-read-u8 buf 4)
-                                     (fx+ (fxshl (ffi-read-u8 buf 5) 8)
-                                          (fx+ (fxshl (ffi-read-u8 buf 6) 16) (fxshl (ffi-read-u8 buf 7) 24))))
-                                0))
-                          (_f (c-free buf)))
-                     (cond
-                       ((not (fx= rc 0)) (cons 'err (cat "ERR_OUT_CAPACITY: cuMemcpyDtoH rc=" (str rc))))
-                       ((and is-u64 (fx>= hi 2147483648)) (cons 'err "ERR_OUT_CAPACITY: u64 total overflows i64"))
-                       (is-u64 (cons 'ok (fx+ lo (fxshl hi 32))))
-                       (t (cons 'ok lo)))))))
+              ((not (fx= vrc 0)) (cons 'err (cat err-tag ": tensor_view rc=" (str vrc))))
+              ((not (dw-gpu-elem-in-bytes? idx w nbytes))
+               (cons 'err (cat err-tag ": short buffer len=" (str nbytes) " idx=" (str idx))))
+              ((not (= dptr 0))
+               (let* ((off (fx* idx w))
+                      (addr (+ dptr off)))
+                 (if (>= (+ addr w) 18446744073709551616)
+                   (cons 'err (cat err-tag ": device address overflows u64"))
+                   (let ((buf (c-malloc 8)))
+                     (if (fx= buf 0)
+                       (cons 'err (cat err-tag ": malloc failed"))
+                       (let* ((rc (cu-dtoh-on-dev! buf addr w dev-id))
+                              (lo (if (fx= rc 0)
+                                    (fx+ (ffi-read-u8 buf 0)
+                                         (fx+ (fxshl (ffi-read-u8 buf 1) 8)
+                                              (fx+ (fxshl (ffi-read-u8 buf 2) 16) (fxshl (ffi-read-u8 buf 3) 24))))
+                                    0))
+                              (hi (if (and (fx= rc 0) is-u64)
+                                    (fx+ (ffi-read-u8 buf 4)
+                                         (fx+ (fxshl (ffi-read-u8 buf 5) 8)
+                                              (fx+ (fxshl (ffi-read-u8 buf 6) 16) (fxshl (ffi-read-u8 buf 7) 24))))
+                                    0))
+                              (_f (c-free buf)))
+                         (cond
+                           ((not (fx= rc 0)) (cons 'err (cat err-tag ": cuMemcpyDtoH rc=" (str rc))))
+                           (is-u64 (match (dw-gpu-u64-to-i61 lo hi)
+                                     ((res/Ok v) (cons 'ok v))
+                                     ((res/Err e) (cons 'err e))))
+                           (t (cons 'ok lo)))))))))
               (t
                (let ((rb (rtf/rtf-download-bytes sess h)))
                  (if (eq (car rb) 'err)
-                   (cons 'err (cat "ERR_OUT_CAPACITY: download failed: " (str (cdr rb))))
-                   (let* ((b (cdr rb)) (lo (bytes-le-u32 b off)))
-                     (if is-u64
-                       (let ((hi (bytes-le-u32 b (fx+ off 4))))
-                         (if (fx>= hi 2147483648)
-                           (cons 'err "ERR_OUT_CAPACITY: u64 total overflows i64")
-                           (cons 'ok (fx+ lo (fxshl hi 32)))))
-                       (cons 'ok lo))))))))))))
+                   (cons 'err (cat err-tag ": download failed: " (str (cdr rb))))
+                   (let ((b (cdr rb)))
+                     (if (not (dw-gpu-elem-in-bytes? idx w (len b)))
+                       (cons 'err (cat err-tag ": short buffer len=" (str (len b)) " idx=" (str idx)))
+                       (let* ((off (fx* idx w))
+                              (lo (bytes-le-u32 b off)))
+                         (if is-u64
+                           (match (dw-gpu-u64-to-i61 lo (bytes-le-u32 b (fx+ off 4)))
+                             ((res/Ok v) (cons 'ok v))
+                             ((res/Err e) (cons 'err e)))
+                           (cons 'ok lo))))))))))))))
 
   ;; Queries the true element count (RtFfiTensorView.numel at offset 24) of a live handle in O(1) host time.
   (def- tensor-numel! ((sess rtf/RtFfiSession) (h i64)) -> (res/Result i64 str) !ffi
@@ -446,31 +443,37 @@
               (if (fx= tv 0)
                 (res/Err "ERR_OUT_CAPACITY: malloc failed")
                 (let* ((vrc (c-rt-ffi-tview (rtf/rtffisession-st sess) h tv))
-                       (dptr (if (fx= vrc 0) (ffi-read-i64 tv 8) 0))
+                       (dptr (if (fx= vrc 0) (ffi-read-u64 tv 8) 0))
                        (nbytes (if (fx= vrc 0) (ffi-read-i64 tv 32) 0))
                        (dev-id (if (fx= vrc 0) (ffi-read-i32 tv 52) 0))
-                       (_ftv (c-free tv))
-                       (nb (fx* ng 4)))
+                       (_ftv (c-free tv)))
                   (cond
                     ((not (fx= vrc 0)) (res/Err (cat "ERR_OUT_CAPACITY: tensor_view rc=" (str vrc))))
-                    ((fx< nbytes nb) (res/Err (cat "ERR_OUT_CAPACITY: flag buffer bytes=" (str nbytes) " < " (str nb))))
-                    ((not (fx= dptr 0))
-                     (let ((buf (c-malloc nb)))
-                       (if (fx= buf 0)
-                         (res/Err "ERR_OUT_CAPACITY: malloc failed")
-                         (let* ((rc (cu-dtoh-on-dev! buf dptr nb dev-id))
-                                (hit (if (fx= rc 0) (scan-u32-buf-mask buf 0 ng mask) nil))
-                                (_fb (c-free buf)))
-                           (if (not (fx= rc 0))
-                             (res/Err (cat "ERR_OUT_CAPACITY: cuMemcpyDtoH rc=" (str rc)))
-                             (res/Ok hit))))))
+                    ((not (dw-gpu-u32-count-in-bytes? ng nbytes))
+                     (res/Err (cat "ERR_OUT_CAPACITY: flag buffer bytes=" (str nbytes) " ng=" (str ng))))
+                    ((not (= dptr 0))
+                     (let ((nb (fx* ng 4)))
+                       (if (>= (+ dptr nb) 18446744073709551616)
+                         (res/Err "ERR_OUT_CAPACITY: flag device address overflows u64")
+                         (let ((buf (c-malloc nb)))
+                           (if (fx= buf 0)
+                             (res/Err "ERR_OUT_CAPACITY: malloc failed")
+                             (let* ((rc (cu-dtoh-on-dev! buf dptr nb dev-id))
+                                    (hit (if (fx= rc 0) (scan-u32-buf-mask buf 0 ng mask) nil))
+                                    (_fb (c-free buf)))
+                               (if (not (fx= rc 0))
+                                 (res/Err (cat "ERR_OUT_CAPACITY: cuMemcpyDtoH rc=" (str rc)))
+                                 (res/Ok hit))))))))
                     (t
                      (let ((rb (rtf/rtf-download-bytes sess h)))
                        (if (eq (car rb) 'err)
                          (res/Err (str (cdr rb)))
-                         (res/Ok (scan-u32-bytes-mask (cdr rb) 0 ng mask)))))))))))))))
+                         (let ((b (cdr rb)))
+                           (if (not (dw-gpu-u32-count-in-bytes? ng (len b)))
+                             (res/Err (cat "ERR_OUT_CAPACITY: flag buffer len=" (str (len b)) " ng=" (str ng)))
+                             (res/Ok (scan-u32-bytes-mask b 0 ng mask)))))))))))))))))
 
-  ;; Fail-closed pre-launch output capacity gate: syncs, reads u64 or u32 total at idx in O(1), rejects total > out-cap.
+  ;; Fail-closed pre-launch output capacity gate: syncs, reads u64/u32 total at idx (O(1) on CUDA), rejects total > out-cap.
   (def dw-gpu-check-out-capacity! ((sess rtf/RtFfiSession) (h-total i64) (idx i64)
                                    (is-u64 bool) (out-cap i64)) -> (res/Result i64 str) !ffi
     (cond
@@ -480,7 +483,7 @@
        (let ((rs (rtf/rtf-sync sess)))
          (if (eq (car rs) 'err)
            (res/Err (cat "ERR_OUT_CAPACITY: sync failed: " (str (cdr rs))))
-           (let ((rv (read-scalar-at! sess h-total idx is-u64)))
+           (let ((rv (read-scalar-at! sess h-total idx is-u64 "ERR_OUT_CAPACITY")))
              (if (eq (car rv) 'err)
                (res/Err (str (cdr rv)))
                (let ((tot (cdr rv)))
@@ -488,21 +491,18 @@
                    (res/Err (cat "ERR_OUT_CAPACITY: total=" (str tot) " > out_cap=" (str out-cap)))
                    (res/Ok tot))))))))))
 
-  ;; Fail-closed pre-launch CSR validation gate: syncs, reads u32 status at index 0, rejects nonzero status.
+  ;; Fail-closed pre-launch CSR validation gate: syncs, reads u32 status at index 0 (O(1) on CUDA), rejects nonzero status.
   (def dw-gpu-check-csr-status! ((sess rtf/RtFfiSession) (h-status i64)) -> (res/Result i64 str) !ffi
     (let ((rs (rtf/rtf-sync sess)))
       (if (eq (car rs) 'err)
         (res/Err (cat "ERR_MALFORMED_CSR: sync failed: " (str (cdr rs))))
-        (let ((rb (rtf/rtf-download-bytes sess h-status)))
-          (if (eq (car rb) 'err)
-            (res/Err (cat "ERR_MALFORMED_CSR: download failed: " (str (cdr rb))))
-            (let ((b (cdr rb)))
-              (if (fx< (len b) 4)
-                (res/Err (cat "ERR_MALFORMED_CSR: short status buffer len=" (str (len b))))
-                (let ((st (bytes-le-u32 b 0)))
-                  (if (fx= st 0)
-                    (res/Ok 0)
-                    (res/Err (cat "ERR_MALFORMED_CSR: status=" (str st))))))))))))
+        (let ((rv (read-scalar-at! sess h-status 0 nil "ERR_MALFORMED_CSR")))
+          (if (eq (car rv) 'err)
+            (res/Err (str (cdr rv)))
+            (let ((st (cdr rv)))
+              (if (fx= st 0)
+                (res/Ok 0)
+                (res/Err (cat "ERR_MALFORMED_CSR: status=" (str st))))))))))
 
   ;; Two-stage host status gate: reads a 1-element u32 handle and fails closed if nonzero.
   (def dw-gpu-check-u32-status ((sess rtf/RtFfiSession) (h i64) (err-tag str)) -> (pair sym any) !ffi
@@ -529,13 +529,7 @@
 
   ;; Fail-closed pre-launch R2 shape + capacity gate: rejects row count >= 2^30 or any slice shorter than n.
   (def dw-gpu-check-r2-args ((n i64) (len-k i64) (len-v i64) (len-ok i64) (len-ov i64)) -> (res/Result i64 str)
-    (cond
-      ((or (fx< n 0) (fx> n (dw-gpu-max-rows-r2)))
-       (res/Err (cat "ERR_ROW_LIMIT: R2 row count " (str n) " exceeds max " (str (dw-gpu-max-rows-r2)))))
-      ((or (fx< len-k n) (fx< len-v n) (fx< len-ok n) (fx< len-ov n))
-       (res/Err (cat "ERR_OUT_CAPACITY: R2 slice length < n ("
-                     (str len-k) "," (str len-v) "," (str len-ok) "," (str len-ov) " vs " (str n) ")")))
-      (t (res/Ok n))))
+    (gp/dw-gpu-check-r2-args n len-k len-v len-ok len-ov))
 
   (def- check-handles! ((sess rtf/RtFfiSession) (tag str) (n i64) (hs (list i64))) -> (res/Result i64 str) !ffi
     (if (null hs)
@@ -586,7 +580,7 @@
   (def- r4-superacc-loop! ((sess rtf/RtFfiSession) (ksc i64) (kfn i64) (g-sc i64) (g-fn i64)
                            (h-grps i64) (h-vals i64) (h-flg i64) (h-acc i64) (h-sum i64)
                            (start i64) (n i64) (ng i64) (nan-mode i64) (chunk i64)) -> (pair sym any) !ffi
-    (let* ((end (if (fx< (fx+ start chunk) n) (fx+ start chunk) n))
+    (let* ((end (gp/dw-gpu-r4-chunk-end start n chunk))
            (last? (fx>= end n))
            (rs (dw-gpu-launch! sess ksc g-sc 256
                  (list (cat "r:u32:" (str h-grps)) (cat "r:f64:" (str h-vals))
@@ -604,17 +598,22 @@
             rf
             (r4-superacc-loop! sess ksc kfn g-sc g-fn h-grps h-vals h-flg h-acc h-sum end n ng nan-mode chunk))))))
 
+  ;; Runs R4 superaccumulator scatter + finalize in <= 2^24-row chunks after validating all u32/grid bounds upfront.
   (def dw-gpu-r4-superacc-run-chunked! ((sess rtf/RtFfiSession) (ksc i64) (kfn i64) (g-sc i64) (g-fn i64)
                                         (h-grps i64) (h-vals i64) (h-flg i64) (h-acc i64) (h-sum i64)
                                         (n i64) (ng i64) (nan-mode i64) (chunk-rows i64)) -> (pair sym any) !ffi
-    (let ((chunk (cond ((fx<= chunk-rows 0) 16777216) ((fx> chunk-rows 16777216) 16777216) (t chunk-rows))))
-      (if (fx<= n 0)
-        (dw-gpu-launch! sess kfn g-fn 256
-          (list (cat "w:u64:" (str h-acc)) (cat "w:f64:" (str h-sum))
-                (cat "r:u32:" (str h-flg))
-                (cat "s:u32:" (str ng)) (cat "s:u32:" (str nan-mode)) "s:u32:1"))
-        (r4-superacc-loop! sess ksc kfn g-sc g-fn h-grps h-vals h-flg h-acc h-sum 0 n ng nan-mode chunk))))
+    (match (gp/dw-gpu-check-r4-superacc-args n ng g-sc g-fn nan-mode)
+      ((res/Err e) (cons 'err e))
+      ((res/Ok _)
+       (let ((chunk (cond ((fx<= chunk-rows 0) 16777216) ((fx> chunk-rows 16777216) 16777216) (t chunk-rows))))
+         (if (fx= n 0)
+           (dw-gpu-launch! sess kfn g-fn 256
+             (list (cat "w:u64:" (str h-acc)) (cat "w:f64:" (str h-sum))
+                   (cat "r:u32:" (str h-flg))
+                   (cat "s:u32:" (str ng)) (cat "s:u32:" (str nan-mode)) "s:u32:1"))
+           (r4-superacc-loop! sess ksc kfn g-sc g-fn h-grps h-vals h-flg h-acc h-sum 0 n ng nan-mode chunk))))))
 
+  ;; Convenience wrapper running the chunked R4 superaccumulator with the default 2^24-row chunk size.
   (def dw-gpu-r4-superacc-run! ((sess rtf/RtFfiSession) (ksc i64) (kfn i64) (g-sc i64) (g-fn i64)
                                 (h-grps i64) (h-vals i64) (h-flg i64) (h-acc i64) (h-sum i64)
                                 (n i64) (ng i64) (nan-mode i64)) -> (pair sym any) !ffi
