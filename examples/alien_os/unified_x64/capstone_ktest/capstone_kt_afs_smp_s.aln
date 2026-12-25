@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_afs_smp_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_smp_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S Mode 212 (afs_test_cut1_smp)
 ;;; two-vCPU SMP Cut-1 serialization and handshake test FSM for
 ;;; kcapstone_fs_tests.inc.

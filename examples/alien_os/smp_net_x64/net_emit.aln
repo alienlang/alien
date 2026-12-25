@@ -982,7 +982,7 @@
         (xa-sn-asm-symbols-at (cdr names) sym labels base size
           (cat acc ".globl " name "\n.set " name ", " sym "+" (str (- addr base)) "\n"))))))
 
-;; Assembler aliases into the verified machine-code blob at its original VMA (see boot_x64/kernel_emit.aln).
+;; Assembler aliases into the verified machine-code blob at its original VMA (see boot_x64/leaves/kernel_emit.aln).
 (def xa-sn-asm-symbols (names labels base size acc)
   (xa-sn-asm-symbols-at names "smp_net_leaves" labels base size acc))
 

@@ -305,15 +305,15 @@
               (bytes-concat (list (read-file "build/xa_compiler_all.aln") "\n"
                                  (read-file "tests/alien_s_os_selftest.aln") "\n"
                                  (read-file "bench/alien_os/kvm/kvm_os_inline.aln") "\n"
-                                 (read-file (cat (boot-src) "kernel_emit.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_hal_isa.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_extra_leaves.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_extra_leaves_2.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_extra_leaves_3.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_extra_leaves_4.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_extra_leaves_5.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_user_extra.aln")) "\n"
-                                 (read-file (cat (boot-src) "boot_warm_leaves.aln")) "\n")))))
+                                 (read-file (cat (boot-src) "leaves/kernel_emit.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_hal_isa.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_extra_leaves.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_extra_leaves_2.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_extra_leaves_3.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_extra_leaves_4.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_extra_leaves_5.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_user_extra.aln")) "\n"
+                                 (read-file (cat (boot-src) "leaves/boot_warm_leaves.aln")) "\n")))))
     (and (boot-command (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                              "--aln-file-arg" src "--out-elf" exe) 600)
          (let ((r (sh/exec-timeout 300 nil (list exe "--call" "xa-boot-emit" "--args" args) "")))
@@ -352,7 +352,7 @@
            ((fx= kind 1) (el0/emit-mover-obj o))
            (t (el0/emit-rogue-obj o)))
          (boot-command (list ld "-m" "elf_x86_64" "--build-id=none" "-z" "max-page-size=0x1000"
-                             "-T" (cat (boot-src) "user.ld") "-o" (cat work "/" name ".elf")
+                             "-T" (cat (boot-src) "ring3/user.ld") "-o" (cat work "/" name ".elf")
                              (cat work "/user-start.o") o (cat work "/user-leaves.o")
                              (cat work "/user-extra-leaves.o"))
                        120))))
@@ -361,7 +361,7 @@
 (def- build-users ((work str) (cc str) (as str) (ld str) (verifier str)) -> bool (!fs-ro !fs !io !exec)
   (and (verify-dump verifier (cat work "/user-extra-leaves.x64.airdump") 8 "user-extra x86-64")
        (verify-dump verifier (cat work "/user-extra-leaves.a64.mir") 8 "user-extra AArch64")
-       (boot-command (list cc "-m64" "-c" (cat (boot-src) "user_start.S") "-o" (cat work "/user-start.o")) 120)
+       (boot-command (list cc "-m64" "-c" (cat (boot-src) "ring3/user_start.S") "-o" (cat work "/user-start.o")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-leaves.o") (cat work "/user-leaves.S")) 120)
        (boot-command (list as "--64" "-I" work "-o" (cat work "/user-extra-leaves.o") (cat work "/user-extra-leaves.S")) 120)
        (build-user-elf work ld 0 "kv-svc")
@@ -385,13 +385,13 @@
          (boot-s verifier work (cat src "user_domain.aln") "user-domain" "x86-64-none" (list "--allow-static-mut")
                  (list "--emit-header" (cat work "/user-domain.h") "--emit-struct-defs"))
          (boot-command (list cc "-std=c11" "-ffreestanding" "-m64" "-Wall" "-Wextra" "-Werror" "-fsyntax-only"
-                             "-iquote" work (cat src "user_domain.c")) 120)
+                             "-iquote" work (cat src "ring3/user_domain.c")) 120)
          (boot-s verifier work (cat src "user_domain_isa.aln") "user-domain-isa" "x86-64-none" (list "--allow-priv-isa") nil)
          (boot-s verifier work (cat src "boot_entry_s.aln") "boot-entry-s" "x86-64-none" (list "--allow-priv-isa") nil)
          (ud0/emit-ud-core-obj (cat work "/ud-core.o") (cat work "/user-domain.h"))
          (el0/emit-alienfs-obj (cat work "/alienfs.o"))
          (boot-command (list cc "-m64" "-c" (cat src "boot_entry.S") "-o" entry) 120)
-         (boot-command (list cc "-m64" "-c" (cat src "user_entry.S") "-o" (cat work "/user-entry.o")) 120)
+         (boot-command (list cc "-m64" "-c" (cat src "ring3/user_entry.S") "-o" (cat work "/user-entry.o")) 120)
          (ud0/emit-user-images-obj work)
          (boot-command (list as "--64" "-I" work "-o" leaves (cat work "/kernel-leaves.S")) 120)
          (boot-command (list as "--64" "-I" work "-o" isa (cat work "/boot-isa.S")) 120)

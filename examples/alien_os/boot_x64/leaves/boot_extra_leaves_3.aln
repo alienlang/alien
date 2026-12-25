@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_extra_leaves_3.aln -- Unified AlienFS volume state leaves
+;;; examples/alien_os/boot_x64/leaves/boot_extra_leaves_3.aln -- Unified AlienFS volume state leaves
 ;;; (backed by canonical kernel-leaves.o VirtIO-Blk I/O), guest IDT/debug-gate/probe/warm-canary
 ;;; leaves, and explicit-op const-correct user-domain leaves (all --strict-unpriv MIR verified).
 

@@ -766,7 +766,7 @@ promotion into `.github/workflows/multi-target.yml`).
     `cap_aosw1_snap_admit` as an abstract whole-OS provenance decision model complementing
     [`tools/os_whole_audit.aln`](../tools/os_whole_audit.aln) (`os-wc-coherent-p` / `os-wc-epoch-step-ok`)
     and
-    [`capstone_tpm2_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm2_leaves.aln)/[`capstone_tpm_leaves.aln`](../examples/alien_os/unified_x64/capstone_tpm_leaves.aln)
+    [`capstone_tpm2_leaves.aln`](../examples/alien_os/unified_x64/capstone_keys/capstone_tpm2_leaves.aln)/[`capstone_tpm_leaves.aln`](../examples/alien_os/unified_x64/capstone_keys/capstone_tpm_leaves.aln)
     PCR-12 closure invariants, and `C13` `cap_a64_boot_admit` / `cap_a64_quarantine_latch` mirroring
     `examples/alien_os/unified_a64/{kernel_a64.c,virtio_mmio_a64.c}` Slot A/B, `AOSFLR1`, and permanent
     Stage-1 DMA fault-quarantine latching, 100/100 `#print axioms`-audited; see

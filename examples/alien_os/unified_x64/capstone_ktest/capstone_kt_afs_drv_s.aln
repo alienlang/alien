@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_afs_drv_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_drv_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S unified top-level test orchestrator
 ;;; FSM for all 13 AlienFS Capstone modes (193..200, 208..212, V1 and V2.1),
 ;;; sector-model cut cycles (sub-mode 900), V2.1 Files spawn+attach (901),

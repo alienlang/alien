@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_afs_v21_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_v21_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S test step-machines for V2.1
 ;;; encrypted AlienFS suites in kcapstone_fs_tests.inc (v21 ops, reboot,
 ;;; crash, storage stress, and Section 2.2 keystore-gate branches).

@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_afs_ops_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_afs_ops_s.aln
 ;;; Freestanding MIR-verified Typed Alien-S test helpers and V1 AlienFS RPC
 ;;; step-machines for kcapstone_fs_tests.inc (Modes 193, 194, 195, 196, 200, 212).
 ;;; Linked ONLY into k_kcapstone_test.o and k_kcapstone_pq_test.o.

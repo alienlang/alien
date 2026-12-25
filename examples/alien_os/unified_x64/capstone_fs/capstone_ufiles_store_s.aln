@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_ufiles_store_s.aln -- Freestanding MIR-verified
+;;; examples/alien_os/unified_x64/capstone_fs/capstone_ufiles_store_s.aln -- Freestanding MIR-verified
 ;;; Typed Alien-S FSM and leaves for Ring-3 AlienFS store state, block IPC, hashing,
 ;;; iterative radix-16 entries_root, and Appendix A.2 checkpoint encoders.
 ;;;

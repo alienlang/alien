@@ -28,7 +28,7 @@
 (def- shared-src () -> str !fs-ro
   (let ((boot "examples/alien_os/boot_x64/"))
     (cat (read-file (cat boot "kvm_boot_policy.aln")) "\n" (read-file (cat boot "boot_elf_s.aln")) "\n"
-         (quoted-groups (parse-lisp (read-file (cat boot "boot_warm_leaves.aln")))
+         (quoted-groups (parse-lisp (read-file (cat boot "leaves/boot_warm_leaves.aln")))
            '(xa-bw-vblk-base-src xa-bw-vblk-mmio-src xa-bw-vblk-chain-src xa-bw-cpu-elf-src))
          (quoted-groups (parse-lisp (read-file "examples/alien_os/desktop_hw/desktop_hw_guest_leaves.aln"))
            '(xa-dhw-guest-sha-k-src xa-dhw-guest-sha-blk-src xa-dhw-guest-sha-msg-src)))))

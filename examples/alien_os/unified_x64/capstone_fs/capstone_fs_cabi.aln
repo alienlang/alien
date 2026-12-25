@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_fs_cabi.aln -- Batch 1 --lib --freestanding -Os C-ABI
+;;; examples/alien_os/unified_x64/capstone_fs/capstone_fs_cabi.aln -- Batch 1 --lib --freestanding -Os C-ABI
 ;;; multi-arg (>6 GPR up to 16 args), unboxed 64-bit ffi-read-ptr/ffi-write-ptr, and ffi-memmove
 ;;; helpers linked into unified.elf / unified_test.elf (via k_kdomain.o) and cap_files.elf.
 ;;; Audited for 0 UND symbols and 0 SIMD/x87 instructions.

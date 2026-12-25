@@ -14,7 +14,7 @@ For the overarching three-layer architecture see [`docs/designs/os/alien-os-desi
 
 The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from minimal freestanding assembly and C platform glue, running inside a single-compilation-unit Linux `/dev/kvm` VMM.
 
-- **`examples/alien_os/boot_x64/kernel_emit.aln`:**
+- **`examples/alien_os/boot_x64/leaves/kernel_emit.aln`:**
   - Expands and verifies the combined S1 Layer-0 and S2 VirtIO-MMIO Typed Alien-S module via the privileged AIR-L verifier and x86-64/AArch64 backends, inlining scalar `obj_get_epoch` into `cap_check` (`xa-boot-inline-cap`).
   - Emits `.alien.leaves` at the compiler's checked text VMA (`0x4000c0`, or `0x4000b0` before 32-byte alignment) and dumps `--strict-unpriv` MIR for all 33 kernel and 3 user leaves on both x86-64 and AArch64.
 - **`examples/alien_os/boot_x64/boot_entry.S`:**
@@ -23,9 +23,9 @@ The bootable x86-64 image separates verified Typed Alien-S Layer-0 leaves from m
 - **`examples/alien_os/boot_x64/guest.c`:**
   - Freestanding C11 (`-ffreestanding -fno-stack-protector -mno-red-zone -mgeneral-regs-only`) glue implementing 16550A COM1 UART (`0x3f8`), PVH `start_info` validation (`memmap_paddr != 0`), 64-bit TSS/IDT setup, and `kernel_fault`.
   - Manages the 8-slot domain table, 8-frame pool (`.bss.cold`), 8,704-byte pipelined VirtIO-MMIO DMA buffer, boot self-tests (`boot_pte_map` >52-bit PA rejection and `alienfs_crc_selftest` KAT `0xCBF43926`), clean ACPI shutdown (`0x604`), QEMU-only `isa-debug-exit` panic fallback (`0xf4`, rejected by `kvm_boot`), and serial shell.
-- **`examples/alien_os/boot_x64/user_domain.c`, `user_entry.S`, `user_abi.h`:** Bounded ELF64 loader, per-process address spaces and kernel stacks (`.bss.cold`), `SYSCALL`/`SYSRETQ` entry, capability tables, and cooperative dispatch.
-- **`examples/alien_os/boot_x64/user_program.c`, `user_start.S`, `user.ld`, `boot_user_extra.aln`:** Freestanding wrappers for three user ELFs, each linking the verified Typed Alien-S user leaf module (`3/3` `--strict-unpriv` MIR leaves on x86-64 and AArch64) plus `boot_user_extra.aln` (`4/4` `--strict-unpriv` x86-64 MIR leaves for KV request zeroing, demo loop, and pointer checks).
-- **`examples/alien_os/boot_x64/boot_extra_leaves.aln`, `boot_extra_leaves_2.aln`:** Freestanding Typed
+- **`examples/alien_os/boot_x64/ring3/user_domain.c`, `user_entry.S`, `user_abi.h`:** Bounded ELF64 loader, per-process address spaces and kernel stacks (`.bss.cold`), `SYSCALL`/`SYSRETQ` entry, capability tables, and cooperative dispatch.
+- **`examples/alien_os/boot_x64/boot_el0_emit.aln`, `ring3/user_start.S`, `ring3/user.ld`, `leaves/boot_user_extra.aln`:** Freestanding wrappers for three user ELFs, each linking the verified Typed Alien-S user leaf module (`3/3` `--strict-unpriv` MIR leaves on x86-64 and AArch64) plus `boot_user_extra.aln` (`4/4` `--strict-unpriv` x86-64 MIR leaves for KV request zeroing, demo loop, and pointer checks).
+- **`examples/alien_os/boot_x64/leaves/boot_extra_leaves.aln`, `boot_extra_leaves_2.aln`:** Freestanding Typed
   Alien-S Ring-0 leaves (`99/99` `--strict-unpriv` x86-64 MIR leaves, `boot-extra-leaves.o`) covering the
   AlienFS v1 replay/codec/table/get/list (256-entry IEEE CRC-32 lookup table
   `afs_aln_ensure_tab`/`afs_aln_crc32_at`/`afs_aln_crc32_in` and KAT `afs_aln_kat_ok`), user ELF64

@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_user_extra.aln -- Freestanding Ring-3 Typed Alien-S leaves
+;;; examples/alien_os/boot_x64/leaves/boot_user_extra.aln -- Freestanding Ring-3 Typed Alien-S leaves
 ;;; for kv-svc request validation, mover-worker cap/demo orchestration, and rogue-fault syscall
 ;;; pointer boundary tests (all --strict-unpriv MIR verified, 0 SIMD/x87).
 

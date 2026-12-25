@@ -875,8 +875,8 @@
                           (read-file "examples/alien_os/unified_x64/capstone_net_leaves.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_v21_leaves.aln") "\n"
                           (read-file "examples/alien_os/unified_x64/capstone_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_x64/capstone_tpm_leaves.aln") "\n"
-                          (read-file "examples/alien_os/unified_x64/capstone_kcore_leaves.aln") "\n")))
+                          (read-file "examples/alien_os/unified_x64/capstone_keys/capstone_tpm_leaves.aln") "\n"
+                          (read-file "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore_leaves.aln") "\n")))
     (if (not (run-ok (list "build/alien-compiler" "--call" "xa-compile-air-m4b-elf-packed"
                            "--aln-file-arg" emit-src "--out-elf" exe)
                      600))

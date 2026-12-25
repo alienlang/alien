@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_x64/boot_extra_leaves_4.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
+;;; examples/alien_os/boot_x64/leaves/boot_extra_leaves_4.aln -- Dual-arch (--strict-unpriv x86-64 + AArch64)
 ;;; Typed Alien-S state machines for AlienFS volume I/O sequencing and Ring-0 guest command dispatch.
 
 ;; Emit a NUL-terminated panic message into ctx.out (offset 384) and return action 22.

@@ -46,11 +46,11 @@
                      "examples/alien_os/unified_x64/capstone_net_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_v21_leaves.aln"
                      "examples/alien_os/unified_x64/capstone_leaves.aln"
-                     "examples/alien_os/unified_x64/capstone_tpm_leaves.aln"
-                     "examples/alien_os/unified_x64/capstone_kcore_leaves.aln"
-                     "examples/alien_os/unified_x64/capstone_uapp_leaves.aln"
-                     "examples/alien_os/unified_x64/capstone_nb_leaves.aln"
-                     "examples/alien_os/unified_x64/capstone_boot_leaves.aln")))
+                     "examples/alien_os/unified_x64/capstone_keys/capstone_tpm_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_kernel/capstone_kcore_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_user/capstone_uapp_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_netbroker/capstone_nb_leaves.aln"
+                     "examples/alien_os/unified_x64/capstone_kernel/capstone_boot_leaves.aln")))
     (write-file out-path (concat-files files nil))
     t))
 

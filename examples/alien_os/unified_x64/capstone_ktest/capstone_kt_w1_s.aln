@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_x64/capstone_kt_w1_s.aln
+;;; examples/alien_os/unified_x64/capstone_ktest/capstone_kt_w1_s.aln
 ;;; Freestanding dual-arch MIR-verified Typed Alien-S test leaves and FSM drivers
 ;;; for AlienOS Capstone Wave-1 adversarial KVM tests (kcapstone_w1_tests.inc).
 ;;; Linked strictly into k_kcapstone_test.o / k_kcapstone_pq_test.o (never release ELFs).

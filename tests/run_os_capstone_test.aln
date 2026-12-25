@@ -255,7 +255,7 @@
                       (if (fx= (at r2 0) 0) "" (why r2))))
          (r3 (sh/exec-timeout 900 nil
                (list "build/alien-run" "--lib-dir" "lib"
-                     "examples/alien_os/unified_x64/test_capstone_fs_leaves.aln") ""))
+                     "examples/alien_os/unified_x64/capstone_fs/test_capstone_fs_leaves.aln") ""))
          (o3 (at r3 1))
          (a64-ok (or (has-sub o3 "AFS-LEAVES-DIFF[aarch64]: AFS-LEAVES-DIFF: passed=2499 failed=0")
                      (has-sub o3 "[SKIP] AFS-LEAVES-DIFF[aarch64]")))
