@@ -2108,7 +2108,7 @@
               acc)))))
 
 ;; Single round of closed-world `_rmv` return-slot unboxing + fixnum param unboxing over `cands`.
-;; Refreshes exact SCC effects once when `-O2` in-place rewrites emit caller `h.f64.box` ops; returns `(list fns-out fm sc cr specs)`.
+;; When `-O2` rewrites emit caller `h.f64.box` ops, refreshes effects unless `data-kinds` has 'unfixed-eff; returns `(list fns-out fm sc cr specs)`.
 (def- xa-air-m4b-rmv-round (fns0 cands data-kinds unbox-fix-p o2-p)
   (if (fx= (map-len cands) 0) (list fns0 nil nil nil (map))
     (let* ((fm (xa-air-l-build-fn-map fns0 (map)))
@@ -2121,7 +2121,7 @@
            (fns1 (if (fx= (map-len specs) 0) fns0
                    (xa-air-m4b-rmv-rw-fns fns0 specs lcs (map-fold (lambda (m k _v) (put m k k)) (map) specs) data-kinds (nth 3 cr) nil)))
            (fns2 (if unbox-fix-p (xa-air-rmv-unbox-params fns1 lcs) fns1))
-           (fns3 (if (and o2-p (fx> (map-len specs) 0)) (xa-air-l-fix-effects-nosplit fns2 nil) fns2)))
+           (fns3 (if (and o2-p (fx> (map-len specs) 0)) (xa-air-l-refresh-effects fns2 data-kinds) fns2)))
       (list fns3 fm sc cr specs))))
 
 ;; Run closed-world in-place `_rmv` `f64` slot unboxing followed by `xa-air-w13b-promote-mod`.

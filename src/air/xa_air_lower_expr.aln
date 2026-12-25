@@ -2527,6 +2527,11 @@
          (maps (xa-air-l-build-leff-adj infos (map) (map)))
          (eff-m (xa-air-l-tarjan-dfs infos nil (car maps) (cdr maps) (map) (map) 0 nil (map) (map))))
     (xa-air-l-apply-effs fns eff-m nil)))
+;; Refresh exact effects after an `-O2` module rewrite, unless `dk` has 'unfixed-eff (`xa-air-m4b-o2-inline-pick`). Those
+;; functions were lowered without the GC effects: a refresh after one rewrite would switch LICM of every function to the
+;; counted-frame register model. Their TV and image-dump text gets complete effects from `xa-air-m4b-snap-hmod`.
+(def xa-air-l-refresh-effects (fns dk)
+  (if (and (mapp dk) (get dk 'unfixed-eff)) fns (xa-air-l-fix-effects-nosplit fns nil)))
 
 ;; Run the call-graph SCC effect summary fixpoint pass with explicit privilege flag (`priv-p`).
 (def xa-air-l-fix-effects-opts (fns priv-p)

@@ -2572,7 +2572,7 @@
                         dk))))
           (xa-air-ufp-rw-fns (cdr fns) cmasks callers dk (or chg (nth 1 r)) (cons nfn acc)))))))
 
-;; Run unified non-escaping `f64` parameter unboxing for candidates in `cands-m`, refreshing exact SCC effects once if changed.
+;; Run unified non-escaping `f64` parameter unboxing for candidates in `cands-m`; if changed, refresh effects as `dk` allows.
 (def- xa-air-ufp-run (fns cands-m dk)
   (if (or (and (mapp dk) (get dk 'wasm-compact)) (fx= (map-len cands-m) 0)) fns
     (let* ((fm (xa-air-l-build-fn-map fns (map)))
@@ -2582,7 +2582,7 @@
                (cm (xa-air-ufp-keep-called (map-keys (nth 0 sr)) (nth 0 sr) (nth 1 sr) (map))))
           (if (fx= (map-len cm) 0) fns
             (let ((rw (xa-air-ufp-rw-fns fns cm (nth 2 sr) dk nil nil)))
-              (if (cdr rw) (xa-air-l-fix-effects-nosplit (car rw) nil) fns))))))))
+              (if (cdr rw) (xa-air-l-refresh-effects (car rw) dk) fns))))))))
 
 ;; True when `params` has at least one `"val"` parameter carrying `(kind f64)` (or any `"val"` param when `any-val-p`).
 (def- xa-air-ufp-has-val-f64-p (params any-val-p) -> bool
@@ -2756,7 +2756,7 @@
           (xa-air-ufp-split-fns (cdr fns) spm (nth 1 r) dk (cons nfn acc)))))))
 
 ;; Specialize `-O2` closed-world `_rmv` workers with mixed escaping/non-escaping callers via a private unboxed clone,
-;; reusing optional precomputed `(fm0, sc0)` and refreshing exact SCC effects once when clones are emitted.
+;; reusing optional precomputed `(fm0, sc0)`; if clones are emitted, refresh effects as `dk` allows.
 (def xa-air-ufp-split-rmv-fns-ctx (fns cands dk fm0 sc0)
   (if (or (fx= (map-len cands) 0) (not (xa-air-ufp-any-o2-fn-p fns dk))) fns
     (let* ((fm (if (null fm0) (xa-air-l-build-fn-map fns (map)) fm0))
@@ -2765,7 +2765,7 @@
       (if (fx= (map-len spm) 0) fns
         (let* ((r (xa-air-ufp-split-fns fns spm (list fm (map) nil 0) dk nil))
                (clones (nth 2 (cdr r))))
-          (if (null clones) fns (xa-air-l-fix-effects-nosplit (xa-append-fast (car r) (reverse clones)) nil)))))))
+          (if (null clones) fns (xa-air-l-refresh-effects (xa-append-fast (car r) (reverse clones)) dk)))))))
 
 ;; Standalone 3-arg wrapper over `xa-air-ufp-split-rmv-fns-ctx`.
 (def xa-air-ufp-split-rmv-fns (fns cands dk) (xa-air-ufp-split-rmv-fns-ctx fns cands dk nil nil))

@@ -1839,7 +1839,81 @@
       (print "[PASS] 17. Lane P budgeted private def- inlining (Tier 1/2/guard x64/A64/Wasm32, -Os size, chain100, A64 keep-frames, >=64/2048-def parity, xen_N, XAO, ACR --no-shake, 3-splice cap, R3 polish)")
       t)))
 
-;; Run all 17 H3 --opt-notes test suites in an isolated temp workspace.
+;; Source of a byte-fill loop `loop-src` called as `(fill s)` next to `run-mean`, whose f64 return slot gets unboxed.
+(def- on-fill-src ((loop-src str)) -> str
+  (cat
+    "(def- run-mean ((s str) (p i64) (n i64) (acc f64)) -> (values i64 f64)\n"
+    "  (if (or (fx>= p (len s)) (fx>= n 3)) (values p (f64/ acc 3.0))\n"
+    "    (run-mean s (fx+ p 1) (fx+ n 1) (f64+ acc (f64 (byte s p))))))\n"
+    "(def- means ((s str) (p i64) (acc f64)) -> f64\n"
+    "  (if (fx>= p (len s)) acc (bind ((q i64) (m f64)) (run-mean s p 0 0.0) (means s q (f64+ acc m)))))\n"
+    "(def- sum ((v u8-vec) (i i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i (len v)) acc (sum v (fx+ i 1) (fx+ acc (u8-vec-ref v i)))))\n"
+    loop-src
+    "(def run ((s str)) -> f64 (f64+ (means s 0 0.0) (f64 (sum (fill s) 0 0))))\n"
+    "(def main () -> f64 (f64+ (run \"00ff7a10\") (run \"c0de\")))\n"))
+
+;; Check function `fn` of the AIR-H module at the start of dump `txt`: it declares its effects, and with the module
+;; data but without the other functions it passes `xa-air-verify-str`. Private `(attr abi ...)` clauses do not parse: cut them.
+(def- on-check-snap-fn ((p str) (txt str) (fn str)) -> bool (!io !fs !exec)
+  (let* ((i (string-find txt (cat "\n  (func " fn " ") 0)) (j (string-find txt "\n  (func " (fx+ i 1))) (_i (on-assert (and (fx> i 0) (fx> j i)) (cat p " has no AIR-H " fn)))
+         (f (sub txt i j)) (a (string-find f " (attr abi " 0))
+         (g (if (fx< a 0) f (cat (sub f 0 a) ")" (sub f (string-find f "\n" a) (len f)))))
+         (_w (write-file p (cat (sub txt (string-find txt "(air-module" 0) (string-find txt "\n  (func " 0)) g ")\n")))
+         (r (on-exec (list "./build/alien-compiler" "--call" "xa-air-verify-str" "--file-arg" p))))
+    (on-assert (on-contains f "(attrs (effects read write alloc move hp trap div)") (cat p " has incomplete effects for " fn ": " f))
+    (on-assert (and (fx= (nth 0 r) 0) (equal (nth 1 r) "(t nil)\n")) (cat p " " fn " does not verify: " (nth 1 r) (nth 2 r)))))
+
+;; Check the serialized AIR-H of `means` and byte loop `fn` in both dumps that share the `-O2` inline route with the
+;; plain build: the `--verify-ir-tv-dir` bundle and the image dump of a profiled build.
+(def- on-check-snaps ((td str) (name str) (fn str) (src str)) -> bool (!io !fs !exec)
+  (let* ((d (cat td "/" name "_tv")) (pf (cat d "/p.alnpgo")) (pg (cat d "/pgo.sexp")) (_d (on-exec (list "mkdir" d)))
+         (_p (write-file pf (cat "alnpgo 1 unit=cycles\nf " fn " 20\nf means 20\n")))
+         (r1 (on-exec (list "./build/alien" "--file" src "-O2" "--verify-ir" "--verify-ir-tv-dir" d "--out-elf" (cat d "/tv"))))
+         (r2 (on-exec (list "./build/alien-compiler" "--call" "xa-dump-air-m4b-image-to" "--aln-file-arg" src "--args"
+                        (cat "(\"" d "/pgo\" \"" pg "\" t)") "--" (cat "--pgo-profile=" pf)))))
+    (on-assert (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0)) (cat name " TV or PGO dump failed: " (nth 2 r1) (nth 2 r2)))
+    (let ((tv (read-file (cat d "/tv_x64_rt_air.sexp"))) (pgo (read-file pg)))
+      (on-check-snap-fn (cat d "/tv.air") tv fn)
+      (on-check-snap-fn (cat d "/tv.air") tv "means")
+      (on-check-snap-fn (cat d "/pgo.air") pgo fn)
+      (on-check-snap-fn (cat d "/pgo.air") pgo "means"))))
+
+;; Check one byte-fill loop `fn`: no fallback at -O2, a clean exit and the value `want` at -O1 and -O2, and complete
+;; effects in the serialized AIR-H.
+(def- on-check-fill ((td str) (name str) (fn str) (loop-src str) (want str)) -> bool (!io !fs !exec)
+  (let* ((p (cat td "/" name ".aln")) (b1 (cat td "/" name "_o1")) (b2 (cat td "/" name "_o2")) (_w (write-file p (on-fill-src loop-src)))
+         (r (on-exec (list "./build/alien" "--file" p "-O2" "--bin" b2 "--strict-types" "--caps" "none" "--fail-on-opt-fallback" "--json")))
+         (o1 (on-exec (list "./build/alien" "--file" p "-O1" "--bin" b1)))
+         (_o2 (on-assert (and (fx= (nth 0 r) 0) (on-contains (nth 1 r) "\"bailout_count\":0")) (cat name " has an -O2 fallback: " (nth 1 r) (nth 2 r))))
+         (_o1 (on-assert (fx= (nth 0 o1) 0) (cat name " -O1 build: " (nth 1 o1) (nth 2 o1))))
+         (v1 (on-exec (list b1 "--call" "main"))) (v2 (on-exec (list b2 "--call" "main"))))
+    (on-assert (and (fx= (nth 0 v1) 0) (equal (nth 1 v1) want)) (cat name " -O1 run: " (nth 1 v1) (nth 2 v1)))
+    (on-assert (and (fx= (nth 0 v2) 0) (equal (nth 1 v2) want)) (cat name " -O2 run: " (nth 1 v2) (nth 2 v2)))
+    (on-check-snaps td name fn p)))
+
+;; Unboxing a return slot of one function must not change the LICM register model of the others: the byte loops of the
+;; checked codec suites keep hoisting their length load, with no `reg_pressure_cap`.
+(def- test-licm-unboxed-return-slot ((td str)) -> bool (!io !fs !exec)
+  (on-check-fill td "str_to_u8_loop" "str-to-u8-loop"
+    (cat
+      "(def- str-to-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec\n"
+      "  (if (fx>= i n) out (str-to-u8-loop (u8-vec-set out i (byte s i)) s (fx+ i 1) n)))\n"
+      "(def- fill ((s str)) -> u8-vec (str-to-u8-loop (u8-vec-make (len s) 0) s 0 (len s)))\n")
+    "1196.0\n")
+  (on-check-fill td "hex_u8_loop" "hex-u8-loop"
+    (cat
+      "(def- hex-nib ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))\n"
+      "(def- hex-u8-loop ((out !u8-vec) (s str) (i i64) (n i64)) -> !u8-vec\n"
+      "  (if (fx>= i n) out\n"
+      "    (let* ((p (fxshl i 1)) (v (fxor (fxshl (hex-nib (byte s p)) 4) (hex-nib (byte s (fx+ p 1))))))\n"
+      "      (hex-u8-loop (u8-vec-set out i v) s (fx+ i 1) n))))\n"
+      "(def- fill ((s str)) -> u8-vec (let ((n (fx/ (len s) 2))) (hex-u8-loop (u8-vec-make n 0) s 0 n)))\n")
+    "1106.0\n")
+  (print "[PASS] 18. str-to-u8-loop & hex-u8-loop next to an unboxed f64 return slot -> 0 fallbacks, complete effects in TV and PGO dumps")
+  t)
+
+;; Run all 18 H3 --opt-notes test suites in an isolated temp workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
   (let* ((td (on-mktemp))
          (tr (xa-try (lambda ()
@@ -1861,8 +1935,9 @@
                          (test-m4b-obj-o1-loopvec-regressions td)
                          (test-licm-target-aware-matrix td)
                          (test-budgeted-priv-inline td)
+                         (test-licm-unboxed-return-slot td)
                          0)))))
     (on-rmrf td)
     (if (eq (at tr 0) 'ok)
-      (progn (print "[OK] opt_notes_test: ALL 17 suites PASSED") 0)
+      (progn (print "[OK] opt_notes_test: ALL 18 suites PASSED") 0)
       (progn (print (cat "[FAIL] opt_notes_test exception: " (str (at tr 1)))) 1))))
