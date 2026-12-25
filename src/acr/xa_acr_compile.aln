@@ -6,6 +6,21 @@
 ;;; 1. Lowered Handwritten-ASM Call Signature Verifier
 ;;; ============================================================================
 
+;; Native callback addresses are not Alien callees, even when the AIR types happen to match.
+;; Only the Windows manifest marks address-only roots. Preserve the ordinary ASM verifier otherwise.
+(def- xa-acr-c-call-ok (op args rets table roots-m)
+  (let ((name (xa-air-v-callee-name args)) (imps (get roots-m 'win64-imports)) (resv (get roots-m 'win64-native)))
+    (cond
+      ((and (get roots-m 'win64-user) (not (or (equal op "call.rt") (equal op "tailcall.rt")))) t)
+      ((and imps (or (equal op "call.ext") (equal op "call.ext.raw") (equal op "call.ext.ind")))
+       (if (and (not (equal op "call.ext.ind")) (stringp name) (has imps name)) t
+         (error (cat "acr-coff: disallowed external call: " (if (stringp name) name "<indirect>")))))
+      ((and (get roots-m 'win64-callbacks) (xa-acr-coff-callback-p name))
+       (error (cat "acr-coff: native callback called from AIR: " name)))
+      ((and resv (stringp name) (has resv name))
+       (error (cat "acr-coff: native import requires external call: " name)))
+      (t (xa-acr-asm-signature-ok args rets table roots-m)))))
+
 ;; Walk all instructions in one AIR-L block and fail closed on any ASM root signature mismatch.
 (def- xa-acr-c-check-asm-insts (is i n table roots-m)
   (if (fx>= i n)
@@ -13,7 +28,7 @@
     (let* ((ins (xa-air-v-inst-at is i))
            (op (xa-air-inst-op ins)))
       (if (and (xa-air-v-any-call-op-p op)
-               (not (xa-acr-asm-signature-ok (xa-air-inst-args ins)
+               (not (xa-acr-c-call-ok op (xa-air-inst-args ins)
                       (xa-o2-collect-rhss (xa-air-inst-dsts ins) nil) table roots-m)))
         (error (cat "acr-compile: ASM call signature mismatch: " (xa-air-v-callee-name (xa-air-inst-args ins))))
         (xa-acr-c-check-asm-insts is (fx+ i 1) n table roots-m)))))
@@ -28,7 +43,7 @@
            (op (xa-air-term-op term)))
       (xa-acr-c-check-asm-insts is 0 (xa-air-v-ninsts is) table roots-m)
       (if (and (or (equal op "tailcall.rt") (equal op "tailcall") (equal op "tailcall.u"))
-               (not (xa-acr-asm-signature-ok (xa-air-term-args term) rets table roots-m)))
+               (not (xa-acr-c-call-ok op (xa-air-term-args term) rets table roots-m)))
         (error (cat "acr-compile: ASM tailcall signature mismatch: " (xa-air-v-callee-name (xa-air-term-args term))))
         (xa-acr-c-check-asm-blocks bs (fx+ i 1) n table rets roots-m)))))
 
@@ -1157,6 +1172,19 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 ;;; 3b. x86-64 Android (tc-r15) ACR Relocatable Object Pipeline
 ;;; ============================================================================
 
+;; Test operands against the function's indexed static slots, not a linear scan per string operand.
+(def- xa-acr-coff-quote-ref (ops slots)
+  (cond
+    ((not (pairp ops)) nil)
+    ((and (stringp (car ops)) (has slots (car ops))) t)
+    (t (xa-acr-coff-quote-ref (cdr ops) slots))))
+
+;; Preserve the lazy quote guard on every use, including repeated references to a single slot.
+(def- xa-acr-coff-guard-quotes (ir slots acc)
+  (if (null ir) (reverse acc)
+    (let* ((ins (car ir)) (hit (and (pairp ins) (xa-acr-coff-quote-ref (cdr ins) slots))))
+      (xa-acr-coff-guard-quotes (cdr ir) slots (cons ins (if hit (cons '(9 "xa_qs_chk") acc) acc))))))
+
 ;; Compile user AIR-L functions to peepholed x86-64 IR lists for target td (tc-r15 register target), verifying the
 ;; post-RA preemption CFG when preempt-p is set. Returns (list cmod irs-rev max-frame-bytes dbg-drops dbg-refs).
 (def- xa-acr-x64-obj-compile-user (funcs fn-lbl-map data-map cmod preempt-p ra-tgt td irs mf dbg-drops dbg-refs)
@@ -1172,7 +1200,10 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
                (be-ev (if (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))) (xa-nth-safe 6 (nth 2 payload)) nil))
                (new-cmod (if (null be-ev) new-cmod0 (xa-on-cmod-add-ev new-cmod0 be-ev)))
                (ir0 (xa-peephole-for-mod (nth 0 payload) new-cmod))
-               (ir (if preempt-p (xa-acr-inline-poll-x64 ir0 (xa-air-fn-name afn) t) ir0))
+               ;; COFF initializes static pair quotes lazily. Verify the actual guarded, polled instruction stream.
+               (qsl (if (xa-tgt-coff-p td) (xa-qs-new-lbls (xa-cmod-xcmquos new-cmod) (xa-cmod-xcmquos cmod) new-cmod nil) nil))
+               (ir1 (if (null qsl) ir0 (xa-acr-coff-guard-quotes ir0 (xa-obj-x64-str-set qsl (map)) nil)))
+               (ir (if preempt-p (xa-acr-inline-poll-x64 ir1 (xa-air-fn-name afn) t) ir1))
                (jtbl-map (if preempt-p
                            (xa-acr-extract-jtbls (xa-cmod-xcmdata new-cmod) old-data nil (map))
                            nil))
@@ -1411,6 +1442,345 @@ $x12(call\"rt_acr_lib_precheck\")(progn(call-void\"rt_lib_lock_acquire\")($x48(s
 ;; Wrapper over `xa-acr-compile-x64-obj-td-fpc-on` with opt-notes disabled.
 (def- xa-acr-compile-x64-obj-td-fpc (forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract) (!jit !io !try)
   (xa-acr-compile-x64-obj-td-fpc-on forms td o2-p preempt-p lib-p lib-pfx nursery-bytes fp-contract nil))
+
+;;; ============================================================================
+;;; Private standalone Windows ACR builder. No CLI, default manifest or ELF fallback.
+;;; ============================================================================
+
+;; Check the expanded definition actually called by the zero-argument Windows main bridge.
+(def- xa-acr-coff-entry (mod labels)
+  (let* ((name (cond ((has labels "xa-cli-main") "xa-cli-main") ((has labels "main") "main") (t nil)))
+         (rec (if name (get (xa-cmod-xcmfuns mod) name) nil)))
+    (if (and name (not (and (pairp rec) (equal (nth 1 rec) 0))))
+      (error (cat "Win64 entry must take zero arguments: " name))
+      name)))
+
+;; An inlined hook can silently execute the stub body instead of reaching the ACR pass. Only if a hook
+;; disappeared, check the original expanded call graph once, excluding unrelated library helpers.
+(def- xa-acr-coff-check-dropped (fns kept mod entry reachable)
+  (if (null fns) t
+    (let* ((fn (car fns)) (nm (xa-air-fn-name fn)) (hk (if (has kept nm) nil (xa-acr-p-hook-info nm)))
+           (live (if (and hk (null reachable))
+                   (xa-air-shake-seed2-u (if entry (list entry) nil) nil (xa-cmod-xcmtops mod)
+                     (xa-cmod-xcmfuns mod) (map) nil 0)
+                   reachable)))
+      (if (and hk (has live nm))
+        (let ((_stub (xa-acr-p-check-hook-stub fn hk))) (error (cat "acr-coff: hook eliminated before rewrite: " nm)))
+        (xa-acr-coff-check-dropped (cdr fns) kept mod entry live)))))
+
+;; The generic pass retains the pre-rewrite fdatasync closure. Only the private Windows
+;; route currently supplies its replacement independently of the Unix closure inventory.
+(def- xa-acr-coff-live-clos (refs acc)
+  (cond ((null refs) (reverse acc))
+        ((equal (car refs) "rt_clo_fd_fdatasync") (xa-acr-coff-live-clos (cdr refs) acc))
+        (t (xa-acr-coff-live-clos (cdr refs) (cons (car refs) acc)))))
+
+;; Keep just the standalone entry, initializers and their transitive call, tail and closure targets.
+;; The shared AIR walker follows both code and closure labels; drop the corresponding dead lambda records too.
+(def- xa-acr-coff-user (s1)
+  (let* ((labels (nth 1 s1)) (mod (nth 2 s1)) (lmod (nth 4 s1)) (ffi (xa-cmod-ffi mod))
+         (entry (xa-acr-coff-entry mod labels))
+         (_mode (if (or (xa-cmod-otel-p mod) (xa-cmod-sandbox-p mod) (xa-ffi-has-foreign-entry-p mod)
+                        (and (pairp ffi) (pairp (car ffi))) (xa-ffi-cmod-ind-used-p mod))
+                  (error "acr-coff: unsupported instrumentation or foreign interface") t))
+         (live (xa-be-wasm-shake-user-lmod lmod mod (car s1) (put labels '__on-p nil) nil nil))
+         (fns (xa-air-mod-funcs live))
+         (kept (xa-obj-kept-flbls fns labels (map)))
+         (_stubs (xa-acr-coff-check-dropped (xa-air-mod-funcs lmod) (xa-air-fn-name-set fns (map)) mod entry nil))
+         (m1 (xa-air-filter-shaken-funord mod (xa-air-mod-funcs lmod) fns))
+         (m2 (xa-cmod-upd m1 :data (xa-filter-xcmdata-live (xa-cmod-xcmdata m1) kept)))
+         (refs (xa-air-rt-collect-bclo-refs live m2))
+         (_jit (if (and (nth 5 s1) (xa-air-m4b-mod-uses-jit-p live refs)) (error "acr-coff: JIT is unsupported") t))
+         (pass (xa-acr-audit-and-rewrite-mod live m2 refs t)))
+    (list (car pass) m2 (xa-acr-coff-live-clos (cadr pass) nil) (xa-obj-pick-entry-lbl labels))))
+
+;; Derive both closure identity and arity from the same builtin table used for lowering. Hook stubs
+;; have no closure form. Never derive a user-facing ABI from the supplied runtime manifest.
+(def- xa-acr-coff-add-hooks (names builtins acc)
+  (if (null names) acc
+    (let* ((s (car names)) (bi (get builtins (cat "__acr_b_" s)))
+           (h (if bi bi (xa-acr-p-hook-info (cat "__acr_rt_" s)))))
+      (if (null h) (error (cat "acr-coff: unknown Windows hook: " s))
+        (let* ((sig (list (car h) (xa-air-l-n-vals (nth 2 h) nil) '("val"))) (m (put acc (car h) sig)))
+          (xa-acr-coff-add-hooks (cdr names) builtins (if bi (put m (cadr bi) sig) m)))))))
+
+;; Map each permitted machine reference to its exact AIR routine signature. Polls, specialized
+;; sends, deadline receives and clocks are direct rewrites with no builtin closure entry.
+(def- xa-acr-coff-hooks ()
+  (xa-acr-coff-add-hooks
+    '("self" "spawn" "spawn_link" "send" "recv" "recv_timeout" "recv_mbox_raw" "recv_i64_vec" "recv_f64_vec"
+      "link" "unlink" "monitor" "demonitor" "trap_exit" "exit_signal" "pid_alive" "make_ref" "future" "force"
+      "pmap" "pmap_vec" "pfold" "par_run" "monotonic_ns" "tcp_listen" "tcp6_listen" "tcp_accept" "tcp_connect"
+      "tcp6_connect" "tcp_read" "tcp_write" "tcp_peer_addr" "tcp_owner_cas" "tcp_close" "udp_bind" "udp_send_to"
+      "udp_recv_from" "udp_close" "read_file" "write_file" "append_file" "bytes_write_file" "sys_stat" "sys_mkdir"
+      "sys_rename" "sys_unlink" "sys_lstat" "sys_getcwd" "sys_readdir" "fd_fdatasync")
+    (xa-acr-all-bclo-fn-lbls (map))
+    (xa-acr-index-asm-roots (xa-acr-parse-sigs
+      "rt_acr_poll_slow:: rt_acr_send_move:vv:v rt_acr_recv_deadline:v:v rt_acr_sys_time_ns::v rt_acr_sys_wall_seconds::v") (map))))
+
+;; Reject synchronous stock I/O, including specialized print calls and first-class aliases. These paths
+;; must stay closed until routed through Windows dirty operations, not the stock Windows PAL.
+(def- xa-acr-coff-stock-denied (s)
+  (or (string-eq-at s 0 "fd_") (string-eq-at s 0 "print") (string-eq-at s 0 "write_")
+      (string-eq-at s 0 "read_") (string-eq-at s 0 "proc_") (string-eq-at s 0 "uring_")
+      (string-eq-at s 0 "shm_") (string-eq-at s 0 "node_") (string-eq-at s 0 "unix_")
+      (string-eq-at s 0 "mmap_") (string-eq-at s 0 "ffi_") (string-eq-at s 0 "xa_jit_")
+      (equal s "secret_slot_from_ffi") (equal s "bytes_write_file") (equal s "append_file") (equal s "make_pid")
+      (and (string-eq-at s 0 "sys_") (not (equal s "sys_argv")) (not (equal s "sys_random_bytes")))))
+
+;; Inspect resolved machine references, not source spellings: tails, closure labels and optional hooks
+;; share the same policy, but a user function named like a builtin has its own mangled label.
+(def- xa-acr-coff-check-refs (refs hooks)
+  (if (null refs) t
+    (let* ((s (car refs)) (n (len s))
+           (bad (cond
+                  ((string-eq-at s 0 "rt_acr_") (not (has hooks s)))
+                  ((or (string-eq-at s 0 "rt_ffi_") (string-eq-at s 0 "rt_fbip_ffi_")) t)
+                  ((string-eq-at s 0 "rt_b_") (xa-acr-coff-stock-denied (sub s 5 n)))
+                  ((string-eq-at s 0 "rt_clo_") (xa-acr-coff-stock-denied (sub s 7 n)))
+                  (t nil))))
+      (if bad (error (cat "acr-coff: unsupported Windows user target: " s))
+        (xa-acr-coff-check-refs (cdr refs) hooks)))))
+
+;; Replaced stock imports are neither available for external calls nor reusable as internal labels.
+(def- xa-acr-coff-replaced-imports ()
+  '("SleepConditionVariableSRW" "AcquireSRWLockExclusive" "ReleaseSRWLockExclusive" "WakeAllConditionVariable" "WSAPoll"))
+
+;; Subtract after merging, so a stale overlay cannot authorize a replaced API either.
+(def- xa-acr-coff-exclude (names m)
+  (if (null names) m (xa-acr-coff-exclude (cdr names) (del m (car names)))))
+
+;; Only the target-selected PAL and native bridges authorize imports, never the supplied manifest.
+(def- xa-acr-coff-imports ()
+  (xa-acr-coff-exclude (xa-acr-coff-replaced-imports)
+    (xa-obj-x64-str-set (xa-air-rt-pal-win-import-names)
+      (xa-obj-x64-str-set (xa-acr-win-wait-import-names)
+        (xa-obj-x64-str-set (xa-acr-win-fiber-imports)
+          (xa-obj-x64-str-set '("SetLastError" "CreateThread" "WaitForSingleObject") (map)))))))
+
+;; Reserved native names include both allowlisted imports and replaced stock APIs.
+(def- xa-acr-coff-native-names (imports)
+  (xa-obj-x64-str-set (xa-acr-coff-replaced-imports) imports))
+
+;; Reject any optional routine, entry alias, assembly label or data symbol that reuses a reserved import.
+(def- xa-acr-coff-check-reserved (names native)
+  (cond
+    ((null names) t)
+    ((has native (car names))
+     (error (cat "acr-coff: reserved native symbol defined: " (car names))))
+    (t (xa-acr-coff-check-reserved (cdr names) native))))
+
+;; These two Win32 callbacks receive RCX, not the Alien first argument register.
+(def- xa-acr-coff-callback-p (s)
+  (or (equal s "rt_acr_win_scheduler_start") (equal s "rt_acr_win_actor_start")))
+
+;; Require statically named control transfers and checked instructions, not indirect calls or
+;; opaque bytes. Allow LEA of a callback for the Win32 API but never a branch into it.
+(def- xa-acr-coff-check-asm (xs)
+  (if (null xs) t
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((or (and (fx>= op 46) (fx<= op 49)) (eq op 53) (eq op 59) (eq op 60) (eq op 70) (eq op 71) (eq op 150)
+             (eq op 177) (eq op 178) (and (fx>= op 227) (fx<= op 234)) (eq op 237)
+             (and (fx>= op 421) (fx<= op 434)) (eq op 439))
+         (error "acr-coff: forbidden instruction or raw bytes in Windows assembly"))
+        ((or (and (or (eq op 7) (eq op 8) (eq op 9) (eq op 17)) (xa-acr-coff-callback-p (nth 1 ins)))
+             (and (or (eq op 5) (eq op 6) (eq op 16)) (xa-acr-coff-callback-p (nth 2 ins))))
+         (error "acr-coff: native callback is address-only"))
+        (t (xa-acr-coff-check-asm (cdr xs)))))))
+
+;; Match the complete descriptor, including the exact code relocation, arity, environment and self.
+;; An ordinary quad-label relocation must not turn a native callback into an Alien closure either.
+(def- xa-acr-coff-closures (xs hooks sigs aligned acc)
+  (if (null xs) acc
+    (let* ((ins (car xs)) (op (car ins)) (s (if (or (eq op 0) (eq op 47)) (nth 1 ins) nil)))
+      (cond
+        ((and (eq op 0) (string-eq-at s 0 "rt_acr_clo_"))
+         (let* ((sig (get hooks s))
+                (want (if sig (reverse (xa-rt-data-bclo s (car sig) (xa-list-len (cadr sig)) nil)) nil)))
+           (if (and sig aligned (equal (xa-air-l-take-n xs 6 nil) (cdr want)) (equal (get sigs (car sig)) sig))
+             (xa-acr-coff-closures (cdr xs) hooks sigs aligned (put acc s t))
+             (error (cat "acr-coff: invalid closure ABI: " s)))))
+        ((and (eq op 47) (xa-acr-coff-callback-p s)) (error "acr-coff: native callback in static data"))
+        (t (xa-acr-coff-closures (cdr xs) hooks sigs
+             (or (eq op 50) (eq op 51) (and aligned (or (eq op 0) (eq op 46) (eq op 47)))) acc))))))
+
+;; Check every reserved definition as well as live machine references. The generic manifest already
+;; matched sigs to actual AIR routine headers; aliases, unsigned assembly and data cannot stand in.
+(def- xa-acr-coff-check-hooks (names hooks sigs closures)
+  (if (null names) t
+    (let* ((s (car names)) (sig (get hooks s)))
+      (cond
+        ((and (string-eq-at s 0 "rt_acr_clo_") (not (has closures s)))
+         (error (cat "acr-coff: invalid closure ABI: " s)))
+        ((and sig (not (equal (get sigs (car sig)) sig))) (error (cat "acr-coff: invalid hook ABI: " s)))
+        (t (xa-acr-coff-check-hooks (cdr names) hooks sigs closures))))))
+
+;; A switch-only fixture is sufficient for the standalone route harness. Any additional fiber
+;; entry must come from the switch bundle and carry the exact compiler-owned root signature.
+(def- xa-acr-coff-check-fibers (ks canonical roots defs sw)
+  (if (null ks) t
+    (let ((s (car ks)))
+      (if (and (has defs s) (not (and (has sw s) (equal (get roots s) (get canonical s)))))
+        (if (equal s "rt_acr_ctx_switch") (error "acr-coff: missing or invalid GC, poll or switch ABI")
+          (error (cat "acr-coff: invalid fiber ABI: " s)))
+        (xa-acr-coff-check-fibers (cdr ks) canonical roots defs sw)))))
+
+;; The native switch is a separate forward IR dependency. Validate the combined namespace and the
+;; implicit GC, slow-poll and context-switch ABIs, even when the user program never spawns an actor.
+(def- xa-acr-coff-prepare (man switch-ir td)
+  (if (not (and (xa-air-proper-list-p man) (equal (xa-list-len man) 9) (pairp switch-ir)))
+    (error "acr-coff: Windows manifest and switch required")
+    (let* ((sw (xa-norm-insts switch-ir))
+           (all (xa-acr-mk-manifest (xa-acr-man-name man) (xa-acr-man-rt-forms man) (nth 2 man)
+                  (xa-acr-man-bridge-map man) (xa-append-fast (xa-acr-man-extra-asm-ir man) sw)
+                  (xa-acr-man-asm-roots man) (nth 6 man) (xa-acr-man-data-labels man) (nth 8 man)))
+           (pr (xa-acr-win-prepare-manifest-td all td)) (vr (car pr)))
+      (cond
+        ((not (xa-acr-ok-p vr)) (error (cdr vr)))
+        ((xa-acr-man-bridge-map man) (error "acr-coff: unexpected user bridge map"))
+        (t (let* ((v (cdr vr)) (sigs (xa-acr-index-asm-roots (nth 2 man) (map)))
+                  (roots (xa-acr-index-asm-roots (xa-acr-man-asm-roots man) (map)))
+                  (sw-defs (xa-obj-x64-collect-defs sw (map)))
+                  (defs (xa-obj-x64-collect-defs (nth 4 v) (xa-obj-x64-collect-defs (nth 5 v)
+                          (xa-o2-total-candset-loop (car v) (nth 3 v)))))
+                  (hooks (xa-acr-coff-hooks))
+                  (closures (xa-acr-coff-closures (nth 5 v) hooks sigs t (map)))
+                  (_asm (xa-acr-coff-check-asm (nth 4 v)))
+                  (_resv (xa-acr-coff-check-reserved (map-keys defs) (xa-acr-coff-native-names (xa-acr-coff-imports))))
+                  (_fibers (xa-acr-coff-check-fibers (xa-acr-win-fiber-roots)
+                             (xa-acr-index-asm-roots (xa-acr-win-fiber-sigs) (map)) roots defs sw-defs)))
+             (if (and (equal (get sigs "rt_acr_gc_run") '("rt_acr_gc_run" nil nil))
+                      (equal (get sigs "rt_acr_poll_slow") '("rt_acr_poll_slow" nil nil))
+                      (has sw-defs "rt_acr_ctx_switch"))
+               (let ((_abi (xa-acr-coff-check-hooks (map-keys defs) hooks sigs closures)))
+                 (list v (cdr pr) sigs (put roots 'win64-callbacks t) hooks closures))
+               (error "acr-coff: missing or invalid GC, poll or switch ABI"))))))))
+
+;; Verify all privileged bodies and bridge calls before shaking. References from the native callback
+;; bridges and static data are roots, not just calls from the user module.
+(def- xa-acr-coff-optional (man switch-ir td user-fns labels refs imports)
+  (let* ((pr (xa-acr-coff-prepare man switch-ir td)) (v (car pr)) (stock (cadr pr)) (targets (nth 2 pr))
+         (data (nth 0 v)) (forms (nth 1 v)) (asm (nth 4 v))
+         (_policy (xa-acr-coff-check-refs refs (nth 4 pr)))
+         (_abi (xa-acr-coff-check-hooks refs (nth 4 pr) targets (nth 5 pr)))
+         (sigs (xa-acr-win-alias-rets forms (xa-acr-merge-map (nth 2 v) (nth 2 stock))))
+         (lbls (xa-acr-merge-map (nth 3 v) (nth 3 stock)))
+         (alias-sigs (xa-acr-win-overlay-abis forms targets))
+         (all (xa-air-l-fix-effects-opts (xa-air-rt-lower-routines forms td sigs) t))
+         (calls (xa-acr-merge-map (nth 3 pr) (xa-acr-merge-map alias-sigs (nth 5 stock))))
+         (native (xa-acr-coff-native-names imports))
+         (_calls (xa-acr-c-check-asm-calls-m all (put (put calls 'win64-imports imports) 'win64-native native)))
+         (_user (xa-acr-c-check-asm-calls-m user-fns (put alias-sigs 'win64-user t)))
+         (name (xa-acr-man-name man))
+         (ver (xa-acr-verify-mod-par (xa-air-mk-mod name data all '("privileged")) t))
+         (_ok (if (car ver) t (error (cat "acr-coff: optional AIR verification failed: " (xa-be-x64-join-errs (cadr ver))))))
+         (ar (xa-acr-scan-x64-asm-refs asm nil))
+         ;; Callback calls originate in native assembly, so the AIR call-site verifier cannot see them.
+         (_worker (if (and (or (has (nth 3 pr) "rt_acr_win_scheduler_start") (xa-acr-refs-has-p "rt_acr_worker_entry" ar))
+                           (not (equal (get targets "rt_acr_worker_entry") '("rt_acr_worker_entry" ("i64") nil))))
+                    (error "acr-coff: invalid worker entry ABI") t))
+         (_actor (if (and (or (has (nth 3 pr) "rt_acr_win_actor_start") (xa-acr-refs-has-p "rt_acr_actor_entry" ar))
+                          (not (equal (get targets "rt_acr_actor_entry") '("rt_acr_actor_entry" nil nil))))
+                   (error "acr-coff: invalid actor entry ABI") t))
+         (sh (xa-acr-shake-opt-bundle forms (nth 5 v) ar (xa-acr-add-core-opt-roots t refs) labels td))
+         (fns (xa-be-wasm-filter-air-fns all (nth 2 sh) nil)))
+    (list (xa-air-mk-mod name data fns '("privileged")) lbls asm (nth 1 sh) ar stock)))
+
+;; Check the single resolved GC call in the two-root r15 trampoline, not just the presence of a GC label.
+(def- xa-acr-coff-check-gc (xs in-entry seen)
+  (cond
+    ((null xs) (if seen t (error "acr-coff: missing ACR GC call")))
+    ((eq (caar xs) 0) (xa-acr-coff-check-gc (cdr xs) (equal (cadr (car xs)) "rt_gc_entry") seen))
+    ((equal (car xs) '(9 "rt_acr_gc_run"))
+     (if (and in-entry (not seen)) (xa-acr-coff-check-gc (cdr xs) in-entry t)
+       (error "acr-coff: misplaced or duplicate ACR GC call")))
+    (t (xa-acr-coff-check-gc (cdr xs) in-entry seen))))
+
+;; Check definitions before BSS extraction so a moved label cannot mask an import or another definition.
+(def- xa-acr-coff-emit (code data td ur imports)
+  (let* ((defs (xa-obj-x64-collect-defs data (xa-obj-x64-collect-defs code (put (map) "xa_bss_base" t))))
+         (reserved (xa-obj-x64-str-set (xa-acr-coff-replaced-imports) (put imports "xa_bss_base" t)))
+         (_dup (xa-obj-x64-check-dup-labels data defs (xa-obj-x64-check-dup-labels code defs reserved)))
+         (exts (xa-obj-x64-collect-exts code defs (map) nil))
+         (_allowed (xa-obj-check-exts exts imports))
+         (sp (xa-rt-bss-split data 0 49)) (bss (cddr sp)) (globals '("main"))
+         (_dbg (xa-acr-c-check-obj-scope-dbg (nth 3 ur) (nth 4 ur) code (car sp) bss globals))
+         (opts (list (cons 'lib-p nil) (cons 'lib-pfx "") (cons 'rt-bss-labels bss)
+                     (cons 'tc-r15 t) (cons 'win64 t) (cons 'target td)))
+         (bundle (xa-emit-x64-obj-bundle-opts code (car sp) (cadr sp) globals exts opts)))
+    (xa-obj-coff-emit (xa-obj-mark-ro-ok (xa-obj-leaf-attach bundle code "x86-64" nil)))))
+
+;; CRC and SHA-NI leaves clobber Win64 nonvolatile XMM registers; the CRC probe also pushes
+;; mid-body. The zero-initialized feature word itself is safe without that probe.
+(def- xa-acr-coff-check-leaves (names refs)
+  (cond
+    ((null names) t)
+    ((has refs (car names)) (error (cat "acr-coff: unavailable Windows leaf: " (car names))))
+    (t (xa-acr-coff-check-leaves (cdr names) refs))))
+
+;; Reject unsafe leaves before emission, even in untaken branches. Select the scalar byte copy.
+(def- xa-acr-coff-tramps (refs)
+  (xa-acr-coff-check-leaves '("rt_crc32c_hw" "rt_x64_detect_sse42" "rt_sha256_blocks_shani"
+                              "rt_sha1_blocks_shani" "rt_clone_thread") refs)
+  (xa-obj-x64-tramps-shaken t nil t nil nil t nil (put refs '__xa_os_copy t) nil))
+
+;; Assemble stock Win64 startup, quote initialization, live trampolines and PAL data around the
+;; checked Windows runtime. Never use the pthread swap or append the SysV ACR hardware leaves.
+(def- xa-acr-coff-finish (td top-fn entry ur opt rr or1 bclos tbl imports on-p user-fns)
+  (let* ((u-irs (reverse (nth 1 ur))) (asm (nth 2 opt)) (mf (nth 2 ur))
+         (acr-data (cons (list (xa-op-id "align8")) (xa-acr-c-patch-max-frame (nth 3 opt) mf nil)))
+         (ipr (xa-obj-coff-init-program-ir-qs (car or1) top-fn t)) (modf (car ipr)) (init (cadr ipr))
+         (udata (xa-append-fast acr-data (xa-air-m4b-user-data-qs modf (nth 2 ipr))))
+         (brefs (xa-air-m4b-merge-bclos bclos (xa-air-rt-collect-bclo-refs-with nil modf tbl)))
+         (rt-irs (xa-append-fast (cdr rr) (cdr or1)))
+         (pre (xa-obj-x64-add-bundle-refs entry nil nil nil init rt-irs u-irs brefs tbl
+                (xa-obj-x64-collect-ref-lbls asm (xa-obj-x64-collect-ref-lbls udata (map)))))
+         (base (xa-acr-coff-tramps pre))
+         (tramps (xa-acr-c-gc-run-gate-x64 base nil nil nil nil))
+         (_gc (xa-acr-coff-check-gc tramps nil nil))
+         (code (xa-norm-insts (xa-obj-flatten-irs-rev
+                 (list entry tramps asm (xa-obj-flatten-irs-rev rt-irs nil) (xa-obj-flatten-irs-rev u-irs nil) init) nil)))
+         (live (xa-obj-x64-collect-ref-lbls tramps pre))
+         (rt (xa-air-m4b-rt-data-shaken-tbl brefs nil live tbl))
+         (pal (xa-obj-x64-shake-pal-data (xa-air-m4b-rt-data-pal-for td) live nil nil nil))
+         (data (xa-norm-insts (xa-append-fast rt (xa-append-fast pal udata))))
+         (result (cons (xa-acr-coff-emit code data td ur imports) (xa-cmod-ffi modf))))
+    (if on-p (list result user-fns (xa-on-cmod-get-ev modf)) result)))
+
+;; Internal harness only. Supply the target-selected manifest without the switch bodies, but with their
+;; asm-root signatures. The result follows the x64 object ABI, including optional inline notes.
+(def- xa-acr-compile-win64-obj (forms td o2-p nursery-bytes fp-contract on-p man switch-ir) (!jit !io !try)
+  (let* ((_td (if (equal td (xa-tgt-lookup "x86-64-pc-windows-msvc")) t (error "acr-coff: expected Windows x64 target")))
+         (_opts (if (and (or (null o2-p) (eq o2-p t)) (or (null on-p) (eq on-p t))
+                         (or (equal fp-contract "fast") (equal fp-contract "off") (null fp-contract))
+                         (numberp nursery-bytes) (not (f64p nursery-bytes)) (>= nursery-bytes 65536)
+                         (<= nursery-bytes 1073741824) (eq (fxand nursery-bytes 4095) 0))
+                  t (error "acr-coff: invalid object options")))
+         (s1 (xa-air-m4b-stage1-user-mt-fpc-on forms "all" t t o2-p (xa-mt-opts-mk td t nil "" nil nil) t fp-contract on-p))
+         (user (xa-acr-coff-user s1)) (fns (xa-air-mod-funcs (car user))) (mod (nth 1 user))
+         (labels (xa-acr-all-bclo-fn-lbls (nth 1 s1))) (ra (xa-air-ra-target-for-x64-td td))
+         (ur (xa-acr-x64-obj-compile-user fns labels (nth 3 s1) mod t ra td nil 4096 nil nil))
+         (refs (xa-obj-x64-irs-rt-refs (nth 1 ur) (map) (nth 2 user)))
+         (imports (xa-acr-coff-imports)) (opt (xa-acr-coff-optional man switch-ir td fns labels refs imports))
+         (om (car opt)) (ofns (xa-air-mod-funcs om)) (odata (xa-air-mod-data om))
+         (tbl (xa-air-rt-bclo-table))
+         (brefs (xa-air-m4b-merge-bclos (nth 2 user) (xa-air-rt-collect-bclo-refs-with om (car ur) tbl)))
+         (flbls (xa-be-a64-collect-bclo-flbls brefs tbl nil))
+         (more (xa-air-rt-shake-scan-mod-fns ofns (xa-rev-prepend (nth 4 opt) refs)))
+         (roots (xa-obj-rt-roots-for-opts (car ur) nil nil nil nil more flbls))
+         (rp (xa-acr-win-lower-stock td (nth 5 opt) (cons "rt_acr_win_clock_init" roots))) (rm (car rp))
+         (rd (xa-air-mod-data rm)) (rmod (xa-air-preintern-data-loop rd (car ur)))
+         (rr (xa-obj-x64-compile-rt-td (xa-air-mod-funcs rm) (nth 1 rp) (xa-air-build-data-map-loop rd (map)) rmod ra td))
+         (or1 (xa-obj-x64-compile-fns-td ofns (nth 1 opt) (xa-air-build-data-map-loop odata (map))
+                (xa-air-preintern-data-loop odata (car rr)) ra td nil))
+         (bclos (xa-air-m4b-merge-bclos brefs (xa-air-rt-collect-bclo-refs-with rm (car ur) tbl)))
+         ;; Initialize QPC before even the main TC can consult a deadline. The normal failure
+         ;; epilogue needs the original fixed frame, before any Alien root slots are pushed.
+         (entry (xa-obj-ir-insert-after (xa-be-x64-emit-x64-c-main-td (nth 3 user) td nursery-bytes)
+                  '(9 "rt_pal_init_fsgsbase")
+                  '((9 "rt_acr_win_clock_init") (10 0 0) (5 "ne" ".Lx64_cmain_fail")) nil)))
+    (xa-acr-coff-finish td (car s1) entry ur opt rr or1 bclos tbl imports on-p fns)))
 
 ;; CLI entrypoint compiling an x86-64 Android ACR source file to a relocatable ELF64 .o with inline opt-notes capture.
 (def xa-acr-compile-x64-obj-cli () (!io !fs !try !jit)
