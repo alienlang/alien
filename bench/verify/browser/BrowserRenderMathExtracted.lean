@@ -359,12 +359,128 @@ def browser_render_math_lerp_q16 (__xal_var_a : AVal) (__xal_var_b : AVal) (__xa
 @[simp] def browser_render_math_lerp_q16_typed (__xal_var_a : Int) (__xal_var_b : Int) (__xal_var_t_45_q16 : Int) : Int :=
   (browser_render_math_clamp_px_typed (aFxAddInt __xal_var_a (aFxShrInt (aFxMulInt (aFxSubInt __xal_var_b __xal_var_a) __xal_var_t_45_q16) 16)) 0 255)
 
+/-- Alien type: (own : Int) -> (v : Int) -> Int -/
+def browser_render_math_ctr_pack (__xal_var_own : AVal) (__xal_var_v : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_own) (aGuard (aIn61 __xal_var_v) (aRet61 (aFxAdd __xal_var_v (aFxOr (aFxShl __xal_var_own (AVal.int 33)) (AVal.int 4294967296))))))
+
+def browser_render_math_ctr_pack_int (__xal_var_own : Int) (__xal_var_v : Int) : Int :=
+  (aFxAddInt __xal_var_v (aFxOrInt (aFxShlInt __xal_var_own 33) 4294967296))
+
+@[simp] def browser_render_math_ctr_pack_typed (__xal_var_own : Int) (__xal_var_v : Int) : Int :=
+  (aFxAddInt __xal_var_v (aFxOrInt (aFxShlInt __xal_var_own 33) 4294967296))
+
+/-- Alien type: (w : Int) -> Int -/
+def browser_render_math_ctr_own (__xal_var_w : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aRet61 (aFxShr __xal_var_w (AVal.int 33))))
+
+def browser_render_math_ctr_own_int (__xal_var_w : Int) : Int :=
+  (aFxShrInt __xal_var_w 33)
+
+@[simp] def browser_render_math_ctr_own_typed (__xal_var_w : Int) : Int :=
+  (aFxShrInt __xal_var_w 33)
+
+/-- Alien type: (w : Int) -> Int -/
+def browser_render_math_ctr_val (__xal_var_w : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aRet61 (aFxSub (aFxAnd __xal_var_w (AVal.int 8589934591)) (AVal.int 4294967296))))
+
+def browser_render_math_ctr_val_int (__xal_var_w : Int) : Int :=
+  (aFxSubInt (aFxAndInt __xal_var_w 8589934591) 4294967296)
+
+@[simp] def browser_render_math_ctr_val_typed (__xal_var_w : Int) : Int :=
+  (aFxSubInt (aFxAndInt __xal_var_w 8589934591) 4294967296)
+
+/-- Alien type: (w : Int) -> (cur : Int) -> (nv : Int) -> Int -/
+def browser_render_math_ctr_set (__xal_var_w : AVal) (__xal_var_cur : AVal) (__xal_var_nv : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_w) (aGuard (aIn61 __xal_var_cur) (aGuard (aIn61 __xal_var_nv) (aRet61 (aFxAdd (aFxSub __xal_var_w __xal_var_cur) __xal_var_nv)))))
+
+def browser_render_math_ctr_set_int (__xal_var_w : Int) (__xal_var_cur : Int) (__xal_var_nv : Int) : Int :=
+  (aFxAddInt (aFxSubInt __xal_var_w __xal_var_cur) __xal_var_nv)
+
+@[simp] def browser_render_math_ctr_set_typed (__xal_var_w : Int) (__xal_var_cur : Int) (__xal_var_nv : Int) : Int :=
+  (aFxAddInt (aFxSubInt __xal_var_w __xal_var_cur) __xal_var_nv)
+
+/-- Alien type: (k : Int) -> (cc : Int) -> Int -/
+def browser_render_math_aux_step (__xal_var_k : AVal) (__xal_var_cc : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_k) (aGuard (aIn61 __xal_var_cc) (aRet61 (if aTruth (aFxGt __xal_var_k (AVal.int 2)) then (aFxAdd __xal_var_cc __xal_var_k) else (if aTruth (aFxGt __xal_var_k (AVal.int 0)) then (aFxAdd __xal_var_cc (AVal.int 1)) else __xal_var_cc)))))
+
+@[simp] def browser_render_math_aux_step_typed (__xal_var_k : Int) (__xal_var_cc : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_k) > (aFxWrap 2) then (aFxAddInt __xal_var_cc __xal_var_k) else (if _h : (aFxWrap __xal_var_k) > (aFxWrap 0) then (aFxAddInt __xal_var_cc 1) else __xal_var_cc))
+
+/-- Alien type: (cc : Int) -> Int -/
+def browser_render_math_aux_cnt (__xal_var_cc : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cc) (aRet61 (aFxAnd __xal_var_cc (AVal.int 65535))))
+
+def browser_render_math_aux_cnt_int (__xal_var_cc : Int) : Int :=
+  (aFxAndInt __xal_var_cc 65535)
+
+@[simp] def browser_render_math_aux_cnt_typed (__xal_var_cc : Int) : Int :=
+  (aFxAndInt __xal_var_cc 65535)
+
+/-- Alien type: (cc : Int) -> Bool -/
+def browser_render_math_aux_full_p (__xal_var_cc : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cc) (aFxGt (aFxAnd __xal_var_cc (AVal.int 4194304)) (AVal.int 0)))
+
+@[simp] def browser_render_math_aux_full_p_typed (__xal_var_cc : Int) : Bool :=
+  (decide ((aFxWrap (aFxAndInt __xal_var_cc 4194304)) > (aFxWrap 0)))
+
+/-- Alien type: (cc : Int) -> Bool -/
+def browser_render_math_vars_full_p (__xal_var_cc : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_cc) (aFxGt (aFxAnd __xal_var_cc (AVal.int 2147483648)) (AVal.int 0)))
+
+@[simp] def browser_render_math_vars_full_p_typed (__xal_var_cc : Int) : Bool :=
+  (decide ((aFxWrap (aFxAndInt __xal_var_cc 2147483648)) > (aFxWrap 0)))
+
+/-- Alien type: (y : Int) -> (y0 : Int) -> (lo : Int) -> (rad : Int) -> Int -/
+def browser_render_math_cap_off (__xal_var_y : AVal) (__xal_var_y0 : AVal) (__xal_var_lo : AVal) (__xal_var_rad : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_y) (aGuard (aIn61 __xal_var_y0) (aGuard (aIn61 __xal_var_lo) (aGuard (aIn61 __xal_var_rad) (aRet61 (if aTruth (aFxLe __xal_var_y __xal_var_y0) then __xal_var_lo else (let __xal_var_d := (aFxSub __xal_var_y __xal_var_y0); (if aTruth (aFxLt __xal_var_d (AVal.int 0)) then __xal_var_rad else (browser_render_math_clamp_px __xal_var_d __xal_var_lo __xal_var_rad)))))))))
+
+@[simp] def browser_render_math_cap_off_typed (__xal_var_y : Int) (__xal_var_y0 : Int) (__xal_var_lo : Int) (__xal_var_rad : Int) : Int :=
+  (if _h : (aFxWrap __xal_var_y) <= (aFxWrap __xal_var_y0) then __xal_var_lo else (let __xal_var_d := (aFxSubInt __xal_var_y __xal_var_y0); (if _h : (aFxWrap __xal_var_d) < (aFxWrap 0) then __xal_var_rad else (browser_render_math_clamp_px_typed __xal_var_d __xal_var_lo __xal_var_rad))))
+
+/-- Alien type: (v : Int) -> Bool -/
+def browser_render_math_ipv4_private_p (__xal_var_v : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_v) ((fun __xal_var_a __xal_var_p __xal_var_c => (let __xal_or := (aFxEq __xal_var_a (AVal.int 0)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_a (AVal.int 10)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_a (AVal.int 127)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxGe __xal_var_a (AVal.int 224)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq (aFxShr __xal_var_v (AVal.int 22)) (AVal.int 401)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq (aFxShr __xal_var_v (AVal.int 20)) (AVal.int 2753)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq (aFxShr __xal_var_v (AVal.int 17)) (AVal.int 25353)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 43518)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_p (AVal.int 49320)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_v (AVal.int 2822734096)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_c (AVal.int 12582912)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_c (AVal.int 12582914)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_c (AVal.int 12605539)); if aTruth __xal_or then __xal_or else (let __xal_or := (aFxEq __xal_var_c (AVal.int 12989284)); if aTruth __xal_or then __xal_or else (aFxEq __xal_var_c (AVal.int 13303921))))))))))))))))) (aFxShr __xal_var_v (AVal.int 24)) (aFxShr __xal_var_v (AVal.int 16)) (aFxShr __xal_var_v (AVal.int 8))))
+
+def browser_render_math_ipv4_private_p_typed (__xal_var_v : Int) : Bool :=
+  (let __xal_pb_0 := (aFxShrInt __xal_var_v 24); (let __xal_pb_1 := (aFxShrInt __xal_var_v 16); (let __xal_pb_2 := (aFxShrInt __xal_var_v 8); (let __xal_var_a := __xal_pb_0; (let __xal_var_p := __xal_pb_1; (let __xal_var_c := __xal_pb_2; (((((((((((((((decide ((aFxWrap __xal_var_a) = (aFxWrap 0))) || (decide ((aFxWrap __xal_var_a) = (aFxWrap 10)))) || (decide ((aFxWrap __xal_var_a) = (aFxWrap 127)))) || (decide ((aFxWrap __xal_var_a) >= (aFxWrap 224)))) || (decide ((aFxWrap (aFxShrInt __xal_var_v 22)) = (aFxWrap 401)))) || (decide ((aFxWrap (aFxShrInt __xal_var_v 20)) = (aFxWrap 2753)))) || (decide ((aFxWrap (aFxShrInt __xal_var_v 17)) = (aFxWrap 25353)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 43518)))) || (decide ((aFxWrap __xal_var_p) = (aFxWrap 49320)))) || (decide ((aFxWrap __xal_var_v) = (aFxWrap 2822734096)))) || (decide ((aFxWrap __xal_var_c) = (aFxWrap 12582912)))) || (decide ((aFxWrap __xal_var_c) = (aFxWrap 12582914)))) || (decide ((aFxWrap __xal_var_c) = (aFxWrap 12605539)))) || (decide ((aFxWrap __xal_var_c) = (aFxWrap 12989284)))) || (decide ((aFxWrap __xal_var_c) = (aFxWrap 13303921))))))))))
+
+/-- Alien type: (acc : Int) -> (cur : Int) -> Int -/
+def browser_render_math_v4_push (__xal_var_acc : AVal) (__xal_var_cur : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_acc) (aGuard (aIn61 __xal_var_cur) (aRet61 (aFxAdd (aFxShl __xal_var_acc (AVal.int 8)) __xal_var_cur))))
+
+def browser_render_math_v4_push_int (__xal_var_acc : Int) (__xal_var_cur : Int) : Int :=
+  (aFxAddInt (aFxShlInt __xal_var_acc 8) __xal_var_cur)
+
+@[simp] def browser_render_math_v4_push_typed (__xal_var_acc : Int) (__xal_var_cur : Int) : Int :=
+  (aFxAddInt (aFxShlInt __xal_var_acc 8) __xal_var_cur)
+
+/-- Alien type: (a : Int) -> Int -/
+def browser_render_math_v4_done (__xal_var_a : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_a) (aRet61 (if aTruth (aFxEq (aFxShr __xal_var_a (AVal.int 32)) (AVal.int 1)) then (aFxAnd __xal_var_a (AVal.int 4294967295)) else (AVal.int (-1)))))
+
+@[simp] def browser_render_math_v4_done_typed (__xal_var_a : Int) : Int :=
+  (if _h : (aFxWrap (aFxShrInt __xal_var_a 32)) = (aFxWrap 1) then (aFxAndInt __xal_var_a 4294967295) else (-1))
+
+mutual
 /-- Alien type: (off : Int) -> (rem : Int) -> Int -/
 def browser_render_math_fill_end (fuel : Nat) (__xal_var_off : AVal) (__xal_var_rem : AVal) : AVal :=
   match fuel with
   | 0 => AVal.nil
   | fuel + 1 =>
     (aGuard (aIn61 __xal_var_off) (aGuard (aIn61 __xal_var_rem) (aRet61 (if aTruth (aGe __xal_var_rem (AVal.int 2)) then (browser_render_math_fill_end fuel (aAdd __xal_var_off (AVal.int 8)) (aSub __xal_var_rem (AVal.int 2))) else (if aTruth (aGe __xal_var_rem (AVal.int 1)) then (aAdd __xal_var_off (AVal.int 4)) else __xal_var_off)))))
+
+/-- Alien type: (dc : Int) -> (num : Int) -> (den : Int) -> (i : Int) -> (q : Int) -> (r : Int) -> Int -/
+def browser_render_math_mul_div_go (fuel : Nat) (__xal_var_dc : AVal) (__xal_var_num : AVal) (__xal_var_den : AVal) (__xal_var_i : AVal) (__xal_var_q : AVal) (__xal_var_r : AVal) : AVal :=
+  match fuel with
+  | 0 => AVal.nil
+  | fuel + 1 =>
+    (aGuard (aIn61 __xal_var_dc) (aGuard (aIn61 __xal_var_num) (aGuard (aIn61 __xal_var_den) (aGuard (aIn61 __xal_var_i) (aGuard (aIn61 __xal_var_q) (aGuard (aIn61 __xal_var_r) (aRet61 (if aTruth (aLt __xal_var_i (AVal.int 0)) then __xal_var_q else (let __xal_var_s := (aFxSub __xal_var_den __xal_var_r); (let __xal_var_c1_63_ := (aFxGe (aFxXor __xal_var_r (AVal.int (-1152921504606846976))) (aFxXor __xal_var_s (AVal.int (-1152921504606846976)))); (let __xal_var_r1 := (if aTruth __xal_var_c1_63_ then (aFxSub __xal_var_r __xal_var_s) else (aFxAdd __xal_var_r __xal_var_r)); (let __xal_var_a := (if aTruth (aFxEq (aFxAnd (aFxShr __xal_var_dc __xal_var_i) (AVal.int 1)) (AVal.int 0)) then (AVal.int 0) else __xal_var_num); (let __xal_var_u := (aFxSub __xal_var_den __xal_var_a); (let __xal_var_c2_63_ := (aFxGe (aFxXor __xal_var_r1 (AVal.int (-1152921504606846976))) (aFxXor __xal_var_u (AVal.int (-1152921504606846976)))); (browser_render_math_mul_div_go fuel __xal_var_dc __xal_var_num __xal_var_den (aSub __xal_var_i (AVal.int 1)) (aFxAdd (aFxAdd __xal_var_q __xal_var_q) (aFxAdd (if aTruth __xal_var_c1_63_ then (AVal.int 1) else (AVal.int 0)) (if aTruth __xal_var_c2_63_ then (AVal.int 1) else (AVal.int 0)))) (if aTruth __xal_var_c2_63_ then (aFxSub __xal_var_r1 __xal_var_u) else (aFxAdd __xal_var_r1 __xal_var_a)))))))))))))))))
+
+end
+
+/-- Alien type: (dc : Int) -> (num : Int) -> (den : Int) -> Int -/
+def browser_render_math_mul_div_u8 (fuel : Nat) (__xal_var_dc : AVal) (__xal_var_num : AVal) (__xal_var_den : AVal) : AVal :=
+  (aGuard (aIn61 __xal_var_dc) (aGuard (aIn61 __xal_var_num) (aGuard (aIn61 __xal_var_den) (aRet61 (if aTruth (if aTruth (aFxGt __xal_var_den (AVal.int 0)) then (aFxLe __xal_var_num (AVal.int 4503599627370495)) else AVal.nil) then (aFxDiv (aFxMul __xal_var_dc __xal_var_num) __xal_var_den) else (browser_render_math_mul_div_go fuel __xal_var_dc __xal_var_num __xal_var_den (AVal.int 7) (AVal.int 0) (AVal.int 0)))))))
 
 def browser_render_math_fill_end_typed (__xal_var_off : Int) (__xal_var_rem : Int) (_h_req0 : (((__xal_var_off ≥ (-1152921504606846976) ∧ __xal_var_rem ≥ 0) ∧ __xal_var_rem ≤ 1152921504606846975) ∧ (__xal_var_off + (__xal_var_rem * 4)) ≤ 1152921504606846967) := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
   (if _h : __xal_var_rem >= 2 then (browser_render_math_fill_end_typed (__xal_var_off + 8) (__xal_var_rem - 2)) else (if _h : __xal_var_rem >= 1 then (__xal_var_off + 4) else __xal_var_off))
@@ -379,5 +495,22 @@ theorem browser_render_math_fill_end_spec (__xal_var_off : Int) (__xal_var_rem :
     (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]));
     all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc])
 #print axioms browser_render_math_fill_end_spec
+
+def browser_render_math_mul_div_go_typed (__xal_var_dc : Int) (__xal_var_num : Int) (__xal_var_den : Int) (__xal_var_i : Int) (__xal_var_q : Int) (__xal_var_r : Int) (_h_req0 : __xal_var_i ≥ (-1) := by first | rfl | decide | omega | (simp_all; done) | (simp_all; omega) | (grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]) | (simp_all [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega)) : Int :=
+  (if _h : __xal_var_i < 0 then __xal_var_q else (let __xal_var_s := (aFxSubInt __xal_var_den __xal_var_r); (let __xal_var_c1_63_ := (decide ((aFxWrap (aFxXorInt __xal_var_r (-1152921504606846976))) >= (aFxWrap (aFxXorInt __xal_var_s (-1152921504606846976))))); (let __xal_var_r1 := (if _h : __xal_var_c1_63_ then (aFxSubInt __xal_var_r __xal_var_s) else (aFxAddInt __xal_var_r __xal_var_r)); (let __xal_var_a := (if _h : (aFxWrap (aFxAndInt (aFxShrInt __xal_var_dc __xal_var_i) 1)) = (aFxWrap 0) then 0 else __xal_var_num); (let __xal_var_u := (aFxSubInt __xal_var_den __xal_var_a); (let __xal_var_c2_63_ := (decide ((aFxWrap (aFxXorInt __xal_var_r1 (-1152921504606846976))) >= (aFxWrap (aFxXorInt __xal_var_u (-1152921504606846976))))); (browser_render_math_mul_div_go_typed __xal_var_dc __xal_var_num __xal_var_den (__xal_var_i - 1) (aFxAddInt (aFxAddInt __xal_var_q __xal_var_q) (aFxAddInt (if _h : __xal_var_c1_63_ then 1 else 0) (if _h : __xal_var_c2_63_ then 1 else 0))) (if _h : __xal_var_c2_63_ then (aFxSubInt __xal_var_r1 __xal_var_u) else (aFxAddInt __xal_var_r1 __xal_var_a))))))))))
+termination_by (__xal_var_i + 1).toNat
+decreasing_by all_goals (try simp_wf); first | omega | simp_all | (simp_all; omega)
+
+set_option linter.unusedSimpArgs false in
+theorem browser_render_math_mul_div_go_spec (__xal_var_dc : Int) (__xal_var_num : Int) (__xal_var_den : Int) (__xal_var_i : Int) (__xal_var_q : Int) (__xal_var_r : Int) (_h_req0 : __xal_var_i ≥ (-1)) :
+    let _ := browser_render_math_mul_div_go_typed __xal_var_dc __xal_var_num __xal_var_den __xal_var_i __xal_var_q __xal_var_r _h_req0
+    (__xal_var_i + 1) ≥ 0 := by
+  fun_induction browser_render_math_mul_div_go_typed __xal_var_dc __xal_var_num __xal_var_den __xal_var_i __xal_var_q __xal_var_r _h_req0 <;> (try simp_all +zetaDelta) <;>
+    (repeat (first | rfl | omega | apply And.intro | (split <;> try dsimp only) | simp_all +zetaDelta | (simp only [Int.fdiv_eq_ediv, Int.fmod_eq_emod]; omega) | (apply Int.mul_pos <;> omega) | (apply Int.mul_nonneg <;> omega) | decide | grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc]));
+    all_goals (try omega); all_goals (try (simp_all +zetaDelta; omega)); all_goals (try decide); all_goals (try grind [aAllList_car, aAllList_cdr, aAllList_cons, aAllList_headOr, aAllList_nth, aAllList_append, aAllList_reverse, aAllVec_ref, aAllVec_getOr, aAllVec_set, aVecLen_set_vec, aVecSetChecked_eq, aMapPutChecked_eq, aAllMapVals_get_str, aAllMapVals_get_sym, aAllMapVals_get_isSym, aAllMapVals_getOr_str, aAllMapVals_getOr_sym, aAllMapVals_getOr_isSym, aAllMapVals_put_str, aAllMapVals_put_sym, aAllMapVals_put_isSym, aAllMapVals_del_str, aAllMapVals_del_sym, aAllMapVals_del_isSym, aIsMap_put_sym, aIsMap_del_sym, aMapNoDup_put_sym, aMapNoDup_del_sym, aMapHasB_put_sym_same, aMapHasB_put_sym_ne, aMapGet_put_sym_same, aMapGet_put_sym_ne, aMapHasB_del_sym_same, aMapHasB_del_sym_ne, aMapGet_del_sym_ne, aMapLenN_put_sym, aMapLenN_del_sym, aMapGetOr_sym_of_has, aMapGetOr_sym_of_not_has, aFix61Pred, aFix61Pred_unbox, aFix61Pred_in61, aFix61Pred_noErr, aIntPred, aIntPred_unbox, aIntPred_noErr, aStrPred, aStrPred_unbox, aStrPred_noErr, aSymPred, aSymPred_val, aSymPred_noErr, aIn61, aIsInt, aIsStr, aIsSym, aIsMap, aIsErr, aUnboxInt, aUnboxStr, aUnboxBool, aLenAcc])
+#print axioms browser_render_math_mul_div_go_spec
+
+@[simp] def browser_render_math_mul_div_u8_typed (__xal_var_dc : Int) (__xal_var_num : Int) (__xal_var_den : Int) : Int :=
+  (if _h : ((decide ((aFxWrap __xal_var_den) > (aFxWrap 0))) && (decide ((aFxWrap __xal_var_num) <= (aFxWrap 4503599627370495)))) then (aFxDivInt (aFxMulInt __xal_var_dc __xal_var_num) __xal_var_den) else (browser_render_math_mul_div_go_typed __xal_var_dc __xal_var_num __xal_var_den 7 0 0))
 
 end BrowserRenderMathExtracted

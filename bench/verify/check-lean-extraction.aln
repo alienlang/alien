@@ -373,14 +373,15 @@
     "lib/game/wasm_frame_elision_guard.aln" "lib/game/android_jni_guard.aln"
     "lib/game/wasm_f64x2_guard.aln" "lib/game/ptw_ipa_guard.aln"))
 
-;; Watched production, transitive helper, and mirror source paths for BrowserRenderMathExtracted (10 browser files + 2 helpers + mirror).
+;; Watched production, transitive helper, and mirror source paths for BrowserRenderMathExtracted (12 browser files + 2 helpers + layout/raster_scan + closure + mirror).
 (def- browser-render-watched-paths () -> (list str)
   (list
     "lib/browser/render_math.aln" "lib/browser/paint_fx.aln" "lib/browser/paint_band.aln"
     "lib/browser/web_v17.aln" "lib/browser/web_v15f.aln" "lib/browser/web_v18.aln"
     "lib/browser/render_rich.aln" "lib/browser/web_paint_v11.aln" "lib/browser/web_grid_table.aln"
-    "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln"
-    "lib/common_util.aln" "lib/browser/limits.aln"))
+    "lib/browser/glyph_atlas.aln" "lib/browser/web_style.aln" "lib/browser/web_v13.aln"
+    "lib/browser/sec_url.aln" "lib/browser/layout.aln" "lib/raster_scan.aln"
+    "lib/common_util.aln" "lib/browser/limits.aln" "bench/verify/browser/render_closure.aln"))
 
 ;; DB, media, touch, game, browser, audio-rt, privacy/MVC, ml-mobile, web vectors, and interlock checks.
 (def- manifest-domains () -> (list CheckEntry)

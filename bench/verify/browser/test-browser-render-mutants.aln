@@ -267,10 +267,84 @@
       (direct "web_v18" ship-ch "(if (fx< t-q16 65536) a b)" "(p/lerp-ch 0 100 32768)" "(rm/lerp-q16 0 100 32768)"
         (row "channel_hard_step" "lerp_q16_between" mir-ch "(if (fx< t-q16 65536) a b)" "@h 0 100 32768" "")))))
 
+;; Counter scopes and rule caps. `counter` applies one op to counter "c" in state `st`: kind 0 resets, 2 sets.
+(def- word-faults () -> (list Fault)
+  (let* ((round "ctr_pack_roundtrip") (start "(cons (cons (map) nil) (map))")
+         (counter (lambda ((own str) (v str) (kind str) (st str)) -> str (cat "(p/ctr-op \"c\" 0 " st " " own " " v " " kind " nil)")))
+         (scopes (lambda ((st str)) -> str (cat "(get (car (car " st ")) \"c\")")))
+         (kind (lambda ((decl str) (af str) (cc str)) -> str
+                 (cat "(car (p/collect-one (css/make-cssrule \"q::before\" 0 (list (css/make-cssdecl " decl " nil)) 0) \"before\" " af " " cc "))")))
+         (aux (lambda ((decl str) (cc str)) -> str
+                (cat "(car (p/collect-one (css/make-cssrule \"q\" 0 (list (css/make-cssdecl " decl " nil)) 0) \"before\" 14 " cc "))"))))
+    (list
+      ;; Without the bias a value of -1 borrows from the owner.
+      (pinned "web_v13" "(fxor (fxshl own 33) 4294967296)" "(fxshl own 33)"
+        (cat "(fxshr (car (car " (funcall scopes (funcall counter "0" "-1" "0" start)) ")) 33)") "(rm/ctr-own (rm/ctr-pack 0 -1))"
+        (row "counter_bias_dropped" round "(fxor (fxshl own 33) 4294967296)" "(fxshl own 33)" "@h 0 (-1)" "ctr_pack_eq"))
+      ;; A second reset by the same owner must replace its scope, not open another one.
+      (pinned "web_v13" "(fxshr (ka e) 33)" "(fxshr (ka e) 32)"
+        (cat "(len " (funcall scopes (funcall counter "3" "0" "0" (funcall counter "3" "0" "0" start))) ")")
+        "(if (fx= (rm/ctr-own (rm/ctr-pack 3 0)) 3) 1 2)"
+        (row "counter_owner_shift" round "(fxshr w 33)" "(fxshr w 32)" "@h 3 0" ""))
+      (pinned "web_v13" "(fxand (ka e) 8589934591)" "(fxand (ka e) 4294967295)" "(p/ctr-val (cons 4294967301 0))" "(rm/ctr-val (rm/ctr-pack 0 5))"
+        (row "counter_value_mask" round "(fxand w 8589934591)" "(fxand w 4294967295)" "@h 0 5" "ctr_val_eq"))
+      (pinned "web_v13" "(fx+ (fx- (ka e) cur) (cond" "(fx+ (ka e) (cond"
+        (cat "(p/ctr-val (car " (funcall scopes (funcall counter "3" "7" "2" (funcall counter "3" "5" "0" start))) "))")
+        "(rm/ctr-val (rm/ctr-set (rm/ctr-pack 3 5) 5 7))"
+        (row "counter_set_adds" "ctr_set_keeps_owner" "(fx+ (fx- w cur) nv)" "(fx+ w nv)" "@h 3 5 7" ""))
+      (same "web_v13" "rule_count_by_kind" "aux_step_fields" "((fx> k 0) (fx+ cc 1))" "((fx> k 0) (fx+ cc k))"
+        "(p/rules-collect-go-arg 2 0)" "(rm/aux-step 2 0)" "@h 0 0 0" "aux_step_eq")
+      ;; One auxiliary rule would look like 65536 pseudo rules and end their collection.
+      (pinned "web_v13" "(e0 (fxand cc 65535))" "(e0 (fxand cc 131071))" (funcall kind "\"content\" \"'x'\"" "0" "65536")
+        "(if (fx< (rm/aux-cnt 65536) 64) 1 0)"
+        (row "rule_count_mask" "aux_cnt_exact" "(fxand cc 65535)" "(fxand cc 131071)" "@h 0 1 0" ""))
+      (pinned "web_v13" "(fxand cc 4194304)" "(fxand cc 8388608)" (funcall aux "\"counter-reset\" \"c\"" "4194304")
+        "(if (rm/aux-full? 4194304) 0 65536)"
+        (row "aux_cap_wrong_field" "rule_caps_exact" "(fxand cc 4194304)" "(fxand cc 8388608)" "@h 0 64 0" ""))
+      (pinned "web_v13" "(fxand cc 2147483648)" "(fxand cc 4294967296)" (funcall aux "\"--x\" \"1\"" "2147483648")
+        "(if (rm/vars-full? 2147483648) 0 8388608)"
+        (row "vars_cap_doubled" "rule_caps_hold" "(fxand cc 2147483648)" "(fxand cc 4294967296)" "@h 256 0 0" "rule_caps_exact")))))
+
+;; Cap rows and exact gradient ramps. An extent of 2^61 - 1 reaches the long division as the word -1.
+(def- ramp-faults () -> (list Fault)
+  (let ((exact "mul_div_u8_exact") (cap "cap_off_exact") (quot "(fx* dc num) den)") (back "(fx* dc (fx- den num)) den)"))
+    (list
+      ;; An edge 2^60 rows above the scanline wraps negative and must still count as past the cap.
+      (same "paint_fx" "cap_far_row_painted" cap "(if (fx< d 0) rad " "(if (fx< d 0) lo "
+        "(p/cap-off 1152921504606846975 -1 0 5)" "(rm/cap-off 1152921504606846975 -1 0 5)" "@h 1152921504606846975 (-1) 0 5" "")
+      (same "paint_fx" "cap_first_row_ignored" cap "(clamp-px d lo rad)" "(clamp-px d 0 rad)" "(p/cap-off 1 0 3 5)" "(rm/cap-off 1 0 3 5)" "@h 1 0 3 5" "")
+      (same "paint_fx" "ramp_fast_path_overflow" "mul_div_u8_bounds" "(fx<= num 4503599627370495)" "(fx<= num 1152921504606846975)"
+        "(p/mul-div-u8 255 576460752303423488 576460752303423488)" "(rm/mul-div-u8 255 576460752303423488 576460752303423488)"
+        "@h 255 576460752303423488 576460752303423488" exact)
+      (same "paint_fx" "ramp_runs_down" "mul_div_u8_mono" quot back "(p/mul-div-u8 255 0 1)" "(rm/mul-div-u8 255 0 1)" "@h 255 0 1 1" exact)
+      (pinned "paint_fx" "(c1? (u>= r s))" "(c1? (fx>= r s))" "(p/mul-div-u8 255 -1 -1)" "(rm/mul-div-u8 255 -1 -1)"
+        (row "ramp_signed_compare" exact "(c1? (fx>= (fxxor r -1152921504606846976) (fxxor s -1152921504606846976)))" "(c1? (fx>= r s))"
+             "@h 255 2305843009213693951 2305843009213693951" "mul_div_step"))
+      (pinned "paint_fx" "(if c1? 1 0)" "0" "(p/mul-div-u8 255 -2 -1)" "(rm/mul-div-u8 255 -2 -1)"
+        (row "ramp_quotient_bit_lost" exact "(if c1? 1 0)" "0" "@h 255 2305843009213693950 2305843009213693951" "mul_div_step")))))
+
+;; Address screening. 169.254.169.254 is the cloud metadata host.
+(def- screen-faults () -> (list Fault)
+  (let ((blocked "ipv4_private_exact") (step "(fx+ (fxshl acc 8) cur)")
+        (parse (lambda ((txt str)) -> str (cat "(p/parse-v4 \"" txt "\" 0 " (str (len txt)) " -1 1)")))
+        (three "(rm/v4-push (rm/v4-push (rm/v4-push 1 1) 2) 3)"))
+    (list
+      (same "sec_url" "metadata_host_open" blocked "(fx= p 43518)" "(fx= p 43519)"
+        "(b01 (p/ipv4-private? 2852039166))" "(b01 (rm/ipv4-private? 2852039166))" "@h 2852039166" "")
+      (same "sec_url" "private_ten_open" blocked "(fx= a 10)" "(fx= a 11)"
+        "(b01 (p/ipv4-private? 167772161))" "(b01 (rm/ipv4-private? 167772161))" "@h 167772161" "")
+      ;; 100.0.0.1 is public; only 100.64/10 is carrier space.
+      (same "sec_url" "public_host_refused" blocked "(fx= (fxshr v 22) 401)" "(fx= a 100)"
+        "(b01 (p/ipv4-private? 1677721601))" "(b01 (rm/ipv4-private? 1677721601))" "@h 1677721601" "")
+      (pinned "sec_url" step "(fx+ (fxshl acc 7) cur)" (funcall parse "1.2.3.4") (cat "(rm/v4-done (rm/v4-push " three " 4))")
+        (row "octet_shift" "v4_octets_roundtrip" step "(fx+ (fxshl acc 7) cur)" "@h 1 2 3 4" "v4_push_eq"))
+      (pinned "sec_url" "(fx= (fxshr a 32) 1)" "(fx> (fxshr a 24) 0)" (funcall parse "1.2.3") (cat "(rm/v4-done " three ")")
+        (row "three_octets_accepted" "v4_octet_count_exact" "(fx= (fxshr a 32) 1)" "(fx> (fxshr a 24) 0)" "@h 1 2 3 4" "v4_done_eq")))))
+
 ;; Every fault, in the order of the proof file.
 (def- faults () -> (list Fault)
   (append (number-faults) (append (box-faults) (append (clamp-faults) (append (clip-faults) (append (store-faults)
-    (append (guard-faults) (append (blend-faults) (gradient-faults)))))))))
+    (append (guard-faults) (append (blend-faults) (append (gradient-faults) (append (word-faults) (append (ramp-faults) (screen-faults))))))))))))
 
 ;; Mirror rows of the faults.
 (def- fault-rows ((fs (list Fault)) (acc (list lx/Row))) -> (list lx/Row)
@@ -291,6 +365,8 @@
     (vec "style_words_swapped" "lib/browser/web_style.aln" "(p1 i64) (p2 i64))\n" "(p2 i64) (p1 i64))\n")
     (vec "stop_channels_swapped" "lib/browser/web_v18.aln" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 8) 255))")
     (vec "span_blend_weight" "lib/browser/web_v15f.aln" "(fxor rs (fxshl bs 16)) gs (fx- 255 sa))" "(fxor rs (fxshl bs 16)) gs (fx- 256 sa))")
+    (vec "word_order_signed" "lib/browser/paint_fx.aln" "`(fx>= (fxxor ,a -1152921504606846976) (fxxor ,b -1152921504606846976))" "`(fx>= ,a ,b)")
+    (vec "counter_default_unbiased" "lib/browser/web_v13.aln" "(if (null es) (cons 4294967296 0) (hd es))" "(if (null es) (cons 0 0) (hd es))")
     (vec "bitmap_rows_shifted" "lib/browser/paint_fx.aln" "(blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0" "(blit-bitmap-rows! buf w y0c y1c x0c x1c ry0 rx0")
     (vec "ctr_op_owner_shift" "lib/browser/web_v13.aln" "(fxshl own 33)" "(fxshl own 32)")
     (vec "collect_one_cnt_mask" "lib/browser/web_v13.aln" "(e0 (fxand cc 65535))" "(e0 (fxand cc 65534))")
@@ -538,7 +614,7 @@
 ;; Program around the two expressions of a fault: marked buffers, clip rectangles, styles and plain card bands.
 (def- probe-text ((f Fault)) -> str
   (cat "(import " (Fault-mod f) " :as p)\n(import browser.render_math :as rm)\n(import browser.web_style :as ws)\n(import browser.paint_band :as pb)\n"
-       "(import browser.layout :as lay)\n(import raster_scan :as rs)\n"
+       "(import browser.layout :as lay)\n(import raster_scan :as rs)\n(import browser.css_core :as css)\n"
        "(def b01 ((x bool)) -> i64 (if x 1 0))\n"
        "(def mem ((n i64)) -> !u8-vec (u8-vec-make n 170))\n(def ink () -> i64 1099490840662)\n"
        "(def first ((b &u8-vec) (i i64)) -> i64\n  (cond ((fx>= i (u8-vec-len b)) -1) ((fx= (u8-vec-ref b i) 170) (first b (fx+ i 1))) (t i)))\n"
@@ -667,7 +743,8 @@
                         (judge-decoys ds (probe-problems (decoy-faults ds nil) (cat dir "/decoys") root jobs) nil)))))
         (if (pairp bad) (progn (print-err (cat "[FAIL] browser mutants, shipped side:\n  " (string-join bad "\n  "))) 1)
           (progn (print (cat "[PASS] browser: " (str (rc/pin-count)) " shipped definitions around the mirror unchanged; "
-                             (str (len ps)) " producer faults and " (str (len ns)) " gate negative controls reported"))
+                             (str (len ps)) " producer faults and " (str (len ns)) " gate negative controls reported; "
+                             (str (len pos)) " gate positive controls accepted"))
                  (print (cat "[PASS] browser: " (str (len fs)) " shipped edits rejected as drift; " (str (count-direct fs 0))
                              " accepted once the mirror carries the same edit"))
                  (print (cat "[PASS] browser: " (str (len fs)) " witnesses run through the shipped code and the mirror: same value before, same wrong value after; "

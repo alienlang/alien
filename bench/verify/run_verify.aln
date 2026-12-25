@@ -14397,14 +14397,20 @@
             "adj_box_nonneg" "box_sizing_roundtrip" "add_box_covers_padding"
             "clamp_content_ge_min_px" "clamp_content_ge_min_pct" "clamp_content_le_max_px"
             "clamp_content_le_max_pct" "clamp_content_min_beats_max" "clamp_content_nonneg"
-            "q4_end_exact" "clip_span_bounds" "clip_span_sound" "clip_span_empty" "px_floor_exact"
+            "clamp_content_exact" "clamp_content_inside_id"
+            "q4_end_exact" "clip_span_bounds" "clip_span_sound" "clip_span_complete"
+            "clip_span_empty" "px_floor_exact"
             "px_off_value" "px_off_in_bounds" "px_off_row_step" "blit_u64_store_in_bounds"
             "fill_end_exact" "fill_end_aval_no_trap" "fill_row_in_bounds"
-            "pat_range_base_in_bounds" "band_lo_exact" "band_hi_exact"
-            "band_guard_in_bounds" "div255_raw_exact" "div255_exact_range"
+            "pat_range_base_in_bounds" "pat_range_base_complete" "band_lo_exact" "band_hi_exact"
+            "band_guard_in_bounds" "band_guard_complete" "div255_raw_exact" "div255_exact_range"
             "div255_exact_mono" "blend_chan_range" "lerp_chan_den_nonpos"
             "lerp_chan_between" "lerp_chan_endpoints" "lerp_chan_mono"
-            "grad_frac_range" "grad_frac_divisor_positive" "lerp_q16_range" "lerp_q16_between"))
+            "grad_frac_range" "grad_frac_divisor_positive" "lerp_q16_range" "lerp_q16_between"
+            "ctr_pack_roundtrip" "ctr_set_keeps_owner" "aux_step_fields" "aux_cnt_exact"
+            "rule_caps_exact" "rule_caps_hold" "cap_off_exact"
+            "mul_div_u8_exact" "mul_div_u8_bounds" "mul_div_u8_mono"
+            "ipv4_private_exact" "v4_octets_roundtrip" "v4_octet_count_exact"))
     nil))
 
 ;; Collects the theorem names (first element of each pair) from a pin list.
