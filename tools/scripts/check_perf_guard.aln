@@ -122,15 +122,28 @@
      (needed-builds runs rsss cgs only cids (cdr bs) acc)) ((or (any-uses-bin-p runs rsss cgs (at (car bs) 0))
          (and (equal (at (car bs) 0) "leaf") (pgc/only-p only "leaf_cabi"))) (needed-builds runs rsss cgs only cids (cdr bs) (cons (car bs) acc)))
     (t (needed-builds runs rsss cgs only cids (cdr bs) acc))))
-;; True when --only selects no compile, runtime, RSS, cachegrind, devloop, leaf, or stage2 entry.
-(def- nothing-selected-p ((o any)) -> bool (let ((only (get o "only")) (sm (pgc/sel-mode o)))
-    (and (not (equal only "")) (null (select-cat (pgc/compile-catalog) sm only nil))
-         (null (select-cat (pgc/runtime-catalog) sm only nil)) (null (select-cat (pgc/rss-runs) sm only nil))
-         (null (select-cat (pgc/cachegrind-runs) sm only nil)) (null (select-cat (pgc/devloop-runs) sm only nil)) (not (pgc/only-p only "leaf_cabi"))
-         (not (and (equal (get o "mode") "full") (get o "heavy") (pgc/only-p only "stage2_self"))))))
-;; Resolves host C compiler ($CC, else cc/gcc/clang).
-(def- find-cc () -> any (!io !fs-ro !exec !try) (let ((e (sh/getenv "CC")))
-    (if (and (stringp e) (not (equal e ""))) e (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))))
+;; True when --only selects no compile, runtime, RSS, cachegrind, devloop, leaf, or stage2 entry on this host target.
+(def- nothing-selected-p ((o any)) -> bool (!io !fs-ro !exec !try)
+  (pgc/nothing-selected-for-p (get o "mode") (pgc/sel-mode o) (get o "heavy") (get o "only") (pgm/host-target)))
+;; True when C compiler command cmd executes `--version` with exit 0 (filters out broken wrapper scripts).
+(def- cc-works-p ((cmd any)) -> bool (!io !fs-ro !exec !try)
+  (and (stringp cmd)
+       (let ((ws (s/split-ws cmd)))
+         (and (pairp ws) (fx= (at (sh/exec-cmd (append ws (list "--version")) "") 0) 0)))))
+;; Returns first executable candidate in cands whose `--version` exits 0, or nil.
+(def- first-working-cc ((cands (list str))) -> any (!io !fs-ro !exec !try)
+  (if (null cands) nil
+    (let ((p (sh/which (car cands))))
+      (if (cc-works-p p) p (first-working-cc (cdr cands))))))
+;; Resolves host C compiler ($CC verbatim when explicitly set so broken overrides fail closed, else first working cc/gcc/clang).
+(def- find-cc () -> any (!io !fs-ro !exec !try)
+  (let ((e (sh/getenv "CC")))
+    (if (and (stringp e) (not (equal e ""))) e (first-working-cc (list "cc" "gcc" "clang")))))
+;; Keeps compile IDs from cs whose target matches host-target ht (preventing cross-arch binary reuse in runtime-builds).
+(def- host-reuse-ids ((cs (list any)) (ht str) (acc (list str))) -> (list str)
+  (cond ((null cs) (reverse acc))
+        ((equal (at (car cs) 4) ht) (host-reuse-ids (cdr cs) ht (cons (at (car cs) 0) acc)))
+        (t (host-reuse-ids (cdr cs) ht acc))))
 ;; True when any selected runtime or RSS workload uses multi-worker ACR (4 physical cores).
 (def- any-mw-selected-p ((rs (list any)) (rsss (list any))) -> bool (cond
     ((pairp rs) (if (pgc/multi-worker-env-p (pgc/run-env (car rs))) t (any-mw-selected-p (cdr rs) rsss)))
@@ -142,7 +155,9 @@
 (def- make-cfg ((o any) (b any)) -> any (!io !fs-ro !fs !exec !try) (let* ((root (or (sh/cwd) "."))
          (work (sh/mktemp-dir "alien-perf-guard-")) (mode (get o "mode")) (sm (pgc/sel-mode o)) (only (get o "only"))
          (compiles (select-cat (pgc/compile-catalog) sm only nil))
-         (runs (select-cat (pgc/runtime-catalog) sm only nil)) (rsss (select-cat (pgc/rss-runs) sm only nil))
+         (ht (pgm/host-target)) (is-darwin (equal ht "aarch64-apple-darwin"))
+         (runs (select-cat (pgc/runtime-catalog) sm only nil))
+         (rsss (if is-darwin nil (select-cat (pgc/rss-runs) sm only nil)))
          (cgs (select-cat (pgc/cachegrind-runs) sm only nil)) (devs (select-cat (pgc/devloop-runs) sm only nil)) (perf-bin (sh/which "perf"))
          (pmu (if (and (not (get o "no-perf")) (stringp perf-bin)) (pgm/perf-ok-p perf-bin work) (vec nil nil)))
          (perf (at pmu 0)) (pfull (at pmu 1)) (vg-bin0 (sh/which "valgrind"))
@@ -158,10 +173,12 @@
          (s2-ilim (if (and (fixnump s2-ib0) (fx> s2-ib0 0)) (pgv/limit-of s2-ib0 (pgv/tol-of b "compile_insns")) -1))
          (s2-bb0 (if (mapp prof) (get prof "compile.stage2_self.branches") nil))
          (s2-blim (if (and (fixnump s2-bb0) (fx> s2-bb0 0)) (pgv/limit-of s2-bb0 (pgv/tol-of b "branches")) -1))
-         (cc (find-cc)) (rss-h (pgm/build-rss-helper root work cc)) (reuse-ids (pgc/compile-ids (at (pgm/split-solo-rss-compiles compiles) 0)))
+         (cc (find-cc)) (rss-h (pgm/build-rss-helper root work cc))
+         (reuse-ids (host-reuse-ids (at (pgm/split-solo-rss-compiles compiles) 0) ht nil))
          (p1-par (and (equal mode "full") (not (equal rss-h "no-cc")) (not (equal rss-h "failed"))
                       (not (equal rss-h "")) (fx>= (pgm/mem-available-kb) 33554432))))
     (map "root" root "work" work "keep" (get o "keep") "mode" mode "perf" perf "perf-full" pfull "perf-bin" perf-bin
+         "host-target" ht "is-darwin" is-darwin
          "no-valgrind" (if (get o "no-valgrind") t nil) "valgrind-ok" vg-ok "valgrind-bin" (if vg-ok vg-bin0 nil)
          "taskset-bin" (sh/which "taskset") "cpus" cpus "mw-cpus" sampled-cpus "quiet" quiet-ok
          "jobs" (if (pairp cpus) (len cpus) jobs) "host" hid "prof" prof "ratchet" (if (get o "ratchet") t nil)
@@ -170,7 +187,7 @@
          "alien" (cat root "/build/alien") "compiler" (cat root "/build/alien-compiler") "cc" cc
          "awfy-dir" (get o "awfy-dir") "mini-file" (get o "mini-file") "reps" (if (equal mode "full") 3 1)
          "stage2" (and (equal mode "full") (get o "heavy") (pgc/only-p only "stage2_self")) "heavy" (and (equal mode "full") (get o "heavy"))
-         "gzip-bin" (sh/which "gzip") "objdump-bin" (sh/which "objdump")
+         "gzip-bin" (sh/which "gzip") "objdump-bin" (pgm/find-objdump-for ht (sh/which "objdump"))
          "rss-helper" rss-h "p1-par-rss" p1-par "p1-nonrss-reps" nil "compiles" compiles "reuse-ids" reuse-ids
          "runs" runs "rss-runs" rsss "cg-runs" cgs "devloop-runs" devs "builds" (needed-builds runs rsss cgs only reuse-ids (pgc/runtime-builds) nil)
          "leaf-bin" nil "lib-trim-bin" nil "lib-rss-bin" nil)))
@@ -218,19 +235,43 @@
                           (cons (make-task cfg (pgm/band-cost raw-c band) tid argv (pgm/single-compile-env) (get cfg "root") t t rss) acc)))))
 ;; Measured compile tasks for repetition rep in primary priority band (10^9 + est-cost).
 (def- compile-tasks ((cfg any) (cs (list any)) (rep i64) (acc (list any))) -> (list any) (compile-tasks-band cfg cs rep 1000000000 acc))
+;; Runtime build output kind for the host target (Darwin emits Mach-O .o then links via cc -lSystem).
+(def- rt-build-kind ((cfg any) (b any)) -> str
+  (if (and (get cfg "is-darwin") (equal (at b 3) "elf")) "obj" (at b 3)))
 ;; Unmeasured runtime build tasks. When backfill is true (pinning active), runs pinned 1-core with single-compile-env at cost 0 (Band 0) so builds dispatch only on idle cores after all Band 2/1 measured compiles are handed out, never sharing a physical core with any measured compile.
 (def- build-tasks ((cfg any) (bs (list any)) (backfill bool) (acc (list any))) -> (list any) (if (null bs) (reverse acc)
-    (let* ((b (car bs)) (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux"))
-           (argv (compile-argv cfg (at b 1) (pgc/build-opt b) "x86-64-linux" (at b 3) (at b 2) out)))
+    (let* ((b (car bs)) (ht (get cfg "host-target")) (kd (rt-build-kind cfg b))
+           (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) kd ht))
+           (argv (compile-argv cfg (at b 1) (pgc/build-opt b) ht kd (at b 2) out)))
       (build-tasks cfg (cdr bs) backfill (cons (make-task cfg (if backfill 0 2000000) (cat "b:" (at b 0)) argv
                                     (if backfill (pgm/single-compile-env) (pgm/cold-env)) (get cfg "root") nil backfill nil) acc)))))
+;; Links Mach-O .o runtime objects into native executables on Darwin.
+(def- link-darwin-rt-bins ((cfg any) (st any) (bs (list any))) -> any (!io !fs-ro !exec !try)
+  (cond ((or (null bs) (not (get cfg "is-darwin"))) st)
+        ((not (equal (at (car bs) 3) "elf")) (link-darwin-rt-bins cfg st (cdr bs)))
+        (t (let* ((b (car bs)) (k (at b 0)) (obj (cat (get cfg "work") "/rt_" k ".o"))
+                  (bin (cat (get cfg "work") "/rt_" k)) (cc (get cfg "cc")))
+             (cond ((not (nonempty-p obj)) (link-darwin-rt-bins cfg st (cdr bs)))
+                   ((not (stringp cc)) (link-darwin-rt-bins cfg (pgm/add-err st (cat "darwin link " k ": no C compiler")) (cdr bs)))
+                   (t (let ((r (sh/exec-cmd (append (s/split-ws cc) (list "-o" bin obj "-lSystem")) "")))
+                        (link-darwin-rt-bins cfg (if (fx= (at r 0) 0) st (pgm/add-err st (cat "darwin link " k " failed: " (pgm/tail-text (at r 2))))) (cdr bs)))))))))
 ;; True when build entry b reuses a repetition-1 compile output.
 (def- reuse-p ((cfg any) (b any)) -> bool (and (not (null b)) (not (equal (at b 4) "")) (pgc/member-str (at b 4) (get cfg "reuse-ids"))))
 ;; Resolves argv[0] for runtime key k (relative inside work dir, or absolute when running from root).
-(def- run-bin ((cfg any) (k str) (from-root bool)) -> str (let ((pfx (if from-root (cat (get cfg "work") "/") "./")))
-    (cond ((equal k "lib_trim_host") (cat pfx "lib_trim_host")) ((equal k "lib_rss_host") (cat pfx "lib_rss_host"))
-      ((s/starts-with k "tool:") (cat pfx "tool_" (sub k 5 (len k)))) (t (let ((b (pgc/find-build (pgc/runtime-builds) k))) (if (reuse-p cfg b)
-             (cat pfx (sh/basename (pgf/out-path (get cfg "work") (at b 4) "elf" "x86-64-linux"))) (cat pfx "rt_" k ".elf")))))))
+(def- run-bin ((cfg any) (k str) (from-root bool)) -> str
+  (let ((pfx (if from-root (cat (get cfg "work") "/") "./"))
+        (ht (get cfg "host-target")))
+    (cond
+      ((equal k "lib_trim_host") (cat pfx "lib_trim_host"))
+      ((equal k "lib_rss_host") (cat pfx "lib_rss_host"))
+      ((s/starts-with k "tool:") (cat pfx "tool_" (sub k 5 (len k))))
+      (t
+       (let ((b (pgc/find-build (pgc/runtime-builds) k)))
+         (cond
+           ((reuse-p cfg b)
+            (cat pfx (sh/basename (pgf/out-path (get cfg "work") (at b 4) "elf" ht))))
+           ((get cfg "is-darwin") (cat pfx "rt_" k))
+           (t (cat pfx "rt_" k ".elf"))))))))
 ;; True when emit entry id runs with cwd = root (Swift/Kotlin eject drivers).
 (def- emit-needs-root-p ((id str)) -> bool (or (equal id "app_alienpic_swift") (equal id "app_alienpic_kotlin")))
 ;; Links build/ tools referenced by selected runtime entries into work/tool_<name>.
@@ -289,19 +330,21 @@
                                                                 (if (fx> (at pp 1) 0) (at pp 1) -1))
                                                 (cat mbase ".branches") (if (fx> (at pp 2) 0) (at pp 2) -1)) (cat mbase ".branch_misses") (at pp 3)) sm1))
          (sm3 (if want-wall (pgm/add-sample sm2 (cat mbase ".wall_us") us) sm2)) (st2 (put st1 "samples" sm3)))
-    (if (and want-rss (pgm/rss-ok-p cfg)) (let ((kb (pgm/parse-rss-kb (read-or-empty (pgm/rss-file cfg tid))))) (if (fx> kb 0)
+    (if (and want-rss (pgm/rss-ok-p cfg)) (let ((kb (pgm/parse-rss-kb-for (read-or-empty (pgm/rss-file cfg tid)) (get cfg "is-darwin")))) (if (fx> kb 0)
           (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat "mem." (sub mbase 8 (len mbase)) ".max_rss_kb") kb))
           (pgm/add-err st2 (cat "mem." (sub mbase 8 (len mbase)) ": no peak RSS recorded")))) st2)))
-;; Absorbs ALIEN_GC_STATS=1 into budgeted .alloc_bytes, .gc_count, and .peak_live_bytes.
-(def- absorb-gc ((st any) (id str) (out str)) -> any (if (not (pgc/member-str id (pgc/gc-runs))) st
+;; Absorbs ALIEN_GC_STATS=1 into budgeted .alloc_bytes, .gc_count, and .peak_live_bytes (falls back to AArch64 TRUE_PEAK_LIVE only when PEAK_LIVE= is genuinely absent; skipped on Darwin Mach-O until exit stats emit).
+(def- absorb-gc ((cfg any) (st any) (id str) (out str)) -> any (if (or (get cfg "is-darwin") (not (pgc/member-str id (pgc/gc-runs)))) st
     (let* ((lines (pgm/gc-lines (s/split-lines out) nil)) (ln (if (fx= (len lines) 1) (car lines) ""))
-           (a (pgm/gc-field ln "ALLOC_BYTES")) (g (pgm/gc-field ln "GC_COLLECTIONS")) (p (pgm/gc-field ln "PEAK_LIVE"))) (if (or (fx< a 0) (fx< g 0) (fx< p 0))
+           (ht (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux"))
+           (a (pgm/gc-field ln "ALLOC_BYTES")) (g (pgm/gc-field ln "GC_COLLECTIONS"))
+           (p (pgm/gc-peak-live ln ht))) (if (or (fx< a 0) (fx< g 0) (fx< p 0))
         (pgm/add-err st (cat "mem." id ": expected one well-formed GC stats line, found " (str (len lines)))) (put st "samples"
              (pgm/add-sample (pgm/add-sample (pgm/add-sample (get st "samples") (cat "mem." id ".alloc_bytes") a)
                                              (cat "mem." id ".gc_count") g) (cat "mem." id ".peak_live_bytes") p))))))
 ;; Checks unmeasured builds.
 (def- check-builds ((cfg any) (st any) (res any) (bs (list any))) -> any (!fs-ro !try) (if (null bs) st (let* ((b (car bs)) (r (get res (cat "b:" (at b 0))))
-           (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (at b 3) "x86-64-linux")))
+           (out (pgf/out-path (get cfg "work") (cat "rt_" (at b 0)) (rt-build-kind cfg b) (get cfg "host-target"))))
       (check-builds cfg (cond ((null r) (pgm/add-err st (cat "build " (at b 0) ": no result")))
                       ((not (fx= (at r 1) 0)) (pgm/add-err st (cat "build " (at b 0) " failed: " (pgm/tail-text (at r 3)))))
                       ((not (nonempty-p out)) (pgm/add-err st (cat "build " (at b 0) " wrote no output " out))) (t st)) res (cdr bs)))))
@@ -340,7 +383,7 @@
                      ((or (not (fx= (at r 1) 0)) (not (pgm/verified-p (at r 2))))
                       (pgm/add-err st (cat "runtime " id " failed rc=" (str (at r 1)) ": " (pgm/tail-text (cat (at r 2) (at r 3))))))
                      ((fx<= (pgm/result-field (at r 2) "median_us") 0) (pgm/add-err st (cat "runtime " id ": missing or zero median_us in output")))
-                     (t (let ((st2 (absorb-gc (absorb-pmu cfg st tid mb r nil nil) id (cat (at r 2) "\n" (at r 3)))))
+                     (t (let ((st2 (absorb-gc cfg (absorb-pmu cfg st tid mb r nil nil) id (cat (at r 2) "\n" (at r 3)))))
                           (put st2 "samples" (pgm/add-sample (get st2 "samples") (cat mb ".median_us") (pgm/result-field (at r 2) "median_us"))))))
                    res (cdr ids) rep))))
 ;; Absorbs live /proc/self RSS scenario results.
@@ -447,16 +490,17 @@
                             (let ((st1 (put st "samples" (pgm/add-sample (get st "samples") (cat "size." id ".bytes") (sh/file-size out)))))
                               (if (pgf/output-valid-p (read-or-empty out) (at c 4)) st1
                                 (pgm/add-err st1 (cat "size." id ": " out " failed structural format check"))))) (cdr cs)))))
-;; Collects ELF executable paths for binary-hygiene invariants.
-(def- elf-hygiene-paths ((cfg any)) -> (list str) (let ((c-elfs (collect-elf-out1 cfg (get cfg "compiles") nil))
-        (b-elfs (collect-rt-elfs cfg (get cfg "builds") nil)) (t-elfs (collect-tool-elfs cfg (get cfg "runs") nil)))
-    (cons (get cfg "compiler") (append c-elfs (append b-elfs t-elfs)))))
+;; Collects ELF executable paths for binary-hygiene invariants (on Darwin, only cross-compiled ELF outputs are ELF64).
+(def- elf-hygiene-paths ((cfg any)) -> (list str) (let ((c-elfs (collect-elf-out1 cfg (get cfg "compiles") nil)))
+    (if (get cfg "is-darwin") c-elfs
+      (let ((b-elfs (collect-rt-elfs cfg (get cfg "builds") nil)) (t-elfs (collect-tool-elfs cfg (get cfg "runs") nil)))
+        (cons (get cfg "compiler") (append c-elfs (append b-elfs t-elfs)))))))
 ;; Selected compile ELF paths.
 (def- collect-elf-out1 ((cfg any) (cs (list any)) (acc (list str))) -> (list str) (cond ((null cs) (reverse acc))
     ((equal (at (car cs) 5) "elf") (collect-elf-out1 cfg (cdr cs) (cons (out1 cfg (at (car cs) 0)) acc))) (t (collect-elf-out1 cfg (cdr cs) acc))))
 ;; Unmeasured runtime build ELF paths.
 (def- collect-rt-elfs ((cfg any) (bs (list any)) (acc (list str))) -> (list str) (cond ((null bs) (reverse acc)) ((equal (at (car bs) 3) "elf")
-     (collect-rt-elfs cfg (cdr bs) (cons (pgf/out-path (get cfg "work") (cat "rt_" (at (car bs) 0)) "elf" "x86-64-linux") acc)))
+     (collect-rt-elfs cfg (cdr bs) (cons (pgf/out-path (get cfg "work") (cat "rt_" (at (car bs) 0)) "elf" (get cfg "host-target")) acc)))
     (t (collect-rt-elfs cfg (cdr bs) acc))))
 ;; Build tool ELF paths used by runtime entries.
 (def- collect-tool-elfs ((cfg any) (rs (list any)) (acc (list str))) -> (list str) (cond ((null rs) (reverse acc)) ((s/starts-with (at (car rs) 2) "tool:")
@@ -484,7 +528,9 @@
 (def- absorb-sizes-and-invariants ((cfg any) (st any)) -> any (!io !fs-ro !exec !try)
   (let* ((cids (pgc/compile-ids (get cfg "compiles"))) (fc (pgf/check-file-caps (get cfg "root"))) (src-loc (at fc 0))
          (lib-loc (at fc 3)) (fc-errs (at fc 7)) (tools-loc (at fc 8)) (lib-recs (at fc 9)) (rb (pgb/collect-repo-bloat (get cfg "root") tools-loc lib-recs))
-         (rt-tb (pgf/rt-templates-bytes (get cfg "root"))) (sm00 (pgm/add-sample (get st "samples") "size.compiler.bytes" (sh/file-size (get cfg "compiler"))))
+         (rt-tb (pgf/rt-templates-bytes (get cfg "root")))
+         (ck (pgc/compiler-size-key (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux")))
+         (sm00 (pgm/add-sample (get st "samples") (cat "size." ck ".bytes") (sh/file-size (get cfg "compiler"))))
          (sm0a (if (fx> src-loc 0) (pgm/add-sample sm00 "size.src.loc" src-loc) sm00))
          (sm0b (if (fx> lib-loc 0) (pgm/add-sample sm0a "size.lib.loc" lib-loc) sm0a))
          (sm0c (if (fx> rt-tb 0) (pgm/add-sample sm0b "size.rt_templates.bytes" rt-tb) sm0b))
@@ -494,7 +540,8 @@
          (st0b (if (or (fx> lib-loc 0) (fx< lib-loc 0)) st0a (pgm/add-err st0a "size.lib.loc: no lib/*.aln files found")))
          (st0 (if (fx> rt-tb 0) st0b (pgm/add-err st0b (if (fx< rt-tb 0) "size.rt_templates.bytes: failed to scan runtime template shards under src/"
                                     "size.rt_templates.bytes: no runtime template shards found under src/"))))
-         (st1 (absorb-sized-valid cfg st0 (get cfg "compiles"))) (st2 (absorb-elf-bd st1 "compiler" (get cfg "compiler") nil))
+         (st1 (absorb-sized-valid cfg st0 (get cfg "compiles")))
+         (st2 (if (get cfg "is-darwin") st1 (absorb-elf-bd st1 ck (get cfg "compiler") nil)))
          (st3 (absorb-elf-loop cfg st2 (pgc/keep-strs (pgc/segment-outputs) cids nil)))
          (st4 (absorb-macho-loop cfg st3 (pgc/keep-strs (pgc/macho-outputs) cids nil)))
          (st5 (absorb-coff-loop cfg st4 (pgc/keep-strs (pgc/coff-outputs) cids nil)))
@@ -604,7 +651,7 @@
                  (pgm/run-dynamic-pool cfg0 (append ct1 (build-tasks cfg0 (get cfg0 "builds") t nil)))
                  (let* ((rb (pgm/run-dynamic-pool cfg0 (build-tasks cfg0 (get cfg0 "builds") nil nil)))
                         (rc (pgm/run-dynamic-pool cfg0 ct1))) (merge-map-all rc rb (map-keys rb)))))
-         (st1a (absorb-compiles cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) res1
+         (st1a (absorb-compiles cfg0 (link-darwin-rt-bins cfg0 (check-builds cfg0 st0 res1 (get cfg0 "builds")) (get cfg0 "builds")) res1
                                 (pgc/compile-ids par-cs) 1)) (st1 (absorb-phase1-extra cfg0 st1a res1 p1-extra-ids 2))
          ;; Link C hosts (leaf_call, lib_trim_host, and lib_rss_host) and symlink build/ tools.
          (lk-leaf (if (not (null (pgc/find-build (get cfg0 "builds") "leaf")))
@@ -642,7 +689,10 @@
                      (if (mapp (get cfg "prof")) (map-keys (get cfg "prof")) nil)))) (exempt-loop cfg all nil)))
 ;; Loop of orphan-exempt-ids.
 (def- exempt-loop ((cfg any) (ids (list any)) (acc (list str))) -> (list str) (if (null ids) acc (let* ((id (str (car ids)))
+           (ht (if (stringp (get cfg "host-target")) (get cfg "host-target") "x86-64-linux"))
            (ex (or (and (not (get cfg "stage2")) (or (s/contains id "stage2_self") (equal id "invariant.stage2_fixed_point")))
+                   (pgc/foreign-compiler-size-p id ht)
+                   (and (get cfg "is-darwin") (s/starts-with id "mem.rss_"))
                    (and (not (stringp (get cfg "gzip-bin"))) (s/ends-with id ".gz9"))
                    (and (not (stringp (get cfg "objdump-bin"))) (equal id "invariant.disasm_bad")) (and (not (pgm/rss-ok-p cfg)) (s/ends-with id ".max_rss_kb"))
                    (and (null (get cfg "lib-trim-bin")) (s/starts-with id "mem.rss_lib_trim."))
@@ -984,10 +1034,19 @@
           ((or (at br 10) (at hr 10)) "reports generated with partial/bisect/alternate-input flags (--only/--quick/--no-perf/--no-valgrind/--skip-workload-check/--awfy-dir/--mini-file/--budgets/--allow-unbudgeted) cannot authorize push")
           ((or (and (fx> (at br 8) 0) (fx< (at br 9) (at br 8))) (and (fx> (at hr 8) 0) (fx< (at hr 9) (at hr 8))))
            "measured_count < expected_count in base or head report") (t ""))))
-;; Returns first missing required non-INFO metric ID from protected `budgets.json` (sizes + host profile, skipping INFO-category rows such as `size.tests.loc`) absent from `mmap`, or `""` when complete.
+;; Returns the first `--budget-raise` metric that a report from host target `ht` cannot justify, or `""`: a compiler size key of another host, or any `compiler-size-policy:` raise on a non-x86-64 report (the waiver is approved against x86-64 measurements only).
+(def- first-foreign-raise ((ls (list str)) (ht str)) -> str
+  (if (null ls) ""
+    (let* ((ln (s/trim (car ls))) (sp (string-find ln " " 0)) (m (if (fx> sp 0) (sub ln 0 sp) ln)))
+      (if (or (pgc/foreign-compiler-size-p m ht)
+              (and (not (equal ht "x86-64-linux")) (s/contains ln "compiler-size-policy:")))
+        m
+        (first-foreign-raise (cdr ls) ht)))))
+;; Returns first missing required non-INFO metric ID from protected `budgets.json` (sizes + host profile, skipping INFO-category rows such as `size.tests.loc` and foreign-host compiler size keys keyed strictly to the report's registered `host` string) absent from `mmap`, or `""` when complete.
 (def- first-missing-cohort-id ((bud any) (host str) (mmap any)) -> str (let* ((szm (js/jget-map bud "sizes" (make-map))) (pm (pgv/profile-metrics bud host))
+         (ht (pgc/host-target-for-id host))
          (m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
-                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" szm)))
+                         (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info") (pgc/foreign-compiler-size-p k ht)) cur (if (has mmap k) "" k))) "" szm)))
     (if (fx> (len m1) 0) m1 (map-fold (lambda ((cur str) (k str) (_v any)) -> str
                   (if (or (fx> (len cur) 0) (equal (pgv/metric-cat k) "info")) cur (if (has mmap k) "" k))) "" pm))))
 ;; Sums verified byte-range vector entries (`{section, start, end}` or `{section, offset, bytes}`) returning `(cons ok total-bytes)`.
@@ -1089,6 +1148,9 @@
            ((or (fx= (len (at br 1)) 0) (fx= (len (at hr 1)) 0) (not (equal (at br 1) (at hr 1))))
             (progn (print "[ERROR] --score-tradeoff: missing or incompatible host profiles between base and head reports") 2))
            ((not (host-registered-p bud (at hr 1))) (progn (print (cat "[ERROR] --score-tradeoff: unregistered host profile in budgets.json: " (at hr 1))) 2))
+           ((and (not adv-mode) (fx> (len (first-foreign-raise br-ls (pgc/host-target-for-id (at hr 1)))) 0))
+            (progn (print (cat "[ERROR] --score-tradeoff: host " (at hr 1) " cannot justify budget raise on "
+                               (first-foreign-raise br-ls (pgc/host-target-for-id (at hr 1))))) 2))
            ((not (tool-versions-match-p (at br 11) (at hr 11) adv-mode))
             (progn (print "[ERROR] --score-tradeoff: missing, empty, or incompatible tool_versions between base and head reports") 2))
            ((not (toolchain-shas-ok-p (at br 13) (at hr 13)))

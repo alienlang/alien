@@ -418,10 +418,11 @@
           ".custom" ".const" ".data_const" ".pdata" ".rdata" ".xdata"))
   ;; Whole-binary suffixes for Rule 2b target size classification.
   (def- whole-suffixes () -> (list str) (list ".bytes" ".code" ".gz9"))
-  ;; True when middle `<w>` of a `size.<w>.{bytes,code,gz9}` metric targets mobile, Wasm32/WASI, or `-Os`.
-  (def- rule2b-whole-mid-p ((mid str)) -> bool (or (s/contains mid "_a64") (s/starts-with mid "alienpic_a64")
-        (s/contains mid "_wasm32") (s/ends-with mid "_wasi") (s/ends-with mid "_os")
-        (mem-str-p mid (list "app_alienpic_ambc" "app_alienpic_kotlin" "app_alienpic_swift" "app_alienpic_wasm"))))
+  ;; True when middle `<w>` of a `size.<w>.{bytes,code,gz9}` metric targets mobile, Wasm32/WASI, or `-Os` (excludes host-native compiler binaries `compiler_a64` / `compiler_darwin_a64`).
+  (def- rule2b-whole-mid-p ((mid str)) -> bool (and (not (equal mid "compiler_a64")) (not (equal mid "compiler_darwin_a64"))
+        (or (s/contains mid "_a64") (s/starts-with mid "alienpic_a64")
+            (s/contains mid "_wasm32") (s/ends-with mid "_wasi") (s/ends-with mid "_os")
+            (mem-str-p mid (list "app_alienpic_ambc" "app_alienpic_kotlin" "app_alienpic_swift" "app_alienpic_wasm")))))
   ;; True when `size.<w>.text` is a tracked `-O2` x86-64 `.text` metric in `o2_emitted_size`.
   (def- tracked-o2-text-p ((m str)) -> bool (if (not (and (s/starts-with m "size.") (s/ends-with m ".text"))) nil
       (let ((mid (metric-mid m "size."))) (or (equal mid "deltablue_o2_x64") (equal mid "symbolic_lisp_o2_x64")
@@ -442,12 +443,13 @@
          (vec "rule4" "excluded" (if (s/ends-with m ".branch_misses") "nonneg_int_ceiling" "pos_num") nil))
         ((and (s/starts-with m "runtime.") (not (s/ends-with m ".insns"))) (vec "rule4" "excluded"
               (if (ends-any-p m (list ".branch_misses" ".cg_d1m" ".cg_i1m")) "nonneg_int_ceiling" "pos_num") nil))
-        ((mem-str-p m (list "size.compiler.rodata" "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"))
+        ((mem-str-p m (list "size.compiler.rodata" "size.compiler.data" "size.compiler.bss" "size.compiler.dirty_pages"
+                            "size.compiler_a64.rodata" "size.compiler_a64.data" "size.compiler_a64.bss" "size.compiler_a64.dirty_pages"))
          (vec "rule4" "excluded" "nonneg_int_ceiling" nil)) ((and (s/starts-with m "size.") (ends-any-p m (sec-suffixes))) (cond
-           ((equal m "size.compiler.text") (vec "rule5" "compiler_size" "pos_num" t)) ((tracked-o2-text-p m) (vec "rule5" "o2_emitted_size" "pos_num" t))
+           ((or (equal m "size.compiler.text") (equal m "size.compiler_a64.text")) (vec "rule5" "compiler_size" "pos_num" t)) ((tracked-o2-text-p m) (vec "rule5" "o2_emitted_size" "pos_num" t))
            ((ends-any-p m (zeroable-sec-suffixes)) (vec "rule4" "excluded" "nonneg_int_ceiling" nil)) (t (vec "rule4" "excluded" "pos_num" nil))))
         ((and (s/starts-with m "compile.") (s/ends-with m ".insns")) (vec "rule5" "o2_compile_time" "pos_num" t))
-        ((or (equal m "size.compiler.bytes") (equal m "size.rt_templates.bytes"))
+        ((or (equal m "size.compiler.bytes") (equal m "size.compiler_a64.bytes") (equal m "size.compiler_darwin_a64.bytes") (equal m "size.rt_templates.bytes"))
          (vec "rule5" "compiler_size" "pos_num" t)) ((or (equal m "size.src.loc") (equal m "size.tools.loc")
              (and (s/starts-with m "size.lib") (s/ends-with m ".loc"))) (vec "rule5" "compiler_size" "nonneg_num" nil))
         ((and (s/starts-with m "size.") (s/ends-with m ".bytes")) (vec "rule5" "o2_emitted_size" "pos_num" t))
@@ -1057,7 +1059,7 @@
   ;; True when metric `k` is a Rule 2b whole-binary `.bytes` metric eligible for format-verified `section-transfer` alignment padding.
   (def whole-binary-size-metric-p ((pol any) (k str)) -> bool (and (equal (metric-rule pol k) "rule2b") (s/ends-with k ".bytes")))
   ;; True when metric `k` is eligible for standalone compiler self-size re-baselining under the Maintainer Policy Amendment (`compiler-size-policy:` marker required).
-  ;; Covers compiler self-size (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`) and pure-.aln `size.tools.loc` (with `size.tools_non_aln.loc` and all emitted user-program sizes/dirty_pages strictly excluded).
+  ;; Covers strictly the 8 approved x86-64 compiler self-size (`size.src.loc`, `size.compiler.{text,bytes,rodata,data,bss,dirty_pages}`) and pure-.aln `size.tools.loc` metrics (with `size.tools_non_aln.loc`, AArch64/Darwin compiler size keys, and all emitted user-program sizes/dirty_pages strictly excluded).
   (def compiler-self-size-metric-p ((k str)) -> bool
     (or (equal k "size.src.loc") (equal k "size.compiler.text") (equal k "size.compiler.bytes")
         (equal k "size.compiler.rodata") (equal k "size.compiler.data") (equal k "size.compiler.bss")

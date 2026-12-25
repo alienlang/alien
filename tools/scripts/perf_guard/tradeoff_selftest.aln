@@ -1,6 +1,6 @@
 ;;; tools/scripts/perf_guard/tradeoff_selftest.aln -- Wave 2 Tradeoff Framework self-tests.
 ;;;
-;;; Verifies 100% 966-ID coverage & catalog parity, canonical Tier A + companion bypass, waiver-only Gate 2
+;;; Verifies 100% 1013-ID coverage & catalog parity, canonical Tier A + companion bypass, waiver-only Gate 2
 ;;; rejection & round-trip, 0->1 .loc transitions, monotonicity, Step 1/2/3 routing, and fail-closed trailer parsing.
 (module perf_guard.tradeoff_selftest
   (export self-test)
@@ -21,7 +21,7 @@
                              "branches" 500 "cycles" 800 "branch_misses" 1500 "wall" 1000 "invariant" 0)
          "abs_limit_bytes" (map "size.examples_non_aln.loc" 0 "size.tests_non_aln.loc" 0 "size.tools_non_aln.loc" 0 "size.ext_ml_c.loc" 1 "size.codec_gif_only_a64.bytes" 4096) "sizes" sz
          "profiles" (vec (map "host" h "metrics" hm))))
-  ;; Tests live 100%-coverage (966/966 IDs, 0 unmapped) and `catalog.aln` opt/target semantic parity, plus size.examples_non_aln.loc Rule 2a non-waivability and runtime.dom_browser Rule 5 runtime_tail classification.
+  ;; Tests live 100%-coverage (1013/1013 IDs, 0 unmapped) and `catalog.aln` opt/target semantic parity, plus size.examples_non_aln.loc Rule 2a non-waivability and runtime.dom_browser Rule 5 runtime_tail classification.
   (def- test-catalog-and-966 ((pol any) (fails i64)) -> i64 (!io !fs-ro !try)
     (let* ((bt (if (sh/file-p "bench/perf_guard/budgets.json") (read-file "bench/perf_guard/budgets.json") "")) (b (if (fx> (len bt) 0)
                 (pgv/budgets-from-text "bench/perf_guard/budgets.json" bt (pgc/all-size-ids) (pgc/all-host-ids)) (map "error" "missing"))))
@@ -45,13 +45,13 @@
                           "profile=o2 | gain=runtime.o2_geomean.insns:-8.40% | cost=size.examples_non_aln.loc:+1.00% | roi=1.84n | scope=general | subject=28f6f37a0411:9f8e7d6c5b4a | tier=C"
                           (list p1) t1 (map "size.examples_non_aln.loc" t) t nil))
                (f1 (chk (null errs) (cat "catalog parity errors: " (string-join errs "; ")) fails))
-               (f2 (chk (fx= tot 966) (cat "expected 966 live IDs, got " (str tot)) f1))
-               (f3 (chk (and (fx= (get cnts "rule1:invariant") 11) (fx= (get cnts "rule2a:frozen_redline") 11) (fx= (get cnts "rule2b:target_size_redline") 90)
+               (f2 (chk (fx= tot 1013) (cat "expected 1013 live IDs, got " (str tot)) f1))
+               (f3 (chk (and (fx= (get cnts "rule1:invariant") 11) (fx= (get cnts "rule2a:frozen_redline") 11) (fx= (get cnts "rule2b:target_size_redline") 94)
                              (fx= (get cnts "rule3:fast_dev_compile_redline") 23)
-                             (fx= (get cnts "rule4:excluded") 660) (fx= (get cnts "rule5:o2_compile_time") 57)
-                             (fx= (get cnts "rule5:compiler_size") 18) (fx= (get cnts "rule5:o2_emitted_size") 37)
+                             (fx= (get cnts "rule4:excluded") 696) (fx= (get cnts "rule5:o2_compile_time") 61)
+                             (fx= (get cnts "rule5:compiler_size") 21) (fx= (get cnts "rule5:o2_emitted_size") 37)
                              (fx= (get cnts "rule5:peak_rss") 21) (fx= (get cnts "rule5:gc_alloc") 12) (fx= (get cnts "rule5:runtime_tail") 26))
-                        "966-ID bucket counts mismatch docs/tradeoff-framework.md" f2))
+                        "1013-ID bucket counts mismatch catalog/policy" f2))
                (cl-br (pgt/classify-metric pol "runtime.dom_browser.insns"))
                (f3b (chk (and (equal (at cl-br 0) "rule5") (equal (at cl-br 1) "runtime_tail"))
                          "runtime.dom_browser.insns must classify as rule5:runtime_tail" f3))
@@ -812,6 +812,63 @@
                                 "--budgets" bp "--head-budgets" hp "--tradeoff-policy-ref" "WORKTREE" "--tradeoff-policy" "bench/perf_guard/tradeoff.json"
                                 "--subject" "28f6f37a0411:9f8e7d6c5b4a" "--budget-raise" br "--reviewed-by" rb) "")))
       (vec (at r 0) (at r 1))))
+  ;; Runs `check_perf_guard.aln --score-tradeoff` with no budget-raise args (pure non-advisory cohort check); returns `(vec exit-code stdout)`.
+  (def- cli-run-plain ((run-bin str) (rp str) (bp str)) -> (vec any) (!exec)
+    (let ((r (sh/exec-cmd (list run-bin "--lib-dir" "lib" "tools/scripts/check_perf_guard.aln" "--score-tradeoff" "--tradeoff-base" rp "--tradeoff-head" rp
+                                "--budgets" bp "--head-budgets" bp "--tradeoff-policy-ref" "WORKTREE" "--tradeoff-policy" "bench/perf_guard/tradeoff.json"
+                                "--subject" "28f6f37a0411:9f8e7d6c5b4a") "")))
+      (vec (at r 0) (at r 1))))
+  ;; End-to-end non-advisory `--score-tradeoff` host-aware cohort test: x86-64, AArch64 Linux, and Darwin reports omit foreign `size.compiler*.*` keys and exit 0 (`NON_TRADEOFF_OK`), while omitting a native compiler size key exits 2.
+  (def- test-cli-host-compiler-cohort ((fails i64)) -> i64 (!io !fs-ro !fs !exec !try)
+    (if (not (and (sh/exec-p "build/alien-run") (sh/file-p "bench/perf_guard/tradeoff.json")))
+      (progn (print "  [SKIP] csa-gate: --score-tradeoff host-compiler cohort CLI E2E: build/alien-run not found") fails)
+      (let* ((hx "x86_64 | AMD EPYC-Genoa Processor | avx2,avx512f,avx512vl,bmi2,sha_ni,vaes,fma,pclmulqdq,vpclmulqdq,aes,ssse3,sse4_2")
+             (ha "aarch64 | impl=0x41 part=0xd4f | asimd,aes,pmull,sha2,crc32,asimddp,i8mm,sve")
+             (hd "arm64 | Apple M4 Pro (Virtual) | asimd,aes,pmull,sha2,crc32,asimddp,i8mm")
+             (pm (map "runtime.leaf_cabi.insns" 10 "compile.hello_o0_x64.insns" 1000 "compile.mini_o2_x64.insns" 1000))
+             (sz-all (map "size.compiler.bytes" 40000000 "size.compiler.text" 100 "size.compiler_a64.bytes" 42000000
+                          "size.compiler_a64.text" 100 "size.compiler_darwin_a64.bytes" 44000000 "size.src.loc" 600000))
+             (mk-b (lambda ((sz any)) -> str
+                     (pgv/emit-budgets (map "schema" "alien-perf-guard/v3" "notes" (vec) "tolerance_bp" (map "compile_insns" 500)
+                                            "ratchet_floor_bp" (map "compile_insns" 25) "abs_limit_bytes" (make-map) "workloads" (make-map)
+                                            "debts" (vec) "raises" (vec) "goals" (make-map) "sizes" sz
+                                            "profiles" (vec (map "host" hx "metrics" pm) (map "host" ha "metrics" pm) (map "host" hd "metrics" pm))))))
+             (td (sh/mktemp-dir "pg-tst-hcc-")) (bp (cat td "/b.json"))
+             (hct (cat td "/hct.json")) (hsl (cat td "/hsl.json")) (ha64 (cat td "/ha64.json"))
+             (rx (cat td "/rx.json")) (rxm (cat td "/rxm.json")) (ra (cat td "/ra.json")) (ram (cat td "/ram.json"))
+             (rd (cat td "/rd.json")) (rdm (cat td "/rdm.json"))
+             (pm-s (put pm "size.src.loc" 600000))
+             (_w (and (sh/write-atomic bp (mk-b sz-all) nil)
+                      (sh/write-atomic hct (mk-b (put sz-all "size.compiler.text" 110)) nil)
+                      (sh/write-atomic hsl (mk-b (put sz-all "size.src.loc" 610000)) nil)
+                      (sh/write-atomic ha64 (mk-b (put sz-all "size.compiler_a64.text" 101)) nil)
+                      (sh/write-atomic rx (cli-report-json hx (put (put pm-s "size.compiler.bytes" 40000000) "size.compiler.text" 100)) nil)
+                      (sh/write-atomic rxm (cli-report-json hx (put pm-s "size.compiler.text" 100)) nil)
+                      (sh/write-atomic ra (cli-report-json ha (put (put pm-s "size.compiler_a64.bytes" 42000000) "size.compiler_a64.text" 100)) nil)
+                      (sh/write-atomic ram (cli-report-json ha (put pm-s "size.compiler_a64.text" 100)) nil)
+                      (sh/write-atomic rd (cli-report-json hd (put pm-s "size.compiler_darwin_a64.bytes" 44000000)) nil)
+                      (sh/write-atomic rdm (cli-report-json hd pm-s) nil)))
+             (ok-rb "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+             (ox (cli-run-plain "build/alien-run" rx bp)) (oxm (cli-run-plain "build/alien-run" rxm bp))
+             (oa (cli-run-plain "build/alien-run" ra bp)) (oam (cli-run-plain "build/alien-run" ram bp))
+             (od (cli-run-plain "build/alien-run" rd bp)) (odm (cli-run-plain "build/alien-run" rdm bp))
+             (fg1 (cli-run "build/alien-run" ra bp hct "size.compiler.text 100->110 compiler-size-policy: foreign x64" ok-rb))
+             (fg2 (cli-run "build/alien-run" ra bp hsl "size.src.loc 600000->610000 compiler-size-policy: non-x64 waiver" ok-rb))
+             (fg3 (cli-run "build/alien-run" rx bp ha64 "size.compiler_a64.text 100->101 foreign a64 key" ok-rb))
+             (_rm (sh/rm-rf td))
+             (f1 (csa-case (and (fx= (at ox 0) 0) (s/contains (at ox 1) "TRADEOFF VERDICT: NON_TRADEOFF_OK")
+                                (fx= (at oxm 0) 2) (s/contains (at oxm 1) "missing required cohort metric: size.compiler.bytes")
+                                (fx= (at oa 0) 0) (s/contains (at oa 1) "TRADEOFF VERDICT: NON_TRADEOFF_OK")
+                                (fx= (at oam 0) 2) (s/contains (at oam 1) "missing required cohort metric: size.compiler_a64.bytes")
+                                (fx= (at od 0) 0) (s/contains (at od 1) "TRADEOFF VERDICT: NON_TRADEOFF_OK")
+                                (fx= (at odm 0) 2) (s/contains (at odm 1) "missing required cohort metric: size.compiler_darwin_a64.bytes"))
+                           "CLI --score-tradeoff host-aware cohort skips foreign compiler size keys and fails closed when native key is missing"
+                           fails)))
+        (csa-case (and (fx= (at fg1 0) 2) (s/contains (at fg1 1) "cannot justify budget raise on size.compiler.text")
+                       (fx= (at fg2 0) 2) (s/contains (at fg2 1) "cannot justify budget raise on size.src.loc")
+                       (fx= (at fg3 0) 2) (s/contains (at fg3 1) "cannot justify budget raise on size.compiler_a64.text"))
+                  "CLI --score-tradeoff rejects foreign compiler-size raises and non-x86-64 compiler-size-policy waivers"
+                  f1))))
   ;; End-to-end CLI cases through `build/alien-run tools/scripts/check_perf_guard.aln --score-tradeoff` on temp fixtures: a
   ;; `compiler-size-policy:` raise exits 2 on `ratchet_floor_bp.compile_insns` `25 -> 26`, on a dropped key raising the effective floor `10 -> 25`,
   ;; and on `--reviewed-by` naming `claude-sonnet-5-5`, and exits 0 with the designated `claude-opus-5-6` panel.
@@ -936,6 +993,6 @@
                (f15 (test-csa-edge pol f14)) (f16 (test-score-zero-eps pol f15)) (f17 (test-csa-wire pol f16))
                (f18 (test-csa-diff pol f17)) (f19 (test-zero-rise-exempt pol f18)) (f20 (test-csa-floor pol f19))
                (f21 (test-designated-panel pol f20))
-               (f22 (test-loc-and-decimal-roundtrips pol (test-cli-e2e f21)))
+               (f22 (test-loc-and-decimal-roundtrips pol (test-cli-host-compiler-cohort (test-cli-e2e f21))))
                (f23 (test-rule2a-policy-diff pol pt f22))) (if (fx= f23 0)
-            (progn (print "[PASS] tradeoff_selftest: 966-ID catalog parity, Tier A/B/C, monotonicity, R2-R8 hardening, compiler-size amendment & trailer gates OK") 0) f23))))))
+            (progn (print "[PASS] tradeoff_selftest: 1013-ID catalog parity, Tier A/B/C, monotonicity, R2-R8 hardening, compiler-size amendment & trailer gates OK") 0) f23))))))
