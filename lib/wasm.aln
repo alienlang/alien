@@ -1528,7 +1528,7 @@
       (225 (st-meta! (put4 st sp (cu32 code (fx+ pc 1)) (cu32 code (fx+ pc 2)) (cu32 code (fx+ pc 3)) (cu32 code (fx+ pc 4)))
                      2 (fx+ pc 5) (fx+ sp 4) fp fuel depth 0))
       (256 (st-meta! (move-slots st (fx- sp 2) sp 2) 2 (fx+ pc 1) (fx+ sp 2) fp fuel depth 0))
-      ((257 258) (st-meta! (f64x2-bin! st (px-pow2 px) (if (fx= op 257) 160 161) sp)
+      ((257 258) (st-meta! (f64x2-bin! st (pow2-table) (if (fx= op 257) 160 161) sp)
                           2 (fx+ pc 1) (fx- sp 4) fp fuel depth 0))
       (else (st-meta! st 1 0 0 fp fuel depth 13))))
 
