@@ -1,7 +1,4 @@
-/**
- * AlienDB Mobile Web ESM SDK TypeScript declarations.
- * Every 64-bit integer (Alien signed 61-bit i64 / unsigned 60-bit u60) uses `bigint`.
- */
+/** AlienDB Mobile Web: i64 and u60 use `bigint`. */
 
 export type DbErrorCode =
   | 'bad-argument'
@@ -168,7 +165,7 @@ export interface OpenOptions {
   sealWasmBytes?: Uint8Array;
   openVerify?: 'full' | 'lazy-block';
   segFormat?: 1 | 2;
-  /** Optional pre-replay SearchDef definitions delivered via OP-OPEN-DEFS before replay (Design section 6.2). */
+  /** Search definitions sent before replay via OP-OPEN-DEFS. */
   searchDefs?: Array<{
     tableId: bigint | number;
     defVersion: bigint | number;
@@ -417,6 +414,7 @@ export class AlienDBMobile {
   static destroy(name: string, options?: DestroyOptions): Promise<void>;
 
   newId(): Promise<bigint>;
+  /** Ordered and atomic. Deleting a missing key rejects the batch with 'not-found' (912). */
   write(ops: WriteOp[], options?: WriteOptions): Promise<WriteResult>;
   flush(): Promise<{ flushedLsn: bigint }>;
   get(tableId: bigint, pk: bigint): Promise<DbRow | null>;

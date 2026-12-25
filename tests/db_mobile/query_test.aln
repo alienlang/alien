@@ -54,13 +54,13 @@
                         4 (val/col-limit-bytes 1024))))
     (val/make-mobiletable sc cids lims (val/SyncCell) nil 0)))
 
-;; Build local table with an unconstrained local str column (col 1 has col-limit-none!).
-(def- mk-tbl-local-unbounded () -> val/MobileTable
+;; Local notes with a configurable text bound (including unconstrained columns).
+(def- mk-tbl-local ((bound val/ColLimit)) -> val/MobileTable
   (let* ((c0 (dbt/make-coldef "id" 'i64 nil ""))
          (c1 (dbt/make-coldef "bio" 'str t ""))
          (sc (dbt/make-tableschema 2 "local_notes" 1 "id" (list c0 c1) nil 'local))
          (cids (vec-set (vec-set (vec-make 2 0) 0 1) 1 2))
-         (lims (vec-make 2 (val/col-limit-none))))
+         (lims (vec-set (vec-make 2 (val/col-limit-none)) 1 bound)))
     (val/make-mobiletable sc cids lims (val/SyncLocal) nil 0)))
 
 ;; Build table using 'int/'real/'text aliases AND sub-16B max-bytes=4 on col 3 (tests alias dispatch & width floor!).
@@ -145,7 +145,8 @@
 
 ;; Build fixture snapshot containing table 1 (6 rows), table 2 (200 rows), and table 3 (2 alias rows).
 (def- mk-fixture-snap () -> (? en/DbSnap)
-  (match (en/eng-create (list (mk-tbl5) (mk-tbl-local-unbounded) (mk-tbl-aliases)) 1 2 2 16777216 0 7 "SALT0001")
+  (match (en/eng-create (list (mk-tbl5) (mk-tbl-local (val/col-limit-none)) (mk-tbl-aliases))
+                        1 2 2 16777216 0 7 "SALT0001")
     ((res/Err _) nil)
     ((res/Ok cr)
      (let* ((e0 (en/createresult-engine cr))
@@ -306,13 +307,12 @@
                             (list 0) (qr/PageAll 0) (qr/make-qrybudget 40000 20000 1))
                      ((res/Ok rw) (and (null (qr/qryresult-rows rw)) (fx>= (qr/qryresult-work-charged rw) 32000)))
                      ((res/Err _) nil))
-                   ;; Wide range [1..1000] on 200-row table 2 with cap=5 uses map-keys (200*64=12800) +
-                   ;; probe-n=6 * (16+256) + 64 = 14496 (if probe-n=1, only 13136!):
-                   ;; Fails max-heap=13500 (5 -> kills probe-n=1 mutant!), fails range overflow (5) at heap=15000!
+                   ;; Wide range with cap=5: 200*96 for keys + 6*272 for probes + 128 for the result.
+                   ;; The first budget rejects at admission, the second on actual range overflow.
                    (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 1000) (qr/QPredTrue) nil
-                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 13500 5))) 5)
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 20000 5))) 5)
                    (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccPkRange 1 1000) (qr/QPredTrue) nil
-                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 15000 5))) 5))))))
+                                     (list 0) (qr/PageAll 0) (qr/make-qrybudget 1000000 21000 5))) 5))))))
 
 ;; Group 2: True multi-column sort, NULLS FIRST vs db.aql, exact PK tie-break +16 sort charge, QRY-MAX-SORT-KEYS
 ;; (8/9), projection cap (256/257) + work charge + exact values, PagePkCursor, PageAll/Offset bounds, & SnapId.
@@ -527,6 +527,55 @@
                    (fx= (err-code (qr/qry-exec-agg snap sid 1 (qr/AccScan) (qr/QPredTrue)
                                      (list (qr/AggMin 4)) (qr/make-qrybudget 2000 1000000 100))) 5))))))
 
+;; A wide range sorts 200 keys and retains row references, but only the page carries projected payloads.
+(def- range-page-ok ((snap en/DbSnap) (text str) (heap i64) (budget qr/QryBudget)) -> bool
+  (match (qr/qry-exec snap (qr/make-snapid 1 1) 2 (qr/AccPkRange 1 201) (qr/QPredTrue) nil nil (qr/PageAll 1) budget)
+    ((res/Err _) nil)
+    ((res/Ok r)
+     (let ((rs (qr/qryresult-rows r)))
+       (and (fx= (qr/qryresult-heap-charged r) heap) (qr/qryresult-has-more r) (fx= (qr/qryresult-next-pk r) 1)
+            (fx= (len rs) 1) (fx= (dbt/dbrow-pk (car rs)) 1)
+            (match (vec-ref (dbt/dbrow-vals (car rs)) 1) ((dbt/DbText s) (equal s text)) (_ nil)))))))
+
+;; The dense HAMT costs 32 B per key on top of 64 B for sorting. Direct probes need neither.
+(def- range-width-ok ((width i64)) -> bool
+  (let ((mt (mk-tbl-local (val/col-limit-bytes width))))
+    (match (en/eng-create (list mt) 1 2 2 16777216 0 7 "SALT0001")
+      ((res/Err _) nil)
+      ((res/Ok cr)
+       (let* ((text (rep-ascii 97 width (strbuf-new width)))
+              (ops (cons (cd/OpPut 2 (mk-row2 1 (dbt/DbText text))) (mk-many-puts 2 200 nil)))
+              (snap (en/engine-pub-snap (commit-ops (en/createresult-engine cr) ops)))
+              (sid (qr/make-snapid 1 1)) (acc (qr/AccPkRange 1 201)) (pred (qr/QPredTrue))
+              (heap (fx+ (fx+ 128 (fx* 200 (fx+ 96 256))) (fx+ 16 width)))
+              (tight (qr/make-qrybudget 1000000 (fx- heap 1) 200)))
+         (and (range-page-ok snap text heap (qr/qry-default-budget))
+              (range-page-ok snap text heap (qr/make-qrybudget 1000000 heap 200))
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1) tight)) 5)
+              (match (qr/qry-exec snap sid 2 (qr/AccPkRange 1 200) pred nil nil (qr/PagePkCursor t 198 1)
+                                  (qr/qry-default-budget))
+                ((res/Ok r) (and (fx= (qr/qryresult-heap-charged r) (fx- heap 19200)) (qr/qryresult-has-more r)
+                                 (i64-list-eq-p (row-pks (qr/qryresult-rows r) nil) (list 199))))
+                (_ nil))
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1)
+                                           (qr/make-qrybudget 32000 heap 200))) 5)
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 1)
+                                           (qr/make-qrybudget 1000000 heap 1))) 5)
+              (fx= (err-code (qr/qry-exec snap sid 2 acc pred nil nil (qr/PageAll 0) (qr/qry-default-budget)))
+                   (if (fx<= width 20602) 0 5))
+              ;; Even a one-row scan page must charge all 200 rows. A page-bound mutant accepts 20603.
+              (fx= (err-code (qr/qry-exec snap sid 2 (qr/AccScan) pred nil nil (qr/PageAll 1)
+                                           (qr/qry-default-budget))) (if (fx<= width 20602) 0 5))
+              ;; Grouping by id adds 16 + 96 + 224 per candidate, in addition to the fixed 224 B result.
+              (match (qr/qry-exec-group snap sid 2 (qr/AccPk 1) pred 0 (list (qr/AggCountStar))
+                                        (qr/make-qrybudget 10000 (fx+ width 832) 1))
+                ((res/Ok g) (fx= (qr/groupresult-heap-charged g) (fx+ width 832))) (_ nil))
+              (match (qr/qry-exec-group snap sid 2 (qr/AccPk 1) pred 0 (list (qr/AggCountStar))
+                                        (qr/make-qrybudget 10000 (fx+ width 831) 1))
+                ((res/Err (qr/QryWorkLimit)) t) (_ nil))
+              (match (val/validate-row mt (mk-row2 1 (dbt/DbText (cat text "x"))))
+                ((res/Err (val/ValRowLimit)) t) (_ nil))))))))
+
 ;; Return 0 when all groups pass, else 1-based failing group index.
 (def main () -> i64
   (let ((snap (mk-fixture-snap)))
@@ -535,4 +584,6 @@
       ((not (g-access-3vl-and-budgets snap)) 1)
       ((not (g-sort-proj-page snap)) 2)
       ((not (g-aggregates-oracle-and-budgets snap)) 3)
+      ((not (and (range-width-ok 20602) (range-width-ok 20603) (range-width-ok 20635)
+                 (range-width-ok 32768) (range-width-ok 65536))) 4)
       (t 0))))

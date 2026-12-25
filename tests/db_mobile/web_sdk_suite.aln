@@ -237,6 +237,13 @@
 ;; Verify Suites 8..11 (live profile_core, profile_search/full, platform floor, 4-slot/near-budget admission).
 (def- verify-suites-8-to-11 ((lp (map str any)) (p i64)) -> i64 !io
   (let* ((s8 (j/jget-map lp "s8" (map)))
+         (missing (j/jget-map s8 "missing" (map))) (short (j/jget-map s8 "short" (map)))
+         (_ (chk (and (rej-code missing "not-found") (fx= (json-int missing "status" 0) 912)
+                      (all-true-n (j/jget-vec s8 "range" (vec)) 6))
+                 "Suite 8 strict delete rollback or range page failed"))
+         (_ (chk (rej-code (j/jget-map s8 "oversize" (map)) "schema-error") "Suite 8 oversized row must fail"))
+         (_ (chk (and (rej-code short "limit-exceeded") (fx= (json-int short "status" 0) 205))
+                 "Suite 8 range one byte over budget must fail"))
          (_ (chk (and (all-true-n (j/jget-vec s8 "ok" (vec)) 12) (rej-code (j/jget-map s8 "afterD" (map)) "not-found"))
                  "Suite 8 live profile_core E2E failed"))
          (p1 (pass-suite p "Live Wasm32 E2E: profile_core (create -> write -> query -> subscribe -> close -> reopen -> destroy)"))
