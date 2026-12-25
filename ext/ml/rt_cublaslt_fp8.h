@@ -872,8 +872,8 @@ static inline int rt_fp8_final(const RtFp8Trial *t, RtFp8TopK *top, int n, int f
 static inline float rt_fp8_duel(const RtFp8Trial *t, int base, int i, int reps, uint64_t deadline) {
     float a[4], b[4];
     for (int s = 0; s < 8; ++s) {
-        int idx = (int)w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, -1, F8_IO(a), F8_IO(b));
-        float ms;
+        int idx = w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, -1, F8_IO(a), F8_IO(b));
+        float ms = 0;
         if (rt_lt_monotonic_ns() > deadline || !rt_fp8_sample(t, idx, reps, &ms) || rt_lt_monotonic_ns() > deadline)
             return 0;
         (void)w8a_fp8_tune_h2h_step(s / 4, s % 4, base, i, rt_fp8_bits(ms), F8_IO(a), F8_IO(b));
@@ -885,7 +885,7 @@ static inline float rt_fp8_duel(const RtFp8Trial *t, int base, int i, int reps, 
 
 static inline int rt_fp8_search(const RtFp8Trial *t, const RtFp8TunePlan *tp, int cnt) {
     struct { int64_t first, count; uint8_t ids[64]; } trials;
-    int n = (int)w8a_fp8_tune_collect(F8_IN(t->hs), cnt, tp->lim_cnt, t->ws != NULL, RT_FP8_LT_WORKSPACE_BYTES, F8_IO(trials));
+    int n = w8a_fp8_tune_collect(F8_IN(t->hs), cnt, tp->lim_cnt, t->ws != NULL, RT_FP8_LT_WORKSPACE_BYTES, F8_IO(trials));
     int first = (int)trials.first, best = -1, nt = 0;
     if (first < 0) return -1;
     uint64_t deadline = rt_lt_monotonic_ns() + RT_FP8_LT_TUNE_BUDGET_NS;
@@ -895,7 +895,7 @@ static inline int rt_fp8_search(const RtFp8Trial *t, const RtFp8TunePlan *tp, in
     float baseline = 1e30f;
     for (int k = 0; k < n; ++k) {
         int i = trials.ids[k];
-        float ms;
+        float ms = 0;
         if (i > first && rt_lt_monotonic_ns() > deadline) break;
         if (!rt_fp8_sample(t, i, 0, NULL) || !rt_fp8_sample(t, i, tp->probe_rep, &ms)) continue;
         if (tp->is_large && i > first && rt_lt_monotonic_ns() > deadline) break;

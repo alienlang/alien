@@ -971,14 +971,14 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Runs one named section, printing [OK]/[FAIL]; returns t on success.
-(def- section! ((name str) (thunk (fn () any))) -> bool (!io !try !dyn)
+(def- (section! !e) ((name str) (thunk (fn () any !e))) -> bool (!io !try !e)
   (let ((r (xa-try thunk)))
     (if (and (vecp r) (eq (at r 0) 'ok))
       (progn (print (cat "  [OK] " name)) t)
       (progn (print (cat "  [FAIL] " name ": " (format-sexp (at r 1)))) nil))))
 
 ;; Builds the daemon variants and runs every section; raises if any section failed.
-(def- run-suite! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try !dyn)
+(def- run-suite! ((tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((gcc (sh/which "gcc"))
          (cc (if (null gcc) (error "gcc not found (required for the C11 daemon builds)") gcc))
          (asan-cc (rb/san-cc-for (list "-fsanitize=address,undefined" "-fno-sanitize-recover=undefined") tmpdir))
@@ -1058,7 +1058,7 @@
       t)))
 
 ;; Runs the round-13 suite, or one AllToAllv TCP rank when spawned with --a2av-worker.
-(def main () -> i64 (!io !fs !fs-ro !net !exec !try !dyn)
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let ((args (cli-args)))
     (if (and (pairp args) (equal (car args) "--a2av-worker"))
       (run-a2av-worker! (strx/parse-int-strict (nth 1 args)) (strx/parse-int-strict (nth 2 args)) (nth 3 args))
