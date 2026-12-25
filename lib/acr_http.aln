@@ -799,19 +799,19 @@
       ((not (mapp resp))
        (write-http-response fd (acr-http-text 500 "Invalid Handler Response") nil wr-tmo nil)
        nil)
-      ((and (has resp ':streamed) (not (null (get resp ':streamed))))
-       (and ka (has resp ':keep-alive) (not (null (get resp ':keep-alive)))))
+      ((not (null (get resp ':streamed)))
+       (and ka (not (null (get resp ':keep-alive)))))
       (t
-       (let* ((s0 (if (has resp ':status) (get resp ':status) 200))
+       (let* ((s0 (get resp ':status))
               (status (if (and (fixnump s0) (fx>= s0 100) (fx<= s0 999)) s0 200))
               (line (cond ((fx= status 200) "HTTP/1.1 200 OK\r\n")
                           ((fx= status 404) "HTTP/1.1 404 Not Found\r\n")
                           (t nil)))
-              (h0 (if (has resp ':headers) (get resp ':headers) nil))
+              (h0 (get resp ':headers))
               (hdrs (if (mapp h0) (coerce-resp-hdrs h0) (map)))
               (type-line (if (and (not (null line)) (fx= (len hdrs) 1))
                            (canonical-content-type-line (get hdrs "content-type")) nil))
-              (b0 (if (has resp ':body) (get resp ':body) ""))
+              (b0 (get resp ':body))
               (body (if (stringp b0) b0 "")))
          (if (and (not (null type-line)) (not (null line)))
            (let* ((conn (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
@@ -894,6 +894,7 @@
            (fx= (fxand (fx- (fxor w high) 9323996581470240) high) high))))
 
   ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the unpacked memo loop.
+  ;; Pre-deleting key from hdrs avoids redundant key-byte comparison on every subsequent (map-put hdrs key val).
   (def- (conn-serve-delta-enter v !e u) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                          (rem-reqs i64) (nwire str) (nreq (map sym u)) (nhdrs HttpHeaders)
                                          (memo DeltaMemo) (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
@@ -901,9 +902,12 @@
                                         -> sym (!io !actors !e)
     (if-some (nc (serve-keep-alive fd handler (if (fx= 0 1) 'req nreq) head-p wr-tmo cache))
       (let* ((suflen (at memo 3))
-             (wel (fx- (string-length nwire) suflen)))
-        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire (bytes-u56-at nwire (fx- wel 7)) nreq nhdrs
-          (at memo 0) (at memo 1) (at memo 2) suflen (at memo 4) head-p want rd-tmo wr-tmo
+             (wel (fx- (string-length nwire) suflen))
+             (key (at memo 4))
+             (av (get nhdrs key))
+             (hdrs-base (if (and (stringp av) (fx> (string-length av) 1)) (del nhdrs key) nhdrs)))
+        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire (bytes-u56-at nwire (fx- wel 7)) nreq hdrs-base
+          (at memo 0) (at memo 1) (at memo 2) suflen key head-p want rd-tmo wr-tmo
           nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil)))
       'done))
 
@@ -920,9 +924,9 @@
                     (http-trim-right chunk vlo nel) nel)))
         (if (fx< vlo vhi) (sub chunk vlo vhi) ""))))
 
-  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7-first repeat check, 2-test SWAR).
+  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7-first repeat check, pre-deleted hdrs).
   (def- (conn-serve-memo v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
-                                    (rem-reqs i64) (wire str) (wtail7 i64) (req (map sym u)) (hdrs HttpHeaders)
+                                    (rem-reqs i64) (wire str) (wtail7 i64) (req (map sym u)) (hdrs-base HttpHeaders)
                                     (pre str) (suf str) (vlo0 i64) (suflen i64) (key str)
                                     (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
                                     (cache WireCache) (cwire str) (cwlen i64) (cresp r))
@@ -951,10 +955,10 @@
                                          (sub chunk vlo0 nel)
                                          (memo-extract-slow chunk vlo0 nel))))
                              (if (null val) nil
-                               (map-put req ':headers (if (fx= 0 1) (get req ':headers) (map-put hdrs key val))))))))))
+                               (map-put req ':headers (if (fx= 0 1) (get req ':headers) (map-put hdrs-base key val))))))))))
                (if (null req-out)
                  (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
-                       (try-delta-step chunk wire req hdrs key)
+                       (try-delta-step chunk wire req (if (fx= 0 1) hdrs-base (get req ':headers)) key)
                    (if (and (fx= st 2) (not (null nmemo)))
                      (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
                        cache)
@@ -963,12 +967,12 @@
                    (if (and (eq resp cresp) (not (null cresp)))
                      (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
                        (if (fx= nw cwlen)
-                         (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs
+                         (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs-base
                            pre suf vlo0 suflen key head-p want rd-tmo wr-tmo cache cwire cwlen cresp)
                          'done)
                        'done)
                      (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-                       (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs
+                       (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs-base
                          pre suf vlo0 suflen key head-p want rd-tmo wr-tmo
                          nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
                        'done)))))))))))
