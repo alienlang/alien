@@ -1,0 +1,672 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/vlm/run_a100_abba.aln -- Interleaved ABBA benchmark of AlienVLM (A) and PyTorch (B) for the workloads W1..W6:
+;;;   cuts A1, B1, B2 and A2, each a run of a program in its own session with bounded wall-clock timeout, then the medians
+;;; Any failure before replacing --out-json ends the benchmark with status 1 and leaves an old results file as it was.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/ml/vlm bench/ml/vlm/run_a100_abba.aln --help
+;;; alien-run shows all output at the end. To see progress, compile this file with build/alien --bin and run the result.
+;;;
+;;; Processes, all of them this program with other arguments until they start another one:
+;;;   guard     makes a private directory (mode 0700), reports its (dev, ino), and reads the identity of each cut until
+;;;             its input ends, which happens when the runner ends in any way, even by SIGKILL. Then it ends all tracked
+;;;             processes of the run (marked processes, their descendants, and their session members) and removes the dir
+;;;   capture   verifies the private directory (dev, ino, mode 0700), runs one cut in a new session with file-backed
+;;;             stdout/stderr logs (no inherited pipes), and saves its exit status FD-relatively inside that directory
+;;; All processes of a cut inherit a random mark in their environment. An unmarked descendant that escapes via setsid and
+;;; reparents outside the cut's session and descendant tree cannot be tracked without a cgroup or PID namespace, though
+;;; file-backed stdout/stderr logs still ensure it cannot hang the runner past the cut's exit or --cut-timeout-sec.
+;;;
+;;; Results are written under a random name and renamed atomically. Once fd-renameat2 commits --out-json, post-rename
+;;; informational stdout write errors emit a best-effort warning and exit 0.
+(import run_a100_abba_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Procs (list core/Proc))
+
+;; Resolved absolute system utilities (never looked up in caller PATH).
+(struct SysTools (env str) (setsid str) (kill str))
+
+;; Launcher identity, shared stdout/stderr inode flag, and cumulative bytes queued for alien-run.
+(struct Io (parent (? core/Proc)) (shared bool) (out-queued i64) (err-queued i64))
+
+;; Private directory path, open directory fd, verified (dev, ino), env mark, guard handle, parent launcher, timeout, tools.
+(struct Host (dir str) (dir-fd i64) (dev int) (ino int) (mark str) (dog i64) (parent (? core/Proc)) (timeout-sec i64) (tools SysTools))
+
+;; ---- Files ----
+
+;; True for the mode of a regular file.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True for the mode of a directory.
+(def- dir-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+;; Text of a file below /proc, or "" when it cannot be read.
+(def- proc-text ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-read-file path) ((res/Ok s) s) ((res/Err _e) "")))
+
+;; True on macOS, which has no /proc: its version file is there, and /proc/self is not.
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; True when a new file of size bytes stays within the file size limit. The signal for a write beyond it would end this
+;; program and leave the file behind, so an unknown limit admits nothing, except on macOS.
+(def- file-admitted ((size i64)) -> bool (!fs-ro !try)
+  (let ((limits (proc-text "/proc/self/limits")))
+    (if (equal limits "") (macos-p) (core/limit-admits limits size))))
+
+;; Open /dev/null and require it to land on expected closed stdio descriptor want.
+(def- pin-devnull ((want i64) (flags i64)) -> bool !fs
+  (let ((fd (fd-open "/dev/null" flags 0)))
+    (cond ((fx= fd want) t)
+          ((fx>= fd 0) (progn (fd-close fd) nil))
+          (t nil))))
+
+;; ---- Output ----
+
+;; True when count more bytes fit into fd of this process. Fails closed if fd-fstat fails.
+(def- self-room-p ((fd i64) (count i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond ((not (vecp st)) nil)
+          ((regular-p (at st 3))
+           (let ((limits (proc-text "/proc/self/limits"))
+                 (info (proc-text (cat "/proc/self/fdinfo/" (str fd)))))
+             (if (and (equal limits "") (macos-p)) t (core/output-admits limits info (at st 4) count))))
+          (t t))))
+
+;; True when count more bytes fit into fd of another process (the alien-run launcher). Fails closed if stat fails.
+(def- proc-room-p ((dir str) (fd i64) (count i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstatat -100 (cat dir "/fd/" (str fd)) 0)))
+    (cond ((not (vecp st)) nil)
+          ((regular-p (at st 3))
+           (let ((limits (proc-text (cat dir "/limits")))
+                 (info (proc-text (cat dir "/fdinfo/" (str fd)))))
+             (if (and (equal limits "") (macos-p)) t (core/output-admits limits info (at st 4) count))))
+          (t t))))
+
+;; True when count more bytes fit into fd of the alien-run launcher, or always for a compiled runner.
+(def- launcher-room-p ((parent (? core/Proc)) (fd i64) (count i64)) -> bool (!fs-ro !try)
+  (or (null parent) (proc-room-p (cat "/proc/" (str (core/proc-pid parent))) fd count)))
+
+;; True when the alien-run launcher has stdout and stderr directed to the same regular file inode.
+(def- launcher-shared-out-err-p ((parent (? core/Proc))) -> bool (!fs-ro !try)
+  (if (null parent)
+    nil
+    (let* ((dir (cat "/proc/" (str (core/proc-pid parent))))
+           (s1 (fd-fstatat -100 (cat dir "/fd/1") 0))
+           (s2 (fd-fstatat -100 (cat dir "/fd/2") 0)))
+      (and (vecp s1) (vecp s2) (regular-p (at s1 3)) (regular-p (at s2 3))
+           (equal (at s1 0) (at s2 0)) (equal (at s1 1) (at s2 1))))))
+
+;; Initialize cumulative alien-run I/O accounting once at startup.
+(def- init-io () -> Io (!fs-ro !try)
+  (let ((parent (launcher)))
+    (make-io parent (launcher-shared-out-err-p parent) 0 0)))
+
+;; Try to write text to stdout without risking SIGXFSZ, tracking cumulative stdout+stderr bytes queued for alien-run.
+(def- try-say ((io Io) (text str)) -> (pair bool Io) (!io !fs-ro !try)
+  (let ((n (len text)))
+    (if (fx= n 0)
+      (cons t io)
+      (let* ((out-next (fx+ (io-out-queued io) n))
+             (launcher-need (fx+ out-next (if (io-shared io) (io-err-queued io) 0)))
+             (ok (and (self-room-p 1 n)
+                      (launcher-room-p (io-parent io) 1 launcher-need)
+                      (res/result-unwrap-or (rio/try-result (lambda () -> bool (write-stdout text))) nil))))
+        (if ok
+          (cons t (make-io (io-parent io) (io-shared io) out-next (io-err-queued io)))
+          (cons nil io))))))
+
+;; Write a line to stderr safely (never SIGXFSZ, never raises on /dev/full or broken pipe), tracking cumulative
+;; stderr+stdout bytes queued for alien-run.
+(def- warn-with-out ((io Io) (text str)) -> (pair bool Io) (!io !fs-ro !try)
+  (let* ((size (fx+ (len text) 1))
+         (err-next (fx+ (io-err-queued io) size))
+         (launcher-need (fx+ err-next (if (io-shared io) (io-out-queued io) 0)))
+         (ok (and (self-room-p 2 size)
+                  (launcher-room-p (io-parent io) 2 launcher-need)
+                  (res/result-unwrap-or (rio/try-result (lambda () -> bool (progn (print-err text) t))) nil))))
+    (if ok
+      (cons t (make-io (io-parent io) (io-shared io) (io-out-queued io) err-next))
+      (cons nil io))))
+
+;; ---- Reading and writing files ----
+
+;; True when fd is an open directory with mode 0700 rwx bits and exact expected (dev, ino).
+(def- private-dir-ok-p ((fd i64) (want-dev int) (want-ino int)) -> bool !fs-ro
+  (let ((st (fd-fstat fd)))
+    (and (vecp st) (dir-mode-p (at st 3)) (fx= (fxand (at st 3) 511) 448)
+         (equal (at st 0) want-dev) (equal (at st 1) want-ino))))
+
+;; Text of a regular file (no link, at most 64 MiB) opened relative to dir. Flags: NOFOLLOW | NONBLOCK | REGONLY.
+(def- read-regular-at ((dir i64) (name str) (label str)) -> str !fs
+  (let ((fd (fd-openat dir name 448 0)))
+    (if (fx< fd 0) (error (cat "cannot open " (core/excerpt label))))
+    (unwind-protect
+      (let* ((size (fd-size fd)) (text (if (and (fx>= size 0) (fx<= size 67108864)) (fd-pread fd (fx+ size 1) 0) nil)))
+        (if (and (stringp text) (fx= (len text) size)) text (error (cat "changed or larger than 64 MiB: " (core/excerpt label)))))
+      (fd-close fd))))
+
+;; Create a new file relative to dir and write all of text to it. WRONLY, CREAT, EXCL and NOFOLLOW ensure it is new.
+(def- save-new-at ((dir i64) (name str) (text str)) -> bool (!fs !try)
+  (let ((fd (if (file-admitted (len text)) (fd-openat dir name 77 384) -1)))
+    (and (fx>= fd 0) (unwind-protect (fx= (fd-pwrite fd text 0) (len text)) (fd-close fd)))))
+
+;; ---- Results file ----
+
+;; Open the directories of path from column i on, each relative to the last one with DIRECTORY and NOFOLLOW. Consumes
+;; dir and returns the last descriptor, or -errno.
+(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (if (fx< dir 0) -1 (string-find path "/" i))))
+    (cond ((fx< slash 0) dir)
+          ((fx= slash i) (walk dir path (fx+ i 1)))
+          (t (let ((next (fd-openat dir (sub path i slash) 576 0))) (fd-close dir) (walk next path (fx+ slash 1)))))))
+
+;; True when a name is missing or a regular file, not a link.
+(def- replaceable-p ((dir i64) (name str)) -> bool !fs-ro
+  (let ((st (fd-fstatat dir name 1))) (if (vecp st) (regular-p (at st 3)) (equal st -2))))
+
+;; True when a name still refers to the open file or directory. Its inode number cannot be reused while it is open.
+(def- same-file-p ((dir i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat dir name 1)))
+    (and (vecp own) (vecp st) (equal (at st 3) (at own 3)) (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Verify that dir accepts creating and unlinking a private probe file (catches 0555 and EROFS before Cut A1).
+(def- probe-writable ((dir i64)) -> bool (!fs !try)
+  (let* ((tmp (cat ".probe_run_a100_abba." (sh/rand-hex 12)))
+         (fd (fd-openat dir tmp 78 384)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (and (same-file-p dir tmp fd) (fx= (fd-unlinkat dir tmp 0) 0))
+        (fd-close fd)))))
+
+;; Write a new file (RDWR, CREAT, EXCL and NOFOLLOW, mode 0644 less the umask), read it back and rename it to the results.
+;; On failure the new file is removed and old results stay as they were. A file that took its name is left alone.
+(def- publish ((dir i64) (name str) (text str)) -> bool (!fs !try)
+  (let* ((tmp (cat ".run_a100_abba." (sh/rand-hex 12))) (fd (fd-openat dir tmp 78 420)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (let ((done (rio/try-result
+                      (lambda () -> bool
+                        (and (fx= (fd-pwrite fd text 0) (len text)) (fx= (fd-fdatasync fd) 0)
+                             (equal (fd-pread fd (fx+ (len text) 1) 0) text) (replaceable-p dir name)
+                             (same-file-p dir tmp fd) (fx= (fd-renameat2 dir tmp dir name 0) 0))))))
+          (or (res/result-unwrap-or done nil) (progn (if (same-file-p dir tmp fd) (fd-unlinkat dir tmp 0)) nil)))
+        (fd-close fd)))))
+
+;; Check that the results can be written, or write them when there is a text, and raise on failure.
+;; Rejects control bytes, invalid UTF-8, trailing "/", "." and ".." BEFORE walking any parent directories.
+(def- results-file ((path str) (text (? str))) -> bool (!fs !try)
+  (let ((safe (core/excerpt path)))
+    (if (core/invalid-out-path-p path) (error (cat "not a regular file: " safe)))
+    (if (not (file-admitted (if (null text) 0 (len text)))) (error (cat "file size limit is unknown or too small for " safe)))
+    (let ((dir (walk (fd-open (if (string-eq-at path 0 "/") "/" ".") 576 0) path 0)) (name (sh/basename path)))
+      (if (fx< dir 0)
+        (error (cat "cannot open the directory of " safe " (errno " (str (fx- 0 dir))
+                    "); every directory of the path must be readable and not a link")))
+      (unwind-protect
+        (cond ((not (replaceable-p dir name)) (error (cat "not a regular file: " safe)))
+              ((null text) (or (probe-writable dir) (error (cat "cannot write " safe))))
+              (t (or (publish dir name text) (error (cat "cannot write " safe)))))
+        (fd-close dir)))))
+
+;; ---- Programs ----
+
+;; True for a regular file, or a link to one, that this user can execute (checked via kernel eaccess, zero forks).
+(def- runnable-p ((path str)) -> bool (!fs-ro !try)
+  (res/result-unwrap-or
+    (rio/try-result (lambda () -> bool (and (sh/file-p path) (sys-eaccess-x path)))) nil))
+
+;; Resolve a required system utility strictly from /usr/bin or /bin (never caller PATH).
+(def- sys-tool-opt ((name str)) -> (? str) (!fs-ro !try)
+  (let ((u (cat "/usr/bin/" name)) (b (cat "/bin/" name)))
+    (cond ((runnable-p u) u) ((runnable-p b) b) (t nil))))
+
+;; Resolve a required system utility or raise a clear error before Cut A1.
+(def- sys-tool ((name str)) -> str (!fs-ro !try)
+  (or (sys-tool-opt name)
+      (error (cat "required system utility not found or not executable: /usr/bin/" name " or /bin/" name))))
+
+;; Preflight all required system utilities (env, setsid, kill, /bin/sh) before launching any cut.
+(def- preflight-sys-tools () -> SysTools (!fs-ro !try)
+  (let ((env-bin (sys-tool "env"))
+        (setsid-bin (sys-tool "setsid"))
+        (kill-bin (sys-tool "kill")))
+    (if (not (runnable-p "/bin/sh"))
+      (error "required system utility not found or not executable: /bin/sh"))
+    (make-systools env-bin setsid-bin kill-bin)))
+
+;; First executable file called name in the absolute entries of a PATH value from column i, or nil.
+(def- on-path ((name str) (path str) (i i64)) -> (? str) (!fs-ro !try)
+  (if (fx>= i (len path))
+    nil
+    (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon)) (file (cat (sub path i end) "/" name)))
+      (if (and (string-eq-at path i "/") (runnable-p file)) file (on-path name path (fx+ end 1))))))
+
+;; Path of a program that is given by path or by name.
+(def- program ((option str) (name str)) -> str (!fs-ro !exec !try)
+  (let ((file (cond ((fx< (string-find name "/" 0) 0) (on-path name (sh/getenv-or "PATH" "") 0)) ((runnable-p name) name) (t nil))))
+    (if (null file) (error (cat option " is no executable file: " (core/excerpt name))) file)))
+
+;; Verify that a script path exists and is a readable regular file (following symlinks; O_RDONLY | O_NONBLOCK | REGONLY).
+(def- readable-script ((option str) (path str)) -> str !fs
+  (let ((fd (fd-open path 384 0)))
+    (if (fx< fd 0) (error (cat option " is no readable file: " (core/excerpt path))) (progn (fd-close fd) path))))
+
+;; ---- Processes ----
+
+;; Current row of a process below /proc, or nil once it is gone.
+(def- row-now ((pid str)) -> (? core/Proc) (!fs-ro !try)
+  (core/parse-stat (proc-text (cat "/proc/" pid "/stat"))))
+
+;; This process.
+(def- this-process () -> core/Proc (!fs-ro !try)
+  (let ((me (row-now "self"))) (if (null me) (error "cannot read /proc/self/stat; this benchmark needs Linux") me)))
+
+;; Strip Linux's " (deleted)" suffix from a /proc/<pid>/exe readlink target and return its basename.
+(def- clean-exe-name ((path str)) -> str
+  (let ((n (len path)))
+    (sh/basename (if (and (fx>= n 10) (string-eq-at path (fx- n 10) " (deleted)"))
+                   (sub path 0 (fx- n 10))
+                   path))))
+
+;; The alien-run launcher that started this script (works even when the script is renamed), or nil for a compiled binary.
+(def- launcher () -> (? core/Proc) (!fs-ro !try)
+  (let ((me (row-now "self")))
+    (if (null me)
+      nil
+      (let* ((ppid (str (core/proc-ppid me)))
+             (pexe (res/result-unwrap-or (rio/try-result (lambda () -> str (or (sys-readlink (cat "/proc/" ppid "/exe")) ""))) ""))
+             (pcomm (core/trim (proc-text (cat "/proc/" ppid "/comm")))))
+        (if (or (equal (clean-exe-name pexe) "alien-run") (equal pcomm "alien-run"))
+          (row-now ppid)
+          nil)))))
+
+;; True while p, and not a later process with its pid, runs.
+(def- alive-p ((p core/Proc)) -> bool (!fs-ro !try)
+  (let ((now (row-now (str (core/proc-pid p)))))
+    (and (not (null now)) (fx= (core/proc-start now) (core/proc-start p)) (not (core/proc-dead now)))))
+
+;; Sleep without a subprocess. The main actor never receives a message.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-timeout ms) t))
+
+;; Rows of the named processes that did not start before the given time.
+(def- rows-of ((names StrList) (since i64) (acc Procs)) -> Procs (!fs-ro !try)
+  (if (null names)
+    acc
+    (let ((p (if (fx< (byte (car names) 0) 58) (row-now (car names)) nil)))
+      (rows-of (cdr names) since (if (or (null p) (fx< (core/proc-start p) since)) acc (cons p acc))))))
+
+;; Rows of all processes that are not older than this one, which is older than any process of its run.
+(def- rows () -> Procs (!fs-ro !try)
+  (rows-of (sys-readdir "/proc") (core/proc-start (this-process)) nil))
+
+;; Processes with the mark as an entry of their environment.
+(def- marked ((ps Procs) (entry str) (acc Procs)) -> Procs (!fs-ro !try)
+  (if (null ps)
+    acc
+    (let ((env (cat (bytes-byte 0) (proc-text (cat "/proc/" (str (core/proc-pid (car ps))) "/environ")))))
+      (marked (cdr ps) entry (if (fx>= (string-find env entry 0) 0) (cons (car ps) acc) acc)))))
+
+;; Running processes of a run in one pass over /proc. leader is the capture process of its last cut, which is left out if
+;; spare is set.
+(def- members ((mark str) (leader (? core/Proc)) (spare bool)) -> Procs (!fs-ro !try)
+  (let ((all (rows)) (nul (bytes-byte 0)))
+    (core/family all (marked all (cat nul mark nul) nil) leader spare)))
+
+;; Pids of processes that still run.
+(def- pids ((ps Procs) (acc StrList)) -> StrList (!fs-ro !try)
+  (if (null ps) acc (pids (cdr ps) (if (alive-p (car ps)) (cons (str (core/proc-pid (car ps))) acc) acc))))
+
+;; Send a signal to processes via absolute kill-bin and POSIX "--". One can end meanwhile, so the next scan tells.
+(def- signal ((kill-bin str) (name str) (ps Procs)) -> bool (!fs-ro !exec !try)
+  (let ((ids (pids ps nil)))
+    (or (null ids) (progn (sh/exec-cmd (append (list kill-bin "-s" name "--") ids) "") t))))
+
+;; Processes that are not in stopped, and stopped with more processes. Pids map to start times.
+(def- not-stopped ((ps Procs) (stopped (map i64 i64)) (acc Procs)) -> Procs
+  (if (null ps)
+    acc
+    (not-stopped (cdr ps) stopped (if (fx= (get-or stopped (core/proc-pid (car ps)) -1) (core/proc-start (car ps))) acc (cons (car ps) acc)))))
+(def- add-stopped ((ps Procs) (stopped (map i64 i64))) -> (map i64 i64)
+  (if (null ps) stopped (add-stopped (cdr ps) (put stopped (core/proc-pid (car ps)) (core/proc-start (car ps))))))
+
+;; End all processes of a run, but not its leader if spare is set, until two scans in a row find none. All are stopped
+;; before any is killed, because a stopped process cannot start another one. Raises when some are left after 400 scans.
+(def- sweep ((kill-bin str) (mark str) (leader (? core/Proc)) (spare bool) (stopped (map i64 i64)) (quiet bool) (tries i64)) -> bool
+    (!fs-ro !exec !try !actors)
+  (let* ((ps (members mark leader spare)) (fresh (not-stopped ps stopped nil)))
+    (cond ((and quiet (null ps)) t)
+          ((fx= tries 0) (error (cat "cannot end these processes: " (string-join (pids ps nil) " "))))
+          ((not (null fresh)) (signal kill-bin "STOP" fresh) (sweep kill-bin mark leader spare (add-stopped fresh stopped) nil (fx- tries 1)))
+          (t (signal kill-bin "KILL" ps) (nap 20) (sweep kill-bin mark leader spare stopped (null ps) (fx- tries 1))))))
+
+;; ---- Guard ----
+
+;; Remove files of an open directory.
+(def- remove-files ((dir i64) (names StrList)) -> bool !fs
+  (or (null names) (and (fx= (fd-unlinkat dir (car names) 0) 0) (remove-files dir (cdr names)))))
+
+;; Process of the two numbers that capture prints, or nil.
+(def- read-id ((line str)) -> (? core/Proc)
+  (let* ((blank (string-find line " " 0)) (pid (if (fx< blank 0) "" (sub line 0 blank)))
+         (start (if (fx< blank 0) "" (sub line (fx+ blank 1) (len line)))))
+    (if (and (core/count-p pid 4294967295) (core/count-p start 1152921504606846975))
+      (core/make-proc (int pid) 0 0 (int start) nil)
+      nil)))
+
+;; Capture process of the last cut once input ends, preserving the previous leader if a trailing line is malformed.
+(def- last-leader ((leader (? core/Proc))) -> (? core/Proc) !io
+  (let ((line (read-line)))
+    (if (null line)
+      leader
+      (let ((next (read-id line)))
+        (last-leader (if (null next) leader next))))))
+
+;; Guard a run and return the exit status: 1 when the directory cannot be made, 2 when it cannot be removed, and 3 when
+;; processes are left. The directory must be new (mode 0700); under umask 777 any unreadable empty dir is cleaned up.
+(def- guard ((path str) (mark str)) -> i64 (!io !fs !exec !try !actors)
+  (if (not (fx= (fd-mkdirat -100 path 448) 0))
+    1
+    (let ((dir (fd-open path 576 0)))
+      (if (fx< dir 0)
+        (let ((st (fd-fstatat -100 path 1)))
+          (if (and (vecp st) (dir-mode-p (at st 3)) (not (fx= (fxand (at st 3) 511) 448)))
+            (fd-unlinkat -100 path 512))
+          1)
+        (unwind-protect
+          (let ((st (fd-fstat dir)))
+            (if (not (and (vecp st) (dir-mode-p (at st 3)) (fx= (fxand (at st 3) 511) 448)))
+              (progn (if (same-file-p -100 path dir) (fd-unlinkat -100 path 512)) 1)
+              ;; Nobody reads the answer of a runner that has died, but its processes must still be ended.
+              (let* ((_ready (rio/try-result (lambda () -> bool (write-stdout (cat "ready " (str (at st 0)) " " (str (at st 1)) "\n")))))
+                     (leader (last-leader nil))
+                     (kill-bin (sys-tool-opt "kill"))
+                     (ended (if (null kill-bin)
+                              (res/Err "missing kill")
+                              (rio/try-result (lambda () -> bool (sweep kill-bin mark leader nil (map) nil 400)))))
+                     (names (fd-readdir dir)))
+                (cond ((not (and (not (numberp names)) (remove-files dir names) (same-file-p -100 path dir) (fx= (fd-unlinkat -100 path 512) 0))) 2)
+                      ((res/result-unwrap-or ended nil) 0)
+                      (t 3)))))
+          (fd-close dir))))))
+
+;; Path that starts this program again while this process runs, even if its file was replaced.
+(def- own-exe () -> str (!fs-ro !try)
+  (cat "/proc/" (str (core/proc-pid (this-process))) "/exe"))
+
+;; Resolve base temp directory without touching cwd when TMPDIR is empty or absolute (survives 000/600/444 cwd parents).
+(def- resolve-tmp-base () -> str (!fs-ro !exec !try)
+  (let ((tmp (sh/getenv-or "TMPDIR" "")))
+    (cond ((equal tmp "") "/tmp")
+          ((string-eq-at tmp 0 "/") tmp)
+          (t (let ((cwd (res/result-unwrap-or (rio/try-result (lambda () -> (? str) (sh/cwd))) nil)))
+               (if (null cwd) (error "cannot resolve relative TMPDIR without a readable working directory") (sh/path-join cwd tmp)))))))
+
+;; Perform work with a guard, preserving cumulative Io across both success and error paths.
+(def- (guarded a !e) ((io Io) (timeout-sec i64) (tools SysTools) (work (fn (Io Host) (pair Io (res/Result a str)) !e)))
+    -> (pair Io (res/Result a str)) (!io !fs !exec !try !e)
+  (let ((setup (rio/try-result
+                 (lambda () -> (tuple str str i64)
+                   (let* ((id (sh/rand-hex 12))
+                          (path (sh/path-join (resolve-tmp-base) (cat "run_a100_abba." id)))
+                          (mark (cat "ALIEN_VLM_ABBA_RUN=" id))
+                          (dog (proc-spawn (list (systools-setsid tools) (own-exe) "--guard" path mark))))
+                     (vec path mark dog))))))
+    (match setup
+      ((res/Err e) (cons io (res/Err e)))
+      ((res/Ok s)
+       (let* ((path (at s 0))
+              (mark (at s 1))
+              (dog (at s 2))
+              (ready-line (or (proc-read-line dog) ""))
+              (dev-ino (core/parse-ready ready-line))
+              (dir-fd (if (null dev-ino) -1 (fd-open path 576 0)))
+              (dir-ok (and (not (null dev-ino)) (fx>= dir-fd 0) (private-dir-ok-p dir-fd (car dev-ino) (cdr dev-ino))))
+              (step (unwind-protect
+                      (if (and dir-ok (not (null dev-ino)))
+                        (let ((h (make-host path dir-fd (car dev-ino) (cdr dev-ino) mark dog (io-parent io) timeout-sec tools)))
+                          (match (rio/try-result (lambda () -> (pair Io (res/Result a str)) (funcall work io h)))
+                            ((res/Ok out) out)
+                            ((res/Err e) (cons io (res/Err e)))))
+                        (cons io (res/Err "")))
+                      (if (fx>= dir-fd 0) (fd-close dir-fd))))
+              (io-after (car step))
+              (result (cdr step))
+              (status (proc-wait dog)))
+         (cond ((not dir-ok) (cons io-after (res/Err (cat "cannot make a private directory in " (core/excerpt (sh/dirname path))))))
+               ((fx= status 0) (cons io-after result))
+               (t (cons io-after
+                        (res/Err (cat (match result ((res/Ok _v) "") ((res/Err e) (cat (core/trim e) "\n")))
+                                      (if (fx= status 3)
+                                        "cannot end all processes of the benchmark"
+                                        (cat "cannot remove " (core/excerpt path)))))))))))))
+
+;; ---- Cuts ----
+
+;; Run a program with file-backed stdout/stderr inside the verified mode-0700 private directory and save its exit status.
+;; The runner is told the identity of this process first, and answers "go" once registered with the guard.
+(def- capture ((dir-path str) (dev-s str) (ino-s str) (cut str) (argv StrList)) -> i64 (!io !fs !exec !try)
+  (let ((me (this-process)) (env-bin (sys-tool-opt "env")))
+    (write-stdout (cat (str (core/proc-pid me)) " " (str (core/proc-start me)) "\n"))
+    (cond
+      ((not (equal (read-line) "go")) 1)
+      ((or (null env-bin) (not (runnable-p "/bin/sh"))) 1)
+      ((not (and (core/count-p dev-s 18446744073709551615) (core/count-p ino-s 18446744073709551615))) 1)
+      (t
+       (let* ((want-dev (string-to-number dev-s))
+              (want-ino (string-to-number ino-s))
+              (dir (fd-open dir-path 576 0)))
+         (if (not (and (fx>= dir 0) (private-dir-ok-p dir want-dev want-ino)))
+           (progn (if (fx>= dir 0) (fd-close dir)) 1)
+           (unwind-protect
+             (let* ((out-name (cat cut ".out"))
+                    (err-name (cat cut ".err"))
+                    (out-fd (fd-openat dir out-name 78 384))
+                    (err-fd (if (fx>= out-fd 0) (fd-openat dir err-name 78 384) -1)))
+               (unwind-protect
+                 (if (or (fx< out-fd 0) (fx< err-fd 0))
+                   1
+                   (let* ((sh-argv (append (list env-bin "-u" "SHELLOPTS" "-u" "BASHOPTS" "-u" "ENV" "-u" "BASH_ENV"
+                                                 "LC_ALL=C" "/bin/sh" "-c"
+                                                 "exec 2>/dev/null; out=$1; err=$2; shift 2; exec \"$@\" </dev/null >|\"$out\" 2>|\"$err\""
+                                                 "sh" (cat dir-path "/" out-name) (cat dir-path "/" err-name))
+                                           argv))
+                          (r (sh/exec-cmd sh-argv "")))
+                     (if (and (private-dir-ok-p dir want-dev want-ino)
+                              (same-file-p dir out-name out-fd)
+                              (same-file-p dir err-name err-fd)
+                              (save-new-at dir (cat cut ".rc") (str (at r 0))))
+                       0
+                       1)))
+                 (progn
+                   (if (fx>= err-fd 0) (fd-close err-fd))
+                   (if (fx>= out-fd 0) (fd-close out-fd)))))
+             (fd-close dir))))))))
+
+;; Wait for capture process c up to deadline-ns; returns t when c ended in time, nil on timeout (after sweeping).
+(def- await ((h Host) (c core/Proc) (deadline-ns i64)) -> bool (!io !fs-ro !exec !try !actors)
+  (let ((parent (host-parent h)))
+    (cond ((not (alive-p c)) t)
+          ((and (not (null parent)) (not (alive-p parent))) (error "alien-run has ended"))
+          ((fx>= (sys-time-ns) deadline-ns)
+           (sweep (systools-kill (host-tools h)) (host-mark h) c nil (map) nil 400)
+           nil)
+          (t (nap 25) (await h c deadline-ns)))))
+
+;; Spawn and wait for one cut, returning (cons stdout stderr) or raising on failure (no stdout/stderr emission here).
+(def- exec-cut ((h Host) (cut str) (argv StrList)) -> (pair str str) (!io !fs !exec !try !actors)
+  (let ((tools (host-tools h)))
+    (if (not (private-dir-ok-p (host-dir-fd h) (host-dev h) (host-ino h)))
+      (error (cat "private directory changed: " (core/excerpt (host-dir h)))))
+    ;; setsid comes first: a marked process in the session of the runner would put that session on the list to end.
+    (let* ((child (proc-spawn (append (list (systools-setsid tools) (systools-env tools) (host-mark h) (own-exe) "--capture"
+                                            (host-dir h) (str (host-dev h)) (str (host-ino h)) cut)
+                                      argv)))
+           (line (or (proc-read-line child) ""))
+           (c (or (read-id line) (error "cannot start a cut")))
+           (deadline-ns (fx+ (sys-time-ns) (fx* (host-timeout-sec h) 1000000000))))
+      (proc-write (host-dog h) (cat line "\n"))
+      (proc-write child "go\n")
+      (let* ((in-time (await h c deadline-ns))
+             (saved (fx= (proc-wait child) 0)))
+        (sweep (systools-kill tools) (host-mark h) c nil (map) nil 400)
+        (if (not in-time)
+          (error (cat "cut " cut " timed out after " (str (host-timeout-sec h)) "s")))
+        (if (not saved)
+          (error (cat "cannot save the output of cut " cut " in " (core/excerpt (host-dir h)))))
+        (if (not (private-dir-ok-p (host-dir-fd h) (host-dev h) (host-ino h)))
+          (error (cat "private directory changed: " (core/excerpt (host-dir h)))))
+        (let ((out (read-regular-at (host-dir-fd h) (cat cut ".out") (cat (host-dir h) "/" cut ".out")))
+              (err (read-regular-at (host-dir-fd h) (cat cut ".err") (cat (host-dir h) "/" cut ".err")))
+              (rc (read-regular-at (host-dir-fd h) (cat cut ".rc") (cat (host-dir h) "/" cut ".rc"))))
+          (if (not (equal rc "0"))
+            (let ((why (core/excerpt (if (equal (core/trim err) "") out err))))
+              (error (cat "cut " cut " failed with status " rc (if (equal why "") "" ": ") why))))
+          (cons out (core/trim err)))))))
+
+;; Announce and run a cut, passing on its diagnostics and threading cumulative Io counts.
+(def- run-cut ((io Io) (h Host) (cut str) (argv StrList)) -> (pair Io (res/Result str str)) (!io !fs !exec !try !actors)
+  (let* ((s1 (try-say io (core/heading cut)))
+         (io1 (cdr s1)))
+    (if (not (car s1))
+      (cons io1 (res/Err "cannot write to standard output"))
+      (match (rio/try-result (lambda () -> (pair str str) (exec-cut h cut argv)))
+        ((res/Err e) (cons io1 (res/Err e)))
+        ((res/Ok oe)
+         (if (equal (cdr oe) "")
+           (cons io1 (res/Ok (car oe)))
+           (let ((w (warn-with-out io1 (cdr oe))))
+             (cons (cdr w) (res/Ok (car oe))))))))))
+
+;; Label a parser error with its cut name.
+(def- (label-cut a) ((r (res/Result a str)) (cut str)) -> (res/Result a str)
+  (match r ((res/Ok v) (res/Ok v)) ((res/Err e) (res/Err (cat "cut " cut ": " e)))))
+
+;; Perform one cut and parse its output, threading cumulative Io counts.
+(def- (run-and-parse a) ((io Io) (h Host) (cut str) (argv StrList) (parse (fn (str) (res/Result a str))))
+    -> (pair Io (res/Result a str)) (!io !fs !exec !try !actors)
+  (let ((step (run-cut io h cut argv)))
+    (match (cdr step)
+      ((res/Err e) (cons (car step) (res/Err e)))
+      ((res/Ok out) (cons (car step) (label-cut (funcall parse out) cut))))))
+
+;; Perform all cuts in order and return the results JSON and the report alongside cumulative Io.
+(def- run-cuts ((io0 Io) (h Host) (alien StrList) (torch StrList)) -> (pair Io (res/Result (pair str str) str))
+    (!io !fs !exec !try !actors)
+  (let ((s1 (run-and-parse io0 h "A1" alien core/parse-bench)))
+    (match (cdr s1)
+      ((res/Err e) (cons (car s1) (res/Err e)))
+      ((res/Ok a1)
+       (let ((s2 (run-and-parse (car s1) h "B1" torch core/parse-rival)))
+         (match (cdr s2)
+           ((res/Err e) (cons (car s2) (res/Err e)))
+           ((res/Ok b1)
+            (let ((s3 (run-and-parse (car s2) h "B2" torch core/parse-rival)))
+              (match (cdr s3)
+                ((res/Err e) (cons (car s3) (res/Err e)))
+                ((res/Ok b2)
+                 (let ((differ (core/same-host-error b1 b2)))
+                   (if (not (null differ))
+                     (cons (car s3) (res/Err differ))
+                     (let ((s4 (run-and-parse (car s3) h "A2" alien core/parse-bench)))
+                       (match (cdr s4)
+                         ((res/Err e) (cons (car s4) (res/Err e)))
+                         ((res/Ok a2)
+                          (cons (car s4) (res/Ok (cons (core/results-json a1 b1 b2 a2) (core/report a1 b1 b2 a2)))))))))))))))))))
+
+;; ---- Entry ----
+
+;; Preflight system utilities, benchmark programs, scripts, and output file path/writability before Cut A1.
+(def- preflight-start ((p core/Plan)) -> (tuple StrList StrList SysTools) (!fs !exec !try)
+  (let* ((tools (preflight-sys-tools))
+         (bench (program "--bench-bin" (core/plan-bench p)))
+         (dirs (list (core/plan-qwen p) (core/plan-siglip p)))
+         (torch-argv (if (not (equal (core/plan-torch p) ""))
+                       (cons (program "--pt-bin" (core/plan-torch p)) dirs)
+                       (let ((py (program "--py-bin" (core/plan-py p)))
+                             (script (readable-script "--pt-script" (core/plan-script p))))
+                         (cons py (cons script dirs)))))
+         (_out (results-file (core/plan-out p) nil)))
+    (vec (cons bench dirs) torch-argv tools)))
+
+;; Check the inputs and the results file, perform all cuts, and replace --out-json atomically.
+;; Once fd-renameat2 replaces --out-json, post-rename stdout write failures emit a best-effort warning and exit 0.
+(def- start ((io0 Io) (p core/Plan)) -> (pair Io (res/Result i64 str)) (!io !fs !exec !try !actors)
+  (match (rio/try-result (lambda () -> (tuple StrList StrList SysTools) (preflight-start p)))
+    ((res/Err e) (cons io0 (res/Err e)))
+    ((res/Ok pre)
+     (if (not (launcher-room-p (io-parent io0) 1 (core/headings-size)))
+       (cons io0 (res/Err "cannot write to standard output"))
+       (let ((ran (guarded io0 (core/plan-timeout-sec p) (at pre 2)
+                           (lambda ((io Io) (h Host)) -> (pair Io (res/Result (pair str str) str))
+                             (run-cuts io h (at pre 0) (at pre 1))))))
+         (match (cdr ran)
+           ((res/Err e) (cons (car ran) (res/Err e)))
+           ((res/Ok done)
+            (let* ((io1 (car ran))
+                   (written (rio/try-result (lambda () -> bool (results-file (core/plan-out p) (car done)))))
+                   (text (cat (cdr done) (car done))))
+              (match written
+                ((res/Ok _t)
+                 (let ((said (try-say io1 text)))
+                   (if (car said)
+                     (cons (cdr said) (res/Ok 0))
+                     (let ((w (warn-with-out (cdr said)
+                                "run_a100_abba.aln: warning: wrote results file, but cannot write summary to standard output")))
+                       (cons (cdr w) (res/Ok 0))))))
+                ((res/Err e)
+                 (let ((said (try-say io1 text)))
+                   (cons (cdr said) (res/Err e)))))))))))))
+
+;; Print an error of this program with true cumulative queued counts and return an exit status.
+(def- complain ((io Io) (msg str) (status i64)) -> i64 (!io !fs-ro !try)
+  (progn (warn-with-out io (cat "run_a100_abba.aln: " (core/trim msg))) status))
+
+;; Finish an Io-threaded step, complaining with true cumulative queued counts on error.
+(def- reported-io ((step (pair Io (res/Result i64 str)))) -> i64 (!io !fs-ro !try)
+  (match (cdr step) ((res/Ok status) status) ((res/Err e) (complain (car step) e 1))))
+
+;; Exit status of capture work, or 1 after its error.
+(def- (reported-capture !e) ((work (fn () i64 !e))) -> i64 (!io !fs-ro !try !e)
+  (match (rio/try-result work) ((res/Ok status) status) ((res/Err e) (complain (make-io nil nil 0 0) e 1))))
+
+;; Read the command line and return the exit status. The first two forms are those of the guard and of a cut.
+;; In non-internal modes, probe FDs 0, 1, 2 at entry: fail closed if FD 1 is closed, and pin closed FD 0/2 to /dev/null.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (let ((args (cdr (sys-argv))))
+    (cond
+      ((and (fx= (len args) 3) (equal (car args) "--guard"))
+       (if (and (vecp (fd-fstat 0)) (vecp (fd-fstat 1)) (or (vecp (fd-fstat 2)) (pin-devnull 2 1)))
+         (guard (nth 1 args) (nth 2 args))
+         1))
+      ((and (fx>= (len args) 6) (equal (car args) "--capture"))
+       (if (and (vecp (fd-fstat 0)) (vecp (fd-fstat 1)) (or (vecp (fd-fstat 2)) (pin-devnull 2 1)))
+         (reported-capture
+           (lambda () -> i64 (capture (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args) (cdr (cdr (cdr (cdr (cdr args))))))))
+         1))
+      (t
+       (let ((ok0 (vecp (fd-fstat 0)))
+             (ok1 (vecp (fd-fstat 1)))
+             (ok2 (vecp (fd-fstat 2))))
+         (cond
+           ((not ok1)
+            (if (not ok0) (pin-devnull 0 0))
+            (if ok2 (progn (pin-devnull 1 0) (complain (init-io) "cannot write to standard output" 1)) 1))
+           ((not (and (or ok0 (pin-devnull 0 0)) (or ok2 (pin-devnull 2 1))))
+            1)
+           (t
+            (let ((io (init-io)))
+              (match (core/parse-args args)
+                ((core/Bad msg) (complain io (cat msg "; see --help") 2))
+                ((core/Help)
+                 (let ((s (try-say io (core/help-text))))
+                   (if (car s) 0 (complain (cdr s) "cannot write to standard output" 1))))
+                ((core/Settings p) (reported-io (start io p))))))))))))

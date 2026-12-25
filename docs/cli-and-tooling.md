@@ -188,7 +188,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
   ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the AlienEmbed
   deterministic corpus generator suite
-  ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), and the ACR
+  ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), the
+  [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), and the ACR
   HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`).

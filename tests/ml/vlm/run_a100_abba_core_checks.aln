@@ -1,0 +1,529 @@
+;;; tests/ml/vlm/run_a100_abba_core_checks.aln -- Pure checks of bench/ml/vlm/run_a100_abba_core.aln: command line, parsers and
+;;; hostile output of both programs, medians, results, file size limits and the search for processes. The four cuts below
+;;; are also what the stand-in programs of run_a100_abba_test.aln print. Compiles with --caps none.
+(module run_a100_abba_core_checks
+  (export a1-text b1-text b2-text a2-text expected-json expected-report core-checks)
+  (import run_a100_abba_core :as core)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type F64List (list f64))
+  (type IntList (list i64))
+
+  ;; ---- Four cuts ----
+
+  ;; Output of the first Alien cut.
+  (def a1-text () -> str
+    (cat "loading\n"
+         "W1 Qwen2.5 448x448 | ViT= 10.96 ms | TTFT= 40.84 ms | Dec63=614.07 ms ( 102.6 tok/s) | E2E= 654.91 ms\n"
+         "W2 case 2         | ViT= 11.96 ms | TTFT= 41.84 ms | Dec63=614.07 ms ( 102.6 tok/s) | E2E= 655.91 ms\n"
+         "W3 case 3         | ViT= 12.96 ms | TTFT= 42.84 ms | Dec63=614.07 ms ( 102.6 tok/s) | E2E= 656.91 ms\n"
+         "W4 case 4         | ViT= 13.96 ms | TTFT= 43.84 ms | Dec63=614.07 ms ( 102.6 tok/s) | E2E= 657.91 ms\n"
+         "W5 Qwen B=8    | B=8 ViT= 59.76 ms ( 133.9 img/s)\n"
+         "W6 SigLIP B=1  | Lat=  5.98 ms ( 167.3 img/s)\n"
+         "W6 SigLIP B=16 | Lat= 95.62 ms ( 167.3 img/s)\n"))
+
+  ;; Output of the first PyTorch cut: medians in an indented object after a line with a brace.
+  (def b1-text () -> str
+    (cat "Loading checkpoint shards {5/5}\n"
+         "{\n"
+         "  \"gpu_name\": \"NVIDIA A100-SXM4-80GB\",\n"
+         "  \"torch_version\": \"2.11.0+cu128\",\n"
+         "  \"pt_sdpa\": {\n"
+         "    \"W6_B1\": {\"lat_ms\":18.497,\"img_s\":54.06},\n"
+         "    \"W6_B16\": {\"lat_ms\":82.96,\"img_s\":192.86},\n"
+         "    \"W5\": {\"lat_ms\":334.431,\"img_s\":23.92},\n"
+         "    \"W1\": {\"ttft_ms\":125.83,\"dec63_ms\":2850.14,\"dec_tok_s\":22.1,\"e2e_ms\":2975.97},\n"
+         "    \"W2\": {\"ttft_ms\":380.78,\"dec63_ms\":2719.57,\"dec_tok_s\":23.17,\"e2e_ms\":3100.35},\n"
+         "    \"W3\": {\"ttft_ms\":521.41,\"dec63_ms\":2690.98,\"dec_tok_s\":23.41,\"e2e_ms\":3212.39},\n"
+         "    \"W4\": {\"ttft_ms\":323.83,\"dec63_ms\":3263.49,\"dec_tok_s\":19.3,\"e2e_ms\":3587.32}\n"
+         "  },\n"
+         "  \"pt_compile\": {\n"
+         "    \"W6_B1\": {\"lat_ms\":9.42,\"img_s\":106.16},\n"
+         "    \"W6_B16\": {\"lat_ms\":69.823,\"img_s\":229.15}\n"
+         "  }\n"
+         "}\n"))
+
+  ;; Output of the second PyTorch cut: samples in one line and in another order.
+  (def b2-text () -> str
+    (cat "{\"gpu_name\":\"NVIDIA A100-SXM4-80GB\",\"torch_version\":\"2.11.0+cu128\",\"pt_sdpa\":{\"W1\":{\"ttft_ms\":[125.826,126.1,126.374,125.963,126.237],"
+         "\"e2e_ms\":[2979.926,2980.2,2980.474,2980.063,2980.337]},\"W2\":{\"ttft_ms\":[380.826,381.1,381.374,380.963,381.237],\"e2e_ms\":[3101.026,3101.437,3101.3,"
+         "3101.163]},\"W3\":{\"ttft_ms\":[522.426,522.7,522.974,522.563,522.837],\"e2e_ms\":[3212.726,3213.0,3213.274,3212.863,3213.137]},\"W4\":{\"ttft_ms\":[323.726,"
+         "324.0,324.274,323.863,324.137],\"e2e_ms\":[3588.526,3588.8,3589.074,3588.663,3588.937]},\"W5\":{\"lat_ms\":[334.515,335.474,335.063,334.652,335.611,335.2,"
+         "334.789,335.748,335.337,334.926]},\"W6_B1\":{\"lat_ms\":[17.641,18.6,19.559,18.463,19.422,18.326,19.285,18.189,19.148,18.052,19.011,17.915,18.874,17.778,"
+         "18.737]},\"W6_B16\":{\"lat_ms\":[82.141,83.1,84.059,82.963,83.922,82.826,83.785,82.689,83.648,82.552,83.511,82.415,83.374,82.278,83.237]}},"
+         "\"pt_compile\":{\"W6_B1\":{\"lat_ms\":[8.541,9.5,10.459,9.363,10.322,9.226,10.185,9.089,10.048,8.952,9.911,8.815,9.774,8.678,9.637]},"
+         "\"W6_B16\":{\"lat_ms\":[69.241,70.2,71.159,70.063,71.022,69.926,70.885,69.789,70.748,69.652,70.611,69.515,70.474,69.378,70.337]}}}\n"))
+
+  ;; Output of the second Alien cut.
+  (def a2-text () -> str
+    (cat "loading\n"
+         "W1 Qwen2.5 448x448 | ViT= 11.03 ms | TTFT= 41.12 ms | Dec63=614.90 ms ( 102.5 tok/s) | E2E= 656.02 ms\n"
+         "W2 case 2         | ViT= 12.03 ms | TTFT= 42.12 ms | Dec63=614.90 ms ( 102.5 tok/s) | E2E= 657.02 ms\n"
+         "W3 case 3         | ViT= 13.03 ms | TTFT= 43.12 ms | Dec63=614.90 ms ( 102.5 tok/s) | E2E= 658.02 ms\n"
+         "W4 case 4         | ViT= 14.03 ms | TTFT= 44.12 ms | Dec63=614.90 ms ( 102.5 tok/s) | E2E= 659.02 ms\n"
+         "W5 Qwen B=8    | B=8 ViT= 60.18 ms ( 132.9 img/s)\n"
+         "W6 SigLIP B=1  | Lat=  6.02 ms ( 166.2 img/s)\n"
+         "W6 SigLIP B=16 | Lat= 96.29 ms ( 166.2 img/s)\n"))
+
+  ;; Results that the former Python script computed from these cuts, in the layout of this port.
+  (def expected-json () -> str
+    (cat "{\n"
+         "  \"gpu\": \"NVIDIA A100-SXM4-80GB\",\n"
+         "  \"torch_version\": \"2.11.0+cu128\",\n"
+         "  \"protocol\": \"ABBA_interleaved_A1_B1_B2_A2_median\",\n"
+         "  \"alien_vlm\": {\n"
+         "    \"W1\": {\"name\":\"Qwen2.5 448x448\",\"vit_ms\":10.995,\"ttft_ms\":40.98,\"dec63_ms\":614.485,\"dec_tok_s\":102.55,\"e2e_ms\":655.465},\n"
+         "    \"W2\": {\"name\":\"case 2\",\"vit_ms\":11.995,\"ttft_ms\":41.98,\"dec63_ms\":614.485,\"dec_tok_s\":102.55,\"e2e_ms\":656.465},\n"
+         "    \"W3\": {\"name\":\"case 3\",\"vit_ms\":12.995,\"ttft_ms\":42.98,\"dec63_ms\":614.485,\"dec_tok_s\":102.55,\"e2e_ms\":657.465},\n"
+         "    \"W4\": {\"name\":\"case 4\",\"vit_ms\":13.995,\"ttft_ms\":43.98,\"dec63_ms\":614.485,\"dec_tok_s\":102.55,\"e2e_ms\":658.465},\n"
+         "    \"W5\": {\"name\":\"Qwen B=8\",\"lat_ms\":59.97,\"img_s\":133.4},\n"
+         "    \"W6_B1\": {\"name\":\"SigLIP B=1\",\"lat_ms\":6.0,\"img_s\":166.75},\n"
+         "    \"W6_B16\": {\"name\":\"SigLIP B=16\",\"lat_ms\":95.955,\"img_s\":166.75}\n"
+         "  },\n"
+         "  \"alien_a1\": {\n"
+         "    \"W1\": {\"name\":\"Qwen2.5 448x448\",\"vit_ms\":10.96,\"ttft_ms\":40.84,\"dec63_ms\":614.07,\"dec_tok_s\":102.6,\"e2e_ms\":654.91},\n"
+         "    \"W2\": {\"name\":\"case 2\",\"vit_ms\":11.96,\"ttft_ms\":41.84,\"dec63_ms\":614.07,\"dec_tok_s\":102.6,\"e2e_ms\":655.91},\n"
+         "    \"W3\": {\"name\":\"case 3\",\"vit_ms\":12.96,\"ttft_ms\":42.84,\"dec63_ms\":614.07,\"dec_tok_s\":102.6,\"e2e_ms\":656.91},\n"
+         "    \"W4\": {\"name\":\"case 4\",\"vit_ms\":13.96,\"ttft_ms\":43.84,\"dec63_ms\":614.07,\"dec_tok_s\":102.6,\"e2e_ms\":657.91},\n"
+         "    \"W5\": {\"name\":\"Qwen B=8\",\"lat_ms\":59.76,\"img_s\":133.9},\n"
+         "    \"W6_B1\": {\"name\":\"SigLIP B=1\",\"lat_ms\":5.98,\"img_s\":167.3},\n"
+         "    \"W6_B16\": {\"name\":\"SigLIP B=16\",\"lat_ms\":95.62,\"img_s\":167.3}\n"
+         "  },\n"
+         "  \"alien_a2\": {\n"
+         "    \"W1\": {\"name\":\"Qwen2.5 448x448\",\"vit_ms\":11.03,\"ttft_ms\":41.12,\"dec63_ms\":614.9,\"dec_tok_s\":102.5,\"e2e_ms\":656.02},\n"
+         "    \"W2\": {\"name\":\"case 2\",\"vit_ms\":12.03,\"ttft_ms\":42.12,\"dec63_ms\":614.9,\"dec_tok_s\":102.5,\"e2e_ms\":657.02},\n"
+         "    \"W3\": {\"name\":\"case 3\",\"vit_ms\":13.03,\"ttft_ms\":43.12,\"dec63_ms\":614.9,\"dec_tok_s\":102.5,\"e2e_ms\":658.02},\n"
+         "    \"W4\": {\"name\":\"case 4\",\"vit_ms\":14.03,\"ttft_ms\":44.12,\"dec63_ms\":614.9,\"dec_tok_s\":102.5,\"e2e_ms\":659.02},\n"
+         "    \"W5\": {\"name\":\"Qwen B=8\",\"lat_ms\":60.18,\"img_s\":132.9},\n"
+         "    \"W6_B1\": {\"name\":\"SigLIP B=1\",\"lat_ms\":6.02,\"img_s\":166.2},\n"
+         "    \"W6_B16\": {\"name\":\"SigLIP B=16\",\"lat_ms\":96.29,\"img_s\":166.2}\n"
+         "  },\n"
+         "  \"pt_sdpa\": {\n"
+         "    \"W6_B1\": {\"lat_ms\":18.549,\"img_s\":53.91},\n"
+         "    \"W6_B16\": {\"lat_ms\":83.03,\"img_s\":192.7},\n"
+         "    \"W5\": {\"lat_ms\":334.781,\"img_s\":23.895},\n"
+         "    \"W1\": {\"ttft_ms\":125.965,\"dec63_ms\":2852.12,\"dec_tok_s\":22.085,\"e2e_ms\":2978.085},\n"
+         "    \"W2\": {\"ttft_ms\":380.94,\"dec63_ms\":2719.85,\"dec_tok_s\":23.165,\"e2e_ms\":3100.79},\n"
+         "    \"W3\": {\"ttft_ms\":522.055,\"dec63_ms\":2690.64,\"dec_tok_s\":23.415,\"e2e_ms\":3212.695},\n"
+         "    \"W4\": {\"ttft_ms\":323.915,\"dec63_ms\":3264.145,\"dec_tok_s\":19.3,\"e2e_ms\":3588.06}\n"
+         "  },\n"
+         "  \"pt_compile\": {\n"
+         "    \"W6_B1\": {\"lat_ms\":9.46,\"img_s\":105.71},\n"
+         "    \"W6_B16\": {\"lat_ms\":70.011,\"img_s\":228.535}\n"
+         "  }\n"
+         "}\n"))
+
+  ;; Report of these cuts.
+  (def expected-report () -> str
+    (cat "[ABBA] Medians of both cuts. The engines run in different serving setups, so a ratio is not a ranking.\n"
+         "[ABBA] W1 e2e_ms: AlienVLM 655.465 ms; PyTorch SDPA 2978.085 ms (4.543x)\n"
+         "[ABBA] W2 e2e_ms: AlienVLM 656.465 ms; PyTorch SDPA 3100.790 ms (4.723x)\n"
+         "[ABBA] W3 e2e_ms: AlienVLM 657.465 ms; PyTorch SDPA 3212.695 ms (4.886x)\n"
+         "[ABBA] W4 e2e_ms: AlienVLM 658.465 ms; PyTorch SDPA 3588.060 ms (5.449x)\n"
+         "[ABBA] W5 lat_ms: AlienVLM 59.970 ms; PyTorch SDPA 334.781 ms (5.582x)\n"
+         "[ABBA] W6_B1 lat_ms: AlienVLM 6.000 ms; PyTorch SDPA 18.549 ms (3.091x); torch.compile 9.460 ms (1.577x)\n"
+         "[ABBA] W6_B16 lat_ms: AlienVLM 95.955 ms; PyTorch SDPA 83.030 ms (0.865x); torch.compile 70.011 ms (0.730x)\n"))
+
+  ;; ---- Helpers ----
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "run_a100_abba_core: " label))))
+
+  ;; Value of a check that must succeed.
+  (def- (need a) ((r (res/Result a str))) -> a
+    (match r ((res/Ok v) v) ((res/Err e) (error (cat "run_a100_abba_core: " e)))))
+
+  ;; Text with the first occurrence of old replaced by new.
+  (def- swap ((text str) (old str) (new str)) -> str
+    (let ((i (string-find text old 0)))
+      (require (fx>= i 0) (cat "no " old))
+      (cat (sub text 0 i) new (sub text (fx+ i (len old)) (len text)))))
+
+  ;; Text that is repeated n times.
+  (def- repeat ((text str) (n i64) (acc StrList)) -> str
+    (if (fx= n 0) (string-join acc "") (repeat text (fx- n 1) (cons text acc))))
+
+  ;; ---- Command line ----
+
+  ;; A valid command line.
+  (def- basics () -> StrList
+    (list "--bench-bin" "b" "--pt-bin=p" "--qwen-dir" "q" "--siglip-dir" "s"))
+
+  ;; Settings of a valid command line.
+  (def- plan-of ((args StrList)) -> core/Plan
+    (match (core/parse-args args)
+      ((core/Settings p) p)
+      ((core/Bad msg) (error (cat "run_a100_abba_core: refused " (string-join args " ") ": " msg)))
+      (_ (error "run_a100_abba_core: unexpected help"))))
+
+  ;; Require that arguments are refused with a message.
+  (def- refuses ((args StrList) (msg str)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad found) (require (equal found msg) (cat (string-join args " ") ": " found)))
+      (_ (require nil (cat "accepted " (string-join args " "))))))
+
+  ;; Both spellings of options, defaults, conflicts, paths that look like options, and errors, which win over help.
+  (def- check-args () -> bool
+    (let* ((p (plan-of (append (basics) (list "--out-json" "o=1"))))
+           (def-p (plan-of (list "--bench-bin" "b" "--qwen-dir" "q" "--siglip-dir" "s" "--out-json" "o")))
+           (py-p (plan-of (list "--bench-bin" "b" "--py-bin=-py" "--pt-script=-sc.py" "--cut-timeout-sec" "45"
+                                "--qwen-dir" "q" "--siglip-dir" "s" "--out-json" "o")))
+           (d (plan-of (list "--out=-o" "--siglip-dir=-s=2" "--qwen-dir=--help" "--pt-bin=-p" "--bench-bin=-b")))
+           (more (lambda ((args StrList) (msg str)) -> bool (refuses (append (basics) args) msg))))
+      (require (equal (list (core/plan-bench p) (core/plan-torch p) (core/plan-py p) (core/plan-script p)
+                            (core/plan-qwen p) (core/plan-siglip p) (core/plan-out p))
+                      (list "b" "p" "" "" "q" "s" "o=1")) "plan")
+      (require (fx= (core/plan-timeout-sec p) 3600) "default timeout")
+      (require (equal (list (core/plan-bench def-p) (core/plan-torch def-p) (core/plan-py def-p) (core/plan-script def-p)
+                            (core/plan-qwen def-p) (core/plan-siglip def-p) (core/plan-out def-p))
+                      (list "b" "" "python3" "bench/ml/vlm/run_a100_abba.py" "q" "s" "o")) "default py/script plan")
+      (require (and (equal (list (core/plan-py py-p) (core/plan-script py-p)) (list "./-py" "./-sc.py"))
+                    (fx= (core/plan-timeout-sec py-p) 45)) "py/script/timeout overrides")
+      (require (equal (list (core/plan-bench d) (core/plan-torch d) (core/plan-qwen d) (core/plan-siglip d) (core/plan-out d))
+                      (list "./-b" "./-p" "./--help" "./-s=2" "-o"))
+               "paths with a dash")
+      (require (match (core/parse-args (list "-h")) ((core/Help) t) (_ nil)) "-h")
+      (require (match (core/parse-args (append (basics) (list "--help"))) ((core/Help) t) (_ nil)) "--help")
+      (more nil "missing required option --out-json")
+      (refuses nil "missing required option --bench-bin")
+      (more (list "--out-json") "missing value of --out-json")
+      (more (list "--out-json=") "missing value of --out-json")
+      (more (list "--out" "") "missing value of --out")
+      (more (list "--out-json" "-o") "missing value of --out-json")
+      (more (list "--out" "o" "--out-json" "o") "repeated option --out-json")
+      (more (list "--qwen-dir" "r" "--out" "o") "repeated option --qwen-dir")
+      (more (list "--py-bin" "python3" "--out" "o") "--pt-bin cannot be combined with --py-bin or --pt-script")
+      (more (list "--pt-script" "s.py" "--out" "o") "--pt-bin cannot be combined with --py-bin or --pt-script")
+      (more (list "--help" "--py-bin" "python3") "--pt-bin cannot be combined with --py-bin or --pt-script")
+      (more (list "--cut-timeout-sec" "0" "--out" "o") "invalid --cut-timeout-sec \"0\", want integer 1 to 86400")
+      (more (list "--cut-timeout-sec=86401" "--out" "o") "invalid --cut-timeout-sec \"86401\", want integer 1 to 86400")
+      (more (list "--cut-timeout-sec=abc" "--out" "o") "invalid --cut-timeout-sec \"abc\", want integer 1 to 86400")
+      (more (list "--help" "--cut-timeout-sec=0") "invalid --cut-timeout-sec \"0\", want integer 1 to 86400")
+      (more (list "--help" "--bogus") "unknown argument \"--bogus\"")
+      (more (list "--help=1") "unknown argument \"--help=1\"")
+      (more (list "--bench" "b") "unknown argument \"--bench\"")
+      (more (list "--" "o") "unknown argument \"--\"")
+      (more (list "o") "unknown argument \"o\"")
+      ;; --out-json preflight checks: control bytes (< 0x20, 0x7f), invalid RFC 3629 UTF-8, trailing "/", "." and "..".
+      (require (and (core/invalid-out-path-p "") (core/invalid-out-path-p "/") (core/invalid-out-path-p "a/b/")
+                    (core/invalid-out-path-p "missing/dir/") (core/invalid-out-path-p ".") (core/invalid-out-path-p "..")
+                    (core/invalid-out-path-p "a/.") (core/invalid-out-path-p "a/..") (core/invalid-out-path-p "missing/.")
+                    (core/invalid-out-path-p "missing/..")
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 0) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 9) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 10) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 13) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 27) "[31m"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 31) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 127) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 128) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 192) (bytes-byte 175) "b"))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 194)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 224) (bytes-byte 128) (bytes-byte 175)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 237) (bytes-byte 191) (bytes-byte 191)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 240) (bytes-byte 128) (bytes-byte 128) (bytes-byte 175)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 244) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128)))
+                    (core/invalid-out-path-p (cat "a" (bytes-byte 255) "b")))
+               "invalid out paths")
+      (require (not (or (core/invalid-out-path-p "out.json") (core/invalid-out-path-p "a/.hidden")
+                        (core/invalid-out-path-p "a/..hidden") (core/invalid-out-path-p "../out/results.json")
+                        (core/invalid-out-path-p "a/foo.") (core/invalid-out-path-p "a/foo..")
+                        (core/invalid-out-path-p (cat "caf" (bytes-byte 195) (bytes-byte 169) ".json"))
+                        (core/invalid-out-path-p (cat "dir/" (bytes-byte 226) (bytes-byte 156) (bytes-byte 147) ".json"))
+                        (core/invalid-out-path-p (cat "dir/" (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128) ".json"))))
+               "valid out paths")
+      ;; Guard ready-line parser (including > 2^60 inode numbers).
+      (let ((r (core/parse-ready "ready 42 12345678901234567890")))
+        (require (and (not (null r)) (= (car r) 42) (= (cdr r) 12345678901234567890)) "parse-ready ok"))
+      (require (and (null (core/parse-ready "ready")) (null (core/parse-ready "ready 1"))
+                    (null (core/parse-ready "ready -1 2")) (null (core/parse-ready "ready 1 x"))
+                    (null (core/parse-ready "other 1 2")))
+               "parse-ready bad")))
+
+  ;; ---- Output of both programs ----
+
+  ;; Results and report of the four cuts.
+  (def- check-results () -> bool
+    (let* ((a1 (need (core/parse-bench (a1-text)))) (a2 (need (core/parse-bench (a2-text))))
+           (b1 (need (core/parse-rival (b1-text)))) (b2 (need (core/parse-rival (b2-text)))) (json (core/results-json a1 b1 b2 a2)))
+      (require (equal json (expected-json)) (cat "results:\n" json))
+      (require (equal (core/report a1 b1 b2 a2) (expected-report)) (cat "report:\n" (core/report a1 b1 b2 a2)))
+      (require (equal (cat (core/heading "A1") (core/heading "B2")) "[ABBA] Cut A1: AlienVLM...\n[ABBA] Cut B2: PyTorch SDPA + torch.compile...\n") "headings")
+      (require (null (core/same-host-error b1 b2)) "same host")
+      (let ((other (need (core/parse-rival (swap (b2-text) "A100" "H100")))) (older (need (core/parse-rival (swap (b2-text) "2.11.0" "2.10.0")))))
+        (require (not (or (null (core/same-host-error b1 other)) (null (core/same-host-error b1 older)))) "other host"))))
+
+  ;; First row of the Alien benchmark after a change of its output.
+  (def- first-row ((old str) (new str)) -> core/Row
+    (car (need (core/parse-bench (swap (a1-text) old new)))))
+
+  ;; Require an error for changed output of the Alien benchmark.
+  (def- bad-bench ((old str) (new str) (msg str)) -> bool
+    (match (core/parse-bench (swap (a1-text) old new))
+      ((res/Err found) (require (equal found msg) (cat new ": " found)))
+      ((res/Ok _r) (require nil (cat "accepted " new)))))
+
+  ;; Names, blanks and numerals as the regular expressions of the Python script read them.
+  (def- check-bench () -> bool
+    (let ((vit (lambda ((numeral str) (x f64)) -> bool
+                 (require (equal (cdr (car (core/row-nums (first-row " 10.96" numeral)))) x) (cat "numeral " numeral))))
+          (named (lambda ((name str) (expected str)) -> bool
+                   (let ((found (core/row-name (first-row "Qwen2.5 448x448" name)))) (require (equal found expected) (cat "name " found)))))
+          (lost (lambda ((rows str)) -> str (cat "expected 7 AlienVLM benchmark rows (W1..W4, W5, W6_B1, W6_B16), parsed [" rows "]")))
+          (range (lambda ((x str)) -> str (cat "invalid AlienVLM metric W1.vit_ms=" x ", want 0.001 to 1e9"))))
+      (vit "\t10.96" 10.96) (vit "5." 5.0) (vit ".5" 0.5) (vit "007.50" 7.5) (vit "12" 12.0) (vit "0.001" 0.001) (vit "1000000000" 1000000000.0)
+      (vit "0.30000000000000004" 0.30000000000000004)
+      (named "a | b" "a | b") (named "a | ViT= 1 ms | b" "a | ViT= 1 ms | b") (named "\t x|y  " "x|y")
+      ;; The first bar at which the rest of the line fits ends the name.
+      (require (equal (core/row-name (first-row "E2E= 654.91 ms" "E2E= 654.91 ms | ViT= 1 ms | TTFT= 1 ms | Dec63=1 ms (1 tok/s) | E2E=1 ms")) "Qwen2.5 448x448")
+               "text after a row")
+      (require (equal (core/row-key (first-row "654.91 ms\n" "654.91 ms\r\n")) "W1") "carriage return")
+      (bad-bench " 10.96" "1.2.3" (range "1.2.3"))
+      (bad-bench " 10.96" "." (range "."))
+      (bad-bench " 10.96" "0.00" (range "0.00"))
+      (bad-bench " 10.96" "1000000000.1" (range "1000000000.1"))
+      (bad-bench " 10.96" (repeat "1" 400 nil) (range (repeat "1" 400 nil)))
+      (bad-bench " 10.96" "nan" (funcall lost "W2, W3, W4, W5, W6_B1, W6_B16"))
+      (bad-bench " 10.96" "-1" (funcall lost "W2, W3, W4, W5, W6_B1, W6_B16"))
+      (bad-bench " 10.96 ms" "10.96ms" (funcall lost "W2, W3, W4, W5, W6_B1, W6_B16"))
+      (bad-bench "Qwen2.5 448x448" "" (funcall lost "W2, W3, W4, W5, W6_B1, W6_B16"))
+      (bad-bench "W5" "W7" (funcall lost "W1, W2, W3, W4, W6_B1, W6_B16"))
+      (bad-bench "B=16" "B=8" (funcall lost "W1, W2, W3, W4, W5, W6_B1"))
+      (bad-bench "W2 case 2" "W1 case 2" "repeated AlienVLM benchmark row W1")
+      (bad-bench "448x448" (cat "448" (bytes-byte 27) "[2J") "invalid name of AlienVLM benchmark row W1")
+      (match (core/parse-bench "") ((res/Err e) (require (equal e (funcall lost "")) "no output")) ((res/Ok _r) (require nil "accepted no output")))))
+
+  ;; Require an error for changed output of a PyTorch cut.
+  (def- bad-rival ((text str) (old str) (new str) (msg str)) -> bool
+    (match (core/parse-rival (swap text old new))
+      ((res/Err found) (require (string-eq-at found 0 msg) (cat new ": " found)))
+      ((res/Ok _r) (require nil (cat "accepted " new)))))
+
+  ;; Results that must not be used: no object, repeated or unknown members, wrong types and numbers out of range.
+  (def- check-rival () -> bool
+    (let ((one (b1-text)) (two (b2-text)) (row (lambda ((key str)) -> str (cat "printed a result that has no valid row " key " in pt_sdpa"))))
+      (bad-rival one "{\n  \"gpu" "x{\n  \"gpu" "printed no JSON object")
+      (bad-rival "" "" "" "printed no JSON object")
+      (bad-rival one "}\n}\n" "}\n" "printed invalid JSON: ")
+      (bad-rival two "}}}\n" "}}}\ndone\n" "printed invalid JSON: ")
+      (bad-rival one "\"gpu_name\"" "\"torch_version\":\"1\",\"gpu_name\"" "printed invalid JSON: ")
+      (bad-rival one "18.497" "NaN" "printed invalid JSON: ")
+      (bad-rival one "18.497" "1e999" "printed invalid JSON: ")
+      (bad-rival one "18.497" (repeat "9" 400 nil) (funcall row "W6_B1"))
+      (bad-rival one "18.497" "1000000001" (funcall row "W6_B1"))
+      (bad-rival one "18.497" "0" (funcall row "W6_B1"))
+      (bad-rival one "18.497" "\"18.497\"" (funcall row "W6_B1"))
+      (bad-rival one "18.497" "[18.497]" (funcall row "W6_B1"))
+      (bad-rival one ",\"img_s\":54.06" "" (funcall row "W6_B1"))
+      (bad-rival one "\"img_s\":54.06" "\"img_s\":54.06,\"x\":1" (funcall row "W6_B1"))
+      (bad-rival one "\"dec63_ms\":2850.14," "" (funcall row "W1"))
+      (bad-rival one "\"W5\"" "\"W7\"" (funcall row "W5"))
+      (bad-rival one "\"W5\"" "\"W7\":{},\"W5\"" "printed a result that has an unknown row in pt_sdpa")
+      (bad-rival one "\"pt_compile\"" "\"pt_jit\"" "printed a result that has no object pt_compile")
+      (bad-rival one "\"pt_compile\"" "\"x\":1,\"pt_compile\"" "printed a result that has unknown members")
+      (bad-rival one "\"2.11.0+cu128\"" "2.11" "printed a result that has no text gpu_name or torch_version")
+      (bad-rival two "[17.641,18.6," "[17.641,-18.6," (funcall row "W6_B1"))
+      (bad-rival two "[17.641,18.6," "[17.641,null," (funcall row "W6_B1"))
+      (bad-rival two "[3101.026,3101.437,3101.3,3101.163]" "[]" (funcall row "W2"))
+      ;; Decoding must take longer than nothing.
+      (bad-rival two "[3101.026,3101.437,3101.3,3101.163]" "[381.1]" (funcall row "W2"))
+      (bad-rival two "[3101.026,3101.437,3101.3,3101.163]" "3101.163" (funcall row "W2"))
+      (match (core/parse-rival "[1]\n") ((res/Err e) (require (equal e "printed no JSON object") e)) ((res/Ok _r) (require nil "accepted an array")))))
+
+  ;; ---- Statistics ----
+
+  ;; k distinct numbers from 0 to 996 in a scrambled order, latest first.
+  (def- scrambled ((k i64) (acc F64List)) -> F64List
+    (if (fx= k 0) acc (scrambled (fx- k 1) (cons (f64 (fxmod (fx* k 367) 997)) acc))))
+
+  ;; How many numbers are below x.
+  (def- count-below ((xs F64List) (x f64) (n i64)) -> i64
+    (if (null xs) n (count-below (cdr xs) x (if (f64< (car xs) x) (fx+ n 1) n))))
+
+  ;; Require the right number at every rank from k of a list of distinct ones, for every length from n on.
+  (def- check-ranks ((n i64) (k i64)) -> bool
+    (cond ((fx= n 71) t)
+          ((fx= k n) (check-ranks (fx+ n 1) 0))
+          (t (let ((xs (scrambled n nil)))
+               (require (fx= (count-below xs (core/select xs k) 0) k) (cat "rank " (str k) " of " (str n)))
+               (check-ranks n (fx+ k 1))))))
+
+  ;; Numbers from n down to 1 in front of acc.
+  (def- ramp ((n i64) (i i64) (acc F64List)) -> F64List
+    (if (fx= i n) acc (ramp n (fx+ i 1) (cons (f64 (fx+ i 1)) acc))))
+
+  ;; Medians, -0.0 normalization, and rounding that agrees with Python for ties and for values next to one.
+  (def- check-numbers () -> bool
+    (let ((fix (lambda ((x f64) (places i64) (expected str)) -> bool (require (equal (core/fixed x places) expected) (cat "fixed " expected " got " (core/fixed x places))))))
+      (check-ranks 1 0)
+      (require (f64= (core/median (list 3.0)) 3.0) "median of 1")
+      (require (f64= (core/median (list 4.0 1.0)) 2.5) "median of 2")
+      (require (f64= (core/median (list 9.0 1.0 1.0 1.0 7.0 1.0 9.0 9.0)) 4.0) "median of equal numbers")
+      (require (f64= (core/median (ramp 200001 0 nil)) 100001.0) "median of 200001")
+      (fix 0.0625 3 "0.062") (fix 0.1875 3 "0.188") (fix 2.675 2 "2.67") (fix 0.0005 3 "0.001") (fix 1.0005 3 "1.000") (fix 99.9999 3 "100.000")
+      (fix 0.0 2 "0.00") (fix -0.0 2 "0.00") (fix -0.0 3 "0.000") (fix -0.00001 3 "0.000") (fix -1.2345 3 "-1.234")
+      (fix 0.000000001 3 "0.000") (fix 1000000000.0 3 "1000000000.000") (fix 9007199254740992.0 2 "9007199254740992.00")
+      ;; Exact arbitrary-places rounding beyond shift > 70 and subnormal values (matching IEEE-754 binary64 exactly).
+      (fix 0.000003004 6 "0.000003") (fix -0.000003004 6 "-0.000003") (fix -0.000003004 5 "0.00000")
+      (fix 0.0000025 6 "0.000003") (fix 0.0000035 6 "0.000003") (fix 0.0000025 7 "0.0000025")
+      (fix 0.00000762939453125 16 "0.0000076293945312") (fix 0.00002288818359375 16 "0.0000228881835938")
+      (fix 1.5 0 "2") (fix 2.5 0 "2") (fix -0.4 0 "0") (fix -0.6 0 "-1")
+      (fix 0.000000000000000000000000000001 30 "0.000000000000000000000000000001")
+      (require (equal (core/fixed (bits->f64 1) 324) (cat "0." (repeat "0" 323 nil) "5")) "subnormal 2^-1074 at 324 places")
+      (require (equal (core/fixed (bits->f64 1) 323) (cat "0." (repeat "0" 323 nil))) "subnormal 2^-1074 at 323 places")
+      (require (f64= (core/round-to 654.4650000000001 3) 654.465) "round-to")
+      (require (equal (f64->bits (core/round-to -0.0 3)) 0) "round-to -0.0")))
+
+  ;; ---- File size limits ----
+
+  ;; Exhaustive strict checks of /proc/self/limits and /proc/self/fdinfo/<fd> parsers.
+  (def- check-limits () -> bool
+    (let* ((table2 (lambda ((soft str) (hard str)) -> str
+                     (cat "Max cpu time  1  2  seconds\nMax file size             " soft "      " hard "    bytes   \n")))
+           (table (lambda ((soft str)) -> str (funcall table2 soft "unlimited")))
+           (admits2 (lambda ((soft str) (hard str) (size i64) (expected bool)) -> bool
+                      (require (equal (core/limit-admits (funcall table2 soft hard) size) expected)
+                               (cat "limit " soft "/" hard))))
+           (admits (lambda ((soft str) (size i64) (expected bool)) -> bool (funcall admits2 soft "unlimited" size expected)))
+           (output (lambda ((info str) (size i64) (count i64) (expected bool)) -> bool
+                     (require (equal (core/output-admits (funcall table "100") info size count) expected) (cat "output " info)))))
+      ;; Valid soft/hard combinations (including finite hard up to 2^64-2 and tab whitespace).
+      (admits "unlimited" 1000000 t) (admits "0" 0 t) (admits "0" 1 nil) (admits "16" 17 nil) (admits "17" 17 t)
+      (admits "9223372036854775807" 17 t) (admits "9223372036854775808" 0 nil) (admits "18446744073709551614" 17 nil) (admits "x" 1 nil)
+      (admits2 "100" "100" 100 t) (admits2 "100" "200" 100 t) (admits2 "100" "18446744073709551614" 100 t)
+      (admits2 "9223372036854775807" "9223372036854775807" 17 t)
+      (admits2 "18446744073709551614" "18446744073709551614" 0 nil)
+      (require (core/limit-admits "Max file size\t100\t200\tbytes\t\n" 100) "tab-separated limits")
+      ;; Rejected soft/hard violations (>= 2^64-1, soft > hard, soft=unlimited with finite hard, negative size).
+      (admits2 "100" "18446744073709551615" 0 nil)
+      (admits2 "18446744073709551615" "unlimited" 0 nil)
+      (admits2 "200" "100" 50 nil)
+      (admits2 "unlimited" "100" 0 nil)
+      (admits2 "unlimited" "18446744073709551614" 0 nil)
+      (require (not (core/limit-admits (funcall table "100") -1)) "negative size")
+      ;; Rejected malformed syntax, CR, unterminated trailing lines, duplicates, and indented duplicates.
+      (require (not (or (core/limit-admits "" 0)
+                        (core/limit-admits "Max file size\n" 0)
+                        (core/limit-admits "Max file size  7\n" 0)
+                        (core/limit-admits "Max file size  100  200\n" 0)
+                        (core/limit-admits "Max file size  100  200  seconds\n" 0)
+                        (core/limit-admits "Max file size  100  200  bytes extra\n" 0)
+                        (core/limit-admits "Max file size100  200  bytes\n" 0)
+                        (core/limit-admits (cat "Max file size" (bytes-byte 11) "100 200 bytes\n") 0)
+                        (core/limit-admits "Fake Max file size  unlimited  unlimited  bytes\n" 0)
+                        (core/limit-admits "Max file size  100  200  bytes" 0)
+                        (core/limit-admits "Max file size  100  200  bytes\nMax open files 10 10 files" 0)
+                        (core/limit-admits "Max file size  100  200  bytes\r\n" 0)
+                        (core/limit-admits "Max cpu time 1 2 seconds\r\nMax file size  100  200  bytes\n" 0)
+                        (core/limit-admits "Max file size  100  200  bytes\nMax file size  100  200  bytes\n" 0)
+                        (core/limit-admits "Max file size  100  200  bytes\n  Max file size  100  200  bytes\n" 0)
+                        (core/limit-admits "  Max file size  100  200  bytes\nMax file size  100  200  bytes\n" 0)
+                        (core/limit-admits "\tMax file size  100  200  bytes\n" 0)
+                        (core/limit-admits (cat "Max file size  100  200  bytes\n" (bytes-byte 0) "\n") 0)))
+               "malformed limits")
+      ;; Non-append (O_WRONLY = 0100001, O_RDWR = 0100002): writes land at pos (allows 1<> overwrite at offset 0).
+      (output "pos:\t0\nflags:\t0100001\n" 0 100 t)
+      (output "pos:\t0\nflags:\t0100001\n" 0 101 nil)
+      (output "pos:\t90\nflags:\t0100001\n" 0 11 nil)
+      (output "pos:\t0\nflags:\t0100002\n" 100 50 t)
+      (output "pos:\t0\nflags:\t0100002\n" 100 100 t)
+      (output "pos:\t0\nflags:\t0100002\n" 100 101 nil)
+      (output "pos:\t60\nflags:\t0100002\n" 100 40 t)
+      (output "pos:\t60\nflags:\t0100002\n" 100 41 nil)
+      ;; Distinct keys (notflags:, scm_fds: 0) and 32-bit unsigned octal boundary (037777777777) are accepted.
+      (output "pos:\t0\nflags:\t02\nmnt_id:\t11\nino:\t4223680960\nscm_fds: 0\nnotflags:\t0102001\nx_pos:\t99\n" 90 50 t)
+      (output "pos:\t0\nflags:\t037777777777\n" 90 10 t)
+      (output "pos:\t0\nflags:\t037777777777\n" 90 11 nil)
+      (output "pos:\t0\nflags:\t037777775777\n" 90 50 t)
+      ;; O_APPEND (octal 02000 bit set, e.g. 0102001): writes land at size even when pos is 0.
+      (output "pos:\t0\nflags:\t0102001\n" 90 10 t)
+      (output "pos:\t0\nflags:\t0102001\n" 90 11 nil)
+      (output "flags:\t0102001\npos:\t0\n" 90 11 nil)
+      ;; Malformed, overflow (> 32-bit), CR, unterminated, duplicate, and indented pos:/flags: fail closed.
+      (output "pos:\t0\nflags:\n" 0 1 nil)
+      (output "pos:\t0\nmy_flags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0108001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t040000000000\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0777777777777777777777\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0000000000000\n" 0 1 nil)
+      (output "pos: 0\npos:\t0\nflags:\t0100001\n" 0 1 nil)
+      (output "flags: 0100001\npos:\t0\nflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\npos: 0\n" 0 1 nil)
+      (output "pos:\t0\npos:\t0\nflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\nflags:\t0100001\n" 0 1 nil)
+      (output " pos:\t0\npos:\t0\nflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\n\tflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\r\nflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\nscm_fds: 0\r\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\nscm_fds: 0" 0 1 nil)
+      (output "pos:\t9223372036854775808\nflags:\t0100001\n" 0 1 nil)
+      (output "x_pos:\t0\nflags:\t0100001\n" 0 1 nil)
+      (output "" 0 1 nil)
+      (output "pos:\t-1\nflags:\t0100001\n" 0 1 nil)
+      (output "pos:\t0\nflags:\t0100001\n" -1 1 nil)
+      (output "pos:\t0\nflags:\t0100001\n" 0 -1 nil)))
+
+  ;; ---- Processes ----
+
+  ;; Row of /proc/<pid>/stat.
+  (def- stat-row ((pid str) (name str) (state str) (ppid str) (sid str) (threads str) (start str)) -> str
+    (cat pid " (" name ") " state " " ppid " 7 " sid " 0 -1 4194560 1 2 3 4 5 6 7 8 20 0 " threads " 0 " start " 99 98 97\n"))
+
+  ;; A running process.
+  (def- proc ((pid i64) (ppid i64) (sid i64)) -> core/Proc
+    (core/make-proc pid ppid sid 1 nil))
+
+  ;; Sum of the pids of processes, each of which counts once.
+  (def- pid-sum ((ps (list core/Proc)) (acc i64)) -> i64
+    (if (null ps) acc (pid-sum (cdr ps) (fx+ acc (core/proc-pid (car ps))))))
+
+  ;; A chain of n processes, each the child and session of the one before.
+  (def- chain ((n i64) (acc (list core/Proc))) -> (list core/Proc)
+    (if (fx= n 1) acc (chain (fx- n 1) (cons (proc n (fx- n 1) n) acc))))
+
+  ;; Rows with any program name, and the family of marked processes.
+  (def- check-procs () -> bool
+    (let* ((p (core/parse-stat (stat-row "42" "a) R 1 (b\n" "S" "41" "40" "1" "123")))
+           (dead (lambda ((state str) (threads str)) -> bool
+                   (let ((q (core/parse-stat (stat-row "42" "x" state "41" "40" threads "123")))) (or (null q) (core/proc-dead q)))))
+           (none (lambda ((row str)) -> bool (require (null (core/parse-stat row)) (cat "row " row))))
+           (rows (list (proc 1 0 1) (proc 9 1 9) (proc 10 9 9)                      ; the caller and its session
+                       (proc 20 10 20) (proc 21 20 20) (proc 22 21 22)              ; a marked process, its child and grandchild
+                       (proc 23 1 20) (proc 24 1 24) (proc 25 24 1)                 ; an orphan of the session, and strangers
+                       (core/make-proc 26 20 20 1 t) (proc 27 26 27)))              ; a zombie and its child
+           (sum (lambda ((marked (list core/Proc)) (leader (? core/Proc)) (spare bool)) -> i64 (pid-sum (core/family rows marked leader spare) 0)))
+           (all (list (proc 20 10 20))))
+      (if (null p)
+        (error "run_a100_abba_core: parse-stat")
+        (require (and (fx= (core/proc-pid p) 42) (fx= (core/proc-ppid p) 41) (fx= (core/proc-sid p) 40) (fx= (core/proc-start p) 123) (not (core/proc-dead p)))
+                 "row"))
+      (require (and (funcall dead "Z" "1") (funcall dead "X" "1") (not (funcall dead "Z" "2")) (not (funcall dead "T" "1"))) "states")
+      (none "") (none "42") (none "(x) S 1 2 3") (none (stat-row "x" "x" "S" "41" "40" "1" "123")) (none (stat-row "42" "x" "S" "41" "40" "1" "-1"))
+      (require (fx= (funcall sum nil nil nil) 0) "no marked process")
+      (require (fx= (funcall sum all nil nil) 113) "family")
+      (require (fx= (funcall sum (append all all) (car all) nil) 113) "marked twice")
+      (require (fx= (funcall sum nil (car all) nil) 113) "session without a mark")
+      (require (fx= (funcall sum all (car all) t) 93) "spared leader")
+      ;; The process with pid 20 started later than this leader, whose session has ended.
+      (require (fx= (funcall sum nil (core/make-proc 20 0 0 0 nil) nil) 0) "replaced leader")
+      ;; This leader has ended, but its session has not.
+      (require (fx= (pid-sum (core/family (cdr (chain 3 nil)) nil (proc 2 0 0) nil) 0) 3) "ended leader")
+      (let ((n 100000)) (require (fx= (pid-sum (core/family (chain n nil) (list (proc 2 1 2)) nil nil) 0) (fx- (fx/ (fx* n (fx+ n 1)) 2) 1)) "long chain"))))
+
+  ;; ---- Scale ----
+
+  ;; Inputs on which backtracking or a repeated scan would take minutes.
+  (def- check-scale () -> bool
+    (let ((bars (cat "W1 x" (repeat " | ViT=1 ms | TTFT=1 ms | Dec63=1 ms" 100000 nil) "\n")) (blanks (cat "W1 x" (repeat " " 2000000 nil) "x\nW5" (repeat "| " 1000000 nil) "\n")))
+      (need (core/parse-bench (cat bars blanks (a1-text))))
+      (need (core/parse-rival (cat (repeat "{\n" 500000 nil) (swap (b2-text) "[17.641,18.6," (cat "[" (repeat "18.6," 200000 nil))))))
+      t))
+
+  ;; Run all checks.
+  (def core-checks () -> bool
+    (and (check-args) (check-results) (check-bench) (check-rival) (check-numbers) (check-limits) (check-procs) (check-scale)))
+)
