@@ -1,0 +1,144 @@
+#!/usr/bin/env alien-run
+;;; tools/scripts/check_perf_guard_coverage.aln -- Fail-closed coverage gate for `bench/<suite>/` directories.
+;;; Every benchmark directory must be bound in bench/perf_guard/coverage_manifest.sexp to a budgeted Perf-Guard
+;;; workload, a recorded history suite or the stdlib rollup, and each binding must resolve in the checked tree. The
+;;; engine and its frozen exceptions (deferrals, hardware suites) are in tools/scripts/perf_guard/coverage.aln.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib tools/scripts/check_perf_guard_coverage.aln [--self-test | --staged | --rev REV]
+;;; Without an option it checks the working tree. It works from any directory of the repository.
+;;; Exit status: 0 pass, 1 violation, 2 usage error.
+
+(import sh :as sh)
+(import perf_guard.coverage :as cov)
+
+;; Prints each diagnostic as a bullet.
+(def- print-diags ((errs (list str))) -> i64 !io
+  (if (null errs) 1 (progn (print-err (cat "  - " (car errs))) (print-diags (cdr errs)))))
+
+;; Runs a hook-free git command in directory `root`, giving `(cons ok stdout)`.
+(def- git ((root str) (args (list str))) -> (pair bool str) !exec
+  (let ((r (sh/exec-cmd (append (list "git" "-C" root "-c" "core.hooksPath=/dev/null" "--literal-pathspecs") args) "")))
+    (cons (fx= (at r 0) 0) (at r 1))))
+
+;; Records printed by a `-z` git command, giving `(cons ok records)`.
+(def- git-z ((root str) (args (list str))) -> (pair bool (list str)) !exec
+  (let ((r (git root args))) (cons (car r) (if (car r) (cov/split-on (cdr r) 0) nil))))
+
+;; Reads one repository file from the working tree (`fs`), the index (`staged`) or commit `rev`, giving `(cons ok text)`.
+(def- read-blob ((root str) (mode str) (rev str) (path str)) -> (pair bool str) (!fs-ro !exec !try)
+  (if (equal mode "fs")
+    (let ((r (xa-try (lambda () -> str (read-file (sh/path-join root path)))))) (if (eq (at r 0) 'ok) (cons t (at r 1)) (cons nil "")))
+    (git root (list "show" (cat (if (equal mode "staged") "" rev) ":" path)))))
+
+;; Set of strings.
+(def- to-set ((xs (list str)) (m (map str bool))) -> (map str bool)
+  (if (null xs) m (to-set (cdr xs) (put m (car xs) t))))
+
+;; Turns the `<mode> <type> <id><TAB><path>` records of `ls-tree` into `(mode . path)`, newest first.
+(def- parse-tree ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null xs) acc
+    (let* ((x (car xs)) (tab (bytes-find-byte x 0 9)))
+      (parse-tree (cdr xs) (if (fx< tab 6) acc (cons (cons (sub x 0 6) (sub x (fx+ tab 1) (len x))) acc))))))
+
+;; Turns the `:<old mode> <mode> <id> <id> <status>`, `<path>` record pairs of `diff-index` into `(mode . path)`, newest
+;; first. An unmerged path, which has another status than `A`, gets the mode `unmerged`.
+(def- parse-index ((xs (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (or (null xs) (null (cdr xs))) acc
+    (let* ((x (car xs)) (n (len x)) (ok (and (fx> n 14) (fx= (byte x (fx- n 1)) 65))))
+      (parse-index (cddr xs) (cons (cons (if ok (sub x 8 14) "unmerged") (cadr xs)) acc)))))
+
+;; Index listing as `(cons ok files)`: exactly what `git write-tree` would record. The empty tree makes every path an
+;; addition. Placeholders of `git add -N` are left out, since a commit does not include them, and submodules are listed even
+;; when `.gitmodules` says to ignore them.
+(def- list-index ((root str)) -> (pair bool (list (pair str str))) !exec
+  (let ((r (git-z root (list "diff-index" "-r" "--cached" "--raw" "-z" "--no-renames" "--ignore-submodules=none" "--ita-invisible-in-index"
+                             "4b825dc642cb6eb9a060e54bf8d69288fbee4904"))))
+    (cons (car r) (parse-index (cdr r) nil))))
+
+;; Index files as the working tree has them, newest first. Paths in `gone` are left out, and paths in `retyped` get the
+;; mode `changed`. An unmerged path is on disk but in no commit, so it counts as untracked.
+(def- on-disk ((files (list (pair str str))) (gone (map str bool)) (retyped (map str bool)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null files) acc
+    (let* ((f (car files)) (p (cdr f)) (mode (cond ((has retyped p) "changed") ((equal (car f) "unmerged") "untracked") (t (car f)))))
+      (on-disk (cdr files) gone retyped (if (has gone p) acc (cons (cons mode p) acc))))))
+
+;; True when some file is unmerged.
+(def- unmerged-p ((files (list (pair str str)))) -> bool
+  (cond ((null files) nil) ((equal (car (car files)) "unmerged") t) (t (unmerged-p (cdr files)))))
+
+;; Adds untracked paths to `acc`. An untracked symlink directly under `bench/` keeps its mode, since it may point at a suite.
+(def- add-untracked ((root str) (xs (list str)) (acc (list (pair str str)))) -> (list (pair str str)) !fs-ro
+  (if (null xs) acc
+    (let* ((p (car xs)) (link (and (string-eq-at p 0 "bench/") (fx< (string-find p "/" 6) 0) (sh/symlink-p (sh/path-join root p)))))
+      (add-untracked root (cdr xs) (cons (cons (if link "120000" "untracked") p) acc)))))
+
+;; Working tree listing, giving `(cons ok files)`. Modes come from the index, so a file that is only on disk, or only a
+;; `git add -N` placeholder, is never tracked. Deleted files are left out, and a tracked file replaced by another type is
+;; marked.
+(def- list-worktree ((root str)) -> (pair bool (list (pair str str))) (!fs-ro !exec)
+  (let* ((idx (list-index root)) (del (git-z root (list "ls-files" "-z" "--deleted")))
+         (typ (git-z root (list "diff-files" "-z" "--name-only" "--ignore-submodules=none" "--diff-filter=T")))
+         (ita (git-z root (list "diff-files" "-z" "--name-only" "--ignore-submodules=none" "--diff-filter=A" "--ita-invisible-in-index")))
+         (oth (git-z root (list "ls-files" "-z" "--others" "--exclude-standard"))))
+    (if (and (car idx) (car del) (car typ) (car ita) (car oth))
+      (cons t (add-untracked root (append (cdr ita) (cdr oth)) (on-disk (cdr idx) (to-set (cdr del) (map)) (to-set (cdr typ) (map)) nil)))
+      (cons nil nil))))
+
+;; Files of the checked tree as `(cons error files)`, each `(git-mode . path)`, with the error `""` on success.
+(def- list-files ((root str) (mode str) (rev str)) -> (pair str (list (pair str str))) (!fs-ro !exec)
+  (let* ((r (cond ((equal mode "fs") (list-worktree root)) ((equal mode "staged") (list-index root))
+                  (t (let ((x (git-z root (list "ls-tree" "-r" "-z" "--full-tree" rev)))) (cons (car x) (parse-tree (cdr x) nil)))))))
+    (cond ((not (car r)) (cons "cannot list repository files" nil))
+          ((and (equal mode "staged") (unmerged-p (cdr r))) (cons "the index has unmerged paths, so it cannot be committed" nil))
+          (t (cons "" (cdr r))))))
+
+;; Reads `paths` in order, giving `#(first-unreadable-path texts)` with `""` when every read succeeded.
+(def- read-all ((root str) (mode str) (rev str) (paths (list str)) (acc (list str))) -> (tuple str (list str)) (!fs-ro !exec !try)
+  (if (null paths) (vec "" (reverse acc))
+    (let ((r (read-blob root mode rev (car paths))))
+      (if (car r) (read-all root mode rev (cdr paths) (cons (cdr r) acc)) (vec (car paths) nil)))))
+
+;; How to fix a missing or unresolved binding.
+(def- print-remedy () -> i64 !io
+  (progn
+    (print-err (cat "To fix: add one sorted entry per bench/<suite>/ (lower case letters, digits and _) to " (cov/manifest-path) ":"))
+    (print-err "  (\"<suite>\" catalog \"runtime.<id>\" \"bench/<suite>/<workload.aln>\")   after adding bench/<suite>/<workload.aln> to the catalog with a budget")
+    (print-err "  (\"<suite>\" stdlib-rollup)                            after adding results.json and rerunning bench/gen_stdlib_summary.aln")
+    (print-err "  (\"<suite>\" history \"<suite>\")                        after recording a row with bench_history.aln")
+    (print-err "See the coverage gate section of bench/perf_guard/README.md.")
+    1))
+
+;; Checks one tree and prints the verdict.
+(def- run-check ((root str) (mode str) (rev str)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((label (if (equal mode "rev") rev mode)) (fs (list-files root mode rev))
+         (paths (list (cov/manifest-path) (cov/budgets-path) (cov/catalog-path) (cov/history-path) (cov/rollup-path)))
+         (ok (fx= (len (car fs)) 0)) (rd (if ok (read-all root mode rev paths nil) (vec "" nil))))
+    (cond
+      ((not ok) (progn (print-err (cat "[FAIL] check_perf_guard_coverage (" label "): " (car fs))) 1))
+      ((fx> (len (at rd 0)) 0) (progn (print-err (cat "[FAIL] check_perf_guard_coverage (" label "): cannot read " (at rd 0))) 1))
+      (t (let* ((ts (at rd 1))
+                (r (cov/check-coverage (cdr fs) (nth 0 ts) (nth 1 ts) (nth 2 ts) (nth 3 ts) (nth 4 ts))) (errs (at r 2)))
+           (if (at r 0) (progn (print (cat "[PASS] check_perf_guard_coverage (" label "): " (at r 1))) 0)
+             (progn (print-err (cat "[FAIL] check_perf_guard_coverage (" label "): " (str (length errs)) " violation(s); " (at r 1)))
+                    (print-diags errs) (print-remedy))))))))
+
+;; Resolves REV to a commit id and checks that commit.
+(def- run-rev ((root str) (rev str)) -> i64 (!io !fs-ro !exec !try)
+  (let ((r (git root (list "rev-parse" "--verify" "--quiet" "--end-of-options" (cat rev "^{commit}")))))
+    (if (car r) (run-check root "rev" (car (cov/split-on (cdr r) 10)))
+      (progn (print-err (cat "[FAIL] check_perf_guard_coverage: not a commit: " rev)) 1))))
+
+;; Runs the mode that `args` ask for in repository `root`.
+(def- dispatch ((root str) (args (list str))) -> i64 (!io !fs-ro !exec !try)
+  (cond
+    ((null args) (run-check root "fs" ""))
+    ((and (equal (car args) "--self-test") (null (cdr args))) (if (fx= (cov/run-self-test) 0) (run-check root "fs" "") 1))
+    ((and (equal (car args) "--staged") (null (cdr args))) (run-check root "staged" ""))
+    ((and (equal (car args) "--rev") (pairp (cdr args)) (null (cddr args))) (run-rev root (cadr args)))
+    (t (progn (print-err "usage: tools/scripts/check_perf_guard_coverage.aln [--self-test | --staged | --rev REV]") 2))))
+
+;; CLI entry point. Finds the repository root first, so paths do not depend on the current directory.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)
+  (let* ((r (git "." (list "rev-parse" "--show-toplevel"))) (out (cdr r)) (n (len out)))
+    (if (and (car r) (fx> n 1) (fx= (byte out (fx- n 1)) 10)) (dispatch (sub out 0 (fx- n 1)) (cdr (sys-argv)))
+      (progn (print-err "[FAIL] check_perf_guard_coverage: not inside a git working tree") 1))))

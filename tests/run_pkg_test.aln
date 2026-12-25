@@ -1163,6 +1163,13 @@
         "tests/tooling/perf_guard_tradeoff_test.aln"
         (list "--verify-ir" "--lib-dir" "tools/scripts" "--lib-dir" "bench/perf_guard")
         "PERF_GUARD_TRADEOFF_TESTS_PASSED"
+        (all-modes))
+      (run-modes repo-dir
+        alien
+        "perf_guard_coverage --strict-types --verify-ir"
+        "tests/tooling/perf_guard_coverage_test.aln"
+        (list "--strict-types" "--verify-ir" "--lib-dir" "tools/scripts")
+        "PERF_GUARD_COVERAGE_TESTS_PASSED"
         (all-modes)))))
 
 ;; Builds the regex suite file (reported as label, passing on marker) for AArch64 at -O2 and runs it under

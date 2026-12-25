@@ -111,9 +111,43 @@ Every cold compile runs with `--no-macro-cache` plus `NO_CACHE=1`, `ALIEN_NO_MAC
 - **Frozen workloads:** SHA-256 digests of all 41 frozen guard workload and catalog files (`pgc/frozen-workloads`, including `tools/scripts/perf_guard/catalog.aln`, `bench/symbolic_lisp/symbolic_lisp.aln`, all 11 vendored pre-`82097d1cf` AWFY sources under `bench/perf_guard/awfy/`, the 4 AArch64 multicore sources under `bench/aarch64/`, the 3 fixed compiler microbench fixtures `examples/hello_pure.aln`, `bench/perf_guard/mini_alien.aln` (vendored at pre-`1fa32c246`), and `tests/multi_target/fixtures/leaf_cabi/pc.aln`, `bench/leaf_cabi/kernels.aln`, `maxrss.c`, `lib_trim_mod.aln`, and all guard workload/codec sources) live in `budgets.json` `workloads` and are verified before Phase 1 execution so unintentional workload or benchmark-repo edits never shift compiler budgets. Live real-world product apps and pillar entrypoints remain unfrozen so Perf-Guard continues guarding real app and library bloat.
 - **Raising a budget / Tradeoff & policy trailers:** edit `budgets.json` by hand, record the rationale in `raises` (or temporary tracking in `debts`), and include an exact `Perf-Budget-Raise: <metric> <old>-><new> <reason>` trailer (or `Perf-Budget-Reconcile: <metric> <lo>/<hi>-><merged> <reason>` on a 2-parent merge). Non-Pareto Step 3 commits carry a validated `Tradeoff:` trailer (`Tradeoff-Rationale:` + unanimous 3-LLM `Reviewed-By:` for Tier B; scoped `Maintainer-Approval:` for Tier C); non-optimization Step 2 attestations use `Perf-Exempt:` + `Perf-Exempt-Confirmed:`; edits to `tradeoff.json`, loosening `budgets.json` `tolerance_bp` (within hard code ceilings), or deleting protected `abs_limit_bytes` keys require `Perf-Policy-Change: <promote|loosen> <field> <old>-><new> <reason>` (with scoped `Maintainer-Approval:` and unanimous 3-LLM `Reviewed-By:` on any `loosen`). `--check-budget-diff` enforces range limits and trailer syntax (`Perf-Policy-Change: loosen` plus 4-token `Maintainer-Approval:` syntax), while `tools/scripts/check_pre_push.aln` enforces cryptographic `subject=` binding, unanimous 3-LLM `Reviewed-By:`, and protected-base `tradeoff.json` diffs fail-closed.
 
+## Benchmark Coverage Gate (`make check-perf-guard-coverage`)
+
+Every directory `bench/<suite>/` must have one entry in [`coverage_manifest.sexp`](coverage_manifest.sexp). A new suite without an entry fails with exit status `1`. The checker reads the working tree by default, the index with `--staged` and a commit with `--rev REV`. `--staged` checks what `git commit` would record, so it leaves out `git add -N` placeholders and fails on unmerged paths. Suite names use lower case letters, digits and `_`.
+
+A new suite can use one of these kinds:
+
+- **`catalog`:** a budgeted Perf-Guard workload.
+  - [`budgets.json`](budgets.json) must hold a whole number from 0 to 10^15 for the workload. Line-count budgets do not count.
+  - The checker parses [`catalog.aln`](../../tools/scripts/perf_guard/catalog.aln), and the workload must be built from the source that the entry names. A workload id with two sources, or with a source that is not a plain string, does not count. Ids can have up to 128 bytes and paths up to 255.
+  - A `runtime.*` workload gets its source from the row of its binary in `runtime-builds`. If that row reuses the output of a compile, the compile must have the same source. Repository tools and the C hosts have no source.
+  - The catalog must build its rows from `vec`, `list`, `append`, `cons`, `let`, `let*` and calls of its own definitions without parameters, with rows and lists of rows each in their place. A row needs as many elements as `check_perf_guard.aln` reads. Its top level may hold only `export`, `(import m :as a)`, `def` and `def-`. Any other form, such as a conditional in place of rows, could change them unseen, so the check fails and names it.
+  - The source must be a tracked regular file under `bench/<suite>/`.
+  - No two suites may share a workload or a source.
+- **`history`:** a row for a suite of the same name in [`suites_summary.jsonl`](../history/suites_summary.jsonl). The row needs a commit id and either a positive geometric mean that `bench_history.aln` records, or a positive value with a unit such as `_ms` or `_rps` for each workload. Rows that sum up several suites, such as `stdlib`, do not count.
+- **`stdlib-rollup`:** a `per_suite` result with at least one workload in [`stdlib_summary.json`](../stdlib_summary.json). Suites that the rollup skips do not count.
+
+The other bindings are closed to new suites. They are frozen in [`coverage.aln`](../../tools/scripts/perf_guard/coverage.aln), so a manifest edit alone cannot excuse a suite.
+
+- **Shared sources:** 14 `catalog` suites are guarded through an app, a library or a guard kernel outside `bench/<suite>/`. Each is frozen with its exact budget key and source, and cannot use another kind.
+- **`hw-profile`:** needs hardware that hosted CPU runners lack: `requires-gpu`, `requires-aarch64-hw`, `requires-kvm`, `requires-device` or `requires-macos`, with a reason. An optional `history:` or `catalog:` cross-reference is also checked.
+- **`tracked-standalone`:** a reviewed deferral with no live binding yet.
+
+When one of these suites gains a workload under its own directory, change its entry and remove it from the frozen list.
+
+The gate also rejects stale, repeated and unsorted entries, and symlinks or submodules in place of a suite directory. A suite whose own `bench/<suite>/` source the catalog builds must use `catalog`. A suite with a history row or a rollup result cannot use `hw-profile` or `tracked-standalone`.
+
+What it does not show:
+
+- A `compile.*` or `size.*` key guards compile cost and binary size, not run time. The summary line counts the `runtime.*` bindings separately.
+- `history`, `stdlib-rollup` and `hw-profile` entries show that results were recorded, not that each push measures them.
+- The data files are taken at their word. The checker does not look up a history commit in git, does not compare results with a run, and does not check the metric at the end of a budget key. Perf-Guard itself rejects unknown budget keys.
+- Only directories directly under `bench/` are suites. A nested suite `bench/<parent>/<child>/` counts as part of its parent, and benchmark files directly under `bench/` are not checked.
+
 ## Files
 
 - [`budgets.json`](budgets.json): schema `alien-perf-guard/v3` budgets, tolerances, `abs_limit_bytes`, `workloads` SHA-256 map, `debts`, `raises`, `goals`, `sizes`, and per-host `profiles`.
+- [`coverage_manifest.sexp`](coverage_manifest.sexp): regression coverage of every `bench/<dir>/`, checked by [`check_perf_guard_coverage.aln`](../../tools/scripts/check_perf_guard_coverage.aln) and its engine [`coverage.aln`](../../tools/scripts/perf_guard/coverage.aln).
 - [`tradeoff.json`](tradeoff.json): schema `alien-tradeoff-policy/v1` declarative Rational Non-Pareto Tradeoff policy (1,013-ID classification rules, profile hurdle/cap matrices, Debt-Bank thresholds, and `rival_roster`).
 - [`../../tools/scripts/check_perf_guard.aln`](../../tools/scripts/check_perf_guard.aln): CLI entrypoint and orchestrator (`--quick`, `--full`, `--check-budget-diff`, `--compare`, `--score-tradeoff`).
 - [`../../tools/scripts/perf_guard_tradeoff.aln`](../../tools/scripts/perf_guard_tradeoff.aln): shared Pure-Alien policy loader/tamper-diff, exhaustive 1,013-ID classifier, and fail-closed trailer/rounding-interval validator (also imported by `tools/scripts/check_pre_push.aln`).
