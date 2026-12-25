@@ -988,7 +988,6 @@ private def kexinitPacket (encC2S : String) : List Int :=
     wireStrAscii "" ++ wireStrAscii ""
   [20] ++ cookie ++ lists ++ [0, 0, 0, 0, 0]
 
-set_option maxRecDepth 8192 in
 /-- Concrete witness: valid RFC 4253 s4.2 banners (including `'-'` in comments, 1-char
     `softwareversion`, and `'!'` / `'~'` boundary chars) accepted; trailing CR split at EOF
     `< 255` returns `-2`; CR+non-LF, 255-byte non-terminated CR, NUL smuggling, bare LF,

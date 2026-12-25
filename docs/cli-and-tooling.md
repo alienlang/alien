@@ -225,13 +225,13 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     X.690 universal tags `1..30` excluding reserved `15`, `DerValidTree` inductive container soundness,
     `Rfc3629Valid` UTF-8, strict SET ordering, and zero-alloc caller-reused stack validation via
     `asn1-validate-into` / `asn1-validate-with-stack`; 41/41 mutants killed) and
-    [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 46 public / 85 total theorems covering RFC
+    [`lib/quic_checked.aln`](../lib/quic_checked.aln) (55 roots, 52 public / 95 total theorems covering RFC
     8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000
     Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive
     `QuicValidFrameStream` zero-alloc validation via `quic-validate-frames`; 45/45 mutants killed).
   - `verify-tls13-checked` and `verify-http2-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
-    [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) (71 roots, 65 public / 137 total theorems covering
+    [`lib/tls13_checked.aln`](../lib/tls13_checked.aln) (71 roots, 70 public / 142 total theorems covering
     RFC 8446 record-layer including `0x0301..0x0303` plaintext HS receiver compatibility, exact
     `-1/-2/-3/-4/-5` record and KeyUpdate error codes, and stream framing, caller-reusable 2,187-word
     `!i64-vec` scratch via `tls13-validate-handshake-into` with `0` delta allocs across Certificate entries
@@ -239,8 +239,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
     `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
     ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 84/84 non-equivalent
-    semantic mutants killed) and [`lib/http2_checked.aln`](../lib/http2_checked.aln) (33 roots, 60 public /
-    94 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
+    semantic mutants killed) and [`lib/http2_checked.aln`](../lib/http2_checked.aln) (33 roots, 62 public /
+    96 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
     24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
     negative error codes proven across all 48 negative error-return sites plus exact frame/stream
     payload-error propagation in frame, settings, and stream validators, CONTINUATION lockout state machine,
@@ -277,8 +277,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     witnesses, concrete RFC 3986 IPv6 grammar and malformed `Host`/IPv6 examples,
     nonzero-offset spans, valid messages incl. 12-byte bare status lines, and 4 canonical
     checked encoder round-trips; 107/107 mutants killed) and
-    [`lib/uri_checked.aln`](../lib/uri_checked.aln) (85 roots, 52 public /
-    95 total theorems separating universal proofs for dangerous-scheme impossibility over
+    [`lib/uri_checked.aln`](../lib/uri_checked.aln) (85 roots, 62 public /
+    105 total theorems separating universal proofs for dangerous-scheme impossibility over
     arbitrary trailing bytes and all `allowed-scheme-mask` values, unreserved/illegal-byte &
     backslash/CTL/SP/non-ASCII rejection, mandatory-`//` authority for network schemes,
     ambiguous numeric/hex/octal and `%`-in-`reg-name` host rejection across all schemes,
@@ -354,7 +354,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     boundary-injection rejection `-14`; 93/93 non-equivalent mutants killed).
   - `verify-ssh-checked` and `verify-elf-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs, and target-pinned real-production semantic mutant suites for
-    [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) (103 roots, 39 public / 52 total theorems separating
+    [`lib/ssh_checked.aln`](../lib/ssh_checked.aln) (103 roots, 54 public / 67 total theorems separating
     universal proofs for `flags`/block-size/MAC-length bounds, 61-bit bounded addition, metadata init and
     stale-slot clearing, Terrapin (CVE-2023-48795) strict-KEX message allowlist and disallowed-message
     rejection, binary packet oversize/alignment/ETM-AEAD-alignment/padding rejection, banner truncation &

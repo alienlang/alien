@@ -6,6 +6,7 @@
   (roots-module "WireCheckedExtracted")
   (extracted-mod "WireCheckedExtracted")
   (proof-file "bench/verify/wire_checked/WireCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("M01_wasm_leb_sz_128" "wasm_checked.aln" "wasm_leb_u32_size_bounds" "((< v 128) 1)" "((<= v 128) 1)")
     ("M02_wasm_leb_sz_u32cap" "wasm_checked.aln" "wasm_leb_u32_size_bounds" "((<= v 4294967295) 5)" "((<= v 4294967296) 5)")
@@ -63,7 +64,7 @@
       "(if (= stream-id 0) (H2SpanRes -1 0 1) (h2-unpad-span buf pos plen flags 0))"
       "(if (= stream-id 0) (H2SpanRes -1 0 1) (H2SpanRes pos plen 0))")
     ("M31_hpack_dyn_post_hdr" "hpack_checked.aln" "hpack_dyn_update_invariant"
-      "(if (or seen-hdr (< max-allowed 0)" "(if (or nil (< max-allowed 0)")
+      "(if (or seen-hdr (< max-allowed 0)" "(if (or (not t) (< max-allowed 0)")
     ("M32_hpack_dyn_max_two" "hpack_checked.aln" "hpack_dyn_update_invariant"
       "(if (and (>= n-updates 0) (< n-updates 2)" "(if (and (>= n-updates 0) (< n-updates 3)")
     ("M33_hpack_dyn_shrink_bug" "hpack_checked.aln" "hpack_dyn_update_invariant"

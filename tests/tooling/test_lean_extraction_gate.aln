@@ -1836,7 +1836,7 @@
          (cases (list (vec (cat raw line) args "duplicate or unknown suite" "deferred suite ID still unique")
                       (vec (replace-once raw line (cat "unregistered|roots|" spec "|-\n")) args "duplicate or unknown suite"
                            "unregistered suite rejected with edited runner")
-                      (vec (replace-once raw "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n" "")
+                      (vec (replace-once raw "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|typed\n" "")
                            args "missing suite: wire-checked" "runner still names missing suite")))
          (f1 (bad-data-checks root wt env table raw cases fails))
          (bad (list (vec (cat row (replace-once row "ExtraExtracted|" "Other|")) args "duplicate or unexpected output"
@@ -1888,7 +1888,7 @@
          (start (string-find src "(suite-entry \"wire-checked\"" 0)) (end (string-find src "(suite-entry \"dns-checked\"" 0))
          (removed (cat (sub src 0 start) (sub src end (len src))))
          (_remove (write-file sc removed))
-         (_drop (write-file table (replace-once data "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n" "")))
+         (_drop (write-file table (replace-once data "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|typed\n" "")))
          (f2 (chk (s/contains removed "\"wire-checked\"") "unrelated Wire self-test literal remains" f1))
          (f3 (check-deferred-suite root wt env "wire-checked" "removed Wire suite" f2))
          (_table (write-file table data))
@@ -1951,7 +1951,7 @@
 (def- snapshot-data-checks ((root str) (wt str) (base str) (env (list (pair str (? str)))) (fails i64))
   -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((rel "bench/verify/extraction_manifest.txt") (path (sh/path-join wt rel)) (raw (read-file path))
-         (line "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|-\n")
+         (line "wire-checked|imports|bench/verify/wire_checked/wire_roots.txt|typed\n")
          (dropped (replace-once raw line "")) (missing "missing suite: wire-checked")
          (audit (list "--check-manifest")) (all (list "--all" "--update"))
          (trust (list "--trusted-mode" "--trusted-scripts-dir" root))

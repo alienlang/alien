@@ -5,6 +5,7 @@
   (roots-module "UriCheckedExtracted")
   (extracted-mod "UriCheckedExtracted")
   (proof-file "bench/verify/uri_checked/UriCheckedProof.lean")
+  (extract-args ("--typed" "--import-prelude"))
   (mutants (
     ("U01_meta_new_slots_11" "uri_meta_new_exact" "(i64-vec-make 12 -1)" "(i64-vec-make 11 -1)")
     ("U02_meta_new_init_0" "uri_meta_new_exact" "(i64-vec-make 12 -1)" "(i64-vec-make 12 0)")
