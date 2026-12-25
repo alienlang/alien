@@ -5606,11 +5606,15 @@
 
 ;; Scan a stripped proof file and return ('ok . audited-theorem-names) or ('err . msg); with require-full every
 ;; public theorem must carry its own audit command.
-(def rv-audit-theorem-names (stripped label require-full)
-  (let ((sc (rv-scan-lean-decls stripped)))
+;; Audit public theorem coverage with optional resource-limit approval (used only for compiler-emitted live IR certs).
+(def rv-audit-theorem-names-core (stripped label require-full approved)
+  (let ((sc (rv-scan-registered-decls stripped approved)))
     (if (not (eq (car sc) 'ok))
       (cons 'err (cat label ": " (cdr sc)))
       (rv-check-audit-coverage (cdr sc) label require-full))))
+
+(def rv-audit-theorem-names (stripped label require-full)
+  (rv-audit-theorem-names-core stripped label require-full nil))
 
 ;; ===========================================================================
 ;; Lean 4 Axiom Allowlist & Proof Completeness Verification
@@ -7991,9 +7995,16 @@
          (so-ok (rv-scan-lean-decls "set_option linter.unusedVariables false\ntheorem t : True := trivial\n"))
          (so-depth (rv-scan-lean-decls "set_option maxRecDepth 65536\ntheorem t : True := trivial\n"))
          (so-hb (rv-scan-lean-decls "set_option maxHeartbeats 4000000 in\ntheorem t : True := trivial\n"))
+         (so-live-src (cat "import alien_compiler_proofs\nset_option maxRecDepth 65536\n"
+                           "set_option maxHeartbeats 4000000\ntheorem t : True := trivial\n#print axioms t\n"))
+         (so-live-ok (rv-audit-theorem-names-core so-live-src "xa_live_ir_o1.lean" t t))
+         (so-live-rej (rv-audit-theorem-names so-live-src "xa_live_ir_o1.lean" t))
+         (so-live-dbg (rv-audit-theorem-names-core
+                        (cat "set_option debug.skipKernelTC true\n" so-live-src) "xa_live_ir_o1.lean" t t))
          (ok (rv-st-check ok (and (eq (car so-bad1) 'err) (eq (car so-bad2) 'err) (eq (car so-ok) 'ok)
-                                  (eq (car so-depth) 'err) (eq (car so-hb) 'err))
-               "set_option must reject unregistered resource limits"))
+                                  (eq (car so-depth) 'err) (eq (car so-hb) 'err)
+                                  (eq (car so-live-ok) 'ok) (eq (car so-live-rej) 'err) (eq (car so-live-dbg) 'err))
+               "set_option must reject unregistered resource limits while permitting compiler-emitted live IR limits"))
          (at-bad (rv-scan-lean-decls
                    (rv-strip-lean-comments-and-strings
                      "@[tactic myTac] def evil : Nat := 0\ntheorem t : True := trivial\n")))
@@ -9442,7 +9453,7 @@
   (if (not (fx= (at r 1) 0))
     (cons 'err (cat "Lean failed on " (sh/basename ir-path) " (exit " (str (at r 1)) ")\n" (at r 2) (at r 3)))
     (let* ((out (rv-combine-out-err r))
-           (cov (rv-audit-theorem-names stripped (sh/basename ir-path) t))
+           (cov (rv-audit-theorem-names-core stripped (sh/basename ir-path) t t))
            (axr (if (not (eq (car cov) 'ok))
                   cov
                   (rv-parse-and-verify-axioms out 1 (sh/basename ir-path) (cdr cov)))))
