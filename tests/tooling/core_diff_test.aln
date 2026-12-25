@@ -1,0 +1,367 @@
+#!/usr/bin/env alien-run
+;;; Tests the pins, skip rules and unsupported-host branches of run_verify.aln --core-diff. The planted faults run in
+;;; --core-diff itself. Run with: build/alien-run --lib-dir lib --lib-dir bench/verify tests/tooling/core_diff_test.aln
+(import sh :as sh)
+(import str :as s)
+(import core_diff :as cd)
+(import core_diff_pins :as pins)
+
+;; Print one result and return the number of failures.
+(def- check ((name str) ok) -> i64 !io
+  (progn (print (cat (if ok "  [PASS] " "  [FAIL] ") name)) (if ok 0 1)))
+
+;; Replace the first occurrence, which must exist.
+(def- swap ((src str) (old str) (new str)) -> str
+  (let ((i (string-find src old 0)))
+    (if (fx< i 0) (error (cat "Test text not found: " old))
+      (cat (sub src 0 i) new (sub src (fx+ i (len old)) (len src))))))
+
+;; Section of the pin file for one path.
+(def- section (sections (path str))
+  (cond
+    ((null sections) (error (cat "No pins for " path)))
+    ((equal (nth 1 (car sections)) path) (car sections))
+    (t (section (cdr sections) path))))
+
+;; Names of the definitions reported as changed.
+(def- moved (sec (src str)) !try
+  (let ((names (fn-names (pins/mismatches sec src)))) (if names (string-join names " ") "")))
+
+;; Second word of every "path name: digest" line.
+(def- fn-names (lines) (if (null lines) nil (cons (nth 1 (s/split-ws (car lines))) (fn-names (cdr lines)))))
+
+;; Header lines that proof provenance tagging adds to a model, with text that must not confuse the scanner.
+(def- header () -> str
+  (cat "-- @alien-proof: design-model-only\n-- A \"quoted\" note, a lone \" and /- not a block.\n"
+       "/- block /- nested -/ \" -/\n"))
+
+;; A comment or layout edit keeps every pin. One changed token or string byte moves exactly the named definition.
+(def- pin-cases (root sections (path str) (old str) (note str) (new str) (name str)) (!io !fs-ro !try)
+  (let* ((sec (section sections path)) (src (read-file (sh/path-join root path)))
+         (lean (s/ends-with path ".lean")) (head (if lean (header) ";; note with \"quotes\" and (parens\n")))
+    (fx+ (check (cat path ": comment and layout edits keep the pins")
+           (equal (moved sec (swap (cat head src) old note)) ""))
+         (check (cat path ": a behavior edit moves " name) (equal (moved sec (swap src old new)) name)))))
+
+;; Of the sandbox worker, only the statements that the comparison runs are pinned.
+(def- install-test (root sections) (!io !fs-ro !try)
+  (let* ((path "src/xa_air_rt_w2_sb.aln") (sec (section sections path)) (src (read-file (sh/path-join root path)))
+         (call "(call-void\\\"rt_w2s_iso_prctl\\\"4 0)") (other "(call-void\\\"rt_w2s_iso_set_rlimit\\\"0 60)"))
+    (fx+ (fx+ (check "another worker limit keeps the pins" (equal (moved sec (swap src other (cat other other))) ""))
+              (fx+ (check "losing the core-dump protection moves the worker pin"
+                     (equal (moved sec (swap src call "")) "rt_sandbox_worker_main/install:"))
+                   (check "undoing the core-dump protection moves the worker pin"
+                     (equal (moved sec (swap src call (cat call "(call-void\\\"rt_w2s_iso_prctl\\\"4 1)")))
+                       "rt_sandbox_worker_main/install:"))))
+         (fx+ (check "a lost result type moves the pin of its routine"
+                (equal (moved sec (swap src "(is_a64 i64)) (i64) (attrs" "(is_a64 i64)) nil (attrs"))
+                  "rt_build_seccomp_bpf:"))
+              (check "losing the seccomp call moves the worker pin"
+                (equal (moved sec (swap src "(sys seccomp 1 0(ptr->i64 prog))" "0"))
+                  "rt_sandbox_worker_main/install:"))))))
+
+;; Names moved in one production file by one edit.
+(def- after (root sections (path str) (old str) (new str)) (!fs-ro !try)
+  (moved (section sections path) (swap (read-file (sh/path-join root path)) old new)))
+
+;; Unrelated opcodes and system calls keep the pins. A change to a pinned arm moves only that arm.
+(def- part-test (root ps) (!io !fs-ro !try)
+  (let* ((asm "src/ir/xa_ir_asm_enc.aln") (iface "src/xa_comp_mod_iface.aln")
+         (arm "(245 (xa-enc-movx-rm-raw 183 (nth 1 ins) ") (push "(xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) "))
+    (fx+ (fx+ (check "another opcode in the dispatcher keeps the pins"
+                (equal (after root ps asm arm (cat "(9999 nil) " arm)) ""))
+              (check "a constant base moves the arm of opcode 245"
+                (equal (after root ps asm (cat arm "(nth 2 ins)") (cat arm "7")) "xa-enc-inst-raw-high/245:")))
+         (fx+ (fx+ (check "another opcode in a shared arm keeps the pins"
+                     (equal (after root ps iface "(2 14 38 81 95" "(9999 2 14 38 81 95") ""))
+                   (check "a dropped displacement moves the shared arm of opcode 245"
+                     (equal (after root ps iface (cat push "(nth 3 ins)") (cat push "0")) "xa-lean-inst-checks/245:")))
+              (check "another system call in the walker keeps the pins"
+                (equal (after root ps "src/xa_comp_mod_macro.aln" "|sys-readdir-result|" "|sys-readdir-result|sys-new|")
+                  ""))))))
+
+;; Pin tests for the four models, two production files and one embedded program.
+(def- pin-tests (root) (!io !fs-ro !try)
+  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp")))))
+        (v "bench/verify/alien_"))
+    (fx+ (fx+ (fx+ (pin-cases root ps (cat v "security_invariants.lean") "abbrev SECCOMP_RET_ALLOW        : Nat :="
+                     "abbrev SECCOMP_RET_ALLOW -- same\n    : Nat /- same -/ :="
+                     "abbrev SECCOMP_RET_ALLOW        : Nat := 1 +"
+                     "SECCOMP_RET_ALLOW:")
+                   (pin-cases root ps (cat v "opt_rules.lean") "abbrev FX_HALF : Int :="
+                     "abbrev FX_HALF :\n  -- same\n  Int :="
+                     "abbrev FX_HALF : Int := 1 +" "FX_HALF:"))
+              (fx+ (pin-cases root ps (cat v "compiler_proofs.lean") "rawEncBoundsOKB c && verifyRawIRStream rest"
+                     "rawEncBoundsOKB c && -- same\n      verifyRawIRStream rest" "verifyRawIRStream rest"
+                     "verifyRawIRStream:")
+                   (pin-cases root ps (cat v "macro_proofs.lean") "def initialGensymId (src : List SExp) : Nat :="
+                     "def initialGensymId /- same -/ (src : List SExp) :\n    Nat :="
+                     "def initialGensymId (src : List SExp) : Nat := 1 +"
+                     "initialGensymId:")))
+         (fx+ (pin-cases root ps "tools/opt/xa_opt_egraph.aln" "(kind (cdr rq))\n           (nid (get-or cenv v -1))"
+                "(kind (cdr rq)) ; same\n (nid (get-or cenv v -1))" "(kind 'total)\n           (nid (get-or cenv v -1))"
+                "xao-check-cenv-reqs-ctx:")
+              (fx+ (install-test root ps)
+                (fx+ (part-test root ps)
+                  (pin-cases root ps "src/xa_comp_mod_macro.aln" "(def xa-umac-walker-src ()"
+                    "(def xa-umac-walker-src () ; same\n" "(def renamed ()" "xa-umac-walker-src/walker:")))))))
+
+;; The differential itself must refuse this pin file.
+(def- refused ((name str) (text str)) -> i64 (!io !try)
+  (check (cat "refused pin file: " name) (not (eq (at (xa-try (lambda () (pins/manifest text))) 0) 'ok))))
+
+;; A pin file that checks less than the reviewed inventory is an error.
+(def- manifest-tests (root) (!io !fs-ro !try)
+  (let* ((text (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp")))
+         (i (string-find text "    (\"FX_HALF\"" 0)) (row (sub text i (fx+ (string-find text "\n" i) 1)))
+         (k (string-find text "  (production \"tools/opt/xa_opt_core.aln\"" 0)) (head (sub text 0 k))
+         (l (string-find text "  (production \"tools/opt/xa_opt_egraph.aln\"" 0)))
+    (fx+ (fx+ (fx+ (check "the reviewed pin file is accepted" (pairp (pins/manifest text))) (refused "empty" ""))
+              (fx+ (refused "no sections" "()") (refused "truncated" head)))
+         (fx+ (fx+ (refused "closed after a few sections" (cat head ")")) (refused "two forms" (cat text "()")))
+              (fx+ (fx+ (refused "a missing section" (cat head (sub text l (len text))))
+                        (refused "a dropped name" (swap text row "")))
+                   (fx+ (refused "a repeated name" (swap text row (cat row row)))
+                        (refused "a malformed digest" (swap text row "    (\"FX_HALF\" \"\")\n"))))))))
+
+;; Sections without one pinned name.
+(def- without (sections (name str))
+  (if (null sections) nil
+    (cons (append (list (car (car sections)) (nth 1 (car sections))) (drop-name (cddr (car sections)) name))
+      (without (cdr sections) name))))
+;; Entries without one name.
+(def- drop-name (es (name str))
+  (cond ((null es) nil) ((equal (car (car es)) name) (cdr es)) (t (cons (car es) (drop-name (cdr es) name)))))
+
+;; True when leaving one name out of the pin file reports it, together with why.
+(def- gap-p (root ps (name str) (why str)) (!fs-ro !try)
+  (let ((g (pins/gaps root (without ps name)))) (and g (s/contains (car g) (cat name why)))))
+
+;; Gaps of a copy of both programs while one file has another text.
+(def- gaps-with (dir ps (path str) (text str)) -> str (!fs !try)
+  (let* ((file (sh/path-join dir path)) (old (read-file file)) (_ (write-file file text)) (g (pins/gaps dir ps)))
+    (write-file file old)
+    (string-join g "\n")))
+
+;; Copy what the gap check reads.
+(def- copy-programs ((root str) (dir str)) (!fs-ro !exec !try)
+  (let ((r (sh/exec-cmd
+             (list "/bin/sh" "-c"
+               (cat "set -e; cd \"$1\"; mkdir -p \"$2/bench/verify\" \"$2/tools\"; cp Makefile \"$2\"; "
+                 "cp -R src \"$2\"; cp -R tools/opt tools/cli tools/xa_opt.aln \"$2/tools\"; "
+                 "cp bench/verify/*.aln \"$2/bench/verify\"")
+               "copy" root dir) "")))
+    (if (fx= (at r 0) 0) t (error (cat "copy failed: " (at r 2))))))
+
+;; The complaint about a pinned helper that its program defines somewhere else.
+(def- defined-in ((files str)) -> str
+  (cat "tools/opt/xa_opt_laws_verify.aln xao-branch-class: the program must define this exactly once, here, but defines"
+    " it in " files))
+
+;; Text added at the end of the last optimizer module.
+(def- late-gaps (dir ps (text str)) -> str (!fs !try)
+  (let* ((path "tools/opt/xa_opt_guard.aln") (old (read-file (sh/path-join dir path))))
+    (gaps-with dir ps path (cat old "\n" text "\n"))))
+
+;; Top-level forms that may define something under another name. Each must stop the check.
+(def- hiding () -> (list str)
+  (list "(defun-local xao-branch-class (e shadow int-vars) 'i64)" "(data other (xao-branch-class i64))"
+        "(struct (xao-type-narrowing-law a) (v a))" "(struct xao-int-ret1-op (v i64))"
+        "(struct ctx (new-p other))" "(module hid (export opt-new-p) (def opt-new-p (e) e))" "(import hid)"))
+
+;; Try every form of a list, and restore the file after each.
+(def- hiding-tests (dir ps (fs (list str)) (n i64)) -> i64 (!io !fs !try)
+  (if (null fs) n
+    (let* ((path (sh/path-join dir "tools/opt/xa_opt_guard.aln")) (old (read-file path))
+           (r (xa-try (lambda () (late-gaps dir ps (car fs))))) (_ (write-file path old)))
+      (hiding-tests dir ps (cdr fs)
+        (fx+ n (check (cat "refused: " (car fs))
+                 (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) "may hide a definition"))))))))
+
+;; A new helper of the optimizer that a pinned definition calls.
+(def- named-p (dir ps (law str) (name str)) (!fs !try)
+  (s/contains (gaps-with dir ps "tools/opt/xa_opt_laws_verify.aln"
+                (swap (swap law "(xao-trivial-term-p dropped shadow int-vars)" (cat "(" name " dropped)"))
+                  "(def xao-if-drop-ok-p (" (cat "(def " name " (e) (symbolp e))\n(def xao-if-drop-ok-p (")))
+    (cat name ": named by xao-if-drop-ok-p but neither pinned nor listed")))
+
+;; A second definition of the harness's own comparison, inside its module.
+(def- harness-twice-p (dir ps) (!fs !try)
+  (let ((path "bench/verify/core_diff.aln") (old "(def- expect ("))
+    (s/contains (gaps-with dir ps path
+                  (swap (read-file (sh/path-join dir path)) old (cat "(def expect ((id str) got want) t)\n" old)))
+      (cat path " expect: the program must define this exactly once"))))
+
+;; Lines added to the Makefile that change what is built. Each must stop the check.
+(def- late-lines () -> (list str)
+  (list "OPT_MODULES += tools/opt/xa_opt_laws_next.aln" " OPT_MODULES += tools/opt/xa_opt_laws_next.aln"
+        "override COMPILER_MODULES := src/xa_comp_mod.aln" "COMPILER_MAIN           := tools/cli/other.aln"
+        "define COMPILER_MAIN\ntools/cli/other.aln\nendef"))
+(def- late-line-tests (dir ps (mk str) (lines (list str)) (n i64)) -> i64 (!io !fs !try)
+  (if (null lines) n
+    (let* ((r (xa-try (lambda () (gaps-with dir ps "Makefile" (cat mk "\n" (car lines) "\n")))))
+           (_ (write-file (sh/path-join dir "Makefile") mk)))
+      (late-line-tests dir ps mk (cdr lines)
+        (fx+ n (check (cat "refused in the Makefile: " (car lines))
+                 (and (not (eq (at r 0) 'ok)) (s/contains (str (at r 1)) "in the Makefile"))))))))
+
+;; Files that the build uses instead of a pinned one, or besides it.
+(def- list-tests (dir ps (mk str)) -> i64 (!io !fs !try)
+  (let* ((par "src/air/rt/xa_air_rt_w2_par.aln")
+         (_ (write-file (sh/path-join dir "tools/cli/next.aln")
+              (cat (read-file (sh/path-join dir "tools/cli/xa_compiler_main.aln"))
+                "\n(def xa-umac-max-mg-loop (stk best) 7)\n"))))
+    (fx+ (fx+ (check "a list that selects another optimizer file is reported"
+                (s/contains (gaps-with dir ps "Makefile" (swap mk "pure.aln laws_verify.aln" "pure.aln laws_next.aln"))
+                  (defined-in "tools/opt/xa_opt_laws_next.aln")))
+              (check "a list that selects another runtime file is reported"
+                (s/contains (gaps-with dir ps "Makefile" (swap mk " xa_air_rt_w2_sb.aln" " xa_air_rt_w2_next.aln"))
+                  (cat "src/xa_air_rt_w2_sb.aln rt_build_seccomp_bpf: the program must define this exactly once, here,"
+                    " but defines it in src/xa_air_rt_w2_next.aln"))))
+         (fx+ (check "a second copy of a pinned routine in another file is reported"
+                (s/contains (gaps-with dir ps par
+                              (cat (read-file (sh/path-join dir par))
+                                "\n(def- extra () '((\"rt_build_seccomp_bpf\" nil (i64) nil \"(routine)\")))\n"))
+                  (cat "rt_build_seccomp_bpf: the program must define this exactly once, here, but defines it in "
+                    par ",")))
+              (fx+ (check "a definition in another macOS driver is reported"
+                     (s/contains (gaps-with dir ps "Makefile"
+                                   (swap mk "tools/cli/xa_compiler_main.aln\n" "tools/cli/next.aln\n"))
+                       "xa-umac-max-mg-loop: the program must define this exactly once, here, but defines it in"))
+                   (late-line-tests dir ps mk (late-lines) 0))))))
+
+;; A pinned model whose text may give a written name another meaning must be refused.
+(def- model-refused (sec (what str) (text str)) -> i64 (!io !try)
+  (check (cat "a pinned model is refused with " what) (not (eq (at (xa-try (lambda () (moved sec text))) 0) 'ok))))
+
+;; Edits after which a written name in a pinned model may mean another definition.
+(def- namespace-tests (root sections) -> i64 (!io !fs-ro !try)
+  (let* ((path "bench/verify/alien_macro_proofs.lean") (src (read-file (sh/path-join root path)))
+         (sec (section sections path)) (old "\ndef initialGensymId") (new "\ndef other := 1"))
+    (fx+ (fx+ (model-refused sec "a second namespace" (swap src old (cat "\nnamespace Legacy" old)))
+              (model-refused sec "a definition before its namespace"
+                (swap src "\nnamespace " (cat new "\nnamespace "))))
+         (fx+ (model-refused sec "a definition after its namespace" (cat src new "\n"))
+              (fx+ (model-refused sec "a qualified definition" (swap src old (cat "\ndef _root_.other := 1" old)))
+                   (model-refused sec "an outside definition with two attributes"
+                     (cat src "\n@[inline, reducible] def other := 1\n")))))))
+
+;; Edits that leave every pinned definition in its place.
+(def- program-tests (root dir ps) (!io !fs !exec !try)
+  (let* ((_ (copy-programs root dir)) (law (read-file (sh/path-join dir "tools/opt/xa_opt_laws_verify.aln")))
+         (_ (write-file (sh/path-join dir "tools/opt/xa_opt_laws_next.aln") law))
+         (_ (write-file (sh/path-join dir "src/xa_air_rt_w2_next.aln")
+              (read-file (sh/path-join dir "src/xa_air_rt_w2_sb.aln")))))
+    (fx+ (fx+ (check "a copy of both programs has no gaps" (null (pins/gaps dir ps)))
+              (list-tests dir ps (read-file (sh/path-join dir "Makefile"))))
+         (fx+ (fx+ (check "a second definition in a later module is reported"
+                     (s/contains (late-gaps dir ps "(def xao-branch-class (e shadow int-vars) 'i64)")
+                       (defined-in "tools/opt/xa_opt_guard.aln, tools/opt/xa_opt_laws_verify.aln")))
+                   (hiding-tests dir ps (hiding) 0))
+              (fx+ (fx+ (check "a new helper is reported whatever its name is" (named-p dir ps law "opt-new-p"))
+                        (check "a pin of the compiler does not cover the optimizer"
+                          (named-p dir ps law "xa-air-s3-fixnum-p")))
+                   (check "a second definition in the harness is reported" (harness-twice-p dir ps)))))))
+
+;; Pinned code and this harness may name a helper only if that helper is pinned or listed.
+(def- gap-tests (root) (!io !fs !exec !try)
+  (let ((ps (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+    (fx+ (fx+ (fx+ (namespace-tests root ps)
+                   (check "every helper that pinned code names is pinned or listed" (null (pins/gaps root ps))))
+              (fx+ (check "an undisclosed helper is reported" (gap-p root ps "xao-branch-class" ": named by"))
+                   (check "an undisclosed entry point of the harness is reported"
+                     (gap-p root ps "xa-expand-program" ": named by macro-live"))))
+         (sh/with-temp-dir "core-diff-gaps" (lambda (dir) (program-tests root dir ps))))))
+
+;; The differential must refuse this law registry.
+(def- refused-laws ((name str) (text str)) -> i64 (!io !try)
+  (check (cat "refused law registry: " name) (not (eq (at (xa-try (lambda () (pins/reviewed-laws text))) 0) 'ok))))
+
+;; The reviewed law registry is accepted. A stronger guard and a dropped law are refused.
+(def- registry-tests (root) (!io !fs-ro !try)
+  (let* ((src (read-file (sh/path-join root "bench/verify/alien_opt_rules.lean")))
+         (b "\nBEGIN BUILTIN LAW DEFINITIONS\n") (i (fx+ (string-find src b 0) (len b)))
+         (defs (sub src i (string-find src "\nEND BUILTIN LAW DEFINITIONS\n" i)))
+         (j (string-find defs "(fxor-zero-l " 0)) (row (sub defs j (fx+ (string-find defs "\n" j) 1)))
+         (k (string-find defs "(mul-zero-l " 0)) (guard "((x . total-int))") (g (string-find defs guard k)))
+    (fx+ (check "the reviewed law registry is accepted" (equal (pins/reviewed-laws defs) defs))
+         (fx+ (refused-laws "a stronger guard" (cat (sub defs 0 g) "((x . total-int) (x . total-fix))" (sub defs
+             (fx+ g (len guard)) (len defs))))
+              (refused-laws "a dropped law" (swap defs row ""))))))
+
+;; A string inside a pinned definition counts, down to one token of the embedded walker.
+(def- string-test (root) (!io !fs-ro !try)
+  (let* ((path "src/xa_comp_mod_macro.aln")
+         (sections (car (parse-lisp (read-file (sh/path-join root "bench/verify/core_diff_pins.sexp"))))))
+    (check "the fallback walker's (+ mid 1) is pinned inside its string"
+      (equal (moved (section sections path) (swap (read-file (sh/path-join root path)) "(fx+ step 1)(+ mid 1)(cons"
+                                              "(fx+ step 1)mid(cons"))
+             "xa-umac-walker-src/walker:"))))
+
+;; Decisions about the host. A failed trivial filter means blocked. Any other status is an error, not a skip.
+(def- rule-tests () (!io !try)
+  (let ((fails (lambda (r) (not (eq (at r 0) 'ok)))))
+    (fx+ (fx+ (check "only Linux x86_64 is native" (and (cd/native-p "Linux x86_64") (not (cd/native-p "Linux aarch64"))
+                                                      (not (cd/native-p "Darwin arm64"))
+                                                      (not (cd/native-p "Linux i686"))))
+              (check "capability status" (and (null (cd/blocked 0)) (cd/blocked 31488) (cd/blocked 31744)
+                                           (cd/blocked 31))))
+         (fx+ (check "an unknown capability status is an error" (funcall fails (xa-try (lambda () (cd/blocked 256)))))
+              (check "a strict run cannot skip"
+                (funcall fails (xa-try (lambda () (cd/skip-lines "part" "reason" t)))))))))
+
+;; The 35 x86-64 filter instructions as #(code jt jf k), written out independently of both sources.
+(def- filter ()
+  '(#(32 0 0 4) #(21 0 32 3221225534) #(32 0 0 0) #(21 6 0 0) #(21 9 0 1) #(21 12 0 9) #(21 21 0 10) #(21 25 0 11)
+    #(21 24 0 60) #(21 23 24 231) #(32 0 0 20) #(21 0 22 0) #(32 0 0 16) #(21 19 20 0) #(32 0 0 20) #(21 0 18 0)
+    #(32 0 0 16) #(21 15 16 1) #(32 0 0 36) #(21 0 14 0) #(32 0 0 32) #(69 12 0 4) #(32 0 0 40) #(69 0 10 32)
+    #(32 0 0 52) #(21 0 8 4294967295) #(32 0 0 48) #(21 5 6 4294967295) #(32 0 0 36) #(21 0 4 0) #(32 0 0 32)
+    #(69 0 1 2) #(69 1 0 4) #(6 0 0 2147418112) #(6 0 0 2147483648)))
+
+;; Every line names the check and the reason in the form that run_verify.aln counts.
+(def- skips-p (lines (n i64)) (and (fx= (length lines) n) (all-skips-p lines)))
+
+;; Check the prefix of each skip line.
+(def- all-skips-p (lines) (or (null lines) (and (s/starts-with (car lines) "[SKIP] core-diff: ")
+                                             (all-skips-p (cdr lines)))))
+
+;; Run the parts that an unsupported host can run, then the native sandbox stage with seccomp(2) blocked for real.
+;; Return the failures and whether this host itself skipped a part.
+(def- branch-tests (root (lean str)) (!io !fs !exec !actors !try)
+  (let* ((secs (cd/setting "VERIFY_STEP_TIMEOUT" 3600)) (cpus (sh/nproc)) (want (cd/setting "VERIFY_JOBS" 4))
+         (jobs (if (fx< cpus want) cpus want)) (host (cd/host-name))
+         (other (if (cd/native-p host) "Linux aarch64" host)) (mac (s/starts-with other "Darwin"))
+         (_ (if (cd/native-p host) (print "  The [SKIP] lines up to the next result simulate Linux aarch64.") nil))
+         (r (xa-try (lambda () (cd/run root lean (filter) other secs jobs nil nil))))
+         (_ (if (eq (at r 0) 'ok) nil (print (str (at r 1)))))
+         (strict (xa-try (lambda () (cd/run root lean (filter) other secs jobs nil t))))
+         (n (fx+ (check (cat other ": portable parts pass and the rest is skipped by name")
+                   (and (eq (at r 0) 'ok) (skips-p (at r 1) (if mac 3 2))))
+                 (check (cat other ": a strict run fails") (and (not (eq (at strict 0) 'ok))
+                                                             (s/contains (str (at strict 1)) "must not skip"))))))
+    (if (not (cd/native-p host))
+      (progn (print "  [SKIP] blocked seccomp branch: needs native Linux x86-64") (cons n t))
+      (let* ((shut (xa-try (lambda () (cd/sandbox-only root lean secs nil)))) (ok (eq (at shut 0) 'ok))
+             (real (and ok (eq (car (at shut 1)) 'real)))
+             (_ (print (cond ((not ok) (str (at shut 1)))
+                             (real "  This host blocks seccomp(2) itself, so that [SKIP] line is real.")
+                             (t "  An outer filter simulated that [SKIP] line."))))
+             (firm (xa-try (lambda () (cd/sandbox-only root lean secs t)))))
+        (cons (fx+ n (fx+ (check "blocked seccomp is one named skip"
+                            (and ok (skips-p (cdr (at shut 1)) 1)
+                                 (s/contains (nth 1 (at shut 1)) "seccomp is blocked")))
+                          (check "blocked seccomp fails a strict run"
+                            (and (not (eq (at firm 0) 'ok)) (s/contains (str (at firm 1)) "seccomp is blocked")))))
+              real)))))
+
+;; Run everything. A part that this host cannot run is a skip, and a failure where the environment forbids skips.
+(def xa-cli-main () (!io !fs !exec !actors !try)
+  (let* ((root (sys-getcwd)) (lean (sh/find-lean))
+         (n (fx+ (fx+ (pin-tests root) (string-test root)) (fx+ (fx+ (fx+ (manifest-tests root) (gap-tests root))
+             (registry-tests root)) (rule-tests))))
+         (m (if lean (branch-tests root lean)
+              (progn (print "  [SKIP] core-diff host branches: lean not found") (cons 0 t))))
+         (bad (fx+ (fx+ n (car m)) (if (and (cdr m) (cd/no-skip-p)) (check "nothing may be skipped here" nil) 0))))
+    (print (if (fx= bad 0) (if (cdr m) "core-diff tests: PASSED-WITH-SKIPS" "core-diff tests: PASSED")
+             (cat "core-diff tests: " (str bad) " FAILED")))
+    (if (fx= bad 0) 0 1)))

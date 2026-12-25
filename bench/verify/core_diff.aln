@@ -1,0 +1,806 @@
+;;; Bounded comparisons, not production theorems. Run via run_verify.aln --core-diff from the repo root.
+;;; Each probe has an independent expected observation, guarded source faults and a clean replay.
+;;; Prerequisites: make assemble build/alien-opt build/alien-compiler build/alien; Lean 4.36.0. The installed filter and
+;;; the faults that need a rebuilt compiler also need native Linux x86-64, and the filter needs a usable seccomp(2).
+(module core_diff
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import core_diff_laws :as laws)
+  (import core_diff_pins :as pins)
+  (export run changed-pins sandbox-only host-name native-p no-skip-p setting skip-lines blocked)
+
+  ;; Settings of one run. `timeout` is in seconds, `models` holds the compiled Lean models and
+  ;; `strict` turns every skip into an error.
+  (struct Ctx (root str) (dir str) (lean str) (host str) (timeout i64) (jobs i64) (models str) (strict bool))
+
+  ;; Preserve vector order for these small finite domains.
+  (def- (mapcar a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+    (if (null xs) nil (cons (funcall f (car xs)) (mapcar f (cdr xs)))))
+
+  ;; Numbers from i up to n.
+  (def- upto (i n) (if (fx>= i n) nil (cons i (upto (fx+ i 1) n))))
+
+  ;; A timed-out command says nothing about behavior, so it can never count as a caught fault.
+  (def- settled (argv (rc i64) (secs i64))
+    (if (or (fx= rc 124) (fx= rc 137))
+      (error (cat "INVALID: no result within VERIFY_STEP_TIMEOUT=" (str secs) " s: " (format-sexp argv))) t))
+
+  ;; Find the compiled models, and keep temporary files of killed children inside the scratch directory.
+  (def- env-of ((ctx Ctx)) (list (cons "LEAN_PATH" (Ctx-models ctx)) (cons "TMPDIR" (Ctx-dir ctx))))
+
+  ;; Run a command under the step timeout and return #(status stdout stderr).
+  (def- bounded ((ctx Ctx) argv) (!fs-ro !exec)
+    (let ((r (sh/exec-timeout (Ctx-timeout ctx) (env-of ctx) argv "")))
+      (settled argv (at r 0) (Ctx-timeout ctx))
+      r))
+
+  ;; Fail closed on infrastructure errors. A nonzero compiler or Lean exit is never a witness.
+  (def- checked ((ctx Ctx) argv) -> str (!fs-ro !exec)
+    (let ((r (bounded ctx argv)))
+      (if (fx= (at r 0) 0)
+        (s/trim (at r 1))
+        (error (cat "INVALID " (format-sexp argv) ": " (at r 2) (at r 1))))))
+
+  ;; Collect parallel results by job name. Every job must succeed.
+  (def- finished (results jobs (secs i64) m)
+    (if (null results) m
+      (let* ((r (car results)) (rc (at r 1)) (argv (cdr (car jobs))))
+        (settled argv rc secs)
+        (if (fx= rc 0) (finished (cdr results) (cdr jobs) secs (put m (at r 0) (s/trim (at r 2))))
+          (error (cat "INVALID " (format-sexp argv) ": " (at r 3) (at r 2)))))))
+
+  ;; Run independent (name . argv) jobs on at most VERIFY_JOBS processes.
+  (def- batch ((ctx Ctx) jobs) (!io !fs-ro !exec !actors !try)
+    (let ((env (env-of ctx)))
+      (finished (sh/run-parallel (Ctx-jobs ctx)
+                  (mapcar (lambda (j) (vec (car j) (cdr j) env nil (Ctx-timeout ctx))) jobs))
+        jobs (Ctx-timeout ctx) (map))))
+
+  ;; Positive number in an environment variable, or the default, as run_verify.aln reads it.
+  (def setting ((name str) (default i64)) -> i64 !exec
+    (let ((v (s/parse-pos-int (sh/getenv name)))) (if v v default)))
+
+  ;; Operating system and machine of the host, as in "Linux x86_64". A timeout is an error, not an unknown host.
+  (def host-name () -> str (!fs-ro !exec)
+    (let* ((secs (setting "VERIFY_STEP_TIMEOUT" 3600)) (u (sh/which "uname"))
+           (r (if u (sh/exec-timeout secs nil (list u "-sm") "") (vec 1 "" ""))))
+      (settled '("uname" "-sm") (at r 0) secs)
+      (if (fx= (at r 0) 0) (s/trim (at r 1)) "unknown host")))
+
+  ;; Only this host can run the worker's x86-64 code and its seccomp filter on a real kernel.
+  (def native-p ((host str)) -> bool (equal host "Linux x86_64"))
+
+  ;; True when an environment switch is set and not turned off.
+  (def- switch-p ((name str)) -> bool !exec
+    (let ((v (sh/getenv name))) (and (stringp v) (fx> (len v) 0) (not (equal v "0")) (not (equal v "false")))))
+
+  ;; True when the environment forbids skips, as every CI job does by setting CI.
+  (def no-skip-p () -> bool !exec (or (switch-p "CI") (switch-p "ALIEN_NO_SKIP") (switch-p "ALIEN_STRICT_TESTS")))
+
+  ;; Report a part that this host cannot run. Under `strict` that is a failure, never a silent pass.
+  (def skip-lines ((part str) (why str) strict) !io
+    (let ((ln (cat "[SKIP] core-diff: " part ": " why)))
+      (if strict (error (cat "Core differential must not skip here. " ln)) (progn (print (cat "  " ln)) (list ln)))))
+
+  ;; Name every missing prerequisite before running anything.
+  (def- need ((ctx Ctx) paths) !fs-ro
+    (cond
+      ((null paths) t)
+      ((sh/file-p (sh/path-join (Ctx-root ctx) (car paths))) (need ctx (cdr paths)))
+      (t (error (cat "Core differential is missing " (car paths)
+                     "; run make assemble build/alien-opt build/alien-compiler build/alien")))))
+
+  ;; Check the toolchain. A standalone or CI run must also be on the one host that can run every part.
+  (def- preflight ((ctx Ctx)) (!fs-ro !exec)
+    (need ctx '("Makefile" "build/xa_compiler_all.aln" "build/xa_opt_all.aln" "build/alien-opt" "build/alien-compiler"
+                "build/alien" "bench/verify/core_diff_pins.sexp"))
+    (cond
+      ((not (sh/exec-p (Ctx-lean ctx))) (error (cat "Core differential cannot run Lean at " (Ctx-lean ctx))))
+      ((not (vm/exact-lean-version? (checked ctx (list (Ctx-lean ctx) "--version")) "4.36.0"))
+       (error "Core differential requires Lean 4.36.0"))
+      ((and (Ctx-strict ctx) (not (native-p (Ctx-host ctx))))
+       (error (cat "Core differential must not skip here and needs native Linux x86-64, not " (Ctx-host ctx))))
+      (t t)))
+
+  ;; Apply edits, each of which must match exactly once and change the text. Return (t . text) or (nil . message).
+  (def- plant ((src str) edits)
+    (if (null edits) (cons t src)
+      (bind (ok out) (vm/replace-unique src (car (car edits)) (cdr (car edits)))
+        (if (and ok (not (equal out src))) (plant out (cdr edits))
+          (cons nil (cat "no unique match for " (format-sexp (car (car edits)))))))))
+
+  ;; Apply edits that the harness itself needs, or stop.
+  (def- change ((src str) (old str) (new str)) -> str
+    (let ((r (plant src (list (cons old new))))) (if (car r) (cdr r) (error (cat "INVALID source edit: " (cdr r))))))
+
+  ;; Split (id edits ...) faults into those that apply to this source, as (id text ...), and messages for the others.
+  (def- planted ((src str) faults good bad)
+    (if (null faults) (cons (reverse good) (reverse bad))
+      (let* ((f (car faults)) (r (plant src (nth 1 f))))
+        (if (car r) (planted src (cdr faults) (cons (cons (car f) (cons (cdr r) (cddr f))) good) bad)
+          (planted src (cdr faults) good (cons (cat (car f) ": " (cdr r)) bad))))))
+
+  ;; Check every ordered source, including helpers, against the Make-built image before using it.
+  (def- sources ((root str) files (src str) (pos i64)) !fs-ro
+    (let* ((file (car files)) (part (pins/source root file)) (end (fx+ pos (len part))))
+      (cond
+        ((not (string-eq-at src pos part)) (error (cat "Stale assembly: " file)))
+        ((cdr files)
+         (if (string-eq-at src end "\n") (sources root (cdr files) src (fx+ end 1))
+           (error (cat "Stale assembly separator after " file))))
+        ;; Make adds a final newline only if the last byte is not already a newline.
+        ((and (fx> end 0) (fx= (byte src (fx- end 1)) 10) (fx= end (len src))) t)
+        ((and (fx= (fx+ end 1) (len src)) (string-eq-at src end "\n")
+              (or (fx= end 0) (not (fx= (byte src (fx- end 1)) 10)))) t)
+        (t (error "Stale assembly tail")))))
+
+  ;; Text of one Make-built assembly after checking it against its sources.
+  (def- assembly ((root str) opt) -> str (!fs-ro !try)
+    (let ((src (pins/source root (if opt "build/xa_opt_all.aln" "build/xa_compiler_all.aln"))))
+      (sources root (pins/modules root opt) src 0)
+      src))
+
+  ;; Check the bytes on disk before invoking any reader. Never let a stale generated file satisfy a replay.
+  (def- save ((path str) (text str)) -> str !fs
+    (bytes-write-file text path 384)
+    (if (equal (read-file path) text) path (error (cat "Incomplete scratch file: " path))))
+
+  ;; Scratch path for a generated file.
+  (def- scratch ((ctx Ctx) (name str)) -> str (sh/path-join (Ctx-dir ctx) name))
+
+  ;; Keep the comparison independent of the fault. Unexpected differences are not credited.
+  (def- expect ((id str) got want)
+    (if (equal got want) t
+      (error (cat id ": expected " (format-sexp want) ", observed " (format-sexp got)))))
+
+  ;; Compile each complete model once. The full pipeline passes a directory that already has the compiled models.
+  (def- model-jobs ((ctx Ctx) (defs str)) !fs
+    (if (not (equal (Ctx-models ctx) (Ctx-dir ctx))) nil
+      (mapcar (lambda (name)
+                (let* ((base (cat "alien_" name))
+                       (text (pins/source (Ctx-root ctx) (cat "bench/verify/" base ".lean")))
+                       (full (if (equal name "opt_rules") (cat text (laws/obligations defs)) text))
+                       (f (save (scratch ctx (cat base ".lean")) full)))
+                  (list (cat "model:" name) (Ctx-lean ctx) "-j1" "-DwarningAsError=true" "-R" (Ctx-dir ctx)
+                        "-o" (scratch ctx (cat base ".olean")) f)))
+        '("macro_proofs" "security_invariants" "compiler_proofs" "opt_rules"))))
+
+  ;; Evaluate one observation against a compiled model and keep only the marked output.
+  (def- observe ((ctx Ctx) (model str) (body str)) -> str (!fs !exec)
+    (let* ((f (save (scratch ctx "Observe.lean") (cat "import alien_" model "\n" body "\n")))
+           (parts (s/split-str (checked ctx (list (Ctx-lean ctx) "-j1" "-DwarningAsError=true" f)) "CORE-DIFF:")))
+      (if (fx= (length parts) 2) (nth 1 parts) (error "Missing or repeated Lean result"))))
+
+  ;; Compile a program natively with the given compiler and print the value of one function. The entry point is
+  ;; xa-cli-main because a macOS build has no other.
+  (def- program ((ctx Ctx) (bin str) (name str) (src str) (fn str)) !fs
+    (list (sh/path-join (Ctx-root ctx) "build/alien") "--no-macro-cache" "--compiler" bin "--run" "xa-cli-main" "--file"
+          (save (scratch ctx (cat name ".aln"))
+            (cat src "\n(def xa-cli-main () (!io !try) (progn (print (format-sexp (" fn "))) 0))\n"))))
+
+  ;; Read the one value that a program printed, after the build report that Linux builds print.
+  (def- printed ((out str))
+    (let* ((e (if (s/starts-with out "Built ") (string-find out "\n" 0) 0))
+           (vals (if (fx< e 0) nil (parse-lisp (sub out e (len out))))))
+      (expect "single result" (length vals) 1)
+      (car vals)))
+
+  ;; The shipped compiler. Only a rebuilt one can carry a fault.
+  (def- shipped ((ctx Ctx)) -> str (sh/path-join (Ctx-root ctx) "build/alien-compiler"))
+
+  ;; ---- Optimizer ----
+
+  ;; Copy the production function that applies one match, with only its own name and its guard call renamed.
+  (def- renamed (x)
+    (cond
+      ((eq x 'xao-check-cenv-reqs-ctx) 'diff-trace-reqs)
+      ((eq x 'xao-apply-one-match-ctx) 'diff-apply-traced)
+      ((pairp x) (cons (renamed (car x)) (renamed (cdr x))))
+      (t x)))
+
+  ;; Find the unique production definition to copy.
+  (def- applier (forms)
+    (cond
+      ((null forms) (error "Missing xao-apply-one-match-ctx"))
+      ((and (pairp (car forms)) (pairp (cdr (car forms))) (eq (nth 1 (car forms)) 'xao-apply-one-match-ctx))
+       (car forms))
+      (t (applier (cdr forms)))))
+
+  ;; Assemble the probe: the production optimizer, the traced copy of its own source, the driver and the cases.
+  (def- opt-source ((src str) (driver str) rows) -> str
+    (cat (change src "\n(def xa-cli-main ()" "\n(def diff-unused-cli ()") "\n"
+         (format-sexp (renamed (applier (parse-lisp src)))) "\n" driver
+         "\n(def probe () !try (diff-batch (car (parse-lisp " (format-sexp (format-sexp rows)) "))))\n"))
+
+  ;; Edit that replaces a guard kind by a constant, as if production had dropped that check.
+  (def- drop-guard ((kind str) (body str))
+    (list (cons (cat "((eq kind '" kind ") " body ")") (cat "((eq kind '" kind ") t)"))))
+
+  ;; Edit that accepts a `fix` requirement for a variable known not to be an integer.
+  ;; A type fence still stops the rewrite.
+  (def- accept-fix ()
+    (let ((call "((xao-expr-satisfies-req-ctx-p (xao-nd-expr nd) kind shadow int-vars tctx)"))
+      (list (cons call (cat "((or (and (eq kind 'fix) (eq (get-or int-vars (xao-nd-expr nd) nil) 'non-int)) "
+                         (sub call 1 (len call)) ")")))))
+
+  ;; Each fault as (name edits cases result): the cases it runs on and the exact observation it must produce.
+  (def- opt-faults (rules)
+    (list
+      ;; Both bignums, both non-integers and a list. A separate type check still blocks the latter.
+      (list "drop-fix" (drop-guard "fix" "(xao-fix-result-p e shadow int-vars)")
+            (laws/cases (laws/groups (list (assoc 'fxadd-zero-r rules))))
+            '(((t (x fix t)) fxadd-zero-r trap (big -1152921504606846977) ok)
+              ((t (x fix t)) fxadd-zero-r (fix -1152921504606846976) (fix -1152921504606846976) ok)
+              ((t (x fix t)) fxadd-zero-r (fix 0) (fix 0) ok)
+              ((t (x fix t)) fxadd-zero-r (fix 1152921504606846975) (fix 1152921504606846975) ok)
+              ((t (x fix t)) fxadd-zero-r trap (big 1152921504606846976) ok)
+              ((t (x fix t)) none trap trap ok) ((t (x fix t)) none trap trap ok) ((t (x fix t)) none trap trap ok)
+              ((t (x fix t)) fxadd-zero-r trap trap ok)))
+      (list "accept-fix" (accept-fix) '((fxadd-zero-r fwd ((x non-int nil)))) '(((t (x fix t)) none trap trap ok)))
+      (list "drop-total-int" (drop-guard "total-int" "(xao-total-int-p e shadow int-vars)")
+            '((sub-self fwd ((x trap 1152921504606846976)))) '(((t (x total-int t)) sub-self trap (fix 0) ok)))
+      (list "drop-total-fix" (drop-guard "total-fix" "(xao-total-fix-p e shadow int-vars)")
+            '((fxmul-zero-r fwd ((x int -1152921504606846977)))) '(((t (x total-fix t)) fxmul-zero-r trap (fix 0) ok)))
+      (list "drop-total" (drop-guard "total" "(xao-total-expr-ctx-p e shadow int-vars tctx)")
+            '((if-same fwd ((c trap 1152921504606846976) (a fix 5)))) '(((t (c total t)) if-same trap (fix 5) ok)))
+      ;; Only the type fence stops a shift of a list, because this law has no guard.
+      (list "open-fence"
+            (list (cons "(or (xao-ivk-non-int-p k) (xao-ivk-list-p k) (eq k 'num))" "(xao-ivk-non-int-p k)"))
+            '((fxmul-2-l fwd ((x list (7))))) '(((t) fxmul-2-l trap trap ok)))))
+
+  ;; Build and run one probe per variant. Every variant starts from the production source.
+  (def- opt-jobs ((ctx Ctx) (driver str) variants) !fs
+    (mapcar (lambda (v) (cons (cat "opt:" (car v))
+                          (program ctx (shipped ctx) (cat "opt-" (car v)) (opt-source (nth 1 v) driver (nth 2 v))
+                            "probe")))
+      variants))
+
+  ;; Second stage: run the ASTs from the checked proof edges. Do not infer runtime values from the selected rule.
+  (def- opt-results ((ctx Ctx) rules variants out) (!io !fs !exec !actors !try)
+    (let ((ran (batch ctx (mapcar (lambda (v)
+                          (let ((got (printed (get out (cat "opt:" (car v))))))
+                            (expect "fresh optimizer registry" (car got) rules)
+                            (expect "optimizer steps" (length (nth 1 got)) (length (nth 2 v)))
+                            (cons (cat "run:" (car v))
+                                  (program ctx (shipped ctx) (cat "run-" (car v)) (laws/program (nth 2 v) (nth 1 got))
+                                    "probe"))))
+                  variants))))
+      (mapcar (lambda (v) (printed (get ran (cat "run:" (car v))))) variants)))
+
+  ;; Clean observations of the given cases, in the same order.
+  (def- pick (wanted rows seen)
+    (cond
+      ((null wanted) nil)
+      ((null rows) (error (cat "Missing clean witness: " (format-sexp (car wanted)))))
+      ((equal (car rows) (car wanted)) (cons (car seen) (pick (cdr wanted) (cdr rows) (cdr seen))))
+      (t (pick wanted (cdr rows) (cdr seen)))))
+
+  ;; A fault counts only if it gives the predicted observation and the clean comparison rejects that observation.
+  (def- opt-killed (rules rows lean fault got) (!io !try)
+    (let* ((id (car fault)) (cases (nth 2 fault)) (want (nth 3 fault)))
+      (expect id got want)
+      (if (eq (at (xa-try (lambda () (laws/check rules cases got (pick cases rows lean)))) 0) 'ok)
+        (error (cat "SURVIVED: " id)) nil)
+      (print (cat "  [DIFF] " id " on " (str (car (car cases))) ": " (format-sexp (car got))))))
+
+  ;; Compare all rules with the clean build. Return the Lean rows, which the faults are judged against.
+  (def- opt-clean ((ctx Ctx) rules clean out) (!io !fs !exec !actors !try)
+    (let* ((groups (laws/groups rules)) (rows (nth 2 clean))
+           (lean (parse-lisp (observe ctx "opt_rules" (laws/model groups))))
+           (n (laws/check rules rows (car (opt-results ctx rules (list clean) out)) lean)))
+      (print (cat "  [DIFF] " (str (length rules)) " laws, " (str (length groups)) " directions: " (str (car n))
+                  " tagged root cases agree with Lean on guards, firing and values"))
+      (print (cat "  [DIFF] " (str (cdr n))
+               " more cases (6 fxmul shift laws on non-integers and lists) are outside the Lean model, which has"
+                  " no type fence; production does not fire, as this harness expects"))
+      lean))
+
+  ;; Judge every fault, then rebuild and compare the clean optimizer again.
+  (def- opt-killers ((ctx Ctx) (driver str) rules clean lean faults out) (!io !fs !exec !actors !try)
+    (let* ((got (opt-results ctx rules faults out)) (again (list clean)))
+      (mapcar (lambda (i) (opt-killed rules (nth 2 clean) lean (nth i faults) (nth i got))) (upto 0 (length faults)))
+      (laws/check rules (nth 2 clean) (car (opt-results ctx rules again (batch ctx (opt-jobs ctx driver again))))
+        lean)))
+
+  ;; ---- Rebuilt compilers ----
+
+  ;; Faults as (compiler edits), grouped so that no compiler carries two faults that the same probe could see.
+  (def- host-faults ()
+    (let* ((push "(xa-lean-push-regmem op (nth 1 ins) (nth 2 ins) (nth 3 ins) acc)")
+           (scan "(let ((v (xa-umac-parse-mg-id-loop s 5 n 0))) (if (> v best) ")
+           (install (cat "(let*((bpf_buf ptr(alloca 512))(n_insns i64(call\\\"rt_build_seccomp_bpf\\\"bpf_buf(\n"
+                         "  arch-id)))(prog ptr(alloca 16)))(store i16 prog 0(trunc i16 n_insns))(store i64 prog 8("
+                         "ptr->i64 bpf_buf))(\n  $x12(sys seccomp 1 0(ptr->i64 prog))(sys-void exit_group 123)))"))
+           (done "(+ rep_len 4))(sys-void exit_group 0)(ret)))))))))")
+           (step "(fx+ step 1)(+ mid 1)(cons(fx+(car tot)1)(cdr cr))")
+           (bad "(fx+ step 1)mid(cons(fx+(car tot)1)(cdr cr))"))
+      (list
+        (list "read" (list (cons "bi 13 21 19 20 0" "bi 13 21 20 20 0")
+              (cons "(245 (xa-enc-movx-rm-raw 183 (nth 1 ins) (nth 2 ins)" "(245 (xa-enc-movx-rm-raw 183 (nth 1 ins) 7")
+              (cons (cat scan "v best))") (cat scan "(- v 1) best))"))))
+        (list "omit" (list (cons push (cat "(if (> (nth 3 ins) 2147483647) acc " push ")"))
+              (cons install "")
+              (cons done (cat (sub done 0 (fx- (len done) 1)) install ")"))
+              (cons (cat step "kstk)") (cat bad "kstk)"))))
+        ;; No other fault of this build touches the runtime, so only the signature can explain what the linker check
+        ;; reports.
+        (list "first" (list
+              (cons "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) (i64)"
+                "(parse-s \"rt_build_seccomp_bpf\" ((buf ptr) (is_a64 i64)) nil")
+              (cons "(if (null items) \"  []\\n\" (xa-lean-fmt-items-loop items t nil))"
+                "(if (null (cdr items)) \"  []\\n\" (xa-lean-fmt-items-loop (cdr items) t nil))")
+              (cons (cat step "lex)") (cat bad "lex)"))
+              (cons "(vec (+ mid 1) (fx+ tot 1) (car cr) f2 rem-wmem)"
+                "(vec mid (fx+ tot 1) (car cr) f2 rem-wmem)"))))))
+
+  ;; Take the last expression of the production dump function, which collects, orders and formats the checks, and
+  ;; give it a stream of our choice instead of relaxed code.
+  (def- dump-tail ((src str)) -> str
+    (let* ((i (string-find src "(def- xa-dump-air-lean-core (" 0)) (j (if (fx< i 0) -1 (string-find src "\n\n" i))))
+      (if (fx< j 0) (error "Missing xa-dump-air-lean-core")
+        (cat "(def xa-diff-live-ir (insts) (let* ((tbl nil) (rel (list nil tbl insts))) "
+             (format-sexp (car (reverse (car (reverse (car (parse-lisp (sub src i j)))))))) "))\n"))))
+
+  ;; Build one compiler from source. Never reuse precomputed runtime templates for the filter.
+  (def- host-job ((ctx Ctx) (id str) (src str)) !fs
+    (list (cat "host:" id) (shipped ctx) "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg"
+          (save (scratch ctx (cat id ".aln"))
+            (cat src "\n" (dump-tail src) (pins/source (Ctx-root ctx) "bench/verify/core_diff_host.aln")))
+          "--out-elf" (scratch ctx id) "--" "--compiler-host"))
+
+  ;; Call one compiler function on literal arguments and read its result.
+  (def- call ((ctx Ctx) (bin str) (fn str) args) (!fs-ro !exec)
+    (car (parse-lisp (checked ctx (list bin "--call" fn "--args" (format-sexp args))))))
+
+  ;; ---- Sandbox ----
+
+  ;; Convert the captured bytes, not the source or the expected tuples, to inputs for Lean's evaluator.
+  ;; Compare every installed instruction with the existing structural gate, except the one exact fault.
+  (def- decode (bytes insns (i i64) bad acc)
+    (if (null insns)
+      (cat "[" (string-join (reverse acc) ",\n") "]")
+      (let* ((p (fx* i 8)) (op (bytes-u16-at bytes p)) (jt (byte bytes (fx+ p 2))) (jf (byte bytes (fx+ p 3)))
+             (k (bytes-u32-at bytes (fx+ p 4))) (args (cat (str k) " " (str jt) " " (str jf)))
+             (term (case op (32 (cat ".ldW " (str k))) (21 (cat ".jeqK " args)) (69 (cat ".jsetK " args))
+                          (6 (cat ".retK " (str k))) (else (error "Unknown installed opcode")))))
+        (expect (cat "installed BPF " (str i)) (vec op jt jf k)
+          (if (and bad (fx= i 13)) (vec 21 20 20 0) (car insns)))
+        (decode bytes (cdr insns) (fx+ i 1) bad (cons term acc)))))
+
+  ;; Run one worker variant and return (reported filter bytes . raw wait status). The parent reports the status itself,
+  ;; because the timeout wrapper would hide the core-dump bit.
+  (def- worker ((ctx Ctx) (bin str) (fd i64) block) (!fs-ro !exec)
+    (let* ((child (scratch ctx "worker"))
+           (_ (checked ctx (list bin "--call" "xa-diff-seccomp" "--args" (format-sexp (list fd block)) "--out-elf"
+                             child)))
+           (r (bounded ctx (list child))) (out (at r 1)) (n (fx- (len out) 4)))
+      (expect "worker launcher exit" (at r 0) 0)
+      (expect "worker stderr" (at r 2) "")
+      (if (fx< n 0) (error "INVALID: no worker status") nil)
+      (let ((st (bytes-u32-at out n)))
+        (expect "worker core dump" (fxand st 128) 0)
+        (cons (sub out 0 n) st))))
+
+  ;; Explain a wait status that means this host does not allow seccomp(2), or nil when it does.
+  (def blocked ((st i64))
+    (case st
+      (0 nil)
+      ((31488 31744) (cat "seccomp is blocked by the kernel or container (exit " (str (fx/ st 256)) ")"))
+      (31 "seccomp is blocked by an outer filter (SIGSYS)")
+      (else (error (cat "INVALID seccomp capability probe status " (str st))))))
+
+  ;; The filter must have been installed and reported in full. Check the status first,
+  ;; so a failed installation is named.
+  (def- kernel ((ctx Ctx) (bin str) (fd i64)) (!fs-ro !exec)
+    (let* ((r (worker ctx bin fd nil)) (st (cdr r))
+           (verdict (case st
+                      (0 "allow")
+                      (31 "kill")
+                      (31488 (error "The kernel accepts a trivial filter but rejected the worker's (exit 123)"))
+                      ((31744 32000) (error (cat "The worker could not set its process flags or limits (exit "
+                                              (str (fx/ st 256)) ")")))
+                      (else (error (cat "INVALID worker status " (str st)))))))
+      (if (and (fx= st 31) (equal (car r) ""))
+        (error "The installed filter killed the worker before it could report the filter") nil)
+      (expect "installed bytes" (len (car r)) 280)
+      (cons (car r) verdict)))
+
+  ;; Read(fd, buf, 0) for fd 0 and 1 runs on the kernel. Also replay a foreign arch in the proved VM.
+  (def- seccomp ((ctx Ctx) (bin str) bpf bad) (!fs !exec)
+    (let* ((a (kernel ctx bin 0)) (b (kernel ctx bin 1)) (actual (decode (car a) bpf 0 bad nil))
+           (model (observe ctx "security_invariants"
+                    (cat "open AlienSecurityInvariants\ndef installed : List BpfInsn := " actual "\n"
+                         "def verdict (v : Nat) : String := if v == SECCOMP_RET_ALLOW then \"allow\" else\n"
+                         "  if v == SECCOMP_RET_KILL_PROCESS then \"kill\" else \"invalid\"\n"
+                         "def row (arch fd : Nat) : String :=\n"
+                         "  let d := SeccompData.mk 0 arch fd 0 0 0 0 0 0\n"
+                         "  String.intercalate \"/\" ([seccompSpec d, evalBpf alienSeccompBpf d, "
+                         "evalBpf installed d].map verdict)\n"
+                         "#eval IO.println (\"CORE-DIFF:\" ++ String.intercalate \",\" "
+                         "[row 3221225534 0, row 3221225534 1, row 3221225655 0])")))
+           (first (if bad "kill" "allow")))
+      (expect "same installed program" (car a) (car b))
+      (expect "seccomp_bpf_eq_spec" model (cat "allow/allow/" first ",kill/kill/kill,kill/kill/kill"))
+      (expect "kernel read verdicts" (list (cdr a) (cdr b)) (list first "kill"))))
+
+  ;; The pinned routines whose text or signature is not the one that a program is linked with, wherever else the source
+  ;; keeps a copy.
+  (def- unlinked ((ctx Ctx) (bin str)) (!fs-ro !exec !try)
+    (let* ((root (Ctx-root ctx))
+           (sec (runtime-section (pins/manifest (pins/source root "bench/verify/core_diff_pins.sexp")))))
+      (call ctx bin "xa-diff-unlinked" (list (pins/routines sec (pins/source root (nth 1 sec)))))))
+  ;; The section of the pin file with the runtime routines.
+  (def- runtime-section (secs) (if (eq (car (car secs)) 'runtime) (car secs) (runtime-section (cdr secs))))
+
+  ;; Skip only when a trivial filter fails too. On a capable host, prove that a real outer block would be recognized.
+  (def- sandbox ((ctx Ctx) bpf block) (!io !fs !exec)
+    (let* ((clean (scratch ctx "clean")) (bad (unlinked ctx clean))
+           (_ (if bad (error (cat "A program is linked with another text of these pinned routines: "
+                               (string-join bad " "))) nil))
+           (why (blocked (cdr (worker ctx clean -1 block)))))
+      (if why (skip-lines "installed filter, kernel reads and the read-branch fault" why (Ctx-strict ctx))
+        (progn
+          (seccomp ctx clean bpf nil)
+          (let ((shut (worker ctx clean 0 t)))
+            (expect "blocked seccomp control" (list (len (car shut)) (cdr shut) (cdr (worker ctx clean -1 t)))
+              '(0 31488 31488)))
+          (print "  [DIFF] seccomp: 35 installed instructions, 3 VM decisions, 2 kernel reads, no core dumps")
+          nil))))
+
+  ;; ---- IR checks ----
+
+  ;; Bytes of encoder chunks in stream order. Bits 56..60 of a chunk hold its byte count.
+  (def- chunk-bytes (chunks acc)
+    (if (null chunks) acc
+      (let ((w (car chunks)))
+        (chunk-bytes (cdr chunks)
+          (append (mapcar (lambda (i) (fxand (fxshr w (fx* i 8)) 255)) (upto 0 (fxshr w 56))) acc)))))
+
+  ;; Decode movzx r64, word [base + disp32], movzx r64, word [base + index + disp32] and
+  ;; mov r32, [base + index + disp32] from machine code alone, and write the operands as a Lean check.
+  (def- decode-ir (bytes) -> str
+    (let* ((rex (car bytes)) (wide (fx= (nth 1 bytes) 15)) (rest (if wide (cdr (cddr bytes)) (cddr bytes)))
+           (modrm (car rest)) (reg (fx+ (fxand (fxshr modrm 3) 7) 8)) (rm (fxand modrm 7)) (sib (fx= rm 4))
+           (tail (if sib (cddr rest) (cdr rest))) (byte-at (lambda (i) (fxshl (nth i tail) (fx* i 8))))
+           (u (fx+ (fx+ (funcall byte-at 0) (funcall byte-at 1)) (fx+ (funcall byte-at 2) (funcall byte-at 3))))
+           (disp (if (fx>= u 2147483648) (fx- u 4294967296) u))
+           (d (if (fx< disp 0) (cat "(" (str disp) ")") (str disp))))
+      (expect "opcode bytes" (if wide (list rex (nth 2 bytes)) (list rex (nth 1 bytes))) (if wide '(76 183) '(68 139)))
+      (expect "addressing mode and length" (list (fxshr modrm 6) (length tail)) '(2 4))
+      (cond
+        ((not sib) (if wide (cat ".regMem 245 " (str reg) " " (str rm) " " d) (error "Unknown instruction form")))
+        (t (let ((b (nth 1 rest)))
+             (cat ".sibOp " (if wide "246 " "247 ") (str reg) " " (str (fxand b 7)) " " (str (fxand (fxshr b 3) 7)) " "
+                  (str (fxshr b 6)) " " d))))))
+
+  ;; Operands of one encoded instruction, decoded from its machine code.
+  (def- decoded ((ctx Ctx) (bin str) ins) (!fs-ro !exec)
+    (decode-ir (chunk-bytes (call ctx bin "xa-enc-inst-raw" (list ins 0 nil nil)) nil)))
+
+  ;; Independent check for one instruction. A legal one is decoded from its machine code. The encoder must refuse an
+  ;; illegal one with its exact range error, so that check can only come from the instruction itself.
+  (def- encoded ((ctx Ctx) (bin str) ins) (!fs-ro !exec)
+    (let* ((op (car ins)) (disp (car (reverse ins))) (legal (and (fx>= disp -2147483648) (fx<= disp 2147483647)))
+           (d (if (fx< disp 0) (cat "(" (str disp) ")") (str disp)))
+           (regs (cat (str op) " " (str (nth 1 ins)) " " (str (nth 2 ins)) " "))
+           (term (if (fx= op 245) (cat ".regMem " regs d) (cat ".sibOp " regs (str (nth 3 ins)) " 0 " d))))
+      (if legal (expect (cat "decoded " (format-sexp ins)) (decoded ctx bin ins) term)
+        (let ((r (bounded ctx (list bin "--call" "xa-enc-inst-raw" "--args" (format-sexp (list ins 0 nil nil))))))
+         (expect "encoder range rejection" (at r 0) 1)
+         (expect "range diagnostic"
+           (s/contains (at r 2) (cat "32-bit immediate/disp/rel out of range: "
+                                  (case op (245 "mem-tail32") (246 "mz-idx32") (247 "idxop-disp32")))) t)))
+      (cons term legal)))
+
+  ;; Twelve boundary instructions alone, then streams with the illegal one absent, first, last and in the middle.
+  ;; The legal instructions of the streams use other registers, so that a wrong register shows.
+  (def- streams ()
+    (let* ((ins (lambda (op d) (if (fx= op 245) (list op 15 7 d) (list op 15 7 1 d))))
+           (edge '(-2147483649 -2147483648 2147483647 2147483648))
+           (bad (funcall ins 245 2147483648)) (a '(245 9 6 2147483647)) (b '(246 10 3 2 -2147483648))
+           (c '(247 11 6 7 2147483647)))
+      (append (mapcar (lambda (i) (list (funcall ins (nth (fx/ i 4) '(245 246 247)) (nth (fxmod i 4) edge))))
+                (upto 0 12))
+        (list (list a b c) (list bad a b c) (list a b c bad) (list a bad b c)))))
+
+  ;; Read the checks back from the file that the production formatter wrote. Any other layout becomes
+  ;; a visible extra item.
+  (def- listed (lines acc)
+    (let ((ln (if lines (s/trim (car lines)) "")))
+      (cond
+        ((and (null acc) (equal ln "[]") (null (cdr lines))) nil)
+        ((and acc (equal ln "]") (null (cdr lines))) (reverse acc))
+        ((s/starts-with ln (if acc ", " "[ ")) (listed (cdr lines) (cons (sub ln 2 (len ln)) acc)))
+        (t (reverse (cons (cat "malformed line: " ln) acc))))))
+
+  ;; Run one stream through the production collector and formatter. A rebuilt compiler runs the composition from
+  ;; xa-dump-air-lean-core itself; the shipped one gets the same three steps. Return the file, its
+  ;; definition and its checks.
+  (def- emitted ((ctx Ctx) (bin str) stream) (!fs-ro !exec)
+    (let* ((file (if (native-p (Ctx-host ctx)) (call ctx bin "xa-diff-live-ir" (list stream))
+                   (call ctx bin "xa-lean-format-live-ir"
+                     (list (reverse (call ctx bin "xa-lean-collect-ir-raw" (list stream 0 0 nil nil)))))))
+           (head "def liveIRChecks : List RawEncCheck :=\n") (i (string-find file head 0))
+           (j (string-find file "\ntheorem live_ir_encoding_valid" 0)))
+      (if (or (fx< i 0) (fx<= j i)) (error "Unknown live IR file") nil)
+      (list file (sub file i j) (listed (s/split-lines (s/trim (sub file (fx+ i (len head)) j))) nil))))
+
+  ;; Predict the checks that survive each fault.
+  (def- surviving (rows fault)
+    (cond
+      ((eq fault 'first) (cdr rows))
+      ((null rows) nil)
+      ((and (eq fault 'omit) (equal (car (car rows)) ".regMem 245 15 7 2147483648")) (surviving (cdr rows) fault))
+      (t (cons (car rows) (surviving (cdr rows) fault)))))
+
+  ;; Whether every instruction of a stream is legal.
+  (def- all-legal (rows) (or (null rows) (and (cdr (car rows)) (all-legal (cdr rows)))))
+
+  ;; Lean's verdict on one emitted file, exactly as the live IR gate runs it.
+  (def- accepts ((ctx Ctx) (file str)) (!fs !exec)
+    (let* ((f (save (scratch ctx "LiveIR.lean") file)) (r (bounded ctx (list (Ctx-lean ctx) "--tstack=262144" "-j1" f)))
+           (out (cat (at r 1) (at r 2))))
+      (cond
+        ((and (fx= (at r 0) 0) (s/contains out "'AlienLiveIR.live_ir_encoding_valid'")
+           (not (s/contains out "sorryAx"))) t)
+        ((and (fx= (at r 0) 1) (s/contains out "verifyRawIRStream liveIRChecks = true") (s/contains out "is false"))
+         nil)
+        (t (error (cat "INVALID live IR check: " out))))))
+
+  ;; Compare the emitted checks with the decoded operands, then evaluate the emitted definitions themselves in Lean.
+  (def- ir ((ctx Ctx) (bin str) fault) (!fs !exec)
+    (let* ((all (streams)) (truth (mapcar (lambda (st) (mapcar (lambda (i) (encoded ctx bin i)) st)) all))
+           (left (mapcar (lambda (rows) (surviving rows fault)) truth))
+           (files (mapcar (lambda (st) (emitted ctx bin st)) all))
+           (names (mapcar (lambda (i) (cat "Stream" (str i))) (upto 0 (length all))))
+           (yes (lambda (rows) (if (all-legal rows) "true" "false")))
+           (body (cat "open AlienCompilerProofs\n"
+                      "example (xs : List RawEncCheck) : verifyRawIRStream xs = true <-> allRawEncBoundsOK xs := by\n"
+                      "  refine Iff.intro (verifyRawIRStream_sound xs) ?_\n"
+                      "  induction xs with\n  | nil => intro _; rfl\n"
+                      "  | cons c cs ih =>\n    intro h\n    exact Bool.and_eq_true_iff.mpr "
+                      "(And.intro ((rawEncBoundsOKB_iff c).mpr h.1) (ih h.2))\n"
+                      (string-join (mapcar (lambda (i) (cat "namespace " (nth i names) "\n" (nth 1 (nth i files))
+                                                            "\nend " (nth i names) "\n")) (upto 0 (length all))) "")
+                      "#eval IO.println (\"CORE-DIFF:\" ++ String.intercalate \",\" (["
+                      (string-join (mapcar (lambda (n) (cat "verifyRawIRStream " n ".liveIRChecks")) names) ",\n")
+                      "].map toString))")))
+      (mapcar (lambda (i) (expect (cat "emitted live IR checks for " (format-sexp (nth i all))) (nth 2 (nth i files))
+                            (mapcar (lambda (r) (car r)) (nth i left)))) (upto 0 (length all)))
+      (expect "verifyRawIRStream verdicts" (observe ctx "compiler_proofs" body) (string-join (mapcar yes left) ","))
+      ;; A clean gate accepts the legal stream and refuses the mixed one. Each fault makes it accept both.
+      (expect "live IR gate on legal and mixed streams"
+        (list (accepts ctx (car (nth 12 files))) (accepts ctx (car (nth 13 files)))) (list t (not (null fault))))
+      (expect "mixed stream is illegal" (all-legal (nth 13 truth)) nil)))
+
+  ;; ---- Macro hygiene ----
+
+  ;; Fixtures as (name source shape Lean-tree values): two generated binders side by side with a caller's name, a chain
+  ;; where the inner expansion receives the outer binder, the same chain under if-some, and a top-level macro.
+  ;; The fast expander refuses if-some, so production falls back to the sandboxed walker for the last two.
+  (def- fixtures ()
+    (let* ((chain (cat "(defmacro inner (x body) `(let ((v# 22)) (list v# ,x ,body)))\n"
+                       "(defmacro outer (body) `(let ((v# 11)) (inner v# ,body)))\n"))
+           (wrap (lambda (macros body) (cat "(module m (export test)\n" macros "(def test () (let ((__mg_7_v 41)) " body
+                                         ")))\n(import m :as m)\n(def main () (m/test))\n")))
+           (tree '(let ((b 11)) (let ((b 22)) (list ref ref ref))))
+           (in-m (lambda (x) `((defun m/test nil (let ((b 41)) ,x)) (defun main nil (m/test))))))
+      (list
+        (list "nested" (funcall wrap "(defmacro wrap (n body) `(let ((v# ,n)) (list v# ,body)))\n"
+                         "(wrap 11 (wrap 22 __mg_7_v))")
+              (funcall in-m '(let ((b 11)) (list ref (let ((b 22)) (list ref ref))))) "nested" 41)
+        (list "chain" (funcall wrap chain "(outer __mg_7_v)") (funcall in-m tree) "chain" 41)
+        (list "walker" (funcall wrap chain "(if-some (q (outer __mg_7_v)) q nil)")
+              (funcall in-m (list 'if-some (list 'q tree) 'q nil)) "chain" 41)
+        (list "top" (cat chain "(defmacro top (name) `(def ,name () (let ((v# 33)) (if-some (q (outer v#)) q nil))))\n"
+                         "(def keep () '__mg_7_v)\n(top main)\n")
+              `((def keep nil '__mg_7_v) (def main nil (let ((b 33)) (if-some (q ,tree) q nil)))) "chain" 33))))
+
+  ;; Serialize the actual source (including macro definitions and caller) for initialGensymId.
+  (def- sexp-lean (x) -> str
+    (cond
+      ((null x) ".nil")
+      ((numberp x) (cat "(.int " (str x) ")"))
+      ((symbolp x) (cat "(.sym " (format-sexp (str x)) ")"))
+      ((pairp x) (cat "(.cons " (sexp-lean (car x)) " " (sexp-lean (cdr x)) ")"))
+      (t (error "Unsupported hygiene fixture"))))
+
+  ;; The model has no Alien frontend, so give its evaluator the corresponding letE/var tree. Evaluating it on 0, 1, 2
+  ;; gives the binder of each reference, and evaluating it on the fixture's numbers gives the executed values.
+  (def- macro-lean ((ctx Ctx) fixtures) (!fs !exec)
+    (s/split-str
+      (observe ctx "macro_proofs"
+        (cat "open AlienMacroProofs\n"
+             "def runExpr (mid : Nat) (e : MacroExpr) :=\n"
+             "  (evalMacroExpr 12 [] (fun _ => none) mid "
+             "{fs := fun _ => none, ioLog := [], clockNs := 0, netEvents := 0, mutGlobals := fun _ => none} e).1\n"
+             "def fresh (id : Nat) := match runExpr id (.gensymE \"v\") with\n"
+             "  | .ok (.sym s) => s\n  | _ => \"error\"\n"
+             "def nested (u a b : String) (x y z : Int) := MacroExpr.letE u (.lit (.int x)) (.letE a (.lit (.int y))\n"
+             "    (.consE (.var a) (.letE b (.lit (.int z)) (.consE (.var b) (.var u)))))\n"
+             "def chain (u a b : String) (x y z : Int) := MacroExpr.letE u (.lit (.int x)) (.letE a (.lit (.int y))\n"
+             "    (.letE b (.lit (.int z)) (.consE (.var b) (.consE (.var a) (.var u)))))\n"
+             "def triple (e : MacroExpr) : String := match runExpr 0 e with\n"
+             "  | .ok (.cons (.int i) (.cons (.int j) (.int k))) =>\n"
+             "    String.intercalate \" \" [toString i, toString j, toString k]\n  | _ => \"error\"\n"
+             "def line (tree : String -> String -> String -> Int -> Int -> Int -> MacroExpr) "
+             "(u a b : String) (x : Int) :=\n"
+             "  String.intercalate \" \" [u, a, b, triple (tree u a b 0 1 2), triple (tree u a b x 11 22)]\n"
+             (string-join
+               (mapcar (lambda (f)
+                         (let* ((name (car f)) (top (equal name "top"))
+                                (id (lambda (k) (cat "(fresh (start_" name "+" (str k) "))"))))
+                           (cat "def input_" name " : List SExp := ["
+                                (string-join (mapcar (lambda (x) (sexp-lean x)) (parse-lisp (nth 1 f))) ",\n") "]\n"
+                                "def start_" name " := initialGensymId input_" name "\n"
+                                "example : ValidExpansionTrace start_" name " [{waveIdx := 0, mgId := start_" name
+                                ", prefixes := [\"v\"]},\n"
+                                "    {waveIdx := 0, mgId := start_" name "+1, prefixes := [\"v\"]}] :=\n"
+                                "  And.intro (Nat.le_refl _) (And.intro (Nat.lt_succ_self _) (Nat.le_refl _))\n"
+                                "def out_" name " := line " (nth 3 f) " " (if top (funcall id 0) "\"__mg_7_v\"") " "
+                                (funcall id (if top 1 0)) " " (funcall id (if top 2 1)) " " (str (nth 4 f)) "\n")))
+                 fixtures) "")
+             "#eval IO.println (\"CORE-DIFF:\" ++ String.intercalate \",\" ["
+             (string-join (mapcar (lambda (f) (cat "out_" (car f))) fixtures) ", ") "])")) ","))
+
+  ;; Number the binders of an expansion in order and resolve each reference to its innermost binder. Return
+  ;; the tree with names removed, then the binder names and the resolved numbers, both reversed.
+  (def- resolve (x scope names refs)
+    (cond
+      ((and (symbolp x) x (s/starts-with (str x) "__mg_"))
+       (let ((hit (assoc x scope))) (if hit (list 'ref names (cons (cdr hit) refs)) (error (cat "Unbound " (str x))))))
+      ((or (not (pairp x)) (eq (car x) 'quote)) (list x names refs))
+      ((and (eq (car x) 'let) (fx= (length x) 3) (fx= (length (nth 1 x)) 1))
+       (let* ((b (car (nth 1 x))) (inner (cons (cons (car b) (length names)) scope))
+              (r (resolve (nth 2 x) inner (cons (car b) names) refs)))
+         (cons (list 'let (list (list 'b (nth 1 b))) (car r)) (cdr r))))
+      (t (let* ((a (resolve (car x) scope names refs)) (d (resolve (cdr x) scope (nth 1 a) (nth 2 a))))
+           (cons (cons (car a) (car d)) (cdr d))))))
+
+  ;; Numbers of a nested result, in order.
+  (def- leaves (x) (cond ((null x) nil) ((pairp x) (append (leaves (car x)) (leaves (cdr x)))) (t (list x))))
+
+  ;; Expand with the compiler under test, check the whole tree, then compile and run the same source with it.
+  (def- macro-live ((ctx Ctx) (bin str) fixture) (!fs !exec)
+    (let* ((name (car fixture)) (src (save (scratch ctx (cat "macro-" name ".aln")) (nth 1 fixture)))
+           (run (program ctx bin (cat "run-" name) (nth 1 fixture) "main"))
+           (raw (checked ctx (list bin "--call" "xa-expand-program" "--aln-file-arg" src)))
+           (r (resolve (car (parse-lisp raw)) nil nil nil)))
+      (expect (cat "expanded " name) (car r) (nth 2 fixture))
+      (string-join (mapcar (lambda (x) (str x))
+                     (append (reverse (nth 1 r)) (append (reverse (nth 2 r)) (leaves (printed (checked ctx run))))))
+                     " ")))
+
+  ;; Observe all fixtures with one compiler.
+  (def- macros-live ((ctx Ctx) (bin str) fixtures) (!fs !exec) (mapcar (lambda (f) (macro-live ctx bin f)) fixtures))
+
+  ;; Compare all fixtures with Lean and with values worked out by hand.
+  (def- hygiene ((ctx Ctx) (clean str)) (!io !fs !exec)
+    (let* ((fx (fixtures)) (lean (macro-lean ctx fx)))
+      (expect "Lean binders" lean '("__mg_7_v __mg_8_v __mg_9_v 1 2 0 11 22 41"
+                                    "__mg_7_v __mg_8_v __mg_9_v 2 1 0 22 11 41"
+                                    "__mg_7_v __mg_8_v __mg_9_v 2 1 0 22 11 41"
+                                    "__mg_8_v __mg_9_v __mg_10_v 2 1 0 22 11 33"))
+      (expect "macro hygiene" (macros-live ctx clean fx) lean)
+      (print "  [DIFF] macro hygiene: 4 programs through the fast expander and the fallback walker")
+      lean))
+
+  ;; Every fault makes a generated name collide, so a reference resolves to another binder and the program returns
+  ;; another number. A fault in one expander must leave the other unchanged, which shows that both paths ran.
+  (def- hygiene-killers ((ctx Ctx) lean) (!io !fs !exec)
+    (let* ((fx (fixtures)) (nested (car lean)) (chain (nth 1 lean)))
+      (expect "reuse-source-id" (macros-live ctx (scratch ctx "read") fx)
+        '("__mg_7_v __mg_7_v __mg_8_v 1 2 1 11 22 11" "__mg_7_v __mg_7_v __mg_8_v 2 1 1 22 11 11"
+          "__mg_7_v __mg_7_v __mg_8_v 2 1 1 22 11 11" "__mg_7_v __mg_8_v __mg_9_v 2 1 0 22 11 33"))
+      (expect "walker-id" (macros-live ctx (scratch ctx "omit") fx)
+        (list nested chain "__mg_7_v __mg_8_v __mg_8_v 2 2 0 22 22 41" "__mg_8_v __mg_9_v __mg_9_v 2 2 0 22 22 33"))
+      (expect "walker-top-id and fast-id" (macros-live ctx (scratch ctx "first") fx)
+        (list "__mg_7_v __mg_8_v __mg_8_v 1 2 0 11 22 41" "__mg_7_v __mg_8_v __mg_8_v 2 2 0 22 22 41" chain
+              "__mg_8_v __mg_8_v __mg_9_v 2 1 1 22 11 11"))
+      (expect "macro hygiene replay" (macros-live ctx (scratch ctx "clean") fx) lean)
+      (print "  [DIFF] reuse-source-id: 41 -> 11; walker-id: 11 -> 22; walker-top-id: 33 -> 11; fast-id: 11 -> 22")))
+
+  ;; ---- Driver ----
+
+  ;; Compare the shipped registry with the reviewed one, which the Lean file records in a comment block.
+  (def- registry ((ctx Ctx)) -> str (!fs-ro !exec)
+    (let* ((defs (checked ctx (list (sh/path-join (Ctx-root ctx) "build/alien-opt") "--list-builtin-law-definitions")))
+           (model (pins/source (Ctx-root ctx) "bench/verify/alien_opt_rules.lean")))
+      (expect "builtin law registry vs Lean"
+        (s/contains model (cat "\nBEGIN BUILTIN LAW DEFINITIONS\n" defs "\nEND BUILTIN LAW DEFINITIONS\n")) t)
+      (pins/reviewed-laws defs)))
+
+  ;; A worker that runs the request before it installs the filter must be refused, and for that reason alone.
+  (def- late-install ((ctx Ctx) (bin str)) (!io !fs-ro !exec)
+    (let ((r (bounded ctx (list bin "--call" "xa-diff-seccomp" "--args" "(0 nil)" "--out-elf" (scratch ctx "late")))))
+      (expect "late-install" (list (at r 0) (s/contains (at r 2)
+                                              (cat "something else before it installs the filter: "
+                                                "(let ((ipc_buf i64 (sys mmap 0 4198400 3 34 -1 0)))")))
+        '(1 t))
+      (print "  [DIFF] late-install: the worker runs a request before it installs the filter")))
+
+  ;; Judge the faults in rebuilt compilers, then compare the clean one again.
+  (def- host-killers ((ctx Ctx) bpf lean blocked) (!io !fs !exec)
+    (let ((clean (scratch ctx "clean")))
+      (if blocked nil
+        (progn
+          (seccomp ctx (scratch ctx "read") bpf t)
+          (seccomp ctx clean bpf nil)
+          (print "  [DIFF] read-branch: the kernel kills a read that the policy allows")))
+      (expect "lost result type" (unlinked ctx (scratch ctx "first")) '("rt_build_seccomp_bpf"))
+      (print "  [DIFF] lost-result-type: the linker sees a filter builder without a result")
+      (late-install ctx (scratch ctx "omit"))
+      (expect "const-base-245" (decoded ctx (scratch ctx "read") '(245 9 6 2147483647)) ".regMem 245 9 7 2147483647")
+      (print "  [DIFF] const-base-245: a load from register 6 is encoded with register 7")
+      (ir ctx (scratch ctx "omit") 'omit)
+      (ir ctx (scratch ctx "first") 'first)
+      (ir ctx clean nil)
+      (print "  [DIFF] omit-245 and drop-first-check: the live IR gate falsely accepts +2147483648")
+      (hygiene-killers ctx lean)))
+
+  ;; Report changed definitions early, because a comparison that fails later is the better explanation.
+  (def changed-pins ((root str)) (!io !fs-ro !try)
+    (let* ((pinned (pins/manifest (pins/source root "bench/verify/core_diff_pins.sexp")))
+           (moved (append (pins/changed root pinned) (pins/gaps root pinned))))
+      (print (if moved (cat "  [FAIL] changed pinned definitions, as file, definition and new digest or problem:\n    "
+                         (string-join moved "\n    "))
+               (cat "  [DIFF] " (str (pins/total pinned))
+                 " pinned definitions unchanged in the models, production and this harness")))
+      moved))
+
+  ;; The clean comparisons passed. Refuse the run if a definition moved or a planted fault no longer applies.
+  (def- settle (moved unplanted)
+    (cond
+      (moved (error (cat "The clean comparisons passed, but review these changed definitions and update"
+                      " bench/verify/core_diff_pins.sexp:\n  " (string-join moved "\n  "))))
+      (unplanted (error (cat "INVALID: the clean comparisons passed, but these planted faults no longer apply:\n  "
+                          (string-join unplanted "\n  "))))
+      (t t)))
+
+  ;; Compare the reviewed models with production and return the skip lines. `models` names a directory that
+  ;; already has the four compiled models, or is nil. All clean comparisons run before any planted fault is judged.
+  (def run ((root str) (lean str) bpf (host str) (timeout i64) (jobs i64) models strict) (!io !fs !exec !actors !try)
+    (sh/with-temp-dir "core-diff" (lambda (dir)
+      (let* ((ctx (make-Ctx root dir lean host timeout jobs (or models dir) (if strict t nil))) (native (native-p host))
+             (mac (s/starts-with host "Darwin")) (why (cat "needs native Linux x86-64, not " host)))
+        (preflight ctx)
+        (expect "filter size" (length bpf) 35)
+        (let* ((moved (changed-pins root)) (defs (registry ctx)) (rules (parse-lisp defs))
+               (src (assembly root nil)) (opt (assembly root t))
+               (driver (pins/source root "bench/verify/core_diff_opt.aln"))
+               (clean (list "clean" opt (laws/cases (laws/groups rules))))
+               (opts (planted opt (opt-faults rules) nil nil))
+               (hosts (if native (planted src (host-faults) nil nil) (cons nil nil)))
+               (builds (if native (cons (list "clean" src) (car hosts)) nil))
+               (out (batch ctx
+                      (append (mapcar (lambda (f) (host-job ctx (car f) (nth 1 f))) builds)
+                        (append (model-jobs ctx defs) (opt-jobs ctx driver (cons clean (car opts)))))))
+               (rows (opt-clean ctx rules clean out)) (bin (if native (scratch ctx "clean") (shipped ctx)))
+               (sand (if native (sandbox ctx bpf nil)
+                       (skip-lines "installed filter, kernel reads and the read-branch fault" why strict))))
+          (if mac nil
+            (progn
+              (ir ctx bin nil)
+              (print "  [DIFF] 245/246/247: 4 disp32 boundaries each, 4 streams (3 mixed) via xa-lean-format-live-ir")))
+          (let ((macros (hygiene ctx bin)))
+            (settle moved (append (cdr opts) (cdr hosts)))
+            (opt-killers ctx driver rules clean rows (car opts) out)
+            (if native (host-killers ctx bpf macros sand) nil))
+          (print (cat "  [DIFF] " (str (fx+ (length (car opts)) (cond ((not native) 0) (sand 9) (t 10))))
+                      " source faults caught, 0 survived; bounded comparison, no theorem credit"))
+          (append sand
+            (append (if mac (skip-lines "live IR checks" "the macOS compiler has no --call entry for them" strict) nil)
+              (if native nil
+                (skip-lines "9 faults that need a rebuilt compiler (worker, signature, IR checks, macro hygiene)" why
+                               strict)))))))))
+
+  ;; Run only the sandbox stage up to its capability check, with seccomp(2) really failing in the worker, and return the
+  ;; skip lines after `real` or `simulated`. Where the host already blocks seccomp(2), that is the condition.
+  ;; Elsewhere an outer filter provides it.
+  (def sandbox-only ((root str) (lean str) (timeout i64) strict) (!io !fs !exec !actors !try)
+    (sh/with-temp-dir "core-diff-blocked" (lambda (dir)
+      (let ((ctx (make-Ctx root dir lean "Linux x86_64" timeout 1 dir (if strict t nil))))
+        (checked ctx (cdr (host-job ctx "clean" (assembly root nil))))
+        (let ((real (blocked (cdr (worker ctx (scratch ctx "clean") -1 nil)))))
+          (cons (if real 'real 'simulated) (sandbox ctx nil (null real)))))))))

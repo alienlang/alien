@@ -1,0 +1,624 @@
+;;; Reviewed pins on the exact definitions the core comparisons depend on, for the Lean models, production and harness.
+;;; Digests cover canonical text: comments and layout are dropped, string contents are kept. Never a whole file.
+(module core_diff_pins
+  (import str :as s)
+  (import sh :as sh)
+  (export digest source modules mismatches routines manifest changed total reviewed-laws gaps)
+
+  ;; True for the whitespace bytes that Lean and Alien treat as layout.
+  (def- ws-p ((c i64)) -> bool (or (fx= c 32) (fx= c 10) (fx= c 13) (fx= c 9)))
+
+  ;; End of a layout run.
+  (def- skip-ws ((src str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (ws-p (byte src i))) (skip-ws src (fx+ i 1) n) i))
+
+  ;; End of a quoted literal whose body starts at i. Unterminated literals fail closed.
+  (def- skip-quoted ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) (error "Unterminated Lean string"))
+      ((fx= (byte src i) 92) (skip-quoted src (fx+ i 2) n))
+      ((fx= (byte src i) 34) (fx+ i 1))
+      (t (skip-quoted src (fx+ i 1) n))))
+
+  ;; End of a nested block comment whose body starts at i.
+  (def- skip-block ((src str) (i i64) (n i64) (depth i64)) -> i64
+    (cond
+      ((fx= depth 0) i)
+      ((fx>= (fx+ i 1) n) (error "Unterminated Lean comment"))
+      ((string-eq-at src i "-/") (skip-block src (fx+ i 2) n (fx- depth 1)))
+      ((string-eq-at src i "/-") (skip-block src (fx+ i 2) n (fx+ depth 1)))
+      (t (skip-block src (fx+ i 1) n depth))))
+
+  ;; End of a character literal at i, or of a lone prime that belongs to an identifier.
+  (def- skip-char ((src str) (i i64) (n i64)) -> i64
+    (cond
+      ((and (fx< (fx+ i 3) n) (fx= (byte src (fx+ i 1)) 92) (fx= (byte src (fx+ i 3)) 39)) (fx+ i 4))
+      ((and (fx< (fx+ i 2) n) (fx= (byte src (fx+ i 2)) 39)) (fx+ i 3))
+      (t (fx+ i 1))))
+
+  ;; End of a line comment, before its newline.
+  (def- line-end ((src str) (i i64) (n i64)) -> i64
+    (let ((e (string-find src "\n" i))) (if (fx< e 0) n e)))
+
+  ;; First word at i, ending at layout or an opening bracket.
+  (def- word ((src str) (i i64) (j i64) (n i64)) -> str
+    (if (or (fx>= j n) (ws-p (byte src j)) (fx= (byte src j) 91) (fx= (byte src j) 40)) (sub src i j)
+      (word src i (fx+ j 1) n)))
+
+  ;; Words that start a new command in column 0. Clause keywords such as termination_by continue the current one.
+  (def- command-p ((w str)) -> bool
+    (or (s/starts-with w "#") (s/starts-with w "@")
+        (not (null (member w '("def" "theorem" "lemma" "abbrev" "inductive" "structure" "class" "instance" "private"
+                               "protected" "noncomputable" "partial" "unsafe" "mutual" "end" "namespace" "section"
+                               "open" "set_option" "attribute" "macro" "macro_rules" "syntax" "notation" "infix"
+                               "infixl" "infixr" "prefix" "postfix"
+                               "local" "scoped" "variable" "universe" "example" "deriving" "import"
+                               "opaque" "axiom" "initialize" "elab"))))))
+
+  ;; Append one separator unless the chunk is empty or already ends with one.
+  (def- gap (acc) (if (or (null acc) (equal (car acc) " ")) acc (cons " " acc)))
+
+  ;; Finish one command.
+  (def- close (acc chunks)
+    (if (null acc) chunks (cons (s/trim (string-join (reverse acc) "")) chunks)))
+
+  ;; Split a Lean file into commands with canonical layout. A comment counts as layout.
+  (def- lean-commands ((src str) (i i64) (from i64) (n i64) acc chunks)
+    (if (fx>= i n)
+      (reverse (close (if (fx> i from) (cons (sub src from n) acc) acc) chunks))
+      (let* ((c (byte src i))
+             (after (cond
+                      ((ws-p c) (skip-ws src i n))
+                      ((and (fx= c 45) (string-eq-at src i "--")) (line-end src i n))
+                      ((and (fx= c 47) (string-eq-at src i "/-")) (skip-block src (fx+ i 2) n 1))
+                      (t -1))))
+        (cond
+          ((fx>= after 0)
+           (let ((acc2 (gap (if (fx> i from) (cons (sub src from i) acc) acc))))
+             (if (and (fx< after n) (fx= (byte src (fx- after 1)) 10) (command-p (word src after after n)))
+               (lean-commands src after after n nil (close acc2 chunks))
+               (lean-commands src after after n acc2 chunks))))
+          ((fx= c 34) (lean-commands src (skip-quoted src (fx+ i 1) n) from n acc chunks))
+          ((fx= c 39) (lean-commands src (skip-char src i n) from n acc chunks))
+          (t (lean-commands src (fx+ i 1) from n acc chunks))))))
+
+  ;; Declared name of a command, or nil for one without a name. A mutual block goes by its first definition.
+  (def- lean-name (words)
+    (cond
+      ((or (null words) (null (cdr words))) nil)
+      ((member (car words) '("def" "theorem" "abbrev" "inductive" "structure" "opaque" "axiom")) (nth 1 words))
+      ;; An attribute list may hold blanks.
+      ((s/starts-with (car words) "@") (lean-name (after-attribute words)))
+      ((member (car words) '("private" "protected" "noncomputable" "partial" "mutual")) (lean-name (cdr words)))
+      (t nil)))
+  ;; Words after an attribute list.
+  (def- after-attribute (words)
+    (if (or (null words) (s/ends-with (car words) "]")) (cdr words) (after-attribute (cdr words))))
+
+  ;; True when a model has one namespace that holds every named definition, so that a written name has one meaning.
+  ;; The state is nil before the namespace, its name inside and t after its end.
+  (def- one-namespace-p (commands state) -> bool
+    (if (null commands) (eq state t)
+      (let* ((ws (s/split-ws (car commands))) (name (lean-name ws)))
+        (cond
+          ((equal (car ws) "namespace")
+           (and (null state) (null (member "namespace" (cdr ws))) (one-namespace-p (cdr commands) (nth 1 ws))))
+          ((member "namespace" ws) nil)
+          ((and (equal (car ws) "end") (stringp state) (equal (nth 1 ws) state)) (one-namespace-p (cdr commands) t))
+          ((and name (or (not (stringp state)) (s/starts-with name "_root_.") (s/starts-with name (cat state "."))))
+           nil)
+          (t (one-namespace-p (cdr commands) state))))))
+
+  ;; Index commands by name, keeping every occurrence so that a second definition is an error.
+  (def- lean-index (commands m)
+    (if (null commands) m
+      (let ((name (lean-name (s/split-ws (car commands)))))
+        (lean-index (cdr commands) (if name (put m name (cons (car commands) (get-or m name nil))) m)))))
+
+  ;; Definitions in an Alien file, including those inside a module form.
+  (def- aln-index (forms m)
+    (cond
+      ((null forms) m)
+      ((not (and (pairp (car forms)) (pairp (cdr (car forms))))) (aln-index (cdr forms) m))
+      ((eq (car (car forms)) 'module) (aln-index (cdr forms) (aln-index (cdr (cdr (car forms))) m)))
+      ((member (car (car forms)) '(def def- defun defun-local defmacro))
+       ;; A generic definition is headed by (name type-variable ...).
+       (let* ((head (nth 1 (car forms))) (name (str (if (pairp head) (car head) head))))
+         (aln-index (cdr forms) (put m name (cons (car forms) (get-or m name nil))))))
+      (t (aln-index (cdr forms) m))))
+
+  ;; Every runtime routine in a file. One that is kept as text becomes (parse-s name params rets attrs form), because
+  ;; the linker takes the signature from the outer header and the body from the text.
+  (def- routine-index (x m)
+    (cond
+      ((not (pairp x)) m)
+      ((and (member (car x) '(routine parse-s)) (pairp (cdr x)) (stringp (nth 1 x)))
+       (let* ((name (nth 1 x)) (r (if (eq (car x) 'parse-s) (append (take5 x) (parse-lisp (nth 5 x))) x)))
+         (put m name (cons r (get-or m name nil)))))
+      ;; The runtime also keeps a routine as (name params rets attrs text).
+      ((and (stringp (car x)) (spec-p (cdr x) 4)) (put m (car x) (cons x (get-or m (car x) nil))))
+      (t (routine-index (cdr x) (routine-index (car x) m)))))
+  ;; First five elements.
+  (def- take5 (x) (list (nth 0 x) (nth 1 x) (nth 2 x) (nth 3 x) (nth 4 x)))
+  ;; The routine itself, without an outer header.
+  (def- unfolded (x) (if (eq (car x) 'parse-s) (nth 5 x) x))
+  ;; True for a list of n elements whose last one is a string.
+  (def- spec-p (x (n i64)) -> bool
+    (and (pairp x) (if (fx= n 1) (and (stringp (car x)) (null (cdr x))) (spec-p (cdr x) (fx- n 1)))))
+
+  ;; Name and text of each pinned routine as its file has it, as (name form) pairs.
+  (def routines (section (src str)) !try (routine-pairs (cddr section) (routine-index (forms src) (map))))
+  (def- routine-pairs (entries index) !try
+    (if (null entries) nil
+      (let ((name (base (car (car entries)))))
+        (cons (list name (unfolded (car (get-or index name nil)))) (routine-pairs (cdr entries) index)))))
+
+  ;; True when a form builds the filter. The block that does so also installs it.
+  (def- installs-p (x) -> bool
+    (if (pairp x) (or (installs-p (car x)) (installs-p (cdr x))) (equal x "rt_build_seccomp_bpf")))
+
+  ;; True for a limit or process flag that the comparison does not depend on. Any call that sets the core-dump
+  ;; limit, the dumpable flag or no-new-privileges is kept, so that a second call with another value moves the pin.
+  (def- other-limit-p (x) -> bool
+    (or (and (equal (nth 1 x) "rt_w2s_iso_set_rlimit") (not (equal (nth 2 x) 4)))
+        (and (equal (nth 1 x) "rt_w2s_iso_prctl") (not (member (nth 2 x) '(4 38))))))
+
+  ;; The worker statements up to the block that installs the filter, without other limits. Nothing after it is pinned.
+  (def- install-forms (body)
+    (cond
+      ((not (pairp body)) nil)
+      ((and (pairp (car body)) (eq (car (car body)) 'let*) (installs-p (car body))) (list (car body)))
+      ((and (pairp (car body)) (other-limit-p (car body))) (install-forms (cdr body)))
+      (t (cons (car body) (install-forms (cdr body))))))
+
+  ;; First arm of a `case` that takes opcode op, as the case itself chooses it.
+  (def- arm (arms op)
+    (cond
+      ((null arms) nil)
+      ((or (eq (car (car arms)) 'else) (equal (car (car arms)) op)
+           (and (pairp (car (car arms))) (member op (car (car arms))))) (cons op (cdr (car arms))))
+      (t (arm (cdr arms) op))))
+
+  ;; A dispatcher with its `case` cut down to the arm for one opcode. Other opcodes may join that arm or get their own.
+  (def- narrowed (x op)
+    (cond
+      ((not (pairp x)) x)
+      ((eq (car x) 'case) (list 'case (nth 1 x) (arm (cddr x) op)))
+      (t (cons (narrowed (car x) op) (narrowed (cdr x) op)))))
+
+  ;; Embedded program without the list of builtins that a macro may call, which grows with every new system call.
+  (def- without-builtins (xs)
+    (cond
+      ((null xs) nil)
+      ((equal (nth 1 (car xs)) '__xam_ok_bi) (without-builtins (cdr xs)))
+      (t (cons (car xs) (without-builtins (cdr xs))))))
+
+  ;; The part of a definition that the comparisons run: `install`, `tail` (the result of its body), `walker` (the
+  ;; program in its string) or an opcode.
+  (def- part-of (x (part str)) !try
+    (cond
+      ;; With the outer header, if there is one.
+      ((equal part "install") (cons (if (eq (car x) 'parse-s) (take5 x) nil) (install-forms (cdr (unfolded x)))))
+      ((equal part "tail") (car (reverse (car (reverse x)))))
+      ((equal part "walker") (without-builtins (parse-lisp (car (reverse x)))))
+      ((s/parse-pos-int part) (narrowed x (s/parse-pos-int part)))
+      (t (error (cat "Unknown pinned part: " part)))))
+
+  ;; Canonical text of every occurrence of one pinned name, or of one part of it for a name like definition/part.
+  (def- texts (kind index (name str)) !try
+    (let* ((cut (string-find name "/" 0))
+           (hits (get-or index (if (fx< cut 0) name (sub name 0 cut)) nil)))
+      (cond
+        ((eq kind 'model) hits)
+        ((fx< cut 0) (map-texts hits))
+        ((null hits) nil)
+        (t (cons (format-sexp (part-of (car hits) (sub name (fx+ cut 1) (len name)))) (cdr hits))))))
+
+  ;; Canonical text of parsed definitions.
+  (def- map-texts (xs) (if (null xs) nil (cons (format-sexp (car xs)) (map-texts (cdr xs)))))
+
+  ;; Read every form of an Alien file.
+  (def- forms ((src str)) !try
+    (let ((r (try-parse-lisp src)))
+      (if (eq (at r 0) 'ok) (at r 1) (error (cat "Unreadable pinned source or pin file: " (at r 1))))))
+
+  ;; Lowercase SHA-256 of canonical text.
+  (def digest ((text str)) -> str
+    (let ((hash (sha256 text))) (if (fx= (len hash) 64) hash (s/bytes-to-hex hash))))
+
+  ;; Pinned names of one file whose definition is missing, repeated or changed.
+  (def- file-mismatches (kind (path str) index entries acc) !try
+    (if (null entries) acc
+      (let* ((e (car entries)) (hits (texts kind index (car e)))
+             (got (cond
+                    ((null hits) "missing")
+                    ((cdr hits) "defined more than once")
+                    (t (digest (car hits))))))
+        (file-mismatches kind path index (cdr entries)
+          (if (equal got (nth 1 e)) acc (cons (cat path " " (car e) ": " got) acc))))))
+
+  ;; Compare the pins of one file with its text. The kind selects the reader.
+  (def mismatches (section (src str)) !try
+    (let* ((kind (car section))
+           (index (case kind
+                    (model
+                     (let ((cs (lean-commands src 0 0 (len src) nil nil)))
+                       (if (one-namespace-p cs nil)
+                         (lean-index cs (map))
+                         (error (cat "A pinned model must have one namespace and define nothing outside it: "
+                                  (nth 1 section))))))
+                    (runtime (routine-index (forms src) (map)))
+                    ((production harness) (aln-index (forms src) (map)))
+                    (else (error "Unknown pin section")))))
+      (if (cdr (cdr section)) (reverse (file-mismatches kind (nth 1 section) index (cdr (cdr section)) nil))
+        (error "Empty pin section"))))
+
+  ;; Read a model or source file, naming the one that is missing.
+  (def source ((root str) (path str)) -> str (!fs-ro !try)
+    (let ((f (sh/path-join root path)))
+      (if (sh/file-p f) (read-file f) (error (cat "Missing file: " path)))))
+
+  ;; Reviewed inventory: each mandatory section with the digest of its definition names, in order. A pinned
+  ;; definition can be added or dropped only together with this list.
+  (def- inventory ()
+    '((model "bench/verify/alien_opt_rules.lean"
+       "e9865cc0decc0f796cd07f2ac867fe7e514594847f4f957a474aac4efbd9dcd8")
+      (model "bench/verify/alien_security_invariants.lean"
+       "5c2f424b56fb90ec1186f97893809ef71ab2d4dad3c1f8c86d8aa813add335bc")
+      (model "bench/verify/alien_compiler_proofs.lean"
+       "85895146515214dcb29ae4fbf52269eddb448ad45ed7e64b5af1ad2bd7734dfb")
+      (model "bench/verify/alien_macro_proofs.lean"
+       "a4cf6bac1bbb39ad7381b5eeef9fcca9e90f40a8b60aef6b092bbd270f56021c")
+      (production "tools/opt/xa_opt_core.aln"
+       "b608c944825e8d5fb1f66c1264b25e01b322e24171c8d8f6ce4044ebeb297905")
+      (production "tools/opt/xa_opt_egraph.aln"
+       "eb3e787f777249dca189a3a616abfaa2b5653792e9a6fe3da79a4380282dfc28")
+      (production "tools/opt/xa_opt_guard.aln"
+       "0b6562ee4775b906b461ce96b2e1c56e175bda27814b1ecdb2095ab2e2386e9c")
+      (production "tools/opt/xa_opt_laws_verify.aln"
+       "733836070c95d1ece0201ef814e66759029943976c42091ab72d36a3eebd5f7a")
+      (production "tools/opt/xa_opt_pure.aln"
+       "3e7d9c8f4d671dbfb2fcafb557e4a1315cf88e86e58182031d37c6b69dcc7076")
+      (production "tools/opt/xa_opt_rewrite.aln"
+       "c81525fe60798779d919cc2ea225656b41cc2584b5fc656c51cd7f7647f160c2")
+      (production "src/comp/xa_comp_mac_expand_b.aln"
+       "c6db828479ffda88c35982a32e70af208749678aabc9894243bd37bea716d4c1")
+      (production "src/comp/xa_comp_mac_module.aln"
+       "b71b25247541f18ca73d43419eab1aa2d73a8a5be4622fed61b565676063f7ff")
+      (production "src/comp/xa_comp_rec_ty.aln"
+       "c19ee76f1707685bbb192d36008c827cc3daefc9fe541c063e2ed3c187384e1f")
+      (production "src/comp/xa_comp_modscope.aln"
+       "88abf942fc3c6b67257b31c1c6c1e0a2a2e555f88183d40398d8c420d4e150a3")
+      (production "src/ir/xa_ir_asm.aln"
+       "9128a01999a0575b5b576cf1b200d1faad469a3f432fe79f8ec50a00ec29929e")
+      (production "src/ir/xa_ir_asm_enc.aln"
+       "06ffbda1445680b704bbdbef338fdaee0202ec5c88a20ac0a455087047558eb0")
+      (production "src/xa_comp_mod_b.aln"
+       "bbf2881d3099e7fd07d4f04387c3e067edf6d166b425989c1b3e6dfe4d71b2fc")
+      (production "src/xa_comp_mod_iface.aln"
+       "45bd99153fd0d1a407769f58d2e92302cf59e2323a3d300df57166fcbd229c8c")
+      (production "src/xa_comp_mod_macro.aln"
+       "bee3876a9e4579331aa3cf83e7312820bda776cacacfa6fb0eba583d272e3f76")
+      (production "src/xa_comp_mod_mir.aln"
+       "3da37e1b74935011decd2fd3dd80d3412bc98867e6b840d4a3e316c5ab5de9a3")
+      (runtime "src/xa_air_rt_w2_sb.aln"
+       "7ee9f5678cfe93e13ddfa19b3169cdbff1f8e5debf32b2daa01d7c6a924a7104")
+      (harness "bench/verify/core_diff_laws.aln"
+       "8d97b4455324ef872752fbde388dfe4509a4aa78d1b6d3b777155048a449eed5")
+      (harness "bench/verify/core_diff_opt.aln"
+       "6e0d2efce8dd0c20700dbd2c9508ac7a13322043aeaf90e6bcc01d16fd78f039")
+      (harness "bench/verify/core_diff_host.aln"
+       "308feaebd58fb9c0d046a6444490326ecc5a439e01cd3d3c532c21582ac9e0f6")
+      (harness "bench/verify/opt_law_obligations.aln"
+       "e6b0ae25764bc3fb1d92c6028deed1685ab817a5526b5cd1a3785cc68cff1fc9")
+      (harness "bench/verify/core_diff.aln"
+       "8446f164b8db3da1130d9ec63e47bae10d2aabc0e0fdab5234d9614d7695aca4")))
+
+  ;; The optimizer's law registry as `alien-opt --list-builtin-law-definitions` prints it: names, directions,
+  ;; patterns and guards. A changed guard or a dropped law is an error until this digest is reviewed and updated.
+  (def reviewed-laws ((defs str)) -> str !try
+    (let ((got (digest defs)))
+      (if (equal got "46dc9c71b8da0baac4de6aa0baf6fd50d6d598f24ad6030abda3639149db5940") defs
+        (error (cat "Builtin law registry differs from the reviewed one in core_diff_pins.aln: " got)))))
+
+  ;; Names of a section in order, or an error for a malformed or repeated entry. `seen` holds the names so far.
+  (def- entry-names ((path str) entries names (seen (map str bool))) !try
+    (if (null entries) (reverse names)
+      (let ((e (car entries)))
+        (cond
+          ((not (and (pairp e) (pairp (cdr e)) (null (cddr e)) (stringp (car e)) (stringp (nth 1 e))
+                     (fx= (len (nth 1 e)) 64)))
+           (error (cat "Malformed pin in " path ": " (format-sexp e))))
+          ((has seen (car e)) (error (cat "Repeated pin: " path " " (car e))))
+          (t (entry-names path (cdr entries) (cons (car e) names) (put seen (car e) t)))))))
+
+  ;; Compare the sections with the inventory, one by one and in order.
+  (def- reviewed (sections want) !try
+    (cond
+      ((and (null sections) (null want)) t)
+      ((null want) (error (cat "Pin section outside the reviewed inventory: " (format-sexp (take2 (car sections))))))
+      ((not (and (pairp sections) (equal (take2 (car sections)) (take2 (car want)))))
+       (error (cat "Missing pin section: " (format-sexp (take2 (car want))))))
+      (t
+       (let* ((path (nth 1 (car want))) (names (entry-names path (cddr (car sections)) nil (make-map)))
+              (got (digest (string-join names " "))))
+         (if (equal got (nth 2 (car want))) (reviewed (cdr sections) (cdr want))
+           (error (cat "Pinned names of " path " differ from the reviewed inventory in core_diff_pins.aln: " got)))))))
+
+  ;; Kind and path of a section.
+  (def- take2 (x) (if (and (pairp x) (pairp (cdr x))) (list (car x) (nth 1 x)) x))
+
+  ;; Parse the pin file. An empty, truncated, narrowed or repeated one is an error, never fewer checks.
+  (def manifest ((text str)) !try
+    (let ((fs (forms text)))
+      (if (not (and (pairp fs) (null (cdr fs)))) (error "The pin file must hold exactly one form")
+        (progn (reviewed (car fs) (inventory)) (car fs)))))
+
+  ;; Changed definitions of every section, as printable lines.
+  (def changed ((root str) sections) (!fs-ro !try)
+    (if (null sections) nil
+      (append (mismatches (car sections) (source root (nth 1 (car sections))))
+        (changed root (cdr sections)))))
+
+  ;; Names of the optimizer or, with opt nil, of the compiler that pinned code or this harness uses and that are
+  ;; deliberately not pinned. The documentation groups them.
+  (def- unpinned (opt)
+    (if opt
+      '(xa-cli-main xao-ast-size xao-bind-update-mv-intvars xao-binds-rhs-setq-syms xao-build-adj-flat
+        xao-builtin-laws xao-canon-args-i64v-loop xao-canon-args-pv-loop xao-collect-setq-vars
+        xao-collect-setq-vars-list xao-count-keys xao-eg-empty xao-eg-next xao-eg-pedges xao-ematch-plit
+        xao-ensure-law-index xao-eval-const-fold xao-eval-generic-fold xao-explain-nodes xao-extend-bind-shadow
+        xao-extract-root xao-hcons-map xao-int-list xao-intvars-del-mut-syms xao-lambda-paths-loop xao-last-elem
+        xao-let-ok xao-let-update-envs-ctx xao-letstar-final-envs-ctx xao-list-len-eq xao-list-len-eq-fast
+        xao-op-rules-map xao-opnids-map xao-proper-list-len xao-proper-list-p xao-prune-steps xao-pure-op-p
+        xao-push-bind-vals-sh xao-push-case-clauses-sh xao-push-cond-clauses-sh xao-push-exprs-sh xao-push-letstar-sh
+        xao-push-match-clauses-sh xao-push-ni-case xao-push-ni-cond xao-push-ni-exprs xao-push-ni-match xao-pv-to-vec
+        xao-req-list xao-rev-append xao-sat-loop-ctx xao-scrutinee-pvar-kind-ctx xao-shadow-add-params xao-shadow-set
+        xao-some-key-grew-p xao-sym-any-map xao-sym-int-map xao-sym-list xao-sym-set xao-t18-ni-push-ifmatch
+        xao-t18-ni-push-some xao-t18-push-ifmatch-sh xao-t18-push-some-sh xao-t18-taint-push-ifmatch
+        xao-t18-taint-push-some xao-taint-push-bind-rhses xao-taint-push-letstar xao-taint-push-list
+        xao-taint-push-match-clauses xao-taint-push-vec xao-uf-ensure-par xao-uf-ensure-rank xao-uf-find-map
+        xao-uniq-law-map xao-uniq-opnids-map xao-uniq-sym-int-map xao-valid-case-clauses-p xao-valid-cond-clauses-p
+        xao-valid-lambda-form-with-p xao-valid-let-binds-with-p xao-valid-match-clauses-p
+        xao-valid-typed-binders-with-p xao-var-is-list-p xao-vec-tags-loop xao-verify-one-step-ctx-eff)
+      '(xa-air-err-p xa-air-rt-full-merged-forms-for-lazy xa-air-rt-lower-mod xa-air-rt-parse-routine-hdr
+        xa-air-rt-w1n-expand-lazy-tag-cached xa-append-fast xa-asm xa-avl-get xa-avl-keys-stk xa-avl-put
+        xa-be-x64-compile-mod-opts xa-cat3 xa-cat4 xa-cat5 xa-check-no-internal-ops xa-check-no-internal-ops-opts
+        xa-check-no-internal-syms-only-opts xa-chk-bad-bind-p xa-chk-reg16 xa-cl2 xa-cl4 xa-cl5 xa-cli-main
+        xa-cmod-new xa-def-hdr-name xa-elf-code-off xa-emit-elf-packed xa-enc-avx2-int-raw xa-enc-evex-zmm-raw
+        xa-enc-inst-p3 xa-enc-inst-raw-low xa-enc-inst-raw-mid xa-enc-mem-tail0-raw xa-enc-mem-tail8-raw
+        xa-expand-modules-if xa-expand-modules-if-ext xa-fev-bind-margs xa-fev-bind-margs-map xa-fev-build-env
+        xa-fev-eval xa-ffi-list-len-loop xa-inst-size xa-join-rev xa-list-len xa-mh-copy-form-p
+        xa-mod-chk-nested-modimp xa-mod-chk-privs-pre xa-mod-enforce-privs xa-mod-find-privmeta xa-mod-has-forms-p
+        xa-mod-last-slash xa-mod-scope-bind-map xa-norm-vec-lits xa-nt-desugar-forms xa-nt-head-any-p
+        xa-obj-x64-str-set xa-pk2-u32 xa-rev-prepend xa-sb-has-p xa-std-parse-lisp xa-str-in xa-str-list-to-avl
+        xa-tr-chk-macro-collide xa-tr-chk-macro-set xa-tr-chk-unqual-imports xa-tr-macro-names xa-umac-allow
+        xa-umac-batch-fuel xa-umac-chk-fn-macro-clash xa-umac-chk-no-xam-defs xa-umac-chk-scope-traits
+        xa-umac-chk-trait-names xa-umac-chunk-disps xa-umac-decl-cand-p xa-umac-depth-err-p xa-umac-fmr-run
+        xa-umac-fuel-cap xa-umac-fuel-err-p xa-umac-fw-al-map xa-umac-fw-ctx xa-umac-fw-def-ctx xa-umac-fw-derived-bud
+        xa-umac-fw-exp-ps xa-umac-fw-exp-rest xa-umac-fw-match-cl xa-umac-fw-ok-bi-p xa-umac-fw-priv-map
+        xa-umac-fw-qq-ev xa-umac-fw-rmap xa-umac-fw-sym-in-p xa-umac-fw-tstep xa-umac-fw-wrap-mtop
+        xa-umac-has-defmacro-p xa-umac-is-oom-err-p xa-umac-mentions-fast-spine xa-umac-nt-candidate
+        xa-umac-out-privmap xa-umac-part-ords xa-umac-plan-pass-lazy xa-umac-prune-dead-helpers xa-umac-push-vec
+        xa-umac-push-vec-q xa-umac-put-batch xa-umac-record-priv-helpers xa-umac-res-used xa-umac-run-batch
+        xa-umac-rw-gs-vec xa-umac-scan-mf-loop xa-umac-splice-ords xa-umac-splice-skel xa-umac-tag-forms
+        xa-umac-take-n xa-umac-top-macro-names xa-umac-total-fuel xa-umac-unflat-loop xa-xao-after-sep)))
+
+  ;; Ordered source files of the optimizer or of the compiler. Both lists are literal addprefix assignments in the
+  ;; Makefile. An unrecognized form is an error.
+  (def modules ((root str) opt) -> (list str) (!fs-ro !try)
+    (let* ((mk (source root "Makefile")) (pfx (if opt "tools/opt/xa_opt_" "src/"))
+           (start (cat "\n" (if opt "OPT" "COMPILER") "_MODULES := $(addprefix " pfx ","))
+           (i (string-find mk start 0)) (a (fx+ i (len start)))
+           (b (string-find mk (if opt ") tools/xa_opt.aln\n" ")\n") a)))
+      (if (or (fx< i 0) (fx< b 0) (not (assigned-once-p mk (if opt "OPT_MODULES" "COMPILER_MODULES"))))
+        (error "Unrecognized module list in the Makefile")
+        (append (prefixed pfx (s/split-ws (sub mk a b)) nil) (if opt (list "tools/xa_opt.aln") nil)))))
+  ;; The file that Make compiles together with the compiler's assembly on macOS.
+  (def- driver ((root str)) -> str (!fs-ro !try)
+    (let* ((mk (source root "Makefile")) (start "\nCOMPILER_MAIN := ") (a (fx+ (string-find mk start 0) (len start))))
+      (if (and (assigned-once-p mk "COMPILER_MAIN") (fx>= a (len start))) (sub mk a (string-find mk "\n" a))
+        (error "Unrecognized COMPILER_MAIN in the Makefile"))))
+  ;; True when the Makefile assigns or adds to a variable in one place only.
+  (def- assigned-once-p ((mk str) (name str)) -> bool
+    (and (fx= (assignments (cdr (s/split-str mk name)) 0) 1) (not (defined-p (s/split-str mk "define") name))))
+  ;; True when a text after `define` names the variable.
+  (def- defined-p ((after (list str)) (name str)) -> bool
+    (and (pairp after) (or (equal (car (s/split-ws (car after))) name) (defined-p (cdr after) name))))
+  ;; Number of texts that start with an assignment operator, after any blanks.
+  (def- assignments ((after (list str)) (n i64)) -> i64
+    (if (null after) n
+      (assignments (cdr after)
+        (if (operator-p (s/trim (car (s/split-str (car after) "\n"))) '(":=" "::=" ":::=" "+=" "=" "?=" "!="))
+          (fx+ n 1) n))))
+  ;; True when a text starts with one of the operators.
+  (def- operator-p ((x str) (ops (list str))) -> bool
+    (and (pairp ops) (or (s/starts-with x (car ops)) (operator-p x (cdr ops)))))
+  ;; Add a prefix to every name.
+  (def- prefixed ((pfx str) (xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (prefixed pfx (cdr xs) (cons (cat pfx (car xs)) acc))))
+
+  ;; Files that define each name of one whole program, a file once per definition. The compiler takes the last
+  ;; definition of a name, whichever file it is in.
+  (def- owners ((root str) (files (list str)) (m (map str (list str)))) -> (map str (list str)) (!fs-ro !try)
+    (if (null files) m
+      (owners root (cdr files) (owned (forms (source root (car files))) (car files) nil m))))
+  ;; Add the definitions of one file. Only forms that define exactly the name they show are allowed, plus the two macros
+  ;; that the optimizer uses. Any other top-level form could hide a definition, so it is an error. This includes modules
+  ;; and imports, under which a program could name a definition in another way.
+  (def- owned (fs (path str) harness (m (map str (list str)))) -> (map str (list str)) !try
+    (if (null fs) m
+      (let* ((f (car fs)) (kind (if (pairp f) (car f) nil)))
+        (cond
+          ;; Defines xao-builtin-laws and xao-builtin-law-names. reviewed-laws covers the laws themselves.
+          ((eq kind 'xao-builtin-law-suite)
+           (owned (cdr fs) path harness (own "xao-builtin-law-names" path (own "xao-builtin-laws" path m))))
+          ((member kind '(def def- defmacro type xao-define-cost-relax))
+           ;; A generic definition is headed by (name type-variable ...).
+           (let ((head (nth 1 f)))
+             (owned (cdr fs) path harness (own (str (if (pairp head) (car head) head)) path m))))
+          ;; The harness is one module per file.
+          ((and harness (eq kind 'module)) (owned (cdr fs) path harness (owned (cddr f) path harness m)))
+          ((and harness (member kind '(import export))) (owned (cdr fs) path harness m))
+          ;; The macOS driver has one struct, and so has the harness. All names that a struct generates are counted.
+          ((and (eq kind 'struct) (symbolp (nth 1 f)) (or harness (s/starts-with path "tools/cli/")))
+           (let ((n (str (nth 1 f)))) (owned (cdr fs) path harness (own-struct (cddr f) n path (own n path m)))))
+          (t (error (cat "Top-level form in " path " may hide a definition: " (s/trunc (format-sexp f) 80 "..."))))))))
+  ;; Add the constructor, predicate, readers and updaters of a struct.
+  (def- own-struct (fields (n str) (path str) (m (map str (list str)))) -> (map str (list str))
+    (if (null fields) (own (cat "make-" n) path (own (cat n "-p") path m))
+      (own-struct (cdr fields) n path
+        (own-fields (if (pairp (car fields)) (car fields) (list (car fields))) n path m))))
+  ;; Add the reader and updater of each name in one field entry, which may name several fields. A type does no harm.
+  (def- own-fields (xs (n str) (path str) (m (map str (list str)))) -> (map str (list str))
+    (cond ((null xs) m)
+          ((not (symbolp (car xs))) (own-fields (cdr xs) n path m))
+          (t (let ((x (str (car xs))))
+               (own-fields (cdr xs) n path (own (cat n "-" x) path (own (cat n "-with-" x) path m)))))))
+  ;; Add one definition.
+  (def- own ((name str) (path str) (m (map str (list str)))) -> (map str (list str))
+    (put m name (cons path (get-or m name nil))))
+
+  ;; True when a file belongs to the optimizer and not to the compiler.
+  (def- opt-file-p ((path str)) -> bool (s/starts-with path "tools/opt/"))
+
+  ;; One line for each pinned name that its program does not define exactly once, in the pinned file. Without this the
+  ;; pin would describe text that does not run. A file of this harness is checked on its own.
+  (def- misplaced ((root str) sections (opt (map str (list str))) (comp (map str (list str))) acc) (!fs-ro !try)
+    (if (null sections) acc
+      (let* ((sec (car sections)) (path (nth 1 sec)))
+        (misplaced root (cdr sections) opt comp
+          (case (car sec)
+            (production (misplaced-in (cddr sec) path (if (opt-file-p path) opt comp) acc))
+            (harness (misplaced-in (cddr sec) path (owned (forms (source root path)) path t (make-map)) acc))
+            (runtime
+             (misplaced-in (cddr sec) path (routine-owners root (modules root nil) (cddr sec) (make-map)) acc))
+            (else acc))))))
+  ;; Files that hold a routine with one of the pinned names. The compiler merges the routines of all its files by name,
+  ;; and the last one wins.
+  (def- routine-owners ((root str) (files (list str)) entries (m (map str (list str)))) -> (map str (list str))
+      (!fs-ro !try)
+    (if (null files) m
+      (let ((src (source root (car files))))
+        (routine-owners root (cdr files) entries
+          (if (named-in src entries) (own-routines (routine-index (forms src) (map)) entries (car files) m) m)))))
+  ;; True when a text contains the name of an entry at all, which spares parsing the other files again.
+  (def- named-in ((src str) entries) -> bool
+    (and (pairp entries) (or (s/contains src (base (car (car entries)))) (named-in src (cdr entries)))))
+  ;; Add a file once for each routine that it holds under the name of an entry.
+  (def- own-routines (index entries (path str) (m (map str (list str)))) -> (map str (list str))
+    (if (null entries) m
+      (let ((name (base (car (car entries)))))
+        (own-routines index (cdr entries) path (own-each (get-or index name nil) name path m)))))
+  ;; Add one definition for each element.
+  (def- own-each (hits (name str) (path str) (m (map str (list str)))) -> (map str (list str))
+    (if (null hits) m (own-each (cdr hits) name path (own name path m))))
+
+  ;; Lines for one section.
+  (def- misplaced-in (entries (path str) (defs (map str (list str))) acc)
+    (if (null entries) acc
+      (let* ((name (base (car (car entries)))) (files (get-or defs name nil)))
+        (misplaced-in (cdr entries) path defs
+          (if (equal files (list path)) acc
+            (cons (cat path " " name ": the program must define this exactly once, here, but defines it in "
+                    (if files (string-join files ", ") "no module")) acc))))))
+
+  ;; One line for each listed helper that a program defines more than once.
+  (def- repeated (xs (defs (map str (list str))) acc)
+    (if (null xs) acc
+      (repeated (cdr xs) defs
+        (if (cdr (get-or defs (str (car xs)) nil))
+          (cons (cat "bench/verify/core_diff_pins.aln " (str (car xs))
+                  ": listed as not pinned, but defined more than once") acc)
+          acc))))
+
+  ;; Add the names in a form that the program defines, each with the pinned definition that names it. The harness also
+  ;; names production code inside strings.
+  (def- helpers-in (x in-strings (by str) (defs (map str (list str))) (m (map str str))) -> (map str str)
+    (cond
+      ((pairp x) (helpers-in (cdr x) in-strings by defs (helpers-in (car x) in-strings by defs m)))
+      ((vecp x) (helpers-in-vec x 0 in-strings by defs m))
+      ((and in-strings (stringp x))
+       (words-in (s/split-ws (spaced x '("(" ")" "'" "\"" "`" ","))) by defs m))
+      ((and (symbolp x) x (has defs (str x)) (not (has m (str x)))) (put m (str x) by))
+      (t m)))
+
+  ;; A string with every given separator replaced by a space.
+  (def- spaced ((x str) (seps (list str))) -> str
+    (if (null seps) x (spaced (s/replace-all x (car seps) " ") (cdr seps))))
+  ;; helpers-in over the words of a string.
+  (def- words-in ((ws (list str)) (by str) (defs (map str (list str))) (m (map str str))) -> (map str str)
+    (cond ((null ws) m)
+          ((and (has defs (car ws)) (not (has m (car ws)))) (words-in (cdr ws) by defs (put m (car ws) by)))
+          (t (words-in (cdr ws) by defs m))))
+  ;; helpers-in over the elements of a vector literal.
+  (def- helpers-in-vec (x (i i64) in-strings (by str) (defs (map str (list str))) (m (map str str))) -> (map str str)
+    (if (fx>= i (len x)) m (helpers-in-vec x (fx+ i 1) in-strings by defs (helpers-in (at x i) in-strings by defs m))))
+
+  ;; Definition behind a pinned name such as definition/part.
+  (def- base ((name str)) -> str (let ((i (string-find name "/" 0))) (if (fx< i 0) name (sub name 0 i))))
+
+  ;; Names of the program that the pinned definitions of one file use. The macro walker is a separate program inside a
+  ;; string.
+  (def- entry-helpers (index entries in-strings (defs (map str (list str))) (m (map str str))) !try
+    (if (null entries) m
+      (let ((hits (if (s/ends-with (car (car entries)) "/walker") nil (texts 'production index (car (car entries))))))
+        (entry-helpers index (cdr entries) in-strings defs
+          (if hits (helpers-in (parse-lisp (car hits)) in-strings (car (car entries)) defs m) m)))))
+
+  ;; Names of the pinned definitions of one program.
+  (def- pinned-names (sections opt (m (map str bool))) -> (map str bool)
+    (if (null sections) m
+      (pinned-names (cdr sections) opt
+        (if (in-program-p (car sections) opt) (add-names (cddr (car sections)) m) m))))
+  ;; True for a pin section of the optimizer or, with opt nil, of the compiler.
+  (def- in-program-p (section opt) -> bool
+    (and (eq (car section) 'production) (if opt (opt-file-p (nth 1 section)) (not (opt-file-p (nth 1 section))))))
+  ;; Add the names of one section.
+  (def- add-names (entries (m (map str bool))) -> (map str bool)
+    (if (null entries) m (add-names (cdr entries) (put m (base (car (car entries))) t))))
+  ;; Names of one program that its pinned definitions use, and those that this harness enters it through.
+  (def- all-helpers ((root str) sections opt (defs (map str (list str))) (m (map str str))) (!fs-ro !try)
+    (if (null sections) m
+      (let* ((sec (car sections)) (harness (eq (car sec) 'harness)))
+        (all-helpers root (cdr sections) opt defs
+          (if (or harness (in-program-p sec opt))
+            (entry-helpers (aln-index (forms (source root (nth 1 sec))) (map)) (cddr sec) harness defs m)
+            m)))))
+
+  ;; Listed names as a set.
+  (def- listed (xs (m (map str bool))) -> (map str bool) (if (null xs) m (listed (cdr xs) (put m (str (car xs)) t))))
+
+  ;; One line for each name that is neither pinned nor listed.
+  (def- hidden ((by (map str str)) (pinned (map str bool)) (known (map str bool))) -> (list str)
+    (map-fold (lambda ((acc (list str)) (n str) (from str)) -> (list str)
+                (if (or (has pinned n) (has known n)) acc
+                  (cons (cat "bench/verify/core_diff_pins.aln " n ": named by " from
+                          " but neither pinned nor listed") acc)))
+      nil by))
+
+  ;; One line for each listed helper that is pinned or that no pinned code names any more.
+  (def- stale (xs (by (map str str)) (pinned (map str bool)) acc)
+    (if (null xs) acc
+      (let ((n (str (car xs))))
+        (stale (cdr xs) by pinned
+          (if (and (has by n) (not (has pinned n))) acc
+            (cons (cat "bench/verify/core_diff_pins.aln " n ": listed as not pinned, but pinned or not named") acc))))))
+
+  ;; Gaps in one program, added to acc. A name means nothing outside its own program.
+  (def- program-gaps ((root str) sections opt (defs (map str (list str))) acc) (!fs-ro !try)
+    (let* ((by (all-helpers root sections opt defs (make-map))) (pinned (pinned-names sections opt (make-map)))
+           (known (unpinned opt)))
+      (append (hidden by pinned (listed known (make-map))) (stale known by pinned (repeated known defs acc)))))
+
+  ;; Gaps in the boundary between pinned code and the rest. An empty list means that every gap is disclosed.
+  (def gaps ((root str) sections) (!fs-ro !try)
+    ;; On macOS Make compiles the assembly together with the driver file.
+    (let* ((opt (owners root (modules root t) (make-map)))
+           (comp (owners root (append (modules root nil) (list (driver root))) (make-map))))
+      (s/sort-strings
+        (program-gaps root sections t opt
+          (program-gaps root sections nil comp (misplaced root sections opt comp nil))))))
+
+  ;; Number of pinned definitions.
+  (def total (sections) (if (null sections) 0 (fx+ (length (cdr (cdr (car sections)))) (total (cdr sections))))))

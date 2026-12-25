@@ -1,0 +1,143 @@
+;;; Appended to a disposable compiler assembly, never linked into shipped tools.
+
+;; Keep the production calling convention when compiling the worker fragment in isolation.
+(def- xa-diff-labels (rs acc)
+  (if (null rs)
+    acc
+    (let* ((hdr (xa-air-rt-parse-routine-hdr (car rs))) (nm (car hdr)))
+      (xa-diff-labels (cdr rs) (xa-sb-put nm (list nm nil (xa-list-len (nth 1 hdr))) acc)))))
+
+;; A routine with its body, which the runtime keeps folded until something calls the routine. This unfolds it as the
+;; linker does.
+(def- xa-diff-full (r)
+  (let ((body (car (reverse r))))
+    (if (and (pairp body) (eq (car body) 'xa-lazy-rt)) (car (xa-air-rt-w1n-expand-lazy-tag-cached body nil)) r)))
+
+;; The full routine with an ABI name.
+(def- xa-diff-find (rs nm) (xa-diff-full (xa-diff-linked rs nm)))
+
+;; Select a routine by its ABI name, not its position in the runtime. It may still be folded.
+(def- xa-diff-linked (rs nm)
+  (cond
+    ((null rs) (error (cat "Missing runtime routine: " nm)))
+    ((and (eq (car (car rs)) 'routine) (equal (nth 1 (car rs)) nm)) (car rs))
+    (t (xa-diff-linked (cdr rs) nm))))
+
+;; Names of the (name form) pairs whose form, unfolded as the linker does it, is not what a program is linked with, or
+;; whose signature differs. The linker takes signatures from the folded routines.
+(def xa-diff-unlinked (pairs) (xa-diff-unlinked-in (xa-air-rt-full-merged-forms-for-lazy "x86-64") pairs))
+;; Name, parameters, results and attributes of a routine as the linker reads them.
+(def- xa-diff-header (r)
+  (let ((h (xa-air-rt-parse-routine-hdr r))) (list (nth 0 h) (nth 1 h) (nth 2 h) (nth 3 h))))
+;; xa-diff-unlinked over the merged runtime.
+(def- xa-diff-unlinked-in (rs pairs)
+  (cond
+    ((null pairs) nil)
+    ((let* ((r (xa-diff-linked rs (car (car pairs)))) (full (xa-diff-full r)))
+       (and (equal full (xa-diff-full (list 'routine (list 'xa-lazy-rt 'w2p (nth 1 (car pairs))))))
+            (equal (xa-diff-header r) (xa-diff-header full))))
+     (xa-diff-unlinked-in rs (cdr pairs)))
+    (t (cons (car (car pairs)) (xa-diff-unlinked-in rs (cdr pairs))))))
+
+;; True when a form builds the filter. The block that does so also installs it,
+;; and is found even if installing is broken.
+(def- xa-diff-installs-p (x)
+  (if (pairp x) (or (xa-diff-installs-p (car x)) (xa-diff-installs-p (cdr x))) (equal x "rt_build_seccomp_bpf")))
+
+;; True for a call that only sets a process limit or flag to a constant.
+(def- xa-diff-limit-p (x)
+  (and (pairp x) (eq (car x) 'call-void) (fx= (xa-list-len x) 4)
+       (or (equal (nth 1 x) "rt_w2s_iso_set_rlimit") (equal (nth 1 x) "rt_w2s_iso_prctl"))
+       (numberp (nth 2 x)) (numberp (nth 3 x))))
+
+;; The worker statements that set the core-dump limit, the dumpable flag or no-new-privileges, whatever the value, and
+;; those that install the filter, in worker order.
+;; Only constant limits and flags may come before the installation, so the worker cannot run a request without it.
+(def- xa-diff-keep (body)
+  (cond
+    ((null (pairp body)) (error "The sandbox worker no longer builds a filter"))
+    ((and (pairp (car body)) (eq (car (car body)) 'let*) (xa-diff-installs-p (car body))) (list (car body)))
+    ((null (xa-diff-limit-p (car body)))
+     (error (cat "The sandbox worker does something else before it installs the filter: " (format-sexp (car body)))))
+    ((if (equal (nth 1 (car body)) "rt_w2s_iso_prctl") (member (nth 2 (car body)) '(4 38)) (equal (nth 2 (car body)) 4))
+     (cons (car body) (xa-diff-keep (cdr body))))
+    (t (xa-diff-keep (cdr body)))))
+
+;; Make seccomp(2) fail with ENOSYS for the statements that follow, as an outer container filter would.
+(def- xa-diff-block ()
+  '((call-void "rt_w2s_iso_prctl" 38 1)
+    (let* ((outer ptr (alloca 32)) (oprog ptr (alloca 16)))
+      ;; Load the syscall number, then return ENOSYS for 317 and allow the rest.
+      (store i64 outer 0 32) (store i64 outer 8 1361521410069)
+      (store i64 outer 16 1407538092310534) (store i64 outer 24 9223090561878065158)
+      (store i64 oprog 0 4) (store i64 oprog 8 (ptr->i64 outer))
+      (if (!= (sys seccomp 1 0 (ptr->i64 oprog)) 0) (sys-void exit_group 122)))))
+
+;; Install a filter that allows everything. Failure means the host blocks seccomp, not that our filter is wrong.
+;; An outer filter may kill this process, so it must not leave a core dump either.
+(def- xa-diff-probe ()
+  '((call-void "rt_w2s_iso_set_rlimit" 4 0)
+    (call-void "rt_w2s_iso_prctl" 4 0)
+    (call-void "rt_w2s_iso_prctl" 38 1)
+    (let* ((buf ptr (alloca 8)) (prog ptr (alloca 16)))
+      (store i64 buf 0 9223090561878065158) (store i64 prog 0 1) (store i64 prog 8 (ptr->i64 buf))
+      (if (!= (sys seccomp 1 0 (ptr->i64 prog)) 0) (sys-void exit_group 123)))
+    (sys-void exit_group 0)))
+
+;; Statements of a routine, after its attributes.
+(def- xa-diff-body (x)
+  (cond
+    ((null x) (error "The sandbox worker has no attributes"))
+    ((and (pairp (car x)) (eq (car (car x)) 'attrs)) (cdr x))
+    (t (xa-diff-body (cdr x)))))
+
+;; Run the worker's own statements unchanged. After installation, report the installed bytes via stdout,
+;; then attempt a zero-length read and exit.
+(def- xa-diff-worker (worker fd)
+  (let* ((keep (xa-diff-keep (xa-diff-body (cdr worker)))) (rev (reverse keep)))
+    (cond
+      ;; Never run a child that is meant to be killed without the worker's own protection against core dumps.
+      ((not (and (equal (car keep) '(call-void "rt_w2s_iso_set_rlimit" 4 0))
+                 (pairp (cdr keep)) (equal (nth 1 keep) '(call-void "rt_w2s_iso_prctl" 4 0))))
+       (error "The sandbox worker no longer suppresses core dumps"))
+      (t
+      (append (reverse (cdr rev))
+        (list (append (car rev)
+                (list '(sys-void write 1 (ptr->i64 bpf_buf) (* n_insns 8))
+                      (list 'sys-void 'read fd '(ptr->i64 bpf_buf) 0)
+                      '(sys-void exit_group 0)))))))))
+
+;; Run the child statements in a fork and append the raw 32-bit wait status, including the core-dump bit, to stdout.
+(def- xa-diff-parent ()
+  '(routine "diff_main" nil -> nil (attrs noguard noreturn)
+     (let* ((pid i64 (sys clone 17 0 0 0 0)) (st ptr (alloca 8)))
+       (if (< pid 0) (sys-void exit_group 1))
+       (if (== pid 0) (call-void "diff_worker"))
+       (store i64 st 0 0)
+       (while (== (sys wait4 pid (ptr->i64 st) 0 0) -4) (set! pid pid))
+       (sys-void write 1 (ptr->i64 st) 4)
+       (sys-void exit_group 0))))
+
+;; Flatten the backend instruction sequences without reordering them.
+(def- xa-diff-flatten (irs acc)
+  (if (null irs) acc (xa-diff-flatten (cdr irs) (xa-append-fast acc (car irs)))))
+
+;; Compile fresh AIR, not the precomputed runtime templates. The routines come from the merged runtime that a program is
+;; linked with, where a later group replaces a routine of an earlier one. The executable has no user code.
+;; A negative fd asks for the capability probe. With `block`, both variants run where seccomp is unavailable.
+(def xa-diff-seccomp (fd block)
+  (let* ((rs (xa-air-rt-full-merged-forms-for-lazy "x86-64"))
+         (body (if (fx< fd 0) (xa-diff-probe) (xa-diff-worker (xa-diff-find rs "rt_sandbox_worker_main") fd)))
+         (forms (list (xa-diff-find rs "rt_w2s_emit_bpf_ins") (xa-diff-find rs "rt_build_seccomp_bpf")
+                      (xa-diff-find rs "rt_w2s_iso_set_rlimit") (xa-diff-find rs "rt_w2s_iso_prctl")
+                      (append '(routine "diff_worker" nil -> nil (attrs noguard noreturn))
+                        (append (if block (xa-diff-block) nil) body))
+                      (xa-diff-parent)))
+         (m (xa-air-rt-lower-mod "diff" forms "x86-64"))
+         (res (xa-be-x64-compile-mod-opts m (xa-diff-labels forms (map)) (xa-cmod-new) nil t))
+         (irs (if (xa-air-err-p res) (error (cdr res)) (nth 0 (cdr res))))
+         ;; Runtime routine epilogues write the value count via the GS thread context.
+         (entry (reverse (xa-asm nil (label "_start")
+                          (mov-ri 0 158) (mov-ri 7 4097) (lea-rip 6 "test_tc") (syscall)
+                          (call "diff_main")))))
+    (xa-emit-elf-packed (xa-diff-flatten irs entry) '((0 "test_tc") (49 4096)) 0)))
