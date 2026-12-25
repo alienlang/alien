@@ -58,18 +58,6 @@
     (list "#0d1117" "#30363d" "#f0f6fc" "#8b949e" "#21262d" "#3fb950" "#58a6ff" "#d29922" "#1f3d2b" "#56d364")
     (list "#ffffff" "#d0d7de" "#1f2328" "#59636e" "#eaeef2" "#1a7f37" "#0969da" "#9a6700" "#dafbe1" "#116329")))
 
-;; Check whether Alien is #1 when lower is better, ignoring skipped rivals (<= 0).
-(def- low-win-p ((al f64) (cpp f64) (go f64)) -> bool
-  (and (f64> al 0.0)
-       (or (not (f64> cpp 0.0)) (not (f64> al cpp)))
-       (or (not (f64> go 0.0)) (not (f64> al go)))))
-
-;; Check whether Alien is #1 when higher is better, ignoring skipped rivals (<= 0).
-(def- high-win-p ((al f64) (cpp f64) (go f64)) -> bool
-  (and (f64> al 0.0)
-       (or (not (f64> cpp 0.0)) (not (f64> cpp al)))
-       (or (not (f64> go 0.0)) (not (f64> go al)))))
-
 ;; Render one 3-bar Alien vs C++ vs Go panel (viewBox width 386, mobile-safe fonts >= 12.2px eff).
 (def- render-panel-3 ((y i64) (title str) (badge str) (al f64) (cpp f64) (go f64)
                       (al-s str) (cpp-s str) (go-s str) (pal (list str))) -> str
@@ -123,18 +111,18 @@
          (w6-al (f64/ (jnum (jmap (jmap w6 "alien") "all") "rps" 0.0) 1000.0))
          (w6-cpp (f64/ (jnum (jmap (jmap w6 "cpp") "all") "rps" 0.0) 1000.0))
          (w6-go (f64/ (jnum (jmap (jmap w6 "go") "all") "rps" 0.0) 1000.0))
-         (b1 (let ((d-s (cat (str w1-bd) " B delta")))
-               (if (low-win-p w1-al w1-cpp w1-go) (cat d-s ", #1") d-s)))
-         (b2 (let ((h-s (if (f64> w2-hb 0.0) (cat (fmt-dec w2-hb 1) " B heap") "0 B heap")))
-               (if (low-win-p w2-al w2-cpp w2-go) (cat h-s ", #1") h-s)))
-         (b3 (let ((r (if (and (f64> w3-al 0.0) (f64> w3-cpp 0.0))
-                        (cat (fmt-dec (f64/ w3-cpp w3-al) 2) "x C++")
-                        "n/a")))
-               (if (low-win-p w3-al w3-cpp w3-go) (cat r ", #1") r)))
-         (b4 (let ((r (if (and (f64> w6-al 0.0) (f64> w6-cpp 0.0))
-                        (cat (fmt-dec (f64/ w6-al w6-cpp) 2) "x C++")
-                        "n/a")))
-               (if (high-win-p w6-al w6-cpp w6-go) (cat r ", #1") r)))
+         ;; Report the measured quantities, not ranks inferred from rounded medians.
+         (b1 (cat (str w1-bd) " B delta"))
+         (b2 (if (f64> w2-hb 0.0) (cat (fmt-dec w2-hb 1) " B heap") "0 B heap"))
+         (b3 (if (and (f64> w3-al 0.0) (f64> w3-cpp 0.0))
+               (cat (fmt-dec (f64/ w3-cpp w3-al) 2) "x C++")
+               "n/a"))
+         (b4 (if (and (f64> w6-al 0.0) (f64> w6-cpp 0.0))
+               (let ((ratio (f64/ w6-al w6-cpp)))
+                 (if (and (f64> ratio (f64/ 1.0 1.05)) (f64< ratio 1.05))
+                   "Near C++ parity"
+                   (cat (fmt-dec ratio 2) "x C++")))
+               "n/a"))
          (p1 (render-panel-3 86 "W1: --no-otel Off" b1
                w1-al w1-cpp w1-go
                (fmt-val w1-al 2 " ns/op") (fmt-val w1-cpp 2 " ns/op") (fmt-val w1-go 2 " ns/op") pal))
@@ -147,7 +135,7 @@
          (p4 (render-panel-3 386 "W6: 100% Traced HTTP" b4
                w6-al w6-cpp w6-go
                (fmt-val w6-al 1 "k req/s") (fmt-val w6-cpp 1 "k req/s") (fmt-val w6-go 1 "k req/s") pal))
-         (fnote "Not shown: W4 vs C++ and W7a vs Go trail."))
+         (fnote "See bench/otel/README.md for ties and losses."))
     (cat
       "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 516\" width=\"390\" height=\"521\" role=\"img\" aria-label=\"Alien OpenTelemetry Benchmarks vs C++ and Go\">\n"
       "  <style>\n"

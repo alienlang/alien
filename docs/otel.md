@@ -72,7 +72,7 @@ Compile and run with tracing erased (`0 B` overhead) or active:
 build/alien --lib-dir lib -O2 --file order.aln --out-elf /tmp/order_off
 /tmp/order_off --call main --args '()'
 
-# Instrumented build with IR verification (with no active provider, spans take the ~1.4 ns disabled fast path;
+# Instrumented build with IR verification (with no active provider, spans take the disabled fast path (~1.7 ns in W2a);
 # activate a provider as in Example 3 to record and export spans)
 build/alien --lib-dir lib -O2 --otel --verify-ir --file order.aln --out-elf /tmp/order_on
 /tmp/order_on --call main --args '()'
@@ -338,35 +338,43 @@ make verify-otel          # 214 public Lean 4 theorems (0 sorry, 100% #print axi
 
 ## Benchmarks & Performance
 
-The 7-workload benchmark suite in [`bench/otel/`](../bench/otel/README.md) compares Alien against matched idiomatic C++20 (`g++ -O3 -march=native -pthread -std=c++20`), Go, and optional Rust baselines on pinned physical cores with cross-language checksums and exact W5 byte-for-byte `cmp -s` + SHA-256 verification.
+The 7-workload benchmark suite in [`bench/otel/`](../bench/otel/README.md) compares Alien against matched idiomatic C++20 (`g++ -O3 -march=native -pthread -std=c++20`), Go, and an optional Rust baseline (W1 only) on pinned CPUs with cross-language checksums and exact W5 byte-for-byte `cmp -s` + SHA-256 verification.
 
 - **Reproduce locally:**
   - `build/alien-run --lib-dir lib bench/otel/run_bench.aln -- --out-json bench/otel/results.json`
-- **Verified highlights (`bench/otel/results.json`, median of 5 runs):**
-  - **W1 (Compile-time disabled, 50M ops):** Alien `#1` at `1.79 ns/op` (`0 B` stripped binary delta, `258.6M` insns), `1.14x` faster than C++ (`2.04 ns/op`) and `1.15x` faster than Go (`2.05 ns/op`).
-  - **W2a (SDK disabled, 10M spans):** Alien `#1` at `0.70 ns/span` vs C++ `1.73 ns/span` (`2.47x` faster) and Go `3.24 ns/span` (`4.63x` faster).
-  - **W2b (AlwaysOff + full W3C propagation, 10M spans):** Alien `#1` at `7.00 ns/span` (`0.00 B/span` heap) vs C++ `7.26 ns/span` and Go `7.45 ns/span`.
-  - **W3a-1T (Lossless 1M spans, 5/5 valid, symmetric polling):** Alien `#1` at `331.06 ns/sp` (`3.02 M/s`), `1.10x` faster than C++ (`364.22 ns/sp`) and `1.88x` faster than Go (`621.40 ns/sp`).
-  - **W3a-8T (8T+1C 3a-sweep, 5/5 lossless):** Alien `#1` at `40.11 ns/sp` (`24.93 M/s`, `p=320`), tying C++ (`40.42 ns/sp`, `p=320`) within noise and `1.75x` faster than Go (`70.36 ns/sp`, `p=560`); common `p=480` matched tier (`60.16` / `60.38` / `60.50 ns/sp`) and unpaced `p=0` drops are also recorded.
-  - **W3b-sat (Saturation drop-on-full, 1M spans):** Alien `#1` at `75.24 ns/sp`, `1.18x` faster than C++ (`88.89 ns/sp`) and `2.19x` faster than Go (`164.44 ns/sp`).
-  - **W5 (OTLP/Protobuf v1.3.2, `115,923 B`, byte-identical SHA-256):** Alien `#1` at `23.11 us/b` (`22.15 M/s`, single-buffer `!u8-vec` + O(1) zero-copy freeze), `1.21x` faster than C++ (`27.92 us/b`) and `2.78x` faster than Go (`64.26 us/b`); freshly copied unshared strings run at `42.17 us/b` (`1.52x` Go).
-  - **W6 (End-to-end HTTP/1.1 + W3C `traceparent` & nonempty `tracestate`, 40k reqs/trial; `p50`/`p99` from median-throughput trial; loopback runs carry multi-percent variance):**
-    - **Off (`--no-otel` for Alien; runtime-off for C++ and Go):** Alien `#1` throughput (`433,330 req/s`, `1.18x` faster than C++ `368,371 req/s`, `2.08x` faster than Go `208,643 req/s`), `#1` `p50` (`29.35 us` vs C++ `29.63 us`), and `#1` `p99` (`66.31 us` vs C++ `72.47 us`).
-    - **1% `TraceIdRatioBased`:** Alien `#1` throughput (`408,993 req/s`, `1.21x` faster than C++ `338,984 req/s`, `1.99x` faster than Go `205,651 req/s`), `#1` `p50` (`34.95 us` vs C++ `36.05 us`), `#1` `p99` (`68.62 us` vs C++ `85.75 us`), `+5.62%` delta vs `--no-otel` (lower than C++ `+7.98%`).
-    - **100% `AlwaysOn`:** Alien `#1` throughput (`387,180 req/s`, `1.07x` faster than C++ `360,359 req/s`, `2.02x` faster than Go `191,896 req/s`); C++ leads `p50` (`31.95 us` vs Alien `36.70 us`) and edges `p99` (`76.31 us` vs Alien `76.76 us`) (latency Active WIP).
-  - **W7a & W7b (Parked actors with `ALIEN_ACR_TC_CACHE=64`, 5/5 valid, `0` drops):** On W7a (100k detached
-    actors), Alien uses `89.11 MiB` (`0.90 KiB/actor`, `3.13x` lower RSS than Go `279.07 MiB`) at
-    `526.76 ns/wake` (Go `301.71 ns/wake`, single-threaded C++20 stackless coroutines `16.40 MiB` /
-    `3.76 ns/wake`). On W7b (10k open recording spans, detached TC+slab), Alien uses `30.25 MiB`
-    (`2.99 KiB/span`, `1.14x` lower RSS than Go `34.56 MiB`) and resumes in `639.89 ns/span` (`1.25x` faster
-    than Go `798.92 ns/span`, vs single-threaded C++20 stackless coroutines `12.22 MiB` / `48.46 ns/span`).
-  - **Proven ceilings & remaining Active WIP:** W4 (`184.48 ns/op`, `1.51x` faster than Go `278.70 ns/op`,
-    vs C++ `150.91 ns/op`) is a PMU-verified security-contract & immutability ceiling (`~52.6 ns/op`
-    mandatory `otel-bundle-format` header re-validation + immutable GC allocation); W7a/W7b vs
-    single-threaded C++20 stackless coroutines reflect full preemptive actor scheduling vs raw coroutine
-    handles; W6 100% `p50`/`p99` latency and W7a wake latency vs Go remain Active WIP. Full measurements and
-    `perf stat` breakdowns live in [`bench/otel/results.json`](../bench/otel/results.json) and
-    [`bench/otel/README.md`](../bench/otel/README.md).
+
+**Latest results ([`results.json`](../bench/otel/results.json), median of 5 runs):**
+
+- **Disabled tracing, W1:** `1.14x` faster than C++ and `1.15x` faster than Go, tied with Rust, with a `0 B` binary-size delta.
+- **SDK disabled, W2a:** `1.20x` faster than C++ and `2.25x` faster than Go. Alien's earlier `0.70 ns/span` did not reproduce; it now measures `1.73` (Active WIP).
+- **Sampled out, W2b:** `1.15x` faster than C++. The `1.03x` lead over Go is too close to call.
+- **Lossless, one producer, W3a-1T:** `1.37x` faster than Go. The `1.02x` lead over C++ is too close to call.
+- **Lossless, eight producers, W3a-8T:** `1.42x` faster than Go. The `1.02x` lead over C++ is too close to call. Each language ran at its own fastest lossless pace.
+- **Matched load, W3a-8T:** Alien and C++ kept up in all five trials. Go dropped spans in four of five, so it has no valid timing.
+- **Unpaced saturation, W3a-8T:** no language was lossless in all five trials, so there is no ranking.
+- **Full ring, W3b:** `1.16x` faster than C++ and `2.00x` faster than Go.
+- **W3C round trip, W4 (Active WIP):** `1.3%` slower than C++ and `1.76x` faster than Go. Alien revalidates headers before sending them.
+- **OTLP batch encode, W5:** `1.66x` faster than C++ and `4.00x` faster than Go, with byte-identical output.
+- **HTTP throughput, tracing off, W6:** `1.34x` C++ and `2.03x` Go.
+- **HTTP throughput, 1% sampling, W6:** `1.11x` C++ and `1.74x` Go. Sampling cost Alien `10.25%` of its throughput (Active WIP).
+- **HTTP throughput, 100% sampling, W6:** `1.66x` Go. The `1.046x` lead over C++ is just below the `1.05x` clear-win threshold.
+- **HTTP p50, W6 (Active WIP):** higher than C++ in all three modes.
+- **HTTP p99, W6:** higher than C++ at 100% sampling (Active WIP), lower with tracing off, and too close to call at 1%.
+- **Parked-actor memory, W7a:** `3.81x` less than Go.
+- **Actor wake time, W7a (Active WIP):** `1.09x` faster than Go in this run, but slower than Go's previous result.
+- **Open-span total memory, W7b:** `1.14x` less than Go.
+- **Open-span added memory, W7b (Active WIP):** `3.02 KiB` per span vs `2.79 KiB` for Go.
+- **Open-span resume time, W7b:** `1.24x` faster than Go.
+- **C++ coroutines, W7:** use less memory and resume faster than Alien actors. They run on one thread without a scheduler, mailboxes or per-actor heaps.
+
+**Before quoting a ratio:**
+
+- **Slower rivals:** many C++ and Go results are 16-66% slower than in the previous capture. For example, C++ took `37.03 us` on W5, up from `27.92`; against that earlier figure, Alien's lead is `1.25x`.
+- **HTTP vs C++:** the previous C++ throughput was higher than Alien's current throughput in all three modes.
+- **No cause established:** the two captures used different CPU sets and Go versions, so they do not show the effect of any Alien change.
+- **CPU budget:** the W6 server and load generator each had 8 logical CPUs, which are 4 physical cores with SMT.
+
+The [benchmark README](../bench/otel/README.md#current-status-benchotelresultsjson-median-of-5-runs) has every measurement, the prior rival figures and the earlier `perf stat` profiles.
 
 ## Further Reading
 

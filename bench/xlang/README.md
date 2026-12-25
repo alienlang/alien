@@ -38,20 +38,22 @@ Compile the driver once with `build/alien-run -O2 --build-only bench/xlang/drive
 
 ## Comparison snapshot
 
-The [eight core workloads](results.json), [six Unicode workloads](results_unicode.json) and [15 frame decodes](results_codecs.json) are separate runs. The core snapshot predates later library changes. Each row compares median process wall times, including startup and input reads. Ratios use unrounded times. The harness rotates arm order and checks complete output hashes before timing. It saves medians, not the sample spread, so close results do not establish a reliable lead.
+The [eight core workloads](results.json), [six Unicode workloads](results_unicode.json) and [15 frame decodes](results_codecs.json) are separate runs. The core and frame decode snapshots predate later compression changes. Each row compares median process wall times, including startup and input reads. Ratios use unrounded times. The harness rotates arm order and checks complete output hashes before timing. It saves medians, not the sample spread, so close results do not establish a reliable lead.
 
 ### Core workloads
 
-The core run recorded seven interleaved rounds on CPU 36 under high host load. The one-minute load average fell from `85.45` to `78.75`. Alien had the lowest median on all eight workloads.
+The [core capture](results.json) used seven rotated rounds on CPU 26 (AMD EPYC Genoa). Both hardware threads were at least 98% idle in the three-second preflight. One-minute load moved from `10.39` to `9.21` during timing. All 46 measured arms matched their output fixtures. Erlang OTP 26 ran six workloads, excluding JSON and CSV. Optional Rust crates and Go `x/text` were unavailable.
 
-- `json`: **66.59 ms** vs C `161.74 ms` (`2.43x`).
-- `regex`: **2.28 ms** vs Go `10.35 ms` (`4.54x`).
-- `sha256`: **2.79 ms** vs Go `4.18 ms` (`1.50x`).
-- `hmac`: **2.70 ms** vs Go `4.23 ms` (`1.56x`).
-- `base64`: **4.19 ms** vs C `5.26 ms` (`1.26x`).
-- `deflate`: **21.52 ms** vs Go `68.45 ms` (`3.18x`).
-- `csv`: **2.51 ms** vs C `2.83 ms` (`1.13x`).
-- `url`: **5.56 ms** vs C `8.09 ms` (`1.46x`).
+Alien had the lowest median on all eight workloads. Each row shows the fastest measured rival, including Node for JSON. These ratios are not isolated kernel timings. Rival versions and load differ from the previous run, so changes in the ratios cannot be attributed to a single optimization.
+
+- `json`: **57.24 ms** vs Node `183.60 ms` (`3.21x`).
+- `regex`: **2.12 ms** vs Go `9.79 ms` (`4.62x`).
+- `sha256`: **2.73 ms** vs Go `4.06 ms` (`1.49x`).
+- `hmac`: **2.77 ms** vs Go `4.25 ms` (`1.53x`).
+- `base64`: **3.62 ms** vs C `6.14 ms` (`1.70x`).
+- `deflate`: **20.05 ms** vs Go `71.42 ms` (`3.56x`).
+- `csv`: **2.29 ms** vs C `2.93 ms` (`1.27x`).
+- `url`: **5.08 ms** vs C `9.67 ms` (`1.90x`).
 
 ### DEFLATE follow-up
 
