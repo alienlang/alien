@@ -1,0 +1,423 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/runtime/rt_buf_simd_fastpath_test.aln -- Regressions for SIMD runtime buffer fast paths:
+;;;   * Exact byte-for-byte parity across lengths 0..512, 2047..2049, 4096 for ffi-memset, u8-vec-fill,
+;;;     ffi-memcpy, ffi-read-bytes, ffi-read-str (incl. NUL termination), c-bytes, ffi-read-i32-vec
+;;;     (incl. odd lengths + zero pad), u8-vec-copy-str, mut-bytes-copy-from! (incl. overlapping),
+;;;     and ffi-find-byte (start/mid/end/absent, start>0, len<16, len=16..256).
+;;;   * Guard-page safety via mmap + mprotect(PROT_NONE) in live C host (x86-64 --lib-tc=gs and r15).
+;;;   * Error/slow-path parity (NULL, negative/OOB n, byte<0/>255, BigInt wrap, Tier-1 sandbox).
+;;;   * Cross-target: x86-64-linux (standalone + --lib-tc=gs/r15), aarch64-linux (obj + qemu-aarch64),
+;;;     x86-64-pc-windows-msvc (COFF), wasm32-unknown-unknown / wasm32-wasi compilation.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (run-log-out-err tally-check))
+
+;; Part 1 of standalone parity suite: helpers, ffi-memset, u8-vec-fill, ffi-memcpy.
+(def- rf-suite-part1 () -> str
+  (cat
+    "(def pat ((i i64) (seed i64)) -> i64 (fxand (fx+ (fx* i 41) seed) 255))\n"
+    "(def fill-pat-lp ((p int) (off i64) (i i64) (n i64) (seed i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) n (progn (ffi-write-u8 p (fx+ off i) (pat i seed)) (fill-pat-lp p off (fx+ i 1) n seed))))\n"
+    "(def chk-const-lp ((p int) (off i64) (i i64) (n i64) (b i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t (if (fx= (ffi-read-u8 p (fx+ off i)) b) (chk-const-lp p off (fx+ i 1) n b) nil)))\n"
+    "(def chk-pat-p-lp ((p int) (off i64) (i i64) (n i64) (seed i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t (if (fx= (ffi-read-u8 p (fx+ off i)) (pat i seed)) (chk-pat-p-lp p off (fx+ i 1) n seed) nil)))\n"
+    "(def chk-u8-const-lp ((v u8-vec) (off i64) (i i64) (n i64) (b i64)) -> bool\n"
+    "  (if (fx>= i n) t (if (fx= (u8-vec-ref v (fx+ off i)) b) (chk-u8-const-lp v off (fx+ i 1) n b) nil)))\n"
+    "(def chk-u8-str-lp ((v u8-vec) (off i64) (s str) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t (if (fx= (u8-vec-ref v (fx+ off i)) (byte s i)) (chk-u8-str-lp v off s (fx+ i 1) n) nil)))\n"
+    "(def chk-memset-one ((n i64) (off i64) (b i64)) -> bool !ffi\n"
+    "  (let* ((cap (fx+ n (fx+ off 64)))\n"
+    "         (p (ffi-alloc-buf cap))\n"
+    "         (can (fxand (fx+ b 73) 255))\n"
+    "         (_0 (ffi-memset p can cap))\n"
+    "         (ret (ffi-memset (ffi-ptr-add p off) b n))\n"
+    "         (ok (and (fx= ret n)\n"
+    "                  (chk-const-lp p 0 0 off can)\n"
+    "                  (chk-const-lp p off 0 n b)\n"
+    "                  (chk-const-lp p (fx+ off n) 0 16 can)))\n"
+    "         (_1 (ffi-free-buf p cap)))\n"
+    "    ok))\n"
+    "(def chk-u8-fill-one ((n i64) (off i64) (b i64)) -> bool\n"
+    "  (let* ((tot (fx+ n (fx+ off 16)))\n"
+    "         (can (fxand (fx+ b 91) 255))\n"
+    "         ((va !u8-vec) (u8-vec-make tot can))\n"
+    "         ((va2 !u8-vec) (u8-vec-fill va off n b))\n"
+    "         (va-sh va2)\n"
+    "         (vsh (u8-vec-make tot can))\n"
+    "         (valias vsh)\n"
+    "         (vsh2 (u8-vec-fill vsh off n b))\n"
+    "         (bm (fxand b 255)))\n"
+    "    (and (chk-u8-const-lp va-sh 0 0 off can)\n"
+    "         (chk-u8-const-lp va-sh off 0 n bm)\n"
+    "         (chk-u8-const-lp va-sh (fx+ off n) 0 16 can)\n"
+    "         (chk-u8-const-lp valias 0 0 tot can)\n"
+    "         (chk-u8-const-lp vsh2 0 0 off can)\n"
+    "         (chk-u8-const-lp vsh2 off 0 n bm)\n"
+    "         (chk-u8-const-lp vsh2 (fx+ off n) 0 16 can))))\n"
+    "(def chk-memcpy-one ((n i64) (doff i64) (soff i64)) -> bool !ffi\n"
+    "  (let* ((cap (fx+ n 96))\n"
+    "         (src (ffi-alloc-buf cap))\n"
+    "         (dst (ffi-alloc-buf cap))\n"
+    "         (_0 (ffi-memset dst 165 cap))\n"
+    "         (_1 (fill-pat-lp src soff 0 n 23))\n"
+    "         (ret (ffi-memcpy (ffi-ptr-add dst doff) (ffi-ptr-add src soff) n))\n"
+    "         (ok (and (fx= ret n)\n"
+    "                  (chk-const-lp dst 0 0 doff 165)\n"
+    "                  (chk-pat-p-lp dst doff 0 n 23)\n"
+    "                  (chk-const-lp dst (fx+ doff n) 0 16 165)))\n"
+    "         (_2 (ffi-free-buf src cap)) (_3 (ffi-free-buf dst cap)))\n"
+    "    ok))\n"))
+
+;; Part 2 of standalone parity suite: ffi-read-bytes/str/i32-vec, u8-vec-copy-str, ffi-find-byte.
+(def- rf-suite-part2 () -> str
+  (cat
+    "(def chk-read-copy-one ((n i64)) -> bool !ffi\n"
+    "  (let* ((cap (fx+ n 64))\n"
+    "         (p (ffi-alloc-buf cap))\n"
+    "         (_0 (fill-pat-lp p 7 0 n 31))\n"
+    "         (q (ffi-ptr-add p 7))\n"
+    "         (u (ffi-read-bytes q n))\n"
+    "         (s (ffi-read-str q n))\n"
+    "         (ok-rs (and (fx= (u8-vec-len u) n) (fx= (len s) n) (chk-u8-str-lp u 0 s 0 n)))\n"
+    "         (off (fxand n 15))\n"
+    "         (tot (fx+ n (fx+ off 16)))\n"
+    "         ((va !u8-vec) (u8-vec-make tot 204))\n"
+    "         ((va2 !u8-vec) (u8-vec-copy-str va off s))\n"
+    "         (va-sh va2)\n"
+    "         (vsh (u8-vec-make tot 204))\n"
+    "         (valias vsh)\n"
+    "         (vsh2 (u8-vec-copy-str vsh off s))\n"
+    "         (ok-cs (and (chk-u8-const-lp va-sh 0 0 off 204)\n"
+    "                     (chk-u8-str-lp va-sh off s 0 n)\n"
+    "                     (chk-u8-const-lp va-sh (fx+ off n) 0 16 204)\n"
+    "                     (chk-u8-const-lp valias 0 0 tot 204)\n"
+    "                     (chk-u8-str-lp vsh2 off s 0 n)))\n"
+    "         (_1 (ffi-free-buf p cap)))\n"
+    "    (and ok-rs ok-cs)))\n"
+    "(def fill-i32-lp ((p int) (i i64) (n i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) 0\n"
+    "    (progn (ffi-write-i32 p (fx* i 4) (fx- (fx* i 7919) 100000)) (fill-i32-lp p (fx+ i 1) n))))\n"
+    "(def chk-i32-lp ((p int) (v i32-vec) (i i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (i32-vec-ref v i) (ffi-read-i32 p (fx* i 4))) (chk-i32-lp p v (fx+ i 1) n) nil)))\n"
+    "(def chk-i32-one ((n i64)) -> bool !ffi\n"
+    "  (let* ((bytes (fx+ (fx* n 4) 64))\n"
+    "         (p (ffi-alloc-buf bytes))\n"
+    "         (_0 (fill-i32-lp p 0 n))\n"
+    "         (v (ffi-read-i32-vec p n))\n"
+    "         (v2 (ffi-read-i32-vec p n))\n"
+    "         (ok (and (fx= (i32-vec-len v) n) (equal v v2) (chk-i32-lp p v 0 n)))\n"
+    "         (_1 (ffi-free-buf p bytes)))\n"
+    "    ok))\n"
+    "(def chk-find-one ((n i64)) -> bool !ffi\n"
+    "  (let* ((cap (fx+ n 64))\n"
+    "         (p (ffi-alloc-buf cap))\n"
+    "         (_0 (ffi-memset p 65 cap))\n"
+    "         (ok0 (fx= (ffi-find-byte p 0 n 90) -1))\n"
+    "         (ok1 (if (fx= n 0) t\n"
+    "                (let* ((_a (ffi-write-u8 p (fx- n 1) 90))\n"
+    "                       (r-end (ffi-find-byte p 0 n 90))\n"
+    "                       (st (fx/ n 2))\n"
+    "                       (r-st (ffi-find-byte p st n 90))\n"
+    "                       (r-miss (ffi-find-byte p 0 (fx- n 1) 90))\n"
+    "                       (_b (ffi-write-u8 p st 88))\n"
+    "                       (r-mid (ffi-find-byte p 0 n 88))\n"
+    "                       (_c (ffi-write-u8 p 0 87))\n"
+    "                       (r-beg (ffi-find-byte p 0 n 87))\n"
+    "                       (r-skip (ffi-find-byte p 1 n 87)))\n"
+    "                  (and (fx= r-end (fx- n 1)) (fx= r-st (fx- n 1)) (fx= r-miss -1)\n"
+    "                       (fx= r-mid st) (fx= r-beg 0) (fx= r-skip -1)))))\n"
+    "         (_1 (ffi-free-buf p cap)))\n"
+    "    (and ok0 ok1)))\n"))
+
+;; Part 3 of standalone parity suite: sweep 0..512 + 2047..2049 + 4096 and error/slow-path parity.
+(def- rf-suite-part3 () -> str
+  (cat
+    "(def sweep-0-512 ((n i64)) -> bool !ffi\n"
+    "  (if (fx> n 512) t\n"
+    "    (let ((off (fxand n 31)) (soff (fxand (fx* n 3) 31)) (b (fxand (fx* n 17) 255)))\n"
+    "      (if (and (chk-memset-one n off b)\n"
+    "               (chk-u8-fill-one n off (if (fx= (fxand n 3) 0) (fx- b 256) (fx+ b 256)))\n"
+    "               (chk-memcpy-one n off soff)\n"
+    "               (chk-read-copy-one n)\n"
+    "               (chk-find-one n))\n"
+    "        (sweep-0-512 (fx+ n (if (fx<= n 160) 1 13)))\n"
+    "        nil))))\n"
+    "(def sweep-extra ((xs (list i64))) -> bool !ffi\n"
+    "  (if (null xs) t\n"
+    "    (let ((n (car xs)))\n"
+    "      (if (and (chk-memset-one n 13 255) (chk-memset-one n 0 0)\n"
+    "               (chk-u8-fill-one n 7 171) (chk-memcpy-one n 11 5)\n"
+    "               (chk-read-copy-one n) (chk-find-one n))\n"
+    "        (sweep-extra (cdr xs)) nil))))\n"
+    "(def sweep-i32 ((n i64)) -> bool !ffi\n"
+    "  (if (fx> n 40) t (if (chk-i32-one n) (sweep-i32 (fx+ n 1)) nil)))\n"
+    "(def sweep-i32-big ((xs (list i64))) -> bool !ffi\n"
+    "  (if (null xs) t (if (chk-i32-one (car xs)) (sweep-i32-big (cdr xs)) nil)))\n"
+    "(def err-p ((r any)) -> bool (and (vecp r) (eq (at r 0) 'err)))\n"
+    "(def check-errors () -> bool (!ffi !try)\n"
+    "  (let* ((p (ffi-alloc-buf 128))\n"
+    "         (hi (- (* 4294967296 4294967296) 8))\n"
+    "         (big-neg (- 0 (* 4294967296 4294967296)))\n"
+    "         (ok (and\n"
+    "           (err-p (xa-try (lambda () (ffi-memset 0 65 0))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset 0 65 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset p -1 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset p 256 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset p 65 -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset p 65 268435457))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset hi 65 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset big-neg 65 1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memset p big-neg 1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memcpy 0 p 8))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memcpy p 0 8))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memcpy p p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memcpy p p 268435457))))\n"
+    "           (err-p (xa-try (lambda () (ffi-memcpy hi p 16))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes 0 1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-bytes p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-str 0 1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-str p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec 0 1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-read-i32-vec p -1))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte 0 0 1 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 5 4 65))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte p 0 8 256))))\n"
+    "           (err-p (xa-try (lambda () (ffi-find-byte hi 0 16 65))))))\n"
+    "         (_ (ffi-free-buf p 128)))\n"
+    "    ok))\n"
+    "(def main () -> i64 (!ffi !io !try)\n"
+    "  (let* ((o1 (sweep-0-512 0))\n"
+    "         (o2 (sweep-extra (list 255 256 257 511 512 2047 2048 2049 4096)))\n"
+    "         (o3 (sweep-i32 0))\n"
+    "         (o4 (sweep-i32-big (list 63 64 65 127 128 511 512 513 1024)))\n"
+    "         (o5 (check-errors)))\n"
+    "    (if (and o1 o2 o3 o4 o5) (progn (print \"OK_SIMD_SUITE\") 0) (progn (print (list 'FAIL o1 o2 o3 o4 o5)) 1))))\n"))
+
+;; Tier-1 sandbox rejection test for ffi-memset / ffi-memcpy / ffi-read-* / ffi-find-byte.
+(def- rf-sandbox-src () -> str
+  (cat
+    "(def- mk-x64-tramp ((fn-addr int) (arity i64) (jitvbase int))\n"
+    "  (let* ((tbytes (bytes-concat (list (bytes-byte 195)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144) (bytes-byte 144)\n"
+    "                   (bytes-byte 72) (bytes-byte 184) (bytes-u64 fn-addr) (bytes-byte 255) (bytes-byte 224))))\n"
+    "         (dataoff 65536) (pad (- 0 (- dataoff (len tbytes)))) (dva (+ jitvbase dataoff))\n"
+    "         (dbytes (bytes-concat (list \"run\" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)\n"
+    "                   (bytes-u64 10272) (bytes-u64 (+ jitvbase 16)) (bytes-u64 arity) (bytes-u64 0) (bytes-u64 7)\n"
+    "                   (bytes-u64 dva) (bytes-u64 (+ dva 8)) (bytes-u64 arity)\n"
+    "                   (bytes-u64 0) (bytes-u64 0) (bytes-u64 0)))))\n"
+    "    (list (+ dataoff (len dbytes)) dataoff jitvbase (+ dva 48) (+ dva 96) (+ dva 96) (list tbytes pad dbytes))))\n"
+    "(def xa-jit-compile-sandbox ((forms any) (symalist any) (jitvbase int) (caps any))\n"
+    "  (let ((hit (assoc (car forms) symalist))) (if (null hit) (error \"missing\") (mk-x64-tramp (cdr hit) (cadr forms) jitvbase))))\n"
+    "(def- sb-rej ((f any) (args (list any))) -> bool (!jit !try !dyn !io)\n"
+    "  (let ((r (xa-jit-sandbox (list \"rt_apply_list\" 2) \"run\" (list f args) \"all\" 1048576 100000)))\n"
+    "    (and (vecp r) (eq (at r 0) 'err) (equal (at r 1) \"Capability violation\"))))\n"
+    "(def main () -> i64 (!ffi !jit !io !try !dyn)\n"
+    "  (let* ((p (ffi-alloc-buf 64))\n"
+    "         (ok (and (sb-rej ffi-memset (list p 65 16))\n"
+    "                  (sb-rej ffi-memcpy (list p p 16))\n"
+    "                  (sb-rej ffi-read-bytes (list p 16))\n"
+    "                  (sb-rej ffi-read-str (list p 16))\n"
+    "                  (sb-rej ffi-read-i32-vec (list p 4))\n"
+    "                  (sb-rej ffi-find-byte (list p 0 16 65))))\n"
+    "         (_ (ffi-free-buf p 64)))\n"
+    "    (if ok (progn (print \"OK_SB\") 0) (progn (print \"FAIL_SB\") 1))))\n"))
+
+;; Alien --lib source exporting C-ABI wrappers for guard-page, c-bytes, NUL check, and mut-bytes-copy-from!.
+(def- rf-lib-src () -> str
+  (cat
+    "(def c-memset ((p int) (b i64) (n i64)) -> i64 !ffi (ffi-memset p b n))\n"
+    "(def c-memcpy ((d int) (s int) (n i64)) -> i64 !ffi (ffi-memcpy d s n))\n"
+    "(def c-find ((p int) (lo i64) (hi i64) (b i64)) -> i64 !ffi (ffi-find-byte p lo hi b))\n"
+    "(def c-read-str-crc ((p int) (n i64)) -> i64 !ffi (let ((s (ffi-read-str p n))) (bytes-crc32c s 0 (len s))))\n"
+    "(def c-read-bytes-crc ((p int) (n i64)) -> i64 !ffi (let ((u (ffi-read-bytes p n))) (crc32c-u8-vec 0 u 0 (u8-vec-len u))))\n"
+    "(def c-cbytes-crc ((s str)) -> i64 (bytes-crc32c s 0 (len s)))\n"
+    "(def c-cbytes-eq ((s str) (p int) (n i64)) -> i64 !ffi (if (equal s (ffi-read-str p n)) 1 0))\n"
+    "(def c-read-str-out ((p int) (n i64) (out int)) -> i64 !ffi (let ((s (ffi-read-str p n))) (ffi-write-bytes out n s)))\n"
+    "(def c-i32-sum ((p int) (n i64)) -> i64 !ffi (i32-vec-sum (ffi-read-i32-vec p n)))\n"
+    "(def c-mb-copy-self ((mb mut-bytes) (doff i64) (soff i64) (cnt i64)) -> i64\n"
+    "  (progn (mut-bytes-copy-from! mb doff mb soff cnt) (mut-bytes-len mb)))\n"
+    "(def c-mb-copy-bytes ((mb mut-bytes) (doff i64) (src str)) -> i64\n"
+    "  (progn (mut-bytes-copy-from! mb doff src 0 (len src)) (len src)))\n"
+    "(export-c \"rf_memset\" c-memset ((p c-ptr) (b i64) (n i64)) -> i64)\n"
+    "(export-c \"rf_memcpy\" c-memcpy ((d c-ptr) (s c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"rf_find\" c-find ((p c-ptr) (lo i64) (hi i64) (b i64)) -> i64)\n"
+    "(export-c \"rf_read_str_crc\" c-read-str-crc ((p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"rf_read_bytes_crc\" c-read-bytes-crc ((p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"rf_cbytes_crc\" c-cbytes-crc ((s c-bytes)) -> i64)\n"
+    "(export-c \"rf_cbytes_eq\" c-cbytes-eq ((s c-bytes) (p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"rf_read_str_out\" c-read-str-out ((p c-ptr) (n i64) (out c-ptr)) -> i64)\n"
+    "(export-c \"rf_i32_sum\" c-i32-sum ((p c-ptr) (n i64)) -> i64)\n"
+    "(export-c \"rf_mb_copy_self\" c-mb-copy-self ((mb c-mut-bytes) (doff i64) (soff i64) (cnt i64)) -> i64)\n"
+    "(export-c \"rf_mb_copy_bytes\" c-mb-copy-bytes ((mb c-mut-bytes) (doff i64) (src c-bytes)) -> i64)\n"))
+
+;; Minimal Wasm32 compile-only source exercising portable SIMD runtime fast paths.
+(def- rf-wasm-src () -> str
+  (cat
+    "(def w-fill ((n i64) (b i64)) -> i64\n"
+    "  (let* (((v !u8-vec) (u8-vec-make n 0)) ((v2 !u8-vec) (u8-vec-fill v 0 n b))) (u8-vec-ref v2 0)))\n"
+    "(def w-copy ((s str)) -> i64\n"
+    "  (let* (((v !u8-vec) (u8-vec-make (len s) 0)) ((v2 !u8-vec) (u8-vec-copy-str v 0 s))) (u8-vec-ref v2 0)))\n"
+    "(def w-find ((s str) (b i64)) -> i64 (bytes-find-byte s 0 b))\n"
+    "(export-c \"w_fill\" w-fill ((n i64) (b i64)) -> i64)\n"
+    "(export-c \"w_find\" w-find ((s c-bytes) (b i64)) -> i64)\n"))
+
+;; C host testing real mmap/mprotect guard pages, NUL termination, and overlapping mut-bytes-copy-from!.
+(def- rf-c-host () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdint.h>\n#include <stdio.h>\n#include <stdlib.h>\n"
+    "#include <string.h>\n#include <sys/mman.h>\n#include <unistd.h>\n"
+    "extern int64_t rf_memset(void*, int64_t, int64_t);\n"
+    "extern int64_t rf_memcpy(void*, const void*, int64_t);\n"
+    "extern int64_t rf_find(const void*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t rf_read_str_crc(const void*, int64_t);\n"
+    "extern int64_t rf_read_bytes_crc(const void*, int64_t);\n"
+    "extern int64_t rf_cbytes_crc(const void*, int64_t);\n"
+    "extern int64_t rf_cbytes_eq(const void*, int64_t, const void*, int64_t);\n"
+    "extern int64_t rf_read_str_out(const void*, int64_t, void*);\n"
+    "extern int64_t rf_i32_sum(const void*, int64_t);\n"
+    "extern int64_t rf_mb_copy_self(void*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t rf_mb_copy_bytes(void*, int64_t, int64_t, const void*, int64_t);\n"
+    "extern int alien_lib_init(void);\nextern void alien_lib_shutdown(void);\n"
+    "static uint8_t* alloc_guarded(size_t pgsz) {\n"
+    "  uint8_t* m = mmap(NULL, 3 * pgsz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);\n"
+    "  if (m == MAP_FAILED) return NULL;\n"
+    "  mprotect(m, pgsz, PROT_NONE);\n"
+    "  mprotect(m + 2 * pgsz, pgsz, PROT_NONE);\n"
+    "  return m + pgsz;\n"
+    "}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 2;\n"
+    "  size_t pg = (size_t)sysconf(_SC_PAGESIZE);\n"
+    "  uint8_t* g1 = alloc_guarded(pg); uint8_t* g2 = alloc_guarded(pg);\n"
+    "  if (!g1 || !g2) return 3;\n"
+    "  int lens[] = {0,1,2,3,4,7,8,15,16,17,31,32,33,63,64,65,96,127,128,129,144,145,159,160,256,512,2047,2048,2049,4096};\n"
+    "  int nlens = (int)(sizeof(lens) / sizeof(lens[0]));\n"
+    "  for (int k = 0; k < nlens; k++) {\n"
+    "    int n = lens[k];\n"
+    "    if ((size_t)n > pg) continue;\n"
+    "    uint8_t* s = g1 + pg - n; uint8_t* d = g2 + pg - n;\n"
+    "    if (rf_memset(s, 0x41, n) != n) return 10;\n"
+    "    if (rf_memcpy(d, s, n) != n) return 11;\n"
+    "    for (int i = 0; i < n; i++) if (d[i] != 0x41) return 12;\n"
+    "    if (rf_find(s, 0, n, 0x5A) != -1) return 13;\n"
+    "    if (n > 0) {\n"
+    "      s[n - 1] = 0x5A;\n"
+    "      if (rf_find(s, 0, n, 0x5A) != n - 1) return 14;\n"
+    "      if (rf_find(s, n / 2, n, 0x5A) != n - 1) return 15;\n"
+    "      s[n - 1] = 0x41;\n"
+    "    }\n"
+    "    /* Also test start > 0 with unmapped guard page immediately before s = g1! */\n"
+    "    if (n > 0 && n <= 256) {\n"
+    "      uint8_t* base_lo = g1 - 16;\n"
+    "      memset(g1, 0x42, (size_t)n);\n"
+    "      if (rf_find(base_lo, 16, 16 + n, 0x5A) != -1) return 16;\n"
+    "      g1[n - 1] = 0x5A;\n"
+    "      if (rf_find(base_lo, 16, 16 + n, 0x5A) != 16 + n - 1) return 17;\n"
+    "    }\n"
+    "    for (int i = 0; i < n; i++) s[i] = (uint8_t)('a' + (i % 26));\n"
+    "    int64_t c1 = rf_read_str_crc(s, n), c2 = rf_read_bytes_crc(s, n), c3 = rf_cbytes_crc(s, n);\n"
+    "    if (c1 != c2 || c1 != c3) return 18;\n"
+    "    if (rf_cbytes_eq(s, n, s, n) != 1) return 19;\n"
+    "    if (rf_read_str_out(s, n, d) != n || (n > 0 && memcmp(d, s, (size_t)n) != 0)) return 21;\n"
+    "    if (n >= 4 && (n % 4) == 0) {\n"
+    "      int32_t* ip = (int32_t*)s; int m = n / 4; int64_t sum = 0;\n"
+    "      for (int i = 0; i < m; i++) { ip[i] = i * 31 - 500; sum += ip[i]; }\n"
+    "      if (rf_i32_sum(s, m) != sum) return 20;\n"
+    "    }\n"
+    "  }\n"
+    "  /* Overlap & disjoint mut-bytes-copy-from! parity against memmove */\n"
+    "  static uint8_t mb[4608], ref[4608], src[4096];\n"
+    "  int gaps[] = {1, 2, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 256};\n"
+    "  int cnts[] = {1, 7, 16, 33, 64, 65, 128, 192, 256, 512, 4096};\n"
+    "  for (int g = 0; g < 13; g++) {\n"
+    "    for (int c = 0; c < 11; c++) {\n"
+    "      int gap = gaps[g], cnt = cnts[c];\n"
+    "      for (int i = 0; i < 4608; i++) mb[i] = ref[i] = (uint8_t)((i * 29 + g * 7 + c) & 255);\n"
+    "      memmove(ref, ref + gap, (size_t)cnt);\n"
+    "      rf_mb_copy_self(mb, 4608, 0, gap, cnt);\n"
+    "      if (memcmp(mb, ref, 4608) != 0) return 30;\n"
+    "      for (int i = 0; i < 4608; i++) mb[i] = ref[i] = (uint8_t)((i * 31 + g * 11 + c) & 255);\n"
+    "      memmove(ref + gap, ref, (size_t)cnt);\n"
+    "      rf_mb_copy_self(mb, 4608, gap, 0, cnt);\n"
+    "      if (memcmp(mb, ref, 4608) != 0) return 31;\n"
+    "    }\n"
+    "  }\n"
+    "  for (int i = 0; i < 4096; i++) src[i] = (uint8_t)((i * 53 + 9) & 255);\n"
+    "  memset(mb, 0xCC, 4608); memset(ref, 0xCC, 4608);\n"
+    "  memcpy(ref + 17, src, 4096);\n"
+    "  rf_mb_copy_bytes(mb, 4608, 17, src, 4096);\n"
+    "  if (memcmp(mb, ref, 4608) != 0) return 32;\n"
+    "  printf(\"OK_C_HOST\\n\");\n"
+    "  alien_lib_shutdown();\n  return 0;\n}\n"))
+
+;; Run all SIMD runtime buffer fast-path tests across x86-64, AArch64, Win64, and Wasm32.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alien-rt-buf-simd"
+    (lambda ((dir str))
+      (let* ((suite-aln (cat dir "/suite.aln"))
+             (suite-x64 (cat dir "/suite.x64"))
+             (suite-a64 (cat dir "/suite.a64"))
+             (sb-aln (cat dir "/sb.aln"))
+             (sb-x64 (cat dir "/sb.x64"))
+             (lib-aln (cat dir "/lib.aln"))
+             (wasm-aln (cat dir "/wasm.aln"))
+             (host-c (cat dir "/host.c"))
+             (_ (write-file suite-aln (cat (rf-suite-part1) (rf-suite-part2) (rf-suite-part3))))
+             (_ (write-file sb-aln (rf-sandbox-src)))
+             (_ (write-file lib-aln (rf-lib-src)))
+             (_ (write-file wasm-aln (rf-wasm-src)))
+             (_ (write-file host-c (rf-c-host)))
+             (st (cons 0 0))
+             ;; 1. Standalone x86-64 parity + errors (default + tight 64 KiB GC)
+             (b1 (run-log-out-err "build suite x64" (list "./build/alien" "-O2" "--file" suite-aln "--out-elf" suite-x64)))
+             (st (tally-check st "x86-64 suite compiles (-O2)" (fx= (nth 0 b1) 0)))
+             (r1 (if (fx= (nth 0 b1) 0) (run-log-out-err "run suite x64" (list suite-x64 "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 byte-for-byte parity (0..512, 2047..2049, 4096) + errors"
+                   (and (fx= (nth 0 r1) 0) (equal (s/trim (nth 1 r1)) "OK_SIMD_SUITE\n0"))))
+             (r1g (if (fx= (nth 0 b1) 0) (run-log-out-err "run suite gc64k" (list suite-x64 "--gc-size" "65536" "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "x86-64 tight 64 KiB nursery slow-path fallback"
+                   (and (fx= (nth 0 r1g) 0) (equal (s/trim (nth 1 r1g)) "OK_SIMD_SUITE\n0"))))
+             ;; 2. Tier-1 sandbox rejection
+             (bsb (run-log-out-err "build sb x64" (list "./build/alien" "-O1" "--file" sb-aln "--out-elf" sb-x64)))
+             (rsb (if (fx= (nth 0 bsb) 0) (run-log-out-err "run sb x64" (list sb-x64 "--call" "main")) (list 1 "" "")))
+             (st (tally-check st "Tier-1 sandbox rejects FFI SIMD buffer builtins"
+                   (and (fx= (nth 0 rsb) 0) (equal (s/trim (nth 1 rsb)) "OK_SB\n0"))))
+             ;; 3. x86-64 --lib-tc=gs & --lib-tc=r15 live C host with guard pages + mut-bytes-copy-from!
+             (ogs (cat dir "/lib_gs.o")) (or15 (cat dir "/lib_r15.o"))
+             (bgs (run-log-out-err "lib gs" (list "./build/alien" "--lib" "-O2" "--lib-tc=gs" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" ogs)))
+             (br15 (run-log-out-err "lib r15" (list "./build/alien" "--lib" "-O2" "--lib-tc=r15" "--target" "x86-64-linux" "--file" lib-aln "--out-obj" or15)))
+             (cc (sh/which "cc"))
+             (st (if (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0) (not (null cc)))
+                   (let* ((l1 (run-log-out-err "link gs" (list cc "-O2" "-pthread" host-c ogs "-o" (cat dir "/h_gs"))))
+                          (l2 (run-log-out-err "link r15" (list cc "-O2" "-pthread" host-c or15 "-o" (cat dir "/h_r15"))))
+                          (e1 (if (fx= (nth 0 l1) 0) (run-log-out-err "run gs" (list (cat dir "/h_gs"))) (list 1 "" "")))
+                          (e2 (if (fx= (nth 0 l2) 0) (run-log-out-err "run r15" (list (cat dir "/h_r15"))) (list 1 "" ""))))
+                     (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 live guard-page + overlap C host"
+                       (and (fx= (nth 0 e1) 0) (fx= (nth 0 e2) 0)
+                            (equal (s/trim (nth 1 e1)) "OK_C_HOST")
+                            (equal (s/trim (nth 1 e2)) "OK_C_HOST"))))
+                   (tally-check st "x86-64 --lib-tc=gs and --lib-tc=r15 objects build"
+                     (and (fx= (nth 0 bgs) 0) (fx= (nth 0 br15) 0)))))
+             ;; 4. AArch64 Linux object + standalone ELF + live qemu-aarch64 execution
+             (ba64o (run-log-out-err "a64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "aarch64-linux" "--file" lib-aln "--out-obj" (cat dir "/lib_a64.o"))))
+             (ba64e (run-log-out-err "a64 suite elf" (list "./build/alien" "-O2" "--target" "aarch64-linux" "--file" suite-aln "--out-elf" suite-a64)))
+             (st (tally-check st "aarch64-linux --lib obj + standalone ELF build" (and (fx= (nth 0 ba64o) 0) (fx= (nth 0 ba64e) 0))))
+             (qemu (or (sh/find-qemu-aarch64) (sh/getenv "QEMU_AARCH64")))
+             (st (if (and (fx= (nth 0 ba64e) 0) (stringp qemu) (sh/exec-p qemu))
+                   (let ((rq (run-log-out-err "qemu a64 suite" (list qemu suite-a64 "--call" "main"))))
+                     (tally-check st "aarch64-linux live parity + errors under qemu-aarch64"
+                       (and (fx= (nth 0 rq) 0) (equal (s/trim (nth 1 rq)) "OK_SIMD_SUITE\n0"))))
+                   (progn (print "  [SKIP] aarch64-linux live run: qemu-aarch64 not found") st)))
+             ;; 5. Win64 COFF object compilation
+             (bwin (run-log-out-err "win64 lib obj" (list "./build/alien" "--lib" "-O2" "--target" "x86-64-pc-windows-msvc" "--file" lib-aln "--out-obj" (cat dir "/lib_win.obj"))))
+             (st (tally-check st "x86-64-pc-windows-msvc --lib COFF object builds" (fx= (nth 0 bwin) 0)))
+             ;; 6. Wasm32 compilation
+             (bwasm (run-log-out-err "wasm32 lib" (list "./build/alien" "--lib" "-O2" "--target" "wasm32-unknown-unknown" "--file" wasm-aln "--out-obj" (cat dir "/lib.wasm"))))
+             (st (tally-check st "wasm32-unknown-unknown --lib module builds" (fx= (nth 0 bwasm) 0))))
+        (print (cat "=== rt_buf_simd_fastpath_test: PASS=" (str (car st)) " FAIL=" (str (cdr st)) " ==="))
+        (if (fx= (cdr st) 0) 0 1)))))

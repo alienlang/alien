@@ -115,7 +115,7 @@ Low-value, duplicate, and over-verbose pockets found:
 - Monolithic oversized test files: 34 files exceed 3,000 LOC (176,537 LOC combined) and 105 files exceed 2,000 LOC (351,817 LOC combined). Top examples:
   - tests/run_pkg_test.aln (10,103 LOC, 564 defs): a monolithic package test runner repeating nearly identical compilation, heap-mode, and transcript-check stanzas for 180+ packages (the tally-threading runner pattern appears 204 times). Turning this into a table-driven catalog runner would eliminate ~6k to 7k LOC.
   - tests/browser/test_browser_regress.aln (8,535 LOC) and test_browser_security.aln (7,384 LOC).
-  - tests/compiler/selftest/xa_air_opt_selftest_d.aln (7,872 LOC) and tests/multi_target/freestanding_lib_and_air_opt_test.aln (7,822 LOC).
+  - tests/compiler/selftest/xa_air_opt_selftest_d.aln (7,872 LOC) and tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln (7,822 LOC).
   - tests/ml/pure_aln_gpu_sm90a_bridge_test.aln (4,356 LOC), m40_serve_cuda_pure_aln_test.aln (3,688 LOC), and ptx_emit_cabi_test.aln (3,540 LOC).
 - Manually unrolled giant synthetic functions: 102 test functions exceed 200 LOC (46,405 LOC combined).
   The worst cases are literal unrolled local-variable sequences written out line-by-line to force large

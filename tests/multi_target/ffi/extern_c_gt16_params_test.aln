@@ -1,0 +1,1090 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/ffi/extern_c_gt16_params_test.aln -- End-to-end verification of >16-parameter (extern-c ...) calls.
+;;; Covers compile-time bounds (17..64 accepted, 65 rejected; export-c/ffi-callback/c-fn remain max 16),
+;;; live C99 host links and executions at -O1/-O2/-Os with --lib --caps ffi --strict-c-abi --verify-ir on:
+;;;   - x86-64 Linux (SysV gs: and --lib-tc=r15, SSE2 16-byte stack alignment, GC-safe live locals + reentry)
+;;;   - AArch64 Linux (clang + ld.lld + qemu-aarch64, NEON 16-byte stack alignment, GC-safe live locals + reentry)
+;;;   - Wasm32 (Node.js host imports for 17/18/20/24/32/64 mixed params + reentrant GC local preservation)
+;;; and cross-target --verify-ir + object/disassembly ABI audits on:
+;;;   - x86-64-windows (Win64 COFF 32B shadow space + >127B disp32 stack arg offsets)
+;;;   - aarch64-apple-darwin (Mach-O 64, zero svc/x18, tight natural-alignment stack packing)
+;;;   - x86-64-linux-android (ELF64 tc-r15, zero %gs:)
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-glob))
+(import mt_test_helpers :only (a64-start-s chk-err exec-argv out-nl-err))
+
+;; Record one skipped check due to an absent optional host tool, printing [SKIP] without incrementing failures.
+(def- ex-skip ((fails i64) (name str) (reason str)) -> i64 !io
+  (progn (print (cat "[SKIP] " name ": " reason)) fails))
+
+;; Search colon-separated PATH string `path-s` from `pos` for executable `name`, returning "" if absent.
+(def- ex-which-path-at ((path-s str) (pos i64) (name str)) -> str !fs-ro
+  (let ((n (len path-s)))
+    (if (> pos n)
+      ""
+      (let* ((sep (string-find path-s ":" pos))
+             (end (if (< sep 0) n sep))
+             (dir (sub path-s pos end))
+             (cand (if (> (len dir) 0) (cat dir "/" name) "")))
+        (cond
+          ((and (> (len cand) 0) (sh/exec-p cand)) cand)
+          ((< sep 0) "")
+          (t (ex-which-path-at path-s (+ sep 1) name)))))))
+
+;; Locate executable `name` by scanning $PATH in order (without hardcoded /usr/bin bypass).
+(def- ex-which-path ((name str)) -> str (!fs-ro !exec)
+  (let ((p (sh/getenv "PATH")))
+    (if (and (stringp p) (> (len p) 0)) (ex-which-path-at p 0 name) "")))
+
+;; Return the first executable path from `fallbacks`, or "" if none exists.
+(def- ex-first-exec ((fallbacks (list str))) -> str !fs-ro
+  (cond
+    ((null fallbacks) "")
+    ((and (stringp (car fallbacks)) (> (len (car fallbacks)) 0) (sh/exec-p (car fallbacks))) (car fallbacks))
+    (t (ex-first-exec (cdr fallbacks)))))
+
+;; Locate an executable tool from PATH or optional fallback paths, returning "" if absent.
+(def- ex-find-tool ((name str) (fallbacks (list str))) -> str (!fs-ro !exec)
+  (let ((w (ex-which-path name)))
+    (if (> (len w) 0) w (ex-first-exec fallbacks))))
+
+;; Locate ld.lld: explicit $LLD (fails closed if set but non-executable), PATH, or vetted $HOME/.local/opt/*/bin.
+;; Returns (list "ok" path), (list "bad" raw-env), or (list "missing" "").
+(def- ex-find-lld () -> (list str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "LLD")))
+    (if (and (stringp ov) (> (len ov) 0))
+      (if (sh/exec-p ov) (list "ok" ov) (list "bad" ov))
+      (let* ((w (ex-which-path "ld.lld"))
+             (hb (safe-home-glob (list ".local/opt/*/bin/ld.lld")))
+             (bundled (if (null hb) "" hb)))
+        (cond
+          ((> (len w) 0) (list "ok" w))
+          ((and (> (len bundled) 0) (sh/exec-p bundled)) (list "ok" bundled))
+          (t (list "missing" "")))))))
+
+;; Build an extern-c parameter list string of n i64 parameters: ((a0 i64) ... (a<n-1> i64)).
+(def- ex-mk-i64-params ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (cat "(" (string-join (reverse acc) " ") ")")
+    (ex-mk-i64-params (+ i 1) n (cons (cat "(a" (str i) " i64)") acc))))
+
+;; Build a 64-parameter mixed extern-c parameter list string (i64/i32/u32/f64/f32/bool/c-ptr cycle).
+(def- ex-mk-mix64-params ((i i64) (acc (list str))) -> str
+  (if (>= i 64)
+    (cat "(" (string-join (reverse acc) " ") ")")
+    (let* ((m (mod i 8))
+           (ty (cond ((= m 0) "i64") ((= m 1) "i32") ((= m 2) "u32") ((= m 3) "f64")
+                     ((= m 4) "f32") ((= m 5) "bool") ((= m 6) "u64") (t "c-ptr"))))
+      (ex-mk-mix64-params (+ i 1) (cons (cat "(p" (str i) " " ty ")") acc)))))
+
+;; Build the matching 64-argument call list string for ex-mk-mix64-params.
+(def- ex-mk-mix64-args ((i i64) (acc (list str))) -> str
+  (if (>= i 64)
+    (string-join (reverse acc) " ")
+    (let* ((m (mod i 8))
+           (v (cond ((= m 0) (str (+ 1000 i)))
+                    ((= m 1) (str (- 0 (+ 200 i))))
+                    ((= m 2) (str (+ 3000 i)))
+                    ((= m 3) (cat (str (+ i 1)) ".25"))
+                    ((= m 4) (cat (str (+ i 1)) ".5"))
+                    ((= m 5) (if (= (mod (/ i 8) 2) 0) "t" "nil"))
+                    ((= m 6) (str (+ 4000 i)))
+                    (t (str (+ 65536 (* i 16)))))))
+      (ex-mk-mix64-args (+ i 1) (cons v acc)))))
+
+;; Compile Alien source snippet with flags into a temporary object under dir.
+(def- ex-compile-src ((dir str) (tag str) (src str) (flags (list str))) -> (list any) (!fs !exec)
+  (let ((sp (cat dir "/" tag ".aln"))
+        (op (cat dir "/" tag ".o")))
+    (write-file sp src)
+    (exec-argv (append (list "./build/alien" "--file" sp "--out-obj" op) flags))))
+
+;; Assert that compiling src with flags fails and prints substr.
+(def- ex-expect-fail ((fails i64) (dir str) (tag str) (src str) (flags (list str)) (substr str) (name str)) -> i64 (!io !fs !exec)
+  (let* ((r (ex-compile-src dir tag src flags))
+         (rc (at r 0))
+         (out (out-nl-err r)))
+    (chk-err fails name (and (not (= rc 0)) (s/contains out substr))
+      (cat "rc=" (str rc) " expected '" substr "' in: " (s/trim out)))))
+
+;; Build the native Alien library source exercising 17, 18, 20, 24, 32, and 64 mixed extern-c params + GC safety.
+(def- ex-native-aln-src () -> str
+  (cat
+    "(extern-c c-mix17 \"gt16_mix17\" (\n"
+    "  (a0 i64) (a1 i32) (a2 u32) (a3 bool) (a4 f64) (a5 f32) (a6 c-ptr) (a7 c-str)\n"
+    "  (a8 i64) (a9 i32) (a10 u32) (a11 bool) (a12 f64) (a13 f32) (a14 c-ptr) (a15 i64) (a16 f32)) -> i64)\n"
+    "(extern-c c-fp18 \"gt16_fp18\" (\n"
+    "  (f0 f64) (f1 f32) (f2 f64) (f3 f32) (f4 f64) (f5 f32) (f6 f64) (f7 f32) (f8 f64)\n"
+    "  (f9 f32) (f10 f64) (f11 f32) (f12 f64) (f13 f32) (f14 f64) (f15 f32) (f16 f64) (f17 f32)) -> f64)\n"
+    "(extern-c c-mix20 \"gt16_mix20\" (\n"
+    "  (p0 i64) (p1 u64) (p2 i32) (p3 u32) (p4 bool) (p5 f64) (p6 f32) (p7 c-ptr) (p8 c-str) (p9 c-str)\n"
+    "  (p10 i64) (p11 u64) (p12 i32) (p13 u32) (p14 bool) (p15 f64) (p16 f32) (p17 c-ptr) (p18 c-str)\n"
+    "  (p19 (c-fn ((x i64)) -> i64))) -> i64)\n"
+    "(extern-c c-mix24 \"gt16_mix24\" (\n"
+    "  (q0 i64) (q1 f32) (q2 bool) (q3 i32) (q4 u32) (q5 f64) (q6 u64) (q7 c-ptr)\n"
+    "  (q8 i64) (q9 f32) (q10 bool) (q11 i32) (q12 u32) (q13 f64) (q14 u64) (q15 c-ptr)\n"
+    "  (q16 i64) (q17 f32) (q18 bool) (q19 i32) (q20 u32) (q21 f64) (q22 u64) (q23 c-str)) -> f32)\n"
+    "(extern-c c-mix32 \"gt16_mix32\" (\n"
+    "  (m0 i64) (m1 i32) (m2 u32) (m3 bool) (m4 f64) (m5 f32) (m6 u64) (m7 c-ptr)\n"
+    "  (m8 i64) (m9 i32) (m10 u32) (m11 bool) (m12 f64) (m13 f32) (m14 u64) (m15 c-ptr)\n"
+    "  (m16 i64) (m17 i32) (m18 u32) (m19 bool) (m20 f64) (m21 f32) (m22 u64) (m23 c-ptr)\n"
+    "  (m24 i64) (m25 i32) (m26 u32) (m27 bool) (m28 f64) (m29 f32) (m30 c-str) (m31 i64)) -> i64)\n"
+    "(extern-c c-mix64 \"gt16_mix64\" " (ex-mk-mix64-params 0 nil) " -> i64)\n"
+    "(def gc-churn-loop ((n i64) (acc (list i64))) -> i64\n"
+    "  (if (<= n 0) (len acc) (gc-churn-loop (- n 1) (cons n acc))))\n"
+    "(def al-gc-cb ((x int)) -> int\n"
+    "  (let ((n (gc-churn-loop 600000 nil)) (_t (gc-trim!))) (+ x n)))\n"
+    "(def al-gc-reenter ((seed int)) -> int\n"
+    "  (let ((n (gc-churn-loop 600000 nil)) (_t (gc-trim!))) (+ seed n)))\n"
+    "(export-c \"al_gc_reenter\" al-gc-reenter ((seed i64)) -> i64)\n"
+    "(def al-run-17 ((buf int)) -> int !ffi\n"
+    "  (c-mix17 1001 -2002 3003 t 4.5 5.25 buf \"alpha\" -6006 7007 8008 nil -9.5 10.75 (+ buf 8) 11011 -12.5))\n"
+    "(export-c \"al_run_17\" al-run-17 ((buf c-ptr)) -> i64)\n"
+    "(def al-run-18 () -> f64 !ffi\n"
+    "  (c-fp18 1.5 -2.25 3.75 -4.5 5.125 -6.25 7.5 -8.75 9.25 -10.5 11.75 -12.25 13.5 -14.75 15.25 -16.5 17.75 -18.25))\n"
+    "(export-c \"al_run_18\" al-run-18 () -> f64)\n"
+    "(def al-run-20 ((buf int)) -> int !ffi\n"
+    "  (let* ((live-s (cat \"keep-\" \"alive-\" (str buf)))\n"
+    "         (live-v (vec 11 22 33 44 55))\n"
+    "         (cb (ffi-callback al-gc-cb ((x i64)) -> i64))\n"
+    "         (big-min -9223372036854775808)\n"
+    "         (big-hi 9223372036854775807)\n"
+    "         (u-max 18446744073709551615)\n"
+    "         (u-mid 16045690981097325927)\n"
+    "         (rc (c-mix20 big-min u-max -2147483648 4294967295 t 123.5 -0.125 buf \"str-one\" \"str-two\"\n"
+    "                      big-hi u-mid 123456789 987654321 nil -456.25 3.75 (+ buf 16) \"str-three\" cb)))\n"
+    "    (if (and (= rc 800000) (equal live-s (cat \"keep-alive-\" (str buf)))\n"
+    "             (= (+ (at live-v 0) (at live-v 4)) 66))\n"
+    "      rc -999)))\n"
+    "(export-c \"al_run_20\" al-run-20 ((buf c-ptr)) -> i64)\n"
+    "(def al-run-24 ((buf int)) -> f64 !ffi\n"
+    "  (c-mix24 10 1.25 t -10 20 2.5 30 buf\n"
+    "           40 -3.5 nil -40 50 -4.25 60 (+ buf 8)\n"
+    "           70 5.75 t -70 80 6.5 90 \"mix24-ok\"))\n"
+    "(export-c \"al_run_24\" al-run-24 ((buf c-ptr)) -> f32)\n"
+    "(def al-run-32 ((buf int) (dup int)) -> int !ffi\n"
+    "  (let* ((keep-l (list 101 202 303 404))\n"
+    "         (keep-s (cat \"live32:\" (str dup)))\n"
+    "         (rc (c-mix32 dup -101 202 t 1.25 -2.5 303 buf\n"
+    "                      dup -404 505 nil -6.75 7.5 808 (+ buf 8)\n"
+    "                      909 -1010 1111 t 12.25 -13.5 1414 (+ buf 16)\n"
+    "                      1515 -1616 1717 nil -18.75 19.5 \"tail32\" dup)))\n"
+    "    (if (and (= rc 920000)\n"
+    "             (= (+ (nth 0 keep-l) (nth 1 keep-l) (nth 2 keep-l) (nth 3 keep-l)) 1010)\n"
+    "             (equal keep-s (cat \"live32:\" (str dup))))\n"
+    "      rc -888)))\n"
+    "(export-c \"al_run_32\" al-run-32 ((buf c-ptr) (dup i64)) -> i64)\n"
+    "(def al-run-64 () -> int !ffi\n"
+    "  (let* ((keep64-s (cat \"live64-\" \"survives-gc\"))\n"
+    "         (keep64-v (vec 7 14 21 28))\n"
+    "         (rc (c-mix64 " (ex-mk-mix64-args 0 nil) ")))\n"
+    "    (if (and (= rc 1240000) (equal keep64-s \"live64-survives-gc\")\n"
+    "             (= (+ (at keep64-v 0) (at keep64-v 3)) 35))\n"
+    "      rc -777)))\n"
+    "(export-c \"al_run_64\" al-run-64 () -> i64)\n"))
+
+;; Build the Wasm32 Alien library source (same 17/18/20/24/32/64 extern-c imports without native-only c-fn).
+(def- ex-wasm-aln-src () -> str
+  (cat
+    "(extern-c c-mix17 \"gt16_mix17\" (\n"
+    "  (a0 i64) (a1 i32) (a2 u32) (a3 bool) (a4 f64) (a5 f32) (a6 c-ptr) (a7 c-str)\n"
+    "  (a8 i64) (a9 i32) (a10 u32) (a11 bool) (a12 f64) (a13 f32) (a14 c-ptr) (a15 i64) (a16 f32)) -> i64)\n"
+    "(extern-c c-fp18 \"gt16_fp18\" (\n"
+    "  (f0 f64) (f1 f32) (f2 f64) (f3 f32) (f4 f64) (f5 f32) (f6 f64) (f7 f32) (f8 f64)\n"
+    "  (f9 f32) (f10 f64) (f11 f32) (f12 f64) (f13 f32) (f14 f64) (f15 f32) (f16 f64) (f17 f32)) -> f64)\n"
+    "(extern-c c-mix20 \"gt16_mix20\" (\n"
+    "  (p0 i64) (p1 u64) (p2 i32) (p3 u32) (p4 bool) (p5 f64) (p6 f32) (p7 c-ptr) (p8 c-str) (p9 c-str)\n"
+    "  (p10 i64) (p11 u64) (p12 i32) (p13 u32) (p14 bool) (p15 f64) (p16 f32) (p17 c-ptr) (p18 c-str)\n"
+    "  (p19 i64)) -> i64)\n"
+    "(extern-c c-mix24 \"gt16_mix24\" (\n"
+    "  (q0 i64) (q1 f32) (q2 bool) (q3 i32) (q4 u32) (q5 f64) (q6 u64) (q7 c-ptr)\n"
+    "  (q8 i64) (q9 f32) (q10 bool) (q11 i32) (q12 u32) (q13 f64) (q14 u64) (q15 c-ptr)\n"
+    "  (q16 i64) (q17 f32) (q18 bool) (q19 i32) (q20 u32) (q21 f64) (q22 u64) (q23 c-str)) -> f32)\n"
+    "(extern-c c-mix32 \"gt16_mix32\" (\n"
+    "  (m0 i64) (m1 i32) (m2 u32) (m3 bool) (m4 f64) (m5 f32) (m6 u64) (m7 c-ptr)\n"
+    "  (m8 i64) (m9 i32) (m10 u32) (m11 bool) (m12 f64) (m13 f32) (m14 u64) (m15 c-ptr)\n"
+    "  (m16 i64) (m17 i32) (m18 u32) (m19 bool) (m20 f64) (m21 f32) (m22 u64) (m23 c-ptr)\n"
+    "  (m24 i64) (m25 i32) (m26 u32) (m27 bool) (m28 f64) (m29 f32) (m30 c-str) (m31 i64)) -> i64)\n"
+    "(extern-c c-mix64 \"gt16_mix64\" " (ex-mk-mix64-params 0 nil) " -> i64)\n"
+    "(def gc-churn-loop ((n i64) (acc (list i64))) -> i64\n"
+    "  (if (<= n 0) (len acc) (gc-churn-loop (- n 1) (cons n acc))))\n"
+    "(def al-gc-reenter ((seed int)) -> int\n"
+    "  (+ seed (gc-churn-loop 80000 nil)))\n"
+    "(export-c \"al_gc_reenter\" al-gc-reenter ((seed i64)) -> i64)\n"
+    "(def al-run-17 ((buf int)) -> int !ffi\n"
+    "  (c-mix17 1001 -2002 3003 t 4.5 5.25 buf \"alpha\" -6006 7007 8008 nil -9.5 10.75 (+ buf 8) 11011 -12.5))\n"
+    "(export-c \"al_run_17\" al-run-17 ((buf c-ptr)) -> i64)\n"
+    "(def al-run-18 () -> f64 !ffi\n"
+    "  (c-fp18 1.5 -2.25 3.75 -4.5 5.125 -6.25 7.5 -8.75 9.25 -10.5 11.75 -12.25 13.5 -14.75 15.25 -16.5 17.75 -18.25))\n"
+    "(export-c \"al_run_18\" al-run-18 () -> f64)\n"
+    "(def al-run-20 ((buf int)) -> int !ffi\n"
+    "  (let* ((live-s (cat \"keep-\" \"alive-\" (str buf)))\n"
+    "         (live-v (vec 11 22 33 44 55))\n"
+    "         (rc (c-mix20 -9223372036854775808 18446744073709551615 -2147483648 4294967295 t 123.5 -0.125 buf\n"
+    "                      \"str-one\" \"str-two\" 9223372036854775807 16045690981097325927 123456789 987654321\n"
+    "                      nil -456.25 3.75 (+ buf 16) \"str-three\" 7777)))\n"
+    "    (if (and (= rc 280000) (equal live-s (cat \"keep-alive-\" (str buf)))\n"
+    "             (= (+ (at live-v 0) (at live-v 4)) 66))\n"
+    "      rc -999)))\n"
+    "(export-c \"al_run_20\" al-run-20 ((buf c-ptr)) -> i64)\n"
+    "(def al-run-24 ((buf int)) -> f64 !ffi\n"
+    "  (c-mix24 10 1.25 t -10 20 2.5 30 buf\n"
+    "           40 -3.5 nil -40 50 -4.25 60 (+ buf 8)\n"
+    "           70 5.75 t -70 80 6.5 90 \"mix24-ok\"))\n"
+    "(export-c \"al_run_24\" al-run-24 ((buf c-ptr)) -> f32)\n"
+    "(def al-run-32 ((buf int) (dup int)) -> int !ffi\n"
+    "  (let* ((keep-l (list 101 202 303 404))\n"
+    "         (keep-s (cat \"live32:\" (str dup)))\n"
+    "         (rc (c-mix32 dup -101 202 t 1.25 -2.5 303 buf\n"
+    "                      dup -404 505 nil -6.75 7.5 808 (+ buf 8)\n"
+    "                      909 -1010 1111 t 12.25 -13.5 1414 (+ buf 16)\n"
+    "                      1515 -1616 1717 nil -18.75 19.5 \"tail32\" dup)))\n"
+    "    (if (and (= rc 400000)\n"
+    "             (= (+ (nth 0 keep-l) (nth 1 keep-l) (nth 2 keep-l) (nth 3 keep-l)) 1010)\n"
+    "             (equal keep-s (cat \"live32:\" (str dup))))\n"
+    "      rc -888)))\n"
+    "(export-c \"al_run_32\" al-run-32 ((buf c-ptr) (dup i64)) -> i64)\n"
+    "(def al-run-64 () -> int !ffi\n"
+    "  (let* ((keep64-s (cat \"live64-\" \"survives-gc\"))\n"
+    "         (keep64-v (vec 7 14 21 28))\n"
+    "         (rc (c-mix64 " (ex-mk-mix64-args 0 nil) ")))\n"
+    "    (if (and (= rc 720000) (equal keep64-s \"live64-survives-gc\")\n"
+    "             (= (+ (at keep64-v 0) (at keep64-v 3)) 35))\n"
+    "      rc -777)))\n"
+    "(export-c \"al_run_64\" al-run-64 () -> i64)\n"))
+
+;; Shared C99 verifier body for gt16_mix17/fp18/mix20/mix24/mix32/mix64 (freestanding-clean, zero libc deps).
+(def- ex-c-peers-body () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64; typedef int i32; typedef unsigned u32;\n"
+    "typedef _Bool b; typedef unsigned long uptr;\n"
+    "static int g_streq(const char *a, const char *b0) {\n"
+    "  if (!a || !b0) return 0;\n"
+    "  while (*a && *b0) { if (*a != *b0) return 0; a++; b0++; }\n"
+    "  return *a == 0 && *b0 == 0;\n"
+    "}\n"
+    "static int g_check_stack_align16(void) {\n"
+    "  volatile unsigned char __attribute__((aligned(16))) blk[32];\n"
+    "  if (((uptr)&blk[0] & 15ul) != 0) return 0;\n"
+    "#if defined(__x86_64__)\n"
+    "  __asm__ volatile(\"pxor %%xmm7, %%xmm7; movaps %%xmm7, (%0); movaps (%0), %%xmm7\"\n"
+    "                   :: \"r\"(&blk[0]) : \"xmm7\", \"memory\");\n"
+    "#elif defined(__aarch64__)\n"
+    "  unsigned long sp_mod = 0;\n"
+    "  __asm__ volatile(\"mov %0, sp; and %0, %0, #15; movi v7.16b, #0; str q7, [%1]; ldr q7, [%1]\"\n"
+    "                   : \"=&r\"(sp_mod) : \"r\"(&blk[0]) : \"v7\", \"memory\");\n"
+    "  if (sp_mod != 0) return 0;\n"
+    "#endif\n"
+    "  return 1;\n"
+    "}\n"
+    "extern i64 al_gc_reenter(i64 seed);\n"
+    "extern i64 al_run_17(void *buf);\n"
+    "extern double al_run_18(void);\n"
+    "extern i64 al_run_20(void *buf);\n"
+    "extern float al_run_24(void *buf);\n"
+    "extern i64 al_run_32(void *buf, i64 dup);\n"
+    "extern i64 al_run_64(void);\n"
+    "extern int alien_lib_init(void);\n"
+    "extern int alien_lib_thread_detach(void);\n"
+    "extern int alien_lib_shutdown(void);\n"
+    "static u64 g_host_buf[8];\n"
+    "i64 gt16_mix17(i64 a0, i32 a1, u32 a2, b a3, double a4, float a5, void *a6, const char *a7,\n"
+    "               i64 a8, i32 a9, u32 a10, b a11, double a12, float a13, void *a14, i64 a15, float a16) {\n"
+    "  if (!g_check_stack_align16()) return -100;\n"
+    "  if (a0 != 1001) return -1; if (a1 != -2002) return -2; if (a2 != 3003u) return -3;\n"
+    "  if (a3 != 1) return -4; if (a4 != 4.5) return -5; if (a5 != 5.25f) return -6;\n"
+    "  if (a6 != (void *)&g_host_buf[0]) return -7; if (!g_streq(a7, \"alpha\")) return -8;\n"
+    "  if (a8 != -6006) return -9; if (a9 != 7007) return -10; if (a10 != 8008u) return -11;\n"
+    "  if (a11 != 0) return -12; if (a12 != -9.5) return -13; if (a13 != 10.75f) return -14;\n"
+    "  if (a14 != (void *)&g_host_buf[1]) return -15; if (a15 != 11011) return -16;\n"
+    "  if (a16 != -12.5f) return -17;\n"
+    "  return 170001;\n"
+    "}\n"
+    "double gt16_fp18(double f0, float f1, double f2, float f3, double f4, float f5, double f6, float f7, double f8,\n"
+    "                 float f9, double f10, float f11, double f12, float f13, double f14, float f15, double f16, float f17) {\n"
+    "  if (!g_check_stack_align16()) return -100.0;\n"
+    "  if (f0 != 1.5 || f1 != -2.25f || f2 != 3.75 || f3 != -4.5f || f4 != 5.125 || f5 != -6.25f) return -1.0;\n"
+    "  if (f6 != 7.5 || f7 != -8.75f || f8 != 9.25 || f9 != -10.5f || f10 != 11.75 || f11 != -12.25f) return -2.0;\n"
+    "  if (f12 != 13.5 || f13 != -14.75f || f14 != 15.25 || f15 != -16.5f || f16 != 17.75 || f17 != -18.25f) return -3.0;\n"
+    "  return f0 + (double)f1 + f16 + (double)f17;\n"
+    "}\n"
+    "i64 gt16_mix20(i64 p0, u64 p1, i32 p2, u32 p3, b p4, double p5, float p6, void *p7, const char *p8, const char *p9,\n"
+    "               i64 p10, u64 p11, i32 p12, u32 p13, b p14, double p15, float p16, void *p17, const char *p18,\n"
+    "               i64 (*p19)(i64)) {\n"
+    "  if (!g_check_stack_align16()) return -100;\n"
+    "  if (p0 != (-9223372036854775807L - 1L)) return -1; if (p1 != 18446744073709551615UL) return -2;\n"
+    "  if (p2 != (-2147483647 - 1)) return -3; if (p3 != 4294967295u) return -4;\n"
+    "  if (p4 != 1 || p5 != 123.5 || p6 != -0.125f || p7 != (void *)&g_host_buf[0]) return -5;\n"
+    "  if (!g_streq(p8, \"str-one\") || !g_streq(p9, \"str-two\")) return -6;\n"
+    "  if (p10 != 9223372036854775807L || p11 != 16045690981097325927UL) return -7;\n"
+    "  if (p12 != 123456789 || p13 != 987654321u || p14 != 0) return -8;\n"
+    "  if (p15 != -456.25 || p16 != 3.75f || p17 != (void *)&g_host_buf[2]) return -9;\n"
+    "  if (!g_streq(p18, \"str-three\") || !p19) return -10;\n"
+    "  return p19(200000);\n"
+    "}\n"
+    "float gt16_mix24(i64 q0, float q1, b q2, i32 q3, u32 q4, double q5, u64 q6, void *q7,\n"
+    "                 i64 q8, float q9, b q10, i32 q11, u32 q12, double q13, u64 q14, void *q15,\n"
+    "                 i64 q16, float q17, b q18, i32 q19, u32 q20, double q21, u64 q22, const char *q23) {\n"
+    "  if (!g_check_stack_align16()) return -100.0f;\n"
+    "  if (q0 != 10 || q1 != 1.25f || q2 != 1 || q3 != -10 || q4 != 20u || q5 != 2.5 || q6 != 30UL || q7 != (void *)&g_host_buf[0]) return -1.0f;\n"
+    "  if (q8 != 40 || q9 != -3.5f || q10 != 0 || q11 != -40 || q12 != 50u || q13 != -4.25 || q14 != 60UL || q15 != (void *)&g_host_buf[1]) return -2.0f;\n"
+    "  if (q16 != 70 || q17 != 5.75f || q18 != 1 || q19 != -70 || q20 != 80u || q21 != 6.5 || q22 != 90UL || !g_streq(q23, \"mix24-ok\")) return -3.0f;\n"
+    "  return 24.75f;\n"
+    "}\n"
+    "i64 gt16_mix32(i64 m0, i32 m1, u32 m2, b m3, double m4, float m5, u64 m6, void *m7,\n"
+    "               i64 m8, i32 m9, u32 m10, b m11, double m12, float m13, u64 m14, void *m15,\n"
+    "               i64 m16, i32 m17, u32 m18, b m19, double m20, float m21, u64 m22, void *m23,\n"
+    "               i64 m24, i32 m25, u32 m26, b m27, double m28, float m29, const char *m30, i64 m31) {\n"
+    "  if (!g_check_stack_align16()) return -100;\n"
+    "  if (m0 != 777 || m1 != -101 || m2 != 202u || m3 != 1 || m4 != 1.25 || m5 != -2.5f || m6 != 303UL || m7 != (void *)&g_host_buf[0]) return -1;\n"
+    "  if (m8 != 777 || m9 != -404 || m10 != 505u || m11 != 0 || m12 != -6.75 || m13 != 7.5f || m14 != 808UL || m15 != (void *)&g_host_buf[1]) return -2;\n"
+    "  if (m16 != 909 || m17 != -1010 || m18 != 1111u || m19 != 1 || m20 != 12.25 || m21 != -13.5f || m22 != 1414UL || m23 != (void *)&g_host_buf[2]) return -3;\n"
+    "  if (m24 != 1515 || m25 != -1616 || m26 != 1717u || m27 != 0 || m28 != -18.75 || m29 != 19.5f || !g_streq(m30, \"tail32\") || m31 != 777) return -4;\n"
+    "  return al_gc_reenter(320000);\n"
+    "}\n"
+    "i64 gt16_mix64(\n"
+    "  i64 p0, i32 p1, u32 p2, double p3, float p4, b p5, u64 p6, void *p7,\n"
+    "  i64 p8, i32 p9, u32 p10, double p11, float p12, b p13, u64 p14, void *p15,\n"
+    "  i64 p16, i32 p17, u32 p18, double p19, float p20, b p21, u64 p22, void *p23,\n"
+    "  i64 p24, i32 p25, u32 p26, double p27, float p28, b p29, u64 p30, void *p31,\n"
+    "  i64 p32, i32 p33, u32 p34, double p35, float p36, b p37, u64 p38, void *p39,\n"
+    "  i64 p40, i32 p41, u32 p42, double p43, float p44, b p45, u64 p46, void *p47,\n"
+    "  i64 p48, i32 p49, u32 p50, double p51, float p52, b p53, u64 p54, void *p55,\n"
+    "  i64 p56, i32 p57, u32 p58, double p59, float p60, b p61, u64 p62, void *p63) {\n"
+    "  if (!g_check_stack_align16()) return -100;\n"
+    "  i64 g0[8]={p0,p8,p16,p24,p32,p40,p48,p56}; i32 g1[8]={p1,p9,p17,p25,p33,p41,p49,p57};\n"
+    "  u32 g2[8]={p2,p10,p18,p26,p34,p42,p50,p58}; double g3[8]={p3,p11,p19,p27,p35,p43,p51,p59};\n"
+    "  float g4[8]={p4,p12,p20,p28,p36,p44,p52,p60}; b g5[8]={p5,p13,p21,p29,p37,p45,p53,p61};\n"
+    "  u64 g6[8]={p6,p14,p22,p30,p38,p46,p54,p62}; uptr g7[8]={(uptr)p7,(uptr)p15,(uptr)p23,(uptr)p31,(uptr)p39,(uptr)p47,(uptr)p55,(uptr)p63};\n"
+    "  for (int k = 0; k < 8; k++) {\n"
+    "    int b8 = k * 8;\n"
+    "    if (g0[k] != (i64)(1000 + b8)) return -(b8 + 1);\n"
+    "    if (g1[k] != -(200 + b8 + 1)) return -(b8 + 2);\n"
+    "    if (g2[k] != (u32)(3000 + b8 + 2)) return -(b8 + 3);\n"
+    "    if (g3[k] != (double)(b8 + 4) + 0.25) return -(b8 + 4);\n"
+    "    if (g4[k] != (float)(b8 + 5) + 0.5f) return -(b8 + 5);\n"
+    "    if (g5[k] != ((k & 1) == 0 ? 1 : 0)) return -(b8 + 6);\n"
+    "    if (g6[k] != (u64)(4000 + b8 + 6)) return -(b8 + 7);\n"
+    "    if (g7[k] != (uptr)(65536 + (b8 + 7) * 16)) return -(b8 + 8);\n"
+    "  }\n"
+    "  return al_gc_reenter(640000);\n"
+    "}\n"
+    "static int g_run_all(void) {\n"
+    "  if (alien_lib_init() != 0) return 10;\n"
+    "  if (al_run_17(&g_host_buf[0]) != 170001) return 17;\n"
+    "  if (al_run_18() != -1.25) return 18;\n"
+    "  if (al_run_20(&g_host_buf[0]) != 800000) return 20;\n"
+    "  if (al_run_24(&g_host_buf[0]) != 24.75f) return 24;\n"
+    "  if (al_run_32(&g_host_buf[0], 777) != 920000) return 32;\n"
+    "  if (al_run_64() != 1240000) return 64;\n"
+    "  if (alien_lib_thread_detach() != 0) return 98;\n"
+    "  if (alien_lib_shutdown() != 0) return 99;\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Complete x86-64 Linux C99 host source.
+(def- ex-x64-host-c () -> str
+  (cat "#include <stdio.h>\n"
+       (ex-c-peers-body)
+       "int main(void) {\n"
+       "  int rc = g_run_all();\n"
+       "  if (rc != 0) { printf(\"FAIL:%d\\n\", rc); return rc; }\n"
+       "  printf(\"GT16_NATIVE_ALL_OK\\n\");\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Freestanding AArch64 Linux host C source (minimal raw syscalls + single-thread pthread stubs + all checks).
+(def- ex-a64-host-c () -> str
+  (cat
+    (ex-c-peers-body)
+    "static long sc(long n, long a, long b0, long c) {\n"
+    "  register long x8 __asm__(\"x8\") = n; register long x0 __asm__(\"x0\") = a;\n"
+    "  register long x1 __asm__(\"x1\") = b0; register long x2 __asm__(\"x2\") = c;\n"
+    "  __asm__ volatile(\"svc 0\" : \"+r\"(x0) : \"r\"(x8), \"r\"(x1), \"r\"(x2) : \"memory\");\n"
+    "  return x0;\n"
+    "}\n"
+    "static void xw(const char *s) { long n = 0; while (s[n]) n++; sc(64, 1, (long)s, n); }\n"
+    "u64 g_sp0;\n"
+    "u64 pthread_self(void) { return 1; }\n"
+    "int pthread_getattr_np(u64 t, void *a) { (void)t; (void)a; return 0; }\n"
+    "int pthread_attr_getstack(void *a, void **addr, u64 *sz) { (void)a; *sz = 4ul << 20; *addr = (void *)((g_sp0 & ~4095ul) - (4ul << 20)); return 0; }\n"
+    "int pthread_attr_destroy(void *a) { (void)a; return 0; }\n"
+    "static void *g_tls[16]; static unsigned g_nk = 0;\n"
+    "int pthread_key_create(unsigned *k, void (*d)(void *)) { (void)d; *k = g_nk++; return 0; }\n"
+    "int pthread_key_delete(unsigned k) { (void)k; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { return g_tls[k]; }\n"
+    "int pthread_setspecific(unsigned k, const void *v) { g_tls[k] = (void *)v; return 0; }\n"
+    "int pthread_join(u64 t, void **r) { (void)t; if (r) *r = 0; return 0; }\n"
+    "int main(void) {\n"
+    "  int rc = g_run_all();\n"
+    "  if (rc != 0) { xw(\"GT16_A64_FAIL\\n\"); return rc; }\n"
+    "  xw(\"GT16_A64_ALL_OK\\n\");\n"
+    "  return 0;\n"
+    "}\n"))
+
+;; Node.js Wasm32 host script exercising 17, 18, 20, 24, 32, and 64 mixed extern-c imports + reentrant GC.
+(def- ex-wasm-host-js () -> str
+  (cat
+    "const fs = require('fs');\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "let ex = null;\n"
+    "function cstr(p) {\n"
+    "  const m = new Uint8Array(ex.memory.buffer);\n"
+    "  let e = p >>> 0; while (m[e] !== 0) e++;\n"
+    "  return Buffer.from(m.subarray(p >>> 0, e)).toString('utf8');\n"
+    "}\n"
+    "function chk(c, msg) { if (!c) { console.error('WASM_GT16_FAIL:', msg); process.exit(1); } }\n"
+    "const env = {\n"
+    "  gt16_mix17(a0,a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16) {\n"
+    "    chk(a0===1001n && a1===-2002 && (a2>>>0)===3003 && a3===1 && a4===4.5 && a5===5.25, 'm17a');\n"
+    "    chk((a6>>>0)===4096 && cstr(a7)==='alpha' && a8===-6006n && a9===7007 && (a10>>>0)===8008, 'm17b');\n"
+    "    chk(a11===0 && a12===-9.5 && a13===10.75 && (a14>>>0)===4104 && a15===11011n && a16===-12.5, 'm17c');\n"
+    "    return 170001n;\n"
+    "  },\n"
+    "  gt16_fp18(f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17) {\n"
+    "    const want=[1.5,-2.25,3.75,-4.5,5.125,-6.25,7.5,-8.75,9.25,-10.5,11.75,-12.25,13.5,-14.75,15.25,-16.5,17.75,-18.25];\n"
+    "    const got=[f0,f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13,f14,f15,f16,f17];\n"
+    "    for (let i=0;i<18;i++) chk(got[i]===want[i], 'fp18_'+i);\n"
+    "    return f0 + f1 + f16 + f17;\n"
+    "  },\n"
+    "  gt16_mix20(p0,p1,p2,p3,p4,p5,p6,p7,p8,p9,p10,p11,p12,p13,p14,p15,p16,p17,p18,p19) {\n"
+    "    chk(p0===-9223372036854775808n && BigInt.asUintN(64,p1)===18446744073709551615n, 'm20a');\n"
+    "    chk(p2===-2147483648 && (p3>>>0)===4294967295 && p4===1 && p5===123.5 && p6===-0.125, 'm20b');\n"
+    "    chk((p7>>>0)===4096 && cstr(p8)==='str-one' && cstr(p9)==='str-two', 'm20c');\n"
+    "    chk(p10===9223372036854775807n && BigInt.asUintN(64,p11)===16045690981097325927n, 'm20d');\n"
+    "    chk(p12===123456789 && (p13>>>0)===987654321 && p14===0 && p15===-456.25 && p16===3.75, 'm20e');\n"
+    "    chk((p17>>>0)===4112 && cstr(p18)==='str-three' && p19===7777n, 'm20f');\n"
+    "    return ex.al_gc_reenter(200000n);\n"
+    "  },\n"
+    "  gt16_mix24(q0,q1,q2,q3,q4,q5,q6,q7,q8,q9,q10,q11,q12,q13,q14,q15,q16,q17,q18,q19,q20,q21,q22,q23) {\n"
+    "    chk(q0===10n && q1===1.25 && q2===1 && q3===-10 && (q4>>>0)===20 && q5===2.5 && q6===30n && (q7>>>0)===4096, 'm24a');\n"
+    "    chk(q8===40n && q9===-3.5 && q10===0 && q11===-40 && (q12>>>0)===50 && q13===-4.25 && q14===60n && (q15>>>0)===4104, 'm24b');\n"
+    "    chk(q16===70n && q17===5.75 && q18===1 && q19===-70 && (q20>>>0)===80 && q21===6.5 && q22===90n && cstr(q23)==='mix24-ok', 'm24c');\n"
+    "    return Math.fround(24.75);\n"
+    "  },\n"
+    "  gt16_mix32(m0,m1,m2,m3,m4,m5,m6,m7,m8,m9,m10,m11,m12,m13,m14,m15,m16,m17,m18,m19,m20,m21,m22,m23,m24,m25,m26,m27,m28,m29,m30,m31) {\n"
+    "    chk(m0===777n && m1===-101 && (m2>>>0)===202 && m3===1 && m4===1.25 && m5===-2.5 && m6===303n && (m7>>>0)===4096, 'm32a');\n"
+    "    chk(m8===777n && m9===-404 && (m10>>>0)===505 && m11===0 && m12===-6.75 && m13===7.5 && m14===808n && (m15>>>0)===4104, 'm32b');\n"
+    "    chk(m16===909n && m17===-1010 && (m18>>>0)===1111 && m19===1 && m20===12.25 && m21===-13.5 && m22===1414n && (m23>>>0)===4112, 'm32c');\n"
+    "    chk(m24===1515n && m25===-1616 && (m26>>>0)===1717 && m27===0 && m28===-18.75 && m29===19.5 && cstr(m30)==='tail32' && m31===777n, 'm32d');\n"
+    "    return ex.al_gc_reenter(320000n);\n"
+    "  },\n"
+    "  gt16_mix64(...a) {\n"
+    "    chk(a.length === 64, 'm64_len');\n"
+    "    for (let k = 0; k < 8; k++) {\n"
+    "      const b8 = k * 8;\n"
+    "      chk(a[b8] === BigInt(1000 + b8), 'm64_' + b8);\n"
+    "      chk(a[b8+1] === -(200 + b8 + 1), 'm64_' + (b8+1));\n"
+    "      chk((a[b8+2] >>> 0) === 3000 + b8 + 2, 'm64_' + (b8+2));\n"
+    "      chk(a[b8+3] === (b8 + 4) + 0.25, 'm64_' + (b8+3));\n"
+    "      chk(a[b8+4] === (b8 + 5) + 0.5, 'm64_' + (b8+4));\n"
+    "      chk(a[b8+5] === ((k & 1) === 0 ? 1 : 0), 'm64_' + (b8+5));\n"
+    "      chk(BigInt.asUintN(64, a[b8+6]) === BigInt(4000 + b8 + 6), 'm64_' + (b8+6));\n"
+    "      chk((a[b8+7] >>> 0) === 65536 + (b8 + 7) * 16, 'm64_' + (b8+7));\n"
+    "    }\n"
+    "    return ex.al_gc_reenter(640000n);\n"
+    "  }\n"
+    "};\n"
+    "ex = new WebAssembly.Instance(new WebAssembly.Module(bytes), { env }).exports;\n"
+    "chk(ex.al_run_17(4096) === 170001n, 'run17');\n"
+    "chk(ex.al_run_18() === -1.25, 'run18');\n"
+    "chk(ex.al_run_20(4096) === 280000n, 'run20');\n"
+    "chk(ex.al_run_24(4096) === 24.75, 'run24');\n"
+    "chk(ex.al_run_32(4096, 777n) === 400000n, 'run32');\n"
+    "chk(ex.al_run_64() === 720000n, 'run64');\n"
+    "const sp = ex.alien_wasm_alloc(64);\n"
+    "chk(sp >= 4096 && ex.alien_gc_stats(sp) === 0, 'gc_stats_rc');\n"
+    "const dv = new DataView(ex.memory.buffer);\n"
+    "const gcMin = dv.getBigInt64(sp + 24, true), gcMaj = dv.getBigInt64(sp + 32, true);\n"
+    "ex.alien_wasm_free(sp, 64);\n"
+    "chk(gcMin + gcMaj > 0n, 'gc_count_zero:' + gcMin + '+' + gcMaj);\n"
+    "console.log('GT16_WASM_ALL_OK GC=' + (gcMin + gcMaj));\n"))
+
+;; Group 1: Compile-time boundary and negative validation tests.
+(def- ex-test-validation ((fails0 i64) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((ext65 (cat "(extern-c c65 \"c65\" " (ex-mk-i64-params 0 65 nil) " -> i64)\n"))
+         (exp17 (cat "(def f17 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16) 1)\n"
+                     "(export-c \"f17\" f17 " (ex-mk-i64-params 0 17 nil) " -> i64)\n"))
+         (cb17 (cat "(def cb17 (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 a16) 1)\n"
+                    "(def r () !ffi (ffi-callback cb17 " (ex-mk-i64-params 0 17 nil) " -> i64))\n"))
+         (cfn17 (cat "(extern-c c-reg \"c_reg\" ((cb (c-fn " (ex-mk-i64-params 0 17 nil) " -> i64))) -> i64)\n"))
+         (dup64 (cat "(extern-c c-dup \"c_dup\" ((a0 i64) "
+                     (sub (ex-mk-i64-params 1 63 nil) 1 (- (len (ex-mk-i64-params 1 63 nil)) 1))
+                     " (a0 i64)) -> i64)\n"))
+         (ext17 (cat "(extern-c c17 \"c17\" " (ex-mk-i64-params 0 17 nil) " -> i64)\n"
+                     "(def r () -> int !ffi (c17 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17))\n"
+                     "(export-c \"r_c\" r () -> i64)\n"))
+         (f1 (ex-expect-fail fails0 dir "neg65_x64" ext65
+               (list "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir")
+               "too many parameters (65, max 64)" "65-param extern-c rejected on x86-64"))
+         (f2 (ex-expect-fail f1 dir "neg65_a64" ext65
+               (list "--target" "aarch64-linux" "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir")
+               "too many parameters (65, max 64)" "65-param extern-c rejected on aarch64"))
+         (f3 (ex-expect-fail f2 dir "neg65_win" ext65
+               (list "--target" "x86-64-windows" "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir")
+               "too many parameters (65, max 64)" "65-param extern-c rejected on win64"))
+         (f4 (ex-expect-fail f3 dir "neg65_wasm" ext65
+               (list "--target" "wasm32-unknown-unknown" "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir")
+               "too many parameters (65, max 64)" "65-param extern-c rejected on wasm32"))
+         (f5 (ex-expect-fail f4 dir "neg_exp17" exp17 (list "--lib" "--caps" "ffi")
+               "too many parameters (17, max 16)" "17-param export-c stays capped at 16"))
+         (f6 (ex-expect-fail f5 dir "neg_cb17" cb17 (list "--lib" "--caps" "ffi")
+               "too many parameters (17, max 16)" "17-param ffi-callback stays capped at 16"))
+         (f7 (ex-expect-fail f6 dir "neg_cfn17" cfn17 (list "--lib" "--caps" "ffi")
+               "max 16" "17-param c-fn stays capped at 16"))
+         (f8 (ex-expect-fail f7 dir "neg_dup64" dup64 (list "--lib" "--caps" "ffi")
+               "duplicate parameter name a0" "duplicate param name at index 0 and 63 rejected"))
+         (f9 (ex-expect-fail f8 dir "neg_nocap" ext17 (list "--lib" "--caps" "none")
+               "!ffi not allowed by module --caps" "17-param extern-c rejected under --caps none")))
+    (ex-expect-fail f9 dir "neg_fs" ext17 (list "--lib" "--freestanding" "--caps" "ffi")
+      "--freestanding forbids extern-c" "17-param extern-c rejected under --freestanding")))
+
+;; Run one x86-64 Linux C99 compile+link+execute variant and return updated failure count.
+(def- ex-run-x64-one ((st i64) (dir str) (aln-path str) (c-path str) (cc str) (tag str) (extra (list str))) -> i64 (!io !exec)
+  (let* ((obj (cat dir "/x64_" tag ".o"))
+         (exe (cat dir "/x64_" tag ".exe"))
+         (cr (exec-argv (append (list "./build/alien" "--file" aln-path "--out-obj" obj
+                               "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir") extra)))
+         (s1 (chk-err st (cat "x86-64-linux " tag " compiles with --verify-ir")
+               (= (at cr 0) 0) (s/trim (out-nl-err cr))))
+         (live-nm (cat "x86-64-linux " tag " live C99 host 17/18/20/24/32/64 params + SSE2 align + GC")))
+    (if (= (len cc) 0)
+      (ex-skip s1 live-nm "cc not found")
+      (let* ((lr (if (= (at cr 0) 0)
+                   (exec-argv (list cc "-std=c99" "-O2" "-pthread" c-path obj "-o" exe "-lm"))
+                   cr))
+             (xr (if (and (= (at cr 0) 0) (= (at lr 0) 0)) (exec-argv (list "timeout" "30" exe)) lr)))
+        (chk-err s1 live-nm
+          (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "GT16_NATIVE_ALL_OK"))
+          (s/trim (out-nl-err xr)))))))
+
+;; Parse `breakpoint already hit <N> times` from gdb `info breakpoints` output, returning N or 0 if absent.
+(def- ex-parse-gdb-hits ((txt str)) -> i64
+  (let ((idx (string-find txt "breakpoint already hit " 0)))
+    (if (< idx 0)
+      0
+      (let* ((rest (sub txt (+ idx 23) (len txt)))
+             (sp (string-find rest " " 0))
+             (tok (if (< sp 0) rest (sub rest 0 sp)))
+             (n (string-to-number tok)))
+        (if (numberp n) (int n) 0)))))
+
+;; Build a standalone --caps ffi,io 64-param + callback GC stress executable and verify real rt_gc_run hits > 0.
+(def- ex-test-x64-gc-count ((st i64) (dir str) (cc str)) -> i64 (!io !fs !exec)
+  (let* ((c-p (cat dir "/sa_gc64.c"))
+         (c-o (cat dir "/sa_gc64.o"))
+         (a-p (cat dir "/libsa_gc64.a"))
+         (aln-p (cat dir "/sa_gc64.aln"))
+         (exe (cat dir "/sa_gc64.exe"))
+         (ar (ex-find-tool "ar" (list "/opt/llvm/bin/llvm-ar")))
+         (gdb (ex-find-tool "gdb" nil))
+         (sa-nm "x86-64 standalone --link-exe 64-param + callback GC stress passes")
+         (gc-nm "x86-64 --lib -O2 20/32/64-param GC stress triggers real rt_gc_run collections > 0")
+         (c-src
+           (cat "typedef long i64;\n"
+                "i64 gt16_sa64_cb(i64 a0,i64 a1,i64 a2,i64 a3,i64 a4,i64 a5,i64 a6,i64 a7,"
+                "i64 a8,i64 a9,i64 a10,i64 a11,i64 a12,i64 a13,i64 a14,i64 a15,"
+                "i64 a16,i64 a17,i64 a18,i64 a19,i64 a20,i64 a21,i64 a22,i64 a23,"
+                "i64 a24,i64 a25,i64 a26,i64 a27,i64 a28,i64 a29,i64 a30,i64 a31,"
+                "i64 a32,i64 a33,i64 a34,i64 a35,i64 a36,i64 a37,i64 a38,i64 a39,"
+                "i64 a40,i64 a41,i64 a42,i64 a43,i64 a44,i64 a45,i64 a46,i64 a47,"
+                "i64 a48,i64 a49,i64 a50,i64 a51,i64 a52,i64 a53,i64 a54,i64 a55,"
+                "i64 a56,i64 a57,i64 a58,i64 a59,i64 a60,i64 a61,i64 a62,i64 (*cb)(i64)) {\n"
+                "  i64 s = a0+a1+a2+a3+a4+a5+a6+a7+a8+a9+a10+a11+a12+a13+a14+a15"
+                "+a16+a17+a18+a19+a20+a21+a22+a23+a24+a25+a26+a27+a28+a29+a30+a31"
+                "+a32+a33+a34+a35+a36+a37+a38+a39+a40+a41+a42+a43+a44+a45+a46+a47"
+                "+a48+a49+a50+a51+a52+a53+a54+a55+a56+a57+a58+a59+a60+a61+a62;\n"
+                "  return cb(s);\n}\n"))
+         (p63 (ex-mk-i64-params 0 63 nil))
+         (p64 (cat (sub p63 0 (- (len p63) 1)) " (cb (c-fn ((x i64)) -> i64)))"))
+         (aln-src
+           (cat "(extern-c c-sa64 \"gt16_sa64_cb\" " p64 " -> i64)\n"
+                "(def churn ((n i64) (acc (list i64))) -> i64 (if (<= n 0) (len acc) (churn (- n 1) (cons n acc))))\n"
+                "(def cb64 ((x int)) -> int (let ((n (churn 600000 nil)) (_t (gc-trim!))) (+ x n)))\n"
+                "(def run-sa () -> int (!ffi !io)\n"
+                "  (let* ((live-s (cat \"sa64-\" \"survives-gc\"))\n"
+                "         (live-v (vec 10 20 30 40))\n"
+                "         (cb (ffi-callback cb64 ((x i64)) -> i64))\n"
+                "         (rc (c-sa64 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31\n"
+                "                     32 33 34 35 36 37 38 39 40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 cb)))\n"
+                "    (if (and (= rc 601953) (equal live-s \"sa64-survives-gc\") (= (+ (at live-v 0) (at live-v 3)) 50))\n"
+                "      (progn (print \"SA64_GC_OK\") 0) 1)))\n"
+                "(run-sa)\n"))
+         (_w1 (write-file c-p c-src))
+         (_w2 (write-file aln-p aln-src))
+         (f1 (cond
+               ((= (len cc) 0) (ex-skip st sa-nm "cc not found"))
+               ((= (len ar) 0) (ex-skip st sa-nm "ar not found"))
+               (t
+                (let* ((rc1 (exec-argv (list cc "-std=c99" "-O2" "-c" c-p "-o" c-o)))
+                       (rc2 (if (= (at rc1 0) 0) (exec-argv (list ar "rcs" a-p c-o)) rc1))
+                       (rc3 (if (= (at rc2 0) 0)
+                              (exec-argv (list "./build/alien" "--file" aln-p "--caps" "ffi,io" "--verify-ir" "-O2"
+                                        "--link-exe" exe "--link-dir" dir "--link-lib" "sa_gc64"))
+                              rc2))
+                       (rx (if (= (at rc3 0) 0) (exec-argv (list "timeout" "30" exe)) rc3)))
+                  (chk-err st sa-nm
+                    (and (= (at rx 0) 0) (s/contains (str (at rx 1)) "SA64_GC_OK"))
+                    (s/trim (out-nl-err rx)))))))
+         (lib-exe (cat dir "/x64_O2.exe")))
+    (cond
+      ((= (len cc) 0) (ex-skip f1 gc-nm "cc not found"))
+      ((= (len gdb) 0) (ex-skip f1 gc-nm "gdb not found"))
+      (t
+       (let* ((rg (exec-argv (list "timeout" "30" gdb "-batch" "-nx" "-ex" "break rt_gc_run"
+                            "-ex" "ignore 1 1000000" "-ex" "run" "-ex" "info breakpoints" lib-exe)))
+              (hits (if (= (at rg 0) 0) (ex-parse-gdb-hits (out-nl-err rg)) 0)))
+         (chk-err f1 gc-nm
+           (and (= (at rg 0) 0) (s/contains (out-nl-err rg) "GT16_NATIVE_ALL_OK") (> hits 0))
+           (cat "rt_gc_run hits=" (str hits) " out=" (s/trim (out-nl-err rg)))))))))
+
+;; Group 2: Live x86-64 Linux C99 host links & executions at -O1, -O2, -Os (gs: and --lib-tc=r15) + GC count check.
+(def- ex-test-x64-live ((fails0 i64) (dir str) (aln-path str)) -> i64 (!io !fs !exec)
+  (let* ((cc (let ((c1 (ex-which-path "cc")))
+               (if (> (len c1) 0) c1
+                 (let ((c2 (ex-which-path "gcc")))
+                   (if (> (len c2) 0) c2 (ex-which-path "clang"))))))
+         (c-path (cat dir "/host_x64.c"))
+         (_w (write-file c-path (ex-x64-host-c)))
+         (f1 (ex-run-x64-one fails0 dir aln-path c-path cc "O1" (list "-O1")))
+         (f2 (ex-run-x64-one f1 dir aln-path c-path cc "O2" (list "-O2")))
+         (f3 (ex-run-x64-one f2 dir aln-path c-path cc "Os" (list "-Os")))
+         (f4 (ex-run-x64-one f3 dir aln-path c-path cc "O2_tcr15" (list "-O2" "--lib-tc=r15"))))
+    (ex-test-x64-gc-count f4 dir cc)))
+
+;; Run one AArch64 Linux freestanding compile+link+QEMU variant; skips only link+QEMU when `skip-why` is non-empty.
+(def- ex-run-a64-one ((st i64) (dir str) (aln-path str) (s-obj str) (c-obj str) (lld str) (qemu str) (opt str) (skip-why str) (h-ok bool)) -> i64 (!io !exec)
+  (let* ((obj (cat dir "/a64_" opt ".o"))
+         (elf (cat dir "/a64_" opt ".elf"))
+         (cr (exec-argv (list "./build/alien" "--target" "aarch64-linux" "--file" aln-path "--out-obj" obj
+                       "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" opt)))
+         (s1 (chk-err st (cat "aarch64-linux " opt " compiles with --verify-ir")
+               (= (at cr 0) 0) (s/trim (out-nl-err cr))))
+         (live-nm (cat "aarch64-linux " opt " qemu-aarch64 live 17/18/20/24/32/64 params + NEON align + GC")))
+    (cond
+      ((> (len skip-why) 0) (ex-skip s1 live-nm skip-why))
+      ((not h-ok) (chk-err s1 live-nm nil "freestanding C99 harness failed to build"))
+      (t
+       (let* ((lr (if (= (at cr 0) 0) (exec-argv (list lld "-static" "-o" elf s-obj c-obj obj)) cr))
+              (xr (if (and (= (at cr 0) 0) (= (at lr 0) 0))
+                    (exec-argv (list "timeout" "30" qemu elf))
+                    lr)))
+         (chk-err s1 live-nm
+           (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "GT16_A64_ALL_OK"))
+           (s/trim (out-nl-err xr))))))))
+
+;; Format missing optional tool reason for AArch64 live legs, or "" when all three tools are available.
+(def- ex-a64-missing-why ((clang str) (lld str) (qemu str)) -> str
+  (let* ((m1 (if (= (len clang) 0) (list "clang") nil))
+         (m2 (if (= (len lld) 0) (cons "ld.lld" m1) m1))
+         (m3 (if (= (len qemu) 0) (cons "qemu-aarch64" m2) m2)))
+    (if (null m3) "" (cat (string-join (reverse m3) ", ") " not found"))))
+
+;; Group 3: Live AArch64 Linux C99 host links & executions under qemu-aarch64 at -O1, -O2, -Os.
+(def- ex-test-a64-live ((fails0 i64) (dir str) (aln-path str)) -> i64 (!io !fs !exec)
+  (let* ((clang (ex-find-tool "clang" (list "/opt/llvm/bin/clang")))
+         (lld-res (ex-find-lld))
+         (lld-bad (equal (at lld-res 0) "bad"))
+         (lld (if (equal (at lld-res 0) "ok") (at lld-res 1) ""))
+         (qemu (or (sh/find-qemu-aarch64) ""))
+         (s-path (cat dir "/start_a64.S"))
+         (c-path (cat dir "/host_a64.c"))
+         (s-obj (cat dir "/start_a64.o"))
+         (c-obj (cat dir "/host_a64.o"))
+         (_w1 (write-file s-path (a64-start-s)))
+         (_w2 (write-file c-path (ex-a64-host-c)))
+         (why (if lld-bad "" (ex-a64-missing-why clang lld qemu)))
+         (h-nm "aarch64-linux freestanding C99 harness builds (honors LLD=)"))
+    (cond
+      (lld-bad
+       (let* ((f0 (chk-err fails0 h-nm nil (cat "LLD=" (at lld-res 1) " is not executable")))
+              (f1 (ex-run-a64-one f0 dir aln-path s-obj c-obj "" qemu "-O1" "" nil))
+              (f2 (ex-run-a64-one f1 dir aln-path s-obj c-obj "" qemu "-O2" "" nil)))
+         (ex-run-a64-one f2 dir aln-path s-obj c-obj "" qemu "-Os" "" nil)))
+      ((> (len why) 0)
+       (let* ((f0 (ex-skip fails0 h-nm why))
+              (f1 (ex-run-a64-one f0 dir aln-path s-obj c-obj lld qemu "-O1" why nil))
+              (f2 (ex-run-a64-one f1 dir aln-path s-obj c-obj lld qemu "-O2" why nil)))
+         (ex-run-a64-one f2 dir aln-path s-obj c-obj lld qemu "-Os" why nil)))
+      (t
+       (let* ((r-s (exec-argv (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" s-path "-o" s-obj)))
+              (r-c (exec-argv (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" c-path "-o" c-obj)))
+              (h-ok (and (= (at r-s 0) 0) (= (at r-c 0) 0)))
+              (f0 (chk-err fails0 h-nm h-ok
+                    (cat "lld=" lld " s=" (s/trim (out-nl-err r-s)) " c=" (s/trim (out-nl-err r-c)))))
+              (f1 (ex-run-a64-one f0 dir aln-path s-obj c-obj lld qemu "-O1" "" h-ok))
+              (f2 (ex-run-a64-one f1 dir aln-path s-obj c-obj lld qemu "-O2" "" h-ok)))
+         (ex-run-a64-one f2 dir aln-path s-obj c-obj lld qemu "-Os" "" h-ok))))))
+
+;; Decode an unsigned LEB128 integer at byte offset `pos` in raw string `bs`, returning `(val . next-pos)`.
+(def- ex-uleb ((bs str) (pos i64) (val i64) (sh i64)) -> (list i64)
+  (let* ((b (char-code-at bs pos))
+         (nv (fxor val (fxshl (fxand b 127) sh))))
+    (if (= (fxand b 128) 0)
+      (list nv (+ pos 1))
+      (ex-uleb bs (+ pos 1) nv (+ sh 7)))))
+
+;; Scan all function body sizes inside a Wasm code section (id 10), returning the maximum body size in bytes.
+(def- ex-wasm-code-max ((bs str) (pos i64) (cnt i64) (mx i64)) -> i64
+  (if (<= cnt 0)
+    mx
+    (let* ((r (ex-uleb bs pos 0 0))
+           (sz (at r 0))
+           (np (at r 1)))
+      (ex-wasm-code-max bs (+ np sz) (- cnt 1) (if (> sz mx) sz mx)))))
+
+;; Find Wasm code section (id 10) in binary string `bs` and return the largest function body size, or -1.
+(def- ex-wasm-max-body-at ((bs str) (pos i64) (n i64)) -> i64
+  (if (>= pos n)
+    -1
+    (let* ((sid (char-code-at bs pos))
+           (sr (ex-uleb bs (+ pos 1) 0 0))
+           (slen (at sr 0))
+           (body (at sr 1)))
+      (if (= sid 10)
+        (let ((cr (ex-uleb bs body 0 0)))
+          (ex-wasm-code-max bs (at cr 1) (at cr 0) 0))
+        (ex-wasm-max-body-at bs (+ body slen) n)))))
+
+;; Build a runtime-arg `(cfn (+ x 0) (+ x 1) ... (+ x n-1))` Alien source for Wasm32 linear code-size verification.
+(def- ex-mk-add-args ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n)
+    (string-join (reverse acc) " ")
+    (ex-mk-add-args (+ i 1) n (cons (cat "(+ x " (str i) ")") acc))))
+
+;; Compile an n-arg runtime-valued Wasm32 extern-c call site (straight-line or loop) at -O2 and return max body size.
+(def- ex-wasm-scale-body ((dir str) (tag str) (n i64) (in-loop bool) (extra (list str))) -> i64 (!fs !exec)
+  (let* ((sp (cat dir "/scale_" tag "_" (str n) ".aln"))
+         (wp (cat dir "/scale_" tag "_" (str n) ".wasm"))
+         (src (if in-loop
+                (cat "(extern-c cfn \"cfn\" " (ex-mk-i64-params 0 n nil) " -> i64)\n"
+                     "(def entry ((k int) (x any)) -> int !ffi (if (<= k 0) x (entry (- k 1) (cfn "
+                     (ex-mk-add-args 0 n nil) "))))\n"
+                     "(export-c \"run\" entry ((k i64) (x i64)) -> i64)\n")
+                (cat "(extern-c cfn \"cfn\" " (ex-mk-i64-params 0 n nil) " -> i64)\n"
+                     "(def entry ((x any)) -> i64 !ffi (cfn " (ex-mk-add-args 0 n nil) "))\n"
+                     "(export-c \"run\" entry ((x i64)) -> i64)\n")))
+         (_w (write-file sp src))
+         (cr (exec-argv (append (list "./build/alien" "--target" "wasm32-unknown-unknown" "--file" sp "--out-obj" wp
+                               "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" "-O2") extra))))
+    (if (not (= (at cr 0) 0))
+      -1
+      (let ((bs (read-file wp)))
+        (ex-wasm-max-body-at bs 8 (len bs))))))
+
+;; Verify Wasm32 -O2 linear O(arity) scaling across 16 -> 32 -> 64 runtime args for one mode (`in-loop`, `extra`).
+(def- ex-chk-wasm-scale ((st i64) (dir str) (tag str) (in-loop bool) (extra (list str)) (label str)) -> i64 (!io !fs !exec)
+  (let* ((s16 (ex-wasm-scale-body dir tag 16 in-loop extra))
+         (s32 (ex-wasm-scale-body dir tag 32 in-loop extra))
+         (s64 (ex-wasm-scale-body dir tag 64 in-loop extra))
+         (lin-ok (and (> s16 0) (> s32 0) (> s64 0) (< s64 8500)
+                      (<= (* s32 10) (* s16 22)) (<= (* s64 10) (* s32 22)))))
+    (chk-err st label lin-ok (cat "s16=" (str s16) " s32=" (str s32) " s64=" (str s64)))))
+
+;; Run forced-GC in-loop 64-arg cold-bignum-overflow probe in one Wasm mode (EH or --wasm-no-eh).
+(def- ex-run-wasm-gc-loop ((st i64) (dir str) (node str) (tag str) (extra (list str))) -> i64 (!io !fs !exec)
+  (let* ((sp (cat dir "/gcloop_" tag ".aln"))
+         (wp (cat dir "/gcloop_" tag ".wasm"))
+         (jp (cat dir "/gcloop_" tag ".cjs"))
+         (aln (cat "(extern-c c64 \"c64\" " (ex-mk-i64-params 0 64 nil) " -> i64)\n"
+                   "(extern-c c-re \"c_re\" ((k i64)) -> i64)\n"
+                   "(def churn ((n i64) (acc (list i64))) -> i64 (if (<= n 0) (len acc) (churn (- n 1) (cons n acc))))\n"
+                   "(def cb-gc ((k int)) -> int (+ k (churn 200 nil)))\n"
+                   "(export-c \"cb_gc\" cb-gc ((k i64)) -> i64)\n"
+                   "(def ovf-loop ((n int) (x any) (tag str) (hv (vec i64)) (acc int)) -> int !ffi\n"
+                   "  (if (<= n 0)\n"
+                   "    (if (and (equal tag \"loop-ok\") (= (+ (at hv 0) (at hv 3)) 50)) acc -999)\n"
+                   "    (let* ((r (c64 " (ex-mk-add-args 0 64 nil) "))\n"
+                   "           (live-s (cat tag \"-\" (str n)))\n"
+                   "           (_rc (c-re n)))\n"
+                   "      (if (and (= r 1) (equal live-s (cat \"loop-ok-\" (str n))) (= (+ (at hv 0) (at hv 3)) 50))\n"
+                   "        (ovf-loop (- n 1) (+ x 1) (cat \"loop\" \"-ok\") (vec 10 20 30 40) (+ acc 1)) -888))))\n"
+                   "(def run-ovf ((iters int) (base any)) -> int !ffi (ovf-loop iters base (cat \"loop\" \"-ok\") (vec 10 20 30 40) 0))\n"
+                   "(export-c \"run_ovf\" run-ovf ((iters i64) (base i64)) -> i64)\n"))
+         (js (cat "const fs = require('fs');\n"
+                  "const base = (1n << 60n) - 3n;\n"
+                  "let cur = base, ex = null;\n"
+                  "ex = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {\n"
+                  "  env: {\n"
+                  "    c64(...a) {\n"
+                  "      if (a.length !== 64) return -1n;\n"
+                  "      for (let i = 0; i < 64; i++) if (a[i] !== cur + BigInt(i)) return -2n;\n"
+                  "      cur += 1n; return 1n;\n"
+                  "    },\n"
+                  "    c_re(k) { return ex.cb_gc(k); }\n"
+                  "  }\n"
+                  "}).exports;\n"
+                  "if (typeof ex.alien_wasm_gc_stress === 'function') ex.alien_wasm_gc_stress(1);\n"
+                  "if (ex.run_ovf(6n, base) !== 6n) process.exit(1);\n"
+                  "const sp = ex.alien_wasm_alloc(64);\n"
+                  "if (sp < 4096 || ex.alien_gc_stats(sp) !== 0) process.exit(2);\n"
+                  "const dv = new DataView(ex.memory.buffer);\n"
+                  "const gc = dv.getBigInt64(sp + 24, true) + dv.getBigInt64(sp + 32, true);\n"
+                  "ex.alien_wasm_free(sp, 64);\n"
+                  "if (gc <= 0n) process.exit(3);\n"
+                  "console.log('GC_LOOP_OK GC=' + gc);\n"))
+         (_w1 (write-file sp aln))
+         (_w2 (write-file jp js))
+         (cr (exec-argv (append (list "./build/alien" "--target" "wasm32-unknown-unknown" "--file" sp "--out-obj" wp
+                               "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" "-O2") extra)))
+         (s1 (chk-err st (cat "wasm32 " tag " 64-arg forced-GC loop compiles with --verify-ir")
+               (= (at cr 0) 0) (s/trim (out-nl-err cr))))
+         (live-nm (cat "wasm32 " tag " 64-arg forced-GC loop survives back-edges + cold bignum allocs + GC > 0")))
+    (if (= (len node) 0)
+      (ex-skip s1 live-nm "node not found")
+      (let ((xr (if (= (at cr 0) 0) (exec-argv (list "timeout" "30" node jp wp)) cr)))
+        (chk-err s1 live-nm
+          (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "GC_LOOP_OK"))
+          (s/trim (out-nl-err xr)))))))
+
+;; Verify Wasm32 O(arity) linear code-size scaling (straight-line + in-loop EH/no-EH), forced-GC loops, and error order.
+(def- ex-test-wasm-linear-and-err ((st i64) (dir str) (node str)) -> i64 (!io !fs !exec)
+  (let* ((f1 (ex-chk-wasm-scale st dir "straight_eh" nil nil
+               "wasm32 -O2 runtime-arg extern-c scales linearly O(arity) across 16 -> 32 -> 64 args"))
+         (f2 (ex-chk-wasm-scale f1 dir "loop_eh" t nil
+               "wasm32 -O2 in-loop runtime-arg extern-c (EH) scales linearly O(arity) across 16 -> 32 -> 64 args"))
+         (f3 (ex-chk-wasm-scale f2 dir "loop_noeh" t (list "--wasm-no-eh")
+               "wasm32 -O2 in-loop runtime-arg extern-c (--wasm-no-eh) scales linearly O(arity) across 16 -> 32 -> 64 args"))
+         (f4 (ex-run-wasm-gc-loop f3 dir node "EH" nil))
+         (f5 (ex-run-wasm-gc-loop f4 dir node "no-EH" (list "--wasm-no-eh")))
+         (ep (cat dir "/err_order20.aln"))
+         (ew (cat dir "/err_order20.wasm"))
+         (ej (cat dir "/err_order20.cjs"))
+         (esrc (cat "(extern-c c20 \"c20\" " (ex-mk-i64-params 0 20 nil) " -> i64)\n"
+                    "(def- dyn ((x any)) -> any x)\n"
+                    "(def run-err ((mode i64)) -> i64 (!ffi !try)\n"
+                    "  (let* ((bad (dyn (if (= mode 0) \"not-a-num\" \"still-not-num\")))\n"
+                    "         (r (xa-try (lambda ()\n"
+                    "              (c20 bad 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18\n"
+                    "                (if (= mode 0) (error \"arg19-first\") 19))))))\n"
+                    "    (cond\n"
+                    "      ((and (= mode 0) (vecp r) (eq (at r 0) 'err) (equal (at r 1) \"arg19-first\")) 1)\n"
+                    "      ((and (= mode 1) (vecp r) (eq (at r 0) 'err) (not (equal (at r 1) \"arg19-first\"))) 2)\n"
+                    "      (t 0))))\n"
+                    "(export-c \"run_err\" run-err ((mode i64)) -> i64)\n"))
+         (ejs (cat "const fs = require('fs');\n"
+                   "const ex = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])),\n"
+                   "  { env: { c20(...a) { return 0n; } } }).exports;\n"
+                   "if (ex.run_err(0n) !== 1n) process.exit(1);\n"
+                   "if (ex.run_err(1n) !== 2n) process.exit(2);\n"
+                   "console.log('ERR_ORDER_OK');\n"))
+         (_w1 (write-file ep esrc))
+         (_w2 (write-file ej ejs))
+         (cr (exec-argv (list "./build/alien" "--target" "wasm32-unknown-unknown" "--file" ep "--out-obj" ew
+                       "--lib" "--caps" "ffi,try" "--verify-ir" "-O2")))
+         (f6 (chk-err f5 "wasm32 20-param error-order module compiles with --verify-ir"
+               (= (at cr 0) 0) (s/trim (out-nl-err cr))))
+         (err-nm "20-param extern-c preserves left-to-right arg evaluation before marshaling errors"))
+    (if (= (len node) 0)
+      (ex-skip f6 err-nm "node not found")
+      (let ((xr (if (= (at cr 0) 0) (exec-argv (list "timeout" "30" node ej ew)) cr)))
+        (chk-err f6 err-nm
+          (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "ERR_ORDER_OK"))
+          (s/trim (out-nl-err xr)))))))
+
+;; Run one Wasm32 compile+Node execution variant and return updated failure count.
+(def- ex-run-wasm-one ((st i64) (dir str) (w-aln str) (js-path str) (node str) (opt str)) -> i64 (!io !exec)
+  (let* ((wasm (cat dir "/wasm_" opt ".wasm"))
+         (cr (exec-argv (list "./build/alien" "--target" "wasm32-unknown-unknown" "--file" w-aln
+                       "--out-obj" wasm "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" opt)))
+         (s1 (chk-err st (cat "wasm32 " opt " compiles with --verify-ir")
+               (= (at cr 0) 0) (s/trim (out-nl-err cr))))
+         (live-nm (cat "wasm32 " opt " live Node 17/18/20/24/32/64 params + real GC > 0")))
+    (if (= (len node) 0)
+      (ex-skip s1 live-nm "node not found")
+      (let ((xr (if (= (at cr 0) 0) (exec-argv (list "timeout" "30" node js-path wasm)) cr)))
+        (chk-err s1 live-nm
+          (and (= (at xr 0) 0) (s/contains (str (at xr 1)) "GT16_WASM_ALL_OK"))
+          (s/trim (out-nl-err xr)))))))
+
+;; Group 4: Live Wasm32 Node.js execution at -O1, -O2, -Os + linear O(arity) size & error-order pins.
+(def- ex-test-wasm-live ((fails0 i64) (dir str)) -> i64 (!io !fs !exec)
+  (let* ((node (ex-find-tool "node" nil))
+         (w-aln (cat dir "/gt16_wasm.aln"))
+         (js-path (cat dir "/host_wasm.cjs"))
+         (_w1 (write-file w-aln (ex-wasm-aln-src)))
+         (_w2 (write-file js-path (ex-wasm-host-js)))
+         (f1 (ex-run-wasm-one fails0 dir w-aln js-path node "-O1"))
+         (f2 (ex-run-wasm-one f1 dir w-aln js-path node "-O2"))
+         (f3 (ex-run-wasm-one f2 dir w-aln js-path node "-Os")))
+    (ex-test-wasm-linear-and-err f3 dir node)))
+
+;; Format non-negative integer `n` in lowercase hexadecimal (e.g. 504 -> "1f8").
+(def- ex-hex ((n i64) (acc str)) -> str
+  (let* ((digits "0123456789abcdef")
+         (d (sub digits (fxand n 15) (+ (fxand n 15) 1)))
+         (q (fxshr n 4))
+         (na (cat d acc)))
+    (if (= q 0) na (ex-hex q na))))
+
+;; Verify all 60 Win64 stack-arg store offsets 0x20(%rsp)..0x1f8(%rsp) appear in disassembly slice `txt`.
+(def- ex-win64-slots-ok ((txt str) (off i64)) -> str
+  (if (> off 504)
+    ""
+    (let ((needle (cat "0x" (ex-hex off "") "(%rsp)")))
+      (if (s/contains txt needle)
+        (ex-win64-slots-ok txt (+ off 8))
+        (cat "missing " needle)))))
+
+;; Verify every required substring in `needles` appears in disassembly `txt`, returning "" or the first missing item.
+(def- ex-all-present ((txt str) (needles (list str))) -> str
+  (cond
+    ((null needles) "")
+    ((s/contains txt (car needles)) (ex-all-present txt (cdr needles)))
+    (t (cat "missing '" (car needles) "'"))))
+
+;; Cross-compile aln-path for tgt at -O1, -O2, and -Os with --verify-ir and return updated failure count.
+(def- ex-comp-cross-all ((st i64) (dir str) (aln-path str) (tgt str) (ext str)) -> i64 (!io !exec)
+  (let* ((o1 (cat dir "/" tgt "_O1" ext))
+         (o2 (cat dir "/" tgt "_O2" ext))
+         (os (cat dir "/" tgt "_Os" ext))
+         (r1 (exec-argv (list "./build/alien" "--target" tgt "--file" aln-path "--out-obj" o1
+                       "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" "-O1")))
+         (r2 (exec-argv (list "./build/alien" "--target" tgt "--file" aln-path "--out-obj" o2
+                       "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" "-O2")))
+         (rs (exec-argv (list "./build/alien" "--target" tgt "--file" aln-path "--out-obj" os
+                       "--lib" "--caps" "ffi" "--strict-c-abi" "--verify-ir" "-Os"))))
+    (chk-err st (cat tgt " compiles 17/18/20/24/32/64 extern-c with --verify-ir at -O1/-O2/-Os")
+      (and (= (at r1 0) 0) (= (at r2 0) 0) (= (at rs 0) 0))
+      (cat "O1:" (s/trim (out-nl-err r1)) " O2:" (s/trim (out-nl-err r2)) " Os:" (s/trim (out-nl-err rs))))))
+
+;; Find the last occurrence of needle in txt strictly before limit in O(N) linear scan, or -1 if absent.
+(def- ex-rfind-before ((txt str) (needle str) (pos i64) (limit i64) (last i64)) -> i64
+  (let ((idx (string-find txt needle pos)))
+    (if (or (< idx 0) (>= idx limit))
+      last
+      (ex-rfind-before txt needle (+ idx 1) limit idx))))
+
+;; Extract the single llvm-objdump function disassembly block containing reloc, or "" if absent.
+(def- ex-disasm-fn-slice ((txt str) (reloc str)) -> str
+  (let ((hit (string-find txt reloc 0)))
+    (if (< hit 0)
+      ""
+      (let* ((p0 (ex-rfind-before txt "\n\n" 0 hit -1))
+             (start (if (< p0 0) 0 (+ p0 2)))
+             (p1 (string-find txt "\n\n" hit))
+             (end (if (< p1 0) (len txt) p1)))
+        (sub txt start end)))))
+
+;; Group 5: Cross-target --verify-ir + call-site-scoped ABI disassembly audits for Win64, Darwin arm64, and Android x86-64.
+(def- ex-test-cross-targets ((fails0 i64) (dir str) (aln-path str)) -> i64 (!io !fs !exec)
+  (let* ((od (ex-find-tool "llvm-objdump" (list "/opt/llvm/bin/llvm-objdump")))
+         (f1 (ex-comp-cross-all fails0 dir aln-path "x86-64-windows" ".obj"))
+         (f2 (ex-comp-cross-all f1 dir aln-path "aarch64-apple-darwin" ".o"))
+         (f3 (ex-comp-cross-all f2 dir aln-path "x86-64-linux-android" ".o"))
+         (win-nm "Win64 COFF call-site disasm verifies all 60 stack slots (0x20..0x1f8) + 0x210 frame + FP-seg + gt16_mix64")
+         (dar-nm "Darwin arm64 Mach-O call-site disasm verifies 0x140 packed frame + all packed widths/offsets + zero svc/x18")
+         (and-nm "Android x86-64 ELF64 emits gt16_mix64 with zero %gs: (tc-r15)"))
+    (if (= (len od) 0)
+      (ex-skip (ex-skip (ex-skip f3 win-nm "llvm-objdump not found") dar-nm "llvm-objdump not found")
+        and-nm "llvm-objdump not found")
+      (let* ((d-win (exec-argv (list od "-d" "-r" (cat dir "/x86-64-windows_O2.obj"))))
+             (wfn (if (= (at d-win 0) 0) (ex-disasm-fn-slice (str (at d-win 1)) "\tgt16_mix64") ""))
+             (w-miss (cond
+                       ((not (= (at d-win 0) 0)) (cat "rc=" (str (at d-win 0))))
+                       ((= (len wfn) 0) "missing gt16_mix64 call-site function slice")
+                       (t (let ((m0 (ex-win64-slots-ok wfn 32)))
+                            (if (> (len m0) 0) m0
+                              (ex-all-present wfn
+                                (list "gt16_mix64" "subq\t$0x210, %rsp" "addq\t$0x210, %rsp"
+                                      "0x200(%rsp)" "0x208(%rsp)")))))))
+             (f4 (chk-err f3 win-nm (and (= (at d-win 0) 0) (= (len w-miss) 0)) w-miss))
+             (d-dar (exec-argv (list od "-d" "-r" (cat dir "/aarch64-apple-darwin_O2.o"))))
+             (dtxt (str (at d-dar 1)))
+             (dfn (if (= (at d-dar 0) 0) (ex-disasm-fn-slice dtxt "\t_gt16_mix64") ""))
+             (d-miss (cond
+                       ((not (= (at d-dar 0) 0)) (cat "rc=" (str (at d-dar 0))))
+                       ((= (len dfn) 0) "missing _gt16_mix64 call-site function slice")
+                       (t (ex-all-present dfn
+                            (list "_gt16_mix64" "sub\tsp, sp, #0x140" "add\tsp, sp, #0x140" "[sp, #0x130]"
+                                  "stur\tw" "sturb\t" "stur\tx" "stur\td" "stur\ts"
+                                  "str\tw" "str\td" "str\ts" "strb\t"
+                                  "[sp, #0x4]" "[sp, #0x8]" "[sp, #0x20]" "[sp, #0x24]" "[sp, #0x28]"
+                                  "[sp, #0x78]" "[sp, #0x80]" "[sp, #0x84]" "[sp, #0x88]"
+                                  "[sp, #0x100]" "[sp, #0x104]" "[sp, #0x108]" "[sp, #0x110]" "[sp, #0x114]" "[sp, #0x118]")))))
+             (f5 (chk-err f4 dar-nm
+                   (and (= (at d-dar 0) 0) (= (len d-miss) 0)
+                        (not (s/contains dtxt "\tsvc\t"))
+                        (not (s/contains dtxt " x18,")) (not (s/contains dtxt ", x18")))
+                   d-miss))
+             (d-and (exec-argv (list od "-d" "-r" (cat dir "/x86-64-linux-android_O2.o"))))
+             (atxt (str (at d-and 1))))
+        (chk-err f5 and-nm
+          (and (= (at d-and 0) 0) (s/contains atxt "gt16_mix64") (not (s/contains atxt "%gs:")))
+          (cat "rc=" (str (at d-and 0)) " android tc-r15 audit failed"))))))
+
+;; Build an AIR module calling `call.ext` with `n` `(i 0)` C arguments for IRV arity-bound checks.
+(def- ex-mk-air-i0-args ((i i64) (n i64) (acc (list str))) -> str
+  (if (>= i n) (string-join (reverse acc) " ") (ex-mk-air-i0-args (+ i 1) n (cons "(i 0)" acc))))
+
+;; Group 6: alien-ir-verify (32-arg OK, 65/100-arg rejected), alien-air-eval, standard --caps ffi, and standalone checks.
+(def- ex-test-tools-and-std-ffi ((fails0 i64) (dir str) (aln-path str)) -> i64 (!io !fs !exec)
+  (let* ((air-p (cat dir "/ext32.air"))
+         (air-src
+           (cat "(air-module ext32_test\n  (attrs target-independent)\n"
+                "  (func test_ext32 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+                "                    (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)\n"
+                "                    (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64) (a21 i64) (a22 i64) (a23 i64)\n"
+                "                    (a24 f64) (a25 f64) (a26 f64) (a27 f64) (a28 f32) (a29 f32) (a30 f32) (a31 f32)) -> (i64)\n"
+                "    (attrs (effects read write alloc move hp io trap div) (caps ffi))\n"
+                "    (block entry ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64)\n"
+                "                  (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64)\n"
+                "                  (a16 i64) (a17 i64) (a18 i64) (a19 i64) (a20 i64) (a21 i64) (a22 i64) (a23 i64)\n"
+                "                  (a24 f64) (a25 f64) (a26 f64) (a27 f64) (a28 f32) (a29 f32) (a30 f32) (a31 f32))\n"
+                "      (= (r i64) (call.ext (sym c_ext32) (i 0)\n"
+                "                   a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15\n"
+                "                   a16 a17 a18 a19 a20 a21 a22 a23 a24 a25 a26 a27 a28 a29 a30 a31)\n"
+                "         (attr cap ffi))\n"
+                "      (ret r))))\n"))
+         (air65-p (cat dir "/ext65.air"))
+         (air100-p (cat dir "/ext100.air"))
+         (_w (write-file air-p air-src))
+         (_w65 (write-file air65-p
+                 (cat "(air-module m65 (func f () -> (i64) (block entry () (= (r i64) (call.ext (sym c65) (i 0) "
+                      (ex-mk-air-i0-args 0 65 nil) ")) (ret r))))\n")))
+         (_w100 (write-file air100-p
+                  (cat "(air-module m100 (func f () -> (i64) (block entry () (= (r i64) (call.ext (sym c100) (i 0) "
+                       (ex-mk-air-i0-args 0 100 nil) ")) (ret r))))\n")))
+         (r-irv (exec-argv (list "./build/alien-ir-verify" "--air-file" air-p)))
+         (f1 (chk-err fails0 "alien-ir-verify verifies 32-param mixed call.ext AIR module"
+               (= (at r-irv 0) 0) (s/trim (out-nl-err r-irv))))
+         (r-irv65 (exec-argv (list "./build/alien-ir-verify" "--air-file" air65-p)))
+         (f1b (chk-err f1 "alien-ir-verify rejects 65-param call.ext AIR module"
+                (and (not (= (at r-irv65 0) 0)) (s/contains (out-nl-err r-irv65) "arity mismatch"))
+                (s/trim (out-nl-err r-irv65))))
+         (r-irv100 (exec-argv (list "./build/alien-ir-verify" "--air-file" air100-p)))
+         (f1c (chk-err f1b "alien-ir-verify rejects 100-param call.ext AIR module"
+                (and (not (= (at r-irv100 0) 0)) (s/contains (out-nl-err r-irv100) "arity mismatch"))
+                (s/trim (out-nl-err r-irv100))))
+         (r-ae (exec-argv (list "./build/alien-air-eval" "--file" air-p "--call" "test_ext32"
+                         "--args" "(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 1.0 2.0 3.0 4.0 1.5 2.5 3.5 4.5)"
+                         "--expect-trap" "cap")))
+         (f2 (chk-err f1c "alien-air-eval traps cleanly with cap on 32-param call.ext"
+               (= (at r-ae 0) 0) (s/trim (out-nl-err r-ae))))
+         (r-std (exec-argv (list "./build/alien" "--file" aln-path "--out-obj" (cat dir "/std_ffi.o")
+                          "--lib" "--caps" "ffi" "--verify-ir" "-O2")))
+         (f3 (chk-err f2 "standard --lib --caps ffi (non-strict) compiles 17..64 extern-c with --verify-ir"
+               (= (at r-std 0) 0) (s/trim (out-nl-err r-std))))
+         (sa-src (cat "(extern-c c20 \"gt16_sa20\" " (ex-mk-i64-params 0 20 nil) " -> i64)\n"
+                      "(def main () -> i64 !ffi (c20 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20))\n"))
+         (r-sa (ex-compile-src dir "sa20" sa-src (list "--caps" "ffi" "--verify-ir" "-O2"))))
+    (chk-err f3 "standalone --out-obj --caps ffi compiles 20-param extern-c with --verify-ir"
+      (= (at r-sa 0) 0) (s/trim (out-nl-err r-sa)))))
+
+;; Entry point: run all 6 groups in a private scratch directory and remove it before exiting.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_extgt16_" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (aln-path (cat dir "/gt16_native.aln"))
+         (_w (write-file aln-path (ex-native-aln-src)))
+         (f1 (ex-test-validation 0 dir))
+         (f2 (ex-test-x64-live f1 dir aln-path))
+         (f3 (ex-test-a64-live f2 dir aln-path))
+         (f4 (ex-test-wasm-live f3 dir))
+         (f5 (ex-test-cross-targets f4 dir aln-path))
+         (f6 (ex-test-tools-and-std-ffi f5 dir aln-path))
+         (_rm (exec-argv (list "rm" "-rf" dir))))
+    (if (= f6 0)
+      (progn (print "=== extern_c_gt16_params_test: ALL PASSED ===") 0)
+      (progn (print-err (cat "=== extern_c_gt16_params_test: " (str f6) " FAILED ===")) 1))))

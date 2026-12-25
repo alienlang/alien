@@ -1,0 +1,928 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/freestanding/alien_s_wasm32_addr_guard_test.aln
+;;; End-to-end adversarial soundness, differential parity, verifier, and code-density tests for
+;;; freestanding Typed Alien-S `wasm32-none` address-guard optimization:
+;;;   1. Unrolled 4x FP/SIMD ML kernels (`dot_f32_4x`, `axpy_f32_4x`, `rmsnorm_f32_4x`,
+;;;      `softmax_max_scale_4x`, `matmul_f32_4r`, `q8_block_sum_u8`):
+;;;      - `-Os` linked `.wasm` density & `unreachable` reduction (private `$__xa_c`,
+;;;        `0 br_table`, non-zero `v128.load`/`v128.store` memarg offsets `16`/`32`/`48`,
+;;;        dramatic reduction in static `unreachable` and linked size).
+;;;      - `-O2` inline guard sharing, zero calls, non-zero `v128` memarg offsets.
+;;;      - Live differential execution parity (`-O2` == `-Os` == reference) across `n = 0,1,7,16,17,35,64`.
+;;;      - Independent `alien-ir-verify --verify-wasm-fs` on every `.o` and linked `.wasm`.
+;;;   2. Adversarial soundness negative & boundary tests (live Node.js across `-O2` and `-Os`):
+;;;      - `base = 0xFFFFFFF0, off = 0x20` MUST trap (scalar, `v.load`, `v.store`, affine `off + K`).
+;;;      - `base = 0x1000, idx = -1, scale = 4, disp = 4` MUST NOT false-trap (exact value at `0x1000`).
+;;;      - `idx = 0x4000000000000000` (`2^62`), `scale = 4` (64-bit wraparound) and
+;;;        `idx = 0x3FFFFFFFFFFFFFFF`, `scale = 4, disp = 4` match exact 64-bit semantics.
+;;;      - Relative affine folding with negative induction root (`wo = -2, wo + 2 = 0, wo + 18 = 16`
+;;;        succeeds; `wo = -20, base = 0` traps on first access).
+;;;      - Proven-u32 range rules (`and`, `shr >= 32`, `urem`, `zext`, `select`, `ult`/`ule`) emit
+;;;        native `i32.add` with zero wraparound guards and exact boundary results.
+;;;      - Small `< 6` dynamic guard module, single-export threshold sweep (`k = 1..7`), exact
+;;;        zero-confound inline `-Os` control (`guard5_ctrl`, `guard6_ctrl`, normal + 95-byte &
+;;;        105-byte basenames), AND 6-fn x 1-guard single-export `--gc-sections` under `-Os` keep
+;;;        inline guards for `k < 6` and outline for `k >= 6` with strictly `< 0 B` vs inline both
+;;;        unstripped and `--strip-all`.
+;;;   3. `--trap-mode sym:NAME` + committed non-leaf `local-buf` frames: SP restored (0 B drift)
+;;;      and external trap handler invoked on OOB/wraparound for both scalar and `v.load`/`v.store`.
+;;;   4. Uncommitted leaf `local-buf` frame (`framed` with 3 guards + `framed6` with 6 guards,
+;;;      `fsz > 0`): `-Os` disables outlining even at `>= 6` dynamic guards, and all 3 `framed`
+;;;      wraparound checks independently exercise `x`/`y`/`z` with in-bounds base `0x2000`.
+
+(import sh :as sh)
+(import str :as s)
+
+(def- ag-check ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+(def- ag-bin ((env str) (rel str)) -> str (!fs-ro !exec)
+  (let ((v (sh/getenv env))) (if (and (stringp v) (fx> (len v) 0) (sh/file-p v)) v rel)))
+
+(def- ag-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let ((r (sys-exec argv "")))
+    (if (fx= (at r 0) 0)
+      (progn (ag-check label t) (cat (at r 1) (at r 2)))
+      (error (cat "[FAIL] " label " (rc=" (str (at r 0)) "):\n" (at r 1) (at r 2))))))
+
+(def- ag-find-tool ((env str) (names (list str))) -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv env)))
+    (if (and (stringp ev) (fx> (len ev) 0) (sh/safe-exe-p ev))
+      ev
+      (ag-find-which names))))
+
+(def- ag-find-which ((names (list str))) -> str (!fs-ro !exec)
+  (if (null names) ""
+    (let ((w (sh/which (car names))))
+      (if (and (stringp w) (sh/safe-exe-p w)) w (ag-find-which (cdr names))))))
+
+;; ---------------------------------------------------------------------------
+;; Minimal Wasm32 Bytecode Auditor (ULEB128, sections, opcodes, SIMD memargs)
+;; ---------------------------------------------------------------------------
+
+(def- ag-rd-uleb-loop ((bs str) (pos i64) (lim i64) (val i64) (sh i64)) -> (vec i64)
+  (if (or (fx>= pos lim) (fx> sh 35))
+    (error "truncated uleb128 in wasm audit")
+    (let* ((b (byte bs pos)) (v (fxor val (fxshl (fxand b 127) sh))))
+      (if (fx= (fxand b 128) 0)
+        (vec v (fx+ pos 1))
+        (ag-rd-uleb-loop bs (fx+ pos 1) lim v (fx+ sh 7))))))
+
+(def- ag-rd-uleb ((bs str) (pos i64) (lim i64)) -> (vec i64)
+  (ag-rd-uleb-loop bs pos lim 0 0))
+
+(def- ag-skip-sleb ((bs str) (pos i64) (lim i64)) -> i64
+  (cond
+    ((fx>= pos lim) (error "truncated sleb128 in wasm audit"))
+    ((fx= (fxand (byte bs pos) 128) 0) (fx+ pos 1))
+    (t (ag-skip-sleb bs (fx+ pos 1) lim))))
+
+(def- ag-skip-n-ulebs ((bs str) (pos i64) (lim i64) (k i64)) -> i64
+  (if (fx<= k 0) pos (ag-skip-n-ulebs bs (at (ag-rd-uleb bs pos lim) 1) lim (fx- k 1))))
+
+(def- ag-find-sec ((bs str) (pos i64) (n i64) (want i64)) -> (vec i64)
+  (if (fx>= pos n) (vec -1 -1)
+    (let* ((sid (byte bs pos)) (lr (ag-rd-uleb bs (fx+ pos 1) n))
+           (p0 (at lr 1)) (p1 (fx+ p0 (at lr 0))))
+      (if (fx= sid want) (vec p0 p1) (ag-find-sec bs p1 n want)))))
+
+(def- ag-skip-lruns ((bs str) (pos i64) (end i64) (rem i64)) -> i64
+  (if (fx<= rem 0) pos
+    (let ((r1 (ag-rd-uleb bs pos end))) (ag-skip-lruns bs (fx+ (at r1 1) 1) end (fx- rem 1)))))
+
+;; Walk one Wasm function body accumulating (list unr brt cls a32 . rev-v128-nz-offs).
+(def- ag-scan-body ((bs str) (pos i64) (end i64) (unr i64) (brt i64) (cls i64) (a32 i64) (soffs (list i64))) -> (list i64)
+  (if (fx>= pos end) (cons unr (cons brt (cons cls (cons a32 soffs))))
+    (let ((op (byte bs pos)) (p1 (fx+ pos 1)))
+      (cond
+        ((fx= op 0) (ag-scan-body bs p1 end (fx+ unr 1) brt cls a32 soffs))
+        ((fx= op 106) (ag-scan-body bs p1 end unr brt cls (fx+ a32 1) soffs))
+        ((or (fx= op 2) (fx= op 3) (fx= op 4)) (ag-scan-body bs (fx+ p1 1) end unr brt cls a32 soffs))
+        ((fx= op 16) (ag-scan-body bs (at (ag-rd-uleb bs p1 end) 1) end unr brt (fx+ cls 1) a32 soffs))
+        ((or (fx= op 12) (fx= op 13) (fx= op 18) (fx= op 32) (fx= op 33) (fx= op 34) (fx= op 35) (fx= op 36) (fx= op 63) (fx= op 64))
+         (ag-scan-body bs (at (ag-rd-uleb bs p1 end) 1) end unr brt cls a32 soffs))
+        ((or (fx= op 17) (fx= op 19))
+         (let ((r1 (ag-rd-uleb bs p1 end))) (ag-scan-body bs (at (ag-rd-uleb bs (at r1 1) end) 1) end unr brt cls a32 soffs)))
+        ((fx= op 14)
+         (let* ((cnt (ag-rd-uleb bs p1 end)) (p2 (ag-skip-n-ulebs bs (at cnt 1) end (fx+ (at cnt 0) 1))))
+           (ag-scan-body bs p2 end unr (fx+ brt 1) cls a32 soffs)))
+        ((and (fx>= op 40) (fx<= op 62))
+         (let ((r1 (ag-rd-uleb bs p1 end))) (ag-scan-body bs (at (ag-rd-uleb bs (at r1 1) end) 1) end unr brt cls a32 soffs)))
+        ((or (fx= op 65) (fx= op 66)) (ag-scan-body bs (ag-skip-sleb bs p1 end) end unr brt cls a32 soffs))
+        ((fx= op 67) (ag-scan-body bs (fx+ p1 4) end unr brt cls a32 soffs))
+        ((fx= op 68) (ag-scan-body bs (fx+ p1 8) end unr brt cls a32 soffs))
+        ((fx= op 252)
+         (let* ((sr (ag-rd-uleb bs p1 end)) (sub (at sr 0)) (p2 (at sr 1)))
+           (cond ((fx<= sub 7) (ag-scan-body bs p2 end unr brt cls a32 soffs))
+                 ((or (fx= sub 10) (fx= sub 12)) (ag-scan-body bs (fx+ p2 2) end unr brt cls a32 soffs))
+                 ((fx= sub 11) (ag-scan-body bs (fx+ p2 1) end unr brt cls a32 soffs))
+                 (t (ag-scan-body bs (at (ag-rd-uleb bs p2 end) 1) end unr brt cls a32 soffs)))))
+        ((fx= op 253)
+         (let* ((sr (ag-rd-uleb bs p1 end)) (sub (at sr 0)) (p2 (at sr 1)))
+           (cond
+             ((or (fx<= sub 11) (fx= sub 92) (fx= sub 93))
+              (let* ((r1 (ag-rd-uleb bs p2 end)) (r2 (ag-rd-uleb bs (at r1 1) end))
+                     (off (at r2 0))
+                     (so1 (if (and (or (fx= sub 0) (fx= sub 11)) (fx> off 0)) (cons off soffs) soffs)))
+                (ag-scan-body bs (at r2 1) end unr brt cls a32 so1)))
+             ((or (fx= sub 12) (fx= sub 13)) (ag-scan-body bs (fx+ p2 16) end unr brt cls a32 soffs))
+             ((and (fx>= sub 21) (fx<= sub 34)) (ag-scan-body bs (fx+ p2 1) end unr brt cls a32 soffs))
+             ((and (fx>= sub 84) (fx<= sub 91))
+              (let* ((r1 (ag-rd-uleb bs p2 end)) (r2 (ag-rd-uleb bs (at r1 1) end)))
+                (ag-scan-body bs (fx+ (at r2 1) 1) end unr brt cls a32 soffs)))
+             (t (ag-scan-body bs p2 end unr brt cls a32 soffs)))))
+        (t (ag-scan-body bs p1 end unr brt cls a32 soffs))))))
+
+(def- ag-scan-code-loop ((bs str) (pos i64) (lim i64) (rem i64) (unr i64) (brt i64) (cls i64) (a32 i64) (soffs (list i64))) -> (list i64)
+  (if (fx<= rem 0) (cons unr (cons brt (cons cls (cons a32 (reverse soffs)))))
+    (let* ((sr (ag-rd-uleb bs pos lim)) (b0 (at sr 1)) (b1 (fx+ b0 (at sr 0)))
+           (lc (ag-rd-uleb bs b0 b1)) (p0 (ag-skip-lruns bs (at lc 1) b1 (at lc 0)))
+           (r (ag-scan-body bs p0 b1 unr brt cls a32 soffs)))
+      (ag-scan-code-loop bs b1 lim (fx- rem 1) (car r) (car (cdr r)) (car (cdr (cdr r)))
+        (car (cdr (cdr (cdr r)))) (cdr (cdr (cdr (cdr r))))))))
+
+;; Audit Wasm binary: returns #(total-bytes code-bytes nfuncs unreach br-tables calls i32-adds simd-nz-offs).
+(def- ag-audit-wasm ((path str)) -> (vec i64) !fs-ro
+  (let* ((bs (read-file path)) (sp (ag-find-sec bs 8 (len bs) 10))
+         (p0 (at sp 0)) (p1 (at sp 1)))
+    (if (fx< p0 0) (vec (len bs) 0 0 0 0 0 0 0)
+      (let* ((cr (ag-rd-uleb bs p0 p1))
+             (r (ag-scan-code-loop bs (at cr 1) p1 (at cr 0) 0 0 0 0 nil))
+             (so (cdr (cdr (cdr (cdr r))))))
+        (vec (len bs) (fx- p1 p0) (at cr 0) (car r) (car (cdr r)) (car (cdr (cdr r)))
+          (car (cdr (cdr (cdr r)))) (len so))))))
+
+;; Return exact forward list of all nonzero v128.load/v128.store memarg.offset values in bytecode order.
+(def- ag-audit-v128-offs ((path str)) -> (list i64) !fs-ro
+  (let* ((bs (read-file path)) (sp (ag-find-sec bs 8 (len bs) 10))
+         (p0 (at sp 0)) (p1 (at sp 1)))
+    (if (fx< p0 0) nil
+      (let* ((cr (ag-rd-uleb bs p0 p1))
+             (r (ag-scan-code-loop bs (at cr 1) p1 (at cr 0) 0 0 0 0 nil)))
+        (cdr (cdr (cdr (cdr r))))))))
+
+(def- ag-expected-ml-v128-offs () -> (list i64)
+  '(16 16 32 32 48 48
+    16 16 16 32 32 32 48 48 48
+    16 32 48
+    16 16 16 32 32 32 48 48 48
+    16 32 48
+    16 16 32 32 48 48
+    16 16
+    16 4 20))
+
+;; ---------------------------------------------------------------------------
+;; Test Fixtures (Typed Alien-S)
+;; ---------------------------------------------------------------------------
+
+(def- ag-ml-bench-src () -> str
+  (bytes-concat (list
+    "(def dot_f32_4x ((x (slice f32)) (y (slice f32)) (n i64)) -> f32\n"
+    "  (let ((a0 v128 (v128-splat-f32 0.0)) (a1 v128 (v128-splat-f32 0.0))\n"
+    "        (a2 v128 (v128-splat-f32 0.0)) (a3 v128 (v128-splat-f32 0.0))\n"
+    "        (i i64 0) (tail f32 0.0))\n"
+    "    (while (<= (+ i 16) n)\n"
+    "      (set! a0 (v128-f32x4-add a0 (v128-f32x4-mul (load-v128 x i) (load-v128 y i))))\n"
+    "      (set! a1 (v128-f32x4-add a1 (v128-f32x4-mul (load-v128 x (+ i 4)) (load-v128 y (+ i 4)))))\n"
+    "      (set! a2 (v128-f32x4-add a2 (v128-f32x4-mul (load-v128 x (+ i 8)) (load-v128 y (+ i 8)))))\n"
+    "      (set! a3 (v128-f32x4-add a3 (v128-f32x4-mul (load-v128 x (+ i 12)) (load-v128 y (+ i 12)))))\n"
+    "      (set! i (+ i 16)))\n"
+    "    (while (< i n)\n"
+    "      (set! tail (f32+ tail (f32* (load-f32 x i) (load-f32 y i))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return (f32+ tail (v128-f32x4-hsum (v128-f32x4-add (v128-f32x4-add a0 a1) (v128-f32x4-add a2 a3)))))))\n"
+    "(def axpy_f32_4x ((dst (slice f32 mut)) (x (slice f32)) (alpha f32) (n i64)) -> i64\n"
+    "  (let ((va v128 (v128-splat-f32 alpha)) (i i64 0))\n"
+    "    (while (<= (+ i 16) n)\n"
+    "      (put-v128! dst i (v128-f32x4-add (load-v128 dst i) (v128-f32x4-mul va (load-v128 x i))))\n"
+    "      (put-v128! dst (+ i 4) (v128-f32x4-add (load-v128 dst (+ i 4)) (v128-f32x4-mul va (load-v128 x (+ i 4)))))\n"
+    "      (put-v128! dst (+ i 8) (v128-f32x4-add (load-v128 dst (+ i 8)) (v128-f32x4-mul va (load-v128 x (+ i 8)))))\n"
+    "      (put-v128! dst (+ i 12) (v128-f32x4-add (load-v128 dst (+ i 12)) (v128-f32x4-mul va (load-v128 x (+ i 12)))))\n"
+    "      (set! i (+ i 16)))\n"
+    "    (while (< i n)\n"
+    "      (put-f32! dst i (f32+ (load-f32 dst i) (f32* alpha (load-f32 x i))))\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n"
+    "(def rmsnorm_f32_4x ((out (slice f32 mut)) (x (slice f32)) (w (slice f32)) (eps f32) (n i64)) -> f32\n"
+    "  (let ((s0 v128 (v128-splat-f32 0.0)) (s1 v128 (v128-splat-f32 0.0))\n"
+    "        (s2 v128 (v128-splat-f32 0.0)) (s3 v128 (v128-splat-f32 0.0)) (i i64 0) (ss f32 0.0))\n"
+    "    (while (<= (+ i 16) n)\n"
+    "      (let ((v0 v128 (load-v128 x i)) (v1 v128 (load-v128 x (+ i 4)))\n"
+    "            (v2 v128 (load-v128 x (+ i 8))) (v3 v128 (load-v128 x (+ i 12))))\n"
+    "        (set! s0 (v128-f32x4-add s0 (v128-f32x4-mul v0 v0)))\n"
+    "        (set! s1 (v128-f32x4-add s1 (v128-f32x4-mul v1 v1)))\n"
+    "        (set! s2 (v128-f32x4-add s2 (v128-f32x4-mul v2 v2)))\n"
+    "        (set! s3 (v128-f32x4-add s3 (v128-f32x4-mul v3 v3))))\n"
+    "      (set! i (+ i 16)))\n"
+    "    (set! ss (v128-f32x4-hsum (v128-f32x4-add (v128-f32x4-add s0 s1) (v128-f32x4-add s2 s3))))\n"
+    "    (while (< i n) (let ((v f32 (load-f32 x i))) (set! ss (f32+ ss (f32* v v)))) (set! i (+ i 1)))\n"
+    "    (let* ((inv f32 (f32/ (f32 1.0) (f32-sqrt (f32+ (f32/ ss (i64->f32 n)) eps))))\n"
+    "           (vinv v128 (v128-splat-f32 inv)))\n"
+    "      (set! i 0)\n"
+    "      (while (<= (+ i 16) n)\n"
+    "        (put-v128! out i (v128-f32x4-mul (v128-f32x4-mul (load-v128 x i) vinv) (load-v128 w i)))\n"
+    "        (put-v128! out (+ i 4) (v128-f32x4-mul (v128-f32x4-mul (load-v128 x (+ i 4)) vinv) (load-v128 w (+ i 4))))\n"
+    "        (put-v128! out (+ i 8) (v128-f32x4-mul (v128-f32x4-mul (load-v128 x (+ i 8)) vinv) (load-v128 w (+ i 8))))\n"
+    "        (put-v128! out (+ i 12) (v128-f32x4-mul (v128-f32x4-mul (load-v128 x (+ i 12)) vinv) (load-v128 w (+ i 12))))\n"
+    "        (set! i (+ i 16)))\n"
+    "      (while (< i n) (put-f32! out i (f32* (f32* (load-f32 x i) inv) (load-f32 w i))) (set! i (+ i 1)))\n"
+    "      (return inv))))\n"
+    "(def softmax_max_scale_4x ((out (slice f32 mut)) (x (slice f32)) (n i64)) -> f32\n"
+    "  (if (<= n 0) (return 0.0))\n"
+    "  (let ((mx f32 (load-f32 x 0)) (vmx v128 (v128-splat-f32 (load-f32 x 0))) (i i64 0))\n"
+    "    (while (<= (+ i 16) n)\n"
+    "      (set! vmx (v128-f32x4-max vmx (load-v128 x i)))\n"
+    "      (set! vmx (v128-f32x4-max vmx (load-v128 x (+ i 4))))\n"
+    "      (set! vmx (v128-f32x4-max vmx (load-v128 x (+ i 8))))\n"
+    "      (set! vmx (v128-f32x4-max vmx (load-v128 x (+ i 12))))\n"
+    "      (set! i (+ i 16)))\n"
+    "    (set! mx (f32-max (f32-max (v128-f32x4-extract vmx 0) (v128-f32x4-extract vmx 1))\n"
+    "                      (f32-max (v128-f32x4-extract vmx 2) (v128-f32x4-extract vmx 3))))\n"
+    "    (while (< i n) (set! mx (f32-max mx (load-f32 x i))) (set! i (+ i 1)))\n"
+    "    (let ((vsub v128 (v128-splat-f32 mx)))\n"
+    "      (set! i 0)\n"
+    "      (while (<= (+ i 16) n)\n"
+    "        (put-v128! out i (v128-f32x4-sub (load-v128 x i) vsub))\n"
+    "        (put-v128! out (+ i 4) (v128-f32x4-sub (load-v128 x (+ i 4)) vsub))\n"
+    "        (put-v128! out (+ i 8) (v128-f32x4-sub (load-v128 x (+ i 8)) vsub))\n"
+    "        (put-v128! out (+ i 12) (v128-f32x4-sub (load-v128 x (+ i 12)) vsub))\n"
+    "        (set! i (+ i 16)))\n"
+    "      (while (< i n) (put-f32! out i (f32- (load-f32 x i) mx)) (set! i (+ i 1)))\n"
+    "      (return mx))))\n"
+    "(def matmul_f32_4r ((w (slice f32)) (x (slice f32)) (out (slice f32 mut)) (rows i64) (cols i64)) -> i64\n"
+    "  (let ((r i64 0))\n"
+    "    (while (< r rows)\n"
+    "      (let ((base i64 (* r cols)) (a0 v128 (v128-splat-f32 0.0)) (a1 v128 (v128-splat-f32 0.0))\n"
+    "            (c i64 0) (s f32 0.0))\n"
+    "        (while (<= (+ c 8) cols)\n"
+    "          (set! a0 (v128-f32x4-add a0 (v128-f32x4-mul (load-v128 w (+ base c)) (load-v128 x c))))\n"
+    "          (set! a1 (v128-f32x4-add a1 (v128-f32x4-mul (load-v128 w (+ base (+ c 4))) (load-v128 x (+ c 4)))))\n"
+    "          (set! c (+ c 8)))\n"
+    "        (set! s (v128-f32x4-hsum (v128-f32x4-add a0 a1)))\n"
+    "        (while (< c cols) (set! s (f32+ s (f32* (load-f32 w (+ base c)) (load-f32 x c)))) (set! c (+ c 1)))\n"
+    "        (put-f32! out r s))\n"
+    "      (set! r (+ r 1)))\n"
+    "    (return rows)))\n"
+    "(def q8_block_sum_u8 ((wb (slice u8)) (ab (slice u8 mut)) (nb i64)) -> i64\n"
+    "  (let ((b i64 0) (tot i64 0))\n"
+    "    (while (< b nb)\n"
+    "      (let ((wo i64 (* b 34)) (ao i64 (* b 36)))\n"
+    "        (let ((w0 v128 (load-v128 wb (+ wo 2))) (w1 v128 (load-v128 wb (+ wo 18)))\n"
+    "              (a0 v128 (load-v128 ab (+ ao 4))) (a1 v128 (load-v128 ab (+ ao 20))))\n"
+    "          (let ((ws i64 (load-u16 wb wo)) (as i64 (load-u16 ab ao))\n"
+    "                (m0 v128 (v128-u8x16-min w0 a0)) (m1 v128 (v128-u8x16-max w1 a1)))\n"
+    "            (set! tot (+ tot (+ ws (+ as (+ (load-u8 wb (+ wo 2)) (load-u8 ab (+ ao 4)))))))\n"
+    "            (put-v128! ab (+ ao 4) (v128-u8x16-add-sat m0 m1))\n"
+    "            (put-v128! ab (+ ao 20) (v128-u8x16-sub-sat m0 m1)))))\n"
+    "      (set! b (+ b 1)))\n"
+    "    (return tot)))\n")))
+
+(def- ag-soundness-src () -> str
+  (bytes-concat (list
+    ;; 1. Scalar wraparound near 0xFFFFFFFF (base = 0xFFFFFFF0, off = 0x20 MUST trap)
+    "(def sc_wrap_u32 ((p (ptr u8)) (off i64)) -> i64\n"
+    "  (return (ptr-load-u8 p off)))\n"
+    ;; 2. Affine off + K wraparound (base = 0xFFFFFFF0, off = 0x10 -> off + 16 = 0x20 MUST trap)
+    "(def sc_wrap_affine ((p (ptr u8)) (off i64)) -> i64\n"
+    "  (let ((a i64 (ptr-load-u8 p off))\n"
+    "        (b i64 (ptr-load-u8 p (+ off 16))))\n"
+    "    (return (+ a b))))\n"
+    ;; 3. SIMD v.load + v.store wraparound & dominated reuse
+    "(def vec_wrap_load ((p (ptr f32)) (idx i64)) -> f32\n"
+    "  (let ((v0 v128 (ptr-load-v128 p idx))\n"
+    "        (v1 v128 (ptr-load-v128 p (+ idx 4))))\n"
+    "    (return (v128-f32x4-hsum (v128-f32x4-add v0 v1)))))\n"
+    "(def vec_wrap_store ((p (ptr f32 mut)) (idx i64) (val f32)) -> i64\n"
+    "  (let ((v v128 (v128-splat-f32 val)))\n"
+    "    (ptr-put-v128! p idx v)\n"
+    "    (ptr-put-v128! p (+ idx 4) v)\n"
+    "    (return 1)))\n"
+    ;; 4. Negative index cancelled by +disp: base = 0x1000, idx = -1, scale = 4, disp = 4 -> ea = 0x1000 (MUST NOT trap!)
+    ;;    Also tests idx = 0x3FFFFFFFFFFFFFFF (2^62 - 1), scale = 4, disp = 4 -> ea = 0x1000 (MUST NOT trap!)
+    ;;    And idx = 0x4000000000000000 (2^62), scale = 4 -> idx*4 == 0 (mod 2^64), ea = 0x1004 (MUST NOT trap!)
+    "(def idx_neg_cancel ((p (ptr u32)) (idx i64)) -> i64\n"
+    "  (return (ptr-load-u32 p (+ idx 1))))\n"
+    "(def idx_neg_cancel_b ((p (ptr u8)) (idx i64)) -> i64\n"
+    "  (return (ptr-load-u8 p (+ (* idx 4) 4))))\n"
+    ;; 5. Dominated relative affine fold with negative wo: wo = -2 -> wo+2 = 0, wo+18 = 16 (MUST NOT false-trap!)
+    ;;    And wo = -20, base = 0 -> wo+2 = -18 (MUST trap on first load!)
+    "(def rel_neg_pair ((p (ptr u8)) (wo i64)) -> i64\n"
+    "  (let ((a i64 (ptr-load-u8 p (+ wo 2)))\n"
+    "        (b i64 (ptr-load-u8 p (+ wo 18))))\n"
+    "    (return (+ a b))))\n"
+    ;; 6. Proven-u32 range rules: masked/shr/urem/select offsets
+    "(def u32_range_native ((p (ptr u8)) (x i64) (flag i64)) -> i64\n"
+    "  (let* ((a i64 (bit-and x 255))\n"
+    "         (b i64 (shr x 56))\n"
+    "         (c i64 (urem x 64))\n"
+    "         (d i64 (if (= flag 0) a b))\n"
+    "         (off i64 (+ (+ d c) 4)))\n"
+    "    (return (ptr-load-u8 p off))))\n"
+    ;; 7. Proven-u32 sum (base < 100000 and off < 100000 -> sum < 200000 <= u32_max -> native i32.add, 0 guards)
+    "(def u32_sum_direct ((p (ptr u8)) (raw_off i64)) -> i64\n"
+    "  (if (or (u>= (ptr-addr p) 100000) (u>= raw_off 100000)) (return -1))\n"
+    "  (return (ptr-load-u8 p raw_off)))\n")))
+
+(def- ag-few-guards-src () -> str
+  (bytes-concat (list
+    ;; Only 1 dynamic guard -> under -Os must NOT emit $__xa_c (threshold >= 6 per fn)
+    "(def one_dyn_load ((p (ptr u8)) (off i64)) -> i64\n"
+    "  (return (ptr-load-u8 p off)))\n")))
+
+(def- ag-gc6-guards-src () -> str
+  (bytes-concat (list
+    ;; 6 functions with 1 dynamic guard each (6 total module-wide, < 6 per fn) -> must stay inline
+    ;; so single-export wasm-ld --gc-sections incurs 0 B size regression vs single-fn inline -Os.
+    "(def one_dyn_load ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n"
+    "(def one_dyn_load_b ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n"
+    "(def one_dyn_load_c ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n"
+    "(def one_dyn_load_d ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n"
+    "(def one_dyn_load_e ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n"
+    "(def one_dyn_load_f ((p (ptr u8)) (off i64)) -> i64 (return (ptr-load-u8 p off)))\n")))
+
+(def- ag-thresh-src () -> str
+  (bytes-concat (list
+    "(def guard1 ((p (ptr u8)) (x0 i64)) -> i64\n"
+    "  (return (ptr-load-u8 p x0)))\n"
+    "(def guard2 ((p (ptr u8)) (x0 i64) (x1 i64)) -> i64\n"
+    "  (return (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1))))\n"
+    "(def guard3 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64)) -> i64\n"
+    "  (return (+ (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1)) (ptr-load-u8 p x2))))\n"
+    "(def guard4 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64)) -> i64\n"
+    "  (return (+ (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1)) (+ (ptr-load-u8 p x2) (ptr-load-u8 p x3)))))\n"
+    "(def guard5 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)) -> i64\n"
+    "  (return (+ (+ (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1)) (+ (ptr-load-u8 p x2) (ptr-load-u8 p x3)))\n"
+    "             (ptr-load-u8 p x4))))\n"
+    "(def guard6 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64)) -> i64\n"
+    "  (return (+ (+ (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1)) (+ (ptr-load-u8 p x2) (ptr-load-u8 p x3)))\n"
+    "             (+ (ptr-load-u8 p x4) (ptr-load-u8 p x5)))))\n"
+    "(def guard7 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64) (x6 i64)) -> i64\n"
+    "  (return (+ (+ (+ (ptr-load-u8 p x0) (ptr-load-u8 p x1)) (+ (ptr-load-u8 p x2) (ptr-load-u8 p x3)))\n"
+    "             (+ (+ (ptr-load-u8 p x4) (ptr-load-u8 p x5)) (ptr-load-u8 p x6)))))\n"
+    ;; Exact zero-confound inline control: p non-null & xi masked non-negative -> 0 trap-sinking diff between -Os and -O2.
+    "(def guard5_ctrl ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)) -> i64\n"
+    "  (if (ptr-null? p) (return 0))\n"
+    "  (let* ((y0 i64 (bit-and x0 9223372036854775807)) (y1 i64 (bit-and x1 9223372036854775807))\n"
+    "         (y2 i64 (bit-and x2 9223372036854775807)) (y3 i64 (bit-and x3 9223372036854775807))\n"
+    "         (y4 i64 (bit-and x4 9223372036854775807)))\n"
+    "    (return (+ (+ (+ (ptr-load-u8 p y0) (ptr-load-u8 p y1)) (+ (ptr-load-u8 p y2) (ptr-load-u8 p y3)))\n"
+    "               (ptr-load-u8 p y4)))))\n"
+    "(def guard6_ctrl ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64)) -> i64\n"
+    "  (if (ptr-null? p) (return 0))\n"
+    "  (let* ((y0 i64 (bit-and x0 9223372036854775807)) (y1 i64 (bit-and x1 9223372036854775807))\n"
+    "         (y2 i64 (bit-and x2 9223372036854775807)) (y3 i64 (bit-and x3 9223372036854775807))\n"
+    "         (y4 i64 (bit-and x4 9223372036854775807)) (y5 i64 (bit-and x5 9223372036854775807)))\n"
+    "    (return (+ (+ (+ (ptr-load-u8 p y0) (ptr-load-u8 p y1)) (+ (ptr-load-u8 p y2) (ptr-load-u8 p y3)))\n"
+    "               (+ (ptr-load-u8 p y4) (ptr-load-u8 p y5))))))\n")))
+
+(def- ag-framed-src () -> str
+  (bytes-concat (list
+    ;; Uncommitted leaf local-buf frames (fsz = 64 > 0, no AIR calls) with 3 and 6 dynamic guards:
+    ;; -Os MUST NOT outline calls to $__xa_c across an uncommitted leaf frame!
+    "(def framed ((p (ptr u8)) (x i64) (y i64) (z i64)) -> i64\n"
+    "  (local-buf b 64)\n"
+    "  (put-u8! b 0 7)\n"
+    "  (let* ((a0 i64 (ptr-load-u8 p x))\n"
+    "         (a1 i64 (ptr-load-u8 p y))\n"
+    "         (a2 i64 (ptr-load-u8 p z)))\n"
+    "    (put-u8! b 1 (bit-and (+ a0 (+ a1 a2)) 255))\n"
+    "    (return (+ (load-u8 b 0) (load-u8 b 1)))))\n"
+    "(def framed6 ((p (ptr u8)) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (x5 i64)) -> i64\n"
+    "  (local-buf b 64)\n"
+    "  (put-u8! b 0 7)\n"
+    "  (let* ((a0 i64 (ptr-load-u8 p x0)) (a1 i64 (ptr-load-u8 p x1)) (a2 i64 (ptr-load-u8 p x2))\n"
+    "         (a3 i64 (ptr-load-u8 p x3)) (a4 i64 (ptr-load-u8 p x4)) (a5 i64 (ptr-load-u8 p x5)))\n"
+    "    (put-u8! b 1 (bit-and (+ (+ (+ a0 a1) (+ a2 a3)) (+ a4 a5)) 255))\n"
+    "    (return (+ (load-u8 b 0) (load-u8 b 1)))))\n")))
+
+(def- ag-ext-commit-src () -> str
+  (bytes-concat (list
+    "(def- priv_touch ((p (slice u8 mut))) -> i64\n"
+    "  (put-u8! p 0 42)\n"
+    "  (return (load-u8 p 0)))\n"
+    "(def ext_commit_vec_wrap ((p (ptr f32 mut)) (idx i64)) -> f32\n"
+    "  (local-buf scratch 64)\n"
+    "  (let ((k i64 (call-leaf priv_touch scratch)))\n"
+    "    (let ((v0 v128 (ptr-load-v128 p idx)))\n"
+    "      (ptr-put-v128! p idx v0)\n"
+    "      (return (f32+ (v128-f32x4-hsum v0) (i64->f32 (bit-and k 1)))))))\n"
+    "(def ext_commit_sc_wrap ((p (ptr u8)) (off i64)) -> i64\n"
+    "  (local-buf scratch 64)\n"
+    "  (let ((k i64 (call-leaf priv_touch scratch)))\n"
+    "    (return (+ k (ptr-load-u8 p off)))))\n")))
+
+(def- ag-c-ext-trap-src () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n"
+    "extern uint32_t __stack_pointer;\n"
+    "static volatile uint32_t g_trap_hits = 0;\n"
+    "static volatile uint32_t g_sp_at_trap = 0;\n"
+    "void my_ag_trap(void) {\n"
+    "  g_trap_hits++;\n"
+    "  g_sp_at_trap = (uint32_t)(uintptr_t)&g_trap_hits;\n"
+    "  __builtin_trap();\n"
+    "}\n"
+    "uint32_t get_trap_hits(void) { return g_trap_hits; }\n"
+    "uint32_t get_sp_snap(void) {\n"
+    "  volatile uint32_t probe = 0xCAFEBABEu;\n"
+    "  return (uint32_t)(uintptr_t)&probe;\n"
+    "}\n")))
+
+;; ---------------------------------------------------------------------------
+;; Node.js Live Verification Harnesses
+;; ---------------------------------------------------------------------------
+
+(def- ag-node-ml-js () -> str
+  (bytes-concat (list
+    "const fs = require('fs');\n"
+    "const [osPath, o2Path] = process.argv.slice(2);\n"
+    "function loadMod(p) {\n"
+    "  const m = new WebAssembly.Module(fs.readFileSync(p));\n"
+    "  const inst = new WebAssembly.Instance(m, {});\n"
+    "  return inst.exports;\n"
+    "}\n"
+    "function chkNear(tag, got, ref, tol) {\n"
+    "  if (!Number.isFinite(got) || Math.abs(got - ref) > tol) {\n"
+    "    console.error('REF MISMATCH ' + tag + ': got=' + got + ' ref=' + ref + ' tol=' + tol);\n"
+    "    process.exit(1);\n"
+    "  }\n"
+    "}\n"
+    "function runAll(ex, tag) {\n"
+    "  const mem = ex.memory;\n"
+    "  if (mem.buffer.byteLength < 65536 * 4) mem.grow(4);\n"
+    "  const f32 = new Float32Array(mem.buffer);\n"
+    "  const u8 = new Uint8Array(mem.buffer);\n"
+    "  const out = [];\n"
+    "  for (const n of [0, 1, 7, 16, 17, 35, 64]) {\n"
+    "    const bx = 4096, by = 8192, bd = 12288, bw = 16384;\n"
+    "    const vx = new Float32Array(n), vy = new Float32Array(n);\n"
+    "    const vd = new Float32Array(n), vw = new Float32Array(n);\n"
+    "    for (let i = 0; i < n; i++) {\n"
+    "      vx[i] = Math.fround((i % 13) * 0.25 - 1.5);\n"
+    "      vy[i] = Math.fround(((i * 3) % 11) * 0.5 - 2.0);\n"
+    "      vd[i] = Math.fround(i * 0.125);\n"
+    "      vw[i] = Math.fround(1.0 + (i % 5) * 0.1);\n"
+    "      f32[(bx >> 2) + i] = vx[i];\n"
+    "      f32[(by >> 2) + i] = vy[i];\n"
+    "      f32[(bd >> 2) + i] = vd[i];\n"
+    "      f32[(bw >> 2) + i] = vw[i];\n"
+    "    }\n"
+    "    // 1. dot_f32_4x vs independent scalar Math.fround reference\n"
+    "    let dotRef = 0.0;\n"
+    "    for (let i = 0; i < n; i++) dotRef = Math.fround(dotRef + Math.fround(vx[i] * vy[i]));\n"
+    "    const d = ex.dot_f32_4x(bx, BigInt(n), by, BigInt(n), BigInt(n));\n"
+    "    chkNear(tag + ':dot:' + n, Math.fround(d), dotRef, 1e-5);\n"
+    "    out.push('dot:' + n + ':' + Math.fround(d));\n"
+    "    // 2. axpy_f32_4x vs independent element-wise Math.fround reference\n"
+    "    const ax = ex.axpy_f32_4x(bd, BigInt(n), bx, BigInt(n), 2.5, BigInt(n));\n"
+    "    if (ax !== BigInt(n)) { console.error(tag + ':axpy ret mismatch'); process.exit(1); }\n"
+    "    let axSum = 0;\n"
+    "    for (let i = 0; i < n; i++) {\n"
+    "      const refV = Math.fround(vd[i] + Math.fround(Math.fround(2.5) * vx[i]));\n"
+    "      chkNear(tag + ':axpy:' + n + ':' + i, f32[(bd >> 2) + i], refV, 0);\n"
+    "      axSum += f32[(bd >> 2) + i];\n"
+    "    }\n"
+    "    out.push('axpy:' + n + ':' + ax + ':' + axSum.toFixed(4));\n"
+    "    // 3. rmsnorm_f32_4x vs independent scalar Math.fround reference\n"
+    "    if (n > 0) {\n"
+    "      let ssRef = 0.0;\n"
+    "      for (let i = 0; i < n; i++) ssRef = Math.fround(ssRef + Math.fround(vx[i] * vx[i]));\n"
+    "      const invRef = Math.fround(1.0 / Math.fround(Math.sqrt(Math.fround(Math.fround(ssRef / Math.fround(n)) + Math.fround(1e-5)))));\n"
+    "      const inv = ex.rmsnorm_f32_4x(bd, BigInt(n), bx, BigInt(n), bw, BigInt(n), 1e-5, BigInt(n));\n"
+    "      chkNear(tag + ':rms_inv:' + n, Math.fround(inv), invRef, 1e-5);\n"
+    "      let rSum = 0;\n"
+    "      for (let i = 0; i < n; i++) {\n"
+    "        const refV = Math.fround(Math.fround(vx[i] * invRef) * vw[i]);\n"
+    "        chkNear(tag + ':rms:' + n + ':' + i, f32[(bd >> 2) + i], refV, 1e-5);\n"
+    "        rSum += f32[(bd >> 2) + i];\n"
+    "      }\n"
+    "      out.push('rms:' + n + ':' + inv.toFixed(5) + ':' + rSum.toFixed(4));\n"
+    "    }\n"
+    "    // 4. softmax_max_scale_4x vs independent element-wise Math.fround reference\n"
+    "    let mxRef = 0.0;\n"
+    "    if (n > 0) { mxRef = vx[0]; for (let i = 1; i < n; i++) if (vx[i] > mxRef) mxRef = vx[i]; }\n"
+    "    const mx = ex.softmax_max_scale_4x(bd, BigInt(n), bx, BigInt(n), BigInt(n));\n"
+    "    chkNear(tag + ':smax_mx:' + n, Math.fround(mx), mxRef, 0);\n"
+    "    let sSum = 0;\n"
+    "    for (let i = 0; i < n; i++) {\n"
+    "      const refV = Math.fround(vx[i] - mxRef);\n"
+    "      chkNear(tag + ':smax:' + n + ':' + i, f32[(bd >> 2) + i], refV, 0);\n"
+    "      sSum += f32[(bd >> 2) + i];\n"
+    "    }\n"
+    "    out.push('smax:' + n + ':' + mx + ':' + sSum.toFixed(4));\n"
+    "  }\n"
+    "  // 5. matmul_f32_4r vs independent scalar Math.fround reference\n"
+    "  const mW = 20480, mX = 24576, mO = 28672;\n"
+    "  const mw = new Float32Array(4 * 19), mxv = new Float32Array(19);\n"
+    "  for (let i = 0; i < 4 * 19; i++) { mw[i] = Math.fround(((i * 7) % 17) * 0.25 - 2.0); f32[(mW >> 2) + i] = mw[i]; }\n"
+    "  for (let i = 0; i < 19; i++) { mxv[i] = Math.fround((i + 1) * 0.5); f32[(mX >> 2) + i] = mxv[i]; }\n"
+    "  const mr = ex.matmul_f32_4r(mW, 76n, mX, 19n, mO, 4n, 4n, 19n);\n"
+    "  if (mr !== 4n) { console.error(tag + ':matmul ret mismatch'); process.exit(1); }\n"
+    "  for (let r = 0; r < 4; r++) {\n"
+    "    let sRef = 0.0;\n"
+    "    for (let c = 0; c < 19; c++) sRef = Math.fround(sRef + Math.fround(mw[r * 19 + c] * mxv[c]));\n"
+    "    chkNear(tag + ':mm:' + r, f32[(mO >> 2) + r], sRef, 1e-5);\n"
+    "    out.push('mm:' + r + ':' + f32[(mO >> 2) + r].toFixed(4));\n"
+    "  }\n"
+    "  // 6. q8_block_sum_u8 vs independent exact integer reference\n"
+    "  const qb = 32768, qa = 36864, nb = 5;\n"
+    "  const wbRef = new Uint8Array(nb * 34), abRef = new Uint8Array(nb * 36);\n"
+    "  for (let i = 0; i < nb * 34; i++) { wbRef[i] = (i * 13 + 5) & 255; u8[qb + i] = wbRef[i]; }\n"
+    "  for (let i = 0; i < nb * 36; i++) { abRef[i] = (i * 7 + 11) & 255; u8[qa + i] = abRef[i]; }\n"
+    "  let qtRef = 0n;\n"
+    "  for (let b = 0; b < nb; b++) {\n"
+    "    const wo = b * 34, ao = b * 36;\n"
+    "    const ws = wbRef[wo] | (wbRef[wo + 1] << 8);\n"
+    "    const as_ = abRef[ao] | (abRef[ao + 1] << 8);\n"
+    "    qtRef += BigInt(ws + as_ + wbRef[wo + 2] + abRef[ao + 4]);\n"
+    "    for (let k = 0; k < 16; k++) {\n"
+    "      const m0 = Math.min(wbRef[wo + 2 + k], abRef[ao + 4 + k]);\n"
+    "      const m1 = Math.max(wbRef[wo + 18 + k], abRef[ao + 20 + k]);\n"
+    "      abRef[ao + 4 + k] = Math.min(255, m0 + m1);\n"
+    "      abRef[ao + 20 + k] = Math.max(0, m0 - m1);\n"
+    "    }\n"
+    "  }\n"
+    "  const qt = ex.q8_block_sum_u8(qb, BigInt(nb * 34), qa, BigInt(nb * 36), BigInt(nb));\n"
+    "  if (qt !== qtRef) { console.error(tag + ':q8 tot mismatch got=' + qt + ' ref=' + qtRef); process.exit(1); }\n"
+    "  let qChk = 0;\n"
+    "  for (let i = 0; i < nb * 36; i++) {\n"
+    "    if (u8[qa + i] !== abRef[i]) { console.error(tag + ':q8 byte ' + i + ' got=' + u8[qa + i] + ' ref=' + abRef[i]); process.exit(1); }\n"
+    "    qChk = (qChk * 31 + u8[qa + i]) >>> 0;\n"
+    "  }\n"
+    "  out.push('q8:' + qt + ':' + qChk);\n"
+    "  return out.join('\\n');\n"
+    "}\n"
+    "const rOs = runAll(loadMod(osPath), '-Os');\n"
+    "const rO2 = runAll(loadMod(o2Path), '-O2');\n"
+    "if (rOs !== rO2) { console.error('MISMATCH:\\n-Os:\\n' + rOs + '\\n-O2:\\n' + rO2); process.exit(1); }\n"
+    "console.log('ML_PARITY_OK lines=' + rOs.split('\\n').length);\n")))
+
+(def- ag-node-framed-js () -> str
+  (bytes-concat (list
+    "const fs = require('fs');\n"
+    "const [osPath, o2Path] = process.argv.slice(2);\n"
+    "function checkMod(p, tag) {\n"
+    "  const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(p)), {});\n"
+    "  const ex = inst.exports;\n"
+    "  const mem = ex.memory;\n"
+    "  if (mem.buffer.byteLength < 65536 * 2) mem.grow(2);\n"
+    "  const u8 = new Uint8Array(mem.buffer);\n"
+    "  u8[0x2000] = 11; u8[0x2000 + 3] = 40; u8[0x2000 + 19] = 90; u8[0x2000 + 55] = 200;\n"
+    "  const got = ex.framed(0x2000, 3n, 19n, 55n);\n"
+    "  const ref = BigInt(7 + ((40 + 90 + 200) & 255));\n"
+    "  if (got !== ref) { console.error(tag + ': framed mismatch got=' + got + ' ref=' + ref); process.exit(1); }\n"
+    "  const hi = 1n << 32n;\n"
+    "  for (const [nm, args] of [['x_wrap', [0x2000, hi, 0n, 0n]], ['y_wrap', [0x2000, 0n, hi, 0n]], ['z_wrap', [0x2000, 0n, 0n, hi]]]) {\n"
+    "    let trapped = false;\n"
+    "    try { ex.framed(...args); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+    "    if (!trapped) { console.error(tag + ': expected trap on ' + nm); process.exit(1); }\n"
+    "  }\n"
+    "  const got6 = ex.framed6(0x2000, 0n, 3n, 19n, 55n, 0n, 0n);\n"
+    "  const ref6 = BigInt(7 + ((11 + 40 + 90 + 200 + 11 + 11) & 255));\n"
+    "  if (got6 !== ref6) { console.error(tag + ': framed6 mismatch got=' + got6 + ' ref=' + ref6); process.exit(1); }\n"
+    "  let trapped6 = false;\n"
+    "  try { ex.framed6(0x2000, 0n, 0n, 0n, 0n, 0n, hi); } catch (e) { trapped6 = (e instanceof WebAssembly.RuntimeError); }\n"
+    "  if (!trapped6) { console.error(tag + ': expected trap on framed6 x5_wrap'); process.exit(1); }\n"
+    "  return got;\n"
+    "}\n"
+    "const gOs = checkMod(osPath, '-Os');\n"
+    "const gO2 = checkMod(o2Path, '-O2');\n"
+    "if (gOs !== gO2) { console.error('framed parity mismatch'); process.exit(1); }\n"
+    "console.log('FRAMED_PARITY_OK val=' + gOs);\n")))
+
+(def- ag-node-sound-js () -> str
+  (bytes-concat (list
+    "const fs = require('fs');\n"
+    "const wasmPath = process.argv[2];\n"
+    "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(wasmPath)), {});\n"
+    "const ex = inst.exports;\n"
+    "const mem = ex.memory;\n"
+    "if (mem.buffer.byteLength < 65536 * 2) mem.grow(2);\n"
+    "const dv = new DataView(mem.buffer);\n"
+    "const f32 = new Float32Array(mem.buffer);\n"
+    "dv.setUint32(0x1000, 0xCAFEBABE, true);\n"
+    "dv.setUint32(0x1004, 0x11223344, true);\n"
+    "dv.setUint8(0x1010, 0x07);\n"
+    "dv.setUint8(0x0100, 0x2A);\n"
+    "dv.setUint8(0x0110, 0x64);\n"
+    "dv.setUint8(0x2000 + 4 + 12 + 7, 0x88);\n"
+    "for (let i = 0; i < 8; i++) f32[(0x3000 >> 2) + i] = i + 1;\n"
+    "function mustTrap(name, fn) {\n"
+    "  let trapped = false;\n"
+    "  try { fn(); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+    "  if (!trapped) { console.error('EXPECTED TRAP: ' + name); process.exit(1); }\n"
+    "}\n"
+    "function eq(name, got, want) {\n"
+    "  if (got !== want) { console.error('FAIL ' + name + ': got=' + got + ' want=' + want); process.exit(1); }\n"
+    "}\n"
+    "// 1. Wraparound near 0xFFFFFFFF MUST trap\n"
+    "mustTrap('sc_wrap_u32', () => ex.sc_wrap_u32(0xFFFFFFF0 >>> 0, 0x20n));\n"
+    "mustTrap('sc_wrap_affine', () => ex.sc_wrap_affine(0xFFFFFFF0 >>> 0, 0x10n));\n"
+    "mustTrap('vec_wrap_load_0', () => ex.vec_wrap_load(0xFFFFFFF0 >>> 0, 8n));\n"
+    "mustTrap('vec_wrap_load_1', () => ex.vec_wrap_load(0xFFFFFFE0 >>> 0, 4n));\n"
+    "mustTrap('vec_wrap_store', () => ex.vec_wrap_store(0xFFFFFFF0 >>> 0, 8n, 1.0));\n"
+    "// 2. Negative index cancelled by +4 MUST NOT false-trap\n"
+    "eq('idx_neg_cancel(-1)', ex.idx_neg_cancel(0x1000, -1n), 0xCAFEBABEn);\n"
+    "eq('idx_neg_cancel(0)', ex.idx_neg_cancel(0x1000, 0n), 0x11223344n);\n"
+    "eq('idx_neg_cancel_b(-1)', ex.idx_neg_cancel_b(0x1000, -1n), 0xBEn);\n"
+    "// 3. 64-bit wraparound: idx = 2^62 - 1 -> idx*4 + 4 == 0 (mod 2^64) -> ea = 0x1000\n"
+    "mustTrap('idx_u32_ovf_2p62m1', () => ex.idx_neg_cancel(0x1000, 0x3FFFFFFFFFFFFFFFn));\n"
+    "eq('idx_wrap_b_2p62m1', ex.idx_neg_cancel_b(0x1000, 0x3FFFFFFFFFFFFFFFn), 0xBEn);\n"
+    "//    idx = 2^62 -> idx*4 == 0 (mod 2^64) -> ea = 0x1004\n"
+    "eq('idx_wrap_b_2p62', ex.idx_neg_cancel_b(0x1000, 0x4000000000000000n), 0x44n);\n"
+    "//    idx = 2^62 - 2 -> idx*4 + 4 == -4 -> base 0x1000 + (-4) wraps or base 0x2 + (-4) MUST trap!\n"
+    "mustTrap('idx_wrap_b_neg_trap', () => ex.idx_neg_cancel_b(2, 0x3FFFFFFFFFFFFFFEn));\n"
+    "// 4. Dominated relative affine fold with negative wo\n"
+    "eq('rel_neg_pair(-2)', ex.rel_neg_pair(0x100, -2n), 0x2An + 0x64n);\n"
+    "mustTrap('rel_neg_pair(-512)', () => ex.rel_neg_pair(0x100, -512n));\n"
+    "mustTrap('rel_neg_pair_wrap2', () => ex.rel_neg_pair(0xFFFFFFF8 >>> 0, 0n));\n"
+    "// 5. Valid v.load / v.store dominated reuse\n"
+    "eq('vec_load_ok', ex.vec_wrap_load(0x3000, 0n), 36);\n"
+    "eq('vec_store_ok', ex.vec_wrap_store(0x4000, 0n, 3.25), 1n);\n"
+    "eq('vec_store_rd0', f32[0x4000 >> 2], 3.25);\n"
+    "eq('vec_store_rd4', f32[(0x4000 >> 2) + 4], 3.25);\n"
+    "// 6. Proven-u32 range rules & native i32.add sum\n"
+    "const xval = (7n << 56n) | 12n; // a=12, b=7, c=12, flag=1 -> off = 7+12+4 = 23\n"
+    "eq('u32_range_f1', ex.u32_range_native(0x2000, xval, 1n), 0x88n);\n"
+    "eq('u32_sum_direct_ok', ex.u32_sum_direct(0x1000, 0x10n), 7n);\n"
+    "eq('u32_sum_direct_oob', ex.u32_sum_direct(200000, 0n), -1n);\n"
+    "console.log('SOUNDNESS_OK');\n")))
+
+(def- ag-node-ext-js () -> str
+  (bytes-concat (list
+    "const fs = require('fs');\n"
+    "const inst = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv[2])), {});\n"
+    "const ex = inst.exports;\n"
+    "const sp0 = ex.get_sp_snap();\n"
+    "let trapped = false;\n"
+    "try { ex.ext_commit_sc_wrap(0xFFFFFFF0 >>> 0, 0x20n); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+    "if (!trapped || ex.get_trap_hits() !== 1 || ex.get_sp_snap() !== sp0) {\n"
+    "  console.error('EXT_SC_TRAP_FAIL', { trapped, hits: ex.get_trap_hits(), sp0, sp1: ex.get_sp_snap() });\n"
+    "  process.exit(1);\n"
+    "}\n"
+    "trapped = false;\n"
+    "try { ex.ext_commit_vec_wrap(0xFFFFFFF0 >>> 0, 8n); } catch (e) { trapped = (e instanceof WebAssembly.RuntimeError); }\n"
+    "if (!trapped || ex.get_trap_hits() !== 2 || ex.get_sp_snap() !== sp0) {\n"
+    "  console.error('EXT_VEC_TRAP_FAIL', { trapped, hits: ex.get_trap_hits(), sp0, sp1: ex.get_sp_snap() });\n"
+    "  process.exit(1);\n"
+    "}\n"
+    "console.log('EXT_COMMIT_SP_OK sp=' + sp0 + ' hits=' + ex.get_trap_hits());\n")))
+
+;; ---------------------------------------------------------------------------
+;; Suite Runners
+;; ---------------------------------------------------------------------------
+
+(def- ag-run-ml-suite ((alien str) (irv str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/ml_bench.aln"))
+         (js (cat dir "/run_ml.js"))
+         (os-o (cat dir "/ml_os.o")) (o2-o (cat dir "/ml_o2.o"))
+         (os-w (cat dir "/ml_os.wasm")) (o2-w (cat dir "/ml_o2.wasm"))
+         (exps (list "--export=dot_f32_4x" "--export=axpy_f32_4x" "--export=rmsnorm_f32_4x"
+                     "--export=softmax_max_scale_4x" "--export=matmul_f32_4r" "--export=q8_block_sum_u8")))
+    (write-file src (ag-ml-bench-src))
+    (write-file js (ag-node-ml-js))
+    (ag-ok "1: compile ML SIMD bench (-Os)"
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "-Os" "--file" src "--out-obj" os-o))
+    (ag-ok "1: compile ML SIMD bench (-O2)"
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "-O2" "--file" src "--out-obj" o2-o))
+    (ag-ok "1: --verify-wasm-fs ML .o (-Os)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" os-o "--wasm-kind" "obj"))
+    (ag-ok "1: --verify-wasm-fs ML .o (-O2)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" o2-o "--wasm-kind" "obj"))
+    (ag-ok "1: link ML .wasm (-Os)" (append (list wld "--no-entry" "--gc-sections") (append exps (list os-o "-o" os-w))))
+    (ag-ok "1: link ML .wasm (-O2)" (append (list wld "--no-entry" "--gc-sections") (append exps (list o2-o "-o" o2-w))))
+    (ag-ok "1: --verify-wasm-fs linked ML .wasm (-Os)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" os-w))
+    (ag-ok "1: --verify-wasm-fs linked ML .wasm (-O2)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" o2-w))
+    (let ((aos (ag-audit-wasm os-w)) (ao2 (ag-audit-wasm o2-w))
+          (oos (ag-audit-v128-offs os-w)) (oo2 (ag-audit-v128-offs o2-w))
+          (want-offs (ag-expected-ml-v128-offs)))
+      (print (cat "[INFO] ML -Os: size=" (str (at aos 0)) "B code=" (str (at aos 1)) "B funcs=" (str (at aos 2))
+                  " unreach=" (str (at aos 3)) " br_table=" (str (at aos 4)) " calls=" (str (at aos 5))
+                  " simd_nz_off=" (str (at aos 7))))
+      (print (cat "[INFO] ML -O2: size=" (str (at ao2 0)) "B code=" (str (at ao2 1)) "B funcs=" (str (at ao2 2))
+                  " unreach=" (str (at ao2 3)) " br_table=" (str (at ao2 4)) " calls=" (str (at ao2 5))
+                  " simd_nz_off=" (str (at ao2 7))))
+      (ag-check "1: -Os emits private outlined $__xa_c helper (funcs=7, calls>=10)"
+        (and (fx= (at aos 2) 7) (fx>= (at aos 5) 10)))
+      (ag-check "1: -Os slashes static unreachable (<= 25 vs 95 baseline)" (fx<= (at aos 3) 25))
+      (ag-check "1: -Os keeps 0 br_table (structured CFG via trap sinking)" (fx= (at aos 4) 0))
+      (ag-check "1: -Os exact v128 memarg.offset sequence (41 offsets: 16/32/48/4/20)" (equal oos want-offs))
+      (ag-check "1: -O2 exact v128 memarg.offset sequence with 0 calls"
+        (and (fx= (at ao2 5) 0) (equal oo2 want-offs)))
+      (ag-check "1: exact v128 memarg.offset checker rejects mutated offset=12"
+        (not (equal (cons 12 (cdr oos)) want-offs)))
+      (ag-check "1: -Os linked .wasm strictly smaller than -O2 and < 5600 B"
+        (and (fx< (at aos 0) (at ao2 0)) (fx< (at aos 0) 5600)))
+      (let ((out (ag-ok "1: Node live differential parity (-Os == -O2 == golden ref)" (list node js os-w o2-w))))
+        (ag-check "1: ML parity marker" (s/contains out "ML_PARITY_OK"))))))
+
+(def- ag-run-thresh-k ((irv str) (wld str) (dir str) (os-o str) (o2-o str) (k i64)) -> bool (!io !fs !exec)
+  (if (fx> k 7) t
+    (let* ((nm (cat "guard" (str k))) (exp (cat "--export=" nm))
+           (os-w (cat dir "/" nm "_os.wasm")) (o2-w (cat dir "/" nm "_o2.wasm"))
+           (os-s (cat dir "/" nm "_os_s.wasm")) (o2-s (cat dir "/" nm "_o2_s.wasm")))
+      (ag-ok (cat "2: link " nm " (-Os)") (list wld "--no-entry" "--gc-sections" exp os-o "-o" os-w))
+      (ag-ok (cat "2: link " nm " (-O2)") (list wld "--no-entry" "--gc-sections" exp o2-o "-o" o2-w))
+      (ag-ok (cat "2: link " nm " (-Os --strip-all)") (list wld "--no-entry" "--gc-sections" "--strip-all" exp os-o "-o" os-s))
+      (ag-ok (cat "2: link " nm " (-O2 --strip-all)") (list wld "--no-entry" "--gc-sections" "--strip-all" exp o2-o "-o" o2-s))
+      (ag-ok (cat "2: --verify-wasm-fs " nm " (-Os)")
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" os-w))
+      (let ((aos (ag-audit-wasm os-w)) (ao2 (ag-audit-wasm o2-w))
+            (sos (ag-audit-wasm os-s)) (so2 (ag-audit-wasm o2-s)))
+        (print (cat "[INFO] thresh " nm ": -Os=" (str (at aos 0)) "B -O2=" (str (at ao2 0))
+                    "B (delta=" (str (fx- (at aos 0) (at ao2 0))) "B) strip -Os=" (str (at sos 0))
+                    "B -O2=" (str (at so2 0)) "B (delta=" (str (fx- (at sos 0) (at so2 0)))
+                    "B) funcs=" (str (at aos 2)) " calls=" (str (at aos 5))))
+        (if (fx< k 6)
+          (ag-check (cat "2: " nm " stays inline (funcs=1, calls=0, <= +0B vs inline)")
+            (and (fx= (at aos 2) 1) (fx= (at aos 5) 0)
+                 (fx<= (at aos 0) (at ao2 0)) (fx<= (at sos 0) (at so2 0))))
+          (ag-check (cat "2: " nm " outlines (funcs=2, calls=" (str k) ", strictly smaller unstripped & stripped)")
+            (and (fx= (at aos 2) 2) (fx= (at aos 5) k)
+                 (fx< (at aos 0) (at ao2 0)) (fx< (at sos 0) (at so2 0))))))
+      (ag-run-thresh-k irv wld dir os-o o2-o (fx+ k 1)))))
+
+(def- ag-run-thresh-long ((wld str) (dir str) (os-o str) (o2-o str) (nm str) (base str) (lbl str)) -> bool (!io !fs !exec)
+  (let* ((exp (cat "--export=" nm))
+         (os-d (cat dir "/long_os_" lbl)) (o2-d (cat dir "/long_o2_" lbl))
+         (os-w (cat os-d "/" base)) (o2-w (cat o2-d "/" base)))
+    (sh/mkdir-p os-d)
+    (sh/mkdir-p o2-d)
+    (ag-ok (cat "2: link " nm " " lbl " (-Os)") (list wld "--no-entry" "--gc-sections" exp os-o "-o" os-w))
+    (ag-ok (cat "2: link " nm " " lbl " (-O2)") (list wld "--no-entry" "--gc-sections" exp o2-o "-o" o2-w))
+    (let ((aos (ag-audit-wasm os-w)) (ao2 (ag-audit-wasm o2-w)))
+      (print (cat "[INFO] thresh " nm " " lbl " (basename=" (str (len base)) "B): -Os=" (str (at aos 0))
+                  "B -O2=" (str (at ao2 0)) "B (delta=" (str (fx- (at aos 0) (at ao2 0))) "B)"))
+      (ag-check (cat "2: " nm " " lbl " strictly smaller than inline (-Os < -O2)")
+        (and (fx= (at aos 2) 2) (fx= (at aos 5) 6) (fx< (at aos 0) (at ao2 0)))))))
+
+(def- ag-run-thresh-ctrl ((irv str) (wld str) (dir str) (os-o str) (o2-o str)) -> bool (!io !fs !exec)
+  (let ((c5-os (cat dir "/g5_ctrl_os.wasm")) (c5-o2 (cat dir "/g5_ctrl_o2.wasm"))
+        (c6-os (cat dir "/g6_ctrl_os.wasm")) (c6-o2 (cat dir "/g6_ctrl_o2.wasm"))
+        (c6-os-s (cat dir "/g6_ctrl_os_s.wasm")) (c6-o2-s (cat dir "/g6_ctrl_o2_s.wasm"))
+        (b95 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.wasm")
+        (b105 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.wasm"))
+    (ag-ok "2: link guard5_ctrl (-Os)" (list wld "--no-entry" "--gc-sections" "--export=guard5_ctrl" os-o "-o" c5-os))
+    (ag-ok "2: link guard5_ctrl (-O2)" (list wld "--no-entry" "--gc-sections" "--export=guard5_ctrl" o2-o "-o" c5-o2))
+    (ag-ok "2: link guard6_ctrl (-Os)" (list wld "--no-entry" "--gc-sections" "--export=guard6_ctrl" os-o "-o" c6-os))
+    (ag-ok "2: link guard6_ctrl (-O2)" (list wld "--no-entry" "--gc-sections" "--export=guard6_ctrl" o2-o "-o" c6-o2))
+    (ag-ok "2: link guard6_ctrl (-Os --strip-all)" (list wld "--no-entry" "--gc-sections" "--strip-all" "--export=guard6_ctrl" os-o "-o" c6-os-s))
+    (ag-ok "2: link guard6_ctrl (-O2 --strip-all)" (list wld "--no-entry" "--gc-sections" "--strip-all" "--export=guard6_ctrl" o2-o "-o" c6-o2-s))
+    (ag-ok "2: --verify-wasm-fs guard6_ctrl (-Os)" (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" c6-os))
+    (let ((a5os (ag-audit-wasm c5-os)) (a5o2 (ag-audit-wasm c5-o2))
+          (a6os (ag-audit-wasm c6-os)) (a6o2 (ag-audit-wasm c6-o2))
+          (s6os (ag-audit-wasm c6-os-s)) (s6o2 (ag-audit-wasm c6-o2-s)))
+      (print (cat "[INFO] ctrl guard5_ctrl: -Os=" (str (at a5os 0)) "B -O2=" (str (at a5o2 0))
+                  "B (delta=" (str (fx- (at a5os 0) (at a5o2 0))) "B)"))
+      (print (cat "[INFO] ctrl guard6_ctrl: -Os=" (str (at a6os 0)) "B -O2=" (str (at a6o2 0))
+                  "B (delta=" (str (fx- (at a6os 0) (at a6o2 0))) "B) strip -Os=" (str (at s6os 0))
+                  "B -O2=" (str (at s6o2 0)) "B (delta=" (str (fx- (at s6os 0) (at s6o2 0))) "B)"))
+      (ag-check "2: guard5_ctrl inline -Os == inline -O2 (zero trap-sinking confound)"
+        (and (fx= (at a5os 2) 1) (fx= (at a5os 5) 0) (fx= (at a5os 0) (at a5o2 0))))
+      (ag-check "2: guard6_ctrl outlines with strictly smaller unstripped (-12B) & stripped (-20B) vs inline"
+        (and (fx= (at a6os 2) 2) (fx= (at a6os 5) 6)
+             (fx< (at a6os 0) (at a6o2 0)) (fx< (at s6os 0) (at s6o2 0)))))
+    (ag-run-thresh-long wld dir os-o o2-o "guard6" b95 "95B")
+    (ag-run-thresh-long wld dir os-o o2-o "guard6_ctrl" b95 "ctrl95B")
+    (ag-run-thresh-long wld dir os-o o2-o "guard6_ctrl" b105 "ctrl105B")))
+
+(def- ag-run-sound-suite ((alien str) (irv str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+  (let* ((src (cat dir "/sound.aln")) (few (cat dir "/few.aln")) (gc6 (cat dir "/gc6.aln"))
+         (thr (cat dir "/thresh.aln")) (js (cat dir "/run_sound.js"))
+         (exps (list "--export=sc_wrap_u32" "--export=sc_wrap_affine" "--export=vec_wrap_load"
+                     "--export=vec_wrap_store" "--export=idx_neg_cancel" "--export=idx_neg_cancel_b"
+                     "--export=rel_neg_pair" "--export=u32_range_native" "--export=u32_sum_direct")))
+    (write-file src (ag-soundness-src))
+    (write-file few (ag-few-guards-src))
+    (write-file gc6 (ag-gc6-guards-src))
+    (write-file thr (ag-thresh-src))
+    (write-file js (ag-node-sound-js))
+    ;; Test both -Os and -O2 live soundness + verifier + native i32.add check
+    (ag-run-sound-mode alien irv wld node dir src js exps "-Os" "os")
+    (ag-run-sound-mode alien irv wld node dir src js exps "-O2" "o2")
+    ;; Small < 6 guard module and 6-fn (1 guard each) single-export --gc-sections must stay inline (0 B regression)
+    (let ((fo (cat dir "/few_os.o")) (fw (cat dir "/few_os.wasm"))
+          (go (cat dir "/gc6_os.o")) (gw (cat dir "/gc6_os.wasm"))
+          (to-os (cat dir "/thresh_os.o")) (to-o2 (cat dir "/thresh_o2.o")))
+      (ag-ok "2: compile <6-guard module (-Os)"
+        (list alien "--alien-s" "--target" "wasm32-none" "-Os" "--file" few "--out-obj" fo))
+      (ag-ok "2: --verify-wasm-fs <6-guard .o (-Os)"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" fo "--wasm-kind" "obj"))
+      (ag-ok "2: link <6-guard .wasm (-Os)"
+        (list wld "--no-entry" "--gc-sections" "--export=one_dyn_load" fo "-o" fw))
+      (ag-ok "2: compile 6-fn x 1-guard module (-Os)"
+        (list alien "--alien-s" "--target" "wasm32-none" "-Os" "--file" gc6 "--out-obj" go))
+      (ag-ok "2: --verify-wasm-fs 6-fn x 1-guard .o (-Os)"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" go "--wasm-kind" "obj"))
+      (ag-ok "2: link 6-fn x 1-guard single-export --gc-sections (-Os)"
+        (list wld "--no-entry" "--gc-sections" "--export=one_dyn_load" go "-o" gw))
+      (ag-ok "2: --verify-wasm-fs 6-fn x 1-guard linked .wasm (-Os)"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" gw))
+      (let ((af (ag-audit-wasm fw)) (ag (ag-audit-wasm gw)))
+        (print (cat "[INFO] GC-single: 1-fn=" (str (at af 0)) "B 6-fn-gc=" (str (at ag 0)) "B"))
+        (ag-check "2: <6-guard -Os module omits outlined helper (funcs=1, calls=0)"
+          (and (fx= (at af 2) 1) (fx= (at af 5) 0)))
+        (ag-check "2: 6-fn x 1-guard single-export --gc-sections keeps inline guard (funcs=1, calls=0, 0B regression)"
+          (and (fx= (at ag 2) 1) (fx= (at ag 5) 0) (fx<= (at ag 0) (at af 0)))))
+      ;; Single-export outlining threshold sweep k=1..7
+      (ag-ok "2: compile threshold k=1..7 module (-Os)"
+        (list alien "--alien-s" "--target" "wasm32-none" "-Os" "--file" thr "--out-obj" to-os))
+      (ag-ok "2: compile threshold k=1..7 module (-O2)"
+        (list alien "--alien-s" "--target" "wasm32-none" "-O2" "--file" thr "--out-obj" to-o2))
+      (ag-ok "2: --verify-wasm-fs threshold k=1..7 .o (-Os)"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" to-os "--wasm-kind" "obj"))
+      (ag-run-thresh-k irv wld dir to-os to-o2 1)
+      (ag-run-thresh-ctrl irv wld dir to-os to-o2))))
+
+(def- ag-run-framed-suite ((alien str) (irv str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+  (let ((src (cat dir "/framed.aln")) (js (cat dir "/run_framed.js"))
+        (os-o (cat dir "/framed_os.o")) (o2-o (cat dir "/framed_o2.o"))
+        (os-w (cat dir "/framed_os.wasm")) (o2-w (cat dir "/framed_o2.wasm")))
+    (write-file src (ag-framed-src))
+    (write-file js (ag-node-framed-js))
+    (ag-ok "4: compile framed uncommitted local-buf leaf (-Os --verify-ir)"
+      (list alien "--alien-s" "--target" "wasm32-none" "-Os" "--verify-ir" "--file" src "--out-obj" os-o))
+    (ag-ok "4: compile framed uncommitted local-buf leaf (-O2 --verify-ir)"
+      (list alien "--alien-s" "--target" "wasm32-none" "-O2" "--verify-ir" "--file" src "--out-obj" o2-o))
+    (ag-ok "4: --verify-wasm-fs framed .o (-Os)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" os-o "--wasm-kind" "obj"))
+    (ag-ok "4: --verify-wasm-fs framed .o (-O2)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" o2-o "--wasm-kind" "obj"))
+    (ag-ok "4: link framed .wasm (-Os)"
+      (list wld "--no-entry" "--gc-sections" "--export=framed" "--export=framed6" os-o "-o" os-w))
+    (ag-ok "4: link framed .wasm (-O2)"
+      (list wld "--no-entry" "--gc-sections" "--export=framed" "--export=framed6" o2-o "-o" o2-w))
+    (ag-ok "4: --verify-wasm-fs linked framed .wasm (-Os)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" os-w))
+    (ag-ok "4: --verify-wasm-fs linked framed .wasm (-O2)"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" o2-w))
+    (let ((af (ag-audit-wasm os-w)))
+      (ag-check "4: framed/framed6 uncommitted leaf disables -Os outlining (funcs=2, calls=0)"
+        (and (fx= (at af 2) 2) (fx= (at af 5) 0))))
+    (let ((out (ag-ok "4: Node framed execution parity & independent wraparound traps (-Os == -O2 == ref)" (list node js os-w o2-w))))
+      (ag-check "4: framed parity marker" (s/contains out "FRAMED_PARITY_OK")))))
+
+(def- ag-run-sound-mode ((alien str) (irv str) (wld str) (node str) (dir str)
+                         (src str) (js str) (exps (list str)) (opt str) (tag str)) -> bool (!io !fs !exec)
+  (let ((oo (cat dir "/sound_" tag ".o")) (ww (cat dir "/sound_" tag ".wasm")))
+    (ag-ok (cat "2: compile soundness module (" opt ")")
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" opt "--file" src "--out-obj" oo))
+    (ag-ok (cat "2: --verify-wasm-fs soundness .o (" opt ")")
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" oo "--wasm-kind" "obj"))
+    (ag-ok (cat "2: link soundness .wasm (" opt ")")
+      (append (list wld "--no-entry" "--gc-sections") (append exps (list oo "-o" ww))))
+    (ag-ok (cat "2: --verify-wasm-fs linked soundness .wasm (" opt ")")
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--verify-wasm-fs" ww))
+    (let ((au (ag-audit-wasm ww)))
+      (ag-check (cat "2: proven-u32 sum emits native i32.add (" opt ")") (fx>= (at au 6) 1)))
+    (let ((out (ag-ok (cat "2: Node live soundness & negative traps (" opt ")") (list node js ww))))
+      (ag-check (cat "2: soundness marker (" opt ")") (s/contains out "SOUNDNESS_OK")))))
+
+(def- ag-run-ext-suite ((alien str) (irv str) (cc str) (wld str) (node str) (dir str)) -> bool (!io !fs !exec)
+  (let ((src (cat dir "/ext_commit.aln")) (csrc (cat dir "/ext_trap.c"))
+        (co (cat dir "/ext_trap.o")) (js (cat dir "/run_ext.js")))
+    (write-file src (ag-ext-commit-src))
+    (write-file csrc (ag-c-ext-trap-src))
+    (write-file js (ag-node-ext-js))
+    (ag-ok "3: clang external trap C harness"
+      (list cc "--target=wasm32-unknown-unknown" "-ffreestanding" "-std=c11" "-O2" "-c" csrc "-o" co))
+    (ag-run-ext-mode alien irv wld node dir src co js "-Os" "os")
+    (ag-run-ext-mode alien irv wld node dir src co js "-O2" "o2")))
+
+(def- ag-run-ext-mode ((alien str) (irv str) (wld str) (node str) (dir str)
+                       (src str) (co str) (js str) (opt str) (tag str)) -> bool (!io !fs !exec)
+  (let ((oo (cat dir "/ext_" tag ".o")) (ww (cat dir "/ext_" tag ".wasm")))
+    (ag-ok (cat "3: compile ext-trap + commit-sp (" opt ")")
+      (list alien "--alien-s" "--target" "wasm32-none" "--allow-fp-simd" "--trap-mode" "sym:my_ag_trap"
+            opt "--file" src "--out-obj" oo))
+    (ag-ok (cat "3: --verify-wasm-fs ext-trap + commit-sp .o (" opt ")")
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--allow-fp-simd" "--wasm-trap-import" "my_ag_trap"
+            "--verify-wasm-fs" oo "--wasm-kind" "obj"))
+    (ag-ok (cat "3: link ext-trap + commit-sp .wasm (" opt ")")
+      (list wld "--no-entry" "--gc-sections" "--stack-first"
+            "--export=ext_commit_sc_wrap" "--export=ext_commit_vec_wrap"
+            "--export=get_trap_hits" "--export=get_sp_snap" oo co "-o" ww))
+    (let ((out (ag-ok (cat "3: Node ext-trap + commit-sp SP restoration (" opt ")") (list node js ww))))
+      (ag-check (cat "3: ext-trap SP marker (" opt ")") (s/contains out "EXT_COMMIT_SP_OK")))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((alien (ag-bin "ALIEN" "build/alien"))
+         (irv (ag-bin "IRV" "build/alien-ir-verify"))
+         (wld (ag-find-tool "WASM_LD" (list "wasm-ld" "wasm-ld-20" "wasm-ld-19" "wasm-ld-18")))
+         (cc (ag-find-tool "WASM_CC" (list "clang")))
+         (node (ag-find-tool "NODE" (list "node")))
+         (dir (sh/mktemp-dir "alien-s-wasm-addr-guard")))
+    (if (or (fx= (len wld) 0) (fx= (len node) 0))
+      (progn (print "[SKIP] wasm-ld or node not available") (sh/rm-rf dir) 0)
+      (progn
+        (ag-run-ml-suite alien irv wld node dir)
+        (ag-run-sound-suite alien irv wld node dir)
+        (if (fx> (len cc) 0)
+          (ag-run-ext-suite alien irv cc wld node dir)
+          (print "[SKIP] clang not available for external C trap harness"))
+        (ag-run-framed-suite alien irv wld node dir)
+        (sh/rm-rf dir)
+        (print "=== alien_s_wasm32_addr_guard_test: ALL PASS ===")
+        0))))

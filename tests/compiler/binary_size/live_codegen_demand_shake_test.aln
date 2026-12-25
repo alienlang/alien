@@ -1,0 +1,600 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/binary_size/live_codegen_demand_shake_test.aln -- Regression pin for:
+;;;   1. Demand-JIT shaking of unreachable user AND embedded stdlib routines (`pvec-*`, `xa-std-*`)
+;;;      during `--jit-aln --call <entry>`, verifying minimal package size and low GC allocation.
+;;;   2. Reachable stdlib (`pvec-*`, `map-get-or`, `try-parse-lisp`, `&rest`+`apply` `xa-std-proper-list-p`)
+;;;      and `xa-jit-call` live-codegen semantic parity between `--jit-aln` and AOT `--bin` (`-O1`/`-O2`/`--verify-ir`).
+;;;   3. Whole-program diagnostic parity (unreachable type errors and reserved `xa-*` redefinitions still fail).
+;;;   4. Exact `xa-jit-compile` vs `xa-compile-air-x64-to-jit` package parity under the host symtab.
+;;;   5. Exact 28-slot parity (including full map key/value entry equality on slots 12..18 & 24, predicate/index
+;;;      probe parity, and shared-slot 1/3/4/6/9/10/11 cross-checks) of precomputed `xa-air-ra-target-x64` and
+;;;      `xa-air-ra-target-x64-nhr` against `xa-air-ra-mk-target` and `xa-air-ra-mk-target-x64`.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_util :only (has-sub))
+(import compiler_test_text :only (parse-alloc-bytes parse-pkg-sizes))
+
+;; Print failure diagnostic to stderr and return non-zero exit status.
+(def- fail ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] live_codegen_demand_shake_test: " msg)) 1))
+
+;; Fallback AOT `--target` triple from `uname -s` / `uname -m` when binary header inspection is inconclusive.
+(def- uname-aot-target () -> str !exec
+  (let* ((rs (sh/exec-cmd (list "uname" "-s") ""))
+         (rm (sh/exec-cmd (list "uname" "-m") ""))
+         (os (if (fx= (at rs 0) 0) (s/trim (at rs 1)) ""))
+         (ar (if (fx= (at rm 0) 0) (s/trim (at rm 1)) "")))
+    (cond
+      ((and (equal os "Darwin") (or (equal ar "arm64") (equal ar "aarch64"))) "aarch64-apple-darwin")
+      ((or (equal ar "aarch64") (equal ar "arm64")) "aarch64-linux")
+      (t "x86-64-linux"))))
+
+;; Inspect `bin`'s executable header (ELF `e_machine` or Mach-O64 `cputype`) to detect its AOT target triple
+;; deterministically even when executing an AArch64 binary under `qemu-aarch64` on an x86-64 host.
+(def- comp-aot-target ((bin str)) -> str (!fs-ro !exec !try)
+  (let* ((tr (xa-try (lambda () (mmap-file bin))))
+         (raw (if (and (vecp tr) (fx>= (len tr) 2) (eq (at tr 0) 'ok) (stringp (at tr 1))) (at tr 1) "")))
+    (cond
+      ((and (fx>= (len raw) 20)
+            (fx= (byte raw 0) 127) (fx= (byte raw 1) 69)
+            (fx= (byte raw 2) 76) (fx= (byte raw 3) 70))
+       (let* ((ed (byte raw 5))
+              (em (if (fx= ed 2)
+                    (fx+ (fxshl (byte raw 18) 8) (byte raw 19))
+                    (fx+ (byte raw 18) (fxshl (byte raw 19) 8)))))
+         (cond
+           ((fx= em 62) "x86-64-linux")
+           ((fx= em 183) "aarch64-linux")
+           (t (uname-aot-target)))))
+      ((and (fx>= (len raw) 8)
+            (fx= (byte raw 0) 207) (fx= (byte raw 1) 250)
+            (fx= (byte raw 2) 237) (fx= (byte raw 3) 254))
+       (if (and (fx= (byte raw 4) 12) (fx= (byte raw 5) 0) (fx= (byte raw 6) 0) (fx= (byte raw 7) 1))
+         "aarch64-apple-darwin"
+         (uname-aot-target)))
+      (t (uname-aot-target)))))
+
+;; True when the detected compiler AOT target triple is x86-64 (`"x86-64-linux"`).
+(def- target-x64-p ((tgt str)) -> bool
+  (equal tgt "x86-64-linux"))
+
+;; Return a `qemu-aarch64` argv prefix when `tgt` is `"aarch64-linux"` and direct execution of `probe-argv` fails
+;; (e.g. running on an x86-64 host without `binfmt_misc`); returns `nil` when direct execution works.
+(def- detect-run-prefix ((tgt str) (probe-argv (list str))) -> (list str) (!fs-ro !exec)
+  (if (not (equal tgt "aarch64-linux"))
+    nil
+    (let ((pr (sh/exec-cmd probe-argv "")))
+      (if (fx= (at pr 0) 0)
+        nil
+        (let ((q (sh/find-qemu-aarch64)))
+          (if (null q) nil (list q)))))))
+
+;; Execute `argv` with optional emulator prefix `pfx` and empty stdin.
+(def- run-cmd ((pfx (list str)) (argv (list str))) -> (vec any) !exec
+  (sh/exec-cmd (if (null pfx) argv (append pfx argv)) ""))
+
+;; Generate one heavy unreachable user function `dead-u-k`.
+(def- dead-fn-src ((k i64)) -> str
+  (let ((ks (str k)))
+    (cat "(def dead-u-" ks " ((x i64) (y i64)) -> i64\n"
+         "  (let* ((a (fx+ (fx* x 3) (fx+ y " ks "))) (b (fx- (fx* y 5) (fx+ x " ks ")))\n"
+         "         (c (fx+ (fx* a b) (fx- x y))))\n"
+         "    (if (fx> c 10) (fx+ c (fx* a 7)) (fx- c (fx* b 9)))))\n")))
+
+;; Generate `n` heavy unreachable user functions.
+(def- dead-fns-loop ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (string-join (reverse acc) "")
+    (dead-fns-loop (fx+ i 1) n (cons (dead-fn-src i) acc))))
+
+;; Build space-separated `("name" . addr)` alist entries for runtime symbol names `ns`.
+(def- build-sym-ents ((ns (list str)) (a i64) (acc (list str))) -> str
+  (if (null ns)
+    (string-join (reverse acc) " ")
+    (build-sym-ents (cdr ns) (fx+ a 16) (cons (cat "(\"" (car ns) "\" . " (str a) ")") acc))))
+
+;; Build a complete synthetic host symalist from `comp`'s real `xa-air-rt-jit-syms` export (empty string on failure).
+(def- build-host-sym-str ((comp str) (cpfx (list str))) -> str !exec
+  (let ((sr (run-cmd cpfx (list comp "--call" "xa-air-rt-jit-syms"))))
+    (if (not (fx= (at sr 0) 0))
+      ""
+      (let* ((pr (try-parse-lisp (at sr 1)))
+             (ns (if (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))) (car (at pr 1)) nil)))
+        (if (null ns) "" (cat "((\"__xa_arch_x64_air\" . 1) " (build-sym-ents ns 4200000 nil) ")"))))))
+
+;; Check 1: Unreachable user functions AND unreachable embedded stdlib (`pvec-*`/`try-parse-lisp`/`map-get-or`)
+;; are shaken out during demand-JIT (`xa-jit-compile-demand` + `--jit-aln --call`).
+(def- check-demand-shake-stdlib ((comp str) (cpfx (list str)) (tgt str) (syms str) (dir str)) -> (? str) (!io !exec !fs)
+  (let* ((src-p (sh/path-join dir "dead_std_unit.aln"))
+         (src (cat (dead-fns-loop 0 80 nil)
+                   "(def dead-uses-std ()\n"
+                   "  (let* ((pv (pvec-push (pvec-empty) 99))\n"
+                   "         (pr (try-parse-lisp \"(1 2 3)\"))\n"
+                   "         (mv (map-get-or (map) \"k\" 7)))\n"
+                   "    (list (pvec-len pv) pr mv)))\n"
+                   "(def tiny-live ((x i64)) -> i64 (fx+ (fx* x 3) 1))\n"))
+         (_w (bytes-write-file src src-p 420))
+         (r-dem (run-cmd cpfx (list comp "--call" "xa-jit-compile-demand" "--aln-file-arg" src-p
+                                    "--args" (cat "(" syms " 4194304 \"tiny-live\")"))))
+         (r-whl (run-cmd cpfx (list comp "--call" "xa-jit-compile" "--aln-file-arg" src-p
+                                    "--args" (cat "(" syms " 4194304)"))))
+         (sz-d (if (fx= (at r-dem 0) 0) (parse-pkg-sizes (at r-dem 1)) nil))
+         (sz-w (if (fx= (at r-whl 0) 0) (parse-pkg-sizes (at r-whl 1)) nil))
+         (c-dem (run-cmd cpfx (list comp "--gc-stats" "--jit-aln" src-p "--call" "tiny-live" "--args" "(13)")))
+         (c-whl (run-cmd cpfx (list comp "--gc-stats" "--jit-aln" src-p)))
+         (a-dem (parse-alloc-bytes (at c-dem 2)))
+         (a-whl (parse-alloc-bytes (at c-whl 2))))
+    (cond
+      ((null sz-d) (cat "xa-jit-compile-demand failed on dead_std_unit: " (at r-dem 2) " " (at r-dem 1)))
+      ((null sz-w) (cat "xa-jit-compile failed on dead_std_unit: " (at r-whl 2) " " (at r-whl 1)))
+      ((not (fx<= (cdr sz-d) 4096))
+       (cat "demand-JIT compiled unreachable stdlib/user code (codeoff=" (str (cdr sz-d)) " > 4096)"))
+      ((not (fx< (fx* (cdr sz-d) 10) (cdr sz-w)))
+       (cat "demand-JIT codeoff not 10x smaller than whole-program (dem=" (str (cdr sz-d)) " whl=" (str (cdr sz-w)) ")"))
+      ((or (not (fx= (at c-dem 0) 0)) (not (equal (s/trim (at c-dem 1)) "40")))
+       (cat "--jit-aln --call tiny-live failed: rc=" (str (at c-dem 0)) " out=" (at c-dem 1) " err=" (at c-dem 2)))
+      ((not (fx= (at c-whl 0) 0))
+       (cat "--jit-aln whole-program failed: rc=" (str (at c-whl 0)) " err=" (at c-whl 2)))
+      ((or (fx<= a-dem 0) (fx<= a-whl 0))
+       (cat "failed to parse --gc-stats ALLOC_BYTES: dem=" (str a-dem) " whl=" (str a-whl)))
+      ((not (target-x64-p tgt))
+       (progn (print (cat "[SKIP] demand-shake ALLOC_BYTES ratio check skipped on non-x86-64 target (" tgt ")")) nil))
+      ((not (fx< (fx* a-dem 3) a-whl))
+       (cat "demand-JIT ALLOC_BYTES did not shake dead stdlib/user code (dem=" (str a-dem) " whl=" (str a-whl) ")"))
+      (t nil))))
+
+;; Check 2: Reachable embedded stdlib (`pvec-*`, `map-get-or`, `try-parse-lisp`, `&rest`+`apply` proper-list guard)
+;; still compiles cleanly under demand-JIT and matches AOT `-O1` & `-O2` `--verify-ir` bit-for-bit.
+(def- check-reachable-std-parity ((comp str) (cpfx (list str)) (alien str) (apfx (list str)) (tgt str) (dir str)) -> (? str) (!exec !fs)
+  (let* ((src-p (sh/path-join dir "live_std_parity.aln"))
+         (bin1 (sh/path-join dir "live_std_o1"))
+         (bin2 (sh/path-join dir "live_std_o2"))
+         (src (cat (dead-fns-loop 0 30 nil)
+                   "(def- sum-rest (a &rest xs)\n"
+                   "  (if (null xs) a (+ a (car xs) (length (cdr xs)))))\n"
+                   "(def live-std ()\n"
+                   "  (let* ((pv (pvec-push (pvec-push (pvec-empty) 10) 20))\n"
+                   "         (pr (try-parse-lisp \"(7 8 9)\"))\n"
+                   "         (mv (map-get-or (put (map) \"a\" 5) \"a\" 0))\n"
+                   "         (sr (apply sum-rest (list 100 5 6 7))))\n"
+                   "    (list (pvec-len pv) (pvec-ref pv 1) (at pr 0) (length (car (at pr 1))) mv sr)))\n"))
+         (_w (bytes-write-file src src-p 420))
+         (rj (run-cmd cpfx (list comp "--jit-aln" src-p "--call" "live-std" "--args" "()")))
+         (c1 (run-cmd apfx (list alien "--compiler" comp "--target" tgt "--file" src-p "-O1" "--verify-ir" "--bin" bin1)))
+         (c2 (run-cmd apfx (list alien "--compiler" comp "--target" tgt "--file" src-p "-O2" "--verify-ir" "--bin" bin2)))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd cpfx (list bin1 "--call" "live-std" "--args" "()")) (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd cpfx (list bin2 "--call" "live-std" "--args" "()")) (vec 1 "" "")))
+         (want "(2 20 ok 3 5 107)"))
+    (cond
+      ((or (not (fx= (at rj 0) 0)) (not (equal (s/trim (at rj 1)) want)))
+       (cat "live-std --jit-aln mismatch: rc=" (str (at rj 0)) " out=" (at rj 1) " err=" (at rj 2)))
+      ((not (fx= (at c1 0) 0)) (cat "live-std -O1 --verify-ir compile failed: " (at c1 2)))
+      ((not (fx= (at c2 0) 0)) (cat "live-std -O2 --verify-ir compile failed: " (at c2 2)))
+      ((or (not (fx= (at r1 0) 0)) (not (equal (s/trim (at r1 1)) want)))
+       (cat "live-std -O1 AOT mismatch: out=" (at r1 1) " err=" (at r1 2)))
+      ((or (not (fx= (at r2 0) 0)) (not (equal (s/trim (at r2 1)) want)))
+       (cat "live-std -O2 AOT mismatch: out=" (at r2 1) " err=" (at r2 2)))
+      (t nil))))
+
+;; Check 3: Unreachable type errors, reserved private stdlib redefinitions, user overrides of public stdlib names
+;; (both valid `--call` and unreachable invalid `def`/`def-` overrides, sequential and 121-fn parallel overlap), and
+;; direct `--call` into embedded public stdlib entries (`try-parse-lisp`, `pvec-empty`).
+(def- check-diag-parity ((comp str) (cpfx (list str)) (dir str)) -> (? str) (!exec !fs)
+  (let* ((bad-ty (sh/path-join dir "bad_dead_ty.aln"))
+         (bad-res (sh/path-join dir "bad_dead_res.aln"))
+         (ov-ok (sh/path-join dir "ov_pvec_len_ok.aln"))
+         (ov-ty (sh/path-join dir "ov_pvec_len_bad_ty.aln"))
+         (ov-unb (sh/path-join dir "ov_map_get_or_unb.aln"))
+         (ov-priv (sh/path-join dir "ov_map_get_or_priv.aln"))
+         (ov-par (sh/path-join dir "ov_par_bad.aln"))
+         (dir-tpl (sh/path-join dir "direct_tpl.aln"))
+         (dir-pve (sh/path-join dir "direct_pve.aln"))
+         (pad120 (dead-fns-loop 0 120 nil))
+         (_w1 (bytes-write-file
+                "(def ok-entry () 7)\n(def dead-bad ((x i64)) -> i64 (string-length x))\n" bad-ty 420))
+         (_w2 (bytes-write-file
+                "(def ok-entry () 7)\n(def xa-pvec-len (x) x)\n" bad-res 420))
+         (_w3 (bytes-write-file "(def pvec-len (x) 777)\n" ov-ok 420))
+         (_w4 (bytes-write-file
+                "(def ok-entry () 7)\n(def pvec-len ((x i64)) -> i64 (string-length x))\n" ov-ty 420))
+         (_w5 (bytes-write-file
+                "(def ok-entry () 7)\n(def map-get-or (m k d) (no-such-fn m k d))\n" ov-unb 420))
+         (_w6 (bytes-write-file
+                "(def ok-entry () 7)\n(def- map-get-or (m k d) (no-such-fn m k d))\n" ov-priv 420))
+         (_w7 (bytes-write-file
+                (cat pad120 "(def ok-entry () 7)\n(def- map-get-or (m k d) (no-such-fn m k d))\n") ov-par 420))
+         (_w8 (bytes-write-file
+                (cat pad120 "(def helper () (pvec-empty))\n") dir-tpl 420))
+         (_w9 (bytes-write-file "(def live () 'pvec-empty)\n" dir-pve 420))
+         (r1 (run-cmd cpfx (list comp "--jit-aln" bad-ty "--call" "ok-entry")))
+         (r2 (run-cmd cpfx (list comp "--jit-aln" bad-res "--call" "ok-entry")))
+         (r3 (run-cmd cpfx (list comp "--jit-aln" ov-ok "--call" "pvec-len" "--args" "(1)")))
+         (r4 (run-cmd cpfx (list comp "--jit-aln" ov-ty "--call" "ok-entry")))
+         (r5 (run-cmd cpfx (list comp "--jit-aln" ov-unb "--call" "ok-entry")))
+         (r6 (run-cmd cpfx (list comp "--jit-aln" ov-priv "--call" "ok-entry")))
+         (r7 (run-cmd cpfx (list comp "--jit-aln" ov-par "--call" "ok-entry")))
+         (r8 (run-cmd cpfx (list comp "--jit-aln" dir-tpl "--call" "try-parse-lisp" "--args" "(\"(1 2)\")")))
+         (r9 (run-cmd cpfx (list comp "--jit-aln" dir-pve "--call" "pvec-empty" "--args" "()"))))
+    (cond
+      ((fx= (at r1 0) 0) "demand-JIT failed to reject unreachable type error in dead-bad")
+      ((fx= (at r2 0) 0) "demand-JIT failed to reject reserved xa-pvec-len redefinition")
+      ((not (has-sub (at r2 2) "Reserved internal name"))
+       (cat "unexpected reserved-name diagnostic: " (at r2 2)))
+      ((or (not (fx= (at r3 0) 0)) (not (equal (s/trim (at r3 1)) "777")))
+       (cat "user override --call pvec-len failed: rc=" (str (at r3 0)) " out=" (at r3 1) " err=" (at r3 2)))
+      ((fx= (at r4 0) 0) "demand-JIT failed to reject unreachable type error in user override pvec-len")
+      ((fx= (at r5 0) 0) "demand-JIT failed to reject unreachable unbound call in user override map-get-or")
+      ((fx= (at r6 0) 0) "demand-JIT failed to reject unreachable unbound call in private override def- map-get-or")
+      ((fx= (at r7 0) 0) "parallel demand-JIT failed to reject unreachable unbound call in 121-fn def- map-get-or")
+      ((or (not (fx= (at r8 0) 0)) (not (equal (s/trim (at r8 1)) "#(ok ((1 2)))")))
+       (cat "direct --call try-parse-lisp failed: rc=" (str (at r8 0)) " out=" (at r8 1) " err=" (at r8 2)))
+      ((or (not (fx= (at r9 0) 0)) (not (has-sub (at r9 1) "#(")))
+       (cat "direct --call pvec-empty failed: rc=" (str (at r9 0)) " out=" (at r9 1) " err=" (at r9 2)))
+      (t nil))))
+
+;; Check 4: `live_codegen` (`bench/mini_alien.aln --call bm-live-codegen`) matches exact checksum (`13525010`),
+;; matches AOT `-O1`/`-O2` (`--verify-ir`) on the exact same recurrence, and `xa-jit-compile` equals
+;; `xa-compile-air-x64-to-jit` byte-for-byte on a generated loop unit.
+(def- check-live-codegen-parity ((comp str) (cpfx (list str)) (alien str) (apfx (list str)) (tgt str) (syms str) (dir str)) -> (? str) (!exec !fs)
+  (let* ((rlc (run-cmd cpfx (list comp "--jit-aln" "bench/mini_alien.aln"
+                                  "--call" "bm-live-codegen" "--args" "(20 50000)" "--raw")))
+         (want "CODEGEN n=20 checksum=13525010")
+         (ref-p (sh/path-join dir "lc_ref.aln"))
+         (bin1 (sh/path-join dir "lc_ref_o1"))
+         (bin2 (sh/path-join dir "lc_ref_o2"))
+         (ref-src (cat "(def- lc-step ((i i64) (n i64) (acc i64) (m i64) (m2 i64) (c i64) (d i64)) -> i64\n"
+                       "  (if (fx>= i n) acc\n"
+                       "    (if (fx= (fxmod acc d) 0)\n"
+                       "      (lc-step (fx+ i 1) n (fxmod (fx+ (fx+ (fx* acc m) c) (fx* i 3)) 1048576) m m2 c d)\n"
+                       "      (lc-step (fx+ i 1) n (fxmod (fx+ (fx+ (fx* acc m2) c) i) 1048576) m m2 c d))))\n"
+                       "(def- lc-sum ((k i64) (nf i64) (it i64) (tot i64)) -> i64\n"
+                       "  (if (fx>= k nf) tot\n"
+                       "    (let* ((m (fx+ (fx* k 7) 13)) (v (lc-step 0 it (fx+ k 7) m (fx+ m 2) (fx+ (fx* k 11) 31) (fx+ k 3))))\n"
+                       "      (lc-sum (fx+ k 1) nf it (fx+ tot v)))))\n"
+                       "(def lc-ref ((nf i64) (it i64)) -> str (cat \"CODEGEN n=\" (str nf) \" checksum=\" (str (lc-sum 0 nf it 0))))\n"))
+         (_wr (bytes-write-file ref-src ref-p 420))
+         (rj-ref (run-cmd cpfx (list comp "--jit-aln" ref-p "--call" "lc-ref" "--args" "(20 50000)" "--raw")))
+         (c1 (run-cmd apfx (list alien "--compiler" comp "--target" tgt "--file" ref-p "-O1" "--verify-ir" "--bin" bin1)))
+         (c2 (run-cmd apfx (list alien "--compiler" comp "--target" tgt "--file" ref-p "-O2" "--verify-ir" "--bin" bin2)))
+         (r1 (if (fx= (at c1 0) 0) (run-cmd cpfx (list bin1 "--call" "lc-ref" "--args" "(20 50000)" "--raw")) (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (run-cmd cpfx (list bin2 "--call" "lc-ref" "--args" "(20 50000)" "--raw")) (vec 1 "" "")))
+         (unit "((def- lp (i n acc) (if (fx>= i n) acc (lp (fx+ i 1) n (fxmod (fx+ (fx* acc 13) i) 1048576)))) (def f (n) (lp 0 (fx+ n 0) 7)))")
+         (p-a (run-cmd cpfx (list comp "--call" "xa-jit-compile" "--args" (cat "(" unit " " syms " 134217728)"))))
+         (p-b (run-cmd cpfx (list comp "--call" "xa-compile-air-x64-to-jit" "--args" (cat "(" unit " " syms " 134217728)")))))
+    (cond
+      ((or (not (fx= (at rlc 0) 0)) (not (equal (s/trim (at rlc 1)) want)))
+       (cat "live_codegen --jit-aln mismatch: rc=" (str (at rlc 0)) " out=" (at rlc 1) " err=" (at rlc 2)))
+      ((or (not (fx= (at rj-ref 0) 0)) (not (equal (s/trim (at rj-ref 1)) want)))
+       (cat "lc-ref --jit-aln mismatch: out=" (at rj-ref 1) " err=" (at rj-ref 2)))
+      ((not (fx= (at c1 0) 0)) (cat "lc-ref -O1 --verify-ir compile failed: " (at c1 2)))
+      ((not (fx= (at c2 0) 0)) (cat "lc-ref -O2 --verify-ir compile failed: " (at c2 2)))
+      ((or (not (fx= (at r1 0) 0)) (not (equal (s/trim (at r1 1)) want)))
+       (cat "lc-ref -O1 AOT mismatch: out=" (at r1 1) " err=" (at r1 2)))
+      ((or (not (fx= (at r2 0) 0)) (not (equal (s/trim (at r2 1)) want)))
+       (cat "lc-ref -O2 AOT mismatch: out=" (at r2 1) " err=" (at r2 2)))
+      ((or (not (fx= (at p-a 0) 0)) (not (fx= (at p-b 0) 0)) (not (equal (at p-a 1) (at p-b 1))))
+       (cat "xa-jit-compile != xa-compile-air-x64-to-jit package parity failure"))
+      (t nil))))
+
+;; Skip ASCII whitespace and `;...\n` line comments in `src` starting at `i`.
+(def- skip-ws-cmt ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx<= (byte src i) 32) (skip-ws-cmt src (fx+ i 1) n))
+    ((fx= (byte src i) 59)
+     (let ((nl (string-find src "\n" i)))
+       (if (fx< nl 0) n (skip-ws-cmt src (fx+ nl 1) n))))
+    (t i)))
+
+;; Scan past a delimited string (`"` = 34) or pipe-symbol (`|` = 124) literal with `\` escapes.
+(def- scan-delim ((src str) (i i64) (n i64) (q i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 92) (scan-delim src (fx+ i 2) n q))
+    ((fx= (byte src i) q) (fx+ i 1))
+    (t (scan-delim src (fx+ i 1) n q))))
+
+;; Scan from just after an opening `(` (`depth = 1`) to the byte immediately following its matching `)`.
+(def- scan-sexp-end ((src str) (i i64) (n i64) (depth i64)) -> i64
+  (cond
+    ((or (fx<= depth 0) (fx>= i n)) i)
+    (t
+     (let ((b (byte src i)))
+       (cond
+         ((fx= b 59)
+          (let ((nl (string-find src "\n" i)))
+            (if (fx< nl 0) n (scan-sexp-end src (fx+ nl 1) n depth))))
+         ((or (fx= b 34) (fx= b 124)) (scan-sexp-end src (scan-delim src (fx+ i 1) n b) n depth))
+         ((fx= b 40) (scan-sexp-end src (fx+ i 1) n (fx+ depth 1)))
+         ((fx= b 41) (scan-sexp-end src (fx+ i 1) n (fx- depth 1)))
+         (t (scan-sexp-end src (fx+ i 1) n depth)))))))
+
+;; Read one symbol token starting at `i` in `src` (stopping at whitespace, parens, quotes, or `;`), returning `(tok . end)`.
+(def- scan-sym-tok ((src str) (i i64) (n i64) (j i64)) -> (pair str i64)
+  (if (fx>= j n)
+    (cons (sub src i j) j)
+    (let ((b (byte src j)))
+      (if (or (fx<= b 32) (fx= b 40) (fx= b 41) (fx= b 34) (fx= b 59))
+        (cons (sub src i j) j)
+        (scan-sym-tok src i n (fx+ j 1))))))
+
+;; Return the defined symbol name of a top-level `(def ...)`, `(def- ...)`, or `(type ...)` form, else `""`.
+(def- form-def-name ((src str) (start i64) (end i64)) -> str
+  (let* ((p0 (skip-ws-cmt src (fx+ start 1) end))
+         (h (scan-sym-tok src p0 end p0))
+         (hd (car h)))
+    (if (not (or (equal hd "def") (equal hd "def-") (equal hd "type")))
+      ""
+      (let ((p1 (skip-ws-cmt src (cdr h) end)))
+        (if (fx>= p1 end)
+          ""
+          (let ((p2 (if (fx= (byte src p1) 40) (skip-ws-cmt src (fx+ p1 1) end) p1)))
+            (car (scan-sym-tok src p2 end p2))))))))
+
+;; Build a string membership map from list `ks`.
+(def- str-set-of ((ks (list str)) (m (map str bool))) -> (map str bool)
+  (if (null ks) m (str-set-of (cdr ks) (put m (car ks) t))))
+
+;; Extract verbatim top-level forms from `src` whose defined names are in `want`, returning `(forms-rev . found-map)`.
+(def- extract-forms-loop ((src str) (i i64) (n i64) (want (map str bool)) (acc (list str)) (found (map str bool))) -> (pair (list str) (map str bool))
+  (let ((p (skip-ws-cmt src i n)))
+    (cond
+      ((fx>= p n) (cons (reverse acc) found))
+      ((fx= (byte src p) 40)
+       (let* ((e (scan-sexp-end src (fx+ p 1) n 1))
+              (nm (form-def-name src p e)))
+         (if (and (fx> (len nm) 0) (has want nm))
+           (extract-forms-loop src e n want (cons (sub src p e) acc) (put found nm t))
+           (extract-forms-loop src e n want acc found))))
+      (t (extract-forms-loop src (fx+ p 1) n want acc found)))))
+
+;; Read `path` and extract every required top-level definition in `names`, returning `(ok . code)` or `(nil . err)`.
+(def- extract-defs-from-file ((path str) (names (list str))) -> (pair bool str) !fs-ro
+  (let* ((src (read-file path))
+         (want (str-set-of names (map)))
+         (res (extract-forms-loop src 0 (len src) want nil (map)))
+         (found (cdr res)))
+    (if (fx= (map-len found) (map-len want))
+      (cons t (string-join (car res) "\n"))
+      (cons nil (cat "missing expected RA definitions in " path " (found " (str (map-len found)) "/" (str (map-len want)) ")")))))
+
+;; Build the live in-process RA map-entry and predicate parity checker body for `ra_map_parity.aln`.
+(def- ra-map-parity-driver-src () -> str
+  (cat "(def- rmp-split ((s str) (i i64) (n i64) (st i64) (acc (list str))) -> (? (list str))\n"
+       "  (cond\n"
+       "    ((fx>= i n) (if (fx= i st) nil (reverse (cons (sub s st i) acc))))\n"
+       "    ((fx= (byte s i) 32) (if (fx= i st) nil (rmp-split s (fx+ i 1) n (fx+ i 1) (cons (sub s st i) acc))))\n"
+       "    (t (rmp-split s (fx+ i 1) n st acc))))\n"
+       "(def- rmp-tokens ((ps str)) -> (? (list str))\n"
+       "  (let ((n (len ps)))\n"
+       "    (cond\n"
+       "      ((fx= n 0) nil)\n"
+       "      ((or (fx< n 3) (not (fx= (byte ps 0) 32)) (not (fx= (byte ps (fx- n 1)) 32))) (list \"__BAD_PAD__\"))\n"
+       "      (t (let ((ts (rmp-split ps 1 (fx- n 1) 1 nil))) (if (null ts) (list \"__BAD_PAD__\") ts))))))\n"
+       "(def- rmp-keys-in-set ((ks (list str)) (m map) (ps str)) -> bool\n"
+       "  (if (null ks) t\n"
+       "    (let* ((k (car ks)) (v (get m k)))\n"
+       "      (and (stringp k) (numberp v) (fx>= v 0) (fx< v (map-len m))\n"
+       "           (fx>= (string-find ps (cat \" \" k \" \") 0) 0) (xa-air-ra-set-has ps k)\n"
+       "           (rmp-keys-in-set (cdr ks) m ps)))))\n"
+       "(def- rmp-toks-in-map ((ts (list str)) (m map) (idx i64)) -> bool\n"
+       "  (if (null ts) t\n"
+       "    (let ((k (car ts)))\n"
+       "      (and (has m k) (equal (get m k) idx) (rmp-toks-in-map (cdr ts) m (fx+ idx 1))))))\n"
+       "(def- rmp-check-set-slot ((nm str) (slot i64) (cls any) (ps any) (m any)) -> (? str)\n"
+       "  (if (or (not (stringp ps)) (not (mapp m)))\n"
+       "    (cat nm \" slot \" (str slot) \" unexpected types\")\n"
+       "    (let ((ts (rmp-tokens ps)))\n"
+       "      (cond\n"
+       "        ((and (fx= (map-len m) 0) (equal ps \"\") (null cls)) nil)\n"
+       "        ((and (pairp ts) (equal (car ts) \"__BAD_PAD__\")) (cat nm \" slot \" (str slot) \" malformed flat set padding\"))\n"
+       "        ((not (equal ts cls)) (cat nm \" slot \" (str slot) \" precomputed flat set tokens drifted from class list\"))\n"
+       "        ((not (fx= (length ts) (map-len m))) (cat nm \" slot \" (str slot) \" cardinality mismatch\"))\n"
+       "        ((not (rmp-keys-in-set (map-keys m) m ps)) (cat nm \" slot \" (str slot) \" mk-target map entry drifted from precomputed flat set\"))\n"
+       "        ((not (rmp-toks-in-map ts m 0)) (cat nm \" slot \" (str slot) \" mk-target class-map key/value drifted from token ordinal\"))\n"
+       "        (t nil)))))\n"
+       "(def- rmp-idx-keys-ok ((ks (list str)) (m map) (ps str)) -> bool\n"
+       "  (if (null ks) t\n"
+       "    (let* ((k (car ks)) (v (get m k)))\n"
+       "      (and (stringp k) (numberp v) (fx>= (string-find ps (cat \" \" k \":\" (str v) \" \") 0) 0)\n"
+       "           (equal (xa-air-ra-idx-get ps k) v) (equal (xa-air-ra-idx-get m k) v) (rmp-idx-keys-ok (cdr ks) m ps)))))\n"
+       "(def- rmp-idx-toks-ok ((ts (list str)) (m map)) -> bool\n"
+       "  (if (null ts) t\n"
+       "    (let* ((tok (car ts)) (c (string-find tok \":\" 0)))\n"
+       "      (if (or (fx<= c 0) (fx>= (fx+ c 1) (len tok))) nil\n"
+       "        (let ((k (sub tok 0 c)) (vs (sub tok (fx+ c 1) (len tok))))\n"
+       "          (and (has m k) (equal (str (get m k)) vs) (rmp-idx-toks-ok (cdr ts) m)))))))\n"
+       "(def- rmp-check-idx-slot ((nm str) (ps any) (m any)) -> (? str)\n"
+       "  (if (or (not (stringp ps)) (not (mapp m)))\n"
+       "    (cat nm \" slot 24 unexpected types\")\n"
+       "    (let ((ts (rmp-tokens ps)))\n"
+       "      (cond\n"
+       "        ((and (pairp ts) (equal (car ts) \"__BAD_PAD__\")) (cat nm \" slot 24 malformed flat index padding\"))\n"
+       "        ((not (fx= (length ts) (map-len m))) (cat nm \" slot 24 cardinality mismatch\"))\n"
+       "        ((not (rmp-idx-keys-ok (map-keys m) m ps)) (cat nm \" slot 24 mk-target map entry drifted from precomputed flat index\"))\n"
+       "        ((not (rmp-idx-toks-ok ts m)) (cat nm \" slot 24 precomputed flat index entry missing in mk-target map\"))\n"
+       "        (t nil)))))\n"
+       "(def- rmp-probe-regs ((nm str) (vp vec) (vm vec) (rs (list str))) -> (? str)\n"
+       "  (if (null rs) nil\n"
+       "    (let ((r (car rs)))\n"
+       "      (if (and (equal (xa-air-ra-tgt-reg-class vp r) (xa-air-ra-tgt-reg-class vm r))\n"
+       "               (equal (xa-air-ra-idx-get (vec-ref vp 24) r) (xa-air-ra-idx-get (vec-ref vm 24) r))\n"
+       "               (equal (xa-air-ra-tgt-is-root-p vp r) (xa-air-ra-tgt-is-root-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-rawsave-p vp r) (xa-air-ra-tgt-is-rawsave-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-scratch-p vp r) (xa-air-ra-tgt-is-scratch-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-fp-p vp r) (xa-air-ra-tgt-is-fp-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-fpsave-p vp r) (xa-air-ra-tgt-is-fpsave-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-pinned-p vp r) (xa-air-ra-tgt-is-pinned-p vm r))\n"
+       "               (equal (xa-air-ra-tgt-is-reserved-p vp r) (xa-air-ra-tgt-is-reserved-p vm r)))\n"
+       "        (rmp-probe-regs nm vp vm (cdr rs))\n"
+       "        (cat nm \" predicate/index probe mismatch on register '\" r \"'\")))))\n"
+       "(def- rmp-check-slots ((nm str) (vp vec) (vm vec) (vw vec) (i i64)) -> (? str)\n"
+       "  (cond\n"
+       "    ((fx>= i 28) nil)\n"
+       "    ((and (fx>= i 12) (fx<= i 18))\n"
+       "     (let ((e (rmp-check-set-slot nm i (vec-ref vm (fx- i 10)) (vec-ref vp i) (vec-ref vm i))))\n"
+       "       (if (not (null e)) e (rmp-check-slots nm vp vm vw (fx+ i 1)))))\n"
+       "    ((fx= i 24)\n"
+       "     (let ((e (rmp-check-idx-slot nm (vec-ref vp 24) (vec-ref vm 24))))\n"
+       "       (if (not (null e)) e (rmp-check-slots nm vp vm vw (fx+ i 1)))))\n"
+       "    ((not (equal (vec-ref vp i) (vec-ref vm i))) (cat nm \" slot \" (str i) \" drifted from xa-air-ra-mk-target\"))\n"
+       "    ((and (or (fx= i 1) (fx= i 3) (fx= i 4) (fx= i 6) (fx= i 9) (fx= i 10) (fx= i 11))\n"
+       "          (not (equal (vec-ref vp i) (vec-ref vw i))))\n"
+       "     (cat nm \" shared x64 slot \" (str i) \" drifted from xa-air-ra-mk-target-x64\"))\n"
+       "    (t (rmp-check-slots nm vp vm vw (fx+ i 1)))))\n"
+       "(def- rmp-check-one ((nm str) (vp vec) (vm vec) (vw vec) (probes (list str))) -> (? str)\n"
+       "  (let ((e1 (rmp-check-slots nm vp vm vw 0)))\n"
+       "    (if (not (null e1)) e1 (rmp-probe-regs nm vp vm probes))))\n"
+       "(def ra-map-parity-main ()\n"
+       "  (let* ((fps '(\"xmm0\" \"xmm1\" \"xmm2\" \"xmm3\" \"xmm4\" \"xmm5\" \"xmm6\" \"xmm7\" \"xmm8\" \"xmm9\" \"xmm10\" \"xmm11\" \"xmm12\" \"xmm13\" \"xmm14\"))\n"
+       "         (probes '(\"rax\" \"rbx\" \"rcx\" \"rdx\" \"rsi\" \"rdi\" \"rbp\" \"rsp\" \"r8\" \"r9\" \"r10\" \"r11\" \"r12\" \"r13\" \"r14\" \"r15\"\n"
+       "                   \"xmm0\" \"xmm1\" \"xmm2\" \"xmm3\" \"xmm4\" \"xmm5\" \"xmm6\" \"xmm7\" \"xmm8\" \"xmm9\" \"xmm10\" \"xmm11\" \"xmm12\" \"xmm13\" \"xmm14\" \"xmm15\"\n"
+       "                   \"\" \"r1\" \"xmm1 \" \" rbx\" \"rbx:0\" \"bogus\"))\n"
+       "         (vw (xa-air-ra-target-win64))\n"
+       "         (vp1 (xa-air-ra-target-x64))\n"
+       "         (vm1 (xa-air-ra-mk-target-x64 '(\"rbx\" \"r14\" \"r15\") fps '(\"r12\" \"r13\" \"rbp\" \"rsp\") '(\"r11\" \"xmm15\")))\n"
+       "         (vp2 (xa-air-ra-target-x64-nhr))\n"
+       "         (vm2 (xa-air-ra-mk-target-x64 '(\"rbx\" \"r14\" \"r15\" \"r12\" \"r13\") fps '(\"rbp\" \"rsp\") '(\"r11\" \"xmm15\")))\n"
+       "         (e1 (rmp-check-one \"xa-air-ra-target-x64\" vp1 vm1 vw probes))\n"
+       "         (e2 (if (null e1) (rmp-check-one \"xa-air-ra-target-x64-nhr\" vp2 vm2 vw probes) e1))\n"
+       "         (neg1 (rmp-check-set-slot \"neg-slot12-val\" 12 (vec-ref vm1 2) (vec-ref vp1 12) (put (vec-ref vm1 12) \"rbx\" 1)))\n"
+       "         (neg2 (rmp-check-set-slot \"neg-slot14-val\" 14 (vec-ref vm1 4) (vec-ref vp1 14) (put (vec-ref vm1 14) \"rax\" 1)))\n"
+       "         (e3 (cond ((not (null e2)) e2)\n"
+       "                   ((null neg1) \"negative control failed: slot 12 value-only mutation (rbx 0->1) was not rejected\")\n"
+       "                   ((null neg2) \"negative control failed: slot 14 value-only mutation (rax 0->1) was not rejected\")\n"
+       "                   (t nil))))\n"
+       "    (if (not (null e3)) (list 'err e3) (list 'ok vp1 vp2))))\n"))
+
+;; Parse a printed RA target vector (rewriting opaque `#<map:N>` tokens into `(opaque-map N)`).
+(def- parse-ra-tgt-vec ((raw str)) -> (? vec)
+  (let* ((norm (s/replace-all (s/replace-all (s/trim raw) "#<map:" "(opaque-map ") ">" ")"))
+         (pr (try-parse-lisp norm)))
+    (if (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1)) (vecp (car (at pr 1))))
+      (car (at pr 1))
+      nil)))
+
+;; Encode a register list as the flat space-padded membership string used by precomputed x64 targets.
+(def- flat-set-str ((xs any)) -> str
+  (if (null xs) "" (cat " " (string-join xs " ") " ")))
+
+;; Encode a register-name vector as the flat `" reg:idx "` lookup table used by precomputed x64 targets.
+(def- flat-idx-str ((names vec) (i i64) (acc (list str))) -> str
+  (if (fx>= i (vec-len names))
+    (if (null acc) "" (cat " " (string-join (reverse acc) " ") " "))
+    (flat-idx-str names (fx+ i 1) (cons (cat (vec-ref names i) ":" (str i)) acc))))
+
+;; Verify all 28 slots of compiled target vector `vp` match constructor output `vm`, source vector `vs`, and shared defaults `vw`.
+(def- check-ra-slots ((nm str) (vp vec) (vm vec) (vs vec) (vw vec) (i i64)) -> (? str)
+  (cond
+    ((fx>= i 28) nil)
+    ((not (equal (vec-ref vp i) (vec-ref vs i)))
+     (cat nm " compiled slot " (str i) " drifted from src/air/xa_air_ra.aln"))
+    ((and (fx>= i 12) (fx<= i 18))
+     (let ((cls (vec-ref vm (fx- i 10))))
+       (if (and (equal (vec-ref vp i) (flat-set-str cls))
+                (equal (vec-ref vm i) (list 'opaque-map (length cls))))
+         (check-ra-slots nm vp vm vs vw (fx+ i 1))
+         (cat nm " flat-set slot " (str i) " drifted from xa-air-ra-mk-target"))))
+    ((fx= i 24)
+     (let ((ns (vec-ref vm 23)))
+       (if (and (equal (vec-ref vp 24) (flat-idx-str ns 0 nil))
+                (equal (vec-ref vm 24) (list 'opaque-map (vec-len ns))))
+         (check-ra-slots nm vp vm vs vw (fx+ i 1))
+         (cat nm " flat-idx slot 24 drifted from xa-air-ra-mk-target"))))
+    ((not (equal (vec-ref vp i) (vec-ref vm i)))
+     (cat nm " slot " (str i) " drifted from xa-air-ra-mk-target"))
+    ((and (or (fx= i 1) (fx= i 3) (fx= i 4) (fx= i 6) (fx= i 9) (fx= i 10) (fx= i 11))
+          (not (equal (vec-ref vp i) (vec-ref vw i))))
+     (cat nm " shared x64 slot " (str i) " drifted from xa-air-ra-mk-target-x64"))
+    (t (check-ra-slots nm vp vm vs vw (fx+ i 1)))))
+
+;; Verify one compiled precomputed x64 target (`fn-name`) against `xa-air-ra-mk-target`, source vector `vs`, and `xa-air-ra-target-win64`.
+(def- check-ra-target-one ((comp str) (cpfx (list str)) (fn-name str) (mk-args str) (vs vec) (vw vec)) -> (? str) !exec
+  (let* ((rp (run-cmd cpfx (list comp "--call" fn-name)))
+         (rm (run-cmd cpfx (list comp "--call" "xa-air-ra-mk-target" "--args" mk-args)))
+         (vp (if (fx= (at rp 0) 0) (parse-ra-tgt-vec (at rp 1)) nil))
+         (vm (if (fx= (at rm 0) 0) (parse-ra-tgt-vec (at rm 1)) nil)))
+    (cond
+      ((null vp) (cat fn-name " call/parse failed: " (at rp 2)))
+      ((null vm) (cat "xa-air-ra-mk-target call/parse failed for " fn-name ": " (at rm 2)))
+      ((or (not (fx= (vec-len vp) 28)) (not (fx= (vec-len vm) 28)))
+       (cat fn-name " unexpected descriptor length (pre=" (str (vec-len vp)) " mk=" (str (vec-len vm)) ")"))
+      (t (check-ra-slots fn-name vp vm vs vw 0)))))
+
+;; Check 5: Verify full map key/value entry equality on slots 12..18 & 24, predicate/index probe parity,
+;; and all 28 slots (including shared x64 slots 1/3/4/6/9/10/11 against `xa-air-ra-target-win64`) across both
+;; live `src/air/xa_air_ra.aln` definitions (`--jit-aln`) and the compiled `build/alien-compiler` binary.
+(def- check-ra-target-x64-parity ((comp str) (cpfx (list str)) (dir str)) -> (? str) (!exec !fs)
+  (let* ((e-low (extract-defs-from-file "src/air/xa_air_lower.aln" (list "xa-tbl-find")))
+         (e-mac (extract-defs-from-file "src/comp/xa_comp_mac.aln"
+                  (list "xa-kv-pos" "xa-kv-uint-loop" "xa-kv-uint" "xa-set-find" "xa-set-has")))
+         (e-ra (extract-defs-from-file "src/air/xa_air_ra.aln"
+                 (list "xa-air-ra-reg-list" "xa-air-ra-map-from-list-loop" "xa-air-ra-map-from-list"
+                       "xa-air-ra-mk-target" "xa-air-ra-tgt-idx-pools" "xa-air-ra-tgt-idx-mask"
+                       "xa-air-ra-tgt-pool-masks" "xa-air-ra-idx-list-mask" "xa-air-ra-set-has" "xa-air-ra-idx-get"
+                       "xa-air-ra-tgt-is-root-p" "xa-air-ra-tgt-is-rawsave-p" "xa-air-ra-tgt-is-scratch-p"
+                       "xa-air-ra-tgt-is-fp-p" "xa-air-ra-tgt-is-fpsave-p" "xa-air-ra-tgt-is-pinned-p"
+                       "xa-air-ra-tgt-is-reserved-p" "xa-air-ra-tgt-reg-class" "xa-air-ra-mk-target-x64"
+                       "xa-air-ra-target-x64" "xa-air-ra-target-win64" "xa-air-ra-target-x64-nhr"))))
+    (cond
+      ((null (car e-low)) (cdr e-low))
+      ((null (car e-mac)) (cdr e-mac))
+      ((null (car e-ra)) (cdr e-ra))
+      (t
+       (let* ((p-aln (sh/path-join dir "ra_map_parity.aln"))
+              (bridges (cat "(def xa-append-fast (xs ys) (append xs ys))\n"
+                            "(def xa-list-len (xs) (length xs))\n"
+                            "(def xa-air-list-to-vec (xs) (apply vec xs))\n"
+                            "(def xa-air-wproof-lookup-fns (ks m acc)\n"
+                            "  (if (null ks) (reverse acc)\n"
+                            "    (let ((v (get m (car ks))))\n"
+                            "      (xa-air-wproof-lookup-fns (cdr ks) m (if (null v) acc (cons v acc))))))\n"))
+              (_w (bytes-write-file (cat bridges (cdr e-low) "\n" (cdr e-mac) "\n" (cdr e-ra) "\n" (ra-map-parity-driver-src)) p-aln 420))
+              (r-live (run-cmd cpfx (list comp "--jit-aln" p-aln "--call" "ra-map-parity-main" "--args" "()")))
+              (pr (if (fx= (at r-live 0) 0) (try-parse-lisp (at r-live 1)) nil))
+              (lv (if (and (vecp pr) (eq (at pr 0) 'ok) (pairp (at pr 1))) (car (at pr 1)) nil)))
+         (cond
+           ((not (fx= (at r-live 0) 0))
+            (cat "live RA map-entry parity check failed to execute: " (at r-live 2) " " (at r-live 1)))
+           ((not (and (pairp lv) (eq (car lv) 'ok)))
+            (cat "live RA map-entry parity failure: " (at r-live 1)))
+           (t
+            (let* ((vs1 (nth 1 lv))
+                   (vs2 (nth 2 lv))
+                   (rw (run-cmd cpfx (list comp "--call" "xa-air-ra-target-win64")))
+                   (vw (if (fx= (at rw 0) 0) (parse-ra-tgt-vec (at rw 1)) nil))
+                   (fps "(\"xmm0\" \"xmm1\" \"xmm2\" \"xmm3\" \"xmm4\" \"xmm5\" \"xmm6\" \"xmm7\" \"xmm8\" \"xmm9\" \"xmm10\" \"xmm11\" \"xmm12\" \"xmm13\" \"xmm14\")")
+                   (sc "(\"rax\" \"rcx\" \"rdx\" \"rsi\" \"rdi\" \"r8\" \"r9\" \"r10\")")
+                   (tail " 8 (\"rdi\" \"rsi\" \"rdx\" \"rcx\" \"r8\" \"r9\") (\"rax\" \"rdx\" \"rcx\" \"r8\"))")
+                   (a-x64 (cat "(\"x86-64\" (\"rbx\" \"r14\" \"r15\") nil " sc " " fps " nil (\"r12\" \"r13\" \"rbp\" \"rsp\") (\"r11\" \"xmm15\")" tail))
+                   (a-nhr (cat "(\"x86-64\" (\"rbx\" \"r14\" \"r15\" \"r12\" \"r13\") nil " sc " " fps " nil (\"rbp\" \"rsp\") (\"r11\" \"xmm15\")" tail)))
+              (if (or (null vw) (not (fx= (vec-len vw) 28)))
+                (cat "xa-air-ra-target-win64 call/parse failed: " (at rw 2))
+                (let ((e1 (check-ra-target-one comp cpfx "xa-air-ra-target-x64" a-x64 vs1 vw)))
+                  (if (not (null e1)) e1 (check-ra-target-one comp cpfx "xa-air-ra-target-x64-nhr" a-nhr vs2 vw))))))))))))
+
+;; Run all 5 live-codegen demand-shaking, JIT/AOT parity, and RA target descriptor checks in an isolated temp directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((comp "build/alien-compiler")
+         (alien "build/alien")
+         (tgt (comp-aot-target comp))
+         (atgt (comp-aot-target alien))
+         (cpfx (detect-run-prefix tgt (list comp "--call" "xa-air-rt-jit-syms")))
+         (apfx (detect-run-prefix atgt (list alien "--help")))
+         (dir (sh/mktemp-dir "live_codegen_demand_shake")))
+    (if (fx= (len dir) 0)
+      (fail "failed to create temp directory")
+      (let* ((syms (build-host-sym-str comp cpfx))
+             (e0 (if (fx= (len syms) 0) "failed to query xa-air-rt-jit-syms" nil))
+             (e1 (if (null e0) (check-demand-shake-stdlib comp cpfx tgt syms dir) e0))
+             (e2 (if (null e1) (check-reachable-std-parity comp cpfx alien apfx tgt dir) e1))
+             (e3 (if (null e2) (check-diag-parity comp cpfx dir) e2))
+             (e4 (if (null e3) (check-live-codegen-parity comp cpfx alien apfx tgt syms dir) e3))
+             (e5 (if (null e4) (check-ra-target-x64-parity comp cpfx dir) e4))
+             (_rm (sh/rm-rf dir)))
+        (if (not (null e5))
+          (fail e5)
+          (progn
+            (print "[PASS] live_codegen_demand_shake_test (demand-shake-stdlib=PASS, live-std-parity=PASS, diag-parity=PASS, jit-aot-parity=PASS, ra-target-x64=PASS)")
+            0))))))

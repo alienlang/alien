@@ -135,7 +135,7 @@
       (let* ((root (xat-sl-root (get cfg "dir")))
              (cwd (sys-getcwd))
              (r (sys-exec (list "/bin/sh" "-c" "cd \"$1\" || exit; shift; exec \"$@\"" "sh" root
-                           "build/alien-run" "--lib-dir" "lib" "tests/multi_target/darwin_portable_test.aln" "--" phase td
+                           "build/alien-run" "--lib-dir" "lib" "tests/multi_target/platforms/darwin_portable_test.aln" "--" phase td
                            (xat-dm-abs (get cfg "compiler") cwd) (xat-dm-abs (get cfg "eval") cwd)
                            (xat-dm-abs (get cfg "cli") cwd)) "")))
         (if (equal (cadr r) "") nil (print (xat-rstrip-nl (cadr r))))

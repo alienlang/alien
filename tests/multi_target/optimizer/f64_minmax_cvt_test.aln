@@ -1,0 +1,498 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/optimizer/f64_minmax_cvt_test.aln -- branchless f64 min/max, inline f64->int and raw f64 parameters past
+;;; the sixth, across targets:
+;;;   1. x86-64 Linux -O1 / -O2: the three regression sources (tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln,
+;;;      f64cc_many_params.aln, f64cvt_int_edges.aln) print their expected lines, and the fused min/max shapes are one
+;;;      minsd / maxsd each (objdump of a -g build; [SKIP] when objdump is absent). In bench/f64_branchy_bench.aln the
+;;;      clamp and point-in-polygon selects fuse while the loop-carried running min/max reduction and the PSOR sweep's
+;;;      max (stored, then read back by the next row) stay branches.
+;;;   2. Zero per-iteration allocation: bench/f64_cc_bench.aln (8-parameter calls, an 8-tap FIR, f64->int) allocates
+;;;      the same bytes (its input signal) for 1 and 3 repetitions (--gc-stats).
+;;;   3. AArch64 under qemu-aarch64: the same expected lines at -O1 / -O2, and fcmp + fcsel for the fused shapes
+;;;      ([SKIP] without qemu-aarch64 or an AArch64-capable objdump).
+;;;   4. Windows x64 COFF: the min/max shapes compile to minsd / maxsd, and no user function touches xmm6 / xmm7 (only
+;;;      six raw f64 positions travel in xmm0..xmm5 there).
+;;;   5. x86-64 Linux and Android x64 (tc-r15) --lib objects linked with gcc agree at -O1 / -O2 ([SKIP] without gcc).
+;;;   6. `alien-ir-verify --file` accepts the regression sources, for x86-64 and (`--arch aarch64`) AArch64 MIR.
+;;;   7. Downstream consumers model l.fmin / l.fmax (x86-64 opcodes 184 / 185): `alien-air-eval` runs the fused AIR-L
+;;;      of the min/max regression source to its expected line, the Lean live-IR RawEncCheck extraction emits
+;;;      `.regReg 184/185` (no `.invalidOp`), and `alien-ir-verify --ct-check` passes public operands at Level A,
+;;;      models 184/185 at Level B and rejects secret operands as floating-point timing sinks at both levels.
+;;; Usage: ./tests/multi_target/optimizer/f64_minmax_cvt_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (count-substr-from))
+(import mt_test_helpers :only (alloc-bytes check-ok disasm-fn-slice line1 skip-tool))
+
+;; The three regression sources and their expected-line files.
+(def- fmt-srcs () -> (list str)
+  (list "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits" "tests/regress/codegen/float_lowering_and_reductions/f64cc_many_params" "tests/regress/codegen/float_lowering_and_reductions/f64cvt_int_edges"))
+
+;; True when running `argv` exits 0 and prints the expected line of regression base `b`.
+(def- fmt-run-ok ((argv (list str)) (b str)) -> bool (!fs-ro !exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (and (= (at r 0) 0) (equal (line1 (at r 1)) (line1 (sh/read-file-or (cat b ".expected") ""))))))
+
+;; Compiles every regression source at `opt` for `target` (nil for the host) into `tmp` and runs each through `pfx`
+;; (an emulator prefix, or nil); true when all print their expected lines.
+(def- fmt-run-all ((srcs (list str)) (opt str) (target (? str)) (pfx (list str)) (tmp str)) -> bool (!fs-ro !exec !try)
+  (if (null srcs)
+    t
+    (let* ((b (car srcs))
+           (bin (cat tmp "/" (sh/basename b) opt (if (null target) "" "_a64")))
+           (tg (if (null target) nil (list "--target" target)))
+           (c (sh/exec-cmd (append (list "./build/alien" opt) (append tg (list "--file" (cat b ".aln") "--bin" bin))) "")))
+      (and (= (at c 0) 0) (fmt-run-ok (append pfx (list bin "--call" "main")) b)
+           (fmt-run-all (cdr srcs) opt target pfx tmp)))))
+
+;; Lane 1: x86-64 Linux at `opt`: expected lines, then minsd / maxsd in a -g build of the min/max source.
+(def- fmt-lane-x64 ((opt str) (tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
+  (let* ((runs (check-ok (cat "f64 min/max/cvt/cc: x86-64 " opt " regression sources print their expected lines")
+                 (fmt-run-all (fmt-srcs) opt nil nil tmp)))
+         (gbin (cat tmp "/mm_g" opt))
+         (gc (sh/exec-cmd (list "./build/alien" opt "-g" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln" "--bin" gbin) "")))
+    (if (null od)
+      (and runs (skip-tool (cat "f64 min/max: x86-64 " opt " minsd/maxsd") "objdump"))
+      (let* ((d (sh/exec-cmd (list od "-d" "--no-show-raw-insn" gbin) ""))
+             (dis (at d 1))
+             (k (fx+ (count-substr-from dis "minsd" 0 0) (count-substr-from dis "maxsd" 0 0))))
+        (and runs
+             (check-ok (cat "f64 min/max: x86-64 " opt " five fused shapes are five minsd/maxsd (" (str k) ")")
+               (and (= (at gc 0) 0) (= (at d 0) 0) (fx= k 5))))))))
+
+;; Number of minsd / maxsd instructions in function `fname` of objdump output `dis`.
+(def- fmt-fn-mm ((dis str) (fname str)) -> i64
+  (let ((b (disasm-fn-slice dis fname)))
+    (fx+ (count-substr-from b "minsd" 0 0) (count-substr-from b "maxsd" 0 0))))
+
+;; Count lines in `ls` containing both `a` and `b`.
+(def- fmt-lines-both ((ls (list str)) (a str) (b str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let ((l (car ls)))
+      (fmt-lines-both (cdr ls) a b
+        (if (and (fx>= (string-find l a 0) 0) (fx>= (string-find l b 0) 0)) (fx+ acc 1) acc)))))
+
+;; Parse lowercase/uppercase hex starting at index `i` of `s`, stopping at the first non-hex character.
+(def- fmt-hex ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s))
+    acc
+    (let ((c (char-code (string-ref s i))))
+      (cond
+        ((and (fx>= c 48) (fx<= c 57)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48))))
+        ((and (fx>= c 97) (fx<= c 102)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx+ 10 (fx- c 97)))))
+        ((and (fx>= c 65) (fx<= c 70)) (fmt-hex s (fx+ i 1) (fx+ (fx* acc 16) (fx+ 10 (fx- c 65)))))
+        (t acc)))))
+
+;; Address of an objdump instruction line (`  41616c:\t...`), or -1 for header/blank lines.
+(def- fmt-line-pc ((l str)) -> i64
+  (let ((c (string-find l ":" 0)))
+    (if (fx<= c 0) -1
+      (let ((s (s/trim (sub l 0 c))))
+        (if (or (fx= (len s) 0) (fx>= (string-find s " " 0) 0)) -1 (fmt-hex s 0 0))))))
+
+;; Parse jump target PC from an x86-64 objdump line (`\tj* <hex> <sym>`), or `-1` if not a direct jump.
+(def- fmt-jmp-target ((l str)) -> i64
+  (let* ((t1 (string-find l "\tj" 0))
+         (ang (if (fx>= t1 0) (string-find l " <" t1) -1)))
+    (if (fx< ang 0)
+      -1
+      (let* ((sp (string-find l " " (fx+ t1 2)))
+             (ts (if (and (fx>= sp 0) (fx< sp ang)) (s/trim (sub l sp ang)) "")))
+        (if (fx> (len ts) 0) (fmt-hex ts 0 0) -1)))))
+
+;; Prepend `src` to `preds[dst]` in the reverse CFG adjacency map.
+(def- fmt-add-pred ((preds (map i64 (list i64))) (dst i64) (src i64)) -> (map i64 (list i64))
+  (let ((cur (get preds dst)))
+    (put preds dst (if (null cur) (list src) (cons src cur)))))
+
+;; Single-pass O(N) CFG indexer over objdump lines: returns `(list nodes succs preds backs)` where `succs`/`preds`
+;; map each instruction `pc` to forward/reverse CFG edges and `backs` holds candidate backward edges `(tgt . pc)`.
+(def- fmt-build-cfg ((ls (list str)) (nodes (list i64)) (succs (map i64 (list i64))) (preds (map i64 (list i64))) (backs (list (pair i64 i64))))
+  (if (null ls)
+    (list nodes succs preds backs)
+    (let* ((l (car ls)) (rest (cdr ls)) (pc (fmt-line-pc l)))
+      (if (fx< pc 0)
+        (fmt-build-cfg rest nodes succs preds backs)
+        (let* ((nxt (if (pairp rest) (fmt-line-pc (car rest)) -1))
+               (is-ret (fx>= (string-find l "\tret" 0) 0))
+               (is-jmp (fx>= (string-find l "\tjmp" 0) 0))
+               (tgt (fmt-jmp-target l))
+               (ft-p (and (fx>= nxt 0) (not is-ret) (not is-jmp)))
+               (s0 (if ft-p (list nxt) nil))
+               (s1 (if (fx> tgt 0) (cons tgt s0) s0))
+               (p0 (if ft-p (fmt-add-pred preds nxt pc) preds))
+               (p1 (if (fx> tgt 0) (fmt-add-pred p0 tgt pc) p0))
+               (b1 (if (and (fx> tgt 0) (fx<= tgt pc)) (cons (cons tgt pc) backs) backs)))
+          (fmt-build-cfg rest (cons pc nodes) (put succs pc s1) p1 b1))))))
+
+;; Iterative tail-recursive O(V+E) DFS computing Kosaraju finish order (`(cons seen order)`).
+;; Stack frames are `(cons 0 u)` (enter `u`) or `(cons 1 u)` (emit `u` after all successors finish).
+(def- fmt-scc-order-dfs ((stk (list (pair i64 i64))) (succs (map i64 (list i64))) (seen (map i64 bool)) (ord (list i64)))
+  (if (null stk)
+    (cons seen ord)
+    (let* ((top (car stk)) (tag (car top)) (u (cdr top)) (rest (cdr stk)))
+      (cond
+        ((fx= tag 1) (fmt-scc-order-dfs rest succs seen (cons u ord)))
+        ((has seen u) (fmt-scc-order-dfs rest succs seen ord))
+        (t (let* ((ns (get succs u))
+                  (s1 (fmt-scc-push-enter ns (cons (cons 1 u) rest))))
+             (fmt-scc-order-dfs s1 succs (put seen u t) ord)))))))
+
+;; Prepend `(cons 0 v)` enter frames for every neighbor `v` in `ns` onto `stk`.
+(def- fmt-scc-push-enter ((ns (list i64)) (stk (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null ns) stk (fmt-scc-push-enter (cdr ns) (cons (cons 0 (car ns)) stk))))
+
+;; Run Kosaraju pass 1 across all CFG nodes `ns` in O(V+E), returning reverse-postorder `ord`.
+(def- fmt-scc-pass1 ((ns (list i64)) (succs (map i64 (list i64))) (seen (map i64 bool)) (ord (list i64))) -> (list i64)
+  (if (null ns)
+    ord
+    (let ((u (car ns)))
+      (if (has seen u)
+        (fmt-scc-pass1 (cdr ns) succs seen ord)
+        (let ((r (fmt-scc-order-dfs (list (cons 0 u)) succs seen ord)))
+          (fmt-scc-pass1 (cdr ns) succs (car r) (cdr r)))))))
+
+;; Iterative tail-recursive O(V+E) reverse-graph flood assigning SCC id `cid` to all nodes reachable from `wl`.
+(def- fmt-scc-assign-dfs ((wl (list i64)) (preds (map i64 (list i64))) (cid i64) (comp (map i64 i64))) -> (map i64 i64)
+  (if (null wl)
+    comp
+    (let ((u (car wl)) (rest (cdr wl)))
+      (if (has comp u)
+        (fmt-scc-assign-dfs rest preds cid comp)
+        (let ((ps (get preds u)))
+          (fmt-scc-assign-dfs (if (null ps) rest (append ps rest)) preds cid (put comp u cid)))))))
+
+;; Run Kosaraju pass 2 over `ord` in O(V+E), returning `pc -> scc-id`.
+(def- fmt-scc-pass2 ((ord (list i64)) (preds (map i64 (list i64))) (cid i64) (comp (map i64 i64))) -> (map i64 i64)
+  (if (null ord)
+    comp
+    (let ((u (car ord)))
+      (if (has comp u)
+        (fmt-scc-pass2 (cdr ord) preds cid comp)
+        (fmt-scc-pass2 (cdr ord) preds (fx+ cid 1) (fmt-scc-assign-dfs (list u) preds cid comp))))))
+
+;; Filter candidate backward branches `backs` to true CFG cycles (`comp[tgt] == comp[pc]`) in O(B).
+(def- fmt-filter-cycles ((backs (list (pair i64 i64))) (comp (map i64 i64)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (if (null backs)
+    acc
+    (let* ((e (car backs)) (ct (get comp (car e))) (cp (get comp (cdr e))))
+      (fmt-filter-cycles (cdr backs) comp
+        (if (and (not (null ct)) (equal ct cp)) (cons e acc) acc)))))
+
+;; Collect all true backward-jump loop intervals `(target . pc)` (`target <= pc` sharing an SCC) in O(N + V + E).
+(def- fmt-back-loops ((ls (list str)) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (let* ((cfg (fmt-build-cfg ls nil (map) (map) nil))
+         (ord (fmt-scc-pass1 (nth 0 cfg) (nth 1 cfg) (map) nil))
+         (comp (fmt-scc-pass2 ord (nth 2 cfg) 0 (map))))
+    (fmt-filter-cycles (nth 3 cfg) comp acc)))
+
+;; True iff pair list `xs` contains `(cons a b)`.
+(def- fmt-has-pair-p ((xs (list (pair i64 i64))) (a i64) (b i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (fx= (car (car xs)) a) (fx= (cdr (car xs)) b)) t)
+    (t (fmt-has-pair-p (cdr xs) a b))))
+
+;; True when `pc` falls inside any loop interval `[target, latch]` in `loops`.
+(def- fmt-in-loops-p ((pc i64) (loops (list (pair i64 i64)))) -> bool
+  (cond
+    ((null loops) nil)
+    ((and (fx>= pc (car (car loops))) (fx<= pc (cdr (car loops)))) t)
+    (t (fmt-in-loops-p pc (cdr loops)))))
+
+;; Count `minsd`/`maxsd` lines immediately adjacent to `unpckhpd` AND strictly outside every backward-branch loop.
+(def- fmt-epilogue-mm ((ls (list str)) (loops (list (pair i64 i64))) (prev-unpck bool) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let* ((l (car ls))
+           (next (cdr ls))
+           (pc (fmt-line-pc l))
+           (is-unpck (fx>= (string-find l "unpckhpd" 0) 0))
+           (next-unpck (and (pairp next) (fx>= (string-find (car next) "unpckhpd" 0) 0)))
+           (is-mm (or (fx>= (string-find l "minsd" 0) 0) (fx>= (string-find l "maxsd" 0) 0))))
+      (fmt-epilogue-mm next loops is-unpck
+        (if (and is-mm (or prev-unpck next-unpck) (fx>= pc 0) (not (fmt-in-loops-p pc loops)))
+          (fx+ acc 1)
+          acc)))))
+
+;; Lane 1b: in a -g -O2 build of bench/f64_branchy_bench.aln, clamp-loop and pip-edges select with minsd / maxsd,
+;; minmax-loop auto-vectorizes its running min/max reduction across 3 SIMD tiers (512-bit AVX-512 zmm, 256-bit AVX2 ymm,
+;; and 128-bit SSE2 xmm: 1/1 zmm + 2/2 ymm + 3/3 xmm minpd/maxpd = 6/6 total, with all 12 scalar minsd/maxsd paired
+;; around horizontal-reduction unpckhpd strictly outside every backward-branch loop while the scalar tail keeps predicted
+;; branches), and psor-sweep keeps its predictable branch.
+(def- fmt-lane-shapes ((tmp str) (od (? str))) -> bool (!io !exec)
+  (if (null od)
+    (skip-tool "f64 min/max: branchy-bench select shapes" "objdump")
+    (let* ((bin (cat tmp "/branchy_g"))
+           (c (sh/exec-cmd (list "./build/alien" "-O2" "-g" "--strict-types" "--file" "bench/f64_branchy_bench.aln"
+                                 "--bin" bin) ""))
+           (dis (if (= (at c 0) 0) (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" bin) "") 1) ""))
+           (mm-b (disasm-fn-slice dis "minmax-loop"))
+           (mm-ls (s/split-lines mm-b))
+           (mm-loops (fmt-back-loops mm-ls nil))
+           (k-mm (fmt-fn-mm dis "minmax-loop"))
+           (k-ep (fmt-epilogue-mm mm-ls mm-loops nil 0))
+           (k-zmin (fmt-lines-both mm-ls "vminpd" "%zmm" 0))
+           (k-zmax (fmt-lines-both mm-ls "vmaxpd" "%zmm" 0))
+           (k-ymin (fmt-lines-both mm-ls "vminpd" "%ymm" 0))
+           (k-ymax (fmt-lines-both mm-ls "vmaxpd" "%ymm" 0))
+           (k-xmin (fmt-lines-both mm-ls "minpd" "%xmm" 0))
+           (k-xmax (fmt-lines-both mm-ls "maxpd" "%xmm" 0))
+           (k-ps (fmt-fn-mm dis "psor-sweep"))
+           (k-cl (fmt-fn-mm dis "clamp-loop"))
+           (k-pip (fmt-fn-mm dis "pip-edges"))
+           (ctrl-stub (fmt-back-loops
+                        (list "  100:\tsar $0x3,%rsi" "  104:\tjmp 200 <f+0x100>"
+                              "  110:\tminsd %xmm0,%xmm1" "  120:\tjne 100 <f+0x0>" "  200:\tret") nil))
+           (ctrl-cyc (fmt-back-loops
+                       (list "  100:\tjmp 130 <f+0x30>" "  120:\tjmp 100 <f+0x0>" "  130:\tjmp 120 <f+0x20>") nil)))
+      (check-ok
+        (cat "f64 min/max: clamp-loop " (str k-cl) " and pip-edges " (str k-pip)
+             " minsd/maxsd, minmax-loop 3-tier SIMD zmm/ymm/xmm minpd/maxpd (" (str k-zmin) "/" (str k-zmax) ","
+             (str k-ymin) "/" (str k-ymax) "," (str k-xmin) "/" (str k-xmax)
+             ", epilogue minsd/maxsd=" (str k-ep) "/" (str k-mm) ", loops=" (str (len mm-loops))
+             ") and psor-sweep keeps its branch (" (str k-ps) ")")
+        (and (fx> (len mm-b) 0)
+          (fx> (len (disasm-fn-slice dis "psor-sweep")) 0)
+          (null ctrl-stub)
+          (fx= (len ctrl-cyc) 2)
+          (fmt-has-pair-p ctrl-cyc 256 288)
+          (fmt-has-pair-p ctrl-cyc 288 304)
+          (fx>= (len mm-loops) 4)
+          (fx= k-zmin 1)
+          (fx= k-zmax 1)
+          (fx= k-ymin 2)
+          (fx= k-ymax 2)
+          (fx= k-xmin 3)
+          (fx= k-xmax 3)
+          (fx= k-mm 12)
+          (fx= k-ep 12)
+          (fx= k-ps 0)
+          (fx>= k-cl 1)
+          (fx>= k-pip 2))))))
+
+;; ALLOC_BYTES of workload `wl` at `reps` repetitions of the -O2 bench binary `bin`.
+(def- fmt-wl-alloc ((bin str) (wl str) (reps str)) -> i64 !exec
+  (let ((r (sh/exec-cmd (list bin "--gc-stats" "--call" "main" "--" wl reps) "")))
+    (if (= (at r 0) 0) (alloc-bytes (cat (at r 1) (at r 2))) -1)))
+
+;; Lane 2: no workload of bench/f64_cc_bench.aln allocates per iteration (3 repetitions allocate what 1 does).
+(def- fmt-lane-alloc ((tmp str)) -> bool (!io !exec)
+  (let* ((bin (cat tmp "/ccb"))
+         (c (sh/exec-cmd (list "./build/alien" "-O2" "--strict-types" "--file" "bench/f64_cc_bench.aln" "--bin" bin) ""))
+         (built (= (at c 0) 0)))
+    (and (check-ok "f64 cc bench: -O2 builds" built)
+         (fmt-wl-check bin "poly8") (fmt-wl-check bin "fir8") (fmt-wl-check bin "cvt"))))
+
+;; One zero-allocation check of lane 2: two more repetitions (2 million more loop iterations) may add only the few
+;; bytes the longer timing string of the report line takes.
+(def- fmt-wl-check ((bin str) (wl str)) -> bool (!io !exec)
+  (let ((a1 (fmt-wl-alloc bin wl "1"))
+        (a3 (fmt-wl-alloc bin wl "3")))
+    (check-ok (cat "f64 cc bench: " wl " allocates nothing per iteration (" (str a1) " B for 1 rep, " (str a3) " B for 3)")
+      (and (fx> a1 0) (fx> a3 0) (fx< (fx- a3 a1) 4096) (fx< (fx- a1 a3) 4096)))))
+
+;; Disassembly of the raw AArch64 image `bin` by the first of the objdump candidates `ods` that supports AArch64, as
+;; an exec result, or nil.
+(def- fmt-a64-dis ((ods (list (? str))) (bin str)) -> (? (vec any)) (!fs-ro !exec)
+  (cond
+    ((null ods) nil)
+    ((or (null (car ods)) (not (sh/exec-p (car ods)))) (fmt-a64-dis (cdr ods) bin))
+    (t (let ((d (sh/exec-cmd (list (car ods) "-D" "-b" "binary" "-m" "aarch64" bin) "")))
+         (if (= (at d 0) 0) d (fmt-a64-dis (cdr ods) bin))))))
+
+;; Lane 3: AArch64 under qemu: expected lines at -O1 / -O2 and fcsel for the min/max source.
+(def- fmt-lane-a64 ((tmp str) (od (? str))) -> bool (!io !fs-ro !exec !try)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (skip-tool "f64 min/max/cvt/cc: AArch64 -O1/-O2 regression sources" "qemu-aarch64")
+      (let* ((o1 (check-ok "f64 min/max/cvt/cc: AArch64 -O1 regression sources print their expected lines"
+                   (fmt-run-all (fmt-srcs) "-O1" "aarch64-linux" (list qemu) tmp)))
+             (o2 (check-ok "f64 min/max/cvt/cc: AArch64 -O2 regression sources print their expected lines"
+                   (fmt-run-all (fmt-srcs) "-O2" "aarch64-linux" (list qemu) tmp)))
+             (bin (cat tmp "/f64minmax_ieee_bits-O2_a64"))
+             (d (fmt-a64-dis (list "/usr/local/bin/objdump" od "/usr/bin/aarch64-linux-gnu-objdump") bin)))
+        (and o1 o2
+             (if (null d)
+               (skip-tool "f64 min/max: AArch64 fcsel" "AArch64-capable objdump")
+               (check-ok (cat "f64 min/max: AArch64 fused shapes are fcmp + fcsel ("
+                               (str (count-substr-from (at d 1) "fcsel\td" 0 0)) ")")
+                 (fx>= (count-substr-from (at d 1) "fcsel\td" 0 0) 5))))))))
+
+;; Text of every `xfn_*` function (the user definitions of an object) in objdump output `dis`, concatenated: each
+;; `<xfn_N>:` header line through the blank line that ends its listing (call sites naming `<xfn_N>` are skipped).
+(def- fmt-xfn-bodies ((dis str) (i i64) (acc str)) -> str
+  (let ((p (string-find dis "<xfn_" i)))
+    (if (fx< p 0)
+      acc
+      (let* ((nl0 (string-find dis "\n" p))
+             (nl (if (fx< nl0 0) (len dis) nl0))
+             (hdr (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")))
+             (e0 (string-find dis "\n\n" p))
+             (e (if (fx< e0 0) (len dis) e0)))
+        (if hdr (fmt-xfn-bodies dis e (cat acc (sub dis p e))) (fmt-xfn-bodies dis nl acc))))))
+
+;; True when some single `<xfn_*>` body in objdump output `dis` (i.e. `grid`) contains all 5 fused shapes
+;; (exact 3 `minsd` and 2 `maxsd`), so surviving standalone copies can never mask missing fusion inside `grid`.
+(def- fmt-has-grid-mm-p ((dis str) (i i64)) -> bool
+  (let ((p (string-find dis "<xfn_" i)))
+    (if (fx< p 0)
+      nil
+      (let* ((nl0 (string-find dis "\n" p))
+             (nl (if (fx< nl0 0) (len dis) nl0))
+             (hdr (and (fx>= nl 2) (equal (sub dis (fx- nl 2) nl) ">:")))
+             (e0 (string-find dis "\n\n" p))
+             (e (if (fx< e0 0) (len dis) e0)))
+        (if (and hdr
+                 (let ((body (sub dis p e)))
+                   (and (fx= (count-substr-from body "minsd" 0 0) 3) (fx= (count-substr-from body "maxsd" 0 0) 2))))
+          t
+          (fmt-has-grid-mm-p dis (if hdr e nl)))))))
+
+;; Lane 4: Windows x64 COFF objects: minsd / maxsd, and no user function touches xmm6 / xmm7.
+(def- fmt-lane-win64 ((tmp str) (od (? str))) -> bool (!io !exec)
+  (let* ((mo (cat tmp "/mm_w64.obj"))
+         (co (cat tmp "/cc_w64.obj"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln"
+                                "--out-obj" mo) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--target" "x86-64-windows" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64cc_many_params.aln"
+                                "--out-obj" co) ""))
+         (built (check-ok "f64 min/max/cc: Windows x64 COFF objects compile" (and (= (at c1 0) 0) (= (at c2 0) 0)))))
+    (if (null od)
+      (and built (skip-tool "f64 min/max/cc: Windows x64 disassembly" "objdump"))
+      (let* ((d1 (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" mo) "") 1))
+             (d2 (fmt-xfn-bodies (at (sh/exec-cmd (list od "-d" "--no-show-raw-insn" co) "") 1) 0 ""))
+             (kmin (count-substr-from d1 "minsd" 0 0))
+             (kmax (count-substr-from d1 "maxsd" 0 0))
+             (k (fx+ kmin kmax)))
+        (and built
+             (check-ok (cat "f64 min/max: Windows x64 fused shapes are minsd/maxsd (" (str k) ", grid=3+2)")
+               (and (fmt-has-grid-mm-p d1 0) (fx>= k 5) (fx<= k 10)))
+             (check-ok "f64 cc: Windows x64 8..12-parameter helpers and callers never touch xmm6/xmm7"
+               (and (fx> (len d2) 0) (not (s/contains d2 "%xmm6")) (not (s/contains d2 "%xmm7")))))))))
+
+;; Alien source of the --lib objects of lane 5: an 8-parameter helper and a min/max reduction behind an export-c entry.
+(def- fmt-lib-src () -> str
+  (cat "(def- h8 ((x f64) (c0 f64) (c1 f64) (c2 f64) (c3 f64) (c4 f64) (c5 f64) (c6 f64)) -> f64\n"
+       "  (f64+ c0 (f64* x (f64+ c1 (f64* x (f64+ c2 (f64* x (f64+ c3 (f64* x (f64+ c4 (f64* x (f64+ c5 (f64* x c6)))))))))))))\n"
+       "(def- mn ((a f64) (b f64)) -> f64 (if (f64< a b) a b))\n"
+       "(def- mx ((a f64) (b f64)) -> f64 (if (f64> a b) a b))\n"
+       "(def- lp ((i i64) (n i64) (acc f64) (lo f64) (hi f64)) -> f64\n"
+       "  (if (fx>= i n) (f64+ acc (f64- hi lo))\n"
+       "    (let ((x (f64- (f64* (f64 i) 0.001) 3.0)))\n"
+       "      (lp (fx+ i 1) n (f64+ acc (h8 x 1.0 -0.5 0.25 -0.125 0.0625 -0.03125 0.015625)) (mn x lo) (mx x hi)))))\n"
+       "(def- run ((n i64)) -> i64 (f64->int (f64* (lp 0 n 0.0 1.0e300 -1.0e300) 16.0)))\n"
+       "(export-c \"fmm_run\" run ((n i64)) -> i64)\n"))
+
+;; C driver of lane 5.
+(def- fmt-drv-src () -> str
+  (cat "#include <stdio.h>\n#include <stdint.h>\n"
+       "extern int64_t alien_lib_init(void);\nextern int64_t alien_lib_thread_detach(void);\n"
+       "extern int64_t alien_lib_shutdown(void);\nextern int64_t fmm_run(int64_t n);\n"
+       "int main(void) {\n  if (alien_lib_init() != 0) return 1;\n"
+       "  printf(\"%lld\\n\", (long long)fmm_run(20000));\n"
+       "  if (alien_lib_thread_detach() != 0) return 2;\n  if (alien_lib_shutdown() != 0) return 3;\n  return 0;\n}\n"))
+
+;; Output of the --lib object for `target` at `opt` linked with gcc, or nil on any failure.
+(def- fmt-lib-run ((gcc str) (target str) (opt str) (tmp str)) -> (? str) !exec
+  (let* ((obj (cat tmp "/lib_" target opt ".o"))
+         (exe (cat tmp "/lib_" target opt))
+         (c (sh/exec-cmd (list "./build/alien" opt "--target" target "--lib" "--file" (cat tmp "/lib.aln") "--out-obj" obj) ""))
+         (g (if (= (at c 0) 0)
+              (sh/exec-cmd (list gcc "-O2" "-Wall" "-Wextra" "-Werror" (cat tmp "/drv.c") obj "-lpthread" "-o" exe) "")
+              c))
+         (r (if (= (at g 0) 0) (sh/exec-cmd (list exe) "") g)))
+    (if (= (at r 0) 0) (line1 (at r 1)) nil)))
+
+;; Lane 5: x86-64 Linux and Android x64 (tc-r15) --lib objects agree at -O1 and -O2.
+(def- fmt-lane-lib ((tmp str)) -> bool (!io !fs !exec)
+  (let ((gcc (sh/which "gcc")))
+    (if (null gcc)
+      (skip-tool "f64 min/max/cc: x86-64 Linux and Android x64 --lib objects" "gcc")
+      (let* ((_s (write-file (cat tmp "/lib.aln") (fmt-lib-src)))
+             (_d (write-file (cat tmp "/drv.c") (fmt-drv-src)))
+             (l1 (fmt-lib-run gcc "x86-64-linux" "-O1" tmp))
+             (l2 (fmt-lib-run gcc "x86-64-linux" "-O2" tmp))
+             (a1 (fmt-lib-run gcc "x86-64-linux-android" "-O1" tmp))
+             (a2 (fmt-lib-run gcc "x86-64-linux-android" "-O2" tmp)))
+        (check-ok (cat "f64 min/max/cc: x86-64 Linux and Android x64 (tc-r15) --lib -O1/-O2 agree (" (str l1) ")")
+          (and (not (null l1)) (equal l1 l2) (equal l1 a1) (equal l1 a2)))))))
+
+;; Constant-time probe sources of lane 7: `ct_pub` selects public operands next to secret data flow, `ct_sec` selects
+;; a secret-derived operand.
+(def- fmt-ct-pub-src () -> str
+  (cat "(def- mn ((a f64) (b f64)) -> f64 (if (f64< a b) a b))\n"
+       "(def ct_pub (sec (a f64) (b f64)) (let ((r (mn a b))) (cons sec r)))\n"))
+
+;; See fmt-ct-pub-src.
+(def- fmt-ct-sec-src () -> str
+  (cat "(def- mn ((a f64) (b f64)) -> f64 (if (f64< a b) a b))\n"
+       "(def ct_sec ((s i64)) (cons 0 (mn (f64 s) 2.0)))\n"))
+
+;; stdout + stderr of `alien-ir-verify --ct-check <spec> --ct-level <lv> --file <f>`.
+(def- fmt-ct-run ((spec str) (lv str) (f str)) -> str !exec
+  (let ((r (sh/exec-cmd (list "./build/alien-ir-verify" "--ct-check" spec "--ct-level" lv "--file" f) "")))
+    (cat (str (at r 0)) " " (at r 1) (at r 2))))
+
+;; Lane 7: alien-air-eval, the Lean RawEncCheck extraction and the constant-time verifier all model l.fmin / l.fmax.
+(def- fmt-lane-consumers ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((airl (cat tmp "/mm.airl"))
+         (e (sh/exec-cmd (list "./build/alien" "-O2" "--emit-air-l" "--file" "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.aln"
+                               "--out" airl) ""))
+         (ev (if (= (at e 0) 0) (sh/exec-cmd (list "./build/alien-air-eval" "--file" airl "--call" "main") "") e))
+         (ok-ev (and (= (at ev 0) 0)
+                     (equal (line1 (at ev 1)) (line1 (sh/read-file-or "tests/regress/codegen/float_lowering_and_reductions/f64minmax_ieee_bits.expected" "")))))
+         (lean (cat tmp "/mm.lean"))
+         (_l (sh/exec-cmd (list "./build/alien-compiler" "--call" "xa-dump-air-lean-o2-to" "--args"
+                                (cat "(((def- mn ((a f64) (b f64)) -> f64 (if (f64< a b) a b)) "
+                                     "(def- mx ((a f64) (b f64)) -> f64 (if (f64> a b) a b)) "
+                                     "(def main ((x f64) (y f64)) -> f64 (f64+ (mn x y) (mx x y)))) \"" lean "\")")) ""))
+         (lt (sh/read-file-or lean ""))
+         (ok-lean (and (s/contains lt ".regReg 184") (s/contains lt ".regReg 185") (not (s/contains lt ".invalidOp"))))
+         (pubf (cat tmp "/ct_pub.aln"))
+         (secf (cat tmp "/ct_sec.aln"))
+         (_p (write-file pubf (fmt-ct-pub-src)))
+         (_s (write-file secf (fmt-ct-sec-src)))
+         (pa (fmt-ct-run "ct_pub:0" "a" pubf))
+         (pb (fmt-ct-run "ct_pub:0" "b" pubf))
+         (sa (fmt-ct-run "ct_sec:0" "a" secf))
+         (sb (fmt-ct-run "ct_sec:0" "b" secf))
+         (c1 (check-ok "f64 min/max: alien-air-eval runs the fused AIR-L of f64minmax_ieee_bits to its expected line" ok-ev))
+         (c2 (check-ok "f64 min/max: Lean live-IR RawEncCheck emits .regReg 184/185 (no .invalidOp)" ok-lean))
+         (c3 (check-ok "f64 min/max: --ct-check Level A passes public l.fmin operands"
+               (and (s/starts-with pa "0 ") (s/contains pa "levelA=pass"))))
+         (c4 (check-ok "f64 min/max: --ct-check Level B models minsd/maxsd (no unmodeled opcode 184/185)"
+               (and (not (s/contains pb "unmodeled MIR opcode 184")) (not (s/contains pb "unmodeled MIR opcode 185")))))
+         (c5 (check-ok "f64 min/max: --ct-check rejects a secret l.fmin operand at Level A and Level B"
+               (and (s/contains sa "secret operand to floating-point l.fmin")
+                    (s/contains sb "secret operand to floating-point MIR opcode 184")))))
+    (and c1 c2 c3 c4 c5)))
+
+;; Lane 6: alien-ir-verify --file accepts every regression source, x86-64 and AArch64 MIR.
+(def- fmt-lane-irv ((srcs (list str))) -> bool (!io !exec)
+  (if (null srcs)
+    t
+    (let* ((f (cat (car srcs) ".aln"))
+           (r (sh/exec-cmd (list "./build/alien-ir-verify" "--file" f) ""))
+           (ra (sh/exec-cmd (list "./build/alien-ir-verify" "--file" f "--arch" "aarch64") "")))
+      (and (check-ok (cat "alien-ir-verify --file " f) (= (at r 0) 0))
+           (check-ok (cat "alien-ir-verify --file " f " --arch aarch64") (= (at ra 0) 0))
+           (fmt-lane-irv (cdr srcs))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if (not (sh/exec-p "./build/alien"))
+    (progn (print "[FAIL] f64 min/max/cvt test requires build/alien") 1)
+    (let* ((tmp (sh/mktemp-dir "f64_minmax_cvt"))
+           (od (sh/which "objdump"))
+           (r1 (fmt-lane-x64 "-O1" tmp od))
+           (r2 (and (fmt-lane-x64 "-O2" tmp od) (fmt-lane-shapes tmp od)))
+           (r3 (fmt-lane-alloc tmp))
+           (r4 (fmt-lane-a64 tmp od))
+           (r5 (fmt-lane-win64 tmp od))
+           (r6 (fmt-lane-lib tmp))
+           (r7 (fmt-lane-irv (fmt-srcs)))
+           (r8 (fmt-lane-consumers tmp)))
+      (sh/rm-rf tmp)
+      (if (and r1 r2 r3 r4 r5 r6 r7 r8) 0 1))))

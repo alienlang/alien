@@ -1,5 +1,5 @@
 ;;; tests/multi_target/wasm_simd_scan_lib.aln -- Shared fail-closed WebAssembly 2.0 + SIMD128 instruction-boundary decoder.
-;;; Used by `tests/multi_target/wasm32_simd_2x128_test.aln` and `tests/multi_target/w4h_loop_avx2_inl_parity_test.aln`.
+;;; Used by `tests/multi_target/wasm32/wasm32_simd_2x128_test.aln` and `tests/multi_target/codegen/w4h_loop_avx2_inl_parity_test.aln`.
 
 (module wasm_simd_scan_lib
   (import str :as s)

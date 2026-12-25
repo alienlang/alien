@@ -333,7 +333,7 @@ tools/bootstrap/stage0_vm.c  (C11 + libm, one-time)
   link test fixtures. On Linux, `make build/alien-compiler-selftest` (invoked automatically by `make test`,
   `make check`, `make test-mt`, `alien-test` Phase 23, and `tk/resolve-selftest-compiler`; override via
   `SELFTEST_COMPILER`) links them on demand into a SHA-256-cached binary; macOS dispatches them via
-  [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln).
+  [`tests/multi_target/platforms/darwin_portable_test.aln`](../tests/multi_target/platforms/darwin_portable_test.aln).
 - The Stage-0 VM runs the same AIR pipeline as the native compiler. Because x86-64 runtime routines come preassembled from the [`src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln`](../src/air/rt/x64_tmpl/xa_air_rt_x64_tmpl.aln) shards, the VM never re-lowers the runtime.
 - After Stage-1 exists, `gcc`, `as`, `ld`, `libc`, and Python are never used to compile the compiler or tools.
 - **Stage-0 compliance gate (`alien-test` Phase 0)**: scans every compiler defun and checks that the
@@ -669,7 +669,7 @@ Alien-S v2 -->  AIR-L (portable machine words, explicit traps/safepoints/effects
   upper-bound pre-filtering in `totaltbl` before least-fixpoint rounds; rewrites functions on 4/8/16
   parallel workers; and skips unrelated functions in fixparam, FBIP, and BCE call-site scanners via `O(AST)`
   symbol mention checks.
-- **No-op fast paths in the AIR passes** (output byte-identical, gated by [`tests/compiler/p12_compile_speed_inliner_test.aln`](../tests/compiler/p12_compile_speed_inliner_test.aln)):
+- **No-op fast paths in the AIR passes** (output byte-identical, gated by [`tests/compiler/inlining/p12_compile_speed_inliner_test.aln`](../tests/compiler/inlining/p12_compile_speed_inliner_test.aln)):
   - The AIR-H inliner rescreens only the callees a pass rewrote ([`xa-air-opt-h-inline-update-cands`](../src/air/opt/xa_air_opt_ipa.aln)) and skips callers with no candidate call site.
   - HOF specialization skips callers that make no closure, and return-value SROA takes its whole-function use count only for a function whose returns can still match.
   - The loop phases share one CFG, RPO and dominator context while none of them rewrites the function, and sandbox loop peeling only walks loop headers with mixed sandbox states.

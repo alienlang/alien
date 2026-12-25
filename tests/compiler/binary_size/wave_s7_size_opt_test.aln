@@ -1,0 +1,497 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/binary_size/wave_s7_size_opt_test.aln -- Wave S7 binary-size, Wasm32 & mobile --lib verification suite.
+;;;
+;;; Verifies all 6 Wave S7 pillars end-to-end:
+;;;   1. Compact 0-arg match/type traps (`rt_err_match_arity`, `rt_err_match_fail`, `rt_err_type`) + 1-arg `rt_err_val`
+;;;      with exact `xa-try`, uncaught stderr newline, and `sb == 2` sandbox scrubbing parity across x64, AArch64, Wasm32.
+;;;   2. AArch64 `-Os` outlined return-epilogue helpers (`b __xa_a64_epi_N`) on ELF + `.o`, skipped on `-O2`/`-g`.
+;;;   3. x86-64 forward MV-known-zero elimination (with MV parity) + `-Os --lib` `jmp __xa_x64_mvclr_ret` (`%gs` + `r15`).
+;;;   4. AArch64 SP-relative deep frame addressing (`frame_sz > 256`), `-Os` `alloc-direct` in `case` functions (A64 + x64),
+;;;      and AArch64 late MIR trap-stub dedup.
+;;;   5. Wasm32 `--wasm-compact --wasm-strip` Power Pack: trailing-ret/empty-else/value-typed `if`, GC-safe global
+;;;      promotion (`rt_val_t`, `rt_val_empty_str`, `xsym_*` across minor+major GC), and 2-pass ICF keeping closure `eq` distinct.
+
+(import sh :as sh)
+(import str :as s)
+(import compiler_test_util :only (count-str))
+(import compiler_test_check :only (chk))
+
+;; Locate an objdump capable of disassembling AArch64 objects (prefers llvm-objdump / /usr/local/bin/objdump).
+;; The plain objdump fallback is vetted too, so a path sh/safe-exe-p rejects is never returned through it.
+(def- find-a64-objdump () -> any (!fs-ro !exec)
+  (or (sh/which "llvm-objdump")
+      (if (sh/safe-exe-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" nil)
+      (let ((od (sh/which "objdump")))
+        (if (sh/safe-exe-p od) od nil))))
+
+;; Build the Pillar 1 parity fixture exercising match_arity, match_fail, type, 1-arg rt_err_val, and sb==2 scrubbing.
+(def- pillar1-src () -> str
+  (cat
+    "(data Box (Empty) (One (a i64)) (Two (a i64) (b i64)))\n"
+    "(def unwrap-box (b)\n"
+    "  (match b ((Empty) 0) ((One a) a) ((Two a b) (+ a b))))\n"
+    "(def need-str ((s str)) -> i64 (len s))\n"
+    "(def- opaque-any (k) (if (= k 1) \"s\" 42))\n"
+    "(def- opaque-box (k) (if (= k 1) (Empty) (vec (vec-ref (Two 1 2) 0) 10)))\n"
+    "(def dyn-err (x) (error x))\n"
+    "(def err-nl () (error \"boom\\n\"))\n"
+    "(def err-plain () (error \"boom\"))\n"
+    "(def err-t () (error t))\n"
+    "(def err-lit-rte () (error \"Runtime type error\\n\"))\n"
+    "(def err-dyn-rte () (error (cat \"Runtime type \" \"error\\n\")))\n"
+    "(def xa-cli-main () -> i64 (!io !try)\n"
+    "  (let* ((args (sys-argv))\n"
+    "         (mode (if (and (pairp args) (pairp (cdr args))) (cadr args) \"try\")))\n"
+    "    (cond\n"
+    "      ((equal mode \"stderr-mf\") (progn (unwrap-box (opaque-any 0)) 0))\n"
+    "      ((equal mode \"stderr-ty\") (progn (need-str (opaque-any 0)) 0))\n"
+    "      ((equal mode \"stderr-val-nl\") (progn (err-nl) 0))\n"
+    "      ((equal mode \"stderr-val-int\") (progn (dyn-err 42) 0))\n"
+    "      ((equal mode \"stderr-val-t\") (progn (err-t) 0))\n"
+    "      ((equal mode \"stderr-lit-rte\") (progn (err-lit-rte) 0))\n"
+    "      ((equal mode \"stderr-dyn-rte\") (progn (err-dyn-rte) 0))\n"
+    "      (t\n"
+    "       (let* ((r-ma (xa-try (lambda () (unwrap-box (opaque-box 0)))))\n"
+    "              (r-mf (xa-try (lambda () (unwrap-box (opaque-any 0)))))\n"
+    "              (r-ty (xa-try (lambda () (need-str (opaque-any 0)))))\n"
+    "              (r-s1 (xa-try (lambda () (err-plain))))\n"
+    "              (r-s2 (xa-try (lambda () (err-nl))))\n"
+    "              (r-t  (xa-try (lambda () (err-t))))\n"
+    "              (r-i1 (xa-try (lambda () (dyn-err 42))))\n"
+    "              (r-l1 (xa-try (lambda () (dyn-err (list 1 2)))))\n"
+    "              (ok (and (equal r-ma #(err \"Match error: corrupted ADT arity\"))\n"
+    "                       (equal r-mf #(err \"Match failure\"))\n"
+    "                       (equal r-ty #(err \"Runtime type error\\n\"))\n"
+    "                       (equal r-s1 #(err \"boom\"))\n"
+    "                       (equal r-s2 #(err \"boom\\n\"))\n"
+    "                       (equal r-t  #(err \"t\"))\n"
+    "                       (equal r-i1 #(err \"42\"))\n"
+    "                       (equal r-l1 #(err \"(1 2)\"))\n"
+    "                       (= (unwrap-box (Two 19 23)) 42))))\n"
+    "         (print (if ok \"P1_OK\" (format-sexp (list r-ma r-mf r-ty r-s1 r-s2 r-t r-i1 r-l1))))\n"
+    "         (if ok 0 1))))))\n"))
+
+;; Build Pillar 1 sandbox `sb == 2` scrubbing test source (verifies `rt_err_val` scrubs compound errors in isolated sandbox).
+(def- pillar1-sb-src () -> str
+  (cat
+    "(def main () (!io !jit !try)\n"
+    "  (let* ((r-str (xa-jit-sandbox '((def main () (error \"sb-msg\"))) \"main\" nil \"none\" 1048576 100000))\n"
+    "         (r-int (xa-jit-sandbox '((def main () (error 99))) \"main\" nil \"none\" 1048576 100000))\n"
+    "         (r-lst (xa-jit-sandbox '((def main () (error (list 1 2 3)))) \"main\" nil \"none\" 1048576 100000))\n"
+    "         (ok (and (equal r-str #(err \"sb-msg\"))\n"
+    "                  (equal r-int #(err \"99\"))\n"
+    "                  (equal r-lst #(err \"Sandbox runtime error\")))))\n"
+    "    (if ok \"P1_SB_OK\" (format-sexp (list r-str r-int r-lst)))))\n"))
+
+;; Strip call-site-dependent backtrace tail from stderr so diagnostic parity checks compare exact bytes.
+(def- strip-bt ((s str)) -> str
+  (let ((i (string-find s "Backtrace:\n" 0)))
+    (if (fx>= i 0) (sub s 0 i) s)))
+
+;; Verify Pillar 1 across x86-64, AArch64 (QEMU + disassembly), and sandbox `sb == 2`.
+(def- test-pillar1 ((alien str) (dir str) (qemu any) (od any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((p1-aln (sh/path-join dir "p1.aln"))
+         (p1-sb (sh/path-join dir "p1_sb.aln"))
+         (x64-o2 (sh/path-join dir "p1_x64_o2"))
+         (x64-os (sh/path-join dir "p1_x64_os"))
+         (x64-sb (sh/path-join dir "p1_x64_sb"))
+         (x64-obj (sh/path-join dir "p1_x64.o"))
+         (a64-os (sh/path-join dir "p1_a64_os"))
+         (a64-obj (sh/path-join dir "p1_a64.o"))
+         (_w1 (write-file p1-aln (pillar1-src)))
+         (_w2 (write-file p1-sb (pillar1-sb-src)))
+         (comp (if (sh/file-p "build/alien-compiler") "build/alien-compiler" "alien-compiler"))
+         (cx2 (sh/exec-cmd (list alien "-O2" "--file" p1-aln "--bin" x64-o2) ""))
+         (cxs (sh/exec-cmd (list alien "-Os" "--verify-ir" "--file" p1-aln "--bin" x64-os) ""))
+         (cxo (sh/exec-cmd (list alien "-Os" "--out-obj" x64-obj "--file" p1-aln) ""))
+         (cas (sh/exec-cmd (list alien "-Os" "--verify-ir" "--target" "aarch64-linux" "--out-elf" a64-os "--file" p1-aln) ""))
+         (cao (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--out-obj" a64-obj "--file" p1-aln) ""))
+         (rx2 (if (fx= (at cx2 0) 0) (sh/exec-cmd (list x64-o2) "") (vec 1 "" (at cx2 2))))
+         (rxs (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "--gc-size" "65536") "") (vec 1 "" (at cxs 2))))
+         (rsb (sh/exec-cmd (list comp "--jit-aln" p1-sb "--call" "main") ""))
+         (rmf (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-mf") "") (vec 0 "" "")))
+         (rty (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-ty") "") (vec 0 "" "")))
+         (rnl (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-val-nl") "") (vec 0 "" "")))
+         (rin (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-val-int") "") (vec 0 "" "")))
+         (rvt (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-val-t") "") (vec 0 "" "")))
+         (rlr (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-lit-rte") "") (vec 0 "" "")))
+         (rdr (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "stderr-dyn-rte") "") (vec 0 "" "")))
+         (dxo (if (and (stringp od) (fx= (at cxo 0) 0)) (sh/exec-cmd (list od "-dr" x64-obj) "") (vec 1 "" "skip")))
+         (dao (if (and (stringp od) (fx= (at cao 0) 0)) (sh/exec-cmd (list od "-dr" a64-obj) "") (vec 1 "" "skip")))
+         (f1 (->> fail
+               (chk (and (fx= (at rx2 0) 0) (s/contains (at rx2 1) "P1_OK")) "P1 x64 -O2 xa-try trap parity" (cat (at rx2 1) (at rx2 2)))
+               (chk (and (fx= (at rxs 0) 0) (s/contains (at rxs 1) "P1_OK")) "P1 x64 -Os --verify-ir GC64K xa-try trap parity" (cat (at rxs 1) (at rxs 2)))
+               (chk (and (fx= (at rsb 0) 0) (s/contains (at rsb 1) "P1_SB_OK")) "P1 x64 sb==2 rt_err_val sandbox scrubbing" (cat (at rsb 1) (at rsb 2)))
+               (chk (and (not (fx= (at rmf 0) 0)) (equal (strip-bt (at rmf 2)) "LispError: Match failure\n"))
+                 "P1 uncaught Match failure exact single-newline stderr parity" (at rmf 2))
+               (chk (and (not (fx= (at rty 0) 0)) (equal (strip-bt (at rty 2)) "LispError: Runtime type error\n"))
+                 "P1 uncaught Runtime type error exact single-newline stderr parity" (at rty 2))
+               (chk (and (not (fx= (at rnl 0) 0)) (equal (strip-bt (at rnl 2)) "LispError: boom\n\n"))
+                 "P1 uncaught rt_err_val string-with-newline exact stderr parity" (at rnl 2))
+               (chk (and (not (fx= (at rin 0) 0)) (equal (strip-bt (at rin 2)) "LispError: 42\n"))
+                 "P1 uncaught rt_err_val non-string exact stderr parity" (at rin 2))
+               (chk (and (fx= (at rvt 0) 1) (equal (strip-bt (at rvt 2)) "LispError: t\n"))
+                 "P1 uncaught rt_err_val compiled (error t) exact stderr + exit parity" (cat "rc=" (str (at rvt 0)) " " (at rvt 2)))
+               (chk (and (not (fx= (at rlr 0) 0)) (fx= (at rlr 0) (at rdr 0))
+                         (equal (strip-bt (at rlr 2)) (strip-bt (at rdr 2)))
+                         (equal (strip-bt (at rlr 2)) "LispError: Runtime type error\n\n"))
+                 "P1 user literal (error \"Runtime type error\\n\") matches dynamic error exact bytes + exit"
+                 (cat "rc=" (str (at rlr 0)) "/" (str (at rdr 0)) " " (strip-bt (at rlr 2)) " vs " (strip-bt (at rdr 2))))
+               (chk (and (fx= (at dxo 0) 0)
+                         (s/contains (at dxo 1) "<rt_err_match_arity>")
+                         (s/contains (at dxo 1) "<rt_err_match_fail>")
+                         (s/contains (at dxo 1) "<rt_err_val>")
+                         (not (s/contains (at dxo 1) "<rt_b_error>:")))
+                 "P1 x64 .o emits rt_err_match_arity/match_fail/val and shakes rt_b_error" (at dxo 2))
+               (chk (and (fx= (at dao 0) 0)
+                         (s/contains (at dao 1) "<rt_err_match_arity>")
+                         (s/contains (at dao 1) "<rt_err_match_fail>")
+                         (s/contains (at dao 1) "<rt_err_val>")
+                         (not (s/contains (at dao 1) "<rt_b_error>:")))
+                 "P1 AArch64 .o emits rt_err_match_arity/match_fail/val and shakes rt_b_error" (at dao 2)))))
+    (if (not (stringp qemu))
+      (progn (print "  [SKIP] P1 live qemu-aarch64 trap parity: qemu-aarch64 not found") f1)
+      (let ((ra (if (fx= (at cas 0) 0) (sh/exec-cmd (list qemu a64-os "--gc-size" "65536") "") (vec 1 "" (at cas 2)))))
+        (chk (and (fx= (at ra 0) 0) (s/contains (at ra 1) "P1_OK"))
+          "P1 live qemu-aarch64 -Os GC64K xa-try trap parity" (cat (at ra 1) (at ra 2)) f1)))))
+
+;; Build source exercising Pillar 2, 3, and 4 (`with-exp` appends `export-c` for `--lib --out-obj`).
+(def- pillar234-src ((with-exp bool)) -> str
+  (cat
+    "(def- bump ((x i64)) -> i64 (+ x 1))\n"
+    "(def- mv2 ((a i64) (b i64)) -> (values i64 i64) (values (+ a 1) (+ b 2)))\n"
+    "(def- f1 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump a)) (q (bump b)) (r (bump c)) (s (bump d))) (+ (+ p q) (+ r s))))\n"
+    "(def- f2 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump b)) (q (bump c)) (r (bump d)) (s (bump a))) (+ (+ p q) (+ r s))))\n"
+    "(def- f3 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump c)) (q (bump d)) (r (bump a)) (s (bump b))) (+ (+ p q) (+ r s))))\n"
+    "(def- f4 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump d)) (q (bump a)) (r (bump b)) (s (bump c))) (+ (+ p q) (+ r s))))\n"
+    "(def- f5 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump (+ a 1))) (q (bump b)) (r (bump c)) (s (bump d))) (+ (+ p q) (+ r s))))\n"
+    "(def- f6 ((a i64) (b i64) (c i64) (d i64)) -> i64 (let ((p (bump a)) (q (bump (+ b 1))) (r (bump c)) (s (bump d))) (+ (+ p q) (+ r s))))\n"
+    "(def- sum10 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64\n"
+    "  (+ (+ (+ (+ a0 a1) (+ a2 a3)) (+ (+ a4 a5) (+ a6 a7))) (+ a8 a9)))\n"
+    "(def- deep-frame ((n i64)) -> i64\n"
+    "  (let* ((v0 (cons n 1)) (v1 (cons n 2)) (v2 (cons n 3)) (v3 (cons n 4)) (v4 (cons n 5))\n"
+    "         (v5 (cons n 6)) (v6 (cons n 7)) (v7 (cons n 8)) (v8 (cons n 9)) (v9 (cons n 10))\n"
+    "         (v10 (cons n 11)) (v11 (cons n 12)) (v12 (cons n 13)) (v13 (cons n 14)) (v14 (cons n 15))\n"
+    "         (v15 (cons n 16)) (v16 (cons n 17)) (v17 (cons n 18)) (v18 (cons n 19)) (v19 (cons n 20))\n"
+    "         (v20 (cons n 21)) (v21 (cons n 22)) (v22 (cons n 23)) (v23 (cons n 24)) (v24 (cons n 25))\n"
+    "         (v25 (cons n 26)) (v26 (cons n 27)) (v27 (cons n 28)) (v28 (cons n 29)) (v29 (cons n 30))\n"
+    "         (v30 (cons n 31)) (v31 (cons n 32)) (v32 (cons n 33)) (v33 (cons n 34)) (v34 (cons n 35))\n"
+    "         (v35 (cons n 36)) (v36 (cons n 37)) (v37 (cons n 38)) (v38 (cons n 39)) (v39 (cons n 40))\n"
+    "         (s10 (sum10 (cdr v0) (cdr v1) (cdr v2) (cdr v3) (cdr v4) (cdr v5) (cdr v6) (cdr v7) (cdr v8) (cdr v9))))\n"
+    "    (+ s10 (+ (+ (+ (cdr v10) (cdr v15)) (+ (cdr v20) (cdr v25)))\n"
+    "              (+ (+ (cdr v30) (cdr v35)) (+ (cdr v38) (cdr v39)))))))\n"
+    "(def- case-alloc ((k i64)) -> i64\n"
+    "  (let ((acc 0) (i 0))\n"
+    "    (let ((v (case k\n"
+    "               (1 (vec 10 20 30 40))\n"
+    "               (2 (vec 11 21 31 41))\n"
+    "               (3 (vec 12 22 32 42))\n"
+    "               (4 (vec 13 23 33 43))\n"
+    "               (else (vec 14 24 34 44)))))\n"
+    "      (vec-ref v 2))))\n"
+    "(def- multitypetraps ((x i64)) -> i64\n"
+    "  (let ((a (if (= x 999) \"a\" 1)) (b (if (= x 998) \"b\" 2))\n"
+    "        (c (if (= x 997) \"c\" 3)) (d (if (= x 996) \"d\" 4)))\n"
+    "    (fx+ (fx+ a b) (fx+ c d))))\n"
+    "(def- mv-sv-chain ((x i64)) -> i64\n"
+    "  (mv-let (a b) (mv2 x (+ x 1))\n"
+    "    (let ((c (f1 a b 1 2)) (d (f2 a b 3 4)) (e (f3 a b 5 6)) (g (f4 a b 7 8)) (h (f5 a b 1 2)) (k (f6 a b 3 4)))\n"
+    "      (+ (+ c d) (+ (+ e g) (+ h k))))))\n"
+    "(def compute-all ((x i64)) -> i64\n"
+    "  (+ (+ (+ (mv-sv-chain x) (deep-frame x)) (+ (case-alloc 1) (case-alloc 3))) (multitypetraps x)))\n"
+    (if with-exp "(export-c \"c_compute_all\" compute-all ((x i64)) -> i64)\n" "")
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((v (compute-all 5)))\n"
+    "    (print (cat \"P234=\" (str v))) 0))\n"))
+
+;; Verify Pillars 2, 3, and 4 on x86-64 and AArch64 (disassembly + live native + live QEMU execution).
+(def- test-pillars234 ((alien str) (dir str) (qemu any) (od any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src-bin (sh/path-join dir "p234_bin.aln"))
+         (src-lib (sh/path-join dir "p234_lib.aln"))
+         (x64-o2 (sh/path-join dir "p234_x64_o2"))
+         (x64-os (sh/path-join dir "p234_x64_os"))
+         (x64-lib (sh/path-join dir "p234_x64_lib.o"))
+         (x64-r15 (sh/path-join dir "p234_x64_r15.o"))
+         (a64-os (sh/path-join dir "p234_a64_os"))
+         (a64-obj (sh/path-join dir "p234_a64_os.o"))
+         (a64-o2o (sh/path-join dir "p234_a64_o2.o"))
+         (a64-go (sh/path-join dir "p234_a64_g.o"))
+         (_wb (write-file src-bin (pillar234-src nil)))
+         (_wl (write-file src-lib (pillar234-src t)))
+         (cx2 (sh/exec-cmd (list alien "-O2" "--file" src-bin "--bin" x64-o2) ""))
+         (cxs (sh/exec-cmd (list alien "-Os" "--file" src-bin "--bin" x64-os) ""))
+         (cxl (sh/exec-cmd (list alien "-Os" "--lib" "--out-obj" x64-lib "--file" src-lib) ""))
+         (cxr (sh/exec-cmd (list alien "-Os" "--lib" "--lib-tc=r15" "--out-obj" x64-r15 "--file" src-lib) ""))
+         (cas (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--out-elf" a64-os "--file" src-bin) ""))
+         (cao (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--lib" "--out-obj" a64-obj "--file" src-lib) ""))
+         (ca2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--lib" "--out-obj" a64-o2o "--file" src-lib) ""))
+         (cag (sh/exec-cmd (list alien "-Os" "-g" "--target" "aarch64-linux" "--lib" "--out-obj" a64-go "--file" src-lib) ""))
+         (rx2 (if (fx= (at cx2 0) 0) (sh/exec-cmd (list x64-o2) "") (vec 1 "" (at cx2 2))))
+         (rxs (if (fx= (at cxs 0) 0) (sh/exec-cmd (list x64-os "--gc-size" "65536") "") (vec 1 "" (at cxs 2))))
+         (dxl (if (and (stringp od) (fx= (at cxl 0) 0)) (sh/exec-cmd (list od "-dr" x64-lib) "") (vec 1 "" "skip")))
+         (dxr (if (and (stringp od) (fx= (at cxr 0) 0)) (sh/exec-cmd (list od "-dr" x64-r15) "") (vec 1 "" "skip")))
+         (dao (if (and (stringp od) (fx= (at cao 0) 0)) (sh/exec-cmd (list od "-dr" a64-obj) "") (vec 1 "" "skip")))
+         (da2 (if (and (stringp od) (fx= (at ca2 0) 0)) (sh/exec-cmd (list od "-dr" a64-o2o) "") (vec 1 "" "skip")))
+         (dag (if (and (stringp od) (fx= (at cag 0) 0)) (sh/exec-cmd (list od "-dr" a64-go) "") (vec 1 "" "skip")))
+         (u-pos (if (fx= (at dao 0) 0) (string-find (at dao 1) "<xfn_1>:" 0) -1))
+         (u-end0 (if (fx>= u-pos 0) (string-find (at dao 1) "<__xa_a64_epi_0>:" u-pos) -1))
+         (u-blk (if (and (fx>= u-pos 0) (fx> u-end0 u-pos)) (sub (at dao 1) u-pos u-end0) ""))
+         (mtt-traps (count-str u-blk "<rt_err_not_num>" 0 0))
+         (exp-out (s/trim (at rx2 1)))
+         (f1 (->> fail
+               (chk (and (fx= (at rx2 0) 0) (s/starts-with exp-out "P234=")) "P234 x64 -O2 runs" (cat (at rx2 1) (at rx2 2)))
+               (chk (and (fx= (at rxs 0) 0) (equal (s/trim (at rxs 1)) exp-out)) "P234 x64 -Os GC64K matches -O2" (cat (at rxs 1) " vs " exp-out))
+               (chk (and (fx= (at dxl 0) 0) (s/contains (at dxl 1) "<__xa_x64_mvclr_ret>:") (s/contains (at dxl 1) "<rt_alloc>"))
+                 "P3/P4b x64 -Os --lib (%gs) emits __xa_x64_mvclr_ret and direct rt_alloc" (at dxl 2))
+               (chk (and (fx= (at dxr 0) 0) (s/contains (at dxr 1) "<__xa_x64_mvclr_ret>:"))
+                 "P3 x64 -Os --lib --lib-tc=r15 emits __xa_x64_mvclr_ret" (at dxr 2))
+               (chk (and (fx= (at dao 0) 0)
+                         (s/contains (at dao 1) "<__xa_a64_epi_0>:")
+                         (s/contains (at dao 1) "[sp, #")
+                         (s/contains (at dao 1) "<rt_alloc>"))
+                 "P2/P4a/P4b AArch64 -Os .o emits __xa_a64_epi_N, [sp, #] deep-frame ops, and direct rt_alloc" (at dao 2))
+               (chk (fx= mtt-traps 1)
+                 (cat "P4c AArch64 MIR trap-stub dedup merges multiple rt_err_not_num stubs into 1 (got " (str mtt-traps) ")") u-blk)
+               (chk (and (fx= (at da2 0) 0) (not (s/contains (at da2 1) "__xa_a64_epi_")))
+                 "P2 AArch64 -O2 emits 0 outlined epilogues" (at da2 2))
+               (chk (and (fx= (at dag 0) 0) (not (s/contains (at dag 1) "__xa_a64_epi_")))
+                 "P2 AArch64 -Os -g emits 0 outlined epilogues (CFI untouched)" (at dag 2)))))
+    (if (not (stringp qemu))
+      (progn (print "  [SKIP] P234 live qemu-aarch64 parity: qemu-aarch64 not found") f1)
+      (let ((ra (if (fx= (at cas 0) 0) (sh/exec-cmd (list qemu a64-os "--gc-size" "65536") "") (vec 1 "" (at cas 2)))))
+        (chk (and (fx= (at ra 0) 0) (equal (s/trim (at ra 1)) exp-out))
+          (cat "P234 live qemu-aarch64 -Os GC64K parity: " exp-out) (cat (at ra 1) (at ra 2)) f1)))))
+
+;; Build Pillar 5 Wasm32 fixture covering value-typed `if`, promoted `rt_val_t`/`rt_val_empty_str`/`xsym_*` across GC,
+;; and 2-pass ICF with closure `eq`/`equal` distinctness (`distinct-p` disables duplicate bodies for ICF delta check).
+(def- pillar5-wasm-src ((distinct-p bool)) -> str
+  (cat
+    "(def- h1 ((x i64)) -> i64 (+ (* x 3) 7))\n"
+    (if distinct-p "(def- h2 ((x i64)) -> i64 (+ (* x 3) 8))\n" "(def- h2 ((x i64)) -> i64 (+ (* x 3) 7))\n")
+    (if distinct-p "(def- h3 ((x i64)) -> i64 (+ (* x 3) 9))\n" "(def- h3 ((x i64)) -> i64 (+ (* x 3) 7))\n")
+    "(def- t1 ((x i64)) -> i64 (+ (h1 x) 1))\n"
+    (if distinct-p "(def- t2 ((x i64)) -> i64 (+ (h2 x) 2))\n" "(def- t2 ((x i64)) -> i64 (+ (h2 x) 1))\n")
+    (if distinct-p "(def- t3 ((x i64)) -> i64 (+ (h3 x) 3))\n" "(def- t3 ((x i64)) -> i64 (+ (h3 x) 1))\n")
+    "(def- churn ((n i64) (acc list)) -> i64\n"
+    "  (if (fx<= n 0) (len acc) (churn (fx- n 1) (cons (u8-vec-make 128 1) (if (fx> (len acc) 16) nil acc)))))\n"
+    "(def- sym-check ((k i64)) -> i64\n"
+    "  (let* ((a 'alpha) (b 'beta) (c 'gamma) (d 'alpha) (e 'beta) (f 'gamma)\n"
+    "         (g 'alpha) (h 'beta) (i 'gamma) (j 'alpha) (l 'beta) (m 'gamma)\n"
+    "         (_gc (churn k nil))\n"
+    "         (s1 (if (eq a (sym \"alpha\")) 1 0))\n"
+    "         (s2 (if (eq b (sym \"beta\")) 2 0))\n"
+    "         (s3 (if (eq c (sym \"gamma\")) 4 0))\n"
+    "         (s4 (if (eq t (sym \"t\")) 8 0))\n"
+    "         (s5 (if (and (equal \"\" \"\") (equal (symbol-to-string d) \"alpha\") (equal (symbol-to-string e) \"beta\")\n"
+    "                      (equal (symbol-to-string f) \"gamma\") (eq g j) (eq h l) (eq i m)) 16 0)))\n"
+    "    (+ (+ s1 s2) (+ (+ s3 s4) s5))))\n"
+    "(def- clo-distinct () -> i64\n"
+    "  (let* ((f1 h1) (f2 h2) (f3 h3)\n"
+    "         (ok (and (not (eq f1 f2)) (not (equal f1 f2)) (not (eq f2 f3)) (eq f1 f1)\n"
+    "                  (= (funcall f1 10) 37) (= (funcall f2 10) 37) (= (funcall f3 10) 37)\n"
+    "                  (= (+ (t1 5) (+ (t2 5) (t3 5))) 69))))\n"
+    "    (if ok 100 0)))\n"
+    "(def- val-if ((x i64)) -> i64\n"
+    "  (let ((r (if (> x 0) (let ((u (* x 2))) (+ u 1)) (let ((v (* x -3))) (+ v 2)))))\n"
+    "    (+ r (if (= x 5) 10 20))))\n"
+    "(data WBox (WEmpty) (WTwo (a i64) (b i64)))\n"
+    "(def- w-unwrap (b) (match b ((WEmpty) 0) ((WTwo a c) (+ a c))))\n"
+    "(def- w-need-str ((s str)) -> i64 (len s))\n"
+    "(def- w-opaque-any (k) (if (= k 1) \"s\" 42))\n"
+    "(def- w-opaque-box (k) (if (= k 1) (WEmpty) (vec (vec-ref (WTwo 1 2) 0) 10)))\n"
+    "(def w-trap-dispatch ((mode i64)) -> i64\n"
+    "  (cond\n"
+    "    ((= mode 1) (w-unwrap (w-opaque-box 0)))\n"
+    "    ((= mode 2) (w-unwrap (w-opaque-any 0)))\n"
+    "    ((= mode 3) (w-need-str (w-opaque-any 0)))\n"
+    "    ((= mode 4) (progn (error \"wboom\") 0))\n"
+    "    (t (w-unwrap (WTwo 20 22)))))\n"
+    "(def- icf-const32 ((x i64)) -> i64 (let ((a 32)) (+ a (* x 0))))\n"
+    "(def- icf-ret-sym ((x i64)) -> any (if (= x -999) 'beta 'alpha))\n"
+    "(def- icf-loc-arg ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)\n"
+    "                   (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64)\n"
+    "                   (a20 i64) (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64) (a28 i64) (a29 i64)\n"
+    "                   (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64) (a35 i64)) -> i64 a35)\n"
+    "(def- icf-loc-const ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)\n"
+    "                     (a10 i64) (a11 i64) (a12 i64) (a13 i64) (a14 i64) (a15 i64) (a16 i64) (a17 i64) (a18 i64) (a19 i64)\n"
+    "                     (a20 i64) (a21 i64) (a22 i64) (a23 i64) (a24 i64) (a25 i64) (a26 i64) (a27 i64) (a28 i64) (a29 i64)\n"
+    "                     (a30 i64) (a31 i64) (a32 i64) (a33 i64) (a34 i64) (a35 i64)) -> i64 32)\n"
+    "(def- icf-no-collide () -> i64\n"
+    "  (let ((r1 (icf-loc-arg 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 5))\n"
+    "        (r2 (icf-loc-const 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 5))\n"
+    "        (r3 (icf-const32 7))\n"
+    "        (r4 (if (eq (icf-ret-sym 1) 'alpha) 1 0)))\n"
+    "    (if (and (= r1 5) (= r2 32) (= r3 32) (= r4 1)) 1000 0)))\n"
+    "(def run-p5 ((k i64)) -> i64\n"
+    "  (+ (+ (+ (+ (sym-check k) (clo-distinct)) (+ (val-if 5) (val-if -4))) (w-trap-dispatch 0)) (icf-no-collide)))\n"
+    "(export-c \"run_p5\" run-p5 ((k i64)) -> i64)\n"
+    "(export-c \"w_trap_dispatch\" w-trap-dispatch ((mode i64)) -> i64)\n"))
+
+;; Verify Pillar 5 Wasm32 Power Pack (validation, ICF size win, `--wasm-strip` non-custom parity, GC-safe global promotion, and closure `eq` distinctness).
+(def- test-pillar5 ((alien str) (dir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (sh/path-join dir "p5.aln"))
+         (src-dist (sh/path-join dir "p5_dist.aln"))
+         (w-base (sh/path-join dir "p5_base.wasm"))
+         (w-nostrip (sh/path-join dir "p5_nostrip.wasm"))
+         (w-icf (sh/path-join dir "p5_icf.wasm"))
+         (js (sh/path-join dir "p5_run.mjs"))
+         (_w1 (write-file src (pillar5-wasm-src nil)))
+         (_w1b (write-file src-dist (pillar5-wasm-src t)))
+         (_w2 (write-file js
+                (cat "import fs from 'fs';\n"
+                     "function wasmCodeInfo(buf) {\n"
+                     "  let p = 8, fcnt = 0, csz = 0, nc = [];\n"
+                     "  const uleb = () => { let r = 0, s = 0; while (true) { const b = buf[p++]; r |= (b & 127) << s; if ((b & 128) === 0) return r; s += 7; } };\n"
+                     "  while (p < buf.length) {\n"
+                     "    const s0 = p, id = buf[p++], sz = uleb(), end = p + sz;\n"
+                     "    if (id === 3) fcnt = uleb();\n"
+                     "    if (id === 10) csz = sz;\n"
+                     "    if (id !== 0) nc.push(buf.subarray(s0, end));\n"
+                     "    p = end;\n"
+                     "  }\n"
+                     "  return { fcnt, csz, nc: Buffer.concat(nc) };\n"
+                     "}\n"
+                     "const bytes = fs.readFileSync(process.argv[2]);\n"
+                     "const base = fs.readFileSync(process.argv[3]);\n"
+                     "const nostrip = fs.readFileSync(process.argv[4]);\n"
+                     "if (!WebAssembly.validate(bytes) || !WebAssembly.validate(base) || !WebAssembly.validate(nostrip)) { console.error('INVALID_WASM'); process.exit(1); }\n"
+                     "const iIcf = wasmCodeInfo(bytes), iBase = wasmCodeInfo(base), iNs = wasmCodeInfo(nostrip);\n"
+                     "if (!(iIcf.fcnt < iBase.fcnt && iIcf.csz < iBase.csz)) { console.error('NO_ICF_FOLD', iBase, iIcf); process.exit(3); }\n"
+                     "if (!iIcf.nc.equals(iNs.nc) || iIcf.fcnt !== iNs.fcnt) { console.error('STRIP_DRIFT', iNs.fcnt, iIcf.fcnt); process.exit(4); }\n"
+                     "const { instance } = await WebAssembly.instantiate(bytes, {});\n"
+                     "const r = Number(instance.exports.run_p5(1500n));\n"
+                     "let traps = 0;\n"
+                     "for (const m of [1n, 2n, 3n, 4n]) { try { instance.exports.w_trap_dispatch(m); } catch (e) { traps++; } }\n"
+                     "console.log('P5_RES=' + r + ' TRAPS=' + traps + ' FCNT=' + iBase.fcnt + '->' + iIcf.fcnt + ' CSZ=' + iBase.csz + '->' + iIcf.csz);\n"
+                     "if (r !== 1228 || traps !== 4) process.exit(2);\n")))
+         (c0 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-strip"
+                                "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src-dist "--out-obj" w-base) ""))
+         (c1 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact"
+                                "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src "--out-obj" w-nostrip) ""))
+         (c2 (sh/exec-cmd (list alien "-O1" "--target" "wasm32-unknown-unknown" "--lib" "--wasm-compact" "--wasm-strip"
+                                "--wasm-no-eh" "--wasm-min-pages" "8" "--file" src "--out-obj" w-icf) ""))
+         (node (sh/which "node"))
+         (sz0 (if (sh/file-p w-base) (len (read-file w-base)) 0))
+         (sz1 (if (sh/file-p w-nostrip) (len (read-file w-nostrip)) 0))
+         (sz2 (if (sh/file-p w-icf) (len (read-file w-icf)) 0))
+         (f1 (->> fail
+               (chk (and (fx= (at c0 0) 0) (fx= (at c1 0) 0) (fx= (at c2 0) 0)
+                         (fx> sz0 0) (fx> sz1 0) (fx> sz2 0) (fx< sz2 sz0) (fx< sz2 sz1))
+                 (cat "P5 Wasm32 --wasm-compact ICF shrinks binary & --wasm-strip drops only name (" (str sz0) " / " (str sz1) " -> " (str sz2) " B)")
+                 (cat (at c0 2) (at c1 2) (at c2 2))))))
+    (if (not (stringp node))
+      (progn (print "  [SKIP] P5 live Node Wasm32 execution: node not found") f1)
+      (let ((rn (sh/exec-cmd (list node js w-icf w-base w-nostrip) "")))
+        (chk (and (fx= (at rn 0) 0) (s/contains (at rn 1) "P5_RES=1228 TRAPS=4"))
+          (cat "P5+P1 live Node Wasm32 (isolated ICF fold + strip parity + no key collision + GC-safe syms + 4 traps): " (s/trim (at rn 1)))
+          (cat (at rn 1) (at rn 2)) f1)))))
+
+;; Build AArch64 -O1/-O2/-Os/GC64K parity fixture exercising imm-clamp, xzr stores, add-mem RMW, tail-merge,
+;; deep SP-rel frames with callee-saved x23..x25, and repeated -Os outlined prologues/epilogues.
+(def- a64-parity-src () -> str
+  (cat
+    "(def clamp-hi ((x i64)) -> i64 (if (fx> x 100) 100 x))\n"
+    "(def clamp-lo ((x i64)) -> i64 (if (fx< x -50) -50 x))\n"
+    "(def- deep-work ((a i64) (b i64) (c i64) (d i64) (n i64)) -> i64\n"
+    "  (let* ((v (i64-vec-make 16 0))\n"
+    "         (v1 (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v 0 0) 1 0) 2 0) 3 0))\n"
+    "         (p1 (cons a (cons b (cons c (cons d nil)))))\n"
+    "         (s0 (fx+ (clamp-hi (fx+ a n)) (clamp-lo (fx- b n)))))\n"
+    "    (if (fx<= n 0) (fx+ s0 (fx+ (car p1) (i64-vec-ref v1 0)))\n"
+    "      (fx+ (if (fx= (fxand n 1) 0) (fx+ s0 7) (fx+ s0 7))\n"
+    "           (deep-work (fx+ a 1) (fx- b 1) (fx+ c 2) (fx- d 2) (fx- n 1))))))\n"
+    "(def pro-fn-a ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 1) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-b ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 2) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-c ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 3) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def pro-fn-d ((a i64) (b i64) (c i64)) -> i64 (let* ((p (cons a (cons b nil))) (q (cons (fx+ c 4) (cons a nil)))) (fx+ (car p) (fx+ (car q) (fx+ a (fx+ b c))))))\n"
+    "(def a64_parity_entry ((n i64)) -> i64\n"
+    "  (fx+ (deep-work 12 34 56 78 n)\n"
+    "       (fx+ (pro-fn-a n 1 5) (fx+ (pro-fn-b n 2 6) (fx+ (pro-fn-c n 3 7) (pro-fn-d n 4 8))))))\n"
+    "(def xa-cli-main () -> i64 !io\n"
+    "  (let ((r (a64_parity_entry 18)))\n"
+    "    (print (cat \"A64_PARITY=\" (str r)))\n"
+    "    0))\n"))
+
+;; Verify live qemu-aarch64 -O1 == -O2 == -Os == GC64K parity and positively confirm new AArch64 -Os codegen paths.
+(def- test-a64-parity ((alien str) (dir str) (qemu any) (od any) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (if (not (stringp qemu))
+    (progn (print "  [SKIP] AArch64 -O1/-O2/-Os/GC64K live parity: qemu-aarch64 not found") fail)
+    (let* ((src (cat dir "/a64_parity.aln"))
+           (src-o (cat dir "/a64_parity_obj.aln"))
+           (e1 (cat dir "/a64_p_o1")) (e2 (cat dir "/a64_p_o2")) (es (cat dir "/a64_p_os"))
+           (os-obj (cat dir "/a64_p_os.o"))
+           (base-src (a64-parity-src))
+           (_w (write-file src base-src))
+           (_wo (write-file src-o (cat base-src "(export-c \"a64_parity_entry\" a64_parity_entry ((n i64)) -> i64 :on-error -1)\n")))
+           (c1 (sh/exec-cmd (list alien "-O1" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" e1) ""))
+           (c2 (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" e2) ""))
+           (cs (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--verify-ir" "--file" src "--out-elf" es) ""))
+           (co (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--lib" "--file" src-o "--out-obj" os-obj) ""))
+           (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list qemu e1) "") (vec 1 "" (at c1 2))))
+           (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list qemu e2) "") (vec 1 "" (at c2 2))))
+           (rs (if (fx= (at cs 0) 0) (sh/exec-cmd (list qemu es) "") (vec 1 "" (at cs 2))))
+           (rg (if (fx= (at cs 0) 0) (sh/exec-cmd (list qemu es "--gc-size" "65536") "") (vec 1 "" (at cs 2))))
+           (o1 (s/trim (at r1 1))) (o2 (s/trim (at r2 1))) (os (s/trim (at rs 1))) (og (s/trim (at rg 1)))
+           (ok (and (fx= (at c1 0) 0) (fx= (at c2 0) 0) (fx= (at cs 0) 0) (fx= (at co 0) 0)
+                    (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rs 0) 0) (fx= (at rg 0) 0)
+                    (s/starts-with o1 "A64_PARITY=")
+                    (equal o1 o2) (equal o1 os) (equal o1 og)))
+           (f1 (chk ok (cat "AArch64 --verify-ir & qemu-aarch64 -O1 == -O2 == -Os == GC64K parity (" o1 ")")
+                 (cat o1 " | " o2 " | " os " | " og " | " (at c1 2) (at c2 2) (at cs 2)) fail))
+           (n4-e (cat dir "/n4_adt_a64_os"))
+           (cn4 (sh/exec-cmd (list alien "-Os" "--target" "aarch64-linux" "--file" "tests/regress/n/lowering_and_optimizer/n4_adt_shadow_accessors.aln" "--out-elf" n4-e) ""))
+           (rn4 (if (fx= (at cn4 0) 0) (sh/exec-cmd (list qemu n4-e "--call" "main") "") (vec 1 "" (at cn4 2))))
+           (f2 (chk (and (fx= (at cn4 0) 0) (fx= (at rn4 0) 0) (equal (s/trim (at rn4 1)) "(t t 11 22 t 9)"))
+                 "AArch64 -Os qemu-aarch64 n4_adt_shadow_accessors prints (t t 11 22 t 9)"
+                 (cat (at rn4 1) (at rn4 2)) f1)))
+      (if (not (stringp od))
+        (progn (print "  [SKIP] AArch64 -Os disassembly check (pro_0/csel/xzr): objdump not found") f2)
+        (let* ((dis (sh/exec-cmd (list od "-d" os-obj) ""))
+               (txt (at dis 1))
+               (has-pro (and (s/contains txt "<__xa_a64_pro_") (s/contains txt "bl") (s/contains txt ">:")))
+               (has-csel (s/contains txt "csel"))
+               (has-xzr (or (s/contains txt "str\txzr") (s/contains txt "str xzr")
+                            (s/contains txt "stp\txzr, xzr") (s/contains txt "stp xzr, xzr"))))
+          (chk (and (fx= (at dis 0) 0) has-pro has-csel has-xzr)
+            "AArch64 -Os .o disassembly positively emits __xa_a64_pro_* outlining, csel, and xzr store"
+            (cat "pro=" (str has-pro) " csel=" (str has-csel) " xzr=" (str has-xzr)) f2))))))
+
+;; Build `n` chained pad functions so `-O1` enters parallel multi-chunk `o1-par-p` (`xa-air-m4b-o1-leaf-cands`).
+(def- o1-bt-pad-src ((i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((nxt (if (fx< (fx+ i 1) n)
+                 (cat "(fx+ 1 (pad-fn-" (str (fx+ i 1)) " (fx+ x 1)))")
+                 "(fx+ 1 (my-add-leaf (opaque-bad 1) 2))")))
+      (o1-bt-pad-src (fx+ i 1) n
+        (cons (cat "(def pad-fn-" (str i) " ((x i64)) -> i64 (if (fx< x 0) x " nxt "))\n") acc)))))
+
+;; Verify `-O1` trap-free leaf inlining never drops frames for untyped `(def my-add-leaf (x y) (fx+ x y))`.
+(def- test-o1-leaf-bt ((alien str) (dir str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((src (cat dir "/o1_leaf_bt.aln"))
+         (exe (cat dir "/o1_leaf_bt"))
+         (_w (write-file src
+               (cat "(def my-add-leaf (x y) (fx+ x y))\n"
+                    "(def- opaque-bad (k) (if (= k 1) \"bad\" 1))\n"
+                    (o1-bt-pad-src 0 140 nil)
+                    "(def xa-cli-main () -> i64 !io (print (str (pad-fn-0 1))) 0)\n")))
+         (c (sh/exec-cmd (list alien "-O1" "--file" src "--out-elf" exe) ""))
+         (r (if (fx= (at c 0) 0) (sh/exec-cmd (list exe) "") (vec 0 "" (at c 2))))
+         (ok (and (fx= (at c 0) 0) (not (fx= (at r 0) 0)) (s/contains (at r 2) "at my-add-leaf"))))
+    (chk ok "x64 -O1 untyped (fx+ x y) leaf preserves stack frame in backtrace (my-add-leaf)"
+      (cat "rc=" (str (at r 0)) " err=" (at r 2)) fail)))
+
+;; Main entrypoint running all Wave S7 verification pillars.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
+         (dir (sh/mktemp-dir "wave_s7_test"))
+         (qemu (sh/find-qemu-aarch64))
+         (od (find-a64-objdump))
+         (f1 (test-pillar1 alien dir qemu od 0))
+         (f2 (test-pillars234 alien dir qemu od f1))
+         (f3 (test-pillar5 alien dir f2))
+         (f4 (test-a64-parity alien dir qemu od f3))
+         (fail (test-o1-leaf-bt alien dir f4))
+         (_rm (sh/rm-rf dir)))
+    (print (cat "=== wave_s7_size_opt_test: FAIL=" (str fail) " ==="))
+    (if (fx= fail 0) 0 1)))

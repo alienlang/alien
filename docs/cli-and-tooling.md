@@ -84,7 +84,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   fixtures out of the shipped `build/alien-compiler` binary and Stage-1/2/3 bootstrap). Built automatically
   by `make test`, `make check`, Linux `make test-mt`, `alien-test`, and `tk/resolve-selftest-compiler`
   (override with `SELFTEST_COMPILER=/path/to/bin`; on macOS, selftests dispatch via
-  [`tests/multi_target/darwin_portable_test.aln`](../tests/multi_target/darwin_portable_test.aln)).
+  [`tests/multi_target/platforms/darwin_portable_test.aln`](../tests/multi_target/platforms/darwin_portable_test.aln)).
 - **`make compiler-fast`:** Incremental per-module `.xao` developer build (`build/alien-compiler-fast`) via `build/alien-link`. Uses `XAO_CACHE_DIR` (default `~/.cache/alien-xao`) and `XAO_WORKERS` (default `4`); `NO_CACHE=1` keeps linker intermediates in disposable scratch. Units compile from copies in `build/.compiler-fast` that make `def-` helpers visible across compiler modules, as in the packed compiler. Other `alien-link` programs keep `def-` private to its file.
 - **`make stdlib-cache`:** Prebuilds opt-in Linux ELF64 (`x86_64-linux` / `aarch64-linux`) FD-anchored HMAC
   `XAOA` + `ALNXIS1` stdlib artifacts into `STDLIB_CACHE_DIR` (default `~/.cache/alien-stdlib`, mode `0700`)
@@ -2835,7 +2835,7 @@ From the repository root, run [`tests/os/run_os_sip_test.aln`](../tests/os/run_o
   (ordered bottom-up over the direct call graph, with exact parameter sets above arity 60), and pre-collected
   `reloc.CODE` offsets for reverse-order double-relocation detection; only an address stored into untyped
   linear memory and reloaded later is outside what this abstract stack pass tracks.
-- **Tests:** `alien-ir-verify --wasm-fs-self-test` (also part of `--self-test`) and [`tests/multi_target/alien_s_wasm_verifier_test.aln`](../tests/multi_target/alien_s_wasm_verifier_test.aln). Operand-stack typing is left to the engine's own validator (the arity pass above only tracks values, it does not type-check), and a linked module's data segments carry no names, so their static-data policy is audited on the input objects.
+- **Tests:** `alien-ir-verify --wasm-fs-self-test` (also part of `--self-test`) and [`tests/multi_target/freestanding/alien_s_wasm_verifier_test.aln`](../tests/multi_target/freestanding/alien_s_wasm_verifier_test.aln). Operand-stack typing is left to the engine's own validator (the arity pass above only tracks values, it does not type-check), and a linked module's data segments carry no names, so their static-data policy is audited on the input objects.
 
 ### Executable Alien Scripts (`build/alien-run`)
 

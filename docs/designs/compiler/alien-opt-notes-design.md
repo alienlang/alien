@@ -48,7 +48,7 @@ No heuristic/threshold/pass-order/codegen changes; no new S-expr syntax or synth
 ### Layer 2: CLI Driver, Comment-Span Scanner, Formatter & Publication Gate (`tools/alien_cli/xa_cli_opt_notes.aln`)
 
 Dedicated shard [`tools/alien_cli/xa_cli_opt_notes.aln`](../../../tools/alien_cli/xa_cli_opt_notes.aln) wired into `CLI_MODULES` (`Makefile`, [`tools/alien_cli/split_manifest.sexp`](../../../tools/alien_cli/split_manifest.sexp) , [`tests/alien_s/run_alien_s_num_selftest.aln`](../../../tests/alien_s/run_alien_s_num_selftest.aln) ,
-[`tests/multi_target/elf_stream_and_acr_android_r16_test.aln`](../../../tests/multi_target/elf_stream_and_acr_android_r16_test.aln) ), keeping [`tools/alien_cli/xa_cli_core.aln`](../../../tools/alien_cli/xa_cli_core.aln) `<= 2,985` LOC and every function `<= 150` LOC ([`tools/size_ratchet.sexp`](../../../tools/size_ratchet.sexp)).
+[`tests/multi_target/lib_objects/elf_stream_and_acr_android_r16_test.aln`](../../../tests/multi_target/lib_objects/elf_stream_and_acr_android_r16_test.aln) ), keeping [`tools/alien_cli/xa_cli_core.aln`](../../../tools/alien_cli/xa_cli_core.aln) `<= 2,985` LOC and every function `<= 150` LOC ([`tools/size_ratchet.sexp`](../../../tools/size_ratchet.sexp)).
 
 ### Exhaustive Hosted Route-and-Stage Matrix
 

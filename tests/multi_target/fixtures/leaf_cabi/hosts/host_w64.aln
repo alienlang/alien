@@ -1,0 +1,173 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w64.aln
+;;; Pure-Alien Test #11 live Win64 leaf execution on a Linux x86-64 host (docs/ALIEN-LEAF-CABI-DESIGN.md Sections 3.6
+;;; and 5.2). The selected Win64 Tier-1 fast bodies contain no relocation, no call and no system interface, so their
+;;; exact COFF .text bytes run here through w64_probe.S with the Win64 calling convention: every result is compared bit
+;;; for bit against the reference, and rbx, rbp, rdi, rsi, r12..r15 and all 128 bits of xmm6..xmm15 must survive each
+;;; call. Usage: host_w64 <obj> <boom_off> <boom_len> <wide_off> <wide_len> | <obj> <sum8_off> <sum8_len> |
+;;; <obj> --press10 <off> <len>. Prints W64_OK, W64_SUM8_OK, or W64_PRESS10_OK on success.
+
+(extern-c c-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+(extern-c c-probe-f "w64_probe_f" ((fn c-ptr) (a f64) (b f64) (c f64) (d f64)) -> f64)
+(extern-c c-probe-f8 "w64_probe_f8" ((fn c-ptr) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64)
+(extern-c c-probe-i10 "w64_probe_i10" ((fn c-ptr) (args c-ptr)) -> i64)
+(extern-c c-bad "w64_bad_get" () -> i32)
+(extern-c c-bad-clear "w64_bad_clear" () -> void)
+(extern-c c-neg-fn "w64_probe_neg_fn" ((k i32)) -> c-ptr)
+
+;; Abort with a W64 failure message.
+(def- fail ((msg str)) -> any !io (error (cat "FAIL " msg)))
+
+;; Little-endian u16 / u32 of string b at offset o.
+(def- u16 ((b str) (o i64)) -> i64 (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
+(def- u32 ((b str) (o i64)) -> i64 (fxor (u16 b o) (fxshl (u16 b (fx+ o 2)) 16)))
+
+;; Bit equality of two doubles (signed zeros and NaN payloads included).
+(def- same ((x f64) (y f64)) -> bool (= (f64->bits x) (f64->bits y)))
+
+;; Win64 references: 10-arg i32 pressure leaf, sum8, p5_boom, f64_wide.
+(def- ref-press10 ((v (list i64))) -> int
+  (let ((a (nth 0 v)) (b (nth 1 v)) (c (nth 2 v)) (d (nth 3 v)) (e (nth 4 v))
+        (f (nth 5 v)) (g (nth 6 v)) (h (nth 7 v)) (i (nth 8 v)) (j (nth 9 v)))
+    (+ (+ (+ (+ (* a b) (* c d)) (+ (* e f) (* g h))) (+ (+ (* i j) (* a c)) (+ (* b d) (* e g))))
+       (+ (+ (+ (+ (* f h) (* i a)) (+ (* j b) (* c e))) (+ (- (* d f) (* g i)) (- (* h j) (* a e))))
+          (+ a b c d e f g h i j)))))
+(def- ref-sum8 ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64)) -> f64
+  (f64+ (f64+ (f64+ a b) (f64+ c d)) (f64+ (f64+ e f) (f64+ g h))))
+(def- ref-boom ((a f64) (b f64) (c f64) (d f64)) -> f64
+  (let* ((e (f64* b c)) (f (f64* c d)) (g (f64+ b d)) (h (f64- e f)) (i (f64* g h)) (j (f64+ e g))
+         (k (f64- i j)) (l (f64* k f)) (m (f64+ (f64* l g) (f64* h j))))
+    (if (f64< m d) a (f64+ a m))))
+(def- ref-wide ((a f64) (b f64) (c f64) (d f64)) -> f64
+  (let* ((e (f64* a b)) (f (f64* c d)) (g (f64+ a c)) (h (f64+ b d)) (i (f64- e f)) (j (f64- g h))
+         (k (f64* i j)) (l (f64+ e g)))
+    (f64+ (f64+ (f64* k l) (f64* e h)) (f64+ (f64* f g) (f64- i (f64* j l))))))
+
+;; Load the COFF object at path: `(text-bytes text-off nrel-off nrel)` after header and bounds checks.
+(def- load-text ((path str)) -> any (!io !fs-ro)
+  (let* ((b (read-file path)) (on (len b)))
+    (if (or (fx< on 20) (not (fx= (u16 b 0) 34404)))
+      (fail "not an x86-64 COFF object")
+      (let* ((sec (find-text b (u16 b 2) (fx+ 20 (u16 b 16)) 0 nil)))
+        (if (or (null sec) (fx= (nth 0 sec) 0)
+                (fx> (fx+ (nth 1 sec) (nth 0 sec)) on) (fx> (fx+ (nth 2 sec) (fx* 10 (nth 3 sec))) on))
+          (fail "no .text")
+          (list b sec))))))
+
+;; Last `.text` section header `(size raw rel nrel)` among ns headers starting at sh (bounded by the file size).
+(def- find-text ((b str) (ns i64) (sh i64) (k i64) (acc any)) -> any
+  (if (or (fx>= k ns) (fx> (fx+ sh (fx* 40 (fx+ k 1))) (len b)))
+    acc
+    (let ((h (fx+ sh (fx* 40 k))))
+      (find-text b ns sh (fx+ k 1)
+        (if (and (equal (sub b h (fx+ h 5)) ".text") (fx= (byte b (fx+ h 5)) 0) (fx= (byte b (fx+ h 6)) 0) (fx= (byte b (fx+ h 7)) 0))
+          (list (u32 b (fx+ h 16)) (u32 b (fx+ h 20)) (u32 b (fx+ h 24)) (u16 b (fx+ h 32)))
+          acc)))))
+
+;; Fail when any relocation of the .text section patches a byte inside any `(off len)` range of rs.
+(def- check-relocs ((b str) (rel i64) (nrel i64) (k i64) (rs any)) -> i64 !io
+  (if (fx>= k nrel)
+    0
+    (let ((va (u32 b (fx+ rel (fx* 10 k)))))
+      (if (in-ranges va rs) (fail (cat "relocation at " (str va) " inside a fast range")) (check-relocs b rel nrel (fx+ k 1) rs)))))
+(def- in-ranges ((va i64) (rs any)) -> bool
+  (and (pairp rs) (or (and (fx>= va (nth 0 (car rs))) (fx< va (fx+ (nth 0 (car rs)) (nth 1 (car rs))))) (in-ranges va (cdr rs)))))
+
+;; Copy the .text bytes into a fresh RWX mapping after checking every range: returns the mapping base.
+(def- map-text ((img any) (rs any)) -> int (!io !ffi)
+  (let* ((b (nth 0 img)) (sec (nth 1 img)) (n (nth 0 sec)) (raw (nth 1 sec)))
+    (if (not (ranges-ok rs n)) (fail "extents") nil)
+    (check-relocs b (nth 2 sec) (nth 3 sec) 0 rs)
+    (let ((p (c-mmap 0 n 7 34 -1 0)))
+      (if (or (= p 0) (= p 18446744073709551615))
+        (fail "mmap")
+        (progn (ffi-write-bytes p n (sub b raw (fx+ raw n))) p)))))
+(def- ranges-ok ((rs any) (n i64)) -> bool
+  (or (null rs) (and (fx> (nth 1 (car rs)) 0) (fx>= (nth 0 (car rs)) 0) (fx<= (fx+ (nth 0 (car rs)) (nth 1 (car rs))) n) (ranges-ok (cdr rs) n))))
+
+;; The 12 probe doubles (min subnormal via its bit pattern); wide selects the 1e300 set over the 1e100 set.
+(def- vals ((wide bool)) -> (vec f64)
+  (if wide
+    (vec 0.0 -0.0 1.5 -2.25 3.0 1e300 -1e-300 (bits->f64 1) 0.1 7.75 -8.5 1e10)
+    (vec 0.0 -0.0 1.5 -2.25 3.0 1e100 -1e-100 (bits->f64 1) 0.1 7.75 -8.5 1e10)))
+
+;; p5_boom / f64_wide sweep over every (i, j) pair: returns the arms bitmask (1: m < d, 2: a + m).
+(def- boom-wide ((boom int) (wide int) (vs (vec f64)) (i i64) (j i64) (arms i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i 12) arms)
+    ((fx>= j 12) (boom-wide boom wide vs (fx+ i 1) 0 arms))
+    (t (let* ((a (at vs i)) (b (at vs j)) (c (at vs (mod (fx+ i j) 12))) (d (at vs (mod (fx+ (fx* i 7) (fx* j 3)) 12)))
+              (r (c-probe-f boom a b c d)) (s (c-probe-f wide a b c d)))
+         (if (not (and (same r (ref-boom a b c d)) (fx= (c-bad) 0))) (fail (cat "p5_boom " (str i) "," (str j))) nil)
+         (if (not (and (same s (ref-wide a b c d)) (fx= (c-bad) 0))) (fail (cat "f64_wide " (str i) "," (str j))) nil)
+         (boom-wide boom wide vs i (fx+ j 1) (fxor arms (if (same r a) 1 2)))))))
+
+;; stk_f64_sum8 sweep over every (i, j) pair.
+(def- sum8-loop ((fn int) (vs (vec f64)) (i i64) (j i64)) -> i64 (!io !ffi)
+  (cond
+    ((fx>= i 12) 0)
+    ((fx>= j 12) (sum8-loop fn vs (fx+ i 1) 0))
+    (t (let* ((a (at vs i)) (b (at vs j)) (c (at vs (mod (fx+ i 1) 12))) (d (at vs (mod (fx+ j 2) 12)))
+              (e (at vs (mod (fx+ i 3) 12))) (f (at vs (mod (fx+ j 4) 12))) (g (at vs (mod (fx+ (fx+ i j) 5) 12)))
+              (h (at vs (mod (fx+ (fx* i 3) (fx+ j 7)) 12))))
+         (if (not (and (same (c-probe-f8 fn a b c d e f g h) (ref-sum8 a b c d e f g h)) (fx= (c-bad) 0)))
+           (fail (cat "sum8 " (str i) "," (str j)))
+           (sum8-loop fn vs i (fx+ j 1)))))))
+
+;; Negative controls: each deliberately clobbering probe target must set w64_bad.
+(def- neg-controls ((z10 int)) -> i64 (!io !ffi)
+  (c-bad-clear) (c-probe-i10 (c-neg-fn 0) z10)
+  (if (fx= (c-bad) 0) (fail "neg bad_rbx not caught") nil)
+  (c-bad-clear) (c-probe-i10 (c-neg-fn 1) z10)
+  (if (fx= (c-bad) 0) (fail "neg bad_xmm6 not caught") nil)
+  (c-bad-clear) (c-probe-i10 (c-neg-fn 2) z10)
+  (if (fx= (c-bad) 0) (fail "neg bad_stk not caught") nil)
+  (c-bad-clear)
+  0)
+
+;; stk_press_10 with dirty upper 32 bits in the stack i32 slots over 64 deterministic vectors.
+(def- press10-loop ((fn int) (a10 int) (t i64)) -> i64 (!io !ffi)
+  (if (fx>= t 64)
+    64
+    (let ((v (press10-args a10 t)))
+      (if (not (and (= (c-probe-i10 fn a10) (ref-press10 v)) (fx= (c-bad) 0)))
+        (fail (cat "press10(" (str t) ")"))
+        (press10-loop fn a10 (fx+ t 1))))))
+;; Write the 10 Win64 argument words for vector t into a10; returns the signed i32 values in order.
+(def- press10-args ((a10 int) (t i64)) -> (list i64) !ffi (press10-fill a10 t nil 0))
+(def- press10-fill ((a10 int) (t i64) (v (list i64)) (k i64)) -> (list i64) !ffi
+  (if (fx>= k 10)
+    (reverse v)
+    (let* ((x (fx- (mod (fx+ (fx+ (fx* t 29) (fx* k 43)) 7) 401) 200))
+           (w (if (fx< k 4)
+                (u64-shl (u64-and x 18446744073709551615) 3)
+                (u64-or (u64-xor (if (fx= (fxand k 1) 1) 16045690981097406464 18446744069414584320) (u64-shl t 40))
+                        (u64-and x 4294967295)))))
+      (ffi-write-u64 a10 (fx* k 8) w)
+      (press10-fill a10 t (cons x v) (fx+ k 1)))))
+
+;; Entry point: dispatch on argv shape.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((av (sys-argv)) (n (len av)))
+    (cond
+      ((and (fx= n 5) (equal (nth 2 av) "--press10"))
+       (let* ((img (load-text (nth 1 av))) (po (string-to-number (nth 3 av))) (pl (string-to-number (nth 4 av)))
+              (base (map-text img (list (list po pl)))) (a10 (ffi-alloc-buf 80)))
+         (ffi-memset a10 0 80)
+         (neg-controls a10)
+         (print (cat "W64_PRESS10_OK " (str (press10-loop (+ base po) a10 0)) " calls"))
+         0))
+      ((fx= n 4)
+       (let* ((img (load-text (nth 1 av))) (so (string-to-number (nth 2 av))) (sl (string-to-number (nth 3 av)))
+              (base (map-text img (list (list so sl)))))
+         (sum8-loop (+ base so) (vals nil) 0 0)
+         (print "W64_SUM8_OK 144 calls")
+         0))
+      ((fx= n 6)
+       (let* ((img (load-text (nth 1 av))) (bo (string-to-number (nth 2 av))) (bl (string-to-number (nth 3 av)))
+              (wo (string-to-number (nth 4 av))) (wl (string-to-number (nth 5 av)))
+              (base (map-text img (list (list bo bl) (list wo wl))))
+              (arms (boom-wide (+ base bo) (+ base wo) (vals t) 0 0 0)))
+         (if (not (fx= arms 3)) (fail (cat "p5_boom did not take both arms (" (str arms) ")")) nil)
+         (print "W64_OK 288 calls")
+         0))
+      (t (progn (print "usage") 2)))))

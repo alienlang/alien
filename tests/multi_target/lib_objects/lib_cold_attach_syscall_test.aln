@@ -1,0 +1,500 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/lib_objects/lib_cold_attach_syscall_test.aln -- Regression suite for --lib cold-attach syscall elimination:
+;;;   1. Zero /proc/self/maps and zero /proc/self/auxv opens on x86-64-linux across init, first call, ext-bytes,
+;;;      and pthread attach (plus zero gettid/getpid on worker pthreads after main-thread init).
+;;;   2. Stack-overflow safety on main thread (default, ulimit -s 256, ulimit -s 128, runtime setrlimit 256 KiB,
+;;;      sigaltstack SA_ONSTACK) and worker pthreads (8 MiB, 128 KiB, 64 KiB, 32 KiB, 24 KiB, 16 KiB PTHREAD_STACK_MIN,
+;;;      concurrent 16 KiB pthreads, 16 KiB-first init, custom pthread_attr_setstack slices including 16 KiB inside
+;;;      larger buffers with 64 KiB canary regions, 128 KiB worker-thread fork(), and degenerate < 16 KiB / 0 / wrap
+;;;      stack-bound fail-closed checks).
+;;;   3. Portable rt_pal_auxv_query path (x86-64-linux-android native run + aarch64-linux live qemu-aarch64 run):
+;;;      0 /proc/self/maps opens and at most 1 /proc/self/auxv open across init + first call + ext-bytes + workers.
+;;;   4. 3x dlopen -> init -> call -> ext-bytes -> detach -> shutdown -> dlclose cycles.
+;;;   5. Cross-target .o builds and import/disassembly audits across Linux, Android, Apple, and Win64.
+
+(import sh :as sh)
+(import str :as s)
+(import runner_fixtures :only (safe-home-exe))
+(import mt_test_helpers :only (count-lines-with tally3-check tally3-skip))
+
+;; Run command argv under a 60 s timeout and return #(rc stdout stderr).
+(def- lca-run ((argv (list str))) -> (vec any) (!fs-ro !exec)
+  (sh/exec-timeout 60 nil argv ""))
+
+;; Find an optional tool on PATH or extra fallback directories, returning nil when absent.
+(def- lca-find-tool ((name str) (dirs (list str))) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (lca-probe-dirs name dirs))))
+
+;; lca-find-tool for /usr/bin and /opt/llvm/bin, probing a vetted `$HOME/bin/name` before those two directories.
+(def- lca-find-home-tool ((name str)) -> (? str) (!fs-ro !exec)
+  (let ((w (sh/which name)))
+    (if (not (null w))
+      w
+      (let ((h (safe-home-exe (list (cat "bin/" name)))))
+        (if (not (null h)) h (lca-probe-dirs name (list "/usr/bin" "/opt/llvm/bin")))))))
+
+;; Probe absolute directories for an executable named name, returning the first match or nil.
+(def- lca-probe-dirs ((name str) (dirs (list str))) -> (? str) !fs-ro
+  (cond
+    ((null dirs) nil)
+    ((sh/exec-p (cat (car dirs) "/" name)) (cat (car dirs) "/" name))
+    (t (lca-probe-dirs name (cdr dirs)))))
+
+;; Count lines in text containing needle.
+(def- lca-count-lines ((text str) (needle str)) -> i64
+  (count-lines-with (s/split-lines text) needle 0))
+
+;; Emit the minimal Alien --lib source exporting scalar, recursive, and allocating/GC functions.
+(def- lca-lib-src () -> str
+  (cat
+    "(def lib-add ((a i64) (b i64)) -> i64 (+ a b))\n"
+    "(export-c \"lib_add\" lib-add ((a i64) (b i64)) -> i64)\n"
+    "(def lib-rec ((n i64)) -> i64 (if (<= n 0) 0 (+ 1 (lib-rec (- n 1)))))\n"
+    "(export-c \"lib_rec\" lib-rec ((n i64)) -> i64)\n"
+    "(def- alloc-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (>= i n) acc (alloc-loop (+ i 1) n (+ acc (len (str i))))))\n"
+    "(def lib-alloc-sum ((n i64)) -> i64 (alloc-loop 0 n 0))\n"
+    "(export-c \"lib_alloc_sum\" lib-alloc-sum ((n i64)) -> i64)\n"
+    "(def- gc-loop ((i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (>= i n) acc (let ((v (u8-vec-make 8192 (fxand i 255)))) (gc-loop (+ i 1) n (+ acc (u8-vec-ref v 0))))))\n"
+    "(def lib-gc-churn ((n i64)) -> i64 (gc-loop 0 n 0))\n"
+    "(export-c \"lib_gc_churn\" lib-gc-churn ((n i64)) -> i64)\n"
+    "(def- mk-graph ((n i64) acc)\n"
+    "  (if (<= n 0) acc (mk-graph (- n 1) (cons (cons n (str n)) acc))))\n"
+    "(def lib-fut () -> i64\n"
+    "  (let* ((xs (mk-graph 40 nil)) (f (future (len xs)))) (force f)))\n"
+    "(export-c \"lib_fut\" lib-fut () -> i64)\n"
+    "(def- par-work (x) (mk-graph 40 (list x)))\n"
+    "(def- par-run32 () -> i64\n"
+    "  (len (pmap-vec par-work (vec 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32))))\n"
+    "(def lib-rec-par ((d i64)) -> i64\n"
+    "  (if (<= d 0) (par-run32) (+ 1 (lib-rec-par (- d 1)))))\n"
+    "(export-c \"lib_rec_par\" lib-rec-par ((d i64)) -> i64)\n"))
+
+;; Emit C host part 1: headers, overflow checker, worker pthread entry, fork worker, and sigaltstack/makecontext helpers.
+(def- lca-host-c-p1 () -> str
+  (cat
+    "#define _GNU_SOURCE\n"
+    "#include <stdio.h>\n#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include <signal.h>\n#include <ucontext.h>\n#include <unistd.h>\n#include <pthread.h>\n"
+    "#include <sys/mman.h>\n#include <sys/resource.h>\n#include <sys/wait.h>\n#include \"lca.h\"\n"
+    "#define CHECK(c, m) do { if (!(c)) { fprintf(stderr, \"FAIL %s:%d\\n\", m, __LINE__); return 1; } } while (0)\n"
+    "static int check_ovf(void) {\n"
+    "  int64_t r = lib_rec(3000000); const char *e = alien_last_error();\n"
+    "  return (r == 0 && e && strstr(e, \"Stack overflow\") != NULL);\n}\n"
+    "typedef struct { int shallow; int ok; unsigned char *canary; size_t clen; } WA;\n"
+    "static void *w_fn(void *p) {\n"
+    "  WA *w = (WA *)p; int64_t s = lib_alloc_sum(5); int64_t r1 = lib_rec(w->shallow);\n"
+    "  int ov = check_ovf(); int64_t r2 = lib_rec(w->shallow); const char *e2 = alien_last_error();\n"
+    "  int cok = 1; if (w->canary) { for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { cok = 0; break; } }\n"
+    "  int drc = alien_lib_thread_detach();\n"
+    "  w->ok = (s == 5 && r1 == w->shallow && ov && r2 == w->shallow && e2 == NULL && cok && drc == 0);\n"
+    "  return NULL;\n}\n"
+    "static void *w_small16k(void *p) {\n"
+    "  WA *w = (WA *)p;\n"
+    "  int64_t want_g = 0; for (int i = 0; i < 640; i++) want_g += (i & 255);\n"
+    "  int ok = 1;\n"
+    "  for (int cyc = 0; cyc < 2 && ok; cyc++) {\n"
+    "    int64_t s = lib_alloc_sum(5); int64_t g = lib_gc_churn(640); int64_t r1 = lib_rec(15);\n"
+    "    int ov = check_ovf(); int64_t r2 = lib_rec(15); const char *e2 = alien_last_error();\n"
+    "    int drc = alien_lib_thread_detach();\n"
+    "    if (!(s == 5 && g == want_g && r1 == 15 && ov && r2 == 15 && e2 == NULL && drc == 0)) ok = 0;\n"
+    "  }\n"
+    "  if (w->canary) { for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { ok = 0; break; } }\n"
+    "  w->ok = ok; return NULL;\n}\n"
+    "static void *w_par_tight(void *p) {\n"
+    "  WA *w = (WA *)p; int ok = 1;\n"
+    "  if (lib_fut() != 40 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (lib_rec_par(0) != 32 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (lib_rec_par(w->shallow) != w->shallow + 32 || alien_last_error() != NULL) ok = 0;\n"
+    "  int64_t ov = lib_rec_par(w->shallow > 15 ? 500 : 150); const char *oe = alien_last_error();\n"
+    "  if (!(ov == 0 && oe && strstr(oe, \"Stack overflow\") != NULL)) ok = 0;\n"
+    "  if (lib_fut() != 40 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
+    "  if (w->canary) { for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { ok = 0; break; } }\n"
+    "  w->ok = ok; return NULL;\n}\n"
+    "static void *w_par_sweep(void *p) {\n"
+    "  WA *w = (WA *)p; int ok = 1, ok_cnt = 0, ovf_cnt = 0, streak = 0;\n"
+    "  for (int d = 0; d <= 1024 && ok && streak < 16; d++) {\n"
+    "    int64_t r = lib_rec_par(d); const char *e = alien_last_error();\n"
+    "    if (e == NULL && r == d + 32) { ok_cnt++; streak = 0; }\n"
+    "    else if (r == 0 && e && strstr(e, \"Stack overflow\") != NULL) { ovf_cnt++; streak++; }\n"
+    "    else { ok = 0; }\n"
+    "  }\n"
+    "  if (ok_cnt == 0 || ovf_cnt == 0) ok = 0;\n"
+    "  if (lib_fut() != 40 || alien_last_error() != NULL) ok = 0;\n"
+    "  if (alien_lib_thread_detach() != 0) ok = 0;\n"
+    "  if (w->canary) { for (size_t i = 0; i < w->clen; i++) if (w->canary[i] != 0xA5) { ok = 0; break; } }\n"
+    "  w->ok = ok; return NULL;\n}\n"
+    "static void *w_fork(void *p) {\n"
+    "  pid_t pid = fork();\n"
+    "  if (pid == 0) {\n"
+    "    if (alien_lib_init() != 0) _exit(10); if (lib_rec(50) != 50) _exit(11);\n"
+    "    if (!check_ovf()) _exit(12); if (alien_lib_thread_detach() != 0) _exit(13);\n"
+    "    if (alien_lib_shutdown() != 0) _exit(14); _exit(0);\n  }\n"
+    "  int st = 0; waitpid(pid, &st, 0); *(int *)p = (WIFEXITED(st) && WEXITSTATUS(st) == 0); return NULL;\n}\n"
+    "static volatile int g_alt_rejected = 0;\n"
+    "static void on_usr1(int s) {\n"
+    "  (void)s; int64_t r = lib_rec(3000000); const char *e = alien_last_error();\n"
+    "  g_alt_rejected = (r == 0 && e != NULL) ? 1 : 0;\n}\n"
+    "static ucontext_t g_mc, g_cc; static int64_t g_co_r = -1; static const char *g_co_e = NULL;\n"
+    "static void co_entry(void) { g_co_r = lib_rec(5000000); g_co_e = alien_last_error(); }\n"))
+
+;; Emit C host part 2: specialized edge-case modes (rlimit, main-only, worker-fork, worker-only, worker-16k-init, sigalt, coroutine).
+(def- lca-host-c-p2 () -> str
+  (cat
+    "static int run_edge_mode(const char *m) {\n"
+    "  if (strcmp(m, \"rlimit-256k\") == 0) {\n"
+    "    struct rlimit rl = { 262144, 1048576 }; CHECK(setrlimit(RLIMIT_STACK, &rl) == 0, \"setrlimit-down\");\n"
+    "    CHECK(alien_lib_init() == 0, \"init\"); CHECK(lib_rec(100) == 100, \"rec\"); CHECK(check_ovf(), \"ovf256\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det1\");\n"
+    "    struct rlimit rl2 = { 1048576, 1048576 }; CHECK(setrlimit(RLIMIT_STACK, &rl2) == 0, \"setrlimit-up\");\n"
+    "    CHECK(lib_rec(400) == 400, \"rec400\"); CHECK(check_ovf(), \"ovf1m\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det2\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"main-only\") == 0) {\n"
+    "    CHECK(alien_lib_init() == 0, \"init\"); CHECK(lib_rec(50) == 50, \"rec\"); CHECK(check_ovf(), \"ovf\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"unlimited\") == 0) {\n"
+    "    CHECK(alien_lib_init() == 0, \"init\"); CHECK(lib_rec(200) == 200, \"rec\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"worker-only\") == 0) {\n"
+    "    WA w = {100, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 131072);\n"
+    "    CHECK(pthread_create(&t, &a, w_fn, &w) == 0, \"pth\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "    CHECK(w.ok, \"wonly\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"worker-16k-init\") == 0) {\n"
+    "    WA ws[8]; pthread_t ts[8]; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "    CHECK(pthread_attr_setstacksize(&a, 16384) == 0, \"set16k\");\n"
+    "    for (int i = 0; i < 8; i++) { ws[i] = (WA){15, 0, NULL, 0}; CHECK(pthread_create(&ts[i], &a, w_small16k, &ws[i]) == 0, \"pth16k\"); }\n"
+    "    for (int i = 0; i < 8; i++) { pthread_join(ts[i], NULL); CHECK(ws[i].ok, \"w16k_conc\"); }\n"
+    "    pthread_attr_destroy(&a); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"worker-16k-par\") == 0) {\n"
+    "    CHECK(alien_lib_init() == 0, \"init\");\n"
+    "    size_t szs[2] = { 16384, 24576 }; int ds[2] = { 10, 30 };\n"
+    "    for (int i = 0; i < 2; i++) {\n"
+    "      WA w = {ds[i], 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "      CHECK(pthread_attr_setstacksize(&a, szs[i]) == 0, \"setpar\");\n"
+    "      CHECK(pthread_create(&t, &a, w_par_tight, &w) == 0, \"pthpar\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "      CHECK(w.ok, \"wpar_guard\");\n"
+    "      unsigned char *b = NULL; CHECK(posix_memalign((void **)&b, 4096, 65536 + szs[i] + 4096) == 0, \"mempar\");\n"
+    "      memset(b, 0xA5, 65536); WA wc = {ds[i], 0, b, 65536}; pthread_attr_init(&a);\n"
+    "      CHECK(pthread_attr_setstack(&a, b + 65536, szs[i]) == 0, \"setcpar\");\n"
+    "      CHECK(pthread_create(&t, &a, w_par_tight, &wc) == 0, \"pthcpar\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "      free(b); CHECK(wc.ok, \"wpar_canary\");\n    }\n"
+    "    { WA ws = {0, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "      CHECK(pthread_attr_setstacksize(&a, 32768) == 0, \"setsw\");\n"
+    "      CHECK(pthread_create(&t, &a, w_par_sweep, &ws) == 0, \"pthsw\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "      CHECK(ws.ok, \"wpar_sweep_guard\"); }\n"
+    "    { unsigned char *b = NULL; CHECK(posix_memalign((void **)&b, 4096, 65536 + 32768 + 4096) == 0, \"memsw\");\n"
+    "      memset(b, 0xA5, 65536); WA wsc = {0, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a);\n"
+    "      CHECK(pthread_attr_setstack(&a, b + 65536, 32768) == 0, \"setcsw\");\n"
+    "      CHECK(pthread_create(&t, &a, w_par_sweep, &wsc) == 0, \"pthcsw\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "      free(b); CHECK(wsc.ok, \"wpar_sweep_canary\"); }\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"worker-fork\") == 0) {\n"
+    "    int ok = 0; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 131072);\n"
+    "    CHECK(pthread_create(&t, &a, w_fork, &ok) == 0, \"pth\"); pthread_join(t, NULL); pthread_attr_destroy(&a);\n"
+    "    CHECK(ok, \"fork\"); return 0;\n  }\n"
+    "  if (strcmp(m, \"sigalt\") == 0) {\n"
+    "    CHECK(alien_lib_init() == 0, \"init\");\n"
+    "    void *sm = mmap(NULL, 262144, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+    "    stack_t ss = { .ss_sp = sm, .ss_size = 262144, .ss_flags = 0 }; CHECK(sigaltstack(&ss, NULL) == 0, \"ss\");\n"
+    "    struct sigaction sa; memset(&sa, 0, sizeof(sa)); sa.sa_handler = on_usr1; sa.sa_flags = SA_ONSTACK;\n"
+    "    CHECK(sigaction(SIGUSR1, &sa, NULL) == 0, \"sa\"); raise(SIGUSR1);\n"
+    "    CHECK(g_alt_rejected == 1, \"alt_fail_closed\");\n"
+    "    CHECK(lib_rec(100) == 100, \"post_alt_main_ok\"); CHECK(check_ovf(), \"post_alt_main_ovf\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); munmap(sm, 262144); return 0;\n  }\n"
+    "  if (strcmp(m, \"coroutine\") == 0) {\n"
+    "    CHECK(alien_lib_init() == 0, \"init\");\n"
+    "    size_t tot = 1 << 20, stk = 131072;\n"
+    "    unsigned char *buf = mmap(NULL, tot, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+    "    memset(buf, 0xA5, tot - stk);\n"
+    "    getcontext(&g_cc); g_cc.uc_stack.ss_sp = buf + tot - stk; g_cc.uc_stack.ss_size = stk; g_cc.uc_link = &g_mc;\n"
+    "    makecontext(&g_cc, co_entry, 0); swapcontext(&g_mc, &g_cc);\n"
+    "    size_t bad = 0; for (size_t i = 0; i < tot - stk; i++) if (buf[i] != 0xA5) bad++;\n"
+    "    CHECK(g_co_r == 0 && g_co_e != NULL && bad == 0, \"co_fail_closed_zero_clobber\");\n"
+    "    CHECK(lib_rec(100) == 100, \"post_co_main_ok\"); CHECK(check_ovf(), \"post_co_main_ovf\");\n"
+    "    CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); munmap(buf, tot); return 0;\n  }\n"
+    "  return -1;\n}\n"))
+
+;; Emit C host part 3: default "all" mode testing main, ext_bytes, and 9 pthread stack sizes (8M down to 16 KiB + canary).
+(def- lca-host-c-p3 () -> str
+  (cat
+    "int main(int argc, char **argv) {\n"
+    "  const char *m = argc > 1 ? argv[1] : \"all\";\n"
+    "  int er = run_edge_mode(m); if (er >= 0) return er;\n"
+    "  CHECK(alien_lib_init() == 0, \"init\"); CHECK(lib_alloc_sum(5) == 5, \"sum\"); CHECK(lib_rec(200) == 200, \"rec\");\n"
+    "  CHECK(check_ovf(), \"main_ovf\"); CHECK(lib_rec(200) == 200 && alien_last_error() == NULL, \"recov\");\n"
+    "  for (int i = 0; i < 6; i++) {\n"
+    "    uint64_t rid = 0; CHECK(alien_ext_bytes_va_reserve(4096, &rid) == 0, \"va_res\");\n"
+    "    void *p = mmap(NULL, 4096, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);\n"
+    "    int64_t tok = alien_ext_bytes_register(p, 4096, 7, 1, rid); CHECK(tok > 0, \"eb_reg\");\n"
+    "    CHECK(alien_ext_bytes_unpin(tok) == 0 && alien_ext_bytes_revoke(tok) == 0, \"eb_rev\");\n  }\n"
+    "  { WA w = {200, 0, NULL, 0}; pthread_t t; pthread_create(&t, NULL, w_fn, &w); pthread_join(t, NULL); CHECK(w.ok, \"w8m\"); }\n"
+    "  { WA w = {100, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 131072);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w128k\"); }\n"
+    "  { WA w = {50, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 65536);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w64k\"); }\n"
+    "  { WA w = {25, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 32768);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w32k\"); }\n"
+    "  { WA w = {20, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 24576);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w24k\"); }\n"
+    "  { WA w = {15, 0, NULL, 0}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstacksize(&a, 16384);\n"
+    "    pthread_create(&t, &a, w_small16k, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); CHECK(w.ok, \"w16k\"); }\n"
+    "  { unsigned char *b = NULL; posix_memalign((void **)&b, 4096, 65536 + 131072 + 4096); memset(b, 0xA5, 65536);\n"
+    "    WA w = {100, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 131072);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc128k\"); }\n"
+    "  { unsigned char *b = NULL; posix_memalign((void **)&b, 4096, 65536 + 65536 + 4096); memset(b, 0xA5, 65536);\n"
+    "    WA w = {50, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 65536);\n"
+    "    pthread_create(&t, &a, w_fn, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc64k\"); }\n"
+    "  { unsigned char *b = NULL; posix_memalign((void **)&b, 4096, 65536 + 16384 + 4096); memset(b, 0xA5, 65536);\n"
+    "    WA w = {15, 0, b, 65536}; pthread_t t; pthread_attr_t a; pthread_attr_init(&a); pthread_attr_setstack(&a, b + 65536, 16384);\n"
+    "    pthread_create(&t, &a, w_small16k, &w); pthread_join(t, NULL); pthread_attr_destroy(&a); free(b); CHECK(w.ok, \"wc16k\"); }\n"
+    "  CHECK(alien_lib_thread_detach() == 0, \"det\"); CHECK(alien_lib_shutdown() == 0, \"sd\"); return 0;\n}\n"))
+
+;; Emit C host interposing pthread_attr_getstack to verify degenerate/tiny/inverted stack bounds fail closed while 16 KiB passes.
+(def- lca-degen-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <string.h>\n#include <dlfcn.h>\n#include <pthread.h>\n#include \"lca.h\"\n"
+    "static volatile int g_ovr = 0; static void *g_base = NULL; static size_t g_sz = 0;\n"
+    "int pthread_attr_getstack(const pthread_attr_t *a, void **addr, size_t *sz) {\n"
+    "  static int (*real_fn)(const pthread_attr_t *, void **, size_t *) = NULL;\n"
+    "  if (!real_fn) real_fn = dlsym(RTLD_NEXT, \"pthread_attr_getstack\");\n"
+    "  int rc = real_fn(a, addr, sz); if (rc == 0 && g_ovr) { *addr = g_base; *sz = g_sz; } return rc;\n}\n"
+    "typedef struct { int mode; int ok; } DC;\n"
+    "static void *d_fn(void *p) {\n"
+    "  DC *d = (DC *)p; volatile int m = 0; uintptr_t sp = (uintptr_t)&m, pg = sp & ~(uintptr_t)4095;\n"
+    "  g_ovr = 1;\n"
+    "  switch (d->mode) {\n"
+    "    case 0: g_base = (void *)(pg - 4096); g_sz = 0; break;\n"
+    "    case 1: g_base = (void *)(pg - 2048); g_sz = 4096; break;\n"
+    "    case 2: g_base = (void *)(pg - 4096); g_sz = 8192; break;\n"
+    "    case 3: g_base = (void *)(pg - 8192); g_sz = 12288; break;\n"
+    "    case 4: g_base = (void *)(pg - 8192); g_sz = 16383; break;\n"
+    "    case 5: g_base = NULL; g_sz = 65536; break;\n"
+    "    case 6: g_base = (void *)(uintptr_t)-4096ULL; g_sz = 65536; break;\n"
+    "    case 7: g_base = (void *)(sp + 4096); g_sz = 65536; break;\n"
+    "    case 8: g_base = (void *)(pg - 131072); g_sz = 65536; break;\n"
+    "    case 9: g_base = (void *)(pg - 12288); g_sz = 16384; break;\n  }\n"
+    "  int64_t r = lib_rec(10); const char *e = alien_last_error(); g_ovr = 0;\n"
+    "  d->ok = (d->mode == 9) ? (r == 10 && e == NULL) : (r == 0 && e && strstr(e, \"thread TC attach failed\") != NULL);\n"
+    "  alien_lib_thread_detach(); return NULL;\n}\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 1;\n"
+    "  for (int m = 0; m < 10; m++) {\n"
+    "    DC d = {m, 0}; pthread_t t; pthread_create(&t, NULL, d_fn, &d); pthread_join(t, NULL);\n"
+    "    if (!d.ok) { fprintf(stderr, \"FAIL degen mode=%d\\n\", m); return 10 + m; }\n  }\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 2;\n  return 0;\n}\n"))
+
+;; Emit C dlopen host performing 3 init -> call -> ext-bytes -> detach -> shutdown -> dlclose cycles.
+(def- lca-dlhost-c () -> str
+  (cat
+    "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdint.h>\n#include <dlfcn.h>\n#include <sys/mman.h>\n"
+    "int main(int argc, char **argv) {\n"
+    "  for (int c = 0; c < 3; c++) {\n"
+    "    void *h = dlopen(argv[1], RTLD_NOW); if (!h) return 10 + c;\n"
+    "    int (*init_fn)(void) = dlsym(h, \"alien_lib_init\");\n"
+    "    int64_t (*sum_fn)(int64_t) = dlsym(h, \"lib_alloc_sum\");\n"
+    "    int64_t (*rec_fn)(int64_t) = dlsym(h, \"lib_rec\");\n"
+    "    const char *(*err_fn)(void) = dlsym(h, \"alien_last_error\");\n"
+    "    int (*res_fn)(uint64_t, uint64_t *) = dlsym(h, \"alien_ext_bytes_va_reserve\");\n"
+    "    int (*rel_fn)(uint64_t) = dlsym(h, \"alien_ext_bytes_va_release\");\n"
+    "    int (*det_fn)(void) = dlsym(h, \"alien_lib_thread_detach\");\n"
+    "    int (*sd_fn)(void) = dlsym(h, \"alien_lib_shutdown\");\n"
+    "    if (init_fn() != 0 || sum_fn(5) != 5) return 20 + c;\n"
+    "    uint64_t rid = 0; if (res_fn(4096, &rid) != 0 || rel_fn(rid) != 0) return 30 + c;\n"
+    "    if (rec_fn(3000000) != 0 || !err_fn()) return 40 + c;\n"
+    "    if (det_fn() != 0 || sd_fn() != 0 || dlclose(h) != 0) return 50 + c;\n  }\n"
+    "  return 0;\n}\n"))
+
+;; Emit freestanding AArch64 host whose pthread_getattr_np fails closed, proving fast AT_EXECFN + prlimit64 handles stack limits.
+(def- lca-a64-host-c () -> str
+  (cat
+    "typedef long i64; typedef unsigned long u64;\n"
+    "static void *tls;\n"
+    "__asm__(\".text\\n.global _start\\n_start:\\n bl main\\n mov x8,#94\\n svc #0\\n\");\n"
+    "u64 pthread_self(void) { return 1; }\n"
+    "int pthread_getattr_np(u64 t, void *a) { return -1; }\n"
+    "int pthread_attr_getstack(void *a, void **b, u64 *n) { return -1; }\n"
+    "int pthread_attr_destroy(void *a) { return 0; }\n"
+    "int pthread_key_create(unsigned *k, void(*d)(void*)) { *k = 0; return 0; }\n"
+    "int pthread_key_delete(unsigned k) { tls = 0; return 0; }\n"
+    "void *pthread_getspecific(unsigned k) { return tls; }\n"
+    "int pthread_setspecific(unsigned k, const void *p) { tls = (void *)p; return 0; }\n"
+    "int pthread_join(u64 t, void **r) { if (r) *r = 0; return 0; }\n"
+    "int alien_lib_init(void), alien_lib_shutdown(void), alien_lib_thread_detach(void);\n"
+    "const char *alien_last_error(void);\n"
+    "int alien_ext_bytes_va_reserve(u64 byte_len, u64 *out_res_id), alien_ext_bytes_va_release(u64 res_id);\n"
+    "i64 lib_alloc_sum(i64), lib_rec(i64);\n"
+    "int main(void) {\n"
+    "  if (alien_lib_init() != 0) return 10; if (lib_alloc_sum(5) != 5) return 11; if (lib_rec(100) != 100) return 12;\n"
+    "  for (int i = 0; i < 5; i++) { u64 rid = 0; if (alien_ext_bytes_va_reserve(4096, &rid) != 0 || alien_ext_bytes_va_release(rid) != 0) return 13; }\n"
+    "  i64 ov = lib_rec(3000000); const char *e = alien_last_error();\n"
+    "  if (ov != 0 || !e || e[0] != 'S') return 14; if (lib_rec(50) != 50) return 15;\n"
+    "  if (alien_lib_thread_detach() != 0 || alien_lib_shutdown() != 0) return 16; return 0;\n}\n"))
+
+;; Run all host binary modes (all, rlimit down/up, ulimit 256/128/unlimited, worker-only, worker-16k-init, worker-fork, sigalt, coroutine) and strace checks.
+(def- lca-run-x64-suite ((st (list i64)) (label str) (bin str) (strace (? str)) (max-auxv i64)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((r-all (lca-run (list bin "all")))
+         (r-rl (lca-run (list bin "rlimit-256k")))
+         (r-u256 (lca-run (list "sh" "-c" (cat "ulimit -s 256 && \"" bin "\" main-only"))))
+         (r-u128 (lca-run (list "sh" "-c" (cat "ulimit -s 128 && \"" bin "\" main-only"))))
+         (r-uinf (lca-run (list "sh" "-c" (cat "ulimit -s unlimited && \"" bin "\" unlimited"))))
+         (r-wo (lca-run (list bin "worker-only")))
+         (r-w16 (lca-run (list bin "worker-16k-init")))
+         (r-wpar (lca-run (list bin "worker-16k-par")))
+         (r-fk (lca-run (list bin "worker-fork")))
+         (r-sa (lca-run (list bin "sigalt")))
+         (r-co (lca-run (list bin "coroutine")))
+         (s1 (tally3-check st (cat label ": main + ext_bytes + 8M/128K/64K/32K/24K/16K/custom-canary pthreads")
+               (fx= (at r-all 0) 0)))
+         (s2 (tally3-check s1 (cat label ": setrlimit, ulimit 256/128/unlimited, worker-only, 8x-16K-init, 16K/24K/32K-sweep-par-fut, fork, sigalt + coroutine fail-closed")
+               (and (fx= (at r-rl 0) 0) (fx= (at r-u256 0) 0) (fx= (at r-u128 0) 0) (fx= (at r-uinf 0) 0)
+                    (fx= (at r-wo 0) 0) (fx= (at r-w16 0) 0) (fx= (at r-wpar 0) 0)
+                    (fx= (at r-fk 0) 0) (fx= (at r-sa 0) 0) (fx= (at r-co 0) 0)))))
+    (if (null strace)
+      (tally3-skip s2 (cat label ": strace /proc/self/* open count") "strace")
+      (let* ((rs (lca-run (list strace "-f" "-e" "trace=openat,gettid,getpid" bin "all")))
+             (tr (at rs 2))
+             (n-maps (lca-count-lines tr "/proc/self/maps"))
+             (n-auxv (lca-count-lines tr "/proc/self/auxv"))
+             (n-wtid (lca-count-lines tr "] gettid(")))
+        (tally3-check s2 (cat label ": strace 0 /proc/self/maps, <=" (str max-auxv) " /proc/self/auxv, 0 worker gettid (got maps="
+                         (str n-maps) " auxv=" (str n-auxv) " wtid=" (str n-wtid) ")")
+          (and (fx= (at rs 0) 0) (fx= n-maps 0) (fx<= n-auxv max-auxv) (fx= n-wtid 0)))))))
+
+;; Run freestanding AArch64 --lib live test + qemu-aarch64 -strace syscall audit when clang + qemu-aarch64 are present.
+(def- lca-run-a64-live ((st (list i64)) (dir str) (a64-obj str)) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((clang (lca-find-home-tool "clang"))
+         (qemu (or (sh/find-qemu-aarch64) (lca-find-home-tool "qemu-aarch64"))))
+    (cond
+      ((null clang) (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "clang"))
+      ((null qemu) (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "qemu-aarch64"))
+      (t (let* ((hc (cat dir "/a64_host.c"))
+                (ho (cat dir "/a64_host.o"))
+                (exe (cat dir "/a64_live"))
+                (_w (write-file hc (lca-a64-host-c)))
+                (rc1 (lca-run (list clang "--target=aarch64-linux-gnu" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-O2" "-c" hc "-o" ho)))
+                (rc2 (if (fx= (at rc1 0) 0)
+                       (lca-run (list clang "--target=aarch64-linux-gnu" "-fuse-ld=lld" "-nostdlib" "-static" "-Wl,--no-dynamic-linker" "-o" exe ho a64-obj))
+                       (vec 1 "" "compile failed"))))
+           (if (not (fx= (at rc2 0) 0))
+             (tally3-skip st "aarch64-linux live qemu-aarch64 cold-attach + strace" "lld aarch64 cross-link")
+             (let* ((rq (lca-run (list qemu "-strace" exe)))
+                    (tr (at rq 2))
+                    (n-maps (lca-count-lines tr "/proc/self/maps"))
+                    (n-auxv (lca-count-lines tr "/proc/self/auxv")))
+               (tally3-check st (cat "aarch64-linux live qemu-aarch64: fast AT_EXECFN overflow + 5x ext_bytes, 0 maps, 1 auxv (got maps="
+                                (str n-maps) " auxv=" (str n-auxv) ")")
+                 (and (fx= (at rq 0) 0) (fx= n-maps 0) (fx<= n-auxv 1))))))))))
+
+;; Build all cross-target .o files and audit imports and disassembly invariants across Linux, Android, Apple, and Win64.
+(def- lca-cross-target-audits ((st (list i64)) (alien str) (src str) (dir str) (nm (? str)) (od (? str))) -> (list i64) (!io !fs !fs-ro !exec)
+  (let* ((a64-lin (cat dir "/a64_lin.o"))
+         (a64-and (cat dir "/a64_and.o"))
+         (x64-and (cat dir "/x64_and.o"))
+         (darw (cat dir "/darw.o"))
+         (ios (cat dir "/ios.o"))
+         (win (cat dir "/win.o"))
+         (b1 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-linux" "--out-obj" a64-lin "-O2")) 0) 0))
+         (b2 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-linux-android" "--out-obj" a64-and "-O2")) 0) 0))
+         (b3 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "x86-64-linux-android" "--out-obj" x64-and "-O2")) 0) 0))
+         (b4 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-apple-darwin" "--out-obj" darw "-O2")) 0) 0))
+         (b5 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "aarch64-apple-ios" "--out-obj" ios "-O2")) 0) 0))
+         (b6 (fx= (at (lca-run (list alien "--file" src "--lib" "--target" "x86-64-pc-windows-msvc" "--out-obj" win "-O2")) 0) 0))
+         (s1 (tally3-check st "cross-target --lib .o builds (aarch64-linux, Android x64/arm64, Darwin, iOS, Win64)"
+               (and b1 b2 b3 b4 b5 b6)))
+         (s2 (if (null nm)
+               (tally3-skip s1 "cross-target import audit (zero getauxval on aarch64-linux & Android)" "llvm-nm")
+               (let ((u1 (at (lca-run (list nm "-u" a64-lin)) 1))
+                     (u2 (at (lca-run (list nm "-u" a64-and)) 1))
+                     (u3 (at (lca-run (list nm "-u" x64-and)) 1)))
+                 (tally3-check s1 "zero getauxval imports on aarch64-linux, aarch64-linux-android, x86-64-linux-android"
+                   (and (not (s/contains u1 "getauxval")) (not (s/contains u1 "getpagesize"))
+                        (not (s/contains u2 "getauxval")) (not (s/contains u3 "getauxval")))))))
+         (s3 (if (null od)
+               (tally3-skip s2 "Apple Mach-O zero-svc, Apple & Win64 stack-limit fail-closed audit" "llvm-objdump")
+               (let* ((ap-awk "'/_pthread_get_stacksize_np/{p=1} p{print} p&&/\tret$/{r=1} p&&r&&/^$/{exit}'")
+                      (dd (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d --no-show-raw-insn \"" darw "\" | grep -c '\tsvc' || true"))) 1))
+                      (di (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d --no-show-raw-insn \"" ios "\" | grep -c '\tsvc' || true"))) 1))
+                      (df (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d -r --no-show-raw-insn \"" darw "\" | awk " ap-awk))) 1))
+                      (ifn (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d -r --no-show-raw-insn \"" ios "\" | awk " ap-awk))) 1))
+                      (wf (at (lca-run (list "sh" "-c" (cat "\"" od "\" -d --no-show-raw-insn \"" win "\" | awk '/<rt_pal_stack_limit_raw>:/,/^$/'"))) 1))
+                      (ap-ok (and (s/contains df "_pthread_get_stacksize_np")
+                                  (s/contains ifn "_pthread_get_stacksize_np")
+                                  (s/contains df "mov\tx0, #-0x1")
+                                  (s/contains ifn "mov\tx0, #-0x1")
+                                  (not (s/contains df "0x80000"))
+                                  (not (s/contains ifn "0x80000"))
+                                  (not (s/contains df "#0x80,"))
+                                  (not (s/contains ifn "#0x80,"))))
+                      (win-ok (and (or (s/contains wf "$-0x1, %rax") (s/contains wf "$-1, %rax"))
+                                   (not (s/contains wf "$0x80000"))
+                                   (not (s/contains wf "$0x1000,"))))
+                      (s2b (tally3-check s2 "Apple Mach-O (darwin + ios) zero-svc & rt_pal_stack_limit_raw fail-closed (-1, no fp-512K)"
+                             (and (equal (s/trim dd) "0") (equal (s/trim di) "0") ap-ok))))
+                 (tally3-check s2b "Win64 rt_pal_stack_limit_raw fail-closed (-1 return, no fp-512K or +4096 slop)"
+                   win-ok)))))
+    (lca-run-a64-live s3 dir a64-lin)))
+
+;; Entrypoint: build --lib objects, execute x86-64/Android/dlopen/AArch64 live and strace checks, and clean up scratch dir.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((dir (sh/mktemp-dir "lca-syscall"))
+         (alien "build/alien")
+         (src (cat dir "/lca.aln"))
+         (hdr (cat dir "/lca.h"))
+         (x64-obj (cat dir "/x64_lin.o"))
+         (x64-r15 (cat dir "/x64_r15.o"))
+         (x64-and (cat dir "/x64_and.o"))
+         (host-c (cat dir "/host.c"))
+         (dl-c (cat dir "/dlhost.c"))
+         (dg-c (cat dir "/degen.c"))
+         (_w1 (write-file src (lca-lib-src)))
+         (_w2 (write-file host-c (cat (lca-host-c-p1) (cat (lca-host-c-p2) (lca-host-c-p3)))))
+         (_w3 (write-file dl-c (lca-dlhost-c)))
+         (_w4 (write-file dg-c (lca-degen-c)))
+         (gcc (sh/which "gcc"))
+         (strace (sh/which "strace"))
+         (nm (lca-find-tool "llvm-nm" '("/opt/llvm/bin" "/usr/bin")))
+         (od (lca-find-tool "llvm-objdump" '("/opt/llvm/bin" "/usr/bin")))
+         (r-x64 (lca-run (list alien "--file" src "--lib" "--out-obj" x64-obj "--emit-header" hdr "-O2")))
+         (r-r15 (lca-run (list alien "--file" src "--lib" "--lib-tc=r15" "--out-obj" x64-r15 "-O2")))
+         (st0 (tally3-check (list 0 0 0) "x86-64-linux --lib .o (gs + r15) + header builds"
+                (and (fx= (at r-x64 0) 0) (fx= (at r-r15 0) 0))))
+         (st1 (lca-cross-target-audits st0 alien src dir nm od))
+         (st2 (if (null gcc)
+                (tally3-skip st1 "live x86-64-linux, x86-64-linux-android, and dlopen C host checks" "gcc")
+                (let* ((bin-lin (cat dir "/host_lin"))
+                       (bin-r15 (cat dir "/host_r15"))
+                       (bin-and (cat dir "/host_and"))
+                       (so-lin (cat dir "/liblca.so"))
+                       (bin-dl (cat dir "/dlhost"))
+                       (bin-dg (cat dir "/degen"))
+                       (rl1 (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-obj "-lpthread" "-o" bin-lin)))
+                       (rl1b (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-r15 "-lpthread" "-o" bin-r15)))
+                       (rl2 (lca-run (list gcc "-O3" (cat "-I" dir) host-c x64-and "-lpthread" "-o" bin-and)))
+                       (rl3 (lca-run (list gcc "-shared" "-o" so-lin x64-obj "-lpthread")))
+                       (rl4 (lca-run (list gcc "-O3" dl-c "-ldl" "-lpthread" "-o" bin-dl)))
+                       (rl5 (lca-run (list gcc "-O3" (cat "-I" dir) dg-c x64-obj "-ldl" "-lpthread" "-o" bin-dg)))
+                       (sa (tally3-check st1 "gcc links x86-64-linux (gs + r15), android, dlopen, and degenerate-bounds hosts"
+                             (and (fx= (at rl1 0) 0) (fx= (at rl1b 0) 0) (fx= (at rl2 0) 0)
+                                  (fx= (at rl3 0) 0) (fx= (at rl4 0) 0) (fx= (at rl5 0) 0))))
+                       (sb (lca-run-x64-suite sa "x86-64-linux" bin-lin strace 0))
+                       (sc (lca-run-x64-suite sb "x86-64-linux-android(portable-auxv)" bin-and strace 1))
+                       (rr15 (lca-run (list bin-r15 "all")))
+                       (rr15w (lca-run (list bin-r15 "worker-16k-init")))
+                       (rr15p (lca-run (list bin-r15 "worker-16k-par")))
+                       (sd (tally3-check sc "x86-64-linux --lib-tc=r15: 16K..8M pthreads + 8x-16K-init + 16K/24K/32K-sweep-par + canary"
+                             (and (fx= (at rr15 0) 0) (fx= (at rr15w 0) 0) (fx= (at rr15p 0) 0))))
+                       (rdg (lca-run (list bin-dg)))
+                       (se (tally3-check sd "x86-64-linux degenerate stack bounds (<16K/0/wrap/OOB) fail closed & exact 16K attaches"
+                             (fx= (at rdg 0) 0)))
+                       (rdl (lca-run (list bin-dl so-lin))))
+                  (tally3-check se "x86-64-linux 3x dlopen -> init -> ext_bytes -> Stack overflow -> detach -> shutdown -> dlclose"
+                    (fx= (at rdl 0) 0))))))
+    (sh/rm-rf dir)
+    (print (cat "=== lib_cold_attach_syscall_test: PASS=" (str (nth 0 st2))
+                " FAIL=" (str (nth 1 st2)) " SKIP=" (str (nth 2 st2)) " ==="))
+    (if (fx= (nth 1 st2) 0) 0 1)))

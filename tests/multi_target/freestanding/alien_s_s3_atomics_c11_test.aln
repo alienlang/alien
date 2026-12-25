@@ -1,0 +1,664 @@
+;;; tests/multi_target/freestanding/alien_s_s3_atomics_c11_test.aln
+;;; End-to-end verification of Typed Alien-S sub-word (u8/u16) atomics, explicit C11 memory-order forms
+;;; (:relaxed/:acquire/:release/:acq-rel/:seq-cst), atomic-fence, static-u8/static-u16 atomics, Wasm32
+;;; linear-memory lowering (non-shared fallback + --allow-wasm-atomics 0xFE), --tsan-atomics instrumentation,
+;;; and independent --verify-ir across x86-64, AArch64 (LSE + LL/SC + Mach-O64), and Wasm32.
+
+(import str :as s)
+(import sh :as sh)
+
+;; Locate tool via env override, PATH, or fallback path.
+(def- a7-tool ((env-k str) (bin str) (fb str)) -> (? str) (!fs-ro !exec)
+  (let ((ev (sh/getenv-or env-k "")) (w (sh/which bin)))
+    (cond
+      ((and (fx> (len ev) 0) (sh/exec-p ev)) ev)
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((and (fx> (len fb) 0) (sh/exec-p fb)) fb)
+      (t nil))))
+
+;; Locate multi-flavor ld.lld across PATH and local toolchains.
+(def- a7-find-lld () -> (? str) (!fs-ro !exec)
+  (let ((d (a7-tool "LLD" "ld.lld" "/usr/bin/ld.lld")))
+    (if (not (null d)) d
+      (let* ((cmd "for f in \"$HOME\"/.local/opt/*/bin/ld.lld \"$HOME\"/.rustup/toolchains/*/lib/rustlib/*/bin/gcc-ld/ld.lld \"$HOME\"/.elan/toolchains/*/bin/ld.lld; do [ -x \"$f\" ] && { printf '%s' \"$f\"; break; }; done")
+             (r (sys-exec (list "/bin/sh" "-c" cmd) ""))
+             (p (if (fx= (at r 0) 0) (at r 1) "")))
+        (if (and (fx> (len p) 0) (sh/exec-p p)) p nil)))))
+
+;; Locate qemu-aarch64 via PATH, /usr/local/bin, or $HOME/bin.
+(def- a7-find-qemu () -> (? str) (!fs-ro !exec)
+  (let* ((w (sh/which "qemu-aarch64")) (home (sh/getenv-or "HOME" ""))
+         (hb (if (fx> (len home) 0) (sh/path-join home "bin/qemu-aarch64") "")))
+    (cond
+      ((and (stringp w) (sh/exec-p w)) w)
+      ((sh/exec-p "/usr/local/bin/qemu-aarch64") "/usr/local/bin/qemu-aarch64")
+      ((and (fx> (len hb) 0) (sh/exec-p hb)) hb)
+      (t nil))))
+
+;; Run command expecting exit code 0; return combined stdout+stderr.
+(def- a7-ok ((label str) (argv (list str))) -> str (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (if (fx= rc 0)
+      (progn (print (cat "[PASS] " label)) out)
+      (error (cat "[FAIL] " label " (rc=" (str rc) "):\n" out)))))
+
+;; Run command expecting non-zero exit whose output contains `needle`.
+(def- a7-fail ((label str) (needle str) (argv (list str))) -> bool (!io !exec)
+  (let* ((r (sys-exec argv "")) (rc (at r 0)) (out (cat (at r 1) (at r 2))))
+    (cond
+      ((fx= rc 0) (error (cat "[FAIL] " label ": expected failure, got rc=0\n" out)))
+      ((and (fx> (len needle) 0) (not (s/contains out needle)))
+       (error (cat "[FAIL] " label ": expected '" needle "' in:\n" out)))
+      (t (progn (print (cat "[PASS] " label)) t)))))
+
+;; Assert boolean condition `ok`.
+(def- a7-chk ((label str) (ok bool)) -> bool !io
+  (if ok (progn (print (cat "[PASS] " label)) t) (error (cat "[FAIL] " label))))
+
+;; Write `txt` to `wd/name` and return path.
+(def- a7-write ((wd str) (name str) (txt str)) -> str !fs
+  (let ((p (cat wd "/" name))) (progn (write-file p txt) p)))
+
+;; Extract disassembly block of function `fn-name` from objdump output `dis`.
+(def- a7-fn-dis ((dis str) (fn-name str)) -> str
+  (let* ((hdr (cat "<" fn-name ">:"))
+         (i (s/index-of dis hdr)))
+    (if (fx< i 0) ""
+      (let* ((rest (sub dis i (len dis)))
+             (j (s/index-of (sub rest 1 (len rest)) "\n\n")))
+        (if (fx< j 0) rest (sub rest 0 (fx+ j 1)))))))
+
+;; A default-order load must prove the same span as :acquire for the next read at i.
+;; On x86-64 the sub-word seq-cst defaults also use the same load instruction as acquire.
+(def- a7-read-span ((alien str) (wd str) (op str) (ty str)) -> bool (!io !fs !exec)
+  (let* ((code (cat "(def twice ((s (slice u8)) (i i64)) -> i64\n"
+                    "  (let ((a i64 (" op " s i))) (return (+ a (load-" ty " s i)))))\n"))
+         (src (a7-write wd "default.aln" code))
+         (acq (a7-write wd "acquire.aln" (s/replace-all code (cat op " s i)") (cat op " s i :acquire)"))))
+         (obj (cat wd "/default.o")) (ref (cat wd "/acquire.o")) (mir (cat wd "/default.mir"))
+         (args (list alien "--target" "x86-64-none" "-O2" "--verify-ir" "--file")))
+    (a7-ok (cat op " default order") (append args (list src "--out-obj" obj "--emit-mir" mir)))
+    (a7-ok (cat op " explicit :acquire") (append args (list acq "--out-obj" ref)))
+    ;; Only count the upper-bound branch, not the alignment, length or sign guards.
+    (let ((guard (if (equal ty "u8") "\"ge\" \"rt_prim_oob\"" "\"a\" \"rt_prim_oob\"")))
+      (a7-chk (cat op " checks the dynamic index only once") (fx= (length (s/split-str (read-file mir) guard)) 2)))
+    (a7-chk (cat op " same-index reads byte-identical to :acquire") (equal (read-file obj) (read-file ref)))))
+
+;; Core Typed Alien-S source exercising u8/u16/u32/u64 atomics, all 5 C11 orders, fences, pointers, and statics.
+(def- a7-src-core () -> str
+  (bytes-concat (list
+    "(static-u8 g_b 7 :atomic :export)\n"
+    "(static-u16 g_h 1024 :atomic :export)\n"
+    "(static-buf g_buf 64 :align 8)\n"
+    "(const-bytes ro_tab \"*c79\")\n"
+    "(def ld_u8_rlx ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u8 s o :relaxed)))\n"
+    "(def ld_u8_acq ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u8 s o :acquire)))\n"
+    "(def ld_u8_sc  ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u8 s o :seq-cst)))\n"
+    "(def ld_u8_def ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u8 s o)))\n"
+    "(def st_u8_rlx ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u8! s o v :relaxed) (return 0))\n"
+    "(def st_u8_rel ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u8! s o v :release) (return 0))\n"
+    "(def st_u8_sc  ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u8! s o v :seq-cst) (return 0))\n"
+    "(def cas_u8_rlx ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u8! s o e d :relaxed)))\n"
+    "(def cas_u8_sc  ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u8! s o e d)))\n"
+    "(def xadd_u8_acq ((s (slice u8 mut)) (o i64) (d i64)) -> i64 (return (atomic-xadd-u8! s o d :acquire)))\n"
+    "(def xadd_u8_wide ((s (slice u8 mut))) -> i64 (return (atomic-xadd-u8! s 0 511 :acq-rel)))\n"
+    "(def xchg_u8_rel ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u8! s o v :release)))\n"
+    "(def ld_ro_u8 () -> i64 (return (atomic-load-u8 ro_tab 0 :acquire)))\n"
+    "(def leaf_call_at ((s (slice u8 mut)) (o i64)) -> i64\n"
+    "  (let ((a i64 (call-leaf ld_u8_acq s o))\n"
+    "        (b i64 (call-leaf xadd_u8_acq s o 1)))\n"
+    "    (return (+ a b))))\n"
+    "(def ld_u16_rlx ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u16 s o :relaxed)))\n"
+    "(def ld_u16_acq ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u16 s o :acquire)))\n"
+    "(def st_u16_rlx ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u16! s o v :relaxed) (return 0))\n"
+    "(def st_u16_rel ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u16! s o v :release) (return 0))\n"
+    "(def st_u16_sc  ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u16! s o v :seq-cst) (return 0))\n"
+    "(def cas_u16_sc ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! s o e d :seq-cst)))\n"
+    "(def cas_u16_ar ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! s o e d :acq-rel)))\n"
+    "(def xadd_u16_ar ((s (slice u8 mut)) (o i64) (d i64)) -> i64 (return (atomic-xadd-u16! s o d :acq-rel)))\n"
+    "(def xchg_u16_rlx ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u16! s o v :relaxed)))\n"
+    "(def ld_u32_rlx ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u32 s o :relaxed)))\n"
+    "(def st_u32_sc  ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u32! s o v :seq-cst) (return 0))\n"
+    "(def xchg_u32_ar ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u32! s o v :acq-rel)))\n"
+    "(def ld_u64_rlx ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u64 s o :relaxed)))\n"
+    "(def st_u64_rel ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u64! s o v :release) (return 0))\n"
+    "(def xchg_u64_sc ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u64! s o v :seq-cst)))\n"
+    "(def p_u8_xadd ((p (ptr u8 mut)) (i i64) (d i64)) -> i64 (return (atomic-xadd-u8! p i d :acq-rel)))\n"
+    "(def p_u8_cas  ((p (ptr u8 mut)) (i i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u8! p i e d :release)))\n"
+    "(def p_u16_cas ((p (ptr u16 mut)) (i i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! p i e d :seq-cst)))\n"
+    "(def p_u16_xchg ((p (ptr u16 mut)) (i i64) (v i64)) -> i64 (return (atomic-xchg-u16! p i v :acquire)))\n"
+    "(def st_words ((dv i64)) -> i64\n"
+    "  (let ((a i64 (static-atomic-load g_b :acquire))\n"
+    "        (b i64 (static-atomic-xadd! g_b dv :acq-rel))\n"
+    "        (c i64 (static-atomic-xchg! g_h 2048 :release))\n"
+    "        (d i64 (atomic-xadd-u16! g_buf 4 9 :relaxed)))\n"
+    "    (return (+ (+ (* a 1000000) (* b 10000)) (+ c d)))))\n"
+    "(def st_b_load () -> i64 (return (static-atomic-load g_b :seq-cst)))\n"
+    "(def st_h_load () -> i64 (return (static-atomic-load g_h :acquire)))\n"
+    "(def st_b_set ((v i64)) -> i64 (static-atomic-store! g_b v :release) (return 0))\n"
+    "(def fn_acq () -> i64 (atomic-fence :acquire) (return 1))\n"
+    "(def fn_rel () -> i64 (atomic-fence :release) (return 2))\n"
+    "(def fn_ar  () -> i64 (atomic-fence :acq-rel) (return 3))\n"
+    "(def fn_sc  () -> i64 (atomic-fence :seq-cst) (return 4))\n"
+    "(def fn_def () -> i64 (atomic-fence) (return 5))\n"
+    "(def spin_inc_u16 ((lock (slice u8 mut)) (cnt (slice u8 mut)) (n i64)) -> i64\n"
+    "  (let ((i i64 0))\n"
+    "    (while (< i n)\n"
+    "      (while (!= (atomic-cas-u8! lock 0 0 1 :acquire) 0) (set! i i))\n"
+    "      (atomic-xadd-u16! cnt 0 1 :relaxed)\n"
+    "      (atomic-store-u8! lock 0 0 :release)\n"
+    "      (set! i (+ i 1)))\n"
+    "    (return n)))\n")))
+
+;; Stateless source for non-shared Wasm32 live Node tests.
+(def- a7-src-wasm () -> str
+  (bytes-concat (list
+    "(def ld_u8 ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u8 s o :acquire)))\n"
+    "(def st_u8 ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u8! s o v :release) (return 0))\n"
+    "(def cas_u8 ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u8! s o e d :seq-cst)))\n"
+    "(def xadd_u8 ((s (slice u8 mut)) (o i64) (d i64)) -> i64 (return (atomic-xadd-u8! s o d :acq-rel)))\n"
+    "(def xchg_u8 ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u8! s o v :relaxed)))\n"
+    "(def ld_u16 ((s (slice u8)) (o i64)) -> i64 (return (atomic-load-u16 s o :seq-cst)))\n"
+    "(def st_u16 ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (atomic-store-u16! s o v :relaxed) (return 0))\n"
+    "(def cas_u16 ((s (slice u8 mut)) (o i64) (e i64) (d i64)) -> i64 (return (atomic-cas-u16! s o e d :acq-rel)))\n"
+    "(def xadd_u16 ((s (slice u8 mut)) (o i64) (d i64)) -> i64 (return (atomic-xadd-u16! s o d :release)))\n"
+    "(def xchg_u16 ((s (slice u8 mut)) (o i64) (v i64)) -> i64 (return (atomic-xchg-u16! s o v :acquire)))\n"
+    "(def fn_sc () -> i64 (atomic-fence :seq-cst) (return 77))\n")))
+
+;; C11 x86-64 live execution + pthread concurrency + trap test harness.
+(def- a7-x64-harness () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n#include <stdalign.h>\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+    "#include <signal.h>\n#include <setjmp.h>\n#include <pthread.h>\n"
+    "extern int64_t ld_u8_rlx(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u8_acq(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u8_sc(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u8_def(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t st_u8_rlx(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u8_rel(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u8_sc(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u8_rlx(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u8_sc(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xadd_u8_acq(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xchg_u8_rel(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t ld_u16_rlx(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u16_acq(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t st_u16_rlx(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u16_rel(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u16_sc(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u16_sc(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u16_ar(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xadd_u16_ar(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xchg_u16_rlx(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t ld_u32_rlx(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t st_u32_sc(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xchg_u32_ar(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t ld_u64_rlx(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t st_u64_rel(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xchg_u64_sc(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t p_u8_xadd(uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t p_u8_cas(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t p_u16_cas(uint16_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t p_u16_xchg(uint16_t*, int64_t, int64_t);\n"
+    "extern int64_t st_words(int64_t);\n"
+    "extern int64_t st_b_load(void);\n"
+    "extern int64_t st_h_load(void);\n"
+    "extern int64_t st_b_set(int64_t);\n"
+    "extern int64_t fn_acq(void);\nextern int64_t fn_rel(void);\nextern int64_t fn_ar(void);\n"
+    "extern int64_t fn_sc(void);\nextern int64_t fn_def(void);\n"
+    "extern int64_t spin_inc_u16(uint8_t*, int64_t, uint8_t*, int64_t, int64_t);\n"
+    "static sigjmp_buf g_jb;\nstatic void on_ill(int s){(void)s; siglongjmp(g_jb,1);}\n"
+    "#define CHK(c,m) do{if(!(c)){fprintf(stderr,\"FAIL: %s\\n\",m);return 1;}}while(0)\n"
+    "#define MUST_TRAP(e,m) do{if(sigsetjmp(g_jb,1)==0){(void)(e);fprintf(stderr,\"NO TRAP: %s\\n\",m);return 1;}}while(0)\n"
+    "typedef struct { uint8_t *lk; uint8_t *cnt; int64_t n; } WArg;\n"
+    "static void *worker(void *p){ WArg *w=(WArg*)p; spin_inc_u16(w->lk, 8, w->cnt, 8, w->n); return NULL; }\n"
+    "int main(void){\n"
+    "  struct sigaction sa; memset(&sa,0,sizeof(sa)); sa.sa_handler=on_ill; sigaction(SIGILL,&sa,NULL);\n"
+    "  alignas(16) uint8_t buf[16]; memset(buf, 0xA5, sizeof(buf));\n"
+    "  st_u8_rlx(buf, 16, 3, 250); CHK(ld_u8_rlx(buf,16,3)==250 && buf[2]==0xA5 && buf[4]==0xA5, \"u8 rlx neighbor\");\n"
+    "  CHK(xadd_u8_acq(buf,16,3,10)==250 && ld_u8_acq(buf,16,3)==4 && buf[2]==0xA5 && buf[4]==0xA5, \"u8 xadd wrap\");\n"
+    "  CHK(cas_u8_rlx(buf,16,3,5,99)==4 && ld_u8_sc(buf,16,3)==4, \"u8 cas miss\");\n"
+    "  CHK(cas_u8_sc(buf,16,3,4,255)==4 && ld_u8_def(buf,16,3)==255, \"u8 cas hit 255\");\n"
+    "  CHK(xchg_u8_rel(buf,16,3,128)==255 && buf[3]==128 && buf[2]==0xA5 && buf[4]==0xA5, \"u8 xchg\");\n"
+    "  st_u8_rel(buf,16,3,17); st_u8_sc(buf,16,3,19); CHK(buf[3]==19, \"u8 rel/sc store\");\n"
+    "  st_u16_rlx(buf,16,6,65530); CHK(ld_u16_rlx(buf,16,6)==65530 && buf[5]==0xA5 && buf[8]==0xA5, \"u16 rlx neighbor\");\n"
+    "  CHK(xadd_u16_ar(buf,16,6,10)==65530 && ld_u16_acq(buf,16,6)==4 && buf[5]==0xA5 && buf[8]==0xA5, \"u16 xadd wrap\");\n"
+    "  CHK(cas_u16_sc(buf,16,6,5,123)==4 && cas_u16_ar(buf,16,6,4,65535)==4 && ld_u16_acq(buf,16,6)==65535, \"u16 cas\");\n"
+    "  CHK(xchg_u16_rlx(buf,16,6,0x8001)==65535 && ld_u16_rlx(buf,16,6)==0x8001, \"u16 xchg\");\n"
+    "  st_u16_rel(buf,16,6,1234); st_u16_sc(buf,16,6,4321); CHK(ld_u16_rlx(buf,16,6)==4321, \"u16 rel/sc\");\n"
+    "  st_u32_sc(buf,16,8,0xF00DCAFEu); CHK((uint32_t)ld_u32_rlx(buf,16,8)==0xF00DCAFEu, \"u32 sc/rlx\");\n"
+    "  CHK((uint32_t)xchg_u32_ar(buf,16,8,0x12345678u)==0xF00DCAFEu && (uint32_t)ld_u32_rlx(buf,16,8)==0x12345678u, \"u32 xchg\");\n"
+    "  st_u64_rel(buf,16,0,0x1122334455667788LL); CHK(ld_u64_rlx(buf,16,0)==0x1122334455667788LL, \"u64 rel/rlx\");\n"
+    "  CHK(xchg_u64_sc(buf,16,0,0x0102030405060708LL)==0x1122334455667788LL, \"u64 xchg\");\n"
+    "  uint8_t pb[4]={10,20,30,40}; CHK(p_u8_xadd(pb,2,5)==30 && pb[2]==35, \"ptr u8 xadd\");\n"
+    "  CHK(p_u8_cas(pb,2,35,200)==35 && pb[2]==200, \"ptr u8 cas\");\n"
+    "  alignas(4) uint16_t ph[4]={100,200,300,400}; CHK(p_u16_cas(ph,1,200,50000)==200 && ph[1]==50000, \"ptr u16 cas\");\n"
+    "  CHK(p_u16_xchg(ph,1,777)==50000 && ph[1]==777, \"ptr u16 xchg\");\n"
+    "  CHK(st_words(3)==7071024LL && st_b_load()==10 && st_h_load()==2048, \"static u8/u16 atomics\");\n"
+    "  st_b_set(251); CHK(st_b_load()==251, \"static u8 store\");\n"
+    "  CHK(fn_acq()==1 && fn_rel()==2 && fn_ar()==3 && fn_sc()==4 && fn_def()==5, \"atomic-fence all orders\");\n"
+    "  MUST_TRAP(st_u8_rlx(buf,16,0,256), \"u8 range >255\");\n"
+    "  MUST_TRAP(st_u8_rlx(buf,16,0,-1), \"u8 range <0\");\n"
+    "  MUST_TRAP(cas_u8_sc(buf,16,0,0,256), \"u8 cas desired >255\");\n"
+    "  MUST_TRAP(xchg_u8_rel(buf,16,0,300), \"u8 xchg >255\");\n"
+    "  MUST_TRAP(st_u16_rlx(buf,16,0,65536), \"u16 range >65535\");\n"
+    "  MUST_TRAP(ld_u16_rlx(buf,16,1), \"u16 dynamic odd offset trap\");\n"
+    "  MUST_TRAP(ld_u8_rlx(buf,16,16), \"u8 OOB trap\");\n"
+    "  MUST_TRAP(ld_u16_rlx(buf,16,16), \"u16 OOB trap\");\n"
+    "  alignas(8) uint8_t lk[8]={0}, cnt[8]={0}; pthread_t th[4]; WArg wa={lk,cnt,5000};\n"
+    "  for(int i=0;i<4;i++) CHK(pthread_create(&th[i],NULL,worker,&wa)==0, \"pthread_create\");\n"
+    "  for(int i=0;i<4;i++) pthread_join(th[i],NULL);\n"
+    "  CHK(ld_u16_acq(cnt,8,0)==20000, \"4-thread u8 spinlock + u16 atomic counter == 20000\");\n"
+    "  puts(\"S3-7-X64-OK\"); return 0;\n}\n")))
+
+;; C11 TSan stub harness verifying exact hook symbols, C11 memory-order integer codes (0/2/3/4/5),
+;; C11 CAS fail_mo mapping (3->0, 4->2), and unsigned masking of sign-extended narrow returns.
+(def- a7-tsan-harness () -> str
+  (bytes-concat (list
+    "#include <stdint.h>\n#include <stdalign.h>\n#include <stdio.h>\n#include <string.h>\n"
+    "typedef struct { int id; int mo; int fmo; uint64_t v1; uint64_t v2; } Rec;\n"
+    "static Rec g_log[64]; static int g_n = 0;\n"
+    "static void log_rec(int id, int mo, int fmo, uint64_t v1, uint64_t v2){ if(g_n<64){ g_log[g_n++]=(Rec){id,mo,fmo,v1,v2}; } }\n"
+    "int8_t __tsan_atomic8_load(volatile int8_t *a, int mo){ log_rec(1,mo,-1,0,0); return *a; }\n"
+    "void __tsan_atomic8_store(volatile int8_t *a, int8_t v, int mo){ log_rec(2,mo,-1,(uint8_t)v,0); *a=v; }\n"
+    "int8_t __tsan_atomic8_fetch_add(volatile int8_t *a, uint64_t raw_d, int mo){ log_rec(3,mo,-1,raw_d,0); int8_t o=*a; *a=(int8_t)(o+(int8_t)raw_d); return o; }\n"
+    "int8_t __tsan_atomic8_exchange(volatile int8_t *a, int8_t v, int mo){ log_rec(4,mo,-1,(uint8_t)v,0); int8_t o=*a; *a=v; return o; }\n"
+    "int8_t __tsan_atomic8_compare_exchange_val(volatile int8_t *a, int8_t c, int8_t v, int mo, int fmo){ log_rec(5,mo,fmo,(uint8_t)c,(uint8_t)v); int8_t o=*a; if(o==c)*a=v; return o; }\n"
+    "int16_t __tsan_atomic16_load(volatile int16_t *a, int mo){ log_rec(11,mo,-1,0,0); return *a; }\n"
+    "void __tsan_atomic16_store(volatile int16_t *a, int16_t v, int mo){ log_rec(12,mo,-1,(uint16_t)v,0); *a=v; }\n"
+    "int16_t __tsan_atomic16_fetch_add(volatile int16_t *a, int16_t d, int mo){ log_rec(13,mo,-1,(uint16_t)d,0); int16_t o=*a; *a=(int16_t)(o+d); return o; }\n"
+    "int16_t __tsan_atomic16_exchange(volatile int16_t *a, int16_t v, int mo){ log_rec(14,mo,-1,(uint16_t)v,0); int16_t o=*a; *a=v; return o; }\n"
+    "int16_t __tsan_atomic16_compare_exchange_val(volatile int16_t *a, int16_t c, int16_t v, int mo, int fmo){ log_rec(15,mo,fmo,(uint16_t)c,(uint16_t)v); int16_t o=*a; if(o==c)*a=v; return o; }\n"
+    "int32_t __tsan_atomic32_load(volatile int32_t *a, int mo){ log_rec(21,mo,-1,0,0); return *a; }\n"
+    "void __tsan_atomic32_store(volatile int32_t *a, int32_t v, int mo){ log_rec(22,mo,-1,(uint32_t)v,0); *a=v; }\n"
+    "int32_t __tsan_atomic32_exchange(volatile int32_t *a, int32_t v, int mo){ log_rec(24,mo,-1,(uint32_t)v,0); int32_t o=*a; *a=v; return o; }\n"
+    "int64_t __tsan_atomic64_load(volatile int64_t *a, int mo){ log_rec(31,mo,-1,0,0); return *a; }\n"
+    "void __tsan_atomic64_store(volatile int64_t *a, int64_t v, int mo){ log_rec(32,mo,-1,(uint64_t)v,0); *a=v; }\n"
+    "int64_t __tsan_atomic64_exchange(volatile int64_t *a, int64_t v, int mo){ log_rec(34,mo,-1,(uint64_t)v,0); int64_t o=*a; *a=v; return o; }\n"
+    "void __tsan_atomic_thread_fence(int mo){ log_rec(99,mo,-1,0,0); }\n"
+    "extern int64_t ld_u8_rlx(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u8_acq(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t ld_u8_sc(const uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t st_u8_rlx(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u8_rel(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t st_u8_sc(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u8_rlx(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t p_u8_cas(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u16_ar(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t cas_u16_sc(uint8_t*, int64_t, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xadd_u16_ar(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t xadd_u8_wide(uint8_t*, int64_t);\n"
+    "extern int64_t ld_ro_u8(void);\n"
+    "extern int64_t leaf_call_at(uint8_t*, int64_t, int64_t);\n"
+    "extern int64_t xchg_u16_rlx(uint8_t*, int64_t, int64_t, int64_t);\n"
+    "extern int64_t fn_acq(void);\nextern int64_t fn_rel(void);\nextern int64_t fn_ar(void);\nextern int64_t fn_sc(void);\n"
+    "#define CHK(c,m) do{if(!(c)){fprintf(stderr,\"TSAN FAIL: %s\\n\",m);return 1;}}while(0)\n"
+    "int main(void){\n"
+    "  alignas(8) uint8_t b[16]={0}; b[0]=0xFF; b[2]=0xFF; b[3]=0xFF;\n"
+    "  /* Sign-extended int8_t(-1) from __tsan_atomic8_load must be masked to unsigned 255 */\n"
+    "  CHK(ld_u8_rlx(b,16,0)==255 && g_log[0].id==1 && g_log[0].mo==0, \"u8 load relaxed mo=0 + u8 mask\");\n"
+    "  CHK(ld_u8_acq(b,16,0)==255 && g_log[1].id==1 && g_log[1].mo==2, \"u8 load acquire mo=2\");\n"
+    "  CHK(ld_u8_sc(b,16,0)==255  && g_log[2].id==1 && g_log[2].mo==5, \"u8 load seq_cst mo=5\");\n"
+    "  st_u8_rlx(b,16,0,1); CHK(g_log[3].id==2 && g_log[3].mo==0, \"u8 store relaxed mo=0\");\n"
+    "  st_u8_rel(b,16,0,2); CHK(g_log[4].id==2 && g_log[4].mo==3, \"u8 store release mo=3\");\n"
+    "  st_u8_sc(b,16,0,3);  CHK(g_log[5].id==2 && g_log[5].mo==5, \"u8 store seq_cst mo=5\");\n"
+    "  CHK(cas_u8_rlx(b,16,0,3,4)==3 && g_log[6].id==5 && g_log[6].mo==0 && g_log[6].fmo==0, \"u8 cas rlx 0/0\");\n"
+    "  CHK(p_u8_cas(b,0,4,5)==4 && g_log[7].id==5 && g_log[7].mo==3 && g_log[7].fmo==0, \"u8 cas rel 3/0\");\n"
+    "  CHK(cas_u16_ar(b,16,2,65535,10)==65535 && g_log[8].id==15 && g_log[8].mo==4 && g_log[8].fmo==2, \"u16 cas acq_rel 4/2 + u16 mask\");\n"
+    "  CHK(cas_u16_sc(b,16,2,10,20)==10 && g_log[9].id==15 && g_log[9].mo==5 && g_log[9].fmo==5, \"u16 cas seq_cst 5/5\");\n"
+    "  CHK(xadd_u16_ar(b,16,2,5)==20 && g_log[10].id==13 && g_log[10].mo==4, \"u16 xadd acq_rel mo=4\");\n"
+    "  CHK(xchg_u16_rlx(b,16,2,99)==25 && g_log[11].id==14 && g_log[11].mo==0, \"u16 xchg rlx mo=0\");\n"
+    "  fn_acq(); fn_rel(); fn_ar(); fn_sc();\n"
+    "  CHK(g_log[12].id==99 && g_log[12].mo==2, \"fence acquire mo=2\");\n"
+    "  CHK(g_log[13].id==99 && g_log[13].mo==3, \"fence release mo=3\");\n"
+    "  CHK(g_log[14].id==99 && g_log[14].mo==4, \"fence acq_rel mo=4\");\n"
+    "  CHK(g_log[15].id==99 && g_log[15].mo==5, \"fence seq_cst mo=5\");\n"
+    "  /* Sub-word xadd (atomic-xadd-u8! s 0 0x1FF) must mask ABI delta to 0xFF (255), not 0x1FF (511) */\n"
+    "  b[0]=10; CHK(xadd_u8_wide(b,16)==10 && b[0]==9 && g_log[16].id==3 && g_log[16].mo==4 && g_log[16].v1==255, \"u8 xadd 0x1FF masked to 0xFF\");\n"
+    "  /* Read-only const-bytes load and call-leaf over TSan hooks */\n"
+    "  CHK(ld_ro_u8()==42 && g_log[17].id==1 && g_log[17].mo==2, \"const-bytes u8 load under tsan\");\n"
+    "  CHK(leaf_call_at(b,16,0)==18 && b[0]==10, \"call-leaf over tsan hooks\");\n"
+    "  puts(\"S3-7-TSAN-OK\"); return 0;\n}\n")))
+
+;; Node.js runner for Wasm32 (non-shared, 0xFE non-shared, and --shared-memory imported SharedArrayBuffer).
+(def- a7-node-wasm () -> str
+  (bytes-concat (list
+    "import fs from 'node:fs';\n"
+    "const bytes = fs.readFileSync(process.argv[2]);\n"
+    "const shared = process.argv[3] === 'shared';\n"
+    "const mod = await WebAssembly.compile(bytes);\n"
+    "const shMem = shared ? new WebAssembly.Memory({ initial: 2, maximum: 4, shared: true }) : null;\n"
+    "const inst = await WebAssembly.instantiate(mod, shared ? { env: { memory: shMem } } : {});\n"
+    "const e = inst.exports; const mem = new Uint8Array((shared ? shMem : e.memory).buffer);\n"
+    "const base = 4096; mem.fill(0xA5, base, base + 16);\n"
+    "const eq = (a, b, m) => { if (a !== b) { console.error('FAIL', m, a, b); process.exit(1); } };\n"
+    "const trap = (fn, m) => { try { fn(); console.error('NO TRAP', m); process.exit(1); } catch {} };\n"
+    "e.st_u8(base, 16n, 3n, 250n); eq(e.ld_u8(base, 16n, 3n), 250n, 'u8 st/ld'); eq(mem[base+2], 0xA5, 'nb-'); eq(mem[base+4], 0xA5, 'nb+');\n"
+    "eq(e.xadd_u8(base, 16n, 3n, 10n), 250n, 'u8 xadd'); eq(e.ld_u8(base, 16n, 3n), 4n, 'u8 wrap');\n"
+    "eq(e.cas_u8(base, 16n, 3n, 5n, 99n), 4n, 'u8 cas miss'); eq(e.cas_u8(base, 16n, 3n, 4n, 255n), 4n, 'u8 cas hit');\n"
+    "eq(e.xchg_u8(base, 16n, 3n, 77n), 255n, 'u8 xchg'); eq(e.ld_u8(base, 16n, 3n), 77n, 'u8 after xchg');\n"
+    "e.st_u16(base, 16n, 6n, 65530n); eq(e.ld_u16(base, 16n, 6n), 65530n, 'u16 st/ld'); eq(mem[base+5], 0xA5, 'hnb-'); eq(mem[base+8], 0xA5, 'hnb+');\n"
+    "eq(e.xadd_u16(base, 16n, 6n, 10n), 65530n, 'u16 xadd'); eq(e.ld_u16(base, 16n, 6n), 4n, 'u16 wrap');\n"
+    "eq(e.cas_u16(base, 16n, 6n, 4n, 65535n), 4n, 'u16 cas hit'); eq(e.xchg_u16(base, 16n, 6n, 1234n), 65535n, 'u16 xchg');\n"
+    "eq(e.fn_sc(), 77n, 'atomic.fence');\n"
+    "trap(() => e.st_u8(base, 16n, 0n, 256n), 'u8 range'); trap(() => e.ld_u16(base, 16n, 1n), 'u16 odd align');\n"
+    "trap(() => e.ld_u8(base, 16n, 16n), 'u8 oob');\n"
+    "console.log(shared ? 'S3-7-WASM-SHARED-OK' : 'S3-7-WASM-OK');\n")))
+
+;; Section 1: Live x86-64 execution at -O1, -O2, -Os with --verify-ir + order-specific disassembly checks.
+(def- a7-run-x64 ((alien str) (cc str) (objdump (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let ((csrc (a7-write wd "h_x64.c" (a7-x64-harness))))
+    (a7-run-x64-opts alien cc objdump wd src csrc (list "-O1" "-O2" "-Os"))))
+
+;; Helper running x86-64 compilation, --verify-ir, live pthread harness execution, and -O2 disassembly checks per opt level.
+(def- a7-run-x64-opts ((alien str) (cc str) (objdump (? str)) (wd str) (src str) (csrc str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let* ((opt (car opts)) (obj (cat wd "/x64_" opt ".o")) (exe (cat wd "/x64_" opt ".exe")))
+      (a7-ok (cat "x86-64 " opt " compile + --verify-ir")
+        (list alien "--target" "x86-64-none" opt "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" obj))
+      (a7-ok (cat "x86-64 " opt " link C11 pthread harness") (list cc "-O2" "-pthread" csrc obj "-o" exe))
+      (a7-chk (cat "x86-64 " opt " live execution (u8/u16/u32/u64 + traps + 4-thread spinlock)")
+        (s/contains (a7-ok (cat "run x86-64 " opt) (list exe)) "S3-7-X64-OK"))
+      (if (and (equal opt "-O2") (not (null objdump)))
+        (let ((d (a7-ok "x86-64 -O2 objdump" (list objdump "-d" "-M" "intel" obj))))
+          (a7-chk "x64 :relaxed u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rlx") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rlx") "mfence"))))
+          (a7-chk "x64 :release u8 store has no xchg/mfence" (and (not (s/contains (a7-fn-dis d "st_u8_rel") "xchg")) (not (s/contains (a7-fn-dis d "st_u8_rel") "mfence"))))
+          (a7-chk "x64 :seq-cst u8 store emits lock xchg BYTE" (s/contains (a7-fn-dis d "st_u8_sc") "lock xchg BYTE PTR"))
+          (a7-chk "x64 u8 cas emits native lock cmpxchg BYTE" (s/contains (a7-fn-dis d "cas_u8_rlx") "lock cmpxchg BYTE PTR"))
+          (a7-chk "x64 u8 xadd emits native lock xadd BYTE" (s/contains (a7-fn-dis d "xadd_u8_acq") "lock xadd BYTE PTR"))
+          (a7-chk "x64 u16 cas emits native lock cmpxchg WORD" (s/contains (a7-fn-dis d "cas_u16_sc") "lock cmpxchg WORD PTR"))
+          (a7-chk "x64 u16 xadd emits native lock xadd WORD" (s/contains (a7-fn-dis d "xadd_u16_ar") "lock xadd WORD PTR"))
+          (a7-chk "x64 u16 xchg emits native lock xchg WORD" (s/contains (a7-fn-dis d "xchg_u16_rlx") "lock xchg WORD PTR"))
+          (a7-chk "x64 atomic-fence :acquire/:release/:acq-rel emit no mfence"
+            (and (not (s/contains (a7-fn-dis d "fn_acq") "mfence")) (not (s/contains (a7-fn-dis d "fn_rel") "mfence")) (not (s/contains (a7-fn-dis d "fn_ar") "mfence"))))
+          (a7-chk "x64 atomic-fence :seq-cst emits mfence" (s/contains (a7-fn-dis d "fn_sc") "mfence")))
+        t)
+      (a7-run-x64-opts alien cc objdump wd src csrc (cdr opts)))))
+
+;; Freestanding AArch64 C harness for live qemu-aarch64 execution (zero external libc/sysroot).
+(def- a7-a64-harness () -> str
+  (bytes-concat (list
+    "typedef signed long long i64; typedef unsigned char u8; typedef unsigned short u16;\n"
+    "extern i64 ld_u8_rlx(const u8*, i64, i64); extern i64 ld_u8_acq(const u8*, i64, i64);\n"
+    "extern i64 st_u8_rlx(u8*, i64, i64, i64); extern i64 st_u8_rel(u8*, i64, i64, i64); extern i64 st_u8_sc(u8*, i64, i64, i64);\n"
+    "extern i64 cas_u8_rlx(u8*, i64, i64, i64, i64); extern i64 cas_u8_sc(u8*, i64, i64, i64, i64);\n"
+    "extern i64 xadd_u8_acq(u8*, i64, i64, i64); extern i64 xchg_u8_rel(u8*, i64, i64, i64);\n"
+    "extern i64 ld_u16_rlx(const u8*, i64, i64); extern i64 st_u16_rlx(u8*, i64, i64, i64);\n"
+    "extern i64 cas_u16_sc(u8*, i64, i64, i64, i64); extern i64 xadd_u16_ar(u8*, i64, i64, i64); extern i64 xchg_u16_rlx(u8*, i64, i64, i64);\n"
+    "extern i64 st_words(i64); extern i64 st_b_load(void); extern i64 st_h_load(void);\n"
+    "extern i64 fn_acq(void); extern i64 fn_rel(void); extern i64 fn_ar(void); extern i64 fn_sc(void);\n"
+    "static void sys_exit(int c){ register long x0 __asm__(\"x0\")=c; register long x8 __asm__(\"x8\")=94; __asm__ volatile(\"svc #0\"::\"r\"(x0),\"r\"(x8)); __builtin_unreachable(); }\n"
+    "void _start(void){\n"
+    "  __attribute__((aligned(16))) u8 b[16]; for(int i=0;i<16;i++) b[i]=0xA5;\n"
+    "  st_u8_rlx(b,16,3,250); if(ld_u8_rlx(b,16,3)!=250 || b[2]!=0xA5 || b[4]!=0xA5) sys_exit(1);\n"
+    "  if(xadd_u8_acq(b,16,3,10)!=250 || ld_u8_acq(b,16,3)!=4) sys_exit(2);\n"
+    "  if(cas_u8_rlx(b,16,3,5,99)!=4 || cas_u8_sc(b,16,3,4,255)!=4) sys_exit(3);\n"
+    "  if(xchg_u8_rel(b,16,3,128)!=255 || b[3]!=128) sys_exit(4);\n"
+    "  st_u8_rel(b,16,3,17); st_u8_sc(b,16,3,19); if(b[3]!=19) sys_exit(5);\n"
+    "  st_u16_rlx(b,16,6,65530); if(ld_u16_rlx(b,16,6)!=65530 || b[5]!=0xA5 || b[8]!=0xA5) sys_exit(6);\n"
+    "  if(xadd_u16_ar(b,16,6,10)!=65530 || cas_u16_sc(b,16,6,4,65535)!=4) sys_exit(7);\n"
+    "  if(xchg_u16_rlx(b,16,6,1234)!=65535 || ld_u16_rlx(b,16,6)!=1234) sys_exit(8);\n"
+    "  if(st_words(3)!=7071024LL || st_b_load()!=10 || st_h_load()!=2048) sys_exit(9);\n"
+    "  if(fn_acq()!=1 || fn_rel()!=2 || fn_ar()!=3 || fn_sc()!=4) sys_exit(10);\n"
+    "  sys_exit(0);\n}\n")))
+
+;; Section 2: AArch64 LSE + LL/SC + Mach-O64 --verify-ir, order-specific disassembly, and live qemu-aarch64 execution.
+(def- a7-run-a64 ((alien str) (objdump (? str)) (clang (? str)) (lld (? str)) (qemu (? str)) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let ((lse-o (cat wd "/a64_lse.o")) (llsc-o (cat wd "/a64_llsc.o")) (mac-o (cat wd "/a64_mac.o")))
+    (a7-ok "aarch64-none -O2 --a64-lse --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" lse-o))
+    (a7-ok "aarch64-none -O2 --no-a64-lse --verify-ir"
+      (list alien "--target" "aarch64-none" "-O2" "--no-a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" llsc-o))
+    (a7-ok "aarch64-apple-none -O2 --a64-lse --verify-ir (Mach-O64)"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--a64-lse" "--allow-static-mut" "--verify-ir" "--file" src "--out-obj" mac-o))
+    (if (null objdump) t
+      (let ((dl (a7-ok "aarch64 LSE objdump" (list objdump "-d" lse-o)))
+            (de (a7-ok "aarch64 LL/SC objdump" (list objdump "-d" llsc-o))))
+        (a7-chk "a64 LSE :relaxed u8 load uses ldrb/ldurb (no ldarb)" (and (or (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldrb") (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldurb")) (not (s/contains (a7-fn-dis dl "ld_u8_rlx") "ldarb"))))
+        (a7-chk "a64 LSE :acquire u8 load uses ldarb" (s/contains (a7-fn-dis dl "ld_u8_acq") "ldarb"))
+        (a7-chk "a64 LSE :relaxed u8 store uses strb/sturb (no stlrb)" (and (or (s/contains (a7-fn-dis dl "st_u8_rlx") "strb") (s/contains (a7-fn-dis dl "st_u8_rlx") "sturb")) (not (s/contains (a7-fn-dis dl "st_u8_rlx") "stlrb"))))
+        (a7-chk "a64 LSE :release u8 store uses stlrb" (s/contains (a7-fn-dis dl "st_u8_rel") "stlrb"))
+        (a7-chk "a64 LSE :relaxed u8 cas uses casb (no dmb)" (and (s/contains (a7-fn-dis dl "cas_u8_rlx") "casb") (not (s/contains (a7-fn-dis dl "cas_u8_rlx") "dmb"))))
+        (a7-chk "a64 LSE :acquire u8 xadd uses ldaddab (no dmb)" (and (s/contains (a7-fn-dis dl "xadd_u8_acq") "ldaddab") (not (s/contains (a7-fn-dis dl "xadd_u8_acq") "dmb"))))
+        (a7-chk "a64 LSE :release u8 xchg uses swplb (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u8_rel") "swplb") (not (s/contains (a7-fn-dis dl "xchg_u8_rel") "dmb"))))
+        (a7-chk "a64 LSE :seq-cst u16 cas uses casalh + dmb ish" (and (s/contains (a7-fn-dis dl "cas_u16_sc") "casalh") (s/contains (a7-fn-dis dl "cas_u16_sc") "dmb\tish")))
+        (a7-chk "a64 LSE :acq-rel u16 xadd uses ldaddalh + dmb ish" (and (s/contains (a7-fn-dis dl "xadd_u16_ar") "ldaddalh") (s/contains (a7-fn-dis dl "xadd_u16_ar") "dmb\tish")))
+        (a7-chk "a64 LSE :relaxed u16 xchg uses swph (no dmb)" (and (s/contains (a7-fn-dis dl "xchg_u16_rlx") "swph") (not (s/contains (a7-fn-dis dl "xchg_u16_rlx") "dmb"))))
+        (a7-chk "a64 atomic-fence :acquire emits dmb ishld" (s/contains (a7-fn-dis dl "fn_acq") "dmb\tishld"))
+        (a7-chk "a64 atomic-fence :release/:seq-cst emit dmb ish" (and (s/contains (a7-fn-dis dl "fn_rel") "dmb\tish") (s/contains (a7-fn-dis dl "fn_sc") "dmb\tish")))
+        (a7-chk "a64 LL/SC :relaxed uses ldxrb+stxrb (no dmb)" (and (s/contains (a7-fn-dis de "cas_u8_rlx") "ldxrb") (s/contains (a7-fn-dis de "cas_u8_rlx") "stxrb") (not (s/contains (a7-fn-dis de "cas_u8_rlx") "dmb"))))
+        (a7-chk "a64 LL/SC :acquire uses ldaxrb+stxrb" (and (s/contains (a7-fn-dis de "xadd_u8_acq") "ldaxrb") (s/contains (a7-fn-dis de "xadd_u8_acq") "stxrb")))
+        (a7-chk "a64 LL/SC :release uses ldxrb+stlxrb" (and (s/contains (a7-fn-dis de "xchg_u8_rel") "ldxrb") (s/contains (a7-fn-dis de "xchg_u8_rel") "stlxrb")))
+        (a7-chk "a64 LL/SC :seq-cst u16 uses ldaxrh+stlxrh+dmb ish" (and (s/contains (a7-fn-dis de "cas_u16_sc") "ldaxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "stlxrh") (s/contains (a7-fn-dis de "cas_u16_sc") "dmb\tish")))))
+    (cond
+      ((or (null clang) (null lld) (null qemu)) (progn (print "[SKIP] live qemu-aarch64 run: clang/ld.lld/qemu-aarch64 not found") t))
+      (t
+       (let ((csrc (a7-write wd "h_a64.c" (a7-a64-harness))) (cobj (cat wd "/h_a64.o")))
+         (a7-ok "aarch64 compile freestanding harness"
+           (list clang "--target=aarch64-linux-gnu" "-O2" "-ffreestanding" "-fno-stack-protector" "-nostdlib" "-fno-builtin" "-c" csrc "-o" cobj))
+         (a7-ok "aarch64 LSE link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_lse.exe") cobj lse-o))
+         (a7-ok "aarch64 LSE live qemu-aarch64 execution" (list qemu (cat wd "/a64_lse.exe")))
+         (a7-ok "aarch64 LL/SC link with ld.lld" (list lld "-static" "-o" (cat wd "/a64_llsc.exe") cobj llsc-o))
+         (a7-ok "aarch64 LL/SC live qemu-aarch64 execution" (list qemu (cat wd "/a64_llsc.exe")))
+         t)))))
+
+;; A live initialized static makes wasm-ld synthesize __wasm_init_memory; atomics never authorize a start function.
+(def- a7-shared-start ((alien str) (irv str) (lld str) (wd str)) -> bool (!io !fs !exec)
+  (let ((src (a7-write wd "init.aln" (cat "(static-u8 counter 7 :atomic)\n"
+                                          "(def read_counter () -> i64 (return (static-atomic-load counter :acquire)))\n")))
+        (obj (cat wd "/init.o")) (mod (cat wd "/init.wasm")))
+    (a7-ok "verify initialized Wasm32 atomic static before linking"
+      (list alien "--target" "wasm32-none" "-O2" "--allow-static-mut" "--allow-wasm-atomics" "--verify-ir" "--file" src "--out-obj" obj))
+    (a7-ok "link shared initialized static with wasm-ld"
+      (list lld "-flavor" "wasm" "--no-entry" "--export=read_counter" "--shared-memory" "--import-memory" "--max-memory=262144" obj "-o" mod))
+    (a7-fail "IRV rejects linker-synthesized __wasm_init_memory start" "start function is forbidden"
+      (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" mod "--wasm-kind" "linked" "--allow-static-mut" "--allow-wasm-atomics"))))
+
+;; Section 3: Wasm32 non-shared fallback + native 0xFE (--allow-wasm-atomics) + shared-memory link/verify + live Node execution.
+(def- a7-run-wasm ((alien str) (irv str) (lld (? str)) (node (? str)) (wd str)) -> bool (!io !fs !exec)
+  (let* ((wsrc (a7-write wd "w32.aln" (a7-src-wasm)))
+         (ns-o (cat wd "/w32_ns.o")) (fe-o (cat wd "/w32_fe.o"))
+         (js (a7-write wd "run.mjs" (a7-node-wasm))))
+    (a7-ok "wasm32-none non-shared fallback compile + --verify-ir"
+      (list alien "--target" "wasm32-none" "-O2" "--verify-ir" "--file" wsrc "--out-obj" ns-o))
+    (a7-ok "wasm32-none --allow-wasm-atomics compile + --verify-ir"
+      (list alien "--target" "wasm32-none" "-O2" "--allow-wasm-atomics" "--verify-ir" "--file" wsrc "--out-obj" fe-o))
+    (let ((bns (read-file ns-o)) (bfe (read-file fe-o)))
+      (a7-chk "wasm32 non-shared .o omits +atomics feature" (not (s/contains bns "atomics")))
+      (a7-chk "wasm32 --allow-wasm-atomics .o emits +bulk-memory, +atomics, and 0xFE opcodes"
+        (and (s/contains bfe "bulk-memory")
+             (s/contains bfe "atomics")
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 18)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 19)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 25)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 26)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 32)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 33)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 67)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 68)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 74)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 75)))
+             (s/contains bfe (cat (bytes-byte 254) (bytes-byte 3) (bytes-byte 0))))))
+    (if (null lld) (print "[SKIP] shared initialized static: ld.lld not found") (a7-shared-start alien irv lld wd))
+    (cond
+      ((or (null lld) (null node)) (progn (print "[SKIP] wasm32 live Node run: ld.lld or node not found") t))
+      (t
+       (let ((exp (list "--no-entry" "--export=ld_u8" "--export=st_u8" "--export=cas_u8" "--export=xadd_u8" "--export=xchg_u8"
+                        "--export=ld_u16" "--export=st_u16" "--export=cas_u16" "--export=xadd_u16" "--export=xchg_u16" "--export=fn_sc"))
+             (sh-w (cat wd "/sh.wasm")))
+         (a7-ok "wasm-ld link non-shared" (append (list lld "-flavor" "wasm") (append exp (list ns-o "-o" (cat wd "/ns.wasm")))))
+         (a7-chk "wasm32 Node live non-shared execution" (s/contains (a7-ok "node ns.wasm" (list node js (cat wd "/ns.wasm"))) "S3-7-WASM-OK"))
+         (a7-ok "wasm-ld link 0xFE atomics" (append (list lld "-flavor" "wasm") (append exp (list fe-o "-o" (cat wd "/fe.wasm")))))
+         (a7-chk "wasm32 Node live 0xFE atomic execution" (s/contains (a7-ok "node fe.wasm" (list node js (cat wd "/fe.wasm"))) "S3-7-WASM-OK"))
+         (a7-ok "wasm-ld --shared-memory --import-memory --max-memory=262144 (no --no-check-features)"
+           (append (list lld "-flavor" "wasm" "--shared-memory" "--import-memory" "--max-memory=262144")
+                   (append exp (list fe-o "-o" sh-w))))
+         (a7-ok "IRV verifies shared-memory sh.wasm with --verify-wasm-fs --allow-wasm-atomics"
+           (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" sh-w "--wasm-kind" "linked" "--allow-wasm-atomics"))
+         (a7-fail "IRV rejects shared-memory sh.wasm without --allow-wasm-atomics" "shared/atomic imported memory is forbidden"
+           (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" sh-w "--wasm-kind" "linked"))
+         (a7-chk "wasm32 Node live shared WebAssembly.Memory execution"
+           (s/contains (a7-ok "node sh.wasm (shared)" (list node js sh-w "shared")) "S3-7-WASM-SHARED-OK")))))))
+
+;; Helper compiling `src` across `-O1`, `-O2`, `-Os` with `--tsan-atomics --verify-ir` for `tgt`.
+(def- a7-run-tsan-opts ((alien str) (tgt str) (wd str) (src str) (opts (list str))) -> bool (!io !fs !exec)
+  (if (null opts) t
+    (let* ((opt (car opts)) (obj (cat wd "/tsan_" tgt "_" opt ".o")))
+      (a7-ok (cat tgt " " opt " --tsan-atomics --verify-ir (call-leaf + const-bytes)")
+        (list alien "--target" tgt opt "--allow-static-mut" "--tsan-atomics" "--verify-ir" "--file" src "--out-obj" obj))
+      (a7-run-tsan-opts alien tgt wd src (cdr opts)))))
+
+;; Section 4: --tsan-atomics (+0 B / bit-identical when off, live C11 stub verification when on).
+(def- a7-run-tsan ((alien str) (cc str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (let* ((o-off1 (cat wd "/off1.o")) (o-off2 (cat wd "/off2.o"))
+         (o-x64 (cat wd "/tsan_x86-64-none_-O2.o")) (o-mac (cat wd "/tsan_mac.o"))
+         (tc (a7-write wd "h_tsan.c" (a7-tsan-harness))) (texe (cat wd "/tsan.exe")))
+    (a7-ok "compile without --tsan-atomics (run 1)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" o-off1))
+    (a7-ok "compile without --tsan-atomics (run 2)" (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--file" src "--out-obj" o-off2))
+    (a7-chk "without --tsan-atomics: bit-identical and zero __tsan_ symbols"
+      (let ((b1 (read-file o-off1))) (and (equal b1 (read-file o-off2)) (not (s/contains b1 "__tsan_")))))
+    (a7-run-tsan-opts alien "x86-64-none" wd src (list "-O1" "-O2" "-Os"))
+    (a7-run-tsan-opts alien "aarch64-none" wd src (list "-O1" "-O2" "-Os"))
+    (a7-ok "aarch64-apple-none --tsan-atomics --verify-ir (Mach-O64)"
+      (list alien "--target" "aarch64-apple-none" "-O2" "--allow-static-mut" "--tsan-atomics" "--verify-ir" "--file" src "--out-obj" o-mac))
+    (a7-ok "link x86-64 --tsan-atomics against C11 stub harness" (list cc "-O2" tc o-x64 "-o" texe))
+    (a7-chk "live --tsan-atomics stub verifies exact hooks, C11 mo codes 0/2/3/4/5, CAS fail_mo, u8/u16 masking, xadd 0x1FF mask, const-bytes load, and call-leaf"
+      (s/contains (a7-ok "run tsan stub" (list texe)) "S3-7-TSAN-OK"))))
+
+;; Compile-time negative helper for Section 5.
+(def- a7-neg ((alien str) (wd str) (lbl str) (code str) (want str)) -> bool (!io !fs !exec)
+  (a7-fail lbl want (list alien "--target" "x86-64-none" "-O2" "--file" (a7-write wd (cat "n_" lbl ".aln") code) "--out-obj" (cat wd "/n.o"))))
+
+;; Forged AArch64 MIR reading unwritten stack bytes via `ldop` (`ldaxr-x` or `ldxr-{x,w,h,b}`) for Sol H1 regression testing.
+(def- a7-a64-unwritten-mir ((ldop str)) -> str
+  (cat "(xa-air-a64-mir-dump-v2 \"a64-alien-s\" nil nil\n((\n"
+       "\"f\" 0 112 t\n(\n"
+       "(lbl \"f\") (stp-pre 29 30 31 -2) (mov-rr 29 31) (sub-i 31 31 96) (stur-x 31 29 -8)\n"
+       "(sub-i 0 29 96) (" ldop " 0 0)\n"
+       "(mov-rr 31 29) (ldp-post 29 30 31 2) (ret)\n"
+       ") nil (ev 1 (csp-v1 0 -1 (imap) (def) (use) (calls)) (air-fn \"f\") (tier2-v1 (sig (params) (rets i64) legacy) (layout) 0 0 (entry-copy 0 0) (calls))))\n))\n"))
+
+;; Verify interprocedural `.rodata` TSan hook summaries (positive 1-level + 2-level const-bytes load through `call-leaf`,
+;; and 1-level + 2-level forged `.rodata` write rejections) on target `tgt`.
+(def- a7-run-ro-interproc ((alien str) (irv str) (wd str) (tgt str) (want str)) -> bool (!io !fs !exec)
+  (let* ((s1 (a7-write wd (cat "ro1_" tgt ".aln")
+               (cat "(const-bytes ro_c \"abcd\")\n"
+                    "(def h_ld ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :acquire)))\n"
+                    "(def top1 () -> i64 (return (call-leaf h_ld ro_c)))\n")))
+         (s2 (a7-write wd (cat "ro2_" tgt ".aln")
+               (cat "(const-bytes ro_c \"abcd\")\n"
+                    "(def h_ld ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :acquire)))\n"
+                    "(def mid_ld ((s (slice u8))) -> i64 (return (call-leaf h_ld s)))\n"
+                    "(def top2 () -> i64 (return (call-leaf mid_ld ro_c)))\n")))
+         (m1 (cat wd "/ro1_" tgt ".mir")) (m2 (cat wd "/ro2_" tgt ".mir")))
+    (a7-ok (cat tgt " positive 1-level const-bytes atomic-load-u8 via call-leaf (--tsan-atomics --verify-ir)")
+      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s1 "--out-obj" (cat wd "/ro1_" tgt ".o") "--emit-mir" m1))
+    (a7-ok (cat tgt " positive 2-level const-bytes atomic-load-u8 via call-leaf (--tsan-atomics --verify-ir)")
+      (list alien "--target" tgt "-O2" "--tsan-atomics" "--verify-ir" "--file" s2 "--out-obj" (cat wd "/ro2_" tgt ".o") "--emit-mir" m2))
+    (let ((f1 (a7-write wd (cat "ro1f_" tgt ".mir") (s/replace-all (read-file m1) "__tsan_atomic8_load" "__tsan_atomic8_store")))
+          (f2 (a7-write wd (cat "ro2f_" tgt ".mir") (s/replace-all (read-file m2) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
+      (a7-fail (cat tgt " IRV rejects 1-level forged call-leaf .rodata write via __tsan_atomic8_store") want
+        (list irv "--target" tgt "--air-file" f1 "--strict-unpriv" "--tsan-atomics"))
+      (a7-fail (cat tgt " IRV rejects 2-level forged call-leaf .rodata write via __tsan_atomic8_store") want
+        (list irv "--target" tgt "--air-file" f2 "--strict-unpriv" "--tsan-atomics")))))
+
+;; Verify `local-buf` (and `slice-sub` of `local-buf`) atomics work without `--tsan-atomics` and fail cleanly at compile
+;; time under `--tsan-atomics` consistently across x86-64 ELF, AArch64 ELF, and AArch64 Mach-O64.
+(def- a7-run-local-buf-tsan ((alien str) (wd str) (tgts (list str))) -> bool (!io !fs !exec)
+  (let ((lb1 (a7-write wd "lb_direct.aln"
+               "(def f () -> i64 (local-buf lb 16) (put-u8! lb 0 42) (return (atomic-load-u8 lb 0 :acquire)))\n"))
+        (lb2 (a7-write wd "lb_sub.aln"
+               "(def f () -> i64 (local-buf lb 16) (slice-sub sub lb 0 8) (atomic-store-u16! sub 0 77 :relaxed) (return (atomic-load-u16 sub 0 :relaxed)))\n")))
+    (a7-run-local-buf-tsan-loop alien wd lb1 lb2 tgts)))
+
+;; Per-target loop for `a7-run-local-buf-tsan`.
+(def- a7-run-local-buf-tsan-loop ((alien str) (wd str) (lb1 str) (lb2 str) (tgts (list str))) -> bool (!io !fs !exec)
+  (if (null tgts) t
+    (let ((tgt (car tgts)))
+      (a7-ok (cat tgt " local-buf atomics without --tsan-atomics (--verify-ir)")
+        (list alien "--target" tgt "-O2" "--verify-ir" "--file" lb1 "--out-obj" (cat wd "/lb1_" tgt ".o")))
+      (a7-ok (cat tgt " local-buf slice-sub atomics without --tsan-atomics (--verify-ir)")
+        (list alien "--target" tgt "-O2" "--verify-ir" "--file" lb2 "--out-obj" (cat wd "/lb2_" tgt ".o")))
+      (a7-fail (cat tgt " rejects direct local-buf atomic under --tsan-atomics") "non-escaping stack (local-buf)"
+        (list alien "--target" tgt "-O2" "--tsan-atomics" "--file" lb1 "--out-obj" (cat wd "/lb1t_" tgt ".o")))
+      (a7-fail (cat tgt " rejects local-buf slice-sub atomic under --tsan-atomics") "non-escaping stack (local-buf)"
+        (list alien "--target" tgt "-O2" "--tsan-atomics" "--file" lb2 "--out-obj" (cat wd "/lb2t_" tgt ".o")))
+      (a7-run-local-buf-tsan-loop alien wd lb1 lb2 (cdr tgts)))))
+
+;; Section 5: Negative compile-time & independent IR-verifier checks.
+(def- a7-run-negs ((alien str) (irv str) (wd str) (src str)) -> bool (!io !fs !exec)
+  (progn
+    (a7-neg alien wd "load_rel" "(def f ((s (slice u8))) -> i64 (return (atomic-load-u8 s 0 :release)))\n" "illegal memory order")
+    (a7-neg alien wd "load_ar"  "(def f ((s (slice u8))) -> i64 (return (atomic-load-u16 s 0 :acq-rel)))\n" "illegal memory order")
+    (a7-neg alien wd "store_acq" "(def f ((s (slice u8 mut))) -> i64 (atomic-store-u8! s 0 1 :acquire) (return 0))\n" "illegal memory order")
+    (a7-neg alien wd "store_ar"  "(def f ((s (slice u8 mut))) -> i64 (atomic-store-u16! s 0 1 :acq-rel) (return 0))\n" "illegal memory order")
+    (a7-neg alien wd "fence_rlx" "(def f () -> i64 (atomic-fence :relaxed) (return 0))\n" "illegal memory order")
+    (a7-neg alien wd "bad_ord"   "(def f ((s (slice u8 mut))) -> i64 (return (atomic-xadd-u8! s 0 1 :bogus)))\n" "invalid memory order")
+    (a7-neg alien wd "u16_odd"   "(def f ((s (slice u8))) -> i64 (return (atomic-load-u16 s 1)))\n" "2-byte aligned")
+    (a7-neg alien wd "ro_u8"     "(def f ((s (slice u8))) -> i64 (return (atomic-xchg-u8! s 0 1)))\n" "mut")
+    (a7-neg alien wd "ro_u16"    "(def f ((s (slice u8))) -> i64 (atomic-store-u16! s 0 1) (return 0))\n" "mut")
+    (a7-neg alien wd "wrong_ptr" "(def f ((p (ptr u16 mut))) -> i64 (return (atomic-xadd-u8! p 0 1)))\n" "u8")
+    (a7-fail "tsan rejected in (attrs isr)" "cannot instrument (attrs isr)"
+      (list alien "--target" "x86-64-none" "-O2" "--tsan-atomics" "--file"
+            (a7-write wd "n_isr.aln" "(def f ((s (slice u8))) -> i64 (attrs isr) (return (atomic-load-u8 s 0)))\n") "--out-obj" (cat wd "/ni.o")))
+    (a7-fail "tsan rejected with --out-elf" "--tsan-atomics requires --out-obj"
+      (list alien "--target" "x86-64-none" "-O2" "--tsan-atomics" "--file" src "--out-elf" (cat wd "/n.elf")))
+    (a7-fail "tsan rejected on wasm32-none" "--tsan-atomics requires --out-obj"
+      (list alien "--target" "wasm32-none" "-O2" "--tsan-atomics" "--file" src "--out-obj" (cat wd "/nw.o")))
+    (a7-fail "--allow-wasm-atomics rejected on x86-64-none" "requires --target wasm32-none"
+      (list alien "--target" "x86-64-none" "-O2" "--allow-wasm-atomics" "--file" src "--out-obj" (cat wd "/nwa.o")))
+    (a7-run-local-buf-tsan alien wd (list "x86-64-none" "aarch64-none" "aarch64-apple-none"))
+    (a7-run-ro-interproc alien irv wd "x86-64-none" "read-only .rodata address")
+    (a7-run-ro-interproc alien irv wd "aarch64-none" "forbidden static code/data label address")
+    ;; Direct IR-verifier negative checks: AArch64 ldxr-x vs ldaxr-x unwritten stack read, TSan MIR without --tsan-atomics,
+    ;; forged direct .rodata writes via TSan on x86-64 & AArch64, and 0xFE Wasm rejected without --allow-wasm-atomics.
+    (let ((tmir (cat wd "/tsan.mir")) (wfe (cat wd "/w32_fe.o"))
+          (rosrc (a7-write wd "ro_ld.aln" "(const-bytes ro_c \"abcd\")\n(def f () -> i64 (return (atomic-load-u8 ro_c 0 :acquire)))\n"))
+          (rox (cat wd "/ro_x64.mir")) (roa (cat wd "/ro_a64.mir"))
+          (mu-ax (a7-write wd "a64_unw_ldaxr.mir" (a7-a64-unwritten-mir "ldaxr-x")))
+          (mu-x  (a7-write wd "a64_unw_ldxr.mir"  (a7-a64-unwritten-mir "ldxr-x"))))
+      (a7-fail "IRV rejects forged AArch64 ldaxr-x reading unwritten stack bytes" "read of unwritten stack bytes"
+        (list irv "--target" "aarch64-none" "--air-file" mu-ax "--strict-unpriv"))
+      (a7-fail "IRV rejects forged AArch64 ldxr-x reading unwritten stack bytes" "read of unwritten stack bytes"
+        (list irv "--target" "aarch64-none" "--air-file" mu-x "--strict-unpriv"))
+      (a7-ok "emit TSan MIR for negative verifier check"
+        (list alien "--target" "x86-64-none" "-O2" "--allow-static-mut" "--tsan-atomics" "--file" src "--out-obj" (cat wd "/tm.o") "--emit-mir" tmir))
+      (a7-fail "IRV rejects __tsan_atomic* MIR without --tsan-atomics" "call target not a valid fn entry"
+        (list irv "--target" "x86-64-none" "--air-file" tmir "--strict-unpriv" "--allow-static-mut"))
+      (a7-ok "emit x86-64 const-bytes TSan MIR for forged .rodata write test"
+        (list alien "--target" "x86-64-none" "-O2" "--tsan-atomics" "--verify-ir" "--file" rosrc "--out-obj" (cat wd "/rx.o") "--emit-mir" rox))
+      (let ((frox (a7-write wd "ro_x64_forged.mir" (s/replace-all (read-file rox) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
+        (a7-fail "IRV rejects forged x86-64 .rodata write via __tsan_atomic8_store" "read-only .rodata address"
+          (list irv "--target" "x86-64-none" "--air-file" frox "--strict-unpriv" "--tsan-atomics")))
+      (a7-ok "emit aarch64 const-bytes TSan MIR for forged .rodata write test"
+        (list alien "--target" "aarch64-none" "-O2" "--tsan-atomics" "--verify-ir" "--file" rosrc "--out-obj" (cat wd "/ra.o") "--emit-mir" roa))
+      (let ((froa (a7-write wd "ro_a64_forged.mir" (s/replace-all (read-file roa) "__tsan_atomic8_load" "__tsan_atomic8_store"))))
+        (a7-fail "IRV rejects forged AArch64 .rodata write via __tsan_atomic8_store" "read-only .rodata address"
+          (list irv "--target" "aarch64-none" "--air-file" froa "--strict-unpriv" "--tsan-atomics")))
+      (a7-fail "IRV rejects 0xFE Wasm32 object without --allow-wasm-atomics" "not permitted"
+        (list irv "--target" "wasm32-none" "--strict-unpriv" "--verify-wasm-fs" wfe "--wasm-kind" "obj")))))
+
+;; CLI entry point running all 5 multi-target Typed Alien-S S3-7 atomic, memory-order, Wasm32, and TSan verification suites.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((alien (or (a7-tool "ALIEN_BIN" "" "build/alien") "build/alien"))
+         (irv (or (a7-tool "IR_VERIFY_BIN" "" "build/alien-ir-verify") "build/alien-ir-verify"))
+         (cc (or (a7-tool "CC" "gcc" "/usr/bin/gcc") (a7-tool "CC" "clang" "/usr/bin/clang") "cc"))
+         (clang (a7-tool "CLANG" "clang" "/usr/bin/clang"))
+         (objdump (if (sh/exec-p "/usr/local/bin/objdump") "/usr/local/bin/objdump" (a7-tool "OBJDUMP" "objdump" "/usr/bin/objdump")))
+         (lld (a7-find-lld))
+         (qemu (a7-find-qemu))
+         (node (a7-tool "NODE" "node" "/usr/local/bin/node")))
+    (sh/with-temp-dir "alien-s-s3-7-atomics"
+      (lambda ((wd str)) -> i64
+        (let ((src (a7-write wd "core.aln" (a7-src-core))))
+          (a7-read-span alien wd "atomic-load-acq-u64" "u64")
+          (a7-read-span alien wd "atomic-load-acq-u32" "u32")
+          (a7-read-span alien wd "atomic-load-u16" "u16")
+          (a7-read-span alien wd "atomic-load-u8" "u8")
+          (a7-run-x64 alien cc objdump wd src)
+          (a7-run-a64 alien objdump clang lld qemu wd src)
+          (a7-run-wasm alien irv lld node wd)
+          (a7-run-tsan alien cc wd src)
+          (a7-run-negs alien irv wd src)
+          (print "[PASS] Typed Alien-S sub-word (u8/u16) atomics, C11 memory orders & --tsan-atomics: ALL CHECKS PASSED")
+          0)))))

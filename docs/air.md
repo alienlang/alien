@@ -895,7 +895,7 @@ Instruction selection runs **before** register allocation and produces target MI
   `--call xa-air-ra-loop-stats --aln-file-arg <air-l>` reports, per function of an `--emit-air-l` dump and
   per target, MIR-level estimates of the edge-copy moves, the register moves and stack-slot references
   inside hot loop blocks, the slots, the callee-saved registers, the frame size and a loop-weighted move
-  cost (gated by [`tests/compiler/p11_ra_loop_opt_test.aln`](../tests/compiler/p11_ra_loop_opt_test.aln)).
+  cost (gated by [`tests/compiler/codegen/p11_ra_loop_opt_test.aln`](../tests/compiler/codegen/p11_ra_loop_opt_test.aln)).
 - Sandbox JIT compiles use a guaranteed `O(N)` single-pass local allocator with no backward liveness fixpoint (§5.6).
 - **Constant rematerialization** (`xa-air-ra-remat-*` in
   [`src/air/xa_air_ra_alloc.aln`](../src/air/xa_air_ra_alloc.aln), driven by `xa-be-x64-ra-remat` /
@@ -1979,7 +1979,7 @@ A target supplies:
   lane by lane through the frame's temporary slots with the native semantics (wrapping integer `v.sub`,
   signed integer `v.min` / `v.max`, float `v.min a b` = `a < b ? a : b`), and an op the lane type has no
   emulation for fails closed;
-  [`tests/compiler/p13_simd_lane_emul_test.aln`](../tests/compiler/p13_simd_lane_emul_test.aln) checks them
+  [`tests/compiler/simd/p13_simd_lane_emul_test.aln`](../tests/compiler/simd/p13_simd_lane_emul_test.aln) checks them
   against AArch64 and alien-air-eval.
 - **AArch64 (`src/be/a64/xa_be_a64.aln`)**: ARMv8-A 32-bit encoder, 2-segment ELF64 writer, MIR builder,
   instruction selection (including baseline ARMv8.0 128-bit and 2x128-bit NEON SIMD legalization via
@@ -2045,7 +2045,7 @@ A target supplies:
   blocks. The body post-pass ([`xa-obj-wasm-pp-copy-simd`](../src/obj/xa_obj_wasm.aln)) decodes every
   SIMD128 immediate (memargs, lane bytes, the 16 bytes of `v128.const` and `i8x16.shuffle`), and
   `xa-be-wasm-simd-selftest-cli` writes a fixture running every op on every lane shape that
-  [`tests/compiler/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/p11_autovec_v4_wasm_simd_test.aln)
+  [`tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln)
   checks lane by lane in Node and Bun.
 - **XAO linker ([`tools/xa_xao_linker.aln`](../tools/xa_xao_linker.aln))**: arch-tagged `XAO7` objects (with `BTBL` backtrace tables) plus `XSG8`/`XIF1`/`XPL2` caches, typed relocation records for AArch64 split-instruction `ADRP`+`ADD_LO12` and `CALL26`/`JUMP26`/`ABS64`, and range-extension veneers if `.text` exceeds ±128 MiB. For guard-eliding workers exported across separate-compilation units, [`tools/xao_linker/xa_xao_abi_entry.aln`](../tools/xao_linker/xa_xao_abi_entry.aln) vets every XIF1 `abi-entry` record schema and SHA-256 worker digest (`__air_w_<h16>_<name>`) before parsing (`xa-xao-abi-entry-check`), pins each worker alias to one defining object across the final consumed relocation stream (`xa-xao-abi-entry-verify-links`), and accepts relocations against one only as direct calls or jumps (linearly decoding x86-64 `.text` so every `text-rel32` lands on the `rel32` of a 5-byte `E8`/`E9`, or requiring AArch64 `CALL26` on `bl` / `JUMP26` on `b`), failing closed on any `cdata-rel64` data/address reference or provider lacking an emitter `abi-desc`.
 

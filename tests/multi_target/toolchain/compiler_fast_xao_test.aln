@@ -1,0 +1,156 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/toolchain/compiler_fast_xao_test.aln -- `make compiler-fast` regression gate (Linux x86-64)
+;;;   1. The real Makefile recipe links every COMPILER_MODULES file as its own .xao unit.
+;;;   2. The staged copies in build/.compiler-fast parse to the `src/` forms with only top-level `def-` heads made public.
+;;;   3. The linked compiler emits the packed compiler's exact ELF and stdlib .xao, and both agree on numeric labels.
+;;;   4. alien-link keeps `def-` and `defun-local` private between ordinary user units.
+;;; Usage: build/alien-run --lib-dir lib tests/multi_target/toolchain/compiler_fast_xao_test.aln
+
+(import mt_test_helpers :only (chk host-arch no-skip-mode-p))
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type cf-res (tuple i64 str str))
+(type cf-strs (list str))
+
+;; Runs argv with no stdin, returning #(rc stdout stderr).
+(def- run ((argv cf-strs)) -> cf-res !exec (sh/exec-cmd argv ""))
+
+;; Tests for a zero exit status.
+(def- ok-p ((r cf-res)) -> bool (fx= (at r 0) 0))
+
+;; Joins stdout and stderr for diagnostics and message checks.
+(def- both ((r cf-res)) -> str (cat (at r 1) (at r 2)))
+
+;; Finds the single-line `COMPILER_MODULES :=` assignment.
+(def- modules-line ((lines cf-strs)) -> str
+  (cond
+    ((null lines) "")
+    ((s/starts-with (car lines) "COMPILER_MODULES := $(addprefix ") (car lines))
+    (t (modules-line (cdr lines)))))
+
+;; Prepends the addprefix argument to each word.
+(def- module-paths ((prefix str) (words cf-strs) (acc cf-strs)) -> cf-strs
+  (if (null words) (reverse acc) (module-paths prefix (cdr words) (cons (cat prefix (car words)) acc))))
+
+;; Reads the ordered compiler module list from the Makefile.
+(def- compiler-modules () -> cf-strs !fs-ro
+  (let* ((line (modules-line (s/split-lines (read-file "Makefile"))))
+         (start (len "COMPILER_MODULES := $(addprefix "))
+         (comma (string-find line "," 0)))
+    (if (fx< comma start)
+      nil
+      (module-paths (sub line start comma) (s/split-ws (sub line (fx+ comma 1) (fx- (len line) 1))) nil))))
+
+;; Rewrites every top-level `def-` head to `def`. Embedded source strings such as the stdlib text must stay intact.
+(def- public-forms (forms acc)
+  (if (null forms)
+    (reverse acc)
+    (let ((form (car forms)))
+      (public-forms (cdr forms)
+        (cons (if (and (pairp form) (eq (car form) 'def-)) (cons 'def (cdr form)) form) acc)))))
+
+;; Returns the first module whose staged copy differs from its public form, or "".
+(def- stage-mismatch ((mods cf-strs)) -> str (!fs-ro !try)
+  (if (null mods)
+    ""
+    (let ((src (try-parse-lisp (read-file (car mods))))
+          (staged (try-parse-lisp (sh/read-file-or (cat "build/.compiler-fast/" (car mods)) ""))))
+      (if (and (eq (at src 0) 'ok) (eq (at staged 0) 'ok)
+               (equal (public-forms (at src 1) nil) (at staged 1)))
+        (stage-mismatch (cdr mods))
+        (car mods)))))
+
+;; Runs the recipe even when its target is fresh, without rebuilding alien-link under concurrent suites.
+(def- check-recipe ((mods cf-strs) (fail i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((r (run (list "/usr/bin/env" "-u" "MAKEFLAGS" "-u" "MFLAGS" "-u" "MAKELEVEL" "make" "-o" "build/alien-link"
+                       "-W" "src/xa_comp_mod.aln" "compiler-fast")))
+         (units (cat " " (str (len mods)) " engines"))
+         (f1 (chk (and (ok-p r) (s/contains (at r 1) units))
+                  (cat "make compiler-fast links" units) (both r) fail))
+         (bad (if (and (ok-p r) (not (null mods))) (stage-mismatch mods) "no staged modules")))
+    (chk (equal bad "") "staged units change only top-level def- heads" bad f1)))
+
+;; Compiles examples/hello_pure.aln to `out` with `comp`.
+(def- compile-hello ((comp str) (out str)) -> cf-res !exec
+  (run (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" "examples/hello_pure.aln" "--out-elf" out)))
+
+;; Requires the linked and packed compilers to emit one identical, runnable ELF.
+(def- check-codegen ((tmp str) (fast str) (packed str) (fail i64)) -> i64 (!io !fs-ro !exec !try)
+  (let* ((fast-elf (cat tmp "/hello-fast"))
+         (packed-elf (cat tmp "/hello-packed"))
+         (rf (compile-hello fast fast-elf))
+         (rp (compile-hello packed packed-elf))
+         (same (and (ok-p rf) (ok-p rp) (equal (read-file fast-elf) (read-file packed-elf))))
+         (demo (if same (run (list fast-elf "--call" "demo")) rf)))
+    (chk (and same (ok-p demo) (fx> (len (at demo 1)) 0))
+         "linked compiler emits the packed compiler's hello_pure ELF" (cat (both rf) (both rp) (both demo)) fail)))
+
+;; Requires both compilers to emit one stdlib object, whose embedded source has private helpers of its own.
+(def- check-stdlib ((tmp str) (fast str) (packed str) (fail i64)) -> i64 (!io !fs-ro !exec)
+  (let* ((entry (list "--call" "xa-compile-stdlib-xao-air-x64" "--raw" "--out"))
+         (fast-out (cat tmp "/stdlib-fast"))
+         (packed-out (cat tmp "/stdlib-packed"))
+         (rf (run (cons fast (append entry (list fast-out)))))
+         (rp (run (cons packed (append entry (list packed-out))))))
+    (chk (and (ok-p rf) (ok-p rp) (equal (read-file fast-out) (read-file packed-out)))
+         "linked compiler emits the packed compiler's stdlib object" (cat (both rf) (both rp)) fail)))
+
+;; Inserts two numeric labels through the encoder with a usemap and no initial table.
+(def- apply-labels ((comp str) (second str)) -> cf-res !exec
+  (run (list comp "--call" "xa-apply-evts-nobr" "--args"
+             (cat "(((0 1048576 . 7) (0 2097152 . " second ")) 100 t nil nil)"))))
+
+;; Checks that xa-apply-evts-nobr-u threads the fresh !map of a sibling unit's private inserter.
+(def- check-labels ((comp str) (tag str) (fail i64)) -> i64 (!io !exec)
+  (let* ((sparse (apply-labels comp "99999999"))
+         (dup (apply-labels comp "7"))
+         (f1 (chk (and (ok-p sparse) (equal (s/rstrip-nl (at sparse 1)) "(nil . #<map:2>)"))
+                  (cat tag " keeps sparse numeric labels") (both sparse) fail)))
+    (chk (and (not (ok-p dup)) (s/contains (both dup) "xa-asm: duplicate label definition: 7"))
+         (cat tag " rejects a duplicate numeric label") (both dup) f1)))
+
+;; Links two user units (a shared provider plus `body`) with the same alien-link the recipe uses.
+(def- link-user ((tmp str) (packed str) (name str) (body str)) -> cf-res (!fs !exec)
+  (let ((provider (cat tmp "/provider.aln"))
+        (caller (cat tmp "/" name ".aln"))
+        (manifest (cat tmp "/" name ".manifest")))
+    (write-file provider "(def- hidden (x) (+ x 1))\n(defun-local old-hidden (x) (+ x 2))\n(def shown (x) (old-hidden (hidden x)))\n")
+    (write-file caller body)
+    (write-file manifest (cat provider "\n" caller "\n"))
+    (run (list "build/alien-link" "--compiler" packed "--cache-dir" (cat tmp "/cache") "--workers" "1"
+               "--manifest" manifest "--out-elf" (cat tmp "/" name)))))
+
+;; Requires a call to another user unit's private `callee` to fail to link and leave no binary.
+(def- check-user-private ((tmp str) (packed str) (callee str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((name (cat "calls-" callee))
+         (r (link-user tmp packed name (cat "(def main () (" callee " 41))\n"))))
+    (chk (and (not (ok-p r)) (s/contains (both r) (cat "Unbound variable: " callee)) (not (sh/file-p (cat tmp "/" name))))
+         (cat "user unit cannot call another unit's private " callee) (both r) fail)))
+
+;; Checks ordinary user units: public calls link, equal private names stay separate and private calls are rejected.
+(def- check-user-units ((tmp str) (packed str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((r (link-user tmp packed "separate" "(def- hidden (x) (* x 100))\n(def main () (list (shown 39) (hidden 2)))\n"))
+         (out (if (ok-p r) (run (list (cat tmp "/separate") "--call" "main")) r))
+         (f1 (chk (and (ok-p out) (equal (s/rstrip-nl (at out 1)) "(42 200)"))
+                  "user units keep equal private names separate" (both out) fail)))
+    (check-user-private tmp packed "old-hidden" (check-user-private tmp packed "hidden" f1))))
+
+;; Runs every check in a private directory and returns the failure count.
+(def- run-checks ((tmp str)) -> i64 (!io !fs !exec !try)
+  (let* ((packed "build/alien-compiler")
+         (fast "build/alien-compiler-fast")
+         (f1 (check-recipe (compiler-modules) 0))
+         (f2 (if (fx= f1 0) (check-stdlib tmp fast packed (check-codegen tmp fast packed f1)) f1))
+         (f3 (if (fx= f1 0) (check-labels fast "linked compiler" f2) f2)))
+    (check-user-units tmp packed (check-labels packed "packed compiler" f3))))
+
+;; Entry point: requires a Linux x86-64 host with make and prints a counted skip otherwise.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (if (or (not (equal (host-arch) "x86_64")) (null (sh/which "make")))
+    (progn (tk/skip-suite! "compiler_fast_xao_test" "needs an x86-64 host with make") (if (no-skip-mode-p) 1 0))
+    (let ((fails (sh/with-temp-dir "compiler-fast-" run-checks)))
+      (if (fx= fails 0)
+        (progn (print "[PASS] compiler_fast_xao_test: all checks passed") 0)
+        (progn (print (cat "[FAIL] compiler_fast_xao_test: " (str fails) " check(s) failed")) 1)))))

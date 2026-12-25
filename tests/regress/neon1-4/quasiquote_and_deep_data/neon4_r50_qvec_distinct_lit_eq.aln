@@ -2,7 +2,7 @@
 ;; Distinct lexical quoted vector and pair literals with identical contents must never alias under `eq`, while
 ;; inlined copies of a single lexical literal keep one identity (`t`) uniformly across Phase 23 modes (x86-64
 ;; -O1/-O2/GC64K, AArch64 a64, and `alien-eval`); `--jit-aln`, wasm32, `--caps`, and `--acr` parity is covered by
-;; `tests/multi_target/qvec_label_dedup_mt_test.aln`.
+;; `tests/multi_target/codegen/qvec_label_dedup_mt_test.aln`.
 ;; Regression for #310 (`fd91326e`): `xa-air-l-emit-vec-data` previously interned compact vectors (`<= 128` nodes) by
 ;; printed contents, merging distinct source occurrences onto one `vec_` label and breaking both `compiled == alien-eval`
 ;; parity (`(eq '#(7 8) '#(7 8))` -> `t` vs `nil`) and `-O1 == -O2` parity on >=64-def modules (`(eq (qv1) (qv2))` -> `nil`

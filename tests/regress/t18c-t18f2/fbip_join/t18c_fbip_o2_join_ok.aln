@@ -2,7 +2,7 @@
 ;; Wave-T18 C2: the `-O2` linear-ownership inference accepts a self-call argument that is a join (`if`, catch-all
 ;; `cond`/`case`, `let`, `progn`) of the active parameter and update chains on it, so an unannotated `map-put` loop
 ;; keeps `rt_fbip_map_put` and a `cons` accumulator keeps `rt_fbip_reverse` at `-O2`
-;; (tests/compiler/t18c_fbip_join_airl_test.aln). Every value matches `-O1` and the evaluator.
+;; (tests/compiler/inlining/t18c_fbip_join_airl_test.aln). Every value matches `-O1` and the evaluator.
 
 ;; Every other step puts a key.
 (def- m-if (m i n)

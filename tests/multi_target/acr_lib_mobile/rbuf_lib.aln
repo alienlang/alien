@@ -1,7 +1,7 @@
 ;;; tests/multi_target/acr_lib_mobile/rbuf_lib.aln -- --acr --lib fixture: host threads (no ACR worker) read TCP
 ;;; at once. Each host thread pumps echoes of its own letter through a green echo actor and counts any reply that
 ;;; holds another connection's bytes (regression for receive buffers shared across threads without a worker).
-;;; Driven by rbuf_host.c from tests/multi_target/acr_lib_mobile_test.aln.
+;;; Driven by rbuf_host.c from tests/multi_target/lib_objects/acr_lib_mobile_test.aln.
 
 (import acr_net)
 

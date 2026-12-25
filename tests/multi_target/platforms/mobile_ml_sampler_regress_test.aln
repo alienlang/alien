@@ -1,0 +1,126 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln -- Regression tests for the mobile ML C-ABI sampler fixture
+;;;
+;;; R61-3: ml_sample_argmax in tests/multi_target/fixtures/mobile_ml_sampler.aln compared logits scaled by 1/temp, so
+;;;        an extreme temperature overflowed them to inf (or underflowed them to 0) and index 0 won the resulting
+;;;        tie, and a leading NaN logit won the whole scan (or its half of the parallel split). It must return the
+;;;        true argmax for every temperature, skip NaN logits and return -1 when every logit is NaN.
+;;; R61-4: The exported mobile_ml_run_parity() in tests/multi_target/fixtures/mobile_ml_kernel_bench.c called
+;;;        alien_lib_shutdown(), which is final for the process, so with the Alien sampler linked a second call
+;;;        (another JNI request, say) failed with "library has been shut down". It must pass on every call and
+;;;        from any thread; the standalone main() shuts the library down once at exit.
+;;; tests/multi_target/fixtures/mobile_ml_sampler_harness.c checks both against the sampler's --lib object and the
+;;; kernel bench built with -DMOBILE_ML_WITH_ALIEN -DMOBILE_ML_NO_MAIN. When a compiler links
+;;; -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then clang, then cc), it runs again under ASan, UBSan and LSan.
+;;; Run from the repository root: ./tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln
+
+(import sh :as sh)
+(import mt_test_helpers :only (find-host-cc tally3-check tally3-skip))
+
+;; True when cand (a compiler path, possibly empty) links a -fsanitize=address,undefined program.
+(def- san-cc-p ((cand str) (tmp str)) -> bool !exec
+  (and (fx> (len cand) 0)
+       (fx= (at (sh/exec-cmd (list cand "-fsanitize=address,undefined" "-x" "c" "-" "-o" (cat tmp "/probe"))
+                             "int main(void) { return 0; }\n") 0)
+            0)))
+
+;; First sanitizer-capable compiler among $ALIEN_CLANG_BIN, clang and cc, or "" when none links ASan + UBSan.
+(def- find-san-cc ((tmp str)) -> str (!fs-ro !exec)
+  (let* ((env (sh/getenv "ALIEN_CLANG_BIN"))
+         (c0 (if (stringp env) env ""))
+         (w1 (sh/which "clang"))
+         (c1 (if (null w1) "" w1))
+         (w2 (sh/which "cc"))
+         (c2 (if (null w2) "" w2)))
+    (cond
+      ((san-cc-p c0 tmp) c0)
+      ((san-cc-p c1 tmp) c1)
+      ((san-cc-p c2 tmp) c2)
+      (t ""))))
+
+;; True when the run exited 0 and printed the harness marker.
+(def- harness-ok-p ((r any)) -> bool
+  (and (fx= (at r 0) 0) (fx>= (string-find (at r 1) "MOBILE_ML_SAMPLER_HARNESS_OK" 0) 0)))
+
+;; Compiles harness + neon shim + bench lib object + sampler object + NEON leaf object, then runs under timeout(1).
+(def- run-harness ((cc str) (flags (list str)) (tmp str) (obj str) (bobj str) (nobj str) (bin str)) -> any !exec
+  (let ((rc (sh/exec-cmd (append (cons cc (append (list "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror") flags))
+                                 (list "-I" tmp "-DMOBILE_ML_WITH_ALIEN" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                                       "tests/multi_target/fixtures/mobile_ml_sampler_harness.c"
+                                       "tests/multi_target/fixtures/mobile_ml_neon_shim.c"
+                                       bobj obj nobj "-pthread" "-lm" "-o" bin))
+                         "")))
+    (if (fx= (at rc 0) 0)
+      (sh/exec-cmd (list "timeout" "600" bin) "")
+      (vec 1 "" (cat "compile failed: " (at rc 2))))))
+
+;; Prints the harness stderr when a run failed, so a FAIL names its checks.
+(def- show-failure ((r any)) -> bool !io
+  (if (harness-ok-p r) t (progn (print (at r 2)) nil)))
+
+;; ASan + UBSan + LSan pass with the first sanitizer-capable compiler, else [SKIP].
+(def- sanitizer-pass ((st (list i64)) (tmp str) (obj str) (bobj str) (nobj str)) -> (list i64) (!io !fs-ro !exec)
+  (let ((scc (find-san-cc tmp)))
+    (if (fx= (len scc) 0)
+      (tally3-skip st "sampler harness under ASan + UBSan + LSan" "compiler linking -fsanitize=address,undefined ($ALIEN_CLANG_BIN, clang, cc)")
+      (let* ((r (run-harness scc (list "-g" "-fsanitize=address,undefined" "-fno-sanitize-recover=all")
+                             tmp obj bobj nobj (cat tmp "/harness_asan")))
+             (_f (show-failure r)))
+        (tally3-check st "sampler harness under ASan + UBSan + LSan" (harness-ok-p r))))))
+
+;; Locate objcopy/llvm-objcopy to isolate bench_lib.o's lifecycle symbols from sampler.o.
+(def- find-objcopy () -> str (!fs-ro !exec)
+  (let ((c1 (sh/which "objcopy")))
+    (if (not (null c1)) c1
+      (let ((c2 (sh/which "llvm-objcopy"))) (if (not (null c2)) c2 "")))))
+
+;; Builds the sampler --lib object + header, Pure-Alien bench --lib object, and NEON leaf object, then runs checks.
+(def- sampler-checks ((st (list i64)) (tmp str) (cc str)) -> (list i64) (!io !fs-ro !exec)
+  (let* ((obj (cat tmp "/sampler.o"))
+         (hdr (cat tmp "/sampler.h"))
+         (braw (cat tmp "/bench_raw.o"))
+         (bobj (cat tmp "/bench.o"))
+         (nobj (cat tmp "/rt_neon_leaves.o"))
+         (oc (find-objcopy))
+         (r1 (sh/exec-cmd (list "build/alien" "--file" "tests/multi_target/fixtures/mobile_ml_sampler.aln" "--lib"
+                                "--out-obj" obj "--emit-header" hdr) ""))
+         (r1b (if (fx= (at r1 0) 0)
+                (sh/exec-cmd (list "build/alien" "-O2" "--lib" "--lib-dir" "tests/multi_target/fixtures"
+                                   "--caps" "io,ffi" "--file" "tests/multi_target/fixtures/mobile_ml_kernel_bench.aln"
+                                   "--out-obj" braw) "")
+                (vec 1 "" (at r1 2))))
+         (r1c (if (and (fx= (at r1b 0) 0) (fx> (len oc) 0))
+                (sh/exec-cmd (list oc "--keep-global-symbol=mobile_ml_run_parity"
+                                   "--keep-global-symbol=mobile_ml_decode_step_q8"
+                                   "--keep-global-symbol=mobile_ml_bench_decode_tok_per_sec"
+                                   "--keep-global-symbol=mobile_ml_sampler_edge_checks"
+                                   braw bobj) "")
+                (vec 1 "" (at r1b 2))))
+         (r1d (if (fx= (at r1c 0) 0)
+                (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                   "--src" "ext/ml/kernels/rt_neon_leaves.aln" "--quoted-def" "auto"
+                                   "--visibility" "hidden" "--out" nobj
+                                   "--alien" "build/alien" "--verifier" "build/alien-ir-verify") "")
+                (vec 1 "" (at r1c 2))))
+         (built (and (fx= (at r1 0) 0) (fx= (at r1b 0) 0) (fx= (at r1c 0) 0) (fx= (at r1d 0) 0)
+                     (sh/file-p obj) (sh/file-p hdr) (sh/file-p bobj) (sh/file-p nobj)))
+         (s1 (tally3-check st "build mobile_ml_sampler.aln as a --lib object with its C header" built))
+         (r2 (if built (run-harness cc nil tmp obj bobj nobj (cat tmp "/harness"))
+               (vec 1 "" (cat (at r1 2) (at r1b 2) (at r1c 2) (at r1d 2)))))
+         (_f (show-failure r2))
+         (s2 (tally3-check s1 "R61-3 argmax at extreme temperatures / NaN / ties, R61-4 re-callable mobile_ml_run_parity"
+               (harness-ok-p r2))))
+    (if built (sanitizer-pass s2 tmp obj bobj nobj) s2)))
+
+;; Entry point: runs the sampler regressions (a [SKIP] without a C compiler); exits 1 on any failure.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((tmp (sh/mktemp-dir "alien-mobile-ml-sampler-"))
+         (_h (print "=== Mobile ML C-ABI sampler regressions ==="))
+         (cc (find-host-cc))
+         (st (if (fx= (len cc) 0)
+               (tally3-skip (list 0 0 0) "mobile ML sampler harness" "cc/gcc/clang")
+               (sampler-checks (list 0 0 0) tmp cc)))
+         (_rm (sh/rm-rf tmp))
+         (fail (nth 1 st)))
+    (print (cat "=== Summary: " (str (nth 0 st)) " PASS, " (str fail) " FAIL, " (str (nth 2 st)) " SKIP ==="))
+    (if (fx> fail 0) 1 0)))

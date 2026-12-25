@@ -1,0 +1,178 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/host_w4g_win64.aln
+;;; Pure-Alien live Win64 COFF ms_abi parity host for pc_w4g.aln.
+;;; Verifies zero TlsGetValue + LastError preservation across raw c-ptr leaves (R11p/R12/R13/R14),
+;;; 56-bit pointer entry guards (both register and 10th stack arg), Tier-2 out-of-range write bailout,
+;;; and 3-way fast == slow == reference parity on w4g_digits.
+
+(import win64_coff_loader :as w)
+
+;; Fill 8192-byte buffer with (i * 37 + (i >> 3) + 11) & 255.
+(def- fill-buf ((p int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8192)
+    0
+    (progn
+      (ffi-write-u8 p i (fxand (fx+ (fx+ (fx* i 37) (fxshr i 3)) 11) 255))
+      (fill-buf p (fx+ i 1)))))
+
+;; Independent references for chase, digits, mix, and stride.
+(def- ref-chase-go ((p int) (i i64) (n i64) (acc int)) -> int !ffi
+  (if (fx>= i n)
+    acc
+    (let* ((wd (ffi-read-u32 p (fx* 4 i)))
+           (term (fxxor (fxand wd 65535) (fxand (fxshr wd 16) 4095))))
+      (ref-chase-go p (fx+ i 1) n (u64-and (+ acc term) 4294967295)))))
+
+(def- ref-digits-go ((p int) (i i64) (n i64) (c i64)) -> i64 !ffi
+  (if (fx>= i n)
+    c
+    (let ((b (ffi-read-u8 p i)))
+      (ref-digits-go p (fx+ i 1) n (if (and (fx>= b 48) (fx<= b 57)) (fx+ c 1) c)))))
+
+(def- ref-mix-go ((p int) (i i64) (n i64) (acc int)) -> int !ffi
+  (if (fx>= i n)
+    acc
+    (let ((nv (u64-and (u64+ (u64-shl acc 3) (ffi-read-u8 p i)) 1152921504606846975)))
+      (ref-mix-go p (fx+ i 1) n nv))))
+
+(def- ref-stride-go ((p int) (i i64) (n i64) (acc i64)) -> i64 !ffi
+  (if (fx>= i n)
+    acc
+    (ref-stride-go p (fx+ i 3) n (fx+ acc (ffi-read-u8 p (fx* 2 i))))))
+
+;; Sweep helpers.
+(def- sweep-chase ((fn int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 300)
+    0
+    (progn
+      (w/w64-chk-eq (w/w64-call2 fn buf n) (ref-chase-go buf 0 n 0) "chase")
+      (sweep-chase fn buf (fx+ n 7)))))
+
+(def- sweep-stride ((fn int) (p int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 1000)
+    0
+    (progn
+      (w/w64-chk-eq (w/w64-call2 fn p n) (ref-stride-go p 0 n 0) "stride")
+      (sweep-stride fn p (fx+ n 13)))))
+
+(def- sweep-mix ((fn int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 4096)
+    0
+    (progn
+      (w/w64-chk-eq (w/w64-call2 fn buf n) (ref-mix-go buf 0 n 0) "mix")
+      (sweep-mix fn buf (fx+ n 97)))))
+
+(def- sweep-digits ((fn int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 8192)
+    0
+    (progn
+      (w/w64-chk-eq (w/w64-call2 fn buf n) (ref-digits-go buf 0 n 0) "digits")
+      (sweep-digits fn buf (fx+ n 89)))))
+
+(def- sweep-digits-slow ((fast int) (slow int) (buf int) (n i64)) -> i64 (!io !ffi)
+  (if (fx> n 8192)
+    0
+    (let ((r (ref-digits-go buf 0 n 0))
+          (gs (w/w64-call2 slow buf n))
+          (gf (w/w64-call2 fast buf n)))
+      (w/w64-chk-eq gs r "digits slow ref")
+      (w/w64-chk-eq gf gs "digits fast==slow")
+      (sweep-digits-slow fast slow buf (fx+ n 89)))))
+
+;; Run all W4G checks: zero-TLS fast paths, 56-bit guard bailouts, Tier-2 write bailout, 3-way digits parity.
+(def- run-w4g ((img any) (buf int)) -> i64 (!io !ffi)
+  (let* ((chase (w/coff-find img "w4g_chase"))
+         (pkt (w/coff-find img "w4g_pkt"))
+         (many (w/coff-find img "w4g_many"))
+         (stride (w/coff-find img "w4g_stride"))
+         (pid (w/coff-find img "w4g_ptr_id"))
+         (pdiff (w/coff-find img "w4g_ptr_diff"))
+         (pick (w/coff-find img "w4g_pick"))
+         (wr (w/coff-find img "w4g_wr"))
+         (mix (w/coff-find img "w4g_mix"))
+         (digits (w/coff-find img "w4g_digits"))
+         (digits-slow (w/coff-find-any img "xa_lf_slow_w4g_digits"))
+         (m1 (w/w64-s64->u64 -1))
+         (p56 72057594037927936)
+         (max56 72057594037927935)
+         (hi-p 9223372036854775800)
+         (o-buf (ffi-alloc-buf 8))
+         (w32 (ffi-alloc-buf 16))
+         (exp-pkt (+ (ffi-read-u8 buf 0)
+                     (+ (* (ffi-read-u8 buf 1) 16777216)
+                        (* (ffi-read-u8 buf 2) 65536)
+                        (* (ffi-read-u8 buf 3) 256)
+                        (ffi-read-u8 buf 4))))
+         (exp-many (+ (ffi-read-u8 buf 0) (ffi-read-u8 buf 2) (ffi-read-u8 buf 4) (ffi-read-u8 buf 6)
+                      (ffi-read-u8 buf 8) (ffi-read-u8 buf 10) (ffi-read-u8 buf 12) (ffi-read-u8 buf 14)
+                      (ffi-read-u8 buf 16) (ffi-read-u8 buf 18))))
+    (ffi-write-i64 o-buf 0 0)
+    (ffi-memset w32 0 16)
+    (w/w64-set-last-err 1437209140)
+    (let ((c0 (w/w64-get-tls-calls)))
+      (sweep-chase chase buf 0)
+      (w/w64-chk-eq (w/w64-call2 chase buf 2048) (ref-chase-go buf 0 2048 0) "chase 2048")
+      (w/w64-chk-eq (w/w64-call2 chase buf m1) m1 "chase -1")
+      (w/w64-chk-eq (w/w64-call2 chase 0 5) m1 "chase null")
+      (w/w64-chk-eq (w/w64-call2 pkt buf o-buf) 1 "pkt rc")
+      (w/w64-chk-eq (ffi-read-i64 o-buf 0) exp-pkt "pkt out")
+      (w/w64-chk-eq (w/w64-call2 pkt 0 o-buf) m1 "pkt null0")
+      (w/w64-chk-eq (w/w64-call2 pkt buf 0) m1 "pkt null1")
+      (w/w64-chk-eq (w/w64-call10 many buf (+ buf 1) (+ buf 2) (+ buf 3) (+ buf 4)
+                                       (+ buf 5) (+ buf 6) (+ buf 7) (+ buf 8) (+ buf 9)) exp-many "many")
+      (w/w64-chk-eq (w/w64-call10 many buf buf buf buf buf buf buf buf buf 0) m1 "many null9")
+      (w/w64-chk-eq (w/w64-call10 many buf buf buf buf 0 buf buf buf buf buf) m1 "many null4")
+      (sweep-stride stride (+ buf 1) 0)
+      (w/w64-chk-eq (w/w64-call1 pid buf) buf "pid buf")
+      (w/w64-chk-eq (w/w64-call1 pid max56) max56 "pid max56")
+      (w/w64-chk-eq (w/w64-call2 pdiff buf (+ buf 100)) 100 "pdiff +100")
+      (w/w64-chk-eq (w/w64-call2 pdiff (+ buf 7) buf) (w/w64-s64->u64 -7) "pdiff -7")
+      (sweep-mix mix buf 0)
+      (w/w64-chk-eq (w/w64-call2 mix buf 4097) m1 "mix 4097")
+      (w/w64-chk-eq (w/w64-call2 mix 0 3) m1 "mix null")
+      (sweep-digits digits buf 0)
+      (w/w64-chk-eq (w/w64-call2 digits buf 8192) (ref-digits-go buf 0 8192 0) "digits 8192")
+      (w/w64-chk-eq (w/w64-call2 digits buf 65537) m1 "digits 65537")
+      (w/w64-chk-eq (w/w64-call2 digits 0 3) m1 "digits null")
+      (w/w64-chk-eq (w/w64-call10 pick 0 0 0 0 0 0 0 0 0 buf) buf "pick0")
+      (w/w64-chk-eq (w/w64-call10 pick buf 0 0 0 0 0 0 0 0 (+ buf 5)) (ffi-read-u8 buf 5) "pick1")
+      (w/w64-chk-eq (w/w64-call2 wr w32 (w/w64-s64->u64 -12345)) 1 "wr ok")
+      (w/w64-chk-eq (ffi-read-i32 w32 4) -12345 "wr val")
+      (w/w64-chk-eq (w/w64-call2 wr 0 5) 0 "wr null")
+      (w/w64-chk-eq (w/w64-get-tls-calls) c0 "fast tls")
+      (w/w64-chk-eq (w/w64-get-last-err) 1437209140 "fast lasterr"))
+    (let ((c1 (w/w64-get-tls-calls)))
+      (w/w64-chk-eq (w/w64-call10 pick 0 0 0 0 0 0 0 0 0 p56) p56 "pick p56")
+      (let ((c2 (w/w64-get-tls-calls)))
+        (w/w64-chk (> c2 c1) "pick p56 tls")
+        (w/w64-chk-eq (w/w64-call10 many 0 buf buf buf buf buf buf buf buf p56) m1 "many p56")
+        (let ((c3 (w/w64-get-tls-calls)))
+          (w/w64-chk (> c3 c2) "many p56 tls")
+          (w/w64-chk-eq (w/w64-call1 pid p56) p56 "pid p56")
+          (w/w64-chk (> (w/w64-get-tls-calls) c3) "pid p56 tls"))))
+    (w/w64-chk-eq (w/w64-call1 pid p56) p56 "pid p56 b")
+    (w/w64-chk-eq (w/w64-call1 pid hi-p) hi-p "pid hi-p")
+    (w/w64-chk-eq (w/w64-call2 pdiff p56 (+ p56 16)) 16 "pdiff p56")
+    (let ((c5 (w/w64-get-tls-calls)))
+      (w/w64-call2 wr w32 1099511627776)
+      (w/w64-chk-eq (ffi-read-i32 w32 4) -12345 "wr bail untouched")
+      (w/w64-chk (> (w/w64-get-tls-calls) c5) "wr bail tls"))
+    (sweep-digits-slow digits digits-slow buf 0)
+    (w/w64-chk-eq (w/w64-call2 digits-slow buf 65537) m1 "digits_slow 65537")
+    (w/w64-chk-eq (w/w64-call2 digits-slow 0 3) m1 "digits_slow null")
+    (ffi-free-buf o-buf 8)
+    (ffi-free-buf w32 16)
+    0))
+
+;; Entry point: load Win64 COFF obj from argv[1], run all W4G checks, print W4G_WIN64_OK.
+(def main () -> i64 (!io !fs-ro !ffi)
+  (let* ((argv (sys-argv))
+         (_a (w/w64-chk (fx= (len argv) 2) "usage: host_w4g_win64 <obj>"))
+         (img (w/coff-load (nth 1 argv)))
+         (init (w/coff-find img "alien_lib_init"))
+         (_i (w/w64-chk (= (w/w64-call0-i32 init) 0) "init"))
+         (buf (ffi-alloc-buf 8192)))
+    (fill-buf buf 0)
+    (run-w4g img buf)
+    (ffi-free-buf buf 8192)
+    (print "W4G_WIN64_OK")
+    0))

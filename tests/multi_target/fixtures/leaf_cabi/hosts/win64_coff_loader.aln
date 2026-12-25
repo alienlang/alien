@@ -1,0 +1,419 @@
+;;; tests/multi_target/fixtures/leaf_cabi/hosts/win64_coff_loader.aln
+;;; Pure-Alien Win64 PE/COFF x86-64 object loader, relocator, and ms_abi test helpers.
+;;; Links with win64_msabi_bridge.c (only the irreducible __attribute__((ms_abi)) boundary).
+
+(module win64_coff_loader
+  (export
+    w64-get-last-err w64-set-last-err w64-get-tls-calls w64-ptr->u64 w64-u64->ptr
+    w64-call0-i32 w64-call0 w64-call1 w64-call2 w64-call3 w64-call4
+    w64-call5 w64-call6 w64-call7 w64-call8 w64-call9 w64-call10 w64-call12
+    w64-call-d1 w64-call-d2 w64-call-dd w64-call-mix w64-call-dp w64-call-m10
+    coff-load coff-protect! coff-find coff-find-any coff-make-thunk
+    w64-chk w64-chk-eq w64-alloc-str w64-cstr-has w64-s64->u64 w64-rd-u64-le w64-wr-u64-le)
+
+  (extern-c c-get-last-err "w64_get_last_err" () -> u32)
+  (extern-c c-set-last-err "w64_set_last_err" ((e u32)) -> void)
+  (extern-c c-get-tls-calls "w64_get_tls_calls" () -> i64)
+  (extern-c c-mmap-rwx "w64_mmap_rwx" ((sz u64)) -> c-ptr)
+  (extern-c c-mprotect "w64_mprotect" ((p c-ptr) (sz u64) (prot i32)) -> i32)
+  (extern-c c-lookup-imp "w64_lookup_import" ((nm c-ptr)) -> c-ptr)
+  (extern-c c-call0-i32 "w64_call0_i32" ((fn u64)) -> i32)
+  (extern-c c-call4 "w64_call4" ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64)) -> u64)
+  (extern-c c-call12 "w64_call12"
+    ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)
+     (a6 u64) (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64)) -> u64)
+  (extern-c c-call-d2 "w64_call_d2" ((fn u64) (a0 u64) (a1 u64)) -> f64)
+  (extern-c c-call-dd "w64_call_dd" ((fn u64) (d0 f64)) -> f64)
+  (extern-c c-call-mix "w64_call_mix" ((fn u64) (d0 f64) (a1 u64) (d2 f64) (a3 u64)) -> u64)
+  (extern-c c-call-dp "w64_call_dp" ((fn u64) (d0 f64) (p1 u64)) -> u64)
+  (extern-c c-call-m10 "w64_call_m10"
+    ((fn u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64) (a6 u64) (a7 u64) (d8 f64) (d9 f64)) -> u64)
+
+  ;; Wrapper accessors for Win32 LastError and TlsGetValue count.
+  (def w64-get-last-err () -> i64 !ffi (c-get-last-err))
+  (def w64-set-last-err ((e i64)) -> i64 !ffi (progn (c-set-last-err e) 0))
+  (def w64-get-tls-calls () -> i64 !ffi (c-get-tls-calls))
+  (def w64-ptr->u64 ((p int)) -> int p)
+  (def w64-u64->ptr ((v int)) -> int v)
+
+  ;; Signed integer to unsigned 64-bit two's-complement bit pattern (supports full i64 range including INT64_MIN).
+  (def w64-s64->u64 ((v int)) -> int
+    (if (>= v 0) v (+ 18446744073709551616 v)))
+
+  ;; Read an unsigned 64-bit little-endian integer from raw pointer p at byte offset off.
+  (def w64-rd-u64-le ((p int) (off i64)) -> int !ffi
+    (+ (ffi-read-u32 p off) (* (ffi-read-u32 p (fx+ off 4)) 4294967296)))
+
+  ;; Write an unsigned 64-bit little-endian integer v to raw pointer p at byte offset off.
+  (def w64-wr-u64-le ((p int) (off i64) (v int)) -> i64 !ffi
+    (let* ((lo (u64-and v 4294967295))
+           (hi (u64-shr v 32))
+           (los (if (>= lo 2147483648) (- lo 4294967296) lo))
+           (his (if (>= hi 2147483648) (- hi 4294967296) hi)))
+      (ffi-write-i32 p off los)
+      (ffi-write-i32 p (fx+ off 4) his)
+      0))
+
+  ;; Convenience ms_abi call wrappers for 0..12 integer/pointer arguments and FP variants.
+  (def w64-call0-i32 ((fn int)) -> int !ffi (c-call0-i32 fn))
+  (def w64-call0 ((fn int)) -> int !ffi (c-call4 fn 0 0 0 0))
+  (def w64-call1 ((fn int) (a0 int)) -> int !ffi (c-call4 fn a0 0 0 0))
+  (def w64-call2 ((fn int) (a0 int) (a1 int)) -> int !ffi (c-call4 fn a0 a1 0 0))
+  (def w64-call3 ((fn int) (a0 int) (a1 int) (a2 int)) -> int !ffi (c-call4 fn a0 a1 a2 0))
+  (def w64-call4 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int)) -> int !ffi (c-call4 fn a0 a1 a2 a3))
+  (def w64-call5 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 0 0 0 0 0 0 0))
+  (def w64-call6 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 0 0 0 0 0 0))
+  (def w64-call7 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 0 0 0 0 0))
+  (def w64-call8 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 0 0 0 0))
+  (def w64-call9 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (a8 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 0 0 0))
+  (def w64-call10 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (a8 int) (a9 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 0 0))
+  (def w64-call12 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int)
+                   (a6 int) (a7 int) (a8 int) (a9 int) (a10 int) (a11 int)) -> int !ffi
+    (c-call12 fn a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11))
+  (def w64-call-d1 ((fn int) (a0 int)) -> f64 !ffi (c-call-d2 fn a0 0))
+  (def w64-call-d2 ((fn int) (a0 int) (a1 int)) -> f64 !ffi (c-call-d2 fn a0 a1))
+  (def w64-call-dd ((fn int) (d0 f64)) -> f64 !ffi (c-call-dd fn d0))
+  (def w64-call-mix ((fn int) (d0 f64) (a1 int) (d2 f64) (a3 int)) -> int !ffi (c-call-mix fn d0 a1 d2 a3))
+  (def w64-call-dp ((fn int) (d0 f64) (p1 int)) -> int !ffi (c-call-dp fn d0 p1))
+  (def w64-call-m10 ((fn int) (a0 int) (a1 int) (a2 int) (a3 int) (a4 int) (a5 int) (a6 int) (a7 int) (d8 f64) (d9 f64)) -> int !ffi
+    (c-call-m10 fn a0 a1 a2 a3 a4 a5 a6 a7 d8 d9))
+
+  ;; Assert ok or abort with a diagnostic message.
+  (def w64-chk ((ok bool) (msg str)) -> bool !io
+    (if ok t (error (cat "WIN64_FAIL: " msg))))
+
+  ;; Assert two integer/u64 values are equal or abort with a diagnostic message.
+  (def w64-chk-eq ((got int) (want int) (msg str)) -> bool !io
+    (if (= got want)
+      t
+      (error (cat "WIN64_FAIL: " msg " got=" (str got) " want=" (str want)))))
+
+  ;; Allocate a NUL-terminated FFI buffer initialized from Alien string s.
+  (def w64-alloc-str ((s str)) -> int !ffi
+    (let* ((n (len s))
+           (p (ffi-alloc-buf (fx+ n 1))))
+      (if (fx> n 0) (ffi-write-bytes p n s) nil)
+      (ffi-write-u8 p n 0)
+      p))
+
+  ;; Return t when non-NULL C string pointer p contains substring needle.
+  (def w64-cstr-has ((p int) (needle str)) -> bool !ffi
+    (if (= p 0)
+      nil
+      (let ((s (ffi-read-cstr p 4096)))
+        (fx>= (string-find s needle 0) 0))))
+
+  ;; Little-endian byte readers over an Alien byte string.
+  (def- u16-le ((b str) (o i64)) -> i64
+    (fxor (byte b o) (fxshl (byte b (fx+ o 1)) 8)))
+  (def- i16-le ((b str) (o i64)) -> i64
+    (let ((v (u16-le b o))) (if (fx>= v 32768) (fx- v 65536) v)))
+  (def- u32-le ((b str) (o i64)) -> i64
+    (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))
+
+  ;; Read an 8-byte COFF short name (NUL-padded) starting at offset o.
+  (def- short-name ((b str) (o i64) (i i64)) -> str
+    (cond
+      ((fx>= i 8) (sub b o (fx+ o 8)))
+      ((fx= (byte b (fx+ o i)) 0) (sub b o (fx+ o i)))
+      (t (short-name b o (fx+ i 1)))))
+
+  ;; Read a NUL-terminated string from b starting at offset o up to limit lim.
+  (def- cstr-at ((b str) (o i64) (lim i64)) -> str
+    (let ((z (string-find b (bytes-byte 0) o)))
+      (if (or (fx< z 0) (fx> z lim)) (sub b o lim) (sub b o z))))
+
+  ;; Decode a COFF symbol name (short 8-byte or string-table offset).
+  (def- coff-symname ((b str) (so i64) (str-off i64) (str-sz i64)) -> str
+    (if (fx= (u32-le b so) 0)
+      (let ((off (u32-le b (fx+ so 4))))
+        (if (or (fx< off 4) (fx>= off str-sz))
+          ""
+          (cstr-at b (fx+ str-off off) (fx+ str-off str-sz))))
+      (short-name b so 0)))
+
+  ;; Return t for non-runtime metadata/unwind/debug COFF sections that should not be mapped.
+  (def- skip-sec-p ((nm str)) -> bool
+    (or (equal nm ".pdata") (equal nm ".xdata") (equal nm ".alienlf")
+        (and (fx>= (len nm) 6) (equal (sub nm 0 6) ".debug"))))
+
+  ;; Round x up to a 4096-byte page boundary.
+  (def- page-up ((x i64)) -> i64
+    (fxand (fx+ x 4095) (fx- 0 4096)))
+
+  ;; Return the mapped byte size of COFF section at header offset ho.
+  (def- sec-map-sz ((b str) (ho i64)) -> i64
+    (let* ((vsz (u32-le b (fx+ ho 8)))
+           (rsz (u32-le b (fx+ ho 16)))
+           (mx (if (fx> rsz vsz) rsz vsz)))
+      (if (fx> mx 0) mx 64)))
+
+  ;; Compute total page-aligned size of all mapped COFF sections.
+  (def- calc-sec-total ((b str) (sec-off i64) (i i64) (nsec i64) (off i64)) -> i64
+    (if (fx>= i nsec)
+      (page-up off)
+      (let* ((ho (fx+ sec-off (fx* i 40)))
+             (nm (short-name b ho 0)))
+        (if (skip-sec-p nm)
+          (calc-sec-total b sec-off (fx+ i 1) nsec off)
+          (let ((no (fx+ (page-up off) (sec-map-sz b ho))))
+            (calc-sec-total b sec-off (fx+ i 1) nsec no))))))
+
+  ;; Copy all mapped COFF sections into RWX memory and record (secbase, secsz, secch) FFI arrays.
+  (def- map-secs-loop ((b str) (sec-off i64) (i i64) (nsec i64) (base int) (off i64)
+                       (bases int) (szs int) (chs int)) -> i64 !ffi
+    (if (fx>= i nsec)
+      (page-up off)
+      (let* ((ho (fx+ sec-off (fx* i 40)))
+             (nm (short-name b ho 0))
+             (ch (u32-le b (fx+ ho 36)))
+             (slot (fx* i 8)))
+        (ffi-write-i64 chs slot ch)
+        (if (skip-sec-p nm)
+          (progn
+            (w64-wr-u64-le bases slot 0)
+            (ffi-write-i64 szs slot 0)
+            (map-secs-loop b sec-off (fx+ i 1) nsec base off bases szs chs))
+          (let* ((po (page-up off))
+                 (msz (sec-map-sz b ho))
+                 (rsz (u32-le b (fx+ ho 16)))
+                 (rptr (u32-le b (fx+ ho 20)))
+                 (dst (+ base po)))
+            (w64-wr-u64-le bases slot dst)
+            (ffi-write-i64 szs slot msz)
+            (if (and (fx> rptr 0) (fx> rsz 0))
+              (ffi-write-bytes dst rsz (sub b rptr (fx+ rptr rsz)))
+              nil)
+            (map-secs-loop b sec-off (fx+ i 1) nsec base (fx+ po msz) bases szs chs))))))
+
+  ;; Write a 14-byte x86-64 absolute indirect jump thunk (`ff 25 00 00 00 00 <target8>`) into the thunk region.
+  (def coff-make-thunk ((img any) (target int)) -> int !ffi
+    (let* ((th-ptr (nth 5 img))
+           (th-cnt-p (nth 6 img))
+           (idx (ffi-read-i64 th-cnt-p 0))
+           (tptr (+ th-ptr (fx* idx 16))))
+      (ffi-write-i64 th-cnt-p 0 (fx+ idx 1))
+      (ffi-write-u8 tptr 0 255)
+      (ffi-write-u8 tptr 1 37)
+      (ffi-write-i32 tptr 2 0)
+      (w64-wr-u64-le tptr 6 target)
+      tptr))
+
+  ;; Allocate an 8-byte IAT slot in the thunk page holding target and return its address.
+  (def- make-iat-slot ((img any) (target int)) -> int !ffi
+    (let* ((th-ptr (nth 5 img))
+           (th-cnt-p (nth 6 img))
+           (idx (ffi-read-i64 th-cnt-p 0))
+           (tptr (+ th-ptr (fx* idx 16))))
+      (ffi-write-i64 th-cnt-p 0 (fx+ idx 1))
+      (w64-wr-u64-le tptr 0 target)
+      tptr))
+
+  ;; Look up an external Win32/extra import by name; fails closed if unresolved.
+  (def- lookup-ext ((nm str)) -> int !ffi
+    (let* ((p (w64-alloc-str nm))
+           (fn (c-lookup-imp p))
+           (_f (ffi-free-buf p (fx+ (len nm) 1))))
+      (if (= fn 0)
+        (error (cat "WIN64_FAIL: unresolved Win64 import: " nm))
+        fn)))
+
+  ;; Populate symbol address array saddr[0..nsym) for defined sections and external imports.
+  (def- resolve-syms-loop ((img any) (b str) (symptr i64) (nsym i64) (str-off i64) (str-sz i64)
+                           (nsec i64) (bases int) (szs int) (saddr int) (i i64)) -> i64 !ffi
+    (if (fx>= i nsym)
+      0
+      (let* ((so (fx+ symptr (fx* i 18)))
+             (val (u32-le b (fx+ so 8)))
+             (sec (i16-le b (fx+ so 12)))
+             (cls (byte b (fx+ so 16)))
+             (naux (byte b (fx+ so 17)))
+             (slot (fx* i 8)))
+        (cond
+          ((and (fx> sec 0) (fx<= sec nsec))
+           (let* ((sidx (fx* (fx- sec 1) 8))
+                  (sb (w64-rd-u64-le bases sidx))
+                  (ssz (ffi-read-i64 szs sidx)))
+             (cond
+               ((> val ssz)
+                (error (cat "WIN64_FAIL: symbol value out of section bounds sym=" (str i))))
+               ((not (= sb 0)) (w64-wr-u64-le saddr slot (+ sb val)))
+               (t nil))))
+          ((and (fx= sec 0) (fx= cls 2))
+           (let* ((nm (coff-symname b so str-off str-sz))
+                  (is-imp (and (fx>= (len nm) 6) (equal (sub nm 0 6) "__imp_")))
+                  (imp-nm (if is-imp (sub nm 6 (len nm)) nm))
+                  (fn (lookup-ext imp-nm))
+                  (addr (if is-imp (make-iat-slot img fn) (coff-make-thunk img fn))))
+             (w64-wr-u64-le saddr slot addr)))
+          (t nil))
+        (resolve-syms-loop img b symptr nsym str-off str-sz nsec bases szs saddr (fx+ i (fx+ 1 naux))))))
+
+  ;; Apply one COFF relocation entry at offset ro in file bytes b to mapped section base sb (size sec-sz).
+  (def- apply-one-reloc ((b str) (ro i64) (sb int) (sec-sz i64) (nsym i64) (saddr int)) -> i64 !ffi
+    (let* ((va (u32-le b ro))
+           (si (u32-le b (fx+ ro 4)))
+           (ty (u16-le b (fx+ ro 8)))
+           (w (if (fx= ty 1) 8 4)))
+      (if (or (fx>= si nsym) (fx> (fx+ va w) sec-sz))
+        (error (cat "WIN64_FAIL: reloc out of bounds sym=" (str si) " va=" (str va)))
+        (let* ((target (w64-rd-u64-le saddr (fx* si 8)))
+               (p (+ sb va)))
+          (cond
+            ((= target 0)
+             (error (cat "WIN64_FAIL: zero reloc target sym=" (str si))))
+            ((fx= ty 1)
+             (let* ((add (w64-rd-u64-le p 0))
+                    (v (mod (+ target add) 18446744073709551616)))
+               (w64-wr-u64-le p 0 v)
+               0))
+            ((fx= ty 2)
+             (let* ((add (ffi-read-u32 p 0))
+                    (v (mod (+ target add) 4294967296))
+                    (vs (if (>= v 2147483648) (- v 4294967296) v)))
+               (ffi-write-i32 p 0 vs)
+               0))
+            ((and (fx>= ty 4) (fx<= ty 9))
+             (let* ((add (ffi-read-i32 p 0))
+                    (next-pc (+ p (fx+ 4 (fx- ty 4))))
+                    (d (- (+ target add) next-pc)))
+               (if (or (< d -2147483648) (> d 2147483647))
+                 (error "WIN64_FAIL: REL32 overflow")
+                 (progn (ffi-write-i32 p 0 d) 0))))
+            (t (error (cat "WIN64_FAIL: unsupported COFF reloc " (str ty)))))))))
+
+  ;; Apply relocations k..nrel for one COFF section.
+  (def- apply-sec-relocs ((b str) (relptr i64) (k i64) (nrel i64) (sb int) (sec-sz i64) (nsym i64) (saddr int)) -> i64 !ffi
+    (if (fx>= k nrel)
+      0
+      (progn
+        (apply-one-reloc b (fx+ relptr (fx* k 10)) sb sec-sz nsym saddr)
+        (apply-sec-relocs b relptr (fx+ k 1) nrel sb sec-sz nsym saddr))))
+
+  ;; Iterate over all mapped sections and apply COFF relocations.
+  (def- apply-all-relocs ((b str) (sec-off i64) (i i64) (nsec i64) (nsym i64) (bases int) (szs int) (saddr int)) -> i64 !ffi
+    (if (fx>= i nsec)
+      0
+      (let* ((ho (fx+ sec-off (fx* i 40)))
+             (slot (fx* i 8))
+             (sb (w64-rd-u64-le bases slot))
+             (sec-sz (ffi-read-i64 szs slot))
+             (relptr (u32-le b (fx+ ho 24)))
+             (raw-nrel (u16-le b (fx+ ho 32)))
+             (ch (u32-le b (fx+ ho 36))))
+        (if (or (= sb 0) (fx= raw-nrel 0))
+          (apply-all-relocs b sec-off (fx+ i 1) nsec nsym bases szs saddr)
+          (let* ((ext-p (and (fx= raw-nrel 65535) (not (fx= (fxand ch 16777216) 0))))
+                 (nrel (if ext-p (u32-le b relptr) raw-nrel))
+                 (start (if ext-p 1 0)))
+            (apply-sec-relocs b relptr start nrel sb sec-sz nsym saddr)
+            (apply-all-relocs b sec-off (fx+ i 1) nsec nsym bases szs saddr))))))
+
+  ;; Load and relocate an x86-64 Win64 PE/COFF .obj file from path into RWX memory; returns an image tuple.
+  (def coff-load ((path str)) -> any (!fs-ro !ffi)
+    (let* ((b (read-file path))
+           (fsz (len b))
+           (mach (u16-le b 0))
+           (nsec (u16-le b 2))
+           (symptr (u32-le b 8))
+           (nsym (u32-le b 12))
+           (optsz (u16-le b 16))
+           (sec-off (fx+ 20 optsz))
+           (str-off (fx+ symptr (fx* nsym 18)))
+           (str-sz (u32-le b str-off)))
+      (if (or (not (fx= mach 34404)) (fx>= nsec 64) (fx< fsz (fx+ str-off 4)))
+        (error (cat "WIN64_FAIL: invalid COFF header in " path))
+        (let* ((sec-tot (calc-sec-total b sec-off 0 nsec 0))
+               (th-sz (page-up (fx+ (fx* (fx+ nsym 16) 16) 4096)))
+               (map-sz (fx+ sec-tot th-sz))
+               (base (c-mmap-rwx map-sz)))
+          (if (= base 0)
+            (error "WIN64_FAIL: mmap RWX failed")
+            (let* ((bases (ffi-alloc-buf (fx* (fx+ nsec 1) 8)))
+                   (szs (ffi-alloc-buf (fx* (fx+ nsec 1) 8)))
+                   (chs (ffi-alloc-buf (fx* (fx+ nsec 1) 8)))
+                   (saddr (ffi-alloc-buf (fx* (fx+ nsym 1) 8)))
+                   (th-cnt (ffi-alloc-buf 8))
+                   (_z0 (ffi-memset saddr 0 (fx* (fx+ nsym 1) 8)))
+                   (_z1 (ffi-write-i64 th-cnt 0 0))
+                   (th-off (map-secs-loop b sec-off 0 nsec base 0 bases szs chs))
+                   (th-ptr (+ base th-off))
+                   (img (list b sec-off nsec symptr nsym th-ptr th-cnt bases szs chs str-off str-sz th-sz)))
+              (resolve-syms-loop img b symptr nsym str-off str-sz nsec bases szs saddr 0)
+              (apply-all-relocs b sec-off 0 nsec nsym bases szs saddr)
+              (ffi-free-buf saddr (fx* (fx+ nsym 1) 8))
+              img))))))
+
+  ;; Tighten section memory protections to W^X (RX for code, RW for data, R for rodata, RX for thunks).
+  (def- protect-secs-loop ((i i64) (nsec i64) (bases int) (szs int) (chs int)) -> i64 !ffi
+    (if (fx>= i nsec)
+      0
+      (let* ((slot (fx* i 8))
+             (sb (w64-rd-u64-le bases slot)))
+        (if (= sb 0)
+          (protect-secs-loop (fx+ i 1) nsec bases szs chs)
+          (let* ((psz (page-up (ffi-read-i64 szs slot)))
+                 (ch (ffi-read-i64 chs slot))
+                 (prot (cond
+                         ((not (fx= (fxand ch 536870912) 0)) 5)
+                         ((not (fx= (fxand ch 2147483648) 0)) 3)
+                         (t 1))))
+            (if (not (fx= (c-mprotect sb psz prot) 0))
+              (error "WIN64_FAIL: mprotect section failed")
+              (protect-secs-loop (fx+ i 1) nsec bases szs chs)))))))
+
+  ;; Tighten all loaded sections and thunk pages of img to W^X protections.
+  (def coff-protect! ((img any)) -> i64 !ffi
+    (let ((nsec (nth 2 img))
+          (th-ptr (nth 5 img))
+          (bases (nth 7 img))
+          (szs (nth 8 img))
+          (chs (nth 9 img))
+          (th-sz (nth 12 img)))
+      (protect-secs-loop 0 nsec bases szs chs)
+      (if (not (fx= (c-mprotect th-ptr th-sz 5) 0))
+        (error "WIN64_FAIL: mprotect thunks failed")
+        0)))
+
+  ;; Scan the COFF symbol table for name; when pub-only is t require external storage class 2.
+  (def- find-sym-loop ((img any) (name str) (pub-only bool) (i i64)) -> int !ffi
+    (let ((b (nth 0 img))
+          (nsec (nth 2 img))
+          (symptr (nth 3 img))
+          (nsym (nth 4 img))
+          (bases (nth 7 img))
+          (str-off (nth 10 img))
+          (str-sz (nth 11 img)))
+      (if (fx>= i nsym)
+        0
+        (let* ((so (fx+ symptr (fx* i 18)))
+               (val (u32-le b (fx+ so 8)))
+               (sec (i16-le b (fx+ so 12)))
+               (cls (byte b (fx+ so 16)))
+               (naux (byte b (fx+ so 17))))
+          (if (and (fx> sec 0) (fx<= sec nsec)
+                   (not (= (w64-rd-u64-le bases (fx* (fx- sec 1) 8)) 0))
+                   (or (not pub-only) (fx= cls 2))
+                   (equal (coff-symname b so str-off str-sz) name))
+            (+ (w64-rd-u64-le bases (fx* (fx- sec 1) 8)) val)
+            (find-sym-loop img name pub-only (fx+ i (fx+ 1 naux))))))))
+
+  ;; Look up a defined external symbol by name; errors if missing.
+  (def coff-find ((img any) (name str)) -> int !ffi
+    (let ((a (find-sym-loop img name t 0)))
+      (if (= a 0)
+        (error (cat "WIN64_FAIL: missing symbol " name))
+        a)))
+
+  ;; Look up any defined symbol (including static/local symbols like xa_lf_slow_*); errors if missing.
+  (def coff-find-any ((img any) (name str)) -> int !ffi
+    (let ((a (find-sym-loop img name nil 0)))
+      (if (= a 0)
+        (error (cat "WIN64_FAIL: missing symbol " name))
+        a))))

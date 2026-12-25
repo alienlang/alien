@@ -725,6 +725,6 @@ Every library scheduler worker, reactor, dirty-I/O, and control thread is a join
 3. Closes reactor/wakeup fds and open ACR sockets, unmaps shards, fd tables, worker arrays, timer heaps, actor tables, and ledger chunks, and resets ACR globals.
 4. Runs stock teardown and returns `0` so the host may `dlclose()` the library (reloading starts clean; calling `<pfx>alien_lib_init()` without unloading fails closed). Any thread failing to stop within ~5 s returns `-1` and blocks new attaches.
 
-Executables and non-library objects tree-shake this shutdown code out completely. [`tests/multi_target/acr_lib_mobile_test.aln`](../tests/multi_target/acr_lib_mobile_test.aln) verifies 3 `dlopen`/`dlclose` cycles on x86-64 Linux (zero leaked threads, fds, or bytes under `strace`), static Bionic runs on both Android ISAs, and Mach-O audits on all three Apple targets.
+Executables and non-library objects tree-shake this shutdown code out completely. [`tests/multi_target/lib_objects/acr_lib_mobile_test.aln`](../tests/multi_target/lib_objects/acr_lib_mobile_test.aln) verifies 3 `dlopen`/`dlclose` cycles on x86-64 Linux (zero leaked threads, fds, or bytes under `strace`), static Bionic runs on both Android ISAs, and Mach-O audits on all three Apple targets.
 
 See [Section 4](#4-cli-flags-and-runtime-configuration-knobs) for `--acr` CLI flags, fail-closed combinations, and `ALIEN_ACR_*` runtime environment variables.

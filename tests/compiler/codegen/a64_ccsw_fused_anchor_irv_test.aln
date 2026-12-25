@@ -1,0 +1,248 @@
+#!/usr/bin/env alien-run
+;;; tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln -- AArch64 IR-Verify gate for Case-A cold-call bridge nil-scrub,
+;;; fused 2-op arithmetic marker attribution (bfx, ubfx, shift-alu, madd), dead fused intermediate suppression,
+;;; post-peephole owner tracking, and straight-line read-guarded ubfm def-anchor preservation.
+;;; Usage: [COMPILER=...] [IRV=...] ./tests/compiler/codegen/a64_ccsw_fused_anchor_irv_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import compiler_test_io :only (env-or))
+
+;; Prints one PASS/FAIL line and returns its failure count (0 or 1).
+(def- ck ((ok bool) (lbl str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") lbl))
+  (if (or ok (fx= (len detail) 0)) nil (print (cat "  detail: " (s/trunc detail 600 "..."))))
+  (if ok 0 1))
+
+;; Run standalone `alien-ir-verify --arch aarch64 --lib-dir lib --file <path>` on each file in `paths`.
+(def- check-irv-files ((irv str) (comp str) (paths list) (acc i64)) -> i64 (!io !exec)
+  (if (null paths)
+    acc
+    (let* ((p (car paths))
+           (r (sh/exec-cmd (list irv "--compiler" comp "--arch" "aarch64" "--lib-dir" "lib" "--file" p) ""))
+           (ok (fx= (vec-ref r 0) 0))
+           (f (ck ok (cat "alien-ir-verify --arch aarch64 " p) (cat (vec-ref r 1) (vec-ref r 2)))))
+      (check-irv-files irv comp (cdr paths) (fx+ acc f)))))
+
+;; Return the MIR function record in parsed `-v2` dump `recs` whose `(imap (fn name) ...)` matches `fn-name`, or nil.
+(def- find-mir-rec ((recs list) (fn-name str)) -> list
+  (if (null recs)
+    nil
+    (let* ((rec (car recs))
+           (ev (if (and (pairp rec) (fx>= (length rec) 7)) (nth 6 rec) nil))
+           (csp (if (and (pairp ev) (fx>= (length ev) 3)) (nth 2 ev) nil))
+           (im (if (and (pairp csp) (fx>= (length csp) 4)) (nth 3 csp) nil))
+           (fnh (if (and (pairp im) (pairp (cdr im))) (nth 1 im) nil)))
+      (if (and (pairp fnh) (equal (nth 1 fnh) fn-name))
+        rec
+        (find-mir-rec (cdr recs) fn-name)))))
+
+;; Index of the first instruction in `mir` matching `(op im3 im4)` (negative `im3`/`im4` wildcards), or -1.
+(def- find-mir-op ((mir list) (idx i64) (op sym) (im3 i64) (im4 i64)) -> i64
+  (if (null mir)
+    -1
+    (let ((ins (car mir)))
+      (if (and (pairp ins)
+               (eq (car ins) op)
+               (or (fx< im3 0) (and (fx>= (length ins) 4) (equal (nth 3 ins) im3)))
+               (or (fx< im4 0) (and (fx>= (length ins) 5) (equal (nth 4 ins) im4))))
+        idx
+        (find-mir-op (cdr mir) (fx+ idx 1) op im3 im4)))))
+
+;; Find `(bid idx main s e)` entry in `entries` covering MIR index `k` (`s <= k < e`), or nil.
+(def- find-imap-covering ((entries list) (k i64)) -> list
+  (if (null entries)
+    nil
+    (let ((en (car entries)))
+      (if (and (pairp en) (fx>= (length en) 5) (eq (nth 2 en) 'main)
+               (fx<= (nth 3 en) k) (fx< k (nth 4 en)))
+        en
+        (find-imap-covering (cdr entries) k)))))
+
+;; True when `entries` contains an empty `(bid target-idx main s s)` entry for `ins0`.
+(def- has-empty-imap-p ((entries list) (bid i64) (target-idx i64) (s i64)) -> bool
+  (if (null entries)
+    nil
+    (let ((en (car entries)))
+      (if (and (pairp en) (fx>= (length en) 5) (eq (nth 2 en) 'main)
+               (equal (nth 0 en) bid) (equal (nth 1 en) target-idx)
+               (equal (nth 3 en) s) (equal (nth 4 en) s))
+        t
+        (has-empty-imap-p (cdr entries) bid target-idx s)))))
+
+;; Verify fused 2-op instruction `(op im3 im4)` in `fn-name` is attributed to `ins1` (preceding `ins0` entry is empty).
+(def- check-fused-ins1 ((recs list) (fn-name str) (op sym) (im3 i64) (im4 i64) (lbl str)) -> i64 !io
+  (let* ((rec (find-mir-rec recs fn-name))
+         (mir (if (null rec) nil (nth 4 rec)))
+         (k (if (null rec) -1 (find-mir-op mir 0 op im3 im4)))
+         (entries (if (null rec) nil (cdr (cdr (nth 3 (nth 2 (nth 6 rec)))))))
+         (en (if (fx>= k 0) (find-imap-covering entries k) nil))
+         (ok (and (not (null en))
+                  (fx> (nth 1 en) 0)
+                  (has-empty-imap-p entries (nth 0 en) (fx- (nth 1 en) 1) (nth 3 en)))))
+    (ck ok lbl (if ok "" (cat "fn=" fn-name " k=" (str k) " en=" (str en))))))
+
+;; Return `(def ...)` entries list of record `rec`, or nil.
+(def- rec-defs ((rec list)) -> list
+  (let* ((ev (if (and (pairp rec) (fx>= (length rec) 7)) (nth 6 rec) nil))
+         (csp (if (and (pairp ev) (fx>= (length ev) 3)) (nth 2 ev) nil)))
+    (if (and (pairp csp) (fx>= (length csp) 5)) (cdr (nth 4 csp)) nil)))
+
+;; True when `defs` has any anchor entry for value `vname`.
+(def- def-has-name-p ((defs list) (vname str)) -> bool
+  (if (null defs)
+    nil
+    (let ((d (car defs)))
+      (if (and (pairp d) (fx>= (length d) 3) (equal (nth 0 d) vname))
+        t
+        (def-has-name-p (cdr defs) vname)))))
+
+;; True when `defs` anchors value `vname` to register `reg`.
+(def- def-anchors-reg-p ((defs list) (vname str) (reg str)) -> bool
+  (if (null defs)
+    nil
+    (let ((d (car defs)))
+      (if (and (pairp d) (fx>= (length d) 3) (equal (nth 0 d) vname) (equal (nth 2 d) reg))
+        t
+        (def-anchors-reg-p (cdr defs) vname reg)))))
+
+;; True when `(def ...)` of any record in `recs` anchors value `vname` to register `reg`.
+(def- any-rec-def-anchors-reg-p ((recs list) (vname str) (reg str)) -> bool
+  (cond
+    ((null recs) nil)
+    ((def-anchors-reg-p (rec-defs (car recs)) vname reg) t)
+    (t (any-rec-def-anchors-reg-p (cdr recs) vname reg))))
+
+;; True when `defs` anchors `vname` to a `ubfm` instruction in `mir` writing its anchored register.
+(def- def-anchors-ubfm-p ((defs list) (mir list) (vname str)) -> bool
+  (if (null defs)
+    nil
+    (let ((d (car defs)))
+      (if (and (pairp d) (fx>= (length d) 3) (equal (nth 0 d) vname)
+               (pairp (nth 1 d)) (pairp (car (nth 1 d)))
+               (eq (car (car (nth 1 d))) 'main) (numberp (nth 1 (car (nth 1 d)))))
+        (let* ((k (nth 1 (car (nth 1 d))))
+               (ins (if (and (fx>= k 0) (fx< k (length mir))) (nth k mir) nil)))
+          (if (and (pairp ins) (eq (car ins) 'ubfm) (numberp (nth 1 ins))
+                   (equal (nth 2 d) (cat "x" (str (nth 1 ins)))))
+            t
+            (def-anchors-ubfm-p (cdr defs) mir vname)))
+        (def-anchors-ubfm-p (cdr defs) mir vname)))))
+
+;; True when any record in `recs` anchors `vname` at a `ubfm` instruction writing its anchored register.
+(def- any-rec-def-anchors-ubfm-p ((recs list) (vname str)) -> bool
+  (if (null recs)
+    nil
+    (let* ((rec (car recs))
+           (mir (if (and (pairp rec) (fx>= (length rec) 5)) (nth 4 rec) nil)))
+      (if (def-anchors-ubfm-p (rec-defs rec) mir vname)
+        t
+        (any-rec-def-anchors-ubfm-p (cdr recs) vname)))))
+
+;; True when `mir` tail after a bridge call has reload(s), `(movz 16 7 0)`, and a nil-scrub store before frame pop.
+(def- bridge-has-scrub-p ((mir list) (seen-load bool) (seen-nil bool)) -> bool
+  (if (null mir)
+    nil
+    (let* ((ins (car mir))
+           (op (if (pairp ins) (car ins) nil)))
+      (cond
+        ((or (eq op 'lbl) (equal ins '(mov-rr 31 29))) nil)
+        ((and seen-load seen-nil
+              (or (and (eq op 'stp-off) (equal (nth 1 ins) 16) (equal (nth 2 ins) 16) (equal (nth 3 ins) 29))
+                  (and (eq op 'stur-x) (equal (nth 1 ins) 16) (equal (nth 2 ins) 29))))
+         t)
+        ((and seen-load (equal ins '(movz 16 7 0))) (bridge-has-scrub-p (cdr mir) t t))
+        ((and (not seen-nil) (or (eq op 'ldp-off) (eq op 'ldur-x))) (bridge-has-scrub-p (cdr mir) t nil))
+        (t nil)))))
+
+;; True when `mir` contains `(bl callee)` followed by bridge reload + nil-scrub sequence.
+(def- mir-has-bridge-scrub-p ((mir list) (callee str)) -> bool
+  (if (null mir)
+    nil
+    (let ((ins (car mir)))
+      (if (and (pairp ins) (eq (car ins) 'bl) (equal (nth 1 ins) callee)
+               (bridge-has-scrub-p (cdr mir) nil nil))
+        t
+        (mir-has-bridge-scrub-p (cdr mir) callee)))))
+
+;; True when any record in `recs` contains a nil-scrubbed cold-call bridge for `callee`.
+(def- any-rec-bridge-scrub-p ((recs list) (callee str)) -> bool
+  (if (null recs)
+    nil
+    (let* ((rec (car recs))
+           (mir (if (and (pairp rec) (fx>= (length rec) 5)) (nth 4 rec) nil)))
+      (if (mir-has-bridge-scrub-p mir callee)
+        t
+        (any-rec-bridge-scrub-p (cdr recs) callee)))))
+
+;; Dump AArch64 MIR (`call-fn`: -O1 or -O2) for `src-path` to `out-path` and return its parsed record list, or nil.
+(def- dump-mir-recs-with ((comp str) (call-fn str) (src-path str) (out-path str)) -> list (!exec !fs)
+  (let ((r (sh/exec-cmd (list comp "--call" call-fn "--aln-file-arg" src-path "--arg" out-path) "")))
+    (if (fx= (vec-ref r 0) 0)
+      (let ((d (car (parse-lisp (read-file out-path)))))
+        (if (and (pairp d) (fx>= (length d) 5)) (nth 4 d) nil))
+      nil)))
+
+;; Check structural AArch64 MIR dump invariants for Fix 1, Fix 2 (all 6 arms + dead ins0), and Fix 3 (ubfm + read guard).
+(def- check-mir-shapes ((comp str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((lv-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-to"
+                    "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln" (cat work "/loop_iv_o1.mir")))
+         (f1 (ck (any-rec-bridge-scrub-p lv-recs "rt_add2")
+               "Fix 1: Case-A cold-call bridge nil-scrubs saved GC slots after reload" ""))
+         (db-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
+                    "bench/awfy/aln/DeltaBlue.aln" (cat work "/deltablue_o2.mir")))
+         (f3a (ck (any-rec-def-anchors-ubfm-p db-recs "_r12fs_s_5")
+                "Fix 3a: Retargeted ubfm shift anchors _r12fs_s_5 to consumer root register" ""))
+         (cex-defs (rec-defs (find-mir-rec db-recs "c-exec")))
+         (f2g (ck (and (def-has-name-p cex-defs "l_267") (not (def-has-name-p cex-defs "l_268")))
+                "Fix 2g: Dead fused ins0 l_268 gets no anchor and does not strip predecessor l_267" ""))
+         (adv-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
+                     "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln" (cat work "/adv5_o2.mir")))
+         (f3b (ck (and (not (null adv-recs))
+                       (any-rec-def-anchors-reg-p adv-recs "l_1" "x1")
+                       (not (any-rec-def-anchors-reg-p adv-recs "l_1" "x27")))
+                "Fix 3b: Read-of-loc guard keeps inline cons l_1 anchored to x1 (not bump add-i x27)" ""))
+         (par-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
+                     "tests/regress/codegen/aarch64_and_wasm32/a64_ccsw_bridge_fused_anchor_parity.aln" (cat work "/parity_o2.mir")))
+         (f2a (check-fused-ins1 par-recs "fused-bfx-and-shr" 'ubfm 4 15
+                "Fix 2a: Fused l.and+l.shr (bfx) attributes ubfm to ins1"))
+         (f2b (check-fused-ins1 par-recs "fused-bfx-shl-rsh" 'sbfm 7 59
+                "Fix 2b: Fused l.shl+l.sar (bfx) attributes sbfm to ins1"))
+         (f2e (check-fused-ins1 par-recs "fused-pack-alloc" 'orr-r-lsl -1 -1
+                "Fix 2e: Fused l.shl+l.or (shift-alu) attributes orr-r-lsl to ins1"))
+         (f2f (check-fused-ins1 par-recs "fused-madd-alloc" 'madd -1 -1
+                "Fix 2f: Fused l.mul+l.add (madd) attributes madd to ins1"))
+         (sw-recs (dump-mir-recs-with comp "xa-dump-air-a64-mir-o2-to"
+                    "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln" (cat work "/sw_hdr_o2.mir")))
+         (f2c (check-fused-ins1 sw-recs "eval-mini" 'ubfm 14 15
+                "Fix 2c: Fused l.shr+l.and (ubfx) attributes ubfm to ins1"))
+         (f2d (check-fused-ins1 sw-recs "stress-sw" 'and-r-asr -1 -1
+                "Fix 2d: Fused l.sar+l.and (shift-alu fallback) attributes and-r-asr to ins1")))
+    (fx+ f1 (fx+ f3a (fx+ f3b (fx+ f2a (fx+ f2b (fx+ f2c (fx+ f2d (fx+ f2e (fx+ f2f f2g)))))))))))
+
+;; Run full AArch64 IR-Verify gate inside `work`.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs)
+  (let* ((_mk (sh/mkdir-p work))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (files (list "tests/regress/codegen/aarch64_and_wasm32/a64_ccsw_bridge_fused_anchor_parity.aln"
+                      "tests/regress/codegen/gvn_and_loops/loop_iv_a64_shrinkwrap_bitmask_parity.aln"
+                      "tests/regress/neon/aarch64_and_backend/neon_r12_a64_sw_loop_hdr.aln"
+                      "tests/regress/audit/error_messages/adv5_oos3_join_cap.aln"
+                      "bench/awfy/aln/DeltaBlue.aln"
+                      "lib/num/rational.aln"
+                      "lib/num/dsp_spectral.aln"
+                      "lib/os/net_wpan.aln"
+                      "lib/asn1.aln"))
+         (f-irv (check-irv-files irv comp files 0))
+         (f-mir (check-mir-shapes comp work))
+         (fails (fx+ f-irv f-mir)))
+    (print (if (fx= fails 0) "a64_ccsw_fused_anchor_irv_test: PASS"
+             (cat "a64_ccsw_fused_anchor_irv_test: FAIL (" (cat (str fails) ")"))))
+    (if (fx= fails 0) 0 1)))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !try)
+  (let ((args (cdr (sys-argv))))
+    (if (pairp args)
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64ccswirv" run-suite))))

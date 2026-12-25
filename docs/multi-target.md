@@ -271,7 +271,7 @@ For Android, use the NDK target linker or set `ANDROID_NDK_HOME` (or `ANDROID_ND
 
 - Android objects invoke Linux syscalls directly, while runtime worker threads (`par-let`/`pmap-vec`/`pfold`/`future`) are joinable Bionic `pthread_create` threads (8 MiB stacks) started through a machine trampoline and joined by `alien_lib_shutdown()` before `dlclose()`.
 - The trampoline never writes `TPIDR_EL0` (AArch64) or touches `%gs`/FSGSBASE/`arch_prctl` (x86-64 `tc-r15`), preserving app seccomp policy and Bionic TLS. If `pthread_create` fails for the first worker, tasks fall back to the calling thread.
-- All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26 (no `-pthread` needed). Link with NDK clang (e.g. `aarch64-linux-android26-clang -shared -fPIC ... -llog`) and pass `-Wl,-z,max-page-size=16384` for 16 KiB page devices; see [`tests/multi_target/android_ndk_test.aln`](../tests/multi_target/android_ndk_test.aln).
+- All imports (`pthread_*`, `malloc`, `free`, `__errno`) resolve against Bionic `libc.so` at API 26 (no `-pthread` needed). Link with NDK clang (e.g. `aarch64-linux-android26-clang -shared -fPIC ... -llog`) and pass `-Wl,-z,max-page-size=16384` for 16 KiB page devices; see [`tests/multi_target/platforms/android_ndk_test.aln`](../tests/multi_target/platforms/android_ndk_test.aln).
 
 **Android actors and `--acr`:**
 
@@ -825,7 +825,7 @@ The POSIX lifecycle details below apply to Linux and Apple. Win64 uses Windows T
     preserving multi-value results and GC roots without requiring `!try` or an external C trampoline, with
     `+0 B` overhead when unused; note `catch-return`/`return-val` is native, `alien-air-eval`, and
     `alien-eval` only; see
-    [`tests/multi_target/lib_defer_cleanup_test.aln`](../tests/multi_target/lib_defer_cleanup_test.aln)).
+    [`tests/multi_target/lib_objects/lib_defer_cleanup_test.aln`](../tests/multi_target/lib_objects/lib_defer_cleanup_test.aln)).
   - Throwing C++ exceptions, calling `longjmp()`, or POSIX thread cancellation across active Alien frames is Undefined Behavior.
 - **Idle memory trimming (`<pfx>alien_lib_thread_trim()`):**
   - Intended as an idle-boundary or memory-pressure hook (e.g. between requests, on app backgrounding, or OS trim callbacks), not inside tight per-microsecond loops.
@@ -939,7 +939,7 @@ make test-mt
   - `MACOS_MINOS` (`14.0`), `DARWIN_CC` (`$(CC)`), `DARWIN_LDFLAGS` (`-lpthread -lm`), `DARWIN_COMPILER_OPT` (`-O2`), and `DARWIN_TOOL_OPT` (`-O1`).
   - Default `NO_CACHE=0` uses BSD `stat`, `shasum -a 256`, and a `realpath -m`-free path check (a `[CACHE HIT]` reuses a prior fixed-point build; cold `make bootstrap` is uncached; `make all` defaults `NO_RENDER=1`).
 - **BSD userland & cross-linking:**
-  - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/macos_host_test.aln`](../tests/multi_target/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
+  - Without `/proc`, `build/alien` and `build/alien-run` resolve sibling tools from `argv[0]`. Symlink guards allow only root-owned `/tmp -> private/tmp` and `/var -> private/var`; shell helpers auto-select GNU vs BSD flags ([`tests/multi_target/platforms/macos_host_test.aln`](../tests/multi_target/platforms/macos_host_test.aln) verifies them under `bwrap` with [`tests/multi_target/bsd_userland/`](../tests/multi_target/bsd_userland/)).
   - `alien-link` cross-links Linux ELF natively on macOS without GNU coreutils (`--xao-cache`/`--auto-xao` require an explicit Linux target), and also supports `--target aarch64-apple-darwin` (aliases `arm64-darwin`, `macos-arm64`), `--target aarch64-apple-ios` (aliases `arm64-ios`, `arm64-apple-ios`), `--target aarch64-apple-ios-sim` (aliases `arm64-ios-sim`, `arm64-apple-ios-sim`), and `--target x86_64-pc-windows-msvc` (aliases `x86-64-windows`, `x86_64-windows`, `win64`).
     - Under `aarch64-apple-darwin`, `alien-link` caches per-module import metadata plus the topologically
       ordered whole-program `MH_SUBSECTIONS_VIA_SYMBOLS` ARM64 Mach-O `.o` object keyed by compiler snapshot
@@ -966,7 +966,7 @@ make test-mt
 - **Native verification:**
   - `make test-darwin-full` runs a cold bootstrap, checks byte-for-byte Stage-2 == Stage-3 Mach-O parity, and runs `build/alien-test --only 0`, `make render-src`, and `build/alien-test`.
   - The native runner executes the full source audit and portable subsets of the test stages (AIR verification, runtime/optimizer parity, kqueue actors, types, collections, stdlib, macros), reporting Linux-only fixtures as skips. `make test-mt` is the Apple SDK and multi-target smoke gate.
-- **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
+- **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
 
 ## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
 
@@ -1063,8 +1063,8 @@ cc -O2 host.c -L. -lcalc -Wl,-rpath,'$ORIGIN' -pthread -o host_shared
 - **Exact Markdown PoC ([`exact_md.aln`](../tests/multi_target/exact_markdown_poc/exact_md.aln)):** Compiles one module as a native static library and WebAssembly. Its [PoC runner](../tests/multi_target/exact_markdown_poc/run_poc.aln) and [Wasm harness](../tests/multi_target/exact_markdown_poc/wasm_parity.aln) check style JSON and UTF-16 offsets against Rust.
 - **Multi-target smoke checks (`make test-mt`):** Runs the swarm selftest, seeded multi-target differential oracle, and C-linked nursery and inbound `bool` regressions (reporting missing optional host tools as `[SKIP]`). Set `AARCH64_CC` to a static AArch64 cross-C driver if `aarch64-linux-gnu-gcc` is absent.
 - **Swarm runner ([`mt-swarm.aln`](../tools/scripts/mt-swarm.aln)):** Runs repeatable fuzz and performance checks via `selftest`, `run-once`, or `start`/`status`/`report`/`stop`.
-- **Mobile ML E2E ([`tests/multi_target/mobile_ml_e2e_test.aln`](../tests/multi_target/mobile_ml_e2e_test.aln)):** Verifies [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) (FP32, Q8_0/Q4_G32 SDOT, 2-layer Llama decode) and [`mobile_ml_sampler.aln`](../tests/multi_target/fixtures/mobile_ml_sampler.aln) across host native, 16 KiB-aligned Android `.aar`/NDK (`sdot` audit + `qemu-aarch64` when `ANDROID_NDK_HOME` is set), and Apple XCFramework + SwiftPM.
-- **Sampler regression ([`tests/multi_target/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/mobile_ml_sampler_regress_test.aln)):**
+- **Mobile ML E2E ([`tests/multi_target/platforms/mobile_ml_e2e_test.aln`](../tests/multi_target/platforms/mobile_ml_e2e_test.aln)):** Verifies [`ext/ml/rt_neon_ops.h`](../ext/ml/rt_neon_ops.h) (FP32, Q8_0/Q4_G32 SDOT, 2-layer Llama decode) and [`mobile_ml_sampler.aln`](../tests/multi_target/fixtures/mobile_ml_sampler.aln) across host native, 16 KiB-aligned Android `.aar`/NDK (`sdot` audit + `qemu-aarch64` when `ANDROID_NDK_HOME` is set), and Apple XCFramework + SwiftPM.
+- **Sampler regression ([`tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln`](../tests/multi_target/platforms/mobile_ml_sampler_regress_test.aln)):**
   - Links the sampler `--lib` object into a C harness verifying `ml_sample_argmax` compares logits unscaled (no `1/temp` overflow/underflow ties), skips NaNs (returning `-1` if all NaN), and passes `mobile_ml_run_parity()` from any thread.
   - Calls `alien_lib_shutdown()` once at exit and re-runs under ASan, UBSan, and LSan when `$ALIEN_CLANG_BIN`/`clang`/`cc` supports `-fsanitize=address,undefined`.
 
@@ -1107,8 +1107,8 @@ The Wasm32 backend lowers reducible CFGs (`src/be/wasm/xa_be_wasm_cfg.aln`) dire
   memory-growing call), `rt_w1d_vec_writable` / `rt_w1d_in_nursery` probes inline directly against fixed
   thread-context slots, proven fixnums (`(fix)` / `l.fix.word`) skip GC shadow slots, and cold-block
   safepoints no longer evict hot loop pointers to shadow-stack memory.
-- [`tests/multi_target/p3_wasm_cfg_loop_test.aln`](../tests/multi_target/p3_wasm_cfg_loop_test.aln) and
-  [`tests/multi_target/p4_wasm_quotes_dwarf_test.aln`](../tests/multi_target/p4_wasm_quotes_dwarf_test.aln)
+- [`tests/multi_target/wasm32/p3_wasm_cfg_loop_test.aln`](../tests/multi_target/wasm32/p3_wasm_cfg_loop_test.aln) and
+  [`tests/multi_target/wasm32/p4_wasm_quotes_dwarf_test.aln`](../tests/multi_target/wasm32/p4_wasm_quotes_dwarf_test.aln)
   verify structured CFG emission (zero `br_table` on reducible loops and `bench_kernels.wasm`), irreducible
   CFG fallback, GC/OOB/arena/shared-vector safety across target flag combinations, closed-world formatter
   diet, 8B/cell static-quote DAGs, dynamic startup shadow slots, and `-g` DWARF v4 custom sections in Node,
@@ -1219,12 +1219,12 @@ All eleven `--wasm-*` flags (along with `--freestanding` and `--gc-max-heap`) ar
   - Inside `with-arena`, in-arena nursery allocations count toward `bytes_alloc` and `bytes_live` (clamped at `0` only if `$hp` is outside nursery bounds); clean arena-exit rewinds free them without GC, so `bytes_peak` tracks GC-cycle peaks and live `alien_gc_stats` samples (not unsampled arena peaks).
 - **`<pfx>alien_last_error() -> i32`:** Returns a linear-memory pointer to the NUL-terminated UTF-8 diagnostic string (or `0` when clear). Fatal user `(error ...)` messages omit the trailing newline (e.g. `"LispError: x"`), built-in runtime traps retain theirs, and `print-err` routes separately from `alien_last_error()`.
 
-[`tests/multi_target/wasm32_embedded_test.aln`](../tests/multi_target/wasm32_embedded_test.aln) decodes
+[`tests/multi_target/wasm32/wasm32_embedded_test.aln`](../tests/multi_target/wasm32/wasm32_embedded_test.aln) decodes
 emitted modules instruction by instruction and verifies every variant in Node and Bun;
-[`tests/multi_target/wasm_embedded_example_test.aln`](../tests/multi_target/wasm_embedded_example_test.aln),
-[`tests/multi_target/embedded_maturity_security_test.aln`](../tests/multi_target/embedded_maturity_security_test.aln),
+[`tests/multi_target/wasm32/wasm_embedded_example_test.aln`](../tests/multi_target/wasm32/wasm_embedded_example_test.aln),
+[`tests/multi_target/wasm32/embedded_maturity_security_test.aln`](../tests/multi_target/wasm32/embedded_maturity_security_test.aln),
 and
-[`tests/multi_target/freestanding_lib_and_air_opt_test.aln`](../tests/multi_target/freestanding_lib_and_air_opt_test.aln)
+[`tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln`](../tests/multi_target/freestanding/freestanding_lib_and_air_opt_test.aln)
 verify the 4-module zero-drift embedded safety-critical kit
 ([`examples/wasm_embedded/`](../examples/wasm_embedded/README.md)), 1-page (`64 KiB`) Wasm32 execution,
 bare-metal `-nostdlib -static` freestanding x86-64 and AArch64 (`qemu-aarch64`) execution with `0` undefined
@@ -1286,7 +1286,7 @@ symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
 
 - Results are bit-identical to `-O1` and native targets including NaN payloads and signed zeros (`v.min`/`v.max` use `pmin`/`pmax` with swapped operands; see [AIR: Backend Kits](air.md#11-backend-kits)).
 - SIMD loads/stores fold positive offsets up to 4,096 bytes while keeping Alien bounds errors recoverable; horizontal reductions preserve lane order and wide `f32` intermediates.
-- [`tests/compiler/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/p11_autovec_v4_wasm_simd_test.aln) checks `-O1 == -O2` on `wasm32-wasi` and `wasm32-unknown-unknown` under Node and Bun, verifies emitted SIMD128 opcodes lane by lane, and prints `-O1` vs `-O2` wall times.
+- [`tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln`](../tests/compiler/simd/p11_autovec_v4_wasm_simd_test.aln) checks `-O1 == -O2` on `wasm32-wasi` and `wasm32-unknown-unknown` under Node and Bun, verifies emitted SIMD128 opcodes lane by lane, and prints `-O1` vs `-O2` wall times.
 
 ### Direct Native ARM64 AOT Mobile & `wasm32-web` Interactive Demos
 

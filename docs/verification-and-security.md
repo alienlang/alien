@@ -738,7 +738,7 @@ promotion into `.github/workflows/multi-target.yml`).
     10/10 planted mutants killed after a clean unmutated control). Scope: the proofs cover the 30 extracted per-record predicates only;
     the Alien adapter glue (record loop, overlap / ADRP-template / all-records-owned checks), the linker's
     symbolic winner selection, Section-27 provider matching, and encoder/decoder round trips are not
-    extracted and are witnessed by T3 (`tests/multi_target/stdlib_xao10_xis_test.aln`) production tests and
+    extracted and are witnessed by T3 (`tests/multi_target/lib_objects/stdlib_xao10_xis_test.aln`) production tests and
     mutants instead
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (19 modules: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
