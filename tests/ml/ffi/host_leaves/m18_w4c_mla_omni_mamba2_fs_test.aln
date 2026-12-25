@@ -1,0 +1,476 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/host_leaves/m18_w4c_mla_omni_mamba2_fs_test.aln
+;;; Comprehensive Pure-Alien C-ABI direct boundary, adversarial overflow/aliasing,
+;;; runtime_build overlay, zero-UND / zero-leak symbol audit, and Clang trapping UBSan
+;;; host-parity suite for all 4 Wave 4 Lane C Freestanding Typed Alien-S leaf modules:
+;;;   - ext/ml/kernels/rt_w4c_mla_serve_leaves.aln   (rt_cuda_deepseek_mla.h, rt_cuda_serve_ext.h)
+;;;   - ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln (rt_cuda_omni.h, rt_cuda_mamba2.h)
+;;;   - ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln (rt_cuda_cluster_migrate.h, rt_cuda_recsys_v2.h)
+;;;   - ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln   (rt_cuda_qwen3_moe.h, rt_cuda_dcn_prod.h)
+
+(import fs_safe :as fs-safe)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
+
+;; Pure-Alien C-ABI driver preamble + extern declarations + buffer writers.
+(def- drv-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-ds-plan \"w4c_ds_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-sv-splits \"w4c_sv_w4_splits\" ((sp i64) (n i64) (k i64) (sms i64)) -> i64)"
+      "(extern-c c-sv-tc \"w4c_sv_w4_use_tc\" ((ta i64) (to i64) (m i64) (n i64) (sp i64)) -> i64)"
+      "(extern-c c-sv-maxch \"w4c_sv_lora_maxch\" ((t i64) (a i64)) -> i64)"
+      "(extern-c c-sv-plan \"w4c_sv_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-om-wav \"w4c_om_parse_wav\" ((b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-om-plan \"w4c_om_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-m2-plan \"w4c_m2_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-mg-sum \"w4c_mg_active_pages_sum\" ((p c-ptr) (pn i64) (c i64)) -> i64)"
+      "(extern-c c-mg-geom \"w4c_mg_geom\" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-mg-tbl \"w4c_mg_build_tables\" ((r c-ptr) (rn i64) (l c-ptr) (ln i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-mg-plan \"w4c_mg_plan_op\" ((r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-rv2-plan \"w4c_rv2_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-q3-wide \"w4c_q3_use_wide\" ((wm i64) (wo i64) (t i64) (k i64) (e i64)) -> i64)"
+      "(extern-c c-q3-plan \"w4c_q3_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c c-dcn-gcap \"w4c_dcn_grave_next_cap\" ((ng i64) (cg i64) (an i64) (es i64)) -> i64)"
+      "(extern-c c-dcn-plan \"w4c_dcn_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- zero64! ((p i64) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t (progn (ffi-write-i64 p (fx* i 8) 0) (zero64! p (fx+ i 1) n))))"
+      "(def- pu32! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
+      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) t)"
+      "(def- pu16! ((p i64) (o i64) (u i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255)) t)"
+      "(def- set-slot! ((s i64) (idx i64) (dp i64) (nb i64) (nel i64) (dt i64) (fl i64)) -> bool !ffi"
+      "  (let ((o (fx* idx 32)))"
+      "    (ffi-write-i64 s o dp) (ffi-write-i64 s (fx+ o 8) nb) (ffi-write-i64 s (fx+ o 16) nel)"
+      "    (pu32! s (fx+ o 24) dt) (pu32! s (fx+ o 28) fl) t))"
+      "(def- set-svslot! ((s i64) (idx i64) (pt i64) (bs i64) (nb i64) (av i64) (dt i64) (fl i64)) -> bool !ffi"
+      "  (let ((o (fx* idx 40)))"
+      "    (ffi-write-i64 s o pt) (ffi-write-i64 s (fx+ o 8) bs) (ffi-write-i64 s (fx+ o 16) nb)"
+      "    (ffi-write-i64 s (fx+ o 24) av) (pu32! s (fx+ o 32) dt) (pu32! s (fx+ o 36) fl) t))"
+      "(def- set-req! ((r i64) (op i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64)) -> bool !ffi"
+      "  (zero64! r 0 16) (ffi-write-i64 r 0 op)"
+      "  (ffi-write-i64 r 8 p0) (ffi-write-i64 r 16 p1) (ffi-write-i64 r 24 p2) (ffi-write-i64 r 32 p3)"
+      "  (ffi-write-i64 r 40 p4) (ffi-write-i64 r 48 p5) (ffi-write-i64 r 56 p6) t)")
+    "\n"))
+
+;; Direct C-ABI tests for DeepSeek MLA and Serve-Ext leaves.
+(def- drv-mla-serve () -> str
+  (string-join
+    (list
+      "(def- test-ds! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  (chk! \"ds short req/out\" (and (fx< (c-ds-plan r 120 s 64 o 96) 0) (fx< (c-ds-plan r 128 s 64 o 88) 0)))"
+      "  (zero64! s 0 64) (set-req! r 0 128 32 4096 192 0 0 0)"
+      "  (set-slot! s 0 4096 16384 4096 0 3) (set-slot! s 1 65536 16384 4096 0 3)"
+      "  (chk! \"ds op0 yarn ok\" (and (fx= (c-ds-plan r 128 s 64 o 96) 0) (fx= (ffi-read-i64 o 64) 4096)))"
+      "  (set-slot! s 1 65536 16384 4096 0 7) (chk! \"ds op0 c==s reject\" (fx< (c-ds-plan r 128 s 64 o 96) 0))"
+      "  ;; op1 DS_MLA_PREP valid, unaligned reject, output alias reject"
+      "  (set-req! r 1 4 1536 4096 0 0 0 0)"
+      "  (set-slot! s 0 4096 32768 8448 8 3) (set-slot! s 1 65536 4096 1536 8 3) (set-slot! s 2 131072 2048 512 8 3)"
+      "  (set-slot! s 3 196608 524288 131072 0 3) (set-slot! s 4 786432 524288 131072 0 3)"
+      "  (set-slot! s 5 1376256 64 4 2 3) (set-slot! s 6 1441792 64 4 2 3)"
+      "  (set-slot! s 7 1507328 16384 6144 8 3) (set-slot! s 8 1572864 65536 11520 8 3)"
+      "  (chk! \"ds op1 prep ok\" (and (fx= (c-ds-plan r 128 s 288 o 96) 0) (fx= (ffi-read-i64 o 0) 4) (fx= (ffi-read-i64 o 64) 20)))"
+      "  (set-slot! s 0 4100 32768 8448 8 3) (chk! \"ds op1 align16 reject\" (fx< (c-ds-plan r 128 s 288 o 96) 0))"
+      "  (set-slot! s 0 4096 32768 8448 8 3) (set-slot! s 7 1572864 16384 6144 8 3)"
+      "  (chk! \"ds op1 qa/cache overlap reject\" (fx< (c-ds-plan r 128 s 288 o 96) 0))"
+      "  ;; op2 DS_MLA_ATTN nsplit=4 + missing partials reject"
+      "  (set-req! r 2 2 16 4 2 1024 16 4)"
+      "  (set-slot! s 0 4096 65536 16384 8 3) (set-slot! s 1 131072 65536 6144 8 3)"
+      "  (set-slot! s 2 262144 131072 32768 0 3) (set-slot! s 3 524288 131072 32768 0 3)"
+      "  (set-slot! s 4 786432 65536 5760 8 3) (set-slot! s 5 917504 64 8 2 3)"
+      "  (set-slot! s 6 983040 64 2 2 3) (set-slot! s 7 1048576 64 2 2 3)"
+      "  (set-slot! s 8 1114112 262144 65536 0 3) (set-slot! s 9 1441792 4096 256 0 3) (set-slot! s 10 1507328 65536 16384 8 3)"
+      "  (chk! \"ds op2 attn split4 ok\" (and (fx= (c-ds-plan r 128 s 352 o 96) 0) (fx= (ffi-read-i64 o 0) 4) (fx= (ffi-read-i64 o 8) 2) (fx= (ffi-read-i64 o 16) 1) (fx= (ffi-read-i64 o 64) 10)))"
+      "  (set-slot! s 8 0 0 0 0 0) (chk! \"ds op2 missing partial reject\" (fx< (c-ds-plan r 128 s 352 o 96) 0))"
+      "  ;; op3 DS_ROUTE, op7 DS_ADD_RMSNORM in-place vs overlap, op10 strided bounds"
+      "  (set-req! r 3 4 256 8 4 8 1 0)"
+      "  (set-slot! s 0 4096 4096 1024 0 3) (set-slot! s 1 16384 1024 256 0 3) (set-slot! s 2 32768 128 32 2 3) (set-slot! s 3 49152 128 32 0 3)"
+      "  (chk! \"ds op3 route ok\" (and (fx= (c-ds-plan r 128 s 128 o 96) 0) (fx= (ffi-read-i64 o 0) 4)))"
+      "  (ffi-write-i64 r 24 7) (chk! \"ds op3 E%ng!=0 reject\" (fx< (c-ds-plan r 128 s 128 o 96) 0))"
+      "  (set-req! r 7 8 128 0 0 0 0 0)"
+      "  (set-slot! s 0 4096 4096 1024 8 3) (set-slot! s 1 0 0 0 0 0) (set-slot! s 2 16384 512 128 8 3)"
+      "  (set-slot! s 3 4096 4096 1024 8 7) (set-slot! s 4 32768 4096 1024 8 3)"
+      "  (chk! \"ds op7 in-place x_out==x ok\" (fx= (c-ds-plan r 128 s 160 o 96) 0))"
+      "  (set-slot! s 3 4096 4096 1024 8 3) (chk! \"ds op7 partial x_out overlap reject\" (fx< (c-ds-plan r 128 s 160 o 96) 0))"
+      "  (set-req! r 10 0 0 128 0 64 4096 33554432) (chk! \"ds op10 rows=0 noop\" (fx= (c-ds-plan r 128 s 0 o 96) 1))"
+      "  (set-req! r 10 64 16 128 32 64 4096 33554432)"
+      "  (chk! \"ds op10 strided ok\" (and (fx= (c-ds-plan r 128 s 0 o 96) 0) (fx= (ffi-read-i64 o 64) 524288)))"
+      "  (set-req! r 10 64 100 128 32 64 4096 33554432) (chk! \"ds op10 oob reject\" (fx< (c-ds-plan r 128 s 0 o 96) 0))"
+      "  (print \"[PASS] Direct C-ABI: DeepSeek MLA leaves (ops 0..10)\") t)"
+      "(def- test-sv! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  (chk! \"sv splits 2->3 wave-tail\" (fx= (c-sv-splits 2 28672 4096 108) 3))"
+      "  (chk! \"sv splits 2 keep\" (fx= (c-sv-splits 2 4096 4096 108) 2))"
+      "  (chk! \"sv splits 0->1\" (fx= (c-sv-splits 0 4096 4096 108) 1))"
+      "  (chk! \"sv use_tc 256/4096/4\" (fx= (c-sv-tc 0 0 256 4096 4) 1))"
+      "  (chk! \"sv use_tc 255/4096/4\" (fx= (c-sv-tc 0 0 255 4096 4) 0))"
+      "  (chk! \"sv use_tc sp>8 thr 384\" (and (fx= (c-sv-tc 0 0 383 4096 9) 0) (fx= (c-sv-tc 0 0 384 4096 9) 1)))"
+      "  (chk! \"sv use_tc lm_head 128256\" (fx= (c-sv-tc 0 0 512 128256 4) 0))"
+      "  (chk! \"sv lora_maxch\" (fx= (c-sv-maxch 64 16) 22))"
+      "  ;; op6 SV_W4_GEMM GEMV vs TC path + in-place res==out"
+      "  (zero64! s 0 120) (set-req! r 6 1 4096 4096 0 2 108 0)"
+      "  (set-svslot! s 0 4096 4096 8192 4096 8 3) (set-svslot! s 1 65536 65536 8388608 2097152 3 3)"
+      "  (set-svslot! s 2 9000000 9000000 524288 131072 0 3) (set-svslot! s 3 10000000 10000000 8192 4096 8 3)"
+      "  (set-svslot! s 4 10000000 10000000 8192 4096 8 3) (set-svslot! s 5 11000000 11000000 65536 8192 0 3)"
+      "  (set-svslot! s 6 12000000 12000000 256 32 2 3)"
+      "  (chk! \"sv op6 gemv + res==out ok\" (and (fx= (c-sv-plan r 128 s 280 o 96) 0) (fx= (ffi-read-i64 o 56) 1) (fx= (ffi-read-i64 o 0) 512) (fx= (ffi-read-i64 o 24) 64)))"
+      "  (set-svslot! s 3 10000004 10000000 8192 4096 8 3) (chk! \"sv op6 partial res/out reject\" (fx< (c-sv-plan r 128 s 280 o 96) 0))"
+      "  ;; op11 SV_COPY overlap & pointer-wrap reject"
+      "  (set-req! r 11 16 0 0 0 0 0 0)"
+      "  (set-svslot! s 0 4096 4096 128 32 0 (fxor 3 (fxshl 4 8))) (set-svslot! s 1 4160 4160 128 32 0 (fxor 3 (fxshl 4 8)))"
+      "  (chk! \"sv op11 copy disjoint ok\" (and (fx= (c-sv-plan r 128 s 80 o 96) 0) (fx= (ffi-read-i64 o 64) 64)))"
+      "  (set-svslot! s 1 4128 4096 128 32 0 (fxor 3 (fxshl 4 8))) (chk! \"sv op11 copy overlap reject\" (fx< (c-sv-plan r 128 s 80 o 96) 0))"
+      "  (set-svslot! s 1 -16 -16 128 32 0 (fxor 3 (fxshl 4 8))) (chk! \"sv op11 ptr-wrap reject\" (fx< (c-sv-plan r 128 s 80 o 96) 0))"
+      "  (print \"[PASS] Direct C-ABI: Serve-Ext leaves (splits, use_tc, lora_maxch, plan_op)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for Qwen3-Omni and Mamba-2 leaves.
+(def- drv-omni-mamba2 () -> str
+  (string-join
+    (list
+      "(def- test-om! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  ;; WAV parser: valid mono PCM16 with odd JUNK chunk, then truncated odd chunk reject"
+      "  (let ((wb (c-calloc 128 1)) (wo (c-calloc 32 1)))"
+      "    (pu32! wb 0 1179011410) (pu32! wb 4 56) (pu32! wb 8 1163280727)"
+      "    (pu32! wb 12 1263424842) (pu32! wb 16 3) ;; JUNK len=3 -> 1B pad -> next at 24"
+      "    (pu32! wb 24 544501094) (pu32! wb 28 16) (pu16! wb 32 1) (pu16! wb 34 1) (pu32! wb 36 16000) (pu16! wb 46 16)"
+      "    (pu32! wb 48 1635017060) (pu32! wb 52 8)"
+      "    (chk! \"omni wav odd-junk PCM16 ok\" (and (fx= (c-om-wav wb 64 wo 24) 1) (fx= (ffi-read-i64 wo 0) 56) (fx= (ffi-read-i64 wo 8) 4) (fx= (ffi-read-u32 wo 16) 1) (fx= (ffi-read-u32 wo 20) 16000)))"
+      "    (chk! \"omni wav truncated data reject\" (fx= (c-om-wav wb 60 wo 24) 0))"
+      "    (pu16! wb 34 2) (chk! \"omni wav stereo reject\" (fx= (c-om-wav wb 64 wo 24) 0))"
+      "    (c-free wb) (c-free wo))"
+      "  ;; op2 OMNI_AUDIO_CONV1 + op6 OMNI_WIN_ATTN + op12 OMNI_LOAD_W4 exact-numel check"
+      "  (zero64! s 0 64) (set-req! r 2 200 128 100 480 0 0 0)"
+      "  (set-slot! s 0 4096 65536 25600 8 3) (set-slot! s 1 131072 16384 4320 8 3)"
+      "  (set-slot! s 2 196608 2048 480 8 3) (set-slot! s 3 262144 8388608 3100000 8 3)"
+      "  (chk! \"omni op2 conv1 ok\" (and (fx= (c-om-plan r 128 s 128 o 96) 0) (fx= (ffi-read-i64 o 0) 6400) (fx= (ffi-read-i64 o 64) 100) (fx= (ffi-read-i64 o 72) 64) (fx= (ffi-read-i64 o 80) 50)))"
+      "  (set-req! r 12 128 256 0 0 0 0 0)"
+      "  (set-slot! s 0 4096 16384 4096 3 3) (set-slot! s 1 65536 1024 256 0 3)"
+      "  (chk! \"omni op12 load_w4 exact ok\" (and (fx= (c-om-plan r 128 s 64 o 96) 0) (fx= (ffi-read-i64 o 64) 4096) (fx= (ffi-read-i64 o 80) 256)))"
+      "  (set-slot! s 0 4096 16388 4097 3 3) (chk! \"omni op12 extra numel reject\" (fx< (c-om-plan r 128 s 64 o 96) 0))"
+      "  (print \"[PASS] Direct C-ABI: Qwen3-Omni leaves (WAV parser + ops 0..12)\") t)"
+      "(def- test-m2! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  ;; op0 M2_CONV1D_SILU_PREFILL Z0 vs INIT + op4 M2_SSD_STEP direct vs split"
+      "  (zero64! s 0 80) (set-req! r 0 2 128 512 1024 0 0 0)"
+      "  (set-slot! s 0 4096 524288 262144 8 3) (set-slot! s 1 600000 4096 2048 8 3)"
+      "  (set-slot! s 2 0 0 0 0 0) (set-slot! s 3 700000 8192 3072 8 3) (set-slot! s 4 800000 262144 131072 8 3)"
+      "  (chk! \"m2 op0 conv prefill Z0 ok\" (and (fx= (c-m2-plan r 128 s 160 o 96) 0) (fx= (ffi-read-i64 o 0) 2) (fx= (ffi-read-i64 o 8) 2) (fx= (ffi-read-i64 o 16) 2) (fx= (ffi-read-i64 o 48) 0)))"
+      "  (set-slot! s 1 600004 4096 2048 8 3) (chk! \"m2 op0 cw 8B align reject\" (fx< (c-m2-plan r 128 s 160 o 96) 0))"
+      "  (set-req! r 4 1 8 64 16 2 1024 0) (ffi-write-i64 r 64 512)"
+      "  (set-slot! s 0 4096 4096 576 8 3) (set-slot! s 1 16384 4096 1024 8 3) (set-slot! s 2 32768 64 8 8 3)"
+      "  (set-slot! s 3 49152 64 8 8 3) (set-slot! s 4 65536 64 8 8 3) (set-slot! s 5 81920 2048 512 8 3)"
+      "  (set-slot! s 6 98304 65536 8192 0 3) (set-slot! s 7 200000 2048 512 8 3)"
+      "  (set-slot! s 8 300000 4096 520 0 3) (set-slot! s 9 320000 64 2 2 3)"
+      "  (chk! \"m2 op4 ssd_step split ok\" (and (fx= (c-m2-plan r 128 s 320 o 96) 0) (fx= (ffi-read-i64 o 56) 1) (fx= (ffi-read-i64 o 0) 8)))"
+      "  (set-slot! s 8 0 0 0 0 0) (set-slot! s 9 0 0 0 0 0)"
+      "  (chk! \"m2 op4 ssd_step direct ok\" (and (fx= (c-m2-plan r 128 s 320 o 96) 0) (fx= (ffi-read-i64 o 56) 0) (fx= (ffi-read-i64 o 0) 2)))"
+      "  (set-req! r 5 64 0 0 0 0 0 0) (set-slot! s 0 4096 256 64 8 3) (set-slot! s 1 4096 256 64 8 7)"
+      "  (chk! \"m2 op5 relu2 in-place ok\" (and (fx= (c-m2-plan r 128 s 64 o 96) 0) (fx= (ffi-read-i64 o 0) 1)))"
+      "  (set-slot! s 1 4096 256 64 8 3) (chk! \"m2 op5 partial overlap reject\" (fx< (c-m2-plan r 128 s 64 o 96) 0))"
+      "  (print \"[PASS] Direct C-ABI: Mamba-2 leaves (ops 0..10)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for Cluster Migrate, RecSys v2, Qwen3-MoE, and DCN Prod leaves.
+(def- drv-mig-rv2-q3-dcn () -> str
+  (string-join
+    (list
+      "(def- test-mg-rv2! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  ;; Cluster Migrate: active_pages_sum + geom + build_tables + plan_op"
+      "  (let ((pg (c-calloc 64 4)) (lp (c-calloc 16 8)) (tb (c-calloc 64 8)))"
+      "    (pu32! pg 0 5) (pu32! pg 4 12) (pu32! pg 252 3)"
+      "    (chk! \"mg sum ok\" (fx= (c-mg-sum pg 256 64) 20))"
+      "    (chk! \"mg sum hostile cnt=2^62 safe 0\" (fx= (c-mg-sum pg 256 4611686018427387904) 0))"
+      "    (zero64! r 0 16)"
+      "    (ffi-write-i64 r 0 1) (ffi-write-i64 r 8 4) (ffi-write-i64 r 16 2) (ffi-write-i64 r 24 8)"
+      "    (ffi-write-i64 r 32 2) (ffi-write-i64 r 40 0) (ffi-write-i64 r 48 4) (ffi-write-i64 r 56 8)"
+      "    (ffi-write-i64 r 64 32) (ffi-write-i64 r 72 4096) (ffi-write-i64 r 80 128) (ffi-write-i64 r 88 2)"
+      "    (ffi-write-i64 r 96 1048576) (ffi-write-i64 r 104 1048576) (ffi-write-i64 r 112 65536) (ffi-write-i64 r 120 65536)"
+      "    (chk! \"mg geom bf16->fp8 ok\" (and (fx= (c-mg-geom r 128 o 96) 0) (fx= (ffi-read-i64 o 64) 2) (fx= (ffi-read-i64 o 72) 4)))"
+      "    (let ((skvo (ffi-read-i64 o 0)) (ssco (ffi-read-i64 o 8)) (lwkv (ffi-read-i64 o 32)) (lwsc (ffi-read-i64 o 40)))"
+      "      (ffi-write-i64 lp 0 4096) (ffi-write-i64 lp 8 65536) (ffi-write-i64 lp 32 131072) (ffi-write-i64 lp 40 196608)"
+      "      (zero64! r 0 16) (ffi-write-i64 r 8 2) (ffi-write-i64 r 16 0) (ffi-write-i64 r 24 2)"
+      "      (ffi-write-i64 r 32 skvo) (ffi-write-i64 r 40 ssco) (ffi-write-i64 r 48 lwkv) (ffi-write-i64 r 56 lwsc) (ffi-write-i64 r 64 2)"
+      "      (chk! \"mg build_tables ok\" (and (fx= (c-mg-tbl r 128 lp 64 tb 512) 4) (fx= (ffi-read-i64 tb 0) (fx+ 4096 skvo)) (fx= (ffi-read-i64 tb 32) 0)))"
+      "      ;; Hostile spl mismatch, sly wrap, and pointer u64 wrap must fail closed (-1)."
+      "      (ffi-write-i64 r 64 4) (chk! \"mg build_tables spl mismatch -> -1\" (fx= (c-mg-tbl r 128 lp 64 tb 512) -1))"
+      "      (ffi-write-i64 r 64 2) (ffi-write-i64 lp 0 -16) (chk! \"mg build_tables ptr wrap -> -1\" (fx= (c-mg-tbl r 128 lp 64 tb 512) -1)))"
+      "    (ffi-write-i64 r 0 1) (ffi-write-i64 r 8 17) (ffi-write-i64 r 16 1) (ffi-write-i64 r 24 1)"
+      "    (chk! \"mg send int8+fp8 reject\" (fx< (c-mg-plan r 128 o 96) 0))"
+      "    (c-free pg) (c-free lp) (c-free tb))"
+      "  ;; RecSys v2: op0 TBE_FWD vec, op4 BIAS_RELU B=1 vs B=2, op6 GEMM K=0 zero, op8 ADAM cap 131072"
+      "  (zero64! s 0 64) (set-req! r 0 8 32 4 64 4 0 0)"
+      "  (set-slot! s 0 4096 65536 6400 8 3) (set-slot! s 1 131072 64 4 4 3) (set-slot! s 2 140000 1024 256 2 3)"
+      "  (set-slot! s 3 150000 1024 129 2 3) (set-slot! s 4 160000 32768 8192 8 3)"
+      "  (chk! \"rv2 op0 tbe_fwd vec ok\" (and (fx= (c-rv2-plan r 128 s 160 o 96) 0) (fx= (ffi-read-i64 o 56) 1) (fx= (ffi-read-i64 o 0) 2) (fx= (ffi-read-i64 o 24) 8) (fx= (ffi-read-i64 o 32) 16)))"
+      "  (set-req! r 4 1 64 0 0 0 0 0)"
+      "  (set-slot! s 0 4096 128 64 8 3) (set-slot! s 1 8192 128 64 8 3) (set-slot! s 2 8192 128 64 8 7)"
+      "  (chk! \"rv2 op4 B=1 out==bias ok\" (fx= (c-rv2-plan r 128 s 96 o 96) 0))"
+      "  (set-req! r 4 2 64 0 0 0 0 0) (set-slot! s 0 4096 256 128 8 3) (set-slot! s 2 8192 256 128 8 7)"
+      "  (chk! \"rv2 op4 B=2 out==bias reject\" (fx< (c-rv2-plan r 128 s 96 o 96) 0))"
+      "  (set-req! r 6 4 8 0 0 0 0 0)"
+      "  (set-slot! s 0 4096 16 0 8 3) (set-slot! s 1 8192 16 0 8 3) (set-slot! s 2 16384 128 32 0 3)"
+      "  (chk! \"rv2 op6 gemm K=0 -> 2 & 128B\" (and (fx= (c-rv2-plan r 128 s 96 o 96) 2) (fx= (ffi-read-i64 o 64) 128)))"
+      "  (set-req! r 8 0 0 0 0 0 0 0)"
+      "  (set-slot! s 0 4096 200000000 50000000 0 3) (set-slot! s 1 300000000 100000000 50000000 8 3)"
+      "  (set-slot! s 2 500000000 200000000 50000000 0 3) (set-slot! s 3 800000000 200000000 50000000 0 3)"
+      "  (set-slot! s 4 1100000000 200000000 50000000 0 3) (set-slot! s 5 1400000000 16 4 0 3)"
+      "  (chk! \"rv2 op8 adam cap 131072\" (and (fx= (c-rv2-plan r 128 s 192 o 96) 0) (fx= (ffi-read-i64 o 0) 131072)))"
+      "  ;; Op 11 signed fo+wt wrap (fo=INT64_MAX, wt=1) & ft<=0 regression (Neon H5)."
+      "  (set-req! r 11 1 1 1 1 1 0 0)"
+      "  (ffi-write-u8 r 48 255) (ffi-write-u8 r 49 255) (ffi-write-u8 r 50 255) (ffi-write-u8 r 51 255)"
+      "  (ffi-write-u8 r 52 255) (ffi-write-u8 r 53 255) (ffi-write-u8 r 54 255) (ffi-write-u8 r 55 127)"
+      "  (set-slot! s 0 4096 16 8 8 3) (set-slot! s 1 8192 16 8 8 3)"
+      "  (chk! \"rv2 op11 fo+wt wrap reject\" (fx< (c-rv2-plan r 128 s 64 o 96) 0))"
+      "  (set-req! r 11 1 1 1 1 -1 0 0)"
+      "  (chk! \"rv2 op11 ft<=0 reject\" (fx< (c-rv2-plan r 128 s 64 o 96) 0))"
+      "  (print \"[PASS] Direct C-ABI: Cluster Migrate & RecSys v2 leaves\") t)"
+      "(def- test-q3-dcn! ((r i64) (s i64) (o i64)) -> bool (!io !ffi)"
+      "  (chk! \"q3 use_wide auto\" (and (fx= (c-q3-wide 0 1 32 8 8) 0) (fx= (c-q3-wide 0 1 64 4 8) 1) (fx= (c-q3-wide 2 1 64 8 8) 0)))"
+      "  (zero64! s 0 80) (set-req! r 4 16 128 256 8 2 0 0)"
+      "  (set-slot! s 0 4096 16384 4096 8 3) (set-slot! s 1 65536 262144 65536 3 3) (set-slot! s 2 400000 65536 4096 0 3)"
+      "  (set-slot! s 3 500000 256 32 2 3) (set-slot! s 4 520000 64 9 3 3) (set-slot! s 5 540000 256 32 3 3)"
+      "  (set-slot! s 6 560000 16384 4096 8 3)"
+      "  (chk! \"q3 op4 gu tc16 grouped ok\" (and (fx= (c-q3-plan r 128 s 224 o 96) 0) (fx= (ffi-read-i64 o 48) 11) (fx= (ffi-read-i64 o 56) 1) (fx= (ffi-read-i64 o 64) 3) (fx= (ffi-read-i64 o 72) 9)))"
+      "  (chk! \"dcn grave_cap doubling\" (fx= (c-dcn-gcap 0 0 2 16) 4))"
+      "  (chk! \"dcn grave_cap INT_MAX ovf -> -1\" (fx= (c-dcn-gcap 2147483647 2147483647 1 16) -1))"
+      "  (chk! \"dcn grave_cap clamp no-UB\" (fx= (c-dcn-gcap 1073741824 1073741824 1 16) 1073741825))"
+      "  ;; DCN op1 CROSS_BWD row-chunk math + op5 SEQ_ATTN_POOL_FWD disjoint windows"
+      "  (set-req! r 1 512 256 1 108 0 0 0)"
+      "  (set-slot! s 0 0 0 0 0 0) (set-slot! s 1 4096 524288 131072 0 3) (set-slot! s 2 600000 524288 131072 0 3)"
+      "  (set-slot! s 3 1200000 1024 256 0 3) (set-slot! s 4 1300000 524288 131072 0 3) (set-slot! s 5 0 0 0 0 0)"
+      "  (set-slot! s 6 1900000 524288 131072 0 3) (set-slot! s 7 2500000 524288 131072 0 3) (set-slot! s 8 3100000 1024 256 0 3)"
+      "  (chk! \"dcn op1 cross_bwd ok\" (and (fx= (c-dcn-plan r 128 s 288 o 96) 0) (fx= (ffi-read-i64 o 0) 2) (fx= (ffi-read-i64 o 8) 64) (fx= (ffi-read-i64 o 64) 8) (fx= (ffi-read-i64 o 72) 16384) (fx= (ffi-read-i64 o 80) 1)))"
+      "  (set-req! r 5 64 0 64 32 8 32 0)"
+      "  (set-slot! s 0 4096 4096 512 0 3) (set-slot! s 1 16384 4096 256 0 3) (set-slot! s 2 32768 4096 256 0 3)"
+      "  (set-slot! s 3 49152 64 9 2 3) (set-slot! s 4 4096 4096 512 0 3) (set-slot! s 5 0 0 0 0 0)"
+      "  (chk! \"dcn op5 shared disjoint windows ok\" (and (fx= (c-dcn-plan r 128 s 192 o 96) 0) (fx= (ffi-read-i64 o 0) 2) (fx= (ffi-read-i64 o 64) 8)))"
+      "  (ffi-write-i64 r 32 16) (chk! \"dcn op5 overlapping windows reject\" (fx< (c-dcn-plan r 128 s 192 o 96) 0))"
+      "  ;; Hostile negative-length direct C-ABI checks across W4C entrypoints (0 SIGILL)."
+      "  (chk! \"w4c hostile neg len\" (and (fx= (c-mg-sum s -1 1) 0)"
+      "                                   (fx< (c-ds-plan r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-sv-plan r -1 s 64 o 96) 0)"
+      "                                   (fx= (c-om-wav r -1 o 96) 0)"
+      "                                   (fx< (c-om-plan r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-m2-plan r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-mg-geom r -1 o 96) 0)"
+      "                                   (fx< (c-mg-tbl r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-mg-plan r -1 o 96) 0)"
+      "                                   (fx< (c-rv2-plan r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-q3-plan r -1 s 64 o 96) 0)"
+      "                                   (fx< (c-dcn-plan r -1 s 64 o 96) 0)))"
+      "  (print \"[PASS] Direct C-ABI: Qwen3-MoE & DCN Prod leaves\") t)"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let ((r (c-calloc 16 8)) (s (c-calloc 16 64)) (o (c-calloc 16 8)))"
+      "    (test-ds! r s o) (test-sv! r s o) (test-om! r s o) (test-m2! r s o) (test-mg-rv2! r s o) (test-q3-dcn! r s o)"
+      "    (c-free r) (c-free s) (c-free o)) 0)")
+    "\n"))
+
+;; Minimal C11 Clang trapping UBSan host-parity probe compiling alien_ml_rt.c with -DALIEN_ML_HAVE_W4C_LEAVES.
+(def- ubsan-host-probe-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "int main(void) {"
+      "  unsigned char wav[64]; memset(wav, 0, sizeof(wav));"
+      "  memcpy(wav, \"RIFF\", 4); wav[4] = 56; memcpy(wav + 8, \"WAVE\", 4);"
+      "  memcpy(wav + 12, \"JUNK\", 4); wav[16] = 3;"
+      "  memcpy(wav + 24, \"fmt \", 4); wav[28] = 16; wav[32] = 1; wav[34] = 1; wav[36] = 0x80; wav[37] = 0x3E; wav[46] = 16;"
+      "  memcpy(wav + 48, \"data\", 4); wav[52] = 8;"
+      "  const unsigned char *wd = NULL; uint64_t ns = 0; int fmt = 0; uint32_t rate = 0;"
+      "  if (!rt_omni_parse_wav(wav, sizeof(wav), &wd, &ns, &fmt, &rate) || wd != wav + 56 || ns != 4 || fmt != 1 || rate != 16000) return 1;"
+      "  if (rt_omni_parse_wav(wav, 60, &wd, &ns, &fmt, &rate)) return 2;"
+      "  RtDcnProdCtx dcx; memset(&dcx, 0, sizeof(dcx));"
+      "  if (rt_dcn_grave_reserve(NULL, 1) || rt_dcn_grave_reserve(&dcx, -1) || !rt_dcn_grave_reserve(&dcx, 0)) return 3;"
+      "  dcx.n_grave = INT_MAX; dcx.cap_grave = INT_MAX; if (rt_dcn_grave_reserve(&dcx, 1)) return 4;"
+      "  dcx.n_grave = 0; dcx.cap_grave = 0; if (!rt_dcn_grave_reserve(&dcx, 2) || dcx.cap_grave < 2) return 5;"
+      "  free(dcx.grave);"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); if (!st) return 6;"
+      "  st->cu.sv_tc_off = false; st->cu.sv_tc_all = false;"
+      "  if (!rt_sv_w4_use_tc(st, 256u, 4096u, 4u) || rt_sv_w4_use_tc(st, 255u, 4096u, 4u)) { free(st); return 7; }"
+      "  st->cu.q3_wide_ok = true; st->cu.q3_wide_mode = 0;"
+      "  if (rt_q3_use_wide(st, 32u, 8u, 8u) || !rt_q3_use_wide(st, 64u, 4u, 8u)) { free(st); return 8; }"
+      "  RtMigState *mg = rt_mig_state(st, true); if (!mg) { free(st); return 9; }"
+      "  mg->active_pages[0] = 7u; mg->active_pages[63] = 13u;"
+      "  if (rt_mig_active_pages_sum(st) != 20u) { rt_mig_cleanup(st); free(st); return 10; }"
+      "  rt_mig_cleanup(st); free(st);"
+      "  return 0;"
+      "}"
+      "")
+    "\n"))
+
+;; Parses space-separated nm output lines into a list of symbol names (column 2 when 3+ tokens).
+(def- nm-sym-names ((txt str) (lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ws (s/split-ws (car lines))))
+      (if (fx>= (length ws) 3)
+        (nm-sym-names txt (cdr lines) (cons (nth 2 ws) acc))
+        (nm-sym-names txt (cdr lines) acc)))))
+
+;; Collects all defined global symbols across the 4 W4C leaf .o files and verifies 0 UND + 0 leaks in libalien_ml_rt.{so,dylib}.
+(def- audit-symbols! ((objs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((uname (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+         (is-mac (equal uname "Darwin"))
+         (so (cond
+               ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+               ((and is-mac (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
+               (t "")))
+         (_ex (if (fx> (len so) 0) t (error "FAIL: required shared library missing: ext/ml/build/libalien_ml_rt.{so,dylib} (run make ml-runtime)")))
+         (dyn-cmd (if is-mac (list "nm" "-gU" so) (list "nm" "-D" "--defined-only" so)))
+         (dr (sh/exec-cmd dyn-cmd ""))
+         (_dc (if (fx= (at dr 0) 0) t (error (cat "FAIL: nm failed on " so ": " (at dr 2)))))
+         (dyn-map (syms->map (nm-sym-names "" (s/split-lines (at dr 1)) nil) (map))))
+    (audit-objs-loop objs dyn-map is-mac 0)))
+
+;; Checks each leaf .o has 0 undefined symbols and 0 defined globals leaked in dyn-map.
+(def- audit-objs-loop ((objs (list str)) (dyn-map (map str bool)) (is-mac bool) (total i64)) -> bool (!io !exec)
+  (if (null objs)
+    (progn (print (cat "[PASS] Symbol hygiene: 0 UND across 4 W4C leaf objects; 0/" (str total) " leaf globals leaked in libalien_ml_rt.so")) t)
+    (let* ((o (car objs))
+           (ru (sh/exec-cmd (list "nm" "-u" o) ""))
+           (_uc (if (and (fx= (at ru 0) 0) (fx= (len (s/trim (at ru 1))) 0)) t
+                  (error (cat "FAIL: undefined symbols in " o ":\n" (at ru 1)))))
+           (rg (sh/exec-cmd (if is-mac (list "nm" "-gU" o) (list "nm" "--defined-only" "-g" o)) ""))
+           (_gc (if (fx= (at rg 0) 0) t (error (cat "FAIL: nm -g failed on " o))))
+           (gs (nm-sym-names "" (s/split-lines (at rg 1)) nil))
+           (_lk (check-no-leaks! gs dyn-map is-mac o)))
+      (audit-objs-loop (cdr objs) dyn-map is-mac (fx+ total (length gs))))))
+
+;; Verifies none of leaf-syms appear in dyn-map in O(S + D) total time (handling Darwin leading underscore).
+(def- check-no-leaks! ((leaf-syms (list str)) (dyn-map (map str bool)) (is-mac bool) (o str)) -> bool
+  (if (null leaf-syms)
+    t
+    (let* ((nm (car leaf-syms))
+           (chk-nm (if (and is-mac (not (s/starts-with nm "_"))) (cat "_" nm) nm)))
+      (if (or (has dyn-map nm) (has dyn-map chk-nm))
+        (error (cat "FAIL: leaked leaf symbol " chk-nm " from " o " in libalien_ml_rt.so"))
+        (check-no-leaks! (cdr leaf-syms) dyn-map is-mac o)))))
+
+;; Verifies lib/ml/runtime_build.aln emit-ptx-overlays-into emits -DALIEN_ML_HAVE_W4C_LEAVES + all 4 .o objects,
+;; and that compiling alien_ml_rt.c with -DALIEN_ML_HAVE_GENERATED_PTX WITHOUT -DALIEN_ML_HAVE_W4C_LEAVES
+;; fails closed at compile time with #error across all 8 Wave 4C headers.
+(def- check-all-8-errors! ((hdrs (list str)) (diag str)) -> bool
+  (if (null hdrs)
+    t
+    (let ((needle (cat (car hdrs) " requires -DALIEN_ML_HAVE_W4C_LEAVES")))
+      (if (s/contains diag needle)
+        (check-all-8-errors! (cdr hdrs) diag)
+        (error (cat "FAIL: missing #error diagnostic: " needle "\nGot:\n" diag))))))
+
+;; Verifies runtime_build w4c emission and fail-closed #error without -DALIEN_ML_HAVE_W4C_LEAVES.
+(def- check-runtime-build! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((raw-od (sh/path-join tmp "rb_ov"))
+         (_m (sh/mkdir-p raw-od))
+         (odr (fs-safe/realpath-m raw-od))
+         (od (if (car odr) (cdr odr) raw-od))
+         (ov (rb/emit-ptx-overlays-into "." od "ptx")))
+    (if (not (eq (car ov) 'ok))
+      (error (cat "FAIL: runtime_build emit-ptx-overlays-into ptx failed: " (str (cdr ov))))
+      (let* ((flags (cdr ov))
+             (_ok (if (and (not (null (member "-DALIEN_ML_HAVE_W4C_LEAVES" flags)))
+                           (sh/file-p (sh/path-join od "rt_w4c_mla_serve_leaves.o"))
+                           (sh/file-p (sh/path-join od "rt_w4c_omni_mamba2_leaves.o"))
+                           (sh/file-p (sh/path-join od "rt_w4c_mig_recsysv2_leaves.o"))
+                           (sh/file-p (sh/path-join od "rt_w4c_qwen3_dcn_leaves.o")))
+                    (progn (print "[PASS] runtime_build emit-ptx-overlays-into emits -DALIEN_ML_HAVE_W4C_LEAVES + all 4 W4C .o files") t)
+                    (error "FAIL: runtime_build missing W4C flag or leaf .o")))
+             (bad-o (sh/path-join tmp "neg_no_w4c.o"))
+             (nr (sh/exec-cmd (list cc "-std=c11" "-O0" "-DALIEN_ML_HAVE_GENERATED_PTX"
+                                    "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES"
+                                    "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
+                                    "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES"
+                                    "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W4B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W4D_LEAVES" "-DALIEN_ML_HAVE_W4E_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                                    "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                                    "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
+                                    "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
+                                    (cat "-I" od) "-Iext/ml"
+                                    "-c" "ext/ml/alien_ml_rt.c" "-o" bad-o) ""))
+             (_nz (if (not (fx= (at nr 0) 0)) t (error "FAIL: expected compile-fail #error without -DALIEN_ML_HAVE_W4C_LEAVES")))
+             (_e8 (check-all-8-errors!
+                    (list "rt_cuda_deepseek_mla.h" "rt_cuda_serve_ext.h" "rt_cuda_omni.h" "rt_cuda_mamba2.h"
+                          "rt_cuda_cluster_migrate.h" "rt_cuda_recsys_v2.h" "rt_cuda_qwen3_moe.h" "rt_cuda_dcn_prod.h")
+                    (cat (at nr 1) (at nr 2)))))
+        (print "[PASS] Negative compile-fail #error check: PTX build without -DALIEN_ML_HAVE_W4C_LEAVES rejected on all 8 headers")
+        t))))
+
+;; Compiles and runs the Clang trapping UBSan host-parity probe against real headers + all 4 W4C leaf .o files.
+(def- run-clang-ubsan-probe! ((tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((cl (sh/which "clang")))
+    (if (null cl)
+      (progn (print "[SKIP] Clang trapping UBSan host probe: clang not found") t)
+      (let* ((w2f (rb/w2-leaf-flags "." tmp))
+             (src (sh/path-join tmp "w4c_ubsan_probe.c"))
+             (exe (sh/path-join tmp "w4c_ubsan_probe"))
+             (_w (write-file src (ubsan-host-probe-src)))
+             (cmd (append (list (str cl) "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                "-Wall" "-Wextra" "-Werror" "-DALIEN_ML_HAVE_W4C_LEAVES"
+                                "-fsanitize=undefined" "-fsanitize-trap=undefined" "-I." "-Iext/ml" src)
+                          w2f objs (list "-o" exe "-pthread" "-ldl" "-lm")))
+             (rc (sh/exec-cmd cmd "")))
+        (if (not (fx= (at rc 0) 0))
+          (error (cat "FAIL: Clang trapping UBSan build failed:\n" (at rc 2)))
+          (let ((rr (sh/exec-cmd (list exe) "")))
+            (if (fx= (at rr 0) 0)
+              (progn (print "[PASS] Clang trapping UBSan (-fsanitize=undefined -fsanitize-trap=undefined -Werror) + _Static_assert + host parity probe") t)
+              (error (cat "FAIL: Clang trapping UBSan probe exited " (str (at rr 0)) ": " (at rr 2))))))))))
+
+;; Builds one W4C leaf .o object via build_fs_leaf_obj.aln --visibility hidden.
+(def- build-leaf! ((ar str) (al str) (vf str) (src str) (qdef str) (out-o str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                              "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                              "--out" out-o "--alien" al "--verifier" vf) "")))
+    (if (fx= (at r 0) 0)
+      out-o
+      (error (cat "FAIL: build_fs_leaf_obj failed for " src ": " (at r 2))))))
+
+;; Entrypoint: builds all 4 leaf objects, audits symbols, runs Pure-Alien C-ABI suite, runtime_build & Clang UBSan.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((al (find-tool "alien"))
+        (ar (find-tool "alien-run"))
+        (vf (find-tool "alien-ir-verify"))
+        (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (if (null cc)
+      (progn (print "[SKIP] m18_w4c_mla_omni_mamba2_fs_test: no C compiler found") 0)
+      (sh/with-temp-dir
+        "m18_w4c_fs"
+        (lambda (raw-tmp)
+          (let* ((cr (fs-safe/realpath-m raw-tmp))
+                 (tmp (if (car cr) (cdr cr) raw-tmp))
+                 (o1 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_mla_serve_leaves.aln" "xa-w4c-mla-serve-leaves-src" (sh/path-join tmp "w4c_ms.o")))
+                 (o2 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_omni_mamba2_leaves.aln" "xa-w4c-omni-mamba2-leaves-src" (sh/path-join tmp "w4c_om.o")))
+                 (o3 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_mig_recsysv2_leaves.aln" "xa-w4c-mig-recsysv2-leaves-src" (sh/path-join tmp "w4c_mr.o")))
+                 (o4 (build-leaf! ar al vf "ext/ml/kernels/rt_w4c_qwen3_dcn_leaves.aln" "xa-w4c-qwen3-dcn-leaves-src" (sh/path-join tmp "w4c_qd.o")))
+                 (objs (list o1 o2 o3 o4))
+                 (_a (audit-symbols! objs))
+                 (drv-aln (sh/path-join tmp "drv.aln"))
+                 (drv-o (sh/path-join tmp "drv.o"))
+                 (drv-exe (sh/path-join tmp "drv"))
+                 (_w (write-file drv-aln (cat (drv-preamble) "\n" (drv-mla-serve) "\n" (drv-omni-mamba2) "\n" (drv-mig-rv2-q3-dcn) "\n")))
+                 (rc (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+                 (_rc (if (fx= (at rc 0) 0) t (error (cat "FAIL: driver compile failed: " (at rc 2)))))
+                 (rl (sh/exec-cmd (append (list (str cc) drv-o) objs (list "-o" drv-exe "-lm" "-lpthread")) ""))
+                 (_rl (if (fx= (at rl 0) 0) t (error (cat "FAIL: driver link failed: " (at rl 2)))))
+                 (rr (sh/exec-cmd (list drv-exe) ""))
+                 (_p (if (fx> (len (at rr 1)) 0) (print (s/trim-right (at rr 1))) nil))
+                 (_rr (if (fx= (at rr 0) 0) t (error (cat "FAIL: direct C-ABI driver failed: " (at rr 2)))))
+                 (_rb (check-runtime-build! tmp (str cc)))
+                 (_ub (run-clang-ubsan-probe! tmp objs)))
+            (print "M18_W4C_MLA_OMNI_MAMBA2_FS_PASSED")
+            0))))))

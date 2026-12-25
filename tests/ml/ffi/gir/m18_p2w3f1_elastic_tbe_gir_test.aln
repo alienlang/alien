@@ -1,0 +1,986 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_p2w3f1_elastic_tbe_gir_test.aln -- Wave P2-W3F-1 Pure-Alien Structured GIR
+;;; verification suite for ext/ml/kernels/emit_elastic_tbe.aln & ext/ml/rt_cuda_elastic_tbe.h (25 kernels).
+;;;
+;;; Verifies:
+;;;   1. Pure --caps none compilation, <= 1500 LOC, max fn <= 150 LOC, 0 B raw PTX in emit_elastic_tbe.aln,
+;;;      and complete retirement of checked-in RT_ETBE_PTX[] from ext/ml/rt_cuda_elastic_tbe.h.
+;;;   2. Deterministic 0-byte diff emission of rt_cuda_elastic_tbe_ptx.h via emit_ml_ptx.aln --only elastic-tbe.
+;;;   3. Full module and per-entry Oracle 2 verification (ptx_emit_cabi_verify, ml.ptx_verify_isa, ml.ptx_verify_o2).
+;;;   4. Exact 1:1 C-ABI parity for all 25 kernels (ordered names, positional .param types/alignments
+;;;      including by-value EtbeVarMap[256], .maxntid, .minnctapersm 4, .shared byte sizes, and 0 .local).
+;;;   5. Critical numerical and safety invariants (exact hash constants, NaN-safe neu/lt predicates,
+;;;      9-ballot zero-atomic stable radix scatter, warp shuffles, barriers, atomics, BF16 conversions).
+;;;   6. Fail-closed per-entry bound O(N) HAMT ptxas -v -O3 check (<prog> info : prefix, POSIX signal crash
+;;;      detection, positive/negative self-tests) verifying 25/25 entries, 0 errors, 0 warnings, 0 B stack,
+;;;      0 B spill across sm_80/sm_89/sm_90 (plus probed optional newer arches).
+
+(import ptx_emit_cabi_verify :as cv)
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import ml.ptx_interp :as pi)
+(import ml.ptx_verify_isa :as isa)
+(import ml.ptx_verify_o2 :as o2)
+(import ml.simt_sim :as sim)
+(import fs_safe :as fs-safe)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (check! entry-from-map extract-c-ptx find-alien-run ptxas-info-body))
+(import ml_ffi_effect_helpers :only (find-alien))
+(import ml_ffi_pure_helpers :only (count-substr posix-signal-crash?))
+(import ml_ffi_str_pure_helpers :only (rewrite-interp-body trim-list))
+
+;; True iff hay contains needle.
+(def- has? ((hay str) (needle str)) -> bool
+  (s/contains hay needle))
+
+;; Validates an explicit ptxas override env var, failing closed when non-empty and not executable.
+(def- check-explicit-ptxas ((var-name str) (val str)) -> (? str) (!io !fs-ro !exec)
+  (cond
+    ((fx= (len val) 0) nil)
+    ((and (sh/file-p val) (sh/exec-p val)) val)
+    (t
+     (error (cat "FAIL: explicit " var-name " is not an executable file: " val)))))
+
+;; Locates ptxas via ALIEN_ML_PTXAS, PTXAS_BIN (fail-closed if set), PATH, or /usr/local/cuda/bin/ptxas.
+(def- find-ptxas () -> (? str) (!io !fs-ro !exec)
+  (let* ((e1 (check-explicit-ptxas "ALIEN_ML_PTXAS" (sh/getenv-or "ALIEN_ML_PTXAS" "")))
+         (e2 (if (stringp e1) e1 (check-explicit-ptxas "PTXAS_BIN" (sh/getenv-or "PTXAS_BIN" ""))))
+         (wp (sh/which "ptxas")))
+    (cond
+      ((stringp e2) e2)
+      ((and (stringp wp) (sh/file-p wp) (sh/exec-p wp)) wp)
+      ((and (sh/file-p "/usr/local/cuda/bin/ptxas") (sh/exec-p "/usr/local/cuda/bin/ptxas"))
+       "/usr/local/cuda/bin/ptxas")
+      (t nil))))
+
+;; Strips ';' line comments from Alien source text in O(N) while preserving string literals.
+(def- strip-aln-comments ((src str) (i i64) (n i64) (in-str bool) (in-cmt bool) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let ((b (byte src i)))
+      (cond
+        (in-cmt
+         (if (fx= b 10)
+           (strip-aln-comments src (fx+ i 1) n nil nil (strbuf-push-byte! sb 10))
+           (strip-aln-comments src (fx+ i 1) n nil t sb)))
+        (in-str
+         (cond
+           ((and (fx= b 92) (fx< (fx+ i 1) n))
+            (strip-aln-comments src (fx+ i 2) n t nil
+                                (strbuf-push-byte! (strbuf-push-byte! sb b) (byte src (fx+ i 1)))))
+           ((fx= b 34) (strip-aln-comments src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))
+           (t (strip-aln-comments src (fx+ i 1) n t nil (strbuf-push-byte! sb b)))))
+        ((fx= b 59) (strip-aln-comments src (fx+ i 1) n nil t sb))
+        ((fx= b 34) (strip-aln-comments src (fx+ i 1) n t nil (strbuf-push-byte! sb b)))
+        (t (strip-aln-comments src (fx+ i 1) n nil nil (strbuf-push-byte! sb b)))))))
+
+;; Computes maximum top-level (def / (def- function span in lines over lines list in O(N).
+(def- max-fn-loc-loop ((ls (list str)) (idx i64) (cur-start i64) (best i64)) -> i64
+  (if (null ls)
+    (if (fx> cur-start 0)
+      (let ((span (fx- idx cur-start))) (if (fx> span best) span best))
+      best)
+    (let ((tl (s/trim (car ls))))
+      (if (or (s/starts-with tl "(def ") (s/starts-with tl "(def- "))
+        (let* ((span (if (fx> cur-start 0) (fx- idx cur-start) 0))
+               (nb (if (fx> span best) span best)))
+          (max-fn-loc-loop (cdr ls) (fx+ idx 1) idx nb))
+        (max-fn-loc-loop (cdr ls) (fx+ idx 1) cur-start best)))))
+
+;; Indexes all .visible .entry blocks in one linear O(N) pass, returning (ordered-names . entry-map).
+(def- index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any) !io
+  (let ((st (string-find ptx ".visible .entry " pos)))
+    (if (fx< st 0)
+      (cons (reverse names) emap)
+      (let* ((ns (fx+ st 16))
+             (lp (string-find ptx "(" ns))
+             (_lp (check! "entry '(' present" (fx> lp ns)))
+             (kn (s/trim (sub ptx ns lp)))
+             (nx (string-find ptx ".visible .entry " lp))
+             (end (if (fx< nx 0) n nx)))
+        (index-entries-go ptx end n (cons kn names) (put emap kn (sub ptx st end)))))))
+
+;; Parses trimmed parameter declarations from the signature of entry block blk.
+(def- parse-entry-params ((blk str)) -> (list str) !io
+  (let* ((lp (string-find blk "(" 0))
+         (rp (string-find blk ")" (if (fx>= lp 0) lp 0))))
+    (check! "entry parameter parens present" (and (fx>= lp 0) (fx> rp lp)))
+    (let ((raw (s/trim (sub blk (fx+ lp 1) rp))))
+      (if (fx= (len raw) 0)
+        nil
+        (trim-list (isa/split-ops-csv raw 0 (len raw) nil) nil)))))
+
+;; Extracts entry names from a list of 4-element spec vectors #(name params dirs smem-subs).
+(def- spec-names ((specs (list (vec any))) (acc (list str))) -> (list str)
+  (if (null specs) (reverse acc) (spec-names (cdr specs) (cons (str (at (car specs) 0)) acc))))
+
+;; Expected C-ABI specification for all 25 RT_ETBE_PTX kernels: #(name params directives smem-decls).
+(def- expected-etbe-specs () -> (list (vec any))
+  (let ((p-init '(".param .u64 p_tables" ".param .u64 p_global_row_off" ".param .u64 p_n_rows"
+                  ".param .u32 p_D" ".param .u64 p_seed" ".param .f32 p_scale"))
+        (p-fwd '(".param .u64 p_tables" ".param .u64 p_row_offs" ".param .u64 p_indices"
+                 ".param .u64 p_offsets" ".param .u64 p_psw" ".param .u64 p_out"
+                 ".param .u32 p_B" ".param .u32 p_T" ".param .u32 p_D"
+                 ".param .u32 p_out_F" ".param .u32 p_out_f_off" ".param .u32 p_mode_mean"
+                 ".param .u64 p_total_rows" ".param .u32 p_nnz_cap" ".param .u32 p_lg"))
+        (p-upd '(".param .u64 p_tables" ".param .u64 p_row_acc" ".param .u64 p_keys"
+                 ".param .u64 p_vals" ".param .u64 p_run_starts" ".param .u64 p_n_runs_ptr"
+                 ".param .u64 p_dout" ".param .u32 p_nnz" ".param .u32 p_D"
+                 ".param .u32 p_opt_mode" ".param .f32 p_lr" ".param .f32 p_eps"
+                 ".param .f32 p_wd" ".param .u32 p_lg"))
+        (p-unp '(".param .u64 p_src" ".param .u64 p_dst" ".param .align 8 .b8 p_vm[256]"
+                 ".param .u32 p_B_loc" ".param .u32 p_D" ".param .u32 p_F_tot" ".param .u32 p_f_off"))
+        (p-pck '(".param .u64 p_src" ".param .u64 p_dst" ".param .align 8 .b8 p_vm[256]"
+                 ".param .u32 p_B_loc" ".param .u32 p_D" ".param .u32 p_F_tot" ".param .u32 p_f_off"
+                 ".param .f32 p_scale"))
+        (p-scl '(".param .u64 p_buf" ".param .u64 p_n" ".param .f32 p_scale"))
+        (p-lnf '(".param .u64 p_x" ".param .u64 p_res" ".param .u64 p_gamma" ".param .u64 p_beta"
+                 ".param .u64 p_x_sum_out" ".param .u64 p_y_out" ".param .u64 p_mean_out"
+                 ".param .u64 p_rstd_out" ".param .u32 p_rows" ".param .u32 p_D" ".param .f32 p_eps"))
+        (p-lnb '(".param .u64 p_dy" ".param .u64 p_x_sum" ".param .u64 p_gamma"
+                 ".param .u64 p_mean" ".param .u64 p_rstd" ".param .u64 p_dx_out"
+                 ".param .u64 p_dgamma" ".param .u64 p_dbeta" ".param .u32 p_rows" ".param .u32 p_D"))
+        (p-gth '(".param .u64 p_tables" ".param .u64 p_row_acc" ".param .u64 p_dirty_rows"
+                 ".param .u64 p_n_dirty_ptr" ".param .u64 p_pack_w" ".param .u64 p_pack_acc"
+                 ".param .u64 p_pack_rows" ".param .u32 p_max_dirty" ".param .u32 p_D"
+                 ".param .u64 p_rows_bound"))
+        (p-sct '(".param .u64 p_tables" ".param .u64 p_row_acc" ".param .u64 p_dirty_rows"
+                 ".param .u64 p_pack_w" ".param .u64 p_pack_acc" ".param .u32 p_n_dirty"
+                 ".param .u32 p_D" ".param .u64 p_src_global_base" ".param .u64 p_dst_global_base"
+                 ".param .u64 p_dst_row_cnt" ".param .u64 p_dst_local_off")))
+    (list
+      (vec "etbe_init_tables_bf16" p-init '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_init_tables_f32" p-init '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_fwd_bf16_warp" p-fwd '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_fwd_f32_warp" p-fwd '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_bwd_emit_pairs"
+           '(".param .u64 p_row_offs" ".param .u64 p_indices" ".param .u64 p_offsets"
+             ".param .u64 p_psw" ".param .u64 p_keys" ".param .u64 p_vals"
+             ".param .u32 p_B" ".param .u32 p_T" ".param .u32 p_out_F" ".param .u32 p_out_f_off"
+             ".param .u32 p_mode_mean" ".param .u64 p_total_rows" ".param .u32 p_nnz_cap")
+           '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_rs_hist"
+           '(".param .u64 p_keys" ".param .u64 p_hist" ".param .u32 p_nnz" ".param .u32 p_shift")
+           '(".maxntid 256, 1, 1") '(".shared .align 4 .b8 s_h[1024];"))
+      (vec "etbe_rs_scan"
+           '(".param .u64 p_hist" ".param .u32 p_ntiles")
+           '(".maxntid 256, 1, 1") '(".shared .align 4 .b8 s_tot[1024];"))
+      (vec "etbe_rs_scatter"
+           '(".param .u64 p_kin" ".param .u64 p_vin" ".param .u64 p_kout" ".param .u64 p_vout"
+             ".param .u64 p_hist" ".param .u32 p_nnz" ".param .u32 p_shift")
+           '(".maxntid 256, 1, 1") '(".shared .align 4 .b8 s_base[1024];" ".shared .align 4 .b8 s_wh[8192];"))
+      (vec "etbe_bwd_find_runs"
+           '(".param .u64 p_keys" ".param .u64 p_run_starts" ".param .u64 p_dirty_rows"
+             ".param .u64 p_n_runs_out" ".param .u32 p_nnz" ".param .u32 p_total_rows")
+           '(".maxntid 256, 1, 1") '(".shared .align 4 .b8 s_cnt[4];" ".shared .align 4 .b8 s_base[4];"))
+      (vec "etbe_bwd_update_bf16_warp" p-upd '(".maxntid 128, 1, 1" ".minnctapersm 4") nil)
+      (vec "etbe_bwd_update_f32_warp" p-upd '(".maxntid 128, 1, 1") nil)
+      (vec "etbe_unpack_var_bf16" p-unp '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_unpack_var_f32" p-unp '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_pack_var_bf16" p-pck '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_pack_var_f32" p-pck '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_scale_inplace_f32" p-scl '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_scale_inplace_bf16" p-scl '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_ln_res_fwd_bf16" p-lnf '(".maxntid 256, 1, 1")
+           '(".shared .align 4 .b8 s_sum[32];" ".shared .align 4 .b8 s_sq[32];"))
+      (vec "etbe_ln_res_fwd_f32" p-lnf '(".maxntid 256, 1, 1")
+           '(".shared .align 4 .b8 s_sum[32];" ".shared .align 4 .b8 s_sq[32];"))
+      (vec "etbe_ln_res_bwd_bf16" p-lnb '(".maxntid 256, 1, 1")
+           '(".shared .align 4 .b8 s1[32];" ".shared .align 4 .b8 s2[32];"))
+      (vec "etbe_ln_res_bwd_f32" p-lnb '(".maxntid 256, 1, 1")
+           '(".shared .align 4 .b8 s1[32];" ".shared .align 4 .b8 s2[32];"))
+      (vec "etbe_gather_dirty_bf16" p-gth '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_gather_dirty_f32" p-gth '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_scatter_dirty_bf16" p-sct '(".maxntid 256, 1, 1") nil)
+      (vec "etbe_scatter_dirty_f32" p-sct '(".maxntid 256, 1, 1") nil))))
+
+;; Checks that every string in needles appears in hay.
+(def- check-all-present! ((ctx str) (hay str) (needles (list str))) -> bool !io
+  (if (null needles)
+    t
+    (progn
+      (check! (cat ctx " contains " (car needles)) (has? hay (car needles)))
+      (check-all-present! ctx hay (cdr needles)))))
+
+;; Verifies every entry matches exact C-ABI params, directives, .shared decls, and standalone O2 checks.
+(def- verify-entries-loop ((emap any) (specs (list (vec any)))) -> bool !io
+  (if (null specs)
+    t
+    (let* ((sp (car specs))
+           (kn (str (at sp 0)))
+           (want-ps (at sp 1))
+           (want-dirs (at sp 2))
+           (want-smems (at sp 3))
+           (blk (entry-from-map emap kn))
+           (got-ps (parse-entry-params blk))
+           (single (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n" blk "\n"))
+           (sr (o2/verify-lowered-ptx-structure single))
+           (ir (o2/verify-lowered-ptx-isa single)))
+      (check! (cat kn " exact C-ABI params") (equal got-ps want-ps))
+      (check-all-present! kn blk want-dirs)
+      (check-all-present! kn blk want-smems)
+      (check! (cat kn " exact .shared count")
+              (fx= (count-substr blk ".shared " 0 0) (length want-smems)))
+      (check! (cat kn " zero .local") (not (has? blk ".local")))
+      (check! (cat kn " o2/verify-lowered-ptx-structure ok: " (str (cdr sr))) (eq (car sr) 'ok))
+      (check! (cat kn " o2/verify-lowered-ptx-isa ok: " (str (cdr ir))) (eq (car ir) 'ok))
+      (verify-entries-loop emap (cdr specs)))))
+
+;; Verifies critical numerical, predicate, atomic, barrier, and BF16 invariants across all 25 entries.
+(def- verify-etbe-semantics! ((emap any)) -> bool !io
+  (let ((k-init-bf (entry-from-map emap "etbe_init_tables_bf16"))
+        (k-init-f32 (entry-from-map emap "etbe_init_tables_f32"))
+        (k-fwd-bf (entry-from-map emap "etbe_fwd_bf16_warp"))
+        (k-fwd-f32 (entry-from-map emap "etbe_fwd_f32_warp"))
+        (k-hist (entry-from-map emap "etbe_rs_hist"))
+        (k-scan (entry-from-map emap "etbe_rs_scan"))
+        (k-scat (entry-from-map emap "etbe_rs_scatter"))
+        (k-runs (entry-from-map emap "etbe_bwd_find_runs"))
+        (k-upd-bf (entry-from-map emap "etbe_bwd_update_bf16_warp"))
+        (k-upd-f32 (entry-from-map emap "etbe_bwd_update_f32_warp"))
+        (k-unp-bf (entry-from-map emap "etbe_unpack_var_bf16"))
+        (k-pck-bf (entry-from-map emap "etbe_pack_var_bf16"))
+        (k-scl-bf (entry-from-map emap "etbe_scale_inplace_bf16"))
+        (k-lnf-bf (entry-from-map emap "etbe_ln_res_fwd_bf16"))
+        (k-lnb-bf (entry-from-map emap "etbe_ln_res_bwd_bf16"))
+        (k-gth-bf (entry-from-map emap "etbe_gather_dirty_bf16"))
+        (k-sct-bf (entry-from-map emap "etbe_scatter_dirty_bf16")))
+    (check-all-present! "init_tables_bf16" k-init-bf
+      '("2654435761" "2246822519" "3266489917" "73244475" "0f38000000" "0fBF800000"
+        "div.u64" "div.u32" "fma.rn.f32" "cvt.rn.bf16.f32"))
+    (check! "init_tables_f32 has no bf16 cvt" (not (has? k-init-f32 "cvt.rn.bf16")))
+    (check-all-present! "fwd_bf16_warp" k-fwd-bf
+      '("shfl.sync.idx.b32" "ld.global.nc.v4.u32" "st.global.v4.u32" "fma.rn.f32"
+        "div.rn.f32" "cvt.rn.bf16x2.f32" "4294967295"))
+    (check-all-present! "fwd_f32_warp" k-fwd-f32
+      '("shfl.sync.idx.b32" "ld.global.nc.v4.f32" "st.global.v4.f32" "fma.rn.f32" "div.rn.f32"))
+    (check-all-present! "rs_hist" k-hist '("atom.shared.add.u32" "bar.sync 0;"))
+    (check! "rs_scan has 17 Hillis-Steele bar.sync 0 barriers" (fx= (count-substr k-scan "bar.sync 0;" 0 0) 17))
+    (check! "rs_scatter uses 9-ballot warp match + popc"
+            (and (fx= (count-substr k-scat "vote.sync.ballot.b32" 0 0) 9)
+                 (fx>= (count-substr k-scat "popc.b32" 0 0) 2)
+                 (not (has? k-scat "atom."))))
+    (check-all-present! "bwd_find_runs" k-runs '("atom.shared.add.u32" "atom.global.add.u32" "bar.sync 0;"))
+    (check-all-present! "bwd_update_bf16_warp" k-upd-bf
+      '("setp.neu.f32" "shfl.sync.bfly.b32" "shfl.sync.idx.b32" "sqrt.rn.f32" "div.rn.f32"
+        "cvt.rn.bf16x2.f32" "ld.global.nc.v4.u32" "st.global.v4.u32"))
+    (check-all-present! "bwd_update_f32_warp" k-upd-f32
+      '("setp.neu.f32" "shfl.sync.bfly.b32" "sqrt.rn.f32" "div.rn.f32" "ld.global.nc.v4.f32" "st.global.v4.f32"))
+    (check-all-present! "unpack_var_bf16" k-unp-bf
+      '("ld.param.u32" "ld.param.u64" "ld.global.nc.v4.u32" "st.global.v4.u32" "st.global.u16"))
+    (check-all-present! "pack_var_bf16" k-pck-bf
+      '("ld.param.u32" "ld.param.u64" "cvt.rn.bf16x2.f32" "cvt.rn.bf16.f32"))
+    (check-all-present! "scale_inplace_bf16" k-scl-bf
+      '("ld.global.nc.v4.u32" "st.global.v4.u32" "cvt.rn.bf16x2.f32" "cvt.rn.bf16.f32" "ld.global.u16"))
+    (check! "scale_inplace_bf16 tail uses ld.global.u16, not ld.global.nc.u16"
+            (not (has? k-scl-bf "ld.global.nc.u16")))
+    (check-all-present! "ln_res_fwd_bf16" k-lnf-bf
+      '("shfl.sync.bfly.b32" "bar.sync 0;" "setp.lt.f32" "selp.f32" "sqrt.rn.f32" "div.rn.f32"))
+    (check-all-present! "ln_res_bwd_bf16" k-lnb-bf
+      '("shfl.sync.bfly.b32" "bar.sync 0;" "red.global.add.f32" "div.rn.f32"))
+    (check-all-present! "gather_dirty_bf16" k-gth-bf '("4294967295" "st.global.u16"))
+    (check-all-present! "scatter_dirty_bf16" k-sct-bf '("4294967295" "st.global.u16"))
+    t))
+
+;; Expands pointer parameters in ps to (_ptr, _len) pairs for ml.ptx_interp.
+(def- rewrite-ptr-params ((ps (list str)) (ptrs (list str)) (acc (list str))) -> (list str)
+  (if (null ps)
+    (reverse acc)
+    (let* ((decl (car ps))
+           (sp (string-find decl " p_" 0))
+           (nm (if (fx>= sp 0) (sub decl (fx+ sp 1) (len decl)) "")))
+      (if (and (fx> (len nm) 0) (not (null (member nm ptrs))))
+        (rewrite-ptr-params (cdr ps) ptrs
+          (cons (cat "  .param .u64 " nm "_len") (cons (cat "  .param .u64 " nm "_ptr") acc)))
+        (rewrite-ptr-params (cdr ps) ptrs (cons (cat "  " decl) acc))))))
+
+;; Splits a single line's predicate prefix ("@%p " or "@!%p ") from its opcode body, returning (pfx . body).
+(def- split-pred-pfx ((tl str)) -> (pair str str)
+  (if (and (fx> (len tl) 0) (fx= (byte tl 0) 64))
+    (let ((sp (string-find tl " " 0)))
+      (if (fx> sp 0) (cons (sub tl 0 (fx+ sp 1)) (s/trim (sub tl (fx+ sp 1) (len tl)))) (cons "" tl)))
+    (cons "" tl)))
+
+;; Splits comma-separated operands inside s (trimming trailing ';').
+(def- split-ptx-ops ((s str)) -> (list str)
+  (let* ((se (string-find s ";" 0))
+         (body (if (fx>= se 0) (sub s 0 se) s)))
+    (trim-list (isa/split-ops-csv body 0 (len body) nil) nil)))
+
+;; Lowers one PTX instruction line not natively handled by ml.ptx_interp into exact equivalent PTX lines.
+(def- lower-interp-one ((ln str)) -> str
+  (let* ((tl (s/trim ln))
+         (sp (split-pred-pfx tl))
+         (pf (car sp))
+         (bd (cdr sp)))
+    (cond
+      ((s/starts-with bd "mul.wide.u32 ")
+       (let* ((ops (split-ptx-ops (sub bd 13 (len bd))))
+              (d (nth 0 ops)) (a (nth 1 ops)) (b (nth 2 ops)))
+         (if (s/starts-with b "%")
+           (cat pf "cvt.u64.u32 %__mw0, " a ";\n" pf "cvt.u64.u32 %__mw1, " b ";\n"
+                pf "mul.lo.u64 " d ", %__mw0, %__mw1;")
+           (cat pf "cvt.u64.u32 %__mw0, " a ";\n" pf "mul.lo.u64 " d ", %__mw0, " b ";"))))
+      ((or (s/starts-with bd "ld.global.v4.u32 ") (s/starts-with bd "ld.global.v4.f32 "))
+       (let* ((ty (sub bd 13 16))
+              (lb (string-find bd "{" 0)) (rb (string-find bd "}" lb))
+              (sb (string-find bd "[" 0)) (eb (string-find bd "]" sb))
+              (inner (sub bd (fx+ lb 1) rb))
+              (rs (trim-list (isa/split-ops-csv inner 0 (len inner) nil) nil))
+              (ad (s/trim (sub bd (fx+ sb 1) eb))))
+         (cat "mov.u64 %__mw2, " ad ";\n"
+              pf "ld.global." ty " " (nth 0 rs) ", [%__mw2];\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "ld.global." ty " " (nth 1 rs) ", [%__mw2];\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "ld.global." ty " " (nth 2 rs) ", [%__mw2];\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "ld.global." ty " " (nth 3 rs) ", [%__mw2];")))
+      ((or (s/starts-with bd "st.global.v4.u32 ") (s/starts-with bd "st.global.v4.f32 "))
+       (let* ((ty (sub bd 13 16))
+              (sb (string-find bd "[" 0)) (eb (string-find bd "]" sb))
+              (lb (string-find bd "{" 0)) (rb (string-find bd "}" lb))
+              (ad (s/trim (sub bd (fx+ sb 1) eb)))
+              (inner (sub bd (fx+ lb 1) rb))
+              (rs (trim-list (isa/split-ops-csv inner 0 (len inner) nil) nil)))
+         (cat "mov.u64 %__mw2, " ad ";\n"
+              pf "st.global." ty " [%__mw2], " (nth 0 rs) ";\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "st.global." ty " [%__mw2], " (nth 1 rs) ";\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "st.global." ty " [%__mw2], " (nth 2 rs) ";\n"
+              "add.u64 %__mw2, %__mw2, 4;\n"
+              pf "st.global." ty " [%__mw2], " (nth 3 rs) ";")))
+      ((s/starts-with bd "cvt.rn.bf16x2.f32 ")
+       (let* ((ops (split-ptx-ops (sub bd 18 (len bd))))
+              (d (nth 0 ops)) (hi (nth 1 ops)) (lo (nth 2 ops)))
+         (cat pf "cvt.rn.bf16.f32 %__ihb0, " lo ";\n" pf "mov.b16 %__ih0, %__ihb0;\n"
+              pf "cvt.u32.u16 %__iu0, %__ih0;\n"
+              pf "cvt.rn.bf16.f32 %__ihb1, " hi ";\n" pf "mov.b16 %__ih1, %__ihb1;\n"
+              pf "cvt.u32.u16 %__iu1, %__ih1;\n"
+              pf "shl.b32 %__iu1, %__iu1, 16;\n" pf "or.b32 %__iu0, %__iu0, %__iu1;\n"
+              pf "mov.b32 " d ", %__iu0;")))
+      ((s/starts-with bd "shfl.sync.idx.b32 ")
+       (let* ((ops (split-ptx-ops (sub bd 18 (len bd))))
+              (d (nth 0 ops)) (src (nth 1 ops)) (la (nth 2 ops)) (shc (nth 3 ops)))
+         (cat "mov.u32 %__iu0, %tid.x;\nshl.b32 %__iu1, %__iu0, 2;\n"
+              "mov.u32 %__iu2, __interp_smem;\nadd.u32 %__iu3, %__iu2, %__iu1;\n"
+              "mov.b32 %__iu4, " src ";\nbar.sync 0;\nst.shared.u32 [%__iu3], %__iu4;\nbar.sync 0;\n"
+              "shr.u32 %__iu5, " shc ", 8;\nand.b32 %__iu5, %__iu5, 31;\n"
+              "sub.u32 %__iu6, 32, %__iu5;\nsub.u32 %__iu6, %__iu6, 1;\n"
+              "and.b32 %__iu7, " la ", %__iu6;\nnot.b32 %__iu8, %__iu6;\n"
+              "and.b32 %__iu9, %__iu0, %__iu8;\nadd.u32 %__iu7, %__iu9, %__iu7;\n"
+              "shl.b32 %__iu7, %__iu7, 2;\nadd.u32 %__iu7, %__iu2, %__iu7;\n"
+              "ld.shared.u32 %__iu4, [%__iu7];\nmov.b32 " d ", %__iu4;\nbar.sync 0;")))
+      ((s/starts-with bd "vote.sync.ballot.b32 ")
+       (let* ((ops (split-ptx-ops (sub bd 21 (len bd))))
+              (d (nth 0 ops)) (pr (nth 1 ops)))
+         (cat "mov.u32 %__iu0, %tid.x;\nand.b32 %__iu0, %__iu0, 31;\nshl.b32 %__iu1, 1, %__iu0;\n"
+              "selp.u32 %__iu2, %__iu1, 0, " pr ";\nmov.b32 %__ib0, %__iu2;\n"
+              "shfl.sync.bfly.b32 %__ib1, %__ib0, 16, 31, 4294967295;\nor.b32 %__ib0, %__ib0, %__ib1;\n"
+              "shfl.sync.bfly.b32 %__ib1, %__ib0, 8, 31, 4294967295;\nor.b32 %__ib0, %__ib0, %__ib1;\n"
+              "shfl.sync.bfly.b32 %__ib1, %__ib0, 4, 31, 4294967295;\nor.b32 %__ib0, %__ib0, %__ib1;\n"
+              "shfl.sync.bfly.b32 %__ib1, %__ib0, 2, 31, 4294967295;\nor.b32 %__ib0, %__ib0, %__ib1;\n"
+              "shfl.sync.bfly.b32 %__ib1, %__ib0, 1, 31, 4294967295;\nor.b32 %__ib0, %__ib0, %__ib1;\n"
+              "mov.b32 " d ", %__ib0;")))
+      ((s/starts-with bd "popc.b32 ")
+       (let* ((ops (split-ptx-ops (sub bd 9 (len bd))))
+              (d (nth 0 ops)) (src (nth 1 ops)))
+         (cat "mov.b32 %__iu0, " src ";\nshr.u32 %__iu1, %__iu0, 1;\n"
+              "and.b32 %__iu1, %__iu1, 1431655765;\nsub.u32 %__iu0, %__iu0, %__iu1;\n"
+              "shr.u32 %__iu1, %__iu0, 2;\nand.b32 %__iu0, %__iu0, 858993459;\n"
+              "and.b32 %__iu1, %__iu1, 858993459;\nadd.u32 %__iu0, %__iu0, %__iu1;\n"
+              "shr.u32 %__iu1, %__iu0, 4;\nadd.u32 %__iu0, %__iu0, %__iu1;\n"
+              "and.b32 %__iu0, %__iu0, 252645135;\nmul.lo.u32 %__iu0, %__iu0, 16843009;\n"
+              "shr.u32 " d ", %__iu0, 24;")))
+      (t ln))))
+
+;; Lowers all PTX lines in ls for ml.ptx_interp compatibility in O(N).
+(def- lower-interp-lines ((ls (list str)) (acc (list str))) -> (list str)
+  (if (null ls) (reverse acc) (lower-interp-lines (cdr ls) (cons (lower-interp-one (car ls)) acc))))
+
+;; Wraps one emitted entry block for standalone ml.ptx_interp execution.
+(def- wrap-for-interp ((blk str) (kname str) (ptrs (list str))) -> str !io
+  (let* ((ps (parse-entry-params blk))
+         (lb (string-find blk "{" 0))
+         (rb (string-find blk "\n}" lb))
+         (body0 (sub blk (fx+ lb 1) rb))
+         (body1 (s/replace-all
+                  (s/replace-all (s/replace-all body0 "shr.b32 " "shr.u32 ") "shr.b64 " "shr.u64 ")
+                  "ld.global.nc." "ld.global."))
+         (body2 (string-join (lower-interp-lines (s/split-lines (rewrite-interp-body body1 ptrs)) nil) "\n")))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n.visible .entry " kname "(\n"
+         (string-join (rewrite-ptr-params ps ptrs nil) ",\n")
+         "\n)\n.maxntid 256, 1, 1\n{\n.shared .align 4 .b8 __interp_smem[1024];\n"
+         ".reg .u64 %__mw<3>;\n.reg .u32 %__iu<10>;\n.reg .b32 %__ib<2>;\n"
+         ".reg .u16 %__ih<2>;\n.reg .b16 %__ihb<2>;" body2 "\n}\n")))
+
+;; Reference CPU implementation of et_hash_val(row, col, seed, scale) matching etbe_kernels.cu bit-for-bit.
+(def- ref-etbe-hash-bits ((row i64) (col i64) (seed i64) (scale f64)) -> i64
+  (let* ((m32 4294967295)
+         (k0 (fxand (fxxor (fxxor (fx* row 2654435761) (fx* col 2246822519)) (fx* seed 3266489917)) m32))
+         (k1 (fxand (fx* (fxxor k0 (fxshr k0 16)) 73244475) m32))
+         (k2 (fxand (fxxor k1 (fxshr k1 16)) 65535))
+         (f (num/f32-round (f64* (num/f32-round (f64- (f64* (f64 k2) 0.000030517578125) 1.0)) scale))))
+    (bc/f32-to-bits f)))
+
+;; Asserts all 16 elements of etbe_init_tables_f32 output match ref-etbe-hash-bits bit-for-bit.
+(def- check-init-hash-loop ((out (list f64)) (idx i64)) -> bool !io
+  (if (fx>= idx 16)
+    t
+    (let* ((r (fx/ idx 4))
+           (c (fxmod idx 4))
+           (want (ref-etbe-hash-bits (fx+ 100 r) c 42 0.25))
+           (got (bc/f32-to-bits (nth idx out))))
+      (check! (cat "etbe_init_tables_f32[" (str idx) "] bit-exact hash") (fx= got want))
+      (check-init-hash-loop out (fx+ idx 1)))))
+
+;; Builds a pvec from a list in O(N).
+(def- list-to-pvec ((xs (list any)) (pv any)) -> any
+  (if (null xs) pv (list-to-pvec (cdr xs) (pvec-push pv (car xs)))))
+
+;; Builds an i32 SimBuf from a list of integer values.
+(def- mk-i32-buf ((id i64) (xs (list i64))) -> any
+  (sim/make-simbuf id 'i32 (list-to-pvec xs (pvec-empty))))
+
+;; Builds an f32 SimBuf from a list of exact IEEE-754 u32 bit patterns.
+(def- mk-f32-bits-buf ((id i64) (bits (list i64)) (acc (list f64))) -> any
+  (if (null bits)
+    (sim/make-simbuf id 'f32 (list-to-pvec (reverse acc) (pvec-empty)))
+    (mk-f32-bits-buf id (cdr bits) (cons (bc/bits-to-f32 (car bits)) acc))))
+
+;; Repeats val n times into a list in O(N).
+(def- rep-list ((n i64) (val any) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (rep-list (fx- n 1) val (cons val acc))))
+
+;; Runs etbe_bwd_update_f32_warp on ml.ptx_interp with D=4, lg=0, returning (row_acc0_bits . tables_f32_list).
+(def- run-bwd-upd-f32-case ((ptx str) (g0-bits i64) (g1-bits i64) (opt-mode i64) (wd-bits i64)) -> (pair i64 (list f64)) !io
+  (let* ((r (pi/ptx-launch ptx '(1 1 1) '(1 1 1)
+              (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0)))
+                    (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 2 '(0)))
+                    ;; vals[0] = (1.0f_bits << 32) | 0 -> little-endian u32 pair (0, 0x3f800000).
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 3 '(0 1065353216)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 4 '(0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 5 '(1)))
+                    (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 6 (list g0-bits g1-bits 0 0) nil))
+                    (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 opt-mode)
+                    (sim/sim-arg-scalar 'f32 0.1) (sim/sim-arg-scalar 'f32 1.0)
+                    (sim/sim-arg-scalar 'f32 (bc/bits-to-f32 wd-bits)) (sim/sim-arg-scalar 'u32 0))
+              40000))
+         (_ok (check! (cat "interp etbe_bwd_update_f32_warp ok: " (format-sexp r)) (eq (car r) 'ok)))
+         (acc-l (sim/buf-f32-to-list (map-get (nth 1 (cdr r)) "row_acc")))
+         (tab-l (sim/buf-f32-to-list (map-get (nth 1 (cdr r)) "tables"))))
+    (cons (bc/f32-to-bits (nth 0 acc-l)) tab-l)))
+
+;; Runs etbe_bwd_update_bf16_warp on ml.ptx_interp with D=8, lg=0, exact f32 g0/g1 via 2 scaled BF16 bags.
+(def- run-bwd-upd-bf16-case ((ptx str) (g0-bits i64) (g1-bits i64) (opt-mode i64) (wd-bits i64)) -> (pair i64 (list i64)) !io
+  (let* (;; bag 0: dout[0] = 1.0bf16 (0x3f80), rest 0 -> word0 = 0x00003f80 = 16256.
+         ;; bag 1: dout[1] = 1.0bf16 (0x3f80), rest 0 -> word0 = 0x3f800000 = 1065353216.
+         (dout-ws '(16256 0 0 0 1065353216 0 0 0))
+         ;; tables: 8 x 1.0bf16 = 4 words of 0x3f803f80 (1065369472).
+         (tab-ws '(1065369472 1065369472 1065369472 1065369472))
+         (r (pi/ptx-launch ptx '(1 1 1) '(1 1 1)
+              (list (sim/sim-arg-slice 'i32 (mk-i32-buf 0 tab-ws))
+                    (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 2 '(0 0)))
+                    ;; vals[0] = (g0_bits << 32) | 0, vals[1] = (g1_bits << 32) | 1
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 3 (list 0 g0-bits 1 g1-bits)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 4 '(0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 5 '(1)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 6 dout-ws))
+                    (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u32 8) (sim/sim-arg-scalar 'u32 opt-mode)
+                    (sim/sim-arg-scalar 'f32 0.1) (sim/sim-arg-scalar 'f32 1.0)
+                    (sim/sim-arg-scalar 'f32 (bc/bits-to-f32 wd-bits)) (sim/sim-arg-scalar 'u32 0))
+              60000))
+         (_ok (check! (cat "interp etbe_bwd_update_bf16_warp ok: " (format-sexp r)) (eq (car r) 'ok)))
+         (acc-l (sim/buf-f32-to-list (map-get (nth 1 (cdr r)) "row_acc")))
+         (tab-l (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "tables"))))
+    (cons (bc/f32-to-bits (nth 0 acc-l)) tab-l)))
+
+;; True iff 16-bit BF16 pattern h encodes IEEE NaN (exponent 0xFF and non-zero mantissa).
+(def- bf16-nan-p ((h i64)) -> bool
+  (let ((u (fxand h 65535)))
+    (and (fx= (fxand u 32640) 32640) (not (fx= (fxand u 127) 0)))))
+
+;; Verifies AdaGrad FMA order (FLT_MAX overflow boundary & 1-ULP boundary) and NaN wd on both f32 and bf16 update kernels.
+(def- verify-bwd-update-simt! ((emap any)) -> bool !io
+  (let* ((ptrs '("p_tables" "p_row_acc" "p_keys" "p_vals" "p_run_starts" "p_n_runs_ptr" "p_dout"))
+         (f32-ptx (wrap-for-interp (entry-from-map emap "etbe_bwd_update_f32_warp") "etbe_bwd_update_f32_warp" ptrs))
+         (bf-ptx (wrap-for-interp (entry-from-map emap "etbe_bwd_update_bf16_warp") "etbe_bwd_update_bf16_warp" ptrs))
+         ;; 0x5f00133c = 1593840444, 0x5f5da8bb = 1599973563; baseline sq = FLT_MAX (0x7f7fffff), sq/4 = 0x7e7fffff, sq/8 = 0x7dffffff.
+         (f-ov (run-bwd-upd-f32-case f32-ptx 1593840444 1599973563 0 0))
+         (b-ov (run-bwd-upd-bf16-case bf-ptx 1593840444 1599973563 0 0))
+         ;; 0xbd7d62e9 = 3179111145, 0xbf01c135 = 3204563253; baseline sq = 0x3e857e2b, sq/4 = 0x3d857e2b, sq/8 = 0x3d057e2b.
+         (f-ulp (run-bwd-upd-f32-case f32-ptx 3179111145 3204563253 0 0))
+         (b-ulp (run-bwd-upd-bf16-case bf-ptx 3179111145 3204563253 0 0))
+         ;; NaN wd (0x7fc00000 = 2143289344) must enter wd != 0.0f branch via setp.neu.f32 and propagate NaN.
+         (f-nan (run-bwd-upd-f32-case f32-ptx 1056964608 1056964608 1 2143289344))
+         (b-nan (run-bwd-upd-bf16-case bf-ptx 1056964608 1056964608 1 2143289344)))
+    (check! "bwd_update_f32_warp AdaGrad FMA order gives FLT_MAX/4 (0x7e7fffff), not +Inf" (fx= (car f-ov) 2122317823))
+    (check! "bwd_update_bf16_warp AdaGrad FMA order gives FLT_MAX/8 (0x7dffffff), not +Inf" (fx= (car b-ov) 2113929215))
+    (check! "bwd_update_f32_warp AdaGrad 1-ULP boundary == 0x3d857e2b (sq == 0x3e857e2b)" (fx= (car f-ulp) 1032158763))
+    (check! "bwd_update_bf16_warp AdaGrad 1-ULP boundary == 0x3d057e2b (sq == 0x3e857e2b)" (fx= (car b-ulp) 1023770155))
+    (check! "bwd_update_f32_warp NaN wd propagates NaN into updated weights"
+            (and (not (f64= (nth 0 (cdr f-nan)) (nth 0 (cdr f-nan))))
+                 (not (f64= (nth 3 (cdr f-nan)) (nth 3 (cdr f-nan))))))
+    (check! "bwd_update_bf16_warp NaN wd propagates NaN into updated BF16 weights"
+            (and (bf16-nan-p (nth 0 (cdr b-nan))) (bf16-nan-p (fxshr (nth 0 (cdr b-nan)) 16))))
+    t))
+
+;; Verifies etbe_ln_res_fwd_{f32,bf16} res=NULL with -0.0f input & beta=-0.0f (F32 canonicalizes +0.0f; BF16 Pass 1 keeps 0x8000).
+(def- verify-ln-fwd-simt! ((emap any)) -> bool !io
+  (let* ((blk (entry-from-map emap "etbe_ln_res_fwd_f32"))
+         (neg0 2147483648)
+         ;; Packed 2x BF16 -0.0 = 0x80008000 = 2147516416.
+         (bf-neg0-pair 2147516416)
+         (ln-p1 (wrap-for-interp blk "etbe_ln_res_fwd_f32"
+                  '("p_x" "p_gamma" "p_beta" "p_x_sum_out" "p_y_out" "p_mean_out" "p_rstd_out")))
+         (r1 (pi/ptx-launch ln-p1 '(1 1 1) '(32 1 1)
+               (list (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 0 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 1.0 1.0 1.0)))
+                     (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 3 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 4 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 5 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'f32 1.0))
+               80000))
+         (_ok1 (check! (cat "interp etbe_ln_res_fwd_f32 (x_sum_out!=NULL) ok: " (format-sexp r1)) (eq (car r1) 'ok)))
+         (xs1 (sim/buf-f32-to-list (map-get (nth 1 (cdr r1)) "x_sum_out")))
+         (y1 (sim/buf-f32-to-list (map-get (nth 1 (cdr r1)) "y_out")))
+         (ln-p2 (wrap-for-interp blk "etbe_ln_res_fwd_f32"
+                  '("p_x" "p_gamma" "p_beta" "p_y_out" "p_mean_out" "p_rstd_out")))
+         ;; Pass beta=-0.0f so fma(v - m, rstd*gamma, beta) discriminates v=+0.0f (+0.0f) from v=-0.0f (-0.0f).
+         (r2 (pi/ptx-launch ln-p2 '(1 1 1) '(32 1 1)
+               (list (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 0 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 1.0 1.0 1.0)))
+                     (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 3 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-scalar 'u64 0)
+                     (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 5 (list neg0 neg0 neg0 neg0) nil))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                     (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                     (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'f32 1.0))
+               80000))
+         (_ok2 (check! (cat "interp etbe_ln_res_fwd_f32 (x_sum_out==NULL) ok: " (format-sexp r2)) (eq (car r2) 'ok)))
+         (y2 (sim/buf-f32-to-list (map-get (nth 1 (cdr r2)) "y_out")))
+         (bf-blk (entry-from-map emap "etbe_ln_res_fwd_bf16"))
+         (bf-p1 (wrap-for-interp bf-blk "etbe_ln_res_fwd_bf16"
+                  '("p_x" "p_gamma" "p_beta" "p_x_sum_out" "p_y_out" "p_mean_out" "p_rstd_out")))
+         (rb1 (pi/ptx-launch bf-p1 '(1 1 1) '(32 1 1)
+                (list (sim/sim-arg-slice 'i32 (mk-i32-buf 0 (list bf-neg0-pair bf-neg0-pair)))
+                      (sim/sim-arg-scalar 'u64 0)
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 1.0 1.0 1.0)))
+                      (sim/sim-arg-slice 'f32 (mk-f32-bits-buf 3 (list neg0 neg0 neg0 neg0) nil))
+                      (sim/sim-arg-slice 'i32 (mk-i32-buf 4 '(0 0)))
+                      (sim/sim-arg-slice 'i32 (mk-i32-buf 5 '(0 0)))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                      (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0)))
+                      (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'f32 1.0))
+                80000))
+         (_ok3 (check! (cat "interp etbe_ln_res_fwd_bf16 (x_sum_out!=NULL) ok: " (format-sexp rb1)) (eq (car rb1) 'ok)))
+         (bxs1 (sim/buf-i32-to-list (map-get (nth 1 (cdr rb1)) "x_sum_out")))
+         (by1 (sim/buf-i32-to-list (map-get (nth 1 (cdr rb1)) "y_out"))))
+    (check! "ln_res_fwd_f32 res=NULL canonicalizes -0.0f -> +0.0f in x_sum_out"
+            (and (fx= (bc/f32-to-bits (nth 0 xs1)) 0) (fx= (bc/f32-to-bits (nth 3 xs1)) 0)))
+    (check! "ln_res_fwd_f32 res=NULL with beta=-0.0f produces exact +0.0f y_out (Pass 1 & Pass 2)"
+            (and (fx= (bc/f32-to-bits (nth 0 y1)) 0) (fx= (bc/f32-to-bits (nth 0 y2)) 0)))
+    (check! "ln_res_fwd_bf16 res=NULL Pass 1 preserves -0.0 (0x8000) in x_sum_out & y_out with beta=-0.0f"
+            (and (fx= (fxand (nth 0 bxs1) 65535) 32768)
+                 (fx= (fxand (fxshr (nth 0 bxs1) 16) 65535) 32768)
+                 (fx= (fxand (nth 0 by1) 65535) 32768)))
+    t))
+
+;; Verifies etbe_fwd_bf16_warp golden bit-exact output (sub-warp shfl.idx, psw, OOB/neg skip, mode_mean=1).
+(def- verify-fwd-bf16-simt! ((emap any)) -> bool !io
+  (let* ((fwd-ptx (wrap-for-interp (entry-from-map emap "etbe_fwd_bf16_warp") "etbe_fwd_bf16_warp"
+                    '("p_tables" "p_row_offs" "p_indices" "p_offsets" "p_psw" "p_out")))
+         ;; 3 rows x D=32 BF16 (16 u32 words/row): row0=2.0(0x40004000), row1=4.0(0x40804080), row2=10.0(0x41204120).
+         (tabs (append (rep-list 16 1073758208 nil) (rep-list 16 1082146944 nil) (rep-list 16 1092632864 nil)))
+         ;; indices=[2, -1, 0, 99], psw=[0.5, 1.0, 3.0, 1.0], mode_mean=1 -> (0.5*10 + 3.0*2)/4 = 2.75 = 0x40304030.
+         (r (pi/ptx-launch fwd-ptx '(1 1 1) '(4 1 1)
+              (list (sim/sim-arg-slice 'i32 (mk-i32-buf 0 tabs))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 1 '(0 0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 2 '(2 -1 0 99)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 3 '(0 4)))
+                    (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(0.5 1.0 3.0 1.0)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 5 (rep-list 16 0 nil)))
+                    (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 32)
+                    (sim/sim-arg-scalar 'u32 1) (sim/sim-arg-scalar 'u32 0) (sim/sim-arg-scalar 'u32 1)
+                    (sim/sim-arg-scalar 'u64 3) (sim/sim-arg-scalar 'u32 4) (sim/sim-arg-scalar 'u32 2))
+              80000))
+         (_ok (check! (cat "interp etbe_fwd_bf16_warp ok: " (format-sexp r)) (eq (car r) 'ok)))
+         (out-ws (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "out")))
+         (want (rep-list 16 1076903984 nil)))
+    (check! "etbe_fwd_bf16_warp exact golden 16x 0x40304030 (2.75bf16)" (equal out-ws want))
+    t))
+
+;; Builds an exclusive prefix-sum histogram of 256 u32 entries for a list of 8-bit digits.
+(def- build-hist256-loop ((d i64) (cnts any) (acc-sum i64) (out (list i64))) -> (list i64)
+  (if (fx>= d 256)
+    (reverse out)
+    (let ((c (map-get-or cnts d 0)))
+      (build-hist256-loop (fx+ d 1) cnts (fx+ acc-sum c) (cons acc-sum out)))))
+
+;; Counts occurrences of each 8-bit digit in ks into a HAMT.
+(def- count-digs-loop ((ks (list i64)) (m any)) -> any
+  (if (null ks)
+    m
+    (let ((d (fxand (car ks) 255)))
+      (count-digs-loop (cdr ks) (put m d (fx+ (map-get-or m d 0) 1))))))
+
+;; Packs a list of i64 scalar vals into little-endian (lo, hi=0) u32 pairs for u64 SimBuf.
+(def- pack-u64-lo-list ((vs (list i64)) (acc (list i64))) -> (list i64)
+  (if (null vs) (reverse acc) (pack-u64-lo-list (cdr vs) (cons 0 (cons (car vs) acc)))))
+
+;; Verifies etbe_rs_scatter 9-ballot zero-atomic stable radix scatter across warps 0 and 1 (35 keys with ties).
+(def- verify-rs-scatter-simt! ((emap any)) -> bool !io
+  (let* ((sc-ptx (wrap-for-interp (entry-from-map emap "etbe_rs_scatter") "etbe_rs_scatter"
+                   '("p_kin" "p_vin" "p_kout" "p_vout" "p_hist")))
+         ;; 35 keys spanning warp 0 (0..31) and warp 1 (32..34) with ties across digits 0, 1, 2, 5, 255.
+         (kin '(5 2 5 0 2 5 255 0 2 255 1 5 2 0 1 2 5 255 0 1 2 5 0 1 2 5 255 0 1 2 5 0 2 5 0))
+         (vin '(100 101 102 103 104 105 106 107 108 109 110 111 112 113 114 115 116 117 118 119
+                120 121 122 123 124 125 126 127 128 129 130 131 132 133 134))
+         (hist (build-hist256-loop 0 (count-digs-loop kin (map)) 0 nil))
+         (r (pi/ptx-launch sc-ptx '(1 1 1) '(256 1 1)
+              (list (sim/sim-arg-slice 'i32 (mk-i32-buf 0 kin))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 1 (pack-u64-lo-list vin nil)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 2 (rep-list 35 0 nil)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 3 (rep-list 70 0 nil)))
+                    (sim/sim-arg-slice 'i32 (mk-i32-buf 4 hist))
+                    (sim/sim-arg-scalar 'u32 35) (sim/sim-arg-scalar 'u32 0))
+              800000))
+         (_ok (check! (cat "interp etbe_rs_scatter ok: " (format-sexp r)) (eq (car r) 'ok)))
+         (kout (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "kout")))
+         (vout (sim/buf-i32-to-list (map-get (nth 1 (cdr r)) "vout")))
+         (want-k '(0 0 0 0 0 0 0 0 1 1 1 1 1 2 2 2 2 2 2 2 2 2 5 5 5 5 5 5 5 5 5 255 255 255 255))
+         (want-v '(103 107 113 118 122 127 131 134 110 114 119 123 128
+                   101 104 108 112 115 120 124 129 132
+                   100 102 105 111 116 121 125 130 133 106 109 117 126)))
+    (check! "etbe_rs_scatter exact sorted keys across warp 0 & warp 1" (equal kout want-k))
+    (check! "etbe_rs_scatter exact STABLE value order across warp 0 & warp 1"
+            (equal vout (pack-u64-lo-list want-v nil)))
+    t))
+
+;; Gate 3: executes emitted GIR PTX kernels on ml.ptx_interp verifying bit-exact numerical & safety parity.
+(def- verify-simt-parity! ((emap any)) -> bool !io
+  (let* ((init-ptx (wrap-for-interp (entry-from-map emap "etbe_init_tables_f32") "etbe_init_tables_f32" '("p_tables")))
+         (r-init (pi/ptx-launch init-ptx '(1 1 1) '(8 1 1)
+                   (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 16 0.0))
+                         (sim/sim-arg-scalar 'u64 100) (sim/sim-arg-scalar 'u64 4) (sim/sim-arg-scalar 'u32 4)
+                         (sim/sim-arg-scalar 'u64 42) (sim/sim-arg-scalar 'f32 0.25))
+                   40000))
+         (_ok1 (check! (cat "interp etbe_init_tables_f32 ok: " (format-sexp r-init)) (eq (car r-init) 'ok)))
+         (init-out (sim/buf-f32-to-list (map-get (nth 1 (cdr r-init)) "tables")))
+         (_h1 (check-init-hash-loop init-out 0))
+         (scl-ptx (wrap-for-interp (entry-from-map emap "etbe_scale_inplace_f32") "etbe_scale_inplace_f32" '("p_buf")))
+         (r-scl (pi/ptx-launch scl-ptx '(1 1 1) '(6 1 1)
+                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(2.0 -4.0 6.0 8.0 10.0 -12.0)))
+                        (sim/sim-arg-scalar 'u64 6) (sim/sim-arg-scalar 'f32 0.5))
+                  20000))
+         (_ok2 (check! (cat "interp etbe_scale_inplace_f32 ok: " (format-sexp r-scl)) (eq (car r-scl) 'ok)))
+         (scl-out (sim/buf-f32-to-list (map-get (nth 1 (cdr r-scl)) "buf")))
+         (_s2 (check! "etbe_scale_inplace_f32 exact values" (equal scl-out '(1.0 -2.0 3.0 4.0 5.0 -6.0))))
+         (gth-ptx (wrap-for-interp (entry-from-map emap "etbe_gather_dirty_f32") "etbe_gather_dirty_f32"
+                    '("p_tables" "p_row_acc" "p_dirty_rows" "p_n_dirty_ptr" "p_pack_w" "p_pack_acc" "p_pack_rows")))
+         (r-gth (pi/ptx-launch gth-ptx '(3 1 1) '(4 1 1)
+                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(1.0 2.0 3.0 4.0 5.0 6.0)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(10.0 20.0 30.0)))
+                        (sim/sim-arg-slice 'i32 (mk-i32-buf 2 '(2 99 0)))
+                        (sim/sim-arg-slice 'i32 (mk-i32-buf 3 '(3)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0 9.0 9.0 9.0 9.0 9.0)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(9.0 9.0 9.0)))
+                        (sim/sim-arg-slice 'i32 (mk-i32-buf 6 '(0 0 0)))
+                        (sim/sim-arg-scalar 'u32 3) (sim/sim-arg-scalar 'u32 2) (sim/sim-arg-scalar 'u64 3))
+                  30000))
+         (_ok3 (check! (cat "interp etbe_gather_dirty_f32 ok: " (format-sexp r-gth)) (eq (car r-gth) 'ok)))
+         (gw (sim/buf-f32-to-list (map-get (nth 1 (cdr r-gth)) "pack_w")))
+         (ga (sim/buf-f32-to-list (map-get (nth 1 (cdr r-gth)) "pack_acc")))
+         (gr (sim/buf-i32-to-list (map-get (nth 1 (cdr r-gth)) "pack_rows")))
+         (_g3 (check! "etbe_gather_dirty_f32 gathers in-bounds & zeroes/sentinels OOB row 99"
+                      (and (equal gw '(5.0 6.0 0.0 0.0 1.0 2.0))
+                           (equal ga '(30.0 0.0 10.0))
+                           (equal gr '(2 -1 0)))))
+         (sct-ptx (wrap-for-interp (entry-from-map emap "etbe_scatter_dirty_f32") "etbe_scatter_dirty_f32"
+                    '("p_tables" "p_row_acc" "p_dirty_rows" "p_pack_w" "p_pack_acc")))
+         (r-sct (pi/ptx-launch sct-ptx '(3 1 1) '(4 1 1)
+                  (list (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 0.0))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-make 3 0.0))
+                        (sim/sim-arg-slice 'i32 (mk-i32-buf 2 '(1 -1 5)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(7.0 8.0 99.0 99.0 88.0 88.0)))
+                        (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list '(42.0 99.0 88.0)))
+                        (sim/sim-arg-scalar 'u32 3) (sim/sim-arg-scalar 'u32 2)
+                        (sim/sim-arg-scalar 'u64 10) (sim/sim-arg-scalar 'u64 11)
+                        (sim/sim-arg-scalar 'u64 2) (sim/sim-arg-scalar 'u64 1))
+                  30000))
+         (_ok4 (check! (cat "interp etbe_scatter_dirty_f32 ok: " (format-sexp r-sct)) (eq (car r-sct) 'ok)))
+         (sw (sim/buf-f32-to-list (map-get (nth 1 (cdr r-sct)) "tables")))
+         (sa (sim/buf-f32-to-list (map-get (nth 1 (cdr r-sct)) "row_acc"))))
+    (check! "etbe_scatter_dirty_f32 selectively applies in-range row & skips sentinel/out-of-range"
+            (and (equal sw '(0.0 0.0 7.0 8.0 0.0 0.0)) (equal sa '(0.0 42.0 0.0))))
+    (verify-bwd-update-simt! emap)
+    (verify-ln-fwd-simt! emap)
+    (verify-fwd-bf16-simt! emap)
+    (verify-rs-scatter-simt! emap)
+    (print "[PASS] m18_p2w3f1_elastic_tbe SIMT parity: init_tables, scale, gather/scatter, bwd_update FMA/NaN, ln_fwd -0.0f, fwd_bf16, rs_scatter")
+    t))
+
+;; Builds a HAMT set mapping every name in names to t in O(N).
+(def- names-to-set ((names (list str)) (m any)) -> any
+  (if (null names) m (names-to-set (cdr names) (put m (car names) t))))
+
+;; Single-pass O(N) HAMT per-entry ptxas -v scanner returning (distinct-entries clean-zero-entries bad warn err).
+;; Validates exact expected entry name set (want-set), exact target arch (want-arch), and zero warn/error/fatal lines.
+(def- scan-ptxas-log ((log str) (pos i64) (n i64) (cur str) (got-p bool) (got-z bool)
+                      (want-set any) (want-arch str) (seen any)
+                      (ne i64) (nz i64) (bad i64) (warn i64) (errc i64)) -> (list i64)
+  (if (fx>= pos n)
+    (list ne nz bad warn errc)
+    (let* ((nl (string-find log "\n" pos))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (tl (s/trim (sub log pos end)))
+           (dl (string-downcase tl))
+           (w1 (if (has? dl "warning") (fx+ warn 1) warn))
+           (e1 (if (or (has? dl "error") (has? dl "fatal")) (fx+ errc 1) errc))
+           (ib (ptxas-info-body tl)))
+      (cond
+        ((and (stringp ib) (s/starts-with ib "Compiling entry function '"))
+         (let* ((q2 (string-find ib "'" 26))
+                (enm (if (fx> q2 26) (sub ib 26 q2) ""))
+                (want-sfx (cat "' for '" want-arch "'"))
+                (sfx (if (and (fx> q2 26) (fx< q2 (len ib))) (sub ib q2 (len ib)) "")))
+           (if (or (fx= (len enm) 0)
+                   (not (equal sfx want-sfx))
+                   (not (eq (map-get want-set enm) t))
+                   (eq (map-get seen enm) t))
+             (scan-ptxas-log log nxt n "" nil nil want-set want-arch seen ne nz (fx+ bad 1) w1 e1)
+             (scan-ptxas-log log nxt n enm nil nil want-set want-arch (put seen enm t) (fx+ ne 1) nz bad w1 e1))))
+        ((and (stringp ib) (s/starts-with ib "Function properties for "))
+         (let ((pnm (s/trim (sub ib 24 (len ib)))))
+           (if (and (fx> (len cur) 0) (equal pnm cur) (not got-p))
+             (scan-ptxas-log log nxt n cur t got-z want-set want-arch seen ne nz bad w1 e1)
+             (scan-ptxas-log log nxt n cur got-p got-z want-set want-arch seen ne nz (fx+ bad 1) w1 e1))))
+        ((or (has? tl "bytes stack frame") (has? tl "bytes spill stores") (has? tl "bytes spill loads"))
+         (if (and (equal tl "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+                  (fx> (len cur) 0) got-p (not got-z))
+           (scan-ptxas-log log nxt n cur got-p t want-set want-arch seen ne (fx+ nz 1) bad w1 e1)
+           (scan-ptxas-log log nxt n cur got-p got-z want-set want-arch seen ne nz (fx+ bad 1) w1 e1)))
+        (t (scan-ptxas-log log nxt n cur got-p got-z want-set want-arch seen ne nz bad w1 e1))))))
+
+;; Returns t iff ptxas -v log matches exact want-names set on want-arch with 0-stack/0-spill, 0 bad, 0 warn, 0 err/fatal.
+(def- ptxas-log-clean? ((log str) (want-names (list str)) (want-arch str)) -> bool
+  (let* ((want-n (length want-names))
+         (st (scan-ptxas-log log 0 (len log) "" nil nil (names-to-set want-names (map)) want-arch (map) 0 0 0 0 0)))
+    (and (fx= (at st 0) want-n) (fx= (at st 1) want-n) (fx= (at st 2) 0) (fx= (at st 3) 0) (fx= (at st 4) 0))))
+
+;; Positive and negative self-tests for the fail-closed per-entry HAMT ptxas log parser, crash detector, & env guard.
+(def- self-test-ptxas-parser! () -> bool (!io !fs-ro !exec !try)
+  (let ((good (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                   "ptxas info    : Function properties for k0\n"
+                   "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (good-pfx (cat "ptxas128 info : 0 bytes gmem\n"
+                       "ptxas129 info    : Compiling entry function 'k0' for 'sm_90'\n"
+                       "ptxas129 info    : Function properties for k0\n"
+                       "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                       "ptxas135 info    : Compiling entry function 'k1' for 'sm_90'\n"
+                       "ptxas135 info    : Function properties for k1\n"
+                       "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (b80 (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                  "ptxas info    : Function properties for k0\n"
+                  "    80 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bneg (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                   "ptxas info    : Function properties for k0\n"
+                   "    -1 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bmis (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                   "ptxas info    : Function properties for k1\n"
+                   "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bdup-e (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                     "ptxas info    : Function properties for k0\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                     "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                     "ptxas info    : Function properties for k0\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bdup-z (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                     "ptxas info    : Function properties for k0\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                     "ptxas info    : Compiling entry function 'k1' for 'sm_80'\n"))
+        (bwarn (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                    "ptxas WARNING : suspicious construct\n"
+                    "ptxas info    : Function properties for k0\n"
+                    "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (berr (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                   "ptxas error   : unexpected directive\n"
+                   "ptxas info    : Function properties for k0\n"
+                   "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bfat (cat "ptxas info    : Compiling entry function 'k0' for 'sm_80'\n"
+                   "ptxas fatal   : Ptx assembly aborted due to errors\n"
+                   "ptxas info    : Function properties for k0\n"
+                   "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bunrel (cat "ptxas info    : Compiling entry function 'bogus_0' for 'sm_80'\n"
+                     "ptxas info    : Function properties for bogus_0\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"
+                     "ptxas info    : Compiling entry function 'bogus_1' for 'sm_80'\n"
+                     "ptxas info    : Function properties for bogus_1\n"
+                     "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n"))
+        (bad-env (xa-try (lambda () -> any (check-explicit-ptxas "PTXAS_BIN" "/nonexistent/alien_missing_ptxas")))))
+    (check! "ptxas parser accepts exact clean entry" (ptxas-log-clean? good '("k0") "sm_80"))
+    (check! "ptxas parser accepts <prog> info : prefix across ptxas128/129/135"
+            (ptxas-log-clean? good-pfx '("k0" "k1") "sm_90"))
+    (check! "ptxas parser rejects wrong entry count" (not (ptxas-log-clean? good '("k0" "k1") "sm_80")))
+    (check! "ptxas parser rejects unrelated entry names with matching count"
+            (not (ptxas-log-clean? bunrel '("k0" "k1") "sm_80")))
+    (check! "ptxas parser rejects wrong reported target arch" (not (ptxas-log-clean? good '("k0") "sm_89")))
+    (check! "ptxas parser rejects 80-byte stack frame" (not (ptxas-log-clean? b80 '("k0") "sm_80")))
+    (check! "ptxas parser rejects negative stack frame" (not (ptxas-log-clean? bneg '("k0") "sm_80")))
+    (check! "ptxas parser rejects mismatched Function properties name" (not (ptxas-log-clean? bmis '("k0") "sm_80")))
+    (check! "ptxas parser rejects duplicate entry name" (not (ptxas-log-clean? bdup-e '("k0" "k1") "sm_80")))
+    (check! "ptxas parser rejects duplicate zero-spill line" (not (ptxas-log-clean? bdup-z '("k0" "k1") "sm_80")))
+    (check! "ptxas parser rejects case-insensitive WARNING" (not (ptxas-log-clean? bwarn '("k0") "sm_80")))
+    (check! "ptxas parser rejects error diagnostic even with rc=0" (not (ptxas-log-clean? berr '("k0") "sm_80")))
+    (check! "ptxas parser rejects fatal diagnostic even with rc=0" (not (ptxas-log-clean? bfat '("k0") "sm_80")))
+    (check! "broken explicit PTXAS_BIN override fails closed"
+            (and (vecp bad-env) (eq (at bad-env 0) 'err)))
+    (check! "crash detector flags SIGSEGV (139) and negative rc, allows 0 and 1"
+            (and (posix-signal-crash? 139) (posix-signal-crash? -11)
+                 (not (posix-signal-crash? 0)) (not (posix-signal-crash? 1))))
+    t))
+
+;; Probes whether installed ptxas supports arch; fails loudly on POSIX signal crashes or unexpected errors.
+(def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!io !fs !exec !try)
+  (let* ((pp (sh/path-join td "probe_arch.ptx"))
+         (cp (sh/path-join td (cat "probe_" arch ".cubin")))
+         (_w (check! "write probe_arch.ptx" (sh/write-atomic pp ".version 7.0\n.target sm_80\n.address_size 64\n" 384)))
+         (r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) pp "-o" cp) ""))
+         (rc (at r 0))
+         (msg (cat (at r 1) "\n" (at r 2))))
+    (cond
+      ((fx= rc 0) t)
+      ((posix-signal-crash? rc)
+       (error (cat "ptxas probe crashed on " arch " (rc=" (str rc) "): " msg)))
+      ((or (has? msg "is not defined for option 'gpu-name'")
+           (has? msg "Unsupported .target")
+           (has? msg "not defined for option"))
+       nil)
+      (t (error (cat "ptxas probe failed unexpectedly on " arch " (rc=" (str rc) "): " msg))))))
+
+;; Audits one PTX file on arch via ptxas -O3 -v requiring exact expected entry set, exact arch, 0-stack/0-spill, 0 warn/err.
+(def- verify-ptxas-one! ((ptxas str) (td str) (ptx-p str) (arch str) (want-names (list str))) -> bool (!io !exec !try)
+  (let* ((want-n (length want-names))
+         (want-set (names-to-set want-names (map)))
+         (cp (sh/path-join td (cat "etbe_" arch ".cubin")))
+         (r (sh/exec-cmd (list ptxas "-O3" (cat "-arch=" arch) "-v" ptx-p "-o" cp) ""))
+         (rc (at r 0))
+         (log (cat (at r 1) "\n" (at r 2)))
+         (st (scan-ptxas-log log 0 (len log) "" nil nil want-set arch (map) 0 0 0 0 0)))
+    (check! (cat "ptxas crashed on " arch " (rc=" (str rc) "): " log) (not (posix-signal-crash? rc)))
+    (check! (cat "ptxas failed on " arch " (rc=" (str rc) "): " log) (fx= rc 0))
+    (check! (cat "ptxas " arch " exact expected entry count == " (str want-n) " (got " (str (at st 0)) ")")
+            (fx= (at st 0) want-n))
+    (check! (cat "ptxas " arch " bound 0-stack/0-spill == " (str want-n) " (got " (str (at st 1)) ")")
+            (fx= (at st 1) want-n))
+    (check! (cat "ptxas " arch " zero bad/unmatched/wrong-arch records (bad=" (str (at st 2)) ")") (fx= (at st 2) 0))
+    (check! (cat "ptxas " arch " zero warnings (warn=" (str (at st 3)) ")") (fx= (at st 3) 0))
+    (check! (cat "ptxas " arch " zero error/fatal lines (err=" (str (at st 4)) ")") (fx= (at st 4) 0))
+    t))
+
+;; Audits optional newer architectures cleanly with explicit [SKIP] when unsupported by installed toolkit.
+(def- verify-ptxas-opt-arches! ((ptxas str) (td str) (ptx-p str) (want-names (list str)) (arches (list str))
+                                (ran (list str))) -> (list str) (!io !fs !exec !try)
+  (if (null arches)
+    (reverse ran)
+    (let ((arch (car arches)))
+      (if (ptxas-has-arch? ptxas td arch)
+        (progn
+          (verify-ptxas-one! ptxas td ptx-p arch want-names)
+          (verify-ptxas-opt-arches! ptxas td ptx-p want-names (cdr arches) (cons arch ran)))
+        (progn
+          (print (cat "[SKIP] m18_p2w3f1_elastic_tbe ptxas arch " arch ": unsupported by installed toolkit"))
+          (verify-ptxas-opt-arches! ptxas td ptx-p want-names (cdr arches) ran))))))
+
+;; Verifies Gate 1: emitter purity, LOC caps, zero raw PTX strings, and retired header overlay wiring.
+(def- verify-source-and-header! ((alien str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((ef "ext/ml/kernels/emit_elastic_tbe.aln")
+         (hf "ext/ml/rt_cuda_elastic_tbe.h")
+         (cap-res (sh/exec-cmd (list alien "--caps" "none" "--lib-dir" "lib" "--file" ef "--check-only") ""))
+         (eraw (read-file ef))
+         (elines (s/split-lines eraw))
+         (ecode (strip-aln-comments eraw 0 (len eraw) nil nil (strbuf-new (len eraw))))
+         (hraw (read-file hf)))
+    (check! (cat "emit_elastic_tbe.aln --caps none check-only: " (at cap-res 2)) (fx= (at cap-res 0) 0))
+    (check! "emit_elastic_tbe.aln <= 1500 LOC" (fx<= (length elines) 1500))
+    (check! "emit_elastic_tbe.aln max fn <= 150 LOC" (fx<= (max-fn-loc-loop elines 1 0 0) 150))
+    (check! "emit_elastic_tbe.aln zero raw .visible .entry" (not (has? ecode ".visible .entry")))
+    (check! "emit_elastic_tbe.aln zero raw ld.global" (not (has? ecode "ld.global")))
+    (check! "emit_elastic_tbe.aln zero raw st.global" (not (has? ecode "st.global")))
+    (check! "emit_elastic_tbe.aln zero raw bra.uni" (not (has? ecode "bra.uni")))
+    (check! "rt_cuda_elastic_tbe.h includes generated overlay" (has? hraw "#include \"rt_cuda_elastic_tbe_ptx.h\""))
+    (check! "rt_cuda_elastic_tbe.h has zero checked-in RT_ETBE_PTX dump"
+            (and (not (has? hraw "static const char RT_ETBE_PTX[]"))
+                 (not (has? hraw ".visible .entry etbe_"))
+                 (not (has? hraw ".target sm_80"))))
+    t))
+
+;; CLI entrypoint running all Wave P2-W3F-1 Pure-Alien GIR verification gates for emit_elastic_tbe.aln.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((alien (find-alien))
+        (ar (find-alien-run)))
+    (verify-source-and-header! alien)
+    (self-test-ptxas-parser!)
+    (let* ((raw-td (sh/mktemp-dir "alien_m18_etbe_"))
+           (cr (if (stringp raw-td) (fs-safe/realpath-m raw-td) (cons nil "mktemp-dir failed")))
+           (td (if (car cr) (cdr cr) (error (cat "canonical temp dir failed: " (str (cdr cr))))))
+           (run (xa-try
+                  (lambda () -> bool
+                    (let* ((d1 (sh/path-join td "o1"))
+                           (d2 (sh/path-join td "o2"))
+                           (r1 (sh/exec-env (list (cons "TMPDIR" td))
+                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                                  "--out-dir" d1 "--only" "elastic-tbe") ""))
+                           (r2 (sh/exec-env (list (cons "TMPDIR" td))
+                                            (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                                  "--out-dir" d2 "--only" "elastic-tbe") "")))
+                      (check! (cat "emit elastic-tbe #1: " (at r1 2)) (fx= (at r1 0) 0))
+                      (check! (cat "emit elastic-tbe #2: " (at r2 2)) (fx= (at r2 0) 0))
+                      (let* ((h1 (read-file (sh/path-join d1 "rt_cuda_elastic_tbe_ptx.h")))
+                             (h2 (read-file (sh/path-join d2 "rt_cuda_elastic_tbe_ptx.h")))
+                             (_det (check! "deterministic 0-byte diff across fresh emissions" (equal h1 h2)))
+                             (ptx (extract-c-ptx h1 "RT_ETBE_PTX"))
+                             (specs (expected-etbe-specs))
+                             (idx (index-entries-go ptx 0 (len ptx) nil (map)))
+                             (got-names (car idx))
+                             (emap (cdr idx))
+                             (vr-cabi (cv/verify-cabi-ptx ptx))
+                             (vr-isa (o2/verify-lowered-ptx-isa ptx))
+                             (vr-o2 (o2/verify-lowered-ptx-cabi ptx))
+                             (ptxas (find-ptxas)))
+                        (check! "RT_ETBE_PTX header version/target" (and (has? ptx ".version 7.0") (has? ptx ".target sm_80")))
+                        (check! "RT_ETBE_PTX zero .local" (not (has? ptx ".local")))
+                        (check! "cv/verify-cabi-ptx == (ok . 25)" (equal vr-cabi '(ok . 25)))
+                        (check! (cat "o2/verify-lowered-ptx-isa ok: " (str (cdr vr-isa))) (eq (car vr-isa) 'ok))
+                        (check! (cat "o2/verify-lowered-ptx-cabi ok: " (str (cdr vr-o2))) (eq (car vr-o2) 'ok))
+                        (check! "exact ordered 25 entry names" (equal got-names (spec-names specs nil)))
+                        (verify-entries-loop emap specs)
+                        (verify-etbe-semantics! emap)
+                        (verify-simt-parity! emap)
+                        (if (null ptxas)
+                          (print "[SKIP] m18_p2w3f1_elastic_tbe ptxas: ptxas not found")
+                          (let ((pp (sh/path-join td "etbe_sm80.ptx"))
+                                (wnames (spec-names specs nil)))
+                            (check! "write etbe_sm80.ptx" (sh/write-atomic pp ptx 384))
+                            (verify-ptxas-one! ptxas td pp "sm_80" wnames)
+                            (verify-ptxas-one! ptxas td pp "sm_89" wnames)
+                            (verify-ptxas-one! ptxas td pp "sm_90" wnames)
+                            (let ((ran (verify-ptxas-opt-arches! ptxas td pp wnames '("sm_100" "sm_120")
+                                                                 '("sm_90" "sm_89" "sm_80"))))
+                              (print (cat "[PASS] m18_p2w3f1_elastic_tbe ptxas (" ptxas ") "
+                                          (string-join ran "/") " (25/25 entries, 0 stack, 0 spill)")))))
+                        t)))))
+           (_rm (sh/rm-rf td)))
+      (if (and (vecp run) (eq (at run 0) 'ok))
+        (progn (print "M18_P2W3F1_ELASTIC_TBE_GIR_OK") 0)
+        (error (str (at run 1)))))))

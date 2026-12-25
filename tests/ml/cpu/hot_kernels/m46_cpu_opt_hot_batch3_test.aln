@@ -1,0 +1,616 @@
+;;; tests/ml/cpu/hot_kernels/m46_cpu_opt_hot_batch3_test.aln -- Wave 9F Batch 3 @opt-hot gates & bit-exact parity.
+;;; Locks in exact active target-function sets and 0 target fallbacks across 38 ;; @opt-hot kernels in 10
+;;; pure-Alien lib/ml/ modules, plus adversarial parity checks across all optimized paths.
+;;;
+;;; Run:
+;;;   ./build/alien -O2 --lib-dir lib --file tests/ml/cpu/hot_kernels/m46_cpu_opt_hot_batch3_test.aln --run main
+
+(import sh :as sh)
+(import sjson :as j)
+(import internal_util :only (u64->fx))
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.gbdt :as gb)
+(import ml.dmp_shard :as dmp)
+(import ml.recsys_models :as rm)
+(import ml.recsys_http1_plain :as h1)
+(import ml.gpu_ir :as ir)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as ptx)
+(import ml.gpu_bank_check :as gbc)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
+
+;; Fails with a clear diagnostic when cond-val is false.
+(def- chk ((label str) (cond-val bool)) -> bool
+  (if cond-val t (error (cat "M46_BATCH3_FAIL: " label))))
+
+;; Absolute f64 difference.
+(def- abs-f64 ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; True when two f64 values have identical raw IEEE-754 bit patterns (distinguishes -0.0 and +0.0).
+(def- f64-bits-eq ((a f64) (b f64)) -> bool (u64= (f64->bits a) (f64->bits b)))
+
+;; True when xa-try result r is an error whose message contains needle.
+(def- try-err-p ((r any) (needle str)) -> bool
+  (and (vecp r) (eq (at r 0) 'err) (fx>= (string-find (str (at r 1)) needle 0) 0)))
+
+;; Expected (file expected-targets require-zero-total-bailouts) specs across all 10 Batch 3 modules (38 targets).
+(def- opt-hot-specs () -> (list any)
+  (list (vec "lib/ml/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
+        (vec "lib/ml/dmp_shard.aln"
+             (list "ml.dmp_shard/exact-scaled-ceil-res" "ml.dmp_shard/rank-heap-down" "ml.dmp_shard/verify-a2a-row")
+             t)
+        (vec "lib/ml/recsys_models.aln"
+             (list "ml.recsys_models/count-positives" "ml.recsys_models/ece-accum-loop"
+                   "ml.recsys_models/iota-i64-vec" "ml.recsys_models/metric-merge-run"
+                   "ml.recsys_models/pr-auc-loop" "ml.recsys_models/roc-rank-sum-loop"
+                   "ml.recsys_models/topk-extract-loop" "ml.recsys_models/topk-heapify-loop"
+                   "ml.recsys_models/topk-sift-down")
+             t)
+        (vec "lib/ml/recsys_serve_http.aln"
+             (list "ml.recsys_serve_http/any-ge-loop" "ml.recsys_serve_http/ct-xor-loop")
+             nil)
+        (vec "lib/ml/recsys_http1_plain.aln"
+             (list "ml.recsys_http1_plain/find-ascii-upper" "ml.recsys_http1_plain/find-strict-crlf"
+                   "ml.recsys_http1_plain/valid-hdr-val-p" "ml.recsys_http1_plain/valid-token-p")
+             t)
+        (vec "lib/ml/ptx_interp.aln"
+             (list "ml.ptx_interp/bytes-match-at" "ml.ptx_interp/parse-ty-suffix-at" "ml.ptx_interp/ptx-mma-dot16")
+             nil)
+        (vec "lib/ml/simt_sim.aln" (list "ml.simt_sim/mma-dot16") nil)
+        (vec "lib/ml/gpu_bank_check.aln"
+             (list "ml.gpu_bank_check/bump-bank-hist" "ml.gpu_bank_check/fill-bank-hists"
+                   "ml.gpu_bank_check/seen-word-p" "ml.gpu_bank_check/sync-map-if"
+                   "ml.gpu_bank_check/sync-map-loop" "ml.gpu_bank_check/sync-map-simple")
+             nil)
+        (vec "lib/ml/ckpt.aln"
+             (list "ml.ckpt/hash-f32-span" "ml.ckpt/hash-f64-span" "ml.ckpt/pack-f32-pvec"
+                   "ml.ckpt/pack-f64-pvec" "ml.ckpt/pack-i64-pvec"
+                   "ml.ckpt/unpack-f32-vals" "ml.ckpt/unpack-f64-vals")
+             t)
+        (vec "lib/ml/dist.aln" (list "ml.dist/dist-chunk-bounds" "ml.dist/scale-leaves-loop") nil)))
+
+;; Builds parallel sh/run-parallel jobs for --fail-on-opt-fallback --json checks.
+(def- make-opt-jobs ((specs (list any)) (acc (list any))) -> (list any)
+  (if (null specs) (reverse acc)
+    (let* ((m (at (car specs) 0))
+           (argv (list "./build/alien" "--lib-dir" "lib" "--file" m "-O2" "--check-only"
+                       "--fail-on-opt-fallback" "--json")))
+      (make-opt-jobs (cdr specs) (cons (vec m argv nil nil 120) acc)))))
+
+;; True when string s appears in JSON-decoded string vector v[i..n).
+(def- vec-has-str-p ((s str) (v any) (i i64) (n i64)) -> bool
+  (cond ((fx>= i n) nil) ((equal (at v i) s) t) (t (vec-has-str-p s v (fx+ i 1) n))))
+
+;; True when every expected name in exp appears in JSON-decoded vector tgts.
+(def- exp-in-vec-p ((exp (list str)) (tgts any) (n i64)) -> bool
+  (or (null exp) (and (vec-has-str-p (car exp) tgts 0 n) (exp-in-vec-p (cdr exp) tgts n))))
+
+;; True when every element of JSON-decoded vector tgts[i..n) appears in expected list exp.
+(def- vec-in-exp-p ((tgts any) (i i64) (n i64) (exp (list str))) -> bool
+  (or (fx>= i n) (and (member (at tgts i) exp) (vec-in-exp-p tgts (fx+ i 1) n exp))))
+
+;; True when every entry of JSON target_status[i..n) reports status == "active".
+(def- all-active-status-p ((ts any) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (equal (get (at ts i) "status") "active") (all-active-status-p ts (fx+ i 1) n))))
+
+;; Verifies subprocess rc==0, valid JSON, exact active target set & count, and target_bailout_count==0.
+(def- check-opt-results ((specs (list any)) (res (list any)) (tot i64)) -> i64 !io
+  (if (or (null specs) (null res)) tot
+    (let* ((sp (car specs)) (m (at sp 0)) (exp-t (at sp 1)) (zero-all (at sp 2))
+           (r (car res)) (rc (at r 1)) (out (at r 2)) (err (at r 3))
+           (dec (j/decode out)))
+      (chk (cat m " --fail-on-opt-fallback rc=" (str rc) " err=" err) (fx= rc 0))
+      (chk (cat m " valid json") (and (pairp dec) (eq (car dec) 'ok)))
+      (let* ((root (cdr dec)) (on (get root "opt_notes"))
+             (tb (get on "target_bailout_count")) (bcnt (get on "bailout_count"))
+             (tgts (get on "targets")) (nt (len tgts))
+             (ts (get on "target_status")) (nts (len ts)))
+        (chk (cat m " target_bailout_count=0") (fx= tb 0))
+        (chk (cat m " exact target count") (fx= nt (len exp-t)))
+        (chk (cat m " exact target_status count") (fx= nts nt))
+        (chk (cat m " all target_status active") (all-active-status-p ts 0 nts))
+        (chk (cat m " exact target names (exp<=got)") (exp-in-vec-p exp-t tgts nt))
+        (chk (cat m " exact target names (got<=exp)") (vec-in-exp-p tgts 0 nt exp-t))
+        (if zero-all (chk (cat m " standalone bailout_count=0") (fx= bcnt 0)) t)
+        (print (cat "  [PASS] @opt-hot gate: " m " -> " (str nt) " active targets, 0 fallbacks"))
+        (check-opt-results (cdr specs) (cdr res) (fx+ tot nt))))))
+
+;; Runs all 10 --fail-on-opt-fallback module gates in parallel.
+(def- test-opt-hot-gates! () -> bool (!io !fs !fs-ro !exec !actors !try)
+  (let* ((specs (opt-hot-specs))
+         (res (sh/run-parallel 4 (make-opt-jobs specs nil)))
+         (tot (check-opt-results specs res 0)))
+    (chk "total @opt-hot targets == 38" (fx= tot 38))
+    t))
+
+;; Deterministic synthetic tabular dataset generator for GBDT parity tests.
+(def- fill-gbdt-data ((x !f64-vec) (y !f64-vec) (w !f64-vec) (i i64) (n i64) (d i64) (seed i64)) -> vec
+  (if (fx>= i n) (vec x y w)
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (s3 (fxand (fx+ (fx* s2 1103515245) 12345) 2147483647))
+           (f0 (f64- (f64/ (f64 s1) 1073741824.0) 1.0))
+           (f1 (f64- (f64/ (f64 s2) 1073741824.0) 1.0))
+           (f2 (f64- (f64/ (f64 s3) 1073741824.0) 1.0))
+           (f3 (f64* f0 f1))
+           (base (fx* i d))
+           ((x1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set x base f0) (fx+ base 1) f1)
+                                                    (fx+ base 2) f2) (fx+ base 3) f3))
+           (lbl (if (f64> (f64+ (f64* 1.5 f0) (f64- (f64* 0.8 f3) (f64* 0.5 f2))) 0.1) 1.0 0.0)))
+      (fill-gbdt-data x1 (f64-vec-set y i lbl) (f64-vec-set w i (f64+ 0.5 (f64/ (f64 (fxmod i 5)) 4.0)))
+                      (fx+ i 1) n d s3))))
+
+;; Verifies every internal node of a LeafTree has exact +0.0 (bits 0) in leaftree-val and len(feat)==n-nodes.
+(def- check-leaftree-nodes ((feat i64-vec) (val f64-vec) (i i64) (nn i64)) -> bool
+  (cond
+    ((fx>= i nn) t)
+    ((and (fx>= (i64-vec-ref feat i) 0) (not (u64= (f64->bits (f64-vec-ref val i)) 0))) nil)
+    (t (check-leaftree-nodes feat val (fx+ i 1) nn))))
+
+;; Verifies LeafTree representation parity across all 5 exported fields & lengths in a LeafGbdtModel.
+(def- check-leaf-model-repr ((trees (vec gb/LeafTree)) (i i64) (nt i64) (full-mn i64)) -> bool
+  (if (fx>= i nt) t
+    (let* ((tr (at trees i)) (nn (gb/leaftree-n-nodes tr)) (ft (gb/leaftree-feat tr)))
+      (and (fx= (i64-vec-len ft) nn)
+           (fx= (f64-vec-len (gb/leaftree-val tr)) nn)
+           (fx= (i64-vec-len (gb/leaftree-bin tr)) full-mn)
+           (fx= (i64-vec-len (gb/leaftree-left tr)) full-mn)
+           (fx= (i64-vec-len (gb/leaftree-right tr)) full-mn)
+           (check-leaftree-nodes ft (gb/leaftree-val tr) 0 nn)
+           (check-leaf-model-repr trees (fx+ i 1) nt full-mn)))))
+
+;; Tests ml.gbdt leaf-wise (cached O(L log L) heap, col-sub sliced, RNG parity, LeafTree repr) + oblivious sort.
+(def- test-gbdt-parity () -> bool !io
+  (let* ((n 128) (d 4)
+         (ds (fill-gbdt-data (f64-vec-make (fx* n d) 0.0) (f64-vec-make n 0.0) (f64-vec-make n 1.0) 0 n d 1337))
+         (x (at ds 0)) (y (at ds 1)) (w (at ds 2))
+         (cfg-full (gb/make-gbdtcfg 8 4 16 0.1 1.0 0.5 1.0 0 42))
+         (cfg-sub (gb/make-gbdtcfg 8 4 16 0.1 1.0 0.5 0.7 0 42))
+         (m-obl (gb/gbdt-fit x y w n d cfg-full))
+         (p-obl (gb/gbdt-predict m-obl x n))
+         (m-lw1 (gb/gbdt-fit-leafwise x y w n d 16 cfg-full))
+         (p-lw1 (gb/gbdt-predict-leafwise m-lw1 x n))
+         (m-lw2 (gb/gbdt-fit-leafwise x y w n d 16 cfg-sub))
+         (p-lw2 (gb/gbdt-predict-leafwise m-lw2 x n))
+         (m-lw-small (gb/gbdt-fit-leafwise x y w n d 2 cfg-full))
+         (p-lw-small (gb/gbdt-predict-leafwise m-lw-small x n))
+         (m-lw-const (gb/gbdt-fit-leafwise (f64-vec-make 32 1.0) (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0))
+                       (f64-vec-make 8 1.0) 8 4 256 (gb/make-gbdtcfg 4 4 16 0.1 1.0 0.5 1.0 0 42)))
+         (m-lw-const-sub (gb/gbdt-fit-leafwise (f64-vec-make 32 1.0) (f64-vec-from-list '(1.0 0.0 1.0 0.0 1.0 0.0 1.0 0.0))
+                           (f64-vec-make 8 1.0) 8 4 256 (gb/make-gbdtcfg 4 4 16 0.1 1.0 0.5 0.7 0 42)))
+         ;; Exact RNG parity repro: col-subsample=0.5 < 1 and max-leaves=4 > n=2 with min-child-hess=0.0.
+         (m-rng (gb/gbdt-fit-leafwise (f64-vec-from-list '(0.0 1.0)) (f64-vec-from-list '(0.0 1.0))
+                  (f64-vec-from-list '(1.0 1.0)) 2 1 4 (gb/make-gbdtcfg 3 1 4 0.3 0.0 0.0 0.5 1 4)))
+         (p-rng (gb/gbdt-predict-leafwise m-rng (f64-vec-from-list '(0.0 1.0)) 2))
+         (t-rng (gb/leafgbdtmodel-trees m-rng))
+         ;; Exact 3-row > n leaves empty-child repro (n=3, ml=4 -> 7 nodes, cap=full-mn prevents OOB).
+         (x3 (f64-vec-from-list '(1.0 0.0 1.0)))
+         (bm3 (f64-vec-from-list '(0.0 0.0 0.0)))
+         (m-oob3 (gb/gbdt-fit-leafwise-margin x3
+                   (f64-vec-from-list '(-100081063.45615701 -804.6528673845554 100059827.79616506))
+                   (f64-vec-from-list '(1.0 2.415823062236053e-11 1.0)) 3 1 bm3 4
+                   (gb/make-gbdtcfg 2 1 3 1.0 0.0 0.0 1.0 1 7)))
+         (p-oob3 (gb/gbdt-predict-leafwise-margin m-oob3 x3 3 bm3))
+         (t-oob3 (gb/leafgbdtmodel-trees m-oob3))
+         ;; Exact 4-row > n leaves empty-child repro (n=4, ml=5 -> 9 nodes, cap=full-mn prevents OOB).
+         (x4 (f64-vec-from-list '(1.0 0.0 1.0 0.0)))
+         (bm4 (f64-vec-make 4 0.0))
+         (m-oob4 (gb/gbdt-fit-leafwise-margin x4
+                   (f64-vec-from-list '(-100081063.45615701 -804.6528673845554 100059827.79616506 100.0))
+                   (f64-vec-from-list '(1.0 2.415823062236053e-11 1.0 1e-11)) 4 1 bm4 5
+                   (gb/make-gbdtcfg 2 1 3 1.0 0.0 0.0 1.0 1 7)))
+         (p-oob4 (gb/gbdt-predict-leafwise-margin m-oob4 x4 4 bm4))
+         (t-oob4 (gb/leafgbdtmodel-trees m-oob4))
+         (m-tie (gb/gbdt-fit-leafwise (f64-vec-from-list '(0.0 0.0 1.0 1.0 0.0 1.0 0.0 1.0))
+                  (f64-vec-from-list '(0.0 1.0 0.0 1.0)) (f64-vec-make 4 1.0) 4 2 3
+                  (gb/make-gbdtcfg 1 2 4 0.5 1.0 0.0 1.0 1 1)))
+         (t-tie (at (gb/leafgbdtmodel-trees m-tie) 0))
+         ;; Default col-subsample=0.8 with ml=32 exercising per-column cached split path (col-cache-p).
+         (m-lw-cs8 (gb/gbdt-fit-leafwise x y w n d 32 (gb/make-gbdtcfg 4 4 16 0.1 1.0 0.5 0.8 0 42)))
+         (p-lw-cs8 (gb/gbdt-predict-leafwise m-lw-cs8 x n)))
+    (chk "gbdt oblivious auc > 0.90" (f64> (rm/roc-auc p-obl y) 0.90))
+    (chk "gbdt leafwise (col-sub=1.0 cached) auc > 0.90" (f64> (rm/roc-auc p-lw1 y) 0.90))
+    (chk "gbdt leafwise (col-sub=0.7 sliced) auc > 0.88" (f64> (rm/roc-auc p-lw2 y) 0.88))
+    (chk "gbdt leafwise (col-sub=0.8 ml=32 col-cache) auc > 0.90" (f64> (rm/roc-auc p-lw-cs8 y) 0.90))
+    (chk "gbdt leafwise max-leaves=2 finite" (f64> (rm/roc-auc p-lw-small y) 0.70))
+    (chk "gbdt leafwise LeafTree 5-field parity (cached)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw1) 0 8 31))
+    (chk "gbdt leafwise LeafTree 5-field parity (col-sub)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw2) 0 8 31))
+    (chk "gbdt leafwise LeafTree 5-field parity (col-sub=0.8 ml=32)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw-cs8) 0 4 63))
+    (chk "gbdt leafwise LeafTree 5-field parity (stump)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw-small) 0 8 3))
+    (chk "gbdt leafwise LeafTree 5-field parity (const8 cs=1.0)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw-const) 0 4 511))
+    (chk "gbdt leafwise LeafTree 5-field parity (const8 cs=0.7)" (check-leaf-model-repr (gb/leafgbdtmodel-trees m-lw-const-sub) 0 4 511))
+    (chk "gbdt leafwise RNG parity (cs=0.5, ml=4 > n=2) preds"
+         (and (u64= (f64->bits (f64-vec-ref p-rng 0)) 4595346958979287744)
+              (u64= (f64->bits (f64-vec-ref p-rng 1)) 4605637684127829328)))
+    (chk "gbdt leafwise RNG parity (cs=0.5, ml=4 > n=2) nodes==3,3,3"
+         (and (fx= (gb/leaftree-n-nodes (at t-rng 0)) 3)
+              (fx= (gb/leaftree-n-nodes (at t-rng 1)) 3)
+              (fx= (gb/leaftree-n-nodes (at t-rng 2)) 3)))
+    (chk "gbdt leafwise 3-row > n leaves empty-child parity (7 nodes, exact bits)"
+         (and (fx= (gb/leaftree-n-nodes (at t-oob3 0)) 7)
+              (fx= (gb/leaftree-n-nodes (at t-oob3 1)) 7)
+              (check-leaf-model-repr t-oob3 0 2 7)
+              (u64= (f64->bits (f64-vec-ref p-oob3 0)) 13890434864954334355)
+              (u64= (f64->bits (f64-vec-ref p-oob3 1)) 13890434864954334355)
+              (u64= (f64->bits (f64-vec-ref p-oob3 2)) 13890434864954334355)))
+    (chk "gbdt leafwise 4-row > n leaves empty-child parity (9 nodes, exact bits)"
+         (and (fx= (gb/leaftree-n-nodes (at t-oob4 0)) 9)
+              (fx= (len (gb/leaftree-feat (at t-oob4 0))) 9)
+              (fx= (gb/leaftree-n-nodes (at t-oob4 1)) 9)
+              (check-leaf-model-repr t-oob4 0 2 9)
+              (u64= (f64->bits (f64-vec-ref p-oob4 0)) 13890434864954308201)
+              (u64= (f64->bits (f64-vec-ref p-oob4 1)) 13890434864954308201)
+              (u64= (f64->bits (f64-vec-ref p-oob4 2)) 13890434864954308201)
+              (u64= (f64->bits (f64-vec-ref p-oob4 3)) 13890434864954308201)))
+    (chk "gbdt leafwise equal-gain ascending node-index tie-break (leaf 1 before leaf 2)"
+         (and (fx= (gb/leaftree-n-nodes t-tie) 5)
+              (fx>= (i64-vec-ref (gb/leaftree-feat t-tie) 1) 0)
+              (fx= (i64-vec-ref (gb/leaftree-feat t-tie) 2) -1)))
+    (chk "gbdt leafwise deterministic repeat"
+         (f64-bits-eq (f64-vec-ref p-lw1 0) (f64-vec-ref (gb/gbdt-predict-leafwise (gb/gbdt-fit-leafwise x y w n d 16 cfg-full) x n) 0)))
+    (test-gbdt-attack10-and-wide)
+    (print "  [PASS] ml.gbdt leaf-wise (ovf-p hybrid heap + lazy scalable col-cache + ATTACK10/wide/sparse parity)")
+    t))
+
+;; Exact IEEE-754 power of two 2^k for normal exponents k in [-1022, 1023].
+(def- pow2-f64 ((k i64)) -> f64 (bits->f64 (u64-shl (u64 (fx+ 1023 k)) 52)))
+
+;; Fills one row of the wide d=130 GBDT parity matrix from deterministic (f0, f1).
+(def- fill-wide-row ((x !f64-vec) (base i64) (j i64) (d i64) (f0 f64) (f1 f64)) -> !f64-vec
+  (if (fx>= j d) x
+    (let ((v (f64+ (f64* f0 (f64 (fx+ 1 (fxmod j 5)))) (f64* f1 (f64 (fx- (fxmod j 3) 1))))))
+      (fill-wide-row (f64-vec-set x (fx+ base j) v) base (fx+ j 1) d f0 f1))))
+
+;; Generates deterministic wide n x d tabular dataset for col-cache (d=130, ml=256) and sparse cs=0.015 parity.
+(def- fill-wide-data ((x !f64-vec) (y !f64-vec) (w !f64-vec) (i i64) (n i64) (d i64) (st i64)) -> vec
+  (if (fx>= i n) (vec x y w)
+    (let* ((s1 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (f0 (f64- (f64/ (f64 s1) 1073741824.0) 1.0)) (f1 (f64- (f64/ (f64 s2) 1073741824.0) 1.0))
+           ((x1 !f64-vec) (fill-wide-row x (fx* i d) 0 d f0 f1))
+           (lbl (if (f64> (f64+ f0 (f64* -0.6 f1)) 0.0) 1.0 0.0)))
+      (fill-wide-data x1 (f64-vec-set y i lbl) (f64-vec-set w i (f64+ 0.5 (f64/ (f64 (fxmod i 5)) 4.0))) (fx+ i 1) n d s2))))
+
+;; Bit-exact rolling hash over IEEE-754 f64 vector elements.
+(def- hash-f64v ((v f64-vec) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h
+    (let* ((b (f64->bits (f64-vec-ref v i)))
+           (lo (u64->fx (u64-and b 4294967295))) (hi (u64->fx (u64-shr b 32))))
+      (hash-f64v v (fx+ i 1) n (fxand (fx+ (fx* h 1315423911) (fxxor lo (fxshl hi 17))) 1152921504606846975)))))
+
+;; Verifies ATTACK10 mixed linear/log 3-cycle overflow parity, wide d=130 ml=256 cs=0.8 cache, and sparse cs=0.015.
+(def- test-gbdt-attack10-and-wide () -> bool !io
+  (let* ((wA (pow2-f64 -1022)) (wB (pow2-f64 -1022)) (wH (pow2-f64 -1010))
+         (p1022 (pow2-f64 1022)) (p1023 (pow2-f64 1023))
+         (y1 (f64* 1.2 p1022)) (y2 (f64* (f64* 1.2 (f64+ 1.0 (pow2-f64 -49))) p1022))
+         (yB (f64* 1.2 p1023)) (y3a (f64* -1.9 p1023))
+         (y3b (f64* (f64* -1.9 (f64+ 1.0 (pow2-f64 -15))) p1023)) (y7 (f64* 1.0 p1023))
+         (x10 (f64-vec-from-list
+                (list 1.0 0.0 0.0 0.0 0.0 0.0  0.0 0.0 1.0 0.0 0.0 0.0
+                      0.0 0.0 1.0 0.0 0.0 1.0  0.0 0.0 0.0 0.0 0.0 0.0
+                      0.0 0.0 0.0 0.0 0.0 1.0  0.0 1.0 0.0 0.0 1.0 0.0
+                      0.0 1.0 0.0 0.0 1.0 1.0  0.0 1.0 0.0 0.0 0.0 0.0
+                      0.0 1.0 0.0 1.0 0.0 0.0  0.0 1.0 0.0 1.0 0.0 1.0)))
+         (y10 (f64-vec-from-list (list 0.0 (f64- 0.0 y1) y1 y3a y3b (f64- 0.0 y2) y2 y7 (f64- 0.0 yB) 0.0)))
+         (w10 (f64-vec-from-list (list 1.0 wA wA wH wH wA wA wH wB wB)))
+         (bm10 (f64-vec-make 10 0.0))
+         (m10 (gb/gbdt-fit-leafwise-margin x10 y10 w10 10 6 bm10 7 (gb/make-gbdtcfg 1 4 8 0.5 0.0 0.0 1.0 1 1)))
+         (t10 (at (gb/leafgbdtmodel-trees m10) 0)) (ft10 (gb/leaftree-feat t10))
+         (p10 (gb/gbdt-predict-leafwise-margin m10 x10 10 bm10))
+         (ds (fill-wide-data (f64-vec-make (fx* 512 130) 0.0) (f64-vec-make 512 0.0) (f64-vec-make 512 1.0) 0 512 130 2026))
+         (xw (at ds 0)) (yw (at ds 1)) (ww (at ds 2))
+         (mw1 (gb/gbdt-fit-leafwise xw yw ww 512 130 256 (gb/make-gbdtcfg 1 4 8 0.1 1.0 0.5 0.8 0 42)))
+         (pw1 (gb/gbdt-predict-leafwise mw1 xw 512))
+         (mw2 (gb/gbdt-fit-leafwise xw yw ww 512 130 64 (gb/make-gbdtcfg 2 4 8 0.1 1.0 0.5 0.015 0 42)))
+         (pw2 (gb/gbdt-predict-leafwise mw2 xw 512)))
+    (chk "gbdt ATTACK10 nn==13 feat[6]==-1 feat[10]==5"
+         (and (fx= (gb/leaftree-n-nodes t10) 13) (fx= (i64-vec-ref ft10 6) -1) (fx= (i64-vec-ref ft10 10) 5)
+              (check-leaf-model-repr (gb/leafgbdtmodel-trees m10) 0 1 13)))
+    (chk "gbdt ATTACK10 exact base prediction bits"
+         (and (u64= (f64->bits (f64-vec-ref p10 0)) 0) (u64= (f64->bits (f64-vec-ref p10 1)) 0)
+              (u64= (f64->bits (f64-vec-ref p10 2)) 0) (u64= (f64->bits (f64-vec-ref p10 3)) 18437286645059079372)
+              (u64= (f64->bits (f64-vec-ref p10 4)) 18437286645059079372)
+              (u64= (f64->bits (f64-vec-ref p10 5)) 18429630395125543741)
+              (u64= (f64->bits (f64-vec-ref p10 6)) 9206258358270767933)
+              (u64= (f64->bits (f64-vec-ref p10 7)) 9209861237972664320)
+              (u64= (f64->bits (f64-vec-ref p10 8)) 18429630395125543731)
+              (u64= (f64->bits (f64-vec-ref p10 9)) 18429630395125543731)))
+    (chk "gbdt wide d=130 ml=256 cs=0.8 (above 65536 cap) bit-exact parity"
+         (and (fx= (gb/leaftree-n-nodes (at (gb/leafgbdtmodel-trees mw1) 0)) 21)
+              (check-leaf-model-repr (gb/leafgbdtmodel-trees mw1) 0 1 511)
+              (fx= (hash-f64v pw1 0 512 0) 121005185490318616)))
+    (chk "gbdt sparse d=130 ml=64 cs=0.015 bit-exact parity"
+         (and (fx= (gb/leaftree-n-nodes (at (gb/leafgbdtmodel-trees mw2) 0)) 7)
+              (check-leaf-model-repr (gb/leafgbdtmodel-trees mw2) 0 2 127)
+              (fx= (hash-f64v pw2 0 512 0) 933468985908661025)))
+    t))
+
+;; Tests ml.dmp_shard O(1) IEEE-754 frexp exact-scaled-ceil-res + heap/col-wise plan/verify parity.
+(def- test-dmp-shard-parity () -> bool !io
+  (let* ((t1 (dmp/emb-table-spec "t1" 1000 64 4 2.0 32 t 16))
+         (t2 (dmp/emb-table-spec "t2" 1 1 1 1.0 1 nil 0)))
+    (chk "dmp subnormal sf 5e-324 ceil=1" (fx= (dmp/table-hbm-bytes t2 5e-324) 1))
+    (chk "dmp subnormal sf 1e-310 ceil=1" (fx= (dmp/table-hbm-bytes t1 1e-310) 1))
+    (chk "dmp exact half sf 0.5" (fx= (dmp/table-hbm-bytes t1 0.5) 128000))
+    (chk "dmp exact 1.5 sf" (fx= (dmp/table-hbm-bytes t1 1.5) 384000))
+    (chk "dmp non-pow2 sf 1.0000001 ceil" (fx= (dmp/table-hbm-bytes t1 1.0000001) 256001))
+    (let* ((ts (vec (dmp/emb-table-spec "big" 8000 128 4 4.0 64 t 16)
+                    (dmp/emb-table-spec "med" 2000 64 4 2.0 64 nil 0)
+                    (dmp/emb-table-spec "sml" 500 32 2 1.0 64 nil 0)
+                    (dmp/emb-table-spec "tiny" 100 16 2 1.0 64 nil 0)))
+           (cfg-col (dmp/dmp-plan-cfg-default 4 0 16))
+           (pr-col (dmp/plan-dmp-sharding ts cfg-col))
+           (ts-tw (vec (dmp/emb-table-spec "a" 1000 64 4 2.0 32 nil 0)
+                       (dmp/emb-table-spec "b" 2000 64 4 3.0 32 nil 0)
+                       (dmp/emb-table-spec "c" 500 32 4 1.0 32 nil 0)
+                       (dmp/emb-table-spec "d" 1500 64 4 2.5 32 nil 0)
+                       (dmp/emb-table-spec "e" 800 32 4 1.5 32 nil 0)))
+           (pr-tw (dmp/plan-dmp-sharding ts-tw cfg-col)))
+      (chk "dmp col-wise plan ok" (eq (car pr-col) 'ok))
+      (chk "dmp col-wise verify ok" (eq (car (dmp/verify-dmp-plan ts cfg-col (cdr pr-col))) 'ok))
+      (chk "dmp table-wise heap plan ok" (eq (car pr-tw) 'ok))
+      (chk "dmp table-wise heap verify ok" (eq (car (dmp/verify-dmp-plan ts-tw cfg-col (cdr pr-tw))) 'ok)))
+    (print "  [PASS] ml.dmp_shard O(1) IEEE-754 frexp + !vec builders/verifier parity")
+    t))
+
+;; Tests ml.recsys_models topk-dot-retrieve (NaN/Inf/ties/multi-row reuse) & flat-vec ranking metrics.
+(def- test-recsys-models-parity () -> bool (!io !try)
+  (let* ((scores (f64-vec-from-list '(0.9 0.8 0.8 0.5 0.5 0.5 0.2 -0.0 0.0)))
+         (labels (f64-vec-from-list '(1.0 1.0 0.0 1.0 0.0 1.0 0.0 0.0 1.0)))
+         (rels (f64-vec-from-list '(3.0 2.0 0.0 2.0 1.0 0.0 0.0 0.0 1.0)))
+         (scores-rev (f64-vec-from-list '(0.0 -0.0 0.2 0.5 0.5 0.5 0.8 0.8 0.9)))
+         (labels-rev (f64-vec-from-list '(1.0 0.0 0.0 1.0 0.0 1.0 0.0 1.0 1.0)))
+         (rels-rev (f64-vec-from-list '(1.0 0.0 0.0 0.0 1.0 2.0 0.0 2.0 3.0)))
+         (auc1 (rm/roc-auc scores labels))
+         (auc2 (rm/roc-auc scores-rev labels-rev))
+         (ap1 (rm/pr-auc scores labels))
+         (ap2 (rm/pr-auc scores-rev labels-rev))
+         (nd1 (rm/ndcg-at-k scores rels 5))
+         (nd2 (rm/ndcg-at-k scores-rev rels-rev 5))
+         (mr1 (rm/mrr-at-k scores labels 5))
+         (mr2 (rm/mrr-at-k scores-rev labels-rev 5))
+         (rc1 (rm/recall-at-k scores labels 5))
+         (rc2 (rm/recall-at-k scores-rev labels-rev 5))
+         (ece (rm/expected-calibration-error (f32-vec-from-list '(0.1 0.4 0.7 0.9 1.0)) (vec 0.0 0.0 1.0 1.0 1.0) 5)))
+    (chk "roc-auc tie permutation invariant" (f64< (abs-f64 (f64- auc1 auc2)) 1e-15))
+    (chk "pr-auc tie permutation invariant" (f64< (abs-f64 (f64- ap1 ap2)) 1e-15))
+    (chk "ndcg@5 tie permutation invariant" (f64< (abs-f64 (f64- nd1 nd2)) 1e-15))
+    (chk "mrr@5 tie permutation invariant" (f64< (abs-f64 (f64- mr1 mr2)) 1e-15))
+    (chk "recall@5 tie permutation invariant" (f64< (abs-f64 (f64- rc1 rc2)) 1e-15))
+    (chk "ece f32-vec + vec direct fill valid" (and (num/f64-ge ece 0.0) (num/f64-le ece 1.0)))
+    (chk "metrics reject NaN in f32-vec"
+         (try-err-p (xa-try (lambda () (rm/roc-auc (f32-vec-from-list (list 0.5 (num/f64-nan))) '(1.0 0.0)))) "NaN"))
+    ;; MRR@1 and Recall@1 O(N) fast-path parity on ties, -0.0/+0.0, all-zero positives, and NaN rejection.
+    (let* ((ts1 (f64-vec-from-list '(0.9 0.9 0.9 0.2 -0.0)))
+           (tl1 (f64-vec-from-list '(1.0 0.0 1.0 1.0 0.0)))
+           (ts2 (f64-vec-from-list '(-0.0 0.2 0.9 0.9 0.9)))
+           (tl2 (f64-vec-from-list '(0.0 1.0 1.0 0.0 1.0))))
+      (chk "mrr@1 tie exact 2/3" (f64-bits-eq (rm/mrr-at-k ts1 tl1 1) (f64/ 2.0 3.0)))
+      (chk "mrr@1 tie permutation invariant" (f64-bits-eq (rm/mrr-at-k ts1 tl1 1) (rm/mrr-at-k ts2 tl2 1)))
+      (chk "recall@1 tie exact (2/3)/3" (f64-bits-eq (rm/recall-at-k ts1 tl1 1) (f64/ (f64/ 2.0 3.0) 3.0)))
+      (chk "recall@1 tie permutation invariant" (f64-bits-eq (rm/recall-at-k ts1 tl1 1) (rm/recall-at-k ts2 tl2 1)))
+      (chk "mrr@1 -0.0/+0.0 tie at max" (f64-bits-eq (rm/mrr-at-k '(-0.0 0.0 -1.0) '(1.0 0.0 1.0) 1) 0.5))
+      (chk "mrr@1 zero positives == 0.0" (f64-bits-eq (rm/mrr-at-k ts1 '(0.0 0.0 0.0 0.0 0.0) 1) 0.0))
+      (chk "recall@1 zero positives == 0.0" (f64-bits-eq (rm/recall-at-k ts1 '(0.0 0.0 0.0 0.0 0.0) 1) 0.0))
+      (chk "mrr@1 rejects NaN" (try-err-p (xa-try (lambda () (rm/mrr-at-k (list (num/f64-nan) 0.5) '(1.0 0.0) 1))) "NaN"))
+      (chk "vec right-to-left error precedence (non-numeric last)"
+           (try-err-p (xa-try (lambda () (rm/mrr-at-k (vec (num/f64-nan) "bad") '(1.0 0.0) 1))) "expected numeric"))
+      (chk "vec right-to-left error precedence (NaN last)"
+           (try-err-p (xa-try (lambda () (rm/mrr-at-k (vec "bad" (num/f64-nan)) '(1.0 0.0) 1))) "NaN")))
+    ;; Multi-row Top-K with NaN, ties, and reused heap scratch across 3 rows.
+    (let* ((q (ten/tensor-from-f64-list '(3 2) (list 1.0 0.0 0.0 1.0 1.0 1.0)))
+           (c (ten/tensor-from-f64-list '(5 2) (list 2.0 1.0 2.0 5.0 3.0 0.0 (num/f64-nan) 0.0 2.0 5.0)))
+           (tk (rm/topk-dot-retrieve q c 3))
+           (idx (ten/tensor-to-list (cdr tk))))
+      (chk "topk row0 NaN first then 3.0 then tie idx 0" (equal (list (nth 0 idx) (nth 1 idx) (nth 2 idx)) '(3 2 0)))
+      (chk "topk row1 NaN first then tie 5.0 idx 1 then idx 4" (equal (list (nth 3 idx) (nth 4 idx) (nth 5 idx)) '(3 1 4)))
+      (chk "topk row2 NaN first then tie 7.0 idx 1 then idx 4" (equal (list (nth 6 idx) (nth 7 idx) (nth 8 idx)) '(3 1 4))))
+    (print "  [PASS] ml.recsys_models topk heap reuse + flat i64-vec ranking metrics parity")
+    t))
+
+;; Tests ml.ckpt strbuf packing + zero-alloc unboxed hash120 decoding across all 8 dtypes + special values.
+(def- test-ckpt-parity () -> bool !io
+  (let* ((tf32 (ten/tensor-from-f32-list '(5) (list -0.0 0.0 1.5 (num/f64-inf) (num/f64-nan))))
+         (tf64 (ten/tensor-from-f64-list '(5) (list -0.0 5e-324 -3.141592653589793 (num/f64-ninf) (num/f64-nan))))
+         (tf16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) (list -0.0 1.5 (num/f64-nan))) 'f16)))
+         (tbf16 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-f32-list '(3) (list -0.0 -2.0 (num/f64-nan))) 'bf16)))
+         (ti32 (ten/tensor-from-i32-list '(3) (list -2147483648 0 2147483647)))
+         (ti64 (ten/tensor-from-i64-list '(3) (list -1152921504606846976 0 1152921504606846975)))
+         (tu8 (ten/ml-eval-pure (ops/t-cast (ten/tensor-from-i32-list '(3) (list 0 127 255)) 'u8)))
+         (tbool (ten/tensor-from-bool-list '(3) (list nil t nil)))
+         (tempty (ten/tensor-zeros '(0) 'f32))
+         (tmap (map "a_f32" tf32 "b_f64" tf64 "c_f16" tf16 "d_bf16" tbf16
+                    "e_i32" ti32 "f_i64" ti64 "g_u8" tu8 "h_bool" tbool "i_empty" tempty))
+         (enc (ckpt/safetensors-encode tmap (map "wave" "9f")))
+         (_ (chk "ckpt encode ok" (eq (car enc) 'ok)))
+         (dec (ckpt/safetensors-decode (cdr enc)))
+         (_ (chk "ckpt decode ok" (eq (car dec) 'ok)))
+         (out (car (cdr dec)))
+         (enc2 (ckpt/safetensors-encode out (map "wave" "9f")))
+         (_ (chk "ckpt re-encode ok" (eq (car enc2) 'ok)))
+         (dec2 (ckpt/safetensors-decode (cdr enc2)))
+         (_ (chk "ckpt re-decode ok" (eq (car dec2) 'ok)))
+         (out2 (car (cdr dec2))))
+    (chk "ckpt wire bytes bit-identical on roundtrip" (equal (cdr enc) (cdr enc2)))
+    (chk "ckpt f32 exact content-id hash" (num/hash120-eq (ten/tensor-id (get out "a_f32")) (ten/tensor-id tf32)))
+    (chk "ckpt f64 exact content-id hash" (num/hash120-eq (ten/tensor-id (get out "b_f64")) (ten/tensor-id tf64)))
+    (chk "ckpt f16 exact content-id & values"
+         (and (num/hash120-eq (ten/tensor-id (get out "c_f16")) (ten/tensor-id (get out2 "c_f16")))
+              (f64-bits-eq (nth 0 (ten/tensor-to-list (get out "c_f16"))) -0.0)
+              (f64-bits-eq (nth 1 (ten/tensor-to-list (get out "c_f16"))) 1.5)
+              (num/f64-nan-p (nth 2 (ten/tensor-to-list (get out "c_f16"))))))
+    (chk "ckpt bf16 exact content-id & values"
+         (and (num/hash120-eq (ten/tensor-id (get out "d_bf16")) (ten/tensor-id (get out2 "d_bf16")))
+              (f64-bits-eq (nth 0 (ten/tensor-to-list (get out "d_bf16"))) -0.0)
+              (f64-bits-eq (nth 1 (ten/tensor-to-list (get out "d_bf16"))) -2.0)
+              (num/f64-nan-p (nth 2 (ten/tensor-to-list (get out "d_bf16"))))))
+    (chk "ckpt i32 exact content-id hash" (num/hash120-eq (ten/tensor-id (get out "e_i32")) (ten/tensor-id ti32)))
+    (chk "ckpt i64 exact content-id hash" (num/hash120-eq (ten/tensor-id (get out "f_i64")) (ten/tensor-id ti64)))
+    (chk "ckpt u8 exact content-id & values"
+         (and (num/hash120-eq (ten/tensor-id (get out "g_u8")) (ten/tensor-id (get out2 "g_u8")))
+              (equal (ten/tensor-to-list (get out "g_u8")) '(0 127 255))))
+    (chk "ckpt bool exact content-id hash" (num/hash120-eq (ten/tensor-id (get out "h_bool")) (ten/tensor-id tbool)))
+    (chk "ckpt f64 -0.0 bit preserved" (f64-bits-eq (car (ten/tensor-to-list (get out "b_f64"))) -0.0))
+    (chk "ckpt empty tensor shape" (equal (ten/tensor-shape (get out "i_empty")) '(0)))
+    (print "  [PASS] ml.ckpt single-strbuf pack + zero-alloc unboxed hash120 all-8-dtype parity")
+    t))
+
+;; Tests ml.recsys_http1_plain fast-path ascii-lower-slice, CRLF scanner, and RFC 9112 parsing.
+(def- test-http1-parity () -> bool !io
+  (let* ((cfg (h1/make-http1cfg 1000 1000 1000 65536 4096 32 8192 16 16))
+         (req1 (cat "POST HTTP://Example.COM:8080/v1/predict?x=1 HTTP/1.1\r\n"
+                    "Host: example.com:8080\r\n"
+                    "Content-Type: application/json\r\n"
+                    "x-custom: a\r\nX-Custom: b\r\n"
+                    "Expect: 100-Continue\r\n"
+                    "Content-Length: 4\r\n\r\nbody"))
+         (r1 (h1/parse-request-head req1 cfg))
+         (smug "POST /v1/predict HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n")
+         (r2 (h1/parse-request-head smug cfg)))
+    (chk "http1 mixed-case & already-lower parse ok" (eq (car r1) 'ok))
+    (chk "http1 dup header join" (equal (get (get (cdr r1) ':headers) "x-custom") "a, b"))
+    (chk "http1 expect-100 parsed" (get (cdr r1) ':expect-100))
+    (chk "http1 CL+TE smuggling rejected 400" (and (eq (car r2) 'err) (fx= (cdr r2) 400)))
+    (chk "http1 parse-content-length ok" (equal (h1/parse-content-length "42" 100) '(ok . 42)))
+    (chk "http1 parse-chunk-size-line ok" (equal (h1/parse-chunk-size-line "1a;ext=1") '(ok . 26)))
+    (print "  [PASS] ml.recsys_http1_plain zero-alloc lower/CRLF/RFC-9112 parity")
+    t))
+
+;; Tests ml.simt_sim (sim-f64-fma, eval-expr-lane, mma) + ml.ptx_interp (zero-alloc prefix/suffix, mma) + ml.gpu_bank_check.
+(def- test-gpu-sim-ptx-bank-parity () -> bool !io
+  ;; Exact single-rounded sim-f64-fma special cases.
+  (chk "sim-f64-fma exact cancellation"
+       (f64-bits-eq (sim/sim-f64-fma 1.0000000000000002 1.0000000000000002 -1.0000000000000004)
+                    4.930380657631324e-32))
+  (chk "sim-f64-fma signed zero -0.0" (f64-bits-eq (sim/sim-f64-fma -0.0 1.0 -0.0) -0.0))
+  (chk "sim-f64-fma subnormal" (f64-bits-eq (sim/sim-f64-fma 5e-324 2.0 0.0) 1e-323))
+  (chk "sim-f64-fma +subnormal->min-normal carry"
+       (u64= (f64->bits (sim/sim-f64-fma 0.9999999999999999 2.2250738585072014e-308 0.0)) 4503599627370496))
+  (chk "sim-f64-fma -subnormal->min-normal carry"
+       (u64= (f64->bits (sim/sim-f64-fma -0.9999999999999999 2.2250738585072014e-308 0.0))
+             (u64-or (u64-shl 1 63) 4503599627370496)))
+  (chk "sim-f64-fma NaN" (num/f64-nan-p (sim/sim-f64-fma (num/f64-inf) 0.0 1.0)))
+  ;; End-to-end GIR -> simt_sim == ptx_emit -> ptx_interp parity + gpu_bank_check verification.
+  (let* ((k (ir/make-girkernel
+              "bank_vec_add"
+              (list (ir/make-girparam "a" 'slice-ro 'f32)
+                    (ir/make-girparam "b" 'slice-ro 'f32)
+                    (ir/make-girparam "out" 'slice-mut 'f32)
+                    (ir/make-girparam "n" 'scalar 'i32))
+              32 1 1
+              (list (ir/make-girsmem "tile" 'f32 32))
+              nil nil
+              (list
+                (ir/s-let "tid" 'i32 (ir/e-coord 'tid-x))
+                (ir/s-store-shared "tile" 'f32 (ir/e-var 'i32 "tid")
+                                   (ir/e-binop 'f32 'add
+                                               (ir/e-load-global 'f32 "a" (ir/e-cast 'u64 'i32 (ir/e-var 'i32 "tid")))
+                                               (ir/e-load-global 'f32 "b" (ir/e-cast 'u64 'i32 (ir/e-var 'i32 "tid")))))
+                (ir/s-sync)
+                (ir/s-store-global "out" 'f32 (ir/e-cast 'u64 'i32 (ir/e-var 'i32 "tid"))
+                                   (ir/e-load-shared 'f32 "tile" (ir/e-var 'i32 "tid"))))))
+         (ba (sim/buf-f32-from-list (list 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0
+                                          9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0
+                                          17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0
+                                          25.0 26.0 27.0 28.0 29.0 30.0 31.0 32.0)))
+         (bb (sim/buf-f32-from-list (list 0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5
+                                          0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5
+                                          0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5
+                                          0.5 0.5 0.5 0.5 0.5 0.5 0.5 0.5)))
+         (bo (sim/buf-f32-make 32 0.0))
+         (args (list (sim/sim-arg-slice 'f32 ba) (sim/sim-arg-slice 'f32 bb)
+                     (sim/sim-arg-slice 'f32 bo) (sim/sim-arg-scalar 'i32 32)))
+         (sr (sim/sim-launch k '(1 1 1) args 100000))
+         (em (pe/emit-ptx k 'sm_80))
+         (_ (chk "ptx emit ok" (eq (car em) 'ok)))
+         (pr (ptx/ptx-launch-for-kernel (cdr em) k '(1 1 1) args 100000))
+         (br (gbc/analyze-kernel-smem-banks k))
+         (rep (cdr br)))
+    (chk "simt_sim launch ok" (eq (car sr) 'ok))
+    (chk "ptx_interp launch ok" (eq (car pr) 'ok))
+    (chk "simt_sim == ptx_interp exact"
+         (equal (sim/buf-f32-to-list (get (cadr (cdr sr)) "out")) (sim/buf-f32-to-list (get (cadr (cdr pr)) "out"))))
+    (chk "gpu_bank_check ok" (eq (car br) 'ok))
+    (chk "gpu_bank_check conflict-free degree==1" (fx= (get rep "max-conflict-degree") 1))
+    (chk "gpu_bank_check oob==0" (fx= (get rep "oob-count") 0))
+    (print "  [PASS] ml.simt_sim + ml.ptx_interp + ml.gpu_bank_check parity")
+    t))
+
+;; Runs the scale-tree-rt! parity check inside an open CPU daemon session.
+(def- run-dist-scale-check! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((pg-r (dist/dist-init! sess 0 0 1 "tcp" "127.0.0.1" 19046 "m46_scale" 5000))
+         (_ (chk "dist-init! ok" (eq (car pg-r) 'ok)))
+         (pg (cdr pg-r))
+         (g1 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f32-list '(2) '(3.0 4.0)))))
+         (g2 (cdr (xrt/ml-upload-tensor! sess (ten/tensor-from-f64-list '(2) '(0.0 0.0)))))
+         (cr (dist/tp-clip-grad-norm! pg 1 (vec g1) (vec g2) 1.0))
+         (_ (chk "dist scale-tree-rt! via tp-clip-grad-norm! ok" (eq (car cr) 'ok)))
+         (c1 (at (at (cdr cr) 0) 0))
+         (c2 (at (at (cdr cr) 1) 0))
+         (vs (cdr (xrt/ml-to-host-list! sess c1)))
+         (_f1 (rt/rt-free sess (ten/tensor-rt-handle g1)))
+         (_f2 (rt/rt-free sess (ten/tensor-rt-handle g2)))
+         (_f3 (rt/rt-free sess (ten/tensor-rt-handle c1)))
+         (_f4 (rt/rt-free sess (ten/tensor-rt-handle c2))))
+    (chk "dist scale-tree-rt! f32 [3,4]->[0.6,0.8]"
+         (and (f64< (abs-f64 (f64- (at vs 0) 0.6)) 1e-5) (f64< (abs-f64 (f64- (at vs 1) 0.8)) 1e-5)))))
+
+;; Resolves ALIEN_ML_RT_BIN or builds the CPU runtime daemon.
+;; Returns (ok . path) when ready, (skip . reason) ONLY on missing ALIEN_ML_RT_BIN or 'no-cc/'no-sanitizer,
+;; and fails closed on any real daemon build error ('err).
+(def- resolve-cpu-rt-bin! () -> (pair sym str) (!io !fs !fs-ro !exec !try)
+  (let ((env-rt (sh/getenv "ALIEN_ML_RT_BIN")))
+    (if (and (stringp env-rt) (fx> (len env-rt) 0))
+      (if (sh/exists-p env-rt)
+        (cons 'ok env-rt)
+        (cons 'skip (cat "ALIEN_ML_RT_BIN not found: " env-rt)))
+      (let ((rb (rt/rt-build-daemon "." nil)))
+        (cond
+          ((eq (car rb) 'ok) (cons 'ok (str (cdr rb))))
+          ((or (eq (car rb) 'no-cc) (eq (car rb) 'no-sanitizer)) (cons 'skip (str (cdr rb))))
+          (t (error (cat "M46_BATCH3_FAIL: alien-ml-rt build failed: " (str (cdr rb))))))))))
+
+;; Tests ml.dist pure helpers and scale-tree-rt! (fail-safe rt-stop; skips ONLY on no-cc/no-sanitizer/missing env bin).
+(def- test-dist-helpers! () -> bool (!io !fs !fs-ro !net !exec !try)
+  (chk "dist-chunk-bounds 0/4" (equal (dist/dist-chunk-bounds 0 0 4) '(0 . 0)))
+  (chk "dist-chunk-bounds 10/3 r0" (equal (dist/dist-chunk-bounds 10 0 3) '(0 . 3)))
+  (chk "dist-chunk-bounds 10/3 r2" (equal (dist/dist-chunk-bounds 10 2 3) '(6 . 10)))
+  (chk "qcomms-wire-bytes W=1 -> 0" (fx= (dist/qcomms-wire-bytes '(16) 0 'bf16 4) 0))
+  (chk "qcomms-wire-bytes bf16" (fx= (dist/qcomms-wire-bytes '(16 16) 0 'bf16 4) 32))
+  (let ((res-bin (resolve-cpu-rt-bin!)))
+    (if (eq (car res-bin) 'skip)
+      (progn (print (cat "  [SKIP] ml.dist scale-tree-rt! (" (cdr res-bin) ")")) t)
+      (let ((sr (rt/rt-start (cdr res-bin) "cpu")))
+        (if (not (eq (car sr) 'ok))
+          (error (cat "M46_BATCH3_FAIL: rt-start failed: " (str (cdr sr))))
+          (let* ((sess (cdr sr))
+                 (res (xa-try (lambda () (run-dist-scale-check! sess))))
+                 (cl (xa-try (lambda () (rt/rt-stop sess)))))
+            (if (not (and (vecp res) (eq (at res 0) 'ok)))
+              (error (str (at res 1)))
+              (let ((stop-ok (and (vecp cl) (eq (at cl 0) 'ok)
+                                  (pairp (at cl 1)) (eq (car (at cl 1)) 'ok) (fx= (cdr (at cl 1)) 0))))
+                (chk (cat "rt-stop failed: " (str cl)) stop-ok)
+                (print "  [PASS] ml.dist pure helper + scale-tree-rt! parity")
+                t))))))))
+
+;; Entry point executing all 38 @opt-hot gates and adversarial bit-exact parity suites.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !actors !try)
+  (print "=== M46 Wave 9F Batch 3 @opt-hot & Big-O Parity Suite ===")
+  (test-opt-hot-gates!)
+  (test-gbdt-parity)
+  (test-dmp-shard-parity)
+  (test-recsys-models-parity)
+  (test-ckpt-parity)
+  (test-http1-parity)
+  (test-gpu-sim-ptx-bank-parity)
+  (test-dist-helpers!)
+  (print "M46_CPU_OPT_HOT_BATCH3_OK")
+  0)

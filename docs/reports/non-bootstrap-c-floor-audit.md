@@ -69,7 +69,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
      607 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_protocol.h | signals=[none]
      598 LOC | Mobile   | ext_touch_ch           | ext/touch/core/am_anim.c | signals=[none]
      469 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasm_impl.h | signals=[none]
-     469 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c | signals=[extern_fn/call_indirect,bss/data_static(6),syscall/os/threading]
+     469 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c | signals=[extern_fn/call_indirect,bss/data_static(6),syscall/os/threading]
      394 LOC | ML & GPU | ext_ml_diffusion       | ext/ml/diffusion/alien_diffusion_cuda.h | signals=[none]
      393 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core_integration_shim.c | signals=[extern_fn/call_indirect,bss/data_static(4),syscall/os/threading,cross_mod_typed_s_link]
      388 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_run.c | signals=[none]
@@ -155,7 +155,7 @@ Description: No compiler blocker today (convertible now with --allow-fp-simd / c
       64 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_wasi.c | signals=[none]
       61 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fuzz/w3_mock_cuda_ext.c | signals=[syscall/os/threading,cuda_driver_ffi]
       59 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/cpu_fuzz_harness.c | signals=[syscall/os/threading,cross_mod_typed_s_link]
-      59 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/m14_vit_bf16_splitk_guard_test.c | signals=[bss/data_static(3),cuda_driver_ffi]
+      59 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/framework_parity/m14_vit_bf16_splitk_guard_test.c | signals=[bss/data_static(3),cuda_driver_ffi]
       55 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness_io.h | signals=[syscall/os/threading]
       51 LOC | Core     | ext_audio_rt_ch        | ext/audio_rt/native/adsp_fifo.h | signals=[none]
       51 LOC | ML & GPU | ext_ml_root_c          | ext/ml/rt_vulkan_dispatch.c | signals=[none]
@@ -197,7 +197,7 @@ Description: Module-level mutable .bss/.data static state, registries, global ca
      236 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/c_core_seal_whitebox_shim.c | signals=[extern_fn/call_indirect,bss/data_static(16)]
      224 LOC | ML & GPU | ext_ml_mobile_ch_js    | ext/ml_mobile/ampk_ffi.c | signals=[bss/data_static(4)]
      201 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/w7_bridge.c | signals=[extern_fn/call_indirect,bss/data_static(3),cross_mod_typed_s_link,arch_boot_asm_mmio]
-     200 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/m12_bh6_cuda_flash_xform_test.c | signals=[extern_fn/call_indirect,bss/data_static(5),syscall/os/threading,cuda_driver_ffi]
+     200 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c | signals=[extern_fn/call_indirect,bss/data_static(5),syscall/os/threading,cuda_driver_ffi]
      175 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/kernels_bridge.c | signals=[bss/data_static(16)]
      151 LOC | Mobile   | tests_mobile_c         | tests/db_mobile/posix_fault_test.c | signals=[extern_fn/call_indirect,bss/data_static(2)]
      145 LOC | ML & GPU | tests_ml_c_cpp         | tests/ml_mobile/harness_wasm.c | signals=[bss/data_static(8)]
@@ -573,7 +573,7 @@ SECTION 4: NON-C HOST / SDK / SCRIPT / JS FLOOR (205 FILES, 65,398 LOC)
        430 LOC | .py    | ML & GPU    | tests/ml/m11_llama3_ref_pt.py
        394 LOC | .py    | ML & GPU    | tests/ml/m11_llama3_rl_ref.py
        373 LOC | .py    | ML & GPU    | tests/ml/fixtures/lora_reference.py
-       277 LOC | .py    | ML & GPU    | tests/ml/m11_moe_reference.py
+       277 LOC | .py    | ML & GPU    | tests/ml/models/m11_moe_reference.py
        276 LOC | .py    | ML & GPU    | tests/ml/m11_llama3_qlora_ref.py
        212 LOC | .py    | ML & GPU    | tests/ml/m11_dcn_prod_ref.py
 

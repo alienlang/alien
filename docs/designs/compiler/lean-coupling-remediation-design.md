@@ -992,7 +992,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 **DELETE** (565 lines). Anchor: `held_handles_live` at line 561.
 
 - Target: `ext/ml/kernels/rt_plan_leaves_exec.aln`.
-- Existing check: `tests/ml/m18_w6_rt_plan_fs_test.aln`.
+- Existing check: `tests/ml/runtime_leaves/m18_w6_rt_plan_fs_test.aln`.
 - Freestanding leaf and object gates do not prove the CPU arena rollback. Inject failure after each
   allocation via the runtime test harness; compare live handles, offsets and next-run output with a clean
   run.
@@ -1018,7 +1018,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 **DELETE** (450 lines). Anchor: `q8_guard_bounds_daemon` at line 445.
 
 - Target: `lib/ml/quant.aln`.
-- Existing check: `tests/ml/core/m9_q4_bitident_r14_test.aln`.
+- Existing check: `tests/ml/core/regressions/m9_q4_bitident_r14_test.aln`.
 - Q4 parity alone misses allocation and stride safety. Preserve `lib/ml/quant.aln:49-72,119-129`:
   independently compute widened-integer row stride including scales, total packed footprint, GGML 32-row
   padding and weight/scale handle extents and dtypes. Cover Q4, Q8 and GGML, partial groups, zero dimensions,
@@ -1034,7 +1034,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 **DELETE** (2,270 lines). Anchor: `lookupWorkerHandle_some_mem` at line 1069.
 
 - Target: `lib/ml/recsys_serve_pool.aln`.
-- Existing check: `tests/ml/recsys_perf/m13_cr19_serve_pool_test.aln`.
+- Existing check: `tests/ml/recsys_perf/serving/m13_cr19_serve_pool_test.aln`.
 - Pool behavior is tested, not all jagged indexing. Permute empty and skewed batches across workers and
   compare recovered order, offsets and embeddings to serial evaluation; reject reuse of an expired handle.
 - References: `verify-ml`; `docs/cli-and-tooling.md:666`; `docs/designs/compiler/lean-provenance-audit.md:177`;
@@ -1045,7 +1045,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 **DELETE** (1,536 lines). Anchor: `refCount_pos_mem` at line 741.
 
 - Target: `lib/ml/tp4_oai_server.aln`.
-- Existing check: `tests/ml/llm/m15_tp4_oai_hardening_test.aln`.
+- Existing check: `tests/ml/llm/multi_gpu/m15_tp4_oai_hardening_test.aln`.
 - Abort and KV ownership cases exist. Generate admit, preempt, cancel and resume histories against a page
   ledger; require no duplicate owner, restored credits and unchanged surviving tokens.
 - References: `verify-ml`; `docs/cli-and-tooling.md:666`; `docs/designs/compiler/lean-provenance-audit.md:177`;
@@ -1056,7 +1056,7 @@ Pure Alien reference checks on the production planner or kernel, not on source t
 **DELETE** (566 lines). Anchor: `spec_loop_eq_seq_decode` at line 295.
 
 - Target: `lib/ml/spec_decode.aln`.
-- Existing check: `tests/ml/llm/m9_sampling_spec_test.aln`.
+- Existing check: `tests/ml/llm/serving/m9_sampling_spec_test.aln`.
 - Sampling cases exist. Enumerate short finite proposal/target distributions with zero masses, ties and every
   acceptance cutoff; compare exact output frequencies to target mass and greedy output to serial decoding.
 - References: `verify-ml`; `docs/designs/compiler/lean-provenance-audit.md:181`; `docs/ml-internals.md:784`;
@@ -1666,7 +1666,7 @@ For every group:
 - **48, 50-53, 74-75:** trim both `verify-ml` loops and
   `tests/ml/core/m13_lean_ml_proofs_test.aln:24` onward. Retain 49, its live evaluation,
   the SM90a check and `--require-lean`. Add the tensor-parallel controls to the serving
-  runner, including the leaf checks in `tests/ml/m18_w8d_nccl_tp_ep_fs_test.aln`.
+  runner, including the leaf checks in `tests/ml/runtime_leaves/m18_w8d_nccl_tp_ep_fs_test.aln`.
 - **54-57:** replace the four-file command in Makefile target `verify-moe`, not the underlying `test-moe`
   device and host coverage. Require both, including all unsupported-shape controls.
 - **58:** remove just the MVC background proof process, wait, exit check and related log in

@@ -1407,7 +1407,7 @@
                (null (sys-lstat "tools/py/alien_torch_backend/test_ptx_jagged_attn.py"))))
   (check! "42. Pure-Alien jagged BMM and attention emitter and parity tests present"
           (and (sh/file-p "ext/ml/kernels/emit_jagged_bmm_attn.aln")
-               (sh/file-p "tests/ml/ffi/m18_w5b3_gir_jagged_bmm_test.aln")))
+               (sh/file-p "tests/ml/ffi/gir/m18_w5b3_gir_jagged_bmm_test.aln")))
   (check! "42. retired tools/py/alien_torch_backend/ptx_norm_red.py absent"
           (null (sys-lstat "tools/py/alien_torch_backend/ptx_norm_red.py")))
   (check! "42. retired tools/py/alien_torch_backend/ptx_swish_ln.py absent"

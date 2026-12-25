@@ -1240,7 +1240,7 @@ def _sources_match_commit(commit: str) -> bool:
     """True when the bench/test sources on disk are byte-identical to the measured commit."""
     if not re.fullmatch(r"[0-9a-f]{40}", commit or ""):
         return False
-    for path in ("bench/ml/bench_a100_pt_vs_aln_infer.aln", "tests/ml/m13_a100_infer_parity_test.aln",
+    for path in ("bench/ml/bench_a100_pt_vs_aln_infer.aln", "tests/ml/framework_parity/m13_a100_infer_parity_test.aln",
                  "bench/ml/bench_a100_pt_infer.py"):
         try:
             blob = subprocess.check_output(["git", "show", f"{commit}:{path}"], stderr=subprocess.DEVNULL)
@@ -1482,7 +1482,7 @@ def merge_scorecard(
             "script_sha256": {
                 "bench_a100_pt_infer.py": _file_sha256("bench/ml/bench_a100_pt_infer.py"),
                 "bench_a100_pt_vs_aln_infer.aln": _file_sha256("bench/ml/bench_a100_pt_vs_aln_infer.aln"),
-                "m13_a100_infer_parity_test.aln": _file_sha256("tests/ml/m13_a100_infer_parity_test.aln"),
+                "m13_a100_infer_parity_test.aln": _file_sha256("tests/ml/framework_parity/m13_a100_infer_parity_test.aln"),
             },
             "host": host_name,
             "clocks_locked": clocks_locked,

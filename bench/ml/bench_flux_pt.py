@@ -18,7 +18,7 @@ pipeline's bf16 semantics op for op (module names match the checkpoint, so load_
         Prints "PT <mode> <size> step_ms=.. denoise_ms=.. vae_ms=.. e2e_ms=.. img_s=.. peak_gib=..".
     bench_flux_pt.py synth --out DIR [--seed S]
         Tiny FLUX-architecture MMDiT + VAE checkpoints with random weights, inputs and reference outputs
-        for tests/ml/m11_flux_serve_test.aln.
+        for tests/ml/models/m11_flux_serve_test.aln.
 TF32 is disabled for every matmul and convolution.
 """
 import argparse

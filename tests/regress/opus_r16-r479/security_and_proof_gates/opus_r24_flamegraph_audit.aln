@@ -6,7 +6,7 @@
 ;;; touching its target, child frames nest inside their parents so click-to-zoom keeps them, and --check counts on*
 ;;; event handlers and javascript: URLs as script carriers. It also lints the repository: every
 ;;; `#!/usr/bin/env alien-run` script is executable and defines a top-level xa-cli-main, since alien-run runs nothing
-;;; else (tests/ml/m10_cuda_fuse_test.aln defined only main and silently exited 0).
+;;; else (tests/ml/gpu/plan/m10_cuda_fuse_test.aln defined only main and silently exited 0).
 
 ;; Raises a labelled failure unless ok-p holds.
 (def- r24-assert ((ok-p bool) (label str) (detail str)) -> bool

@@ -229,7 +229,7 @@
   (let* ((tmp (cat "/tmp/m15_msl7_" (str port)))
          (dsd (sh/path-join tmp "ds"))
          (l4d (sh/path-join tmp "l4"))
-         (_ds (ref/run! (ref/resolve) "tests/ml/m11_deepseek_r1_ref.aln" (list "make" dsd "--seed" "7")
+         (_ds (ref/run! (ref/resolve) "tests/ml/models/m11_deepseek_r1_ref.aln" (list "make" dsd "--seed" "7")
                         "make tiny ds fixture" "DS_REF MADE"))
          (py (sh/getenv-or "PYTHON3" "/usr/bin/python3"))
          (_m2 (sh/exec-cmd (list py "tests/ml/m11_llama4_ref.py" "make" l4d "--seed" "11" "--qknorm") "")))

@@ -56,7 +56,7 @@
     - `seq_bar_silu_f16` (`1.01x` tie): `+0.25%` above bare `host1x50` 2R+1W floor (standalone `bar_silu`: `+0.11%` / `+0.08%`).
     - `seq_ams_silu_bf16` (`1.02x` tie): `+0.43%` above bare `host1x50` 3R+1W floor (standalone `ams_silu`: `+0.36%` / `+0.32%`).
     - `seq_ams_silu_f16` (`1.03x` tie): `+0.37%` above bare `host1x50` 3R+1W floor.
-  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/recsys_perf/m13_cr13_seq_peak_test.aln`](../tests/ml/recsys_perf/m13_cr13_seq_peak_test.aln).
+  - Live PyTorch parity for `seq_ln_dwdb_{bf16,f16}` checks `dw`; full `dw`+`db` FP64 parity is verified in [`tests/ml/recsys_perf/sequence/m13_cr13_seq_peak_test.aln`](../tests/ml/recsys_perf/sequence/m13_cr13_seq_peak_test.aln).
   - Attribution: isolated 3-pass hermetic A/B confirms `ALLOC ZERO_ONCE` (0-memset CUDA Graph replay) reduces `CR16_PLAN colsum` from `38.98 us` to **37.56 us** (`3.64%` lower latency, `1.04x` faster), matching PyTorch's single-op median (`37.78 us`, within the `3.0%` tie band; different protocols: `K=32` best-of-10 plan vs single-op median).
   - Full-stack pipelines: **145.4 us** 6-kernel (`605k req/s`, **1.73x-1.98x** serve / **2.72x-4.23x** train; [`results_a100_recsys_fullstack.json`](../bench/ml/results_a100_recsys_fullstack.json)) and **218.0 us** 9-module HSTU+SwiGLU+AdamW (**1.82x-2.13x** serve / **1.35x-1.43x** train; [`results_a100_recsys_fullstack_v2.json`](../bench/ml/results_a100_recsys_fullstack_v2.json)).
 - **Low-Rank DCN-V2 Cross & TensorCore Bilinear-FM (5-run quiet-GPU A100 medians vs PyTorch `2.17.0a0` CG; [`results_a100_recsys_cross.json`](../bench/ml/results/results_a100_recsys_cross.json)):**
@@ -211,10 +211,10 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
 
 # Serving E2E (17 gates) & v2.5 multi-worker pool / quantization / 2-stage recommend (16 gates)
 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m10_serve_recsys_e2e_test.aln
-./build/alien --lib-dir lib --run main --file tests/ml/llm/m11_serve_v2_test.aln
+./build/alien --lib-dir lib --run main --file tests/ml/llm/serving/m11_serve_v2_test.aln
 
 # Live CUDA GPU RecSys parity, CUDA Graph replay & 719 trap guards
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m30_cuda_bfm_tc_test.aln
-ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/m24_cuda_recsys_cross_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/cuda_layers/m30_cuda_bfm_tc_test.aln
+ALIEN_ML_CUDA_LIVE=1 ./build/alien --lib-dir lib --run main --file tests/ml/recsys/cuda_layers/m24_cuda_recsys_cross_test.aln
 ./build/alien -O1 --lib-dir lib --run main --file tests/ml/recsys/m32_recsys_realworld_e2e_test.aln
 ```

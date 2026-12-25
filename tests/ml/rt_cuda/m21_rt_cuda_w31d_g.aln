@@ -1,0 +1,367 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_g.aln
+;;; Part M of the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c), the W31D R9 seals: LLAMA3_INIT
+;;; stuck control / layer capture short-circuits (rt_llama3_agree / rt_llama3_commit abort the communicator host-only), the
+;;; deferred cuBLAS / cuBLASLt owner, O(1) kernel hash removal under 256 same-bucket collisions plus O(N) CPU-only cleanup,
+;;; and the step_graph / distributed-graph abort pins (T3, D5, D6, D7).
+
+(module m21_rt_cuda_w31d_g
+  (import m21_rt_cuda_kit)
+  (import m21_rt_cuda_w31d_kit)
+  (export w31d-part-m!)
+
+  ;; Builds the 2-rank NCCL fixture of M1 on group 0 (pending declared, nccl / p2p mocks, FX enabled, non-mock personality).
+  (def- m1-fixture! ((rt int)) -> any (!io !ffi)
+    (dist-group! rt 2 0 t)
+    (fset! (gaddr "g_dist_groups") "RtDistGroup.pg_id" 0)
+    (let ((p (gaddr "g_dg_pending")))
+      (fset! p "g_dg_pending.on" 1)
+      (fset! p "g_dg_pending.pg" 0)
+      (fset! p "g_dg_pending.gen" (ffi-read-u64 (gaddr "g_dist_close_gen") 0)))
+    (nccl-mock! rt)
+    (stf! rt "cu.is_mock" 0)
+    (fset! (gaddr "g_fx") "g_fx.enabled" 1))
+
+  ;; Builds the llama3 model of M1 (pg 0, world 2) with synthetic handles at base; ctl selects the control (batch 0, dim 0,
+  ;; logits) or the layer (batch 1, dim 9000) failure point.
+  (def- m1-model ((ctl bool) (logits int) (base int) (ov int)) -> int (!io !ffi)
+    (let ((m (alloc! 1 (szof "RtLlama3Model") "llama3 model")))
+      (fset! m "RtLlama3Model.pg_id" 0)
+      (fset! m "RtLlama3Model.world" 2)
+      (fset! m "RtLlama3Model.batch" (if ctl 0 1))
+      (fset! m "RtLlama3Model.shape.layers" 1)
+      (fset! m "RtLlama3Model.shape.heads" 1)
+      (fset! m "RtLlama3Model.shape.kv" 1)
+      (fset! m "RtLlama3Model.shape.dh" 1)
+      (fset! m "RtLlama3Model.shape.dim" (if ctl 0 9000))
+      (fset! m "RtLlama3Model.shape.vocab" 2)
+      (if ctl (fset! m "RtLlama3Model.logits_handle" logits) nil)
+      (fptr! m "RtLlama3Model.layer[0].norm[0]" base)
+      (fptr! m "RtLlama3Model.x" (+ base 256))
+      (fptr! m "RtLlama3Model.layer[0].compute[0]" (+ base 512))
+      (fptr! m "RtLlama3Model.control" (+ base 768))
+      (fptr! m "RtLlama3Model.ov_stream" ov)
+      m))
+
+  ;; Routes the stuck 908 capture, staging copies, syncs, frees and exec destroys of rt through the counting mimics.
+  (def- m1-arm! ((rt int)) -> any (!io !ffi)
+    (gptr! "g_c6b_w31d_orig_end_cap" (sth rt "cu.cuStreamEndCapture"))
+    (gi! "g_c6b_w31d_end_cap_mode" 1)
+    (gu64! "g_c6b_w31d_cap_stuck_stream" 0)
+    (gptr! "g_c6b_w31d_orig_stream_sync" 0)
+    (zero-ints! (list "g_c6b_w31d_end_cap_calls" "g_c6b_w31d_cap_info_rc" "g_c6b_w31d_stream_sync_calls" "g_c6b_w31d_synth_free_calls"
+                      "g_c6b_w31d_exec_destroy_calls" "g_c6b_w31d_staging_calls" "g_c6b_w31d_nccl_ag_calls" "g_c6b_w31d_nccl_abort_calls"))
+    (gi! "g_c6b_w31d_cap_info_status" 1)
+    (fptr! rt "RtState.cu.cuStreamEndCapture" (hk "w31d_mock_end_cap"))
+    (fptr! rt "RtState.cu.cuStreamGetCaptureInfo_v2" (hk "w31d_mock_get_cap_info"))
+    (fptr! rt "RtState.cu.cuMemcpyHtoDAsync_v2" (hk "w31d_count_htod_async"))
+    (fptr! rt "RtState.cu.cuMemcpyHtoD_v2" (hk "w31d_count_htod"))
+    (fptr! rt "RtState.cu.cuStreamSynchronize" (hk "w31d_count_stream_sync"))
+    (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+    (fptr! rt "RtState.cu.cuGraphExecDestroy" (hk "w31d_synth_exec_destroy")))
+
+  ;; Zeroes each named int global.
+  (def- zero-ints! ((ns (list str))) -> any (!io !ffi) (if (null ns) nil (progn (gi! (car ns) 0) (zero-ints! (cdr ns)))))
+
+  ;; Creates an overlap stream through rt->cu.cuStreamCreate; returns it or 0.
+  (def- new-stream ((rt int)) -> int (!io !ffi)
+    (let* ((cs (sth rt "cu.cuStreamCreate")) (c (cell-new! 0)) (r (if (= cs 0) -1 (call2-i32 cs c 1))) (s (ffi-read-u64 c 0)))
+      (free! c)
+      (if (= r 0) s 0)))
+
+  ;; M1 short-circuit under the fixture: capture (control or layer), the direct agree / commit guard, then the rollback close;
+  ;; returns #(fx cap_ok guard_ok step poisoned is_capturing stuck pending pg_aborted comm_null staging ag abort cleared syncs
+  ;; frees exec_destroys).
+  (def- m1-run ((cx W31dCx) (rt int) (m int) (ctl bool) (fx bool)) -> (vec any) (!io !ffi)
+    (fptr! rt "RtState.llama3_model" m)
+    (m1-arm! rt)
+    (let* ((ec (w31dcx-ec cx)) (eb (w31dcx-eb cx)) (pg (gaddr "g_dist_groups")) (step (cell-new! 1))
+           (cap (if ctl (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr) -> i32) (cfn "c6b_llama3_capture_control") rt ec eb 256 m)
+                    (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr i32 i32) -> i32) (cfn "c6b_llama3_capture") rt ec eb 256 m 0 (kc "L3_ATTN"))))
+           (pois (stb rt "poisoned")) (iscap (stb rt "cu.is_capturing")) (stuck (stb rt "cu.capture_stuck"))
+           (guard (if ctl
+                    (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr c-ptr i32 i32 i32 c-ptr) -> i32) (cfn "c6b_llama3_agree") rt ec eb 256 m pg 1 cap 1 step)
+                    (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 c-ptr i32) -> i32) (cfn "c6b_llama3_commit") rt ec eb 256 pg cap)))
+           (pend (not (= (fget (gaddr "g_dg_pending") "g_dg_pending.on") 0))) (pga (not (= (fget pg "RtDistGroup.aborted") 0)))
+           (cnull (= (fptr pg "RtDistGroup.nccl_comm") 0)) (stg (gi "g_c6b_w31d_staging_calls")) (ag (gi "g_c6b_w31d_nccl_ag_calls"))
+           (ab0 (gi "g_c6b_w31d_nccl_abort_calls")))
+      (if ctl (call-c-fn (c-fn (i32 u64) -> void) (cfn "rt_dist_graph_abort_pg_stuck") 0 (ffi-read-u64 (gaddr "g_dist_close_gen") 0)) nil)
+      (let ((ab (if (and ctl (not (= (gi "g_c6b_w31d_nccl_abort_calls") ab0))) -1 ab0)) (stp (ffi-read-u8 step 0)))
+        (free! step)
+        (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_llama3_close") rt)
+        (let ((v (vec fx (not (= cap 0)) (not (= guard 0)) (not (= stp 0)) pois iscap stuck pend pga cnull stg ag ab
+                      (= (sth rt "llama3_model") 0) (gi "g_c6b_w31d_stream_sync_calls") (synth-frees) (gi "g_c6b_w31d_exec_destroy_calls"))))
+          (end-mock-capture! rt)
+          v))))
+
+  ;; M1 core (lock + binding held): saves the globals, builds fixture and model, runs, and restores everything.
+  (def- m1-core ((cx W31dCx) (rt int) (ctl bool) (logits int)) -> (vec any) (!io !ffi)
+    (let* ((saved (dist-save)) (s-fx (save-bytes (gaddr "g_fx") (szof "g_fx"))) (mock (stf rt "cu.is_mock"))
+           (dp (if ctl (slot-dev-ptr rt logits) 0)) (nw (gi "g_c6b_w31d_n_withheld")))
+      (if (and ctl (not (= dp 0)) (< nw 128)) (progn (ffi-write-u64 (gaddr "g_c6b_w31d_withheld") (* nw 8) dp) (gi! "g_c6b_w31d_n_withheld" (+ nw 1))) nil)
+      (let* ((ov (if (or (not ctl) (not (= (lookup-handle rt logits) 0))) (new-stream rt) 0))
+             (v (if (= ov 0)
+                  (vec nil t t t nil nil nil t nil nil -1 -1 -1 nil -1 -1 -1)
+                  (progn (m1-fixture! rt)
+                         (let ((fx (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn "rt_fx_enabled") rt) 0))))
+                           (m1-run cx rt (m1-model ctl logits (if ctl 1460449280 1460453376) ov) ctl fx))))))
+        (stf! rt "cu.is_mock" mock)
+        (restore-bytes! (gaddr "g_fx") s-fx (szof "g_fx"))
+        (dist-restore! saved)
+        v)))
+
+  ;; M1a (control capture agree, ctl) / M1b (layer capture commit): a stuck 908 makes rt_llama3_agree / rt_llama3_commit abort the
+  ;; communicator with 0 staging, 0 all-gathers and 1 abort, and the rollback close makes 0 syncs, frees and exec destroys.
+  (def- part-m1! ((ctl bool)) -> bool (!io !ffi)
+    (let* ((st (ffi-create "cuda" 0)) (ec (scratch! 64 "ec")) (eb (scratch! 256 "eb")))
+      (check! (not (= st 0)) (if ctl "W31D R9-M1a control-capture stuck agree create session" "W31D R9-M1b layer-capture stuck commit create session"))
+      (let ((logits (if ctl (let* ((b (f32-buf-new! 1 1.0 0.0 "one")) (u (ffi-upload-f32 st b 1))) (free! b)
+                                 (check! (and (= (car u) 0) (not (= (cdr u) 0))) "W31D R9-M1a upload logits slot") (cdr u)) 0)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (cx (make-w31dcx st rt 0 0 0 ec eb))
+               (v (if (and (not (= rt 0)) (wb-bind rt)) (let ((x (m1-core cx rt ctl logits))) (wb-unbind rt) x)
+                      (vec nil t t t nil nil nil t nil nil -1 -1 -1 nil -1 -1 -1))))
+          (wb-unlock)
+          (check! (and (at v 0) (not (at v 1)) (not (at v 2)) (or (not ctl) (not (at v 3))) (at v 4) (at v 5) (at v 6) (not (at v 7)) (at v 8)
+                       (at v 9) (= (at v 10) 0) (= (at v 11) 0) (= (at v 12) 1) (at v 13) (= (at v 14) 0) (= (at v 15) 0) (= (at v 16) 0))
+                  (if ctl "W31D R9-M1a stuck control capture -> rt_llama3_agree aborts comm (0 staging, 0 ag, 1 abort, 0 sync/free/exec)"
+                      "W31D R9-M1b stuck layer capture -> rt_llama3_commit aborts comm (0 staging, 0 ag, 1 abort, 0 sync/free/exec)"))
+          (check! (= (ffi-destroy st) 0) (if ctl "W31D R9-M1a destroy clean" "W31D R9-M1b destroy clean"))))))
+
+  ;; Installs fake cuBLAS / cuBLASLt handles with counting destroy mimics on rt (after destroying any real cuBLAS handle).
+  (def- m2-arm! ((rt int) (cb int) (lth int) (with-ws bool)) -> any (!io !ffi)
+    (let ((lt (alloc! 1 (szof "RtCublasLt") "lt_m2")) (cd (sth rt "cublas.cublasDestroy_v2")))
+      (if (and (stb rt "cublas.loaded") (not (= (sth rt "cublas.handle") 0)) (not (= cd 0)))
+        (call-c-fn (c-fn (u64) -> i32) cd (sth rt "cublas.handle")) 0)
+      (stf! rt "cublas.loaded" 1)
+      (fptr! rt "RtState.cublas.handle" cb)
+      (fptr! rt "RtState.cublas.cublasDestroy_v2" (hk "w31d_mock_cublas_destroy"))
+      (if with-ws (progn (fptr! rt "RtState.cublas.ws[0].ptr" 1460457473) (stf! rt "cublas.n_ws" 1)) nil)
+      (fptr! lt "RtCublasLt.handle" lth)
+      (fptr! lt "RtCublasLt.destroy" (hk "w31d_mock_cublaslt_destroy"))
+      (if with-ws (fptr! lt "RtCublasLt.plan_ws" 1460457474) nil)
+      (fptr! rt "RtState.cublaslt" lt)
+      (gi! "g_c6b_w31d_cublas_destroy_calls" 0)
+      (gi! "g_c6b_w31d_cublaslt_destroy_calls" 0)))
+
+  ;; M2a: a stuck alien_ml_ffi_destroy skips cublasDestroy_v2 and cublasLtDestroy and defers both handles; M2b: a non-stuck one
+  ;; destroys both with 0 deferrals.
+  (def- part-m2! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (cb (alloc! 1 32 "fake cb")) (lth (alloc! 1 32 "fake lt")))
+      (check! (not (= st 0)) "W31D R9-M2 stuck cuBLAS/cuBLASLt deferral create session")
+      (let ((before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st))
+               (armed (and (not (= rt 0)) (wb-bind rt)
+                           (progn (m2-arm! rt cb lth t)
+                                  (gi! "g_c6b_w31d_synth_free_calls" 0)
+                                  (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+                                  (stf! rt "cu.is_capturing" 1)
+                                  (stf! rt "cu.capture_stuck" 1)
+                                  (stf! rt "poisoned" 1)
+                                  (wb-unbind rt)
+                                  t))))
+          (wb-unlock)
+          (let* ((drc (ffi-destroy st)) (after (stuck-count)))
+            (if armed nil (progn (free! cb) (free! lth)))
+            (check! (and armed (= drc 0) (= (gi "g_c6b_w31d_cublas_destroy_calls") 0) (= (gi "g_c6b_w31d_cublaslt_destroy_calls") 0)
+                         (= (synth-frees) 0) (>= after (+ before 2)) (stuck-all? (list cb) before after) (stuck-all? (list lth) before after))
+                    "W31D R9-M2a stuck alien_ml_ffi_destroy skips cublasDestroy_v2 & cublasLtDestroy and defers both handles")))))
+    (part-m2b!))
+
+  ;; M2b: non-stuck destroy invokes both destroy callbacks with 0 deferrals.
+  (def- part-m2b! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (cb (alloc! 1 8 "dummy cb")) (lth (alloc! 1 8 "dummy lt")))
+      (check! (not (= st 0)) "W31D R9-M2b non-stuck cuBLAS/cuBLASLt destroy create session")
+      (let ((before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (armed (and (not (= rt 0)) (wb-bind rt) (progn (m2-arm! rt cb lth nil) (wb-unbind rt) t))))
+          (wb-unlock)
+          (let ((drc (ffi-destroy st)))
+            (free! cb)
+            (free! lth)
+            (check! (and armed (= drc 0) (= (gi "g_c6b_w31d_cublas_destroy_calls") 1) (= (gi "g_c6b_w31d_cublaslt_destroy_calls") 1)
+                         (= (stuck-count) before))
+                    "W31D R9-M2b non-stuck alien_ml_ffi_destroy invokes cublasDestroy_v2 & cublasLtDestroy cleanly"))))))
+
+  ;; Fills kernels[i] as the CPU kernel "m3" (bx = i, code_sha '0's with a colliding suffix), verifies the full identity hash and
+  ;; inserts it; true iff the hash landed in target and the exact (target + i - 1) position was taken.
+  (def- m3-insert? ((rt int) (i i64) (target i64)) -> bool (!io !ffi)
+    (let ((k (kern rt i)) (mask (kc "RT_KERNEL_HASH_MASK")))
+      (and (kernel-collide! rt i "m3" nil "0" target)
+           (= (fxand (identity-hash k nil) mask) target)
+           (progn (ht-insert! rt i)
+                  (let ((pos (fxand (+ target (- i 1)) mask)))
+                    (and (= (fget k "RtKernel.ht_pos_plus1") (+ pos 1)) (= (ht-at rt pos) i)))))))
+
+  ;; Inserts kernels 1..256 (stops at the first failure).
+  (def- m3-fill? ((rt int) (i i64) (target i64)) -> bool (!io !ffi)
+    (cond ((> i 256) t) ((m3-insert? rt i target) (m3-fill? rt (+ i 1) target)) (t nil)))
+
+  ;; Removes kernels [i, hi] from the table and clears in_use.
+  (def- remove-range! ((rt int) (i i64) (hi i64)) -> any (!io !ffi)
+    (if (> i hi) nil (progn (ht-remove! rt i) (fset! (kern rt i) "RtKernel.in_use" 0) (remove-range! rt (+ i 1) hi))))
+
+  ;; Gives every live kernel in [i, 255] a dlopen(NULL) handle; false when one fails.
+  (def- dl-live! ((rt int) (i i64) (ok bool)) -> bool (!io !ffi)
+    (if (> i 255)
+      ok
+      (let ((k (kern rt i)))
+        (if (= (fget k "RtKernel.in_use") 0)
+          (dl-live! rt (+ i 1) ok)
+          (let ((h (drv-self))) (fptr! k "RtKernel.dl_handle" h) (dl-live! rt (+ i 1) (and ok (not (= h 0)))))))))
+
+  ;; Counts tombstones in kernel_ht[b..n).
+  (def- tombs ((rt int) (b i64) (n i64) (acc i64)) -> i64 (!io !ffi)
+    (if (>= b n) acc (tombs rt (+ b 1) n (+ acc (if (= (ht-at rt b) -1) 1 0)))))
+
+  ;; Counts kernels in [i, 255] still in use or still holding a hash position.
+  (def- live-cpu ((rt int) (i i64) (acc i64)) -> i64 (!io !ffi)
+    (if (> i 255) acc
+        (let ((k (kern rt i)))
+          (live-cpu rt (+ i 1) (+ acc (if (or (not (= (fget k "RtKernel.in_use") 0)) (not (= (fget k "RtKernel.ht_pos_plus1") 0))) 1 0))))))
+
+  ;; M3 tail: breaks the head bucket so only the O(1) ht_pos_plus1 removal can tombstone the chain tail, then the CPU-only bulk
+  ;; cleanup leaves 0 tombstones and 0 live entries; returns #(o1 bulk).
+  (def- m3-tail ((rt int) (target i64)) -> (vec bool) (!io !ffi)
+    (let ((tail (fxand (+ target 255) (kc "RT_KERNEL_HASH_MASK"))))
+      (ht-set! rt target 0)
+      (ht-remove! rt 256)
+      (let ((o1 (and (= (ht-at rt tail) -1) (= (fget (kern rt 256) "RtKernel.ht_pos_plus1") 0))))
+        (ht-set! rt target 1)
+        (fset! (kern rt 256) "RtKernel.in_use" 0)
+        (remove-range! rt 2 128)
+        (let ((dl (dl-live! rt 1 t)))
+          (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_kernels_cleanup") rt)
+          (vec o1 (and dl (= (tombs rt 0 (kc "RT_KERNEL_HASH_SIZE") 0) 0) (= (live-cpu rt 1 0) 0) (= (stf rt "kernel_count") 0)
+                       (= (stf rt "kernel_ht_used") 0)))))))
+
+  ;; M3: strict O(1) kernel hash removal via ht_pos_plus1 plus O(N) CPU-only bulk cleanup under 256 same-bucket collisions.
+  (def- part-m3! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cpu" 0)))
+      (check! (not (= st 0)) "W31D R9-M3 kernel hash O(1) remove create session")
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (filled (and (not (= rt 0)) (m3-fill? rt 1 17))) (tl (if filled (m3-tail rt 17) (vec nil nil))))
+        (wb-unlock)
+        (check! (and filled (at tl 0) (at tl 1))
+                "W31D R9-M3 O(1) ht_pos_plus1 removal under 256 same-bucket collisions + O(N) CPU-only bulk cleanup (0 tombstones)")
+        (check! (= (ffi-destroy st) 0) "W31D R9-M3 destroy clean"))))
+
+  ;; T3: rt_llama3_close with a live m->step_graph under cap_blocked invokes 0 exch_mode and 0 exec_destroy.
+  (def- part-t3! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)))
+      (check! (not (= st 0)) "W31D R9-M4-T3 create session")
+      (wb-lock)
+      (let* ((rt (wb-find-rt st))
+             (ok (and (not (= rt 0)) (wb-bind rt)
+                      (let ((m (alloc! 1 (szof "RtLlama3Model") "t3 model")) (g (cgraph rt 1)))
+                        (fset! g "RtCudaGraph.in_use" 1)
+                        (fset! g "RtCudaGraph.id" 1)
+                        (fset! g "RtCudaGraph.engine_owned" 1)
+                        (fptr! g "RtCudaGraph.exec" 1460461569)
+                        (stf! rt "live_cgraph_count" 1)
+                        (fset! m "RtLlama3Model.step_graph" 1)
+                        (fptr! rt "RtState.llama3_model" m)
+                        (gptr! "g_c6b_w31d_orig_exch_mode" (sth rt "cu.cuThreadExchangeStreamCaptureMode"))
+                        (zero-ints! (list "g_c6b_w31d_exch_calls" "g_c6b_w31d_exch_fail_on" "g_c6b_w31d_exec_destroy_calls"))
+                        (fptr! rt "RtState.cu.cuThreadExchangeStreamCaptureMode" (hk "w31d_exch_mode"))
+                        (fptr! rt "RtState.cu.cuGraphExecDestroy" (hk "w31d_synth_exec_destroy"))
+                        (stf! rt "cu.is_capturing" 1)
+                        (stf! rt "cu.capture_stuck" 1)
+                        (stf! rt "poisoned" 1)
+                        (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_llama3_close") rt)
+                        (let ((r (and (= (sth rt "llama3_model") 0) (= (gi "g_c6b_w31d_exch_calls") 0) (= (gi "g_c6b_w31d_exec_destroy_calls") 0))))
+                          (wb-unbind rt)
+                          r)))))
+        (wb-unlock)
+        (check! (and ok (= (ffi-destroy st) 0) (= (gi "g_c6b_w31d_exec_destroy_calls") 0))
+                "W31D R9-M4-T3 rt_llama3_close with live step_graph under cap_blocked: 0 exch_mode, 0 exec_destroy"))))
+
+  ;; Resets group i to an active NCCL group (pg_id i, fds -1) with communicator comm.
+  (def- group-reset! ((i i64) (comm int)) -> any (!io !ffi)
+    (let ((pg (+ (gaddr "g_dist_groups") (* i (szof "g_dist_groups[0]")))))
+      (zero! pg (szof "g_dist_groups[0]"))
+      (fset! pg "RtDistGroup.active" 1)
+      (fset! pg "RtDistGroup.is_nccl" 1)
+      (fset! pg "RtDistGroup.pg_id" i)
+      (fset! pg "RtDistGroup.send_fd" -1)
+      (fset! pg "RtDistGroup.recv_fd" -1)
+      (fptr! pg "RtDistGroup.nccl_comm" comm)))
+
+  ;; Address of g_dist_groups[i].
+  (def- group ((i i64)) -> int (!io !ffi) (+ (gaddr "g_dist_groups") (* i (szof "g_dist_groups[0]"))))
+
+  ;; g_dist_close_gen[i] read / write.
+  (def- gen ((i i64)) -> int (!io !ffi) (ffi-read-u64 (gaddr "g_dist_close_gen") (* i 8)))
+  ;; Writes g_dist_close_gen[i].
+  (def- gen! ((i i64) (v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr "g_dist_close_gen") (* i 8) v))
+
+  ;; True iff group i was aborted with its communicator cleared.
+  (def- aborted? ((i i64)) -> bool (!io !ffi) (and (not (= (fget (group i) "RtDistGroup.aborted") 0)) (= (fptr (group i) "RtDistGroup.nccl_comm") 0)))
+
+  ;; rt_dist_graph_abort_stuck(1) after zeroing the abort counter; returns the abort count.
+  (def- abort-stuck1 () -> i64 (!io !ffi)
+    (gi! "g_c6b_w31d_nccl_abort_calls" 0)
+    (call-c-fn (c-fn (i32) -> void) (cfn "rt_dist_graph_abort_stuck") 1)
+    (gi "g_c6b_w31d_nccl_abort_calls"))
+
+  ;; D5 / D6 / D7 against g_dgraph[1] at dg with saved base generations g0 / g1; returns #(d5 d6 d7).
+  (def- d-pins ((dg int) (g0 int) (g1 int)) -> (vec bool) (!io !ffi)
+    (let ((dsz (szof "g_dgraph[0]")))
+      (group-reset! 0 17)
+      (gen! 0 (+ g0 5))
+      (zero! dg dsz)
+      (fset! dg "RtDistGraph.pg" 0)
+      (fset! dg "RtDistGraph.gen" (+ g0 4))
+      (fset! dg "RtDistGraph.declared" 1)
+      (fset! dg "RtDistGraph.n" 1)
+      (fset! dg "RtDistGraph.try_pg" -1)
+      (let ((d5 (and (= (abort-stuck1) 0) (= (fget (group 0) "RtDistGroup.aborted") 0) (= (fptr (group 0) "RtDistGroup.nccl_comm") 17))))
+        (group-reset! 0 33)
+        (group-reset! 1 34)
+        (gen! 0 (+ g0 7))
+        (gen! 1 (+ g1 9))
+        (zero! dg dsz)
+        (fset! dg "RtDistGraph.pg" -1)
+        (fset! dg "RtDistGraph.try_pg" -1)
+        (fset! dg "RtDistGraph.used" 3)
+        (ffi-write-u64 (faddr dg "RtDistGraph.used_gen") 0 (gen 0))
+        (ffi-write-u64 (faddr dg "RtDistGraph.used_gen") 8 (gen 1))
+        (let ((d6 (and (= (abort-stuck1) 2) (aborted? 0) (aborted? 1))))
+          (group-reset! 0 49)
+          (gen! 0 (+ g0 11))
+          (zero! dg dsz)
+          (fset! dg "RtDistGraph.pg" -1)
+          (fset! dg "RtDistGraph.try_pg" 0)
+          (fset! dg "RtDistGraph.try_gen" (gen 0))
+          (vec d5 d6 (and (= (abort-stuck1) 1) (aborted? 0)))))))
+
+  ;; D5 (stale gen ignored), D6 (dg->used aborts every live group), D7 (undeclared try_pg aborted) over saved / restored globals.
+  (def- part-d567! () -> bool (!io !ffi)
+    (let* ((gsz (szof "g_dist_groups[0]")) (dg (+ (gaddr "g_dgraph") (szof "g_dgraph[0]")))
+           (s-pgs (save-bytes (gaddr "g_dist_groups") (* 2 gsz))) (g0 (gen 0)) (g1 (gen 1)) (s-dg (save-bytes dg (szof "g_dgraph[0]")))
+           (s-pend (save-bytes (gaddr "g_dg_pending") (szof "g_dg_pending"))) (s-n (save-bytes (gaddr "g_nccl") (szof "g_nccl")))
+           (s-p (save-bytes (gaddr "g_nccl_p2p") (szof "g_nccl_p2p"))))
+      (fset! (gaddr "g_nccl") "g_nccl.loaded" 1)
+      (fptr! (gaddr "g_nccl") "g_nccl.ncclCommAbort" (hk "w31d_mock_nccl_abort"))
+      (fset! (gaddr "g_nccl_p2p") "g_nccl_p2p.tried" 1)
+      (fptr! (gaddr "g_nccl_p2p") "g_nccl_p2p.ncclCommAbort" (hk "w31d_mock_nccl_abort"))
+      (let ((v (d-pins dg g0 g1)))
+        (restore-bytes! (gaddr "g_nccl_p2p") s-p (szof "g_nccl_p2p"))
+        (restore-bytes! (gaddr "g_nccl") s-n (szof "g_nccl"))
+        (restore-bytes! (gaddr "g_dg_pending") s-pend (szof "g_dg_pending"))
+        (restore-bytes! dg s-dg (szof "g_dgraph[0]"))
+        (gen! 1 g1)
+        (gen! 0 g0)
+        (restore-bytes! (gaddr "g_dist_groups") s-pgs (* 2 gsz))
+        (check! (at v 0) "W31D R9-M4-D5 rt_dist_graph_abort_stuck ignores stale dg->gen")
+        (check! (at v 1) "W31D R9-M4-D6 rt_dist_graph_abort_stuck aborts all groups in dg->used bitmask")
+        (check! (at v 2) "W31D R9-M4-D7 rt_dist_graph_abort_stuck aborts undeclared dg->try_pg"))))
+
+  ;; Part M (W31D R9 seals).
+  (def w31d-part-m! () -> bool (!io !ffi)
+    (part-m1! t)
+    (part-m1! nil)
+    (part-m2!)
+    (part-m3!)
+    (part-t3!)
+    (part-d567!)))

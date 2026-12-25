@@ -13,7 +13,7 @@
 ;;;       emulates the kernel), the zero-copy bind lifecycle (same handle, re-uploaded, swapped and aliased
 ;;;       handles, BIND=0 override), and the review regressions shared with gates (3) and (5): duplicate
 ;;;       plan outputs on first launch and replay, per-buffer and batched copies (PLAN_CREATE refuses them on
-;;;       the wire, so tests/ml/ffi/m13_gpu_plan_perf_cabi_test.aln links against a minimal compiled-in runtime shim), a self-dirtying ALLOC
+;;;       the wire, so tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln links against a minimal compiled-in runtime shim), a self-dirtying ALLOC
 ;;;       register re-zeroed on every replay, BATCH_RUN TOPK_F32 poison only after a real caller-tensor write,
 ;;;       an empty TOPK_F32 inside a cold caller capture, a batch-copy probe sync fault that must poison
 ;;;       with zero later copy / launch / eager submissions, a pending bind whose candidates all moved
@@ -598,7 +598,7 @@
       "}")
     "\n"))
 
-;; Builds tests/ml/ffi/m13_gpu_plan_perf_cabi_test.aln + minimal compiled-in runtime shim as dir/name with cc and extra flags.
+;; Builds tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln + minimal compiled-in runtime shim as dir/name with cc and extra flags.
 ;; Splits leaf flags into -D defines (want-def=t) or .o paths (want-def=nil).
 (def- split-w2-flags ((xs (list str)) (want-def bool) (acc (list str))) -> (list str)
   (if (null xs)
@@ -630,7 +630,7 @@
                                           (append w2-defs (list (cat "-I" pdir) "-Iext/ml" "-c" shim-c "-o" shim-o)))) ""))
          (_rs (check (cat "build shim " name ": " (s/trunc (at rs 2) 3000 "...")) (fx= 0 (at rs 0))))
          (ra (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file"
-                                "tests/ml/ffi/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o) ""))
+                                "tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln" "--out-obj" cabi-o) ""))
          (_ra (check (cat "build cabi " name ": " (s/trunc (cat (at ra 1) (at ra 2)) 3000 "...")) (fx= 0 (at ra 0))))
          (rl (sh/exec-cmd (append (cons cc flags)
                                   (append (list cabi-o shim-o

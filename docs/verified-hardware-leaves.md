@@ -196,7 +196,7 @@ It provides reusable conditional refinement and dispatch laws that future and re
   - **Live Harness Check:** Always validates daemon source-and-ISA SHA-256 freshness via
     `rt/rt-build-daemon` (rebuilding automatically whenever any `ext/ml/*.c|*.h|*.m` changes, or emitting
     `[SKIP]` if no C11 compiler is installed), then runs
-    [`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln) with an explicit
+    [`tests/ml/cpu/m14_qdecode_ggml_test.aln`](../tests/ml/cpu/m14_qdecode_ggml_test.aln) with an explicit
     `--rt-bin <path>` (with `ALIEN_ML_RT`, `ALIEN_ML_RT_BIN`, `ALIEN_TEST_RT_BIN`, and `ALIEN_ML_RT_LIBRARY`
     all stripped) verifying bit-identical QGEMM and decode `PAGED_ATTN` tensors across `best`,
     `ALIEN_ML_QGEMM_IMPL=avx2`, `ALIEN_ML_QGEMM_IMPL=scalar`, and `1/3/4/8` threads, bounded Q8/Q4 GGUF

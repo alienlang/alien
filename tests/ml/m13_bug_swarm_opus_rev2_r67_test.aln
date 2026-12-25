@@ -26,7 +26,7 @@
 ;;;      (R68 LOW-1) copied without the SIGBUS guard and killed the host with SIGBUS instead of returning ERR_IO.
 ;;;
 ;;; The lifecycle checks live in the Pure-Alien harness tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.aln over
-;;; the thin C boundary tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c (dlsym table calls, signal handlers, the
+;;; the thin C boundary tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c (dlsym table calls, signal handlers, the
 ;;; fork-busy / fork-storm / PING-burst pthread bodies), linked against the shared library (dlopen), with a
 ;;; sanitizer-capable compiler with the runtime compiled in under ASan+UBSan, and run under Valgrind Memcheck (the
 ;;; -O2 Alien object's foreign-memory accesses are not ASan-instrumented). The boundary compiles under both gcc and
@@ -232,7 +232,7 @@
          (lib (sh/path-join tmp "libalien_ml_rt.so"))
          (h-dl (sh/path-join tmp "r67_harness"))
          (h-san (sh/path-join tmp "r67_harness_asan"))
-         (harness "tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c")
+         (harness "tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c")
          (h-obj (sh/path-join tmp "r67_harness_aln.o"))
          (_ho (check "compile the Pure-Alien R67 harness" (harness-obj! h-obj)))
          (clang (sh/which "clang"))

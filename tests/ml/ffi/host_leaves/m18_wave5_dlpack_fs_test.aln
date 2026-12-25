@@ -1,0 +1,498 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/host_leaves/m18_wave5_dlpack_fs_test.aln
+;;; Comprehensive Pure-Alien C-ABI unit and integration suite for ext/ml/kernels/rt_dlpack_leaves.aln
+;;; (zero-UND --lib --freestanding Typed Alien-S leaves for ext/ml/alien_ml_dlpack.c).
+;;; Exercises all 21 exported freestanding leaves directly via C-ABI (dtypes, alignment, range/overflow,
+;;; interval overlap/MSD radix sort/merge/bsearch, output overlap marking, candidate/ref/static planners,
+;;; direct-op & op-kind classification, MiB env parsing & pool-trim math, buffer/arg/DLPack validation,
+;;; ref compaction/capacity growth), asserts nm -u is 100% empty, and runs a live libalien_ml_rt.so
+;;; DLPack integration check when ext/ml/build/libalien_ml_rt.so is built.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.cabi_harness :as ch)
+(import ml_ffi_test_helpers :only (find-tool))
+
+;; C-ABI extern declarations and shared memory/assertion helpers for the unit driver.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-dt \"dlp_as_dtype_from_dlpack\" ((code u32) (bits u32) (lanes u32)) -> i32)"
+      "(extern-c c-aligned \"dlp_as_ptr_aligned\" ((a u64) (nb u64) (el u64)) -> i32)"
+      "(extern-c c-range-ok \"dlp_as_ptr_range_ok\" ((a u64) (nb u64) (lim u64)) -> i32)"
+      "(extern-c c-overlap \"dlp_as_ranges_overlap\" ((a u64) (na u64) (b u64) (nb u64)) -> i32)"
+      "(extern-c c-iv-last \"dlp_as_interval_last\" ((b u64) (nb u64)) -> u64)"
+      "(extern-c c-iv-sort \"dlp_as_sort_intervals\" ((iv c-ptr) (n i64)) -> i32)"
+      "(extern-c c-iv-merge \"dlp_as_merge_sorted_intervals\" ((iv c-ptr) (n i64)) -> i64)"
+      "(extern-c c-iv-mark \"dlp_as_mark_overlapping_outputs\" ((iv c-ptr) (n i64) (oh c-ptr) (no i32)) -> i32)"
+      "(extern-c c-bsearch \"dlp_as_ranges_bsearch_overlap\" ((mg c-ptr) (m i64) (lo u64) (la u64)) -> i32)"
+      "(extern-c c-direct \"dlp_as_can_direct_output_op\" ((k i32)) -> i32)"
+      "(extern-c c-classify \"dlp_as_classify_plan_ops\" ((ks c-ptr) (n i32)) -> i32)"
+      "(extern-c c-parse-mb \"dlp_as_parse_mb_str\" ((env c-ptr) (def-mb u64) (mx u64) (ob c-ptr) (oe c-ptr)) -> i32)"
+      "(extern-c c-trim-dec \"dlp_as_pool_trim_decision\" ((pb u64) (e1 c-ptr) (e2 c-ptr) (mx u64) (oc c-ptr)) -> i32)"
+      "(extern-c c-val-buf \"dlp_as_validate_buf\" ((dt i32) (ne u64) (a u64) (lim u64) (on c-ptr)) -> i32)"
+      "(extern-c c-val-args \"dlp_as_validate_ptr_args\" ((args c-ptr) (n i32) (lim u64) (on c-ptr) (ob c-ptr)) -> i32)"
+      "(extern-c c-val-pre \"dlp_as_validate_dlpack_pre\" ((ts c-ptr) (om c-ptr)) -> i32)"
+      "(extern-c c-val-addr \"dlp_as_validate_dlpack_addr\" ((b u64) (off u64) (dt i32) (ne u64) (oa c-ptr)) -> i32)"
+      "(extern-c c-plan-cand \"dlp_as_plan_candidates\" ((ir c-ptr) (ni i32) (or_ c-ptr) (no i32) (cm c-ptr) (iv c-ptr)) -> i32)"
+      "(extern-c c-filt-refs \"dlp_as_filter_refs\" ((or_ c-ptr) (no i32) (cm c-ptr) (ri c-ptr) (nr i64) (fi c-ptr)) -> i32)"
+      "(extern-c c-plan-stat \"dlp_as_plan_static_inputs\" ((ir c-ptr) (ni i32) (or_ c-ptr) (no i32) (sm c-ptr) (iv c-ptr)) -> i32)"
+      "(extern-c c-ref-cap \"dlp_as_ref_compact_cap\" ((iv c-ptr) (ion c-ptr) (cap u64) (onc c-ptr)) -> u64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- umax () -> int (u64-not (u64 0)))"
+      "(def- write-cstr! ((p int) (s str) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) (progn (ffi-write-u8 p n 0) t) (progn (ffi-write-u8 p i (byte s i)) (write-cstr! p s (fx+ i 1) n))))"
+      "(def- set-iv! ((p int) (idx i64) (lo int) (la int) (ox i64)) -> bool !ffi"
+      "  (let ((o (fx* idx 24))) (ffi-write-u64 p o lo) (ffi-write-u64 p (fx+ o 8) la) (ffi-write-i32 p (fx+ o 16) ox) t))"
+      "(def- set-rng! ((p int) (idx i64) (b int) (nb int)) -> bool !ffi"
+      "  (let ((o (fxshl idx 4))) (ffi-write-u64 p o b) (ffi-write-u64 p (fx+ o 8) nb) t))"
+      "(def- set-arg! ((p int) (idx i64) (ptr int) (nel int) (dt i64) (fl i64)) -> bool !ffi"
+      "  (let ((o (fx* idx 24))) (ffi-write-u64 p o ptr) (ffi-write-u64 p (fx+ o 8) nel) (ffi-write-i32 p (fx+ o 16) dt) (ffi-write-i32 p (fx+ o 20) fl) t))")
+    "\n"))
+
+;; Tests DLPack dtype mapping, alignment, range, overlap, interval_last, and op classification.
+(def- driver-part1 () -> str
+  (string-join
+    (list
+      "(def- test-dtypes-and-ranges! () -> bool (!io !ffi)"
+      "  (chk! \"dt f32\" (fx= (c-dt 2 32 1) 0))"
+      "  (chk! \"dt f64\" (fx= (c-dt 2 64 1) 1))"
+      "  (chk! \"dt i32\" (fx= (c-dt 0 32 1) 2))"
+      "  (chk! \"dt u32\" (fx= (c-dt 1 32 1) 3))"
+      "  (chk! \"dt i64\" (fx= (c-dt 0 64 1) 4))"
+      "  (chk! \"dt u64\" (fx= (c-dt 1 64 1) 5))"
+      "  (chk! \"dt bool\" (fx= (c-dt 6 8 1) 6))"
+      "  (chk! \"dt f16\" (fx= (c-dt 2 16 1) 7))"
+      "  (chk! \"dt bf16\" (fx= (c-dt 4 16 1) 8))"
+      "  (chk! \"dt u8\" (fx= (c-dt 1 8 1) 9))"
+      "  (chk! \"dt bad lanes\" (and (fx= (c-dt 2 32 0) -1) (fx= (c-dt 2 32 2) -1)))"
+      "  (chk! \"dt bad code/bits\" (and (fx= (c-dt 0 8 1) -1) (fx= (c-dt 4 32 1) -1) (fx= (c-dt 6 16 1) -1) (fx= (c-dt 5 32 1) -1)))"
+      "  (let ((hi8 (u64- (umax) (u64 7))) (hi4 (u64- (umax) (u64 3))))"
+      "    (chk! \"aligned empty\" (fx= (c-aligned (u64 3) (u64 0) (u64 8)) 1))"
+      "    (chk! \"aligned elem<=1\" (fx= (c-aligned (u64 3) (u64 16) (u64 1)) 1))"
+      "    (chk! \"aligned hi64\" (and (fx= (c-aligned hi8 (u64 8) (u64 8)) 1) (fx= (c-aligned hi4 (u64 8) (u64 8)) 0)))"
+      "    (chk! \"range ok/ovf\" (and (fx= (c-range-ok (umax) (u64 0) (umax)) 1)"
+      "                              (fx= (c-range-ok (u64- (umax) (u64 15)) (u64 15) (umax)) 1)"
+      "                              (fx= (c-range-ok (u64- (umax) (u64 15)) (u64 16) (umax)) 0)"
+      "                              (fx= (c-range-ok (u64 5000) (u64 10) (u64 4095)) 0)))"
+      "    (chk! \"overlap edge\" (and (fx= (c-overlap (u64 0) (u64 16) (u64 0) (u64 16)) 0)"
+      "                              (fx= (c-overlap (u64 100) (u64 0) (u64 100) (u64 16)) 0)"
+      "                              (fx= (c-overlap (u64 100) (u64 10) (u64 110) (u64 10)) 0)"
+      "                              (fx= (c-overlap (u64 100) (u64 10) (u64 109) (u64 10)) 1)"
+      "                              (fx= (c-overlap (u64 109) (u64 10) (u64 100) (u64 10)) 1)"
+      "                              (fx= (c-overlap hi8 (u64 8) hi4 (u64 4)) 1)))"
+      "    (chk! \"iv last sat\" (and (u64= (c-iv-last (u64 100) (u64 16)) (u64 115))"
+      "                             (u64= (c-iv-last (u64 100) (u64 1)) (u64 100))"
+      "                             (u64= (c-iv-last hi8 (u64 100)) (umax)))))"
+      "  (chk! \"direct ops\" (and (fx= (c-direct 1) 1) (fx= (c-direct 9) 1) (fx= (c-direct 10) 1)"
+      "                          (fx= (c-direct 11) 1) (fx= (c-direct 32) 1) (fx= (c-direct 40) 1) (fx= (c-direct 43) 1)"
+      "                          (fx= (c-direct 0) 0) (fx= (c-direct 3) 0) (fx= (c-direct 41) 0) (fx= (c-direct -1) 0)))"
+      "  (let ((ks (c-calloc 8 4)))"
+      "    (ffi-write-i32 ks 0 15) (ffi-write-i32 ks 4 43) (ffi-write-i32 ks 8 11)"
+      "    (chk! \"classify all\" (fx= (c-classify ks 3) 7))"
+      "    (ffi-write-i32 ks 0 1) (chk! \"classify fill\" (fx= (c-classify ks 1) 0))"
+      "    (ffi-write-i32 ks 0 15) (ffi-write-i32 ks 4 16)"
+      "    (chk! \"classify repeat ops\" (fx= (c-classify ks 2) 1))"
+      "    (ffi-write-i32 ks 0 15) (ffi-write-i32 ks 4 16) (ffi-write-i32 ks 8 41) (ffi-write-i32 ks 12 26)"
+      "    (chk! \"classify repeat ops+recsys\" (fx= (c-classify ks 4) 3))"
+      "    (ffi-write-i32 ks 0 11) (ffi-write-i32 ks 4 11) (ffi-write-i32 ks 8 15)"
+      "    (chk! \"classify repeat bmm+ops\" (fx= (c-classify ks 3) 5))"
+      "    (c-free ks)) t)")
+    "\n"))
+
+;; Tests in-place O(n) MSD radix sort (including N=512 >2^63 + mixed high-bit keys across bit 63 and 16/17 cutoff),
+;; interval ends, merge, overlap marking, and binary search.
+(def- driver-part2 () -> str
+  (string-join
+    (list
+      "(def- fill-rev-iv! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (let* ((k (fx- n (fx+ i 1))) (lo (u64+ (u64-shl (u64 1) (u64 63)) (u64 (fx* k 32)))))"
+      "      (set-iv! p i lo (u64+ lo (u64 15)) k) (fill-rev-iv! p (fx+ i 1) n))))"
+      "(def- check-sorted-iv! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (let* ((o (fx* i 24)) (lo (ffi-read-u64 p o)) (la (ffi-read-u64 p (fx+ o 8))) (ox (ffi-read-i32 p (fx+ o 16)))"
+      "           (exp (u64+ (u64-shl (u64 1) (u64 63)) (u64 (fx* i 32)))))"
+      "      (if (and (u64= lo exp) (u64= la (u64+ exp (u64 15))) (fx= ox i)) (check-sorted-iv! p (fx+ i 1) n) nil))))"
+      "(def- mixed-key ((rank i64)) -> int"
+      "  (cond ((fx= rank 0) (u64 0)) ((fx= rank 1) (u64 4096))"
+      "        ((fx= rank 2) (u64-shl (u64 1) (u64 31))) ((fx= rank 3) (u64-shl (u64 1) (u64 32)))"
+      "        ((fx= rank 4) (u64+ (u64-shl (u64 5) (u64 40)) (u64 256)))"
+      "        ((fx= rank 5) (u64- (u64-shl (u64 1) (u64 63)) (u64 32)))"
+      "        ((fx= rank 6) (u64-shl (u64 1) (u64 63)))"
+      "        ((fx= rank 7) (u64+ (u64-shl (u64 1) (u64 63)) (u64 16)))"
+      "        ((fx= rank 8) (u64+ (u64-shl (u64 3) (u64 62)) (u64 128)))"
+      "        ((fx= rank 9) (u64- (umax) (u64 128)))"
+      "        (t (u64+ (u64- (umax) (u64 64)) (u64 (fx* (fx- rank 10) 8))))))"
+      "(def- fill-mixed-iv! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (let* ((rk (fxmod (fx+ (fx* i 7) 3) n)) (lo (mixed-key rk)) (la (u64+ lo (u64 7))))"
+      "      (set-iv! p i lo la rk) (fill-mixed-iv! p (fx+ i 1) n))))"
+      "(def- check-mixed-iv! ((p int) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) t"
+      "    (let* ((o (fx* i 24)) (lo (ffi-read-u64 p o)) (la (ffi-read-u64 p (fx+ o 8))) (ox (ffi-read-i32 p (fx+ o 16)))"
+      "           (exp (mixed-key i)))"
+      "      (if (and (u64= lo exp) (u64= la (u64+ exp (u64 7))) (fx= ox i)) (check-mixed-iv! p (fx+ i 1) n) nil))))"
+      "(def- test-intervals! () -> bool (!io !ffi)"
+      "  (let ((iv (c-calloc 512 24)) (oh (c-calloc 16 1)))"
+      "    (fill-rev-iv! iv 0 512)"
+      "    (c-iv-sort iv 512)"
+      "    (chk! \"MSD radix sort 512 >2^63\" (check-sorted-iv! iv 0 512))"
+      "    (fill-mixed-iv! iv 0 16) (c-iv-sort iv 16)"
+      "    (chk! \"MSD radix mixed-64b n=16 (isort cutoff)\" (check-mixed-iv! iv 0 16))"
+      "    (fill-mixed-iv! iv 0 17) (c-iv-sort iv 17)"
+      "    (chk! \"MSD radix mixed-64b n=17 (radix path)\" (check-mixed-iv! iv 0 17))"
+      "    (set-iv! iv 0 (u64 100) (u64 150) -1) (set-iv! iv 1 (u64 120) (u64 200) -1)"
+      "    (set-iv! iv 2 (u64 200) (u64 250) -1) (set-iv! iv 3 (u64 251) (u64 260) -1)"
+      "    (set-iv! iv 4 (u64- (umax) (u64 10)) (umax) -1)"
+      "    (c-iv-sort iv 5)"
+      "    (let ((m (c-iv-merge iv 5)))"
+      "      (chk! \"merge count=3\" (fx= m 3))"
+      "      (chk! \"merge[0]=[100,250]\" (and (u64= (ffi-read-u64 iv 0) (u64 100)) (u64= (ffi-read-u64 iv 8) (u64 250))))"
+      "      (chk! \"merge[1]=[251,260]\" (and (u64= (ffi-read-u64 iv 24) (u64 251)) (u64= (ffi-read-u64 iv 32) (u64 260))))"
+      "      (chk! \"bsearch edges\" (and (fx= (c-bsearch iv m (u64 1) (u64 99)) 0)"
+      "                                 (fx= (c-bsearch iv m (u64 99) (u64 100)) 1)"
+      "                                 (fx= (c-bsearch iv m (u64 250) (u64 250)) 1)"
+      "                                 (fx= (c-bsearch iv m (u64 261) (u64- (umax) (u64 11))) 0)"
+      "                                 (fx= (c-bsearch iv m (umax) (umax)) 1)"
+      "                                 (fx= (c-bsearch iv 0 (u64 100) (u64 200)) 0))))"
+      "    ;; Two overlapping inputs + 4 outputs: out0 overlaps in0, out1 disjoint, out2 & out3 overlap each other."
+      "    (set-iv! iv 0 (u64 100) (u64 140) -1) (set-iv! iv 1 (u64 120) (u64 160) -1)"
+      "    (set-iv! iv 2 (u64 150) (u64 170) 0)  (set-iv! iv 3 (u64 200) (u64 220) 1)"
+      "    (set-iv! iv 4 (u64 300) (u64 330) 2)  (set-iv! iv 5 (u64 320) (u64 350) 3)"
+      "    (c-iv-mark iv 6 oh 4)"
+      "    (chk! \"mark overlaps\" (and (fx= (ffi-read-u8 oh 0) 1) (fx= (ffi-read-u8 oh 1) 0)"
+      "                               (fx= (ffi-read-u8 oh 2) 1) (fx= (ffi-read-u8 oh 3) 1)))"
+      "    (c-free iv) (c-free oh)) t)")
+    "\n"))
+
+;; Tests MiB env parsing, pool-trim decision math, buffer/arg/DLPack validation, planners, and ref compact.
+(def- driver-part3 () -> str
+  (string-join
+    (list
+      "(def- test-env-and-val! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 128 1)) (s2 (c-calloc 128 1)) (ob (c-calloc 4 8)) (oe (c-calloc 8 1)))"
+      "    (chk! \"mb null\" (and (fx= (c-parse-mb (u64 0) (u64 64) (umax) ob oe) 1)"
+      "                         (u64= (ffi-read-u64 ob 0) (u64-shl (u64 64) (u64 20))) (fx= (ffi-read-u8 oe 0) 0)))"
+      "    (chk! \"mb null ob\" (fx= (c-parse-mb (u64 0) (u64 64) (umax) (u64 0) oe) 0))"
+      "    (write-cstr! sb \"  +128\" 0 6)"
+      "    (chk! \"mb +128\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
+      "                         (u64= (ffi-read-u64 ob 0) (u64-shl (u64 128) (u64 20))) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (write-cstr! sb \"-0\" 0 2)"
+      "    (chk! \"mb -0\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
+      "                       (u64= (ffi-read-u64 ob 0) (u64 0)) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (write-cstr! sb \"-1\" 0 2)"
+      "    (chk! \"mb -1\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 0) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    (write-cstr! sb \"42 \" 0 3)"
+      "    (chk! \"mb trail ws fallback\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 1)"
+      "                                      (u64= (ffi-read-u64 ob 0) (u64-shl (u64 64) (u64 20))) (fx= (ffi-read-u8 oe 0) 0)))"
+      "    (write-cstr! sb \"99999999999999999999999\" 0 23)"
+      "    (chk! \"mb huge ovf\" (and (fx= (c-parse-mb sb (u64 64) (umax) ob oe) 0) (fx= (ffi-read-u8 oe 0) 1)))"
+      "    ;; Pool trim decisions: under soft -> 0, explicit 0 -> 1, above hard -> 1, mid -> 2."
+      "    (write-cstr! sb \"-1\" 0 2)"
+      "    (chk! \"trim disabled\" (fx= (c-trim-dec (u64-shl (u64 4096) (u64 20)) sb (u64 0) (umax) ob) 0))"
+      "    (write-cstr! sb \"0\" 0 1)"
+      "    (chk! \"trim explicit 0\" (fx= (c-trim-dec (u64 1) sb (u64 0) (umax) ob) 1))"
+      "    (write-cstr! sb \"1024\" 0 4) (write-cstr! s2 \"2048\" 0 4)"
+      "    (chk! \"trim mid -> 2\" (and (fx= (c-trim-dec (u64-shl (u64 2048) (u64 20)) sb s2 (umax) ob) 2)"
+      "                               (u64= (ffi-read-u64 ob 0) (u64-shl (u64 1024) (u64 20)))"
+      "                               (u64= (ffi-read-u64 ob 8) (u64-shl (u64 2048) (u64 20)))))"
+      "    (chk! \"trim >6x -> 1\" (fx= (c-trim-dec (u64-shl (u64 7000) (u64 20)) sb s2 (umax) ob) 1))"
+      "    ;; Buffer & RtDlPtrArg validation."
+      "    (chk! \"buf ok\" (and (fx= (c-val-buf 0 (u64 4) (u64 256) (umax) ob) 0) (u64= (ffi-read-u64 ob 0) (u64 16))))"
+      "    (chk! \"buf bad dt/neg\" (and (fx= (c-val-buf 10 (u64 1) (u64 8) (umax) ob) -1)"
+      "                                (fx= (c-val-buf 0 (u64-shl (u64 1) (u64 63)) (u64 8) (umax) ob) -1)))"
+      "    (chk! \"buf >64GiB\" (fx= (c-val-buf 9 (u64+ (u64-shl (u64 64) (u64 30)) (u64 1)) (u64 8) (umax) ob) -2))"
+      "    (chk! \"buf null/align/rng\" (and (fx= (c-val-buf 0 (u64 1) (u64 0) (umax) ob) -3)"
+      "                                    (fx= (c-val-buf 0 (u64 1) (u64 258) (umax) ob) -4)"
+      "                                    (fx= (c-val-buf 9 (u64 4) (u64- (umax) (u64 2)) (umax) ob) -5)))"
+      "    (let ((args (c-calloc 3 24)) (bad (c-calloc 1 4)))"
+      "      (set-arg! args 0 (u64 256) (u64 8) 0 0) (set-arg! args 1 (u64 514) (u64 4) 0 0)"
+      "      (chk! \"args bad idx=1\" (and (fx= (c-val-args args 2 (umax) ob bad) -4) (fx= (ffi-read-i32 bad 0) 1)))"
+      "      (c-free args) (c-free bad))"
+      "    (c-free sb) (c-free s2) (c-free ob) (c-free oe)) t)")
+    "\n"))
+
+;; Tests DLPack tensor validation, candidate/ref/static planners, and ref compaction.
+(def- driver-part4 () -> str
+  (string-join
+    (list
+      "(def- test-dlpack-and-planners! () -> bool (!io !ffi)"
+      "  (let ((ts (c-calloc 1 48)) (shp (c-calloc 4 8)) (strd (c-calloc 4 8)) (meta (c-calloc 4 8)))"
+      "    ;; Valid 2x3 f32 with explicit row-major strides (3, 1)."
+      "    (ffi-write-i32 ts 16 2) (ffi-write-u8 ts 20 2) (ffi-write-u8 ts 21 32) (ffi-write-u8 ts 22 1) (ffi-write-u8 ts 23 0)"
+      "    (ffi-write-u64 ts 24 shp) (ffi-write-u64 ts 32 strd)"
+      "    (ffi-write-u64 shp 0 (u64 2)) (ffi-write-u64 shp 8 (u64 3))"
+      "    (ffi-write-u64 strd 0 (u64 3)) (ffi-write-u64 strd 8 (u64 1))"
+      "    (chk! \"dlp pre ok\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 0) (u64 0)) (u64= (ffi-read-u64 meta 8) (u64 6))))"
+      "    (ffi-write-u64 strd 0 (u64 4)) (chk! \"dlp non-contig\" (fx= (c-val-pre ts meta) -4))"
+      "    (ffi-write-u64 shp 0 (u64 0)) (chk! \"dlp 0-elem skips strides\" (and (fx= (c-val-pre ts meta) 0) (u64= (ffi-read-u64 meta 8) (u64 0))))"
+      "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 31))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 32)))"
+      "    (chk! \"dlp i64 prod ovf 2^31*2^32\" (fx= (c-val-pre ts meta) -3))"
+      "    ;; Adversarial 61-bit fixnum wraparound / cross-term overflow shapes (must fail closed with -3, never 0 or SIGILL)."
+      "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 61))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 31)))"
+      "    (chk! \"dlp i64 prod ovf 2^61*2^31\" (fx= (c-val-pre ts meta) -3))"
+      "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 62))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 31)))"
+      "    (chk! \"dlp i64 prod ovf 2^62*2^31\" (fx= (c-val-pre ts meta) -3))"
+      "    (ffi-write-u64 shp 0 (u64+ (u64-shl (u64 1) (u64 62)) (u64 1))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 31)))"
+      "    (chk! \"dlp i64 prod ovf (2^62+1)*2^31\" (fx= (c-val-pre ts meta) -3))"
+      "    (ffi-write-u64 shp 0 (u64-shl (u64 1) (u64 62))) (ffi-write-u64 shp 8 (u64-shl (u64 1) (u64 30)))"
+      "    (chk! \"dlp i64 prod ovf 2^62*2^30\" (fx= (c-val-pre ts meta) -3))"
+      "    (ffi-write-u8 ts 20 9) (chk! \"dlp bad dt\" (fx= (c-val-pre ts meta) -2))"
+      "    (ffi-write-i32 ts 16 9) (chk! \"dlp bad ndim\" (fx= (c-val-pre ts meta) -1))"
+      "    (chk! \"dlp addr ok/ovf/align\" (and (fx= (c-val-addr (u64 1024) (u64 16) 0 (u64 4) meta) 0)"
+      "                                       (u64= (ffi-read-u64 meta 0) (u64 1040))"
+      "                                       (fx= (c-val-addr (u64 0) (u64 0) 0 (u64 4) meta) -1)"
+      "                                       (fx= (c-val-addr (u64- (umax) (u64 3)) (u64 8) 0 (u64 4) meta) -2)"
+      "                                       (fx= (c-val-addr (u64 1024) (u64 2) 0 (u64 4) meta) -3)))"
+      "    (c-free ts) (c-free shp) (c-free strd) (c-free meta))"
+      "  ;; Candidate planner (0, 1, >=2), ref filter (O(n+m) sweep), static inputs (O(n+m) sweep), and ref compact/grow."
+      "  (let ((ir (c-calloc 64 16)) (or_ (c-calloc 64 16)) (cm (c-calloc 64 1)) (iv (c-calloc 128 24))"
+      "        (fi (c-calloc 64 24)) (ion (c-calloc 2 8)) (onc (c-calloc 2 8)))"
+      "    (set-rng! ir 0 (u64 4096) (u64 256))"
+      "    (set-rng! or_ 0 (u64 8192) (u64 256)) (ffi-write-u8 cm 0 1)"
+      "    (chk! \"cand=1 disjoint\" (fx= (c-plan-cand ir 1 or_ 1 cm iv) 0))"
+      "    (set-rng! or_ 0 (u64 4096) (u64 256)) (ffi-write-u8 cm 0 1)"
+      "    (chk! \"cand=1 overlaps in\" (and (fx= (c-plan-cand ir 1 or_ 1 cm iv) -1) (fx= (ffi-read-u8 cm 0) 0)))"
+      "    ;; >=2 candidates: out0 overlaps in0, out1 disjoint, out2 overlaps unaligned out3, out4 disjoint -> ref knocks out4."
+      "    (set-rng! or_ 0 (u64 4096) (u64 256)) (set-rng! or_ 1 (u64 8192) (u64 256))"
+      "    (set-rng! or_ 2 (u64 12288) (u64 256)) (set-rng! or_ 3 (u64 12300) (u64 16))"
+      "    (set-rng! or_ 4 (u64 16384) (u64 256))"
+      "    (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1) (ffi-write-u8 cm 2 1) (ffi-write-u8 cm 3 1) (ffi-write-u8 cm 4 1)"
+      "    (chk! \"cand>=2 mode=-2\" (fx= (c-plan-cand ir 1 or_ 5 cm iv) -2))"
+      "    (chk! \"cand>=2 mask\" (and (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1)"
+      "                              (fx= (ffi-read-u8 cm 2) 0) (fx= (ffi-read-u8 cm 3) 0) (fx= (ffi-read-u8 cm 4) 1)))"
+      "    (set-iv! iv 0 (u64 16384) (u64 16639) -1)"
+      "    (chk! \"filt refs kept=1\" (and (fx= (c-filt-refs or_ 5 cm iv 1 fi) 1)"
+      "                                  (fx= (ffi-read-u8 cm 1) 1) (fx= (ffi-read-u8 cm 4) 0)))"
+      "    ;; Multi-ref two-pointer sweep: forces advancing past ref0 and ref1 before hitting ref1 and ref2."
+      "    (set-iv! iv 0 (u64 2048) (u64 2303) -1) (set-iv! iv 1 (u64 8192) (u64 8447) -1) (set-iv! iv 2 (u64 24576) (u64 24831) -1)"
+      "    (set-rng! or_ 0 (u64 24640) (u64 64)) (set-rng! or_ 1 (u64 4096) (u64 64))"
+      "    (set-rng! or_ 2 (u64 8256) (u64 64)) (set-rng! or_ 3 (u64 12288) (u64 64))"
+      "    (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1) (ffi-write-u8 cm 2 1) (ffi-write-u8 cm 3 1)"
+      "    (chk! \"filt refs multi-advance kept=2\""
+      "          (and (fx= (c-filt-refs or_ 4 cm iv 3 fi) 2)"
+      "               (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1)"
+      "               (fx= (ffi-read-u8 cm 2) 0) (fx= (ffi-read-u8 cm 3) 1)))"
+      "    ;; Static inputs: in0 overlaps out0, in1 disjoint, in2 empty static stays armed."
+      "    (set-rng! or_ 0 (u64 4096) (u64 256)) (set-rng! or_ 1 (u64 8192) (u64 256))"
+      "    (set-rng! or_ 2 (u64 12288) (u64 256)) (set-rng! or_ 3 (u64 12300) (u64 16)) (set-rng! or_ 4 (u64 16384) (u64 256))"
+      "    (set-rng! ir 0 (u64 4096) (u64 64)) (set-rng! ir 1 (u64 20480) (u64 64)) (set-rng! ir 2 (u64 4096) (u64 0))"
+      "    (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1) (ffi-write-u8 cm 2 1)"
+      "    (chk! \"static plan kept=2\" (and (fx= (c-plan-stat ir 3 or_ 5 cm iv) 2)"
+      "                                    (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 1) (fx= (ffi-read-u8 cm 2) 1)))"
+      "    ;; Equal-lo tie-break stress for static 2-pass sweep (in0.lo == out0.lo, in1 extends across out1.lo)."
+      "    (set-rng! or_ 0 (u64 8192) (u64 64)) (set-rng! or_ 1 (u64 12288) (u64 64))"
+      "    (set-rng! ir 0 (u64 8192) (u64 16)) (set-rng! ir 1 (u64 12240) (u64 80)) (set-rng! ir 2 (u64 16384) (u64 64))"
+      "    (ffi-write-u8 cm 0 1) (ffi-write-u8 cm 1 1) (ffi-write-u8 cm 2 1)"
+      "    (chk! \"static tie+bwd kept=1\" (and (fx= (c-plan-stat ir 3 or_ 2 cm iv) 1)"
+      "                                       (fx= (ffi-read-u8 cm 0) 0) (fx= (ffi-read-u8 cm 1) 0) (fx= (ffi-read-u8 cm 2) 1)))"
+      "    (c-free fi)"
+      "    ;; Ref compact/grow: 4 overlapping -> compacts to 1 (0 bytes grow); 4 disjoint -> grows to 8 (192 B)."
+      "    (set-iv! iv 0 (u64 100) (u64 200) -1) (set-iv! iv 1 (u64 150) (u64 250) -1)"
+      "    (set-iv! iv 2 (u64 120) (u64 180) -1) (set-iv! iv 3 (u64 200) (u64 300) -1)"
+      "    (ffi-write-u64 ion 0 (u64 4))"
+      "    (chk! \"ref compact no grow\" (and (u64= (c-ref-cap iv ion (u64 4) onc) (u64 0)) (u64= (ffi-read-u64 ion 0) (u64 1))))"
+      "    (set-iv! iv 0 (u64 10) (u64 19) -1) (set-iv! iv 1 (u64 30) (u64 39) -1)"
+      "    (set-iv! iv 2 (u64 50) (u64 59) -1) (set-iv! iv 3 (u64 70) (u64 79) -1)"
+      "    (ffi-write-u64 ion 0 (u64 4))"
+      "    (chk! \"ref disjoint grow\" (and (u64= (c-ref-cap iv ion (u64 4) onc) (u64 192)) (u64= (ffi-read-u64 onc 0) (u64 8))))"
+      "    (ffi-write-u64 ion 0 (u64-shl (u64 1) (u64 62)))"
+      "    (chk! \"ref cap ovf\" (u64= (c-ref-cap iv ion (u64-shl (u64 1) (u64 62)) onc) (umax)))"
+      "    (c-free ir) (c-free or_) (c-free cm) (c-free iv) (c-free ion) (c-free onc)) t)"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-dtypes-and-ranges!)"
+      "  (test-intervals!)"
+      "  (test-env-and-val!)"
+      "  (test-dlpack-and-planners!)"
+      "  (print \"[PASS] m18_wave5_dlpack_fs: all 21 freestanding leaves verified\") 0)")
+    "\n"))
+
+;; Live integration driver exercising alien_ml_dlpack_* through libalien_ml_rt.so.
+(def- lib-integration-src () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c ffi-create \"alien_ml_ffi_create\" ((be c-ptr) (th i32)) -> c-ptr)"
+      "(extern-c ffi-destroy \"alien_ml_ffi_destroy\" ((st c-ptr)) -> i32)"
+      "(extern-c ffi-free \"alien_ml_ffi_free\" ((st c-ptr) (h u64)) -> i32)"
+      "(extern-c ffi-last-err \"alien_ml_ffi_last_error\" () -> c-ptr)"
+      "(extern-c ffi-rpc \"alien_ml_ffi_rpc\" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)"
+      "(extern-c dlp-ver \"alien_ml_dlpack_abi_version\" () -> u32)"
+      "(extern-c dlp-from \"alien_ml_dlpack_from_dlpack\" ((st c-ptr) (mt c-ptr) (own i32) (oh c-ptr)) -> i32)"
+      "(extern-c dlp-run \"alien_ml_dlpack_plan_run_ptrs\" ((st c-ptr) (pid i64) (cu u64) (ni i32) (in_ c-ptr) (no i32) (out_ c-ptr) (fl u32)) -> i32)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- cstr-eq-loop ((p int) (s str) (i i64) (n i64)) -> bool !ffi"
+      "  (cond ((fx>= i n) (fx= (ffi-read-u8 p n) 0)) ((not (fx= (ffi-read-u8 p i) (byte s i))) nil) (t (cstr-eq-loop p s (fx+ i 1) n))))"
+      "(def- chk-err! ((label str) (want str)) -> bool (!io !ffi)"
+      "  (let ((p (ffi-last-err))) (chk! label (and (not (u64= p (u64 0))) (cstr-eq-loop p want 0 (len want))))))"
+      "(def- wcs! ((p int) (s str) (i i64) (n i64)) -> bool !ffi"
+      "  (if (fx>= i n) (progn (ffi-write-u8 p n 0) t) (progn (ffi-write-u8 p i (byte s i)) (wcs! p s (fx+ i 1) n))))"
+      "(def- skip-sp ((buf int) (off i64) (lim i64) (spaces i64)) -> i64 !ffi"
+      "  (if (or (fx>= off lim) (fx<= spaces 0)) off"
+      "    (skip-sp buf (fx+ off 1) lim (if (fx= (ffi-read-u8 buf off) 32) (fx- spaces 1) spaces))))"
+      "(def- parse-dec ((buf int) (off i64) (lim i64) (acc i64)) -> i64 !ffi"
+      "  (if (fx>= off lim) acc"
+      "    (let ((c (ffi-read-u8 buf off)))"
+      "      (if (and (fx>= c 48) (fx<= c 57)) (parse-dec buf (fx+ off 1) lim (fx+ (fx* acc 10) (fx- c 48))) acc))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (chk! \"dlpack abi v1\" (fx= (dlp-ver) 1))"
+      "  (let ((be (c-calloc 8 1)) (mt (c-calloc 1 64)) (shp (c-calloc 2 8))"
+      "        (strd (c-calloc 2 8)) (buf (c-calloc 16 4)) (oh (c-calloc 1 8))"
+      "        (cmd (c-calloc 256 1)) (rsp (c-calloc 256 1)) (olen (c-calloc 1 8))"
+      "        (ia (c-calloc 2 24)) (oa (c-calloc 1 24)))"
+      "    (wcs! be \"cpu\" 0 3)"
+      "    (let ((st (ffi-create be 1)))"
+      "      (chk! \"ffi create cpu\" (not (u64= st (u64 0))))"
+      "      ;; Valid CPU f32 DLPack import."
+      "      (ffi-write-u64 mt 0 buf) (ffi-write-i32 mt 8 1) (ffi-write-i32 mt 12 0) (ffi-write-i32 mt 16 1)"
+      "      (ffi-write-u8 mt 20 2) (ffi-write-u8 mt 21 32) (ffi-write-u8 mt 22 1) (ffi-write-u8 mt 23 0)"
+      "      (ffi-write-u64 mt 24 shp) (ffi-write-u64 shp 0 (u64 4))"
+      "      (chk! \"from_dlpack ok\" (and (fx= (dlp-from st mt 0 oh) 0) (not (u64= (ffi-read-u64 oh 0) (u64 0)))))"
+      "      (ffi-free st (ffi-read-u64 oh 0))"
+      "      ;; Verify exact original public diagnostic strings across all pre-validation & address error branches."
+      "      (ffi-write-u64 mt 40 (u64 2))"
+      "      (chk! \"from_dlpack misaligned\" (fx= (dlp-from st mt 0 oh) -1))"
+      "      (chk-err! \"err misaligned\" \"ERR_INVALID_ARG misaligned DLPack data pointer\")"
+      "      (ffi-write-u64 mt 0 (u64 0)) (ffi-write-u64 mt 40 (u64 0))"
+      "      (chk! \"from_dlpack null data\" (fx= (dlp-from st mt 0 oh) -1))"
+      "      (chk-err! \"err null data\" \"ERR_INVALID_ARG NULL DLPack data pointer\")"
+      "      (ffi-write-u64 mt 0 buf) (ffi-write-u64 mt 40 (u64- (u64 0) (u64 1)))"
+      "      (chk! \"from_dlpack offset overflow\" (fx= (dlp-from st mt 0 oh) -1))"
+      "      (chk-err! \"err offset overflow\" \"ERR_INVALID_ARG DLPack byte_offset overflow\")"
+      "      (ffi-write-u64 mt 40 (u64 0)) (ffi-write-u64 mt 32 strd) (ffi-write-u64 strd 0 (u64 2))"
+      "      (let ((rc-nc (dlp-from st mt 0 oh)))"
+      "        (chk! (cat \"from_dlpack non-contig got=\" (str rc-nc)) (fx= rc-nc -9)))"
+      "      (chk-err! \"err non-contig\" \"ERR_UNSUPPORTED non-contiguous DLPack tensor\")"
+      "      (ffi-write-u64 mt 32 (u64 0)) (ffi-write-u64 shp 0 (u64- (u64 0) (u64 1)))"
+      "      (chk! \"from_dlpack neg shape\" (fx= (dlp-from st mt 0 oh) -1))"
+      "      (chk-err! \"err neg shape\" \"ERR_INVALID_ARG negative or overflowing DLPack shape\")"
+      "      (ffi-write-u64 shp 0 (u64 4)) (ffi-write-i32 mt 16 9)"
+      "      (chk! \"from_dlpack bad ndim\" (fx= (dlp-from st mt 0 oh) -1))"
+      "      (chk-err! \"err bad ndim\" \"ERR_INVALID_ARG invalid DLPack ndim or shape\")"
+      "      (ffi-write-i32 mt 16 1) (ffi-write-u8 mt 20 9)"
+      "      (chk! \"from_dlpack bad dtype\" (fx= (dlp-from st mt 0 oh) -8))"
+      "      (chk-err! \"err bad dtype\" \"ERR_BAD_DTYPE unsupported DLPack dtype\")"
+      "      ;; Create 1-op CPU add plan via V1 RPC and execute through alien_ml_dlpack_plan_run_ptrs."
+      "      (let ((ps \"V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1\"))"
+      "        (wcs! cmd ps 0 (len ps))"
+      "        (chk! \"PLAN_CREATE_INLINE\" (fx= (ffi-rpc st cmd (u64 (len ps)) rsp (u64 256) olen) 0))"
+      "        (let* ((rl (ffi-read-i64 olen 0)) (p0 (skip-sp rsp 0 rl 2)) (pid (parse-dec rsp p0 rl 0))"
+      "               (in0 buf) (in1 (u64+ buf (u64 16))) (out0 (u64+ buf (u64 32))))"
+      "          (chk! \"pid > 0\" (fx> pid 0))"
+      "          (ffi-write-i32 in0 0 (f64->f32-bits 1.5)) (ffi-write-i32 in0 4 (f64->f32-bits 2.5))"
+      "          (ffi-write-i32 in1 0 (f64->f32-bits 3.0)) (ffi-write-i32 in1 4 (f64->f32-bits 4.0))"
+      "          (ffi-write-u64 ia 0 in0) (ffi-write-u64 ia 8 (u64 2)) (ffi-write-i32 ia 16 0)"
+      "          (ffi-write-u64 ia 24 in1) (ffi-write-u64 ia 32 (u64 2)) (ffi-write-i32 ia 40 0)"
+      "          (ffi-write-u64 oa 0 out0) (ffi-write-u64 oa 8 (u64 2)) (ffi-write-i32 oa 16 0)"
+      "          (chk! \"plan_run_ptrs cpu ok\" (fx= (dlp-run st pid (u64 0) 2 ia 1 oa 0) 0))"
+      "          (chk! \"plan_run_ptrs val[0]=4.5\" (fx= (ffi-read-i32 out0 0) (f64->f32-bits 4.5)))"
+      "          (chk! \"plan_run_ptrs val[1]=6.5\" (fx= (ffi-read-i32 out0 4) (f64->f32-bits 6.5)))"
+      "          (ffi-write-u64 oa 0 (u64+ out0 (u64 2)))"
+      "          (chk! \"plan_run_ptrs misaligned\" (fx= (dlp-run st pid (u64 0) 2 ia 1 oa 0) -1))"
+      "          (chk-err! \"err ptr misaligned\" \"ERR_INVALID_ARG misaligned pointer on output[0]\")))"
+      "      (ffi-destroy st))"
+      "    (c-free be) (c-free mt) (c-free shp) (c-free strd) (c-free buf)"
+      "    (c-free oh) (c-free cmd) (c-free rsp) (c-free olen) (c-free ia) (c-free oa))"
+      "  (print \"[PASS] m18_wave5_dlpack_fs: live libalien_ml_rt.so DLPack integration verified\") 0)")
+    "\n"))
+
+;; Audits that libso exports zero dlp_as_* dynamic symbols (skipping honestly if nm is unavailable, failing closed if nm errors).
+(def- audit-lib-visibility! ((nm-bin (? str)) (libso str)) -> bool (!io !exec)
+  (if (null nm-bin)
+    (progn (print "[SKIP] m18_wave5_dlpack_fs: nm not found (skipping dynsym visibility audit)") t)
+    (let* ((r1 (sh/exec-cmd (list nm-bin "-D" "--defined-only" libso) ""))
+           (r (if (fx= (at r1 0) 0) r1 (sh/exec-cmd (list nm-bin "-gU" libso) ""))))
+      (cond
+        ((not (fx= (at r 0) 0))
+         (error (cat "FAIL: nm dynsym audit failed for " libso ": " (at r 2))))
+        ((s/contains (at r 1) "dlp_as_")
+         (error (cat "FAIL: libalien_ml_rt.so leaked dlp_as_* dynsym: " libso)))
+        (t
+         (print "[PASS] m18_wave5_dlpack_fs: 0 leaked dlp_as_* dynsyms in libalien_ml_rt.so")
+         t)))))
+
+;; Compiles rt_dlpack_leaves.o (--hidden), checks nm -u is 100% empty, runs the direct C-ABI leaf suite,
+;; and runs the live libalien_ml_rt.so integration check (failing closed if ALIEN_ML_RT_LIBDIR is set and missing).
+(def- run-all! ((cc-cmd (list str)) (alien str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((target (ch/host-target))
+         (leaf-o (sh/path-join tmp "rt_dlpack_leaves.o"))
+         (r1 (sh/exec-cmd (list alien "--target" target "--lib" "--freestanding" "--hidden" "-O2" "--caps" "ffi" "--verify-ir"
+                                "--lib-dir" "lib" "--out-obj" leaf-o
+                                "--file" "ext/ml/kernels/rt_dlpack_leaves.aln") ""))
+         (_c1 (if (fx= (at r1 0) 0) t (error (cat "build rt_dlpack_leaves.o failed: " (at r1 1) (at r1 2)))))
+         (nm-bin (sh/which "nm"))
+         (_nm (if (null nm-bin)
+                (print "[SKIP] m18_wave5_dlpack_fs: nm not found (skipping nm -u check)")
+                (let ((rn (sh/exec-cmd (list nm-bin "-u" leaf-o) "")))
+                  (if (and (fx= (at rn 0) 0) (fx= (len (s/trim (at rn 1))) 0))
+                    (print "[PASS] m18_wave5_dlpack_fs: nm -u rt_dlpack_leaves.o is 100% empty")
+                    (error (cat "FAIL: rt_dlpack_leaves.o has undefined symbols: " (at rn 1)))))))
+         (drv-aln (sh/path-join tmp "dlpack_fs_drv.aln"))
+         (drv-o (sh/path-join tmp "dlpack_fs_drv.o"))
+         (drv-bin (sh/path-join tmp "dlpack_fs_drv"))
+         (_w1 (write-file drv-aln (string-join (list (driver-preamble) (driver-part1) (driver-part2) (driver-part3) (driver-part4)) "\n")))
+         (r2 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+         (_c2 (if (fx= (at r2 0) 0) t (error (cat "compile drv failed: " (at r2 1) (at r2 2)))))
+         (r3 (sh/exec-cmd (append cc-cmd (list "-O2" drv-o leaf-o "-lpthread" "-ldl" "-lm" "-o" drv-bin)) ""))
+         (_c3 (if (fx= (at r3 0) 0) t (error (cat "link drv failed: " (at r3 1) (at r3 2)))))
+         (r4 (sh/exec-cmd (list drv-bin) "")))
+    (if (fx> (len (at r4 1)) 0) (print (s/trim-right (at r4 1))) nil)
+    (if (not (fx= (at r4 0) 0))
+      (error (cat "run drv failed rc=" (str (at r4 0)) " out=" (at r4 1) " err=" (at r4 2)))
+      (let* ((skip-live (equal (sh/getenv "ALIEN_ML_RT_SKIP_LIVE") "1"))
+             (env-ld (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+             (explicit-ld (and (stringp env-ld) (fx> (len env-ld) 0)))
+             (libdir (if explicit-ld env-ld "ext/ml/build"))
+             (libso (sh/path-join libdir "libalien_ml_rt.so")))
+        (cond
+          (skip-live
+           (print "[SKIP] m18_wave5_dlpack_fs: live libalien_ml_rt.so check skipped (ALIEN_ML_RT_SKIP_LIVE=1)") t)
+          ((and explicit-ld (not (sh/file-p libso)))
+           (error (cat "FAIL: ALIEN_ML_RT_LIBDIR set but missing libalien_ml_rt.so: " libso)))
+          ((not (sh/file-p libso))
+           (print (cat "[SKIP] m18_wave5_dlpack_fs: live libalien_ml_rt.so check (" libso " not built)")) t)
+          (t
+           (let* ((abs-ld (sh/realpath libdir))
+                  (abs-so (sh/path-join abs-ld "libalien_ml_rt.so"))
+                  (_vis (audit-lib-visibility! nm-bin abs-so))
+                  (int-aln (sh/path-join tmp "dlpack_lib_int.aln"))
+                  (int-o (sh/path-join tmp "dlpack_lib_int.o"))
+                  (int-bin (sh/path-join tmp "dlpack_lib_int"))
+                  (_w2 (write-file int-aln (lib-integration-src)))
+                  (i1 (sh/exec-cmd (list alien "--target" target "-O2" "--lib-dir" "lib" "--file" int-aln "--out-obj" int-o) ""))
+                  (_ci1 (if (fx= (at i1 0) 0) t (error (cat "compile int drv failed: " (at i1 1) (at i1 2)))))
+                  ;; Link libalien_ml_rt.so directly by path for Linux + Darwin Mach-O portability.
+                  (i2 (sh/exec-cmd (append cc-cmd (list "-O2" int-o abs-so (cat "-Wl,-rpath," abs-ld)
+                                                        "-lpthread" "-ldl" "-lm" "-o" int-bin)) ""))
+                  (_ci2 (if (fx= (at i2 0) 0) t (error (cat "link int drv failed: " (at i2 1) (at i2 2)))))
+                  (i3 (sh/exec-env (list (cons "LD_LIBRARY_PATH" abs-ld) (cons "DYLD_LIBRARY_PATH" abs-ld))
+                                   (list int-bin) "")))
+             (if (fx> (len (at i3 1)) 0) (print (s/trim-right (at i3 1))) nil)
+             (if (fx= (at i3 0) 0) t (error (cat "run int drv failed rc=" (str (at i3 0)) " out=" (at i3 1) " err=" (at i3 2)))))))))))
+
+;; Entrypoint: runs the freestanding DLPack leaf unit suite and live libalien_ml_rt.so integration check.
+;; Honors DLPACK_CC / CC via cabi_harness and fails closed whenever live validation (ALIEN_ML_RT_LIBDIR) is requested.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((skip-live (equal (sh/getenv "ALIEN_ML_RT_SKIP_LIVE") "1"))
+         (env-ld (sh/getenv "ALIEN_ML_RT_LIBDIR"))
+         (req-live (and (not skip-live) (stringp env-ld) (fx> (len env-ld) 0)))
+         (alien (find-tool "alien")))
+    (match (ch/resolve-cc-cmd "DLPACK")
+      ((ch/CcErr msg) (error (cat "FAIL: m18_wave5_dlpack_fs_test: " msg)))
+      ((ch/CcMissing msg)
+       (if req-live
+         (error (cat "FAIL: m18_wave5_dlpack_fs_test: live validation requested but " msg))
+         (progn (print (cat "[SKIP] m18_wave5_dlpack_fs_test: " msg)) 0)))
+      ((ch/CcOk cc-cmd)
+       (cond
+         ((not (sh/exec-p alien))
+          (if req-live
+            (error (cat "FAIL: m18_wave5_dlpack_fs_test: live validation requested but alien not executable: " alien))
+            (progn (print "[SKIP] m18_wave5_dlpack_fs_test: build/alien not found") 0)))
+         (t
+          (sh/with-temp-dir "alien_m18_dlp_fs_" (lambda (tmp) (run-all! cc-cmd alien tmp)))
+          0))))))

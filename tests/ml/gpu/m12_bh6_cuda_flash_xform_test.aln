@@ -374,7 +374,7 @@
     (checked-exec (list al "-O2" "--lib-dir" "lib" "--file" "tests/ml/fixtures/m12_bh6_cuda_flash_xform_driver.aln"
                         "--out-obj" obj))
     (checked-exec (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                "tests/ml/m12_bh6_cuda_flash_xform_test.c" obj)
+                                "tests/ml/fixtures/m12_bh6_cuda_flash_xform_test.c" obj)
                           (append ov-flags (list "-o" bin "-ldl" "-lm" "-pthread"))))
     (let ((run (checked-exec (list bin so))))
       (if (fx< (string-find run "PASS: FlashAttention/XForm" 0) 0)

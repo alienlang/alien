@@ -104,7 +104,7 @@
     (strx/parse-int-strict s)))
 
 ;; ---------------------------------------------------------------------------
-;; Suite 1: All 9 torch.autograd golden suites (tests/ml/fixtures/m3a_golden.json)
+;; Suite 1: All 9 torch.autograd golden suites (tests/ml/fixtures/golden/m3a_golden.json)
 ;; ---------------------------------------------------------------------------
 
 ;; Tests one unary op's forward loss and backward gradient against m3a_golden.json.
@@ -947,7 +947,7 @@
 ;; Runs all M3a autograd hard-gate tests on cpu-pure and cpu-rt and checks zero leaked handles.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (print "=== M3a Autograd Test Suite ===")
-  (let* ((raw-json (read-file "tests/ml/fixtures/m3a_golden.json"))
+  (let* ((raw-json (read-file "tests/ml/fixtures/golden/m3a_golden.json"))
          (g (assert-ok "decode m3a_golden.json" (sjson/decode raw-json)))
          (rt-bin (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))
          (sess (assert-ok "rt-start cpu" (rt/rt-start rt-bin "cpu"))))

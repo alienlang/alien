@@ -1,0 +1,308 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_j.aln
+;;; Part P of the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c), the W31D R13 seals:
+;;; resource-free PLAN_FREE mid-capture (healthy and stuck) versus the CUDA-holding plan guards, live graph exec ownership at
+;;; stuck shutdown, and the P2P order event plus registered SHM teardown under stuck versus clean capture state.
+
+(module m21_rt_cuda_w31d_j
+  (import m21_rt_cuda_kit)
+  (import m21_rt_cuda_w31d_kit)
+  (export w31d-part-p!)
+
+  (extern-c x-mincore "mincore" ((a c-ptr) (n u64) (v c-ptr)) -> i32)
+
+  ;; The single-op inline plan every P1 plan is created from.
+  (def- plan-line () -> str "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1")
+
+  ;; rt_plan_holds_cuda(pl).
+  (def- holds-cuda? ((pl int)) -> bool (!io !ffi) (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn "rt_plan_holds_cuda") pl) 0)))
+
+  ;; rt_plan_cg_set_exec(rt, pl, ex).
+  (def- set-exec! ((rt int) (pl int) (ex int)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr c-ptr u64) -> void) (cfn "rt_plan_cg_set_exec") rt pl ex))
+
+  ;; rt_plan_free_with_cg(rt, pl) as a bool.
+  (def- free-with-cg ((rt int) (pl int)) -> bool (!io !ffi) (not (= (call-c-fn (c-fn (c-ptr c-ptr) -> u8) (cfn "rt_plan_free_with_cg") rt pl) 0)))
+
+  ;; Detaches plan id pid from rt->plans and rt->plan_mmap so a direct free never double-releases it.
+  (def- detach-plan! ((rt int) (pid i64)) -> any (!io !ffi)
+    (let ((i (fxand pid (- (kc "RT_MAX_PLANS") 1))))
+      (ffi-write-u64 (faddr rt "RtState.plans") (* 8 i) 0)
+      (fset! (elem rt "RtState.plan_mmap" "RtPlanMmapCache" i) "RtPlanMmapCache.plan_id" 0)))
+
+  ;; Installs the exec-destroy / free / stream-sync / event-destroy mimics with zeroed counters; returns the saved slots.
+  (def- mimics-on! ((rt int)) -> (vec int) (!io !ffi)
+    (let ((sv (vec (sth rt "cu.cuGraphExecDestroy") (sth rt "cu.cuMemFree_v2") (sth rt "cu.cuStreamSynchronize") (sth rt "cu.cuEventDestroy_v2"))))
+      (fptr! rt "RtState.cu.cuGraphExecDestroy" (hk "w31d_synth_exec_destroy"))
+      (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+      (gptr! "g_c6b_w31d_orig_stream_sync" 0)
+      (fptr! rt "RtState.cu.cuStreamSynchronize" (hk "w31d_count_stream_sync"))
+      (fptr! rt "RtState.cu.cuEventDestroy_v2" (hk "w31d_mock_ev_destroy"))
+      (gi! "g_c6b_w31d_exec_destroy_calls" 0)
+      (gi! "g_c6b_w31d_synth_free_calls" 0)
+      (gi! "g_c6b_w31d_stream_sync_calls" 0)
+      (gi! "g_c6b_w31d_ev_destroy_calls" 0)
+      sv))
+
+  ;; Restores the slots saved by mimics-on!.
+  (def- mimics-off! ((rt int) (sv (vec int))) -> any (!io !ffi)
+    (fptr! rt "RtState.cu.cuGraphExecDestroy" (at sv 0))
+    (fptr! rt "RtState.cu.cuMemFree_v2" (at sv 1))
+    (fptr! rt "RtState.cu.cuStreamSynchronize" (at sv 2))
+    (fptr! rt "RtState.cu.cuEventDestroy_v2" (at sv 3)))
+
+  ;; True iff all 4 mimic counters are 0.
+  (def- no-driver-calls? () -> bool (!io !ffi)
+    (and (= (gi "g_c6b_w31d_exec_destroy_calls") 0) (= (synth-frees) 0) (= (gi "g_c6b_w31d_stream_sync_calls") 0) (= (gi "g_c6b_w31d_ev_destroy_calls") 0)))
+
+  ;; Sets (poisoned, is_capturing, capture_stuck).
+  (def- flags! ((rt int) (pois i64) (cap i64) (stuck i64)) -> any (!io !ffi)
+    (stf! rt "poisoned" pois)
+    (stf! rt "cu.is_capturing" cap)
+    (stf! rt "cu.capture_stuck" stuck))
+
+  ;; P1 setup (lock + binding held) on the 4 plans ps = (h s c d) and the 5 fakes fs = (exec-c aev-c exec-d aev-d dsc-d):
+  ;; returns #(host-only armed).
+  (def- p1-arm ((rt int) (ps (list int)) (fs (list int))) -> (vec bool) (!io !ffi)
+    (let ((host-only (and (not (holds-cuda? (nth 0 ps))) (not (holds-cuda? (nth 1 ps))) (not (holds-cuda? (nth 2 ps))) (not (holds-cuda? (nth 3 ps)))))
+          (pc (nth 2 ps)) (pd (nth 3 ps)) (dsc (nth 4 fs)))
+      (set-exec! rt pc (nth 0 fs))
+      (fptr! pc "RtCompiledPlan.cg_async_ev" (nth 1 fs))
+      (set-exec! rt pd (nth 2 fs))
+      (fptr! pd "RtCompiledPlan.cg_async_ev" (nth 3 fs))
+      (fset! pd "RtCompiledPlan.cg_n_in" 1)
+      (fptr! pd "RtCompiledPlan.cg_in_bufs[0].dev_ptr" 1460468993)
+      (fptr! dsc "RtCudaScratch.ptr" 1460468994)
+      (fset! dsc "RtCudaScratch.bytes" 256)
+      (fptr! (fptr pd "RtCompiledPlan.ops") "RtPlanOp.dscratch" dsc)
+      (vec host-only (and (holds-cuda? pc) (holds-cuda? pd)))))
+
+  ;; P1b (lock + binding held): direct rt_plan_free_with_cg of the CUDA-holding plan d inside the healthy capture; returns
+  ;; #(cap-alive clean no-driver-calls unpoisoned).
+  (def- p1b ((rt int) (pid-h i64) (pid-d i64) (pd int)) -> (vec bool) (!io !ffi)
+    (let* ((alive (and (stb rt "cu.is_capturing") (not (stb rt "cu.capture_stuck")) (not (stb rt "poisoned")) (= (plan-lookup rt pid-h) 0)))
+           (sv (mimics-on! rt)))
+      (detach-plan! rt pid-d)
+      (let* ((clean (free-with-cg rt pd)) (quiet (no-driver-calls?))
+             (unp (and (not (stb rt "poisoned")) (stb rt "cu.is_capturing") (not (stb rt "cu.capture_stuck")))))
+        (mimics-off! rt sv)
+        (vec alive clean quiet unp))))
+
+  ;; P1c: wire PLAN_FREE of the CUDA-holding plan c mid-capture is refused and keeps exec + event (then drops the fakes).
+  (def- p1c! ((st int) (rb int) (armed bool) (pid-c i64) (pl-c int) (fs (list int))) -> bool (!io !ffi)
+    (let ((rej (and armed (rpc-ok? st "V1 6 CGRAPH_BEGIN" rb) (rpc-err? st (cat "V1 7 PLAN_FREE " (str pid-c)) rb "ERR_CAPTURE"))))
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (pc2 (if (= rt 0) 0 (plan-lookup rt pid-c)))
+             (kept (and (not (= pc2 0)) (= pc2 pl-c) (= (fptr pc2 "RtCompiledPlan.cg_exec") (nth 0 fs)) (= (fptr pc2 "RtCompiledPlan.cg_async_ev") (nth 1 fs)))))
+        (if (= pc2 0) nil (progn (set-exec! rt pc2 0) (fptr! pc2 "RtCompiledPlan.cg_async_ev" 0)))
+        (wb-unlock)
+        (check! (and rej kept) "W31D R13-P1c wire PLAN_FREE of a CUDA-holding plan mid-capture is refused (ERR_CAPTURE) and keeps its exec+event"))))
+
+  ;; P1d: under stuck capture (unpoisoned, then poisoned) the resource-free plan s is released by the wire verb and a fresh
+  ;; one by rt_plan_free_with_cg, both with 0 driver calls.
+  (def- p1d! ((st int) (rb int) (pid-s i64) (pl-s int)) -> bool (!io !ffi)
+    (let ((pid-s2 (op! st (plan-line) rb)))
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (pl-s2 (if (= rt 0) 0 (plan-lookup rt pid-s2)))
+             (armed (and (not (= rt 0)) (not (= pl-s 0)) (not (= pl-s2 0)) (not (stb rt "cu.is_capturing")) (not (stb rt "poisoned"))
+                         (= (plan-lookup rt pid-s) pl-s)))
+             (sv (if armed (mimics-on! rt) (vec 0 0 0 0))))
+        (if armed (flags! rt 0 0 1) nil)
+        (wb-unlock)
+        (let ((v (if armed (p1d-run st rb pid-s pid-s2 pl-s2 sv) (vec nil nil nil nil))))
+          (check! (and armed (at v 0) (at v 1) (at v 2) (at v 3))
+                  "W31D R13-P1d resource-free plan free under stuck capture (wire PLAN_FREE OK + rt_plan_free_with_cg true) with 0 driver calls")))))
+
+  ;; P1d second half: returns #(wire direct flags quiet) and restores a healthy session.
+  (def- p1d-run ((st int) (rb int) (pid-s i64) (pid-s2 i64) (pl-s2 int) (sv (vec int))) -> (vec bool) (!io !ffi)
+    (let ((wire (rpc-ok? st (cat "V1 8 PLAN_FREE " (str pid-s)) rb)))
+      (wb-lock)
+      (let ((rt (wb-find-rt st)))
+        (if (= rt 0)
+          (progn (wb-unlock) (vec nil nil nil nil))
+          (let ((w2 (and wire (= (plan-lookup rt pid-s) 0))))
+            (detach-plan! rt pid-s2)
+            (flags! rt 1 1 1)
+            (let* ((direct (free-with-cg rt pl-s2)) (fl (and (stb rt "poisoned") (stb rt "cu.is_capturing") (stb rt "cu.capture_stuck"))) (quiet (no-driver-calls?)))
+              (flags! rt 0 0 0)
+              (mimics-off! rt sv)
+              (wb-unlock)
+              (vec w2 direct fl quiet)))))))
+
+  ;; Drops the P1 plan d fakes when P1b never ran so teardown never hands them to the driver.
+  (def- p1-drop-d! ((st int) (pid-d i64) (pd int) (dsc int)) -> any (!io !ffi)
+    (wb-lock)
+    (let ((rt (wb-find-rt st)))
+      (if (and (not (= rt 0)) (= (plan-lookup rt pid-d) pd))
+        (progn (set-exec! rt pd 0) (fptr! pd "RtCompiledPlan.cg_async_ev" 0) (fset! pd "RtCompiledPlan.cg_n_in" 0)
+               (fptr! pd "RtCompiledPlan.cg_in_bufs[0].dev_ptr" 0) (fptr! dsc "RtCudaScratch.ptr" 0))
+        nil))
+    (wb-unlock))
+
+  ;; True iff no element of ps is 0.
+  (def- all-nz? ((ps (list int))) -> bool (cond ((null ps) t) ((= (car ps) 0) nil) (t (all-nz? (cdr ps)))))
+
+  ;; Looks up the 4 P1 plans under the lock and arms them; returns #(host-only armed (h s c d)).
+  (def- p1-setup ((st int) (pids (list i64)) (fs (list int))) -> (vec any) (!io !ffi)
+    (wb-lock)
+    (let* ((rt (wb-find-rt st))
+           (ps (if (= rt 0) (list 0 0 0 0) (list (plan-lookup rt (nth 0 pids)) (plan-lookup rt (nth 1 pids)) (plan-lookup rt (nth 2 pids)) (plan-lookup rt (nth 3 pids)))))
+           (v (if (and (not (= rt 0)) (all-nz? ps) (wb-bind rt)) (let ((x (p1-arm rt ps fs))) (wb-unbind rt) x) (vec nil nil))))
+      (wb-unlock)
+      (vec (at v 0) (at v 1) ps)))
+
+  ;; P1b under the lock when the wire free succeeded; returns #(cap-alive clean quiet unpoisoned ran).
+  (def- p1b-locked ((st int) (free-ok bool) (pid-h i64) (pid-d i64) (pd int)) -> (vec bool) (!io !ffi)
+    (wb-lock)
+    (let* ((rt (wb-find-rt st))
+           (v (if (and (not (= rt 0)) free-ok (wb-bind rt)) (let ((x (p1b rt pid-h pid-d pd))) (wb-unbind rt) (vec (at x 0) (at x 1) (at x 2) (at x 3) t))
+                  (vec nil t nil nil nil))))
+      (wb-unlock)
+      v))
+
+  ;; True iff rt is healthy (not poisoned, not capturing, not stuck).
+  (def- healthy? ((st int)) -> bool (!io !ffi)
+    (wb-lock)
+    (let* ((rt (wb-find-rt st)) (ok (and (not (= rt 0)) (not (stb rt "poisoned")) (not (stb rt "cu.is_capturing")) (not (stb rt "cu.capture_stuck")))))
+      (wb-unlock)
+      ok))
+
+  ;; P1: resource-free plans release mid-capture (healthy and stuck) without poisoning; CUDA-holding plans keep the guards.
+  (def- part-p1! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (rb (rb-new)))
+      (check! (not (= st 0)) "W31D R13-P1 create session")
+      (let* ((pids (list (op! st (plan-line) rb) (op! st (plan-line) rb) (op! st (plan-line) rb) (op! st (plan-line) rb)))
+             (fs (list (alloc! 1 32 "exec_c") (alloc! 1 32 "aev_c") (alloc! 1 32 "exec_d") (alloc! 1 32 "aev_d") (alloc! 1 (szof "RtCudaScratch") "dsc_d")))
+             (su (p1-setup st pids fs)) (armed (at su 1)) (ps (at su 2)) (before (stuck-count))
+             (begin-ok (and armed (rpc-ok? st "V1 2 CGRAPH_BEGIN" rb)))
+             (free-ok (and begin-ok (rpc-ok? st (cat "V1 3 PLAN_FREE " (str (nth 0 pids))) rb)))
+             (b (p1b-locked st free-ok (nth 0 pids) (nth 3 pids) (nth 3 ps)))
+             (gid (if begin-ok (rpc-ok-int st "V1 5 CGRAPH_END" rb) -1))
+             (after-end (healthy? st))
+             (unknown (rpc-err-msg? st (cat "V1 4 PLAN_INFO " (str (nth 0 pids))) rb "ERR_INVALID_ARG" "unknown plan_id")))
+        (if (> gid 0) (ffi-cgraph-free st gid) 0)
+        (let* ((after (stuck-count)) (fexd (stuck-all? (list (nth 2 fs)) before after)) (fevd (stuck-all? (list (nth 3 fs)) before after)))
+          (check! (and (at su 0) armed begin-ok free-ok unknown (at b 0) (> gid 0) after-end)
+                  "W31D R13-P1a PLAN_FREE of a resource-free plan mid-capture replies OK, PLAN_INFO unknown, CGRAPH_END clean (not poisoned)")
+          (check! (and (not (at b 1)) (at b 3) (at b 2) fexd fevd)
+                  "W31D R13-P1b rt_plan_free_with_cg of a CUDA-holding plan in a healthy capture guards: 0 exec_destroy/memfree/sync/ev_destroy, exec+event deferred")
+          (p1c! st rb armed (nth 2 pids) (nth 2 ps) fs)
+          (p1d! st rb (nth 1 pids) (nth 1 ps))
+          (if (at b 4) nil (p1-drop-d! st (nth 3 pids) (nth 3 ps) (nth 4 fs)))
+          (check! (= (ffi-destroy st) 0) "W31D R13-P1 destroy session")
+          (free! (nth 0 fs))
+          (free! (nth 1 fs))
+          (if (or (not (at b 4)) (not fexd)) (free! (nth 2 fs)) nil)
+          (if (or (not (at b 4)) (not fevd)) (free! (nth 3 fs)) nil)
+          (if armed nil (free! (nth 4 fs)))))))
+
+  ;; P2 core (lock + binding held): drives rt_cgraph_end into WRONG_THREAD (908) with Graph A live; returns #(end-rc stuck).
+  (def- p2-core ((cx W31dCx) (slot i64) (ex int)) -> (vec any) (!io !ffi)
+    (let ((rt (w31dcx-rt cx)))
+      (endcap-arm! rt 1)
+      (let* ((rc (cgraph-end cx))
+             (stuck (and (stb rt "cu.capture_stuck") (stb rt "cu.is_capturing") (stb rt "poisoned") (= (fptr (cgraph rt slot) "RtCudaGraph.exec") ex))))
+        (end-mock-capture! rt)
+        (gi! "g_c6b_w31d_end_cap_mode" 0)
+        (vec rc stuck))))
+
+  ;; P2: rt_cgraph_shutdown_all under stuck capture keeps ownership of live Graph A (capture B ends WRONG_THREAD) and the
+  ;; destroy defers A's exec.
+  (def- part-p2! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (rb (rb-new)) (ec (alloc! 1 64 "p2 ec")) (eb (alloc! 1 256 "p2 eb")))
+      (check! (not (= st 0)) "W31D R13-P2 create session")
+      (let* ((b1 (rpc-ok? st "V1 1 CGRAPH_BEGIN" rb)) (gid (if b1 (rpc-ok-int st "V1 2 CGRAPH_END" rb) -1)) (b3 (and (> gid 0) (rpc-ok? st "V1 3 CGRAPH_BEGIN" rb))))
+        (check! b3 "W31D R13-P2 Graph A live + capture B begun")
+        (let ((before (stuck-count)))
+          (wb-lock)
+          (let* ((rt (wb-find-rt st))
+                 (slot (if (and (not (= rt 0)) (> gid 0)) (call-c-fn (c-fn (c-ptr i32) -> i32) (cfn "rt_cgraph_lookup") rt gid) 0))
+                 (ex (if (> slot 0) (fptr (cgraph rt slot) "RtCudaGraph.exec") 0))
+                 (v (if (and (not (= ex 0)) (wb-bind rt)) (let ((x (p2-core (make-w31dcx st rt rb 0 0 ec eb) slot ex))) (wb-unbind rt) x) (vec 0 nil))))
+            (wb-unlock)
+            (let ((drc (ffi-destroy st)))
+              (check! (and (not (= ex 0)) (= (at v 0) -1) (equal (cs ec 64) "ERR_SESSION_POISONED") (at v 1) (= drc 0) (stuck-all? (list ex) before (stuck-count)))
+                      "W31D R13-P2 stuck-capture shutdown defers the live Graph A exec instead of dropping it")
+              (free! ec)
+              (free! eb)))))))
+
+  ;; Arms one P2P all-reduce group pg (rank k) with a registered SHM mapping and an order event.
+  (def- p3-pg! ((pg int) (map int) (ev int) (k i64)) -> any (!io !ffi)
+    (fset! pg "RtDistGroup.pg_id" 0)
+    (fset! pg "RtDistGroup.send_fd" -1)
+    (fset! pg "RtDistGroup.recv_fd" -1)
+    (fset! pg "RtDistGroup.p2p_ar_ready" 1)
+    (fset! pg "RtDistGroup.p2p_is_shm" 1)
+    (fptr! pg "RtDistGroup.p2p_shm_host" map)
+    (fset! pg "RtDistGroup.p2p_shm_bytes" 4096)
+    (fptr! pg "RtDistGroup.p2p_self_ptr" (+ 1460469249 k))
+    (fptr! pg "RtDistGroup.p2p_peer_ptrs[0]" (+ 1460469249 k))
+    (fptr! pg "RtDistGroup.p2p_order_ev" ev))
+
+  ;; rt_p2p_ar_teardown(rt, pg) with zeroed counters; returns #(unregisters event-destroys cleared).
+  (def- p3-teardown ((rt int) (pg int)) -> (vec any) (!io !ffi)
+    (gi! "g_c6b_w31d_host_unreg_calls" 0)
+    (gi! "g_c6b_w31d_ev_destroy_calls" 0)
+    (call-c-fn (c-fn (c-ptr c-ptr) -> void) (cfn "rt_p2p_ar_teardown") rt pg)
+    (vec (gi "g_c6b_w31d_host_unreg_calls") (gi "g_c6b_w31d_ev_destroy_calls")
+         (and (= (fptr pg "RtDistGroup.p2p_shm_host") 0) (= (fptr pg "RtDistGroup.p2p_order_ev") 0) (= (fget pg "RtDistGroup.p2p_ar_ready") 0))))
+
+  ;; P3 core (lock + binding held): stuck teardown of pg-s then clean teardown of pg-c; returns #(stuck-result clean-result).
+  (def- p3-core ((rt int) (pgs (list int)) (maps (list int)) (evs (list int))) -> (vec any) (!io !ffi)
+    (p3-pg! (nth 0 pgs) (nth 0 maps) (nth 0 evs) 0)
+    (p3-pg! (nth 1 pgs) (nth 1 maps) (nth 1 evs) 1)
+    (let ((p2p (gaddr "g_nccl_p2p")) (sv (sth rt "cu.cuEventDestroy_v2")))
+      (fset! p2p "g_nccl_p2p.tried" 1)
+      (fptr! p2p "g_nccl_p2p.ctrl_host[0]" 0)
+      (fset! p2p "g_nccl_p2p.dev_gen[0]" 0)
+      (fptr! p2p "g_nccl_p2p.cuMemHostUnregister" (hk "w31d_mock_host_unreg"))
+      (fptr! rt "RtState.cu.cuEventDestroy_v2" (hk "w31d_mock_ev_destroy"))
+      (flags! rt 0 1 1)
+      (let ((s (p3-teardown rt (nth 0 pgs))))
+        (stf! rt "cu.is_capturing" 0)
+        (stf! rt "cu.capture_stuck" 0)
+        (let ((c (p3-teardown rt (nth 1 pgs))))
+          (fptr! rt "RtState.cu.cuEventDestroy_v2" sv)
+          (vec s c)))))
+
+  ;; mincore(p, 4096) == 0 (the page is mapped) into the scratch byte vb.
+  (def- mapped? ((p int) (vb int)) -> bool !ffi (= (x-mincore p 4096 vb) 0))
+
+  ;; mincore fails with ENOMEM (the page is unmapped; mincore never touches it).
+  (def- unmapped? ((p int) (vb int)) -> bool (!io !ffi)
+    (call-c-fn (c-fn () -> void) (hk "errno_clear"))
+    (and (not (= (x-mincore p 4096 vb) 0)) (= (call-c-fn (c-fn () -> i32) (hk "errno_get")) (kc "ENOMEM"))))
+
+  ;; P3: direct rt_p2p_ar_teardown with a registered SHM mapping and an order event: stuck capture defers both (mapping kept,
+  ;; event deferred, 0 unregister / destroy); outside capture both run once and the mapping is unmapped.
+  (def- part-p3! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)))
+      (check! (not (= st 0)) "W31D R13-P3 create session")
+      (let* ((sv (save-bytes (gaddr "g_nccl_p2p") (szof "g_nccl_p2p")))
+             (maps (list (anon-map 4096) (anon-map 4096))) (evs (list (alloc! 1 32 "oev_s") (alloc! 1 32 "oev_c")))
+             (pgs (list (alloc! 1 (szof "RtDistGroup") "pg_s") (alloc! 1 (szof "RtDistGroup") "pg_c"))) (vb (alloc! 1 64 "mincore vec"))
+             (before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (armed (and (not (= rt 0)) (all-nz? maps) (wb-bind rt)))
+               (v (if armed (let ((x (p3-core rt pgs maps evs))) (wb-unbind rt) x) (vec (vec -1 -1 nil) (vec -1 -1 nil)))))
+          (wb-unlock)
+          (restore-bytes! (gaddr "g_nccl_p2p") sv (szof "g_nccl_p2p"))
+          (let* ((s-mapped (and armed (mapped? (nth 0 maps) vb))) (c-unmapped (and armed (unmapped? (nth 1 maps) vb)))
+                 (after (stuck-count)) (fev-s (stuck-all? (list (nth 0 evs)) before after)) (fev-c (stuck-all? (list (nth 1 evs)) before after))
+                 (s (at v 0)) (c (at v 1)))
+            (anon-unmap (nth 0 maps) 4096)
+            (if c-unmapped nil (anon-unmap (nth 1 maps) 4096))
+            (if (or (not armed) (not fev-s)) (free! (nth 0 evs)) nil)
+            (if fev-c nil (free! (nth 1 evs)))
+            (free! (nth 0 pgs))
+            (free! (nth 1 pgs))
+            (free! vb)
+            (check! (and armed (at s 2) (= (at s 0) 0) (= (at s 1) 0) s-mapped fev-s)
+                    "W31D R13-P3a stuck rt_p2p_ar_teardown keeps the registered SHM mapped (0 unregister) and defers the order event")
+            (check! (and armed (at c 2) (= (at c 0) 1) (= (at c 1) 1) c-unmapped (not fev-c))
+                    "W31D R13-P3b clean rt_p2p_ar_teardown unregisters + unmaps the SHM and destroys the order event")
+            (check! (= (ffi-destroy st) 0) "W31D R13-P3 destroy session"))))))
+
+  ;; Part P (W31D R13 seals).
+  (def w31d-part-p! () -> bool (!io !ffi)
+    (part-p1!)
+    (part-p2!)
+    (part-p3!)))

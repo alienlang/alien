@@ -2945,7 +2945,7 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 - **Live launch:** runs only for `tp4-*` engines and only from the repo root (`lib/`, the `alien` compiler and the script must resolve). Because the HTTP server needs the ACR runtime, the launcher compiles an ACR build of itself (`build/alien --acr -O2`) into a temp directory and re-runs it with `ALIEN_ML_SHM=0` and `CUDA_VISIBLE_DEVICES=0,1,2,3` (unless already set), streaming its output.
 - **Relationship to `build/alien-serve`:** `make alien-serve` builds the separate single-GPU Llama server from [`tools/ml/alien_serve.aln`](../tools/ml/alien_serve.aln). Plans for the `llama3-serve` engine print a `make alien-serve && build/alien-serve --call main -- --ckpt-dir ...` launch line; other engines are plan only.
 - **Exit status:** `0` for a printed plan, `--help`, or a server that shut down cleanly; `1` for invalid or flag-shaped arguments, any `model_detect` error, an engine without a launcher, a launch outside the repo root, or a failed ACR build.
-- **Tests:** [`tests/ml/llm/m15_tp4_serve_ux_preempt_test.aln`](../tests/ml/llm/m15_tp4_serve_ux_preempt_test.aln) (run by `tests/ml/run_ml_tests.aln`) checks plans over mock model directories, every fail-closed path, and a live 70B launch on 4 GPUs.
+- **Tests:** [`tests/ml/llm/multi_gpu/m15_tp4_serve_ux_preempt_test.aln`](../tests/ml/llm/multi_gpu/m15_tp4_serve_ux_preempt_test.aln) (run by `tests/ml/run_ml_tests.aln`) checks plans over mock model directories, every fail-closed path, and a live 70B launch on 4 GPUs.
 
 ### Parallel Subsystem Test Targets & Fast/Full Tiers
 

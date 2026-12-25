@@ -1,0 +1,248 @@
+;;; tests/ml/ffi/shared_callers/m13_gpu_plan_perf_cabi_test.aln -- Pure-Alien C-ABI harness for m13_gpu_plan_perf_test.aln
+;;; (duplicate CUDA Graph plan outputs and TOPK_F32 synthetic CPU + CUDA slot overlap checks).
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c ffi-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+(extern-c ffi-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+(extern-c ffi-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+(extern-c ffi-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+(extern-c ffi-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+(extern-c ffi-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+(extern-c ffi-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (og c-ptr)) -> i32)
+(extern-c ffi-free "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+(extern-c ffi-plan-run "alien_ml_ffi_plan_run"
+  ((st c-ptr) (pid i64) (ins c-ptr) (nin i32) (don c-ptr) (ndon i32) (outs c-ptr) (ocap i32) (nout c-ptr)) -> i32)
+(extern-c gpp-is-cuda "gpp_is_cuda" () -> i32)
+(extern-c gpp-is-poisoned "gpp_is_poisoned" () -> i32)
+(extern-c gpp-rewrite-dup-out "gpp_rewrite_dup_out" ((id i64)) -> i32)
+(extern-c gpp-topk-accepts "gpp_topk_accepts"
+  ((cuda i32) (n i64) (xa u64) (k i64) (ia u64) (eb c-ptr) (cap u64)) -> i32)
+
+;; Returns alien_ml_ffi_last_error() as an Alien string.
+(def- last-err () -> str !ffi
+  (let ((p (ffi-last-err)))
+    (if (= p 0) "" (or (ffi-read-cstr p 512) ""))))
+
+;; Checked calloc wrapper.
+(def- alloc! ((n i64) (sz i64)) -> int !ffi
+  (let ((p (c-calloc n sz)))
+    (if (= p 0) (error "m13_gpu_plan_perf_cabi: calloc failed") p)))
+
+;; Records one check, returning updated failure count.
+(def- record-check! ((fails i64) (ok bool) (what str) (detail str)) -> i64 !io
+  (print (cat (if ok "[PASS] " "[FAIL] ") what
+              (if (fx> (len detail) 0) (cat ": " detail) "")))
+  (if ok fails (fx+ fails 1)))
+
+;; Sends one V1 RPC line and returns (ok? . stripped-reply).
+(def- rpc! ((st int) (line str)) -> (pair bool str) !ffi
+  (let* ((n (len line))
+         (cb (alloc! (fx+ n 1) 1))
+         (ob (alloc! 512 1))
+         (olen (alloc! 1 8)))
+    (ffi-write-bytes cb n line)
+    (let ((rc (ffi-rpc st cb n ob 511 olen)))
+      (c-free cb)
+      (let* ((on (ffi-read-i64-fx olen 0))
+             (cap (if (fx< on 511) on 511))
+             (raw (if (and (fx= rc 0) (fx> cap 0)) (ffi-read-str ob cap) ""))
+             (clean (s/trim-right raw)))
+        (c-free ob)
+        (c-free olen)
+        (cons (and (fx= rc 0) (s/starts-with clean "OK")) clean)))))
+
+;; Returns live handle count for session st.
+(def- live-handles! ((st int)) -> i64 !ffi
+  (let ((hp (alloc! 1 8)))
+    (ffi-write-i64 hp 0 -1)
+    (ffi-stats st hp 0 0)
+    (let ((v (ffi-read-i64-fx hp 0)))
+      (c-free hp)
+      v)))
+
+;; Parses the plan id from an "OK 7 <id>" reply (offset 5).
+(def- parse-plan-id ((resp str)) -> i64
+  (let* ((tail (if (fx> (len resp) 5) (s/trim (sub resp 5 (len resp))) ""))
+         (sp (string-find tail " " 0))
+         (tok (if (fx>= sp 0) (sub tail 0 sp) tail))
+         (v (s/parse-int-strict tok)))
+    (if (null v) -1 v)))
+
+;; Creates a 1-output plan and rewrites its compiled out_regs to return reg 0 twice.
+(def- dup-plan! ((st int) (body str) (fails i64)) -> (pair i64 i64) (!io !ffi)
+  (let ((r (rpc! st (cat "V1 7 PLAN_CREATE_INLINE " body))))
+    (if (not (car r))
+      (cons -1 (record-check! fails nil "PLAN_CREATE" (cdr r)))
+      (let ((id (parse-plan-id (cdr r))))
+        (if (fx= (gpp-rewrite-dup-out id) 1)
+          (cons id fails)
+          (cons -1 (record-check! fails nil "rewrite the compiled plan to a duplicate output" body)))))))
+
+;; Verifies output k (0 or 1) matches want[0..n) and frees independently.
+(def- dup-check-out! ((st int) (tag str) (k i64) (ho int) (want int) (n i64) (got int) (fails i64)) -> i64 (!io !ffi)
+  (let ((gnp (alloc! 1 8)))
+    (ffi-write-i64 gnp 0 -1)
+    (let* ((drc (ffi-download-f32 st ho got n gnp))
+           (gn (ffi-read-i64-fx gnp 0))
+           (ok (and (fx= drc 0) (fx= gn n) (ffi-memeq got 0 want 0 (fx* n 4))))
+           (f1 (record-check! fails ok
+                              (cat tag ": output " (str k) " bytes" (if (fx> k 0) " after freeing output 0" ""))
+                              (if ok "" (last-err))))
+           (f2 (record-check! f1 (fx= (ffi-free st ho) 0)
+                              (cat tag ": output " (str k) " frees independently") "")))
+      (c-free gnp)
+      f2)))
+
+;; Runs one duplicate-output PLAN_RUN iteration: distinct handles, healthy session, exact bytes, independent frees.
+(def- dup-run! ((st int) (tag str) (id i64) (in-p int) (n-in i64) (want int) (n i64) (fails i64)) -> i64 (!io !ffi)
+  (let* ((os (alloc! 2 8))
+         (nop (alloc! 1 4))
+         (got (alloc! (fx+ n 1) 4))
+         (rc (ffi-plan-run st id in-p n-in 0 0 os 2 nop))
+         (no (ffi-read-i32 nop 0))
+         (o0 (ffi-read-u64 os 0))
+         (o1 (ffi-read-u64 os 8))
+         (f1 (record-check! fails (and (fx= rc 0) (fx= no 2) (not (= o0 o1)))
+                            (cat tag ": PLAN_RUN returns two distinct handles")
+                            (if (fx= rc 0) "" (last-err))))
+         (pr (rpc! st "V1 8 PING"))
+         (f2 (record-check! f1 (and (car pr) (fx= (gpp-is-poisoned) 0))
+                            (cat tag ": session healthy after the run (PING, not poisoned)")
+                            (cdr pr)))
+         (f3 (if (fx= rc 0)
+               (dup-check-out! st tag 1 o1 want n got
+                               (dup-check-out! st tag 0 o0 want n got f2))
+               f2)))
+    (c-free os)
+    (c-free nop)
+    (c-free got)
+    f3))
+
+;; Runs 5 iterations (capture + 4 replays) of a duplicate-output plan.
+(def- dup-run-5! ((st int) (tag str) (id i64) (in-p int) (n-in i64) (want int) (n i64) (i i64) (fails i64))
+    -> i64 (!io !ffi)
+  (if (fx>= i 5)
+    fails
+    (dup-run-5! st tag id in-p n-in want n (fx+ i 1) (dup-run! st tag id in-p n-in want n fails))))
+
+;; Five runs (capture + first launch, then replays) of one duplicate-output plan, plus leak check.
+(def- dup-case! ((st int) (tag str) (body str) (in-p int) (n-in i64) (want int) (n i64) (fails i64)) -> i64 (!io !ffi)
+  (let* ((base (live-handles! st))
+         (dp (dup-plan! st body fails))
+         (id (car dp))
+         (f0 (cdr dp)))
+    (if (fx< id 0)
+      f0
+      (let* ((f1 (dup-run-5! st tag id in-p n-in want n 0 f0))
+             (ir (rpc! st (cat "V1 9 PLAN_INFO " (str id))))
+             (out (cdr ir))
+             (rep-ok (and (car ir) (s/contains out " captures=1 ")
+                          (not (s/contains out " replays=0 ")) (not (s/contains out " replays=1 "))
+                          (not (s/contains out " replays=2 ")) (not (s/contains out " replays=3 "))))
+             (f2 (record-check! f1 rep-ok (cat tag ": captured once, then replayed") out))
+             (_fr (rpc! st (cat "V1 10 PLAN_FREE " (str id))))
+             (f3 (record-check! f2 (fx= (live-handles! st) base) (cat tag ": no handle leak") "")))
+        f3))))
+
+;; Fills f32 buffer x[0..n) with deterministic non-zero values.
+(def- fill-x! ((p int) (i i64) (n i64)) -> bool !ffi
+  (if (fx>= i n)
+    t
+    (let ((v (f64- (f64 (fxmod (fx* i 37) 23)) 7.5)))
+      (ffi-write-i32 p (fx* i 4) (f64->f32-bits v))
+      (fill-x! p (fx+ i 1) n))))
+
+;; Runs both duplicate-output subcases (zero ALLOC and nonzero ALLOC+add) for size n.
+(def- dup-for-size! ((st int) (n i64) (fails i64)) -> i64 (!io !ffi)
+  (let ((x (alloc! n 4))
+        (z (alloc! n 4))
+        (hxp (alloc! 1 8)))
+    (fill-x! x 0 n)
+    (let ((f1 (if (not (fx= (ffi-upload-f32 st x n hxp) 0))
+                (record-check! fails nil "upload the plan input" (last-err))
+                (let* ((hx (ffi-read-u64 hxp 0))
+                       (fa (dup-case! st (cat "dup ALLOC f32 " (str n))
+                                      (cat "INPUTS 0;OUTPUTS 1 0;NOPS 1;ALLOC f32 " (str n))
+                                      0 0 z n fails))
+                       (fb (dup-case! st (cat "dup ALLOC f32 " (str n) " + add (nonzero)")
+                                      (cat "INPUTS 1;OUTPUTS 1 1;NOPS 2;ALLOC f32 " (str n) ";EW_BINARY add r:0 p:0")
+                                      hxp 1 x n fa)))
+                  (ffi-free st hx)
+                  fb))))
+      (c-free x) (c-free z) (c-free hxp)
+      f1)))
+
+;; Runs duplicate-output CUDA Graph regression checks.
+(def- dupout-main! () -> i64 (!io !ffi)
+  (let ((st (ffi-create "cuda" 0)))
+    (if (or (= st 0) (fx= (gpp-is-cuda) 0))
+      (progn
+        (print (cat "[FAIL] create a CUDA runtime: " (if (= st 0) (last-err) "backend is not CUDA")))
+        1)
+      (let* ((r0 (rpc! st "V1 6 PLAN_CREATE_INLINE INPUTS 0;OUTPUTS 2 0 0;NOPS 1;ALLOC f32 4"))
+             (f0 (record-check! 0 (and (not (car r0)) (s/contains (cdr r0) "duplicate output reg"))
+                                "the wire refuses OUTPUTS 2 0 0 at PLAN_CREATE" (cdr r0)))
+             (f1 (dup-for-size! st 4 f0))
+             (f2 (dup-for-size! st 1031 f1)))
+        (ffi-destroy st)
+        (if (fx> f2 0)
+          (progn (print (cat "DUPOUT_HARNESS_FAILED " (str f2))) 1)
+          (progn (print "DUPOUT_HARNESS_OK") 0))))))
+
+;; Runs all TOPK_F32 synthetic overlap cases for backend cuda (0=CPU, 1=CUDA).
+(def- topk-run-list! ((cuda i64) (cases (list any)) (eb int) (fails i64)) -> i64 (!io !ffi)
+  (if (null cases)
+    fails
+    (let* ((c (car cases))
+           (desc (nth 0 c))
+           (n (nth 1 c))
+           (xa (nth 2 c))
+           (k (nth 3 c))
+           (ia (nth 4 c))
+           (ov (nth 5 c))
+           (ok (fx= (gpp-topk-accepts cuda n xa k ia eb 256) 1))
+           (want-ok (not ov))
+           (err-s (or (ffi-read-cstr eb 256) ""))
+           (what (cat (if (fx= cuda 1) "CUDA" "CPU") " TOPK_F32 " desc ": "
+                      (if want-ok "accepted" "refused as an overlap")))
+           (f1 (record-check! fails (and (eq ok want-ok) (or want-ok (s/contains err-s "overlap"))) what err-s)))
+      (topk-run-list! cuda (cdr cases) eb f1))))
+
+;; Synthetic integer address-range overlap test cases (including ranges ending at 2^64).
+(def- topk-cases () -> (list any)
+  (let ((umax 18446744073709551615))
+    (list
+      (list "disjoint, indices right after the scores" 100 65536 10 65936 nil)
+      (list "indices overlap the last score" 100 65536 10 65928 t)
+      (list "indices end right before the scores" 100 65536 10 65456 nil)
+      (list "indices overlap the first score" 100 65536 10 65457 t)
+      (list "indices inside the scores" 100 65536 10 65576 t)
+      (list "same start address" 100 65536 10 65536 t)
+      (list "empty indices at the scores' address" 100 65536 0 65536 nil)
+      (list "scores end at 2^64, indices inside them" 100 (- umax 399) 10 (- umax 199) t)
+      (list "indices end at 2^64, scores inside them" 16 (- umax 63) 10 (- umax 79) t)
+      (list "scores end at 2^64, indices far below" 100 (- umax 399) 10 4096 nil)
+      (list "indices end at 2^64, scores far below" 100 4096 10 (- umax 79) nil))))
+
+;; Runs the TOPK_F32 overlap suite across CPU and CUDA backends.
+(def- topk-overlap-main! () -> i64 (!io !ffi)
+  (let* ((eb (alloc! 256 1))
+         (cs (topk-cases))
+         (f1 (topk-run-list! 0 cs eb 0))
+         (f2 (topk-run-list! 1 cs eb f1)))
+    (c-free eb)
+    (if (fx> f2 0)
+      (progn (print (cat "TOPK_OVERLAP_HARNESS_FAILED " (str f2))) 1)
+      (progn (print "TOPK_OVERLAP_HARNESS_OK") 0))))
+
+;; CLI dispatch: dupout | topk-overlap.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (let* ((av (sys-argv))
+         (mode (if (and (pairp av) (pairp (cdr av))) (car (cdr av)) "")))
+    (cond
+      ((equal mode "topk-overlap") (topk-overlap-main!))
+      ((equal mode "dupout") (dupout-main!))
+      (t (print (cat "usage: " (if (pairp av) (car av) "harness") " dupout|topk-overlap")) 2))))

@@ -661,9 +661,9 @@ GUIDE_01_OK
 
 #### Verified 5-Step PyTorch `f32` Parity (`tests/ml/llm/m4_model_train_test.aln`)
 
-Starting from identical shared `.safetensors` weights ([`tests/ml/fixtures/m4_init.safetensors`](../tests/ml/fixtures/m4_init.safetensors), 2-layer MiniGPT with RoPE, RMSNorm, SwiGLU, CausalSDPA, and AdamW `lr=0.01, wd=0.01`):
+Starting from identical shared `.safetensors` weights ([`tests/ml/fixtures/golden/m4_init.safetensors`](../tests/ml/fixtures/golden/m4_init.safetensors), 2-layer MiniGPT with RoPE, RMSNorm, SwiGLU, CausalSDPA, and AdamW `lr=0.01, wd=0.01`):
 
-- Alien-ML matches single-threaded deterministic PyTorch `f32` ([`tests/ml/fixtures/m4_golden.json`](../tests/ml/fixtures/m4_golden.json)) within **1 `f32` ULP (`2.38e-7`)**, with Step 1 exact (`0.00e+00`) and Steps 2-5 at `2.38e-07`:
+- Alien-ML matches single-threaded deterministic PyTorch `f32` ([`tests/ml/fixtures/golden/m4_golden.json`](../tests/ml/fixtures/golden/m4_golden.json)) within **1 `f32` ULP (`2.38e-7`)**, with Step 1 exact (`0.00e+00`) and Steps 2-5 at `2.38e-07`:
 
 <details><summary>5-step PyTorch vs Alien-ML f32 loss parity table</summary>
 
@@ -947,9 +947,9 @@ Alien-ML extends its pure `--caps none` graph and kernel stack with end-to-end m
     - Verification:
       [`tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln`](../tests/ml/recsys_perf/m13_cr9_bf16_fullmodel_test.aln),
       [`tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln`](../tests/ml/recsys_perf/m13_cr10_bf16_pure_fusion_test.aln),
-      [`tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln`](../tests/ml/recsys_perf/m13_cr13_mmoe_fused_test.aln),
+      [`tests/ml/recsys_perf/multi_task/m13_cr13_mmoe_fused_test.aln`](../tests/ml/recsys_perf/multi_task/m13_cr13_mmoe_fused_test.aln),
       and
-      [`tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln`](../tests/ml/recsys_perf/m13_cr14_dcn_tc_gemm_test.aln)
+      [`tests/ml/recsys_perf/dcn_dlrm/m13_cr14_dcn_tc_gemm_test.aln`](../tests/ml/recsys_perf/dcn_dlrm/m13_cr14_dcn_tc_gemm_test.aln)
       verify bit-exact CAST, paired-`u32` fused kernels, fused MMoE and TensorCore DCN-V2 PTX kernels, and
       full-model parity.
     - Benchmarks: [`bench/ml/cr/bench_cr9_bf16_fullmodel.aln`](../bench/ml/cr/bench_cr9_bf16_fullmodel.aln) and [`bench/ml/cr/bench_cr10_bf16_pure_fusion.aln`](../bench/ml/cr/bench_cr10_bf16_pure_fusion.aln) compare BF16 against FP32 and legacy autocast.
@@ -1071,7 +1071,7 @@ Alien-ML loads llama.cpp's GGUF files directly and keeps their exact block-quant
 - **Formats and numerics ([`ext/ml/rt_qdecode.h`](../ext/ml/rt_qdecode.h))**:
   - `ggml_q8_0` and `ggml_q4_0` weights use 32-element GGUF blocks along K with an fp16 scale (`w = d * q`, Q4 nibbles offset by 8).
   - `QGEMM` quantizes activation rows to Q8_0 like llama.cpp's x86 path, runs exact int32 block dots (AVX-512F+VNNI `vpdpbusd`, AVX2, or scalar), and sums `isum * (d_w * d_a)` in order.
-  - All ISA tiers, thread counts, and M sizes are bit-identical ([`tests/ml/m14_qdecode_ggml_test.aln`](../tests/ml/m14_qdecode_ggml_test.aln), [`tests/ml/llm/m14_qdecode_isa_subset_test.aln`](../tests/ml/llm/m14_qdecode_isa_subset_test.aln) across 5 ISA-subset builds plus GCC/Clang `-ffp-contract=fast`).
+  - All ISA tiers, thread counts, and M sizes are bit-identical ([`tests/ml/cpu/m14_qdecode_ggml_test.aln`](../tests/ml/cpu/m14_qdecode_ggml_test.aln), [`tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln`](../tests/ml/llm/serving/m14_qdecode_isa_subset_test.aln) across 5 ISA-subset builds plus GCC/Clang `-ffp-contract=fast`).
   - Zero-rounding fp16 scales quantize to exact zero; overflow scales and NaN/Inf inputs reject without FP traps; [`tests/ml/m14_qdecode_hardening_test.aln`](../tests/ml/m14_qdecode_hardening_test.aln) checks `INT64_MAX` extents, QGEMM scratch under ASan/UBSan/LSan/FP traps, and 50,000 hostile GGUF mutations.
 - **Loader ([`lib/ml/gguf.aln`](../lib/ml/gguf.aln))**:
   - `gguf-open-rt` parses headers via daemon `FILE_READ`, and `gguf-load-llama!` streams tensors directly into daemon slots (`Q8_0`/`Q4_0` stay quantized, including tied embeddings via `QGATHER`; `F32`/`F16`/`BF16` become f32).
@@ -1309,7 +1309,7 @@ Measured head-to-head on 8x A100 80 GB over PCIe (no NVLink) against vLLM 0.34, 
 - **Qwen3-MoE `tcmoe` ([`lib/ml/qwen3_tp8.aln`](../lib/ml/qwen3_tp8.aln), `q8-engine-new-tc!`)**:
   - Zero-repack tensor-core grouped 4-bit kernels (`DSTC_MOE_GU` / `DSTC_MOE_DN`) for `B >= 6` decode and prefill, benchmarked with distinct start tokens (`q8-bench-preseed-ex!`, `--seed distinct`).
   - Qwen3-235B-A22B throughput: **687 tok/s** at `B=32` and **814 tok/s** at `B=64`.
-- **Verification & benchmarks**: [`tests/ml/llm/m11_llama3_twin_test.aln`](../tests/ml/llm/m11_llama3_twin_test.aln) and [`bench/ml/w7/bench_allreduce_hostred_8gpu.aln`](../bench/ml/w7/bench_allreduce_hostred_8gpu.aln).
+- **Verification & benchmarks**: [`tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln`](../tests/ml/llm/multi_gpu/m11_llama3_twin_test.aln) and [`bench/ml/w7/bench_allreduce_hostred_8gpu.aln`](../bench/ml/w7/bench_allreduce_hostred_8gpu.aln).
 
 #### Compute / All-Reduce Overlap (`mb=2`) and Pipeline-Parallel Prefill Twin (`pp`)
 

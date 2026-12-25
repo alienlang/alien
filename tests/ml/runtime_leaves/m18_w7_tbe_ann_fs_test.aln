@@ -1,0 +1,1174 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/runtime_leaves/m18_w7_tbe_ann_fs_test.aln
+;;; Comprehensive verification gate for Wave 7-TBE-ANN freestanding Typed Alien-S leaves (R3):
+;;;   - ext/ml/kernels/rt_w7_tbe_leaves_a.aln (19 exports)
+;;;   - ext/ml/kernels/rt_w7_tbe_leaves_b.aln (8 exports)
+;;;   - ext/ml/kernels/rt_w7_ann_leaves_a.aln (27 exports)
+;;;   - ext/ml/kernels/rt_w7_ann_leaves_b.aln (19 exports)
+;;;   Total: 73 live exported leaves (73/73 live C callers, 0 dead exports).
+;;; Gates:
+;;;   Gate 1: Fail-closed #ifndef ALIEN_ML_HAVE_W7_TBE_ANN_LEAVES -> #error on rt_tbe_ops.h & rt_ann_ops.h.
+;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64), ELF64 + Mach-O 64
+;;;           LC_SEGMENT_64/LC_SYMTAB inspection (0xFEEDFACF, nreloc==0, 0 UND, 100% N_PEXT,
+;;;           exact 73 exports), deterministic .o, 0 leaked dynamic symbols in libalien_ml_rt.
+;;;   Gate 3: Native-host C-ABI checked differential tests across ALL 73 exported leaves + hostile
+;;;           length > buf fuzzing + small & large SW CRC32C throughput + k-means O(k+E log k)
+;;;           + O(T+E) descending radix table sort + HNSW O(E) radix + O(1) fast paths +
+;;;           dynamic-pagesize SIGBUS + C1-R2 TOCTOU mutation regressions + M4-R2 HNSW incremental
+;;;           scaling + H2 SIGFPE + H1 RPC parsing under Clang trapping UBSan + Valgrind Memcheck.
+;;;   Gate 4: runtime_build.aln w7-tbe-ann batch selector & live alien-ml-rt TBE+ANN RPC round-trip.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
+(import ml_root_effect_helpers :only (find-tool))
+(import ml_root_pure_helpers :only (find-leaked-sym rd-u32))
+(import ml_root_str_pure_helpers :only (collect-nm-syms))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w7_tbe_ann_fs_test FAIL: " msg))))
+
+;; Reads a NUL-terminated C string from b starting at off.
+(def- rd-cstr ((b str) (off i64)) -> str
+  (if (or (fx< off 0) (fx>= off (len b)))
+    ""
+    (let ((z (bytes-find-byte b off 0)))
+      (if (fx< z 0) (sub b off (len b)) (sub b off z)))))
+
+;; Verifies every section_64 inside LC_SEGMENT_64 has nreloc == 0 (80 bytes per section starting at off+72).
+(def- check-macho-sects-noreloc ((b str) (sec-off i64) (i i64) (nsects i64)) -> bool
+  (if (fx>= i nsects)
+    t
+    (let ((p (fx+ sec-off (fx* i 80))))
+      (cond
+        ((fx> (fx+ p 80) (len b)) nil)
+        ((fx= (rd-u32 b (fx+ p 60)) 0)
+         (check-macho-sects-noreloc b sec-off (fx+ i 1) nsects))
+        (t nil)))))
+
+;; Walks Mach-O 64 load commands: verifies every LC_SEGMENT_64 has nreloc==0 and finds LC_SYMTAB (symoff nsyms stroff).
+(def- scan-macho-cmds ((b str) (off i64) (rem i64) (saw-seg bool) (symtab (? (list i64)))) -> (pair bool (? (list i64)))
+  (cond
+    ((fx<= rem 0) (cons saw-seg symtab))
+    ((fx> (fx+ off 8) (len b)) (cons nil nil))
+    (t
+     (let ((cmd (rd-u32 b off))
+           (cmdsz (rd-u32 b (fx+ off 4))))
+       (cond
+         ((or (fx< cmdsz 8) (fx> (fx+ off cmdsz) (len b))) (cons nil nil))
+         ((fx= cmd 25)
+          (if (fx< cmdsz 72)
+            (cons nil nil)
+            (let ((nsects (rd-u32 b (fx+ off 64))))
+              (if (check-macho-sects-noreloc b (fx+ off 72) 0 nsects)
+                (scan-macho-cmds b (fx+ off cmdsz) (fx- rem 1) t symtab)
+                (cons nil nil)))))
+         ((and (fx= cmd 2) (fx>= cmdsz 24))
+          (let ((st (list (rd-u32 b (fx+ off 8)) (rd-u32 b (fx+ off 12)) (rd-u32 b (fx+ off 16)))))
+            (scan-macho-cmds b (fx+ off cmdsz) (fx- rem 1) saw-seg st)))
+         (t (scan-macho-cmds b (fx+ off cmdsz) (fx- rem 1) saw-seg symtab)))))))
+
+;; Walks Mach-O 64 nlist_64 entries (16B each): checks 0 N_UNDF, 100% N_PEXT on N_EXT, collects global names without '_'.
+(def- walk-macho-syms ((b str) (symoff i64) (stroff i64) (i i64) (n i64) (acc (list str))) -> (pair bool (list str))
+  (if (fx>= i n)
+    (cons t (reverse acc))
+    (let ((e (fx+ symoff (fx* i 16))))
+      (if (fx> (fx+ e 16) (len b))
+        (cons nil nil)
+        (let* ((strx (rd-u32 b e))
+               (ntype (byte b (fx+ e 4)))
+               (nbase (fxand ntype 14))
+               (is-ext (not (fx= (fxand ntype 1) 0)))
+               (is-pext (not (fx= (fxand ntype 16) 0))))
+          (cond
+            ((fx= nbase 0) (cons nil nil))
+            ((and is-ext (not is-pext)) (cons nil nil))
+            (is-ext
+             (let* ((raw (rd-cstr b (fx+ stroff strx)))
+                    (nm (if (and (fx> (len raw) 0) (fx= (byte raw 0) 95)) (sub raw 1 (len raw)) raw)))
+               (walk-macho-syms b symoff stroff (fx+ i 1) n (cons nm acc))))
+            (t (walk-macho-syms b symoff stroff (fx+ i 1) n acc))))))))
+
+;; Audits a Mach-O 64 object for magic==0xFEEDFACF, LC_SEGMENT_64 nreloc==0, LC_SYMTAB 0 UND, 100% N_PEXT; returns exports.
+(def- audit-macho64! ((path str)) -> (list str) (!fs-ro)
+  (let ((b (read-file path)))
+    (chk! (cat "Mach-O 64 bad magic in " path) (and (fx>= (len b) 32) (fx= (rd-u32 b 0) 4277009103)))
+    (let* ((ncmds (rd-u32 b 16))
+           (sc (scan-macho-cmds b 32 ncmds nil nil))
+           (_seg (chk! (cat "Mach-O 64 LC_SEGMENT_64 missing or nreloc!=0 in " path) (car sc)))
+           (st (cdr sc))
+           (_st (chk! (cat "Mach-O 64 LC_SYMTAB missing in " path) (not (null st))))
+           (st-l (if (null st) (list 0 0 0) st))
+           (res (walk-macho-syms b (nth 0 st-l) (nth 2 st-l) 0 (nth 1 st-l) nil)))
+      (chk! (cat "Mach-O 64 UND or non-N_PEXT symbol in " path) (car res))
+      (cdr res))))
+
+;; Compiles one leaf .aln via build_fs_leaf_obj.aln and audits 0 UND / 0 relocs / HIDDEN (ELF64 or Mach-O 64).
+(def- build-leaf! ((tmp str) (src str) (out-name str) (target str) (fmt str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp out-name))
+         (base (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                     "--src" src "--quoted-def" "auto" "--visibility" "hidden"
+                     "--target" target "--format" fmt "--out" out-o
+                     "--alien" al "--verifier" vf))
+         (argv (if (equal fmt "macho64") (append base (list "--platform" "macos" "--minos" "14.0")) base))
+         (r (sh/exec-cmd argv "")))
+    (chk! (cat "build " out-name " (" target "/" fmt "): " (at r 1) (at r 2)) (fx= (at r 0) 0))
+    (if (equal fmt "elf64")
+      (let ((nm (sh/which "nm"))
+            (re (sh/which "readelf")))
+        (chk! "nm required" (stringp nm))
+        (let ((nr (sh/exec-cmd (list (str nm) "-u" out-o) "")))
+          (chk! (cat "nm -u rc for " out-name) (fx= (at nr 0) 0))
+          (chk! (cat "nm -u non-empty for " out-name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0)))
+        (if (stringp re)
+          (let ((rr (sh/exec-cmd (list (str re) "-r" out-o) ""))
+                (sr (sh/exec-cmd (list (str re) "-sW" out-o) "")))
+            (chk! (cat "readelf -r rc for " out-name) (fx= (at rr 0) 0))
+            (chk! (cat "relocations present in " out-name ": " (at rr 1))
+                  (s/contains (at rr 1) "There are no relocations"))
+            (chk! (cat "readelf -sW rc for " out-name) (fx= (at sr 0) 0))
+            (chk! (cat "GLOBAL non-HIDDEN symbol in " out-name)
+                  (not (s/contains (at sr 1) "GLOBAL DEFAULT"))))
+          nil))
+      nil)
+    out-o))
+
+;; Gate 1: verifies rt_tbe_ops.h and rt_ann_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES.
+(def- gate1-fail-closed! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((hdrs (list "ext/ml/rt_tbe_ops.h" "ext/ml/rt_ann_ops.h"))
+         (defs (list "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES")))
+    (gate1-loop! cc tmp defs hdrs 0)
+    (print "[OK] Gate 1: Fail-closed #error verified for rt_tbe_ops.h and rt_ann_ops.h")
+    t))
+
+;; Compiles each header without -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES and checks #error diagnostic.
+(def- gate1-loop! ((cc str) (tmp str) (defs (list str)) (hdrs (list str)) (idx i64)) -> bool (!fs !fs-ro !exec)
+  (if (null hdrs)
+    t
+    (let* ((h (car hdrs))
+           (ns (sh/path-join tmp (cat "neg_w7_" (str idx) ".c")))
+           (no (sh/path-join tmp (cat "neg_w7_" (str idx) ".o")))
+           (_w (write-file ns (cat "#include \"" h "\"\nint x(void){return 0;}\n")))
+           (r (sh/exec-cmd (append (list cc "-std=c11") defs (list "-I." "-Iext/ml" "-c" ns "-o" no)) "")))
+      (chk! (cat h " must fail-closed (#error) without -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES")
+            (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W7_TBE_ANN_LEAVES")))
+      (gate1-loop! cc tmp defs (cdr hdrs) (fx+ idx 1)))))
+
+;; Gate 2: Dual-target x86-64 ELF64 + aarch64 Mach-O 64, determinism, Mach-O LC_SEGMENT_64/LC_SYMTAB audit,
+;; exact 75 exports, 0 .so/.dylib leaks, returning the native host object list for Gate 3.
+(def- gate2-dual-target-and-so! ((tmp str)) -> (list str) (!io !fs !fs-ro !exec)
+  (let* ((ta1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_1.o" "x86-64-none" "elf64"))
+         (ta2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_2.o" "x86-64-none" "elf64"))
+         (tb1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_1.o" "x86-64-none" "elf64"))
+         (tb2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_2.o" "x86-64-none" "elf64"))
+         (aa1 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_1.o" "x86-64-none" "elf64"))
+         (aa2 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_2.o" "x86-64-none" "elf64"))
+         (ab1 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_1.o" "x86-64-none" "elf64"))
+         (ab2 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_2.o" "x86-64-none" "elf64"))
+         (_d1 (chk! "deterministic x64 rt_w7_tbe_leaves_a.o" (equal (read-file ta1) (read-file ta2))))
+         (_d2 (chk! "deterministic x64 rt_w7_tbe_leaves_b.o" (equal (read-file tb1) (read-file tb2))))
+         (_d3 (chk! "deterministic x64 rt_w7_ann_leaves_a.o" (equal (read-file aa1) (read-file aa2))))
+         (_d4 (chk! "deterministic x64 rt_w7_ann_leaves_b.o" (equal (read-file ab1) (read-file ab2))))
+         (ma1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_1.o" "aarch64-none" "macho64"))
+         (ma2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64_2.o" "aarch64-none" "macho64"))
+         (mb1 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_1.o" "aarch64-none" "macho64"))
+         (mb2 (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64_2.o" "aarch64-none" "macho64"))
+         (mc1 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64_1.o" "aarch64-none" "macho64"))
+         (mc2 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64_2.o" "aarch64-none" "macho64"))
+         (md1 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_a64_1.o" "aarch64-none" "macho64"))
+         (md2 (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_a64_2.o" "aarch64-none" "macho64"))
+         (_dm1 (chk! "deterministic a64 macho64 rt_w7_tbe_leaves_a.o" (equal (read-file ma1) (read-file ma2))))
+         (_dm2 (chk! "deterministic a64 macho64 rt_w7_tbe_leaves_b.o" (equal (read-file mb1) (read-file mb2))))
+         (_dm3 (chk! "deterministic a64 macho64 rt_w7_ann_leaves_a.o" (equal (read-file mc1) (read-file mc2))))
+         (_dm4 (chk! "deterministic a64 macho64 rt_w7_ann_leaves_b.o" (equal (read-file md1) (read-file md2))))
+         (m-syms (s/sort-strings (append (audit-macho64! ma1) (append (audit-macho64! mb1)
+                                         (append (audit-macho64! mc1) (audit-macho64! md1))))))
+         (x64-objs (list ta1 tb1 aa1 ab1))
+         (a64-mobjs (list ma1 mb1 mc1 md1))
+         (os-r (sh/exec-cmd (list "uname" "-s") ""))
+         (arch-r (sh/exec-cmd (list "uname" "-m") ""))
+         (is-mac (and (fx= (at os-r 0) 0) (equal (s/trim (at os-r 1)) "Darwin")))
+         (arch (if (fx= (at arch-r 0) 0) (s/trim (at arch-r 1)) "x86_64"))
+         (is-arm (or (equal arch "aarch64") (equal arch "arm64")))
+         (native-objs
+           (cond
+             ((and is-mac is-arm) a64-mobjs)
+             (is-mac
+              (list (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_x64m.o" "x86-64-none" "macho64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_x64m.o" "x86-64-none" "macho64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_x64m.o" "x86-64-none" "macho64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_x64m.o" "x86-64-none" "macho64")))
+             (is-arm
+              (list (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_a.aln" "w7_tbe_a_a64e.o" "aarch64-none" "elf64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_tbe_leaves_b.aln" "w7_tbe_b_a64e.o" "aarch64-none" "elf64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_a.aln" "w7_ann_a_a64e.o" "aarch64-none" "elf64")
+                    (build-leaf! tmp "ext/ml/kernels/rt_w7_ann_leaves_b.aln" "w7_ann_b_a64e.o" "aarch64-none" "elf64")))
+             (t x64-objs)))
+         (so "ext/ml/build/libalien_ml_rt.so")
+         (dy "ext/ml/build/libalien_ml_rt.dylib")
+         (lib (cond ((sh/file-p so) so) ((and is-mac (sh/file-p dy)) dy) (t so)))
+         (nm (sh/which "nm")))
+    (chk! (cat "required runtime shared library missing (run make ml-runtime): " lib) (sh/file-p lib))
+    (chk! "nm required for symbol leak audit" (stringp nm))
+    (let* ((lr (sh/exec-cmd (append (list (str nm) "--defined-only" "-g" "--format=posix") x64-objs) ""))
+           (_ok1 (chk! (cat "nm leaf objs failed: " (at lr 2)) (fx= (at lr 0) 0)))
+           (leaf-syms (collect-nm-syms (s/split-lines (at lr 1)) t (map)))
+           (e-syms (s/sort-strings (map-keys leaf-syms)))
+           (dyn-cmd (if is-mac (list (str nm) "-gU" "--format=posix" lib)
+                               (list (str nm) "-D" "--defined-only" "--format=posix" lib)))
+           (dr (sh/exec-cmd dyn-cmd ""))
+           (_ok2 (chk! (cat "nm shared lib failed: " (at dr 2)) (fx= (at dr 0) 0)))
+           (exp-syms (collect-nm-syms (s/split-lines (at dr 1)) nil (map)))
+           (n-leaf (len e-syms))
+           (leaked (find-leaked-sym e-syms exp-syms)))
+      (chk! (cat "expected 73 exported W7-TBE-ANN ELF64 symbols, got " (str n-leaf)) (fx= n-leaf 73))
+      (chk! (cat "expected 73 exported W7-TBE-ANN Mach-O 64 symbols, got " (str (len m-syms))) (fx= (len m-syms) 73))
+      (chk! "ELF64 and Mach-O 64 export symbol sets must match identically" (equal e-syms m-syms))
+      (chk! (cat lib " leaks W7-TBE-ANN leaf symbol: " leaked) (fx= (len leaked) 0))
+      (print (cat "[OK] Gate 2: Dual-target x64 ELF64 + a64 Mach-O 64 (0xFEEDFACF, nreloc=0, 0 UND, N_PEXT), deterministic, 0/" (str n-leaf) " leaks in " lib))
+      native-objs)))
+
+;; Gate 3 C11 harness part 1: headers, all 73 externs, and reference helpers.
+(def- gate3-c-part1 () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <limits.h>"
+      "#include <time.h>"
+      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL: %s (line %d)\\n\", (m), __LINE__); exit(1); } } while (0)"
+      "extern int64_t w7_tbe_parse_prefetch_env(const uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_prefetch_dist(int64_t, int64_t);"
+      "extern int64_t w7_tbe_choose_threads(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_tbe_partition_range(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_check_finite_f32(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_tbe_parse_quant_mode(const uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_scratch_bytes(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_tbe_plan_tables_grow(int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_plan_arena_grow(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_philox4x32_10(uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_tbe_sr_step_key(int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_f32_to_f16_sr(int64_t, int64_t);"
+      "extern int64_t w7_tbe_sr_pack_row16(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_tbe_validate_csr(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_plan_fwd(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_plan_quant_pack(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_plan_quant_fwd(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_validate_mmap_open(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_validate_mmap_stat(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_tbe_bwd_validate_pre(const uint8_t *, int64_t, const uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_bwd_validate_post(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_ht_clear(uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_tbe_bwd_count_nonempty(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_bwd_fill_tables(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_bwd_assign_tables(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_bwd_plan_rows_pre(int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_tbe_bwd_plan_rows_post(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_check_finite_f32(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_ann_crc32c_init_tabs(uint8_t *, int64_t);"
+      "extern int64_t w7_ann_crc32c_sw_update(int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t);"
+      "extern int64_t w7_ann_make_handle(int64_t, int64_t);"
+      "extern int64_t w7_ann_decode_handle(int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_next_gen(int64_t, int64_t);"
+      "extern int64_t w7_ann_ptr_in_range(int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_splitmix64(int64_t);"
+      "extern int64_t w7_ann_emit_sorted(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_minq_grow_plan(int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_pack_t16_u32(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_put_t16_u8_one(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_kmeans_init_perm(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_kmeans_build_csr(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_kmeans_find_splits(uint8_t *, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_ivf_count_assign(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_plan_list_reserve(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_plan_hnsw_reserve(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_plan_flat_tile(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_bytes_lists(const uint8_t *, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_bytes_hnsw(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_validate_ids(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_hnsw_sort_levels(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_hnsw_batch_end(int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_hnsw_sort_group_edges(uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_ann_hnsw_link_fast_add(uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_visited_next_tag(uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_ann_validate_path(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_ann_encode_file_hdr(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_encode_sec_hdr(int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_encode_trailer(int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_save_calc_hnsw_up(const uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_save_calc_list_blocks(const uint8_t *, int64_t, int64_t);"
+      "extern int64_t w7_ann_load_check_hdr(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_load_validate(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_hnsw_zero_loaded_links(uint8_t *, int64_t, int64_t, int64_t);"
+      "extern int64_t w7_ann_match_verb(const uint8_t *, int64_t);"
+      "extern int64_t w7_ann_parse_handle_tok(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_parse_create_base(const uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_parse_create_opt(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_finalize_create(const uint8_t *, int64_t);"
+      "extern int64_t w7_ann_parse_load_opt(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_parse_search_opt(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_validate_search(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_validate_train_add(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w7_ann_validate_export(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "static uint64_t rng_s = 0x77377be0a110001ULL;"
+      "static uint64_t nxt(void) { uint64_t z = (rng_s += 0x9E3779B97F4A7C15ULL); z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL; z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL; return z ^ (z >> 31); }"
+      "static int64_t hlen(void) { static const int64_t vals[] = {-1, INT64_MIN, -100, 0, 1, 7, 15, 64, 1024, INT64_MAX}; return vals[nxt() % 10]; }"
+      "static double now_ms(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6; }"
+      "static uint32_t ref_crc32c(uint32_t crc, const uint8_t *p, size_t n) {"
+      "  for (size_t i = 0; i < n; ++i) { crc ^= p[i]; for (int b = 0; b < 8; ++b) crc = (crc >> 1) ^ (0x82F63B78u & (0u - (crc & 1u))); } return crc;"
+      "}"
+      "static uint16_t ref_f16_sr(float f, uint32_t r) {"
+      "  uint32_t u; memcpy(&u, &f, 4); uint16_t s16 = (uint16_t)((u >> 16) & 0x8000u); uint32_t au = u & 0x7FFFFFFFu;"
+      "  if (au >= 0x7F800000u) return (au == 0x7F800000u) ? (uint16_t)(s16 | 0x7C00u) : (uint16_t)0x7E00u;"
+      "  if (au == 0u) return s16;"
+      "  if (au >= 0x47800000u) return (uint16_t)(s16 | 0x7C00u);"
+      "  if (au >= 0x38800000u) { uint32_t rd = au + (r & 0x1FFFu); uint32_t e = (rd >> 23) & 0xFFu; if (e >= 143u) return (uint16_t)(s16 | 0x7C00u); return (uint16_t)(s16 | ((e - 112u) << 10) | ((rd >> 13) & 0x3FFu)); }"
+      "  float af; memcpy(&af, &au, 4); float sc = af * 16777216.0f; uint32_t q = (uint32_t)sc; float fr = sc - (float)q; float ur = (float)(r >> 8) * (1.0f / 16777216.0f); if (fr > ur) q++; return (uint16_t)(s16 | (uint16_t)q);"
+      "}")
+    "\n"))
+
+;; Gate 3 C11 checked differential tests for ALL 29 TBE exported leaves (part 2a).
+(def- gate3-c-part2a () -> str
+  (string-join
+    (list
+      "typedef struct { int64_t t; int64_t nnz; } W7TblKey;"
+      "static int cmp_w7_tbl(const void *pa, const void *pb) {"
+      "  const W7TblKey *a = pa, *b = pb;"
+      "  if (a->nnz != b->nnz) return a->nnz > b->nnz ? -1 : 1;"
+      "  return a->t < b->t ? -1 : (a->t > b->t ? 1 : 0);"
+      "}"
+      "static void test_tbe_parity(void) {"
+      "  CHK(\"pf env\", w7_tbe_parse_prefetch_env((const uint8_t *)\"  +12\", 5) == 12 && w7_tbe_parse_prefetch_env((const uint8_t *)\"999\", 3) == 64 && w7_tbe_parse_prefetch_env((const uint8_t *)\"-5\", 2) == 0 && w7_tbe_parse_prefetch_env((const uint8_t *)\"-9223372036854775808\", 20) == 0 && w7_tbe_parse_prefetch_env((const uint8_t *)\"9223372036854775808\", 19) == -2);"
+      "  CHK(\"pf dist\", w7_tbe_prefetch_dist(-2, 1024) == 0 && w7_tbe_prefetch_dist(-2, 524288) == 12);"
+      "  CHK(\"choose_thr\", w7_tbe_choose_threads(10000, 10, 8192, 4, 8, 16) == 8 && w7_tbe_choose_threads(100, 10, 8192, 4, 8, 16) == 1);"
+      "  int64_t rng[2]; CHK(\"part\", w7_tbe_partition_range(10, 1, 3, (uint8_t *)rng, 16) == 0 && rng[0] == 4 && rng[1] == 7);"
+      "  float fv[3] = {1.0f, -2.5f, 0.0f}; CHK(\"fin ok\", w7_tbe_check_finite_f32((const uint8_t *)fv, 12, 3) == 1);"
+      "  fv[2] = INFINITY; CHK(\"fin inf\", w7_tbe_check_finite_f32((const uint8_t *)fv, 12, 3) == 0);"
+      "  CHK(\"qmode\", w7_tbe_parse_quant_mode((const uint8_t *)\"4\", 1) == 4 && w7_tbe_parse_quant_mode((const uint8_t *)\"08\", 2) == 8 && w7_tbe_parse_quant_mode((const uint8_t *)\"e4m3fn\", 6) == 9 && w7_tbe_parse_quant_mode((const uint8_t *)\"6\", 1) == -1);"
+      "  uint64_t sc_mem[200]; memset(sc_mem, 0, sizeof(sc_mem)); sc_mem[2] = 16; sc_mem[144] = 8;"
+      "  CHK(\"scratch_bytes\", w7_tbe_scratch_bytes((const uint8_t *)sc_mem, (int64_t)sizeof(sc_mem), 16, 144 * 8, 1200) == 1200 + 8 * 36 + 16 * 16);"
+      "  int64_t gpl[8] = {0}; CHK(\"plan_tbl\", w7_tbe_plan_tables_grow(0, 10, (uint8_t *)gpl, 64) == 1 && gpl[0] == 32 && gpl[1] == 256);"
+      "  CHK(\"plan_arena\", w7_tbe_plan_arena_grow(0, 0, 0, 0, 32, 10, 640, 300, (uint8_t *)gpl, 64) == 1 && gpl[0] == 32 && gpl[2] == 64 && gpl[4] == 1024 && gpl[6] == 300);"
+      "  uint32_t ph[4]; CHK(\"philox\", w7_tbe_philox4x32_10((uint8_t *)ph, 16, 0, 0, 0, 0, 0, 0) == 0 && ph[0] == 0x6627e8d5u);"
+      "  /* M2-R2: verify exact w7_tbe_sr_step_key non-zero output, step sensitivity, and SR rounding sensitivity */"
+      "  uint32_t sk[2] = {0, 0}, sk2[2] = {0, 0}, sk_ref[4] = {0};"
+      "  CHK(\"step_key ref\", w7_tbe_philox4x32_10((uint8_t *)sk_ref, 16, 7, 0, 0x53504C54u, 0x4B455930u, 42, 0) == 0);"
+      "  CHK(\"step_key exact\", w7_tbe_sr_step_key(42, 7, (uint8_t *)sk, 8) == 0 && sk[0] == sk_ref[0] && sk[1] == sk_ref[1] && (sk[0] != 0u || sk[1] != 0u));"
+      "  CHK(\"step_key diff\", w7_tbe_sr_step_key(42, 8, (uint8_t *)sk2, 8) == 0 && (sk2[0] != sk[0] || sk2[1] != sk[1]));"
+      "  float mid4[4]; uint32_t mid_u = 0x3F808000u; for (int i = 0; i < 4; ++i) memcpy(&mid4[i], &mid_u, 4);"
+      "  int n_lo = 0, n_hi = 0, n_diff_key = 0;"
+      "  for (int64_t rr = 0; rr < 16; ++rr) {"
+      "    uint16_t out_a[4] = {0}, out_b[4] = {0}; uint32_t prnd[4] = {0};"
+      "    CHK(\"sr_pack bf16 mid\", w7_tbe_sr_pack_row16((const uint8_t *)mid4, 16, (uint8_t *)out_a, 8, rr, 0, 4, 0, sk[0], sk[1]) == 0);"
+      "    CHK(\"sr_pack bf16 mid2\", w7_tbe_sr_pack_row16((const uint8_t *)mid4, 16, (uint8_t *)out_b, 8, rr, 0, 4, 0, sk2[0], sk2[1]) == 0);"
+      "    CHK(\"sr_pack philox\", w7_tbe_philox4x32_10((uint8_t *)prnd, 16, 0, (uint32_t)rr, 0, 0x53524246u, sk[0], sk[1]) == 0);"
+      "    for (int j = 0; j < 4; ++j) {"
+      "      uint16_t exp = (uint16_t)((mid_u + (prnd[j] & 0xFFFFu)) >> 16);"
+      "      CHK(\"sr_pack exact\", out_a[j] == exp);"
+      "      if (out_a[j] == 0x3F80u) n_lo++; else if (out_a[j] == 0x3F81u) n_hi++;"
+      "      if (out_a[j] != out_b[j]) n_diff_key++;"
+      "    }"
+      "  }"
+      "  CHK(\"sr_pack sensitivity\", n_lo > 0 && n_hi > 0 && n_diff_key > 0);"
+      "  const uint32_t test_u[] = {0u, 0x80000000u, 1u, 0x007FFFFFu, 0x00800000u, 0x33000000u, 0x33800000u, 0x387FFFFFu, 0x38800000u, 0x3F800000u, 0x477FE000u, 0x47800000u, 0x7F800000u, 0x7FC01234u, 0xBF801234u};"
+      "  for (size_t i = 0; i < sizeof(test_u)/4; ++i) {"
+      "    float f; memcpy(&f, &test_u[i], 4);"
+      "    for (uint32_t r = 0; r < 16; ++r) {"
+      "      uint32_t rb = (r == 0) ? 0u : (r == 1 ? 0xFFFFFFFFu : (uint32_t)nxt());"
+      "      CHK(\"f16_sr\", (uint16_t)w7_tbe_f32_to_f16_sr((int64_t)test_u[i], (int64_t)rb) == ref_f16_sr(f, rb));"
+      "    }"
+      "  }"
+      "  float row5[5] = {1.0f, -2.0f, 0.5f, 3.25f, 0.125f}; uint16_t dst5[5] = {0};"
+      "  CHK(\"sr_pack bf16\", w7_tbe_sr_pack_row16((const uint8_t *)row5, 20, (uint8_t *)dst5, 10, 3, 0, 5, 0, sk[0], sk[1]) == 0 && dst5[0] == 0x3F80u);"
+      "  CHK(\"sr_pack f16\", w7_tbe_sr_pack_row16((const uint8_t *)row5, 20, (uint8_t *)dst5, 10, 3, 0, 5, 1, sk[0], sk[1]) == 0 && dst5[0] == 0x3C00u);"
+      "  int64_t meta[10] = {4, 3, 4, 4, 4, 5, 0, 0, 0, 0}; int64_t ro[3] = {0, 5, 10}; int64_t idx[4] = {0, 4, 1, 3}; int64_t bo[5] = {0, 1, 2, 3, 4}; int64_t csro[2];"
+      "  CHK(\"csr i64 ok\", w7_tbe_validate_csr((const uint8_t *)meta, 80, (const uint8_t *)ro, 24, (const uint8_t *)idx, 32, (const uint8_t *)bo, 40, 2, 2, (uint8_t *)csro, 16) == 0 && csro[0] == 10 && csro[1] == 0);"
+      "  ro[0] = 1; CHK(\"csr ro0!=0\", w7_tbe_validate_csr((const uint8_t *)meta, 80, (const uint8_t *)ro, 24, (const uint8_t *)idx, 32, (const uint8_t *)bo, 40, 2, 2, (uint8_t *)csro, 16) == 8);"
+      "  ro[0] = 0; ro[2] = 4; CHK(\"csr ro nonmono\", w7_tbe_validate_csr((const uint8_t *)meta, 80, (const uint8_t *)ro, 24, (const uint8_t *)idx, 32, (const uint8_t *)bo, 40, 2, 2, (uint8_t *)csro, 16) == 9);"
+      "  ro[2] = 10; bo[0] = 5; CHK(\"csr bo0 oob\", w7_tbe_validate_csr((const uint8_t *)meta, 80, (const uint8_t *)ro, 24, (const uint8_t *)idx, 32, (const uint8_t *)bo, 40, 2, 2, (uint8_t *)csro, 16) == 10);"
+      "  bo[0] = 0;"
+      "  int32_t ro32[3] = {0, 5, 10}, idx32[4] = {0, 4, 1, 3}, bo32[5] = {0, 1, 2, 3, 4};"
+      "  int64_t m32[10] = {2, 3, 2, 4, 2, 5, 0, 0, 0, 0};"
+      "  CHK(\"csr i32 ok\", w7_tbe_validate_csr((const uint8_t *)m32, 80, (const uint8_t *)ro32, 12, (const uint8_t *)idx32, 16, (const uint8_t *)bo32, 20, 2, 2, (uint8_t *)csro, 16) == 0 && csro[0] == 10 && csro[1] == 0);"
+      "  int64_t fpl[4] = {0}, qpl[6] = {0}; uint64_t mmb = 0;"
+      "  CHK(\"plan_fwd\", w7_tbe_plan_fwd(0, 1, 0, 0, 640, 2, 2, 16, 0, 10, 4, (uint8_t *)fpl, 32) == 0 && fpl[2] == 64);"
+      "  CHK(\"plan_qpack\", w7_tbe_plan_quant_pack(0, 1, 0, 0, 160, 10, 16, 4, (uint8_t *)qpl, 48) == 0 && qpl[0] == 8 && qpl[1] == 80 && qpl[2] == 20);"
+      "  CHK(\"plan_qfwd\", w7_tbe_plan_quant_fwd(2 | 8 | 16 | 64, 80, 20, 2, 2, 16, 4, 0, 10, 4, (uint8_t *)qpl, 48) == 0 && qpl[4] == 64);"
+      "  CHK(\"mmap_open\", w7_tbe_validate_mmap_open((const uint8_t *)\"/tmp/x\", 6, 0, 0, 100, 1024, (uint8_t *)&mmb, 8) == 0 && mmb == 400);"
+      "  CHK(\"mmap_stat\", w7_tbe_validate_mmap_stat(1, 1, 0, 1000, 1000, 400, 400) == 0 && w7_tbe_validate_mmap_stat(1, 1, 0, 1001, 1000, 400, 400) == 2);"
+      "  /* TBE B: bwd_validate_pre (H2 f64 boundary), bwd_validate_post, ht_clear, M4 O(1) nonempty, M3-R2 O(T+E) radix fill_tables, assign, plan_rows */"
+      "  int64_t bm[17] = {2|16|128, 0, 0, 0, 640, 10, 64, 2, 2, 16, 0, 0, 0, 0, 0, 10, 4};"
+      "  double lr0 = 0.01, eps0 = 1e-6, wd0 = 0.0, lr_big = 1e300;"
+      "  memcpy(&bm[12], &lr0, 8); memcpy(&bm[13], &eps0, 8); memcpy(&bm[14], &wd0, 8);"
+      "  uint64_t spans[21]; memset(spans, 0, sizeof(spans));"
+      "  CHK(\"bwd_pre ok\", w7_tbe_bwd_validate_pre((const uint8_t *)bm, sizeof(bm), (const uint8_t *)spans, sizeof(spans)) == 0);"
+      "  memcpy(&bm[12], &lr_big, 8); CHK(\"bwd_pre 1e300\", w7_tbe_bwd_validate_pre((const uint8_t *)bm, sizeof(bm), (const uint8_t *)spans, sizeof(spans)) == 2);"
+      "  memcpy(&bm[12], &lr0, 8); bm[13] = 0x3690000000000000LL; CHK(\"bwd_pre eps==2^-150\", w7_tbe_bwd_validate_pre((const uint8_t *)bm, sizeof(bm), (const uint8_t *)spans, sizeof(spans)) == 4);"
+      "  bm[13] = 0x3690000000000001LL; CHK(\"bwd_pre eps>2^-150\", w7_tbe_bwd_validate_pre((const uint8_t *)bm, sizeof(bm), (const uint8_t *)spans, sizeof(spans)) == 0);"
+      "  int64_t bpo[4] = {0}; CHK(\"bwd_post\", w7_tbe_bwd_validate_post((const uint8_t *)bm, sizeof(bm), (const uint8_t *)spans, sizeof(spans), (uint8_t *)bpo, 32) == 0 && bpo[0] == 64 && bpo[2] == 16);"
+      "  int64_t hk[16]; memset(hk, 0, sizeof(hk)); CHK(\"ht_clear\", w7_tbe_ht_clear((uint8_t *)hk, 128, 16) == 0 && hk[0] == -1 && hk[15] == -1);"
+      "  int64_t nem[2] = {-1, -1}; CHK(\"nonempty O(1) nb=0\", w7_tbe_bwd_count_nonempty((const uint8_t *)bo, 8, 1, 0, 1000000000LL, (uint8_t *)nem, 16) == 0 && nem[0] == 0 && nem[1] == 0);"
+      "  CHK(\"nonempty\", w7_tbe_bwd_count_nonempty((const uint8_t *)bo, 40, 1, 2, 2, (uint8_t *)nem, 16) == 0 && nem[0] == 2 && nem[1] == 2);"
+      "  /* M3-R2: O(T+E) descending 8-bit LSB radix table sort parity, exact (count desc, tbl_idx asc) tie order, multi-byte 64-bit counts */"
+      "  int64_t ro_r[9] = {0, 10, 20, 30, 40, 50, 60, 70, 80};"
+      "  int64_t bo_r[9] = {0, 256, 256, 512, 513, 513 + (1LL << 40), 513 + (1LL << 40) + 256, 513 + (1LL << 40) + 256 + 65537, 513 + (1LL << 40) + 256 + 65537 + (1LL << 40)};"
+      "  int64_t nnz_r[8], cap_r[8], ord_r[8], tt_r[8], sched_r[128]; int32_t own_r[8];"
+      "  CHK(\"M3 fill multi-byte\", w7_tbe_bwd_fill_tables((const uint8_t *)ro_r, sizeof(ro_r), (const uint8_t *)bo_r, sizeof(bo_r), 3, 1, 8, (uint8_t *)nnz_r, sizeof(nnz_r), (uint8_t *)cap_r, sizeof(cap_r), (uint8_t *)ord_r, sizeof(ord_r)) == 7);"
+      "  CHK(\"M3 radix multi-byte\", w7_tbe_bwd_assign_tables((const uint8_t *)nnz_r, sizeof(nnz_r), (const uint8_t *)cap_r, sizeof(cap_r), (uint8_t *)ord_r, sizeof(ord_r), 7, 16, 2, (uint8_t *)own_r, sizeof(own_r), (uint8_t *)tt_r, sizeof(tt_r), (uint8_t *)sched_r, sizeof(sched_r)) == 0);"
+      "  /* Counts: t0=256, t1=0, t2=256, t3=1, t4=2^40, t5=256, t6=65537, t7=2^40 -> order [4, 7, 6, 0, 2, 5, 3] */"
+      "  CHK(\"M3 radix ties\", ord_r[0] == 4 && ord_r[1] == 7 && ord_r[2] == 6 && ord_r[3] == 0 && ord_r[4] == 2 && ord_r[5] == 5 && ord_r[6] == 3);"
+      "  int64_t ro_big[257], bo_big[257], nnz_big[256], cap_big[256], ord_big[256], tt_big[256]; int32_t own_big[256];"
+      "  W7TblKey ref_big[256]; int64_t ref_ne = 0; ro_big[0] = 0; bo_big[0] = 0;"
+      "  for (int t = 0; t < 256; ++t) {"
+      "    ro_big[t + 1] = ro_big[t] + 1000;"
+      "    int64_t c = (nxt() % 7 == 0) ? 0 : (int64_t)((nxt() % 13) * 257 + (nxt() & 15));"
+      "    bo_big[t + 1] = bo_big[t] + c;"
+      "    if (c > 0) { ref_big[ref_ne].t = t; ref_big[ref_ne].nnz = c; ref_ne++; }"
+      "  }"
+      "  qsort(ref_big, (size_t)ref_ne, sizeof(W7TblKey), cmp_w7_tbl);"
+      "  CHK(\"M3 fill 256\", w7_tbe_bwd_fill_tables((const uint8_t *)ro_big, sizeof(ro_big), (const uint8_t *)bo_big, sizeof(bo_big), 3, 1, 256, (uint8_t *)nnz_big, sizeof(nnz_big), (uint8_t *)cap_big, sizeof(cap_big), (uint8_t *)ord_big, sizeof(ord_big)) == ref_ne);"
+      "  CHK(\"M3 radix 256 diff\", w7_tbe_bwd_assign_tables((const uint8_t *)nnz_big, sizeof(nnz_big), (const uint8_t *)cap_big, sizeof(cap_big), (uint8_t *)ord_big, sizeof(ord_big), ref_ne, 16, 4, (uint8_t *)own_big, sizeof(own_big), (uint8_t *)tt_big, sizeof(tt_big), (uint8_t *)sched_r, sizeof(sched_r)) == 0);"
+      "  for (int64_t i = 0; i < ref_ne; ++i) CHK(\"M3 radix eq\", ord_big[i] == ref_big[i].t);"
+      "  int32_t own[4]; int64_t tt[4], sched[128]; int64_t nnz4[4] = {5, 20, 1, 12}, cap4[4] = {5, 10, 1, 8}, ord4[4] = {0, 1, 2, 3};"
+      "  CHK(\"assign_tbl\", w7_tbe_bwd_assign_tables((const uint8_t *)nnz4, 32, (const uint8_t *)cap4, 32, (uint8_t *)ord4, 32, 4, 64, 2, (uint8_t *)own, 16, (uint8_t *)tt, 32, (uint8_t *)sched, sizeof(sched)) == 0 && ord4[0] == 1 && ord4[1] == 3 && ord4[2] == 0 && ord4[3] == 2 && sched[0] == 0 && sched[2] == 4);"
+      "  int64_t rp[3] = {0}, thn[2] = {10, 5}, oht[2], ocp[2], oge[2];"
+      "  CHK(\"plan_rows_pre\", w7_tbe_bwd_plan_rows_pre(1000, 4, (uint8_t *)rp, 24) == 0 && rp[0] == 4 && rp[1] == 4);"
+      "  CHK(\"plan_rows_post\", w7_tbe_bwd_plan_rows_post((const uint8_t *)thn, 16, 2, 100, 16, (uint8_t *)oht, 16, (uint8_t *)ocp, 16, (uint8_t *)oge, 16) == 0 && oht[0] == 32 && oge[0] == 160);"
+      "}")
+    "\n"))
+
+;; Gate 3 C11 checked differential tests for ALL 46 ANN exported leaves (part 2b).
+(def- gate3-c-part2b () -> str
+  (string-join
+    (list
+      "typedef struct { int32_t level, target, src, seq; } W7Edge;"
+      "static int cmp_w7_edge(const void *pa, const void *pb) {"
+      "  const W7Edge *a = pa, *b = pb;"
+      "  if (a->level != b->level) return a->level < b->level ? -1 : 1;"
+      "  if (a->target != b->target) return a->target < b->target ? -1 : 1;"
+      "  return a->seq < b->seq ? -1 : (a->seq > b->seq ? 1 : 0);"
+      "}"
+      "static void test_ann_parity(int do_bench) {"
+      "  float f2[2] = {1.0f, NAN}; CHK(\"ann_fin\", w7_ann_check_finite_f32((const uint8_t *)f2, 8, 1) == 1 && w7_ann_check_finite_f32((const uint8_t *)f2, 8, 2) == 0);"
+      "  /* H5 + M5: Precomputed 4x256 SW CRC32C parity across all lengths + small & large throughput */"
+      "  uint32_t ctabs[1024]; memset(ctabs, 0xAA, sizeof(ctabs));"
+      "  CHK(\"crc32c init_tabs\", w7_ann_crc32c_init_tabs((uint8_t *)ctabs, (int64_t)sizeof(ctabs)) == 0 && ctabs[0] == 0u && ctabs[1] == 0xF26B8303u);"
+      "  CHK(\"crc32c std\", ((uint32_t)w7_ann_crc32c_sw_update(0xFFFFFFFFu, (const uint8_t *)\"123456789\", 9, (const uint8_t *)ctabs, 4096) ^ 0xFFFFFFFFu) == 0xE3069283u);"
+      "  const size_t clens[] = {0, 1, 3, 4, 7, 8, 15, 32, 63, 64, 65, 127, 255, 256, 480, 2047, 2048, 2049, 4099};"
+      "  uint8_t *cb = (uint8_t *)malloc(4100); CHK(\"cb alloc\", cb != NULL);"
+      "  for (size_t i = 0; i < 4100; ++i) cb[i] = (uint8_t)(nxt() & 255u);"
+      "  for (size_t ci = 0; ci < sizeof(clens)/sizeof(clens[0]); ++ci) {"
+      "    uint32_t r0 = ref_crc32c(0xFFFFFFFFu, cb, clens[ci]);"
+      "    uint32_t r1 = (uint32_t)w7_ann_crc32c_sw_update(0xFFFFFFFFu, cb, (int64_t)clens[ci], (const uint8_t *)ctabs, 4096);"
+      "    CHK(\"crc32c tier parity\", r0 == r1);"
+      "  }"
+      "  free(cb);"
+      "  if (do_bench) {"
+      "    uint8_t sbuf[64]; for (int i = 0; i < 64; ++i) sbuf[i] = (uint8_t)(i * 17u + 3u);"
+      "    volatile uint32_t sc = 0xFFFFFFFFu;"
+      "    double ts0 = now_ms(); for (int r = 0; r < 2000000; ++r) sc = (uint32_t)w7_ann_crc32c_sw_update(sc, sbuf, 8, (const uint8_t *)ctabs, 4096);"
+      "    double mbs_8 = (2000000.0 * 8.0 / (1024.0 * 1024.0)) / ((now_ms() - ts0) / 1000.0);"
+      "    CHK(\"SW CRC32C 8B >= 360 MB/s\", mbs_8 >= 360.0);"
+      "    size_t bsz = 4u << 20; uint8_t *bb = (uint8_t *)malloc(bsz); CHK(\"bb\", bb != NULL);"
+      "    for (size_t i = 0; i < bsz; ++i) bb[i] = (uint8_t)(i * 31u + 7u);"
+      "    volatile uint32_t cs = (uint32_t)w7_ann_crc32c_sw_update(0xFFFFFFFFu, bb, (int64_t)bsz, (const uint8_t *)ctabs, 4096);"
+      "    double t0 = now_ms(); for (int r = 0; r < 8; ++r) cs ^= (uint32_t)w7_ann_crc32c_sw_update(0xFFFFFFFFu, bb, (int64_t)bsz, (const uint8_t *)ctabs, 4096);"
+      "    double mbs = (8.0 * 4.0) / ((now_ms() - t0) / 1000.0); (void)cs; (void)sc; free(bb);"
+      "    CHK(\"SW CRC32C 4MiB >= 700 MB/s\", mbs >= 700.0);"
+      "  }"
+      "  int64_t h = w7_ann_make_handle(7, 42), sg[2] = {0};"
+      "  CHK(\"handle\", w7_ann_decode_handle(h, (uint8_t *)sg, 16) == 1 && sg[0] == 7 && sg[1] == 42);"
+      "  CHK(\"next_gen\", w7_ann_next_gen(0, 5) == 5 && w7_ann_next_gen((1LL << 54) - 1, 0) == 1);"
+      "  CHK(\"ptr_rng\", w7_ann_ptr_in_range(1000, 64, 1063) == 1 && w7_ann_ptr_in_range(1000, 64, 1064) == 0);"
+      "  CHK(\"splitmix64\", w7_ann_splitmix64(0) == (int64_t)0xE220A8397B1DCDAFull);"
+      "  float hs[2] = {-1.5f, 2.0f}, od[3]; int64_t hid[2] = {9, 4}, ol[3];"
+      "  CHK(\"emit_sorted IP\", w7_ann_emit_sorted((const uint8_t *)hs, 8, (const uint8_t *)hid, 16, 2, 3, 1, (uint8_t *)od, 12, (uint8_t *)ol, 24) == 0 && od[0] == 1.5f && od[1] == -2.0f && ol[2] == -1 && isinf(od[2]) && od[2] < 0.0f);"
+      "  int64_t mqp[3] = {0}; CHK(\"minq_grow\", w7_ann_minq_grow_plan(0, (uint8_t *)mqp, 24) == 1 && mqp[0] == 256 && mqp[1] == 1024);"
+      "  uint32_t ps[4] = {10, 20, 30, 40}, pd[32] = {0};"
+      "  CHK(\"pack_t16\", w7_ann_pack_t16_u32((const uint8_t *)ps, 16, (uint8_t *)pd, 128, 2, 2) == 0 && pd[0] == 10 && pd[1] == 30 && pd[16] == 20 && pd[17] == 40);"
+      "  uint8_t c1[2] = {7, 9}, cd[32] = {0};"
+      "  CHK(\"put_t16_u8\", w7_ann_put_t16_u8_one(c1, 2, cd, 32, 15, 2) == 0 && cd[15] == 7 && cd[31] == 9 && w7_ann_put_t16_u8_one(c1, 2, cd, 30, 15, 2) == -1);"
+      "  /* M2-R2: k-means init_perm exact MINSTD permutation elements, uniqueness, and centroid copy checks */"
+      "  int64_t perm[16], ref_perm[16], seen_p[16] = {0}, kcnt[4], koff[5];"
+      "  float kx[48], kc[15] = {0}; for (int i = 0; i < 48; ++i) kx[i] = (float)(i + 1) * 0.5f;"
+      "  for (int i = 0; i < 16; ++i) ref_perm[i] = i;"
+      "  { uint64_t ms = (42ULL % 2147483646ULL) + 1ULL; for (int i = 0; i < 5; ++i) { ms = (ms * 48271ULL) % 2147483647ULL; int64_t j = i + (int64_t)(ms % (uint64_t)(16 - i)); int64_t t = ref_perm[i]; ref_perm[i] = ref_perm[j]; ref_perm[j] = t; } }"
+      "  CHK(\"km_init\", w7_ann_kmeans_init_perm((uint8_t *)perm, sizeof(perm), (const uint8_t *)kx, sizeof(kx), (uint8_t *)kc, sizeof(kc), 16, 3, 5, 42) == 0);"
+      "  for (int i = 0; i < 16; ++i) { CHK(\"km_init perm exact\", perm[i] == ref_perm[i] && perm[i] >= 0 && perm[i] < 16 && !seen_p[perm[i]]); seen_p[perm[i]] = 1; }"
+      "  for (int c = 0; c < 5; ++c) for (int j = 0; j < 3; ++j) CHK(\"km_init cent exact\", kc[c * 3 + j] == kx[perm[c] * 3 + j]);"
+      "  int32_t kas[4] = {1, 0, 1, 1};"
+      "  CHK(\"km_csr\", w7_ann_kmeans_build_csr((const uint8_t *)kas, 16, (uint8_t *)kcnt, 16, (uint8_t *)koff, 24, (uint8_t *)perm, 32, 4, 2) == 0 && koff[1] == 1 && koff[2] == 4);"
+      "  for (int tc = 0; tc < 32; ++tc) {"
+      "    int64_t k = 1 + (int64_t)(nxt() % 128);"
+      "    int64_t *r0 = (int64_t *)malloc((size_t)k * 8), *r1 = (int64_t *)malloc((size_t)k * 8);"
+      "    int64_t *hp = (int64_t *)malloc((size_t)k * 8), *p0 = (int64_t *)malloc((size_t)k * 16), *p1 = (int64_t *)malloc((size_t)k * 16);"
+      "    for (int64_t i = 0; i < k; ++i) r0[i] = (tc == 0) ? 0 : ((nxt() & 1) ? 0 : (int64_t)(1 + (nxt() % 6)));"
+      "    memcpy(r1, r0, (size_t)k * 8); int64_t ns0 = 0;"
+      "    for (int64_t c = 0; c < k; ++c) if (r0[c] == 0) { int64_t big = 0; for (int64_t b = 1; b < k; ++b) if (r0[b] > r0[big]) big = b; int64_t hf = r0[big] >> 1; r0[c] = hf; r0[big] -= hf; p0[2*ns0] = c; p0[2*ns0+1] = big; ns0++; }"
+      "    int64_t ns1 = w7_ann_kmeans_find_splits((uint8_t *)r1, k * 8, k, (uint8_t *)hp, k * 8, (uint8_t *)p1, k * 16);"
+      "    CHK(\"M2 splits parity\", ns0 == ns1 && memcmp(r0, r1, (size_t)k * 8) == 0 && (ns0 == 0 || memcmp(p0, p1, (size_t)ns0 * 16) == 0));"
+      "    free(r0); free(r1); free(hp); free(p0); free(p1);"
+      "  }"
+      "  CHK(\"ivf_cnt\", w7_ann_ivf_count_assign((const uint8_t *)kas, 16, (uint8_t *)kcnt, 16, 4, 2) == 0 && kcnt[0] == 1 && kcnt[1] == 3);"
+      "  /* H3: max-cap list reserve separates logical RT_ANN_MAX_NTOTAL (2147483583) from physical T16 cap (2147483584) */"
+      "  int64_t lpl[5] = {0}, hpl[6] = {0}, tpl[4] = {0};"
+      "  CHK(\"H3 list max flat\", w7_ann_plan_list_reserve(0, 2147483583LL, 4, 0, 0, 0, 0, (uint8_t *)lpl, 40) == 1 && lpl[0] == 2147483584LL && lpl[2] == 2147483584LL * 16LL);"
+      "  CHK(\"H3 list max pq\", w7_ann_plan_list_reserve(0, 2147483583LL, 4, 2, 4, 1, 0, (uint8_t *)lpl, 40) == 1 && lpl[0] == 2147483584LL);"
+      "  CHK(\"H3 list over max\", w7_ann_plan_list_reserve(0, 2147483584LL, 4, 0, 0, 0, 0, (uint8_t *)lpl, 40) == -1);"
+      "  CHK(\"hnsw_res\", w7_ann_plan_hnsw_reserve(0, 100, 16, 32, 0, (uint8_t *)hpl, 48) == 1 && hpl[0] == 1024);"
+      "  CHK(\"flat_tile\", w7_ann_plan_flat_tile(12, 1000, 64, 4, (uint8_t *)tpl, 32) == 0 && tpl[0] == 6 && tpl[1] == 2);"
+      "  int64_t ldesc[6] = {10, 16, 1, 0, 0, 1}; CHK(\"bytes_lists\", w7_ann_bytes_lists((const uint8_t *)ldesc, 48, 1, 4, 0) == 16*8 + 16*4*4);"
+      "  int32_t hlv[3] = {0, 2, 1}; CHK(\"bytes_hnsw\", w7_ann_bytes_hnsw((const uint8_t *)hlv, 12, 3, 4, 4, 2, 4) > 0);"
+      "  /* M4: O(1) auto-ID fast path + HNSW sort_levels, batch_end overflow, M3 radix sort_group_edges, link_fast_add, visited */"
+      "  int64_t idi[2] = {0, 0};"
+      "  CHK(\"M4 O(1) ids sorted\", w7_ann_validate_ids(NULL, 0, NULL, 0, 1000000000LL, 10, 5, 9, 1, (uint8_t *)idi, 16) == 0 && idi[0] == 1000000009LL && idi[1] == 0);"
+      "  CHK(\"M4 O(1) ids uns\", w7_ann_validate_ids(NULL, 0, NULL, 0, 1000000000LL, 10, 5, 10, 1, (uint8_t *)idi, 16) == 0 && idi[1] == 1);"
+      "  int32_t hord[3] = {0}; int64_t hcs[26];"
+      "  CHK(\"hnsw_sort_lv\", w7_ann_hnsw_sort_levels((const uint8_t *)hlv, 12, 0, 3, (uint8_t *)hord, 12, (uint8_t *)hcs, sizeof(hcs)) == 0 && hord[0] == 1 && hord[1] == 2 && hord[2] == 0);"
+      "  CHK(\"M7 batch_end ovf\", w7_ann_hnsw_batch_end(65536, 0, INT64_MAX - 10, INT64_MAX) == INT64_MAX);"
+      "  W7Edge er[64], e2[64], et[64]; int64_t gs[65]; uint32_t rh[256];"
+      "  for (int i = 0; i < 64; ++i) { er[i].level = (int32_t)(nxt() % 7) - 1; er[i].target = (int32_t)(nxt() % 1000) - 5; er[i].src = i; er[i].seq = (int32_t)(nxt() % 300) - 50; e2[i] = er[i]; }"
+      "  qsort(er, 64, sizeof(W7Edge), cmp_w7_edge);"
+      "  int64_t ng = w7_ann_hnsw_sort_group_edges((uint8_t *)e2, sizeof(e2), (uint8_t *)et, sizeof(et), (uint8_t *)gs, sizeof(gs), (uint8_t *)rh, sizeof(rh), 64);"
+      "  CHK(\"M3 radix ng\", ng > 0 && gs[0] == 0 && gs[ng] == 64);"
+      "  for (int i = 0; i < 64; ++i) CHK(\"M3 radix eq\", e2[i].level == er[i].level && e2[i].target == er[i].target && e2[i].seq == er[i].seq);"
+      "  int32_t lk[4] = {1, 5, 99, 99};"
+      "  CHK(\"link_add\", w7_ann_hnsw_link_fast_add((uint8_t *)lk, 16, 5, 2) == 0 && w7_ann_hnsw_link_fast_add((uint8_t *)lk, 16, 7, 2) == 1 && w7_ann_hnsw_link_fast_add((uint8_t *)lk, 16, 8, 2) == 2);"
+      "  /* M2-R2: verify w7_ann_hnsw_zero_loaded_links zeroes pre-filled sentinel tails and rejects bad counts */"
+      "  int32_t lk2[8] = {1, 5, 0x5A5A5A5A, 0x7B7B7B7B, 0, 0x11111111, 0x22222222, 0x33333333};"
+      "  CHK(\"zero_links sentinel\", w7_ann_hnsw_zero_loaded_links((uint8_t *)lk2, sizeof(lk2), 2, 3) == 0 && lk2[0] == 1 && lk2[1] == 5 && lk2[2] == 0 && lk2[3] == 0 && lk2[4] == 0 && lk2[5] == 0 && lk2[6] == 0 && lk2[7] == 0);"
+      "  lk2[0] = 4; CHK(\"zero_links bad cnt\", w7_ann_hnsw_zero_loaded_links((uint8_t *)lk2, sizeof(lk2), 2, 3) == -1);"
+      "  lk2[0] = -1; CHK(\"zero_links neg cnt\", w7_ann_hnsw_zero_loaded_links((uint8_t *)lk2, sizeof(lk2), 2, 3) == -1);"
+      "  uint8_t vt[64]; memset(vt, 1, 64); CHK(\"vtag wrap\", w7_ann_visited_next_tag(vt, 64, 255) == 1 && vt[0] == 0 && vt[63] == 0);"
+      "  /* ANN B: persistence encoders/validators & H1 RPC parsing */"
+      "  CHK(\"val_path\", w7_ann_validate_path((const uint8_t *)\"/tmp/a\", 6, 64) == 0 && w7_ann_validate_path((const uint8_t *)\"rel\", 3, 64) == 1);"
+      "  int64_t fcfg[11] = {0, 0, 2, 1, 0, 0, 0, 0, 0, 1234, 10};"
+      "  uint8_t ffile[512]; memset(ffile, 0, sizeof(ffile));"
+      "  CHK(\"enc_hdr\", w7_ann_encode_file_hdr((const uint8_t *)fcfg, 88, 0, 0, -1, ffile, 128) == 0);"
+      "  CHK(\"enc_sec0\", w7_ann_encode_sec_hdr(1514754892LL, 8, 128, ffile + 128, 64) == 0);"
+      "  CHK(\"enc_sec1\", w7_ann_encode_sec_hdr(542327881LL, 0, 200, ffile + 256, 64) == 56);"
+      "  CHK(\"enc_sec2\", w7_ann_encode_sec_hdr(1413694806LL, 0, 320, ffile + 320, 64) == 0);"
+      "  uint32_t fcrc = (uint32_t)w7_ann_crc32c_sw_update(0xFFFFFFFFu, ffile, 384, (const uint8_t *)ctabs, 4096);"
+      "  CHK(\"enc_tr\", w7_ann_encode_trailer(384, (int64_t)fcrc, ffile + 384, 16) == 400);"
+      "  uint8_t rhdr[120] = {0}; int64_t rpl[16] = {0};"
+      "  CHK(\"load_hdr\", w7_ann_load_check_hdr(ffile, 400, (int64_t)(fcrc ^ 0xFFFFFFFFu), rhdr, 120) == 0);"
+      "  CHK(\"load_val\", w7_ann_load_validate(ffile, 400, rhdr, 120, (uint8_t *)rpl, 128) == 0);"
+      "  CHK(\"calc_up\", w7_ann_save_calc_hnsw_up((const uint8_t *)hlv, 12, 3, 4) == 3 * 20);"
+      "  CHK(\"calc_lb\", w7_ann_save_calc_list_blocks((const uint8_t *)ldesc, 48, 1) == 1);"
+      "  CHK(\"verbs\", w7_ann_match_verb((const uint8_t *)\"ANN_CREATE\", 10) == 0 && w7_ann_match_verb((const uint8_t *)\"ANN_ADD\", 7) == 5 && w7_ann_match_verb((const uint8_t *)\"ANN_SEARCH\", 10) == 6 && w7_ann_match_verb((const uint8_t *)\"ANN_EXPORT\", 10) == 8 && w7_ann_match_verb((const uint8_t *)\"TBE_FWD\", 7) == -1);"
+      "  uint64_t hp2 = 0; CHK(\"htok\", w7_ann_parse_handle_tok((const uint8_t *)\"h:12345\", 7, (uint8_t *)&hp2, 8) == 1 && hp2 == 12345);"
+      "  /* H1: overflow bypass 922337203685477580816 / 92233720368547758081, -0 options, empty filter=/rerank_src= */"
+      "  int64_t ccfg[11] = {0};"
+      "  CHK(\"H1 ovf d1\", w7_ann_parse_create_base((const uint8_t *)\"flat\", 4, (const uint8_t *)\"l2\", 2, (const uint8_t *)\"922337203685477580816\", 21, (uint8_t *)ccfg, 88) == 3);"
+      "  CHK(\"H1 ovf d2\", w7_ann_parse_create_base((const uint8_t *)\"flat\", 4, (const uint8_t *)\"l2\", 2, (const uint8_t *)\"92233720368547758081\", 20, (uint8_t *)ccfg, 88) == 3);"
+      "  CHK(\"H1 base ok\", w7_ann_parse_create_base((const uint8_t *)\"ivf_pq\", 6, (const uint8_t *)\"l2\", 2, (const uint8_t *)\"16\", 2, (uint8_t *)ccfg, 88) == 0);"
+      "  CHK(\"H1 seed=-0\", w7_ann_parse_create_opt((const uint8_t *)\"seed=-0\", 7, (uint8_t *)ccfg, 88) == 0 && ccfg[9] == 0);"
+      "  CHK(\"H1 store=-0\", w7_ann_parse_create_opt((const uint8_t *)\"store=-0\", 8, (uint8_t *)ccfg, 88) == 0 && ccfg[6] == 0);"
+      "  CHK(\"H1 iters=-0\", w7_ann_parse_create_opt((const uint8_t *)\"iters=-0\", 8, (uint8_t *)ccfg, 88) == 0 && ccfg[10] == 0);"
+      "  CHK(\"H1 opt ovf\", w7_ann_parse_create_opt((const uint8_t *)\"seed=922337203685477580816\", 26, (uint8_t *)ccfg, 88) == 1);"
+      "  CHK(\"H1 fin ok\", w7_ann_finalize_create((const uint8_t *)ccfg, 88) == 0);"
+      "  int64_t mmv = -1; CHK(\"H1 mmap=-0\", w7_ann_parse_load_opt((const uint8_t *)\"mmap=-0\", 7, (uint8_t *)&mmv, 8) == 0 && mmv == 0);"
+      "  int64_t scfg[12] = {2, 1, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0};"
+      "  CHK(\"H1 rerank=-0\", w7_ann_parse_search_opt((const uint8_t *)\"rerank=-0\", 9, (uint8_t *)scfg, 96) == 0 && scfg[4] == 0);"
+      "  CHK(\"H1 empty filter=\", w7_ann_parse_search_opt((const uint8_t *)\"filter=\", 7, (uint8_t *)scfg, 96) == 2);"
+      "  CHK(\"H1 empty rr_src=\", w7_ann_parse_search_opt((const uint8_t *)\"rerank_src=\", 11, (uint8_t *)scfg, 96) == 3);"
+      "  CHK(\"val_search\", w7_ann_validate_search(0, 1, 10, 4, 1, 0, 9, (uint8_t *)scfg, 96) == 0 && scfg[5] == 8 && scfg[6] == 2);"
+      "  int64_t tcnt = 0; CHK(\"val_ta\", w7_ann_validate_train_add(1, 0, 4, 5, (uint8_t *)&tcnt, 8) == 0 && tcnt == 20);"
+      "  CHK(\"val_exp\", w7_ann_validate_export((const uint8_t *)\"centroids\", 9, 1, 1, 0, 4, 8, 0, 0, (uint8_t *)&tcnt, 8) == 1 && tcnt == 32);"
+      "}")
+    "\n"))
+
+;; Gate 3 C11 seeded hostile fuzz pass across ALL 73 exported leaves + logical length > buf checks (part 3).
+(def- gate3-c-part3 () -> str
+  (string-join
+    (list
+      "static void test_hostile_fuzz(void) {"
+      "  uint8_t *b0 = (uint8_t *)calloc(1, 4096); uint8_t *b1 = (uint8_t *)calloc(1, 4096);"
+      "  uint8_t *b2 = (uint8_t *)calloc(1, 4096); uint8_t *b3 = (uint8_t *)calloc(1, 4096);"
+      "  uint8_t *b4 = (uint8_t *)calloc(1, 4096); uint8_t *b5 = (uint8_t *)calloc(1, 4096);"
+      "  uint8_t *b6 = (uint8_t *)calloc(1, 4096); uint8_t *b7 = (uint8_t *)calloc(1, 4096);"
+      "  CHK(\"alloc\", b0 && b1 && b2 && b3 && b4 && b5 && b6 && b7);"
+      "  /* Explicit hostile logical-length > buf-size checks */"
+      "  CHK(\"len>buf fin\", w7_tbe_check_finite_f32(b0, 12, 1000) == -1 && w7_ann_check_finite_f32(b0, 12, 1000) == -1);"
+      "  CHK(\"len>buf ht\", w7_tbe_ht_clear(b3, 16, 100) == -1);"
+      "  CHK(\"len>buf pack\", w7_ann_pack_t16_u32(b0, 16, b3, 16, 64, 4) == -1);"
+      "  CHK(\"len>buf splits\", w7_ann_kmeans_find_splits(b3, 16, 100, b4, 16, b5, 16) == -1);"
+      "  CHK(\"len>buf edges\", w7_ann_hnsw_sort_group_edges(b3, 32, b4, 32, b5, 32, b6, 1024, 100) == -1);"
+      "  CHK(\"null+max\", w7_ann_crc32c_init_tabs(NULL, INT64_MAX) == -1 && w7_ann_crc32c_sw_update(0, NULL, INT64_MAX, b0, 4096) == -1 && w7_tbe_parse_prefetch_env(NULL, INT64_MAX) == -2);"
+      "  volatile int64_t sink = 0;"
+      "  for (int iter = 0; iter < 512; ++iter) {"
+      "    for (int k = 0; k < 256; ++k) { uint64_t v = nxt(); memcpy(b0 + k*8, &v, 8); v = nxt(); memcpy(b1 + k*8, &v, 8); v = nxt(); memcpy(b2 + k*8, &v, 8); }"
+      "    uint8_t *p0 = (nxt() & 3) ? b0 : NULL; int64_t l0 = p0 ? ((nxt() & 1) ? (int64_t)(nxt() % 1024) : hlen()) : hlen();"
+      "    uint8_t *p1 = (nxt() & 3) ? b1 : NULL; int64_t l1 = p1 ? ((nxt() & 1) ? (int64_t)(nxt() % 1024) : hlen()) : hlen();"
+      "    uint8_t *p2 = (nxt() & 3) ? b2 : NULL; int64_t l2 = p2 ? ((nxt() & 1) ? (int64_t)(nxt() % 1024) : hlen()) : hlen();"
+      "    uint8_t *p3 = (nxt() & 3) ? b3 : NULL; int64_t l3 = p3 ? ((nxt() & 1) ? (int64_t)(nxt() % 1024) : hlen()) : hlen();"
+      "    uint8_t *p4 = (nxt() & 3) ? b4 : NULL; int64_t l4 = p4 ? ((nxt() & 1) ? (int64_t)(nxt() % 1024) : hlen()) : hlen();"
+      "    if (p0 && l0 > 4096) l0 = -1;"
+      "    if (p1 && l1 > 4096) l1 = -1;"
+      "    if (p2 && l2 > 4096) l2 = -1;"
+      "    if (p3 && l3 > 4096) l3 = -1;"
+      "    if (p4 && l4 > 4096) l4 = -1;"
+      "    int64_t a0 = (int64_t)nxt(), a1 = (int64_t)nxt(), a2 = (int64_t)nxt(), a3 = (int64_t)nxt();"
+      "    if (iter & 1) { a0 = hlen(); a1 = hlen(); a2 = hlen(); a3 = hlen(); }"
+      "    sink ^= w7_tbe_parse_prefetch_env(p0, l0); sink ^= w7_tbe_prefetch_dist(a0, a1);"
+      "    sink ^= w7_tbe_choose_threads(a0, a1, a2, a3, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 32) - 4);"
+      "    sink ^= w7_tbe_partition_range(a0, a1, a2, p3, l3); sink ^= w7_tbe_check_finite_f32(p0, l0, a0);"
+      "    sink ^= w7_tbe_parse_quant_mode(p0, l0); sink ^= w7_tbe_scratch_bytes(p0, l0, a0, a1, a2);"
+      "    sink ^= w7_tbe_plan_tables_grow(a0, a1, p3, l3);"
+      "    sink ^= w7_tbe_plan_arena_grow(a0, a1, a2, a3, (int64_t)nxt(), (int64_t)nxt(), (int64_t)nxt(), (int64_t)nxt(), p3, l3);"
+      "    sink ^= w7_tbe_philox4x32_10(p3, l3, a0, a1, a2, a3, (int64_t)nxt(), (int64_t)nxt());"
+      "    sink ^= w7_tbe_sr_step_key(a0, a1, p3, l3); sink ^= w7_tbe_f32_to_f16_sr(a0, a1);"
+      "    sink ^= w7_tbe_sr_pack_row16(p0, l0, p3, l3, a0, (int64_t)(nxt() % 64) - 8, (int64_t)(nxt() % 64) - 8, a1 & 1, a2, a3);"
+      "    sink ^= w7_tbe_validate_csr(p0, l0, p1, l1, p2, l2, p3, l3, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 16) - 2, p4, l4);"
+      "    sink ^= w7_tbe_plan_fwd(a0 & 1, a1 & 1, a2 & 1, a3 & 15, a0, a1, a2, a3, a0 & 3, a1, a2, p3, l3);"
+      "    sink ^= w7_tbe_plan_quant_pack(a0 & 1, a1 & 1, a2 & 1, a3 & 15, a0, a1, a2, a3 & 15, p3, l3);"
+      "    sink ^= w7_tbe_plan_quant_fwd(a0, a1, a2, a3, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 32) - 4, a0 & 15, a1 & 3, a2, a3, p3, l3);"
+      "    sink ^= w7_tbe_validate_mmap_open(p0, l0, a0 & 1, a1 & 15, a2, a3, p3, l3);"
+      "    sink ^= w7_tbe_validate_mmap_stat(a0 & 1, a1 & 1, a2 & 1, a0, a1, a2, a3);"
+      "    sink ^= w7_tbe_bwd_validate_pre(p0, l0, p1, l1); sink ^= w7_tbe_bwd_validate_post(p0, l0, p1, l1, p3, l3);"
+      "    sink ^= w7_tbe_ht_clear(p3, l3, (int64_t)(nxt() % 64) - 8);"
+      "    sink ^= w7_tbe_bwd_count_nonempty(p0, l0, a0 & 1, (int64_t)(nxt() % 8) - 1, (int64_t)(nxt() % 8) - 1, p3, l3);"
+      "    sink ^= w7_tbe_bwd_fill_tables(p0, l0, p1, l1, a0 & 3, (int64_t)(nxt() % 8) - 1, (int64_t)(nxt() % 8) - 1, p3, l3, p4, l4, b5, 512);"
+      "    sink ^= w7_tbe_bwd_assign_tables(p0, l0, p1, l1, b6, 512, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 20) - 2, p3, l3, p4, l4, b5, 1024);"
+      "    sink ^= w7_tbe_bwd_plan_rows_pre(a0, a1, p3, l3);"
+      "    sink ^= w7_tbe_bwd_plan_rows_post(p0, l0, (int64_t)(nxt() % 20) - 2, a0, a1, p3, l3, p4, l4, b5, 256);"
+      "    sink ^= w7_ann_check_finite_f32(p0, l0, a0); sink ^= w7_ann_crc32c_init_tabs(p3, l3); sink ^= w7_ann_crc32c_sw_update(a0, p0, l0, p1, l1);"
+      "    sink ^= w7_ann_make_handle(a0, a1); sink ^= w7_ann_decode_handle(a0, p3, l3);"
+      "    sink ^= w7_ann_next_gen(a0, a1); sink ^= w7_ann_ptr_in_range(a0, a1, a2); sink ^= w7_ann_splitmix64(a0);"
+      "    sink ^= w7_ann_emit_sorted(p0, l0, p1, l1, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 32) - 4, a0 & 1, p3, l3, p4, l4);"
+      "    sink ^= w7_ann_minq_grow_plan(a0, p3, l3);"
+      "    sink ^= w7_ann_pack_t16_u32(p0, l0, p3, l3, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 16) - 2);"
+      "    sink ^= w7_ann_put_t16_u8_one(p0, l0, p3, l3, (int64_t)(nxt() % 32) - 4, (int64_t)(nxt() % 16) - 2);"
+      "    sink ^= w7_ann_kmeans_init_perm(p3, l3, p0, l0, p4, l4, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 8) - 1, (int64_t)(nxt() % 8) - 1, a0);"
+      "    sink ^= w7_ann_kmeans_build_csr(p0, l0, p3, l3, p4, l4, b5, 512, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 8) - 1);"
+      "    sink ^= w7_ann_kmeans_find_splits(p3, l3, (int64_t)(nxt() % 16) - 2, b5, 512, p4, l4);"
+      "    sink ^= w7_ann_ivf_count_assign(p0, l0, p3, l3, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 16) - 2);"
+      "    sink ^= w7_ann_plan_list_reserve(a0, a1, a2, a3 & 3, (int64_t)(nxt() % 32) - 4, a0 & 1, a1 & 1, p3, l3);"
+      "    sink ^= w7_ann_plan_hnsw_reserve(a0, a1, a2, a3, a0 & 1, p3, l3); sink ^= w7_ann_plan_flat_tile(a0, a1, a2, a3, p3, l3);"
+      "    sink ^= w7_ann_bytes_lists(p0, l0, (int64_t)(nxt() % 16) - 2, a0, a1);"
+      "    sink ^= w7_ann_bytes_hnsw(p0, l0, (int64_t)(nxt() % 16) - 2, a0, a1, a2, a3);"
+      "    sink ^= w7_ann_validate_ids(p0, l0, p3, l3, (int64_t)(nxt() % 16) - 2, a0, a1, a2, a3 & 1, p4, l4);"
+      "    sink ^= w7_ann_hnsw_sort_levels(p0, l0, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 16) - 2, p3, l3, p4, l4);"
+      "    sink ^= w7_ann_hnsw_batch_end(a0, a1, a2, a3);"
+      "    sink ^= w7_ann_hnsw_sort_group_edges(p3, l3, b6, 2048, p4, l4, b7, 1024, (int64_t)(nxt() % 32) - 4);"
+      "    sink ^= w7_ann_hnsw_link_fast_add(p3, l3, a0, (int64_t)(nxt() % 32) - 4); sink ^= w7_ann_visited_next_tag(p3, l3, a0);"
+      "    sink ^= w7_ann_validate_path(p0, l0, a0); sink ^= w7_ann_encode_file_hdr(p0, l0, a0, a1, a2, p3, l3);"
+      "    sink ^= w7_ann_encode_sec_hdr(a0, a1, a2, p3, l3); sink ^= w7_ann_encode_trailer(a0, a1, p3, l3);"
+      "    sink ^= w7_ann_save_calc_hnsw_up(p0, l0, (int64_t)(nxt() % 16) - 2, a0);"
+      "    sink ^= w7_ann_save_calc_list_blocks(p0, l0, (int64_t)(nxt() % 16) - 2);"
+      "    sink ^= w7_ann_load_check_hdr(p0, l0, a0, p3, l3); sink ^= w7_ann_load_validate(p0, l0, p1, l1, p3, l3);"
+      "    sink ^= w7_ann_hnsw_zero_loaded_links(p3, l3, (int64_t)(nxt() % 16) - 2, (int64_t)(nxt() % 16) - 2);"
+      "    sink ^= w7_ann_match_verb(p0, l0); sink ^= w7_ann_parse_handle_tok(p0, l0, p3, l3);"
+      "    sink ^= w7_ann_parse_create_base(p0, l0, p1, l1, p2, l2, p3, l3);"
+      "    sink ^= w7_ann_parse_create_opt(p0, l0, p3, l3); sink ^= w7_ann_finalize_create(p0, l0);"
+      "    sink ^= w7_ann_parse_load_opt(p0, l0, p3, l3); sink ^= w7_ann_parse_search_opt(p0, l0, p3, l3);"
+      "    sink ^= w7_ann_validate_search(a0 & 3, a1 & 1, a2, a3, a0, a1 & 1, a2, p3, l3);"
+      "    sink ^= w7_ann_validate_train_add(a0 & 1, a1 & 1, a2, a3, p3, l3);"
+      "    sink ^= w7_ann_validate_export(p0, l0, a0 & 1, a1 & 1, a2 & 1, a0, a1, a2, a3, p3, l3);"
+      "  }"
+      "  (void)sink;"
+      "  free(b0); free(b1); free(b2); free(b3); free(b4); free(b5); free(b6); free(b7);"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  int do_bench = (argc > 1 && strcmp(argv[1], \"--bench\") == 0);"
+      "  test_tbe_parity();"
+      "  test_ann_parity(do_bench);"
+      "  test_hostile_fuzz();"
+      "  printf(\"W7_TBE_ANN_PARITY_AND_FUZZ_OK\\n\");"
+      "  return 0;"
+      "}")
+    "\n"))
+
+;; Gate 3c C11 header integration regression harness: dynamic-pagesize SIGBUS, C1-R2 TOCTOU, M4-R2 HNSW scaling, H2 SIGFPE, H1 RPC.
+(def- gate3c-c-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <fenv.h>"
+      "#include <math.h>"
+      "#include <pthread.h>"
+      "#include <sched.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <time.h>"
+      "#include \"rt_common.h\""
+      "#include \"rt_path_guard.h\""
+      "#include \"rt_fp8.h\""
+      "#define CHK(m, c) do { if (!(c)) { fprintf(stderr, \"FAIL 3c: %s (line %d)\\n\", (m), __LINE__); exit(1); } } while (0)"
+      "static bool rt_op_err(char *ec, char *eb, size_t esz, const char *c, const char *m) {"
+      "  if (ec) strcpy(ec, c);"
+      "  if (eb && esz) snprintf(eb, esz, \"%s\", m);"
+      "  return false;"
+      "}"
+      "static inline int64_t rt_read_idx_elem(const RtSlot *s, int64_t i) {"
+      "  return s->dtype == DT_I64 ? ((const int64_t *)s->host_ptr)[i] : (int64_t)((const int32_t *)s->host_ptr)[i];"
+      "}"
+      "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t numel, bool zero_init, uint64_t *out_h, char *eb, size_t esz) {"
+      "  (void)eb; (void)esz; int s = ++st->last_new_slot;"
+      "  size_t es = (dt == DT_I64) ? 8u : (dt == DT_U8 ? 1u : ((dt == DT_F16 || dt == DT_BF16) ? 2u : 4u));"
+      "  size_t nb = (size_t)numel * es; void *p = zero_init ? calloc(nb > 0 ? nb : 1u, 1u) : malloc(nb > 0 ? nb : 1u);"
+      "  if (!p) return -1;"
+      "  st->slots[s].in_use = true; st->slots[s].gen = 1; st->slots[s].dtype = dt;"
+      "  st->slots[s].numel = numel; st->slots[s].nbytes = nb; st->slots[s].host_ptr = p;"
+      "  if (out_h) *out_h = rt_make_handle(s, 1);"
+      "  return s;"
+      "}"
+      "static int rt_alloc_slot(RtState *st, RtDtype dt, int64_t numel, uint64_t *out_h, char *eb, size_t esz) {"
+      "  return rt_alloc_slot_ex(st, dt, numel, true, out_h, eb, esz);"
+      "}"
+      "static void rt_free_slot_idx(RtState *st, int s) {"
+      "  if (s > 0 && st->slots[s].in_use) { free(st->slots[s].host_ptr); memset(&st->slots[s], 0, sizeof(st->slots[s])); }"
+      "}"
+      "static bool rt_write_file_all(int fd, const void *buf, size_t len) {"
+      "  const uint8_t *p = (const uint8_t *)buf;"
+      "  while (len > 0) { ssize_t w = write(fd, p, len); if (w <= 0) return false; p += w; len -= (size_t)w; } return true;"
+      "}"
+      "#include \"rt_tbe_ops.h\""
+      "#include \"rt_ann_ops.h\""
+      "static uint8_t *read_whole_file(const char *p, size_t *out_sz) {"
+      "  int fd = open(p, O_RDONLY); CHK(\"open rwf\", fd >= 0);"
+      "  struct stat sb; CHK(\"fstat rwf\", fstat(fd, &sb) == 0 && sb.st_size > 0);"
+      "  size_t sz = (size_t)sb.st_size; uint8_t *buf = (uint8_t *)malloc(sz); CHK(\"malloc rwf\", buf != NULL);"
+      "  size_t got = 0; while (got < sz) { ssize_t r = read(fd, buf + got, sz - got); CHK(\"read rwf\", r > 0); got += (size_t)r; }"
+      "  close(fd); *out_sz = sz; return buf;"
+      "}"
+      "typedef struct {"
+      "  int32_t *lv_ptr;"
+      "  int32_t orig_lv;"
+      "  volatile int started;"
+      "  volatile int stop;"
+      "} W7LvRaceCtx;"
+      "static void *w7_lv_mutator_fn(void *arg) {"
+      "  W7LvRaceCtx *ctx = (W7LvRaceCtx *)arg;"
+      "  static const int32_t vals[6] = {1, 2, 24, -1, 1000000, -7};"
+      "  unsigned idx = 0;"
+      "  __atomic_store_n(ctx->lv_ptr, vals[0], __ATOMIC_RELAXED);"
+      "  __atomic_store_n(&ctx->started, 1, __ATOMIC_RELEASE);"
+      "  while (!__atomic_load_n(&ctx->stop, __ATOMIC_RELAXED)) {"
+      "    __atomic_store_n(ctx->lv_ptr, vals[idx % 6u], __ATOMIC_RELAXED);"
+      "    idx++;"
+      "    if ((idx & 63u) == 0u) sched_yield();"
+      "  }"
+      "  __atomic_store_n(ctx->lv_ptr, ctx->orig_lv, __ATOMIC_RELAXED);"
+      "  return NULL;"
+      "}"
+      "static void test_h2_post_crc_and_post_val_sigbus(RtState *st, const char *tmpdir) {"
+      "  long ps = sysconf(_SC_PAGESIZE); size_t pgsz = (ps > 0) ? (size_t)ps : 4096u;"
+      "  char ec[64] = {0}, eb[256] = {0}; uint64_t sb = 0;"
+      "  /* Build multi-page HNSW index so VECT pushes LEVL/LNK0/LNKU strictly past page 0 */"
+      "  int64_t hd = (int64_t)((pgsz / 64u) + 16u); int64_t hn = 64;"
+      "  int s_h = rt_ann_alloc_index(st); CHK(\"h2 alloc hnsw\", s_h > 0);"
+      "  RtAnnIndex *hx = &g_rt_ann[s_h]; hx->type = RT_ANN_HNSW; hx->metric = RT_ANN_L2; hx->d = hd; hx->seed = 1234; hx->trained = true; hx->hnsw.M = 16; hx->hnsw.M0 = 32; hx->hnsw.efc = 16; hx->hnsw.entry = -1;"
+      "  float *hvx = (float *)calloc((size_t)(hn * hd), sizeof(float)); CHK(\"h2 hvx\", hvx != NULL);"
+      "  for (int64_t i = 0; i < hn * hd; ++i) hvx[i] = (float)((i * 13) % 29) * 0.05f;"
+      "  CHK(\"h2 hnsw add\", rt_ann_add(st, hx, hvx, hn, NULL, ec, eb, sizeof(eb))); free(hvx);"
+      "  char hpath[512]; snprintf(hpath, sizeof(hpath), \"%s/h2_hnsw.ann\", tmpdir);"
+      "  CHK(\"h2 hnsw save\", rt_ann_save(st, hx, hpath, &sb, ec, eb, sizeof(eb)));"
+      "  hx->in_use = false; rt_ann_release(hx);"
+      "  /* 1) Post-CRC truncation -> rt_ann_validate_guarded catches SIGBUS cleanly */"
+      "  int fd = open(hpath, O_RDWR); CHK(\"h2 open1\", fd >= 0);"
+      "  struct stat st1; CHK(\"h2 fstat1\", fstat(fd, &st1) == 0 && (size_t)st1.st_size > 2u * pgsz);"
+      "  size_t fsz = (size_t)st1.st_size;"
+      "  void *mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"h2 mmap1\", mp != MAP_FAILED);"
+      "  RtAnnCrcProbe pr; memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
+      "  CHK(\"h2 crc1 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
+      "  CHK(\"h2 trunc1\", ftruncate(fd, (off_t)pgsz) == 0); close(fd);"
+      "  RtAnnValidateProbe vp; memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  CHK(\"h2 post-CRC SIGBUS caught\", !rt_ann_validate_guarded(&vp));"
+      "  munmap(mp, fsz); unlink(hpath);"
+      "  /* 2) Post-validation HNSW truncation -> rt_ann_load_materialize catches SIGBUS & frees partial heap allocs */"
+      "  int s_h2 = rt_ann_alloc_index(st); CHK(\"h2 alloc hnsw2\", s_h2 > 0);"
+      "  RtAnnIndex *hx2 = &g_rt_ann[s_h2]; hx2->type = RT_ANN_HNSW; hx2->metric = RT_ANN_L2; hx2->d = hd; hx2->seed = 1234; hx2->trained = true; hx2->hnsw.M = 16; hx2->hnsw.M0 = 32; hx2->hnsw.efc = 16; hx2->hnsw.entry = -1;"
+      "  hvx = (float *)calloc((size_t)(hn * hd), sizeof(float)); CHK(\"h2 hvx2\", hvx != NULL);"
+      "  for (int64_t i = 0; i < hn * hd; ++i) hvx[i] = (float)((i * 13) % 29) * 0.05f;"
+      "  CHK(\"h2 hnsw add2\", rt_ann_add(st, hx2, hvx, hn, NULL, ec, eb, sizeof(eb))); free(hvx);"
+      "  CHK(\"h2 hnsw save2\", rt_ann_save(st, hx2, hpath, &sb, ec, eb, sizeof(eb)));"
+      "  hx2->in_use = false; rt_ann_release(hx2);"
+      "  fd = open(hpath, O_RDWR); CHK(\"h2 open2\", fd >= 0);"
+      "  CHK(\"h2 fstat2\", fstat(fd, &st1) == 0); fsz = (size_t)st1.st_size;"
+      "  mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"h2 mmap2\", mp != MAP_FAILED);"
+      "  memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
+      "  CHK(\"h2 crc2 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
+      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  CHK(\"h2 val2 ok\", rt_ann_validate_guarded(&vp) && vp.vrc == 0);"
+      "  size_t lev_end = (size_t)vp.pl.off_lev + (size_t)pr.h.ntotal * 4u;"
+      "  size_t trunc2 = ((lev_end + pgsz - 1u) / pgsz) * pgsz;"
+      "  if (trunc2 >= fsz) trunc2 = pgsz;"
+      "  CHK(\"h2 trunc2\", ftruncate(fd, (off_t)trunc2) == 0); close(fd);"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.type = RT_ANN_HNSW; tx.d = pr.h.d;"
+      "    const char *why = NULL; bool km = false;"
+      "    CHK(\"h2 post-val HNSW SIGBUS caught\", !rt_ann_load_materialize(&tx, (const uint8_t *)mp, fsz, &pr.h, &vp.pl, true, &km, &why));"
+      "    CHK(\"h2 post-val HNSW ERR_IO msg\", why != NULL && strcmp(why, \"OOM\") != 0 && strstr(why, \"SIGBUS\") != NULL);"
+      "    rt_ann_release(&tx); }"
+      "  unlink(hpath);"
+      "  /* 3) Post-validation IVF-Flat truncation at LSIZ after centroids+cent_t16+lists allocated -> SIGBUS caught, 0 leaks */"
+      "  int64_t idim = (int64_t)((pgsz - 192u) / 8u);"
+      "  int s_iv = rt_ann_alloc_index(st); CHK(\"h2 alloc ivf\", s_iv > 0);"
+      "  RtAnnIndex *iv = &g_rt_ann[s_iv]; iv->type = RT_ANN_IVF_FLAT; iv->metric = RT_ANN_L2; iv->d = idim; iv->nlist = 2; iv->iters = 2; iv->lists = (RtAnnList *)calloc(2, sizeof(RtAnnList)); CHK(\"h2 iv lists\", iv->lists != NULL);"
+      "  float *itr = (float *)calloc((size_t)(4 * idim), sizeof(float)); CHK(\"h2 itr\", itr != NULL);"
+      "  itr[2 * idim] = 100.0f; itr[3 * idim] = 100.0f;"
+      "  CHK(\"h2 ivf train\", rt_ann_train(st, iv, itr, 4, ec, eb, sizeof(eb)));"
+      "  CHK(\"h2 ivf add\", rt_ann_add(st, iv, itr, 4, NULL, ec, eb, sizeof(eb))); free(itr);"
+      "  char ipath[512]; snprintf(ipath, sizeof(ipath), \"%s/h2_ivf.ann\", tmpdir);"
+      "  CHK(\"h2 ivf save\", rt_ann_save(st, iv, ipath, &sb, ec, eb, sizeof(eb)));"
+      "  iv->in_use = false; rt_ann_release(iv);"
+      "  fd = open(ipath, O_RDWR); CHK(\"h2 open3\", fd >= 0);"
+      "  CHK(\"h2 fstat3\", fstat(fd, &st1) == 0); fsz = (size_t)st1.st_size;"
+      "  mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"h2 mmap3\", mp != MAP_FAILED);"
+      "  memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
+      "  CHK(\"h2 crc3 ok\", rt_ann_read_crc_guarded(&pr) && pr.hrc == 0);"
+      "  memset(&vp, 0, sizeof(vp)); vp.b = (const uint8_t *)mp; vp.fsz = fsz; vp.h = &pr.h;"
+      "  CHK(\"h2 val3 ok\", rt_ann_validate_guarded(&vp) && vp.vrc == 0 && (size_t)vp.pl.off_lsiz >= pgsz);"
+      "  CHK(\"h2 trunc3\", ftruncate(fd, (off_t)pgsz) == 0); close(fd);"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.map_base = mp; tx.map_len = fsz; tx.type = RT_ANN_IVF_FLAT; tx.d = pr.h.d;"
+      "    const char *why = NULL; bool km = false;"
+      "    CHK(\"h2 post-val IVF LSIZ SIGBUS caught\", !rt_ann_load_materialize(&tx, (const uint8_t *)mp, fsz, &pr.h, &vp.pl, true, &km, &why));"
+      "    CHK(\"h2 post-val IVF ERR_IO msg\", why != NULL && strcmp(why, \"OOM\") != 0 && strstr(why, \"SIGBUS\") != NULL);"
+      "    rt_ann_release(&tx); }"
+      "  /* Verify rt_ann_load returns ERR_IO cleanly on truncated file */"
+      "  uint64_t lh = 0; ec[0] = '\\0';"
+      "  CHK(\"h2 rt_ann_load trunc -> ERR_IO\", !rt_ann_load(st, ipath, true, &lh, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_IO\") == 0);"
+      "  unlink(ipath);"
+      "}"
+      "static void test_c1_toctou_and_m4_scaling(RtState *st, const char *tmpdir) {"
+      "  char ec[64] = {0}, eb[256] = {0}; uint64_t sb = 0;"
+      "  /* C1-R2a: IVF-Flat TOCTOU mutation between w7_ann_load_validate and rt_ann_load_materialize */"
+      "  int s_ivf = rt_ann_alloc_index(st); CHK(\"alloc ivf\", s_ivf > 0);"
+      "  RtAnnIndex *ivf = &g_rt_ann[s_ivf]; ivf->type = RT_ANN_IVF_FLAT; ivf->metric = RT_ANN_L2; ivf->d = 4; ivf->nlist = 2; ivf->iters = 2; ivf->lists = (RtAnnList *)calloc(2, sizeof(RtAnnList)); CHK(\"ivf lists\", ivf->lists != NULL);"
+      "  float tr[16] = {0,0,0,0, 0,0,0,0, 100,0,0,0, 100,0,0,0};"
+      "  CHK(\"ivf train\", rt_ann_train(st, ivf, tr, 4, ec, eb, sizeof(eb)));"
+      "  float vx[64]; for (int i = 0; i < 16; ++i) { vx[i*4]=0.0f; vx[i*4+1]=0.0f; vx[i*4+2]=0.0f; vx[i*4+3]=(float)i*0.01f; }"
+      "  CHK(\"ivf add\", rt_ann_add(st, ivf, vx, 16, NULL, ec, eb, sizeof(eb)));"
+      "  CHK(\"ivf single list\", (ivf->lists[0].n == 16 && ivf->lists[1].n == 0) || (ivf->lists[0].n == 0 && ivf->lists[1].n == 16));"
+      "  char ipath[512]; snprintf(ipath, sizeof(ipath), \"%s/c1_ivf.ann\", tmpdir);"
+      "  CHK(\"ivf save\", rt_ann_save(st, ivf, ipath, &sb, ec, eb, sizeof(eb)));"
+      "  ivf->in_use = false; rt_ann_release(ivf);"
+      "  size_t isz = 0; uint8_t *ibuf = read_whole_file(ipath, &isz); unlink(ipath);"
+      "  uint32_t icrc = rt_ann_crc_update(0xFFFFFFFFu, ibuf, isz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu;"
+      "  RtAnnFileHdr ih; W7AnnLoadPlan ipl; memset(&ih, 0, sizeof(ih)); memset(&ipl, 0, sizeof(ipl));"
+      "  CHK(\"ivf hdr ok\", w7_ann_load_check_hdr(ibuf, (int64_t)isz, (int64_t)icrc, (uint8_t *)&ih, (int64_t)sizeof(ih)) == 0);"
+      "  CHK(\"ivf val ok\", w7_ann_load_validate(ibuf, (int64_t)isz, (const uint8_t *)&ih, (int64_t)sizeof(ih), (uint8_t *)&ipl, (int64_t)sizeof(ipl)) == 0);"
+      "  CHK(\"ivf tb==1\", ipl.total_blocks == 1);"
+      "  uint8_t *orig = (uint8_t *)malloc(isz); CHK(\"orig\", orig != NULL); memcpy(orig, ibuf, isz);"
+      "  const char *why = NULL; bool km = false;"
+      "  int64_t bad_cases[3][2] = {{15, 0}, {-1, 17}, {8, 8}};"
+      "  for (int tc = 0; tc < 3; ++tc) {"
+      "    memcpy(ibuf, orig, isz);"
+      "    memcpy(ibuf + ipl.off_lsiz, &bad_cases[tc][0], 8); memcpy(ibuf + ipl.off_lsiz + 8, &bad_cases[tc][1], 8);"
+      "    RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d;"
+      "    why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated LSIZ rejected\", !rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, true, &km, &why));"
+      "    tmp_ix.map_base = NULL; tmp_ix.map_len = 0; rt_ann_release(&tmp_ix);"
+      "  }"
+      "  /* Also verify mutated centroid NaN between validate and materialize is rejected */"
+      "  memcpy(ibuf, orig, isz); float nanv = NAN; memcpy(ibuf + ipl.off_cent, &nanv, 4);"
+      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated CENT NaN rejected\", !rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, true, &km, &why));"
+      "    rt_ann_release(&tmp_ix); }"
+      "  /* Unmutated materialize succeeds */"
+      "  memcpy(ibuf, orig, isz);"
+      "  { RtAnnIndex tmp_ix; memset(&tmp_ix, 0, sizeof(tmp_ix)); tmp_ix.type = (int)ih.type; tmp_ix.d = ih.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 valid IVF materialize ok\", rt_ann_load_materialize(&tmp_ix, ibuf, isz, &ih, &ipl, false, &km, &why));"
+      "    rt_ann_release(&tmp_ix); }"
+      "  free(orig); free(ibuf);"
+      "  /* C1-R2b: HNSW TOCTOU mutation of LEVL, LNK0, and LNKU between validate and materialize */"
+      "  int s_h = rt_ann_alloc_index(st); CHK(\"alloc hnsw\", s_h > 0);"
+      "  RtAnnIndex *hx = &g_rt_ann[s_h]; hx->type = RT_ANN_HNSW; hx->metric = RT_ANN_L2; hx->d = 4; hx->seed = 1234; hx->trained = true; hx->hnsw.M = 4; hx->hnsw.M0 = 8; hx->hnsw.efc = 8; hx->hnsw.entry = -1;"
+      "  float hvx[128]; for (int i = 0; i < 128; ++i) hvx[i] = (float)((i * 7) % 19) * 0.1f;"
+      "  CHK(\"hnsw add32\", rt_ann_add(st, hx, hvx, 32, NULL, ec, eb, sizeof(eb)));"
+      "  char hpath[512]; snprintf(hpath, sizeof(hpath), \"%s/c1_hnsw.ann\", tmpdir);"
+      "  CHK(\"hnsw save\", rt_ann_save(st, hx, hpath, &sb, ec, eb, sizeof(eb)));"
+      "  hx->in_use = false; rt_ann_release(hx);"
+      "  size_t hsz = 0; uint8_t *hbuf = read_whole_file(hpath, &hsz); unlink(hpath);"
+      "  uint32_t hcrc = rt_ann_crc_update(0xFFFFFFFFu, hbuf, hsz - RT_ANN_TRAILER) ^ 0xFFFFFFFFu;"
+      "  RtAnnFileHdr hh; W7AnnLoadPlan hpl; memset(&hh, 0, sizeof(hh)); memset(&hpl, 0, sizeof(hpl));"
+      "  CHK(\"hnsw hdr ok\", w7_ann_load_check_hdr(hbuf, (int64_t)hsz, (int64_t)hcrc, (uint8_t *)&hh, (int64_t)sizeof(hh)) == 0);"
+      "  CHK(\"hnsw val ok\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&hpl, (int64_t)sizeof(hpl)) == 0);"
+      "  CHK(\"hnsw has upper links\", hpl.up_bytes > 0);"
+      "  uint8_t *horig = (uint8_t *)malloc(hsz); CHK(\"horig\", horig != NULL); memcpy(horig, hbuf, hsz);"
+      "  /* Mutate LEVL[0] -> 99 (invalid level) */"
+      "  { int32_t bad_lv = 99; memcpy(hbuf + hpl.off_lev, &bad_lv, 4); RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated HNSW level rejected\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  /* Mutate LNK0[0].cnt -> 999 (out-of-range link count) */"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t bad_c = 999; memcpy(hbuf + hpl.off_l0, &bad_c, 4); RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated HNSW link0 cnt rejected\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  /* Mutate LNK0[0] target -> 999 (>= ntotal) */"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t c1 = 1, bad_nb = 999; memcpy(hbuf + hpl.off_l0, &c1, 4); memcpy(hbuf + hpl.off_l0 + 4, &bad_nb, 4); RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated HNSW link0 target rejected\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  /* Mutate LNKU first upper-link target -> 999 (>= ntotal) */"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t c1 = 1, bad_nb = 999; memcpy(hbuf + hpl.off_lu, &c1, 4); memcpy(hbuf + hpl.off_lu + 4, &bad_nb, 4); RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 mutated HNSW linkup target rejected\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  /* Opus L-1: mutate LNKU upper link to point at a level-0 node (levels[nb] < l + 1) */"
+      "  int32_t lv0_node = -1;"
+      "  for (int32_t i = 0; i < (int32_t)hh.ntotal; ++i) {"
+      "    int32_t lv = 0; memcpy(&lv, horig + hpl.off_lev + (size_t)i * 4u, 4);"
+      "    if (lv == 0) { lv0_node = i; break; }"
+      "  }"
+      "  CHK(\"Opus L-1 has level-0 node\", lv0_node >= 0);"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t c1 = 1; memcpy(hbuf + hpl.off_lu, &c1, 4); memcpy(hbuf + hpl.off_lu + 4, &lv0_node, 4);"
+      "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
+      "    CHK(\"Opus L-1 validate rejects linkup -> level-0\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) == 20);"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"Opus L-1 materialize rejects linkup -> level-0\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  /* Astra H1: mapped levels inconsistent with up_bytes (deterministic + concurrent double-read TOCTOU, 0 SIGILL) */"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t inc_lv = 1; memcpy(hbuf + hpl.off_lev + (size_t)lv0_node * 4u, &inc_lv, 4);"
+      "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
+      "    CHK(\"Astra H1 validate rejects inconsistent levels\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) != 0);"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"Astra H1 materialize rejects inconsistent levels\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { int32_t neg_lv = -1; memcpy(hbuf + hpl.off_lev + (size_t)lv0_node * 4u, &neg_lv, 4);"
+      "    W7AnnLoadPlan vpl; memset(&vpl, 0, sizeof(vpl));"
+      "    CHK(\"Astra H1 validate rejects negative level\", w7_ann_load_validate(hbuf, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&vpl, (int64_t)sizeof(vpl)) == 14);"
+      "    RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"Astra H1 materialize rejects negative level\", !rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, true, &km, &why)); rt_ann_release(&tx); }"
+      "  { char rpath[512]; snprintf(rpath, sizeof(rpath), \"%s/h1_race_hnsw.ann\", tmpdir);"
+      "    int rfd = open(rpath, O_CREAT | O_RDWR | O_TRUNC, 0600); CHK(\"h1 rfd\", rfd >= 0);"
+      "    CHK(\"h1 write\", rt_write_file_all(rfd, horig, hsz));"
+      "    void *rmap_rw = mmap(NULL, hsz, PROT_READ | PROT_WRITE, MAP_SHARED, rfd, 0); CHK(\"h1 rmap_rw\", rmap_rw != MAP_FAILED);"
+      "    void *rmap_ro = mmap(NULL, hsz, PROT_READ, MAP_SHARED, rfd, 0); CHK(\"h1 rmap_ro\", rmap_ro != MAP_FAILED);"
+      "    close(rfd);"
+      "    W7LvRaceCtx rctx; rctx.lv_ptr = (int32_t *)((uint8_t *)rmap_rw + hpl.off_lev + (size_t)lv0_node * 4u); rctx.orig_lv = 0; rctx.started = 0; rctx.stop = 0;"
+      "    pthread_t rth; CHK(\"h1 pthread_create\", pthread_create(&rth, NULL, w7_lv_mutator_fn, &rctx) == 0);"
+      "    while (!__atomic_load_n(&rctx.started, __ATOMIC_ACQUIRE)) sched_yield();"
+      "    int saw_rej = 0;"
+      "    for (int it = 0; it < 2000; ++it) {"
+      "      W7AnnLoadPlan rpl; memset(&rpl, 0, sizeof(rpl));"
+      "      int64_t rrc = w7_ann_load_validate((const uint8_t *)rmap_ro, (int64_t)hsz, (const uint8_t *)&hh, (int64_t)sizeof(hh), (uint8_t *)&rpl, (int64_t)sizeof(rpl));"
+      "      CHK(\"Astra H1 race clean rc (0 SIGILL)\", rrc >= 0);"
+      "      if (rrc != 0) saw_rej++;"
+      "      if ((it & 63) == 0) sched_yield();"
+      "    }"
+      "    __atomic_store_n(&rctx.stop, 1, __ATOMIC_RELAXED); pthread_join(rth, NULL);"
+      "    CHK(\"Astra H1 race saw rejections\", saw_rej > 0);"
+      "    munmap(rmap_ro, hsz); munmap(rmap_rw, hsz); unlink(rpath); }"
+      "  /* Valid HNSW materialize succeeds */"
+      "  memcpy(hbuf, horig, hsz);"
+      "  { RtAnnIndex tx; memset(&tx, 0, sizeof(tx)); tx.type = RT_ANN_HNSW; tx.d = hh.d; why = NULL; km = false;"
+      "    CHK(\"C1-R2 valid HNSW materialize ok\", rt_ann_load_materialize(&tx, hbuf, hsz, &hh, &hpl, false, &km, &why)); rt_ann_release(&tx); }"
+      "  free(horig); free(hbuf);"
+      "  /* M4-R2: HNSW incremental single-vector append scaling & exact self-query recall */"
+      "  int s_inc = rt_ann_alloc_index(st); CHK(\"alloc inc\", s_inc > 0);"
+      "  RtAnnIndex *ix = &g_rt_ann[s_inc]; ix->type = RT_ANN_HNSW; ix->metric = RT_ANN_L2; ix->d = 8; ix->seed = 42; ix->trained = true; ix->hnsw.M = 8; ix->hnsw.M0 = 16; ix->hnsw.efc = 16; ix->hnsw.entry = -1;"
+      "  const int64_t N0 = 1024, N1 = 128, N2 = 2048;"
+      "  float *pts = (float *)malloc((size_t)(N0 + N1 + N2 + N1) * 8u * sizeof(float)); CHK(\"pts\", pts != NULL);"
+      "  uint64_t rs = 0x55AA123456789ULL;"
+      "  for (int64_t i = 0; i < (N0 + N1 + N2 + N1) * 8; ++i) { rs = rs * 6364136223846793005ULL + 1ULL; pts[i] = (float)((int32_t)(rs >> 48) - 32768) * (1.0f / 32768.0f); }"
+      "  CHK(\"M4 init 1024\", rt_ann_add(st, ix, pts, N0, NULL, ec, eb, sizeof(eb)));"
+      "  for (int64_t i = 0; i < N1; ++i) CHK(\"M4 inc1\", rt_ann_add(st, ix, pts + (N0 + i) * 8, 1, NULL, ec, eb, sizeof(eb)));"
+      "  CHK(\"M4 mid 2048\", rt_ann_add(st, ix, pts + (N0 + N1) * 8, N2, NULL, ec, eb, sizeof(eb)));"
+      "  for (int64_t i = 0; i < N1; ++i) CHK(\"M4 inc2\", rt_ann_add(st, ix, pts + (N0 + N1 + N2 + i) * 8, 1, NULL, ec, eb, sizeof(eb)));"
+      "  CHK(\"M4 ntotal\", ix->ntotal == N0 + N1 + N2 + N1);"
+      "  float out_d[16]; int64_t out_l[16];"
+      "  RtAnnSearchCtx sc; memset(&sc, 0, sizeof(sc)); sc.ix = ix; sc.q = pts + (N0 + N1 + N2) * 8; sc.nq = 16; sc.k = 1; sc.ef = 32; sc.out_d = out_d; sc.out_l = out_l;"
+      "  CHK(\"M4 search\", rt_ann_search(st, ix, &sc, ec, eb, sizeof(eb)));"
+      "  for (int i = 0; i < 16; ++i) CHK(\"M4 self top1\", out_l[i] == N0 + N1 + N2 + i);"
+      "  ix->in_use = false; rt_ann_release(ix); free(pts);"
+      "}"
+      "int main(int argc, char **argv) {"
+      "  CHK(\"tmp arg\", argc >= 2);"
+      "  /* M5-R2 / C1: dynamic sysconf(_SC_PAGESIZE) SIGBUS truncation fixture (pgsz+16 -> pgsz) */"
+      "  long ps = sysconf(_SC_PAGESIZE); size_t pgsz = (ps > 0) ? (size_t)ps : 4096u; size_t fsz = pgsz + 16u;"
+      "  char tpath[512]; snprintf(tpath, sizeof(tpath), \"%s/c1_trunc.ann\", argv[1]);"
+      "  int fd = open(tpath, O_CREAT | O_RDWR | O_TRUNC, 0600); CHK(\"open c1\", fd >= 0);"
+      "  uint8_t *zbuf = (uint8_t *)malloc(fsz); CHK(\"zbuf alloc\", zbuf != NULL); memset(zbuf, 0x5A, fsz);"
+      "  CHK(\"write pgsz+16\", rt_write_file_all(fd, zbuf, fsz));"
+      "  void *mp = mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0); CHK(\"mmap pgsz+16\", mp != MAP_FAILED);"
+      "  CHK(\"ftruncate pgsz\", ftruncate(fd, (off_t)pgsz) == 0); close(fd);"
+      "  RtAnnCrcProbe pr; memset(&pr, 0, sizeof(pr)); pr.b = (const uint8_t *)mp; pr.fsz = fsz;"
+      "  CHK(\"C1 SIGBUS caught cleanly\", !rt_ann_read_crc_guarded(&pr));"
+      "  munmap(mp, fsz); free(zbuf); unlink(tpath);"
+      "  /* H2: feenableexcept(FE_OVERFLOW | FE_INVALID) with lr=1e300 must return ERR_INVALID_ARG without SIGFPE */"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); CHK(\"st\", st != NULL);"
+      "  st->handle_seed = 7;"
+      "  char ec[64] = {0}, eb[256] = {0}, pay[256] = {0};"
+      "  uint64_t hw = 0, ha = 0, hd = 0, hro = 0, hi = 0, hbo = 0;"
+      "  int sw = rt_alloc_slot(st, DT_F32, 16, &hw, eb, sizeof(eb));"
+      "  int sa = rt_alloc_slot(st, DT_F32, 4, &ha, eb, sizeof(eb));"
+      "  int sd = rt_alloc_slot(st, DT_F32, 4, &hd, eb, sizeof(eb));"
+      "  int sro = rt_alloc_slot(st, DT_I64, 2, &hro, eb, sizeof(eb));"
+      "  int si = rt_alloc_slot(st, DT_I64, 1, &hi, eb, sizeof(eb));"
+      "  int sbo = rt_alloc_slot(st, DT_I64, 2, &hbo, eb, sizeof(eb));"
+      "  ((int64_t *)st->slots[sro].host_ptr)[1] = 4; ((int64_t *)st->slots[sbo].host_ptr)[1] = 1;"
+      "#if defined(__linux__) && defined(__GLIBC__)"
+      "  feclearexcept(FE_ALL_EXCEPT); feenableexcept(FE_OVERFLOW | FE_INVALID);"
+      "#endif"
+      "  CHK(\"H2 lr=1e300\", !rt_op_tbe_bwd_adagrad_ex(st, &st->slots[sw], &st->slots[sa], &st->slots[sd], &st->slots[sro], &st->slots[si], &st->slots[sbo], NULL, 1, 1, 4, 1e300, 1e-6, 0.0, 0, true, 0, 0, 0, NULL, NULL, NULL, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  CHK(\"H2 wd=1e300\", !rt_op_tbe_bwd_adagrad_ex(st, &st->slots[sw], &st->slots[sa], &st->slots[sd], &st->slots[sro], &st->slots[si], &st->slots[sbo], NULL, 1, 1, 4, 0.01, 1e-6, 1e300, 0, true, 0, 0, 0, NULL, NULL, NULL, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  CHK(\"H2 eps=2^-150\", !rt_op_tbe_bwd_adagrad_ex(st, &st->slots[sw], &st->slots[sa], &st->slots[sd], &st->slots[sro], &st->slots[si], &st->slots[sbo], NULL, 1, 1, 4, 0.01, 0x1p-150, 0.0, 0, true, 0, 0, 0, NULL, NULL, NULL, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "#if defined(__linux__) && defined(__GLIBC__)"
+      "  fedisableexcept(FE_OVERFLOW | FE_INVALID); feclearexcept(FE_ALL_EXCEPT);"
+      "#endif"
+      "  test_h2_post_crc_and_post_val_sigbus(st, argv[1]);"
+      "  test_c1_toctou_and_m4_scaling(st, argv[1]);"
+      "  /* H1: rt_ann_dispatch_impl overflow bypass, >2KiB tokens, overlong bad type -> ERR_PARSE, -0, empty filter=/rerank_src= */"
+      "  char *t_ovf[6] = {\"1\", \"0\", \"ANN_CREATE\", \"flat\", \"l2\", \"922337203685477580816\"};"
+      "  CHK(\"H1 dispatch ovf\", rt_ann_dispatch_impl(st, \"ANN_CREATE\", t_ovf, 6, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_INVALID_ARG\") == 0);"
+      "  char bigtype[3001]; memset(bigtype, 'x', 3000); bigtype[3000] = '\\0';"
+      "  char *t_big[6] = {\"1\", \"0\", \"ANN_CREATE\", bigtype, \"l2\", \"4\"};"
+      "  CHK(\"H1 overlong type -> ERR_PARSE\", rt_ann_dispatch_impl(st, \"ANN_CREATE\", t_big, 6, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
+      "  char bigseed[2500]; memcpy(bigseed, \"seed=\", 5); memset(bigseed + 5, '0', 2490); bigseed[2495] = '\\0';"
+      "  char *t_ok[9] = {\"1\", \"0\", \"ANN_CREATE\", \"flat\", \"l2\", \"4\", \"seed=-0\", \"iters=-0\", bigseed};"
+      "  CHK(\"H1 >2KiB opts & -0\", rt_ann_dispatch_impl(st, \"ANN_CREATE\", t_ok, 9, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  char ihs[32]; snprintf(ihs, sizeof(ihs), \"%s\", pay);"
+      "  char qhs[32]; snprintf(qhs, sizeof(qhs), \"h:%\" PRIu64, hd);"
+      "  char *t_add[7] = {\"1\", \"0\", \"ANN_ADD\", ihs, qhs, \"1\", \"none\"};"
+      "  CHK(\"H1 add 1\", rt_ann_dispatch_impl(st, \"ANN_ADD\", t_add, 7, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  char *t_ef[8] = {\"1\", \"0\", \"ANN_SEARCH\", ihs, qhs, \"1\", \"1\", \"filter=\"};"
+      "  CHK(\"H1 empty filter= -> STALE\", rt_ann_dispatch_impl(st, \"ANN_SEARCH\", t_ef, 8, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
+      "  char *t_er[8] = {\"1\", \"0\", \"ANN_SEARCH\", ihs, qhs, \"1\", \"1\", \"rerank_src=\"};"
+      "  CHK(\"H1 empty rerank_src= -> STALE\", rt_ann_dispatch_impl(st, \"ANN_SEARCH\", t_er, 8, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
+      "  char *t_rr0[8] = {\"1\", \"0\", \"ANN_SEARCH\", ihs, qhs, \"1\", \"1\", \"rerank=-0\"};"
+      "  CHK(\"H1 rerank=-0 ok\", rt_ann_dispatch_impl(st, \"ANN_SEARCH\", t_rr0, 8, pay, sizeof(pay), ec, eb, sizeof(eb)) == 1);"
+      "  rt_ann_release_all(); rt_tbe_scratch_free(st); rt_pool_destroy(&st->pool);"
+      "  for (int i = 1; i <= st->last_new_slot; ++i) rt_free_slot_idx(st, i);"
+      "  free(st); rt_sigbus_fini(); printf(\"W7_TBE_ANN_GATE3C_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Gate 3: runs C-ABI parity + hostile fuzz (plain -O2 + Clang trapping UBSan + Valgrind) + Gate 3c SIGBUS/SIGFPE/RPC.
+(def- gate3-parity-fuzz-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((csrc (sh/path-join tmp "w7_parity_fuzz.c"))
+         (exe (sh/path-join tmp "w7_parity_fuzz"))
+         (_w (write-file csrc (cat (gate3-c-part1) "\n" (gate3-c-part2a) "\n" (gate3-c-part2b) "\n" (gate3-c-part3) "\n")))
+         (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror" csrc)
+                                  objs (list "-o" exe "-lm")) ""))
+         (_ck (chk! (cat "compile gate3 plain: " (at cr 2)) (fx= (at cr 0) 0)))
+         (rr (sh/exec-cmd (list exe "--bench") ""))
+         (_rk (chk! (cat "run gate3 plain (--bench): " (at rr 1) (at rr 2))
+                    (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK"))))
+         (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")))
+    (if (stringp clang)
+      (let* ((uexe (sh/path-join tmp "w7_parity_fuzz_ubsan"))
+             (ucr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O2" "-g" "-Wall" "-Wextra" "-Werror"
+                                             "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc)
+                                       objs (list "-o" uexe "-lm")) ""))
+             (_uck (chk! (cat "compile gate3 ubsan: " (at ucr 2)) (fx= (at ucr 0) 0)))
+             (urr (sh/exec-cmd (list uexe) "")))
+        (chk! (cat "run gate3 ubsan: " (at urr 1) (at urr 2))
+              (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
+        (print "[OK] Gate 3a: Clang trapping UBSan differential parity + 512-iter hostile fuzz across all 73 leaves"))
+      (print "[SKIP] Gate 3a: clang not found for UBSan"))
+    (if (stringp vg)
+      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                   "--errors-for-leak-kinds=definite,indirect" exe) "")))
+        (chk! (cat "valgrind memcheck failed: " (at vr 2))
+              (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7_TBE_ANN_PARITY_AND_FUZZ_OK")))
+        (print "[OK] Gate 3b: Valgrind Memcheck 0 errors, 0 leaks across all 73 leaves"))
+      (print "[SKIP] Gate 3b: valgrind not found"))
+    (let* ((c3c (sh/path-join tmp "w7_gate3c.c"))
+           (e3c (sh/path-join tmp "w7_gate3c"))
+           (_w3 (write-file c3c (gate3c-c-src)))
+           (w10b-a (sh/path-join tmp "rt_w10b_path_cluster_leaves_a.o"))
+           (rw10b (sh/exec-cmd (list (find-tool "alien-run") "--lib-dir" "lib"
+                                     "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                     "--src" "ext/ml/kernels/rt_w10b_path_cluster_leaves_a.aln"
+                                     "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                                     "--quoted-def" "auto" "--visibility" "hidden"
+                                     "--out" w10b-a "--alien" (find-tool "alien")
+                                     "--verifier" (find-tool "alien-ir-verify")) ""))
+           (_ckw (chk! (cat "build w10b-a for gate3c: " (at rw10b 1) (at rw10b 2)) (fx= (at rw10b 0) 0)))
+           (aux (list "ext/ml/build/rt_common_leaves.o" "ext/ml/build/rt_path_wire_leaves.o"
+                      "ext/ml/build/rt_ann_ops_leaves.o" w10b-a))
+           (r3c (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-g" "-ffp-contract=off" "-Wall" "-Wextra"
+                                           "-Wno-unused-function" "-Werror" "-Iext/ml"
+                                           "-DALIEN_ML_HAVE_W2H_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                                           "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
+                                           "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" c3c)
+                                     aux objs (list "-o" e3c "-pthread" "-lm")) ""))
+           (_ck3 (chk! (cat "compile gate3c: " (at r3c 2)) (fx= (at r3c 0) 0)))
+           (rr3 (sh/exec-cmd (list e3c tmp) "")))
+      (chk! (cat "run gate3c (SIGBUS + C1-R2 TOCTOU + M4-R2 scaling + H2 SIGFPE + H1 RPC): " (at rr3 1) (at rr3 2))
+            (and (fx= (at rr3 0) 0) (s/contains (at rr3 1) "W7_TBE_ANN_GATE3C_OK")))
+      (if (stringp vg)
+        (let ((vr3 (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full"
+                                      "--errors-for-leak-kinds=definite,indirect" e3c tmp) "")))
+          (chk! (cat "valgrind gate3c failed: " (at vr3 1) (at vr3 2))
+                (and (fx= (at vr3 0) 0) (s/contains (at vr3 1) "W7_TBE_ANN_GATE3C_OK")))
+          (print "[OK] Gate 3c: Dynamic-pagesize SIGBUS (pre/post-CRC/post-val), H1/H2/L-1/C1-R2 TOCTOU, M4-R2 HNSW, H2 SIGFPE, H1 RPC + Valgrind 0 errors / 0 leaks"))
+        (print "[OK] Gate 3c: Dynamic-pagesize SIGBUS (pre/post-CRC/post-val), H1/H2/L-1/C1-R2 TOCTOU, M4-R2 HNSW, H2 SIGFPE, H1 RPC verified")))
+    t))
+
+;; Gate 4: verifies runtime_build.aln w7-tbe-ann batch selector and live alien-ml-rt TBE+ANN RPCs.
+(def- gate4-runtime-and-rpc! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((od (sh/path-join tmp "w7_batch"))
+         (_mk (sh/mkdir-p od))
+         (br (rb/emit-ptx-overlays-into "." od "w7-tbe-ann"))
+         (_bok (chk! (cat "emit-ptx-overlays-into w7-tbe-ann failed: " (str (cdr br))) (eq (car br) 'ok)))
+         (fl (cdr br))
+         (_f1 (chk! "w7-tbe-ann defines -DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES"
+                    (not (null (member "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" fl)))))
+         (_f2 (chk! "w7-tbe-ann emitted all 4 .o objects"
+                    (and (sh/file-p (sh/path-join od "rt_w7_tbe_leaves_a.o"))
+                         (sh/file-p (sh/path-join od "rt_w7_tbe_leaves_b.o"))
+                         (sh/file-p (sh/path-join od "rt_w7_ann_leaves_a.o"))
+                         (sh/file-p (sh/path-join od "rt_w7_ann_leaves_b.o")))))
+         (rt-bin "ext/ml/build/alien-ml-rt")
+         (_rt (chk! "ext/ml/build/alien-ml-rt missing (run make ml-runtime)" (sh/exec-p rt-bin)))
+         (sr (rt/rt-start rt-bin "cpu"))
+         (_sok (chk! (cat "rt-start failed: " (format-sexp sr)) (and (pairp sr) (eq (car sr) 'ok))))
+         (sess (cdr sr))
+         (run-r (xa-try
+                  (lambda ()
+                    (let* ((xs (f32-vec-from-list (list 0.0 0.0 0.0 0.0  1.0 0.0 0.0 0.0  0.0 2.0 0.0 0.0  3.0 0.0 0.0 0.0)))
+                           (ix-r (art/ann-rt-create sess (ann/ann-flat-spec 'l2 4)))
+                           (_ik (chk! "ann-rt-create flat" (and (pairp ix-r) (eq (car ix-r) 'ok))))
+                           (ix (cdr ix-r))
+                           (ar (art/ann-rt-add-vecs sess ix xs 4 nil))
+                           (_ak (chk! "ann-rt-add-vecs" (and (pairp ar) (eq (car ar) 'ok))))
+                           (qr (art/ann-rt-search-vecs sess ix (f32-vec-from-list (list 0.9 0.0 0.0 0.0)) 1 (ann/ann-search-params 2 1 16 0) nil nil))
+                           (_qk (chk! "ann-rt-search-vecs" (and (pairp qr) (eq (car qr) 'ok) (fx= (i64-vec-ref (cdr (cdr qr)) 0) 1))))
+                           (_fr (art/ann-rt-free sess ix))
+                           (w (cdr (rt/rt-upload-f32 sess xs)))
+                           (ro (cdr (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 4)))))
+                           (idx (cdr (rt/rt-upload-i64 sess (i64-vec-from-list (list 1 2)))))
+                           (bo (cdr (rt/rt-upload-i64 sess (i64-vec-from-list (list 0 2)))))
+                           (tf (rt/rt-tbe-fwd sess w ro idx bo nil 1 1 4 0))
+                           (_tfk (chk! "rt-tbe-fwd ok" (and (pairp tf) (eq (car tf) 'ok))))
+                           (outv (cdr (rt/rt-download-f32 sess (cdr tf))))
+                           (_ov (chk! "rt-tbe-fwd sum == [1,2,0,0]" (and (f64= (f32-vec-ref outv 0) 1.0) (f64= (f32-vec-ref outv 1) 2.0))))
+                           (_f1 (rt/rt-free sess (cdr tf)))
+                           (_f2 (rt/rt-free sess bo))
+                           (_f3 (rt/rt-free sess idx))
+                           (_f4 (rt/rt-free sess ro))
+                           (_f5 (rt/rt-free sess w)))
+                      t))))
+         (_stop (xa-try (lambda () (rt/rt-stop sess)))))
+    (chk! (cat "Gate 4 live RPC failed: " (str (at run-r 1))) (eq (at run-r 0) 'ok))
+    (print "[OK] Gate 4: runtime_build w7-tbe-ann selector + live alien-ml-rt TBE & ANN RPC round-trip")
+    t))
+
+;; Main entrypoint: runs all 4 Wave 7-TBE-ANN verification gates.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w7_tbe_ann_"))
+         (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+         (_cc (chk! "C11 compiler required" (stringp cc)))
+         (tr (xa-try (lambda ()
+                       (gate1-fail-closed! (str cc) tmp)
+                       (let ((objs (gate2-dual-target-and-so! tmp)))
+                         (gate3-parity-fuzz-valgrind! (str cc) tmp objs)
+                         (gate4-runtime-and-rpc! tmp)
+                         (print "M18_W7_TBE_ANN_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok)
+      (at tr 1)
+      (progn (print-err (str (at tr 1))) 1))))

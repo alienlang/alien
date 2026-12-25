@@ -1,0 +1,797 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_gir_recsys_part2_test.aln -- Parity, Oracle-2 ISA, C-ABI, and PTX interpreter
+;;; verification suite for the Pure-Alien GIR recsys part-2 and D=64 TBE emitters
+;;; (ext/ml/kernels/emit_recsys_part2.aln + ext/ml/kernels/emit_recsys_part2_ops.aln).
+
+(import ptx_emit_cabi :as cg)
+(import ml.ptx_verify_o2 :as o2)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (count-zero-spill-lines))
+(import ml_ffi_pure_helpers :only (count-sub-go))
+
+;; Asserts cond is true, signalling an error with msg on failure.
+(def- check! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "FAIL: " msg))))
+
+;; Asserts two f64 values agree within tol (or both are NaN when want-nan is true).
+(def- check-f32-close! ((msg str) (got f64) (want f64) (tol f64)) -> bool
+  (let ((diff (if (f64< got want) (f64- want got) (f64- got want))))
+    (check! (cat msg " (got=" (str got) " want=" (str want) ")")
+            (and (f64= got got) (or (f64< diff tol) (f64= diff tol))))))
+
+;; Unescapes one C string literal body line from a generated *_ptx.h header.
+(def- c-lit-body ((line str)) -> (? str)
+  (let* ((t1 (s/trim line))
+         (n (len t1)))
+    (if (or (fx< n 2) (not (fx= (byte t1 0) 34)))
+      nil
+      (let ((last (s/last-index-of t1 "\"")))
+        (if (fx<= last 0)
+          nil
+          (s/replace-all (s/replace-all (sub t1 1 last) "\\n" "\n") "\\\"" "\""))))))
+
+;; Accumulates C string literal lines of a static const char array until ';'.
+(def- collect-c-array-go ((lines (list str)) (acc (list str))) -> str
+  (if (null lines)
+    (error "unterminated C PTX array")
+    (let* ((ln (car lines))
+           (t1 (s/trim ln))
+           (body (c-lit-body ln))
+           (acc1 (if (stringp body) (cons body acc) acc)))
+      (if (s/ends-with t1 ";")
+        (bytes-concat (reverse acc1))
+        (collect-c-array-go (cdr lines) acc1)))))
+
+;; Extracts the decoded PTX string of `static const char <sym>[] =` from header text.
+(def- extract-c-ptx-loop ((lines (list str)) (hdr-sig str)) -> str
+  (cond
+    ((null lines) (error (cat "missing C PTX array: " hdr-sig)))
+    ((s/contains (car lines) hdr-sig) (collect-c-array-go (cdr lines) nil))
+    (t (extract-c-array-loop-next (cdr lines) hdr-sig))))
+
+;; Tail helper delegating back to extract-c-ptx-loop.
+(def- extract-c-array-loop-next ((lines (list str)) (hdr-sig str)) -> str
+  (extract-c-ptx-loop lines hdr-sig))
+
+;; Extracts the decoded PTX string for symbol sym-name from C header text.
+(def- extract-c-ptx ((hdr str) (sym-name str)) -> str
+  (extract-c-ptx-loop (s/split-lines hdr) (cat "static const char " sym-name "[]")))
+
+;; Indexes all `.visible .entry <name>(...) ...` blocks in ONE linear O(N) pass.
+(def- index-entries-go ((ptx str) (pos i64) (n i64) (names (list str)) (emap any)) -> (pair (list str) any)
+  (let ((st (string-find ptx ".visible .entry " pos)))
+    (if (fx< st 0)
+      (cons (reverse names) emap)
+      (let* ((ns (fx+ st 16))
+             (lp (string-find ptx "(" ns))
+             (_lp (check! "malformed .visible .entry without '('" (fx> lp ns)))
+             (kn (s/trim (sub ptx ns lp)))
+             (nx (string-find ptx ".visible .entry " lp))
+             (end (if (fx< nx 0) n nx)))
+        (index-entries-go ptx end n (cons kn names) (put emap kn (sub ptx st end)))))))
+
+;; Builds (ordered-names . entry-map) in one O(N) scan of PTX module text.
+(def- index-entries ((ptx str)) -> (pair (list str) any)
+  (index-entries-go ptx 0 (len ptx) nil (map)))
+
+;; Looks up one entry block from O(N) entry-map emap, raising an error if missing.
+(def- entry-from-map ((emap any) (kname str)) -> str
+  (let ((blk (get emap kname)))
+    (if (stringp blk) (str blk) (error (cat "missing .visible .entry " kname)))))
+
+;; Parses `.param .<ty> <name>` entries inside a single `.visible .entry` header into (list (pair ty name)).
+(def- parse-param-items ((items (list str)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null items)
+    (reverse acc)
+    (let ((toks (s/split-ws (s/trim (car items)))))
+      (if (null toks)
+        (parse-param-items (cdr items) acc)
+        (progn
+          (check! (cat "valid .param decl: " (car items))
+                  (and (fx= (length toks) 3) (equal (nth 0 toks) ".param")))
+          (parse-param-items (cdr items) (cons (cons (nth 1 toks) (nth 2 toks)) acc)))))))
+
+;; Extracts the ordered parameter list ((ty . name) ...) of entry kname from entry-map emap.
+(def- extract-entry-params ((emap any) (kname str)) -> (list (pair str str))
+  (let* ((blk (entry-from-map emap kname))
+         (lp (string-find blk "(" 0))
+         (rp (string-find blk ")" lp)))
+    (check! (cat kname " has parameter list") (and (fx>= lp 0) (fx> rp lp)))
+    (parse-param-items (s/split-char (sub blk (fx+ lp 1) rp) 44) nil)))
+
+;; Checks exact entry parameter list (type + name) against expected specification.
+(def- check-abi! ((emap any) (kname str) (want (list (pair str str)))) -> bool
+  (let ((got (extract-entry-params emap kname)))
+    (check! (cat kname " C-ABI param list exact match") (equal got want))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1 & Gate 2: Pure --caps none, Oracle-2 ISA, and C-ABI parity
+;; ---------------------------------------------------------------------------
+
+;; Verifies all 15 converted kernels' exact C-ABI parameter lists against rt_cuda_recsys.h.
+(def- test-gate2-cabi! ((mmap any) (dmap any)) -> bool !io
+  (check-abi! mmap "alien_dlrm_interact_fwd_f32"
+              '((".u64" . "p_all_f") (".u64" . "p_pair_i") (".u64" . "p_pair_j") (".u64" . "p_out")
+                (".s32" . "p_B") (".s32" . "p_F") (".s32" . "p_D") (".s32" . "p_P")))
+  (check-abi! mmap "alien_dlrm_interact_bwd_f32"
+              '((".u64" . "p_all_f") (".u64" . "p_dout") (".u64" . "p_d_all_f")
+                (".s32" . "p_B") (".s32" . "p_F") (".s32" . "p_D") (".s32" . "p_P")))
+  (check-abi! mmap "alien_bias_relu_fwd_f32"
+              '((".u64" . "p_x") (".u64" . "p_bias") (".u64" . "p_out")
+                (".s32" . "p_B") (".s32" . "p_C") (".s32" . "p_do_relu")))
+  (check-abi! mmap "alien_relu_bias_bwd_f32"
+              '((".u64" . "p_y") (".u64" . "p_dy") (".u64" . "p_dx") (".u64" . "p_dbias")
+                (".s32" . "p_B") (".s32" . "p_C") (".s32" . "p_do_relu") (".s32" . "p_use_atomic")))
+  (check-abi! mmap "alien_bce_logits_fwd_bwd_f32"
+              '((".u64" . "p_logits") (".u64" . "p_labels") (".u64" . "p_dlogits")
+                (".u64" . "p_loss_out") (".s32" . "p_B") (".f32" . "p_pos_weight")))
+  (check-abi! mmap "alien_pairwise_hinge_fwd_bwd_f32"
+              '((".u64" . "p_logits") (".u64" . "p_labels") (".u64" . "p_sess")
+                (".u64" . "p_dlogits") (".u64" . "p_loss_out") (".s32" . "p_B") (".f32" . "p_inv_pairs")))
+  (check-abi! mmap "alien_adam_step_advance"
+              '((".u64" . "p_step_buf") (".f32" . "p_beta1") (".f32" . "p_beta2")))
+  (check-abi! mmap "alien_adam_step_f32"
+              '((".u64" . "p_param") (".u64" . "p_grad") (".u64" . "p_m") (".u64" . "p_v")
+                (".u64" . "p_step_buf") (".u64" . "p_n") (".f32" . "p_lr") (".f32" . "p_beta1")
+                (".f32" . "p_beta2") (".f32" . "p_eps") (".f32" . "p_wd") (".s32" . "p_coupled")))
+  (check-abi! mmap "alien_copy_2d_to_3d_f32"
+              '((".u64" . "p_src") (".u64" . "p_dst")
+                (".s32" . "p_B") (".s32" . "p_F") (".s32" . "p_D") (".s32" . "p_fidx")))
+  (check-abi! mmap "alien_copy_3d_to_2d_f32"
+              '((".u64" . "p_src") (".u64" . "p_dst")
+                (".s32" . "p_B") (".s32" . "p_F") (".s32" . "p_D") (".s32" . "p_fidx")))
+  (check-abi! mmap "alien_copy_2d_slice_f32"
+              '((".u64" . "p_src") (".u64" . "p_dst") (".s32" . "p_B") (".s32" . "p_ss")
+                (".s32" . "p_so") (".s32" . "p_ds") (".s32" . "p_do") (".s32" . "p_w") (".f32" . "p_scale")))
+  (check-abi! mmap "alien_fill_u64"
+              '((".u64" . "p_dst") (".u64" . "p_val") (".u64" . "p_n")))
+  (check-abi! dmap "alien_tbe_fwd_f32_d64"
+              '((".u64" . "p_tables") (".u64" . "p_row_offs") (".u64" . "p_indices")
+                (".u64" . "p_offsets") (".u64" . "p_out") (".s32" . "p_B") (".s32" . "p_T")
+                (".s32" . "p_D") (".s32" . "p_out_F") (".s32" . "p_out_f_off")
+                (".s32" . "p_mode_mean") (".u64" . "p_total_rows") (".s32" . "p_nnz_cap")))
+  (check-abi! dmap "alien_tbe_bwd_zero_grads_d64"
+              '((".u64" . "p_active_grads") (".u64" . "p_active_cnt") (".u32" . "p_max_active")))
+  (check-abi! dmap "alien_tbe_rowwise_adagrad_d64"
+              '((".u64" . "p_tables") (".u64" . "p_row_acc") (".u64" . "p_active_rows")
+                (".u64" . "p_active_grads") (".u64" . "p_active_cnt") (".u32" . "p_max_active")
+                (".f32" . "p_lr") (".f32" . "p_eps")))
+  (print "  [PASS] Gate 2: All 15 GIR kernels match exact C-ABI param layout (100% 1:1 with rt_cuda_recsys.h)")
+  t)
+
+;; Verifies one 64-bit grid-stride kernel computes step from %nctaid.x and increments idx by step in a loop.
+(def- check-grid-stride-loop! ((blk str) (kname str)) -> bool
+  (let* ((nc (string-find blk "%nctaid.x" 0))
+         (_nc (check! (cat kname " reads %nctaid.x") (fx>= nc 0)))
+         (m1 (string-find blk "mul.wide.u32 " nc))
+         (m2 (string-find blk "mul.lo.u64 " nc))
+         (mp (cond ((and (fx>= m1 0) (or (fx< m2 0) (fx< m1 m2))) (fx+ m1 13))
+                   ((fx>= m2 0) (fx+ m2 11))
+                   (t -1)))
+         (_mp (check! (cat kname " multiplies %nctaid.x into 64-bit stride") (fx>= mp 0)))
+         (cm (string-find blk "," mp))
+         (treg (s/trim (sub blk mp cm)))
+         (nl (string-find blk "\n" cm))
+         (nx0 (if (fx>= nl 0) (fx+ nl 1) (len blk)))
+         (nx1 (string-find blk "\n" nx0))
+         (nxln (if (fx> nx1 nx0) (s/trim (sub blk nx0 nx1)) ""))
+         (step-reg (if (and (s/starts-with nxln "mov.u64 ") (s/ends-with nxln (cat ", " treg ";")))
+                     (s/trim (sub nxln 8 (string-find nxln "," 8)))
+                     treg))
+         (has-inc (s/contains blk (cat ", " step-reg ";")))
+         (has-add (and (s/contains blk "add.u64 ") has-inc))
+         (has-cmp (or (s/contains blk "setp.ge.u64") (s/contains blk "setp.lt.u64")))
+         (has-bra (s/contains blk "bra L_")))
+    (check! (cat kname " grid-stride dataflow (%nctaid.x -> " step-reg " -> add.u64 + setp.u64 + bra)")
+            (and has-add has-cmp has-bra))))
+
+;; Verifies purity, structural/Oracle-2 ISA checks, entry ordering, and opcode invariants.
+(def- test-gate1-isa-and-purity! ((main-ptx str) (d64-ptx str) (main-ents (list str)) (d64-ents (list str))
+                                  (mmap any) (dmap any)) -> bool (!io !exec)
+  (let ((c1 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib"
+                               "--file" "ext/ml/kernels/emit_recsys_part2_ops.aln") ""))
+        (c2 (sh/exec-cmd (list "build/alien" "--caps" "none" "--check-only" "--lib-dir" "lib"
+                               "--file" "ext/ml/kernels/emit_recsys_part2.aln") "")))
+    (check! (cat "emit_recsys_part2_ops --caps none check: " (at c1 2)) (fx= (at c1 0) 0))
+    (check! (cat "emit_recsys_part2 --caps none check: " (at c2 2)) (fx= (at c2 0) 0)))
+  (let* ((preamble ".version 7.0\n.target sm_80\n.address_size 64\n")
+         (_pre (check! "RT_CUDA_TBE_D64_PTX exact RT_TBE_D64_PTX_PREAMBLE" (s/starts-with d64-ptx preamble)))
+         (p2-start (string-find main-ptx ".visible .entry alien_dlrm_interact_fwd_f32(" 0))
+         (_p2s (check! "part2 entries present in RT_CUDA_RECSYS_PTX" (fx> p2-start 0)))
+         (p2-mod (cat preamble "\n" (sub main-ptx p2-start (len main-ptx))))
+         (want-main '("alien_tbe_fwd_f32" "alien_tbe_ht_clear" "alien_tbe_dedup_insert"
+                      "alien_tbe_dedup_lookup" "alien_tbe_bwd_zero_grads" "alien_tbe_bwd_accum"
+                      "alien_tbe_dedup_insert_det" "alien_tbe_dedup_link_det"
+                      "alien_tbe_bwd_accum_det" "alien_tbe_rowwise_adagrad_apply"
+                      "alien_dlrm_interact_fwd_f32" "alien_dlrm_interact_bwd_f32"
+                      "alien_bias_relu_fwd_f32" "alien_relu_bias_bwd_f32"
+                      "alien_bce_logits_fwd_bwd_f32" "alien_pairwise_hinge_fwd_bwd_f32"
+                      "alien_adam_step_advance" "alien_adam_step_f32"
+                      "alien_copy_2d_to_3d_f32" "alien_copy_3d_to_2d_f32"
+                      "alien_copy_2d_slice_f32" "alien_fill_u64"))
+         (want-d64 '("alien_tbe_fwd_f32_d64" "alien_tbe_bwd_zero_grads_d64" "alien_tbe_rowwise_adagrad_d64")))
+    (check! "22 RT_CUDA_RECSYS_PTX entry names in exact order" (equal main-ents want-main))
+    (check! "3 RT_CUDA_TBE_D64_PTX entry names in exact order" (equal d64-ents want-d64))
+    (check! "part2 12-entry GIR module passes verify-cabi-ptx + Oracle 2"
+            (equal (cg/verify-cabi-ptx p2-mod) '(ok . 12)))
+    (check! "d64 3-entry GIR module passes verify-cabi-ptx + Oracle 2"
+            (equal (cg/verify-cabi-ptx d64-ptx) '(ok . 3)))
+    (check! "zero .local in combined PTX" (and (not (s/contains main-ptx ".local")) (not (s/contains d64-ptx ".local"))))
+    (check! "zero mad.lo.u32 in RT_CUDA_RECSYS_PTX" (not (s/contains main-ptx "mad.lo.u32")))
+    (check-grid-stride-loop! (entry-from-map mmap "alien_adam_step_f32") "alien_adam_step_f32")
+    (check-grid-stride-loop! (entry-from-map mmap "alien_fill_u64") "alien_fill_u64")
+    (check! "bias_relu_fwd uses max.NaN.f32" (s/contains (entry-from-map mmap "alien_bias_relu_fwd_f32") "max.NaN.f32"))
+    (check! "relu_bias_bwd uses setp.gtu.f32, s_sum[1024], atom.global.add.f32"
+            (let ((b (entry-from-map mmap "alien_relu_bias_bwd_f32")))
+              (and (s/contains b "setp.gtu.f32") (s/contains b "s_sum[1024]") (s/contains b "atom.global.add.f32"))))
+    (check! "bce uses s_loss[8192], ex2.approx.f32, rcp.rn.f32, lg2.approx.f32, fma.rn.f64"
+            (let ((b (entry-from-map mmap "alien_bce_logits_fwd_bwd_f32")))
+              (and (s/contains b "s_loss[8192]") (s/contains b "ex2.approx.f32")
+                   (s/contains b "rcp.rn.f32") (s/contains b "lg2.approx.f32") (s/contains b "fma.rn.f64"))))
+    (check! "hinge uses s_loss[4096], setp.gtu.f32, fma.rn.f32"
+            (let ((b (entry-from-map mmap "alien_pairwise_hinge_fwd_bwd_f32")))
+              (and (s/contains b "s_loss[4096]") (s/contains b "setp.gtu.f32") (s/contains b "fma.rn.f32"))))
+    (check! "adam_step_advance uses native mul.rn.ftz.f32"
+            (s/contains (entry-from-map mmap "alien_adam_step_advance") "mul.rn.ftz.f32 "))
+    (check! "adam_step_f32 uses overflow-safe g^2 and wide f64 fallback"
+            (let ((b (entry-from-map mmap "alien_adam_step_f32")))
+              (and (s/contains b "0f7F800000") (s/contains b "0f00800000") (s/contains b "div.rn.f64"))))
+    (check! "fill_u64 has 16B alignment mask -> branch -> v2.u64 store -> guarded scalar u64 tail"
+            (let* ((b (entry-from-map mmap "alien_fill_u64"))
+                   (p-msk (string-find b ", 15;" 0))
+                   (p-v2 (if (fx>= p-msk 0) (string-find b "st.global.v2.u64" p-msk) -1))
+                   (p-sc (if (fx>= p-v2 0) (string-find b "st.global.u64" p-v2) -1)))
+              (and (fx> p-v2 p-msk) (fx> p-sc p-v2)
+                   (s/contains (sub b p-msk p-v2) "bra ")
+                   (s/contains (sub b p-v2 (len b)) "setp."))))
+    (check! "tbe_fwd_f32_d64 has .reqntid 128, 1, 1 and v4.f32 ld/st"
+            (let ((b (entry-from-map dmap "alien_tbe_fwd_f32_d64")))
+              (and (s/contains b ".reqntid 128, 1, 1") (s/contains b "ld.global.v4.f32") (s/contains b "st.global.v4.f32"))))
+    (check! "tbe_bwd_zero_grads_d64 has .reqntid 128, 1, 1 and st.global.v4.u32"
+            (let ((b (entry-from-map dmap "alien_tbe_bwd_zero_grads_d64")))
+              (and (s/contains b ".reqntid 128, 1, 1") (s/contains b "st.global.v4.u32"))))
+    (check! "tbe_rowwise_adagrad_d64 has .reqntid 128, 1, 1, ballot, bfly, idx 4111, 1/64 f64"
+            (let ((b (entry-from-map dmap "alien_tbe_rowwise_adagrad_d64")))
+              (and (s/contains b ".reqntid 128, 1, 1") (s/contains b "vote.sync.ballot.b32")
+                   (s/contains b "shfl.sync.bfly.b32") (s/contains b "shfl.sync.idx.b32")
+                   (s/contains b "4111") (s/contains b "0d3F90000000000000")))))
+  (print "  [PASS] Gate 1: Pure --caps none, Oracle-2 ISA, 25/25 entries, 0 .local, and opcode invariants")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: PTX interpreter (ml.ptx_interp) SIMT semantic parity checks
+;; ---------------------------------------------------------------------------
+
+;; Lowers mul.rn.ftz.f32 d, a, b; into exact IEEE-754 FTZ f64 threshold sequence for ml.ptx_interp.
+(def- lower-mul-ftz-line ((pfx str) (d str) (a str) (b str)) -> str
+  (cat pfx "mov.f32 %__ff0, " a ";\n"
+       pfx "mov.b32 %__fu0, %__ff0;\n"
+       pfx "and.b32 %__fu1, %__fu0, 2139095040;\n"
+       pfx "setp.eq.u32 %__fp0, %__fu1, 0;\n"
+       pfx "and.b32 %__fu2, %__fu0, 2147483648;\n"
+       pfx "selp.u32 %__fu0, %__fu2, %__fu0, %__fp0;\n"
+       pfx "mov.b32 %__ff0, %__fu0;\n"
+       pfx "mov.f32 %__ff1, " b ";\n"
+       pfx "mov.b32 %__fu1, %__ff1;\n"
+       pfx "and.b32 %__fu2, %__fu1, 2139095040;\n"
+       pfx "setp.eq.u32 %__fp0, %__fu2, 0;\n"
+       pfx "and.b32 %__fu2, %__fu1, 2147483648;\n"
+       pfx "selp.u32 %__fu1, %__fu2, %__fu1, %__fp0;\n"
+       pfx "mov.b32 %__ff1, %__fu1;\n"
+       pfx "cvt.f64.f32 %__fd0, %__ff0;\n"
+       pfx "cvt.f64.f32 %__fd1, %__ff1;\n"
+       pfx "mul.rn.f64 %__fd0, %__fd0, %__fd1;\n"
+       pfx "abs.f64 %__fd2, %__fd0;\n"
+       pfx "setp.lt.f64 %__fp0, %__fd2, 0d380FFFFFF0000000;\n"
+       pfx "cvt.rn.f32.f64 " d ", %__fd0;\n"
+       pfx "xor.b32 %__fu0, %__fu0, %__fu1;\n"
+       pfx "and.b32 %__fu0, %__fu0, 2147483648;\n"
+       pfx "mov.b32 %__ff0, %__fu0;\n"
+       pfx "selp.f32 " d ", %__ff0, " d ", %__fp0;"))
+
+;; Lowers st.global.v2.u64 (preserving predicates & address reg), mul.rn.ftz.f32, mul.wide.u32, rcp.rn.f32, and shr.b64.
+(def- lower-interp-line ((ln str)) -> str
+  (let ((k1 (string-find ln "st.global.v2.u64 [" 0))
+        (k2 (string-find ln "mul.wide.u32 " 0))
+        (k3 (string-find ln "rcp.rn.f32 " 0))
+        (k4 (string-find ln "mul.rn.ftz.f32 " 0)))
+    (cond
+      ((fx>= k1 0)
+       (let* ((pfx (sub ln 0 k1))
+              (a0 (fx+ k1 18))
+              (a1 (string-find ln "], {" a0))
+              (c0 (if (fx< a1 0) -1 (string-find ln "," (fx+ a1 4))))
+              (b1 (if (fx< c0 0) -1 (string-find ln "};" c0))))
+         (if (or (fx< a1 0) (fx< c0 0) (fx< b1 0))
+           ln
+           (let ((addr (sub ln a0 a1))
+                 (v0 (s/trim (sub ln (fx+ a1 4) c0)))
+                 (v1 (s/trim (sub ln (fx+ c0 1) b1))))
+             (cat pfx "st.global.u64 [" addr "], " v0 ";\n"
+                  pfx "add.u64 %__st_a, " addr ", 8;\n"
+                  pfx "st.global.u64 [%__st_a], " v1 ";")))))
+      ((fx>= k4 0)
+       (let* ((pfx (sub ln 0 k4))
+              (rest (s/trim (sub ln (fx+ k4 15) (len ln))))
+              (semi (string-find rest ";" 0))
+              (core (if (fx< semi 0) rest (sub rest 0 semi)))
+              (ps (s/split-char core 44)))
+         (if (not (fx= (length ps) 3))
+           ln
+           (lower-mul-ftz-line pfx (s/trim (nth 0 ps)) (s/trim (nth 1 ps)) (s/trim (nth 2 ps))))))
+      ((fx>= k2 0)
+       (let* ((rest (s/trim (sub ln (fx+ k2 13) (len ln))))
+              (semi (string-find rest ";" 0))
+              (core (if (fx< semi 0) rest (sub rest 0 semi)))
+              (ps (s/split-char core 44)))
+         (if (not (fx= (length ps) 3))
+           ln
+           (let ((d (s/trim (nth 0 ps))) (a (s/trim (nth 1 ps))) (b (s/trim (nth 2 ps))))
+             (cat "cvt.u64.u32 %__mwa, " a ";\ncvt.u64.u32 %__mwb, " b ";\nmul.lo.u64 " d ", %__mwa, %__mwb;")))))
+      ((fx>= k3 0)
+       (let* ((rest (s/trim (sub ln (fx+ k3 11) (len ln))))
+              (semi (string-find rest ";" 0))
+              (core (if (fx< semi 0) rest (sub rest 0 semi)))
+              (ps (s/split-char core 44)))
+         (if (not (fx= (length ps) 2))
+           ln
+           (cat "div.rn.f32 " (s/trim (nth 0 ps)) ", 0f3F800000, " (s/trim (nth 1 ps)) ";"))))
+      (t (s/replace-all ln "shr.b64 " "shr.u64 ")))))
+
+;; Injects synthetic slice-length params after the first n-ptrs pointer params for ml.ptx_interp binding.
+(def- inject-slice-lens-go ((items (list str)) (rem i64) (idx i64) (acc (list str))) -> (list str)
+  (if (null items)
+    (reverse acc)
+    (let ((it (s/trim (car items))))
+      (if (fx> rem 0)
+        (inject-slice-lens-go (cdr items) (fx- rem 1) (fx+ idx 1)
+                              (cons (cat ".param .u64 p__len_" (str idx)) (cons it acc)))
+        (inject-slice-lens-go (cdr items) 0 idx (cons it acc))))))
+
+;; Maps lower-interp-line over lines.
+(def- lower-interp-lines ((ls (list str)) (acc (list str))) -> str
+  (if (null ls) (string-join (reverse acc) "\n") (lower-interp-lines (cdr ls) (cons (lower-interp-line (car ls)) acc))))
+
+;; Wraps one extracted C-ABI PTX entry into a standalone ml.ptx_interp-executable module with (bx, by, 1) maxntid.
+(def- wrap-for-interp-2d ((emap any) (kname str) (n-ptrs i64) (bx i64) (by i64)) -> str
+  (let* ((blk (lower-interp-lines (s/split-lines (entry-from-map emap kname)) nil))
+         (lp (string-find blk "(" 0))
+         (rp (string-find blk ")" lp))
+         (pitems (s/split-char (sub blk (fx+ lp 1) rp) 44))
+         (new-ps (string-join (inject-slice-lens-go pitems n-ptrs 0 nil) ",\n"))
+         (after (sub blk (fx+ rp 1) (len blk)))
+         (regs (cat "\n.maxntid " (str bx) ", " (str by) ", 1\n{\n"
+                    ".reg .u64 %__mwa, %__mwb, %__st_a;\n"
+                    ".reg .u32 %__fu0, %__fu1, %__fu2;\n"
+                    ".reg .f32 %__ff0, %__ff1;\n"
+                    ".reg .f64 %__fd0, %__fd1, %__fd2;\n"
+                    ".reg .pred %__fp0;"))
+         (body (s/replace-all after "\n{" regs)))
+    (cat ".version 7.0\n.target sm_80\n.address_size 64\n"
+         (sub blk 0 (fx+ lp 1)) "\n" new-ps "\n)" body)))
+
+;; Wraps one extracted 1D C-ABI PTX entry for ml.ptx_interp execution.
+(def- wrap-for-interp ((emap any) (kname str) (n-ptrs i64) (bx i64)) -> str
+  (wrap-for-interp-2d emap kname n-ptrs bx 1))
+
+;; Executes alien_fill_u64 in ml.ptx_interp across odd, even, and undersized-grid lengths.
+(def- check-fill-sizes! ((iptx str) (ns (list i64))) -> bool
+  (if (null ns)
+    t
+    (let* ((n (car ns))
+           (pat (num/u64-make 2309737967 19088743))
+           (args (list (sim/sim-arg-slice 'i64 (sim/buf-i64-make n 0))
+                       (sim/sim-arg-scalar 'u64 pat)
+                       (sim/sim-arg-scalar 'u64 n)))
+           (r (pi/ptx-launch iptx '(2 1 1) '(4 1 1) args 1000000)))
+      (check! (cat "fill_u64 interp n=" (str n) ": " (str (cdr r))) (eq (car r) 'ok))
+      (let ((out (sim/buf-i64-to-list (get (nth 1 (cdr r)) "dst"))))
+        (check! (cat "fill_u64 len n=" (str n)) (fx= (length out) n))
+        (check! (cat "fill_u64 all elements match 0x0123456789ABCDEF n=" (str n))
+                (all-eq-loop out pat)))
+      (check-fill-sizes! iptx (cdr ns)))))
+
+;; True iff every element of xs equals target.
+(def- all-eq-loop ((xs (list any)) (target any)) -> bool
+  (cond ((null xs) t) ((equal (car xs) target) (all-eq-loop (cdr xs) target)) (t nil)))
+
+;; Constructs an f32 SimBuf initialized from list xs.
+(def- f32-buf ((xs (list f64))) -> any
+  (sim/buf-f32-from-list xs))
+
+;; Appends signed 32-bit integers from xs into persistent vector pv.
+(def- i32-list-to-pvec ((xs (list i64)) (pv any)) -> any
+  (if (null xs) pv (i32-list-to-pvec (cdr xs) (pvec-push pv (num/u32-to-i32 (car xs))))))
+
+;; Constructs an i32 SimBuf initialized from list xs.
+(def- i32-buf ((xs (list i64))) -> any
+  (sim/make-simbuf -1 'i32 (i32-list-to-pvec xs (pvec-empty))))
+
+;; Verifies emulated mul.rn.ftz.f32 edge cases in alien_adam_step_advance.
+(def- test-adam-advance-ftz! ((aptx str)) -> bool
+  ;; Edge 1: (0x00800000, 0x3F7FFFFF) = (2^-126, 1-2^-24) -> 0x00000000 (not 2^-126!)
+  ;; Edge 2: (0x00814AFD, 0x3F7D70A4) -> 0x00000000
+  (let* ((r-e1 (pi/ptx-launch aptx '(1 1 1) '(1 1 1)
+                              (list (sim/sim-arg-slice 'f32 (f32-buf (list 0.0 0.0 (bc/bits-to-f32 8388608) (bc/bits-to-f32 8473341))))
+                                    (sim/sim-arg-scalar 'f32 (bc/bits-to-f32 1065353215))
+                                    (sim/sim-arg-scalar 'f32 (bc/bits-to-f32 1065185444)))
+                              100000)))
+    (check! (cat "adam_step_advance FTZ boundary 1: " (str (cdr r-e1))) (eq (car r-e1) 'ok))
+    (let ((oe (sim/buf-f32-to-list (get (nth 1 (cdr r-e1)) "step_buf"))))
+      (check! "FTZ (0x00800000 * 0x3F7FFFFF) == 0x00000000" (fx= (bc/f32-to-bits (nth 2 oe)) 0))
+      (check! "FTZ (0x00814AFD * 0x3F7D70A4) == 0x00000000" (fx= (bc/f32-to-bits (nth 3 oe)) 0))))
+  ;; Edge 3: sign-preserving (-2^-126 * (1-2^-24)) -> -0.0 (0x80000000), and (2^-126 * 1.0) -> 0x00800000
+  (let* ((r-e2 (pi/ptx-launch aptx '(1 1 1) '(1 1 1)
+                              (list (sim/sim-arg-slice 'f32 (f32-buf (list 0.0 0.0 (bc/bits-to-f32 2155872256) (bc/bits-to-f32 8388608))))
+                                    (sim/sim-arg-scalar 'f32 (bc/bits-to-f32 1065353215))
+                                    (sim/sim-arg-scalar 'f32 1.0))
+                              100000)))
+    (check! (cat "adam_step_advance FTZ boundary 2: " (str (cdr r-e2))) (eq (car r-e2) 'ok))
+    (let ((oe (sim/buf-f32-to-list (get (nth 1 (cdr r-e2)) "step_buf"))))
+      (check! "FTZ (0x80800000 * 0x3F7FFFFF) == 0x80000000" (fx= (bc/f32-to-bits (nth 2 oe)) 2147483648))
+      (check! "FTZ (0x00800000 * 0x3F800000) == 0x00800000" (fx= (bc/f32-to-bits (nth 3 oe)) 8388608)))))
+
+;; Runs SIMT PTX interpreter parity checks across key converted GIR kernels.
+(def- test-gate3-interp-parity! ((mmap any)) -> bool !io
+  ;; 1. alien_fill_u64 (vectorized 16B + scalar tail + 64-bit arbitrary pattern)
+  (check-fill-sizes! (wrap-for-interp mmap "alien_fill_u64" 1 4) '(1 2 7 8 9 15 16 17 21 64))
+  ;; 2. alien_adam_step_advance (normal beta advance + subnormal FTZ + exact boundary flush checks)
+  (let* ((aptx (wrap-for-interp mmap "alien_adam_step_advance" 1 1))
+         (sb0 (f32-buf (list 0.0 0.0 1.0 1.0)))
+         (r1 (pi/ptx-launch aptx '(1 1 1) '(1 1 1)
+                            (list (sim/sim-arg-slice 'f32 sb0)
+                                  (sim/sim-arg-scalar 'f32 0.9)
+                                  (sim/sim-arg-scalar 'f32 0.999))
+                            100000)))
+    (check! (cat "adam_step_advance step 1: " (str (cdr r1))) (eq (car r1) 'ok))
+    (let ((o1 (sim/buf-f32-to-list (get (nth 1 (cdr r1)) "step_buf"))))
+      (check-f32-close! "adam_advance bc1" (nth 0 o1) 0.1 1.0e-6)
+      (check-f32-close! "adam_advance bc2" (nth 1 o1) 0.001 1.0e-6)
+      (check-f32-close! "adam_advance b1^1" (nth 2 o1) 0.9 1.0e-6)
+      (check-f32-close! "adam_advance b2^1" (nth 3 o1) 0.999 1.0e-6))
+    ;; Subnormal power (bit pattern 1 = 1.4e-45) MUST flush to exact +0.0 (not get stuck!)
+    (let* ((sub-val (bc/bits-to-f32 1))
+           (sb-sub (f32-buf (list 0.0 0.0 sub-val sub-val)))
+           (r2 (pi/ptx-launch aptx '(1 1 1) '(1 1 1)
+                              (list (sim/sim-arg-slice 'f32 sb-sub)
+                                    (sim/sim-arg-scalar 'f32 0.9)
+                                    (sim/sim-arg-scalar 'f32 0.999))
+                              100000)))
+      (check! (cat "adam_step_advance FTZ subnormal: " (str (cdr r2))) (eq (car r2) 'ok))
+      (let ((o2 (sim/buf-f32-to-list (get (nth 1 (cdr r2)) "step_buf"))))
+        (check! "FTZ flushes subnormal b1^t to exact +0.0" (fx= (bc/f32-to-bits (nth 2 o2)) 0))
+        (check! "FTZ flushes subnormal b2^t to exact +0.0" (fx= (bc/f32-to-bits (nth 3 o2)) 0))
+        (check-f32-close! "FTZ bc1 == 1.0" (nth 0 o2) 1.0 0.0)
+        (check-f32-close! "FTZ bc2 == 1.0" (nth 1 o2) 1.0 0.0)))
+    (test-adam-advance-ftz! aptx))
+  ;; 3. alien_bias_relu_fwd_f32 (negative clamp + NaN propagation via max.NaN.f32)
+  (let* ((bptx (wrap-for-interp mmap "alien_bias_relu_fwd_f32" 3 4))
+         (nan-v (bc/bits-to-f32 2143289344))
+         (xb (f32-buf (list -5.0 2.0 nan-v 1.5 -0.25 0.0)))
+         (bb (f32-buf (list 1.0 -0.5 2.0)))
+         (ob (sim/buf-f32-make 6 0.0))
+         (rb (pi/ptx-launch bptx '(1 1 1) '(4 1 1)
+                            (list (sim/sim-arg-slice 'f32 xb)
+                                  (sim/sim-arg-slice 'f32 bb)
+                                  (sim/sim-arg-slice 'f32 ob)
+                                  (sim/sim-arg-scalar 'i32 2)
+                                  (sim/sim-arg-scalar 'i32 3)
+                                  (sim/sim-arg-scalar 'i32 1))
+                            200000)))
+    (check! (cat "bias_relu_fwd interp: " (str (cdr rb))) (eq (car rb) 'ok))
+    (let ((out (sim/buf-f32-to-list (get (nth 1 (cdr rb)) "out"))))
+      (check-f32-close! "relu(-4.0)==0.0" (nth 0 out) 0.0 1.0e-6)
+      (check-f32-close! "relu(1.5)==1.5" (nth 1 out) 1.5 1.0e-6)
+      (check! "relu(NaN) propagates NaN" (not (f64= (nth 2 out) (nth 2 out))))
+      (check-f32-close! "relu(2.5)==2.5" (nth 3 out) 2.5 1.0e-6)
+      (check-f32-close! "relu(-0.75)==0.0" (nth 4 out) 0.0 1.0e-6)
+      (check-f32-close! "relu(2.0)==2.0" (nth 5 out) 2.0 1.0e-6)))
+  ;; 4. alien_copy_2d_to_3d_f32 + alien_copy_3d_to_2d_f32 round-trip (B=2, F=3, D=2, fidx=1)
+  (let* ((c23 (wrap-for-interp mmap "alien_copy_2d_to_3d_f32" 2 4))
+         (c32 (wrap-for-interp mmap "alien_copy_3d_to_2d_f32" 2 4))
+         (src2 (f32-buf (list 11.0 12.0 21.0 22.0)))
+         (dst3 (sim/buf-f32-make 12 0.0))
+         (r23 (pi/ptx-launch c23 '(1 1 1) '(4 1 1)
+                             (list (sim/sim-arg-slice 'f32 src2) (sim/sim-arg-slice 'f32 dst3)
+                                   (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3)
+                                   (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 1))
+                             200000)))
+    (check! (cat "copy_2d_to_3d interp: " (str (cdr r23))) (eq (car r23) 'ok))
+    (let* ((mid-buf (get (nth 1 (cdr r23)) "dst"))
+           (mid (sim/buf-f32-to-list mid-buf)))
+      (check-f32-close! "3d[0,1,0]==11" (nth 2 mid) 11.0 0.0)
+      (check-f32-close! "3d[0,1,1]==12" (nth 3 mid) 12.0 0.0)
+      (check-f32-close! "3d[1,1,0]==21" (nth 8 mid) 21.0 0.0)
+      (check-f32-close! "3d[1,1,1]==22" (nth 9 mid) 22.0 0.0)
+      (let ((r32 (pi/ptx-launch c32 '(1 1 1) '(4 1 1)
+                                (list (sim/sim-arg-slice 'f32 mid-buf)
+                                      (sim/sim-arg-slice 'f32 (sim/buf-f32-make 4 0.0))
+                                      (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3)
+                                      (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 1))
+                                200000)))
+        (check! (cat "copy_3d_to_2d interp: " (str (cdr r32))) (eq (car r32) 'ok))
+        (let ((back (sim/buf-f32-to-list (get (nth 1 (cdr r32)) "dst"))))
+          (check-f32-close! "rt[0]==11" (nth 0 back) 11.0 0.0)
+          (check-f32-close! "rt[1]==12" (nth 1 back) 12.0 0.0)
+          (check-f32-close! "rt[2]==21" (nth 2 back) 21.0 0.0)
+          (check-f32-close! "rt[3]==22" (nth 3 back) 22.0 0.0)))))
+  ;; 5. alien_copy_2d_slice_f32 (strided slice with scale=2.5)
+  (let* ((cs (wrap-for-interp mmap "alien_copy_2d_slice_f32" 2 4))
+         (src (f32-buf (list 0.0 2.0 4.0 0.0 0.0 6.0 8.0 0.0)))
+         (dst (sim/buf-f32-make 6 0.0))
+         (rs (pi/ptx-launch cs '(1 1 1) '(4 1 1)
+                            (list (sim/sim-arg-slice 'f32 src) (sim/sim-arg-slice 'f32 dst)
+                                  (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 4)
+                                  (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                                  (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 2)
+                                  (sim/sim-arg-scalar 'f32 2.5))
+                            200000)))
+    (check! (cat "copy_2d_slice interp: " (str (cdr rs))) (eq (car rs) 'ok))
+    (let ((out (sim/buf-f32-to-list (get (nth 1 (cdr rs)) "dst"))))
+      (check-f32-close! "slice[0,1]==5.0" (nth 1 out) 5.0 1.0e-6)
+      (check-f32-close! "slice[0,2]==10.0" (nth 2 out) 10.0 1.0e-6)
+      (check-f32-close! "slice[1,1]==15.0" (nth 4 out) 15.0 1.0e-6)
+      (check-f32-close! "slice[1,2]==20.0" (nth 5 out) 20.0 1.0e-6)))
+  ;; 6. alien_dlrm_interact_fwd_f32 & alien_dlrm_interact_bwd_f32 (B=1, F=3, D=2, P=3)
+  (let* ((ifwd (wrap-for-interp mmap "alien_dlrm_interact_fwd_f32" 4 8))
+         (ibwd (wrap-for-interp mmap "alien_dlrm_interact_bwd_f32" 3 4))
+         (af (f32-buf (list 1.0 2.0 3.0 4.0 5.0 6.0)))
+         (pi-b (i32-buf '(0 0 1)))
+         (pj-b (i32-buf '(1 2 2)))
+         (rf (pi/ptx-launch ifwd '(1 1 1) '(8 1 1)
+                            (list (sim/sim-arg-slice 'f32 af) (sim/sim-arg-slice 'i32 pi-b)
+                                  (sim/sim-arg-slice 'i32 pj-b) (sim/sim-arg-slice 'f32 (sim/buf-f32-make 5 0.0))
+                                  (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                                  (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3))
+                            200000)))
+    (check! (cat "dlrm_interact_fwd interp: " (str (cdr rf))) (eq (car rf) 'ok))
+    (let ((o (sim/buf-f32-to-list (get (nth 1 (cdr rf)) "out"))))
+      (check-f32-close! "fwd dense[0]==1" (nth 0 o) 1.0 1.0e-6)
+      (check-f32-close! "fwd dense[1]==2" (nth 1 o) 2.0 1.0e-6)
+      (check-f32-close! "fwd dot(0,1)==11" (nth 2 o) 11.0 1.0e-6)
+      (check-f32-close! "fwd dot(0,2)==17" (nth 3 o) 17.0 1.0e-6)
+      (check-f32-close! "fwd dot(1,2)==39" (nth 4 o) 39.0 1.0e-6))
+    (let ((rb (pi/ptx-launch ibwd '(1 3 1) '(2 1 1)
+                             (list (sim/sim-arg-slice 'f32 af)
+                                   (sim/sim-arg-slice 'f32 (f32-buf (list 1.0 1.0 1.0 1.0 1.0)))
+                                   (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 0.0))
+                                   (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 3)
+                                   (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3))
+                             200000)))
+      (check! (cat "dlrm_interact_bwd interp: " (str (cdr rb))) (eq (car rb) 'ok))
+      (let ((da (sim/buf-f32-to-list (get (nth 1 (cdr rb)) "d_all_f"))))
+        ;; f=0: dout_d + x1 + x2 = (1+3+5, 1+4+6) = (9, 11)
+        ;; f=1: x0 + x2 = (1+5, 2+6) = (6, 8)
+        ;; f=2: x0 + x1 = (1+3, 2+4) = (4, 6)
+        (check-f32-close! "bwd d_all_f[0,0]==9" (nth 0 da) 9.0 1.0e-6)
+        (check-f32-close! "bwd d_all_f[0,1]==11" (nth 1 da) 11.0 1.0e-6)
+        (check-f32-close! "bwd d_all_f[1,0]==6" (nth 2 da) 6.0 1.0e-6)
+        (check-f32-close! "bwd d_all_f[1,1]==8" (nth 3 da) 8.0 1.0e-6)
+        (check-f32-close! "bwd d_all_f[2,0]==4" (nth 4 da) 4.0 1.0e-6)
+        (check-f32-close! "bwd d_all_f[2,1]==6" (nth 5 da) 6.0 1.0e-6))))
+  (print "  [PASS] Gate 3a: ml.ptx_interp SIMT parity (fill_u64, adam_advance+FTZ, bias_relu+NaN, 2D/3D/slice copies, DLRM fwd+bwd)")
+  t)
+
+;; Runs SIMT PTX interpreter parity checks on complex reduction/optimizer kernels (AdamW, ReLU-bwd, BCE, Hinge).
+(def- test-gate3b-complex-interp-parity! ((mmap any)) -> bool !io
+  ;; 7. alien_adam_step_f32 (decoupled AdamW + overflowing g=1e20 + coupled L2)
+  (let* ((apt (wrap-for-interp mmap "alien_adam_step_f32" 5 4))
+         (sb (f32-buf (list 0.1 0.001 0.9 0.999)))
+         (r-aw (pi/ptx-launch apt '(1 1 1) '(4 1 1)
+                              (list (sim/sim-arg-slice 'f32 (f32-buf (list 2.0 1.0)))
+                                    (sim/sim-arg-slice 'f32 (f32-buf (list 1.0 1.0e20)))
+                                    (sim/sim-arg-slice 'f32 (f32-buf (list 0.0 0.0)))
+                                    (sim/sim-arg-slice 'f32 (f32-buf (list 0.0 0.0)))
+                                    (sim/sim-arg-slice 'f32 sb)
+                                    (sim/sim-arg-scalar 'u64 2)
+                                    (sim/sim-arg-scalar 'f32 0.1) (sim/sim-arg-scalar 'f32 0.9)
+                                    (sim/sim-arg-scalar 'f32 0.999) (sim/sim-arg-scalar 'f32 1.0e-8)
+                                    (sim/sim-arg-scalar 'f32 0.1) (sim/sim-arg-scalar 'i32 0))
+                              300000)))
+    (check! (cat "adam_step_f32 decoupled interp: " (str (cdr r-aw))) (eq (car r-aw) 'ok))
+    (let ((pw (sim/buf-f32-to-list (get (nth 1 (cdr r-aw)) "param")))
+          (mv (sim/buf-f32-to-list (get (nth 1 (cdr r-aw)) "m")))
+          (vv (sim/buf-f32-to-list (get (nth 1 (cdr r-aw)) "v"))))
+      ;; idx 0: w=2*(1-0.01)=1.98, m=0.1, v=0.001, mhat=1, vhat=1, step=0.1/(1+1e-8) -> w=1.88
+      (check-f32-close! "adamw w[0]==1.88" (nth 0 pw) 1.88 1.0e-4)
+      (check-f32-close! "adamw m[0]==0.1" (nth 0 mv) 0.1 1.0e-5)
+      (check-f32-close! "adamw v[0]==0.001" (nth 0 vv) 0.001 1.0e-5)
+      ;; idx 1: g=1e20 overflows g*g in f32, overflow-safe branch keeps v finite (= 1e-3 * 1e20 * 1e20 = 1e37)!
+      (check! "adamw overflow-safe v[1] finite" (and (f64= (nth 1 vv) (nth 1 vv)) (f64< (nth 1 vv) 1.0e38)))
+      (check-f32-close! "adamw overflow-safe w[1]==0.89" (nth 1 pw) 0.89 1.0e-3)))
+  ;; 8. alien_relu_bias_bwd_f32 (32x8 block, shared reduction + NaN gtu pass-through)
+  (let* ((rbpt (wrap-for-interp-2d mmap "alien_relu_bias_bwd_f32" 4 32 8))
+         (nan-v (bc/bits-to-f32 2143289344))
+         (y-b (f32-buf (list 1.0 -1.0 nan-v 0.0 2.0 3.0)))
+         (dy-b (f32-buf (list 5.0 7.0 9.0 11.0 13.0 17.0)))
+         (r-rb (pi/ptx-launch rbpt '(1 1 1) '(32 8 1)
+                              (list (sim/sim-arg-slice 'f32 y-b) (sim/sim-arg-slice 'f32 dy-b)
+                                    (sim/sim-arg-slice 'f32 (sim/buf-f32-make 6 0.0))
+                                    (sim/sim-arg-slice 'f32 (sim/buf-f32-make 3 0.0))
+                                    (sim/sim-arg-scalar 'i32 2) (sim/sim-arg-scalar 'i32 3)
+                                    (sim/sim-arg-scalar 'i32 1) (sim/sim-arg-scalar 'i32 0))
+                              1000000)))
+    (check! (cat "relu_bias_bwd interp: " (str (cdr r-rb))) (eq (car r-rb) 'ok))
+    (let ((dx (sim/buf-f32-to-list (get (nth 1 (cdr r-rb)) "dx")))
+          (db (sim/buf-f32-to-list (get (nth 1 (cdr r-rb)) "dbias"))))
+      ;; row 0: y=[1,-1,NaN], dy=[5,7,9] -> dx=[5, 0, 9] (gtu passes NaN!)
+      ;; row 1: y=[0, 2, 3], dy=[11,13,17] -> dx=[0, 13, 17]
+      ;; dbias = [5, 13, 26]
+      (check-f32-close! "rbwd dx[0]==5" (nth 0 dx) 5.0 1.0e-6)
+      (check-f32-close! "rbwd dx[1]==0" (nth 1 dx) 0.0 1.0e-6)
+      (check-f32-close! "rbwd dx[2]==9 (NaN gtu)" (nth 2 dx) 9.0 1.0e-6)
+      (check-f32-close! "rbwd dx[3]==0" (nth 3 dx) 0.0 1.0e-6)
+      (check-f32-close! "rbwd dx[4]==13" (nth 4 dx) 13.0 1.0e-6)
+      (check-f32-close! "rbwd dx[5]==17" (nth 5 dx) 17.0 1.0e-6)
+      (check-f32-close! "rbwd db[0]==5" (nth 0 db) 5.0 1.0e-5)
+      (check-f32-close! "rbwd db[1]==13" (nth 1 db) 13.0 1.0e-5)
+      (check-f32-close! "rbwd db[2]==26" (nth 2 db) 26.0 1.0e-5)))
+  ;; 9. alien_bce_logits_fwd_bwd_f32 (stable large logit x=50 + pos_weight=2.0 + f64 tree reduce)
+  (let* ((bcept (wrap-for-interp mmap "alien_bce_logits_fwd_bwd_f32" 4 32))
+         (r-bce (pi/ptx-launch bcept '(1 1 1) '(32 1 1)
+                               (list (sim/sim-arg-slice 'f32 (f32-buf (list 0.0 50.0)))
+                                     (sim/sim-arg-slice 'f32 (f32-buf (list 1.0 0.0)))
+                                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 2 0.0))
+                                     (sim/sim-arg-slice 'f32 (sim/buf-f32-make 1 0.0))
+                                     (sim/sim-arg-scalar 'i32 2)
+                                     (sim/sim-arg-scalar 'f32 2.0))
+                               1000000)))
+    (check! (cat "bce_logits_fwd_bwd interp: " (str (cdr r-bce))) (eq (car r-bce) 'ok))
+    (let ((dl (sim/buf-f32-to-list (get (nth 1 (cdr r-bce)) "dlogits")))
+          (lo (sim/buf-f32-to-list (get (nth 1 (cdr r-bce)) "loss_out"))))
+      ;; sample 0: x=0, y=1, pw=2 -> loss=2*ln(2)=1.386294, grad=(0 - 2*0.5)/2 = -0.5
+      ;; sample 1: x=50, y=0, pw=2 -> loss=50.0, grad=(1 - 0)/2 = +0.5
+      ;; mean loss = (1.386294 + 50.0)/2 = 25.693147
+      (check-f32-close! "bce dlogits[0]==-0.5" (nth 0 dl) -0.5 1.0e-5)
+      (check-f32-close! "bce dlogits[1]==+0.5" (nth 1 dl) 0.5 1.0e-5)
+      (check-f32-close! "bce mean loss==25.69315" (nth 0 lo) 25.693147 1.0e-3)))
+  ;; 10. alien_pairwise_hinge_fwd_bwd_f32 (2 sessions, margin loss + dlogits/loss_out accumulation)
+  (let* ((hpt (wrap-for-interp mmap "alien_pairwise_hinge_fwd_bwd_f32" 5 32))
+         (r-h (pi/ptx-launch hpt '(1 1 1) '(32 1 1)
+                             (list (sim/sim-arg-slice 'f32 (f32-buf (list 0.2 0.5 2.0 0.0)))
+                                   (sim/sim-arg-slice 'f32 (f32-buf (list 1.0 0.0 1.0 0.0)))
+                                   (sim/sim-arg-slice 'i32 (i32-buf '(0 0 1 1)))
+                                   (sim/sim-arg-slice 'f32 (f32-buf (list 1.0 1.0 1.0 1.0)))
+                                   (sim/sim-arg-slice 'f32 (f32-buf (list 10.0)))
+                                   (sim/sim-arg-scalar 'i32 4)
+                                   (sim/sim-arg-scalar 'f32 0.5))
+                             1000000)))
+    (check! (cat "pairwise_hinge interp: " (str (cdr r-h))) (eq (car r-h) 'ok))
+    (let ((dl (sim/buf-f32-to-list (get (nth 1 (cdr r-h)) "dlogits")))
+          (lo (sim/buf-f32-to-list (get (nth 1 (cdr r-h)) "loss_out"))))
+      ;; sess 0: i=0 pos (l=0.2), j=1 neg (l=0.5) -> margin = 1-(0.2-0.5) = 1.3 > 0
+      ;;   loss += 1.3*0.5 = 0.65, dl[0] -= 0.5 -> 0.5, dl[1] += 0.5 -> 1.5
+      ;; sess 1: i=2 pos (l=2.0), j=3 neg (l=0.0) -> margin = 1-2 = -1 <= 0 -> 0 contrib
+      (check-f32-close! "hinge dl[0]==0.5" (nth 0 dl) 0.5 1.0e-5)
+      (check-f32-close! "hinge dl[1]==1.5" (nth 1 dl) 1.5 1.0e-5)
+      (check-f32-close! "hinge dl[2]==1.0" (nth 2 dl) 1.0 1.0e-5)
+      (check-f32-close! "hinge dl[3]==1.0" (nth 3 dl) 1.0 1.0e-5)
+      (check-f32-close! "hinge loss_out==10.65" (nth 0 lo) 10.65 1.0e-5)))
+  (print "  [PASS] Gate 3b: ml.ptx_interp SIMT parity (adam_step_f32+overflow, relu_bias_bwd+smem+NaN, bce+f64-reduce, hinge)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 4 & Gate 5: ptxas multi-arch zero-spill check + manifest hygiene
+;; ---------------------------------------------------------------------------
+
+;; Locates a host ptxas executable via ALIEN_ML_PTXAS, PATH, or /usr/local/cuda/bin/ptxas.
+(def- find-ptxas () -> (? str) (!fs-ro !exec)
+  (let ((env (sh/getenv-or "ALIEN_ML_PTXAS" ""))
+        (w (sh/which "ptxas")))
+    (cond
+      ((and (fx> (len env) 0) (sh/file-p env) (sh/exec-p env)) env)
+      ((and (stringp w) (sh/file-p w) (sh/exec-p w)) w)
+      ((and (sh/file-p "/usr/local/cuda/bin/ptxas") (sh/exec-p "/usr/local/cuda/bin/ptxas"))
+       "/usr/local/cuda/bin/ptxas")
+      (t nil))))
+
+;; Returns true iff ptxas supports arch via a minimal probe PTX; fails closed on unexpected errors.
+(def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!io !fs !exec !try)
+  (let* ((pp (sh/path-join td "probe_arch.ptx"))
+         (cp (sh/path-join td (cat "probe_" arch ".cubin")))
+         (_w (sh/write-atomic pp ".version 7.0\n.target sm_80\n.address_size 64\n" 384))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-O3" pp "-o" cp) ""))
+         (msg (cat (at r 1) "\n" (at r 2))))
+    (cond
+      ((fx= (at r 0) 0) t)
+      ((or (s/contains msg "is not defined for option 'gpu-name'")
+           (s/contains msg "Unsupported .target"))
+       nil)
+      (t (error (cat "ptxas arch probe failed unexpectedly on " arch ": " msg))))))
+
+;; Assembles PTX text with ptxas for arch and asserts 0 errors, 0 warnings, and exact want-n 0-stack/0-spill entries.
+(def- run-ptxas-arch! ((ptxas str) (td str) (label str) (ptx str) (want-n i64) (arch str)) -> bool (!fs !exec !try)
+  (let* ((pp (sh/path-join td (cat label "_" arch ".ptx")))
+         (cp (sh/path-join td (cat label "_" arch ".cubin")))
+         (_w (sh/write-atomic pp ptx 384))
+         (r (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-O3" "--verbose" pp "-o" cp) ""))
+         (out (cat (at r 1) "\n" (at r 2)))
+         (nf (count-sub-go out "Function properties for" 0 0))
+         (nt (count-sub-go out "bytes stack frame," 0 0))
+         (n0 (count-zero-spill-lines out)))
+    (check! (cat "ptxas " label " " arch " rc=0: " out) (fx= (at r 0) 0))
+    (check! (cat "ptxas " label " " arch " 0 warnings: " out) (not (s/contains (string-downcase out) "warning")))
+    (check! (cat "ptxas " label " " arch " entry count " (str nf) " == " (str want-n)) (fx= nf want-n))
+    (check! (cat "ptxas " label " " arch " 0-spill/0-stack count " (str n0) "/" (str nt) " == " (str want-n))
+            (and (fx= n0 want-n) (fx= nt want-n)))))
+
+;; Probes optional newer arches for combined+d64 PTX, logging [SKIP] when unsupported by installed toolkit.
+(def- run-ptxas-opt-arches! ((ptxas str) (td str) (combined str) (d64-ptx str) (arches (list str)) (ran (list str)))
+    -> (list str) (!io !fs !exec !try)
+  (if (null arches)
+    (reverse ran)
+    (let ((arch (car arches)))
+      (if (ptxas-has-arch? ptxas td arch)
+        (progn
+          (run-ptxas-arch! ptxas td "recsys_combined" combined 25 arch)
+          (run-ptxas-arch! ptxas td "tbe_d64" d64-ptx 3 arch)
+          (run-ptxas-opt-arches! ptxas td combined d64-ptx (cdr arches) (cons arch ran)))
+        (progn
+          (print (cat "[SKIP] m18_gir_recsys_part2 ptxas arch " arch ": unsupported by installed toolkit"))
+          (run-ptxas-opt-arches! ptxas td combined d64-ptx (cdr arches) ran))))))
+
+;; Runs Gate 4 (ptxas sm_80 required + optional sm_90a/sm_103) and Gate 5 (source & manifest hygiene).
+(def- test-gate4-and-gate5! ((td str) (main-ptx str) (d64-ptx str)) -> bool (!io !fs !fs-ro !exec !try)
+  (check! "zero-spill line matcher rejects non-zero 80-byte stack frame"
+          (and (fx= (count-zero-spill-lines "    80 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n") 0)
+               (fx= (count-zero-spill-lines "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n") 1)))
+  (let ((ptxas (find-ptxas)))
+    (if (null ptxas)
+      (print "[SKIP] m18_gir_recsys_part2_test Gate 4 (ptxas): ptxas not found")
+      (let* ((pre ".version 7.0\n.target sm_80\n.address_size 64\n")
+             (combined (cat main-ptx (sub d64-ptx (len pre) (len d64-ptx)))))
+        (run-ptxas-arch! ptxas td "recsys_combined" combined 25 "sm_80")
+        (run-ptxas-arch! ptxas td "tbe_d64" d64-ptx 3 "sm_80")
+        (let ((ran (run-ptxas-opt-arches! ptxas td combined d64-ptx '("sm_90a" "sm_103") '("sm_80"))))
+          (print (cat "  [PASS] Gate 4: ptxas (" ptxas ") " (string-join ran "/")
+                      " 25/25 kernels 0 errors, 0 warnings, 0 spills, 0 stack"))))))
+  (let* ((ops-src (read-file "ext/ml/kernels/emit_recsys_part2_ops.aln"))
+         (p2-src (read-file "ext/ml/kernels/emit_recsys_part2.aln"))
+         (mf-src (read-file "tools/scripts/ptx_retirement_manifest.sexp")))
+    (check! "emit_recsys_part2_ops.aln <= 1000 LOC" (fx<= (length (s/split-lines ops-src)) 1000))
+    (check! "emit_recsys_part2.aln <= 1000 LOC" (fx<= (length (s/split-lines p2-src)) 1000))
+    (check! "emit_recsys_part2_ops.aln has zero raw .entry / ld.global / ld.param / fma.rn strings"
+            (and (not (s/contains ops-src ".entry"))
+                 (not (s/contains ops-src "ld.global"))
+                 (not (s/contains ops-src "ld.param"))
+                 (not (s/contains ops-src "fma.rn"))))
+    (check! "emit_recsys_part2.aln has zero raw .entry / ld.global / ld.param / fma.rn strings"
+            (and (not (s/contains p2-src ".entry"))
+                 (not (s/contains p2-src "ld.global"))
+                 (not (s/contains p2-src "ld.param"))
+                 (not (s/contains p2-src "fma.rn"))))
+    (check! "emit_recsys_part2.aln retired from aln-ptx-entry in manifest"
+            (not (s/contains mf-src "emit_recsys_part2.aln"))))
+  (print "  [PASS] Gate 5: Pure-Alien source caps (<= 1000 LOC, 0 B raw PTX in both files) and manifest retirement verified")
+  t)
+
+;; CLI entrypoint running all 5 verification gates for GIR recsys part-2 and D=64 TBE emitters.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((td (sh/mktemp-dir "m18_gir_rp2"))
+         (_td (check! "mktemp-dir succeeded" (and (stringp td) (fx> (len td) 0))))
+         (res (xa-try
+                (lambda () -> i64
+                  (let* ((ov (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
+                                                "ext/ml/kernels/emit_ml_ptx.aln"
+                                                "--out-dir" td "--only" "recsys") ""))
+                         (_ov (check! (cat "emit_ml_ptx --only recsys: " (at ov 2)) (fx= (at ov 0) 0)))
+                         (hdr (read-file (sh/path-join td "rt_cuda_recsys_ptx.h")))
+                         (main-ptx (extract-c-ptx hdr "RT_CUDA_RECSYS_PTX"))
+                         (d64-ptx (extract-c-ptx hdr "RT_CUDA_TBE_D64_PTX"))
+                         (midx (index-entries main-ptx))
+                         (didx (index-entries d64-ptx)))
+                    (test-gate1-isa-and-purity! main-ptx d64-ptx (car midx) (car didx) (cdr midx) (cdr didx))
+                    (test-gate2-cabi! (cdr midx) (cdr didx))
+                    (test-gate3-interp-parity! (cdr midx))
+                    (test-gate3b-complex-interp-parity! (cdr midx))
+                    (test-gate4-and-gate5! td main-ptx d64-ptx)
+                    0)))))
+    (sh/rm-rf td)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn (print "M18_GIR_RECSYS_PART2_OK") 0)
+      (error (cat "m18_gir_recsys_part2_test FAILED: " (format-sexp res))))))

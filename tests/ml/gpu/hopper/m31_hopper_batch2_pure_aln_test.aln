@@ -1,0 +1,751 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/gpu/hopper/m31_hopper_batch2_pure_aln_test.aln -- Pure-Alien Hopper Batch 2 PTX & host ABI suite.
+;;;
+;;; Verifies ext/ml/hopper/{h100_b2_*,emit_h100_b2_ptx}.aln and h100_cu_driver.c:
+;;;   1. Explicit --caps none compilation check over all 11 pure Batch 2 .aln modules.
+;;;   2. Deterministic emission of all 4 Batch 2 PTX 8.5 / sm_90a modules (32 entries total).
+;;;   3. Structural PTX invariants: 0 bra.uni, 0 reserved %pm0/%pm1, exact match.any.sync,
+;;;      bar.red.or.pred, mma.sync.aligned.m16n8k16, cp.async.cg, shfl.sync.idx 7171 operand,
+;;;      degree-13 FP64 exp, and pairwise 8-way W4A16 GEMV reduction tree.
+;;;   4. Optional ptxas -arch=sm_90a -v strict line-anchored per-function 0-spill / 0-stack check.
+;;;   5. Unmodified production libalien_h100_batch2.so build (zero nvcc, exact 13-symbol nm -D
+;;;      export table) tested end-to-end against a test-only fake libcuda.so.1 covering all 13
+;;;      exports, exact kernel names/grids/streams/typed args (>INT32_MAX strides, 1- & 2-level
+;;;      MoE scans, B>512 prepass), negative guards (-1/-2/-3/-10, u64 wrap), fresh worker thread
+;;;      context fallback, CUDA 12+ context-independent CUlibrary (1 load/process across 900 live-ctx
+;;;      & 2048 churn calls), pinned-ctx free_async + ctx-restore proof, 709 arch purge, & alloc error.
+
+(import sh :as sh)
+(import str :as s)
+(import ml_gpu_pure_helpers :only (count-eq count-occ has?))
+
+;; Reports a failed check and aborts.
+(def- check! ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "m31_hopper_batch2_pure_aln_test: " label))))
+
+;; Resolves an executable from env var, repo-relative fallback, or PATH.
+(def- resolve-bin ((env-key str) (rel str) (name str)) -> str (!io !fs-ro !exec !try)
+  (let* ((raw (sh/getenv-or env-key rel))
+         (cand (if (and (fx> (len raw) 0) (equal (sub raw 0 1) "/")) raw (sh/path-join (sh/cwd) raw))))
+    (if (sh/file-p cand) cand (or (sh/which name) cand))))
+
+;; Checks common PTX 8.5 sm_90a invariants on one emitted module.
+(def- check-mod-common ((tag str) (ptx str) (want-entries i64)) -> bool
+  (and (check! (cat tag " .version 8.5") (has? ptx ".version 8.5"))
+       (check! (cat tag " .target sm_90a") (has? ptx ".target sm_90a"))
+       (check! (cat tag " exact entry count") (fx= (count-occ ptx ".visible .entry " 0 0) want-entries))
+       (check! (cat tag " zero bra.uni") (fx= (count-occ ptx "bra.uni" 0 0) 0))
+       (check! (cat tag " zero reserved %pm0") (fx= (count-occ ptx "%pm0" 0 0) 0))
+       (check! (cat tag " zero reserved %pm1") (fx= (count-occ ptx "%pm1" 0 0) 0))))
+
+;; Splits comma-separated operands from a PTX line matching prefix pfx, or nil.
+(def- b2-line-ops ((ln str) (pfx str)) -> (list str)
+  (let ((tln (s/trim ln)))
+    (if (not (s/starts-with tln pfx))
+      nil
+      (let* ((rest (sub tln (len pfx) (len tln)))
+             (semi (string-find rest ";" 0))
+             (body (if (fx>= semi 0) (sub rest 0 semi) rest)))
+        (s/split-str body ", ")))))
+
+;; Returns t iff list ls has at least k elements in O(k) time (never O(N) length).
+(def- has-k-p ((ls (list str)) (k i64)) -> bool
+  (cond ((fx<= k 0) t) ((null ls) nil) (t (has-k-p (cdr ls) (fx- k 1)))))
+
+;; Counts exact W4A16 subwarp width-4 shuffle chains:
+;;   mov.u32 Rc, 7171; mov.u32 Rm, 4294967295; mov.b32 Rs, ...; shfl.sync.idx.b32 Rd, Rs, Rl, Rc, Rm;
+(def- count-w4-shfl-7171 ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 4))
+    acc
+    (let* ((mc (b2-line-ops (nth 0 ls) "mov.u32 "))
+           (mm (b2-line-ops (nth 1 ls) "mov.u32 "))
+           (ms (b2-line-ops (nth 2 ls) "mov.b32 "))
+           (sh (b2-line-ops (nth 3 ls) "shfl.sync.idx.b32 "))
+           (ok (and (fx= (length mc) 2) (equal (nth 1 mc) "7171")
+                    (fx= (length mm) 2) (equal (nth 1 mm) "4294967295")
+                    (fx= (length ms) 2)
+                    (fx= (length sh) 5) (equal (nth 1 sh) (nth 0 ms))
+                    (equal (nth 3 sh) (nth 0 mc)) (equal (nth 4 sh) (nth 0 mm)))))
+      (count-w4-shfl-7171 (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact W4A16 non-contracted pairwise mul.rn.f32 P0 + mul.rn.f32 P1 -> add.rn.f32 S, P0, P1 chains.
+(def- count-w4-pairwise-tree ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 7))
+    acc
+    (let* ((m0 (b2-line-ops (nth 0 ls) "mul.rn.f32 "))
+           (m1 (b2-line-ops (nth 5 ls) "mul.rn.f32 "))
+           (ad (b2-line-ops (nth 6 ls) "add.rn.f32 "))
+           (ok (and (fx= (length m0) 3) (fx= (length m1) 3) (fx= (length ad) 3)
+                    (equal (nth 1 ad) (nth 0 m0)) (equal (nth 2 ad) (nth 0 m1)))))
+      (count-w4-pairwise-tree (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Counts exact W8A16 signed int8 extraction chains:
+;;   shl.b32 T0, W, Lsh; mov.b32 T1, T0; shr.s32 T2, T1, 24; cvt.rn.f32.s32 F, T2;
+(def- count-w8-s8-ext ((ls (list str)) (acc i64)) -> i64
+  (if (not (has-k-p ls 4))
+    acc
+    (let* ((sl (b2-line-ops (nth 0 ls) "shl.b32 "))
+           (mv (b2-line-ops (nth 1 ls) "mov.b32 "))
+           (sr (b2-line-ops (nth 2 ls) "shr.s32 "))
+           (cv (b2-line-ops (nth 3 ls) "cvt.rn.f32.s32 "))
+           (ok (and (fx= (length sl) 3)
+                    (fx= (length mv) 2) (equal (nth 1 mv) (nth 0 sl))
+                    (fx= (length sr) 3) (equal (nth 1 sr) (nth 0 mv)) (equal (nth 2 sr) "24")
+                    (fx= (length cv) 2) (equal (nth 1 cv) (nth 0 sr)))))
+      (count-w8-s8-ext (cdr ls) (if ok (fx+ acc 1) acc)))))
+
+;; Extracts one .visible .entry block for kname from PTX module ptx.
+(def- b2-entry-body ((ptx str) (kname str)) -> str
+  (let ((i (string-find ptx (cat ".visible .entry " kname "(") 0)))
+    (if (fx< i 0)
+      ""
+      (let ((nx (string-find ptx ".visible .entry " (fx+ i 16))))
+        (sub ptx i (if (fx< nx 0) (len ptx) nx))))))
+
+;; Checks exact per-entry bar.red.or.pred and ld.volatile.shared.u16 counts across all 7 embed entries.
+(def- check-embed-entry-counts ((emb str) (specs (list any))) -> bool
+  (if (null specs)
+    t
+    (let* ((sp (car specs)) (nm (nth 0 sp)) (want-br (nth 1 sp)) (want-lv (nth 2 sp))
+           (b (b2-entry-body emb nm)))
+      (and (fx> (len b) 0)
+           (fx= (count-occ b "bar.red.or.pred" 0 0) want-br)
+           (fx= (count-occ b "ld.volatile.shared.u16" 0 0) want-lv)
+           (check-embed-entry-counts emb (cdr specs))))))
+
+;; Checks suite-specific PTX invariants across all 4 Batch 2 modules (32 entries).
+(def- check-emitted-b2 ((moe str) (emb str) (w4 str) (w8 str)) -> bool
+  (let ((w4-ls (split-lines w4)) (w8-ls (split-lines w8)))
+    (and (check-mod-common "moe" moe 11)
+         (check-mod-common "embed" emb 7)
+         (check-mod-common "w4a16" w4 5)
+         (check-mod-common "w8a16_rms" w8 9)
+         (check! "moe topk entry" (has? moe ".visible .entry k_h100_moe_topk_softmax_bf16("))
+         (check! "moe scatter hardware match.any.sync.b32" (has? moe "match.any.sync.b32"))
+         (check! "moe combine entry" (has? moe ".visible .entry k_h100_moe_combine_bf16("))
+         (check! "embed per-entry hardware bar.red.or.pred & 0 ld.volatile.shared.u16 counts + zero sm_bad"
+                 (and (not (has? emb "sm_bad"))
+                      (check-embed-entry-counts emb
+                        '(("k_h100_embed_validate_cu" 1 0)
+                          ("k_h100_embed_pool_l2norm_bf16" 1 0)
+                          ("k_h100_qkv_rope_d64_bf16" 0 0)
+                          ("k_h100_embed_varlen_fa_bf16_d128_c0" 1 0)
+                          ("k_h100_embed_varlen_fa_bf16_d128_c1" 3 0)
+                          ("k_h100_embed_varlen_fa_bf16_d64_c0" 1 0)
+                          ("k_h100_embed_varlen_fa_bf16_d64_c1" 3 0)))))
+         (check! "embed varlen cp.async.cg L2::128B & L2::256B"
+                 (and (has? emb "cp.async.cg.shared.global.L2::128B")
+                      (has? emb "cp.async.cg.shared.global.L2::256B")))
+         (check! "embed varlen Hopper WGMMA m64n128k16 & m64n64k16"
+                 (and (has? emb "wgmma.mma_async.sync.aligned.m64n128k16.f32.bf16.bf16")
+                      (has? emb "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16")))
+         (check! "embed varlen dynamic SMEM size trap" (has? emb "%dynamic_smem_size"))
+         (check! "embed varlen unordered NaN guards (setp.geu/setp.ltu)"
+                 (and (has? emb "setp.geu.f32") (has? emb "setp.ltu.f32")))
+         (check! "embed varlen epilogue warp barrier before FP64 fallback"
+                 (has? emb "bar.warp.sync"))
+         (check! "embed exact fp64 row fallback" (has? emb "cvt.rni.f64.f64"))
+         (check! "embed degree-13 fp64 exp coeff 1/13!" (has? emb "0d3DE6124613A86D09"))
+         (check! "embed qkv rope d64 entry" (has? emb ".visible .entry k_h100_qkv_rope_d64_bf16("))
+         (check! "w4a16 subwarp shfl 7171 operand flow (>= 64 exact chains)"
+                 (fx>= (count-w4-shfl-7171 w4-ls 0) 64))
+         (check! "w4a16 pairwise tree mul.rn+mul.rn->add.rn operand flow"
+                 (fx>= (count-w4-pairwise-tree w4-ls 0) 16))
+         (check! "w4a16 m16n8k16" (has? w4 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))
+         (check! "w8a16 signed int8 shl->shr.s32(24)->cvt.rn.f32.s32 operand flow"
+                 (fx>= (count-w8-s8-ext w8-ls 0) 32))
+         (check! "w8a16 rmsnorm add0/add1 & warp w_add0/w_add1 + vote.sync.any.pred"
+                 (and (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add0(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_add1(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_w_add0(")
+                      (has? w8 ".visible .entry k_h100_rmsnorm_bf16_w_add1(")
+                      (has? w8 "vote.sync.any.pred"))))))
+
+;; Splits s on newline characters in O(N) without quadratic appends.
+(def- split-lines-loop ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (string-find s "\n" i)))
+    (if (fx< j 0)
+      (reverse (cons (sub s i (len s)) acc))
+      (split-lines-loop s (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Splits text into a list of lines.
+(def- split-lines ((s str)) -> (list str)
+  (split-lines-loop s 0 nil))
+
+;; Counts lines containing any of the stack/spill substrings.
+(def- count-spill-lines ((lines (list str)) (acc i64)) -> i64
+  (if (null lines)
+    acc
+    (let ((l (car lines)))
+      (count-spill-lines (cdr lines)
+                         (if (or (has? l "bytes stack frame") (has? l "spill stores") (has? l "spill loads"))
+                           (fx+ acc 1)
+                           acc)))))
+
+;; Verifies one PTX file with ptxas -arch=sm_90a -v using strict line-anchored per-function counts.
+(def- check-ptxas-one ((ptxas str) (dir str) (base str) (want-e i64) (want-z i64)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((src (sh/path-join dir (cat base ".ptx")))
+         (out (sh/path-join dir (cat base ".cubin")))
+         (res (sh/exec-cmd (list ptxas "-arch=sm_90a" "-v" src "-o" out) nil))
+         (lines (split-lines (cat (at res 1) "\n" (at res 2))))
+         (zero-line "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+         (zcnt (count-eq lines zero-line 0))
+         (scnt (count-spill-lines lines 0)))
+    (and (check! (cat "ptxas exit 0 on " base) (fx= (at res 0) 0))
+         (check! (cat "ptxas entry count on " base)
+                 (fx= (count-occ (cat (at res 1) (at res 2)) "Compiling entry function" 0 0) want-e))
+         (check! (cat "ptxas exact zero-spill count on " base) (fx= zcnt want-z))
+         (check! (cat "ptxas no nonzero stack/spill lines on " base) (fx= scnt want-z)))))
+
+;; Runs optional ptxas -arch=sm_90a -v across all 4 Batch 2 PTX modules.
+(def- maybe-check-ptxas ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((env-p (sh/getenv-or "PTXAS" ""))
+         (ptxas (if (and (fx> (len env-p) 0) (sh/file-p env-p)) env-p (sh/which "ptxas"))))
+    (if (not (stringp ptxas))
+      (progn (print "[SKIP] m31 ptxas not on PATH") t)
+      (and (check-ptxas-one ptxas dir "h100_b2_moe" 11 11)
+           (check-ptxas-one ptxas dir "h100_b2_embed" 7 7)
+           (check-ptxas-one ptxas dir "h100_b2_w4a16" 5 5)
+           (check-ptxas-one ptxas dir "h100_b2_w8a16_rms" 9 9)
+           (progn (print "[PASS] m31 ptxas -arch=sm_90a -v (32 entries, 0 spills, 0 stack)") t)))))
+
+;; Verifies all 11 pure Batch 2 modules compile under --caps none.
+(def- check-caps-none ((alien-bin str) (mods (list str))) -> bool (!io !fs-ro !exec !try)
+  (if (null mods)
+    t
+    (let* ((f (car mods))
+           (r (sh/exec-cmd (list alien-bin "--check-only" "--caps" "none" "--lib-dir" "lib" "--file" f) nil)))
+      (check! (cat "--caps none failed on " f ": " (at r 2)) (fx= (at r 0) 0))
+      (check-caps-none alien-bin (cdr mods)))))
+
+;; Returns Part 1 of fake libcuda.so.1 C11 source (state, context stack, deterministic gates).
+(def- fake-libcuda-p1-c () -> str
+  (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <pthread.h>\n#include <stdint.h>\n"
+       "#include <stdlib.h>\n#include <string.h>\n"
+       "typedef int CUresult, CUdevice; typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;\n"
+       "typedef struct { int live; } FakeLib;\n"
+       "typedef struct { FakeLib *l; char nm[64]; } FakeKern;\n"
+       "static pthread_mutex_t g_fmu = PTHREAD_MUTEX_INITIALIZER;\n"
+       "static pthread_cond_t g_lcv = PTHREAD_COND_INITIALIZER;\n"
+       "static int g_maj=9, g_min=0, g_dver=12080, g_dver_rc=0, g_jfail=0, g_kfail=0, g_afail=0, g_lrc=0, g_fail_at=0;\n"
+       "static int g_sctx_rc=0, g_sctx_fail_at=0, g_sctx_calls=0, g_cid_fail_at=0, g_cid_calls=0, g_aba_mode=0;\n"
+       "static CUcontext g_alloc_ctx = NULL; static CUstream g_alloc_st = NULL;\n"
+       "static uint64_t g_alloc_seq = 0, g_alloc_dptr = 0; static int g_alloc_live = 0;\n"
+       "static unsigned long long g_aba_cid=5000ULL;\n"
+       "static _Thread_local CUcontext t_stk[8]; static _Thread_local int t_sp = 0;\n"
+       "static _Thread_local unsigned long long t_cid_ov = 0;\n"
+       "static int g_loads=0, g_unloads=0, g_launches=0, g_allocs=0, g_frees=0;\n"
+       "static int g_sfb=0, g_pret=0, g_ctx_mis=0, g_uaf=0, g_pushes=0, g_pops=0, g_inits=0, g_notinit=0, g_attrs=0;\n"
+       "static int g_pop_fail_at=0, g_pop_calls=0, g_load_gate=0, g_load_entered=0, g_load_go=0;\n"
+       "static unsigned g_drv_wait_mask=0u;\n"
+       "static char g_last_fn[64] = \"\";\n"
+       "static uint64_t g_last_grid[8], g_last_args[16]; static int g_last_nargs = 0;\n"
+       "static CUcontext cur_ctx(void) { return t_sp > 0 ? t_stk[t_sp - 1] : NULL; }\n"
+       "void fake_cu_set_ctx(unsigned long long cid) {\n"
+       "  t_sp = 0; t_cid_ov = cid;\n"
+       "  if (cid) { t_stk[0] = (void*)(uintptr_t)(0x10000ULL + (cid & 0xfffffULL) * 16ULL); t_sp = 1; }\n"
+       "}\n"
+       "void fake_cu_set_aba(int on, unsigned long long cid) {\n"
+       "  pthread_mutex_lock(&g_fmu); g_aba_mode = on; g_aba_cid = cid; pthread_mutex_unlock(&g_fmu);\n"
+       "  if (on) { t_sp = 1; t_stk[0] = (void*)0x90000; t_cid_ov = cid; }\n"
+       "}\n"
+       "void fake_cu_cfg(int maj, int minc, int dver, int jfail, int afail, int lrc, int fail_at) {\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  g_maj=maj; g_min=minc; g_dver=dver; g_dver_rc=0; g_jfail=jfail; g_kfail=0; g_afail=afail; g_lrc=lrc;\n"
+       "  g_fail_at=fail_at; g_sctx_rc=0; g_sctx_fail_at=0; g_sctx_calls=0; g_cid_fail_at=0; g_cid_calls=0; g_pop_fail_at=0; g_pop_calls=0;\n"
+       "  pthread_mutex_unlock(&g_fmu);\n"
+       "}\n"
+       "void fake_cu_faults(int dver_rc, int sctx_rc, int cid_fail_at) {\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  g_dver_rc=dver_rc; g_sctx_rc=sctx_rc; g_sctx_fail_at=0; g_sctx_calls=0; g_cid_fail_at=cid_fail_at; g_cid_calls=0;\n"
+       "  pthread_mutex_unlock(&g_fmu);\n"
+       "}\n"
+       "void fake_cu_sctx_fail_at(int at) { pthread_mutex_lock(&g_fmu); g_sctx_fail_at = at; g_sctx_calls = 0; pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_kfail(int on) { pthread_mutex_lock(&g_fmu); g_kfail = on; pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_reset_drv_waits(void) { __atomic_store_n(&g_drv_wait_mask, 0u, __ATOMIC_SEQ_CST); }\n"
+       "unsigned fake_cu_drv_wait_mask(void) { return __atomic_load_n(&g_drv_wait_mask, __ATOMIC_SEQ_CST); }\n"
+       "int pthread_cond_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {\n"
+       "  typedef int (*fn_t)(pthread_cond_t *, pthread_mutex_t *);\n"
+       "  static fn_t real_fn = NULL;\n"
+       "  fn_t fn = __atomic_load_n(&real_fn, __ATOMIC_ACQUIRE);\n"
+       "  if (!fn) { fn = (fn_t)(uintptr_t)dlvsym(RTLD_NEXT, \"pthread_cond_wait\", \"GLIBC_2.3.2\");\n"
+       "    if (!fn) fn = (fn_t)(uintptr_t)dlsym(RTLD_NEXT, \"pthread_cond_wait\");\n"
+       "    __atomic_store_n(&real_fn, fn, __ATOMIC_RELEASE); }\n"
+       "  if (cv != &g_lcv && t_cid_ov >= 400ULL && t_cid_ov <= 402ULL)\n"
+       "    __atomic_fetch_or(&g_drv_wait_mask, 1u << (unsigned)(t_cid_ov - 400ULL), __ATOMIC_SEQ_CST);\n"
+       "  return fn(cv, mu);\n"
+       "}\n"
+       "void fake_cu_reset_stats(void) {\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  g_loads=g_unloads=g_launches=g_allocs=g_frees=g_sfb=g_pret=g_ctx_mis=g_uaf=g_pushes=g_pops=g_inits=g_attrs=g_cid_calls=0;\n"
+       "  pthread_mutex_unlock(&g_fmu);\n"
+       "}\n"
+       "int fake_cu_stat(int k) {\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  int a[13] = {g_loads,g_unloads,g_launches,g_allocs,g_frees,g_sfb,g_pret,g_pushes,g_pops,g_ctx_mis,g_uaf,g_inits,g_attrs};\n"
+       "  pthread_mutex_unlock(&g_fmu); return (k>=0&&k<13)?a[k]:-1;\n"
+       "}\n"
+       "int fake_cu_cur_depth(void) { return t_sp; }\n"
+       "uintptr_t fake_cu_cur_ctx_addr(void) { return (uintptr_t)cur_ctx(); }\n"
+       "uint64_t fake_cu_last_dptr(void) { return g_alloc_dptr; }\n"
+       "const char *fake_cu_last_fn(void) { return g_last_fn; }\n"
+       "uint64_t fake_cu_last_grid(int k) { return (k>=0&&k<8)?g_last_grid[k]:0ULL; }\n"
+       "uint64_t fake_cu_last_arg(int k) { return (k>=0&&k<g_last_nargs)?g_last_args[k]:0ULL; }\n"
+       "static unsigned long long id_for_ctx(CUcontext c) {\n"
+       "  if (g_aba_mode && c == (void*)0x90000) return g_aba_cid;\n"
+       "  if (t_sp > 0 && c == t_stk[0] && t_cid_ov) return t_cid_ov;\n"
+       "  uintptr_t u = (uintptr_t)c; return u >= 0x10000u ? (unsigned long long)((u - 0x10000u) / 16u) : 0ULL;\n"
+       "}\n"
+       "CUresult cuInit(unsigned f) { (void)f; pthread_mutex_lock(&g_fmu); g_inits++; g_notinit=0; pthread_mutex_unlock(&g_fmu); return 0; }\n"
+       "CUresult cuDriverGetVersion(int *v) { *v = g_dver; return g_dver_rc; }\n"
+       "CUresult cuCtxGetCurrent(CUcontext *p) { *p = cur_ctx();\n"
+       "  if (t_sp > 0 && t_cid_ov == 303ULL) return 201;\n"
+       "  if (t_sp > 0 && t_cid_ov == 304ULL) { pthread_mutex_lock(&g_fmu); int r = g_notinit; pthread_mutex_unlock(&g_fmu); if (r) return 3; }\n"
+       "  return 0; }\n"
+       "void fake_cu_arm_notinit(void) { pthread_mutex_lock(&g_fmu); g_notinit = 1; pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_pop_fail_at(int at) { pthread_mutex_lock(&g_fmu); g_pop_fail_at = at; g_pop_calls = 0; pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_load_gate(int on) { pthread_mutex_lock(&g_fmu); g_load_gate = on; g_load_entered = 0; g_load_go = 0; pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_wait_load_entered(void) { pthread_mutex_lock(&g_fmu); while (!g_load_entered) pthread_cond_wait(&g_lcv, &g_fmu); pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_wait_cid_calls(int n) { pthread_mutex_lock(&g_fmu); while (g_cid_calls < n) pthread_cond_wait(&g_lcv, &g_fmu); pthread_mutex_unlock(&g_fmu); }\n"
+       "void fake_cu_load_release(void) { pthread_mutex_lock(&g_fmu); g_load_go = 1; pthread_cond_broadcast(&g_lcv); pthread_mutex_unlock(&g_fmu); }\n"))
+
+;; Returns Part 2 of fake libcuda.so.1 C11 source (CUDA 12+ CUlibrary & async allocator mocks).
+(def- fake-libcuda-p2-c () -> str
+  (cat "CUresult cuCtxPushCurrent_v2(CUcontext c) { if (t_sp >= 8) return 1; t_stk[t_sp++] = c;\n"
+       "  pthread_mutex_lock(&g_fmu); g_pushes++; pthread_mutex_unlock(&g_fmu); return 0; }\n"
+       "CUresult cuCtxPopCurrent_v2(CUcontext *c) {\n"
+       "  pthread_mutex_lock(&g_fmu); int n = ++g_pop_calls; int pf = (g_pop_fail_at > 0 && n == g_pop_fail_at); int pfa = g_pop_fail_at; pthread_mutex_unlock(&g_fmu);\n"
+       "  if (pf) { if (pfa == 3 && t_sp > 0) --t_sp; return 201; }\n"
+       "  if (t_sp <= 0) return 1; *c = t_stk[--t_sp];\n"
+       "  pthread_mutex_lock(&g_fmu); g_pops++; pthread_mutex_unlock(&g_fmu); return 0; }\n"
+       "CUresult cuCtxGetId(CUcontext c, unsigned long long *id) {\n"
+       "  pthread_mutex_lock(&g_fmu); int n = ++g_cid_calls; int fail = (g_cid_fail_at > 0 && n == g_cid_fail_at);\n"
+       "  pthread_cond_broadcast(&g_lcv); pthread_mutex_unlock(&g_fmu);\n"
+       "  if (fail) return 201;\n"
+       "  unsigned long long v = id_for_ctx(c); if (!v) return 201; *id = v; return 0;\n"
+       "}\n"
+       "CUresult cuCtxGetDevice(CUdevice *d) { *d = 0; return 0; }\n"
+       "CUresult cuStreamGetCtx(CUstream s, CUcontext *c) {\n"
+       "  uintptr_t u = (uintptr_t)s; if (!u) return 1;\n"
+       "  pthread_mutex_lock(&g_fmu); g_sfb++; int n = ++g_sctx_calls; int rc = g_sctx_rc;\n"
+       "  if (!rc && g_sctx_fail_at > 0 && n == g_sctx_fail_at) rc = 201; pthread_mutex_unlock(&g_fmu);\n"
+       "  if (rc) return rc;\n"
+       "  unsigned long long cid = (u == 0x5555u) ? 11ULL : ((u == 0x6666u) ? 12ULL : 13ULL);\n"
+       "  *c = (void*)(uintptr_t)(0x10000ULL + cid * 16ULL); return 0;\n"
+       "}\n"
+       "CUresult cuDevicePrimaryCtxRetain(CUcontext *c, CUdevice d) {\n"
+       "  (void)d; pthread_mutex_lock(&g_fmu); g_pret++; pthread_mutex_unlock(&g_fmu);\n"
+       "  *c = (void*)(uintptr_t)(0x10000ULL + 99ULL * 16ULL); return 0;\n"
+       "}\n"
+       "CUresult cuDeviceGetAttribute(int *pi, int a, CUdevice d) { (void)d;\n"
+       "  pthread_mutex_lock(&g_fmu); if (a == 75) g_attrs++; pthread_mutex_unlock(&g_fmu);\n"
+       "  *pi = (a==75)?g_maj:((a==76)?g_min:0); return 0; }\n"
+       "CUresult cuLibraryLoadData(CUlibrary *l, const void *img, int *jo, void **jv, unsigned nj, int *lo, void **lv, unsigned nl) {\n"
+       "  (void)img; (void)jo; (void)nj; (void)lo; (void)lv; (void)nl;\n"
+       "  if (g_jfail) { if (jv && jv[0]) memset(jv[0], 'E', 2048); *l = NULL; return 209; }\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  if (g_load_gate) {\n"
+       "    g_load_entered++; pthread_cond_broadcast(&g_lcv);\n"
+       "    while (!g_load_go) pthread_cond_wait(&g_lcv, &g_fmu);\n"
+       "  }\n"
+       "  g_loads++; pthread_mutex_unlock(&g_fmu);\n"
+       "  FakeLib *fl = (FakeLib*)calloc(1, sizeof(FakeLib)); fl->live = 1; *l = fl; return 0;\n"
+       "}\n"
+       "CUresult cuLibraryUnload(CUlibrary l) {\n"
+       "  FakeLib *fl = (FakeLib*)l; if (!fl || !fl->live) { pthread_mutex_lock(&g_fmu); g_uaf++; pthread_mutex_unlock(&g_fmu); return 400; }\n"
+       "  fl->live = 0; pthread_mutex_lock(&g_fmu); g_unloads++; pthread_mutex_unlock(&g_fmu); return 0;\n"
+       "}\n"
+       "CUresult cuLibraryGetKernel(CUkernel *k, CUlibrary l, const char *nm) {\n"
+       "  FakeLib *fl = (FakeLib*)l; if (!fl || !fl->live) return 400;\n"
+       "  if (g_kfail) { *k = NULL; return 500; }\n"
+       "  FakeKern *fk = (FakeKern*)calloc(1, sizeof(FakeKern)); fk->l = fl; strncpy(fk->nm, nm, 63); *k = fk; return 0;\n"
+       "}\n"
+       "CUresult cuKernelSetAttribute(int attr, int val, CUkernel k, CUdevice d) {\n"
+       "  (void)d; FakeKern *fk = (FakeKern*)k; if (!fk || !fk->l || !fk->l->live) return 400;\n"
+       "  if (attr != 8 || val != 82944) return 1;\n"
+       "  return 0;\n"
+       "}\n"
+       "CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,\n"
+       "                        unsigned smem, CUstream st, void **pp, void **ex) {\n"
+       "  (void)ex; FakeKern *fk = (FakeKern*)f; CUcontext c = cur_ctx(); unsigned long long cid = id_for_ctx(c);\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  if (!fk || !fk->l || !fk->l->live) g_uaf++;\n"
+       "  if ((uintptr_t)st > 2u) {\n"
+       "    unsigned long long scid = ((uintptr_t)st==0x5555u)?11ULL:(((uintptr_t)st==0x6666u)?12ULL:13ULL);\n"
+       "    if (scid != cid) g_ctx_mis++;\n"
+       "  }\n"
+       "  strncpy(g_last_fn, fk ? fk->nm : \"\", 63); g_last_fn[63] = 0;\n"
+       "  g_last_grid[0]=gx; g_last_grid[1]=gy; g_last_grid[2]=gz; g_last_grid[3]=bx;\n"
+       "  g_last_grid[4]=by; g_last_grid[5]=bz; g_last_grid[6]=smem; g_last_grid[7]=(uint64_t)(uintptr_t)st;\n"
+       "  g_last_nargs = 0;\n"
+       "  for (int i = 0; i < 16 && pp && pp[i]; ++i) { uint64_t v = 0; memcpy(&v, pp[i], 8); g_last_args[i] = v; g_last_nargs = i + 1; }\n"
+       "  g_launches++;\n"
+       "  int rc = (g_fail_at > 0 && g_launches == g_fail_at) ? 999 : g_lrc;\n"
+       "  pthread_mutex_unlock(&g_fmu); return rc;\n"
+       "}\n"
+       "CUresult cuMemAllocAsync(uint64_t *p, size_t b, CUstream s) { (void)b; if (g_afail) return 2;\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  if (g_alloc_live) { g_ctx_mis++; pthread_mutex_unlock(&g_fmu); return 201; }\n"
+       "  g_allocs++; g_alloc_dptr = 0x90000000ULL + (++g_alloc_seq) * 0x1000ULL;\n"
+       "  g_alloc_ctx = cur_ctx(); g_alloc_st = s; g_alloc_live = 1; uint64_t dp = g_alloc_dptr;\n"
+       "  pthread_mutex_unlock(&g_fmu); *p = dp; return 0; }\n"
+       "CUresult cuMemFreeAsync(uint64_t p, CUstream s) {\n"
+       "  pthread_mutex_lock(&g_fmu);\n"
+       "  if (!g_alloc_live || p != g_alloc_dptr || cur_ctx() != g_alloc_ctx || s != g_alloc_st) {\n"
+       "    g_ctx_mis++; pthread_mutex_unlock(&g_fmu); return 201;\n"
+       "  }\n"
+       "  g_alloc_live = 0; g_frees++; pthread_mutex_unlock(&g_fmu); return 0; }\n"))
+
+;; Returns C11 source for test-only fake libcuda.so.1 with per-thread ctx stack, ABA & fault injection.
+(def- fake-libcuda-c () -> str
+  (cat (fake-libcuda-p1-c) (fake-libcuda-p2-c)))
+
+;; Returns standalone unlinked dlopen-only pthread dlclose test C source (proves DF_1_NODELETE).
+(def- dlclose-test-c () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n#include <dlfcn.h>\n#include <pthread.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+       "static void *wk(void *p) {\n"
+       "  void *h = dlopen((const char*)p, RTLD_NOW | RTLD_LOCAL); if (!h) return (void*)1;\n"
+       "  size_t (*fn)(int,int,int) = (size_t(*)(int,int,int))(uintptr_t)dlsym(h, \"alien_h100_moe_workspace_bytes\");\n"
+       "  if (!fn || fn(4096, 8, 2) == 0) return (void*)2;\n"
+       "  if (dlclose(h) != 0) return (void*)3;\n"
+       "  return NULL;\n"
+       "}\n"
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 10; pthread_t t; void *r = NULL;\n"
+       "  return (pthread_create(&t, NULL, wk, argv[1]) || pthread_join(t, &r) || r) ? 1 : 0;\n"
+       "}\n"))
+
+;; Returns Part 1 of C11 host ABI test (helpers + steps 1..223).
+(def- host-abi-p1-c () -> str
+  (cat "#define _POSIX_C_SOURCE 200809L\n#include <pthread.h>\n#include <sched.h>\n#include <stdint.h>\n"
+       "#include <stdio.h>\n#include <string.h>\n#include \"alien_h100_batch2.h\"\n"
+       "extern void fake_cu_set_ctx(unsigned long long); extern void fake_cu_set_aba(int,unsigned long long); extern void fake_cu_arm_notinit(void); extern void fake_cu_sctx_fail_at(int); extern void fake_cu_pop_fail_at(int); extern void fake_cu_load_gate(int); extern void fake_cu_wait_load_entered(void); extern void fake_cu_load_release(void); extern void fake_cu_kfail(int); extern void fake_cu_reset_drv_waits(void); extern unsigned fake_cu_drv_wait_mask(void); extern uintptr_t fake_cu_cur_ctx_addr(void); extern uint64_t fake_cu_last_dptr(void);\n"
+       "extern void fake_cu_cfg(int,int,int,int,int,int,int); extern void fake_cu_faults(int,int,int);\n"
+       "extern void fake_cu_reset_stats(void); extern int fake_cu_stat(int); extern int fake_cu_cur_depth(void);\n"
+       "extern const char *fake_cu_last_fn(void); extern uint64_t fake_cu_last_grid(int); extern uint64_t fake_cu_last_arg(int);\n"
+       "static void *cold_worker_fn(void *arg) {\n"
+       "  uintptr_t idx = (uintptr_t)arg; unsigned long long cid = 400ULL + idx;\n"
+       "  void *st = (idx == 2u) ? (void*)0x5555 : NULL;\n"
+       "  fake_cu_set_ctx(cid);\n"
+       "  int rc = alien_h100_w4a16_dequant_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,64,256,st);\n"
+       "  if (rc != 0) return (void*)1;\n"
+       "  if (fake_cu_cur_depth() != 1 || fake_cu_cur_ctx_addr() != (uintptr_t)(0x10000ULL + cid * 16ULL)) return (void*)2;\n"
+       "  return NULL;\n"
+       "}\n"
+       "static void *cancel_err_fn(void *arg) {\n"
+       "  int mode = (int)(uintptr_t)arg; unsigned long long cid = 410ULL + (unsigned long long)mode;\n"
+       "  fake_cu_set_ctx(cid); pthread_cancel(pthread_self());\n"
+       "  int rc = (mode == 0)\n"
+       "    ? alien_h100_moe_combine_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,64,256,2,(void*)0x5555)\n"
+       "    : (mode == 2)\n"
+       "      ? alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,(void*)0x5555)\n"
+       "      : alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555);\n"
+       "  int exp = (mode == 2) ? -2 : -10;\n"
+       "  int ocs = -1; pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &ocs);\n"
+       "  if (ocs != PTHREAD_CANCEL_ENABLE) return (void*)3;\n"
+       "  if (rc != exp) return (void*)1;\n"
+       "  if (mode != 4 && (fake_cu_cur_depth() != 1 || fake_cu_cur_ctx_addr() != (uintptr_t)(0x10000ULL + cid * 16ULL))) return (void*)2;\n"
+       "  return NULL;\n"
+       "}\n"
+       "#define CHK(c,r) do { if (!(c)) { fprintf(stderr, \"FAIL step %d\\n\", (r)); return (r); } } while(0)\n"
+       "static void *worker_ctx_fn(void *arg) {\n"
+       "  (void)arg; fake_cu_set_ctx(0);\n"
+       "  if (alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) != 0) return (void*)1;\n"
+       "  if (fake_cu_cur_depth() != 0) return (void*)2;\n"
+       "  if (alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,(void*)0x5555) != 0) return (void*)3;\n"
+       "  if (fake_cu_cur_depth() != 0) return (void*)4;\n"
+       "  if (alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,(void*)0x6666) != 0) return (void*)5;\n"
+       "  if (fake_cu_cur_depth() != 0) return (void*)6;\n"
+       "  return NULL;\n"
+       "}\n"
+       "int main(void) {\n"
+       "  void *stA = (void*)0x5555;\n"
+       "  size_t ws = alien_h100_moe_workspace_bytes(4096, 8, 2);\n"
+       "  CHK(ws > 0 && alien_h100_moe_workspace_bytes(4096, 257, 2) == 0, 1);\n"
+       "  /* 1. Driver < 12.5 (-2), cuDriverGetVersion error (-2), non-sm90a (-2), concrete stream fail-closed */\n"
+       "  fake_cu_set_ctx(10); fake_cu_cfg(9, 0, 12040, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -2 && fake_cu_stat(0) == 0, 2);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_faults(100, 0, 0);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -2 && fake_cu_stat(0) == 0, 3);\n"
+       "  fake_cu_cfg(8, 0, 12080, 0, 0, 0, 0);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -2, 4);\n"
+       "  fake_cu_set_ctx(20); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_faults(0, 400, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,stA) == -2 && fake_cu_stat(2) == 0, 5);\n"
+       "  /* 2. Mid-call cuCtxGetId failure must NEVER double-pop caller ctx stack! */\n"
+       "  fake_cu_set_ctx(15); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_faults(0, 0, 2); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,stA) == -10, 6);\n"
+       "  CHK(fake_cu_cur_depth() == 1 && fake_cu_stat(7) == fake_cu_stat(8), 7);\n"
+       "  /* 3. JIT fail before first CUlibrary load (-10) + real pthread primary ctx + reused-thread 2-ctx scoping */\n"
+       "  fake_cu_set_ctx(16); fake_cu_cfg(9, 0, 12080, 1, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -10 && fake_cu_stat(0) == 0, 8);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  pthread_t th1; void *ret1 = NULL;\n"
+       "  CHK(pthread_create(&th1, NULL, worker_ctx_fn, NULL) == 0 && pthread_join(th1, &ret1) == 0 && !ret1, 9);\n"
+       "  CHK(fake_cu_stat(0) == 1 && fake_cu_stat(6) == 1 && fake_cu_stat(7) == fake_cu_stat(8) && fake_cu_stat(9) == 0 && fake_cu_stat(10) == 0, 10);\n"
+       "  /* 4. Full 64-bit cuCtxGetId in arch cache (no bit-63 collision: 17 vs 17|(1ULL<<63) -> 2 attr checks, 0 lib reload) */\n"
+       "  fake_cu_reset_stats(); fake_cu_set_ctx(17ULL);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == 0, 11);\n"
+       "  fake_cu_set_ctx(17ULL | (1ULL << 63));\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == 0 && fake_cu_stat(12) == 2 && fake_cu_stat(0) == 0, 12);\n"
+       "  /* 5. Negative guards: null, align, overlap, u64 wraparound, K%128, small ws, bad strides */\n"
+       "  fake_cu_set_ctx(15);\n"
+       "  CHK(alien_h100_rmsnorm_bf16(0,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -1, 13);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10002,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -3, 14);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x80000,(void*)0x10010,8,256,1e-6f,0) == -3, 15);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0xfffffffffffffff0ULL,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0) == -3, 16);\n"
+       "  CHK(alien_h100_moe_gate_dispatch_bf16((void*)0x1000000,4096,8,2,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,(void*)0x8000000,ws-1,0) == -1, 17);\n"
+       "  CHK(alien_h100_moe_gate_dispatch_bf16((void*)0x1000000,4096,8,2,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,(void*)0xfffffffffffffff8ULL,ws,0) == -3, 18);\n"
+       "  CHK(alien_h100_w4a16_gemv_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,1,128,120,0) == -1, 19);\n"
+       "  CHK(alien_h100_embed_varlen_fa_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,(void*)0x500000,4,8,8,64,256,64,10,0,0,0.1f,1,0) == -1, 20);\n"
+       "  CHK(alien_h100_embed_varlen_fa_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,(void*)0x500000,1,1,1,64,256,2147483521,0,0,0,0.1f,1,0) == -1, 2001);\n"
+       "  /* 5b. Exact pthread_cond_wait waiter rendezvous + loader/waiter & default-logging error-path cancel */\n"
+       "  fake_cu_reset_stats(); fake_cu_load_gate(1); fake_cu_reset_drv_waits();\n"
+       "  pthread_t rt0, rt1, rt2; void *rr0 = NULL, *rr1 = NULL, *rr2 = NULL;\n"
+       "  CHK(pthread_create(&rt0, NULL, cold_worker_fn, (void*)0) == 0, 21);\n"
+       "  fake_cu_wait_load_entered();\n"
+       "  CHK(pthread_create(&rt1, NULL, cold_worker_fn, (void*)1) == 0 && pthread_create(&rt2, NULL, cold_worker_fn, (void*)2) == 0, 22);\n"
+       "  while ((fake_cu_drv_wait_mask() & 6u) != 6u) sched_yield();\n"
+       "  CHK(pthread_cancel(rt0) == 0 && pthread_cancel(rt2) == 0, 220);\n"
+       "  fake_cu_load_release();\n"
+       "  CHK(pthread_join(rt0, &rr0) == 0 && pthread_join(rt1, &rr1) == 0 && pthread_join(rt2, &rr2) == 0 && !rr0 && !rr1 && !rr2 && fake_cu_stat(0) == 1 && fake_cu_stat(1) == 0 && fake_cu_stat(2) == 3, 221);\n"
+       "  fake_cu_load_gate(0);\n"
+       "  /* 5c. Pending deferred cancel with default stderr logging (ALIEN_H100_QUIET=0) on all 5 driver wrappers */\n"
+       "  fake_cu_cfg(9, 0, 12080, 1, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(pthread_create(&rt0, NULL, cancel_err_fn, (void*)0) == 0 && pthread_join(rt0, &rr0) == 0 && !rr0, 222);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_kfail(1); fake_cu_reset_stats();\n"
+       "  CHK(pthread_create(&rt1, NULL, cancel_err_fn, (void*)1) == 0 && pthread_join(rt1, &rr1) == 0 && !rr1 && fake_cu_stat(3) == 1 && fake_cu_stat(4) == 1 && fake_cu_stat(9) == 0, 223);\n"
+       "  fake_cu_kfail(0); fake_cu_cfg(9, 0, 12040, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(pthread_create(&rt0, NULL, cancel_err_fn, (void*)2) == 0 && pthread_join(rt0, &rr0) == 0 && !rr0, 224);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(3); fake_cu_reset_stats();\n"
+       "  CHK(pthread_create(&rt1, NULL, cancel_err_fn, (void*)3) == 0 && pthread_join(rt1, &rr1) == 0 && !rr1 && fake_cu_stat(3) == 1 && fake_cu_stat(4) == 1 && fake_cu_stat(9) == 0, 225);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(6); fake_cu_reset_stats();\n"
+       "  CHK(pthread_create(&rt2, NULL, cancel_err_fn, (void*)4) == 0 && pthread_join(rt2, &rr2) == 0 && !rr2 && fake_cu_stat(3) == 1 && fake_cu_stat(4) == 1 && fake_cu_stat(9) == 0, 226);\n"
+       "  fake_cu_pop_fail_at(0); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0);\n"))
+
+;; Returns Part 2 of C11 host ABI test (steps 23..66: exports, fault-injected rollback, ABA, 709, 2048 IDs).
+(def- host-abi-p2-c () -> str
+  (cat "  /* 6. All 13 exports + typed params + >INT32_MAX strides + 2-lvl MoE scan + B>512 prepass */\n"
+       "  fake_cu_set_ctx(15); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_moe_gate_dispatch_bf16((void*)0x1000000,4096,8,2,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,(void*)0x8000000,ws,stA) == 0, 23);\n"
+       "  CHK(fake_cu_stat(2) == 7 && strcmp(fake_cu_last_fn(), \"k_h100_moe_aux_loss_finalize\") == 0 && (int32_t)fake_cu_last_arg(4) == 8, 24);\n"
+       "  size_t ws2 = alien_h100_moe_workspace_bytes(40000, 8, 2); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_moe_gate_dispatch_bf16((void*)0x10000000,40000,8,2,(void*)0x20000000,(void*)0x30000000,(void*)0x40000000,(void*)0x50000000,(void*)0x60000000,0,(void*)0x80000000,ws2,stA) == 0, 25);\n"
+       "  CHK(fake_cu_stat(2) == 7 && strcmp(fake_cu_last_fn(), \"k_h100_moe_scatter_slots\") == 0, 26);\n"
+       "  CHK(alien_h100_moe_permute_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,16,128,2,stA) == 0 && (int32_t)fake_cu_last_arg(6)==128, 27);\n"
+       "  CHK(alien_h100_moe_combine_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,16,128,2,stA) == 0 && (int32_t)fake_cu_last_arg(5)==128, 28);\n"
+       "  int64_t big_st = 3000000000LL; fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_varlen_fa_bf16((void*)0x1000000,(void*)0x400000000ULL,(void*)0x800000000ULL,(void*)0xc00000000ULL,(void*)0xd00000000ULL,600,8,4,128,2,128,big_st,big_st+1024,big_st+2048,0.0883f,1,stA) == 0, 29);\n"
+       "  CHK(fake_cu_stat(2)==2 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && (int64_t)fake_cu_last_arg(11)==big_st && (int64_t)fake_cu_last_arg(12)==big_st+1024 && (int64_t)fake_cu_last_arg(13)==big_st+2048, 30);\n"
+       "  fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,stA) == 0 && fake_cu_stat(2)==2 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_last_arg(2)==fake_cu_last_dptr() && (int32_t)fake_cu_last_arg(5)==128, 31);\n"
+       "  CHK(alien_h100_w4a16_gemv_bf16((void*)0x7f10000000ULL,(void*)0x7f20000000ULL,(void*)0x7f30000000ULL,(void*)0x7f40000000ULL,1,4096,4096,stA)==0 && (int32_t)fake_cu_last_arg(5)==4096 && (int32_t)fake_cu_last_arg(6)==4096, 32);\n"
+       "  CHK(alien_h100_w4a16_dequant_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,64,256,stA)==0 && (int32_t)fake_cu_last_arg(3)==64, 33);\n"
+       "  CHK(alien_h100_w8a16_gemv_bf16((void*)0x7f10000000ULL,(void*)0x7f20000000ULL,(void*)0x7f30000000ULL,(void*)0x7f40000000ULL,16,4096,4096,stA)==0 && (int32_t)fake_cu_last_arg(4)==16, 34);\n"
+       "  CHK(alien_h100_w8a16_dequant_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,64,256,stA)==0 && (int32_t)fake_cu_last_arg(4)==256, 35);\n"
+       "  CHK(alien_h100_qkv_rope_d64_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,(void*)0x4000000,(void*)0x5000000,(void*)0x6000000,(void*)0x7000000,16,8,4,128,stA)==0 && (int32_t)fake_cu_last_arg(10)==128, 36);\n"
+       "  CHK(alien_h100_add_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x10000,4,128,1e-6f,stA)==0 && strcmp(fake_cu_last_fn(),\"k_h100_rmsnorm_bf16_w_add1\")==0, 37);\n"
+       "  CHK(alien_h100_add_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,(void*)0x10000,4,2048,1e-6f,stA)==0 && strcmp(fake_cu_last_fn(),\"k_h100_rmsnorm_bf16_add1\")==0, 371);\n"
+       "  /* 7. Context-independent CUlibrary: 9 live ctxs x 100 calls = 900 calls with 0 reloads + 36 ctxs x 4 mods + ABA cid */\n"
+       "  fake_cu_set_aba(1, 5000ULL); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0, 38);\n"
+       "  fake_cu_set_aba(1, 5001ULL);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0 && fake_cu_stat(12)==2 && fake_cu_stat(0)==0, 39);\n"
+       "  fake_cu_set_aba(0, 0); fake_cu_reset_stats();\n"
+       "  for (int it = 0; it < 100; ++it)\n"
+       "    for (unsigned long long c = 600; c < 609; ++c) {\n"
+       "      fake_cu_set_ctx(c);\n"
+       "      CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0, 40);\n"
+       "    }\n"
+       "  CHK(fake_cu_stat(0) == 0 && fake_cu_stat(1) == 0 && fake_cu_stat(2) == 900 && fake_cu_stat(9) == 0 && fake_cu_stat(10) == 0, 41);\n"
+       "  fake_cu_reset_stats();\n"
+       "  for (unsigned long long c = 200; c < 236; ++c) {\n"
+       "    fake_cu_set_ctx(c);\n"
+       "    CHK(alien_h100_moe_permute_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,(void*)0x400000,0,8,64,2,0)==0, 42);\n"
+       "    CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,4,64,8,1,1e-6f,0)==0, 43);\n"
+       "    CHK(alien_h100_w4a16_dequant_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,16,128,0)==0, 44);\n"
+       "    CHK(alien_h100_w8a16_dequant_bf16((void*)0x100000,(void*)0x200000,(void*)0x300000,16,128,0)==0, 45);\n"
+       "  }\n"
+       "  CHK(fake_cu_stat(0) == 0 && fake_cu_stat(1) == 0 && fake_cu_stat(9) == 0 && fake_cu_stat(10) == 0, 46);\n"
+       "  /* 8. Prepass d_bad cleanup + exact (dptr,ctx,stream) + caller ctx/push-pop restore + 400 vs 709 + cur-ctx 201 vs 3 */\n"
+       "  fake_cu_set_ctx(300); uintptr_t ctx300 = fake_cu_cur_ctx_addr(); fake_cu_cfg(9, 0, 12080, 0, 1, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,0)==-10 && fake_cu_stat(3)==0 && fake_cu_stat(4)==0 && fake_cu_cur_ctx_addr()==ctx300 && fake_cu_cur_depth()==1 && fake_cu_stat(7)==fake_cu_stat(8), 47);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 1); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,0)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0 && fake_cu_cur_ctx_addr()==ctx300 && fake_cu_cur_depth()==1 && fake_cu_stat(7)==fake_cu_stat(8), 48);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 2); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,0)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0 && fake_cu_cur_ctx_addr()==ctx300 && fake_cu_cur_depth()==1 && fake_cu_stat(7)==fake_cu_stat(8), 49);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_faults(0, 0, 4); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,0)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(2)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0 && fake_cu_cur_ctx_addr()==ctx300 && fake_cu_cur_depth()==1 && fake_cu_stat(7)==fake_cu_stat(8), 50);\n"
+       "  fake_cu_set_ctx(302); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0 && fake_cu_stat(12)==1, 51);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 400, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==-10, 52);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0 && fake_cu_stat(12)==0 && fake_cu_stat(0)==0, 53);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 709, 0);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==-10, 54);\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0 && fake_cu_stat(12)==1 && fake_cu_stat(0)==0, 55);\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,(void*)1)==0 && alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,(void*)2)==0, 56);\n"
+       "  fake_cu_set_ctx(303); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==-2 && fake_cu_stat(2)==0 && fake_cu_stat(6)==0 && fake_cu_stat(11)==0 && fake_cu_cur_depth()==1, 57);\n"
+       "  fake_cu_set_ctx(304); fake_cu_arm_notinit(); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0 && fake_cu_stat(11)==1 && fake_cu_stat(2)==1, 58);\n"
+       "  /* 9. Direct multi-mutation proof: free_async uses t_alloc_ctx (no cuStreamGetCtx#6, no cuCtxGetId#5), exact (dptr,ctx,st), & restores caller ctx */\n"
+       "  fake_cu_set_ctx(305); uintptr_t ctx305 = fake_cu_cur_ctx_addr(); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_faults(0, 0, 5); fake_cu_sctx_fail_at(6); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==0 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0 && fake_cu_cur_depth()==1 && fake_cu_cur_ctx_addr()==ctx305 && fake_cu_stat(7)==fake_cu_stat(8), 59);\n"
+       "  /* 9b. cuCtxPopCurrent failure must propagate on ALL 5 ctx_leave callers (check/pin/alloc-rollback/launch/free) */\n"
+       "  fake_cu_set_ctx(306); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(1); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==-2 && fake_cu_stat(2)==0, 60);\n"
+       "  fake_cu_set_ctx(306); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(2); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==-10 && fake_cu_stat(3)==0, 61);\n"
+       "  fake_cu_set_ctx(306); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(3); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0 && fake_cu_cur_depth()==1 && fake_cu_cur_ctx_addr()==(uintptr_t)(0x10000ULL+306ULL*16ULL), 62);\n"
+       "  fake_cu_set_ctx(306); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(4); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0, 63);\n"
+       "  fake_cu_set_ctx(306); fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_pop_fail_at(6); fake_cu_reset_stats();\n"
+       "  CHK(alien_h100_embed_pool_l2norm_bf16((void*)0x1000000,(void*)0x2000000,(void*)0x3000000,600,128,1200,1,1e-6f,(void*)0x5555)==-10 && fake_cu_stat(3)==1 && fake_cu_stat(4)==1 && fake_cu_stat(9)==0, 64);\n"
+       "  fake_cu_pop_fail_at(0); fake_cu_set_ctx(306);\n"
+       "  /* 10. 2048 distinct context IDs: 0 reloads, 0 unloads, fixed 8-slot static table -> 0 dynamic host allocation */\n"
+       "  fake_cu_cfg(9, 0, 12080, 0, 0, 0, 0); fake_cu_reset_stats();\n"
+       "  for (unsigned long long c = 1000; c < 3048; ++c) {\n"
+       "    fake_cu_set_ctx(c);\n"
+       "    CHK(alien_h100_rmsnorm_bf16((void*)0x10000,(void*)0x20000,(void*)0x30000,8,256,1e-6f,0)==0, 65);\n"
+       "  }\n"
+       "  CHK(fake_cu_stat(0) == 0 && fake_cu_stat(1) == 0 && fake_cu_stat(2) == 2048 && fake_cu_stat(9) == 0 && fake_cu_stat(10) == 0, 66);\n"
+       "  return 0;\n}\n"))
+
+;; Returns C11 host ABI test exercising all 13 exports, pthreads, fault-injected ctx rollback, ABA & 400/709.
+(def- host-abi-test-c () -> str
+  (cat (host-abi-p1-c) (host-abi-p2-c)))
+
+;; Counts non-empty lines in xs.
+(def- count-nonempty ((xs (list str)) (acc i64)) -> i64
+  (if (null xs) acc (count-nonempty (cdr xs) (if (fx> (len (car xs)) 0) (fx+ acc 1) acc))))
+
+;; Builds production libalien_h100_batch2.so via real Makefile, audits exports + NODELETE, runs ABI & unlinked dlclose tests.
+(def- maybe-check-host-abi ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((alien-bin (resolve-bin "ALIEN" "build/alien" "alien"))
+        (cc (sh/which "cc"))
+        (make-bin (sh/which "make"))
+        (nm (sh/which "nm"))
+        (readelf (sh/which "readelf")))
+    (if (not (and (sh/file-p alien-bin) (stringp cc) (stringp make-bin)))
+      (progn (print "[SKIP] m31 alien, cc, or make not found") t)
+      (let* ((obj-dir (sh/path-join tmp "obj"))
+             (so-path (sh/path-join tmp "libalien_h100_batch2.so"))
+             (san-obj (sh/path-join tmp "h100_b2_sanity.o"))
+             (fake-c (sh/path-join tmp "fake_libcuda.c"))
+             (fake-so (sh/path-join tmp "libcuda.so.1"))
+             (c-src (sh/path-join tmp "host_abi_test.c"))
+             (bin-path (sh/path-join tmp "host_abi_test"))
+             (dl-src (sh/path-join tmp "dlclose_test.c"))
+             (dl-bin (sh/path-join tmp "dlclose_test"))
+             (rm (sh/exec-cmd (list make-bin "-C" "ext/ml/hopper" so-path
+                                    (cat "B2_SO=" so-path) (cat "HOST_BUILD_DIR=" obj-dir)
+                                    (cat "ALIEN=" alien-bin) (cat "CC=" cc)) nil))
+             (rs (sh/exec-cmd (list alien-bin "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "h100b2san_"
+                                    "--lib-dir" "lib" "--out-obj" san-obj
+                                    "--file" "ext/ml/hopper/h100_b2_sanity.aln") nil)))
+        (check! (cat "Makefile production libalien_h100_batch2.so: " (at rm 2)) (fx= (at rm 0) 0))
+        (check! (cat "compile Pure-Alien h100_b2_sanity.aln: " (at rs 2)) (fx= (at rs 0) 0))
+        (let ((nm-ran (if (stringp nm)
+                        (let* ((rn (sh/exec-cmd (list nm "-D" "--defined-only" so-path) nil))
+                               (tot-syms (count-nonempty (split-lines (at rn 1)) 0))
+                               (a-syms (count-occ (at rn 1) " T alien_h100_" 0 0)))
+                          (check! "nm -D exit 0" (fx= (at rn 0) 0))
+                          (check! "production .so defines strictly 13 dynamic symbols" (fx= tot-syms 13))
+                          (check! "all 13 defined dynamic symbols are T alien_h100_*" (fx= a-syms 13))
+                          t)
+                        (progn (print "[SKIP] m31 nm not found; skipping dynamic symbol table audit") nil)))
+              (re-ran (if (stringp readelf)
+                        (let ((re (sh/exec-cmd (list readelf "-d" so-path) nil)))
+                          (check! "readelf -d shows DF_1_NODELETE" (and (fx= (at re 0) 0) (has? (at re 1) "NODELETE")))
+                          t)
+                        (progn (print "[SKIP] m31 readelf not found; skipping DF_1_NODELETE check") nil))))
+          (sh/write-atomic fake-c (fake-libcuda-c) 420)
+          (sh/write-atomic c-src (host-abi-test-c) 420)
+          (sh/write-atomic dl-src (dlclose-test-c) 420)
+          (let* ((rf (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-pthread" fake-c "-ldl" "-o" fake-so) nil))
+                 (r4 (sh/exec-cmd (list cc "-std=c11" "-O2" "-pthread" "-I" "ext/ml/hopper" c-src fake-so so-path
+                                        (cat "-Wl,-rpath," tmp) "-o" bin-path) nil))
+                 (r5 (sh/exec-cmd (list "timeout" "30" "env" "ALIEN_H100_QUIET=0" (cat "LD_LIBRARY_PATH=" tmp) bin-path) nil))
+                 (r6 (sh/exec-cmd (list cc "-std=c11" "-O2" "-pthread" dl-src "-ldl" "-o" dl-bin) nil))
+                 (r7 (sh/exec-cmd (list "timeout" "30" dl-bin so-path) nil)))
+            (check! "compile fake libcuda.so.1" (fx= (at rf 0) 0))
+            (check! "compile C host ABI harness" (fx= (at r4 0) 0))
+            (check! (cat "run C host ABI harness: " (at r5 2)) (fx= (at r5 0) 0))
+            (check! "compile unlinked dlopen-only dlclose test" (fx= (at r6 0) 0))
+            (check! (cat "run unlinked worker-pthread dlclose test (proves DF_1_NODELETE): " (at r7 2)) (fx= (at r7 0) 0))
+            (print (cat "[PASS] m31 Makefile libalien_h100_batch2.so + h100_b2_sanity.aln + 73 ABI checks + unlinked dlclose"
+                        (if nm-ran " + nm(13)" " (nm skipped)")
+                        (if re-ran " + readelf(NODELETE)" " (readelf skipped)")))
+            t))))))
+
+;; Verifies embed-sw128-verify-layout positive (D=64 & D=128 K-major/MN-major) and negative cases.
+(def- verify-sw128-layouts ((alien-bin str)) -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((run-one
+          (lambda ((label str) (args-s str) (want str))
+            (let ((r (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--jit-aln"
+                                        "ext/ml/hopper/h100_b2_embed_fa.aln"
+                                        "--call" "h100_b2_embed_fa/embed-sw128-verify-layout"
+                                        "--args" args-s) nil)))
+              (check! (cat "sw128 layout " label ": " (at r 1) (at r 2))
+                      (and (fx= (at r 0) 0) (has? (at r 1) want)))))))
+    (run-one "d64 k_major ok" "(128 64 2 16384 5 k_major 2 512 82944)" "t")
+    (run-one "d64 mn_major ok" "(128 64 2 16384 5 mn_major 128 512 82944)" "t")
+    (run-one "d128 k_major ok" "(64 128 2 16384 5 k_major 2 512 82944)" "t")
+    (run-one "d128 mn_major ok" "(64 128 2 16384 5 mn_major 128 512 82944)" "t")
+    (run-one "bad k16_step rej" "(128 64 2 16384 5 mn_major 2 512 82944)" "nil")
+    (run-one "bad panel_step rej" "(64 128 2 16384 5 k_major 2 256 82944)" "nil")
+    (run-one "bad stage_bytes rej" "(64 128 2 8192 5 k_major 2 512 82944)" "nil")
+    (run-one "bad dyn_smem rej" "(64 128 2 16384 5 k_major 2 512 81920)" "nil")
+    (run-one "panel 32 rej" "(64 2048 32 262144 1 k_major 2 512 262144)" "nil")
+    (run-one "bogus layout -1 rej" "(128 64 2 16384 5 bogus -1 512 82944)" "nil")
+    (run-one "n_stages wrap rej" "(128 64 2 16384 140737488355333 k_major 2 512 82944)" "nil")
+    (print "[PASS] m31 embed-sw128-verify-layout (4 positive + 7 negative geometry/step/overflow checks)"))
+  0)
+
+;; Main entrypoint.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((alien-run (resolve-bin "ALIEN_RUN" "build/alien-run" "alien-run"))
+        (alien-bin (resolve-bin "ALIEN" "build/alien" "alien")))
+    (if (sh/file-p alien-bin)
+      (progn
+        (check-caps-none alien-bin
+          (list "ext/ml/hopper/h100_b2_common.aln" "ext/ml/hopper/h100_b2_moe.aln"
+                "ext/ml/hopper/h100_b2_moe_perm.aln" "ext/ml/hopper/h100_b2_embed.aln"
+                "ext/ml/hopper/h100_b2_embed_fa.aln" "ext/ml/hopper/h100_b2_embed_fa_f64.aln"
+                "ext/ml/hopper/h100_b2_embed_fa_ops.aln" "ext/ml/hopper/h100_b2_embed_rope.aln"
+                "ext/ml/hopper/h100_b2_w4a16.aln" "ext/ml/hopper/h100_b2_w8a16_rms.aln"
+                "ext/ml/hopper/h100_b2_host_util.aln"))
+        (print "[PASS] m31 --caps none verified on all 11 pure Batch 2 modules")
+        (verify-sw128-layouts alien-bin))
+      (print "[SKIP] m31 alien binary not found; skipping --caps none check"))
+    (sh/with-temp-dir "m31_hb2_"
+      (lambda ((tmp str))
+        (let* ((d1 (sh/path-join tmp "p1"))
+               (d2 (sh/path-join tmp "p2"))
+               (r1 (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+                                      "ext/ml/hopper/emit_h100_b2_ptx.aln" "--emit-ptx" d1) nil))
+               (r2 (sh/exec-cmd (list alien-run "--lib-dir" "lib"
+                                      "ext/ml/hopper/emit_h100_b2_ptx.aln" "--emit-ptx" d2) nil)))
+          (check! "emit-ptx run 1 exit 0" (fx= (at r1 0) 0))
+          (check! "emit-ptx run 2 exit 0" (fx= (at r2 0) 0))
+          (let ((m1 (sh/read-file-or (sh/path-join d1 "h100_b2_moe.ptx") ""))
+                (m2 (sh/read-file-or (sh/path-join d2 "h100_b2_moe.ptx") ""))
+                (e1 (sh/read-file-or (sh/path-join d1 "h100_b2_embed.ptx") ""))
+                (e2 (sh/read-file-or (sh/path-join d2 "h100_b2_embed.ptx") ""))
+                (w41 (sh/read-file-or (sh/path-join d1 "h100_b2_w4a16.ptx") ""))
+                (w42 (sh/read-file-or (sh/path-join d2 "h100_b2_w4a16.ptx") ""))
+                (w81 (sh/read-file-or (sh/path-join d1 "h100_b2_w8a16_rms.ptx") ""))
+                (w82 (sh/read-file-or (sh/path-join d2 "h100_b2_w8a16_rms.ptx") "")))
+            (check! "moe deterministic" (equal m1 m2))
+            (check! "embed deterministic" (equal e1 e2))
+            (check! "w4a16 deterministic" (equal w41 w42))
+            (check! "w8a16_rms deterministic" (equal w81 w82))
+            (check-emitted-b2 m1 e1 w41 w81)
+            (print "[PASS] m31 32/32 Batch 2 Pure-Alien sm_90a PTX structural invariants")
+            (maybe-check-ptxas d1)
+            (maybe-check-host-abi tmp)
+            (print "M31_HOPPER_BATCH2_PURE_ALN_OK")
+            0))))))

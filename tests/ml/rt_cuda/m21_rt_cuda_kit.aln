@@ -1,0 +1,619 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_kit.aln
+;;; Shared Pure-Alien helper kit for the Wave C6B mock-CUDA rt_lib C-ABI suites (tests/ml/m21_rt_cuda_*_cabi_test.aln).
+;;; It wraps libc, the public libalien_ml_rt C ABI and the m21 whitebox shim (bridge table lookups, thin forwarders over
+;;; static ext/ml internals, driver-hook globals) so every suite part module shares one fail-closed assertion helper, one
+;;; field accessor set and one family of exact per-verb V1 reply parsers. No oracle or verdict lives in the C shim.
+
+(module m21_rt_cuda_kit
+  (import str :as s)
+  (export check! k szof gaddr hk cfn kc fget fgets fgeti fset! faddr fptr fptr! elem gi gi! gu64 gu64! gptr gptr!
+          sth stf stf! stb rd wr! alloc! free! zero! copy! cmp-bytes cs cstr-new! write-cstr! toks-new
+          mutex-lock! mutex-unlock! anon-map anon-unmap enter-fix-dir!
+          getenv-str setenv! unsetenv! drv-open drv-load drv-self drv-sym drv-close exec-true! c-alarm shared-new shared-free fork!
+          wait-child ffi-session-id
+          op!
+          call0-i64 call1-i32 call1-void call2-i32 call-deleter call-ctx-set call-ctx-get
+          last-err clear-last-err! ffi-create ffi-gpu-create ffi-destroy ffi-upload ffi-upload-f32 ffi-download
+          ffi-download-f32 ffi-free ffi-stats ffi-tensor-view ffi-dlpack-export ffi-pinned-alloc
+          ffi-pinned-free ffi-cgraph-begin ffi-cgraph-end ffi-cgraph-free ffi-plan-run-handles ffi-plan-sync-io
+          dlp-plan-run-ptrs dlp-load-ptx dlp-set-stream
+          wb-lock wb-unlock wb-find-rt wb-raw-rt wb-bind wb-unbind ffi-slot0-rt owner-get owner-set!
+          plan-lookup lookup-handle slot-dev-ptr plan-mark-dirty! plan-dirty-zo? lt-graphs-live?
+          rb-new scratch! release-scratch! rpc! rpc-ok? rpc-err? rpc-err-msg? rpc-ok-int rpc-ok-n rpc-ok-pos rpc-ok-toks reply-toks
+          ok-reply-int err-reply-code reply-ok? test-reply-parsers!
+          f32-buf-new! f32-buf-fill! f32-at f32-set! i32-buf-new! cell-new! ptr-arg! i64-arr-new!
+          dl-stats dl-live dl-detached)
+
+  ;; libc heap / string / process helpers.
+  (extern-c x-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+  (extern-c x-free "free" ((p c-ptr)) -> void)
+  (extern-c x-memset "memset" ((d c-ptr) (v i32) (n u64)) -> c-ptr)
+  (extern-c x-memcpy "memcpy" ((d c-ptr) (src c-ptr) (n u64)) -> c-ptr)
+  (extern-c x-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+  (extern-c x-getenv "getenv" ((nm c-str)) -> c-ptr)
+  (extern-c x-setenv "setenv" ((nm c-str) (v c-str) (ow i32)) -> i32)
+  (extern-c x-unsetenv "unsetenv" ((nm c-str)) -> i32)
+  (extern-c x-dlsym "dlsym" ((h c-ptr) (nm c-str)) -> c-ptr)
+  (extern-c x-dlopen "dlopen" ((p c-ptr) (fl i32)) -> c-ptr)
+  (extern-c x-dlclose "dlclose" ((h c-ptr)) -> i32)
+  (extern-c x-exit "_exit" ((code i32)) -> void)
+  (extern-c x-execv "execv" ((p c-str) (argv c-ptr)) -> i32)
+  (extern-c x-alarm "alarm" ((secs u32)) -> u32)
+  (extern-c x-fork "fork" () -> i32)
+  (extern-c x-fflush "fflush" ((f c-ptr)) -> i32)
+  (extern-c x-mmap "mmap" ((a c-ptr) (n u64) (prot i32) (fl i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c x-munmap "munmap" ((a c-ptr) (n u64)) -> i32)
+  (extern-c x-mutex-lock "pthread_mutex_lock" ((m c-ptr)) -> i32)
+  (extern-c x-mutex-unlock "pthread_mutex_unlock" ((m c-ptr)) -> i32)
+  (extern-c x-chdir "chdir" ((p c-str)) -> i32)
+
+  ;; Public libalien_ml_rt C-ABI entrypoints (ext/ml/rt_ffi_api.h, ext/ml/rt_dlpack.h).
+  (extern-c x-last-err "alien_ml_ffi_last_error" () -> c-ptr)
+  (extern-c x-create "alien_ml_ffi_create" ((be c-str) (thr i32)) -> c-ptr)
+  (extern-c x-session-id "alien_ml_ffi_session_id" ((st c-ptr)) -> u64)
+  (extern-c x-gpu-create "alien_ml_ffi_gpu_create" ((be c-str) (dev i32) (thr i32)) -> c-ptr)
+  (extern-c x-destroy "alien_ml_ffi_destroy" ((st c-ptr)) -> i32)
+  (extern-c x-rpc "alien_ml_ffi_rpc" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)
+  (extern-c x-upload "alien_ml_ffi_upload" ((st c-ptr) (dt i32) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+  (extern-c x-upload-f32 "alien_ml_ffi_upload_f32" ((st c-ptr) (src c-ptr) (n i64) (oh c-ptr)) -> i32)
+  (extern-c x-download "alien_ml_ffi_download" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)
+  (extern-c x-download-f32 "alien_ml_ffi_download_f32" ((st c-ptr) (h u64) (dst c-ptr) (n i64) (on c-ptr)) -> i32)
+  (extern-c x-free-h "alien_ml_ffi_free" ((st c-ptr) (h u64)) -> i32)
+  (extern-c x-stats "alien_ml_ffi_stats" ((st c-ptr) (ah c-ptr) (ab c-ptr) (abl c-ptr)) -> i32)
+  (extern-c x-tensor-view "alien_ml_ffi_tensor_view" ((st c-ptr) (h u64) (out c-ptr)) -> i32)
+  (extern-c x-dl-export "alien_ml_ffi_dlpack_export" ((st c-ptr) (h u64) (nd i32) (shape c-ptr) (out c-ptr)) -> i32)
+  (extern-c x-dl-stats "alien_ml_ffi_dlpack_stats" ((live c-ptr) (det c-ptr) (detb c-ptr)) -> i32)
+  (extern-c x-pinned-alloc "alien_ml_ffi_pinned_alloc" ((st c-ptr) (n u64) (out c-ptr)) -> i32)
+  (extern-c x-pinned-free "alien_ml_ffi_pinned_free" ((st c-ptr) (p c-ptr)) -> i32)
+  (extern-c x-cg-begin "alien_ml_ffi_cgraph_begin" ((st c-ptr)) -> i32)
+  (extern-c x-cg-end "alien_ml_ffi_cgraph_end" ((st c-ptr) (og c-ptr)) -> i32)
+  (extern-c x-cg-free "alien_ml_ffi_cgraph_free" ((st c-ptr) (gid i32)) -> i32)
+  (extern-c x-plan-run-handles "alien_ml_ffi_plan_run_handles"
+            ((st c-ptr) (pid i32) (in-h c-ptr) (nin i32) (out-h c-ptr) (maxo i32) (on c-ptr) (fl u32)) -> i32)
+  (extern-c x-plan-sync-io "alien_ml_ffi_plan_sync_io"
+            ((st c-ptr) (pid i32) (in-h c-ptr) (in-p c-ptr) (in-nb c-ptr) (nin i32) (out-h c-ptr) (out-p c-ptr) (out-cap c-ptr)
+             (out-nb c-ptr) (maxo i32) (on c-ptr) (fl u32)) -> i32)
+  (extern-c x-dlp-run-ptrs "alien_ml_dlpack_plan_run_ptrs"
+            ((st c-ptr) (pid i64) (cs u64) (nin i32) (in-p c-ptr) (nout i32) (out-p c-ptr) (fl u32)) -> i32)
+  (extern-c x-dlp-load-ptx "alien_ml_dlpack_load_ptx"
+            ((st c-ptr) (nm c-str) (bx u32) (by u32) (bz u32) (smem u32) (ptx c-ptr) (n u64) (okid c-ptr)) -> i32)
+  (extern-c x-dlp-set-stream "alien_ml_dlpack_set_stream" ((st c-ptr) (s u64)) -> i32)
+
+  ;; Whitebox bridge table and the locking / binding forwarders of the m21 shim.
+  (extern-c x-wb-k "c6b_k" ((nm c-str)) -> u64)
+  (extern-c x-wb-lock "c6b_ffi_lock" () -> void)
+  (extern-c x-wb-unlock "c6b_ffi_unlock" () -> void)
+  (extern-c x-wb-find-rt "c6b_find_rt" ((h c-ptr)) -> c-ptr)
+  (extern-c x-wb-bind "c6b_bind_cuda" ((st c-ptr)) -> i32)
+  (extern-c x-wb-unbind "c6b_unbind_cuda" ((st c-ptr)) -> void)
+  (extern-c x-owner-get "c6b_owner_get" () -> c-ptr)
+  (extern-c x-owner-set "c6b_owner_set" ((p c-ptr)) -> void)
+
+  ;; Fail-closed assertion: prints the C selftest's "[FAIL] <what> (last_error=...)" line and aborts the suite at the first
+  ;; failure (later checks often dereference handles or driver state the failed one guarded, and M5 checks run on actors).
+  (def check! ((ok bool) (msg str)) -> bool (!io !ffi)
+    (if ok t (progn (print-err (cat "[FAIL] " msg " (last_error=" (last-err) ")")) (error msg))))
+
+  ;; Returns UINT64_MAX (2^64 - 1), the bridge table's "not registered" value.
+  (def- umax () -> int (u64- 0 1))
+
+  ;; Looks up one bridge table entry, failing closed when the name is unregistered or does not fit a fixnum.
+  (def k ((nm str)) -> i64 (!io !ffi)
+    (let ((v (x-wb-k nm)))
+      (if (and (not (u64= v (umax))) (fixnump v)) v (progn (check! nil (cat "bridge table entry missing: " nm)) 0))))
+
+  ;; Returns sizeof(ty) for a registered C type or expression.
+  (def szof ((ty str)) -> i64 (!io !ffi) (k (cat "sizeof(" ty ")")))
+
+  ;; Returns the address of a registered C global.
+  (def gaddr ((nm str)) -> i64 (!io !ffi) (k (cat "&" nm)))
+
+  ;; Returns the address of a registered C function (a static ext/ml internal or a shim hook).
+  (def cfn ((nm str)) -> i64 (!io !ffi) (k (cat "fn:" nm)))
+
+  ;; Returns the address of a registered shim hook function c6b_<nm>.
+  (def hk ((nm str)) -> i64 (!io !ffi) (cfn (cat "c6b_" nm)))
+
+  ;; Returns a registered integer constant.
+  (def kc ((nm str)) -> i64 (!io !ffi) (k nm))
+
+  ;; Reads a w-byte unsigned integer at p + off.
+  (def rd ((p int) (off i64) (w i64)) -> int !ffi
+    (cond ((= w 1) (ffi-read-u8 p off)) ((= w 2) (ffi-read-u16 p off)) ((= w 4) (ffi-read-u32 p off)) (t (ffi-read-u64 p off))))
+
+  ;; Writes a w-byte integer at p + off; negative values wrap two's complement.
+  (def wr! ((p int) (off i64) (w i64) (v int)) -> any !ffi
+    (cond ((= w 1) (ffi-write-u8 p off (if (< v 0) (+ v 256) v)))
+          ((= w 2) (ffi-write-u16 p off (if (< v 0) (+ v 65536) v)))
+          ((= w 4) (let ((u (if (< v 0) (+ v 4294967296) v))) (ffi-write-i32 p off (if (>= u 2147483648) (- u 4294967296) u))))
+          (t (ffi-write-u64 p off (if (< v 0) (+ v 18446744073709551616) v)))))
+
+  ;; Reads one scalar C field (offset and width from the bridge table) as an unsigned integer.
+  (def fget ((p int) (fld str)) -> int (!io !ffi) (rd p (k fld) (k (cat fld "#"))))
+
+  ;; Reads one signed scalar C field.
+  (def fgets ((p int) (fld str)) -> int (!io !ffi)
+    (let* ((w (k (cat fld "#"))) (v (fget p fld)) (bits (* 8 w)))
+      (if (>= v (u64-shl 1 (- bits 1))) (- v (u64-shl 1 bits)) v)))
+
+  ;; Reads a signed scalar C field known to fit a fixnum (counters, flags, enums, small handles).
+  (def fgeti ((p int) (fld str)) -> i64 (!io !ffi)
+    (let ((v (fgets p fld))) (if (fixnump v) v (progn (check! nil (cat "value exceeds fixnum range: " fld)) 0))))
+
+  ;; Writes one scalar C field.
+  (def fset! ((p int) (fld str) (v int)) -> any (!io !ffi) (wr! p (k fld) (k (cat fld "#")) v))
+
+  ;; Returns the address of field fld inside the object at p.
+  (def faddr ((p int) (fld str)) -> int (!io !ffi) (+ p (k fld)))
+
+  ;; Reads a pointer-sized field (raw u64).
+  (def fptr ((p int) (fld str)) -> int (!io !ffi) (ffi-read-u64 p (k fld)))
+
+  ;; Writes a pointer-sized field.
+  (def fptr! ((p int) (fld str) (v int)) -> any (!io !ffi) (ffi-write-u64 p (k fld) v))
+
+  ;; Returns the address of element i of the inline array field arr (element type ty) inside the object at p.
+  (def elem ((p int) (arr str) (ty str) (i i64)) -> int (!io !ffi) (+ (+ p (k arr)) (* i (szof ty))))
+
+  ;; Reads a signed C int / bool global of the registered width.
+  (def gi ((nm str)) -> i64 (!io !ffi)
+    (let* ((w (k (cat "sizeof(" nm ")"))) (v (rd (gaddr nm) 0 w)) (bits (* 8 w))
+           (sv (if (>= v (u64-shl 1 (- bits 1))) (- v (u64-shl 1 bits)) v)))
+      (if (fixnump sv) sv (progn (check! nil (cat "global exceeds fixnum range: " nm)) 0))))
+
+  ;; Writes a C int (or bool) global of the registered width.
+  (def gi! ((nm str) (v int)) -> any (!io !ffi) (wr! (gaddr nm) 0 (k (cat "sizeof(" nm ")")) v))
+
+  ;; Reads / writes a 64-bit C global.
+  (def gu64 ((nm str)) -> int (!io !ffi) (ffi-read-u64 (gaddr nm) 0))
+  ;; Writes a 64-bit C global.
+  (def gu64! ((nm str) (v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr nm) 0 v))
+
+  ;; Reads a pointer global.
+  (def gptr ((nm str)) -> int (!io !ffi) (ffi-read-u64 (gaddr nm) 0))
+  ;; Writes a pointer global.
+  (def gptr! ((nm str) (v int)) -> any (!io !ffi) (ffi-write-u64 (gaddr nm) 0 v))
+
+  ;; Reads RtState field fld as a signed fixnum.
+  (def stf ((rt int) (fld str)) -> i64 (!io !ffi) (fgeti rt (cat "RtState." fld)))
+
+  ;; Writes RtState field fld.
+  (def stf! ((rt int) (fld str) (v int)) -> any (!io !ffi) (fset! rt (cat "RtState." fld) v))
+
+  ;; Reads RtState field fld as a bool.
+  (def stb ((rt int) (fld str)) -> bool (!io !ffi) (not (= (fget rt (cat "RtState." fld)) 0)))
+
+  ;; Reads RtState pointer / handle field fld (raw u64).
+  (def sth ((rt int) (fld str)) -> int (!io !ffi) (fptr rt (cat "RtState." fld)))
+
+  ;; Checked calloc wrapper failing closed on OOM.
+  (def alloc! ((n i64) (sz i64) (what str)) -> int (!io !ffi)
+    (let ((p (x-calloc n sz))) (check! (not (= p 0)) (cat "calloc " what)) p))
+
+  ;; Frees a C heap block.
+  (def free! ((p int)) -> any !ffi (x-free p))
+
+  ;; Zero-fills n bytes at p.
+  (def zero! ((p int) (n i64)) -> any !ffi (x-memset p 0 n))
+
+  ;; Copies n bytes from src to dst.
+  (def copy! ((dst int) (src int) (n i64)) -> any !ffi (x-memcpy dst src n))
+
+  ;; Returns memcmp(a, b, n).
+  (def cmp-bytes ((a int) (b int) (n i64)) -> i64 !ffi (x-memcmp a b n))
+
+  ;; Reads a NUL-terminated C string of at most cap bytes (empty when NULL).
+  (def cs ((p int) (cap i64)) -> str !ffi (if (= p 0) "" (or (ffi-read-cstr p cap) "")))
+
+  ;; Writes a NUL-terminated ASCII string into a C buffer.
+  (def write-cstr! ((dst int) (sv str)) -> any !ffi
+    (let ((n (len sv))) (if (fx> n 0) (ffi-write-bytes dst n sv) nil) (ffi-write-u8 dst n 0)))
+
+  ;; Allocates a NUL-terminated copy of sv (free with free!).
+  (def cstr-new! ((sv str)) -> int (!io !ffi)
+    (let ((p (alloc! 1 (fx+ (len sv) 1) "c string"))) (write-cstr! p sv) p))
+
+  ;; Byte size of a token list when packed as NUL-terminated strings.
+  (def- toks-bytes ((ts (list str)) (acc i64)) -> i64
+    (if (null ts) acc (toks-bytes (cdr ts) (fx+ acc (fx+ (len (car ts)) 1)))))
+
+  ;; Fills the char*[] header and packed string area for toks-new.
+  (def- toks-fill! ((arr int) (sp int) (i i64) (ts (list str))) -> any !ffi
+    (if (null ts)
+      nil
+      (let ((sv (car ts)))
+        (ffi-write-u64 arr (fx* i 8) sp)
+        (write-cstr! sp sv)
+        (toks-fill! arr (+ sp (len sv) 1) (fx+ i 1) (cdr ts)))))
+
+  ;; Builds a mutable char*[] token array in one allocation (header followed by packed strings); free with free!.
+  (def toks-new ((ts (list str))) -> int (!io !ffi)
+    (let* ((hdr (fx* 8 (length ts))) (arr (alloc! 1 (fx+ (fx+ hdr (toks-bytes ts 0)) 1) "token array")))
+      (toks-fill! arr (+ arr hdr) 0 ts)
+      arr))
+
+  ;; Returns getenv(nm) as a string, or nil when unset.
+  (def getenv-str ((nm str)) -> (? str) !ffi (let ((p (x-getenv nm))) (if (= p 0) nil (cs p 4096))))
+
+  ;; setenv(nm, v, 1).
+  (def setenv! ((nm str) (v str)) -> any !ffi (x-setenv nm v 1))
+
+  ;; unsetenv(nm).
+  (def unsetenv! ((nm str)) -> any !ffi (x-unsetenv nm))
+
+  ;; dlopen(path, RTLD_NOW | RTLD_NOLOAD) of the already loaded mock driver library (0 when not loaded).
+  (def drv-open ((path str)) -> int (!io !ffi) (dlopen-str path (+ (kc "RTLD_NOW") (kc "RTLD_NOLOAD"))))
+
+  ;; dlopen(path, flags) with a heap copy of path.
+  (def- dlopen-str ((path str) (fl i64)) -> int (!io !ffi)
+    (let* ((p (cstr-new! path)) (h (x-dlopen p fl))) (free! p) h))
+
+  ;; dlopen(path, RTLD_NOW): loads (or references) the mock driver library before the first session exists.
+  (def drv-load ((path str)) -> int (!io !ffi) (dlopen-str path (kc "RTLD_NOW")))
+
+  ;; dlopen(NULL, RTLD_LAZY): a handle on the main program (0 on failure).
+  (def drv-self () -> int (!io !ffi) (x-dlopen 0 (kc "RTLD_LAZY")))
+
+  ;; dlsym(h, nm) (0 when absent).
+  (def drv-sym ((h int) (nm str)) -> int !ffi (if (= h 0) 0 (x-dlsym h nm)))
+
+  ;; dlclose(h) when h is non-NULL.
+  (def drv-close ((h int)) -> any !ffi (if (= h 0) nil (x-dlclose h)))
+
+  ;; Replaces a fork() child with true(1) after it reported through shared memory, so no child-side atexit handler,
+  ;; LeakSanitizer or Valgrind leak check ever runs on the child's intentionally abandoned mock driver state. Tries
+  ;; /bin/true (Linux) then /usr/bin/true (macOS); _exit(127) only when neither can be exec'd.
+  (def exec-true! () -> any (!io !ffi)
+    (let ((argv (alloc! 2 8 "execv argv")) (p (cstr-new! "true")))
+      (ffi-write-u64 argv 0 p)
+      (x-execv "/bin/true" argv)
+      (x-execv "/usr/bin/true" argv)
+      (x-exit 127)))
+
+  ;; alarm(secs): bounds a fork() child's runtime.
+  (def c-alarm ((secs i64)) -> any !ffi (x-alarm secs))
+
+  ;; Maps a zeroed MAP_SHARED | MAP_ANONYMOUS block visible to fork() children (0 on failure).
+  (def shared-new ((bytes i64)) -> int (!io !ffi)
+    (let ((p (x-mmap 0 bytes (+ (kc "PROT_READ") (kc "PROT_WRITE")) (+ (kc "MAP_SHARED") (kc "MAP_ANONYMOUS")) -1 0)))
+      (if (u64= p (umax)) 0 p)))
+
+  ;; Maps a zeroed private anonymous block (MAP_PRIVATE | MAP_ANONYMOUS; 0 on failure).
+  (def anon-map ((bytes i64)) -> int (!io !ffi)
+    (let ((p (x-mmap 0 bytes (+ (kc "PROT_READ") (kc "PROT_WRITE")) (+ (kc "MAP_PRIVATE") (kc "MAP_ANONYMOUS")) -1 0)))
+      (if (u64= p (umax)) 0 p)))
+
+  ;; Unmaps a block from anon-map.
+  (def anon-unmap ((p int) (bytes i64)) -> any !ffi (if (= p 0) nil (x-munmap p bytes)))
+
+  ;; Requires argv[1] (a private whitespace-free fixture dir from the m21 runner) and makes it the CWD, so fixture files
+  ;; (the K3 mock log) land there.
+  (def enter-fix-dir! () -> any (!io !ffi)
+    (let ((av (sys-argv)))
+      (check! (and (pairp av) (pairp (cdr av))) "private fixture dir argv required")
+      (let ((d (car (cdr av))))
+        (check! (and (> (len d) 0) (not (s/contains d " ")) (not (s/contains d "\t")) (not (s/contains d "\n")))
+                (cat "fixture dir must be non-empty and contain no whitespace: " d))
+        (check! (= (x-chdir d) 0) (cat "chdir to private fixture dir: " d)))))
+
+  ;; pthread_mutex_lock(m).
+  (def mutex-lock! ((m int)) -> any !ffi (x-mutex-lock m))
+
+  ;; pthread_mutex_unlock(m).
+  (def mutex-unlock! ((m int)) -> any !ffi (x-mutex-unlock m))
+
+  ;; Unmaps a block from shared-new.
+  (def shared-free ((p int) (bytes i64)) -> any !ffi (if (= p 0) nil (x-munmap p bytes)))
+
+  ;; Flushes stdio and forks; returns the pid (0 in the child, negative on failure).
+  (def fork! () -> i64 !ffi (progn (x-fflush 0) (x-fork)))
+
+  ;; Waits for pid (EINTR-safe) and returns its exit status (256 + signal when killed, -1 on wait failure).
+  (extern-c x-wait-child "c6b_wait_child" ((pid i32)) -> i32)
+  ;; Waits for a fork() child through the shim's EINTR-safe waitpid loop.
+  (def wait-child ((pid i64)) -> i64 !ffi (x-wait-child pid))
+
+  ;; Calls a C function pointer long (*)(void).
+  (def call0-i64 ((fp int)) -> int !ffi (call-c-fn (c-fn () -> i64) fp))
+  ;; Calls a C function pointer int (*)(void *).
+  (def call1-i32 ((fp int) (a int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) fp a))
+  ;; Calls a C function pointer void (*)(int).
+  (def call1-void ((fp int) (a i64)) -> any !ffi (call-c-fn (c-fn (i32) -> void) fp a))
+  ;; Calls a C function pointer int (*)(void *, unsigned).
+  (def call2-i32 ((fp int) (a int) (b i64)) -> i64 !ffi (call-c-fn (c-fn (c-ptr u32) -> i32) fp a b))
+  ;; Runs a DLManagedTensor's own deleter (mt->deleter(mt)).
+  (def call-deleter ((mt int)) -> any (!io !ffi)
+    (call-c-fn (c-fn (c-ptr) -> void) (fptr mt "RtDLManagedTensor.deleter") mt))
+  ;; cuCtxSetCurrent(ctx) through a driver function pointer.
+  (def call-ctx-set ((fp int) (ctx int)) -> i64 !ffi (call-c-fn (c-fn (c-ptr) -> i32) fp ctx))
+  ;; cuCtxGetCurrent through a driver function pointer: returns the bound context, or -1 when the call fails.
+  (def call-ctx-get ((fp int)) -> int (!io !ffi)
+    (let* ((cell (alloc! 1 8 "ctx cell")) (rc (call-c-fn (c-fn (c-ptr) -> i32) fp cell)) (v (ffi-read-u64 cell 0)))
+      (free! cell)
+      (if (= rc 0) v -1)))
+
+  ;; alien_ml_ffi_last_error() as an Alien string.
+  (def last-err () -> str !ffi (cs (x-last-err) 1024))
+  ;; Clears this thread's alien_ml_ffi_last_error() buffer, so a later check! never reports an earlier section's error.
+  (def clear-last-err! () -> any !ffi (ffi-write-u8 (x-last-err) 0 0))
+  ;; alien_ml_ffi_create(be, thr).
+  (def ffi-create ((be str) (thr i64)) -> int !ffi (x-create be thr))
+  ;; alien_ml_ffi_session_id(st).
+  (def ffi-session-id ((st int)) -> int !ffi (x-session-id st))
+  ;; alien_ml_ffi_gpu_create(be, dev, thr).
+  (def ffi-gpu-create ((be str) (dev i64) (thr i64)) -> int !ffi (x-gpu-create be dev thr))
+  ;; alien_ml_ffi_destroy(st).
+  (def ffi-destroy ((st int)) -> i64 !ffi (x-destroy st))
+  ;; alien_ml_ffi_upload(st, dt, src, n, &h): returns (rc . h).
+  (def ffi-upload ((st int) (dt i64) (src int) (n i64)) -> (pair i64 int) (!io !ffi)
+    (let* ((c (alloc! 1 8 "upload h")) (rc (x-upload st dt src n c)) (h (ffi-read-u64 c 0))) (free! c) (cons rc h)))
+  ;; alien_ml_ffi_upload_f32(st, src, n, &h): returns (rc . h).
+  (def ffi-upload-f32 ((st int) (src int) (n i64)) -> (pair i64 int) (!io !ffi)
+    (let* ((c (alloc! 1 8 "upload h")) (rc (x-upload-f32 st src n c)) (h (ffi-read-u64 c 0))) (free! c) (cons rc h)))
+  ;; alien_ml_ffi_download(st, h, dst, cap, &nb): returns (rc . nb).
+  (def ffi-download ((st int) (h int) (dst int) (cap i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "download nb")) (_s (ffi-write-u64 c 0 0)) (rc (x-download st h dst cap c)) (nb (ffi-read-i64-fx c 0)))
+      (free! c)
+      (cons rc nb)))
+  ;; alien_ml_ffi_download_f32(st, h, dst, n, &got): returns (rc . got).
+  (def ffi-download-f32 ((st int) (h int) (dst int) (n i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "download got")) (_s (ffi-write-u64 c 0 0)) (rc (x-download-f32 st h dst n c)) (got (ffi-read-i64-fx c 0)))
+      (free! c)
+      (cons rc got)))
+  ;; alien_ml_ffi_free(st, h).
+  (def ffi-free ((st int) (h int)) -> i64 !ffi (x-free-h st h))
+  ;; alien_ml_ffi_stats(st, &active_handles, NULL, NULL): returns (rc . active_handles), the cell reset to -1 first.
+  (def ffi-stats ((st int)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "stats ah")) (_s (ffi-write-i64 c 0 -1)) (rc (x-stats st c 0 0)) (ah (ffi-read-i64-fx c 0)))
+      (free! c)
+      (cons rc ah)))
+  ;; alien_ml_ffi_tensor_view(st, h, out).
+  (def ffi-tensor-view ((st int) (h int) (out int)) -> i64 !ffi (x-tensor-view st h out))
+  ;; alien_ml_ffi_dlpack_export(st, h, 1-d shape {n}): returns (rc . managed-tensor).
+  (def ffi-dlpack-export ((st int) (h int) (n i64)) -> (pair i64 int) (!io !ffi)
+    (let* ((shp (alloc! 1 8 "dl shape")) (c (alloc! 1 8 "dl out")) (_s (ffi-write-i64 shp 0 n))
+           (rc (x-dl-export st h 1 shp c)) (mt (ffi-read-u64 c 0)))
+      (free! shp)
+      (free! c)
+      (cons rc mt)))
+  ;; alien_ml_ffi_dlpack_stats: returns #(live detached detached_bytes) with every cell reset to -1 first.
+  (def dl-stats () -> (vec i64) (!io !ffi)
+    (let* ((c (alloc! 3 8 "dl stats")) (_a (ffi-write-i64 c 0 -1)) (_b (ffi-write-i64 c 8 -1)) (_d (ffi-write-i64 c 16 -1))
+           (_r (x-dl-stats c (+ c 8) (+ c 16)))
+           (v (vec (ffi-read-i64-fx c 0) (ffi-read-i64-fx c 8) (ffi-read-i64-fx c 16))))
+      (free! c)
+      v))
+  ;; Live DLPack export count.
+  (def dl-live () -> i64 (!io !ffi) (at (dl-stats) 0))
+  ;; Detached DLPack buffer count.
+  (def dl-detached () -> i64 (!io !ffi) (at (dl-stats) 1))
+  ;; alien_ml_ffi_pinned_alloc(st, n, &p): returns (rc . p).
+  (def ffi-pinned-alloc ((st int) (n i64)) -> (pair i64 int) (!io !ffi)
+    (let* ((c (alloc! 1 8 "pinned p")) (rc (x-pinned-alloc st n c)) (p (ffi-read-u64 c 0))) (free! c) (cons rc p)))
+  ;; alien_ml_ffi_pinned_free(st, p).
+  (def ffi-pinned-free ((st int) (p int)) -> i64 !ffi (x-pinned-free st p))
+  ;; alien_ml_ffi_cgraph_begin(st).
+  (def ffi-cgraph-begin ((st int)) -> i64 !ffi (x-cg-begin st))
+  ;; alien_ml_ffi_cgraph_end(st, &gid): returns (rc . gid) with gid reset to -1 first.
+  (def ffi-cgraph-end ((st int)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "cg gid")) (_s (ffi-write-i32 c 0 -1)) (rc (x-cg-end st c)) (g (ffi-read-i32 c 0))) (free! c) (cons rc g)))
+  ;; alien_ml_ffi_cgraph_free(st, gid).
+  (def ffi-cgraph-free ((st int) (gid i64)) -> i64 !ffi (x-cg-free st gid))
+  ;; alien_ml_ffi_plan_run_handles over C arrays ins / outs; returns (rc . n_out) with n_out reset to -1 first.
+  (def ffi-plan-run-handles ((st int) (pid i64) (ins int) (nin i64) (outs int) (maxo i64) (fl i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "nout")) (_s (ffi-write-i32 c 0 -1)) (rc (x-plan-run-handles st pid ins nin outs maxo c fl)) (n (ffi-read-i32 c 0)))
+      (free! c)
+      (cons rc n)))
+  ;; alien_ml_ffi_plan_sync_io; returns (rc . n_out) with n_out reset to -1 first.
+  (def ffi-plan-sync-io ((st int) (pid i64) (ins int) (inp int) (innb int) (nin i64) (outs int) (outp int) (ocap int) (onb int)
+                         (maxo i64) (fl i64)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "nout")) (_s (ffi-write-i32 c 0 -1))
+           (rc (x-plan-sync-io st pid ins inp innb nin outs outp ocap onb maxo c fl)) (n (ffi-read-i32 c 0)))
+      (free! c)
+      (cons rc n)))
+  ;; alien_ml_dlpack_plan_run_ptrs.
+  (def dlp-plan-run-ptrs ((st int) (pid i64) (stream int) (nin i64) (inp int) (nout i64) (outp int) (fl i64)) -> i64 !ffi
+    (x-dlp-run-ptrs st pid stream nin inp nout outp fl))
+  ;; alien_ml_dlpack_load_ptx(st, name, bx, by, bz, smem, ptx); returns (rc . kid) with kid reset to -1 first.
+  (def dlp-load-ptx ((st int) (nm str) (bx i64) (by i64) (bz i64) (smem i64) (ptx str)) -> (pair i64 i64) (!io !ffi)
+    (let* ((c (alloc! 1 8 "kid")) (_s (ffi-write-i32 c 0 -1)) (p (cstr-new! ptx))
+           (rc (x-dlp-load-ptx st nm bx by bz smem p (len ptx) c)) (kid (ffi-read-i32 c 0)))
+      (free! p)
+      (free! c)
+      (cons rc kid)))
+  ;; alien_ml_dlpack_set_stream(st, stream).
+  (def dlp-set-stream ((st int) (s int)) -> i64 !ffi (x-dlp-set-stream st s))
+
+  ;; ffi_lock() / ffi_unlock() through the shim.
+  (def wb-lock () -> any !ffi (x-wb-lock))
+  ;; Releases the FFI context table lock.
+  (def wb-unlock () -> any !ffi (x-wb-unlock))
+  ;; Returns the RtState of handle h (caller holds the lock), 0 when h is not live.
+  (def wb-find-rt ((h int)) -> int !ffi (x-wb-find-rt h))
+  ;; Returns the RtState of handle h under a short lock.
+  (def wb-raw-rt ((h int)) -> int !ffi (progn (x-wb-lock) (let ((r (x-wb-find-rt h))) (x-wb-unlock) r)))
+  ;; ffi_bind_cuda(rt) == RT_FFI_OK.
+  (def wb-bind ((rt int)) -> bool !ffi (= (x-wb-bind rt) 0))
+  ;; ffi_unbind_cuda(rt).
+  (def wb-unbind ((rt int)) -> any !ffi (x-wb-unbind rt))
+
+  ;; Returns g_ffi_ctxs[0].st (the RtState of context slot 0; caller holds the FFI lock).
+  (def ffi-slot0-rt () -> int (!io !ffi) (fptr (gaddr "g_ffi_ctxs") "FfiCtxSlot.st"))
+
+  ;; rt_plan_lookup(rt, pid) (caller holds the FFI lock); 0 when rt is NULL.
+  (def plan-lookup ((rt int) (pid i64)) -> int (!io !ffi)
+    (if (= rt 0) 0 (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (cfn "rt_plan_lookup") rt pid)))
+
+  ;; rt_lookup_handle(rt, h): the live RtSlot of handle h, or 0.
+  (def lookup-handle ((rt int) (h int)) -> int (!io !ffi)
+    (if (= rt 0) 0 (call-c-fn (c-fn (c-ptr u64) -> c-ptr) (cfn "rt_lookup_handle") rt h)))
+
+  ;; Device pointer of handle h (0 when the handle does not resolve).
+  (def slot-dev-ptr ((rt int) (h int)) -> int (!io !ffi)
+    (let ((sl (lookup-handle rt h))) (if (= sl 0) 0 (fptr sl "RtSlot.dev_ptr"))))
+
+  ;; rt_plan_scratch_mark_dirty(pl).
+  (def plan-mark-dirty! ((pl int)) -> any (!io !ffi) (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_plan_scratch_mark_dirty") pl))
+
+  ;; rt_plan_has_dirty_zero_once(pl).
+  (def plan-dirty-zo? ((pl int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn "rt_plan_has_dirty_zero_once") pl) 0)))
+
+  ;; rt_lt_graphs_live(rt).
+  (def lt-graphs-live? ((rt int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr) -> u8) (cfn "rt_lt_graphs_live") rt) 0)))
+
+  ;; Reads the calling thread's _Thread_local g_rt_reg_owner (the shim accessor; a TLS address is not a bridge constant).
+  (def owner-get () -> int !ffi (x-owner-get))
+
+  ;; Writes the calling thread's g_rt_reg_owner.
+  (def owner-set! ((p int)) -> any !ffi (x-owner-set p))
+
+  ;; RPC scratch block: 1024-byte reply buffer at 0 and the reply-length cell at 1024.
+  (def rb-new () -> int (!io !ffi) (scratch! 1040 "rpc buffers"))
+
+  ;; Allocates zeroed scratch that lives until release-scratch! (recorded in the shim's pointer-only arena storage).
+  (def scratch! ((sz i64) (what str)) -> int (!io !ffi)
+    (let ((n (gi "g_c6b_arena_n")) (p (alloc! 1 sz what)))
+      (check! (< n (/ (szof "g_c6b_arena") 8)) (cat "scratch arena full at " what))
+      (ffi-write-u64 (gaddr "g_c6b_arena") (* n 8) p)
+      (gi! "g_c6b_arena_n" (+ n 1))
+      p))
+
+  ;; Frees every scratch block recorded since the last release (suite epilogue: 0 leaked bytes under Valgrind / LSan).
+  (def release-scratch! () -> any (!io !ffi)
+    (let ((n (gi "g_c6b_arena_n")))
+      (free-arena! 0 n)
+      (gi! "g_c6b_arena_n" 0)))
+
+  ;; Frees arena entries [i, n).
+  (def- free-arena! ((i i64) (n i64)) -> any (!io !ffi)
+    (if (>= i n) nil (progn (free! (ffi-read-u64 (gaddr "g_c6b_arena") (* i 8))) (free-arena! (+ i 1) n))))
+
+  ;; Executes one V1 line through alien_ml_ffi_rpc and returns (rc . reply); the reply length cell is reset first.
+  (def rpc! ((st int) (line str) (rb int)) -> (pair i64 str) (!io !ffi)
+    (let* ((n (len line)) (cb (cstr-new! line)))
+      (ffi-write-u64 rb 1024 0)
+      (let* ((rc (x-rpc st cb n rb 1023 (+ rb 1024)))
+             (rn (ffi-read-i64-fx rb 1024))
+             (cap (cond ((fx<= rn 0) 0) ((fx< rn 1023) rn) (t 1023))))
+        (free! cb)
+        (cons rc (if (fx> cap 0) (ffi-read-str rb cap) "")))))
+
+  ;; Splits a reply line into whitespace-separated tokens.
+  (def reply-toks ((reply str)) -> (list str) (s/split-ws reply))
+
+  ;; Returns the request-id token of a V1 command line ("" when absent).
+  (def- req-id-of ((line str)) -> str
+    (let ((ts (s/split-ws line))) (if (fx>= (length ts) 2) (nth 1 ts) "")))
+
+  ;; True iff reply starts with exactly "OK <req-id>".
+  (def reply-ok? ((req str) (reply str)) -> bool (ok-head? req reply))
+
+  ;; True iff reply starts with exactly "OK <req-id>" (internal spelling).
+  (def- ok-head? ((req str) (reply str)) -> bool
+    (let ((ts (s/split-ws reply))) (and (fx>= (length ts) 2) (equal (nth 0 ts) "OK") (equal (nth 1 ts) req))))
+
+  ;; Parses an "OK <req> <int> ..." reply of exactly ntoks tokens; returns token 2 as an integer, or nil on any mismatch.
+  (def ok-reply-int ((req str) (reply str) (ntoks i64)) -> (? int)
+    (let ((ts (s/split-ws reply)))
+      (if (and (= (length ts) ntoks) (fx>= ntoks 3) (equal (nth 0 ts) "OK") (equal (nth 1 ts) req))
+        (s/parse-int-strict (nth 2 ts))
+        nil)))
+
+  ;; Parses "ERR <req> <op_idx> <CODE> <msg...>": returns CODE, or "" when reply is not an ERR line for req.
+  (def err-reply-code ((req str) (reply str)) -> str
+    (let ((ts (s/split-ws reply)))
+      (if (and (fx>= (length ts) 4) (equal (nth 0 ts) "ERR") (equal (nth 1 ts) req) (not (null (s/parse-int-strict (nth 2 ts)))))
+        (nth 3 ts)
+        "")))
+
+  ;; Runs an RPC; true iff it returned RT_FFI_OK and the reply begins "OK <req-id>".
+  (def rpc-ok? ((st int) (line str) (rb int)) -> bool (!io !ffi)
+    (let ((r (rpc! st line rb))) (and (= (car r) 0) (ok-head? (req-id-of line) (cdr r)))))
+
+  ;; Runs an RPC; true iff it returned RT_FFI_OK with an "ERR <req-id> <op> <code> ..." reply whose code token is exactly code.
+  (def rpc-err? ((st int) (line str) (rb int) (code str)) -> bool (!io !ffi)
+    (let ((r (rpc! st line rb))) (and (= (car r) 0) (equal (err-reply-code (req-id-of line) (cdr r)) code))))
+
+  ;; Like rpc-err? and additionally requires msg to appear in the reply text.
+  (def rpc-err-msg? ((st int) (line str) (rb int) (code str) (msg str)) -> bool (!io !ffi)
+    (let ((r (rpc! st line rb)))
+      (and (= (car r) 0) (equal (err-reply-code (req-id-of line) (cdr r)) code) (s/contains (cdr r) msg))))
+
+  ;; Runs an RPC expecting exactly "OK <req> <n>" (3 tokens) with a non-negative fixnum n; returns n, or -1 on any mismatch.
+  (def rpc-ok-int ((st int) (line str) (rb int)) -> i64 (!io !ffi) (rpc-ok-n st line rb 3))
+
+  ;; Runs an RPC expecting exactly ntoks reply tokens "OK <req> <n> ..." with a non-negative fixnum n; returns n or -1.
+  (def rpc-ok-n ((st int) (line str) (rb int) (ntoks i64)) -> i64 (!io !ffi)
+    (let* ((r (rpc! st line rb)) (v (if (= (car r) 0) (ok-reply-int (req-id-of line) (cdr r) ntoks) nil)))
+      (if (and (not (null v)) (fixnump v) (>= v 0)) v -1)))
+
+  ;; Runs a single-value RPC and returns its positive integer payload, or 0 on any mismatch.
+  (def rpc-ok-pos ((st int) (line str) (rb int)) -> i64 (!io !ffi)
+    (let ((v (rpc-ok-int st line rb))) (if (> v 0) v 0)))
+
+  ;; Port of the C selftest's st_op: a single-value op reply "OK <req> <h>" whose handle must be positive (fail-closed).
+  (def op! ((st int) (line str) (rb int)) -> i64 (!io !ffi)
+    (let ((v (rpc-ok-pos st line rb))) (check! (> v 0) (cat "op " line)) v))
+
+  ;; Runs an RPC expecting "OK <req> ..." with exactly ntoks tokens; returns the token list or nil.
+  (def rpc-ok-toks ((st int) (line str) (rb int) (ntoks i64)) -> (? (list str)) (!io !ffi)
+    (let* ((r (rpc! st line rb)) (ts (s/split-ws (cdr r))))
+      (if (and (= (car r) 0) (= (length ts) ntoks) (ok-head? (req-id-of line) (cdr r))) ts nil)))
+
+  ;; Unit checks of the exact reply parsers (token counts, id match, ERR code extraction, trailing garbage).
+  (def test-reply-parsers! () -> bool (!io !ffi)
+    (check! (= (ok-reply-int "6" "OK 6 42\n" 3) 42) "reply parser: OK 6 42 accepted")
+    (check! (null (ok-reply-int "6" "OK 6 42 garbage" 3)) "reply parser: trailing garbage rejected")
+    (check! (null (ok-reply-int "6" "OK 7 42" 3)) "reply parser: req-id mismatch rejected")
+    (check! (null (ok-reply-int "6" "OK 6" 3)) "reply parser: missing payload rejected")
+    (check! (null (ok-reply-int "6" "OK 6 x" 3)) "reply parser: non-numeric payload rejected")
+    (check! (= (ok-reply-int "1" "OK 1 7 /tmp/b" 4) 7) "reply parser: 4-token BLOB_ALLOC shape accepted")
+    (check! (equal (err-reply-code "1" "ERR 1 0 ERR_PARSE bad smem\n") "ERR_PARSE") "reply parser: ERR code extracted")
+    (check! (equal (err-reply-code "2" "ERR 1 0 ERR_PARSE bad") "") "reply parser: ERR req-id mismatch rejected")
+    (check! (equal (err-reply-code "1" "ERR 1 x ERR_PARSE bad") "") "reply parser: ERR non-numeric op index rejected")
+    (check! (equal (err-reply-code "1" "OK 1 ERR_PARSE") "") "reply parser: OK line has no ERR code")
+    t)
+
+  ;; Allocates n f32 values start + i * step.
+  (def f32-buf-new! ((n i64) (start f64) (step f64) (what str)) -> int (!io !ffi)
+    (let ((b (alloc! (if (fx> n 0) n 1) 4 what))) (f32-buf-fill! b 0 n start step) b))
+
+  ;; Fills dst[i..n) with start + i * step.
+  (def f32-buf-fill! ((dst int) (i i64) (n i64) (start f64) (step f64)) -> any !ffi
+    (if (fx>= i n) nil (progn (f32-set! dst i (f64+ start (f64* (f64 i) step))) (f32-buf-fill! dst (fx+ i 1) n start step))))
+
+  ;; Reads f32 element i of buf as an f64.
+  (def f32-at ((buf int) (i i64)) -> f64 !ffi (f32-bits->f64 (ffi-read-u32 buf (fx* i 4))))
+
+  ;; Writes f32 element i of buf.
+  (def f32-set! ((buf int) (i i64) (v f64)) -> any !ffi
+    (let ((b (f64->f32-bits v))) (ffi-write-i32 buf (fx* i 4) (if (>= b 2147483648) (- b 4294967296) b))))
+
+  ;; Allocates an int32 array from a list of values.
+  (def i32-buf-new! ((vs (list i64))) -> int (!io !ffi)
+    (let ((b (alloc! (if (null vs) 1 (length vs)) 4 "i32 buf"))) (i32-fill! b 0 vs) b))
+
+  ;; Writes vs into consecutive int32 slots from index i.
+  (def- i32-fill! ((b int) (i i64) (vs (list i64))) -> any !ffi
+    (if (null vs) nil (progn (ffi-write-i32 b (fx* i 4) (car vs)) (i32-fill! b (fx+ i 1) (cdr vs)))))
+
+  ;; Allocates an int64 array from a list of values.
+  (def i64-arr-new! ((vs (list int))) -> int (!io !ffi)
+    (let ((b (alloc! (if (null vs) 1 (length vs)) 8 "i64 array"))) (i64-fill! b 0 vs) b))
+
+  ;; Writes vs into consecutive 64-bit slots from index i.
+  (def- i64-fill! ((b int) (i i64) (vs (list int))) -> any !ffi
+    (if (null vs) nil (progn (ffi-write-u64 b (fx* i 8) (car vs)) (i64-fill! b (fx+ i 1) (cdr vs)))))
+
+  ;; Allocates a 1-element u64 cell holding v.
+  (def cell-new! ((v int)) -> int (!io !ffi) (let ((c (alloc! 1 8 "u64 cell"))) (ffi-write-u64 c 0 v) c))
+
+  ;; Writes one RtDlPtrArg entry (24 bytes) at index idx: {dev_ptr, numel, dtype, flags}.
+  (def ptr-arg! ((arr int) (idx i64) (ptr int) (numel int) (dt int) (flags int)) -> any !ffi
+    (let ((o (* idx 24)))
+      (ffi-write-u64 arr o ptr)
+      (ffi-write-i64 arr (+ o 8) numel)
+      (ffi-write-i32 arr (+ o 16) dt)
+      (ffi-write-i32 arr (+ o 20) flags))))

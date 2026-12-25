@@ -1,0 +1,411 @@
+;;; tests/ml/ffi/host_leaves/m18_c8b_conv1d_ref_leaves.aln -- Test-only Typed Alien-S reference model and corpus for the
+;;; eight c8b_c1d_* leaves in ext/ml/kernels/rt_c8b_conv1d_leaves.aln. Never linked into the runtime.
+;;;
+;;; c8bt_c1d_case(i, rec) fills one case and returns its operation, or 0 after the last case. The C shim in
+;;; m18_c8b_audio_omni_tts_fs_fixtures.aln makes the real C-ABI call. c8bt_c1d_check(rec, rc) judges the result.
+;;;   Operations: 1 classify, 2 force tile, 3 smem, 4 pick, 5 CONV plan, 6 FINAL plan, 7 WATTN plan, 8 RES plan.
+;;;   Cases: 9 verbs, 4 tile strings, 38 smem, 1080 pick shapes, 20 CONV, 8 other plans, 63 hostile (1222 total).
+;;;
+;;; The model follows the pre-port C code, not the production leaves: ceil works on IEEE bits, split limits are
+;;; closed form and tile sizes are packed. The shim also pins a digest computed by the original C model, so a code
+;;; generation fault shared by both Alien-S objects cannot cancel out.
+;;; Built with build_fs_leaf_obj.aln (hidden, fp-simd). That builder refuses .rodata, so strings are integer words.
+
+;; Record layouts, pinned to C1dCase in the C shim (920 bytes).
+(def xa-c8bt-c1d-layout-src ()
+  '(
+    ;; Call arguments, expected return, compared word count, writable output bytes and expected words (168 bytes).
+    ;; The request / verb bytes follow at 168, the 12 slots at 280 and the 64-byte output buffer at 856.
+    (struct-layout C8btCase
+      (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)
+      (want i64) (nw i64) (olen i64)
+      (exp0 i64) (exp1 i64) (exp2 i64) (exp3 i64) (exp4 i64) (exp5 i64) (exp6 i64) (exp7 i64))
+
+    ;; Independent transcription of the C1D_CONV request ABI (112 bytes).
+    (struct-layout C8btReq
+      (dim_t i64) (dim_l i64) (dim_ci i64) (dim_n i64) (dim_k i64) (dil i64) (pad i64)
+      (oc i64) (epi i64) (mode i64) (sms i64) (max_smem i64) (force_tile i64) (rsv i64))
+
+    ;; Independent transcription of the slot descriptor ABI (48 bytes).
+    (struct-layout C8btSlot
+      (dev_ptr i64) (numel i64) (nbytes i64) (dtype i64) (present i64) (slot_id i64))))
+
+;; Pre-port tile selection model: every formula keeps the C evaluation order so f64 rounding matches bit for bit.
+(def xa-c8bt-c1d-model-src ()
+  '(
+    ;; Tile rows for ti in 0..3, unpacked from bytes holding {128, 128, 64, 64} / 32.
+    (def- ref_bm ((ti i64)) -> i64
+      (return (shl (bit-and (shr 0x02020404 (shl ti 3)) 255) 5)))
+
+    ;; Tile columns for ti in 0..3, unpacked from bytes holding {96, 64, 128, 64} / 32.
+    (def- ref_bn ((ti i64)) -> i64
+      (return (shl (bit-and (shr 0x02040203 (shl ti 3)) 255) 5)))
+
+    ;; Relative A100 throughput of tile ti.
+    (def- ref_eff ((ti i64)) -> f64
+      (if (= ti 3) (return 0.7))
+      (if (= ti 2) (return 0.85))
+      (return (if (= ti 1) 0.9 1.0)))
+
+    ;; Ceiling division that stays exact up to INT64_MAX because the sum is read as unsigned.
+    (def- ref_cdiv ((n i64) (d i64)) -> i64
+      (return (udiv (+ n (- d 1)) d)))
+
+    ;; IEEE-754 ceil for x >= 0: fill the fraction bits below the binary point, then carry into the integer part.
+    (def- ref_ceil ((x f64)) -> f64
+      (let* ((u i64 (f64->bits x))
+             (e i64 (- (bit-and (shr u 52) 2047) 1023)))
+        (if (= u 0) (return x))
+        (if (< e 0) (return 1.0))
+        (if (>= e 52) (return x))
+        (let ((m i64 (- (shl 1 (- 52 e)) 1)))
+          (if (= (bit-and u m) 0) (return x))
+          (return (bits->f64 (+ (bit-or u m) 1))))))
+
+    ;; Shared memory bytes for bk buckets: three A stages at K == 1, otherwise two, plus three B stages.
+    (def- ref_smem ((ti i64) (kv i64) (dil i64) (bk i64)) -> i64
+      (let ((na i64 (if (= kv 1) 3 2)))
+        (return (* (* (+ (* na (+ (call-leaf ref_bm ti) (* (- kv 1) dil))) (* 3 (call-leaf ref_bn ti))) 4) bk))))
+
+    ;; Modeled nanoseconds for tile ti split s ways: whole waves of CTAs, plus a merge pass when s > 1.
+    (def- ref_cost ((ti i64) (s i64) (sms i64) (tv i64) (nv i64) (ci i64) (kv i64)) -> f64
+      (let* ((bm i64 (call-leaf ref_bm ti))
+             (bn i64 (call-leaf ref_bn ti))
+             (sf f64 (i64->f64 s))
+             (slots f64 (f64* 2.0 (i64->f64 sms)))
+             (ctas f64 (f64* (i64->f64 (call-leaf ref_cdiv tv bm)) (i64->f64 (call-leaf ref_cdiv nv bn))))
+             (macs f64 (f64/ (f64* (f64* (f64* (i64->f64 bm) (i64->f64 bn)) (i64->f64 kv)) (i64->f64 ci)) sf))
+             (waves f64 (call-leaf ref_ceil (f64/ (f64* ctas sf) slots)))
+             (rate f64 (f64* (call-leaf ref_eff ti) (f64/ 25e12 216.0)))
+             (ns f64 (f64* (f64/ (f64* (f64* waves 2.0) macs) rate) 1e9)))
+        (if (= s 1) (return ns))
+        (let ((cells f64 (f64* (f64* (i64->f64 (+ s 2)) (i64->f64 tv)) (i64->f64 nv))))
+          (return (f64+ ns (f64+ (f64* (f64/ (f64* cells 4.0) 1.3e12) 1e9) 4000.0))))))
+
+    ;; Largest split of tile ti allowed by channel blocks, workspace copies and the per-tile cap. Split 1 needs no workspace.
+    (def- ref_split_max ((ti i64) (ci i64) (ny i64) (ws_cap i64)) -> i64
+      (let* ((copies i64 (if (and (> ny 0) (> ws_cap 0)) (udiv ws_cap ny) 0))
+             (lim i64 (if (= ti 0) 1 16))
+             (nck i64 (udiv ci 16)))
+        (if (< copies 1) (set! copies 1))
+        (if (< copies lim) (set! lim copies))
+        (return (if (< nck lim) nck lim))))
+
+    ;; Stores the cheapest tile and split in exp0 / exp1. Pass 0 wants N divisible by the tile, pass 1 takes any tile.
+    (def- ref_pick ((rec (slice u8 mut)) (sms i64) (max_smem i64) (ft i64) (tv i64) (nv i64) (ci i64)
+                    (kv i64) (dil i64) (ny i64) (ws_cap i64)) -> i64
+      (let ((best i64 -1) (split i64 1) (best_ns f64 0.0) (k i64 0)
+            (forced i64 (if (>= ft 0) (if (<= (call-leaf ref_smem ft kv dil 16) max_smem) 1 0) 0)))
+        (while (< k 8)
+          (let ((ti i64 (bit-and k 3)))
+            (if (and (= k 4) (>= best 0)) (break))
+            (if (and (or (= forced 0) (= ti ft))
+                     (or (>= k 4) (= (urem nv (call-leaf ref_bn ti)) 0))
+                     (<= (call-leaf ref_smem ti kv dil 16) max_smem))
+              (let ((s i64 1) (hi i64 (call-leaf ref_split_max ti ci ny ws_cap)))
+                (while (<= s hi)
+                  (let ((ns f64 (call-leaf ref_cost ti s sms tv nv ci kv)))
+                    (if (or (< best 0) (= (f64-lt ns best_ns) 1))
+                      (progn (set! best ti) (set! split s) (set! best_ns ns)))
+                    (set! s (+ s 1)))))))
+          (set! k (+ k 1)))
+        (field-put! C8btCase exp0 rec 0 best)
+        (field-put! C8btCase exp1 rec 0 split)
+        (return best)))))
+
+;; Record writers shared by every corpus section.
+(def xa-c8bt-c1d-record-src ()
+  '(
+    ;; Clears the record and poisons the output buffer so stale or stray writes are visible.
+    (def- tc_reset ((rec (slice u8 mut))) -> i64
+      (let ((o i64 0))
+        (while (< o 920)
+          (put-u64! rec o (if (< o 856) 0 0xa5a5a5a5a5a5a5a5))
+          (set! o (+ o 8)))
+        (return 0)))
+
+    ;; Stores the ten scalar call arguments.
+    (def- tc_args ((rec (slice u8 mut)) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                   (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64
+      (field-put! C8btCase a0 rec 0 a0)
+      (field-put! C8btCase a1 rec 0 a1)
+      (field-put! C8btCase a2 rec 0 a2)
+      (field-put! C8btCase a3 rec 0 a3)
+      (field-put! C8btCase a4 rec 0 a4)
+      (field-put! C8btCase a5 rec 0 a5)
+      (field-put! C8btCase a6 rec 0 a6)
+      (field-put! C8btCase a7 rec 0 a7)
+      (field-put! C8btCase a8 rec 0 a8)
+      (field-put! C8btCase a9 rec 0 a9)
+      (return 0))
+
+    ;; Expects return code want and nw output words, with olen bytes of the output buffer writable.
+    (def- tc_want ((rec (slice u8 mut)) (want i64) (nw i64) (olen i64)) -> i64
+      (field-put! C8btCase want rec 0 want)
+      (field-put! C8btCase nw rec 0 nw)
+      (field-put! C8btCase olen rec 0 olen)
+      (return 0))
+
+    ;; Expects a complete eight-word CONV launch plan and return code 0.
+    (def- tc_plan ((rec (slice u8 mut)) (fn i64) (gx i64) (gy i64) (split i64) (smem i64)
+                   (ocv i64) (rb i64) (tile i64)) -> i64
+      (field-put! C8btCase exp0 rec 0 fn)
+      (field-put! C8btCase exp1 rec 0 gx)
+      (field-put! C8btCase exp2 rec 0 gy)
+      (field-put! C8btCase exp3 rec 0 split)
+      (field-put! C8btCase exp4 rec 0 smem)
+      (field-put! C8btCase exp5 rec 0 ocv)
+      (field-put! C8btCase exp6 rec 0 rb)
+      (field-put! C8btCase exp7 rec 0 tile)
+      (return (call-leaf tc_want rec 0 8 64)))
+
+    ;; Makes slot k a live f32 tensor of 1000000 elements in its own 16 MiB window.
+    (def- tc_on ((rec (slice u8 mut)) (k i64)) -> i64
+      (let ((b i64 (+ 280 (* k 48))))
+        (field-put! C8btSlot dev_ptr rec b (+ 0x10000000 (* k 0x1000000)))
+        (field-put! C8btSlot numel rec b 1000000)
+        (field-put! C8btSlot nbytes rec b 4000000)
+        (field-put! C8btSlot dtype rec b 0)
+        (field-put! C8btSlot present rec b 1)
+        (field-put! C8btSlot slot_id rec b (+ k 1))
+        (return 0)))
+
+    ;; Marks slot k absent but keeps its other fields, as the runtime does for an optional handle.
+    (def- tc_off ((rec (slice u8 mut)) (k i64)) -> i64
+      (field-put! C8btSlot present rec (+ 280 (* k 48)) 0)
+      (return 0))
+
+    ;; Points slot k at the start of slot src plus off bytes.
+    (def- tc_alias ((rec (slice u8 mut)) (k i64) (src i64) (off i64)) -> i64
+      (field-put! C8btSlot dev_ptr rec (+ 280 (* k 48))
+                  (+ (field-get C8btSlot dev_ptr rec (+ 280 (* src 48))) off))
+      (return 0))
+
+    ;; Turns on slots 0..n-1.
+    (def- tc_slots ((rec (slice u8 mut)) (n i64)) -> i64
+      (let ((k i64 0))
+        (while (< k n)
+          (call-leaf tc_on rec k)
+          (set! k (+ k 1)))
+        (return 0)))
+
+    ;; Writes the T = L = 256, Ci = 64, N = 192, K = 3 request with the four fields that the cases vary.
+    (def- tc_req ((rec (slice u8 mut)) (pad i64) (oc i64) (max_smem i64) (ft i64)) -> i64
+      (field-put! C8btReq dim_t rec 168 256)
+      (field-put! C8btReq dim_l rec 168 256)
+      (field-put! C8btReq dim_ci rec 168 64)
+      (field-put! C8btReq dim_n rec 168 192)
+      (field-put! C8btReq dim_k rec 168 3)
+      (field-put! C8btReq dil rec 168 1)
+      (field-put! C8btReq pad rec 168 pad)
+      (field-put! C8btReq oc rec 168 oc)
+      (field-put! C8btReq epi rec 168 1)
+      (field-put! C8btReq mode rec 168 3)
+      (field-put! C8btReq sms rec 168 108)
+      (field-put! C8btReq max_smem rec 168 max_smem)
+      (field-put! C8btReq force_tile rec 168 ft)
+      (return 0))
+
+    ;; Returns argument i of six, standing in for the C literal tables.
+    (def- tc_sel ((i i64) (v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64) (v5 i64)) -> i64
+      (if (= i 0) (return v0))
+      (if (= i 1) (return v1))
+      (if (= i 2) (return v2))
+      (if (= i 3) (return v3))
+      (return (if (= i 4) v4 v5)))))
+
+;; Scalar-query corpus: verbs, tile strings, shared memory and the cost-model sweep.
+(def xa-c8bt-c1d-query-src ()
+  '(
+    ;; Stores an n-byte verb as two little-endian ASCII words, with its argument count and expected class.
+    (def- tc_verb ((rec (slice u8 mut)) (lo i64) (hi i64) (n i64) (na i64) (want i64)) -> i64
+      (put-u64! rec 168 lo)
+      (put-u64! rec 176 hi)
+      (call-leaf tc_args rec n na 0 0 0 0 0 0 0 0)
+      (call-leaf tc_want rec want 0 0)
+      (return 1))
+
+    ;; Every C1D verb with right and wrong arity, one unknown C1D verb and one foreign verb.
+    (def- tc_verbs ((rec (slice u8 mut)) (j i64)) -> i64
+      (cond
+        ((< j 2) (return (call-leaf tc_verb rec 0x504552505f443143 0x455241 11 j (if (= j 0) 1 -1)))) ;; C1D_PREPARE
+        ((= j 2) (return (call-leaf tc_verb rec 0x564e4f435f443143 0 8 22 2)))                        ;; C1D_CONV
+        ((= j 3) (return (call-leaf tc_verb rec 0x564e4f435f443143 0 8 21 -2)))                       ;; C1D_CONV
+        ((= j 4) (return (call-leaf tc_verb rec 0x5345525f443143 0 7 16 3)))                          ;; C1D_RES
+        ((= j 5) (return (call-leaf tc_verb rec 0x545441575f443143 0x4e 9 6 4)))                      ;; C1D_WATTN
+        ((= j 6) (return (call-leaf tc_verb rec 0x414e49465f443143 0x4c 9 6 5)))                      ;; C1D_FINAL
+        ((= j 7) (return (call-leaf tc_verb rec 0x45504f4e5f443143 0 8 0 0)))                         ;; C1D_NOPE
+        (t (return (call-leaf tc_verb rec 0x524548544f 0 5 0 0)))))                                   ;; OTHER
+
+    ;; ALIEN_C1D_TILE strings "0", "3", "4" and "01": only one digit in 0..3 is accepted.
+    (def- tc_env ((rec (slice u8 mut)) (j i64)) -> i64
+      (put-u64! rec 168 (call-leaf tc_sel j 0x30 0x33 0x34 0x3130 0 0))
+      (call-leaf tc_args rec (if (= j 3) 2 1) 0 0 0 0 0 0 0 0 0)
+      (call-leaf tc_want rec (call-leaf tc_sel j 0 3 -1 -1 0 0) 0 0)
+      (return 2))
+
+    ;; Four tiles by K in {1, 4, 7} by dilation in {1, 5, 9}, then a bad tile and a zero K.
+    (def- tc_smem ((rec (slice u8 mut)) (j i64)) -> i64
+      (let ((ti i64 (udiv j 9)) (kv i64 (+ 1 (* 3 (urem (udiv j 3) 3)))) (dil i64 (+ 1 (* 4 (urem j 3)))))
+        (if (< j 36)
+          (progn (call-leaf tc_args rec ti kv dil 16 0 0 0 0 0 0)
+                 (call-leaf tc_want rec (call-leaf ref_smem ti kv dil 16) 0 0))
+          (progn (call-leaf tc_args rec (if (= j 36) 4 0) (if (= j 36) 1 0) 1 16 0 0 0 0 0 0)
+                 (call-leaf tc_want rec -1 0 0)))
+        (return 3)))
+
+    ;; Stores a pick call and derives its tile and split from the model.
+    (def- tc_pick ((rec (slice u8 mut)) (sms i64) (ft i64) (tv i64) (nv i64) (ci i64) (kv i64) (dil i64)
+                   (ny i64) (ws i64)) -> i64
+      (call-leaf tc_args rec sms 163840 ft tv nv ci kv dil ny ws)
+      (call-leaf tc_want rec (call-leaf ref_pick rec sms 163840 ft tv nv ci kv dil ny ws) 2 16)
+      (return 4))
+
+    ;; Stores a pick call that must find no tile: return -1 with output {-1, 1}.
+    (def- tc_no_pick ((rec (slice u8 mut)) (max_smem i64) (tv i64) (kv i64) (dil i64) (ny i64)) -> i64
+      (call-leaf tc_args rec 108 max_smem -1 tv 192 64 kv dil ny 0)
+      (field-put! C8btCase exp0 rec 0 -1)
+      (field-put! C8btCase exp1 rec 0 1)
+      (call-leaf tc_want rec -1 2 16)
+      (return 4))
+
+    ;; 5 T x 6 N x 4 Ci x 3 K x 3 dilations. Odd T rows get split workspace, and K = 7 at dilation 1 forces tile 1.
+    (def- tc_shapes ((rec (slice u8 mut)) (j i64)) -> i64
+      (let* ((id i64 (urem j 3))
+             (ik i64 (urem (udiv j 3) 3))
+             (it i64 (udiv j 216))
+             (tv i64 (call-leaf tc_sel it 1 64 129 512 4096 0))
+             (nv i64 (call-leaf tc_sel (urem (udiv j 36) 6) 8 64 96 128 192 384))
+             (ci i64 (call-leaf tc_sel (urem (udiv j 9) 4) 16 64 256 512 0 0))
+             (ny i64 (* tv nv)))
+        (return (call-leaf tc_pick rec 108 (if (and (= ik 2) (= id 0)) 1 -1) tv nv ci
+                           (call-leaf tc_sel ik 1 3 7 0 0 0) (call-leaf tc_sel id 1 3 9 0 0 0)
+                           ny (if (= (bit-and it 1) 1) (* ny 16) 0)))))
+
+    ;; Hostile sizes: (K - 1) * dilation overflow for pick and smem, a negative T, then T and N up to INT64_MAX.
+    (def- tc_hostile ((rec (slice u8 mut)) (j i64)) -> i64
+      (let* ((mx i64 0x7fffffffffffffff)
+             (h i64 (urem j 6))
+             (kv i64 (call-leaf tc_sel h mx mx 2 (shl 1 32) (shl 1 32) (+ (shl 1 62) 1)))
+             (dil i64 (call-leaf tc_sel h 1 mx mx (shl 1 31) (shl 1 32) 2)))
+        (if (< j 6) (return (call-leaf tc_no_pick rec mx 256 kv dil 49152)))
+        (if (< j 12)
+          (progn (call-leaf tc_args rec 0 kv dil 16 0 0 0 0 0 0)
+                 (call-leaf tc_want rec -1 0 0)
+                 (return 3)))
+        (if (= j 12) (return (call-leaf tc_no_pick rec 163840 (shl 1 63) 3 1 1)))
+        (let* ((g i64 (- j 13))
+               (tv i64 (call-leaf tc_sel (udiv g 10) (shl 1 31) (shl 1 52) (+ (shl 1 53) 1) (shl 1 60) mx 0))
+               (nv i64 (call-leaf tc_sel (urem (udiv g 2) 5) (shl 1 31) (shl 1 52) (+ (shl 1 53) 1) (shl 1 60) mx 0)))
+          (return (call-leaf tc_pick rec (if (= (bit-and g 1) 0) 1 109) -1 tv nv 256 3 1 mx mx)))))))
+
+;; Launch-plan corpus and the two exported entry points.
+(def xa-c8bt-c1d-plan-src ()
+  '(
+    ;; Model the unforced plan at the request's limit. Split 4 is too fine for 32 buckets.
+    (def- tc_plan_ref ((rec (slice u8 mut))) -> i64
+      (let* ((ny i64 (* 256 192))
+             (cap i64 (field-get C8btReq max_smem rec 168))
+             (ti i64 (call-leaf ref_pick rec 108 cap -1 256 192 64 3 1 ny 1000000))
+             (split i64 (field-get C8btCase exp1 rec 0)))
+        (return (call-leaf tc_plan rec ti (call-leaf ref_cdiv 256 (call-leaf ref_bm ti))
+                           (call-leaf ref_cdiv 192 (call-leaf ref_bn ti)) split (call-leaf ref_smem ti 3 1 16)
+                           64 (call-leaf ref_cdiv (udiv ny 2) 256) ti))))
+
+    ;; Slots: 0 x, 1 w, 2 bias, 3 res, 4 gamma, 5 sa, 6 sib, 7 oa, 8 oib, 9 y, 10 y2, 11 ws.
+    ;; Valid plans with and without workspace, an exact in-place residual, a partial overlap and missing pairs.
+    (def- tc_conv ((rec (slice u8 mut)) (j i64)) -> i64
+      (call-leaf tc_slots rec 12)
+      ;; Case 6: forced tile 0 needs 35072 bytes at BK16. Only tile 3 fits, exactly at 20736.
+      (call-leaf tc_req rec 2 64 (if (= j 6) (call-leaf ref_smem 3 3 1 16) 163840) (if (or (= j 1) (= j 6)) 0 -1))
+      (cond
+        ((or (= j 0) (= j 6)) (call-leaf tc_plan_ref rec))
+        ((= j 1)
+         (call-leaf tc_off rec 11)
+         (call-leaf tc_plan rec 8 2 2 1 (call-leaf ref_smem 0 3 1 32) 64 1 0))
+        ((= j 2)
+         (call-leaf tc_off rec 10)
+         (call-leaf tc_alias rec 3 9 0)
+         (call-leaf tc_plan_ref rec))
+        ((= j 3)
+         (call-leaf tc_off rec 10)
+         (call-leaf tc_alias rec 3 9 4)
+         (call-leaf tc_want rec -12 0 64))
+        ((= j 4)
+         (call-leaf tc_off rec 10)
+         (call-leaf tc_off rec 5)
+         (call-leaf tc_want rec -4 0 64))
+        (t
+         (call-leaf tc_off rec 7)
+         (call-leaf tc_off rec 8)
+         (call-leaf tc_want rec -7 0 64)))
+      (return 5))
+
+    ;; Starts with every CONV fault and replays the first k repairs. Each repair fixes only the previous failure, so
+    ;; the codes -1, -3, -4 .. -13, 0 prove that later checks never outrank earlier ones.
+    (def- tc_precedence ((rec (slice u8 mut)) (k i64)) -> i64
+      (call-leaf tc_req rec (if (>= k 1) 2 99) (if (>= k 5) 64 63) (if (>= k 12) 163840 64) -1)
+      (if (>= k 2)
+        (progn (call-leaf tc_on rec 0) (call-leaf tc_on rec 1) (call-leaf tc_on rec 9)
+               (call-leaf tc_on rec 5) (call-leaf tc_on rec 4) (call-leaf tc_on rec 10)))
+      (if (>= k 3) (progn (call-leaf tc_on rec 6) (call-leaf tc_on rec 7)))
+      (if (>= k 4) (call-leaf tc_on rec 8))
+      (if (= k 5) (progn (call-leaf tc_off rec 7) (call-leaf tc_off rec 8)))
+      (if (>= k 7) (progn (call-leaf tc_on rec 3) (call-leaf tc_alias rec 9 0 0)))
+      (if (>= k 8) (progn (call-leaf tc_on rec 9) (call-leaf tc_alias rec 10 9 0)))
+      (if (>= k 9) (progn (call-leaf tc_on rec 10) (call-leaf tc_on rec 11) (call-leaf tc_alias rec 11 3 0)))
+      (if (>= k 10) (progn (call-leaf tc_on rec 11) (call-leaf tc_alias rec 3 9 4)))
+      (if (>= k 11) (call-leaf tc_on rec 3))
+      (if (= k 12)
+        (call-leaf tc_plan_ref rec)
+        (call-leaf tc_want rec (if (= k 0) -1 (- -2 k)) 0 64))
+      (return 5))
+
+    ;; FINAL, WATTN and RES: one valid plan each, then bad dims, zero and NaN scales, a missing input and low smem.
+    (def- tc_aux ((rec (slice u8 mut)) (j i64)) -> i64
+      (call-leaf tc_slots rec 11)
+      (if (< j 2)
+        (progn (call-leaf tc_args rec (if (= j 0) 100 0) 64 192 0 0 0 0 0 0 0)
+               (field-put! C8btCase exp0 rec 0 13)
+               (call-leaf tc_want rec (if (= j 0) 0 -1) (if (= j 0) 1 0) 8)
+               (return 6)))
+      (if (< j 5)
+        ;; Scales are f32 bits: 0.125, 0.0 and a quiet NaN.
+        (progn (call-leaf tc_args rec 32 4 16 (call-leaf tc_sel (- j 2) 0x3e000000 0 0x7fc00000 0 0 0) 96 0 0 0 0 0)
+               (field-put! C8btCase exp0 rec 0 32)
+               (call-leaf tc_want rec (if (= j 2) 0 -1) (if (= j 2) 1 0) 8)
+               (return 7)))
+      (if (= j 5) (progn (call-leaf tc_off rec 7) (call-leaf tc_off rec 8)))
+      (call-leaf tc_args rec 129 96 7 3 18 (if (= j 7) 1024 163840) 528 0 0 0)
+      (field-put! C8btCase exp0 rec 0 3)
+      (field-put! C8btCase exp1 rec 0 57856)
+      (call-leaf tc_want rec (call-leaf tc_sel (- j 5) -3 0 -6 0 0 0) (if (= j 6) 2 0) 16)
+      (return 8))
+
+    ;; Fills rec with case i. Returns the operation to call, 0 past the last case, or -1 for a short record.
+    (def c8bt_c1d_case ((i i64) (rec (slice u8 mut))) -> i64
+      (if (or (< i 0) (< (len rec) 920)) (return -1))
+      (call-leaf tc_reset rec)
+      (cond
+        ((< i 9) (return (call-leaf tc_verbs rec i)))
+        ((< i 13) (return (call-leaf tc_env rec (- i 9))))
+        ((< i 51) (return (call-leaf tc_smem rec (- i 13))))
+        ((< i 1131) (return (call-leaf tc_shapes rec (- i 51))))
+        ((< i 1137) (return (call-leaf tc_conv rec (- i 1131))))
+        ((< i 1150) (return (call-leaf tc_precedence rec (- i 1137))))
+        ((< i 1158) (return (call-leaf tc_aux rec (- i 1150))))
+        ((< i 1221) (return (call-leaf tc_hostile rec (- i 1158))))
+        ((= i 1221) (return (call-leaf tc_conv rec 6)))
+        (t (return 0))))
+
+    ;; Judges rc and the output buffer: 0 pass, -1 short record, 1 wrong return code, 2 + k wrong or stray output word k.
+    (def c8bt_c1d_check ((rec (slice u8)) (rc i64)) -> i64
+      (if (< (len rec) 920) (return -1))
+      (if (!= rc (field-get C8btCase want rec 0)) (return 1))
+      (let ((k i64 0) (nw i64 (field-get C8btCase nw rec 0)) (olen i64 (field-get C8btCase olen rec 0)))
+        (while (< k 8)
+          (let ((got i64 (load-u64 rec (+ 856 (* k 8)))))
+            (if (and (< k nw) (!= got (load-u64 rec (+ 104 (* k 8))))) (return (+ 2 k)))
+            (if (and (>= (* k 8) olen) (!= got 0xa5a5a5a5a5a5a5a5)) (return (+ 2 k))))
+          (set! k (+ k 1)))
+        (return 0)))))

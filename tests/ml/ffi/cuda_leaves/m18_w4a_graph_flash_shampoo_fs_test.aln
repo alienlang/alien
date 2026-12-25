@@ -1,0 +1,511 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/cuda_leaves/m18_w4a_graph_flash_shampoo_fs_test.aln
+;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, zero-UND nm -u,
+;;; required libalien_ml_rt.so hidden-symbol leak audit, and Clang trapping UBSan
+;;; host-integration suite for all 5 Wave 4A freestanding Typed Alien-S leaf modules:
+;;;   - ext/ml/kernels/rt_cuda_graph_leaves.aln      (w4a_cg_*)
+;;;   - ext/ml/kernels/rt_cuda_flash_attn_leaves.aln (w4a_fa_*)
+;;;   - ext/ml/kernels/rt_cuda_shampoo_leaves.aln    (w4a_sh_*)
+;;;   - ext/ml/kernels/rt_cuda_mxfp4_leaves.aln      (w4a_mx_*)
+;;;   - ext/ml/kernels/rt_cuda_cg_patch_leaves.aln   (w4a_cgp_*)
+
+(import fs_safe :as fs-safe)
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
+
+;; Raises a diagnostic error unless ok is true.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w4a_graph_flash_shampoo_fs_test FAIL: " msg))))
+
+;; Collects defined global symbol names from `nm -g --defined-only` output lines.
+(def- parse-nm-syms ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ln (s/trim (car lines)))
+           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+      (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
+        (let ((sym (car (cdr (cdr parts)))))
+          (parse-nm-syms (cdr lines) (if (fx> (len sym) 0) (cons sym acc) acc)))
+        (parse-nm-syms (cdr lines) acc)))))
+
+;; Audits all 5 built leaf .o files for zero UND symbols and collects all defined global symbols.
+(def- audit-leaf-objs! ((objs (list str)) (darwin bool) (acc (list str))) -> (list str) (!io !fs-ro !exec)
+  (if (null objs)
+    acc
+    (let* ((o (car objs))
+           (nm (or (sh/which "nm") (error "m18_w4a: nm required for symbol audit")))
+           (ru (sh/exec-cmd (list nm "-u" o) ""))
+           (_u0 (chk! (cat "nm -u exit 0 for " o) (fx= (at ru 0) 0)))
+           (_u1 (chk! (cat "nm -u non-empty for " o ": " (at ru 1)) (fx= (len (s/trim (at ru 1))) 0)))
+           (rg (sh/exec-cmd (if darwin (list nm "-gU" o) (list nm "-g" "--defined-only" o)) ""))
+           (_g0 (chk! (cat "nm -g exit 0 for " o) (fx= (at rg 0) 0)))
+           (syms (parse-nm-syms (s/split-lines (at rg 1)) nil))
+           (_g1 (chk! (cat "no defined globals in " o) (fx> (len syms) 0))))
+      (audit-leaf-objs! (cdr objs) darwin (append acc syms)))))
+
+;; Checks that no symbol in leaf-syms appears in dynamic export map dyn-set.
+(def- assert-no-leaks! ((leaf-syms (list str)) (dyn-set (map str bool))) -> bool
+  (if (null leaf-syms)
+    t
+    (let ((sym (car leaf-syms)))
+      (chk! (cat "libalien_ml_rt.so leaked leaf symbol: " sym)
+            (and (not (has dyn-set sym)) (not (has dyn-set (cat "_" sym)))))
+      (assert-no-leaks! (cdr leaf-syms) dyn-set))))
+
+;; Audits REQUIRED ext/ml/build/libalien_ml_rt.{so,dylib} against EVERY defined global symbol of all 5 leaf .o files.
+(def- audit-so-no-leaks! ((leaf-syms (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((nm (or (sh/which "nm") (error "m18_w4a: nm required")))
+         (un (sh/exec-cmd (list "uname" "-s") ""))
+         (darwin (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
+         (so (cond
+               ((sh/file-p "ext/ml/build/libalien_ml_rt.so") "ext/ml/build/libalien_ml_rt.so")
+               ((and darwin (sh/file-p "ext/ml/build/libalien_ml_rt.dylib")) "ext/ml/build/libalien_ml_rt.dylib")
+               (t "ext/ml/build/libalien_ml_rt.so")))
+         (_ex (chk! (cat "required " so " missing (run make ml-runtime)") (sh/file-p so)))
+         (cmd (if darwin (list nm "-gU" so) (list nm "-D" "--defined-only" so)))
+         (r (sh/exec-cmd cmd ""))
+         (_rc (chk! (cat "dynamic nm failed on " so ": " (at r 2)) (fx= (at r 0) 0)))
+         (dyn-syms (parse-nm-syms (s/split-lines (at r 1)) nil))
+         (_d0 (chk! (cat so " has no exported public symbols") (fx> (len dyn-syms) 0))))
+    (assert-no-leaks! leaf-syms (syms->map dyn-syms (map)))
+    (print (cat "[PASS] 0/" (str (len leaf-syms)) " leaf globals leaked in " so))
+    t))
+
+;; Direct Pure-Alien C-ABI driver preamble (extern-c bindings + helpers).
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c cg-up-cap \"w4a_cg_upload_capturable\" ((n i64)) -> i64)"
+      "(extern-c cg-up-mode \"w4a_cg_upload_mode\" ((d i64) (n i64) (d32 i64) (d8 i64)) -> i64)"
+      "(extern-c cg-ws-cap \"w4a_cg_ws_capacity\" ((n i64)) -> i64)"
+      "(extern-c cg-grow \"w4a_cg_plan_grow\" ((l i64) (c i64) (e i64) (ic i64) (es i64) (hs i64)) -> i64)"
+      "(extern-c cg-id2s \"w4a_cg_id_to_slot\" ((id i64)) -> i64)"
+      "(extern-c cg-alloc-id \"w4a_cg_alloc_slot_id\" ((p c-ptr) (n i64) (ser i64)) -> i64)"
+      "(extern-c cg-take \"w4a_cg_take_owned\" ((p c-ptr) (l i64) (n i64) (k i64)) -> i64)"
+      "(extern-c cg-sws \"w4a_cg_stream_ws_find\" ((t c-ptr) (tl i64) (s i64)) -> i64)"
+      "(extern-c cg-park \"w4a_cg_park_action\" ((g i64) (ic i64) (oc i64) (nd i64) (pl i64) (pm i64)) -> i64)"
+      "(extern-c cg-rel \"w4a_cg_release_action\" ((pl i64) (pm i64) (pb i64) (ab i64) (cf i64)) -> i64)"
+      "(extern-c cg-eh \"w4a_cg_emb_hist_ok\" ((rs i64) (pu i64) (rp i64) (cp i64)) -> i64)"
+      "(extern-c cg-cp \"w4a_cg_copy_into_check\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64) (fl i64)) -> i64)"
+      "(extern-c cg-fr \"w4a_cg_free_check\" ((sl i64) (ic i64) (cg i64) (he i64) (po i64)) -> i64)"
+      "(extern-c cg-aux \"w4a_cg_aux_check\" ((op i64) (fl i64) (w i64) (as i64)) -> i64)"
+      "(extern-c cg-end \"w4a_cg_confirm_end\" ((rc i64) (st i64) (ok i64) (cs i64)) -> i64)"
+      "(extern-c fa-tsmem \"w4a_fa_train_smem\" ((fn i64)) -> i64)"
+      "(extern-c fa-fsmem \"w4a_fa_f32_smem\" ((d i64)) -> i64)"
+      "(extern-c fa-dsmem \"w4a_fa_det_smem\" ((fn i64)) -> i64)"
+      "(extern-c fa-wr \"w4a_fa_writes\" ((bwd i64) (sl i64)) -> i64)"
+      "(extern-c fa-sm \"w4a_fa_parse_sm\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c fa-vsh \"w4a_fa_validate_shape\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c fa-vsl \"w4a_fa_validate_slots\" ((s c-ptr) (sn i64) (t c-ptr) (tn i64) (mf i64)) -> i64)"
+      "(extern-c fa-pfwd \"w4a_fa_plan_fwd\" ((s c-ptr) (sn i64) (i c-ptr) (in i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c fa-pbwd \"w4a_fa_plan_bwd\" ((s c-ptr) (sn i64) (fl i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c fa-sk \"w4a_fa_splitk_scratch\" ((ns i64) (bgd i64) (io c-ptr) (ion i64)) -> i64)"
+      "(extern-c fa-dm \"w4a_fa_delta_matches\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c fa-cc \"w4a_fa_capture_compact\" ((b c-ptr) (bn i64) (n i64)) -> i64)"
+      "(extern-c fa-cp \"w4a_fa_capture_plan\" ((e c-ptr) (en i64) (i c-ptr) (in i64) (m c-ptr) (mn i64)) -> i64)"
+      "(extern-c fa-ca \"w4a_fa_capture_append\" ((b c-ptr) (bn i64) (cn i64) (i c-ptr) (in i64)) -> i64)"
+      "(extern-c sh-rd \"w4a_sh_read_f32_bits\" ((b c-ptr) (n i64) (i i64) (dt i64)) -> i64)"
+      "(extern-c sh-nr \"w4a_sh_narrow_u16\" ((u i64) (dt i64)) -> i64)"
+      "(extern-c sh-av \"w4a_sh_adam_valid\" ((dt i64) (o c-ptr) (on i64) (v3 i64)) -> i64)"
+      "(extern-c sh-sv \"w4a_sh_sparse_valid\" ((r c-ptr) (rn i64)) -> i64)"
+      "(extern-c sh-rv \"w4a_sh_root_valid\" ((n i64) (p i64) (it i64)) -> i64)"
+      "(extern-c sh-ci \"w4a_sh_check_iter\" ((it i64) (lm i64)) -> i64)"
+      "(extern-c sh-stv \"w4a_sh_step_valid\" ((m c-ptr) (mn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c sh-gr \"w4a_sh_grid\" ((n i64)) -> i64)"
+      "(extern-c sh-ps \"w4a_sh_plan_state\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c sh-fb \"w4a_sh_fill_blocks\" ((p c-ptr) (pn i64) (t c-ptr) (tn i64)) -> i64)"
+      "(extern-c sh-gp \"w4a_sh_gemm_cache_plan\" ((k c-ptr) (kn i64) (r c-ptr) (rn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c mx-sm \"w4a_mx_sm_ge80\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c mx-rtm \"w4a_mx_record_tm\" ((c c-ptr) (cn i64) (p i64) (tm i64) (emk i64)) -> i64)"
+      "(extern-c mx-ltm \"w4a_mx_lookup_tm\" ((c c-ptr) (cn i64) (p i64) (e i64) (mk i64)) -> i64)"
+      "(extern-c mx-ov \"w4a_mx_overlap_pair\" ((p c-ptr) (n i64)) -> i64)"
+      "(extern-c mx-po \"w4a_mx_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c mx-mg \"w4a_mx_moe_grid\" ((op i64) (mt i64) (e i64) (n i64) (k i64) (tm i64)) -> i64)"
+      "(extern-c cgp-cr \"w4a_cgp_closed_range\" ((b i64) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cgp-np2 \"w4a_cgp_next_pow2\" ((n i64)) -> i64)"
+      "(extern-c cgp-gc \"w4a_cgp_grow_cap\" ((c i64) (es i64) (ic i64)) -> i64)"
+      "(extern-c cgp-ce \"w4a_cgp_copy_extent\" ((m c-ptr) (mn i64) (s i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cgp-me \"w4a_cgp_memset_extent\" ((m c-ptr) (mn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c cgp-pa \"w4a_cgp_ptr_in_alloc\" ((v i64) (nb i64) (b i64) (sz i64)) -> i64)"
+      "(extern-c cgp-si \"w4a_cgp_sort_intervals\" ((iv c-ptr) (il i64) (n i64)) -> i64)"
+      "(extern-c cgp-bm \"w4a_cgp_build_seg_max\" ((iv c-ptr) (il i64) (sm c-ptr) (sl i64) (n i64) (p i64)) -> i64)"
+      "(extern-c cgp-ba \"w4a_cgp_build_seg_alive\" ((iv c-ptr) (il i64) (am c-ptr) (al i64) (ha c-ptr) (hl i64)) -> i64)"
+      "(extern-c cgp-kl \"w4a_cgp_segtree_kill\" ((am c-ptr) (al i64) (ha c-ptr) (hl i64) (li i64)) -> i64)"
+      "(extern-c cgp-rv \"w4a_cgp_segtree_revive\" ((am c-ptr) (al i64) (ha c-ptr) (hl i64) (li i64) (ll i64)) -> i64)"
+      "(extern-c cgp-mt \"w4a_cgp_match\" ((iv c-ptr) (il i64) (sm c-ptr) (sl i64) (p i64) (q i64)) -> i64)"
+      "(extern-c cgp-fop \"w4a_cgp_find_overlap_pos\" ((iv c-ptr) (il i64) (am c-ptr) (al i64) (ql i64) (qh i64)) -> i64)"
+      "(extern-c cgp-foz \"w4a_cgp_find_overlap_zero\" ((iv c-ptr) (il i64) (ha c-ptr) (hl i64) (qh i64)) -> i64)"
+      "(extern-c cgp-vc \"w4a_cgp_validate_cands\" ((d c-ptr) (dl i64) (iv c-ptr) (il i64) (ok c-ptr) (ol i64)) -> i64)"
+      "(extern-c cgp-ix \"w4a_cgp_index_sites\" ((si c-ptr) (sil i64) (so c-ptr) (sol i64) (ar c-ptr) (arl i64)) -> i64)"
+      "(def- chk! ((m str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" m))))"
+      "(def- pu32! ((p i64) (o i64) (v i64)) -> bool !ffi"
+      "  (ffi-write-u8 p o (fxand v 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr v 8) 255))"
+      "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr v 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr v 24) 255)) t)"
+      "(def- fill-inc! ((inc i64) (i i64)) -> bool !ffi"
+      "  (if (fx>= i 20) t (progn (ffi-write-i64 inc (fx* i 8) (fx+ 1000 (fx- 19 i))) (fill-inc! inc (fx+ i 1)))))"
+      "(def- fill-tm! ((tm i64) (i i64)) -> bool !ffi"
+      "  (if (fx>= i 80) t (progn (mx-rtm tm 1224 (fx* (fx+ i 1) 4096) 16 (fxor (fxshl 8 32) 32)) (fill-tm! tm (fx+ i 1)))))")
+    "\n"))
+
+;; Direct C-ABI tests for Graph and FlashAttention leaves.
+(def- driver-graph-flash-src () -> str
+  (string-join
+    (list
+      "(def- pstr! ((p i64) (s str) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i (len s)) i (progn (ffi-write-u8 p i (byte s i)) (pstr! p s (fx+ i 1)))))"
+      "(def- test-graph! () -> bool (!io !ffi)"
+      "  (chk! \"cg upload cap\" (and (fx= (cg-up-cap 0) 1) (fx= (cg-up-cap 256) 1) (fx= (cg-up-cap 257) 0)"
+      "                             (fx= (cg-up-cap 1024) 1) (fx= (cg-up-cap 1028) 0)))"
+      "  (chk! \"cg upload mode\" (and (fx= (cg-up-mode 0 0 1 1) 0) (fx= (cg-up-mode 8 1024 1 1) 1)"
+      "                              (fx= (cg-up-mode 2 16 1 1) 2) (fx= (cg-up-mode 2 512 1 1) -1)))"
+      "  (chk! \"cg ws cap\" (and (fx= (cg-ws-cap 1) 1048576) (fx= (cg-ws-cap 1048577) 2097152)))"
+      "  (chk! \"cg grow\" (and (fx= (cg-grow 0 0 1 16 24 0) 16) (fx= (cg-grow 5 16 1 16 24 0) 0)"
+      "                       (fx= (cg-grow 1073741824 1073741824 1 16 24 0) -1)))"
+      "  (chk! \"cg id2s\" (and (fx= (cg-id2s 0) 0) (fx= (cg-id2s 258) 0) (fx= (cg-id2s 259) 1) (fx= (cg-id2s 515) 257)))"
+      "  (let ((iu (c-calloc 258 1)) (ow (c-calloc 4 8)) (sw (c-calloc 648 1)) (sm (c-calloc 2 32)))"
+      "    (ffi-write-u8 iu 1 1)"
+      "    (chk! \"cg alloc slot 2\" (fx= (fxand (cg-alloc-id iu 258 3) 65535) 2))"
+      "    (chk! \"cg alloc serial ovf\" (fx= (cg-alloc-id iu 258 10000000) -1))"
+      "    (ffi-write-i64 ow 0 111) (ffi-write-i64 ow 8 222)"
+      "    (chk! \"cg take owned hit\" (and (fx= (cg-take ow 32 2 111) 1) (fx= (ffi-read-i64 ow 0) 222)))"
+      "    (chk! \"cg take owned huge n fail-closed\" (fx= (cg-take ow 32 4611686018427387904 222) -1))"
+      "    (chk! \"cg sws empty -> 100\" (fx= (cg-sws sw 648 4096) 100))"
+      "    (ffi-write-i64 sw 0 4096) (pu32! sw 640 1)"
+      "    (chk! \"cg sws hit 0\" (fx= (cg-sws sw 648 4096) 0))"
+      "    (chk! \"cg release 256M boundary\" (and (fx= (cg-rel 0 10 268435456 0 2) 1)"
+      "                                          (fx= (cg-rel 0 10 268435456 1 2) 3)))"
+      "    (chk! \"cg emb hist\" (and (fx= (cg-eh 5 2 3 12) 1) (fx= (cg-eh 5 2 3 11) 0) (fx= (cg-eh 0 1000000000 1000000000 10) 0)))"
+      "    (ffi-write-i64 sm 0 4096) (ffi-write-i64 sm 8 16) (ffi-write-i64 sm 16 64) (pu32! sm 24 0) (pu32! sm 28 1)"
+      "    (ffi-write-i64 sm 32 8192) (ffi-write-i64 sm 40 16) (ffi-write-i64 sm 48 64) (pu32! sm 56 0) (pu32! sm 60 1)"
+      "    (chk! \"cg copy_into async\" (fx= (cg-cp sm 32 (fx+ sm 32) 32 5) 1))"
+      "    (chk! \"cg free/aux/end\" (and (fx= (cg-fr 0 0 0 1 0) -1) (fx= (cg-fr 2 1 2 1 0) -2)"
+      "                                 (fx= (cg-aux 0 9 0 0) 1) (fx= (cg-end 904 0 0 0) 2)))"
+      "    (c-free iu) (c-free ow) (c-free sw) (c-free sm))"
+      "  (print \"[PASS] Direct C-ABI: rt_cuda_graph_leaves (15 leaves)\") t)"
+      "(def- test-flash! () -> bool (!io !ffi)"
+      "  (chk! \"fa smem\" (and (fx= (fa-tsmem 0) 68608) (fx= (fa-tsmem 1) 61312) (fx= (fa-tsmem 6) 0)"
+      "                       (fx= (fa-fsmem 128) 81920) (fx= (fa-dsmem 0) 87808)))"
+      "  (chk! \"fa writes\" (and (fx= (fa-wr 0 3) 1) (fx= (fa-wr 0 0) 0) (fx= (fa-wr 1 7) 1) (fx= (fa-wr 1 3) 0)))"
+      "  (let ((sb (c-calloc 16 1)) (sh (c-calloc 40 1)) (sl (c-calloc 11 48))"
+      "        (fi (c-calloc 80 1)) (fo (c-calloc 88 1)) (bo (c-calloc 128 1))"
+      "        (io (c-calloc 32 1)) (ex (c-calloc 32 8)) (inc (c-calloc 24 8)) (mt (c-calloc 4 8)))"
+      "    (pstr! sb \"sm_90\" 0) (chk! \"fa parse sm_90\" (fx= (fa-sm sb 5) 90))"
+      "    (chk! \"fa parse empty\" (fx= (fa-sm sb 0) 0))"
+      "    (pu32! sh 0 2) (pu32! sh 4 16) (pu32! sh 8 2) (pu32! sh 12 1) (pu32! sh 16 512)"
+      "    (pu32! sh 20 128) (pu32! sh 24 0) (pu32! sh 36 1035489772)"
+      "    (chk! \"fa shape valid\" (fx= (fa-vsh sh 40) 1))"
+      "    (pu32! sh 36 2139095040) (chk! \"fa shape inf scale reject\" (fx= (fa-vsh sh 40) 0))"
+      "    (pu32! sh 36 1035489772)"
+      "    (ffi-write-i64 fi 0 90) (ffi-write-i64 fi 8 132) (ffi-write-i64 fi 16 132)"
+      "    (ffi-write-i64 fi 24 1) (ffi-write-i64 fi 32 1) (ffi-write-i64 fi 48 1)"
+      "    (chk! \"fa plan fwd tc_gqa8\" (and (fx= (fa-pfwd sh 40 fi 80 fo 88) 0)"
+      "                                     (not (fx= (fxand (ffi-read-i64 fo 0) 4) 0))"
+      "                                     (fx> (ffi-read-i64 fo 24) 1)))"
+      "    (pu32! sh 12 256) (pu32! sh 16 256)"
+      "    (chk! \"fa plan bwd v2\" (and (fx= (fa-pbwd sh 40 4 bo 128) 0) (fx= (ffi-read-i64 bo 0) 1)))"
+      "    (chk! \"fa splitk scratch floor\" (and (fx= (fa-sk 8 (fxor (fxshl 4 32) (fxor (fxshl 8 16) 128)) io 32) 1)"
+      "                                         (fx= (ffi-read-i64 io 16) 8388608)))"
+      "    (chk! \"fa splitk scratch 130M ok\" (fx= (fa-sk 64 (fxor (fxshl 512 32) (fxor (fxshl 8 16) 128)) io 32) 1))"
+      "    (chk! \"fa splitk scratch >256M reject\" (fx= (fa-sk 64 (fxor (fxshl 1024 32) (fxor (fxshl 8 16) 128)) io 32) -1))"
+      "    ;; O(cnt) append + O(H log H) in-place compact (24 incoming, 4 dups/zeros -> 22 appended -> 20 sorted unique)."
+      "    (fill-inc! inc 0)"
+      "    (ffi-write-i64 inc 160 0) (ffi-write-i64 inc 168 1005) (ffi-write-i64 inc 176 1019) (ffi-write-i64 inc 184 0)"
+      "    (ffi-write-i64 mt 0 32)"
+      "    (chk! \"fa cap plan 22\" (and (fx= (fa-cp ex 0 inc 192 mt 32) 1) (fx= (ffi-read-i64 mt 0) 22)))"
+      "    (chk! \"fa cap append 22 + compact 20 sorted\" (and (fx= (fa-ca ex 256 0 inc 192) 22)"
+      "                                                    (fx= (fa-cc ex 256 22) 20)"
+      "                                                    (fx= (ffi-read-i64 ex 0) 1000) (fx= (ffi-read-i64 ex 152) 1019)))"
+      "    (chk! \"fa cap compact hostile n -> -1\" (fx= (fa-cc ex 256 -1) -1))"
+      "    (c-free sb) (c-free sh) (c-free sl) (c-free fi) (c-free fo) (c-free bo) (c-free io) (c-free ex) (c-free inc) (c-free mt))"
+      "  (print \"[PASS] Direct C-ABI: rt_cuda_flash_attn_leaves (13 leaves)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for Shampoo, MXFP4, and CG-Patch leaves + entrypoint.
+(def- driver-shampoo-mx-cgp-src () -> str
+  (string-join
+    (list
+      "(def- test-shampoo! () -> bool (!io !ffi)"
+      "  (chk! \"sh narrow -NaN -> 0x7fff\" (and (fx= (sh-nr 4290772993 1) 32767) (fx= (sh-nr 4290772993 2) 32767)))"
+      "  (chk! \"sh grid UINT32_MAX no wrap\" (fx= (sh-gr 4294967295) 16777216))"
+      "  (chk! \"sh root & iter\" (and (fx= (sh-rv 128 4 64) 1) (fx= (sh-rv 128 3 10) 0) (fx= (sh-ci 8 64) 1) (fx= (sh-ci 7 64) 0)))"
+      "  (let ((ao (c-calloc 48 1)) (pl (c-calloc 56 1)) (tl (c-calloc 16 24)) (gk (c-calloc 16 32)) (kr (c-calloc 32 1)) (go (c-calloc 40 1)))"
+      "    (pu32! ao 0 1008981770) (pu32! ao 4 1063675494) (pu32! ao 8 1065353216) (pu32! ao 12 841731191)"
+      "    (pu32! ao 16 1008981770) (pu32! ao 20 1065353216) (pu32! ao 24 1036831949) (pu32! ao 28 1008981770)"
+      "    (ffi-write-i64 ao 32 1) (pu32! ao 40 1)"
+      "    (chk! \"sh adam v3 valid (b2=1, tw=1)\" (fx= (sh-av 0 ao 48 1) 1))"
+      "    ;; FLT_MAX * 1.0f valid vs FLT_MAX * (1+ulp) overflows to Inf -> rejected."
+      "    (pu32! ao 0 2139095039) (pu32! ao 16 1065353216) (chk! \"sh adam FLT_MAX*1.0 ok\" (fx= (sh-av 0 ao 48 1) 1))"
+      "    (pu32! ao 16 1065353217) (chk! \"sh adam FLT_MAX*(1+ulp) ovf reject\" (fx= (sh-av 0 ao 48 1) 0))"
+      "    (pu32! ao 0 1008981770) (pu32! ao 16 1008981770)"
+      "    (pu32! ao 40 2) (chk! \"sh adam v3 bad flags\" (fx= (sh-av 0 ao 48 1) 0))"
+      "    (pu32! pl 0 300) (pu32! pl 4 200) (pu32! pl 8 128) (pu32! pl 12 1) (pu32! pl 16 2)"
+      "    (chk! \"sh plan_state + fill_blocks\" (and (fx= (sh-ps pl 56) 0) (fx= (ffi-read-i64 pl 32) 3)"
+      "                                             (fx= (sh-fb pl 56 tl 384) 0) (fx> (ffi-read-i64 pl 40) 0)))"
+      "    ;; Hostile cnt > tiles/24 and world=0 must fail closed with -2 (never SIGILL)."
+      "    (ffi-write-i64 pl 32 100) (chk! \"sh fill_blocks hostile cnt\" (fx= (sh-fb pl 56 tl 384) -2))"
+      "    (ffi-write-i64 pl 32 1) (pu32! pl 16 0) (chk! \"sh fill_blocks world=0\" (fx= (sh-fb pl 56 tl 384) -2))"
+      "    (pu32! kr 0 64) (pu32! kr 4 64) (pu32! kr 8 64) (pu32! kr 20 1)"
+      "    (chk! \"sh gemm cache miss -> ct=70\" (and (fx= (sh-gp gk 512 kr 32 go 40) 0) (fx= (ffi-read-u32 go 8) 70)))"
+      "    (c-free ao) (c-free pl) (c-free tl) (c-free gk) (c-free kr) (c-free go))"
+      "  (print \"[PASS] Direct C-ABI: rt_cuda_shampoo_leaves (12 leaves)\") t)"
+      "(def- test-mxfp4! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 16 1)) (tm (c-calloc 1224 1)) (pr (c-calloc 2 48)))"
+      "    (pstr! sb \"sm_80\" 0) (chk! \"mx sm_80\" (fx= (mx-sm sb 5) 1))"
+      "    (pstr! sb \"sm_75\" 0) (chk! \"mx sm_75 reject\" (fx= (mx-sm sb 5) 0))"
+      "    ;; Insert 80 distinct pointers into 64-entry O(1) hash-indexed FIFO ring."
+      "    (fill-tm! tm 0)"
+      "    (chk! \"mx tm evicted slot 0\" (fx= (mx-ltm tm 1224 4096 8 32) 0))"
+      "    (chk! \"mx tm kept slot 79\" (fx= (mx-ltm tm 1224 (fx* 80 4096) 8 32) 16))"
+      "    (chk! \"mx tm wrong E reject\" (fx= (mx-ltm tm 1224 (fx* 80 4096) 9 32) 0))"
+      "    (chk! \"mx tm=0 reject\" (fx= (mx-rtm tm 1224 999999 0 (fxor (fxshl 8 32) 32)) 0))"
+      "    ;; Corrupted ht slot > 64 must return 0 safely (no SIGILL)."
+      "    (ffi-write-u8 tm 1096 200) (chk! \"mx corrupt ht safe\" (fx= (mx-ltm tm 1224 0 8 32) 0))"
+      "    ;; Large N MoE grid must not truncate gx > 2^20."
+      "    (let ((pk (mx-mg 7 4 8 8388608 1024 16)))"
+      "      (chk! \"mx moe_grid large N exact\" (fx= (fxand pk 4294967295) 2097152)))"
+      "    ;; Overlap wrap saturation."
+      "    (ffi-write-i64 pr 0 -4096) (ffi-write-i64 pr 8 8192) (ffi-write-i64 pr 16 8192) (ffi-write-i64 pr 24 8192)"
+      "    (ffi-write-i64 pr 32 1) (pu32! pr 40 9) (pu32! pr 44 3)"
+      "    (ffi-write-i64 pr 48 -2048) (ffi-write-i64 pr 56 4096) (ffi-write-i64 pr 64 4096) (ffi-write-i64 pr 72 4096)"
+      "    (ffi-write-i64 pr 80 2) (pu32! pr 88 9) (pu32! pr 92 3)"
+      "    (chk! \"mx overlap wrap\" (fx= (mx-ov pr 96) 1))"
+      "    (c-free sb) (c-free tm) (c-free pr))"
+      "  (print \"[PASS] Direct C-ABI: rt_cuda_mxfp4_leaves (O(1) tm hash-ring, overlap, moe_grid)\") t)"
+      "(def- test-cgpatch! () -> bool (!io !ffi)"
+      "  (let ((o8 (c-calloc 8 1)) (iv (c-calloc 4 24)) (sm (c-calloc 8 8)) (am (c-calloc 8 8)) (ha (c-calloc 8 1))"
+      "        (ms (c-calloc 40 1)) (ds (c-calloc 2 32)) (ok (c-calloc 2 1))"
+      "        (si (c-calloc 3 24)) (so (c-calloc 3 24)) (ar (c-calloc 256 1)))"
+      "    (chk! \"cgp closed_range UINT64_MAX len=1 ok\" (and (fx= (cgp-cr -1 1 o8 8) 1) (fx= (ffi-read-i64 o8 0) -1)))"
+      "    (chk! \"cgp closed_range UINT64_MAX len=2 ovf\" (fx= (cgp-cr -1 2 o8 8) 0))"
+      "    (chk! \"cgp grow_cap INT_MAX/2+1 reject\" (fx= (cgp-gc 1073741824 24 64) -1))"
+      "    (ffi-write-i64 ms 8 64) (pu32! ms 20 4) (ffi-write-i64 ms 24 16) (ffi-write-i64 ms 32 3)"
+      "    (chk! \"cgp memset extent\" (and (fx= (cgp-me ms 40 o8 8) 1) (fx= (ffi-read-i64 o8 0) 192)))"
+      "    ;; Adversarial false-positive-left + non-slab separate alive_max/has_alive + q_lo==0 [0,10]."
+      "    (ffi-write-i64 iv 0 100) (ffi-write-i64 iv 8 200) (pu32! iv 16 3)"
+      "    (ffi-write-i64 iv 24 0) (ffi-write-i64 iv 32 10) (pu32! iv 40 0)"
+      "    (ffi-write-i64 iv 48 75) (ffi-write-i64 iv 56 90) (pu32! iv 64 2)"
+      "    (ffi-write-i64 iv 72 70) (ffi-write-i64 iv 80 80) (pu32! iv 88 1)"
+      "    (chk! \"cgp sort+build non-slab\" (and (fx= (cgp-si iv 96 4) 1) (fx= (cgp-bm iv 96 sm 64 4 4) 1)"
+      "                                         (fx= (cgp-ba iv 96 am 64 ha 8) 1)))"
+      "    (chk! \"cgp match q=65 miss\" (fx= (cgp-mt iv 96 sm 64 4 65) -1))"
+      "    (chk! \"cgp match q=77 hits idx 1\" (fx= (cgp-mt iv 96 sm 64 4 77) 1))"
+      "    (chk! \"cgp overlap_pos [72,95] kills leaf 1 then 2\" (and (fx= (cgp-fop iv 96 am 64 72 95) 1)"
+      "                                                             (fx= (cgp-kl am 64 ha 8 1) 1)"
+      "                                                             (fx= (cgp-fop iv 96 am 64 72 95) 2)"
+      "                                                             (fx= (cgp-kl am 64 ha 8 2) 1)"
+      "                                                             (fx= (cgp-fop iv 96 am 64 72 95) -1)))"
+      "    (chk! \"cgp overlap_zero [0,5] hits leaf 0\" (and (fx= (cgp-foz iv 96 ha 8 5) 0)"
+      "                                                    (fx= (cgp-kl am 64 ha 8 0) 1)"
+      "                                                    (fx= (cgp-foz iv 96 ha 8 5) -1)))"
+      "    ;; Hostile negative-length & inverted-query direct C-ABI checks (0 SIGILL traps)."
+      "    (chk! \"cgp hostile neg len & inv query\" (and (fx= (cgp-fop iv -1 am 64 10 20) -1)"
+      "                                                 (fx= (cgp-fop iv 96 am 64 50 10) -1)"
+      "                                                 (fx= (cgp-ba iv 96 am 64 ha -1) 0)"
+      "                                                 (fx= (cgp-kl am 64 ha -1 0) 0)"
+      "                                                 (fx= (cgp-vc ds -1 iv 96 ok 2) -1)"
+      "                                                 (fx= (cg-take o8 -1 1 1) -1)"
+      "                                                 (fx= (sh-rd o8 -1 0 0) 0)"
+      "                                                 (fx= (fa-cc o8 -1 1) -1)"
+      "                                                 (fx= (mx-ltm o8 -1 1 1 1) 0)))"
+      "    ;; Hostile huge nbuf in index_sites must fail closed."
+      "    (ffi-write-i64 ar 0 536870912) (chk! \"cgp index hostile nbuf -> -1\" (fx= (cgp-ix si 72 so 72 ar 256) -1))"
+      "    (c-free o8) (c-free iv) (c-free sm) (c-free am) (c-free ha) (c-free ms) (c-free ds) (c-free ok) (c-free si) (c-free so) (c-free ar))"
+      "  (print \"[PASS] Direct C-ABI: rt_cuda_cg_patch_leaves (15 leaves, zero-stack segtree)\") t)"
+      "(def main () -> i64 (!io !ffi)"
+      "  (test-graph!) (test-flash!) (test-shampoo!) (test-mxfp4!) (test-cgpatch!)"
+      "  (print \"W4A_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 host parity + Clang trapping UBSan harness (65,536-entry exhaustive F16/BF16 codec parity + host APIs).
+(def- ubsan-host-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include \"ext/ml/rt_cuda_shampoo.h\""
+      "static uint32_t ref_f16_to_f32(uint16_t h) {"
+      "  unsigned exp = (h >> 10) & 31u, frac = h & 1023u;"
+      "  if (!exp) { float v = ldexpf((h & 0x8000u) ? -(float)frac : (float)frac, -24); return rt_shampoo_f32_bits(v); }"
+      "  return ((uint32_t)(h & 0x8000u) << 16) | ((exp == 31u ? 255u : exp + 112u) << 23) | (frac << 13);"
+      "}"
+      "static uint16_t ref_narrow(uint32_t n, rt_shampoo_dtype_t dt) {"
+      "  uint32_t ab = n & 0x7fffffffu;"
+      "  if (dt == RT_SHAMPOO_BF16) { if (ab > 0x7f800000u) return 0x7fffu; return (uint16_t)((n + 0x7fffu + ((n >> 16) & 1u)) >> 16); }"
+      "  uint16_t sign = (uint16_t)((n >> 16) & 0x8000u);"
+      "  int exp = (int)(ab >> 23) - 127; uint32_t frac = n & 0x7fffffu;"
+      "  if (exp == 128 && frac) return 0x7fffu;"
+      "  if (exp > 15) return (uint16_t)(sign | 0x7c00u);"
+      "  if (exp < -25) return sign;"
+      "  if (exp < -14) { unsigned sh = (unsigned)(-exp - 1); uint32_t m = frac | 0x800000u;"
+      "    return (uint16_t)(sign | ((m + (1u << (sh - 1)) - 1u + ((m >> sh) & 1u)) >> sh)); }"
+      "  return (uint16_t)(sign | (((uint32_t)(exp + 15) << 10) + ((frac + 0xfffu + ((frac >> 13) & 1u)) >> 13)));"
+      "}"
+      "int main(void) {"
+      "  for (uint32_t h = 0; h <= 0xffffu; ++h) {"
+      "    uint16_t u = (uint16_t)h;"
+      "    uint32_t g16 = rt_shampoo_f32_bits(rt_shampoo_read(&u, 0, RT_SHAMPOO_F16));"
+      "    if (g16 != ref_f16_to_f32(u)) { fprintf(stderr, \"F16 mismatch h=%u got=%08x want=%08x\\n\", h, g16, ref_f16_to_f32(u)); return 1; }"
+      "    uint32_t gbf = rt_shampoo_f32_bits(rt_shampoo_read(&u, 0, RT_SHAMPOO_BF16));"
+      "    if (gbf != ((uint32_t)u << 16)) { fprintf(stderr, \"BF16 mismatch h=%u\\n\", h); return 2; }"
+      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(g16), RT_SHAMPOO_F16) != ref_narrow(g16, RT_SHAMPOO_F16)) return 3;"
+      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(gbf), RT_SHAMPOO_BF16) != ref_narrow(gbf, RT_SHAMPOO_BF16)) return 4;"
+      "  }"
+      "  static const uint32_t edges[] = { 0u, 0x80000000u, 0x33000000u, 0x33800000u, 0x387fffffu, 0x38800000u,"
+      "    0x477fefffu, 0x477ff000u, 0x7f7fffffu, 0x7f800000u, 0xff800000u, 0x7fc00001u, 0xffc00001u, 0x3f808000u, 0x3f818000u };"
+      "  for (size_t i = 0; i < sizeof(edges)/sizeof(edges[0]); ++i) {"
+      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(edges[i]), RT_SHAMPOO_F16) != ref_narrow(edges[i], RT_SHAMPOO_F16)) return 5;"
+      "    if (rt_shampoo_narrow(rt_shampoo_bits_f32(edges[i]), RT_SHAMPOO_BF16) != ref_narrow(edges[i], RT_SHAMPOO_BF16)) return 6;"
+      "  }"
+      "  float w[4] = {1.f, -2.f, 3.f, -4.f}, g[4] = {0.25f, -0.5f, 0.75f, -1.f}, m[4] = {0}, v[4] = {0};"
+      "  rt_adam_clippy_v3_options_t o = {{0.01f, 0.9f, 1.0f, 1e-8f, 0.01f, 1.0f, 0.1f, 0.01f, 1u}, RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0u};"
+      "  if (rt_cpu_adam_clippy_v3_step(w, NULL, g, m, v, NULL, 4u, RT_SHAMPOO_F32, &o) != RT_SHAMPOO_OK) return 7;"
+      "  rt_cuda_shampoo_state_t *st = NULL;"
+      "  if (rt_shampoo_state_init(&st, NULL, 4u, 4u, 2u, 0u, 1u) != RT_SHAMPOO_OK || !st) return 8;"
+      "  float sw[16], sg[16]; for (int i = 0; i < 16; ++i) { sw[i] = (float)(i + 1) * 0.1f; sg[i] = (float)((i % 5) - 2) * 0.25f; }"
+      "  rt_shampoo_options_t so = {0.01f, 0.9f, 0.99f, 1e-6f, 0.01f, RT_SHAMPOO_ADAM, 0u};"
+      "  if (rt_cpu_shampoo_step(st, sw, sg, &so) != RT_SHAMPOO_OK) { rt_shampoo_state_destroy(st); return 9; }"
+      "  rt_shampoo_state_destroy(st);"
+      "  /* 100,000-op 120-unique-handle regression exercising REAL rt_cuda_flash_capture_slots from rt_cuda_flash_attn.h."
+      "   * With U=120 (< 128), removing the n >= 2 * flash_sorted_n guard compacts every op (~100K times, O(U log U)/op);"
+      "   * with the guard, capacity doubles once to 256 and compacts only once per 136 handles (~5,882 times, O(log U)). */"
+      "  RtState *fst = (RtState *)calloc(1, sizeof(*fst));"
+      "  if (!fst) return 10;"
+      "  fst->cu.is_capturing = true; fst->cu.capturing_gid = 1;"
+      "  RtCudaGraph *fcg = &fst->cgraphs[1];"
+      "  uint64_t compactions = 0, batch[8];"
+      "  char fec[32] = {0}, feb[128] = {0};"
+      "  for (uint64_t op = 0; op < 100000u; ++op) {"
+      "    for (int k = 0; k < 8; ++k) batch[k] = 1000u + ((op * 8u + (uint64_t)k) % 120u);"
+      "    size_t prev_n = fcg->n_flash_handles;"
+      "    if (!rt_cuda_flash_capture_slots(fst, batch, 8, fec, feb, sizeof(feb))) { free(fcg->flash_handles); free(fst); return 11; }"
+      "    if (fcg->n_flash_handles <= prev_n) compactions++;"
+      "  }"
+      "  int64_t final_u = w4a_fa_capture_compact((uint8_t *)fcg->flash_handles, (int64_t)(fcg->flash_handle_capacity * 8u), (int64_t)fcg->n_flash_handles);"
+      "  size_t final_cap = fcg->flash_handle_capacity;"
+      "  free(fcg->flash_handles); free(fst);"
+      "  if (final_cap > 256u || compactions > 7000u || final_u != 120) return 12;"
+      "  printf(\"W4A_UBSAN_PARITY_OK\\n\"); return 0; }"
+    )
+    "\n"))
+
+;; Compiles and executes the Pure-Alien direct C-ABI driver against all 5 leaf .o files.
+(def- run-direct-cabi! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((al (find-tool "alien"))
+         (drv-aln (sh/path-join tmp "w4a_direct_driver.aln"))
+         (drv-o (sh/path-join tmp "w4a_direct_driver.o"))
+         (drv-bin (sh/path-join tmp "w4a_direct_driver"))
+         (_w (write-file drv-aln (cat (driver-preamble) "\n" (driver-graph-flash-src) "\n" (driver-shampoo-mx-cgp-src) "\n")))
+         (r1 (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+         (_c1 (chk! (cat "compile direct C-ABI driver: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0)))
+         (r2 (sh/exec-cmd (append (list cc "-O2" drv-o) (append objs (list "-o" drv-bin "-lm"))) ""))
+         (_c2 (chk! (cat "link direct C-ABI driver: " (at r2 2)) (fx= (at r2 0) 0)))
+         (r3 (sh/exec-cmd (list drv-bin) "")))
+    (print (s/rstrip-nl (at r3 1)))
+    (chk! (cat "run direct C-ABI driver: " (at r3 2))
+          (and (fx= (at r3 0) 0) (s/contains (at r3 1) "W4A_DIRECT_CABI_OK")))))
+
+;; Verifies that compiling a PTX C11 TU (-DALIEN_ML_HAVE_GENERATED_PTX) without -DALIEN_ML_HAVE_W4A_LEAVES fails closed via #error.
+(def- assert-no-w4a-fails! ((cc str) (tmp str) (tag str) (src str) (needle str)) -> bool (!fs !exec)
+  (let* ((c-path (sh/path-join tmp (cat "neg_" tag ".c")))
+         (o-path (sh/path-join tmp (cat "neg_" tag ".o")))
+         (_w (write-file c-path src))
+         (r (sh/exec-cmd (list cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" "-Iext/ml/build"
+                               "-DALIEN_ML_HAVE_GENERATED_PTX" "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES"
+                               "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                               "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                               "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                               "-DALIEN_ML_HAVE_W5A_LEAVES" "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                               "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-DALIEN_ML_HAVE_W4D_LEAVES"
+                               "-DALIEN_ML_HAVE_W4E_LEAVES" "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES" "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES" "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES" "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES" "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES" "-c" c-path "-o" o-path) ""))
+         (diag (cat (at r 1) (at r 2))))
+    (chk! (cat "expected #error on PTX build without -DALIEN_ML_HAVE_W4A_LEAVES for " tag ", got rc=" (str (at r 0)) " diag=" diag)
+          (and (not (fx= (at r 0) 0))
+               (s/contains diag "ALIEN_ML_HAVE_W4A_LEAVES")
+               (s/contains diag needle)))))
+
+;; Maps each path to its basename for duplicate-object filtering.
+(def- obj-basenames ((xs (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs) (reverse acc) (obj-basenames (cdr xs) (cons (sh/basename (car xs)) acc))))
+
+;; Drops flags whose basename matches skip-names (or duplicate -DALIEN_ML_HAVE_W4A_LEAVES) so freshly audited W4A objs link once.
+(def- filter-non-w4a-flags ((xs (list str)) (skip-names (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null xs)
+    (reverse acc)
+    (let* ((x (car xs))
+           (drop (or (equal x "-DALIEN_ML_HAVE_W4A_LEAVES")
+                     (and (s/ends-with x ".o") (not (null (member (sh/basename x) skip-names)))))))
+      (filter-non-w4a-flags (cdr xs) skip-names (if drop acc (cons x acc))))))
+
+;; Compiles and executes the Clang trapping UBSan host parity harness + fail-closed #error negative checks.
+(def- run-ubsan-and-neg! ((tmp str) (cc str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let* ((clang (sh/which "clang"))
+         (uc (sh/path-join tmp "w4a_ubsan_host.c"))
+         (ub (sh/path-join tmp "w4a_ubsan_host"))
+         (_w (write-file uc (ubsan-host-src)))
+         (san-cc (if (stringp clang) (str clang) cc))
+         (san-fl (if (stringp clang)
+                   (list "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                   (list "-O1")))
+         (w2f (filter-non-w4a-flags (rb/w2-leaf-flags "." tmp) (obj-basenames objs nil) nil))
+         (r1 (sh/exec-cmd (append (list san-cc "-std=c11" "-O1" "-Wall" "-Wextra" "-Werror"
+                                        "-I." "-Iext/ml" "-DALIEN_ML_HAVE_W4A_LEAVES")
+                                  (append san-fl (append w2f (append (list uc) (append objs (list "-o" ub "-pthread" "-ldl" "-lm")))))) ""))
+         (_c1 (chk! (cat "compile UBSan parity harness: " (at r1 2)) (fx= (at r1 0) 0)))
+         (r2 (sh/exec-cmd (list ub) ""))
+         (_c2 (chk! (cat "run UBSan parity harness: " (at r2 1) (at r2 2))
+                    (and (fx= (at r2 0) 0) (s/contains (at r2 1) "W4A_UBSAN_PARITY_OK")))))
+    ;; Negative check: omitting -DALIEN_ML_HAVE_W4A_LEAVES MUST fail closed with #error.
+    (assert-no-w4a-fails! cc tmp "shampoo" "#include \"ext/ml/rt_cuda_shampoo.h\"\n" "rt_cuda_shampoo.h")
+    (assert-no-w4a-fails! cc tmp "cgpatch" "#include \"ext/ml/rt_cuda_cg_patch.h\"\n" "rt_cuda_cg_patch.h")
+    (assert-no-w4a-fails! cc tmp "mxfp4" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_mxfp4.h\"\n" "rt_cuda_mxfp4.h")
+    (assert-no-w4a-fails! cc tmp "flash" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_flash_attn.h\"\n" "rt_cuda_flash_attn.h")
+    (assert-no-w4a-fails! cc tmp "graph" "#include \"ext/ml/rt_common.h\"\n#include \"ext/ml/rt_cuda_graph.h\"\n" "rt_cuda_graph.h")
+    (assert-no-w4a-fails! cc tmp "rt" "#include \"ext/ml/alien_ml_rt.c\"\n" "ALIEN_ML_HAVE_W4A_LEAVES")
+    (print (cat "[PASS] " (if (stringp clang) "Clang trapping UBSan" "C11")
+                " exhaustive 65,536-entry F16/BF16 parity + AdamClippy V3/Shampoo + 6 fail-closed #error negative checks"))
+    t))
+
+;; Entrypoint: builds & audits all 5 W4A leaves, audits libalien_ml_rt.so, runs direct C-ABI & UBSan parity suites.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang"))))
+    (chk! "C compiler required" (stringp cc))
+    (sh/with-temp-dir "m18_w4a_fs"
+      (lambda ((raw-tmp str))
+        (let* ((cr (fs-safe/realpath-m raw-tmp))
+               (tmp (if (car cr) (cdr cr) raw-tmp))
+               (un (sh/exec-cmd (list "uname" "-s") ""))
+               (darwin (and (fx= (at un 0) 0) (equal (s/trim (at un 1)) "Darwin")))
+               (w4a-r (rb/emit-ptx-overlays-into "." tmp "w4a"))
+               (_ok (chk! (str (cdr w4a-r)) (eq (car w4a-r) 'ok)))
+               (objs (cdr (cdr w4a-r)))
+               (leaf-syms (audit-leaf-objs! objs darwin nil)))
+          (print (cat "[PASS] Built & verified 5 W4A leaf objects (0 UND, " (str (len leaf-syms)) " hidden globals)"))
+          (audit-so-no-leaks! leaf-syms)
+          (run-direct-cabi! tmp (str cc) objs)
+          (run-ubsan-and-neg! tmp (str cc) objs)
+          ;; Space-safe path check + individual PTX --only selector check in lib/ml/runtime_build.aln.
+          (let* ((sp-dir (sh/path-join tmp "w4a dir with space"))
+                 (_mk (sh/mkdir-p sp-dir))
+                 (sp-r (rb/emit-ptx-overlays-into "." sp-dir "w4a"))
+                 (_sp-ok (chk! (cat "space-safe w4a build: " (str (cdr sp-r))) (eq (car sp-r) 'ok)))
+                 (sp-objs (cdr (cdr sp-r)))
+                 (_sp-f (chk! "space-safe .o path intact" (and (fx= (len sp-objs) 5) (sh/file-p (car sp-objs)))))
+                 (pa-dir (sh/path-join tmp "only_paged"))
+                 (_mk2 (sh/mkdir-p pa-dir))
+                 (pa-r (rb/emit-ptx-overlays-into "." pa-dir "paged-attn"))
+                 (_pa-ok (chk! (cat "individual --only paged-attn: " (str (cdr pa-r)))
+                               (and (eq (car pa-r) 'ok) (not (null (member "-DALIEN_ML_HAVE_GENERATED_PTX" (cdr pa-r))))))))
+            (print "[PASS] runtime_build space-safe path & individual --only paged-attn PTX selector")))))
+    (print "M18_W4A_GRAPH_FLASH_SHAMPOO_FS_OK")
+    0))

@@ -1,0 +1,567 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/cuda_leaves/m18_w3d_streams_tp4_ep8_skinny_fs_test.aln
+;;; Direct Pure-Alien C-ABI, bit-exact parity, adversarial overflow/bounds, nm -u,
+;;; required libalien_ml_rt.{so,dylib} defined-leaf-global leak check, fail-closed #error check,
+;;; and Clang trapping UBSan host-integration suite for Wave 3 Lane D freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_streams_leaves.aln (stm_as_*)
+;;;   - ext/ml/kernels/rt_llama3_tp4_leaves.aln (l3tp_as_*)
+;;;   - ext/ml/kernels/rt_ep8_train_leaves.aln (ep8_as_*)
+;;;   - ext/ml/kernels/rt_skinny_gemm_leaves.aln (sk_as_*)
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_str_pure_helpers :only (dynsym-lines->map))
+
+;; Asserts ok is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w3d_streams_tp4_ep8_skinny_fs_test FAIL: " msg))))
+
+;; Parses global defined symbol names from nm -g --defined-only output lines (strips leading '_' on Darwin).
+(def- collect-nm-syms ((lines (list str)) (darwin bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let* ((ws (s/split-ws (car lines)))
+           (n (length ws)))
+      (if (and (fx>= n 3) (equal (nth 1 ws) "T"))
+        (let* ((raw (nth 2 ws))
+               (sym (if (and darwin (s/starts-with raw "_")) (sub raw 1 (len raw)) raw)))
+          (collect-nm-syms (cdr lines) darwin (cons sym acc)))
+        (collect-nm-syms (cdr lines) darwin acc)))))
+
+;; Builds a freestanding Typed Alien-S leaf object, verifies nm -u == 0, and returns (cons out-o global-syms).
+(def- build-and-audit-leaf! ((tmp str) (src str) (qdef str) (name str) (darwin bool)) -> (pair str (list str)) (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                               "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                               "--out" out-o "--alien" al "--verifier" vf) "")))
+    (chk! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((nm (sh/which "nm")))
+      (chk! (cat "nm required for " name) (stringp nm))
+      (let* ((nu (sh/exec-cmd (list (str nm) "-u" out-o) ""))
+             (_u0 (chk! (cat "nm -u rc for " name) (fx= (at nu 0) 0)))
+             (_u1 (chk! (cat "nm -u non-empty for " name ": " (at nu 1)) (fx= (len (s/trim (at nu 1))) 0)))
+             (nd (sh/exec-cmd (if darwin (list (str nm) "-gU" out-o) (list (str nm) "-g" "--defined-only" out-o)) ""))
+             (_d0 (chk! (cat "nm defined globals rc for " name) (fx= (at nd 0) 0)))
+             (syms (collect-nm-syms (s/split-lines (at nd 1)) darwin nil))
+             (_d1 (chk! (cat "no global T symbols found in " name) (fx> (length syms) 0))))
+        (cons out-o syms)))))
+
+;; Verifies zero syms leak into dynsym-map in O(N).
+(def- check-no-leaks-loop! ((syms (list str)) (dynsym-map (map str bool))) -> bool
+  (if (null syms)
+    t
+    (progn
+      (chk! (cat "libalien_ml_rt leaks defined leaf symbol: " (car syms))
+            (null (get dynsym-map (car syms))))
+      (check-no-leaks-loop! (cdr syms) dynsym-map))))
+
+;; Verifies every symbol in syms is present in def-map (confirming every archive member was linked in).
+(def- check-all-linked-loop! ((so str) (syms (list str)) (def-map (map str bool))) -> bool
+  (if (null syms)
+    t
+    (progn
+      (chk! (cat so " missing linked archive member symbol: " (car syms))
+            (not (null (get def-map (car syms)))))
+      (check-all-linked-loop! so (cdr syms) def-map))))
+
+;; Audits one shared library for 0 exported W3D leaf symbols (and when check-linked is true, verifies every leaf
+;; symbol from all 4 member objects is linked into the private shared library first).
+(def- audit-one-so! ((so str) (all-syms (list str)) (darwin bool) (check-linked bool)) -> bool (!io !fs-ro !exec)
+  (let* ((nm (sh/which "nm"))
+         (_nm (chk! "nm required for dynsym audit" (stringp nm)))
+         (_lk (if check-linked
+                (let* ((rl (sh/exec-cmd (if darwin (list (str nm) "-U" so) (list (str nm) "--defined-only" so)) ""))
+                       (_rc (chk! (cat "nm defined-symbol audit exit 0 on " so) (fx= (at rl 0) 0)))
+                       (lmap (dynsym-lines->map (s/split-lines (at rl 1)) darwin (map))))
+                  (check-all-linked-loop! so all-syms lmap))
+                t))
+         (r (sh/exec-cmd (if darwin (list (str nm) "-gU" so) (list (str nm) "-D" "--defined-only" so)) ""))
+         (out (at r 1))
+         (dmap (dynsym-lines->map (s/split-lines out) darwin (map))))
+    (chk! (cat "nm dynamic symbol audit exit 0 on " so) (fx= (at r 0) 0))
+    (check-no-leaks-loop! all-syms dmap)
+    (chk! (cat so " leaks stm_as_") (not (s/contains out "stm_as_")))
+    (chk! (cat so " leaks l3tp_as_") (not (s/contains out "l3tp_as_")))
+    (chk! (cat so " leaks ep8_as_") (not (s/contains out "ep8_as_")))
+    (chk! (cat so " leaks sk_as_") (not (s/contains out "sk_as_")))
+    (print (cat "[OK] " so " exports 0 of " (str (length all-syms)) " W3D defined leaf global symbols"))
+    t))
+
+;; Builds a fresh private shared library in tmp force-loading ALL W3D archive members with .hide flags and audits BOTH
+;; it (self-contained on clean trees, proving all 4 member objects link and export 0) and ext/ml/build/libalien_ml_rt.
+(def- audit-so-no-leaks! ((tmp str) (cc str) (all-syms (list str)) (darwin bool)) -> bool (!io !fs !fs-ro !exec)
+  (chk! "expected 66 W3D defined leaf globals" (fx= (length all-syms) 66))
+  (let* ((ar (find-tool "alien-run"))
+         (adir (sh/path-join tmp "so_audit"))
+         (_md (sh/mkdir-p adir))
+         (wb (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--repo" "." "--out-dir" adir "--only" "w3d") ""))
+         (_wb (chk! (cat "build w3d archive for private .so audit: " (at wb 2)) (fx= (at wb 0) 0)))
+         (liba (sh/path-join adir "libml_w3d_leaves.a"))
+         (hide (s/split-lines (s/trim (read-file (cat liba ".hide")))))
+         (stub-c (sh/path-join adir "stub.c"))
+         (priv-so (sh/path-join adir (if darwin "libw3d_audit.dylib" "libw3d_audit.so")))
+         (_ws (write-file stub-c
+                          "extern long stm_as_clamp_prio(long,long,long); extern long l3tp_as_agree_meta3(long,long); extern long ep8_as_dequant_gx(long,long); extern long sk_as_abba_reps(long,long,long);\n__attribute__((visibility(\"default\"))) long w3d_probe(void){return (long)(stm_as_clamp_prio(0,-1,0)<=0)+(long)(l3tp_as_agree_meta3(1,1)>=0)+(long)(ep8_as_dequant_gx(4,128)>=0)+(long)(sk_as_abba_reps(4,4,4)>=0);}\n"))
+         (force-a (if darwin (list (cat "-Wl,-force_load," liba)) (list "-Wl,--whole-archive" liba "-Wl,--no-whole-archive")))
+         (lr (sh/exec-cmd (append (list cc "-std=c11" "-O1" "-fPIC" "-shared" "-fvisibility=hidden" stub-c)
+                                  (append force-a (append hide (list "-o" priv-so)))) ""))
+         (_lr (chk! (cat "build private w3d audit shared lib: " (at lr 2)) (fx= (at lr 0) 0)))
+         (_p (audit-one-so! priv-so all-syms darwin t))
+         (rt-so (if (sh/file-p "ext/ml/build/libalien_ml_rt.so")
+                  "ext/ml/build/libalien_ml_rt.so"
+                  "ext/ml/build/libalien_ml_rt.dylib")))
+    (if (sh/file-p rt-so) (audit-one-so! rt-so all-syms darwin nil) t)))
+
+;; Verifies fail-closed #error when compiling without -DALIEN_ML_HAVE_W3D_LEAVES (zero silent stubs).
+(def- check-fail-closed-guard! ((tmp str) (cc str)) -> bool (!io !fs !exec)
+  (let* ((probe (sh/path-join tmp "no_w3d_probe.c"))
+         (obj (sh/path-join tmp "no_w3d_probe.o"))
+         (_w (write-file probe "#include \"ext/ml/alien_ml_rt.c\"\n"))
+         (r (sh/exec-cmd (list cc "-std=c11" "-I." "-Iext/ml"
+                               "-DALIEN_ML_HAVE_NEON_GEMM_LEAVES" "-DALIEN_ML_HAVE_QDECODE_LEAVES" "-DALIEN_ML_HAVE_W2C_LEAVES"
+                               "-DALIEN_ML_HAVE_W2D_LEAVES" "-DALIEN_ML_HAVE_W2G_LEAVES"
+                               "-DALIEN_ML_HAVE_W2E_LEAVES" "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W2H_LEAVES"
+                               "-DALIEN_ML_HAVE_W4A_LEAVES" "-DALIEN_ML_HAVE_W5A_LEAVES"
+                               "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES" "-DALIEN_ML_HAVE_W3C_LEAVES"
+                               "-DALIEN_ML_HAVE_W7A_LEAVES" "-DALIEN_ML_HAVE_W7B_LEAVES" "-DALIEN_ML_HAVE_W7C_LEAVES"
+                               "-DALIEN_ML_HAVE_CUDA_KV_LEAVES" "-DALIEN_ML_HAVE_CPU_BF16_FFI_LEAVES" "-DALIEN_ML_HAVE_W6_PLAN_LEAVES" "-DALIEN_ML_HAVE_W7_CPUFUSED_LEAVES"
+                               "-DALIEN_ML_HAVE_W7_CUDA_OPS_LEAVES" "-DALIEN_ML_HAVE_W7_RT_LEAVES"
+                               "-DALIEN_ML_HAVE_W7_TBE_ANN_LEAVES" "-DALIEN_ML_HAVE_CUDA_RECSYS_FAST_LEAVES"
+                               "-DALIEN_ML_HAVE_W8B_CUDA_CORE_LEAVES" "-DALIEN_ML_HAVE_W8A_CUBLAS_LEAVES" "-DALIEN_ML_HAVE_W8C_DIST_LEAVES" "-DALIEN_ML_HAVE_C9E_LEAVES" "-DALIEN_ML_HAVE_DIST_LLM_LEAVES" "-DALIEN_ML_HAVE_W10A_PLAN_P2_LEAVES" "-DALIEN_ML_HAVE_W10B_PATH_CLUSTER_LEAVES" "-DALIEN_ML_HAVE_W10C_CUDA_ATTN_OPT_LEAVES" "-DALIEN_ML_HAVE_W10D_CUDA_SHAMPOO_CG_LEAVES" "-DALIEN_ML_HAVE_C7A_RT_LIB_LEAVES" "-DALIEN_ML_HAVE_C8B_LEAVES"
+                               "-DALIEN_ML_HAVE_W8F_SHAMPOO_PRETRAIN_LEAVES" "-DALIEN_ML_HAVE_W8E_IO_CKPT_LEAVES" "-DALIEN_ML_HAVE_W7_DLPACK_FEAT_LEAVES" "-DALIEN_ML_HAVE_W10_HOPPER_FLASH_LEAVES" "-DALIEN_ML_HAVE_C7B_LEAVES" "-DALIEN_ML_HAVE_W8D_NCCL_TP_EP_LEAVES" "-DALIEN_ML_HAVE_W11_CUDA_DIST_GRAPH_LEAVES"
+                               "-c" probe "-o" obj) "")))
+    (chk! "build without -DALIEN_ML_HAVE_W3D_LEAVES must fail closed with #error"
+          (and (not (fx= (at r 0) 0)) (s/contains (at r 2) "ALIEN_ML_HAVE_W3D_LEAVES")))
+    (print "[OK] Fail-closed #error verified when -DALIEN_ML_HAVE_W3D_LEAVES is unset")
+    t))
+
+;; Direct Pure-Alien C-ABI driver declarations and helpers.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c stm-verb \"stm_as_classify_verb\" ((v c-ptr) (n i64) (c i64)) -> i64)"
+      "(extern-c stm-op \"stm_as_parse_nccl_op\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c stm-prio \"stm_as_clamp_prio\" ((p i64) (g i64) (l i64)) -> i64)"
+      "(extern-c stm-tmo \"stm_as_parse_timeout_ms\" ((s c-ptr) (n i64) (td i64) (cur i64)) -> i64)"
+      "(extern-c stm-free \"stm_as_find_free_slot\" ((u c-ptr) (ul i64) (st i64) (lm i64)) -> i64)"
+      "(extern-c stm-dag \"stm_as_cap_dag_op\" ((d c-ptr) (dl i64) (op i64) (eid i64) (si i64) (io i64)) -> i64)"
+      "(extern-c stm-unj \"stm_as_cap_has_unjoined\" ((d c-ptr) (dl i64) (orig i64)) -> i64)"
+      "(extern-c stm-dedup \"stm_as_dedup_streams\" ((ip c-ptr) (il i64) (op c-ptr) (ol i64) (sk i64)) -> i64)"
+      "(extern-c stm-csv \"stm_as_parse_csv_u64\" ((c c-ptr) (cl i64) (n i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c stm-coll \"stm_as_plan_coll\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c stm-bar \"stm_as_plan_bucket_ar\" ((p c-ptr) (pl i64) (sc c-ptr) (scl i64) (b c-ptr) (bl i64)) -> i64)"
+      "(extern-c stm-bmeta \"stm_as_pack_bucket_meta\" ((i c-ptr) (il i64) (m c-ptr) (ml i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c stm-bf \"stm_as_plan_bucket_fsdp\" ((p c-ptr) (pl i64) (sc c-ptr) (scl i64) (b c-ptr) (bl i64)) -> i64)"
+      "(extern-c l3-verb \"l3tp_as_classify_verb\" ((v c-ptr) (n i64)) -> i64)"
+      "(extern-c l3-sh \"l3tp_as_shape_select\" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-fits \"l3tp_as_shape_fits\" ((s c-ptr) (sl i64) (w i64)) -> i64)"
+      "(extern-c l3-sd \"l3tp_as_shard_dims\" ((s c-ptr) (sl i64) (wbc i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-ml \"l3tp_as_matrix_layout\" ((n i64) (k i64) (e i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-cat \"l3tp_as_concat_plan\" ((p c-ptr) (pl i64) (c i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-norm \"l3tp_as_convert_norm_bf16\" ((r c-ptr) (rl i64) (d c-ptr) (dl i64) (c i64) (fc i64)) -> i64)"
+      "(extern-c l3-pt \"l3tp_as_fill_page_table\" ((o c-ptr) (ol i64) (b i64) (bl i64) (sp i64)) -> i64)"
+      "(extern-c l3-fnv \"l3tp_as_fnv1a_bytes\" ((sd i64) (d c-ptr) (n i64)) -> i64)"
+      "(extern-c l3-cl \"l3tp_as_conf_match_line\" ((l c-ptr) (ll i64) (k c-ptr) (kl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-stz \"l3tp_as_strtoll_nz\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c l3-os \"l3tp_as_oneshot_policy\" ((e c-ptr) (n i64) (w i64) (so i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c l3-sp \"l3tp_as_parse_splits\" ((s c-ptr) (n i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c ep8-verb \"ep8_as_classify_verb\" ((v c-ptr) (n i64) (nt i64)) -> i64)"
+      "(extern-c ep8-grow \"ep8_as_buf_grow\" ((n i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c ep8-dq \"ep8_as_dequant_gx\" ((n i64) (k i64)) -> i64)"
+      "(extern-c ep8-sim \"ep8_as_plan_simple\" ((r c-ptr) (rl i64) (s c-ptr) (sl i64) (p c-ptr) (pl i64)) -> i64)"
+      "(extern-c ep8-bp \"ep8_as_build_plan\" ((c c-ptr) (cl i64) (cnt c-ptr) (cnl i64) (sc c-ptr) (sl i64)) -> i64)"
+      "(extern-c sk-mode \"sk_as_parse_f32_mode\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c sk-bns \"sk_as_parse_budget_ns\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c sk-arch \"sk_as_swiglu_arch_ok\" ((s c-ptr) (n i64)) -> i64)"
+      "(extern-c sk-am \"sk_as_plan_argmax\" ((n i64) (v i64) (bf i64) (lp i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c sk-gm \"sk_as_plan_gemm\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c sk-f32 \"sk_as_plan_gemm_f32\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c sk-rope \"sk_as_plan_rope_qkv\" ((s i64) (hq i64) (hkv i64) (dh i64)) -> i64)"
+      "(extern-c sk-sw \"sk_as_plan_swiglu\" ((r c-ptr) (rl i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c sk-lt \"sk_as_plan_lt_desc\" ((kf i64) (m i64) (n i64) (k i64) (o c-ptr) (ol i64)) -> i64)"
+      "(extern-c sk-pput \"sk_as_plan_ht_put\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (idx i64)) -> i64)"
+      "(extern-c sk-pfnd \"sk_as_plan_find\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (t c-ptr) (tl i64)) -> i64)"
+      "(extern-c sk-ksync \"sk_as_km_ht_sync\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (op i64)) -> i64)"
+      "(extern-c sk-kfnd \"sk_as_km_find\" ((ks c-ptr) (kl i64) (ht c-ptr) (hl i64) (t c-ptr) (tl i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- put-str! ((p int) (s str) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i (len s)) (len s) (progn (ffi-write-u8 p i (byte s i)) (put-str! p s (fx+ i 1)))))")
+    "\n"))
+
+;; Direct C-ABI tests for Streams and Llama-3 TP4 leaves.
+(def- driver-stm-l3-src () -> str
+  (string-join
+    (list
+      "(def- fill-pairs! ((pairs int) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i 32) 0"
+      "    (let ((bi (fx* i 96)) (bo (fx+ (fx* i 96) 48)) (p (fx* (fx+ i 1) 4096)))"
+      "      (ffi-write-i64 pairs bi p) (ffi-write-i64 pairs (fx+ bi 8) 64) (ffi-write-i64 pairs (fx+ bi 16) 256)"
+      "      (ffi-write-i64 pairs (fx+ bi 24) 0) (ffi-write-i64 pairs (fx+ bi 32) 1) (ffi-write-i64 pairs (fx+ bi 40) 1)"
+      "      (ffi-write-i64 pairs bo p) (ffi-write-i64 pairs (fx+ bo 8) 64) (ffi-write-i64 pairs (fx+ bo 16) 256)"
+      "      (ffi-write-i64 pairs (fx+ bo 24) 0) (ffi-write-i64 pairs (fx+ bo 32) 1) (ffi-write-i64 pairs (fx+ bo 40) 1)"
+      "      (fill-pairs! pairs (fx+ i 1)))))"
+      "(def- test-streams! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 1 64)) (dag (c-calloc 1 1048)) (csvo (c-calloc 8 8))"
+      "        (pairs (c-calloc 128 48)) (sc (c-calloc 1 10240)) (bp (c-calloc 1 64)))"
+      "    (put-str! sb \"STREAM_SYNC\" 0)"
+      "    (chk! \"verb STREAM_SYNC eager\" (fx= (stm-verb sb 11 0) 5))"
+      "    (chk! \"verb STREAM_SYNC cap forbid\" (fx= (stm-verb sb 11 1) -2))"
+      "    (put-str! sb \"NCCL_ALLREDUCE_CAPTURE\" 0)"
+      "    (chk! \"verb AR_CAPTURE allowed in cap\" (fx= (stm-verb sb 22 1) 22))"
+      "    (put-str! sb \"mean\" 0) (chk! \"op mean==4\" (fx= (stm-op sb 4) 4))"
+      "    (put-str! sb \"avg\" 0) (chk! \"op avg==4\" (fx= (stm-op sb 3) 4))"
+      "    (chk! \"clamp prio\" (and (fx= (stm-prio -9 -5 0) -5) (fx= (stm-prio 3 -5 0) 0)))"
+      "    (put-str! sb \"0\" 0) (chk! \"timeout 0 eager ok\" (fx= (stm-tmo sb 1 0 5000) 0))"
+      "    (chk! \"timeout 0 teardown keep\" (fx= (stm-tmo sb 1 1 5000) 5000))"
+      "    ;; Capture DAG fork/join tracking."
+      "    (chk! \"dag reset\" (fx= (stm-dag dag 1048 0 0 0 0) 0))"
+      "    (chk! \"dag cap_set sid2\" (fx= (stm-dag dag 1048 1 0 2 0) 0))"
+      "    (chk! \"dag unjoined true\" (fx= (stm-unj dag 1048 0) 1))"
+      "    (chk! \"dag ev_rec e1 on sid2\" (fx= (stm-dag dag 1048 2 1 2 0) 0))"
+      "    (chk! \"dag wait e1 on orig\" (fx= (stm-dag dag 1048 3 1 0 1) 0))"
+      "    (chk! \"dag joined false\" (fx= (stm-unj dag 1048 0) 0))"
+      "    ;; CSV parser valid + trailing comma + extra count reject."
+      "    (put-str! sb \"10,20,30\" 0) (chk! \"csv 3 ok\" (and (fx= (stm-csv sb 8 3 csvo 64) 0) (fx= (ffi-read-i64-fx csvo 16) 30)))"
+      "    (put-str! sb \"10,20,\" 0) (chk! \"csv trailing comma\" (fx< (stm-csv sb 6 2 csvo 64) 0))"
+      "    (put-str! sb \"10,20,30\" 0) (chk! \"csv extra reject\" (fx< (stm-csv sb 8 2 csvo 64) 0))"
+      "    ;; Bucket AllReduce O(M log M) duplicate output rejection."
+      "    (fill-pairs! pairs 0)"
+      "    (chk! \"bucket 32 ok\" (and (fx= (stm-bar pairs 3072 sc 10240 bp 64) 0) (fx= (ffi-read-i64-fx bp 0) 32)))"
+      "    (ffi-write-i64 pairs (fx+ (fx* 31 96) 48) 4096)"
+      "    (chk! \"bucket dup out -> -5\" (fx= (stm-bar pairs 3072 sc 10240 bp 64) -5))"
+      "    (c-free sb) (c-free dag) (c-free csvo) (c-free pairs) (c-free sc) (c-free bp))"
+      "  (print \"[OK] Direct C-ABI Streams leaves (25 verbs, DAG, CSV, O(M log M) bucket validation)\") t)"
+      "(def- test-l3tp! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 1 64)) (sh (c-calloc 1 56)) (sd (c-calloc 1 104))"
+      "        (ml (c-calloc 1 40)) (pt (c-calloc 16 4)) (ln (c-calloc 1 64)) (kv (c-calloc 1 64)) (sp (c-calloc 10 4)))"
+      "    (put-str! sb \"LLAMA3_INIT\" 0) (chk! \"l3 verb INIT==1\" (fx= (l3-verb sb 11) 1))"
+      "    (put-str! sb \"full\" 0) (chk! \"shape full\" (and (fx= (l3-sh sb 4 sh 56) 1) (fx= (ffi-read-i64-fx sh 0) 80)))"
+      "    (chk! \"full fits TP=8\" (fx= (l3-fits sh 56 8) 1))"
+      "    (chk! \"full not TP=3\" (fx= (l3-fits sh 56 3) 0))"
+      "    (chk! \"shard_dims\" (and (fx= (l3-sd sh 56 (fxor 4 (fxor (fxshl 2 8) (fxshl 512 16))) sd 104) 1)"
+      "                            (fx= (ffi-read-i64-fx sd 0) 2048) (fx= (ffi-read-i64-fx sd 32) 32)))"
+      "    (chk! \"matrix_layout\" (and (fx= (l3-ml 2048 8192 0 ml 40) 1) (fx= (ffi-read-i64-fx ml 0) 8192)))"
+      "    (chk! \"page_table spec\" (and (fx= (l3-pt pt 64 4 4 1) 0) (fx= (ffi-read-u32 pt 20) 1)))"
+      "    (put-str! ln \"NCCL_SHM_DISABLE=0x1\\r\\n\" 0) (put-str! sb \"NCCL_SHM_DISABLE\" 0)"
+      "    (chk! \"conf_match_line\" (and (fx= (l3-cl ln 22 sb 16 kv 64) 1) (fx= (l3-stz kv 3) 1)))"
+      "    (put-str! sb \"-1,0,8,64\" 0) (chk! \"parse_splits ok\" (fx= (l3-sp sb 9 sp 40) 0))"
+      "    (put-str! sb \"65\" 0) (chk! \"parse_splits >64 reject\" (fx= (l3-sp sb 2 sp 40) -1))"
+      "    (c-free sb) (c-free sh) (c-free sd) (c-free ml) (c-free pt) (c-free ln) (c-free kv) (c-free sp))"
+      "  (print \"[OK] Direct C-ABI Llama-3 TP4 leaves (verbs, shapes, sharding, page table, conf/splits)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for EP8 MoE Train and Skinny-M GEMM leaves (incl. O(1) hash tables).
+(def- driver-ep8-sk-src () -> str
+  (string-join
+    (list
+      "(def- fill-cnt! ((cnt int) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i 32) 0 (progn (ffi-write-i32 cnt (fx* i 4) 3) (fill-cnt! cnt (fx+ i 1)))))"
+      "(def- fill-plans! ((pks int) (pht int) (i i64)) -> bool (!io !ffi)"
+      "  (if (fx>= i 128) t"
+      "    (let ((o (fx* i 40)))"
+      "      (ffi-write-i64 pks o (fx+ i 16)) (ffi-write-i64 pks (fx+ o 8) (fx* (fx+ i 1) 64))"
+      "      (ffi-write-i64 pks (fx+ o 16) 512) (ffi-write-i64 pks (fx+ o 24) 8) (ffi-write-i64 pks (fx+ o 32) 1)"
+      "      (chk! \"plan_ht_put\" (fx= (sk-pput pks 5120 pht 512 i) 0))"
+      "      (fill-plans! pks pht (fx+ i 1)))))"
+      "(def- test-ep8! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 1 64)) (dm (c-calloc 1 72)) (gr (c-calloc 2 8))"
+      "        (cfg (c-calloc 1 56)) (cnt (c-calloc 32 4)) (sc (c-calloc 1 53600)))"
+      "    (put-str! sb \"EP8T_MOE_EP_FWD\" 0) (chk! \"ep8 verb FWD==6\" (fx= (ep8-verb sb 15 40) 6))"
+      "    (chk! \"ep8 verb FWD bad argc\" (fx= (ep8-verb sb 15 10) -137))"
+      "    (chk! \"ep8 buf_grow(100)==125\" (and (fx= (ep8-grow 100 gr 16) 0) (fx= (ffi-read-i64-fx gr 8) 125)))"
+      "    (chk! \"ep8 dequant_gx ovf cap\" (fx= (ep8-dq 1000000000 1000000000) 65535))"
+      "    ;; Schedule builder: W=4, rank=1, E=8, E_local=2, all counts = 3 -> total_recv=24, c_max=12, batched=1."
+      "    (ffi-write-i64 cfg 0 4) (ffi-write-i64 cfg 8 1) (ffi-write-i64 cfg 16 8) (ffi-write-i64 cfg 24 2)"
+      "    (ffi-write-i64 cfg 32 256) (ffi-write-i64 cfg 40 512) (ffi-write-i64 cfg 48 1)"
+      "    (fill-cnt! cnt 0)"
+      "    (chk! \"ep8 build_plan ok\" (and (fx= (ep8-bp cfg 56 cnt 128 sc 53600) 0)"
+      "                                   (fx= (ffi-read-i64-fx sc 0) 24) (fx= (ffi-read-i64-fx sc 8) 12)"
+      "                                   (fx= (ffi-read-i64-fx sc 16) 1) (fx= (ffi-read-i64-fx sc 24) 8)))"
+      "    (ffi-write-i32 cnt 0 -1) (chk! \"ep8 build_plan neg count -> -2\" (fx= (ep8-bp cfg 56 cnt 128 sc 53600) -2))"
+      "    (c-free sb) (c-free dm) (c-free gr) (c-free cfg) (c-free cnt) (c-free sc))"
+      "  (print \"[OK] Direct C-ABI EP8 MoE Train leaves (verbs, dims, overflow-safe grids, schedule/spans)\") t)"
+      "(def- test-skinny! () -> bool (!io !ffi)"
+      "  (let ((sb (c-calloc 1 64)) (amp (c-calloc 1 64)) (grq (c-calloc 1 56)) (gpl (c-calloc 1 72))"
+      "        (frq (c-calloc 1 104)) (fpl (c-calloc 1 40)) (swr (c-calloc 1 72)) (swp (c-calloc 1 32))"
+      "        (ltd (c-calloc 1 104)) (pks (c-calloc 128 40)) (pht (c-calloc 256 2)) (ptg (c-calloc 1 40))"
+      "        (kks (c-calloc 512 48)) (kht (c-calloc 1024 2)) (ktg (c-calloc 1 48)))"
+      "    (put-str! sb \"sm_90a\" 0) (chk! \"arch sm_90a ok\" (fx= (sk-arch sb 6) 1))"
+      "    (put-str! sb \"sm_100a\" 0) (chk! \"arch sm_100a off\" (fx= (sk-arch sb 7) 0))"
+      "    (put-str! sb \"50\" 0) (chk! \"budget clamp min 100ms\" (fx= (sk-bns sb 2) 100000000))"
+      "    (put-str! sb \"999999999999999999999\" 0) (chk! \"budget sat 60s\" (fx= (sk-bns sb 21) 60000000000))"
+      "    (chk! \"argmax N=4,V=128256 ok\" (and (fx= (sk-am 4 128256 1 65536 amp 64) 1) (fx= (ffi-read-i64-fx amp 0) 63)))"
+      "    (chk! \"argmax V>INT_MAX reject\" (fx= (sk-am 4 2147483648 1 65536 amp 64) 0))"
+      "    (ffi-write-i64 grq 0 8) (ffi-write-i64 grq 8 8) (ffi-write-i64 grq 16 4096) (ffi-write-i64 grq 24 8192)"
+      "    (ffi-write-i64 grq 32 4) (ffi-write-i64 grq 40 2048) (ffi-write-i64 grq 48 4096)"
+      "    (chk! \"plan_gemm bf16 ok\" (and (fx= (sk-gm grq 56 gpl 72) 1) (fx= (ffi-read-i64-fx gpl 16) 256)))"
+      "    (ffi-write-i64 frq 0 1) (ffi-write-i64 frq 16 4096) (ffi-write-i64 frq 24 8192) (ffi-write-i64 frq 32 1)"
+      "    (ffi-write-i64 frq 40 4096) (ffi-write-i64 frq 48 4096) (ffi-write-i64 frq 56 1) (ffi-write-i64 frq 64 4096)"
+      "    (ffi-write-i64 frq 72 4096) (ffi-write-i64 frq 80 4096)"
+      "    (chk! \"plan_gemm_f32 gemv nt\" (and (fx= (sk-f32 frq 104 fpl 40) 1) (fx= (ffi-read-i64-fx fpl 0) 0)))"
+      "    (chk! \"plan_rope_qkv\" (fx= (sk-rope 64 32 8 128) 12))"
+      "    (ffi-write-i64 swr 0 1) (ffi-write-i64 swr 8 1) (ffi-write-i64 swr 16 1) (ffi-write-i64 swr 24 4096)"
+      "    (ffi-write-i64 swr 32 8192) (ffi-write-i64 swr 40 16384) (ffi-write-i64 swr 48 32) (ffi-write-i64 swr 56 1024) (ffi-write-i64 swr 64 512)"
+      "    (chk! \"plan_swiglu m32\" (and (fx= (sk-sw swr 72 swp 32) 1) (fx= (ffi-read-i64-fx swp 24) 1)))"
+      "    (chk! \"plan_lt_desc LT_ROW\" (and (fx= (sk-lt (fxor 2 (fxor (fxshl 1 8) (fxshl 1 9))) 64 256 128 ltd 104) 1)"
+      "                                      (fx= (ffi-read-i64-fx ltd 0) 1) (fx= (ffi-read-i64-fx ltd 24) 1)))"
+      "    ;; O(1) hash tables: insert all 128 plans and verify every lookup hits exact index."
+      "    (fill-plans! pks pht 0)"
+      "    (ffi-write-i64 ptg 0 115) (ffi-write-i64 ptg 8 6400) (ffi-write-i64 ptg 16 512) (ffi-write-i64 ptg 24 8) (ffi-write-i64 ptg 32 1)"
+      "    (chk! \"plan_find O(1) hit 99\" (fx= (sk-pfnd pks 5120 pht 512 ptg 40) 99))"
+      "    ;; O(1) km_ht_sync insert + rebuild."
+      "    (ffi-write-i64 kks 0 7) (ffi-write-i64 kks 8 42) (ffi-write-i64 kks 16 1) (ffi-write-i64 kks 24 65536) (ffi-write-i64 kks 32 128) (ffi-write-i64 kks 40 256)"
+      "    (chk! \"km_ht rebuild 1\" (fx= (sk-ksync kks 24576 kht 2048 -2) 0))"
+      "    (ffi-write-i64 ktg 0 7) (ffi-write-i64 ktg 8 42) (ffi-write-i64 ktg 16 1) (ffi-write-i64 ktg 24 65536) (ffi-write-i64 ktg 32 128) (ffi-write-i64 ktg 40 256)"
+      "    (chk! \"km_find O(1) hit 0\" (fx= (sk-kfnd kks 24576 kht 2048 ktg 48) 0))"
+      "    (c-free sb) (c-free amp) (c-free grq) (c-free gpl) (c-free frq) (c-free fpl) (c-free swr) (c-free swp)"
+      "    (c-free ltd) (c-free pks) (c-free pht) (c-free ptg) (c-free kks) (c-free kht) (c-free ktg))"
+      "  (print \"[OK] Direct C-ABI Skinny-GEMM leaves (arch/budget, argmax/gemm/f32/swiglu/lt, O(1) hash tables)\") t)"
+      "(def main () -> i64 (!io !ffi) (test-streams!) (test-l3tp!) (test-ep8!) (test-skinny!) (print \"W3D_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 Clang trapping UBSan host-integration & exhaustive bit-exact parity harness across all 4 modules.
+(def- ubsan-harness-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "static uint16_t ref_f32_bf16(float v) {"
+      "  uint32_t u = 0; memcpy(&u, &v, 4);"
+      "  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);"
+      "}"
+      "static int cmp_f32(const void *a, const void *b) {"
+      "  float x = *(const float *)a, y = *(const float *)b;"
+      "  return (x > y) - (x < y);"
+      "}"
+      "static void w3d_seeded_fuzz(void);"
+      "int main(void) {"
+      "  /* 1. Exhaustive bit-exact parity for ALL 65,536 IEEE-754 F16 patterns -> BF16 norm conversion! */"
+      "  for (uint32_t h = 0; h < 65536u; ++h) {"
+      "    uint16_t h16 = (uint16_t)h, out_b = 0;"
+      "    int exp = (h >> 10) & 31, mant = h & 1023;"
+      "    int64_t rc = l3tp_as_convert_norm_bf16((const uint8_t *)&h16, 2, (uint8_t *)&out_b, 2, 1, 2);"
+      "    if (exp == 31) { assert(rc == -1); continue; }"
+      "    assert(rc == 0);"
+      "    double dv = (exp == 0) ? ldexp((double)mant, -24) : ldexp((double)(1024 + mant), exp - 25);"
+      "    if (h & 0x8000u) dv = -dv;"
+      "    assert(out_b == ref_f32_bf16((float)dv));"
+      "  }"
+      "  /* 2. Bit-exact F32 -> BF16 norm conversion across 16,384 bit patterns incl. NaN/Inf reject. */"
+      "  uint32_t rng = 0x51a7f319u;"
+      "  for (int i = 0; i < 16384; ++i) {"
+      "    rng = rng * 1664525u + 1013904223u;"
+      "    uint32_t u = (i == 0) ? 0u : (i == 1) ? 0x80000000u : (i == 2) ? 0x3f808000u :"
+      "                 (i == 3) ? 0x3f818000u : (i == 4) ? 0x7f800000u : (i == 5) ? 0x7fc00001u : rng;"
+      "    float f = 0.0f; memcpy(&f, &u, 4); uint16_t out_b = 0;"
+      "    int64_t rc = l3tp_as_convert_norm_bf16((const uint8_t *)&u, 4, (uint8_t *)&out_b, 2, 1, 0);"
+      "    if (!isfinite(f)) { assert(rc == -1); } else { assert(rc == 0 && out_b == ref_f32_bf16(f)); }"
+      "  }"
+      "  /* 3. Bit-exact EP8 routing schedule & span-table parity on randomized W=8, E=32 counts. */"
+      "  { int W = 8, rank = 3, E = 32, El = 4, D = 256, I = 512;"
+      "    int32_t cnt[8 * 32];"
+      "    for (int i = 0; i < W * E; ++i) { rng = rng * 1664525u + 1013904223u; cnt[i] = (int32_t)((rng >> 16) % 7u); }"
+      "    RtEp8PlanCfg cfg = {W, rank, E, El, D, I, 1};"
+      "    RtEp8tSched sc; memset(&sc, 0, sizeof(sc));"
+      "    assert(ep8_as_build_plan((const uint8_t *)&cfg, sizeof(cfg), (const uint8_t *)cnt, sizeof(cnt), (uint8_t *)&sc, sizeof(sc)) == 0);"
+      "    int ref_r = 0, ref_cm = 0;"
+      "    for (int le = 0; le < El; ++le) {"
+      "      int s = 0; for (int p = 0; p < W; ++p) s += cnt[p * E + rank * El + le];"
+      "      ref_r += s; if (s > ref_cm) ref_cm = s;"
+      "      assert(sc.exp_offs[le + 1] == ref_r);"
+      "    }"
+      "    assert(sc.total_recv == ref_r);"
+      "    int exp_b = (El > 1 && ref_r > 0 && ref_cm > 0 && (int64_t)El * ref_cm <= (int64_t)ref_r * 4 + 256) ? 1 : 0;"
+      "    assert(sc.batched == exp_b && sc.c_max == (exp_b ? ref_cm : 0));"
+      "    int span_sum = 0; for (int64_t k = 0; k < sc.n_spans; ++k) span_sum += (int)sc.spans[k * 3 + 2];"
+      "    assert(span_sum == ref_r);"
+      "  }"
+      "  /* 4. Bit-exact sk_as_sort6_u32 parity across 1,000 random non-negative 6-float tuples. */"
+      "  for (int t = 0; t < 1000; ++t) {"
+      "    float a[6], b[6];"
+      "    for (int i = 0; i < 6; ++i) { rng = rng * 1664525u + 1013904223u; a[i] = b[i] = (float)(rng & 0xFFFFu) * 0.00125f; }"
+      "    assert(sk_as_sort6_u32((uint8_t *)a, sizeof(a)) == 0);"
+      "    qsort(b, 6, sizeof(float), cmp_f32);"
+      "    assert(memcmp(a, b, sizeof(a)) == 0);"
+      "  }"
+      "  /* 5. Bit-exact bucket AllReduce metadata packing parity (64 tensors out-of-place & inplace). */"
+      "  { uint64_t info[3 + 64 * 3], mhost[3 * 64 + 1]; RtStmMetaPlan mp; memset(&mp, 0, sizeof(mp));"
+      "    info[0] = 64; info[1] = 0; info[2] = 0x1000;"
+      "    uint64_t tot_w = 0;"
+      "    for (int i = 0; i < 64; ++i) {"
+      "      uint64_t nb = (uint64_t)((i + 1) * 16);"
+      "      info[3 + i * 3 + 0] = 0x100000ULL + (uint64_t)i * 4096ULL;"
+      "      info[3 + i * 3 + 1] = 0x200000ULL + (uint64_t)i * 4096ULL;"
+      "      info[3 + i * 3 + 2] = nb; tot_w += nb / 8u;"
+      "    }"
+      "    assert(stm_as_pack_bucket_meta((const uint8_t *)info, sizeof(info), (uint8_t *)mhost, sizeof(mhost), (uint8_t *)&mp, sizeof(mp)) == 0);"
+      "    assert(mp.word_shift == 3 && mp.total_words == (int64_t)tot_w && mp.dev_dst_off == 64 * 8 && mp.dev_offs_off == 128 * 8);"
+      "    assert(mhost[128 + 64] == tot_w);"
+      "  }"
+      "  /* 6. Live rt_streams_capture_count / rt_sk_cgraph_validate / rt_llama3_conf_value under UBSan. */"
+      "  RtState *st = (RtState *)calloc(1, sizeof(*st)); assert(st);"
+      "  assert(rt_streams_capture_count(st) == 1);"
+      "  RtCudaGraph cg; memset(&cg, 0, sizeof(cg)); cg.uses_static_kmajor = true; cg.static_kmajor_epoch = 1;"
+      "  char ec[64] = {0}, eb[128] = {0};"
+      "  assert(!rt_sk_cgraph_validate(st, &cg, ec, eb, sizeof(eb)) && strcmp(ec, \"ERR_STALE_HANDLE\") == 0);"
+      "  char val[32] = {0}; assert(!rt_llama3_conf_value(NULL, \"NCCL_SHM_DISABLE\", val, sizeof(val)));"
+      "  /* Explicit R3/R4 regressions: ep8 positive wrap (4*((1<<62)+1)==4 mod 2^64, only e_local<=e_tot rejects), l3tp bit-63 product. */"
+      "  uint8_t ho[256]; memset(ho, 0, sizeof(ho));"
+      "  uint64_t big_s[65] = {0}; assert(stm_as_dedup_streams((const uint8_t *)big_s, sizeof(big_s), ho, sizeof(ho), 0) == -1);"
+      "  RtEp8PlanCfg bad_ep = {4, 0, 8, 1, 64, 64, 1}; int32_t ecnt[32] = {0}; static uint8_t esch[53600];"
+      "  assert(ep8_as_build_plan((const uint8_t *)&bad_ep, sizeof(bad_ep), (const uint8_t *)ecnt, sizeof(ecnt), esch, sizeof(esch)) == -1);"
+      "  RtEp8PlanCfg wrap_ep = {4, 0, 4, (int64_t)((1ULL << 62) + 1ULL), 64, 64, 1};"
+      "  assert(ep8_as_build_plan((const uint8_t *)&wrap_ep, sizeof(wrap_ep), (const uint8_t *)ecnt, sizeof(ecnt), esch, sizeof(esch)) == -1);"
+      "  assert(l3tp_as_fill_page_table(ho, sizeof(ho), (int64_t)(1ULL << 32), (int64_t)(1ULL << 31), 0) == -1);"
+      "  RtEp8PlanCfg ovf_ep = {16, 0, 64, 4, 64, 64, 1}; static int32_t ovf_cnt[1024];"
+      "  for (int i = 0; i < 1024; ++i) ovf_cnt[i] = 67108864;"
+      "  assert(ep8_as_build_plan((const uint8_t *)&ovf_ep, sizeof(ovf_ep), (const uint8_t *)ovf_cnt, sizeof(ovf_cnt), esch, sizeof(esch)) == -2);"
+      "  w3d_seeded_fuzz();"
+      "  free(st);"
+      "  printf(\"W3D_UBSAN_HOST_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Seeded hostile C-ABI fuzz helper covering ALL 66 W3D leaves with SIGILL handler and alarm watchdog.
+(def- ubsan-fuzz-src () -> str
+  (string-join
+    (list
+      "#include <signal.h>"
+      "#include <unistd.h>"
+      "static uint64_t w3d_rng(uint64_t *s) { uint64_t x = *s; x ^= x >> 12; x ^= x << 25; x ^= x >> 27; *s = x; return x * 2685821657736338717ULL; }"
+      "static int64_t w3d_pick(uint64_t *s) {"
+      "  static const uint64_t E[] = {0,1,2,4,8,16,32,48,56,64,72,88,96,128,255,256,65535,65536,0x7fffffffULL,0x80000000ULL,0xffffffffULL,1ULL<<31,1ULL<<32,1ULL<<63,UINT64_MAX-1,UINT64_MAX};"
+      "  uint64_t r = w3d_rng(s); return (r & 1u) ? (int64_t)E[(r >> 1) % (sizeof(E)/sizeof(E[0]))] : (int64_t)r;"
+      "}"
+      "static void w3d_fill(uint64_t *s, uint8_t *p, size_t n) { for (size_t i = 0; i < n; i += 8) { uint64_t v = (w3d_rng(s)&3u)==0 ? (uint64_t)w3d_pick(s) : w3d_rng(s); size_t k = n - i < 8 ? n - i : 8; memcpy(p + i, &v, k); } }"
+      "static void w3d_sig_fail(int sig) { const char m[] = \"W3D_FUZZ_FATAL_SIG\\n\"; (void)write(2, m, sizeof(m)-1); _exit(128 + sig); }"
+      "static void w3d_seeded_fuzz(void) {"
+      "  signal(SIGILL, w3d_sig_fail); signal(SIGALRM, w3d_sig_fail); alarm(20);"
+      "  static uint8_t b[4096], o[4096], w[53600];"
+      "  static const int64_t LENS[] = {-1, INT64_MIN, 0, 1, 7, 24, 40, 48, 56, 64, 72, 96, 256, 512, 2048};"
+      "  uint64_t seed = 0x3d5eed20261222ULL;"
+      "  for (int it = 0; it < 256; ++it) {"
+      "    w3d_fill(&seed, b, 2048); w3d_fill(&seed, o, 2048); w3d_fill(&seed, w, 2048);"
+      "    int64_t l1 = LENS[w3d_rng(&seed) % 15], l2 = LENS[w3d_rng(&seed) % 15], l3 = LENS[w3d_rng(&seed) % 15];"
+      "    int64_t a = w3d_pick(&seed), c = w3d_pick(&seed), d = w3d_pick(&seed);"
+      "    (void)stm_as_classify_verb(b, l1, a); (void)stm_as_parse_nccl_op(b, l1); (void)stm_as_clamp_prio(a, c, d);"
+      "    (void)stm_as_parse_timeout_ms(b, l1, a, c); (void)stm_as_find_free_slot(b, l1, a, c);"
+      "    (void)stm_as_is_live(b, l1, o, l2, w, l3); (void)stm_as_capture_count(b, l1, o, l2, w, l3);"
+      "    (void)stm_as_cap_slot(b, l1, o, l2, w, l3); (void)stm_as_cap_has_unjoined(b, l1, a);"
+      "    (void)stm_as_cap_dag_op(b, l1, a, c, d, w3d_pick(&seed)); (void)stm_as_dedup_streams(b, l1, o, l2, a);"
+      "    (void)stm_as_plan_coll(b, l1, o, l2, w, l3); (void)stm_as_plan_ar_rmsnorm(b, l1, o, l2, w, l3);"
+      "    (void)stm_as_parse_csv_u64(b, l1, a, o, l2); (void)stm_as_plan_bucket_ar(b, l1, o, l2, w, l3);"
+      "    (void)stm_as_pack_bucket_meta(b, l1, o, l2, w, l3); (void)stm_as_plan_bucket_fsdp(b, l1, o, l2, w, l3);"
+      "    (void)l3tp_as_classify_verb(b, l1); (void)l3tp_as_shape_select(b, l1, o, l2); (void)l3tp_as_shape_fits(b, l1, a);"
+      "    (void)l3tp_as_shard_dims(b, l1, a, o, l2); (void)l3tp_as_matrix_layout(a, c, d, o, l2);"
+      "    (void)l3tp_as_concat_plan(b, l1, a, o, l2); (void)l3tp_as_convert_norm_bf16(b, l1, o, l2, a, c);"
+      "    (void)l3tp_as_check_bin_hdr(b, l1, o, l2); (void)l3tp_as_hf_matrix_plan(b, l1, o, l2);"
+      "    (void)l3tp_as_fill_page_table(o, l2, a, c, d); (void)l3tp_as_fnv1a_bytes(a, b, l1);"
+      "    (void)l3tp_as_fnv1a_u32s(a, b, l1, c); (void)l3tp_as_agree_meta3(a, c); (void)l3tp_as_wants_all_one(b, l1, a);"
+      "    (void)l3tp_as_conf_match_line(b, l1, o, l2, w, l3); (void)l3tp_as_strtoll_nz(b, l1);"
+      "    (void)l3tp_as_oneshot_policy(b, l1, a, c, o, l2); (void)l3tp_as_parse_splits(b, l1, o, l2);"
+      "    (void)l3tp_as_plan_l3(b, l1, o, l2, w, l3); (void)l3tp_as_rope_params(b, l1, o, l2);"
+      "    (void)ep8_as_classify_verb(b, l1, a); (void)ep8_as_a2a_xfer_bytes(b, l1, a, c, d);"
+      "    (void)ep8_as_buf_grow(a, o, l2); (void)ep8_as_dequant_gx(a, c); (void)ep8_as_plan_simple(b, l1, o, l2, w, l3);"
+      "    (void)ep8_as_validate_moe(b, l1, o, l2, w, l3); (void)ep8_as_build_plan(b, l1, o, l2, w, (it & 7) == 0 ? 53600 : l3);"
+      "    (void)sk_as_parse_f32_mode(b, l1); (void)sk_as_prefer_inplace(b, l1); (void)sk_as_parse_budget_ns(b, l1);"
+      "    (void)sk_as_swiglu_arch_ok(b, l1); (void)sk_as_abba_reps(a, c, d);"
+      "    (void)sk_as_abba_eligible(a, b, l1, c, d, w3d_pick(&seed)); (void)sk_as_sort6_u32(b, l1);"
+      "    (void)sk_as_plan_argmax(a, c, d, w3d_pick(&seed), o, l2); (void)sk_as_plan_gemm(b, l1, o, l2);"
+      "    (void)sk_as_plan_gemm_f32(b, l1, o, l2); (void)sk_as_plan_rope_qkv(a, c, d, w3d_pick(&seed));"
+      "    (void)sk_as_plan_swiglu(b, l1, o, l2); (void)sk_as_plan_lt_desc(a, c, d, w3d_pick(&seed), o, l2);"
+      "    (void)sk_as_prefill_eligible(b, l1); (void)sk_as_cgraph_ok(a, c, d, w3d_pick(&seed), w3d_pick(&seed));"
+      "    (void)sk_as_plan_find(b, l1, o, l2, w, l3); (void)sk_as_plan_ht_put(b, l1, o, l2, a);"
+      "    (void)sk_as_km_find(b, l1, o, l2, w, l3); (void)sk_as_km_ht_sync(b, l1, o, l2, a);"
+      "    (void)sk_as_graph_buf_find(b, l1, o, l2, w, l3); (void)sk_as_graph_ht_sync(b, l1, o, l2, a);"
+      "    (void)sk_as_eager_buf_find(b, l1, a, c);"
+      "  }"
+      "  alarm(0);"
+      "}")
+    "\n"))
+
+;; Compiles and runs the Clang trapping UBSan host-integration & bit-exact parity harness.
+(def- run-ubsan-host! ((tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")))
+    (chk! "clang required for trapping UBSan host parity gate" (stringp clang))
+    (let* ((ar (find-tool "alien-run"))
+           (w3dir (sh/path-join tmp "w3_all"))
+           (_mw (sh/mkdir-p w3dir))
+           (wb (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--repo" "." "--out-dir" w3dir "--only" "w3") ""))
+           (_wb (chk! (cat "build Wave 3 leaves for UBSan host: " (at wb 2)) (fx= (at wb 0) 0)))
+           (w2r (rb/emit-ptx-overlays-into "." w3dir "w2only"))
+           (_w2 (chk! (cat "build Wave 2 leaves for UBSan host: " (str (cdr w2r))) (eq (car w2r) 'ok)))
+           (csrc (sh/path-join tmp "w3d_ubsan.c"))
+           (exe (sh/path-join tmp "w3d_ubsan"))
+           (_w (write-file csrc (cat (ubsan-harness-src) "\n" (ubsan-fuzz-src))))
+           (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                          "-DALIEN_ML_HAVE_W3A_LEAVES" "-DALIEN_ML_HAVE_W3B_LEAVES"
+                                          "-DALIEN_ML_HAVE_W3C_LEAVES" "-DALIEN_ML_HAVE_W3D_LEAVES" "-I." "-Iext/ml" csrc)
+                                    (append objs (append (list (sh/path-join w3dir "libml_w3_leaves.a"))
+                                                         (append (cdr w2r) (list "-o" exe "-pthread" "-ldl" "-lm"))))) "")))
+      (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
+      (let ((rr (sh/exec-cmd (list exe) "")))
+        (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+              (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3D_UBSAN_HOST_OK")))
+        (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + exhaustive 65536 F16/F32/EP8/bucket/sort6 parity")
+        t))))
+
+;; Main entrypoint: builds & audits all 4 W3D leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
+         (darwin (equal (s/trim (at un 1)) "Darwin"))
+         (tmp (sh/mktemp-dir "m18_w3d_fs_"))
+         (_chk (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try (lambda () -> i64
+                       (let* ((r-stm (build-and-audit-leaf!
+                                       tmp "ext/ml/kernels/rt_streams_leaves.aln"
+                                       "xa-stm-layout-src,xa-stm-core-src,xa-stm-dag-src,xa-stm-coll-src"
+                                       "rt_streams_leaves.o" darwin))
+                              (r-l3 (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_llama3_tp4_leaves.aln"
+                                      "xa-l3tp-layout-src,xa-l3tp-core-src,xa-l3tp-io-src,xa-l3tp-plan-src"
+                                      "rt_llama3_tp4_leaves.o" darwin))
+                              (r-ep8 (build-and-audit-leaf!
+                                       tmp "ext/ml/kernels/rt_ep8_train_leaves.aln"
+                                       "xa-ep8-layout-src,xa-ep8-util-src,xa-ep8-ops-src,xa-ep8-sched-src"
+                                       "rt_ep8_train_leaves.o" darwin))
+                              (r-sk (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_skinny_gemm_leaves.aln"
+                                      "xa-sk-layout-src,xa-sk-util-src,xa-sk-plan-src,xa-sk-cache-src"
+                                      "rt_skinny_gemm_leaves.o" darwin))
+                              (objs (list (car r-stm) (car r-l3) (car r-ep8) (car r-sk)))
+                              (all-syms (append (cdr r-stm) (append (cdr r-l3) (append (cdr r-ep8) (cdr r-sk)))))
+                              (al (find-tool "alien"))
+                              (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                              (_cc (chk! "C compiler required for link" (stringp cc)))
+                              (_so (audit-so-no-leaks! tmp (str cc) all-syms darwin))
+                              (_fc (check-fail-closed-guard! tmp (str cc)))
+                              (drv-src (sh/path-join tmp "w3d_drv.aln"))
+                              (drv-o (sh/path-join tmp "w3d_drv.o"))
+                              (drv-exe (sh/path-join tmp "w3d_drv"))
+                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-stm-l3-src) "\n" (driver-ep8-sk-src) "\n")))
+                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+                              (lr (sh/exec-cmd (append (list (str cc) drv-o) (append objs (list "-o" drv-exe "-lm" "-lpthread"))) "")))
+                         (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
+                         (let ((rr (sh/exec-cmd (list drv-exe) "")))
+                           (print (s/rstrip-nl (at rr 1)))
+                           (chk! (cat "direct C-ABI driver failed (rc=" (str (at rr 0)) "): " (at rr 1) (at rr 2))
+                                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W3D_DIRECT_CABI_OK"))))
+                         (run-ubsan-host! tmp objs)
+                         (print "M18_W3D_STREAMS_TP4_EP8_SKINNY_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

@@ -1,0 +1,726 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_w5b4_gir_plan_nccl_paged_dma_test.aln -- Wave 5B-4 Pure-Alien GIR
+;;; parity, C-ABI, Oracle 2, live PTX-interp numerical execution, zero-raw-PTX hygiene,
+;;; and ptxas 0-spill/0-stack gate for all 46 converted kernels across:
+;;;   1. ext/ml/kernels/emit_plan_ops_{base,multi}.aln (9 base + 4 Muon of the 17 RT_CUDA_PLAN_OPS_PTX kernels)
+;;;   2. ext/ml/kernels/emit_plan_ops_hstu.aln      (3 kernels in RT_CUDA_PLAN_RECSYS_CORE_PTX)
+;;;   3. ext/ml/kernels/emit_nccl_p2p.aln           (12 + 2 = 14 kernels)
+;;;   4. ext/ml/kernels/emit_paged_attn.aln         (4 kernels, PTX 7.4)
+;;;   5. ext/ml/kernels/emit_dist_shm_dma{,_util}.aln (12 kernels, RT_DMA_CAP_PTX)
+
+(import ptx_emit_cabi :as cg)
+(import ml.ptx_verify_o2 :as o2)
+(import ml.ptx_interp :as pi)
+(import ml.simt_sim :as sim)
+(import ml.bin_codec :as bc)
+(import ml.num :as num)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (all-entries-seen? parse-entry-name ptx-lit-p signal-crash-rc?))
+(import ml_ffi_effect_helpers :only (find-ptxas))
+(import ml_ffi_pure_helpers :only (count-sub-go))
+(import ml_ffi_str_pure_helpers :only (strip-punct))
+
+;; Fails closed with diagnostic msg when ok is false.
+(def- check! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "FAIL m18_w5b4: " msg))))
+
+;; ---------------------------------------------------------------------------
+;; O(N) C string-literal array and #define macro extractors
+;; ---------------------------------------------------------------------------
+
+;; Decodes C string-literal chunks up to ';' (macro-p=nil) or blank line (macro-p=t) in O(N).
+(def- decode-c-str-go ((src str) (i i64) (n i64) (in-str bool) (macro-p bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (byte src i)))
+      (cond
+        ((not in-str)
+         (cond
+           ((and (not macro-p) (fx= b 59)) sb)
+           ((and macro-p (fx= b 10) (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 10)) sb)
+           ((fx= b 34) (decode-c-str-go src (fx+ i 1) n t macro-p sb))
+           (t (decode-c-str-go src (fx+ i 1) n nil macro-p sb))))
+        ((fx= b 34) (decode-c-str-go src (fx+ i 1) n nil macro-p sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) n))
+         (let* ((nx (byte src (fx+ i 1)))
+                (ob (cond ((fx= nx 110) 10) ((fx= nx 116) 9) ((fx= nx 114) 13) (t nx))))
+           (decode-c-str-go src (fx+ i 2) n t macro-p (strbuf-push-byte! sb ob))))
+        (t (decode-c-str-go src (fx+ i 1) n t macro-p (strbuf-push-byte! sb b)))))))
+
+;; Extracts decoded PTX from static const char sym-name[] = ...; in hdr.
+(def- extract-c-array ((hdr str) (sym-name str)) -> str
+  (let ((pos (string-find hdr (cat sym-name "[]") 0)))
+    (if (fx< pos 0)
+      (error (cat "missing C PTX array: " sym-name))
+      (let ((eqp (bytes-find-byte-in hdr pos (len hdr) 61)))
+        (if (fx< eqp 0)
+          (error (cat "malformed C PTX array: " sym-name))
+          (strbuf-to-str (decode-c-str-go hdr (fx+ eqp 1) (len hdr) nil nil (strbuf-new 32768))))))))
+
+;; Extracts decoded PTX from #define sym-name \ ... in hdr.
+(def- extract-c-macro ((hdr str) (sym-name str)) -> str
+  (let ((pos (string-find hdr (cat "#define " sym-name) 0)))
+    (if (fx< pos 0)
+      (error (cat "missing C PTX macro: " sym-name))
+      (let ((nl (bytes-find-byte-in hdr pos (len hdr) 10)))
+        (if (fx< nl 0)
+          (error (cat "malformed C PTX macro: " sym-name))
+          (strbuf-to-str (decode-c-str-go hdr (fx+ nl 1) (len hdr) nil t (strbuf-new 65536))))))))
+
+;; ---------------------------------------------------------------------------
+;; Single-pass O(N) PTX entry indexer
+;; ---------------------------------------------------------------------------
+
+;; Single-pass O(N) PTX entry indexer returning (order-list . entry-map).
+;; Each entry-map record is #(idx params smems dirs body full-block).
+(def- index-ptx-go ((ptx str) (pos i64) (n i64) (state i64) (idx i64) (start i64)
+                    (ename str) (params (list str)) (smems (list str)) (dirs (list str))
+                    (bsb !strbuf) (order (list str)) (emap any)) -> (pair (list str) any)
+  (if (fx>= pos n)
+    (cons (reverse order) emap)
+    (let* ((nl (bytes-find-byte-in ptx pos n 10))
+           (end (if (fx< nl 0) n nl))
+           (nxt (if (fx< nl 0) n (fx+ nl 1)))
+           (ln (s/trim (sub ptx pos end))))
+      (cond
+        ((and (fx= state 0) (s/starts-with ln ".visible .entry "))
+         (index-ptx-go ptx nxt n 1 idx pos (parse-entry-name ln) nil nil nil bsb order emap))
+        ((fx= state 1)
+         (cond
+           ((s/starts-with ln ".param ")
+            (index-ptx-go ptx nxt n 1 idx start ename (cons (strip-punct ln) params) smems dirs bsb order emap))
+           ((equal ln "{")
+            (index-ptx-go ptx nxt n 2 idx start ename params smems dirs (strbuf-new 2048) order emap))
+           ((or (s/starts-with ln ".maxntid") (s/starts-with ln ".reqntid") (s/starts-with ln ".minnctapersm"))
+            (index-ptx-go ptx nxt n 1 idx start ename params smems (cons ln dirs) bsb order emap))
+           (t (index-ptx-go ptx nxt n 1 idx start ename params smems dirs bsb order emap))))
+        ((fx= state 2)
+         (if (equal ln "}")
+           (let* ((rec (vec idx (reverse params) (reverse smems) (reverse dirs)
+                            (strbuf-to-str bsb) (sub ptx start nxt)))
+                  (emap2 (put emap ename rec)))
+             (index-ptx-go ptx nxt n 0 (fx+ idx 1) 0 "" nil nil nil (strbuf-new 16) (cons ename order) emap2))
+           (let* ((sm2 (if (s/starts-with ln ".shared ") (cons (strip-punct ln) smems) smems))
+                  ((b1 !strbuf) (strbuf-push-byte! (strbuf-push-str! bsb ln) 10)))
+             (index-ptx-go ptx nxt n 2 idx start ename params sm2 dirs b1 order emap))))
+        (t (index-ptx-go ptx nxt n state idx start ename params smems dirs bsb order emap))))))
+
+;; Indexes all .visible .entry blocks of ptx in a single O(N) pass.
+(def- index-ptx-entries ((ptx str)) -> (pair (list str) any)
+  (index-ptx-go ptx 0 (len ptx) 0 0 0 "" nil nil nil (strbuf-new 16) nil (map)))
+
+;; ---------------------------------------------------------------------------
+;; Expected C-ABI specification builders for all 46 converted kernels
+;; ---------------------------------------------------------------------------
+
+;; Helper building spec #(name params smems dirs subs).
+(def- sp ((nm str) (ps (list str)) (sm (list str)) (ds (list str)) (subs (list str))) -> (vec any)
+  (vec nm ps sm ds subs))
+
+;; Shared EmbeddingBag param list.
+(def- emb-ps ((p0 str) (p4 str)) -> (list str)
+  (list (cat ".param .u64 " p0) ".param .u64 p_values" ".param .u64 p_offsets"
+        ".param .u64 p_weights" (cat ".param .u64 " p4)
+        ".param .s64 p_V" ".param .s64 p_D" ".param .s64 p_L" ".param .s32 p_B"
+        ".param .s32 p_mode" ".param .s32 p_has_w" ".param .s32 p_idx_is_i64" ".param .s32 p_off_is_i64"))
+
+;; Shared (base, blen, state, arg) parameter list of the 4 multi-tensor Muon kernels.
+(def- muon-ps () -> (list str)
+  '(".param .u64 p_base" ".param .u64 p_blen" ".param .u64 p_state" ".param .u32 p_arg"))
+
+;; Expected C-ABI specs for the 9 base + 4 multi-tensor Muon RT_CUDA_PLAN_OPS_PTX kernels (looked up by name; the 4
+;; multi-table EmbeddingBag / RowwiseAdagrad entries are covered by m39_plan_sparse_multi_test).
+(def- expected-plan-ops-specs () -> (list (vec any))
+  (list
+    (sp "alien_plan_muon_pre_sum_bf16" (muon-ps) '(".shared .align 8 .b8 s_part[64]") '(".reqntid 256, 1, 1")
+        '("shfl.sync.down.b32" "st.global.f64" "bar.sync 0;"))
+    (sp "alien_plan_muon_pre_norm_bf16" (muon-ps) '(".shared .align 8 .b8 s_part[64]") '(".reqntid 256, 1, 1")
+        '("ld.global.f64" "sqrt.rn.f64" "div.rn.f64" "cvt.rn.f32.f64" "cvt.rn.bf16.f32"))
+    (sp "alien_plan_muon_gns_gemm_bf16" (muon-ps)
+        '(".shared .align 16 .b8 s_pt[3072]" ".shared .align 16 .b8 s_qt[3072]") '(".reqntid 128, 1, 1")
+        '("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32" "bar.sync 0;"))
+    (sp "alien_plan_muon_post_bf16" (muon-ps) nil '(".reqntid 256, 1, 1")
+        '("ld.global.f64" "setp.ge.f64" "setp.lt.f32" "cvt.rn.bf16.f32"))
+    (sp "alien_plan_embedding_bag_f32" (emb-ps "p_table" "p_out") nil nil '("rcp.rn.f32" "st.global.f32"))
+    (sp "alien_plan_embedding_bag_bwd_f32" (emb-ps "p_dout" "p_dtable") nil nil '("red.global.add.f32"))
+    (sp "alien_plan_rowwise_adagrad_state_f32"
+        '(".param .u64 p_acc" ".param .u64 p_grad" ".param .u64 p_new_acc"
+          ".param .s64 p_V" ".param .s64 p_D" ".param .u64 p_w" ".param .f32 p_wd")
+        nil nil '("div.rn.f32"))
+    (sp "alien_plan_rowwise_adagrad_param_f32"
+        '(".param .u64 p_w" ".param .u64 p_g" ".param .u64 p_new_acc" ".param .u64 p_out"
+          ".param .s64 p_V" ".param .s64 p_D" ".param .f32 p_lr" ".param .f32 p_eps" ".param .f32 p_wd")
+        nil nil '("sqrt.rn.f32" "setp.neu.f32"))
+    (sp "alien_plan_jagged_to_padded_f32"
+        '(".param .u64 p_values" ".param .u64 p_offsets" ".param .u64 p_out"
+          ".param .s64 p_D" ".param .s64 p_L" ".param .s32 p_B"
+          ".param .s32 p_max_len" ".param .s32 p_off_is_i64" ".param .f32 p_pad")
+        nil nil '("div.s64"))
+    (sp "alien_plan_padded_to_jagged_f32"
+        '(".param .u64 p_padded" ".param .u64 p_offsets" ".param .u64 p_batch_id" ".param .u64 p_out"
+          ".param .s64 p_D" ".param .s64 p_L" ".param .s32 p_B" ".param .s32 p_max_len" ".param .s32 p_off_is_i64")
+        nil nil '("div.s64"))
+    (sp "alien_plan_bucketize_f32_i64"
+        '(".param .u64 p_x" ".param .u64 p_bnd" ".param .u64 p_out"
+          ".param .s64 p_N" ".param .s64 p_M" ".param .s32 p_right")
+        nil nil '("setp.neu.f32" "shr.s64"))
+    (sp "alien_plan_argsort_i64_rank"
+        '(".param .u64 p_x" ".param .u64 p_out" ".param .s64 p_N" ".param .s32 p_desc" ".param .s64 p_outer")
+        nil nil '("div.s64" "st.global.s64"))
+    (sp "alien_plan_unique_consecutive_i64"
+        '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_inv" ".param .u64 p_cnt"
+          ".param .u64 p_n_unique" ".param .s64 p_N")
+        nil nil '("st.global.s64"))
+    (sp "alien_plan_emb_bag_bwd_atom_f32"
+        '(".param .u64 p_desc" ".param .u64 p_pfx" ".param .u32 p_ntab")
+        nil '(".reqntid 64, 1, 1") '("red.global.add.f32" "rcp.rn.f32"))))
+
+;; Expected C-ABI specs for the 3 HSTU kernels inside RT_CUDA_PLAN_RECSYS_CORE_PTX.
+(def- expected-hstu-specs () -> (list (vec any))
+  (let ((ps '(".param .u64 p_q" ".param .u64 p_k" ".param .u64 p_v" ".param .u64 p_off"
+              ".param .u64 p_bias" ".param .u64 p_out" ".param .u64 p_do" ".param .u64 p_dbias"
+              ".param .s64 p_totL" ".param .s32 p_H" ".param .s32 p_D" ".param .s32 p_maxS"
+              ".param .s32 p_bmode" ".param .s32 p_biasH" ".param .s32 p_dBb" ".param .s32 p_dHb"
+              ".param .s32 p_norm" ".param .s32 p_causal" ".param .s32 p_bf16" ".param .s32 p_off64"
+              ".param .s32 p_lgG" ".param .s32 p_smdb" ".param .f32 p_scale"))
+        (ds '(".maxntid 256, 1, 1" ".minnctapersm 1"))
+        (base-subs '("mul.wide.u32 " "add.u64 " "shfl.sync.bfly.b32" "ex2.approx.ftz.f32" "setp.neu.f32" "smem_pr")))
+    (list
+      (sp "alien_pr_hstu_fwd" ps nil ds (append base-subs '("cvt.rn.bf16x2.f32")))
+      (sp "alien_pr_hstu_dq" ps nil ds (append base-subs '("red.shared.add.f32" "red.global.add.f32")))
+      (sp "alien_pr_hstu_dkv" ps nil ds base-subs))))
+
+;; Expected C-ABI specs for all 12 RT_CUDA_P2P_AR_PTX kernels.
+(def- expected-p2p-ar-specs () -> (list (vec any))
+  (let* ((tail '(".param .u64 p_ctrl" ".param .u64 p_dgen" ".param .u64 p_tmo" ".param .u32 p_agen"))
+         (sm '(".shared .align 4 .b8 s_ok[4]"))
+         (p2 (append '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_p0" ".param .u64 p_p1"
+                       ".param .u64 p_ss" ".param .u64 p_cs" ".param .u64 p_nv" ".param .u32 p_rank" ".param .u32 p_cshift") tail))
+         (p4 (append '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_p0" ".param .u64 p_p1"
+                       ".param .u64 p_p2" ".param .u64 p_p3" ".param .u64 p_ss" ".param .u64 p_cs"
+                       ".param .u64 p_nv" ".param .u32 p_rank") tail))
+         (pg (append '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_p0" ".param .u64 p_p1"
+                       ".param .u64 p_p2" ".param .u64 p_p3" ".param .u64 p_p4" ".param .u64 p_p5"
+                       ".param .u64 p_p6" ".param .u64 p_p7" ".param .u64 p_ss" ".param .u64 p_cs"
+                       ".param .u64 p_n" ".param .u32 p_rank" ".param .u32 p_world" ".param .s32 p_op" ".param .f32 p_scale") tail))
+         (sv (append '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_shm" ".param .u64 p_ss"
+                       ".param .u64 p_cs" ".param .u64 p_nv" ".param .u32 p_rank" ".param .u32 p_cshift") tail))
+         (sg (append '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_shm" ".param .u64 p_ss"
+                       ".param .u64 p_cs" ".param .u64 p_n" ".param .u32 p_rank" ".param .u32 p_world"
+                       ".param .s32 p_op" ".param .f32 p_scale") tail))
+         (p2p-s '("ld.acquire.gpu.global.u32" "ld.acquire.sys.global.u32" "st.release.sys.global.u32" "st.global.cg." "ld.global.cg."))
+         (shm-s '("ld.acquire.gpu.global.u32" "ld.acquire.sys.global.u32" "st.release.sys.global.u32" "st.global.wt." "ld.global.cv.")))
+    (list
+      (sp "alien_p2p_ar_f32_w2_v4" p2 sm nil p2p-s)
+      (sp "alien_p2p_ar_f32_w4_v4" p4 sm nil p2p-s)
+      (sp "alien_p2p_ar_bf16_w2_v4" p2 sm nil (cons "cvt.rn.bf16x2.f32" p2p-s))
+      (sp "alien_p2p_ar_bf16_w4_v4" p4 sm nil (cons "cvt.rn.bf16x2.f32" p2p-s))
+      (sp "alien_p2p_ar_f32_generic" pg sm nil p2p-s)
+      (sp "alien_p2p_ar_bf16_generic" pg sm nil p2p-s)
+      (sp "alien_p2p_ar_shm_f32_w2_v4" sv sm nil shm-s)
+      (sp "alien_p2p_ar_shm_bf16_w2_v4" sv sm nil (cons "cvt.rn.bf16x2.f32" shm-s))
+      (sp "alien_p2p_ar_shm_f32_w4_v4" sv sm nil shm-s)
+      (sp "alien_p2p_ar_shm_bf16_w4_v4" sv sm nil (cons "cvt.rn.bf16x2.f32" shm-s))
+      (sp "alien_p2p_ar_shm_f32_generic" sg sm nil shm-s)
+      (sp "alien_p2p_ar_shm_bf16_generic" sg sm nil shm-s))))
+
+;; Expected C-ABI specs for the 2 RT_CUDA_DIST_BF16_CAST_PTX kernels.
+(def- expected-cast-specs () -> (list (vec any))
+  (let ((ps '(".param .u64 p_src" ".param .u64 p_dst" ".param .u64 p_n")))
+    (list
+      (sp "alien_dist_f32_to_bf16" ps nil nil '(", 15;" ", 7;" "st.global.v2.u32" "st.global.u16"))
+      (sp "alien_dist_bf16_to_f32" ps nil nil '(", 15;" ", 7;" "st.global.v4.f32" "ld.global.u16")))))
+
+;; Expected C-ABI specs for the 4 RT_CUDA_PAGED_ATTN_PTX kernels.
+(def- expected-paged-attn-specs () -> (list (vec any))
+  (let ((rp '(".param .u64 p_out" ".param .u64 p_tmp" ".param .u64 p_mp" ".param .u64 p_lp" ".param .u64 p_cl"
+              ".param .u32 p_hq" ".param .u32 p_d" ".param .u32 p_np" ".param .u32 p_pb" ".param .u32 p_mbps"))
+        (rsm '(".shared .align 16 .b8 sm_w[4096]" ".shared .align 16 .b8 sm_red[64]" ".shared .align 16 .b8 sm_part[4096]"))
+        (rsub '("ld.global.nc.L2::256B.v4.f32" "max.NaN.f32" "shfl.sync.bfly.b32")))
+    (list
+      (sp "alien_paged_kv_write"
+          '(".param .u64 p_kn" ".param .u64 p_vn" ".param .u64 p_kc" ".param .u64 p_vc" ".param .u64 p_slot"
+            ".param .u32 p_ntok" ".param .u32 p_hkv" ".param .u32 p_cpr" ".param .u32 p_bs" ".param .u32 p_nslots")
+          nil nil '("ld.global.nc.v4.u32" "st.global.v4.u32"))
+      (sp "alien_rope_paged_kv_write"
+          '(".param .u64 p_qkv" ".param .u64 p_qo" ".param .u64 p_kc" ".param .u64 p_vc"
+            ".param .u64 p_cos" ".param .u64 p_sin" ".param .u64 p_pos" ".param .u64 p_slot"
+            ".param .u32 p_hq" ".param .u32 p_hkv" ".param .u32 p_d" ".param .u32 p_ld"
+            ".param .u32 p_bs" ".param .u32 p_nslots" ".param .u32 p_npos" ".param .u32 p_flags")
+          nil nil '("fma.rn.f32" "0f7FFFFFFF"))
+      (sp "alien_paged_attn_reduce_f32" rp rsm '(".maxntid 256, 1, 1") rsub)
+      (sp "alien_paged_attn_reduce_bf16" rp rsm '(".maxntid 256, 1, 1") (cons "cvt.rn.bf16.f32" rsub)))))
+
+;; Expected C-ABI specs for all 12 RT_DMA_CAP_PTX kernels.
+(def- expected-dma-specs () -> (list (vec any))
+  (let ((red-head '(".param .u64 p0" ".param .u64 p1" ".param .u64 p2" ".param .u64 p3"
+                    ".param .u64 p4" ".param .u64 p5" ".param .u64 p6" ".param .u64 p7" ".param .u64 p_dst"))
+        (red-tail '(".param .u32 p_world" ".param .u32 p_op" ".param .f32 p_scale"
+                    ".param .u64 p_ctl" ".param .u64 p_seq" ".param .u32 p_slot" ".param .u32 p_rank"))
+        (zred-ps '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_ctl" ".param .u64 p_zbase"
+                   ".param .u64 p_seq" ".param .u64 p_sh_b" ".param .u64 p_nv"
+                   ".param .u32 p_rank" ".param .u32 p_world" ".param .u32 p_op"
+                   ".param .f32 p_scale" ".param .u32 p_is_rs" ".param .u64 p_tmo"))
+        (sab '(".shared .align 4 .b8 s_abort[4]"))
+        (zc-subs '("nanosleep.u32 64;" "atom.acq_rel.gpu.global.add.u32" "ld.acquire.sys.global.u64" "st.release.sys.global.u64")))
+    (list
+      (sp "alien_dma_wait_slot_free"
+          '(".param .u64 p_ctl" ".param .u64 p_seq" ".param .u32 p_slot" ".param .u32 p_rank" ".param .u32 p_world" ".param .u64 p_tmo")
+          nil nil '("nanosleep.u32 64;" "ld.acquire.gpu.global.u32" "ld.acquire.sys.global.u64"))
+      (sp "alien_dma_signal_up"
+          '(".param .u64 p_ctl" ".param .u64 p_seq" ".param .u32 p_slot" ".param .u32 p_rank")
+          nil nil '("ld.acquire.gpu.global.u32" "st.release.sys.global.u64"))
+      (sp "alien_dma_wait_all_up"
+          '(".param .u64 p_ctl" ".param .u64 p_seq" ".param .u32 p_slot" ".param .u32 p_world" ".param .u32 p_skip_rank" ".param .u64 p_tmo")
+          nil nil '("nanosleep.u32 64;" "ld.acquire.sys.global.u64"))
+      (sp "alien_dma_signal_dn"
+          '(".param .u64 p_ctl" ".param .u64 p_seq" ".param .u32 p_slot" ".param .u32 p_rank")
+          nil nil '("st.release.sys.global.u64"))
+      (sp "alien_dma_red_bf16_v8" (append red-head (cons ".param .u64 p_nv8" red-tail)) nil nil '("cvt.rn.bf16x2.f32" "st.release.sys.global.u64"))
+      (sp "alien_dma_red_f32_v4" (append red-head (cons ".param .u64 p_nv4" red-tail)) nil nil '("ld.global.v4.f32" "st.global.v4.f32"))
+      (sp "alien_dma_zc_ag_v4"
+          '(".param .u64 p_in" ".param .u64 p_out" ".param .u64 p_ctl" ".param .u64 p_zbase" ".param .u64 p_seq"
+            ".param .u64 p_sh_b" ".param .u64 p_nv" ".param .u32 p_rank" ".param .u32 p_world" ".param .u64 p_tmo")
+          sab nil zc-subs)
+      (sp "alien_dma_zc_red_bf16_v8" zred-ps sab nil (cons "cvt.rn.bf16x2.f32" zc-subs))
+      (sp "alien_dma_zc_red_f32_v4" zred-ps sab nil zc-subs)
+      (sp "alien_dma_copy_v4"
+          '(".param .u64 p_src" ".param .u64 p_dst" ".param .u64 p_nv" ".param .u64 p_seq")
+          nil nil '("ld.acquire.gpu.global.u32" "ld.global.v4.u32" "st.global.v4.u32"))
+      (sp "alien_dma_zc_ar_rmsnorm_bf16"
+          '(".param .u64 p_in" ".param .u64 p_res" ".param .u64 p_w" ".param .u64 p_out"
+            ".param .u64 p_ctl" ".param .u64 p_zbase" ".param .u64 p_seq"
+            ".param .u64 p_rows" ".param .u64 p_cols" ".param .u32 p_rank" ".param .u32 p_world"
+            ".param .f32 p_eps" ".param .u64 p_tmo")
+          '(".shared .align 4 .b8 s_abort[4]" ".shared .align 4 .b8 s_warp[32]"
+            ".shared .align 4 .b8 s_inv[4]" ".shared .align 16 .b8 s_row[32768]")
+          nil (append zc-subs '("atom.acq_rel.gpu.add.u32" "shfl.sync.bfly.b32" "sqrt.rn.f32" "rcp.rn.f32")))
+      (sp "alien_dma_rmsnorm_bf16"
+          '(".param .u64 p_in" ".param .u64 p_res" ".param .u64 p_w" ".param .u64 p_out"
+            ".param .u64 p_rows" ".param .u64 p_cols" ".param .f32 p_eps" ".param .u64 p_abort" ".param .u32 p_abort_exp")
+          '(".shared .align 4 .b8 s_warp[32]" ".shared .align 4 .b8 s_inv[4]"
+            ".shared .align 4 .b8 s_fb_ab[4]" ".shared .align 16 .b8 s_row[32768]")
+          nil '("ld.acquire.sys.global.u32" "shfl.sync.bfly.b32" "sqrt.rn.f32" "rcp.rn.f32" "cvt.rn.bf16x2.f32")))))
+
+;; ---------------------------------------------------------------------------
+;; C-ABI, Oracle 2, AST raw-PTX hygiene, and live PTX-interp verifiers
+;; ---------------------------------------------------------------------------
+
+;; Checks every required substring in subs appears in body.
+(def- check-subs! ((kname str) (body str) (subs (list str))) -> bool !io
+  (if (null subs)
+    t
+    (progn
+      (check! (cat kname " contains " (car subs)) (s/contains body (car subs)))
+      (check-subs! kname body (cdr subs)))))
+
+;; Verifies one spec against indexed entry map rec.
+(def- verify-one-spec! ((sp-v (vec any)) (emap any)) -> bool !io
+  (let* ((nm (at sp-v 0)) (rec (get emap nm)))
+    (check! (cat "entry present: " nm) (not (null rec)))
+    (check! (cat nm " exact .param names & types") (equal (at rec 1) (at sp-v 1)))
+    (check! (cat nm " exact .shared decls") (equal (at rec 2) (at sp-v 2)))
+    (check! (cat nm " exact .maxntid/.minnctapersm") (equal (at rec 3) (at sp-v 3)))
+    (let ((body (at rec 4)))
+      (check! (cat nm " zero .local") (not (s/contains body ".local")))
+      (check! (cat nm " zero bra.uni") (not (s/contains body "bra.uni")))
+      (check-subs! nm body (at sp-v 4)))))
+
+;; Verifies ordered specs against (order . emap) when exact-order is t, or by name lookup when nil.
+(def- verify-specs-go ((specs (list (vec any))) (order (list str)) (emap any) (exact-order bool)) -> bool !io
+  (if (null specs)
+    (if exact-order (check! "no trailing entries" (null order)) t)
+    (let ((s0 (car specs)))
+      (if exact-order
+        (check! (cat "entry order == " (at s0 0)) (and (not (null order)) (equal (car order) (at s0 0))))
+        t)
+      (verify-one-spec! s0 emap)
+      (verify-specs-go (cdr specs) (if (null order) nil (cdr order)) emap exact-order))))
+
+;; Verifies header, verify-cabi-ptx, Oracle 2 (structure + ISA), and all specs on one PTX module.
+(def- verify-module! ((lbl str) (ptx str) (ver str) (exp-n i64)
+                      (specs (list (vec any))) (exact-order bool)) -> (pair (list str) any) !io
+  (let* ((vr (cg/verify-cabi-ptx ptx))
+         (o2s (o2/verify-lowered-ptx-structure ptx))
+         (o2i (o2/verify-lowered-ptx-isa ptx))
+         (indexed (index-ptx-entries ptx)))
+    (check! (cat lbl " header .version " ver) (s/starts-with ptx (cat ".version " ver "\n.target sm_80\n.address_size 64\n")))
+    (check! (cat lbl " zero NUL") (fx< (bytes-find-byte ptx 0 0) 0))
+    (check! (cat lbl " zero .local") (not (s/contains ptx ".local")))
+    (check! (cat lbl " zero bra.uni") (not (s/contains ptx "bra.uni")))
+    (check! (cat lbl " verify-cabi-ptx ok=" (str exp-n)) (equal vr (cons 'ok exp-n)))
+    (check! (cat lbl " Oracle-2 structure ok: " (str o2s)) (eq (car o2s) 'ok))
+    (check! (cat lbl " Oracle-2 ISA ok: " (str o2i)) (eq (car o2i) 'ok))
+    (check! (cat lbl " entry count == " (str exp-n)) (fx= (length (car indexed)) exp-n))
+    (verify-specs-go specs (car indexed) (cdr indexed) exact-order)
+    (print (cat "[PASS] " lbl ": " (str (length specs)) "/" (str exp-n) " entries exact C-ABI + Oracle 2"))
+    indexed))
+
+;; Verifies new ptx_emit_cabi primitives (c-nanosleep, global-cv/cg/wt/acquire-gpu/nc-l2-256).
+(def- verify-cabi-primitives! () -> bool !io
+  (let* ((k (cg/make-cabikernel
+              "w5b4_prim_probe"
+              (list (cg/cparam-ptr "src") (cg/cparam-ptr "dst"))
+              nil nil nil
+              (list
+                (cg/c-let "a" 'u32 (cg/c-ld 'u32 'global-acquire-gpu (cg/c-var 'u64 "src")))
+                (cg/c-let "b" 'u32 (cg/c-ld 'u32 'global-cv (cg/c-var 'u64 "src")))
+                (cg/c-st 'global-cg 'u32 (cg/c-var 'u64 "dst") (cg/c-var 'u32 "a"))
+                (cg/c-st 'global-wt 'u32 (cg/c-var 'u64 "dst") (cg/c-var 'u32 "b"))
+                (cg/c-let "f0" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "f1" 'f32 (cg/c-lit 'f32 0.0))
+                (cg/c-let "f2" 'f32 (cg/c-lit 'f32 0.0)) (cg/c-let "f3" 'f32 (cg/c-lit 'f32 0.0))
+                (cg/c-ldv 'global-nc-l2-256 'f32 4 '("f0" "f1" "f2" "f3") (cg/c-var 'u64 "src"))
+                (cg/c-nanosleep (cg/c-lit 'u32 64)))))
+         (r (cg/emit-cabi-module-ver 'sm_80 "7.4" (list k)))
+         (ptx (if (eq (car r) 'ok) (cdr r) (error (str (cdr r))))))
+    (check! "prim acquire-gpu" (s/contains ptx "ld.acquire.gpu.global.u32"))
+    (check! "prim global-cv" (s/contains ptx "ld.global.cv.u32"))
+    (check! "prim global-cg" (s/contains ptx "st.global.cg.u32"))
+    (check! "prim global-wt" (s/contains ptx "st.global.wt.u32"))
+    (check! "prim nc-l2-256" (s/contains ptx "ld.global.nc.L2::256B.v4.f32"))
+    (check! "prim nanosleep" (s/contains ptx "nanosleep.u32 64;"))
+    (check! "prim verify-cabi-ptx" (equal (cg/verify-cabi-ptx ptx) '(ok . 1)))
+    (check! "prim Oracle-2 structure" (eq (car (o2/verify-lowered-ptx-structure ptx)) 'ok))
+    (check! "prim Oracle-2 ISA" (eq (car (o2/verify-lowered-ptx-isa ptx)) 'ok))
+    t))
+
+;; Live PTX-interp numerical checks on newly converted GIR plan_ops_base kernels.
+(def- mk-sb ((id i64) (dt sym) (xs (list any))) -> any
+  (sim/sim-arg-slice dt (sim/make-simbuf id dt (pvec-from-list xs))))
+
+(def- pvec-from-list-go ((xs (list any)) (pv any)) -> any
+  (if (null xs) pv (pvec-from-list-go (cdr xs) (pvec-push pv (car xs)))))
+
+(def- pvec-from-list ((xs (list any))) -> any (pvec-from-list-go xs (pvec-empty)))
+
+(def- sb-to-ints-go ((pv any) (i i64) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((v (pvec-ref pv i))
+           (iv (if (pairp v) (let ((o (num/u64-to-fixnum-opt v))) (if (null o) -999 (cdr o))) v)))
+      (sb-to-ints-go pv (fx+ i 1) n (cons iv acc)))))
+
+;; Normalizes mul.wide.u32 d, a, b; into cvt.u64.u32 + mul.lo.u64 for ml.ptx_interp execution.
+(def- norm-ptx-lines ((ls (list str)) (sb !strbuf)) -> !strbuf
+  (if (null ls)
+    sb
+    (let* ((ln (car ls)) (tln (s/trim ln)))
+      (cond
+        ((s/starts-with tln ".param .u64 ")
+         (let* ((has-c (s/ends-with tln ","))
+                (base (if has-c (sub tln 0 (fx- (len tln) 1)) tln))
+                (nm (sub base 12 (len base)))
+                (suf (if has-c ",\n" "\n")))
+           (norm-ptx-lines (cdr ls)
+             (strbuf-push-str! sb (cat base ",\n.param .u64 " nm "_len" suf)))))
+        ((equal tln "{")
+         (norm-ptx-lines (cdr ls) (strbuf-push-str! sb ".maxntid 256, 1, 1\n{\n.reg .u64 %nzu<2>;\n")))
+        ((s/starts-with tln "mul.wide.u32 ")
+         (let* ((body (sub tln 13 (fx- (len tln) 1)))
+                (as (s/split-str body ",")))
+           (norm-ptx-lines (cdr ls)
+             (strbuf-push-str! sb
+               (cat "cvt.u64.u32 %nzu0, " (s/trim (cadr as)) ";\n"
+                    "cvt.u64.u32 %nzu1, " (s/trim (nth 2 as)) ";\n"
+                    "mul.lo.u64 " (s/trim (car as)) ", %nzu0, %nzu1;\n")))))
+        (t (norm-ptx-lines (cdr ls) (strbuf-push-byte! (strbuf-push-str! sb ln) 10)))))))
+
+(def- entry-ptx-str ((emap any) (kname str)) -> str
+  (cat ".version 7.0\n.target sm_80\n.address_size 64\n\n"
+       (strbuf-to-str (norm-ptx-lines (s/split-lines (at (get emap kname) 5)) (strbuf-new 2048)))))
+
+(def- run-interp-check! ((emap any)) -> bool !io
+  (let* ((pb (entry-ptx-str emap "alien_plan_bucketize_f32_i64"))
+         (nan-f (bc/bits-to-f32 2143289344))
+         (rb (pi/ptx-launch pb '(1 1 1) '(8 1 1)
+               (list (mk-sb 1 'f32 (list -1.0 1.0 2.0 5.0 nan-f))
+                     (mk-sb 2 'f32 (list 1.0 2.0 4.0))
+                     (mk-sb 3 'i64 (list -1 -1 -1 -1 -1))
+                     (sim/sim-arg-scalar 's64 5) (sim/sim-arg-scalar 's64 3) (sim/sim-arg-scalar 's32 0))
+               1000000))
+         (bo (if (eq (car rb) 'ok) (let ((d (sim/simbuf-data (get (nth 1 (cdr rb)) "out")))) (sb-to-ints-go d 0 (pvec-len d) nil)) (error (str rb))))
+         (rb-r (pi/ptx-launch pb '(1 1 1) '(8 1 1)
+                 (list (mk-sb 1 'f32 (list -1.0 1.0 2.0 5.0 nan-f))
+                       (mk-sb 2 'f32 (list 1.0 2.0 4.0))
+                       (mk-sb 3 'i64 (list -1 -1 -1 -1 -1))
+                       (sim/sim-arg-scalar 's64 5) (sim/sim-arg-scalar 's64 3) (sim/sim-arg-scalar 's32 1))
+                 1000000))
+         (bo-r (if (eq (car rb-r) 'ok) (let ((d (sim/simbuf-data (get (nth 1 (cdr rb-r)) "out")))) (sb-to-ints-go d 0 (pvec-len d) nil)) (error (str rb-r))))
+         (pa (entry-ptx-str emap "alien_plan_argsort_i64_rank"))
+         (ra (pi/ptx-launch pa '(1 1 1) '(8 1 1)
+               (list (mk-sb 1 'i64 '(30 10 20 10)) (mk-sb 2 'i64 '(-1 -1 -1 -1))
+                     (sim/sim-arg-scalar 's64 4) (sim/sim-arg-scalar 's32 0) (sim/sim-arg-scalar 's64 1))
+               1000000))
+         (ao (if (eq (car ra) 'ok) (let ((d (sim/simbuf-data (get (nth 1 (cdr ra)) "out")))) (sb-to-ints-go d 0 (pvec-len d) nil)) (error (str ra))))
+         (pu (entry-ptx-str emap "alien_plan_unique_consecutive_i64"))
+         (ru (pi/ptx-launch pu '(1 1 1) '(4 1 1)
+               (list (mk-sb 1 'i64 '(7 7 3 9 9 9)) (mk-sb 2 'i64 '(0 0 0 0 0 0))
+                     (mk-sb 3 'i64 '(0 0 0 0 0 0)) (mk-sb 4 'i64 '(0 0 0 0 0 0))
+                     (mk-sb 5 'i64 '(0)) (sim/sim-arg-scalar 's64 6))
+               1000000))
+         (u-bufs (if (eq (car ru) 'ok) (nth 1 (cdr ru)) (error (str ru))))
+         (u-nu (sb-to-ints-go (sim/simbuf-data (get u-bufs "n_unique")) 0 1 nil))
+         (u-out (sb-to-ints-go (sim/simbuf-data (get u-bufs "out")) 0 3 nil))
+         (u-cnt (sb-to-ints-go (sim/simbuf-data (get u-bufs "cnt")) 0 3 nil))
+         (u-inv (sb-to-ints-go (sim/simbuf-data (get u-bufs "inv")) 0 6 nil)))
+    (check! (cat "bucketize left+NaN: " (str bo)) (equal bo '(0 0 1 3 3)))
+    (check! (cat "bucketize right+NaN: " (str bo-r)) (equal bo-r '(0 1 2 3 3)))
+    (check! (cat "argsort stable ties: " (str ao)) (equal ao '(1 3 2 0)))
+    (check! (cat "unique n_unique: " (str u-nu)) (equal u-nu '(3)))
+    (check! (cat "unique out: " (str u-out)) (equal u-out '(7 3 9)))
+    (check! (cat "unique cnt: " (str u-cnt)) (equal u-cnt '(2 1 3)))
+    (check! (cat "unique inv: " (str u-inv)) (equal u-inv '(0 0 1 2 2 2)))
+    (run-nan-interp-check! emap nan-f)
+    (print "[PASS] live ml.ptx_interp numerical + NaN checks: bucketize, argsort, unique_consecutive, rowwise_adagrad(NaN grad/wd)")
+    t))
+
+;; Live PTX-interp NaN-propagation pins on rowwise_adagrad_state (NaN grad row) and rowwise_adagrad_param (NaN wd).
+(def- run-nan-interp-check! ((emap any) (nan-f f64)) -> bool !io
+  (let* ((ps (entry-ptx-str emap "alien_plan_rowwise_adagrad_state_f32"))
+         (rs (pi/ptx-launch ps '(1 1 1) '(2 1 1)
+               (list (mk-sb 1 'f32 (list 5.0)) (mk-sb 2 'f32 (list nan-f 1.0))
+                     (mk-sb 3 'f32 (list 0.0))
+                     (sim/sim-arg-scalar 's64 1) (sim/sim-arg-scalar 's64 2)
+                     (mk-sb 4 'f32 (list 2.0 3.0)) (sim/sim-arg-scalar 'f32 0.0))
+               1000000))
+         (s-buf (if (eq (car rs) 'ok) (sim/simbuf-data (get (nth 1 (cdr rs)) "new_acc")) (error (str rs))))
+         (s-val (pvec-ref s-buf 0))
+         (pp (entry-ptx-str emap "alien_plan_rowwise_adagrad_param_f32"))
+         (rp (pi/ptx-launch pp '(1 1 1) '(2 1 1)
+               (list (mk-sb 1 'f32 (list 2.0)) (mk-sb 2 'f32 (list 0.0))
+                     (mk-sb 3 'f32 (list 4.0)) (mk-sb 4 'f32 (list 0.0))
+                     (sim/sim-arg-scalar 's64 1) (sim/sim-arg-scalar 's64 1)
+                     (sim/sim-arg-scalar 'f32 0.1) (sim/sim-arg-scalar 'f32 1e-6) (sim/sim-arg-scalar 'f32 nan-f))
+               1000000))
+         (p-buf (if (eq (car rp) 'ok) (sim/simbuf-data (get (nth 1 (cdr rp)) "out")) (error (str rp))))
+         (p-val (pvec-ref p-buf 0)))
+    (check! (cat "rowwise_adagrad_state NaN grad row must produce NaN new_acc (got " (str s-val) ")") (not (= s-val s-val)))
+    (check! (cat "rowwise_adagrad_param NaN wd must produce NaN out (got " (str p-val) ")") (not (= p-val p-val)))
+    t))
+
+(def- push-vec-elts ((v any) (i i64) (n i64) (stk (list any))) -> (list any)
+  (if (fx>= i n) stk (push-vec-elts v (fx+ i 1) n (cons (at v i) stk))))
+
+(def- count-raw-ptx-ast ((stk (list any)) (acc i64)) -> i64
+  (if (null stk)
+    acc
+    (let ((x (car stk)) (rest (cdr stk)))
+      (cond
+        ((stringp x) (count-raw-ptx-ast rest (if (ptx-lit-p x) (fx+ acc (len x)) acc)))
+        ((pairp x) (count-raw-ptx-ast (cons (car x) (cons (cdr x) rest)) acc))
+        ((vecp x) (count-raw-ptx-ast (push-vec-elts x 0 (len x) rest) acc))
+        (t (count-raw-ptx-ast rest acc))))))
+
+(def- verify-zero-raw-ptx! ((fs (list str))) -> bool (!io !fs-ro)
+  (if (null fs)
+    t
+    (let* ((f (car fs))
+           (pr (try-parse-lisp (read-file f)))
+           (b (if (and (vecp pr) (eq (at pr 0) 'ok)) (count-raw-ptx-ast (list (at pr 1)) 0) -1)))
+      (check! (cat f " has 0 B raw PTX literals (got " (str b) ")") (fx= b 0))
+      (verify-zero-raw-ptx! (cdr fs)))))
+
+;; ---------------------------------------------------------------------------
+;; O(N) HAMT-backed per-entry bound ptxas verifier + POSIX signal-safe arch probe
+;; ---------------------------------------------------------------------------
+
+;; Returns t iff line mentions any stack frame or spill counter.
+(def- any-spill-line? ((ln str)) -> bool
+  (or (s/contains ln "bytes stack frame") (s/contains ln "spill stores")
+      (s/contains ln "spill loads") (s/contains ln "stack frame")))
+
+;; Strips "<prog> info<spaces>:<spaces>" accepting ptxas/ptxas129/ptxas13 prefixes, or nil.
+(def- strip-info-prefix ((tl str)) -> (? str)
+  (let ((i (string-find tl " info" 0)))
+    (if (fx<= i 0)
+      nil
+      (let* ((prog (sub tl 0 i))
+             (col (string-find tl ":" (fx+ i 5))))
+        (if (and (fx< (string-find prog " " 0) 0) (s/contains prog "ptxas")
+                 (fx> col (fx+ i 4)) (equal (s/trim (sub tl (fx+ i 5) col)) ""))
+          (s/trim (sub tl (fx+ col 1) (len tl)))
+          nil)))))
+
+;; Single-pass O(N) HAMT state machine binding each 0-stack/0-spill line to its entry & Function properties.
+(def- scan-ptxas-entries ((ls (list str)) (cur (? str)) (pend bool) (seen any) (cnt i64)) -> any
+  (if (null ls)
+    (if (and (null cur) (not pend)) (cons cnt seen) nil)
+    (let* ((tl (s/trim (car ls)))
+           (info (strip-info-prefix tl)))
+      (cond
+        ((and (stringp info) (s/starts-with info "Compiling entry function '"))
+         (let* ((q (string-find info "'" 26))
+                (nm (if (fx> q 26) (sub info 26 q) "")))
+           (if (or (not (null cur)) (fx= (len nm) 0) (has seen nm))
+             nil
+             (scan-ptxas-entries (cdr ls) nm nil seen cnt))))
+        ((and (stringp info) (s/starts-with info "Function properties for "))
+         (let ((nm (s/trim (sub info 24 (len info)))))
+           (if (and (stringp cur) (equal nm cur) (not pend))
+             (scan-ptxas-entries (cdr ls) cur t seen cnt)
+             nil)))
+        ((any-spill-line? tl)
+         (if (and pend (stringp cur) (not (has seen cur))
+                  (equal tl "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads"))
+           (scan-ptxas-entries (cdr ls) nil nil (put seen cur t) (fx+ cnt 1))
+           nil))
+        (t (scan-ptxas-entries (cdr ls) cur pend seen cnt))))))
+
+;; Fail-closed per-entry bound ptxas log verifier: 0 warnings, exact HAMT binding for every entry in exp-names.
+(def- ptxas-log-clean? ((log str) (exp-names (list str))) -> bool
+  (if (s/contains (string-downcase log) "warning")
+    nil
+    (let ((res (scan-ptxas-entries (s/split-lines log) nil nil (map) 0)))
+      (and (pairp res) (fx= (car res) (length exp-names)) (all-entries-seen? exp-names (cdr res))))))
+
+;; Classifies ptxas arch probe result: checks POSIX signal crashes BEFORE unsupported-arch messages.
+(def- classify-arch-probe ((rc i64) (msg str)) -> sym
+  (cond
+    ((fx= rc 0) 'ok)
+    ((signal-crash-rc? rc) 'error)
+    ((or (s/contains msg "is not defined for option 'gpu-name'")
+         (s/contains msg "Unsupported .target")
+         (s/contains msg "Unsupported .version")) 'unsupported)
+    (t 'error)))
+
+;; Self-tests per-entry bound scanner & signal-crash arch classifier on positive and negative boundary cases.
+(def- verify-spill-matcher! () -> bool !io
+  (let* ((hdr "ptxas129 info : Compiling entry function 'k0' for 'sm_80'\nptxas129 info : Function properties for k0\n")
+         (zln "    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n")
+         (good (cat hdr zln)))
+    (check! "accepts exact bound 0/0/0 with ptxas129 prefix" (ptxas-log-clean? good '("k0")))
+    (check! "rejects missing entry" (not (ptxas-log-clean? good '("k0" "k1"))))
+    (check! "rejects wrong entry name" (not (ptxas-log-clean? good '("k1"))))
+    (check! "rejects duplicate summary line" (not (ptxas-log-clean? (cat good zln) '("k0"))))
+    (check! "rejects duplicate entry" (not (ptxas-log-clean? (cat good good) '("k0"))))
+    (check! "rejects unmatched Function properties"
+            (not (ptxas-log-clean? (cat "ptxas info : Compiling entry function 'k0' for 'sm_80'\nptxas info : Function properties for k1\n" zln) '("k0"))))
+    (check! "rejects 80 bytes stack frame"
+            (not (ptxas-log-clean? (cat hdr "    80 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n") '("k0"))))
+    (check! "rejects -1 bytes stack frame"
+            (not (ptxas-log-clean? (cat hdr "    -1 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads\n") '("k0"))))
+    (check! "rejects non-zero spill store"
+            (not (ptxas-log-clean? (cat hdr "    0 bytes stack frame, 4 bytes spill stores, 0 bytes spill loads\n") '("k0"))))
+    (check! "rejects non-zero spill load"
+            (not (ptxas-log-clean? (cat hdr "    0 bytes stack frame, 0 bytes spill stores, 8 bytes spill loads\n") '("k0"))))
+    (check! "rejects malformed truncated line"
+            (not (ptxas-log-clean? (cat hdr "    0 bytes stack frame, 0 bytes spill stores\n") '("k0"))))
+    (check! "rejects case-insensitive warning"
+            (not (ptxas-log-clean? (cat "ptxas Warning : deprecated\n" good) '("k0"))))
+    (check! "rejects SIGSEGV (139) + Unsupported .target"
+            (eq (classify-arch-probe 139 "Unsupported .target sm_90a") 'error))
+    (check! "rejects negative signal (-11) + gpu-name"
+            (eq (classify-arch-probe -11 "Value 'sm_103' is not defined for option 'gpu-name'") 'error))
+    (check! "accepts clean unsupported-arch rc=255"
+            (eq (classify-arch-probe 255 "Value 'sm_103' is not defined for option 'gpu-name'") 'unsupported))
+    t))
+
+;; Probes whether ptxas supports target arch; fails closed on signal crashes and unexpected errors.
+(def- ptxas-has-arch? ((ptxas str) (td str) (arch str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((k (cg/make-cabikernel "probe_k" nil nil nil nil nil))
+         (r (cg/emit-cabi-module-ver 'sm_80 "7.0" (list k)))
+         (in-p (sh/path-join td (cat "probe_" arch ".ptx")))
+         (out-p (sh/path-join td (cat "probe_" arch ".cubin")))
+         (_w (sh/write-atomic in-p (if (eq (car r) 'ok) (cdr r) "") 384))
+         (res (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-O3" "-o" out-p in-p) ""))
+         (msg (cat (at res 1) "\n" (at res 2)))
+         (cls (classify-arch-probe (at res 0) msg)))
+    (cond
+      ((eq cls 'ok) t)
+      ((eq cls 'unsupported) nil)
+      (t (error (cat "unexpected ptxas arch probe failure (rc=" (str (at res 0)) ") on " arch ": " msg))))))
+
+;; Assembles all modules in mods (list of #(tag ptx exp-names)) on arch with strict per-entry 0-stack/0-spill.
+(def- run-ptxas-mods! ((ptxas str) (td str) (arch str) (mods (list (vec any)))) -> bool (!io !fs !fs-ro !exec !try)
+  (if (null mods)
+    t
+    (let* ((m (car mods)) (tag (at m 0)) (ptx (at m 1)) (exp-names (at m 2))
+           (in-p (sh/path-join td (cat tag "_" arch ".ptx")))
+           (out-p (sh/path-join td (cat tag "_" arch ".cubin")))
+           (_w (sh/write-atomic in-p ptx 384))
+           (res (sh/exec-cmd (list ptxas (cat "-arch=" arch) "-O3" "--verbose" "-o" out-p in-p) ""))
+           (log (cat (at res 1) "\n" (at res 2)))
+           (n (length exp-names)))
+      (check! (cat "ptxas " tag " " arch " exit 0: " log) (fx= (at res 0) 0))
+      (check! (cat "ptxas " tag " " arch " strict per-entry 0-warning/0-stack/0-spill (" (str n) "): " log)
+              (ptxas-log-clean? log exp-names))
+      (print (cat "[PASS] ptxas " tag " " arch ": " (str n) "/" (str n) " bound entries, 0 stack, 0 spill"))
+      (run-ptxas-mods! ptxas td arch (cdr mods)))))
+
+;; Runs live ptxas checks unconditionally on sm_80 plus optional sm_90a/sm_103 when supported.
+(def- verify-live-ptxas! ((td str) (mods (list (vec any)))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ptxas (find-ptxas)))
+    (if (null ptxas)
+      (progn (print "[SKIP] m18_w5b4 ptxas check: ptxas not found") t)
+      (progn
+        (check! "ptxas must support required sm_80" (ptxas-has-arch? ptxas td "sm_80"))
+        (run-ptxas-mods! ptxas td "sm_80" mods)
+        (if (ptxas-has-arch? ptxas td "sm_90a")
+          (run-ptxas-mods! ptxas td "sm_90a" mods)
+          (print "[SKIP] m18_w5b4 ptxas optional arch sm_90a unsupported"))
+        (if (ptxas-has-arch? ptxas td "sm_103")
+          (run-ptxas-mods! ptxas td "sm_103" mods)
+          (print "[SKIP] m18_w5b4 ptxas optional arch sm_103 unsupported"))
+        t))))
+
+;; Runs emit_ml_ptx.aln --only pack into out-dir and fails closed on non-zero exit.
+(def- emit-pack! ((ar str) (td str) (out-dir str) (pack str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((res (sh/exec-env (list (cons "TMPDIR" td))
+                          (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                                "--out-dir" out-dir "--only" pack) "")))
+    (check! (cat "emit_ml_ptx --only " pack ": " (at res 2)) (fx= (at res 0) 0))))
+
+;; Runs all Wave 5B-4 gates in isolated temp dir td.
+(def- run-all-gates ((td str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "./build/alien-run" "alien-run"))
+         (d1 (sh/path-join td "out1")) (d2 (sh/path-join td "out2")))
+    (emit-pack! ar td d1 "plan-ops")
+    (emit-pack! ar td d2 "plan-ops")
+    (emit-pack! ar td d1 "nccl-p2p")
+    (emit-pack! ar td d1 "paged-attn")
+    (emit-pack! ar td d1 "dist-shm-dma")
+    (let* ((h-plan1 (read-file (sh/path-join d1 "rt_cuda_plan_ops_ptx.h")))
+           (h-plan2 (read-file (sh/path-join d2 "rt_cuda_plan_ops_ptx.h")))
+           (h-p2p (read-file (sh/path-join d1 "rt_nccl_p2p_ptx.h")))
+           (h-pa (read-file (sh/path-join d1 "rt_cuda_paged_attn_ptx.h")))
+           (h-dma (read-file (sh/path-join d1 "rt_dist_shm_dma_ptx.h")))
+           (p-ops (extract-c-array h-plan1 "RT_CUDA_PLAN_OPS_PTX"))
+           (p-rec (extract-c-macro h-plan1 "RT_CUDA_PLAN_RECSYS_CORE_PTX"))
+           (p-ar (extract-c-array h-p2p "RT_CUDA_P2P_AR_PTX"))
+           (p-cast (extract-c-array h-p2p "RT_CUDA_DIST_BF16_CAST_PTX"))
+           (p-pa (extract-c-array h-pa "RT_CUDA_PAGED_ATTN_PTX"))
+           (p-dma (extract-c-array h-dma "RT_DMA_CAP_PTX")))
+      (check! "plan-ops emission byte-deterministic" (equal h-plan1 h-plan2))
+      (verify-cabi-primitives!)
+      (verify-spill-matcher!)
+      (verify-zero-raw-ptx!
+        '("ext/ml/kernels/emit_plan_ops_base.aln"
+          "ext/ml/kernels/emit_plan_ops_hstu.aln"
+          "ext/ml/kernels/emit_nccl_p2p.aln"
+          "ext/ml/kernels/emit_paged_attn.aln"
+          "ext/ml/kernels/emit_dist_shm_dma_util.aln"
+          "ext/ml/kernels/emit_dist_shm_dma.aln"))
+      (let* ((ops-idx (verify-module! "RT_CUDA_PLAN_OPS_PTX" p-ops "7.0" 17 (expected-plan-ops-specs) nil))
+             (rec-idx (verify-module! "RT_CUDA_PLAN_RECSYS_CORE_PTX (HSTU)" p-rec "7.0" 15 (expected-hstu-specs) nil))
+             (ar-idx (verify-module! "RT_CUDA_P2P_AR_PTX" p-ar "7.0" 12 (expected-p2p-ar-specs) t))
+             (cast-idx (verify-module! "RT_CUDA_DIST_BF16_CAST_PTX" p-cast "7.0" 2 (expected-cast-specs) t))
+             (pa-idx (verify-module! "RT_CUDA_PAGED_ATTN_PTX" p-pa "7.4" 4 (expected-paged-attn-specs) t))
+             (dma-idx (verify-module! "RT_DMA_CAP_PTX" p-dma "7.0" 12 (expected-dma-specs) t)))
+        (check! "HSTU zero 32-bit mad.lo.s32" (not (s/contains p-rec "mad.lo.s32 ")))
+        (check! "RECSYS_CORE single smem_pr extern" (fx= (count-sub-go p-rec ".extern .shared .align 16 .b8 smem_pr[];" 0 0) 1))
+        (run-interp-check! (cdr ops-idx))
+        (verify-live-ptxas! td
+          (list (vec "plan_ops" p-ops (car ops-idx)) (vec "recsys_core" p-rec (car rec-idx))
+                (vec "p2p_ar" p-ar (car ar-idx)) (vec "bf16_cast" p-cast (car cast-idx))
+                (vec "paged_attn" p-pa (car pa-idx)) (vec "dma_cap" p-dma (car dma-idx))))
+        t))))
+
+;; CLI entrypoint.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((td (sh/mktemp-dir "alien_m18_w5b4_"))
+         (r (xa-try (lambda () -> bool (run-all-gates td))))
+         (_rm (sh/rm-rf td)))
+    (if (and (vecp r) (eq (at r 0) 'ok) (at r 1))
+      (progn (print "M18_W5B4_GIR_PLAN_NCCL_PAGED_DMA_OK") 0)
+      (progn (print-err (cat "[FAIL] m18_w5b4_gir_plan_nccl_paged_dma_test: " (str (at r 1)))) 1))))

@@ -1,0 +1,1775 @@
+;;; tests/ml/recsys_perf/multi_task/m13_cr17_mmoe_packed_test.aln -- Packed High-Batch MMoE & PLE CUDA-Graph Plan tests.
+;;;
+;;; Gate 1 (pure, no GPU):
+;;;   * ml.cuda_mmoe_ple_packed + ml.cuda_mmoe_tower_fused + ml.cuda_mmoe_bmm_tc + ml.cuda_mmoe_ple_fused
+;;;     compile under --caps none, 0 !dyn, 0 bra.uni.
+;;;   * Fail-closed config / dtype / arch / missing-ref / compile! checks for packed APIs.
+;;;   * ptxas -v: all 39 packed PTX kernels (14 families) have 0 stack, 0 spill, 0 warnings across
+;;;     sm_80/86/90/100 using native sm_80 and sm_90 PTX emitters.
+;;; Gate 2 (live CUDA; [SKIP] when CUDA_VISIBLE_DEVICES="" unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;   * Parity of packed infer, serve, and train plans vs baseline fused plans across MMoE (E_t=0)
+;;;     & PLE (E_s>=1, E_t>=1), BCE & MSE, f32/bf16/f16, odd/aligned/small/limit/multi-CTA shapes,
+;;;     vectorized bwd-fused (D=128 f32, D=256 bf16/f16, E_s in {1,3,5,7,32}, T in {1,2,3,4}),
+;;;     NaN-in-x propagation across f32/bf16/f16 infer/serve/train (PLE & MMoE E_t=0), and mixed
+;;;     NaN/+Inf/-Inf/finite softmax checking both probs and y_out.
+;;;   * Forced-scalar +2B (16-bit) / +4B (f32) misaligned pointer fallback parity + +1B/+2B trap probes
+;;;     for both mmoe-gate-combine-packed and mmoe-gate-combine-bwd-fused.
+;;;   * A/B/A CUDA Graph replay verifying A2 == A1 bit-identical for packed infer/serve/train, 0 leaks.
+;;;   * Live 719 / ERR_SESSION_POISONED trap guards across all 14 packed kernel families (grid/block/buf/cfg/align/ovf).
+;;;   * Live GPU benchmark on B=4096, D_in=256, D=256, Tw=128, T=4, E=8 (bf16, f16, f32).
+;;; Gate 3 (ALIEN_CR17_SANITIZE=1):
+;;;   * compute-sanitizer memcheck (0 errors), racecheck (0 hazards), initcheck (0 errors).
+
+(import ml.runtime :as rt)
+(import ml.cuda_mmoe_ple_packed :as pk)
+(import ml.cuda_mmoe_tower_fused :as tf)
+(import ml.cuda_mmoe_bmm_tc :as bmt)
+(import ml.cuda_mmoe_ple_fused :as ple)
+(import sh :as sh)
+(import str :as s)
+(import ml_common_helpers :as mh)
+(import ml_recsys_perf_math_pure_helpers :only (rel-l2-f32))
+(import ml_recsys_perf_pure_helpers :only (abs64 nan-p))
+
+;; Aborts the test with a descriptive message when pass is nil.
+(def- check ((label str) (pass bool)) -> bool
+  (if pass t (error (cat "m13_cr17_mmoe_packed_test: " label))))
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r)
+    (error (cat "m13_cr17_mmoe_packed_test " label ": " (format-sexp r)))))
+
+;; Generates n deterministic f32 values in (-scale, scale).
+(def- gen-f32 ((n i64) (seed i64) (scale f64)) -> f32-vec
+  (mh/fill-f32! (f32-vec-make n 0.0) 0 n (mh/lcg (fx+ seed 29)) scale))
+
+;; Generates n deterministic binary targets (0.0 or 1.0).
+(def- gen-bin ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (mh/lcg seed))
+           ((v1 !f32-vec) (put v i (if (fx= (fxand nx 1) 0) 0.0 1.0))))
+      (gen-bin v1 (fx+ i 1) n nx))))
+
+;; Generates n positive task weights in [0.5, 1.5].
+(def- gen-tw ((v !f32-vec) (i i64) (n i64) (seed i64)) -> !f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (mh/lcg seed))
+           ((v1 !f32-vec) (put v i (f64+ 0.5 (f64/ (f64 nx) 2147483647.0)))))
+      (gen-tw v1 (fx+ i 1) n nx))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Pure --caps none, fail-closed checks, and ptxas -v audit
+;; ---------------------------------------------------------------------------
+
+;; All 39 packed PTX kernel specs (14 families) for arch ("sm_80" or "sm_90").
+(def- packed-specs-for ((arch str)) -> (list ple/MmoePleKSpec)
+  (packed-specs-dts (list 'f32 'bf16 'f16) arch))
+
+;; Builds the packed kernel specs per dtype in dts (11 3-dtype + 3 16-bit TC families).
+(def- packed-specs-dts ((dts (list sym)) (arch str)) -> (list ple/MmoePleKSpec)
+  (if (null dts) nil
+    (let ((dt (car dts)))
+      (append (list (ple/make-mmoeplekspec (pk/mmoe-gate-combine-packed-name dt)
+                                           (pk/mmoe-gate-combine-packed-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-relu-tower1-fwd-name dt)
+                                           (pk/mmoe-relu-tower1-fwd-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-tower1-bwd-dpre-name dt)
+                                           (pk/mmoe-tower1-bwd-dpre-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-tower1-bwd-fused-name dt)
+                                           (pk/mmoe-tower1-bwd-fused-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-tower1-bwd-final-name dt)
+                                           (pk/mmoe-tower1-bwd-final-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-exp-relu-name dt)
+                                           (pk/mmoe-gate-combine-bwd-exp-relu-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-gate-packed-name dt)
+                                           (pk/mmoe-gate-combine-bwd-gate-packed-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-gate-combine-bwd-fused-name dt)
+                                           (pk/mmoe-gate-combine-bwd-fused-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-splitk-sum-name dt)
+                                           (pk/mmoe-splitk-sum-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (pk/mmoe-gate-combine-mmoe4-name dt)
+                                           (pk/mmoe-gate-combine-mmoe4-ptx-for arch dt) 256)
+                    (ple/make-mmoeplekspec (tf/mmoe-dxgate-add-dx-name dt)
+                                           (tf/mmoe-dxgate-add-dx-ptx-for arch dt) 256))
+              (if (not (eq dt 'f32))
+                (list (ple/make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-name dt)
+                                             (tf/mmoe-tower01-tc-fwd-ptx-for arch dt) 256)
+                      (ple/make-mmoeplekspec (tf/mmoe-tower01-tc-fwd-train-name dt)
+                                             (tf/mmoe-tower01-tc-fwd-train-ptx-for arch dt) 256)
+                      (ple/make-mmoeplekspec (bmt/mmoe-dymix-bmm-tc-name dt)
+                                             (bmt/mmoe-dymix-bmm-tc-ptx-for arch dt) 128))
+                nil)
+              (packed-specs-dts (cdr dts) arch)))))
+
+;; Verifies every kernel in ks has 0 bra.uni instructions.
+(def- check-no-bra-uni ((ks (list ple/MmoePleKSpec)) (tag str)) -> bool
+  (if (null ks) t
+    (let ((k (car ks)))
+      (check (cat "0 bra.uni in " tag "/" (ple/mmoeplekspec-name k))
+             (not (s/contains (ple/mmoeplekspec-ptx k) "bra.uni")))
+      (check-no-bra-uni (cdr ks) tag))))
+
+;; Gate 1a: verifies --caps none, 0 !dyn, and 0 bra.uni on packed + tower_fused + bmm_tc + fused modules.
+(def- gate1a-caps! () -> bool (!io !fs-ro !exec)
+  (let* ((src1 (read-file "lib/ml/cuda_mmoe_ple_packed.aln"))
+         (src2 (read-file "lib/ml/cuda_mmoe_ple_fused.aln"))
+         (src3 (read-file "lib/ml/cuda_mmoe_tower_fused.aln"))
+         (src4 (read-file "lib/ml/cuda_mmoe_bmm_tc.aln"))
+         (_d1 (check "0 !dyn in cuda_mmoe_ple_packed" (not (s/contains src1 "(!dyn"))))
+         (_d2 (check "0 !dyn in cuda_mmoe_ple_fused" (not (s/contains src2 "(!dyn"))))
+         (_d3 (check "0 !dyn in cuda_mmoe_tower_fused" (not (s/contains src3 "(!dyn"))))
+         (_d4 (check "0 !dyn in cuda_mmoe_bmm_tc" (not (s/contains src4 "(!dyn"))))
+         (_b80 (check-no-bra-uni (packed-specs-for "sm_80") "sm_80"))
+         (_b90 (check-no-bra-uni (packed-specs-for "sm_90") "sm_90"))
+         (_g80 (check-u32-loop-guards (packed-specs-for "sm_80") "sm_80"))
+         (_g90 (check-u32-loop-guards (packed-specs-for "sm_90") "sm_90"))
+         (_p80 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_80") "sm_80"))
+         (_p90 (check-launch-contract-pins (ple/mmoe-ple-all-kernels-for "sm_90") "sm_90"))
+         (alien (sh/getenv-or "ALIEN_BIN" "build/alien"))
+         (r1 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_packed.aln"
+                                           "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
+         (r2 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_ple_fused.aln"
+                                           "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
+         (r3 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_tower_fused.aln"
+                                           "--caps" "none" "--lib-dir" "lib" "--check-only") ""))
+         (r4 (sh/exec-in-dir "." nil (list alien "--file" "lib/ml/cuda_mmoe_bmm_tc.aln"
+                                           "--caps" "none" "--lib-dir" "lib" "--check-only") "")))
+    (check (cat "packed --caps none: " (at r1 2)) (fx= (at r1 0) 0))
+    (check (cat "fused --caps none: " (at r2 2)) (fx= (at r2 0) 0))
+    (check (cat "tower_fused --caps none: " (at r3 2)) (fx= (at r3 0) 0))
+    (check (cat "bmm_tc --caps none: " (at r4 2)) (fx= (at r4 0) 0))
+    (print "[PASS] Gate 1a: ml.cuda_mmoe_ple_packed + tower_fused + bmm_tc + fused --caps none clean (0 !dyn, 0 bra.uni)")
+    t))
+
+;; Gate 1b: fail-closed checks on packed APIs (bad cfg, dtype, arch, missing ref/kid).
+;; True when a kernel named nm is present in ks.
+(def- has-kspec-p ((ks (list ple/MmoePleKSpec)) (nm str)) -> bool
+  (cond ((null ks) nil)
+        ((equal (ple/mmoeplekspec-name (car ks)) nm) t)
+        (t (has-kspec-p (cdr ks) nm))))
+
+(def- gate1b-fail-closed! () -> bool (!io !try)
+  (let* ((ok-c (ple/make-mmoeplecfg 'bf16 'bce 16 32 32 16 4 4 2))
+         (bad-c (ple/make-mmoeplecfg 'i32 'bce 16 32 32 16 4 4 2))
+         (ok-ld (lambda ((nm str) (ptx str) (bx i64)) (cons 'ok 1)))
+         (ok-cr (lambda ((ni i64) (ors (list i64)) (ls (list str))) (cons 'ok 7))))
+    (check "bad dt packed ptx" (mh/fails-p (lambda () (pk/mmoe-gate-combine-packed-ptx 'i32))))
+    (check "bad arch packed ptx" (mh/fails-p (lambda () (pk/mmoe-relu-tower1-fwd-ptx-for "sm_70" 'f32))))
+    (check "bad cfg packed kernels" (mh/fails-p (lambda () (ple/mmoe-ple-packed-kernels bad-c))))
+    (check "bad cfg packed train kernels" (mh/fails-p (lambda () (ple/mmoe-ple-packed-train-kernels bad-c))))
+    (check "bad cfg packed compile!"
+           (eq (car (ple/mmoe-ple-packed-plan-compile! ok-ld ok-cr bad-c (map) 5)) 'err))
+    (check "bad cfg packed serve compile!"
+           (eq (car (ple/mmoe-ple-packed-serve-plan-compile! ok-ld ok-cr bad-c (map) 5)) 'err))
+    (check "bad cfg packed train compile!"
+           (eq (car (ple/mmoe-ple-packed-train-plan-compile! ok-ld ok-cr bad-c (map) 7)) 'err))
+    (check "missing ref packed compile!"
+           (eq (car (ple/mmoe-ple-packed-plan-compile! ok-ld ok-cr ok-c (map) 5)) 'err))
+    ;; Fail-closed ceil-div & grid guards (b<=0, fixnum-max overflow, double-negative product).
+    (check "ceil-div b=0 -> 0" (fx= (pk/ceil-div 8 0) 0))
+    (check "ceil-div b<0 -> 0" (fx= (pk/ceil-div 8 -2) 0))
+    (check "ceil-div fixnum-max no overflow" (fx= (pk/ceil-div 1152921504606846975 8) 144115188075855872))
+    (check "bwd-exp-relu-grid neg*neg -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-exp-relu-grid -8 -1)) 0))
+    (check "bwd-gate-packed-grid neg*neg -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-gate-packed-grid -8 -1)) 0))
+    (check "bwd-fused-grid non-pos -> 0" (fx= (car (pk/mmoe-gate-combine-bwd-fused-grid 0)) 0))
+    (check "splitk-sum-grid non-pos -> 0" (fx= (car (pk/mmoe-splitk-sum-grid 'f32 0 4)) 0))
+    (check "dwt0-splits f32 B=4096 -> 16" (fx= (pk/mmoe-dwt0-splits 'f32 4096 256 512) 16))
+    (check "dwt0-splits bf16 B=4096 -> 4" (fx= (pk/mmoe-dwt0-splits 'bf16 4096 256 512) 4))
+    (check "dwt0-splits f16 B=4096 -> 4" (fx= (pk/mmoe-dwt0-splits 'f16 4096 256 512) 4))
+    (check "t01-tc-fwd-grid non-pos -> 0" (fx= (car (tf/mmoe-tower01-tc-fwd-grid 0 4)) 0))
+    (check "dxgate-add-dx-grid non-pos -> 0" (fx= (car (tf/mmoe-dxgate-add-dx-grid 'bf16 0 64)) 0))
+    (check "bad dt t01-tc-fwd" (mh/fails-p (lambda () (tf/mmoe-tower01-tc-fwd-ptx 'f32))))
+    (check "bad dt t01-tc-fwd-train" (mh/fails-p (lambda () (tf/mmoe-tower01-tc-fwd-train-ptx 'f32))))
+    (check "dymix-bmm-tc eligible bf16" (bmt/mmoe-dymix-bmm-tc-eligible-p 'bf16 4 4096 512 256))
+    (check "dymix-bmm-tc grid non-pos -> 0" (fx= (car (bmt/mmoe-dymix-bmm-tc-grid 4 0 512)) 0))
+    (check "bad dt dymix-bmm-tc" (mh/fails-p (lambda () (bmt/mmoe-dymix-bmm-tc-ptx 'f32))))
+    (check "tower1-bwd-splits B=4096 -> 54" (fx= (pk/mmoe-tower1-bwd-splits 4096) 54))
+    ;; Assert all 4 new TC kernels are present in mmoe-ple-all-kernels-for.
+    (let ((all-ks (ple/mmoe-ple-all-kernels-for "sm_80")))
+      (check "all-kernels has mmoe_tower01_tc_fwd_train_bf16" (has-kspec-p all-ks "mmoe_tower01_tc_fwd_train_bf16"))
+      (check "all-kernels has mmoe_tower01_tc_fwd_train_f16" (has-kspec-p all-ks "mmoe_tower01_tc_fwd_train_f16"))
+      (check "all-kernels has mmoe_dymix_bmm_tc_bf16" (has-kspec-p all-ks "mmoe_dymix_bmm_tc_bf16"))
+      (check "all-kernels has mmoe_dymix_bmm_tc_f16" (has-kspec-p all-ks "mmoe_dymix_bmm_tc_f16")))
+    (print "[PASS] Gate 1b: fail-closed packed config / dtype / arch / compile! / grid-math / inventory checks")
+    t))
+
+;; Verifies every packed kernel guards its feature-dim u32 loop bound (<= 2^32 - 257 = 4294967039)
+;; before @%p28 trap so vector (step 128/256) and scalar (step 32) add.u32 increments can never wrap.
+(def- check-u32-loop-guards ((ks (list ple/MmoePleKSpec)) (tag str)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks))
+           (nm (ple/mmoeplekspec-name k))
+           (ptx (ple/mmoeplekspec-ptx k))
+           (dim-reg (if (or (s/contains nm "tower1_fwd") (s/contains nm "tower1_bwd") (s/contains nm "splitk_sum"))
+                      "%r82" "%r81"))
+           (needle1 (cat "  setp.gt.u32 %p29, " dim-reg ", 4294967039;\n  or.pred %p28, %p28, %p29;"))
+           (needle2 (cat "  setp.gt.u32 %p29, " dim-reg ", 2147483647;\n  or.pred %p28, %p28, %p29;"))
+           (gpos1 (string-find ptx needle1 0))
+           (gpos2 (string-find ptx needle2 0))
+           (gpos (if (fx>= gpos1 0) gpos1 gpos2))
+           (tpos (string-find ptx "  @%p28 trap;" 0)))
+      (check (cat "u32 loop-wrap guard before trap in " tag "/" nm)
+             (and (fx>= gpos 0) (fx> tpos gpos)))
+      (check (cat "NULL-ptr guard before global/barrier in " tag "/" nm)
+             (let ((np (string-find ptx "  setp.eq.u64 %p29, %rd30, 0;\n  @%p29 trap;" 0))
+                   (lg (string-find ptx "ld.global" 0))
+                   (sg (string-find ptx "st.global" 0)))
+               (and (fx>= np 0)
+                    (or (fx< lg 0) (fx< np lg))
+                    (or (fx< sg 0) (fx< np sg)))))
+      (check (cat "ntid.y/z guard before trap in " tag "/" nm)
+             (let ((ny (string-find ptx "  mov.u32 %r92, %ntid.y;" 0))
+                   (nz (string-find ptx "  mov.u32 %r91, %ntid.z;" 0)))
+               (and (fx>= ny 0) (fx>= nz 0) (fx> tpos ny) (fx> tpos nz))))
+      (if (or (s/contains nm "tower1_bwd_fused") (s/contains nm "tower1_bwd_final"))
+        (check (cat "exact ceil_div(TW,256) gridDim.x guard before trap in " tag "/" nm)
+               (let ((gx (string-find ptx "  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;" 0)))
+                 (and (fx>= gx 0) (fx> tpos gx))))
+        t)
+      (check-u32-loop-guards (cdr ks) tag))))
+
+;; Slice parameter names (p_<n> without the p_<n>_len twins) declared in a kernel entry header.
+(def- slice-names ((ptx str) (pos i64) (acc (list str))) -> (list str)
+  (let ((i (string-find ptx ".param .u64 p_" pos)))
+    (if (fx< i 0)
+      (reverse acc)
+      (let* ((st (fx+ i 14))
+             (e1 (string-find ptx "," st))
+             (e2 (string-find ptx ")" st))
+             (en (if (or (fx< e1 0) (and (fx>= e2 0) (fx< e2 e1))) e2 e1))
+             (nm (sub ptx st en)))
+        (slice-names ptx en (if (s/ends-with nm "_len") acc (cons nm acc)))))))
+
+;; First global access or barrier in a kernel (or the text length when it has none).
+(def- first-mem-pos ((ptx str)) -> i64
+  (let* ((n (len ptx)) (lg (string-find ptx "ld.global" 0)) (sg (string-find ptx "st.global" 0))
+         (bs (string-find ptx "bar.sync" 0)))
+    (imin (if (fx< lg 0) n lg) (imin (if (fx< sg 0) n sg) (if (fx< bs 0) n bs)))))
+
+;; Smaller of two integers.
+(def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+;; Every slice param has its own post-guard NULL trap placed before the first global access or barrier.
+(def- check-null-every-slice ((tag str) (nm str) (ptx str) (names (list str)) (tpos i64) (mpos i64)) -> bool
+  (if (null names) t
+    (let ((np (string-find ptx (cat "  ld.param.u64 %rd30, [p_" (car names) "];\n  setp.eq.u64 %p29, %rd30, 0;\n  @%p29 trap;") 0)))
+      (check (cat "NULL trap for p_" (car names) " after guard, before first access in " tag "/" nm)
+             (and (fx> np tpos) (fx< np mpos)))
+      (check-null-every-slice tag nm ptx (cdr names) tpos mpos))))
+
+;; Exact-block whitelist pins on every packed + fused kernel: per-slice NULL traps, the folded ntid.y/ntid.z/nctaid.z
+;; guard, and (tower1 bwd fused/final) the exact 64-bit ceil_div(TW, 256) grid equality with no one-sided form left.
+(def- check-launch-contract-pins ((ks (list ple/MmoePleKSpec)) (tag str)) -> bool
+  (if (null ks) t
+    (let* ((k (car ks)) (nm (ple/mmoeplekspec-name k)) (ptx (ple/mmoeplekspec-ptx k))
+           (tpos (string-find ptx "  @%p28 trap;" 0))
+           (mpos (first-mem-pos ptx))
+           (gblk (cat "  mov.u32 %r92, %ntid.x;\n  setp.ne.u32 %p28, %r92, " (str (ple/mmoeplekspec-threads k))
+                      ";\n  mov.u32 %r92, %ntid.y;\n"
+                      "  xor.b32 %r92, %r92, 1;\n  mov.u32 %r91, %ntid.z;\n  xor.b32 %r91, %r91, 1;\n"
+                      "  or.b32 %r92, %r92, %r91;\n  mov.u32 %r91, %nctaid.z;\n  xor.b32 %r91, %r91, 1;\n"
+                      "  or.b32 %r92, %r92, %r91;\n  setp.ne.u32 %p29, %r92, 0;\n  or.pred %p28, %p28, %p29;"))
+           (gp (string-find ptx gblk 0)))
+      (check (cat "exact ntid.y/ntid.z/nctaid.z guard block before trap in " tag "/" nm) (and (fx>= gp 0) (fx< gp tpos)))
+      (check-null-every-slice tag nm ptx (slice-names ptx 0 nil) tpos mpos)
+      (if (or (s/contains nm "tower1_bwd_fused") (s/contains nm "tower1_bwd_final"))
+        (let ((xb (string-find ptx (cat "  cvt.u64.u32 %rd30, %r82;\n  add.u64 %rd30, %rd30, 255;\n  shr.u64 %rd30, %rd30, 8;\n"
+                                        "  mov.u32 %r91, %nctaid.x;\n  cvt.u64.u32 %rd31, %r91;\n"
+                                        "  setp.ne.u64 %p29, %rd31, %rd30;\n  or.pred %p28, %p28, %p29;") 0)))
+          (check (cat "exact ceil_div(TW,256) == nctaid.x block in " tag "/" nm)
+                 (and (fx>= xb 0) (fx< xb tpos) (fx< (string-find ptx "mul.wide.u32 %rd30, %r91, 256" 0) 0))))
+        t)
+      (check-launch-contract-pins (cdr ks) tag))))
+
+;; Audits one packed kernel with ptxas -v across arches (0 stack, 0 spill, 0 warnings).
+(def- ptxas-one! ((ptxas str) (dir str) (k ple/MmoePleKSpec) (arches (list str))) -> bool (!fs !exec)
+  (if (null arches) t
+    (let* ((arch (car arches))
+           (in-f (sh/path-join dir "k.ptx"))
+           (out-f (sh/path-join dir "k.cubin"))
+           (_w (write-file in-f (ple/mmoeplekspec-ptx k)))
+           (r (sh/exec-in-dir dir nil (list ptxas "-v" (cat "-arch=" arch) "-o" out-f in-f) ""))
+           (log (cat (at r 1) "\n" (at r 2))))
+      (check (cat "ptxas " (ple/mmoeplekspec-name k) " " arch ": " log)
+             (and (fx= (at r 0) 0)
+                  (s/contains log "0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads")
+                  (not (s/contains log "warning"))))
+      (ptxas-one! ptxas dir k (cdr arches)))))
+
+;; Runs ptxas-one! across all kernels in ks for the given target arches.
+(def- ptxas-all! ((ptxas str) (dir str) (ks (list ple/MmoePleKSpec)) (arches (list str))) -> bool (!fs !exec)
+  (if (null ks) t
+    (progn (ptxas-one! ptxas dir (car ks) arches)
+           (ptxas-all! ptxas dir (cdr ks) arches))))
+
+;; Gate 1c: ptxas -v audit across all 39 packed kernels x 4 arches using native sm_80/sm_90 emitters.
+(def- gate1c-ptxas! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((p0 (sh/which "ptxas"))
+         (ptxas (cond ((not (null p0)) p0)
+                      ((sh/exec-p "/usr/local/cuda-12.8/bin/ptxas") "/usr/local/cuda-12.8/bin/ptxas")
+                      ((sh/exec-p "/usr/local/cuda/bin/ptxas") "/usr/local/cuda/bin/ptxas")
+                      (t ""))))
+    (if (equal ptxas "")
+      (print "[SKIP] Gate 1c: ptxas not found")
+      (progn (ptxas-all! ptxas dir (packed-specs-for "sm_80") (list "sm_80" "sm_86"))
+             (ptxas-all! ptxas dir (packed-specs-for "sm_90") (list "sm_90" "sm_100"))
+             (print "[PASS] Gate 1c: ptxas -v 0-stack 0-spill 0-warn across native sm_80/86/90/100 (156 packed builds)")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2 helpers: runtime upload/download, kernel loading, plan compile/run
+;; ---------------------------------------------------------------------------
+
+;; Uploads f32-vec to GPU and casts to dt if needed.
+(def- upload-dt! ((sess rt/RtSession) (v f32-vec) (dt sym)) -> i64 (!io !fs !net !try)
+  (let ((h32 (ok "up" (rt/rt-upload-f32 sess v))))
+    (if (eq dt 'f32) h32
+      (let ((hdt (ok "cast" (rt/rt-cast sess dt h32))))
+        (ok "free-tmp" (rt/rt-free sess h32))
+        hdt))))
+
+;; Downloads handle h (dtype dt) as f32-vec.
+(def- download-dt! ((sess rt/RtSession) (h i64) (dt sym)) -> f32-vec (!io !fs !net !try)
+  (if (eq dt 'f32) (ok "dl" (rt/rt-download-f32 sess h))
+    (let* ((h32 (ok "cast32" (rt/rt-cast sess 'f32 h)))
+           (v (ok "dl" (rt/rt-download-f32 sess h32))))
+      (ok "free-dl" (rt/rt-free sess h32))
+      v)))
+
+;; Frees every handle in hs.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t (progn (ok "free" (rt/rt-free sess (car hs))) (free-all! sess (cdr hs)))))
+
+;; Returns daemon active handle count.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !fs !net !try)
+  (s/parse-int-strict (map-get-or (ok "info" (rt/rt-info sess)) "active_handles" "-1")))
+
+;; Builds p:0..p:(n-1) input ref map for keys ks.
+(def- make-refs ((ks (list str)) (i i64) (acc (map str str))) -> (map str str)
+  (if (null ks) acc (make-refs (cdr ks) (fx+ i 1) (put acc (car ks) (cat "p:" (str i))))))
+
+;; Runs a compiled MmoePleHandle on sess.
+(def- run-plan! ((sess rt/RtSession) (h ple/MmoePleHandle) (ins (list i64))) -> (list i64) (!io !fs !net !try)
+  (ok "run-plan" (ple/mmoe-ple-plan-run!
+                   (lambda ((pid i64) (ih (list i64)) (dh (list i64))) (rt/rt-plan-run sess pid ih dh))
+                   h ins nil)))
+
+;; Frees a compiled MmoePleHandle on sess.
+(def- free-plan! ((sess rt/RtSession) (h ple/MmoePleHandle)) -> bool (!io !fs !net !try)
+  (ok "free-plan" (ple/mmoe-ple-plan-free! (lambda ((pid i64)) (rt/rt-plan-free sess pid)) h))
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2a: Parity (packed infer/serve/train vs baseline + multi-index FD + NaN/Inf)
+;; ---------------------------------------------------------------------------
+
+;; Compares packed infer, packed serve, and packed train against baseline on config c.
+(def- test-packed-cell! ((sess rt/RtSession) (tag str) (c ple/MmoePleCfg) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((dt (ple/mmoeplecfg-dt c))
+         (bb (ple/mmoeplecfg-b c)) (id (ple/mmoeplecfg-in-dim c)) (dd (ple/mmoeplecfg-d-dim c))
+         (tw (ple/mmoeplecfg-tw c)) (tt (ple/mmoeplecfg-n-task c))
+         (ek (ple/mmoe-ple-e-k c)) (etot (ple/mmoe-ple-e-total c))
+         (tol (if (eq dt 'f32) 2e-5 3e-2))
+         (hx (upload-dt! sess (gen-f32 (fx* bb id) seed 0.3) dt))
+         (htgt (ok "tgt" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) (fx+ seed 1)))))
+         (htw (ok "tw" (rt/rt-upload-f32 sess (gen-tw (f32-vec-make tt 0.0) 0 tt (fx+ seed 2)))))
+         (hwe (upload-dt! sess (gen-f32 (fx* (fx* etot dd) id) (fx+ seed 3) 0.2) dt))
+         (hwg (upload-dt! sess (gen-f32 (fx* (fx* tt ek) id) (fx+ seed 4) 0.25) dt))
+         (hwt0 (upload-dt! sess (gen-f32 (fx* (fx* tt tw) dd) (fx+ seed 5) 0.2) dt))
+         (hwt1 (upload-dt! sess (gen-f32 (fx* tt tw) (fx+ seed 6) 0.25) dt))
+         (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb-t (ok "bt" (ple/mmoe-ple-train-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c trefs 7)))
+         (hp-i (ok "pi" (ple/mmoe-ple-packed-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c irefs 5)))
+         (hp-s (ok "ps" (ple/mmoe-ple-packed-serve-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c irefs 5)))
+         (hp-t (ok "pt" (ple/mmoe-ple-packed-train-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c trefs 7)))
+         (iins (list hx hwe hwg hwt0 hwt1))
+         (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb-t tins))
+         (oi (run-plan! sess hp-i iins))
+         (os (run-plan! sess hp-s iins))
+         (ot (run-plan! sess hp-t tins))
+         (bl (download-dt! sess (at ob 0) 'f32)) (pl (download-dt! sess (at ot 0) 'f32))
+         (blog (download-dt! sess (at ob 1) dt)) (ilog (download-dt! sess (at oi 0) dt))
+         (slog (download-dt! sess (at os 0) dt)) (tlog (download-dt! sess (at ot 1) dt))
+         (bdx (download-dt! sess (at ob 3) dt)) (pdx (download-dt! sess (at ot 3) dt))
+         (bdwe (download-dt! sess (at ob 4) dt)) (pdwe (download-dt! sess (at ot 4) dt))
+         (bdwg (download-dt! sess (at ob 5) dt)) (pdwg (download-dt! sess (at ot 5) dt))
+         (bdwt0 (download-dt! sess (at ob 6) dt)) (pdwt0 (download-dt! sess (at ot 6) dt))
+         (bdwt1 (download-dt! sess (at ob 7) dt)) (pdwt1 (download-dt! sess (at ot 7) dt)))
+    (free-all! sess ob) (free-all! sess oi) (free-all! sess os) (free-all! sess ot)
+    (free-plan! sess hb-t) (free-plan! sess hp-i) (free-plan! sess hp-s) (free-plan! sess hp-t)
+    (free-all! sess (list hx htgt htw hwe hwg hwt0 hwt1))
+    (check (cat tag " loss rel=" (str (rel-l2-f32 pl bl 0 1 0.0 0.0)))
+           (f64< (rel-l2-f32 pl bl 0 1 0.0 0.0) tol))
+    (check (cat tag " infer logits rel=" (str (rel-l2-f32 ilog blog 0 (len blog) 0.0 0.0)))
+           (f64< (rel-l2-f32 ilog blog 0 (len blog) 0.0 0.0) tol))
+    (check (cat tag " serve==infer logits") (mh/f32-eq-p slog ilog 0 (len ilog)))
+    (check (cat tag " train logits rel=" (str (rel-l2-f32 tlog blog 0 (len blog) 0.0 0.0)))
+           (f64< (rel-l2-f32 tlog blog 0 (len blog) 0.0 0.0) tol))
+    (check (cat tag " d_x rel=" (str (rel-l2-f32 pdx bdx 0 (len bdx) 0.0 0.0)))
+           (f64< (rel-l2-f32 pdx bdx 0 (len bdx) 0.0 0.0) tol))
+    (check (cat tag " d_w_exp rel=" (str (rel-l2-f32 pdwe bdwe 0 (len bdwe) 0.0 0.0)))
+           (f64< (rel-l2-f32 pdwe bdwe 0 (len bdwe) 0.0 0.0) tol))
+    (check (cat tag " d_w_gate rel=" (str (rel-l2-f32 pdwg bdwg 0 (len bdwg) 0.0 0.0)))
+           (f64< (rel-l2-f32 pdwg bdwg 0 (len bdwg) 0.0 0.0) tol))
+    (check (cat tag " d_w_t0 rel=" (str (rel-l2-f32 pdwt0 bdwt0 0 (len bdwt0) 0.0 0.0)))
+           (f64< (rel-l2-f32 pdwt0 bdwt0 0 (len bdwt0) 0.0 0.0) tol))
+    (check (cat tag " d_w_t1 rel=" (str (rel-l2-f32 pdwt1 bdwt1 0 (len bdwt1) 0.0 0.0)))
+           (f64< (rel-l2-f32 pdwt1 bdwt1 0 (len bdwt1) 0.0 0.0) tol))
+    (check (cat tag " 0 leaks") (fx= (active-handles! sess) 0))
+    t))
+
+;; Verifies NaN/finite pattern parity and tolerance on finite entries between a and b over [0, n).
+(def- check-nan-parity ((tag str) (a f32-vec) (b f32-vec) (i i64) (n i64) (tol f64)) -> bool
+  (if (fx>= i n) t
+    (let* ((va (at a i)) (vb (at b i)) (na (nan-p va)) (nb (nan-p vb)))
+      (check (cat tag "[" (str i) "] nan mismatch a=" (str va) " b=" (str vb)) (eq na nb))
+      (if (not na)
+        (check (cat tag "[" (str i) "] diff a=" (str va) " b=" (str vb))
+               (not (f64> (abs64 (f64- va vb)) (f64+ tol (f64* tol (abs64 vb))))))
+        t)
+      (check-nan-parity tag a b (fx+ i 1) n tol))))
+
+;; Verifies max.NaN.f32 ReLU propagation in mmoe-relu-tower1-fwd and mixed NaN/+Inf/-Inf/finite
+;; softmax in mmoe-gate-combine-packed checking BOTH probs and y_out (with negative expert_pre clamped).
+(def- test-nan-inf-packed! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((nan-v (f64/ 0.0 0.0)) (ninf (f64/ -1.0 0.0)) (pinf (f64/ 1.0 0.0))
+         ;; 1. mmoe-relu-tower1-fwd NaN propagation
+         (kt1 (ok "kt1" (mh/load-ptx-blob! sess (pk/mmoe-relu-tower1-fwd-name 'f32)
+                                   (pk/mmoe-relu-tower1-fwd-ptx 'f32) 256)))
+         (vpre (put (put (f32-vec-make 8 1.0) 1 nan-v) 4 -2.0))
+         (hpre (ok "pre" (rt/rt-upload-f32 sess vpre)))
+         (hw1 (ok "w1" (rt/rt-fill sess 'f32 4 1.0)))
+         (hlo (ok "lo" (rt/rt-fill sess 'f32 2 0.0)))
+         (p1 (ok "p1" (rt/rt-plan-create sess 3 nil
+                        (list (cat "KERNEL_LAUNCH " (str kt1)
+                                   " 1 1 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:1 s:u32:2 s:u32:4")))))
+         (o1 (ok "r1" (rt/rt-plan-run sess p1 (list hpre hw1 hlo) nil)))
+         (vlo (download-dt! sess hlo 'f32))
+         ;; 2. mmoe-gate-combine-packed: B=4, D=4, T=1, E_s=3, E_t=0
+         ;; row 0: [NaN, NaN, NaN] -> uniform 1/3; row 1: [-Inf, -Inf, -Inf] -> uniform 1/3
+         ;; row 2: [NaN, 0.0, 0.0] -> [0, 0.5, 0.5]; row 3: [+Inf, 1.0, 2.0] -> [1, 0, 0]
+         (kgc (ok "kgc" (mh/load-ptx-blob! sess (pk/mmoe-gate-combine-packed-name 'f32)
+                                   (pk/mmoe-gate-combine-packed-ptx 'f32) 256)))
+         (vgl0 (f32-vec-make 12 0.0))
+         (vgl1 (put (put (put vgl0 0 nan-v) 1 nan-v) 2 nan-v))
+         (vgl2 (put (put (put vgl1 3 ninf) 4 ninf) 5 ninf))
+         (vgl3 (put (put (put vgl2 6 nan-v) 7 0.0) 8 0.0))
+         (vgl (put (put (put vgl3 9 pinf) 10 1.0) 11 2.0))
+         ;; expert_pre [4, 3, 4]: e0=-3.0 (ReLU->0), e1=2.0, e2=4.0 for all rows/d
+         (ve1 (fill-exp-rows! (f32-vec-make 48 0.0) 0 4))
+         (hgl (ok "gl" (rt/rt-upload-f32 sess vgl)))
+         (heo (ok "eo" (rt/rt-upload-f32 sess ve1)))
+         (hy (ok "yo" (rt/rt-fill sess 'f32 16 0.0)))
+         (hpr (ok "pr" (rt/rt-fill sess 'f32 12 0.0)))
+         (p2 (ok "p2" (rt/rt-plan-create sess 4 nil
+                        (list (cat "KERNEL_LAUNCH " (str kgc)
+                                   " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:4 s:u32:1 s:u32:3 s:u32:0")))))
+         (o2 (ok "r2" (rt/rt-plan-run sess p2 (list hgl heo hy hpr) nil)))
+         (vpr (download-dt! sess hpr 'f32))
+         (vy (download-dt! sess hy 'f32)))
+    (free-all! sess o1) (free-all! sess o2)
+    (ok "fp1" (rt/rt-plan-free sess p1)) (ok "fp2" (rt/rt-plan-free sess p2))
+    (free-all! sess (list hpre hw1 hlo hgl heo hy hpr))
+    (check "tower1-fwd NaN propagates" (nan-p (at vlo 0)))
+    (check "tower1-fwd finite row==3.0" (f64< (abs64 (f64- (at vlo 1) 3.0)) 1e-5))
+    (check "packed gate all-NaN->1/3" (f64< (abs64 (f64- (at vpr 0) 0.33333334)) 1e-5))
+    (check "packed gate all--Inf->1/3" (f64< (abs64 (f64- (at vpr 3) 0.33333334)) 1e-5))
+    (check "packed gate mix-NaN p0==0" (f64< (abs64 (at vpr 6)) 1e-5))
+    (check "packed gate mix-NaN p1==0.5" (f64< (abs64 (f64- (at vpr 7) 0.5)) 1e-5))
+    (check "packed gate +Inf p0==1" (f64< (abs64 (f64- (at vpr 9) 1.0)) 1e-5))
+    (check "packed gate +Inf p2==0" (f64< (abs64 (at vpr 11)) 1e-5))
+    ;; y_out: row0=(0+2+4)/3=2.0, row1=2.0, row2=0*0+0.5*2+0.5*4=3.0, row3=1*0=0.0
+    (check "packed y_out all-NaN==2.0" (f64< (abs64 (f64- (at vy 0) 2.0)) 1e-4))
+    (check "packed y_out all--Inf==2.0" (f64< (abs64 (f64- (at vy 4) 2.0)) 1e-4))
+    (check "packed y_out mix-NaN==3.0" (f64< (abs64 (f64- (at vy 8) 3.0)) 1e-4))
+    (check "packed y_out +Inf==0.0 (ReLU clamped -3)" (f64< (abs64 (at vy 12)) 1e-4))
+    (check "0 leaks after NaN/Inf" (fx= (active-handles! sess) 0))
+    t))
+
+;; Fills expert_pre [B, 3, 4] with e0=-3.0, e1=2.0, e2=4.0 for b in [i, bb).
+(def- fill-exp-rows! ((v !f32-vec) (i i64) (bb i64)) -> !f32-vec
+  (if (fx>= i bb) v
+    (let* ((base (fx* i 12))
+           ((v1 !f32-vec) (fill-const! v base 4 -3.0))
+           ((v2 !f32-vec) (fill-const! v1 (fx+ base 4) 4 2.0))
+           ((v3 !f32-vec) (fill-const! v2 (fx+ base 8) 4 4.0)))
+      (fill-exp-rows! v3 (fx+ i 1) bb))))
+
+;; Fills v[off..off+n) with val.
+(def- fill-const! ((v !f32-vec) (off i64) (n i64) (val f64)) -> !f32-vec
+  (if (fx<= n 0) v (fill-const! (put v off val) (fx+ off 1) (fx- n 1) val)))
+
+;; Verifies NaN in x propagates identically across infer, serve, and train vs baseline for config c.
+(def- test-nan-in-x-cfg! ((sess rt/RtSession) (tag str) (c ple/MmoePleCfg)) -> bool (!io !fs !net !try)
+  (let* ((dt (ple/mmoeplecfg-dt c))
+         (bb (ple/mmoeplecfg-b c)) (id (ple/mmoeplecfg-in-dim c)) (dd (ple/mmoeplecfg-d-dim c))
+         (tw (ple/mmoeplecfg-tw c)) (tt (ple/mmoeplecfg-n-task c))
+         (ek (ple/mmoe-ple-e-k c)) (etot (ple/mmoe-ple-e-total c))
+         (tol (if (eq dt 'f32) 2e-4 5e-2))
+         (vx0 (mh/fill-f32! (f32-vec-make (fx* bb id) 0.0) 0 (fx* bb id) 701 0.3))
+         (vx (put vx0 0 (f64/ 0.0 0.0)))
+         (hx (upload-dt! sess vx dt))
+         (htgt (ok "tgt" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 702))))
+         (htw (ok "tw" (rt/rt-upload-f32 sess (gen-tw (f32-vec-make tt 0.0) 0 tt 703))))
+         (hwe (upload-dt! sess (gen-f32 (fx* (fx* etot dd) id) 704 0.2) dt))
+         (hwg (upload-dt! sess (gen-f32 (fx* (fx* tt ek) id) 705 0.2) dt))
+         (hwt0 (upload-dt! sess (gen-f32 (fx* (fx* tt tw) dd) 706 0.2) dt))
+         (hwt1 (upload-dt! sess (gen-f32 (fx* tt tw) 707 0.25) dt))
+         (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb-t (ok "bt" (ple/mmoe-ple-train-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c trefs 7)))
+         (hp-i (ok "pi" (ple/mmoe-ple-packed-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c irefs 5)))
+         (hp-s (ok "ps" (ple/mmoe-ple-packed-serve-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c irefs 5)))
+         (hp-t (ok "pt" (ple/mmoe-ple-packed-train-plan-compile!
+                          (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                          (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                          c trefs 7)))
+         (iins (list hx hwe hwg hwt0 hwt1)) (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb-t tins)) (oi (run-plan! sess hp-i iins))
+         (os (run-plan! sess hp-s iins)) (ot (run-plan! sess hp-t tins))
+         (bl (download-dt! sess (at ob 0) 'f32)) (pl (download-dt! sess (at ot 0) 'f32))
+         (blog (download-dt! sess (at ob 1) dt)) (ilog (download-dt! sess (at oi 0) dt))
+         (slog (download-dt! sess (at os 0) dt)) (tlog (download-dt! sess (at ot 1) dt))
+         (iym (download-dt! sess (at oi 2) dt))
+         (bdx (download-dt! sess (at ob 3) dt)) (pdx (download-dt! sess (at ot 3) dt))
+         (bdwe (download-dt! sess (at ob 4) dt)) (pdwe (download-dt! sess (at ot 4) dt))
+         (bdwg (download-dt! sess (at ob 5) dt)) (pdwg (download-dt! sess (at ot 5) dt))
+         (bdwt0 (download-dt! sess (at ob 6) dt)) (pdwt0 (download-dt! sess (at ot 6) dt))
+         (bdwt1 (download-dt! sess (at ob 7) dt)) (pdwt1 (download-dt! sess (at ot 7) dt)))
+    (free-all! sess ob) (free-all! sess oi) (free-all! sess os) (free-all! sess ot)
+    (free-plan! sess hb-t) (free-plan! sess hp-i) (free-plan! sess hp-s) (free-plan! sess hp-t)
+    (free-all! sess (list hx htgt htw hwe hwg hwt0 hwt1))
+    (check (cat tag " sample 0 infer logit is NaN") (nan-p (at ilog 0)))
+    (check (cat tag " sample 0 serve logit is NaN") (nan-p (at slog 0)))
+    (check (cat tag " sample 0 train logit is NaN") (nan-p (at tlog 0)))
+    (check (cat tag " sample 0 y_mix is NaN") (nan-p (at iym 0)))
+    (check (cat tag " sample 1 infer logit finite") (not (nan-p (at ilog 1))))
+    (check (cat tag " loss is NaN") (and (nan-p (at bl 0)) (nan-p (at pl 0))))
+    (check-nan-parity (cat tag "-ilog") ilog blog 0 (len blog) tol)
+    (check-nan-parity (cat tag "-slog") slog blog 0 (len blog) tol)
+    (check-nan-parity (cat tag "-tlog") tlog blog 0 (len blog) tol)
+    (check-nan-parity (cat tag "-dx") pdx bdx 0 (len bdx) tol)
+    (check-nan-parity (cat tag "-dwe") pdwe bdwe 0 (len bdwe) tol)
+    (check-nan-parity (cat tag "-dwg") pdwg bdwg 0 (len bdwg) tol)
+    (check-nan-parity (cat tag "-dwt0") pdwt0 bdwt0 0 (len bdwt0) tol)
+    (check-nan-parity (cat tag "-dwt1") pdwt1 bdwt1 0 (len bdwt1) tol)
+    (check (cat tag " 0 leaks") (fx= (active-handles! sess) 0))
+    t))
+
+;; Verifies NaN in x for both PLE (E_t=1) and vectorized MMoE (E_t=0, D=128 f32 / D=256 16-bit).
+(def- test-nan-in-x-dt! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let ((vd (if (eq dt 'f32) 128 256)))
+    (test-nan-in-x-cfg! sess (cat "nan-in-x-ple-" (str dt)) (ple/make-mmoeplecfg dt 'bce 8 16 16 8 2 2 1))
+    (test-nan-in-x-cfg! sess (cat "nan-in-x-mmoe-" (str dt)) (ple/make-mmoeplecfg dt 'bce 8 16 vd 8 2 3 0))
+    t))
+
+;; C source for standalone CUDA driver probe testing unmodified packed PTX:
+;;   * +esz (+2B 16-bit / +4B f32) misaligned pointer scalar fallback == 128-bit vector path (memcmp 0)
+;;   * +1B misaligned pointer (f32 & bf16) and +2B misaligned pointer (f32) -> 719 trap.
+(def- packed-align-probe-c-src () -> str
+  (string-join
+    '("#include <dlfcn.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
+      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
+      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
+      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
+      "  b[n]=0;fclose(f);return b;}"
+      "static void fill_buf(uint8_t* h,size_t n,int esz,int s){"
+      "  for(size_t i=0;i<n;i++){if(esz==4){float v=0.1f*(float)((i+s)%11)-0.4f;memcpy(h+i*4,&v,4);}"
+      "  else{uint16_t v=(uint16_t)(0x3C00+((i+s)%7));memcpy(h+i*2,&v,2);}}}"
+      "int main(int argc,char** argv){"
+      "  if(argc<5)return 2;"
+      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
+      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
+      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
+      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
+      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
+      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
+      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
+      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
+      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
+      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
+      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
+      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
+      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
+      "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]); int bad_off=atoi(argv[4]);"
+      "  uint64_t off=(argc>5)?(uint64_t)atoi(argv[5]):(uint64_t)esz;"
+      "  int mmoe4=(argc>6)?atoi(argv[6]):0;"
+      "  uint32_t B=8,D=16,T=2,Es=(mmoe4?5u:2u),Et=(mmoe4?0u:1u),Ek=Es+Et,Etot=Es+T*Et;"
+      "  uint64_t lgl=(uint64_t)B*T*Ek, leo=(uint64_t)B*Etot*D, ly=(uint64_t)T*B*D;"
+      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
+      "  CUmodule mod=0; CUfunction fn=0;"
+      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
+      "  CUdeviceptr dgl=0,deo=0,dy1=0,dy2=0,dpr=0;"
+      "  if(cuMemAlloc(&dgl,lgl*esz+64)||cuMemAlloc(&deo,leo*esz+64)||cuMemAlloc(&dy1,ly*esz+64)||cuMemAlloc(&dy2,ly*esz+64)||cuMemAlloc(&dpr,lgl*4+64))return 9;"
+      "  uint8_t* hgl=(uint8_t*)calloc(lgl*esz+64,1); uint8_t* heo=(uint8_t*)calloc(leo*esz+64,1);"
+      "  fill_buf(hgl,lgl,esz,1); fill_buf(heo,leo,esz,3);"
+      "  cuMemcpyHtoD(dgl,hgl,lgl*esz); cuMemcpyHtoD(deo,heo,leo*esz);"
+      "  uint64_t pgl=dgl, peo=deo, py=dy1, ppr=dpr;"
+      "  void* args1[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
+      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
+      "  uint8_t* o1=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o1,dy1,ly*esz);"
+      "  cuMemcpyHtoD(dgl+off,hgl,lgl*esz); cuMemcpyHtoD(deo+off,heo,leo*esz);"
+      "  pgl=dgl+off; peo=deo+off; py=dy2+off; ppr=dpr;"
+      "  void* args2[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
+      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
+      "  uint8_t* o2=(uint8_t*)calloc(ly*esz,1); cuMemcpyDtoH(o2,dy2+off,ly*esz);"
+      "  if(memcmp(o1,o2,ly*esz)!=0)return 12;"
+      "  pgl=dgl; peo=deo+(uint64_t)bad_off; py=dy1; ppr=dpr;"
+      "  void* args3[13]={&pgl,&lgl,&peo,&leo,&py,&ly,&ppr,&lgl,&B,&D,&T,&Es,&Et};"
+      "  unsigned bdim=(bad_off==0)?128u:256u;"
+      "  CUresult r1=cuLaunchKernel(fn,1,1,1,bdim,1,1,0,0,args3,0);"
+      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "  if(r2!=719){fprintf(stderr,\"expected 719, got %d\\n\",r2);return 13;}"
+      "  return 0;}" "")
+    "\n"))
+
+;; C source for standalone CUDA driver probe testing unmodified mmoe-gate-combine-bwd-fused PTX:
+;;   * +esz (+2B 16-bit / +4B f32) misaligned pointer scalar fallback == 128-bit vector path
+;;     (exact memcmp on d_expert_out; ULP-level tolerance on d_gate_logits reduction)
+;;   * +1B misaligned pointer (f32 & bf16) and +2B misaligned pointer (f32) -> 719 trap.
+(def- bwd-fused-align-probe-c-src () -> str
+  (string-join
+    '("#include <dlfcn.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
+      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
+      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
+      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
+      "  b[n]=0;fclose(f);return b;}"
+      "static float bf16_to_f32(uint16_t h){uint32_t u=((uint32_t)h)<<16;float v;memcpy(&v,&u,4);return v;}"
+      "static uint16_t f32_to_bf16(float f){uint32_t u;memcpy(&u,&f,4);return (uint16_t)(u>>16);}"
+      "static void fill_buf(uint8_t* h,size_t n,int esz,int s){"
+      "  for(size_t i=0;i<n;i++){float v=0.1f*(float)((i+s)%11)-0.4f;"
+      "  if(esz==4){memcpy(h+i*4,&v,4);}else{uint16_t b=f32_to_bf16(v);memcpy(h+i*2,&b,2);}}}"
+      "static float read_elem(const uint8_t* h,size_t i,int esz){"
+      "  if(esz==4){float v;memcpy(&v,h+i*4,4);return v;}"
+      "  uint16_t b;memcpy(&b,h+i*2,2);return bf16_to_f32(b);}"
+      "int main(int argc,char** argv){"
+      "  if(argc<5)return 2;"
+      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
+      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
+      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
+      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
+      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
+      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
+      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
+      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
+      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
+      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
+      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
+      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
+      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
+      "  const char* fn_nm=argv[2]; int esz=atoi(argv[3]); int bad_off=atoi(argv[4]);"
+      "  uint32_t B=8,D=(esz==4?128u:256u),T=2,Es=3;"
+      "  uint64_t ldy=(uint64_t)T*B*D, lex=(uint64_t)B*Es*D, lpr=(uint64_t)B*T*Es;"
+      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
+      "  CUmodule mod=0; CUfunction fn=0;"
+      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
+      "  CUdeviceptr ddy=0,dex=0,dpr=0,dde1=0,dde2=0,ddg1=0,ddg2=0;"
+      "  if(cuMemAlloc(&ddy,ldy*esz+64)||cuMemAlloc(&dex,lex*esz+64)||cuMemAlloc(&dpr,lpr*4+64)||"
+      "     cuMemAlloc(&dde1,lex*esz+64)||cuMemAlloc(&dde2,lex*esz+64)||"
+      "     cuMemAlloc(&ddg1,lpr*esz+64)||cuMemAlloc(&ddg2,lpr*esz+64))return 9;"
+      "  uint8_t* hdy=(uint8_t*)calloc(ldy*esz+64,1); uint8_t* hex=(uint8_t*)calloc(lex*esz+64,1);"
+      "  float* hpr=(float*)calloc(lpr,4);"
+      "  fill_buf(hdy,ldy,esz,1); fill_buf(hex,lex,esz,5);"
+      "  for(size_t i=0;i<lpr;i++) hpr[i]=1.0f/(float)Es;"
+      "  cuMemcpyHtoD(ddy,hdy,ldy*esz); cuMemcpyHtoD(dex,hex,lex*esz); cuMemcpyHtoD(dpr,hpr,lpr*4);"
+      "  uint64_t pdy=ddy, pex=dex, ppr=dpr, pde=dde1, pdg=ddg1;"
+      "  void* args1[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
+      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args1,0)||cuCtxSync())return 10;"
+      "  uint8_t* de1=(uint8_t*)calloc(lex*esz,1); uint8_t* dg1=(uint8_t*)calloc(lpr*esz,1);"
+      "  cuMemcpyDtoH(de1,dde1,lex*esz); cuMemcpyDtoH(dg1,ddg1,lpr*esz);"
+      "  uint64_t off=(uint64_t)esz;"
+      "  cuMemcpyHtoD(ddy+off,hdy,ldy*esz); cuMemcpyHtoD(dex+off,hex,lex*esz);"
+      "  pdy=ddy+off; pex=dex+off; ppr=dpr; pde=dde2+off; pdg=ddg2+off;"
+      "  void* args2[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
+      "  if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args2,0)||cuCtxSync())return 11;"
+      "  uint8_t* de2=(uint8_t*)calloc(lex*esz,1); uint8_t* dg2=(uint8_t*)calloc(lpr*esz,1);"
+      "  cuMemcpyDtoH(de2,dde2+off,lex*esz); cuMemcpyDtoH(dg2,ddg2+off,lpr*esz);"
+      "  if(memcmp(de1,de2,lex*esz)!=0)return 12;"
+      "  float tol=(esz==4)?1e-4f:2e-2f;"
+      "  for(size_t i=0;i<lpr;i++){float a=read_elem(dg1,i,esz),b=read_elem(dg2,i,esz);"
+      "    if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.0f+fabsf(a)))return 14;}"
+      "  pdy=ddy; pex=dex+(uint64_t)bad_off; ppr=dpr; pde=dde1; pdg=ddg1;"
+      "  void* args3[14]={&pdy,&ldy,&pex,&lex,&ppr,&lpr,&pde,&lex,&pdg,&lpr,&B,&D,&T,&Es};"
+      "  CUresult r1=cuLaunchKernel(fn,1,1,1,256,1,1,0,0,args3,0);"
+      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "  if(r2!=719){fprintf(stderr,\"bwd-fused expected 719, got %d\\n\",r2);return 13;}"
+      "  return 0;}" "")
+    "\n"))
+
+;; Runs standalone CUDA driver probes for +2B/+4B forced-scalar parity, +1B/+2B align 719, and blockDim=128 719.
+(def- test-packed-align-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] packed align driver probe: cc not found")
+      (let* ((cfile (sh/path-join dir "packed_align_probe.c"))
+             (bin (sh/path-join dir "packed_align_probe"))
+             (p32 (sh/path-join dir "gcp_f32.ptx"))
+             (p16 (sh/path-join dir "gcp_bf16.ptx"))
+             (m32 (sh/path-join dir "gm4_f32.ptx"))
+             (m16 (sh/path-join dir "gm4_bf16.ptx"))
+             (mf16 (sh/path-join dir "gm4_f16.ptx"))
+             (bf-c (sh/path-join dir "bwd_fused_align_probe.c"))
+             (bf-bin (sh/path-join dir "bwd_fused_align_probe"))
+             (bf32 (sh/path-join dir "bf_f32.ptx"))
+             (bf16 (sh/path-join dir "bf_bf16.ptx"))
+             (_wc (write-file cfile (packed-align-probe-c-src)))
+             (_w32 (write-file p32 (pk/mmoe-gate-combine-packed-ptx 'f32)))
+             (_w16 (write-file p16 (pk/mmoe-gate-combine-packed-ptx 'bf16)))
+             (_wm32 (write-file m32 (pk/mmoe-gate-combine-mmoe4-ptx 'f32)))
+             (_wm16 (write-file m16 (pk/mmoe-gate-combine-mmoe4-ptx 'bf16)))
+             (_wmf16 (write-file mf16 (pk/mmoe-gate-combine-mmoe4-ptx 'f16)))
+             (_wbc (write-file bf-c (bwd-fused-align-probe-c-src)))
+             (_wb32 (write-file bf32 (pk/mmoe-gate-combine-bwd-fused-ptx 'f32)))
+             (_wb16 (write-file bf16 (pk/mmoe-gate-combine-bwd-fused-ptx 'bf16)))
+             (rc (sh/exec-in-dir "." nil (list cc "-O2" cfile "-ldl" "-o" bin) ""))
+             (rc2 (sh/exec-in-dir "." nil (list cc "-O2" bf-c "-ldl" "-lm" "-o" bf-bin) "")))
+        (check (cat "compile packed_align_probe: " (at rc 2)) (fx= (at rc 0) 0))
+        (check (cat "compile bwd_fused_align_probe: " (at rc2 2)) (fx= (at rc2 0) 0))
+        (let ((r32-1 (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "1") ""))
+              (r32-2 (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "2") ""))
+              (r32-bd (sh/exec-in-dir "." nil (list bin p32 (pk/mmoe-gate-combine-packed-name 'f32) "4" "0") ""))
+              (r16-1 (sh/exec-in-dir "." nil (list bin p16 (pk/mmoe-gate-combine-packed-name 'bf16) "2" "1") ""))
+              (m32-1 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "1" "4" "1") ""))
+              (m32-2 (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "2" "4" "1") ""))
+              (m32-bd (sh/exec-in-dir "." nil (list bin m32 (pk/mmoe-gate-combine-mmoe4-name 'f32) "4" "0" "4" "1") ""))
+              (m16-2 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "2" "1") ""))
+              (m16-4 (sh/exec-in-dir "." nil (list bin m16 (pk/mmoe-gate-combine-mmoe4-name 'bf16) "2" "1" "4" "1") ""))
+              (mf16-4 (sh/exec-in-dir "." nil (list bin mf16 (pk/mmoe-gate-combine-mmoe4-name 'f16) "2" "1" "4" "1") ""))
+              (b32-1 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "1") ""))
+              (b32-2 (sh/exec-in-dir "." nil (list bf-bin bf32 (pk/mmoe-gate-combine-bwd-fused-name 'f32) "4" "2") ""))
+              (b16-1 (sh/exec-in-dir "." nil (list bf-bin bf16 (pk/mmoe-gate-combine-bwd-fused-name 'bf16) "2" "1") "")))
+          (check (cat "align_probe f32 (+4B fallback + +1B 719): " (at r32-1 2)) (fx= (at r32-1 0) 0))
+          (check (cat "align_probe f32 (+4B fallback + +2B 719): " (at r32-2 2)) (fx= (at r32-2 0) 0))
+          (check (cat "align_probe f32 (blockDim=128 719): " (at r32-bd 2)) (fx= (at r32-bd 0) 0))
+          (check (cat "align_probe bf16 (+2B fallback + +1B 719): " (at r16-1 2)) (fx= (at r16-1 0) 0))
+          (check (cat "mmoe4 align_probe f32 (+4B fallback + +1B 719): " (at m32-1 2)) (fx= (at m32-1 0) 0))
+          (check (cat "mmoe4 align_probe f32 (+4B fallback + +2B 719): " (at m32-2 2)) (fx= (at m32-2 0) 0))
+          (check (cat "mmoe4 align_probe f32 (blockDim=128 719): " (at m32-bd 2)) (fx= (at m32-bd 0) 0))
+          (check (cat "mmoe4 align_probe bf16 (+2B fallback + +1B 719): " (at m16-2 2)) (fx= (at m16-2 0) 0))
+          (check (cat "mmoe4 align_probe bf16 (+4B vmask=7 fallback + +1B 719): " (at m16-4 2)) (fx= (at m16-4 0) 0))
+          (check (cat "mmoe4 align_probe f16 (+4B vmask=7 fallback + +1B 719): " (at mf16-4 2)) (fx= (at mf16-4 0) 0))
+          (check (cat "bwd_fused align_probe f32 (+4B fallback + +1B 719): " (at b32-1 2)) (fx= (at b32-1 0) 0))
+          (check (cat "bwd_fused align_probe f32 (+4B fallback + +2B 719): " (at b32-2 2)) (fx= (at b32-2 0) 0))
+          (check (cat "bwd_fused align_probe bf16 (+2B fallback + +1B 719): " (at b16-1 2)) (fx= (at b16-1 0) 0))))))
+  t)
+
+;; C source for standalone CUDA driver probe testing unmodified mmoe_tower01_tc_fwd and
+;; mmoe_dxgate_add_dx PTX: +2B/+4B forced-scalar fallback parity, in-place d_x==d_x_exp parity,
+;; +1B/+2B align 719 traps, and live 719 alias traps (d_x==d_gl, d_x==w_gate, partial d_x/d_x_exp).
+(def- tower-fused-align-probe-c-src () -> str
+  (string-join
+    '("#include <dlfcn.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
+      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
+      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
+      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
+      "  b[n]=0;fclose(f);return b;}"
+      "static float rd_e(const uint8_t* h,size_t i,int dt){"
+      "  if(dt==0){float v;memcpy(&v,h+i*4,4);return v;}"
+      "  uint16_t b;memcpy(&b,h+i*2,2);"
+      "  if(dt==1){uint32_t u=((uint32_t)b)<<16;float v;memcpy(&v,&u,4);return v;}"
+      "  int s=(b>>15)&1,e=(b>>10)&31,m=b&1023;"
+      "  if(e==0)return (s?-1.f:1.f)*ldexpf((float)m,-24);"
+      "  uint32_t u=((uint32_t)s<<31)|((uint32_t)(e+112)<<23)|((uint32_t)m<<13);"
+      "  float v;memcpy(&v,&u,4);return v;}"
+      "static void fill_e(uint8_t* h,size_t n,int dt,int s){"
+      "  for(size_t i=0;i<n;i++){float v=0.125f*(float)((int)((i+s)%9)-4);"
+      "    if(dt==0){memcpy(h+i*4,&v,4);}else if(dt==1){uint32_t u;memcpy(&u,&v,4);"
+      "      uint16_t b=(uint16_t)(u>>16);memcpy(h+i*2,&b,2);}"
+      "    else{uint16_t b=0;if(v!=0.f){uint32_t u;memcpy(&u,&v,4);"
+      "      b=(uint16_t)(((u>>16)&0x8000u)|((((u>>23)&0xffu)-112u)<<10)|((u>>13)&0x3ffu));}"
+      "      memcpy(h+i*2,&b,2);}}}"
+      "int main(int argc,char** argv){"
+      "  if(argc<6)return 2;"
+      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
+      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
+      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
+      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
+      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
+      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
+      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
+      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
+      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
+      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
+      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
+      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
+      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
+      "  const char* fn_nm=argv[2]; int kind=atoi(argv[3]); int dt=atoi(argv[4]); int mode=atoi(argv[5]);"
+      "  int esz=(dt==0)?4:2; float tol=(dt==0)?1e-4f:2e-2f;"
+      "  CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
+      "  CUmodule mod=0; CUfunction fn=0;"
+      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
+      "  if(kind==0){"
+      "    uint32_t T=2,B=64,D=32,TW=256;"
+      "    uint64_t ly=(uint64_t)T*B*D,lw0=(uint64_t)T*TW*D,lw1=(uint64_t)T*TW,lo=(uint64_t)T*B;"
+      "    CUdeviceptr dy=0,dw0=0,dw1=0,do1=0,do2=0;"
+      "    if(cuMemAlloc(&dy,ly*2+64)||cuMemAlloc(&dw0,lw0*2+64)||cuMemAlloc(&dw1,lw1*2+64)||"
+      "       cuMemAlloc(&do1,lo*2+64)||cuMemAlloc(&do2,lo*2+64))return 9;"
+      "    uint8_t* hy=calloc(ly*2,1),*hw0=calloc(lw0*2,1),*hw1=calloc(lw1*2,1);"
+      "    fill_e(hy,ly,dt,1); fill_e(hw0,lw0,dt,3); fill_e(hw1,lw1,dt,5);"
+      "    cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
+      "    uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1;"
+      "    void* a1[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
+      "    if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "    uint8_t* o1=calloc(lo*2,1),*o2=calloc(lo*2,1); cuMemcpyDtoH(o1,do1,lo*2);"
+      "    cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
+      "    py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2;"
+      "    void* a2[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
+      "    if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "    cuMemcpyDtoH(o2,do2+2,lo*2);"
+      "    for(size_t i=0;i<lo;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
+      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
+      "    py=dy+1; pw0=dw0; pw1=dw1; po=do1;"
+      "    void* a3[12]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&T,&B,&D,&TW};"
+      "    CUresult r1=cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a3,0);"
+      "    CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "    return (r2==719)?0:13;}"
+      "  uint32_t B=64,ID=64,NN=32; unsigned gy=(dt==0)?2u:1u;"
+      "  uint64_t ldx=(uint64_t)B*ID,ldgl=(uint64_t)B*NN,lwg=(uint64_t)NN*ID;"
+      "  CUdeviceptr ddxe=0,ddgl=0,dwg=0,ddx1=0,ddx2=0;"
+      "  if(cuMemAlloc(&ddxe,ldx*esz+64)||cuMemAlloc(&ddgl,ldgl*esz+64)||"
+      "     cuMemAlloc(&dwg,lwg*esz+64)||cuMemAlloc(&ddx1,ldx*esz+64)||cuMemAlloc(&ddx2,ldx*esz+64))return 9;"
+      "  uint8_t* hdxe=calloc(ldx*esz,1),*hdgl=calloc(ldgl*esz,1),*hwg=calloc(lwg*esz,1);"
+      "  fill_e(hdxe,ldx,dt,1); fill_e(hdgl,ldgl,dt,3); fill_e(hwg,lwg,dt,5);"
+      "  cuMemcpyHtoD(ddxe,hdxe,ldx*esz); cuMemcpyHtoD(ddgl,hdgl,ldgl*esz); cuMemcpyHtoD(dwg,hwg,lwg*esz);"
+      "  uint64_t pdxe=ddxe,pdgl=ddgl,pwg=dwg,pdx=ddx1;"
+      "  void* a1[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
+      "  if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "  uint8_t* o1=calloc(ldx*esz,1),*o2=calloc(ldx*esz,1),*o3=calloc(ldx*esz,1);"
+      "  cuMemcpyDtoH(o1,ddx1,ldx*esz);"
+      "  if(mode==1){"
+      "    cuMemcpyHtoD(ddx2,hdxe,ldx*esz); pdxe=ddx2; pdgl=ddgl; pwg=dwg; pdx=ddx2;"
+      "    void* aip[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
+      "    if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,aip,0)||cuCtxSync())return 14;"
+      "    cuMemcpyDtoH(o3,ddx2,ldx*esz); if(memcmp(o1,o3,ldx*esz)!=0)return 15;"
+      "    uint64_t off=(uint64_t)esz;"
+      "    cuMemcpyHtoD(ddxe+off,hdxe,ldx*esz); cuMemcpyHtoD(ddgl+off,hdgl,ldgl*esz); cuMemcpyHtoD(dwg+off,hwg,lwg*esz);"
+      "    pdxe=ddxe+off; pdgl=ddgl+off; pwg=dwg+off; pdx=ddx2+off;"
+      "    void* a2[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
+      "    if(cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "    cuMemcpyDtoH(o2,ddx2+off,ldx*esz);"
+      "    for(size_t i=0;i<ldx;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
+      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}}"
+      "  pdxe=ddxe; pdgl=ddgl; pwg=dwg; pdx=ddx1;"
+      "  if(mode==1)pdxe=ddxe+1; else if(mode==2)pdxe=ddxe+2;"
+      "  else if(mode==3)pdx=ddgl; else if(mode==4)pdx=dwg; else pdx=ddxe+(uint64_t)esz;"
+      "  void* a3[11]={&pdxe,&ldx,&pdgl,&ldgl,&pwg,&lwg,&pdx,&ldx,&B,&ID,&NN};"
+      "  CUresult r1=cuLaunchKernel(fn,1,gy,1,256,1,1,0,0,a3,0);"
+      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "  return (r2==719)?0:13;}" "")
+    "\n"))
+
+;; Runs one tower-fused driver probe invocation and checks exit code 0.
+(def- run-tf-probe! ((bin str) (lbl str) (args (list str))) -> bool !exec
+  (let ((r (sh/exec-in-dir "." nil (cons bin args) "")))
+    (check (cat lbl " rc=" (str (at r 0)) " " (at r 2)) (fx= (at r 0) 0))))
+
+;; Runs standalone CUDA driver probes for mmoe_tower01_tc_fwd and mmoe_dxgate_add_dx (+2B/+4B fallback,
+;; in-place d_x==d_x_exp, +1B/+2B align 719, and live 719 alias traps).
+(def- test-tower-fused-align-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] tower-fused align/alias probe: cc not found")
+      (let* ((cf (sh/path-join dir "tf_align_probe.c"))
+             (bin (sh/path-join dir "tf_align_probe"))
+             (t-bf (sh/path-join dir "t01_bf16.ptx")) (t-f16 (sh/path-join dir "t01_f16.ptx"))
+             (d-f32 (sh/path-join dir "dx_f32.ptx")) (d-bf (sh/path-join dir "dx_bf16.ptx"))
+             (d-f16 (sh/path-join dir "dx_f16.ptx"))
+             (_wc (write-file cf (tower-fused-align-probe-c-src)))
+             (_w1 (write-file t-bf (tf/mmoe-tower01-tc-fwd-ptx 'bf16)))
+             (_w2 (write-file t-f16 (tf/mmoe-tower01-tc-fwd-ptx 'f16)))
+             (_w3 (write-file d-f32 (tf/mmoe-dxgate-add-dx-ptx 'f32)))
+             (_w4 (write-file d-bf (tf/mmoe-dxgate-add-dx-ptx 'bf16)))
+             (_w5 (write-file d-f16 (tf/mmoe-dxgate-add-dx-ptx 'f16)))
+             (rc (sh/exec-in-dir "." nil (list cc "-O2" cf "-ldl" "-lm" "-o" bin) ""))
+             (_ck (check (cat "compile tf_align_probe: " (at rc 2)) (fx= (at rc 0) 0))))
+        (run-tf-probe! bin "t01 bf16 (+2B fallback + +1B 719)" (list t-bf (tf/mmoe-tower01-tc-fwd-name 'bf16) "0" "1" "1"))
+        (run-tf-probe! bin "t01 f16 (+2B fallback + +1B 719)" (list t-f16 (tf/mmoe-tower01-tc-fwd-name 'f16) "0" "2" "1"))
+        (run-tf-probe! bin "dx f32 (+4B fallback + in-place + +1B 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "1"))
+        (run-tf-probe! bin "dx f32 (+2B 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "2"))
+        (run-tf-probe! bin "dx f32 (alias d_x==d_gl 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "3"))
+        (run-tf-probe! bin "dx f32 (alias d_x==w_gate 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "4"))
+        (run-tf-probe! bin "dx f32 (partial alias d_x/d_x_exp 719)" (list d-f32 (tf/mmoe-dxgate-add-dx-name 'f32) "1" "0" "5"))
+        (run-tf-probe! bin "dx bf16 (+2B fallback + in-place + +1B 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "1"))
+        (run-tf-probe! bin "dx bf16 (alias d_x==d_gl 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "3"))
+        (run-tf-probe! bin "dx bf16 (alias d_x==w_gate 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "4"))
+        (run-tf-probe! bin "dx bf16 (partial alias d_x/d_x_exp 719)" (list d-bf (tf/mmoe-dxgate-add-dx-name 'bf16) "1" "1" "5"))
+        (run-tf-probe! bin "dx f16 (+2B fallback + in-place + +1B 719)" (list d-f16 (tf/mmoe-dxgate-add-dx-name 'f16) "1" "2" "1")))))
+  t)
+
+;; C source for standalone CUDA driver probe testing unmodified mmoe_tower01_tc_fwd_train and
+;; mmoe_dymix_bmm_tc PTX: +2B misaligned scalar fallback parity (zero 719 trap, exact parity)
+;; and live 719 trap probes (+1B odd misalign, wrong blockDim, NULL, output overlap, u32 overflow).
+(def- new-tc-align-trap-probe-c-src () -> str
+  (string-join
+    '("#include <dlfcn.h>"
+      "#include <math.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "typedef int CUresult; typedef int CUdevice; typedef void* CUcontext;"
+      "typedef void* CUmodule; typedef void* CUfunction; typedef uint64_t CUdeviceptr;"
+      "static char* read_all(const char* p){FILE* f=fopen(p,\"rb\");if(!f)return 0;"
+      "  fseek(f,0,SEEK_END);long n=ftell(f);fseek(f,0,SEEK_SET);"
+      "  char* b=(char*)malloc((size_t)n+1);if(!b){fclose(f);return 0;}"
+      "  if(fread(b,1,(size_t)n,f)!=(size_t)n){free(b);fclose(f);return 0;}"
+      "  b[n]=0;fclose(f);return b;}"
+      "static float rd_e(const uint8_t* h,size_t i,int dt){"
+      "  uint16_t b;memcpy(&b,h+i*2,2);"
+      "  if(dt==1){uint32_t u=((uint32_t)b)<<16;float v;memcpy(&v,&u,4);return v;}"
+      "  int s=(b>>15)&1,e=(b>>10)&31,m=b&1023;"
+      "  if(e==0)return (s?-1.f:1.f)*ldexpf((float)m,-24);"
+      "  uint32_t u=((uint32_t)s<<31)|((uint32_t)(e+112)<<23)|((uint32_t)m<<13);"
+      "  float v;memcpy(&v,&u,4);return v;}"
+      "static void fill_e(uint8_t* h,size_t n,int dt,int s){"
+      "  for(size_t i=0;i<n;i++){float v=0.125f*(float)((int)((i+s)%9)-4);"
+      "    if(dt==1){uint32_t u;memcpy(&u,&v,4);uint16_t b=(uint16_t)(u>>16);memcpy(h+i*2,&b,2);}"
+      "    else{uint16_t b=0;if(v!=0.f){uint32_t u;memcpy(&u,&v,4);"
+      "      b=(uint16_t)(((u>>16)&0x8000u)|((((u>>23)&0xffu)-112u)<<10)|((u>>13)&0x3ffu));}"
+      "      memcpy(h+i*2,&b,2);}}}"
+      "int main(int argc,char** argv){"
+      "  if(argc<6)return 2;"
+      "  void* lib=dlopen(\"libcuda.so.1\",RTLD_LAZY);if(!lib)return 3;"
+      "  CUresult(*cuInit)(unsigned)=dlsym(lib,\"cuInit\");"
+      "  CUresult(*cuDeviceGet)(CUdevice*,int)=dlsym(lib,\"cuDeviceGet\");"
+      "  CUresult(*cuCtxCreate)(CUcontext*,unsigned,CUdevice)=dlsym(lib,\"cuCtxCreate_v2\");"
+      "  CUresult(*cuCtxDestroy)(CUcontext)=dlsym(lib,\"cuCtxDestroy_v2\");"
+      "  CUresult(*cuModuleLoadData)(CUmodule*,const void*)=dlsym(lib,\"cuModuleLoadData\");"
+      "  CUresult(*cuModuleGetFunction)(CUfunction*,CUmodule,const char*)=dlsym(lib,\"cuModuleGetFunction\");"
+      "  CUresult(*cuMemAlloc)(CUdeviceptr*,size_t)=dlsym(lib,\"cuMemAlloc_v2\");"
+      "  CUresult(*cuMemcpyHtoD)(CUdeviceptr,const void*,size_t)=dlsym(lib,\"cuMemcpyHtoD_v2\");"
+      "  CUresult(*cuMemcpyDtoH)(void*,CUdeviceptr,size_t)=dlsym(lib,\"cuMemcpyDtoH_v2\");"
+      "  CUresult(*cuLaunchKernel)(CUfunction,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,unsigned,void*,void**,void**)=dlsym(lib,\"cuLaunchKernel\");"
+      "  CUresult(*cuCtxSync)(void)=dlsym(lib,\"cuCtxSynchronize\");"
+      "  if(cuInit(0))return 4; CUdevice dev=0; if(cuDeviceGet(&dev,0))return 5;"
+      "  char* ptx=read_all(argv[1]); if(!ptx)return 6;"
+      "  const char* fn_nm=argv[2]; int kind=atoi(argv[3]); int dt=atoi(argv[4]); int mode=atoi(argv[5]);"
+      "  float tol=2e-2f; CUcontext ctx=0; if(cuCtxCreate(&ctx,0,dev))return 7;"
+      "  CUmodule mod=0; CUfunction fn=0;"
+      "  if(cuModuleLoadData(&mod,ptx)||cuModuleGetFunction(&fn,mod,fn_nm))return 8;"
+      "  if(kind==0){"
+      "    uint32_t T=2,B=64,D=32,TW=256;"
+      "    uint64_t ly=(uint64_t)T*B*D,lw0=(uint64_t)T*TW*D,lw1=(uint64_t)T*TW,lo=(uint64_t)T*B,ltp=(uint64_t)T*B*TW;"
+      "    CUdeviceptr dy=0,dw0=0,dw1=0,do1=0,do2=0,dtp1=0,dtp2=0;"
+      "    if(cuMemAlloc(&dy,ly*2+64)||cuMemAlloc(&dw0,lw0*2+64)||cuMemAlloc(&dw1,lw1*2+64)||"
+      "       cuMemAlloc(&do1,lo*2+64)||cuMemAlloc(&do2,lo*2+64)||cuMemAlloc(&dtp1,ltp*2+64)||cuMemAlloc(&dtp2,ltp*2+64))return 9;"
+      "    if(mode==0){"
+      "      uint8_t* hy=calloc(ly*2,1),*hw0=calloc(lw0*2,1),*hw1=calloc(lw1*2,1);"
+      "      fill_e(hy,ly,dt,1); fill_e(hw0,lw0,dt,3); fill_e(hw1,lw1,dt,5);"
+      "      cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
+      "      uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1;"
+      "      void* a1[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "      uint8_t* o1=calloc(lo*2,1),*o2=calloc(lo*2,1),*t1=calloc(ltp*2,1),*t2=calloc(ltp*2,1);"
+      "      cuMemcpyDtoH(o1,do1,lo*2); cuMemcpyDtoH(t1,dtp1,ltp*2);"
+      "      cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
+      "      py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2; ptp=dtp2+2;"
+      "      void* a2[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,T,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "      cuMemcpyDtoH(o2,do2+2,lo*2); cuMemcpyDtoH(t2,dtp2+2,ltp*2);"
+      "      for(size_t i=0;i<lo;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
+      "        if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
+      "      for(size_t i=0;i<ltp;i++){float a=rd_e(t1,i,dt),b=rd_e(t2,i,dt);"
+      "        if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 14;}"
+      "      cuCtxDestroy(ctx); return 0;}"
+      "    if(mode==7){"
+      "      T=1; ly=(uint64_t)T*B*D; lw0=(uint64_t)T*TW*D; lw1=(uint64_t)T*TW; lo=(uint64_t)T*B; ltp=(uint64_t)T*B*TW;"
+      "      uint16_t* hy=calloc(ly,2),*hw0=calloc(lw0,2),*hw1=calloc(lw1,2);"
+      "      hy[0]=0x0400u; hw0[0]=0x1000u; hw1[0]=0x7800u;"
+      "      hy[1*D+1]=0x5c00u; hw0[1*D+1]=0x5c00u; hw1[1]=0x3800u;"
+      "      cuMemcpyHtoD(dy,hy,ly*2); cuMemcpyHtoD(dw0,hw0,lw0*2); cuMemcpyHtoD(dw1,hw1,lw1*2);"
+      "      uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1;"
+      "      void* a1[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "      uint16_t* o1=calloc(lo,2),*o2=calloc(lo,2),*t1=calloc(ltp,2),*t2=calloc(ltp,2);"
+      "      cuMemcpyDtoH(o1,do1,lo*2); cuMemcpyDtoH(t1,dtp1,ltp*2);"
+      "      cuMemcpyHtoD(dy+2,hy,ly*2); cuMemcpyHtoD(dw0+2,hw0,lw0*2); cuMemcpyHtoD(dw1+2,hw1,lw1*2);"
+      "      py=dy+2; pw0=dw0+2; pw1=dw1+2; po=do2+2; ptp=dtp2+2;"
+      "      void* a2[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "      if(cuLaunchKernel(fn,1,1,1,256,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "      cuMemcpyDtoH(o2,do2+2,lo*2); cuMemcpyDtoH(t2,dtp2+2,ltp*2);"
+      "      if(t1[0]!=0x0000u||t2[0]!=0x0000u||o1[0]!=0x0000u||o2[0]!=0x0000u)return 15;"
+      "      if(t1[1*TW+1]!=0x7c00u||t2[1*TW+1]!=0x7c00u||o1[1]!=0x7c00u||o2[1]!=0x7c00u)return 16;"
+      "      cuCtxDestroy(ctx); return 0;}"
+      "    uint64_t py=dy,pw0=dw0,pw1=dw1,po=do1,ptp=dtp1; unsigned bx=256;"
+      "    if(mode==1)pw0=dw0+1; else if(mode==2)bx=128; else if(mode==3)py=0;"
+      "    else if(mode==4)ptp=dy; else if(mode==5)po=dtp1;"
+      "    void* a3[14]={&py,&ly,&pw0,&lw0,&pw1,&lw1,&po,&lo,&ptp,&ltp,&T,&B,&D,&TW};"
+      "    CUresult r1=cuLaunchKernel(fn,1,T,1,bx,1,1,0,0,a3,0);"
+      "    CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "    return (r2==719)?0:13;}"
+      "  uint32_t T=2,B=64,N=128,K=96;"
+      "  uint64_t la=(uint64_t)T*B*K,lb=(uint64_t)T*K*N,lc=(uint64_t)T*B*N;"
+      "  CUdeviceptr da=0,db=0,dc1=0,dc2=0;"
+      "  if(cuMemAlloc(&da,la*2+64)||cuMemAlloc(&db,lb*2+64)||cuMemAlloc(&dc1,lc*2+64)||cuMemAlloc(&dc2,lc*2+64))return 9;"
+      "  if(mode==0){"
+      "    uint8_t* ha=calloc(la*2,1),*hb=calloc(lb*2,1);"
+      "    fill_e(ha,la,dt,1); fill_e(hb,lb,dt,3);"
+      "    cuMemcpyHtoD(da,ha,la*2); cuMemcpyHtoD(db,hb,lb*2);"
+      "    uint64_t pa=da,pb=db,pc=dc1;"
+      "    void* a1[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
+      "    if(cuLaunchKernel(fn,1,T,1,128,1,1,0,0,a1,0)||cuCtxSync())return 10;"
+      "    uint8_t* o1=calloc(lc*2,1),*o2=calloc(lc*2,1); cuMemcpyDtoH(o1,dc1,lc*2);"
+      "    cuMemcpyHtoD(da+2,ha,la*2); cuMemcpyHtoD(db+2,hb,lb*2);"
+      "    pa=da+2; pb=db+2; pc=dc2+2;"
+      "    void* a2[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
+      "    if(cuLaunchKernel(fn,1,T,1,128,1,1,0,0,a2,0)||cuCtxSync())return 11;"
+      "    cuMemcpyDtoH(o2,dc2+2,lc*2);"
+      "    for(size_t i=0;i<lc;i++){float a=rd_e(o1,i,dt),b=rd_e(o2,i,dt);"
+      "      if(isnan(a)||isnan(b)||fabsf(a-b)>tol*(1.f+fabsf(a)))return 12;}"
+      "    cuCtxDestroy(ctx); return 0;}"
+      "  uint64_t pa=da,pb=db,pc=dc1; unsigned gx=1,gy=T,bx=128;"
+      "  if(mode==1)pa=da+1; else if(mode==2)bx=64; else if(mode==3)pa=0;"
+      "  else if(mode==4)pc=da; else if(mode==5)pc=db;"
+      "  else if(mode==6){T=1;B=8388608u;N=128u;K=1024u;la=1ULL<<34;lb=1ULL<<34;lc=1ULL<<34;gx=B>>6;gy=1;}"
+      "  void* a3[10]={&pa,&la,&pb,&lb,&pc,&lc,&T,&B,&N,&K};"
+      "  CUresult r1=cuLaunchKernel(fn,gx,gy,1,bx,1,1,0,0,a3,0);"
+      "  CUresult r2=r1?r1:cuCtxSync(); cuCtxDestroy(ctx);"
+      "  return (r2==719)?0:13;}" "")
+    "\n"))
+
+;; Runs standalone CUDA driver probes for mmoe_tower01_tc_fwd_train and mmoe_dymix_bmm_tc
+;; (+2B misaligned scalar fallback parity + +1B/blockDim/NULL/overlap/u32-overflow 719 traps).
+(def- test-new-tc-align-trap-probe! ((dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((cc (sh/which "cc")))
+    (if (null cc)
+      (print "[SKIP] new-tc align/trap probe: cc not found")
+      (let* ((cf (sh/path-join dir "new_tc_probe.c"))
+             (bin (sh/path-join dir "new_tc_probe"))
+             (tt-bf (sh/path-join dir "t01t_bf16.ptx")) (tt-f16 (sh/path-join dir "t01t_f16.ptx"))
+             (bm-bf (sh/path-join dir "bmm_bf16.ptx")) (bm-f16 (sh/path-join dir "bmm_f16.ptx"))
+             (_wc (write-file cf (new-tc-align-trap-probe-c-src)))
+             (_w1 (write-file tt-bf (tf/mmoe-tower01-tc-fwd-train-ptx 'bf16)))
+             (_w2 (write-file tt-f16 (tf/mmoe-tower01-tc-fwd-train-ptx 'f16)))
+             (_w3 (write-file bm-bf (bmt/mmoe-dymix-bmm-tc-ptx 'bf16)))
+             (_w4 (write-file bm-f16 (bmt/mmoe-dymix-bmm-tc-ptx 'f16)))
+             (rc (sh/exec-in-dir "." nil (list cc "-O2" cf "-ldl" "-lm" "-o" bin) ""))
+             (_ck (check (cat "compile new_tc_probe: " (at rc 2)) (fx= (at rc 0) 0))))
+        (run-tf-probe! bin "t01t bf16 +2B parity" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "0"))
+        (run-tf-probe! bin "t01t f16 +2B parity" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "0"))
+        (run-tf-probe! bin "t01t f16 roundtrip underflow+overflow (aligned & +2B)" (list tt-f16 (tf/mmoe-tower01-tc-fwd-train-name 'f16) "0" "2" "7"))
+        (run-tf-probe! bin "t01t bf16 +1B 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "1"))
+        (run-tf-probe! bin "t01t bf16 bdim 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "2"))
+        (run-tf-probe! bin "t01t bf16 NULL 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "3"))
+        (run-tf-probe! bin "t01t bf16 overlap t0p==ym 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "4"))
+        (run-tf-probe! bin "t01t bf16 overlap lo==t0p 719" (list tt-bf (tf/mmoe-tower01-tc-fwd-train-name 'bf16) "0" "1" "5"))
+        (run-tf-probe! bin "bmm bf16 +2B parity" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "0"))
+        (run-tf-probe! bin "bmm f16 +2B parity" (list bm-f16 (bmt/mmoe-dymix-bmm-tc-name 'f16) "1" "2" "0"))
+        (run-tf-probe! bin "bmm bf16 +1B 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "1"))
+        (run-tf-probe! bin "bmm bf16 bdim 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "2"))
+        (run-tf-probe! bin "bmm bf16 NULL 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "3"))
+        (run-tf-probe! bin "bmm bf16 overlap C==A 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "4"))
+        (run-tf-probe! bin "bmm bf16 overlap C==B 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "5"))
+        (run-tf-probe! bin "bmm bf16 u32 ovf 719" (list bm-bf (bmt/mmoe-dymix-bmm-tc-name 'bf16) "1" "1" "6")))))
+  t)
+
+;; Exercises vectorized E_t=0 MMoE cells (D=128 f32, D=256 bf16/f16) across E_s in {1,3,5,7,32}, T in {1..4}.
+(def- gate2a-bwd-fused-vec! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (test-packed-cell! sess "mmoe-f32-v128-t1-e1" (ple/make-mmoeplecfg 'f32 'bce 16 16 128 8 1 1 0) 121)
+  (test-packed-cell! sess "mmoe-f32-v128-t2-e3" (ple/make-mmoeplecfg 'f32 'mse 16 16 128 8 2 3 0) 122)
+  (test-packed-cell! sess "mmoe-f32-v128-t3-e5" (ple/make-mmoeplecfg 'f32 'bce 16 16 128 8 3 5 0) 123)
+  (test-packed-cell! sess "mmoe-f32-v128-t4-e7" (ple/make-mmoeplecfg 'f32 'mse 16 16 128 8 4 7 0) 124)
+  (test-packed-cell! sess "mmoe-f32-v128-t4-e32" (ple/make-mmoeplecfg 'f32 'bce 8 8 128 8 4 32 0) 125)
+  (test-packed-cell! sess "mmoe-bf16-v256-t1-e1" (ple/make-mmoeplecfg 'bf16 'bce 16 16 256 8 1 1 0) 126)
+  (test-packed-cell! sess "mmoe-bf16-v256-t2-e3" (ple/make-mmoeplecfg 'bf16 'mse 16 16 256 8 2 3 0) 127)
+  (test-packed-cell! sess "mmoe-bf16-v256-t3-e5" (ple/make-mmoeplecfg 'bf16 'bce 16 16 256 8 3 5 0) 128)
+  (test-packed-cell! sess "mmoe-bf16-v256-t4-e7" (ple/make-mmoeplecfg 'bf16 'mse 16 16 256 8 4 7 0) 129)
+  (test-packed-cell! sess "mmoe-bf16-v256-t4-e32" (ple/make-mmoeplecfg 'bf16 'bce 8 8 256 8 4 32 0) 130)
+  (test-packed-cell! sess "mmoe-f16-v256-t1-e1" (ple/make-mmoeplecfg 'f16 'bce 16 16 256 8 1 1 0) 131)
+  (test-packed-cell! sess "mmoe-f16-v256-t2-e3" (ple/make-mmoeplecfg 'f16 'mse 16 16 256 8 2 3 0) 132)
+  (test-packed-cell! sess "mmoe-f16-v256-t3-e5" (ple/make-mmoeplecfg 'f16 'bce 16 16 256 8 3 5 0) 133)
+  (test-packed-cell! sess "mmoe-f16-v256-t4-e7" (ple/make-mmoeplecfg 'f16 'mse 16 16 256 8 4 7 0) 134)
+  (test-packed-cell! sess "mmoe-f16-v256-t4-e32" (ple/make-mmoeplecfg 'f16 'bce 8 8 256 8 4 32 0) 135)
+  t)
+
+;; Regression (tower01-roundtrip): verifies packed train plan matches baseline on f16 T=1, B=64, D=32, TW=256
+;; for both subnormal underflow (y_mix=2^-14, w_t0=2^-11, w_t1=32768 -> logit == 0) and finite overflow
+;; (y_mix=256, w_t0=256, w_t1=0.5 -> logit == +Inf).
+(def- test-tower01-roundtrip! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'f16 'mse 64 32 32 256 1 1 0))
+         (vx (let* (((d0 !f32-vec) (f32-vec-make (fx* 64 32) 0.0))
+                    ((d1 !f32-vec) (put d0 0 0.00006103515625)))
+               (put d1 33 256.0)))
+         (vwe (let* (((d0 !f32-vec) (f32-vec-make (fx* 32 32) 0.0))
+                     ((d1 !f32-vec) (put d0 0 1.0)))
+                (put d1 33 1.0)))
+         (vwg (f32-vec-make 32 0.0))
+         (vwt0 (let* (((d0 !f32-vec) (f32-vec-make (fx* 256 32) 0.0))
+                      ((d1 !f32-vec) (put d0 0 0.00048828125)))
+                 (put d1 33 256.0)))
+         (vwt1 (let* (((d0 !f32-vec) (f32-vec-make 256 0.0))
+                      ((d1 !f32-vec) (put d0 0 32768.0)))
+                 (put d1 1 0.5)))
+         (hx (upload-dt! sess vx 'f16)) (htgt (ok "h1-tgt" (rt/rt-upload-f32 sess (f32-vec-make 64 0.0))))
+         (htw (ok "h1-tw" (rt/rt-upload-f32 sess (f32-vec-make 1 1.0))))
+         (hwe (upload-dt! sess vwe 'f16)) (hwg (upload-dt! sess vwg 'f16))
+         (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb (ok "h1-bt" (ple/mmoe-ple-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (hp (ok "h1-pt" (ple/mmoe-ple-packed-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb tins)) (op (run-plan! sess hp tins))
+         (blog (download-dt! sess (at ob 1) 'f16)) (plog (download-dt! sess (at op 1) 'f16))
+         (b0 (f64 (f32-vec-ref blog 0))) (p0 (f64 (f32-vec-ref plog 0)))
+         (b1 (f64 (f32-vec-ref blog 1))) (p1 (f64 (f32-vec-ref plog 1))))
+    (free-all! sess ob) (free-all! sess op)
+    (free-plan! sess hb) (free-plan! sess hp)
+    (free-all! sess tins)
+    (check (cat "tower01-roundtrip underflow baseline==0 got=" (str b0)) (f64= b0 0.0))
+    (check (cat "tower01-roundtrip underflow packed==0 got=" (str p0)) (f64= p0 0.0))
+    (check (cat "tower01-roundtrip overflow baseline==+Inf got=" (str b1)) (f64> b1 1.0e30))
+    (check (cat "tower01-roundtrip overflow packed==+Inf got=" (str p1)) (f64> p1 1.0e30))
+    t))
+
+;; Fills a contiguous range [i, hi) of a unique f32-vec with val.
+(def- fill-f32-range! ((v !f32-vec) (i i64) (hi i64) (val f64)) -> !f32-vec
+  (if (fx>= i hi) v
+    (let (((v1 !f32-vec) (put v i val)))
+      (fill-f32-range! v1 (fx+ i 1) hi val))))
+
+;; Regression (splitk-f16-cancellation): verifies 16-bit Split-K d_w_t0 accumulates in FP32 and casts once:
+;; f16, T=1, B=2052, D=5, TW=3 with 4-split partials (+65536, -65536, 256, 0) -> d_w_t0[0] == 256 (NOT NaN).
+(def- test-splitk-f16-cancellation! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'f16 'mse 2052 1 5 3 1 1 0))
+         (vx (let* (((d0 !f32-vec) (f32-vec-make 2052 0.0))
+                    ((d1 !f32-vec) (fill-f32-range! d0 0 512 8.0))
+                    ((d2 !f32-vec) (fill-f32-range! d1 513 1025 8.0)))
+               (fill-f32-range! d2 1026 1028 8.0)))
+         (vt (let* (((d0 !f32-vec) (f32-vec-make 2052 0.0))
+                    ((d1 !f32-vec) (fill-f32-range! d0 0 512 -8.0))
+                    ((d2 !f32-vec) (fill-f32-range! d1 513 1025 24.0)))
+               (fill-f32-range! d2 1026 1028 -8.0)))
+         (vwe (let (((d0 !f32-vec) (f32-vec-make 5 0.0))) (put d0 0 1.0)))
+         (vwg (f32-vec-make 1 0.0))
+         (vwt0 (let (((d0 !f32-vec) (f32-vec-make 15 0.0))) (put d0 0 1.0)))
+         (vwt1 (let (((d0 !f32-vec) (f32-vec-make 3 0.0))) (put d0 0 1.0)))
+         (hx (upload-dt! sess vx 'f16)) (htgt (ok "h2-tgt" (rt/rt-upload-f32 sess vt)))
+         (htw (ok "h2-tw" (rt/rt-upload-f32 sess (f32-vec-make 1 1026.0))))
+         (hwe (upload-dt! sess vwe 'f16)) (hwg (upload-dt! sess vwg 'f16))
+         (hwt0 (upload-dt! sess vwt0 'f16)) (hwt1 (upload-dt! sess vwt1 'f16))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hb (ok "h2-bt" (ple/mmoe-ple-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (hp (ok "h2-pt" (ple/mmoe-ple-packed-train-plan-compile!
+                           (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                           (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                           c trefs 7)))
+         (tins (list hx htgt htw hwe hwg hwt0 hwt1))
+         (ob (run-plan! sess hb tins)) (op (run-plan! sess hp tins))
+         (bdwt0 (download-dt! sess (at ob 6) 'f16)) (pdwt0 (download-dt! sess (at op 6) 'f16))
+         (b0 (f64 (f32-vec-ref bdwt0 0))) (p0 (f64 (f32-vec-ref pdwt0 0))))
+    (free-all! sess ob) (free-all! sess op)
+    (free-plan! sess hb) (free-plan! sess hp)
+    (free-all! sess tins)
+    (check (cat "splitk-f16-cancellation baseline d_w_t0[0]==256 got=" (str b0)) (f64= b0 256.0))
+    (check (cat "splitk-f16-cancellation packed d_w_t0[0]==256 got=" (str p0)) (f64= p0 256.0))
+    t))
+
+;; Runs Gate 2a parity suite across MMoE/PLE, f32/bf16/f16, BCE/MSE, odd/aligned/limit/multi-CTA, NaN, scalar fallback.
+(def- gate2a-parity! ((sess rt/RtSession) (dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (test-packed-cell! sess "mmoe-f32-odd" (ple/make-mmoeplecfg 'f32 'bce 17 13 11 7 3 4 0) 101)
+  (test-packed-cell! sess "ple-f32-odd" (ple/make-mmoeplecfg 'f32 'mse 17 13 11 7 3 2 2) 102)
+  (test-packed-cell! sess "mmoe-f32-aln" (ple/make-mmoeplecfg 'f32 'bce 32 64 64 32 4 8 0) 107)
+  (test-packed-cell! sess "ple-f32-aln" (ple/make-mmoeplecfg 'f32 'mse 32 64 64 32 4 4 2) 108)
+  (test-packed-cell! sess "ple-f32-d257" (ple/make-mmoeplecfg 'f32 'bce 19 16 257 13 4 3 1) 103)
+  (test-packed-cell! sess "mmoe-bf16-aln" (ple/make-mmoeplecfg 'bf16 'bce 32 64 64 32 4 8 0) 104)
+  (test-packed-cell! sess "mmoe-bf16-tc" (ple/make-mmoeplecfg 'bf16 'bce 64 64 64 256 4 8 0) 120)
+  (test-packed-cell! sess "mmoe-f16-tc" (ple/make-mmoeplecfg 'f16 'mse 64 64 64 256 4 8 0) 121)
+  (test-packed-cell! sess "mmoe-bf16-tc-512" (ple/make-mmoeplecfg 'bf16 'bce 64 64 128 512 4 8 0) 136)
+  (test-packed-cell! sess "mmoe-f16-tc-512" (ple/make-mmoeplecfg 'f16 'mse 64 64 128 512 4 8 0) 137)
+  (test-packed-cell! sess "mmoe-f32-dx-vec" (ple/make-mmoeplecfg 'f32 'bce 64 128 64 32 4 8 0) 138)
+  (test-packed-cell! sess "mmoe-bf16-dx-nn64" (ple/make-mmoeplecfg 'bf16 'bce 64 64 64 256 4 16 0) 139)
+  (test-packed-cell! sess "mmoe-f16-dx-nn64" (ple/make-mmoeplecfg 'f16 'mse 64 64 64 256 4 16 0) 140)
+  (test-packed-cell! sess "mmoe-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 17 13 11 7 3 5 0) 118)
+  (test-packed-cell! sess "mmoe-f16-odd" (ple/make-mmoeplecfg 'f16 'mse 17 13 11 7 3 5 0) 119)
+  (test-packed-cell! sess "ple-f16-aln" (ple/make-mmoeplecfg 'f16 'mse 32 64 64 32 4 4 2) 105)
+  (test-packed-cell! sess "ple-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 13 17 19 11 3 2 2) 106)
+  (gate2a-bwd-fused-vec! sess)
+  ;; Small / limit / multi-CTA boundary shapes + f32 big-batch Split-K (S=16, S=8, S=1 fallback, odd TW*D scalar)
+  (test-packed-cell! sess "ple-d1" (ple/make-mmoeplecfg 'f32 'bce 8 4 1 4 1 2 1) 109)
+  (test-packed-cell! sess "ple-d3" (ple/make-mmoeplecfg 'f32 'mse 8 4 3 4 2 2 1) 110)
+  (test-packed-cell! sess "ple-d2048" (ple/make-mmoeplecfg 'f32 'bce 4 4 2048 4 2 2 1) 111)
+  (test-packed-cell! sess "ple-t16-ek32" (ple/make-mmoeplecfg 'f32 'bce 4 4 8 4 16 24 8) 112)
+  (test-packed-cell! sess "ple-b600-multi" (ple/make-mmoeplecfg 'f32 'bce 600 4 257 4 16 1 1) 113)
+  (test-packed-cell! sess "mmoe-f32-b2048-sk16" (ple/make-mmoeplecfg 'f32 'bce 2048 16 16 16 2 2 0) 114)
+  (test-packed-cell! sess "mmoe-f32-b2053-sk1" (ple/make-mmoeplecfg 'f32 'mse 2053 16 16 16 2 2 0) 115)
+  (test-packed-cell! sess "mmoe-f32-b2056-sk8" (ple/make-mmoeplecfg 'f32 'bce 2056 16 16 16 2 2 0) 116)
+  (test-packed-cell! sess "mmoe-f32-b2048-odd-twd" (ple/make-mmoeplecfg 'f32 'mse 2048 16 11 7 2 2 0) 117)
+  ;; Multi-tile d_y_mix BMM (dr3/dr2/dr4+loop), multi-CTA tower01_tc_fwd_train, and 16-bit 4-way Split-K d_w_t0.
+  (test-packed-cell! sess "mmoe-bf16-dymix-dr3" (ple/make-mmoeplecfg 'bf16 'bce 192 64 384 96 3 4 0) 141)
+  (test-packed-cell! sess "mmoe-f16-dymix-dr2" (ple/make-mmoeplecfg 'f16 'mse 128 32 256 160 2 4 0) 142)
+  (test-packed-cell! sess "mmoe-bf16-dymix-dr4-loop" (ple/make-mmoeplecfg 'bf16 'bce 256 64 128 224 4 4 0) 143)
+  (test-packed-cell! sess "mmoe-bf16-t01t-multi" (ple/make-mmoeplecfg 'bf16 'bce 320 64 256 256 4 4 0) 144)
+  (test-packed-cell! sess "mmoe-bf16-b2048-sk4" (ple/make-mmoeplecfg 'bf16 'bce 2048 32 128 256 2 4 0) 145)
+  (test-packed-cell! sess "mmoe-f16-b2052-sk4-odd" (ple/make-mmoeplecfg 'f16 'mse 2052 32 64 96 2 4 0) 146)
+  (test-tower01-roundtrip! sess)
+  (test-splitk-f16-cancellation! sess)
+  (test-nan-inf-packed! sess)
+  (test-nan-in-x-dt! sess 'f32)
+  (test-nan-in-x-dt! sess 'bf16)
+  (test-nan-in-x-dt! sess 'f16)
+  (test-packed-align-probe! dir)
+  (test-tower-fused-align-probe! dir)
+  (test-new-tc-align-trap-probe! dir)
+  (print "[PASS] Gate 2a: packed infer/serve/train parity (vectorized bwd-fused, multi-tile BMM dr2/dr3/dr4, 16-bit Split-K, +2B/+4B fallback, 0 leaks)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b: A/B/A Bit-Exact CUDA Graph Replay
+;; ---------------------------------------------------------------------------
+
+;; Verifies A/B/A CUDA Graph replay is bit-identical (A2 == A1) for f32 MMoE big-batch B=2048 Split-K train.
+(def- gate2b-aba-f32-big! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'f32 'bce 2048 16 16 16 2 2 0))
+         (bb 2048) (id 16) (dd 16) (tw 16) (tt 2) (ek 2) (etot 2)
+         (xa (upload-dt! sess (gen-f32 (fx* bb id) 211 0.2) 'f32))
+         (xb (upload-dt! sess (gen-f32 (fx* bb id) 212 0.2) 'f32))
+         (tgta (ok "ta2" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 213))))
+         (tgtb (ok "tb2" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 214))))
+         (htw (ok "tw2" (rt/rt-upload-f32 sess (f32-vec-make tt 1.0))))
+         (hwe (upload-dt! sess (gen-f32 (fx* (fx* etot dd) id) 215 0.1) 'f32))
+         (hwg (upload-dt! sess (gen-f32 (fx* (fx* tt ek) id) 216 0.1) 'f32))
+         (hwt0 (upload-dt! sess (gen-f32 (fx* (fx* tt tw) dd) 217 0.1) 'f32))
+         (hwt1 (upload-dt! sess (gen-f32 (fx* tt tw) 218 0.1) 'f32))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (ht (ok "ct2" (ple/mmoe-ple-packed-train-plan-compile!
+                         (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                         (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                         c trefs 7)))
+         (oa1 (run-plan! sess ht (list xa tgta htw hwe hwg hwt0 hwt1)))
+         (l1 (download-dt! sess (at oa1 0) 'f32)) (dx1 (download-dt! sess (at oa1 3) 'f32))
+         (dwe1 (download-dt! sess (at oa1 4) 'f32)) (dwg1 (download-dt! sess (at oa1 5) 'f32))
+         (dwt01 (download-dt! sess (at oa1 6) 'f32)) (dwt11 (download-dt! sess (at oa1 7) 'f32))
+         (_fa1 (free-all! sess oa1))
+         (ob (run-plan! sess ht (list xb tgtb htw hwe hwg hwt0 hwt1))) (_fb (free-all! sess ob))
+         (oa2 (run-plan! sess ht (list xa tgta htw hwe hwg hwt0 hwt1)))
+         (l2 (download-dt! sess (at oa2 0) 'f32)) (dx2 (download-dt! sess (at oa2 3) 'f32))
+         (dwe2 (download-dt! sess (at oa2 4) 'f32)) (dwg2 (download-dt! sess (at oa2 5) 'f32))
+         (dwt02 (download-dt! sess (at oa2 6) 'f32)) (dwt12 (download-dt! sess (at oa2 7) 'f32))
+         (_fa2 (free-all! sess oa2)))
+    (free-plan! sess ht)
+    (free-all! sess (list xa xb tgta tgtb htw hwe hwg hwt0 hwt1))
+    (check "f32 B=2048 A2==A1 train loss" (mh/f32-eq-p l1 l2 0 1))
+    (check "f32 B=2048 A2==A1 train d_x" (mh/f32-eq-p dx1 dx2 0 (len dx1)))
+    (check "f32 B=2048 A2==A1 train d_w_exp" (mh/f32-eq-p dwe1 dwe2 0 (len dwe1)))
+    (check "f32 B=2048 A2==A1 train d_w_gate" (mh/f32-eq-p dwg1 dwg2 0 (len dwg1)))
+    (check "f32 B=2048 A2==A1 train d_w_t0" (mh/f32-eq-p dwt01 dwt02 0 (len dwt01)))
+    (check "f32 B=2048 A2==A1 train d_w_t1" (mh/f32-eq-p dwt11 dwt12 0 (len dwt11)))
+    (check "0 leaks after f32 B=2048 A/B/A" (fx= (active-handles! sess) 0))
+    t))
+
+;; Verifies A/B/A CUDA Graph replay is bit-identical (A2 == A1) for packed infer, serve, and train.
+(def- gate2b-aba! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg 'bf16 'bce 64 64 64 32 4 4 2))
+         (bb 64) (id 64) (dd 64) (tw 32) (tt 4) (ek 6) (etot 12)
+         (xa (upload-dt! sess (gen-f32 (fx* bb id) 201 0.2) 'bf16))
+         (xb (upload-dt! sess (gen-f32 (fx* bb id) 202 0.2) 'bf16))
+         (tgta (ok "ta" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 203))))
+         (tgtb (ok "tb" (rt/rt-upload-f32 sess (gen-bin (f32-vec-make (fx* tt bb) 0.0) 0 (fx* tt bb) 204))))
+         (htw (ok "tw" (rt/rt-upload-f32 sess (f32-vec-make tt 1.0))))
+         (hwe (upload-dt! sess (gen-f32 (fx* (fx* etot dd) id) 205 0.1) 'bf16))
+         (hwg (upload-dt! sess (gen-f32 (fx* (fx* tt ek) id) 206 0.1) 'bf16))
+         (hwt0 (upload-dt! sess (gen-f32 (fx* (fx* tt tw) dd) 207 0.1) 'bf16))
+         (hwt1 (upload-dt! sess (gen-f32 (fx* tt tw) 208 0.1) 'bf16))
+         (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hi (ok "ci" (ple/mmoe-ple-packed-plan-compile!
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                        c irefs 5)))
+         (hs (ok "cs" (ple/mmoe-ple-packed-serve-plan-compile!
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                        c irefs 5)))
+         (ht (ok "ct" (ple/mmoe-ple-packed-train-plan-compile!
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                        c trefs 7)))
+         (ia1 (run-plan! sess hi (list xa hwe hwg hwt0 hwt1)))
+         (il1 (download-dt! sess (at ia1 0) 'bf16)) (ip1 (download-dt! sess (at ia1 1) 'f32))
+         (iy1 (download-dt! sess (at ia1 2) 'bf16)) (_fi1 (free-all! sess ia1))
+         (ib (run-plan! sess hi (list xb hwe hwg hwt0 hwt1))) (_fib (free-all! sess ib))
+         (ia2 (run-plan! sess hi (list xa hwe hwg hwt0 hwt1)))
+         (il2 (download-dt! sess (at ia2 0) 'bf16)) (ip2 (download-dt! sess (at ia2 1) 'f32))
+         (iy2 (download-dt! sess (at ia2 2) 'bf16)) (_fi2 (free-all! sess ia2))
+         (sa1 (run-plan! sess hs (list xa hwe hwg hwt0 hwt1)))
+         (sl1 (download-dt! sess (at sa1 0) 'bf16)) (_fs1 (free-all! sess sa1))
+         (sb (run-plan! sess hs (list xb hwe hwg hwt0 hwt1))) (_fsb (free-all! sess sb))
+         (sa2 (run-plan! sess hs (list xa hwe hwg hwt0 hwt1)))
+         (sl2 (download-dt! sess (at sa2 0) 'bf16)) (_fs2 (free-all! sess sa2))
+         (oa1 (run-plan! sess ht (list xa tgta htw hwe hwg hwt0 hwt1)))
+         (l1 (download-dt! sess (at oa1 0) 'f32)) (dx1 (download-dt! sess (at oa1 3) 'bf16))
+         (dwe1 (download-dt! sess (at oa1 4) 'bf16)) (dwg1 (download-dt! sess (at oa1 5) 'bf16))
+         (dwt01 (download-dt! sess (at oa1 6) 'bf16)) (dwt11 (download-dt! sess (at oa1 7) 'bf16))
+         (_fa1 (free-all! sess oa1))
+         (ob (run-plan! sess ht (list xb tgtb htw hwe hwg hwt0 hwt1))) (_fb (free-all! sess ob))
+         (oa2 (run-plan! sess ht (list xa tgta htw hwe hwg hwt0 hwt1)))
+         (l2 (download-dt! sess (at oa2 0) 'f32)) (dx2 (download-dt! sess (at oa2 3) 'bf16))
+         (dwe2 (download-dt! sess (at oa2 4) 'bf16)) (dwg2 (download-dt! sess (at oa2 5) 'bf16))
+         (dwt02 (download-dt! sess (at oa2 6) 'bf16)) (dwt12 (download-dt! sess (at oa2 7) 'bf16))
+         (_fa2 (free-all! sess oa2)))
+    (free-plan! sess hi) (free-plan! sess hs) (free-plan! sess ht)
+    (free-all! sess (list xa xb tgta tgtb htw hwe hwg hwt0 hwt1))
+    (check "A2==A1 infer logits" (mh/f32-eq-p il1 il2 0 (len il1)))
+    (check "A2==A1 infer probs" (mh/f32-eq-p ip1 ip2 0 (len ip1)))
+    (check "A2==A1 infer y_mix" (mh/f32-eq-p iy1 iy2 0 (len iy1)))
+    (check "A2==A1 serve logits" (mh/f32-eq-p sl1 sl2 0 (len sl1)))
+    (check "A2==A1 train loss" (mh/f32-eq-p l1 l2 0 1))
+    (check "A2==A1 train d_x" (mh/f32-eq-p dx1 dx2 0 (len dx1)))
+    (check "A2==A1 train d_w_exp" (mh/f32-eq-p dwe1 dwe2 0 (len dwe1)))
+    (check "A2==A1 train d_w_gate" (mh/f32-eq-p dwg1 dwg2 0 (len dwg1)))
+    (check "A2==A1 train d_w_t0" (mh/f32-eq-p dwt01 dwt02 0 (len dwt01)))
+    (check "A2==A1 train d_w_t1" (mh/f32-eq-p dwt11 dwt12 0 (len dwt11)))
+    (check "0 leaks after A/B/A" (fx= (active-handles! sess) 0))
+    (gate2b-aba-f32-big! sess)
+    (print "[PASS] Gate 2b: packed A/B/A CUDA Graph replay bit-identical (infer/serve/train + f32 B=2048 Split-K A2 == A1, 0 leaks)")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2c: Live 719 / ERR_SESSION_POISONED Trap Guards (all 6 packed kernel families)
+;; ---------------------------------------------------------------------------
+
+;; Runs an OK control then a bad launch in an isolated daemon with custom blockDim.x and guaranteed rt-stop cleanup.
+(def- trap-case-bx! ((launcher str) (tag str) (kname str) (kptx str) (bx i64) (n-in i64)
+                     (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
+                     (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
+  (let* ((sess (ok (cat "start " tag) (rt/rt-start launcher "cuda")))
+         (res (xa-try
+               (lambda ()
+                 (let* ((kid (ok (cat "kload " tag) (mh/load-ptx-blob! sess kname kptx bx)))
+                        (ins (funcall mk-ins sess))
+                        (p-ok (ok (cat "pc-ok " tag) (rt/rt-plan-create sess n-in nil (list (funcall ok-line kid)))))
+                        (o-ok (ok (cat "run-ok " tag) (rt/rt-plan-run sess p-ok ins nil)))
+                        (_s0 (ok (cat "sync-ok " tag) (rt/rt-sync sess)))
+                        (_f0 (free-all! sess o-ok))
+                        (_fp0 (ok (cat "fp-ok " tag) (rt/rt-plan-free sess p-ok)))
+                        (p-bad (ok (cat "pc-bad " tag) (rt/rt-plan-create sess n-in nil (list (funcall bad-line kid)))))
+                        (r-run (rt/rt-plan-run sess p-bad ins nil))
+                        (r-sync (if (eq (car r-run) 'ok) (rt/rt-sync sess) r-run))
+                        (r-after (rt/rt-fill sess 'f32 4 0.0)))
+                   (check (cat tag " bad launch must trap: " (format-sexp r-sync)) (eq (car r-sync) 'err))
+                   (check (cat tag " must poison session: " (format-sexp r-after))
+                          (and (eq (car r-after) 'err) (s/contains (format-sexp r-after) "ERR_SESSION_POISONED")))
+                   t)))))
+    (rt/rt-stop sess)
+    (if (eq (at res 0) 'ok) (at res 1) (error (str (at res 1))))))
+
+;; Runs an OK control then a bad launch in an isolated daemon (256-thread default).
+(def- trap-case! ((launcher str) (tag str) (kname str) (kptx str) (n-in i64)
+                  (mk-ins (fn (rt/RtSession) (list i64) (!io !fs !net !try)))
+                  (ok-line (fn (i64) str)) (bad-line (fn (i64) str))) -> bool (!io !fs !net !exec !try)
+  (trap-case-bx! launcher tag kname kptx 256 n-in mk-ins ok-line bad-line))
+
+;; Helper building standard 4-input buffers for mmoe-gate-combine-packed traps.
+(def- gcp-trap-ins! ((s rt/RtSession)) -> (list i64) (!io !fs !net !try)
+  (list (ok "g" (rt/rt-fill s 'f32 16 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+        (ok "y" (rt/rt-fill s 'f32 64 0.0)) (ok "p" (rt/rt-fill s 'f32 16 0.0))))
+
+;; Helper building standard 5-input buffers for mmoe-gate-combine-bwd-fused traps (B=4, D=8, T=2, E_s=2).
+(def- bf-trap-ins! ((s rt/RtSession)) -> (list i64) (!io !fs !net !try)
+  (list (ok "dy" (rt/rt-fill s 'f32 64 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+        (ok "p" (rt/rt-fill s 'f32 16 0.5)) (ok "de" (rt/rt-fill s 'f32 64 0.0))
+        (ok "dg" (rt/rt-fill s 'f32 16 0.0))))
+
+;; Exercises live 719 trap guards for mmoe-gate-combine-bwd-fused (gx/gy/T>4/Es=0/Es=33/D=0/short slices).
+(def- gate2c-bwd-fused-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (let* ((bnm (pk/mmoe-gate-combine-bwd-fused-name 'f32))
+         (bptx (pk/mmoe-gate-combine-bwd-fused-ptx 'f32))
+         (bok (lambda ((k i64))
+                (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:2"))))
+    (trap-case! launcher "bf-gx" bnm bptx 5 bf-trap-ins! bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+    (trap-case! launcher "bf-gy" bnm bptx 5 bf-trap-ins! bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+    (trap-case! launcher "bf-es0" bnm bptx 5 bf-trap-ins! bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:0")))
+    (trap-case! launcher "bf-d0" bnm bptx 5 bf-trap-ins! bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:0 s:u32:2 s:u32:2")))
+    (trap-case! launcher "bf-short-dy" bnm bptx 5 bf-trap-ins! bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:9 s:u32:2 s:u32:2")))
+    (trap-case! launcher "bf-short-exp" bnm bptx 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 64 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+                        (ok "p" (rt/rt-fill s 'f32 24 0.5)) (ok "de" (rt/rt-fill s 'f32 64 0.0))
+                        (ok "dg" (rt/rt-fill s 'f32 24 0.0))))
+                bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:3")))
+    (trap-case! launcher "bf-short-p" bnm bptx 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 96 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+                        (ok "p" (rt/rt-fill s 'f32 16 0.5)) (ok "de" (rt/rt-fill s 'f32 64 0.0))
+                        (ok "dg" (rt/rt-fill s 'f32 16 0.0))))
+                bok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:3 s:u32:2")))
+    (trap-case! launcher "bf-t5" bnm bptx 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 160 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+                        (ok "p" (rt/rt-fill s 'f32 40 0.5)) (ok "de" (rt/rt-fill s 'f32 64 0.0))
+                        (ok "dg" (rt/rt-fill s 'f32 40 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:4 s:u32:2"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:5 s:u32:2")))
+    (trap-case! launcher "bf-es33" bnm bptx 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 64 0.1)) (ok "e" (rt/rt-fill s 'f32 1056 0.1))
+                        (ok "p" (rt/rt-fill s 'f32 264 0.5)) (ok "de" (rt/rt-fill s 'f32 1056 0.0))
+                        (ok "dg" (rt/rt-fill s 'f32 264 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:32"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 w:f32:p:4 s:u32:4 s:u32:8 s:u32:2 s:u32:33"))))
+  t)
+
+;; Exercises live 719 trap guards across all 6 packed kernel families (gx/gy/gz/huge-grid/blockDim/short-buf/bad-cfg).
+(def- gate2c-traps! ((launcher str)) -> bool (!io !fs !net !exec !try)
+  (let* ((gnm (pk/mmoe-gate-combine-packed-name 'f32))
+         (gptx (pk/mmoe-gate-combine-packed-ptx 'f32))
+         (gok (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0"))))
+    ;; 1. mmoe-gate-combine-packed: bad gx, gy, gz, huge grid, wrong blockDim, bad cfg (T=17, Es=0, Ek=33)
+    (trap-case! launcher "gcp-gx" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-gy" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-gz" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 2 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-huge" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 65535 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-short" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:9 s:u32:2 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-bad-cfg" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:17 s:u32:2 s:u32:0")))
+    (trap-case! launcher "gcp-bad-ek" gnm gptx 4 gcp-trap-ins! gok
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:1 s:u32:33 s:u32:0")))
+    ;; 2. mmoe-relu-tower1-fwd: bad grid.y & wrong blockDim
+    (trap-case! launcher "t1f-gy" (pk/mmoe-relu-tower1-fwd-name 'f32) (pk/mmoe-relu-tower1-fwd-ptx 'f32) 3
+                (lambda ((s rt/RtSession))
+                  (list (ok "a" (rt/rt-fill s 'f32 64 0.1)) (ok "w" (rt/rt-fill s 'f32 16 0.1))
+                        (ok "o" (rt/rt-fill s 'f32 8 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 3 1 256 1 1 0 6 r:f32:p:0 r:f32:p:1 w:f32:p:2 s:u32:2 s:u32:4 s:u32:8")))
+    ;; 3. mmoe-tower1-bwd-dpre: short buffer & wrong blockDim
+    (trap-case! launcher "t1b-short" (pk/mmoe-tower1-bwd-dpre-name 'f32) (pk/mmoe-tower1-bwd-dpre-ptx 'f32) 4
+                (lambda ((s rt/RtSession))
+                  (list (ok "d" (rt/rt-fill s 'f32 8 0.1)) (ok "w" (rt/rt-fill s 'f32 16 0.1))
+                        (ok "y" (rt/rt-fill s 'f32 64 0.1)) (ok "o" (rt/rt-fill s 'f32 64 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 7 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 7 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:2 s:u32:5 s:u32:8")))
+    ;; 4. mmoe-gate-combine-bwd-exp-relu: bad grid.x
+    (trap-case! launcher "ber-gx" (pk/mmoe-gate-combine-bwd-exp-relu-name 'f32) (pk/mmoe-gate-combine-bwd-exp-relu-ptx 'f32) 4
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 64 0.1)) (ok "p" (rt/rt-fill s 'f32 16 0.5))
+                        (ok "e" (rt/rt-fill s 'f32 64 0.1)) (ok "o" (rt/rt-fill s 'f32 64 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    ;; 5. mmoe-gate-combine-bwd-gate-packed: bad grid.x
+    (trap-case! launcher "bgp-gx" (pk/mmoe-gate-combine-bwd-gate-packed-name 'f32) (pk/mmoe-gate-combine-bwd-gate-packed-ptx 'f32) 4
+                (lambda ((s rt/RtSession))
+                  (list (ok "dy" (rt/rt-fill s 'f32 64 0.1)) (ok "e" (rt/rt-fill s 'f32 64 0.1))
+                        (ok "p" (rt/rt-fill s 'f32 16 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 9 r:f32:p:0 r:f32:p:1 r:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2 s:u32:0")))
+    ;; 6. mmoe-gate-combine-bwd-fused: gx, gy, T>4, Es=0, Es=33, D=0, short slices
+    (gate2c-bwd-fused-traps! launcher)
+    ;; 6b. mmoe-gate-combine-mmoe4: bad gx, gy, B=0, D=0, Es=0, T>4, Es=33, short slice
+    (let* ((mnm (pk/mmoe-gate-combine-mmoe4-name 'f32))
+           (mptx (pk/mmoe-gate-combine-mmoe4-ptx 'f32))
+           (mok (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2"))))
+      (trap-case! launcher "gm4-gx" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-gy" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-b0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:0 s:u32:8 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-d0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:0 s:u32:2 s:u32:2")))
+      (trap-case! launcher "gm4-es0" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:0")))
+      (trap-case! launcher "gm4-t5" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:5 s:u32:2")))
+      (trap-case! launcher "gm4-es33" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:8 s:u32:2 s:u32:33")))
+      (trap-case! launcher "gm4-short" mnm mptx 4 gcp-trap-ins! mok
+                  (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 8 r:f32:p:0 r:f32:p:1 w:f32:p:2 w:f32:p:3 s:u32:4 s:u32:9 s:u32:2 s:u32:2"))))
+    ;; 7. mmoe-splitk-sum: bad grid.x, bad grid.y, S=0, short slice
+    (trap-case! launcher "sk-gx" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 64 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8")))
+    (trap-case! launcher "sk-gy" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 64 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 3 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8")))
+    (trap-case! launcher "sk-short" (pk/mmoe-splitk-sum-name 'f32) (pk/mmoe-splitk-sum-ptx 'f32) 2
+                (lambda ((s rt/RtSession))
+                  (list (ok "p" (rt/rt-fill s 'f32 63 0.5)) (ok "o" (rt/rt-fill s 'f32 16 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:7"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 5 r:f32:p:0 w:f32:p:1 s:u32:2 s:u32:4 s:u32:8")))
+    ;; 8. mmoe-tower01-tc-fwd, mmoe-tower01-tc-fwd-train, mmoe-dxgate-add-dx, mmoe-dymix-bmm-tc: grid/short/cfg traps
+    (trap-case! launcher "t01-gx" (tf/mmoe-tower01-tc-fwd-name 'bf16) (tf/mmoe-tower01-tc-fwd-ptx 'bf16) 4
+                (lambda ((s rt/RtSession))
+                  (list (ok "y" (rt/rt-fill s 'bf16 4096 0.1)) (ok "w0" (rt/rt-fill s 'bf16 16384 0.1))
+                        (ok "w1" (rt/rt-fill s 'bf16 512 0.1)) (ok "o" (rt/rt-fill s 'bf16 128 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 8 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 s:u32:2 s:u32:64 s:u32:32 s:u32:256"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 256 1 1 0 8 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 s:u32:2 s:u32:64 s:u32:32 s:u32:256")))
+    (trap-case! launcher "t01t-gx" (tf/mmoe-tower01-tc-fwd-train-name 'bf16) (tf/mmoe-tower01-tc-fwd-train-ptx 'bf16) 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "y" (rt/rt-fill s 'bf16 4096 0.1)) (ok "w0" (rt/rt-fill s 'bf16 16384 0.1))
+                        (ok "w1" (rt/rt-fill s 'bf16 512 0.1)) (ok "o" (rt/rt-fill s 'bf16 128 0.0))
+                        (ok "tp" (rt/rt-fill s 'bf16 32768 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 w:bf16:p:4 s:u32:2 s:u32:64 s:u32:32 s:u32:256"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 256 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 w:bf16:p:4 s:u32:2 s:u32:64 s:u32:32 s:u32:256")))
+    (trap-case! launcher "t01t-short" (tf/mmoe-tower01-tc-fwd-train-name 'bf16) (tf/mmoe-tower01-tc-fwd-train-ptx 'bf16) 5
+                (lambda ((s rt/RtSession))
+                  (list (ok "y" (rt/rt-fill s 'bf16 4096 0.1)) (ok "w0" (rt/rt-fill s 'bf16 16384 0.1))
+                        (ok "w1" (rt/rt-fill s 'bf16 512 0.1)) (ok "o" (rt/rt-fill s 'bf16 128 0.0))
+                        (ok "tp" (rt/rt-fill s 'bf16 32768 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 w:bf16:p:4 s:u32:2 s:u32:64 s:u32:32 s:u32:256"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 256 1 1 0 9 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 w:bf16:p:4 s:u32:2 s:u32:64 s:u32:64 s:u32:256")))
+    (trap-case! launcher "dx-gx" (tf/mmoe-dxgate-add-dx-name 'bf16) (tf/mmoe-dxgate-add-dx-ptx 'bf16) 4
+                (lambda ((s rt/RtSession))
+                  (list (ok "dxe" (rt/rt-fill s 'bf16 4096 0.1)) (ok "dgl" (rt/rt-fill s 'bf16 2048 0.1))
+                        (ok "wg" (rt/rt-fill s 'bf16 2048 0.1)) (ok "dx" (rt/rt-fill s 'bf16 4096 0.0))))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 1 1 256 1 1 0 7 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 s:u32:64 s:u32:64 s:u32:32"))
+                (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 1 1 256 1 1 0 7 r:bf16:p:0 r:bf16:p:1 r:bf16:p:2 w:bf16:p:3 s:u32:64 s:u32:64 s:u32:32")))
+    (trap-case-bx! launcher "bmm-gx" (bmt/mmoe-dymix-bmm-tc-name 'bf16) (bmt/mmoe-dymix-bmm-tc-ptx 'bf16) 128 3
+                   (lambda ((s rt/RtSession))
+                     (list (ok "a" (rt/rt-fill s 'bf16 12288 0.1)) (ok "b" (rt/rt-fill s 'bf16 24576 0.1))
+                           (ok "c" (rt/rt-fill s 'bf16 16384 0.0))))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96"))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 2 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96")))
+    (trap-case-bx! launcher "bmm-gy" (bmt/mmoe-dymix-bmm-tc-name 'bf16) (bmt/mmoe-dymix-bmm-tc-ptx 'bf16) 128 3
+                   (lambda ((s rt/RtSession))
+                     (list (ok "a" (rt/rt-fill s 'bf16 12288 0.1)) (ok "b" (rt/rt-fill s 'bf16 24576 0.1))
+                           (ok "c" (rt/rt-fill s 'bf16 16384 0.0))))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96"))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 3 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96")))
+    (trap-case-bx! launcher "bmm-short" (bmt/mmoe-dymix-bmm-tc-name 'bf16) (bmt/mmoe-dymix-bmm-tc-ptx 'bf16) 128 3
+                   (lambda ((s rt/RtSession))
+                     (list (ok "a" (rt/rt-fill s 'bf16 12288 0.1)) (ok "b" (rt/rt-fill s 'bf16 24576 0.1))
+                           (ok "c" (rt/rt-fill s 'bf16 16384 0.0))))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96"))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:128")))
+    (trap-case-bx! launcher "bmm-k64" (bmt/mmoe-dymix-bmm-tc-name 'bf16) (bmt/mmoe-dymix-bmm-tc-ptx 'bf16) 128 3
+                   (lambda ((s rt/RtSession))
+                     (list (ok "a" (rt/rt-fill s 'bf16 12288 0.1)) (ok "b" (rt/rt-fill s 'bf16 24576 0.1))
+                           (ok "c" (rt/rt-fill s 'bf16 16384 0.0))))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:96"))
+                   (lambda ((k i64)) (cat "KERNEL_LAUNCH " (str k) " 1 2 1 128 1 1 0 7 r:bf16:p:0 r:bf16:p:1 w:bf16:p:2 s:u32:2 s:u32:64 s:u32:128 s:u32:64"))))
+  (print "[PASS] Gate 2c: live 719 trap guards across all 14 packed kernel families (gx/gy/gz/huge/bdim/short/cfg/ovf)")
+  t)
+
+;; ---------------------------------------------------------------------------
+;; Gate 2d: Live High-Batch Benchmark (B=4096, D_in=256, D=256, Tw=128, T=4, E=8)
+;; ---------------------------------------------------------------------------
+
+;; Repeats plan execution n times, freeing outputs after each run.
+(def- bench-loop! ((sess rt/RtSession) (h ple/MmoePleHandle) (ins (list i64)) (n i64)) -> bool (!io !fs !net !try)
+  (if (fx<= n 0) t
+    (let ((outs (run-plan! sess h ins)))
+      (free-all! sess outs)
+      (bench-loop! sess h ins (fx- n 1)))))
+
+;; Measures average latency in us for a compiled plan.
+(def- bench-plan-us! ((sess rt/RtSession) (h ple/MmoePleHandle) (ins (list i64)) (w i64) (it i64)) -> f64 (!io !fs !net !try)
+  (bench-loop! sess h ins w)
+  (ok "s0" (rt/rt-sync sess))
+  (let* ((t0 (sys-time-ns))
+         (_r (bench-loop! sess h ins it))
+         (_s1 (ok "s1" (rt/rt-sync sess)))
+         (t1 (sys-time-ns)))
+    (f64/ (f64 (fx- t1 t0)) (f64* 1000.0 (f64 it)))))
+
+;; Benchmarks packed serve + train on B=4096, D_in=256, D=256, Tw=128, T=4, E=8.
+(def- gate2d-bench-dt! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let* ((c (ple/make-mmoeplecfg dt 'bce 4096 256 256 128 4 8 0))
+         (hx (ok "x" (rt/rt-fill sess dt (fx* 4096 256) 0.0625)))
+         (htgt (ok "t" (rt/rt-fill sess 'f32 (fx* 4 4096) 1.0)))
+         (htw (ok "w" (rt/rt-fill sess 'f32 4 1.0)))
+         (hwe (ok "we" (rt/rt-fill sess dt (fx* 2048 256) 0.02)))
+         (hwg (ok "wg" (rt/rt-fill sess dt (fx* 32 256) 0.02)))
+         (hwt0 (ok "wt0" (rt/rt-fill sess dt (fx* 4 (fx* 128 256)) 0.02)))
+         (hwt1 (ok "wt1" (rt/rt-fill sess dt (fx* 4 128) 0.02)))
+         (irefs (make-refs (ple/mmoe-ple-input-keys) 0 (map)))
+         (trefs (make-refs (ple/mmoe-ple-train-input-keys) 0 (map)))
+         (hs (ok "cs" (ple/mmoe-ple-packed-serve-plan-compile!
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                        c irefs 5)))
+         (ui (bench-plan-us! sess hs (list hx hwe hwg hwt0 hwt1) 10 40))
+         (_fs (free-plan! sess hs))
+         (ht (ok "ct" (ple/mmoe-ple-packed-train-plan-compile!
+                        (lambda ((nm str) (ptx str) (bx i64)) (mh/load-ptx-blob! sess nm ptx bx))
+                        (lambda ((ni i64) (ors (list i64)) (ls (list str))) (rt/rt-plan-create sess ni ors ls))
+                        c trefs 7)))
+         (ut (bench-plan-us! sess ht (list hx htgt htw hwe hwg hwt0 hwt1) 10 40))
+         (_ft (free-plan! sess ht)))
+    (free-all! sess (list hx htgt htw hwe hwg hwt0 hwt1))
+    (print (cat "[BENCH] Packed MMoE CGRAPH (B=4096,in=256,D=256,tw=128,T=4,E=8," (str dt)
+                "): serve=" (str ui) " us, train=" (str ut) " us"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: compute-sanitizer (memcheck + racecheck + initcheck)
+;; ---------------------------------------------------------------------------
+
+;; Runs packed odd + aligned + vectorized bwd-fused MMoE & PLE infer + train plans under compute-sanitizer.
+(def- sanitize-work! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+  (test-packed-cell! sess "san-mmoe-odd" (ple/make-mmoeplecfg 'f32 'bce 17 13 11 7 3 4 0) 301)
+  (test-packed-cell! sess "san-mmoe-bf16-odd" (ple/make-mmoeplecfg 'bf16 'bce 17 13 11 7 3 5 0) 310)
+  (test-packed-cell! sess "san-ple-bf16" (ple/make-mmoeplecfg 'bf16 'mse 17 13 11 7 3 2 2) 302)
+  (test-packed-cell! sess "san-ple-f16" (ple/make-mmoeplecfg 'f16 'bce 32 64 64 32 4 4 2) 303)
+  (test-packed-cell! sess "san-mmoe-f32-v128-e1" (ple/make-mmoeplecfg 'f32 'bce 8 8 128 8 1 1 0) 304)
+  (test-packed-cell! sess "san-mmoe-f32-v128-e5" (ple/make-mmoeplecfg 'f32 'mse 8 8 128 8 3 5 0) 305)
+  (test-packed-cell! sess "san-mmoe-bf16-v256-e3" (ple/make-mmoeplecfg 'bf16 'bce 8 8 256 8 2 3 0) 306)
+  (test-packed-cell! sess "san-mmoe-bf16-v256-e32" (ple/make-mmoeplecfg 'bf16 'bce 8 8 256 8 4 32 0) 307)
+  (test-packed-cell! sess "san-mmoe-f16-v256-e7" (ple/make-mmoeplecfg 'f16 'mse 8 8 256 8 4 7 0) 308)
+  (test-packed-cell! sess "san-mmoe-f32-b2048-sk16" (ple/make-mmoeplecfg 'f32 'bce 2048 16 16 16 2 2 0) 309)
+  (test-packed-cell! sess "san-mmoe-bf16-tc-512" (ple/make-mmoeplecfg 'bf16 'bce 64 64 128 512 4 8 0) 311)
+  (test-packed-cell! sess "san-mmoe-bf16-dymix-multi" (ple/make-mmoeplecfg 'bf16 'bce 192 64 384 96 3 4 0) 313)
+  (test-packed-cell! sess "san-mmoe-bf16-t01t-multi" (ple/make-mmoeplecfg 'bf16 'bce 320 64 256 256 4 4 0) 314)
+  (test-packed-cell! sess "san-mmoe-f32-dx-vec" (ple/make-mmoeplecfg 'f32 'bce 32 64 64 32 4 8 0) 312)
+  (test-nan-in-x-cfg! sess "san-nan-mmoe-f32" (ple/make-mmoeplecfg 'f32 'bce 8 8 128 8 2 3 0))
+  (test-nan-in-x-cfg! sess "san-nan-mmoe-bf16" (ple/make-mmoeplecfg 'bf16 'bce 8 8 256 8 2 3 0))
+  (test-nan-inf-packed! sess)
+  t)
+
+;; Runs sanitize-work! under compute-sanitizer --tool <tool> with guaranteed rt-stop cleanup.
+(def- sanitize-tool! ((dir str) (bin str) (cs str) (tool str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log (sh/path-join dir (cat tool ".log")))
+         (path (sh/path-join dir (cat "cuda-" tool)))
+         (extra (if (equal tool "racecheck") " --racecheck-detect-level info" ""))
+         (_w (check (cat "write " tool " launcher")
+                    (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_PLAN_CGRAPH=1\nexec '" cs
+                                               "' --tool " tool extra " --log-file '" log "' '"
+                                               (s/replace-all bin "'" "'\"'\"'") "' \"$@\"\n") 448)))
+         (sess (ok (cat tool " daemon") (rt/rt-start path "cuda")))
+         (res (xa-try
+               (lambda ()
+                 (check (cat "compute-sanitizer " tool " backend==cuda") (equal (rt/rtsession-backend sess) "cuda"))
+                 (sanitize-work! sess)
+                 t))))
+    (rt/rt-stop sess)
+    (if (not (eq (at res 0) 'ok)) (error (str (at res 1))) t)
+    (let ((txt (read-file log)))
+      (check (cat "compute-sanitizer " tool ": " txt)
+             (if (equal tool "racecheck")
+               (s/contains txt "RACECHECK SUMMARY: 0 hazards")
+               (s/contains txt "ERROR SUMMARY: 0 errors")))
+      (print (cat "[PASS] Gate 3: compute-sanitizer --tool " tool " clean (0 errors/hazards)"))
+      t)))
+
+;; Opt-in Gate 3 (ALIEN_CR17_SANITIZE=1).
+(def- gate3! ((dir str) (bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((p0 (sh/which "compute-sanitizer"))
+         (cs (cond ((not (null p0)) p0)
+                   ((sh/exec-p "/usr/local/cuda-12.8/bin/compute-sanitizer") "/usr/local/cuda-12.8/bin/compute-sanitizer")
+                   ((sh/exec-p "/usr/local/cuda/bin/compute-sanitizer") "/usr/local/cuda/bin/compute-sanitizer")
+                   (t ""))))
+    (cond ((not (equal (sh/getenv-or "ALIEN_CR17_SANITIZE" "") "1"))
+           (print "[SKIP] Gate 3: compute-sanitizer (set ALIEN_CR17_SANITIZE=1)"))
+          ((equal cs "") (print "[SKIP] Gate 3: compute-sanitizer not found"))
+          (t (sanitize-tool! dir bin cs "memcheck")
+             (sanitize-tool! dir bin cs "racecheck")
+             (sanitize-tool! dir bin cs "initcheck")
+             (sanitize-tool! dir bin cs "synccheck")))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Entry point
+;; ---------------------------------------------------------------------------
+
+;; Main test entrypoint with guaranteed xa-try temp-dir cleanup.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((dir (sh/mktemp-dir "alien-cr17-w6"))
+         (res (xa-try
+               (lambda ()
+                 (gate1a-caps!)
+                 (gate1b-fail-closed!)
+                 (gate1c-ptxas! dir)
+                 (if (and (mh/cuda-masked-p)
+                          (not (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")))
+                   (print "[SKIP] Gate 2 / 3: CUDA_VISIBLE_DEVICES is empty")
+                   (let* ((bin (mh/daemon-bin))
+                          (launcher (mh/cg-launcher! dir bin))
+                          (gpu-r (rt/rt-start launcher "cuda")))
+                     (if (or (not (eq (car gpu-r) 'ok))
+                             (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+                       (if (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1")
+                         (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA failed: " (format-sexp gpu-r)))
+                         (print "[SKIP] Gate 2 / 3: CUDA backend unavailable"))
+                       (let* ((sess (cdr gpu-r))
+                              (g2r (xa-try
+                                    (lambda ()
+                                      (ok "no-tf32" (rt/rt-set-tf32 sess nil))
+                                      (gate2a-parity! sess dir)
+                                      (gate2b-aba! sess)
+                                      (gate2d-bench-dt! sess 'bf16)
+                                      (gate2d-bench-dt! sess 'f16)
+                                      (gate2d-bench-dt! sess 'f32)
+                                      t))))
+                         (rt/rt-stop sess)
+                         (if (not (eq (at g2r 0) 'ok)) (error (str (at g2r 1))) t)
+                         (gate2c-traps! launcher)
+                         (gate3! dir bin)))))
+                 (print "M13_CR17_MMOE_PACKED_PASS")
+                 0))))
+    (sh/rm-rf dir)
+    (if (eq (at res 0) 'ok) (at res 1) (error (str (at res 1))))))

@@ -330,7 +330,7 @@
 ;; Requires an explicit marker as well as a zero exit status from the independent program.
 (def- torch-step! ((python str) (step str) (mode str) (dir str) (marker str)) -> bool
   (!io !fs-ro !exec)
-  (let ((res (sh/exec-timeout 240 nil (list python "tests/ml/m11_moe_reference.py" step mode dir) "")))
+  (let ((res (sh/exec-timeout 240 nil (list python "tests/ml/models/m11_moe_reference.py" step mode dir) "")))
     (print (at res 1))
     (if (fx= (len (at res 2)) 0) nil (print-err (at res 2)))
     (check (cat "PyTorch " step) (and (fx= (at res 0) 0) (s/contains (at res 1) marker)))))

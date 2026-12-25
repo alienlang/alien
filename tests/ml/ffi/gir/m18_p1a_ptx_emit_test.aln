@@ -1,0 +1,309 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/gir/m18_p1a_ptx_emit_test.aln -- Comprehensive verification of all P1A
+;;; Pure-Alien GIR -> PTX overlays (8 overlays, 11 retired headers, 112 kernels).
+;;;
+;;; Verifies every emitted PTX module against lib/ml/ptx_verify_isa.aln,
+;;; lib/ml/ptx_verify_o2.aln, and lib/ptx_emit_cabi_verify.aln, checking exact
+;;; .version/.target, exact kernel names, exact parameter type lists, zero
+;;; .local storage, and zero PTX strings remaining in all 11 retired headers.
+
+(import ptx_emit_cabi :as cg)
+(import ml.ptx_verify_o2 :as o2)
+(import sh :as sh)
+(import str :as s)
+(import ml_ffi_test_helpers :only (check!))
+
+;; Unescapes C string literal chunks starting at pos until ';' into sb (O(N)).
+(def- unesc-c-array-loop! ((src str) (i i64) (n i64) (in-q bool) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (let ((b (byte src i)))
+      (cond
+        ((not in-q)
+         (cond
+           ((fx= b 59) sb)
+           ((fx= b 34) (unesc-c-array-loop! src (fx+ i 1) n t sb))
+           (t (unesc-c-array-loop! src (fx+ i 1) n nil sb))))
+        ((fx= b 34) (unesc-c-array-loop! src (fx+ i 1) n nil sb))
+        ((and (fx= b 92) (fx< (fx+ i 1) n))
+         (let ((nb (byte src (fx+ i 1))))
+           (unesc-c-array-loop! src (fx+ i 2) n t
+                                (strbuf-push-byte! sb (if (fx= nb 110) 10 nb)))))
+        (t (unesc-c-array-loop! src (fx+ i 1) n t (strbuf-push-byte! sb b)))))))
+
+;; Extracts the C string array named sym-name from header text src.
+(def- extract-c-ptx ((src str) (sym-name str)) -> str !io
+  (let* ((needle (cat "static const char " sym-name "[] ="))
+         (pos (string-find src needle 0)))
+    (check! (cat "found array " sym-name) (fx>= pos 0))
+    (let* (((sb0 !strbuf) (strbuf-new 8192))
+           ((sb1 !strbuf) (unesc-c-array-loop! src (fx+ pos (len needle)) (len src) nil sb0)))
+      (strbuf-to-str sb1))))
+
+;; Extracts all ".param .<ty>" type tokens from param-block text pblk in order.
+(def- scan-param-tys ((pblk str) (pos i64) (acc (list str))) -> (list str)
+  (let ((idx (string-find pblk ".param " pos)))
+    (if (fx< idx 0)
+      (reverse acc)
+      (let* ((t0 (fx+ idx 7))
+             (sp (string-find pblk " " t0))
+             (ty (if (fx< sp 0) (sub pblk t0 (len pblk)) (sub pblk t0 sp))))
+        (scan-param-tys pblk (fx+ t0 (len ty)) (cons ty acc))))))
+
+;; Extracts all (entry-name . param-ty-list) pairs from PTX module text in exact order.
+(def- scan-ptx-entries ((ptx str) (pos i64) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (let ((idx (string-find ptx ".visible .entry " pos)))
+    (if (fx< idx 0)
+      (reverse acc)
+      (let* ((n0 (fx+ idx 16))
+             (lp (string-find ptx "(" n0))
+             (rp (string-find ptx ")" lp))
+             (nm (s/trim (sub ptx n0 lp)))
+             (tys (scan-param-tys (sub ptx (fx+ lp 1) rp) 0 nil)))
+        (scan-ptx-entries ptx (fx+ rp 1) (cons (cons nm tys) acc))))))
+
+;; Verifies parsed PTX module header, zero .local, ISA verifier, O2 verifier, and C-ABI verifier.
+(def- verify-ptx-module! ((label str) (ptx str) (want-ver str) (want-tgt str)
+                          (want-entries (list (pair str (list str))))) -> bool !io
+  (check! (cat label ": .version " want-ver) (s/contains ptx (cat ".version " want-ver "\n")))
+  (check! (cat label ": .target " want-tgt) (s/contains ptx (cat ".target " want-tgt "\n")))
+  (check! (cat label ": zero .local") (not (s/contains ptx ".local")))
+  (let ((cv (cg/verify-cabi-ptx ptx))
+        (iv (o2/verify-lowered-ptx-isa ptx))
+        (ov (o2/verify-lowered-ptx-cabi ptx))
+        (got (scan-ptx-entries ptx 0 nil)))
+    (check! (cat label ": verify-cabi-ptx -> " (str cv)) (eq (car cv) 'ok))
+    (check! (cat label ": verify-lowered-ptx-isa -> " (str iv)) (eq (car iv) 'ok))
+    (check! (cat label ": verify-lowered-ptx-cabi -> " (str ov)) (eq (car ov) 'ok))
+    (check! (cat label ": entry count " (str (length want-entries)))
+            (fx= (cdr cv) (length want-entries)))
+    (verify-entries-loop! label got want-entries)))
+
+;; Verifies every entry in es matches want-entries in exact name and parameter type list.
+(def- verify-entries-loop! ((label str) (es (list (pair str (list str)))) (ws (list (pair str (list str))))) -> bool !io
+  (cond
+    ((and (null es) (null ws)) t)
+    ((or (null es) (null ws)) (error (cat "FAIL: " label " entry count mismatch")))
+    (t
+     (let* ((e (car es)) (w (car ws))
+            (enm (car e)) (wnm (car w))
+            (etys (cdr e)) (wtys (cdr w)))
+       (check! (cat label ": entry name want=" wnm " got=" enm) (equal enm wnm))
+       (check! (cat label "." enm ": param tys want=" (str wtys) " got=" (str etys)) (equal etys wtys))
+       (verify-entries-loop! label (cdr es) (cdr ws))))))
+
+;; Emits one --only overlay target into dir via emit_ml_ptx.aln.
+(def- emit-overlay! ((ar str) (dir str) (only str)) -> bool (!io !fs-ro !exec)
+  (let ((r (sh/exec-env (list (cons "TMPDIR" dir))
+                        (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                              "--out-dir" dir "--only" only) "")))
+    (check! (cat "emit --only " only ": " (at r 2)) (fx= (at r 0) 0))))
+
+;; An explicit script --lib-dir that is not an existing directory must fail closed (non-zero exit, stderr diagnostic,
+;; no overlay written) instead of silently falling back to another library root.
+(def- verify-lib-dir-fail-closed! ((ar str) (dir str)) -> bool (!io !fs-ro !exec)
+  (let* ((bad (sh/path-join dir "no-such-lib-dir"))
+         (r (sh/exec-env (list (cons "TMPDIR" dir))
+                         (list ar "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" dir "--only" "kv-xfer" "--lib-dir" bad) "")))
+    (check! "emit_ml_ptx --lib-dir <missing dir> exits non-zero" (not (fx= (at r 0) 0)))
+    (check! "emit_ml_ptx --lib-dir <missing dir> names the bad directory on stderr"
+            (s/contains (at r 2) (cat "--lib-dir is not an existing directory: " bad)))
+    (check! "emit_ml_ptx --lib-dir <missing dir> writes no overlay" (not (sh/file-p (sh/path-join dir "rt_cuda_kv_xfer_ptx.h"))))))
+
+;; Builds standard 13-param type signature for QUANT_* linear/MMA kernels.
+(def- quant-linear-tys () -> (list str)
+  '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32"))
+
+;; Builds standard 18-param type signature for PagedAttention decode kernels.
+(def- pa-dec-tys () -> (list str)
+  '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64"
+    ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".f32"))
+
+;; Builds standard 21-param type signature for KV-Quant decode kernels.
+(def- kvq-dec-tys () -> (list str)
+  '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64"
+    ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".f32"))
+
+;; Reads file p or signals error.
+(def- slurp! ((p str)) -> str (!io !fs-ro !try)
+  (let ((s (sh/read-file-or p nil)))
+    (if (stringp s) s (error (cat "FAIL: cannot read " p)))))
+
+;; Extracts the PTX body slice for a single .visible .entry kernel named kname.
+(def- extract-entry-body ((ptx str) (kname str)) -> str !io
+  (let* ((needle (cat ".visible .entry " kname "("))
+         (start (string-find ptx needle 0)))
+    (check! (cat "found entry " kname) (fx>= start 0))
+    (let ((nxt (string-find ptx ".visible .entry " (fx+ start (len needle)))))
+      (sub ptx start (if (fx< nxt 0) (len ptx) nxt)))))
+
+;; Verifies Group A overlays: fp8-qgemm (3k), quant-matmul (4k), kv-xfer (3k).
+(def- verify-group-a! ((ar str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (emit-overlay! ar dir "fp8-qgemm")
+  (let* ((fp8h (slurp! (sh/path-join dir "rt_cuda_fp8_qgemm_ptx.h")))
+         (fp8-tys '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u64"))
+         (lt-tys '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32"))
+         (fp8-nat (extract-c-ptx fp8h "RT_CUDA_FP8_NATIVE_PTX")))
+    (verify-ptx-module! "fp8_portable" (extract-c-ptx fp8h "RT_CUDA_FP8_PTX") "7.0" "sm_80"
+                        (list (cons "alien_fp8_qgemm" fp8-tys)))
+    (verify-ptx-module! "fp8_native" fp8-nat "8.4" "sm_89"
+                        (list (cons "alien_fp8_qgemm" fp8-tys) (cons "alien_fp8_lt_pack" lt-tys)))
+    (check! "fp8_native emits bar.red.and.pred" (s/contains fp8-nat "bar.red.and.pred "))
+    (check! "fp8_native emits bar.red.or.pred" (s/contains fp8-nat "bar.red.or.pred ")))
+  (emit-overlay! ar dir "quant-matmul")
+  (let ((qmh (slurp! (sh/path-join dir "rt_cuda_quant_matmul_ptx.h"))))
+    (verify-ptx-module! "quant_matmul" (extract-c-ptx qmh "rt_quant_matmul_ptx") "7.0" "sm_80"
+                        (list (cons "qm_w8a16_matmul" '(".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "qm_w8a8_dp4a_matmul" '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "qm_dequant_i32_bias" '(".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "qm_dyn_quant_row" '(".u64" ".u64" ".u64" ".u32" ".u32" ".u32")))))
+  (emit-overlay! ar dir "kv-xfer")
+  (let ((kxh (slurp! (sh/path-join dir "rt_cuda_kv_xfer_ptx.h"))))
+    (verify-ptx-module! "kv_xfer" (extract-c-ptx kxh "RT_KVX_PTX") "7.1" "sm_80"
+                        (list (cons "alien_kvx_copy_segs" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32"))
+                              (cons "alien_kvx_bf16_to_fp8" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32"))
+                              (cons "alien_kvx_fp8_to_bf16" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32"))))))
+
+;; Verifies Group B & C overlays: quant (30k), quant-w4-turbo (6k), kimi-fp8 (5k).
+(def- verify-group-bc! ((ar str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (emit-overlay! ar dir "quant")
+  (let* ((qh (slurp! (sh/path-join dir "rt_cuda_quant_ptx.h")))
+         (lt (quant-linear-tys))
+         (q-specs (list
+                    (cons "quant_pack_w8" '(".u64" ".u64" ".u64" ".u32" ".u32" ".u32"))
+                    (cons "quant_pack_w4" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                    (cons "quant_w4a16_gemv" lt) (cons "quant_w8a16_gemv" lt)
+                    (cons "quant_w4a16_mma" lt) (cons "quant_w8a16_mma" lt)
+                    (cons "quant_w4a16_gemm" lt) (cons "quant_w8a16_gemm" lt)
+                    (cons "qmma_w8_wide_bf16" lt) (cons "qmma_w8_wide_f16" lt)
+                    (cons "qmma_w8_mid_bf16" lt) (cons "qmma_w8_mid_f16" lt)
+                    (cons "qmma_w8_m32_bf16" lt) (cons "qmma_w8_m32_f16" lt)
+                    (cons "qmma_w8_skinny_bf16" lt) (cons "qmma_w8_skinny_f16" lt)
+                    (cons "qmma_w4_wide_bf16" lt) (cons "qmma_w4_wide_f16" lt)
+                    (cons "qmma_w4_mid_bf16" lt) (cons "qmma_w4_mid_f16" lt)
+                    (cons "qmma_w4_skinny_bf16" lt) (cons "qmma_w4_skinny_f16" lt)
+                    (cons "qmmv_w8_t1_bf16" lt) (cons "qmmv_w8_t1_f16" lt)
+                    (cons "qmmv_w8_t2_bf16" lt) (cons "qmmv_w8_t2_f16" lt)
+                    (cons "qmmv_w4_t1_bf16" lt) (cons "qmmv_w4_t1_f16" lt)
+                    (cons "qmmv_w4_t2_bf16" lt) (cons "qmmv_w4_t2_f16" lt))))
+    (verify-ptx-module! "quant" (extract-c-ptx qh "RT_CUDA_QUANT_PTX") "7.0" "sm_80" q-specs))
+  (emit-overlay! ar dir "quant-w4-turbo")
+  (let ((wh (slurp! (sh/path-join dir "rt_cuda_quant_w4_turbo_ptx.h")))
+        (wt '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32")))
+    (verify-ptx-module! "w4_turbo" (extract-c-ptx wh "RT_CUDA_W4_TURBO_PTX") "7.4" "sm_80"
+                        (list (cons "w4t_pack" '(".u64" ".u64" ".u32" ".u32" ".u32"))
+                              (cons "w4t_gemv_f16" wt) (cons "w4t_gemv_bf16" wt)
+                              (cons "w4t_gemv_general" wt) (cons "w4t_mmv_f16" wt) (cons "w4t_mmv_bf16" wt))))
+  (emit-overlay! ar dir "kimi-fp8")
+  (let ((kh (slurp! (sh/path-join dir "rt_cuda_kimi_fp8_ptx.h"))))
+    (verify-ptx-module! "kimi_fp8" (extract-c-ptx kh "RT_KIMI_PTX") "7.0" "sm_80"
+                        (list (cons "ds_fp8_to_bf16" '(".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "ds_fp8_to_w4" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u64"))
+                              (cons "kimi_route" '(".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".f32"))
+                              (cons "kimi_moe_group" '(".u64" ".u64" ".u64" ".u32" ".u32" ".u32"))
+                              (cons "kimi_embed_vp" '(".u64" ".u64" ".u64" ".u32" ".s32" ".s32"))))))
+
+;; Verifies all 15 PagedAttention decode variants in rt_cuda_paged_attn_ptx.h.
+(def- verify-pa-dec-loop! ((hdr str) (vi i64)) -> bool !io
+  (cond
+    ((fx>= vi 16) t)
+    ((fx= vi 7) (verify-pa-dec-loop! hdr (fx+ vi 1)))
+    (t
+     (let* ((bf16 (fx>= vi 8))
+            (d-val (if (fx= (fxand (fxshr vi 2) 1) 1) 128 64))
+            (gc (fxshl 1 (fxand vi 3)))
+            (is-mma (and bf16 (fx= gc 8)))
+            (kname (if is-mma (cat "alien_paged_attn_decode_bf16_mma_d" (str d-val))
+                     (cat "alien_paged_attn_decode_" (if bf16 "bf16" "f32") "_d" (str d-val) "_g" (str gc))))
+            (ver (if is-mma "7.4" "7.0"))
+            (ptx (extract-c-ptx hdr (cat "RT_PA_DEC_" (str vi) "_PTX"))))
+       (verify-ptx-module! (cat "pa_dec_" (str vi)) ptx ver "sm_80" (list (cons kname (pa-dec-tys))))
+       (verify-pa-dec-loop! hdr (fx+ vi 1))))))
+
+;; Verifies all 36 KV-Quant decode variants in rt_cuda_kv_quant_ptx.h.
+(def- verify-kvq-dec-loop! ((hdr str) (vi i64)) -> bool !io
+  (cond
+    ((fx>= vi 40) t)
+    ((fx< vi 8)
+     (let* ((fp8 (fx= (fxand (fxshr vi 2) 1) 1))
+            (sf16 (fx= (fxand (fxshr vi 1) 1) 1))
+            (d-val (if (fx= (fxand vi 1) 1) 128 64))
+            (kname (cat "alien_kvq_decode_" (if fp8 "fp8" "int8") "_bf16_" (if sf16 "sf16" "sf32") "_mma_d" (str d-val)))
+            (ptx (extract-c-ptx hdr (cat "RT_KVQ_DEC_" (str vi) "_PTX"))))
+       (verify-ptx-module! (cat "kvq_dec_" (str vi)) ptx "7.4" "sm_80" (list (cons kname (kvq-dec-tys))))
+       (verify-kvq-dec-loop! hdr (fx+ vi 1))))
+    (t
+     (let* ((u (fx- vi 8)) (base (fxshr u 2)) (gc (fxshl 1 (fxand u 3)))
+            (fp8 (fx= (fxand (fxshr base 2) 1) 1)) (sf16 (fx= (fxand (fxshr base 1) 1) 1))
+            (d-val (if (fx= (fxand base 1) 1) 128 64)))
+       (if (and (fx= d-val 128) (fx> gc 4))
+         (verify-kvq-dec-loop! hdr (fx+ vi 1))
+         (let ((kname (cat "alien_kvq_decode_" (if fp8 "fp8" "int8") "_f32_" (if sf16 "sf16" "sf32") "_d" (str d-val) "_g" (str gc)))
+               (ptx (extract-c-ptx hdr (cat "RT_KVQ_DEC_" (str vi) "_PTX"))))
+           (verify-ptx-module! (cat "kvq_dec_" (str vi)) ptx "7.4" "sm_80" (list (cons kname (kvq-dec-tys))))
+           (verify-kvq-dec-loop! hdr (fx+ vi 1))))))))
+
+;; Verifies Group D overlays: paged-attn (4+15=19k) and kv-quant (6+36=42k).
+(def- verify-group-d! ((ar str) (dir str)) -> bool (!io !fs-ro !exec !try)
+  (emit-overlay! ar dir "paged-attn")
+  (let* ((pah (slurp! (sh/path-join dir "rt_cuda_paged_attn_ptx.h")))
+         (pa-base (extract-c-ptx pah "RT_CUDA_PAGED_ATTN_PTX"))
+         (red-tys '(".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32")))
+    (verify-ptx-module! "paged_attn_base" pa-base "7.4" "sm_80"
+                        (list (cons "alien_paged_kv_write" '(".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "alien_rope_paged_kv_write" '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32"))
+                              (cons "alien_paged_attn_reduce_f32" red-tys)
+                              (cons "alien_paged_attn_reduce_bf16" red-tys)))
+    (check! "alien_paged_attn_reduce_f32 never emits st.global.v4"
+            (not (s/contains (extract-entry-body pa-base "alien_paged_attn_reduce_f32") "st.global.v4")))
+    (verify-pa-dec-loop! pah 0))
+  (emit-overlay! ar dir "kv-quant")
+  (let* ((kvh (slurp! (sh/path-join dir "rt_cuda_kv_quant_ptx.h")))
+         (kv-base (extract-c-ptx kvh "RT_CUDA_KV_QUANT_PTX"))
+         (wtys '(".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32"))
+         (rtys '(".u64" ".u64" ".u64" ".u64" ".u64" ".u32" ".u32" ".u32" ".u32" ".u32" ".u32")))
+    (verify-ptx-module! "kv_quant_base" kv-base "7.4" "sm_80"
+                        (list (cons "alien_paged_kv_write_int8_d64" wtys)
+                              (cons "alien_paged_kv_write_int8_d128" wtys)
+                              (cons "alien_paged_kv_write_fp8_d64" wtys)
+                              (cons "alien_paged_kv_write_fp8_d128" wtys)
+                              (cons "alien_kvq_reduce_f32" rtys)
+                              (cons "alien_kvq_reduce_bf16" rtys)))
+    (check! "alien_kvq_reduce_f32 never emits st.global.v4"
+            (not (s/contains (extract-entry-body kv-base "alien_kvq_reduce_f32") "st.global.v4")))
+    (verify-kvq-dec-loop! kvh 0)))
+
+;; Verifies all 11 retired C headers contain zero embedded PTX entries or .version directives.
+(def- verify-retired-headers! ((hs (list str))) -> bool (!io !fs-ro !try)
+  (if (null hs) t
+    (let* ((p (car hs)) (src (slurp! p)))
+      (check! (cat p ": zero .visible .entry") (not (s/contains src ".visible .entry")))
+      (check! (cat p ": zero .version") (not (s/contains src ".version ")))
+      (verify-retired-headers! (cdr hs)))))
+
+;; CLI entrypoint running all P1A overlay, ABI, ISA, O2, and header-retirement checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((ar (if (sh/exec-p "build/alien-run") "build/alien-run" "alien-run"))
+         (dir (sh/mktemp-dir "m18-p1a-ptx")))
+    (if (null dir) (error "mktemp-dir failed")
+      (let ((r (xa-try (lambda ()
+                         (let ((pdir (sh/realpath dir)))
+                           (verify-lib-dir-fail-closed! ar pdir)
+                           (verify-group-a! ar pdir)
+                           (verify-group-bc! ar pdir)
+                           (verify-group-d! ar pdir)
+                           (verify-retired-headers!
+                             '("ext/ml/rt_cuda_kv_quant.h" "ext/ml/rt_cuda_kimi_fp8.h"
+                               "ext/ml/rt_cuda_paged_attn.h" "ext/ml/rt_cuda_kv_xfer.h"
+                               "ext/ml/rt_cuda_quant.h" "ext/ml/rt_cuda_quant_w4_turbo.h"
+                               "ext/ml/rt_cuda_quant_mma.h" "ext/ml/rt_quant_matmul_ptx.h"
+                               "ext/ml/rt_cuda_bf16_gemv.h" "ext/ml/rt_cuda_fp8_ptx.h"
+                               "ext/ml/rt_cuda_fp8_lt_ptx.h")))))))
+        (sh/rm-rf dir)
+        (if (eq (at r 0) 'ok)
+          (progn
+            (print "[PASS] all 8 P1A overlays (112 kernels) verified ISA+O2+C-ABI + 11 headers at 0 PTX")
+            (print "M18_P1A_PTX_EMIT_TEST_ALL_PASSED")
+            0)
+          (error (format-sexp r)))))))

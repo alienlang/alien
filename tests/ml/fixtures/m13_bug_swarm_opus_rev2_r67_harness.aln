@@ -3,7 +3,7 @@
 ;;;
 ;;;   harness <case> <libalien_ml_rt.so> <scratch-dir>
 ;;;
-;;; Linked with the thin C boundary tests/ml/m13_bug_swarm_opus_rev2_r67_harness.c, built against the shared library
+;;; Linked with the thin C boundary tests/ml/fixtures/m13_bug_swarm_opus_rev2_r67_harness.c, built against the shared library
 ;;; through dlopen() and with -DR67_INPROC (the library source compiled in, so ASan+UBSan instrument the runtime).
 ;;; Every check prints "[PASS] <case>: <what>" or "[FAIL] <case>: <what> (...)"; the exit status is 0 iff none failed.
 ;;; Buffers handed to the runtime come from libc malloc so ASan and Valgrind see every runtime write.

@@ -346,7 +346,7 @@
          (dlayers (json-i64-list (get dg "dense_layers")))
          (olayers (json-i64-list (get dg "over_layers")))
          (cfg (rec/make-dlrmcfg nd d tnames tsizes dlayers olayers 'sum))
-         (loaded (assert-ok "load-dlrm-init" (ckpt/safetensors-load "tests/ml/fixtures/m9_recsys_init.safetensors")))
+         (loaded (assert-ok "load-dlrm-init" (ckpt/safetensors-load "tests/ml/fixtures/golden/m9_recsys_init.safetensors")))
          (host-params (rec/unflatten-param-tree (car loaded)))
          (dense-x-h (ten/tensor-from-f32-list (list b nd) (json-f64-list (get dg "dense_x"))))
          (labels-h (ten/tensor-from-f32-list (list b 1) (json-f64-list (get dg "labels"))))
@@ -490,7 +490,7 @@
                                (json-i64-list (get eg "u_mlp"))
                                (json-i64-list (get eg "i_mlp"))
                                10.0 'sum))
-         (loaded (assert-ok "load-esr-init" (ckpt/safetensors-load "tests/ml/fixtures/m9_esr_init.safetensors")))
+         (loaded (assert-ok "load-esr-init" (ckpt/safetensors-load "tests/ml/fixtures/golden/m9_esr_init.safetensors")))
          (host-params (rec/unflatten-param-tree (car loaded)))
          (sp-ks (map-keys (get host-params "sparse")))
          (dn-ks (map-keys (get host-params "dense")))
@@ -1050,7 +1050,7 @@
 
 ;; Runs all M9 RecSys / DLRM / ESR parity and GPU PTX verification tests.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (let* ((raw (read-file "tests/ml/fixtures/m9_recsys_golden.json"))
+  (let* ((raw (read-file "tests/ml/fixtures/golden/m9_recsys_golden.json"))
          (golden (assert-ok "decode m9_recsys_golden.json" (sjson/decode raw)))
          (_t1 (test-embedding-bag-unit golden))
          (_t2 (test-bce-ne-dcn golden))

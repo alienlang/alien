@@ -1,0 +1,353 @@
+;;; tests/ml/ffi/shared_callers/m14_vit_bf16_splitk_guard_cabi_test.aln
+;;; Pure-Alien C-ABI unit test for rt_vit_bf16_bad_splitk(), rt_vit_gemm(), rt_vit_gemm_time(), and
+;;; rt_vit_retime_finalists() fail-closed guards in ext/ml/rt_cuda_vit_fused.h (all 22 cases, every
+;;; original assertion label). All mock cuBLASLt, CUDA event, and clock behavior lives in the Typed
+;;; Alien-S leaves of tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln. The checked-in C bridge only wires
+;;; static runtime entry points and struct layouts.
+
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c vitg-bind "vitg_bind" ((m c-ptr) (n i64) (mode i32)) -> i32)
+(extern-c vitg-bad-splitk "vitg_bad_splitk" ((nlt i32) (dt i32)) -> i32)
+(extern-c vitg-state "vitg_state" ((st c-ptr) (fl i32)) -> c-ptr)
+(extern-c vitg-probe "vitg_probe" ((st c-ptr)) -> i32)
+(extern-c vitg-gemm "vitg_gemm" ((st c-ptr) (t c-ptr) (nt i32) (ec c-ptr) (eb c-ptr) (ebsz u64)) -> i32)
+(extern-c vitg-slot "vitg_slot" ((st c-ptr) (i i32)) -> u64)
+(extern-c vitg-time "vitg_time" ((st c-ptr) (reps i32) (bail f64) (dl i64) (oms c-ptr)) -> i32)
+(extern-c vitg-retime "vitg_retime" ((st c-ptr) (io c-ptr) (f c-ptr) (dl i64)) -> i32)
+
+;; Native scratch buffers shared by every case (mock block, retime io, f32 triple, error and argv buffers).
+(struct VitBufs (m int) (io int) (f int) (ec int) (eb int) (tb int) (out int))
+
+;; Retime outcome: installed incumbent tag and workspace, best ms, launches, and launches after deadline.
+(struct VitRetime (tag int) (ws int) (best f64) (mm int) (mma int))
+
+;; Fail-closed boolean assertion helper matching the original C test diagnostics.
+(def- expect-eq! ((name str) (got bool) (want bool)) -> bool !io
+  (if (eq got want)
+    t
+    (progn
+      (print-err (cat "[FAIL] " name ": got=" (if got "1" "0") " want=" (if want "1" "0")))
+      (error name))))
+
+;; Checked zeroed calloc failing closed on OOM.
+(def- alloc! ((n i64) (what str)) -> int (!io !ffi)
+  (let ((p (c-calloc n 1)))
+    (expect-eq! (cat "calloc_" what) (not (= p 0)) t)
+    p))
+
+;; True iff x is IEEE-754 +Inf or -Inf.
+(def- inf-p ((x f64)) -> bool
+  (and (f64= x x) (not (f64= (f64- x x) 0.0))))
+
+;; True iff |x - y| < 1e-4 (the original fabsf tolerance).
+(def- near-p ((x f64) (y f64)) -> bool
+  (let ((d (f64- x y)))
+    (f64< (if (f64< d 0.0) (f64- 0.0 d) d) 0.0001)))
+
+;; Binds the 112-byte mock block with mode bit 0 (algo_cfg_get) and bit 1 (matmul), failing closed.
+(def- bind! ((b VitBufs) (mode i64)) -> bool (!io !ffi)
+  (expect-eq! "mock_bind" (fx= (vitg-bind (vitbufs-m b) 112 mode) 0) t))
+
+;; Reconfigures (or allocates when st is 0) the shared RtState: 1 lt, 2 capturing, 4 loaded, 8 events.
+(def- state! ((st int) (fl i64)) -> int (!io !ffi)
+  (let ((p (vitg-state st fl)))
+    (expect-eq! "rt_state" (not (= p 0)) t)
+    p))
+
+;; Reads RtState probe bits (1 lt preserved, 2 sentinel preserved, 4 lt NULL), failing closed on -1.
+(def- probe! ((st int)) -> i64 (!io !ffi)
+  (let ((p (vitg-probe st)))
+    (expect-eq! "rt_state_probe" (fx>= p 0) t)
+    p))
+
+;; Writes the simulated clock, deadline, failing tag, and elapsed-ms mock words and zeroes the counters.
+(def- clock! ((b VitBufs) (now i64) (step i64) (sstep i64) (dl i64) (ftag i64) (ems f64)) -> bool !ffi
+  (let ((m (vitbufs-m b)))
+    (ffi-write-i64 m 0 now)
+    (ffi-write-i64 m 8 step)
+    (ffi-write-i64 m 16 sstep)
+    (ffi-write-i64 m 24 dl)
+    (ffi-write-i64 m 32 0)
+    (ffi-write-i64 m 40 0)
+    (ffi-write-u64 m 48 ftag)
+    (ffi-write-u64 m 56 0)
+    (ffi-write-f32 m 56 ems)
+    t))
+
+;; Runs rt_vit_bf16_bad_splitk() for BF16/F32 dt against the mocked splitK/reduction attribute getter.
+(def- splitk! ((b VitBufs) (nlt i64) (nfn i64) (dt i64) (sk i64) (red i64) (sks i64) (reds i64) (skw i64) (redw i64))
+    -> bool (!io !ffi)
+  (let ((m (vitbufs-m b)))
+    (bind! b (if (fx= nfn 0) 1 0))
+    (ffi-write-u64 m 64 sk)
+    (ffi-write-u64 m 72 red)
+    (ffi-write-u64 m 80 sks)
+    (ffi-write-u64 m 88 reds)
+    (ffi-write-u64 m 96 skw)
+    (ffi-write-u64 m 104 redw)
+    (not (fx= (vitg-bad-splitk nlt dt) 0))))
+
+;; Cases 1-11: rt_vit_bf16_bad_splitk() fail-closed and reduction-scheme gating (F32 0, BF16 8; red 1/2/4).
+(def- run-bad-splitk-cases! ((b VitBufs)) -> bool (!io !ffi)
+  ;; 1. Non-BF16 output is never rejected even if lt is NULL.
+  (expect-eq! "f32_null_lt" (splitk! b 1 0 0 0 0 0 0 4 4) nil)
+  ;; 2-3. Missing lt or missing algo_cfg_get fails closed for BF16 output.
+  (expect-eq! "bf16_null_lt" (splitk! b 1 0 8 0 0 0 0 4 4) t)
+  (expect-eq! "bf16_null_cfg_get" (splitk! b 0 1 8 0 0 0 0 4 4) t)
+  ;; 4. Non-split-K (sk == 1) is accepted regardless of reduction field.
+  (expect-eq! "bf16_sk1_red0" (splitk! b 0 0 8 1 0 0 0 4 4) nil)
+  (expect-eq! "bf16_sk1_red_inplace" (splitk! b 0 0 8 1 1 0 0 4 4) nil)
+  ;; 5. splitK > 1 with COMPUTE_TYPE (FP32) reduction is accepted.
+  (expect-eq! "bf16_sk4_compute_type" (splitk! b 0 0 8 4 2 0 0 4 4) nil)
+  ;; 6-9. splitK > 1 with INPLACE, OUTPUT_TYPE, NONE (0), or mask (3) is rejected.
+  (expect-eq! "bf16_sk4_inplace" (splitk! b 0 0 8 4 1 0 0 4 4) t)
+  (expect-eq! "bf16_sk4_output_type" (splitk! b 0 0 8 4 4 0 0 4 4) t)
+  (expect-eq! "bf16_sk4_red0" (splitk! b 0 0 8 4 0 0 0 4 4) t)
+  (expect-eq! "bf16_sk4_red3" (splitk! b 0 0 8 4 3 0 0 4 4) t)
+  ;; 10. Non-zero status on SPLITK_NUM or REDUCTION_SCHEME fails closed.
+  (expect-eq! "bf16_sk_err" (splitk! b 0 0 8 1 2 7 0 4 4) t)
+  (expect-eq! "bf16_red_err" (splitk! b 0 0 8 4 2 0 7 4 4) t)
+  ;; 11. Short sizeWritten on SPLITK_NUM or REDUCTION_SCHEME fails closed.
+  (expect-eq! "bf16_sk_short" (splitk! b 0 0 8 1 2 0 0 2 4) t)
+  (expect-eq! "bf16_red_short" (splitk! b 0 0 8 4 2 0 0 4 2) t))
+
+;; Copies NUL-terminated tokens (< 32 bytes each, at most 15) into the argv block: pointers at 0, text at 120.
+(def- put-toks! ((tb int) (xs (list str)) (i i64)) -> i64 (!io !ffi)
+  (if (null xs)
+    i
+    (let* ((tok (car xs))
+           (n (len tok))
+           (p (+ tb (fx+ 120 (fx* i 32)))))
+      (expect-eq! (cat "tok_fits_" tok) (and (fx< i 15) (fx< n 32)) t)
+      (if (fx> n 0) (ffi-write-bytes p n tok) 0)
+      (ffi-write-u8 p n 0)
+      (ffi-write-ptr tb (fx* i 8) p)
+      (put-toks! tb (cdr xs) (fx+ i 1)))))
+
+;; Runs rt_vit_gemm() on 15 tokens with cleared buffers; returns (ok errcode errbuf).
+(def- gemm! ((b VitBufs) (st int) (toks (list str))) -> (list any) (!io !ffi)
+  (expect-eq! "vit_gemm_15_tokens" (fx= (put-toks! (vitbufs-tb b) toks 0) 15) t)
+  (ffi-write-u8 (vitbufs-ec b) 0 0)
+  (ffi-write-u8 (vitbufs-eb b) 0 0)
+  (let ((ok (not (fx= (vitg-gemm st (vitbufs-tb b) 15 (vitbufs-ec b) (vitbufs-eb b) 256) 0))))
+    (list ok (or (ffi-read-cstr (vitbufs-ec b) 64) "") (or (ffi-read-cstr (vitbufs-eb b) 256) ""))))
+
+;; Case 12 tokens: a malformed VIT_GEMM request with zero handles.
+(def- null-gemm-toks () -> (list str)
+  (list "CALL" "1" "VIT_GEMM" "0" "0" "0" "0" "0" "0" "16" "16" "16" "0" "0" "none"))
+
+;; Tail-recursive 3x check of failed rt_vit_gemm() in non-capturing mode with an existing st->cublaslt.
+(def- run-gemm-lt-loop! ((b VitBufs) (st int) (rep i64)) -> bool (!io !ffi)
+  (if (fx>= rep 3)
+    t
+    (let ((r (gemm! b st (null-gemm-toks)))
+          (pr (probe! st)))
+      (expect-eq! "vit_gemm_existing_lt_fails_closed" (nth 0 r) nil)
+      (expect-eq! "vit_gemm_existing_lt_errcode" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
+      (expect-eq! "vit_gemm_existing_lt_ptr_preserved" (fx= (fxand pr 1) 1) t)
+      (expect-eq! "vit_gemm_existing_lt_sentinel_preserved" (fx= (fxand pr 2) 2) t)
+      (expect-eq! "vit_gemm_non_capture_no_capture_msg" (not (s/contains (nth 2 r) "CUDA Graph capture")) t)
+      (run-gemm-lt-loop! b st (fx+ rep 1)))))
+
+;; Cases 12-13: rt_vit_gemm() preserves st->cublaslt and restricts the capture hint to capturing mode.
+(def- run-gemm-lt-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (bind! b 1)
+  (run-gemm-lt-loop! b (state! st 1) 0)
+  (let ((r (gemm! b (state! st 3) (null-gemm-toks))))
+    (expect-eq! "vit_gemm_capturing_fails_closed" (nth 0 r) nil)
+    (expect-eq! "vit_gemm_capturing_errcode" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
+    (expect-eq! "vit_gemm_capturing_has_capture_msg" (s/contains (nth 2 r) "CUDA Graph capture") t)
+    (expect-eq! "vit_gemm_capturing_ptr_preserved" (fx= (fxand (probe! st) 1) 1) t)))
+
+;; Runs rt_vit_gemm_time() and asserts inf, timed_out, zero-after (skipped when its label is ""), and launches.
+(def- check-gemm-time! ((b VitBufs) (st int) (lbl (list str)) (now i64) (step i64) (sstep i64) (dl i64) (ems f64)
+                        (reps i64) (bail f64) (want-to bool) (want-mm i64))
+    -> bool (!io !ffi)
+  (clock! b now step sstep dl 0 ems)
+  (let* ((to (vitg-time st reps bail dl (vitbufs-out b)))
+         (m (vitbufs-m b)))
+    (expect-eq! (cat (nth 0 lbl) "_ok") (fx>= to 0) t)
+    (expect-eq! (nth 0 lbl) (inf-p (ffi-read-f64 (vitbufs-out b) 0)) t)
+    (expect-eq! (nth 1 lbl) (fx= to 1) want-to)
+    (if (equal (nth 2 lbl) "") t (expect-eq! (nth 2 lbl) (= (ffi-read-i64 m 40) 0) t))
+    (expect-eq! (nth 3 lbl) (= (ffi-read-i64 m 32) want-mm) t)))
+
+;; Cases 14-15: rt_vit_gemm_time() warmup-2, timed-loop, pre-expired, and screening bail/sync deadline gates.
+(def- run-gemm-time-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (let ((t0 1000000000))
+    (bind! b 2)
+    (state! st 11)
+    ;; 14a. Warmup-2 deadline gate: step crosses deadline right after warmup 1 -> 1 launch, 0 after.
+    (check-gemm-time! b st (list "gemm_time_w2_inf" "gemm_time_w2_timed_out" "gemm_time_w2_zero_after"
+                                 "gemm_time_w2_one_launch")
+                      t0 60000000 0 (fx+ t0 50000000) 1.0 7 0.0 t 1)
+    ;; 14b. Timed-loop deadline gate (100 ms budget / 30 ms step -> 4 starts at 0, 30, 60, 90 ms).
+    (check-gemm-time! b st (list "gemm_time_deadline_returns_inf" "gemm_time_deadline_timed_out"
+                                 "gemm_time_zero_matmuls_after_deadline" "gemm_time_stopped_early")
+                      t0 30000000 0 (fx+ t0 100000000) 1.0 7 0.0 t 4)
+    ;; 14c. Pre-expired deadline launches 0 matmuls.
+    (check-gemm-time! b st (list "gemm_time_pre_expired_inf" "gemm_time_pre_expired_timed_out" ""
+                                 "gemm_time_pre_expired_zero_matmuls")
+                      (fx+ t0 100000000) 30000000 0 (fx+ t0 100000000) 1.0 7 0.0 t 0)
+    ;; 15a. Screening: deadline expires before warmup 2 -> timed_out, 1 launch, 0 after.
+    (check-gemm-time! b st (list "gemm_time_bail_w2_inf" "gemm_time_bail_w2_timed_out" "gemm_time_bail_w2_zero_after"
+                                 "gemm_time_bail_w2_one_launch")
+                      t0 60000000 0 (fx+ t0 50000000) 1.0 3 2.0 t 1)
+    ;; 15b. Slow warmup 2 (3.0 ms > bail 2.0 ms) with a live deadline bails cleanly with 2 launches.
+    (check-gemm-time! b st (list "gemm_time_bail_slow_inf" "gemm_time_bail_slow_not_timed_out" ""
+                                 "gemm_time_bail_slow_two_launches")
+                      t0 1000000 0 (fx+ t0 500000000) 3.0 3 2.0 nil 2)
+    ;; 15c. cuEventSynchronize crosses the deadline after warmup 2 -> timed_out, 2 launches, 0 after.
+    (check-gemm-time! b st (list "gemm_time_bail_sync_inf" "gemm_time_bail_sync_timed_out"
+                                 "gemm_time_bail_sync_zero_after" "gemm_time_bail_sync_two_launches")
+                      t0 10000000 50000000 (fx+ t0 50000000) 3.0 3 2.0 t 2)))
+
+;; Runs rt_vit_retime_finalists() on keep = (k0t k1t k0w k1w), incumbent (inct incw), f32 (k0m k1m best).
+(def- retime! ((b VitBufs) (st int) (keep (list i64)) (inct i64) (incw i64) (k0m f64) (k1m f64) (best f64))
+    -> VitRetime (!io !ffi)
+  (let ((io (vitbufs-io b))
+        (f (vitbufs-f b))
+        (m (vitbufs-m b)))
+    (ffi-write-u64 io 0 (nth 0 keep))
+    (ffi-write-u64 io 8 (nth 1 keep))
+    (ffi-write-u64 io 16 (nth 2 keep))
+    (ffi-write-u64 io 24 (nth 3 keep))
+    (ffi-write-u64 io 32 inct)
+    (ffi-write-u64 io 40 incw)
+    (ffi-write-f32 f 0 k0m)
+    (ffi-write-f32 f 4 k1m)
+    (ffi-write-f32 f 8 best)
+    (expect-eq! "retime_ok" (fx= (vitg-retime st io f (ffi-read-i64 m 24)) 0) t)
+    (make-vitretime (ffi-read-u64 io 32) (ffi-read-u64 io 40) (ffi-read-f32 f 8)
+                    (ffi-read-i64 m 32) (ffi-read-i64 m 40))))
+
+;; Cases 16-18: finalist deadline expiry, cuBLAS err 13 skip, and the !any_retimed guard (tags 0x1111, 0x2222,
+;; heuristic 0x9999).
+(def- run-retime-cases-a! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (let* ((t1 4369) (t2 8738) (th 39321) (t0 1000000000) (keep (list t1 t2 128 256)))
+    ;; 16a. Deadline fires during keep[0] retiming -> falls back to valid screened keep[0].
+    (clock! b t0 40000000 0 (fx+ t0 50000000) 0 1.0)
+    (let ((r (retime! b st keep th 64 0.42 0.55 1.0)))
+      (expect-eq! "retime_deadline_fallback_keep0" (= (vitretime-tag r) t1) t)
+      (expect-eq! "retime_deadline_fallback_ws" (= (vitretime-ws r) 128) t)
+      (expect-eq! "retime_deadline_zero_after" (= (vitretime-mma r) 0) t))
+    ;; 16b. Deadline fires in cuEventSynchronize at the end of keep[0] -> stops cleanly before keep[1].
+    (clock! b t0 1000000 100000000 (fx+ t0 50000000) 0 2.8)
+    (let ((r (retime! b st keep th 64 0.42 0.55 1.0)))
+      (expect-eq! "retime_sync_deadline_keeps_keep0" (= (vitretime-tag r) t1) t)
+      (expect-eq! "retime_sync_deadline_stops_before_keep1" (= (vitretime-mm r) 9) t)
+      (expect-eq! "retime_sync_deadline_zero_after" (= (vitretime-mma r) 0) t))
+    ;; 17a. cuBLAS err 13 on keep[0] skips it and installs keep[1].
+    (clock! b t0 1000000 0 (fx+ t0 500000000) t1 3.5)
+    (let ((r (retime! b st keep th 64 0.42 0.55 1.0)))
+      (expect-eq! "retime_err13_skips_keep0_installs_keep1" (= (vitretime-tag r) t2) t)
+      (expect-eq! "retime_err13_keep1_ws" (= (vitretime-ws r) 256) t))
+    ;; 17b. keep[0] fails and crosses the deadline -> failed keep[0] never installed, screened keep[1] selected.
+    (clock! b t0 60000000 0 (fx+ t0 50000000) t1 3.5)
+    (let ((r (retime! b st keep th 64 0.42 0.55 1.0)))
+      (expect-eq! "retime_err13_never_installs_failed_keep0" (not (= (vitretime-tag r) t1)) t)
+      (expect-eq! "retime_err13_installs_screened_keep1" (= (vitretime-tag r) t2) t)
+      (expect-eq! "retime_err13_deadline_zero_after" (= (vitretime-mma r) 0) t))
+    ;; 18. keep[0] (screened 0.20 < heur 0.30) retimes at 0.60, keep[1] hits the deadline -> heuristic stays.
+    (clock! b t0 10000000 0 (fx+ t0 100000000) 0 4.2)
+    (let ((r (retime! b st keep th 64 0.20 0.25 0.30)))
+      (expect-eq! "retime_any_retimed_preserves_heur" (= (vitretime-tag r) th) t)
+      (expect-eq! "retime_any_retimed_preserves_ws" (= (vitretime-ws r) 64) t)
+      (expect-eq! "retime_any_retimed_zero_after" (= (vitretime-mma r) 0) t))))
+
+;; Cases 19-20: failed incumbent invalidation, best-retimed fallback, and pre-expired keep_ms[0] < best bounds.
+(def- run-retime-cases-b! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (let ((t1 4369) (t2 8738) (th 39321) (t0 1000000000))
+    ;; 19a. Incumbent == keep[0] fails (err 13); keep[1] retimes at 0.50 ms and replaces the stale incumbent.
+    (clock! b t0 1000000 0 (fx+ t0 500000000) t1 3.5)
+    (let ((r (retime! b st (list t1 t2 128 256) t1 128 0.20 0.25 0.30)))
+      (expect-eq! "retime_failed_incumbent_replaced_by_keep1" (= (vitretime-tag r) t2) t)
+      (expect-eq! "retime_failed_incumbent_keep1_ws" (= (vitretime-ws r) 256) t)
+      (expect-eq! "retime_failed_incumbent_best_updated" (near-p (vitretime-best r) 0.50) t))
+    ;; 19b. All finalists fail (both tagged 0x1111) -> incumbent invalidated to INFINITY, algo and ws zeroed.
+    (clock! b t0 1000000 0 (fx+ t0 500000000) t1 3.5)
+    (let ((r (retime! b st (list t1 t1 128 256) t1 128 0.20 0.25 0.30)))
+      (expect-eq! "retime_all_fail_invalidates_best_inf" (inf-p (vitretime-best r)) t)
+      (expect-eq! "retime_all_fail_clears_algo" (= (vitretime-tag r) 0) t)
+      (expect-eq! "retime_all_fail_clears_ws" (= (vitretime-ws r) 0) t))
+    ;; 20a. Incumbent B; keep[0] retimes cleanly at 0.50 ms; keep[1] == B fails -> retimed keep[0] installed.
+    (clock! b t0 1000000 0 (fx+ t0 500000000) th 3.5)
+    (let ((r (retime! b st (list t1 th 128 64) th 64 0.25 0.28 0.30)))
+      (expect-eq! "retime_late_incumbent_fail_keeps_retimed_keep0" (= (vitretime-tag r) t1) t)
+      (expect-eq! "retime_late_incumbent_fail_keep0_ws" (= (vitretime-ws r) 128) t)
+      (expect-eq! "retime_late_incumbent_fail_best_050" (near-p (vitretime-best r) 0.50) t))
+    ;; 20b-i. Pre-expired deadline, keep_ms[0] (0.40) < best (0.80) -> installs keep[0] with 0 launches.
+    (clock! b 2000000000 0 0 t0 0 3.5)
+    (let ((r (retime! b st (list t1 t2 128 64) th 64 0.40 0.55 0.80)))
+      (expect-eq! "retime_preexpired_keep0_faster_installs" (= (vitretime-tag r) t1) t)
+      (expect-eq! "retime_preexpired_keep0_faster_best" (near-p (vitretime-best r) 0.40) t)
+      (expect-eq! "retime_preexpired_zero_matmuls" (= (vitretime-mm r) 0) t))
+    ;; 20b-ii. Pre-expired deadline, keep_ms[0] (0.90) > best (0.80) -> preserves the heuristic.
+    (clock! b 2000000000 0 0 t0 0 3.5)
+    (let ((r (retime! b st (list t1 t2 128 64) th 64 0.90 0.95 0.80)))
+      (expect-eq! "retime_preexpired_keep0_slower_preserves_heur" (= (vitretime-tag r) th) t)
+      (expect-eq! "retime_preexpired_keep0_slower_best" (near-p (vitretime-best r) 0.80) t))))
+
+;; Tail-recursive check across the 3 disallowed FP32 GELU/dGELU epilogues (aux handle "0" for gelu_bias).
+(def- run-fp32-ep-loop! ((b VitBufs) (st int) (ids (list str)) (eps (list str))) -> bool (!io !ffi)
+  (if (null eps)
+    t
+    (let* ((ep (car eps))
+           (aux (if (equal ep "gelu_bias") "0" (nth 4 ids)))
+           (r (gemm! b st (list "0" "0" "VIT_GEMM" (nth 0 ids) (nth 1 ids) (nth 2 ids) (nth 3 ids) aux (nth 5 ids)
+                                "16" "16" "16" "0" "1" ep))))
+      (expect-eq! ep (nth 0 r) nil)
+      (expect-eq! "fp32_epilogue_err_unsupported" (equal (nth 1 r) "ERR_UNSUPPORTED") t)
+      (expect-eq! "fp32_epilogue_msg_disallowed" (s/contains (nth 2 r) "disallowed") t)
+      (expect-eq! "fp32_epilogue_no_cublaslt_init" (fx= (fxand (probe! st) 4) 4) t)
+      (run-fp32-ep-loop! b st ids (cdr eps)))))
+
+;; Builds decimal handle strings for live F32 CUDA slots i..6, failing closed on a zero handle.
+(def- slot-ids! ((st int) (i i64)) -> (list str) (!io !ffi)
+  (if (fx> i 6)
+    nil
+    (let ((h (vitg-slot st i)))
+      (expect-eq! "fp32_epilogue_slot_handle" (not (= h 0)) t)
+      (cons (str h) (slot-ids! st (fx+ i 1))))))
+
+;; Case 21: rt_vit_gemm() rejects FP32 GELU/dGELU epilogues with ERR_UNSUPPORTED before lazy cuBLASLt init.
+(def- run-fp32-epilogue-cases! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (state! st 12)
+  (run-fp32-ep-loop! b st (slot-ids! st 1) (list "gelu_bias" "gelu_aux_bias" "dgelu_bgrad")))
+
+;; Case 22: incumbent == keep[0] fails AND the deadline interrupts before keep[1] -> screened keep[1] (0.35 ms).
+(def- run-retime-case-22! ((b VitBufs) (st int)) -> bool (!io !ffi)
+  (let ((t1 4369) (t2 8738) (t0 1000000000))
+    (state! st 13)
+    (clock! b t0 60000000 0 (fx+ t0 50000000) t1 3.5)
+    (let ((r (retime! b st (list t1 t2 128 256) t1 128 0.25 0.35 0.30)))
+      (expect-eq! "retime_incumbent_fail_deadline_selects_keep1" (= (vitretime-tag r) t2) t)
+      (expect-eq! "retime_incumbent_fail_deadline_keep1_ws" (= (vitretime-ws r) 256) t)
+      (expect-eq! "retime_incumbent_fail_deadline_best_035" (near-p (vitretime-best r) 0.35) t)
+      (expect-eq! "retime_incumbent_fail_deadline_zero_after" (= (vitretime-mma r) 0) t))))
+
+;; Frees every native scratch pointer in ps.
+(def- free-all! ((ps (list int))) -> bool !ffi
+  (if (null ps)
+    t
+    (progn (c-free (car ps)) (free-all! (cdr ps)))))
+
+;; Entry point running all 22 fail-closed ViT split-K, deadline, incumbent, and FP32-epilogue guard cases.
+(def main () -> i64 (!io !ffi)
+  (let* ((b (make-vitbufs (alloc! 112 "mock") (alloc! 48 "io") (alloc! 12 "f") (alloc! 64 "ec") (alloc! 256 "eb")
+                          (alloc! 600 "toks") (alloc! 8 "out")))
+         (st (state! 0 0)))
+    (run-bad-splitk-cases! b)
+    (run-gemm-lt-cases! b st)
+    (run-gemm-time-cases! b st)
+    (run-retime-cases-a! b st)
+    (run-retime-cases-b! b st)
+    (run-fp32-epilogue-cases! b st)
+    (run-retime-case-22! b st)
+    (c-free st)
+    (free-all! (list (vitbufs-m b) (vitbufs-io b) (vitbufs-f b) (vitbufs-ec b) (vitbufs-eb b) (vitbufs-tb b) (vitbufs-out b)))
+    (print "[PASS] rt_vit_bf16_bad_splitk: all 22 fail-closed, cublaslt-preserve, incumbent, deadline & FP32-epilogue cases verified")
+    0))

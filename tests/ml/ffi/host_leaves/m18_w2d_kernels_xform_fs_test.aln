@@ -1,0 +1,700 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/ffi/host_leaves/m18_w2d_kernels_xform_fs_test.aln
+;;; Direct Pure-Alien C-ABI, parity, adversarial edge-case, nm -u / .so symbol-leak,
+;;; and Clang UBSan host-integration suite for Wave 2D freestanding Typed Alien-S leaves:
+;;;   - ext/ml/kernels/rt_cuda_kernels_leaves.aln (ck_as_*)
+;;;   - ext/ml/kernels/rt_cuda_xform_leaves.aln (xf_as_*)
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rtbuild)
+(import ml_ffi_test_helpers :only (find-tool))
+(import ml_ffi_pure_helpers :only (syms->map))
+(import ml_ffi_str_pure_helpers :only (extract-nm-lines))
+
+;; Asserts cond is true, raising a diagnostic error otherwise.
+(def- chk! ((msg str) (ok bool)) -> bool
+  (if ok t (error (cat "m18_w2d_kernels_xform_fs_test FAIL: " msg))))
+
+;; Builds a freestanding Typed Alien-S leaf object and verifies nm -u is 100% empty.
+(def- build-and-audit-leaf! ((tmp str) (src str) (qdef str) (name str)) -> str (!io !fs !fs-ro !exec)
+  (let* ((ar (find-tool "alien-run"))
+         (al (find-tool "alien"))
+         (vf (find-tool "alien-ir-verify"))
+         (out-o (sh/path-join tmp name))
+         (r (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                               "--src" src "--quoted-def" qdef "--visibility" "hidden"
+                               "--out" out-o "--alien" al "--verifier" vf) "")))
+    (chk! (cat "build " name ": " (at r 2)) (fx= (at r 0) 0))
+    (let ((nm (sh/which "nm")))
+      (if (stringp nm)
+        (let ((nr (sh/exec-cmd (list (str nm) "-u" out-o) "")))
+          (chk! (cat "nm -u rc for " name) (fx= (at nr 0) 0))
+          (chk! (cat "nm -u non-empty for " name ": " (at nr 1)) (fx= (len (s/trim (at nr 1))) 0)))
+        (print (cat "[SKIP] nm -u audit for " name ": nm not found"))))
+    out-o))
+
+;; Collects all defined global symbols across leaf object files using platform-portable nm flags.
+(def- collect-leaf-globals ((nm str) (objs (list str)) (is-mac bool) (acc (list str))) -> (list str) (!exec)
+  (if (null objs)
+    acc
+    (let ((nr (sh/exec-cmd (if is-mac (list nm "-gU" (car objs)) (list nm "--defined-only" (car objs))) "")))
+      (chk! (cat "nm defined-symbol audit failed for " (car objs)) (fx= (at nr 0) 0))
+      (collect-leaf-globals nm (cdr objs) is-mac (extract-nm-lines (s/split-lines (at nr 1)) is-mac acc)))))
+
+;; Verifies none of leaf-syms are present in exp-map in O(N).
+(def- verify-no-leaks! ((so str) (leaf-syms (list str)) (exp-map (map str bool))) -> bool
+  (if (null leaf-syms)
+    t
+    (progn
+      (chk! (cat so " leaks leaf global symbol: " (car leaf-syms)) (not (map-has exp-map (car leaf-syms))))
+      (verify-no-leaks! so (cdr leaf-syms) exp-map))))
+
+;; Audits REQUIRED libalien_ml_rt.{so,dylib} for zero exported leaf symbols across ALL defined globals in objs.
+(def- audit-so-no-leaks! ((objs (list str))) -> bool (!io !fs-ro !exec)
+  (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
+         (is-mac (and (fx= (at un 0) 0) (s/contains (at un 1) "Darwin")))
+         (so (if (sh/file-p "ext/ml/build/libalien_ml_rt.so")
+               "ext/ml/build/libalien_ml_rt.so"
+               "ext/ml/build/libalien_ml_rt.dylib"))
+         (nm (sh/which "nm")))
+    (chk! (cat "required runtime library missing: " so " (run make ml-runtime)") (sh/file-p so))
+    (chk! "nm tool required for symbol-leak audit" (stringp nm))
+    (let* ((leaf-syms (collect-leaf-globals (str nm) objs is-mac nil))
+           (sr (sh/exec-cmd (if is-mac (list (str nm) "-gU" so) (list (str nm) "-D" "--defined-only" so)) ""))
+           (_ok (chk! (cat "nm dynamic export audit failed for " so) (fx= (at sr 0) 0)))
+           (exp-map (syms->map (extract-nm-lines (s/split-lines (at sr 1)) is-mac nil) (make-map))))
+      (chk! "expected >= 50 defined globals across W2D leaf objects" (fx>= (len leaf-syms) 50))
+      (verify-no-leaks! so leaf-syms exp-map)
+      (print (cat "[OK] " so " exports 0 of " (str (len leaf-syms)) " defined W2D leaf globals"))
+      t)))
+
+;; Direct Pure-Alien C-ABI driver declarations and helpers.
+(def- driver-preamble () -> str
+  (string-join
+    (list
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c ck-align \"ck_as_align_alloc\" ((n i64)) -> i64)"
+      "(extern-c ck-grid \"ck_as_grid_1d\" ((w i64) (bx i64) (cap i64)) -> i64)"
+      "(extern-c ck-dlref \"ck_as_dl_ref_step\" ((t c-ptr) (tn i64) (h i64) (inc i64)) -> i64)"
+      "(extern-c ck-pool-mb \"ck_as_parse_pool_mb\" ((s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-smem-opt \"ck_as_parse_smem_opt\" ((s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-forbid \"ck_as_c11_forbidden\" ((s c-ptr) (sn i64)) -> i64)"
+      "(extern-c ck-san \"ck_as_sanitize_name\" ((s c-ptr) (sn i64) (d c-ptr) (dn i64)) -> i64)"
+      "(extern-c ck-absent \"ck_as_dlopen_is_absent\" ((s c-ptr) (sn i64)) -> i64)"
+      "(extern-c ck-join \"ck_as_join_path\" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-glibc \"ck_as_parse_glibc_legacy\" ((s c-ptr) (sn i64)) -> i64)"
+      "(extern-c ck-cmd-step \"ck_as_hwcaps_cmdline_step\" ((c c-ptr) (cn i64) (st c-ptr) (stn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-cmd-fin \"ck_as_hwcaps_cmdline_finish\" ((st c-ptr) (stn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-ldc \"ck_as_ld_cache_next\" ((b c-ptr) (bn i64) (pos i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-dir \"ck_as_dirname_copy\" ((s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-plat \"ck_as_legacy_platform_x86\" ((f i64)) -> i64)"
+      "(extern-c ck-ptx-np \"ck_as_ptx_entry_param_count\" ((p c-ptr) (pn i64) (nm c-ptr) (nml i64)) -> i64)"
+      "(extern-c ck-smem-v \"ck_as_validate_smem\" ((r c-ptr) (rn i64)) -> i64)"
+      "(extern-c ck-lval \"ck_as_launch_validate\" ((r c-ptr) (rn i64) (a c-ptr) (an i64) (al c-ptr) (aln i64)) -> i64)"
+      "(extern-c ck-rng \"ck_as_cpu_pool_range\" ((tot i64) (tid i64) (nt i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c ck-hcast \"ck_as_plan_half_cast\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-scopy \"ck_as_plan_strided_copy\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-dcov \"ck_as_strided_dense_cover\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c ck-vop \"ck_as_plan_vec_op\" ((p c-ptr) (pn i64) (op c-ptr) (opl i64)) -> i64)"
+      "(extern-c ck-ht-id \"ck_as_kernel_id_hash\" ((b c-ptr) (bn i64)) -> i64)"
+      "(extern-c ck-ht-find \"ck_as_kernel_ht_find\" ((ht c-ptr) (hn i64) (ks c-ptr) (kn i64) (b c-ptr) (bn i64)) -> i64)"
+      "(extern-c ck-ht-reh \"ck_as_kernel_ht_rehash\" ((ht c-ptr) (hn i64) (ks c-ptr) (kn i64) (d c-ptr) (dn i64)) -> i64)"
+      "(extern-c ck-pmatch \"ck_as_pool_find_match\" ((p c-ptr) (pn i64) (n i64) (al i64)) -> i64)"
+      "(extern-c ck-pvict \"ck_as_pool_find_victim\" ((p c-ptr) (pn i64) (n i64) (tb i64)) -> i64)"
+      "(extern-c ck-ptrim \"ck_as_pool_prepare_trim\" ((p c-ptr) (pn i64) (n i64) (pb i64) (tb i64)) -> i64)"
+      "(extern-c xf-perm \"xf_as_ptx_perm_unavail\" ((r i64)) -> i64)"
+      "(extern-c xf-dtm \"xf_as_dtmask\" ((d i64)) -> i64)"
+      "(extern-c xf-atok \"xf_as_parse_arg_tok\" ((s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c xf-pint \"xf_as_parse_int\" ((s c-ptr) (sn i64) (lo i64) (hi i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c xf-ov \"xf_as_overlaps\" ((a c-ptr) (an i64) (na i64) (b c-ptr) (bn i64) (nb i64)) -> i64)"
+      "(extern-c xf-stov \"xf_as_strided_overlap\" ((a c-ptr) (an i64) (b c-ptr) (bn i64) (p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-ng \"xf_as_norm_geom\" ((d i64) (m i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c xf-ew \"xf_as_ew_grid\" ((sm i64) (m i64) (n i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c xf-gemv \"xf_as_plan_bf16_gemv\" ((al i64) (m i64) (n i64) (k i64) (o c-ptr) (on i64)) -> i64)"
+      "(extern-c xf-verb \"xf_as_match_verb\" ((s c-ptr) (sn i64)) -> i64)"
+      "(extern-c xf-pnf \"xf_as_plan_norm_fwd\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-prb \"xf_as_plan_rms_bwd\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-pel \"xf_as_plan_elem\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-psw \"xf_as_plan_swiglu\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-prp \"xf_as_plan_rope\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-psq \"xf_as_plan_seq\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-pop \"xf_as_plan_opt\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-pat \"xf_as_plan_attn\" ((p c-ptr) (pn i64)) -> i64)"
+      "(extern-c xf-pgm \"xf_as_plan_gemm\" ((p c-ptr) (pn i64)) -> i64)"
+      "(def- chk! ((msg str) (ok bool)) -> bool !io (if ok t (error (cat \"FAIL: \" msg))))"
+      "(def- put-str! ((p int) (off i64) (s str) (i i64)) -> i64 !ffi"
+      "  (if (fx>= i (len s)) off (progn (ffi-write-u8 p (fx+ off i) (byte s i)) (put-str! p off s (fx+ i 1)))))")
+    "\n"))
+
+;; Direct C-ABI tests for rt_cuda_kernels_leaves.aln (ck_as_*).
+(def- driver-kernels-src () -> str
+  (string-join
+    (list
+      "(def- test-ck! () -> bool (!io !ffi)"
+      "  ;; 1. align_alloc + grid_1d + legacy_platform_x86"
+      "  (chk! \"align 0->256\" (fx= (ck-align 0) 256))"
+      "  (chk! \"align 256->256\" (fx= (ck-align 256) 256))"
+      "  (chk! \"align 257->512\" (fx= (ck-align 257) 512))"
+      "  (chk! \"align 1MiB->1MiB\" (fx= (ck-align 1048576) 1048576))"
+      "  (chk! \"align 1MiB+1\" (fx= (ck-align 1048577) 1048832))"
+      "  (chk! \"align max wrap safe\" (fx= (ck-align -1) -1))"
+      "  (chk! \"grid 0->1\" (fx= (ck-grid 0 256 0) 1))"
+      "  (chk! \"grid 257/256->2\" (fx= (ck-grid 257 256 0) 2))"
+      "  (chk! \"grid capped\" (fx= (ck-grid 1000000000 256 1) 131072))"
+      "  (chk! \"grid non-pow2\" (fx= (ck-grid 22 7 0) 4))"
+      "  (chk! \"plat non-intel\" (fx= (ck-plat 30) 0))"
+      "  (chk! \"plat xeon_phi\" (fx= (ck-plat 7) 1))"
+      "  (chk! \"plat haswell\" (fx= (ck-plat 25) 2))"
+      "  ;; 2. dl_ref_step + pool match/victim + pool_mb + smem_opt + c11_forbidden + sanitize + dlopen_absent + join + glibc + dst + dirname"
+      "  (let ((tbl (c-calloc 64 16)) (b (c-calloc 1 256)) (o (c-calloc 1 256)) (st (c-calloc 1 168)) (pr (c-calloc 1 128)))"
+      "    (chk! \"dlref inc1\" (fx= (ck-dlref tbl 1024 4096 1) 1))"
+      "    (chk! \"dlref inc2\" (fx= (ck-dlref tbl 1024 4096 1) 2))"
+      "    (chk! \"dlref dec1\" (fx= (ck-dlref tbl 1024 4096 0) 1))"
+      "    (chk! \"dlref dec0\" (fx= (ck-dlref tbl 1024 4096 0) 0))"
+      "    (ffi-write-i64 tbl 0 512) (ffi-write-i64 tbl 16 10) (ffi-write-i64 tbl 24 1024) (ffi-write-i64 tbl 40 3)"
+      "    (chk! \"pool match 1024->1\" (fx= (ck-pmatch tbl 1024 2 1024) 1))"
+      "    (chk! \"pool victim oldest->1\" (fx= (ck-pvict tbl 1024 2 100) 1))"
+      "    (put-str! b 0 \"1024\" 0)"
+      "    (chk! \"pool_mb 1024\" (and (fx= (ck-pool-mb b 4 o 8) 1) (fx= (ffi-read-i64-fx o 0) 1024)))"
+      "    (put-str! b 0 \"16777217\" 0) (chk! \"pool_mb >max\" (fx= (ck-pool-mb b 8 o 8) 0))"
+      "    (put-str! b 0 \"smem=65536\" 0)"
+      "    (chk! \"smem_opt ok\" (and (fx= (ck-smem-opt b 10 o 8) 1) (fx= (ffi-read-i64-fx o 0) 65536)))"
+      "    (put-str! b 0 \"smem=4294967296\" 0) (chk! \"smem_opt >u32\" (fx= (ck-smem-opt b 15 o 8) 0))"
+      "    (put-str! b 0 \"int f(int x){return x+1;}\" 0) (chk! \"c11 clean\" (fx= (ck-forbid b 25) 0))"
+      "    (put-str! b 0 \"??=define X 1\" 0) (chk! \"c11 trigraph\" (fx= (ck-forbid b 13) 1))"
+      "    (put-str! b 0 \"A100 = 80GB\" 0)"
+      "    (chk! \"sanitize\" (and (fx= (ck-san b 11 o 32) 11) (fx= (ffi-read-u8 o 4) 95) (fx= (ffi-read-u8 o 5) 95)))"
+      "    (let ((m1 \"libcuda.so.1: cannot open shared object file: No such file or directory\"))"
+      "      (put-str! b 0 m1 0) (chk! \"dlopen absent 71B\" (fx= (ck-absent b 71) 1)))"
+      "    (put-str! b 0 \"/usr/lib///\" 0) (put-str! o 0 \"libcuda.so.1\" 0)"
+      "    (chk! \"join_path\" (fx= (ck-join b 11 o 12 pr 128) 21))"
+      "    (put-str! b 0 \"2.36\" 0) (chk! \"glibc 2.36 legacy\" (fx= (ck-glibc b 4) 1))"
+      "    (put-str! b 0 \"2.37\" 0) (chk! \"glibc 2.37 modern\" (fx= (ck-glibc b 4) 0))"
+      "    (put-str! b 0 \"/a/b/c\" 0) (chk! \"dirname /a/b/c\" (fx= (ck-dir b 6 o 32) 4))"
+      "    ;; 3. hwcaps cmdline state machine (argv0 + --glibc-hwcaps-mask x86-64-v2:x86-64-v4 + --inhibit-cache)"
+      "    (ffi-write-i64 st 0 1)"
+      "    (let ((s1 \"ld.so\")) (put-str! b 0 s1 0) (ffi-write-u8 b 5 0))"
+      "    (let ((s2 \"--glibc-hwcaps-mask\")) (put-str! b 6 s2 0) (ffi-write-u8 b 25 0))"
+      "    (let ((s3 \"x86-64-v2:x86-64-v4\")) (put-str! b 26 s3 0) (ffi-write-u8 b 45 0))"
+      "    (let ((s4 \"--inhibit-cache\")) (put-str! b 46 s4 0) (ffi-write-u8 b 61 0))"
+      "    (chk! \"cmdline step\" (fx= (ck-cmd-step b 62 st 168 pr 128) 0))"
+      "    (chk! \"cmdline fin\" (and (fx= (ck-cmd-fin st 168 pr 128) 1) (fx= (ffi-read-i64-fx st 48) 1) (fx= (ffi-read-i64-fx st 64) 5)))"
+      "    ;; 4. PTX entry param count"
+      "    (let ((ptx \".visible .entry k1(.param .u64 a, .param .u32 b) { ret; }\"))"
+      "      (put-str! b 0 ptx 0) (put-str! o 0 \"k1\" 0)"
+      "      (chk! \"ptx params==2\" (fx= (ck-ptx-np b (len ptx) o 2) 2)))"
+      "    ;; 5. SMEM + launch + half_cast + strided_copy + vec_op"
+      "    (let ((sr (c-calloc 1 80)) (lp (c-calloc 1 248)) (la (c-calloc 2 40)) (al (c-calloc 2 8))"
+      "          (hc (c-calloc 1 72)) (sp (c-calloc 1 440)) (vp (c-calloc 1 128)))"
+      "      (ffi-write-i64 sr 0 65536) (ffi-write-i64 sr 8 1) (ffi-write-i64 sr 16 1) (ffi-write-i64 sr 24 1)"
+      "      (ffi-write-i64 sr 40 49152) (ffi-write-i64 sr 48 98304) (ffi-write-i64 sr 64 1)"
+      "      (chk! \"smem needs optin\" (fx= (ck-smem-v sr 80) 1))"
+      "      (ffi-write-i64 sr 72 1) (chk! \"smem capture reject\" (fx= (ck-smem-v sr 80) -6))"
+      "      ;; launch_validate: forbidden alias between arg 0 (ro) and arg 1 (mut) sharing slot ptr"
+      "      (ffi-write-i64 lp 0 1) (ffi-write-i64 lp 8 0) (ffi-write-i64 lp 56 32) (ffi-write-i64 lp 64 1) (ffi-write-i64 lp 72 1)"
+      "      (ffi-write-i64 lp 80 16) (ffi-write-i64 lp 88 1) (ffi-write-i64 lp 96 1)"
+      "      (ffi-write-i64 lp 104 32) (ffi-write-i64 lp 112 1) (ffi-write-i64 lp 120 1)"
+      "      (ffi-write-i64 lp 136 2) (ffi-write-i64 lp 144 2) (ffi-write-i64 lp 168 1)"
+      "      (ffi-write-i64 la 0 1) (ffi-write-i64 la 8 9) (ffi-write-i64 la 16 64) (ffi-write-i64 la 24 4096) (ffi-write-i64 la 32 8192)"
+      "      (ffi-write-i64 la 40 2) (ffi-write-i64 la 48 9) (ffi-write-i64 la 56 64) (ffi-write-i64 la 64 4096) (ffi-write-i64 la 72 8192)"
+      "      (chk! \"launch alias rejected\" (fx= (ck-lval lp 248 la 80 al 16) 9))"
+      "      (ffi-write-i64 lp 160 1) (ffi-write-i32 al 0 0) (ffi-write-i32 al 4 1)"
+      "      (chk! \"launch alias allowed\" (fx= (ck-lval lp 248 la 80 al 16) 0))"
+      "      (chk! \"pool range\" (and (fx= (ck-rng 10 1 3 o 16) 1) (fx= (ffi-read-i64-fx o 0) 4) (fx= (ffi-read-i64-fx o 8) 7)))"
+      "      (ffi-write-i64 hc 0 0) (ffi-write-i64 hc 8 8) (ffi-write-i64 hc 32 1024)"
+      "      (chk! \"half_cast f32->bf16\" (and (fx= (ck-hcast hc 72) 0) (fx= (ffi-read-i64-fx hc 40) 0)))"
+      "      ;; strided_copy mode=1 (vec copy with u32 magic div: shape [5, 7, 16], stride [112, 16, 1] -> [200, 16, 1])"
+      "      (ffi-write-i64 sp 0 1) (ffi-write-i64 sp 8 3) (ffi-write-i64 sp 32 2000) (ffi-write-i64 sp 40 2000)"
+      "      (ffi-write-i64 sp 152 5) (ffi-write-i64 sp 160 7) (ffi-write-i64 sp 168 16)"
+      "      (ffi-write-i64 sp 216 112) (ffi-write-i64 sp 224 16) (ffi-write-i64 sp 232 1)"
+      "      (ffi-write-i64 sp 280 200) (ffi-write-i64 sp 288 16) (ffi-write-i64 sp 296 1)"
+      "      (chk! \"vec strided u32\" (and (fx= (ck-scopy sp 440) 0) (fx= (ffi-read-i64-fx sp 80) 2)))"
+      "      ;; dense_cover check"
+      "      (ffi-write-i64 sp 8 2) (ffi-write-i64 sp 24 0) (ffi-write-i64 sp 40 12) (ffi-write-i64 sp 64 12)"
+      "      (ffi-write-i64 sp 152 3) (ffi-write-i64 sp 160 4) (ffi-write-i64 sp 280 4) (ffi-write-i64 sp 288 1)"
+      "      (chk! \"dense_cover true\" (fx= (ck-dcov sp 440) 1))"
+      "      ;; vec_op bcast"
+      "      (ffi-write-i64 vp 0 1) (ffi-write-i64 vp 8 2) (ffi-write-i64 vp 24 8) (ffi-write-i64 vp 32 16)"
+      "      (ffi-write-i64 vp 40 128) (ffi-write-i64 vp 48 16)"
+      "      (put-str! b 0 \"mul\" 0)"
+      "      (chk! \"vec_op bcast mul\" (and (fx= (ck-vop vp 128 b 3) 0) (fx= (ffi-read-i64-fx vp 80) 2)))"
+      "      (c-free sr) (c-free lp) (c-free la) (c-free al) (c-free hc) (c-free sp) (c-free vp))"
+      "    (c-free tbl) (c-free b) (c-free o) (c-free st) (c-free pr))"
+      "  (print \"[OK] Direct C-ABI rt_cuda_kernels leaves (28 ck_as_* functions)\") t)")
+    "\n"))
+
+;; Direct C-ABI tests for rt_cuda_xform_leaves.aln (xf_as_*).
+(def- driver-xform-src () -> str
+  (string-join
+    (list
+      "(def- set-arg! ((pl int) (idx i64) (pr i64) (ptr i64) (av i64) (dt i64)) -> i64 !ffi"
+      "  (let ((off (fx* idx 32)))"
+      "    (ffi-write-i64 pl off pr) (ffi-write-i64 pl (fx+ off 8) ptr)"
+      "    (ffi-write-i64 pl (fx+ off 16) av) (ffi-write-i64 pl (fx+ off 24) dt) 0))"
+      "(def- test-xf! () -> bool (!io !ffi)"
+      "  (chk! \"perm 209\" (fx= (xf-perm 209) 1)) (chk! \"perm 0\" (fx= (xf-perm 0) 0))"
+      "  (chk! \"dtmask bf16\" (fx= (xf-dtm 8) 2)) (chk! \"dtmask f16\" (fx= (xf-dtm 7) 16))"
+      "  (let ((b (c-calloc 1 128)) (o (c-calloc 1 64)) (a1 (c-calloc 1 32)) (a2 (c-calloc 1 32)) (pl (c-calloc 1 584)))"
+      "    ;; parse_arg_tok + parse_int"
+      "    (put-str! b 0 \"0\" 0) (chk! \"atok 0\" (fx= (xf-atok b 1 o 16) 0))"
+      "    (put-str! b 0 \"123+45\" 0)"
+      "    (chk! \"atok 123+45\" (and (fx= (xf-atok b 6 o 16) 1) (fx= (ffi-read-i64-fx o 0) 123) (fx= (ffi-read-i64-fx o 8) 45)))"
+      "    (put-str! b 0 \"1+-0\" 0)"
+      "    (chk! \"atok 1+-0 signed zero\" (and (fx= (xf-atok b 4 o 16) 1) (fx= (ffi-read-i64-fx o 0) 1) (fx= (ffi-read-i64-fx o 8) 0)))"
+      "    (put-str! b 0 \"123+-1\" 0) (chk! \"atok neg off\" (fx= (xf-atok b 6 o 16) -1))"
+      "    (put-str! b 0 \"-42\" 0) (chk! \"pint -42\" (and (fx= (xf-pint b 3 -100 100 o 8) 1) (fx= (ffi-read-i64-fx o 0) -42)))"
+      "    (put-str! b 0 \"+42\" 0) (chk! \"pint +42 reject\" (fx= (xf-pint b 3 -100 100 o 8) 0))"
+      "    ;; overlaps + strided_overlap (interleaved equal-stride rows disjoint vs overlapping)"
+      "    (set-arg! a1 0 1 4096 100 0) (set-arg! a2 0 1 4128 100 0)"
+      "    (ffi-write-i64 o 0 16) (ffi-write-i64 o 8 8) (ffi-write-i64 o 16 4)"
+      "    (chk! \"strided interleaved disjoint\" (fx= (xf-stov a1 32 a2 32 o 24) 0))"
+      "    (ffi-write-i64 o 8 9)"
+      "    (chk! \"strided interleaved overlap\" (fx= (xf-stov a1 32 a2 32 o 24) 1))"
+      "    ;; norm_geom + ew_grid + bf16_gemv"
+      "    (chk! \"norm_geom 128,1\" (and (fx= (xf-ng 128 1 o 16) 1) (fx= (ffi-read-i64-fx o 0) 64) (fx= (ffi-read-i64-fx o 8) 4)))"
+      "    (chk! \"norm_geom 8193 reject\" (fx= (xf-ng 8193 1 o 16) 0))"
+      "    (chk! \"ew_grid\" (and (fx= (xf-ew 108 64 256 o 16) 1) (fx= (ffi-read-i64-fx o 0) 2) (fx= (ffi-read-i64-fx o 8) 64)))"
+      "    (chk! \"bf16_gemv mma_vec\" (and (fx= (xf-gemv 0 4 128 64 o 24) 1) (fx= (ffi-read-i64-fx o 0) 6) (fx= (ffi-read-i64-fx o 8) 8)))"
+      "    ;; match_verb spot-checks across all length buckets + aliases"
+      "    (put-str! b 0 \"CUDA_BF16_GEMV\" 0) (chk! \"verb 1\" (fx= (xf-verb b 14) 1))"
+      "    (put-str! b 0 \"CUDA_RMS_NORM_RESIDUAL\" 0) (chk! \"verb 3 alias\" (fx= (xf-verb b 22) 3))"
+      "    (put-str! b 0 \"CUDA_BF16_GATE_UP_SWIGLU\" 0) (chk! \"verb 13 alias\" (fx= (xf-verb b 24) 13))"
+      "    (put-str! b 0 \"XFORM_RMSNORM_FWD\" 0) (chk! \"verb 2\" (fx= (xf-verb b 17) 2))"
+      "    (put-str! b 0 \"XFORM_RESIDUAL_RMSNORM_FWD\" 0) (chk! \"verb 3\" (fx= (xf-verb b 26) 3))"
+      "    (put-str! b 0 \"XFORM_ROPE_QKV_BSHD\" 0) (chk! \"verb 31\" (fx= (xf-verb b 19) 31))"
+      "    (put-str! b 0 \"XFORM_ATTN_BWD\" 0) (chk! \"verb 34\" (fx= (xf-verb b 14) 34))"
+      "    (put-str! b 0 \"XFORM_UNKNOWN\" 0) (chk! \"verb unknown\" (fx= (xf-verb b 13) 0))"
+      "    ;; plan_norm_fwd (fast residual BF16 path=3)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 328 108) (ffi-write-i64 pl 344 1) (ffi-write-i64 pl 352 4) (ffi-write-i64 pl 360 128)"
+      "    (set-arg! pl 0 1 4096 512 8) (set-arg! pl 1 1 8192 512 8) (set-arg! pl 3 1 12288 128 8) (set-arg! pl 6 1 16384 512 8)"
+      "    (chk! \"norm_fwd fast bf16\" (and (fx= (xf-pnf pl 584) 0) (fx= (ffi-read-i64-fx pl 448) 3) (fx= (ffi-read-i64-fx pl 512) 4)))"
+      "    ;; plan_rms_bwd (v4 path=1)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 328 108) (ffi-write-i64 pl 344 64) (ffi-write-i64 pl 352 256) (ffi-write-i64 pl 360 0)"
+      "    (set-arg! pl 0 1 4096 16384 8) (set-arg! pl 1 1 65536 16384 8) (set-arg! pl 2 1 131072 256 8)"
+      "    (set-arg! pl 3 1 135168 64 0) (set-arg! pl 5 1 196608 16384 8) (set-arg! pl 7 1 262144 256 0)"
+      "    (chk! \"rms_bwd v4\" (and (fx= (xf-prb pl 584) 0) (fx= (ffi-read-i64-fx pl 448) 1) (fx= (ffi-read-i64-fx pl 504) 1)))"
+      "    ;; plan_elem (softmax_fwd exact in-place alias allowed)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 0) (ffi-write-i64 pl 328 108) (ffi-write-i64 pl 344 16) (ffi-write-i64 pl 352 64)"
+      "    (set-arg! pl 0 1 4096 1024 0) (set-arg! pl 1 1 4096 1024 0)"
+      "    (chk! \"softmax_fwd inplace\" (and (fx= (xf-pel pl 584) 0) (fx= (ffi-read-i64-fx pl 464) 2)))"
+      "    ;; plan_swiglu (fast BF16 path=2)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 0) (ffi-write-i64 pl 328 108) (ffi-write-i64 pl 344 8) (ffi-write-i64 pl 352 128) (ffi-write-i64 pl 360 128)"
+      "    (set-arg! pl 0 1 4096 1024 8) (set-arg! pl 1 1 8192 1024 8) (set-arg! pl 2 1 12288 1024 8)"
+      "    (chk! \"swiglu_fwd fast bf16\" (and (fx= (xf-psw pl 584) 0) (fx= (ffi-read-i64-fx pl 448) 2)))"
+      "    ;; plan_rope (BF16 v8 path=2)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 328 108)"
+      "    (ffi-write-i64 pl 344 2) (ffi-write-i64 pl 352 4) (ffi-write-i64 pl 360 8) (ffi-write-i64 pl 368 64)"
+      "    (ffi-write-i64 pl 376 1) (ffi-write-i64 pl 384 1) (ffi-write-i64 pl 400 1)"
+      "    (set-arg! pl 0 1 4096 4096 8) (set-arg! pl 3 1 4096 4096 8) (set-arg! pl 6 1 32768 1024 0) (set-arg! pl 7 1 40960 1024 0)"
+      "    (chk! \"rope bf16 v8 inplace\" (and (fx= (xf-prp pl 584) 0) (fx= (ffi-read-i64-fx pl 448) 2)))"
+      "    ;; plan_seq (decode_attn smem + tpk)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 2) (ffi-write-i64 pl 328 108)"
+      "    (ffi-write-i64 pl 344 1) (ffi-write-i64 pl 352 1) (ffi-write-i64 pl 360 8) (ffi-write-i64 pl 368 2) (ffi-write-i64 pl 376 64) (ffi-write-i64 pl 384 256)"
+      "    (set-arg! pl 0 1 4096 512 8) (set-arg! pl 1 1 8192 32768 8) (set-arg! pl 2 1 131072 32768 8) (set-arg! pl 3 1 4096 512 8)"
+      "    (chk! \"decode_attn ok\" (and (fx= (xf-psq pl 584) 0) (fx= (ffi-read-i64-fx pl 504) 32) (fx= (ffi-read-i64-fx pl 496) 1664)))"
+      "    ;; plan_opt (opt_begin alignment reject + accept)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 1) (set-arg! pl 0 1 4100 8 0)"
+      "    (chk! \"opt_begin unaligned reject\" (fx= (xf-pop pl 584) 1))"
+      "    (set-arg! pl 0 1 4096 8 0) (chk! \"opt_begin aligned ok\" (fx= (xf-pop pl 584) 0))"
+      "    ;; plan_attn (Dh!=32 reject + valid fwd)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 0) (ffi-write-i64 pl 344 2) (ffi-write-i64 pl 352 4) (ffi-write-i64 pl 360 64) (ffi-write-i64 pl 368 64)"
+      "    (chk! \"attn Dh=64 reject\" (fx= (xf-pat pl 584) 1))"
+      "    (ffi-write-i64 pl 368 32)"
+      "    (set-arg! pl 0 1 4096 16384 0) (set-arg! pl 1 1 131072 16384 0) (set-arg! pl 2 1 262144 16384 0)"
+      "    (set-arg! pl 3 1 393216 16384 0) (set-arg! pl 4 1 524288 512 0)"
+      "    (chk! \"attn_fwd ok\" (and (fx= (xf-pat pl 584) 0) (fx= (ffi-read-i64-fx pl 464) 2) (fx= (ffi-read-i64-fx pl 472) 8)))"
+      "    ;; plan_gemm (packed bf16xbf16->f32)"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 1) (ffi-write-i64 pl 336 96)"
+      "    (ffi-write-i64 pl 344 1) (ffi-write-i64 pl 352 4) (ffi-write-i64 pl 360 8) (ffi-write-i64 pl 368 16)"
+      "    (ffi-write-i64 pl 392 -1) (ffi-write-i64 pl 400 -1) (ffi-write-i64 pl 408 -1)"
+      "    (ffi-write-i64 pl 416 -1) (ffi-write-i64 pl 424 -1) (ffi-write-i64 pl 432 -1)"
+      "    (set-arg! pl 0 1 4096 64 8) (set-arg! pl 1 1 8192 128 8) (set-arg! pl 2 1 16384 32 0)"
+      "    (chk! \"gemm bf16->f32 packed\" (and (fx= (xf-pgm pl 584) 0) (fx= (ffi-read-i64-fx pl 552) 1)))"
+      "    (c-free b) (c-free o) (c-free a1) (c-free a2) (c-free pl))"
+      "  (print \"[OK] Direct C-ABI rt_cuda_xform leaves (19 xf_as_* functions)\") t)")
+    "\n"))
+
+;; Hostile negative tests & scale tests (4097+ pool, min-heap trim, HT bounds, cmdline/ldcache/smem/launch/xform).
+(def- driver-hostile-src () -> str
+  (string-join
+    (list
+      "(def- fill-pool! ((p int) (i i64) (n i64)) -> i64 !ffi"
+      "  (if (fx>= i n) 0 (let ((o (fx* i 24)))"
+      "    (ffi-write-i64 p o (if (fx= i 4500) 8192 256))"
+      "    (ffi-write-i64 p (fx+ o 8) (fx+ 4096 (fx* i 256)))"
+      "    (ffi-write-i64 p (fx+ o 16) (if (fx= i 4800) 1 (if (fx= i 4200) 2 (fx+ 100 i))))"
+      "    (fill-pool! p (fx+ i 1) n))))"
+      "(def- test-hostile! () -> bool (!io !ffi)"
+      "  ;; 1. 4,097+ entry CUDA pool match, victim, and O(N + K log N) min-heap prepare_trim"
+      "  (let ((pool (c-calloc 5000 24)))"
+      "    (fill-pool! pool 0 5000)"
+      "    (chk! \"pool >4096 match@4500\" (fx= (ck-pmatch pool 120000 5000 8192) 4500))"
+      "    (chk! \"pool >4096 victim@4800\" (fx= (ck-pvict pool 120000 5000 100) 4800))"
+      "    (chk! \"pool >4096 oob len\" (fx= (ck-pmatch pool 120000 5001 8192) -1))"
+      "    (let ((ev (ck-ptrim pool 120000 5000 1287936 1287424)))"
+      "      (chk! \"pool prepare_trim evict==2\" (fx= ev 2))"
+      "      (chk! \"pool trim oldest at tail-1\" (fx= (ffi-read-i64-fx pool (fx+ (fx* 4999 24) 16)) 1))"
+      "      (chk! \"pool trim 2nd oldest at tail-2\" (fx= (ffi-read-i64-fx pool (fx+ (fx* 4998 24) 16)) 2)))"
+      "    (c-free pool))"
+      "  ;; 2. Hostile kernel HT / id_hash / ld_cache / hwcaps / strided / smem / launch / vec_op"
+      "  (let ((buf (c-calloc 1 672)) (ht (c-calloc 4 2)) (ks (c-calloc 4 512)) (st (c-calloc 1 168))"
+      "        (pr (c-calloc 1 64)) (out (c-calloc 1 64)) (sr (c-calloc 1 80)) (sp (c-calloc 1 440))"
+      "        (lp (c-calloc 1 248)) (vp (c-calloc 1 128)) (pl (c-calloc 1 584)))"
+      "    (ffi-write-i64 buf 208 500) (chk! \"id_hash nl=500 -> 0\" (fx= (ck-ht-id buf 672) 0))"
+      "    (ffi-write-i64 buf 208 4) (ffi-write-i64 buf 200 99) (chk! \"id_hash na=99 -> 0\" (fx= (ck-ht-id buf 672) 0))"
+      "    ;; hsz=1 exact 2-byte clear (no 8B overrun on 2-byte ht slice)"
+      "    (ffi-write-i64 buf 0 512) (ffi-write-i64 buf 96 4) (ffi-write-i64 buf 104 1) (ffi-write-i64 buf 112 0)"
+      "    (ffi-write-i64 buf 64 0) (ffi-write-i64 buf 72 8) (ffi-write-i64 buf 80 128) (ffi-write-i64 buf 88 256)"
+      "    (ffi-write-i64 buf 24 128) (ffi-write-i64 buf 32 256)"
+      "    (chk! \"ht_rehash hsz=1 on 2B ht ok\" (fx= (ck-ht-reh ht 2 ks 2048 buf 160) 0))"
+      "    (ffi-write-i64 buf 104 3) (ffi-write-i64 buf 112 2)"
+      "    (chk! \"ht_find non-pow2 hsz=3 -> 0\" (fx= (ck-ht-find ht 8 ks 2048 buf 672) 0))"
+      "    (chk! \"ld_cache cur_pos=-1 -> 0\" (fx= (ck-ldc pr 64 -1 out 16) 0))"
+      "    (ffi-write-i64 st 40 100) (chk! \"hwcaps p_len=100 step -> 1\" (fx= (ck-cmd-step pr 4 st 168 pr 64) 1))"
+      "    (chk! \"hwcaps p_len=100 fin -> 0\" (fx= (ck-cmd-fin st 168 pr 64) 0))"
+      "    (ffi-write-i64 sp 8 9) (chk! \"dense_cover rank=9 -> 0\" (fx= (ck-dcov sp 440) 0))"
+      "    (ffi-write-i64 sr 0 1024) (ffi-write-i64 sr 8 1) (ffi-write-i64 sr 16 1) (ffi-write-i64 sr 24 1) (ffi-write-i64 sr 32 -1)"
+      "    (chk! \"smem static<0 -> -4\" (fx= (ck-smem-v sr 80) -4))"
+      "    (ffi-write-i64 lp 0 1) (ffi-write-i64 lp 56 1073741824) (ffi-write-i64 lp 64 1073741824) (ffi-write-i64 lp 72 16)"
+      "    (ffi-write-i64 lp 80 1) (ffi-write-i64 lp 88 1) (ffi-write-i64 lp 96 1)"
+      "    (ffi-write-i64 lp 104 1073741824) (ffi-write-i64 lp 112 1073741824) (ffi-write-i64 lp 120 16)"
+      "    (chk! \"launch bdim ovf -> 13\" (fx= (ck-lval lp 248 out 0 out 0) 13))"
+      "    (ffi-write-i64 vp 0 0) (ffi-write-i64 vp 40 -1) (ffi-write-i64 vp 48 -1)"
+      "    (chk! \"vec_op k=0 neg numel -> 1\" (fx= (ck-vop vp 128 out 3) 1))"
+      "    (ffi-write-i64 vp 0 2) (chk! \"vec_op k=2 neg numel -> 1\" (fx= (ck-vop vp 128 out 3) 1))"
+      "    ;; 3. Hostile xform dims: ew_grid sm<=0 / m=0, norm m=0, attn b*h ovf, gemm v=0 ovf, seq v=1 neg"
+      "    (chk! \"ew_grid sm=0 clamped\" (fx= (xf-ew 0 16 128 out 16) 1))"
+      "    (chk! \"ew_grid m=0 reject\" (fx= (xf-ew 108 0 128 out 16) 0))"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 352 0) (ffi-write-i64 pl 360 128)"
+      "    (chk! \"norm_fwd m=0 reject\" (fx= (xf-pnf pl 584) 1))"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 344 4294967296) (ffi-write-i64 pl 352 4294967296) (ffi-write-i64 pl 360 4) (ffi-write-i64 pl 368 32)"
+      "    (chk! \"attn b*h ovf reject\" (fx= (xf-pat pl 584) 1))"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 0) (ffi-write-i64 pl 344 4294967296) (ffi-write-i64 pl 352 4294967296) (ffi-write-i64 pl 360 4294967296)"
+      "    (chk! \"gemm v=0 ovf reject\" (fx= (xf-pgm pl 584) 1))"
+      "    (ffi-memset pl 0 584) (ffi-write-i64 pl 320 1) (ffi-write-i64 pl 344 -1)"
+      "    (chk! \"seq v=1 neg reject\" (fx= (xf-psq pl 584) 1))"
+      "    ;; 4. RoPE Dh=2, n_rot=3 parity (n_rot is 0..3 group count, independent of Dh)"
+      "    (ffi-memset pl 0 584)"
+      "    (ffi-write-i64 pl 0 1) (ffi-write-i64 pl 8 4096) (ffi-write-i64 pl 16 64) (ffi-write-i64 pl 24 0)"
+      "    (ffi-write-i64 pl 32 1) (ffi-write-i64 pl 40 8192) (ffi-write-i64 pl 48 64) (ffi-write-i64 pl 56 0)"
+      "    (ffi-write-i64 pl 64 1) (ffi-write-i64 pl 72 12288) (ffi-write-i64 pl 80 64) (ffi-write-i64 pl 88 0)"
+      "    (ffi-write-i64 pl 96 1) (ffi-write-i64 pl 104 16384) (ffi-write-i64 pl 112 64) (ffi-write-i64 pl 120 0)"
+      "    (ffi-write-i64 pl 128 1) (ffi-write-i64 pl 136 20480) (ffi-write-i64 pl 144 64) (ffi-write-i64 pl 152 0)"
+      "    (ffi-write-i64 pl 160 1) (ffi-write-i64 pl 168 24576) (ffi-write-i64 pl 176 64) (ffi-write-i64 pl 184 0)"
+      "    (ffi-write-i64 pl 192 1) (ffi-write-i64 pl 200 28672) (ffi-write-i64 pl 208 4) (ffi-write-i64 pl 216 0)"
+      "    (ffi-write-i64 pl 224 1) (ffi-write-i64 pl 232 32768) (ffi-write-i64 pl 240 4) (ffi-write-i64 pl 248 0)"
+      "    (ffi-write-i64 pl 344 1) (ffi-write-i64 pl 352 4) (ffi-write-i64 pl 360 2) (ffi-write-i64 pl 368 2)"
+      "    (ffi-write-i64 pl 376 3) (ffi-write-i64 pl 384 1) (ffi-write-i64 pl 392 4) (ffi-write-i64 pl 400 1) (ffi-write-i64 pl 408 4)"
+      "    (chk! \"rope Dh=2 n_rot=3 ok\" (and (fx= (xf-prp pl 584) 0) (fx= (ffi-read-i64-fx pl 504) 3) (fx= (ffi-read-i64-fx pl 512) 4)))"
+      "    (ffi-write-i64 pl 376 4) (chk! \"rope n_rot=4 reject\" (fx= (xf-prp pl 584) 1))"
+      "    (c-free buf) (c-free ht) (c-free ks) (c-free st) (c-free pr) (c-free out) (c-free sr) (c-free sp) (c-free lp) (c-free vp) (c-free pl))"
+      "  (print \"[OK] Hostile negative + 4097+ pool + O(N log N) trim + signed-zero + RoPE Dh=2/n_rot=3 tests\") t)"
+      "(def main () -> i64 (!io !ffi) (test-ck!) (test-xf!) (test-hostile!) (print \"W2D_DIRECT_CABI_OK\") 0)")
+    "\n"))
+
+;; C11 Clang UBSan host-integration & parity harness exercising real runtime functions
+;; under -fsanitize=undefined -fsanitize-trap=undefined.
+(def- ubsan-harness-src () -> str
+  (string-join
+    (list
+      "#define main rt_daemon_main"
+      "#include \"ext/ml/alien_ml_rt.c\""
+      "#undef main"
+      "#include <assert.h>"
+      "int main(void) {"
+      "  /* 1. Align / grid / sanitize / dlopen_is_absent / join_path / glibc / pool_mb / smem_opt parity */"
+      "  assert(rt_cuda_align_alloc(0) == 256 && rt_cuda_align_alloc(257) == 512 && rt_cuda_align_alloc(1048577) == 1048832);"
+      "  assert(rt_cuda_grid_1d(0, 256) == 1 && rt_cuda_grid_1d(257, 256) == 2 && rt_cuda_grid_1d_capped(1000000000ULL, 256) == 131072);"
+      "  char buf[64]; rt_cuda_sanitize_name(buf, sizeof(buf), \"H100 = SXM\\t5\"); assert(strcmp(buf, \"H100___SXM_5\") == 0);"
+      "  rt_cuda_sanitize_name(buf, sizeof(buf), \"\"); assert(strcmp(buf, \"cuda_device\") == 0);"
+      "  assert(rt_cuda_dlopen_is_absent(\"libcuda.so.1: cannot open shared object file: No such file or directory\"));"
+      "  assert(rt_cuda_dlopen_is_absent(\"Error loading shared library libcuda.so.1: No such file or directory\"));"
+      "  assert(!rt_cuda_dlopen_is_absent(\"libcuda.so.1: permission denied\"));"
+      "  assert(rt_cuda_join_path(buf, sizeof(buf), \"/usr/lib///\", 11, \"libcuda.so.1\") && strcmp(buf, \"/usr/lib/libcuda.so.1\") == 0);"
+      "  assert(rt_cuda_join_path(buf, sizeof(buf), \"\", 0, \"libcuda.so.1\") && strcmp(buf, \"./libcuda.so.1\") == 0);"
+      "  uint64_t mb = 0; assert(rt_cu_pool_parse_mb(\"4096\", &mb) && mb == 4096 && !rt_cu_pool_parse_mb(\"16777217\", &mb));"
+      "  uint32_t sm = 0; assert(rt_parse_smem_opt(\"smem=98304\", &sm) && sm == 98304u && !rt_parse_smem_opt(\"smem=-1\", &sm));"
+      "  /* 2. PTX entry param counting with comments and escaped strings */"
+      "  const char *ptx = \"// .entry fake(.param .u64 x)\\n.file 1 \\\"\\\\\\\".entry k()\\\"\\n/* .param .u32 z */\\n.visible .entry k(.param .u64 a, /* c */ .param .u32 b, .param .f32 c) { ret; }\";"
+      "  assert(rt_ptx_entry_param_count(ptx, \"k\") == 3 && rt_ptx_entry_param_count(ptx, \"fake\") == -1);"
+      "  /* 3. Kernel hash table insert/find/remove/rehash/free_rebuild parity */"
+      "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st);"
+      "  for (int i = 1; i <= 20; ++i) {"
+      "    RtKernel *k = &st->kernels[i]; k->in_use = true; k->id = i; k->is_ptx = (i & 1) != 0;"
+      "    snprintf(k->name, sizeof(k->name), \"kern_%d\", i);"
+      "    memset(k->code_sha, 'a' + (i % 16), 64); k->code_sha[64] = 0;"
+      "    k->bx = (uint32_t)(32 * i); k->by = 1; k->bz = 1; k->smem_bytes = (uint32_t)(i * 16);"
+      "    rt_kernel_ht_insert(st, i);"
+      "  }"
+      "  for (int i = 1; i <= 20; ++i) {"
+      "    RtKernel *k = &st->kernels[i];"
+      "    assert(rt_kernel_ht_find(st, 0ULL, k->is_ptx, k->name, k->bx, k->by, k->bz, k->smem_bytes, 0, NULL, k->code_sha) == i);"
+      "  }"
+      "  rt_kernel_ht_remove(st, 7); st->kernels[7].in_use = false;"
+      "  rt_kernel_free_rebuild(st); assert(st->kernel_count == 19 && st->kernel_bump == 20 && st->kernel_free_top == 1 && st->kernel_free_stack[0] == 7);"
+      "  rt_kernel_ht_rehash(st); assert(st->kernel_ht_used == 19);"
+      "  assert(rt_kernel_ht_find(st, 0ULL, st->kernels[12].is_ptx, st->kernels[12].name, st->kernels[12].bx, 1, 1, st->kernels[12].smem_bytes, 0, NULL, st->kernels[12].code_sha) == 12);"
+      "  /* 4. u32 magic division bit-exact parity across divisors 2..512 + 2^31 */"
+      "  int64_t divs[6] = {2, 3, 7, 13, 255, (1LL << 31)};"
+      "  for (int di = 0; di < 6; ++di) {"
+      "    CkStridedPlan sp; memset(&sp, 0, sizeof(sp));"
+      "    sp.mode = 1; sp.rank = 2; sp.src_numel = 1LL << 40; sp.out_numel = 1LL << 40;"
+      "    sp.dims[0] = divs[di]; sp.dims[1] = 16; sp.ist[0] = 32; sp.ist[1] = 1; sp.ost[0] = 48; sp.ost[1] = 1;"
+      "    assert(ck_as_plan_strided_copy((uint8_t *)&sp, (int64_t)sizeof(sp)) == 0 && sp.fast_path == 2);"
+      "    uint32_t dv = sp.d32[0], m = sp.mult32[0], sh2 = sp.sh2_32[0];"
+      "    uint32_t samples[6] = {0u, 1u, 7u, 1000003u, 0x7fffffffu, 0xffffffffu};"
+      "    for (int si = 0; si < 6; ++si) {"
+      "      uint32_t n = samples[si];"
+      "      uint32_t t1 = (uint32_t)(((uint64_t)m * (uint64_t)n) >> 32);"
+      "      uint32_t q = (t1 + ((n - t1) >> 1)) >> sh2;"
+      "      assert(q == n / dv);"
+      "    }"
+      "  }"
+      "  /* 5. All 34 XFORM verbs + 3 CUDA aliases match exact non-zero IDs */"
+      "  static const char *const k_verbs[] = {"
+      "    \"CUDA_BF16_GEMV\", \"XFORM_BF16_GEMV\", \"XFORM_RMSNORM_FWD\", \"CUDA_RMS_NORM_RESIDUAL\","
+      "    \"XFORM_RESIDUAL_RMSNORM_FWD\", \"XFORM_LAYERNORM_FWD\", \"XFORM_RMSNORM_BWD\", \"XFORM_SOFTMAX_FWD\","
+      "    \"XFORM_SOFTMAX_BWD\", \"XFORM_XENT_FWD_BWD\", \"XFORM_BIAS_ACT\", \"XFORM_GELU_FWD\", \"XFORM_ACT_BWD\","
+      "    \"XFORM_GELU_BWD\", \"CUDA_BF16_GATE_UP_SWIGLU\", \"XFORM_SWIGLU_FWD\", \"XFORM_SWIGLU_BWD\","
+      "    \"XFORM_ROPE_FWD\", \"XFORM_ROPE_BWD\", \"XFORM_KV_APPEND\", \"XFORM_DECODE_ATTN\", \"XFORM_EMBED_FWD\","
+      "    \"XFORM_EMBED_BWD\", \"XFORM_POS_ADVANCE\", \"XFORM_POS_SET\", \"XFORM_OPT_BEGIN\", \"XFORM_GRAD_SUMSQ\","
+      "    \"XFORM_ADAMW\", \"XFORM_CAST\", \"XFORM_ARGMAX\", \"XFORM_ZERO\", \"XFORM_GEMM\", \"XFORM_GEMM_SWIGLU\","
+      "    \"XFORM_ROPE_QKV_BSHD\", \"XFORM_STATIC_WEIGHTS\", \"XFORM_ATTN_FWD\", \"XFORM_ATTN_BWD\" };"
+      "  for (size_t vi = 0; vi < sizeof(k_verbs)/sizeof(k_verbs[0]); ++vi)"
+      "    assert(xf_as_match_verb((const uint8_t *)k_verbs[vi], (int64_t)strlen(k_verbs[vi])) > 0);"
+      "  assert(xf_as_match_verb((const uint8_t *)\"NOPE\", 4) == 0);"
+      "  /* 6. rt_xf_int, rt_xf_norm_geom, rt_xf_ew_grid, rt_cuda_xform_try_dispatch error-path check */"
+      "  int iv = 0; assert(rt_xf_int(\"1024\", 1, XF_MAX_DIM, &iv) && iv == 1024 && !rt_xf_int(\"0\", 1, 10, &iv));"
+      "  unsigned tpr = 0, rpb = 0, gx = 0, gy = 0;"
+      "  assert(rt_xf_norm_geom(4096, 512, &tpr, &rpb) && tpr == 512 && rpb == 1);"
+      "  st->cu.xform_sm_count = 108; rt_xf_ew_grid(st, 100, 256, &gx, &gy); assert(gx == 2 && gy == 100);"
+      "  char pay[64], ec[64], eb[256]; char *bad_toks[4] = {\"1\", \"0\", \"XFORM_ZERO\", \"0\"};"
+      "  assert(rt_cuda_xform_try_dispatch(st, \"XFORM_ZERO\", bad_toks, 4, pay, sizeof(pay), ec, eb, sizeof(eb)) == -1 && strcmp(ec, \"ERR_PARSE\") == 0);"
+      "  free(st);"
+      "  printf(\"W2D_UBSAN_HOST_OK\\n\"); return 0;"
+      "}")
+    "\n"))
+
+;; Compiles and runs the Clang UBSan host-integration harness when clang is available.
+(def- run-ubsan-host! ((tmp str) (ck-o str) (xf-o str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((clang (sh/which "clang")))
+    (if (null clang)
+      (progn (print "[SKIP] Clang UBSan host-integration check: clang not found") t)
+      (let* ((w2g-r (rtbuild/emit-ptx-overlays-into "." tmp "w2g"))
+             (w2b1-r (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
+             (w5a-r (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
+             (w3-r (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
+             (w1b-r (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
+             (w7a-r (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
+             (w7b-r (rtbuild/emit-ptx-overlays-into "." tmp "w7b"))
+             (w7c-r (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
+             (w9b-r (rtbuild/emit-ptx-overlays-into "." tmp "w9b"))
+             (w9a-r (rtbuild/emit-ptx-overlays-into "." tmp "w9a"))
+             (w6p-r (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan"))
+             (w7cf-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-cpufused"))
+             (w7co-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-cuda-ops"))
+             (w7rt-r (rtbuild/emit-ptx-overlays-into "." tmp "w7rt"))
+             (w7ta-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-tbe-ann"))
+             (w9c-r (rtbuild/emit-ptx-overlays-into "." tmp "w9c"))
+             (w8b-r (rtbuild/emit-ptx-overlays-into "." tmp "w8b-cuda-core"))
+             (w8a-r (rtbuild/emit-ptx-overlays-into "." tmp "w8a-cublas"))
+             (w8c-r (rtbuild/emit-ptx-overlays-into "." tmp "w8c-dist"))
+             (c9e-r (rtbuild/emit-ptx-overlays-into "." tmp "c9e"))
+             (w9d-r (rtbuild/emit-ptx-overlays-into "." tmp "dist-llm"))
+             (w8f-r (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
+             (w8e-r (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
+             (w7dl-r (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
+             (w10-r (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
+             (c7b-r (rtbuild/emit-ptx-overlays-into "." tmp "c7b-interact"))
+             (w8d-r (rtbuild/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep"))
+             (w10a-r (rtbuild/emit-ptx-overlays-into "." tmp "w10a-plan-p2"))
+             (w10b-r (rtbuild/emit-ptx-overlays-into "." tmp "w10b-path-cluster"))
+             (w11-r (rtbuild/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
+             (w10c-r (rtbuild/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt"))
+             (w10d-r (rtbuild/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
+             (c7a-r (rtbuild/emit-ptx-overlays-into "." tmp "c7a"))
+             (c8b-r (rtbuild/emit-ptx-overlays-into "." tmp "c8b"))
+             (_wg (chk! (cat "build W2G/W2B1/W5A/W3/W1B/W7A/W7B/W7C/W9B/W9A/W6-Plan/W7CF/W7CO/W7RT/W7TBEANN/W9C/W8B/W8A/W8C/C9E/W9D/W8F/W8E/W7DL/W10/C7B/W8D/W11/W10A/W10B/W10C/W10D/C7A/C8B leaves for UBSan host: " (str (cdr w2g-r)))
+                        (and (eq (car w2g-r) 'ok) (eq (car w2b1-r) 'ok) (eq (car w5a-r) 'ok) (eq (car w3-r) 'ok) (eq (car w1b-r) 'ok) (eq (car w7a-r) 'ok) (eq (car w7b-r) 'ok) (eq (car w7c-r) 'ok) (eq (car w9b-r) 'ok) (eq (car w9a-r) 'ok) (eq (car w6p-r) 'ok) (eq (car w7cf-r) 'ok) (eq (car w7co-r) 'ok) (eq (car w7rt-r) 'ok) (eq (car w7ta-r) 'ok) (eq (car w9c-r) 'ok) (eq (car w8b-r) 'ok) (eq (car w8a-r) 'ok) (eq (car w8c-r) 'ok) (eq (car c9e-r) 'ok) (eq (car w9d-r) 'ok) (eq (car w8f-r) 'ok) (eq (car w8e-r) 'ok) (eq (car w7dl-r) 'ok) (eq (car w10-r) 'ok) (eq (car c7b-r) 'ok) (eq (car w8d-r) 'ok) (eq (car w11-r) 'ok) (eq (car w10a-r) 'ok) (eq (car w10b-r) 'ok) (eq (car w10c-r) 'ok) (eq (car w10d-r) 'ok) (eq (car c7a-r) 'ok) (eq (car c8b-r) 'ok))))
+             (w2g-flags (append (cdr w2g-r) (append (cdr w2b1-r) (append (cdr w5a-r) (append (cdr w3-r) (append (cdr w1b-r) (append (cdr w7a-r) (append (cdr w7b-r) (append (cdr w7c-r) (append (cdr w9b-r) (append (cdr w9a-r) (append (cdr w6p-r) (append (cdr w7cf-r) (append (cdr w7co-r) (append (cdr w7rt-r) (append (cdr w7ta-r) (append (cdr w9c-r) (append (cdr w8b-r) (append (cdr w8a-r) (append (cdr w8c-r) (cdr c9e-r) (append (cdr w9d-r) (append (cdr w8f-r) (append (cdr w8e-r) (append (cdr w7dl-r) (append (cdr w10-r) (append (cdr c7b-r) (append (cdr w8d-r) (cdr w11-r) (cdr w10a-r) (cdr w10b-r) (cdr w10c-r) (cdr w10d-r) (cdr c7a-r) (cdr c8b-r))))))))))))))))))))))))))))
+             (csrc (sh/path-join tmp "w2d_ubsan.c"))
+             (exe (sh/path-join tmp "w2d_ubsan"))
+             (_w (write-file csrc (ubsan-harness-src)))
+             (cr (sh/exec-cmd (append (list (str clang) "-std=c11" "-O1" "-g" "-ffp-contract=off" "-fno-fast-math"
+                                            "-Wall" "-Wextra" "-Werror" "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                            "-DALIEN_ML_HAVE_W2D_LEAVES" "-I." "-Iext/ml" csrc ck-o xf-o)
+                                      (append w2g-flags (list "-o" exe "-pthread" "-ldl" "-lm"))) "")))
+        (chk! (cat "clang UBSan build failed: " (at cr 2)) (fx= (at cr 0) 0))
+        (let ((rr (sh/exec-cmd (list exe) "")))
+          (chk! (cat "clang UBSan run failed: " (at rr 1) (at rr 2))
+                (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2D_UBSAN_HOST_OK")))
+          (print "[OK] Clang -fsanitize=undefined -fsanitize-trap=undefined host-integration + parity")
+          t)))))
+
+;; Extracts .o object paths from a flag list.
+(def- pick-dot-o ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((s/ends-with (car xs) ".o") (pick-dot-o (cdr xs) (cons (car xs) acc)))
+    (t (pick-dot-o (cdr xs) acc))))
+
+;; True iff p is a regular non-symlink file (lstat S_IFREG).
+(def- regular-obj-p ((p str)) -> bool (!fs-ro)
+  (let ((ls (sys-lstat p)))
+    (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+
+;; Partitions xs into (in-dir . outside-dir) by whether each path contains needle.
+(def- partition-objs ((xs (list str)) (needle str) (in-acc (list str)) (out-acc (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null xs) (cons (reverse in-acc) (reverse out-acc)))
+    ((s/contains (car xs) needle) (partition-objs (cdr xs) needle (cons (car xs) in-acc) out-acc))
+    (t (partition-objs (cdr xs) needle in-acc (cons (car xs) out-acc)))))
+
+;; Verifies every .o path contains needle intact and exists as a regular file on disk.
+(def- all-objs-exist-with ((xs (list str)) (needle str)) -> bool (!fs-ro)
+  (cond
+    ((null xs) t)
+    ((and (s/contains (car xs) needle) (regular-obj-p (car xs))) (all-objs-exist-with (cdr xs) needle))
+    (t nil)))
+
+;; Verifies a plain-C standalone build of ext/ml/alien_ml_rt.c (no PTX or W2 leaf flags) boots `--backend cpu` cleanly,
+;; and verifies space-containing output directories survive rb/w2-leaf-flags without whitespace splitting.
+(def- run-standalone-and-space-tests! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((sdir (sh/path-join tmp "space dir"))
+         (_mk (sh/mkdir-p sdir))
+         (flags (rtbuild/w2-leaf-flags "." sdir))
+         (objs (pick-dot-o flags nil))
+         (w2b1 (rtbuild/emit-ptx-overlays-into "." tmp "w2b1"))
+         (w5a (rtbuild/emit-ptx-overlays-into "." tmp "w5a"))
+         (w3 (rtbuild/emit-ptx-overlays-into "." tmp "w3"))
+         (w1b (rtbuild/emit-ptx-overlays-into "." tmp "w1b"))
+         (w7a (rtbuild/emit-ptx-overlays-into "." tmp "w7a"))
+         (w7b (rtbuild/emit-ptx-overlays-into "." tmp "w7b"))
+         (w7c (rtbuild/emit-ptx-overlays-into "." tmp "w7c"))
+         (w9b (rtbuild/emit-ptx-overlays-into "." tmp "w9b"))
+         (w9a (rtbuild/emit-ptx-overlays-into "." tmp "w9a"))
+         (w6p (rtbuild/emit-ptx-overlays-into "." tmp "w6-plan"))
+         (w7cf (rtbuild/emit-ptx-overlays-into "." tmp "w7-cpufused"))
+         (w7co (rtbuild/emit-ptx-overlays-into "." tmp "w7-cuda-ops"))
+         (w7rt (rtbuild/emit-ptx-overlays-into "." tmp "w7rt"))
+         (w7ta (rtbuild/emit-ptx-overlays-into "." tmp "w7-tbe-ann"))
+         (w9c (rtbuild/emit-ptx-overlays-into "." tmp "w9c"))
+         (w8b (rtbuild/emit-ptx-overlays-into "." tmp "w8b-cuda-core"))
+         (w8a (rtbuild/emit-ptx-overlays-into "." tmp "w8a-cublas"))
+         (w8c (rtbuild/emit-ptx-overlays-into "." tmp "w8c-dist"))
+         (c9e (rtbuild/emit-ptx-overlays-into "." tmp "c9e"))
+         (w9d (rtbuild/emit-ptx-overlays-into "." tmp "dist-llm"))
+         (w8f (rtbuild/emit-ptx-overlays-into "." tmp "w8f"))
+         (w8e (rtbuild/emit-ptx-overlays-into "." tmp "w8e-io-ckpt"))
+         (w7dl (rtbuild/emit-ptx-overlays-into "." tmp "w7-dlpack-feat"))
+         (w10 (rtbuild/emit-ptx-overlays-into "." tmp "w10-hopper-flash"))
+         (c7b (rtbuild/emit-ptx-overlays-into "." tmp "c7b-interact"))
+         (w8d (rtbuild/emit-ptx-overlays-into "." tmp "w8d-nccl-tp-ep"))
+         (w10a (rtbuild/emit-ptx-overlays-into "." tmp "w10a-plan-p2"))
+         (w10b (rtbuild/emit-ptx-overlays-into "." tmp "w10b-path-cluster"))
+         (w11 (rtbuild/emit-ptx-overlays-into "." tmp "w11-cuda-dist-graph"))
+         (w10c (rtbuild/emit-ptx-overlays-into "." tmp "w10c-cuda-attn-opt"))
+         (w10d (rtbuild/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
+         (c7a (rtbuild/emit-ptx-overlays-into "." tmp "c7a"))
+         (c8b (rtbuild/emit-ptx-overlays-into "." tmp "c8b"))
+         (parts (partition-objs objs "/space dir/" nil nil))
+         (wave-objs (car parts))
+         (cpu-objs (cdr parts)))
+    (chk! "space-dir returned 128 leaf .o paths (127 wave leaves + 1 cached W1C CPU leaf)"
+          (fx= (len objs) 128))
+    (chk! "space-dir partitioned into exact 127 wave leaf .o paths inside space dir"
+          (and (fx= (len wave-objs) 127) (all-objs-exist-with wave-objs "/space dir/")))
+    (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
+          (and (fx= (len cpu-objs) 1)
+               (s/contains (car cpu-objs) "/cpu_leaves/")
+               (s/ends-with (car cpu-objs) "/rt_ops_plan_leaves.o")
+               (regular-obj-p (car cpu-objs))))
+    (chk! "w2b1+w5a+w3+w1b+w7a+w7b+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+c9e+w9d+w8f+w8e+w7dl+w10+c7b+w8d+w11+w10a+w10b+w10c+w10d+c7a+c8b leaves for standalone cpu daemon"
+          (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok)))
+    (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
+           (cr (sh/exec-cmd (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
+                                          "-Wall" "-Wextra" "-Werror" "ext/ml/alien_ml_rt.c")
+                                    (append (cdr w2b1)
+                                            (append (cdr w5a) (append (cdr w3) (append (cdr w1b) (append (cdr w7a) (append (cdr w7b) (append (cdr w7c) (append (cdr w9b) (append (cdr w9a) (append (cdr w6p) (append (cdr w7cf) (append (cdr w7co) (append (cdr w7rt) (append (cdr w7ta) (append (cdr w9c) (append (cdr w8b) (append (cdr w8a) (append (cdr w8c) (cdr c9e) (append (cdr w9d) (append (cdr w8f) (append (cdr w8e) (append (cdr w7dl) (append (append (cdr w10) (append (cdr c7b) (append (cdr w8d) (cdr w11) (cdr w10a) (cdr w10b) (cdr w10c) (cdr w10d) (cdr c7a) (cdr c8b)))) (list "-o" cpu-exe "-pthread" "-ldl" "-lm"))))))))))))))))))))))))) ""))
+           (_c (chk! (cat "plain-C standalone alien_ml_rt.c build failed: " (at cr 2)) (fx= (at cr 0) 0)))
+           (probe (sh/exec-cmd
+                    (list "/bin/sh" "-c"
+                          "\"$1\" --backend cpu >\"$2/out\" 2>\"$2/err\" & pid=$!; i=0; ready=''; while [ $i -lt 50 ]; do if [ -s \"$2/out\" ]; then ready=$(head -n 1 \"$2/out\"); break; fi; sleep 0.05; i=$((i+1)); done; kill -TERM $pid 2>/dev/null || true; wait $pid 2>/dev/null || true; printf '%s\n' \"$ready\""
+                          "--" cpu-exe tmp)
+                    "")))
+      (chk! (cat "plain-C standalone --backend cpu failed to emit READY cpu: " (at probe 1) (at probe 2))
+            (and (s/starts-with (at probe 1) "READY ") (s/contains (at probe 1) " cpu")))
+      ;; Symlinked build/alien -> sibling alien-compiler and sibling alien-ir-verify invalidate compute-rt-src-hash;
+      ;; build_fs_leaf_obj.aln fails closed when no executable native compiler exists.
+      (let* ((frep (sh/path-join tmp "fake_repo"))
+             (fsrc (sh/path-join frep "ext/ml"))
+             (fbld (sh/path-join frep "build"))
+             (tbin (sh/path-join tmp "tool_bin"))
+             (_m1 (sh/mkdir-p fsrc)) (_m2 (sh/mkdir-p fbld)) (_m3 (sh/mkdir-p tbin))
+             (_w0 (write-file (sh/path-join fsrc "alien_ml_rt.c") "int main(void){return 0;}\n"))
+             (_w1 (write-file (sh/path-join tbin "alien") "#!/bin/sh\nexit 0\n"))
+             (_w2 (write-file (sh/path-join tbin "alien-compiler") "comp-v1\n"))
+             (_w3 (write-file (sh/path-join tbin "alien-ir-verify") "ver-v1\n"))
+             (_ch (sh/exec-cmd (list "chmod" "+x" (sh/path-join tbin "alien")
+                                     (sh/path-join tbin "alien-compiler") (sh/path-join tbin "alien-ir-verify")) ""))
+             (_ln (sh/exec-cmd (list "ln" "-s" (sh/path-join tbin "alien") (sh/path-join fbld "alien")) ""))
+             (h1 (rtbuild/compute-rt-src-hash frep fsrc nil nil nil nil))
+             (_w4 (write-file (sh/path-join tbin "alien-compiler") "comp-v2\n"))
+             (h2 (rtbuild/compute-rt-src-hash frep fsrc nil nil nil nil))
+             (_w5 (write-file (sh/path-join tbin "alien-ir-verify") "ver-v2\n"))
+             (h3 (rtbuild/compute-rt-src-hash frep fsrc nil nil nil nil))
+             ;; Keep alien-compiler intact so chmod 0645 on alien-ir-verify is the sole change between h3 and h4.
+             (_c0645 (sh/exec-cmd (list "chmod" "0645" (sh/path-join tbin "alien-ir-verify")) ""))
+             (h4 (rtbuild/compute-rt-src-hash frep fsrc nil nil nil nil))
+             (_rm (sys-unlink (sh/path-join tbin "alien-compiler")))
+             (fc (sh/exec-cmd (list "bash" "-c"
+                                    "printf() { echo PWNED; }; export -f printf; PATH=/usr/bin:/bin exec \"$@\""
+                                    "--" (find-tool "alien-run") "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                    "--repo-root" frep "--alien" (sh/path-join fbld "alien")
+                                    "--src" "ext/ml/kernels/rt_w2g_pretrain_leaves.aln"
+                                    "--quoted-def" "xa-w2gp-layout-src" "--out" (sh/path-join tmp "nc.o")) "")))
+        (chk! "symlinked alien sibling compiler change invalidates compute-rt-src-hash" (not (equal h1 h2)))
+        (chk! "symlinked alien sibling verifier change invalidates compute-rt-src-hash" (not (equal h2 h3)))
+        (chk! "chmod 0645 on owned sibling verifier alone changes compute-rt-src-hash" (not (equal h3 h4)))
+        (chk! "build_fs_leaf_obj fails closed when native compiler missing (immune to exported printf)"
+              (and (not (fx= (at fc 0) 0)) (s/contains (cat (at fc 1) (at fc 2)) "native compiler"))))
+      (print "[OK] Plain-C standalone --backend cpu boot + space-in-dir + symlink/0645 compiler/verifier hash + fail-closed")
+      t)))
+
+;; Main entrypoint: builds & audits both leaves, runs direct Pure-Alien C-ABI driver and Clang UBSan host test.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((tmp (sh/mktemp-dir "m18_w2d_fs_"))
+         (_chk (chk! "mktemp-dir failed" (stringp tmp)))
+         (tr (xa-try (lambda () -> i64
+                       (let* ((ck-o (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_cuda_kernels_leaves.aln"
+                                      "xa-ck-layout-src,xa-ck-util-src,xa-ck-str-src,xa-ck-hwcaps-src,xa-ck-ldcache-src,xa-ck-ptx-src,xa-ck-hash-src,xa-ck-ht-src,xa-ck-smem-src,xa-ck-launch-src,xa-ck-half-src,xa-ck-strided-src,xa-ck-vec-src"
+                                      "rt_cuda_kernels_leaves.o"))
+                              (xf-o (build-and-audit-leaf!
+                                      tmp "ext/ml/kernels/rt_cuda_xform_leaves.aln"
+                                      "xa-xf-layout-src,xa-xf-util-src,xa-xf-geom-src,xa-xf-verb-src,xa-xf-arg-src,xa-xf-norm-src,xa-xf-norm-bwd-src,xa-xf-swiglu-src,xa-xf-elem-src,xa-xf-seq-a-src,xa-xf-seq-b-src,xa-xf-opt-attn-src,xa-xf-gemm-src"
+                                      "rt_cuda_xform_leaves.o"))
+                              (_so (audit-so-no-leaks! (list ck-o xf-o)))
+                              (drv-src (sh/path-join tmp "w2d_drv.aln"))
+                              (drv-o (sh/path-join tmp "w2d_drv.o"))
+                              (drv-exe (sh/path-join tmp "w2d_drv"))
+                              (_w (write-file drv-src (cat (driver-preamble) "\n" (driver-kernels-src) "\n" (driver-xform-src) "\n" (driver-hostile-src) "\n")))
+                              (al (find-tool "alien"))
+                              (cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
+                              (_cc (chk! "C compiler required for link" (stringp cc)))
+                              (cr (sh/exec-cmd (list al "-O2" "--lib-dir" "lib" "--file" drv-src "--out-obj" drv-o) ""))
+                              (_c1 (chk! (cat "compile direct C-ABI driver: " (at cr 1) (at cr 2)) (fx= (at cr 0) 0)))
+                              (lr (sh/exec-cmd (list (str cc) drv-o ck-o xf-o "-o" drv-exe "-lm" "-lpthread") "")))
+                         (chk! (cat "link direct C-ABI driver: " (at lr 1) (at lr 2)) (fx= (at lr 0) 0))
+                         (let ((rr (sh/exec-cmd (list drv-exe) "")))
+                           (print (s/rstrip-nl (at rr 1)))
+                           (chk! (cat "direct C-ABI driver failed: " (at rr 2))
+                                 (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W2D_DIRECT_CABI_OK"))))
+                         (run-ubsan-host! tmp ck-o xf-o)
+                         (run-standalone-and-space-tests! tmp (str cc))
+                         (print "M18_W2D_KERNELS_XFORM_FS_OK")
+                         0)))))
+    (sh/rm-rf tmp)
+    (if (eq (at tr 0) 'ok) (at tr 1) (error (str (at tr 1))))))

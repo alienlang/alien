@@ -1,0 +1,48 @@
+;;; tests/ml/llm/multimodal/m14_vit_splitk_mock_s.aln -- Freestanding Typed Alien-S mock cuBLASLt, CUDA event, and clock
+;;; callbacks for the ViT split-K guard C-ABI test (zero GC, zero libc, zero FPU, zero UND symbols).
+;;; Every leaf takes the caller-owned mock block as a bounds-checked `(slice u8 mut)` of u64 words:
+;;;   0 now ns, 8 matmul step ns, 16 sync step ns, 24 deadline ns, 32 matmuls, 40 matmuls at/after
+;;;   deadline, 48 failing algo tag, 56 elapsed ms f32 bits, 64 splitK, 72 reduction scheme,
+;;;   80 splitK status, 88 reduction status, 96 splitK size written, 104 reduction size written.
+
+;; Mock algo config getter: status, u32 value, and sizeWritten per attribute (2 splitK, 3 reduction; else 7).
+(def vitm_cfg ((m (slice u8 mut)) (attr i64) (buf (ptr u32 mut)) (n i64) (w (ptr u64 mut))) -> i64
+  (if (or (< attr 2) (> attr 3)) (return 7))
+  (let* ((o i64 (shl (- attr 2) 3))
+         (st i64 (load-u64 m (+ 80 o))))
+    (if (!= st 0) (return st))
+    (if (and (not (ptr-null? buf)) (>= n 4))
+      (ptr-put-u32! buf 0 (bit-and (load-u64 m (+ 64 o)) 4294967295)))
+    (if (not (ptr-null? w)) (ptr-put-u64! w 0 (load-u64 m (+ 96 o))))
+    (return 0)))
+
+;; Mock monotonic clock returning the simulated now in ns.
+(def vitm_clk ((m (slice u8 mut))) -> i64
+  (return (load-u64 m 0)))
+
+;; Mock matmul: counts launches (and launches at/after a live deadline), advances the clock, and
+;; returns cuBLAS status 13 when the algo tag (data[0]) equals the non-zero failing tag.
+(def vitm_mm ((m (slice u8 mut)) (algo (ptr u64))) -> i64
+  (let ((now i64 (load-u64 m 0))
+        (dl i64 (load-u64 m 24))
+        (ftag i64 (load-u64 m 48)))
+    (if (and (> dl 0) (>= now dl)) (put-u64! m 40 (+ (load-u64 m 40) 1)))
+    (put-u64! m 32 (+ (load-u64 m 32) 1))
+    (put-u64! m 0 (+ now (load-u64 m 8)))
+    (if (and (!= ftag 0) (not (ptr-null? algo)) (= (ptr-load-u64 algo 0) ftag)) (return 13))
+    (return 0)))
+
+;; Mock cuEventRecord: succeeds (0) on a full 112-byte mock block, else CUDA error 1.
+(def vitm_rec ((m (slice u8 mut))) -> i64
+  (if (< (len m) 112) (return 1))
+  (return 0))
+
+;; Mock cuEventSynchronize: advances the simulated clock by the sync step.
+(def vitm_sync ((m (slice u8 mut))) -> i64
+  (put-u64! m 0 (+ (load-u64 m 0) (load-u64 m 16)))
+  (return 0))
+
+;; Mock cuEventElapsedTime: stores the configured f32 elapsed-ms bits into ms.
+(def vitm_elapsed ((m (slice u8 mut)) (ms (ptr u32 mut))) -> i64
+  (ptr-put-u32! ms 0 (bit-and (load-u64 m 56) 4294967295))
+  (return 0))

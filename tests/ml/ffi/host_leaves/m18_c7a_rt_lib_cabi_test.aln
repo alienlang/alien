@@ -1,0 +1,1281 @@
+;;; tests/ml/ffi/host_leaves/m18_c7a_rt_lib_cabi_test.aln
+;;; Pure-Alien C-ABI differential, regression, hostile-slice, and 512-round fuzz suite
+;;; for all 16 freestanding Typed Alien-S leaves in ext/ml/kernels/rt_lib_ffi_leaves.aln
+;;; plus shared decimal formatter/parser parity via ext/ml/kernels/rt_common_leaves.aln.
+;;;
+;;; Compiled with `build/alien -O2 --out-obj` and linked directly against rt_lib_ffi_leaves.o
+;;; and rt_common_leaves.o (run both directly and under Valgrind Memcheck in m18_c7a_rt_lib_fs_test.aln).
+;;;
+;;; Note: `ref-parse-handles` intentionally rejects decimal tokens overflowing
+;;; UINT64_MAX with RT_FFI_E_RPC (-5), documenting the intentional overflow-hardening of
+;;; `c7a_ffi_parse_handles` over base C's unchecked `v * 10u + d` wrap.
+
+(import str :as s)
+
+;; ---------------------------------------------------------------------------
+;; libc & 16 freestanding c7a_ffi_* leaf C-ABI bindings
+;; ---------------------------------------------------------------------------
+
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-memcmp "memcmp" ((a c-ptr) (b c-ptr) (n u64)) -> i32)
+
+(extern-c lf-code-status "c7a_ffi_code_status" ((s c-ptr) (n i64) (is-gpu i64)) -> i64)
+(extern-c lf-backend-kind "c7a_ffi_backend_kind" ((s c-ptr) (n i64)) -> i64)
+(extern-c lf-shm-verb "c7a_ffi_shm_verb_kind" ((s c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-parse-resp "c7a_ffi_parse_internal_resp" ((s c-ptr) (n i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-parse-handles "c7a_ffi_parse_handles"
+          ((s c-ptr) (n i64) (hs c-ptr) (hsn i64) (cap i64) (on c-ptr) (onn i64)) -> i64)
+(extern-c lf-fmt-paged-attn "c7a_ffi_fmt_paged_attn"
+          ((dst c-ptr) (dn i64) (hs c-ptr) (hsn i64) (phase i64) (nnew i64)
+           (batch i64) (nh i64) (nkvh i64) (maxb i64) (causal i64) (sbits i64)) -> i64)
+(extern-c lf-fmt-qgemm "c7a_ffi_fmt_qgemm"
+          ((dst c-ptr) (dn i64) (mode c-ptr) (ml i64) (a u64) (qw u64) (sc u64)
+           (m i64) (n i64) (k i64)) -> i64)
+(extern-c lf-fill-view "c7a_ffi_fill_view"
+          ((out c-ptr) (on i64) (hp i64) (dp i64) (h i64) (numel i64) (nb i64)
+           (dt i64) (eb i64) (cu i64) (dev i64) (ro i64)) -> i64)
+(extern-c lf-dlpack-plan "c7a_ffi_dlpack_export_plan"
+          ((dt i64) (eb i64) (numel i64) (fl i64) (dev i64) (dptr i64)
+           (ndim i64) (sh c-ptr) (shn i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-async-dma "c7a_ffi_async_dma_plan" ((nb i64) (cap-st i64) (sf i64)) -> i64)
+(extern-c lf-validate-args "c7a_ffi_validate_args"
+          ((op i64) (pid i64) (ns i64) (ni i64) (mo i64) (ps i64) (fl i64) (pm i64)) -> i64)
+(extern-c lf-cg-out "c7a_ffi_plan_check_cg_out"
+          ((sdt i64) (snm i64) (snb i64) (cdt i64) (cnm i64) (cnb i64)) -> i64)
+(extern-c lf-ctx-find "c7a_ffi_ctx_find_slot"
+          ((ctxs c-ptr) (cn i64) (mctx i64) (live i64) (h i64)) -> i64)
+(extern-c lf-create-check "c7a_ffi_create_check"
+          ((ctxs c-ptr) (cn i64) (mctx i64) (sg i64) (slive i64) (nsid i64)
+           (fk i64) (out c-ptr) (on i64)) -> i64)
+(extern-c lf-pinned-prep "c7a_ffi_pinned_prep_cleanup"
+          ((ents c-ptr) (en i64) (cnt i64) (sid u64) (mo i64) (ok c-ptr) (okn i64)) -> i64)
+(extern-c lf-pinned-find "c7a_ffi_pinned_find"
+          ((ents c-ptr) (en i64) (cnt i64) (ptr u64) (sid u64)) -> i64)
+(extern-c cmn-fmt-u64 "cmn_as_fmt_u64" ((dst c-ptr) (dn i64) (v u64)) -> i64)
+(extern-c cmn-parse-u64 "cmn_as_parse_u64" ((s c-ptr) (sn i64) (out c-ptr) (on i64)) -> i64)
+
+;; ---------------------------------------------------------------------------
+;; Buffer & assertion helpers
+;; ---------------------------------------------------------------------------
+
+;; Aborts with a tagged failure message when ok is false.
+(def- chk! ((msg str) (ok bool)) -> bool !io
+  (if ok t (error (cat "C7A_CABI_FAIL: " msg))))
+
+;; Writes bytes txt[i..n) into native buffer p and appends a terminating NUL byte.
+(def- write-str-loop ((p int) (txt str) (i i64) (n i64)) -> int !ffi
+  (if (fx>= i n)
+    (progn (ffi-write-u8 p n 0) p)
+    (progn (ffi-write-u8 p i (byte txt i)) (write-str-loop p txt (fx+ i 1) n))))
+
+;; Copies txt plus a trailing NUL byte into native buffer p and returns p.
+(def- write-str! ((p int) (txt str)) -> int !ffi
+  (write-str-loop p txt 0 (len txt)))
+
+;; Reads bytes p[i..n) into an Alien string via an accumulator list.
+(def- read-str-loop ((p int) (i i64) (n i64) (acc (list str))) -> str !ffi
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (read-str-loop p (fx+ i 1) n (cons (bytes-byte (ffi-read-u8 p i)) acc))))
+
+;; Reads n bytes from native buffer p into an Alien string.
+(def- read-str ((p int) (n i64)) -> str !ffi
+  (read-str-loop p 0 n nil))
+
+;; True when every byte in p[from..to) equals expected canary byte val.
+(def- check-bytes-eq ((p int) (from i64) (to i64) (val i64)) -> bool !ffi
+  (cond
+    ((fx>= from to) t)
+    ((fx= (ffi-read-u8 p from) val) (check-bytes-eq p (fx+ from 1) to val))
+    (t nil)))
+
+;; Formats the low 32 bits of v as an 8-character lowercase hexadecimal string.
+(def- hex-u32 ((v i64)) -> str
+  (let* ((hex "0123456789abcdef")
+         (go (lambda (self sh acc)
+               (if (fx< sh 0)
+                 (bytes-concat (reverse acc))
+                 (let ((nib (fxand (fxshr v sh) 15)))
+                   (self self (fx- sh 4) (cons (bytes-byte (byte hex nib)) acc)))))))
+    (go go 28 nil)))
+
+;; Deterministic 64-bit xorshift64 PRNG over u64.
+(def- xnext ((s int)) -> int
+  (let* ((x1 (u64-xor s (u64-shl s 13)))
+         (x2 (u64-xor x1 (u64-shr x1 7))))
+    (u64-xor x2 (u64-shl x2 17))))
+
+;; Narrows a verified fixnum integer to i64, defaulting to 0 otherwise.
+(def- int->fx ((v int)) -> i64
+  (if (fixnump v) v 0))
+
+;; Reduces u64 value x modulo positive fixnum m.
+(def- u64-mod-fx ((x int) (m i64)) -> i64
+  (int->fx (u64->i64 (u64-rem x (u64 m)))))
+
+;; Formats an unsigned 64-bit integer x as base-10 ASCII digits.
+(def- u64-to-dec ((x int)) -> str
+  (if (u64= x (u64 0))
+    "0"
+    (let ((go (lambda (self v acc)
+                (if (u64= v (u64 0))
+                  (bytes-concat acc)
+                  (let ((d (int->fx (u64->i64 (u64-rem v (u64 10))))))
+                    (self self (u64-div v (u64 10)) (cons (bytes-byte (fx+ 48 d)) acc)))))))
+      (go go x nil))))
+
+;; Reinterprets u64 bit pattern x as a signed 64-bit integer.
+(def- i64-from-u64 ((x int)) -> int
+  (u64->i64 x))
+
+;; Truncates integer v to a sign-extended 32-bit value matching C int32_t wrap.
+(def- mask-i32 ((v int)) -> i64
+  (let ((u (mod v 4294967296)))
+    (int->fx (if (>= u 2147483648) (- u 4294967296) u))))
+
+;; ---------------------------------------------------------------------------
+;; Pure-Alien reference oracles (matching base C, with UINT64_MAX overflow rejection)
+;; ---------------------------------------------------------------------------
+
+;; Reference oracle mapping daemon error code strings to RT_FFI_E_* status codes.
+(def- ref-code-status ((txt str) (is-gpu i64)) -> i64
+  (cond
+    ((equal txt "ERR_SESSION_POISONED") -10)
+    ((equal txt "ERR_STALE_HANDLE") -7)
+    ((equal txt "ERR_OOM") -6)
+    ((and (not (fx= is-gpu 0)) (equal txt "ERR_INVALID_ARG")) -1)
+    ((and (not (fx= is-gpu 0)) (or (equal txt "ERR_UNSUPPORTED") (equal txt "ERR_CAPTURE"))) -9)
+    ((and (not (fx= is-gpu 0)) (equal txt "ERR_CUDA")) -11)
+    (t -5)))
+
+;; Reference oracle mapping backend name strings to numeric backend kinds.
+(def- ref-backend-kind ((txt str)) -> i64
+  (cond
+    ((equal txt "auto") 0)
+    ((equal txt "cpu") 1)
+    ((equal txt "cuda") 2)
+    ((equal txt "vulkan") 3)
+    (t -1)))
+
+;; Strict decimal u64 parser (0..UINT64_MAX); returns (cons ok u64-val).
+(def- ref-parse-u64 ((txt str)) -> (pair bool int)
+  (let ((n (len txt)))
+    (if (fx= n 0)
+      (cons nil (u64 0))
+      (let* ((lim (u64 1844674407370955161))
+            (go (lambda (self i v)
+                  (if (fx>= i n)
+                    (cons t v)
+                    (let ((d (fx- (byte txt i) 48)))
+                      (cond
+                        ((or (fx< d 0) (fx> d 9)) (cons nil (u64 0)))
+                        ((or (u64> v lim) (and (u64= v lim) (fx> d 5))) (cons nil (u64 0)))
+                        (t (self self (fx+ i 1) (u64+ (u64* v (u64 10)) (u64 d))))))))))
+        (go go 0 (u64 0))))))
+
+;; True when byte c is ASCII space or horizontal tab.
+(def- ws-tab-p ((c i64)) -> bool
+  (or (fx= c 32) (fx= c 9)))
+
+;; Advances p past ASCII spaces and horizontal tabs in txt[p..n).
+(def- skip-ws ((txt str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (ws-tab-p (byte txt p))) (skip-ws txt (fx+ p 1) n) p))
+
+;; Advances p past bytes that are neither ASCII space nor horizontal tab in txt[p..n).
+(def- skip-nonws ((txt str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (not (ws-tab-p (byte txt p)))) (skip-nonws txt (fx+ p 1) n) p))
+
+;; Only uppercase ASCII letters, digits and interior underscores are valid after SHM_.
+(def- ref-shm-tail ((txt str) (p i64) (end i64)) -> bool
+  (if (fx= p end)
+    (not (fx= (byte txt (fx- p 1)) 95))
+    (let ((c (byte txt p)))
+      (and (or (and (fx>= c 65) (fx<= c 90)) (and (fx>= c 48) (fx<= c 57)) (fx= c 95))
+           (ref-shm-tail txt (fx+ p 1) end)))))
+
+;; Returns (cons kind req-id-u64).
+(def- ref-shm-verb ((txt str)) -> (pair i64 int)
+  (let* ((n (len txt))
+         (s0 (skip-ws txt 0 n)) (e0 (skip-nonws txt s0 n))
+         (s1 (skip-ws txt e0 n)) (e1 (skip-nonws txt s1 n))
+         (s2 (skip-ws txt e1 n)) (e2 (skip-nonws txt s2 n)))
+    (if (or (fx>= s0 n) (fx>= s1 n) (fx>= s2 n)
+            (not (equal (sub txt s0 e0) "V1"))
+            (fx> (fx- e2 s2) 64) (not (s/starts-with (sub txt s2 e2) "SHM_"))
+            (not (ref-shm-tail txt (fx+ s2 4) e2)))
+      (cons 0 (u64 0))
+      (let ((pr (ref-parse-u64 (sub txt s1 e1))))
+        (if (car pr) (cons 1 (cdr pr)) (cons 2 (u64 0)))))))
+
+;; Advances p past ASCII decimal digits in txt[p..n).
+(def- skip-digits ((txt str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (fx>= (byte txt p) 48) (fx<= (byte txt p) 57))
+    (skip-digits txt (fx+ p 1) n)
+    p))
+
+;; Advances p past ASCII space bytes in txt[p..n).
+(def- skip-sp ((txt str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (fx= (byte txt p) 32)) (skip-sp txt (fx+ p 1) n) p))
+
+;; Advances p past non-space bytes in txt[p..n).
+(def- skip-nonsp ((txt str) (p i64) (n i64)) -> i64
+  (if (and (fx< p n) (not (fx= (byte txt p) 32))) (skip-nonsp txt (fx+ p 1) n) p))
+
+;; Returns (vec rc trimmed-len payload-off).
+(def- ref-parse-resp ((txt str)) -> (vec i64)
+  (let* ((n0 (len txt))
+         (n (if (and (fx> n0 0) (fx= (byte txt (fx- n0 1)) 10)) (fx- n0 1) n0)))
+    (cond
+      ((and (fx>= n 3) (equal (sub txt 0 3) "OK "))
+       (let ((p (skip-sp txt (skip-digits txt 3 n) n)))
+         (vec 0 n p)))
+      ((and (fx>= n 4) (equal (sub txt 0 4) "ERR "))
+       (let* ((p1 (skip-sp txt (skip-nonsp txt 4 n) n))
+              (p2 (skip-sp txt (skip-nonsp txt p1 n) n))
+              (ce (skip-nonsp txt p2 n)))
+         (vec (ref-code-status (sub txt p2 ce) 0) n p2)))
+      (t (vec -5 n -1)))))
+
+;; Intentional UINT64_MAX overflow rejection: unlike base C's unchecked v * 10u + d,
+;; c7a_ffi_parse_handles rejects decimal handle tokens exceeding UINT64_MAX with RT_FFI_E_RPC (-5).
+;; Returns (cons rc parsed-u64-list).
+(def- ref-parse-handles ((txt str) (cap i64)) -> (pair i64 (list int))
+  (let* ((n (len txt))
+         (go (lambda (self p acc cnt)
+               (let ((s0 (skip-sp txt p n)))
+                 (if (fx>= s0 n)
+                   (cons 0 (reverse acc))
+                   (let* ((e0 (skip-nonsp txt s0 n))
+                          (pr (ref-parse-u64 (sub txt s0 e0))))
+                     (cond
+                       ((not (car pr)) (cons -5 nil))
+                       ((fx>= cnt cap) (cons -4 nil))
+                       (t (self self e0 (cons (cdr pr) acc) (fx+ cnt 1))))))))))
+    (go go 0 nil 0)))
+
+;; Reference oracle for async DMA upload/download execution path selection.
+(def- ref-async-dma ((nb i64) (cap-st i64) (sf i64)) -> i64
+  (cond
+    ((fx= (fxand sf 1) 0) 0)
+    ((fx> cap-st 0) -1)
+    ((fx< cap-st 0) -2)
+    ((or (not (fx= (fxand sf 2) 0))
+         (not (fx= (fxand sf 4) 0))
+         (not (fx= (fxand sf 8) 0))
+         (and (not (fx= (fxand sf 16) 0)) (fx= (fxand sf 32) 0))) -3)
+    ((fx= nb 0) 0)
+    ((not (fx= (fxand sf 64) 0)) 1)
+    (t 2)))
+
+;; Reference oracle for pre-lock plan and multi-I/O argument validation.
+(def- ref-validate-args ((op i64) (pid i64) (ns i64) (ni i64) (mo i64) (ps i64) (fl i64) (pm i64)) -> i64
+  (cond
+    ((or (fx= op 4) (fx= op 5) (fx= op 6))
+     (cond
+       ((or (fx< ni 0) (fx> ni 4096)) -1)
+       ((and (fx> ni 0) (let ((need (if (fx= op 4) 15 7))) (not (fx= (fxand pm need) need)))) -2)
+       (t 0)))
+    ((fx= op 0)
+     (if (or (fx< ni 0) (fx> ni 4096) (fx< ns 0) (fx> ns 4096) (fx< mo 0)
+             (and (fx> ni 0) (fx= (fxand pm 1) 0))
+             (and (fx> ns 0) (fx= (fxand pm 2) 0))
+             (and (fx> mo 0) (fx= (fxand pm 4) 0))
+             (fx= (fxand pm 8) 0))
+       -1 0))
+    ((or (fx< op 1) (fx> op 3) (fx<= pid 0) (fx< ni 0) (fx> ni 4096) (fx< mo 0) (fx> mo 4096)
+         (and (fx> ni 0) (fx= (fxand pm 1) 0))
+         (and (fx> mo 0) (fx= (fxand pm 4) 0))
+         (fx= (fxand pm 8) 0)
+         (not (fx= (fxand fl -8) 0)))
+     -1)
+    ((and (fx= op 2) (or (fx<= ns 0) (fx> ns 1000000) (and (not (fx= ps 0)) (not (fx= ps 1))))) -1)
+    ((and (fx= op 3)
+          (or (and (fx> ni 0) (not (fx= (fxand pm 2) 0)) (fx= (fxand pm 16) 0))
+              (and (fx> mo 0) (not (fx= (fxand pm 32) 0)) (fx= (fxand pm 64) 0)))) -1)
+    (t 0)))
+
+;; Reference DLPack export planner matching base C precedence (refs overflow -9 BEFORE stride overflow -10).
+;; Returns (cons rc prod).
+(def- ref-dlpack-rc ((dt i64) (es i64) (numel int) (fl i64) (ndim i64) (dims (list int))) -> (pair i64 int)
+  (cond
+    ((or (fx< ndim 0) (fx> ndim 8)) (cons -1 0))
+    ((or (fx< dt 0) (fx> dt 9) (fx<= es 0) (fx> es 8)) (cons -2 0))
+    ((not (fx= (fxand fl 1) 0)) (cons -3 0))
+    ((not (fx= (fxand fl 2) 0)) (cons -4 0))
+    ((not (fx= (fxand fl 4) 0)) (cons -5 0))
+    ((not (fx= (fxand fl 8) 0)) (cons -6 0))
+    (t
+     (let* ((prod-r (let ((go (lambda (self rem acc)
+                                (if (null rem)
+                                  (cons t acc)
+                                  (let ((d (car rem)))
+                                    (if (< d 0)
+                                      (cons nil 0)
+                                      (let ((p (* acc d)))
+                                        (if (> p 9223372036854775807)
+                                          (cons nil 0)
+                                          (self self (cdr rem) p)))))))))
+                      (go go dims 1))))
+       (cond
+         ((not (car prod-r)) (cons -7 0))
+         ((not (= (cdr prod-r) numel)) (cons -8 (cdr prod-r)))
+         ((not (fx= (fxand fl 16) 0)) (cons -9 (cdr prod-r)))
+         (t
+          (let ((stride-ok (let ((go (lambda (self k st)
+                                       (if (fx<= k 0)
+                                         t
+                                         (let* ((dk (nth k dims))
+                                                (f (if (> dk 1) dk 1))
+                                                (ns (* st f)))
+                                           (if (> ns 9223372036854775807)
+                                             nil
+                                             (self self (fx- k 1) ns)))))))
+                             (go go (fx- ndim 1) es))))
+            (if stride-ok (cons 0 (cdr prod-r)) (cons -10 (cdr prod-r))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Unit, edge, SIGILL, precedence, and hostile-slice tests across all 16 leaves
+;; ---------------------------------------------------------------------------
+
+;; Verifies c7a_ffi_code_status against the reference oracle for both CPU and GPU modes.
+(def- check-code-status-list! ((buf int) (codes (list str))) -> bool (!io !ffi)
+  (if (null codes)
+    t
+    (let* ((c (car codes))
+           (n (len c)))
+      (write-str! buf c)
+      (chk! (cat "code_status cpu " c) (fx= (lf-code-status buf n 0) (ref-code-status c 0)))
+      (chk! (cat "code_status gpu " c) (fx= (lf-code-status buf n 1) (ref-code-status c 1)))
+      (check-code-status-list! buf (cdr codes)))))
+
+;; Verifies c7a_ffi_backend_kind against the reference oracle across candidate backend names.
+(def- check-backend-list! ((buf int) (bes (list str))) -> bool (!io !ffi)
+  (if (null bes)
+    t
+    (let* ((b (car bes)) (n (len b)))
+      (write-str! buf b)
+      (chk! (cat "backend_kind " b) (fx= (lf-backend-kind buf n) (ref-backend-kind b)))
+      (check-backend-list! buf (cdr bes)))))
+
+;; Verifies c7a_ffi_shm_verb_kind classification and extracted request IDs against the oracle.
+(def- check-shm-list! ((buf int) (out int) (xs (list str))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (n (len x))
+           (_w (write-str! buf x))
+           (_clear (c-memset out 165 (u64 8)))
+           (got (lf-shm-verb buf n out 8))
+           (ref (ref-shm-verb x)))
+      (chk! (cat "shm_verb " x)
+            (and (fx= got (car ref))
+                 (if (fx= got 1) (u64= (ffi-read-u64 out 0) (cdr ref)) (check-bytes-eq out 0 8 165))))
+      (check-shm-list! buf out (cdr xs)))))
+
+;; Verifies c7a_ffi_parse_internal_resp status, trimmed length, and payload offset against the oracle.
+(def- check-resp-list! ((buf int) (out int) (xs (list str))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (n (len x))
+           (_w (write-str! buf x))
+           (got (lf-parse-resp buf n out 16))
+           (ref (ref-parse-resp x)))
+      (chk! (cat "parse_internal_resp " x)
+            (and (fx= got (at ref 0))
+                 (fx= (ffi-read-i64 out 0) (at ref 1))
+                 (fx= (ffi-read-i64 out 8) (at ref 2))))
+      (check-resp-list! buf out (cdr xs)))))
+
+;; True when consecutive u64 entries in native buffer p match expected list xs starting at index i.
+(def- check-u64-buf-eq ((p int) (xs (list int)) (i i64)) -> bool !ffi
+  (cond
+    ((null xs) t)
+    ((u64= (ffi-read-u64 p (fx* i 8)) (car xs))
+     (check-u64-buf-eq p (cdr xs) (fx+ i 1)))
+    (t nil)))
+
+;; Verifies c7a_ffi_parse_handles return codes, output counts, and parsed handle arrays against the oracle.
+(def- check-hlist! ((buf int) (hs int) (on int) (xs (list str))) -> bool (!io !ffi)
+  (if (null xs)
+    t
+    (let* ((x (car xs)) (n (len x))
+           (_w (write-str! buf x))
+           (got (lf-parse-handles buf n hs 32 4 on 8))
+           (ref (ref-parse-handles x 4)))
+      (chk! (cat "parse_handles " x)
+            (and (fx= got (car ref))
+                 (if (fx= got 0)
+                   (and (u64= (ffi-read-u64 on 0) (u64 (len (cdr ref))))
+                        (check-u64-buf-eq hs (cdr ref) 0))
+                   (u64= (ffi-read-u64 on 0) (u64 0)))))
+      (check-hlist! buf hs on (cdr xs)))))
+
+;; Corrupt every lane in two four-digit groups, leaving a scalar tail. Exclude digits and
+;; protocol separators so the same malformed token must be rejected by all three parsers.
+(def- check-bad-digits! ((buf int) (out int) (hs int) (on int) (lane i64) (ch i64)) -> bool (!io !ffi)
+  (cond
+    ((fx= lane 8) t)
+    ((fx= ch 256) (check-bad-digits! buf out hs on (fx+ lane 1) 0))
+    ((or (fx= ch 9) (fx= ch 32) (and (fx>= ch 48) (fx<= ch 57)))
+      (check-bad-digits! buf out hs on lane (fx+ ch 1)))
+    (t
+      (write-str! buf "12345678999")
+      (ffi-write-u8 buf lane ch)
+      (c-memset out 165 (u64 8))
+      (c-memset hs 165 (u64 8))
+      (c-memset on 165 (u64 8))
+      (chk! "common span accepted a non-digit or changed output"
+            (and (fx= (cmn-parse-u64 buf 11 out 8) 0) (check-bytes-eq out 0 8 165)))
+      (chk! "malformed handle must leave output untouched and clear the count"
+            (and (fx= (lf-parse-handles buf 11 hs 8 1 on 8) -5)
+                 (check-bytes-eq hs 0 8 165) (u64= (ffi-read-u64 on 0) (u64 0))))
+      (write-str! buf "V1 12345678999 SHM_X")
+      (ffi-write-u8 buf (fx+ lane 3) ch)
+      (chk! "SHM request ID accepted a non-digit or changed output"
+            (and (fx= (lf-shm-verb buf 20 out 8) 2) (check-bytes-eq out 0 8 165)))
+      (check-bad-digits! buf out hs on lane (fx+ ch 1)))))
+
+;; At token end, separators and underscores both leave an invalid verb. Probe raw high bytes too.
+(def- check-shm-suffix! ((buf int) (out int) (ch i64)) -> bool (!io !ffi)
+  (if (fx= ch 256) t
+    (let ((valid (or (and (fx>= ch 65) (fx<= ch 90)) (and (fx>= ch 48) (fx<= ch 57)))))
+      (write-str! buf "V1 2 SHM_X")
+      (ffi-write-u8 buf 9 ch)
+      (c-memset out 165 (u64 8))
+      (chk! "SHM suffix classification or request ID mismatch"
+            (and (fx= (lf-shm-verb buf 10 out 8) (if valid 1 0))
+                 (if valid (u64= (ffi-read-u64 out 0) (u64 2)) (check-bytes-eq out 0 8 165))))
+      (check-shm-suffix! buf out (fx+ ch 1)))))
+
+;; Runs deterministic unit, boundary, precedence, non-trapping wrap, and hostile-slice tests on all 16 leaves.
+(def- test-all-16-unit-and-hostile! () -> bool (!io !ffi)
+  (let ((buf (c-calloc (u64 512) (u64 1)))
+        (dst (c-calloc (u64 512) (u64 1)))
+        (out (c-calloc (u64 128) (u64 1)))
+        (hs (c-calloc (u64 72) (u64 1)))
+        (on (c-calloc (u64 8) (u64 1)))
+        (sh (c-calloc (u64 32) (u64 1))))
+    ;; 1-5: classifiers & parsers
+    (check-code-status-list! buf (list "ERR_SESSION_POISONED" "ERR_STALE_HANDLE" "ERR_OOM"
+                                       "ERR_INVALID_ARG" "ERR_UNSUPPORTED" "ERR_CAPTURE"
+                                       "ERR_CUDA" "ERR_OTHER" ""))
+    (check-backend-list! buf (list "auto" "cpu" "cuda" "vulkan" "metal" "" "cpu1" "AUTO" "vulkan_extra"))
+    (check-shm-list! buf out (list "V1 42 SHM_INIT" " \tV1\t00099 SHM_ENTER x"
+                                   "V1 18446744073709551615 SHM_DETACH"
+                                   "V1 18446744073709551616 SHM_DETACH"
+                                   "V1 999999999999999999999999999 SHM_DETACH"
+                                   "V1 1 PING" "V1 1 SHM" "V2 1 SHM_INIT" "V1"
+                                   "V1 2 SHM_" "V1 2 SHM_ x" "V1 2 SHM_X_\tx" "V1 2 SHM_X_0"
+                                   "V1 2 SHM_0__Z" "V1 2 SHM_bad" "V1 2 SHM_A!B" "V1 x SHM_A!B"
+                                   (cat "V1 2 SHM_" (s/repeat "A" 60) "\targ")
+                                   (cat "V1 3 SHM_" (s/repeat "A" 61))))
+    (check-resp-list! buf out (list "OK 12 100 200\n" "OK 0 \n" "ERR 1 0 ERR_OOM no mem\n"
+                                    "ERR 9 2 ERR_SESSION_POISONED dead" "ERR 1 0 ERR_STALE_HANDLE gone"
+                                    "GARBAGE"))
+    (check-hlist! buf hs on (list "" "  " "123" " 1 2 18446744073709551615 "
+                                  "18446744073709551616" "12x" "1 2 3 4 5"))
+    (check-shm-suffix! buf out 0)
+    (check-bad-digits! buf out hs on 0 0)
+    ;; 6-7: protocol request formatters (INT64_MIN + UINT64_MAX)
+    (ffi-write-u64 hs 0 (u64 11)) (ffi-write-u64 hs 8 (u64 22)) (ffi-write-u64 hs 16 (u64 33))
+    (ffi-write-u64 hs 24 (u64 44)) (ffi-write-u64 hs 32 (u64 55)) (ffi-write-u64 hs 40 (u64 66))
+    (ffi-write-u64 hs 48 (u64 77)) (ffi-write-u64 hs 56 (u64 88)) (ffi-write-u64 hs 64 (u64 99))
+    (let ((n2 (lf-fmt-paged-attn dst 512 hs 72 0 5 0 0 0 0 0 0))
+          (want2 "V1 1 KV_POOL_APPLY 22 33 0 0 77 88 99 5"))
+      (chk! "fmt_paged_attn phase 0" (and (fx= n2 (len want2)) (equal (read-str dst n2) want2))))
+    (let ((n3 (lf-fmt-paged-attn dst 512 hs 72 1 0 2 8 4 16 1 1065353216))
+          (want3 "V1 2 PAGED_ATTN 11 22 33 44 55 66 2 8 4 16 1 0x3f800000"))
+      (chk! "fmt_paged_attn phase 1" (and (fx= n3 (len want3)) (equal (read-str dst n3) want3))))
+    (write-str! buf "INT4")
+    (let ((n4 (lf-fmt-qgemm dst 512 buf 4 (u64 1) (u64 2) (u64 3) 16 32 64))
+          (want4 "V1 1 QGEMM INT4 1 2 3 16 32 64"))
+      (chk! "fmt_qgemm ok" (and (fx= n4 (len want4)) (equal (read-str dst n4) want4))))
+    (let ((n5 (lf-fmt-qgemm dst 512 buf 4 (u64 10) (u64-not (u64 0)) (u64 7)
+                            -9223372036854775808 9223372036854775807 -1))
+          (want5 "V1 1 QGEMM INT4 10 18446744073709551615 7 -9223372036854775808 9223372036854775807 -1"))
+      (chk! "fmt_qgemm INT64_MIN + UINT64_MAX"
+            (and (fx= n5 (len want5)) (equal (read-str dst n5) want5) (fx= (ffi-read-u8 dst n5) 0))))
+    (write-str! buf "A B")
+    (chk! "fmt_qgemm ctrl byte" (fx= (lf-fmt-qgemm dst 512 buf 3 (u64 1) (u64 2) (u64 3) 1 1 1) -3))
+    (chk! "fmt_qgemm empty mode" (fx= (lf-fmt-qgemm dst 512 buf 0 (u64 1) (u64 2) (u64 3) 1 1 1) -2))
+    ;; 8: fill_view -- negative dtype & negative/INT64_MIN/INT64_MAX device_id must NOT SIGILL
+    (c-memset out 170 (u64 64))
+    (let ((r1 (lf-fill-view out 64 4660 22136 99 10 40 -1 4 1 -7 1)))
+      (chk! "fill_view negative dtype/device_id"
+            (and (fx= r1 0) (u64= (ffi-read-u64 out 0) (u64 0)) (u64= (ffi-read-u64 out 8) (u64 22136))
+                 (fx= (ffi-read-i32 out 40) -1) (fx= (ffi-read-i32 out 52) -7)
+                 (fx= (ffi-read-i32 out 56) 1) (fx= (ffi-read-i32 out 60) 0))))
+    (let ((r2 (lf-fill-view out 64 43981 22136 100 0 0 -9223372036854775808 8 1 9223372036854775807 0)))
+      (chk! "fill_view INT64_MIN/MAX masking"
+            (and (fx= r2 0) (fx= (ffi-read-i32 out 40) 0) (fx= (ffi-read-i32 out 52) -1))))
+    ;; 9: dlpack_export_plan -- refs_overflow (-9) MUST take precedence BEFORE stride overflow (-10)
+    (ffi-write-i64 sh 0 0)
+    (ffi-write-i64 sh 8 2305843009213693952)
+    (ffi-write-i64 sh 16 2305843009213693952)
+    (chk! "dlpack refs_overflow before stride overflow"
+          (fx= (lf-dlpack-plan 0 4 0 16 0 256 3 sh 24 out 120) -9))
+    (chk! "dlpack stride overflow"
+          (fx= (lf-dlpack-plan 0 4 0 0 0 256 3 sh 24 out 120) -10))
+    ;; Hostile NULL / short / negative slices on ALL 16 leaves
+    (chk! "hostile code_status" (fx= (lf-code-status 0 5 0) -5))
+    (chk! "hostile backend_kind" (fx= (lf-backend-kind 0 4) -1))
+    (chk! "hostile shm_verb" (fx= (lf-shm-verb 0 4 0 0) -1))
+    (chk! "hostile parse_resp" (fx= (lf-parse-resp 0 4 0 0) -1))
+    (chk! "hostile parse_handles" (fx= (lf-parse-handles 0 4 0 0 1 0 0) -1))
+    (chk! "hostile fmt_paged_attn" (fx= (lf-fmt-paged-attn 0 0 0 0 0 0 0 0 0 0 0 0) -1))
+    (chk! "hostile fmt_qgemm" (fx= (lf-fmt-qgemm 0 0 0 0 (u64 0) (u64 0) (u64 0) 0 0 0) -1))
+    (chk! "hostile fill_view" (fx= (lf-fill-view 0 64 0 0 0 0 0 0 0 0 0 0) -1))
+    (chk! "hostile dlpack_plan" (fx= (lf-dlpack-plan 0 4 0 0 0 0 0 0 0 0 0) -1))
+    (chk! "hostile ctx_find" (fx= (lf-ctx-find 0 0 4 1 1) -2))
+    (chk! "hostile create_check" (fx= (lf-create-check 0 0 4 1 0 0 0 0 0) -1))
+    (chk! "hostile pinned_prep" (fx= (lf-pinned-prep 0 0 1 (u64 1) 0 0 0) -1))
+    (chk! "hostile pinned_find" (fx= (lf-pinned-find 0 0 1 (u64 1) (u64 1)) -2))
+    (c-free buf) (c-free dst) (c-free out) (c-free hs) (c-free on) (c-free sh)
+    t))
+
+;; Writes one 24-byte C7aPinnedEntry (ptr, sid, is_cu_host, orphaned, zeroed pad) at slot idx.
+(def- write-pinned-entry! ((buf int) (idx i64) (ptr int) (sid i64) (iscu i64) (orph i64)) -> int !ffi
+  (let ((off (fx* idx 24)))
+    (ffi-write-u64 buf off ptr)
+    (ffi-write-u64 buf (fx+ off 8) (u64 sid))
+    (ffi-write-u64 buf (fx+ off 16) (u64 0))
+    (ffi-write-u8 buf (fx+ off 16) iscu)
+    (ffi-write-u8 buf (fx+ off 17) orph)
+    buf))
+
+;; Populates native input pe and expected post-cleanup exp from (vec sid is_cu orph) fixture rows.
+(def- write-pinned-case-loop! ((pe int) (exp int) (mo-fl i64) (base-ptr i64)
+                               (rows (list (vec i64))) (i i64)) -> i64 !ffi
+  (if (null rows)
+    i
+    (let* ((row (car rows))
+           (esid (at row 0))
+           (iscu (at row 1))
+           (orph (at row 2))
+           (ptr (u64 (fx+ base-ptr (fx* i 16))))
+           (eff-orph (if (or (not (fx= orph 0)) (and (not (fx= mo-fl 0)) (not (fx= iscu 0)))) 1 0)))
+      (write-pinned-entry! pe i ptr esid iscu orph)
+      (write-pinned-entry! exp i ptr esid iscu eff-orph)
+      (write-pinned-case-loop! pe exp mo-fl base-ptr (cdr rows) (fx+ i 1)))))
+
+;; Verifies partition, full 24-byte field preservation, unique identity bijection, and post-swap lookup.
+(def- check-pinned-records-loop! ((label str) (pe int) (exp int) (pc i64) (exp-keep i64)
+                                  (tsid i64) (base-ptr i64) (i i64) (seen i64)) -> bool (!io !ffi)
+  (if (fx>= i pc)
+    (chk! (cat label " identity bijection") (fx= seen (fx- (fxshl 1 pc) 1)))
+    (let* ((off (fx* i 24))
+           (ptr (ffi-read-u64 pe off))
+           (esid-u (ffi-read-u64 pe (fx+ off 8)))
+           (esid (int->fx (u64->i64 esid-u)))
+           (iscu (ffi-read-u8 pe (fx+ off 16)))
+           (orph (ffi-read-u8 pe (fx+ off 17)))
+           (w2 (ffi-read-u64 pe (fx+ off 16)))
+           (max-ptr (fx+ base-ptr (fx* pc 16)))
+           (in-range (and (not (u64> (u64 base-ptr) ptr)) (not (u64> ptr (u64 max-ptr))))))
+      (chk! (cat label " partition")
+            (if (fx< i exp-keep) (not (fx= esid tsid)) (fx= esid tsid)))
+      (chk! (cat label " ptr range") in-range)
+      (let* ((delta (fx- (int->fx (u64->i64 ptr)) base-ptr))
+             (orig (fxshr delta 4))
+             (bit (fxshl 1 orig))
+             (eoff (fx* orig 24)))
+        (chk! (cat label " ptr identity") (and (fx= (fxand delta 15) 0) (fx< orig pc)))
+        (chk! (cat label " duplicate identity") (fx= (fxand seen bit) 0))
+        (chk! (cat label " record fields preserved")
+              (and (u64= ptr (ffi-read-u64 exp eoff))
+                   (u64= esid-u (ffi-read-u64 exp (fx+ eoff 8)))
+                   (fx= iscu (ffi-read-u8 exp (fx+ eoff 16)))
+                   (fx= orph (ffi-read-u8 exp (fx+ eoff 17)))
+                   (u64= w2 (ffi-read-u64 exp (fx+ eoff 16)))))
+        (chk! (cat label " post-swap pinned_find")
+              (fx= (lf-pinned-find pe (fx* pc 24) pc ptr esid-u) i))
+        (check-pinned-records-loop! label pe exp pc exp-keep tsid base-ptr (fx+ i 1) (fxor seen bit))))))
+
+;; Runs one deterministic pinned_prep_cleanup fixture and checks counts plus full record integrity.
+(def- run-pinned-integrity-case! ((label str) (pe int) (exp int) (on int) (tsid i64) (mo-fl i64)
+                                  (exp-live i64) (exp-keep i64) (rows (list (vec i64)))) -> bool (!io !ffi)
+  (c-memset pe 0 (u64 288))
+  (c-memset exp 0 (u64 288))
+  (let* ((pc (write-pinned-case-loop! pe exp mo-fl 65536 rows 0))
+         (lcu (lf-pinned-prep pe (fx* pc 24) pc (u64 tsid) mo-fl on 8))
+         (keep-got (int->fx (u64->i64 (ffi-read-u64 on 0)))))
+    (chk! (cat label " counts") (and (fx= lcu exp-live) (fx= keep-got exp-keep)))
+    (check-pinned-records-loop! label pe exp pc exp-keep tsid 65536 0 0)))
+
+;; Verifies mixed CPU/CUDA, orphan, and identity preservation across forced pinned_prep_cleanup swaps.
+(def- test-pinned-record-integrity! () -> bool (!io !ffi)
+  (let ((pe (c-calloc (u64 288) (u64 1)))
+        (exp (c-calloc (u64 288) (u64 1)))
+        (on (c-calloc (u64 8) (u64 1))))
+    ;; mark_orphan=0: target live CUDA swaps with kept CPU; target CPU swaps with kept orphaned CUDA.
+    (run-pinned-integrity-case! "pinned integrity mixed mo=0" pe exp on 2 0 1 3
+                                (list (vec 2 1 0) (vec 1 0 1) (vec 2 0 0)
+                                      (vec 3 1 1) (vec 2 1 1) (vec 1 0 0)))
+    ;; mark_orphan=1: target and kept CUDA entries become orphaned while CPU entries stay un-orphaned across swaps.
+    (run-pinned-integrity-case! "pinned integrity mixed mo=1" pe exp on 2 1 0 3
+                                (list (vec 2 1 0) (vec 1 1 0) (vec 2 0 0)
+                                      (vec 3 1 0) (vec 2 0 1) (vec 1 0 0)))
+    ;; mark_orphan=0: kept session's live CUDA entry swaps with target orphaned CUDA and stays live without raising has_live.
+    (run-pinned-integrity-case! "pinned integrity foreign live cuda" pe exp on 2 0 0 2
+                                (list (vec 2 1 1) (vec 2 0 0) (vec 3 0 1) (vec 1 1 0)))
+    (c-free pe) (c-free exp) (c-free on)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Decimal formatter boundaries (c7a + cmn), short buffers, and untouched tails
+;; ---------------------------------------------------------------------------
+
+;; Builds (10^k - 1, 10^k, 10^k + 1) for k = 1..19 in ascending order.
+(def- build-pow10-neighbors ((k i64) (p int) (acc (list int))) -> (list int)
+  (if (fx> k 19)
+    (reverse acc)
+    (let ((acc1 (cons (u64+ p (u64 1)) (cons p (cons (u64- p (u64 1)) acc)))))
+      (build-pow10-neighbors (fx+ k 1) (u64* p (u64 10)) acc1))))
+
+;; Returns all u64 decimal boundaries: 0..2, 10^k +/- 1 (k=1..19), INT64_MAX/+1, UINT64_MAX/-1, and multi-chunk mixes.
+(def- dec-boundary-u64s () -> (list int)
+  (let* ((umax (u64-not (u64 0)))
+         (i64-max (u64 9223372036854775807))
+         (p16 (u64 10000000000000000))
+         (p8 (u64 100000000))
+         (mix1 (u64+ p16 p8))
+         (mix2 (u64+ mix1 (u64 1)))
+         (mix3 (u64+ (u64* (u64 1234567890) (u64 10000000000)) (u64 1234567890)))
+         (mix4 (u64 1000100010001)))
+    (append (list (u64 0) (u64 1) (u64 2))
+            (append (build-pow10-neighbors 1 (u64 10) nil)
+                    (list i64-max (u64+ i64-max (u64 1)) (u64- umax (u64 1)) umax mix1 mix2 mix3 mix4)))))
+
+;; Verifies one exact decimal u64 boundary list across cmn_as_fmt_u64, cmn_as_parse_u64, and both c7a formatters.
+(def- check-u64-fmt-both! ((dst int) (out int) (hs int) (mode int)
+                           (vals (list int))) -> bool (!io !ffi)
+  (if (null vals)
+    t
+    (let* ((v (car vals))
+           (want (u64-to-dec v))
+           (wl (len want)))
+      ;; cmn_as_fmt_u64 at exact minimum 20-byte slice + untouched tail [wl..64) + cmn_as_parse_u64 round-trip
+      (c-memset dst 165 (u64 64))
+      (let ((n0 (cmn-fmt-u64 dst 20 v)))
+        (chk! (cat "cmn_as_fmt_u64 " want)
+              (and (fx= n0 wl) (equal (read-str dst n0) want) (check-bytes-eq dst n0 64 165)))
+        (c-memset out 165 (u64 16))
+        (chk! (cat "cmn_as_parse_u64 roundtrip " want)
+              (and (fx= (cmn-parse-u64 dst n0 out 8) 1)
+                   (u64= (ffi-read-u64 out 0) v)
+                   (check-bytes-eq out 8 16 165))))
+      ;; c7a_ffi_fmt_qgemm unsigned handles a/qw/s + NUL + untouched tail
+      (c-memset dst 165 (u64 128))
+      (let ((n2 (lf-fmt-qgemm dst 128 mode 2 v v v 1 2 3))
+            (w2 (cat "V1 1 QGEMM Q4 " want " " want " " want " 1 2 3")))
+        (chk! (cat "c7a fmt_qgemm " want)
+              (and (fx= n2 (len w2)) (equal (read-str dst n2) w2)
+                   (fx= (ffi-read-u8 dst n2) 0) (check-bytes-eq dst (fx+ n2 1) 128 165))))
+      ;; c7a_ffi_fmt_paged_attn phase 0 unsigned handles + NUL + untouched tail
+      (ffi-write-u64 hs 8 v)
+      (ffi-write-u64 hs 16 (u64 0))
+      (ffi-write-u64 hs 48 v)
+      (ffi-write-u64 hs 56 v)
+      (ffi-write-u64 hs 64 v)
+      (c-memset dst 165 (u64 144))
+      (let ((n3 (lf-fmt-paged-attn dst 144 hs 72 0 1 0 0 0 0 0 0))
+            (w3 (cat "V1 1 KV_POOL_APPLY " want " 0 0 0 " want " " want " " want " 1")))
+        (chk! (cat "c7a fmt_paged_attn " want)
+              (and (fx= n3 (len w3)) (equal (read-str dst n3) w3)
+                   (fx= (ffi-read-u8 dst n3) 0) (check-bytes-eq dst (fx+ n3 1) 144 165))))
+      (check-u64-fmt-both! dst out hs mode (cdr vals)))))
+
+;; Builds signed i64 boundaries: +/-10^k +/- 1 for k = 1..18.
+(def- build-i64-pow10 ((k i64) (p int) (acc (list int))) -> (list int)
+  (if (fx> k 18)
+    (reverse acc)
+    (let* ((m1 (- p 1))
+           (p1 (+ p 1))
+           (acc1 (cons (- 0 p1) (cons (- 0 p) (cons (- 0 m1) (cons p1 (cons p (cons m1 acc))))))))
+      (build-i64-pow10 (fx+ k 1) (* p 10) acc1))))
+
+;; Verifies signed decimal boundaries through c7a_ffi_fmt_qgemm (m/n/k) and c7a_ffi_fmt_paged_attn (num_new_tokens).
+(def- check-i64-fmt-c7a! ((dst int) (hs int) (mode int) (vals (list int))) -> bool (!io !ffi)
+  (if (null vals)
+    t
+    (let* ((x (car vals))
+           (xs (str x)))
+      (c-memset dst 165 (u64 128))
+      (let ((n1 (lf-fmt-qgemm dst 128 mode 2 (u64 1) (u64 2) (u64 3) x x x))
+            (w1 (cat "V1 1 QGEMM Q4 1 2 3 " xs " " xs " " xs)))
+        (chk! (cat "c7a signed fmt_qgemm " xs)
+              (and (fx= n1 (len w1)) (equal (read-str dst n1) w1)
+                   (fx= (ffi-read-u8 dst n1) 0) (check-bytes-eq dst (fx+ n1 1) 128 165))))
+      (c-memset dst 165 (u64 128))
+      (let ((n2 (lf-fmt-paged-attn dst 128 hs 72 0 x 0 0 0 0 0 0))
+            (w2 (cat "V1 1 KV_POOL_APPLY 22 33 0 0 77 88 99 " xs)))
+        (chk! (cat "c7a signed fmt_paged_attn " xs)
+              (and (fx= n2 (len w2)) (equal (read-str dst n2) w2)
+                   (fx= (ffi-read-u8 dst n2) 0) (check-bytes-eq dst (fx+ n2 1) 128 165))))
+      (check-i64-fmt-c7a! dst hs mode (cdr vals)))))
+
+;; Sweeps dn = -1..64 for cmn_as_fmt_u64, checking exact rejection below 20 bytes and untouched tail across [0..80).
+(def- check-cmn-short-bufs! ((dst int) (v int) (want str) (dn i64)) -> bool (!io !ffi)
+  (if (fx> dn 64)
+    t
+    (progn
+      (c-memset dst 165 (u64 80))
+      (let ((rc (cmn-fmt-u64 dst dn v)))
+        (if (fx< dn 20)
+          (chk! (cat "cmn_as_fmt_u64 short dn=" (str dn) " v=" want)
+                (and (fx= rc 0) (check-bytes-eq dst 0 80 165)))
+          (chk! (cat "cmn_as_fmt_u64 ok dn=" (str dn) " v=" want)
+                (and (fx= rc (len want)) (equal (read-str dst rc) want)
+                     (check-bytes-eq dst rc 80 165)))))
+      (check-cmn-short-bufs! dst v want (fx+ dn 1)))))
+
+;; Checks one c7a formatter result against exact min-dn threshold, early untouched guard, NUL, and tail canary.
+(def- chk-c7a-short-one! ((label str) (dst int) (dn i64) (early i64) (min-dn i64)
+                          (rc i64) (want str)) -> bool (!io !ffi)
+  (cond
+    ((fx< dn early)
+     (chk! (cat label " early dn=" (str dn))
+           (and (fx= rc -1) (check-bytes-eq dst 0 144 165))))
+    ((fx< dn min-dn)
+     (chk! (cat label " short dn=" (str dn))
+           (and (fx= rc -1) (check-bytes-eq dst dn 144 165))))
+    (t
+     (chk! (cat label " ok dn=" (str dn))
+           (and (fx= rc (len want)) (equal (read-str dst rc) want)
+                (fx= (ffi-read-u8 dst rc) 0) (check-bytes-eq dst (fx+ rc 1) 144 165))))))
+
+;; Sweeps dn = -1..128 across fmt_paged_attn (phase 0 & 1) and fmt_qgemm (minimal & heavy).
+(def- check-c7a-short-bufs! ((dst int) (hs int) (mode int) (umax int) (dn i64)) -> bool (!io !ffi)
+  (if (fx> dn 128)
+    t
+    (progn
+      (c-memset dst 165 (u64 144))
+      (chk-c7a-short-one! "paged_attn p0" dst dn 20 59
+                          (lf-fmt-paged-attn dst dn hs 72 0 5 0 0 0 0 0 0)
+                          "V1 1 KV_POOL_APPLY 22 33 0 0 77 88 99 5")
+      (c-memset dst 165 (u64 144))
+      (chk-c7a-short-one! "paged_attn p1" dst dn 20 61
+                          (lf-fmt-paged-attn dst dn hs 72 1 0 2 8 4 16 1 1065353216)
+                          "V1 2 PAGED_ATTN 11 22 33 44 55 66 2 8 4 16 1 0x3f800000")
+      (c-memset dst 165 (u64 144))
+      (chk-c7a-short-one! "qgemm" dst dn 16 45
+                          (lf-fmt-qgemm dst dn mode 2 (u64 1) (u64 2) (u64 3) 4 5 6)
+                          "V1 1 QGEMM Q4 1 2 3 4 5 6")
+      (c-memset dst 165 (u64 144))
+      (chk-c7a-short-one! "qgemm heavy" dst dn 16 100
+                          (lf-fmt-qgemm dst dn mode 2 umax (u64 10000000000000000) (u64 3)
+                                        -9223372036854775808 5 -9223372036854775808)
+                          "V1 1 QGEMM Q4 18446744073709551615 10000000000000000 3 -9223372036854775808 5 -9223372036854775808")
+      (check-c7a-short-bufs! dst hs mode umax (fx+ dn 1)))))
+
+;; Exercises cmn_as_parse_u64 overflow/leading-zero/short-output and fmt_qgemm/fmt_paged_attn mode/phase edges.
+(def- check-cmn-parse-and-mode-edges! ((buf int) (dst int) (out int) (hs int)) -> bool (!io !ffi)
+  (c-memset out 165 (u64 16))
+  (write-str! buf "18446744073709551616")
+  (chk! "cmn_parse overflow untouched" (and (fx= (cmn-parse-u64 buf 20 out 8) 0) (check-bytes-eq out 0 16 165)))
+  (write-str! buf "000000000000000000000042")
+  (chk! "cmn_parse leading zeros"
+        (and (fx= (cmn-parse-u64 buf 24 out 8) 1) (u64= (ffi-read-u64 out 0) (u64 42))
+             (check-bytes-eq out 8 16 165)))
+  (write-str! buf "0000000000000000000018446744073709551615")
+  (chk! "cmn_parse leading zeros umax"
+        (and (fx= (cmn-parse-u64 buf 40 out 8) 1) (u64= (ffi-read-u64 out 0) (u64-not (u64 0)))))
+  (write-str! buf "0000000000000000000018446744073709551616")
+  (chk! "cmn_parse leading zeros umax+1" (fx= (cmn-parse-u64 buf 40 out 8) 0))
+  (c-memset out 165 (u64 16))
+  (chk! "cmn_parse short out" (and (fx= (cmn-parse-u64 buf 1 out 7) 0) (check-bytes-eq out 0 16 165)))
+  (chk! "cmn_fmt null dst" (and (fx= (cmn-fmt-u64 0 20 (u64 1)) 0) (fx= (cmn-fmt-u64 0 -1 (u64 0)) 0)))
+  (write-str! buf "!~")
+  (chk! "qgemm printable bounds" (fx> (lf-fmt-qgemm dst 128 buf 2 (u64 1) (u64 2) (u64 3) 1 1 1) 0))
+  (ffi-write-u8 buf 0 127)
+  (chk! "qgemm DEL rejected" (fx= (lf-fmt-qgemm dst 128 buf 1 (u64 1) (u64 2) (u64 3) 1 1 1) -3))
+  (write-str! buf "0123456789abcdef0123456789abcdef")
+  (chk! "qgemm 32B mode ok" (fx> (lf-fmt-qgemm dst 128 buf 32 (u64 1) (u64 2) (u64 3) 1 1 1) 0))
+  (write-str! buf "0123456789abcdef0123456789abcdefX")
+  (chk! "qgemm 33B mode rejected" (fx= (lf-fmt-qgemm dst 128 buf 33 (u64 1) (u64 2) (u64 3) 1 1 1) -2))
+  (chk! "paged_attn bad phases"
+        (and (fx= (lf-fmt-paged-attn dst 128 hs 72 -1 0 0 0 0 0 0 0) -1)
+             (fx= (lf-fmt-paged-attn dst 128 hs 72 2 0 0 0 0 0 0 0) -1)))
+  (c-memset dst 165 (u64 144))
+  (let ((n0 (lf-fmt-paged-attn dst 144 hs 72 1 0 1 2 3 4 0 0))
+        (w0 "V1 2 PAGED_ATTN 11 22 33 44 55 66 1 2 3 4 0 0x00000000"))
+    (chk! "paged_attn p1 scale=0"
+          (and (fx= n0 (len w0)) (equal (read-str dst n0) w0)
+               (fx= (ffi-read-u8 dst n0) 0) (check-bytes-eq dst (fx+ n0 1) 144 165))))
+  (c-memset dst 165 (u64 144))
+  (let ((nf (lf-fmt-paged-attn dst 144 hs 72 1 0 1 2 3 4 2 4294967295))
+        (wf "V1 2 PAGED_ATTN 11 22 33 44 55 66 1 2 3 4 1 0xffffffff"))
+    (chk! "paged_attn p1 scale=max causal=2"
+          (and (fx= nf (len wf)) (equal (read-str dst nf) wf)
+               (fx= (ffi-read-u8 dst nf) 0) (check-bytes-eq dst (fx+ nf 1) 144 165)))))
+
+;; Runs the complete formatter boundary, short-buffer, and untouched-tail suite across c7a and cmn prefixes.
+(def- test-formatter-boundaries! () -> bool (!io !ffi)
+  (let ((buf (c-calloc (u64 64) (u64 1)))
+        (dst (c-calloc (u64 160) (u64 1)))
+        (out (c-calloc (u64 16) (u64 1)))
+        (hs (c-calloc (u64 72) (u64 1)))
+        (mode (c-calloc (u64 8) (u64 1)))
+        (umax (u64-not (u64 0))))
+    (write-str! mode "Q4")
+    (check-u64-fmt-both! dst out hs mode (dec-boundary-u64s))
+    (ffi-write-u64 hs 0 (u64 11)) (ffi-write-u64 hs 8 (u64 22)) (ffi-write-u64 hs 16 (u64 33))
+    (ffi-write-u64 hs 24 (u64 44)) (ffi-write-u64 hs 32 (u64 55)) (ffi-write-u64 hs 40 (u64 66))
+    (ffi-write-u64 hs 48 (u64 77)) (ffi-write-u64 hs 56 (u64 88)) (ffi-write-u64 hs 64 (u64 99))
+    (check-i64-fmt-c7a! dst hs mode (list 0 1 -1))
+    (check-i64-fmt-c7a! dst hs mode (list 9223372036854775807 -9223372036854775807 -9223372036854775808))
+    (check-i64-fmt-c7a! dst hs mode (build-i64-pow10 1 10 nil))
+    (check-cmn-short-bufs! dst (u64 0) "0" -1)
+    (check-cmn-short-bufs! dst (u64 9999) "9999" -1)
+    (check-cmn-short-bufs! dst (u64 100000000) "100000000" -1)
+    (check-cmn-short-bufs! dst umax "18446744073709551615" -1)
+    (check-c7a-short-bufs! dst hs mode umax -1)
+    (check-cmn-parse-and-mode-edges! buf dst out hs)
+    (c-free buf) (c-free dst) (c-free out) (c-free hs) (c-free mode)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Full DLPack descriptor field, implicit-shape, and poisoned-buffer coverage
+;; ---------------------------------------------------------------------------
+
+;; Verifies all 8 shape slots d0..d7 in C7aDlpackOut (+48..+112): active dims match dims, unused dims are 0.
+(def- check-dlpack-dims ((out int) (ndim i64) (dims (list int)) (i i64)) -> bool !ffi
+  (if (fx>= i 8)
+    t
+    (let ((got (ffi-read-i64 out (fx+ 48 (fx* i 8))))
+          (want (if (fx< i ndim) (nth i dims) 0)))
+      (and (= got want) (check-dlpack-dims out ndim dims (fx+ i 1))))))
+
+;; Verifies every field of 120-byte C7aDlpackOut plus 8-byte untouched tail after a successful export plan.
+(def- check-dlpack-out! ((label str) (out int) (dptr int) (dt i64) (es i64) (sfl i64)
+                         (dev int) (ndim i64) (dims (list int)) (prod int)) -> bool (!io !ffi)
+  (let ((is-cu (not (fx= (fxand sfl 32) 0))))
+    (chk! (cat label " data/dev/ndim")
+          (and (u64= (ffi-read-u64 out 0) dptr)
+               (fx= (ffi-read-i32 out 8) (if is-cu 2 1))
+               (fx= (ffi-read-i32 out 12) (if is-cu (mask-i32 dev) 0))
+               (fx= (ffi-read-i32 out 16) ndim)))
+    (chk! (cat label " dtype/lanes/ptrs/offset")
+          (and (fx= (ffi-read-u8 out 20) (dtype-dl-code dt))
+               (fx= (ffi-read-u8 out 21) (fx* es 8))
+               (fx= (ffi-read-u16 out 22) 1)
+               (u64= (ffi-read-u64 out 24) (u64 0))
+               (u64= (ffi-read-u64 out 32) (u64 0))
+               (u64= (ffi-read-u64 out 40) (u64 0))))
+    (chk! (cat label " dims/prod/tail")
+          (and (check-dlpack-dims out ndim dims 0)
+               (= (ffi-read-i64 out 112) prod)
+               (check-bytes-eq out 120 128 165)))))
+
+;; Verifies all 10 valid dtypes (0..9) on both CPU and CUDA with nonzero-poisoned C7aDlpackOut buffers.
+(def- check-dlpack-all-dtypes! ((sh int) (out int) (dt i64)) -> bool (!io !ffi)
+  (if (fx>= dt 10)
+    t
+    (let ((es (dtype-es dt))
+          (dims (list 2 3))
+          (dptr (u64-or (u64-shl (u64 3735928559) 32) (u64 3405691582))))
+      (ffi-write-i64 sh 0 2)
+      (ffi-write-i64 sh 8 3)
+      (c-memset out 165 (u64 128))
+      (chk! (cat "dlpack cpu dt=" (str dt))
+            (fx= (lf-dlpack-plan dt es 6 0 7 (i64-from-u64 dptr) 2 sh 16 out 120) 0))
+      (check-dlpack-out! (cat "dlpack cpu dt=" (str dt)) out dptr dt es 0 7 2 dims 6)
+      (c-memset out 165 (u64 128))
+      (chk! (cat "dlpack cuda dt=" (str dt))
+            (fx= (lf-dlpack-plan dt es 6 32 -3 (i64-from-u64 dptr) 2 sh 16 out 120) 0))
+      (check-dlpack-out! (cat "dlpack cuda dt=" (str dt)) out dptr dt es 32 -3 2 dims 6)
+      (check-dlpack-all-dtypes! sh out (fx+ dt 1)))))
+
+;; Writes list dims into sh[0..8*len(dims)) and returns their product.
+(def- write-dims-loop! ((sh int) (dims (list int)) (i i64) (prod int)) -> int !ffi
+  (if (null dims)
+    prod
+    (let ((d (car dims)))
+      (ffi-write-i64 sh (fx* i 8) d)
+      (write-dims-loop! sh (cdr dims) (fx+ i 1) (* prod d)))))
+
+;; Verifies explicit ranks ndim = 0..8 with nonzero-poisoned C7aDlpackOut so active and unused dims are pinned.
+(def- check-dlpack-ranks! ((sh int) (out int) (cases (list (list int))) (ndim i64)) -> bool (!io !ffi)
+  (if (null cases)
+    t
+    (let* ((dims (car cases))
+           (prod (write-dims-loop! sh dims 0 1)))
+      (c-memset out 165 (u64 128))
+      (chk! (cat "dlpack rank=" (str ndim))
+            (fx= (lf-dlpack-plan 0 4 prod 32 5 4096 ndim sh (fx* ndim 8) out 120) 0))
+      (check-dlpack-out! (cat "dlpack rank=" (str ndim)) out (u64 4096) 0 4 32 5 ndim dims prod)
+      (check-dlpack-ranks! sh out (cdr cases) (fx+ ndim 1)))))
+
+;; Exercises nonzero-poisoned C7aDlpackOut, implicit shape (ndim 0/1/2), all dtypes, ranks 0..8, and short slices.
+(def- test-dlpack-descriptors! () -> bool (!io !ffi)
+  (let ((sh (c-calloc (u64 64) (u64 1)))
+        (out (c-calloc (u64 128) (u64 1)))
+        (hi-ptr (u64-or (u64-shl (u64 287454020) 32) (u64 1432778632))))
+    ;; Implicit shape (shape=NULL, shn=0): ndim=0 scalar CPU & CUDA
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack implicit ndim=0 cpu"
+          (fx= (lf-dlpack-plan 0 4 1 0 -9 (i64-from-u64 hi-ptr) 0 0 0 out 120) 0))
+    (check-dlpack-out! "dlpack implicit ndim=0 cpu" out hi-ptr 0 4 0 -9 0 nil 1)
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack implicit ndim=0 cuda"
+          (fx= (lf-dlpack-plan 7 2 1 32 -7 (i64-from-u64 hi-ptr) 0 0 0 out 120) 0))
+    (check-dlpack-out! "dlpack implicit ndim=0 cuda" out hi-ptr 7 2 32 -7 0 nil 1)
+    ;; Implicit shape: ndim=1 positive & zero numel, plus negative/mismatch/ndim>=2 rejections
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack implicit ndim=1 cpu"
+          (fx= (lf-dlpack-plan 4 8 42 0 99 8192 1 0 0 out 120) 0))
+    (check-dlpack-out! "dlpack implicit ndim=1 cpu" out (u64 8192) 4 8 0 99 1 (list 42) 42)
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack implicit ndim=1 zero cuda"
+          (fx= (lf-dlpack-plan 8 2 0 32 3 8192 1 0 0 out 120) 0))
+    (check-dlpack-out! "dlpack implicit ndim=1 zero cuda" out (u64 8192) 8 2 32 3 1 (list 0) 0)
+    (chk! "dlpack implicit ndim=0 numel=0 mismatch"
+          (fx= (lf-dlpack-plan 0 4 0 0 0 8192 0 0 0 out 120) -8))
+    (chk! "dlpack implicit ndim=1 neg numel"
+          (fx= (lf-dlpack-plan 0 4 -1 0 0 8192 1 0 0 out 120) -7))
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack implicit ndim=2 rejected untouched"
+          (and (fx= (lf-dlpack-plan 0 4 4 0 0 8192 2 0 0 out 120) -1)
+               (check-bytes-eq out 0 128 165)))
+    ;; Short out slice (on=-1, 0, 119), short/neg shape slice, and out-of-range ndim (-1, 9) leave out untouched
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack short out untouched"
+          (and (fx= (lf-dlpack-plan 0 4 1 0 0 8192 0 0 0 out -1) -1)
+               (fx= (lf-dlpack-plan 0 4 1 0 0 8192 0 0 0 out 0) -1)
+               (fx= (lf-dlpack-plan 0 4 1 0 0 8192 0 0 0 out 119) -1)
+               (fx= (lf-dlpack-plan 0 4 6 0 0 8192 3 sh 23 out 120) -1)
+               (fx= (lf-dlpack-plan 0 4 1 0 0 8192 0 sh -1 out 120) -1)
+               (fx= (lf-dlpack-plan 0 4 1 0 0 8192 -1 sh 0 out 120) -1)
+               (fx= (lf-dlpack-plan 0 4 1 0 0 8192 9 sh 64 out 120) -1)
+               (check-bytes-eq out 0 128 165)))
+    ;; Explicit shape containing a zero dimension (2, 0, 5) with nonzero-poisoned descriptor
+    (write-dims-loop! sh (list 2 0 5) 0 1)
+    (c-memset out 165 (u64 128))
+    (chk! "dlpack explicit zero-dim"
+          (fx= (lf-dlpack-plan 0 4 0 0 7 8192 3 sh 24 out 120) 0))
+    (check-dlpack-out! "dlpack explicit zero-dim" out (u64 8192) 0 4 0 7 3 (list 2 0 5) 0)
+    (check-dlpack-all-dtypes! sh out 0)
+    (check-dlpack-ranks! sh out
+                         (list nil (list 5) (list 2 3) (list 2 3 4) (list 2 1 3 4)
+                               (list 2 2 1 3 2) (list 1 2 2 1 3 2)
+                               (list 2 1 2 1 3 1 2) (list 2 3 1 2 1 3 1 2))
+                         0)
+    (c-free sh) (c-free out)
+    t))
+
+;; ---------------------------------------------------------------------------
+;; 512-round differential fuzzer across ALL 16 c7a_ffi_* leaves
+;; ---------------------------------------------------------------------------
+
+;; Generates an n-byte printable ASCII string from PRNG state st, returning (cons next-st str).
+(def- rand-ascii ((st int) (n i64) (acc (list str))) -> (pair int str)
+  (if (fx<= n 0)
+    (cons st (bytes-concat (reverse acc)))
+    (let* ((s1 (xnext st))
+           (c (fx+ 32 (u64-mod-fx s1 90))))
+      (rand-ascii s1 (fx- n 1) (cons (bytes-byte c) acc)))))
+
+;; Maps runtime dtype tag to element byte width, or 0 for out-of-range tags.
+(def- dtype-es ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 0) (fx= dt 2) (fx= dt 3)) 4)
+    ((or (fx= dt 1) (fx= dt 4) (fx= dt 5)) 8)
+    ((or (fx= dt 7) (fx= dt 8)) 2)
+    ((or (fx= dt 6) (fx= dt 9)) 1)
+    (t 0)))
+
+;; Maps runtime dtype tag to its DLPack type code byte.
+(def- dtype-dl-code ((dt i64)) -> i64
+  (cond
+    ((or (fx= dt 0) (fx= dt 1) (fx= dt 7)) 2)
+    ((fx= dt 8) 4)
+    ((fx= dt 6) 6)
+    ((or (fx= dt 2) (fx= dt 4)) 0)
+    (t 1)))
+
+;; Populates 8 randomized context slots in ctxs and returns (vec next-st live-count first-free).
+(def- fill-ctx-slots! ((ctxs int) (i i64) (cs int) (live i64) (ff i64)) -> (vec int) !ffi
+  (if (fx>= i 8)
+    (vec cs live ff)
+    (let* ((cs1 (xnext cs))
+           (used (fx= (u64-mod-fx cs1 2) 1)))
+      (if used
+        (progn
+          (ffi-write-u8 ctxs (fx* i 72) 1)
+          (ffi-write-u64 ctxs (fx+ (fx* i 72) 16) (u64 (fx+ 4097 (fx* i 2))))
+          (fill-ctx-slots! ctxs (fx+ i 1) cs1 (fx+ live 1) ff))
+        (fill-ctx-slots! ctxs (fx+ i 1) cs1 live (if (fx< ff 0) i ff))))))
+
+;; Populates pc randomized pinned entries in pe and expected post-cleanup records in exp.
+(def- fill-pinned-entries! ((pe int) (exp int) (pc i64) (tsid i64) (mo-fl i64) (i i64)
+                            (ps int) (elive i64) (ekeep i64)) -> (vec int) !ffi
+  (if (fx>= i pc)
+    (vec ps elive ekeep)
+    (let* ((ps1 (xnext ps))
+           (esid (fx+ 1 (u64-mod-fx ps1 3)))
+           (ps2 (xnext ps1))
+           (iscu (u64-mod-fx ps2 2))
+           (ps3 (xnext ps2))
+           (orph (u64-mod-fx ps3 2))
+           (ptr (u64 (fx+ 8192 (fx* i 16))))
+           (eff-orph (or (not (fx= orph 0)) (and (not (fx= mo-fl 0)) (not (fx= iscu 0))))))
+      (write-pinned-entry! pe i ptr esid iscu orph)
+      (write-pinned-entry! exp i ptr esid iscu (if eff-orph 1 0))
+      (fill-pinned-entries! pe exp pc tsid mo-fl (fx+ i 1) ps3
+                            (if (and (fx= esid tsid) (not (fx= iscu 0)) (not eff-orph)) 1 elive)
+                            (if (not (fx= esid tsid)) (fx+ ekeep 1) ekeep)))))
+
+;; Fuzzes fill_view, dlpack_export_plan, async_dma_plan, validate_args, and plan_check_cg_out; returns s10.
+(def- fuzz-views-and-policy! ((out int) (sh int) (s1 int) (s2 int) (s3 int) (s4 int)
+                              (s5 int) (s6 int) (s7 int) (s8 int) (s9 int)) -> int (!io !ffi)
+  (let* (;; 8: fill_view (arbitrary 64-bit dtype & device_id -> exact 32-bit wrap, no SIGILL)
+         (rdt (i64-from-u64 s7))
+         (rdev (i64-from-u64 s8))
+         (rcu (u64-mod-fx s9 2))
+         (ro (u64-mod-fx s6 2))
+         (_canary (c-memset out 165 (u64 64)))
+         (_k9 (chk! "fuzz fill_view"
+                    (and (fx= (lf-fill-view out 64 11 22 33 44 55 rdt 4 rcu rdev ro) 0)
+                         (fx= (ffi-read-i64 out 0) (if (fx= rcu 0) 11 0))
+                         (fx= (ffi-read-i64 out 8) (if (fx= rcu 0) 0 22))
+                         (fx= (ffi-read-i64 out 16) 33)
+                         (fx= (ffi-read-i64 out 24) 44)
+                         (fx= (ffi-read-i64 out 32) 55)
+                         (fx= (ffi-read-i32 out 40) (mask-i32 rdt))
+                         (fx= (ffi-read-i32 out 44) 4)
+                         (fx= (ffi-read-i32 out 48) (fx+ 1 rcu))
+                         (fx= (ffi-read-i32 out 52) (if (fx= rcu 0) 0 (mask-i32 rdev)))
+                         (fx= (ffi-read-i32 out 56) ro)
+                         (fx= (ffi-read-i32 out 60) 0))))
+         ;; 9: dlpack_export_plan
+         (s10 (xnext s9))
+         (dt (fx- (u64-mod-fx s10 12) 1))
+         (es (dtype-es dt))
+         (ndim (u64-mod-fx (xnext s10) 5))
+         (d0 (u64-mod-fx s1 6))
+         (d1 (u64-mod-fx s2 6))
+         (d2 (u64-mod-fx s3 6))
+         (d3 (u64-mod-fx s4 6))
+         (dims (cond
+                 ((fx= ndim 0) nil)
+                 ((fx= ndim 1) (list d0))
+                 ((fx= ndim 2) (list d0 d1))
+                 ((fx= ndim 3) (list d0 d1 d2))
+                 (t (list d0 d1 d2 d3))))
+         (_wsh (progn (ffi-write-i64 sh 0 d0) (ffi-write-i64 sh 8 d1)
+                      (ffi-write-i64 sh 16 d2) (ffi-write-i64 sh 24 d3)))
+         (nm0 (let ((go (lambda (self rem acc) (if (null rem) acc (self self (cdr rem) (fx* acc (car rem)))))))
+                (go go dims 1)))
+         (nm (if (fx= (u64-mod-fx s5 8) 0) (fx+ nm0 1) nm0))
+         (sfl (u64-mod-fx s6 64))
+         (_zd (c-memset out 165 (u64 128)))
+         (dga (lf-dlpack-plan dt es nm sfl rdev 1024 ndim sh (fx* ndim 8) out 120))
+         (dgb (ref-dlpack-rc dt es nm sfl ndim dims))
+         (_k10 (chk! "fuzz dlpack_export_plan"
+                     (and (fx= dga (car dgb))
+                          (or (not (fx= dga 0))
+                              (check-dlpack-out! "fuzz dlpack_export_plan"
+                                                 out (u64 1024) dt es sfl rdev ndim dims (cdr dgb))))))
+         ;; 10-12: async_dma_plan, validate_args, plan_check_cg_out
+         (nb (u64-mod-fx s1 16))
+         (cst (fx- (u64-mod-fx s2 3) 1))
+         (sf (u64-mod-fx s3 128))
+         (_k11 (chk! "fuzz async_dma" (fx= (lf-async-dma nb cst sf) (ref-async-dma nb cst sf))))
+         (op (u64-mod-fx s4 8))
+         (vpid (fx- (u64-mod-fx s5 3) 1))
+         (vns (fx- (u64-mod-fx s6 5) 1))
+         (vni (fx- (u64-mod-fx s7 5) 1))
+         (vmo (fx- (u64-mod-fx s8 5) 1))
+         (vps (u64-mod-fx s9 3))
+         (vfl (u64-mod-fx s10 16))
+         (vpm (u64-mod-fx (xnext s10) 128))
+         (_k12 (chk! "fuzz validate_args"
+                     (fx= (lf-validate-args op vpid vns vni vmo vps vfl vpm)
+                          (ref-validate-args op vpid vns vni vmo vps vfl vpm))))
+         (sdt (u64-mod-fx s1 3))
+         (cdt (u64-mod-fx s2 3))
+         (snm (u64-mod-fx s3 3))
+         (cnm (u64-mod-fx s4 3))
+         (cgr
+           (cond
+             ((not (fx= sdt cdt)) -1)
+             ((not (fx= snm cnm)) -2)
+             (t 0)))
+         (_k13 (chk! "fuzz plan_check_cg_out"
+                     (fx= (lf-cg-out sdt snm (fx* snm 4) cdt cnm (fx* cnm 4)) cgr))))
+    s10))
+
+;; Run the parser, formatter, view, and validation checks before advancing to the registries.
+(def- fuzz-one-round! ((st int) (buf int) (dst int) (out int) (hs int) (on int)
+                       (sh int) (ctxs int) (pe int) (exp int)) -> int (!io !ffi)
+  (let* (
+         ;; 1-2: code_status & backend_kind
+         (s1 (xnext st))
+         (bl (u64-mod-fx s1 24))
+         (ra (rand-ascii s1 bl nil))
+         (s2 (xnext (car ra)))
+         (rstr (cdr ra))
+         (ig (u64-mod-fx s2 2))
+         (_w1 (write-str! buf rstr))
+         (_k1 (chk! "fuzz code_status" (fx= (lf-code-status buf bl ig) (ref-code-status rstr ig))))
+         (_k2 (chk! "fuzz backend_kind" (fx= (lf-backend-kind buf bl) (ref-backend-kind rstr))))
+         ;; 3: shm_verb_kind
+         (s3 (xnext s2))
+         (sk (u64-mod-fx s3 4))
+         (s4 (xnext s3))
+         (shm-str (cond
+                    ((fx= sk 0) (cat "V1 " (u64-to-dec s4) " SHM_X"))
+                    ((fx= sk 1) "  V1 999999999999999999999 SHM_Y")
+                    ((fx= sk 2) (cat "V1 " (str (u64-mod-fx s4 999)) " PING"))
+                    (t rstr)))
+         (_w3 (write-str! buf shm-str))
+         (ga3 (lf-shm-verb buf (len shm-str) out 8))
+         (rb3 (ref-shm-verb shm-str))
+         (_k3 (chk! "fuzz shm_verb" (and (fx= ga3 (car rb3))
+                                         (or (not (fx= ga3 1)) (u64= (ffi-read-u64 out 0) (cdr rb3))))))
+         ;; 4-5: parse_internal_resp + parse_handles
+         (s5 (xnext s4))
+         (s6 (xnext s5))
+         (resp-str (if (fx= (u64-mod-fx s5 2) 0)
+                     (cat "OK " (str (u64-mod-fx s6 99)) " " (str (u64-mod-fx s5 999)) "\n")
+                     (cat "ERR 1 0 " (if (fx= (u64-mod-fx s6 2) 0) "ERR_OOM" "ERR_X") " msg\n")))
+         (_w4 (write-str! buf resp-str))
+         (ga4 (lf-parse-resp buf (len resp-str) out 16))
+         (rb4 (ref-parse-resp resp-str))
+         (_k4 (chk! "fuzz parse_resp" (and (fx= ga4 (at rb4 0))
+                                           (fx= (ffi-read-i64 out 0) (at rb4 1))
+                                           (fx= (ffi-read-i64 out 8) (at rb4 2)))))
+         (s7 (xnext s6))
+         (hcap (u64-mod-fx s7 4))
+         (hstr (cat " " (str (u64-mod-fx s6 100000)) "  " (u64-to-dec s7) " "))
+         (_w5 (write-str! buf hstr))
+         (ga5 (lf-parse-handles buf (len hstr) hs (fx* hcap 8) hcap on 8))
+         (rb5 (ref-parse-handles hstr hcap))
+         (_k5 (chk! "fuzz parse_handles"
+                    (and (fx= ga5 (car rb5))
+                         (or (not (fx= ga5 0))
+                             (and (u64= (ffi-read-u64 on 0) (u64 (len (cdr rb5))))
+                                  (check-u64-buf-eq hs (cdr rb5) 0))))))
+         ;; 6-7: fmt_paged_attn, fmt_qgemm (preserving full 64-bit signed/unsigned decimal fuzzing)
+         (s8 (xnext s7))
+         (s9 (xnext s8))
+         (qm (i64-from-u64 s9))
+         (qk (i64-from-u64 s8))
+         (h0 (u64-mod-fx s1 9999))
+         (h1 (u64-mod-fx s2 9999))
+         (h2 (u64-mod-fx s3 9999))
+         (h3 (u64-mod-fx s4 9999))
+         (h4 (u64-mod-fx s5 9999))
+         (h5 (u64-mod-fx s6 9999))
+         (_wh (progn (ffi-write-u64 hs 0 (u64 h0)) (ffi-write-u64 hs 8 (u64 h1))
+                     (ffi-write-u64 hs 16 (u64 h2)) (ffi-write-u64 hs 24 (u64 h3))
+                     (ffi-write-u64 hs 32 (u64 h4)) (ffi-write-u64 hs 40 (u64 h5))
+                     (ffi-write-u64 hs 48 (u64 1)) (ffi-write-u64 hs 56 (u64 2)) (ffi-write-u64 hs 64 (u64 3))))
+         (sbits (int->fx (u64->i64 (u64-and s8 (u64 4294967295)))))
+         (cs (u64-mod-fx s9 2))
+         (fn2 (lf-fmt-paged-attn dst 512 hs 72 1 0 2 4 2 8 cs sbits))
+         (want2 (cat "V1 2 PAGED_ATTN " (str h0) " " (str h1) " " (str h2) " " (str h3) " "
+                     (str h4) " " (str h5) " 2 4 2 8 " (str cs) " 0x" (hex-u32 sbits)))
+         (_k6 (chk! "fuzz fmt_paged_attn" (and (fx= fn2 (len want2)) (equal (read-str dst fn2) want2))))
+         (_wq (write-str! buf "Q4"))
+         (fn3 (lf-fmt-qgemm dst 512 buf 2 s7 s8 (u64 h2) qm -4 qk))
+         (want3 (cat "V1 1 QGEMM Q4 " (u64-to-dec s7) " " (u64-to-dec s8) " " (str h2) " "
+                     (str qm) " -4 " (str qk)))
+         (_k7 (chk! "fuzz fmt_qgemm"
+                    (and (fx= fn3 (len want3)) (equal (read-str dst fn3) want3)
+                         (fx= (ffi-read-u8 dst fn3) 0))))
+         (s10 (fuzz-views-and-policy! out sh s1 s2 s3 s4 s5 s6 s7 s8 s9)))
+    (fuzz-registries! ctxs pe exp on s1 s2 s3 s4 s5 s10)))
+
+;; Keep the same random sequence for context slots and pinned entries, returning the next round's seed.
+(def- fuzz-registries! ((ctxs int) (pe int) (exp int) (on int) (s1 int) (s2 int)
+                       (s3 int) (s4 int) (s5 int) (s10 int)) -> int (!io !ffi)
+  (let* (;; 13-14: ctx_find_slot + create_check (8 slots x 72 bytes = 576 bytes)
+         (_zc (c-memset ctxs 0 (u64 576)))
+         (s11 (xnext s10))
+         (ctx-r (fill-ctx-slots! ctxs 0 s11 0 -1))
+         (s12 (at ctx-r 0))
+         (live (int->fx (at ctx-r 1)))
+         (ff (int->fx (at ctx-r 2)))
+         (qidx (u64-mod-fx s12 8))
+         (qh (if (fx= (u64-mod-fx s1 2) 1) (fx+ 4097 (fx* qidx 2)) 0))
+         (exp-idx (if (and (not (fx= qh 0)) (fx> live 0)
+                           (not (fx= (ffi-read-u8 ctxs (fx* qidx 72)) 0)))
+                    qidx -1))
+         (_k14 (chk! "fuzz ctx_find_slot" (fx= (lf-ctx-find ctxs 576 8 live qh) exp-idx)))
+         (sg (u64-mod-fx s2 2))
+         (slive (u64-mod-fx s3 2))
+         (fk (u64-mod-fx s4 4))
+         (nsid (if (fx= (u64-mod-fx s5 8) 0) 576460752303423487 10))
+         (ccg (lf-create-check ctxs 576 8 sg slive nsid fk on 8))
+         (ccr (cond
+                ((and (not (fx= sg 0)) (not (fx= slive 0))) -2)
+                ((fx< ff 0) -3)
+                ((>= nsid 576460752303423487) -4)
+                ((fx= fk 2) -5)
+                ((fx= fk 3) -6)
+                ((fx= fk 1) 1)
+                (t 0)))
+         (_k15 (chk! "fuzz create_check"
+                     (and (fx= ccg ccr) (or (fx< ccg 0) (fx= (ffi-read-i64 on 0) ff)))))
+         ;; 15-16: pinned_prep_cleanup + pinned_find (up to 12 entries x 24 bytes = 288 bytes)
+         (s13 (xnext s12))
+         (pc (u64-mod-fx s13 13))
+         (tsid (fx+ 1 (u64-mod-fx s1 3)))
+         (mo-fl (u64-mod-fx s2 2))
+         (_zp (c-memset pe 0 (u64 288)))
+         (_ze (c-memset exp 0 (u64 288)))
+         (pr (fill-pinned-entries! pe exp pc tsid mo-fl 0 s13 0 0))
+         (s14 (at pr 0))
+         (exp-live (int->fx (at pr 1)))
+         (exp-keep (int->fx (at pr 2)))
+         (_k16 (if (fx> pc 0)
+                 (let* ((qpi (u64-mod-fx s14 pc))
+                        (qoff (fx* qpi 24))
+                        (qptr (ffi-read-u64 pe qoff))
+                        (qsid (ffi-read-u64 pe (fx+ qoff 8))))
+                   (chk! "fuzz pinned_find"
+                         (fx= (lf-pinned-find pe (fx* pc 24) pc qptr qsid) qpi)))
+                 t))
+         (lcu (lf-pinned-prep pe (fx* pc 24) pc (u64 tsid) mo-fl on 8))
+         (keep-got (int->fx (u64->i64 (ffi-read-u64 on 0))))
+         (_k17a (chk! "fuzz pinned_prep counts" (and (fx= lcu exp-live) (fx= keep-got exp-keep))))
+         (_k17b (check-pinned-records-loop! "fuzz pinned_prep" pe exp pc exp-keep tsid 8192 0 0)))
+    (xnext s14)))
+
+;; Executes rem consecutive differential fuzz rounds starting from PRNG state st.
+(def- run-fuzz-loop! ((rem i64) (st int) (buf int) (dst int) (out int) (hs int) (on int)
+                      (sh int) (ctxs int) (pe int) (exp int)) -> bool (!io !ffi)
+  (if (fx<= rem 0)
+    t
+    (let ((nst (fuzz-one-round! st buf dst out hs on sh ctxs pe exp)))
+      (run-fuzz-loop! (fx- rem 1) nst buf dst out hs on sh ctxs pe exp))))
+
+;; Allocates scratch buffers, runs the 512-round differential fuzzer, and releases all buffers.
+(def- fuzz-all-16-leaves! () -> bool (!io !ffi)
+  (let ((buf (c-calloc (u64 256) (u64 1)))
+        (dst (c-calloc (u64 512) (u64 1)))
+        (out (c-calloc (u64 128) (u64 1)))
+        (hs (c-calloc (u64 72) (u64 1)))
+        (on (c-calloc (u64 8) (u64 1)))
+        (sh (c-calloc (u64 32) (u64 1)))
+        (ctxs (c-calloc (u64 576) (u64 1)))
+        (pe (c-calloc (u64 288) (u64 1)))
+        (exp (c-calloc (u64 288) (u64 1)))
+        (seed (u64-or (u64-shl (u64 3518319154) 32) (u64 3516067075))))
+    (run-fuzz-loop! 512 seed buf dst out hs on sh ctxs pe exp)
+    (c-free buf) (c-free dst) (c-free out) (c-free hs) (c-free on)
+    (c-free sh) (c-free ctxs) (c-free pe) (c-free exp)
+    t))
+
+;; Entry point running unit, formatter boundary, DLPack descriptor, pinned integrity, and 512-round fuzz suites.
+(def xa-cli-main () -> i64 (!io !ffi)
+  (test-all-16-unit-and-hostile!)
+  (chk! "graph output byte count alone differs" (fx= (lf-cg-out 1 8 32 1 8 31) -2))
+  (test-formatter-boundaries!)
+  (test-dlpack-descriptors!)
+  (test-pinned-record-integrity!)
+  (fuzz-all-16-leaves!)
+  (print "GATE3_ALL_16_OK")
+  0)

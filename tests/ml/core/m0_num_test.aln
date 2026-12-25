@@ -1065,7 +1065,7 @@
 
 ;; Load m0_golden.json and run all M0 hard-gate verification sections.
 (def main () (!io !fs-ro !try)
-  (let* ((txt (read-file "tests/ml/fixtures/m0_golden.json"))
+  (let* ((txt (read-file "tests/ml/fixtures/golden/m0_golden.json"))
          (dec (sjson/decode txt)))
     (if (not (eq (car dec) 'ok))
       (error (cat "failed to decode m0_golden.json: " (str (cdr dec))))

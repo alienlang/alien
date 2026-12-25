@@ -1,0 +1,2155 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/gpu/plan/m39_plan_lt_bgrada_test.aln -- Comprehensive Pure-Alien certification suite
+;;; for LT_GEMM bgrada (RT_LT_BGRADA = 512) and SwishLN residual pre-lowering:
+;;;   Gate 1: Freestanding Typed Alien-S leaf unit tests (ext/ml/kernels/rt_cublaslt_leaves.aln):
+;;;           epilogue name parsing ("bgrada"->512, "bgrada_tf32", invalid and (NULL, 6) rejection), ep_info
+;;;           bitmask (is_bgrad, bias_len_is_m bit 22), bias length M vs N in exec_validate, CGRAPH scratch layout,
+;;;           staging direction (512 = Lt BGRADB: ta=1 native with tr_first=0 / 0 scratch bytes, ta=0 staged
+;;;           with tr_first=2, t2=1, second_ld=M), NULL-base (NULL, len) and INT32_MAX x INT32_MAX / 64 GiB
+;;;           overflow probes returning -1, w7_po_plan_lt_gemm (rt_w7_planops_leaves.aln) byte-range VIEW alias,
+;;;           readonly / KV-pool bias, mixed-dtype exact bias length + dgelu_bgrad (208) as a bgrad epilogue,
+;;;           and zero UND symbols / zero external relocations.
+;;;   Gate 2: CPU compiled-plan + eager LT_GEMM bgrada numerical parity against pure reference
+;;;           op(A) @ op(B) + sum(op(A), axis=1) across f32, bf16, f16, all 4 (ta, tb) combos,
+;;;           and non-multiple-of-align shapes (M=7,K=11,N=5 and M=19,K=33,N=17), plus client
+;;;           wrapper & fail-closed negative CPU plan checks.
+;;;   Gate 3: plan_lt_fuse.aln & plan_dcn_fuse.aln positive & negative fusion tests: plan-line
+;;;           fuse-acc-bgrad-lines (bgrada auto-fusion restricted to ta=1 ONLY; ta=0 stays unfused;
+;;;           reduce before/after, f32/bf16/f16, 16-bit mul8 gating, two GEMMs sharing B, barrier-scoped
+;;;           reduce index, exact reduced-operand numel), plan_lt_fuse barriers on bgrada/bgrada_tf32,
+;;;           bg-collect (sum(src,0) and sum(A,1) with A=transpose(src) fuse; non-transposed ta=0 does NOT
+;;;           auto-fuse; negatives: non-sibling, wrong axis, aliasing, f64, identity transposes, externally
+;;;           memoized transpose), synthetic G=1000 Big-O linear scaling check for both plan_dcn_fuse and
+;;;           plan_lt_fuse; Gate 3d: CPU + mock-CUDA byte-range VIEW alias rejection, mixed-dtype dbias
+;;;           numel M+1 rejected before launch on CPU and CUDA, f16 A=4096 K=24 zero B -> exact f32
+;;;           dbias=98304 (no f16 overflow), and ALIEN_ML_CUDA_CAST=0 offset-1 bf16 VIEW exact D + dbias.
+;;;   Gate 4: SwishLN residual pre-lowering on mock CUDA for f32 AND bf16 (res+sln, sln+res, shared child
+;;;           sln+sln, and sln(x1)+sln(x2)): compiled plans run, 0 LAYERNORM_FWD, the fused kernel NAME (f32: the
+;;;           default-on warp-per-row kernel, bf16 rnd=2: the 128-thread one) is asserted from the daemon
+;;;           KERNEL_LIST, and SIMT execution of that exact kernel + residual
+;;;           matches the CPU daemon and an f64 reference (mock CUDA cannot run wired GIR kernels).
+;;;   Gate 5: Mock-CUDA CUDA Graph capture/replay: downloaded D and dbias of explicit bgrada AND bgradb
+;;;           (all 4 ta/tb including ta=0) checked on capture, replay, and a replay on new same-shape inputs
+;;;           (fresh values, replay counter +1); Tensor-DAG bgrada auto-fusion (ta=1 fuses with 0 REDUCE_AXIS,
+;;;           ta=0 stays unfused); DAG cycle kept unfused; Sol M1 dry-warmup isolation (plan-local ALLOC dbias
+;;;           propagated to downstream op; caller-visible h:ext untouched during dry warmup then written on
+;;;           capture/replay; VIEW of h:ext rejected without touching h:ext); Neon M1 unaligned offset-1 bias
+;;;           (POP_VIEW on forward LT_GEMM bias + C-ABI writable unaligned offset-1 bf16 same-dtype and f32
+;;;           mixed-dtype ALIEN_ML_CUDA_CAST=0 bias in CUDA Graph capture/replay); clean graph teardown.
+;;;   Gate 6: Live physical CUDA gate (skipped cleanly without GPU unless ALIEN_ML_REQUIRE_CUDA=1):
+;;;           cuBLASLt LT_GEMM bgrada ta=1 and ta=0 in f32 and bf16 (eager + CUDA Graph capture/replay with
+;;;           changed inputs, replay counter +1, NaN/Inf rejection), mixed-dtype f16 A=4096 K=24 -> exact f32
+;;;           dbias=98304, Sol M1 dry-warmup isolation, Neon M1 unaligned offset-1 bias in CUDA Graph mode,
+;;;           and live ta=1 vs ta=0 DAG auto-fusion parity.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :as m)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.cuda_cublaslt :as lt)
+(import ml.plan_lt_fuse :as plf)
+(import ml.plan_dcn_fuse :as pdf)
+(import ml.plan_sparse_batch :as psb)
+(import ml.plan_swish_ln :as sln)
+(import ml.simt_sim :as sim)
+(import ml.plan_opt_rt :as popt)
+
+;; ---------------------------------------------------------------------------
+;; Common helpers
+;; ---------------------------------------------------------------------------
+
+;; Aborts immediately when cond is false.
+(def- assert-true ((msg str) (cond bool)) -> bool
+  (if cond t (error (cat "M39_BGRADA_FAIL: " msg))))
+
+;; Aborts when want and got differ.
+(def- assert-eq ((msg str) (want any) (got any)) -> bool
+  (if (equal want got) t (error (cat "M39_BGRADA_EQ_FAIL: " msg " want=" (str want) " got=" (str got)))))
+
+;; Unwraps (ok . val) or aborts with tag.
+(def- ok! ((msg str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "M39_BGRADA_OK_FAIL: " msg " -> " (format-sexp r)))))
+
+;; Asserts (err . ...) result.
+(def- err! ((msg str) (r any)) -> bool
+  (if (and (pairp r) (eq (car r) 'err)) t (error (cat "M39_BGRADA_ERR_FAIL: " msg " -> " (format-sexp r)))))
+
+;; Resolves a build tool from build/ or PATH.
+(def- find-tool ((name str)) -> str (!fs-ro !exec)
+  (let ((local (sh/path-join "build" name)))
+    (cond
+      ((sh/exec-p local) local)
+      ((not (null (sh/which name))) (str (sh/which name)))
+      (t (error (cat "M39_BGRADA_FAIL: missing tool " name))))))
+
+;; Resolves the alien-ml-rt daemon binary path.
+(def- resolve-rt-bin () -> str (!fs-ro !exec !try)
+  (let ((b1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (fx> (len b1) 0) b1 "ext/ml/build/alien-ml-rt")))
+
+;; Absolute f64 value.
+(def- abs64 ((x f64)) -> f64
+  (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Rounds f64 to IEEE-754 f32.
+(def- r32 ((x f64)) -> f64
+  (num/f32-round x))
+
+;; Rounds f64 to the nearest representable value in dt ('f32, 'bf16, or 'f16).
+(def- round-dt ((dt sym) (x f64)) -> f64
+  (cond
+    ((eq dt 'bf16) (bc/bits-to-bf16 (bc/bf16-to-bits (r32 x))))
+    ((eq dt 'f16) (bc/bits-to-f16 (bc/f16-to-bits (r32 x))))
+    (t (r32 x))))
+
+;; Deterministic pseudo-random f32-vec in [-sc, +sc].
+(def- det-f32-lp ((i i64) (n i64) (st i64) (sc f64) (v !f32-vec)) -> f32-vec
+  (if (fx>= i n) v
+    (let* ((nx (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
+           (u (f64- (f64/ (f64 (fxand (fxshr nx 8) 65535)) 32768.0) 1.0)))
+      (det-f32-lp (fx+ i 1) n nx sc (f32-vec-set v i (f64* u sc))))))
+
+;; Builds a deterministic f32-vec of length n.
+(def- det-f32 ((n i64) (seed i64) (sc f64)) -> f32-vec
+  (det-f32-lp 0 n seed sc (f32-vec-make n 0.0)))
+
+;; Converts an f32-vec to a list of f64.
+(def- f32->list ((v f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i n) (reverse acc) (f32->list v (fx+ i 1) n (cons (f32-vec-ref v i) acc))))
+
+;; Uploads an f32-vec to a session slot of dtype dt.
+(def- upload-dt! ((sess rt/RtSession) (dt sym) (v f32-vec)) -> i64 (!io !fs !net !try)
+  (ok! (cat "upload " (str dt))
+       (cond
+         ((eq dt 'bf16) (rt/rt-upload-bf16 sess v))
+         ((eq dt 'f16) (rt/rt-upload-f16 sess v))
+         (t (rt/rt-upload-f32 sess v)))))
+
+;; Downloads a slot of dtype dt widened to f32-vec.
+(def- download-dt! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs !net !try)
+  (ok! (cat "download " (str dt))
+       (cond
+         ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+         ((eq dt 'f16) (rt/rt-download-f16 sess h))
+         (t (rt/rt-download-f32 sess h)))))
+
+;; Max absolute difference between two f32-vecs of length n; 1e300 as soon as either side is NaN or +-Inf.
+(def- max-diff-lp ((a f32-vec) (b f32-vec) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx
+    (let ((d (abs64 (f64- (f32-vec-ref a i) (f32-vec-ref b i)))))
+      (if (not (f64< d 1.0e300)) 1.0e300 (max-diff-lp a b (fx+ i 1) n (if (f64> d mx) d mx))))))
+
+;; Elements [off, off + n) of v as a fresh f32-vec.
+(def- f32-slice ((v f32-vec) (off i64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out (f32-slice v off (fx+ i 1) n (f32-vec-set out i (f32-vec-ref v (fx+ off i))))))
+
+;; Counts lines starting with prefix pre.
+(def- count-prefix ((ls (list str)) (pre str) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-prefix (cdr ls) pre (if (s/starts-with (car ls) pre) (fx+ acc 1) acc))))
+
+;; Counts lines containing substring sub-s.
+(def- count-sub ((ls (list str)) (sub-s str) (acc i64)) -> i64
+  (if (null ls) acc
+    (count-sub (cdr ls) sub-s (if (s/contains (car ls) sub-s) (fx+ acc 1) acc))))
+
+;; ---------------------------------------------------------------------------
+;; Gate 1: Freestanding Typed Alien-S leaf unit tests (rt_cublaslt_leaves.aln)
+;; ---------------------------------------------------------------------------
+
+;; Builds one (extern-c ...) declaration string for the C-ABI test driver.
+(def- ext-c-decl ((aname str) (cname str) (tys (list str))) -> str
+  (let* ((ps (ext-c-ps tys 0 nil)))
+    (cat "(extern-c " aname " \"" cname "\" (" (string-join ps " ") ") -> i64)")))
+
+;; Helper building parameter pairs (a0 ty0) ...
+(def- ext-c-ps ((tys (list str)) (i i64) (acc (list str))) -> (list str)
+  (if (null tys) (reverse acc)
+    (ext-c-ps (cdr tys) (fx+ i 1) (cons (cat "(a" (str i) " " (car tys) ")") acc))))
+
+;; Checks objdump -r output has zero external symbol relocations (only local/section or empty).
+(def- check-zero-ext-relocs! ((obj str)) -> bool (!fs-ro !exec)
+  (let ((od (sh/which "objdump")))
+    (if (null od) t
+      (let* ((r (sh/exec-cmd (list (str od) "-r" obj) ""))
+             (_ok (assert-true (cat "objdump -r failed on " obj) (fx= (at r 0) 0)))
+             (lines (s/split-lines (at r 1))))
+        (check-reloc-lines! obj lines)))))
+
+;; Scans objdump -r lines rejecting any relocation referencing an external/undefined symbol.
+(def- check-reloc-lines! ((obj str) (ls (list str))) -> bool
+  (if (null ls) t
+    (let* ((ln (s/trim (car ls)))
+           (parts (if (fx> (len ln) 0) (s/split-ws ln) nil)))
+      (if (and (fx= (length parts) 3) (not (equal (car parts) "OFFSET"))
+               (not (s/starts-with (at parts 2) "."))
+               (not (s/starts-with (at parts 2) "lt_"))
+               (not (s/starts-with (at parts 2) "w3_")))
+        (error (cat "M39_BGRADA_FAIL: unexpected external reloc in " obj ": " ln))
+        (check-reloc-lines! obj (cdr ls))))))
+
+;; C-ABI externs and helpers for the freestanding leaf test driver.
+(def- leaf-driver-prelude () -> (list str)
+  (list
+    (ext-c-decl "lt-epi" "lt_as_ep_info" '("i64"))
+    (ext-c-decl "lt-pepi" "lt_as_parse_epilogue" '("c-ptr" "i64"))
+    (ext-c-decl "lt-eval" "lt_as_exec_validate" '("c-ptr" "i64" "c-ptr" "i64" "c-ptr" "i64"))
+    (ext-c-decl "lt-dgeom" "lt_as_desc_geom" '("c-ptr" "i64" "c-ptr" "i64"))
+    (ext-c-decl "lt-cgs" "lt_as_cgraph_scratch_layout" '("c-ptr" "i64" "i64" "c-ptr" "i64"))
+    (ext-c-decl "lt-trb" "lt_as_transpose_bytes" '("c-ptr" "i64"))
+    (ext-c-decl "lt-tmpb" "lt_as_tmp_bytes_checked" '("i64" "i64"))
+    (ext-c-decl "po-lt" "w7_po_plan_lt_gemm" '("c-ptr" "i64" "i64" "i64" "i64" "i64" "i64" "c-ptr" "i64"))
+    "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+    "(def chk! ((lbl str) (ok bool)) -> bool (if ok t (error (cat \"LEAF FAIL: \" lbl))))"
+    "(def w32! ((p i64) (o i64) (u i64)) -> nil !ffi"
+    "  (ffi-write-u8 p o (fxand u 255)) (ffi-write-u8 p (fx+ o 1) (fxand (fxshr u 8) 255))"
+    "  (ffi-write-u8 p (fx+ o 2) (fxand (fxshr u 16) 255)) (ffi-write-u8 p (fx+ o 3) (fxand (fxshr u 24) 255)) nil)"
+    "(def zbuf! ((p i64) (i i64) (n i64)) -> nil !ffi (if (fx< i n) (progn (ffi-write-u8 p i 0) (zbuf! p (fx+ i 1) n)) nil))"
+    "(def pstr! ((p i64) (s str) (i i64)) -> nil !ffi"
+    "  (if (fx< i (len s)) (progn (ffi-write-u8 p i (byte s i)) (pstr! p s (fx+ i 1))) nil))"
+    "(def parse-ep ((buf i64) (s str)) -> i64 !ffi (zbuf! buf 0 64) (pstr! buf s 0) (lt-pepi buf (len s)))"
+    "(def wkey! ((p i64) (o i64) (m i64) (n i64) (k i64) (ta i64) (tb i64) (dt i64) (ep i64)) -> nil !ffi"
+    "  (zbuf! p o 48) (w32! p o m) (w32! p (fx+ o 4) n) (w32! p (fx+ o 8) k)"
+    "  (w32! p (fx+ o 12) ta) (w32! p (fx+ o 16) tb) (w32! p (fx+ o 32) dt) (w32! p (fx+ o 36) ep) nil)"
+    "(def wslot! ((p i64) (o i64) (ptr i64) (nel i64) (nb i64) (dt i64) (fl i64) (sid i64)) -> nil !ffi"
+    "  (ffi-write-i64 p o ptr) (ffi-write-i64 p (fx+ o 8) nel) (ffi-write-i64 p (fx+ o 16) nb)"
+    "  (ffi-write-i64 p (fx+ o 24) dt) (ffi-write-i64 p (fx+ o 32) fl) (ffi-write-i64 p (fx+ o 40) sid) nil)"
+    ";; RtPoSlotMeta (48 B): flags (1 present, 2 CUDA, 4 readonly, 8 KV pool), dtype, numel, addr, nbytes, ptr_id."
+    "(def wpo! ((p i64) (o i64) (fl i64) (dt i64) (nel i64) (ptr i64) (nb i64) (pid i64)) -> nil !ffi"
+    "  (ffi-write-i64 p o fl) (ffi-write-i64 p (fx+ o 8) dt) (ffi-write-i64 p (fx+ o 16) nel)"
+    "  (ffi-write-i64 p (fx+ o 24) ptr) (ffi-write-i64 p (fx+ o 32) nb) (ffi-write-i64 p (fx+ o 40) pid) nil)"
+    "(def gi ((p i64) (i i64)) -> i64 !ffi (ffi-read-i64 p (fx* i 8)))"
+    "(def wi! ((p i64) (i i64) (v i64)) -> nil !ffi (ffi-write-i64 p (fx* i 8) v) nil)"
+    "(def geom ((dg i64) (tr i64) (t1 i64) (t2 i64) (sr i64) (sc i64) (sld i64) (trr i64)) -> bool !ffi"
+    "  (and (fx= (gi dg 1) tr) (fx= (gi dg 2) t1) (fx= (gi dg 3) t2) (fx= (gi dg 8) sr) (fx= (gi dg 9) sc)"
+    "       (fx= (gi dg 10) sld) (fx= (gi dg 14) trr)))"))
+
+;; Sections 1..5 of leaf driver main: epilogue parse, ep_info, staging geometry, CGRAPH scratch, exec_validate.
+(def- leaf-driver-lt-checks () -> (list str)
+  (list
+    "(def main () -> i64 (!io !ffi)"
+    "  (let ((sb (c-calloc 64 1)) (key (c-calloc 48 1)) (dg (c-calloc 128 1)) (cgs (c-calloc 64 1))"
+    "        (req (c-calloc 72 1)) (sl (c-calloc 288 1)) (eout (c-calloc 64 1)) (bo (c-calloc 112 1)))"
+    "    ;; 1. Epilogue name parsing & invalid rejection"
+    "    (chk! \"parse bgrada\" (fx= (parse-ep sb \"bgrada\") 512))"
+    "    (chk! \"parse bgrada_tf32\" (fx= (parse-ep sb \"bgrada_tf32\") (fxor 512 (fxshl 1 24))))"
+    "    (chk! \"parse bgradb\" (fx= (parse-ep sb \"bgradb\") 256))"
+    "    (chk! \"parse bgradb_tf32\" (fx= (parse-ep sb \"bgradb_tf32\") (fxor 256 (fxshl 1 24))))"
+    "    (chk! \"reject empty\" (fx= (parse-ep sb \"\") 0))"
+    "    (chk! \"reject bgradc\" (fx= (parse-ep sb \"bgradc\") 0))"
+    "    (chk! \"reject bgrada_\" (fx= (parse-ep sb \"bgrada_\") 0))"
+    "    (chk! \"reject bgrada_tf33\" (fx= (parse-ep sb \"bgrada_tf33\") 0))"
+    "    (chk! \"reject bgradaa\" (fx= (parse-ep sb \"bgradaa\") 0))"
+    "    (chk! \"parse NULL name (0, 6) -> 0\" (fx= (lt-pepi 0 6) 0))"
+    "    ;; 2. lt_as_ep_info flags for 512 vs 256"
+    "    (let ((i512 (lt-epi 512)) (i256 (lt-epi 256)))"
+    "      (chk! \"512 native\" (fx= (fxand i512 65535) 512))"
+    "      (chk! \"512 takes_bias\" (fx= (fxand (fxshr i512 16) 1) 1))"
+    "      (chk! \"512 not fwd\" (fx= (fxand (fxshr i512 18) 1) 0))"
+    "      (chk! \"512 is_bgrad\" (fx= (fxand (fxshr i512 21) 1) 1))"
+    "      (chk! \"512 bias_len_is_m\" (fx= (fxand (fxshr i512 22) 1) 1))"
+    "      (chk! \"256 is_bgrad\" (fx= (fxand (fxshr i256 21) 1) 1))"
+    "      (chk! \"256 bias_len_not_m\" (fx= (fxand (fxshr i256 22) 1) 0))"
+    "      (chk! \"ep_info dead epi_act bits 32..35 cleared\""
+    "            (and (fx= (fxshr (lt-epi 2) 32) 0) (fx= (fxshr (lt-epi 65540) 32) 0)"
+    "                 (fx= (fxshr (lt-epi 36) 32) 0) (fx= (fxshr i512 32) 0) (fx= (fxshr i256 32) 0))))"
+    "    ;; 3. Staging direction (desc_geom + transpose_bytes), M=19, N=17, K=33, f32 (esz=4). Row-major A is Lt's"
+    "    ;;    second operand: Lt BGRADB (512) needs transb=T, so ta=1 runs NATIVELY and only ta=0 stages"
+    "    ;;    A[M,K] -> [K,M] (tr_first=2, t2=1, second=(M,K) ld=M, tr_rows=K); Lt BGRADA (256) stages only tb=1."
+    "    (wkey! key 0 19 17 33 1 0 0 512) (chk! \"512 ta1 dgeom rc\" (fx= (lt-dgeom key 48 dg 128) 0))"
+    "    (chk! \"512 ta1 tb0 native: tr=0 t1=0 t2=1 sec=(19,33,ld=19)\" (geom dg 0 0 1 19 33 19 33))"
+    "    (chk! \"512 ta1 tb0 native ep=512\" (fx= (gi dg 4) 512))"
+    "    (chk! \"512 ta1 tb0 trb=0\" (fx= (lt-trb key 48) 0))"
+    "    (wkey! key 0 19 17 33 1 1 8 512) (lt-dgeom key 48 dg 128)"
+    "    (chk! \"512 bf16 ta1 tb1 native: tr=0 t1=1 t2=1\" (geom dg 0 1 1 19 33 19 33))"
+    "    (chk! \"512 bf16 ta1 tb1 trb=0\" (fx= (lt-trb key 48) 0))"
+    "    (wkey! key 0 19 17 33 0 0 0 512) (lt-dgeom key 48 dg 128)"
+    "    (chk! \"512 ta0 tb0 staged: tr=2 t1=0 t2=1 sec=(19,33,ld=19) tr_rows=33\" (geom dg 2 0 1 19 33 19 33))"
+    "    (chk! \"512 ta0 transpose input cols=out_cols=M\" (fx= (gi dg 12) 19))"
+    "    (chk! \"512 ta0 tb0 trb=M*K*4\" (fx= (lt-trb key 48) (fx* 19 (fx* 33 4))))"
+    "    (wkey! key 0 19 17 33 0 1 7 512) (lt-dgeom key 48 dg 128)"
+    "    (chk! \"512 f16 ta0 tb1 staged: tr=2 t1=1 t2=1\" (geom dg 2 1 1 19 33 19 33))"
+    "    (chk! \"512 f16 ta0 tb1 trb=M*K*2\" (fx= (lt-trb key 48) (fx* 19 (fx* 33 2))))"
+    "    (wkey! key 0 19 17 33 0 1 0 256) (lt-dgeom key 48 dg 128)"
+    "    (chk! \"256 ta0 tb1 staged: tr=1 t1=0 tr_rows=33 first_ld=N\""
+    "          (and (fx= (gi dg 1) 1) (fx= (gi dg 2) 0) (fx= (gi dg 14) 33) (fx= (gi dg 7) 17)))"
+    "    (chk! \"256 ta0 tb1 trb=K*N*4\" (fx= (lt-trb key 48) (fx* 33 (fx* 17 4))))"
+    "    (wkey! key 0 19 17 33 1 0 0 256) (lt-dgeom key 48 dg 128)"
+    "    (chk! \"256 ta1 tb0 native: tr=0 t2=1 trb=0\" (and (fx= (gi dg 1) 0) (fx= (gi dg 3) 1) (fx= (lt-trb key 48) 0)))"
+    "    ;;    Fail-closed staging bytes: -1 (never 0 or a wrapped value) on NULL / short keys, bad dims, overflow."
+    "    (chk! \"trb NULL key (0, 64) -> -1\" (fx= (lt-trb 0 64) -1))"
+    "    (chk! \"trb short key -> -1\" (fx= (lt-trb key 47) -1))"
+    "    (chk! \"dgeom NULL key -> -1\" (fx= (lt-dgeom 0 48 dg 128) -1))"
+    "    (chk! \"dgeom NULL out -> -1\" (fx= (lt-dgeom key 48 0 128) -1))"
+    "    (wkey! key 0 2147483647 8 2147483647 0 0 0 512)"
+    "    (chk! \"trb 512 INT32_MAX x INT32_MAX -> -1\" (fx= (lt-trb key 48) -1))"
+    "    (wkey! key 0 8 2147483647 2147483647 0 1 0 256)"
+    "    (chk! \"trb 256 INT32_MAX x INT32_MAX -> -1\" (fx= (lt-trb key 48) -1))"
+    "    (wkey! key 0 200000 8 200000 0 0 0 512)"
+    "    (chk! \"trb 512 > RT_MAX_SLOT_BYTES -> -1\" (fx= (lt-trb key 48) -1))"
+    "    (wkey! key 0 0 8 16 0 0 0 512)"
+    "    (chk! \"trb M=0 -> -1\" (fx= (lt-trb key 48) -1))"
+    "    (wkey! key 0 19 17 33 0 0 0 512) (w32! key 0 -5)"
+    "    (chk! \"trb negative M -> -1\" (fx= (lt-trb key 48) -1))"
+    "    ;; 4. CGRAPH scratch bias length (M=200 vs N=16, f32 => 1024 B for 512 vs 256 B for 256)"
+    "    (wkey! key 0 200 16 32 0 0 0 512) (w32! key 20 32) (w32! key 24 16) (w32! key 28 16)"
+    "    (chk! \"cgs 512 ok\" (fx= (lt-cgs key 48 134217728 cgs 64) 1))"
+    "    (chk! \"cgs 512 bias_bytes=1024\" (fx= (ffi-read-i64 cgs 16) 1024))"
+    "    (wkey! key 0 200 16 32 0 0 0 256) (w32! key 20 32) (w32! key 24 16) (w32! key 28 16)"
+    "    (chk! \"cgs 256 ok\" (fx= (lt-cgs key 48 134217728 cgs 64) 1))"
+    "    (chk! \"cgs 256 bias_bytes=256\" (fx= (ffi-read-i64 cgs 16) 256))"
+    "    ;; 5. exec_validate bias length M (512) vs N (256) + alias/readonly rejection"
+    "    ;;    M=19, N=5, K=11, f32 (dt=0)"
+    "    (zbuf! req 0 72) (ffi-write-i64 req 8 1) (wkey! req 24 19 5 11 0 0 0 512)"
+    "    (zbuf! sl 0 288)"
+    "    (wslot! sl 0 4096 209 836 0 3 1) (wslot! sl 48 8192 55 220 0 3 2)"
+    "    (wslot! sl 144 16384 95 380 0 3 4) (wslot! sl 192 24576 19 76 0 3 5)"
+    "    (chk! \"eval 512 bias=M=19 ok\" (fx= (lt-eval req 72 sl 288 eout 64) 0))"
+    "    (wslot! sl 192 24576 18 72 0 3 5)"
+    "    (chk! \"eval 512 bias=18<M rejected\" (fx= (lt-eval req 72 sl 288 eout 64) -2))"
+    "    ;;    M=5, N=19, K=11: 512 accepts bias=5 (<N), 256 rejects bias=5 (<N)"
+    "    (wkey! req 24 5 19 11 1 1 0 512)"
+    "    (wslot! sl 0 4096 55 220 0 3 1) (wslot! sl 48 8192 209 836 0 3 2)"
+    "    (wslot! sl 144 16384 95 380 0 3 4) (wslot! sl 192 24576 5 20 0 3 5)"
+    "    (chk! \"eval 512 M=5 N=19 bias=5 ok\" (fx= (lt-eval req 72 sl 288 eout 64) 0))"
+    "    (wkey! req 24 5 19 11 1 1 0 256)"
+    "    (chk! \"eval 256 M=5 N=19 bias=5 rejected\" (fx= (lt-eval req 72 sl 288 eout 64) -2))"
+    "    ;;    512 bias aliasing A or readonly rejected"
+    "    (wkey! req 24 5 19 11 0 0 0 512)"
+    "    (wslot! sl 192 4096 5 20 0 3 5)"
+    "    (chk! \"eval 512 bias overlaps A rejected\" (fx= (lt-eval req 72 sl 288 eout 64) -2))"
+    "    (wslot! sl 192 24576 5 20 0 11 5)"
+    "    (chk! \"eval 512 readonly bias rejected\" (fx= (lt-eval req 72 sl 288 eout 64) -2))"))
+
+;; Section 6 of leaf driver main: w7_po_plan_lt_gemm, byte-range VIEW aliases, mixed-dtype, overflow, cleanup.
+(def- leaf-driver-plan-checks () -> (list str)
+  (list
+    "    ;; 6. w7_po_plan_lt_gemm (CUDA LT_GEMM operand check + classic plan): bias length M for 512,"
+    "    ;;    byte-range VIEW aliases, mixed-dtype exact bias length, dgelu_bgrad (208) as a bgrad epilogue."
+    "    ;;    M=19, N=5, K=11, f32: A (209) at 4096, B (55) at 8192, bias (19) at 16384."
+    "    (zbuf! sl 0 288)"
+    "    (wpo! sl 0 3 0 209 4096 836 10) (wpo! sl 48 3 0 55 8192 220 20) (wpo! sl 96 3 0 19 16384 76 30)"
+    "    (chk! \"plan_lt 512 M=19 bias=19 ok\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) 0))"
+    "    (chk! \"plan_lt 512 classic plan: mn=95, no epilogue / bias staging\""
+    "          (and (fx= (gi bo 0) 95) (fx= (fxand (gi bo 2) 9) 0)))"
+    "    (chk! \"plan_lt 256 needs bias=N=5 (19 ok)\" (fx= (po-lt sl 240 256 0 19 5 11 bo 40) 0))"
+    "    (wpo! sl 96 3 0 18 16384 72 30)"
+    "    (chk! \"plan_lt 512 bias<M -> -3\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -3))"
+    "    (wpo! sl 96 3 0 19 16384 76 10)"
+    "    (chk! \"plan_lt 512 bias==A -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 11 0 19 16384 76 30)"
+    "    (chk! \"plan_lt 512 kv_pool bias -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 7 0 19 16384 76 30)"
+    "    (chk! \"plan_lt 512 readonly bias -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 3 0 19 16384 76 30) (wpo! sl 144 3 0 95 32768 380 40)"
+    "    (chk! \"plan_lt 512 with c_in -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 144 0 0 0 0 0 0)"
+    "    ;;    Byte-range VIEW alias of the ORIGINAL bias against A / B (distinct ptr ids, overlapping bytes)."
+    "    (wpo! sl 96 3 0 19 4496 76 30)"
+    "    (chk! \"plan_lt 512 bias VIEW inside A bytes -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 3 0 19 8292 76 30)"
+    "    (chk! \"plan_lt 512 bias VIEW inside B bytes -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 3 0 19 4900 76 30)"
+    "    (chk! \"plan_lt 512 bias straddling A end -> -2\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 3 0 19 4932 76 30)"
+    "    (chk! \"plan_lt 512 bias adjacent to A end ok\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) 0))"
+    "    ;;    Mixed-dtype bgrad bias must hold exactly blen elements (rejected upfront, before any launch)."
+    "    (wpo! sl 96 3 8 19 16384 38 30)"
+    "    (chk! \"plan_lt 512 f32 A + bf16 bias numel=M ok\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) 0))"
+    "    (wpo! sl 96 3 8 20 16384 40 30)"
+    "    (chk! \"plan_lt 512 f32 A + bf16 bias numel=M+1 -> -3\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) -3))"
+    "    (wpo! sl 96 3 0 20 16384 80 30)"
+    "    (chk! \"plan_lt 512 same-dtype bias numel=M+1 ok\" (fx= (po-lt sl 240 512 0 19 5 11 bo 40) 0))"
+    "    ;;    dgelu_bgrad (208) is a bgrad epilogue too: its bias may not alias A."
+    "    (wpo! sl 96 3 0 5 16384 20 10)"
+    "    (chk! \"plan_lt 208 bias==A -> -2\" (fx= (po-lt sl 240 208 0 19 5 11 bo 40) -2))"
+    "    (wpo! sl 96 3 0 5 16384 20 30)"
+    "    (chk! \"plan_lt 208 distinct bias ok\" (fx= (po-lt sl 240 208 0 19 5 11 bo 40) 0))"
+    "    (chk! \"plan_lt NULL slots (0, 240) -> -1\" (fx= (po-lt 0 240 512 0 19 5 11 bo 40) -1))"
+    "    (chk! \"eval NULL req -> -1\" (fx= (lt-eval 0 72 sl 288 eout 64) -1))"
+    "    (chk! \"tmp_bytes_checked f32 10 -> 256\" (fx= (lt-tmpb 0 10) 256))"
+    "    (chk! \"tmp_bytes_checked neg -> -1\" (fx= (lt-tmpb 0 -1) -1))"
+    "    (chk! \"tmp_bytes_checked > 64 GiB -> -1\" (fx= (lt-tmpb 0 17179869185) -1))"
+    "    (c-free sb) (c-free key) (c-free dg) (c-free cgs) (c-free req) (c-free sl) (c-free eout) (c-free bo)"
+    "    0))"))
+
+;; Pure-Alien C-ABI driver source testing every bgrada freestanding leaf invariant.
+(def- leaf-driver-src () -> str
+  (string-join (append (leaf-driver-prelude) (append (leaf-driver-lt-checks) (leaf-driver-plan-checks))) "\n"))
+
+;; Gate 1 runner: builds rt_cublaslt_leaves.o + rt_w7_planops_leaves.o, checks 0 UND & 0 ext relocs, runs the C-ABI driver.
+(def- gate1-leaf-tests! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((ar (find-tool "alien-run"))
+         (alien (find-tool "alien"))
+         (verifier (find-tool "alien-ir-verify"))
+         (cc (let ((c (sh/which "cc"))) (if (not (null c)) (str c) (find-tool "gcc"))))
+         (nm (find-tool "nm"))
+         (leaf-o (sh/path-join tmpdir "rt_cublaslt_leaves.o"))
+         (rb (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--prelude" "ext/ml/kernels/rt_w3_common_leaves.aln"
+                                "--visibility" "hidden"
+                                "--src" "ext/ml/kernels/rt_cublaslt_leaves.aln"
+                                "--quoted-def" "auto"
+                                "--out" leaf-o "--alien" alien "--verifier" verifier) ""))
+         (_cb (assert-true (cat "build rt_cublaslt_leaves.o: " (at rb 1) (at rb 2)) (fx= (at rb 0) 0)))
+         (po-o (sh/path-join tmpdir "rt_w7_planops_leaves.o"))
+         (rp (sh/exec-cmd (list ar "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                                "--src" "ext/ml/kernels/rt_w7_planops_leaves.aln" "--quoted-def" "auto"
+                                "--visibility" "hidden" "--out" po-o "--alien" alien "--verifier" verifier) ""))
+         (_cp (assert-true (cat "build rt_w7_planops_leaves.o: " (at rp 1) (at rp 2)) (fx= (at rp 0) 0)))
+         (ru (sh/exec-cmd (list nm "-u" leaf-o) ""))
+         (_cu (assert-true (cat "nm -u has UND: " (at ru 1))
+                           (and (fx= (at ru 0) 0) (fx= (len (s/trim (at ru 1))) 0))))
+         (rpu (sh/exec-cmd (list nm "-u" po-o) ""))
+         (_cpu (assert-true (cat "nm -u has UND (w7 planops): " (at rpu 1))
+                            (and (fx= (at rpu 0) 0) (fx= (len (s/trim (at rpu 1))) 0))))
+         (_cr (check-zero-ext-relocs! leaf-o))
+         (drv-aln (sh/path-join tmpdir "leaf_drv.aln"))
+         (drv-o (sh/path-join tmpdir "leaf_drv.o"))
+         (drv-bin (sh/path-join tmpdir "leaf_drv"))
+         (_w (write-file drv-aln (leaf-driver-src)))
+         (rc1 (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" drv-aln "--out-obj" drv-o) ""))
+         (_c1 (assert-true (cat "compile leaf driver: " (at rc1 2)) (fx= (at rc1 0) 0)))
+         (rc2 (sh/exec-cmd (list cc "-O2" drv-o leaf-o po-o "-o" drv-bin "-lm") ""))
+         (_c2 (assert-true (cat "link leaf driver: " (at rc2 2)) (fx= (at rc2 0) 0)))
+         (rr (sh/exec-cmd (list drv-bin) "")))
+    (assert-true (cat "run leaf driver: " (at rr 1) (at rr 2)) (fx= (at rr 0) 0))
+    (print "[PASS] Gate 1: rt_cublaslt_leaves.aln + w7_po_plan_lt_gemm C-ABI unit tests (bgrada=512 ta=1 native / ta=0 staged, bias M vs N, NULL + overflow probes, dgelu_bgrad bit 21, byte-range alias, 0 UND, 0 ext relocs)\n")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2: CPU compiled-plan + eager LT_GEMM bgrada numerical parity
+;; ---------------------------------------------------------------------------
+
+;; Computes pure-Alien reference op(A) @ op(B) (length M*N) rounded to dt.
+(def- ref-gemm-cell ((dt sym) (a f32-vec) (b f32-vec) (m i64) (n i64) (k i64)
+                    (ta bool) (tb bool) (r i64) (c i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= kk k) (round-dt dt acc)
+    (let* ((ai (if ta (fx+ (fx* kk m) r) (fx+ (fx* r k) kk)))
+           (bi (if tb (fx+ (fx* c k) kk) (fx+ (fx* kk n) c)))
+           (av (round-dt dt (f32-vec-ref a ai)))
+           (bv (round-dt dt (f32-vec-ref b bi))))
+      (ref-gemm-cell dt a b m n k ta tb r c (fx+ kk 1) (f64+ acc (f64* av bv))))))
+
+;; Fills pure-Alien reference GEMM output vector.
+(def- ref-gemm-lp ((dt sym) (a f32-vec) (b f32-vec) (m i64) (n i64) (k i64)
+                   (ta bool) (tb bool) (idx i64) (mn i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= idx mn) out
+    (let ((r (fx/ idx n)) (c (fxmod idx n)))
+      (ref-gemm-lp dt a b m n k ta tb (fx+ idx 1) mn
+                   (f32-vec-set out idx (ref-gemm-cell dt a b m n k ta tb r c 0 0.0))))))
+
+;; Fills pure-Alien reference row-sum vector of length M.
+(def- ref-rowsum-lp ((dt sym) (a f32-vec) (m i64) (k i64) (ta bool) (r i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r m) out
+    (let ((s (ref-rowsum-acc dt a m k ta r 0 0.0)))
+      (ref-rowsum-lp dt a m k ta (fx+ r 1) (f32-vec-set out r s)))))
+
+;; Accumulates sum_{kk=0..k-1} op(A)[r, kk] in f64 then rounds to dt.
+(def- ref-rowsum-acc ((dt sym) (a f32-vec) (m i64) (k i64) (ta bool) (r i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= kk k) (round-dt dt acc)
+    (let* ((ai (if ta (fx+ (fx* kk m) r) (fx+ (fx* r k) kk)))
+           (av (round-dt dt (f32-vec-ref a ai))))
+      (ref-rowsum-acc dt a m k ta r (fx+ kk 1) (f64+ acc av)))))
+
+;; sum_k op(A)[r, k] (inputs rounded to idt, f64 accumulation, result rounded to odt) for r in [r, m).
+(def- ref-rsum ((idt sym) (odt sym) (a f32-vec) (m i64) (k i64) (ta bool) (r i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r m) out
+    (ref-rsum idt odt a m k ta (fx+ r 1)
+              (f32-vec-set out r (round-dt odt (ref-rowsum-acc-raw idt a m k ta r 0 0.0))))))
+
+;; Unrounded f64 sum_k op(A)[r, k] with inputs rounded to idt.
+(def- ref-rowsum-acc-raw ((idt sym) (a f32-vec) (m i64) (k i64) (ta bool) (r i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= kk k) acc
+    (ref-rowsum-acc-raw idt a m k ta r (fx+ kk 1)
+                        (f64+ acc (round-dt idt (f32-vec-ref a (if ta (fx+ (fx* kk m) r) (fx+ (fx* r k) kk))))))))
+
+;; sum_k op(B)[k, c] (inputs rounded to idt, f64 accumulation, result rounded to odt) for c in [c, n).
+(def- ref-csum ((idt sym) (odt sym) (b f32-vec) (k i64) (n i64) (tb bool) (c i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= c n) out
+    (ref-csum idt odt b k n tb (fx+ c 1)
+              (f32-vec-set out c (round-dt odt (ref-colsum-acc-raw idt b k n tb c 0 0.0))))))
+
+;; Unrounded f64 sum_k op(B)[k, c] with inputs rounded to idt.
+(def- ref-colsum-acc-raw ((idt sym) (b f32-vec) (k i64) (n i64) (tb bool) (c i64) (kk i64) (acc f64)) -> f64
+  (if (fx>= kk k) acc
+    (ref-colsum-acc-raw idt b k n tb c (fx+ kk 1)
+                        (f64+ acc (round-dt idt (f32-vec-ref b (if tb (fx+ (fx* c k) kk) (fx+ (fx* kk n) c))))))))
+
+;; Verifies one CPU compiled-plan LT_GEMM bgrada case (dt, M, K, N, ta, tb) against pure reference.
+(def- check-cpu-bgrada-case! ((sess rt/RtSession) (dt sym) (m i64) (k i64) (n i64)
+                              (ta bool) (tb bool) (seed i64)) -> bool (!io !fs !net !try)
+  (let* ((tag (cat "cpu_bgrada_" (str dt) "_" (str m) "x" (str k) "x" (str n)
+                   "_ta" (if ta "1" "0") "_tb" (if tb "1" "0")))
+         (av (det-f32 (fx* m k) seed 0.5))
+         (bv (det-f32 (fx* k n) (fx+ seed 17) 0.5))
+         (ha (upload-dt! sess dt av))
+         (hb (upload-dt! sess dt bv))
+         (ops-ls (list (cat "ALLOC " (str dt) " " (str m))
+                       (cat "LT_GEMM bgrada p:0 p:1 r:0 " (str m) " " (str n) " " (str k)
+                            (if ta " 1" " 0") (if tb " 1" " 0"))))
+         (pid (ok! (cat tag ":create") (rt/rt-plan-create sess 2 '(1 0) ops-ls)))
+         (ohs (ok! (cat tag ":run") (rt/rt-plan-run sess pid (list ha hb) nil)))
+         (got-d (download-dt! sess dt (car ohs)))
+         (got-db (download-dt! sess dt (cadr ohs)))
+         (ref-d (ref-gemm-lp dt av bv m n k ta tb 0 (fx* m n) (f32-vec-make (fx* m n) 0.0)))
+         (ref-db (ref-rowsum-lp dt av m k ta 0 (f32-vec-make m 0.0)))
+         (tol (cond ((eq dt 'bf16) 0.08) ((eq dt 'f16) 0.02) (t 1e-5)))
+         (dd (max-diff-lp got-d ref-d 0 (fx* m n) 0.0))
+         (db-d (max-diff-lp got-db ref-db 0 m 0.0)))
+    (ok! (cat tag ":free_p") (rt/rt-plan-free sess pid))
+    (ok! (cat tag ":free_a") (rt/rt-free sess ha))
+    (ok! (cat tag ":free_b") (rt/rt-free sess hb))
+    (ok! (cat tag ":free_o0") (rt/rt-free sess (car ohs)))
+    (ok! (cat tag ":free_o1") (rt/rt-free sess (cadr ohs)))
+    (assert-true (cat tag " gemm diff=" (str dd) " > " (str tol)) (not (f64> dd tol)))
+    (assert-true (cat tag " dbias diff=" (str db-d) " > " (str tol)) (not (f64> db-d tol)))
+    t))
+
+;; Runs all 4 (ta, tb) combinations for (dt, M, K, N).
+(def- check-cpu-bgrada-4! ((sess rt/RtSession) (dt sym) (m i64) (k i64) (n i64) (seed i64)) -> bool (!io !fs !net !try)
+  (check-cpu-bgrada-case! sess dt m k n nil nil seed)
+  (check-cpu-bgrada-case! sess dt m k n nil t (fx+ seed 1))
+  (check-cpu-bgrada-case! sess dt m k n t nil (fx+ seed 2))
+  (check-cpu-bgrada-case! sess dt m k n t t (fx+ seed 3))
+  t)
+
+;; Sol H1 overflow regression: f16 A (all 4096.0, K=24 -> row/col sum 98304 > f16 max 65504) with zero f16 B and
+;; f32 dbias must produce exact f32 dbias=98304.0 (zero overflow) and exact f16 D=0.0 across bgrada ta=0/1 and bgradb.
+(def- check-f16-overflow-dbias! ((sess rt/RtSession) (tag str)) -> bool (!io !fs !net !try)
+  (let* ((a4k (f32-vec-make 192 4096.0))
+         (z192 (f32-vec-make 192 0.0))
+         (ha (upload-dt! sess 'f16 a4k))
+         (hb (upload-dt! sess 'f16 z192))
+         (ref-d (f32-vec-make 64 0.0))
+         (ref-db (f32-vec-make 8 98304.0)))
+    (check-overflow-plan! sess (cat tag " bgrada ta=0") ha hb "bgrada" nil ref-d ref-db)
+    (check-overflow-plan! sess (cat tag " bgrada ta=1") ha hb "bgrada" t ref-d ref-db)
+    (check-overflow-plan! sess (cat tag " bgradb tb=0") hb ha "bgradb" nil ref-d ref-db)
+    (ok! (cat tag ":free a") (rt/rt-free sess ha))
+    (ok! (cat tag ":free b") (rt/rt-free sess hb))
+    t))
+
+;; Runs one mixed-dtype f16->f32 overflow plan twice (covers capture + replay when CGRAPH=1) and asserts exact 98304.0.
+(def- check-overflow-plan! ((sess rt/RtSession) (tag str) (ha i64) (hb i64) (ep str) (ta bool)
+                            (ref-d f32-vec) (ref-db f32-vec)) -> bool (!io !fs !net !try)
+  (let* ((ops-ls (list "ALLOC f32 8 UNINIT"
+                       (cat "LT_GEMM " ep " p:0 p:1 r:0 8 8 24 " (if ta "1" "0") " 0")))
+         (pid (ok! (cat tag ":create") (rt/rt-plan-create sess 2 '(1 0) ops-ls)))
+         (o1 (ok! (cat tag ":run1") (rt/rt-plan-run sess pid (list ha hb) nil)))
+         (d1 (max-diff-lp (download-dt! sess 'f16 (car o1)) ref-d 0 64 0.0))
+         (db1 (max-diff-lp (download-dt! sess 'f32 (cadr o1)) ref-db 0 8 0.0))
+         (_f1 (free-all! sess o1))
+         (o2 (ok! (cat tag ":run2") (rt/rt-plan-run sess pid (list ha hb) nil)))
+         (d2 (max-diff-lp (download-dt! sess 'f16 (car o2)) ref-d 0 64 0.0))
+         (db2 (max-diff-lp (download-dt! sess 'f32 (cadr o2)) ref-db 0 8 0.0)))
+    (free-all! sess o2)
+    (ok! (cat tag ":free") (rt/rt-plan-free sess pid))
+    (assert-true (cat tag " run1 D diff=" (str d1)) (not (f64> d1 0.0)))
+    (assert-true (cat tag " run1 dbias diff=" (str db1) " (want exact 98304.0)") (not (f64> db1 0.0)))
+    (assert-true (cat tag " run2 D diff=" (str d2)) (not (f64> d2 0.0)))
+    (assert-true (cat tag " run2 dbias diff=" (str db2) " (want exact 98304.0)") (not (f64> db2 0.0)))
+    t))
+
+;; Gate 2 runner: CPU compiled-plan + eager parity across f32/bf16/f16, all 4 (ta,tb), odd shapes, & negatives.
+(def- gate2-cpu-parity! ((rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (ok! "cpu rt-start" (rt/rt-start rt-bin "cpu"))))
+    ;; 1. Compiled-plan LT_GEMM bgrada across f32, bf16, f16 x 4 (ta, tb) x 2 non-aligned shapes (24 cases)
+    (check-cpu-bgrada-4! sess 'f32 7 11 5 101)
+    (check-cpu-bgrada-4! sess 'bf16 7 11 5 111)
+    (check-cpu-bgrada-4! sess 'f16 7 11 5 121)
+    (check-cpu-bgrada-4! sess 'f32 19 33 17 201)
+    (check-cpu-bgrada-4! sess 'bf16 19 33 17 211)
+    (check-cpu-bgrada-4! sess 'f16 19 33 17 221)
+    (check-f16-overflow-dbias! sess "cpu f16->f32 overflow")
+    ;; 2. Eager Tensor-DAG parity (xrt/ml-run! on matmul(op(A), op(B)) + sum(op(A), axis=1))
+    (let* ((av (det-f32 (fx* 7 11) 301 0.5))
+           (bv (det-f32 (fx* 11 5) 317 0.5))
+           (ta-t (ten/tensor-from-f32-list '(7 11) (f32->list av 0 77 nil)))
+           (tb-t (ten/tensor-from-f32-list '(11 5) (f32->list bv 0 55 nil)))
+           (mm-t (ops/t-matmul ta-t tb-t))
+           (db-t (ops/t-sum ta-t 1 nil))
+           (ev (ok! "eager ml-run! bgrada ref" (xrt/ml-run! sess (list mm-t db-t) nil)))
+           (ev-d (list->f32-lp (ok! "dl ev-d" (xrt/ml-to-host-list! sess (car ev))) 0 (f32-vec-make 35 0.0)))
+           (ev-db (list->f32-lp (ok! "dl ev-db" (xrt/ml-to-host-list! sess (cadr ev))) 0 (f32-vec-make 7 0.0)))
+           (ref-d (ref-gemm-lp 'f32 av bv 7 5 11 nil nil 0 35 (f32-vec-make 35 0.0)))
+           (ref-db (ref-rowsum-lp 'f32 av 7 11 nil 0 (f32-vec-make 7 0.0))))
+      (assert-true "eager gemm parity" (not (f64> (max-diff-lp ev-d ref-d 0 35 0.0) 1e-5)))
+      (assert-true "eager dbias parity" (not (f64> (max-diff-lp ev-db ref-db 0 7 0.0) 1e-5))))
+    ;; 3. Eager RPC client wrapper lt-gemm-bgrada! & lt-gemm-prepare! "bgrada"
+    (let* ((ha (upload-dt! sess 'f32 (det-f32 77 401 0.5)))
+           (hb (upload-dt! sess 'f32 (det-f32 55 402 0.5)))
+           (hd (upload-dt! sess 'f32 (f32-vec-make 35 0.0)))
+           (hdb (upload-dt! sess 'f32 (f32-vec-make 7 0.0)))
+           (r-run (lt/lt-gemm-bgrada! sess ha hb hd 7 5 11 nil nil hdb))
+           (r-prep (lt/lt-gemm-prepare! sess "bgrada" ha hb hd 7 5 11 nil nil hdb 0))
+           (r-bad (lt/lt-gemm-prepare! sess "bad_ep" ha hb hd 7 5 11 nil nil hdb 0)))
+      ;; On CPU daemon, valid wire commands reach rt_cublaslt_try_dispatch and return ERR_UNSUPPORTED (not ERR_PARSE).
+      (assert-true "lt-gemm-bgrada! wire accepted (ERR_UNSUPPORTED on CPU)"
+                   (and (eq (car r-run) 'err) (s/contains (str (cdr r-run)) "ERR_UNSUPPORTED")))
+      (assert-true "lt-gemm-prepare! bgrada wire accepted"
+                   (and (eq (car r-prep) 'err) (s/contains (str (cdr r-prep)) "ERR_UNSUPPORTED")))
+      (assert-true "lt-gemm-prepare! bad_ep rejected locally"
+                   (and (eq (car r-bad) 'err) (s/contains (str (cdr r-bad)) "invalid epilogue")))
+      ;; 4. Fail-closed CPU plan negative checks
+      ;;    (a) dbias too short (M=7, alloc 6 < 7)
+      (let* ((p-short (ok! "create short-dbias plan"
+                           (rt/rt-plan-create sess 2 '(1 0)
+                                              '("ALLOC f32 6" "LT_GEMM bgrada p:0 p:1 r:0 7 5 11 0 0"))))
+             (r-short (rt/rt-plan-run sess p-short (list ha hb) nil)))
+        (err! "short dbias must fail at run" r-short)
+        (ok! "free short plan" (rt/rt-plan-free sess p-short)))
+      ;;    (b) dbias = plan input p:0 rejected at PLAN_CREATE
+      (err! "REF_INPUT dbias rejected"
+            (rt/rt-plan-create sess 2 '(0) '("LT_GEMM bgrada p:0 p:1 p:0 7 5 11 0 0")))
+      ;;    (c) LT_GEMM_ACC bgrada rejected at PLAN_CREATE
+      (err! "LT_GEMM_ACC bgrada rejected"
+            (rt/rt-plan-create sess 3 '(1) '("ALLOC f32 7" "LT_GEMM_ACC bgrada p:0 p:1 r:0 p:2 7 5 11 0 0")))
+      (ok! "free ha" (rt/rt-free sess ha))
+      (ok! "free hb" (rt/rt-free sess hb))
+      (ok! "free hd" (rt/rt-free sess hd))
+      (ok! "free hdb" (rt/rt-free sess hdb)))
+    (rt/rt-stop sess)
+    (print "[PASS] Gate 2: CPU compiled-plan + eager LT_GEMM bgrada parity (f32/bf16/f16 x 4 (ta,tb) x 7x11x5 & 19x33x17 + negatives)\n")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 3: plan_lt_fuse.aln & plan_dcn_fuse.aln positive & negative fusion tests
+;; ---------------------------------------------------------------------------
+
+;; Builds n pairs of GEMM + EW_BINARY add lines for Big-O plan_dcn_fuse scaling check.
+(def- build-big-acc ((i i64) (n i64) (ls (list str)) (os (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i n)
+    (cons (reverse ls) (reverse os))
+    (let ((g (fx* i 2)))
+      (build-big-acc (fx+ i 1) n
+                     (cons (cat "EW_BINARY add r:" (str g) " p:2") (cons "GEMM p:0 p:1 8 8 8 0 0" ls))
+                     (cons (fx+ g 1) os)))))
+
+;; Builds n pairs of GEMM + EW_UNARY relu lines for Big-O plan_lt_fuse scaling check.
+(def- build-big-lt ((i i64) (n i64) (ls (list str)) (os (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i n)
+    (cons (reverse ls) (reverse os))
+    (let ((g (fx* i 2)))
+      (build-big-lt (fx+ i 1) n
+                    (cons (cat "EW_UNARY relu r:" (str g)) (cons "GEMM p:0 p:1 8 8 8 0 0" ls))
+                    (cons (fx+ g 1) os)))))
+
+;; Builds n triples of FILL + GEMM + bias/relu KERNEL_LAUNCH hint lines (testing bar-prefix + fcons O(1) when hi is a barrier).
+(def- build-big-lt-hint ((i i64) (n i64) (ls (list str)) (os (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i n)
+    (cons (reverse ls) (reverse os))
+    (let ((f (fx* i 3)))
+      (build-big-lt-hint (fx+ i 1) n
+                         (cons (cat "KERNEL_LAUNCH 7 1 1 1 64 1 1 0 3 r:f32:r:" (str (fx+ f 1))
+                                    " r:f32:p:2 w:f32:r:" (str f))
+                               (cons "GEMM p:0 p:1 8 8 8 0 0" (cons "FILL f32 64 0.0" ls)))
+                         (cons f os)))))
+
+;; Opus M1 Big-O linear scaling check: G=1000 plans fuse accurately in linear time for both plan_dcn_fuse and plan_lt_fuse.
+(def- check-bigo-fusion! () -> bool !io
+  (let* ((dts '(("p:0" . "f32") ("p:1" . "f32") ("p:2" . "f32")))
+         (nels '(("p:0" . 64) ("p:1" . 64) ("p:2" . 64)))
+         (pa (build-big-acc 0 1000 nil nil))
+         (t0 (sys-time-ns))
+         (ra (pdf/fuse-acc-bgrad-lines (car pa) (cdr pa) dts nels t nil nil nil))
+         (t1 (sys-time-ns))
+         (pl (build-big-lt 0 1000 nil nil))
+         (rl (plf/fuse-plan-lines-typed (car pl) (cdr pl) nil dts))
+         (t2 (sys-time-ns))
+         (ph (build-big-lt-hint 0 1000 nil nil))
+         (rh (plf/fuse-plan-lines-typed (car ph) (cdr ph) '((7 . "relu_bias")) dts))
+         (t3 (sys-time-ns))
+         ;; Verify barrier strictly between FILL and KERNEL_LAUNCH in match-hint still blocks fusion.
+         (hbad (plf/fuse-plan-lines-typed
+                 '("FILL f32 64 0.0" "GEMM p:0 p:1 8 8 8 0 0" "TOPK_F32 p:0 1 2 1 r:0"
+                   "KERNEL_LAUNCH 7 1 1 1 64 1 1 0 3 r:f32:r:1 r:f32:p:2 w:f32:r:0")
+                 '(0) '((7 . "relu_bias")) dts))
+         (ms-acc (fx/ (fx- t1 t0) 1000000))
+         (ms-lt (fx/ (fx- t2 t1) 1000000))
+         (ms-hint (fx/ (fx- t3 t2) 1000000)))
+    (assert-eq "Big-O G=1000 plan_dcn_fuse acc count" 1000 (pdf/pdfused-n-acc ra))
+    (assert-eq "Big-O G=1000 plan_lt_fuse verb count" 1000 (plf/ltfused-n-fused rl))
+    (assert-eq "Big-O G=1000 plan_lt_fuse hint count" 1000 (plf/ltfused-n-fused rh))
+    (assert-eq "plan_lt_fuse hint barrier still blocks" 0 (plf/ltfused-n-fused hbad))
+    (assert-true (cat "Big-O G=1000 plan_dcn_fuse too slow: " (str ms-acc) " ms") (fx< ms-acc 5000))
+    (assert-true (cat "Big-O G=1000 plan_lt_fuse too slow: " (str ms-lt) " ms") (fx< ms-lt 5000))
+    (assert-true (cat "Big-O G=1000 plan_lt_fuse hint too slow: " (str ms-hint) " ms") (fx< ms-hint 5000))
+    (print (cat "  [ok] Gate 3 Big-O G=1000 linear scaling: dcn_acc=" (str ms-acc) "ms lt_verb=" (str ms-lt)
+                "ms lt_hint=" (str ms-hint) "ms\n"))
+    t))
+
+;; Repeats line s n times onto acc.
+(def- rep-line ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (rep-line (fx- n 1) s (cons s acc))))
+
+;; Builds N GEMM lines followed by N consumer lines (each pair has span N across 2N lines).
+(def- build-longspan-tail ((i i64) (n i64) (pfx str) (sfx str) (ls (list str)) (os (list i64)))
+  -> (pair (list str) (list i64))
+  (if (fx>= i n)
+    (cons (reverse ls) (reverse os))
+    (build-longspan-tail (fx+ i 1) n pfx sfx (cons (cat pfx (str i) sfx) ls) (cons (fx+ n i) os))))
+
+;; Builds m distinct 4-line hint blocks (FILL + GEMM + EW_UNARY + KERNEL_LAUNCH) = 4*m lines, m fused hints.
+(def- build-multi-hint ((i i64) (m i64) (ls (list str)) (os (list i64))) -> (pair (list str) (list i64))
+  (if (fx>= i m)
+    (cons (reverse ls) (reverse os))
+    (let ((b (fx* i 4)))
+      (build-multi-hint (fx+ i 1) m
+                        (cons (cat "KERNEL_LAUNCH 7 1 1 1 64 1 1 0 3 r:f32:r:" (str (fx+ b 1))
+                                   " r:f32:p:2 w:f32:r:" (str b))
+                              (cons "EW_UNARY relu p:2"
+                                    (cons "GEMM p:0 p:1 8 8 8 0 0" (cons "FILL f32 64 0.0" ls))))
+                        (cons b os)))))
+
+;; Builds a true long-span multi-hint plan: H FILLs upfront (0..H-1), H GEMMs (H..2H-1), optional SYNC barrier at 2H,
+;; then H KERNEL_LAUNCH hints (each spanning >= 2H lines so O(N^2) interval scans would do O(H^2) work).
+(def- build-longspan-hints-k ((i i64) (h i64) (acc (list str))) -> (list str)
+  (if (fx>= i h) (reverse acc)
+    (build-longspan-hints-k (fx+ i 1) h
+                            (cons (cat "KERNEL_LAUNCH 7 1 1 1 64 1 1 0 3 r:f32:r:" (str (fx+ h i))
+                                       " r:f32:p:2 w:f32:r:" (str i))
+                                  acc))))
+
+;; Builds indices (0 1 ... h-1) in order for output-line lists.
+(def- iota-list ((i i64) (h i64) (acc (list i64))) -> (list i64)
+  (if (fx>= i h) (reverse acc) (iota-list (fx+ i 1) h (cons i acc))))
+
+;; Assembles the H-hint long-span plan (with-bar=t inserts SYNC between GEMMs and KERNEL_LAUNCHes).
+(def- build-longspan-multi-hint ((h i64) (with-bar bool)) -> (pair (list str) (list i64))
+  (let* ((fills (rep-line h "FILL f32 64 0.0" nil))
+         (gemms (rep-line h "GEMM p:0 p:1 8 8 8 0 0" nil))
+         (ks (build-longspan-hints-k 0 h nil))
+         (mid (if with-bar (cons "SYNC" ks) ks)))
+    (cons (append fills (append gemms mid)) (iota-list 0 h nil))))
+
+;; Asserts 4x-input time ms2k stays within tight absolute bound (<= 500ms) and linear ratio vs N/4 time ms500.
+(def- check-linear-ms! ((tag str) (ms500 i64) (ms2k i64)) -> bool
+  (let ((cap (if (fx> (fx* ms500 12) 60) (fx* ms500 12) 60)))
+    (assert-true (cat tag " N=2000 too slow: " (str ms2k) " ms (> 500 ms)") (fx<= ms2k 500))
+    (assert-true (cat tag " superlinear: N/4=" (str ms500) "ms N=" (str ms2k) "ms > " (str cap) "ms")
+                 (fx<= ms2k cap))))
+
+;; Long-span multi-hint Big-O helper (H=150 vs H=600, each hint spanning >= 1200 lines; KERNEL_LAUNCH is a barrier so
+;; without SYNC only hint 0 fuses while all H hints exercise lc-fcons & bar-prefix across 2H spans; with SYNC 0 fuse).
+(def- check-longspan-multi-hint-bigo! ((dts (list (pair str str)))) -> bool !io
+  (let* ((lf4 (build-longspan-multi-hint 150 nil)) (lf (build-longspan-multi-hint 600 nil))
+         (lb4 (build-longspan-multi-hint 150 t)) (lb (build-longspan-multi-hint 600 t))
+         (t0 (sys-time-ns)) (rf4 (plf/fuse-plan-lines-typed (car lf4) (cdr lf4) '((7 . "relu_bias")) dts))
+         (t1 (sys-time-ns)) (rf (plf/fuse-plan-lines-typed (car lf) (cdr lf) '((7 . "relu_bias")) dts))
+         (t2 (sys-time-ns)) (rb4 (plf/fuse-plan-lines-typed (car lb4) (cdr lb4) '((7 . "relu_bias")) dts))
+         (t3 (sys-time-ns)) (rb (plf/fuse-plan-lines-typed (car lb) (cdr lb) '((7 . "relu_bias")) dts))
+         (t4 (sys-time-ns))
+         (ms-f4 (fx/ (fx- t1 t0) 1000000)) (ms-f (fx/ (fx- t2 t1) 1000000))
+         (ms-b4 (fx/ (fx- t3 t2) 1000000)) (ms-b (fx/ (fx- t4 t3) 1000000)))
+    (assert-eq "Long-span multi-hint H=150 fused (hint 0)" 1 (plf/ltfused-n-fused rf4))
+    (assert-eq "Long-span multi-hint H=600 fused (hint 0)" 1 (plf/ltfused-n-fused rf))
+    (assert-eq "Long-span multi-hint H=600 599 KERNEL_LAUNCH" 599
+               (count-prefix (plf/ltfused-lines rf) "KERNEL_LAUNCH " 0))
+    (assert-eq "Long-span multi-hint barrier H=150 rejected" 0 (plf/ltfused-n-fused rb4))
+    (assert-eq "Long-span multi-hint barrier H=600 rejected" 0 (plf/ltfused-n-fused rb))
+    (assert-eq "Long-span multi-hint barrier H=600 600 KERNEL_LAUNCH" 600
+               (count-prefix (plf/ltfused-lines rb) "KERNEL_LAUNCH " 0))
+    (check-linear-ms! "Long-span multi-hint lc-fcons" ms-f4 ms-f)
+    (check-linear-ms! "Long-span multi-hint barrier" ms-b4 ms-b)
+    (print (cat "  [ok] Gate 3 Long-span multi-hint H=600 O(N): lc_fcons=" (str ms-f4) "/" (str ms-f)
+                "ms barrier=" (str ms-b4) "/" (str ms-b) "ms\n"))
+    t))
+
+;; Opus L1/L2 + Sol M2: N=2000 long-span & multi-hint Big-O checks with N/4 scaling ratio.
+(def- check-longspan-bigo-fusion! () -> bool !io
+  (let* ((n 2000) (n4 500)
+         (dts '(("p:0" . "f32") ("p:1" . "f32") ("p:2" . "f32")))
+         (nels '(("p:0" . 64) ("p:1" . 64) ("p:2" . 64)))
+         (gs4 (rep-line n4 "GEMM p:0 p:1 8 8 8 0 0" nil))
+         (gs (rep-line n "GEMM p:0 p:1 8 8 8 0 0" nil))
+         (pa4 (build-longspan-tail 0 n4 "EW_BINARY add r:" " p:2" gs4 nil))
+         (pa (build-longspan-tail 0 n "EW_BINARY add r:" " p:2" gs nil))
+         (pl4 (build-longspan-tail 0 n4 "EW_UNARY relu r:" "" gs4 nil))
+         (pl (build-longspan-tail 0 n "EW_UNARY relu r:" "" gs nil))
+         (pm4 (build-multi-hint 0 125 nil nil))
+         (pm (build-multi-hint 0 500 nil nil))
+         (hl (append (cons "FILL f32 64 0.0" gs)
+                     (list (cat "KERNEL_LAUNCH 7 1 1 1 64 1 1 0 3 r:f32:r:" (str n) " r:f32:p:2 w:f32:r:0"))))
+         (t0 (sys-time-ns))
+         (ra4 (pdf/fuse-acc-bgrad-lines (car pa4) (cdr pa4) dts nels t nil nil nil))
+         (t1 (sys-time-ns))
+         (ra (pdf/fuse-acc-bgrad-lines (car pa) (cdr pa) dts nels t nil nil nil))
+         (t2 (sys-time-ns))
+         (rl4 (plf/fuse-plan-lines-typed (car pl4) (cdr pl4) nil dts))
+         (t3 (sys-time-ns))
+         (rl (plf/fuse-plan-lines-typed (car pl) (cdr pl) nil dts))
+         (t4 (sys-time-ns))
+         (rm4 (plf/fuse-plan-lines-typed (car pm4) (cdr pm4) '((7 . "relu_bias")) dts))
+         (t5 (sys-time-ns))
+         (rm (plf/fuse-plan-lines-typed (car pm) (cdr pm) '((7 . "relu_bias")) dts))
+         (t6 (sys-time-ns))
+         (rh (plf/fuse-plan-lines-typed hl '(0) '((7 . "relu_bias")) dts))
+         (t7 (sys-time-ns))
+         (ms-a4 (fx/ (fx- t1 t0) 1000000)) (ms-acc (fx/ (fx- t2 t1) 1000000))
+         (ms-l4 (fx/ (fx- t3 t2) 1000000)) (ms-lt (fx/ (fx- t4 t3) 1000000))
+         (ms-m4 (fx/ (fx- t5 t4) 1000000)) (ms-mh (fx/ (fx- t6 t5) 1000000))
+         (ms-hs (fx/ (fx- t7 t6) 1000000)))
+    (assert-eq "Long-span N=500 plan_dcn_fuse acc count" n4 (pdf/pdfused-n-acc ra4))
+    (assert-eq "Long-span N=2000 plan_dcn_fuse acc count" n (pdf/pdfused-n-acc ra))
+    (assert-eq "Long-span N=2000 plan_dcn_fuse lines" n (length (pdf/pdfused-lines ra)))
+    (assert-eq "Long-span N=2000 plan_dcn_fuse 0 GEMM" 0 (count-prefix (pdf/pdfused-lines ra) "GEMM " 0))
+    (assert-eq "Long-span N=500 plan_lt_fuse verb count" n4 (plf/ltfused-n-fused rl4))
+    (assert-eq "Long-span N=2000 plan_lt_fuse verb count" n (plf/ltfused-n-fused rl))
+    (assert-eq "Long-span N=2000 plan_lt_fuse lines" n (length (plf/ltfused-lines rl)))
+    (assert-eq "Long-span N=2000 plan_lt_fuse 0 GEMM" 0 (count-prefix (plf/ltfused-lines rl) "GEMM " 0))
+    (assert-eq "Multi-hint M=125 plan_lt_fuse count" 125 (plf/ltfused-n-fused rm4))
+    (assert-eq "Multi-hint M=500 plan_lt_fuse count" 500 (plf/ltfused-n-fused rm))
+    (assert-eq "Multi-hint M=500 0 KERNEL_LAUNCH" 0 (count-prefix (plf/ltfused-lines rm) "KERNEL_LAUNCH " 0))
+    (assert-eq "Long-span single-hint plan_lt_fuse count" 1 (plf/ltfused-n-fused rh))
+    (assert-eq "Long-span single-hint 0 KERNEL_LAUNCH" 0 (count-prefix (plf/ltfused-lines rh) "KERNEL_LAUNCH " 0))
+    (check-linear-ms! "Long-span plan_dcn_fuse" ms-a4 ms-acc)
+    (check-linear-ms! "Long-span plan_lt_fuse verb" ms-l4 ms-lt)
+    (check-linear-ms! "Multi-hint plan_lt_fuse lc-fcons" ms-m4 ms-mh)
+    (assert-true (cat "Long-span single-hint too slow: " (str ms-hs) " ms") (fx<= ms-hs 500))
+    (print (cat "  [ok] Gate 3 Long-span N=2000 O(N): dcn_segs=" (str ms-a4) "/" (str ms-acc)
+                "ms lt_bar=" (str ms-l4) "/" (str ms-lt) "ms multi_hint=" (str ms-m4) "/" (str ms-mh)
+                "ms span_hint=" (str ms-hs) "ms\n"))
+    (check-longspan-multi-hint-bigo! dts)))
+
+;; Gate 3a & 3b: plan-line fuse-acc-bgrad-lines positive/negative cases and plan_lt_fuse barriers.
+(def- gate3-plan-line-tests! () -> bool !io
+  (let* ((dts-f32 '(("p:0" . "f32") ("p:1" . "f32") ("p:2" . "f32")))
+         (dts-bf16 '(("p:0" . "bf16") ("p:1" . "bf16")))
+         (dts-f16 '(("p:0" . "f16") ("p:1" . "f16")))
+         (dts-f64 '(("p:0" . "f64") ("p:1" . "f64")))
+         ;; Exact plan-input element counts: a reduced operand of unknown or wrong numel never fuses.
+         (n77 '(("p:0" . 77) ("p:2" . 77))) (n192 '(("p:0" . 192))) (n512 '(("p:0" . 512))) (n64 '(("p:0" . 64)))
+         ;; 3a. Plan-line fuse-acc-bgrad-lines: bgrada auto-fusion restricted to ta=1 ONLY (ta=0 stays unfused)
+         (lta0 '("GEMM p:0 p:1 7 5 11 0 0" "REDUCE_AXIS sum p:0 7 11 1"))
+         (r0 (pdf/fuse-acc-bgrad-lines lta0 '(0 1) dts-f32 n77 t t nil nil))
+         (_0a (assert-eq "bgrada ta0 tb0 does NOT auto-fuse" 0 (pdf/pdfused-n-bgrad r0)))
+         (_0b (assert-eq "bgrada ta0 tb0 lines unchanged" lta0 (pdf/pdfused-lines r0)))
+         (r1 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 7 5 11 1 0" "REDUCE_AXIS sum p:0 1 11 7")
+                                       '(0 1) dts-f32 n77 t t nil nil))
+         (_1a (assert-eq "bgrada ta1 tb0 n-bgrad" 1 (pdf/pdfused-n-bgrad r1)))
+         (_1b (assert-eq "bgrada ta1 tb0 lines"
+                         '("ALLOC f32 7" "LT_GEMM bgrada p:0 p:1 r:0 7 5 11 1 0")
+                         (pdf/pdfused-lines r1)))
+         (_1c (assert-eq "bgrada ta1 tb0 outs" '(1 0) (pdf/pdfused-out-regs r1)))
+         (_1d (assert-eq "bgrada eliminates REDUCE_AXIS" 0 (count-prefix (pdf/pdfused-lines r1) "REDUCE_AXIS " 0)))
+         (r2 (pdf/fuse-acc-bgrad-lines '("REDUCE_AXIS sum p:0 1 24 8" "GEMM p:0 p:1 8 16 24 1 0")
+                                       '(1 0) dts-bf16 n192 t t nil nil))
+         (_2a (assert-eq "bgrada bf16 ta1 before n-bgrad" 1 (pdf/pdfused-n-bgrad r2)))
+         (_2b (assert-eq "bgrada bf16 ta1 before lines"
+                         '("ALLOC bf16 8" "LT_GEMM bgrada p:0 p:1 r:0 8 16 24 1 0")
+                         (pdf/pdfused-lines r2)))
+         (_2c (assert-eq "bgrada bf16 ta1 before outs" '(1 0) (pdf/pdfused-out-regs r2)))
+         (r3 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 16 8 32 1 1" "REDUCE_AXIS sum p:0 1 32 16")
+                                       '(0 1) dts-f16 n512 t t nil nil))
+         (_3a (assert-eq "bgrada f16 ta1 tb1 n-bgrad" 1 (pdf/pdfused-n-bgrad r3)))
+         (_3b (assert-eq "bgrada f16 ta1 tb1 lines"
+                         '("ALLOC f16 16" "LT_GEMM bgrada p:0 p:1 r:0 16 8 32 1 1")
+                         (pdf/pdfused-lines r3)))
+         (_3o1 (assert-eq "bf16 odd 7x5x11 ta1 bgrada not fused" 0
+                          (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 7 5 11 1 0" "REDUCE_AXIS sum p:0 1 11 7")
+                                                                         '(0 1) dts-bf16 n77 t t nil nil))))
+         (_3o2 (assert-eq "f16 16x8x33 bgradb not fused (K odd)" 0
+                          (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 16 8 33 0 0" "REDUCE_AXIS sum p:1 1 33 8")
+                                                                         '(0 1) dts-f16 '(("p:1" . 264)) t t nil nil))))
+         (rsb (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:2 8 16 24 0 0" "GEMM p:1 p:2 8 16 24 1 0"
+                                          "REDUCE_AXIS sum p:2 1 24 16" "REDUCE_AXIS sum p:1 1 24 8")
+                                        '(0 1 2 3) dts-f32 '(("p:0" . 192) ("p:1" . 192) ("p:2" . 384)) t t nil nil))
+         (_sb1 (assert-eq "shared-B: both GEMMs fuse" 2 (pdf/pdfused-n-bgrad rsb)))
+         (_sb2 (assert-eq "shared-B: 1 bgradb + 1 bgrada"
+                          '(1 1) (list (count-prefix (pdf/pdfused-lines rsb) "LT_GEMM bgradb p:0 p:2 " 0)
+                                       (count-prefix (pdf/pdfused-lines rsb) "LT_GEMM bgrada p:1 p:2 " 0))))
+         (_sb3 (assert-eq "shared-B: 0 REDUCE_AXIS left" 0 (count-prefix (pdf/pdfused-lines rsb) "REDUCE_AXIS " 0)))
+         (rseg (pdf/fuse-acc-bgrad-lines '("REDUCE_AXIS sum p:0 1 8 8" "ALLOC f32 8" "LT_GEMM bgrada p:0 p:1 r:1 8 8 8 1 0"
+                                           "GEMM p:0 p:1 8 8 8 1 0" "REDUCE_AXIS sum p:0 1 8 8")
+                                         '(0 3 4) dts-f32 n64 t t nil nil))
+         (_sg1 (assert-eq "segment: GEMM fuses with its own-segment reduce" 1 (pdf/pdfused-n-bgrad rseg)))
+         (_sg2 (assert-eq "segment: earlier-segment reduce kept" 1 (count-prefix (pdf/pdfused-lines rseg) "REDUCE_AXIS " 0)))
+         (_3c (assert-eq "psb count-fused-ops counts bgrada"
+                         '(0 1 0) (psb/count-fused-ops (pdf/pdfused-lines r3) nil 0 0 0)))
+         ;; 3b. Plan-line negative cases
+         (rn1 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 7 5 11 1 0" "REDUCE_AXIS sum p:2 1 11 7")
+                                        '(0 1) dts-f32 n77 t t nil nil))
+         (_n1 (assert-eq "neg non-sibling must not fuse" 0 (pdf/pdfused-n-bgrad rn1)))
+         (rn2 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 7 5 11 0 0" "REDUCE_AXIS sum p:0 1 11 7")
+                                        '(0 1) dts-f32 n77 t t nil nil))
+         (_n2 (assert-eq "neg wrong axis ta=0 must not fuse" 0 (pdf/pdfused-n-bgrad rn2)))
+         (rn3 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 7 5 11 1 0" "REDUCE_AXIS sum p:0 7 11 1")
+                                        '(0 1) dts-f32 n77 t t nil nil))
+         (_n3 (assert-eq "neg wrong axis ta=1 must not fuse" 0 (pdf/pdfused-n-bgrad rn3)))
+         (rn4 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:0 8 8 8 1 0" "REDUCE_AXIS sum p:0 1 8 8")
+                                        '(0 1) dts-f32 n64 t t nil nil))
+         (_n4 (assert-eq "neg A==B alias must not fuse" 0 (pdf/pdfused-n-bgrad rn4)))
+         (rn5 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 8 8 8 1 0" "REDUCE_AXIS sum p:0 1 8 8")
+                                        '(0 1) dts-f64 n64 t t nil nil))
+         (_n5 (assert-eq "neg f64 unsupported dtype must not fuse" 0 (pdf/pdfused-n-bgrad rn5)))
+         (rn6 (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 8 8 8 1 0"
+                                          "ALLOC f32 8"
+                                          "LT_GEMM bgrada p:0 p:1 r:1 8 8 8 1 0"
+                                          "REDUCE_AXIS sum p:0 1 8 8")
+                                        '(0 3) dts-f32 n64 t t nil nil))
+         (_n6 (assert-eq "neg barrier LT_GEMM bgrada blocks dcn fuse" 0 (pdf/pdfused-n-bgrad rn6)))
+         (lnel '("GEMM p:0 p:1 16 8 24 1 0" "REDUCE_AXIS sum p:0 1 24 16"))
+         (_n9 (assert-eq "neg A numel 385 != M*K=384 must not fuse" 0
+                         (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines lnel '(0 1) dts-f32 '(("p:0" . 385)) t t nil nil))))
+         (_n10 (assert-eq "neg A numel unknown must not fuse" 0
+                          (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines lnel '(0 1) dts-f32 nil t t nil nil))))
+         (_p10 (assert-eq "A numel exactly M*K=384 (ta=1) fuses" 1
+                          (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines lnel '(0 1) dts-f32 '(("p:0" . 384)) t t nil nil))))
+         (_n11 (assert-eq "neg B numel 129 != K*N=128 must not fuse (bgradb)" 0
+                          (pdf/pdfused-n-bgrad (pdf/fuse-acc-bgrad-lines '("GEMM p:0 p:1 8 8 16 0 0" "REDUCE_AXIS sum p:1 1 16 8")
+                                                                         '(0 1) dts-f32 '(("p:1" . 129)) t t nil nil))))
+         (rlt (plf/fuse-plan-lines-typed '("GEMM p:0 p:1 8 8 8 0 0"
+                                           "ALLOC f32 8"
+                                           "LT_GEMM bgrada p:0 p:1 r:1 8 8 8 0 0"
+                                           "EW_UNARY relu r:0")
+                                         '(3) nil dts-f32))
+         (_n7 (assert-eq "plan_lt_fuse treats LT_GEMM bgrada as barrier" 0 (plf/ltfused-n-fused rlt)))
+         (rlt2 (plf/fuse-plan-lines-typed '("GEMM p:0 p:1 8 8 8 0 0"
+                                            "ALLOC f32 8"
+                                            "LT_GEMM bgrada_tf32 p:0 p:1 r:1 8 8 8 0 0"
+                                            "EW_UNARY relu r:0")
+                                          '(3) nil dts-f32))
+         (_n8 (assert-eq "plan_lt_fuse treats LT_GEMM bgrada_tf32 as barrier" 0 (plf/ltfused-n-fused rlt2))))
+    t))
+
+;; Gate 3c: Tensor-DAG bg-collect matcher positive and negative cases.
+(def- gate3-bg-collect-tests! () -> bool !io
+  (let* ((a (ten/tensor-symbolic "a" 'f32 '(16 24)))
+         (b (ten/tensor-symbolic "b" 'f32 '(24 8)))
+         (c (ten/tensor-symbolic "c" 'f32 '(16 24)))
+         (dy (ten/tensor-symbolic "dy" 'f32 '(24 16)))
+         (dybf (ten/tensor-symbolic "dybf" 'bf16 '(24 16)))
+         (sq (ten/tensor-symbolic "sq" 'f32 '(16 16)))
+         (af64 (ten/tensor-symbolic "af64" 'f64 '(24 16)))
+         (bf64 (ten/tensor-symbolic "bf64" 'f64 '(24 8)))
+         (abf (ten/tensor-symbolic "abf" 'bf16 '(16 24)))
+         (bbf (ten/tensor-symbolic "bbf" 'bf16 '(24 8)))
+         (_d1 (assert-eq "bg-collect ta=0 sum(A, 1) does NOT auto-fuse" 0
+                         (length (pdf/bg-collect (list (ops/t-matmul a b) (ops/t-sum a 1 nil)) (map)))))
+         (m-a0 (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dy -2 -1) b) (ops/t-sum dy 0 nil)) (map)))
+         (_d2 (assert-true "bg-collect matmul(dy^T, B) + sum(dy, 0) -> 1 match with is-a=t"
+                           (and (fx= (length m-a0) 1) (pdf/bgmatch-is-a (car m-a0)))))
+         (m-bf (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dybf -2 -1) bbf) (ops/t-sum dybf 0 nil)) (map)))
+         (_d3 (assert-true "bg-collect bf16 ta=1 matmul(dy^T, B) + sum(dy, 0) -> 1 match with is-a=t"
+                           (and (fx= (length m-bf) 1) (pdf/bgmatch-is-a (car m-bf)))))
+         (_d3n (assert-eq "bg-collect bf16 ta=0 sum(A, 1) does NOT auto-fuse" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul abf bbf) (ops/t-sum abf 1 nil)) (map)))))
+         (_dn1 (assert-eq "bg-collect neg non-sibling" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dy -2 -1) b) (ops/t-sum c 1 nil)) (map)))))
+         (_dn2 (assert-eq "bg-collect neg wrong axis sum(A, 0)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul a b) (ops/t-sum a 0 nil)) (map)))))
+         (_dn3 (assert-eq "bg-collect neg wrong axis sum(B, 1)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul a b) (ops/t-sum b 1 nil)) (map)))))
+         (_dn4 (assert-eq "bg-collect neg alias matmul(sq,sq)+sum(sq,1)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul sq sq) (ops/t-sum sq 1 nil)) (map)))))
+         (_dn5 (assert-eq "bg-collect neg alias matmul(sq^T,sq)+sum(sq,0)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose sq -2 -1) sq)
+                                                        (ops/t-sum sq 0 nil)) (map)))))
+         (_dn6 (assert-eq "bg-collect neg f64 unsupported dtype" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose af64 -2 -1) bf64)
+                                                        (ops/t-sum af64 0 nil)) (map)))))
+         (dq (ten/tensor-symbolic "dq" 'f32 '(16 16)))
+         (bq (ten/tensor-symbolic "bq" 'f32 '(16 8)))
+         (_dn7 (assert-eq "bg-collect neg identity transpose (0, 0)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dq 0 0) bq) (ops/t-sum dq 0 nil)) (map)))))
+         (_dn8 (assert-eq "bg-collect neg identity transpose (-1, 1)" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dq -1 1) bq) (ops/t-sum dq 0 nil)) (map)))))
+         (_dp8 (assert-eq "bg-collect pos real transpose (1, 0) of square dq" 1
+                          (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dq 1 0) bq) (ops/t-sum dq 0 nil)) (map)))))
+         (tdy (ten/t-transpose dy -2 -1))
+         (_dn9 (assert-eq "bg-collect neg externally memoized transpose input" 0
+                          (length (pdf/bg-collect (list (ops/t-matmul tdy b) (ops/t-sum dy 0 nil))
+                                                  (put (map) (ten/tensor-id tdy) "p:0")))))
+         (sdy0 (ops/t-sum dy 0 nil))
+         (_dn10 (assert-eq "bg-collect pairs B-depends-on-sum(dy, 0) (lowering drops it)" 1
+                           (length (pdf/bg-collect (list (ops/t-matmul (ten/t-transpose dy -2 -1)
+                                                                       (ops/t-add b (ops/t-sum sdy0 0 nil)))
+                                                         sdy0) (map)))))
+         (sb0 (ops/t-sum b 0 nil))
+         (_dn11 (assert-eq "bg-collect pairs A-depends-on-sum(B, 0) (lowering drops it)" 1
+                           (length (pdf/bg-collect (list (ops/t-matmul (ops/t-add a (ops/t-sum sb0 0 nil)) b) sb0) (map))))))
+    t))
+
+;; Gate 3 runner: plan-line rewrites, LT barrier checks, bg-collect Tensor-DAG matcher, G=1000 & N=2000 Big-O checks.
+(def- gate3-fusion-tests! () -> bool !io
+  (gate3-plan-line-tests!)
+  (gate3-bg-collect-tests!)
+  (check-bigo-fusion!)
+  (check-longspan-bigo-fusion!)
+  (print "[PASS] Gate 3: plan_lt_fuse & plan_dcn_fuse bgrada ta=1-only auto-fusion, negatives, G=1000 & N=2000 long-span Big-O checks\n")
+  t)
+
+;; Creates and runs a 2-output (dbias, D) plan, asserting PLAN_RUN fails with an error mentioning want.
+(def- plan-run-err! ((sess rt/RtSession) (tag str) (ins (list i64)) (n-in i64) (ops-ls (list str)) (want str)) -> bool
+  (!io !fs !net !try)
+  (let* ((pid (ok! (cat tag ":create") (rt/rt-plan-create sess n-in (list (fx- (length ops-ls) 1) (fx- (length ops-ls) 2))
+                                                          ops-ls)))
+         (r (rt/rt-plan-run sess pid ins nil)))
+    (ok! (cat tag ":free") (rt/rt-plan-free sess pid))
+    (assert-true (cat tag " must fail with " want " -> " (format-sexp r))
+                 (and (eq (car r) 'err) (s/contains (str (cdr r)) want)))))
+
+;; Byte-range VIEW alias rejections (bias VIEW of A, of B, and two VIEWs of one ALLOC) on one session.
+(def- view-alias-negatives! ((sess rt/RtSession) (tag str) (want str)) -> bool (!io !fs !net !try)
+  (let ((ha (upload-dt! sess 'f32 (det-f32 384 701 0.5)))
+        (hb (upload-dt! sess 'f32 (det-f32 192 702 0.5))))
+    (plan-run-err! sess (cat tag " bias VIEW of A") (list ha hb) 2
+                   '("VIEW p:0 f32 8 16" "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 0 0") want)
+    (plan-run-err! sess (cat tag " bias VIEW of B") (list ha hb) 2
+                   '("VIEW p:1 f32 0 8" "LT_GEMM bgradb p:0 p:1 r:0 16 8 24 0 0") want)
+    (plan-run-err! sess (cat tag " bias VIEW straddling A VIEW of one ALLOC") (list hb) 1
+                   '("ALLOC f32 400" "VIEW r:0 f32 0 384" "VIEW r:0 f32 380 16" "LT_GEMM bgrada r:1 p:0 r:2 16 8 24 0 0")
+                   want)
+    (ok! (cat tag ":free a") (rt/rt-free sess ha))
+    (ok! (cat tag ":free b") (rt/rt-free sess hb))
+    t))
+
+;; Gate 3d runner: runtime negatives on the CPU daemon and on mock CUDA (byte-range VIEW alias, mixed-dtype dbias
+;; of numel M + 1 rejected before any launch, and its exact-length positive twin).
+(def- gate3-runtime-negatives! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((csess (ok! "cpu start gate3d" (rt/rt-start rt-bin "cpu"))))
+    (view-alias-negatives! csess "cpu" "LT_GEMM bias / shape mismatch")
+    ;; Same exact-length rule as CUDA: bf16 A/B with an f32 dbias of numel M + 1 is rejected before dispatch.
+    (let ((ha (upload-dt! csess 'bf16 (det-f32 384 703 0.5))) (hb (upload-dt! csess 'bf16 (det-f32 192 704 0.5))))
+      (plan-run-err! csess "cpu mixed-dtype dbias numel M+1" (list ha hb) 2
+                     '("ALLOC f32 17 UNINIT" "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 0 0") "LT_GEMM bias / shape mismatch")
+      (ok! "cpu free ha" (rt/rt-free csess ha))
+      (ok! "cpu free hb" (rt/rt-free csess hb)))
+    (rt/rt-stop csess))
+  (let* ((launcher (build-mock-launcher! tmpdir "mock_g3" rt-bin "0" "" ""))
+         (msess (ok! "mock cuda start gate3d" (rt/rt-start launcher "cuda")))
+         (_v (view-alias-negatives! msess "cuda" "LT_GEMM operand mismatch or alias"))
+         (av (det-f32 384 703 0.5)) (bv (det-f32 192 704 0.5))
+         (ha (upload-dt! msess 'bf16 av))
+         (hb (upload-dt! msess 'bf16 bv)))
+    (plan-run-err! msess "cuda mixed-dtype dbias numel M+1" (list ha hb) 2
+                   '("ALLOC f32 17 UNINIT" "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 0 0") "SHAPE_MISMATCH LT_GEMM shape mismatch")
+    (let* ((pid (ok! "mixed M create" (rt/rt-plan-create msess 2 '(1 0) '("ALLOC f32 16 UNINIT" "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 0 0"))))
+           (o (ok! "mixed M run" (rt/rt-plan-run msess pid (list ha hb) nil)))
+           (got (download-dt! msess 'f32 (cadr o)))
+           (ref (ref-rsum 'bf16 'f32 av 16 24 nil 0 (f32-vec-make 16 0.0)))
+           (d (max-diff-lp got ref 0 16 0.0)))
+      (ok! "mixed M free plan" (rt/rt-plan-free msess pid))
+      (ok! "mixed M free o0" (rt/rt-free msess (car o)))
+      (ok! "mixed M free o1" (rt/rt-free msess (cadr o)))
+      (assert-true (cat "cuda mixed bf16 A + f32 dbias numel M: diff=" (str d)) (not (f64> d 1e-4))))
+    (check-f16-overflow-dbias! msess "mock cuda f16->f32 overflow")
+    (ok! "free ha" (rt/rt-free msess ha))
+    (ok! "free hb" (rt/rt-free msess hb))
+    (rt/rt-stop msess)
+    (unaligned-bf16-view-cast0! tmpdir launcher))
+  (print (cat "[PASS] Gate 3d: CPU + mock-CUDA byte-range VIEW alias rejection, mixed-dtype dbias numel M+1 rejected "
+              "upfront on CPU and CUDA, f16 A=4096 K=24 -> exact f32 98304, ALIEN_ML_CUDA_CAST=0 offset-1 bf16 VIEW\n"))
+  t)
+
+;; ALIEN_ML_CUDA_CAST=0 classic bgrada fallback on an offset-1 (2-byte-aligned) bf16 VIEW of A with a bf16 dbias: the
+;; reduce reads the 16-bit elements directly and stores dbias rounded, so nothing is cast after the GEMM.
+(def- unaligned-bf16-view-cast0! ((tmpdir str) (launcher str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((lp (sh/path-join tmpdir "mock_g3_cast0.sh"))
+         (_w (write-file lp (cat "#!/bin/sh\nALIEN_ML_CUDA_CAST=0 exec " launcher " \"$@\"\n")))
+         (_ch (sh/exec-cmd (list "chmod" "+x" lp) ""))
+         (sess (ok! "mock cuda start (CAST=0)" (rt/rt-start lp "cuda")))
+         (av (det-f32 385 705 0.5)) (bv (det-f32 192 706 0.5)) (a1 (f32-slice av 1 0 384 (f32-vec-make 384 0.0)))
+         (ha (upload-dt! sess 'bf16 av)) (hb (upload-dt! sess 'bf16 bv))
+         (pid (ok! "cast0 create" (rt/rt-plan-create sess 2 '(2 1) '("VIEW p:0 bf16 1 384" "ALLOC bf16 16 UNINIT"
+                                                                      "LT_GEMM bgrada r:0 p:1 r:1 16 8 24 0 0"))))
+         (o (ok! "cast0 offset-1 bf16 VIEW run" (rt/rt-plan-run sess pid (list ha hb) nil)))
+         (dd (max-diff-lp (download-dt! sess 'bf16 (car o))
+                          (ref-gemm-lp 'bf16 a1 bv 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)) 0 128 0.0))
+         (ddb (max-diff-lp (download-dt! sess 'bf16 (cadr o)) (ref-rsum 'bf16 'bf16 a1 16 24 nil 0 (f32-vec-make 16 0.0))
+                           0 16 0.0)))
+    (free-all! sess (append o (list ha hb)))
+    (ok! "cast0 free plan" (rt/rt-plan-free sess pid))
+    (check-f16-overflow-dbias! sess "mock cuda CAST=0 f16->f32 overflow")
+    (rt/rt-stop sess)
+    (assert-true (cat "CAST=0 offset-1 bf16 VIEW D diff=" (str dd)) (not (f64> dd 0.08)))
+    (assert-true (cat "CAST=0 offset-1 bf16 VIEW dbias diff=" (str ddb)) (not (f64> ddb 0.08)))))
+
+;; ---------------------------------------------------------------------------
+;; Mock-CUDA launcher builder shared by Gate 4 and Gate 5
+;; ---------------------------------------------------------------------------
+
+;; Builds mock_libcuda.so, mock_libcublas.so, and a shell launcher in tmpdir.
+(def- build-mock-launcher! ((tmpdir str) (name str) (rt-bin str) (cgraph str) (cuda-log str)
+                            (plan-dump str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((cc (let ((c (sh/which "cc"))) (if (not (null c)) (str c) (find-tool "gcc"))))
+         (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
+         (cu-o (sh/path-join tmpdir "mock_libcuda_fs.o"))
+         (bl-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (bl-o (sh/path-join tmpdir "mock_libcublas_fs.o")))
+    (if (not (sh/file-p cu-so))
+      (let* ((r1a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                     "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+             (_c1a (assert-true (cat "build mock_libcuda_fs.o: " (at r1a 2)) (fx= (at r1a 0) 0)))
+             (r1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                    "-o" cu-so "ext/ml/mock_libcuda.c" cu-o "-lm") "")))
+        (assert-true (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0)))
+      t)
+    (if (not (sh/file-p bl-so))
+      (let* ((r2a (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                     "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+             (_c2a (assert-true (cat "build mock_libcublas_fs.o: " (at r2a 2)) (fx= (at r2a 0) 0)))
+             (r2 (sh/exec-cmd (list cc "-std=c11" "-O2" "-fPIC" "-shared" "-Iext/ml"
+                                    "-o" bl-so "ext/ml/mock_libcublas.c" bl-o "-lm") "")))
+        (assert-true (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0)))
+      t)
+    (let* ((lp (sh/path-join tmpdir (cat name ".sh")))
+           (log-env (if (fx> (len cuda-log) 0) (cat " ALIEN_ML_MOCK_CUDA_LOG=" cuda-log) ""))
+           (dump-env (if (fx> (len plan-dump) 0) (cat " ALIEN_ML_PLAN_DUMP=" plan-dump) ""))
+           (_w (write-file lp (cat "#!/bin/sh\nALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" cu-so
+                                   " ALIEN_ML_CUBLAS_LIB=" bl-so
+                                   " ALIEN_ML_PLAN_CGRAPH=" cgraph
+                                   log-env dump-env
+                                   " exec " rt-bin " \"$@\"\n")))
+           (_ch (sh/exec-cmd (list "chmod" "+x" lp) "")))
+      lp)))
+
+;; ---------------------------------------------------------------------------
+;; Gate 4: SwishLN residual pre-lowering parity
+;; ---------------------------------------------------------------------------
+
+;; Pure-Alien reference for y = res + x * sigmoid(LayerNorm(x, w, b, eps)).
+(def- ref-swish-ln-res-row ((res f32-vec) (x f32-vec) (w f32-vec) (b f32-vec)
+                            (row i64) (cols i64) (eps f64) (out !f32-vec)) -> !f32-vec
+  (let* ((base (fx* row cols))
+         (mu (f64/ (ref-sum-row x base 0 cols 0.0) (f64 cols)))
+         (var (f64/ (ref-var-row x base mu 0 cols 0.0) (f64 cols)))
+         (rstd (m/rsqrt (f64+ var eps))))
+    (ref-swish-ln-res-write res x w b base mu rstd 0 cols out)))
+
+;; Sums row elements in f64.
+(def- ref-sum-row ((x f32-vec) (base i64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (ref-sum-row x base (fx+ c 1) cols (f64+ acc (f32-vec-ref x (fx+ base c))))))
+
+;; Sums (x - mu)^2 across row elements in f64.
+(def- ref-var-row ((x f32-vec) (base i64) (mu f64) (c i64) (cols i64) (acc f64)) -> f64
+  (if (fx>= c cols) acc
+    (let ((d (f64- (f32-vec-ref x (fx+ base c)) mu)))
+      (ref-var-row x base mu (fx+ c 1) cols (f64+ acc (f64* d d))))))
+
+;; Writes res + x * sigmoid((x - mu) * rstd * w + b) for one row.
+(def- ref-swish-ln-res-write ((res f32-vec) (x f32-vec) (w f32-vec) (b f32-vec)
+                              (base i64) (mu f64) (rstd f64) (c i64) (cols i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= c cols) out
+    (let* ((idx (fx+ base c))
+           (xv (f32-vec-ref x idx))
+           (ln (f64+ (f64* (f64* (f64- xv mu) rstd) (f32-vec-ref w c)) (f32-vec-ref b c)))
+           (sig (m/sigmoid ln))
+           (yv (r32 (f64+ (f32-vec-ref res idx) (r32 (f64* xv sig))))))
+      (ref-swish-ln-res-write res x w b base mu rstd (fx+ c 1) cols (f32-vec-set out idx yv)))))
+
+;; Computes reference SwishLN + residual over all rows.
+(def- ref-swish-ln-res ((res f32-vec) (x f32-vec) (w f32-vec) (b f32-vec)
+                        (rows i64) (cols i64) (eps f64) (r i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= r rows) out
+    (ref-swish-ln-res res x w b rows cols eps (fx+ r 1)
+                      (ref-swish-ln-res-row res x w b r cols eps out))))
+
+;; Converts a list of f64 into an f32-vec.
+(def- list->f32-lp ((xs (list f64)) (i i64) (v !f32-vec)) -> f32-vec
+  (if (null xs) v (list->f32-lp (cdr xs) (fx+ i 1) (f32-vec-set v i (car xs)))))
+
+;; Elementwise f32-vec add.
+(def- vec-add-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (vec-add-f32 a b (fx+ i 1) n (f32-vec-set out i (r32 (f64+ (f32-vec-ref a i) (f32-vec-ref b i)))))))
+
+;; SIMT slice argument holding v in dtype dt (f32 values, or bf16 bit patterns in a u16 buffer).
+(def- sim-in ((dt sym) (v f32-vec) (n i64)) -> any
+  (if (eq dt 'bf16)
+    (sim/sim-arg-slice 'u16 (sim/make-simbuf -1 'u16 (bits-pv v 0 n (pvec-empty))))
+    (sim/sim-arg-slice 'f32 (sim/buf-f32-from-list (f32->list v 0 n nil)))))
+
+;; Zero SIMT output slice of n elements in dtype dt.
+(def- sim-out ((dt sym) (n i64)) -> any
+  (if (eq dt 'bf16)
+    (sim/sim-arg-slice 'u16 (sim/make-simbuf -1 'u16 (zero-pv n (pvec-empty))))
+    (sim/sim-arg-slice 'f32 (sim/buf-f32-make n 0.0))))
+
+;; Persistent vector of the bf16 bit patterns of v[i..n).
+(def- bits-pv ((v f32-vec) (i i64) (n i64) (pv any)) -> any
+  (if (fx>= i n) pv (bits-pv v (fx+ i 1) n (pvec-push pv (bc/bf16-to-bits (f32-vec-ref v i))))))
+
+;; Persistent vector of n integer zeros.
+(def- zero-pv ((n i64) (pv any)) -> any (if (fx<= n 0) pv (zero-pv (fx- n 1) (pvec-push pv 0))))
+
+;; SimBuf "y" contents widened to an f32-vec (bf16 bit patterns decoded).
+(def- sim-y->vec ((dt sym) (bufs any) (n i64)) -> f32-vec
+  (let ((pv (sim/simbuf-data (get bufs "y"))))
+    (sim-y-lp dt pv 0 n (f32-vec-make n 0.0))))
+
+;; Fills out[i] from SimBuf data pv.
+(def- sim-y-lp ((dt sym) (pv any) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (sim-y-lp dt pv (fx+ i 1) n
+              (f32-vec-set out i (if (eq dt 'bf16) (bc/bits-to-bf16 (pvec-ref pv i)) (f64 (pvec-ref pv i)))))))
+
+;; out[i] = round_dt(a[i] + b[i]).
+(def- vec-add-dt ((dt sym) (a f32-vec) (b f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (vec-add-dt dt a b (fx+ i 1) n (f32-vec-set out i (round-dt dt (f64+ (f32-vec-ref a i) (f32-vec-ref b i)))))))
+
+;; Rounds every element of v to dt (the values a dt upload actually holds).
+(def- vec-round-dt ((dt sym) (v f32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out (vec-round-dt dt v (fx+ i 1) n (f32-vec-set out i (round-dt dt (f32-vec-ref v i))))))
+
+;; Daemon kernel id of the loaded kernel named nm (asserted present).
+(def- kernel-id! ((sess rt/RtSession) (nm str)) -> i64 (!io !net !try)
+  (let ((m (ok! "KERNEL_LIST" (rt/rt-kernel-list sess))))
+    (assert-true (cat "fused SwishLN kernel " nm " is not loaded in the daemon") (has m nm))
+    (get m nm)))
+
+;; Fused SwishLN forward kernel name the pre-lowering must emit for dt (f32: f32 compute; bf16: bf16 weights).
+(def- sln-name ((dt sym) (rnd i64) (cols i64)) -> str
+  (if (sln-warp-p dt rnd cols) (sln/ln-warp-fwd-key dt t t) (sln/swish-ln-fwd-key-dt dt dt t rnd)))
+
+;; True when exec_rt routes this biased SwishLN forward to the default-on warp-per-row kernel (f32 / bf16, rnd 0,
+;; cols <= 64); native-rounding bf16 (rnd > 0) keeps the 128-thread kernel.
+(def- sln-warp-p ((dt sym) (rnd i64) (cols i64)) -> bool
+  (and (or (eq dt 'f32) (eq dt 'bf16)) (fx= rnd 0) (sln/warp-row-p cols)))
+
+;; Compiles y (inputs ins) on mock CUDA, asserts 0 LAYERNORM_FWD and exactly nk launches of the fused kernel named nm,
+;; runs the compiled plan on uploads of in-vals (dtype dt), and frees everything. Returns the wire ops.
+(def- compile-run-sln! ((msess rt/RtSession) (tag str) (dt sym) (ins (list ten/Tensor)) (y ten/Tensor) (nm str) (nk i64)
+                        (in-vals (list f32-vec)) (in-ns (list i64))) -> (list str) (!io !fs !net !try)
+  (let* ((p (ok! (cat tag ": compile") (xrt/ml-plan-compile! msess ins (list y))))
+         (ops-ls (xrt/rtplan-wire-ops p))
+         (kid (kernel-id! msess nm))
+         (hs (upload-all! msess dt in-vals in-ns nil))
+         (o (ok! (cat tag ": run compiled plan") (rt/rt-plan-run msess (xrt/rtplan-plan-id p) hs nil))))
+    (assert-eq (cat tag ": 0 LAYERNORM_FWD") 0 (count-prefix ops-ls "LAYERNORM_FWD " 0))
+    (assert-eq (cat tag ": fused " nm " launches") nk (count-prefix ops-ls (cat "KERNEL_LAUNCH " (str kid) " ") 0))
+    (assert-eq (cat tag ": one plan output") 1 (length o))
+    (free-all! msess o)
+    (free-all! msess hs)
+    (ok! (cat tag ": free plan") (xrt/ml-plan-free! msess p))
+    ops-ls))
+
+;; Uploads each value vector (1-D vectors keep the session dtype too).
+(def- upload-all! ((sess rt/RtSession) (dt sym) (vs (list f32-vec)) (ns (list i64)) (acc (list i64))) -> (list i64)
+  (!io !fs !net !try)
+  (if (null vs) (reverse acc)
+    (upload-all! sess dt (cdr vs) (cdr ns) (cons (upload-dt! sess dt (car vs)) acc))))
+
+;; Frees every handle.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !fs !net !try)
+  (if (null hs) t (progn (ok! "free" (rt/rt-free sess (car hs))) (free-all! sess (cdr hs)))))
+
+;; Symbolic SwishLN x * sigmoid(LayerNorm(x, w, b)) of dtype-dt tensors.
+(def- sln-of ((x ten/Tensor) (w ten/Tensor) (b ten/Tensor)) -> ten/Tensor
+  (ops/t-mul x (ops/t-sigmoid (ops/t-layer-norm x w b 1e-5))))
+
+;; Runs the unfused graph f(x, res) on the CPU daemon in dt and returns the downloaded output.
+(def- cpu-sln-out! ((csess rt/RtSession) (dt sym) (rows i64) (cols i64) (xv f32-vec) (rv f32-vec) (wv f32-vec)
+                    (bv f32-vec) (mode sym)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols))
+         (tx (ops/t-cast (ten/tensor-from-f32-list (list rows cols) (f32->list xv 0 n nil)) dt))
+         (tr (ops/t-cast (ten/tensor-from-f32-list (list rows cols) (f32->list rv 0 n nil)) dt))
+         (tw (ops/t-cast (ten/tensor-from-f32-list (list cols) (f32->list wv 0 cols nil)) dt))
+         (tb (ops/t-cast (ten/tensor-from-f32-list (list cols) (f32->list bv 0 cols nil)) dt))
+         (s (sln-of tx tw tb))
+         (y (cond ((eq mode 'right) (ops/t-add tr s)) ((eq mode 'left) (ops/t-add s tr)) (t (ops/t-add s s))))
+         (ts (ok! "cpu run sln" (xrt/ml-run! csess (list (ops/t-cast y 'f32)) nil))))
+    (list->f32-lp (ok! "dl cpu sln" (xrt/ml-to-host-list! csess (car ts))) 0 (f32-vec-make n 0.0))))
+
+;; One dtype of Gate 4: compile + run res + sln, sln + res and sln + sln (shared child) on mock CUDA (asserting the
+;; fused kernel name), then checks SIMT execution of that exact kernel + residual against the CPU daemon and f64.
+(def- gate4-dt! ((msess rt/RtSession) (csess rt/RtSession) (dt sym) (rnd i64) (tol f64)) -> bool
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((rows 4) (cols 40) (n (fx* rows cols)) (nm (sln-name dt rnd cols)) (d (str dt)) (warp (sln-warp-p dt rnd cols))
+         (xv (vec-round-dt dt (det-f32 n (fx+ 501 rnd) 0.8) 0 n (f32-vec-make n 0.0)))
+         (rv (vec-round-dt dt (det-f32 n 502 0.8) 0 n (f32-vec-make n 0.0)))
+         (wv (vec-round-dt dt (det-f32 cols 503 0.5) 0 cols (f32-vec-make cols 0.0)))
+         (bv (vec-round-dt dt (det-f32 cols 504 0.3) 0 cols (f32-vec-make cols 0.0)))
+         (x (ten/tensor-symbolic "x" dt (list rows cols)))
+         (res (ten/tensor-symbolic "res" dt (list rows cols)))
+         (w (ten/tensor-symbolic "w" dt (list cols)))
+         (b (ten/tensor-symbolic "b" dt (list cols)))
+         (s (sln-of x w b))
+         (vals (list rv xv wv bv)) (ns (list n n cols cols))
+         (_r (compile-run-sln! msess (cat d " res + sln") dt (list res x w b) (ops/t-add res s) nm 1 vals ns))
+         (_l (compile-run-sln! msess (cat d " sln + res") dt (list res x w b) (ops/t-add s res) nm 1 vals ns))
+         (_s (compile-run-sln! msess (cat d " sln + sln (shared child)") dt (list res x w b) (ops/t-add s s) nm 1 vals ns))
+         ;; SIMT execution of the exact kernel the pre-lowering emitted (mock CUDA cannot run wired GIR kernels).
+         (k (ok! (cat "verify " nm) (sln/swish-ln-verify-gir (if warp (sln/ln-warp-fwd-ast dt t t)
+                                                                  (sln/swish-ln-fwd-ast-dt dt dt t rnd)))))
+         (sr (ok! (cat "simt " nm)
+                  (sim/sim-launch k (if warp (sln/ln-warp-grid rows) (sln/swish-ln-fwd-grid rows))
+                                  (list (sim-in dt xv n) (sim-in dt wv cols) (sim-in dt bv cols) (sim-out dt n)
+                                        (sim/sim-arg-scalar 'i32 rows) (sim/sim-arg-scalar 'i32 cols)
+                                        (sim/sim-arg-scalar 'f64 1e-5))
+                                  2000000)))
+         (_ef (assert-eq (cat "simt " nm " err-flag") 0 (car sr)))
+         (sy (sim-y->vec dt (cadr sr) n))
+         (f-right (vec-add-dt dt rv sy 0 n (f32-vec-make n 0.0)))
+         (f-left (vec-add-dt dt sy rv 0 n (f32-vec-make n 0.0)))
+         (f-shared (vec-add-dt dt sy sy 0 n (f32-vec-make n 0.0)))
+         (c-right (cpu-sln-out! csess dt rows cols xv rv wv bv 'right))
+         (c-left (cpu-sln-out! csess dt rows cols xv rv wv bv 'left))
+         (c-shared (cpu-sln-out! csess dt rows cols xv rv wv bv 'shared))
+         (ref (ref-swish-ln-res rv xv wv bv rows cols 1e-5 0 (f32-vec-make n 0.0)))
+         (d1 (max-diff-lp f-right c-right 0 n 0.0))
+         (d2 (max-diff-lp f-left c-left 0 n 0.0))
+         (d3 (max-diff-lp f-shared c-shared 0 n 0.0))
+         (d4 (max-diff-lp f-right ref 0 n 0.0)))
+    (assert-true (cat d " fused res + sln vs CPU diff=" (str d1)) (not (f64> d1 tol)))
+    (assert-true (cat d " fused sln + res vs CPU diff=" (str d2)) (not (f64> d2 tol)))
+    (assert-true (cat d " fused sln + sln vs CPU diff=" (str d3)) (not (f64> d3 (f64* 2.0 tol))))
+    (assert-true (cat d " fused res + sln vs f64 reference diff=" (str d4)) (not (f64> d4 (f64* 2.0 tol))))
+    (print (cat "  [ok] Gate 4 " d ": " nm " launched once in res+sln / sln+res / sln+sln; SIMT vs CPU diffs "
+                (str d1) " " (str d2) " " (str d3) ", vs f64 " (str d4) "\n"))
+    t))
+
+;; Gate 4 runner: mock-CUDA SwishLN residual pre-lowering (f32 + bf16, shared child, two SwishLN children) with the
+;; fused kernel name asserted from the daemon KERNEL_LIST, compiled-plan execution, and SIMT/CPU numerical parity.
+(def- gate4-swish-ln-residual! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((launcher (build-mock-launcher! tmpdir "mock_swish" rt-bin "0" "" ""))
+         (msess (ok! "mock cuda start (gate4)" (rt/rt-start launcher "cuda")))
+         (csess (ok! "cpu start gate4" (rt/rt-start rt-bin "cpu")))
+         (_f (gate4-dt! msess csess 'f32 0 1e-6))
+         ;; A native bf16 graph rounds LN and sigmoid to bf16 like the unfused ops: the rnd = 2 (_rn) kernel.
+         (_b (gate4-dt! msess csess 'bf16 2 0.04))
+         ;; add(swish_ln(x1), swish_ln(x2)): BOTH children pre-lowered (2 launches of the f32 kernel).
+         (x1 (ten/tensor-symbolic "x1" 'f32 '(4 40)))
+         (x2 (ten/tensor-symbolic "x2" 'f32 '(4 40)))
+         (w (ten/tensor-symbolic "w" 'f32 '(40)))
+         (b (ten/tensor-symbolic "b" 'f32 '(40)))
+         (_2 (compile-run-sln! msess "f32 sln(x1) + sln(x2)" 'f32 (list x1 x2 w b)
+                               (ops/t-add (sln-of x1 w b) (sln-of x2 w b)) (sln-name 'f32 0 40) 2
+                               (list (det-f32 160 511 0.8) (det-f32 160 512 0.8) (det-f32 40 513 0.5) (det-f32 40 514 0.3))
+                               '(160 160 40 40))))
+    (rt/rt-stop csess)
+    (rt/rt-stop msess)
+    (print "[PASS] Gate 4: SwishLN residual pre-lowering (f32 + bf16: res+sln, sln+res, shared child; sln+sln) compiled & run on mock CUDA, fused kernel name asserted, SIMT/CPU/f64 parity\n")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5 & Gate 6 shared helpers: Sol M1 dry warmup, Neon M1 unaligned bias, C-ABI driver
+;; ---------------------------------------------------------------------------
+
+;; Computes pure-Alien reference op(A) @ op(B) + bias[col] rounded to dt.
+(def- ref-gemm-bias-lp ((dt sym) (a f32-vec) (b f32-vec) (bias f32-vec) (m i64) (n i64) (k i64)
+                        (ta bool) (tb bool) (idx i64) (mn i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= idx mn) out
+    (let* ((r (fx/ idx n)) (c (fxmod idx n))
+           (g (ref-gemm-cell 'f32 a b m n k ta tb r c 0 0.0))
+           (bv (round-dt dt (f32-vec-ref bias c))))
+      (ref-gemm-bias-lp dt a b bias m n k ta tb (fx+ idx 1) mn
+                        (f32-vec-set out idx (round-dt dt (f64+ g bv)))))))
+
+;; Runs one LT_GEMM bgrada / bgradb plan in dt (f32 or bf16) across capture + replay + changed-input replay.
+;; When check-replay is true, asserts the replay counter increments by +1 on run 3.
+(def- check-cuda-bgrad-dt! ((sess rt/RtSession) (dt sym) (ep str) (m i64) (k i64) (n i64) (ta bool) (tb bool)
+                            (ha i64) (hb i64) (av f32-vec) (bv f32-vec)
+                            (ha2 i64) (hb2 i64) (av2 f32-vec) (bv2 f32-vec) (check-replay bool)) -> bool
+  (!io !fs !net !try)
+  (let* ((is-a (equal ep "bgrada")) (blen (if is-a m n))
+         (tol (if (eq dt 'bf16) 0.12 1e-4))
+         (tag (cat (str dt) " " ep " ta" (if ta "1" "0") " tb" (if tb "1" "0")
+                   (if check-replay " cg" " eager")))
+         (pid (ok! (cat tag ":create")
+                   (rt/rt-plan-create sess 2 '(1 0)
+                                      (list (cat "ALLOC " (str dt) " " (str blen) " UNINIT")
+                                            (cat "LT_GEMM " ep " p:0 p:1 r:0 " (str m) " " (str n) " " (str k)
+                                                 (if ta " 1" " 0") (if tb " 1" " 0"))))))
+         (ref-d (ref-gemm-lp dt av bv m n k ta tb 0 (fx* m n) (f32-vec-make (fx* m n) 0.0)))
+         (ref-db (if is-a (ref-rsum dt dt av m k ta 0 (f32-vec-make m 0.0))
+                   (ref-csum dt dt bv k n tb 0 (f32-vec-make n 0.0))))
+         (ref-d2 (ref-gemm-lp dt av2 bv2 m n k ta tb 0 (fx* m n) (f32-vec-make (fx* m n) 0.0)))
+         (ref-db2 (if is-a (ref-rsum dt dt av2 m k ta 0 (f32-vec-make m 0.0))
+                    (ref-csum dt dt bv2 k n tb 0 (f32-vec-make n 0.0)))))
+    (check-cuda-run-dt! sess pid dt (cat tag " run1") (list ha hb) ref-d ref-db (fx* m n) blen tol)
+    (check-cuda-run-dt! sess pid dt (cat tag " run2") (list ha hb) ref-d ref-db (fx* m n) blen tol)
+    (let ((r2 (popt/plan-info-int (ok! (cat tag ":info2") (rt/rt-plan-info sess pid)) "replays")))
+      (check-cuda-run-dt! sess pid dt (cat tag " run3 (A2/B2)") (list ha2 hb2) ref-d2 ref-db2 (fx* m n) blen tol)
+      (if check-replay
+        (assert-true (cat tag " replay counter " (str r2) " -> +1")
+                     (and (fx>= r2 1)
+                          (fx= (popt/plan-info-int (ok! (cat tag ":info3") (rt/rt-plan-info sess pid)) "replays")
+                               (fx+ r2 1))))
+        t))
+    (ok! (cat tag ":free plan") (rt/rt-plan-free sess pid))
+    t))
+
+;; One PLAN_RUN with numerical checks of (D, dbias) in dt against pure reference; rejects any NaN/Inf.
+(def- check-cuda-run-dt! ((sess rt/RtSession) (pid i64) (dt sym) (tag str) (ins (list i64)) (ref-d f32-vec)
+                          (ref-db f32-vec) (mn i64) (blen i64) (tol f64)) -> bool (!io !fs !net !try)
+  (let* ((o (ok! tag (rt/rt-plan-run sess pid ins nil)))
+         (gd (download-dt! sess dt (car o)))
+         (gdb (download-dt! sess dt (cadr o)))
+         (dd (max-diff-lp gd ref-d 0 mn 0.0))
+         (ddb (max-diff-lp gdb ref-db 0 blen 0.0)))
+    (free-all! sess o)
+    (assert-true (cat tag " D diff=" (str dd)) (not (f64> dd tol)))
+    (assert-true (cat tag " dbias diff=" (str ddb)) (not (f64> ddb tol)))))
+
+;; Sol M1 regression suite on a CGRAPH=1 CUDA session:
+;;   (a) Plan-local ALLOC dbias written by LT_GEMM bgrada and consumed by a downstream LT_GEMM bias computes and
+;;       propagates the real dbias during dry warmup AND capture/replay (plus changed-input replay).
+;;   (b) Caller-visible external h:<ext> dbias is NOT touched during dry warmup (Op 0 reads h:<ext> before Op 1
+;;       writes it and MUST observe the pre-run sentinel 42.0 on Run 1!), then holds exact dbias on Run 1 and
+;;       updates to dbias_2 on Run 2 replay (while Op 0 sees Run 1's dbias_1).
+;;   (c) VIEW of h:<ext> is rejected as read-only and leaves h:<ext> completely untouched.
+(def- check-sol-m1-dry-warmup! ((sess rt/RtSession) (tag str)) -> bool (!io !fs !net !try)
+  (let* ((av1 (det-f32 384 801 0.5)) (bv1 (det-f32 192 802 0.5))
+         (cv1 (det-f32 192 803 0.5)) (dv1 (det-f32 384 804 0.5))
+         (av2 (det-f32 384 811 0.7)) (bv2 (det-f32 192 812 0.7))
+         (cv2 (det-f32 192 813 0.7)) (dv2 (det-f32 384 814 0.7))
+         (ha1 (upload-dt! sess 'f32 av1)) (hb1 (upload-dt! sess 'f32 bv1))
+         (hc1 (upload-dt! sess 'f32 cv1)) (hd1 (upload-dt! sess 'f32 dv1))
+         (ha2 (upload-dt! sess 'f32 av2)) (hb2 (upload-dt! sess 'f32 bv2))
+         (hc2 (upload-dt! sess 'f32 cv2)) (hd2 (upload-dt! sess 'f32 dv2))
+         (one1 (upload-dt! sess 'f32 (f32-vec-make 1 1.0)))
+         ;; (a) Plan-local ALLOC dbias -> downstream LT_GEMM bias
+         (p-loc (ok! (cat tag " loc create")
+                     (rt/rt-plan-create sess 4 '(1 2 0)
+                                        '("ALLOC f32 16 UNINIT"
+                                          "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 1 0"
+                                          "LT_GEMM bias p:2 p:3 r:0 8 16 24 0 0"))))
+         (ref-d1a (ref-gemm-lp 'f32 av1 bv1 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-db1 (ref-rsum 'f32 'f32 av1 16 24 t 0 (f32-vec-make 16 0.0)))
+         (ref-d2a (ref-gemm-bias-lp 'f32 cv1 dv1 ref-db1 8 16 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-d1b (ref-gemm-lp 'f32 av2 bv2 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-db2 (ref-rsum 'f32 'f32 av2 16 24 t 0 (f32-vec-make 16 0.0)))
+         (ref-d2b (ref-gemm-bias-lp 'f32 cv2 dv2 ref-db2 8 16 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (_la (check-loc-chain-run! sess p-loc (cat tag " loc run1") (list ha1 hb1 hc1 hd1) ref-d1a ref-d2a ref-db1))
+         (_lb (check-loc-chain-run! sess p-loc (cat tag " loc run2") (list ha1 hb1 hc1 hd1) ref-d1a ref-d2a ref-db1))
+         (rl2 (popt/plan-info-int (ok! (cat tag " loc info2") (rt/rt-plan-info sess p-loc)) "replays"))
+         (_lc (check-loc-chain-run! sess p-loc (cat tag " loc run3 (new)") (list ha2 hb2 hc2 hd2) ref-d1b ref-d2b ref-db2))
+         (_lr (assert-true (cat tag " loc replay +1")
+                           (and (fx>= rl2 1)
+                                (fx= (popt/plan-info-int (ok! (cat tag " loc info3") (rt/rt-plan-info sess p-loc)) "replays")
+                                     (fx+ rl2 1)))))
+         (_fl (ok! (cat tag " loc free") (rt/rt-plan-free sess p-loc)))
+         ;; (b) Caller-visible external h:<ext> dbias: Op 0 snapshots h:<ext> BEFORE Op 1 overwrites it.
+         (sent (f32-vec-make 16 42.0))
+         (hext (upload-dt! sess 'f32 sent))
+         (href (cat "h:" (str hext)))
+         (p-ext (ok! (cat tag " ext create")
+                     (rt/rt-plan-create sess 3 '(0 1)
+                                        (list (cat "GEMM p:2 " href " 1 16 1 0 0")
+                                              (cat "LT_GEMM bgrada p:0 p:1 " href " 16 8 24 1 0")))))
+         ;; Run 1 (dry warmup + capture + launch): Op 0 MUST observe sentinel 42.0 (dry warmup did NOT write h:ext!).
+         (oe1 (ok! (cat tag " ext run1") (rt/rt-plan-run sess p-ext (list ha1 hb1 one1) nil)))
+         (pre1 (download-dt! sess 'f32 (car oe1)))
+         (ed1 (download-dt! sess 'f32 (cadr oe1)))
+         (post1 (download-dt! sess 'f32 hext))
+         (_fe1 (free-all! sess oe1))
+         (_c1a (assert-true (cat tag " ext run1 pre-snapshot must equal sentinel 42.0 (dry warmup isolated)")
+                            (not (f64> (max-diff-lp pre1 sent 0 16 0.0) 1e-5))))
+         (_c1b (assert-true (cat tag " ext run1 D") (not (f64> (max-diff-lp ed1 ref-d1a 0 128 0.0) 1e-4))))
+         (_c1c (assert-true (cat tag " ext run1 h:ext == dbias1")
+                            (not (f64> (max-diff-lp post1 ref-db1 0 16 0.0) 1e-4))))
+         ;; Run 2 (replay with new A2, B2): Op 0 observes dbias1 written by Run 1, then h:ext becomes dbias2.
+         (re1 (popt/plan-info-int (ok! (cat tag " ext info1") (rt/rt-plan-info sess p-ext)) "replays"))
+         (oe2 (ok! (cat tag " ext run2 (new)") (rt/rt-plan-run sess p-ext (list ha2 hb2 one1) nil)))
+         (pre2 (download-dt! sess 'f32 (car oe2)))
+         (ed2 (download-dt! sess 'f32 (cadr oe2)))
+         (post2 (download-dt! sess 'f32 hext))
+         (_fe2 (free-all! sess oe2))
+         (_c2a (assert-true (cat tag " ext run2 pre-snapshot == dbias1")
+                            (not (f64> (max-diff-lp pre2 ref-db1 0 16 0.0) 1e-4))))
+         (_c2b (assert-true (cat tag " ext run2 D2") (not (f64> (max-diff-lp ed2 ref-d1b 0 128 0.0) 1e-4))))
+         (_c2c (assert-true (cat tag " ext run2 h:ext == dbias2")
+                            (not (f64> (max-diff-lp post2 ref-db2 0 16 0.0) 1e-4))))
+         (_c2r (assert-true (cat tag " ext replay +1")
+                            (fx= (popt/plan-info-int (ok! (cat tag " ext info2") (rt/rt-plan-info sess p-ext)) "replays")
+                                 (fx+ re1 1))))
+         (_fpe (ok! (cat tag " ext free") (rt/rt-plan-free sess p-ext)))
+         ;; (c) VIEW of h:ext rejected as read-only and leaves h:ext untouched (still equals dbias2).
+         (p-vw (ok! (cat tag " view-ext create")
+                    (rt/rt-plan-create sess 2 '(1 0)
+                                       (list (cat "VIEW " href " f32 0 16")
+                                             "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 1 0"))))
+         (rv (rt/rt-plan-run sess p-vw (list ha1 hb1) nil))
+         (_fv (ok! (cat tag " view-ext free") (rt/rt-plan-free sess p-vw)))
+         (_cv1 (err! (cat tag " VIEW of h:ext must be rejected") rv))
+         (post3 (download-dt! sess 'f32 hext))
+         (_cv2 (assert-true (cat tag " VIEW of h:ext left h:ext untouched")
+                            (not (f64> (max-diff-lp post3 ref-db2 0 16 0.0) 1e-4)))))
+    (free-all! sess (list ha1 hb1 hc1 hd1 ha2 hb2 hc2 hd2 one1 hext))
+    t))
+
+;; Runs the 3-output plan-local ALLOC -> bgrada -> LT_GEMM bias chain and checks all three outputs.
+(def- check-loc-chain-run! ((sess rt/RtSession) (pid i64) (tag str) (ins (list i64))
+                            (ref-d1 f32-vec) (ref-d2 f32-vec) (ref-db f32-vec)) -> bool (!io !fs !net !try)
+  (let* ((o (ok! tag (rt/rt-plan-run sess pid ins nil)))
+         (d1 (max-diff-lp (download-dt! sess 'f32 (at o 0)) ref-d1 0 128 0.0))
+         (d2 (max-diff-lp (download-dt! sess 'f32 (at o 1)) ref-d2 0 128 0.0))
+         (db (max-diff-lp (download-dt! sess 'f32 (at o 2)) ref-db 0 16 0.0)))
+    (free-all! sess o)
+    (assert-true (cat tag " D1 diff=" (str d1)) (not (f64> d1 1e-4)))
+    (assert-true (cat tag " D2 (downstream bias consumer) diff=" (str d2)) (not (f64> d2 1e-4)))
+    (assert-true (cat tag " dbias diff=" (str db)) (not (f64> db 1e-4)))))
+
+;; Neon M1 POP_VIEW check: offset-1 VIEW on forward LT_GEMM bias in CUDA Graph mode (capture + replay + new inputs).
+;; On mock CUDA, cublasGemmEx (bf16) runs eagerly rather than enqueuing into mock CUDA Graph replay, so mock CUDA runs
+;; f32 CGRAPH capture/replay + bf16 eager; live physical CUDA runs bf16 CGRAPH capture/replay end-to-end.
+(def- check-unaligned-view-bias! ((sess rt/RtSession) (dt sym) (tag str) (check-replay bool)) -> bool (!io !fs !net !try)
+  (let* ((tol (if (eq dt 'bf16) 0.12 1e-4))
+         (av1 (det-f32 384 821 0.5)) (bv1 (det-f32 192 822 0.5)) (bi1 (det-f32 9 823 0.5))
+         (av2 (det-f32 384 831 0.7)) (bv2 (det-f32 192 832 0.7)) (bi2 (det-f32 9 833 0.7))
+         (ha1 (upload-dt! sess dt av1)) (hb1 (upload-dt! sess dt bv1)) (hbi1 (upload-dt! sess dt bi1))
+         (ha2 (upload-dt! sess dt av2)) (hb2 (upload-dt! sess dt bv2)) (hbi2 (upload-dt! sess dt bi2))
+         (b1s (f32-slice bi1 1 0 8 (f32-vec-make 8 0.0)))
+         (b2s (f32-slice bi2 1 0 8 (f32-vec-make 8 0.0)))
+         (ref1 (ref-gemm-bias-lp dt av1 bv1 b1s 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (ref2 (ref-gemm-bias-lp dt av2 bv2 b2s 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (pid (ok! (cat tag ":create")
+                   (rt/rt-plan-create sess 3 '(1)
+                                      (list (cat "VIEW p:2 " (str dt) " 1 8")
+                                            "LT_GEMM bias p:0 p:1 r:0 16 8 24 0 0"))))
+         (o1 (ok! (cat tag ":run1") (rt/rt-plan-run sess pid (list ha1 hb1 hbi1) nil)))
+         (d1 (max-diff-lp (download-dt! sess dt (car o1)) ref1 0 128 0.0))
+         (_f1 (free-all! sess o1)))
+    (assert-true (cat tag " run1 diff=" (str d1)) (not (f64> d1 tol)))
+    (if check-replay
+      (let* ((o2 (ok! (cat tag ":run2") (rt/rt-plan-run sess pid (list ha1 hb1 hbi1) nil)))
+             (d2 (max-diff-lp (download-dt! sess dt (car o2)) ref1 0 128 0.0))
+             (_f2 (free-all! sess o2))
+             (r2 (popt/plan-info-int (ok! (cat tag ":info2") (rt/rt-plan-info sess pid)) "replays"))
+             (o3 (ok! (cat tag ":run3") (rt/rt-plan-run sess pid (list ha2 hb2 hbi2) nil)))
+             (d3 (max-diff-lp (download-dt! sess dt (car o3)) ref2 0 128 0.0))
+             (_f3 (free-all! sess o3))
+             (r3 (popt/plan-info-int (ok! (cat tag ":info3") (rt/rt-plan-info sess pid)) "replays")))
+        (assert-true (cat tag " run2 diff=" (str d2)) (not (f64> d2 tol)))
+        (assert-true (cat tag " run3 diff=" (str d3)) (not (f64> d3 tol)))
+        (assert-true (cat tag " replay +1") (and (fx>= r2 1) (fx= r3 (fx+ r2 1)))))
+      t)
+    (ok! (cat tag ":free plan") (rt/rt-plan-free sess pid))
+    (free-all! sess (list ha1 hb1 hbi1 ha2 hb2 hbi2))
+    t))
+
+;; Pure-Alien C-ABI driver source testing Neon M1 + Sol H1 + Sol M1 with REAL writable unaligned offset-1 CUDA bias
+;; buffers (alien_ml_dlpack_wrap_cuda at base + 2 for bf16 same-dtype, and base + 4 for f32 mixed-dtype with
+;; ALIEN_ML_CUDA_CAST=0) under CUDA Graph capture + replay (both ta=1 and ta=0).
+(def- cabi-unaligned-bias-src () -> str
+  (string-join
+    (list
+      "(import str :as s)"
+      "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)"
+      "(extern-c c-free \"free\" ((p c-ptr)) -> void)"
+      "(extern-c c-getenv \"getenv\" ((n c-str)) -> c-ptr)"
+      "(extern-c ffi-create \"alien_ml_ffi_create\" ((be c-str) (thr i32)) -> c-ptr)"
+      "(extern-c ffi-destroy \"alien_ml_ffi_destroy\" ((st c-ptr)) -> i32)"
+      "(extern-c ffi-rpc \"alien_ml_ffi_rpc\" ((st c-ptr) (cmd c-ptr) (clen u64) (out c-ptr) (ocap u64) (olen c-ptr)) -> i32)"
+      "(extern-c ffi-upload \"alien_ml_ffi_upload\" ((st c-ptr) (dt i32) (src c-ptr) (numel i64) (oh c-ptr)) -> i32)"
+      "(extern-c ffi-download \"alien_ml_ffi_download\" ((st c-ptr) (h u64) (dst c-ptr) (cap u64) (onb c-ptr)) -> i32)"
+      "(extern-c ffi-tview \"alien_ml_ffi_tensor_view\" ((st c-ptr) (h u64) (out c-ptr)) -> i32)"
+      "(extern-c ffi-free \"alien_ml_ffi_free\" ((st c-ptr) (h u64)) -> i32)"
+      "(extern-c dlp-wrap \"alien_ml_dlpack_wrap_cuda\" ((st c-ptr) (dt i32) (ptr u64) (numel i64) (oh c-ptr)) -> i32)"
+      "(extern-c ffi-prun \"alien_ml_ffi_plan_run\""
+      "  ((st c-ptr) (pid i64) (ins c-ptr) (nin i32) (don c-ptr) (ndon i32) (outs c-ptr) (ocap i32) (nout c-ptr)) -> i32)"
+      "(def chk! ((lbl str) (ok bool)) -> bool (if ok t (error (cat \"UNAL_BIAS_FAIL: \" lbl))))"
+      "(def pstr! ((p i64) (xs str) (i i64)) -> nil !ffi"
+      "  (if (fx< i (len xs)) (progn (ffi-write-u8 p i (byte xs i)) (pstr! p xs (fx+ i 1))) nil))"
+      "(def fill16! ((p i64) (i i64) (n i64) (v i64)) -> nil !ffi"
+      "  (if (fx< i n) (progn (ffi-write-u8 p (fx* i 2) (fxand v 255))"
+      "                       (ffi-write-u8 p (fx+ (fx* i 2) 1) (fxand (fxshr v 8) 255))"
+      "                       (fill16! p (fx+ i 1) n v)) nil))"
+      "(def fill32! ((p i64) (i i64) (n i64) (v i64)) -> nil !ffi"
+      "  (if (fx< i n) (progn (ffi-write-i32 p (fx* i 4) v) (fill32! p (fx+ i 1) n v)) nil))"
+      "(def rd16 ((p i64) (i i64)) -> i64 !ffi"
+      "  (fxor (ffi-read-u8 p (fx* i 2)) (fxshl (ffi-read-u8 p (fx+ (fx* i 2) 1)) 8)))"
+      "(def rd32 ((p i64) (i i64)) -> i64 !ffi (ffi-read-u32 p (fx* i 4)))"
+      "(def all16? ((p i64) (i i64) (n i64) (want i64)) -> bool !ffi"
+      "  (cond ((fx>= i n) t) ((not (fx= (rd16 p i) want)) nil) (t (all16? p (fx+ i 1) n want))))"
+      "(def all32? ((p i64) (i i64) (n i64) (want i64)) -> bool !ffi"
+      "  (cond ((fx>= i n) t) ((not (fx= (rd32 p i) want)) nil) (t (all32? p (fx+ i 1) n want))))"
+      "(def rpc! ((st i64) (cmd str) (cb i64) (ob i64) (ol i64)) -> str !ffi"
+      "  (pstr! cb cmd 0)"
+      "  (let ((rc (ffi-rpc st cb (len cmd) ob 4096 ol)))"
+      "    (chk! (cat \"rpc rc \" cmd) (fx= rc 0))"
+      "    (ffi-read-str ob (ffi-read-i64 ol 0))))"
+      "(def parse-ok-int ((resp str)) -> i64"
+      "  (let ((ps (s/split-ws (s/trim resp))))"
+      "    (chk! (cat \"rpc OK: \" resp) (and (fx>= (length ps) 3) (equal (at ps 0) \"OK\")))"
+      "    (let ((v (s/parse-int-strict (at ps 2)))) (chk! (cat \"int: \" resp) (not (null v))) v)))"
+      "(def parse-replays ((resp str)) -> i64"
+      "  (let ((k (string-find resp \"replays=\" 0)))"
+      "    (chk! (cat \"replays= missing: \" resp) (fx>= k 0))"
+      "    (let* ((s0 (sub resp (fx+ k 8) (len resp))) (sp (string-find s0 \" \" 0))"
+      "           (tok (s/trim (if (fx< sp 0) s0 (sub s0 0 sp)))) (v (s/parse-int-strict tok)))"
+      "      (chk! (cat \"replays int: \" resp) (not (null v))) v)))"
+      "(def run-case! ((st i64) (ta i64) (mixed bool) (mock bool) (cb i64) (ob i64) (ol i64) (tmp i64) (vw i64)"
+      "                (ins i64) (outs i64) (no i64) (ho i64) (nb i64)) -> bool !ffi"
+      "  (let* ((dt-ab (if mixed 7 8)) (dt-bi (if mixed 0 8)) (esz (if mixed 4 2))"
+      "         (a1v (if mixed 27648 16256)) (b1v (if mixed 0 16128))"
+      "         (a2v (if mixed 27136 16384)) (b2v (if mixed 0 16256))"
+      "         (onev (if mixed 1065353216 16256))"
+      "         (grd (if mixed 1117388800 17050)) (snt (if mixed 1109917696 16936))"
+      "         (wd1 (if mixed 0 16704)) (wdb1 (if mixed 1203765248 16832))"
+      "         (wd2 (if mixed 0 16960)) (wdb2 (if mixed 1200619520 16960)))"
+      "    (fill16! tmp 0 384 a1v) (chk! \"up a1\" (fx= (ffi-upload st dt-ab tmp 384 ho) 0))"
+      "    (let ((ha1 (ffi-read-i64 ho 0)))"
+      "      (fill16! tmp 0 192 b1v) (chk! \"up b1\" (fx= (ffi-upload st dt-ab tmp 192 ho) 0))"
+      "      (let ((hb1 (ffi-read-i64 ho 0)))"
+      "        (fill16! tmp 0 384 a2v) (chk! \"up a2\" (fx= (ffi-upload st dt-ab tmp 384 ho) 0))"
+      "        (let ((ha2 (ffi-read-i64 ho 0)))"
+      "          (fill16! tmp 0 192 b2v) (chk! \"up b2\" (fx= (ffi-upload st dt-ab tmp 192 ho) 0))"
+      "          (let ((hb2 (ffi-read-i64 ho 0)))"
+      "            (if mixed (fill32! tmp 0 1 onev) (fill16! tmp 0 1 onev))"
+      "            (chk! \"up one\" (fx= (ffi-upload st dt-bi tmp 1 ho) 0))"
+      "            (let ((hone (ffi-read-i64 ho 0)))"
+      "              (if mixed (progn (fill32! tmp 0 17 snt) (ffi-write-i32 tmp 0 grd))"
+      "                (progn (fill16! tmp 0 17 snt) (ffi-write-u8 tmp 0 (fxand grd 255))"
+      "                       (ffi-write-u8 tmp 1 (fxand (fxshr grd 8) 255))))"
+      "              (chk! \"up back\" (fx= (ffi-upload st dt-bi tmp 17 ho) 0))"
+      "              (let ((hbk (ffi-read-i64 ho 0)))"
+      "                (chk! \"tview\" (fx= (ffi-tview st hbk vw) 0))"
+      "                (let ((up (fx+ (ffi-read-i64 vw 8) esz)))"
+      "                  (chk! \"unaligned dev_ptr\" (not (fx= (fxand up (if mixed 15 255)) 0)))"
+      "                  (chk! \"dlp-wrap\" (fx= (dlp-wrap st dt-bi up 16 ho) 0))"
+      "                  (let* ((hun (ffi-read-i64 ho 0)) (href (cat \"h:\" (str hun)))"
+      "                         (pcmd (cat \"V1 1 PLAN_CREATE_INLINE INPUTS 3;OUTPUTS 2 0 1;NOPS 2;\""
+      "                                    \"GEMM p:2 \" href \" 1 16 1 0 0;\""
+      "                                    \"LT_GEMM bgrada p:0 p:1 \" href \" 16 8 24 \" (str ta) \" 0\"))"
+      "                         (pid (parse-ok-int (rpc! st pcmd cb ob ol))))"
+      "                    ;; Run 1 (dry warmup + capture + launch): Op 0 sees sentinel (dry warmup isolated!)."
+      "                    (ffi-write-i64 ins 0 ha1) (ffi-write-i64 ins 8 hb1) (ffi-write-i64 ins 16 hone)"
+      "                    (chk! \"run1\" (fx= (ffi-prun st pid ins 3 0 0 outs 2 no) 0))"
+      "                    (let ((o0 (ffi-read-i64 outs 0)) (o1 (ffi-read-i64 outs 8)))"
+      "                      (chk! \"dl pre1\" (fx= (ffi-download st o0 tmp 4096 nb) 0))"
+      "                      (chk! \"pre1 == sentinel\" (if mixed (all32? tmp 0 16 snt) (all16? tmp 0 16 snt)))"
+      "                      (chk! \"dl d1\" (fx= (ffi-download st o1 tmp 4096 nb) 0))"
+      "                      (chk! \"d1 exact\" (all16? tmp 0 128 wd1))"
+      "                      (chk! \"dl bk1\" (fx= (ffi-download st hbk tmp 4096 nb) 0))"
+      "                      (chk! \"bk1[0] guard\" (fx= (if mixed (rd32 tmp 0) (rd16 tmp 0)) grd))"
+      "                      (chk! \"bk1[1..16] == db1\" (if mixed (all32? tmp 1 17 wdb1) (all16? tmp 1 17 wdb1)))"
+      "                      (ffi-free st o0) (ffi-free st o1))"
+      "                    ;; Run 2 (replay same inputs)"
+      "                    (chk! \"run2\" (fx= (ffi-prun st pid ins 3 0 0 outs 2 no) 0))"
+      "                    (let ((o0 (ffi-read-i64 outs 0)) (o1 (ffi-read-i64 outs 8))"
+      "                          (r2 (parse-replays (rpc! st (cat \"V1 2 PLAN_INFO \" (str pid)) cb ob ol))))"
+      "                      (chk! \"r2 >= 1\" (fx>= r2 1))"
+      "                      (if (or mixed (not mock))"
+      "                        (progn (chk! \"dl pre2\" (fx= (ffi-download st o0 tmp 4096 nb) 0))"
+      "                               (chk! \"pre2 == db1\" (if mixed (all32? tmp 0 16 wdb1) (all16? tmp 0 16 wdb1))))"
+      "                        t)"
+      "                      (ffi-free st o0) (ffi-free st o1)"
+      "                      ;; Run 3 (replay changed inputs A2/B2)"
+      "                      (ffi-write-i64 ins 0 ha2) (ffi-write-i64 ins 8 hb2)"
+      "                      (chk! \"run3\" (fx= (ffi-prun st pid ins 3 0 0 outs 2 no) 0))"
+      "                      (let ((o0b (ffi-read-i64 outs 0)) (o1b (ffi-read-i64 outs 8))"
+      "                            (r3 (parse-replays (rpc! st (cat \"V1 3 PLAN_INFO \" (str pid)) cb ob ol))))"
+      "                        (chk! \"r3 == r2 + 1\" (fx= r3 (fx+ r2 1)))"
+      "                        (if (or mixed (not mock))"
+      "                          (progn (chk! \"dl d2\" (fx= (ffi-download st o1b tmp 4096 nb) 0))"
+      "                                 (chk! \"d2 exact\" (all16? tmp 0 128 wd2)))"
+      "                          t)"
+      "                        (chk! \"dl bk2\" (fx= (ffi-download st hbk tmp 4096 nb) 0))"
+      "                        (chk! \"bk2[0] guard\" (fx= (if mixed (rd32 tmp 0) (rd16 tmp 0)) grd))"
+      "                        (chk! \"bk2[1..16] == db2\" (if mixed (all32? tmp 1 17 wdb2) (all16? tmp 1 17 wdb2)))"
+      "                        (ffi-free st o0b) (ffi-free st o1b)))"
+      "                    (rpc! st (cat \"V1 4 PLAN_FREE \" (str pid)) cb ob ol)"
+      "                    (ffi-free st hun) (ffi-free st hbk) (ffi-free st hone)"
+      "                    (ffi-free st hb2) (ffi-free st ha2) (ffi-free st hb1) (ffi-free st ha1) t))))))))))"
+      "(def env-eq? ((nm str) (want str)) -> bool !ffi"
+      "  (let ((p (c-getenv nm))) (and (not (fx= p 0)) (equal (or (ffi-read-cstr p 32) \"\") want))))"
+      "(def main () -> i64 (!io !ffi)"
+      "  (let* ((mixed (env-eq? \"M39_UNAL_MODE\" \"mixed\"))"
+      "         (mock (env-eq? \"M39_UNAL_MOCK\" \"1\"))"
+      "         (st (ffi-create \"cuda\" 0))"
+      "         (cb (c-calloc 4096 1)) (ob (c-calloc 4096 1)) (ol (c-calloc 8 1))"
+      "         (tmp (c-calloc 4096 1)) (vw (c-calloc 64 1)) (ins (c-calloc 24 1))"
+      "         (outs (c-calloc 16 1)) (no (c-calloc 8 1)) (ho (c-calloc 8 1)) (nb (c-calloc 8 1)))"
+      "    (chk! \"ffi-create cuda\" (not (fx= st 0)))"
+      "    (run-case! st 1 mixed mock cb ob ol tmp vw ins outs no ho nb)"
+      "    (run-case! st 0 mixed mock cb ob ol tmp vw ins outs no ho nb)"
+      "    (chk! \"ffi-destroy\" (fx= (ffi-destroy st) 0))"
+      "    (c-free cb) (c-free ob) (c-free ol) (c-free tmp) (c-free vw)"
+      "    (c-free ins) (c-free outs) (c-free no) (c-free ho) (c-free nb) 0))")
+    "\n"))
+
+;; Compiles the Pure-Alien C-ABI unaligned-bias driver once into tmpdir linked against ext/ml/build/libalien_ml_rt.so.
+(def- build-cabi-unaligned-drv! ((tmpdir str)) -> str (!io !fs !fs-ro !exec !try)
+  (let* ((bin (sh/path-join tmpdir "unaligned_bias_drv")))
+    (if (sh/file-p bin)
+      bin
+      (let* ((alien (find-tool "alien"))
+             (cc (let ((c (sh/which "cc"))) (if (not (null c)) (str c) (find-tool "gcc"))))
+             (src (sh/path-join tmpdir "unaligned_bias_drv.aln"))
+             (obj (sh/path-join tmpdir "unaligned_bias_drv.o"))
+             (cwd (s/trim (at (sh/exec-cmd '("pwd") "") 1)))
+             (libdir (sh/path-join cwd "ext/ml/build"))
+             (_w (write-file src (cabi-unaligned-bias-src)))
+             (rc1 (sh/exec-cmd (list alien "-O2" "--lib-dir" "lib" "--file" src "--out-obj" obj) ""))
+             (_c1 (assert-true (cat "compile unaligned_bias_drv: " (at rc1 2)) (fx= (at rc1 0) 0)))
+             (rc2 (sh/exec-cmd (list cc "-O2" obj (sh/path-join libdir "libalien_ml_rt.so")
+                                     (cat "-Wl,-rpath," libdir) "-o" bin "-lm" "-pthread" "-ldl") "")))
+        (assert-true (cat "link unaligned_bias_drv: " (at rc2 2)) (fx= (at rc2 0) 0))
+        bin))))
+
+;; Runs the C-ABI unaligned-bias driver for both same-dtype bf16 (offset-1 base+2) and mixed-dtype f16->f32
+;; (offset-1 base+4 with ALIEN_ML_CUDA_CAST=0) under CUDA Graph capture/replay, on mock or live CUDA.
+(def- run-cabi-unaligned-check! ((tmpdir str) (tag str) (mock-p bool)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((bin (build-cabi-unaligned-drv! tmpdir))
+         (mock-env (if mock-p
+                     (cat "M39_UNAL_MOCK=1 ALIEN_ML_ALLOW_MOCK=1 ALIEN_ML_CUDA_LIB=" (sh/path-join tmpdir "mock_libcuda.so")
+                          " ALIEN_ML_CUBLAS_LIB=" (sh/path-join tmpdir "mock_libcublas.so") " ")
+                     "M39_UNAL_MOCK=0 "))
+         (r1 (sh/exec-cmd (list "/bin/sh" "-c"
+                                (cat mock-env "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_CUDA_CAST=1 M39_UNAL_MODE=bf16 " bin)) ""))
+         (_c1 (assert-true (cat tag " C-ABI unaligned bf16 failed: " (at r1 1) (at r1 2)) (fx= (at r1 0) 0)))
+         (r2 (sh/exec-cmd (list "/bin/sh" "-c"
+                                (cat mock-env "ALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_CUDA_CAST=0 M39_UNAL_MODE=mixed " bin)) "")))
+    (assert-true (cat tag " C-ABI unaligned mixed CAST=0 failed: " (at r2 1) (at r2 2)) (fx= (at r2 0) 0))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 5: Mock-CUDA capture/replay test for LT_GEMM bgrada
+;; ---------------------------------------------------------------------------
+
+;; Backwards-local alias for f32 CGRAPH bgrad checks in Gate 5.
+(def- check-mock-bgrad! ((sess rt/RtSession) (ep str) (m i64) (k i64) (n i64) (ta bool) (tb bool)
+                         (ha i64) (hb i64) (av f32-vec) (bv f32-vec)
+                         (ha2 i64) (hb2 i64) (av2 f32-vec) (bv2 f32-vec)) -> bool (!io !fs !net !try)
+  (check-cuda-bgrad-dt! sess 'f32 ep m k n ta tb ha hb av bv ha2 hb2 av2 bv2 t))
+
+;; One PLAN_RUN with numerical checks of (D, dbias) in f32; frees the outputs.
+(def- check-mock-run! ((sess rt/RtSession) (pid i64) (tag str) (ins (list i64)) (ref-d f32-vec) (ref-db f32-vec)
+                       (mn i64) (blen i64)) -> bool (!io !fs !net !try)
+  (check-cuda-run-dt! sess pid 'f32 tag ins ref-d ref-db mn blen 1e-4))
+
+;; 5d. matmul(transpose(dy), B + sum(dy, 0)) with outputs (D, sum(dy, 0)): B depends on the sum, so lowering B memoizes
+;; it and lower-bg-matches! drops the pair in O(1); the plan keeps the reduce + a plain GEMM and runs.
+(def- check-dag-cycle! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((tdy (ten/tensor-symbolic "cdy" 'f32 '(24 16))) (tb (ten/tensor-symbolic "cb" 'f32 '(24 16)))
+         (s0 (ops/t-sum tdy 0 nil))
+         (pd (ok! "compile DAG cycle"
+                  (xrt/ml-plan-compile! sess (list tdy tb)
+                                        (list (ops/t-matmul (ten/t-transpose tdy -2 -1) (ops/t-add tb s0)) s0))))
+         (wops (xrt/rtplan-wire-ops pd))
+         (_w1 (assert-eq "DAG cycle emits 0 LT_GEMM bgrad" 0 (count-prefix wops "LT_GEMM bgrad" 0)))
+         (_w2 (assert-eq (cat "DAG cycle keeps a plain GEMM: " (format-sexp wops)) 1 (count-prefix wops "GEMM " 0)))
+         (ha (upload-dt! sess 'f32 (det-f32 384 621 0.5))) (hb (upload-dt! sess 'f32 (det-f32 384 622 0.5)))
+         (o (ok! "run DAG cycle" (rt/rt-plan-run sess (xrt/rtplan-plan-id pd) (list ha hb) nil))))
+    (free-all! sess (append o (list ha hb)))
+    (ok! "free DAG cycle" (xrt/ml-plan-free! sess pd))
+    t))
+
+;; Scans mock CUDA call log lines and asserts cuModuleLoadDataEx never runs during stream capture.
+(def- assert-no-modload-in-capture-lp ((tag str) (ls (list str)) (in-cap bool)) -> bool
+  (if (null ls) t
+    (let ((ln (car ls)))
+      (cond
+        ((s/contains ln "cuStreamBeginCapture") (assert-no-modload-in-capture-lp tag (cdr ls) t))
+        ((s/contains ln "cuStreamEndCapture") (assert-no-modload-in-capture-lp tag (cdr ls) nil))
+        ((and in-cap (s/contains ln "cuModuleLoadData"))
+         (assert-true (cat tag " cuModuleLoadData inside stream capture: " ln) nil))
+        (t (assert-no-modload-in-capture-lp tag (cdr ls) in-cap))))))
+
+;; Pure reference for relu(op(A) @ op(B) + bias[c]) rounded to dt.
+(def- ref-gemm-relu-bias-lp ((dt sym) (a f32-vec) (b f32-vec) (bias f32-vec) (m i64) (n i64) (k i64)
+                              (ta bool) (tb bool) (idx i64) (mn i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= idx mn) out
+    (let* ((r (fx/ idx n)) (c (fxmod idx n))
+           (v (f64+ (ref-gemm-cell dt a b m n k ta tb r c 0 0.0) (round-dt dt (f32-vec-ref bias c))))
+           (rv (if (f64> v 0.0) (round-dt dt v) 0.0)))
+      (ref-gemm-relu-bias-lp dt a b bias m n k ta tb (fx+ idx 1) mn (f32-vec-set out idx rv)))))
+
+;; Runs a 1-output plan and checks numerical parity against ref in dt, then frees output.
+(def- check-plan-1out-dt! ((sess rt/RtSession) (pid i64) (dt sym) (tag str) (ins (list i64))
+                            (ref-v f32-vec) (n i64) (tol f64)) -> bool (!io !fs !net !try)
+  (let* ((o (ok! tag (rt/rt-plan-run sess pid ins nil)))
+         (got (download-dt! sess dt (car o)))
+         (d (max-diff-lp got ref-v 0 n 0.0)))
+    (free-all! sess o)
+    (assert-true (cat tag " diff=" (str d)) (not (f64> d tol)))))
+
+;; Sol M1 R5b regression: cold mock-CUDA CGRAPH=1 session under ALIEN_ML_CUDA_CAST=cast-flag.
+;; Verifies mixed-dtype drelu_bgrad fails cleanly pre-capture (ERR_UNSUPPORTED), mixed-dtype bf16->f32
+;; bgrada & bf16 relu_bias capture+replay+changed-input numerical parity with zero cuModuleLoadDataEx in capture.
+(def- check-cold-cast-cgraph! ((tmpdir str) (rt-bin str) (cast-flag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((tag (cat "cold CAST=" cast-flag))
+         (logp (sh/path-join tmpdir (cat "mock_cold_cast" cast-flag ".log")))
+         (base (build-mock-launcher! tmpdir (cat "mock_cold_base" cast-flag) rt-bin "1" logp ""))
+         (lp (sh/path-join tmpdir (cat "mock_cold_cast" cast-flag ".sh")))
+         (_w (write-file lp (cat "#!/bin/sh\nALIEN_ML_CUDA_CAST=" cast-flag " exec " base " \"$@\"\n")))
+         (_ch (sh/exec-cmd (list "chmod" "+x" lp) ""))
+         (sess (ok! (cat tag " start") (rt/rt-start lp "cuda")))
+         (av (det-f32 384 651 0.5)) (bv (det-f32 192 652 0.5)) (biasv (det-f32 8 653 0.25))
+         (av2 (det-f32 384 661 0.7)) (bv2 (det-f32 192 662 0.7)) (biasv2 (det-f32 8 663 0.35))
+         (ha (upload-dt! sess 'bf16 av)) (hb (upload-dt! sess 'bf16 bv)) (hbi (upload-dt! sess 'bf16 biasv))
+         (ha2 (upload-dt! sess 'bf16 av2)) (hb2 (upload-dt! sess 'bf16 bv2)) (hbi2 (upload-dt! sess 'bf16 biasv2))
+         (haux (ok! (cat tag " aux") (rt/rt-upload-bytes sess "u8" 256 (u8-vec-make 256 255))))
+         ;; 1. Mixed-dtype drelu_bgrad (bf16 A/B + f32 dbias + f32 out) fails cleanly pre-capture on mock CUDA.
+         (_dr (plan-run-err! sess (cat tag " drelu_bgrad mixed") (list ha hb haux) 3
+                             '("ALLOC f32 8 UNINIT" "LT_GEMM drelu_bgrad p:0 p:1 r:0 p:2 16 8 24 0 0 f32")
+                             "ERR_UNSUPPORTED"))
+         ;; 2. Mixed-dtype bgrada (bf16 A/B + f32 dbias + f32 out): capture + replay + changed-input parity.
+         (pbg (ok! (cat tag " bgrada mix create")
+                   (rt/rt-plan-create sess 2 '(1 0)
+                                      '("ALLOC f32 16 UNINIT" "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 1 0 f32"))))
+         (ref-d1 (ref-gemm-lp 'bf16 av bv 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-db1 (ref-rsum 'bf16 'f32 av 16 24 t 0 (f32-vec-make 16 0.0)))
+         (ref-d2 (ref-gemm-lp 'bf16 av2 bv2 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-db2 (ref-rsum 'bf16 'f32 av2 16 24 t 0 (f32-vec-make 16 0.0)))
+         (_r1 (check-cuda-run-dt! sess pbg 'f32 (cat tag " bgrada mix run1") (list ha hb) ref-d1 ref-db1 128 16 0.12))
+         (_r2 (check-cuda-run-dt! sess pbg 'f32 (cat tag " bgrada mix run2") (list ha hb) ref-d1 ref-db1 128 16 0.12))
+         (rp1a (popt/plan-info-int (ok! (cat tag " bgrada info2") (rt/rt-plan-info sess pbg)) "replays"))
+         (_r3 (check-cuda-run-dt! sess pbg 'f32 (cat tag " bgrada mix run3 (new)") (list ha2 hb2) ref-d2 ref-db2 128 16 0.12))
+         (_rp1 (assert-true (cat tag " bgrada mix replay +1")
+                            (and (fx>= rp1a 1)
+                                 (fx= (popt/plan-info-int (ok! (cat tag " bgrada info3") (rt/rt-plan-info sess pbg)) "replays")
+                                      (fx+ rp1a 1)))))
+         (_fbg (ok! (cat tag " free pbg") (rt/rt-plan-free sess pbg)))
+         ;; 3. bf16 relu_bias: capture + replay + changed-input numerical value parity (exercises bf16<->f32 casts).
+         (prb (ok! (cat tag " relu_bias create")
+                   (rt/rt-plan-create sess 3 '(0) '("LT_GEMM relu_bias p:0 p:1 p:2 16 8 24 0 0 bf16"))))
+         (rrb1 (ref-gemm-relu-bias-lp 'bf16 av bv biasv 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (rrb2 (ref-gemm-relu-bias-lp 'bf16 av2 bv2 biasv2 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (_rb1 (check-plan-1out-dt! sess prb 'bf16 (cat tag " relu_bias run1") (list ha hb hbi) rrb1 128 0.12))
+         (_rb2 (check-plan-1out-dt! sess prb 'bf16 (cat tag " relu_bias run2") (list ha hb hbi) rrb1 128 0.12))
+         (rp2a (popt/plan-info-int (ok! (cat tag " relu_bias info2") (rt/rt-plan-info sess prb)) "replays"))
+         (_rb3 (check-plan-1out-dt! sess prb 'bf16 (cat tag " relu_bias run3 (new)") (list ha2 hb2 hbi2) rrb2 128 0.12))
+         (_rp2 (assert-true (cat tag " relu_bias replay +1")
+                            (and (fx>= rp2a 1)
+                                 (fx= (popt/plan-info-int (ok! (cat tag " relu_bias info3") (rt/rt-plan-info sess prb)) "replays")
+                                      (fx+ rp2a 1)))))
+         (_frb (ok! (cat tag " free prb") (rt/rt-plan-free sess prb))))
+    (free-all! sess (list ha hb hbi ha2 hb2 hbi2 haux))
+    (rt/rt-stop sess)
+    (assert-true (cat tag " log exists") (sh/file-p logp))
+    (let ((lg (read-file logp)))
+      (assert-true (cat tag " captured") (s/contains lg "cuStreamBeginCapture_v2"))
+      (assert-no-modload-in-capture-lp tag (s/split-lines lg) nil))
+    t))
+
+;; Gate 5 runner: mock-CUDA numerical bgrada + bgradb (all 4 ta/tb) under CGRAPH capture/replay, DAG ta=1-only
+;; auto-fusion, Sol M1 dry-warmup isolation, Neon M1 unaligned bias, cold cast CGRAPH, and clean teardown.
+(def- gate5-mock-cuda-cgraph! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((log-path (sh/path-join tmpdir "mock_bgrada_cuda.log"))
+         (launcher (build-mock-launcher! tmpdir "mock_cgraph" rt-bin "1" log-path ""))
+         (sess (ok! "mock cuda start (gate5)" (rt/rt-start launcher "cuda")))
+         ;; 5a. Direct compiled plans: explicit bgrada (including ta=0) and bgradb, every (ta, tb).
+         (av (det-f32 (fx* 16 24) 601 0.5))
+         (bv (det-f32 (fx* 24 8) 602 0.5))
+         (ha (upload-dt! sess 'f32 av))
+         (hb (upload-dt! sess 'f32 bv))
+         (av2 (det-f32 (fx* 16 24) 611 0.75))
+         (bv2 (det-f32 (fx* 24 8) 612 0.75))
+         (ha2 (upload-dt! sess 'f32 av2))
+         (hb2 (upload-dt! sess 'f32 bv2))
+         (_a00 (check-mock-bgrad! sess "bgrada" 16 24 8 nil nil ha hb av bv ha2 hb2 av2 bv2))
+         (_a01 (check-mock-bgrad! sess "bgrada" 16 24 8 nil t ha hb av bv ha2 hb2 av2 bv2))
+         (_a10 (check-mock-bgrad! sess "bgrada" 16 24 8 t nil ha hb av bv ha2 hb2 av2 bv2))
+         (_a11 (check-mock-bgrad! sess "bgrada" 16 24 8 t t ha hb av bv ha2 hb2 av2 bv2))
+         (_b00 (check-mock-bgrad! sess "bgradb" 16 24 8 nil nil ha hb av bv ha2 hb2 av2 bv2))
+         (_b01 (check-mock-bgrad! sess "bgradb" 16 24 8 nil t ha hb av bv ha2 hb2 av2 bv2))
+         (_b10 (check-mock-bgrad! sess "bgradb" 16 24 8 t nil ha hb av bv ha2 hb2 av2 bv2))
+         (_b11 (check-mock-bgrad! sess "bgradb" 16 24 8 t t ha hb av bv ha2 hb2 av2 bv2))
+         (_fa2 (free-all! sess (list ha2 hb2)))
+         ;; 5b. Tensor-DAG matmul(A, B) + sum(A, 1) (ta=0) -> MUST NOT auto-fuse (0 LT_GEMM bgrada; stays GEMM + reduce).
+         (ta (ten/tensor-symbolic "ta" 'f32 '(16 24)))
+         (tb (ten/tensor-symbolic "tb" 'f32 '(24 8)))
+         (pdag0 (ok! "compile DAG bgrada ta0" (xrt/ml-plan-compile! sess (list ta tb) (list (ops/t-matmul ta tb) (ops/t-sum ta 1 nil)))))
+         (wops0 (xrt/rtplan-wire-ops pdag0))
+         (_w0a (assert-eq "DAG ta=0 emits 0 LT_GEMM bgrada" 0 (count-prefix wops0 "LT_GEMM bgrada " 0)))
+         (_w0b (assert-eq "DAG ta=0 keeps GEMM" 1 (count-prefix wops0 "GEMM " 0)))
+         (_fpd0 (ok! "free pdag0" (xrt/ml-plan-free! sess pdag0)))
+         ;; 5c. Tensor-DAG matmul(transpose(dy), X) + sum(dy, 0) -> auto-fuses to LT_GEMM bgrada with ta=1
+         (tdy (ten/tensor-symbolic "tdy" 'f32 '(24 16)))
+         (tx (ten/tensor-symbolic "tx" 'f32 '(24 8)))
+         (pdag2 (ok! "compile DAG bgrada ta1"
+                     (xrt/ml-plan-compile! sess (list tdy tx)
+                                           (list (ops/t-matmul (ten/t-transpose tdy -2 -1) tx)
+                                                 (ops/t-sum tdy 0 nil)))))
+         (wops2 (xrt/rtplan-wire-ops pdag2))
+         (_w4 (assert-eq "DAG bgrada ta1 emits 1 LT_GEMM bgrada" 1 (count-prefix wops2 "LT_GEMM bgrada " 0)))
+         (_w5 (assert-true "DAG bgrada ta1 has ta=1" (fx= (count-sub wops2 " 16 8 24 1 0" 0) 1)))
+         (_w6 (assert-eq "DAG bgrada ta1 eliminates REDUCE_AXIS" 0 (count-prefix wops2 "REDUCE_AXIS " 0)))
+         (ref-d1 (ref-gemm-lp 'f32 av bv 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (ref-db1 (ref-rsum 'f32 'f32 av 16 24 t 0 (f32-vec-make 16 0.0)))
+         (_r4a (check-mock-run! sess (xrt/rtplan-plan-id pdag2) "run1 DAG bgrada ta1" (list ha hb) ref-d1 ref-db1 128 16))
+         (_r4b (check-mock-run! sess (xrt/rtplan-plan-id pdag2) "run2 DAG bgrada ta1" (list ha hb) ref-d1 ref-db1 128 16))
+         (_fpd2 (ok! "free pdag2" (xrt/ml-plan-free! sess pdag2)))
+         (_cyc (check-dag-cycle! sess))
+         ;; 5e. Sol M1 dry-warmup isolation (plan-local ALLOC dbias + external h:ext + VIEW of h:ext)
+         (_sm1 (check-sol-m1-dry-warmup! sess "mock Sol M1"))
+         ;; 5f. Neon M1 unaligned offset-1 bias (POP_VIEW forward bias + C-ABI writable offset-1 bgrada bias)
+         (_nm1a (check-unaligned-view-bias! sess 'f32 "mock Neon M1 POP_VIEW f32" t))
+         (_nm1b (check-unaligned-view-bias! sess 'bf16 "mock Neon M1 POP_VIEW bf16" nil))
+         (_fa (ok! "free ha" (rt/rt-free sess ha)))
+         (_fb (ok! "free hb" (rt/rt-free sess hb))))
+    (rt/rt-stop sess)
+    (run-cabi-unaligned-check! tmpdir "mock Neon M1" t)
+    (check-cold-cast-cgraph! tmpdir rt-bin "1")
+    (check-cold-cast-cgraph! tmpdir rt-bin "0")
+    ;; Verify mock-CUDA log observed capture, instantiate, replay launch, and graph teardown
+    (assert-true "mock cuda log file created" (sh/file-p log-path))
+    (let ((lg (read-file log-path)))
+      (assert-true "mock cuda log has capture" (s/contains lg "cuStreamBeginCapture_v2"))
+      (assert-true "mock cuda log has instantiate" (s/contains lg "cuGraphInstantiateWithFlags"))
+      (assert-true "mock cuda log has graph launch" (s/contains lg "cuGraphLaunch"))
+      (assert-true "mock cuda log has graph exec teardown" (s/contains lg "cuGraphExecDestroy"))
+      (assert-true "mock cuda log has graph teardown" (s/contains lg "cuGraphDestroy"))
+      (assert-no-modload-in-capture-lp "gate5 main" (s/split-lines lg) nil))
+    (print (cat "[PASS] Gate 5: Mock-CUDA numerical D + dbias (bgrada/bgradb 4 ta/tb, capture+replay+new inputs), "
+                "DAG ta=1-only auto-fusion, Sol M1 dry-warmup & cold CAST=0/1 CGRAPH, Neon M1 unaligned bias, clean teardown\n"))
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 6: Live physical CUDA gate (skipped cleanly without GPU unless ALIEN_ML_REQUIRE_CUDA=1)
+;; ---------------------------------------------------------------------------
+
+;; Returns integer field k of sess via INFO.
+(def- info-int! ((sess rt/RtSession) (k str)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok! "INFO" (rt/rt-info sess)) k))))
+    (assert-true (cat "INFO " k " parseable") (not (null v)))
+    v))
+
+;; Returns active handle count of sess via INFO.
+(def- active-handles! ((sess rt/RtSession)) -> i64 (!io !net !try) (info-int! sess "active_handles"))
+
+;; Asserts sess runs on a real physical CUDA GPU (never LD_PRELOAD mock CUDA).
+(def- assert-physical-cuda! ((sess rt/RtSession)) -> bool (!io !net !try)
+  (let* ((info (ok! "live INFO" (rt/rt-info sess)))
+         (be (map-get-or info "backend" ""))
+         (dev (map-get-or info "device_name" "")))
+    (assert-eq "Gate 6 backend must be cuda" "cuda" be)
+    (assert-true "Gate 6 device_name non-empty" (fx> (len dev) 0))
+    (assert-true (cat "Gate 6 must be physical non-mock CUDA, got: " dev)
+                 (and (not (s/contains dev "Mock")) (not (s/contains dev "mock")) (not (s/contains dev "MOCK"))))
+    t))
+
+;; Builds a live CUDA daemon launcher in tmpdir with ALIEN_ML_PLAN_CGRAPH=cgraph.
+(def- build-live-launcher! ((tmpdir str) (name str) (rt-bin str) (cgraph str)) -> str (!io !fs !exec !try)
+  (let* ((lp (sh/path-join tmpdir (cat name ".sh")))
+         (_w (write-file lp (cat "#!/bin/sh\nALIEN_ML_PLAN_CGRAPH=" cgraph " exec " rt-bin " \"$@\"\n")))
+         (_ch (sh/exec-cmd (list "chmod" "+x" lp) "")))
+    lp))
+
+;; Asserts native cuBLASLt dispatch (PLAN_PROFILE d_cublas == 2, PLAN_RUN d_cublas == 1, d_launches == 0) for aligned dt bgrada ta=1.
+(def- check-live-native-plan! ((sess rt/RtSession) (dt sym)) -> bool (!io !fs !net !try)
+  (let* ((tag (cat "live native plan " (str dt)))
+         (tol (if (eq dt 'bf16) 0.12 1e-4))
+         (av (det-f32 384 931 0.5)) (bv (det-f32 192 932 0.5))
+         (ha (upload-dt! sess dt av)) (hb (upload-dt! sess dt bv))
+         (pid (ok! (cat tag " create")
+                   (rt/rt-plan-create sess 2 '(1 0)
+                                      (list (cat "ALLOC " (str dt) " 16 UNINIT")
+                                            "LT_GEMM bgrada p:0 p:1 r:0 16 8 24 1 0"))))
+         (rd (ref-gemm-lp dt av bv 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (rb (ref-rsum dt dt av 16 24 t 0 (f32-vec-make 16 0.0)))
+         (_warm (check-cuda-run-dt! sess pid dt (cat tag " warm") (list ha hb) rd rb 128 16 tol))
+         (l0 (info-int! sess "cuda_launches")) (c0 (info-int! sess "cublas_calls"))
+         (_prof (ok! (cat tag " PLAN_PROFILE") (rt/rt-plan-profile sess pid (list ha hb))))
+         (l1 (info-int! sess "cuda_launches")) (c1 (info-int! sess "cublas_calls"))
+         (_run (check-cuda-run-dt! sess pid dt (cat tag " run") (list ha hb) rd rb 128 16 tol))
+         (l2 (info-int! sess "cuda_launches")) (c2 (info-int! sess "cublas_calls")))
+    (ok! (cat tag " free plan") (rt/rt-plan-free sess pid))
+    (free-all! sess (list ha hb))
+    (assert-eq (cat tag " PLAN_PROFILE d_launches == 0") 0 (fx- l1 l0))
+    (assert-eq (cat tag " PLAN_PROFILE d_cublas == 2 (dry warmup + timed)") 2 (fx- c1 c0))
+    (assert-eq (cat tag " PLAN_RUN d_launches == 0") 0 (fx- l2 l1))
+    (assert-eq (cat tag " PLAN_RUN d_cublas == 1") 1 (fx- c2 c1))))
+
+;; Reference dReLU output for alternating 0x55 bitmask (even columns kept, odd columns zeroed).
+(def- ref-drelu55-d ((g f32-vec) (n i64) (i i64) (mn i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i mn) out
+    (let ((v (if (fx= (fxand (fxmod i n) 1) 0) (f32-vec-ref g i) 0.0)))
+      (ref-drelu55-d g n (fx+ i 1) mn (f32-vec-set out i v)))))
+
+;; Reference dReLU dbias[c] = sum_r d[r, c] for alternating 0x55 bitmask.
+(def- ref-drelu55-db ((d f32-vec) (m i64) (n i64) (c i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= c n) out
+    (ref-drelu55-db d m n (fx+ c 1) (f32-vec-set out c (ref-drelu55-col d m n c 0 0.0)))))
+
+;; Column sum loop of ref-drelu55-db.
+(def- ref-drelu55-col ((d f32-vec) (m i64) (n i64) (c i64) (r i64) (acc f64)) -> f64
+  (if (fx>= r m) (r32 acc) (ref-drelu55-col d m n c (fx+ r 1) (f64+ acc (f32-vec-ref d (fx+ (fx* r n) c))))))
+
+;; Sol M1 + Opus L1 live CUDA Gate 6: cold CGRAPH=1 session under ALIEN_ML_CUDA_CAST=cast-flag testing
+;; mixed-dtype drelu_bgrad (bf16 A/B + external f32 dbias + 0x55 aux) dry-warmup isolation & changed-input replay.
+(def- check-live-drelu-mixed-cgraph! ((tmpdir str) (rt-bin str) (cast-flag str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((tag (cat "live drelu_bgrad mixed CAST=" cast-flag))
+         (lp (sh/path-join tmpdir (cat "live_drelu_cast" cast-flag ".sh")))
+         (_w (write-file lp (cat "#!/bin/sh\nALIEN_ML_PLAN_CGRAPH=1 ALIEN_ML_CUDA_CAST=" cast-flag
+                                 " exec " rt-bin " \"$@\"\n")))
+         (_ch (sh/exec-cmd (list "chmod" "+x" lp) ""))
+         (sess (ok! (cat tag " start") (rt/rt-start lp "cuda")))
+         (_ph (assert-physical-cuda! sess))
+         (h0 (active-handles! sess))
+         (av1 (det-f32 384 951 0.5)) (bv1 (det-f32 192 952 0.5))
+         (av2 (det-f32 384 961 0.7)) (bv2 (det-f32 192 962 0.7))
+         (ha1 (upload-dt! sess 'bf16 av1)) (hb1 (upload-dt! sess 'bf16 bv1))
+         (ha2 (upload-dt! sess 'bf16 av2)) (hb2 (upload-dt! sess 'bf16 bv2))
+         (haux (ok! (cat tag " aux") (rt/rt-upload-bytes sess "u8" 256 (u8-vec-make 256 85))))
+         (one1 (upload-dt! sess 'f32 (f32-vec-make 1 1.0)))
+         (sent (f32-vec-make 8 42.0))
+         (hdb (upload-dt! sess 'f32 sent))
+         (href (cat "h:" (str hdb)))
+         (pid (ok! (cat tag " create")
+                   (rt/rt-plan-create sess 4 '(0 1)
+                                      (list (cat "GEMM p:3 " href " 1 8 1 0 0")
+                                            (cat "LT_GEMM drelu_bgrad p:0 p:1 " href " p:2 16 8 24 0 0")))))
+         (g1 (ref-gemm-lp 'bf16 av1 bv1 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (rd1 (ref-drelu55-d g1 8 0 128 (f32-vec-make 128 0.0)))
+         (rb1 (ref-drelu55-db rd1 16 8 0 (f32-vec-make 8 0.0)))
+         (g2 (ref-gemm-lp 'bf16 av2 bv2 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (rd2 (ref-drelu55-d g2 8 0 128 (f32-vec-make 128 0.0)))
+         (rb2 (ref-drelu55-db rd2 16 8 0 (f32-vec-make 8 0.0)))
+         ;; Run 1 (dry warmup + capture + launch): pre-snapshot == sentinel 42.0, D == rd1, hdb == rb1.
+         (o1 (ok! (cat tag " run1") (rt/rt-plan-run sess pid (list ha1 hb1 haux one1) nil)))
+         (pre1 (download-dt! sess 'f32 (car o1))) (gd1 (download-dt! sess 'bf16 (cadr o1)))
+         (db1 (download-dt! sess 'f32 hdb))
+         (_f1 (free-all! sess o1))
+         (_c1a (assert-true (cat tag " run1 pre == sentinel") (not (f64> (max-diff-lp pre1 sent 0 8 0.0) 1e-4))))
+         (_c1b (assert-true (cat tag " run1 D") (not (f64> (max-diff-lp gd1 rd1 0 128 0.0) 0.15))))
+         (_c1c (assert-true (cat tag " run1 dbias") (not (f64> (max-diff-lp db1 rb1 0 8 0.0) 0.35))))
+         ;; Run 2 (replay same inputs) + Run 3 (replay changed inputs A2/B2).
+         (o2 (ok! (cat tag " run2") (rt/rt-plan-run sess pid (list ha1 hb1 haux one1) nil)))
+         (pre2 (download-dt! sess 'f32 (car o2))) (gd2a (download-dt! sess 'bf16 (cadr o2)))
+         (_f2 (free-all! sess o2))
+         (r2 (popt/plan-info-int (ok! (cat tag " info2") (rt/rt-plan-info sess pid)) "replays"))
+         (_c2a (assert-true (cat tag " run2 pre == rb1") (not (f64> (max-diff-lp pre2 rb1 0 8 0.0) 0.35))))
+         (_c2b (assert-true (cat tag " run2 D") (not (f64> (max-diff-lp gd2a rd1 0 128 0.0) 0.15))))
+         (o3 (ok! (cat tag " run3 (new)") (rt/rt-plan-run sess pid (list ha2 hb2 haux one1) nil)))
+         (pre3 (download-dt! sess 'f32 (car o3))) (gd3 (download-dt! sess 'bf16 (cadr o3)))
+         (db3 (download-dt! sess 'f32 hdb))
+         (_f3 (free-all! sess o3))
+         (r3 (popt/plan-info-int (ok! (cat tag " info3") (rt/rt-plan-info sess pid)) "replays"))
+         (_c3r (assert-true (cat tag " replay +1") (and (fx>= r2 1) (fx= r3 (fx+ r2 1)))))
+         (_c3a (assert-true (cat tag " run3 pre == rb1") (not (f64> (max-diff-lp pre3 rb1 0 8 0.0) 0.35))))
+         (_c3b (assert-true (cat tag " run3 D2") (not (f64> (max-diff-lp gd3 rd2 0 128 0.0) 0.15))))
+         (_c3c (assert-true (cat tag " run3 dbias2") (not (f64> (max-diff-lp db3 rb2 0 8 0.0) 0.35)))))
+    (ok! (cat tag " free plan") (rt/rt-plan-free sess pid))
+    (free-all! sess (list ha1 hb1 ha2 hb2 haux one1 hdb))
+    (assert-eq (cat tag " 0 handle leaks") h0 (active-handles! sess))
+    (rt/rt-stop sess)
+    t))
+
+;; Tests direct LT_GEMM bgrada RPC (ta=1 native d_launches=0 / d_cublas=1, ta=0 staged d_launches=1 / d_cublas=1) + parity.
+(def- check-live-direct-rpc! ((sess rt/RtSession) (dt sym) (ta bool)) -> bool (!io !fs !net !try)
+  (let* ((tag (cat "live direct LT_GEMM bgrada " (str dt) " ta=" (if ta "1" "0")))
+         (tol (if (eq dt 'bf16) 0.12 1e-4))
+         (av (det-f32 384 941 0.5)) (bv (det-f32 192 942 0.5))
+         (ha (upload-dt! sess dt av)) (hb (upload-dt! sess dt bv))
+         (hd (upload-dt! sess dt (f32-vec-make 128 0.0))) (hdb (upload-dt! sess dt (f32-vec-make 16 0.0)))
+         (_pr (ok! (cat tag " prepare") (lt/lt-gemm-prepare! sess "bgrada" ha hb hd 16 8 24 ta nil hdb 0)))
+         (l0 (info-int! sess "cuda_launches")) (c0 (info-int! sess "cublas_calls"))
+         (_ex (ok! (cat tag " exec") (lt/lt-gemm-bgrada! sess ha hb hd 16 8 24 ta nil hdb)))
+         (l1 (info-int! sess "cuda_launches")) (c1 (info-int! sess "cublas_calls"))
+         (gd (download-dt! sess dt hd)) (gdb (download-dt! sess dt hdb))
+         (rd (ref-gemm-lp dt av bv 16 8 24 ta nil 0 128 (f32-vec-make 128 0.0)))
+         (rb (ref-rsum dt dt av 16 24 ta 0 (f32-vec-make 16 0.0)))
+         (dd (max-diff-lp gd rd 0 128 0.0)) (ddb (max-diff-lp gdb rb 0 16 0.0)))
+    (free-all! sess (list ha hb hd hdb))
+    (assert-eq (cat tag " d_launches") (if ta 0 1) (fx- l1 l0))
+    (assert-eq (cat tag " d_cublas == 1") 1 (fx- c1 c0))
+    (assert-true (cat tag " D diff=" (str dd)) (not (f64> dd tol)))
+    (assert-true (cat tag " dbias diff=" (str ddb)) (not (f64> ddb tol)))))
+
+;; Runs live CUDA bgrada checks for f32 and bf16 across ta=1 and ta=0 (eager when check-replay=nil, CGRAPH when t).
+(def- live-bgrada-suite! ((sess rt/RtSession) (check-replay bool)) -> bool (!io !fs !net !try)
+  (let* ((av1 (det-f32 384 901 0.5)) (bv1 (det-f32 192 902 0.5))
+         (av2 (det-f32 384 911 0.7)) (bv2 (det-f32 192 912 0.7))
+         (ha1 (upload-dt! sess 'f32 av1)) (hb1 (upload-dt! sess 'f32 bv1))
+         (ha2 (upload-dt! sess 'f32 av2)) (hb2 (upload-dt! sess 'f32 bv2))
+         (hab1 (upload-dt! sess 'bf16 av1)) (hbb1 (upload-dt! sess 'bf16 bv1))
+         (hab2 (upload-dt! sess 'bf16 av2)) (hbb2 (upload-dt! sess 'bf16 bv2)))
+    (check-cuda-bgrad-dt! sess 'f32 "bgrada" 16 24 8 t nil ha1 hb1 av1 bv1 ha2 hb2 av2 bv2 check-replay)
+    (check-cuda-bgrad-dt! sess 'f32 "bgrada" 16 24 8 nil nil ha1 hb1 av1 bv1 ha2 hb2 av2 bv2 check-replay)
+    (check-cuda-bgrad-dt! sess 'bf16 "bgrada" 16 24 8 t nil hab1 hbb1 av1 bv1 hab2 hbb2 av2 bv2 check-replay)
+    (check-cuda-bgrad-dt! sess 'bf16 "bgrada" 16 24 8 nil nil hab1 hbb1 av1 bv1 hab2 hbb2 av2 bv2 check-replay)
+    (free-all! sess (list ha1 hb1 ha2 hb2 hab1 hbb1 hab2 hbb2))
+    t))
+
+;; Live CUDA DAG auto-fusion check: ta=1 fuses to LT_GEMM bgrada (0 REDUCE_AXIS), ta=0 stays unfused, both match ref.
+(def- live-dag-autofuse! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((av (det-f32 384 921 0.5)) (bv (det-f32 192 922 0.5))
+         (ha (upload-dt! sess 'bf16 av)) (hb (upload-dt! sess 'bf16 bv))
+         (tdy (ten/tensor-symbolic "ldy" 'bf16 '(24 16))) (tx (ten/tensor-symbolic "lx" 'bf16 '(24 8)))
+         (p1 (ok! "live dag ta1" (xrt/ml-plan-compile! sess (list tdy tx)
+                                                       (list (ops/t-matmul (ten/t-transpose tdy -2 -1) tx)
+                                                             (ops/t-sum tdy 0 nil)))))
+         (w1 (xrt/rtplan-wire-ops p1))
+         (_a1 (assert-eq "live DAG ta=1 emits 1 LT_GEMM bgrada" 1 (count-prefix w1 "LT_GEMM bgrada " 0)))
+         (_a2 (assert-eq "live DAG ta=1 eliminates REDUCE_AXIS" 0 (count-prefix w1 "REDUCE_AXIS " 0)))
+         (rd1 (ref-gemm-lp 'bf16 av bv 16 8 24 t nil 0 128 (f32-vec-make 128 0.0)))
+         (rb1 (ref-rsum 'bf16 'bf16 av 16 24 t 0 (f32-vec-make 16 0.0)))
+         (_r1 (check-cuda-run-dt! sess (xrt/rtplan-plan-id p1) 'bf16 "live DAG ta=1 run" (list ha hb) rd1 rb1 128 16 0.12))
+         (_f1 (ok! "free live p1" (xrt/ml-plan-free! sess p1)))
+         (ta (ten/tensor-symbolic "la" 'bf16 '(16 24))) (tb (ten/tensor-symbolic "lb" 'bf16 '(24 8)))
+         (p0 (ok! "live dag ta0" (xrt/ml-plan-compile! sess (list ta tb) (list (ops/t-matmul ta tb) (ops/t-sum ta 1 nil)))))
+         (w0 (xrt/rtplan-wire-ops p0))
+         (_b1 (assert-eq "live DAG ta=0 emits 0 LT_GEMM bgrada" 0 (count-prefix w0 "LT_GEMM bgrada " 0)))
+         (rd0 (ref-gemm-lp 'bf16 av bv 16 8 24 nil nil 0 128 (f32-vec-make 128 0.0)))
+         (rb0 (ref-rsum 'bf16 'bf16 av 16 24 nil 0 (f32-vec-make 16 0.0)))
+         (_r0 (check-cuda-run-dt! sess (xrt/rtplan-plan-id p0) 'bf16 "live DAG ta=0 run" (list ha hb) rd0 rb0 128 16 0.12))
+         (_f0 (ok! "free live p0" (xrt/ml-plan-free! sess p0))))
+    (free-all! sess (list ha hb))
+    t))
+
+;; Gate 6 runner: probes for a physical CUDA GPU, skips cleanly if absent (unless ALIEN_ML_REQUIRE_CUDA=1), and runs
+;; the full live physical cuBLASLt certification suite when available.
+(def- gate6-live-cuda! ((tmpdir str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let* ((req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "") "1"))
+         (probe (rt/rt-start rt-bin "cuda")))
+    (cond
+      ((and (pairp probe) (eq (car probe) 'ok))
+       (rt/rt-stop (cdr probe))
+       (let* ((le (build-live-launcher! tmpdir "live_eager" rt-bin "0"))
+              (se (ok! "live cuda eager start" (rt/rt-start le "cuda")))
+              (_ph1 (assert-physical-cuda! se))
+              (he0 (active-handles! se))
+              (_npf (check-live-native-plan! se 'f32))
+              (_npb (check-live-native-plan! se 'bf16))
+              (_r1f (check-live-direct-rpc! se 'f32 t))
+              (_r0f (check-live-direct-rpc! se 'f32 nil))
+              (_r1b (check-live-direct-rpc! se 'bf16 t))
+              (_r0b (check-live-direct-rpc! se 'bf16 nil))
+              (_e (live-bgrada-suite! se nil))
+              (_hl1 (assert-eq "live eager 0 handle leaks" he0 (active-handles! se)))
+              (_se (rt/rt-stop se))
+              (lc (build-live-launcher! tmpdir "live_cgraph" rt-bin "1"))
+              (sc (ok! "live cuda cgraph start" (rt/rt-start lc "cuda")))
+              (_ph2 (assert-physical-cuda! sc))
+              (hc0 (active-handles! sc))
+              (_c (live-bgrada-suite! sc t))
+              (_ov (check-f16-overflow-dbias! sc "live cuda f16->f32 overflow"))
+              (_sm (check-sol-m1-dry-warmup! sc "live Sol M1"))
+              (_nm (check-unaligned-view-bias! sc 'bf16 "live Neon M1 POP_VIEW bf16" t))
+              (_dg (live-dag-autofuse! sc))
+              (_hl2 (assert-eq "live cgraph 0 handle leaks" hc0 (active-handles! sc)))
+              (_sc (rt/rt-stop sc)))
+         (run-cabi-unaligned-check! tmpdir "live Neon M1" nil)
+         (check-live-drelu-mixed-cgraph! tmpdir rt-bin "1")
+         (check-live-drelu-mixed-cgraph! tmpdir rt-bin "0")
+         (print (cat "[PASS] Gate 6: Live physical CUDA cuBLASLt bgrada (non-mock asserted, native Lt PLAN_PROFILE=0/2 "
+                     "PLAN_RUN=0/1 RPC ta=1:0/1 ta=0:1/1 f32/bf16 eager+CGRAPH+new inputs, mixed drelu_bgrad CAST=0/1 "
+                     "CGRAPH replay parity, Sol H1 f16->f32 98304, Sol M1 dry-warmup, Neon M1 unaligned bias, 0 leaks)\n"))
+         t))
+      (req-cuda
+       (error (cat "M39_BGRADA_FAIL: ALIEN_ML_REQUIRE_CUDA=1 but CUDA unavailable: " (format-sexp probe))))
+      (t
+       (print (cat "[SKIP] Gate 6: live CUDA unavailable (" (format-sexp probe) ")\n"))
+       t))))
+
+;; Entrypoint: runs Gates 1..6 and cleans up temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((rt-bin (resolve-rt-bin))
+         (tmpdir (sh/mktemp-dir "m39_lt_bgrada_"))
+         (res (xa-try
+                (lambda ()
+                  (gate1-leaf-tests! tmpdir)
+                  (gate2-cpu-parity! rt-bin)
+                  (gate3-fusion-tests!)
+                  (gate3-runtime-negatives! tmpdir rt-bin)
+                  (gate4-swish-ln-residual! tmpdir rt-bin)
+                  (gate5-mock-cuda-cgraph! tmpdir rt-bin)
+                  (gate6-live-cuda! tmpdir rt-bin)
+                  t))))
+    (sh/rm-rf tmpdir)
+    (if (and (vecp res) (eq (at res 0) 'ok))
+      (progn (print "M39_PLAN_LT_BGRADA_PASS\n") 0)
+      (error (cat "M39_PLAN_LT_BGRADA_FAIL: " (str (at res 1)))))))

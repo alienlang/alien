@@ -1,0 +1,507 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/models/m11_deepseek_r1_ref.aln -- Pure-Alien reference for DeepSeek-V3 / R1 MLA + MoE tests
+;;; Subcommands: make | check | unpack | assemble | compare | router-make | router-check
+
+(import str :as s)
+(import sh :as sh)
+(import sjson :as j)
+(import ml.math_pure :as mp)
+(import ml.num :as num)
+(import m11_ref_common :as rc)
+(import m11_ref_math :as rm)
+(import ml_root_pure_helpers :only (copy-row get-row has-flag? i32v-json opt-val row-f64s row-i32s slice-gu sort-f64s vec-add))
+
+;; Builds header specs for one expert's 3 compressed-tensors projections (9 tensors).
+(def- exp-specs ((p str) (e i64) (ni i64) (d i64)) -> (list any)
+  (let ((q (cat p "mlp.experts." (str e) ".")))
+    (list (list (cat q "gate_proj.weight_packed") "I32" (list ni (fx/ d 8)))
+          (list (cat q "gate_proj.weight_scale") "BF16" (list ni (fx/ d 128)))
+          (list (cat q "gate_proj.weight_shape") "I64" (list 2))
+          (list (cat q "up_proj.weight_packed") "I32" (list ni (fx/ d 8)))
+          (list (cat q "up_proj.weight_scale") "BF16" (list ni (fx/ d 128)))
+          (list (cat q "up_proj.weight_shape") "I64" (list 2))
+          (list (cat q "down_proj.weight_packed") "I32" (list d (fx/ ni 8)))
+          (list (cat q "down_proj.weight_scale") "BF16" (list d (fx/ ni 128)))
+          (list (cat q "down_proj.weight_shape") "I64" (list 2)))))
+
+;; Prepends each expert's fixed-size list right to left to preserve header order.
+(def- all-exp-specs ((p str) (e i64) (ni i64) (d i64) (acc (list any))) -> (list any)
+  (if (fx< e 0) acc (all-exp-specs p (fx- e 1) ni d (append (exp-specs p e ni d) acc))))
+
+;; Builds header specs for layer l.
+(def- layer-specs ((l i64) (dense bool)) -> (list any)
+  (let* ((p (cat "model.layers." (str l) "."))
+         (d 512) (nh 16) (rq 256) (ni 1024) (ne 64)
+         (attn (list (list (cat p "input_layernorm.weight") "BF16" (list d))
+                     (list (cat p "post_attention_layernorm.weight") "BF16" (list d))
+                     (list (cat p "self_attn.q_a_proj.weight") "BF16" (list rq d))
+                     (list (cat p "self_attn.q_a_layernorm.weight") "BF16" (list rq))
+                     (list (cat p "self_attn.q_b_proj.weight") "BF16" (list (fx* nh 192) rq))
+                     (list (cat p "self_attn.kv_a_proj_with_mqa.weight") "BF16" (list 576 d))
+                     (list (cat p "self_attn.kv_a_layernorm.weight") "BF16" (list 512))
+                     (list (cat p "self_attn.kv_b_proj.weight") "BF16" (list (fx* nh 256) 512))
+                     (list (cat p "self_attn.o_proj.weight") "BF16" (list d (fx* nh 128))))))
+    (if (or dense (fx< l 1))
+      (append attn (list (list (cat p "mlp.gate_proj.weight") "BF16" (list ni d))
+                         (list (cat p "mlp.up_proj.weight") "BF16" (list ni d))
+                         (list (cat p "mlp.down_proj.weight") "BF16" (list d ni))))
+      (append attn
+              (append (list (list (cat p "mlp.gate.weight") "BF16" (list ne d))
+                            (list (cat p "mlp.gate.e_score_correction_bias") "F32" (list ne))
+                            (list (cat p "mlp.shared_experts.gate_proj.weight") "BF16" (list ni d))
+                            (list (cat p "mlp.shared_experts.up_proj.weight") "BF16" (list ni d))
+                            (list (cat p "mlp.shared_experts.down_proj.weight") "BF16" (list d ni)))
+                      (all-exp-specs p (fx- ne 1) ni d nil))))))
+
+;; Builds complete ordered tensor specs for DeepSeek fixture.
+(def- ds-specs ((dense bool)) -> (list any)
+  (let* ((nl (if dense 2 3))
+         (s0 (list (list "model.embed_tokens.weight" "BF16" (list 2048 512))))
+         (s1 (ds-layer-specs 0 nl dense s0)))
+    (append s1 (list (list "model.norm.weight" "BF16" (list 512))
+                     (list "lm_head.weight" "BF16" (list 2048 512))))))
+
+;; Appends specs for layers l..nl-1.
+(def- ds-layer-specs ((l i64) (nl i64) (dense bool) (acc (list any))) -> (list any)
+  (if (fx>= l nl) acc (ds-layer-specs (fx+ l 1) nl dense (append acc (layer-specs l dense)))))
+
+;; Streams a BF16 linear projection N(0, (gain/sqrt(k))^2) into writer w; returns (w . next-rng).
+(def- put-lin! ((w (pair i64 i64)) (rng i64-vec) (n i64) (k i64) (gain f64)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let ((p (rc/rng-fill-normal rng (fx* n k) 0.0 (f64/ gain (rc/f64-sqrt (f64 k))))))
+    (cons (rc/st-writer-put! w (rc/f64-vec->bf16-bytes (car p))) (cdr p))))
+
+;; Streams a BF16 RMSNorm weight N(1.0, 0.1^2) into writer w.
+(def- put-norm! ((w (pair i64 i64)) (rng i64-vec) (n i64)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let ((p (rc/rng-fill-normal rng n 1.0 0.1)))
+    (cons (rc/st-writer-put! w (rc/f64-vec->bf16-bytes (car p))) (cdr p))))
+
+;; Encodes a 2-element I64 shape [n, k].
+(def- shape2-bytes ((n i64) (k i64)) -> str
+  (let* (((v !i64-vec) (i64-vec-make 2 0))
+         ((v1 !i64-vec) (i64-vec-set v 0 n))
+         (v2 (i64-vec-set v1 1 k)))
+    (rc/i64-vec->bytes v2)))
+
+;; Streams one compressed-tensors INT4 projection (weight_packed, weight_scale, weight_shape).
+(def- put-ct-proj! ((w (pair i64 i64)) (rng i64-vec) (n i64) (k i64)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let* ((p (rc/rng-fill-normal rng (fx* n k) 0.0 (f64/ 1.0 (rc/f64-sqrt (f64 k)))))
+         (q (rc/ct-quantize (car p) n k))
+         (w1 (rc/st-writer-put! w (car q)))
+         (w2 (rc/st-writer-put! w1 (cdr q)))
+         (w3 (rc/st-writer-put! w2 (shape2-bytes n k))))
+    (cons w3 (cdr p))))
+
+;; Streams all experts e..ne-1 of one MoE layer.
+(def- put-experts! ((w (pair i64 i64)) (rng i64-vec) (e i64) (ne i64)) -> (pair (pair i64 i64) i64-vec) !fs
+  (if (fx>= e ne)
+    (cons w rng)
+    (let* ((s1 (put-ct-proj! w rng 1024 512))
+           (s2 (put-ct-proj! (car s1) (cdr s1) 1024 512))
+           (s3 (put-ct-proj! (car s2) (cdr s2) 512 1024)))
+      (put-experts! (car s3) (cdr s3) (fx+ e 1) ne))))
+
+;; Streams all tensors of layer l.
+(def- put-layer! ((w (pair i64 i64)) (rng i64-vec) (l i64) (dense bool)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let* ((s1 (put-norm! w rng 512))
+         (s2 (put-norm! (car s1) (cdr s1) 512))
+         (s3 (put-lin! (car s2) (cdr s2) 256 512 1.0))
+         (s4 (put-norm! (car s3) (cdr s3) 256))
+         (s5 (put-lin! (car s4) (cdr s4) 3072 256 1.0))
+         (s6 (put-lin! (car s5) (cdr s5) 576 512 1.0))
+         (s7 (put-norm! (car s6) (cdr s6) 512))
+         (s8 (put-lin! (car s7) (cdr s7) 4096 512 1.0))
+         (s9 (put-lin! (car s8) (cdr s8) 512 2048 1.0)))
+    (if (or dense (fx< l 1))
+      (let* ((m1 (put-lin! (car s9) (cdr s9) 1024 512 1.0))
+             (m2 (put-lin! (car m1) (cdr m1) 1024 512 1.0)))
+        (put-lin! (car m2) (cdr m2) 512 1024 1.0))
+      (let* ((g1 (put-lin! (car s9) (cdr s9) 64 512 2.0))
+             (bp (rc/rng-fill-normal (cdr g1) 64 0.0 0.05))
+             (w1 (rc/st-writer-put! (car g1) (rc/f64-vec->f32-bytes (car bp))))
+             (sh1 (put-lin! w1 (cdr bp) 1024 512 1.0))
+             (sh2 (put-lin! (car sh1) (cdr sh1) 1024 512 1.0))
+             (sh3 (put-lin! (car sh2) (cdr sh2) 512 1024 1.0)))
+        (put-experts! (car sh3) (cdr sh3) 0 64)))))
+
+;; Streams layers l..nl-1.
+(def- put-layers! ((w (pair i64 i64)) (rng i64-vec) (l i64) (nl i64) (dense bool)) -> (pair (pair i64 i64) i64-vec) !fs
+  (if (fx>= l nl)
+    (cons w rng)
+    (let ((s (put-layer! w rng l dense))) (put-layers! (car s) (cdr s) (fx+ l 1) nl dense))))
+
+;; Builds DeepSeek-V3 synthetic config.json text.
+(def- ds-config-json ((dense bool)) -> str
+  (let ((nl (if dense "2" "3")) (fk (if dense "2" "1")))
+    (cat "{\"architectures\":[\"DeepseekV3ForCausalLM\"],\"model_type\":\"deepseek_v3\",\"hidden_size\":512,"
+         "\"num_hidden_layers\":" nl ",\"num_attention_heads\":16,\"num_key_value_heads\":16,"
+         "\"q_lora_rank\":256,\"kv_lora_rank\":512,\"qk_nope_head_dim\":128,\"qk_rope_head_dim\":64,"
+         "\"v_head_dim\":128,\"intermediate_size\":1024,\"moe_intermediate_size\":1024,"
+         "\"n_routed_experts\":64,\"n_shared_experts\":1,\"num_experts_per_tok\":8,"
+         "\"n_group\":8,\"topk_group\":4,\"norm_topk_prob\":true,\"routed_scaling_factor\":2.5,"
+         "\"first_k_dense_replace\":" fk ",\"moe_layer_freq\":1,\"scoring_func\":\"sigmoid\","
+         "\"topk_method\":\"noaux_tc\",\"vocab_size\":2048,\"rope_theta\":10000,"
+         "\"rms_norm_eps\":1e-06,\"hidden_act\":\"silu\","
+         "\"rope_scaling\":{\"type\":\"yarn\",\"factor\":40,\"original_max_position_embeddings\":4096,"
+         "\"beta_fast\":32,\"beta_slow\":1,\"mscale\":1.0,\"mscale_all_dim\":1.0},"
+         "\"tie_word_embeddings\":false,\"bos_token_id\":0,\"eos_token_id\":1,"
+         "\"quantization_config\":{\"format\":\"pack-quantized\",\"quant_method\":\"compressed-tensors\","
+         "\"config_groups\":{\"group_0\":{\"weights\":{\"num_bits\":4,\"group_size\":128,"
+         "\"symmetric\":true,\"strategy\":\"group\"}}}}}\n")))
+
+;; Subcommand: make DIR [--seed N] [--dense].
+(def- cmd-make! ((dir str) (seed i64) (dense bool)) -> i64 (!io !fs !exec)
+  (sh/mkdir-p dir)
+  (let* ((specs (ds-specs dense))
+         (w0 (rc/st-writer-open (sh/path-join dir "model.safetensors") specs))
+         (r0 (rc/rng-new seed))
+         (pe (rc/rng-fill-normal r0 (fx* 2048 512) 0.0 1.0))
+         (w1 (rc/st-writer-put! w0 (rc/f64-vec->bf16-bytes (car pe))))
+         (sl (put-layers! w1 (cdr pe) 0 (if dense 2 3) dense))
+         (sn (put-norm! (car sl) (cdr sl) 512))
+         (sh (put-lin! (car sn) (cdr sn) 2048 512 1.0))
+         (pr (rc/rng-fill-i32-range (cdr sh) 37 2 2048)))
+    (rc/st-writer-close! (car sh))
+    (write-file (sh/path-join dir "config.json") (ds-config-json dense))
+    (write-file (sh/path-join dir "prompt.json") (cat "{\"prompt_ids\":" (i32v-json (car pr) 0 37 nil) "}\n"))
+    (print (cat "DS_REF MADE " dir " tensors=" (str (len specs)) " prompt_len=37"))
+    0))
+
+;; Gathers embedding rows for token ids -> f64-vec[S*D].
+(def- gather-emb ((emb f64-vec) (ids (list i64)) (d i64) (out !f64-vec) (r i64)) -> f64-vec
+  (if (null ids)
+    out
+    (let (((out1 !f64-vec) (copy-row emb (fx* (car ids) d) out (fx* r d) 0 d)))
+      (gather-emb emb (cdr ids) d out1 (fx+ r 1)))))
+
+;; Extracts slice [0..512) of each row of kva[S, 576] -> f64-vec[S*512].
+(def- slice-ckv ((kva f64-vec) (out !f64-vec) (r i64) (s0 i64)) -> f64-vec
+  (if (fx>= r s0) out
+    (let (((out1 !f64-vec) (copy-row kva (fx* r 576) out (fx* r 512) 0 512)))
+      (slice-ckv kva out1 (fx+ r 1) s0))))
+
+;; Accumulates wt * y[0..d) into dst[row*d .. (row+1)*d).
+(def- axpy-row! ((dst !f64-vec) (y f64-vec) (doff i64) (wt f64) (j i64) (d i64)) -> !f64-vec
+  (if (fx>= j d) dst
+    (let ((v (f64+ (f64-vec-ref dst (fx+ doff j)) (f64* wt (f64-vec-ref y j)))))
+      (axpy-row! (f64-vec-set dst (fx+ doff j) v) y doff wt (fx+ j 1) d))))
+
+;; Loads or fetches cached dequantized expert (wg wu wd) from checkpoint ck.
+(def- get-ds-expert ((ck any) (cache (map i64 any)) (p str) (e i64) (ni i64) (d i64)) -> any (!fs !fs-ro)
+  (if (has cache e)
+    (vec (get cache e) ck cache)
+    (let* ((q (cat p "mlp.experts." (str e) "."))
+           (p1 (rc/ckpt-read-raw ck (cat q "gate_proj.weight_packed")))
+           (s1 (rc/ckpt-read-raw (cdr p1) (cat q "gate_proj.weight_scale")))
+           (p2 (rc/ckpt-read-raw (cdr s1) (cat q "up_proj.weight_packed")))
+           (s2 (rc/ckpt-read-raw (cdr p2) (cat q "up_proj.weight_scale")))
+           (p3 (rc/ckpt-read-raw (cdr s2) (cat q "down_proj.weight_packed")))
+           (s3 (rc/ckpt-read-raw (cdr p3) (cat q "down_proj.weight_scale")))
+           (wg (rc/ct-dequant (car p1) (car s1) ni d))
+           (wu (rc/ct-dequant (car p2) (car s2) ni d))
+           (wd (rc/ct-dequant (car p3) (car s3) d ni))
+           (ex (vec wg wu wd)))
+      (vec ex (cdr s3) (put cache e ex)))))
+
+;; Applies selected experts for one token row, accumulating into row-out[0..d).
+(def- apply-row-exps ((ck any) (cache (map i64 any)) (p str) (xr f64-vec) (row-out !f64-vec)
+                      (d i64) (ni i64) (eids (list i64)) (ewts (list f64))) -> any (!fs !fs-ro)
+  (if (null eids)
+    (vec row-out ck cache)
+    (let* ((g (get-ds-expert ck cache p (car eids) ni d))
+           (ex (at g 0))
+           (ey (rm/mlp-swiglu xr (at ex 0) (at ex 1) (at ex 2) 1 d ni))
+           ((ro1 !f64-vec) (axpy-row! row-out ey 0 (car ewts) 0 d)))
+      (apply-row-exps (at g 1) (at g 2) p xr ro1 d ni (cdr eids) (cdr ewts)))))
+
+;; Applies routed experts across all S rows.
+(def- apply-all-exps ((ck any) (cache (map i64 any)) (p str) (x f64-vec) (out !f64-vec)
+                      (r i64) (s0 i64) (d i64) (ni i64) (ids-l (list (list i64))) (wts-l (list (list f64))))
+    -> (pair f64-vec any) (!fs !fs-ro)
+  (if (fx>= r s0)
+    (cons out ck)
+    (let* ((xr (get-row x r d))
+           (res (let (((rb !f64-vec) (f64-vec-make d 0.0)))
+                  (apply-row-exps ck cache p xr rb d ni (car ids-l) (car wts-l))))
+           ((out1 !f64-vec) (copy-row (at res 0) 0 out (fx* r d) 0 d)))
+      (apply-all-exps (at res 1) (at res 2) p x out1 (fx+ r 1) s0 d ni (cdr ids-l) (cdr wts-l)))))
+
+;; Collects forced route list for layer ml across positions 0..s0-1.
+(def- forced-for-layer ((routes (map str (list i64))) (ml i64) (pos i64) (s0 i64) (acc (list any))) -> (list any)
+  (if (fx>= pos s0)
+    (reverse acc)
+    (let ((k (cat (str pos) ":" (str ml))))
+      (forced-for-layer routes ml (fx+ pos 1) s0 (cons (if (has routes k) (get routes k) nil) acc)))))
+
+;; Runs one DeepSeek-V3 transformer layer l; returns #(h-next ck st-rows st-flips st-worst).
+(def- ds-layer-fwd ((ck any) (cfg any) (h f64-vec) (l i64) (s0 i64)
+                    (cv f64-vec) (sv f64-vec) (scale f64) (kv-fp8 bool)
+                    (routes any) (st-rows i64) (st-flips i64) (st-worst f64)) -> any (!fs !fs-ro)
+  (let* ((p (cat "model.layers." (str l) "."))
+         (d (int (j/jget-f64 cfg "hidden_size" 512.0)))
+         (nh (int (j/jget-f64 cfg "num_attention_heads" 16.0)))
+         (rq (int (j/jget-f64 cfg "q_lora_rank" 256.0)))
+         (eps (j/jget-f64 cfg "rms_norm_eps" 1.0e-6))
+         (r0 (rc/ckpt-read-f64 ck (cat p "input_layernorm.weight")))
+         (r1 (rc/ckpt-read-f64 (cdr r0) (cat p "self_attn.q_a_proj.weight")))
+         (r2 (rc/ckpt-read-f64 (cdr r1) (cat p "self_attn.q_a_layernorm.weight")))
+         (r3 (rc/ckpt-read-f64 (cdr r2) (cat p "self_attn.q_b_proj.weight")))
+         (r4 (rc/ckpt-read-f64 (cdr r3) (cat p "self_attn.kv_a_proj_with_mqa.weight")))
+         (r5 (rc/ckpt-read-f64 (cdr r4) (cat p "self_attn.kv_a_layernorm.weight")))
+         (r6 (rc/ckpt-read-f64 (cdr r5) (cat p "self_attn.kv_b_proj.weight")))
+         (r7 (rc/ckpt-read-f64 (cdr r6) (cat p "self_attn.o_proj.weight")))
+         (r8 (rc/ckpt-read-f64 (cdr r7) (cat p "post_attention_layernorm.weight")))
+         (x0 (rm/rmsnorm h (car r0) s0 d eps))
+         (qa (rm/rmsnorm (rm/matmul-nt x0 (car r1) s0 rq d) (car r2) s0 rq eps))
+         (q (rm/matmul-nt qa (car r3) s0 (fx* nh 192) rq))
+         (kva (rm/matmul-nt x0 (car r4) s0 576 d))
+         (ckv0 (rm/rmsnorm (let (((cb !f64-vec) (f64-vec-make (fx* s0 512) 0.0))) (slice-ckv kva cb 0 s0))
+                           (car r5) s0 512 eps))
+         (ckv (if kv-fp8 (rm/kv-fp8-rows ckv0 s0 512) ckv0))
+         (kpe (rm/rope-rows kva s0 576 512 cv sv))
+         (kv (rm/matmul-nt ckv (car r6) s0 (fx* nh 256) 512))
+         (qpe (rm/rope-heads q s0 nh cv sv))
+         (ao (rm/mla-attention q qpe kv kpe s0 nh scale))
+         (h1 (vec-add h (rm/matmul-nt ao (car r7) s0 d (fx* nh 128))))
+         (x1 (rm/rmsnorm h1 (car r8) s0 d eps))
+         (fk (int (j/jget-f64 cfg "first_k_dense_replace" 1.0))))
+    (if (fx< l fk)
+      (let* ((fdim (int (j/jget-f64 cfg "intermediate_size" 1024.0)))
+             (m0 (rc/ckpt-read-f64 (cdr r8) (cat p "mlp.gate_proj.weight")))
+             (m1 (rc/ckpt-read-f64 (cdr m0) (cat p "mlp.up_proj.weight")))
+             (m2 (rc/ckpt-read-f64 (cdr m1) (cat p "mlp.down_proj.weight")))
+             (y (rm/mlp-swiglu x1 (car m0) (car m1) (car m2) s0 d fdim)))
+        (vec (vec-add h1 y) (cdr m2) st-rows st-flips st-worst))
+      (let* ((ne (int (j/jget-f64 cfg "n_routed_experts" 64.0)))
+             (ni (int (j/jget-f64 cfg "moe_intermediate_size" 1024.0)))
+             (nsh (int (j/jget-f64 cfg "n_shared_experts" 1.0)))
+             (ng (int (j/jget-f64 cfg "n_group" 8.0)))
+             (tg (int (j/jget-f64 cfg "topk_group" 4.0)))
+             (tk (int (j/jget-f64 cfg "num_experts_per_tok" 8.0)))
+             (norm (j/json-true-p (get cfg "norm_topk_prob")))
+             (rscale (j/jget-f64 cfg "routed_scaling_factor" 2.5))
+             (g0 (rc/ckpt-read-f64 (cdr r8) (cat p "mlp.gate.weight")))
+             (g1 (rc/ckpt-read-f64 (cdr g0) (cat p "mlp.gate.e_score_correction_bias")))
+             (sh0 (rc/ckpt-read-f64 (cdr g1) (cat p "mlp.shared_experts.gate_proj.weight")))
+             (sh1 (rc/ckpt-read-f64 (cdr sh0) (cat p "mlp.shared_experts.up_proj.weight")))
+             (sh2 (rc/ckpt-read-f64 (cdr sh1) (cat p "mlp.shared_experts.down_proj.weight")))
+             (lg (rm/matmul-nt x1 (car g0) s0 ne d))
+             (fr (if (null routes) nil (forced-for-layer routes (fx- l fk) 0 s0 nil)))
+             (rt (rm/noaux-tc-route lg (car g1) s0 ne ng tg tk norm rscale fr))
+             (er (let (((yb !f64-vec) (f64-vec-make (fx* s0 d) 0.0)))
+                   (apply-all-exps (cdr sh2) (make-map) p x1 yb 0 s0 d ni (at rt 0) (at rt 1))))
+             (ysh (rm/mlp-swiglu x1 (car sh0) (car sh1) (car sh2) s0 d (fx* ni nsh)))
+             (y (vec-add (car er) ysh))
+             (nw (at rt 4)))
+        (vec (vec-add h1 y) (cdr er) (fx+ st-rows (at rt 2)) (fx+ st-flips (at rt 3))
+             (if (f64> nw st-worst) nw st-worst))))))
+
+;; Loops through all layers 0..nl-1.
+(def- ds-layers-loop ((ck any) (cfg any) (h f64-vec) (l i64) (nl i64) (s0 i64)
+                      (cv f64-vec) (sv f64-vec) (scale f64) (kv-fp8 bool)
+                      (routes any) (sr i64) (sf i64) (sw f64)) -> any (!fs !fs-ro)
+  (if (fx>= l nl)
+    (vec h ck sr sf sw)
+    (let ((r (ds-layer-fwd ck cfg h l s0 cv sv scale kv-fp8 routes sr sf sw)))
+      (ds-layers-loop (at r 1) cfg (at r 0) (fx+ l 1) nl s0 cv sv scale kv-fp8 routes (at r 2) (at r 3) (at r 4)))))
+
+;; Evaluates step-by-step logit mad and argmax gap against ref[S, V].
+(def- eval-steps ((steps (list any)) (ref f64-vec) (plen i64) (nv i64) (k i64) (wmad f64) (wtok f64))
+    -> (pair f64 f64)
+  (if (null steps)
+    (cons wmad wtok)
+    (let* ((st (car steps))
+           (tok (at st 1))
+           (got (at st 2))
+           (row (fx- (fx+ plen k) 1))
+           (rbase (fx* row nv))
+           (p (step-diff got ref rbase 0 nv 0.0 -1.0e308))
+           (dm (car p))
+           (rmax (cdr p))
+           (gap (f64- rmax (f64-vec-ref ref (fx+ rbase tok)))))
+      (eval-steps (cdr steps) ref plen nv (fx+ k 1)
+                  (if (f64> dm wmad) dm wmad) (if (f64> gap wtok) gap wtok)))))
+
+;; Computes (max|got - ref_row| . max(ref_row)).
+(def- step-diff ((got f64-vec) (ref f64-vec) (rbase i64) (j i64) (nv i64) (dm f64) (rmx f64)) -> (pair f64 f64)
+  (if (fx>= j nv)
+    (cons dm rmx)
+    (let* ((rv (f64-vec-ref ref (fx+ rbase j)))
+           (d (rc/f64-abs (f64- (f64-vec-ref got j) rv))))
+      (step-diff got ref rbase (fx+ j 1) nv (if (f64> d dm) d dm) (if (f64> rv rmx) rv rmx)))))
+
+;; Converts JSON array of ints into (list i64).
+(def- jints ((v any) (i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (jints v (fx- i 1) (cons (int (at v i)) acc))))
+
+;; Extracts all token ids except the last from steps.
+(def- step-toks-init ((steps (list any)) (acc (list i64))) -> (list i64)
+  (cond
+    ((null steps) (reverse acc))
+    ((null (cdr steps)) (reverse acc))
+    (t (step-toks-init (cdr steps) (cons (at (car steps) 1) acc)))))
+
+;; Subcommand: check DIR TRACE [--tol T] [--kv-fp8] [--route-eps E].
+(def- cmd-check! ((dir str) (trace str) (tol f64) (kv-fp8 bool) (reps f64)) -> i64 (!io !fs !fs-ro)
+  (let* ((cfg (cdr (j/decode (read-file (sh/path-join dir "config.json")))))
+         (pm (cdr (j/decode (read-file (sh/path-join dir "prompt.json")))))
+         (pv (j/jget-vec pm "prompt_ids" (vec)))
+         (prompt (jints pv (fx- (len pv) 1) nil))
+         (steps (rm/read-trace trace))
+         (nv (int (j/jget-f64 cfg "vocab_size" 2048.0)))
+         (_valid (rm/validate-logits! steps nv))
+         (ids (append prompt (step-toks-init steps nil)))
+         (s0 (len ids))
+         (routes-m (rm/read-routes trace))
+         (has-r (fx> (len routes-m) 0))
+         (routes (if has-r routes-m nil))
+         (ck0 (rc/ckpt-open dir))
+         (d (int (j/jget-f64 cfg "hidden_size" 512.0)))
+         (nl (int (j/jget-f64 cfg "num_hidden_layers" 3.0)))
+         (eps (j/jget-f64 cfg "rms_norm_eps" 1.0e-6))
+         (yt (rm/yarn-tables s0 cfg))
+         (re (rc/ckpt-read-f64 ck0 "model.embed_tokens.weight"))
+         (h0 (let (((hb !f64-vec) (f64-vec-make (fx* s0 d) 0.0))) (gather-emb (car re) ids d hb 0)))
+         (lr (ds-layers-loop (cdr re) cfg h0 0 nl s0 (at yt 0) (at yt 1) (at yt 2) kv-fp8 routes 0 0 0.0))
+         (rn (rc/ckpt-read-f64 (at lr 1) "model.norm.weight"))
+         (rl (rc/ckpt-read-f64 (cdr rn) "lm_head.weight"))
+         (ref (rm/matmul-nt (rm/rmsnorm (at lr 0) (car rn) s0 d eps) (car rl) s0 nv d))
+         (_cc (rc/ckpt-close (cdr rl)))
+         (ev (eval-steps steps ref (len prompt) nv 0 0.0 0.0))
+         (wmad (car ev)) (wtok (cdr ev))
+         (sr (at lr 2)) (sf (at lr 3)) (sw (at lr 4))
+         (ok (and (not (f64> wmad tol)) (not (f64> wtok (f64* 2.0 tol))) (not (f64> sw reps))))
+         (rtxt (if has-r
+                 (cat " routing rows=" (str sr) " near_tie_flips=" (str sf)
+                      " worst_flip_gap=" (str sw) " (eps " (str reps) ")")
+                 "")))
+    (print (cat "DS_REF " (if ok "PASS" "FAIL") " steps=" (str (len steps))
+                " mad=" (str wmad) " tol=" (str tol) " argmax_gap=" (str wtok)
+                " ref_logit_scale=" (str (rm/max-abs-vec ref)) rtxt))
+    (if ok 0 1)))
+
+;; Extracts columns [i0, i0+n) of down[d, ni].
+(def- slice-dn ((dn f64-vec) (d i64) (ni i64) (i0 i64) (n i64) (out !f64-vec) (r i64)) -> f64-vec
+  (if (fx>= r d)
+    out
+    (let (((o1 !f64-vec) (copy-row dn (fx+ (fx* r ni) i0) out (fx* r n) 0 n)))
+      (slice-dn dn d ni i0 n o1 (fx+ r 1)))))
+
+;; Scans min and max 4-bit nibble across raw packed U32 byte string.
+(def- nibble-minmax ((raw str) (i i64) (nw i64) (mn i64) (mx i64)) -> (pair i64 i64)
+  (if (fx>= i nw)
+    (cons mn mx)
+    (let ((wd (bytes-u32-at raw (fxshl i 2))))
+      (nibble-minmax-word raw i nw wd 0 mn mx))))
+
+;; Inner 8-nibble scan.
+(def- nibble-minmax-word ((raw str) (i i64) (nw i64) (wd i64) (j i64) (mn i64) (mx i64)) -> (pair i64 i64)
+  (if (fx>= j 8)
+    (nibble-minmax raw (fx+ i 1) nw mn mx)
+    (let ((nb (fxand (fxshr wd (fxshl j 2)) 15)))
+      (nibble-minmax-word raw i nw wd (fx+ j 1) (if (fx< nb mn) nb mn) (if (fx> nb mx) nb mx)))))
+
+;; Subcommand: unpack CKPT LAYER EXPERT I0 N GOT.
+(def- cmd-unpack! ((ck-dir str) (layer i64) (expert i64) (i0 i64) (n i64) (got str)) -> i64 (!io !fs !fs-ro)
+  (let* ((ck0 (rc/ckpt-open ck-dir))
+         (p (cat "model.layers." (str layer) ".mlp.experts." (str expert) "."))
+         (gp (rc/ckpt-read-raw ck0 (cat p "gate_proj.weight_packed")))
+         (gs (rc/ckpt-read-raw (cdr gp) (cat p "gate_proj.weight_scale")))
+         (gsh (rc/ckpt-read-raw (cdr gs) (cat p "gate_proj.weight_shape")))
+         (up (rc/ckpt-read-raw (cdr gsh) (cat p "up_proj.weight_packed")))
+         (us (rc/ckpt-read-raw (cdr up) (cat p "up_proj.weight_scale")))
+         (dp (rc/ckpt-read-raw (cdr us) (cat p "down_proj.weight_packed")))
+         (ds (rc/ckpt-read-raw (cdr dp) (cat p "down_proj.weight_scale")))
+         (_cc (rc/ckpt-close (cdr ds)))
+         (ni (bytes-i64-at (car gsh) 0))
+         (d (bytes-i64-at (car gsh) 8))
+         (g-deq (rc/ct-dequant (car gp) (car gs) ni d))
+         (u-deq (rc/ct-dequant (car up) (car us) ni d))
+         (d-deq (rc/ct-dequant (car dp) (car ds) d ni))
+         (gu (let (((b !f64-vec) (f64-vec-make (fx* (fx* 2 n) d) 0.0))) (slice-gu g-deq u-deq i0 n d b 0)))
+         (dn (let (((b !f64-vec) (f64-vec-make (fx* d n) 0.0))) (slice-dn d-deq d ni i0 n b 0)))
+         (sg (rc/st-open got))
+         (ggu (rc/st-read-f64 sg "gu"))
+         (gdn (rc/st-read-f64 sg "dn"))
+         (_cg (rc/st-close sg))
+         (e1 (rm/max-abs-diff ggu gu))
+         (e2 (rm/max-abs-diff gdn dn))
+         (mm (nibble-minmax (car gp) 0 (fxshr (len (car gp)) 2) 15 0))
+         (em (if (f64> e1 e2) e1 e2))
+         (ok (and (f64= e1 0.0) (f64= e2 0.0))))
+    (print (cat "DS_REF UNPACK layer=" (str layer) " expert=" (str expert) " rows/cols [" (str i0) "," (str (fx+ i0 n))
+                ") gu[" (str (fx* 2 n)) ", " (str d) "] dn[" (str d) ", " (str n) "] max_abs_err=" (str em)
+                " code_min=" (str (car mm)) " code_max=" (str (cdr mm))))
+    (if ok 0 1)))
+
+;; Subcommand: router-make OUT.safetensors.
+(def- cmd-router-make! ((out str)) -> i64 (!io !fs)
+  (let* ((r0 (rc/rng-new 7))
+         (p1 (rc/rng-fill-normal r0 (fx* 64 256) 0.0 2.0))
+         (p2 (rc/rng-fill-normal (cdr p1) 256 0.0 0.1)))
+    (rc/st-write-entries! out
+      (list (list "logits" "F32" (list 64 256) (rc/f64-vec->f32-bytes (car p1)))
+            (list "bias" "F32" (list 256) (rc/f64-vec->f32-bytes (car p2)))))
+    (print "DS_REF ROUTER_MADE 64x256")
+    0))
+
+;; Max abs diff between two equal-length f64 lists.
+(def- list-mad ((a (list f64)) (b (list f64)) (mx f64)) -> f64
+  (if (null a) mx
+    (let ((d (rc/f64-abs (f64- (car a) (car b)))))
+      (if (num/f64-finite-p d)
+        (list-mad (cdr a) (cdr b) (if (f64> d mx) d mx))
+        (f64/ 1.0 0.0)))))
+
+;; Verifies all 64 router rows against reference ids & weights; returns (same? . max-werr).
+(def- check-router-rows ((ids i32-vec) (wts f64-vec) (rids (list (list i64))) (rwts (list (list f64)))
+                         (r i64) (same bool) (werr f64)) -> (pair bool f64)
+  (if (fx>= r 64)
+    (cons same werr)
+    (let* ((gi (row-i32s ids (fx* r 8) 0 8 nil))
+           (gw (sort-f64s (row-f64s wts (fx* r 8) 0 8 nil) nil))
+           (rw (sort-f64s (car rwts) nil))
+           (d (list-mad gw rw 0.0)))
+      (check-router-rows ids wts (cdr rids) (cdr rwts) (fx+ r 1)
+                         (and same (rm/route-ids-equal? gi (car rids))) (if (f64> d werr) d werr)))))
+
+;; Subcommand: router-check IN GOT.
+(def- cmd-router-check! ((inp str) (got str)) -> i64 (!io !fs !fs-ro)
+  (let* ((sa (rc/st-open inp))
+         (sg (rc/st-open got))
+         (lg (rc/st-read-f64 sa "logits"))
+         (bias (rc/st-read-f64 sa "bias"))
+         (ids (rc/st-read-i32 sg "ids"))
+         (wts (rc/st-read-f64 sg "wts"))
+         (_ca (rc/st-close sa))
+         (_cg (rc/st-close sg))
+         (ref (rm/noaux-tc-route lg bias 64 256 8 4 8 t 2.5 nil))
+         (res (check-router-rows ids wts (at ref 0) (at ref 1) 0 t 0.0))
+         (ok (and (car res) (f64< (cdr res) 1.0e-5))))
+    (print (cat "DS_REF ROUTER rows=64 experts=256 groups=8 topk_group=4 top8_agree="
+                (if (car res) "True" "False") " weight_max_err=" (str (cdr res))))
+    (if ok 0 1)))
+
+;; Entrypoint dispatching all 7 DeepSeek-R1 reference subcommands.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec)
+  (let* ((av (sys-argv))
+         (args (if (pairp av) (cdr av) nil)))
+    (if (null args)
+      (progn (print "usage: m11_deepseek_r1_ref.aln <make|check|unpack|assemble|compare|router-make|router-check> ...") 2)
+      (let ((cmd (car args)) (rest (cdr args)))
+        (cond
+          ((equal cmd "make")
+           (cmd-make! (nth 0 rest) (or (s/parse-int-strict (opt-val rest "--seed" "11")) 11) (has-flag? rest "--dense")))
+          ((equal cmd "check")
+           (let ((tol (rc/parse-f64-str (opt-val rest "--tol" "0.02") 0.02))
+                 (reps (rc/parse-f64-str (opt-val rest "--route-eps" "0.01") 0.01)))
+             (cmd-check! (nth 0 rest) (nth 1 rest) tol (has-flag? rest "--kv-fp8") reps)))
+          ((equal cmd "unpack")
+           (cmd-unpack! (nth 0 rest) (or (s/parse-int-strict (nth 1 rest)) 0)
+                        (or (s/parse-int-strict (nth 2 rest)) 0) (or (s/parse-int-strict (nth 3 rest)) 0)
+                        (or (s/parse-int-strict (nth 4 rest)) 0) (nth 5 rest)))
+          ((equal cmd "assemble") (rm/trace-assemble! (nth 0 rest) (cdr rest)))
+          ((equal cmd "compare")
+           (rm/trace-compare! (nth 0 rest) (nth 1 rest) (rc/parse-f64-str (opt-val rest "--tol" "0.02") 0.02)))
+          ((equal cmd "router-make") (cmd-router-make! (nth 0 rest)))
+          ((equal cmd "router-check") (cmd-router-check! (nth 0 rest) (nth 1 rest)))
+          (t (print (cat "unknown command " cmd)) 2))))))

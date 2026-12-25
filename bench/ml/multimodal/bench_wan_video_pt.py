@@ -29,7 +29,7 @@ pipeline's per-token expansion computes the same values with more work).
         video) and the f32 VAE vs the bf16 VAE on identical latents.
     bench_wan_video_pt.py synth --out DIR [--seed S]
         Tiny Wan-architecture DiT + VAE checkpoints (F32 safetensors, random weights), conditioning and the
-        reference dumps used by tests/ml/m11_wan_video_test.aln.
+        reference dumps used by tests/ml/models/m11_wan_video_test.aln.
 TF32 is disabled for every matmul and convolution.
 """
 import argparse

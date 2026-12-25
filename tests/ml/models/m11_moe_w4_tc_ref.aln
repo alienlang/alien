@@ -1,0 +1,320 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/models/m11_moe_w4_tc_ref.aln -- Pure-Alien reference for m11_moe_w4_tc_test.aln
+;;; Subcommands: make OUT | check IN GOT CASE | slice-check GOT...
+
+(import str :as s)
+(import ml.math_pure :as mp)
+(import m11_ref_common :as rc)
+(import m11_ref_math :as rm)
+(import ml_root_pure_helpers :only (copy-f64-loop w4-dot))
+
+;; Returns #(E D I K T) dimensions for case name ("a", "b", "c", "d").
+(def- case-dims ((cs str)) -> any
+  (cond
+    ((equal cs "a") (vec 384 640 128 8 24))
+    ((equal cs "b") (vec 64 1024 128 8 320))
+    ((equal cs "c") (vec 8 512 384 2 40))
+    ((equal cs "d") (vec 128 2048 256 8 8))
+    (t (error (cat "unknown case: " cs)))))
+
+;; Builds safetensors header specs for one case (9 tensors).
+(def- case-specs ((cs str)) -> (list any)
+  (let* ((dm (case-dims cs))
+         (ne (at dm 0)) (d (at dm 1)) (ni (at dm 2)) (k (at dm 3)) (nt (at dm 4))
+         (p (cat cs "_"))
+         (i2 (fx* 2 ni))
+         (gu-pk (fx/ (fx* (fx* ne i2) d) 8))
+         (dn-pk (fx/ (fx* (fx* ne d) ni) 8)))
+    (list (list (cat p "gu_codes") "U8" (list ne i2 d))
+          (list (cat p "gu_scales") "F32" (list ne i2 (fx/ d 128)))
+          (list (cat p "gu_packed") "U32" (list gu-pk))
+          (list (cat p "dn_codes") "U8" (list ne d ni))
+          (list (cat p "dn_scales") "F32" (list ne d (fx/ ni 128)))
+          (list (cat p "dn_packed") "U32" (list dn-pk))
+          (list (cat p "ids") "I32" (list nt k))
+          (list (cat p "wts") "F32" (list nt k))
+          (list (cat p "x") "BF16" (list nt d)))))
+
+;; Streams packed W4T experts one by one into writer w; returns (w . next-rng) and collects raw codes.
+(def- stream-w4t-experts! ((w (pair i64 i64)) (codes u8-vec) (e i64) (ne i64) (rows i64) (cols i64)) -> (pair i64 i64) !fs
+  (if (fx>= e ne)
+    w
+    (let* ((ec (slice-u8 codes (fx* e (fx* rows cols)) (fx* rows cols)))
+           (pk (rc/w4t-pack-expert ec rows cols)))
+      (stream-w4t-experts! (rc/st-writer-put! w pk) codes (fx+ e 1) ne rows cols))))
+
+;; Extracts sub-range [off, off+n) from u8-vec into fresh u8-vec.
+(def- slice-u8-loop ((src u8-vec) (dst !u8-vec) (off i64) (i i64) (n i64)) -> u8-vec
+  (if (fx>= i n) dst (slice-u8-loop src (u8-vec-set dst i (u8-vec-ref src (fx+ off i))) off (fx+ i 1) n)))
+
+;; Slices n bytes starting at off from u8-vec.
+(def- slice-u8 ((src u8-vec) (off i64) (n i64)) -> u8-vec
+  (let (((b !u8-vec) (u8-vec-make n 0))) (slice-u8-loop src b off 0 n)))
+
+;; Generates routing ids[T, K] with hot expert 5 and skipped pairs for case "b".
+(def- make-ids-row ((v !i32-vec) (t0 i64) (k i64) (xs (list i64)) (j i64)) -> !i32-vec
+  (if (null xs) v (make-ids-row (i32-vec-set v (fx+ (fx* t0 k) j) (car xs)) t0 k (cdr xs) (fx+ j 1))))
+
+;; True iff x appears in integer list xs.
+(def- mem-i64? ((x i64) (xs (list i64))) -> bool
+  (cond ((null xs) nil) ((fx= x (car xs)) t) (t (mem-i64? x (cdr xs)))))
+
+;; Fills routing ids[T, K] for one case.
+(def- make-ids-loop ((v !i32-vec) (cs str) (t0 i64) (nt i64) (ne i64) (k i64) (rng i64-vec)) -> (pair i32-vec i64-vec)
+  (if (fx>= t0 nt)
+    (let* (((v1 !i32-vec) (if (equal cs "b")
+                            (i32-vec-set (i32-vec-set v (fx+ (fx* 3 k) 2) -1) (fx+ (fx* 17 k) 7) (fx+ ne 3))
+                            v)))
+      (cons v1 rng))
+    (let* ((cp (rc/rng-choice rng ne k))
+           (pick0 (car cp))
+           (pick (if (and (equal cs "b") (not (fx= (fxmod t0 5) 4)) (not (mem-i64? 5 pick0)))
+                   (cons 5 (cdr pick0))
+                   pick0))
+           ((v1 !i32-vec) (make-ids-row v t0 k pick 0)))
+      (make-ids-loop v1 cs (fx+ t0 1) nt ne k (cdr cp)))))
+
+;; Streams all 9 tensors of one case into safetensors writer w; returns (w . next-rng).
+(def- write-case! ((w (pair i64 i64)) (cs str) (rng i64-vec)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let* ((dm (case-dims cs))
+         (ne (at dm 0)) (d (at dm 1)) (ni (at dm 2)) (k (at dm 3)) (nt (at dm 4))
+         (i2 (fx* 2 ni))
+         (p1 (rc/rng-fill-u8-range rng (fx* (fx* ne i2) d) 0 16))
+         (p2 (rc/rng-fill-uniform (cdr p1) (fx* (fx* ne i2) (fx/ d 128)) 0.01 0.03))
+         (w1 (rc/st-writer-put-u8! w (car p1)))
+         (w2 (rc/st-writer-put! w1 (rc/f64-vec->f32-bytes (car p2))))
+         (w3 (stream-w4t-experts! w2 (car p1) 0 ne i2 d))
+         (p3 (rc/rng-fill-u8-range (cdr p2) (fx* (fx* ne d) ni) 0 16))
+         (p4 (rc/rng-fill-uniform (cdr p3) (fx* (fx* ne d) (fx/ ni 128)) 0.01 0.03))
+         (w4 (rc/st-writer-put-u8! w3 (car p3)))
+         (w5 (rc/st-writer-put! w4 (rc/f64-vec->f32-bytes (car p4))))
+         (w6 (stream-w4t-experts! w5 (car p3) 0 ne d ni))
+         (p5 (let (((ib !i32-vec) (i32-vec-make (fx* nt k) 0))) (make-ids-loop ib cs 0 nt ne k (cdr p4))))
+         (p6 (rc/rng-fill-uniform (cdr p5) (fx* nt k) 0.05 0.35))
+         (p7 (rc/rng-fill-normal (cdr p6) (fx* nt d) 0.0 0.5))
+         (w7 (rc/st-writer-put! w6 (rc/i32-vec->bytes (car p5))))
+         (w8 (rc/st-writer-put! w7 (rc/f64-vec->f32-bytes (car p6))))
+         (w9 (rc/st-writer-put! w8 (rc/f64-vec->bf16-bytes (car p7)))))
+    (cons w9 (cdr p7))))
+
+;; Injects exact column-7==column-3 and constant-row-5 routing ties into logits[64, E].
+(def- inject-ties ((v !f64-vec) (r i64) (ne i64)) -> f64-vec
+  (if (fx>= r 64)
+    (let ((v0 (f64-vec-ref v (fx* 5 ne)))) (fill-row5 v 0 ne v0))
+    (inject-ties (f64-vec-set v (fx+ (fx* r ne) 7) (f64-vec-ref v (fx+ (fx* r ne) 3))) (fx+ r 1) ne)))
+
+;; Sets every element of row 5 to val.
+(def- fill-row5 ((v !f64-vec) (c i64) (ne i64) (val f64)) -> f64-vec
+  (if (fx>= c ne) v (fill-row5 (f64-vec-set v (fx+ (fx* 5 ne) c) val) (fx+ c 1) ne val)))
+
+;; Streams one routing-tie pair (logits[64, E], bias[E]) into writer w.
+(def- write-rtie! ((w (pair i64 i64)) (ne i64) (rng i64-vec)) -> (pair (pair i64 i64) i64-vec) !fs
+  (let* ((p1 (rc/rng-fill-normal rng (fx* 64 ne) 0.0 2.0))
+         (lg (let* (((b !f64-vec) (f64-vec-make (fx* 64 ne) 0.0))
+                    ((b1 !f64-vec) (copy-f64-loop (car p1) b 0 (fx* 64 ne))))
+               (inject-ties b1 0 ne)))
+         (p2 (rc/rng-fill-normal (cdr p1) ne 0.0 0.01))
+         (w1 (rc/st-writer-put! w (rc/f64-vec->f32-bytes lg)))
+         (w2 (rc/st-writer-put! w1 (rc/f64-vec->f32-bytes (car p2)))))
+    (cons w2 (cdr p2))))
+
+;; Subcommand: make OUT.safetensors.
+(def- cmd-make! ((out str)) -> i64 (!io !fs)
+  (let* ((specs (append (case-specs "a")
+                        (append (case-specs "b")
+                                (append (case-specs "c")
+                                        (append (case-specs "d")
+                                                (list (list "rk_logits" "F32" (list 64 384))
+                                                      (list "rk_bias" "F32" (list 384))
+                                                      (list "rd_logits" "F32" (list 64 256))
+                                                      (list "rd_bias" "F32" (list 256))))))))
+         (w0 (rc/st-writer-open out specs))
+         (r0 (rc/rng-new 20261207))
+         (s1 (write-case! w0 "a" r0))
+         (s2 (write-case! (car s1) "b" (cdr s1)))
+         (s3 (write-case! (car s2) "c" (cdr s2)))
+         (s4 (write-case! (car s3) "d" (cdr s3)))
+         (s5 (write-rtie! (car s4) 384 (cdr s4)))
+         (s6 (write-rtie! (car s5) 256 (cdr s5))))
+    (rc/st-writer-close! (car s6))
+    (print "MOE_TC_MADE a:E384xD640xI128xK8xT24 b:E64xD1024xI128xK8xT320 c:E8xD512xI384xK2xT40 d:E128xD2048xI256xK8xT8")
+    0))
+
+;; Computes inter row[0..I) = rbf(silu(gate) * up) into fresh f64-vec[I] for expert e and token t0.
+(def- eval-gu-row ((guc u8-vec) (gus f64-vec) (x f64-vec) (row !f64-vec)
+                   (e i64) (t0 i64) (d i64) (ni i64) (r i64)) -> f64-vec
+  (if (fx>= r ni)
+    row
+    (let* ((ng (fxshr d 7))
+           (ec-base (fx* (fx* e (fx* 2 ni)) d))
+           (es-base (fx* (fx* e (fx* 2 ni)) ng))
+           (gt (w4-dot guc gus x (fx+ ec-base (fx* r d)) (fx+ es-base (fx* r ng)) (fx* t0 d) 0 d 0.0))
+           (up (w4-dot guc gus x (fx+ ec-base (fx* (fx+ r ni) d))
+                           (fx+ es-base (fx* (fx+ r ni) ng)) (fx* t0 d) 0 d 0.0))
+           (it (rc/rbf (rc/f32-round (f64* (mp/silu gt) up)))))
+      (eval-gu-row guc gus x (f64-vec-set row r it) e t0 d ni (fx+ r 1)))))
+
+;; Copies row[0..ni) into inter[pair*ni .. (pair+1)*ni).
+(def- store-inter! ((inter !f64-vec) (row f64-vec) (base i64) (j i64) (ni i64)) -> !f64-vec
+  (if (fx>= j ni) inter (store-inter! (f64-vec-set inter (fx+ base j) (f64-vec-ref row j)) row base (fx+ j 1) ni)))
+
+;; Accumulates w * (dn[e] @ row[0..I)) into out_ref[t0, 0..D).
+(def- accum-dn! ((dnc u8-vec) (dns f64-vec) (row f64-vec) (out !f64-vec)
+                 (e i64) (t0 i64) (d i64) (ni i64) (wt f64) (r i64)) -> !f64-vec
+  (if (fx>= r d)
+    out
+    (let* ((ng (fxshr ni 7))
+           (ec-base (fx* (fx* e d) ni))
+           (es-base (fx* (fx* e d) ng))
+           (v (w4-dot dnc dns row (fx+ ec-base (fx* r ni)) (fx+ es-base (fx* r ng)) 0 0 ni 0.0))
+           (oidx (fx+ (fx* t0 d) r)))
+      (accum-dn! dnc dns row (f64-vec-set out oidx (f64+ (f64-vec-ref out oidx) (f64* wt v)))
+                 e t0 d ni wt (fx+ r 1)))))
+
+;; Runs float64 reference over all (t, k) pairs; returns #(inter-ref out-ref live-count).
+(def- ref-moe-loop ((guc u8-vec) (gus f64-vec) (dnc u8-vec) (dns f64-vec)
+                    (x f64-vec) (ids i32-vec) (wts f64-vec)
+                    (inter !f64-vec) (out !f64-vec)
+                    (t0 i64) (k0 i64) (nt i64) (ne i64) (k i64) (d i64) (ni i64) (nlive i64)) -> any
+  (cond
+    ((fx>= t0 nt) (vec inter out nlive))
+    ((fx>= k0 k) (ref-moe-loop guc gus dnc dns x ids wts inter out (fx+ t0 1) 0 nt ne k d ni nlive))
+    (t
+     (let* ((pair (fx+ (fx* t0 k) k0))
+            (e (i32-vec-ref ids pair)))
+       (if (or (fx< e 0) (fx>= e ne))
+         (ref-moe-loop guc gus dnc dns x ids wts inter out t0 (fx+ k0 1) nt ne k d ni nlive)
+         (let* ((row (let (((rb !f64-vec) (f64-vec-make ni 0.0))) (eval-gu-row guc gus x rb e t0 d ni 0)))
+                ((inter1 !f64-vec) (store-inter! inter row (fx* pair ni) 0 ni))
+                (wt (f64-vec-ref wts pair))
+                ((out1 !f64-vec) (accum-dn! dnc dns row out e t0 d ni wt 0)))
+           (ref-moe-loop guc gus dnc dns x ids wts inter1 out1 t0 (fx+ k0 1) nt ne k d ni (fx+ nlive 1))))))))
+
+;; Packs live pair slices of src[TK, I] into dense f64-vec[nlive * I].
+(def- gather-live-row ((src f64-vec) (dst !f64-vec) (soff i64) (doff i64) (j i64) (ni i64)) -> !f64-vec
+  (if (fx>= j ni)
+    dst
+    (gather-live-row src (f64-vec-set dst (fx+ doff j) (f64-vec-ref src (fx+ soff j))) soff doff (fx+ j 1) ni)))
+
+;; Gathers all live pairs (0 <= ids[p] < ne) from src into dst.
+(def- gather-live ((src f64-vec) (ids i32-vec) (ne i64) (ni i64) (p i64) (np i64) (dst !f64-vec) (dp i64)) -> f64-vec
+  (if (fx>= p np)
+    dst
+    (let ((e (i32-vec-ref ids p)))
+      (if (and (fx>= e 0) (fx< e ne))
+        (let (((dst1 !f64-vec) (gather-live-row src dst (fx* p ni) (fx* dp ni) 0 ni)))
+          (gather-live src ids ne ni (fx+ p 1) np dst1 (fx+ dp 1)))
+        (gather-live src ids ne ni (fx+ p 1) np dst dp)))))
+
+;; Fraction of bit-equal f32 values between two f64-vecs.
+(def- bit-eq-frac ((a f64-vec) (b f64-vec) (i i64) (n i64) (eqs i64)) -> f64
+  (if (fx>= i n)
+    (if (fx= n 0) 1.0 (f64/ (f64 eqs) (f64 n)))
+    (let ((same (fx= (f64->f32-bits (f64-vec-ref a i)) (f64->f32-bits (f64-vec-ref b i)))))
+      (bit-eq-frac a b (fx+ i 1) n (if same (fx+ eqs 1) eqs)))))
+
+;; Subcommand: check IN GOT CASE.
+(def- cmd-check! ((inp str) (got str) (cs str)) -> i64 (!io !fs !fs-ro)
+  (let* ((dm (case-dims cs))
+         (ne (at dm 0)) (d (at dm 1)) (ni (at dm 2)) (k (at dm 3)) (nt (at dm 4))
+         (p (cat cs "_"))
+         (si (rc/st-open inp))
+         (sg (rc/st-open got))
+         (guc (rc/st-read-u8 si (cat p "gu_codes")))
+         (gus (rc/st-read-f64 si (cat p "gu_scales")))
+         (dnc (rc/st-read-u8 si (cat p "dn_codes")))
+         (dns (rc/st-read-f64 si (cat p "dn_scales")))
+         (x (rc/st-read-f64 si (cat p "x")))
+         (ids (rc/st-read-i32 si (cat p "ids")))
+         (wts (rc/st-read-f64 si (cat p "wts")))
+         (ref (let (((ib !f64-vec) (f64-vec-make (fx* (fx* nt k) ni) 0.0))
+                    ((ob !f64-vec) (f64-vec-make (fx* nt d) 0.0)))
+                (ref-moe-loop guc gus dnc dns x ids wts ib ob 0 0 nt ne k d ni 0)))
+         (nlive (at ref 2))
+         (it-all (rc/st-read-f64 sg "inter_tc"))
+         (is-all (rc/st-read-f64 sg "inter_simt"))
+         (ot (rc/st-read-f64 sg "out_tc"))
+         (os (rc/st-read-f64 sg "out_simt"))
+         (same-graph (equal (rc/st-read-raw sg "out_tc") (rc/st-read-raw sg "out_graph")))
+         (_ci (rc/st-close si))
+         (_cg (rc/st-close sg))
+         (it-live (let (((b !f64-vec) (f64-vec-make (fx* nlive ni) 0.0)))
+                    (gather-live it-all ids ne ni 0 (fx* nt k) b 0)))
+         (is-live (let (((b !f64-vec) (f64-vec-make (fx* nlive ni) 0.0)))
+                    (gather-live is-all ids ne ni 0 (fx* nt k) b 0)))
+         (ir-live (let (((b !f64-vec) (f64-vec-make (fx* nlive ni) 0.0)))
+                    (gather-live (at ref 0) ids ne ni 0 (fx* nt k) b 0)))
+         (ci (rm/cosine-sim it-live is-live))
+         (co (rm/cosine-sim ot os))
+         (mi (rm/max-abs-vec (at ref 0)))
+         (mo (rm/max-abs-vec (at ref 1)))
+         (ei (rm/max-abs-diff it-live ir-live))
+         (eo (rm/max-abs-diff ot (at ref 1)))
+         (bit-i (bit-eq-frac it-live is-live 0 (fx* nlive ni) 0))
+         (ok (and (not (f64< ci 0.99999))
+                  (not (f64< co 0.99999))
+                  (not (f64> ei (f64* 0.0078125 mi)))
+                  (not (f64> eo (f64* 0.015625 mo)))
+                  same-graph)))
+    (print (cat "case " cs " (E " (str ne) ", D " (str d) ", I " (str ni) ", top-" (str k)
+                ", T " (str nt) ", " (str nlive) " live pairs): cos(tc, simt) inter " (str ci)
+                " out " (str co) "; inter bit-equal " (str bit-i)
+                "; |tc-f64| inter " (str ei) " (scale " (str mi) ") out " (str eo) " (scale " (str mo)
+                "); graph == eager " (if same-graph "True" "False") (if ok " PASS" " FAIL")))
+    (if ok 0 1)))
+
+;; Counts elements >= 0 in i32-vec.
+(def- count-nonneg ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (count-nonneg v (fx+ i 1) n (if (fx>= (i32-vec-ref v i) 0) (fx+ acc 1) acc))))
+
+;; Checks one rank file for slice-check; returns #(ok ci co).
+(def- check-one-slice! ((path str)) -> any (!io !fs !fs-ro)
+  (let* ((sg (rc/st-open path))
+         (ids (rc/st-read-i32 sg "ids"))
+         (shp (rc/st-shape sg "inter_tc"))
+         (ni (nth (fx- (len shp) 1) shp))
+         (np (i32-vec-len ids))
+         (nlive (count-nonneg ids 0 np 0))
+         (it-all (rc/st-read-f64 sg "inter_tc"))
+         (is-all (rc/st-read-f64 sg "inter_simt"))
+         (ot (rc/st-read-f64 sg "out_tc"))
+         (os (rc/st-read-f64 sg "out_simt"))
+         (_cg (rc/st-close sg))
+         (it-live (let (((b !f64-vec) (f64-vec-make (fx* nlive ni) 0.0)))
+                    (gather-live it-all ids 2147483647 ni 0 np b 0)))
+         (is-live (let (((b !f64-vec) (f64-vec-make (fx* nlive ni) 0.0)))
+                    (gather-live is-all ids 2147483647 ni 0 np b 0)))
+         (ci (rm/cosine-sim it-live is-live))
+         (co (rm/cosine-sim ot os))
+         (bit (bit-eq-frac it-live is-live 0 (fx* nlive ni) 0))
+         (do (rm/max-abs-diff ot os))
+         (sc (rm/max-abs-vec os))
+         (ok (and (not (f64< ci 0.99999)) (not (f64< co 0.99999)))))
+    (print (cat "  " path ": " (str nlive) " pairs, inter " (str ni) " wide: cos inter " (str ci)
+                " (bit-equal " (str bit) ") out " (str co) ", max|out diff| " (str do) " (scale " (str sc) ")"))
+    (vec ok ci co)))
+
+;; Subcommand: slice-check GOT...
+(def- slice-loop! ((gots (list str)) (cnt i64) (ok bool) (wci f64) (wco f64)) -> i64 (!io !fs !fs-ro)
+  (if (null gots)
+    (progn
+      (print (cat "live layer slice, " (str cnt) " rank files: worst cos(tc, simt) inter "
+                  (str wci) " out " (str wco) (if ok " PASS" " FAIL")))
+      (if ok 0 1))
+    (let* ((r (check-one-slice! (car gots)))
+           (ci (at r 1)) (co (at r 2)))
+      (slice-loop! (cdr gots) (fx+ cnt 1) (and ok (at r 0))
+                   (if (f64< ci wci) ci wci) (if (f64< co wco) co wco)))))
+
+;; Entrypoint dispatching make, check, and slice-check.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro)
+  (let* ((av (sys-argv))
+         (args (if (pairp av) (cdr av) nil)))
+    (if (null args)
+      (progn (print "usage: m11_moe_w4_tc_ref.aln <make|check|slice-check> ...") 1)
+      (let ((cmd (car args)) (rest (cdr args)))
+        (cond
+          ((equal cmd "make") (cmd-make! (nth 0 rest)))
+          ((equal cmd "check") (cmd-check! (nth 0 rest) (nth 1 rest) (nth 2 rest)))
+          ((equal cmd "slice-check") (slice-loop! rest 0 t 1.0 1.0))
+          (t (print (cat "unknown command " cmd " FAIL")) 1))))))

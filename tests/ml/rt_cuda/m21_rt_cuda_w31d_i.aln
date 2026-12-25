@@ -1,0 +1,466 @@
+;;; tests/ml/rt_cuda/m21_rt_cuda_w31d_i.aln
+;;; Part O of the Pure-Alien port of st_w31d_cuda_ws_invariants (ext/ml/alien_ml_rt_lib.c), the W31D R11 / R12 exhaustive
+;;; stuck-capture shutdown guards: host-reduce / DMA / capture-DMA teardown, the NCCL pack, FX and cast-module teardown, the
+;;; aborted-group fallback (quarantine, p2p abort, lazy resolve), the p2p all-reduce module plus cuBLAS / NCCL deferral, llama3
+;;; rollback and destroy, PLAN_FREE under capture_stuck, and the unload_mod_safe / shutdown event and stream guards.
+
+(module m21_rt_cuda_w31d_i
+  (import m21_rt_cuda_kit)
+  (import m21_rt_cuda_w31d_kit)
+  (export w31d-part-o!)
+
+  ;; Saves (g_dist_groups[0], g_dist_close_gen[0], g_nccl, g_nccl_p2p).
+  (def- grp-save () -> (vec int) (!io !ffi)
+    (vec (save-bytes (gaddr "g_dist_groups") (szof "g_dist_groups[0]")) (ffi-read-u64 (gaddr "g_dist_close_gen") 0)
+         (save-bytes (gaddr "g_nccl") (szof "g_nccl")) (save-bytes (gaddr "g_nccl_p2p") (szof "g_nccl_p2p"))))
+
+  ;; Restores what grp-save captured.
+  (def- grp-restore! ((v (vec int))) -> any (!io !ffi)
+    (restore-bytes! (gaddr "g_nccl_p2p") (at v 3) (szof "g_nccl_p2p"))
+    (restore-bytes! (gaddr "g_nccl") (at v 2) (szof "g_nccl"))
+    (ffi-write-u64 (gaddr "g_dist_close_gen") 0 (at v 1))
+    (restore-bytes! (gaddr "g_dist_groups") (at v 0) (szof "g_dist_groups[0]")))
+
+  ;; Resets group 0 to an active NCCL group (owner rt or 0, fds -1, aborted flag) with communicator comm.
+  (def- grp0! ((rt int) (comm int) (aborted bool)) -> any (!io !ffi)
+    (let ((pg (gaddr "g_dist_groups")))
+      (zero! pg (szof "g_dist_groups[0]"))
+      (fset! pg "RtDistGroup.active" 1)
+      (if (= rt 0) nil (progn (fptr! pg "RtDistGroup.owner" rt) (fset! pg "RtDistGroup.pg_id" 0)))
+      (fset! pg "RtDistGroup.is_nccl" 1)
+      (fset! pg "RtDistGroup.aborted" (if aborted 1 0))
+      (fset! pg "RtDistGroup.send_fd" -1)
+      (fset! pg "RtDistGroup.recv_fd" -1)
+      (fptr! pg "RtDistGroup.nccl_comm" comm)))
+
+  ;; Points g_nccl (destroy mimic, abort nccl-ab) and g_nccl_p2p (tried, abort p2p-ab) at the counting mimics; zeroes the counters.
+  (def- nccl! ((nccl-ab int) (p2p-ab int)) -> any (!io !ffi)
+    (fset! (gaddr "g_nccl") "g_nccl.loaded" 1)
+    (fptr! (gaddr "g_nccl") "g_nccl.ncclCommDestroy" (hk "w31d_mock_nccl_destroy"))
+    (fptr! (gaddr "g_nccl") "g_nccl.ncclCommAbort" nccl-ab)
+    (fset! (gaddr "g_nccl_p2p") "g_nccl_p2p.tried" 1)
+    (fptr! (gaddr "g_nccl_p2p") "g_nccl_p2p.ncclCommAbort" p2p-ab)
+    (gi! "g_c6b_w31d_nccl_destroy_calls" 0)
+    (gi! "g_c6b_w31d_nccl_abort_calls" 0))
+
+  ;; Marks rt stuck mid-capture without poisoning (isolates the capture_stuck guards from the poisoned ones).
+  (def- stuck-unpoisoned! ((rt int)) -> any (!io !ffi)
+    (stf! rt "cu.is_capturing" 1)
+    (stf! rt "cu.capture_stuck" 1)
+    (stf! rt "poisoned" 0))
+
+  ;; O1 arm (lock + binding held): live NCCL group plus host-reduce / DMA / capture-DMA channels on the 4 maps.
+  (def- o1-arm! ((rt int) (maps (vec int))) -> any (!io !ffi)
+    (grp0! rt 1460465680 nil)
+    (let ((hr (gaddr "g_hr")) (dma (gaddr "g_dma")) (cap (gaddr "g_dma_cap")))
+      (zero! hr (szof "g_hr[0]"))
+      (fptr! hr "RtHrChan.st" rt)
+      (fset! hr "RtHrChan.state" (kc "RT_HR_READY"))
+      (fptr! hr "RtHrChan.map" (at maps 0))
+      (fset! hr "RtHrChan.bytes" 4096)
+      (fset! hr "RtHrChan.reg" 1)
+      (fptr! hr "RtHrChan.stage" 1460465681)
+      (zero! dma (szof "g_dma[0]"))
+      (fptr! dma "RtDmaChan.st" rt)
+      (fset! dma "RtDmaChan.state" (kc "RT_DMA_READY"))
+      (fset! dma "RtDmaChan.rank" 0)
+      (fptr! dma "RtDmaChan.map" (at maps 1))
+      (fset! dma "RtDmaChan.bytes" (kc "RT_DMA_CTL_BYTES"))
+      (fset! dma "RtDmaChan.reg" 1)
+      (fptr! dma "RtDmaChan.stage" 1460465682)
+      (fset! dma "RtDmaChan.cp_state" (kc "RT_DMA_READY"))
+      (fptr! dma "RtDmaChan.cp_map" (at maps 2))
+      (fset! dma "RtDmaChan.cp_bytes" 4096)
+      (fset! dma "RtDmaChan.cp_reg" 1)
+      (zero! cap (szof "g_dma_cap[0]"))
+      (fptr! cap "RtDmaCap.st" rt)
+      (fset! cap "RtDmaCap.state" (kc "RT_DMA_READY"))
+      (fptr! cap "RtDmaCap.map" (at maps 3))
+      (fset! cap "RtDmaCap.bytes" (kc "RT_DMA_CAP_CTL_BYTES"))
+      (fset! cap "RtDmaCap.reg" 1)
+      (fptr! cap "RtDmaCap.mod" 1460465683))
+    (fptr! (gaddr "g_osg") "g_osg.cuMemHostUnregister" (hk "w31d_mock_host_unreg"))
+    (fptr! (gaddr "g_osg") "g_osg.cuMemFreeHost" (hk "w31d_mock_host_free"))
+    (nccl! (hk "w31d_mock_nccl_abort") (hk "w31d_mock_nccl_abort"))
+    (zero-ints! (list "g_c6b_w31d_host_unreg_calls" "g_c6b_w31d_host_free_calls" "g_c6b_w31d_mod_unload_calls"))
+    (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+    (stuck-unpoisoned! rt))
+
+  ;; Zeroes each named int global.
+  (def- zero-ints! ((ns (list str))) -> any (!io !ffi) (if (null ns) nil (progn (gi! (car ns) 0) (zero-ints! (cdr ns)))))
+
+  ;; Byte sizes of the 4 O1 maps (host-reduce, DMA control, DMA copy, capture-DMA control).
+  (def- o1-sizes () -> (vec i64) (!io !ffi) (vec 4096 (kc "RT_DMA_CTL_BYTES") 4096 (kc "RT_DMA_CAP_CTL_BYTES")))
+
+  ;; O1: rt_hr_free / rt_dma_cp_free / rt_dma_free / rt_dma_cap_free via destroy -> rt_dist_cleanup_owner ->
+  ;; rt_dist_close_group_ex(pg, true): 0 cuMemHostUnregister / cuMemFreeHost / cuModuleUnload / ncclCommDestroy, 1 ncclCommAbort.
+  (def- part-o1! () -> bool (!io !ffi)
+    (let ((sib (ffi-gpu-create "cpu" 0 0)) (st (ffi-gpu-create "cuda" 0 0)) (sz (o1-sizes)))
+      (check! (and (not (= sib 0)) (not (= st 0))) "W31D R11-O1 create sibling + cuda sessions")
+      (let* ((saved (grp-save)) (s-osg (save-bytes (gaddr "g_osg") (szof "g_osg"))) (s-hr (save-bytes (gaddr "g_hr") (szof "g_hr[0]")))
+             (s-dma (save-bytes (gaddr "g_dma") (szof "g_dma[0]"))) (s-cap (save-bytes (gaddr "g_dma_cap") (szof "g_dma_cap[0]")))
+             (maps (vec (anon-map (at sz 0)) (anon-map (at sz 1)) (anon-map (at sz 2)) (anon-map (at sz 3))))
+             (ok-maps (and (not (= (at maps 0) 0)) (not (= (at maps 1) 0)) (not (= (at maps 2) 0)) (not (= (at maps 3) 0)))))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (armed (and ok-maps (not (= rt 0)) (wb-bind rt) (progn (o1-arm! rt maps) (wb-unbind rt) t))))
+          (wb-unlock)
+          (let* ((drc (ffi-destroy st))
+                 (kept (and armed (progn (ffi-read-u8 (at maps 0) 0) (ffi-read-u8 (at maps 1) 0) (ffi-read-u8 (at maps 2) 0) (ffi-read-u8 (at maps 3) 0) t))))
+            (anon-unmap (at maps 0) (at sz 0))
+            (anon-unmap (at maps 1) (at sz 1))
+            (anon-unmap (at maps 2) (at sz 2))
+            (anon-unmap (at maps 3) (at sz 3))
+            (let ((ok (and armed kept (= drc 0) (= (gi "g_c6b_w31d_host_unreg_calls") 0) (= (gi "g_c6b_w31d_host_free_calls") 0)
+                           (= (gi "g_c6b_w31d_mod_unload_calls") 0) (= (gi "g_c6b_w31d_nccl_destroy_calls") 0) (= (gi "g_c6b_w31d_nccl_abort_calls") 1)
+                           (= (fptr (gaddr "g_hr") "RtHrChan.map") 0) (= (fptr (gaddr "g_dma") "RtDmaChan.map") 0)
+                           (= (fptr (gaddr "g_dma") "RtDmaChan.cp_map") 0) (= (fptr (gaddr "g_dma_cap") "RtDmaCap.map") 0))))
+              (restore-bytes! (gaddr "g_dma_cap") s-cap (szof "g_dma_cap[0]"))
+              (restore-bytes! (gaddr "g_dma") s-dma (szof "g_dma[0]"))
+              (restore-bytes! (gaddr "g_hr") s-hr (szof "g_hr[0]"))
+              (restore-bytes! (gaddr "g_osg") s-osg (szof "g_osg"))
+              (grp-restore! saved)
+              (check! ok "W31D R11-O1 stuck-capture rt_hr_free/rt_dma_cp_free/rt_dma_free/rt_dma_cap_free invoke 0 cuMemHostUnregister/cuMemFreeHost/cuModuleUnload/ncclCommDestroy and 1 ncclCommAbort")
+              (check! (= (ffi-destroy sib) 0) "W31D R11-O1 sibling destroy clean")))))))
+
+  ;; O2 arm: a pinned, module-holding NCCL pack under a stuck, unpoisoned session.
+  (def- o2-arm ((rt int)) -> bool (!io !ffi)
+    (let ((pk (gaddr "g_nccl_pack")))
+      (zero! pk (szof "g_nccl_pack"))
+      (fset! pk "g_nccl_pack.tried" 1)
+      (fset! pk "g_nccl_pack.unsafe" 0)
+      (fptr! pk "g_nccl_pack.dev_desc" 1460465921)
+      (fptr! pk "g_nccl_pack.host_desc" 1460465922)
+      (fset! pk "g_nccl_pack.host_pinned" 1)
+      (fptr! pk "g_nccl_pack.mod" 1460465923)
+      (fptr! pk "g_nccl_pack.cuMemFreeHost" (hk "w31d_mock_host_free"))
+      (zero-ints! (list "g_c6b_w31d_host_free_calls" "g_c6b_w31d_mod_unload_calls" "g_c6b_w31d_synth_free_calls"))
+      (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+      (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+      (stuck-unpoisoned! rt)
+      t))
+
+  ;; O2: rt_nccl_opt_shutdown / g_nccl_pack under capture_stuck (unpoisoned): 0 cuMemFreeHost, cuModuleUnload, cuMemFree_v2.
+  (def- part-o2! () -> bool (!io !ffi)
+    (let* ((s-pk (save-bytes (gaddr "g_nccl_pack") (szof "g_nccl_pack"))) (st (ffi-create "cuda" 0))
+           (_c (check! (not (= st 0)) "W31D R11-O2 create session"))
+           (_l (wb-lock)) (rt (wb-find-rt st))
+           (armed (and (not (= rt 0)) (wb-bind rt) (let ((x (o2-arm rt))) (wb-unbind rt) x)))
+           (_u (wb-unlock)) (drc (ffi-destroy st))
+           (pk (gaddr "g_nccl_pack"))
+           (ok (and armed (= drc 0) (= (gi "g_c6b_w31d_host_free_calls") 0) (= (gi "g_c6b_w31d_mod_unload_calls") 0) (= (synth-frees) 0)
+                    (= (fptr pk "g_nccl_pack.host_desc") 0) (= (fptr pk "g_nccl_pack.mod") 0) (= (fptr pk "g_nccl_pack.dev_desc") 0))))
+      (restore-bytes! pk s-pk (szof "g_nccl_pack"))
+      (check! ok "W31D R11-O2 stuck-capture rt_nccl_opt_shutdown invokes 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2")))
+
+  ;; Address of g_rt_cuda_cast[i].
+  (def- cast-ent ((i i64)) -> int (!io !ffi) (+ (gaddr "g_rt_cuda_cast") (* i (szof "g_rt_cuda_cast[0]"))))
+
+  ;; First cast slot owned by rt with a module, else the first free slot (claimed for rt with a synthetic module); -1 if none.
+  (def- cast-slot! ((rt int)) -> i64 (!io !ffi)
+    (let* ((n (kc "RT_CUDA_CAST_ENTS"))
+           (own (cast-find rt 0 n)))
+      (if (>= own 0) own
+          (let ((free (cast-free 0 n)))
+            (if (< free 0) -1
+                (let ((e (cast-ent free)))
+                  (fptr! e "RtCudaCastEnt.st" rt)
+                  (fptr! e "RtCudaCastEnt.ctx" (sth rt "cu.ctx"))
+                  (fptr! e "RtCudaCastEnt.mod" 1460466181)
+                  free))))))
+
+  ;; Index of the first cast entry owned by rt with a module in [i, n), or -1.
+  (def- cast-find ((rt int) (i i64) (n i64)) -> i64 (!io !ffi)
+    (cond ((>= i n) -1)
+          ((and (= (fptr (cast-ent i) "RtCudaCastEnt.st") rt) (not (= (fptr (cast-ent i) "RtCudaCastEnt.mod") 0))) i)
+          (t (cast-find rt (+ i 1) n))))
+
+  ;; Index of the first free cast entry in [i, n), or -1.
+  (def- cast-free ((i i64) (n i64)) -> i64 (!io !ffi)
+    (cond ((>= i n) -1) ((= (fptr (cast-ent i) "RtCudaCastEnt.st") 0) i) (t (cast-free (+ i 1) n))))
+
+  ;; O3: rt_fx_shutdown + rt_cuda_cast_unbind under capture_stuck (unpoisoned): 0 cuMemFreeHost / cuModuleUnload / cuMemFree_v2.
+  (def- part-o3! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (s-fx (save-bytes (gaddr "g_fx") (szof "g_fx"))))
+      (check! (not (= st 0)) "W31D R11-O3 create session")
+      (wb-lock)
+      (let* ((rt (wb-find-rt st)) (slot (if (and (not (= rt 0)) (wb-bind rt)) (let ((x (o3-arm rt))) (wb-unbind rt) x) -1)))
+        (wb-unlock)
+        (let ((drc (ffi-destroy st)))
+          (mutex-lock! (gaddr "g_rt_cuda_cast_mu"))
+          (let ((cleared (and (>= slot 0) (not (= (fptr (cast-ent slot) "RtCudaCastEnt.st") rt)) (= (fptr (cast-ent slot) "RtCudaCastEnt.mod") 0))))
+            (mutex-unlock! (gaddr "g_rt_cuda_cast_mu"))
+            (let* ((fx (gaddr "g_fx"))
+                   (ok (and (>= slot 0) (= drc 0) (= (gi "g_c6b_w31d_host_free_calls") 0) (= (gi "g_c6b_w31d_mod_unload_calls") 0) (= (synth-frees) 0)
+                            (= (fptr fx "g_fx.vd_host") 0) (= (fptr fx "g_fx.hbuf") 0) (= (fptr fx "g_fx.mod") 0) cleared)))
+              (restore-bytes! fx s-fx (szof "g_fx"))
+              (check! ok "W31D R11-O3 stuck-capture rt_fx_shutdown + rt_cuda_cast_unbind invoke 0 cuMemFreeHost, 0 cuModuleUnload, 0 cuMemFree_v2")))))))
+
+  ;; O3 arm (lock + binding held): pinned FX buffers and module plus a cast entry; returns the cast slot.
+  (def- o3-arm ((rt int)) -> i64 (!io !ffi)
+    (let ((fx (gaddr "g_fx")))
+      (zero! fx (szof "g_fx"))
+      (fptr! fx "g_fx.dbuf" 1460466177)
+      (fptr! fx "g_fx.vd_host" 1460466178)
+      (fptr! fx "g_fx.hbuf" 1460466179)
+      (fset! fx "g_fx.hbuf_pinned" 1)
+      (fptr! fx "g_fx.mod" 1460466180)
+      (fptr! fx "g_fx.cuMemFreeHost" (hk "w31d_mock_host_free"))
+      (mutex-lock! (gaddr "g_rt_cuda_cast_mu"))
+      (let ((slot (cast-slot! rt)))
+        (mutex-unlock! (gaddr "g_rt_cuda_cast_mu"))
+        (zero-ints! (list "g_c6b_w31d_host_free_calls" "g_c6b_w31d_mod_unload_calls" "g_c6b_w31d_synth_free_calls"))
+        (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+        (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+        (stuck-unpoisoned! rt)
+        slot)))
+
+  ;; rt_dist_close_group_ex(&g_dist_groups[0], false).
+  (def- close-group0! () -> any (!io !ffi) (call-c-fn (c-fn (c-ptr bool) -> void) (cfn "rt_dist_close_group_ex") (gaddr "g_dist_groups") nil))
+
+  ;; True iff group 0 is inactive with its communicator cleared.
+  (def- group0-closed? () -> bool (!io !ffi)
+    (and (= (fget (gaddr "g_dist_groups") "RtDistGroup.active") 0) (= (fptr (gaddr "g_dist_groups") "RtDistGroup.nccl_comm") 0)))
+
+  ;; O4a: aborted group, no abort available anywhere: 0 destroy, communicator quarantined.
+  (def- o4a? () -> bool (!io !ffi)
+    (let ((comm (alloc! 1 32 "comm_a")) (before (stuck-count)))
+      (grp0! 0 comm t)
+      (nccl! 0 0)
+      (close-group0!)
+      (and (= (gi "g_c6b_w31d_nccl_destroy_calls") 0) (= (gi "g_c6b_w31d_nccl_abort_calls") 0) (group0-closed?)
+           (stuck-all? (list comm) before (stuck-count)))))
+
+  ;; O4b: aborted group with only the p2p fallback abort: 1 abort, 0 destroy.
+  (def- o4b? () -> bool (!io !ffi)
+    (grp0! 0 1460466434 t)
+    (nccl! 0 (hk "w31d_mock_nccl_abort"))
+    (close-group0!)
+    (and (= (gi "g_c6b_w31d_nccl_destroy_calls") 0) (= (gi "g_c6b_w31d_nccl_abort_calls") 1) (group0-closed?)))
+
+  ;; O4c: lazy rt_nccl_p2p_abort_fn lookup with tried == false resolves through rt_nccl_p2p_resolve(NULL) and quarantines.
+  (def- o4c? () -> bool (!io !ffi)
+    (let ((self (drv-self)) (comm (alloc! 1 32 "comm_c")) (before (stuck-count)))
+      (grp0! 0 comm t)
+      (nccl! 0 0)
+      (fptr! (gaddr "g_nccl") "g_nccl.dl_handle" self)
+      (zero! (gaddr "g_nccl_p2p") (szof "g_nccl_p2p"))
+      (if (= self 0) nil (close-group0!))
+      (let ((ok (and (not (= self 0)) (not (= (fget (gaddr "g_nccl_p2p") "g_nccl_p2p.tried") 0)) (= (gi "g_c6b_w31d_nccl_destroy_calls") 0)
+                     (group0-closed?) (stuck-all? (list comm) before (stuck-count)))))
+        (drv-close self)
+        ok)))
+
+  ;; O4: rt_dist_close_group_ex(pg, false) with pg->aborted never calls ncclCommDestroy (fallback abort, lazy resolve or quarantine).
+  (def- part-o4! () -> bool (!io !ffi)
+    (let* ((saved (grp-save)) (a (o4a?)) (b (o4b?)) (c (o4c?)))
+      (grp-restore! saved)
+      (check! (and a b c)
+              "W31D R11-O4 rt_dist_close_group_ex(pg,false) with pg->aborted==true never calls ncclCommDestroy (lazy resolve + fallback abort or quarantine)")))
+
+  ;; Replaces any real cuBLAS handle of rt with fake handle cb and the counting destroy mimic.
+  (def- fake-cublas! ((rt int) (cb int)) -> any (!io !ffi)
+    (let ((cd (sth rt "cublas.cublasDestroy_v2")))
+      (if (and (stb rt "cublas.loaded") (not (= (sth rt "cublas.handle") 0)) (not (= cd 0))) (call-c-fn (c-fn (u64) -> i32) cd (sth rt "cublas.handle")) 0)
+      (stf! rt "cublas.loaded" 1)
+      (fptr! rt "RtState.cublas.handle" cb)
+      (fptr! rt "RtState.cublas.cublasDestroy_v2" (hk "w31d_mock_cublas_destroy"))))
+
+  ;; O5: rt_p2p_ar_unload_mod with bf16_cast_mod plus simultaneous cuBLAS handle and NCCL comm under capture_stuck (unpoisoned):
+  ;; 0 cuModuleUnload / cublasDestroy_v2 / ncclCommDestroy, and both handles deferred.
+  (def- part-o5! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)) (comm (alloc! 1 32 "comm_o5")) (cb (alloc! 1 32 "cb_o5")) (saved (grp-save)))
+      (check! (not (= st 0)) "W31D R11-O5 create session")
+      (let ((before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (armed (and (not (= rt 0)) (wb-bind rt) (progn (o5-arm! rt comm cb) (wb-unbind rt) t))))
+          (wb-unlock)
+          (let ((drc (ffi-destroy st)))
+            (if armed nil (progn (free! comm) (free! cb)))
+            (let* ((p2p (gaddr "g_nccl_p2p"))
+                   (ok (and armed (= drc 0) (= (gi "g_c6b_w31d_mod_unload_calls") 0) (= (gi "g_c6b_w31d_nccl_destroy_calls") 0)
+                            (= (gi "g_c6b_w31d_cublas_destroy_calls") 0) (= (fptr p2p "g_nccl_p2p.p2p_mod") 0) (= (fptr p2p "g_nccl_p2p.bf16_cast_mod") 0)
+                            (stuck-all? (list comm cb) before (stuck-count)))))
+              (grp-restore! saved)
+              (check! ok "W31D R11-O5 rt_p2p_ar_unload_mod bf16_cast_mod + simultaneous cuBLAS/NCCL deferral under capture_stuck")))))))
+
+  ;; O5 arm (lock + binding held).
+  (def- o5-arm! ((rt int) (comm int) (cb int)) -> any (!io !ffi)
+    (grp0! rt comm nil)
+    (nccl! 0 0)
+    (fptr! (gaddr "g_nccl_p2p") "g_nccl_p2p.p2p_mod" 1460466689)
+    (fptr! (gaddr "g_nccl_p2p") "g_nccl_p2p.bf16_cast_mod" 1460466690)
+    (fake-cublas! rt cb)
+    (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+    (zero-ints! (list "g_c6b_w31d_mod_unload_calls" "g_c6b_w31d_nccl_destroy_calls" "g_c6b_w31d_cublas_destroy_calls"))
+    (stuck-unpoisoned! rt))
+
+  ;; Allocates n 32-byte fake handles.
+  (def- fakes ((n i64) (acc (list int))) -> (list int) (!io !ffi) (if (<= n 0) acc (fakes (- n 1) (cons (alloc! 1 32 "fake handle") acc))))
+
+  ;; O6 arm (lock + binding held): llama3 model + pipeline-parallel state built from the 9 fake handles hs =
+  ;; (kmod pmod pev tev cev ovs ove ctl cmp); every destroy routed to the mimics, stuck and poisoned.
+  (def- o6-arm! ((rt int) (hs (list int)) (lm int) (pp int)) -> any (!io !ffi)
+    (fset! lm "RtLlama3Model.shape.layers" 1)
+    (fptr! lm "RtLlama3Model.control" (nth 7 hs))
+    (fptr! lm "RtLlama3Model.layer[0].compute[0]" (nth 8 hs))
+    (fptr! lm "RtLlama3Model.kernels.mod" (nth 0 hs))
+    (fptr! lm "RtLlama3Model.final_norm" 1460467201)
+    (fptr! lm "RtLlama3Model.timing[0][0]" (nth 3 hs))
+    (fptr! lm "RtLlama3Model.control_ev[0]" (nth 4 hs))
+    (fptr! lm "RtLlama3Model.ov_stream" (nth 5 hs))
+    (fptr! lm "RtLlama3Model.ov_ev[0]" (nth 6 hs))
+    (fset! pp "RtL3pp.W" 1)
+    (fset! pp "RtL3pp.per" 0)
+    (fptr! pp "RtL3pp.part" 1460467202)
+    (fptr! pp "RtL3pp.ev[0]" (nth 2 hs))
+    (fptr! pp "RtL3pp.mod" (nth 1 hs))
+    (fptr! lm "RtLlama3Model.pp" pp)
+    (fptr! rt "RtState.llama3_model" lm)
+    (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+    (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+    (fptr! rt "RtState.cu.cuEventDestroy_v2" (hk "w31d_mock_ev_destroy"))
+    (fptr! rt "RtState.cu.cuStreamDestroy_v2" (hk "w31d_mock_stream_destroy"))
+    (fptr! rt "RtState.cu.cuGraphExecDestroy" (hk "w31d_synth_exec_destroy"))
+    (stf! rt "poisoned" 1)
+    (stf! rt "cu.is_capturing" 1)
+    (stf! rt "cu.capture_stuck" 1)
+    (zero-ints! (list "g_c6b_w31d_mod_unload_calls" "g_c6b_w31d_synth_free_calls" "g_c6b_w31d_ev_destroy_calls" "g_c6b_w31d_stream_destroy_calls"
+                      "g_c6b_w31d_exec_destroy_calls")))
+
+  ;; The 5 destroy counters #(unload free ev-destroy stream-destroy exec-destroy).
+  (def- o6-counts () -> (vec i64) (!io !ffi)
+    (vec (gi "g_c6b_w31d_mod_unload_calls") (synth-frees) (gi "g_c6b_w31d_ev_destroy_calls") (gi "g_c6b_w31d_stream_destroy_calls")
+         (gi "g_c6b_w31d_exec_destroy_calls")))
+
+  ;; O6 pass (0 = direct rt_llama3_close rollback, 1 = alien_ml_ffi_destroy): 0 unload / free / destroy and every module, event,
+  ;; stream and graph exec deferred.
+  (def- part-o6! ((pass i64)) -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)))
+      (check! (not (= st 0)) (if (= pass 0) "W31D R12-O6a create session (rollback)" "W31D R12-O6b create session (destroy)"))
+      (let* ((hs (fakes 9 nil)) (lm (alloc! 1 (szof "RtLlama3Model") "lm")) (pp (alloc! 1 (szof "RtL3pp") "pp")) (before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st))
+               (armed (and (not (= rt 0)) (wb-bind rt) (progn (o6-arm! rt hs lm pp) t)))
+               (c0 (if (and armed (= pass 0)) (progn (call-c-fn (c-fn (c-ptr) -> void) (cfn "rt_llama3_close") rt) (o6-counts)) (vec -1 -1 -1 -1 -1))))
+          (if armed (wb-unbind rt) nil)
+          (wb-unlock)
+          (let* ((drc (ffi-destroy st)) (c (if (= pass 1) (if armed (o6-counts) (vec -1 -1 -1 -1 -1)) c0)))
+            (if armed nil (o6-free-all! (append hs (list lm pp))))
+            (check! (and armed (= drc 0) (= (at c 0) 0) (= (at c 1) 0) (= (at c 2) 0) (= (at c 3) 0) (= (at c 4) 0) (stuck-all? hs before (stuck-count)))
+                    (if (= pass 0) "W31D R12-O6a direct rt_llama3_close rollback under stuck capture invokes 0 unload/free/destroy and defers modules+events+stream+graph execs"
+                        "W31D R12-O6b alien_ml_ffi_destroy llama3 under stuck capture invokes 0 unload/free/destroy and defers modules+events+stream+graph execs")))))))
+
+  ;; Frees every block in ps.
+  (def- o6-free-all! ((ps (list int))) -> any !ffi (if (null ps) nil (progn (free! (car ps)) (o6-free-all! (cdr ps)))))
+
+  ;; O7 arm (lock + binding held): a fake captured exec, async event, input buffer and dscratch on plan pl, then stuck unpoisoned.
+  (def- o7-arm! ((rt int) (pl int) (ex int) (aev int) (dsc int)) -> any (!io !ffi)
+    (call-c-fn (c-fn (c-ptr c-ptr u64) -> void) (cfn "rt_plan_cg_set_exec") rt pl ex)
+    (fptr! pl "RtCompiledPlan.cg_async_ev" aev)
+    (fset! pl "RtCompiledPlan.cg_async_pending" 1)
+    (fptr! pl "RtCompiledPlan.cg_async_stream" (sth rt "cu.stream"))
+    (fset! pl "RtCompiledPlan.cg_n_in" 1)
+    (fptr! pl "RtCompiledPlan.cg_in_bufs[0].dev_ptr" 1460467457)
+    (fptr! dsc "RtCudaScratch.ptr" 1460467458)
+    (fset! dsc "RtCudaScratch.bytes" 256)
+    (fptr! (fptr pl "RtCompiledPlan.ops") "RtPlanOp.dscratch" dsc)
+    (stf! rt "poisoned" 0)
+    (stf! rt "cu.is_capturing" 0)
+    (stf! rt "cu.capture_stuck" 1))
+
+  ;; O7 direct free (lock + binding held): detaches the plan slot and runs rt_plan_free_with_cg with every effect counted.
+  (def- o7-free ((rt int) (pid i64) (pl int)) -> (vec any) (!io !ffi)
+    (ffi-write-u64 (faddr rt "RtState.plans") (* 8 (fxand pid (- (kc "RT_MAX_PLANS") 1))) 0)
+    (fptr! rt "RtState.cu.cuGraphExecDestroy" (hk "w31d_synth_exec_destroy"))
+    (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+    (fptr! rt "RtState.cu.cuStreamSynchronize" (hk "w31d_count_stream_sync"))
+    (fptr! rt "RtState.cu.cuEventDestroy_v2" (hk "w31d_mock_ev_destroy"))
+    (gptr! "g_c6b_w31d_orig_stream_sync" 0)
+    (zero-ints! (list "g_c6b_w31d_exec_destroy_calls" "g_c6b_w31d_synth_free_calls" "g_c6b_w31d_stream_sync_calls" "g_c6b_w31d_ev_destroy_calls"))
+    (stuck-unpoisoned! rt)
+    (let ((clean (not (= (call-c-fn (c-fn (c-ptr c-ptr) -> u8) (cfn "rt_plan_free_with_cg") rt pl) 0))))
+      (vec clean (gi "g_c6b_w31d_exec_destroy_calls") (synth-frees) (gi "g_c6b_w31d_stream_sync_calls") (gi "g_c6b_w31d_ev_destroy_calls"))))
+
+  ;; O7: PLAN_FREE rejects with ERR_CAPTURE and rt_plan_free_with_cg returns false with 0 exec destroy / free / sync / event destroy.
+  (def- part-o7! () -> bool (!io !ffi)
+    (let* ((st (ffi-create "cuda" 0)) (rb (rb-new)))
+      (check! (not (= st 0)) "W31D R12-O7 create session")
+      (let* ((pid (op! st "V1 1 PLAN_CREATE_INLINE INPUTS 2;OUTPUTS 1 0;NOPS 1;EW_BINARY add p:0 p:1" rb))
+             (ex (alloc! 1 32 "exec7")) (aev (alloc! 1 32 "aev7")) (dsc (alloc! 1 (szof "RtCudaScratch") "dsc7")) (before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (pl (plan-lookup rt pid))
+               (armed (and (not (= rt 0)) (not (= pl 0)) (wb-bind rt) (progn (o7-arm! rt pl ex aev dsc) (wb-unbind rt) t))))
+          (wb-unlock)
+          (let* ((rej (and armed (rpc-err? st (cat "V1 2 PLAN_FREE " (str pid)) rb "ERR_CAPTURE")))
+                 (v (if armed (o7-direct st pid) (vec t -1 -1 -1 -1)))
+                 (drc (ffi-destroy st)))
+            (if armed nil (progn (free! ex) (free! aev) (free! dsc)))
+            (check! (and armed rej (not (at v 0)) (= drc 0) (= (at v 1) 0) (= (at v 2) 0) (= (at v 3) 0) (= (at v 4) 0)
+                         (stuck-all? (list ex aev) before (stuck-count)))
+                    "W31D R12-O7 PLAN_FREE + rt_plan_free_with_cg under poisoned=false capture_stuck=true invokes 0 exec_destroy/memfree/sync/ev_destroy"))))))
+
+  ;; O7 second phase under the lock + binding.
+  (def- o7-direct ((st int) (pid i64)) -> (vec any) (!io !ffi)
+    (wb-lock)
+    (let* ((rt (wb-find-rt st)) (pl (plan-lookup rt pid))
+           (v (if (and (not (= rt 0)) (not (= pl 0)) (wb-bind rt)) (let ((x (o7-free rt pid pl))) (wb-unbind rt) x) (vec t -1 -1 -1 -1))))
+      (wb-unlock)
+      v))
+
+  ;; Destroys a still-live real event field fld through rt->cu.cuEventDestroy_v2 and clears it.
+  (def- drop-event! ((rt int) (fld str)) -> any (!io !ffi)
+    (let ((ev (fptr rt fld)) (d (sth rt "cu.cuEventDestroy_v2")))
+      (if (or (= ev 0) (= d 0)) nil (progn (call-c-fn (c-fn (u64) -> i32) d ev) (fptr! rt fld 0)))))
+
+  ;; O8 arm (lock + binding held): fake events / nvfp4 stream, every destroy mimicked, stuck unpoisoned, then the direct
+  ;; rt_cuda_unload_mod_safe; returns #(mod-cleared direct-unloads).
+  (def- o8-arm ((rt int) (hs (list int))) -> (vec any) (!io !ffi)
+    (drop-event! rt "RtState.cu.ev_start")
+    (drop-event! rt "RtState.cu.ev_stop")
+    (fptr! rt "RtState.cu.ev_start" (nth 1 hs))
+    (fptr! rt "RtState.cu.ev_stop" (nth 2 hs))
+    (fptr! rt "RtState.cu.cap_rejoin_ev" (nth 3 hs))
+    (fptr! rt "RtState.cu.nvfp4_deq_done[0]" (nth 4 hs))
+    (fptr! rt "RtState.cu.nvfp4_aux_stream" (nth 5 hs))
+    (fptr! rt "RtState.cu.cuModuleUnload" (hk "w31d_mock_mod_unload"))
+    (fptr! rt "RtState.cu.cuEventDestroy_v2" (hk "w31d_mock_ev_destroy"))
+    (fptr! rt "RtState.cu.cuStreamDestroy_v2" (hk "w31d_mock_stream_destroy"))
+    (fptr! rt "RtState.cu.cuMemFree_v2" (hk "w31d_synth_free"))
+    (stuck-unpoisoned! rt)
+    (gi! "g_c6b_w31d_mod_unload_calls" 0)
+    (let ((cell (cell-new! (nth 0 hs))))
+      (call-c-fn (c-fn (c-ptr c-ptr) -> void) (cfn "rt_cuda_unload_mod_safe") rt cell)
+      (let ((v (vec (= (ffi-read-u64 cell 0) 0) (gi "g_c6b_w31d_mod_unload_calls"))))
+        (free! cell)
+        (zero-ints! (list "g_c6b_w31d_mod_unload_calls" "g_c6b_w31d_ev_destroy_calls" "g_c6b_w31d_stream_destroy_calls" "g_c6b_w31d_synth_free_calls"))
+        v)))
+
+  ;; O8: direct rt_cuda_unload_mod_safe under capture_stuck plus the rt_cuda_shutdown event / stream guards: 0 unload / destroy /
+  ;; free, and every handle plus the main stream and the libcuda dl_handle deferred.
+  (def- part-o8! () -> bool (!io !ffi)
+    (let ((st (ffi-create "cuda" 0)))
+      (check! (not (= st 0)) "W31D R12-O8 create session")
+      (let ((hs (fakes 6 nil)) (before (stuck-count)))
+        (wb-lock)
+        (let* ((rt (wb-find-rt st)) (bound (and (not (= rt 0)) (wb-bind rt)))
+               (main-s (if bound (sth rt "cu.stream") 0)) (dlh (if bound (sth rt "cu.dl_handle") 0))
+               (a (if bound (let ((x (o8-arm rt hs))) (wb-unbind rt) x) (vec nil -1))))
+          (wb-unlock)
+          (let* ((drc (ffi-destroy st))
+                 (c (if bound (vec (gi "g_c6b_w31d_mod_unload_calls") (gi "g_c6b_w31d_ev_destroy_calls") (gi "g_c6b_w31d_stream_destroy_calls") (synth-frees))
+                        (progn (o6-free-all! hs) (vec -1 -1 -1 -1)))))
+            (check! (and bound (at a 0) (= drc 0) (= (at a 1) 0) (= (at c 0) 0) (= (at c 1) 0) (= (at c 2) 0) (= (at c 3) 0) (not (= dlh 0))
+                         (stuck-all? (append hs (list main-s dlh)) before (stuck-count)))
+                    "W31D R12-O8 rt_cuda_unload_mod_safe + rt_cuda_shutdown ev/stream guards under capture_stuck invoke 0 unload/destroy/free and defer handles + the libcuda dl_handle"))))))
+
+  ;; Part O (W31D R11 / R12 seals).
+  (def w31d-part-o! () -> bool (!io !ffi)
+    (part-o1!)
+    (part-o2!)
+    (part-o3!)
+    (part-o4!)
+    (part-o5!)
+    (part-o6! 0)
+    (part-o6! 1)
+    (part-o7!)
+    (part-o8!)))
