@@ -4346,6 +4346,8 @@
       (rat run-dw-a64-default "dw_gpu_exec_bounds" "tests/dw/dw_gpu_exec_bounds_test.aln" "DW_GPU_EXEC_BOUNDS_OK ALL_TESTS_PASSED")
       (ra run-modes "dw_r78 dw.gpu_plan drivers on the CPU backend" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" nil "DW_R78_CPU_OK ALL_TESTS_PASSED" all)
       (rat run-dw-a64-default "dw_r78_cpu" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" "DW_R78_CPU_OK ALL_TESTS_PASSED")
+      (ra run-modes "dw.gpu_plan bounds and multi-GPU guards" "tests/dw/dw_gpu_plan_bounds_test.aln" nil "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED" all)
+      (rat run-dw-a64-default "dw_gpu_plan_bounds" "tests/dw/dw_gpu_plan_bounds_test.aln" "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED")
       (ra run-modes "dw.dist_net loopback RPC & Iceberg dir round-trip" "tests/dw/dw_dist_net_test.aln" ("--acr") "DW_DIST_NET_OK ALL_TESTS_PASSED" (o2))
       (ra run-modes "dw_nimble_codec round-trip, jagged CSR & 500-mutant fuzz --strict-types --caps none" "tests/dw/dw_nimble_codec_test.aln" strict
         "DW_NIMBLE_OK ALL_TESTS_PASSED" all)

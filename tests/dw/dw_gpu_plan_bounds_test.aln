@@ -1,0 +1,153 @@
+;;; Pure-CPU regression tests for dw.gpu_plan bounds, max-val, and multi-GPU length guards.
+;;; Covers:
+;;;   1. dw-gpu-max-f64-vec: values below -1.0e308, -Inf, index 0/last-element max, NaN symmetry, OOB Err.
+;;;   2. dw-gpu-chk-bs-cap: word boundary 32 vs 33, negatives, empty bitset, and 61-bit overflow proof.
+;;;   3. dw-gpu-chk-i32 / dw-gpu-chk-n-i32 / dw-gpu-chk-ng: exact boundary & DwErrInvalidArg checks.
+;;;   4. dw-gpu-chk-oov-args / dw-gpu-chk-mgpu-lens / dw-gpu-chk-ddp-args and direct -w9 entrypoints.
+
+(import result :as res)
+(import dw.schema :as s)
+(import dw.gpu_plan :as gp)
+
+;; Prints a test failure message and returns exit code 1.
+(def- fail! ((msg str)) -> i64 !io
+  (print (cat "FAIL: " msg))
+  1)
+
+;; Returns 0 when ok, else prints msg and returns 1.
+(def- check ((ok bool) (msg str)) -> i64 !io
+  (if ok 0 (fail! msg)))
+
+;; Returns true when r is (res/Err (s/DwErrInvalidArg _)).
+(def- inv-arg? (r) -> bool
+  (match r ((res/Err (s/DwErrInvalidArg _)) t) (_ nil)))
+
+;; Returns true when r is (res/Ok v) with (fx= v want).
+(def- ok-i64? (r (want i64)) -> bool
+  (match r ((res/Ok v) (fx= v want)) (_ nil)))
+
+;; Returns true when r is (res/Ok v) with (f64= v want).
+(def- ok-f64? (r (want f64)) -> bool
+  (match r ((res/Ok v) (f64= v want)) (_ nil)))
+
+;; Returns true when r is (res/Ok v) and v is NaN.
+(def- ok-nan? (r) -> bool
+  (match r ((res/Ok v) (not (f64= v v))) (_ nil)))
+
+;; Tests dw-gpu-max-f64-vec on empty, negative n, OOB, index-0/last max, sub--1e308, -Inf, and NaN.
+(def- test-max-f64 () -> i64 !io
+  (let* ((nan (f64/ 0.0 0.0))
+         (empty (f64-vec-make 0 0.0))
+         (low (f64-vec-from-list (list -1.5e308 -1.2e308 -1.7e308)))
+         (max0 (f64-vec-from-list (list 99.0 1.0 -2.0)))
+         (maxlast (f64-vec-from-list (list -5.0 1.0 77.5)))
+         (ninf (f64-vec-from-list (list -1.0e309 -1.0e309)))
+         (ninf-fin (f64-vec-from-list (list -1.0e309 -1.6e308)))
+         (nan-first (f64-vec-from-list (list nan 5.0)))
+         (nan-last (f64-vec-from-list (list 5.0 nan)))
+         (nan-all (f64-vec-from-list (list nan nan))))
+    (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec low 0) 0.0) "max-f64 n=0 == 0.0")
+      (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec low -3) 0.0) "max-f64 n<0 == 0.0")
+        (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec low 1) -1.5e308) "max-f64 n=1 prefix")
+          (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec low 2) -1.2e308) "max-f64 n<len prefix")
+            (fx+ (check (inv-arg? (gp/dw-gpu-max-f64-vec low 4)) "max-f64 n>len InvalidArg")
+              (fx+ (check (inv-arg? (gp/dw-gpu-max-f64-vec empty 1)) "max-f64 empty n=1 InvalidArg")
+                (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec low 3) -1.2e308) "max-f64 < -1e308 exact")
+                  (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec max0 3) 99.0) "max-f64 index 0 max")
+                    (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec maxlast 3) 77.5) "max-f64 last index max")
+                      (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec ninf 2) -1.0e309) "max-f64 -Inf exact")
+                        (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec ninf-fin 2) -1.6e308) "max-f64 -Inf + finite")
+                          (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec nan-first 2) 5.0) "max-f64 [NaN, 5.0] == 5.0")
+                            (fx+ (check (ok-f64? (gp/dw-gpu-max-f64-vec nan-last 2) 5.0) "max-f64 [5.0, NaN] == 5.0")
+                                 (check (ok-nan? (gp/dw-gpu-max-f64-vec nan-all 2)) "max-f64 [NaN, NaN] == NaN"))))))))))))))))
+
+;; Tests overflow-proof bitset capacity bounds helper across 0, negatives, and i61 extremes.
+(def- test-bitset-bounds () -> i64 !io
+  (let ((i61-max 1152921504606846975)
+        (w-2p56 72057594037927936)
+        (w-2p55 36028797018963968))
+    (fx+ (check (ok-i64? (gp/dw-gpu-chk-bs-cap 0 0) 0) "bs-cap 0/0 ok")
+      (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap 1 0)) "bs-cap 1/0 err")
+        (fx+ (check (ok-i64? (gp/dw-gpu-chk-bs-cap 32 1) 32) "bs-cap 32/1 ok")
+          (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap 33 1)) "bs-cap 33/1 err")
+            (fx+ (check (ok-i64? (gp/dw-gpu-chk-bs-cap 64 2) 64) "bs-cap 64/2 ok")
+              (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap -1 1)) "bs-cap neg cap err")
+                (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap 0 -1)) "bs-cap neg words err")
+                  (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap -1 -1)) "bs-cap both neg err")
+                    (fx+ (check (inv-arg? (gp/dw-gpu-chk-bs-cap i61-max 1)) "bs-cap i61/1 err")
+                      (fx+ (check (ok-i64? (gp/dw-gpu-chk-bs-cap i61-max w-2p56) i61-max) "bs-cap i61/2^56 ok")
+                        (fx+ (check (ok-i64? (gp/dw-gpu-chk-bs-cap i61-max w-2p55) i61-max) "bs-cap i61/2^55 ok")
+                             (check (inv-arg? (gp/dw-gpu-chk-bs-cap i61-max (fx- w-2p55 1))) "bs-cap i61/(2^55-1) err"))))))))))))))
+
+;; Tests signed i32, count [lo, 2^31-1], and host-vector group count [1, 33554432] validators.
+(def- test-scalar-bounds () -> i64 !io
+  (fx+ (check (ok-i64? (gp/dw-gpu-chk-i32 "t" "d" -2147483648) -2147483648) "i32 min ok")
+    (fx+ (check (ok-i64? (gp/dw-gpu-chk-i32 "t" "d" 2147483647) 2147483647) "i32 max ok")
+      (fx+ (check (inv-arg? (gp/dw-gpu-chk-i32 "t" "d" -2147483649)) "i32 min-1 err")
+        (fx+ (check (inv-arg? (gp/dw-gpu-chk-i32 "t" "d" 2147483648)) "i32 max+1 err")
+          (fx+ (check (ok-i64? (gp/dw-gpu-chk-n-i32 "t" 0 0) 0) "n-i32 lo=0 ok")
+            (fx+ (check (ok-i64? (gp/dw-gpu-chk-n-i32 "t" 1 1) 1) "n-i32 lo=1 ok")
+              (fx+ (check (inv-arg? (gp/dw-gpu-chk-n-i32 "t" 0 1)) "n-i32 below lo err")
+                (fx+ (check (ok-i64? (gp/dw-gpu-chk-n-i32 "t" 2147483647 1) 2147483647) "n-i32 max ok")
+                  (fx+ (check (inv-arg? (gp/dw-gpu-chk-n-i32 "t" 2147483648 1)) "n-i32 max+1 err")
+                    (fx+ (check (inv-arg? (gp/dw-gpu-chk-ng "t" 0)) "ng=0 err")
+                      (fx+ (check (inv-arg? (gp/dw-gpu-chk-ng "t" -1)) "ng=-1 err")
+                        (fx+ (check (ok-i64? (gp/dw-gpu-chk-ng "t" 1) 1) "ng=1 ok")
+                          (fx+ (check (ok-i64? (gp/dw-gpu-chk-ng "t" 33554432) 33554432) "ng=33554432 ok")
+                               (check (inv-arg? (gp/dw-gpu-chk-ng "t" 33554433)) "ng=33554433 err")))))))))))))))
+
+;; Tests OOV streaming, multi-GPU shard/ctx match, and DDP parameter/epoch guards.
+(def- test-mgpu-and-ddp-guards () -> i64 !io
+  (fx+ (check (ok-i64? (gp/dw-gpu-chk-oov-args "t" 0 0) 0) "oov 0/0 ok")
+    (fx+ (check (ok-i64? (gp/dw-gpu-chk-oov-args "t" 2 10) 2) "oov valid ok")
+      (fx+ (check (inv-arg? (gp/dw-gpu-chk-oov-args "t" -1 10)) "oov neg nwaves err")
+        (fx+ (check (inv-arg? (gp/dw-gpu-chk-oov-args "t" 1 -1)) "oov neg rows err")
+          (fx+ (check (ok-i64? (gp/dw-gpu-chk-mgpu-lens "t" 0 0) 0) "mgpu 0/0 ok")
+            (fx+ (check (ok-i64? (gp/dw-gpu-chk-mgpu-lens "t" 2 2) 2) "mgpu len match ok")
+              (fx+ (check (inv-arg? (gp/dw-gpu-chk-mgpu-lens "t" 2 1)) "mgpu 2!=1 err")
+                (fx+ (check (inv-arg? (gp/dw-gpu-chk-mgpu-lens "t" 1 2)) "mgpu 1!=2 err")
+                  (fx+ (check (inv-arg? (gp/dw-gpu-chk-mgpu-lens "t" -1 -1)) "mgpu neg equal err")
+                    (fx+ (check (ok-i64? (gp/dw-gpu-chk-ddp-args 2 2 25 0) 0) "ddp nepochs=0 ok")
+                      (fx+ (check (ok-i64? (gp/dw-gpu-chk-ddp-args 2 2 26 3) 3) "ddp 26 params ok")
+                        (fx+ (check (inv-arg? (gp/dw-gpu-chk-ddp-args 2 1 25 3)) "ddp 2!=1 err")
+                          (fx+ (check (inv-arg? (gp/dw-gpu-chk-ddp-args 1 2 25 3)) "ddp 1!=2 err")
+                            (fx+ (check (inv-arg? (gp/dw-gpu-chk-ddp-args -1 -1 25 3)) "ddp neg lens err")
+                              (fx+ (check (inv-arg? (gp/dw-gpu-chk-ddp-args 2 2 24 3)) "ddp short params err")
+                                   (check (inv-arg? (gp/dw-gpu-chk-ddp-args 2 2 25 -1)) "ddp neg epochs err")))))))))))))))))
+
+;; Tests upfront validation on multi-GPU -w9 entrypoints (no daemon needed for empty-shard / bad-arg paths).
+(def- test-w9-entrypoint-guards () -> i64 (!io !fs !fs-ro !net !try)
+  (let ((ew (pvec-empty))
+        (es (pvec-empty))
+        (iv (i32-vec-make 1 0))
+        (st8 (f32-vec-make 8 1.0))
+        (st7 (f32-vec-make 7 1.0))
+        (p25 (f32-vec-make 25 0.0))
+        (p24 (f32-vec-make 24 0.0)))
+    (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-star-join-w9 ew es iv iv 0 10 -1)) "star-join ng=-1 err")
+      (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-star-join-w9 ew es iv iv 0 10 0)) "star-join ng=0 err")
+        (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-star-join-w9 ew es iv iv 0 10 33554433)) "star-join ng>33554432 err")
+          (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-star-join-w9 ew es iv iv 2147483648 10 4)) "star-join d-lo i32 err")
+            (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-star-join-w9 ew es iv iv 0 -2147483649 4)) "star-join d-hi i32 err")
+              (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-case-ratio-w9 ew es iv 2147483648 10)) "case-ratio d-lo i32 err")
+                (fx+ (check (inv-arg? (gp/dw-mgpu-tpch-case-ratio-w9 ew es iv 0 -2147483649)) "case-ratio d-hi i32 err")
+                  (fx+ (check (inv-arg? (gp/dw-mgpu-ddp-mlp-train-w9 ew es st8 p24 0 10 1 0.01)) "ddp short params err")
+                    (fx+ (check (inv-arg? (gp/dw-mgpu-ddp-mlp-train-w9 ew es st7 p25 0 10 1 0.01)) "ddp short stats err")
+                      (fx+ (check (inv-arg? (gp/dw-mgpu-ddp-mlp-train-w9 ew es st8 p25 2147483648 10 1 0.01)) "ddp d-lo i32 err")
+                        (fx+ (check (inv-arg? (gp/dw-mgpu-ddp-mlp-train-w9 ew es st8 p25 0 0 1 0.01)) "ddp max-per-gpu=0 err")
+                          (fx+ (check (inv-arg? (gp/dw-mgpu-ddp-mlp-train-w9 ew es st8 p25 0 1 -1 0.01)) "ddp nepochs=-1 err")
+                               (check (match (gp/dw-mgpu-ddp-mlp-train-w9 ew es st8 p25 0 1 1152921504606846975 0.01)
+                                        ((res/Ok out) (fx= (gp/dwddptrainout-rows out) 0))
+                                        (_ nil))
+                                 "ddp empty-shard short-circuit ok")))))))))))))))
+
+;; Runs all pure-CPU dw.gpu_plan bounds, max-val, and multi-GPU guard checks.
+(def main () -> i64 (!io !fs !fs-ro !net !try)
+  (let ((fails (fx+ (test-max-f64)
+                 (fx+ (test-bitset-bounds)
+                   (fx+ (test-scalar-bounds)
+                     (fx+ (test-mgpu-and-ddp-guards)
+                          (test-w9-entrypoint-guards)))))))
+    (if (fx= fails 0)
+      (progn (print "DW_GPU_PLAN_BOUNDS_OK ALL_TESTS_PASSED") 0)
+      (progn (print (cat "DW_GPU_PLAN_BOUNDS_FAILED " (str fails))) 1))))
