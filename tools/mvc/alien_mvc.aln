@@ -1391,7 +1391,7 @@
        (mvc-cli-error "invalid --fn identifier"))
       ((and (equal kind "client") (not (or (equal lang "ts") (equal lang "aln"))))
        (mvc-cli-error "gen client requires --lang ts|aln"))
-      ((or (not (null (cliinput-positionals in))) (not (s/ends-with file ".aln")))
+      ((or (not (null (cliinput-positionals in))) (not (or (s/ends-with file ".aln") (s/ends-with file ".als"))))
        (mvc-cli-error (cat "expected gen " kind " --file <api_meta.aln>")))
       (t (let ((path (sh/abs-path file)))
            (match (mvc-cli-read-file path)
@@ -1455,7 +1455,7 @@
   (let* ((opts (cliinput-opts in)) (file (get-or opts "--file" ""))
          (port (mvc-cli-number (get-or opts "--port" "8080") 65535)))
     (cond
-      ((or (not (null (cliinput-positionals in))) (equal file "") (not (s/ends-with file ".aln")))
+      ((or (not (null (cliinput-positionals in))) (equal file "") (not (or (s/ends-with file ".aln") (s/ends-with file ".als"))))
        (mvc-cli-error (cat "expected " command " --file <app.aln>")))
       ((fx< port 1) (mvc-cli-error "--port must be an integer in 1..65535"))
       (t

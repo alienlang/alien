@@ -1687,7 +1687,7 @@
 ;; Returns t iff sym looks like a path-labeled source link (contains '/' and a source extension).
 (def- path-labeled-sym-p ((sym str)) -> bool
   (and (fx>= (bytes-find-byte sym 0 47) 0)
-       (or (s/ends-with sym ".aln")
+       (or (s/ends-with sym ".aln") (s/ends-with sym ".als")
            (s/ends-with sym ".lean")
            (s/ends-with sym ".c")
            (s/ends-with sym ".h")
@@ -2478,7 +2478,7 @@
 
 ;; Returns t when filename is a script or test source scanned by [CODE-HOME-LEAK].
 (def- code-home-file-p ((name str)) -> bool
-  (or (s/ends-with name ".aln")
+  (or (s/ends-with name ".aln") (s/ends-with name ".als")
       (s/ends-with name ".mjs")
       (s/ends-with name ".js")
       (s/ends-with name ".py")
@@ -2557,21 +2557,23 @@
                (t (append (reverse (sde/sde-check-x64-opcode-doc-at rel (s/split-lines (cdr rr)) live-max src-rel)) errs-rev)))))
       (check-x64-opcode-docs-loop root (cdr rels) live-max src-rel next-errs))))
 
-;; Filters ordered COMPILER_MODULES paths matching `target` basename.
-(def- find-mod-by-basename-loop ((mods StrList) (target str) (hits StrList)) -> StrList
+;; Filters ordered COMPILER_MODULES paths matching `stem.aln` or `stem.als` basename.
+(def- find-mod-by-stem-loop ((mods StrList) (stem str) (hits StrList)) -> StrList
   (if (null mods) (reverse hits)
-    (find-mod-by-basename-loop (cdr mods) target
-      (if (equal (sh/basename (car mods)) target) (cons (car mods) hits) hits))))
+    (let ((b (sh/basename (car mods))))
+      (find-mod-by-stem-loop (cdr mods) stem
+        (if (or (equal b (cat stem ".aln")) (equal b (cat stem ".als")))
+          (cons (car mods) hits) hits)))))
 
-;; Extracts the unique `xa_ir_asm.aln` repo-relative path using the shared checked Makefile COMPILER_MODULES parser.
+;; Extracts the unique `xa_ir_asm.{aln,als}` repo-relative path using the shared checked Makefile COMPILER_MODULES parser.
 (def- find-ir-asm-in-makefile ((mk-txt str)) -> (pair sym str)
   (let ((mr (hyg/sdh-cmc-extract-mods mk-txt)))
     (if (not (eq (car mr) 'ok))
       (cons 'err (cat "[X64-OPCODE-MAX] Makefile: " (cdr mr)))
-      (let ((hits (find-mod-by-basename-loop (cdr mr) "xa_ir_asm.aln" nil)))
+      (let ((hits (find-mod-by-stem-loop (cdr mr) "xa_ir_asm" nil)))
         (cond
-          ((null hits) (cons 'err "[X64-OPCODE-MAX] Makefile: xa_ir_asm.aln missing from COMPILER_MODULES"))
-          ((not (null (cdr hits))) (cons 'err "[X64-OPCODE-MAX] Makefile: ambiguous xa_ir_asm.aln entries in COMPILER_MODULES"))
+          ((null hits) (cons 'err "[X64-OPCODE-MAX] Makefile: xa_ir_asm.{aln,als} missing from COMPILER_MODULES"))
+          ((not (null (cdr hits))) (cons 'err "[X64-OPCODE-MAX] Makefile: ambiguous xa_ir_asm entries in COMPILER_MODULES"))
           (t (cons 'ok (car hits))))))))
 
 ;; Verifies x86-64 opcode ceilings in core docs against live `xa_ir_asm.aln` (resolved via Makefile COMPILER_MODULES in a checkout).
@@ -2591,12 +2593,19 @@
            (if strict (list (cat "[X64-OPCODE-MAX] " rel ": declared in COMPILER_MODULES but missing")) nil))
           ((eq (car rr) 'err) (list (cdr rr)))
           (t
-           (let ((live-max (sde/sde-extract-x64-max-opcode (cdr rr))))
-             (if (fx< live-max 0)
-               (list (cat "[X64-OPCODE-MAX] " rel ": failed to parse live x86-64 opcode ceiling"))
-               (check-x64-opcode-docs-loop root
-                 (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
-                 live-max rel nil)))))))))
+           (let* ((alt (cond
+                         ((s/ends-with rel ".aln") (cat (sub rel 0 (fx- (len rel) 4)) ".als"))
+                         ((s/ends-with rel ".als") (cat (sub rel 0 (fx- (len rel) 4)) ".aln"))
+                         (t "")))
+                  (alt-p (if (fx> (len alt) 0) (path/normalize-lexical (sh/path-join root alt)) "")))
+             (if (and (fx> (len alt-p) 0) (not (null (try-lstat alt-p))))
+               (list (cat "[X64-OPCODE-MAX] " rel ": ambiguous compiler module: both .aln and .als exist on disk"))
+               (let ((live-max (sde/sde-extract-x64-max-opcode (cdr rr))))
+                 (if (fx< live-max 0)
+                   (list (cat "[X64-OPCODE-MAX] " rel ": failed to parse live x86-64 opcode ceiling"))
+                   (check-x64-opcode-docs-loop root
+                     (list "docs/internals.md" "docs/cli-and-tooling.md" "docs/verification-and-security.md")
+                     live-max rel nil)))))))))))
 
 ;; Checks managed benchmark output totals and A100/H100 chart counts across core docs.
 (def- check-bench-output-docs-loop ((root str) (rels StrList) (live-total i64) (live-ml i64) (errs-rev StrList)) -> StrList (!fs-ro !try)
@@ -2880,8 +2889,22 @@
   (let ((v (hyg/sdh-cmc-parse-rhs rhs)))
     (and (fx= (at v 0) tot) (fx= (at v 1) core) (fx= (at v 2) acr))))
 
+;; Verifies check-x64-opcode-max rejects when COMPILER_MODULES lists only .als while both .als and .aln exist on disk.
+(def- st-x64-ambig-disk-p () -> bool (!fs !exec !try)
+  (sh/with-temp-dir "sdl-x64-ambig-"
+    (lambda (raw-d)
+      (let* ((rp (fs/realpath-m raw-d))
+             (d (if (null (car rp)) raw-d (path/strip-trailing-slash (cdr rp))))
+             (src-ir (sh/path-join d "src/ir")))
+        (and (sh/mkdir-p src-ir)
+             (sh/write-atomic (sh/path-join d "Makefile") "COMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.als)\n" nil)
+             (sh/write-atomic (sh/path-join src-ir "xa_ir_asm.als") "(def- xa-x64-max-op () -> i64 42)\n" nil)
+             (sh/write-atomic (sh/path-join src-ir "xa_ir_asm.aln") "(def- xa-x64-max-op () -> i64 42)\n" nil)
+             (let ((errs (check-x64-opcode-max d)))
+               (and (not (null errs)) (s/contains (car errs) "ambiguous compiler module"))))))))
+
 ;; Runs unit self-tests for sync_doc_checks.hygiene COMPILER_MODULES RHS parsing (flat, nested, ACR, duplicate, and traversal rejection).
-(def- run-self-test () -> i64 !io
+(def- run-self-test () -> i64 (!io !fs !exec !try)
   (let ((ok (and (st-cmc-eq "$(addprefix src/xa_,a.aln acr_b.aln)" 2 1 1)
                  (st-cmc-eq "$(addprefix src/,xa_a.aln acr/xa_acr_b.aln ir/x.aln)" 3 2 1)
                  (st-cmc-eq "$(addprefix src/,xa_a.aln misc/xa_acr_b.aln)" 2 1 1)
@@ -2915,7 +2938,14 @@
                  (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,$(EXTRA) xa_ir_asm.aln)\n")) 'err)
                  (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln)\nr13-probe: X\\=z\n\tCOMPILER_MODULES := $(addprefix src/xa_,ir_asm.aln)\n")) 'err)
                  (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/xa_,air_rt_core#r13.aln ir_asm.aln)\n")) 'err)
-                 (st-cmc-eq "$(addprefix src/xa_,air_rt_core#r13.aln)" 0 0 0))))
+                 (st-cmc-eq "$(addprefix src/xa_,air_rt_core#r13.aln)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,xa_a.als acr/xa_acr_b.aln ir/x.als)" 3 2 1)
+                 (st-cmc-eq "$(addprefix src/,xa_a.aln xa_a.als)" 0 0 0)
+                 (st-cmc-eq "$(addprefix src/,a/.als)" 0 0 0)
+                 (let ((r5 (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,ir/xa_ir_asm.als xa_a.aln)\n")))
+                   (and (eq (car r5) 'ok) (equal (cdr r5) "src/ir/xa_ir_asm.als")))
+                 (eq (car (find-ir-asm-in-makefile "COMPILER_MODULES := $(addprefix src/,xa_ir_asm.aln ir/xa_ir_asm.als)\n")) 'err)
+                 (st-x64-ambig-disk-p))))
     (if ok
       (progn (print "sync-doc-links self-test: ALL PASSED") 0)
       (progn (print-err "sync-doc-links self-test: FAILED") 1))))

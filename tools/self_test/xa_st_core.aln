@@ -676,18 +676,32 @@
       ((not (xat-lstat-dir-p (xat-path-join dir (sub rel 0 sl)))) nil)
       (t (xat-mod-ancestors-ok-p dir rel (fx+ sl 1) n)))))
 
-;; Safely concatenate all compiler module `.aln` sources in order via `xat-read-reg-file` (verifying non-symlink
+;; True iff `name` has an Alien source extension: `.aln`, or `.als` for Typed Alien-S.
+(def xat-src-name-p (name)
+  (or (xat-endswith name ".aln") (xat-endswith name ".als")))
+
+;; Source path of module stem `m` below `dir`: `(t . rel)`, `.als` only when `.aln` is absent, or `(nil . err)` for both.
+(def- xat-mod-src-rel (dir m) (!fs-ro !try)
+  (let ((aln (cat m ".aln")) (als (cat m ".als")))
+    (cond
+      ((null (xat-try-lstat (xat-path-join dir als))) (cons t aln))
+      ((null (xat-try-lstat (xat-path-join dir aln))) (cons t als))
+      (t (cons nil (cat (xat-path-join dir m) ": both .aln and .als exist"))))))
+
+;; Safely concatenate all compiler module sources (`.aln`, else `.als`) in order via `xat-read-reg-file` (verifying non-symlink
 ;; source root, ancestor dirs, regular files, and unique basenames). Returns `#(ok-bool txt-or-err mod-map)` where
-;; `mod-map` maps basename (e.g. `"xa_stdlib.aln"`) to `(cons rel-path text)`.
+;; `mod-map` maps stem plus `.aln` (e.g. `"xa_stdlib.aln"`, for either extension) to `(cons rel-path text)`.
 (def- xat-read-mods-checked-loop (dir mods acc mmap) (!fs-ro !try)
   (if (null mods)
     (let* ((joined (string-join (reverse acc) "\n"))
            (n (len joined)))
       (vec t (if (and (fx> n 0) (fx= (at joined (fx- n 1)) 10)) joined (cat joined "\n")) mmap))
-    (let* ((rel (cat (car mods) ".aln"))
-           (bname (xat-basename rel))
+    (let* ((sr (xat-mod-src-rel dir (car mods)))
+           (rel (cdr sr))
+           (bname (xat-basename (cat (car mods) ".aln")))
            (p (xat-path-join dir rel)))
       (cond
+        ((not (car sr)) (vec nil rel nil))
         ((not (null (get mmap bname)))
          (vec nil (cat "duplicate compiler module basename in manifest: " bname) nil))
         ((not (xat-mod-ancestors-ok-p dir rel 0 (len rel)))
@@ -1808,7 +1822,7 @@
 ;; Classify each candidate once. Skip links and special files, but never lose a shard to a failed lstat.
 (def- xat-scan-tool-entries (dir top entries work sib-map fcnt) (!fs-ro !try)
   (if (null entries) (values work sib-map fcnt nil)
-    (let* ((e (car entries)) (rest (cdr entries)) (aln (xat-endswith e ".aln"))
+    (let* ((e (car entries)) (rest (cdr entries)) (aln (xat-src-name-p e))
            (skip (or (xat-startswith e ".")
                      (and top (or (equal e "cli") (equal e "scripts") (equal e "bootstrap") (equal e "ci"))))))
       (if (and skip (not aln)) (xat-scan-tool-entries dir top rest work sib-map fcnt)
@@ -2535,7 +2549,7 @@
 
 ;; Classify pre-order relative paths from `find -P` under `root`: checks `lstat` on every entry (including hidden
 ;; directories, hidden fixtures, and hidden dir symlinks), rejecting failed `lstat`, symlinks, and non-regular
-;; `.aln`/`.expected` entries while accepting confirmed empty subdirectories and unrelated regular files.
+;; `.aln`/`.als`/`.expected` entries while accepting confirmed empty subdirectories and unrelated regular files.
 (def- xat-rg-classify-rels (root rels files errs) (!fs-ro !try)
   (if (null rels)
     (values files (reverse errs))
@@ -2544,7 +2558,7 @@
            (full (xat-path-join root rel))
            (st (xat-try-lstat full))
            (m (if (pairp st) (fxand (nth 2 st) 61440) -1))
-           (is-aln (and (xat-endswith bname ".aln") (fx> (len bname) 4)))
+           (is-aln (and (xat-src-name-p bname) (fx> (len bname) 4)))
            (is-exp (and (xat-endswith bname ".expected") (fx> (len bname) 9))))
       (cond
         ((not (pairp st))
@@ -2554,7 +2568,7 @@
         (is-aln
          (if (fx= m 32768)
            (xat-rg-classify-rels root (cdr rels) (cons rel files) errs)
-           (xat-rg-classify-rels root (cdr rels) files (cons (cat "non-regular .aln in regress tree: " rel) errs))))
+           (xat-rg-classify-rels root (cdr rels) files (cons (cat "non-regular source in regress tree: " rel) errs))))
         (is-exp
          (if (fx= m 32768)
            (xat-rg-classify-rels root (cdr rels) files errs)

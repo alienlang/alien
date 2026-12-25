@@ -62,7 +62,7 @@
     (print "Alien -> Lean 4 Mechanized Pure AST & Typed Alien-S Extractor")
     (print "")
     (print "Usage: alien-lean [options]")
-    (print "  --file <in.aln>                  Input source file to translate")
+    (print "  --file <in.aln|in.als>           Input source file to translate (.als implies --alien-s)")
     (print "  --out <out.lean>                 Output Lean 4 file path (default: stdout)")
     (print "  --module <Name>                  Lean 4 namespace name (default: AlienExtracted / AlienSExtracted)")
     (print "  --roots <a,b,...>                Extract only these definitions and their callees")
@@ -638,6 +638,10 @@
           (if (not (null werr)) (xal-err werr) 0))
         (progn (xal-write-stdout res) 0)))))
 
+;; True when `p` names a Typed Alien-S source: an exact `.als` extension after a nonempty stem, so `.als` and `d/.als` are not.
+(def- xal-als-path-p (p) -> bool
+  (and (stringp p) (fx> (len p) 4) (string-eq-at p (fx- (len p) 4) ".als") (not (fx= (at p (fx- (len p) 5)) 47))))
+
 ;; Exported `alien-lean` CLI entrypoint dispatching `--help`, `--self-test`, `--alien-s`, `--emit-prelude`, and file extraction.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let* ((argv (sys-argv))
@@ -655,7 +659,7 @@
               ((get opts "self-test")
                (let ((serr (xal-check-self-test-conflicts opts)))
                  (if (not (null serr)) (xal-err serr) (xal-run-self-test opts))))
-              ((get opts "alien-s")
+              ((or (get opts "alien-s") (xal-als-path-p (get opts "file")))
                (cond
                  ((get-or opts "typed" nil) (xal-err "--typed cannot be combined with --alien-s"))
                  ((get-or opts "untyped" nil) (xal-err "--untyped cannot be combined with --alien-s"))

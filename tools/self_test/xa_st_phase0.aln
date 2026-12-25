@@ -678,9 +678,9 @@
 (def- xat-sl-file-cap (p)
   (if (xat-startswith p "lib/") 2000 3000))
 
-;; Report whether a ratchet path is canonical: relative, `.aln`, under src/, tools/ or lib/, with no `./`, `..` or `//`.
+;; Report whether a ratchet path is canonical: relative, `.aln` or `.als`, under src/, tools/ or lib/, with no `./`, `..` or `//`.
 (def- xat-sl-canon-path-p (p)
-  (and (stringp p) (fx> (len p) 4) (xat-endswith p ".aln")
+  (and (stringp p) (fx> (len p) 4) (xat-src-name-p p)
        (or (xat-startswith p "src/") (xat-startswith p "tools/") (xat-startswith p "lib/"))
        (not (xat-contains p "//")) (not (xat-contains p "/./")) (not (xat-contains p ".."))))
 
@@ -1050,8 +1050,8 @@
   (or (and (eq layout 'nested) (xat-startswith p "src/air/rt/x64_tmpl/") (xat-sl-tmpl-shard-p (sub p 20 (len p))))
       (and (eq layout 'flat) (xat-startswith p "src/") (xat-sl-tmpl-shard-p (sub p 4 (len p))))))
 
-;; Split entries into `prefix/name` regular `.aln` files (minus active generated ones), real non-symlink subdirectories,
-;; and fail-closed errors for ANY symlink (file or dir, incl. hidden), failed lstat, or non-regular `.aln` entry (such as FIFOs).
+;; Split entries into `prefix/name` regular `.aln`/`.als` files (minus active generated ones), real non-symlink subdirectories,
+;; and fail-closed errors for ANY symlink (file or dir, incl. hidden), failed lstat, or non-regular source (such as FIFOs).
 ;; Classify pre-order relative paths from `find -P` under policy subtree `abs` (with repo prefix `prefix`, e.g. `"src/"`):
 ;; checks `lstat` on every entry including hidden symlinks, rejecting failed `lstat`, symlinks, and non-regular `.aln` files
 ;; while accepting confirmed empty subdirectories and skipping generated files for the active layout.
@@ -1069,10 +1069,10 @@
          (xat-sl-classify-rels abs prefix (cdr rels) layout files (cons (cat "size-lint lstat failed: " rel) errs)))
         ((fx= m 40960)
          (xat-sl-classify-rels abs prefix (cdr rels) layout files (cons (cat "size-lint symlink forbidden: " rel) errs)))
-        ((xat-endswith bname ".aln")
+        ((xat-src-name-p bname)
          (cond
            ((not (fx= m 32768))
-            (xat-sl-classify-rels abs prefix (cdr rels) layout files (cons (cat "size-lint non-regular .aln: " rel) errs)))
+            (xat-sl-classify-rels abs prefix (cdr rels) layout files (cons (cat "size-lint non-regular source: " rel) errs)))
            ((xat-sl-generated-p rel layout)
             (xat-sl-classify-rels abs prefix (cdr rels) layout files errs))
            (t (xat-sl-classify-rels abs prefix (cdr rels) layout (cons rel files) errs))))
@@ -1097,7 +1097,7 @@
              (bind (fs errs1) (xat-sl-classify-rels abs (cat top "/") (cdr fr) layout acc errs)
                (xat-sl-walk root (cdr tops) layout fs errs1)))))))))
 
-;; Discover every policy-scoped hand-written `.aln` file (src/**, tools/** and lib/**), returning `(values sorted errs)`.
+;; Discover every policy-scoped hand-written `.aln`/`.als` file (src/**, tools/** and lib/**), returning `(values sorted errs)`.
 ;; Reuses the single `src/` traversal to classify `src/air/rt/x64_tmpl/` layout without an extra directory probe.
 (def xat-sl-discover-checked (root) (!fs-ro !exec !try)
   (let* ((sabs (xat-path-join root "src"))
@@ -1129,6 +1129,14 @@
         r
         (xat-sl-read-all root (cdr rels) (cons (cons (car rels) (cdr r)) acc))))))
 
+;; First stem that a list of distinct source paths holds as both `.aln` and `.als`, or nil. `seen` starts empty. The two
+;; need not be neighbours in a sorted list: `b.aln.more.aln` sorts between `b.aln` and `b.als`.
+(def xat-sl-dup-stem (paths seen)
+  (if (null paths)
+    nil
+    (let ((stem (sub (car paths) 0 (fx- (len (car paths)) 4))))
+      (if (has seen stem) stem (xat-sl-dup-stem (cdr paths) (put seen stem t))))))
+
 ;; Phase 0 size ratchet lint (docs/REFACTORING-PLAN.md sections 2.1 and 2.2): nil when every policy-scoped file and
 ;; definition conforms to tools/size_ratchet.sexp, else a summary; fails closed on missing/non-regular/unreadable inputs.
 (def xat-phase0-size-lint (root) (!fs-ro !exec !try)
@@ -1140,21 +1148,22 @@
         (if (not (car rr))
           (cdr rr)
           (bind (paths derrs) (xat-sl-discover-checked root)
-            (if (not (null derrs))
-              (car derrs)
-              (let ((ar (xat-sl-read-all root paths nil)))
-                (if (not (car ar))
-                  (cdr ar)
+            (let ((dup (if (null derrs) (xat-sl-dup-stem paths (map)) nil))
+                  (ar (if (null derrs) (xat-sl-read-all root paths nil) (cons nil (car derrs)))))
+              (cond
+                ((not (null dup)) (cat "size-lint: both .aln and .als exist for " dup))
+                ((not (car ar)) (cdr ar))
+                (t
                   (let ((errs (xat-sl-errs (xat-sl-check (cdr rr) (cdr ar)))))
                     (if (null errs)
                       nil
                       (cat (str (xat-list-len errs)) " violation(s): " (string-join (xat-sl-take errs 8 nil) "; ")
                            (if (fx> (xat-list-len errs) 8) "; ..." "")))))))))))))
 
-;; Strip an optional `src/` prefix and `.aln` suffix from a module path, yielding its bare `xa_*` stem.
+;; Strip an optional `src/` prefix and `.aln`/`.als` suffix from a module path, yielding its bare `xa_*` stem.
 (def- xat-ms-stem (p)
   (let* ((a (if (xat-startswith p "src/") (sub p 4 (len p)) p)))
-    (if (xat-endswith a ".aln") (sub a 0 (fx- (len a) 4)) a)))
+    (if (xat-src-name-p a) (sub a 0 (fx- (len a) 4)) a)))
 
 ;; Map module paths to stems, adding an `xa_` prefix to bare Makefile names.
 (def- xat-ms-stems (ps pfx acc)
@@ -1162,7 +1171,7 @@
     (reverse acc)
     (xat-ms-stems (cdr ps) pfx (if (equal (car ps) "") acc (cons (cat pfx (xat-ms-stem (car ps))) acc)))))
 
-;; Strip `"src/"` prefix and `".aln"` suffix from validated `xamk-parse-addprefix-rhs` paths in order.
+;; Strip `"src/"` prefix and `".aln"`/`".als"` suffix from validated `xamk-parse-addprefix-rhs` paths in order.
 (def- xat-ms-paths-to-stems (paths acc)
   (if (null paths)
     (reverse acc)
@@ -1687,6 +1696,24 @@
       ((xat-sl-any-has errs needle) nil)
       (t (cat label ": expected a violation containing '" needle "', got " (if (null errs) "none" (car errs)))))))
 
+;; `.als` (Typed Alien-S) policy cases: the same caps and ratchet paths as `.aln`, module lists that mix both extensions,
+;; and rejection of one stem under both.
+(def- xat-sl-selfcheck-als ()
+  (let ((rt0 (xat-sl-rt 0 "" "")))
+    (xat-first-err
+      (list
+        (xat-sl-expect "als-fn-long" rt0 (list (cons "src/a.als" (xat-sl-fake-fn "def" "xa-big" 155))) "155")
+        (xat-sl-expect "als-file-long" rt0 (list (cons "lib/a.als" (xat-sl-rep ";; x\n" 2001 nil))) "2001")
+        (if (xat-sl-canon-path-p "lib/a.als") nil "als ratchet path rejected")
+        (if (and (equal (xat-sl-dup-stem (list "lib/a.aln" "lib/b.aln" "lib/b.als") (map)) "lib/b")
+                 (equal (xat-sl-dup-stem (list "lib/b.aln" "lib/b.aln.more.aln" "lib/b.als") (map)) "lib/b")
+                 (equal (xat-sl-dup-stem (list "lib/b.aln" "lib/b.aln.aln" "lib/b.als") (map)) "lib/b")
+                 (null (xat-sl-dup-stem (list "lib/a.aln" "lib/b.aln.aln" "lib/b.als" "lib/c.aln" "src/a.als") (map))))
+          nil "als duplicate stem check")
+        (if (and (equal (xamk-parse-addprefix-rhs "$(addprefix src/,ir/a.als b.aln)" "src/xa_" "src/") (list "src/ir/a.als" "src/b.aln"))
+                 (null (xamk-parse-addprefix-rhs "$(addprefix src/,a.aln a.als)" "src/xa_" "src/")))
+          nil "als module list parse")))))
+
 ;; Ratchet schema fixtures: modified caps, unknown forms, duplicates, non-canonical paths, bad limits and scopes.
 (def- xat-sl-selfcheck-schema ()
   (let* ((ok (list (cons "src/a.aln" "(def a () 1)\n")))
@@ -2159,6 +2186,7 @@
         (if (null (xat-ms-diff (list "a" "b") (list "a") 0)) "modlist diff missed a dropped module" nil)
         (xat-sl-selfcheck-schema)
         (xat-sl-selfcheck-caps)
+        (xat-sl-selfcheck-als)
         (xat-sl-selfcheck-scan)
         (xat-irvp-selfcheck)))))
 
@@ -2228,8 +2256,9 @@
              (sl-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sl")) (not (null es)))))
              (sld-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "sld")) (not (null es)))))
              (slh-e (and setup-ok (bind (_f es) (xat-sl-discover-checked (xat-path-join td "slh")) (not (null es)))))
-             (sl-ok (and setup-ok (bind (fs es) (xat-sl-discover-checked (xat-path-join td "slok"))
-                      (and (null es) (equal fs (list "lib/l.aln" "src/sub/a.aln" "tools/t.aln"))))))
+             (sl-ok (and setup-ok (fx= (car (sys-exec (list "cp" (xat-path-join td "slok/tools/t.aln") (xat-path-join td "slok/tools/u.als")) "")) 0)
+                         (bind (fs es) (xat-sl-discover-checked (xat-path-join td "slok"))
+                           (and (null es) (equal fs (list "lib/l.aln" "src/sub/a.aln" "tools/t.aln" "tools/u.als"))))))
              (et-ok (and setup-ok
                          (fx= (car (sys-exec (list "/bin/sh" "-c"
                                "set -e; mkdir -p \"$1/et/src/air/rt/x64_tmpl\"; for s in core num data sys sb par pal; do echo x > \"$1/et/src/xa_air_rt_x64_tmpl_$s.aln\"; done" "_" td) "")) 0)

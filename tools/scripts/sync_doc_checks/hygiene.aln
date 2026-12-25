@@ -2744,7 +2744,7 @@
             (let ((pr (sdh-smc-parse-int-loop s st end-num 0 nil)))
               (if (null pr) -1 (car pr))))))))
 
-  ;; Counts regular .aln files recursively under abs-dir, returning (cons count errs-rev).
+  ;; Counts regular .aln/.als files recursively under abs-dir, returning (cons count errs-rev).
   (def- sdh-smc-count-dir-loop ((root str) (rel-dir str) (abs-dir str) (ents (list str))
                                 (cnt i64) (errs-rev (list str))) -> (pair i64 (list str)) (!fs-ro !try)
     (if (null ents)
@@ -2769,7 +2769,7 @@
                    (let ((sub (sdh-smc-count-dir-loop root c-rel c-abs sub-ents 0 nil)))
                      (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents)
                        (fx+ cnt (car sub)) (append (cdr sub) errs-rev))))))
-              ((and (fx= (fxand (nth 2 st) 61440) 32768) (s/ends-with e ".aln"))
+              ((and (fx= (fxand (nth 2 st) 61440) 32768) (or (s/ends-with e ".aln") (s/ends-with e ".als")))
                (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) (fx+ cnt 1) errs-rev))
               (t (sdh-smc-count-dir-loop root rel-dir abs-dir (cdr ents) cnt errs-rev))))))))
 
@@ -2800,7 +2800,7 @@
                    (let ((sub (sdh-smc-count-dir-loop root rel abs sub-ents 0 nil)))
                      (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt
                        (put cmap (cat e "/") (car sub)) (append (cdr sub) errs-rev))))))
-              ((and (fx= (fxand (nth 2 st) 61440) 32768) (s/starts-with e "os") (s/ends-with e ".aln"))
+              ((and (fx= (fxand (nth 2 st) 61440) 32768) (s/starts-with e "os") (or (s/ends-with e ".aln") (s/ends-with e ".als")))
                (sdh-smc-scan-lib-loop root lib-abs (cdr ents) (fx+ os-cnt 1) cmap errs-rev))
               (t (sdh-smc-scan-lib-loop root lib-abs (cdr ents) os-cnt cmap errs-rev))))))))
 

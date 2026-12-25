@@ -1666,7 +1666,9 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 
 ### Mode Flags
 
-- **`--file <path>`:** Input `.aln` source file to compile, execute, verify, render, format, or extract.
+- **`--file <path>`:** Input `.aln` or `.als` source file to compile, execute, verify, render, format, or extract. `.als`
+  marks [Typed Alien-S](alien-s.md#source-files-aln-and-als) and implies `--alien-s` with `--out-obj`, `--out-bin` or
+  `--lean`; every other mode treats the two extensions alike.
 - **`--aln-manifest <path>`:** Manifest file listing `.aln` sources to compile, instead of `--file`.
 - **`--assemble [dir]`:** Writes all compiler modules from `<dir>` to `<dir>/xa_compiler_all.aln` (`dir`
   defaults to `.`), in the same order and byte format as `make assemble`. Use `make assemble` inside the
@@ -1699,7 +1701,7 @@ The unified driver ([`tools/xa_cli.aln`](../tools/xa_cli.aln)) wraps compilation
 - **`--no-macro-cache`:** Bypass both tiers of the [macro expansion cache](#macro-expansion-cache).
 - **`--emit-air`:** Emit verified AIR-H IR for `--file` (stdout or `--out <path>`).
 - **`--emit-air-l`:** Emit verified AIR-L IR for `--file` (stdout or `--out <path>`).
-- **`--setup-git-diff <alien-h\|py\|js\|ts\|rust\|go\|erl>`:** Configure Git `diff.alien.textconv` + `.gitattributes` atomically.
+- **`--setup-git-diff <alien-h\|py\|js\|ts\|rust\|go\|erl>`:** Configure Git `diff.alien.textconv` + `.gitattributes` atomically for `*.aln` and `*.als`.
 
 ### Target, Optimization, Verification & Output Flags
 
@@ -1987,7 +1989,8 @@ Freestanding compilation (`--target x86-64-none`, `--target aarch64-none`, `--ta
 [`alien-s-freestanding-lean-design.md`](designs/compiler/alien-s-freestanding-lean-design.md)):
 
 - **Freestanding / native Typed Alien-S compile flags (`--target *-none` or `--alien-s --out-obj`):**
-  - **`--alien-s`:** Explicit Typed Alien-S mode (implied on freestanding `*-none` targets; enables
+  - **`--alien-s`:** Explicit Typed Alien-S mode (implied on freestanding `*-none` targets, and when `--file` ends in
+    `.als` and `--out-obj`, `--out-bin` or `--lean` is given; enables
     zero-GC/zero-UND native `.o` emission on Apple Mach-O64 targets `aarch64-apple-{darwin,ios,ios-sim}`
     with `--minos`/`--sdk-version`, ELF64 targets `aarch64-linux-android` with `--android-api` /
     `aarch64-linux` / `x86-64-linux`, and LLVM Wasm32 relocatable `.o` on `wasm32-none`, where `--lib` and
@@ -2494,7 +2497,7 @@ Change detection hashes both the source `.aln` file and `build/alien-render` int
 
 ### Git Human-Readable Diffs (`--setup-git-diff`)
 
-Configure Git so `git diff` renders `.aln` changes in Alien-H, Python, JS, TS, Rust, Go, or Erlang automatically:
+Configure Git so `git diff` renders `.aln` and `.als` changes in Alien-H, Python, JS, TS, Rust, Go, or Erlang automatically:
 
 ```bash
 build/alien --setup-git-diff alien-h --dry-run   # preview config + .gitattributes changes
@@ -2606,7 +2609,7 @@ All 17 native tools are written in pure-by-default Alien, compile to zero-libc s
     `--import-prelude`, `--lean <path>`, `--jobs <1..16>` (default `12`, capped at 8 or 12 by CPU affinity),
     `--stats`, `--self-test`.
   - **Typed Alien-S Extraction Flags (`--alien-s`):** Direct mechanized Typed Alien-S -> Init-only Lean 4
-    extractor (`AlienSModel`): `--alien-s`, `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`,
+    extractor (`AlienSModel`): `--alien-s` (implied when `--file` ends in `.als`), `--file <in.aln>` + repeatable `--quoted-def <d1,d2,...>`,
     repeatable `--source <path[:defs]>`, `--standalone-leaves`, `--roots <a,b,...>`, `--out <out.lean>`,
     `--module <Name>` (default `AlienSExtracted`), `--emit-prelude`, `--import-prelude`,
     `--prelude-module <Mod>`, `--mmio-model <trace|ram>`, `--isa-oracle <x86-64|aarch64>`,

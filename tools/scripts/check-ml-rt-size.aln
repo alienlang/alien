@@ -212,6 +212,8 @@
         (t (aln-ast-ptx-loop rest acc has-ptx "" 0 0))))))
 ;; Returns the directory prefix of `rel` before the last `/`, or `""` for top-level files under `ext/ml/`.
 (def- aln-rel-dir ((rel str)) -> str (let ((d (sh/dirname rel))) (if (or (equal d ".") (equal d "")) "" d)))
+;; True when `rel` names Alien source: `.aln`, or `.als` for Typed Alien-S.
+(def- aln-src-p ((rel str)) -> bool (or (s/ends-with rel ".aln") (s/ends-with rel ".als")))
 ;; Converts an Alien module import symbol (e.g. `ml.cuda_ptx_util`) into its relative `.aln` file path.
 (def- aln-imp-to-rel-loop ((s str) (i i64) (n i64) (acc (list str))) -> str (if (fx>= i n)
     (cat (string-join (reverse acc) "") ".aln")
@@ -237,7 +239,7 @@
         (t (aln-extract-mods-wl rest mods imps seen))))))
 ;; Classifies file `(rel, src)` using local `#include "..."` map `file-map` and memoized `inc-cache`, returning `(list kind ptx-bytes own-lit-bytes has-ptx contrib-map new-inc-cache aln-mod-info)`: - `0`: valid Pure-Alien `.aln` (`<= 1 MiB`, parses cleanly, proper-list AST, `valid-aln-forms-p`, no direct PTX) -> exempt UNLESS connected via compiler-exact `ext/ml/**` `.aln` `(import ...)` graph to a PTX emitter. - `1`: valid Pure-Alien `.aln` PTX emitter (same strict structural checks, `has-ast-ptx = t`) -> dedicated emitter budget. - `2`: non-`.aln` file, or failed/suspect/malformed/oversized `.aln` -> full non-`.aln` C/C++ polyglot scrutiny (preserving `aln-mod-info` whenever the `.aln` file parsed cleanly so its imported helpers are still seeded!).
 (def- classify-file-ptx ((rel str) (src str) (file-map (map str str)) (inc-cache (map str any))) -> (list any)
-  (if (not (s/ends-with rel ".aln")) (let ((pr (ptx/ptx-bytes-with-includes rel src file-map inc-cache)))
+  (if (not (aln-src-p rel)) (let ((pr (ptx/ptx-bytes-with-includes rel src file-map inc-cache)))
       (list 2 (nth 0 pr) (nth 1 pr) (nth 2 pr) (nth 3 pr) (nth 4 pr) nil))
     (let* ((n (len src)) (within-aln-cap (fx<= n 1048576))
            (body (if (and within-aln-cap (fx>= n 2) (fx= (byte src 0) 35) (fx= (byte src 1) 33))
@@ -283,13 +285,13 @@
 (def- preflight-size-cap ((rel str)) -> (pair i64 bool) (let ((tb (tracked-budget-of rel (tracked-budgets)))) (cond
       ((fx>= tb 0) (cons tb nil))
       ((top-header-p rel) (cons (all-headers-budget) nil))
-      ((s/ends-with (ptx/ascii-lower rel) ".aln") (cons (all-non-aln-non-flat-h-budget) t))
+      ((aln-src-p (ptx/ascii-lower rel)) (cons (all-non-aln-non-flat-h-budget) t))
       (t (cons (max-untracked-non-flat-h-budget) nil)))))
 ;; Reads one regular file at `full`.
 (def- inspect-reg-file ((rel str) (full str) (sz i64) (files (list (pair str any))) (rfails i64))
   -> (pair (list (pair str any)) i64) (!io !fs-ro !try)
   (let* ((cr (preflight-size-cap rel)) (cap (car cr)) (is-aln-cap (cdr cr))) (if (fx> sz cap) (if is-aln-cap
-        (progn (print (cat "[FAIL] " rel ": .aln source exceeds preflight parser ceiling (" (s/fmt-commas sz)
+        (progn (print (cat "[FAIL] " rel ": Alien source exceeds preflight parser ceiling (" (s/fmt-commas sz)
                            " B / budget " (s/fmt-commas cap) " B)"))
                (cons files (fx+ rfails 1)))
         (cons (cons (cons rel (cons 'preflight sz)) files) rfails))
@@ -464,7 +466,7 @@
            (all-rows (append-ptx-aln-rows alns ptx-set rows)))
       (cons (finalize-classified-rows all-rows gcon ptx-set nil) (cdr pr)))
     (let* ((f (car files)) (rel (car f)) (src-or-pf (cdr f))) (if (pairp src-or-pf)
-        (let ((nov (if (s/ends-with (ptx/ascii-lower rel) ".aln") (put ov-alns rel (cdr src-or-pf)) ov-alns)))
+        (let ((nov (if (aln-src-p (ptx/ascii-lower rel)) (put ov-alns rel (cdr src-or-pf)) ov-alns)))
           (classify-collected-files (cdr files) file-map lib-dir inc-cache gcon
                                     (cons (list rel (cdr src-or-pf) 0 0 nil nil) rows) alns nov rfails))
         (let* ((src src-or-pf) (cls (classify-file-ptx rel src file-map inc-cache)) (kind (nth 0 cls))
@@ -474,7 +476,7 @@
                (ngcon (merge-contrib-maps (nth 4 cls) gcon))
                (nc (nth 5 cls))
                (mi (nth 6 cls))
-               (nov (if (and (s/ends-with rel ".aln") (fx> (len src) 1048576)) (put ov-alns rel (len src)) ov-alns)))
+               (nov (if (and (aln-src-p rel) (fx> (len src) 1048576)) (put ov-alns rel (len src)) ov-alns)))
           (cond ((fx= ptx-b -5)
              (print (cat "[FAIL] " rel ": PTX frontier state ceiling (> 256 states) exceeded (fail-closed)"))
              (classify-collected-files (cdr files) file-map lib-dir nc ngcon rows alns nov (fx+ rfails 1)))

@@ -437,7 +437,7 @@
   (or (xamk-ident-p c) (fx= c 46) (fx= c 45)))
 
 ;; True iff every path segment of `tok` uses `[A-Za-z0-9_.-]` only, has no `..`, no empty/dot-prefixed segment,
-;; no bare `.aln` basename, and `/` only when `allow-slash` is true.
+;; no bare `.aln` or `.als` basename, and `/` only when `allow-slash` is true.
 (def- xamk-valid-tok-segs ((s str) (i i64) (n i64) (seg-start i64) (prev-dot bool) (allow-slash bool)) -> bool
   (cond
     ((fx> i n) t)
@@ -455,19 +455,20 @@
          nil
          (xamk-valid-tok-segs s (fx+ i 1) n seg-start (fx= b 46) allow-slash))))))
 
-;; Validate non-empty literal `.aln` module tokens under `pfx`, rejecting invalid segments or duplicate full paths.
+;; Validate non-empty literal `.aln` or `.als` module tokens under `pfx`, rejecting invalid segments and any full path
+;; repeated under either extension.
 (def- xamk-check-toks ((toks (list str)) (pfx str) (allow-slash bool) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null toks)
     (reverse acc)
     (let* ((tok (car toks)) (full (cat pfx tok)))
-      (if (or (not (xamk-ends-with tok ".aln"))
+      (if (or (not (or (xamk-ends-with tok ".aln") (xamk-ends-with tok ".als")))
               (not (xamk-valid-tok-segs tok 0 (len tok) 0 nil allow-slash))
-              (has seen full))
+              (has seen (sub full 0 (fx- (len full) 4))))
         nil
-        (xamk-check-toks (cdr toks) pfx allow-slash (put seen full t) (cons full acc))))))
+        (xamk-check-toks (cdr toks) pfx allow-slash (put seen (sub full 0 (fx- (len full) 4)) t) (cons full acc))))))
 
 ;; Strictly parse a literal `$(addprefix <pfx-xa>,...)` or `$(addprefix <pfx-sub>,...)` RHS with zero nested
-;; `$`/`(`/`)`, valid non-empty `.aln` path segments, and zero duplicates. Returns ordered full paths or nil.
+;; `$`/`(`/`)`, valid non-empty `.aln` or `.als` path segments, and zero duplicates. Returns ordered full paths or nil.
 (def xamk-parse-addprefix-rhs ((rhs str) (pfx-xa str) (pfx-sub str)) -> (list str)
   (let* ((open-xa (cat "$(addprefix " pfx-xa ","))
          (open-sub (cat "$(addprefix " pfx-sub ","))

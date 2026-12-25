@@ -1550,8 +1550,8 @@
 ;; True when rel is a Python source file (case-insensitive).
 (def- py-file-p ((rel str)) -> bool (s/ends-with (string-downcase rel) ".py"))
 
-;; True when rel is an Alien source file (case-insensitive).
-(def- aln-file-p ((rel str)) -> bool (s/ends-with (string-downcase rel) ".aln"))
+;; True when rel is an Alien or Typed Alien-S source file (case-insensitive).
+(def- aln-file-p ((rel str)) -> bool (has-ext-p (string-downcase rel) (list ".aln" ".als")))
 
 ;; True when C-family file should count non-PTX encoded literals toward the aggregate smuggling cap.
 (def- count-c-enc-p ((rel str)) -> bool

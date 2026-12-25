@@ -1618,7 +1618,7 @@
       (:fail-out (cli-bin "--compiler" comp "--file" p-fsro "--caps" "none" "--json")
        ("\"ok\":false" "\"kind\":\"capability_error\"") "Phase10E --json capability_error")
       (:ok (cli-bin "--setup-git-diff" "py" "--dry-run" "--json")
-       ("\"ok\":true" "diff.alien.textconv" "\"attr\":\"*.aln diff=alien\"") "Phase10E --setup-git-diff --dry-run --json")
+       ("\"ok\":true" "diff.alien.textconv" "\"attr\":\"*.aln diff=alien\"" "\"attr_als\":\"*.als diff=alien\"") "Phase10E --setup-git-diff --dry-run --json")
       (:fail (cli-bin "--lisp-file-arg" p-pure) ("unknown argument") "Phase10E CLI rejects removed --lisp-file-arg")
       (:fail (cli-bin "--lisp-manifest" p-pure) ("unknown argument") "Phase10E CLI rejects removed --lisp-manifest")
       (:fail (cli-bin "--jit-lisp" p-pure) ("unknown argument") "Phase10E CLI rejects removed --jit-lisp")

@@ -1,0 +1,336 @@
+#!/usr/bin/env -S alien-run --lib-dir lib
+;;; tests/multi_target/alien_s_als_tooling_test.aln -- `.als` (Typed Alien-S) is accepted wherever `.aln` is.
+;;;
+;;; Every case compares a `.als` file with a byte-identical `.aln` twin, both created in a private temporary directory:
+;;;   1. alien: --alien-s is implied for --out-obj, --out-bin and --lean, explicit flags still work, hosted modes and
+;;;      diagnostics are unchanged, and `.aln` never gains the implied mode.
+;;;   2. alien-run, alien-fmt, alien-render, alien-verify, alien-ir-verify, alien-lean and the .xao cache.
+;;;   3. alien-lsp: diagnostics, hover, completion and formatting of a `.als` document.
+;;;   4. sync-doc-links and loc_hygiene on trees holding `.als` files. Phase 0 (`alien-test --only 0`) carries the
+;;;      size-lint, module-list and duplicate-stem cases.
+;;; Needs the tools of `make tools`. A missing one prints [SKIP] and fails the suite, so no case can go unchecked.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Running totals of one suite.
+(struct Tally (pass i64) (fail i64) (skip i64))
+
+;; Record and print one check; detail is printed only on failure.
+(def- check ((t Tally) (label str) (ok bool) (detail str)) -> Tally !io
+  (if ok
+    (progn (print (cat "[PASS] " label)) (make-tally (fx+ (tally-pass t) 1) (tally-fail t) (tally-skip t)))
+    (progn (print (cat "[FAIL] " label ": " (sub detail 0 (if (fx< (len detail) 1200) (len detail) 1200))))
+           (make-tally (tally-pass t) (fx+ (tally-fail t) 1) (tally-skip t)))))
+
+;; Record and print one skipped group.
+(def- skip ((t Tally) (label str)) -> Tally !io
+  (progn (print (cat "[SKIP] " label ": tool not found")) (make-tally (tally-pass t) (tally-fail t) (fx+ (tally-skip t) 1))))
+
+;; Repository-relative path of a built tool.
+(def- tool ((name str)) -> str (cat "./build/" name))
+
+;; Exit code and combined output of argv.
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-timeout 300 nil argv "")))
+    (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; True when argv exits 0.
+(def- ok-p ((r (pair i64 str))) -> bool (fx= (car r) 0))
+
+;; True when argv failed and printed needle.
+(def- fails-with-p ((r (pair i64 str)) (needle str)) -> bool
+  (and (not (fx= (car r) 0)) (s/contains (cdr r) needle)))
+
+;; Contents of p, or a marker no tool writes when it is missing.
+(def- slurp ((p str)) -> str (!fs-ro !try) (sh/read-file-or p "<missing>"))
+
+;; True when both files exist and hold the same bytes.
+(def- same-p ((a str) (b str)) -> bool (!fs-ro !try)
+  (and (sh/file-p a) (sh/file-p b) (equal (slurp a) (slurp b))))
+
+;; Write text as d/stem.als and its twin d/stem.aln.
+(def- twins ((d str) (stem str) (text str)) -> nil !fs
+  (progn (write-file (cat d "/" stem ".als") text) (write-file (cat d "/" stem ".aln") text) nil))
+
+;; A leaf only Typed Alien-S accepts (`return` and `while` are not hosted forms).
+(def- leaf-text () -> str
+  ";; Sums the bytes of xs.\n(def sum_bytes ((xs (slice u8))) -> i64\n  (let* ((i i64 0)\n         (acc i64 0))\n    (while (< i (len xs))\n      (set! acc (+ acc (at xs i)))\n      (set! i (+ i 1)))\n    (return acc)))\n")
+
+;; A small pure hosted program.
+(def- hosted-text () -> str
+  ";; Doubles a small x.\n(def twice ((x i64)) -> i64\n  (if (and (> x -1000) (< x 1000))\n    (* x 2)\n    0))\n\n;; Entry.\n(def main () -> i64\n  (twice 21))\n")
+
+;; Compile in to the object d/out with extra flags.
+(def- obj ((d str) (in str) (out str) (more (list str))) -> (pair i64 str) !exec
+  (run (append (list (tool "alien") "--file" in "--out-obj" (cat d "/" out)) more)))
+
+;; Implied and explicit Typed Alien-S compilation on each target family.
+(def- compile-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((al (tool "alien")) (als (cat d "/leaf.als")) (aln (cat d "/leaf.aln"))
+         (_w (twins d "leaf" (leaf-text)))
+         (r1 (obj d als "imp.o" nil))
+         (r2 (obj d als "exp.o" (list "--alien-s")))
+         (r3 (obj d aln "aln.o" (list "--alien-s")))
+         (t1 (check t0 ".als implies --alien-s for --out-obj" (and (ok-p r1) (same-p (cat d "/imp.o") (cat d "/aln.o"))) (cdr r1)))
+         (t2 (check t1 "explicit --alien-s on .als writes the same object" (and (ok-p r2) (ok-p r3) (same-p (cat d "/exp.o") (cat d "/aln.o"))) (cat (cdr r2) (cdr r3))))
+         (r4 (obj d aln "no.o" nil))
+         (t3 (check t2 ".aln without --alien-s stays hosted" (fails-with-p r4 "Invalid let* binding") (cdr r4)))
+         (r5 (obj d als "vir.o" (list "--verify-ir")))
+         (r6 (obj d aln "vir2.o" (list "--alien-s" "--verify-ir")))
+         (t4 (check t3 ".als --out-obj --verify-ir" (and (ok-p r5) (ok-p r6) (same-p (cat d "/vir.o") (cat d "/vir2.o"))) (cat (cdr r5) (cdr r6))))
+         (v1 (obj d als "vf.o" (list "--verify-ir" "--ir-verify-bin" "/bin/false")))
+         (v2 (obj d als "vt.o" (list "--verify-ir" "--ir-verify-bin" "/bin/true")))
+         (t4b (check t4 ".als --verify-ir fails when the verifier rejects the leaf" (and (not (ok-p v1)) (ok-p v2) (not (sh/exists-p (cat d "/vf.o")))) (cat (cdr v1) (cdr v2))))
+         (t5 (target-checks d (list "x86-64-none" "aarch64-none" "aarch64-linux" "aarch64-apple-darwin" "wasm32-none") t4b))
+         (r7 (run (list al "--file" als "--target" "x86-64-none" "--out-bin" (cat d "/a.bin"))))
+         (r8 (run (list al "--file" aln "--target" "x86-64-none" "--out-bin" (cat d "/b.bin"))))
+         (t6 (check t5 ".als --out-bin on a freestanding target" (and (ok-p r7) (ok-p r8) (same-p (cat d "/a.bin") (cat d "/b.bin"))) (cat (cdr r7) (cdr r8))))
+         (r9 (obj d als "lib.o" (list "--lib"))))
+    (check t6 ".als rejects hosted --lib instead of guessing" (fails-with-p r9 "does not support --lib") (cdr r9))))
+
+;; `.als` with only --target writes the object `.aln` writes with --alien-s.
+(def- target-checks ((d str) (tgts (list str)) (t Tally)) -> Tally (!io !fs-ro !exec !try)
+  (if (null tgts) t
+    (let* ((al (tool "alien")) (tgt (car tgts)) (none (s/ends-with tgt "-none"))
+           (h (run (list al "--target" tgt "--file" (cat d "/leaf.aln") "--out-obj" (cat d "/th.o"))))
+           (a (run (list al "--target" tgt "--file" (cat d "/leaf.als") "--out-obj" (cat d "/ta.o"))))
+           (b (run (list al "--alien-s" "--target" tgt "--file" (cat d "/leaf.aln") "--out-obj" (cat d "/tb.o")))))
+      (target-checks d (cdr tgts)
+        (check t (cat ".als object equals .aln on " tgt (if none "" ", where .aln needs --alien-s")) (and (ok-p a) (ok-p b) (if none (ok-p h) (not (ok-p h))) (same-p (cat d "/ta.o") (cat d "/tb.o"))) (cat (cdr a) (cdr b)))))))
+
+;; Compile d/f as a hosted program and call main.
+(def- run-main ((d str) (f str)) -> (pair i64 str) !exec
+  (run (list (tool "alien") "--file" (cat d "/" f) "--run" "main")))
+
+;; Hosted modes treat both extensions alike, and diagnostics keep the `.als` path and source snippet.
+(def- hosted-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((al (tool "alien")) (_w (twins d "prog" (hosted-text)))
+         (_e (twins d "terr" "(def f ((x i64)) -> str\n  x)\n(def main () -> str\n  (f 1))\n"))
+         (_s (twins d "script" "(def xa-cli-main () -> i64 !io\n  (progn (print \"script ran\") 0))\n"))
+         (r1 (run-main d "prog.als")) (r2 (run-main d "prog.aln"))
+         (t1 (check t0 "alien --run main on .als equals .aln" (and (ok-p r1) (ok-p r2) (s/ends-with (cdr r1) "\n42\n") (s/ends-with (cdr r2) "\n42\n")) (cat (cdr r1) (cdr r2))))
+         (e1 (run-main d "terr.als")) (e2 (run-main d "terr.aln"))
+         (t2 (check t1 "type error on .als keeps the source span"
+                    (and (fails-with-p e1 "terr.als:1:") (s/contains (cdr e1) "1 | (def f") (equal (s/replace-all (cdr e1) "terr.als" "terr.aln") (cdr e2)))
+                    (cat (cdr e1) (cdr e2))))
+         (r3 (run (list (tool "alien-run") "--cache-dir" (cat d "/rc") (cat d "/script.als"))))
+         (t3 (check t2 "alien-run runs a .als script" (and (ok-p r3) (equal (cdr r3) "script ran\n")) (cdr r3)))
+         (x1 (run (list al "--file" (cat d "/prog.als") "--out-elf" (cat d "/prog.elf"))))
+         (x2 (run (list (cat d "/prog.elf") "--call" "main")))
+         (t4 (check t3 "hosted --out-elf on .als" (and (ok-p x1) (s/contains (cdr x2) "42")) (cat (cdr x1) (cdr x2))))
+         (g (run (list al "--setup-git-diff" "py" "--dry-run" "--render-bin" "/bin/true"))))
+    (check t4 "--setup-git-diff covers both extensions" (and (ok-p g) (s/contains (cdr g) "*.aln diff=alien") (s/contains (cdr g) "*.als diff=alien")) (cdr g))))
+
+;; Lean extraction: the CLI passthrough and alien-lean both imply --alien-s.
+(def- lean-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (if (not (sh/exec-p (tool "alien-lean"))) (skip t0 "alien-lean")
+    (let* ((al (tool "alien")) (ln (tool "alien-lean")) (als (cat d "/leaf.als")) (aln (cat d "/leaf.aln"))
+           (r0 (run (list ln "--alien-s" "--file" aln "--out" (cat d "/ref.lean"))))
+           (r1 (run (list al "--lean" "--file" als "--out" (cat d "/a.lean"))))
+           (r2 (run (list ln "--file" als "--out" (cat d "/b.lean"))))
+           (t1 (check t0 "alien --lean on .als extracts Typed Alien-S" (and (ok-p r0) (ok-p r1) (same-p (cat d "/ref.lean") (cat d "/a.lean"))) (cat (cdr r0) (cdr r1))))
+           (t2 (check t1 "alien-lean on .als extracts Typed Alien-S" (and (ok-p r2) (same-p (cat d "/ref.lean") (cat d "/b.lean"))) (cdr r2)))
+           (r3 (run (list ln "--file" als "--typed" "--import-prelude")))
+           (t3 (check t2 "alien-lean --typed on .als is rejected" (fails-with-p r3 "cannot be combined with --alien-s") (cdr r3)))
+           (r4 (run (list al "--lean" "--file" (cat d "/prog.aln") "--out" (cat d "/p.lean")))))
+      (check t3 "alien --lean on .aln still extracts hosted Alien" (and (ok-p r4) (not (s/contains (slurp (cat d "/p.lean")) "AlienSModel"))) (cdr r4)))))
+
+;; Formatter: check, print and in-place modes.
+(def- fmt-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (if (not (sh/exec-p (tool "alien-fmt"))) (skip t0 "alien-fmt")
+    (let* ((fm (tool "alien-fmt"))
+           (_w (twins d "messy" "(def g ((x i64)) -> i64 (let ((y (+ x 1))) (let ((z (* y 2))) z)))\n"))
+           (r1 (run (list fm "--check" (cat d "/leaf.als") (cat d "/leaf.aln"))))
+           (t1 (check t0 "alien-fmt --check accepts formatted .als" (ok-p r1) (cdr r1)))
+           (r2 (run (list fm "--check" (cat d "/messy.als"))))
+           (t2 (check t1 "alien-fmt --check reports unformatted .als" (not (ok-p r2)) (cdr r2)))
+           (r3 (run (list fm "-i" (cat d "/messy.als") (cat d "/messy.aln"))))
+           (t3 (check t2 "alien-fmt -i formats .als like .aln" (and (ok-p r3) (same-p (cat d "/messy.als") (cat d "/messy.aln")) (s/contains (slurp (cat d "/messy.als")) "let*")) (cdr r3)))
+           (r4 (run (list (tool "alien") "--file" (cat d "/messy.als") "--fmt-check"))))
+      (check t3 "alien --fmt-check on .als" (ok-p r4) (cdr r4)))))
+
+;; Output of a run without what may differ between twins: the extension and timings.
+(def- norm ((x str)) -> str !exec
+  (at (sh/exec-timeout 60 nil (list "sed" "-E" "s/prog\\.als/prog.aln/g; s/[0-9.]+ ms/T ms/g; s/ms=[0-9.]+/ms=T/g") x) 1))
+
+;; Tools that read one hosted file: exit code, required success marker, normalized output and any output file must match.
+(def- reader-checks ((d str) (rows (list (vec any))) (t Tally)) -> Tally (!io !fs-ro !exec !try)
+  (if (null rows) t
+    (let* ((row (car rows)) (name (at row 0)) (mk (at row 1)) (mark (at row 3)))
+      (reader-checks d (cdr rows)
+        (if (not (sh/exec-p (tool name))) (skip t name)
+          (let ((a (run (funcall mk (cat d "/prog.als")))) (b (run (funcall mk (cat d "/prog.aln")))))
+            (check t (cat (at row 2) " on .als equals .aln")
+                   (and (ok-p a) (ok-p b) (equal (norm (cdr a)) (norm (cdr b)))
+                        (s/contains (cdr a) mark)
+                        (or (not (equal name "alien-opt"))
+                            (and (same-p (cat d "/prog.als.opt") (cat d "/prog.aln.opt"))
+                                 (s/contains (slurp (cat d "/prog.als.opt")) "twice"))))
+                   (cat (cdr a) (cdr b)))))))))
+
+;; Rendered text of `.als` and `.aln` twins must match exactly.
+(def- render-checks ((d str) (langs (list str)) (t Tally)) -> Tally (!io !fs-ro !exec !try)
+  (cond
+    ((null langs) t)
+    ((not (sh/exec-p (tool "alien-render"))) (skip t "alien-render"))
+    (t
+     (let ((a (run (list (tool "alien") "--file" (cat d "/prog.als") "--render" (car langs))))
+           (b (run (list (tool "alien-render") "--file" (cat d "/prog.aln") "--lang" (car langs)))))
+       (render-checks d (cdr langs)
+         (check t (cat "render " (car langs) " of .als equals .aln") (and (ok-p a) (ok-p b) (equal (cdr a) (cdr b))) (cat (cdr a) (cdr b))))))))
+
+;; Build src through the cache d/xc into d/out.
+(def- xao-build ((d str) (src str) (out str)) -> (pair i64 str) !exec
+  (run (list (tool "alien") "--file" src "--xao-cache" (cat d "/xc") "--out-elf" (cat d "/" out))))
+
+;; Incremental cache: cold and warm builds agree, and an edited `.als` source is rebuilt, never served stale.
+(def- xao-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (if (not (sh/exec-p (tool "alien-link"))) (skip t0 "alien-link")
+    (let* ((src (cat d "/xprog.als")) (_w (write-file src (hosted-text)))
+           (r1 (xao-build d src "x1")) (r2 (xao-build d src "x2"))
+           (t1 (check t0 ".xao cold and warm builds of .als agree" (and (ok-p r1) (ok-p r2) (same-p (cat d "/x1") (cat d "/x2"))) (cat (cdr r1) (cdr r2))))
+           (o1 (run (list (cat d "/x1") "--call" "main")))
+           (_e (write-file src (s/replace-all (hosted-text) "21" "50")))
+           (r3 (xao-build d src "x3")) (o3 (run (list (cat d "/x3") "--call" "main"))))
+      (check t1 ".xao rebuilds an edited .als" (and (ok-p r3) (s/contains (cdr o1) "42") (s/contains (cdr o3) "100")) (cat (cdr r3) (cdr o1) (cdr o3))))))
+
+;; True when building d/same.<ext> through the shared cache and calling main prints v.
+(def- same-stem-p ((d str) (ext str) (v str)) -> bool (!fs-ro !exec !try)
+  (and (ok-p (xao-build d (cat d "/same." ext) (cat "same_" ext)))
+       (equal (cdr (run (list (cat d "/same_" ext) "--call" "main"))) (cat v "\n"))))
+
+;; One stem under both extensions shares a cache directory without sharing results, cold and warm.
+(def- stem-checks ((d str) (t Tally)) -> Tally (!io !fs !exec !try)
+  (if (not (sh/exec-p (tool "alien-link"))) (skip t "alien-link")
+    (progn
+      (write-file (cat d "/same.aln") "(def main () -> i64\n  11)\n")
+      (write-file (cat d "/same.als") "(def main () -> i64\n  22)\n")
+      (check t ".xao keeps same.aln and same.als apart"
+             (and (same-stem-p d "aln" "11") (same-stem-p d "als" "22") (same-stem-p d "aln" "11") (same-stem-p d "als" "22")) "wrong result or failed build"))))
+
+;; `.als` alone is a dotfile, not an extension, however the path is spelled.
+(def- dotfile-checks ((d str) (t Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((_w (write-file (cat d "/.als") (leaf-text)))
+         (r1 (run (list "/bin/sh" "-c" "r=$PWD; cd \"$1\" || exit 9; for f in .als ./.als \"$1/.als\"; do \"$r/build/alien\" --file \"$f\" --out-obj dot.o && exit 8; done; exit 0" "_" d)))
+         (r2 (run (list "/bin/sh" "-c" "r=$PWD; cd \"$1\" || exit 9; for f in .als ./.als \"$1/.als\"; do \"$r/build/alien-lean\" --file \"$f\" 2>/dev/null | grep -q AlienSModel && exit 8; done; exit 0" "_" d)))
+         (l (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-lsp.aln" "--oneshot-index" (cat d "/.als")))))
+    (check (check (check t "alien treats .als, ./.als and dir/.als alike" (ok-p r1) (cdr r1))
+                  "alien-lean treats .als, ./.als and dir/.als alike" (ok-p r2) (cdr r2))
+           "alien-lsp gives a .als dotfile the regular check" (not (s/contains (cdr l) "\"diagnostics\":[]")) (cdr l))))
+
+;; JSON string literal for the plain text used here.
+(def- jstr ((x str)) -> str
+  (cat "\"" (s/replace-all (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\"") "\n" "\\n") "\""))
+
+;; One framed LSP message.
+(def- frame ((body str)) -> str (cat "Content-Length: " (str (len body)) "\r\n\r\n" body))
+
+;; One framed request for a document position.
+(def- pos-req ((id i64) (method str) (uri str) (line i64) (ch i64)) -> str
+  (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":" (str id) ",\"method\":\"textDocument/" method "\",\"params\":{\"textDocument\":{\"uri\":" (jstr uri)
+              "},\"position\":{\"line\":" (str line) ",\"character\":" (str ch) "}}}")))
+
+;; Framed session that opens text at uri, asks for hover, completion and formatting, then exits.
+(def- lsp-session ((uri str) (text str)) -> str
+  (cat (frame "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"capabilities\":{},\"rootUri\":null}}")
+       (frame "{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}")
+       (frame (cat "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":" (jstr uri)
+                   ",\"languageId\":\"alien\",\"version\":1,\"text\":" (jstr text) "}}}"))
+       (pos-req 2 "hover" uri 1 6) (pos-req 3 "completion" uri 1 8)
+       (frame (cat "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/formatting\",\"params\":{\"textDocument\":{\"uri\":" (jstr uri)
+                   "},\"options\":{\"tabSize\":2,\"insertSpaces\":true}}}"))
+       (frame "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"shutdown\",\"params\":null}")
+       (frame "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}")))
+
+;; Replay a session on the unsaved document d/name.als.
+(def- replay ((d str) (name str) (text str)) -> (pair i64 str) (!fs !exec)
+  (progn (write-file (cat d "/" name ".rpc") (lsp-session (cat "file://" d "/" name ".als") text))
+         (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-lsp.aln" "--replay" (cat d "/" name ".rpc")))))
+
+;; Language server on unsaved `.als` documents: a clean leaf and one with a Typed Alien-S error.
+(def- lsp-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((good (replay d "live" (leaf-text)))
+         (bad (replay d "livebad" "(def f ((a i64)) -> i64\n  (return (+ a (cons 1 2))))\n"))
+         (t1 (check t0 "alien-lsp publishes no diagnostics for a valid .als leaf" (and (ok-p good) (s/contains (cdr good) "\"diagnostics\":[]") (not (s/contains (cdr good) "\"severity\""))) (cdr good)))
+         (t2 (check t1 "alien-lsp hover on .als shows the docblock" (s/contains (cdr good) "Sums the bytes of xs.") (cdr good)))
+         (t3 (check t2 "alien-lsp completion on .als lists the leaf" (s/contains (cdr good) "\"label\":\"sum_bytes\"") (cdr good)))
+         (t4 (check t3 "alien-lsp formatting on .als answers" (s/contains (cdr good) "\"id\":4,\"result\":[") (cdr good)))
+         (t5 (check t4 "alien-lsp reports a Typed Alien-S error in .als without premature empty diagnostics"
+                    (and (ok-p bad) (s/contains (cdr bad) "Alien-S: ") (not (s/contains (cdr bad) "\"diagnostics\":[]"))) (cdr bad)))
+         (one (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-lsp.aln" "--oneshot-index" (cat d "/leaf.als")))))
+    (lsp-negatives d (check t5 "alien-lsp --oneshot-index on .als" (and (ok-p one) (s/contains (cdr one) "\"name\":\"sum_bytes\"") (s/contains (cdr one) "\"diagnostics\":[]")) (cdr one)))))
+
+;; A `.als` file the server cannot vouch for is never reported clean: no leaf in it, or nowhere to compile it.
+(def- lsp-negatives ((d str) (t Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((_w (write-file (cat d "/hosted.als") "(def f () 42)\n"))
+         (a (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-lsp.aln" "--oneshot-index" (cat d "/hosted.als"))))
+         (bin (s/trim (cdr (run (list (tool "alien-run") "--build-only" "--lib-dir" "lib" "tools/scripts/alien-lsp.aln")))))
+         (b (run (list "env" (cat "TMPDIR=" d "/absent") "ALIEN_BIN=build/alien" "ALIEN_LSP_REPO=." bin "--oneshot-index" (cat d "/leaf.als")))))
+    (check (check t "alien-lsp reports a .als file without a leaf" (s/contains (cdr a) "zero leaf definitions") (cdr a))
+           "alien-lsp without a scratch directory is an error" (fails-with-p b "cannot create a scratch directory") (cdr b))))
+
+;; Run sync-doc-links on the tree root.
+(def- sync ((root str) (more (list str))) -> (pair i64 str) !exec
+  (run (append (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/sync-doc-links.aln" "--root" root) more)))
+
+;; Repository scripts: doc links to `.als` symbols are synced, home paths in `.als` are caught, and LOC advice counts it.
+(def- script-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((root (cat d "/repo"))
+         (_m (progn (sh/mkdir-p (cat root "/docs")) (sh/mkdir-p (cat root "/lib")) (sh/mkdir-p (cat root "/tests"))))
+         (_s (write-file (cat root "/lib/leaf.als") (cat ";; pad\n;; pad\n" (leaf-text))))
+         (doc (cat root "/docs/a.md"))
+         (_d (write-file doc "# A\n\n[`sum_bytes`](../lib/leaf.als#L1) and [`lib/leaf.als`](../lib/leaf.als).\n"))
+         (c1 (sync root (list "--check"))) (c2 (sync root nil)) (c3 (sync root (list "--check")))
+         (t1 (check t0 "sync-doc-links reports a stale .als line link" (not (ok-p c1)) (cdr c1)))
+         (t2 (check t1 "sync-doc-links rewrites and then accepts .als links" (and (ok-p c3) (s/contains (slurp doc) "../lib/leaf.als#L4)")) (cat (cdr c2) (cdr c3) (slurp doc))))
+         (_h (write-file (cat root "/tests/h.als") (cat ";; /ho" "me/someone/x\n(def f () -> i64\n  (return 1))\n")))
+         (c4 (sync root (list "--check")))
+         (t3 (check t2 "sync-doc-links scans .als for home paths" (fails-with-p c4 "tests/h.als") (cdr c4)))
+         (_l (write-file (cat root "/tests/h.als") (s/repeat ";;\n" 2600)))
+         (git (run (list "/bin/sh" "-c" "cd \"$1\" && git init -q . && git add -A" "_" root)))
+         (lo (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/loc_hygiene.aln" "--advisory-diff" "--staged" "--root" root))))
+    (check t3 "loc_hygiene counts .als tests" (and (ok-p git) (s/contains (cdr lo) "tests/h.als")) (cat (cdr git) (cdr lo)))))
+
+;; Run render-src inside root on its examples, writing below root.
+(def- render-src ((root str)) -> (pair i64 str) !exec
+  (run (list "/bin/sh" "-c" "r=$PWD; cd \"$1\" && \"$r/build/alien-run\" --lib-dir \"$r/lib\" \"$r/tools/scripts/render-src.aln\" --langs py --out-dir \"$1/out\" --stamp-dir \"$1/st\" --render-bin \"$r/build/alien-render\" --no-derived-cache" "_" root)))
+
+;; Writers: render-src refuses two sources for one output, git attributes are written once, alien-mvc takes `.als`.
+(def- writer-checks ((d str) (t0 Tally)) -> Tally (!io !fs !exec !try)
+  (let* ((root (cat d "/rs"))
+         (_m (sh/mkdir-p (cat root "/examples")))
+         (_a (write-file (cat root "/examples/a.als") (hosted-text)))
+         (r1 (render-src root))
+         (one (slurp (cat root "/out/py/examples/a.py")))
+         (t1 (check t0 "render-src renders a .als source" (and (ok-p r1) (s/contains one "twice")) (cdr r1)))
+         (_b (write-file (cat root "/examples/a.aln") "(def other () -> i64\n  1)\n"))
+         (r2 (render-src root))
+         (t2 (check t1 "render-src refuses one output for .aln and .als" (and (fails-with-p r2 "would render to the same output") (equal one (slurp (cat root "/out/py/examples/a.py")))) (cdr r2)))
+         (g (run (list "/bin/sh" "-c" "r=$PWD; mkdir \"$1/ga\" && cd \"$1/ga\" && git init -q . && printf '*.x y' > .gitattributes && for i in 1 2; do \"$r/build/alien\" --setup-git-diff py --render-bin /bin/true || exit 7; done; ls -A | grep -c gitattributes" "_" d)))
+         (t3 (check t2 "--setup-git-diff writes both rules once" (and (ok-p g) (s/ends-with (cdr g) "\n1\n") (equal (slurp (cat d "/ga/.gitattributes")) "*.x y\n*.aln diff=alien\n*.als diff=alien\n")) (cat (cdr g) (slurp (cat d "/ga/.gitattributes")))))
+         (t4 (if (not (sh/exec-p (tool "alien-mvc"))) (skip t3 "alien-mvc")
+               (let ((v (run (list (tool "alien-mvc") "gen" "openapi" "--file" (cat d "/absent.als")))))
+                 (check t3 "alien-mvc gen accepts a .als path" (and (not (ok-p v)) (not (s/contains (cdr v) "expected gen"))) (cdr v)))))
+         (fg1 (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-flamegraph.aln" "--out" (cat d "/fg.svg") "--run" "--" (cat d "/absent.als"))))
+         (fg2 (run (list (tool "alien-run") "--lib-dir" "lib" "tools/scripts/alien-flamegraph.aln" "--out" (cat d "/fg.svg") "--run" "--" (cat d "/.als"))))
+         (t5 (check t4 "alien-flamegraph recognizes .als as Alien source" (fails-with-p fg1 "no such source file") (cdr fg1)))
+         (t6 (check t5 "alien-flamegraph treats bare dir/.als as non-source" (fails-with-p fg2 "program not found or not executable") (cdr fg2)))
+         (asm (run (list "/bin/sh" "-c"
+                         "set -eu; r=$PWD; a=\"$1/asm\"; mkdir -p \"$a\"; for p in $(grep -m1 '^COMPILER_MODULES :=' Makefile | sed 's/.*addprefix src\\/,//; s/).*//'); do mkdir -p \"$a/$(dirname \"$p\")\"; printf '; %s\\n' \"$p\" > \"$a/$p\"; done; \"$r/build/alien\" --assemble \"$a\" >/dev/null; cp \"$a/xa_compiler_all.aln\" \"$1/asm_ref.aln\"; mv \"$a/ir/xa_ir_asm.aln\" \"$a/ir/xa_ir_asm.als\"; \"$r/build/alien\" --assemble \"$a\" >/dev/null; cmp -s \"$a/xa_compiler_all.aln\" \"$1/asm_ref.aln\" || exit 7; cp \"$a/ir/xa_ir_asm.als\" \"$a/ir/xa_ir_asm.aln\"; if \"$r/build/alien\" --assemble \"$a\" >\"$1/asm_dup.out\" 2>&1; then exit 8; fi; grep -q 'ambiguous compiler module' \"$1/asm_dup.out\""
+                         "_" d))))
+    (check t6 "alien --assemble honors .als module and rejects duplicate .aln/.als stem" (ok-p asm) (cdr asm))))
+
+;; Run every group in one private temporary directory.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "als-tooling-"
+    (lambda ((d str)) -> i64
+      (let* ((t (->> (make-tally 0 0 0)
+                  (compile-checks d) (hosted-checks d) (lean-checks d) (fmt-checks d) (render-checks d (list "py" "alien-h" "compact"))
+                  (reader-checks d
+                    (list (vec "alien-verify" (lambda ((f str)) -> (list str) (list (tool "alien-verify") "--file" f)) "alien-verify" "VERIFY-NATIVE OK defuns=2")
+                          (vec "alien-ir-verify" (lambda ((f str)) -> (list str) (list (tool "alien-ir-verify") "--file" f)) "alien-ir-verify" "IR-VERIFY PASS")
+                          (vec "alien-opt" (lambda ((f str)) -> (list str) (list (tool "alien-opt") "--file" f "--out" (cat f ".opt"))) "alien-opt" "")))
+                  (xao-checks d) (stem-checks d) (dotfile-checks d) (lsp-checks d) (script-checks d) (writer-checks d))))
+        (print (cat "alien_s_als_tooling_test: " (str (tally-pass t)) " passed, " (str (tally-fail t)) " failed, " (str (tally-skip t)) " skipped"))
+        (if (and (fx= (tally-fail t) 0) (fx= (tally-skip t) 0)) 0 1)))))
