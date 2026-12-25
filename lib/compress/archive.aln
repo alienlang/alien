@@ -446,13 +446,10 @@
 
   ;; Merges per-file PAX overrides over global PAX defaults.
   (def- pax-merge ((base PaxMeta) (over PaxMeta)) -> PaxMeta
-    (make-paxmeta
-      (or (paxmeta-has-path over) (paxmeta-has-path base))
-      (if (paxmeta-has-path over) (paxmeta-path over) (paxmeta-path base))
-      (or (paxmeta-has-size over) (paxmeta-has-size base))
-      (if (paxmeta-has-size over) (paxmeta-size over) (paxmeta-size base))
-      (or (paxmeta-has-mtime over) (paxmeta-has-mtime base))
-      (if (paxmeta-has-mtime over) (paxmeta-mtime over) (paxmeta-mtime base))))
+    (let ((hp (paxmeta-has-path over)) (hs (paxmeta-has-size over)) (hm (paxmeta-has-mtime over)))
+      (make-paxmeta (or hp (paxmeta-has-path base)) (if hp (paxmeta-path over) (paxmeta-path base))
+                    (or hs (paxmeta-has-size base)) (if hs (paxmeta-size over) (paxmeta-size base))
+                    (or hm (paxmeta-has-mtime base)) (if hm (paxmeta-mtime over) (paxmeta-mtime base)))))
 
   ;; Sums ASCII byte values of 11 zero-padded octal digits for non-negative v in O(1) with fast < 2 MiB branch.
   (def- sum-octal11 ((v i64)) -> i64
@@ -489,19 +486,18 @@
   ;; Appends 11 zero-padded ASCII octal digits + NUL (12 B) in 1 u64 + 1 u32 inline writes (fast zero & < 2 MiB paths).
   (def- push-octal11-nul! ((sb !strbuf) (v i64)) -> !strbuf
     (if (fx= v 0)
-      (strbuf-push-u32! (strbuf-push-u64! sb (u64 3472328296227680304)) 3158064)
+      (strbuf-push-u32! (strbuf-push-u64! sb (u64-or (u64-shl 808464432 32) 808464432)) 3158064)
       (let ((w0 (if (fx< v 2097152) 808464432 (pack-oct4 v 30 27 24 21)))
             (w1 (pack-oct4 v 18 15 12 9))
             (w2 (fxor 3158064 (fxor (fxand (fxshr v 6) 7)
-                                    (fxor (fxshl (fxand (fxshr v 3) 7) 8)
-                                          (fxshl (fxand v 7) 16))))))
-        (strbuf-push-u32! (strbuf-push-u64! sb (u64-or (u64 w0) (u64-shl (u64 w1) 32))) w2))))
+                                    (fxor (fxshl (fxand (fxshr v 3) 7) 8) (fxshl (fxand v 7) 16))))))
+        (strbuf-push-u32! (strbuf-push-u64! sb (u64-or w0 (u64-shl w1 32))) w2))))
 
   ;; Appends 6 zero-padded ASCII octal digits + NUL + space (8 B) in 1 inline strbuf-push-u64! write.
   (def- push-octal6-nul-sp! ((sb !strbuf) (v i64)) -> !strbuf
     (let ((w0 (pack-oct4 v 15 12 9 6))
           (w1 (fxor 536883248 (fxor (fxand (fxshr v 3) 7) (fxshl (fxand v 7) 8)))))
-      (strbuf-push-u64! sb (u64-or (u64 w0) (u64-shl (u64 w1) 32)))))
+      (strbuf-push-u64! sb (u64-or w0 (u64-shl w1 32)))))
 
   ;; Appends s truncated to width w, then pads with NUL bytes to exact byte width w.
   (def- push-padded-nul! ((sb !strbuf) (s str) (w i64)) -> !strbuf
@@ -620,12 +616,8 @@
            ((s1 !strbuf) (push-padded-nul! sb name 100))
            ((s2 !strbuf) (if (fx= m 420) (strbuf-push-u64! s1 14694106130296880) (push-octal7-nul! s1 m)))
            ((s3 !strbuf) (strbuf-push-u64! (strbuf-push-u64! s2 13563782407139376) 13563782407139376))
-           ((s4 !strbuf) (if (fx= size 0)
-                           (strbuf-push-u32! (strbuf-push-u64! s3 (u64 3472328296227680304)) 3158064)
-                           (push-octal11-nul! s3 size)))
-           ((s5 !strbuf) (if (fx= mtime 0)
-                           (strbuf-push-u32! (strbuf-push-u64! s4 (u64 3472328296227680304)) 3158064)
-                           (push-octal11-nul! s4 mtime)))
+           ((s4 !strbuf) (push-octal11-nul! s3 size))
+           ((s5 !strbuf) (push-octal11-nul! s4 mtime))
            ((s6 !strbuf) (push-octal6-nul-sp! s5 chk)))
       (if (fx= plen 0)
         (if (fx= typeflag 48)
@@ -780,8 +772,12 @@
     (if (null es)
       (strbuf-push-str! (strbuf-push-str! sb (tar-zero-block)) (tar-zero-block))
       (let* ((e (car es)) (off (tarsliceentry-off e)) (sz (tarsliceentry-len e))
-             ((s1 !strbuf) (tar-emit-hdr! sb (tarsliceentry-kind e) (tarsliceentry-path e) sz
-                                          (tarsliceentry-mode e) (tarsliceentry-mtime e) all-ascii)))
+             (p (tarsliceentry-path e)) (k (tarsliceentry-kind e))
+             (md (tarsliceentry-mode e)) (mt (tarsliceentry-mtime e))
+             ((s1 !strbuf)
+              (if (and all-ascii (eq k 'file) (fx<= (len p) 100) (fx= md 420) (fx= mt 0) (<= sz (max-ustar-octal)))
+                (tar-push-file-hdr! sb p sz)
+                (tar-emit-hdr! sb k p sz md mt all-ascii))))
         (tar-write-slices-loop src (cdr es)
           (push-zeros! (if (fx= sz 0) s1 (strbuf-push-slice! s1 src off (fx+ off sz))) (tar-pad-len sz))
           all-ascii))))
@@ -911,14 +907,6 @@
                             ((and (equal key "SCHILY.filetype")
                                   (not (or (equal val "regular") (equal val "directory"))))
                              (res/Err (cat "archive: tar unsupported PAX filetype: " val)))
-                            ((equal key "path")
-                             (cond
-                               (is-global (res/Err "archive: tar global PAX header forbids path key"))
-                               ((paxmeta-has-path pm) (res/Err "archive: tar duplicate PAX path key"))
-                               (t (parse-pax-records raw rec-end end
-                                    (make-paxmeta t val (paxmeta-has-size pm) (paxmeta-size pm)
-                                                  (paxmeta-has-mtime pm) (paxmeta-mtime pm))
-                                    is-global))))
                             ((equal key "size")
                              (cond
                                (is-global (res/Err "archive: tar global PAX header forbids size key"))

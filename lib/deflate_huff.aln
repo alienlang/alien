@@ -261,15 +261,15 @@
              ((w3 !i32-vec) (i32-vec-set w2 (fx+ j 2) 1)))
         (fill-ones-256! (i32-vec-set w3 (fx+ j 3) 1) (fx+ j 4)))))
 
-  ;; Coprime-stride (4 bytes every 39 bytes, 40/39 = 1.026x slight overestimate so random noise always picks STORED).
+  ;; Coprime-stride (4 bytes every 39 bytes, +10 per hit into single bank w[16..271]; zero extra bank zero/merge overhead!).
   (def- tally-raw-sample4! ((s str) (i i64) (end i64) (w !i32-vec)) -> !i32-vec
-    (if (or (fx< (i32-vec-len w) 2784) (fx< i 0) (fx> (fx+ i 4) end))
+    (if (or (fx< (i32-vec-len w) 272) (fx< i 0) (fx> (fx+ i 4) end))
       w
       (let* ((x0 (bytes-u32-at s i))
              (p0 (fx+ 16 (fxand x0 255))) ((w1 !i32-vec) (i32-vec-set w p0 (fxand (fx+ (i32-vec-ref w p0) 10) 2147483647)))
-             (p1 (fx+ 1952 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fxand (fx+ (i32-vec-ref w1 p1) 10) 2147483647)))
-             (p2 (fx+ 2240 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fxand (fx+ (i32-vec-ref w2 p2) 10) 2147483647)))
-             (p3 (fx+ 2528 (fxand (fxshr x0 24) 255))))
+             (p1 (fx+ 16 (fxand (fxshr x0 8) 255))) ((w2 !i32-vec) (i32-vec-set w1 p1 (fxand (fx+ (i32-vec-ref w1 p1) 10) 2147483647)))
+             (p2 (fx+ 16 (fxand (fxshr x0 16) 255))) ((w3 !i32-vec) (i32-vec-set w2 p2 (fxand (fx+ (i32-vec-ref w2 p2) 10) 2147483647)))
+             (p3 (fx+ 16 (fxshr x0 24))))
         (tally-raw-sample4! s (fx+ i 39) end (i32-vec-set w3 p3 (fxand (fx+ (i32-vec-ref w3 p3) 10) 2147483647))))))
 
   ;; Exact raw-byte frequency tally over s[i..end) into w[16..271] (4-bank when span >= 2 KiB, exact bit count for legacy huff-plan!).
@@ -597,6 +597,16 @@
       (let ((c (i32-vec-ref w i)))
         (if (fx= c 0) nil (lits-provably-incomp? w (fx+ i 1) (imin mn c) (imax mx c))))))
 
+  ;; Statistical Renyi-2 collision filter over sampled w[16..271] (c_i = 10*k_i + 1, K = (sc-256)/10):
+  ;; selects STORED when 256*sum(k*(k-1)) <= 1.03*K*(K-1) (H2 >= 7.957 bits/byte; STORED is always valid).
+  (def- lits-sampled-incomp? ((w &i32-vec) (i i64) (sc i64) (sc2 i64)) -> bool
+    (if (fx>= i 272)
+      (and (fx> sc 10256) (fx<= sc 131072)
+           (let ((k (fx/ (fx- sc 256) 10)))
+             (fx<= (fxshl (fx+ (fx- sc2 (fx* 12 sc)) 2816) 8) (fx* 103 (fx* k (fx- k 1))))))
+      (let ((c (i32-vec-ref w i)))
+        (lits-sampled-incomp? w (fx+ i 1) (fx+ sc c) (fx+ sc2 (fx* c c))))))
+
   ;; Returns max literal code length across LL_OFF[0..255] in w[656..911].
   (def- max-lit-len ((w &i32-vec) (j i64) (acc i64)) -> i64
     (if (fx>= j 256) acc (max-lit-len w (fx+ j 1) (imax acc (i32-vec-ref w (fx+ 656 j))))))
@@ -706,13 +716,16 @@
 
   ;; Plans block [bs, be) with ns unified signed 32-bit tokens in w[4608..] (or raw bytes when all-lits=t).
   (def huff-plan-u8! ((s str) (w !i32-vec) (ns i64) (bs i64) (be i64) (all-lits bool) (fin bool)) -> !i32-vec
-    (if (and all-lits (fx>= (fx- be bs) 16384))
-      (let* (((w0 !i32-vec) (i32-vec-set (zero-range! (zero-range! (zero-range! (fill-ones-256! w 16) 1952 2208) 2240 2496) 2528 2784) 272 1))
-             ((w1 !i32-vec) (merge-raw-banks! (tally-raw-sample4! s bs be w0) 0)))
-        (huff-plan-core! w1 ns bs be t fin))
-      (let* (((w0 !i32-vec) (i32-vec-set (zero-range! w 16 332) 272 1))
-             ((w1 !i32-vec) (if all-lits (tally-raw-exact! s bs be w0) (tally-syms-u8! w0 4608 (fx+ 4608 ns)))))
-        (huff-plan-core! w1 ns bs be all-lits fin))))
+    (let ((raw (fx- be bs)))
+      (if (and all-lits (fx>= raw 16384))
+        (let* (((w0 !i32-vec) (i32-vec-set (fill-ones-256! w 16) 272 1))
+               ((w1 !i32-vec) (tally-raw-sample4! s bs be w0)))
+          (if (and (fx<= raw 65535) (lits-sampled-incomp? w1 16 0 0))
+            (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w1 5 (if fin 16 0)) 10 ns) 11 bs) 12 be) 13 1) 14 0)
+            (huff-plan-core! w1 ns bs be t fin)))
+        (let* (((w0 !i32-vec) (i32-vec-set (zero-range! w 16 332) 272 1))
+               ((w1 !i32-vec) (if all-lits (tally-raw-exact! s bs be w0) (tally-syms-u8! w0 4608 (fx+ 4608 ns)))))
+          (huff-plan-core! w1 ns bs be all-lits fin)))))
 
   ;; Plans block [bs, be) with ns legacy tokens (0..255 literals, bit-30-tagged match-sym words) in w[4608..].
   (def huff-plan! ((s str) (w !i32-vec) (ns i64) (bs i64) (be i64) (all-lits bool) (fin bool)) -> !i32-vec
@@ -836,9 +849,20 @@
                            (l0 (fxand e0 31)) (l01 (fx+ l0 (fxand e1 31))) (n3 (fx+ l01 (fxand e2 31)))
                            (p01 (u64-or (fxshr e0 9) (u64-shl (fxshr e1 9) l0)))
                            (p02 (u64-or p01 (u64-shl (fxshr e2 9) l01)))
-                           (b3 (u64-or bb (u64-shl p02 bc))) (c3 (fx+ bc n3))
-                           ((o1 !u8-vec) (u8-vec-set-u64 out opos b3)))
-                      (emit-syms-fast! w (fx+ i 3) end4 o1 (fx+ bp n3) (u64-fx (u64-shr b3 (fxand c3 56)) 255)))
+                           (v3 (i32-vec-ref w (fx+ i 3))))
+                      (if (fx>= v3 0)
+                        (let* ((e3 (i32-vec-ref w (fx+ 336 (fxand v3 255))))
+                               (n4 (fx+ n3 (fxand e3 31))) (c4 (fx+ bc n4)))
+                          (if (fx< c4 64)
+                            (let* ((b4 (u64-or bb (u64-shl (u64-or p02 (u64-shl (fxshr e3 9) n3)) bc)))
+                                   ((o1 !u8-vec) (u8-vec-set-u64 out opos b4)))
+                              (emit-syms-fast! w (fx+ i 4) end4 o1 (fx+ bp n4) (u64-fx (u64-shr b4 (fxand c4 56)) 255)))
+                            (let* ((b3 (u64-or bb (u64-shl p02 bc))) (c3 (fx+ bc n3))
+                                   ((o1 !u8-vec) (u8-vec-set-u64 out opos b3)))
+                              (emit-syms-fast! w (fx+ i 3) end4 o1 (fx+ bp n3) (u64-fx (u64-shr b3 (fxand c3 56)) 255)))))
+                        (let* ((b3 (u64-or bb (u64-shl p02 bc))) (c3 (fx+ bc n3))
+                               ((o1 !u8-vec) (u8-vec-set-u64 out opos b3)))
+                          (emit-syms-fast! w (fx+ i 3) end4 o1 (fx+ bp n3) (u64-fx (u64-shr b3 (fxand c3 56)) 255)))))
                     (let* ((e0 (i32-vec-ref w (fx+ 336 (fxand v 255))))
                            (e1 (i32-vec-ref w (fx+ 336 (fxand v1 255))))
                            (l0 (fxand e0 31)) (n2 (fx+ l0 (fxand e1 31)))
@@ -959,29 +983,6 @@
            (i1 (u8-vec-u32-at o1 (fx- c 16))) (bb1 (u8-vec-u32-at o1 (fx- c 12)))
            (bc1 (u8-vec-u32-at o1 (fx- c 8))) (op1 (u8-vec-u32-at o1 (fx- c 4))))
       (emit-raw-tail! s w i1 end o1 op1 bb1 bc1)))
-
-  ;; Emits dynamic RLE code-length items into out, then serializes raw literals or unified symbols + EOB.
-  (def- emit-dyn-items-u8! ((s str) (w &i32-vec) (i i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
-    (let ((bb (fxand bb-bc 255)) (bc (fxshr bb-bc 8)))
-      (if (fx>= i (i32-vec-ref w 9))
-        (if (fx= (i32-vec-ref w 13) 1)
-          (emit-eob-u8! w (emit-raw-lits-u8! s w (i32-vec-ref w 11) out opos bb-bc))
-          (emit-eob-u8! w (emit-syms-u8! w (fxor 4608 (fxshl (fx+ 4608 (i32-vec-ref w 10)) 20)) out opos bb bc)))
-        (let* ((it (i32-vec-ref w (fx+ 1296 i))) (sym (fxand it 31)) (ce (i32-vec-ref w (fx+ 1664 sym)))
-               (b1 (fxor bb (fxshl (fxshr ce 4) bc))) (c1 (fx+ bc (fxand ce 15)))
-               (b2 (fxor b1 (fxshl (fxshr it 5) c1))) (c2 (fx+ c1 (cl-extra sym))) (nb (fxshr c2 3)))
-          (emit-dyn-items-u8! s w (fx+ i 1) (u8-vec-set-u32 out opos b2)
-                              (fx+ opos nb) (fxor (fxshr b2 (fxshl nb 3)) (fxshl (fxand c2 7) 8)))))))
-
-  ;; Emits 3-bit code-length code lengths in cl-order into out, then tail-calls emit-dyn-items-u8!.
-  (def- emit-dyn-cll-u8! ((s str) (w &i32-vec) (j i64) (out !u8-vec) (opos i64) (bb-bc i64)) -> !u8-vec
-    (if (fx>= j (i32-vec-ref w 8))
-      (emit-dyn-items-u8! s w 0 out opos bb-bc)
-      (let* ((bb (fxand bb-bc 255)) (bc (fxshr bb-bc 8))
-             (v (i32-vec-ref w (fx+ 1616 (vec-ref (cl-order) j))))
-             (b1 (fxor bb (fxshl v bc))) (c1 (fx+ bc 3)) (nb (fxshr c1 3)))
-        (emit-dyn-cll-u8! s w (fx+ j 1) (u8-vec-set-u16 out opos b1)
-                          (fx+ opos nb) (fxor (fxshr b1 (fxshl nb 3)) (fxshl (fxand c1 7) 8))))))
 
   ;; Emits dynamic RLE code-length items into out and records (opos, bb, bc) in trailer without emitting symbols.
   (def- emit-dyn-items-hdr! ((w &i32-vec) (i i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -1154,8 +1155,12 @@
                                    (fxor (fxshl (fx- (i32-vec-ref w 7) 1) 8)
                                          (fxshl (fx- (i32-vec-ref w 8) 4) 13)))))
                   (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc 17)) (nb (fxshr c1 3))
-                  ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1))
-                  ((o2 !u8-vec) (emit-dyn-cll-u8! s w 0 o1 (fx+ opos nb) (fxor (fxshr b1 (fxshl nb 3)) (fxshl (fxand c1 7) 8)))))
+                  ((o1 !u8-vec) (emit-dyn-cll-hdr! w 0 (u8-vec-set-u32 o0 opos b1) (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7)))
+                  (op1 (u8-written o1)) (bb1 (u8-next-bb o1)) (bc1 (u8-next-bc o1))
+                  ((o2 !u8-vec)
+                   (if raw-all
+                     (emit-eob-u8! w (emit-raw-lits-u8! s w bs o1 op1 (fxor bb1 (fxshl bc1 8))))
+                     (emit-eob-u8! w (emit-syms-u8! w (fxor 4608 (fxshl (fx+ 4608 (i32-vec-ref w 10)) 20)) o1 op1 bb1 bc1)))))
              (if (and raw-all (fx> (fx- (u8-written o2) opos) (fx+ (stored-cap raw-n) (if (fx> bc 0) 1 0))))
                (emit-stored-u8! s bs be o2 opos bb bc fin)
                o2))))))
