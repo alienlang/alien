@@ -1506,12 +1506,12 @@
         (if (and (qconn-client c) (not (null rd))) (qtx/close-after-reader-generic rd (qconn-fd c)) nil))
       'closed))
 
-  ;; Advance transmission and timers before handling a message already dequeued by the send batcher.
+  ;; Flush queued packets, answer waiting calls, then flush again if reads queued flow credit.
   (def- conn-step-next ((c QConn) (next (? QMsg))) -> sym (!io !actors)
     (let* ((now (sys-time-ns))
            (c1 (sync-ep-cids (check-close c now)))
-           (c2 (announce (flush c1 now)))
-           (c3 (service c2 now)))
+           (c2 (service (announce (flush c1 now)) now))
+           (c3 (if (null (qspace-pending (qconn-sp2 c2))) c2 (flush c2 now))))
       (cond
         ((and (fx>= (qconn-state c3) 2) (fx> (qconn-linger c3) 0) (fx>= now (qconn-linger c3)))
          (conn-exit c3))

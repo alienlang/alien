@@ -1,0 +1,329 @@
+;;; QUIC flow-control credit freed by a waiting read reaches the peer in the same connection
+;;; turn while already-queued packets (such as ACKs before a client exits on FIN) still flush
+;;; before waiting reads wake: stream and connection windows, MAX_STREAMS and accept-with-data,
+;;; partial reads, no-credit reads, timeout, reset, close, no spin, and immediate client
+;;; process exit after FIN (0 slow closes).
+(import acr_quic :as q)
+(import sh :as sh)
+
+;; Stop on the first failed assertion.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "quic-fc: " label))))
+
+;; Require setup success before using its result.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "quic-fc: " label)) v))
+
+;; Actor reports for waiting readers and immediate-exit-on-FIN server/client workers.
+(data Report
+  (Read (sid i64) (body str) (end str))
+  (ExitRes (ok bool) (ms i64) (ack-rx bool) (pto-raced bool))
+  (ChildDone (rc i64)))
+
+;; Let peer actors run for ms.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Parse an unsigned decimal integer from s starting at offset i.
+(def- parse-uint ((s str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s)) acc
+    (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- (char-code (sub s i (fx+ i 1))) 48)))))
+
+;; n bytes of a repeating alphabet that starts at offset k (k below 26).
+(def- body ((n i64) (k i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let* ((abc "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")
+           (part (sub abc k (fx+ k (if (fx< n 26) n 26)))))
+      (body (fx- n 26) k (cons part acc)))))
+
+;; Read sid until FIN, a nil read or a timed-out read, then report to the test actor.
+(def- reader ((c q/QuicConn) (sid i64) (acc (list str)) (to (pid Report)))
+  -> bool (!io !actors)
+  (let ((r (q/quic-stream-recv c sid 5000)))
+    (cond
+      ((null r) (send to (Read sid (bytes-concat (reverse acc)) "closed")))
+      ((cdr r) (send to (Read sid (bytes-concat (reverse (cons (car r) acc))) "fin")))
+      ((fx= (len (car r)) 0) (send to (Read sid (bytes-concat (reverse acc)) "stalled")))
+      (t (reader c sid (cons (car r) acc) to)))))
+
+;; Park a reader actor on sid and give it time to be waiting.
+(def- park-reader ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda () (reader c sid nil me)) nil)
+    (pause 100)))
+
+;; The report for sid must end with how and carry exactly want.
+(def- expect ((label str) (sid i64) (how str) (want str)) -> bool !actors
+  (recv-match
+    ((Read s got end) :when (fx= s sid)
+     (check (cat label ": " end " after " (str (len got)) " of " (str (len want))
+              " B, want " how)
+       (and (equal end how) (equal got want))))
+    ((:after 20000) (error (cat "quic-fc: " label ": no report")))))
+
+;; Both ends of one connection on a fresh listener advertising the given receive windows.
+(struct Link (cli q/QuicConn) (srv q/QuicConn))
+
+;; Connect a client to a server that advertises max-data and max-stream-data.
+(def- link ((id q/QuicIdentity) (md i64) (msd i64)) -> Link (!io !actors !fs-ro)
+  (let* ((cfg (q/quic-config-with-windows (q/quic-server-config id "fc") md msd))
+         (l (need "listen" (q/quic-listen "127.0.0.1" 0 cfg)))
+         (ccfg (q/quic-client-config (q/quicidentity-pub id) "fc"))
+         (cli (need "connect"
+                (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 20000))))
+    (make-link cli (need "accept" (q/quic-accept l 20000)))))
+
+;; Close both ends; listeners end with the process (closing one waits out a 1 s linger).
+(def- unlink ((k Link)) -> bool (!io !actors)
+  (progn (q/quic-close (link-cli k) 0 "done") (q/quic-close (link-srv k) 0 "done")))
+
+;; Open a client stream with a first chunk, have the server accept and read it; return the id.
+(def- hello ((k Link) (bidi bool) (first str)) -> i64 (!io !actors)
+  (let* ((sid (q/quic-open-stream (link-cli k) bidi))
+         (_s (check "first write" (q/quic-stream-send (link-cli k) sid first nil)))
+         (got (q/quic-accept-stream (link-srv k) 20000))
+         (r (need "first read" (q/quic-stream-recv (link-srv k) sid 20000))))
+    (check "first chunk arrives on the stream" (and (fx= got sid) (equal (car r) first)))
+    sid))
+
+;; A round-trip estimate under 5 s: packets flushed with a wrong send time inflate it.
+(def- sane-rtt ((c q/QuicConn)) -> bool (!io !actors)
+  (let ((us (q/quicstats-srtt-us (need "rtt stats" (q/quic-stats c)))))
+    (check (cat "smoothed RTT " (str us) " us is under 5 s") (fx< us 5000000))))
+
+;; One waiting reader on a stream whose stream or connection window is far below the transfer.
+(def- one-stream ((id q/QuicIdentity) (label str) (md i64) (msd i64) (n i64))
+  -> bool (!io !actors !fs-ro)
+  (let* ((k (link id md msd))
+         (sid (hello k t "x"))
+         (data (body n 0 nil)))
+    (park-reader (link-srv k) sid)
+    (let ((t0 (sys-time-ns)))
+      (check (cat label ": queued") (q/quic-stream-send (link-cli k) sid data t))
+      (expect label sid "fin" data)
+      (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check (cat label ": stalled (" (str ms) " ms)") (fx< ms 2500))))
+    (sane-rtt (link-cli k))
+    (sane-rtt (link-srv k))
+    (unlink k)))
+
+;; Two waiting readers sharing a 1,000 byte connection window.
+(def- two-streams ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1000 65536))
+         (a (hello k t "a"))
+         (b (hello k t "b"))
+         (da (body 4000 1 nil))
+         (db (body 4000 7 nil)))
+    (park-reader (link-srv k) a)
+    (park-reader (link-srv k) b)
+    (check "two streams: queued a" (q/quic-stream-send (link-cli k) a da t))
+    (check "two streams: queued b" (q/quic-stream-send (link-cli k) b db t))
+    (expect "two streams: first" a "fin" da)
+    (expect "two streams: second" b "fin" db)
+    (unlink k)))
+
+;; A waiting accept-with-data call consumes the whole first window itself; reads finish it.
+(def- accept-data ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 1000))
+         (data (body 3000 3 nil))
+         (_a (q/quic-accept-stream-data-async (link-srv k) 77 5000))
+         (_p (pause 100))
+         (sid (q/quic-open-stream (link-cli k) t))
+         (_s (check "accept-data: queued" (q/quic-stream-send (link-cli k) sid data t))))
+    (recv-match
+      ((q/QRRpc tag s first fin _) :when (fx= tag 77)
+       (check "accept-data: first window" (and (fx= s sid) (fx= (len first) 1000) (not fin)))
+       (park-reader (link-srv k) sid)
+       (expect "accept-data: rest" sid "fin" (sub data 1000 3000)))
+      ((:after 20000) (error "quic-fc: accept-data: no reply")))
+    (unlink k)))
+
+;; Open, FIN and server-read n client unidirectional streams one at a time.
+(def- uni-rounds ((k Link) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (let ((sid (hello k nil "u")))
+      (q/quic-stream-send (link-cli k) sid "" t)
+      (let ((r (need "uni read" (q/quic-stream-recv (link-srv k) sid 20000))))
+        (check "uni FIN read" (cdr r)))
+      (uni-rounds k (fx- n 1)))))
+
+;; Client uni opens until one succeeds past the stream limit, polling for up to tries x 10 ms.
+(def- open-past-limit ((c q/QuicConn) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx>= (q/quic-open-stream c nil) 0) t)
+    ((fx= tries 0) nil)
+    (t (pause 10) (open-past-limit c (fx- tries 1)))))
+
+;; Open n client uni streams without writing to them.
+(def- open-idle ((c q/QuicConn) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (progn
+      (check "stream within the limit" (fx>= (q/quic-open-stream c nil) 0))
+      (open-idle c (fx- n 1)))))
+
+;; The 51st finished stream raises MAX_STREAMS; here a waiting read is what finishes it.
+(def- max-streams ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 262144))
+         (_r (uni-rounds k 50))
+         (sid (hello k nil "v")))
+    (park-reader (link-srv k) sid)
+    (check "max-streams: FIN queued" (q/quic-stream-send (link-cli k) sid "" t))
+    (expect "max-streams: waiting FIN read" sid "fin" "")
+    (open-idle (link-cli k) 49)
+    (check "max-streams: stream 101 opens" (open-past-limit (link-cli k) 300))
+    (unlink k)))
+
+;; Packets sent so far by each end.
+(def- sent ((k Link)) -> (pair i64 i64) (!io !actors)
+  (cons (q/quicstats-sent (need "client stats" (q/quic-stats (link-cli k))))
+        (q/quicstats-sent (need "server stats" (q/quic-stats (link-srv k))))))
+
+;; True once 200 ms pass with neither end sending (an endless re-flush never gets there).
+(def- quiesces ((k Link) (tries i64)) -> bool (!io !actors)
+  (let* ((before (sent k))
+         (_p (pause 200)))
+    (or (equal (sent k) before) (and (fx> tries 0) (quiesces k (fx- tries 1))))))
+
+;; A waiting read on a quiet stream times out as ("" . nil).
+(def- times-out ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (let ((r (need "timed read" (q/quic-stream-recv c sid 100))))
+    (check "timeout: empty read without FIN" (and (fx= (len (car r)) 0) (not (cdr r))))))
+
+;; A read freeing no credit costs one ACK, idle ends go silent, and RESET_STREAM and close both
+;; fail a waiting read at once.
+(def- quiet-reset-close ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 262144))
+         (sid (hello k t "q"))
+         (_t (times-out (link-srv k) sid))
+         (_p (park-reader (link-srv k) sid))
+         (_w (pause 200))
+         (before (sent k))
+         (_s (check "quiet: write" (q/quic-stream-send (link-cli k) sid "tiny" nil)))
+         (_q (pause 200))
+         (after (sent k))
+         (n (fx- (cdr after) (cdr before))))
+    (check (cat "quiet: " (str n) " server packets for a read freeing no credit")
+      (and (fx>= n 1) (fx<= n 3)))
+    (check "quiet: idle ends stop sending" (quiesces k 20))
+    (sane-rtt (link-cli k))
+    (sane-rtt (link-srv k))
+    (check "reset: sent" (q/quic-stream-reset (link-cli k) sid 9))
+    (expect "reset: waiting read" sid "closed" "tiny")
+    (let ((s2 (hello k t "y")))
+      (park-reader (link-srv k) s2)
+      (check "close: sent" (q/quic-close (link-cli k) 0 "bye"))
+      (expect "close: waiting read" s2 "closed" ""))
+    (unlink k)))
+
+;; Wait until srv has zero bytes in flight (all prior server packets acknowledged).
+(def- wait-bif-zero ((srv q/QuicConn) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats srv)))
+    (cond
+      ((and (not (null st)) (fx= (q/quicstats-bif st) 0)) t)
+      ((fx<= tries 0) nil)
+      (t (pause 5) (wait-bif-zero srv (fx- tries 1))))))
+
+;; Child process mode: connect, send a request, and exit immediately upon receiving FIN.
+(def- exit-client-child ((port i64)) -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg (q/quic-client-config "" "fc"))
+         (cli (q/quic-connect "127.0.0.1" port ccfg 10000)))
+    (if (null cli) 2
+      (let ((sid (q/quic-open-stream cli t)))
+        (q/quic-stream-send cli sid "h" nil)
+        (let ((r (q/quic-stream-recv cli sid 10000)))
+          (if (and (not (null r)) (equal (car r) "z") (cdr r)) 0 3))))))
+
+;; Handle one client child: send FIN and close immediately; client ACK must already be flushed.
+(def- srv-fin-exit ((srv q/QuicConn) (to (pid Report))) -> bool (!io !actors)
+  (let* ((sid (q/quic-accept-stream srv 10000))
+         (r (q/quic-stream-recv srv sid 10000)))
+    (if (or (fx< sid 0) (null r))
+      (send to (ExitRes nil 0 nil nil))
+      (progn
+        (wait-bif-zero srv 400)
+        (pause 15)
+        (let* ((st0 (q/quic-stats srv))
+               (rx0 (if (null st0) 0 (q/quicstats-recv st0)))
+               (rt0 (if (null st0) 0 (q/quicstats-retx st0)))
+               (t0 (sys-time-ns))
+               (s-ok (q/quic-stream-send srv sid "z" t))
+               (c-ok (q/quic-close srv 0 "done"))
+               (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+               (st1 (q/quic-stats srv))
+               (ack-rx (if (null st1) t (fx> (q/quicstats-recv st1) rx0)))
+               (pto-raced (and (not (null st1)) (fx> (q/quicstats-retx st1) rt0))))
+          (send to (ExitRes (and s-ok c-ok) ms ack-rx pto-raced)))))))
+
+;; Spawn n child processes that each connect and exit immediately upon receiving FIN.
+(def- spawn-exit-clients ((exe str) (port str) (n i64) (to (pid Report)))
+  -> bool (!io !actors !exec)
+  (if (fx<= n 0) t
+    (progn
+      (spawn
+        (lambda ()
+          (let ((res (sh/exec-env (list (cons "ALIEN_ACR_WORKERS" "4"))
+                       (list exe "--exit-client" port) "")))
+            (send to (ChildDone (at res 0)))))
+        nil)
+      (spawn-exit-clients exe port (fx- n 1) to))))
+
+;; Accept n connections on l and hand each to srv-fin-exit.
+(def- accept-fin-clients ((l q/QuicListener) (n i64) (to (pid Report))) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (let ((srv (need "fin-exit accept" (q/quic-accept l 20000))))
+      (spawn (lambda () (srv-fin-exit srv to)) nil)
+      (accept-fin-clients l (fx- n 1) to))))
+
+;; Collect n server close reports and n child exit codes, failing on missing ACK or slow close.
+(def- collect-fin-batch ((s-left i64) (c-left i64)) -> bool !actors
+  (if (and (fx<= s-left 0) (fx<= c-left 0)) t
+    (recv-match
+      ((ExitRes ok ms ack-rx pto-raced)
+       (check "fin-exit: server send/close ok" ok)
+       (check "fin-exit: client ACK never arrived before exit" ack-rx)
+       (check (cat "fin-exit: slow server close (" (str ms) " ms)")
+         (or (fx< ms 1500) pto-raced))
+       (collect-fin-batch (fx- s-left 1) c-left))
+      ((ChildDone rc)
+       (check (cat "fin-exit: child rc " (str rc)) (fx= rc 0))
+       (collect-fin-batch s-left (fx- c-left 1)))
+      ((:after 30000) (error "quic-fc: fin-exit: batch timeout")))))
+
+;; Run batches of immediate-client-exit-after-FIN cases (0 lost ACKs allowed).
+(def- fin-exit-batches ((l q/QuicListener) (exe str) (port str) (batches i64) (per i64))
+  -> bool (!io !actors !exec)
+  (if (fx<= batches 0) t
+    (let ((me (self)))
+      (spawn-exit-clients exe port per me)
+      (accept-fin-clients l per me)
+      (collect-fin-batch per per)
+      (fin-exit-batches l exe port (fx- batches 1) per))))
+
+;; Verify 90 immediate client process exits after FIN all flush ACK before exiting.
+(def- immediate-exit-after-fin ((id q/QuicIdentity) (exe str))
+  -> bool (!io !actors !fs-ro !exec)
+  (let* ((scfg (q/quic-server-config id "fc"))
+         (l (need "fin-exit listen" (q/quic-listen "127.0.0.1" 0 scfg)))
+         (port (str (q/quic-listener-port l))))
+    (fin-exit-batches l exe port 15 6)))
+
+;; Entry point: handle --exit-client child mode, else run flow-control & FIN-exit checks.
+(def xa-cli-main () -> i64 (!io !actors !fs-ro !exec)
+  (let* ((av (sys-argv))
+         (args (cdr av)))
+    (if (and (pairp args) (equal (car args) "--exit-client") (pairp (cdr args)))
+      (exit-client-child (parse-uint (car (cdr args)) 0 0))
+      (let* ((id (q/quic-new-identity))
+             (t0 (sys-time-ns))
+             (rp (sh/realpath (car av)))
+             (exe (if (and (stringp rp) (fx> (len rp) 0)) rp (car av))))
+        (one-stream id "stream window" 1048576 1000 16000)
+        (one-stream id "connection window" 1000 1048576 16000)
+        (one-stream id "partial reads" 1048576 6000 40000)
+        (two-streams id)
+        (accept-data id)
+        (max-streams id)
+        (quiet-reset-close id)
+        (immediate-exit-after-fin id exe)
+        (print (cat "PASS t_quic_fc_waiting_read in "
+                 (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+        0))))
